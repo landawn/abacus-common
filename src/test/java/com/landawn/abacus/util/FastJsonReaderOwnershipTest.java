@@ -12,8 +12,10 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
+import com.alibaba.fastjson2.JSONException;
 import com.alibaba.fastjson2.JSONReader;
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 
 @org.junit.jupiter.api.Tag("unit")
 public class FastJsonReaderOwnershipTest extends TestBase {
@@ -54,6 +56,38 @@ public class FastJsonReaderOwnershipTest extends TestBase {
                 assertEquals(1, closes[0]);
             }
         }
+    }
+
+    @Test
+    void oneStallIsRetriedAndTwoCannotSpinOrTruncateTheDocument() {
+        for (int mode = 0; mode < 6; mode++) {
+            final int selected = mode;
+            assertEquals(12, parse(selected, stallingReader(1)));
+            if (mode == 2 || mode == 5) {
+                assertThrows(UncheckedIOException.class, () -> parse(selected, stallingReader(2)));
+            } else {
+                assertThrows(JSONException.class, () -> parse(selected, stallingReader(2)));
+            }
+        }
+
+        assertEquals(12d, FastJson.fromJson(stallingReader(1), Double.class));
+        assertThrows(JSONException.class, () -> FastJson.fromJson(stallingReader(2), Double.class));
+    }
+
+    private static Reader stallingReader(final int stalls) {
+        return new StringReader("12") {
+            private int remaining = stalls;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                return remaining-- > 0 ? 0 : super.read(buffer, offset, length);
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("Caller-owned reader closed");
+            }
+        };
     }
 
     @Test

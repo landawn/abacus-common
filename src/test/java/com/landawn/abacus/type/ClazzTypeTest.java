@@ -8,6 +8,8 @@ import static org.mockito.Mockito.mock;
 import java.sql.CallableStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -247,5 +249,47 @@ public class ClazzTypeTest extends TestBase {
                 () -> TypeFactory.getType("Clazz<" + BeanTypeTest.GenericBean.class.getCanonicalName() + "<JSON<com.nosuch.Missing>>>"));
         assertThrows(IllegalArgumentException.class,
                 () -> TypeFactory.getType("Clazz<" + BeanTypeTest.ParameterizedOuter.class.getCanonicalName() + "<com.nosuch.Missing>.InnerBean>"));
+    }
+
+    @Test
+    void nestedFallbackBeansRetainTheOriginalTypeArguments() {
+        final String bean = BeanTypeTest.GenericBean.class.getCanonicalName();
+        final String owner = BeanTypeTest.ParameterizedOuter.class.getCanonicalName();
+
+        for (final String spelling : List.of(bean + "<com.nosuch.Missing>", bean + "<JSON<com.nosuch.Missing>>", owner + "<com.nosuch.Missing>.InnerBean")) {
+            for (final String declaration : List.of("List<" + spelling + ">", "Map<String, " + spelling + "[]>", "JSON<" + spelling + ">",
+                    "Pair<" + spelling + ", Long>", "List<? extends " + spelling + "[]>")) {
+                assertThrows(IllegalArgumentException.class, () -> Type.of("Clazz<" + declaration + ">"), declaration);
+                assertDoesNotThrow(() -> Type.of("Clazz<" + declaration.replace("com.nosuch.Missing", "Integer") + ">"), declaration);
+            }
+        }
+    }
+
+    @Test
+    void recursiveHandlerParametersStillValidateOtherSlots() throws ReflectiveOperationException {
+        final java.lang.reflect.Field pool = TypeFactory.class.getDeclaredField("typePool");
+        pool.setAccessible(true);
+        final Map<?, ?> registered = (Map<?, ?>) pool.get(null);
+
+        for (final boolean missing : new boolean[] { false, true }) {
+            final String alias = "RecursiveClazzParameter" + System.nanoTime();
+            final Type<String> recursive = new AbstractStringType(alias) {
+                @Override
+                public List<Type<?>> parameterTypes() {
+                    return List.of(this, Type.of(missing ? "com.nosuch.Missing" : "Integer"));
+                }
+            };
+
+            TypeFactory.registerType(recursive);
+            try {
+                if (missing) {
+                    assertThrows(IllegalArgumentException.class, () -> new ClazzType(alias));
+                } else {
+                    assertEquals(String.class, new ClazzType(alias).parameterClass());
+                }
+            } finally {
+                registered.remove(alias, recursive);
+            }
+        }
     }
 }

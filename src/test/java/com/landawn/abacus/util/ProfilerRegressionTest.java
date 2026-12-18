@@ -9,7 +9,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.io.Writer;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -26,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 
 /**
  * Regression tests for the {@code Profiler} findings of the second review pass.
@@ -36,6 +42,623 @@ import com.landawn.abacus.TestBase;
 public class ProfilerRegressionTest extends TestBase {
 
     private boolean wasSuspended;
+
+    @Test
+    public void rejectsUnrepresentableRoundsBeforeCallingTheCommand() {
+        final AtomicInteger calls = new AtomicInteger();
+        final Throwables.Runnable<Exception> command = () -> {
+            calls.incrementAndGet();
+            Thread.currentThread().interrupt(); // Bound the work even if the guard regresses.
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> Profiler.run(2, Integer.MAX_VALUE, 1, command));
+        assertEquals(0, calls.get());
+
+        Profiler.suspend();
+        assertEquals(1, Profiler.run(2, Integer.MAX_VALUE, 1, command).getMethodInvocationCount("run"));
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    public void diagnosticErrorsPreserveTheInvocationAndItsOriginalFailure() {
+        Profiler.suspend();
+        final AssertionError failure = new AssertionError() {
+            @Override
+            public String getMessage() {
+                throw new AssertionError("broken diagnostic");
+            }
+        };
+
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(1, 1, 1, () -> {
+            throw failure;
+        });
+
+        assertEquals(1, stats.getMethodInvocationCount("run"));
+        assertSame(failure, stats.getAllFailedMethodStatisticsList().getFirst().getResult());
+        final StringWriter output = new StringWriter();
+        stats.writeResult(output);
+        stats.writeHtmlResult(output);
+        stats.writeXmlResult(output);
+        assertEquals(3, output.toString().split("message unavailable", -1).length - 1);
+    }
+
+    @Test
+    public void reportsSurfaceWriteAndFlushFailuresWithoutClosingTheDestination() {
+        final Profiler.MultiLoopsStatistics stats = multiOf(loopOf(fixedElapsed(2)));
+        final IOException failure = new IOException("report rejected");
+        final OutputStream stream = new OutputStream() {
+            @Override
+            public void write(final int value) throws IOException {
+                throw failure;
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("unexpected close");
+            }
+        };
+        final Writer writer = new Writer() {
+            @Override
+            public void write(final char[] buffer, final int offset, final int length) {
+                // Allow the writes and fail only when the report is flushed.
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw failure;
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("unexpected close");
+            }
+        };
+
+        assertSame(failure, assertThrows(UncheckedIOException.class, () -> stats.writeResult(stream)).getCause());
+        assertSame(failure, assertThrows(UncheckedIOException.class, () -> stats.writeHtmlResult(stream)).getCause());
+        assertSame(failure, assertThrows(UncheckedIOException.class, () -> stats.writeXmlResult(stream)).getCause());
+        assertSame(failure, assertThrows(UncheckedIOException.class, () -> stats.writeResult(writer)).getCause());
+        assertSame(failure, assertThrows(UncheckedIOException.class, () -> stats.writeHtmlResult(writer)).getCause());
+        assertSame(failure, assertThrows(UncheckedIOException.class, () -> stats.writeXmlResult(writer)).getCause());
+        assertThrows(UncheckedIOException.class, () -> stats.writeResult(new PrintWriter(writer)));
+        assertThrows(UncheckedIOException.class, () -> stats.writeResult(new PrintStream(stream)));
+    }
+
+    @Test
+    public void deepReportsKeepSharedGroupsInOrderAndCountEveryOccurrence() {
+        final Profiler.MethodStatistics slow = fixedElapsed(6);
+        slow.setResult(new IllegalArgumentException("failed"));
+        final Profiler.MethodStatistics fast = fixedElapsed(2);
+        Profiler.MultiLoopsStatistics nested = multiOf(loopOf(slow, fast, fixedElapsed(Double.NaN)));
+        for (int i = 0; i < 12_000; i++) {
+            nested = multiOf(nested);
+        }
+
+        final Profiler.MultiLoopsStatistics stats = multiOf(nested, loopOf(makeMethodStats("other", 3, false)), nested);
+        assertEquals(List.of("m", "other"), stats.getMethodNameList());
+        assertEquals(6, stats.getMethodInvocationCount("m"));
+        assertEquals(6, stats.getMethodStatisticsList("m").size());
+        assertEquals(List.of(slow, slow), stats.getFailedMethodStatisticsList("m"));
+        assertEquals(List.of(slow, slow), stats.getAllFailedMethodStatisticsList());
+        assertSame(fast, stats.getMinElapsedTimeMethod());
+        assertSame(slow, stats.getMaxElapsedTimeMethod());
+        assertEquals(2, stats.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(6, stats.getMethodMaxElapsedTimeInMillis("m"));
+        assertEquals(4, stats.getMethodAverageElapsedTimeInMillis("m"));
+        assertEquals(16, stats.getMethodTotalElapsedTimeInMillis("m"));
+        assertEquals(19, stats.getTotalElapsedTimeInMillis());
+
+        final StringWriter report = new StringWriter();
+        stats.writeResult(report);
+        stats.writeHtmlResult(report);
+        stats.writeXmlResult(report);
+        assertTrue(report.toString().contains("<errors>2 (28.57%)</errors>"));
+        assertEquals(4, xmlValue(report.toString(), "avgTime"));
+    }
+
+    @Test
+    public void cyclicStatisticsFailPredictablyAndCanBeRepairedThroughTheLiveList() {
+        final Profiler.MultiLoopsStatistics root = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1);
+        final Profiler.MultiLoopsStatistics child = multiOf(root);
+        root.getLoopStatisticsList().add(child);
+
+        assertThrows(IllegalStateException.class, root::getMethodNameList);
+        assertThrows(IllegalStateException.class, () -> root.getMethodInvocationCount("m"));
+        assertThrows(IllegalStateException.class, root::getTotalElapsedTimeInMillis);
+        assertThrows(IllegalStateException.class, () -> root.getMethodMinElapsedTimeInMillis("m"));
+        assertThrows(IllegalStateException.class, () -> root.writeXmlResult(new StringWriter()));
+        root.getLoopStatisticsList().clear();
+        root.addLoopStatistics(loopOf(fixedElapsed(1)));
+        assertEquals(1, child.getMethodInvocationCount("m"));
+    }
+
+    @Test
+    public void aggregationPreservesSubtotalsAndCustomLoopSemantics() {
+        final Profiler.MultiLoopsStatistics indeterminate = multiOf(loopOf(fixedElapsed(Double.POSITIVE_INFINITY)),
+                loopOf(fixedElapsed(Double.NEGATIVE_INFINITY)));
+        final Profiler.MultiLoopsStatistics data = multiOf(loopOf(fixedElapsed(2)), indeterminate);
+        assertEquals(2, data.getTotalElapsedTimeInMillis());
+        assertEquals(2, data.getMethodTotalElapsedTimeInMillis("m"));
+
+        final Profiler.MultiLoopsStatistics custom = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1, List.of(loopOf(fixedElapsed(2)))) {
+            @Override
+            public int getMethodInvocationCount(final String methodName) {
+                return 4;
+            }
+
+            @Override
+            public double getMethodTotalElapsedTimeInMillis(final String methodName) {
+                return 20;
+            }
+        };
+        final Profiler.MultiLoopsStatistics stats = multiOf(multiOf(custom), loopOf(fixedElapsed(5)));
+        assertEquals(5, stats.getMethodInvocationCount("m"));
+        assertEquals(25, stats.getMethodTotalElapsedTimeInMillis("m"));
+        assertEquals(5, stats.getMethodAverageElapsedTimeInMillis("m"));
+        final StringWriter report = new StringWriter();
+        stats.writeXmlResult(report);
+        assertEquals(5, xmlValue(report.toString(), "avgTime"));
+    }
+
+    @Test
+    @Timeout(30)
+    public void cancellationSkipsTheDelayAfterACommandConsumesItsInterrupt() throws Exception {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch block = new CountDownLatch(1);
+        final AtomicReference<Thread> worker = new AtomicReference<>();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread caller = new Thread(() -> {
+            try {
+                Profiler.run(1, 0L, 2, 60_000L, 1, "cancelled", () -> {
+                    worker.set(Thread.currentThread());
+                    entered.countDown();
+                    try {
+                        block.await();
+                    } catch (final InterruptedException ignored) {
+                        // Deliberately consume the worker interrupt as a command can legitimately do.
+                    }
+                });
+            } catch (final RuntimeException ex) {
+                failure.set(ex);
+            }
+        });
+
+        caller.setDaemon(true);
+        caller.start();
+
+        try {
+            assertTrue(entered.await(15, TimeUnit.SECONDS));
+            caller.interrupt();
+            caller.join(5000);
+            assertFalse(caller.isAlive());
+            assertTrue(failure.get() instanceof com.landawn.abacus.exception.UncheckedInterruptedException);
+            worker.get().join(2500);
+            assertFalse(worker.get().isAlive(), "a cancelled job must not enter its next inter-loop delay");
+        } finally {
+            caller.interrupt();
+            block.countDown();
+            final Thread running = worker.get();
+            if (running != null) {
+                running.interrupt();
+                running.join(2000);
+            }
+        }
+    }
+
+    @Test
+    public void profilingKeepsFailuresEvenWhenDiagnosticsCannotRenderThem() {
+        Profiler.suspend();
+        final RuntimeException broken = new IllegalArgumentException() {
+            @Override
+            public String getMessage() {
+                throw new IllegalStateException("message unavailable");
+            }
+        };
+
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(1, 1, 1, "broken", () -> {
+            throw broken;
+        });
+
+        assertEquals(1, stats.getMethodInvocationCount("broken"));
+        assertSame(broken, stats.getAllFailedMethodStatisticsList().get(0).getResult());
+        final StringWriter xml = new StringWriter();
+        stats.writeXmlResult(xml);
+        assertTrue(xml.toString().contains("<errors>1 (100.00%)</errors>"));
+    }
+
+    @Test
+    public void allReportColumnsUseTheSameElapsedTimeSamples() {
+        final AtomicInteger reads = new AtomicInteger();
+        final Profiler.MethodStatistics measured = new Profiler.MethodStatistics("measured") {
+            @Override
+            public double getElapsedTimeInMillis() {
+                return 1.0 + reads.getAndIncrement();
+            }
+        };
+        final Profiler.MultiLoopsStatistics stats = multiOf(loopOf(measured));
+
+        final StringWriter output = new StringWriter();
+        stats.writeXmlResult(output);
+        assertEquals(1.0, xmlValue(output.toString(), "minTime"));
+        assertEquals(1.0, xmlValue(output.toString(), "maxTime"));
+        assertEquals(1.0, xmlValue(output.toString(), "avgTime"));
+        assertEquals(1, reads.get());
+    }
+
+    @Test
+    void reportAllocationTracksMeasuredValuesEvenForAVirtualLoopList() {
+        final IllegalStateException sentinel = new IllegalStateException("third loop");
+        final List<Profiler.LoopStatistics> loops = new java.util.AbstractList<>() {
+            @Override
+            public Profiler.LoopStatistics get(final int index) {
+                if (index >= 2) {
+                    throw sentinel;
+                }
+                return loopOf(fixedElapsed(index));
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        final Profiler.MultiLoopsStatistics stats = new Profiler.MultiLoopsStatistics(0, 1, 0, 1, 1, loops);
+
+        // The first two different timings must not allocate space for every possible loop.
+        assertSame(sentinel, assertThrows(IllegalStateException.class, () -> stats.writeXmlResult(new StringWriter())));
+    }
+
+    @Test
+    void growingTimingStoragePreservesTheEarlierValuesAndMedian() {
+        final Profiler.SingleLoopStatistics fast = loopOf(fixedElapsed(1));
+        final Profiler.SingleLoopStatistics slow = loopOf(fixedElapsed(9));
+        final List<Profiler.LoopStatistics> loops = new java.util.AbstractList<>() {
+            @Override
+            public Profiler.LoopStatistics get(final int index) {
+                return (index & 1) == 0 ? fast : slow;
+            }
+
+            @Override
+            public int size() {
+                return 65_538;
+            }
+        };
+        final Profiler.MultiLoopsStatistics stats = new Profiler.MultiLoopsStatistics(0, 1, 0, 1, 1, loops);
+        final StringWriter output = new StringWriter();
+        stats.writeXmlResult(output);
+
+        assertEquals(5, xmlValue(output.toString(), "avgTime"));
+        assertEquals(1, xmlValue(output.toString(), "minTime"));
+        assertEquals(9, xmlValue(output.toString(), "maxTime"));
+        assertEquals(1, xmlValue(output.toString(), "_0.5"));
+    }
+
+    @Test
+    void aCustomTotalCanUseTheInheritedSampleAverageWithoutARecursiveQuery() {
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final Profiler.MultiLoopsStatistics batch = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1, List.of(loopOf(fixedElapsed(1), fixedElapsed(5)))) {
+            @Override
+            public double getMethodTotalElapsedTimeInMillis(final String methodName) {
+                if (failOnce.getAndSet(false)) {
+                    throw new IllegalStateException("no total yet");
+                }
+                return getMethodAverageElapsedTimeInMillis(methodName) * getMethodInvocationCount(methodName);
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> batch.getMethodAverageElapsedTimeInMillis("m"));
+        assertEquals(3, batch.getMethodAverageElapsedTimeInMillis("m"));
+        assertEquals(6, batch.getMethodTotalElapsedTimeInMillis("m"));
+        assertEquals(3, multiOf(batch).getMethodAverageElapsedTimeInMillis("m"));
+        assertEquals(0, batch.getMethodAverageElapsedTimeInMillis("missing"));
+    }
+
+    @Test
+    void anOverrideCanQueryADifferentMethodAndRecoverAfterFailure() {
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final Profiler.MultiLoopsStatistics batch = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1,
+                List.of(loopOf(makeMethodStats("one", 2, false), makeMethodStats("two", 3, false)))) {
+            @Override
+            public double getMethodTotalElapsedTimeInMillis(final String methodName) {
+                if ("one".equals(methodName)) {
+                    return getMethodAverageElapsedTimeInMillis("two") + 2;
+                }
+                if (failOnce.getAndSet(false)) {
+                    throw new IllegalStateException("first call");
+                }
+                return 6;
+            }
+        };
+
+        assertThrows(IllegalStateException.class, () -> batch.getMethodAverageElapsedTimeInMillis("one"));
+        assertEquals(8, batch.getMethodAverageElapsedTimeInMillis("one"));
+        assertEquals(6, batch.getMethodAverageElapsedTimeInMillis("two"));
+    }
+
+    @Test
+    void inheritedGroupQueriesKeepNaNOutOfAveragesAtEveryDepth() {
+        class LabeledGroup extends Profiler.MultiLoopsStatistics {
+            LabeledGroup(final Profiler.LoopStatistics child) {
+                super(0, 0, 0, 0, 1, List.of(child));
+            }
+        }
+
+        final Profiler.SingleLoopStatistics samples = loopOf(fixedElapsed(8), fixedElapsed(Double.NaN));
+        Profiler.MultiLoopsStatistics nested = new LabeledGroup(samples);
+        assertEquals(8, multiOf(nested).getMethodAverageElapsedTimeInMillis("m"));
+        for (int i = 0; i < 12_000; i++) {
+            nested = new LabeledGroup(nested);
+        }
+
+        assertEquals(8, nested.getMethodAverageElapsedTimeInMillis("m"));
+        assertEquals(8, nested.getMethodTotalElapsedTimeInMillis("m"));
+        assertEquals(2, nested.getMethodInvocationCount("m"));
+        final StringWriter report = new StringWriter();
+        nested.writeXmlResult(report);
+        assertEquals(8, xmlValue(report.toString(), "avgTime"));
+    }
+
+    @Test
+    void inheritedGroupCyclesFailBeforeReadingTheEnclosingSamplesAgain() {
+        final AtomicInteger reads = new AtomicInteger();
+        final Profiler.MethodStatistics sample = new Profiler.MethodStatistics("m") {
+            @Override
+            public double getElapsedTimeInMillis() {
+                assertEquals(1, reads.incrementAndGet());
+                return 3;
+            }
+        };
+        final Profiler.MultiLoopsStatistics child = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1) {
+        };
+        final Profiler.MultiLoopsStatistics root = multiOf(loopOf(sample), child);
+        child.addLoopStatistics(root);
+        assertThrows(IllegalStateException.class, () -> root.writeXmlResult(new StringWriter()));
+        child.getLoopStatisticsList().clear();
+        child.addLoopStatistics(child);
+        assertThrows(IllegalStateException.class, child::getMethodNameList);
+        child.setLoopStatisticsList(null);
+        assertTrue(child.getMethodNameList().isEmpty());
+    }
+
+    @Test
+    void overriddenInvocationCountControlsTheFailureRateAtTheRootAndWhenNested() {
+        final Profiler.MethodStatistics failure = makeMethodStats("m", 3, true);
+        final Profiler.MultiLoopsStatistics custom = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1, List.of(loopOf(failure))) {
+            @Override
+            public int getMethodInvocationCount(final String methodName) {
+                return "m".equals(methodName) ? 4 : 0;
+            }
+        };
+        for (final Profiler.MultiLoopsStatistics group : List.of(custom, multiOf(custom))) {
+            final StringWriter report = new StringWriter();
+            group.writeXmlResult(report);
+            assertEquals(0.75, group.getMethodAverageElapsedTimeInMillis("m"));
+            assertEquals(0.75, xmlValue(report.toString(), "avgTime"));
+            assertTrue(report.toString().contains("<errors>1 (25.00%)</errors>"), report.toString());
+        }
+    }
+
+    @Test
+    void aCustomTimeTotalWeightsBothDirectAndNestedReports() {
+        final Profiler.MultiLoopsStatistics custom = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1, List.of(loopOf(fixedElapsed(2), fixedElapsed(4)))) {
+            @Override
+            public double getMethodTotalElapsedTimeInMillis(final String methodName) {
+                return "m".equals(methodName) ? 7 : Double.NaN;
+            }
+        };
+
+        for (final Profiler.MultiLoopsStatistics group : List.of(custom, multiOf(custom))) {
+            assertEquals(3.5, group.getMethodAverageElapsedTimeInMillis("m"));
+            assertEquals(0, group.getMethodAverageElapsedTimeInMillis("missing"));
+            final StringWriter report = new StringWriter();
+            group.writeXmlResult(report);
+            assertEquals(3.5, xmlValue(report.toString(), "avgTime"));
+        }
+    }
+
+    @Test
+    void aCustomAverageKeepsTheBuiltInFailureDenominator() {
+        final Profiler.MultiLoopsStatistics custom = new Profiler.MultiLoopsStatistics(0, 0, 0, 0, 1,
+                List.of(loopOf(makeMethodStats("work", 1, true)), loopOf(makeMethodStats("work", 3, false)))) {
+            @Override
+            public double getMethodAverageElapsedTimeInMillis(final String methodName) {
+                return 2.25;
+            }
+        };
+
+        final StringWriter report = new StringWriter();
+        custom.writeXmlResult(report);
+        assertTrue(report.toString().contains("<errors>1 (50.00%)</errors>"), report.toString());
+        assertEquals(2.25, xmlValue(report.toString(), "avgTime"));
+    }
+
+    @Test
+    void uniformDurationsAndALateChangeKeepPercentileOrderingAndSignedZero() {
+        final Profiler.SingleLoopStatistics loop = loopOf(fixedElapsed(-0.0), fixedElapsed(Double.NaN), fixedElapsed(-0.0));
+        final Profiler.MultiLoopsStatistics stats = multiOf(loop);
+        final StringWriter uniform = new StringWriter();
+        stats.writeXmlResult(uniform);
+        assertEquals(-0.0, xmlValue(uniform.toString(), "minTime"));
+        assertEquals(-0.0, xmlValue(uniform.toString(), "_0.5"));
+
+        loop.addMethodStatistics(fixedElapsed(0.0));
+        final StringWriter varied = new StringWriter();
+        stats.writeXmlResult(varied);
+        assertEquals(-0.0, xmlValue(varied.toString(), "minTime"));
+        assertEquals(0.0, xmlValue(varied.toString(), "maxTime"));
+        assertEquals(-0.0, xmlValue(varied.toString(), "_0.5"));
+        assertEquals(0.0, xmlValue(varied.toString(), "_0.0001"));
+    }
+
+    @Test
+    void mixedReportsUseOneReadingPerBuiltInSampleAndRespectCustomCounts() {
+        final AtomicInteger readings = new AtomicInteger();
+        final Profiler.MethodStatistics sample = new Profiler.MethodStatistics("m") {
+            @Override
+            public double getElapsedTimeInMillis() {
+                return readings.getAndIncrement() == 0 ? 2 : 100;
+            }
+        };
+        final Profiler.MethodStatistics failed = fixedElapsed(Double.NaN);
+        failed.setResult(new IllegalStateException("invalid duration"));
+        final Profiler.SingleLoopStatistics batch = new Profiler.SingleLoopStatistics() {
+            @Override
+            public int getMethodInvocationCount(final String methodName) {
+                return "m".equals(methodName) ? 3 : 0;
+            }
+
+            @Override
+            public double getMethodTotalElapsedTimeInMillis(final String methodName) {
+                return "m".equals(methodName) ? 18 : 0;
+            }
+        };
+        batch.addMethodStatistics(fixedElapsed(6));
+        final Profiler.MultiLoopsStatistics stats = multiOf(multiOf(loopOf(sample, failed)), batch);
+        final StringWriter output = new StringWriter();
+        stats.writeXmlResult(output);
+        final String report = output.toString();
+
+        assertEquals(5, xmlValue(report, "avgTime"));
+        assertEquals(2, xmlValue(report, "minTime"));
+        assertEquals(6, xmlValue(report, "maxTime"));
+        assertEquals(2, xmlValue(report, "_0.5"));
+        assertTrue(report.contains("<errors>1 (20.00%)</errors>"), report);
+        assertEquals(1, readings.get());
+    }
+
+    @Test
+    void mixedReportsPreserveTheFirstOccurrenceOfEveryNameAndSharedFailures() {
+        final Profiler.SingleLoopStatistics external = new Profiler.SingleLoopStatistics() {
+            @Override
+            public double getMethodTotalElapsedTimeInMillis(final String methodName) {
+                return Double.NaN;
+            }
+        };
+        external.addMethodStatistics(makeMethodStats("second", 12, true));
+        external.addMethodStatistics(makeMethodStats("third", 3, false));
+        final Profiler.MultiLoopsStatistics stats = multiOf(external, multiOf(loopOf(makeMethodStats("first", 4, true))),
+                loopOf(makeMethodStats("second", 8, false)), external);
+
+        assertEquals(List.of("second", "third", "first"), stats.getMethodNameList());
+        assertEquals(4, stats.getMethodMinElapsedTimeInMillis("first"));
+        assertEquals(4, stats.getMethodMaxElapsedTimeInMillis("first"));
+        final StringWriter output = new StringWriter();
+        stats.writeXmlResult(output);
+        final String report = output.toString();
+
+        assertEquals(8, xmlValue(report, "avgTime"));
+        assertEquals(12, xmlValue(report, "maxTime"));
+        assertTrue(report.contains("<errors>3 (50.00%)</errors>"), report);
+        assertTrue(report.indexOf("name=\"second\"") < report.indexOf("name=\"third\""));
+        assertTrue(report.indexOf("name=\"third\"") < report.indexOf("name=\"first\""));
+        assertTrue(report.indexOf("method=second") < report.indexOf("method=first"));
+        assertTrue(report.indexOf("method=first") < report.lastIndexOf("method=second"));
+    }
+
+    @Test
+    void directWorkerSampleAndItsMutableListHaveTheSameQueryResults() {
+        Profiler.suspend();
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(1, 1, 1, "one", () -> {
+        });
+        final Profiler.SingleLoopStatistics loop = (Profiler.SingleLoopStatistics) stats.getLoopStatisticsList().getFirst();
+        final Profiler.MethodStatistics sample = loop.getMinElapsedTimeMethod();
+        sample.setStartTimeInNano(1);
+        sample.setEndTimeInNano(7_000_001);
+        sample.setResult(new IllegalArgumentException("failed"));
+
+        for (int pass = 0; pass < 2; pass++) {
+            assertSame(sample, loop.getMaxElapsedTimeMethod());
+            assertEquals(7, loop.getMethodTotalElapsedTimeInMillis("one"));
+            assertEquals(7, loop.getMethodAverageElapsedTimeInMillis("one"));
+            assertEquals(7, loop.getTotalElapsedTimeInMillis());
+            assertEquals(7, loop.getMethodMinElapsedTimeInMillis("one"));
+            assertEquals(7, loop.getMethodMaxElapsedTimeInMillis("one"));
+            assertEquals(1, loop.getMethodInvocationCount("one"));
+            assertEquals(0, loop.getMethodInvocationCount("absent"));
+            assertEquals(0, loop.getMethodAverageElapsedTimeInMillis(null));
+            assertEquals(0, loop.getMethodMinElapsedTimeInMillis("absent"));
+            assertEquals(List.of(sample), loop.getAllFailedMethodStatisticsList());
+            assertEquals(List.of(sample), loop.getFailedMethodStatisticsList("one"));
+            assertTrue(loop.getFailedMethodStatisticsList("absent").isEmpty());
+            assertEquals(List.of(sample), loop.getMethodStatisticsList("one"));
+            loop.getMethodStatisticsList("one").clear();
+            assertEquals(List.of(sample), loop.getMethodStatisticsList());
+        }
+
+        loop.getMethodStatisticsList().clear();
+        assertNull(stats.getMinElapsedTimeMethod());
+        assertTrue(stats.getMethodNameList().isEmpty());
+    }
+
+    @Test
+    void replacingAWorkerSampleDropsTheOriginalBeforeFirstListAccess() {
+        Profiler.suspend();
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(1, 1, 1, "original", () -> {
+        });
+        final Profiler.SingleLoopStatistics loop = (Profiler.SingleLoopStatistics) stats.getLoopStatisticsList().getFirst();
+        final List<Profiler.MethodStatistics> supplied = List.of(fixedElapsed(9));
+        loop.setMethodStatisticsList(supplied);
+
+        assertEquals(List.of("m"), stats.getMethodNameList());
+        assertEquals(9, stats.getTotalElapsedTimeInMillis());
+        assertSame(supplied, loop.getMethodStatisticsList());
+        assertThrows(UnsupportedOperationException.class, () -> loop.addMethodStatistics(fixedElapsed(1)));
+    }
+
+    @Test
+    public void extremaReadEachSampleOnceIncludingNestedLoops() {
+        final AtomicInteger reads = new AtomicInteger();
+        final Profiler.MethodStatistics first = new Profiler.MethodStatistics("m") {
+            @Override
+            public double getElapsedTimeInMillis() {
+                return reads.getAndIncrement() == 0 ? 2.0 : 100.0;
+            }
+        };
+        final Profiler.MethodStatistics larger = fixedElapsed(3.0);
+        final Profiler.SingleLoopStatistics loop = loopOf(first, larger);
+        assertSame(larger, loop.getMaxElapsedTimeMethod());
+        assertEquals(1, reads.get());
+
+        reads.set(0);
+        final Profiler.MultiLoopsStatistics stats = multiOf(multiOf(loopOf(first)), loopOf(larger));
+        assertSame(first, stats.getMinElapsedTimeMethod());
+        assertEquals(1, reads.get());
+        reads.set(0);
+        assertSame(larger, stats.getMaxElapsedTimeMethod());
+        assertEquals(1, reads.get());
+    }
+
+    @Test
+    public void profileSamplesRemainMutableAndRespectReplacementLists() {
+        Profiler.suspend();
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(1, 1, 1, "sample", () -> {
+        });
+        final Profiler.SingleLoopStatistics loop = (Profiler.SingleLoopStatistics) stats.getLoopStatisticsList().getFirst();
+        final List<Profiler.MethodStatistics> original = loop.getMethodStatisticsList();
+        assertSame(original, loop.getMethodStatisticsList());
+        original.add(new Profiler.MethodStatistics("second"));
+        assertEquals(List.of("sample", "second"), stats.getMethodNameList());
+
+        final List<Profiler.MethodStatistics> fixed = List.of(new Profiler.MethodStatistics("replacement"));
+        loop.setMethodStatisticsList(fixed);
+        assertSame(fixed, loop.getMethodStatisticsList());
+        assertThrows(UnsupportedOperationException.class, () -> loop.addMethodStatistics(fixed.getFirst()));
+        assertEquals(List.of("replacement"), stats.getMethodNameList());
+    }
+
+    @Test
+    public void suspensionChangesOnlyAffectSubsequentRuns() {
+        final AtomicInteger calls = new AtomicInteger();
+        final Profiler.MultiLoopsStatistics last = Profiler.run(1, 2, 2, () -> {
+            calls.incrementAndGet();
+            Profiler.suspend();
+        });
+
+        assertEquals(4, calls.get());
+        assertEquals(2, last.getMethodInvocationCount("run"));
+        assertEquals(1, Profiler.run(1, 2, 2, () -> {
+        }).getMethodInvocationCount("run"));
+    }
 
     @BeforeEach
     public void rememberSuspension() {
@@ -739,6 +1362,76 @@ public class ProfilerRegressionTest extends TestBase {
         Profiler.run(target, "BENCH", 1, 1, 1);
 
         assertEquals(List.of("default"), target.calls);
+    }
+
+    interface NamedTask<T> {
+        T perform();
+    }
+
+    interface TextTask extends NamedTask<String> {
+        List<String> calls();
+
+        @Override
+        default String perform() {
+            calls().add("text");
+            return "done";
+        }
+    }
+
+    @Test
+    void lookupByNameResolvesACovariantInterfaceDefaultIgnoringCase() {
+        Profiler.suspend();
+        final List<String> calls = new ArrayList<>();
+        final TextTask task = () -> calls;
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(task, "PERFORM", 1, 1, 1);
+        assertEquals(List.of("text"), calls);
+        assertEquals(1, stats.getMethodInvocationCount("perform"));
+        assertTrue(stats.getAllFailedMethodStatisticsList().isEmpty());
+    }
+
+    @Test
+    void exactBaseMethodWinsBeforeTheNearestAlias() {
+        Profiler.suspend();
+        class Base {
+            final List<String> calls = new ArrayList<>();
+
+            void record() {
+                calls.add("base");
+            }
+        }
+        class Child extends Base {
+            void RECORD() {
+                calls.add("child");
+            }
+        }
+        final Child target = new Child();
+        Profiler.run(target, "record", 1, 1, 1);
+        Profiler.run(target, "ReCoRd", 1, 1, 1);
+        Profiler.run(target, "RECORD", 1, 1, 1);
+        assertEquals(List.of("base", "child", "child"), target.calls);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void profilingByNameLeavesCachedMethodAccessibilityUnchanged() {
+        Profiler.suspend();
+        class Target {
+            int calls;
+
+            private void record() {
+                calls++;
+            }
+        }
+
+        final Target target = new Target();
+        for (final String spelling : List.of("record", "RECORD")) {
+            final Method cached = ClassUtil.getDeclaredMethod(Target.class, spelling);
+            assertFalse(cached.isAccessible());
+            Profiler.run(target, spelling, 1, 1, 1);
+            assertSame(cached, ClassUtil.getDeclaredMethod(Target.class, spelling));
+            assertFalse(cached.isAccessible());
+        }
+        assertEquals(2, target.calls);
     }
 
     @Test

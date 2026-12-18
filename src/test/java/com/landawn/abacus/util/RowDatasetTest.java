@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -4058,6 +4059,66 @@ public class RowDatasetTest extends RowDatasetTestSupport {
     }
 
     @Test
+    void cloneLeavesImmutableEmptyPlaceholdersIndependentOfGrowingColumns() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(com.landawn.abacus.parser.ParserFactory.isKryoParserAvailable());
+
+        for (final List<Object> empty : List.<List<Object>> of(Collections.emptyList(), List.of(), java.util.stream.Stream.empty().toList(),
+                ImmutableList.empty())) {
+            final RowDataset input = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("a", "b")), new ArrayList<>(List.of(empty, empty)),
+                    Map.of("tags", empty));
+            final Dataset clone = input.clone(false);
+            clone.addRow(new Object[] { 1, 2 });
+
+            assertEquals(List.of(1), clone.getColumn(0));
+            assertEquals(List.of(2), clone.getColumn(1));
+            assertEquals(List.of(), clone.getProperties().get("tags"), empty.getClass().getName());
+            assertEquals(0, input.size());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void clonePreservesSharedStorageWhenTheColumnIsVisitedBeforeItsOwner(final boolean cycle) {
+        org.junit.jupiter.api.Assumptions.assumeTrue(com.landawn.abacus.parser.ParserFactory.isKryoParserAvailable());
+
+        final List<Object> column = new ArrayList<>(List.of(1));
+        final RowDataset inner = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("x")), new ArrayList<>(List.of(column)), Map.of("link", column));
+        if (cycle) {
+            // Kryo is still copying the first list when it encounters the owner inside it.
+            inner.set(0, 0, inner);
+        }
+        final Dataset outer = Dataset.rows(List.of("first", "owner", "last"), new Object[][] { { column, inner, column } });
+        final Dataset clone = outer.clone(false);
+        final List<?> first = clone.get(0, 0);
+        final Dataset owner = clone.get(0, 1);
+        assertNotSame(column, first);
+        assertNotSame(inner, owner);
+        assertSame(first, clone.get(0, 2));
+        assertSame(first, owner.getProperties().get("link"));
+        assertEquals(1, first.size());
+        if (cycle) {
+            assertSame(owner, first.get(0));
+        }
+        owner.set(0, 0, 42);
+        owner.addRow(new Object[] { 43 });
+        assertEquals(List.of(42, 43), first);
+        assertEquals(1, inner.size());
+    }
+
+    @Test
+    void cloneLinksAnOwnedMutableEmptyColumnToItsMetadata() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(com.landawn.abacus.parser.ParserFactory.isKryoParserAvailable());
+
+        final List<Object> column = new ArrayList<>();
+        final RowDataset input = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("x")), new ArrayList<>(List.of(column)), Map.of("link", column));
+        final Dataset clone = input.clone(false);
+        clone.addRow(new Object[] { 5 });
+
+        assertEquals(List.of(5), clone.getProperties().get("link"));
+        assertTrue(column.isEmpty());
+    }
+
+    @Test
     public void testReview_cloneEmptyDatasetAndSharedEmptyListIsolation() {
         org.junit.jupiter.api.Assumptions.assumeTrue(com.landawn.abacus.parser.ParserFactory.isKryoParserAvailable());
 
@@ -4517,29 +4578,43 @@ public class RowDatasetTest extends RowDatasetTestSupport {
     }
 
     @Test
-    public void testToXml_processingInstructionsAndStrictCharRefValidation() throws Exception {
-        // Test checkXmlCharacters directly for processing instructions and strict XML 1.0 numeric char refs.
-        final java.lang.reflect.Method checkXml = RowDataset.class.getDeclaredMethod("checkXmlCharacters", String.class, boolean.class, int.class,
-                String.class);
-        checkXml.setAccessible(true);
+    void exportValidatesTheSerializedTextOfBigNumberSubclasses() {
+        final java.math.BigDecimal decimal = new java.math.BigDecimal(1) {
+            @Override
+            public String toString() {
+                return "NaN";
+            }
+        };
+        final java.math.BigInteger integer = new java.math.BigInteger("2") {
+            @Override
+            public String toString() {
+                return "&#0;";
+            }
+        };
 
-        // Valid processing instruction containing literal "&#0;" must be accepted (char refs are literal inside PIs).
-        checkXml.invoke(null, "<?note &#0;?>", true, 0, "c");
+        // The number handler writes subclass text verbatim. Both formats must check it before publishing the cell.
+        final Dataset json = Dataset.rows(List.of("amount"), new Object[][] { { java.math.BigDecimal.ONE }, { decimal } });
+        final Dataset xml = Dataset.rows(List.of("amount"), new Object[][] { { java.math.BigInteger.TWO }, { integer } });
+        assertEquals("Cannot export JSON: invalid value at row 1, column 'amount'", assertThrows(IllegalArgumentException.class, json::toJson).getMessage());
+        assertEquals("Cannot export XML: invalid value at row 1, column 'amount'", assertThrows(IllegalArgumentException.class, xml::toXml).getMessage());
+    }
 
-        // Processing instruction containing "<!--" must close at "?>" so invalid "&#0;" after it is still caught.
-        final java.lang.reflect.InvocationTargetException piMaskEx = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                () -> checkXml.invoke(null, "<?note <!-- ?>&#0;", true, 0, "c"));
-        org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, piMaskEx.getCause());
+    @Test
+    public void testToXml_processingInstructionsAndStrictCharRefValidation() {
+        // Character references are literal inside a processing instruction. A comment marker cannot extend it past "?>".
+        final Dataset pi = ds3(List.of("c"), new Object[] { new RawXmlCell("<?note &#0;?>") });
+        assertTrue(pi.toXml().contains("<?note &#0;?>"));
+        final Dataset invalidAfterPi = ds3(List.of("c"), new Object[] { new RawXmlCell("<?note <!-- ?>&#0;") });
+        assertThrows(IllegalArgumentException.class, invalidAfterPi::toXml);
 
-        // Strict XML 1.0 [66] CharRef: leading '+' and non-ASCII Unicode digits (e.g. Arabic-Indic '٦٥') must be rejected.
+        // XML 1.0 [66] permits ASCII digits only and no leading sign.
         for (final String malformed : new String[] { "&#x+41;", "&#+65;", "&#-65;", "&#\u0666\u0665;", "&#x\u0664\u0661;", "&#;", "&#x;", "&#x110000;" }) {
-            final java.lang.reflect.InvocationTargetException ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                    () -> checkXml.invoke(null, malformed, true, 0, "c"), "Expected rejection for: " + malformed);
-            org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, ex.getCause(), malformed);
+            final Dataset invalid = ds3(List.of("c"), new Object[] { new RawXmlCell(malformed) });
+            assertThrows(IllegalArgumentException.class, invalid::toXml, malformed);
         }
 
-        // Valid ASCII decimal and hex char references remain accepted.
-        checkXml.invoke(null, "&#65;&#x41;&#x1F600;", true, 0, "c");
+        final String valid = "&#65;&#x41;&#x1F600;";
+        assertTrue(ds3(List.of("c"), new Object[] { new RawXmlCell(valid) }).toXml().contains(valid));
     }
 
     // ---- deep review 2026-11-15 end ----

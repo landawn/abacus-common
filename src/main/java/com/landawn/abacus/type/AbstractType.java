@@ -23,16 +23,18 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.function.LongFunction;
 import java.util.regex.PatternSyntaxException;
 
+import com.landawn.abacus.annotation.Internal;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
+import com.landawn.abacus.parser.XmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.N;
@@ -40,6 +42,7 @@ import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.TypeAttrParser;
 import com.landawn.abacus.util.cs;
+import com.landawn.abacus.util.u.Nullable;
 
 /**
  * The abstract base class for all types in the type system.
@@ -67,7 +70,7 @@ import com.landawn.abacus.util.cs;
  *       only the predicates relevant to their category.</li>
  * </ul>
  *
- * <p>Specialised abstract subclasses anchor distinct families of concrete types, including:</p>
+ * <p>Related type handlers fall into several families.</p>
  * <ul>
  *   <li>{@link AbstractPrimaryType} &mdash; primitive wrappers, {@link AbstractCharSequenceType}
  *       and {@code Character}/{@code Boolean} types.</li>
@@ -77,7 +80,7 @@ import com.landawn.abacus.util.cs;
  *   <li>{@link AbstractPrimitiveListType} &mdash; specialized primitive {@code List}-like types.</li>
  *   <li>{@link AbstractAtomicType} &mdash; {@code java.util.concurrent.atomic} wrappers.</li>
  *   <li>{@link AbstractOptionalType} &mdash; {@code Optional}/{@code Nullable} containers.</li>
- *   <li>{@code AbstractTupleType} &mdash; {@code TupleN} types.</li>
+ *   <li>Tuple handlers from {@link Tuple1Type} to {@link Tuple9Type}.</li>
  * </ul>
  *
  * @param <T> the Java type that this {@code Type} represents
@@ -113,40 +116,19 @@ public abstract class AbstractType<T> implements Type<T> {
     static final char[] NULL_CHAR_ARRAY = NULL_STRING.toCharArray();
 
     /** String representation of boolean {@code true} */
-    static final String TRUE_STRING = Boolean.TRUE.toString().intern();
+    static final String TRUE_STRING = "true";
 
     /** Character array representation of boolean {@code true} for efficient writing */
     static final char[] TRUE_CHAR_ARRAY = TRUE_STRING.toCharArray();
 
     /** String representation of boolean {@code false} */
-    static final String FALSE_STRING = Boolean.FALSE.toString().intern();
+    static final String FALSE_STRING = "false";
 
     /** Character array representation of boolean {@code false} for efficient writing */
     static final char[] FALSE_CHAR_ARRAY = FALSE_STRING.toCharArray();
 
     /** Empty parameter-types list constant */
     protected static final List<Type<?>> EMPTY_TYPE_LIST = List.of();
-
-    /** Map for converting separator strings to regex patterns */
-    private static final Map<String, String> separatorConverter = new HashMap<>();
-
-    static {
-        separatorConverter.put(".", "\\.");
-        separatorConverter.put("|", "\\|");
-        separatorConverter.put("-", "\\-");
-        separatorConverter.put("*", "\\*");
-        separatorConverter.put("?", "\\?");
-        separatorConverter.put("+", "\\+");
-        separatorConverter.put("$", "\\$");
-        separatorConverter.put("^", "\\^");
-        separatorConverter.put("\\", "\\\\");
-        separatorConverter.put("(", "\\(");
-        separatorConverter.put(")", "\\)");
-        separatorConverter.put("[", "\\[");
-        separatorConverter.put("]", "\\]");
-        separatorConverter.put("{", "\\{");
-        separatorConverter.put("}", "\\}");
-    }
 
     /** The name of this type */
     private final String name;
@@ -325,339 +307,6 @@ public abstract class AbstractType<T> implements Type<T> {
     }
 
     /**
-     * Checks if this is a primitive type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * Subclasses for primitive types should override this method.
-     * </p>
-     *
-     * @return {@code true} if this is a primitive type, {@code false} otherwise
-     */
-    @Override
-    public boolean isPrimitive() {
-        return false;
-    }
-
-    /**
-     * Checks if this is a primitive wrapper type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * Subclasses for primitive wrapper types should override this method.
-     * </p>
-     *
-     * @return {@code true} if this is a primitive wrapper type, {@code false} otherwise
-     */
-    @Override
-    public boolean isPrimitiveWrapper() {
-        return false;
-    }
-
-    /**
-     * Checks if this is a primitive list type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a primitive list type, {@code false} otherwise
-     */
-    @Override
-    public boolean isPrimitiveList() {
-        return false;
-    }
-
-    /**
-     * Checks if this is a boolean type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a boolean type, {@code false} otherwise
-     */
-    @Override
-    public boolean isBoolean() {
-        return false;
-    }
-
-    /**
-     * Checks if this is a number type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a number type, {@code false} otherwise
-     */
-    @Override
-    public boolean isNumber() {
-        return false;
-    }
-
-    /**
-     * Checks if this is a string type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a string type, {@code false} otherwise
-     */
-    @Override
-    public boolean isString() {
-        return false;
-    }
-
-    /**
-     * Checks if this is a {@code CharSequence} type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code CharSequence} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isCharSequence() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code Date}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Date} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isDate() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code Calendar}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Calendar} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isCalendar() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a Joda {@code DateTime}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a Joda {@code DateTime} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isJodaDateTime() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@link java.time.temporal.Temporal} type.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Temporal} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isTemporal() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a primitive array.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a primitive array type, {@code false} otherwise
-     */
-    @Override
-    public boolean isPrimitiveArray() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a byte array.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a byte array type, {@code false} otherwise
-     */
-    @Override
-    public boolean isPrimitiveByteArray() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents an object array.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is an object array type, {@code false} otherwise
-     */
-    @Override
-    public boolean isObjectArray() {
-        return false;
-    }
-
-    // isArray() intentionally NOT overridden here: it inherits Type's default, which derives the
-    // answer from isPrimitiveArray() || isObjectArray(). Hardcoding false here would shadow that
-    // formula for any direct AbstractType subclass that overrides isPrimitiveArray()/isObjectArray()
-    // without also going through AbstractArrayType (which does override isArray() explicitly).
-    // See the analogous isComparable() note below and Type#isArray().
-
-    /**
-     * Checks if this type represents a {@code List}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code List} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isList() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code Set}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Set} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isSet() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code Collection}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Collection} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isCollection() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code Map}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Map} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isMap() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a Bean.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a Bean type, {@code false} otherwise
-     */
-    @Override
-    public boolean isBean() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code MapEntity}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code MapEntity} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isMapEntity() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents an {@code EntityId}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is an {@code EntityId} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isEntityId() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code Dataset}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Dataset} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isDataset() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents an {@code InputStream}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is an {@code InputStream} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isInputStream() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code Reader}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code Reader} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isReader() {
-        return false;
-    }
-
-    /**
-     * Checks if this type represents a {@code ByteBuffer}.
-     * <p>
-     * Default implementation returns {@code false}.
-     * </p>
-     *
-     * @return {@code true} if this is a {@code ByteBuffer} type, {@code false} otherwise
-     */
-    @Override
-    public boolean isByteBuffer() {
-        return false;
-    }
-
-    /**
      * Checks if this type is a parameterized type (a generic type with actual type arguments,
      * e.g. {@code List<String>}).
      * A type is considered parameterized if it has type parameters.
@@ -670,22 +319,6 @@ public abstract class AbstractType<T> implements Type<T> {
     }
 
     /**
-     * Checks whether <em>values</em> of the represented Java type are immutable.
-     * Default implementation returns {@code false}.
-     * This describes the value type, not the {@code Type} handler instance itself.
-     *
-     * @return {@code true} if values of this type are immutable, {@code false} otherwise
-     */
-    @Override
-    public boolean isImmutable() {
-        return false;
-    }
-
-    // isComparable() intentionally NOT overridden here: it inherits Type's default, which derives
-    // the answer from javaType() implementing Comparable (so a comparable scalar type is reported
-    // comparable without an explicit override). See Type#isComparable().
-
-    /**
      * Returns the serialization type for this type.
      * Returns {@link SerializationType#SERIALIZABLE} if {@link #isSerializable()} returns
      * {@code true}; otherwise returns {@link SerializationType#UNKNOWN}.
@@ -695,28 +328,6 @@ public abstract class AbstractType<T> implements Type<T> {
     @Override
     public SerializationType serializationType() {
         return isSerializable() ? SerializationType.SERIALIZABLE : SerializationType.UNKNOWN;
-    }
-
-    /**
-     * Checks if this type is optional or {@code nullable}.
-     * Default implementation returns {@code false}.
-     *
-     * @return {@code true} if this type represents optional or {@code nullable} values, {@code false} otherwise
-     */
-    @Override
-    public boolean isOptionalOrNullable() {
-        return false;
-    }
-
-    /**
-     * Checks if this is the Object type.
-     * Default implementation returns {@code false}.
-     *
-     * @return {@code true} if this is the Object type, {@code false} otherwise
-     */
-    @Override
-    public boolean isObject() {
-        return false;
     }
 
     /**
@@ -789,12 +400,10 @@ public abstract class AbstractType<T> implements Type<T> {
 
     /**
      * Converts an arbitrary object to a value of this type.
-     * <p>
-     * Default implementation serializes the object to a string using the type-specific
-     * {@link #stringOf(Object)} method of the object's actual runtime type, then parses
-     * that string using {@link #valueOf(String)}. Subclasses that can perform a more
-     * efficient or more accurate conversion should override this method.
-     * </p>
+     * The default implementation parses the object's runtime string form with {@link #valueOf(String)}.
+     * A built-in container with named element formats uses its declaration for matching elements.
+     * For example, {@code List<Base64Encoded>} writes byte arrays as Base64 while accepting
+     * an already encoded string as input to the same conversion.
      *
      * @param obj the object to convert, may be {@code null}
      * @return the converted value, or the result of {@code valueOf((String) null)} if {@code obj}
@@ -802,7 +411,14 @@ public abstract class AbstractType<T> implements Type<T> {
      */
     @Override
     public T valueOf(final Object obj) {
-        return valueOf(obj == null ? null : Type.<Object> of(obj.getClass()).stringOf(obj));
+        // The runtime type of List<byte[]> would write numeric arrays even when the target
+        // is List<Base64Encoded>. Keep the declaration only for handlers that own this conversion.
+        if (obj != null && TypeFactory.isBuiltInHandler(this) && (isParameterizedType() || isObjectArray()) && javaType().isInstance(obj)
+                && TypeFactory.containsNamedValueHandler(this)) {
+            return valueOf(Utils.conversionText(this, obj));
+        }
+
+        return valueOf(N.stringOf(obj));
     }
 
     /**
@@ -870,9 +486,9 @@ public abstract class AbstractType<T> implements Type<T> {
      * <p>
      * Default implementation converts the value to its string representation via
      * {@link #stringOf(Object)} and binds it as a {@code VARCHAR} using
-     * {@link PreparedStatement#setString(int, String)}. A {@code null} {@code x} is
-     * therefore bound as SQL {@code NULL}. Subclasses with a more specific JDBC mapping
-     * (numbers, dates, blobs, etc.) should override this method.
+     * {@link PreparedStatement#setString(int, String)}. A {@code null} result from {@code stringOf}
+     * binds SQL {@code NULL}. A handler may encode a {@code null} input differently. For example,
+     * {@link Base64EncodedType} encodes it as an empty string.
      * </p>
      *
      * @param statement the {@code PreparedStatement}
@@ -893,9 +509,9 @@ public abstract class AbstractType<T> implements Type<T> {
      * <p>
      * Default implementation converts the value to its string representation via
      * {@link #stringOf(Object)} and binds it as a {@code VARCHAR} using
-     * {@link CallableStatement#setString(String, String)}. A {@code null} {@code x} is
-     * therefore bound as SQL {@code NULL}. Subclasses with a more specific JDBC mapping
-     * should override this method.
+     * {@link CallableStatement#setString(String, String)}. A {@code null} result from {@code stringOf}
+     * binds SQL {@code NULL}. A handler may encode a {@code null} input differently. For example,
+     * {@link Base64EncodedType} encodes it as an empty string.
      * </p>
      *
      * @param statement the {@code CallableStatement}
@@ -953,52 +569,28 @@ public abstract class AbstractType<T> implements Type<T> {
     }
 
     /**
-     * Appends the string representation of a value to an {@code Appendable}.
-     * Appends the literal {@code "null"} string for {@code null} values;
-     * otherwise delegates to {@link #stringOf(Object)}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas
-     * {@link #serializeTo(CharacterWriter, Object, JsonXmlSerConfig)} produces the JSON/XML-serialized form (with
-     * string quotation and character escaping applied per the supplied {@link JsonXmlSerConfig}) and is used by the
-     * JSON/XML serializers.
+     * Appends {@link #stringOf(Object)} directly for a non-null value. A null reference
+     * appends the literal {@code null}. Handlers for nested values may override this method
+     * to produce a display format, as described by {@link Type#appendTo(Appendable, Object)}.
      *
-     * @param appendable the target to append to
+     * @param appendable the target to append to, validated before evaluating {@link #stringOf(Object)}
      * @param x the value to append
      * @throws NullPointerException if {@code appendable} is {@code null}
      * @throws IOException if appending the value to {@code appendable} fails
-     * @implNote
-     * {@code appendTo} writes a string representation of {@code x} for general text output. Conceptually this is the
-     * human-readable form produced by {@code toString()}, as opposed to {@link #stringOf(Object)}, which returns a
-     * formatted, serializable representation (typically a JSON string) that {@link #valueOf(String)} can convert back
-     * into an equivalent value. This default implementation delegates to {@link #stringOf(Object)}, which is adequate
-     * for the simple, leaf value types where the human-readable and serialized forms coincide; subclasses that
-     * represent structured values (collections, maps, arrays) override it to emit the unquoted,
-     * {@code toString()}-style form, so that in the general contract {@code appendTo} is not a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}.
      */
     @Override
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        // Rendering a value can consume a stream or free a JDBC locator.
+        Objects.requireNonNull(appendable);
+        appendable.append(x == null ? NULL_STRING : stringOf(x));
     }
 
     /**
-     * Writes a value to a {@code CharacterWriter} with optional configuration.
-     * Writes {@code "null"} for a {@code null} value; otherwise serializes via
-     * {@link #stringOf(Object)} and applies string quotation from {@code config} if specified.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to
-     * the {@code CharacterWriter}, applying string quotation and character escaping according to the supplied
-     * {@link JsonXmlSerConfig} (a {@code null} config means no surrounding quotation). It is the streaming counterpart
-     * of {@link #stringOf(Object)} and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and
-     * escaped), whereas {@link #appendTo(Appendable, Object)} produces a plain, human-readable {@code toString()}-style
-     * rendering without JSON/XML quoting or escaping.
+     * Writes the type-defined text, normally produced by {@link #stringOf(Object)}, with
+     * the writer's character escaping. A null input or null text produces the unquoted
+     * literal {@code null}. For other values, the writer adds surrounding quotation marks
+     * when {@link JsonXmlSerConfig#getStringQuotation()} is nonzero. A null configuration
+     * omits the surrounding quotation marks.
      *
      * @param writer the CharacterWriter to write to
      * @param x the value to write
@@ -1009,25 +601,103 @@ public abstract class AbstractType<T> implements Type<T> {
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         Objects.requireNonNull(writer);
+        writeText(writer, x == null ? null : textForWriter(x, writer, config), config);
+    }
 
-        if (x == null) {
+    static void writeText(final CharacterWriter writer, final String text, final JsonXmlSerConfig<?> config) throws IOException {
+        if (text == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final String str = stringOf(x);
+            return;
+        }
 
-            if (str == null) {
+        final char quote = config == null ? 0 : config.getStringQuotation();
+        if (quote != 0) {
+            writer.write(quote);
+        }
+        Utils.writeStringContent(writer, text, quote);
+        if (quote != 0) {
+            writer.write(quote);
+        }
+    }
+
+    // A quoted JSON string can itself be the text of a structured value. Its handler
+    // may need the outer writer's path while producing that text.
+    @SuppressWarnings("unused")
+    String textForWriter(final T value, final CharacterWriter writer, final JsonXmlSerConfig<?> config) {
+        return stringOf(value);
+    }
+
+    /**
+     * Writes a raw JSON property while retaining the writer's current circular-reference path.
+     * Plain values and custom handlers keep their unquoted {@link Type#stringOf(Object) string form}.
+     *
+     * @param writer the current JSON writer
+     * @param type the selected handler for the property or its payload
+     * @param value the value to write
+     * @param config the enclosing settings, retaining the XML presence and cycle policies
+     * @throws IOException if writing the property fails
+     * @throws RuntimeException if a value cannot be rendered
+     */
+    @Internal
+    @SuppressWarnings("unchecked")
+    public static void writeRawJsonValue(final BufferedJsonWriter writer, final Type<?> type, final Object value, final JsonSerConfig config)
+            throws IOException {
+        if (value == null) {
+            writer.write(NULL_CHAR_ARRAY);
+            return;
+        }
+
+        final Type<Object> handler = (Type<Object>) TypeFactory.effectiveHandler(type);
+        if (handler instanceof AbstractType<Object> builtin && TypeFactory.isBuiltInHandler(handler)) {
+            builtin.writeRawJson(writer, value, rawJsonConfig(config));
+        } else {
+            writer.write(handler.stringOf(value));
+        }
+    }
+
+    private static final class RawJson {
+        static final JsonSerConfig WITH_CYCLES = JsonSerConfig.create().setCircularReferenceSupported(true);
+        static final JsonSerConfig XML_WITH_CYCLES = new XmlEmbeddedJsonConfig().setCircularReferenceSupported(true);
+    }
+
+    // Match stringOf's defaults for the JSON text. A view nested inside XML must also
+    // reject present-null Nullable values, even when it produces a separate quoted string.
+    static JsonSerConfig rawJsonConfig(final JsonXmlSerConfig<?> config) {
+        if (config instanceof XmlEmbeddedJsonConfig || config instanceof XmlSerConfig) {
+            return config.isCircularReferenceSupported() ? RawJson.XML_WITH_CYCLES : AbstractTupleType.XML_SLOT_JSON_CONFIG;
+        }
+        return config != null && config.isCircularReferenceSupported() ? RawJson.WITH_CYCLES : Utils.Json.CONFIG;
+    }
+
+    @SuppressWarnings("unchecked")
+    void writeRawJson(final BufferedJsonWriter writer, final T value, final JsonSerConfig config) throws IOException {
+        // A raw wrapper exposes its payload as text. Writing an ordinary JSON slot would quote
+        // a raw string, while stringOf on a structured payload would start a new writer.
+        if (TypeFactory.isContainerWrapper(this)) {
+            final Object payload = Utils.unwrapValue(value);
+            if (payload == null && value instanceof Nullable<?> nullable) {
+                NullableType.checkXmlPresence(nullable, config);
+            }
+            if (payload == null || payload == Utils.EMPTY_WRAPPER) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else if (!(this instanceof HolderType<?>)) {
+                AbstractTupleType.writeRawWrapped(writer, elementType(), payload, config);
+            } else if (!AbstractTupleType.enterMutableContainer(value, config)) {
                 writer.write(NULL_CHAR_ARRAY);
             } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
+                try {
+                    writeRawJsonValue(writer, elementType(), payload, config);
+                } finally {
+                    AbstractTupleType.exitMutableContainer(value);
                 }
             }
+        } else if (this instanceof MapEntryType<?, ?> || this instanceof ImmutableMapEntryType<?, ?>) {
+            final List<Type<?>> slots = parameterTypes();
+            MapEntryType.serializeEntry(writer, (Map.Entry<Object, Object>) value, (Type<Object>) slots.get(0), (Type<Object>) slots.get(1), config, true);
+        } else if (TypeFactory.isTupleHandler(this) || (!isSerializable() && serializationType() != SerializationType.UNKNOWN)) {
+            AbstractTupleType.serializeSlot(writer, this, value, config);
+        } else {
+            writer.write(stringOf(value));
         }
     }
 
@@ -1074,7 +744,7 @@ public abstract class AbstractType<T> implements Type<T> {
 
     /**
      * Calculates the hash code for a value of this type.
-     * Default implementation uses {@link N#hashCode(Object)}.
+     * Default implementation uses {@link N#hashCode(Object) N.hashCode(Object)}.
      *
      * @param x the value
      * @return the hash code
@@ -1086,7 +756,7 @@ public abstract class AbstractType<T> implements Type<T> {
 
     /**
      * Calculates the deep hash code for a value of this type.
-     * Default implementation computes the hash code via {@link N#deepHashCode(Object)}.
+     * Default implementation computes the hash code via {@link N#deepHashCode(Object) N.deepHashCode}.
      *
      * @param x the value
      * @return the deep hash code
@@ -1098,7 +768,7 @@ public abstract class AbstractType<T> implements Type<T> {
 
     /**
      * Checks equality between two values of this type.
-     * Default implementation uses {@link N#equals(Object, Object)}.
+     * Default implementation uses {@link N#equals(Object, Object) N.equals(Object, Object)}.
      *
      * @param x the first value
      * @param y the second value
@@ -1111,7 +781,7 @@ public abstract class AbstractType<T> implements Type<T> {
 
     /**
      * Checks deep equality between two values of this type.
-     * Default implementation compares the values via {@link N#deepEquals(Object, Object)}.
+     * Default implementation compares the values via {@link N#deepEquals(Object, Object) N.deepEquals}.
      *
      * @param x the first value
      * @param y the second value
@@ -1124,71 +794,20 @@ public abstract class AbstractType<T> implements Type<T> {
 
     /**
      * Converts a value to its string representation.
-     * Default implementation uses {@link N#toString(Object)}. A runtime {@code Object[]} value is rendered with the same
-     * text, except that an array nested in itself (directly or through other object arrays) is rendered as
-     * {@code "[...]"} at the repeated position, as {@link #deepToString(Object)} does, instead of overflowing the stack.
+     * The default implementation uses {@link N#toString(Object) N.toString}. A reference back to an active array or
+     * collection is rendered as {@code "[...]"} or {@code "(this Collection)"} respectively.
      *
      * @param x the value
      * @return the string representation
      */
     @Override
     public String toString(final T x) {
-        // N.toString renders each element of an Object[] through N.toString again, with no visited set, so an array that
-        // contains itself threw StackOverflowError. An Object[] is rendered here element by element with exactly the
-        // same text (N.toString per element), and nested Object[] elements are tracked on the current path the way
-        // N.deepToString tracks them, a repeated one printing "[...]". Other values keep N.toString unchanged.
-        if (x instanceof Object[] a) {
-            final StringBuilder sb = new StringBuilder();
-            appendCycleSafe(sb, a, null);
-            return sb.toString();
-        }
-
         return N.toString(x);
-    }
-
-    // Appends a's N.toString(Object[]) text ("[e1, e2]", "[]" when empty) to sb. Nested Object[] elements are expanded
-    // here rather than by N.toString so that the arrays on the current path (lazily allocated, like N.deepToString's
-    // processedElements) can be checked: an element already on the path is written as "[...]".
-    private static void appendCycleSafe(final StringBuilder sb, final Object[] a, Set<Object> path) {
-        if (path != null) {
-            path.add(a);
-        }
-
-        sb.append('[');
-
-        for (int i = 0, len = a.length; i < len; i++) {
-            if (i > 0) {
-                sb.append(Strings.ELEMENT_SEPARATOR);
-            }
-
-            final Object e = a[i];
-
-            if (e instanceof Object[] nested) {
-                if (path == null) {
-                    path = Collections.newSetFromMap(new IdentityHashMap<>(4));
-                    path.add(a);
-                }
-
-                if (path.contains(nested)) {
-                    sb.append("[...]");
-                } else {
-                    appendCycleSafe(sb, nested, path);
-                }
-            } else {
-                sb.append(N.toString(e));
-            }
-        }
-
-        sb.append(']');
-
-        if (path != null) {
-            path.remove(a);
-        }
     }
 
     /**
      * Converts a value to its deep string representation.
-     * Default implementation delegates to {@link N#deepToString(Object[])} for runtime {@code Object[]} values
+     * Default implementation delegates to {@link N#deepToString(Object[]) N.deepToString(Object[])} for runtime {@code Object[]} values
      * (handling nested and cyclic arrays) and to {@link #toString(Object)} for all other values.
      *
      * @param x the value
@@ -1196,10 +815,7 @@ public abstract class AbstractType<T> implements Type<T> {
      */
     @Override
     public String deepToString(final T x) {
-        // Cycle fix: this used to return toString(x), i.e. N.toString, which recursed into a self-referencing Object[]
-        // until StackOverflowError. N.deepToString(Object[]) keeps an identity set of the arrays on the current path and
-        // prints a repeated one as "[...]" (a = {a} renders "[[...]]"); like Arrays.deepToString it renders a non-array
-        // element by its own toString(). Every other value still falls back to toString(x).
+        // Collections inside an array retain their own toString() semantics for deep rendering.
         return x instanceof Object[] a ? N.deepToString(a) : toString(x);
     }
 
@@ -1234,8 +850,7 @@ public abstract class AbstractType<T> implements Type<T> {
             return obj.equals(this);
         }
 
-        if (obj instanceof AbstractType) {
-            final AbstractType<T> another = ((AbstractType<T>) obj);
+        if (obj instanceof AbstractType<?> another) {
             return N.equals(another.name(), this.name()) && N.equals(another.declaringName(), this.declaringName())
                     && N.equals(another.javaType(), this.javaType());
         }
@@ -1282,9 +897,65 @@ public abstract class AbstractType<T> implements Type<T> {
      * @throws PatternSyntaxException if {@code separator} is a multi-character value that is not a valid regular expression
      */
     protected static String[] split(final String string, final String separator) throws NullPointerException, PatternSyntaxException {
-        final String newValue = separatorConverter.get(separator);
+        return string.split(switch (separator) {
+            case "." -> "\\.";
+            case "|" -> "\\|";
+            case "-" -> "\\-";
+            case "*" -> "\\*";
+            case "?" -> "\\?";
+            case "+" -> "\\+";
+            case "$" -> "\\$";
+            case "^" -> "\\^";
+            case "\\" -> "\\\\";
+            case "(" -> "\\(";
+            case ")" -> "\\)";
+            case "[" -> "\\[";
+            case "]" -> "\\]";
+            case "{" -> "\\{";
+            case "}" -> "\\}";
+            default -> separator;
+        });
+    }
 
-        return (newValue == null) ? string.split(separator) : string.split(newValue);
+    /**
+     * Converts a numeric millisecond count, truncating any fractional part toward zero.
+     * Duration and epoch conversions share the same range and precision rules.
+     *
+     * @param num the millisecond count
+     * @return the truncated count
+     * @throws ArithmeticException if {@code num} is not finite or does not fit in a {@code long}
+     */
+    static long toMillis(final Number num) throws ArithmeticException {
+        if (num instanceof Long || num instanceof Integer || num instanceof Short || num instanceof Byte
+                || num instanceof java.util.concurrent.atomic.AtomicLong || num instanceof java.util.concurrent.atomic.AtomicInteger
+                || num instanceof java.util.concurrent.atomic.LongAdder || num instanceof java.util.concurrent.atomic.LongAccumulator
+                || num instanceof com.landawn.abacus.util.MutableLong || num instanceof com.landawn.abacus.util.MutableInt
+                || num instanceof com.landawn.abacus.util.MutableShort || num instanceof com.landawn.abacus.util.MutableByte) {
+            return num.longValue();
+        } else if (num instanceof Double || num instanceof Float || num instanceof java.util.concurrent.atomic.DoubleAdder
+                || num instanceof java.util.concurrent.atomic.DoubleAccumulator || num instanceof com.landawn.abacus.util.MutableDouble
+                || num instanceof com.landawn.abacus.util.MutableFloat) {
+            // Read these wrappers once. Their decimal text may round a large double to a different millisecond.
+            final double value = num.doubleValue();
+
+            // [-2^63, 2^63) is exactly the range a double truncates into a long without clamping.
+            if (!(value >= -0x1p63 && value < 0x1p63)) {
+                throw new ArithmeticException("Millisecond value out of long range: " + value);
+            }
+
+            return (long) value;
+        }
+
+        return Numbers.toLong(num);
+    }
+
+    static long epochMillis(final Number num) throws IllegalArgumentException {
+        try {
+            return toMillis(num);
+        } catch (final ArithmeticException e) {
+            // The date/time adapters report unsupported inputs as IllegalArgumentException, including epoch overflow.
+            throw new IllegalArgumentException("Number is outside the epoch-millisecond range", e);
+        }
     }
 
     /**
@@ -1393,13 +1064,37 @@ public abstract class AbstractType<T> implements Type<T> {
             return false;
         }
 
-        for (int i = cbuf[offset] == '-' || cbuf[offset] == '+' ? 1 : 0; i < length; i++) {
+        // Preserve the array exception for bad offsets and the String fallback's exception for oversized regions.
+        final char first = cbuf[offset];
+        if (length > cbuf.length - offset) {
+            throw new StringIndexOutOfBoundsException("offset " + offset + ", length " + length + ", array length " + cbuf.length);
+        }
+
+        for (int i = first == '-' || first == '+' ? 1 : 0; i < length; i++) {
             if (!isDigit(cbuf[offset + i])) {
                 return false;
             }
         }
 
         return true;
+    }
+
+    // The numeric parser accepts suffixes and radix prefixes. Epoch milliseconds only
+    // accept decimal digits and an optional sign, matching the String overload.
+    final T parseDateTime(final char[] cbuf, final int offset, final int length, final LongFunction<T> fromMillis) {
+        if (cbuf == null || length == 0) {
+            return null;
+        }
+
+        if (isPossibleMillis(cbuf, offset, length)) {
+            try {
+                return fromMillis.apply(parseLong(cbuf, offset, length));
+            } catch (final NumberFormatException | ArithmeticException e) {
+                // Preserve the handler's normal text parser and diagnostic on overflow.
+            }
+        }
+
+        return valueOf(String.valueOf(cbuf, offset, length));
     }
 
     private static boolean isDigit(final char ch) {
@@ -1785,24 +1480,33 @@ public abstract class AbstractType<T> implements Type<T> {
      *   <li>anything else is rejected. Numeric text is not parsed, so {@code "2"}, {@code "1.0"} and {@code "01"} are
      *       rejected, as are {@code "yes"}, {@code "T"} and text that is nothing but padding.</li>
      * </ul>
-     * <p>
-     * Leading and trailing {@linkplain #isPadding(char) padding} is removed first, so {@code " Y"} and
-     * {@code " true "} are accepted. The callers test for blank text with
-     * {@link Strings#isBlank(CharSequence)}, which follows {@link Character#isWhitespace(char)}: stripping here
-     * with the same definition is what keeps text padded with Unicode whitespace above {@code U+0020} (U+3000
-     * followed by {@code "true"}, say) - text that is not blank - from being read with its padding still attached.
-     * "In any case" means ASCII case only: {@code "TRUE"} and {@code "False"} are accepted, but a non-ASCII letter
-     * that {@link String#equalsIgnoreCase(String)} would match (the long s, {@code U+017F}) is not.
-     * </p>
+     * <p>Leading and trailing padding is removed before parsing. Padding includes characters at or below
+     * {@code U+0020}, as in {@link String#trim()}, plus any character recognized by
+     * {@link Character#isWhitespace(char)}. For example, {@code " Y"} and {@code "true"} followed by
+     * an ideographic space ({@code U+3000}) are accepted. Interior padding is preserved.</p>
+     *
+     * <p>Case matching is limited to ASCII. Both {@code "TRUE"} and {@code "False"} are accepted.
+     * A non-ASCII letter such as the long s ({@code U+017F}) is rejected even where
+     * {@link String#equalsIgnoreCase(String)} would accept it.</p>
      *
      * @param str the text to parse; must not be {@code null}
      * @return {@link Boolean#TRUE} or {@link Boolean#FALSE}
      * @throws NullPointerException if {@code str} is {@code null}
      * @throws IllegalArgumentException if {@code str}, without its padding, is none of the texts above
-     * @see #booleanOf(Number)
+     * @see AbstractBooleanType#valueOf(Object)
      */
     protected static Boolean parseBoolean(final String str) throws NullPointerException, IllegalArgumentException {
-        final Boolean result = booleanToken(stripPadding(str));
+        int from = 0;
+        int to = str.length();
+
+        while (from < to && isPadding(str.charAt(from))) {
+            from++;
+        }
+        while (to > from && isPadding(str.charAt(to - 1))) {
+            to--;
+        }
+
+        final Boolean result = booleanToken(str, from, to - from);
 
         if (result == null) {
             throw notABooleanText(str);
@@ -1811,39 +1515,71 @@ public abstract class AbstractType<T> implements Type<T> {
         return result;
     }
 
-    /**
-     * Reads {@code text} as one of the texts {@link #parseBoolean(String)} accepts, exactly: no padding is removed.
-     *
-     * @param text the text to read; must not be {@code null}
-     * @return {@link Boolean#TRUE} or {@link Boolean#FALSE}, or {@code null} if {@code text} is none of the accepted texts
-     */
-    private static Boolean booleanToken(final String text) {
-        switch (text.length()) {
+    static Boolean booleanToken(final String text, final int offset, final int length) {
+        switch (length) {
             case 1:
-                return booleanToken(text.charAt(0));
+                return booleanToken(text.charAt(offset));
 
             case 2:
-                return text.charAt(0) == '-' && text.charAt(1) == '1' ? Boolean.FALSE : null;
+                return text.charAt(offset) == '-' && text.charAt(offset + 1) == '1' ? Boolean.FALSE : null;
 
             case 4:
-                return (text.charAt(0) | 0x20) == 't' && (text.charAt(1) | 0x20) == 'r' && (text.charAt(2) | 0x20) == 'u' && (text.charAt(3) | 0x20) == 'e'
-                        ? Boolean.TRUE
-                        : null;
+                return (text.charAt(offset) | 0x20) == 't' && (text.charAt(offset + 1) | 0x20) == 'r' && (text.charAt(offset + 2) | 0x20) == 'u'
+                        && (text.charAt(offset + 3) | 0x20) == 'e' ? Boolean.TRUE : null;
 
             case 5:
-                return (text.charAt(0) | 0x20) == 'f' && (text.charAt(1) | 0x20) == 'a' && (text.charAt(2) | 0x20) == 'l' && (text.charAt(3) | 0x20) == 's'
-                        && (text.charAt(4) | 0x20) == 'e' ? Boolean.FALSE : null;
+                return (text.charAt(offset) | 0x20) == 'f' && (text.charAt(offset + 1) | 0x20) == 'a' && (text.charAt(offset + 2) | 0x20) == 'l'
+                        && (text.charAt(offset + 3) | 0x20) == 's' && (text.charAt(offset + 4) | 0x20) == 'e' ? Boolean.FALSE : null;
 
             default:
                 return null;
         }
     }
 
+    // A null result means the input was absent or blank. Individual handlers
+    // choose between null, an empty wrapper and their primitive default.
+    static Boolean parseBooleanSlice(final char[] cbuf, final int offset, final int length) {
+        if (cbuf == null || length == 0) {
+            return null;
+        }
+
+        final Boolean token = booleanToken(cbuf, offset, length);
+        if (token != null) {
+            return token;
+        }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+        int from = offset;
+        int to = offset + length;
+        // Only Java whitespace is blank. Other control characters at or below
+        // U+0020 can pad a valid token but are rejected when they occur alone.
+        while (from < to && Character.isWhitespace(cbuf[from])) {
+            from++;
+        }
+        if (from == to) {
+            return null;
+        }
+
+        while (from < to && isPadding(cbuf[from])) {
+            from++;
+        }
+        while (to > from && isPadding(cbuf[to - 1])) {
+            to--;
+        }
+
+        final Boolean padded = booleanToken(cbuf, from, to - from);
+        if (padded != null) {
+            return padded;
+        }
+
+        // The diagnostic includes the original length and at most a short prefix.
+        // Do not copy a whole rejected field just to render that prefix.
+        final String prefix = new String(cbuf, offset, Math.min(length, MAX_TEXT_IN_MESSAGE));
+        throw invalidBoolean(describeText(prefix, length));
+    }
+
     /**
-     * Reads the region {@code cbuf[offset, offset + length)} as one of the texts {@link #parseBoolean(String)} accepts,
-     * exactly: no padding is removed. The {@code char[]} readers use it to answer the common cases without allocating,
-     * and hand anything else to their {@code String} overload, which removes padding, treats blank text as absent and
-     * rejects the rest.
+     * Reads an exact, unpadded boolean token from the supplied region.
      *
      * @param cbuf the characters; must not be {@code null}
      * @param offset the index of the first character of the region
@@ -1953,7 +1689,11 @@ public abstract class AbstractType<T> implements Type<T> {
      * @return the exception to throw
      */
     static IllegalArgumentException notABooleanText(final String text) {
-        return new IllegalArgumentException("Cannot convert \"" + describeForMessage(text)
+        return invalidBoolean(describeForMessage(text));
+    }
+
+    private static IllegalArgumentException invalidBoolean(final String description) {
+        return new IllegalArgumentException("Cannot convert \"" + description
                 + "\" to boolean: only 1, y, Y and true (any case) are true, and only 0, -1, n, N and false (any case) are false");
     }
 
@@ -1984,10 +1724,18 @@ public abstract class AbstractType<T> implements Type<T> {
         }
 
         final String text = String.valueOf(value);
-        int cut = Math.min(text.length(), MAX_TEXT_IN_MESSAGE);
+        if (text == null) {
+            // A custom Number may return null from toString. Keep the original conversion error.
+            return NULL_STRING;
+        }
+        return describeText(text, text.length());
+    }
+
+    private static String describeText(final String text, final int length) {
+        int cut = Math.min(length, MAX_TEXT_IN_MESSAGE);
 
         // Do not split a surrogate pair.
-        if (cut < text.length() && Character.isHighSurrogate(text.charAt(cut - 1))) {
+        if (cut < length && Character.isHighSurrogate(text.charAt(cut - 1))) {
             cut--;
         }
 
@@ -2013,8 +1761,8 @@ public abstract class AbstractType<T> implements Type<T> {
             }
         }
 
-        if (cut < text.length()) {
-            sb.append("...[").append(text.length()).append(" chars]");
+        if (cut < length) {
+            sb.append("...[").append(length).append(" chars]");
         }
 
         return sb.toString();
@@ -2050,27 +1798,6 @@ public abstract class AbstractType<T> implements Type<T> {
     }
 
     /**
-     * Removes leading and trailing {@linkplain #isPadding(char) padding} from {@code str}.
-     *
-     * @param str the string to strip; must not be {@code null}
-     * @return {@code str} without leading and trailing padding
-     */
-    static String stripPadding(final String str) {
-        int start = 0;
-        int end = str.length();
-
-        while (start < end && isPadding(str.charAt(start))) {
-            start++;
-        }
-
-        while (end > start && isPadding(str.charAt(end - 1))) {
-            end--;
-        }
-
-        return start == 0 && end == str.length() ? str : str.substring(start, end);
-    }
-
-    /**
      * Parses {@code str} as a {@code char}.
      * <p>
      * A single-character string yields that character. A longer string is parsed as a numeric UTF-16
@@ -2089,13 +1816,75 @@ public abstract class AbstractType<T> implements Type<T> {
             return str.charAt(0);
         }
 
-        final int intValue = Integer.parseInt(str);
+        return checkedChar(Integer.parseInt(str));
+    }
 
-        if (intValue < Character.MIN_VALUE || intValue > Character.MAX_VALUE) {
-            throw new IllegalArgumentException("Integer value out of char range: " + intValue);
+    static char parseCharSlice(final char[] cbuf, final int offset, final int length) {
+        if (length == 1) {
+            return cbuf[offset];
         }
 
-        return (char) intValue;
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+        final long value = shortDecimal(cbuf, offset, offset + length);
+        // Integer.parseInt distinguishes malformed or overflowing integer text
+        // from an integer that is valid but outside the UTF-16 code-unit range.
+        return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? checkedChar(value) : parseChar(new String(cbuf, offset, length));
+    }
+
+    static char checkedChar(final long value) {
+        if (value < Character.MIN_VALUE || value > Character.MAX_VALUE) {
+            throw new IllegalArgumentException("Integer value out of char range: " + value);
+        }
+        return (char) value;
+    }
+
+    // Numeric wrappers accept ASCII digits only. Leave unsupported text, empty or invalid
+    // ranges, and values outside the direct path to their original String conversion.
+    static long plainInteger(final char[] cbuf, final int offset, final int length) {
+        if (cbuf == null || length <= 0 || offset < 0 || offset > cbuf.length - length) {
+            return Long.MIN_VALUE;
+        }
+
+        return shortDecimal(cbuf, offset, offset + length, false);
+    }
+
+    // BigInteger and Integer.parseInt both accept decimal Unicode digits. Up to
+    // 18 significant digits always fit in a long, leaving MIN_VALUE as a safe
+    // marker for inputs that need the JDK parser. The caller checks the range.
+    static long shortDecimal(final char[] cbuf, final int from, final int to) {
+        return shortDecimal(cbuf, from, to, true);
+    }
+
+    private static long shortDecimal(final char[] cbuf, int from, final int to, final boolean unicode) {
+        if (from == to) {
+            return Long.MIN_VALUE;
+        }
+
+        final char first = cbuf[from];
+        if (first == '-' || first == '+') {
+            from++;
+        }
+        if (from == to) {
+            return Long.MIN_VALUE;
+        }
+
+        while (to - from > 18 && (unicode ? Character.digit(cbuf[from], 10) == 0 : cbuf[from] == '0')) {
+            from++;
+        }
+        if (to - from > 18) {
+            return Long.MIN_VALUE;
+        }
+
+        long result = 0;
+        for (int i = from; i < to; i++) {
+            final int digit = unicode ? Character.digit(cbuf[i], 10) : cbuf[i] - '0';
+            if (digit < 0 || digit > 9) {
+                return Long.MIN_VALUE;
+            }
+            result = result * 10 + digit;
+        }
+
+        return first == '-' ? -result : result;
     }
 
     /**

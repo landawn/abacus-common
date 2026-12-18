@@ -4,12 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.IOException;
-import java.util.ArrayDeque;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -17,9 +19,12 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiPredicate;
-import java.util.function.BinaryOperator;
 
 import org.junit.jupiter.api.Test;
 
@@ -29,8 +34,6 @@ import com.landawn.abacus.util.Indexed;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.Strings;
-import com.landawn.abacus.util.function.Consumer;
-import com.landawn.abacus.util.function.Function;
 
 /** Stream transformation contracts. */
 public class StreamTransformationTest extends StreamTestSupport {
@@ -423,6 +426,119 @@ public class StreamTransformationTest extends StreamTestSupport {
     }
 
     // onEachSave
+
+    @Test
+    public void onEachSaveConcurrentCloseFinishesCurrentLineBeforeReleasingWriter() throws Exception {
+        final StringWriter output = new StringWriter();
+        final CountDownLatch writing = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        final Stream<String> saving = Stream.of("a", "b").onEachSave((value, writer) -> {
+            writing.countDown();
+            try {
+                assertTrue(resume.await(20, TimeUnit.SECONDS));
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            }
+            writer.write(value);
+        }, output);
+
+        try (Stream<String> pipeline = saving.map(String::toUpperCase).filter(value -> true)) {
+            final StreamBase.JdbcRowClose[] gates = saving.jdbcRows();
+            assertNotNull(gates);
+            assertSame(gates, pipeline.jdbcRows());
+
+            final ObjIteratorEx<String> cursor = pipeline.iteratorEx();
+            final ExecutorService threads = Executors.newFixedThreadPool(2);
+            try {
+                final Future<String> value = threads.submit(cursor::next);
+                assertTrue(writing.await(10, TimeUnit.SECONDS));
+                final Future<?> close = threads.submit((Runnable) pipeline::close);
+                final long start = System.nanoTime();
+                while (!gates[0].isClosed() && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) {
+                    Thread.sleep(1);
+                }
+
+                assertTrue(gates[0].isClosed());
+                assertFalse(close.isDone());
+                resume.countDown();
+                assertEquals("A", value.get(10, TimeUnit.SECONDS));
+                close.get(10, TimeUnit.SECONDS);
+                assertEquals("a\n", output.toString());
+                assertFalse(cursor.hasNext());
+            } finally {
+                resume.countDown();
+                threads.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    public void onEachSaveDefersRecyclingUntilWriterCallbackReturns() throws IOException {
+        final AtomicReference<Stream<String>> saving = new AtomicReference<>();
+        final StringWriter output = new StringWriter();
+        final List<String> events = new ArrayList<>();
+
+        final Stream<String> stream = Stream.of("a", "b").onEachSave((value, writer) -> {
+            writer.write(value);
+            saving.get().close();
+            writer.write("!");
+            events.add("written");
+        }, output).onClose(() -> events.add("closed"));
+        saving.set(stream);
+
+        assertEquals(List.of("a"), stream.toList());
+        assertEquals(List.of("written", "closed"), events);
+        assertEquals("a!", output.toString());
+
+        final File file = tempDir.resolve("closeDuringWrite.txt").toFile();
+        saving.set(Stream.of("b").onEachSave((value, writer) -> {
+            writer.write(value);
+            saving.get().close();
+            writer.write("!");
+        }, file));
+        assertEquals(1, saving.get().count());
+        assertEquals("b!", IOUtil.readAllToString(file));
+    }
+
+    @Test
+    public void onEachSaveHandlesCloseFromSuppliedBufferedWriter() {
+        final AtomicReference<Stream<String>> saving = new AtomicReference<>();
+        final StringWriter output = new StringWriter();
+        final BufferedWriter writer = new BufferedWriter(output) {
+            @Override
+            public void write(final String value, final int offset, final int length) throws IOException {
+                super.write(value, offset, length);
+                saving.get().close();
+            }
+        };
+
+        saving.set(Stream.of("first", "second").onEachSave(value -> value, writer));
+        assertEquals(List.of("first"), saving.get().toList());
+        assertEquals("first", output.toString());
+    }
+
+    @Test
+    public void onEachSaveSuppressesDeferredFlushFailureOnWriteFailure() {
+        final AtomicReference<Stream<String>> saving = new AtomicReference<>();
+        final IllegalStateException failure = new IllegalStateException("write");
+        final IOException flushFailure = new IOException("flush");
+        final BufferedWriter writer = new BufferedWriter(new StringWriter()) {
+            @Override
+            public void flush() throws IOException {
+                throw flushFailure;
+            }
+        };
+
+        saving.set(Stream.of("first").onEachSave((value, out) -> {
+            saving.get().close();
+            throw failure;
+        }, writer));
+
+        assertSame(failure, assertThrows(IllegalStateException.class, saving.get()::count));
+        assertEquals(1, failure.getSuppressed().length);
+        assertSame(flushFailure, failure.getSuppressed()[0].getCause());
+    }
 
     @Test
     public void testonEachSaveToFileDefault() throws IOException {

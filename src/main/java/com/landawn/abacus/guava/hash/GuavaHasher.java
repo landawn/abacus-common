@@ -445,8 +445,12 @@ class GuavaHasher implements Hasher {
         byte[] getCharBuffer(final int length) {
             final int needed = Math.min(length, BULK_CHARS_CHUNK_SIZE) * 2;
 
-            if (charBuffer == null || charBuffer.length < needed) {
+            if (charBuffer == null) {
                 charBuffer = new byte[needed];
+            } else if (charBuffer.length < needed) {
+                // Successively longer inputs should not require a new allocation on every put.
+                // The buffer is scratch space, so none of its old bytes need to be copied.
+                charBuffer = new byte[Math.min(BULK_CHARS_CHUNK_SIZE * 2, Math.max(needed, charBuffer.length * 2))];
             }
 
             return charBuffer;

@@ -42,11 +42,11 @@ package com.landawn.abacus.util;
  */
 final class ThreadMonitor implements Runnable {
 
-    private final Thread thread;
+    // Guarded by this monitor. A null target marks either cancellation or delivery so
+    // retaining a completed monitor handle cannot retain the application thread.
+    private Thread thread;
 
     private final long timeout;
-
-    private boolean cancelled;
 
     /**
      * Starts monitoring the current thread with the specified timeout.
@@ -87,7 +87,8 @@ final class ThreadMonitor implements Runnable {
      * else. If the target thread completes its work before the timeout, it should call
      * {@link #stop(Thread)} to terminate the monitor.</p>
      *
-     * <p>The monitor thread is set as a daemon thread, so it won't prevent JVM shutdown.</p>
+     * <p>The monitor is a daemon. It does not copy the caller's inheritable thread-local
+     * values and releases its reference to the target on cancellation or timeout.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -112,13 +113,13 @@ final class ThreadMonitor implements Runnable {
     public static Thread start(final Thread thread, final long timeout) throws IllegalArgumentException {
         N.checkArgNotNull(thread, cs.thread);
 
-        Thread monitor = null;
-        if (timeout > 0) {
-            final ThreadMonitor threadMonitor = new ThreadMonitor(thread, timeout);
-            monitor = new MonitorThread(threadMonitor);
-            monitor.setDaemon(true);
-            monitor.start();
+        if (timeout <= 0) {
+            return null;
         }
+
+        final Thread monitor = new MonitorThread(new ThreadMonitor(thread, timeout));
+        monitor.setDaemon(true);
+        monitor.start();
         return monitor;
     }
 
@@ -150,17 +151,13 @@ final class ThreadMonitor implements Runnable {
      * @param thread the monitor thread to stop; may be {@code null}, in which case this method does nothing
      */
     public static void stop(final Thread thread) {
-        if (thread instanceof MonitorThread monitorThread) {
-            monitorThread.cancel();
-        } else if (thread != null) {
+        if (thread != null) {
             thread.interrupt();
         }
     }
 
-    private void cancel() {
-        synchronized (this) {
-            cancelled = true;
-        }
+    private synchronized void cancel() {
+        thread = null;
     }
 
     /**
@@ -189,8 +186,11 @@ final class ThreadMonitor implements Runnable {
             Thread.sleep(timeout);
 
             synchronized (this) {
-                if (!cancelled) {
-                    thread.interrupt();
+                if (thread != null) {
+                    final Thread target = thread;
+                    thread = null;
+                    // Keep the lock until delivery completes so stop() cannot return first.
+                    target.interrupt();
                 }
             }
         } catch (final InterruptedException e) {
@@ -203,12 +203,8 @@ final class ThreadMonitor implements Runnable {
         private final ThreadMonitor task;
 
         MonitorThread(final ThreadMonitor task) {
-            super(task, ThreadMonitor.class.getSimpleName());
+            super(null, task, ThreadMonitor.class.getSimpleName(), 0L, false);
             this.task = task;
-        }
-
-        void cancel() {
-            interrupt();
         }
 
         @Override

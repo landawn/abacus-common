@@ -66,14 +66,11 @@ public enum IOCase {
      */
     SYSTEM("System", !IOUtil.IS_OS_WINDOWS);
 
-    /** Serialization version identifier. */
-    private static final long serialVersionUID = -6343169151696340687L;
-
     private static final String ERROR_MSG_01 = "The strings must not be null";
 
     private final String name;
 
-    private final transient boolean sensitive;
+    private final boolean sensitive;
 
     //-----------------------------------------------------------------------
 
@@ -111,18 +108,6 @@ public enum IOCase {
     IOCase(final String name, final boolean sensitive) {
         this.name = name;
         this.sensitive = sensitive;
-    }
-
-    /**
-     * Retained for parity with the Apache Commons IO source this class is copied from.
-     * Note: enum constants serialize by name only, so this method (like {@code serialVersionUID})
-     * is inert — standard enum deserialization already resolves to the local constant, whose
-     * {@code sensitive} flag was computed for the current operating system.
-     *
-     * @return the resolved enum constant
-     */
-    private Object readResolve() {
-        return forName(name);
     }
 
     //-----------------------------------------------------------------------
@@ -266,7 +251,9 @@ public enum IOCase {
      *
      * <p>This method mimics parts of {@link String#indexOf(String, int)}
      * but takes case-sensitivity into account based on this IOCase setting.
-     * If {@code strStartIndex} is negative, the search starts from index 0.</p>
+     * If {@code strStartIndex} is negative, the search starts from index 0. An empty search
+     * matches at the start index, including the end of the string. A start index beyond
+     * the end always returns {@code -1}, even for an empty search.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

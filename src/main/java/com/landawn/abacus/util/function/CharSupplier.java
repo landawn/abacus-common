@@ -65,7 +65,7 @@ public interface CharSupplier extends Throwables.CharSupplier<RuntimeException> 
         char ch;
 
         do {
-            ch = (char) random.nextInt(Util.CHAR_MOD);
+            ch = (char) random.nextInt(Character.MAX_VALUE + 1);
         } while (!Character.isDefined(ch));
 
         return ch;

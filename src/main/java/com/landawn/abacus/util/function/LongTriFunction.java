@@ -26,7 +26,7 @@ import com.landawn.abacus.util.cs;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * LongTriFunction<String> formatter = (a, b, c) ->
- *     String.format("(%d, %d, %d)", a, b, c);
+ *     String.format(Locale.ROOT, "(%d, %d, %d)", a, b, c);
  * String result = formatter.apply(10L, 20L, 30L);   // returns "(10, 20, 30)"
  *
  * LongTriFunction<Long> median = (a, b, c) -> {

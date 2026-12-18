@@ -41,8 +41,10 @@ public interface ObjFloatConsumer<T> extends Throwables.ObjFloatConsumer<T, Runt
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjFloatConsumer<FloatBuffer> addToBuffer = (buffer, value) -> buffer.put(value);
-     * ObjFloatConsumer<Statistics> updateStats = (stats, value) -> stats.addSample(value);
+     * FloatBuffer buffer = FloatBuffer.allocate(4);
+     * ObjFloatConsumer<FloatBuffer> append = FloatBuffer::put;
+     * append.accept(buffer, 2.5f);
+     * buffer.get(0);   // 2.5f
      * }</pre>
      *
      * @param t the first input argument
@@ -60,10 +62,10 @@ public interface ObjFloatConsumer<T> extends Throwables.ObjFloatConsumer<T, Runt
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjFloatConsumer<Statistics> sample = (s, v) -> s.addSample(v);
-     * ObjFloatConsumer<Statistics> log = (s, v) -> System.out.println("sample=" + v);
-     * ObjFloatConsumer<Statistics> both   = sample.andThen(log);
-     * both.accept(stats, 1.5f);
+     * FloatSummaryStatistics stats = new FloatSummaryStatistics();
+     * ObjFloatConsumer<FloatSummaryStatistics> sample = FloatSummaryStatistics::accept;
+     * ObjFloatConsumer<FloatSummaryStatistics> report = (s, value) -> System.out.println(s.getCount());
+     * sample.andThen(report).accept(stats, 1.5f);   // prints 1
      * }</pre>
      *
      * @param after the operation to perform after this operation.

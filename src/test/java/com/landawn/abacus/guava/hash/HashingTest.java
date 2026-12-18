@@ -2,6 +2,7 @@ package com.landawn.abacus.guava.hash;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -32,6 +33,22 @@ public class HashingTest extends TestBase {
             assertEquals(com.google.common.hash.Hashing.combineOrdered(prefix), Hashing.combineOrdered(() -> ordered));
             assertEquals(com.google.common.hash.Hashing.combineUnordered(prefix), Hashing.combineUnordered(() -> unordered));
         }
+    }
+
+    @Test
+    public void commonFactoriesReuseFunctionsAndMatchGuava() {
+        for (final int bits : new int[] { 1, 31, 32, 33, 64, 96, 127, 128, 129 }) {
+            final HashFunction hash = Hashing.goodFastHash(bits);
+            assertEquals(com.google.common.hash.Hashing.goodFastHash(bits).hashBytes(DATA), hash.hash(DATA));
+            if (bits <= 128) {
+                assertSame(Hashing.goodFastHash(bits <= 32 ? 32 : 128), hash);
+            }
+        }
+
+        assertSame(Hashing.murmur3_32(), Hashing.murmur3_32(0));
+        assertSame(Hashing.murmur3_128(), Hashing.murmur3_128(0));
+        assertEquals(com.google.common.hash.Hashing.murmur3_32_fixed(0).hashBytes(DATA), Hashing.murmur3_32(0).hash(DATA));
+        assertEquals(com.google.common.hash.Hashing.murmur3_128(0).hashBytes(DATA), Hashing.murmur3_128(0).hash(DATA));
     }
 
     @Test

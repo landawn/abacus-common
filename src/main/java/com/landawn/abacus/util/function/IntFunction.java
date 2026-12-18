@@ -87,8 +87,8 @@ public interface IntFunction<R> extends Throwables.IntFunction<R, RuntimeExcepti
     }
 
     /**
-     * Returns a function that always returns its input argument as an {@link Integer}.
-     * This is equivalent to the {@link #BOX} function.
+     * Returns the shared {@link #BOX} function, which boxes its {@code int} argument without changing its value.
+     * Use {@link IntUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -101,10 +101,10 @@ public interface IntFunction<R> extends Throwables.IntFunction<R, RuntimeExcepti
      * Integer value = step.apply(7);   // Returns 7
      * }</pre>
      *
-     * @return a function that always returns its input argument boxed as an {@link Integer}
+     * @return the shared boxing function
      */
     static IntFunction<Integer> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

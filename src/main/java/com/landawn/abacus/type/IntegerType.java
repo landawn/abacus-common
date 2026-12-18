@@ -95,17 +95,7 @@ public final class IntegerType extends AbstractIntegerType {
     @MayReturnNull
     @Override
     public Integer get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
-        final Object result = rs.getObject(columnIndex);
-
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Integer) {
-            return (Integer) result;
-        } else if (result instanceof Number) {
-            return Numbers.toInt(result);
-        } else {
-            return Numbers.toInt(result.toString());
-        }
+        return fromColumn(rs.getObject(columnIndex));
     }
 
     /**
@@ -126,16 +116,14 @@ public final class IntegerType extends AbstractIntegerType {
     @MayReturnNull
     @Override
     public Integer get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
-        final Object result = rs.getObject(columnName);
+        return fromColumn(rs.getObject(columnName));
+    }
 
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Integer) {
-            return (Integer) result;
-        } else if (result instanceof Number) {
-            return Numbers.toInt(result);
-        } else {
-            return Numbers.toInt(result.toString());
+    private static Integer fromColumn(final Object value) {
+        if (value == null || value instanceof Integer) {
+            return (Integer) value;
         }
+
+        return Numbers.toInt(value);
     }
 }

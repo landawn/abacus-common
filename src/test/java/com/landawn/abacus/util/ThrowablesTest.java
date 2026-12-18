@@ -15,11 +15,14 @@ import java.io.IOException;
 import java.io.Reader;
 import java.io.StringReader;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1470,6 +1473,62 @@ public class ThrowablesTest extends ThrowablesTestSupport {
     }
 
     @Test
+    public void rejectedFallbackUsesTheCauseObservedBeforeCallingThePredicate() {
+        for (final boolean interrupted : new boolean[] { false, true }) {
+            for (final boolean useSupplier : new boolean[] { false, true }) {
+                final AtomicInteger observations = new AtomicInteger();
+                final RuntimeException ordinary = new IllegalStateException();
+                final InterruptedException stop = new InterruptedException();
+                final Throwable observed = interrupted ? stop : ordinary;
+                final InvocationTargetException inner = new InvocationTargetException(observed) {
+                    @Override
+                    public Throwable getCause() {
+                        return observations.getAndIncrement() == 0 ? observed : interrupted ? ordinary : stop;
+                    }
+                };
+                final UndeclaredThrowableException failure = new UndeclaredThrowableException(inner);
+                final Throwables.Callable<String, Throwable> action = () -> {
+                    throw failure;
+                };
+                final java.util.function.Predicate<Throwable> reject = e -> {
+                    assertSame(failure, e);
+                    assertEquals(interrupted, Thread.interrupted());
+                    return false;
+                };
+
+                try {
+                    final RuntimeException actual = useSupplier
+                            ? assertThrows(RuntimeException.class, () -> Throwables.<String> call(action, reject, () -> "fallback"))
+                            : assertThrows(RuntimeException.class, () -> Throwables.call(action, reject, "fallback"));
+                    assertSame(observed, interrupted ? actual.getCause() : actual);
+                    assertEquals(interrupted, Thread.currentThread().isInterrupted());
+                    assertEquals(1, observations.get());
+                } finally {
+                    Thread.interrupted();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void cyclicExecutionWrappersAreReadOnlyOnceWhenRejectingFallbacks() {
+        final AtomicInteger observations = new AtomicInteger();
+        final ExecutionException cycle = new ExecutionException() {
+            @Override
+            public Throwable getCause() {
+                observations.incrementAndGet();
+                return this;
+            }
+        };
+        final RuntimeException converted = assertThrows(RuntimeException.class, () -> Throwables.call(() -> {
+            throw cycle;
+        }, e -> false, "fallback"));
+        assertSame(cycle, converted.getCause());
+        assertEquals(1, observations.get());
+        assertFalse(Thread.currentThread().isInterrupted());
+    }
+
+    @Test
     public void testRun_NoFallbackOverloadsRestoreInterruptedStatusBeforeThrowing() {
         final Throwables.Runnable<InterruptedException> interruptedRun = () -> {
             throw new InterruptedException("stop");
@@ -2163,11 +2222,13 @@ public class ThrowablesTest extends ThrowablesTestSupport {
     }
 
     private static void assertNoNonNullReferenceFields(final Object target) throws IllegalAccessException {
-        for (final Field field : target.getClass().getDeclaredFields()) {
-            assertFalse(field.isSynthetic(), "Lifecycle/static iterator wrapper must not retain synthetic outer captures: " + field);
-            if (!field.getType().isPrimitive()) {
-                field.setAccessible(true);
-                assertNull(field.get(target), "Field should be released (null): " + field);
+        for (Class<?> type = target.getClass(); type != Object.class; type = type.getSuperclass()) {
+            for (final Field field : type.getDeclaredFields()) {
+                assertFalse(field.isSynthetic(), "Lifecycle/static iterator wrapper must not retain synthetic outer captures: " + field);
+                if (!field.getType().isPrimitive()) {
+                    field.setAccessible(true);
+                    assertNull(field.get(target), "Field should be released (null): " + field);
+                }
             }
         }
     }

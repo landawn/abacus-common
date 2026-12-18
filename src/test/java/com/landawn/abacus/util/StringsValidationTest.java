@@ -1,6 +1,5 @@
 package com.landawn.abacus.util;
 
-import static com.landawn.abacus.util.Strings.substring;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,15 +15,27 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
-import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Test;
 
 /** Strings validation contracts, including regression cases. */
 public class StringsValidationTest extends StringsTestSupport {
+
+    @Test
+    void identifierChecksUseTheSpellingRecognizedByJavac() {
+        assertFalse(Strings.isValidJavaIdentifier("cl\u200Bass"));
+        assertFalse(Strings.isValidJavaIdentifier("tr\u0000\u200Bue"));
+        assertFalse(Strings.isValidJavaIdentifier("_\u200B"));
+        assertTrue(Strings.isValidJavaIdentifier("re\u200Bcord"));
+        assertFalse(Strings.isValidJavaTypeIdentifier(new StringBuilder("re\u200Bcord")));
+        assertTrue(Strings.isValidJavaTypeIdentifier("re\u200Bcord1"));
+        assertEquals("foo", Strings.javaIdentifierSpelling("f\u200Bo\uDB40\uDC01o\u0000"));
+        assertEquals("class", Strings.javaIdentifierSpelling("cl\u200Bass"));
+        assertEquals("", Strings.javaIdentifierSpelling(""));
+        assertNull(Strings.javaIdentifierSpelling(null));
+    }
 
     // B1 : isValidJavaIdentifier and the JLS 17 restricted identifiers
     private static final String[] RESTRICTED = { "permits", "record", "sealed", "var", "yield" };

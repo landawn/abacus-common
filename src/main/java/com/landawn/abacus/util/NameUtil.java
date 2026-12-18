@@ -23,24 +23,13 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 
 /**
- * A utility class for efficient string name management and conversion between
- * simple names and canonical names.
+ * Shares short names and splits qualified names at the last dot.
  *
- * <p>This class provides caching mechanisms to optimize memory usage when working
- * with frequently used string names, particularly useful for property names,
- * field names, and other identifiers in object mapping and serialization contexts.</p>
+ * <p>The number and length of cached names are bounded. A name longer than
+ * {@value #MAX_CACHED_NAME_LENGTH} UTF-16 code units is parsed normally but is
+ * never interned or kept as a cache key. A shorter component can still be shared.</p>
  *
- * <p>The utility maintains several internal caches:</p>
- * <ul>
- *   <li>Cached name pool - for frequently used string names</li>
- *   <li>Simple name pool - for extracted simple names from canonical names</li>
- *   <li>Parent name pool - for parent portions of canonical names</li>
- * </ul>
- *
- * <p><strong>Note:</strong> This class is marked as {@code @Internal} and is not
- * intended for direct use by client code. It's designed for internal framework use.</p>
- *
- * <p>Example of name structures:</p>
+ * <p>For example, the parts of a property name are</p>
  * <pre>{@code
  * String canonicalName = "com.example.Person.firstName";
  * String parentName = "com.example.Person";
@@ -55,6 +44,10 @@ public final class NameUtil {
 
     @SuppressWarnings("deprecation")
     static final int POOL_SIZE = InternalUtil.POOL_SIZE;
+
+    // Each pool lives as long as this class. Bounding only its entry count would still
+    // allow a few very long property paths to retain most of the heap.
+    private static final int MAX_CACHED_NAME_LENGTH = 512;
 
     private static final Map<String, String> cachedNamePool = new ConcurrentCacheMap<>(POOL_SIZE);
 
@@ -89,16 +82,14 @@ public final class NameUtil {
      *         (including when {@code str} is {@code null})
      */
     public static boolean isCachedName(final String str) {
-        return cachedNamePool.containsKey(str);
+        return str != null && str.length() <= MAX_CACHED_NAME_LENGTH && cachedNamePool.containsKey(str);
     }
 
     /**
      * Retrieves a cached version of the specified string, caching it if necessary.
      *
-     * <p>If the string is not already in the cache, it will be added (if space permits)
-     * and then returned. This ensures that frequently used strings share the same
-     * reference, reducing memory usage. If {@code str} is {@code null}, {@code null}
-     * is returned.</p>
+     * <p>Repeated lookups of a cached name yield the same reference. If the name is
+     * too long to cache or no space remains, a miss returns the original argument.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -111,33 +102,15 @@ public final class NameUtil {
      */
     @MayReturnNull
     public static String getCachedName(final String str) {
-        if (str == null) {
-            return null;
-        }
-
-        // Capture full-state before probing cachedNamePool so a miss observed after the pool became full
-        // cannot miss a concurrently added entry and avoids acquiring the pool monitor.
-        final boolean wasFull = isCachedNamePoolFull;
-        String cachedString = cachedNamePool.get(str);
-
-        if (cachedString == null) {
-            cachedString = wasFull ? str : cacheName(str, false);
-        }
-
-        return cachedString;
+        return cacheName(str, false);
     }
 
     /**
      * Caches the specified name string in the internal pool.
      *
-     * <p>When there is available space in the pool (and, depending on {@code force},
-     * the name is not already present), the string is interned via
-     * {@link String#intern()} and added to the cache pool. If an equal name is already
-     * cached and {@code force} is {@code false}, the existing canonical instance is
-     * returned. If the pool is already full, an existing canonical instance is still
-     * returned when present; otherwise the name is returned unchanged. The {@code force}
-     * parameter requests replacement of an existing entry with the interned instance when
-     * the pool has capacity.</p>
+     * <p>The pool stores the result of {@link String#intern()} for names up to
+     * {@value #MAX_CACHED_NAME_LENGTH} UTF-16 code units long. Longer names pass through
+     * unchanged, even with {@code force}. A full pool still returns existing entries.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -153,10 +126,12 @@ public final class NameUtil {
      */
     @MayReturnNull
     public static String cacheName(String name, final boolean force) {
-        if (name == null) {
-            return null;
+        if (name == null || name.length() > MAX_CACHED_NAME_LENGTH) {
+            return name;
         }
 
+        // Read the publication flag before probing. Seeing a full pool means the
+        // following lookup includes the last insert and can safely skip the lock.
         final boolean wasFull = isCachedNamePoolFull;
         final String existing = cachedNamePool.get(name);
 
@@ -171,9 +146,7 @@ public final class NameUtil {
         synchronized (cachedNamePool) {
             final String cachedName = cachedNamePool.get(name);
 
-            // Always return the canonical cached instance when one already exists. Besides making
-            // cacheName itself consistent, this closes the race in getCachedName where another
-            // thread can populate the pool between its initial get and this synchronized block.
+            // A competing cache miss may have installed the name by now.
             if (cachedName != null && !force) {
                 return cachedName;
             }
@@ -230,11 +203,20 @@ public final class NameUtil {
         N.checkArgNotNull(parentName, cs.parentName);
         N.checkArgNotNull(name, cs.name);
 
-        final int parentLen = parentName.length();
+        return !parentName.isEmpty() && hasParent(parentName, name);
+    }
 
-        // Guard parentLen > 0 because getParentName returns "" as the "no parent" sentinel (e.g. for ".hidden").
-        return parentLen > 0 && name.length() > parentLen && name.charAt(parentLen) == SK._PERIOD && name.startsWith(parentName)
-                && name.indexOf(SK._PERIOD, parentLen + 1) < 0;
+    // Entity APIs historically treat ".id" as "id" for an unnamed entity. The public
+    // isCanonicalName method requires a nonempty parent and therefore cannot handle this case.
+    static String simplePropertyName(final String entityName, final String propName) {
+        return hasParent(entityName, propName) ? getSimpleName(propName) : propName;
+    }
+
+    private static boolean hasParent(final String entityName, final String propName) {
+        final int prefixLength = entityName.length();
+
+        return propName.length() > prefixLength && propName.charAt(prefixLength) == SK._PERIOD && propName.startsWith(entityName)
+                && propName.indexOf(SK._PERIOD, prefixLength + 1) < 0;
     }
 
     /**
@@ -244,7 +226,7 @@ public final class NameUtil {
      * For example, from "com.example.Person.firstName", this method returns "firstName".
      * If the name contains no dots, it returns the name as-is.</p>
      *
-     * <p>The result is cached for efficient repeated access.</p>
+     * <p>Short names may be cached for repeated use.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -260,25 +242,7 @@ public final class NameUtil {
      * @throws IllegalArgumentException if {@code name} is {@code null}
      */
     public static String getSimpleName(final String name) throws IllegalArgumentException {
-        N.checkArgNotNull(name, cs.name);
-
-        String simplePropName = simpleNamePool.get(name);
-
-        if (simplePropName == null) {
-            final int idx = name.lastIndexOf(SK._PERIOD);
-
-            if (idx < 0) {
-                simplePropName = getCachedName(name);
-            } else {
-                simplePropName = getCachedName(name.substring(idx + 1));
-            }
-
-            if (simpleNamePool.size() < POOL_SIZE) {
-                simpleNamePool.put(idx < 0 ? simplePropName : name, simplePropName);
-            }
-        }
-
-        return simplePropName;
+        return namePart(name, false);
     }
 
     /**
@@ -289,7 +253,7 @@ public final class NameUtil {
      * "com.example.Person". If the name contains no dots or only a leading dot,
      * it returns an empty string.</p>
      *
-     * <p>The result is cached for efficient repeated access.</p>
+     * <p>Short names may be cached for repeated use.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -309,24 +273,38 @@ public final class NameUtil {
      * @throws IllegalArgumentException if {@code name} is {@code null}
      */
     public static String getParentName(final String name) throws IllegalArgumentException {
+        return namePart(name, true);
+    }
+
+    private static String namePart(final String name, final boolean parent) {
         N.checkArgNotNull(name, cs.name);
 
-        String parentName = parentNamePool.get(name);
+        final Map<String, String> pool = parent ? parentNamePool : simpleNamePool;
+        final boolean cacheable = name.length() <= MAX_CACHED_NAME_LENGTH;
 
-        if (parentName == null) {
-            final int index = name.lastIndexOf(SK._PERIOD);
-
-            if (index < 1) {
-                parentName = Strings.EMPTY;
-            } else {
-                parentName = NameUtil.getCachedName(name.substring(0, index));
-            }
-
-            if (parentNamePool.size() < POOL_SIZE) {
-                parentNamePool.put(name, parentName);
+        if (cacheable) {
+            final String cached = pool.get(name);
+            if (cached != null) {
+                return cached;
             }
         }
 
-        return parentName;
+        final int index = name.lastIndexOf(SK._PERIOD);
+        if (index < 0 || (parent && index == 0)) {
+            // Simple names need only the canonical pool.
+            return parent ? Strings.EMPTY : getCachedName(name);
+        }
+
+        final String part = getCachedName(parent ? name.substring(0, index) : name.substring(index + 1));
+        if (cacheable && pool.size() < POOL_SIZE) {
+            synchronized (pool) {
+                if (pool.size() < POOL_SIZE) {
+                    final String existing = pool.putIfAbsent(name, part);
+                    return existing == null ? part : existing;
+                }
+            }
+        }
+
+        return part;
     }
 }

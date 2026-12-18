@@ -21,6 +21,7 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.util.Tuple.Tuple0;
@@ -36,78 +37,21 @@ import com.landawn.abacus.util.Tuple.Tuple9;
 import com.landawn.abacus.util.u.Optional;
 
 /**
- * A comprehensive utility class for creating and managing structurally immutable, fixed-size tuples that can contain
- * between 0 and 9 elements of potentially different types. This class provides a type-safe alternative
- * to arrays or collections when you need to group a fixed number of heterogeneous values together,
- * particularly useful for returning multiple values from methods without creating dedicated classes.
+ * An ordered group of zero to nine values. Each position has its own type and a
+ * public final field, starting with {@code _1}. Positions may hold {@code null}.
+ * Immutability is shallow. Mutable elements are shared, so changing them can affect
+ * equality, hashing and safe use across threads.
  *
- * <p>Tuples represent ordered collections of elements where each position has a specific type and meaning.
- * Unlike arrays or lists, tuples have compile-time known sizes and can contain elements of different types
- * at each position. This makes them ideal for scenarios where you need structured data without the
- * overhead of creating custom classes or records.</p>
+ * <p>Use {@code Tuple.of(...)} when the arity is known at compile time. For a
+ * runtime arity, {@link #fromArray(Object[])} and {@link #fromCollection(Collection)}
+ * return a {@code Tuple<?>}, including a shared {@link Tuple0} for empty input.
+ * Consider a record when the positions need names. The eight- and nine-argument
+ * factories are deprecated.</p>
  *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Type Safety:</b> Each tuple position has a specific generic type, preventing type errors at compile time</li>
- *   <li><b>Structural Immutability:</b> Tuple positions cannot be reassigned; referenced element objects may still be mutable</li>
- *   <li><b>Fixed Size:</b> Compile-time known arity from 0 to 9 elements with specialized implementations</li>
- *   <li><b>Heterogeneous Elements:</b> Each position can contain a different type, unlike homogeneous collections</li>
- *   <li><b>Memory Efficient:</b> Optimized implementations for each arity with minimal overhead</li>
- *   <li><b>Null Safe:</b> Elements can be {@code null}, with proper {@code null} handling throughout the API</li>
- *   <li><b>Functional Programming:</b> Integration with functional programming patterns and lambda expressions</li>
- *   <li><b>Conversion Support:</b> Easy conversion to/from collections, arrays, and other data structures</li>
- * </ul>
+ * <p>{@link #accept}, {@link #map} and {@link #filter} pass the whole tuple to a callback.
+ * {@link Tuple2} and {@link Tuple3} also provide overloads that pass each field as a
+ * separate argument. {@link #forEach} visits individual elements in order.</p>
  *
- * <p><b>⚠️ IMPORTANT - Immutable Design:</b></p>
- * <ul>
- *   <li>This class implements {@link Immutable}; its tuple positions cannot be reassigned after construction</li>
- *   <li>All tuple elements are final fields set only during construction</li>
- *   <li>Immutability is shallow: referenced element objects are neither copied nor frozen</li>
- *   <li>Thread safety therefore also depends on the thread-safety and usage of the contained elements</li>
- *   <li>No operation reassigns a tuple position; transformations such as {@code reversed()} create new tuples</li>
- * </ul>
- *
- * <p><b>Design Philosophy:</b></p>
- * <ul>
- *   <li><b>Simplicity Over Complexity:</b> Provides simple, straightforward access to tuple elements</li>
- *   <li><b>Type Safety Over Flexibility:</b> Compile-time type checking prevents runtime errors</li>
- *   <li><b>Performance Over Convenience:</b> Optimized implementations for each tuple size</li>
- *   <li><b>Structural Immutability Over Mutability:</b> Prevents reassignment of tuple positions</li>
- *   <li><b>Explicitness Over Magic:</b> Clear, numbered field access rather than reflection-based access</li>
- * </ul>
- *
- * <p><b>Tuple Hierarchy and Specializations:</b></p>
- * <ul>
- *   <li><b>{@link Tuple0}:</b> the empty tuple (unit type). It has no public factory &mdash; a shared
- *       instance is produced by {@link #fromArray(Object[])} / {@link #fromCollection(Collection)} for
- *       empty input &mdash; but the type is public so that a {@code switch} over this
- *       {@code sealed} hierarchy can be exhaustive</li>
- *   <li><b>{@link Tuple1}:</b> Single element tuple, equivalent to a typed container</li>
- *   <li><b>{@link Tuple2}:</b> Two-element tuple, similar to {@link Pair} but with numbered access</li>
- *   <li><b>{@link Tuple3}:</b> Three-element tuple, similar to {@link Triple} but with numbered access</li>
- *   <li><b>{@link Tuple4} - {@link Tuple7}:</b> Standard multi-element tuples for common use cases.
- *       These arities offer only the whole-tuple {@code accept}/{@code map}/{@code filter} inherited
- *       from {@code Tuple}; element-wise overloads exist only for {@link Tuple2} (bi-) and
- *       {@link Tuple3} (tri-)</li>
- *   <li><b>{@link Tuple8} - {@link Tuple9}:</b> Large tuples whose factory methods are deprecated; consider using custom classes</li>
- * </ul>
- *
- * <p><b>Generic Type Parameter:</b></p>
- * <ul>
- *   <li><b>{@code TP}:</b> Self-type parameter representing the concrete tuple type (CRTP pattern)</li>
- *   <li><b>Purpose:</b> Enables type-safe method chaining and inheritance while maintaining specific tuple types</li>
- *   <li><b>Pattern:</b> Each concrete tuple class extends {@code Tuple<ConcreteType>} (e.g., {@code Tuple3<T1,T2,T3> extends Tuple<Tuple3<T1,T2,T3>>})</li>
- * </ul>
- *
- * <p><b>Element Access Pattern:</b></p>
- * <ul>
- *   <li><b>Numbered Fields:</b> Elements accessed via public final fields {@code _1, _2, _3, ...}</li>
- *   <li><b>1-Based Indexing:</b> Field names start from {@code _1} for the first element</li>
- *   <li><b>Direct Access:</b> No getter methods needed, fields are directly accessible</li>
- *   <li><b>Type Safety:</b> Each field has the exact type specified in the generic parameters</li>
- * </ul>
- *
- * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
  * // Creating tuples of different sizes
  * Tuple1<String> single = Tuple.of("value");
@@ -183,85 +127,11 @@ import com.landawn.abacus.util.u.Optional;
  *       taking the time required by the corresponding element's {@code equals()} implementation</li>
  * </ul>
  *
- * <p><b>Equality:</b> Tuple elements are compared with {@link N#equals(Object, Object)} and
- * hashed with {@link N#hashCode(Object)} ({@link java.util.Objects#equals}/{@code hashCode}).
- * Array-valued elements therefore use identity semantics, not content equality. Note that
- * {@code toString()} does not follow suit: it renders an array element by its <em>contents</em>, so
- * two tuples holding distinct but equal-content arrays print identically while comparing unequal.
- * Wrap array elements in a list, or compare them with {@link N#deepEquals(Object, Object)}, when
- * content equality is wanted.</p>
- *
- * <p><b>Thread Safety:</b></p>
- * <ul>
- *   <li><b>Immutable Fields:</b> All element fields are final and set only during construction</li>
- *   <li><b>Safe Publication:</b> Final fields safely publish the element references when the tuple itself is safely obtained</li>
- *   <li><b>Concurrent Access:</b> Safe when the contained elements are immutable or are otherwise accessed safely</li>
- *   <li><b>No Element Synchronization:</b> Tuples do not coordinate concurrent access to mutable contained objects</li>
- * </ul>
- *
- * <p><b>Memory Management:</b></p>
- * <ul>
- *   <li><b>Efficient Allocation:</b> Small object size with minimal memory footprint</li>
- *   <li><b>Reference Retention:</b> A tuple strongly references each element for as long as the tuple remains reachable</li>
- *   <li><b>Reuse:</b> A tuple can be cached or shared when doing so is also safe for its contained elements</li>
- * </ul>
- *
- * <p><b>Comparison with Alternative Approaches:</b></p>
- * <ul>
- *   <li><b>vs. Custom Classes:</b> Tuples avoid boilerplate but sacrifice named fields and domain meaning</li>
- *   <li><b>vs. Arrays:</b> Tuples provide type safety and heterogeneous elements vs. homogeneous arrays</li>
- *   <li><b>vs. Collections:</b> Tuples have fixed size and direct access vs. dynamic collections</li>
- *   <li><b>vs. Records (Java 16+):</b> Records provide named fields but tuples offer positional access patterns</li>
- *   <li><b>vs. Pair/Triple:</b> Tuples use numbered access vs. named fields, supporting larger arities</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use tuples for temporary grouping of 2-7 related values</li>
- *   <li>Prefer custom classes or records for domain objects with meaningful field names</li>
- *   <li>Use {@link Pair} or {@link Triple} when semantic meaning is more important than arity flexibility</li>
- *   <li>Document the meaning of each tuple position when not obvious from context</li>
- *   <li>Consider using records for Java 16+ projects when you need named fields</li>
- *   <li>Use tuple conversion methods ({@code Tuple.toList(...)}) when you need to process elements uniformly</li>
- *   <li>Leverage the type system to prevent mixing up tuple element order</li>
- * </ul>
- *
- * <p><b>Common Anti-Patterns to Avoid:</b></p>
- * <ul>
- *   <li>Using large tuples (8+ elements) instead of proper domain classes</li>
- *   <li>Creating tuples with unclear or undocumented element meanings</li>
- *   <li>Using tuples for long-term data storage instead of proper domain modeling</li>
- *   <li>Mixing up element order when creating or accessing tuple elements</li>
- *   <li>Using tuples when a simple array or collection would be more appropriate</li>
- *   <li>Ignoring type safety by using Object types instead of specific generics</li>
- * </ul>
- *
- * <p><b>Integration with Other Utilities:</b></p>
- * <ul>
- *   <li><b>{@link Pair}:</b> Specialized two-element container with named fields (left/right)</li>
- *   <li><b>{@link Triple}:</b> Specialized three-element container with named fields (left/middle/right)</li>
- *   <li><b>{@link Result}:</b> Can be converted to tuple for success/failure handling</li>
- *   <li><b>{@link Optional}:</b> Individual tuple elements can be wrapped in Optional for {@code null} safety</li>
- *   <li><b>Collections API:</b> Seamless conversion to/from lists and other collections</li>
- * </ul>
- *
- * <p><b>Design Patterns and Use Cases:</b></p>
- * <ul>
- *   <li><b>Multiple Return Values:</b> Returning multiple values from methods without custom classes</li>
- *   <li><b>Functional Programming:</b> Intermediate values in functional transformation pipelines</li>
- *   <li><b>Data Processing:</b> Grouping related values during stream processing operations</li>
- *   <li><b>Configuration Bundles:</b> Grouping related configuration parameters temporarily</li>
- *   <li><b>Coordinate Systems:</b> Representing points, vectors, or geometric data</li>
- *   <li><b>Database Results:</b> Representing query results with multiple columns</li>
- * </ul>
- *
- * <p><b>Arity Considerations:</b></p>
- * <ul>
- *   <li><b>Tuples 0-3:</b> Generally acceptable for most use cases</li>
- *   <li><b>Tuples 4-7:</b> Consider whether a custom class would be more appropriate</li>
- *   <li><b>Tuples 8-9:</b> Factory methods deprecated - strongly consider using custom classes or records</li>
- *   <li><b>Large Tuples:</b> Become difficult to understand and maintain without field names</li>
- * </ul>
+ * <p>Each position uses {@link Objects#equals(Object, Object)} for equality and
+ * {@link Objects#hashCode(Object)} for hashing. Arrays compare by identity.
+ * Since {@code toString()} displays array contents, two unequal tuples can
+ * print identically when their arrays contain the same elements.
+ * Use {@link N#deepEquals(Object, Object) N.deepEquals} to compare the contents of two arrays.</p>
  *
  * <p><b>Usage Examples: Data Processing Pipeline</b></p>
  * <pre>{@code
@@ -355,7 +225,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
     /**
      * Checks if this tuple contains the specified value.
      *
-     * <p>The comparison is performed using object equality (via {@code N.equals()}, which handles {@code null} values).
+     * <p>The comparison is performed using object equality (via {@code Objects.equals()}, which handles {@code null} values).
      * The method checks each element in order and returns {@code true} as soon as a match is found.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -392,10 +262,10 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
     /**
      * Returns an array containing all elements of this tuple, using the specified array type.
      *
-     * <p>If the provided array is large enough to hold all elements, it is used directly to store
-     * the tuple elements at positions {@code 0..arity()-1}; any positions beyond the tuple's
-     * elements are left unchanged. Otherwise, a new array of the same runtime type with length
-     * equal to the tuple's arity is allocated.</p>
+     * <p>If {@code a} is large enough, the method fills the first {@link #arity()} positions
+     * in order and leaves the remaining positions unchanged. If an element cannot be stored,
+     * preceding positions have already been written. A smaller array is left untouched and
+     * the method allocates an array of the same runtime type with exactly the required length.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -408,15 +278,20 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
      * }</pre>
      *
      * @param <A> the component type of the array to contain the tuple elements.
-     * @param a the array into which the elements of this tuple are to be stored, if it is big enough;
-     *          otherwise, a new array of the same runtime type is allocated for this purpose.
-     * @return an array containing all elements of this tuple.
+     * @param a the destination or the template for a larger array.
+     * @return {@code a} if large enough, otherwise a new array of the same runtime type.
      * @throws NullPointerException if the specified array is {@code null}.
-     * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-     *         of the runtime type of every element in this tuple.
+     * @throws ArrayStoreException if an element is incompatible with the runtime component type of {@code a}.
      * @see #toArray()
      */
     public abstract <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException;
+
+    // Each fixed-size conversion overwrites all positions in a newly allocated array.
+    // Use the caller's actual component type, which can be narrower than A.
+    @SuppressWarnings("unchecked")
+    static <A> A[] arrayForElements(final A[] a, final int arity) {
+        return a.length >= arity ? a : (A[]) java.lang.reflect.Array.newInstance(a.getClass().getComponentType(), arity);
+    }
 
     /**
      * Performs the given action for each element of this tuple in order.
@@ -862,65 +737,27 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
      */
     @Beta
     public static Tuple<?> fromArray(final Object[] a) throws IllegalArgumentException {
-        final int len = a == null ? 0 : a.length;
-
-        if (len == 0) {
-            return Tuple0.EMPTY;
-        }
-
-        Tuple<?> result = null;
-
-        switch (len) {
-            case 1:
-                result = new Tuple1<>(a[0]);
-                break;
-
-            case 2:
-                result = new Tuple2<>(a[0], a[1]);
-                break;
-
-            case 3:
-                result = new Tuple3<>(a[0], a[1], a[2]);
-                break;
-
-            case 4:
-                result = new Tuple4<>(a[0], a[1], a[2], a[3]);
-                break;
-
-            case 5:
-                result = new Tuple5<>(a[0], a[1], a[2], a[3], a[4]);
-                break;
-
-            case 6:
-                result = new Tuple6<>(a[0], a[1], a[2], a[3], a[4], a[5]);
-                break;
-
-            case 7:
-                result = new Tuple7<>(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
-                break;
-
-            case 8:
-                result = new Tuple8<>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
-                break;
-
-            case 9:
-                result = new Tuple9<>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
-                break;
-
-            default:
-                throw new IllegalArgumentException("Too many elements (" + a.length + ") to fill in Tuple.");
-        }
-
-        return result;
+        return switch (a == null ? 0 : a.length) {
+            case 0 -> Tuple0.EMPTY;
+            case 1 -> new Tuple1<>(a[0]);
+            case 2 -> new Tuple2<>(a[0], a[1]);
+            case 3 -> new Tuple3<>(a[0], a[1], a[2]);
+            case 4 -> new Tuple4<>(a[0], a[1], a[2], a[3]);
+            case 5 -> new Tuple5<>(a[0], a[1], a[2], a[3], a[4]);
+            case 6 -> new Tuple6<>(a[0], a[1], a[2], a[3], a[4], a[5]);
+            case 7 -> new Tuple7<>(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+            case 8 -> new Tuple8<>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+            case 9 -> new Tuple9<>(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+            default -> throw new IllegalArgumentException("Too many elements (" + a.length + ") to fill in Tuple.");
+        };
     }
 
     /**
      * Creates a tuple from a collection of objects.
      *
-     * <p>The arity of the returned tuple matches the size of the collection and elements are taken in
-     * the order returned by its iterator, so the arity is only known at runtime. The declared return
-     * type is therefore {@code Tuple<?>}: cast it to the concrete arity you expect, which makes the
-     * assumption &mdash; and any {@link ClassCastException} &mdash; visible at the call site.</p>
+     * <p>Collections reporting more than nine elements are rejected before iteration.
+     * Otherwise the iterator determines both the arity and the order of the elements.
+     * For a concurrent collection the size check and iteration are separate operations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -936,7 +773,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
      * @param c the collection of objects to convert to a tuple, may be {@code null} or empty.
      * @return a tuple containing the collection elements in iteration order, or the shared empty tuple
      *         (arity 0) if the collection is {@code null} or empty; never {@code null}
-     * @throws IllegalArgumentException if the collection contains more than 9 elements.
+     * @throws IllegalArgumentException if the reported size is outside 0 to 9 or the iterator yields more than nine elements.
      * @implNote An 8- or 9-element collection produces a {@link Tuple8} / {@link Tuple9}. The matching
      *           {@code Tuple.of(...)} factories for those arities are deprecated in favour of a record
      *           or a dedicated class; prefer one of those for 8+ values.
@@ -944,11 +781,11 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
      */
     @Beta
     public static Tuple<?> fromCollection(final Collection<?> c) throws IllegalArgumentException {
-        final int len = c == null ? 0 : c.size();
-
-        if (len == 0) {
+        if (c == null) {
             return Tuple0.EMPTY;
         }
+
+        final int len = c.size();
 
         if (len < 0) {
             throw new IllegalArgumentException("Invalid collection size (" + len + ") to fill in Tuple.");
@@ -958,10 +795,57 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             throw new IllegalArgumentException("Too many elements (" + len + ") to fill in Tuple.");
         }
 
-        // Guard each step with hasNext() so a concurrent collection that shrinks or grows after size()
-        // never throws NoSuchElementException or silently drops trailing elements.
-        final Iterator<?> iter = c.iterator();
+        // These exact list implementations expose the same cells, in the same order,
+        // through indexed reads. A user-defined RandomAccess list need not do so.
+        if (InternalUtil.isIndexReadable(c) || c.getClass() == InternalUtil.COPIES_LIST) {
+            return fromList((List<?>) c, len);
+        }
 
+        // Use the iterator for the actual arity. Even a size of zero can be stale.
+        return fromIterator(c.iterator());
+    }
+
+    private static Tuple<?> fromList(final List<?> list, final int len) {
+        if (len == 0) {
+            return Tuple0.EMPTY;
+        }
+        final Object e1 = list.get(0);
+        if (len == 1) {
+            return new Tuple1<>(e1);
+        }
+        final Object e2 = list.get(1);
+        if (len == 2) {
+            return new Tuple2<>(e1, e2);
+        }
+        final Object e3 = list.get(2);
+        if (len == 3) {
+            return new Tuple3<>(e1, e2, e3);
+        }
+        final Object e4 = list.get(3);
+        if (len == 4) {
+            return new Tuple4<>(e1, e2, e3, e4);
+        }
+        final Object e5 = list.get(4);
+        if (len == 5) {
+            return new Tuple5<>(e1, e2, e3, e4, e5);
+        }
+        final Object e6 = list.get(5);
+        if (len == 6) {
+            return new Tuple6<>(e1, e2, e3, e4, e5, e6);
+        }
+        final Object e7 = list.get(6);
+        if (len == 7) {
+            return new Tuple7<>(e1, e2, e3, e4, e5, e6, e7);
+        }
+        final Object e8 = list.get(7);
+        if (len == 8) {
+            return new Tuple8<>(e1, e2, e3, e4, e5, e6, e7, e8);
+        }
+        final Object e9 = list.get(8);
+        return new Tuple9<>(e1, e2, e3, e4, e5, e6, e7, e8, e9);
+    }
+
+    private static Tuple<?> fromIterator(final Iterator<?> iter) {
         if (!iter.hasNext()) {
             return Tuple0.EMPTY;
         }
@@ -1406,6 +1290,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
     public static final class Tuple0 extends Tuple<Tuple0> {
 
         private static final Tuple0 EMPTY = new Tuple0();
+        private static final Object[] EMPTY_ARRAY = new Object[0];
 
         /**
          * Default constructor for serialization frameworks.
@@ -1503,7 +1388,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public Object[] toArray() {
-            return N.EMPTY_OBJECT_ARRAY;
+            return EMPTY_ARRAY;
         }
 
         /**
@@ -1527,9 +1412,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public <A> A[] toArray(final A[] a) throws NullPointerException {
-            // Tuple0 has no elements to store; per Tuple#toArray(A[]) the supplied array is returned
-            // unchanged. requireNonNull preserves the NullPointerException-on-null contract shared with Tuple1..Tuple9.
-            return N.requireNonNull(a);
+            return arrayForElements(a, 0);
         }
 
         /**
@@ -1552,8 +1435,6 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         @Override
         public <E extends Exception> void forEach(final Throwables.Consumer<? super Object, E> consumer) throws IllegalArgumentException, E {
             N.checkArgNotNull(consumer, cs.consumer);
-
-            // do nothing.
         }
 
         /**
@@ -1716,7 +1597,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind);
+            return Objects.equals(_1, valueToFind);
         }
 
         /**
@@ -1749,15 +1630,11 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          *          otherwise a new array of the same runtime type is allocated.
          * @return an array containing the single tuple element.
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of the element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 1) {
-                a = N.newArray(a.getClass().getComponentType(), 1);
-            }
-
+            a = arrayForElements(a, 1);
             final Object[] result = a;
             result[0] = _1;
 
@@ -1805,7 +1682,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             final int result = 1;
-            return prime * result + N.hashCode(_1);
+            return prime * result + Objects.hashCode(_1);
         }
 
         /**
@@ -1833,7 +1710,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple1<?> other) {
-                return N.equals(_1, other._1);
+                return Objects.equals(_1, other._1);
             }
 
             return false;
@@ -1913,7 +1790,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
      *     <tr>
      *       <td>Field access</td>
      *       <td>Direct field access: {@code t._1}, {@code t._2}</td>
-     *       <td>Named getters/setters: {@code left()}, {@code right()}, {@code getKey()}, {@code getValue()}</td>
+     *       <td>Read with {@code left()} and {@code right()}. Write with {@code setLeft} and {@code setRight}.</td>
      *     </tr>
      *     <tr>
      *       <td>Map.Entry interop</td>
@@ -1922,10 +1799,11 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
      *     </tr>
      *     <tr>
      *       <td>Functional/tuple API</td>
-     *       <td>Rich: {@link #accept accept(BiConsumer)}, {@link #map map(BiFunction)},
-     *           {@link #filter filter(BiPredicate)}, {@link #reversed()},
+     *       <td>{@link #accept(Throwables.BiConsumer) accept(BiConsumer)}, {@link #map(Throwables.BiFunction) map(BiFunction)},
+     *           {@link #filter(Throwables.BiPredicate) filter(BiPredicate)}, {@link #reversed()},
      *           {@link #toArray()}, {@code Tuple.toList(t)}, plus the shared {@link Tuple} hierarchy</td>
-     *       <td>Minimal: {@code map}, {@code filter}, {@code accept}, {@code forEach} (overloads accept either the two elements or the pair as a whole)</td>
+     *       <td>{@code map}, {@code filter} and {@code accept} take either both elements or the pair.
+     *           {@code forEach} visits each element in order.</td>
      *     </tr>
      *     <tr>
      *       <td>Hash/equals stability</td>
@@ -2042,7 +1920,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind);
         }
 
         /**
@@ -2075,15 +1953,11 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          *          otherwise a new array of the same runtime type is allocated.
          * @return an array containing the two tuple elements in order.
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of every element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 2) {
-                a = N.newArray(a.getClass().getComponentType(), 2);
-            }
-
+            a = arrayForElements(a, 2);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -2188,10 +2062,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          *     System.out.println(name + " is " + age + " years old"));
          * }</pre>
          *
-         * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-         * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-         * and a multi-argument form fits this overload and {@link Tuple#accept(Throwables.Consumer)} equally, so the call is
-         * ambiguous and does not compile. Disambiguate with a cast, e.g.
+         * <p>An overloaded method reference can be ambiguous with
+         * {@link Tuple#accept(Throwables.Consumer)}. Use a two-argument lambda
+         * or cast the reference to the desired interface, for example
          * {@code (Throwables.BiConsumer<T1, T2, RuntimeException>) Foo::bar}.</p>
          *
          * @param <E> the type of exception that the action may throw.
@@ -2220,10 +2093,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * String fullName = names.map((first, last) -> first + " " + last);
          * }</pre>
          *
-         * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-         * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-         * and a multi-argument form fits this overload and {@link Tuple#map(Throwables.Function)} equally, so the call is
-         * ambiguous and does not compile. Disambiguate with a cast, e.g.
+         * <p>An overloaded method reference can be ambiguous with
+         * {@link Tuple#map(Throwables.Function)}. Use a two-argument lambda
+         * or cast the reference to the desired interface, for example
          * {@code (Throwables.BiFunction<T1, T2, R, RuntimeException>) Foo::bar}.</p>
          *
          * @param <R> the type of the result of the bi-function.
@@ -2255,10 +2127,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * // Returns empty Optional
          * }</pre>
          *
-         * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-         * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-         * and a multi-argument form fits this overload and {@link Tuple#filter(Throwables.Predicate)} equally, so the call is
-         * ambiguous and does not compile. Disambiguate with a cast, e.g.
+         * <p>An overloaded method reference can be ambiguous with
+         * {@link Tuple#filter(Throwables.Predicate)}. Use a two-argument lambda
+         * or cast the reference to the desired interface, for example
          * {@code (Throwables.BiPredicate<T1, T2, RuntimeException>) Foo::bar}.</p>
          *
          * @param <E> the type of exception that the predicate may throw.
@@ -2294,8 +2165,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            return prime * result + N.hashCode(_2);
+            result = prime * result + Objects.hashCode(_1);
+            return prime * result + Objects.hashCode(_2);
         }
 
         /**
@@ -2323,7 +2194,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple2<?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2);
             }
 
             return false;
@@ -2403,14 +2274,15 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
      *     <tr>
      *       <td>Field access</td>
      *       <td>Direct field access: {@code t._1}, {@code t._2}, {@code t._3}</td>
-     *       <td>Named getters/setters: {@code left()}, {@code middle()}, {@code right()}</td>
+     *       <td>Read with {@code left()}, {@code middle()} and {@code right()}. Write with {@code setLeft}, {@code setMiddle} and {@code setRight}.</td>
      *     </tr>
      *     <tr>
      *       <td>Functional/tuple API</td>
-     *       <td>Rich: {@link #accept accept(TriConsumer)}, {@link #map map(TriFunction)},
-     *           {@link #filter filter(TriPredicate)}, {@link #reversed()},
+     *       <td>{@link #accept(Throwables.TriConsumer) accept(TriConsumer)}, {@link #map(Throwables.TriFunction) map(TriFunction)},
+     *           {@link #filter(Throwables.TriPredicate) filter(TriPredicate)}, {@link #reversed()},
      *           {@link #toArray()}, {@code Tuple.toList(t)}, plus the shared {@link Tuple} hierarchy</td>
-     *       <td>Minimal: {@code map}, {@code filter}, {@code accept}, {@code forEach} (overloads accept either the three elements or the triple as a whole)</td>
+     *       <td>{@code map}, {@code filter} and {@code accept} take either all three elements or the triple.
+     *           {@code forEach} visits each element in order.</td>
      *     </tr>
      *     <tr>
      *       <td>Hash/equals stability</td>
@@ -2499,7 +2371,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind) || N.equals(_3, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind) || Objects.equals(_3, valueToFind);
         }
 
         /**
@@ -2516,18 +2388,14 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * {@inheritDoc}
          *
          * @param <A> the component type of the array.
-         * @param a the array to fill.
-         * @return the filled array.
+         * @param a {@inheritDoc}
+         * @return {@inheritDoc}
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of every element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 3) {
-                a = N.newArray(a.getClass().getComponentType(), 3);
-            }
-
+            a = arrayForElements(a, 3);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -2604,10 +2472,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          *     System.out.println(name + " is " + age + " years old"));
          * }</pre>
          *
-         * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-         * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-         * and a multi-argument form fits this overload and {@link Tuple#accept(Throwables.Consumer)} equally, so the call is
-         * ambiguous and does not compile. Disambiguate with a cast, e.g.
+         * <p>An overloaded method reference can be ambiguous with
+         * {@link Tuple#accept(Throwables.Consumer)}. Use a three-argument lambda
+         * or cast the reference to the desired interface, for example
          * {@code (Throwables.TriConsumer<T1, T2, T3, RuntimeException>) Foo::bar}.</p>
          *
          * @param <E> the type of exception that the action may throw.
@@ -2635,10 +2502,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * // hex = "#FF8040"
          * }</pre>
          *
-         * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-         * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-         * and a multi-argument form fits this overload and {@link Tuple#map(Throwables.Function)} equally, so the call is
-         * ambiguous and does not compile. Disambiguate with a cast, e.g.
+         * <p>An overloaded method reference can be ambiguous with
+         * {@link Tuple#map(Throwables.Function)}. Use a three-argument lambda
+         * or cast the reference to the desired interface, for example
          * {@code (Throwables.TriFunction<T1, T2, T3, R, RuntimeException>) Foo::bar}.</p>
          *
          * @param <R> the type of the result of the tri-function.
@@ -2667,10 +2533,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * // rightTriangle.isPresent() == true
          * }</pre>
          *
-         * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-         * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-         * and a multi-argument form fits this overload and {@link Tuple#filter(Throwables.Predicate)} equally, so the call is
-         * ambiguous and does not compile. Disambiguate with a cast, e.g.
+         * <p>An overloaded method reference can be ambiguous with
+         * {@link Tuple#filter(Throwables.Predicate)}. Use a three-argument lambda
+         * or cast the reference to the desired interface, for example
          * {@code (Throwables.TriPredicate<T1, T2, T3, RuntimeException>) Foo::bar}.</p>
          *
          * @param <E> the type of exception that the predicate may throw.
@@ -2695,9 +2560,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            result = prime * result + N.hashCode(_2);
-            return prime * result + N.hashCode(_3);
+            result = prime * result + Objects.hashCode(_1);
+            result = prime * result + Objects.hashCode(_2);
+            return prime * result + Objects.hashCode(_3);
         }
 
         /**
@@ -2713,7 +2578,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple3<?, ?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2) && N.equals(_3, other._3);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2) && Objects.equals(_3, other._3);
             }
 
             return false;
@@ -2825,7 +2690,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind) || N.equals(_3, valueToFind) || N.equals(_4, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind) || Objects.equals(_3, valueToFind) || Objects.equals(_4, valueToFind);
         }
 
         /**
@@ -2842,18 +2707,14 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * {@inheritDoc}
          *
          * @param <A> the component type of the array.
-         * @param a the array to fill.
-         * @return the filled array.
+         * @param a {@inheritDoc}
+         * @return {@inheritDoc}
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of every element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 4) {
-                a = N.newArray(a.getClass().getComponentType(), 4);
-            }
-
+            a = arrayForElements(a, 4);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -2913,10 +2774,10 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            result = prime * result + N.hashCode(_2);
-            result = prime * result + N.hashCode(_3);
-            return prime * result + N.hashCode(_4);
+            result = prime * result + Objects.hashCode(_1);
+            result = prime * result + Objects.hashCode(_2);
+            result = prime * result + Objects.hashCode(_3);
+            return prime * result + Objects.hashCode(_4);
         }
 
         /**
@@ -2932,7 +2793,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple4<?, ?, ?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2) && N.equals(_3, other._3) && N.equals(_4, other._4);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2) && Objects.equals(_3, other._3) && Objects.equals(_4, other._4);
             }
 
             return false;
@@ -3045,8 +2906,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind) || N.equals(_3, valueToFind) || N.equals(_4, valueToFind)
-                    || N.equals(_5, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind) || Objects.equals(_3, valueToFind) || Objects.equals(_4, valueToFind)
+                    || Objects.equals(_5, valueToFind);
         }
 
         /**
@@ -3063,18 +2924,14 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * {@inheritDoc}
          *
          * @param <A> the component type of the array.
-         * @param a the array to fill.
-         * @return the filled array.
+         * @param a {@inheritDoc}
+         * @return {@inheritDoc}
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of every element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 5) {
-                a = N.newArray(a.getClass().getComponentType(), 5);
-            }
-
+            a = arrayForElements(a, 5);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -3137,11 +2994,11 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            result = prime * result + N.hashCode(_2);
-            result = prime * result + N.hashCode(_3);
-            result = prime * result + N.hashCode(_4);
-            return prime * result + N.hashCode(_5);
+            result = prime * result + Objects.hashCode(_1);
+            result = prime * result + Objects.hashCode(_2);
+            result = prime * result + Objects.hashCode(_3);
+            result = prime * result + Objects.hashCode(_4);
+            return prime * result + Objects.hashCode(_5);
         }
 
         /**
@@ -3157,7 +3014,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple5<?, ?, ?, ?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2) && N.equals(_3, other._3) && N.equals(_4, other._4) && N.equals(_5, other._5);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2) && Objects.equals(_3, other._3) && Objects.equals(_4, other._4)
+                        && Objects.equals(_5, other._5);
             }
 
             return false;
@@ -3275,8 +3133,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind) || N.equals(_3, valueToFind) || N.equals(_4, valueToFind) || N.equals(_5, valueToFind)
-                    || N.equals(_6, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind) || Objects.equals(_3, valueToFind) || Objects.equals(_4, valueToFind)
+                    || Objects.equals(_5, valueToFind) || Objects.equals(_6, valueToFind);
         }
 
         /**
@@ -3293,18 +3151,14 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * {@inheritDoc}
          *
          * @param <A> the component type of the array.
-         * @param a the array to fill.
-         * @return the filled array.
+         * @param a {@inheritDoc}
+         * @return {@inheritDoc}
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of every element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 6) {
-                a = N.newArray(a.getClass().getComponentType(), 6);
-            }
-
+            a = arrayForElements(a, 6);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -3368,12 +3222,12 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            result = prime * result + N.hashCode(_2);
-            result = prime * result + N.hashCode(_3);
-            result = prime * result + N.hashCode(_4);
-            result = prime * result + N.hashCode(_5);
-            return prime * result + N.hashCode(_6);
+            result = prime * result + Objects.hashCode(_1);
+            result = prime * result + Objects.hashCode(_2);
+            result = prime * result + Objects.hashCode(_3);
+            result = prime * result + Objects.hashCode(_4);
+            result = prime * result + Objects.hashCode(_5);
+            return prime * result + Objects.hashCode(_6);
         }
 
         /**
@@ -3389,8 +3243,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple6<?, ?, ?, ?, ?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2) && N.equals(_3, other._3) && N.equals(_4, other._4) && N.equals(_5, other._5)
-                        && N.equals(_6, other._6);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2) && Objects.equals(_3, other._3) && Objects.equals(_4, other._4)
+                        && Objects.equals(_5, other._5) && Objects.equals(_6, other._6);
             }
 
             return false;
@@ -3514,8 +3368,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind) || N.equals(_3, valueToFind) || N.equals(_4, valueToFind) || N.equals(_5, valueToFind)
-                    || N.equals(_6, valueToFind) || N.equals(_7, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind) || Objects.equals(_3, valueToFind) || Objects.equals(_4, valueToFind)
+                    || Objects.equals(_5, valueToFind) || Objects.equals(_6, valueToFind) || Objects.equals(_7, valueToFind);
         }
 
         /**
@@ -3532,18 +3386,14 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * {@inheritDoc}
          *
          * @param <A> the component type of the array.
-         * @param a the array to fill.
-         * @return the filled array.
+         * @param a {@inheritDoc}
+         * @return {@inheritDoc}
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of every element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 7) {
-                a = N.newArray(a.getClass().getComponentType(), 7);
-            }
-
+            a = arrayForElements(a, 7);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -3609,13 +3459,13 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            result = prime * result + N.hashCode(_2);
-            result = prime * result + N.hashCode(_3);
-            result = prime * result + N.hashCode(_4);
-            result = prime * result + N.hashCode(_5);
-            result = prime * result + N.hashCode(_6);
-            return prime * result + N.hashCode(_7);
+            result = prime * result + Objects.hashCode(_1);
+            result = prime * result + Objects.hashCode(_2);
+            result = prime * result + Objects.hashCode(_3);
+            result = prime * result + Objects.hashCode(_4);
+            result = prime * result + Objects.hashCode(_5);
+            result = prime * result + Objects.hashCode(_6);
+            return prime * result + Objects.hashCode(_7);
         }
 
         /**
@@ -3631,8 +3481,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple7<?, ?, ?, ?, ?, ?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2) && N.equals(_3, other._3) && N.equals(_4, other._4) && N.equals(_5, other._5)
-                        && N.equals(_6, other._6) && N.equals(_7, other._7);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2) && Objects.equals(_3, other._3) && Objects.equals(_4, other._4)
+                        && Objects.equals(_5, other._5) && Objects.equals(_6, other._6) && Objects.equals(_7, other._7);
             }
 
             return false;
@@ -3763,8 +3613,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind) || N.equals(_3, valueToFind) || N.equals(_4, valueToFind) || N.equals(_5, valueToFind)
-                    || N.equals(_6, valueToFind) || N.equals(_7, valueToFind) || N.equals(_8, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind) || Objects.equals(_3, valueToFind) || Objects.equals(_4, valueToFind)
+                    || Objects.equals(_5, valueToFind) || Objects.equals(_6, valueToFind) || Objects.equals(_7, valueToFind) || Objects.equals(_8, valueToFind);
         }
 
         /**
@@ -3781,18 +3631,14 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * {@inheritDoc}
          *
          * @param <A> the component type of the array.
-         * @param a the array to fill.
-         * @return the filled array.
+         * @param a {@inheritDoc}
+         * @return {@inheritDoc}
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if the runtime type of the specified array is not a supertype
-         *         of the runtime type of every element in this tuple.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 8) {
-                a = N.newArray(a.getClass().getComponentType(), 8);
-            }
-
+            a = arrayForElements(a, 8);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -3860,14 +3706,14 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            result = prime * result + N.hashCode(_2);
-            result = prime * result + N.hashCode(_3);
-            result = prime * result + N.hashCode(_4);
-            result = prime * result + N.hashCode(_5);
-            result = prime * result + N.hashCode(_6);
-            result = prime * result + N.hashCode(_7);
-            return prime * result + N.hashCode(_8);
+            result = prime * result + Objects.hashCode(_1);
+            result = prime * result + Objects.hashCode(_2);
+            result = prime * result + Objects.hashCode(_3);
+            result = prime * result + Objects.hashCode(_4);
+            result = prime * result + Objects.hashCode(_5);
+            result = prime * result + Objects.hashCode(_6);
+            result = prime * result + Objects.hashCode(_7);
+            return prime * result + Objects.hashCode(_8);
         }
 
         /**
@@ -3883,8 +3729,8 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple8<?, ?, ?, ?, ?, ?, ?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2) && N.equals(_3, other._3) && N.equals(_4, other._4) && N.equals(_5, other._5)
-                        && N.equals(_6, other._6) && N.equals(_7, other._7) && N.equals(_8, other._8);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2) && Objects.equals(_3, other._3) && Objects.equals(_4, other._4)
+                        && Objects.equals(_5, other._5) && Objects.equals(_6, other._6) && Objects.equals(_7, other._7) && Objects.equals(_8, other._8);
             }
 
             return false;
@@ -3989,11 +3835,6 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             this._9 = _9;
         }
 
-        //    public static <T1, T2, T3, T4, T5, T6, T7, T8, T9> Tuple9<T1, T2, T3, T4, T5, T6, T7, T8, T9> flatten(
-        //            Tuple2<Tuple8<T1, T2, T3, T4, T5, T6, T7, T8>, T9> tp) {
-        //        return new Tuple9<>(tp._1._1, tp._1._2, tp._1._3, tp._1._4, tp._1._5, tp._1._6, tp._1._7, tp._1._8, tp._2);
-        //    }
-
         /**
          * Returns the arity (number of elements) of this tuple.
          *
@@ -4068,7 +3909,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         /**
          * Checks if this tuple contains the specified value.
          *
-         * <p>The comparison uses {@code N.equals()}, which handles {@code null} values correctly.
+         * <p>The comparison uses {@code Objects.equals()}, which handles {@code null} values correctly.
          * The method checks each element in order (_1 through _9) and returns true
          * as soon as a matching element is found.</p>
          *
@@ -4089,8 +3930,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          */
         @Override
         public boolean contains(final Object valueToFind) {
-            return N.equals(_1, valueToFind) || N.equals(_2, valueToFind) || N.equals(_3, valueToFind) || N.equals(_4, valueToFind) || N.equals(_5, valueToFind)
-                    || N.equals(_6, valueToFind) || N.equals(_7, valueToFind) || N.equals(_8, valueToFind) || N.equals(_9, valueToFind);
+            return Objects.equals(_1, valueToFind) || Objects.equals(_2, valueToFind) || Objects.equals(_3, valueToFind) || Objects.equals(_4, valueToFind)
+                    || Objects.equals(_5, valueToFind) || Objects.equals(_6, valueToFind) || Objects.equals(_7, valueToFind) || Objects.equals(_8, valueToFind)
+                    || Objects.equals(_9, valueToFind);
         }
 
         /**
@@ -4147,14 +3989,11 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          * @param a the array to fill, or whose runtime type to use for creating a new array.
          * @return an array containing all 9 elements of this tuple.
          * @throws NullPointerException if the specified array is {@code null}.
-         * @throws ArrayStoreException if any tuple element cannot be stored in the array due to type mismatch.
+         * @throws ArrayStoreException {@inheritDoc}
          */
         @Override
         public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-            if (a.length < 9) {
-                a = N.newArray(a.getClass().getComponentType(), 9);
-            }
-
+            a = arrayForElements(a, 9);
             final Object[] result = a;
             result[0] = _1;
             result[1] = _2;
@@ -4242,7 +4081,7 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
          *
          * <p>The hash code is computed using all 9 elements. The calculation uses a standard
          * polynomial hash formula with prime number 31, and handles {@code null} values correctly
-         * through {@code N.hashCode()}.</p>
+         * through {@code Objects.hashCode()}.</p>
          *
          * <p>The hash code is consistent with equals(): two tuples that are equal according
          * to equals() will have the same hash code.</p>
@@ -4265,22 +4104,22 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
         public int hashCode() {
             final int prime = 31;
             int result = 1;
-            result = prime * result + N.hashCode(_1);
-            result = prime * result + N.hashCode(_2);
-            result = prime * result + N.hashCode(_3);
-            result = prime * result + N.hashCode(_4);
-            result = prime * result + N.hashCode(_5);
-            result = prime * result + N.hashCode(_6);
-            result = prime * result + N.hashCode(_7);
-            result = prime * result + N.hashCode(_8);
-            return prime * result + N.hashCode(_9);
+            result = prime * result + Objects.hashCode(_1);
+            result = prime * result + Objects.hashCode(_2);
+            result = prime * result + Objects.hashCode(_3);
+            result = prime * result + Objects.hashCode(_4);
+            result = prime * result + Objects.hashCode(_5);
+            result = prime * result + Objects.hashCode(_6);
+            result = prime * result + Objects.hashCode(_7);
+            result = prime * result + Objects.hashCode(_8);
+            return prime * result + Objects.hashCode(_9);
         }
 
         /**
          * Compares this tuple to the specified object for equality.
          *
          * <p>Two Tuple9 instances are considered equal if and only if all 9 corresponding
-         * elements are equal according to {@code N.equals()} (which handles {@code null} values correctly).
+         * elements are equal according to {@code Objects.equals()} (which handles {@code null} values correctly).
          * The comparison is type-safe: the object must be exactly a Tuple9 instance.</p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -4310,8 +4149,9 @@ public abstract sealed class Tuple<TP> implements Immutable permits Tuple0, Tupl
             }
 
             if (obj instanceof Tuple9<?, ?, ?, ?, ?, ?, ?, ?, ?> other) {
-                return N.equals(_1, other._1) && N.equals(_2, other._2) && N.equals(_3, other._3) && N.equals(_4, other._4) && N.equals(_5, other._5)
-                        && N.equals(_6, other._6) && N.equals(_7, other._7) && N.equals(_8, other._8) && N.equals(_9, other._9);
+                return Objects.equals(_1, other._1) && Objects.equals(_2, other._2) && Objects.equals(_3, other._3) && Objects.equals(_4, other._4)
+                        && Objects.equals(_5, other._5) && Objects.equals(_6, other._6) && Objects.equals(_7, other._7) && Objects.equals(_8, other._8)
+                        && Objects.equals(_9, other._9);
             }
 
             return false;

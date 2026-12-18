@@ -21,6 +21,20 @@ import com.landawn.abacus.util.u.Optional;
 public class MultisetTest extends MultisetTestSupport {
 
     @Test
+    public void onlyKnownOrdinaryMapsSupportSizingASeparateTraversal() {
+        assertTrue(new Multiset<>(HashMap.class).hasStableEntries());
+        assertTrue(new Multiset<>(LinkedHashMap.class).hasStableEntries());
+        assertTrue(new Multiset<>(TreeMap.class).hasStableEntries());
+        assertTrue(new Multiset<>(java.util.IdentityHashMap.class).hasStableEntries());
+        assertTrue(new Multiset<>(new java.util.EnumMap<Thread.State, MutableInt>(Thread.State.class)).hasStableEntries());
+
+        assertFalse(new Multiset<>(java.util.concurrent.ConcurrentHashMap.class).hasStableEntries());
+        assertFalse(new Multiset<>(java.util.WeakHashMap.class).hasStableEntries());
+        assertFalse(new Multiset<>(new LinkedHashMap<String, MutableInt>() {
+        }).hasStableEntries());
+    }
+
+    @Test
     public void test_01() {
         Multiset<String> set = CommonUtil.toMultiset("a", "b", "c", "C");
         set.add("a");
@@ -491,6 +505,9 @@ public class MultisetTest extends MultisetTestSupport {
         final Multiset<String> ms = new Multiset<>(backing);
 
         assertFalse(ms.entrySet().isEmpty());
+        assertEquals(3, ms.size());
+        assertEquals(3, ms.sumOfOccurrences());
+        assertEquals(3d, ms.averageOfOccurrences().get());
         assertFalse(ms.entrySet().contains(new Multiset.ImmutableEntry<>("zero", 0)));
         assertFalse(ms.entrySet().contains(new Multiset.ImmutableEntry<>("pos", -1)));
         assertTrue(ms.entrySet().contains(new Multiset.ImmutableEntry<>("pos", 3)));
@@ -578,6 +595,9 @@ public class MultisetTest extends MultisetTestSupport {
         nonPositiveBacking.put("zero", MutableInt.of(0));
         nonPositiveBacking.put("neg", MutableInt.of(-3));
         final Multiset<String> nonPositiveSrc = new Multiset<>(nonPositiveBacking);
+        assertEquals(0, nonPositiveSrc.size());
+        assertEquals(0, nonPositiveSrc.sumOfOccurrences());
+        assertTrue(nonPositiveSrc.averageOfOccurrences().isEmpty());
 
         final Multiset<String> dst = new Multiset<>();
         assertFalse(dst.addAll(nonPositiveSrc));
@@ -668,6 +688,38 @@ public class MultisetTest extends MultisetTestSupport {
         }));
         assertEquals(7, selfModifying.getCount("a"));
         assertEquals(1, selfModifying.getCount("b"));
+    }
+
+    @Test
+    void absentRemappingResultTakesPrecedenceOverAnInsertionForTheSameElement() {
+        final Multiset<String> counts = new Multiset<>(() -> new TreeMap<>(String.CASE_INSENSITIVE_ORDER));
+        counts.add("other", 7);
+        for (final Integer result : new Integer[] { null, 0, -1, 3 }) {
+            assertEquals(0, counts.getCount("key"));
+            final int expected = result == null ? 0 : Math.max(result, 0);
+            assertEquals(expected, counts.compute("key", (key, oldCount) -> {
+                assertEquals(0, oldCount);
+                counts.add("KEY", 2);
+                return result;
+            }));
+            assertEquals(expected, counts.getCount("KEY"));
+            counts.removeAllOccurrencesOf("key");
+            assertEquals(7, counts.getCount("other"));
+        }
+    }
+
+    @Test
+    void absentMappingResultClearsOnlyTheSpecifiedIdentity() {
+        final Multiset<String> counts = new Multiset<>(java.util.IdentityHashMap.class);
+        final String original = new String("key");
+        final String other = new String("key");
+        counts.add(other, 2);
+        assertEquals(0, counts.computeIfAbsent(original, key -> {
+            counts.add(key);
+            return -1;
+        }));
+        assertFalse(counts.contains(original));
+        assertEquals(2, counts.getCount(other));
     }
 
     @Test

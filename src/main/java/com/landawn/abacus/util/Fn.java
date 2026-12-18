@@ -19,8 +19,6 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -38,7 +36,6 @@ import java.util.regex.Pattern;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.Stateful;
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableArray;
 import com.landawn.abacus.util.Tuple.Tuple1;
 import com.landawn.abacus.util.Tuple.Tuple2;
@@ -265,15 +262,16 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * // Binary operators for reduction operations
  * List<Integer> numbers = Arrays.asList(3, 7, 1, 9, 4);
- * Optional<Integer> maxValue = numbers.stream()
+ * java.util.Optional<Integer> maxValue = numbers.stream()
  *     .reduce(Fn.max());
  *
  * // Conditional consumers for side effects
- * list.forEach(Fn.acceptIfNotNull(item -> logger.info("Processing: " + item)));
+ * names.forEach(Fn.acceptIfNotNull(System.out::println));
  *
- * // Exception-safe operations
- * List<URL> urls = stringUrls.stream()
- *     .map(Fn.ff((String s) -> new URL(s), (URL) null))  // returns null for invalid URLs
+ * // Substitute null for a checked URISyntaxException and discard the failed parse
+ * List<String> inputs = List.of("https://example.org", "bad uri");
+ * List<URI> uris = inputs.stream()
+ *     .map(Fn.ff((String s) -> new URI(s), (URI) null))
  *     .filter(Objects::nonNull)
  *     .collect(Collectors.toList());
  * }</pre>
@@ -454,7 +452,7 @@ import com.landawn.abacus.util.stream.Stream;
 @SuppressWarnings({ "java:S6539", "java:S1192", "java:S1221", "java:S1452", "java:S2445" })
 public final class Fn {
 
-    static final Object NONE = ClassUtil.newNullSentinel();
+    static final Object NONE = new ClassUtil.None();
 
     static final Runnable EMPTY_ACTION = () -> {
     };
@@ -468,29 +466,17 @@ public final class Fn {
 
     static final Consumer<AutoCloseable> CLOSE_QUIETLY = IOUtil::closeQuietly;
 
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_EQUAL = (key, value) -> N.println(Strings.concat(N.toString(key), "=", N.toString(value)));
+    private static final BiConsumer<?, ?> PRINTLN_EQUAL = printer("=");
+    private static final BiConsumer<?, ?> PRINTLN_HYPHEN = printer("-");
+    private static final BiConsumer<?, ?> PRINTLN_UNDERSCORE = printer("_");
+    private static final BiConsumer<?, ?> PRINTLN_COLON = printer(":");
+    private static final BiConsumer<?, ?> PRINTLN_COLON_SPACE = printer(": ");
+    private static final BiConsumer<?, ?> PRINTLN_COMMA = printer(",");
+    private static final BiConsumer<?, ?> PRINTLN_COMMA_SPACE = printer(", ");
+    private static final BiConsumer<?, ?> PRINTLN_EMPTY = printer("");
 
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_HYPHEN = (key, value) -> N.println(Strings.concat(N.toString(key), "-", N.toString(value)));
-
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_UNDERSCORE = (key, value) -> N.println(Strings.concat(N.toString(key), "_", N.toString(value)));
-
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_COLON = (key, value) -> N.println(Strings.concat(N.toString(key), ":", N.toString(value)));
-
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_COLON_SPACE = (key, value) -> N.println(Strings.concat(N.toString(key), ": ", N.toString(value)));
-
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_COMMA = (key, value) -> N.println(Strings.concat(N.toString(key), ",", N.toString(value)));
-
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_COMMA_SPACE = (key, value) -> N.println(Strings.concat(N.toString(key), ", ", N.toString(value)));
-
-    @SuppressWarnings("rawtypes")
-    private static final BiConsumer PRINTLN_EMPTY = (key, value) -> N.println(Strings.concat(N.toString(key), N.toString(value)));
+    private static final java.util.function.Predicate<?>[] EMPTY_PREDICATES = new java.util.function.Predicate<?>[0];
+    private static final java.util.function.BiPredicate<?, ?>[] EMPTY_BI_PREDICATES = new java.util.function.BiPredicate<?, ?>[0];
 
     @SuppressWarnings("rawtypes")
     static final Consumer PRINTLN = N::println;
@@ -770,71 +756,18 @@ public final class Fn {
         N.checkArgPositive(duration, cs.duration);
         N.checkArgNotNull(unit, cs.unit);
 
-        return new Supplier<>() {
-            private final java.util.function.Supplier<? extends T> delegate = supplier;
-            private final long durationNanos = unit.toNanos(duration);
-            // A private monitor rather than `this`: the returned supplier is handed to the caller, and a caller
-            // doing `synchronized (memoizedSupplier) { ... }` does not acquire the monitor used for a
-            // refresh. Same reason memoize(Function) uses its own resultMapLock.
-            private final Object lock = new Object();
-            private volatile T value;
-            // The special value 0 means "not yet initialized".
-            private volatile long expirationNanos = 0;
-            private boolean computing = false;
-            private IllegalStateException recursiveFailure = null;
+        final class CachedSupplier extends Fnn.ExpiringSupplier<T, RuntimeException> implements Supplier<T> {
+            CachedSupplier(final long durationNanos) {
+                super(durationNanos);
+            }
 
             @Override
-            public T get() {
-                // Another variant of Double-Checked Locking.
-                //
-                // We use two volatile reads. We could reduce this to one by
-                // putting our fields into a holder class, but (at least on x86)
-                // the extra memory consumption and indirection are more
-                // expensive than the extra volatile reads.
-                long nanos = expirationNanos;
-                if (nanos == 0 || System.nanoTime() - nanos >= 0) {
-                    synchronized (lock) {
-                        if (nanos == expirationNanos) { // recheck for lost race
-                            if (computing) {
-                                if (recursiveFailure == null) {
-                                    recursiveFailure = new IllegalStateException("Recursive computation of memoized value");
-                                }
-
-                                throw recursiveFailure;
-                            }
-
-                            computing = true;
-
-                            try {
-                                // Capture the refresh start timestamp inside the lock so waiting
-                                // behind a failed concurrent refresh does not eat into this window.
-                                final long refreshStartNanos = System.nanoTime();
-                                final T t = delegate.get();
-
-                                // A delegate may catch the recursive-access exception. Do not cache
-                                // a value from a refresh attempt that already recursed.
-                                if (recursiveFailure != null) {
-                                    throw recursiveFailure;
-                                }
-
-                                value = t;
-                                nanos = refreshStartNanos + durationNanos;
-                                // In the very unlikely event that nanos is 0, set it to 1;
-                                // no one will notice 1 ns of tardiness.
-                                expirationNanos = (nanos == 0) ? 1 : nanos;
-                                return t;
-                            } finally {
-                                computing = false;
-                                recursiveFailure = null;
-                            }
-                        }
-                    }
-                }
-
-                // This is safe because we checked `expirationNanos`.
-                return value;
+            T refresh() {
+                return supplier.get();
             }
-        };
+        }
+
+        return new CachedSupplier(unit.toNanos(duration));
     }
 
     /**
@@ -935,8 +868,8 @@ public final class Fn {
      *     return IntStream.rangeClosed(1, n).reduce(1, (a, b) -> a * b);
      * });
      *
-     * System.out.println(factorial.apply(5));  // Prints "Computing factorial of 5", returns 120
-     * System.out.println(factorial.apply(5));  // returns 120 immediately (cached, no computation)
+     * factorial.apply(5);  // prints "Computing factorial of 5" and returns 120
+     * factorial.apply(5);  // returns the cached 120 without printing again
      *
      * // Works with null inputs and outputs
      * Function<String, String> processor = Fn.memoize(s -> s == null ? null : s.toUpperCase());
@@ -954,151 +887,14 @@ public final class Fn {
     public static <T, R> Function<T, R> memoize(final java.util.function.Function<? super T, ? extends R> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
-        return new Function<>() {
-            private final R none = (R) NONE;
-            private final Map<T, R> resultMap = new ConcurrentHashMap<>();
-            private final Object resultMapLock = new Object();
-            private volatile R resultForNull = none; //NOSONAR
-            // Guarded by resultMapLock; only one thread computes at a time, avoiding ThreadLocalMap leaks.
-            // Review 2026-11-26 nit E3: the outermost key in progress is held in activeKey (with the hash a HashSet
-            // would have cached for it), so a top-level miss allocates nothing; only a nested distinct-key recursion
-            // allocates nestedKeysInProgress. Before, every top-level miss allocated a new HashSet (it is nulled when
-            // empty). Same depth-1 fast path as Fnn.memoize(Throwables.Function).
-            private boolean hasActiveKey = false;
-            private T activeKey = null;
-            private int activeKeyHash = 0;
-            private Set<T> nestedKeysInProgress = null;
-            // Poisoned inputs of the computations currently running under resultMapLock, keyed by input:
-            // a recursion on one input must not fail an unrelated input computed by the same delegate.
-            private Map<T, IllegalStateException> recursiveFailures = null;
-
-            @SuppressFBWarnings("NP_LOAD_OF_KNOWN_NULL_VALUE")
+        final class CachedFunction extends Fnn.MemoizedFunction<T, R, RuntimeException> implements Function<T, R> {
             @Override
-            public R apply(final T t) {
-                R result = null;
-
-                if (t == null) {
-                    result = resultForNull;
-
-                    if (result == none) {
-                        synchronized (resultMapLock) {
-                            if (resultForNull == none) {
-                                resultForNull = compute(null);
-                            }
-
-                            result = resultForNull;
-                        }
-                    }
-                } else {
-                    result = resultMap.get(t);
-
-                    if (result == null) {
-                        // Avoid ConcurrentHashMap.computeIfAbsent here: a recursive computation of
-                        // a distinct key sharing the same hash bin is rejected as a "Recursive update".
-                        // The reentrant lock preserves once-per-key publication while allowing valid
-                        // recursive functions to compute other keys, including colliding ones.
-                        synchronized (resultMapLock) {
-                            result = resultMap.get(t);
-
-                            if (result == null) {
-                                result = compute(t);
-                                resultMap.put(t, result == null ? none : result);
-                            }
-                        }
-                    }
-                }
-
-                return result == none ? null : result;
+            R evaluate(final T key) {
+                return function.apply(key);
             }
+        }
 
-            /**
-             * @throws IllegalStateException if computing {@code key} recursively requests the same memoized value
-             * @throws RuntimeException if the memoized function throws while computing {@code key}
-             */
-            private R compute(final T key) throws IllegalStateException, RuntimeException {
-                if (isActiveKey(key) || (nestedKeysInProgress != null && nestedKeysInProgress.contains(key))) {
-                    throw recordRecursiveFailure(key);
-                }
-
-                final boolean isRootKey = !hasActiveKey;
-
-                if (isRootKey) {
-                    // The hash a HashSet.add(key) would have cached for the entry (hashCode called once, as add did).
-                    activeKeyHash = key == null ? 0 : key.hashCode();
-                    activeKey = key;
-                    hasActiveKey = true;
-                } else {
-                    if (nestedKeysInProgress == null) {
-                        nestedKeysInProgress = new HashSet<>();
-                    }
-
-                    nestedKeysInProgress.add(key);
-                }
-
-                try {
-                    final R computed = function.apply(key);
-                    final IllegalStateException failure = recursiveFailures == null ? null : recursiveFailures.get(key);
-
-                    if (failure != null) {
-                        throw failure;
-                    }
-
-                    return computed;
-                } finally {
-                    if (isRootKey) {
-                        hasActiveKey = false;
-                        activeKey = null;
-                        activeKeyHash = 0;
-                    } else {
-                        nestedKeysInProgress.remove(key);
-
-                        if (nestedKeysInProgress.isEmpty()) {
-                            nestedKeysInProgress = null;
-                        }
-                    }
-
-                    if (recursiveFailures != null) {
-                        recursiveFailures.remove(key);
-
-                        if (recursiveFailures.isEmpty()) {
-                            recursiveFailures = null;
-                        }
-                    }
-                }
-            }
-
-            /**
-             * Exactly the test {@code HashSet.contains(key)} made against the one-element set {@code {activeKey}}
-             * (HashMap.getNode: the cached hash must equal {@code key}'s hash, then {@code ==} or
-             * {@code key.equals(activeKey)}), so recursion detection is unchanged even for a key whose
-             * {@code equals} is asymmetric or inconsistent with {@code hashCode}.
-             */
-            private boolean isActiveKey(final T key) {
-                if (!hasActiveKey) {
-                    return false;
-                }
-
-                // HashMap compares spread hashes (h ^ h >>> 16); spreading is a bijection, so raw hashes compare the same.
-                final int keyHash = key == null ? 0 : key.hashCode();
-
-                return keyHash == activeKeyHash && (activeKey == key || (key != null && key.equals(activeKey)));
-            }
-
-            private IllegalStateException recordRecursiveFailure(final T key) {
-                if (recursiveFailures == null) {
-                    recursiveFailures = new HashMap<>();
-                }
-
-                IllegalStateException failure = recursiveFailures.get(key);
-
-                if (failure == null) {
-                    failure = new IllegalStateException("Recursive computation of memoized value");
-                    recursiveFailures.put(key, failure);
-                }
-
-                return failure;
-            }
-        };
+        return new CachedFunction();
     }
 
     @SuppressWarnings("rawtypes")
@@ -1161,7 +957,7 @@ public final class Fn {
      * @see IOUtil#close(AutoCloseable)
      */
     public static Runnable close(final AutoCloseable closeable) {
-        return new CloseableOnceRunnable(closeable, false);
+        return new CloseableOnceRunnable<>(closeable, CLOSE);
     }
 
     /**
@@ -1185,7 +981,7 @@ public final class Fn {
      */
     @SafeVarargs
     public static Runnable closeAll(final AutoCloseable... a) {
-        return new CloseableArrayOnceRunnable(a, false);
+        return new CloseableOnceRunnable<>(a, IOUtil::closeAll);
     }
 
     /**
@@ -1195,7 +991,9 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.closeAll(Arrays.asList(s1, s2)).run();                  // closes all
+     * StringReader first = new StringReader("a");
+     * StringReader second = new StringReader("b");
+     * Fn.closeAll(Arrays.asList(first, second)).run();
      * }</pre>
      *
      * <p>The collection is read during the first closing pass, so changes made after this method returns
@@ -1208,7 +1006,7 @@ public final class Fn {
      * @see IOUtil#closeAll(Iterable)
      */
     public static Runnable closeAll(final Collection<? extends AutoCloseable> c) {
-        return new CloseableCollectionOnceRunnable(c, false);
+        return new CloseableOnceRunnable<>(c, IOUtil::closeAll);
     }
 
     /**
@@ -1226,7 +1024,7 @@ public final class Fn {
      * @see IOUtil#closeQuietly(AutoCloseable)
      */
     public static Runnable closeQuietly(final AutoCloseable closeable) {
-        return new CloseableOnceRunnable(closeable, true);
+        return new CloseableOnceRunnable<>(closeable, CLOSE_QUIETLY);
     }
 
     /**
@@ -1251,7 +1049,7 @@ public final class Fn {
      */
     @SafeVarargs
     public static Runnable closeAllQuietly(final AutoCloseable... a) {
-        return new CloseableArrayOnceRunnable(a, true);
+        return new CloseableOnceRunnable<>(a, IOUtil::closeAllQuietly);
     }
 
     /**
@@ -1262,7 +1060,9 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.closeAllQuietly(Arrays.asList(s1, s2)).run();           // closes all quietly
+     * StringReader first = new StringReader("a");
+     * StringReader second = new StringReader("b");
+     * Fn.closeAllQuietly(Arrays.asList(first, second)).run();
      * }</pre>
      *
      * <p>The collection is read during the first closing pass, so changes made after this method returns
@@ -1275,7 +1075,7 @@ public final class Fn {
      * @see IOUtil#closeAllQuietly(Iterable)
      */
     public static Runnable closeAllQuietly(final Collection<? extends AutoCloseable> c) {
-        return new CloseableCollectionOnceRunnable(c, true);
+        return new CloseableOnceRunnable<>(c, IOUtil::closeAllQuietly);
     }
 
     /**
@@ -1355,97 +1155,25 @@ public final class Fn {
         return new ShutdownOnceRunnable(service, true, terminationTimeout, timeUnit);
     }
 
-    // Named static classes avoid synthetic parameter captures so closed resources can be released for GC.
-    private static final class CloseableOnceRunnable implements Runnable {
+    private static final class CloseableOnceRunnable<T> implements Runnable {
         private final Object lock = new Object();
-        private final boolean quietly;
-        private boolean isClosed = false;
-        private AutoCloseable resource;
+        private final Consumer<T> close;
+        private T resource;
 
-        private CloseableOnceRunnable(final AutoCloseable resource, final boolean quietly) {
+        private CloseableOnceRunnable(final T resource, final Consumer<T> close) {
             this.resource = resource;
-            this.quietly = quietly;
-        }
-
-        @Override
-        public void run() {
-            // No unsynchronized fast path: a concurrent caller must wait until an in-flight close finishes,
-            // while a re-entrant call short-circuits on the reentrant monitor because isClosed is set first.
-            synchronized (lock) {
-                if (isClosed) {
-                    return;
-                }
-
-                isClosed = true;
-                final AutoCloseable target = resource;
-                resource = null;
-
-                if (quietly) {
-                    IOUtil.closeQuietly(target);
-                } else {
-                    IOUtil.close(target);
-                }
-            }
-        }
-    }
-
-    private static final class CloseableArrayOnceRunnable implements Runnable {
-        private final Object lock = new Object();
-        private final boolean quietly;
-        private boolean isClosed = false;
-        private AutoCloseable[] resources;
-
-        private CloseableArrayOnceRunnable(final AutoCloseable[] resources, final boolean quietly) {
-            this.resources = resources;
-            this.quietly = quietly;
+            this.close = close;
         }
 
         @Override
         public void run() {
             synchronized (lock) {
-                if (isClosed) {
-                    return;
-                }
-
-                isClosed = true;
-                final AutoCloseable[] targets = resources;
-                resources = null;
-
-                if (quietly) {
-                    IOUtil.closeAllQuietly(targets);
-                } else {
-                    IOUtil.closeAll(targets);
-                }
-            }
-        }
-    }
-
-    private static final class CloseableCollectionOnceRunnable implements Runnable {
-        private final Object lock = new Object();
-        private final boolean quietly;
-        private boolean isClosed = false;
-        private Collection<? extends AutoCloseable> resources;
-
-        private CloseableCollectionOnceRunnable(final Collection<? extends AutoCloseable> resources, final boolean quietly) {
-            this.resources = resources;
-            this.quietly = quietly;
-        }
-
-        @Override
-        public void run() {
-            synchronized (lock) {
-                if (isClosed) {
-                    return;
-                }
-
-                isClosed = true;
-                final Collection<? extends AutoCloseable> targets = resources;
-                resources = null;
-
-                if (quietly) {
-                    IOUtil.closeAllQuietly(targets);
-                } else {
-                    IOUtil.closeAll(targets);
+                if (resource != null) {
+                    // Detach before invoking user code. A reentrant call observes an empty slot
+                    // while another thread must wait for the entire closing pass to finish.
+                    final T target = resource;
+                    resource = null;
+                    close.accept(target);
                 }
             }
         }
@@ -1759,42 +1487,29 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code separator} is {@code null}.
      * @see N#println(Object)
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiConsumer<T, U> println(final String separator) throws IllegalArgumentException {
         N.checkArgNotNull(separator, cs.separator);
 
-        switch (separator) { // NOSONAR
-            case "=":
-                return PRINTLN_EQUAL;
+        return (BiConsumer<T, U>) switch (separator) {
+            case "=" -> PRINTLN_EQUAL;
+            case ":" -> PRINTLN_COLON;
+            case ": " -> PRINTLN_COLON_SPACE;
+            case "-" -> PRINTLN_HYPHEN;
+            case "_" -> PRINTLN_UNDERSCORE;
+            case "," -> PRINTLN_COMMA;
+            case ", " -> PRINTLN_COMMA_SPACE;
+            case "" -> PRINTLN_EMPTY;
+            default -> printer(separator);
+        };
+    }
 
-            case ":":
-                return PRINTLN_COLON;
-
-            case ": ":
-                return PRINTLN_COLON_SPACE;
-
-            case "-":
-                return PRINTLN_HYPHEN;
-
-            case "_":
-                return PRINTLN_UNDERSCORE;
-
-            case ",":
-                return PRINTLN_COMMA;
-
-            case ", ":
-                return PRINTLN_COMMA_SPACE;
-
-            case "":
-                return PRINTLN_EMPTY;
-
-            default:
-                // Keep array/iterable-aware rendering consistent with the special-cased separator constants.
-                return (t, u) -> N.println(Strings.concat(N.toString(t), separator, N.toString(u)));
-        }
+    private static BiConsumer<Object, Object> printer(final String separator) {
+        return (key, value) -> N.println(Strings.concat(N.toString(key), separator, N.toString(value)));
     }
 
     /**
-     * Returns a Function that converts its input to a String using {@link N#toString(Object)}.
+     * Returns a Function that converts its input to a String using {@link N#toString(Object) N.toString}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1805,7 +1520,7 @@ public final class Fn {
      *
      * @param <T> the type of the input
      * @return a Function that converts its input to String
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static <T> Function<T, String> toStr() {
         return TO_STRING;
@@ -2218,8 +1933,6 @@ public final class Fn {
     @Deprecated
     public static <K, V> Function<V, Map.Entry<K, V>> entry(final java.util.function.Function<? super V, ? extends K> keyExtractor)
             throws IllegalArgumentException {
-        N.checkArgNotNull(keyExtractor, cs.keyExtractor);
-
         return entryByKeyMapper(keyExtractor);
     }
 
@@ -2540,7 +2253,7 @@ public final class Fn {
      *
      * @param <T> the element type
      * @return a UnaryOperator that converts {@code null} to empty List
-     * @see N#emptyList()
+     * @see N#emptyList() N.emptyList()
      */
     @SuppressWarnings("rawtypes")
     public static <T> UnaryOperator<List<T>> nullToEmptyList() {
@@ -2558,7 +2271,7 @@ public final class Fn {
      *
      * @param <T> the element type
      * @return a UnaryOperator that converts {@code null} to empty Set
-     * @see N#emptySet()
+     * @see N#emptySet() N.emptySet()
      */
     @SuppressWarnings("rawtypes")
     public static <T> UnaryOperator<Set<T>> nullToEmptySet() {
@@ -2577,7 +2290,7 @@ public final class Fn {
      * @param <K> the key type
      * @param <V> the value type
      * @return a UnaryOperator that converts {@code null} to empty Map
-     * @see N#emptyMap()
+     * @see N#emptyMap() N.emptyMap()
      */
     @SuppressWarnings("rawtypes")
     public static <K, V> UnaryOperator<Map<K, V>> nullToEmptyMap() {
@@ -3085,8 +2798,8 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.isFile().test(new File("/path/to/file.txt"));  // returns true if file exists
-     * Fn.isFile().test(new File("/path/to/dir"));       // returns false
+     * Fn.isFile().test(new File("/path/to/file.txt"));  // true for a regular file
+     * Fn.isFile().test(new File("/path/to/dir"));       // false for a directory
      * Fn.isFile().test(null);                           // returns false
      * }</pre>
      *
@@ -3102,8 +2815,8 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.isDirectory().test(new File("/path/to/dir"));       // returns true if directory
-     * Fn.isDirectory().test(new File("/path/to/file.txt"));  // returns false
+     * Fn.isDirectory().test(new File("/path/to/dir"));       // true for a directory
+     * Fn.isDirectory().test(new File("/path/to/file.txt"));  // false for a regular file
      * Fn.isDirectory().test(null);                           // returns false
      * }</pre>
      *
@@ -3128,7 +2841,7 @@ public final class Fn {
      * @param <T> the type of the input to the predicate
      * @param target the value to compare against
      * @return a Predicate that tests for equality with target
-     * @see N#equals(Object, Object)
+     * @see N#equals(Object, Object) N.equals(Object, Object)
      */
     public static <T> Predicate<T> equal(final Object target) {
         return value -> N.equals(value, target);
@@ -3187,7 +2900,7 @@ public final class Fn {
      * @param <T> the type of the input to the predicate
      * @param target the value to compare against
      * @return a Predicate that tests for inequality with target
-     * @see N#equals(Object, Object)
+     * @see N#equals(Object, Object) N.equals(Object, Object)
      */
     public static <T> Predicate<T> notEqual(final Object target) {
         return value -> !N.equals(value, target);
@@ -3203,14 +2916,14 @@ public final class Fn {
      * Fn.greaterThan(5).test(3);   // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
      * @param <T> the type of objects that may be compared
      * @param target the value to compare against
      * @return a Predicate that tests if input &gt; target
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> greaterThan(final T target) {
         return value -> N.compare(value, target) > 0;
@@ -3226,14 +2939,14 @@ public final class Fn {
      * Fn.greaterThanOrEqual(5).test(3);   // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
      * @param <T> the type of objects that may be compared
      * @param target the value to compare against
      * @return a Predicate that tests if input &gt;= target
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> greaterThanOrEqual(final T target) {
         return value -> N.compare(value, target) >= 0;
@@ -3249,14 +2962,14 @@ public final class Fn {
      * Fn.lessThan(5).test(10);  // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
      * @param <T> the type of objects that may be compared
      * @param target the value to compare against
      * @return a Predicate that tests if input &lt; target
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> lessThan(final T target) {
         return value -> N.compare(value, target) < 0;
@@ -3272,14 +2985,14 @@ public final class Fn {
      * Fn.lessThanOrEqual(5).test(10);  // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
      * @param <T> the type of objects that may be compared
      * @param target the value to compare against
      * @return a Predicate that tests if input &lt;= target
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> lessThanOrEqual(final T target) {
         return value -> N.compare(value, target) <= 0;
@@ -3296,7 +3009,7 @@ public final class Fn {
      * Fn.gtAndLt(5,15).test(15);  // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
@@ -3304,7 +3017,7 @@ public final class Fn {
      * @param minValue the lower bound (exclusive)
      * @param maxValue the upper bound (exclusive)
      * @return a Predicate that tests if minValue &lt; input &lt; maxValue
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> gtAndLt(final T minValue, final T maxValue) {
         return value -> N.compare(value, minValue) > 0 && N.compare(value, maxValue) < 0;
@@ -3321,7 +3034,7 @@ public final class Fn {
      * Fn.geAndLt(5,15).test(15);  // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
@@ -3329,7 +3042,7 @@ public final class Fn {
      * @param minValue the lower bound (inclusive)
      * @param maxValue the upper bound (exclusive)
      * @return a Predicate that tests if minValue &lt;= input &lt; maxValue
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> geAndLt(final T minValue, final T maxValue) {
         return value -> N.compare(value, minValue) >= 0 && N.compare(value, maxValue) < 0;
@@ -3346,7 +3059,7 @@ public final class Fn {
      * Fn.geAndLe(5,15).test(4);   // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
@@ -3354,7 +3067,7 @@ public final class Fn {
      * @param minValue the lower bound (inclusive)
      * @param maxValue the upper bound (inclusive)
      * @return a Predicate that tests if minValue &lt;= input &lt;= maxValue
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> geAndLe(final T minValue, final T maxValue) {
         return value -> N.compare(value, minValue) >= 0 && N.compare(value, maxValue) <= 0;
@@ -3371,7 +3084,7 @@ public final class Fn {
      * Fn.gtAndLe(5,15).test(5);   // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
@@ -3379,7 +3092,7 @@ public final class Fn {
      * @param minValue the lower bound (exclusive)
      * @param maxValue the upper bound (inclusive)
      * @return a Predicate that tests if minValue &lt; input &lt;= maxValue
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> Predicate<T> gtAndLe(final T minValue, final T maxValue) {
         return value -> N.compare(value, minValue) > 0 && N.compare(value, maxValue) <= 0;
@@ -3396,7 +3109,7 @@ public final class Fn {
      * Fn.between(5,15).test(15);  // returns false
      * }</pre>
      *
-     * <p>Comparison goes through {@link N#compare(Comparable, Comparable)}, which is {@code null}-safe and orders
+     * <p>Comparison goes through {@link N#compare(Comparable, Comparable) N.compare}, which is {@code null}-safe and orders
      * {@code null} below every {@code non-null} value; neither the tested value nor the bound has to be
      * {@code non-null}.</p>
      *
@@ -3409,7 +3122,7 @@ public final class Fn {
      */
     @Deprecated
     public static <T extends Comparable<? super T>> Predicate<T> between(final T minValue, final T maxValue) {
-        return value -> N.compare(value, minValue) > 0 && N.compare(value, maxValue) < 0;
+        return gtAndLt(minValue, maxValue);
     }
 
     /**
@@ -3662,7 +3375,7 @@ public final class Fn {
      * <p>Despite its name, this is not {@link String#matches(String)} / {@link Matcher#matches()}: a digits-only
      * pattern such as {@code \d+} accepts {@code "a1"} because the input contains a digit. For whole-string
      * validation use {@link Pattern#asMatchPredicate()} or {@link RegExUtil#matches(String, Pattern)}, or anchor the
-     * pattern ({@code ^\d+$}).</p>
+     * pattern ({@code \A\d+\z}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3702,7 +3415,7 @@ public final class Fn {
      * @param <T> the type of the first object
      * @param <U> the type of the second object
      * @return a BiPredicate that tests for equality
-     * @see N#equals(Object, Object)
+     * @see N#equals(Object, Object) N.equals(Object, Object)
      */
     public static <T, U> BiPredicate<T, U> equal() {
         return BiPredicates.EQUAL;
@@ -3721,7 +3434,7 @@ public final class Fn {
      * @param <T> the type of the first object
      * @param <U> the type of the second object
      * @return a BiPredicate that tests for inequality
-     * @see N#equals(Object, Object)
+     * @see N#equals(Object, Object) N.equals(Object, Object)
      */
     public static <T, U> BiPredicate<T, U> notEqual() {
         return BiPredicates.NOT_EQUAL;
@@ -3739,7 +3452,7 @@ public final class Fn {
      *
      * @param <T> the type of objects that may be compared
      * @return a BiPredicate that tests if first &gt; second
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> BiPredicate<T, T> greaterThan() {
         return (BiPredicate<T, T>) BiPredicates.GREATER_THAN;
@@ -3757,7 +3470,7 @@ public final class Fn {
      *
      * @param <T> the type of objects that may be compared
      * @return a BiPredicate that tests if first &gt;= second
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> BiPredicate<T, T> greaterThanOrEqual() {
         return (BiPredicate<T, T>) BiPredicates.GREATER_THAN_OR_EQUAL;
@@ -3775,7 +3488,7 @@ public final class Fn {
      *
      * @param <T> the type of objects that may be compared
      * @return a BiPredicate that tests if first &lt; second
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> BiPredicate<T, T> lessThan() {
         return (BiPredicate<T, T>) BiPredicates.LESS_THAN;
@@ -3793,7 +3506,7 @@ public final class Fn {
      *
      * @param <T> the type of objects that may be compared
      * @return a BiPredicate that tests if first &lt;= second
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static <T extends Comparable<? super T>> BiPredicate<T, T> lessThanOrEqual() {
         return (BiPredicate<T, T>) BiPredicates.LESS_THAN_OR_EQUAL;
@@ -3962,10 +3675,10 @@ public final class Fn {
     /**
      * Returns a Predicate that performs logical AND on all predicates in the collection.
      *
-     * <p>The collection is copied, so later changes to it do not affect the returned predicate, and a {@code null}
-     * element is rejected here rather than when the returned predicate first reaches it. (Reading it live
-     * would let an emptied collection silently turn this into {@link #alwaysTrue()}, and would make the returned
-     * predicate unsafe to share with threads that mutate the collection.)</p>
+     * <p>The collection is snapshotted and checked for {@code null} elements up front.
+     * Predicates run in encounter order until one returns {@code false}. Repeated predicates
+     * in a {@link java.util.Collections#nCopies(int, Object)} list or a {@link Multiset} use compact storage
+     * and are still invoked once for each occurrence reached.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3978,23 +3691,8 @@ public final class Fn {
      * @return a Predicate that returns {@code true} only if all predicates return true
      * @throws IllegalArgumentException if the collection is {@code null} or empty, or contains a {@code null} element.
      */
-    @SuppressWarnings("unchecked")
     public static <T> Predicate<T> and(final Collection<? extends java.util.function.Predicate<? super T>> c) throws IllegalArgumentException {
-        N.checkArgNotEmpty(c, cs.c);
-
-        final java.util.function.Predicate<? super T>[] predicates = c.toArray(new java.util.function.Predicate[0]);
-        N.checkArgNotEmpty(predicates, cs.c);
-        N.checkElementNotNull(predicates, cs.c);
-
-        return t -> {
-            for (final java.util.function.Predicate<? super T> p : predicates) {
-                if (!p.test(t)) {
-                    return false;
-                }
-            }
-
-            return true;
-        };
+        return combinePredicates(c, true);
     }
 
     /**
@@ -4051,10 +3749,10 @@ public final class Fn {
     /**
      * Returns a BiPredicate that performs logical AND on all bi-predicates in the list.
      *
-     * <p>The collection is copied, so later changes to it do not affect the returned predicate, and a {@code null}
-     * element is rejected here rather than when the returned predicate first reaches it. (Reading it live
-     * would let an emptied collection silently turn this into {@link #alwaysTrue()}, and would make the returned
-     * predicate unsafe to share with threads that mutate the collection.)</p>
+     * <p>The list is snapshotted and checked for {@code null} elements up front.
+     * Predicates run in encounter order until one returns {@code false}. Repeated predicates
+     * in a {@link java.util.Collections#nCopies(int, Object)} list use compact storage
+     * and are still invoked once for each occurrence reached.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4062,10 +3760,8 @@ public final class Fn {
      * Fn.and(N.asList((BiPredicate<String, Integer>) (s, n) -> s.length() == n, (s, n) -> n > 0)).test("ab", 3);  // returns false
      * }</pre>
      *
-     * <p>This overload takes a {@code List}, not the {@code Collection} that the
-     * {@link #and(Collection)} sibling takes: both would erase to {@code and(Collection)} and could
-     * not coexist. Copy a non-{@code List} collection - {@code Fn.and(new ArrayList<>(set))} - to
-     * use it here.</p>
+     * <p>The {@code List} parameter distinguishes this overload from {@link #and(Collection)}
+     * after type erasure. To combine predicates from a set, use {@code Fn.and(new ArrayList<>(set))}.</p>
      *
      * @param <T> the type of the first input to the predicate
      * @param <U> the type of the second input to the predicate
@@ -4073,23 +3769,8 @@ public final class Fn {
      * @return a BiPredicate that returns {@code true} only if all bi-predicates return true
      * @throws IllegalArgumentException if the list is {@code null} or empty, or contains a {@code null} element.
      */
-    @SuppressWarnings("unchecked")
     public static <T, U> BiPredicate<T, U> and(final List<? extends java.util.function.BiPredicate<? super T, ? super U>> c) throws IllegalArgumentException {
-        N.checkArgNotEmpty(c, cs.c);
-
-        final java.util.function.BiPredicate<? super T, ? super U>[] predicates = c.toArray(new java.util.function.BiPredicate[0]);
-        N.checkArgNotEmpty(predicates, cs.c);
-        N.checkElementNotNull(predicates, cs.c);
-
-        return (t, u) -> {
-            for (final java.util.function.BiPredicate<? super T, ? super U> p : predicates) {
-                if (!p.test(t, u)) {
-                    return false;
-                }
-            }
-
-            return true;
-        };
+        return combineBiPredicates(c, true);
     }
 
     /**
@@ -4189,10 +3870,10 @@ public final class Fn {
     /**
      * Returns a Predicate that performs logical OR on all predicates in the collection.
      *
-     * <p>The collection is copied, so later changes to it do not affect the returned predicate, and a {@code null}
-     * element is rejected here rather than when the returned predicate first reaches it. (Reading it live
-     * would let an emptied collection silently turn this into {@link #alwaysFalse()}, and would make the returned
-     * predicate unsafe to share with threads that mutate the collection.)</p>
+     * <p>The collection is snapshotted and checked for {@code null} elements up front.
+     * Predicates run in encounter order until one returns {@code true}. Repeated predicates
+     * in a {@link java.util.Collections#nCopies(int, Object)} list or a {@link Multiset} use compact storage
+     * and are still invoked once for each occurrence reached.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4205,23 +3886,8 @@ public final class Fn {
      * @return a Predicate that returns {@code true} if any predicate returns true
      * @throws IllegalArgumentException if the collection is {@code null} or empty, or contains a {@code null} element.
      */
-    @SuppressWarnings("unchecked")
     public static <T> Predicate<T> or(final Collection<? extends java.util.function.Predicate<? super T>> c) throws IllegalArgumentException {
-        N.checkArgNotEmpty(c, cs.c);
-
-        final java.util.function.Predicate<? super T>[] predicates = c.toArray(new java.util.function.Predicate[0]);
-        N.checkArgNotEmpty(predicates, cs.c);
-        N.checkElementNotNull(predicates, cs.c);
-
-        return t -> {
-            for (final java.util.function.Predicate<? super T> p : predicates) {
-                if (p.test(t)) {
-                    return true;
-                }
-            }
-
-            return false;
-        };
+        return combinePredicates(c, false);
     }
 
     /**
@@ -4278,10 +3944,10 @@ public final class Fn {
     /**
      * Returns a BiPredicate that performs logical OR on all bi-predicates in the list.
      *
-     * <p>The collection is copied, so later changes to it do not affect the returned predicate, and a {@code null}
-     * element is rejected here rather than when the returned predicate first reaches it. (Reading it live
-     * would let an emptied collection silently turn this into {@link #alwaysFalse()}, and would make the returned
-     * predicate unsafe to share with threads that mutate the collection.)</p>
+     * <p>The list is snapshotted and checked for {@code null} elements up front.
+     * Predicates run in encounter order until one returns {@code true}. Repeated predicates
+     * in a {@link java.util.Collections#nCopies(int, Object)} list use compact storage
+     * and are still invoked once for each occurrence reached.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4289,10 +3955,8 @@ public final class Fn {
      * Fn.or(N.asList((BiPredicate<String, Integer>) (s, n) -> s.isEmpty(), (s, n) -> n > 0)).test("ab", -1);  // returns false
      * }</pre>
      *
-     * <p>This overload takes a {@code List}, not the {@code Collection} that the
-     * {@link #or(Collection)} sibling takes: both would erase to {@code or(Collection)} and could
-     * not coexist. Copy a non-{@code List} collection - {@code Fn.or(new ArrayList<>(set))} - to
-     * use it here.</p>
+     * <p>The {@code List} parameter distinguishes this overload from {@link #or(Collection)}
+     * after type erasure. To combine predicates from a set, use {@code Fn.or(new ArrayList<>(set))}.</p>
      *
      * @param <T> the type of the first input to the predicate
      * @param <U> the type of the second input to the predicate
@@ -4300,22 +3964,78 @@ public final class Fn {
      * @return a BiPredicate that returns {@code true} if any bi-predicate returns true
      * @throws IllegalArgumentException if the list is {@code null} or empty, or contains a {@code null} element.
      */
-    @SuppressWarnings("unchecked")
     public static <T, U> BiPredicate<T, U> or(final List<? extends java.util.function.BiPredicate<? super T, ? super U>> c) throws IllegalArgumentException {
+        return combineBiPredicates(c, false);
+    }
+
+    // Continue on true for AND and false for OR. A predicate may be stateful, so a
+    // compact snapshot only saves storage. It cannot collapse repeated invocations.
+    @SuppressWarnings("unchecked")
+    private static <T> Predicate<T> combinePredicates(final Collection<? extends java.util.function.Predicate<? super T>> c, final boolean all) {
+        N.checkArgNotEmpty(c, cs.c);
+        final InternalUtil.RunSnapshot<java.util.function.Predicate<? super T>> runs = InternalUtil.RunSnapshot.compact(c);
+        if (runs != null) {
+            N.checkArgNotEmpty(runs, cs.c);
+            N.checkElementNotNull(runs, cs.c);
+
+            return t -> {
+                for (int i = 0, size = runs.size(); i < size; i++) {
+                    final java.util.function.Predicate<? super T> predicate = runs.get(i);
+                    for (int n = runs.count(i); n > 0; n--) {
+                        if (predicate.test(t) != all) {
+                            return !all;
+                        }
+                    }
+                }
+                return all;
+            };
+        }
+
+        final java.util.function.Predicate<? super T>[] predicates = (java.util.function.Predicate<? super T>[]) c.toArray(EMPTY_PREDICATES);
+        N.checkArgNotEmpty(predicates, cs.c);
+        N.checkElementNotNull(predicates, cs.c);
+
+        return t -> {
+            for (final java.util.function.Predicate<? super T> p : predicates) {
+                if (p.test(t) != all) {
+                    return !all;
+                }
+            }
+            return all;
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T, U> BiPredicate<T, U> combineBiPredicates(final List<? extends java.util.function.BiPredicate<? super T, ? super U>> c,
+            final boolean all) {
         N.checkArgNotEmpty(c, cs.c);
 
-        final java.util.function.BiPredicate<? super T, ? super U>[] predicates = c.toArray(new java.util.function.BiPredicate[0]);
+        if (N.isCopiesList(c)) {
+            final java.util.function.BiPredicate<? super T, ? super U> predicate = N.checkArgNotNull(c.getFirst(), "null element is found in c");
+            final int count = c.size();
+
+            return (t, u) -> {
+                for (int n = count; n > 0; n--) {
+                    if (predicate.test(t, u) != all) {
+                        return !all;
+                    }
+                }
+                return all;
+            };
+        }
+
+        final java.util.function.BiPredicate<? super T, ? super U>[] predicates = (java.util.function.BiPredicate<? super T, ? super U>[]) c
+                .toArray(EMPTY_BI_PREDICATES);
         N.checkArgNotEmpty(predicates, cs.c);
         N.checkElementNotNull(predicates, cs.c);
 
         return (t, u) -> {
             for (final java.util.function.BiPredicate<? super T, ? super U> p : predicates) {
-                if (p.test(t, u)) {
-                    return true;
+                if (p.test(t, u) != all) {
+                    return !all;
                 }
             }
-
-            return false;
+            return all;
         };
     }
 
@@ -4572,7 +4292,7 @@ public final class Fn {
      * // Create descriptive strings from map entries
      * List<String> descriptions = inventory.entrySet().stream()
      *     .map(Fn.applyKeyVal((fruit, count) ->
-     *         String.format("%s: %d in stock", fruit, count)))
+     *         String.format(Locale.ROOT, "%s: %d in stock", fruit, count)))
      *     .collect(Collectors.toList());
      * // Result: ["apple: 5 in stock", "banana: 12 in stock", "cherry: 3 in stock"]
      *
@@ -4723,7 +4443,7 @@ public final class Fn {
      *
      * <p>Only a {@code null} <i>input</i> is replaced: for a non-{@code null} input the mapper's result is returned
      * as-is, so a mapper that returns {@code null} still makes the function return {@code null}. The empty list
-     * returned for a {@code null} input is the shared immutable {@link N#emptyList()}, whereas a mapper result keeps
+     * returned for a {@code null} input is the shared immutable {@link N#emptyList() N.emptyList}, whereas a mapper result keeps
      * whatever mutability the mapper gave it.
      *
      * <p><b>Usage Examples:</b></p>
@@ -4762,14 +4482,18 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Extract length of street name from an address, with default value
+     * record Person(String street) {}
      * Function<Person, Integer> getStreetLength = Fn.applyIfNotNullOrDefault(
-     *     Person::getAddress,
-     *     address -> address.getStreet().length(),
-     *     0);
+     *     Person::street, String::length, 0);
      *
-     * Integer length1 = getStreetLength.apply(personWithAddress);     // returns 10
-     * Integer length2 = getStreetLength.apply(personWithoutAddress);  // returns 0
+     * getStreetLength.apply(new Person("Canal Road"));  // returns 10
+     * getStreetLength.apply(new Person(null));          // returns 0
+     * getStreetLength.apply(null);                      // returns 0
+     *
+     * Function<Person, String> street = Fn.applyIfNotNullOrDefault(
+     *     Person::street, Strings::trimToNull, "unknown");
+     * street.apply(new Person(null));  // returns "unknown" for a null intermediate value
+     * street.apply(new Person(" "));   // returns null from the final mapper
      * }</pre>
      *
      * @param <A> the type of the input
@@ -5066,14 +4790,12 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Calculate discount for customers with purchases over $100, otherwise 0
+     * record Customer(double purchases) {}
      * Function<Customer, Double> getDiscount = Fn.applyIfOrElseDefault(
-     *     c -> c.getTotalPurchases() > 100,
-     *     c -> c.getTotalPurchases() * 0.1,
-     *     0.0);
+     *     c -> c.purchases() > 100, c -> c.purchases() * 0.1, 0.0);
      *
-     * Double discount1 = getDiscount.apply(highValueCustomer);  // returns 15.0
-     * Double discount2 = getDiscount.apply(lowValueCustomer);   // returns 0.0
+     * getDiscount.apply(new Customer(150));  // returns 15.0
+     * getDiscount.apply(new Customer(100));  // returns 0.0 at the threshold
      * }</pre>
      *
      * @param <T> the type of the input
@@ -5423,11 +5145,11 @@ public final class Fn {
      * (Integer, Long, Double, etc.). It can be used in stream operations to convert numbers to ints.
      * A {@code null} argument yields {@code 0}.
      *
-     * <p>Narrowing follows {@link Number#intValue()} and never throws: an out-of-range {@code Long} or
+     * <p>Narrowing delegates to {@link Number#intValue()}. An out-of-range {@code Long} or
      * {@code BigInteger} silently keeps only its low-order 32 bits ({@code 3_000_000_000L} gives {@code -1294967296}),
      * and a {@code Double} or {@code Float} is truncated toward zero and saturates at the {@code int} range
-     * ({@code 1e10} gives {@link Integer#MAX_VALUE}, {@code NaN} gives {@code 0}). Unlike {@link #parseInt()}, no
-     * {@link ArithmeticException} is thrown for an out-of-range value.
+     * ({@code 1e10} gives {@link Integer#MAX_VALUE}, {@code NaN} gives {@code 0}). Exceptions from custom
+     * {@code Number} implementations propagate unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5458,11 +5180,10 @@ public final class Fn {
      * (Integer, Long, Double, etc.). It can be used in stream operations to convert numbers to longs.
      * A {@code null} argument yields {@code 0}.
      *
-     * <p>Narrowing follows {@link Number#longValue()} and never throws: an out-of-range {@code BigInteger} silently
+     * <p>Narrowing delegates to {@link Number#longValue()}. An out-of-range {@code BigInteger} silently
      * keeps only its low-order 64 bits ({@code 2^64 + 5} gives {@code 5}), and a {@code Double} or {@code Float} is
      * truncated toward zero and saturates at the {@code long} range ({@code 1e30} gives {@link Long#MAX_VALUE},
-     * {@code NaN} gives {@code 0}). Unlike {@link #parseLong()}, no {@link ArithmeticException} is thrown for an
-     * out-of-range value.
+     * {@code NaN} gives {@code 0}). Exceptions from custom {@code Number} implementations propagate unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5524,7 +5245,7 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Take only the first 3 elements from a stream
+     * // Accept the first three elements. The filter still visits the rest.
      * List<Integer> first3 = Stream.of(1, 2, 3, 4, 5, 6, 7, 8)
      *     .filter(Fn.atMost(3))
      *     .collect(Collectors.toList());
@@ -5543,24 +5264,14 @@ public final class Fn {
     public static <T> Predicate<T> atMost(final int count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        return new Predicate<>() {
-            private final AtomicInteger counter = new AtomicInteger(count);
-
-            @Override
-            public boolean test(final T t) {
-                // The counter never increases, so once it reads 0 the CAS below could only return 0; skip it.
-                return counter.get() > 0 && counter.getAndUpdate(i -> i > 0 ? i - 1 : 0) > 0;
-            }
-        };
+        final AtomicInteger remaining = new AtomicInteger(count);
+        return t -> Fnn.tryAcquire(remaining);
     }
 
-    /** The Constant RETURN_FIRST. */
     private static final BinaryOperator<Object> RETURN_FIRST = (a, b) -> a;
 
-    /** The Constant RETURN_SECOND. */
     private static final BinaryOperator<Object> RETURN_SECOND = (a, b) -> b;
 
-    /** The Constant MIN. */
     @SuppressWarnings("rawtypes")
     private static final BinaryOperator<Comparable> MIN = (a, b) -> Comparators.NULL_LAST_COMPARATOR.compare(a, b) <= 0 ? a : b;
 
@@ -5572,7 +5283,6 @@ public final class Fn {
     private static final BinaryOperator<Map.Entry<Object, Comparable>> MIN_BY_VALUE = (a,
             b) -> Comparators.NULL_LAST_COMPARATOR.compare(a.getValue(), b.getValue()) <= 0 ? a : b;
 
-    /** The Constant MAX. */
     @SuppressWarnings("rawtypes")
     private static final BinaryOperator<Comparable> MAX = (a, b) -> Comparators.NULL_FIRST_COMPARATOR.compare(a, b) >= 0 ? a : b;
 
@@ -5645,15 +5355,8 @@ public final class Fn {
         N.checkArgNotNegative(limit, cs.limit);
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return new Predicate<>() {
-            private final AtomicInteger counter = new AtomicInteger(limit);
-
-            @Override
-            public boolean test(final T t) {
-                // The counter never increases, so once it reads 0 the CAS below could only return 0; skip it.
-                return counter.get() > 0 && counter.getAndUpdate(i -> i > 0 ? i - 1 : i) > 0 && predicate.test(t);
-            }
-        };
+        final AtomicInteger remaining = new AtomicInteger(limit);
+        return t -> Fnn.tryAcquire(remaining) && predicate.test(t);
     }
 
     /**
@@ -5698,15 +5401,8 @@ public final class Fn {
         N.checkArgNotNegative(limit, cs.limit);
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return new BiPredicate<>() {
-            private final AtomicInteger counter = new AtomicInteger(limit);
-
-            @Override
-            public boolean test(final T t, final U u) {
-                // The counter never increases, so once it reads 0 the CAS below could only return 0; skip it.
-                return counter.get() > 0 && counter.getAndUpdate(i -> i > 0 ? i - 1 : i) > 0 && predicate.test(t, u);
-            }
-        };
+        final AtomicInteger remaining = new AtomicInteger(limit);
+        return (t, u) -> Fnn.tryAcquire(remaining) && predicate.test(t, u);
     }
 
     /**
@@ -5736,15 +5432,8 @@ public final class Fn {
         N.checkArgNotNull(predicate, cs.predicate);
         N.checkArgNotNegative(limit, cs.limit);
 
-        return new Predicate<>() {
-            private final AtomicInteger counter = new AtomicInteger(limit);
-
-            @Override
-            public boolean test(final T t) {
-                // The counter never increases, so once it reads 0 the CAS below could only return 0; skip it.
-                return predicate.test(t) && counter.get() > 0 && counter.getAndUpdate(i -> i > 0 ? i - 1 : i) > 0;
-            }
-        };
+        final AtomicInteger remaining = new AtomicInteger(limit);
+        return t -> predicate.test(t) && Fnn.tryAcquire(remaining);
     }
 
     /**
@@ -5776,15 +5465,8 @@ public final class Fn {
         N.checkArgNotNull(predicate, cs.predicate);
         N.checkArgNotNegative(limit, cs.limit);
 
-        return new BiPredicate<>() {
-            private final AtomicInteger counter = new AtomicInteger(limit);
-
-            @Override
-            public boolean test(final T t, final U u) {
-                // The counter never increases, so once it reads 0 the CAS below could only return 0; skip it.
-                return predicate.test(t, u) && counter.get() > 0 && counter.getAndUpdate(i -> i > 0 ? i - 1 : i) > 0;
-            }
-        };
+        final AtomicInteger remaining = new AtomicInteger(limit);
+        return (t, u) -> predicate.test(t, u) && Fnn.tryAcquire(remaining);
     }
 
     /**
@@ -5819,13 +5501,8 @@ public final class Fn {
             return Fn.alwaysFalse();
         }
 
-        // A captured deadline rather than a scheduled flag-flip: the previous implementation queued a task on a
-        // shared scheduler that could never be cancelled (one live task per predicate created), and forced Fn's
-        // class initializer to build a thread pool plus a JVM shutdown hook for a method most callers never use.
-        // Saturate the conversion, and compare by subtraction so the arithmetic stays correct across the point
-        // where nanoTime() wraps.
-        final long durationNanos = timeInMillis > Long.MAX_VALUE / 1_000_000L ? Long.MAX_VALUE : timeInMillis * 1_000_000L;
-        final long deadline = System.nanoTime() + durationNanos;
+        // TimeUnit saturates on overflow. Compare by subtraction so deadlines survive nanoTime() wrapping.
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeInMillis);
 
         return t -> System.nanoTime() - deadline < 0;
     }
@@ -5915,8 +5592,6 @@ public final class Fn {
     @SequentialOnly
     @Stateful
     public static <T> Predicate<T> indexed(final IntObjPredicate<? super T> predicate) throws IllegalArgumentException {
-        N.checkArgNotNull(predicate, cs.predicate);
-
         return Predicates.indexed(predicate);
     }
 
@@ -5934,8 +5609,8 @@ public final class Fn {
      *     Pair.of("a", 1),
      *     Pair.of("b", 2),
      *     Pair.of("a", 3))
-     *     .collect(Collectors.toMap(Pair::getKey, Pair::getValue, Fn.selectFirst()));
-     * // Result: {a=1, b=2}
+     *     .collect(Collectors.toMap(Pair::left, Pair::right, Fn.selectFirst()));
+     * map.equals(Map.of("a", 1, "b", 2));  // true
      * }</pre>
      *
      * @param <T> the type of the operands and result
@@ -5960,8 +5635,8 @@ public final class Fn {
      *     Pair.of("a", 1),
      *     Pair.of("b", 2),
      *     Pair.of("a", 3))
-     *     .collect(Collectors.toMap(Pair::getKey, Pair::getValue, Fn.selectSecond()));
-     * // Result: {a=3, b=2}
+     *     .collect(Collectors.toMap(Pair::left, Pair::right, Fn.selectSecond()));
+     * map.equals(Map.of("a", 3, "b", 2));  // true
      * }</pre>
      *
      * @param <T> the type of the operands and result
@@ -6012,13 +5687,12 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Find person with minimum age
-     * Optional<Person> youngest = people.stream()
-     *     .reduce(Fn.min(Comparator.comparing(Person::getAge)));
+     * record Person(String name, int age) {}
+     * Optional<Person> youngest = Stream.of(new Person("Alice", 32), new Person("Bob", 28))
+     *     .reduce(Fn.min(Comparator.comparingInt(Person::age)));    // Bob
      *
-     * // Find string with minimum length
-     * Optional<String> shortest = strings.stream()
-     *     .reduce(Fn.min(Comparator.comparingInt(String::length)));
+     * Optional<String> shortest = Stream.of("java", "csv", "json")
+     *     .reduce(Fn.min(Comparator.comparingInt(String::length))); // "csv"
      * }</pre>
      *
      * @param <T> the type of the operands and result
@@ -6043,13 +5717,13 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Find person with minimum age
-     * Optional<Person> youngest = people.stream()
-     *     .reduce(Fn.minBy(Person::getAge));
+     * record Person(String name, int age) {}
+     * Optional<Person> youngest = Stream.of(new Person("Alice", 32), new Person("Bob", 28))
+     *     .reduce(Fn.minBy(Person::age));    // Bob
      *
-     * // Find product with lowest price
-     * Optional<Product> cheapest = products.stream()
-     *     .reduce(Fn.minBy(Product::getPrice));
+     * record Product(String name, int price) {}
+     * Optional<Product> cheapest = Stream.of(new Product("book", 20), new Product("pen", 2))
+     *     .reduce(Fn.minBy(Product::price)); // pen
      * }</pre>
      *
      * @param <T> the type of the operands and result
@@ -6166,13 +5840,13 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Find person with maximum age
-     * Optional<Person> oldest = people.stream()
-     *     .reduce(Fn.maxBy(Person::getAge));
+     * record Person(String name, int age) {}
+     * Optional<Person> oldest = Stream.of(new Person("Alice", 32), new Person("Bob", 28))
+     *     .reduce(Fn.maxBy(Person::age));    // Alice
      *
-     * // Find product with highest price
-     * Optional<Product> mostExpensive = products.stream()
-     *     .reduce(Fn.maxBy(Product::getPrice));
+     * record Product(String name, int price) {}
+     * Optional<Product> mostExpensive = Stream.of(new Product("book", 20), new Product("pen", 2))
+     *     .reduce(Fn.maxBy(Product::price)); // book
      * }</pre>
      *
      * @param <T> the type of the operands and result
@@ -6234,7 +5908,7 @@ public final class Fn {
      * is less than, equal to, or greater than the target. This is useful for sorting or filtering
      * based on comparison to a reference value.
      *
-     * <p>The comparison is {@link N#compare(Comparable, Comparable)}: {@code null} is treated as less than any
+     * <p>The comparison is {@link N#compare(Comparable, Comparable) N.compare}: {@code null} is treated as less than any
      * non-{@code null} value and equal to {@code null}, so neither a {@code null} input nor a {@code null} target
      * throws {@code NullPointerException}. For example {@code Fn.compareTo(5).apply(null)} returns a negative value.
      *
@@ -6294,7 +5968,7 @@ public final class Fn {
      * <p>The function returns a negative integer, zero, or a positive integer as the first
      * argument is less than, equal to, or greater than the second.
      *
-     * <p>The comparison is {@link N#compare(Comparable, Comparable)}: {@code null} is treated as less than any
+     * <p>The comparison is {@link N#compare(Comparable, Comparable) N.compare}: {@code null} is treated as less than any
      * non-{@code null} value and equal to {@code null}; no {@code NullPointerException} is thrown.
      *
      * <p><b>Usage Examples:</b></p>
@@ -6356,6 +6030,11 @@ public final class Fn {
      *       {@link java.util.concurrent.CancellationException} from a cancelled task: it propagates unchanged.</li>
      * </ul>
      *
+     * <p>The function follows up to {@value ExceptionUtil#MAX_DEPTH_FOR_LOOP_CAUSE} consecutive
+     * {@link ExecutionException} wrappers, including the one thrown by {@code get()}. A cycle or a
+     * longer chain yields {@code defaultValue}. Other wrappers, such as {@code InvocationTargetException},
+     * are treated as task exceptions even if they wrap an {@code Error}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<Future<String>> futures = executeTasks();
@@ -6381,18 +6060,22 @@ public final class Fn {
                 Thread.currentThread().interrupt();
                 return defaultValue;
             } catch (ExecutionException e) {
-                // Unwrap nested ExecutionExceptions so an Error thrown by a chained/nested Future task is surfaced
-                // rather than hidden behind defaultValue, while task-thrown Exception wrappers (such as
-                // InvocationTargetException / UndeclaredThrowableException) still yield defaultValue.
                 Throwable cause = e.getCause();
-                int unwrapDepth = 0;
-
-                while (cause instanceof ExecutionException && cause.getCause() != null && unwrapDepth++ < 100) {
-                    cause = cause.getCause();
+                if (cause instanceof ExecutionException) {
+                    // A custom getCause() can return a cycle or change on a second read. Track only
+                    // nested execution wrappers so the ordinary failure path needs no extra storage.
+                    final Set<Throwable> seen = new IdentityHashSet<>(2);
+                    seen.add(e);
+                    for (int depth = 1; depth < ExceptionUtil.MAX_DEPTH_FOR_LOOP_CAUSE && cause instanceof ExecutionException; depth++) {
+                        if (!seen.add(cause)) {
+                            return defaultValue;
+                        }
+                        cause = cause.getCause();
+                    }
                 }
 
                 if (cause instanceof Error) {
-                    throw ExceptionUtil.toRuntimeException(e, true);
+                    throw ExceptionUtil.toRuntimeException(cause, true);
                 }
 
                 return defaultValue;
@@ -6411,7 +6094,8 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.futureGet().apply(future);                              // returns future result
+     * Future<String> future = java.util.concurrent.CompletableFuture.completedFuture("ready");
+     * Fn.<String>futureGet().apply(future);  // returns "ready"
      * }</pre>
      *
      * @param <T> the type of the Future's result
@@ -9509,7 +9193,10 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.alternate().apply(oldVal, newVal);                      // returns TAKE_FIRST (alternates)
+     * var choose = Fn.<String>alternate();
+     * choose.apply("a", "b");  // returns TAKE_FIRST
+     * choose.apply("c", "d");  // returns TAKE_SECOND
+     * Fn.<String>alternate().apply("c", "d");  // a new selector starts with TAKE_FIRST
      * }</pre>
      *
      * @param <T> the type of the input elements
@@ -9789,24 +9476,6 @@ public final class Fn {
      */
     public static final class Pairs {
 
-        /** The Constant PAIR_TO_LIST. */
-        @SuppressWarnings({ "rawtypes", "unchecked" })
-        private static final Function<Pair, List> PAIR_TO_LIST = t -> {
-            final List result = new ArrayList<>(2);
-            result.add(t.left());
-            result.add(t.right());
-            return result;
-        };
-
-        /** The Constant PAIR_TO_SET. */
-        @SuppressWarnings({ "rawtypes", "unchecked" })
-        private static final Function<Pair, Set> PAIR_TO_SET = t -> {
-            final Set result = N.newHashSet(2);
-            result.add(t.left());
-            result.add(t.right());
-            return result;
-        };
-
         private Pairs() {
         }
 
@@ -9822,9 +9491,13 @@ public final class Fn {
          * @param <T> the type of elements in the Pair
          * @return a Function that converts a Pair&lt;T,T&gt; to a List&lt;T&gt;
          */
-        @SuppressWarnings("rawtypes")
         public static <T> Function<Pair<T, T>, List<T>> toList() {
-            return (Function) PAIR_TO_LIST;
+            return t -> {
+                final List<T> result = new ArrayList<>(2);
+                result.add(t.left());
+                result.add(t.right());
+                return result;
+            };
         }
 
         /**
@@ -9839,9 +9512,13 @@ public final class Fn {
          * @param <T> the type of elements in the Pair
          * @return a Function that converts a Pair&lt;T,T&gt; to a Set&lt;T&gt;
          */
-        @SuppressWarnings("rawtypes")
         public static <T> Function<Pair<T, T>, Set<T>> toSet() {
-            return (Function) PAIR_TO_SET;
+            return t -> {
+                final Set<T> result = N.newHashSet(2);
+                result.add(t.left());
+                result.add(t.right());
+                return result;
+            };
         }
 
     }
@@ -9851,26 +9528,6 @@ public final class Fn {
      * This class contains conversion methods to transform Triples into collections.
      */
     public static final class Triples {
-
-        /** The Constant TRIPLE_TO_LIST. */
-        @SuppressWarnings({ "rawtypes", "unchecked" })
-        private static final Function<Triple, List> TRIPLE_TO_LIST = t -> {
-            final List result = new ArrayList<>(3);
-            result.add(t.left());
-            result.add(t.middle());
-            result.add(t.right());
-            return result;
-        };
-
-        /** The Constant TRIPLE_TO_SET. */
-        @SuppressWarnings({ "rawtypes", "unchecked" })
-        private static final Function<Triple, Set> TRIPLE_TO_SET = t -> {
-            final Set result = N.newHashSet(3);
-            result.add(t.left());
-            result.add(t.middle());
-            result.add(t.right());
-            return result;
-        };
 
         private Triples() {
         }
@@ -9887,9 +9544,14 @@ public final class Fn {
          * @param <T> the type of elements in the Triple
          * @return a Function that converts a Triple&lt;T,T,T&gt; to a List&lt;T&gt;
          */
-        @SuppressWarnings("rawtypes")
         public static <T> Function<Triple<T, T, T>, List<T>> toList() {
-            return (Function) TRIPLE_TO_LIST;
+            return t -> {
+                final List<T> result = new ArrayList<>(3);
+                result.add(t.left());
+                result.add(t.middle());
+                result.add(t.right());
+                return result;
+            };
         }
 
         /**
@@ -9904,9 +9566,14 @@ public final class Fn {
          * @param <T> the type of elements in the Triple
          * @return a Function that converts a Triple&lt;T,T,T&gt; to a Set&lt;T&gt;
          */
-        @SuppressWarnings("rawtypes")
         public static <T> Function<Triple<T, T, T>, Set<T>> toSet() {
-            return (Function) TRIPLE_TO_SET;
+            return t -> {
+                final Set<T> result = N.newHashSet(3);
+                result.add(t.left());
+                result.add(t.middle());
+                result.add(t.right());
+                return result;
+            };
         }
     }
 
@@ -9915,14 +9582,6 @@ public final class Fn {
      * This class contains methods for cloning, converting to string, and joining array elements.
      */
     public static final class Disposables {
-
-        /** The Constant CLONE. */
-        @SuppressWarnings("rawtypes")
-        private static final Function<DisposableArray, Object[]> CLONE = DisposableArray::copy;
-
-        /** The Constant TO_STRING. */
-        @SuppressWarnings("rawtypes")
-        private static final Function<DisposableArray, String> TO_STRING = DisposableArray::toString;
 
         private Disposables() {
         }
@@ -9941,9 +9600,8 @@ public final class Fn {
          * @param <A> the type of DisposableArray
          * @return a Function that copies the DisposableArray's content to a new array
          */
-        @SuppressWarnings("rawtypes")
         public static <T, A extends DisposableArray<T>> Function<A, T[]> cloneArray() {
-            return (Function) CLONE;
+            return DisposableArray::copy;
         }
 
         /**
@@ -9958,9 +9616,8 @@ public final class Fn {
          * @param <A> the type of DisposableArray
          * @return a Function that converts a DisposableArray to String
          */
-        @SuppressWarnings("rawtypes")
         public static <A extends DisposableArray<?>> Function<A, String> toStr() {
-            return (Function) TO_STRING;
+            return DisposableArray::toString;
         }
 
         /**
@@ -9988,31 +9645,22 @@ public final class Fn {
      */
     public static final class FC {
 
-        /** The Constant IS_ZERO. */
         private static final CharPredicate IS_ZERO = t -> t == 0;
 
-        /** The Constant IS_WHITESPACE. */
         private static final CharPredicate IS_WHITESPACE = Character::isWhitespace;
 
-        /** The Constant EQUAL. */
         private static final CharBiPredicate EQUAL = (t, u) -> t == u;
 
-        /** The Constant NOT_EQUAL. */
         private static final CharBiPredicate NOT_EQUAL = (t, u) -> t != u;
 
-        /** The Constant GREATER_THAN. */
         private static final CharBiPredicate GREATER_THAN = (t, u) -> t > u;
 
-        /** The Constant GREATER_THAN_OR_EQUAL. */
         private static final CharBiPredicate GREATER_THAN_OR_EQUAL = (t, u) -> t >= u;
 
-        /** The Constant LESS_THAN. */
         private static final CharBiPredicate LESS_THAN = (t, u) -> t < u;
 
-        /** The Constant LESS_THAN_OR_EQUAL. */
         private static final CharBiPredicate LESS_THAN_OR_EQUAL = (t, u) -> t <= u;
 
-        /** The Constant LEN. */
         private static final Function<char[], Integer> LEN = t -> t == null ? 0 : t.length;
 
         private FC() {
@@ -10274,7 +9922,6 @@ public final class Fn {
          */
         public static final class CharBinaryOperators {
             private CharBinaryOperators() {
-                // Singleton for utility class.
             }
 
             /**
@@ -10295,31 +9942,22 @@ public final class Fn {
      */
     public static final class FB {
 
-        /** The Constant POSITIVE. */
         private static final BytePredicate POSITIVE = t -> t > 0;
 
-        /** The Constant NOT_NEGATIVE. */
         private static final BytePredicate NOT_NEGATIVE = t -> t >= 0;
 
-        /** The Constant EQUAL. */
         private static final ByteBiPredicate EQUAL = (t, u) -> t == u;
 
-        /** The Constant NOT_EQUAL. */
         private static final ByteBiPredicate NOT_EQUAL = (t, u) -> t != u;
 
-        /** The Constant GREATER_THAN. */
         private static final ByteBiPredicate GREATER_THAN = (t, u) -> t > u;
 
-        /** The Constant GREATER_THAN_OR_EQUAL. */
         private static final ByteBiPredicate GREATER_THAN_OR_EQUAL = (t, u) -> t >= u;
 
-        /** The Constant LESS_THAN. */
         private static final ByteBiPredicate LESS_THAN = (t, u) -> t < u;
 
-        /** The Constant LESS_THAN_OR_EQUAL. */
         private static final ByteBiPredicate LESS_THAN_OR_EQUAL = (t, u) -> t <= u;
 
-        /** The Constant LEN. */
         private static final Function<byte[], Integer> LEN = t -> t == null ? 0 : t.length;
 
         private FB() {
@@ -10548,7 +10186,6 @@ public final class Fn {
             return LEN;
         }
 
-        /** The Constant SUM. */
         private static final Function<byte[], Integer> SUM = N::sum;
 
         /**
@@ -10570,7 +10207,6 @@ public final class Fn {
             return SUM;
         }
 
-        /** The Constant AVERAGE. */
         private static final Function<byte[], Double> AVERAGE = N::average;
 
         /**
@@ -10623,7 +10259,6 @@ public final class Fn {
          */
         public static final class ByteBinaryOperators {
             private ByteBinaryOperators() {
-                // Singleton for utility class.
             }
 
             /**
@@ -10644,31 +10279,22 @@ public final class Fn {
      */
     public static final class FS {
 
-        /** The Constant POSITIVE. */
         private static final ShortPredicate POSITIVE = t -> t > 0;
 
-        /** The Constant NOT_NEGATIVE. */
         private static final ShortPredicate NOT_NEGATIVE = t -> t >= 0;
 
-        /** The Constant EQUAL. */
         private static final ShortBiPredicate EQUAL = (t, u) -> t == u;
 
-        /** The Constant NOT_EQUAL. */
         private static final ShortBiPredicate NOT_EQUAL = (t, u) -> t != u;
 
-        /** The Constant GREATER_THAN. */
         private static final ShortBiPredicate GREATER_THAN = (t, u) -> t > u;
 
-        /** The Constant GREATER_THAN_OR_EQUAL. */
         private static final ShortBiPredicate GREATER_THAN_OR_EQUAL = (t, u) -> t >= u;
 
-        /** The Constant LESS_THAN. */
         private static final ShortBiPredicate LESS_THAN = (t, u) -> t < u;
 
-        /** The Constant LESS_THAN_OR_EQUAL. */
         private static final ShortBiPredicate LESS_THAN_OR_EQUAL = (t, u) -> t <= u;
 
-        /** The Constant LEN. */
         private static final Function<short[], Integer> LEN = t -> t == null ? 0 : t.length;
 
         private FS() {
@@ -10897,7 +10523,6 @@ public final class Fn {
             return LEN;
         }
 
-        /** The Constant SUM. */
         private static final Function<short[], Integer> SUM = N::sum;
 
         /**
@@ -10920,7 +10545,6 @@ public final class Fn {
             return SUM;
         }
 
-        /** The Constant AVERAGE. */
         private static final Function<short[], Double> AVERAGE = N::average;
 
         /**
@@ -10974,7 +10598,6 @@ public final class Fn {
          */
         public static final class ShortBinaryOperators {
             private ShortBinaryOperators() {
-                // Singleton for utility class.
             }
 
             /**
@@ -10995,31 +10618,22 @@ public final class Fn {
      */
     public static final class FI {
 
-        /** The Constant POSITIVE. */
         private static final IntPredicate POSITIVE = t -> t > 0;
 
-        /** The Constant NOT_NEGATIVE. */
         private static final IntPredicate NOT_NEGATIVE = t -> t >= 0;
 
-        /** The Constant EQUAL. */
         private static final IntBiPredicate EQUAL = (t, u) -> t == u;
 
-        /** The Constant NOT_EQUAL. */
         private static final IntBiPredicate NOT_EQUAL = (t, u) -> t != u;
 
-        /** The Constant GREATER_THAN. */
         private static final IntBiPredicate GREATER_THAN = (t, u) -> t > u;
 
-        /** The Constant GREATER_THAN_OR_EQUAL. */
         private static final IntBiPredicate GREATER_THAN_OR_EQUAL = (t, u) -> t >= u;
 
-        /** The Constant LESS_THAN. */
         private static final IntBiPredicate LESS_THAN = (t, u) -> t < u;
 
-        /** The Constant LESS_THAN_OR_EQUAL. */
         private static final IntBiPredicate LESS_THAN_OR_EQUAL = (t, u) -> t <= u;
 
-        /** The Constant LEN. */
         private static final Function<int[], Integer> LEN = t -> t == null ? 0 : t.length;
 
         private FI() {
@@ -11248,7 +10862,6 @@ public final class Fn {
             return LEN;
         }
 
-        /** The Constant SUM. */
         private static final Function<int[], Integer> SUM = N::sum;
 
         /**
@@ -11263,8 +10876,8 @@ public final class Fn {
          * FB.sum().apply(new byte[]{1,2,3});                    // returns 6
          * FI.sum().apply(new int[]{1,2,3});                     // returns 6
          * FI.sum().apply(new int[]{Integer.MAX_VALUE, 1, -1});  // returns 2147483647
-         * FI.sum().apply(new int[]{Integer.MAX_VALUE, 1});      // throws ArithmeticException
          * FL.sum().apply(new long[]{});                         // returns 0
+         * FI.sum().apply(new int[]{Integer.MAX_VALUE, 1});      // throws ArithmeticException
          * }</pre>
          *
          * @return a Function that returns the sum of int array elements, or 0 if the array is {@code null} or empty
@@ -11273,7 +10886,6 @@ public final class Fn {
             return SUM;
         }
 
-        /** The Constant AVERAGE. */
         private static final Function<int[], Double> AVERAGE = N::average;
 
         /**
@@ -11326,7 +10938,6 @@ public final class Fn {
          */
         public static final class IntBinaryOperators {
             private IntBinaryOperators() {
-                // Singleton for utility class.
             }
 
             /**
@@ -11347,31 +10958,22 @@ public final class Fn {
      */
     public static final class FL {
 
-        /** The Constant POSITIVE. */
         private static final LongPredicate POSITIVE = t -> t > 0;
 
-        /** The Constant NOT_NEGATIVE. */
         private static final LongPredicate NOT_NEGATIVE = t -> t >= 0;
 
-        /** The Constant EQUAL. */
         private static final LongBiPredicate EQUAL = (t, u) -> t == u;
 
-        /** The Constant NOT_EQUAL. */
         private static final LongBiPredicate NOT_EQUAL = (t, u) -> t != u;
 
-        /** The Constant GREATER_THAN. */
         private static final LongBiPredicate GREATER_THAN = (t, u) -> t > u;
 
-        /** The Constant GREATER_THAN_OR_EQUAL. */
         private static final LongBiPredicate GREATER_THAN_OR_EQUAL = (t, u) -> t >= u;
 
-        /** The Constant LESS_THAN. */
         private static final LongBiPredicate LESS_THAN = (t, u) -> t < u;
 
-        /** The Constant LESS_THAN_OR_EQUAL. */
         private static final LongBiPredicate LESS_THAN_OR_EQUAL = (t, u) -> t <= u;
 
-        /** The Constant LEN. */
         private static final Function<long[], Integer> LEN = t -> t == null ? 0 : t.length;
 
         private FL() {
@@ -11600,7 +11202,6 @@ public final class Fn {
             return LEN;
         }
 
-        /** The Constant SUM. */
         private static final Function<long[], Long> SUM = N::sum;
 
         /**
@@ -11622,7 +11223,6 @@ public final class Fn {
             return SUM;
         }
 
-        /** The Constant AVERAGE. */
         private static final Function<long[], Double> AVERAGE = N::average;
 
         /**
@@ -11676,7 +11276,6 @@ public final class Fn {
          */
         public static final class LongBinaryOperators {
             private LongBinaryOperators() {
-                // Singleton for utility class.
             }
 
             /**
@@ -11714,31 +11313,22 @@ public final class Fn {
      */
     public static final class FF {
 
-        /** The Constant POSITIVE. */
         private static final FloatPredicate POSITIVE = t -> t > 0;
 
-        /** The Constant NOT_NEGATIVE. */
         private static final FloatPredicate NOT_NEGATIVE = t -> t >= 0;
 
-        /** The Constant EQUAL. */
         private static final FloatBiPredicate EQUAL = N::equals;
 
-        /** The Constant NOT_EQUAL. */
         private static final FloatBiPredicate NOT_EQUAL = (t, u) -> N.compare(t, u) != 0;
 
-        /** The Constant GREATER_THAN. */
         private static final FloatBiPredicate GREATER_THAN = (t, u) -> N.compare(t, u) > 0;
 
-        /** The Constant GREATER_THAN_OR_EQUAL. */
         private static final FloatBiPredicate GREATER_THAN_OR_EQUAL = (t, u) -> N.compare(t, u) >= 0;
 
-        /** The Constant LESS_THAN. */
         private static final FloatBiPredicate LESS_THAN = (t, u) -> N.compare(t, u) < 0;
 
-        /** The Constant LESS_THAN_OR_EQUAL. */
         private static final FloatBiPredicate LESS_THAN_OR_EQUAL = (t, u) -> N.compare(t, u) <= 0;
 
-        /** The Constant LEN. */
         private static final Function<float[], Integer> LEN = t -> t == null ? 0 : t.length;
 
         private FF() {
@@ -11983,7 +11573,6 @@ public final class Fn {
             return LEN;
         }
 
-        /** The Constant SUM. */
         private static final Function<float[], Float> SUM = N::sum;
 
         /**
@@ -12004,7 +11593,6 @@ public final class Fn {
             return SUM;
         }
 
-        /** The Constant AVERAGE. */
         private static final Function<float[], Double> AVERAGE = N::average;
 
         /**
@@ -12058,7 +11646,6 @@ public final class Fn {
          */
         public static final class FloatBinaryOperators {
             private FloatBinaryOperators() {
-                // Singleton for utility class.
             }
 
             /**
@@ -12089,38 +11676,29 @@ public final class Fn {
      *   <li>{@link DoubleBinaryOperators#MIN} and {@link DoubleBinaryOperators#MAX} use {@link Math} {@code min}/{@code max},
      *       which propagate {@code NaN} and also distinguish {@code -0.0} from {@code 0.0}.</li>
      * </ul>
-     * <p>Concretely: {@code FD.positive().test(NaN)} is {@code false} while {@code FD.greaterThan().test(NaN, 0)}
+     * <p>Concretely: {@code FD.positive().test(Double.NaN)} is {@code false} while {@code FD.greaterThan().test(Double.NaN, 0)}
      * is {@code true}, and {@code FD.notNegative().test(-0.0)} is {@code true} while
      * {@code FD.greaterThanOrEqual().test(-0.0, 0.0)} is {@code false}. Pick the family whose ordering you need
      * rather than assuming they agree.</p>
      */
     public static final class FD {
 
-        /** The Constant POSITIVE. */
         private static final DoublePredicate POSITIVE = t -> t > 0;
 
-        /** The Constant NOT_NEGATIVE. */
         private static final DoublePredicate NOT_NEGATIVE = t -> t >= 0;
 
-        /** The Constant EQUAL. */
         private static final DoubleBiPredicate EQUAL = N::equals;
 
-        /** The Constant NOT_EQUAL. */
         private static final DoubleBiPredicate NOT_EQUAL = (t, u) -> N.compare(t, u) != 0;
 
-        /** The Constant GREATER_THAN. */
         private static final DoubleBiPredicate GREATER_THAN = (t, u) -> N.compare(t, u) > 0;
 
-        /** The Constant GREATER_THAN_OR_EQUAL. */
         private static final DoubleBiPredicate GREATER_THAN_OR_EQUAL = (t, u) -> N.compare(t, u) >= 0;
 
-        /** The Constant LESS_THAN. */
         private static final DoubleBiPredicate LESS_THAN = (t, u) -> N.compare(t, u) < 0;
 
-        /** The Constant LESS_THAN_OR_EQUAL. */
         private static final DoubleBiPredicate LESS_THAN_OR_EQUAL = (t, u) -> N.compare(t, u) <= 0;
 
-        /** The Constant LEN. */
         private static final Function<double[], Integer> LEN = t -> t == null ? 0 : t.length;
 
         private FD() {
@@ -12365,7 +11943,6 @@ public final class Fn {
             return LEN;
         }
 
-        /** The Constant SUM. */
         private static final Function<double[], Double> SUM = N::sum;
 
         /**
@@ -12386,7 +11963,6 @@ public final class Fn {
             return SUM;
         }
 
-        /** The Constant AVERAGE. */
         private static final Function<double[], Double> AVERAGE = N::average;
 
         /**
@@ -12440,7 +12016,6 @@ public final class Fn {
          */
         public static final class DoubleBinaryOperators {
             private DoubleBinaryOperators() {
-                // Singleton for utility class.
             }
 
             /**

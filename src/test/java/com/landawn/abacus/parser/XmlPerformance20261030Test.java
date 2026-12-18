@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.StringReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,37 @@ import com.landawn.abacus.util.MapEntity;
 
 @Tag("unit")
 public class XmlPerformance20261030Test {
+
+    @Test
+    public void typeSelectionVisitsEachSharedElementOnce() throws Exception {
+        // Model nested List<Object> handlers with a shared argument and element at every level.
+        // Count visits instead of asserting elapsed time. The old recursion doubled the work per level.
+        final int depth = 12;
+        final int[] visits = new int[depth];
+        final Class<?>[] interfaces = { Type.class };
+        Type<?> type = Type.of(Object.class);
+        for (int i = 0; i < depth; i++) {
+            final int index = i;
+            final Type<?> child = type;
+            type = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), interfaces, (proxy, method, args) -> switch (method.getName()) {
+                case "isObject" -> false;
+                case "elementType" -> child;
+                case "parameterTypes" -> {
+                    visits[index]++;
+                    yield List.of(child);
+                }
+                default -> throw new AssertionError(method);
+            });
+        }
+
+        final Method check = XmlParserImpl.class.getDeclaredMethod("hasConcreteTypeParameters", Type.class);
+        check.setAccessible(true);
+        assertEquals(false, check.invoke(null, type));
+        for (int i = 0; i < depth; i++) {
+            assertEquals(1, visits[i], "parameterTypes() visits at level " + i);
+        }
+        assertEquals(true, check.invoke(null, Type.of("java.util.Optional<List<Long>>")));
+    }
 
     @Test
     public void deepSaxResultsStillParseButTheirHandlersAreNotPooled() throws Exception {

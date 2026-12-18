@@ -7,10 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -36,8 +33,7 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import com.landawn.abacus.TestBase;
-import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.util.DateTimeFormat;
 
 public class ZonedDateTimeTypeTest extends TestBase {
@@ -52,9 +48,6 @@ public class ZonedDateTimeTypeTest extends TestBase {
 
     @Mock
     private CallableStatement callableStatement;
-
-    @Mock
-    private JsonXmlSerConfig<?> config;
 
     @BeforeEach
     public void setUp() {
@@ -405,74 +398,41 @@ public class ZonedDateTimeTypeTest extends TestBase {
 
     @Test
     public void testSerializeToWithNull() throws IOException {
-        CharacterWriter writer = createCharacterWriter();
-
-        zonedDateTimeType.serializeTo(writer, null, null);
-
-        verify(writer).write(any(char[].class));
+        assertEquals("null", TemporalPrecisionTypeTest.serialized(zonedDateTimeType, null, null));
     }
 
     @Test
     public void testSerializeToWithZonedDateTimeNoConfig() throws IOException {
-        CharacterWriter writer = createCharacterWriter();
-        ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
-
-        zonedDateTimeType.serializeTo(writer, zonedDateTime, null);
-
-        verify(writer).write(anyString());
+        final ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
+        assertEquals(zonedDateTime.toString(), TemporalPrecisionTypeTest.serialized(zonedDateTimeType, zonedDateTime, null));
     }
 
     @Test
     public void testSerializeToWithLongFormat() throws IOException {
-        CharacterWriter writer = createCharacterWriter();
-        ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
-
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.LONG);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        zonedDateTimeType.serializeTo(writer, zonedDateTime, config);
-
-        verify(writer).write(anyLong());
+        final ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.LONG).noStringQuotation();
+        assertEquals(Long.toString(zonedDateTime.toInstant().toEpochMilli()), TemporalPrecisionTypeTest.serialized(zonedDateTimeType, zonedDateTime, config));
     }
 
     @Test
     public void testSerializeToWithISO8601DateTime() throws IOException {
-        CharacterWriter writer = createCharacterWriter();
-        ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 123456789, ZoneId.of("UTC"));
-
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_DATE_TIME);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        zonedDateTimeType.serializeTo(writer, zonedDateTime, config);
-
-        verify(writer).write("2023-12-25T10:30:45Z");
+        final ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 123456789, ZoneId.of("UTC"));
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_DATE_TIME).noStringQuotation();
+        assertEquals("2023-12-25T10:30:45Z", TemporalPrecisionTypeTest.serialized(zonedDateTimeType, zonedDateTime, config));
     }
 
     @Test
     public void testSerializeToWithISO8601Timestamp() throws IOException {
-        CharacterWriter writer = createCharacterWriter();
-        ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
-
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_TIMESTAMP);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        zonedDateTimeType.serializeTo(writer, zonedDateTime, config);
-
-        verify(writer).write("2023-12-25T10:30:45.000Z");
+        final ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_TIMESTAMP).noStringQuotation();
+        assertEquals("2023-12-25T10:30:45.000Z", TemporalPrecisionTypeTest.serialized(zonedDateTimeType, zonedDateTime, config));
     }
 
     @Test
     public void testSerializeToWithQuotation() throws IOException {
-        CharacterWriter writer = createCharacterWriter();
-        ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
-
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_TIMESTAMP);
-        when(config.getStringQuotation()).thenReturn('"');
-
-        zonedDateTimeType.serializeTo(writer, zonedDateTime, config);
-
-        verify(writer, times(2)).write('"');
-        verify(writer).write(anyString());
+        final ZonedDateTime zonedDateTime = ZonedDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneId.of("UTC"));
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_TIMESTAMP);
+        assertEquals("\"2023-12-25T10:30:45.000Z\"", TemporalPrecisionTypeTest.serialized(zonedDateTimeType, zonedDateTime, config));
     }
 
     // --- review fixes 2026-09-06 (T10-01, T10-02, T10-03) ---

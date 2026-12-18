@@ -15,20 +15,22 @@
 package com.landawn.abacus.util;
 
 /**
- * Represents a primitive short value paired with an index position.
+ * An immutable pair of a primitive {@code short} value and its {@code long} index in a sequence.
  *
- * <p>This class is a specialized version of {@code Indexed<Short>} for primitive short
- * values, providing better performance by avoiding boxing/unboxing overhead.</p>
+ * <p>Both {@link #of(short, int)} and {@link #of(short, long)} take the value first
+ * and require a non-negative index. Use {@link #longIndex()} to read the full index.
+ * {@link #index()} throws {@link ArithmeticException} if the index does not fit in an {@code int}.</p>
  *
- * <p>This class is immutable. The index is stored as a {@code long}; read it as an {@code int} via
- * {@link #index()} (which throws {@link ArithmeticException} on overflow) or as a {@code long} via
- * {@link #longIndex()}.</p>
+ * <p>This specialization of {@link Indexed} stores and returns the value without boxing
+ * it in a {@link Short} object.</p>
  *
- * <p><b>Usage Examples:</b></p>
+ * <p>Two pairs are equal when they have the same concrete class, index, and value.</p>
+ *
  * <pre>{@code
- * IndexedShort indexedShort = IndexedShort.of((short)42, 5);
- * short value = indexedShort.value();  // returns 42
- * int index = indexedShort.index();    // returns 5
+ * IndexedShort item = IndexedShort.of((short) 42, 5);
+ * short value = item.value();  // 42
+ * int index = item.index();  // 5
+ * item.toString();  // "[5]=42"
  * }</pre>
  *
  * @see Indexed
@@ -43,16 +45,15 @@ package com.landawn.abacus.util;
 @com.landawn.abacus.annotation.Immutable
 public final class IndexedShort extends AbstractIndexed {
 
-    /** The short value associated with the index. */
+    /** The {@code short} value associated with the index. */
     private final short value;
 
     /**
-     * Constructs an IndexedShort instance with the specified index and value.
-     * This is a package-private constructor; use {@link #of(short, int)} or
-     * {@link #of(short, long)} factory methods for creating instances.
+     * Stores the index and value without checking the sign of the index.
+     * The public factories {@link #of(short, int)} and {@link #of(short, long)} validate the index.
      *
-     * @param index the index position (non-negative long value)
-     * @param value the short value to be associated with the index
+     * @param index the index to store
+     * @param value the value to associate with the index
      */
     IndexedShort(final long index, final short value) {
         super(index);
@@ -60,17 +61,19 @@ public final class IndexedShort extends AbstractIndexed {
     }
 
     /**
-     * Creates a new IndexedShort instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code int} index.
+     * Use {@link #of(short, long)} for indices greater than {@link Integer#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedShort indexed = IndexedShort.of((short)42, 5);
+     * IndexedShort item = IndexedShort.of((short) 42, 0);
+     * int position = item.index();  // 0
      * }</pre>
      *
-     * @param value the short value to be associated with the index
-     * @param index the index position (must be non-negative, 0 to Integer.MAX_VALUE)
-     * @return a new immutable IndexedShort instance containing the specified value and index
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param value the value to associate with the index
+     * @param index the position, from zero through {@link Integer#MAX_VALUE}
+     * @return a new {@code IndexedShort} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(short, long)
      */
     public static IndexedShort of(final short value, final int index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -79,19 +82,20 @@ public final class IndexedShort extends AbstractIndexed {
     }
 
     /**
-     * Creates a new IndexedShort instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code long} index.
+     * Use {@link #longIndex()} to read an index greater than {@link Integer#MAX_VALUE}.
      *
-     * <p>This overload accepts a long index for cases where the index might exceed Integer.MAX_VALUE.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedShort indexed = IndexedShort.of((short)42, 5000000000L);
+     * IndexedShort item = IndexedShort.of((short) 42, 5_000_000_000L);
+     * long position = item.longIndex();  // 5_000_000_000L
+     * item.index();  // throws ArithmeticException
      * }</pre>
      *
-     * @param value the short value to be associated with the index
-     * @param index the index position (must be non-negative, 0 to Long.MAX_VALUE)
-     * @return a new immutable IndexedShort instance containing the specified value and index
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param value the value to associate with the index
+     * @param index the position, from zero through {@link Long#MAX_VALUE}
+     * @return a new {@code IndexedShort} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(short, int)
      */
     public static IndexedShort of(final short value, final long index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -100,29 +104,31 @@ public final class IndexedShort extends AbstractIndexed {
     }
 
     /**
-     * Returns the short value stored in this IndexedShort instance.
+     * Returns the {@code short} value associated with this index.
      *
-     * <p>The index associated with this value can be retrieved through {@link #index()}
-     * or {@link #longIndex()}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedShort indexed = IndexedShort.of((short)42, 5);
-     * short value = indexed.value();   // returns 42
+     * IndexedShort item = IndexedShort.of((short) 42, 5);
+     * short value = item.value();  // 42
      * }</pre>
      *
-     * @return the short value associated with this index
+     * @return the stored value
+     * @see #index()
+     * @see #longIndex()
      */
     public short value() {
         return value;
     }
 
     /**
-     * Returns the hash code of this {@code IndexedShort} instance.
+     * Returns a hash code computed from the value and the full {@code long} index.
      *
-     * <p>The hash code is computed from both the index and the value.</p>
+     * <pre>{@code
+     * IndexedShort item = IndexedShort.of((short) 42, 5);
+     * boolean sameHash = item.hashCode() == IndexedShort.of((short) 42, 5L).hashCode();  // true
+     * }</pre>
      *
-     * @return the hash code value for this object
+     * @return the hash code of this pair
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -130,23 +136,19 @@ public final class IndexedShort extends AbstractIndexed {
     }
 
     /**
-     * Checks if this IndexedShort instance is equal to another object.
+     * Returns {@code true} if {@code obj} is an {@code IndexedShort} with the same
+     * index and an equal value.
      *
-     * <p>Two IndexedShort instances are equal if they have the same index and value.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedShort indexed1 = IndexedShort.of((short)42, 5);
-     * IndexedShort indexed2 = IndexedShort.of((short)42, 5);
-     * IndexedShort indexed3 = IndexedShort.of((short)43, 5);
-     *
-     * indexed1.equals(indexed2);  // returns true
-     * indexed1.equals(indexed3);  // returns false
+     * IndexedShort item = IndexedShort.of((short) 42, 5);
+     * item.equals(IndexedShort.of((short) 42, 5L));  // true
+     * item.equals(IndexedShort.of((short) 42, 6));  // false
+     * item.equals(IndexedShort.of((short) 43, 5));  // false
      * }</pre>
      *
-     * @param obj the object to compare with this IndexedShort instance for equality
-     * @return {@code true} if the specified object is an IndexedShort with the same
-     *         index and value, {@code false} otherwise
+     * @param obj the object to compare with this pair
+     * @return {@code true} if the pairs are equal, {@code false} otherwise
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {
@@ -154,17 +156,14 @@ public final class IndexedShort extends AbstractIndexed {
     }
 
     /**
-     * Returns a string representation of this IndexedShort instance.
+     * Returns this pair in the format {@code [index]=value}.
      *
-     * <p>The format is: {@code [index]=value}</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedShort indexed = IndexedShort.of((short)42, 5);
-     * System.out.println(indexed);   // prints [5]=42
+     * IndexedShort item = IndexedShort.of((short) 42, 5);
+     * String text = item.toString();  // "[5]=42"
      * }</pre>
      *
-     * @return a string representation in the format {@code [index]=value}
+     * @return the full index in brackets, followed by {@code =} and the value
      */
     @Override
     public String toString() {

@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.StringReader;
 import java.math.BigDecimal;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -115,6 +116,58 @@ public class StructuralConversionTest extends TestBase {
     }
 
     @Test
+    void firstChildCycleIsRejectedBeforeRequestingTheRemainingSiblings() {
+        // A wide lazy list must not be fully staged before the cycle at its first element is noticed.
+        final List<Object> cycle = new AbstractList<>() {
+            @Override
+            public Object get(final int index) {
+                assertEquals(0, index);
+                return this;
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> CommonUtil.convert(cycle, STRINGS));
+        assertEquals("Cyclic container conversion is not supported", error.getMessage());
+    }
+
+    @Test
+    void mapTraversalChecksBothContainersInEachEntryAndAcceptsSharedChildren() {
+        final Map<Object, Object> root = new IdentityHashMap<>();
+        final Type<Map<List<String>, List<String>>> target = new TypeReference<Map<List<String>, List<String>>>() {
+        }.type();
+        final List<Integer> shared = List.of(7);
+        root.put(List.of(root), shared);
+        assertEquals("Cyclic container conversion is not supported",
+                assertThrows(IllegalArgumentException.class, () -> CommonUtil.convert(root, target)).getMessage());
+
+        root.clear();
+        root.put(shared, new Object[] { root });
+        assertEquals("Cyclic container conversion is not supported",
+                assertThrows(IllegalArgumentException.class, () -> CommonUtil.convert(root, target)).getMessage());
+
+        root.put(shared, shared);
+        assertEquals(Map.of(List.of("7"), List.of("7")), CommonUtil.convert(root, target));
+        assertSame(shared, root.get(shared));
+    }
+
+    @Test
+    void manyReferencesToTheSameRawChildPreserveIdentityAndMultiplicity() {
+        final List<Integer> child = List.of(3);
+        final List<List<Integer>> source = Collections.nCopies(32_768, child);
+        final List<List<Object>> output = CommonUtil.convert(source, new TypeReference<List<List<Object>>>() {
+        }.type());
+        assertNotSame(source, output);
+        assertEquals(source.size(), output.size());
+        for (final List<?> item : output) {
+            assertSame(child, item);
+        }
+    }
+
+    @Test
     void beanToTypedMapRejectsSelfReferentialCollectionProperties() {
         final List<Object> values = new ArrayList<>();
         values.add(values);
@@ -150,6 +203,20 @@ public class StructuralConversionTest extends TestBase {
         assertSame(value, CommonUtil.convert(bean, Map.class).get("value"));
         final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> CommonUtil.convert(bean, target));
         assertEquals("Cyclic container conversion is not supported", error.getMessage());
+    }
+
+    @Test
+    void graphChecksVisitCompactAliasesWithoutExpandingThem() {
+        final List<Object> child = new ArrayList<>();
+        final List<List<Object>> many = Collections.nCopies(Integer.MAX_VALUE, child);
+        final ContainerBean bean = new ContainerBean();
+        bean.setValue(many);
+        final Type<Map<String, Object>> target = new TypeReference<Map<String, Object>>() {
+        }.type();
+
+        assertSame(many, CommonUtil.convert(bean, target).get("value"));
+        child.add(many);
+        assertCyclicBeanMapConversionRejected(many);
     }
 
     @Test

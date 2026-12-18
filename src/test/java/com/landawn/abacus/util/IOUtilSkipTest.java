@@ -145,9 +145,8 @@ public class IOUtilSkipTest extends IOUtilTestSupport {
 
     @Test
     public void testSkipStaysExactAcrossTheBulkAndReadingPaths() throws IOException {
-        // skip() advances a FileInputStream by moving its channel position, and reads-and-discards for every
-        // other source. It never calls the stream's own skip(..), which is allowed to fail on a source that
-        // cannot seek. These are the cases where the shortcut could go wrong.
+        // Only a plain byte-array stream and a regular file can use a direct position change.
+        // Other streams are advanced by reading and discarding, including byte-array subclasses.
         final File file = new File(tempFolder.toFile(), "skip-target.bin");
         final byte[] data = new byte[64 * 1024];
 
@@ -191,9 +190,7 @@ public class IOUtilSkipTest extends IOUtilTestSupport {
             assertEquals(40_000 % 251, is.read());
         }
 
-        // 5. A stream whose available() over-reports must not let skip run past the real end. Nothing reads
-        //    available() any more, so this is now exact by construction rather than by a bound - but it stays
-        //    here to pin that no future shortcut reintroduces the dependency.
+        // 5. The exact-class byte-array shortcut must not trust a subclass's estimate.
         final InputStream optimistic = new ByteArrayInputStream(new byte[100]) {
             @Override
             public int available() {

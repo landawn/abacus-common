@@ -17,7 +17,6 @@ package com.landawn.abacus.util;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -35,8 +34,8 @@ import com.landawn.abacus.annotation.Internal;
  * are important.
  *
  * <p>ListMultimap is ideal for use cases where you need to maintain the order in which values were added
- * to each key and allow the same value to be associated with a key multiple times. The underlying list
- * structure provides efficient random access and iteration while preserving temporal relationships.</p>
+ * to each key and allow the same value to be associated with a key multiple times. The default {@link ArrayList}
+ * value collections provide constant-time indexed access.</p>
  *
  * <p><b>Key Characteristics:</b></p>
  * <ul>
@@ -110,7 +109,7 @@ import com.landawn.abacus.annotation.Internal;
  *   <li>{@link #fromCollection(Collection, Function, Function)} - Key and value extractors</li>
  *   <li>{@link #merge(Map, Map)} - Concatenating two maps</li>
  *   <li>{@link #wrap(Map)} - Wrapping existing Map&lt;K, List&lt;E&gt;&gt;</li>
- *   <li>{@link N#newListMultimap()} - Empty instance with default backing</li>
+ *   <li>{@link N#newListMultimap() N.newListMultimap()} - Empty instance with default backing</li>
  * </ul>
  *
  * <p><b>List-Specific Operations:</b></p>
@@ -170,9 +169,9 @@ import com.landawn.abacus.annotation.Internal;
  *
  * @param <K> the type of keys maintained by this ListMultimap
  * @param <E> the type of values maintained in the lists associated with each key
- * @see N#newListMultimap()
- * @see N#newListMultimap(Class, Class)
- * @see N#newListMultimap(Supplier, Supplier)
+ * @see N#newListMultimap() N.newListMultimap()
+ * @see N#newListMultimap(Class, Class) N.newListMultimap(Class, Class)
+ * @see N#newListMultimap(Supplier, Supplier) N.newListMultimap(Supplier, Supplier)
  */
 public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
     /**
@@ -209,8 +208,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
     /**
      * Constructs a new instance of ListMultimap with the specified map supplier and list supplier.
      *
-     * @param mapSupplier The supplier that provides the map to be used as the backing map.
-     * @param valueSupplier The supplier that provides the list to be used as the value collection.
+     * @param mapSupplier a factory for fresh empty maps that permit equal, mutable lists at different keys
+     * @param valueSupplier a factory for a fresh empty list for each key
      * @throws IllegalArgumentException if either supplier is {@code null}, or {@code mapSupplier} returns a non-empty map
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}
      */
@@ -568,8 +567,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * The returned ListMultimap uses a compatible independent backing map. Common concrete map types are preserved
      * (for example, a LinkedHashMap source retains insertion order), sorted-map comparators are preserved, and an
      * uninstantiable runtime type (a wrapper or an anonymous map class, for example) falls back to an IdentityHashMap,
-     * WeakHashMap or ConcurrentHashMap for a map of that family, and to a LinkedHashMap otherwise. A {@link BiMap} source also yields a
-     * LinkedHashMap, because a BiMap backing map would require the value lists of different keys to be unequal.</p>
+     * WeakHashMap or ConcurrentHashMap for a map of that family, and to a LinkedHashMap otherwise.
+     * A {@link BiMap} source follows the key rules described in {@link Multimap#toMap()} and permits equal value lists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -590,34 +589,17 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * @param <E> the type of the values
      * @param map The map containing the key-value pairs to be added to the new ListMultimap, may be {@code null} or empty
      * @return a new instance of ListMultimap with the key-value pairs from the specified map (or an empty multimap if the map is {@code null} or empty)
+     * @throws IllegalArgumentException if the new backing map cannot retain all distinct source keys
      * @see #of(Object, Object)
      * @see #fromCollection(Collection, Function)
      */
-    public static <K, E> ListMultimap<K, E> fromMap(final Map<? extends K, ? extends E> map) {
-        return fromMap(map, N.size(map));
+    public static <K, E> ListMultimap<K, E> fromMap(final Map<? extends K, ? extends E> map) throws IllegalArgumentException {
+        return fromMap(map, 0);
     }
 
-    // fromMap(map) for a caller that puts the keys of further maps into the result afterwards (the merge methods).
-    // maxKeyCount must bound ALL the keys the result receives: a mirrored map class whose int constructor is not a
-    // known capacity gets it as that argument (see Maps.newTargetMap(Map, int, int)), and an LRU-style class reads it
-    // as its eviction cap - sized for the first map only, it evicted that map's keys while the later maps were merged.
     private static <K, E> ListMultimap<K, E> fromMap(final Map<? extends K, ? extends E> map, final int maxKeyCount) {
-        // A BiMap template is not mirrored: this multimap's backing-map values are the value lists, and a BiMap
-        // requires its values to be unique, so a second key receiving an equal list (e.g. [1]) would be rejected.
-        //noinspection rawtypes
-        final ListMultimap<K, E> multimap = new ListMultimap<>(
-                map instanceof BiMap ? N.newLinkedHashMap(map.size()) : Maps.newTargetMap(map, N.size(map), maxKeyCount), ArrayList.class);
-
-        if (N.notEmpty(map)) {
-            multimap.putAll(map);
-        }
-
-        return multimap;
-    }
-
-    // The number of entries of all the maps, saturated at Integer.MAX_VALUE: an upper bound of a merge result's keys.
-    private static int totalSize(final Map<?, ?> a, final Map<?, ?> b, final Map<?, ?> c) {
-        return (int) Math.min((long) N.size(a) + N.size(b) + N.size(c), Integer.MAX_VALUE);
+        final Map<K, List<E>> groups = singletonGroups(map, maxKeyCount, () -> new ArrayList<>(1));
+        return new ListMultimap<>(groups, Suppliers.ofList());
     }
 
     /**
@@ -655,9 +637,10 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         // A large input can form very few groups; let the key table grow with distinct keys.
-        final ListMultimap<K, T> multimap = N.newListMultimap(Math.min(N.size(c), 16));
+        final int size = N.size(c);
+        final ListMultimap<K, T> multimap = N.newListMultimap(Math.min(size, 16));
 
-        if (N.notEmpty(c)) {
+        if (size > 0) {
             for (final T e : c) {
                 multimap.put(keyExtractor.apply(e), e);
             }
@@ -706,9 +689,10 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
         // A large input can form very few groups; let the key table grow with distinct keys.
-        final ListMultimap<K, E> multimap = N.newListMultimap(Math.min(N.size(c), 16));
+        final int size = N.size(c);
+        final ListMultimap<K, E> multimap = N.newListMultimap(Math.min(size, 16));
 
-        if (N.notEmpty(c)) {
+        if (size > 0) {
             for (final T e : c) {
                 multimap.put(keyExtractor.apply(e), valueExtractor.apply(e));
             }
@@ -722,7 +706,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This method combines entries from two maps into a single ListMultimap. If the same key appears in both maps,
      * both values will be added to the list associated with that key in the order they appear (first from map a, then from map b).
-     * Null maps are treated as empty maps.</p>
+     * Null maps are treated as empty maps. The first non-null map supplies the key comparison rules
+     * as described in {@link #fromMap(Map)}. Later entries are grouped using the resulting map's rules.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -747,14 +732,16 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * @param a the first map containing the key-value pairs to be added to the new ListMultimap, may be {@code null}
      * @param b the second map containing the key-value pairs to be added to the new ListMultimap, may be {@code null}
      * @return a new instance of ListMultimap with the key-value pairs from the specified maps, or an empty ListMultimap if both maps are {@code null}
+     * @throws IllegalArgumentException if the new backing map cannot retain all distinct keys of the first non-null map
      * @see #merge(Map, Map, Map)
      * @see #merge(Collection)
      */
-    public static <K, E> ListMultimap<K, E> merge(final Map<? extends K, ? extends E> a, final Map<? extends K, ? extends E> b) {
+    public static <K, E> ListMultimap<K, E> merge(final Map<? extends K, ? extends E> a, final Map<? extends K, ? extends E> b)
+            throws IllegalArgumentException {
         if (a == null) {
             return b == null ? N.newListMultimap() : fromMap(b);
         } else {
-            final ListMultimap<K, E> res = fromMap(a, totalSize(a, b, null));
+            final ListMultimap<K, E> res = fromMap(a, mergeBound(a, b, null));
             res.putAll(b);
             return res;
         }
@@ -765,7 +752,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This method combines entries from three maps into a single ListMultimap. If the same key appears in multiple maps,
      * all corresponding values will be added to the list associated with that key in the order they appear (first from map a, then b, then c).
-     * Null maps are treated as empty maps.</p>
+     * Null maps are treated as empty maps. The first non-null map supplies the key comparison rules
+     * as described in {@link #fromMap(Map)}. Later entries are grouped using the resulting map's rules.</p>
      *
      * <p><b>Note:</b> a bare {@code null} literal cannot be passed for {@code c}: the inherited instance method
      * {@link Multimap#merge(Object, Object, java.util.function.BiFunction)} is also applicable to a
@@ -795,21 +783,16 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * @param b the second map containing the key-value pairs to be added to the new ListMultimap, may be {@code null}
      * @param c the third map containing the key-value pairs to be added to the new ListMultimap, may be {@code null}
      * @return a new instance of ListMultimap with the key-value pairs from the specified maps, or an empty ListMultimap if all maps are {@code null}
+     * @throws IllegalArgumentException if the new backing map cannot retain all distinct keys of the first non-null map
      * @see #merge(Map, Map)
      * @see #merge(Collection)
      */
     public static <K, E> ListMultimap<K, E> merge(final Map<? extends K, ? extends E> a, final Map<? extends K, ? extends E> b,
-            final Map<? extends K, ? extends E> c) {
+            final Map<? extends K, ? extends E> c) throws IllegalArgumentException {
         if (a == null) {
-            if (b == null) {
-                return c == null ? N.newListMultimap() : fromMap(c);
-            } else {
-                final ListMultimap<K, E> res = fromMap(b, totalSize(b, c, null));
-                res.putAll(c);
-                return res;
-            }
+            return merge(b, c);
         } else {
-            final ListMultimap<K, E> res = fromMap(a, totalSize(a, b, c));
+            final ListMultimap<K, E> res = fromMap(a, mergeBound(a, b, c));
             res.putAll(b);
             res.putAll(c);
             return res;
@@ -822,6 +805,10 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * <p>This method combines entries from all maps in the collection into a single ListMultimap.
      * If the same key appears in multiple maps, all corresponding values will be added to the list
      * associated with that key in the order they are encountered. Null maps in the collection are treated as empty maps.</p>
+     *
+     * <p>For a nonempty {@code Collections.nCopies(n, map)} input, including one wrapped by
+     * {@link ImmutableCollection#wrap(Collection)}, the entries are read once, even for a lazy map view.
+     * The resulting lists repeat each captured value {@code n} times.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -842,43 +829,16 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * @param <K> the type of the keys
      * @param <E> the type of the values
      * @param c the collection of maps whose key-value pairs are to be merged; may be {@code null}, empty, or contain {@code null} elements.
-     *          The first non-null map is copied into a new map of its type (see {@link #fromMap(Map)}); subsequent maps are merged into the new multimap via {@code putAll}.
+     *          The first non-null map is copied as in {@link #fromMap(Map)}. Later entries are grouped using the resulting map's key comparison rules.
      * @return a new instance of ListMultimap with the key-value pairs from all maps in the collection,
      *         or an empty ListMultimap if the collection is {@code null}, empty, or contains only {@code null} maps
+     * @throws IllegalArgumentException if the new backing map cannot retain all distinct keys of the first non-null map
+     * @throws ArithmeticException if a repeated map would produce a list larger than the supported array size
      * @see #merge(Map, Map)
      * @see #merge(Map, Map, Map)
      */
-    public static <K, E> ListMultimap<K, E> merge(final Collection<? extends Map<? extends K, ? extends E>> c) {
-        if (N.isEmpty(c)) {
-            return N.newListMultimap();
-        }
-
-        long total = 0;
-
-        for (final Map<? extends K, ? extends E> m : c) {
-            total += N.size(m);
-        }
-
-        final Iterator<? extends Map<? extends K, ? extends E>> iter = c.iterator();
-
-        // Skip leading null maps and take the backing-map kind from the first non-null map. Previously the first
-        // element, null or not, was passed straight to fromMap(..), so with a leading null map the backing-map kind
-        // was derived from that null template instead of from the first real map.
-        while (iter.hasNext()) {
-            final Map<? extends K, ? extends E> first = iter.next();
-
-            if (first != null) {
-                final ListMultimap<K, E> res = fromMap(first, (int) Math.min(total, Integer.MAX_VALUE));
-
-                while (iter.hasNext()) {
-                    res.putAll(iter.next());
-                }
-
-                return res;
-            }
-        }
-
-        return N.newListMultimap();
+    public static <K, E> ListMultimap<K, E> merge(final Collection<? extends Map<? extends K, ? extends E>> c) throws IllegalArgumentException {
+        return mergeMaps(c, ListMultimap::<K, E> fromMap);
     }
 
     /**
@@ -959,19 +919,19 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
         if (valueType == ArrayList.class || valueType == LinkedList.class) {
             valueSupplier = valueTypeToSupplier(valueType);
         } else if (valueType.isAnonymousClass()) {
-            valueSupplier = ArrayList::new;
+            valueSupplier = Suppliers.ofList();
         } else {
             try {
                 final Supplier<? extends List<E>> candidate = valueTypeToSupplier(valueType);
                 final List<E> probe = candidate.get();
                 // As in SetMultimap.wrap: a probe class that cannot add (e.g. a read-only AbstractList subclass with a
                 // no-arg constructor) would fail on the first put for a new key, so fall back to ArrayList for it too.
-                valueSupplier = probe != null && probe.isEmpty() && supportsAdd(probe) ? candidate : ArrayList::new;
+                valueSupplier = probe != null && probe.isEmpty() && supportsAdd(probe) ? candidate : Suppliers.ofList();
             } catch (final RuntimeException ex) {
                 // Some legitimate List implementations (Arrays.asList/subList/wrapper views/anonymous or
                 // uninstantiable member classes) cannot create empty instances. They are still valid existing
                 // values in a wrapped map; use ArrayList only for value collections created for new keys.
-                valueSupplier = ArrayList::new;
+                valueSupplier = Suppliers.ofList();
             }
         }
 
@@ -1082,8 +1042,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * {@code null} is returned.</p>
      *
      * <p><b>A {@code null} result is ambiguous:</b> it means the key is absent, <i>or</i> its list is empty,
-     * <i>or</i> its first element is itself {@code null}. Use {@link #containsKey(Object)} or
-     * {@link #get(Object)} when the three cases must be told apart.</p>
+     * <i>or</i> its first element is itself {@code null}. Use {@link #get(Object)} to check for
+     * an absent key, then check the returned list for emptiness.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1147,29 +1107,16 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
     }
 
     /**
-     * Inverts the ListMultimap, swapping keys with values.
+     * Creates an independent multimap from values to the keys that contain them.
+     * Each occurrence contributes one key to an {@link ArrayList}, including repeated
+     * occurrences in the same list. Keys are visited in backing-map order and each
+     * list in list order. The original list supplier may require a different element
+     * type, so it does not create the inverted lists.
      *
-     * <p>The verb <i>invert</i> denotes a copy-producing transformation: the returned
-     * {@code ListMultimap} is independent of this one. In contrast, {@link BiMap#inverse()}
-     * returns a live view backed by the same mappings.</p>
-     *
-     * <p>This method creates a new ListMultimap where each value from the original multimap becomes a key,
-     * and the associated original key becomes a value in the new multimap. If multiple keys in the original
-     * multimap share the same value, that value will be associated with multiple keys in the inverted multimap.
-     * Values within each original list are processed in list order. Original keys are processed in the backing
-     * map's iteration order, which is unspecified for an unordered map such as {@link HashMap}. The inverted value
-     * lists are new {@link ArrayList} instances; a custom value-list supplier from this multimap is not reused,
-     * because it may enforce the original value type rather than the inverted value type.</p>
-     *
-     * <p>The returned multimap's backing map is a {@link HashMap} when this multimap's backing map is exactly a
-     * {@code HashMap}, and otherwise a {@link java.util.LinkedHashMap} that preserves this multimap's encounter
-     * order. The original backing class - sorted, identity, concurrent, weak or custom - is never mirrored,
-     * because its key handling (a comparator, reference equivalence, thread safety, weak keys) applies to the
-     * original keys, not to the inverted ones: a sorted multimap does <i>not</i> invert into a sorted one, and a
-     * {@link java.util.concurrent.ConcurrentHashMap}-backed one does <i>not</i> invert into a concurrent one -
-     * unlike {@link #copy()}, which reuses this multimap's map supplier, or the kind of its backing map when it
-     * has no map supplier. Nor is a {@link BiMap}, whose
-     * value-uniqueness would reject two inverted keys with equal value lists.</p>
+     * <p>A plain {@link HashMap} backing map yields a {@code HashMap}. All other inputs
+     * use a {@link java.util.LinkedHashMap} ordered by the first encounter of each value.
+     * Inverted keys use ordinary equality, independent of the source key comparator or
+     * identity rules. Different inverted keys may have equal lists of original keys.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1188,29 +1135,12 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * }</pre>
      *
      * @return a new instance of ListMultimap where the original keys are now values and the original values are now keys
+     * @throws ArithmeticException if expanding repeated scalar values exceeds the supported list size
      * @see #copy()
      * @see #toImmutableMap()
      */
     public ListMultimap<E, K> invert() {
-        // A BiMap backing map is not mirrored (as in fromMap): the inverted multimap's backing-map values are the
-        // new key lists, and a BiMap rejects a second inverted key whose list is equal (e.g. [a] for values 1 and 2).
-        //noinspection rawtypes
-        final ListMultimap<E, K> result = new ListMultimap<>(
-                backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newOrderingMap(backingMap), ArrayList::new);
-
-        if (!backingMap.isEmpty()) {
-            for (final Map.Entry<K, List<E>> entry : backingMap.entrySet()) {
-                final List<E> c = entry.getValue();
-
-                if (N.notEmpty(c)) {
-                    for (final E e : c) {
-                        result.put(e, entry.getKey());
-                    }
-                }
-            }
-        }
-
-        return result;
+        return invertInto(new ListMultimap<>(Maps.newGroupingMap(backingMap), Suppliers.ofList()));
     }
 
     /**
@@ -1221,9 +1151,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * The new ListMultimap uses the same value supplier as the original, and the same map supplier when this
      * multimap was created with one. A multimap built over an existing map (by {@link #wrap(Map)},
      * {@link #fromMap(Map)} or {@code of(..)}, for example) has no map supplier; its copy gets a compatible
-     * empty map of the same kind, with the same fallbacks as {@link #fromMap(Map)} (including falling back to
-     * {@link java.util.LinkedHashMap} for a wrapped {@link BiMap} or a runtime map type that cannot be
-     * instantiated).</p>
+     * empty map of the same kind, with the same fallbacks as {@link #fromMap(Map)}.</p>
      *
      * <p>Every key of this ListMultimap appears in the copy, including a key whose value list is empty
      * (which normal mutators never leave behind, but a caller can create by emptying a list obtained from
@@ -1242,18 +1170,16 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * @return a new ListMultimap containing all the key-value pairs of this ListMultimap
      * @throws IllegalArgumentException if the map supplier returns a non-empty map or this multimap's own backing map,
      *         a stored value list is {@code null}, or the value supplier returns a non-empty list or a list already in use
-     *         (by this multimap or by an earlier key of the copy)
+     *         (by this multimap or by an earlier key of the copy), or the copy loses keys or occurrences
      * @throws NullPointerException if the map supplier or the value supplier returns {@code null}
+     * @throws ArithmeticException if expanding repeated values would exceed the supported list size
      * @throws UnsupportedOperationException if a supplied map or list does not support the mutations needed to copy entries
      * @see #invert()
      * @see #toImmutableMap()
      */
     @Override
     public ListMultimap<K, E> copy() throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
-        // Mirror BiMap as LinkedHashMap when no explicit mapSupplier was supplied: BiMap enforces value uniqueness
-        // only on put, so two keys whose value lists later became equal or empty would make a BiMap copy fail.
-        final ListMultimap<K, E> copy = mapSupplier == null
-                ? new ListMultimap<>(backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap), valueSupplier)
+        final ListMultimap<K, E> copy = mapSupplier == null ? new ListMultimap<>(Maps.newTargetMapForNewValues(backingMap), valueSupplier)
                 : new ListMultimap<>(mapSupplier, valueSupplier);
 
         copyInto(copy);
@@ -1268,9 +1194,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * The ImmutableList contains all the values associated with the key in the ListMultimap.
      * The returned ImmutableMap cannot be modified after creation, and attempts to modify it will throw UnsupportedOperationException.
      * If the backing map maintains a defined iteration order (e.g., LinkedHashMap or TreeMap), that
-     * order is preserved in the returned map. A {@link BiMap} backing map is not mirrored (the result uses a
-     * {@code LinkedHashMap}), because two keys' value lists can become equal after the keys were added, which a
-     * {@code BiMap} would reject.</p>
+     * order is preserved in the returned map. For a {@link BiMap}, the snapshot follows the key rules
+     * described in {@link Multimap#toMap()} and permits equal value lists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1283,23 +1208,14 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * }</pre>
      *
      * @return an ImmutableMap where each key is associated with an ImmutableList of values from the original ListMultimap
-     * @throws IllegalArgumentException if a stored value list is {@code null}
+     * @throws IllegalArgumentException if a stored value list is {@code null} or the copy loses distinct keys
      * @see #toImmutableMap(IntFunction)
      * @see #copy()
      */
     public ImmutableMap<K, ImmutableList<E>> toImmutableMap() throws IllegalArgumentException {
-        // A BiMap checks value uniqueness only when a key is added: lists later made equal in place (a=[1] and b=[1]
-        // after putValues("a", [1, 3]), put("b", 1), removeEntry("a", 3)) would make a BiMap copy throw.
-        final Map<K, ImmutableList<E>> map = backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap);
+        final Map<K, ImmutableList<E>> map = Maps.newTargetMapForNewValues(backingMap);
 
-        for (final Map.Entry<K, List<E>> entry : backingMap.entrySet()) {
-            // Bug fix: a null value collection (possible only in a corrupted backing map) used to be copied as an empty
-            // immutable collection, silently dropping the corruption; it is now rejected with IllegalArgumentException.
-            final List<E> source = N.checkArgNotNull(entry.getValue(), "the backing map contains a null value collection");
-            map.put(entry.getKey(), ImmutableList.copyOf(source));
-        }
-
-        return ImmutableMap.wrap(map);
+        return copyIntoImmutableMap(map);
     }
 
     /**
@@ -1312,7 +1228,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * The supplier must return a non-null map that is dedicated to the returned immutable view. Existing entries
      * in that map are retained unless replaced by a key from this multimap. Because the supplied map becomes the
      * view's backing storage, mutating it through a separately retained reference would be reflected in the
-     * returned object.</p>
+     * returned object. A failed copy may leave the supplied map partially updated.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1332,7 +1248,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * @param mapSupplier the supplier function that provides a non-null {@link Map} instance; the integer argument passed to it is
      *                    the number of keys in this multimap (i.e., {@code backingMap.size()})
      * @return an ImmutableMap where each key is associated with an ImmutableList of values from the original ListMultimap
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or a stored value list is {@code null}
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null} or returns this multimap's backing map,
+     *         a stored value list is {@code null}, or the copy loses distinct keys
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}, or a stored key is {@code null} and the
      *         supplied map rejects null-key insertion
      * @throws ClassCastException if a stored key cannot be compared or inserted into the supplied map
@@ -1345,13 +1262,29 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
 
         final Map<K, ImmutableList<E>> map = N.requireNonNull(mapSupplier.apply(backingMap.size()), "mapSupplier returned null");
 
+        return copyIntoImmutableMap(map);
+    }
+
+    private ImmutableMap<K, ImmutableList<E>> copyIntoImmutableMap(final Map<K, ImmutableList<E>> map) {
+        final CopyTarget<K, ImmutableList<E>> destination = copyTarget(map);
+
         for (final Map.Entry<K, List<E>> entry : backingMap.entrySet()) {
             // Bug fix: a null value collection (possible only in a corrupted backing map) used to be copied as an empty
             // immutable collection, silently dropping the corruption; it is now rejected with IllegalArgumentException.
             final List<E> source = N.checkArgNotNull(entry.getValue(), "the backing map contains a null value collection");
-            map.put(entry.getKey(), ImmutableList.copyOf(source));
+            ImmutableList<E> values = ImmutableList.copyOf(source);
+
+            // An opaque prefilled map needs distinct references even for cached empty snapshots.
+            if (destination.needsFreshValues() && (values == source || values.isEmpty())) {
+                // ReverseImmutableList stores the forward-ordered backing list in `list`, so recreate
+                // a fresh ReverseImmutableList rather than unwrapping `values.list` and flipping order.
+                values = values.isReorderedView() ? new ImmutableList.ReverseImmutableList<>(values.reversed())
+                        : ImmutableList.create(values.list, true, values.ownsBacking);
+            }
+            destination.put(entry.getKey(), values);
         }
 
+        destination.verify();
         return ImmutableMap.wrap(map);
     }
 }

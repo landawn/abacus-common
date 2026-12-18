@@ -18,13 +18,11 @@ import java.io.IOException;
 import java.io.OutputStream;
 
 /**
- * A compression output stream that uses the Snappy compression algorithm.
- * This class wraps the Xerial Snappy library's SnappyOutputStream to provide
- * fast compression of data written to an underlying output stream.
+ * Compresses bytes in the Xerial Snappy stream format read by {@link SnappyInputStream}.
+ * This stream is not thread-safe.
  *
- * <p>Snappy is a compression/decompression library that aims for very high speeds
- * and reasonable compression ratios. This wrapper emits Xerial's Snappy stream format,
- * which can be read by {@link SnappyInputStream}; it is not the raw or framed Snappy format.</p>
+ * <p>During a write or flush, the target must not call back into this stream to write, flush
+ * or close it. Such calls throw {@link IllegalStateException} to protect pending blocks.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -41,9 +39,9 @@ import java.io.OutputStream;
  */
 public final class SnappyOutputStream extends OutputStream {
 
-    private final org.xerial.snappy.SnappyOutputStream out;
-    private final OutputStream underlying;
-    private boolean closed;
+    private org.xerial.snappy.SnappyOutputStream out;
+    private OutputStream underlying;
+    private boolean active;
 
     /**
      * Creates a new SnappyOutputStream that compresses data written to the specified output stream.
@@ -63,7 +61,7 @@ public final class SnappyOutputStream extends OutputStream {
     public SnappyOutputStream(final OutputStream os) throws IllegalArgumentException {
         N.checkArgNotNull(os, cs.os);
         underlying = os;
-        out = new org.xerial.snappy.SnappyOutputStream(leaveOpen(os));
+        out = new org.xerial.snappy.SnappyOutputStream(new IOUtil.NonClosingOutputStream(os));
     }
 
     /**
@@ -94,28 +92,25 @@ public final class SnappyOutputStream extends OutputStream {
         }
 
         underlying = os;
-        out = new org.xerial.snappy.SnappyOutputStream(leaveOpen(os), bufferSize);
+        out = new org.xerial.snappy.SnappyOutputStream(new IOUtil.NonClosingOutputStream(os), bufferSize);
     }
 
-    private static OutputStream leaveOpen(final OutputStream os) {
-        // Xerial closes its target in a finally block, which can replace a failed final write with a close failure.
-        // Let it finish and release its buffers, but own the target's close here so the first failure is preserved.
-        return new java.io.FilterOutputStream(os) {
-            @Override
-            public void write(final byte[] b, final int off, final int len) throws IOException {
-                out.write(b, off, len); // Keep bulk writes; FilterOutputStream's default writes one byte at a time.
-            }
-
-            @Override
-            public void close() {
-                // The enclosing SnappyOutputStream closes the target exactly once.
-            }
-        };
-    }
-
-    private void assertNotClosed() throws IOException {
-        if (closed) {
+    private org.xerial.snappy.SnappyOutputStream begin() throws IOException {
+        final var encoder = out;
+        if (encoder == null) {
             throw new IOException("Stream is closed");
+        }
+
+        checkIdle();
+        active = true;
+        return encoder;
+    }
+
+    private void checkIdle() {
+        // Xerial advances its output cursor after the target returns. Reentry could
+        // emit the same block twice or change the block being compressed.
+        if (active) {
+            throw new IllegalStateException("Recursive Snappy output operation");
         }
     }
 
@@ -136,8 +131,12 @@ public final class SnappyOutputStream extends OutputStream {
      */
     @Override
     public void write(final int b) throws IOException {
-        assertNotClosed();
-        out.write(b);
+        final var encoder = begin();
+        try {
+            encoder.write(b);
+        } finally {
+            active = false;
+        }
     }
 
     /**
@@ -157,15 +156,7 @@ public final class SnappyOutputStream extends OutputStream {
      */
     @Override
     public void write(final byte[] b) throws NullPointerException, IOException {
-        // Null check first (documented NullPointerException even on a closed stream), and skip empty arrays.
-        // Previously this was assertNotClosed() followed by out.write(b): null was only detected by the delegate
-        // after the closed check, and a zero-length array was still handed to the compressor.
-        N.requireNonNull(b, cs.b);
-        assertNotClosed();
-
-        if (b.length > 0) {
-            out.write(b, 0, b.length);
-        }
+        write(b, 0, b == null ? 0 : b.length);
     }
 
     /**
@@ -193,19 +184,19 @@ public final class SnappyOutputStream extends OutputStream {
     public void write(final byte[] b, final int off, final int length) throws NullPointerException, IndexOutOfBoundsException, IOException {
         N.requireNonNull(b, cs.b);
 
-        // Enforce OutputStream.write(byte[], int, int) contract: org.xerial.snappy.SnappyOutputStream
-        // does not validate bounds and silently no-ops for negative len, so we validate here.
+        // Validate before checking the stream state and avoid overflowing off + length.
         if (off < 0 || length < 0 || length > b.length - off) {
             throw new IndexOutOfBoundsException("off=" + off + ", len=" + length + ", b.length=" + b.length);
         }
 
-        assertNotClosed();
-
-        if (length == 0) {
-            return;
+        final var encoder = begin();
+        try {
+            if (length > 0) {
+                encoder.write(b, off, length);
+            }
+        } finally {
+            active = false;
         }
-
-        out.write(b, off, length);
     }
 
     /**
@@ -226,8 +217,12 @@ public final class SnappyOutputStream extends OutputStream {
      */
     @Override
     public void flush() throws IOException {
-        assertNotClosed();
-        out.flush();
+        final var encoder = begin();
+        try {
+            encoder.flush();
+        } finally {
+            active = false;
+        }
     }
 
     /**
@@ -259,32 +254,25 @@ public final class SnappyOutputStream extends OutputStream {
      */
     @Override
     public void close() throws IOException {
-        if (closed) {
+        final var encoder = out;
+        if (encoder == null) {
             return;
         }
 
-        closed = true;
+        checkIdle();
+        final OutputStream target = underlying;
+        out = null;
+        underlying = null;
 
+        // Xerial closes its target in a finally block. Closing the real sink separately
+        // preserves a failed final write if closing the sink also fails.
         try {
-            out.close();
-        } catch (final IOException e) {
-            closeUnderlyingAfterFailure(e);
-            throw e;
-        } catch (final RuntimeException | Error e) {
-            closeUnderlyingAfterFailure(e);
-            throw e;
+            encoder.close();
+        } catch (final Throwable failure) {
+            IOUtil.closeSuppressing(target, failure);
+            throw failure;
         }
 
-        underlying.close();
-    }
-
-    private void closeUnderlyingAfterFailure(final Throwable primary) {
-        try {
-            underlying.close();
-        } catch (final IOException | RuntimeException | Error cleanupFailure) {
-            if (cleanupFailure != primary) {
-                primary.addSuppressed(cleanupFailure);
-            }
-        }
+        target.close();
     }
 }

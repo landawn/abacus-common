@@ -8,6 +8,31 @@ import com.landawn.abacus.TestBase;
 public class NameUtilTest extends TestBase {
 
     @Test
+    public void longNamesAreParsedWithoutPinningTheirInputOrOversizedParts() throws ReflectiveOperationException {
+        final String part = "prefix" + "雪".repeat(4_096);
+        final String canonical = part + "." + part;
+
+        Assertions.assertSame(part, NameUtil.getCachedName(part));
+        Assertions.assertSame(part, NameUtil.cacheName(part, true));
+        Assertions.assertFalse(NameUtil.isCachedName(part));
+        Assertions.assertEquals(part, NameUtil.getSimpleName(canonical));
+        Assertions.assertEquals(part, NameUtil.getParentName(canonical));
+        Assertions.assertEquals(part, NameUtil.getSimpleName(part));
+        Assertions.assertEquals("", NameUtil.getParentName(part));
+        Assertions.assertEquals("id", NameUtil.getSimpleName(part + ".id"));
+        Assertions.assertEquals("owner", NameUtil.getParentName("owner." + part));
+        Assertions.assertTrue(NameUtil.isCanonicalName(part, canonical));
+
+        for (final String field : java.util.List.of("cachedNamePool", "parentNamePool", "simpleNamePool")) {
+            final java.lang.reflect.Field cache = NameUtil.class.getDeclaredField(field);
+            cache.setAccessible(true);
+            final java.util.Map<?, ?> stored = (java.util.Map<?, ?>) cache.get(null);
+            Assertions.assertFalse(stored.containsKey(canonical), field);
+            Assertions.assertFalse(stored.containsKey(part), field);
+        }
+    }
+
+    @Test
     public void testIsCachedName() {
         String testName = "testName";
 

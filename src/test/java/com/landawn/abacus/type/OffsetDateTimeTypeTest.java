@@ -6,11 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -34,22 +31,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
-import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.util.DateTimeFormat;
 import com.landawn.abacus.util.N;
 
 public class OffsetDateTimeTypeTest extends TestBase {
 
     private OffsetDateTimeType offsetDateTimeType;
-    private CharacterWriter writer;
-    private JsonXmlSerConfig<?> config;
 
     @BeforeEach
     public void setUp() {
         offsetDateTimeType = (OffsetDateTimeType) createType("OffsetDateTime");
-        writer = createCharacterWriter();
-        config = mock(JsonXmlSerConfig.class);
     }
 
     @Test
@@ -284,56 +276,41 @@ public class OffsetDateTimeTypeTest extends TestBase {
 
     @Test
     public void testSerializeToWithNull() throws IOException {
-        offsetDateTimeType.serializeTo(writer, null, config);
-        verify(writer).write(any(char[].class));
+        assertEquals("null", TemporalPrecisionTypeTest.serialized(offsetDateTimeType, null, JsonSerConfig.create()));
     }
 
     @Test
     public void testSerializeToWithValueNoConfig() throws IOException {
-        OffsetDateTime dateTime = OffsetDateTime.now();
-        offsetDateTimeType.serializeTo(writer, dateTime, null);
-        verify(writer).write(anyString());
+        final OffsetDateTime dateTime = OffsetDateTime.parse("2023-12-25T10:30:45.123+05:30");
+        assertEquals(dateTime.toString(), TemporalPrecisionTypeTest.serialized(offsetDateTimeType, dateTime, null));
     }
 
     @Test
     public void testSerializeToWithLongFormat() throws IOException {
-        OffsetDateTime dateTime = OffsetDateTime.now();
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.LONG);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        offsetDateTimeType.serializeTo(writer, dateTime, config);
-        verify(writer).write(anyLong());
+        final OffsetDateTime dateTime = OffsetDateTime.parse("2023-12-25T10:30:45.123+05:30");
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.LONG).noStringQuotation();
+        assertEquals(Long.toString(dateTime.toInstant().toEpochMilli()), TemporalPrecisionTypeTest.serialized(offsetDateTimeType, dateTime, config));
     }
 
     @Test
     public void testSerializeToWithISO8601DateTimeFormat() throws IOException {
-        OffsetDateTime dateTime = OffsetDateTime.of(2023, 12, 25, 10, 30, 45, 123456789, ZoneOffset.ofHoursMinutes(5, 30));
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_DATE_TIME);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        offsetDateTimeType.serializeTo(writer, dateTime, config);
-        verify(writer).write("2023-12-25T10:30:45+05:30");
+        final OffsetDateTime dateTime = OffsetDateTime.of(2023, 12, 25, 10, 30, 45, 123456789, ZoneOffset.ofHoursMinutes(5, 30));
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_DATE_TIME).noStringQuotation();
+        assertEquals("2023-12-25T10:30:45+05:30", TemporalPrecisionTypeTest.serialized(offsetDateTimeType, dateTime, config));
     }
 
     @Test
     public void testSerializeToWithISO8601TimestampFormat() throws IOException {
-        OffsetDateTime dateTime = OffsetDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneOffset.ofHoursMinutes(5, 30));
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_TIMESTAMP);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        offsetDateTimeType.serializeTo(writer, dateTime, config);
-        verify(writer).write("2023-12-25T10:30:45.000+05:30");
+        final OffsetDateTime dateTime = OffsetDateTime.of(2023, 12, 25, 10, 30, 45, 0, ZoneOffset.ofHoursMinutes(5, 30));
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_TIMESTAMP).noStringQuotation();
+        assertEquals("2023-12-25T10:30:45.000+05:30", TemporalPrecisionTypeTest.serialized(offsetDateTimeType, dateTime, config));
     }
 
     @Test
     public void testSerializeToWithQuotation() throws IOException {
-        OffsetDateTime dateTime = OffsetDateTime.now();
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_DATE_TIME);
-        when(config.getStringQuotation()).thenReturn('"');
-
-        offsetDateTimeType.serializeTo(writer, dateTime, config);
-        verify(writer, times(2)).write('"'); // Opening and closing quotes
-        verify(writer).write(anyString());
+        final OffsetDateTime dateTime = OffsetDateTime.parse("2023-12-25T10:30:45.123+05:30");
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_DATE_TIME);
+        assertEquals("\"2023-12-25T10:30:45+05:30\"", TemporalPrecisionTypeTest.serialized(offsetDateTimeType, dateTime, config));
     }
 
     // --- review fixes 2026-09-06 (T10-01, T10-02, T10-03) ---

@@ -39,8 +39,14 @@ public class GuavaCollectionFactoryContractTest extends TestBase {
 
         M empty = type.valueOf("{\"a\":null,\"b\":[]}");
         assertTrue(empty.isEmpty());
-        assertEquals(sized ? 2 : -1, empty.requestedKeys);
+        assertEquals(sized ? 0 : -1, empty.requestedKeys);
         assertEquals(sized ? 0 : -1, empty.requestedValues);
+
+        // Only keys that retain values contribute to either capacity hint.
+        M mixed = type.valueOf("{\"a\":null,\"b\":[],\"c\":[2,3]}");
+        assertEquals(List.of(2, 3), List.copyOf(mixed.get("c")));
+        assertEquals(sized ? 1 : -1, mixed.requestedKeys);
+        assertEquals(sized ? 2 : -1, mixed.requestedValues);
     }
 
     static java.util.stream.Stream<Arguments> multisets() {
@@ -66,7 +72,7 @@ public class GuavaCollectionFactoryContractTest extends TestBase {
     }
 
     static java.util.stream.Stream<Class<? extends MapFixture>> invalidMaps() {
-        return java.util.stream.Stream.of(WrongReturnMap.class, InstanceFactoryMap.class, PrivateFactoryMap.class);
+        return java.util.stream.Stream.of(WrongReturnMap.class, InstanceFactoryMap.class, PrivateFactoryMap.class, NullFactoryMap.class);
     }
 
     @ParameterizedTest(name = "{0}")
@@ -75,10 +81,11 @@ public class GuavaCollectionFactoryContractTest extends TestBase {
         GuavaMultimapType<String, Integer, ?> type = new GuavaMultimapType<>(target, "String", "Integer");
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> type.valueOf("{\"a\":[1]}"));
         assertTrue(failure.getMessage().contains(target.getName()));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf("{}"));
     }
 
     static java.util.stream.Stream<Class<? extends MultisetFixture>> invalidMultisets() {
-        return java.util.stream.Stream.of(WrongReturnMultiset.class, InstanceFactoryMultiset.class, PrivateFactoryMultiset.class);
+        return java.util.stream.Stream.of(WrongReturnMultiset.class, InstanceFactoryMultiset.class, PrivateFactoryMultiset.class, NullFactoryMultiset.class);
     }
 
     @ParameterizedTest(name = "{0}")
@@ -87,6 +94,7 @@ public class GuavaCollectionFactoryContractTest extends TestBase {
         GuavaMultisetType<String, ?> type = new GuavaMultisetType<>(target, "String");
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> type.valueOf("{\"a\":1}"));
         assertTrue(failure.getMessage().contains(target.getName()));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf("{}"));
     }
 
     public abstract static class MapFixture extends ForwardingMultimap<String, Integer> {
@@ -134,6 +142,16 @@ public class GuavaCollectionFactoryContractTest extends TestBase {
 
         public static SizedFactoryMap create(int keys, int values) {
             return new SizedFactoryMap(keys, values, true);
+        }
+    }
+
+    public static final class NullFactoryMap extends MapFixture {
+        private NullFactoryMap() {
+            super(-1, -1);
+        }
+
+        public static NullFactoryMap create() {
+            return null;
         }
     }
 
@@ -222,6 +240,16 @@ public class GuavaCollectionFactoryContractTest extends TestBase {
 
         public static SizedFactoryMultiset create(int size) {
             return new SizedFactoryMultiset(size, true);
+        }
+    }
+
+    public static final class NullFactoryMultiset extends MultisetFixture {
+        private NullFactoryMultiset(int size) {
+            super(size);
+        }
+
+        public static NullFactoryMultiset create(int size) {
+            return null;
         }
     }
 

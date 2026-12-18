@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.Assertions;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.Multimap;
 import com.landawn.abacus.util.N;
@@ -27,6 +29,63 @@ public class MultimapTypeTest extends TestBase {
     public void setUp() {
         listMultimapType = (MultimapType<String, Integer, List<Integer>, ListMultimap<String, Integer>>) createType("ListMultimap<String, Integer>");
         setMultimapType = (MultimapType<String, Integer, Set<Integer>, SetMultimap<String, Integer>>) createType("SetMultimap<String, Integer>");
+    }
+
+    @Test
+    void namedKeysAndElementsRoundTripThroughLiveViews() {
+        final ListMultimap<Boolean, byte[]> source = N.newLinkedListMultimap();
+        final byte[] bytes = { 1, 2 };
+        source.put(true, bytes);
+        source.put(true, null);
+        source.put(false, new byte[0]);
+
+        for (final String schema : List.of("ListMultimap<BooleanChar, Base64Encoded>", "Multimap<BooleanChar, List<Base64Encoded>>",
+                "Multimap<BooleanChar, Base64Encoded, List<Base64Encoded>>")) {
+            final Type<Multimap<Boolean, byte[], List<byte[]>>> type = Type.of(schema);
+            final String json = type.stringOf(source);
+            assertEquals("{\"Y\": [\"AQI=\", null], \"N\": [\"\"]}", json);
+            final Multimap<Boolean, byte[], List<byte[]>> result = type.valueOf(json);
+            Assertions.assertArrayEquals(bytes, result.get(true).get(0));
+            assertNull(result.get(true).get(1));
+            Assertions.assertArrayEquals(new byte[0], result.get(false).get(0));
+        }
+
+        final ListMultimap<Boolean, Map<Boolean, byte[]>> nested = N.newListMultimap();
+        nested.put(true, Map.of(false, bytes));
+        final Type<ListMultimap<Boolean, Map<Boolean, byte[]>>> type = Type.of("ListMultimap<BooleanInt, Map<BooleanChar, Base64Encoded>>");
+        final String json = type.stringOf(nested);
+        assertEquals("{\"1\": [{\"N\": \"AQI=\"}]}", json);
+        Assertions.assertArrayEquals(bytes, type.valueOf(json).get(true).get(0).get(false));
+    }
+
+    @Test
+    void namedMapViewsRetainDuplicateTextAndNullKeyRules() {
+        // A raw caller can supply a literal key with the same text as the handler's key.
+        final ListMultimap raw = N.newLinkedListMultimap();
+        raw.put(true, "first");
+        raw.put("Y", "later");
+        final Type<ListMultimap<Boolean, String>> flags = Type.of("ListMultimap<BooleanChar, String>");
+        final String duplicates = flags.stringOf(raw);
+        assertEquals("{\"Y\": [\"first\"], \"Y\": [\"later\"]}", duplicates);
+        assertEquals(List.of("later"), flags.valueOf(duplicates).get(true));
+
+        final ListMultimap<String, byte[]> nullKey = N.newListMultimap();
+        nullKey.put(null, new byte[] { 1, 2 });
+        final Type<ListMultimap<String, byte[]>> strings = Type.of("ListMultimap<String, Base64Encoded>");
+        final String json = strings.stringOf(nullKey);
+        assertEquals("{\"null\": [\"AQI=\"]}", json);
+        Assertions.assertArrayEquals(new byte[] { 1, 2 }, strings.valueOf(json).get("null").get(0));
+    }
+
+    @Test
+    void namedMapViewReleasesTheSourceAfterACycle() {
+        final ListMultimap<Boolean, Object> source = N.newListMultimap();
+        final Type<ListMultimap<Boolean, Object>> type = Type.of("ListMultimap<BooleanChar, Object>");
+        source.put(true, source);
+        assertThrows(ParsingException.class, () -> type.stringOf(source));
+        source.clear();
+        source.put(false, 42);
+        assertEquals("{\"N\": [42]}", type.stringOf(source));
     }
 
     @Test

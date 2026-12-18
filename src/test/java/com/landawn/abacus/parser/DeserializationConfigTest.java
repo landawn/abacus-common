@@ -23,9 +23,57 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.N;
 
 public class DeserializationConfigTest extends TestBase {
+
+    private static final class RejectedTypeHint {
+    }
+
+    @Test
+    public void nullPropertyNameDoesNotRegisterTheRejectedType() {
+        final String name = RejectedTypeHint.class.getName();
+        assertNull(TypeFactory.getTypeIfPresent(name));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> config.setValueType(null, name));
+        assertNull(TypeFactory.getTypeIfPresent(name));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> config.setValueType(null, RejectedTypeHint.class));
+        assertNull(TypeFactory.getTypeIfPresent(name));
+        assertNull(TypeFactory.getTypeIfPresent(RejectedTypeHint.class.getCanonicalName()));
+        assertFalse(config.hasValueTypes());
+    }
+
+    @Test
+    public void copiedTypesRetainComparatorAcrossDetachedWrites() {
+        final Map<String, Type<?>> types = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        types.put("Count", Type.of(Integer.class));
+        final JsonDeserConfig original = new JsonDeserConfig().setValueTypes(types);
+        final JsonDeserConfig first = original.copy();
+        final JsonDeserConfig second = first.copy();
+
+        types.clear();
+        assertNull(original.getValueType("Count"));
+        assertSame(Type.of(Integer.class), first.getValueType("count"));
+        second.setValueType("COUNT", Long.class);
+        assertSame(Type.of(Long.class), second.getValueType("count"));
+        assertSame(Type.of(Integer.class), first.getValueType("count"));
+    }
+
+    @Test
+    public void copiedTypesKeepIdentityKeysDistinct() {
+        final Map<String, Type<?>> types = new java.util.IdentityHashMap<>();
+        final String first = new String("key");
+        final String second = new String("key");
+        types.put(first, Type.of(Integer.class));
+        types.put(second, Type.of(Long.class));
+
+        final JsonDeserConfig copy = new JsonDeserConfig().setValueTypes(types).copy();
+        final JsonDeserConfig detached = copy.copy().setValueType(first, Boolean.class);
+        assertSame(Type.of(Integer.class), copy.getValueType(first));
+        assertSame(Type.of(Boolean.class), detached.getValueType(first));
+        assertSame(Type.of(Long.class), detached.getValueType(second));
+        assertNull(detached.getValueType(new String("key")));
+    }
 
     private TestDeserializationConfig config;
 

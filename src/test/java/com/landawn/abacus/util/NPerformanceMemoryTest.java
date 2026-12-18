@@ -28,6 +28,46 @@ import com.landawn.abacus.TestBase;
 @Tag("slow-test")
 public class NPerformanceMemoryTest extends TestBase {
 
+    @Test
+    void distinctUsesBoundedStorageForDenseAndSparseIntegerRanges() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean bean = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        org.junit.jupiter.api.Assumptions.assumeTrue(bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled());
+        final int size = 65_536;
+        final int[] ints = new int[size];
+        final long[] longs = new long[size];
+
+        for (int i = 0; i < size; i++) {
+            ints[i] = (i * 11) & (size - 1);
+            longs[i] = Long.MIN_VALUE + ints[i];
+        }
+
+        N.distinct(ints);
+        N.distinct(longs);
+        long before = bean.getCurrentThreadAllocatedBytes();
+        final int[] distinctInts = N.distinct(ints);
+        final long[] distinctLongs = N.distinct(longs);
+        long bytes = bean.getCurrentThreadAllocatedBytes() - before;
+        assertArrayEquals(ints, distinctInts);
+        assertArrayEquals(longs, distinctLongs);
+        // The results alone occupy about 768 KiB. Growing two key tables would add several MiB.
+        assertTrue(bytes < 2_000_000, "allocated " + bytes + " bytes for dense ranges");
+
+        // This span qualifies for a bitmap but only two positions are occupied.
+        for (int i = 0; i < size; i++) {
+            ints[i] = (i & 1) * (8 * size - 1);
+            longs[i] = Long.MIN_VALUE + ints[i];
+        }
+
+        before = bean.getCurrentThreadAllocatedBytes();
+        final int[] sparseInts = N.distinct(ints);
+        final long[] sparseLongs = N.distinct(longs);
+        bytes = bean.getCurrentThreadAllocatedBytes() - before;
+        assertArrayEquals(new int[] { ints[0], ints[1] }, sparseInts);
+        assertArrayEquals(new long[] { longs[0], longs[1] }, sparseLongs);
+        assertTrue(bytes < 64_000, "allocated " + bytes + " bytes for two keys");
+    }
+
     // ---- perf review 2026-10-08 G045 end ----
     // ---- perf review 2026-10-08 G046 begin ----
     @Nested

@@ -22,6 +22,23 @@ import org.junit.jupiter.api.Test;
 
 public class MultisetAddTest extends MultisetTestSupport {
 
+    @Test
+    public void repeatedListsPreserveTheAcceptedPrefixOnOverflow() {
+        final Multiset<String> counts = new Multiset<>(Collections.nCopies(Integer.MAX_VALUE, "x"));
+        assertEquals(Integer.MAX_VALUE, counts.getCount("x"));
+        assertTrue(counts.containsAll(Collections.nCopies(Integer.MAX_VALUE, "x")));
+        assertFalse(counts.containsAll(Collections.nCopies(Integer.MAX_VALUE, "y")));
+
+        counts.setCount("x", 2);
+        assertThrows(IllegalArgumentException.class, () -> counts.addAll(Collections.nCopies(Integer.MAX_VALUE, "x"), 4));
+        assertEquals(Integer.MAX_VALUE - 1, counts.getCount("x"));
+        assertThrows(IllegalArgumentException.class, () -> counts.addAll(Collections.nCopies(2, "x")));
+        assertEquals(Integer.MAX_VALUE, counts.getCount("x"));
+        assertTrue(counts.addAll(Collections.nCopies(5, null), 3));
+        assertEquals(15, counts.getCount(null));
+        assertFalse(counts.addAll(Collections.nCopies(0, null), Integer.MAX_VALUE));
+    }
+
     // add
 
     @Test

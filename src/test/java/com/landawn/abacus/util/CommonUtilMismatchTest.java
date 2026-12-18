@@ -4,8 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Assertions;
@@ -14,6 +17,55 @@ import org.junit.jupiter.api.Test;
 public class CommonUtilMismatchTest extends CommonUtilTestSupport {
 
     // mismatch
+
+    @Test
+    public void mismatchCountsOnlyComparedOccurrencesAcrossCompactRuns() {
+        final Multiset<String> first = new Multiset<>(LinkedHashMap.class);
+        first.add("a", Integer.MAX_VALUE);
+        first.add("b");
+        final List<String> copies = Collections.nCopies(Integer.MAX_VALUE, "a");
+        assertEquals(Integer.MAX_VALUE, N.mismatch(first, ImmutableCollection.wrap(copies)));
+        assertEquals(-1, N.mismatch(first, 1, copies, 0, Integer.MAX_VALUE - 1));
+
+        final Multiset<String> second = new Multiset<>(LinkedHashMap.class);
+        second.add("a", Integer.MAX_VALUE - 2);
+        second.add("b", 2);
+        assertEquals(Integer.MAX_VALUE - 3, N.mismatch(copies, 0, second, 1, Integer.MAX_VALUE - 1));
+        second.add("a", 2);
+        Assertions.assertThrows(ArithmeticException.class, () -> N.mismatch(first, second));
+        assertEquals(-1, N.mismatch(Iterators.repeat("x", Long.MAX_VALUE), Iterators.repeat("x", Long.MAX_VALUE)));
+    }
+
+    @Test
+    public void mismatchKeepsSharedCursorConsumptionAndEveryUserCallback() {
+        final ObjIterator<Integer> shared = Iterators.repeat(1, 7);
+        assertEquals(-1, N.mismatch(shared, shared));
+        Assertions.assertThrows(NoSuchElementException.class, () -> N.mismatch(shared, shared.limit(7)));
+        final int[] calls = { 0 };
+        final Function<String, String> extract = value -> {
+            calls[0]++;
+            return value;
+        };
+        assertEquals(-1, N.mismatch(Collections.nCopies(6, "x"), Collections.nCopies(6, "x"), extract));
+        assertEquals(12, calls[0]);
+        assertEquals(-1, N.mismatch(Collections.nCopies(6, "x"), 1, Collections.nCopies(6, "x"), 2, 4, extract));
+        assertEquals(20, calls[0]);
+
+        class Counted {
+            @Override
+            public boolean equals(final Object other) {
+                calls[0]++;
+                return other instanceof Counted;
+            }
+
+            @Override
+            public int hashCode() {
+                return 1;
+            }
+        }
+        assertEquals(-1, N.mismatch(Iterators.repeat(new Counted(), 5), Iterators.repeat(new Counted(), 5)));
+        assertEquals(25, calls[0]);
+    }
 
     @Test
     public void testMismatch_BooleanArray() {

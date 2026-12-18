@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -163,6 +164,28 @@ public class LZ4BlockOutputStreamTest extends TestBase {
     }
 
     @Test
+    public void bufferedBytesDoNotOverflowTheLengthOfALargeWrite() throws IOException {
+        org.junit.jupiter.api.Assumptions.assumeTrue(Runtime.getRuntime().maxMemory() > (3L << 30), "requires space for a 2 GiB byte array");
+
+        final byte[] data = new byte[Integer.MAX_VALUE - 128];
+        data[0] = 7;
+        data[data.length - 1] = 17;
+        final ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+        try (LZ4BlockOutputStream out = new LZ4BlockOutputStream(compressed)) {
+            out.write(new byte[1024]);
+            out.write(data);
+        }
+
+        try (LZ4BlockInputStream in = new LZ4BlockInputStream(new ByteArrayInputStream(compressed.toByteArray()))) {
+            in.skipNBytes(1024);
+            assertEquals(7, in.read());
+            in.skipNBytes(data.length - 2L);
+            assertEquals(17, in.read());
+            assertEquals(-1, in.read());
+        }
+    }
+
+    @Test
     public void testLargeData() throws IOException {
         final byte[] raw = new byte[100_000];
         for (int i = 0; i < raw.length; i++) {
@@ -201,6 +224,147 @@ public class LZ4BlockOutputStreamTest extends TestBase {
         assertEquals("write failed", thrown.getMessage());
         assertEquals(1, thrown.getSuppressed().length);
         assertEquals("close failed", thrown.getSuppressed()[0].getMessage());
+    }
+
+    @Test
+    public void implicitFinishDoesNotRetryAFailedSinkCloseOrRetainTheEncoder() throws Exception {
+        final class Sink extends ByteArrayOutputStream {
+            int closes;
+
+            @Override
+            public void close() throws IOException {
+                if (++closes == 1) {
+                    throw new IOException("close failed");
+                }
+            }
+        }
+
+        final Sink sink = new Sink();
+        final LZ4BlockOutputStream out = new LZ4BlockOutputStream(sink);
+        out.write(42);
+        final IOException failure = assertThrows(IOException.class, out::close);
+        assertEquals("close failed", failure.getMessage());
+        assertEquals(1, sink.closes);
+        assertEquals(0, failure.getSuppressed().length);
+
+        // Finishing succeeded. Only the sink needs to be retried, never the encoded blocks.
+        final var encoder = LZ4BlockOutputStream.class.getDeclaredField("out");
+        encoder.setAccessible(true);
+        assertNull(encoder.get(out));
+        assertThrows(IllegalStateException.class, () -> out.write(43));
+        final int bytes = sink.size();
+        out.close();
+        out.close();
+        assertEquals(2, sink.closes);
+        assertEquals(bytes, sink.size());
+        assertArrayEquals(new byte[] { 42 }, decompress(sink.toByteArray()));
+    }
+
+    @Test
+    public void finishReleasesTheEncoderAndKeepsTheSinkUntilClose() throws Exception {
+        final class Sink extends ByteArrayOutputStream {
+            int flushes;
+            int closes;
+
+            @Override
+            public void flush() {
+                flushes++;
+            }
+
+            @Override
+            public void close() {
+                closes++;
+            }
+        }
+
+        final Sink sink = new Sink();
+        final var out = new LZ4BlockOutputStream(sink, 1024);
+        out.write(new byte[] { 4, 5 });
+        out.finish();
+        assertArrayEquals(new byte[] { 4, 5 }, decompress(sink.toByteArray()));
+        final var encoder = LZ4BlockOutputStream.class.getDeclaredField("out");
+        encoder.setAccessible(true);
+        assertNull(encoder.get(out), "finish no longer needs either block buffer");
+
+        final int flushes = sink.flushes;
+        out.flush();
+        assertEquals(flushes + 1, sink.flushes);
+        assertEquals(0, sink.closes);
+        assertThrows(IllegalStateException.class, out::finish);
+        assertThrows(IllegalStateException.class, () -> out.write(new byte[0]));
+        assertThrows(IndexOutOfBoundsException.class, () -> out.write(new byte[1], 2, 0));
+        out.close();
+        out.close();
+        out.flush();
+        assertEquals(flushes + 1, sink.flushes);
+        assertEquals(1, sink.closes);
+        final var target = LZ4BlockOutputStream.class.getDeclaredField("underlying");
+        target.setAccessible(true);
+        assertNull(target.get(out));
+    }
+
+    @Test
+    public void recursiveWritesAndFinishCannotDuplicateABlockOrEndMarker() throws IOException {
+        final class Sink extends ByteArrayOutputStream {
+            LZ4BlockOutputStream owner;
+            boolean attempted;
+
+            @Override
+            public void write(final byte[] data, final int off, final int len) {
+                super.write(data, off, len);
+
+                if (!attempted) {
+                    attempted = true;
+                    assertThrows(IllegalStateException.class, owner::finish);
+                    assertThrows(IllegalStateException.class, owner::close);
+                    assertThrows(IllegalStateException.class, owner::flush);
+                    assertThrows(IllegalStateException.class, () -> owner.write(7));
+                    assertThrows(IllegalStateException.class, () -> owner.write(data, off, len));
+                }
+            }
+        }
+
+        for (final int length : new int[] { 3, 65 }) {
+            final Sink sink = new Sink();
+            final byte[] raw = new byte[length];
+            try (LZ4BlockOutputStream output = new LZ4BlockOutputStream(sink, 64)) {
+                sink.owner = output;
+                output.write(raw);
+                output.finish();
+            }
+
+            assertTrue(sink.attempted);
+            final var source = new ByteArrayInputStream(sink.toByteArray());
+            try (LZ4BlockInputStream input = new LZ4BlockInputStream(source)) {
+                assertArrayEquals(raw, input.readAllBytes());
+                assertEquals(0, source.available(), "no extra end marker");
+            }
+        }
+    }
+
+    @Test
+    public void reentrantCloseFromTheSinkClosesItOnlyOnce() throws Exception {
+        final class Sink extends ByteArrayOutputStream {
+            LZ4BlockOutputStream owner;
+            int closes;
+
+            @Override
+            public void close() throws IOException {
+                if (++closes == 1) {
+                    owner.close();
+                }
+            }
+        }
+
+        final Sink sink = new Sink();
+        sink.owner = new LZ4BlockOutputStream(sink);
+        sink.owner.write(13);
+        sink.owner.close();
+        assertEquals(1, sink.closes);
+        assertArrayEquals(new byte[] { 13 }, decompress(sink.toByteArray()));
+        final var encoder = LZ4BlockOutputStream.class.getDeclaredField("out");
+        encoder.setAccessible(true);
+        assertNull(encoder.get(sink.owner));
     }
 
     @Test

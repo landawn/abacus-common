@@ -28,11 +28,16 @@ import com.landawn.abacus.util.SK;
  * <p>
  * Unlike {@link com.landawn.abacus.util.u.Optional Optional} (which disallows {@code null} values),
  * a {@code Holder} may hold {@code null} as its current value. SQL {@code NULL} columns are
- * mapped to a {@code null}-valued {@code Holder} on read, and a {@code null}-valued
- * {@code Holder} maps to SQL {@code NULL} on write.
+ * read as a {@code Holder} holding {@code null}. The element type defines the JDBC binding
+ * for a {@code null} value.
  * <p>
  * This type handler supports generic type parameters of the form {@code Holder<T>}
  * and delegates element serialization/deserialization to the appropriate element type handler.
+ *
+ * <p>The nesting limit of 256 active containers is shared with other wrappers, including
+ * tuples, optionals and HBase columns. Plain appending also counts object arrays, maps and
+ * collections. Exceeding the limit raises {@link IllegalArgumentException} during plain appending
+ * or {@link com.landawn.abacus.exception.ParsingException} when rendering a serialized value.</p>
  *
  * @param <T> the type of value wrapped by the {@code Holder}
  */
@@ -50,19 +55,7 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
 
     private final Class<?> boxedElementClass;
 
-    /**
-     * Whether a value that is already an instance of {@link #boxedElementClass} can be returned without conversion.
-     * Bug fix: also {@code false} for a generic-component array such as {@code List<Integer>[]}: its raw class
-     * {@code List[]} matches any {@code List[]}, and array handlers report {@code isParameterizedType() == false}, so a
-     * {@code List<String>[]} passed through unconverted and later failed with {@code ClassCastException}.
-     */
     private final boolean elementInstancesPassThrough;
-
-    /**
-     * Whether {@link #valueOf(Object)} also opens the wrapper kinds other than this handler's own (see
-     * {@link Utils#unwrapValue(Object)}). It is {@code false} when the element type is itself a wrapper class, so such an
-     * input is converted as the element instead of being opened.
-     */
     private final boolean unwrapsOtherWrappers;
 
     /**
@@ -77,14 +70,14 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
         this(TypeFactory.getType(parameterTypeName));
     }
 
-    private HolderType(final Type<T> elementType) {
+    HolderType(final Type<T> elementType) {
         super(HOLDER + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN);
 
         declaringName = HOLDER + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
         this.elementType = elementType;
         parameterTypes = List.of(elementType);
-        boxedElementClass = elementType.javaType().isPrimitive() ? ClassUtil.wrap(elementType.javaType()) : elementType.javaType();
-        elementInstancesPassThrough = !elementType.isParameterizedType() && elementType.reflectType() instanceof Class;
+        boxedElementClass = ClassUtil.wrapPrimitive(elementType.javaType());
+        elementInstancesPassThrough = Utils.canReuseElement(elementType);
         unwrapsOtherWrappers = !Utils.isWrapperClass(boxedElementClass);
     }
 
@@ -197,12 +190,6 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * String str2 = type.stringOf(nullHolder);   // Returns null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the Holder object to convert; may be {@code null}
      * @return the string representation of the contained value,
      *         or {@code null} if {@code x} is {@code null} or holds a {@code null} value
@@ -242,10 +229,6 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * Holder<Integer> nullHolder = type.valueOf(null);   // Returns a new Holder holding null
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert; may be {@code null}
      * @return a Holder containing the parsed value, or a Holder holding {@code null} if {@code str} is {@code null}
      * @throws RuntimeException if the declared element type rejects the non-null input during conversion.
@@ -273,28 +256,12 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
     @SuppressWarnings("unchecked")
     @Override
     public Holder<T> valueOf(final Object obj) throws RuntimeException {
-        if (obj == null) {
+        final Object unwrapped = Utils.wrapperElement(obj, unwrapsOtherWrappers || obj instanceof Holder<?>);
+        if (unwrapped == Utils.EMPTY_WRAPPER || unwrapped == null) {
             return new Holder<>();
-        }
-
-        // Bug fix: open every wrapper kind (u.Optional, java.util.Optional, Nullable, Holder), not only this handler's
-        // own, so Optional<Object>.valueOf(Nullable.of(42)) holds 42 instead of the Nullable; other kinds stay the element
-        // when the element type is itself a wrapper. A wrapped value is converted like a bare one (elementType.valueOf):
-        // N.convert read a Character as its UTF-16 code unit (Optional.of('7') became 55 for an Integer element).
-        final Object val = (obj instanceof Holder || unwrapsOtherWrappers) ? Utils.unwrapValue(obj) : Utils.NOT_A_WRAPPER;
-        final Object unwrapped;
-
-        if (val == Utils.NOT_A_WRAPPER) {
-            unwrapped = obj;
-        } else if (val == Utils.EMPTY_WRAPPER || val == null) {
-            return new Holder<>();
-        } else {
-            unwrapped = val;
-        }
-
-        if (unwrapped instanceof String str) {
+        } else if (unwrapped instanceof String str) {
             return valueOf(str);
-        } else if (boxedElementClass.isInstance(unwrapped) && elementInstancesPassThrough) {
+        } else if (elementInstancesPassThrough && boxedElementClass.isInstance(unwrapped)) {
             return Holder.of((T) unwrapped);
         }
 
@@ -322,16 +289,15 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * @param columnIndex the 1-based column index to retrieve the value from
      * @return a {@code Holder} containing the retrieved value, or a {@code Holder} holding {@code null} if the value is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is {@code null} and the selected type handler accesses it.
-     * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
+     * @throws SQLException if the JDBC read, SQL null check or release of a discarded JDBC resource fails.
      * @throws RuntimeException if the declared element type cannot convert the column value.
      */
     @Override
     public Holder<T> get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, RuntimeException {
-        // Use the declared handler to retain nested generic metadata. Primitive JDBC getters return
-        // default values for SQL NULL, so inspect wasNull before wrapping that value.
         final T result = elementType.get(rs, columnIndex);
 
-        return result == null || rs.wasNull() ? new Holder<>() : Holder.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
+        return Utils.isJdbcNull(rs, elementType, result) ? new Holder<>()
+                : Holder.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
@@ -342,21 +308,20 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * @param columnName the label for the column specified with the SQL AS clause
      * @return a Holder containing the retrieved value, or a Holder holding {@code null} if the value is SQL NULL
      * @throws NullPointerException if {@code rs} is {@code null} and the selected type handler accesses it.
-     * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
+     * @throws SQLException if the JDBC read, SQL null check or release of a discarded JDBC resource fails.
      * @throws RuntimeException if the declared element type cannot convert the column value.
      */
     @Override
     public Holder<T> get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, RuntimeException {
-        // Use the declared handler to retain nested generic metadata. Primitive JDBC getters return
-        // default values for SQL NULL, so inspect wasNull before wrapping that value.
         final T result = elementType.get(rs, columnName);
 
-        return result == null || rs.wasNull() ? new Holder<>() : Holder.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
+        return Utils.isJdbcNull(rs, elementType, result) ? new Holder<>()
+                : Holder.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
      * Sets a parameter in a PreparedStatement to the value contained in a {@link Holder}.
-     * If the Holder is {@code null} or holds a {@code null} value, sets the parameter to SQL NULL.
+     * A {@code null} holder passes {@code null} to the element handler.
      *
      * <p>The declared element handler performs the binding, including its null mapping and JDBC representation.</p>
      *
@@ -374,7 +339,7 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
 
     /**
      * Sets a named parameter in a CallableStatement to the value contained in a {@link Holder}.
-     * If the Holder is {@code null} or holds a {@code null} value, sets the parameter to SQL NULL.
+     * A {@code null} holder passes {@code null} to the element handler.
      *
      * <p>The declared element handler performs the binding, including its null mapping and JDBC representation.</p>
      *
@@ -435,26 +400,13 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * {@code Object} the handler of the value's runtime class is used instead, exactly as
      * {@link #serializeTo(CharacterWriter, Holder, JsonXmlSerConfig)} does, so a map, collection or bean value
      * keeps the {@code toString()}-style form rather than falling back to {@code ObjectType}'s JSON {@code stringOf}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} delegates to the declared element type's plain append
-     * contract, whereas {@code serializeTo} delegates to its serialization contract.
      *
      * @param appendable the Appendable to write to
      * @param x the Holder value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
      * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public void appendTo(final Appendable appendable, final Holder<T> x) throws NullPointerException, IOException, RuntimeException {
         Objects.requireNonNull(appendable);
@@ -468,11 +420,7 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
             AbstractTupleType.enterAppendContainer(x);
 
             try {
-                // An Object slot has no usable declared handler (ObjectType has no appendTo of its own, so it falls back
-                // to stringOf, i.e. the JSON form); dispatch on the runtime class the way serializeTo does.
-                final Type type = elementType.isObject() ? TypeFactory.getType(value.getClass()) : elementType;
-
-                type.appendTo(appendable, value);
+                AbstractTupleType.appendElement(appendable, elementType, value);
             } finally {
                 AbstractTupleType.exitAppendContainer(x);
             }
@@ -480,38 +428,27 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
     }
 
     /**
-     * Writes the serialized representation of a {@link Holder} to a {@link CharacterWriter}.
-     * <p>
-     * A {@code null} Holder, and one holding a {@code null} value, are both written by the declared element type
-     * handler, so that handler's null-substitution flags apply: {@code Holder<Integer>} honours
-     * {@code config.isWriteNullNumberAsZero()} (written as {@code 0}), {@code Holder<Boolean>} honours
-     * {@code writeNullBooleanAsFalse} ({@code false}) and {@code Holder<String>} honours
-     * {@code writeNullStringAsEmpty} ({@code ""}); without such a flag the literal {@code null} is written.
-     * <p>
-     * A non-{@code null} value is written by the declared element type handler - the handler for the {@code T} of
-     * {@code Holder<T>}, not the handler of the value's runtime class. When the declared element type is
-     * {@code Object} the handler of the value's runtime class is used instead, so {@code Holder.of(1)} inside a
-     * {@code List<Object>} is written as {@code 1}, not {@code "1"}. A value whose handler is not
-     * {@linkplain Type#isSerializable() serializable} delegates via
-     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)}: structured handlers
-     * (beans, maps, {@code List<Object>}, i.e., {@link SerializationType} other than {@link SerializationType#UNKNOWN})
-     * write compact embedded JSON directly to a {@link com.landawn.abacus.util.BufferedJsonWriter} (or character-escaped
-     * to other writers) under {@code JsonSerConfig}, write character-escaped embedded JSON using XML defaults (rejecting
-     * nested present-null {@code Nullable} values with {@link com.landawn.abacus.exception.ParsingException}) under
-     * {@code XmlSerConfig}, and fall back to escaped {@code stringOf} text under other or {@code null} configs;
-     * {@link SerializationType#UNKNOWN} handlers keep their own {@code serializeTo} form. Any string quotation or
-     * character escaping is performed by the delegated handler according to the supplied serialization config.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML using the declared
-     * element type's serializer, whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style
-     * rendering.
+     * Writes the value of a {@link Holder} using the declared element type. For a non-null
+     * value declared as {@code Object}, the runtime handler preserves the value's shape.
+     * For example, {@code Holder.of(1)} writes the JSON number {@code 1}.
+     *
+     * <p>A null holder or a holder containing null passes null to the element handler.
+     * With the respective substitution flags enabled, {@code Holder<Integer>} writes
+     * {@code 0}, {@code Holder<Boolean>} writes {@code false}, and {@code Holder<String>}
+     * writes {@code ""}. The handler reads the holder once per call.</p>
+     *
+     * <p>For a reference back to an active holder, circular-reference support writes
+     * the literal {@code null}. Without it, the handler rejects the cycle.</p>
+     *
+     * <p>For structured values, see the {@link Type#serializeTo(CharacterWriter, Object, JsonXmlSerConfig)
+     * embedded JSON rules}.</p>
      *
      * @param writer the CharacterWriter to write to
      * @param x the Holder value to write, may be {@code null}
      * @param config the serialization configuration, may be {@code null}
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Holder<T> x, final JsonXmlSerConfig<?> config)

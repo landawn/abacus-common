@@ -1,17 +1,21 @@
 package com.landawn.abacus.util;
 
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Random;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.function.Consumer;
 
+/** Large-array sort checks. Use a 4 GiB heap to allow for the input and parallel sort workspace. */
 @Tag("slow-test")
 public class MTest extends TestBase {
     static final Random rand = new Random();
@@ -102,23 +106,29 @@ public class MTest extends TestBase {
     }
 
     @Test
-    public void test_pennySort() {
-        final File file = new File("C:\\Users\\haiyangl\\Downloads\\pennyinput");
-        final String[] a = new String[10000000];
-        final MutableInt idx = new MutableInt();
+    public void test_pennySort(@TempDir final Path directory) throws IOException {
+        final int len = 10_000_000;
+        final Path file = directory.resolve("pennyinput");
 
-        IOUtil.forEachLine(file, (Consumer<String>) line -> {
-            if (line != null) {
-                a[idx.value()] = line;
-                idx.increment();
+        // A stride coprime to len visits every key once. Starting at len gives
+        // all records the same width, so numeric and lexicographic order agree.
+        try (var writer = Files.newBufferedWriter(file)) {
+            for (int i = 0; i < len; i++) {
+                writer.write(Integer.toString(len + (int) (65_537L * i % len)));
+                writer.newLine();
             }
-        });
+        }
 
-        N.println("Sorting");
-        long startTime = System.currentTimeMillis();
-        CommonUtil.parallelSort(a);
-        N.println("Took: " + (System.currentTimeMillis() - startTime));
-        assertNotNull(startTime);
+        final String[] records = new String[len];
+        final MutableInt index = new MutableInt();
+        IOUtil.forEachLine(file.toFile(), (Consumer<String>) line -> records[index.getAndIncrement()] = line);
+        assertEquals(len, index.value());
+
+        CommonUtil.parallelSort(records);
+
+        for (int i = 0; i < len; i++) {
+            assertEquals(len + i, Integer.parseInt(records[i]));
+        }
     }
 
 }

@@ -20,7 +20,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLXML;
-import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedSQLException;
@@ -37,8 +36,8 @@ import com.landawn.abacus.util.cs;
  * {@link #isSerializable()} returns {@code false}: extracting text does not recreate a JDBC SQLXML instance.
  * {@link #valueOf(Object)} returns an object that already is an instance of {@link #javaType()} unchanged, maps
  * {@code null} to {@code null}, and rejects everything else without touching it.
- * Callers retain ownership of retrieved values and must invoke {@link SQLXML#free()} when the value is no longer
- * needed; this handler does not release a value passed to or returned from a JDBC operation.
+ * Callers must invoke {@link SQLXML#free()} when a returned value is no longer needed. If a driver supplies a locator
+ * incompatible with the requested implementation class, this handler frees it before failing.
  *
  * <p>{@link TypeFactory#getType(Class)} supports both {@code SQLXML.class} and implementation classes.
  * {@link #javaType()} retains the requested class, while {@link #name()} remains {@code "SQLXML"}.
@@ -161,27 +160,17 @@ public class SQLXMLType extends AbstractType<SQLXML> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is an instance of the {@link SQLXML} class handled by this type;
-     * otherwise the conversion is not supported.
-     * Unlike the inherited default, this method never serializes the value: {@code AbstractType.valueOf(Object)}
-     * renders {@code obj} with the handler registered for its own runtime class and feeds that text to
-     * {@link #valueOf(String)}, which always throws - so the caller's locator would be read for nothing.
+     * Accepts a compatible {@link SQLXML} without consuming its XML or releasing the locator.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same {@link SQLXML} instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if {@code obj} is
-     *         {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public SQLXML valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("SQLXML cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "SQLXML");
     }
 
     /**
@@ -194,6 +183,13 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      * try (ResultSet rs = statement.executeQuery("SELECT config_xml FROM settings")) {
      *     if (rs.next()) {
      *         SQLXML xml = type.get(rs, 1);   // Get XML from first column
+     *         if (xml != null) {
+     *             try {
+     *                 System.out.println(xml.getString());
+     *             } finally {
+     *                 xml.free();
+     *             }
+     *         }
      *     }
      * }
      * }</pre>
@@ -202,11 +198,12 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      * @param columnIndex the 1-based index of the column to retrieve
      * @return the SQLXML value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or the column index is invalid
      */
     @Override
     public SQLXML get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getSQLXML(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getSQLXML(columnIndex));
     }
 
     /**
@@ -219,6 +216,13 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      * try (ResultSet rs = statement.executeQuery("SELECT config_xml FROM settings")) {
      *     if (rs.next()) {
      *         SQLXML xml = type.get(rs, "config_xml");   // Get XML by column name
+     *         if (xml != null) {
+     *             try {
+     *                 System.out.println(xml.getString());
+     *             } finally {
+     *                 xml.free();
+     *             }
+     *         }
      *     }
      * }
      * }</pre>
@@ -227,11 +231,12 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      * @param columnName the label of the column to retrieve (column name or alias)
      * @return the SQLXML value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or the column label is not found
      */
     @Override
     public SQLXML get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getSQLXML(columnName);
+        return Utils.jdbcValue(clazz, rs.getSQLXML(columnName));
     }
 
     /**
@@ -241,8 +246,10 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<SQLXML> type = TypeFactory.getType(SQLXML.class);
-     * PreparedStatement stmt = conn.prepareStatement("INSERT INTO settings (config_xml) VALUES (?)");
-     * type.set(stmt, 1, xmlData);   // Set XML at parameter index 1
+     * try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO settings (config_xml) VALUES (?)")) {
+     *     type.set(stmt, 1, xmlData);
+     *     stmt.executeUpdate();
+     * }
      * }</pre>
      *
      * @param statement the PreparedStatement to set the parameter on
@@ -263,8 +270,10 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<SQLXML> type = TypeFactory.getType(SQLXML.class);
-     * CallableStatement stmt = conn.prepareCall("{call update_config(?)}");
-     * type.set(stmt, "xml_param", xmlData);   // Set XML by parameter name
+     * try (CallableStatement stmt = conn.prepareCall("{call update_config(?)}")) {
+     *     type.set(stmt, "xml_param", xmlData);
+     *     stmt.execute();
+     * }
      * }</pre>
      *
      * @param statement the CallableStatement to set the parameter on
@@ -292,13 +301,7 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      */
     @Override
     public void appendTo(final Appendable appendable, final SQLXML x) throws NullPointerException, IOException {
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -320,26 +323,6 @@ public class SQLXMLType extends AbstractType<SQLXML> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final SQLXML x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
-                }
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

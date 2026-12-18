@@ -254,7 +254,7 @@ public class DeepReview20261130SplitSlidingCloseTest extends TestBase {
     // ---------------------------------------------------------------------------------------------------------------
 
     // The stream is closed (by a callback of the source, on the pulling thread) while the second chunk/window is being
-    // read: next() has no close check, so that chunk is completed and returned; nothing follows it.
+    // read. These windows fit within one cancellation check interval, so they finish before the iterator stops.
     @Test
     public void testCloseWhileAChunkIsBeingRead() {
         for (final Kind kind : closeKinds()) {

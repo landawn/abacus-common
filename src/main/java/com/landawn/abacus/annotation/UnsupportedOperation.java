@@ -40,7 +40,7 @@ import java.lang.annotation.Target;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * public class ImmutableList<E> implements List<E> {
+ * public abstract class ImmutableList<E> extends java.util.AbstractList<E> {
  *     @UnsupportedOperation
  *     @Override
  *     public boolean add(E element) {

@@ -38,7 +38,7 @@ public interface FloatTriConsumer extends Throwables.FloatTriConsumer<RuntimeExc
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatTriConsumer coordinate3D = (x, y, z) ->
-     *     System.out.printf("3D Point: (%.2f, %.2f, %.2f)%n", x, y, z);
+     *     System.out.printf(Locale.ROOT, "3D Point: (%.2f, %.2f, %.2f)%n", x, y, z);
      * coordinate3D.accept(1.5f, 2.3f, 3.7f);   // Prints: 3D Point: (1.50, 2.30, 3.70)
      * }</pre>
      *
@@ -58,8 +58,8 @@ public interface FloatTriConsumer extends Throwables.FloatTriConsumer<RuntimeExc
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * FloatTriConsumer logger = (a, b, c) -> System.out.printf("Values: %.2f, %.2f, %.2f%n", a, b, c);
-     * FloatTriConsumer sum = (a, b, c) -> System.out.printf("Sum: %.2f%n", a + b + c);
+     * FloatTriConsumer logger = (a, b, c) -> System.out.printf(Locale.ROOT, "Values: %.2f, %.2f, %.2f%n", a, b, c);
+     * FloatTriConsumer sum = (a, b, c) -> System.out.printf(Locale.ROOT, "Sum: %.2f%n", a + b + c);
      * FloatTriConsumer combined = logger.andThen(sum);
      * combined.accept(1.5f, 2.5f, 3.5f);   // Logs then calculates sum
      * }</pre>

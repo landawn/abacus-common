@@ -125,6 +125,31 @@ public class JsonNestedContainersTest extends TestBase {
     }
 
     @Test
+    void primitiveTypeHintsPreserveNullsOutsidePrimitiveArrays() {
+        final JSONArray json = new JSONArray().put((Object) Arrays.asList(null, JSONObject.NULL, "4")).put(new JSONArray("[null,null,4]"));
+        final Type<List<Integer>> type = Type.of("List<int>");
+        final List<List<Integer>> values = JsonUtil.toList(json, type);
+        assertEquals(Arrays.asList(null, null, 4), values.get(0));
+        assertEquals(values.get(0), values.get(1));
+
+        final JSONArray maps = new JSONArray().put((Object) Map.of("x", JSONObject.NULL)).put(new JSONObject("{\"x\":null}"));
+        final List<Map<String, Integer>> rows = JsonUtil.toList(maps, Type.of("Map<String, int>"));
+        assertTrue(rows.get(0).containsKey("x"));
+        assertNull(rows.get(0).get("x"));
+        assertEquals(rows.get(0), rows.get(1));
+
+        final JSONArray keys = new JSONArray().put((Object) Map.of(JSONObject.NULL, "missing", 0, "zero"));
+        final List<Map<Integer, String>> keyed = JsonUtil.toList(keys, Type.of("Map<int, String>"));
+        assertEquals("missing", keyed.get(0).get(null));
+        assertEquals("zero", keyed.get(0).get(0));
+
+        // A primitive array cannot represent null. Both sources use its element default.
+        for (final int[] array : JsonUtil.toList(json, int[].class)) {
+            assertArrayEquals(new int[] { 0, 0, 4 }, array);
+        }
+    }
+
+    @Test
     void factoriesCannotReuseSourceSiblingsOutputsOrPopulatedContainers() {
         SourceList<Object> later = new SourceList<>();
         IntFunctions.registerForCollection(SourceList.class, size -> later);

@@ -69,6 +69,28 @@ public class ParserAvroCollectionTest extends TestBase {
     }
 
     @Test
+    void arrayReadUsesTheValidatedSchemaAndElementType() throws Exception {
+        final AvroDeserConfig config = new AvroDeserConfig() {
+            @Override
+            public Schema getSchema() {
+                final Schema value = super.getSchema();
+                setSchema(null);
+                return value;
+            }
+
+            @Override
+            public <T> Type<T> getElementType() {
+                final Type<T> value = super.getElementType();
+                setElementType(Object.class);
+                return value;
+            }
+        }.setSchema(STRINGS).setElementType(String.class);
+
+        final byte[] data = container(STRINGS, List.of("first", "last"));
+        assertEquals(List.of("first", "last"), parser.deserialize(new ByteArrayInputStream(data), config, List.class));
+    }
+
+    @Test
     public void requestedContainersAndStringElementsAreReturned() {
         List<String> values = Arrays.asList("first", "first", null, "\u540d\ud83d\ude00", "last");
         String encoded = parser.serialize(values, AvroSerConfig.create().setSchema(STRINGS));

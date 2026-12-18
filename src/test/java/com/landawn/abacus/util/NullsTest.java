@@ -24,6 +24,162 @@ import com.landawn.abacus.AbstractTest;
 public class NullsTest extends AbstractTest {
 
     @Test
+    public void iteratorSelectionBatchesOnlyIdenticalValues() {
+        final class Run extends ObjIterator<String> {
+            private final String value;
+            private long remaining = Long.MAX_VALUE;
+            private int reads;
+
+            private Run(final String value) {
+                this.value = value;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public String next() {
+                if (++reads > 2) {
+                    throw new AssertionError("expanded a known run");
+                }
+                remaining--;
+                return value;
+            }
+
+            @Override
+            long repeatedPrefixSize() {
+                return remaining;
+            }
+
+            @Override
+            long advanceBatch(final long limit) {
+                final long step = Math.min(limit, remaining);
+                remaining -= step;
+                return step;
+            }
+        }
+
+        final Run nulls = new Run(null);
+        final Run values = new Run("value");
+        final Run tail = new Run(null);
+        final Iterator<String> it = Iterators.concat(nulls, values, tail);
+        assertEquals("value", Nulls.firstNonNull(it));
+        assertFalse(nulls.hasNext());
+        assertEquals(Long.MAX_VALUE - 1, values.remaining);
+        assertEquals("value", N.lastNonNullOrDefault(it, "absent"));
+        assertFalse(tail.hasNext());
+        assertFalse(it.hasNext());
+
+        final Run limited = new Run("end");
+        assertEquals("end", Nulls.lastElement(Iterators.limit(limited, Long.MAX_VALUE - 2)));
+        assertEquals(2, limited.remaining);
+        assertNull(N.lastElement(new Run(null)).get());
+        assertNull(N.lastOrDefaultIfEmpty(new Run(null), "absent"));
+
+        final Run trailing = new Run(null);
+        final Iterator<String> nonNull = Iterators.concat(new Run(null), ObjIterator.just("only"), trailing);
+        assertEquals("only", N.findFirstNonNull(nonNull, value -> true).get());
+        assertEquals(Long.MAX_VALUE, trailing.remaining);
+        assertFalse(N.findLastNonNull(nonNull, value -> true).isPresent());
+        assertFalse(trailing.hasNext());
+
+        final Run repeated = new Run("same");
+        final Iterable<String> reversed = () -> Iterators.concat(repeated, new Run(null));
+        final AtomicInteger seen = new AtomicInteger();
+        assertEquals("same", N.findLastNonNull(reversed, value -> {
+            assertFalse(repeated.hasNext());
+            return seen.incrementAndGet() == 3;
+        }).get());
+        assertEquals(3, seen.get());
+    }
+
+    @Test
+    public void selectionRetainsCallbacksAndNullableCycleTails() {
+        final AtomicInteger calls = new AtomicInteger();
+        final Iterator<Integer> mapped = Iterators.map(Iterators.repeat("a", 6), s -> calls.incrementAndGet());
+        assertEquals(6, N.lastElement(mapped).get());
+        assertEquals(6, calls.get());
+
+        final List<String> values = Arrays.asList("x", "y", null);
+        assertNull(Nulls.lastElement(Iterators.cycle(values, 3)));
+        assertEquals("y", Nulls.lastNonNull(Iterators.cycle(values, 3)));
+        assertEquals("x", N.lastElement(Iterators.limit(Iterators.cycle(values), 4)).get());
+        assertEquals("y", N.lastNonNull(Iterators.repeatElements(values, 10)).get());
+    }
+
+    @Test
+    public void selectionVisitsOnlyOneOccurrencePerRunInPlainImmutableViews() {
+        final var nulls = ImmutableCollection.wrap(Collections.<String> nCopies(Integer.MAX_VALUE, null));
+        final Iterator<String> single = Nulls.selectionIterator(nulls);
+        assertNull(single.next());
+        assertFalse(single.hasNext());
+        assertNull(Nulls.firstNonNull(nulls));
+        assertNull(Nulls.lastNonNull(nulls));
+        assertNull(Nulls.lastElement(nulls));
+        assertFalse(Nulls.selectionIterator(ImmutableCollection.wrap(Collections.nCopies(0, "unused"))).hasNext());
+
+        final Multiset<String> counts = new Multiset<>(java.util.LinkedHashMap.class);
+        counts.add(null, Integer.MAX_VALUE);
+        counts.add("end", Integer.MAX_VALUE);
+        final var wrapped = ImmutableCollection.wrap(counts);
+        final Iterator<String> distinct = Nulls.selectionIterator(wrapped);
+        assertNull(distinct.next());
+        assertEquals("end", distinct.next());
+        assertFalse(distinct.hasNext());
+        assertEquals("end", Nulls.firstNonNull(wrapped));
+        assertEquals("end", Nulls.lastNonNull(wrapped));
+        assertEquals("end", Nulls.lastElement(wrapped));
+    }
+
+    @Test
+    public void multisetSelectionSkipsRepeatedAndNonpositiveCounts() {
+        final java.util.Map<String, MutableInt> entries = new java.util.LinkedHashMap<>();
+        entries.put("missing", MutableInt.of(0));
+        entries.put(null, MutableInt.of(Integer.MAX_VALUE));
+        entries.put("first", MutableInt.of(Integer.MAX_VALUE));
+        entries.put("last", MutableInt.of(1));
+        entries.put("absent", MutableInt.of(-2));
+        final Multiset<String> values = new Multiset<>(entries);
+
+        assertEquals(2L * Integer.MAX_VALUE + 1, values.sumOfOccurrences());
+        assertEquals(values.sumOfOccurrences(), values.iterator().count());
+        assertNull(Nulls.firstElement(values));
+        assertEquals("first", Nulls.firstNonNull(values));
+        assertEquals("first", N.firstNonNull(values).get());
+        assertEquals("last", Nulls.lastNonNull(values));
+        assertEquals("last", N.lastNonNull(values).get());
+        assertEquals("last", Nulls.lastElement(values));
+        assertEquals("last", N.lastElement(values).get());
+        assertEquals("last", N.lastOrDefaultIfEmpty(values, "empty"));
+
+        final Multiset<String> trailingNull = new Multiset<>(java.util.LinkedHashMap.class);
+        trailingNull.add("value", 1);
+        trailingNull.add(null, Integer.MAX_VALUE);
+        assertNull(Nulls.lastElement(trailingNull));
+        assertEquals("value", Nulls.lastNonNull(trailingNull));
+    }
+
+    @Test
+    public void repeatedNullSelectionHandlesEmptyAndMaximumLengthViews() {
+        final List<String> nulls = Collections.nCopies(Integer.MAX_VALUE, null);
+
+        for (final List<String> values : List.of(nulls, ImmutableList.wrap(nulls), ImmutableList.copyOf(nulls).reversed(),
+                Collections.<String> nCopies(0, "absent"))) {
+            assertNull(Nulls.firstNonNull(values));
+            assertNull(Nulls.lastNonNull(values));
+            assertEquals("fallback", N.firstNonNullOrDefault(values, "fallback"));
+            assertEquals("fallback", N.lastNonNullOrDefault(values, "fallback"));
+        }
+
+        final Object value = new Object();
+        final List<Object> repeated = Collections.nCopies(6, value);
+        assertSame(value, Nulls.firstNonNull(repeated));
+        assertSame(value, Nulls.lastNonNull(repeated));
+    }
+
+    @Test
     public void testFirstNonNullFixedArity() {
         assertEquals("a", Nulls.firstNonNull("a", "b"));
         assertEquals("b", Nulls.firstNonNull(null, "b"));

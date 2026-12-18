@@ -3,13 +3,17 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -19,6 +23,335 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.util.function.IntBiFunction;
 
 public class NSplitTest extends NTestSupport {
+
+    @Test
+    public void splitCopiesWholeAndPartialArrayListsWithoutChangingCustomSublistBehavior() {
+        final var values = new ArrayList<>(Arrays.asList(0, null, 2, 3, 4, 5, 6, 7, 8));
+        final var whole = N.split(values, 9);
+        final var pieces = N.split(values, 5);
+        final var balanced = N.splitByChunkCount(values, 4, true);
+        values.clear();
+
+        assertEquals(Arrays.asList(0, null, 2, 3, 4, 5, 6, 7, 8), whole.getFirst());
+        assertEquals(List.of(Arrays.asList(0, null, 2, 3, 4), List.of(5, 6, 7, 8)), pieces);
+        assertEquals(List.of(Arrays.asList(0, null), List.of(2, 3), List.of(4, 5), List.of(6, 7, 8)), balanced);
+        whole.getFirst().clear();
+        pieces.getFirst().clear();
+        assertEquals(Arrays.asList(0, null), balanced.getFirst());
+
+        final IllegalStateException failure = new IllegalStateException();
+        final List<Integer> custom = new ArrayList<>(List.of(1, 2, 3)) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public List<Integer> subList(final int fromIndex, final int toIndex) {
+                throw failure;
+            }
+        };
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> N.split(custom, 3)));
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> N.splitByChunkCount(custom, 2, false)));
+    }
+
+    @Test
+    public void skippedPlainChunksDoNotLeakIntoARetry() {
+        final IllegalStateException failure = new IllegalStateException();
+        final Iterator<Integer> input = new Iterator<>() {
+            int position;
+            boolean failed;
+
+            @Override
+            public boolean hasNext() {
+                return position < 10;
+            }
+
+            @Override
+            public Integer next() {
+                if (position == 7 && !failed) {
+                    failed = true;
+                    throw failure;
+                }
+                return position++;
+            }
+        };
+        final var chunks = N.split(input, 3);
+        assertSame(failure, assertThrows(IllegalStateException.class, chunks::count));
+        assertEquals(List.of(6, 7, 8), chunks.next());
+        assertEquals(List.of(9), chunks.next());
+        assertFalse(chunks.hasNext());
+    }
+
+    @Test
+    public void aSaturatedSizeIsNotUsedAsAChunkRangeOrCapacity() {
+        // A weakly consistent view can shrink between sizing and traversal.
+        final Collection<Integer> values = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return List.of(0, 1, 2).iterator();
+            }
+        };
+        assertEquals(List.of(List.of(0, 1), List.of(2)), N.split(values, 2));
+    }
+
+    @Test
+    public void splitCountsAndSkipsCompactChunksWithoutExpandingThem() {
+        final var source = Iterators.repeat("a", Long.MAX_VALUE);
+        final Iterable<String> input = () -> source;
+        assertThrows(ArithmeticException.class, () -> N.split(input, 3));
+        final var chunks = N.split(source, 3);
+        assertEquals(Math.ceilDiv(Long.MAX_VALUE, 3), chunks.count());
+        assertFalse(source.hasNext());
+        assertFalse(chunks.hasNext());
+
+        final var tail = Iterators.repeat("a", Long.MAX_VALUE);
+        final var combined = N.split(Iterators.concat(ObjIterator.of("head"), tail), 1);
+        assertThrows(ArithmeticException.class, combined::toList);
+        final var last = N.split(tail, 3).skip(Long.MAX_VALUE / 3);
+        assertEquals(List.of("a"), last.next());
+        assertFalse(tail.hasNext());
+
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", Integer.MAX_VALUE - 1);
+        counts.add("b", 3);
+        final var run = counts.iterator();
+        final var remainder = N.split(run, Integer.MAX_VALUE);
+        assertEquals(1, remainder.limit(1).count());
+        assertEquals("b", run.next());
+        assertEquals(List.of("b"), remainder.next());
+        assertFalse(run.hasNext());
+
+        final var a = ObjIterator.of(1, 2, 3, 4, 5, 6, 7);
+        final var slices = N.split(a, 2);
+        assertTrue(slices.hasNext());
+        assertEquals(2, Iterators.advance(slices, 2));
+        assertEquals(5, a.next());
+        assertEquals(List.of(6, 7), slices.next());
+        assertFalse(slices.hasNext());
+    }
+
+    @Test
+    public void aFailedBulkReadPreservesThePartlySkippedChunk() {
+        final IllegalStateException failure = new IllegalStateException("unavailable tail");
+        final Iterator<Integer> tail = new Iterator<>() {
+            private boolean fail = true;
+            private int current = 3;
+
+            @Override
+            public boolean hasNext() {
+                if (fail) {
+                    fail = false;
+                    throw failure;
+                }
+                return current <= 4;
+            }
+
+            @Override
+            public Integer next() {
+                return current++;
+            }
+        };
+
+        final var chunks = N.split(Iterators.concat(ObjIterator.of(0), Iterators.repeat(1, 200), ObjIterator.of(2), Iterators.repeat(2, 200), tail), 403);
+        assertSame(failure, assertThrows(IllegalStateException.class, chunks::count));
+        assertTrue(chunks.hasNext());
+        final List<Integer> retained = chunks.next();
+        assertEquals(403, retained.size());
+        assertEquals(0, retained.getFirst());
+        assertEquals(Collections.nCopies(200, 1), retained.subList(1, 201));
+        assertEquals(Collections.nCopies(201, 2), retained.subList(201, 402));
+        assertEquals(3, retained.getLast());
+        assertEquals(List.of(4), chunks.next());
+        assertFalse(chunks.hasNext());
+    }
+
+    @Test
+    public void splitConsumesOnlyThePrefixOfARepeatedRunThatFits() {
+        final Object marker = new Object();
+        final var copies = Iterators.repeat(marker, 1000);
+        final var chunks = N.split(copies, 400);
+        final List<Object> first = chunks.next();
+        assertEquals(400, first.size());
+        assertSame(marker, first.getLast());
+        first.clear();
+        assertSame(marker, copies.next());
+        assertEquals(Collections.nCopies(400, marker), chunks.next());
+        assertEquals(Collections.nCopies(199, marker), chunks.next());
+        assertFalse(chunks.hasNext());
+
+        final Multiset<String> source = new Multiset<>(LinkedHashMap.class);
+        source.add("a", 201);
+        source.add("b", 350);
+        final var runs = N.split(source.iterator(), 400);
+        assertEquals(N.concat(Collections.nCopies(201, "a"), Collections.nCopies(199, "b")), runs.next());
+        assertEquals(Collections.nCopies(151, "b"), runs.next());
+        assertFalse(runs.hasNext());
+
+        final var huge = Iterators.repeat(marker, Long.MAX_VALUE);
+        assertThrows(ArithmeticException.class, N.split(huge, Integer.MAX_VALUE)::next);
+        assertEquals(Long.MAX_VALUE, huge.count());
+    }
+
+    @Test
+    public void rangedCopiesRetainReferencesAndProduceIndependentChunks() {
+        final Object marker = new Object();
+        final List<Object> source = Collections.nCopies(Integer.MAX_VALUE, marker);
+        final ImmutableList<Object> wrapped = ImmutableList.wrap(source);
+
+        for (final List<Object> values : List.of(source, wrapped, wrapped.reversed())) {
+            final var result = N.split(values, Integer.MAX_VALUE - 5, Integer.MAX_VALUE, 2);
+            assertEquals(List.of(2, 2, 1), result.stream().map(List::size).toList());
+            result.getFirst().clear();
+            assertSame(marker, result.get(1).getFirst());
+            assertSame(marker, result.getLast().getFirst());
+            assertEquals(Integer.MAX_VALUE, values.size());
+            assertThrows(ArithmeticException.class, () -> N.split(values, 1));
+        }
+
+        final var nulls = N.split(Collections.nCopies(513, null), 512);
+        assertEquals(Collections.nCopies(512, null), nulls.getFirst());
+        assertEquals(Collections.singletonList(null), nulls.getLast());
+
+        final Multiset<String> counts = new Multiset<>();
+        counts.add("a", Integer.MAX_VALUE);
+        counts.add("b", Integer.MAX_VALUE);
+        assertThrows(ArithmeticException.class, () -> N.split(counts, 2));
+    }
+
+    @Test
+    public void aSourceCannotReenterAndDrainItsPartialChunk() {
+        for (final boolean inHasNext : new boolean[] { false, true }) {
+            for (final boolean next : new boolean[] { false, true }) {
+                final class Source implements Iterator<Integer> {
+                    private Iterator<List<Integer>> chunks;
+                    private int position;
+                    private boolean attempted;
+
+                    private void reenter() {
+                        if (!attempted && position == 1) {
+                            attempted = true;
+                            if (next) {
+                                chunks.next();
+                            } else {
+                                chunks.hasNext();
+                            }
+                        }
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        if (inHasNext) {
+                            reenter();
+                        }
+                        return position < 3;
+                    }
+
+                    @Override
+                    public Integer next() {
+                        if (!inHasNext) {
+                            reenter();
+                        }
+                        return ++position;
+                    }
+                }
+
+                final Source source = new Source();
+                source.chunks = N.split(source, 2);
+                assertThrows(IllegalStateException.class, source.chunks::next);
+                assertTrue(source.chunks.hasNext());
+                assertEquals(List.of(1, 2), source.chunks.next());
+                assertEquals(List.of(3), source.chunks.next());
+                assertFalse(source.chunks.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void splitReleasesTheSourceAndFailedEmptyBufferAtEndOfInput() throws IllegalAccessException {
+        for (final boolean fail : new boolean[] { false, true }) {
+            final Iterator<Integer> source = new Iterator<>() {
+                private boolean available = true;
+
+                @Override
+                public boolean hasNext() {
+                    return available;
+                }
+
+                @Override
+                public Integer next() {
+                    available = false;
+                    if (fail) {
+                        throw new IllegalArgumentException("failed after consuming the last input");
+                    }
+                    return 1;
+                }
+            };
+            final var chunks = N.split(source, Integer.MAX_VALUE);
+            if (fail) {
+                assertThrows(IllegalArgumentException.class, chunks::next);
+            } else {
+                assertEquals(List.of(1), chunks.next());
+            }
+            assertFalse(chunks.hasNext());
+            assertThrows(NoSuchElementException.class, chunks::next);
+
+            // Check the iterator's direct references without relying on GC timing.
+            for (final var field : chunks.getClass().getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(field.getModifiers()) && !field.getType().isPrimitive()) {
+                    field.setAccessible(true);
+                    assertNull(field.get(chunks), field.getName());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void balancedChunksCheckBothDimensionsBeforeExpansion() {
+        final Multiset<Integer> values = new Multiset<>();
+        values.add(1, Integer.MAX_VALUE);
+        values.add(2, Integer.MAX_VALUE);
+
+        for (final boolean smallerFirst : new boolean[] { false, true }) {
+            assertThrows(ArithmeticException.class, () -> N.splitByChunkCount(values, 1, smallerFirst));
+            assertThrows(ArithmeticException.class, () -> N.splitByChunkCount(values, 2, smallerFirst));
+            assertThrows(ArithmeticException.class, () -> N.splitByChunkCount(values, Integer.MAX_VALUE, smallerFirst));
+            assertThrows(ArithmeticException.class, () -> N.splitByChunkCount(Collections.nCopies(Integer.MAX_VALUE, 1), 1, smallerFirst));
+
+            // A single mapped interval does not itself allocate a list of that length.
+            assertEquals(List.of(Integer.MAX_VALUE), N.splitByChunkCount(Integer.MAX_VALUE, 1, smallerFirst, (a, b) -> b - a));
+            assertThrows(ArithmeticException.class, () -> N.splitByChunkCount(Integer.MAX_VALUE, Integer.MAX_VALUE, smallerFirst, (a, b) -> {
+                throw new AssertionError("An impossible result must fail before the first callback");
+            }));
+
+            final IllegalStateException failure = new IllegalStateException();
+            assertSame(failure,
+                    assertThrows(IllegalStateException.class, () -> N.splitByChunkCount(Integer.MAX_VALUE, Integer.MAX_VALUE - 8, smallerFirst, (a, b) -> {
+                        throw failure;
+                    })));
+        }
+    }
+
+    @Test
+    public void balancedChunksKeepOrderAndIndependentMutableCopies() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", 2);
+        counts.add(null, 3);
+        counts.add("b", 2);
+        final List<String> values = Arrays.asList("a", "a", null, null, null, "b", "b");
+
+        for (final boolean smallerFirst : new boolean[] { false, true }) {
+            final List<List<String>> chunks = N.splitByChunkCount(counts, 3, smallerFirst);
+            assertEquals(N.splitByChunkCount(values, 3, smallerFirst), chunks);
+            final List<List<String>> repeated = N.splitByChunkCount(Collections.nCopies(7, "x"), 3, smallerFirst);
+            assertEquals(chunks.stream().map(List::size).toList(), repeated.stream().map(List::size).toList());
+            repeated.getFirst().clear();
+            assertEquals(List.of("x", "x"), repeated.get(1));
+            assertEquals(7, counts.size());
+        }
+    }
 
     @Test
     public void testSplit_arrays() {

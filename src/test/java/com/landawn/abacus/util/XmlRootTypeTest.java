@@ -13,9 +13,14 @@ import javax.xml.stream.util.StreamReaderDelegate;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.parser.XmlParser;
 
 import jakarta.xml.bind.annotation.XmlRootElement;
 import jakarta.xml.bind.annotation.XmlSeeAlso;
+import testfixtures.entity.ObjectFactory;
+import testfixtures.entity.PersonType;
+import testfixtures.entity.PersonsType;
 
 @org.junit.jupiter.api.Tag("unit")
 public class XmlRootTypeTest extends TestBase {
@@ -40,6 +45,27 @@ public class XmlRootTypeTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> XmlUtil.unmarshal(null, "<parent/>"));
         assertThrows(IllegalArgumentException.class, () -> XmlUtil.unmarshal(Parent.class, null));
         assertThrows(RuntimeException.class, () -> XmlUtil.unmarshal(Parent.class, ""));
+    }
+
+    @Test
+    void registeredElementsRoundTripBetweenUtilityAndParser() {
+        final ObjectFactory factory = new ObjectFactory();
+        final PersonsType people = factory.createPersonsType();
+        final PersonType person = factory.createPersonType();
+        person.setFirstName("\u96ea & < > \ud83d\ude00");
+        people.getPerson().add(person);
+        final XmlParser parser = ParserFactory.createJaxbParser();
+
+        final String xml = XmlUtil.marshal(factory.createPersons(people));
+        assertEquals(person.getFirstName(), parser.deserialize(xml, PersonsType.class).getPerson().getFirst().getFirstName());
+        final String wrapped = parser.serialize(factory.createPersons(people));
+        assertEquals(person.getFirstName(), XmlUtil.unmarshal(PersonsType.class, wrapped).getPerson().getFirst().getFirstName());
+        assertThrows(ClassCastException.class, () -> XmlUtil.unmarshal(PersonType.class, wrapped));
+
+        final String nil = XmlUtil.marshal(factory.createPersons(null));
+        assertNull(parser.deserialize(nil, PersonsType.class));
+        assertNull(XmlUtil.unmarshal(PersonsType.class, nil));
+        assertThrows(ClassCastException.class, () -> XmlUtil.unmarshal(PersonType.class, nil));
     }
 
     @Test

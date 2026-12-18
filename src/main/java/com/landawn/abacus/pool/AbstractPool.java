@@ -14,14 +14,22 @@
 
 package com.landawn.abacus.pool;
 
+import java.io.IOException;
 import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
+import java.util.Collection;
+import java.util.ConcurrentModificationException;
+import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -87,6 +95,9 @@ public abstract class AbstractPool implements Pool {
      */
     static final int EVICTION_THREAD_COUNT = Math.min(8, Math.max(2, Runtime.getRuntime().availableProcessors()));
 
+    // A shared eviction worker may outlive the request that first scheduled a pool.
+    static final ThreadFactory EVICTION_THREADS = Thread.ofPlatform().name("abacus-pool-evictor-", 1).inheritInheritableThreadLocals(false).factory();
+
     /**
      * Shared scheduled executor service for all pool instances.
      * Used for running periodic eviction tasks.
@@ -94,7 +105,7 @@ public abstract class AbstractPool implements Pool {
     static final ScheduledExecutorService scheduledExecutor;
 
     static {
-        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(EVICTION_THREAD_COUNT);
+        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(EVICTION_THREAD_COUNT, EVICTION_THREADS);
         // Idle threads exit after 60s (was 180s). A pool whose eviction delay exceeds this starts a new
         // thread for each sweep, which is cheap at that frequency and frees the thread in between.
         executor.setKeepAliveTime(60, TimeUnit.SECONDS);
@@ -133,37 +144,36 @@ public abstract class AbstractPool implements Pool {
     /**
      * Lock used for synchronizing pool operations.
      */
-    transient ReentrantLock lock = newLock();
+    transient ReentrantLock lock;
 
     /**
      * Condition variable signaled when the pool is not empty.
      */
-    transient Condition notEmpty = newCondition(lock); //NOSONAR
+    transient Condition notEmpty; //NOSONAR
 
     /**
      * Condition variable signaled when the pool is not full.
      */
-    transient Condition notFull = newCondition(lock); //NOSONAR
+    transient Condition notFull; //NOSONAR
 
-    /**
-     * Creates the lock instance used to synchronize pool operations. Factored out so that both the
-     * field initializer and deserialization can rebuild the (transient) lock the same way.
-     *
-     * @return a new, unlocked {@link ReentrantLock}
-     */
-    static ReentrantLock newLock() {
-        return new ReentrantLock();
+    private void initializeLock() {
+        lock = new ReentrantLock();
+        notEmpty = lock.newCondition();
+        notFull = lock.newCondition();
     }
 
     /**
-     * Creates a condition bound to the given pool lock. Factored out so that both the field
-     * initializers and deserialization can rebuild the (transient) conditions the same way.
+     * Restores the base state, including the lock used by {@link #stats()} in direct
+     * subclasses. Concrete pools start eviction only after object graph validation.
      *
-     * @param lock the lock the returned condition is bound to
-     * @return a new {@link Condition} for the specified lock
+     * @param input the serialized pool
+     * @throws IOException if reading the pool fails
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
      */
-    static Condition newCondition(final ReentrantLock lock) {
-        return lock.newCondition();
+    @Serial
+    private void readObject(final ObjectInputStream input) throws IOException, ClassNotFoundException {
+        input.defaultReadObject();
+        initializeLock();
     }
 
     /**
@@ -187,9 +197,80 @@ public abstract class AbstractPool implements Pool {
     }
 
     /** Propagates JVM-fatal failures while allowing callers to contain other optional/user-code failures. */
+    @SuppressWarnings("removal")
     static void rethrowIfFatal(final Throwable e) {
         if (e instanceof VirtualMachineError virtualMachineError) {
             throw virtualMachineError;
+        }
+        if (e instanceof ThreadDeath death) {
+            throw death;
+        }
+    }
+
+    // An exception's own message methods or a logging backend can throw during error reporting.
+    // Keep diagnostics from interrupting a batch of cleanup callbacks or cancelling periodic eviction.
+    static void warnSafely(final String message, final Throwable failure) {
+        try {
+            logger.warn(message, failure);
+        } catch (final Throwable loggingFailure) {
+            rethrowIfFatal(loggingFailure);
+        }
+    }
+
+    // A callback can close or clear this pool during admission. By the time failure cleanup
+    // inspects the pool, a previously retained candidate may already have been destroyed.
+    // Track only calls requesting automatic cleanup, including nested calls on this thread.
+    static final class Admission {
+        private static final ThreadLocal<Admission> current = new ThreadLocal<>();
+        private final Admission previous;
+        private final AbstractPool pool;
+        private Poolable candidate;
+
+        Admission(final AbstractPool pool, final Poolable candidate) {
+            this.pool = pool;
+            this.candidate = candidate;
+            previous = current.get();
+            current.set(this);
+        }
+
+        boolean finish(final boolean success) {
+            if (previous == null) {
+                current.remove();
+            } else {
+                current.set(previous);
+            }
+            return !success && candidate != null;
+        }
+    }
+
+    final void recordDestruction(final Poolable value) {
+        for (Admission attempt = Admission.current.get(); attempt != null; attempt = attempt.previous) {
+            if (attempt.pool == this && attempt.candidate == value) {
+                attempt.candidate = null;
+            }
+        }
+    }
+
+    final void invokeDestroyCallback(final Poolable value, final Poolable.Caller caller) {
+        if (value == null) {
+            return;
+        }
+
+        try {
+            if (logger.isDebugEnabled()) {
+                // Do not re-enter activityPrint() on an object about to be destroyed.
+                logger.debug("Destroying pooled {} for {}", value.getClass().getName(), caller);
+            }
+        } catch (final Throwable loggingFailure) {
+            rethrowIfFatal(loggingFailure);
+        }
+
+        try {
+            recordDestruction(value);
+            value.destroy(caller);
+        } catch (final Throwable failure) {
+            rethrowIfFatal(failure);
+            warnSafely("Error destroying pooled object", failure);
         }
     }
 
@@ -232,11 +313,16 @@ public abstract class AbstractPool implements Pool {
      */
     volatile boolean isClosed = false;
 
+    private transient ScheduledFuture<?> scheduleFuture;
+    private transient Runnable deferredEviction; // guarded by lock after construction
+    private transient boolean closing; // guarded by lock
+    private static final ThreadLocal<Boolean> IN_CLOSE_CALLBACK = new ThreadLocal<>();
+
     /**
      * The shutdown hook thread registered for this pool instance, used for cleanup during JVM shutdown.
      * Stored so it can be removed when the pool is explicitly closed, preventing Thread leaks.
      */
-    private transient Thread shutdownHook;
+    private transient Thread shutdownHook; // guarded by lock
 
     /**
      * Constructs a new AbstractPool with the specified configuration.
@@ -266,65 +352,223 @@ public abstract class AbstractPool implements Pool {
         this.evictionPolicy = evictionPolicy == null ? EvictionPolicy.LAST_ACCESS_TIME : evictionPolicy;
         this.autoBalance = autoBalance;
         this.balanceFactor = balanceFactor == 0f ? DEFAULT_BALANCE_FACTOR : balanceFactor; // NOSONAR
+        initializeLock();
 
-        // NOTE: subclass constructors must call registerShutdownHook() as their LAST statement,
-        // AFTER initializing all fields the close()-path touches (pool collection, comparator,
-        // scheduleFuture). Registering here would publish `this` to the JVM shutdown thread
-        // before the subclass finishes initialization — a JVM shutdown beginning in that race
-        // window would invoke close() against half-initialized state and NPE.
+        // Concrete pools arrange startup after initializing the storage needed by close().
     }
 
-    /**
-     * Creates (but does not register) the JVM shutdown hook that closes this pool. The hook is kept
-     * in a field so it can later be registered by {@link #registerShutdownHook()} and removed by
-     * {@link #removeShutdownHook()}. {@link #registerShutdownHook()} calls this when no hook exists yet,
-     * so the hook is created only when it is registered: by a subclass constructor, or again after
-     * deserialization, since the hook thread is not serializable state.
-     */
-    final void initShutdownHook() {
-        final Class<?> cls = this.getClass();
+    final void initializeLifecycle(final Class<?> implementation, final Runnable removeExpired) {
+        if (getClass() == implementation) {
+            startLifecycle(removeExpired);
+        } else {
+            // Both close() and removeExpired() can be overridden. Publishing this instance now
+            // could expose uninitialized subclass fields or retain a pool whose constructor fails.
+            deferredEviction = removeExpired;
+        }
+    }
 
-        shutdownHook = new Thread(() -> {
-            logger.warn("Starting pool shutdown: " + ClassUtil.getCanonicalClassName(cls));
+    // Called under the admission lock before modifying the pool. The first producer starts
+    // both resources, even if capacity or memory rules subsequently reject the admission.
+    final void startDeferredLifecycle() {
+        if (deferredEviction != null) {
+            startLifecycle(deferredEviction);
+            deferredEviction = null;
+        }
+    }
 
-            try {
-                close();
-            } finally {
-                logger.warn("Pool shutdown completed: " + ClassUtil.getCanonicalClassName(cls));
+    // Start only after concrete storage is initialized, or after the complete object graph is deserialized.
+    // Use the pool lock for both startup and closure so no second monitor can invert the lock order.
+    final void startLifecycle(final Runnable removeExpired) {
+        lock.lock();
+        try {
+            if (isClosed) {
+                return;
             }
-        });
+
+            if (evictDelayInMillis > 0) {
+                scheduleFuture = scheduledExecutor.scheduleWithFixedDelay(() -> {
+                    try {
+                        removeExpired.run();
+                    } catch (final Throwable failure) {
+                        rethrowIfFatal(failure);
+                        warnSafely("Error removing expired pooled objects", failure);
+                    }
+                }, evictDelayInMillis, evictDelayInMillis, TimeUnit.MILLISECONDS);
+            }
+
+            // A subclass may opt to register its hook explicitly once fully initialized.
+            if (shutdownHook == null) {
+                try {
+                    installShutdownHook();
+                } catch (RuntimeException | Error failure) {
+                    // Do not leave a timer running on a retry.
+                    if (scheduleFuture != null) {
+                        scheduleFuture.cancel(false);
+                        scheduleFuture = null;
+                    }
+                    throw failure;
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    final void clearPool(final Supplier<Collection<? extends Poolable>> values, final Map<?, ?> charges) {
+        final Poolable[] doomed;
+        lock.lock();
+        try {
+            assertNotClosed();
+            doomed = detachAllUnderLock(values.get(), charges);
+        } finally {
+            lock.unlock();
+        }
+        destroyDetached(doomed, Poolable.Caller.REMOVE_REPLACE_CLEAR);
+    }
+
+    private Poolable[] detachAllUnderLock(final Collection<? extends Poolable> live, final Map<?, ?> charges) {
+        // A single array keeps the storage order without an intermediate collection or a second copy.
+        final Poolable[] doomed = live.toArray(new Poolable[live.size()]);
+        live.clear();
+        charges.clear();
+        totalDataSize.set(0);
+        notFull.signalAll();
+        return doomed;
+    }
+
+    private void destroyDetached(final Poolable[] doomed, final Poolable.Caller caller) {
+        for (int i = 0; i < doomed.length; i++) {
+            final Poolable value = doomed[i];
+            // A later callback may block. Release each processed resource immediately.
+            doomed[i] = null;
+            invokeDestroyCallback(value, caller);
+        }
+    }
+
+    final void closePool(final Supplier<Collection<? extends Poolable>> values, final Map<?, ?> charges) {
+        final Poolable[] doomed;
+        lock.lock();
+        try {
+            if (isClosed) {
+                // A CLOSE callback can close its own pool or another pool whose callback closes this one.
+                // Only independent callers wait. Once closed, no consumer can start a new notEmpty wait.
+                if (closing && IN_CLOSE_CALLBACK.get() == null) {
+                    while (closing) {
+                        notEmpty.awaitUninterruptibly();
+                    }
+                }
+                return;
+            }
+
+            doomed = detachAllUnderLock(values.get(), charges);
+            deferredEviction = null;
+            closing = true;
+            isClosed = true;
+            notEmpty.signalAll();
+        } finally {
+            lock.unlock();
+        }
+
+        final boolean outermost = IN_CLOSE_CALLBACK.get() == null;
+        try {
+            if (outermost) {
+                IN_CLOSE_CALLBACK.set(Boolean.TRUE);
+            }
+            try {
+                uninstallShutdownHook();
+            } finally {
+                try {
+                    if (scheduleFuture != null) {
+                        // An eviction callback already doing I/O must finish without interruption.
+                        scheduleFuture.cancel(false);
+                    }
+                } finally {
+                    destroyDetached(doomed, Poolable.Caller.CLOSE);
+                }
+            }
+        } finally {
+            if (outermost) {
+                IN_CLOSE_CALLBACK.remove();
+            }
+            lock.lock();
+            try {
+                closing = false;
+                notEmpty.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    // Called with the pool lock held. Publish only successfully installed hooks so a
+    // failed explicit registration cannot prevent a later automatic one.
+    private void installShutdownHook() {
+        // A hook can outlive the thread creating the pool. Avoid retaining its inherited request context.
+        final Thread hook = new Thread(null, this::close, "pool-shutdown-" + getClass().getSimpleName(), 0L, false);
+        Runtime.getRuntime().addShutdownHook(hook);
+        shutdownHook = hook;
     }
 
     /**
-     * Registers the shutdown hook with the JVM. Must be called by concrete subclasses as the
-     * last statement of their constructors so that all subclass state is fully initialized
-     * before the hook can fire.
+     * Registers the shutdown hook with the JVM. Direct implementations of {@code AbstractPool}
+     * should call this only after initializing all state used by {@link #close()} and call
+     * {@link #removeShutdownHook()} during explicit close. Direct subclasses maintaining
+     * their own closed state must coordinate registration with changes to that state.
+     * Subclasses of
+     * {@link GenericObjectPool} and {@link GenericKeyedObjectPool} automatically register on the
+     * first admission attempt that reaches the open pool under its lock. They can also call
+     * this method once after initialization to register before that first attempt.
      *
-     * @throws IllegalStateException if JVM shutdown has begun
-     * @throws IllegalArgumentException if this pool's hook was already registered or started
+     * @throws IllegalStateException if this pool is closed or JVM shutdown has begun
+     * @throws IllegalArgumentException if this pool's hook was already registered
      * @throws SecurityException if a security manager denies registering the shutdown hook
      */
     protected final void registerShutdownHook() throws IllegalStateException, IllegalArgumentException {
-        if (shutdownHook == null) {
-            initShutdownHook();
-        }
+        // Query subclass-owned state before taking the pool lock. Recheck the generic
+        // implementations' closed flag under the same lock as first admission and close.
+        final boolean closed = isClosed();
+        lock.lock();
+        try {
+            if (closed || isClosed) {
+                throw new IllegalStateException("Pool has been closed");
+            }
+            if (shutdownHook != null) {
+                throw new IllegalArgumentException("Shutdown hook already registered");
+            }
 
-        Runtime.getRuntime().addShutdownHook(shutdownHook);
+            installShutdownHook();
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
-     * Removes the shutdown hook for this pool if it was registered.
-     * Called during explicit close to prevent Thread leaks and allow garbage collection.
+     * Removes the JVM shutdown hook, if present. A direct subclass that registers a hook
+     * should remove it on explicit close so the JVM no longer retains the pool.
+     * Removing a hook from an open pool permits later registration, including automatic
+     * registration on the first admission attempt in the generic implementations.
+     *
+     * @throws SecurityException if a security manager denies removal of the shutdown hook
      */
-    void removeShutdownHook() {
-        if (shutdownHook != null) {
-            try {
-                Runtime.getRuntime().removeShutdownHook(shutdownHook);
-            } catch (final IllegalStateException e) {
-                // JVM is already shutting down, ignore
-            }
+    protected void removeShutdownHook() {
+        uninstallShutdownHook();
+    }
 
-            shutdownHook = null;
+    // Generic close must not dispatch to an existing subclass method named removeShutdownHook.
+    private void uninstallShutdownHook() {
+        lock.lock();
+        try {
+            if (shutdownHook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                } catch (final IllegalStateException e) {
+                    // JVM is already shutting down, ignore
+                }
+
+                shutdownHook = null;
+            }
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -374,9 +618,9 @@ public abstract class AbstractPool implements Pool {
      * The statistics include capacity, current size, operation counts, and memory usage.
      *
      * <p>{@link PoolStats#maxMemory()} is {@code -1} unless a positive memory limit is configured.
-     * {@link PoolStats#dataSize()} is the current total of the retained admission charges whenever
-     * memory is tracked ({@link #isMemoryTracked()}), including a pool that has a memory measure but
-     * no limit; it is {@code -1} only when no memory measure is configured.</p>
+     * {@link PoolStats#dataSize()} is the sum of the admission charges for objects still in the pool.
+     * A pool configured with a memory measure reports this sum even without a memory limit.
+     * A pool that does not track memory reports {@code -1}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -484,6 +728,15 @@ public abstract class AbstractPool implements Pool {
     protected void assertNotClosed() throws IllegalStateException {
         if (isClosed) {
             throw new IllegalStateException(ClassUtil.getCanonicalClassName(getClass()) + " has been closed");
+        }
+    }
+
+    // The lock is reentrant. A comparator can call user activityPrint() even on the last
+    // iterator step, where a fail-fast iterator no longer detects a removal or replacement.
+    final void checkEvictionSelection(final int initialSize, final int currentSize, final long initialAdmissions) {
+        assertNotClosed();
+        if (currentSize != initialSize || putCount.get() != initialAdmissions) {
+            throw new ConcurrentModificationException("Pool changed during eviction selection");
         }
     }
 

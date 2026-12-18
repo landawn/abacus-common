@@ -15,15 +15,12 @@
 package com.landawn.abacus.util.stream;
 
 import java.io.File;
-import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
-import java.util.ListIterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ThreadLocalRandom;
@@ -50,11 +47,11 @@ import com.landawn.abacus.util.BiConsumers;
 import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.ByteList;
 import com.landawn.abacus.util.ByteSummaryStatistics;
-import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Fn.FB;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.IndexedByte;
+import com.landawn.abacus.util.InternalUtil;
+import com.landawn.abacus.util.InternalUtil.ConcatSources;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Pair;
@@ -81,64 +78,40 @@ import com.landawn.abacus.util.function.ToByteFunction;
 import com.landawn.abacus.util.function.TriFunction;
 
 /**
- * A specialized stream implementation for processing sequences of primitive {@code byte} values
- * (range {@code -128} to {@code 127}) with functional-style operations.
- * This abstract class extends {@link StreamBase} and provides comprehensive byte-specific operations including
- * filtering, mapping, reduction, and collection operations optimized for byte data types.
+ * A stream of primitive {@code byte} values in the range {@code -128} to {@code 127}.
+ * Sequential and parallel operations such as {@code filter}, {@code map}, and {@code reduce}
+ * pass values directly to primitive callbacks without boxing.
  *
- * <p>ByteStream represents a sequence of primitive {@code byte} elements (each in the range
- * {@code Byte.MIN_VALUE} (-128) to {@code Byte.MAX_VALUE} (127)) supporting sequential and parallel
- * aggregate operations. It provides a more efficient alternative to generic {@link Stream} when working
- * specifically with byte values, avoiding boxing/unboxing overhead and offering byte-specific utility methods.
+ * <h2>Using a stream</h2>
+ * <p>Create, configure, and consume a pipeline on one thread. Each stream supports a single
+ * traversal. Continue with the stream returned by each intermediate operation. To branch or
+ * repeat a computation, create a fresh stream. Unless a method documents a snapshot, keep
+ * the source and other inputs unchanged until traversal finishes or the stream closes.</p>
  *
- * <p><b>Parallel streams and order:</b> parallel stages such as {@code map}/{@code filter}/{@code flatMap}/{@code onEach}
- * emit results in completion order, so encounter order is <b>not</b> guaranteed after them. Parallel {@code collect} and
- * {@code reduce} need commutative functions, and the {@code mergeFunction} of {@code toMap} and the downstream collector of
- * {@code groupTo} receive the values of a key in an unspecified order. Sort the result or stay sequential when order matters.
+ * <p>Most intermediate operations are lazy. A terminal operation consumes the pipeline and
+ * closes it on success or failure. For manual traversal with {@link #iterator()}, use
+ * try-with-resources to close the stream. Repeated calls to {@link #close()} are safe.
+ * A closed stream rejects further processing with {@link IllegalStateException}.</p>
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Type Safety:</b> Strongly typed for byte operations, preventing ClassCastException</li>
- *   <li><b>Performance:</b> Optimized for byte primitives, avoiding boxing overhead</li>
- *   <li><b>Comprehensive API:</b> Full range of stream operations tailored for byte processing</li>
- *   <li><b>I/O Integration:</b> Direct support for file and stream I/O operations</li>
- *   <li><b>Parallel Support:</b> Efficient parallel processing capabilities for large byte datasets</li>
- *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
- * </ul>
+ * <p>Parallel stages use workers internally. This does not make a stream thread-safe.
+ * Another thread can request cancellation with {@code close()}, subject to the restrictions
+ * on subscriber handoff described in {@link Stream}.</p>
  *
- * <p><b>IMPORTANT - one thread, one pipeline:</b></p>
- * <ol>
- *   <li><b>A stream must not be used by more than one thread.</b> {@code ByteStream} is not thread-safe: create it,
- *       call its operations and consume it on a single thread. A parallel {@code ByteStream} ({@code parallel(..)})
- *       runs its stages on worker threads. That concurrency is internal to the stream; it does not make the stream
- *       itself safe to be called from several threads. The one exception is {@code close()}, which may be called from
- *       another thread to stop a traversal under way.</li>
- *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
- *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
- *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
- *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
- *       undefined; create a new stream for each pipeline.</li>
- * </ol>
+ * <h2>Parallel execution and order</h2>
+ * <p>Parallel stages such as {@code map}, {@code filter}, and {@code flatMap} can emit results
+ * in completion order. Stay sequential when encounter order matters. Switching back to
+ * {@code sequential()} does not restore an order lost upstream.</p>
  *
- * <p><b>IMPORTANT - Stream Lifecycle:</b>
- * <ul>
- *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
- *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
- *   <li>Streams are automatically closed after terminal operations complete</li>
- *   <li>Use try-with-resources for streams created from I/O sources</li>
- *   <li>Underlying sources and input collections or arrays passed to stream operations should not be modified during stream construction or traversal; otherwise, unexpected behavior or results may occur</li>
- * </ul>
+ * <p>Use associative, commutative operations for parallel reductions. When several
+ * elements map to the same key, {@code toMap} can merge their values in any order and
+ * {@code groupTo} can pass them to the downstream collector in any order.</p>
  *
- * <p><b>Common Use Cases:</b>
- * <ul>
- *   <li><b>File Processing:</b> Reading and processing binary files, byte buffers</li>
- *   <li><b>Data Transformation:</b> Converting byte arrays, encoding/decoding operations</li>
- *   <li><b>Network I/O:</b> Processing network packets, protocol data</li>
- *   <li><b>Cryptography:</b> Processing cryptographic data, hash calculations</li>
- *   <li><b>Image Processing:</b> Basic byte-level image data manipulation</li>
- * </ul>
+ * <h2>Working with {@code byte} values</h2>
+ * <p><b>Set operations:</b> {@code intersection(Collection)} and {@code difference(Collection)} accept any
+ * {@code Collection<?>} and compare each element as a boxed {@code Byte} using {@code equals}, so a collection of
+ * another box type silently matches nothing: {@code ByteStream.of((byte) 1, (byte) 2).intersection(List.of(1, 2))} (a {@code List<Integer>}) is empty; use {@code List.of((byte) 1, (byte) 2)}.
  *
- * <p><b>Usage Examples:</b></p>
+ * <h2>Usage examples</h2>
  * <pre>{@code
  * // Basic byte stream operations
  * ByteStream.of((byte)1, (byte)2, (byte)3, (byte)4, (byte)5)
@@ -153,41 +126,33 @@ import com.landawn.abacus.util.function.TriFunction;
  * }                                 // closes the stream automatically
  *
  * // Statistical operations
- * ByteSummaryStatistics stats = ByteStream.of(byteArray)
+ * ByteSummaryStatistics stats = ByteStream.of((byte) -1, (byte) 0, (byte) 1)
  *     .filter(b -> b >= 0)   // keeps only non-negative bytes
  *     .summaryStatistics();  // gets min, max, avg, count
  *
  * // Parallel processing for large datasets
- * ByteStream.of(largeByteArray)
+ * ByteStream.of(new byte[16_384])
  *     .parallel()                 // switches to parallel processing
- *     .filter(this::isValidByte)  // filters in parallel
+ *     .filter(b -> b >= 0)  // filters in parallel
  *     .sequential()               // switches back to sequential
  *     .toByteList();              // collects results
  *
  * // Integration with other streams
  * Stream<String> strings = Stream.of("Hello", "World");
  * IntStream bytes = strings
- *     .flatMapToInt(s -> ByteStream.of(s.getBytes()).asIntStream())  // maps each string to its bytes
+ *     .flatMapToInt(s -> ByteStream.of(s.getBytes(StandardCharsets.UTF_8)).asIntStream())  // maps each string to its bytes
  *     .map(b -> b & 0xFF);                                           // transforms to unsigned int
  * }</pre>
  *
- * <p><b>Performance Considerations:</b>
- * <ul>
- *   <li>Use ByteStream instead of {@code Stream<Byte>} to avoid boxing overhead</li>
- *   <li>The benefit of parallel processing depends on input size, operation cost, and available processors; benchmark representative workloads</li>
- *   <li>Sequential processing is more efficient for small datasets and simple operations</li>
- *   <li>Most intermediate operations defer processing until traversal; consult each operation for eager evaluation or buffering</li>
- * </ul>
- *
- * <p><b>Set operations:</b> {@code intersection(Collection)} and {@code difference(Collection)} accept any
- * {@code Collection<?>} and compare each element as a boxed {@code Byte} using {@code equals}, so a collection of
- * another box type silently matches nothing: {@code ByteStream.of((byte) 1, (byte) 2).intersection(List.of(1, 2))} (a {@code List<Integer>}) is empty; use {@code List.of((byte) 1, (byte) 2)}.
- *
- * @see StreamBase
+ * @see BaseStream
+ * @see Stream
+ * @see EntryStream
+ * @see CharStream
+ * @see ShortStream
  * @see IntStream
  * @see LongStream
+ * @see FloatStream
  * @see DoubleStream
- * @see Stream
  * @see ByteIterator
  * @see ByteList
  * @see ByteSummaryStatistics
@@ -208,12 +173,19 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Returns a stream consisting of the elements of this stream that match the given predicate.
+     * Returns a stream of the elements that match {@code predicate}.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * byte[] values = {1, 2, 3, 4};
+     * ByteStream.of(values).filter(x -> x % 2 == 0).toArray();   // [2, 4]
+     * }</pre>
      *
-     * @param predicate a non-interfering, stateless predicate to apply to each element to determine if it should be included
-     * @return a new {@link ByteStream} consisting of the elements that match the given predicate
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
+     *
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of the matching elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#filter(Predicate)
@@ -224,36 +196,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream filter(final BytePredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the longest prefix of elements from this stream
-     * that satisfy the given predicate. As soon as an element fails the predicate test,
-     * no further elements are processed for inclusion. This is an intermediate operation.
+     * Returns the longest matching prefix of a sequential stream.
+     * The first element for which {@code predicate} returns {@code false} is excluded.
      *
-     * <p>The returned stream stops once it encounters an element for which the predicate returns {@code false}.
-     * For sorted data, this acts as a logical "take while condition is true" operation.
-     *
-     * <p><b>Notes on parallel streams:</b><br>
-     * ⚠️ In a parallel stream, elements after the first unmatched element (the first element for which
-     * the predicate returns {@code false}) may still be processed and included in the result if they
-     * individually satisfy the predicate.<br>
-     * There is no guarantee of encounter-order prefix semantics in parallel streams.
-     *
-     * <p>Parallel-stream behavior of these related operations:</p>
-     * <pre>
-     * ┌─────────────────┬─────────────────────────┬────────────────────────────────────────────────────────────────┐
-     * │     Method      │        Boundary         │                            Warning                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ takeWhile       │ first unmatched         │ elements after it may still be processed and included if they  │
-     * │                 │ (predicate false)       │ individually satisfy the predicate                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ dropWhile (+    │ first unmatched         │ prefix boundary is preserved: only the leading run is          │
-     * │ onDrop)         │ (predicate false)       │ dropped (predicate checks are serialized). Downstream          │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ skipUntil       │ first matched           │ prefix boundary is preserved: only the leading run is          │
-     * │                 │ (predicate true)        │ skipped (it is dropWhile(not predicate)). Downstream           │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * └─────────────────┴─────────────────────────┴────────────────────────────────────────────────────────────────┘
-     * </pre>
+     * <p>In parallel, workers can test and emit matching elements beyond the first
+     * nonmatching element. Use a sequential pipeline when the exact prefix matters.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -262,10 +209,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toArray();   // returns [(byte) 1, (byte) 2, (byte) 3]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine when to stop taking elements
-     * @return a new stream consisting of elements from this stream until an element is encountered that doesn't match the predicate
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of matching elements subject to the parallel ordering rules above
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#takeWhile(Predicate)
@@ -276,34 +224,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream takeWhile(final BytePredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements from the start while the given predicate evaluates to
-     * {@code true}. Once an element fails the predicate test, all subsequent elements
-     * are included without further filtering. This is an intermediate operation.
+     * Skips the leading elements while {@code predicate} returns {@code true}.
+     * The first nonmatching element and all subsequent elements are retained
+     * without further predicate checks.
      *
-     * <p>The resulting stream begins with the first element for which the predicate
-     * returns {@code false}, effectively performing a "drop while condition is true"
-     * operation that preserves encounter order in sequential streams.
-     *
-     * <p><b>Notes on parallel streams:</b> The initial matching prefix is determined in the order this
-     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized (made one
-     * at a time, in the order the elements are taken), so exactly the leading run of that arrival order is dropped. That is
-     * source encounter order only when no parallel stage precedes this one. An upstream parallel stage
-     * merges its workers' output in completion order, so the prefix dropped here can differ from the
-     * source-order prefix, and elements that follow the source-order boundary can be dropped with it.
-     * Once the predicate first returns {@code false}, that element and all later elements are retained
-     * without further predicate checks. Parallel downstream processing may reorder the retained elements.
-     *
-     * <p>Parallel-stream behavior of these related operations:</p>
-     * <ul>
-     *   <li>{@code takeWhile}: elements after the first predicate failure may still be included
-     *       if they individually satisfy the predicate.</li>
-     *   <li>{@code dropWhile}, including the {@code onDrop} overload: drops only the initial
-     *       matching prefix; the first nonmatching element and all later elements are retained.</li>
-     *   <li>{@code skipUntil}: skips only the initial nonmatching prefix; the first matching
-     *       element and all later elements are retained.</li>
-     * </ul>
-     * <p>Parallel processing does not guarantee the encounter order of the retained elements.</p>
+     * <p>Parallel workers take and test each element under the same lock. This preserves
+     * the prefix boundary, although retained elements may be emitted out of order.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -312,11 +238,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toArray();   // returns [(byte) 4, (byte) 5, (byte) 2, (byte) 1]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine when to stop dropping elements
-     * @return a new stream consisting of the remaining elements of this stream after dropping elements
-     *         while the given predicate returns {@code true}
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of the elements following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#dropWhile(Predicate)
@@ -327,11 +253,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream dropWhile(final BytePredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a ByteStream consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that transforms each byte element using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code byte} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -340,12 +262,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toArray();   // returns [(byte) 2, (byte) 4, (byte) 6, (byte) 8]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to byte
-     * @return a new ByteStream consisting of the results of applying the mapper function to each element
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code byte} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#map(Function)
@@ -355,11 +276,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream map(ByteUnaryOperator mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an IntStream consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that transforms each byte element to an int value using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code int} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -373,10 +290,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toArray();   // [255, 254]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to int
-     * @return a new IntStream consisting of the results of applying the mapper function to each element
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code int} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(ByteUnaryOperator)
@@ -387,11 +305,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract IntStream mapToInt(ByteToIntFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued Stream consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that transforms each byte element to an object of type T using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the elements produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -406,11 +320,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toList();   // ["01", "0F", "7F"]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to T
-     * @return a new Stream of objects resulting from applying the mapper function to each element
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(ByteUnaryOperator)
@@ -421,13 +336,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract <T> Stream<T> mapToObj(ByteFunction<? extends T> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of a mapped stream produced by applying the provided mapping function to each element.
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code byte} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -436,14 +347,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *     .toArray();   // [1, 10, 2, 20]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to ByteStream
-     * @return a new {@link ByteStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code byte} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
+     *         returned stream, when {@code mapper} returns this stream, the result itself, or a view sharing either iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapArray(ByteFunction)
      * @see #flatMapToInt(ByteFunction)
@@ -453,13 +363,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     @IntermediateOp
     public abstract ByteStream flatMap(ByteFunction<? extends ByteStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
-    // @ParallelSupported
-    // @IntermediateOp
-    // public abstract ByteStream flatmap(ByteFunction<ByteIterator> mapper);
-
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of a mapped {@link java.util.Collection Collection} produced by applying the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting collections
+     * into a single stream of {@code byte} values. A {@code null} result contributes no elements.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -469,16 +375,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *   <li>{@link #flatMapArray(ByteFunction) flatMapArray} - transforms each element into a {@code byte[]}.</li>
      * </ul>
      *
-     * <p>Each element is transformed into a collection, and all resulting collections are flattened
-     * into a single {@code ByteStream}. If the mapper returns {@code null} or an empty collection
-     * for a given element, that element contributes no values to the resulting stream.
-     *
      * <p><b>Null elements within a collection</b> returned by the mapper are <em>not</em> propagated as
      * exceptions. Each {@code null} {@link Byte} entry is replaced with the primitive default value
      * {@code (byte) 0} so that this operation never throws {@link NullPointerException} when unboxing.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -492,12 +391,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *           .toArray();   // [0, 7]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to {@code Collection<Byte>}
-     * @return a new {@code ByteStream} consisting of the flattened contents of the collections produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to a collection
+     * @return a stream of the {@code byte} values from the mapped collections
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(ByteFunction)
@@ -510,12 +408,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream flatmap(ByteFunction<? extends Collection<Byte>> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of the array produced by applying the provided mapping function to each element.
-     * A {@code null} array returned by the mapper is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting arrays
+     * into a single stream of {@code byte} values. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -524,12 +418,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *     .toArray();   // [1, 10, 2, 20]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to byte[]
-     * @return a new {@code ByteStream} consisting of the flattened contents of the arrays produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to an array
+     * @return a stream of the {@code byte} values from the mapped arrays
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(ByteFunction)
@@ -542,13 +435,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream flatMapArray(ByteFunction<byte[]> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns an IntStream consisting of the results of replacing each element of this stream with the contents
-     * of a mapped stream produced by applying the provided mapping function to each element.
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code int} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -557,14 +446,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toArray();   // [0, 0, 1]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to IntStream
-     * @return a new {@link IntStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code int} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(ByteFunction)
      * @see #flatMapToObj(ByteFunction)
@@ -574,13 +462,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract IntStream flatMapToInt(ByteFunction<? extends IntStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued Stream consisting of the results of replacing each element of this stream
-     * with the contents of a mapped stream produced by applying the provided mapping function to each element.
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of elements. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -594,15 +478,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toList();   // ["A", "65", "B", "66"]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to Stream&lt;T&gt;
-     * @return a new object-valued {@link Stream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the elements from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(ByteFunction)
      * @see #flatMapToInt(ByteFunction)
@@ -612,12 +495,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract <T> Stream<T> flatMapToObj(ByteFunction<? extends Stream<? extends T>> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued Stream consisting of the results of replacing each element of this stream
-     * with the contents of a collection produced by applying the provided mapping function to each element.
-     * A {@code null} collection returned by the mapper is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting collections
+     * into a single stream of elements. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -626,13 +505,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toList();   // ["item1", "value1", "item2", "value2"]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to Collection&lt;T&gt;
-     * @return a new object-valued {@link Stream} consisting of the flattened contents of the collections produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to a collection
+     * @return a stream of the elements from the mapped collections
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToObj(ByteFunction)
@@ -643,12 +521,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract <T> Stream<T> flatmapToObj(ByteFunction<? extends Collection<? extends T>> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns an object-valued Stream consisting of the results of replacing each element of this stream
-     * with the contents of an array produced by applying the provided mapping function to each element.
-     * A {@code null} array returned by the mapper is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting arrays
+     * into a single stream of elements. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -657,13 +531,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *       .toList();   // ["val2", "item2", "val3", "item3"]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to T[]
-     * @return a new object-valued {@link Stream} consisting of the flattened contents of the arrays produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to an array
+     * @return a stream of the elements from the mapped arrays
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToObj(ByteFunction)
@@ -675,11 +548,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract <T> Stream<T> flatMapArrayToObj(ByteFunction<T[]> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given function to the elements of this stream,
-     * and only including non-empty results. This is useful for operations that may produce optional values,
-     * allowing you to filter out empty optionals in a single operation.
-     *
-     * <p>This is an intermediate operation.
+     * Applies {@code mapper} to each element and returns a stream of the
+     * values present in the resulting optionals. Empty optionals contribute no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -699,10 +569,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * <p>The mapper must return an empty optional - never {@code null} - for an element that has no result; a {@code null}
      * return fails with a {@link NullPointerException} when the element is reached.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param mapper a non-interfering, stateless function that transforms each element from byte to OptionalByte
-     * @return a new ByteStream containing only values from non-empty OptionalByte results
+     * @param mapper a stateless, non-interfering function that maps each element to a non-null optional
+     * @return a stream of the values present in the mapped optionals
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(ByteUnaryOperator)
@@ -713,10 +584,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream mapPartial(ByteFunction<OptionalByte> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given mapper function to the first and last element of the ranges in this stream,
-     * where elements in a range are determined by the sameRange predicate.
-     * The first argument tested by sameRange is the first element of the current range, and the second argument is the next element to check.
-     * If {@code true} is returned, the next element belongs to the same range as the first element.
+     * Maps each consecutive range to one result using its first and last elements.
+     * The first element starts a range. For each candidate, {@code sameRange} compares
+     * the first element of the current range with the candidate. A failed test starts
+     * a new range at that candidate. For a one-element range, {@code mapper} receives
+     * the same element twice.
      *
      * <p><b>Implementation Note:</b>
      * For example, if this stream contains elements [1, 2, 3, 10, 11, 20, 21] and the sameRange predicate returns true
@@ -732,15 +604,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}. The range mapper runs after the group is complete.</p>
      *
-     * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
-     *              If {@code true} is returned, the next element belongs to the same range as the first element.
-     * @param mapper a function that maps a range (defined by its first and last element) to an output element
-     * @return a new stream consisting of the results of applying the mapper function to each range of elements
+     * @param sameRange a predicate that tests the first element of a range and the next candidate
+     * @param mapper a function that maps the first and last elements of a range to a result
+     * @return a stream containing one result per range
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code sameRange}, {@code mapper} is {@code null}
      * @see Stream#rangeMap(BiPredicate, BiFunction)
@@ -751,10 +622,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given mapper function to the first and last element of the ranges in this stream,
-     * where elements in a range are determined by the sameRange predicate.
-     * The first argument tested by sameRange is the first element of the current range, and the second argument is the next element to check.
-     * If {@code true} is returned, the next element belongs to the same range as the first element.
+     * Maps each consecutive range to one result using its first and last elements.
+     * The first element starts a range. For each candidate, {@code sameRange} compares
+     * the first element of the current range with the candidate. A failed test starts
+     * a new range at that candidate. For a one-element range, {@code mapper} receives
+     * the same element twice.
      *
      * <p><b>Implementation Note:</b>
      * For example, if this stream contains elements [1, 2, 3, 10, 11, 20, 21] and the sameRange predicate returns true
@@ -771,16 +643,15 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}. The range mapper runs after the group is complete.</p>
      *
      * @param <T> the element type of the new stream
-     * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
-     *              If {@code true} is returned, the next element belongs to the same range as the first element.
-     * @param mapper a function that maps a range (defined by its first and last element) to an output object of type T
-     * @return a new stream consisting of the results of applying the mapper function to each range of elements
+     * @param sameRange a predicate that tests the first element of a range and the next candidate
+     * @param mapper a function that maps the first and last elements of a range to a result
+     * @return a stream containing one result per range
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code sameRange}, {@code mapper} is {@code null}
      * @see Stream#rangeMap(BiPredicate, BiFunction)
@@ -791,8 +662,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream into groups based on a predicate.
-     * Elements for which the predicate returns {@code true} when applied to adjacent elements are grouped together into lists.
+     * Groups consecutive elements into lists.
+     * The predicate {@code collapsible} tests each pair of adjacent input elements.
+     * A failed test starts a new group at the second element of the pair.
      *
      * <p><b>Implementation Note:</b>
      * For example, if this stream contains elements [1, 2, 5, 6, 7, 10] and the predicate
@@ -819,13 +691,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers each consecutive group in a list before emitting it.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last (not the first) element of the current group, and the second parameter is the next element to check.
-     * @return a stream of lists, each containing a sequence of consecutive elements that are collapsible with each other
+     * @param collapsible a predicate that tests whether adjacent elements belong to the same group
+     * @return a stream containing one list per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code collapsible} is {@code null}
      * @see Stream#collapse(BiPredicate)
@@ -835,8 +707,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract Stream<ByteList> collapse(final ByteBiPredicate collapsible) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream by applying a merge function when elements are collapsible.
-     * When adjacent elements satisfy the collapsible predicate, they are merged using the provided merge function.
+     * Groups consecutive elements and reduces each group to a single value.
+     * The predicate {@code collapsible} tests each pair of adjacent input elements.
+     * A failed test starts a new group at the second element of the pair.
      *
      * <p><b>Implementation Note:</b>
      * For example, if this stream contains elements [1, 2, 5, 6, 7, 10] and the predicate
@@ -863,14 +736,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last (not the first) element of the current group, and the second parameter is the next element to check.
-     * @param mergeFunction a function to merge two collapsible elements into one
-     * @return a stream of merged elements
+     * @param collapsible a predicate that tests whether adjacent elements belong to the same group
+     * @param mergeFunction a function that combines the current result with the next element of the group
+     * @return a stream containing one result per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
      * @see Stream#collapse(BiPredicate, BinaryOperator)
@@ -881,9 +754,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream by applying a merge function when elements satisfy a three-element predicate.
-     * When adjacent elements satisfy the collapsible predicate (applied with the first and last elements of the current group and the next element), they are merged using the provided merge function.
-     * The collapsible predicate takes three elements: the first and last elements of the group, and the next element in the stream.
+     * Groups consecutive elements and reduces each group to a single value.
+     * For each candidate, {@code collapsible} tests the first and last elements of the
+     * current group together with the candidate.
+     * A failed test starts a new group at the candidate.
      *
      * <p><b>Implementation Note:</b>
      * For example, if this stream contains elements [1, 3, 6, 10, 15, 16] and the predicate
@@ -905,14 +779,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
-     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
-     * @param mergeFunction a function to merge two collapsible elements into one
-     * @return a stream of merged elements
+     * @param collapsible a predicate that tests the first and last group elements and the next candidate
+     * @param mergeFunction a function that combines the current result with the next element of the group
+     * @return a stream containing one result per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
      * @see Stream#collapse(com.landawn.abacus.util.function.TriPredicate, BinaryOperator)
@@ -923,9 +797,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining the elements in encounter order.
+     * The first element becomes the first result without invoking {@code accumulator}.
+     * An empty stream produces no results.
      *
      * <p>For example, given a stream of numbers [1, 2, 3, 4], and an accumulator that performs addition,
      * the output would be a stream of numbers [1, 3, 6, 10].
@@ -944,9 +818,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p>The first successfully read source element initializes the result without invoking the accumulator.</p>
      *
-     * @param accumulator a {@code ByteBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code ByteStream} consisting of the results of the scan operation on the elements of the original stream.
-     *         Returns an empty stream if this stream is empty.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(BinaryOperator)
@@ -956,9 +832,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream scan(final ByteBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining each element with the preceding result,
+     * starting with {@code init}. The initial value is not emitted. An empty stream produces
+     * no results.
      *
      * <p>For example, given a stream of numbers [1, 2, 3, 4], an initial value of 10, and an accumulator that performs addition,
      * the output would be a stream of numbers [11, 13, 16, 20].
@@ -975,11 +851,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param init the initial value. It's only used once by the accumulator to calculate the first element in the returned stream.
-     *        It will be ignored if this stream is empty and won't be the first element of the returned stream.
-     * @param accumulator a {@code ByteBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code ByteStream} consisting of the results of the scan operation on the elements of the original stream.
-     *         Returns an empty stream if this stream is empty.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param init the initial value of the accumulator
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(Object, BiFunction)
@@ -989,9 +866,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream scan(final byte init, final ByteBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining each element with the preceding result,
+     * starting with {@code init}. If {@code initIncluded} is {@code true}, the stream emits
+     * {@code init} before reading any elements, even if the input is empty.
      *
      * <p>This is an intermediate operation.
      * This operation is sequential only, even when called on a parallel stream.
@@ -1011,13 +888,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param init the initial accumulated value; also emitted first when {@code initIncluded} is {@code true}
-     * @param initIncluded if {@code true}, the {@code init} value is included as the first element of the returned stream;
-     *        if {@code false}, the scan starts from the first stream element combined with {@code init}, and {@code init} itself is not emitted.
-     * @param accumulator a {@code ByteBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code ByteStream} consisting of the results of the scan operation on the elements of the original stream.
-     *         If this stream is empty and {@code initIncluded} is {@code false}, returns an empty stream;
-     *         if this stream is empty and {@code initIncluded} is {@code true}, returns a single-element stream containing {@code init}.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param init the initial value of the accumulator
+     * @param initIncluded whether to emit {@code init} before the first accumulated result
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(Object, boolean, BiFunction)
@@ -1028,9 +905,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the specified elements followed by the elements of this stream.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream with the values in {@code a} before the elements of this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1041,7 +916,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param a the elements to prepend to this stream
+     * @param a the values to prepend, or {@code null} for no values
      * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
@@ -1050,9 +925,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream prepend(final byte... a) throws IllegalStateException;
 
     /**
-     * Returns a stream consisting of the elements of this stream with the specified elements appended.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream with the values in {@code a} after the elements of this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1063,7 +936,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param a the elements to append to this stream
+     * @param a the values to append, or {@code null} for no values
      * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
@@ -1072,9 +945,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream append(final byte... a) throws IllegalStateException;
 
     /**
-     * Returns a stream consisting of this stream's elements when it is non-empty, or the specified elements when it is empty.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream of the elements of this stream, or the values in {@code a} if this stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1091,7 +962,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param a the elements to append if this stream is empty
+     * @param a the values to use if this stream is empty, or {@code null} for no values
      * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements; this stream
      *         itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
@@ -1101,9 +972,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream appendIfEmpty(final byte... a) throws IllegalStateException;
 
     /**
-     * Collects all elements of this stream into a ByteList.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements of this stream into a {@link ByteList} without boxing.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1112,17 +981,18 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
-     * @return a ByteList containing all elements of this stream
-     * @throws IllegalStateException if the stream is already closed
+     * @return a list containing the elements of this stream
+     * @throws IllegalStateException if the stream is already closed or the result is known to contain more than
+     *         {@code Integer.MAX_VALUE - 8} elements
      */
     @SequentialOnly
     @TerminalOp
     public abstract ByteList toByteList() throws IllegalStateException;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1139,8 +1009,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param <E2> the type of exception thrown by the value mapper
      * @param keyMapper a function to produce keys for the map
      * @param valueMapper a function to produce values for the map
-     * @return a Map whose keys and values are the result of applying the provided mapping functions to the input elements
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper} is {@code null}
      * @throws E if the key mapper throws an exception
      * @throws E2 if the value mapper throws an exception
@@ -1152,9 +1022,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             Throwables.ByteFunction<? extends V, E2> valueMapper) throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value. The {@code mapFactory} creates the result map.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1173,8 +1043,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param keyMapper a function to produce keys for the map
      * @param valueMapper a function to produce values for the map
      * @param mapFactory a function which returns a new, empty Map into which the results will be inserted
-     * @return a Map whose keys and values are the result of applying the provided mapping functions to the input elements
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mapFactory} is {@code null}
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the key mapper throws an exception
@@ -1188,11 +1058,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     * If the mapped keys contain duplicates, the value mapping function is applied to each equal element,
-     * and the results are merged using the provided merging function.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1212,7 +1080,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param keyMapper a function to produce keys for the map
      * @param valueMapper a function to produce values for the map
      * @param mergeFunction a merge function, used to resolve collisions between values associated with the same key
-     * @return a Map whose keys and values are the result of applying the provided mapping functions to the input elements
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction} is {@code null}
      * @throws E if the key mapper throws an exception
@@ -1226,11 +1094,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     * If the mapped keys contain duplicates, the value mapping function is applied to each equal element,
-     * and the results are merged using the provided merging function.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value. The {@code mapFactory} creates the result map.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1253,7 +1119,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param valueMapper a function to produce values for the map
      * @param mergeFunction a merge function, used to resolve collisions between values associated with the same key
      * @param mapFactory a function which returns a new, empty Map into which the results will be inserted
-     * @return a Map whose keys and values are the result of applying the provided mapping functions to the input elements
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction}, {@code mapFactory} is {@code null}
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
@@ -1268,11 +1134,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
 
     /**
-     * Groups the elements of this stream according to a classification function,
-     * and returns the results in a Map where the keys are produced by the classification function
-     * and the mapped values are the results of applying the downstream collector to elements that map to the associated key.
-     *
-     * <p>This is a terminal operation.
+     * Groups the elements by the keys returned by {@code keyMapper}.
+     * The {@code downstream} collector reduces each group to a single result.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1289,7 +1152,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param <E> the type of exception thrown by the classifier
      * @param keyMapper a classifier function mapping input elements to keys; {@code null} keys are permitted
      * @param downstream a Collector implementing the downstream reduction
-     * @return a Map containing the results of the group-by operation
+     * @return a map from each key to the result of the downstream reduction
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
      * @throws E if the classifier function throws an exception
@@ -1301,11 +1164,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             final Collector<? super Byte, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Groups the elements of this stream according to a classification function,
-     * and returns the results in a Map where the keys are produced by the classification function
-     * and the mapped values are the results of applying the downstream collector to elements that map to the associated key.
-     *
-     * <p>This is a terminal operation.
+     * Groups the elements by the keys returned by {@code keyMapper}.
+     * The {@code downstream} collector reduces each group to a single result. The {@code mapFactory} creates the result map.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1319,6 +1179,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported};
      * maintains a downstream accumulation result for each key; additional buffering depends on the collector.
      *
+     * <p>During reduction, the supplied map can temporarily hold intermediate values whose type differs
+     * from the final result type. If the downstream collector changes the type, use a map that permits
+     * those values. A runtime type check on values can otherwise cause a {@link ClassCastException}.</p>
+     *
      * @param <K> the type of the keys
      * @param <D> the result type of the downstream reduction
      * @param <M> the type of the resulting Map
@@ -1326,10 +1190,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param keyMapper a classifier function mapping input elements to keys; a {@code null} key is allowed
      *        when the map created by {@code mapFactory} permits it
      * @param downstream a Collector implementing the downstream reduction
-     * @param mapFactory a function which, when called, produces a new empty Map of the desired type
-     * @return a Map containing the results of the group-by operation
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        Each unseen key retains its {@code null} placeholder, which is passed to any non-identity finisher.
+     * @return a map from each key to the result of the downstream reduction
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null}
+     * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the classifier function throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
@@ -1341,9 +1207,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
 
     /**
-     * Performs a reduction on the elements of this stream, using the provided identity value and associative
-     * accumulator function, and returns the reduced value.
-     * The accumulator function takes two parameters: the current reduced value and the current stream element.
+     * Combines the elements of this stream using {@code accumulator}.
+     * The reduction starts with {@code identity}, which is also the result for an empty stream.
      *
      * <p>The {@code identity} value must be an identity for the {@code accumulator} function, meaning that for all
      * {@code b}, {@code accumulator.applyAsByte(identity, b) == b} (and {@code accumulator.applyAsByte(b, identity) == b}
@@ -1360,7 +1225,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * @param identity the identity value for the accumulating function
      * @param accumulator an associative (and, for parallel streams, commutative) function for combining the current reduced value and the current stream element
-     * @return the result of the reduction
+     * @return the reduced value, or {@code identity} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#reduce(Object, BinaryOperator)
@@ -1370,8 +1235,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract byte reduce(byte identity, ByteBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a reduction on the elements of this stream, using the provided accumulator function, and returns the reduced value.
-     * The accumulator function takes two parameters: the current reduced value and the current stream element.
+     * Combines the elements of this stream using {@code accumulator}.
+     * The first element supplies the initial value. An empty stream produces an empty optional.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1387,7 +1252,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param accumulator the function for combining the current reduced value and the current stream element
-     * @return an OptionalByte describing the result of the reduction. If the stream is empty, an empty {@code OptionalByte} is returned.
+     * @return the reduced value, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      */
@@ -1396,10 +1261,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract OptionalByte reduce(ByteBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using a
-     * Collector-like pattern with supplier, accumulator, and combiner functions.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a mutable result container.
+     * The {@code supplier} creates a fresh container and {@code accumulator} adds each element.
+     * In parallel, workers can create separate containers. The {@code combiner} merges the
+     * second container into the first. It must be associative and compatible with the accumulator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1411,11 +1276,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> The type of the result
-     * @param supplier a function that creates a new result container. For a parallel execution, this function may be called multiple times and must return a fresh value each time.
-     * @param accumulator an associative, non-interfering, stateless function for incorporating an additional element into a result
-     * @param combiner an associative, non-interfering, stateless function for combining two values, which must be compatible with the accumulator function.
-     *                It is unnecessary to specify {@code combiner} if {@code R} is a {@code Map/Collection/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
-     * @return the result of the reduction
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an element to a container
+     * @param combiner an associative function that merges the second result container into the first
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code accumulator}, {@code combiner} is {@code null}
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked for every container it creates,
@@ -1430,15 +1294,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using only
-     * a supplier and an accumulator function. This is a simplified collect operation for
-     * use when the result container type has a built-in combining operation.
+     * Collects the elements into a mutable result container.
+     * The {@code supplier} creates a fresh container and {@code accumulator} adds each element.
      *
      * <p>Only call this method when the returned type {@code R} is one of these types:
      * {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
      * Otherwise, please call {@link #collect(Supplier, ObjByteConsumer, BiConsumer)}.
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1450,9 +1311,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> The type of the result. It must be {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
-     * @param supplier a function that creates a new result container. For a parallel execution, this function may be called multiple times and must return a fresh value each time.
-     * @param accumulator an associative, non-interfering, stateless function for incorporating an additional element into a result.
-     * @return the result of the reduction
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an element to a container
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code accumulator} is {@code null}
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked for every container it creates,
@@ -1476,13 +1337,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException;
 
     /**
-     * Performs an action for each element of this stream.
+     * Applies {@code action} to each element.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1493,8 +1351,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the action
-     * @param action a non-interfering action to perform on the elements
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on each element
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws E if the action throws an exception
@@ -1504,13 +1362,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract <E extends Exception> void forEach(Throwables.ByteConsumer<E> action) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Performs an action for each element of this stream, passing the element's index as well.
+     * Applies {@code action} to the index and value of each element.
+     * On a sequential stream, the zero-based index is the position in the current pipeline.
+     * On a parallel stream, workers share an invocation counter. Use {@link #indexed()}
+     * before processing if each element must retain its pipeline position.
+     * An index above {@link Integer#MAX_VALUE} causes an {@link ArithmeticException}.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1525,11 +1384,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the action
-     * @param action a non-interfering action to perform on the elements, where the first parameter is the index and the second is the element
-     *        &#9888;&#65039; On a parallel stream that index is an invocation counter shared by the
-     *        workers, not the element's position; only sequential execution pairs an element with its
-     *        true index. It is an {@code int}; an {@link ArithmeticException} is thrown if it exceeds {@code Integer.MAX_VALUE}.
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the index and value of each element
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws ArithmeticException if the index exceeds {@code Integer.MAX_VALUE}
@@ -1541,11 +1397,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
-     * Returns whether any elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code false} is returned and the predicate is not evaluated.
+     * Returns whether at least one element matches {@code predicate}.
+     * An empty stream returns {@code false} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first matching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1555,9 +1411,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate that tests each element
-     * @return {@code true} if any elements of the stream match the provided predicate, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if at least one element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -1568,11 +1424,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns whether all elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code true} is returned and the predicate is not evaluated.
+     * Returns whether every element matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first nonmatching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1582,9 +1438,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate that tests each element
-     * @return {@code true} if either all elements of the stream match the provided predicate or the stream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if every element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -1595,11 +1451,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns whether no elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code true} is returned and the predicate is not evaluated.
+     * Returns whether no element matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first matching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1609,9 +1465,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate that tests each element
-     * @return {@code true} if either no elements of the stream match the provided predicate or the stream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if no element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -1622,14 +1478,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns the first element of this stream wrapped in an {@code OptionalByte}, or an empty
-     * {@code OptionalByte} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first element without processing the rest of the stream, which is then closed.
+     * Returns the first element, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
-     * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. The {@code findFirst} name is kept to align with
-     * the standard {@link java.util.stream.Stream#findFirst()} API naming conventions.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * element of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1639,7 +1493,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
-     * @return an {@code OptionalByte} containing the first element of the stream, or an empty {@code OptionalByte} if the stream is empty
+     * @return the first element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @see #first()
      * @see #findAny()
@@ -1656,14 +1510,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Returns the first element of this stream wrapped in an {@code OptionalByte}, or an empty
-     * {@code OptionalByte} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first element without processing the rest of the stream, which is then closed.
+     * Returns the first element, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
-     * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. Use {@link #findAny(Throwables.BytePredicate)} for an
-     * unordered parallel search. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * element of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1673,7 +1525,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
-     * @return an {@code OptionalByte} containing the first element of the stream, or an empty {@code OptionalByte} if the stream is empty
+     * @return the first element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @see #first()
      * @see #findFirst()
@@ -1690,14 +1542,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Returns the first element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalByte}, or an empty {@code OptionalByte} if no element matches. This is a
-     * short-circuiting terminal operation: it stops at the first match, and the stream is then closed.
+     * Returns the first matching element, or an empty optional if no element matches.
      *
-     * <p>When several elements match, the one at the smallest encounter-order index in the current
-     * pipeline wins. Parallel intermediate operations may already have reordered the original source.
-     * If that ordering guarantee is not needed,
-     * {@link #findAny(Throwables.BytePredicate)} may find a match faster in parallel.</p>
+     * <p>The first match is the one with the lowest index in the current pipeline.
+     * Parallel workers may test later elements before the result is known. Use
+     * {@code findAny(predicate)} when any match will do.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1708,9 +1558,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalByte} containing the first element that matches the predicate, or an empty {@code OptionalByte} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return the first matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -1724,15 +1574,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns any element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalByte}, or an empty {@code OptionalByte} if no element matches. This is a
-     * short-circuiting terminal operation: it stops as soon as a match is found, and the stream is then closed.
+     * Returns a matching element, or an empty optional if no element matches.
      *
-     * <p>In sequential streams this behaves exactly like {@link #findFirst(Throwables.BytePredicate)}. In parallel
-     * streams there is no ordering guarantee: the matching element found first by any worker thread is
-     * returned, so the result may differ between runs — which is what can make it faster than
-     * {@link #findFirst(Throwables.BytePredicate)} in parallel. (Note the contrast with the no-arg {@link #findAny()},
-     * which is an alias of {@link #first()}.)</p>
+     * <p>A sequential search returns the first match. A parallel search can return any
+     * match, so repeated searches over the same source may give different results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1743,9 +1588,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalByte} containing a matching element, or an empty {@code OptionalByte} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -1759,14 +1604,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns the last element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalByte}, or an empty {@code OptionalByte} if no element matches. This is a terminal
-     * operation, and the stream is then closed.
+     * Returns the last matching element, or an empty optional if no element matches.
      *
-     * <p>Finding the last match generally requires traversing the source. Array-backed streams may
-     * instead search backwards and stop at the first matching element. When several elements match,
-     * the one at the largest encounter-order index in the current pipeline wins. Parallel
-     * intermediate operations may already have reordered the original source.</p>
+     * <p>The last match is the one with the highest index in the current pipeline.
+     * Iterator-backed streams generally traverse the remaining elements. An array-backed
+     * stream can search backwards and stop at the first match it encounters.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1777,9 +1620,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalByte} containing the last element that matches the predicate, or an empty {@code OptionalByte} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return the last matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -1794,10 +1637,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns an {@link OptionalByte} describing the minimum element of this stream,
-     * or an empty {@code OptionalByte} if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the minimum element, or an empty optional if the stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1811,8 +1651,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code OptionalByte} containing the minimum element of this stream,
-     *         or an empty {@code OptionalByte} if the stream is empty
+     * @return the minimum element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1820,10 +1659,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract OptionalByte min() throws IllegalStateException;
 
     /**
-     * Returns an {@link OptionalByte} describing the maximum element of this stream,
-     * or an empty {@code OptionalByte} if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the maximum element, or an empty optional if the stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1837,8 +1673,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code OptionalByte} containing the maximum element of this stream,
-     *         or an empty {@code OptionalByte} if the stream is empty
+     * @return the maximum element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1846,10 +1681,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract OptionalByte max() throws IllegalStateException;
 
     /**
-     * Returns the <i>k-th</i> largest element in the stream.
-     * If the stream is empty or the count of elements is less than k, an empty {@code OptionalByte} is returned.
-     *
-     * <p>This is a terminal operation.
+     * Returns the {@code k}th largest element, or an empty optional if the stream contains
+     * fewer than {@code k} elements. The largest element has rank one.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1871,21 +1704,19 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * This is by design.
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; needs only bounded extra memory
-     * (a fixed table of 256 counts, or a buffer of at most {@code min(k, 2048)} elements): it never copies or sorts the whole stream.
+     * (a fixed table of 256 counts, or a buffer of at most {@code min(k, 1024)} elements): it never copies or sorts the whole stream.
      *
-     * @param k the position of the element to find (1-based, so k=1 returns the largest element,
-     *          k=2 returns the second-largest, etc.)
-     * @return an {@code OptionalByte} containing the k-th largest element, or an empty {@code OptionalByte}
-     *         if the stream is empty or the count of elements is less than k
+     * @param k the one-based rank in descending order
+     * @return the {@code k}th largest element, or an empty optional if there are fewer than {@code k} elements
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code k} is less than 1.
+     * @throws IllegalArgumentException if {@code k} is not positive.
      */
     @SequentialOnly
     @TerminalOp
     public abstract OptionalByte kthLargest(int k) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns the sum of all elements in this stream as an int. This is a terminal operation.
+     * Returns the sum of the elements as an {@code int}, or {@code 0} if the stream is empty.
      *
      * <p>The sum is accumulated in a {@code long} and then converted to {@code int}. For empty streams, returns 0.
      *
@@ -1906,9 +1737,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return the sum of elements in this stream as an int. Returns 0 if the stream is empty.
+     * @return the sum of the elements, or zero if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws ArithmeticException if the sum overflows an {@code int}
+     * @throws ArithmeticException if the sum is outside the {@code int} range
      * @see #summaryStatistics()
      * @see #average()
      * @see #reduce(byte, ByteBinaryOperator)
@@ -1918,10 +1749,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract int sum() throws IllegalStateException, ArithmeticException;
 
     /**
-     * Returns an OptionalDouble describing the arithmetic mean of elements of this stream,
-     * or an empty optional if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the arithmetic mean of the elements, or an empty optional if the stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1937,8 +1765,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an OptionalDouble containing the arithmetic mean of the elements of this stream,
-     *         or an empty optional if the stream is empty
+     * @return the arithmetic mean of the elements, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1946,10 +1773,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract OptionalDouble average() throws IllegalStateException;
 
     /**
-     * Returns statistics about the elements of this stream.
-     * The statistics include count, sum, min, max, and average.
-     *
-     * <p>This is a terminal operation.
+     * Returns the count, sum, minimum, maximum, and average of the elements in this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1961,22 +1785,27 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * System.out.println("Average: " + stats.getAverage());  // average is 3.0
      * }</pre>
      *
+     * <p>For a direct {@link #repeat(byte, long)} source, this operation computes the statistics
+     * from the remaining values in constant time. After a reversal, rotation or sort,
+     * each remaining arithmetic run contributes its endpoints and length. The running sum must fit in a signed {@code long}.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a {@code ByteSummaryStatistics} describing various summary data about the elements of this stream
+     * @return the summary statistics for the elements
      * @throws IllegalStateException if the stream is already closed
+     * @throws ArithmeticException if the running count or sum exceeds the range of a {@code long}
      */
     @SequentialOnly
     @TerminalOp
     public abstract ByteSummaryStatistics summaryStatistics() throws IllegalStateException;
 
     /**
-     * Returns a pair consisting of ByteSummaryStatistics for the elements of this stream,
-     * and an Optional containing a map of percentiles if the stream is not empty.
-     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted
-     * (using parallel sort when this stream is parallel) if not already sorted.
+     * Returns the summary statistics and an optional map of percentiles for this stream.
+     * For an empty stream, the statistics have a count of zero and the optional is empty.
      *
-     * <p>This is a terminal operation.
+     * <p>Direct ranges and repetitions, including their sequential reversed, rotated and sorted views,
+     * compute statistics and percentile ranks without buffering every value.
+     * Other sources are collected into an array and sorted when necessary, in parallel for parallel streams.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1986,19 +1815,20 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * Optional<Map<Percentage, Byte>> percentiles = result.right();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; may buffer all elements in memory.
      *
-     * @return a {@code Pair} containing a {@code ByteSummaryStatistics} describing various summary data
-     *         and an {@code Optional<Map<Percentage, Byte>>} containing percentile values
+     * @return a pair of summary statistics and an optional map from each {@link Percentage} to its value
      * @throws IllegalStateException if the stream is already closed
+     * @throws ArithmeticException if the running count or sum exceeds the range of a {@code long}
      */
     @ParallelSupported
     @TerminalOp
     public abstract Pair<ByteSummaryStatistics, Optional<Map<Percentage, Byte>>> summaryStatisticsAndPercentiles() throws IllegalStateException;
 
     /**
-     * Merges this stream with another stream, selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from the two streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>This is an intermediate operation. The merge itself pulls elements sequentially, while preserving parallel mode if this stream is parallel.
      *
@@ -2012,8 +1842,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential merge} (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param b the stream to merge with ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return the merged stream
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
@@ -2025,12 +1854,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with the given stream using the provided zip function.
-     * The zip function takes elements from this stream and the given stream until either the current stream or the given stream runs out of elements.
-     * The resulting stream will have the length of the shorter of the current stream and the given stream.
-     * This is an intermediate operation.
-     *
-     * <p>This operation can be parallelized if the stream supports parallel processing.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2040,11 +1865,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *           .toArray();   // returns [(byte)11, (byte)22, (byte)33]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the ByteStream to be combined with the current ByteStream. Must be {@code non-null}. Will be closed along with this ByteStream.
-     * @param zipFunction a ByteBinaryOperator that determines the combination of elements in the combined ByteStream.
-     * @return a new ByteStream that is the result of combining the current ByteStream with the given ByteStream
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}
      * @see #zipWith(ByteStream, byte, byte, ByteBinaryOperator)
@@ -2054,8 +1880,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream zipWith(ByteStream b, ByteBinaryOperator zipFunction) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with two other streams using the provided zip function.
-     * This is an intermediate operation that combines elements from three streams.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p>The resulting stream will have the length of the shortest of the three streams.
      * If any stream is longer, its remaining elements are ignored.
@@ -2068,12 +1894,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *           .toArray();   // returns [(byte)111, (byte)122]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the second ByteStream to be combined with the current ByteStream. Will be closed along with this ByteStream.
      * @param c the third ByteStream to be combined with the current ByteStream. Will be closed along with this ByteStream.
-     * @param zipFunction a ByteTernaryOperator that determines the combination of elements in the combined ByteStream.
-     * @return a new ByteStream that is the result of combining the current ByteStream with the given ByteStreams
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream, {@code b}, or {@code c} is already closed
      * @throws IllegalArgumentException if {@code b}, {@code c}, or {@code zipFunction} is {@code null}
      * @see #zipWith(ByteStream, ByteStream, byte, byte, byte, ByteTernaryOperator)
@@ -2083,11 +1910,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract ByteStream zipWith(ByteStream b, ByteStream c, ByteTernaryOperator zipFunction) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with the given stream using the provided zip function, with default values for missing elements.
-     * This is an intermediate operation that combines elements from two streams pairwise.
-     *
-     * <p>The resulting stream will have the length of the longer of the two streams.
-     * Default values are used when one stream runs out of elements before the other.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2096,13 +1921,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *           .toArray();   // returns [(byte)11, (byte)2, (byte)3]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the ByteStream to be combined with the current ByteStream. Will be closed along with this ByteStream.
-     * @param valueForNoneA the default value to use for the current ByteStream when it runs out of elements
-     * @param valueForNoneB the default value to use for the given ByteStream when it runs out of elements
-     * @param zipFunction a ByteBinaryOperator that determines the combination of elements in the combined ByteStream.
-     * @return a new ByteStream that is the result of combining the current ByteStream with the given ByteStream
+     * @param valueForNoneA the default value after this stream is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}
      */
@@ -2112,8 +1938,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with two other streams using the provided zip function, with default values for missing elements.
-     * This is an intermediate operation that combines elements from three streams.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p>The resulting stream will have the length of the longest of the three streams.
      * Default values are used when any stream runs out of elements before the others.
@@ -2127,15 +1954,16 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *           .toArray();   // returns [(byte)111, (byte)2, (byte)3]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the second ByteStream to be combined with the current ByteStream. Will be closed along with this ByteStream.
      * @param c the third ByteStream to be combined with the current ByteStream. Will be closed along with this ByteStream.
-     * @param valueForNoneA the default value to use for the current ByteStream when it runs out of elements
-     * @param valueForNoneB the default value to use for the second ByteStream when it runs out of elements
-     * @param valueForNoneC the default value to use for the third ByteStream when it runs out of elements
-     * @param zipFunction a ByteTernaryOperator that determines the combination of elements in the combined ByteStream.
-     * @return a new ByteStream that is the result of combining the current ByteStream with the given ByteStreams
+     * @param valueForNoneA the default value after this stream is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream, {@code b}, or {@code c} is already closed
      * @throws IllegalArgumentException if {@code b}, {@code c}, or {@code zipFunction} is {@code null}
      */
@@ -2145,9 +1973,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Converts this ByteStream to an IntStream by widening each byte value to an int.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream in which each {@code byte} value is converted to {@code int}.
+     * The conversion preserves the sign of each value.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2161,7 +1988,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an IntStream consisting of the elements of this stream, converted to int
+     * @return a stream of the converted {@code int} values
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2169,9 +1996,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public abstract IntStream asIntStream() throws IllegalStateException;
 
     /**
-     * Returns a Stream consisting of the elements of this stream, each boxed to a Byte.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream in which each {@code byte} value is boxed as a {@link Byte}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2181,7 +2006,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a Stream consisting of the elements of this stream, each boxed to a Byte
+     * @return a stream of the boxed values
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2190,10 +2015,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
 
     /**
      * Returns an iterator over the elements of this stream.
+     * The iterator does not close the stream, even when it reaches the end.
+     * Use try-with-resources to close the stream after traversal.
      *
-     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
-     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
-     * close handlers. Prefer an eager terminal operation such as {@link #toArray()} when lazy pulling is not needed.
+     * <p>Stop using the iterator when the stream closes. An iterator may still return
+     * values after closure, but its underlying resources may already have been released.
+     * See {@link BaseStream#iterator()} for details.</p>
+     *
+     * <p>If this stream has close handlers, requesting an iterator logs a warning.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2207,20 +2036,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * } // closes the stream
      * }</pre>
      *
-     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
-     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
-     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
-     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
-     *
      * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @return an iterator over the elements of this stream
      * @throws IllegalStateException if the stream is already closed
-     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
-     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
-     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
-     *             such as {@link #toArray()} when lazy pull semantics are not required. It is intentionally kept
-     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @deprecated This method remains supported with no plans for removal. Manual traversal
+     *             requires explicit closure. Prefer an auto-closing terminal operation such as
+     *             {@link #toArray()} when manual traversal is unnecessary.
      * @see BaseStream#iterator()
      * @see #toArray()
      */
@@ -2230,9 +2052,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     public ByteIterator iterator() throws IllegalStateException {
         assertNotClosed();
 
-        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
-            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
-        }
+        warnIfCloseHandlers();
 
         return iteratorEx();
     }
@@ -2242,24 +2062,31 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      */
     abstract ByteIteratorEx iteratorEx() throws IllegalStateException;
 
-    // private static final ByteStream EMPTY_STREAM = new ArrayByteStream(N.EMPTY_BYTE_ARRAY, true, null);
+    // Internal traversal must not mark a private cycle as retained. Preserve acquisition
+    // hooks on custom streams and leave any previously exposed cursor marked.
+    final ByteIteratorEx iteratorForPipeline() {
+        if (getClass() == IteratorByteStream.class || this instanceof ParallelIteratorByteStream) {
+            assertNotClosed();
+            return ((IteratorByteStream) this).elements;
+        }
+        return iteratorEx();
+    }
 
     /**
-     * Returns an empty ByteStream with no elements.
-     * This is a static factory method that creates a stream with zero elements.
+     * Returns an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteStream empty = ByteStream.empty();
      * long count = empty.count();   // 0
      *
-     * // Useful as a default return value
-     * public ByteStream getBytes() {
-     *     return hasBytes() ? ByteStream.of(bytes) : ByteStream.empty();
-     * }
+     * // An absent payload contributes no bytes.
+     * byte[] payload = null;
+     * ByteStream bytes = payload == null ? ByteStream.empty() : ByteStream.of(payload);
+     * bytes.toArray();   // []
      * }</pre>
      *
-     * @return a new, empty ByteStream (each call returns a fresh instance)
+     * @return an empty stream
      * @see #ofNullable(Byte)
      */
     public static ByteStream empty() {
@@ -2267,24 +2094,21 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Returns a ByteStream that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed.
+     * Returns a sequential stream that calls {@code supplier} only when traversal needs input.
+     * A {@code null} result is treated as an empty stream.
      *
-     * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
-     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
-     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toArray()}), the
-     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
-     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
-     * elements, whether or not it had been traversed. A {@code null} result is treated as an empty stream.
+     * <p>The supplier runs at most once. The stream remembers the supplied stream or
+     * the failure, so retrying a failed initialization rethrows the same exception.
+     * Stages already attached to a parallel input keep their execution mode.</p>
      *
-     * <p>The returned stream is sequential, also when the supplied stream is parallel: the stages already attached to
-     * the supplied stream keep running in parallel, but operations added to the returned stream run sequentially unless
-     * {@code parallel()} is called on it.
+     * <p>Closing the returned stream closes the supplied stream if one was obtained.
+     * Closing alone never invokes the supplier. An iterator obtained before closure
+     * then reports no more elements.</p>
      *
-     * <p><b>Implementation Note:</b> a supplier that returns the deferred stream itself fails with {@code IllegalStateException}
-     * instead of {@code StackOverflowError}; a stream derived from the deferred stream (for example {@code self.map(f)}) is
-     * not detected (see {@link Stream#defer(Supplier)}).
+     * <p>Recursive initialization and cycles of deferred or fallback streams throw
+     * {@link IllegalStateException} during traversal. Do not return a pipeline derived
+     * from the deferred stream itself. Ordinary mapping stages allow cycle detection,
+     * but other adapters can hide a cycle.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2292,17 +2116,19 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream stream = ByteStream.defer(() -> ByteStream.of((byte)1, (byte)2, (byte)3));
      * stream.toArray();   // [1, 2, 3]
      *
-     * // Defer an expensive computation
+     * AtomicInteger loads = new AtomicInteger();
      * ByteStream deferred = ByteStream.defer(() -> {
-     *     byte[] data = loadBytesFromNetwork(); // invokes an expensive call
-     *     return ByteStream.of(data);
+     *     loads.incrementAndGet();
+     *     return ByteStream.of((byte) 1, (byte) 2);
      * });
-     * // loadBytesFromNetwork() is not called until deferred is consumed (closing it unused does not call it)
+     * // Closing an unused stream leaves the supplier untouched.
+     * deferred.close();
+     * loads.get();   // returns 0
      * }</pre>
      *
-     * @param supplier the supplier that provides the ByteStream
-     * @return a new ByteStream supplied by the given supplier
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @param supplier the supplier of the input stream
+     * @return a sequential stream that obtains its input on demand
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}
      * @see Stream#defer(Supplier)
      */
     public static ByteStream defer(final Supplier<? extends ByteStream> supplier) throws IllegalArgumentException {
@@ -2324,10 +2150,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
         // close() went on delivering the elements of the closed supplied stream (or, first asked after the close, failed
         // with IllegalStateException); it now reports no further elements. Run-once: a derived stage reaches the handler
         // both through its inherited handlers and through the deferred stream's own close().
-        final ByteStream result = ByteStream.of(iter).onClose(newCloseHandler((Runnable) () -> {
-            iter.stop();
-            deferred.closeSupplied();
-        }));
+        final ByteStream result = ByteStream.of(iter).onClose(deferred.closeHandler(iter));
 
         deferred.setDeferredStream(result);
 
@@ -2335,9 +2158,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Returns a ByteStream containing a single element if the provided element is {@code non-null},
-     * otherwise returns an empty ByteStream.
-     * This is a static factory method that handles potential {@code null} values gracefully.
+     * Returns a stream containing the unboxed value of {@code e}, or an empty stream if {@code e} is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2348,12 +2169,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.ofNullable(nullValue).count();   // 0
      *
      * // Useful for optional values
-     * Byte maybeByte = getOptionalByte();
+     * Byte maybeByte = Map.of("a", (byte) 1).get("b");
      * ByteStream stream = ByteStream.ofNullable(maybeByte);
      * }</pre>
      *
-     * @param e the element, possibly null
-     * @return a ByteStream containing the element if {@code non-null}, otherwise an empty stream
+     * @param e the element to include, or {@code null} for an empty stream
+     * @return a stream containing zero or one element
      * @see #empty()
      * @see #of(byte...)
      */
@@ -2362,24 +2183,24 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Returns a ByteStream whose elements are the specified values.
+     * Returns a stream over the array in index order.
+     * A {@code null} or empty array produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteStream.of((byte)1, (byte)2, (byte)3).toArray();   // [1, 2, 3]
      * }</pre>
      *
-     * @param a the elements of the new stream; may be {@code null}. The array is not copied, so it must not be modified
-     *        while the stream is in use
-     * @return a new ByteStream consisting of the specified elements, or an empty stream if {@code a} is {@code null} or empty
+     * @param a the source array, which may be {@code null}
+     * @return a stream of the values in the array
      */
     public static ByteStream of(final byte... a) {
         return N.isEmpty(a) ? empty() : new ArrayByteStream(a);
     }
 
     /**
-     * Returns a ByteStream whose elements are the specified values from the array
-     * between fromIndex (inclusive) and toIndex (exclusive).
+     * Returns a stream over the specified array range, from {@code fromIndex} (inclusive)
+     * to {@code toIndex} (exclusive). A {@code null} array has length zero.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2387,20 +2208,20 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.of(arr, 1, 4).toArray();   // [2, 3, 4]
      * }</pre>
      *
-     * @param a the array containing the elements (not copied, so it must not be modified while the stream is in use);
-     *        a {@code null} array is treated as empty, so only the range {@code [0, 0)} is valid
-     * @param fromIndex the starting index, inclusive
-     * @param toIndex the ending index, exclusive
-     * @return a ByteStream containing the specified range of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex} is negative, {@code toIndex} is greater than
-     *         the array length, or {@code fromIndex} is greater than {@code toIndex}
+     * @param a the source array, which may be {@code null}
+     * @param fromIndex the inclusive start index
+     * @param toIndex the exclusive end index
+     * @return a stream of the values in the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the array length, or {@code fromIndex > toIndex}
      */
     public static ByteStream of(final byte[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : new ArrayByteStream(a, fromIndex, toIndex);
     }
 
     /**
-     * Returns a ByteStream whose elements are the unboxed values from the specified Byte array.
+     * Returns a stream over the array in index order.
+     * A {@code null} or empty array produces an empty stream.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2408,16 +2229,17 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.of(bytes).toArray();   // [1, 2, 3]
      * }</pre>
      *
-     * @param a the array of Byte objects ({@code null} elements are unboxed to {@code (byte) 0})
-     * @return a new ByteStream containing the unboxed values from the array, or an empty stream if the array is {@code null} or empty
+     * @param a the source array, which may be {@code null}
+     * @return a stream of the unboxed values in the array
      */
     public static ByteStream of(final Byte[] a) {
         return N.isEmpty(a) ? empty() : Stream.of(a).mapToByte(FB.unbox());
     }
 
     /**
-     * Returns a ByteStream whose elements are the unboxed values from the specified Byte array
-     * between fromIndex (inclusive) and toIndex (exclusive).
+     * Returns a stream over the specified array range, from {@code fromIndex} (inclusive)
+     * to {@code toIndex} (exclusive). A {@code null} array has length zero.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2425,20 +2247,20 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.of(bytes, 1, 3).toArray();   // [2, 3]
      * }</pre>
      *
-     * @param a the array of Byte objects ({@code null} elements are unboxed to {@code (byte) 0}); a {@code null} array is
-     *        treated as empty, so only the range {@code [0, 0)} is valid
-     * @param fromIndex the starting index, inclusive
-     * @param toIndex the ending index, exclusive
-     * @return a new ByteStream containing the unboxed values from the specified array range
-     * @throws IndexOutOfBoundsException if {@code fromIndex} is negative, {@code toIndex} is greater than
-     *         the array length, or {@code fromIndex} is greater than {@code toIndex}
+     * @param a the source array, which may be {@code null}
+     * @param fromIndex the inclusive start index
+     * @param toIndex the exclusive end index
+     * @return a stream of the unboxed values in the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the array length, or {@code fromIndex > toIndex}
      */
     public static ByteStream of(final Byte[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : Stream.of(a, fromIndex, toIndex).mapToByte(FB.unbox());
     }
 
     /**
-     * Returns a ByteStream whose elements are the unboxed values from the specified collection.
+     * Returns a stream over the collection in iteration order.
+     * A {@code null} or empty collection produces an empty stream.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2446,16 +2268,30 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.of(list).toArray();   // [1, 2, 3]
      * }</pre>
      *
-     * @param c the collection of Byte objects ({@code null} elements are unboxed to {@code (byte) 0})
-     * @return a new ByteStream containing the unboxed values from the collection, or an empty stream if the collection is {@code null} or empty
+     * @param c the source collection, which may be {@code null}
+     * @return a stream of the unboxed values in the collection
      */
     public static ByteStream of(final Collection<? extends Byte> c) {
-        return N.isEmpty(c) ? empty() : Stream.of(c).mapToByte(FB.unbox());
+        if (N.isEmpty(c)) {
+            return empty();
+        }
+
+        final List<?> copies = InternalUtil.copiesList(c);
+        if (copies != null) {
+            final Object value = copies.getFirst();
+            if (value == null || value instanceof Byte) {
+                return repeat(value == null ? (byte) 0 : (Byte) value, copies.size());
+            }
+        }
+
+        return Stream.of(ObjIteratorEx.ofCollectionIterator(c)).mapToByte(FB.unbox());
     }
 
     /**
-     * Returns a ByteStream whose elements are provided by the specified {@link ByteIterator}.
-     * Returns an empty stream if {@code iterator} is {@code null}.
+     * Returns a stream over the remaining elements of {@code iterator}.
+     * A {@code null} iterator produces an empty stream. Traversal advances the supplied
+     * iterator, so do not use it independently while the stream is open. A short-circuiting
+     * operation may leave elements unread. Closing the stream does not drain the iterator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2463,18 +2299,16 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.of(iter).toArray();   // [1, 2, 3]
      * }</pre>
      *
-     * @param iterator the iterator providing the elements (may be {@code null})
-     * @return a new ByteStream backed by {@code iterator}, or an empty stream if {@code iterator} is {@code null}
+     * @param iterator the source iterator, which may be {@code null}
+     * @return a stream over the remaining elements
      */
     public static ByteStream of(final ByteIterator iterator) {
         return iterator == null ? empty() : new IteratorByteStream(iterator);
     }
 
     /**
-     * Returns a ByteStream whose elements are the bytes from the specified {@link ByteBuffer}
-     * between its current {@link ByteBuffer#position() position} (inclusive) and
-     * {@link ByteBuffer#limit() limit} (exclusive). Returns an empty stream if {@code buf}
-     * is {@code null}.
+     * Returns a stream over the remaining values of {@code buf}, from its current
+     * position (inclusive) to its limit (exclusive). A {@code null} buffer produces an empty stream.
      *
      * <p>The window {@code [position, limit)} is fixed when this method is called. The elements are read from the
      * buffer when the stream is traversed (directly from its backing array when {@link ByteBuffer#hasArray()} is
@@ -2482,7 +2316,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * method is called), so the stream is a live view of that window: a write to the buffer is seen by elements not
      * yet read. This method never changes the buffer's position or limit, and changing them afterwards (for example
      * with {@code limit(n)}, {@code flip()} or {@code clear()}) does not affect the stream, so the buffer remains
-     * usable right away.
+     * usable right away. For a buffer without an accessible backing array, exhaustion or stream closure
+     * releases the stream's reference to the duplicate.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2491,9 +2326,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * // Stream of bytes [1, 2, 3]
      * }</pre>
      *
-     * @param buf the ByteBuffer containing the elements (may be {@code null})
-     * @return a new ByteStream over bytes in {@code buf} from {@code position} (inclusive)
-     *         to {@code limit} (exclusive), or an empty stream if {@code buf} is {@code null}
+     * @param buf the source buffer, which may be {@code null}
+     * @return a stream over the remaining values in the buffer
      */
     public static ByteStream of(final ByteBuffer buf) {
         if (buf == null) {
@@ -2516,46 +2350,24 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
         // Read through a duplicate taken now: it shares the content (so the stream stays a live view) but has its own
         // position and limit, so a later limit(n)/flip()/clear() on the caller's buffer cannot shrink the window under
         // the stream - get(int) checks the CURRENT limit and would throw mid-traversal. The array path above is immune.
-        final ByteBuffer view = buf.duplicate();
+        final BufferWindow<ByteBuffer> window = new BufferWindow<>(buf.duplicate());
 
-        // IntStream.range(..).mapToByte(view::get) gave its stream exactly one close handler: the run-once link to its
-        // internal range stream, whose close() releases nothing. Keep that shape (one run-once no-op handler, not
-        // EMPTY_CLOSE_HANDLER, which counts as none) so that iterator()'s close warning and the onClose()/close()
-        // behaviour stay as they were.
-        final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(() -> {
-            // the internal range stream's close(): nothing to release
-        }, null);
-
-        // Local class avoids capturing view/buf in synthetic final fields so the buffer is released on exhaustion.
-        final class BufferIterator extends ByteIteratorEx {
-            private ByteBuffer buffer;
-            private int cursor;
-            private final int toIndex;
-
-            BufferIterator(final ByteBuffer buffer) {
-                this.buffer = buffer;
-                this.cursor = buffer.position();
-                this.toIndex = buffer.limit();
-            }
-
+        return new IteratorByteStream(new ByteIteratorEx() {
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return window.view() != null;
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                final byte result = window.current().get(window.position());
+                window.consumed();
+                return result;
+            }
 
-                final byte ret = buffer.get(cursor++);
-
-                if (cursor == toIndex) {
-                    buffer = null;
-                }
-
-                return ret;
+            @Override
+            long remainingForCount() {
+                return window.remaining();
             }
 
             @Override
@@ -2565,35 +2377,24 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || cursor >= toIndex) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-
-                if (cursor == toIndex) {
-                    buffer = null;
-                }
+                window.advance(n);
             }
 
             @Override
             public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                buffer = null;
-                return ret;
+                return window.count();
             }
 
             @Override
             public byte[] toArray() {
-                if (cursor >= toIndex) {
-                    return N.EMPTY_BYTE_ARRAY; // what the inherited toList().trimToSize().internalArray() returned
+                final ByteBuffer current = window.view();
+                if (current == null) {
+                    return N.EMPTY_BYTE_ARRAY;
                 }
 
-                final byte[] result = new byte[toIndex - cursor];
-                buffer.get(cursor, result);
-                cursor = toIndex;
-                buffer = null;
+                final byte[] result = new byte[current.limit() - window.position()];
+                current.get(window.position(), result);
+                window.run();
                 return result;
             }
 
@@ -2601,9 +2402,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             public ByteList toList() {
                 return ByteList.of(toArray());
             }
-        }
 
-        return new IteratorByteStream(new BufferIterator(view), closeHandlers);
+            @Override
+            public void closeResource() {
+                window.run();
+            }
+        }, mergeCloseHandlers(window, null));
     }
 
     /**
@@ -2648,7 +2452,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * byte[] bytes = stream.toArray();   // [1, 2, 3]
      * }</pre>
      *
-     * <p>Reading is deferred until the returned stream is consumed. Reads are buffered, so a short-circuiting operation can advance the input beyond the bytes it emits; closing the stream discards unread buffered bytes. Consumption throws {@link UncheckedIOException} if reading from {@code is} fails.
+     * <p>Reading starts on demand. A short-circuiting operation can read ahead of the bytes it returns.
+     * Closing the stream discards unread buffered bytes and detaches the input, even if the caller owns it.
+     * An I/O failure during traversal is reported as an {@link UncheckedIOException}.
      * A {@code read} call that returns {@code 0} (which only a non-conforming or non-blocking {@code InputStream} does) is treated as the
      * end of the input, like {@code -1}.</p>
      *
@@ -2675,13 +2481,15 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * } // closes the input stream automatically
      *
      * // Keep input stream open after ByteStream is closed
-     * InputStream sharedStream = getSharedInputStream();
-     * ByteStream sharedByteStream = ByteStream.of(sharedStream, false);
-     * byte[] sharedBytes = sharedByteStream.toArray();
-     * // sharedStream is still open for other operations
+     * try (InputStream sharedStream = new FileInputStream("data.bin")) {
+     *     byte[] first = ByteStream.of(sharedStream, false).limit(4).toArray();
+     *     // The caller still owns sharedStream.
+     * }
      * }</pre>
      *
-     * <p>Reading is deferred until the returned stream is consumed. Reads are buffered, so a short-circuiting operation can advance the input beyond the bytes it emits; closing the stream discards unread buffered bytes. Consumption throws {@link UncheckedIOException} if reading from {@code is} fails.
+     * <p>Reading starts on demand. A short-circuiting operation can read ahead of the bytes it returns.
+     * Closing the stream discards unread buffered bytes and detaches the input, even if the caller owns it.
+     * An I/O failure during traversal is reported as an {@link UncheckedIOException}.
      * A {@code read} call that returns {@code 0} (which only a non-conforming or non-blocking {@code InputStream} does) is treated as the
      * end of the input, like {@code -1}.</p>
      *
@@ -2697,178 +2505,62 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             return empty();
         }
 
-        final ByteIteratorEx iter = new ByteIteratorEx() {
-            private byte[] buf = null;
-            private boolean isEnd = false;
-            private int count = 0;
-            private int idx = 0;
+        final InputCursor<InputStream, byte[]> input = new InputCursor<>(is, closeInputStreamWhenStreamIsClosed, byte[]::new, InputStream::read);
 
-            /**
-             * @throws UncheckedIOException if reading from the source fails.
-             */
+        return new IteratorByteStream(new ByteIteratorEx() {
             @Override
             public boolean hasNext() throws UncheckedIOException {
-                if (idx >= count && !isEnd) {
-                    if (buf == null) {
-                        buf = new byte[8192];
-                    }
-
-                    try {
-                        count = is.read(buf);
-                        idx = 0;
-                        if (count <= 0) {
-                            isEnd = true;
-                            buf = null;
-                        }
-                    } catch (final IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                }
-
-                return count > idx;
+                return input.nextBlock() != null;
             }
 
-            /**
-             * @throws UncheckedIOException if reading from the source fails.
-             * @throws NoSuchElementException if there are no more elements to read.
-             */
             @Override
             public byte nextByte() throws UncheckedIOException, NoSuchElementException {
-                if (!hasNext()) {
+                final var block = input.nextBlock();
+                if (block == null) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return buf[idx++];
+                return block[input.index++];
             }
 
-            /*
-             * The bulk operations below consume the buffer a chunk at a time instead of element by element. They go
-             * through hasNext(), so they issue exactly the same read(buf) calls, in the same order, as iteration does.
-             */
-
-            /**
-             * @throws UncheckedIOException if reading from the source fails.
-             */
             @Override
             public void advance(final long n) throws UncheckedIOException {
-                long remaining = n;
-
-                while (remaining > 0 && hasNext()) {
-                    final int step = (int) Math.min(remaining, count - idx);
-                    idx += step;
-                    remaining -= step;
-                }
+                input.advance(n, null);
             }
 
-            /**
-             * @throws UncheckedIOException if reading from the source fails.
-             */
+            @Override
+            void advanceResumably(final long n, final long[] left) throws UncheckedIOException {
+                input.advance(n, left);
+            }
+
             @Override
             public long count() throws UncheckedIOException {
-                long result = 0;
-
-                while (hasNext()) {
-                    result += count - idx;
-                    idx = count;
-                }
-
-                return result;
+                return input.count();
             }
 
-            /**
-             * @throws UncheckedIOException if reading from the source fails.
-             */
             @Override
             public byte[] toArray() throws UncheckedIOException {
-                return readRemaining();
+                return input.readRemaining(N.EMPTY_BYTE_ARRAY);
             }
 
-            /**
-             * @throws UncheckedIOException if reading from the source fails.
-             */
             @Override
             public ByteList toList() throws UncheckedIOException {
-                final byte[] rest = readRemaining();
-
+                final byte[] rest = toArray();
                 return rest.length == 0 ? new ByteList() : ByteList.of(rest);
             }
 
-            // deep review 2026-11-30 G44: collects the rest of the input in 8K blocks and copies them once into an exactly
-            // sized array (the first chunk is kept at its exact size, so an input that one read delivers needs nothing
-            // else). The bytes used to be appended to a growing ByteArrayOutputStream, which copied them again at every
-            // growth step and once more to trim the result (8 MB from a ByteArrayInputStream: toArray() allocated 39.5 MB
-            // and took about 3.9 ms, now 16.0 MB and about 3.0 ms; toByteList() 31.5 MB -> 16.0 MB; an input that returns
-            // one byte per read takes the same time as before).
-            private byte[] readRemaining() throws UncheckedIOException {
-                if (!hasNext()) {
-                    return N.EMPTY_BYTE_ARRAY;
-                }
-
-                final byte[] first = N.copyOfRange(buf, idx, count);
-                idx = count;
-
-                if (!hasNext()) {
-                    return first;
-                }
-
-                final List<byte[]> blocks = new ArrayList<>();
-                blocks.add(first);
-                byte[] tail = new byte[8192];
-                int tailLen = 0;
-                long total = first.length;
-
-                do {
-                    final int len = count - idx;
-                    total += len;
-
-                    if (total > Integer.MAX_VALUE - 8) {
-                        throw new OutOfMemoryError("Required array size too large");
-                    }
-
-                    final int room = tail.length - tailLen;
-
-                    // N.copy: a plain loop for a few bytes (an input that dribbles), System.arraycopy otherwise.
-                    if (len <= room) {
-                        N.copy(buf, idx, tail, tailLen, len);
-                        tailLen += len;
-                    } else {
-                        // A chunk is at most as long as a block (both have the read-buffer size): it spans at most two.
-                        N.copy(buf, idx, tail, tailLen, room);
-                        blocks.add(tail);
-                        tail = new byte[8192];
-                        tailLen = len - room;
-                        N.copy(buf, idx + room, tail, 0, tailLen);
-                    }
-
-                    idx = count;
-                } while (hasNext());
-
-                final byte[] result = new byte[(int) total];
-                int pos = 0;
-
-                for (final byte[] block : blocks) {
-                    System.arraycopy(block, 0, result, pos, block.length);
-                    pos += block.length;
-                }
-
-                System.arraycopy(tail, 0, result, pos, tailLen);
-
-                return result;
+            @Override
+            public void closeResource() {
+                input.run();
             }
-        };
-
-        if (closeInputStreamWhenStreamIsClosed) {
-            //noinspection resource
-            return of(iter).onClose(Fn.close(is));
-        } else {
-            return of(iter);
-        }
+        }, mergeCloseHandlers(input, null));
     }
 
     private static final Function<byte[][], ByteStream> flattMapper = ByteStream::flatten;
 
     /**
-     * Returns a ByteStream whose elements are all the elements from the input two-dimensional array, flattened in row-major order.
+     * Returns a stream of the array elements in row order.
+     * A {@code null} array produces an empty stream. Null rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2876,21 +2568,17 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.flatten(array).toArray();   // [1, 2, 3, 4, 5]
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten; may be {@code null} or empty, and {@code null} rows are skipped
-     * @return a new ByteStream containing all elements from the two-dimensional array,
-     *         or an empty stream if the array is {@code null} or empty
+     * @param a the two-dimensional array to flatten
+     * @return a stream of the flattened elements
      */
     public static ByteStream flatten(final byte[][] a) {
-        if (N.isEmpty(a)) {
-            return empty();
-        }
-
         return concat(a);
     }
 
     /**
-     * Returns a ByteStream whose elements are all the elements from the input two-dimensional array, flattened either
-     * in row-major order (vertically = false) or column-major order (vertically = true).
+     * Returns a stream of the array elements in row order or column order.
+     * Skips missing positions in shorter rows.
+     * A {@code null} array produces an empty stream. Null rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2899,233 +2587,81 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.flatten(array, true).toArray();   // [1, 3, 2, 4] (column by column)
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten; may be {@code null} or empty, and {@code null} rows are treated as empty
-     * @param vertically if {@code true}, elements are read column by column; if {@code false}, row by row
-     * @return a new ByteStream containing all elements from the two-dimensional array,
-     *         or an empty stream if the array is {@code null} or empty
+     * <p>Horizontal traversal obtains each row when needed. Vertical traversal fixes the element count
+     * at this call and binds a single row immediately. Keep row lengths stable during vertical traversal.
+     * Shortening a row may cause a {@link java.util.ConcurrentModificationException}.
+     * A direct vertical skip over a rectangular array takes constant time.
+     *
+     * @param a the two-dimensional array to flatten
+     * @param vertically {@code true} to read column by column, {@code false} to read row by row
+     * @return a stream of the flattened elements
      */
     public static ByteStream flatten(final byte[][] a, final boolean vertically) {
-        if (N.isEmpty(a)) {
-            return empty();
-        } else if (!vertically) {
+        if (!vertically) {
             return concat(a);
+        } else if (N.isEmpty(a)) {
+            return empty();
         } else if (a.length == 1) {
-            // The vertical walk below sizes itself from the rows at this call, so a single row is taken here too: a row
-            // replaced before traversal could otherwise disagree with that size (wrong output, or a walk that never ends).
             return of(a[0]);
         }
 
-        long n = 0;
-        int maxLen = 0;
-        int nonEmptyRows = 0;
-
-        for (final byte[] e : a) {
-            final int len = N.len(e);
-
-            if (len > 0) {
-                n += len;
-                nonEmptyRows++;
-
-                if (len > maxLen) {
-                    maxLen = len;
-                }
-            }
-        }
-
-        if (n == 0) {
+        final VerticalCursor<byte[]> cursor = new VerticalCursor<>(a);
+        if (!cursor.hasNext()) {
             return empty();
         }
 
-        // No of(row) shortcut for a single non-empty row (review 2026-11-26): the walks below read the rows when they
-        // are traversed, as in r148, so a row replaced in the outer array before traversal is the one returned.
-
-        final int rows = N.len(a);
-        final long count = n;
-
-        // The walk below checks about rows * maxLen positions, rescanning null or too short rows in every later column.
-        // It is the fastest per element, so it is kept unless most of those positions are empty (jagged input such as
-        // one long row among many short ones), where it would be up to 'rows' times slower than the elements it returns.
-        if (((long) rows * maxLen) >>> 2 > n) {
-            return of(flattenJaggedVertically(a, count, nonEmptyRows));
-        }
-
-        final ByteIterator iter = new ByteIteratorEx() {
-            private int rowNum = 0;
-            private int colNum = 0;
-            private long cnt = 0;
-
+        return of(new ByteIteratorEx() {
             @Override
             public boolean hasNext() {
-                return cnt < count;
+                return cursor.hasNext();
             }
 
             @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (cnt >= count) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+            public byte nextByte() {
+                final byte[] row = cursor.nextRow();
+                return row[cursor.column];
+            }
 
-                cnt++;
+            @Override
+            long remainingForCount() {
+                return cursor.remaining;
+            }
 
-                if (rowNum == rows) {
-                    rowNum = 0;
-                    colNum++;
-                }
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
 
-                while (a[rowNum] == null || colNum >= a[rowNum].length) {
-                    if (rowNum < rows - 1) {
-                        rowNum++;
-                    } else {
-                        rowNum = 0;
-                        colNum++;
-                    }
-                }
-
-                return a[rowNum++][colNum];
+            @Override
+            public void advance(final long n) {
+                cursor.advance(n);
             }
 
             @Override
             public long count() {
-                final long ret = count - cnt;
-                cnt = count;
-                return ret;
+                return cursor.count();
             }
 
-            // The remaining size is known: fill an exactly sized list with the same nextByte() calls instead of growing
-            // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public ByteList toList() {
-                final long remaining = count - cnt;
-
-                if (remaining <= 0) {
+                if (!cursor.hasNext()) {
                     return new ByteList();
                 }
 
-                if (remaining > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                }
-
-                final byte[] result = new byte[(int) remaining];
-
+                final byte[] result = new byte[checkedArraySize(cursor.remaining)];
                 for (int i = 0; i < result.length; i++) {
                     result[i] = nextByte();
                 }
-
+                cursor.count();
                 return ByteList.of(result);
             }
-        };
-
-        return of(iter);
+        });
     }
 
     /**
-     * Column-major iterator over a jagged {@code byte[][]} (rows of different lengths, or {@code null} rows) holding
-     * {@code count > 0} elements in total. It keeps the indices (in row order) of the rows that have an element in the
-     * current column. A row that is too short for one column is too short for every later one, so it is dropped once
-     * instead of being rescanned for every column: O(count + rows) in total instead of O(rows * longest row).
-     */
-    private static ByteIterator flattenJaggedVertically(final byte[][] a, final long count, final int nonEmptyRows) {
-        return new ByteIteratorEx() {
-            private int[] activeRows = null;
-            private int activeCount = 0;
-            private int activeIndex = 0;
-            private int colNum = 0;
-            private long cnt = 0;
-
-            @Override
-            public boolean hasNext() {
-                return cnt < count;
-            }
-
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (cnt >= count) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt++;
-
-                if (activeIndex == activeCount) {
-                    nextColumn();
-                }
-
-                final byte ret = a[activeRows[activeIndex++]][colNum];
-
-                if (cnt == count) {
-                    activeRows = null;
-                }
-
-                return ret;
-            }
-
-            // Moves to the next column (the first one on the first call), keeping only the rows that have an element in it.
-            private void nextColumn() {
-                if (activeRows == null) {
-                    activeRows = new int[nonEmptyRows];
-
-                    for (int rowNum = 0; rowNum < a.length; rowNum++) {
-                        if (a[rowNum] != null && a[rowNum].length > 0) {
-                            if (activeCount == activeRows.length) {
-                                activeRows = Arrays.copyOf(activeRows, Math.max(activeRows.length * 2, 16));
-                            }
-
-                            activeRows[activeCount++] = rowNum;
-                        }
-                    }
-                } else {
-                    colNum++;
-
-                    int kept = 0;
-
-                    for (int i = 0; i < activeCount; i++) {
-                        if (colNum < a[activeRows[i]].length) {
-                            activeRows[kept++] = activeRows[i];
-                        }
-                    }
-
-                    activeCount = kept;
-                }
-
-                activeIndex = 0;
-            }
-
-            @Override
-            public long count() {
-                final long ret = count - cnt;
-                cnt = count;
-                activeRows = null;
-                return ret;
-            }
-
-            // The remaining size is known: fill an exactly sized list with the same nextByte() calls instead of growing
-            // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-            @Override
-            public ByteList toList() {
-                final long remaining = count - cnt;
-
-                if (remaining <= 0) {
-                    return new ByteList();
-                }
-
-                if (remaining > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                }
-
-                final byte[] result = new byte[(int) remaining];
-
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = nextByte();
-                }
-
-                return ByteList.of(result);
-            }
-        };
-    }
-
-    /**
-     * Returns a ByteStream whose elements are all the elements from the input two-dimensional array, flattened either
-     * in row-major order (vertically = false) or column-major order (vertically = true).
-     * If rows have different lengths, the valueForAlignment is used to pad shorter rows.
+     * Returns a stream of the array elements in row order or column order.
+     * Pads shorter rows to the length of the longest row using {@code valueForAlignment}.
+     * A {@code null} array produces an empty stream. A {@code null} row receives only padding.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3134,12 +2670,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.flatten(array, (byte)0, true).toArray();   // [1, 3, 2, 0] (column by column with padding)
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten; may be {@code null} or empty, and a {@code null} row is padded like an empty one
-     * @param valueForAlignment the element to append so each row/column has the same number of elements
-     * @param vertically if {@code true}, elements are read column by column; if {@code false}, row by row
-     * @return a new ByteStream containing all elements from the two-dimensional array with alignment padding
-     *         ({@code rows * longest row length} elements), or an empty stream if the array is {@code null}, empty,
-     *         or holds no elements
+     * <p>The width is fixed at this call. A single row is bound immediately. A direct skip or count
+     * after construction takes constant time in either traversal order.
+     *
+     * @param a the two-dimensional array to flatten
+     * @param valueForAlignment the value to use for missing positions in shorter rows
+     * @param vertically {@code true} to read column by column, {@code false} to read row by row
+     * @return a stream of the flattened elements
      */
     public static ByteStream flatten(final byte[][] a, final byte valueForAlignment, final boolean vertically) {
         if (N.isEmpty(a)) {
@@ -3149,228 +2686,66 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             return of(a[0]);
         }
 
-        long n = 0;
-        int maxLen = 0;
-
-        for (final byte[] e : a) {
-            n += N.len(e);
-            maxLen = N.max(maxLen, N.len(e));
-        }
-
-        if (n == 0) {
+        final PaddedCursor<byte[]> cursor = new PaddedCursor<>(a, vertically);
+        if (!cursor.hasNext()) {
             return empty();
         }
 
-        final int rows = N.len(a);
-        final int cols = maxLen;
-        final long count = (long) rows * cols;
-        ByteIterator iter = null;
+        return of(new ByteIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return cursor.hasNext();
+            }
 
-        if (vertically) {
-            iter = new ByteIteratorEx() {
-                private int rowNum = 0;
-                private int colNum = 0;
-                private long cnt = 0;
+            @Override
+            public byte nextByte() {
+                final byte[] row = cursor.nextRow();
+                return cursor.column < N.len(row) ? row[cursor.column] : valueForAlignment;
+            }
 
-                @Override
-                public boolean hasNext() {
-                    return cnt < count;
+            @Override
+            long remainingForCount() {
+                return cursor.remaining;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                cursor.advance(n);
+            }
+
+            @Override
+            public long count() {
+                return cursor.count();
+            }
+
+            @Override
+            public ByteList toList() {
+                if (!cursor.hasNext()) {
+                    return new ByteList();
                 }
 
-                @Override
-                public byte nextByte() throws NoSuchElementException {
-                    if (cnt >= count) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    cnt++;
-
-                    if (rowNum == rows) {
-                        rowNum = 0;
-                        colNum++;
-                    }
-
-                    if (a[rowNum] == null || colNum >= a[rowNum].length) {
-                        rowNum++;
-                        return valueForAlignment;
-                    } else {
-                        return a[rowNum++][colNum];
-                    }
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0 || cnt >= count) {
-                        return;
-                    }
-
-                    if (n >= count - cnt) {
-                        cnt = count;
-                    } else {
-                        cnt += n;
-                        colNum = (int) (cnt / rows);
-                        rowNum = (int) (cnt % rows);
-                    }
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    return ret;
-                }
-
-                // The remaining size is known: fill an exactly sized list with the same nextByte() calls instead of
-                // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-                @Override
-                public ByteList toList() {
-                    final long remaining = count - cnt;
-
-                    if (remaining <= 0) {
-                        return new ByteList();
-                    }
-
-                    if (remaining > Integer.MAX_VALUE - 8) {
-                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                    }
-
-                    final byte[] result = new byte[(int) remaining];
-
+                final byte[] result = new byte[checkedArraySize(cursor.remaining)];
+                if (!vertically) {
+                    cursor.copyRows(result, valueForAlignment == 0 ? null : (from, to) -> Arrays.fill(result, from, to, valueForAlignment));
+                } else {
                     for (int i = 0; i < result.length; i++) {
                         result[i] = nextByte();
                     }
-
-                    return ByteList.of(result);
                 }
-            };
-
-        } else {
-            iter = new ByteIteratorEx() {
-                private int rowNum = 0;
-                private int colNum = 0;
-                private long cnt = 0;
-
-                @Override
-                public boolean hasNext() {
-                    return cnt < count;
-                }
-
-                @Override
-                public byte nextByte() throws NoSuchElementException {
-                    if (cnt >= count) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    cnt++;
-
-                    if (colNum >= cols) {
-                        colNum = 0;
-                        rowNum++;
-                    }
-
-                    if (a[rowNum] == null || colNum >= a[rowNum].length) {
-                        colNum++;
-                        return valueForAlignment;
-                    } else {
-                        return a[rowNum][colNum++];
-                    }
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0 || cnt >= count) {
-                        return;
-                    }
-
-                    if (n >= count - cnt) {
-                        cnt = count;
-                    } else {
-                        cnt += n;
-                        rowNum = (int) (cnt / cols);
-                        colNum = (int) (cnt % cols);
-                    }
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    return ret;
-                }
-
-                // The remaining size is known: fill row-by-row with System.arraycopy and Arrays.fill instead of
-                // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-                @Override
-                public ByteList toList() {
-                    final long remaining = count - cnt;
-
-                    if (remaining <= 0) {
-                        return new ByteList();
-                    }
-
-                    if (remaining > Integer.MAX_VALUE - 8) {
-                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                    }
-
-                    final byte[] result = new byte[(int) remaining];
-                    final boolean fillPadding = valueForAlignment != 0;
-
-                    if (colNum >= cols) {
-                        colNum = 0;
-                        rowNum++;
-                    }
-
-                    int pos = 0;
-                    int r = rowNum;
-                    int startCol = colNum;
-
-                    while (r < rows) {
-                        final byte[] row = a[r++];
-                        final int rowLen = N.len(row);
-                        final int copyLen = rowLen > startCol ? Math.min(rowLen, cols) - startCol : 0;
-
-                        if (copyLen > 0) {
-                            System.arraycopy(row, startCol, result, pos, copyLen);
-                            pos += copyLen;
-                        }
-
-                        final int padLen = cols - startCol - copyLen;
-
-                        if (padLen > 0) {
-                            if (fillPadding) {
-                                Arrays.fill(result, pos, pos + padLen, valueForAlignment);
-                            }
-
-                            pos += padLen;
-                        }
-
-                        startCol = 0;
-                    }
-
-                    cnt = count;
-                    rowNum = rows;
-                    colNum = 0;
-
-                    return ByteList.of(result);
-                }
-            };
-        }
-
-        return of(iter);
+                cursor.count();
+                return ByteList.of(result);
+            }
+        });
     }
 
     /**
-     * Returns a ByteStream whose elements are all the elements from the input three-dimensional array, flattened in row-major order.
+     * Returns a stream of the elements of the three-dimensional array in nested index order.
+     * A {@code null} array produces an empty stream. Null subarrays at any level are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3378,114 +2753,39 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.flatten(array).toArray();   // [1, 2, 3, 4, 5]
      * }</pre>
      *
-     * @param a the three-dimensional array to flatten; may be {@code null} or empty, and {@code null} sub-arrays
-     *        (at either level) are skipped
-     * @return a new ByteStream containing all elements from the three-dimensional array,
-     *         or an empty stream if the array is {@code null} or empty
+     * @param a the three-dimensional array to flatten
+     * @return a stream of the flattened elements
      */
     public static ByteStream flatten(final byte[][][] a) {
         return N.isEmpty(a) ? empty() : Stream.of(a).flatMapToByte(flattMapper);
     }
 
     /**
-     * Returns a ByteStream whose elements are the values from startInclusive (inclusive)
-     * to endExclusive (exclusive) by an incremental step of 1.
-     *
-     * <p>An empty stream is returned if startInclusive is greater than or equal to endExclusive.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code 1}.
+     * The stream stops before {@code endExclusive}.
+     * The stream is empty if {@code startInclusive >= endExclusive}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteStream.range((byte)1, (byte)5).toArray();   // [1, 2, 3, 4]
      * }</pre>
      *
-     * <p>The returned stream is known to be sorted, so {@code sorted()} returns it as is and {@code distinct()},
-     * {@code min()}, {@code max()} and {@code kthLargest(k)} use their streaming sorted paths (as for
-     * {@link IntStream#range(int, int)}).
+     * <p>This range is already sorted. Direct calls to {@link #sum()}, {@link #average()},
+     * {@link #summaryStatistics()} and {@link #kthLargest(int)} take constant time.
      *
-     * @param startInclusive the (inclusive) initial value
-     * @param endExclusive the exclusive upper bound
-     * @return a new ByteStream consisting of values from startInclusive (inclusive) to endExclusive (exclusive)
+     * @param startInclusive the first value of a nonempty range
+     * @param endExclusive the exclusive end of the range
+     * @return a stream of values in the specified range
      */
     public static ByteStream range(final byte startInclusive, final byte endExclusive) {
-        if (startInclusive >= endExclusive) {
-            return empty();
-        }
-
-        // Flagged sorted (strictly ascending, distinct), like IntStream.range: sorted()/distinct()/min()/max()/kthLargest()
-        // take their sorted fast paths.
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private byte next = startInclusive;
-            private int cnt = endExclusive - startInclusive;
-
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
-            }
-
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt--;
-                return next++;
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cnt = n >= cnt ? 0 : cnt - (int) n;
-                next += (byte) n;
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
-                cnt = 0;
-                return ret;
-            }
-
-            @Override
-            public byte[] toArray() {
-                final byte[] result = new byte[cnt];
-
-                for (int i = 0; i < cnt; i++) {
-                    result[i] = next++;
-                }
-
-                cnt = 0;
-
-                return result;
-            }
-
-            // toByteList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder keeps the inherited path (cnt is at most 256 here, so there is no size-limit case).
-            @Override
-            public ByteList toList() {
-                if (cnt <= 0) {
-                    return super.toList();
-                }
-
-                return ByteList.of(toArray());
-            }
-        }, true, null);
+        return range(startInclusive, endExclusive, (byte) 1);
     }
 
     /**
-     * Returns a ByteStream whose elements are the values from startInclusive (inclusive)
-     * to endExclusive (exclusive) by the specified incremental step.
-     *
-     * <p>An empty stream is returned if startInclusive is equal to endExclusive or if the range
-     * and step have opposing signs.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code by}.
+     * The stream stops before {@code endExclusive}.
+     * A step pointing away from the end produces an empty stream.
+     * Equal bounds produce an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3493,200 +2793,55 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.range((byte)10, (byte)0, (byte)-2).toArray();  // [10, 8, 6, 4, 2]
      * }</pre>
      *
-     * <p>An ascending range ({@code by > 0}) is known to be sorted, so {@code sorted()} returns it as is;
-     * see {@link #range(byte, byte)}.
+     * <p>An ascending range is already sorted. Direct calls to {@link #sum()}, {@link #average()},
+     * {@link #summaryStatistics()} and {@link #kthLargest(int)} take constant time in either direction.
      *
-     * @param startInclusive the (inclusive) initial value
-     * @param endExclusive the exclusive end value (an upper bound for a positive {@code by}, a lower bound for a negative one)
-     * @param by the incremental step; must not be zero; can be negative for descending sequences
-     * @return a new ByteStream consisting of values from startInclusive (inclusive) to endExclusive (exclusive) by the specified step
-     * @throws IllegalArgumentException if {@code by} is zero.
+     * @param startInclusive the first value of a nonempty range
+     * @param endExclusive the exclusive end of the range
+     * @param by the nonzero step between successive values, positive for ascending ranges and negative for descending ranges
+     * @return a stream of values in the specified range
+     * @throws IllegalArgumentException if {@code by} is zero
      */
     public static ByteStream range(final byte startInclusive, final byte endExclusive, final byte by) throws IllegalArgumentException {
         if (by == 0) {
             throw new IllegalArgumentException("'by' cannot be zero");
         }
 
-        if (endExclusive == startInclusive || endExclusive > startInclusive != by > 0) {
+        if (endExclusive == startInclusive || (endExclusive > startInclusive) != (by > 0)) {
             return empty();
         }
 
-        // An ascending range (by > 0) is flagged sorted so the sorted fast paths apply; a descending one is not.
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private byte next = startInclusive;
-            private int cnt = (endExclusive - startInclusive) / by + ((endExclusive - startInclusive) % by == 0 ? 0 : 1);
-
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
-            }
-
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt--;
-                final byte result = next;
-                next += by;
-                return result;
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n >= cnt) {
-                    cnt = 0;
-                    return;
-                }
-
-                cnt -= (int) n;
-                next += (byte) (n * by);
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
-                cnt = 0;
-                return ret;
-            }
-
-            @Override
-            public byte[] toArray() {
-                final byte[] result = new byte[cnt];
-
-                for (int i = 0; i < cnt; i++, next += by) {
-                    result[i] = next;
-                }
-
-                cnt = 0;
-
-                return result;
-            }
-
-            // toByteList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder keeps the inherited path (cnt is at most 256 here, so there is no size-limit case).
-            @Override
-            public ByteList toList() {
-                if (cnt <= 0) {
-                    return super.toList();
-                }
-
-                return ByteList.of(toArray());
-            }
-        }, by > 0, null);
+        final int span = endExclusive - startInclusive;
+        final int count = span / by + (span % by == 0 ? 0 : 1);
+        return new IteratorByteStream(new RangeIterator(startInclusive, by, count), by > 0, null);
     }
 
     /**
-     * Returns a ByteStream whose elements are the values from startInclusive (inclusive)
-     * to endInclusive (inclusive) by an incremental step of 1.
-     *
-     * <p>An empty stream is returned if startInclusive is greater than endInclusive.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code 1}.
+     * The stream includes {@code endInclusive} if a step lands on it.
+     * The stream is empty if {@code startInclusive > endInclusive}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteStream.rangeClosed((byte)1, (byte)5).toArray();   // [1, 2, 3, 4, 5]
      * }</pre>
      *
-     * <p>The returned stream is known to be sorted, so {@code sorted()} returns it as is and {@code distinct()},
-     * {@code min()}, {@code max()} and {@code kthLargest(k)} use their streaming sorted paths (as for
-     * {@link IntStream#range(int, int)}).
+     * <p>This range is already sorted. Direct calls to {@link #sum()}, {@link #average()},
+     * {@link #summaryStatistics()} and {@link #kthLargest(int)} take constant time.
      *
-     * @param startInclusive the (inclusive) initial value
-     * @param endInclusive the inclusive upper bound
-     * @return a new ByteStream consisting of values from startInclusive (inclusive) to endInclusive (inclusive)
+     * @param startInclusive the first value of a nonempty range
+     * @param endInclusive the inclusive end of the range
+     * @return a stream of values in the specified range
      */
     public static ByteStream rangeClosed(final byte startInclusive, final byte endInclusive) {
-        if (startInclusive > endInclusive) {
-            return empty();
-        } else if (startInclusive == endInclusive) {
-            return new ArrayByteStream(new byte[] { startInclusive }, true, null); // one element: trivially sorted
-        }
-
-        // Flagged sorted (strictly ascending, distinct), like IntStream.range: sorted()/distinct()/min()/max()/kthLargest()
-        // take their sorted fast paths.
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private byte next = startInclusive;
-            private int cnt = endInclusive - startInclusive + 1;
-
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
-            }
-
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt--;
-                return next++;
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cnt = n >= cnt ? 0 : cnt - (int) n;
-                next += (byte) n;
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
-                cnt = 0;
-                return ret;
-            }
-
-            @Override
-            public byte[] toArray() {
-                final byte[] result = new byte[cnt];
-
-                for (int i = 0; i < cnt; i++) {
-                    result[i] = next++;
-                }
-
-                cnt = 0;
-
-                return result;
-            }
-
-            // toByteList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder keeps the inherited path (cnt is at most 256 here, so there is no size-limit case).
-            @Override
-            public ByteList toList() {
-                if (cnt <= 0) {
-                    return super.toList();
-                }
-
-                return ByteList.of(toArray());
-            }
-        }, true, null);
+        return rangeClosed(startInclusive, endInclusive, (byte) 1);
     }
 
     /**
-     * Returns a ByteStream whose elements are the values from startInclusive (inclusive)
-     * to endInclusive (inclusive) by the specified incremental step.
-     *
-     * <p>An empty stream is returned if the range and step have opposing signs. If {@code startInclusive} equals
-     * {@code endInclusive}, the stream holds that single value, whatever the sign of {@code by}.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code by}.
+     * The stream includes {@code endInclusive} if a step lands on it.
+     * A step pointing away from the end produces an empty stream.
+     * Equal bounds produce one element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3694,14 +2849,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * ByteStream.rangeClosed((byte)10, (byte)0, (byte)-2).toArray();  // [10, 8, 6, 4, 2, 0]
      * }</pre>
      *
-     * <p>An ascending range ({@code by > 0}) is known to be sorted, so {@code sorted()} returns it as is;
-     * see {@link #range(byte, byte)}.
+     * <p>An ascending range is already sorted. Direct calls to {@link #sum()}, {@link #average()},
+     * {@link #summaryStatistics()} and {@link #kthLargest(int)} take constant time in either direction.
      *
-     * @param startInclusive the (inclusive) initial value
-     * @param endInclusive the inclusive end value (an upper bound for a positive {@code by}, a lower bound for a negative one)
-     * @param by the incremental step; must not be zero; can be negative for descending sequences
-     * @return a new ByteStream consisting of values from startInclusive (inclusive) to endInclusive (inclusive) by the specified step
-     * @throws IllegalArgumentException if {@code by} is zero.
+     * @param startInclusive the first value of a nonempty range
+     * @param endInclusive the inclusive end of the range
+     * @param by the nonzero step between successive values, positive for ascending ranges and negative for descending ranges
+     * @return a stream of values in the specified range
+     * @throws IllegalArgumentException if {@code by} is zero
      */
     public static ByteStream rangeClosed(final byte startInclusive, final byte endInclusive, final byte by) throws IllegalArgumentException {
         if (by == 0) {
@@ -3710,96 +2865,149 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
 
         if (endInclusive == startInclusive) {
             return new ArrayByteStream(new byte[] { startInclusive }, true, null); // one element: trivially sorted
-        } else if (endInclusive > startInclusive != by > 0) {
+        } else if ((endInclusive > startInclusive) != (by > 0)) {
             return empty();
         }
 
-        // An ascending range (by > 0) is flagged sorted so the sorted fast paths apply; a descending one is not.
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private byte next = startInclusive;
-            private int cnt = (endInclusive - startInclusive) / by + 1;
+        final int count = (endInclusive - startInclusive) / by + 1;
+        return new IteratorByteStream(new RangeIterator(startInclusive, by, count), by > 0, null);
+    }
 
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
+    // Only the direct range cursor qualifies. An intermediate operation may need to
+    // invoke a user callback for each value even when the endpoints are known.
+    static final class RangeIterator extends ByteIteratorEx implements PrimitiveSeries<Byte> {
+        private final int by;
+        private int next;
+        private int remaining;
+
+        private RangeIterator(final int start, final int by, final int count) {
+            next = start;
+            this.by = by;
+            remaining = count;
+        }
+
+        @Override
+        public Byte boxedAt(final long index) {
+            return rawAt(index);
+        }
+
+        byte rawAt(final long index) {
+            return (byte) (next + index * by);
+        }
+
+        @Override
+        public boolean descending() {
+            return by < 0;
+        }
+
+        @Override
+        public void retainRank(final int rank, final boolean fromEnd) {
+            if (remaining < rank) {
+                remaining = 0;
+            } else {
+                next += (fromEnd ? remaining - rank : rank - 1) * by;
+                remaining = 1;
+            }
+        }
+
+        @Override
+        public boolean hasNext() {
+            return remaining > 0;
+        }
+
+        @Override
+        public byte nextByte() throws NoSuchElementException {
+            if (remaining == 0) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
             }
 
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+            final byte value = (byte) next;
+            next += by;
+            remaining--;
+            return value;
+        }
 
-                cnt--;
-                final byte result = next;
-                next += by;
-                return result;
+        @Override
+        long remainingForCount() {
+            return remaining;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return true;
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n >= remaining) {
+                remaining = 0;
+            } else if (n > 0) {
+                // Only an in-range offset is multiplied, so the product fits in int.
+                next += (int) n * by;
+                remaining -= (int) n;
+            }
+        }
+
+        @Override
+        public long count() {
+            final int size = remaining;
+            remaining = 0;
+            return size;
+        }
+
+        long drainSum() {
+            // The arithmetic series uses the unread endpoints, even after a partial advance.
+            final long size = count();
+            return size * (2L * next + (size - 1) * by) / 2;
+        }
+
+        ByteSummaryStatistics drainStatistics() {
+            if (remaining == 0) {
+                return new ByteSummaryStatistics();
             }
 
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
+            final int size = remaining;
+            final byte first = (byte) next;
+            final byte last = (byte) (next + (size - 1) * by);
+            return new ByteSummaryStatistics(size, by > 0 ? first : last, by > 0 ? last : first, drainSum());
+        }
+
+        @Override
+        public byte[] toArray() {
+            final byte[] result = new byte[remaining];
+            int value = next;
+            for (int i = 0; i < result.length; i++, value += by) {
+                result[i] = (byte) value;
             }
 
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
+            remaining = 0;
+            return result;
+        }
 
-                if (n >= cnt) {
-                    cnt = 0;
-                    return;
-                }
-
-                cnt -= (int) n;
-                next += (byte) (n * by);
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
-                cnt = 0;
-                return ret;
-            }
-
-            @Override
-            public byte[] toArray() {
-                final byte[] result = new byte[cnt];
-
-                for (int i = 0; i < cnt; i++, next += by) {
-                    result[i] = next;
-                }
-
-                cnt = 0;
-
-                return result;
-            }
-
-            // toByteList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder keeps the inherited path (cnt is at most 256 here, so there is no size-limit case).
-            @Override
-            public ByteList toList() {
-                if (cnt <= 0) {
-                    return super.toList();
-                }
-
-                return ByteList.of(toArray());
-            }
-        }, by > 0, null);
+        @Override
+        public ByteList toList() {
+            return remaining == 0 ? new ByteList() : ByteList.of(toArray());
+        }
     }
 
     /**
-     * Returns a sequential ByteStream where each element is equal to the supplied value, repeated n times.
+     * Returns a stream containing {@code n} copies of {@code element}.
+     * A count of zero produces an empty stream.
+     *
+     * <p>On the returned sequential stream, {@link #sum()} and {@link #average()} take constant time, even for large counts.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteStream.repeat((byte)7, 3).toArray();   // [7, 7, 7]
      * }</pre>
      *
+     * <p>On this source, {@code min()}, {@code max()}, {@code last()}, {@code kthLargest(k)}, {@code distinct()}, {@code toSet()}
+     * and {@code toMultiset()} take constant time and space. If more than {@link Integer#MAX_VALUE} elements
+     * remain, {@code toMultiset()} consumes the first excess element and throws {@link IllegalArgumentException}.</p>
+     *
      * @param element the element to repeat
-     * @param n the number of times to repeat the element
-     * @return a new ByteStream consisting of the element repeated n times
+     * @param n the number of copies, which must be nonnegative
+     * @return a stream containing {@code n} copies of {@code element}
      * @throws IllegalArgumentException if {@code n} is negative.
      */
     public static ByteStream repeat(final byte element, final long n) throws IllegalArgumentException {
@@ -3811,8 +3019,28 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             return new ArrayByteStream(Array.repeat(element, (int) n), true, null);
         }
 
-        return new IteratorByteStream(new ByteIteratorEx() {
+        class RepeatIterator extends ByteIteratorEx implements RepeatedIntegral, RepeatedPrimitive<Byte> {
             private long cnt = n;
+
+            @Override
+            RepeatedPrimitive<Byte> repeatedSource() {
+                return this;
+            }
+
+            @Override
+            public Byte boxedAt(final long index) {
+                return element;
+            }
+
+            @Override
+            public void retainRank(final int rank, final boolean fromEnd) {
+                cnt = cnt >= rank ? 1 : 0;
+            }
+
+            @Override
+            public long repeatedValue() {
+                return element;
+            }
 
             @Override
             public boolean hasNext() {
@@ -3827,6 +3055,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
 
                 cnt--;
                 return element;
+            }
+
+            @Override
+            long remainingForCount() {
+                return cnt;
             }
 
             @Override
@@ -3882,13 +3115,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
 
                 return ByteList.of(toArray());
             }
-        }, true, null);
+        }
+
+        return new IteratorByteStream(new RepeatIterator(), true, null);
     }
 
     /**
-     * Returns an infinite sequential unordered {@code ByteStream} where each element is a randomly
-     * generated {@code byte}. The random values are uniformly distributed over the full signed
-     * byte range: {@code Byte.MIN_VALUE} (-128) to {@code Byte.MAX_VALUE} (127), inclusive.
+     * Returns an infinite stream of uniformly distributed pseudorandom {@code byte} values
+     * over the full range of the type. The source uses {@link java.util.concurrent.ThreadLocalRandom}.
      *
      * <p><b>Source of randomness:</b> each value is drawn from
      * {@link java.util.concurrent.ThreadLocalRandom#current()} of the thread that pulls it, so the stream is fast
@@ -3904,8 +3138,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * long positiveCount = ByteStream.random().limit(1000).filter(b -> b > 0).count();
      * }</pre>
      *
-     * @return an infinite {@code ByteStream} of random {@code byte} values uniformly distributed
-     *         over the range {@code [Byte.MIN_VALUE, Byte.MAX_VALUE]}
+     * @return an infinite stream of pseudorandom {@code byte} values
      * @see #generate(ByteSupplier)
      */
     public static ByteStream random() {
@@ -3915,10 +3148,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Creates a stream that iterates using the given <i>hasNext</i> and <i>next</i> suppliers.
-     * The stream continues producing elements as long as the {@code hasNext} supplier returns {@code true}.
-     * After that supplier first returns {@code false}, the stream remains exhausted and the supplier
-     * is not invoked again.
+     * Returns a stream that calls {@code next} for each element while {@code hasNext} returns {@code true}.
+     * Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a successful {@code hasNext} check is kept until {@code next}
+     * produces a value. A retry after a transient failure invokes only {@code next}. Avoid retrying
+     * a supplier that may already have consumed its input before throwing.
+     *
+     * <p>Recursively consuming the same iterator from either callback throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3929,9 +3166,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *     .toArray();   // [1, 2, 3, 4, 5]
      * }</pre>
      *
-     * @param hasNext a BooleanSupplier that returns {@code true} if the iteration should continue
-     * @param next a ByteSupplier that provides the next byte in the iteration
-     * @return a ByteStream of elements generated by the iteration
+     * @param hasNext a supplier that determines whether to produce another element
+     * @param next the supplier of successive elements
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code next} is {@code null}.
      * @see Stream#iterate(BooleanSupplier, Supplier)
      */
@@ -3939,40 +3176,18 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(next, cs.next);
 
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
-
-            @Override
-            public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    hasNextVal = hasNext.getAsBoolean();
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
-                }
-
-                return hasNextVal;
-            }
-
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNextVal = false;
-                return next.getAsByte();
-            }
-        });
+        return of(ByteIterator.generate(hasNext, next));
     }
 
     /**
-     * Creates a stream that iterates from an initial value, applying a function to generate subsequent values,
-     * and continues as long as the {@code hasNext} supplier returns {@code true}.
-     * After that supplier first returns {@code false}, the stream remains exhausted and the supplier
-     * is not invoked again.
+     * Returns a stream that checks {@code hasNext} before producing each element.
+     * The first element is {@code init}. Each subsequent element is the result of applying
+     * {@code f} to the preceding element. Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a failed call to {@code f} can be retried with the same previous
+     * value. The successful {@code hasNext} check is kept until that step produces a value.
+     *
+     * <p>Recursively consuming the same iterator from either callback throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3982,9 +3197,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * }</pre>
      *
      * @param init the initial value
-     * @param hasNext a BooleanSupplier that returns {@code true} if the iteration should continue
-     * @param f a function to apply to the previous element to generate the next element
-     * @return a ByteStream of elements generated by the iteration
+     * @param hasNext a supplier that determines whether to produce another element
+     * @param f a function that computes the next candidate from the preceding value
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code f} is {@code null}.
      * @see Stream#iterate(Object, BooleanSupplier, UnaryOperator)
      */
@@ -3992,50 +3207,30 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(f, cs.f);
 
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private byte cur = 0;
-            private boolean isFirst = true;
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
+        return of(ByteIterator.generate(hasNext, new ByteSupplier() {
+            private byte value = init;
+            private boolean first = true;
 
             @Override
-            public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    hasNextVal = hasNext.getAsBoolean();
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
-                }
-
-                return hasNextVal;
-            }
-
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNextVal = false;
-
-                if (isFirst) {
-                    isFirst = false;
-                    cur = init;
+            public byte getAsByte() {
+                if (first) {
+                    first = false;
                 } else {
-                    cur = f.applyAsByte(cur);
+                    value = f.applyAsByte(value);
                 }
-
-                return cur;
+                return value;
             }
-        });
+        }));
     }
 
     /**
-     * Creates a stream that iterates from an initial value, applying a function to generate subsequent values,
-     * and continues as long as a predicate is satisfied.
-     * After the predicate first returns {@code false}, the stream remains exhausted: neither the predicate nor
-     * {@code f} is invoked again.
+     * Returns a stream that tests {@code init} and each successive value produced by {@code f}.
+     * The first candidate that fails {@code hasNext} is excluded. Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a retry after a transient predicate failure tests the same
+     * candidate again. If {@code f} throws, a retry applies it to the same previous value.
+     *
+     * <p>A recursive read of the same iterator from the predicate or step function throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4043,9 +3238,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * }</pre>
      *
      * @param init the initial value
-     * @param hasNext determines if the returned stream has next by hasNext.test(init) for the first time and hasNext.test(f.applyAsByte(previous)) for remaining.
-     * @param f a function to apply to the previous element to generate the next element
-     * @return a ByteStream of elements generated by the iteration
+     * @param hasNext a predicate that tests each candidate before it is emitted
+     * @param f a function that computes the next candidate from the preceding value
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code f} is {@code null}.
      * @see Stream#iterate(Object, Predicate, UnaryOperator)
      */
@@ -4053,57 +3248,71 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(f, cs.f);
 
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private byte cur = 0;
-            private boolean isFirst = true;
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
-            private byte pending;
-            private boolean hasPending = false;
+        final class ConditionalIterator extends ByteIteratorEx {
+            private BytePredicate condition;
+            private ByteUnaryOperator step;
+            private byte candidate;
+            private byte state = UNTESTED;
+
+            ConditionalIterator(final byte seed, final BytePredicate condition, final ByteUnaryOperator step) {
+                candidate = seed;
+                this.condition = condition;
+                this.step = step;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    if (isFirst) {
-                        hasNextVal = hasNext.test(init);
-                        if (hasNextVal) {
-                            isFirst = false;
-                            cur = init;
-                        }
-                    } else {
-                        if (!hasPending) {
-                            pending = f.applyAsByte(cur);
-                            hasPending = true;
-                        }
-                        hasNextVal = hasNext.test(pending);
-                        hasPending = false;
-                        if (hasNextVal) {
-                            cur = pending;
-                        }
+                // A failed step needs its predecessor. A failed test needs the untested candidate.
+                if (state == UNBUFFERED) {
+                    state = SELECTING;
+                    try {
+                        candidate = step.applyAsByte(candidate);
+                    } catch (final Throwable failure) {
+                        state = UNBUFFERED;
+                        throw failure;
                     }
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
+                } else if (state == UNTESTED) {
+                    state = SELECTING;
+                } else {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNextVal;
+                try {
+                    if (condition.test(candidate)) {
+                        state = BUFFERED;
+                        return true;
+                    }
+
+                    condition = null;
+                    step = null;
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = UNTESTED;
+                    throw failure;
+                }
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextVal = false;
-                return cur;
+                state = UNBUFFERED;
+                return candidate;
             }
-        });
+        }
+
+        return new IteratorByteStream(new ConditionalIterator(init, hasNext, f));
     }
 
     /**
-     * Creates an infinite stream that iterates from an initial value, applying a function to generate subsequent values.
+     * Returns an infinite stream starting with {@code init}. Each subsequent element is
+     * the result of applying {@code f} to the preceding element.
+     *
+     * <p>Calling this iterator's {@code nextByte()} from {@code f} throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4111,17 +3320,18 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * }</pre>
      *
      * @param init the initial value
-     * @param f a function to apply to the previous element to generate the next element
-     * @return an infinite ByteStream of elements generated by the iteration
-     * @throws IllegalArgumentException if {@code f} is {@code null}.
+     * @param f a function that computes the next candidate from the preceding value
+     * @return an infinite stream of the generated elements
+     * @throws IllegalArgumentException if {@code f} is {@code null}
      * @see Stream#iterate(Object, UnaryOperator)
      */
     public static ByteStream iterate(final byte init, final ByteUnaryOperator f) throws IllegalArgumentException {
         N.checkArgNotNull(f, cs.f);
 
         return new IteratorByteStream(new ByteIteratorEx() {
-            private byte cur = 0;
-            private boolean isFirst = true;
+            private byte cur = init;
+            // The seed is already available. Only later reads need a call to the step function.
+            private byte state = BUFFERED;
 
             @Override
             public boolean hasNext() {
@@ -4130,11 +3340,16 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
 
             @Override
             public byte nextByte() {
-                if (isFirst) {
-                    isFirst = false;
-                    cur = init;
+                if (state == UNBUFFERED) {
+                    state = SELECTING;
+                    try {
+                        cur = f.applyAsByte(cur);
+                    } finally {
+                        state = UNBUFFERED;
+                    }
                 } else {
-                    cur = f.applyAsByte(cur);
+                    checkSelection(state == SELECTING);
+                    state = UNBUFFERED;
                 }
 
                 return cur;
@@ -4143,17 +3358,17 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Generates an infinite ByteStream using the provided ByteSupplier.
-     * The supplier is used to generate each element of the stream.
+     * Returns an infinite stream that obtains each element from {@code s} on demand.
+     * Use {@link #limit(long)} or a short-circuiting operation to bound traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteStream.generate(() -> (byte)42).limit(3).toArray();   // [42, 42, 42]
      * }</pre>
      *
-     * @param s the ByteSupplier that provides the elements of the stream
-     * @return an infinite ByteStream generated by the given supplier
-     * @throws IllegalArgumentException if {@code s} is {@code null}.
+     * @param s the supplier of successive elements
+     * @return an infinite stream of the supplied elements
+     * @throws IllegalArgumentException if {@code s} is {@code null}
      * @see Stream#generate(Supplier)
      */
     public static ByteStream generate(final ByteSupplier s) throws IllegalArgumentException {
@@ -4173,7 +3388,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Concatenates multiple arrays of bytes into a single ByteStream.
+     * Returns a stream that traverses the supplied arrays in order, one at a time.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4195,34 +3410,51 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             return empty();
         }
 
-        return of(new ByteIteratorEx() {
-            private int rowIndex = 0;
-            private byte[] cur = null;
-            private int cursor = 0;
+        // A constructor argument avoids retaining the caller's outer array in a synthetic
+        // field. Once the last row is selected, only that row is needed.
+        final class Rows extends ByteIteratorEx {
+            private byte[][] rows;
+            private byte[] current;
+            private int next;
+            private int cursor;
+            private int length;
+
+            Rows(final byte[][] rows) {
+                this.rows = rows;
+            }
 
             @Override
             public boolean hasNext() {
-                while (cur == null || cursor >= cur.length) {
-                    if (rowIndex >= a.length) {
-                        cur = null;
-                        cursor = 0;
-                        return false;
+                return cursor < length || nextRow();
+            }
+
+            private boolean nextRow() {
+                while (rows != null) {
+                    final byte[] row = rows[next++];
+                    if (next == rows.length) {
+                        rows = null;
                     }
 
-                    cur = a[rowIndex++];
-                    cursor = 0;
+                    if (row != null && row.length > 0) {
+                        current = row;
+                        cursor = 0;
+                        length = row.length;
+                        return true;
+                    }
                 }
 
-                return true;
+                // Release the final row on the first end probe, as in IteratorEx.of(array).
+                current = null;
+                return false;
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                if (cursor >= length && !nextRow()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[cursor++];
+                return current[cursor++];
             }
 
             @Override
@@ -4235,65 +3467,75 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
                 long remaining = n;
 
                 while (remaining > 0 && hasNext()) {
-                    final int step = (int) Math.min(remaining, cur.length - cursor);
-                    cursor += step;
+                    final int step = length - cursor;
+                    if (remaining < step) {
+                        cursor += (int) remaining;
+                        return;
+                    }
+
+                    cursor = length;
                     remaining -= step;
                 }
+
+                if (cursor == length && rows == null) {
+                    current = null;
+                }
+            }
+
+            private long remainingCount() {
+                long size = length - cursor;
+                if (rows != null) {
+                    for (int i = next; i < rows.length; i++) {
+                        size += N.len(rows[i]);
+                    }
+                }
+
+                return size;
+            }
+
+            @Override
+            long remainingForCount() {
+                return remainingCount();
+            }
+
+            private void finish() {
+                rows = null;
+                current = null;
+                cursor = length;
             }
 
             @Override
             public long count() {
-                long result = cur == null ? 0 : cur.length - cursor;
-                cur = null;
-                cursor = 0;
-
-                while (rowIndex < a.length) {
-                    result += N.len(a[rowIndex++]);
-                }
-
+                final long result = remainingCount();
+                finish();
                 return result;
             }
 
             @Override
             public byte[] toArray() {
-                long total = cur == null ? 0 : cur.length - cursor;
-
-                for (int i = rowIndex; i < a.length; i++) {
-                    total += N.len(a[i]);
-                }
-
-                if (total == 0) {
-                    cur = null;
-                    cursor = 0;
-                    rowIndex = a.length;
-                    return N.EMPTY_BYTE_ARRAY;
-                }
-
+                final long total = remainingCount();
                 if (total > Integer.MAX_VALUE - 8) {
                     throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
                 }
 
-                final byte[] result = new byte[(int) total];
-                int pos = 0;
+                final byte[] result = total == 0 ? N.EMPTY_BYTE_ARRAY : new byte[(int) total];
+                int pos = length - cursor;
 
-                if (cur != null && cursor < cur.length) {
-                    final int len = cur.length - cursor;
-                    System.arraycopy(cur, cursor, result, 0, len);
-                    pos = len;
+                if (pos > 0) {
+                    System.arraycopy(current, cursor, result, 0, pos);
                 }
 
-                while (rowIndex < a.length) {
-                    final byte[] row = a[rowIndex++];
-                    final int len = N.len(row);
-
-                    if (len > 0) {
-                        System.arraycopy(row, 0, result, pos, len);
-                        pos += len;
+                if (rows != null) {
+                    for (int i = next; i < rows.length; i++) {
+                        final byte[] row = rows[i];
+                        if (row != null && row.length > 0) {
+                            System.arraycopy(row, 0, result, pos, row.length);
+                            pos += row.length;
+                        }
                     }
                 }
 
-                cur = null;
-                cursor = 0;
+                finish();
                 return result;
             }
 
@@ -4301,11 +3543,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             public ByteList toList() {
                 return ByteList.of(toArray());
             }
-        });
+        }
+
+        return of(new Rows(a));
     }
 
     /**
-     * Concatenates multiple ByteIterators into a single ByteStream.
+     * Returns a stream that traverses the supplied iterators in order, one at a time.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4328,7 +3572,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Concatenates multiple ByteStreams into a single ByteStream.
+     * Returns a stream that traverses the supplied streams in order, one at a time.
      *
      * <p>The resulting stream will automatically close all input streams when it is closed.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
@@ -4362,12 +3606,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Concatenates a list of byte arrays into a single ByteStream.
+     * Returns a stream that traverses the supplied arrays in order, one at a time.
      *
-     * <p>The list is not copied: it is read, while the stream is traversed, through an iterator obtained when this
-     * method is called. It must therefore not be structurally modified between this call and the end of the traversal
-     * (a change in between may fail the traversal with {@code ConcurrentModificationException}, or be seen by it: an
-     * {@code ArrayList} cleared before the traversal gives an empty stream).
+     * <p>For an ordinary list, this method obtains the iterator immediately. Avoid structural changes
+     * until traversal finishes. They may affect the result or cause a {@code ConcurrentModificationException}.
+     * A list created by {@link java.util.Collections#nCopies(int, Object)} can be traversed by indexing the
+     * repeated array directly. Changes to array contents remain visible in either case.
+     *
+     * <p>A list iterator that recursively reads this stream while fetching a row gets an {@code IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4385,117 +3631,96 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             return empty();
         }
 
-        return of(new ByteIteratorEx() {
-            private final Iterator<byte[]> iter = c.iterator();
-            private byte[] cur;
-            private int cursor = 0;
-
-            @Override
-            public boolean hasNext() {
-                while (N.isEmpty(cur) || cursor >= cur.length) {
-                    cur = null;
-                    cursor = 0;
-
-                    if (!iter.hasNext()) {
-                        return false;
-                    }
-
-                    cur = iter.next();
+        final List<?> copies = InternalUtil.copiesList(c);
+        if (copies != null) {
+            final Object row = copies.getFirst();
+            if (row == null) {
+                return empty();
+            }
+            if (row instanceof byte[] values) {
+                if (values.length == 0) {
+                    return empty();
                 }
 
-                return true;
+                return new IteratorByteStream(new ArrayByteStream.ArrayCycleIterator(values, 0, values.length, copies.size()));
+            }
+        }
+
+        final ArrayChunks<byte[]> chunks = new ArrayChunks<>(c, a -> a.length);
+
+        return of(new ByteIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return chunks.hasNext();
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                if (!chunks.hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[cursor++];
+                return chunks.current[chunks.cursor++];
             }
 
-            // Do not override supportsFailureAtomicAdvance(): c.iterator() is caller-supplied and may throw
-            // on a later chunk after earlier chunks have already been consumed.
             @Override
             public void advance(final long n) {
-                long remaining = n;
+                chunks.advance(n, null);
+            }
 
-                while (remaining > 0 && hasNext()) {
-                    final int step = (int) Math.min(remaining, cur.length - cursor);
-                    cursor += step;
-                    remaining -= step;
-                }
+            @Override
+            void advanceResumably(final long n, final long[] left) {
+                chunks.advance(n, left);
             }
 
             @Override
             public long count() {
-                long result = cur == null ? 0 : cur.length - cursor;
-                cur = null;
-                cursor = 0;
-
-                while (iter.hasNext()) {
-                    result += N.len(iter.next());
-                }
-
-                return result;
-            }
-
-            // deep review 2026-11-30 G44: the remaining arrays are taken from the list first, so that the result can be
-            // allocated once at its exact size and every array copied into it once, as concat(byte[]...) does. They used
-            // to be appended to a growing ByteArrayOutputStream, which copied the bytes again at every growth step and
-            // once more to trim the result (4 arrays of 1M bytes: toArray() 1.46 ms and 16.6 MB, now 0.42 ms and 4.0 MB).
-            @Override
-            public byte[] toArray() {
-                if (!hasNext()) {
-                    return N.EMPTY_BYTE_ARRAY;
-                }
-
-                final byte[] first = cur;
-                final int firstFrom = cursor;
-                final List<byte[]> rest = new ArrayList<>();
-                long total = first.length - firstFrom;
-
-                cur = null;
-                cursor = 0;
-
-                while (iter.hasNext()) {
-                    final byte[] next = iter.next();
-
-                    if (N.notEmpty(next)) {
-                        rest.add(next);
-                        total += next.length;
-                    }
-                }
-
-                if (total > Integer.MAX_VALUE - 8) {
-                    throw new OutOfMemoryError("Required array size too large"); // as the growing buffer did
-                }
-
-                final byte[] result = new byte[(int) total];
-                int pos = first.length - firstFrom;
-                System.arraycopy(first, firstFrom, result, 0, pos);
-
-                for (final byte[] next : rest) {
-                    System.arraycopy(next, 0, result, pos, next.length);
-                    pos += next.length;
-                }
-
-                return result;
+                return chunks.count();
             }
 
             @Override
             public ByteList toList() {
-                final byte[] rest = toArray();
+                if (!chunks.hasNext()) {
+                    return new ByteList();
+                }
 
-                return rest.length == 0 ? new ByteList() : ByteList.of(rest);
+                final int size = chunks.stableSize();
+                if (size >= 0) {
+                    final byte[] result = new byte[size];
+                    int offset = chunks.current.length - chunks.cursor;
+                    System.arraycopy(chunks.current, chunks.cursor, result, 0, offset);
+                    chunks.discardRow();
+
+                    for (byte[] next = chunks.nextRow(); next != null; next = chunks.nextRow()) {
+                        if (next.length == 1) {
+                            result[offset++] = next[0];
+                        } else {
+                            System.arraycopy(next, 0, result, offset, next.length);
+                            offset += next.length;
+                        }
+                    }
+
+                    return ByteList.of(result);
+                }
+
+                final ByteList values = ByteList.of(Arrays.copyOfRange(chunks.current, chunks.cursor, chunks.current.length));
+                chunks.discardRow();
+
+                for (byte[] next = chunks.nextRow(); next != null; next = chunks.nextRow()) {
+                    checkedArraySize((long) values.size() + next.length);
+                    values.addAll(next);
+                }
+
+                return values;
             }
         });
     }
 
     /**
-     * Concatenates a collection of ByteStream into a single ByteStream.
+     * Returns a stream that traverses the supplied streams in order, one at a time.
      * The collection's membership and encounter order are snapshotted when this method is called.
+     * The snapshot stores one reference per run for {@link java.util.Collections#nCopies(int, Object) nCopies}
+     * and {@link com.landawn.abacus.util.Multiset Multiset}. A repeated stream still fails when opened after its first close.
      * Closing the returned stream closes every snapshotted input stream.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
@@ -4526,117 +3751,60 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             return empty();
         }
 
-        final List<? extends ByteStream> sources = new ArrayList<>(streams);
+        final ConcatSources<ByteStream> sources = new ConcatSources<>(streams);
+        final class ConcatIterator extends ByteIteratorEx implements Concatenated {
+            private ConcatCursor<ByteStream, ByteIteratorEx> owner;
 
-        // deep review 2026-11-30 G44: a named local class instead of an anonymous one, so that count()/toList() below can
-        // recognize the iterator of a nested concat (a.append(b).append(c) is concat(concat(a, b), c)).
-        final class ConcatIterator extends ByteIteratorEx {
-            private final ListIterator<? extends ByteStream> iterators = sources.listIterator();
-            private ByteStream cur;
-            private ByteIterator iter;
-            private boolean hasNextVal = false;
-            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
-            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
-            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
-            // other closed flags: a close() from another thread is seen on a best-effort basis.
-            private boolean closed = false;
+            ConcatIterator(final ConcatSources<ByteStream> inputs) {
+                owner = new ConcatCursor<>(inputs, ByteStream::iteratorForPipeline);
+            }
+
+            @Override
+            public ConcatCursor<?, ?> cursor() {
+                return owner;
+            }
 
             @Override
             public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                // Cache availability so nested concat/append chains probe each child once (O(d), not O(2^d)).
-                while (!hasNextVal && (iter == null || !iter.hasNext())) {
-                    if (closed) {
-                        return false; // closed by a callback of the input just polled
-                    }
-
-                    if (cur != null) {
-                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
-                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
-                        // finds no further input and returns false.
-
-                        // Clear cur/iter and snapshot slot before close(): a close handler that re-enters this
-                        // iterator may advance iterators onto a later stream, which the loop must re-check.
-                        final int index = iterators.previousIndex();
-                        final ByteStream toClose = cur;
-                        cur = null;
-                        iter = null;
-                        // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
-                        // otherwise it keeps whatever the exhausted input still references, such as the array of a
-                        // sorted() input, reachable until this stream itself is unreachable.
-                        sources.set(index, null);
-                        toClose.close();
-                        continue;
-                    }
-
-                    if (!iterators.hasNext()) {
-                        return false;
-                    }
-
-                    cur = iterators.next();
-                    iter = cur == null ? null : cur.iteratorEx();
-                }
-
-                if (closed) {
-                    return false; // closed by the callback that produced this element
-                }
-
-                hasNextVal = true;
-                return true;
+                final ConcatCursor<ByteStream, ByteIteratorEx> state = owner;
+                return state != null && state.hasNext();
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (closed || (!hasNextVal && !hasNext())) {
+                final ConcatCursor<ByteStream, ByteIteratorEx> state = owner;
+                if (state == null) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
-
-                hasNextVal = false;
-                return iter.nextByte();
-            }
-
-            // deep review 2026-11-30 G44: count() and toList() (which the inherited toArray() uses) take the rest of an
-            // array-backed input in one step - an O(1) count or one array copy - instead of one hasNext()/nextByte() pair
-            // per element (measured with two arrays of 1M bytes: of(a).append(b).toArray() 14 ms -> 1.4 ms, count() 9.7 ms
-            // -> 0.02 ms). Only two kinds of input are taken that way, because for them the result is exactly the
-            // element-wise one: an array-backed stream, whose iterator runs no callback (so nothing can close this stream
-            // in the middle of the step), and a nested concat without further stages, whose own count()/toList() follow
-            // this same rule and which is closed, and so stopped, together with this stream. Every other input is still
-            // read element by element, with the same hasNext()/nextByte() calls as the inherited implementations: an input
-            // whose callback closes this stream stops the concat with that element as the last one reported.
-            private boolean isBulkInput() {
-                return cur instanceof ArrayByteStream || iter instanceof ConcatIterator;
+                return state.nextInput().input.nextByte();
             }
 
             @Override
             public long count() {
+                final ConcatCursor<ByteStream, ByteIteratorEx> state = owner;
                 long result = 0;
-
-                while (hasNext()) {
-                    if (isBulkInput()) {
-                        hasNextVal = false;
-                        result += iter.count();
+                while (state != null && state.hasNext()) {
+                    final ConcatCursor<ByteStream, ByteIteratorEx> leaf = state.nextInput();
+                    // A known size allows bulk counting without omitting any source callbacks.
+                    if (leaf.input.remainingForCount() >= 0) {
+                        result = Math.addExact(result, leaf.input.count());
                     } else {
-                        nextByte();
-                        result++;
+                        leaf.input.nextByte();
+                        result = Math.incrementExact(result);
                     }
                 }
-
                 return result;
             }
 
             @Override
             public ByteList toList() {
+                final ConcatCursor<ByteStream, ByteIteratorEx> state = owner;
                 ByteList result = null;
+                while (state != null && state.hasNext()) {
+                    final ConcatCursor<ByteStream, ByteIteratorEx> leaf = state.nextInput();
 
-                while (hasNext()) {
-                    if (isBulkInput()) {
-                        hasNextVal = false;
-                        final byte[] part = iter.toArray();
-
+                    if (leaf.source instanceof ArrayByteStream) {
+                        final byte[] part = leaf.input.toArray();
                         if (result == null) {
                             result = ByteList.of(part);
                         } else {
@@ -4646,31 +3814,34 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
                         if (result == null) {
                             result = new ByteList();
                         }
-
-                        result.add(nextByte());
+                        result.add(leaf.input.nextByte());
                     }
                 }
-
                 return result == null ? new ByteList() : result;
             }
 
             @Override
             public void closeResource() {
-                closed = true;
+                // Detach the whole path. A buffered producer may still hold its local cursor.
+                final ConcatCursor<ByteStream, ByteIteratorEx> state = owner;
+                if (state != null) {
+                    state.closed = true;
+                    owner = null;
+                }
             }
         }
 
-        final ConcatIterator concatIter = new ConcatIterator();
-
+        final ConcatIterator concatIter = new ConcatIterator(sources);
         return new IteratorByteStream(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
-     * Concatenates a collection of ByteIterator into a single ByteStream.
+     * Returns a stream that traverses the supplied iterators in order, one at a time.
      *
      * <p>The collection's membership and encounter order are snapshotted when this method is called, so later
      * changes to the collection are not seen by the returned stream. Snapshotting does not traverse the supplied
      * iterators or modify the supplied collection.
+     * Each occurrence of a repeated iterator continues from the same cursor position.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4692,58 +3863,23 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             return empty();
         }
 
-        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
-        // leaked into the stream or raised ConcurrentModificationException during traversal.
-        final List<ByteIterator> sources = new ArrayList<>(byteIterators);
-
-        if (sources.isEmpty()) {
-            return empty();
-        }
-
+        final BorrowedIterators<ByteIterator> inputs = new BorrowedIterators<>(byteIterators);
         return new IteratorByteStream(new ByteIteratorEx() {
-            private final ListIterator<ByteIterator> iter = sources.listIterator();
-            private ByteIterator cur;
-            private boolean hasNext;
-
             @Override
             public boolean hasNext() {
-                if (hasNext) {
-                    return true;
-                }
-
-                while (cur == null || !cur.hasNext()) {
-                    if (!iter.hasNext()) {
-                        cur = null;
-                        return false;
-                    }
-
-                    cur = iter.next();
-                    iter.set(null);
-                }
-
-                hasNext = true;
-                return true;
+                return inputs.hasNext();
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNext = false;
-                return cur.nextByte();
+                return inputs.nextInput().nextByte();
             }
         });
     }
 
     /**
-     * Zips two byte arrays into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two arrays by applying
-     * the specified function to each pair of values at the same position.
-     *
-     * <p>The resulting stream ends when either array runs out of values, even if the other
-     * array has remaining elements.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4755,10 +3891,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * @param a the first byte array (may be {@code null} or empty — yields an empty stream)
      * @param b the second byte array (may be {@code null} or empty — yields an empty stream)
-     * @param zipFunction the function to combine elements from both arrays
+     * @param zipFunction a function that combines the values at each position
      * @return a stream of combined values, or an empty stream if either input array is
      *         {@code null} or empty
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], BiFunction)
      */
     public static ByteStream zip(final byte[] a, final byte[] b, final ByteBinaryOperator zipFunction) throws IllegalArgumentException {
@@ -4813,12 +3949,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips three byte arrays into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from three arrays by applying
-     * the specified function to each triple of values at the same position.
-     *
-     * <p>The resulting stream ends when any array runs out of values, even if the other
-     * arrays have remaining elements.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4832,10 +3964,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param a the first byte array (may be {@code null} or empty — yields an empty stream)
      * @param b the second byte array (may be {@code null} or empty — yields an empty stream)
      * @param c the third byte array (may be {@code null} or empty — yields an empty stream)
-     * @param zipFunction the function to combine elements from all three arrays
+     * @param zipFunction a function that combines the values at each position
      * @return a stream of combined values, or an empty stream if any input array is
      *         {@code null} or empty
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], Object[], TriFunction)
      */
     public static ByteStream zip(final byte[] a, final byte[] b, final byte[] c, final ByteTernaryOperator zipFunction) throws IllegalArgumentException {
@@ -4890,12 +4022,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips two byte iterators into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two iterators by applying
-     * the specified function to each pair of values.
+     * Combines pairs of {@code byte} values in iterator order using {@code zipFunction}.
+     * Stops when an input cannot complete the next row. A {@code null} iterator is empty.
      *
-     * <p>The resulting stream ends when either iterator runs out of values, even if the other
-     * iterator has remaining elements.
+     * <p>When the same iterator occurs more than once, its columns draw successive values. A call to
+     * {@code hasNext()} may consume an incomplete final group from that iterator. Distinct iterators
+     * must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4905,51 +4037,94 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *           .toByteList();   // returns [11, 22, 33]
      * }</pre>
      *
+     * <p>When iterating manually, if a later input throws, a retry keeps the values already read for that
+     * pair. An exception from the zip function consumes the complete pair.
+     * Once any input reports its end, the iterator stops probing all inputs.
+     * Recursively probing or reading the result iterator from an input throws {@link IllegalStateException}.</p>
+     *
      * @param a the first ByteIterator. Can be {@code null} (treated as empty)
      * @param b the second ByteIterator. Can be {@code null} (treated as empty)
-     * @param zipFunction the function to combine elements from both iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, BiFunction)
      */
     public static ByteStream zip(final ByteIterator a, final ByteIterator b, final ByteBinaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private final ByteIterator iterA = a == null ? ByteIterator.empty() : a;
-            private final ByteIterator iterB = b == null ? ByteIterator.empty() : b;
-            // Cache the hasNext() result and guard nextByte() with it: without the guard, nextByte() on an exhausted
-            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
-            private boolean hasNext = false;
+        // Constructor arguments avoid retaining exhausted inputs in synthetic capture fields.
+        class ZipIterator extends ByteIteratorEx {
+            private ByteIterator iterA;
+            private ByteIterator iterB;
+            private byte state;
+            private byte filled;
+            private byte valueA;
+
+            ZipIterator(final ByteIterator iterA, final ByteIterator iterB) {
+                final ZipInputs<ByteIterator> shared = ZipInputs.aliases(iterA, iterB, null, false, StreamBase::zipByteColumn);
+                this.iterA = shared == null ? (iterA == null ? ByteIterator.empty() : iterA) : shared.first();
+                this.iterB = shared == null ? (iterB == null ? ByteIterator.empty() : iterB) : shared.second();
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    hasNext = iterA.hasNext() && iterB.hasNext();
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                state = SELECTING;
+                try {
+                    if ((filled >= 1 || iterA.hasNext()) && iterB.hasNext()) {
+                        state = BUFFERED;
+                        return true;
+                    }
+                } catch (final Throwable e) { // NOSONAR
+                    state = UNBUFFERED;
+                    throw e;
+                }
+
+                state = EXHAUSTED;
+                iterA = null;
+                iterB = null;
+                return false;
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-                return zipFunction.applyAsByte(iterA.nextByte(), iterB.nextByte());
+                final byte valueB;
+                state = SELECTING;
+                try {
+                    if (filled == 0) {
+                        valueA = iterA.nextByte();
+                        filled = 1;
+                    }
+
+                    valueB = iterB.nextByte();
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                // Only input failures leave the tuple pending. A failing zip function consumes it.
+                filled = 0;
+                return zipFunction.applyAsByte(valueA, valueB);
             }
-        });
+        }
+
+        return new IteratorByteStream(new ZipIterator(a, b));
     }
 
     /**
-     * Zips three byte iterators into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from three iterators by applying
-     * the specified function to each triple of values.
+     * Combines triples of {@code byte} values in iterator order using {@code zipFunction}.
+     * Stops when an input cannot complete the next row. A {@code null} iterator is empty.
      *
-     * <p>The resulting stream ends when any iterator runs out of values, even if the other
-     * iterators have remaining elements.
+     * <p>When the same iterator occurs more than once, its columns draw successive values. A call to
+     * {@code hasNext()} may consume an incomplete final group from that iterator. Distinct iterators
+     * must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4960,54 +4135,103 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *           .toByteList();   // returns [-89, -78, -67]
      * }</pre>
      *
+     * <p>When iterating manually, if a later input throws, a retry keeps the values already read for that
+     * triple. An exception from the zip function consumes the complete triple.
+     * Once any input reports its end, the iterator stops probing all inputs.
+     * Recursively probing or reading the result iterator from an input throws {@link IllegalStateException}.</p>
+     *
      * @param a the first ByteIterator. Can be {@code null} (treated as empty)
      * @param b the second ByteIterator. Can be {@code null} (treated as empty)
      * @param c the third ByteIterator. Can be {@code null} (treated as empty)
-     * @param zipFunction the function to combine elements from all three iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, Iterator, TriFunction)
      */
     public static ByteStream zip(final ByteIterator a, final ByteIterator b, final ByteIterator c, final ByteTernaryOperator zipFunction)
             throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private final ByteIterator iterA = a == null ? ByteIterator.empty() : a;
-            private final ByteIterator iterB = b == null ? ByteIterator.empty() : b;
-            private final ByteIterator iterC = c == null ? ByteIterator.empty() : c;
-            // Cache the hasNext() result and guard nextByte() with it: without the guard, nextByte() on an exhausted
-            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
-            private boolean hasNext = false;
+        // Constructor arguments avoid retaining exhausted inputs in synthetic capture fields.
+        class ZipIterator extends ByteIteratorEx {
+            private ByteIterator iterA;
+            private ByteIterator iterB;
+            private ByteIterator iterC;
+            private byte state;
+            private byte filled;
+            private byte valueA;
+            private byte valueB;
+
+            ZipIterator(final ByteIterator iterA, final ByteIterator iterB, final ByteIterator iterC) {
+                final ZipInputs<ByteIterator> shared = iterA == null || iterB == null || iterC == null ? null
+                        : ZipInputs.aliases(iterA, iterB, iterC, false, StreamBase::zipByteColumn);
+                this.iterA = shared == null ? (iterA == null ? ByteIterator.empty() : iterA) : shared.first();
+                this.iterB = shared == null ? (iterB == null ? ByteIterator.empty() : iterB) : shared.second();
+                this.iterC = shared == null ? (iterC == null ? ByteIterator.empty() : iterC) : shared.third();
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                state = SELECTING;
+                try {
+                    if ((filled >= 1 || iterA.hasNext()) && (filled >= 2 || iterB.hasNext()) && iterC.hasNext()) {
+                        state = BUFFERED;
+                        return true;
+                    }
+                } catch (final Throwable e) { // NOSONAR
+                    state = UNBUFFERED;
+                    throw e;
+                }
+
+                state = EXHAUSTED;
+                iterA = null;
+                iterB = null;
+                iterC = null;
+                return false;
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-                return zipFunction.applyAsByte(iterA.nextByte(), iterB.nextByte(), iterC.nextByte());
+                final byte valueC;
+                state = SELECTING;
+                try {
+                    if (filled == 0) {
+                        valueA = iterA.nextByte();
+                        filled = 1;
+                    }
+
+                    if (filled == 1) {
+                        valueB = iterB.nextByte();
+                        filled = 2;
+                    }
+
+                    valueC = iterC.nextByte();
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                // Only input failures leave the tuple pending. A failing zip function consumes it.
+                filled = 0;
+                return zipFunction.applyAsByte(valueA, valueB, valueC);
             }
-        });
+        }
+
+        return new IteratorByteStream(new ZipIterator(a, b, c));
     }
 
     /**
-     * Zips two byte streams into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two streams by applying
-     * the specified function to each pair of values.
-     *
-     * <p>The resulting stream ends when either stream runs out of values, even if the other
-     * stream has remaining elements. Input streams are closed when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5019,9 +4243,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * @param a the first ByteStream ({@code null} is treated as an empty stream)
      * @param b the second ByteStream ({@code null} is treated as an empty stream)
-     * @param zipFunction the function to combine elements from both streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @see Stream#zip(Stream, Stream, BiFunction)
      */
@@ -5033,12 +4257,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips three byte streams into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from three streams by applying
-     * the specified function to each triple of values.
-     *
-     * <p>The resulting stream ends when any stream runs out of values, even if the other
-     * streams have remaining elements. Input streams are closed when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5052,9 +4273,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param a the first ByteStream ({@code null} is treated as an empty stream)
      * @param b the second ByteStream ({@code null} is treated as an empty stream)
      * @param c the third ByteStream ({@code null} is treated as an empty stream)
-     * @param zipFunction the function to combine elements from all three streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, TriFunction)
@@ -5068,9 +4289,8 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips multiple byte streams into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from multiple streams by applying
-     * the specified function to each array of values at the same position.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p>The resulting stream ends when any stream runs out of values, even if the other
      * streams have remaining elements. Input streams are closed when the returned stream is closed.
@@ -5089,9 +4309,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param streams the collection of ByteStream instances to zip; its contents are snapshotted, and {@code null} streams are treated as empty
      * @param zipFunction the function to combine elements from all streams; it must not return {@code null}
      * @return a stream of combined values. Empty if the collection is {@code null} or empty
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
-     * @throws IllegalStateException if any stream in {@code streams} is already closed
+     * @throws IllegalStateException if there are more than {@code Integer.MAX_VALUE - 8} columns or any stream in {@code streams} is already closed
      *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Collection, ByteNFunction)
      */
@@ -5104,12 +4324,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips two byte arrays into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two arrays by applying
-     * the specified function to each pair of values at the same position.
-     *
-     * <p>The resulting stream ends when all arrays run out of values. If one array runs out
-     * before the others, the specified default value is used for the exhausted array.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5123,11 +4340,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * @param a the first byte array ({@code null} is treated as empty)
      * @param b the second byte array ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use if the first array is shorter
-     * @param valueForNoneB the default value to use if the second array is shorter
-     * @param zipFunction the function to combine elements from both arrays.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
      * @return a stream of combined values, as long as the longer array; empty if both arrays are {@code null} or empty
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], Object, Object, BiFunction)
      */
     public static ByteStream zip(final byte[] a, final byte[] b, final byte valueForNoneA, final byte valueForNoneB, final ByteBinaryOperator zipFunction)
@@ -5187,12 +4404,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips three byte arrays into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three arrays by applying
-     * the specified function to each triple of values at the same position.
-     *
-     * <p>The resulting stream ends when all arrays run out of values. If one array runs out
-     * before the others, the specified default value is used for the exhausted array.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5208,12 +4422,12 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param a the first byte array ({@code null} is treated as empty)
      * @param b the second byte array ({@code null} is treated as empty)
      * @param c the third byte array ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use if the first array is shorter
-     * @param valueForNoneB the default value to use if the second array is shorter
-     * @param valueForNoneC the default value to use if the third array is shorter
-     * @param zipFunction the function to combine elements from all three arrays.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
      * @return a stream of combined values, as long as the longest array; empty if all three arrays are {@code null} or empty
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], Object[], Object, Object, Object, TriFunction)
      */
     public static ByteStream zip(final byte[] a, final byte[] b, final byte[] c, final byte valueForNoneA, final byte valueForNoneB, final byte valueForNoneC,
@@ -5273,12 +4487,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips two byte iterators into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two iterators by applying
-     * the specified function to each pair of values.
+     * Combines pairs of {@code byte} values in iterator order using {@code zipFunction}.
+     * Uses each column's default for missing values until all inputs end. A {@code null} iterator is empty.
      *
-     * <p>The resulting stream ends when all iterators run out of values. If one iterator runs out
-     * before the others, the specified default value is used for the exhausted iterator.
+     * <p>Repeated columns draw successive values from the same iterator and share its first end signal.
+     * Distinct iterators must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5290,59 +4503,91 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
-     * so no element is lost and the later pairs are not shifted.</p>
+     * so no element is lost and the later pairs are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining input drains. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first ByteIterator, may be {@code null} (treated as empty)
      * @param b the second ByteIterator, may be {@code null} (treated as empty)
-     * @param valueForNoneA the default value to use if the first iterator is shorter
-     * @param valueForNoneB the default value to use if the second iterator is shorter
-     * @param zipFunction the function to combine elements from both iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, Object, Object, BiFunction)
      */
     public static ByteStream zip(final ByteIterator a, final ByteIterator b, final byte valueForNoneA, final byte valueForNoneB,
             final ByteBinaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private ByteIterator iterA = a == null ? ByteIterator.empty() : a; // not final: see pushBackA
-            private final ByteIterator iterB = b == null ? ByteIterator.empty() : b;
+        // Constructor parameters avoid hidden captures that would retain each input after its field is cleared.
+        class ZipIterator extends ByteIteratorEx {
+            private ByteIterator iterA;
+            private ByteIterator iterB;
+            private boolean reading;
+
+            ZipIterator(final ByteIterator iterA, final ByteIterator iterB) {
+                final ZipInputs<ByteIterator> shared = ZipInputs.aliases(iterA, iterB, null, true, StreamBase::zipByteColumn);
+                this.iterA = shared == null ? iterA : shared.first();
+                this.iterB = shared == null ? iterB : shared.second();
+            }
+
+            // Stop polling a finished input while the others drain. A thrown probe leaves the input available for retry.
+            private boolean hasA() {
+                if (iterA != null && iterA.hasNext()) {
+                    return true;
+                }
+                iterA = null;
+                return false;
+            }
+
+            private boolean hasB() {
+                if (iterB != null && iterB.hasNext()) {
+                    return true;
+                }
+                iterB = null;
+                return false;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext();
+                checkSelection(reading);
+                reading = true;
+                try {
+                    return hasA() || hasB();
+                } finally {
+                    reading = false;
+                }
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
-                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
-                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
-                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
-                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
-                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
-                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
-                // is unchanged.
-                if (iterA.hasNext()) {
-                    final byte nextA = iterA.nextByte();
-                    final byte nextB;
+                checkSelection(reading);
+                final byte nextA;
+                final byte nextB;
+
+                // Only a successfully read input needs to be replayed after a later failure.
+                reading = true;
+                try {
+                    nextA = hasA() ? iterA.nextByte() : valueForNoneA;
 
                     try {
-                        nextB = iterB.hasNext() ? iterB.nextByte() : valueForNoneB;
+                        nextB = hasB() ? iterB.nextByte() : valueForNoneB;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
                         throw e;
                     }
 
-                    return zipFunction.applyAsByte(nextA, nextB);
-                } else if (iterB.hasNext()) {
-                    return zipFunction.applyAsByte(valueForNoneA, iterB.nextByte());
-                } else {
-                    // All inputs exhausted: this branch used to delegate to the last iterator's nextByte(), so the
-                    // outcome depended on that iterator instead of always being NoSuchElementException.
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    if (iterA == null && iterB == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                } finally {
+                    reading = false;
                 }
+
+                return zipFunction.applyAsByte(nextA, nextB);
             }
 
             // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
@@ -5363,16 +4608,17 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
                     }
                 };
             }
-        });
+        }
+
+        return new IteratorByteStream(new ZipIterator(a, b));
     }
 
     /**
-     * Zips three byte iterators into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three iterators by applying
-     * the specified function to each triple of values.
+     * Combines triples of {@code byte} values in iterator order using {@code zipFunction}.
+     * Uses each column's default for missing values until all inputs end. A {@code null} iterator is empty.
      *
-     * <p>The resulting stream ends when all iterators run out of values. If one iterator runs out
-     * before the others, the specified default value is used for the exhausted iterator.
+     * <p>Repeated columns draw successive values from the same iterator and share its first end signal.
+     * Distinct iterators must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5385,84 +4631,116 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current triple are kept: the next call completes that triple from the failed input
-     * on, so no element is lost and the later triples are not shifted.</p>
+     * on, so no element is lost and the later triples are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining inputs drain. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first ByteIterator, may be {@code null} (treated as empty)
      * @param b the second ByteIterator, may be {@code null} (treated as empty)
      * @param c the third ByteIterator, may be {@code null} (treated as empty)
-     * @param valueForNoneA the default value to use if the first iterator is shorter
-     * @param valueForNoneB the default value to use if the second iterator is shorter
-     * @param valueForNoneC the default value to use if the third iterator is shorter
-     * @param zipFunction the function to combine elements from all three iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, Iterator, Object, Object, Object, TriFunction)
      */
     public static ByteStream zip(final ByteIterator a, final ByteIterator b, final ByteIterator c, final byte valueForNoneA, final byte valueForNoneB,
             final byte valueForNoneC, final ByteTernaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorByteStream(new ByteIteratorEx() {
-            private ByteIterator iterA = a == null ? ByteIterator.empty() : a; // not final: see pushBackA
-            private ByteIterator iterB = b == null ? ByteIterator.empty() : b; // not final: see pushBackB
-            private final ByteIterator iterC = c == null ? ByteIterator.empty() : c;
+        // Constructor parameters avoid hidden captures that would retain each input after its field is cleared.
+        class ZipIterator extends ByteIteratorEx {
+            private ByteIterator iterA;
+            private ByteIterator iterB;
+            private ByteIterator iterC;
+            private boolean reading;
+
+            ZipIterator(final ByteIterator iterA, final ByteIterator iterB, final ByteIterator iterC) {
+                final ZipInputs<ByteIterator> shared = ZipInputs.aliases(iterA, iterB, iterC, true, StreamBase::zipByteColumn);
+                this.iterA = shared == null ? iterA : shared.first();
+                this.iterB = shared == null ? iterB : shared.second();
+                this.iterC = shared == null ? iterC : shared.third();
+            }
+
+            // Stop polling a finished input while the others drain. A thrown probe leaves the input available for retry.
+            private boolean hasA() {
+                if (iterA != null && iterA.hasNext()) {
+                    return true;
+                }
+                iterA = null;
+                return false;
+            }
+
+            private boolean hasB() {
+                if (iterB != null && iterB.hasNext()) {
+                    return true;
+                }
+                iterB = null;
+                return false;
+            }
+
+            private boolean hasC() {
+                if (iterC != null && iterC.hasNext()) {
+                    return true;
+                }
+                iterC = null;
+                return false;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext() || iterC.hasNext();
+                checkSelection(reading);
+                reading = true;
+                try {
+                    return hasA() || hasB() || hasC();
+                } finally {
+                    reading = false;
+                }
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
-                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
-                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
-                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
-                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
-                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
-                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
-                // counts as not read, and the number of hasNext() calls is unchanged.
-                if (iterA.hasNext()) {
-                    final byte nextA = iterA.nextByte();
-                    final byte nextB;
+                checkSelection(reading);
+                final byte nextA;
+                final byte nextB;
+                final byte nextC;
+
+                // Only a successfully read input needs to be replayed after a later failure.
+                reading = true;
+                try {
+                    nextA = hasA() ? iterA.nextByte() : valueForNoneA;
 
                     try {
-                        nextB = iterB.hasNext() ? iterB.nextByte() : valueForNoneB;
+                        nextB = hasB() ? iterB.nextByte() : valueForNoneB;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
                         throw e;
                     }
 
-                    final byte nextC;
-
                     try {
-                        nextC = iterC.hasNext() ? iterC.nextByte() : valueForNoneC;
+                        nextC = hasC() ? iterC.nextByte() : valueForNoneC;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
-                        pushBackB(nextB);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
+                        if (iterB != null) {
+                            pushBackB(nextB);
+                        }
                         throw e;
                     }
 
-                    return zipFunction.applyAsByte(nextA, nextB, nextC);
-                } else if (iterB.hasNext()) {
-                    final byte nextB = iterB.nextByte();
-                    final byte nextC;
-
-                    try {
-                        nextC = iterC.hasNext() ? iterC.nextByte() : valueForNoneC;
-                    } catch (final Throwable e) { // NOSONAR
-                        pushBackB(nextB);
-                        throw e;
+                    if (iterA == null && iterB == null && iterC == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
-
-                    return zipFunction.applyAsByte(valueForNoneA, nextB, nextC);
-                } else if (iterC.hasNext()) {
-                    return zipFunction.applyAsByte(valueForNoneA, valueForNoneB, iterC.nextByte());
-                } else {
-                    // All inputs exhausted: this branch used to delegate to the last iterator's nextByte(), so the
-                    // outcome depended on that iterator instead of always being NoSuchElementException.
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                } finally {
+                    reading = false;
                 }
+
+                return zipFunction.applyAsByte(nextA, nextB, nextC);
             }
 
             // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
@@ -5502,17 +4780,16 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
                     }
                 };
             }
-        });
+        }
+
+        return new IteratorByteStream(new ZipIterator(a, b, c));
     }
 
     /**
-     * Zips two byte streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two streams by applying
-     * the specified function to each pair of values.
-     *
-     * <p>The resulting stream ends when all streams run out of values. If one stream runs out
-     * before the others, the specified default value is used for the exhausted stream.
-     * Input streams are closed when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5524,15 +4801,17 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
-     * so no element is lost and the later pairs are not shifted.</p>
+     * so no element is lost and the later pairs are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining input drains. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first ByteStream ({@code null} is treated as an empty stream)
      * @param b the second ByteStream ({@code null} is treated as an empty stream)
-     * @param valueForNoneA the default value to use if the first stream is shorter
-     * @param valueForNoneB the default value to use if the second stream is shorter
-     * @param zipFunction the function to combine elements from both streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @see Stream#zip(Stream, Stream, Object, Object, BiFunction)
      */
@@ -5545,13 +4824,10 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips three byte streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three streams by applying
-     * the specified function to each triple of values.
-     *
-     * <p>The resulting stream ends when all streams run out of values. If one stream runs out
-     * before the others, the specified default value is used for the exhausted stream.
-     * Input streams are closed when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5564,17 +4840,19 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current triple are kept: the next call completes that triple from the failed input
-     * on, so no element is lost and the later triples are not shifted.</p>
+     * on, so no element is lost and the later triples are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining inputs drain. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first ByteStream ({@code null} is treated as an empty stream)
      * @param b the second ByteStream ({@code null} is treated as an empty stream)
      * @param c the third ByteStream ({@code null} is treated as an empty stream)
-     * @param valueForNoneA the default value to use if the first stream is shorter
-     * @param valueForNoneB the default value to use if the second stream is shorter
-     * @param valueForNoneC the default value to use if the third stream is shorter
-     * @param zipFunction the function to combine elements from all three streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, Object, Object, Object, TriFunction)
@@ -5588,9 +4866,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Zips multiple byte streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from multiple streams by applying
-     * the specified function to each array of values at the same position.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p>The resulting stream ends when all streams run out of values. If one stream runs out
      * before the others, the specified default value is used for the exhausted stream.
@@ -5620,7 +4898,7 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of the streams
      *         collection, or if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
-     * @throws IllegalStateException if any stream in {@code streams} is already closed
+     * @throws IllegalStateException if there are more than {@code Integer.MAX_VALUE - 8} columns or any stream in {@code streams} is already closed
      *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Collection, byte[], ByteNFunction)
      */
@@ -5631,8 +4909,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Merges two byte arrays into a single ByteStream based on the provided nextSelector function.
-     * The nextSelector function determines which element to take next from the two arrays.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5644,10 +4923,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * @param a the first byte array ({@code null} is treated as empty)
      * @param b the second byte array ({@code null} is treated as empty)
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a ByteStream containing the merged elements from the two input arrays
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], BiFunction)
      */
@@ -5694,6 +4972,22 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
                 }
             }
 
+            @Override
+            public long count() {
+                long result = 0;
+                while (cursorA < lenA && cursorB < lenB) {
+                    nextByte();
+                    result++;
+                }
+
+                // No selector runs on the remaining suffix. Use the current cursors after any nested reads.
+                result += lenA - cursorA;
+                result += lenB - cursorB;
+                cursorA = lenA;
+                cursorB = lenB;
+                return result;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextByte() calls instead of
             // growing one element by element (a callback that consumes this iterator re-entrantly still ends the walk early).
             // The inherited toArray() uses this, and its trimToSize() then copies nothing.
@@ -5721,8 +5015,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Merges three byte arrays into a single ByteStream based on the provided nextSelector function.
-     * The nextSelector function determines which element to take next from the three arrays.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5736,10 +5031,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param a the first byte array ({@code null} is treated as empty)
      * @param b the second byte array ({@code null} is treated as empty)
      * @param c the third byte array ({@code null} is treated as empty)
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a ByteStream containing the merged elements from the three input arrays
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], Object[], BiFunction)
      */
@@ -5752,8 +5046,13 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Merges two ByteIterators into a single ByteStream based on the provided nextSelector function.
-     * The nextSelector function determines which element to take next from the two iterators.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
+     *
+     * <p>A failed comparison leaves both values pending for a retry by a manual iterator.
+     * A source or selector that recursively advances the same merged iterator receives
+     * an {@link IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5765,103 +5064,102 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * @param a the first ByteIterator ({@code null} is treated as empty)
      * @param b the second ByteIterator ({@code null} is treated as empty)
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a ByteStream containing the merged elements from the two input iterators
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, BiFunction)
      */
     public static ByteStream merge(final ByteIterator a, final ByteIterator b, final ByteBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        // Local class avoids capturing a/b in synthetic final fields so exhausted subtrees can be collected and pruned in O(1).
-        final class MergeIterator extends ByteIteratorEx {
-            private ByteIterator iterA;
-            private ByteIterator iterB;
-            private byte nextA = 0;
-            private byte nextB = 0;
-            private boolean hasNextA = false;
-            private boolean hasNextB = false;
+        return new IteratorByteStream(new MergeIterator(a, b, nextSelector));
+    }
 
-            MergeIterator(final ByteIterator iterA, final ByteIterator iterB) {
-                this.iterA = iterA;
-                this.iterB = iterB;
+    private static final class MergeIterator extends ByteIteratorEx {
+        private ByteIterator iterA;
+        private ByteIterator iterB;
+        private ByteBiFunction<MergeResult> selector;
+        private byte nextA;
+        private byte nextB;
+        private boolean hasNextA;
+        private boolean hasNextB;
+        private boolean reading;
+
+        MergeIterator(final ByteIterator iterA, final ByteIterator iterB, final ByteBiFunction<MergeResult> selector) {
+            this.iterA = iterA;
+            this.iterB = iterB;
+            this.selector = selector;
+        }
+
+        // Once a source ends its subtree and the selector are no longer needed.
+        private boolean availableA() {
+            if (iterA != null && iterA.hasNext()) {
+                return true;
             }
+            iterA = null;
+            selector = null;
+            return false;
+        }
 
-            @Override
-            public boolean hasNext() {
-                // A buffered head already proves availability; latch exhausted inputs to prune subtrees in k-way merge.
-                if (hasNextA || hasNextB) {
-                    return true;
-                }
-
-                if (iterA != null) {
-                    if (iterA.hasNext()) {
-                        return true;
-                    }
-
-                    iterA = null;
-                }
-
-                if (iterB != null) {
-                    if (iterB.hasNext()) {
-                        return true;
-                    }
-
-                    iterB = null;
-                }
-
-                return false;
+        private boolean availableB() {
+            if (iterB != null && iterB.hasNext()) {
+                return true;
             }
+            iterB = null;
+            selector = null;
+            return false;
+        }
 
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                // Peek both heads before calling the selector so a throwing selector retries the same values.
-                if (!hasNextA && iterA != null) {
-                    if (iterA.hasNext()) {
-                        nextA = iterA.nextByte();
-                        hasNextA = true;
-                    } else {
-                        iterA = null;
-                    }
-                }
-
-                if (!hasNextB && iterB != null) {
-                    if (iterB.hasNext()) {
-                        nextB = iterB.nextByte();
-                        hasNextB = true;
-                    } else {
-                        iterB = null;
-                    }
-                }
-
-                if (hasNextA && hasNextB) {
-                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
-                        hasNextA = false;
-                        return nextA;
-                    } else {
-                        hasNextB = false;
-                        return nextB;
-                    }
-                } else if (hasNextA) {
-                    hasNextA = false;
-                    return nextA;
-                } else if (hasNextB) {
-                    hasNextB = false;
-                    return nextB;
-                } else {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+        @Override
+        public boolean hasNext() {
+            if (hasNextA || hasNextB) {
+                return true;
+            }
+            checkSelection(reading);
+            reading = true;
+            try {
+                return availableA() || availableB();
+            } finally {
+                reading = false;
             }
         }
 
-        return new IteratorByteStream(new MergeIterator(a, b));
+        @Override
+        public byte nextByte() throws NoSuchElementException {
+            // Mark each head pending before probing the other input. A failed comparison
+            // retries both heads, and a recursive read cannot take the selected one twice.
+            checkSelection(reading);
+            reading = true;
+            try {
+                if (!hasNextA && availableA()) {
+                    nextA = iterA.nextByte();
+                    hasNextA = true;
+                }
+                if (!hasNextB && availableB()) {
+                    nextB = iterB.nextByte();
+                    hasNextB = true;
+                }
+
+                if (hasNextA && (!hasNextB || N.requireNonNull(selector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST)) {
+                    hasNextA = false;
+                    return nextA;
+                }
+                if (hasNextB) {
+                    hasNextB = false;
+                    return nextB;
+                }
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            } finally {
+                reading = false;
+            }
+        }
     }
 
     /**
-     * Merges three ByteIterators into a single ByteStream based on the provided nextSelector function.
-     * The nextSelector function determines which element to take next from the three iterators.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5875,10 +5173,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param a the first ByteIterator ({@code null} is treated as empty)
      * @param b the second ByteIterator ({@code null} is treated as empty)
      * @param c the third ByteIterator ({@code null} is treated as empty)
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a ByteStream containing the merged elements from the three input iterators
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, Iterator, BiFunction)
      */
@@ -5891,8 +5188,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Merges two ByteStreams into a single ByteStream based on the provided nextSelector function.
-     * The nextSelector function determines which element to take next from the two streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -5905,10 +5203,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      *
      * @param a the first ByteStream ({@code null} is treated as an empty stream)
      * @param b the second ByteStream ({@code null} is treated as an empty stream)
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a ByteStream containing the merged elements from the two input streams
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, BiFunction)
@@ -5921,8 +5218,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Merges three ByteStreams into a single ByteStream based on the provided nextSelector function.
-     * The nextSelector function determines which element to take next from the three streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -5937,10 +5235,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * @param a the first ByteStream ({@code null} is treated as an empty stream)
      * @param b the second ByteStream ({@code null} is treated as an empty stream)
      * @param c the third ByteStream ({@code null} is treated as an empty stream)
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a ByteStream containing the merged elements from the three input streams
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
@@ -5954,8 +5251,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
     }
 
     /**
-     * Merges a collection of ByteStream into a single ByteStream based on the provided nextSelector function.
-     * The nextSelector function determines which element to take next from the multiple streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>The streams are merged lazily as a balanced tree of pairwise merges of <i>adjacent</i> streams, so each
      * element passes through about {@code log2(k)} selector calls for {@code k} streams (when more than one stream is
@@ -5964,9 +5262,11 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * according to the same ordering that the nextSelector function expects; for a {@code nextSelector} that returns
      * {@code TAKE_FIRST} on ties, elements it treats as equal keep their source order, and the result is the same as
      * merging the streams one after another from left to right.
-     * The returned stream will automatically close all input streams when it is closed. If an input stream is found
-     * to be already closed, the streams that precede it in the collection are closed, the ones after it are left
-     * untouched, and the exception is rethrown.
+     *
+     * <p>Closing the result closes all inputs. The collection must remain stable during construction.
+     * If fetching a source fails, the sources already obtained are closed. If an input is already
+     * closed, only its predecessors are closed. In either case the original failure is rethrown
+     * with distinct cleanup failures suppressed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5980,10 +5280,9 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
      * }</pre>
      *
      * @param streams the collection of ByteStream instances to merge; a {@code null} collection and {@code null} elements are treated as empty
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a ByteStream containing the merged elements from the input ByteStreams
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Collection, BiFunction)
@@ -5992,84 +5291,14 @@ public abstract class ByteStream extends StreamBase<Byte, byte[], BytePredicate,
             throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        if (N.isEmpty(streams)) {
-            return empty();
-        }
-
-        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
-        // change during this call.
-        Iterator<? extends ByteStream> iter = streams.iterator();
-        int size = streams.size();
-
-        if (size == 1) {
-            final ByteStream stream = iter.next();
-            return stream == null ? empty() : stream;
-        } else if (size == 2) {
-            final ByteStream a = iter.next();
-            final ByteStream b;
-
-            try {
-                b = iter.next();
-            } catch (final RuntimeException | Error e) {
-                closeOpenedSource(a, e);
-                throw e;
-            }
-
-            return merge(a, b, nextSelector);
-        }
-
-        // Merge adjacent pairs level by level - a balanced tree, as Stream.merge(Collection) does (C-104) - instead of
-        // folding left. The left fold merge(merge(merge(s1, s2), s3), ...) is k - 1 merges deep: an element of an early
-        // source passed through up to k - 1 selector calls (O(n * k) in total), and every hasNext()/next()/close()
-        // recursed through all levels (StackOverflowError, with sources left open, at about 2,000 sources). The tree is
-        // ceil(log2(k)) deep. Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in
-        // source order, so for such a selector the result is exactly the left fold's.
-        final List<ByteStream> created = new ArrayList<>(size - 1);
-
-        try {
-            while (size > 1) {
-                final List<ByteStream> nextLevel = new ArrayList<>((size + 1) / 2);
-
-                for (int i = 0; i + 1 < size; i += 2) {
-                    final ByteStream a = iter.next();
-                    final ByteStream b;
-
-                    try {
-                        b = iter.next();
-                    } catch (final RuntimeException | Error e) {
-                        closeOpenedSource(a, e);
-                        throw e;
-                    }
-
-                    final ByteStream merged = merge(a, b, nextSelector);
-                    created.add(merged);
-                    nextLevel.add(merged);
-                }
-
-                if (size % 2 == 1) {
-                    nextLevel.add(iter.next());
-                }
-
-                iter = nextLevel.iterator();
-                size = nextLevel.size();
-            }
-        } catch (final RuntimeException | Error e) {
-            // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
-            // the sources it consumed; closing twice is a no-op). Sources not reached yet are left untouched.
-            for (int i = created.size() - 1; i >= 0; i--) {
-                closeOpenedSource(created.get(i), e);
-            }
-
-            throw e;
-        }
-
-        return iter.next();
+        final ByteStream result = StreamBase.<ByteStream> mergeBalanced(streams, (left, right) -> merge(left, right, nextSelector));
+        return result == null ? empty() : result;
     }
 
     /**
-     * Reserved abstract extension of {@code ByteStream}; it declares no members of its own.
-     * Its only constructor is private, so it cannot be subclassed outside {@code ByteStream}
-     * (and no subclass currently exists).
+     * Provides access to the static factories of {@link ByteStream} through the name
+     * {@code ByteStreamEx}, for example {@code ByteStreamEx.empty()}. This class declares
+     * no additional operations. Its private constructor prevents external subclassing.
      */
     public abstract static class ByteStreamEx extends ByteStream {
         private ByteStreamEx(final boolean sorted, final Collection<LocalRunnable> closeHandlers) { //NOSONAR

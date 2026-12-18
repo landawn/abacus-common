@@ -380,11 +380,13 @@ public class ActivityPrintTest extends TestBase {
     }
 
     @Test
-    public void testIsExpiredAfterAccessUpdate() throws InterruptedException {
-        ActivityPrint print = new ActivityPrint(10000, 100);
-
-        Thread.sleep(50);
-        assertFalse(print.isExpired());
+    public void testIsExpiredAfterAccessUpdate() throws ReflectiveOperationException {
+        final ActivityPrint print = new ActivityPrint(Long.MAX_VALUE, 60_000);
+        final Field lastAccess = ActivityPrint.class.getDeclaredField("lastAccessTime");
+        lastAccess.setAccessible(true);
+        // Simulate an idle entry without depending on how long the scheduler suspends this test.
+        lastAccess.setLong(print, print.getCreatedTime() - 120_000);
+        assertTrue(print.isExpired());
 
         print.updateLastAccessTime();
         assertFalse(print.isExpired());

@@ -12,7 +12,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -28,9 +27,22 @@ import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
 
-import com.landawn.abacus.util.Multiset.Entry;
-
 public class MultisetConversionTest extends MultisetTestSupport {
+
+    @Test
+    public void testCountMapCannotOverwriteOrExposeTheBackingCounters() {
+        final Map<String, Integer> storage = new LinkedHashMap<>();
+        final Multiset<String> counts = new Multiset<>(() -> storage);
+
+        assertThrows(IllegalArgumentException.class, () -> counts.toMap(size -> storage));
+        assertThrows(IllegalArgumentException.class, () -> counts.toImmutableMap(size -> storage));
+        counts.add("x", 3);
+        assertThrows(IllegalArgumentException.class, () -> counts.toMap(size -> storage));
+        assertThrows(IllegalArgumentException.class, () -> counts.toImmutableMap(size -> storage));
+
+        assertEquals(3, counts.add("x", 1));
+        assertEquals(Map.of("x", 4), counts.toMap(LinkedHashMap::new));
+    }
 
     private static Multiset<String> synchronizedIdentityMultiset() {
         final Supplier<Map<String, Object>> supplier = () -> Collections.synchronizedMap(new IdentityHashMap<>());

@@ -52,7 +52,7 @@ import com.landawn.abacus.util.N;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Simple hashing
- * HashCode hash = Hashing.sha256().hash("Hello World".getBytes());
+ * HashCode hash = Hashing.sha256().hash("Hello World".getBytes(StandardCharsets.UTF_8));
  *
  * // Using a Hasher for multiple inputs
  * long userId = 12345L;
@@ -134,11 +134,11 @@ public final class Hashing {
      * <pre>{@code
      * // For temporary in-memory use
      * HashFunction hashFunc = Hashing.goodFastHash(128);
-     * HashCode hash = hashFunc.hash("data".getBytes());
+     * HashCode hash = hashFunc.hash("data".getBytes(StandardCharsets.UTF_8));
      *
      * // For persistent use, choose a specific algorithm instead:
      * HashFunction persistentHash = Hashing.murmur3_128();
-     * HashCode stableHash = persistentHash.hash("data".getBytes());
+     * HashCode stableHash = persistentHash.hash("data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param minimumBits a positive integer specifying the minimum number of bits the
@@ -157,11 +157,17 @@ public final class Hashing {
     public static HashFunction goodFastHash(final int minimumBits) throws IllegalArgumentException {
         // Guava's rounding-up-to-a-multiple-of-128 overflows above this bound (MAX_VALUE -> a 128-bit function,
         // MAX_VALUE - 40 -> NegativeArraySizeException), silently breaking the "minimumBits or greater" contract.
-        N.checkArgument(minimumBits > 0 && minimumBits <= Integer.MAX_VALUE - 127, "minimumBits must be in [1, %s]: %s", Integer.MAX_VALUE - 127, minimumBits);
+        if (minimumBits <= 0 || minimumBits > Integer.MAX_VALUE - 127) {
+            throw new IllegalArgumentException("minimumBits must be in [1, " + (Integer.MAX_VALUE - 127) + "]: " + minimumBits);
+        }
 
-        // goodFastHash(<= 32) is a Murmur3_32 function: route it like murmur3_32() (performance only, same results)
-        return minimumBits <= 32 ? GuavaHashFunction.wrapPerCharHashFunction(com.google.common.hash.Hashing.goodFastHash(minimumBits))
-                : GuavaHashFunction.wrap(com.google.common.hash.Hashing.goodFastHash(minimumBits));
+        // Mirror Guava's two shared functions. Larger requests build a variable number
+        // of component functions, so retaining those by size could grow without bound.
+        if (minimumBits <= 128) {
+            return minimumBits <= 32 ? GoodFastHashHolder.HASH_32 : GoodFastHashHolder.HASH_128;
+        }
+
+        return GuavaHashFunction.wrap(com.google.common.hash.Hashing.goodFastHash(minimumBits));
     }
 
     /**
@@ -179,14 +185,14 @@ public final class Hashing {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * HashFunction murmur = Hashing.murmur3_32(42);   // seed is 42
-     * HashCode hash = murmur.hash("example".getBytes());
+     * HashCode hash = murmur.hash("example".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param seed the seed value to initialize the hash function (different seeds produce different hash values for the same input)
      * @return a Murmur3 32-bit hash function initialized with the given seed
      */
     public static HashFunction murmur3_32(final int seed) { //NOSONAR
-        return GuavaHashFunction.wrapPerCharHashFunction(com.google.common.hash.Hashing.murmur3_32_fixed(seed));
+        return seed == 0 ? murmur3_32() : GuavaHashFunction.wrapPerCharHashFunction(com.google.common.hash.Hashing.murmur3_32_fixed(seed));
     }
 
     /**
@@ -202,7 +208,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode hash = Hashing.murmur3_32().hash("data".getBytes());
+     * HashCode hash = Hashing.murmur3_32().hash("data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a Murmur3 32-bit hash function with seed value 0
@@ -223,14 +229,14 @@ public final class Hashing {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * HashFunction murmur128 = Hashing.murmur3_128(12345);
-     * HashCode hash = murmur128.hash("large data set".getBytes());
+     * HashCode hash = murmur128.hash("large data set".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param seed the seed value to initialize the hash function (different seeds produce different hash values for the same input)
      * @return a Murmur3 128-bit hash function initialized with the given seed
      */
     public static HashFunction murmur3_128(final int seed) { //NOSONAR
-        return GuavaHashFunction.wrap(com.google.common.hash.Hashing.murmur3_128(seed));
+        return seed == 0 ? murmur3_128() : GuavaHashFunction.wrap(com.google.common.hash.Hashing.murmur3_128(seed));
     }
 
     /**
@@ -239,7 +245,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode hash128 = Hashing.murmur3_128().hash("data".getBytes());
+     * HashCode hash128 = Hashing.murmur3_128().hash("data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a Murmur3 128-bit hash function with seed value 0
@@ -259,7 +265,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode sipHash = Hashing.sipHash24().hash("secure data".getBytes());
+     * HashCode sipHash = Hashing.sipHash24().hash("secure data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a SipHash-2-4 hash function with default seed
@@ -279,7 +285,7 @@ public final class Hashing {
      * long k0 = 0x0706050403020100L;
      * long k1 = 0x0f0e0d0c0b0a0908L;
      * HashFunction sipHash = Hashing.sipHash24(k0, k1);
-     * HashCode hash = sipHash.hash("keyed data".getBytes());
+     * HashCode hash = sipHash.hash("keyed data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param k0 the first half of the 128-bit key
@@ -301,7 +307,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode md5Hash = Hashing.md5().hash("legacy data".getBytes());
+     * HashCode md5Hash = Hashing.md5().hash("legacy data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a hash function implementing MD5
@@ -323,7 +329,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode sha1Hash = Hashing.sha1().hash("legacy data".getBytes());
+     * HashCode sha1Hash = Hashing.sha1().hash("legacy data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a hash function implementing SHA-1
@@ -345,7 +351,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode sha256Hash = Hashing.sha256().hash("secure data".getBytes());
+     * HashCode sha256Hash = Hashing.sha256().hash("secure data".getBytes(StandardCharsets.UTF_8));
      * byte[] hashBytes = sha256Hash.asBytes();   // 32 bytes
      * }</pre>
      *
@@ -365,7 +371,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode sha384Hash = Hashing.sha384().hash("high security data".getBytes());
+     * HashCode sha384Hash = Hashing.sha384().hash("high security data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a hash function implementing SHA-384
@@ -384,7 +390,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode sha512Hash = Hashing.sha512().hash("maximum security data".getBytes());
+     * HashCode sha512Hash = Hashing.sha512().hash("maximum security data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a hash function implementing SHA-512
@@ -400,9 +406,9 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Key secretKey = new SecretKeySpec("secret".getBytes(), "HmacMD5");
+     * Key secretKey = new SecretKeySpec("secret".getBytes(StandardCharsets.UTF_8), "HmacMD5");
      * HashFunction hmac = Hashing.hmacMd5(secretKey);
-     * HashCode mac = hmac.hash("message".getBytes());
+     * HashCode mac = hmac.hash("message".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the secret key for HMAC computation
@@ -426,7 +432,7 @@ public final class Hashing {
      * <pre>{@code
      * byte[] keyBytes = "secret key".getBytes(StandardCharsets.UTF_8);
      * HashFunction hmac = Hashing.hmacMd5(keyBytes);
-     * HashCode mac = hmac.hash("message".getBytes());
+     * HashCode mac = hmac.hash("message".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the key material for the secret key as a byte array
@@ -444,9 +450,9 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Key secretKey = new SecretKeySpec("secret".getBytes(), "HmacSHA1");
+     * Key secretKey = new SecretKeySpec("secret".getBytes(StandardCharsets.UTF_8), "HmacSHA1");
      * HashFunction hmac = Hashing.hmacSha1(secretKey);
-     * HashCode mac = hmac.hash("message".getBytes());
+     * HashCode mac = hmac.hash("message".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the secret key for HMAC computation
@@ -465,8 +471,8 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashFunction hmac = Hashing.hmacSha1("mySecretKey".getBytes());
-     * HashCode mac = hmac.hash("authenticated message".getBytes());
+     * HashFunction hmac = Hashing.hmacSha1("mySecretKey".getBytes(StandardCharsets.UTF_8));
+     * HashCode mac = hmac.hash("authenticated message".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the key material for the secret key as a byte array
@@ -485,9 +491,9 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Key secretKey = new SecretKeySpec("secret".getBytes(), "HmacSHA256");
+     * Key secretKey = new SecretKeySpec("secret".getBytes(StandardCharsets.UTF_8), "HmacSHA256");
      * HashFunction hmac = Hashing.hmacSha256(secretKey);
-     * HashCode mac = hmac.hash("secure message".getBytes());
+     * HashCode mac = hmac.hash("secure message".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the secret key for HMAC computation
@@ -508,7 +514,7 @@ public final class Hashing {
      * <pre>{@code
      * byte[] key = "strongSecretKey".getBytes(StandardCharsets.UTF_8);
      * HashFunction hmac = Hashing.hmacSha256(key);
-     * HashCode mac = hmac.hash("important data".getBytes());
+     * HashCode mac = hmac.hash("important data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the key material for the secret key as a byte array
@@ -527,9 +533,9 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Key secretKey = new SecretKeySpec("topsecret".getBytes(), "HmacSHA512");
+     * Key secretKey = new SecretKeySpec("topsecret".getBytes(StandardCharsets.UTF_8), "HmacSHA512");
      * HashFunction hmac = Hashing.hmacSha512(secretKey);
-     * HashCode mac = hmac.hash("critical data".getBytes());
+     * HashCode mac = hmac.hash("critical data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the secret key for HMAC computation
@@ -551,7 +557,7 @@ public final class Hashing {
      * byte[] key = new byte[64];  // 512-bit key
      * new SecureRandom().nextBytes(key);
      * HashFunction hmac = Hashing.hmacSha512(key);
-     * HashCode mac = hmac.hash("top secret data".getBytes());
+     * HashCode mac = hmac.hash("top secret data".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @param key the key material for the secret key as a byte array
@@ -575,7 +581,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode checksum = Hashing.crc32c().hash("data to check".getBytes());
+     * HashCode checksum = Hashing.crc32c().hash("data to check".getBytes(StandardCharsets.UTF_8));
      * int crc32cValue = checksum.asInt();
      * }</pre>
      *
@@ -597,7 +603,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode crc = Hashing.crc32().hash("file contents".getBytes());
+     * HashCode crc = Hashing.crc32().hash("file contents".getBytes(StandardCharsets.UTF_8));
      * long crcValue = crc.padToLong();
      * }</pre>
      *
@@ -619,7 +625,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode adler = Hashing.adler32().hash("compressed data".getBytes());
+     * HashCode adler = Hashing.adler32().hash("compressed data".getBytes(StandardCharsets.UTF_8));
      * long adlerValue = adler.padToLong();
      * }</pre>
      *
@@ -647,7 +653,7 @@ public final class Hashing {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * HashCode fingerprint = Hashing.farmHashFingerprint64()
-     *     .hash("unique identifier".getBytes());
+     *     .hash("unique identifier".getBytes(StandardCharsets.UTF_8));
      * }</pre>
      *
      * @return a hash function implementing FarmHash Fingerprint64
@@ -789,8 +795,8 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode hash1 = Hashing.sha256().hash("first".getBytes());
-     * HashCode hash2 = Hashing.sha256().hash("second".getBytes());
+     * HashCode hash1 = Hashing.sha256().hash("first".getBytes(StandardCharsets.UTF_8));
+     * HashCode hash2 = Hashing.sha256().hash("second".getBytes(StandardCharsets.UTF_8));
      * HashCode combined = Hashing.combineOrdered(hash1, hash2);
      * }</pre>
      *
@@ -811,9 +817,9 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode hash1 = Hashing.md5().hash("part1".getBytes());
-     * HashCode hash2 = Hashing.md5().hash("part2".getBytes());
-     * HashCode hash3 = Hashing.md5().hash("part3".getBytes());
+     * HashCode hash1 = Hashing.md5().hash("part1".getBytes(StandardCharsets.UTF_8));
+     * HashCode hash2 = Hashing.md5().hash("part2".getBytes(StandardCharsets.UTF_8));
+     * HashCode hash3 = Hashing.md5().hash("part3".getBytes(StandardCharsets.UTF_8));
      * HashCode combined = Hashing.combineOrdered(hash1, hash2, hash3);
      * }</pre>
      *
@@ -844,7 +850,7 @@ public final class Hashing {
      * <pre>{@code
      * List<HashCode> hashes = new ArrayList<>();
      * for (String part : dataParts) {
-     *     hashes.add(Hashing.sha256().hash(part.getBytes()));
+     *     hashes.add(Hashing.sha256().hash(part.getBytes(StandardCharsets.UTF_8)));
      * }
      * HashCode combined = Hashing.combineOrdered(hashes);
      * }</pre>
@@ -866,8 +872,8 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode hash1 = Hashing.sha256().hash("item1".getBytes());
-     * HashCode hash2 = Hashing.sha256().hash("item2".getBytes());
+     * HashCode hash1 = Hashing.sha256().hash("item1".getBytes(StandardCharsets.UTF_8));
+     * HashCode hash2 = Hashing.sha256().hash("item2".getBytes(StandardCharsets.UTF_8));
      * HashCode combined = Hashing.combineUnordered(hash1, hash2);
      * }</pre>
      *
@@ -888,9 +894,9 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode hash1 = Hashing.murmur3_128().hash("a".getBytes());
-     * HashCode hash2 = Hashing.murmur3_128().hash("b".getBytes());
-     * HashCode hash3 = Hashing.murmur3_128().hash("c".getBytes());
+     * HashCode hash1 = Hashing.murmur3_128().hash("a".getBytes(StandardCharsets.UTF_8));
+     * HashCode hash2 = Hashing.murmur3_128().hash("b".getBytes(StandardCharsets.UTF_8));
+     * HashCode hash3 = Hashing.murmur3_128().hash("c".getBytes(StandardCharsets.UTF_8));
      * HashCode combined = Hashing.combineUnordered(hash1, hash2, hash3);
      * }</pre>
      *
@@ -922,7 +928,7 @@ public final class Hashing {
      * Set<String> items = new HashSet<>(Arrays.asList("x", "y", "z"));
      * List<HashCode> hashes = new ArrayList<>();
      * for (String item : items) {
-     *     hashes.add(Hashing.sha256().hash(item.getBytes()));
+     *     hashes.add(Hashing.sha256().hash(item.getBytes(StandardCharsets.UTF_8)));
      * }
      * HashCode setHash = Hashing.combineUnordered(hashes);
      * }</pre>
@@ -948,11 +954,43 @@ public final class Hashing {
             return first;
         }
 
+        final int bits = first.bits();
+        if (bits == Integer.SIZE || bits == Long.SIZE) {
+            // Keep alternating bytes apart so a carry or the high bits of a product never reach
+            // the next byte. Guava packs both fixed-width representations in little-endian order.
+            final long mask = 0x00FF00FF00FF00FFL;
+            long result = first.padToLong();
+            do {
+                final HashCode next = iter.next();
+                N.checkArgument(next.bits() == bits, "All hashcodes must have the same bit length.");
+                final long value = next.padToLong();
+                final long even;
+                final long odd;
+                if (ordered) {
+                    even = ((result & mask) * 37) ^ value;
+                    odd = ((result & ~mask) * 37) ^ value;
+                } else {
+                    even = (result & mask) + (value & mask);
+                    odd = (result & ~mask) + (value & ~mask);
+                }
+                result = (even & mask) | (odd & ~mask);
+            } while (iter.hasNext());
+
+            // Keep Guava's byte-backed result, including its serialized form and width diagnostics.
+            final byte[] bytes = new byte[bits / Byte.SIZE];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) result;
+                result >>>= Byte.SIZE;
+            }
+
+            return HashCode.fromBytes(bytes);
+        }
+
         final byte[] result = first.asBytes();
         final byte[] nextBytes = new byte[result.length];
         do {
             final HashCode next = iter.next();
-            N.checkArgument(next.bits() == first.bits(), "All hashcodes must have the same bit length.");
+            N.checkArgument(next.bits() == bits, "All hashcodes must have the same bit length.");
             next.writeBytesTo(nextBytes, 0, nextBytes.length);
             if (ordered) {
                 for (int i = 0; i < result.length; i++) {
@@ -989,7 +1027,7 @@ public final class Hashing {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * HashCode itemHash = Hashing.sha256().hash("user123".getBytes());
+     * HashCode itemHash = Hashing.sha256().hash("user123".getBytes(StandardCharsets.UTF_8));
      * int serverCount = 10;
      * int assignedServer = Hashing.consistentHash(itemHash, serverCount);
      * // assignedServer will be in range [0, 10)
@@ -1035,6 +1073,11 @@ public final class Hashing {
 
     // Separate lazy holders mirror Guava's isolation so an unavailable deprecated MessageDigest
     // (e.g. MD5/SHA-1 under FIPS) never breaks unrelated hash functions or triggers eager JCA init.
+    private static final class GoodFastHashHolder {
+        static final HashFunction HASH_32 = GuavaHashFunction.wrapPerCharHashFunction(com.google.common.hash.Hashing.goodFastHash(32));
+        static final HashFunction HASH_128 = GuavaHashFunction.wrap(com.google.common.hash.Hashing.goodFastHash(128));
+    }
+
     private static final class Murmur3_32_Fixed_Holder { //NOSONAR
         static final HashFunction INSTANCE = GuavaHashFunction.wrapPerCharHashFunction(com.google.common.hash.Hashing.murmur3_32_fixed());
     }

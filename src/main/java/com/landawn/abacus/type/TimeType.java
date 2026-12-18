@@ -67,8 +67,10 @@ public class TimeType extends AbstractDateType<Time> {
 
     /**
      * Converts an object to a Time.
-     * Supports conversion from Number (as milliseconds), java.util.Date, java.util.Calendar (via
-     * {@link java.util.Calendar#getTimeInMillis()}), and String types.
+     * Numbers supply epoch milliseconds, truncated toward zero. Dates, calendars, instants, offset date-times and zoned
+     * date-times supply an instant. A {@link java.time.LocalTime} uses the JDBC base date of
+     * January 1, 1970 in the default time zone and retains its milliseconds. Local dates and
+     * date-times use JDBC local calendar rules. Other values are parsed from their text.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -81,12 +83,14 @@ public class TimeType extends AbstractDateType<Time> {
      * @param obj the object to convert
      * @return a Time object, or {@code null} if {@code obj} is {@code null}
      *         or is a value whose string form {@link #valueOf(String)} maps to {@code null}
-     * @throws IllegalArgumentException if the non-null value is not a supported date/time representation, or a non-lenient calendar contains invalid fields.
+     * @throws IllegalArgumentException if the number is non-finite or outside the {@code long} range, the epoch milliseconds overflow
+     *         a {@code long}, the {@link java.time.LocalDate} or {@link java.time.LocalDateTime} is outside the JDBC time range,
+     *         the date/time representation is unsupported, or a non-lenient calendar contains invalid fields.
      */
     @Override
     public Time valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number) {
-            return new Time(((Number) obj).longValue());
+        if (obj instanceof Number num) {
+            return new Time(epochMillis(num));
         } else if (obj instanceof java.util.Date) {
             return new Time(((java.util.Date) obj).getTime());
         } else if (obj instanceof java.util.Calendar cal) {
@@ -99,6 +103,15 @@ public class TimeType extends AbstractDateType<Time> {
             return new Time(Utils.toEpochMilli(odt.toInstant(), obj));
         } else if (obj instanceof java.time.ZonedDateTime zdt) {
             return new Time(Utils.toEpochMilli(zdt.toInstant(), obj));
+        } else if (obj instanceof java.time.LocalTime time) {
+            return Utils.toSqlTime(time);
+        } else if (obj instanceof java.time.LocalDateTime || obj instanceof java.time.LocalDate) {
+            try {
+                final java.time.LocalDateTime local = obj instanceof java.time.LocalDateTime dt ? dt : ((java.time.LocalDate) obj).atStartOfDay();
+                return new Time(Utils.toEpochMilli(local));
+            } catch (final ArithmeticException e) {
+                throw new IllegalArgumentException("Local value is outside the JDBC time range: " + obj, e);
+            }
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));
@@ -169,22 +182,7 @@ public class TimeType extends AbstractDateType<Time> {
     @MayReturnNull
     @Override
     public Time valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Dates.createTime(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseDateTime(cbuf, offset, length, Dates::createTime);
     }
 
     /**

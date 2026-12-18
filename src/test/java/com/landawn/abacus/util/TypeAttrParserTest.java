@@ -12,6 +12,18 @@ import com.landawn.abacus.type.TypeFactory;
 
 public class TypeAttrParserTest extends TestBase {
 
+    @Test
+    public void genericAndConstructorDelimitersShareCsvQuotingRules() {
+        final String nested = "Factory<A, B>(\"a\"\"),>b\",c)";
+        final TypeAttrParser parser = TypeAttrParser.parse("Owner<T>.Member< " + nested + ", List<T[]> >(\"a\\\"),>b\",c)");
+
+        assertEquals("Owner.Member", parser.getClassName());
+        assertArrayEquals(new String[] { nested, "List<T[]>" }, parser.getTypeParameters());
+        assertArrayEquals(new String[] { "a\"),>b", "c" }, parser.getParameters());
+        assertArrayEquals(parser.getParameters(), TypeAttrParser.parse(nested).getParameters());
+        assertThrows(IllegalArgumentException.class, () -> TypeAttrParser.parse("Owner<T>.Member<" + nested + ", List<T[]>"));
+    }
+
     public static class SingleArrayArg {
         final String[] values;
 

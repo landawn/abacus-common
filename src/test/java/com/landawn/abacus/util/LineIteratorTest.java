@@ -1,9 +1,12 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -19,6 +22,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -30,6 +34,249 @@ public class LineIteratorTest extends TestBase {
 
     @TempDir
     File tempDir;
+
+    @Test
+    void recursiveTraversalFromReadLineCannotStealThePrefetchedLine() {
+        final class ReaderWithCallback extends BufferedReader {
+            LineIterator owner;
+            boolean first = true;
+
+            ReaderWithCallback() {
+                super(new StringReader("one\ntwo\n"));
+            }
+
+            @Override
+            public String readLine() throws IOException {
+                if (first) {
+                    first = false;
+                    assertThrows(IllegalStateException.class, owner::hasNext);
+                    assertThrows(IllegalStateException.class, owner::next);
+                }
+                return super.readLine();
+            }
+        }
+
+        final ReaderWithCallback reader = new ReaderWithCallback();
+        try (LineIterator lines = LineIterator.of(reader)) {
+            reader.owner = lines;
+            assertTrue(lines.hasNext());
+            assertTrue(lines.hasNext());
+            assertEquals("one", lines.next());
+            assertEquals("two", lines.next());
+            assertFalse(lines.hasNext());
+        }
+    }
+
+    @Test
+    void uncaughtRecursiveReadClosesOnceAndKeepsTheOriginalFailure() {
+        final class RecursiveReader extends BufferedReader {
+            LineIterator owner;
+            boolean first = true;
+            int closes;
+            final IOException failure = new IOException("closing");
+
+            RecursiveReader() {
+                super(new StringReader("unreachable\n"));
+            }
+
+            @Override
+            public String readLine() throws IOException {
+                if (first) {
+                    first = false;
+                    return owner.next();
+                }
+                return super.readLine();
+            }
+
+            @Override
+            public void close() throws IOException {
+                closes++;
+                super.close();
+                throw failure;
+            }
+        }
+
+        final RecursiveReader reader = new RecursiveReader();
+        try (LineIterator lines = LineIterator.of(reader)) {
+            reader.owner = lines;
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, lines::next);
+            assertArrayEquals(new Throwable[] { reader.failure }, failure.getSuppressed());
+            assertFalse(lines.hasNext());
+            assertThrows(NoSuchElementException.class, lines::next);
+        }
+        assertEquals(1, reader.closes);
+    }
+
+    @Test
+    void closedIteratorsReleaseBufferedReadersEvenAfterFailure() throws Exception {
+        for (final boolean fail : new boolean[] { false, true }) {
+            final BufferedReader reader = new BufferedReader(new StringReader("")) {
+                @Override
+                public String readLine() throws IOException {
+                    if (fail) {
+                        throw new IOException("read");
+                    }
+                    return "prefetched";
+                }
+            };
+            final LineIterator lines = LineIterator.of(reader);
+            if (fail) {
+                assertThrows(UncheckedIOException.class, lines::hasNext);
+            } else {
+                assertTrue(lines.hasNext());
+                lines.close();
+            }
+
+            // A closed BufferedReader can still retain its input as its lock, or a subclass's buffers.
+            for (final java.lang.reflect.Field field : LineIterator.class.getDeclaredFields()) {
+                if (Reader.class.isAssignableFrom(field.getType())) {
+                    field.setAccessible(true);
+                    assertNull(field.get(lines), "Closed iterator still retains a reader");
+                }
+            }
+
+            assertFalse(lines.hasNext());
+            assertThrows(NoSuchElementException.class, lines::next);
+        }
+    }
+
+    @Test
+    void borrowedIteratorDropsItsPrefetchedLineWithoutClosingTheReader() throws IOException {
+        try (BufferedReader source = new BufferedReader(new StringReader("first\nsecond"))) {
+            final LineIterator lines = new LineIterator(source, false);
+            assertTrue(lines.hasNext());
+            lines.close();
+            lines.close();
+
+            assertFalse(lines.hasNext());
+            assertThrows(NoSuchElementException.class, lines::next);
+            assertEquals("second", source.readLine());
+        }
+    }
+
+    @Test
+    void throwingExceptionFormatterCannotPreventCleanupOrResumeReading() {
+        final AtomicInteger reads = new AtomicInteger();
+        final AtomicInteger closes = new AtomicInteger();
+        final LineIterator[] lines = new LineIterator[1];
+        final IOException primary = new IOException() {
+            @Override
+            public String toString() {
+                lines[0].hasNext();
+                throw new IllegalStateException("format");
+            }
+        };
+        final IOException cleanup = new IOException("close");
+        lines[0] = LineIterator.of(new BufferedReader(new StringReader("")) {
+            @Override
+            public String readLine() throws IOException {
+                if (reads.incrementAndGet() == 1) {
+                    throw primary;
+                }
+                return "unexpected";
+            }
+
+            @Override
+            public void close() throws IOException {
+                closes.incrementAndGet();
+                super.close();
+                throw cleanup;
+            }
+        });
+
+        final UncheckedIOException failure = assertThrows(UncheckedIOException.class, lines[0]::hasNext);
+        assertSame(primary, failure.getCause());
+        assertArrayEquals(new Throwable[] { cleanup }, failure.getSuppressed());
+        lines[0].close();
+        assertEquals(1, reads.get());
+        assertEquals(1, closes.get());
+        assertFalse(lines[0].hasNext());
+    }
+
+    @Test
+    void uncheckedReadFailureClosesOnceAndKeepsCleanupFailure() {
+        final IllegalStateException primary = new IllegalStateException("read");
+        final IOException cleanup = new IOException("close");
+        final AtomicInteger closes = new AtomicInteger();
+        final LineIterator lines = LineIterator.of(new BufferedReader(new StringReader("")) {
+            @Override
+            public String readLine() {
+                throw primary;
+            }
+
+            @Override
+            public void close() throws IOException {
+                closes.incrementAndGet();
+                super.close();
+                throw cleanup;
+            }
+        });
+
+        assertSame(primary, assertThrows(IllegalStateException.class, lines::next));
+        assertArrayEquals(new Throwable[] { cleanup }, primary.getSuppressed());
+        assertFalse(lines.hasNext());
+        assertThrows(NoSuchElementException.class, lines::next);
+        lines.close();
+        assertEquals(1, closes.get());
+    }
+
+    @Test
+    void readAndCloseThrowingTheSameErrorDoesNotMaskTheReadFailure() {
+        final AssertionError error = new AssertionError("reader");
+        final LineIterator lines = LineIterator.of(new BufferedReader(new StringReader("")) {
+            @Override
+            public String readLine() {
+                throw error;
+            }
+
+            @Override
+            public void close() {
+                throw error;
+            }
+        });
+
+        assertSame(error, assertThrows(AssertionError.class, lines::hasNext));
+        assertFalse(lines.hasNext());
+    }
+
+    @Test
+    void closingFromAByteSourceCannotPublishTheDecodedLine() {
+        final LineIterator[] lines = new LineIterator[1];
+        final AtomicInteger closes = new AtomicInteger();
+        final InputStream source = new ByteArrayInputStream("late\n".getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public int read(final byte[] bytes, final int offset, final int length) {
+                final int count = super.read(bytes, offset, length);
+                lines[0].close();
+                return count;
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+            }
+        };
+        lines[0] = LineIterator.of(source);
+        assertFalse(lines[0].hasNext());
+        assertThrows(NoSuchElementException.class, lines[0]::next);
+        lines[0].close();
+        assertEquals(1, closes.get());
+    }
+
+    @Test
+    void closingInsideReadLineDiscardsTheReturnedLine() {
+        final LineIterator[] lines = new LineIterator[1];
+        lines[0] = LineIterator.of(new BufferedReader(new StringReader("")) {
+            @Override
+            public String readLine() {
+                lines[0].close();
+                return "late";
+            }
+        });
+
+        assertFalse(lines[0].hasNext());
+        assertThrows(NoSuchElementException.class, lines[0]::next);
+    }
 
     @Test
     public void testConstructor() {

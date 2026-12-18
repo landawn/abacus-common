@@ -10,8 +10,14 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.lang.management.ManagementFactory;
 import java.math.BigDecimal;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +29,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Sheet;
@@ -33,22 +40,34 @@ class JsonPerformance20261030Test extends TestBase {
         public int keep;
     }
 
-    private static final class CountingList extends ArrayList<Object> {
+    // AbstractList's iterator also calls get(), so a repeated iterator scan is counted too.
+    private static final class CountingList extends AbstractList<Object> {
+        private final List<Object> values;
         private int reads;
 
         CountingList(final Collection<?> values) {
-            super(values);
+            this.values = new ArrayList<>(values);
+        }
+
+        @Override
+        public int size() {
+            return values.size();
         }
 
         @Override
         public Object get(final int index) {
             reads++;
-            return super.get(index);
+            return values.get(index);
         }
     }
 
     private static final class CountingSheetParser extends JsonParserImpl {
+        private final Class<?> keyType;
         private CountingList keys;
+
+        CountingSheetParser(final Class<?> keyType) {
+            this.keyType = keyType;
+        }
 
         @SuppressWarnings("unchecked")
         @Override
@@ -56,7 +75,7 @@ class JsonPerformance20261030Test extends TestBase {
                 final BiConsumer<? super Collection<Object>, ?> handler, final boolean first, final Class<? extends T> targetClass,
                 final Type<? extends T> targetType, final Collection<Object> output) throws IOException {
             final T result = super.readCollection(reader, config, propType, handler, first, targetClass, targetType, output);
-            if (config.getElementType() != null && config.getElementType().javaType().equals(Integer.class)) {
+            if (config.getElementType() != null && config.getElementType().javaType() == keyType) {
                 keys = new CountingList((Collection<?>) result);
                 return (T) keys;
             }
@@ -66,7 +85,31 @@ class JsonPerformance20261030Test extends TestBase {
 
     @Test
     void wideIntegerSheetUsesLinearColumnKeyLookups() {
+        checkWideSheet("Integer");
+    }
+
+    @Test
+    void wideNumericAndTemporalSheetsAvoidRepeatedColumnScans() {
+        for (final String type : List.of("BigInteger", "BigDecimal", "JUDate", "Date", "Time", "Timestamp", "Instant", "LocalDate", "LocalTime",
+                "LocalDateTime", "OffsetDateTime", "ZonedDateTime")) {
+            checkWideSheet(type);
+        }
+    }
+
+    private static void checkWideSheet(final String keyType) {
         final int count = 400;
+        final List<String> labels = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            labels.add(switch (keyType) {
+                case "Integer" -> String.valueOf(i);
+                case "BigDecimal" -> i / 2 + (i % 2 == 0 ? ".0" : ".00");
+                case "Timestamp" -> Instant.EPOCH.plusNanos(i).toString();
+                case "LocalDate" -> LocalDate.EPOCH.plusDays(i).toString();
+                case "LocalTime" -> LocalTime.MIDNIGHT.plusSeconds(i).toString();
+                default -> String.valueOf(i + 10000);
+            });
+        }
+
         final StringBuilder keys = new StringBuilder();
         final StringBuilder columns = new StringBuilder();
         for (int i = 0; i < count; i++) {
@@ -74,20 +117,50 @@ class JsonPerformance20261030Test extends TestBase {
                 keys.append(',');
                 columns.append(',');
             }
-            keys.append(i);
-            columns.append('"').append(count - i - 1).append("\":[").append(count - i - 1).append(']');
+            if (keyType.equals("Integer")) {
+                keys.append(i);
+            } else {
+                keys.append('"').append(labels.get(i)).append('"');
+            }
+            columns.append('"').append(labels.get(count - i - 1)).append("\":[").append(count - i - 1).append(']');
         }
         final String json = "{rowKeySet:['r'],columnKeySet:[" + keys + "],columns:{" + columns + "}}";
+        final Type<?> key = Type.of(keyType);
+        final Type<Sheet<String, Object, Object>> type = Type.of("Sheet<String," + keyType + ",Object>");
         for (final boolean readerInput : new boolean[] { false, true }) {
-            final CountingSheetParser parser = new CountingSheetParser();
-            final Type<Sheet<String, Integer, Object>> type = Type.of("Sheet<String,Integer,Object>");
-            final Sheet<String, Integer, Object> sheet = readerInput ? parser.deserialize(new StringReader(json), type) : parser.deserialize(json, type);
+            final CountingSheetParser parser = new CountingSheetParser(key.javaType());
+            final Sheet<String, Object, Object> sheet = readerInput ? parser.deserialize(new StringReader(json), type) : parser.deserialize(json, type);
             assertEquals(count, sheet.columnCount());
-            assertTrue(parser.keys.reads <= count * 2, "Column matching must not scan the key list once per column: " + parser.keys.reads);
+            assertTrue(parser.keys.reads <= count * 2, keyType + " column matching read " + parser.keys.reads + " keys");
             for (int i = 0; i < count; i++) {
-                assertEquals(i, sheet.get("r", i));
+                assertEquals(i, sheet.get("r", key.valueOf(labels.get(i))));
             }
         }
+    }
+
+    @Test
+    void wideTimestampSheetsKeepNullLabelFailuresAndMixedDateLookupDirection() {
+        final List<String> keys = new ArrayList<>();
+        final List<String> columns = new ArrayList<>();
+        for (int i = 10000; i < 10100; i++) {
+            keys.add(String.valueOf(i));
+            columns.add("'" + i + "':[" + i + "]");
+        }
+        final String prefix = "{rowKeySet:['r'],columnKeySet:[" + String.join(",", keys) + "],columns:{";
+        final Type<Sheet<String, Date, Integer>> type = Type.of("Sheet<String,Timestamp,Integer>");
+        assertThrows(ParsingException.class, () -> new JsonParserImpl().deserialize(prefix + "'':[0]}}", type));
+
+        final JsonParser parser = new JsonParserImpl() {
+            @Override
+            protected Object readValue(final JsonReader reader, final boolean nullToEmpty, final Type<?> type) {
+                final Object value = super.readValue(reader, nullToEmpty, type);
+                return value instanceof Timestamp stamp && stamp.getTime() == 10000 ? new Date(10000) : value;
+            }
+        };
+        final Sheet<String, Date, Integer> sheet = parser.deserialize(prefix + String.join(",", columns) + ",'10000':[42]}}", type);
+        assertEquals(Date.class, sheet.columnKeySet().iterator().next().getClass());
+        assertEquals(42, sheet.get("r", new Date(10000)));
+        assertEquals(10099, sheet.get("r", new Timestamp(10099)));
     }
 
     @Test
@@ -117,6 +190,26 @@ class JsonPerformance20261030Test extends TestBase {
         assertNotSame(arrayKeys.get(0), arrayKeys.get(1));
         assertEquals(10, arrays.get("r", arrayKeys.get(0)));
         assertEquals(20, arrays.get("r", arrayKeys.get(1)));
+    }
+
+    @Test
+    void streamingTheFirstElementDoesNotCopyTheWholeSourceString() {
+        final var bean = ManagementFactory.getThreadMXBean();
+        assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final var allocations = (com.sun.management.ThreadMXBean) bean;
+        assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+        final JsonParser parser = new JsonParserImpl();
+        final Type<Bean> type = Type.of(Bean.class);
+        final String json = "[{keep:9}," + " ".repeat(1_000_000) + "{keep:7}]";
+        assertEquals(2, parser.stream(json, type).count());
+        assertEquals(9, parser.stream(json, type).first().get().keep);
+
+        final long start = allocations.getCurrentThreadAllocatedBytes();
+        final Bean first = parser.stream(json, type).first().get();
+        final long allocated = allocations.getCurrentThreadAllocatedBytes() - start;
+        assertEquals(9, first.keep);
+        // Allow the two largest pooled buffers even on a cache miss, but exclude a full char[] copy.
+        assertTrue(allocated < json.length(), "Reading one element allocated " + allocated + " bytes");
     }
 
     @Test

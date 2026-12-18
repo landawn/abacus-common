@@ -27,6 +27,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BinaryOperator;
 
 import javax.sql.DataSource;
 
@@ -41,6 +43,33 @@ import com.landawn.abacus.util.Pair;
 
 /** AbstractStream general contracts. */
 public class AbstractStreamTest extends AbstractStreamTestSupport {
+
+    @Test
+    public void testToDatasetChecksEmptyColumnNamesOnce() {
+        @SuppressWarnings("unchecked")
+        final List<String> columns = mock(List.class);
+        when(columns.isEmpty()).thenReturn(true);
+        final Runnable onClose = mock(Runnable.class);
+
+        assertThrows(IllegalArgumentException.class, () -> Stream.of(1).onClose(onClose).toDataset(columns));
+        verify(columns).isEmpty();
+        verify(onClose).run();
+    }
+
+    @Test
+    public void containsNoneDelegatesValidationAndCloseOnce() {
+        @SuppressWarnings("unchecked")
+        final List<Integer> candidates = mock(List.class);
+        when(candidates.size()).thenReturn(1);
+        when(candidates.get(0)).thenReturn(2);
+        final Runnable onClose = mock(Runnable.class);
+
+        assertFalse(Stream.of(1, 2).onClose(onClose).containsNone(candidates));
+        verify(candidates).isEmpty();
+        verify(onClose).run();
+        assertTrue(Stream.of(1, 2).onClose(onClose).containsNone());
+        verify(onClose, times(2)).run();
+    }
 
     @Test
     public void testHasDuplicates() {
@@ -271,6 +300,132 @@ public class AbstractStreamTest extends AbstractStreamTestSupport {
         it.next();
         it.advance(1);
         assertFalse(it.hasNext());
+    }
+
+    @Test
+    void statefulStagesRejectReadsInsideAnUnfinishedSourceCall() {
+        for (final String stage : List.of("debounce", "intersperse", "scan", "seeded", "included")) {
+            for (final boolean probe : new boolean[] { false, true }) {
+                final AtomicReference<Iterator<Integer>> alias = new AtomicReference<>();
+                final Stream<Integer> source = Stream.of(new Iterator<Integer>() {
+                    private boolean checked;
+                    private boolean exhausted;
+                    private int value = 1;
+
+                    private void checkReentry() {
+                        if (!checked) {
+                            checked = true;
+                            assertThrows(IllegalStateException.class, alias.get()::hasNext);
+                            assertThrows(IllegalStateException.class, alias.get()::next);
+                        }
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        assertFalse(exhausted, "source probed after its end in " + stage);
+                        if (probe) {
+                            checkReentry();
+                        }
+                        exhausted = value > 3;
+                        return !exhausted;
+                    }
+
+                    @Override
+                    public Integer next() {
+                        assertFalse(exhausted, "source read after its end in " + stage);
+                        if (!probe) {
+                            checkReentry();
+                        }
+                        return value++;
+                    }
+                });
+
+                final Stream<Integer> result = switch (stage) {
+                    case "debounce" -> source.debounce(Duration.ofMillis(Long.MAX_VALUE));
+                    case "intersperse" -> source.intersperse(0);
+                    case "scan" -> source.scan(Integer::sum);
+                    case "seeded" -> source.scan(10, Integer::sum);
+                    case "included" -> source.scan(10, true, Integer::sum);
+                    default -> throw new AssertionError(stage);
+                };
+                try (result) {
+                    final ObjIteratorEx<Integer> it = result.iteratorEx();
+                    alias.set(it);
+                    final List<Integer> expected = switch (stage) {
+                        case "debounce" -> List.of(3);
+                        case "intersperse" -> List.of(1, 0, 2, 0, 3);
+                        case "scan" -> List.of(1, 3, 6);
+                        case "seeded" -> List.of(11, 13, 16);
+                        case "included" -> List.of(10, 11, 13, 16);
+                        default -> throw new AssertionError(stage);
+                    };
+                    assertEquals(expected, it.toList());
+                    assertFalse(it.hasNext());
+                    assertThrows(NoSuchElementException.class, it::next);
+                }
+            }
+        }
+    }
+
+    @Test
+    void aFailedScanAccumulatorLeavesTheLastCompletedPrefixAvailable() {
+        for (int mode = 0; mode < 3; mode++) {
+            final AtomicReference<Iterator<Integer>> alias = new AtomicReference<>();
+            final BinaryOperator<Integer> sum = (prefix, value) -> {
+                if (value == 2) {
+                    assertThrows(IllegalStateException.class, alias.get()::hasNext);
+                    assertThrows(IllegalStateException.class, alias.get()::next);
+                    throw new IllegalArgumentException("reject two");
+                }
+                return prefix + value;
+            };
+            final Stream<Integer> input = Stream.of(1, 2, 3);
+            try (Stream<Integer> result = mode == 0 ? input.scan(sum) : input.scan(10, mode == 2, sum)) {
+                final Iterator<Integer> it = result.iteratorEx();
+                alias.set(it);
+                if (mode == 2) {
+                    assertEquals(10, it.next());
+                }
+                assertEquals(mode == 0 ? 1 : 11, it.next());
+                assertThrows(IllegalArgumentException.class, it::next);
+                assertEquals(mode == 0 ? 4 : 14, it.next());
+                assertFalse(it.hasNext());
+            }
+        }
+    }
+
+    @Test
+    void aFailedReadPreservesTheBurstOrDelimiterPositionForRetry() {
+        for (final boolean debounce : new boolean[] { false, true }) {
+            final Stream<Integer> source = Stream.of(new Iterator<Integer>() {
+                private int index;
+                private boolean failed;
+
+                @Override
+                public boolean hasNext() {
+                    return index < 3;
+                }
+
+                @Override
+                public Integer next() {
+                    if (index == 1 && !failed) {
+                        failed = true;
+                        throw new IllegalArgumentException("retry");
+                    }
+                    return ++index == 3 ? null : index;
+                }
+            });
+            try (Stream<Integer> result = debounce ? source.debounce(Duration.ofMillis(Long.MAX_VALUE)) : source.intersperse(0)) {
+                final ObjIteratorEx<Integer> it = result.iteratorEx();
+                if (!debounce) {
+                    assertEquals(1, it.next());
+                    assertEquals(0, it.next());
+                }
+                assertThrows(IllegalArgumentException.class, it::next);
+                assertEquals(debounce ? java.util.Collections.singletonList(null) : Arrays.asList(2, 0, null), it.toList());
+                assertThrows(NoSuchElementException.class, it::next);
+            }
+        }
     }
 
     @Test

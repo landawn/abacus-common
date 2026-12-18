@@ -23,7 +23,10 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.u.OptionalBoolean;
+
+import testfixtures.UtilConverterSources.DriverValue;
 
 public class OptionalBooleanTypeTest extends TestBase {
 
@@ -123,6 +126,17 @@ public class OptionalBooleanTypeTest extends TestBase {
         assertNotNull(result);
         assertFalse(result.isEmpty());
         assertFalse(result.get());
+    }
+
+    @Test
+    public void testGetTreatsNullConverterResultAsEmpty() throws SQLException {
+        N.registerConverter(DriverValue.class, (source, target) -> null);
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getObject(1)).thenReturn(new DriverValue());
+        when(rs.getObject("flag")).thenReturn(new DriverValue());
+
+        assertTrue(optionalBooleanType.get(rs, 1).isEmpty());
+        assertTrue(optionalBooleanType.get(rs, "flag").isEmpty());
     }
 
     @Test

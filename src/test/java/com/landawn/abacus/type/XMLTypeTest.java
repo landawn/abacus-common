@@ -1,13 +1,17 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -106,6 +110,34 @@ public class XMLTypeTest extends TestBase {
         assertEquals("List<Long>", type.parameterTypes().get(0).declaringName());
         assertEquals(Long.class, parsed.get(0).getClass());
         assertEquals(source, parsed);
+    }
+
+    @Test
+    void namedContainerRootsKeepTheirXmlTagAndEmbeddedHandlers() {
+        final Type<List<Map<String, Boolean>>> list = Type.of("XML<List<Map<String, BooleanChar>>>");
+        final List<Map<String, Boolean>> source = List.of(Map.of("a<&", true), Map.of("b", false));
+        final String nested = list.stringOf(source);
+        assertTrue(nested.startsWith("<list>"), nested);
+        assertTrue(nested.contains("a&lt;&amp;"), nested);
+        assertTrue(nested.contains("&quot;Y&quot;"), nested);
+        assertEquals(source, list.valueOf(nested));
+
+        final List<Boolean> flags = List.of(true, false);
+        final Type<Set<Boolean>> set = Type.of("XML<Set<BooleanChar>>");
+        final String setText = set.stringOf(new LinkedHashSet<>(flags));
+        assertEquals("<set>[&quot;Y&quot;, &quot;N&quot;]</set>", setText);
+        assertEquals(Set.copyOf(flags), set.valueOf(setText));
+
+        final Type<ArrayDeque<Boolean>> deque = Type.of("XML<ArrayDeque<BooleanChar>>");
+        final String dequeText = deque.stringOf(new ArrayDeque<>(flags));
+        assertEquals("<collection>[&quot;Y&quot;, &quot;N&quot;]</collection>", dequeText);
+        assertEquals(flags, List.copyOf(deque.valueOf(dequeText)));
+
+        final Type<byte[][]> array = Type.of("XML<Base64Encoded[]>");
+        final byte[][] bytes = { { 1, 2 }, null, {} };
+        final String arrayText = array.stringOf(bytes);
+        assertEquals("<array>[&quot;AQI=&quot;, null, &quot;&quot;]</array>", arrayText);
+        assertArrayEquals(bytes, array.valueOf(arrayText));
     }
 
     // ---- review fixes 2026-09-06, T2-07: blank input is null instead of a StAX "Unexpected EOF in prolog" ----

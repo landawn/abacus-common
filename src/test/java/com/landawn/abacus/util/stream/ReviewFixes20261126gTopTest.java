@@ -569,8 +569,12 @@ public class ReviewFixes20261126gTopTest extends TestBase {
     }
 
     private static boolean allCollected(final List<WeakReference<Box>> refs) throws InterruptedException {
+        return collectedExcept(refs, 0);
+    }
+
+    private static boolean collectedExcept(final List<WeakReference<Box>> refs, final int remaining) throws InterruptedException {
         for (int i = 0; i < 50; i++) {
-            if (refs.stream().allMatch(r -> r.get() == null)) {
+            if (refs.stream().filter(r -> !r.refersTo(null)).count() == remaining) {
                 return true;
             }
 
@@ -578,10 +582,46 @@ public class ReviewFixes20261126gTopTest extends TestBase {
             Thread.sleep(20);
         }
 
-        return refs.stream().allMatch(r -> r.get() == null);
+        return refs.stream().filter(r -> !r.refersTo(null)).count() == remaining;
     }
 
     private static final Comparator<Box> BOX_CMP = Comparator.comparingInt(b -> b.v);
+
+    @Tag("slow-test")
+    @Test
+    public void topAndTailReleaseConsumedAndSkippedValuesBeforeExhaustion() throws Exception {
+        for (final boolean top : new boolean[] { true, false }) {
+            final List<WeakReference<Box>> refs = new ArrayList<>();
+            final Stream<Box> input = Stream.of(new BoxSource(13)).onEach(b -> refs.add(new WeakReference<>(b)));
+            try (var result = top ? input.top(5, BOX_CMP) : input.takeLast(5)) {
+                final ObjIteratorEx<Box> cursor = result.iteratorEx();
+                cursor.next();
+                cursor.advance(2); // The skipped range crosses the end of the tail ring.
+                assertEquals(13, refs.size());
+                assertTrue(collectedExcept(refs, 2), top ? "top retained consumed values" : "tail retained consumed values");
+                assertTrue(cursor.next().v >= 8);
+                assertTrue(cursor.next().v >= 8);
+                assertFalse(cursor.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void partialSkipsLeaveTheRemainingBufferAvailableAfterFailedArrayConversion() {
+        final List<Integer> values = List.of(1, 2, 3, 4, 5, 6, 7, 8);
+        for (int kind = 0; kind < 3; kind++) {
+            final var input = new IteratorStream<>(values.iterator(), kind == 1, null, null);
+            try (var stream = kind == 0 ? input.takeLast(5) : input.top(5)) {
+                final var cursor = stream.iteratorEx();
+                final List<Integer> expected = kind == 2 ? heapModel(values, 5, Integer::compare) : values.subList(3, 8);
+                assertEquals(expected.get(0), cursor.next());
+                cursor.advance(2);
+                assertThrows(ArrayStoreException.class, () -> cursor.toArray(new String[2]));
+                assertEquals(expected.subList(3, 5), cursor.toList());
+                assertFalse(cursor.hasNext());
+            }
+        }
+    }
 
     private void assertReleased(final String name, final java.util.function.Consumer<ObjIteratorEx<Box>> drain) throws Exception {
         final List<WeakReference<Box>> refs = new ArrayList<>();

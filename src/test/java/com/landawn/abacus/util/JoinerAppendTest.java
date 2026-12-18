@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.util.AbstractCollection;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -26,7 +27,168 @@ import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.annotation.AccessFieldByMethod;
+
 public class JoinerAppendTest extends JoinerTestSupport {
+
+    @Test
+    public void compactInputsHonorRangesNullsAndStatefulRendering() {
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add(" a ", 30);
+        values.add(null, 20);
+        values.add(" b ", 15);
+        final Collection<String> view = ImmutableCollection.wrap(values);
+        final Joiner joiner = Joiner.with("-", "[", "]").trimBeforeAppend().skipNulls().reuseBuffer().append("start");
+        assertEquals("[start]", joiner.toString());
+        assertEquals("[start-a-a-b-b-b]", joiner.appendAll(view, 28, 53).toString());
+        assertEquals("x".repeat(20), Joiner.with("").useForNull("x").appendAll(view, 30, 50).toString());
+
+        final Object counter = new Object() {
+            private int next;
+
+            @Override
+            public String toString() {
+                return Integer.toString(++next);
+            }
+        };
+        final Iterable<?> repeated = ImmutableCollection.wrap(Collections.nCopies(20, counter));
+        assertEquals("1234567891011121314151617181920", Joiner.with("").appendAll(repeated).toString());
+    }
+
+    @Test
+    public void compactInputsDoNotAllocateIntermediateStringsPerOccurrence() {
+        final Collection<String> values = ImmutableCollection.wrap(Collections.nCopies(4096, " a "));
+        final Supplier<String> operation = () -> Joiner.with("").trimBeforeAppend().appendAll(values).toString();
+        assertEquals("a".repeat(4096), operation.get());
+        assertSmallAllocation(operation);
+
+        final Supplier<String> joinAll = () -> Strings.join(values, "", "[", "]", true);
+        final Supplier<String> joinRange = () -> Strings.join(values, 2, 4094, "", "[", "]", true);
+        assertEquals("[" + "a".repeat(4096) + "]", joinAll.get());
+        assertEquals("[" + "a".repeat(4092) + "]", joinRange.get());
+        assertSmallAllocation(joinAll);
+        assertSmallAllocation(joinRange);
+    }
+
+    @AccessFieldByMethod
+    public static class ReadingBean {
+        private int reading;
+
+        public int getReading() {
+            return ++reading;
+        }
+
+        public void setReading(final int reading) {
+            this.reading = reading;
+        }
+    }
+
+    @Test
+    public void repeatedBeanSelectionsValidateBeforeReadingAnyValue() {
+        final ReadingBean bean = new ReadingBean();
+        final Joiner joiner = Joiner.with("|").append("start");
+        final Multiset<String> names = new Multiset<>(LinkedHashMap.class);
+        names.add("reading", 65536);
+        names.add("missing");
+        final Supplier<String> validate = () -> {
+            assertThrows(IllegalArgumentException.class, () -> joiner.appendBean(bean, ImmutableCollection.wrap(names)));
+            return joiner.toString();
+        };
+        assertEquals("start", validate.get());
+        assertSmallAllocation(validate);
+        assertEquals(0, bean.reading);
+        assertEquals("start|reading=1|reading=2|reading=3", joiner.appendBean(bean, Collections.nCopies(3, "reading")).toString());
+    }
+
+    @Test
+    public void collectionRangeSkipsRunsBeforeReadingSelectedElements() {
+        final Collection<Integer> values = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return new ObjIterator<>() {
+                    private int remaining = Integer.MAX_VALUE;
+
+                    @Override
+                    public boolean hasNext() {
+                        return remaining > 0;
+                    }
+
+                    @Override
+                    public Integer next() {
+                        assertTrue(remaining <= 2, "The unselected prefix supports batch traversal");
+                        return remaining--;
+                    }
+
+                    @Override
+                    long advanceBatch(final long limit) {
+                        final int count = (int) Math.min(remaining, limit);
+                        remaining -= count;
+                        return count;
+                    }
+                };
+            }
+        };
+
+        assertEquals("2|1", Joiner.with("|").appendAll(values, values.size() - 2, values.size()).toString());
+    }
+
+    @Test
+    public void filteredEntriesRenderThePairThePredicateSaw() {
+        final Map<String, String> values = new LinkedHashMap<>();
+        values.put("first", "allowed");
+        values.put("second", "ignored");
+        final String text = Joiner.with(", ").appendEntries(values, (key, value) -> {
+            values.put(key, "replacement");
+            return value.equals("allowed");
+        }).toString();
+
+        assertEquals("first=allowed", text);
+        assertEquals("replacement", values.get("first"));
+        assertEquals("replacement", values.get("second"));
+    }
+
+    @Test
+    public void trimmingABuilderOrRangeOnlyCopiesTheRetainedCharacters() {
+        final String padding = " ".repeat(256 * 1024);
+        final String source = "!" + padding + "ok" + padding + "!";
+        final StringBuilder builder = new StringBuilder(padding).append("ok").append(padding);
+        final CharSequence unicode = new StringBuilder("\u2003".repeat(256 * 1024)).append("ok\u2003");
+        final Supplier<String> join = () -> Joiner.with(",")
+                .trimBeforeAppend()
+                .append(builder)
+                .append(source, 1, source.length() - 1)
+                .appendEntry("value", builder)
+                .stripBeforeAppend()
+                .append(unicode)
+                .append(unicode, 1, unicode.length())
+                .toString();
+        assertEquals("ok,ok,value=ok,ok,ok", join.get());
+        assertSmallAllocation(join);
+    }
+
+    @Test
+    public void mergeOnlyNeedsSpaceForContentEvenWithALargePrefix() {
+        final Joiner other = Joiner.with(",", "[".repeat(256 * 1024), "]").append("value");
+        final Supplier<String> merge = () -> Joiner.with("|").append("first").merge(other).toString();
+        assertEquals("first|value", merge.get());
+        assertSmallAllocation(merge);
+    }
+
+    private static void assertSmallAllocation(final Supplier<String> operation) {
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean allocations && allocations.isThreadAllocatedMemorySupported()
+                && allocations.isThreadAllocatedMemoryEnabled()) {
+            final long start = allocations.getCurrentThreadAllocatedBytes();
+            final String result = operation.get();
+            final long bytes = allocations.getCurrentThreadAllocatedBytes() - start;
+            assertTrue(bytes < 65536, () -> "Allocated " + bytes + " bytes for " + result.length() + " characters");
+        }
+    }
 
     @Test
     public void testAppend() {

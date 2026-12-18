@@ -16,7 +16,6 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -24,6 +23,94 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class MoreExecutorsTest extends TestBase {
+
+    @Test
+    public void conversionRollsBackEvenWhenTheSetterFailsAfterInstallation() {
+        for (final boolean scheduled : new boolean[] { false, true }) {
+            final IllegalStateException rejected = new IllegalStateException("installation failed");
+            try (ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1) {
+                private boolean reject = true;
+
+                @Override
+                public void setThreadFactory(final ThreadFactory factory) {
+                    super.setThreadFactory(factory);
+                    if (reject) {
+                        reject = false;
+                        throw rejected;
+                    }
+                }
+            }) {
+                final ThreadFactory original = executor.getThreadFactory();
+                assertSame(rejected, assertThrows(IllegalStateException.class, () -> {
+                    if (scheduled) {
+                        MoreExecutors.getExitingScheduledExecutorService(executor);
+                    } else {
+                        MoreExecutors.getExitingExecutorService(executor);
+                    }
+                }));
+                assertSame(original, executor.getThreadFactory());
+            }
+        }
+    }
+
+    @Test
+    public void conversionRetainsInstallationAndRollbackFailures() {
+        for (final boolean scheduled : new boolean[] { false, true }) {
+            for (int mode = 0; mode < 3; mode++) {
+                final IllegalStateException rejected = new IllegalStateException("installation failed");
+                final Throwable rollback = switch (mode) {
+                    case 0 -> new AssertionError("rollback failed");
+                    case 1 -> new IllegalStateException("rollback failed");
+                    default -> rejected;
+                };
+
+                try (ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1) {
+                    private boolean installing = true;
+
+                    @Override
+                    public void setThreadFactory(final ThreadFactory factory) {
+                        if (installing) {
+                            installing = false;
+                            super.setThreadFactory(factory);
+                            throw rejected;
+                        }
+
+                        if (rollback instanceof Error error) {
+                            throw error;
+                        }
+                        throw (RuntimeException) rollback;
+                    }
+                }) {
+                    final IllegalStateException actual = assertThrows(IllegalStateException.class, () -> {
+                        if (scheduled) {
+                            MoreExecutors.getExitingScheduledExecutorService(executor);
+                        } else {
+                            MoreExecutors.getExitingExecutorService(executor);
+                        }
+                    });
+                    assertSame(rejected, actual);
+                    Assertions.assertArrayEquals(rejected == rollback ? new Throwable[0] : new Throwable[] { rollback }, actual.getSuppressed());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void registeringAHookDoesNotCallUserFormattingCode() {
+        try (ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>()) {
+            @Override
+            public String toString() {
+                throw new AssertionError("toString");
+            }
+
+            @Override
+            public int hashCode() {
+                throw new AssertionError("hashCode");
+            }
+        }) {
+            MoreExecutors.addDelayedShutdownHook(executor, 1, TimeUnit.MILLISECONDS);
+        }
+    }
 
     @Test
     public void testNegativeTerminationTimeoutRejectedBeforeExecutorMutation() {
@@ -50,9 +137,7 @@ public class MoreExecutorsTest extends TestBase {
         Assertions.assertNotNull(exitingService);
 
         AtomicBoolean taskRan = new AtomicBoolean(false);
-        exitingService.submit(() -> taskRan.set(true));
-
-        Thread.sleep(100);
+        exitingService.submit(() -> taskRan.set(true)).get(10, TimeUnit.SECONDS);
         Assertions.assertTrue(taskRan.get());
 
         exitingService.shutdown();
@@ -157,13 +242,14 @@ public class MoreExecutorsTest extends TestBase {
         ScheduledExecutorService exitingScheduler = MoreExecutors.getExitingScheduledExecutorService(scheduler, 10, TimeUnit.SECONDS);
         Assertions.assertNotNull(exitingScheduler);
 
-        AtomicInteger counter = new AtomicInteger(0);
-        ScheduledFuture<?> periodicFuture = exitingScheduler.scheduleAtFixedRate(counter::incrementAndGet, 0, 50, TimeUnit.MILLISECONDS);
+        final CountDownLatch runs = new CountDownLatch(3);
+        final ScheduledFuture<?> periodicFuture = exitingScheduler.scheduleAtFixedRate(runs::countDown, 0, 50, TimeUnit.MILLISECONDS);
 
-        Thread.sleep(200);
-        periodicFuture.cancel(true);
-
-        Assertions.assertTrue(counter.get() >= 3);
+        try {
+            Assertions.assertTrue(runs.await(10, TimeUnit.SECONDS));
+        } finally {
+            periodicFuture.cancel(true);
+        }
 
         exitingScheduler.shutdown();
         Assertions.assertTrue(exitingScheduler.awaitTermination(1, TimeUnit.SECONDS));
@@ -182,12 +268,14 @@ public class MoreExecutorsTest extends TestBase {
         ScheduledFuture<String> future2 = exitingScheduler.schedule(() -> "scheduled result", 50, TimeUnit.MILLISECONDS);
         Assertions.assertEquals("scheduled result", future2.get());
 
-        AtomicInteger counter = new AtomicInteger(0);
-        ScheduledFuture<?> future3 = exitingScheduler.scheduleWithFixedDelay(counter::incrementAndGet, 0, 50, TimeUnit.MILLISECONDS);
+        final CountDownLatch runs = new CountDownLatch(2);
+        final ScheduledFuture<?> future3 = exitingScheduler.scheduleWithFixedDelay(runs::countDown, 0, 50, TimeUnit.MILLISECONDS);
 
-        Thread.sleep(150);
-        future3.cancel(true);
-        Assertions.assertTrue(counter.get() >= 2);
+        try {
+            Assertions.assertTrue(runs.await(10, TimeUnit.SECONDS));
+        } finally {
+            future3.cancel(true);
+        }
 
         exitingScheduler.shutdown();
         Assertions.assertTrue(exitingScheduler.awaitTermination(1, TimeUnit.SECONDS));
@@ -252,6 +340,25 @@ public class MoreExecutorsTest extends TestBase {
         }
 
         Assertions.assertTrue(taskRan.get());
+    }
+
+    @Test
+    public void internalThreadsDoNotRetainTheCreatingThreadsContext() throws InterruptedException {
+        final InheritableThreadLocal<Object> request = new InheritableThreadLocal<>();
+        final AtomicBoolean inherited = new AtomicBoolean();
+        final Thread thread;
+
+        request.set(new Object());
+        try {
+            thread = MoreExecutors.newThread("test-internal-worker", () -> inherited.set(request.get() != null));
+        } finally {
+            request.remove();
+        }
+
+        thread.start();
+        thread.join(5000);
+        Assertions.assertFalse(thread.isAlive());
+        Assertions.assertFalse(inherited.get());
     }
 
     @Test

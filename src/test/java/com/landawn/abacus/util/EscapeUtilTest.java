@@ -19,6 +19,127 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.EscapeUtil.CharSequenceTranslator;
 
 public class EscapeUtilTest extends TestBase {
+
+    @Test
+    public void lookupMatchesOnlyCompleteCodePoints() {
+        final String pair = "\ud83d\ude00";
+        final CharSequenceTranslator single = new EscapeUtil.LookupTranslator(new String[] { "\ud83d", "high" });
+        assertEquals(pair + "!", single.translate(pair + "!"));
+        assertEquals("high!", single.translate("\ud83d!"));
+
+        final CharSequenceTranslator mixed = new EscapeUtil.LookupTranslator(new String[] { "x\ud83d", "split" }, new String[] { "x", "X" },
+                new String[] { "x" + pair + "!", "whole" });
+        assertEquals("X" + pair, mixed.translate(new StringBuilder("x" + pair)));
+        assertEquals("split?", mixed.translate("x\ud83d?"));
+        assertEquals("whole", mixed.translate("x" + pair + "!"));
+    }
+
+    @Test
+    public void overflowingEntityDoesNotMaterializeTheDigitSequence() throws IOException {
+        final CharSequence digits = new CharSequence() {
+            @Override
+            public int length() {
+                return 100_000;
+            }
+
+            @Override
+            public char charAt(final int index) {
+                return switch (index) {
+                    case 0 -> '&';
+                    case 1 -> '#';
+                    case 99_999 -> ';';
+                    default -> '9';
+                };
+            }
+
+            @Override
+            public CharSequence subSequence(final int start, final int end) {
+                throw new AssertionError("The digit sequence must be scanned in place");
+            }
+        };
+
+        final StringWriter out = new StringWriter();
+        final EscapeUtil.NumericEntityUnescaper numeric = new EscapeUtil.NumericEntityUnescaper();
+        assertEquals(0, numeric.translate(digits, 0, out));
+        assertEquals("", out.toString());
+        assertEquals("A", numeric.translate("&#" + "0".repeat(1000) + "65;"));
+        assertEquals("&#2147483648;", numeric.translate("&#2147483648;"));
+        assertEquals("&#x80000000;", numeric.translate("&#x80000000;"));
+        assertThrows(IllegalArgumentException.class, () -> numeric.translate("&#2147483647;"));
+        assertThrows(IllegalArgumentException.class, () -> numeric.translate("&#x7fffffff;"));
+
+        final CharSequenceTranslator strict = new EscapeUtil.NumericEntityUnescaper(EscapeUtil.NumericEntityUnescaper.OPTION.errorIfNoSemiColon);
+        assertThrows(IllegalArgumentException.class, () -> strict.translate("&#999999999999"));
+    }
+
+    @Test
+    public void deepTranslatorChainsKeepOrderAndShortCircuitSharedInputs() throws IOException {
+        final CharSequenceTranslator miss = new EscapeUtil.LookupTranslator(new String[] { "x", "X" });
+        CharSequenceTranslator chain = miss;
+        for (int i = 0; i < 20_000; i++) {
+            chain = chain.with(miss);
+        }
+
+        chain = chain.with(EscapeUtil.ESCAPE_JAVA);
+        assertEquals("X\\nY", chain.translate("x\nY"));
+
+        // There are exponentially many paths. Only the leftmost path should be visited.
+        for (int i = 0; i < 500; i++) {
+            chain = chain.with(chain);
+        }
+
+        final StringWriter out = new StringWriter();
+        assertEquals(1, chain.translate("x", 0, out));
+        assertEquals("X", out.toString());
+        assertEquals("XX", chain.translate("xx"));
+    }
+
+    @Test
+    public void deepTranslatorChainsVisitSharedNodesInOrderAndHonorOverrides() {
+        final CharSequenceTranslator shared = new EscapeUtil.AggregateTranslator() {
+            private int calls;
+
+            @Override
+            public int translate(final CharSequence input, final int index, final Writer out) throws IOException {
+                if (++calls % 2 != 0) {
+                    return 0;
+                }
+                out.write("matched");
+                return 1;
+            }
+        };
+
+        final CharSequenceTranslator miss = new EscapeUtil.LookupTranslator();
+        final CharSequenceTranslator repeated = miss.with(shared);
+        CharSequenceTranslator chain = repeated.with(miss, repeated, null);
+        for (int i = 0; i < 500; i++) {
+            chain = miss.with(chain);
+        }
+        assertEquals("matchedmatched", chain.translate("ab"));
+    }
+
+    @Test
+    public void directStringEscapesMatchTheWriterForAllUtf16Units() throws IOException {
+        final StringBuilder text = new StringBuilder("prefix".repeat(8192));
+        for (int i = 0; i <= Character.MAX_VALUE; i++) {
+            text.append((char) i);
+        }
+
+        text.append("\ud83d\ude00\ud800'\u007f/\u0080\udfff").append("\ud83d\ude06".repeat(8192));
+        final String input = text.toString();
+        final StringWriter expected = new StringWriter();
+        EscapeUtil.ESCAPE_JAVA.translate(input, expected);
+        assertEquals(expected.toString(), EscapeUtil.escapeJava(input));
+
+        expected.getBuffer().setLength(0);
+        EscapeUtil.ESCAPE_ECMASCRIPT.translate(input, expected);
+        assertEquals(expected.toString(), EscapeUtil.escapeEcmaScript(input));
+
+        expected.getBuffer().setLength(0);
+        EscapeUtil.ESCAPE_JSON.translate(input, expected);
+        assertEquals(expected.toString(), EscapeUtil.escapeJson(input));
+    }
+
     @Test
     public void testEscapeJavaWithSurrogatePairs() {
         String emoji = "Hello 😀 World";
@@ -1234,8 +1355,7 @@ public class EscapeUtilTest extends TestBase {
     @Test
     public void testUnicodeUnescaperRejectsNonAsciiHexDigits() {
         // Integer.parseInt(s, 16) reads every character through Character.digit, which accepts non-ASCII
-        // digits, so these four-character windows all decoded to 'A'. The JLS's own escape - and Hex.toDigit
-        // and IOUtil.hexDigit - accept ASCII hex only.
+        // digits, so these four-character windows all decoded to 'A'. Each digit must be ASCII hex.
         final String arabicIndic = "\\u" + new String(new char[] { 0x0660, 0x0660, 0x0664, 0x0661 });
         final String fullwidth = "\\u" + new String(new char[] { 0xFF10, 0xFF10, 0xFF14, 0xFF11 });
         final String devanagari = "\\u" + new String(new char[] { 0x0966, 0x0966, 0x096A, 0x0967 });
@@ -1582,20 +1702,24 @@ public class EscapeUtilTest extends TestBase {
             }
         };
 
-        String outcome = "translated";
+        assertEquals("translation-started", assertThrows(IllegalStateException.class, () -> EscapeUtil.ESCAPE_JAVA.translate(huge)).getMessage());
+    }
 
-        try {
-            EscapeUtil.ESCAPE_JAVA.translate(huge);
-        } catch (final IllegalArgumentException e) {
-            outcome = "IllegalArgumentException: " + e.getMessage();
-        } catch (final IllegalStateException e) {
-            outcome = e.getMessage(); // the capacity was accepted and translation began
-        } catch (final OutOfMemoryError e) {
-            outcome = "OutOfMemoryError"; // the clamped buffer does not fit this heap - an honest failure
+    @Test
+    public void customTranslatorMustReportAValidCodePointCount() {
+        for (final int consumed : new int[] { -1, 2 }) {
+            final CharSequenceTranslator invalid = new CharSequenceTranslator() {
+                private boolean called;
+
+                @Override
+                public int translate(final CharSequence input, final int index, final Writer out) {
+                    assertFalse(called, "Repeated translation without progress");
+                    called = true;
+                    return consumed;
+                }
+            };
+            assertThrows(IllegalStateException.class, () -> invalid.translate("\uD83D\uDE00"));
         }
-
-        assertTrue("translation-started".equals(outcome) || "OutOfMemoryError".equals(outcome),
-                "the capacity estimate must not overflow, but the call ended with: " + outcome);
     }
 
     @Test

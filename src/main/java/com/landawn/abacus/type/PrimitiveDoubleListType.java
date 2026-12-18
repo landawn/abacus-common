@@ -16,6 +16,7 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -99,8 +100,6 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
      * With the built-in handler, elements are separated by a comma and a space and enclosed in square brackets,
      * for example {@code [1.1, 2.2, 3.3]}. An empty list produces {@code []}; a {@code null} list returns {@code null}.
      *
-     * <p>The representation is intended to be parsed by {@link #valueOf(String)}.</p>
-     *
      * @param x the list to convert; may be {@code null}
      * @return the array-type string representation, or {@code null} if {@code x} is {@code null}
      * @implNote With the built-in array handler, this method formats the backing array directly up to {@code x.size()},
@@ -121,13 +120,8 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     }
 
     /**
-     * Parses a string representation and creates a DoubleList.
-     * The string is first parsed as a double array, then wrapped in a DoubleList.
-     * Returns {@code null} if the input string is {@code null}, empty or blank.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * Parses the input with the list's {@link #arrayType() array handler} and wraps the resulting array in a {@link DoubleList}.
+     * The built-in {@link PrimitiveDoubleArrayType#valueOf(String) double array parser} accepts comma-separated elements with optional square brackets.
      *
      * @param str the string to parse
      * @return a DoubleList created from the parsed values, or {@code null} if input is {@code null}, empty or blank
@@ -192,6 +186,8 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     @SuppressWarnings("deprecation")
     @Override
     public void appendTo(final Appendable appendable, final DoubleList x) throws NullPointerException, IOException {
+        Objects.requireNonNull(appendable);
+
         if (x == null) {
             appendable.append(NULL_STRING);
         } else if (arrayType instanceof PrimitiveDoubleArrayType) {
@@ -223,6 +219,8 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     @SuppressWarnings("deprecation")
     @Override
     public void serializeTo(final CharacterWriter writer, final DoubleList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else if (arrayType instanceof PrimitiveDoubleArrayType) {

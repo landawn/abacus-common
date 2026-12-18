@@ -16,18 +16,14 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.Reader;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Objects;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Charsets;
-import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.Objectory;
 
 /**
  * Type handler for ASCII {@link java.io.InputStream} values mapped to database ASCII stream columns.
@@ -165,15 +161,6 @@ public class AsciiStreamType extends InputStreamType {
      * surrounding the value with the string-quotation character specified in {@code config}.
      * If {@code x} is {@code null}, the literal {@code "null"} character array is written.
      * The stream is read in chunks using a pooled character buffer for efficiency.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code InputStream} containing ASCII-encoded data to write; may be {@code null}
@@ -185,38 +172,6 @@ public class AsciiStreamType extends InputStreamType {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final InputStream x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            if (getClass() != AsciiStreamType.class) {
-                super.serializeTo(writer, x, config);
-                return;
-            }
-
-            final char quotation = config == null ? 0 : config.getStringQuotation();
-
-            if (quotation != 0) {
-                writer.write(quotation);
-            }
-
-            final Reader reader = IOUtil.newInputStreamReader(x, Charsets.US_ASCII); // NOSONAR
-            final char[] buf = Objectory.createCharArrayBuffer();
-
-            try {
-                int count = 0;
-
-                while ((count = IOUtil.read(reader, buf, 0, buf.length)) > 0) {
-                    Utils.writeStringContent(writer, buf, 0, count, quotation);
-                }
-            } finally {
-                Objectory.recycle(buf);
-            }
-
-            if (quotation != 0) {
-                writer.write(quotation);
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

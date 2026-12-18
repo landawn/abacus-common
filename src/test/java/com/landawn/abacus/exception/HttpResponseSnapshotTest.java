@@ -39,6 +39,29 @@ public class HttpResponseSnapshotTest extends TestBase {
     }
 
     @Test
+    public void emptyAndSingleValueHeadersNeedNoBackingArray() throws Exception {
+        final List<String> values = new ArrayList<>() {
+            @Override
+            public Object[] toArray() {
+                throw new AssertionError("Empty and single-value headers should not be materialized as arrays");
+            }
+        };
+
+        final Map<String, List<String>> headers = Map.of("X-Value", values);
+        final HttpResponseException empty = error(headers);
+        values.add(null);
+        final HttpResponseException single = error(headers);
+        values.set(0, "changed");
+
+        assertTrue(empty.headers("X-Value").isEmpty());
+        assertThrows(UnsupportedOperationException.class, () -> empty.headers("X-Value").add("new"));
+        assertEquals(1, single.headers("X-Value").size());
+        assertNull(single.headers("X-Value").get(0));
+        assertThrows(UnsupportedOperationException.class, () -> single.headers("X-Value").set(0, "new"));
+        assertEquals(single.headers(), roundTrip(single).headers());
+    }
+
+    @Test
     public void everyHeaderAccessorProtectsCapturedValues() {
         final HttpResponseException error = error(Map.of("X-Value", new ArrayList<>(List.of("a", "b"))));
         assertThrows(UnsupportedOperationException.class, () -> error.headers().clear());

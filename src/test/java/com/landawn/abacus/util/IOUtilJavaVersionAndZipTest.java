@@ -17,7 +17,13 @@ import java.io.StringReader;
 import java.io.Writer;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CharsetEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -179,6 +185,8 @@ public class IOUtilJavaVersionAndZipTest extends TestBase {
 
     @Test
     public void testResolveJavaVersionNeverThrowsAndFallsBack() throws Exception {
+        // Initialize both constants before simulating alternative system properties.
+        assertNotNull(IOUtil.JAVA_VERSION);
         final Method resolve = IOUtil.class.getDeclaredMethod("resolveJavaVersion");
         resolve.setAccessible(true);
 
@@ -399,6 +407,104 @@ public class IOUtilJavaVersionAndZipTest extends TestBase {
         // otherwise have bumped sub/'s own time back to "now".
         assertTrue(extractedSub.isDirectory());
         assertEquals(ODD_STAMP, extractedSub.lastModified());
+    }
+
+    @Test
+    public void utf8ZipNamesCheckSurrogatesAndTheEncodedByteLimit() throws IOException {
+        final File input = newFile("real-name.txt", "body");
+        final File archive = new File(tempDir, "names.zip");
+        final String exact = "\u6771".repeat(21_808) + "x";
+        assertEquals(65_425, exact.getBytes(StandardCharsets.UTF_8).length);
+
+        for (final String name : List.of("a\uD83D\uDE00.txt", exact, "x".repeat(65_425))) {
+            IOUtil.zip(withEntryName(input, name), archive);
+            try (ZipFile zip = new ZipFile(archive)) {
+                assertEquals(name, zip.entries().nextElement().getName());
+            }
+        }
+
+        for (final String name : List.of("bad\uD800.txt", "bad\uDC00.txt", exact + "x")) {
+            Files.writeString(archive.toPath(), "keep");
+            assertThrows(IOException.class, () -> IOUtil.zip(List.of(withEntryName(input, name)), archive));
+            assertEquals("keep", Files.readString(archive.toPath()));
+        }
+    }
+
+    // Exercise the archive-name checks independently of filesystem naming restrictions.
+    private static File withEntryName(final File input, final String name) {
+        return new File(input.getPath()) {
+            @Override
+            public String getName() {
+                return name;
+            }
+        };
+    }
+
+    @Test
+    public void zipChecksCharsetCapabilityBeforeOpeningTheOutput() throws IOException {
+        final Charset decodeOnly = new Charset("test-decode-only", null) {
+            @Override
+            public boolean contains(final Charset charset) {
+                return charset == this;
+            }
+
+            @Override
+            public boolean canEncode() {
+                return false;
+            }
+
+            @Override
+            public CharsetDecoder newDecoder() {
+                return StandardCharsets.UTF_8.newDecoder();
+            }
+
+            @Override
+            public CharsetEncoder newEncoder() {
+                // Returning a usable encoder isolates the timing of the canEncode() check.
+                return StandardCharsets.UTF_8.newEncoder();
+            }
+        };
+        final File source = newFile("input.txt", "data");
+        final File archive = newFile("original.zip", "original");
+        assertThrows(UnsupportedOperationException.class, () -> IOUtil.zip(source, archive, decodeOnly));
+        assertEquals("original", Files.readString(archive.toPath()));
+        assertThrows(UnsupportedOperationException.class, () -> IOUtil.zip(List.of(source), archive, decodeOnly));
+        assertEquals("original", Files.readString(archive.toPath()));
+    }
+
+    @Test
+    public void completeZipReadsRejectIncorrectChecksumsAndSizes() throws IOException {
+        for (final int field : new int[] { ZipFile.CENCRC, ZipFile.CENLEN }) {
+            final File archive = inconsistentArchive(field);
+
+            assertEquals("body", new String(IOUtil.readBytes(archive, 0, 4), StandardCharsets.UTF_8));
+            final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> IOUtil.readAllBytes(archive));
+            assertTrue(failure.getCause().getMessage().contains("data.txt"));
+            assertTrue(archive.delete(), "failed reads must release the archive");
+        }
+    }
+
+    @Test
+    public void extractionRejectsIncorrectChecksumsAndSizes() throws IOException {
+        for (final int field : new int[] { ZipFile.CENCRC, ZipFile.CENLEN }) {
+            final File archive = inconsistentArchive(field);
+            final IOException failure = assertThrows(IOException.class, () -> IOUtil.unzip(archive, new File(tempDir, "output-" + field)));
+            assertTrue(failure.getMessage().contains("data.txt"));
+            assertTrue(archive.delete(), "failed extraction must release the archive");
+        }
+    }
+
+    private File inconsistentArchive(final int field) throws IOException {
+        final File archive = new File(tempDir, "inconsistent-" + field + ".zip");
+        IOUtil.zip(newFile("data.txt", "body".repeat(12_000)), archive);
+
+        // Change only the central directory. The compressed body still inflates normally.
+        final byte[] bytes = Files.readAllBytes(archive.toPath());
+        final ByteBuffer directory = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        final int offset = directory.getInt(bytes.length - ZipFile.ENDHDR + ZipFile.ENDOFF) + field;
+        directory.putInt(offset, directory.getInt(offset) + 1);
+        Files.write(archive.toPath(), bytes);
+        return archive;
     }
 
     @Test
@@ -691,6 +797,35 @@ public class IOUtilJavaVersionAndZipTest extends TestBase {
         assertEquals("//host/share", IOUtil.simplifyPath("//host/share/../.."));
     }
 
+    @Test
+    void simplifyPathPreservesRootComponentsAndUnresolvedParents() {
+        assertEquals("../../b", IOUtil.simplifyPath("../a/../../b"));
+        assertEquals("a/ .. /b", IOUtil.simplifyPath("a// .. /./x/../b"));
+        assertEquals("C:/", IOUtil.simplifyPath("C:\\\\first\\..\\.."));
+        assertEquals("/a", IOUtil.simplifyPath("///../a/"));
+        assertEquals("//./pipe", IOUtil.simplifyPath("//./pipe/.."));
+        assertEquals("//?/uNc/host/share/file", IOUtil.simplifyPath("\\\\?\\..\\.\\uNc\\host\\share\\..\\file"));
+        assertEquals("//?/UNC/host/UNC", IOUtil.simplifyPath("//?/UNC/host/UNC/a/../../.."));
+    }
+
+    @Test
+    void simplifyPathDoesNotBufferAllDiscardedComponents() {
+        final String path = "a/../".repeat(32_768) + "tail";
+        assertEquals("tail", IOUtil.simplifyPath("a/../tail"));
+
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean allocations && allocations.isThreadAllocatedMemorySupported()
+                && allocations.isThreadAllocatedMemoryEnabled()) {
+            final long before = allocations.getCurrentThreadAllocatedBytes();
+            final String simplified = IOUtil.simplifyPath(path);
+            final long bytes = allocations.getCurrentThreadAllocatedBytes() - before;
+            assertEquals("tail", simplified);
+            assertTrue(bytes < path.length(), () -> "Simplifying 32K cancelling pairs allocated " + bytes + " bytes");
+        } else {
+            assertEquals("tail", IOUtil.simplifyPath(path));
+        }
+    }
+
     // =================================================================== D4
 
     @Test
@@ -783,7 +918,7 @@ public class IOUtilJavaVersionAndZipTest extends TestBase {
 
     @Test
     public void testPooledWriterIsStillRecycledAndReusable() throws Exception {
-        // drainPooledWriter(..) + releasePooledWriter(..) must leave the pool in a usable state: a second
+        // Draining and recycling must leave the pool in a usable state. A second
         // call has to behave exactly like the first, whichever flush mode was used.
         for (int i = 0; i < 8; i++) {
             final CountingWriter w = new CountingWriter();

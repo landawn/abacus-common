@@ -14,29 +14,22 @@
 
 package com.landawn.abacus.parser;
 
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 
 /**
  * Configuration class for XML serialization settings.
  *
- * <p>This class extends {@link JsonXmlSerConfig} to provide XML-specific
- * serialization options such as tag naming strategies and type information handling.</p>
+ * <p>{@link JsonXmlSerConfig} supplies the shared formatting options. This class also controls
+ * tag naming and type information in XML.</p>
  *
  * <p>{@code setFailOnEmptyBean(false)} writes an empty element for beans with no serializable properties
  * and ordinary property-less classes handled as generic objects. Dedicated unsupported structured types
  * still fail. This option controls serialization only; it does not add a reader for a property-less class.</p>
  *
- * <p>Note: XML serialization does not use quotation marks for values, so the
- * quotation-related methods inherited from the parent class should not be used.</p>
- *
- * <p><b>Note — intentional omission of the JSON-only Dataset knobs:</b> the
- * {@code writeDatasetAsRows} / {@code writeColumnType} / {@code writeRowColumnKeyType}
- * options live on {@link JsonSerConfig} on purpose: they are read only by the JSON
- * serializer ({@code JsonParserImpl}). The XML serializers ({@code XmlParserImpl} /
- * {@code AbacusXmlParserImpl}) do not consume them, so exposing them here would create
- * dead configuration. They are therefore deliberately NOT provided on {@code XmlSerConfig}.</p>
+ * <p>XML values do not use the quotation settings inherited from the parent class.
+ * The options for writing dataset rows, column types and row or column key types
+ * belong to {@link JsonSerConfig} and apply only to JSON.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -245,6 +238,48 @@ public class XmlSerConfig extends JsonXmlSerConfig<XmlSerConfig> {
      * their configured type allowlist and the 16-dimension array {@code type}-attribute cap; declared target types
      * (including higher-dimensional array types) match directly.</p>
      *
+     * <p>Type names carry no class-loader identity. For a model loaded separately from
+     * the library, supply its actual class as the read target. The native parsers can
+     * match the emitted name against that class and its property declarations.
+     * For an open or polymorphic slot, include the concrete classes in the parser's
+     * explicit class set, along with the other application classes in the document.
+     * Ordinary parsers can also use global registrations when the names are unambiguous.
+     * Registration aliases alone do not identify a defining loader.</p>
+     *
+     * <p>For a class such as {@code Names extends ArrayList<String>}, the native writers
+     * include its inherited arguments in the type name, e.g. {@code Names<String>}.
+     * A property declared with that class also accepts the {@code Names<Object>}
+     * metadata written by earlier versions.</p>
+     *
+     * <p>A reader can reconstruct a parameterized application type, wildcard bound
+     * or embedded tuple from the property declaration. The native writers omit
+     * redundant type attributes in those cases, including for a fixed collection
+     * or map class that declares such slots. When a bean or collection needs
+     * its own element in an open or polymorphic slot, that element retains
+     * the concrete type name.</p>
+     *
+     * <p>The native writers also omit the attribute on properties with explicitly
+     * named formats such as {@code BooleanChar} or {@code Base64Encoded}, and on
+     * containers where type arguments change a single-value handler's format.
+     * Maps, object arrays and collections containing such handlers, including
+     * those inside optional or holder properties, use compact JSON text inside
+     * the property element even with pretty printing. This preserves nested
+     * key and value declarations on the round trip.</p>
+     *
+     * <p>A handler registered by Java class retains the usual XML structure.
+     * The native writers omit attributes that would name a custom format alias,
+     * including aliases nested in generic type names. An open or polymorphic
+     * slot uses the concrete class name when it identifies the registered handler.
+     * The reader needs the same text format registered for that class.</p>
+     *
+     * <p>Without a type attribute, an element uses the handler registered for
+     * its declared class. For an {@code Optional<Base>} element, map key, or map value in
+     * Abacus XML, the declared {@code Base} format applies even with type information.
+     * The standard XML writer uses a registered key format even for a raw root map.
+     * This replaces the key's ordinary {@code toString()} when a format is registered.
+     * Its text must be a valid XML element name. Specify the key type when reading
+     * the map, because the element name cannot carry key metadata.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * XmlSerConfig config = new XmlSerConfig();
@@ -272,23 +307,7 @@ public class XmlSerConfig extends JsonXmlSerConfig<XmlSerConfig> {
      */
     @Override
     public int hashCode() {
-        int h = 17;
-        h = 31 * h + N.hashCode(getIgnoredPropNames());
-        h = 31 * h + N.hashCode(getCharQuotation());
-        h = 31 * h + N.hashCode(getStringQuotation());
-        h = 31 * h + N.hashCode(getDateTimeFormat());
-        h = 31 * h + N.hashCode(getExclusion());
-        h = 31 * h + N.hashCode(isSkipTransientField());
-        h = 31 * h + N.hashCode(isPrettyFormat());
-        h = 31 * h + N.hashCode(isWriteLongAsString());
-        h = 31 * h + N.hashCode(writeNullStringAsEmpty);
-        h = 31 * h + N.hashCode(writeNullNumberAsZero);
-        h = 31 * h + N.hashCode(writeNullBooleanAsFalse);
-        h = 31 * h + N.hashCode(isWriteBigDecimalAsPlain());
-        h = 31 * h + N.hashCode(isFailOnEmptyBean());
-        h = 31 * h + N.hashCode(isCircularReferenceSupported());
-        h = 31 * h + N.hashCode(getIndentation());
-        h = 31 * h + N.hashCode(getPropNamingPolicy());
+        int h = super.hashCode();
         h = 31 * h + N.hashCode(tagByPropertyName);
         return 31 * h + N.hashCode(writeTypeInfo);
     }
@@ -302,32 +321,18 @@ public class XmlSerConfig extends JsonXmlSerConfig<XmlSerConfig> {
      * @param obj the object to compare with
      * @return {@code true} if the configurations are equal, {@code false} otherwise
      */
-    @SuppressFBWarnings
     @Override
     public boolean equals(final Object obj) {
         if (this == obj) {
             return true;
         }
 
-        // Require exact same class to keep equals symmetric, the same rule SerializationConfig#equals applies: a
-        // subclass narrowing equality with its own `instanceof <OwnType>` test would otherwise be equal to a plain
-        // XmlSerConfig in one direction only. Mirrors AvroSerConfig/KryoSerConfig, which get it via super.equals.
-        if (obj != null && obj.getClass() == getClass()) {
-            final XmlSerConfig other = (XmlSerConfig) obj;
-
-            return N.equals(getIgnoredPropNames(), other.getIgnoredPropNames()) && N.equals(getCharQuotation(), other.getCharQuotation()) //NOSONAR
-                    && N.equals(getStringQuotation(), other.getStringQuotation()) && N.equals(getDateTimeFormat(), other.getDateTimeFormat())
-                    && N.equals(getExclusion(), other.getExclusion()) && N.equals(isSkipTransientField(), other.isSkipTransientField())
-                    && N.equals(isPrettyFormat(), other.isPrettyFormat()) && N.equals(isWriteLongAsString(), other.isWriteLongAsString())
-                    && N.equals(writeNullStringAsEmpty, other.writeNullStringAsEmpty) && N.equals(writeNullNumberAsZero, other.writeNullNumberAsZero)
-                    && N.equals(writeNullBooleanAsFalse, other.writeNullBooleanAsFalse)
-                    && N.equals(isWriteBigDecimalAsPlain(), other.isWriteBigDecimalAsPlain()) && N.equals(isFailOnEmptyBean(), other.isFailOnEmptyBean())
-                    && N.equals(isCircularReferenceSupported(), other.isCircularReferenceSupported()) && N.equals(getIndentation(), other.getIndentation())
-                    && N.equals(getPropNamingPolicy(), other.getPropNamingPolicy()) && N.equals(tagByPropertyName, other.tagByPropertyName)
-                    && N.equals(writeTypeInfo, other.writeTypeInfo);
+        if (!super.equals(obj)) {
+            return false;
         }
 
-        return false;
+        final XmlSerConfig other = (XmlSerConfig) obj;
+        return tagByPropertyName == other.tagByPropertyName && writeTypeInfo == other.writeTypeInfo;
     }
 
     /**

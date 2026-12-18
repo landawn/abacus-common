@@ -366,6 +366,27 @@ public class GuavaHasherTest extends TestBase {
     // ---- deep review 2026-11-02b G002 end ----
 
     @Test
+    public void growingBulkInputsReuseScratchSpaceAndHashOnlyTheWrittenBytes() {
+        final GuavaHasher.ByteHasher hasher = (GuavaHasher.ByteHasher) Hashing.sha256().newHasher();
+        final com.google.common.hash.Hasher expected = com.google.common.hash.Hashing.sha256().newHasher();
+
+        for (int length = 16; length <= 600; length++) {
+            final String part = "λ".repeat(length);
+            if (length % 2 == 0) {
+                hasher.put(part);
+            } else {
+                hasher.put(part.toCharArray());
+            }
+            expected.putUnencodedChars(part);
+            if (length == 17) {
+                assertSame(hasher.getCharBuffer(length), hasher.getCharBuffer(length + 1));
+            }
+        }
+
+        assertEquals(expected.hash(), hasher.hash());
+    }
+
+    @Test
     public void testByteHasherReusesAndClearsCharBufferAcrossRepeatedBulkPuts() throws Exception {
         final String part1 = "A".repeat(600);
         final String part2 = "B\u03bb\uD83D\uDE00".repeat(300);

@@ -31,6 +31,21 @@ public class TriIteratorTest extends TestBase {
     }
 
     @Test
+    public void testZipDefaultsWithSharedConsumption() {
+        final TriIterator<Integer, String, Boolean> equal = TriIterator.zip(new Integer[] { 1, 2 }, new String[] { "a", "b" }, new Boolean[] { false, true },
+                -1, "missing", false);
+        assertEquals(Triple.of(1, "a", false), equal.next());
+        assertEquals(List.of("b2true"), equal.map((n, s, b) -> s + n + b).toList());
+        assertFalse(equal.hasNext());
+
+        final TriIterator<Integer, String, Boolean> padded = TriIterator.zip(new Integer[] { 1, 2 }, new String[] { "a" }, new Boolean[0], -1, "missing",
+                false);
+        final List<Triple<Integer, String, Boolean>> triples = new ArrayList<>();
+        padded.forEachRemaining((n, s, b) -> triples.add(Triple.of(n, s, b)));
+        assertEquals(List.of(Triple.of(1, "a", false), Triple.of(2, "missing", false)), triples);
+    }
+
+    @Test
     public void testEmpty() {
         TriIterator<String, Integer, Boolean> iter = TriIterator.empty();
         assertFalse(iter.hasNext());

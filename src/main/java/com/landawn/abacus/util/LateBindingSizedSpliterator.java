@@ -16,16 +16,23 @@
 
 package com.landawn.abacus.util;
 
+import java.util.Objects;
 import java.util.Spliterator;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /** Defers creating an iterator and measuring its exact long size until the first size query, split, or traversal. */
 final class LateBindingSizedSpliterator<T> implements Spliterator<T> {
+    private final int characteristics;
     private Supplier<Spliterator<T>> supplier;
     private Spliterator<T> delegate;
 
     LateBindingSizedSpliterator(final Supplier<Spliterator<T>> supplier) {
+        this(0, supplier);
+    }
+
+    LateBindingSizedSpliterator(final int additionalCharacteristics, final Supplier<Spliterator<T>> supplier) {
+        characteristics = Spliterator.SIZED | Spliterator.SUBSIZED | additionalCharacteristics;
         this.supplier = supplier;
     }
 
@@ -41,7 +48,7 @@ final class LateBindingSizedSpliterator<T> implements Spliterator<T> {
     @Override
     public int characteristics() {
         // Streams inspect characteristics when constructed. Measuring the source here would bind it too early.
-        return Spliterator.SIZED | Spliterator.SUBSIZED;
+        return characteristics;
     }
 
     @Override
@@ -56,11 +63,13 @@ final class LateBindingSizedSpliterator<T> implements Spliterator<T> {
 
     @Override
     public boolean tryAdvance(final Consumer<? super T> action) {
+        Objects.requireNonNull(action);
         return bind().tryAdvance(action);
     }
 
     @Override
     public void forEachRemaining(final Consumer<? super T> action) {
+        Objects.requireNonNull(action);
         bind().forEachRemaining(action);
     }
 }

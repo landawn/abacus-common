@@ -381,7 +381,9 @@ public class DeepReview20261130G24Test extends TestBase {
     // and the stream is closed exactly once - on the shared pool, an inline executor and a one-thread executor.
     @Test
     public void testCallbackFailuresMatchTheSequentialStream() {
-        final int[] a = new int[40];
+        // With four equal slices, the second starts at 17. Iterator splitting
+        // can also give that value to a worker as its first element.
+        final int[] a = new int[68];
 
         for (int i = 0; i < a.length; i++) {
             a[i] = i;
@@ -430,7 +432,8 @@ public class DeepReview20261130G24Test extends TestBase {
                 ops.add(st -> st.toMap(x -> failing.test(x) ? x : 0, x -> x, Integer::sum, HashMap::new));
                 ops.add(st -> st.groupTo(x -> failing.test(x) ? x : 0, java.util.stream.Collectors.counting(), HashMap::new));
                 ops.add(st -> st.reduce(0, (x, y) -> failing.test(y) ? x + y : 0));
-                ops.add(st -> st.reduce((x, y) -> failing.test(y) ? Math.max(x, y) : 0));
+                // Without an identity, the first element of a slice is the left operand.
+                ops.add(st -> st.reduce((x, y) -> failing.test(x) && failing.test(y) ? Math.max(x, y) : 0));
                 ops.add(st -> st.collect(IntList::new, (l, x) -> l.add(failing.test(x) ? x : 0), IntList::addAll));
                 ops.add(st -> st.anyMatch(x -> !failing.test(x)));
                 ops.add(st -> st.allMatch(failing::test));

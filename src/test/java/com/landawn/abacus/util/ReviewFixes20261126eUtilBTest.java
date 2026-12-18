@@ -179,9 +179,10 @@ public class ReviewFixes20261126eUtilBTest extends TestBase {
                     throw new IOException("available failed");
                 }
             }) {
+                // This subclass simulates a channel failure in the otherwise plain-file seek path.
                 // r151: returned 10 with the channel left at 10, so the read-and-discard fallback skipped 10 more
                 // and the next byte read was 20.
-                final IOException e = assertThrows(IOException.class, () -> IOUtil.skip(in, 10));
+                final IOException e = assertThrows(IOException.class, () -> IOUtil.skipBytes(in, 10, true));
 
                 assertEquals("available failed", e.getMessage());
                 assertEquals(1, e.getSuppressed().length);
@@ -211,7 +212,7 @@ public class ReviewFixes20261126eUtilBTest extends TestBase {
                     throw new IOException("available failed");
                 }
             }) {
-                assertEquals(10, IOUtil.skip(in, 10));
+                assertEquals(10, IOUtil.skipBytes(in, 10, true));
                 assertEquals(10, in.read());
             }
         } finally {

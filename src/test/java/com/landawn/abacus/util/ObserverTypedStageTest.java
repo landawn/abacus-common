@@ -1,6 +1,7 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -64,6 +65,101 @@ public class ObserverTypedStageTest extends TestBase {
             InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> method.invoke(stale, arguments), method.toString());
             assertInstanceOf(IllegalStateException.class, failure.getCause(), method.toString());
         }
+    }
+
+    @Test
+    void deepSkipAndLimitChainsKeepOneSourceRange() {
+        final Observer<Integer> chain = Observer.of(List.of(1));
+        final int depth = 10_000;
+        for (int i = 0; i < depth; i++) {
+            chain.skip(1).limit(2L * depth - i);
+        }
+        chain.limit(1);
+
+        final List<Object> delivered = new java.util.ArrayList<>();
+        final AtomicInteger completed = new AtomicInteger();
+        chain.dispatcher.append(new Observer.Dispatcher<>() {
+            @Override
+            public void onNext(final Object value) {
+                delivered.add(value);
+            }
+
+            @Override
+            public void onComplete() {
+                completed.incrementAndGet();
+            }
+        });
+
+        // Dispatch directly to detect a stack overflow on the test thread.
+        assertFalse(chain.dispatcher.isLimitReached());
+        for (int i = 0; i < depth + 2; i++) {
+            chain.dispatcher.onNext(i);
+        }
+        assertTrue(chain.dispatcher.isLimitReached());
+        chain.dispatcher.onComplete();
+        assertEquals(List.of(depth), delivered);
+        assertEquals(1, completed.get());
+    }
+
+    @Test
+    void skippedItemsStillCountTowardsAnEarlierLimit() throws Exception {
+        final AtomicInteger read = new AtomicInteger();
+        final Observer<Integer> source = Observer.of(List.of(1, 2, 3, 4, 5)).map(value -> {
+            read.incrementAndGet();
+            return value;
+        });
+        assertEquals(List.of(), collect(source.skip(1).limit(2).skip(Long.MAX_VALUE)));
+        assertEquals(3, read.get());
+        assertEquals(List.of(3, 4), collect(Observer.of(List.of(1, 2, 3, 4, 5)).skip(1).limit(4).skip(1).limit(2)));
+        assertEquals(List.of(), collect(Observer.of(List.of(1, 2, 3)).skip(1).limit(0)));
+    }
+
+    @Test
+    void deepMapAndFilterChainsDoNotConsumeOneStackFramePerOperator() {
+        Observer<Integer> chain = Observer.of(List.of(1));
+        final int depth = 10_000;
+        for (int i = 0; i < depth; i++) {
+            chain = chain.map(n -> n + 1).filter(n -> n > 0);
+        }
+        final List<Object> delivered = new java.util.ArrayList<>();
+        final AtomicInteger completed = new AtomicInteger();
+
+        // Exercise dispatch on this thread so an overflow is reported directly by the test.
+        chain.dispatcher.append(new Observer.Dispatcher<>() {
+            @Override
+            public void onNext(Object value) {
+                delivered.add(value);
+            }
+
+            @Override
+            public void onComplete() {
+                completed.incrementAndGet();
+            }
+        });
+        chain.dispatcher.onNext(1);
+        chain.dispatcher.onNext(-1);
+        chain.dispatcher.onComplete();
+        assertEquals(List.of(depth + 1), delivered);
+        assertEquals(1, completed.get());
+    }
+
+    @Test
+    void consecutiveTransformationsKeepNullsAndRespectStatefulBoundaries() throws Exception {
+        final AtomicInteger mapped = new AtomicInteger();
+        final Observer<String> chain = Observer.of(List.of(0, 1, 2, 3, 4))
+                .map(n -> n == 1 || n == 3 ? null : n.toString())
+                .filter(value -> !"0".equals(value))
+                .map(value -> {
+                    mapped.incrementAndGet();
+                    return value;
+                })
+                .distinct()
+                .skip(1)
+                .map(value -> "[" + value + "]")
+                .filter(value -> true)
+                .limit(1);
+        assertEquals(List.of("[2]"), collect(chain));
+        assertEquals(2, mapped.get());
     }
 
     @Test
@@ -165,6 +261,32 @@ public class ObserverTypedStageTest extends TestBase {
         void initializeDirectly() {
             addSubscriptionAction(() -> initialized++);
         }
+    }
+
+    @Test
+    void customHeadSeesEveryAppendAndAnIncompleteAppendSealsThePreviousType() {
+        final AtomicInteger appends = new AtomicInteger();
+        final RuntimeException failure = new IllegalStateException("custom append");
+        final Observer<Integer> source = new Observer<Integer>(new Observer.Dispatcher<>() {
+            @Override
+            public void append(Observer.Dispatcher<Object> step) {
+                super.append(step);
+                if (appends.incrementAndGet() == 3) {
+                    throw failure;
+                }
+            }
+        }) {
+            @Override
+            public void observe(Consumer<? super Integer> action, Consumer<? super Exception> error, Runnable complete) {
+                throw new AssertionError("unreachable");
+            }
+        };
+
+        final Observer<String> stage = source.map(Object::toString).filter(value -> true);
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> stage.map(String::length)));
+        assertEquals(3, appends.get());
+        assertThrows(IllegalStateException.class, () -> stage.limit(1));
+        assertThrows(IllegalStateException.class, () -> source.skip(1));
     }
 
     @Test

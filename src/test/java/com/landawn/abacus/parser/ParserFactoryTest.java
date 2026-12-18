@@ -8,6 +8,19 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.Reader;
+import java.io.StringReader;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+
 import org.junit.jupiter.api.Test;
 
 import com.esotericsoftware.kryo.Kryo;
@@ -15,6 +28,7 @@ import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
 
 public class ParserFactoryTest extends TestBase {
 
@@ -141,6 +155,105 @@ public class ParserFactoryTest extends TestBase {
         assertNotNull(ParserFactory.createXmlParser());
         assertNotNull(ParserFactory.createXmlParser(new XmlSerConfig(), new XmlDeserConfig()));
         assertNotNull(ParserFactory.createXmlParser(null, null));
+    }
+
+    @Test
+    public void plainXmlDoesNotLoadTheCompactJsonParser() throws Throwable {
+        // Use only the library and JDK classes, independent of previous parser initializations in this VM.
+        final URL parserRoot = AbstractXmlParser.class.getProtectionDomain().getCodeSource().getLocation();
+        final URL apiRoot = XmlParser.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader isolated = new URLClassLoader(new URL[] { parserRoot, apiRoot }, ClassLoader.getPlatformClassLoader()) {
+            @Override
+            protected Class<?> findClass(final String name) throws ClassNotFoundException {
+                if (name.equals(AbstractXmlParser.CompactJsonParser.class.getName())) {
+                    throw new AssertionError("Plain XML should not need the embedded JSON parser");
+                }
+
+                return super.findClass(name);
+            }
+        }) {
+            // Looking up a single signature avoids resolving every optional codec in the factory's public API.
+            final Class<?> factory = Class.forName(ParserFactory.class.getName(), true, isolated);
+            final Class<?> xml = Class.forName(XmlParser.class.getName(), true, isolated);
+            final MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+            final Object parser = lookup.findStatic(factory, "createXmlParser", MethodType.methodType(xml)).invoke();
+
+            assertEquals("<map><a>42</a></map>",
+                    lookup.findVirtual(xml, "serialize", MethodType.methodType(String.class, Object.class)).invoke(parser, Map.of("a", 42)));
+        }
+    }
+
+    @Test
+    public void jdkStaxLeavesBorrowedInputOpenAtPrematureEof() throws Throwable {
+        // XMLInputFactory discovers providers using the context loader. The JDK provider closes
+        // its source at EOF, unlike Woodstox on the normal test classpath.
+        final URL parserRoot = AbstractXmlParser.class.getProtectionDomain().getCodeSource().getLocation();
+        final URL apiRoot = XmlParser.class.getProtectionDomain().getCodeSource().getLocation();
+        final Thread thread = Thread.currentThread();
+        final ClassLoader original = thread.getContextClassLoader();
+        try (URLClassLoader isolated = new URLClassLoader(new URL[] { parserRoot, apiRoot }, ClassLoader.getPlatformClassLoader())) {
+            thread.setContextClassLoader(isolated);
+            final Class<?> factory = Class.forName(ParserFactory.class.getName(), true, isolated);
+            final Class<?> xml = Class.forName(XmlParser.class.getName(), true, isolated);
+            final MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+            final var readBytes = lookup.findVirtual(xml, "deserialize", MethodType.methodType(Object.class, InputStream.class, Class.class));
+            final var readText = lookup.findVirtual(xml, "deserialize", MethodType.methodType(Object.class, Reader.class, Class.class));
+
+            for (final String method : List.of("createXmlParser", "createAbacusXmlParser")) {
+                final Object parser = lookup.findStatic(factory, method, MethodType.methodType(xml)).invoke();
+
+                for (final String truncated : List.of("", "<map>")) {
+                    final InputStream input = new ByteArrayInputStream(truncated.getBytes(StandardCharsets.UTF_8)) {
+                        @Override
+                        public void close() throws IOException {
+                            throw new IOException("closed a borrowed stream");
+                        }
+                    };
+                    final Reader reader = new StringReader(truncated) {
+                        @Override
+                        public void close() {
+                            throw new IllegalStateException("closed a borrowed reader");
+                        }
+                    };
+
+                    // Compare by name because the exception class also belongs to the isolated loader.
+                    assertEquals(ParsingException.class.getName(),
+                            assertThrows(RuntimeException.class, () -> readBytes.invoke(parser, input, Map.class)).getClass().getName());
+                    assertEquals(ParsingException.class.getName(),
+                            assertThrows(RuntimeException.class, () -> readText.invoke(parser, reader, Map.class)).getClass().getName());
+                }
+            }
+        } finally {
+            thread.setContextClassLoader(original);
+        }
+    }
+
+    @Test
+    public void embeddedJsonDefaultsAreSharedAcrossXmlParsersAndIsolatedFromCustomOptions() {
+        final AbstractXmlParser parser = (AbstractXmlParser) ParserFactory.createXmlStAXParser();
+        final AbstractXmlParser other = (AbstractXmlParser) ParserFactory.createAbacusXmlStAXParser();
+
+        assertSame(parser.getJSC(null), other.getJSC(new XmlSerConfig()));
+
+        for (final boolean cycles : new boolean[] { false, true }) {
+            for (final boolean failOnEmpty : new boolean[] { false, true }) {
+                final XmlSerConfig config = new XmlSerConfig().setCircularReferenceSupported(cycles).setFailOnEmptyBean(failOnEmpty);
+                final JsonSerConfig defaults = parser.getJSC(config);
+
+                assertSame(defaults, other.getJSC(config));
+                assertTrue(defaults instanceof ParserUtil.XmlEmbeddedJsonConfig);
+                assertEquals(cycles, defaults.isCircularReferenceSupported());
+                assertEquals(failOnEmpty, defaults.isFailOnEmptyBean());
+
+                final JsonSerConfig custom = other.getJSC(config.setWriteLongAsString(true));
+                assertNotSame(defaults, custom);
+                assertTrue(custom instanceof ParserUtil.XmlEmbeddedJsonConfig);
+                assertTrue(custom.isWriteLongAsString());
+                assertEquals(cycles, custom.isCircularReferenceSupported());
+                assertEquals(failOnEmpty, custom.isFailOnEmptyBean());
+                assertSame(defaults, parser.getJSC(config.setWriteLongAsString(false)));
+            }
+        }
     }
 
     @Test

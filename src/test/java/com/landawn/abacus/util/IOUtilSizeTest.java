@@ -16,6 +16,29 @@ import com.landawn.abacus.exception.UncheckedIOException;
 
 public class IOUtilSizeTest extends IOUtilTestSupport {
 
+    @Test
+    public void defaultSizeChecksExistenceOnlyOnce() {
+        class CountingFile extends File {
+            int checks;
+
+            CountingFile(final File file) {
+                super(file.getPath());
+            }
+
+            @Override
+            public boolean exists() {
+                checks++;
+                return super.exists();
+            }
+        }
+        final CountingFile file = new CountingFile(tempFile);
+        assertEquals(tempFile.length(), IOUtil.sizeOf(file));
+        assertEquals(1, file.checks);
+        final CountingFile directory = new CountingFile(tempFolder.toFile());
+        assertTrue(IOUtil.sizeOfDirectory(directory) > 0);
+        assertEquals(1, directory.checks);
+    }
+
     // sizeOf
 
     @Test

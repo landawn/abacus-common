@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -792,12 +793,7 @@ public class DeepReview20261130SeqPerfStagesTest extends TestBase {
         }
     }
 
-    /**
-     * Copy of SeqStreamAlignment20261129Test#activeMapMultiEmitterDropsValuesAfterBufferedClose with its pinned assertion
-     * changed (round 10, P9): close() now clears the buffer (as Stream.mapMulti) instead of detaching it, so the list that
-     * was the buffer is empty afterwards instead of still holding the value emitted before the close. The value emitted
-     * after the close is still dropped.
-     */
+    /** Closing an active mapper releases the backing storage even before the producer can resume. */
     @Test
     public void testP9_activeMapMultiEmitterDropsValuesAfterBufferedClose() throws Exception {
         final CountDownLatch emitting = new CountDownLatch(1);
@@ -806,6 +802,9 @@ public class DeepReview20261130SeqPerfStagesTest extends TestBase {
         final Seq<Integer, InterruptedException> mapped = Seq.<Integer, InterruptedException> of(0, 1).mapMulti((x, emit) -> {
             emit.accept(x);
             if (x == 1) {
+                for (int i = 0; i < 50_000; i++) {
+                    emit.accept(x);
+                }
                 emitting.countDown();
                 if (resume.await(10, TimeUnit.SECONDS)) {
                     emit.accept(2);
@@ -813,14 +812,16 @@ public class DeepReview20261130SeqPerfStagesTest extends TestBase {
                 }
             }
         });
-        final List<?> original = (List<?>) readField(mapped.iteratorEx(), "buffer");
+        final AtomicReference<?> storage = (AtomicReference<?>) readField(readField(mapped.iteratorEx(), "buffer"), "values");
         try (Seq<Integer, InterruptedException> buffered = mapped.buffered()) {
             assertEquals(Integer.valueOf(0), buffered.iteratorEx().next());
             assertTrue(emitting.await(5, TimeUnit.SECONDS));
+            assertTrue(((Object[]) storage.get()).length >= 50_000);
             buffered.close();
+            assertNull(storage.get());
             resume.countDown();
             assertTrue(finished.await(5, TimeUnit.SECONDS));
-            assertEquals(List.of(), original); // (round 10, P9) was List.of(1): the buffer used to be detached, not cleared
+            assertNull(storage.get());
         } finally {
             resume.countDown();
         }

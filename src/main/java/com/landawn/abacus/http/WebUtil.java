@@ -48,7 +48,7 @@ import com.landawn.abacus.util.cs;
  *
  * @see HttpRequest
  * @see OkHttpRequest
- * @see CurlInterceptor
+ * @see #createCurlLoggingOkHttpRequest(String, Consumer)
  */
 public final class WebUtil {
 
@@ -112,9 +112,8 @@ public final class WebUtil {
             "--cookie", "-b", "--upload-file", "-T", "--json", "-G", "--get");
 
     /**
-     * Options that take an argument but do not change the HTTP request that is issued (proxying,
-     * output, TLS material, timing, retries, tracing). The option is ignored and its argument is
-     * consumed with it, so that argument can never be mistaken for the request URL or the body.
+     * Options ignored together with their arguments. Consume the argument even when it looks like
+     * a URL or a request body option.
      */
     private static final Set<String> IGNORED_OPTIONS_WITH_ARGUMENT = Set.of("-x", "--proxy", "-o", "--output", "-c", "--cookie-jar", "-D", "--dump-header",
             "--cacert", "--cert", "--key", "-m", "--max-time", "--connect-timeout", "--retry", "--retry-delay", "--retry-max-time", "-w", "--write-out",
@@ -153,11 +152,18 @@ public final class WebUtil {
         final Set<String> headerOptionNames = new HashSet<>();
         final Set<String> agentOptionHeaderNames = new HashSet<>();
         final List<String> bodyParts = new ArrayList<>();
-        boolean hasDataOption = false;
         boolean hasHeadOption = false;
 
         for (int i = 0, size = tokens.size(); i < size; i++) {
             String token = tokens.get(i);
+
+            if (!token.startsWith("-")) {
+                if (Strings.startsWithIgnoreCase(token, "https://") || Strings.startsWithIgnoreCase(token, "http://")) {
+                    url = acceptUrl(url, token);
+                }
+
+                continue;
+            }
 
             // cURL short-option clustering: -sSL == -s -S -L, and the first argument-taking letter
             // takes the rest of the token (-sXPOST == -s -XPOST) or the next token (-sX POST). Peel
@@ -185,10 +191,12 @@ public final class WebUtil {
                 continue;
             }
 
-            checkSupportedOption(token, curl);
+            checkSupportedOption(token);
 
             final String inlineBody = extractInlineDataValue(token);
             final String inlineMethod = extractInlineRequestMethod(token);
+            final String inlineHeader = extractInlineHeaderValue(token);
+            final String inlineValue = extractInlineHeaderOptionValue(token);
             final String ignoredOptionWithArgument = findIgnoredOptionWithArgument(token);
 
             if (ignoredOptionWithArgument != null) {
@@ -224,16 +232,12 @@ public final class WebUtil {
                     throw new IllegalArgumentException("Missing URL after " + token);
                 }
 
-                url = acceptUrl(url, urlValue, curl);
-            } else if (Strings.startsWithIgnoreCase(token, "https://") || Strings.startsWithIgnoreCase(token, "http://")) {
-                url = acceptUrl(url, token, curl);
+                url = acceptUrl(url, urlValue);
             } else if (Strings.equals(token, "-A") || Strings.equals(token, "--user-agent") || Strings.equals(token, "-e") || Strings.equals(token, "--referer")
-                    || extractInlineHeaderOptionValue(token) != null) {
+                    || inlineValue != null) {
                 // -A/-e are exactly what curl puts on the wire as User-Agent/Referer, so they are
                 // reproduced as headers rather than dropped.
                 final boolean referer = token.charAt(1) == 'e' || Strings.startsWith(token, "--referer");
-                final String inlineValue = extractInlineHeaderOptionValue(token);
-
                 if (inlineValue == null && i + 1 >= size) {
                     throw new IllegalArgumentException("Missing argument after " + token);
                 }
@@ -272,9 +276,7 @@ public final class WebUtil {
 
                 addCapturedHeader(headers, headerName, value);
                 agentOptionHeaderNames.add(normalizedName);
-            } else if (Strings.equals(token, "--header") || Strings.equals(token, "-H") || extractInlineHeaderValue(token) != null) {
-                final String inlineHeader = extractInlineHeaderValue(token);
-
+            } else if (Strings.equals(token, "--header") || Strings.equals(token, "-H") || inlineHeader != null) {
                 if (inlineHeader == null && i + 1 >= size) {
                     throw new IllegalArgumentException("Missing header after " + token);
                 }
@@ -283,7 +285,7 @@ public final class WebUtil {
 
                 // Same policy as -d @file: curl would read the headers from that file.
                 if (header.startsWith("@")) {
-                    throw new IllegalArgumentException("File/stdin header references are not supported after " + token);
+                    throw new IllegalArgumentException("File/stdin header references are not supported");
                 }
 
                 final int idx = header.indexOf(':');
@@ -293,7 +295,7 @@ public final class WebUtil {
                     final String headerValue = header.substring(idx + 1).trim();
 
                     if (headerName.isEmpty()) {
-                        throw new IllegalArgumentException("Header name is empty after " + token + ": " + header);
+                        throw new IllegalArgumentException("Header name is empty");
                     }
 
                     if (headerValue.isEmpty()) {
@@ -316,7 +318,7 @@ public final class WebUtil {
                     final String headerName = trimmed.substring(0, trimmed.length() - 1).trim();
 
                     if (headerName.isEmpty()) {
-                        throw new IllegalArgumentException("Header name is empty after " + token + ": " + header);
+                        throw new IllegalArgumentException("Header name is empty");
                     }
 
                     claimHeaderForHeaderOption(headers, headerName, headerOptionNames, agentOptionHeaderNames);
@@ -327,8 +329,7 @@ public final class WebUtil {
                     }
                 }
                 // Anything else (no ':' and no trailing ';') is dropped, as curl itself does.
-            } else if (isDataOptionToken(token)) {
-                hasDataOption = true;
+            } else if (inlineBody != null || token.equals("-d") || token.equals("--data") || token.equals("--data-raw") || token.equals("--data-ascii")) {
                 final String data;
 
                 if (inlineBody != null) {
@@ -344,7 +345,7 @@ public final class WebUtil {
                 final boolean rawData = token.equals("--data-raw") || token.startsWith("--data-raw=");
 
                 if (!rawData && data.startsWith("@")) {
-                    throw new IllegalArgumentException("File/stdin data references are not supported after " + token + "; use --data-raw for literal @ data");
+                    throw new IllegalArgumentException("File/stdin data references are not supported. Use --data-raw for literal @ data");
                 }
 
                 bodyParts.add(data);
@@ -352,29 +353,29 @@ public final class WebUtil {
         }
 
         if (Strings.isEmpty(url)) {
-            throw new IllegalArgumentException("No URL found in curl command: " + curl);
+            throw new IllegalArgumentException("No URL found in curl command");
         }
 
         if (httpMethod == null) {
-            httpMethod = hasHeadOption ? HttpMethod.HEAD : (hasDataOption ? HttpMethod.POST : HttpMethod.GET);
+            httpMethod = hasHeadOption ? HttpMethod.HEAD : (!bodyParts.isEmpty() ? HttpMethod.POST : HttpMethod.GET);
         }
 
         // A name that the command also gives a value is sent with that value, so only an unmatched
         // suppression is something the generated code cannot reproduce.
         removedHeaderNames.values().removeIf(headers::containsHeader);
 
-        return new CurlCommand(url, httpMethod, headers, hasDataOption ? combineDataValues(bodyParts) : null, contentType,
-                new ArrayList<>(removedHeaderNames.values()));
+        final String body = bodyParts.isEmpty() ? null : (bodyParts.size() == 1 ? bodyParts.get(0) : String.join("&", bodyParts));
+
+        return new CurlCommand(url, httpMethod, headers, body, contentType, new ArrayList<>(removedHeaderNames.values()));
     }
 
     /**
      * Rejects an option whose effect this converter cannot reproduce in generated code.
      *
      * @param token the token to inspect
-     * @param curl the full command, for the error message
      * @throws IllegalArgumentException if the token names an unsupported option.
      */
-    private static void checkSupportedOption(final String token, final String curl) throws IllegalArgumentException {
+    private static void checkSupportedOption(final String token) throws IllegalArgumentException {
         final int equalsIndex = token.indexOf('=');
         // -G takes no argument, so in a cluster that it opens (-Gd, -Gs) the rest are further options; the
         // cluster peeling in parseCurlCommand only strips flags that come BEFORE it (-sG).
@@ -383,8 +384,8 @@ public final class WebUtil {
         final String optionName = attachedUnsupportedArgument ? token.substring(0, 2) : (equalsIndex > 0 ? token.substring(0, equalsIndex) : token);
 
         if (UNSUPPORTED_OPTIONS.contains(optionName)) {
-            throw new IllegalArgumentException(
-                    "Unsupported curl option '" + optionName + "': it changes the request in a way this converter cannot reproduce. Command: " + curl);
+            // Commands often contain credentials in option values, headers, URLs or bodies.
+            throw new IllegalArgumentException("Unsupported curl option '" + optionName + "': this converter cannot reproduce its effect on the request");
         }
     }
 
@@ -420,13 +421,12 @@ public final class WebUtil {
      *
      * @param current the URL seen so far, or {@code null}
      * @param candidate the URL token just read
-     * @param curl the full command, for the error message
      * @return {@code candidate}
      * @throws IllegalArgumentException if a URL was already recorded.
      */
-    private static String acceptUrl(final String current, final String candidate, final String curl) throws IllegalArgumentException {
+    private static String acceptUrl(final String current, final String candidate) throws IllegalArgumentException {
         if (current != null) {
-            throw new IllegalArgumentException("Multiple URLs are not supported: '" + current + "' and '" + candidate + "'. Command: " + curl);
+            throw new IllegalArgumentException("Multiple URLs are not supported");
         }
 
         return candidate;
@@ -451,33 +451,23 @@ public final class WebUtil {
         return null;
     }
 
-    /**
-     * Renders the header chain shared by both generators.
-     *
-     * @param command the parsed command
-     * @param indent the per-line indentation prefix
-     * @return the rendered {@code .header(..)} chain; empty when there are no headers
-     */
-    private static String renderHeaders(final CurlCommand command, final String indent) {
-        if (command.headers.isEmpty()) {
-            return Strings.EMPTY;
+    private static void appendHeaders(final StringBuilder sb, final CurlCommand command, final String indent) {
+        for (final Map.Entry<String, Object> header : command.headers.map.entrySet()) {
+            sb.append(indent).append(".header(");
+            appendJavaString(sb, header.getKey()).append(", ");
+            appendJavaString(sb, (String) header.getValue()).append(')');
         }
+    }
 
-        final StringBuilder sb = Objectory.createStringBuilder();
-
-        try {
-            for (final Map.Entry<String, Object> header : command.headers.map.entrySet()) {
-                sb.append(indent)
-                        .append(".header(\"")
-                        .append(escapeJava(header.getKey()))
-                        .append("\", \"")
-                        .append(escapeJava((String) header.getValue()))
-                        .append("\")"); //NOSONAR
-            }
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
+    private static void appendMethod(final StringBuilder sb, final HttpMethod method, final String indent) {
+        sb.append(indent);
+        switch (method) {
+            case GET -> sb.append(".get();");
+            case POST -> sb.append(".post();");
+            case PUT -> sb.append(".put();");
+            case DELETE -> sb.append(".delete();");
+            case HEAD -> sb.append(".head();");
+            default -> sb.append(".execute(HttpMethod.").append(method.name()).append(");");
         }
     }
 
@@ -497,10 +487,9 @@ public final class WebUtil {
 
         // escapeJava keeps a name that carries a line break (or any control character) from breaking
         // the single-line comment this returns.
-        return "  // cURL was told to suppress the header(s) " + escapeJava(Strings.join(command.removedHeaderNames, ", "))
-                + " (-H 'Name:'). The generated builder chain sets no value for them, but neither builder can"
-                + " remove a header, so this HTTP client - or a default the generated code itself has to supply,"
-                + " such as the Content-Type of an attached body - may still send one." + IOUtil.LINE_SEPARATOR_UNIX + IOUtil.LINE_SEPARATOR_UNIX;
+        return "  // cURL was told to suppress the header(s) " + EscapeUtil.escapeJava(Strings.join(command.removedHeaderNames, ", "))
+                + " (-H 'Name:'). The client or generated code may still supply defaults such as Content-Type for an attached body."
+                + IOUtil.LINE_SEPARATOR_UNIX + IOUtil.LINE_SEPARATOR_UNIX;
     }
 
     // Records that an -H names headerName and drops the value an earlier -A/-e captured for it: curl sends its
@@ -560,7 +549,7 @@ public final class WebUtil {
      *       {@code -H 'Name:'} (nothing after the colon) is curl's spelling for <i>suppressing</i> a header:
      *       no {@code .header(..)} call is emitted for it, and the generated code opens with a comment saying
      *       that this client - or, for the {@code Content-Type} of an attached body, the generated code itself -
-     *       may still send one, because neither builder can remove a header. A name that the command also gives
+     *       may still supply a default. A name that the command also gives
      *       a value is sent with that value, as curl does.
      *       A header without {@code :} or a trailing {@code ;} is dropped, as curl does; an empty header
      *       name ({@code -H ': value'}) and a file reference ({@code -H @headers.txt}) are rejected</li>
@@ -595,8 +584,8 @@ public final class WebUtil {
      * {@link IllegalArgumentException} rather than silently dropped, including attached short-option
      * arguments such as {@code -uuser:password} and clustered forms such as {@code -Lu user:password}.
      * A second URL (positional or via {@code --url}) is rejected as well, because curl would issue
-     * one request per URL. Options that do not affect the
-     * request that is issued (for example {@code -L}, {@code --compressed}, {@code -s}) are ignored.
+     * one request per URL. Options such as {@code -L}, {@code --compressed} and {@code -s} are ignored.
+     * Redirect and compression behavior therefore depend on the Java client's configuration.
      * The following options are ignored <i>together with their argument</i>, so that argument can never
      * be mistaken for the URL or the body: {@code -x/--proxy}, {@code -o/--output}, {@code -c/--cookie-jar},
      * {@code -D/--dump-header}, {@code --cacert}, {@code --cert}, {@code --key}, {@code -m/--max-time},
@@ -621,7 +610,8 @@ public final class WebUtil {
      * </ul>
      *
      * <p>The generated code properly escapes special characters in strings using
-     * Java escape sequences. Headers are extracted and added individually. If a
+     * Java escape sequences. Long strings are joined at runtime to stay within the class file's
+     * size limit for a single string constant. Headers are extracted and added individually. If a
      * request body is present <i>and</i> the resolved method accepts one, it is declared as a
      * separate {@code requestBody} variable for readability; otherwise the body is omitted and the
      * generated code carries a comment saying so. Attached data defaults to
@@ -686,11 +676,8 @@ public final class WebUtil {
 
         // Declared only when it will actually be attached, so the generated code has no unused local.
         if (attachBody) {
-            sb.append("  String requestBody = \"")
-                    .append(escapeJava(command.body))
-                    .append("\";")
-                    .append(IOUtil.LINE_SEPARATOR_UNIX)
-                    .append(IOUtil.LINE_SEPARATOR_UNIX);
+            sb.append("  String requestBody = ");
+            appendJavaString(sb, command.body).append(';').append(IOUtil.LINE_SEPARATOR_UNIX).append(IOUtil.LINE_SEPARATOR_UNIX);
         } else if (command.hasBody()) {
             sb.append("  // HttpRequest.body(...) does not support this method. Request body omitted for ")
                     .append(httpMethod.name())
@@ -699,7 +686,9 @@ public final class WebUtil {
                     .append(IOUtil.LINE_SEPARATOR_UNIX);
         }
 
-        sb.append("  HttpRequest.url(\"").append(escapeJava(command.url)).append("\")").append(renderHeaders(command, indent));
+        sb.append("  HttpRequest.url(");
+        appendJavaString(sb, command.url).append(')');
+        appendHeaders(sb, command, indent);
 
         if (attachBody) {
             // HttpRequest otherwise labels a String body as text/plain; curl's data options
@@ -710,19 +699,7 @@ public final class WebUtil {
             sb.append(indent).append(".body(requestBody)");
         }
 
-        if (httpMethod == HttpMethod.GET) {
-            sb.append(indent).append(".get();");
-        } else if (httpMethod == HttpMethod.POST) {
-            sb.append(indent).append(".post();");
-        } else if (httpMethod == HttpMethod.PUT) {
-            sb.append(indent).append(".put();");
-        } else if (httpMethod == HttpMethod.DELETE) {
-            sb.append(indent).append(".delete();");
-        } else if (httpMethod == HttpMethod.HEAD) {
-            sb.append(indent).append(".head();");
-        } else {
-            sb.append(indent).append(".execute(HttpMethod.").append(httpMethod.name()).append(");");
-        }
+        appendMethod(sb, httpMethod, indent);
 
         return sb.toString();
     }
@@ -794,13 +771,15 @@ public final class WebUtil {
             // RequestBody.create(content, mediaType): the reverse order is deprecated in OkHttp 4.
             final String mediaType = command.contentType == null ? HttpHeaders.Values.APPLICATION_URL_ENCODED : command.contentType;
 
-            sb.append("  RequestBody requestBody = RequestBody.create(\"").append(escapeJava(command.body)).append("\", ");
+            sb.append("  RequestBody requestBody = RequestBody.create(");
+            appendJavaString(sb, command.body).append(", ");
             if (mediaType.isEmpty()) {
                 // A body media type makes OkHttp overwrite the explicitly empty header in BridgeInterceptor.
                 // A null media type leaves the captured Content-Type header intact on the wire.
                 sb.append("null");
             } else {
-                sb.append("MediaType.parse(\"").append(escapeJava(mediaType)).append("\")");
+                sb.append("MediaType.parse(");
+                appendJavaString(sb, mediaType).append(')');
             }
             sb.append(");").append(IOUtil.LINE_SEPARATOR_UNIX).append(IOUtil.LINE_SEPARATOR_UNIX);
         } else if (command.hasBody()) {
@@ -811,25 +790,15 @@ public final class WebUtil {
                     .append(IOUtil.LINE_SEPARATOR_UNIX);
         }
 
-        sb.append("  Response response = OkHttpRequest.url(\"").append(escapeJava(command.url)).append("\")").append(renderHeaders(command, indent));
+        sb.append("  Response response = OkHttpRequest.url(");
+        appendJavaString(sb, command.url).append(')');
+        appendHeaders(sb, command, indent);
 
         if (attachBody) {
             sb.append(indent).append(".body(requestBody)");
         }
 
-        if (httpMethod == HttpMethod.GET) {
-            sb.append(indent).append(".get();");
-        } else if (httpMethod == HttpMethod.DELETE) {
-            sb.append(indent).append(".delete();");
-        } else if (httpMethod == HttpMethod.POST) {
-            sb.append(indent).append(".post();");
-        } else if (httpMethod == HttpMethod.PUT) {
-            sb.append(indent).append(".put();");
-        } else if (httpMethod == HttpMethod.HEAD) {
-            sb.append(indent).append(".head();");
-        } else {
-            sb.append(indent).append(".execute(HttpMethod.").append(httpMethod.name()).append(");");
-        }
+        appendMethod(sb, httpMethod, indent);
 
         sb.append(IOUtil.LINE_SEPARATOR_UNIX)
                 .append("  try (response) {")
@@ -839,13 +808,6 @@ public final class WebUtil {
                 .append("  }");
 
         return sb.toString();
-    }
-
-    private static boolean isDataOptionToken(final String token) {
-        // --data-ascii is documented as a plain alias for -d, so it is treated as one here.
-        return Strings.equals(token, "--data-raw") || Strings.equals(token, "--data") || Strings.equals(token, "--data-ascii") || Strings.equals(token, "-d")
-                || Strings.startsWith(token, "--data-raw=") || Strings.startsWith(token, "--data=") || Strings.startsWith(token, "--data-ascii=")
-                || (Strings.startsWith(token, "-d") && token.length() > 2);
     }
 
     private static String extractInlineDataValue(final String token) {
@@ -900,32 +862,6 @@ public final class WebUtil {
         return null;
     }
 
-    private static String combineDataValues(final List<String> bodyParts) {
-        if (bodyParts.isEmpty()) {
-            return Strings.EMPTY;
-        }
-
-        if (bodyParts.size() == 1) {
-            return bodyParts.get(0);
-        }
-
-        final StringBuilder sb = Objectory.createStringBuilder();
-
-        try {
-            for (int i = 0, size = bodyParts.size(); i < size; i++) {
-                if (i > 0) {
-                    sb.append('&');
-                }
-
-                sb.append(bodyParts.get(i));
-            }
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
-        }
-    }
-
     private static boolean supportsHttpRequestBodyBuilder(final HttpMethod httpMethod) {
         return httpMethod == HttpMethod.POST || httpMethod == HttpMethod.PUT || httpMethod == HttpMethod.PATCH || httpMethod == HttpMethod.DELETE
                 || httpMethod == HttpMethod.OPTIONS;
@@ -935,8 +871,27 @@ public final class WebUtil {
         return httpMethod != HttpMethod.GET && httpMethod != HttpMethod.HEAD;
     }
 
-    private static String escapeJava(final String str) {
-        return EscapeUtil.escapeJava(str);
+    private static StringBuilder appendJavaString(final StringBuilder sb, final String value) {
+        // Class files store up to 65,535 modified UTF-8 bytes per constant, at most three per UTF-16
+        // code unit. Keep a byte to spare and use join because javac folds '+' back into one constant.
+        final int maxChunkLength = 21_844;
+
+        if (value.length() <= maxChunkLength) {
+            return sb.append('"').append(EscapeUtil.escapeJava(value)).append('"');
+        }
+
+        sb.append("String.join(\"\"");
+        for (int start = 0; start < value.length();) {
+            int end = start + Math.min(maxChunkLength, value.length() - start);
+            if (end < value.length() && Character.isHighSurrogate(value.charAt(end - 1))) {
+                end--;
+            }
+
+            sb.append(", \"").append(EscapeUtil.escapeJava(value.substring(start, end))).append('"');
+            start = end;
+        }
+
+        return sb.append(')');
     }
 
     /**
@@ -946,7 +901,8 @@ public final class WebUtil {
     private static List<String> parseCurl(final String curl) throws IllegalArgumentException {
         N.checkArgNotEmpty(curl, cs.curl);
 
-        final String str = curl.trim();
+        // The final whitespace may be escaped data or part of a backslash-newline continuation.
+        final String str = curl.stripLeading();
         N.checkArgument(str.length() >= 4 && str.regionMatches(true, 0, "curl", 0, 4) && (str.length() == 4 || Character.isWhitespace(str.charAt(4))),
                 "Input curl script does not start with the 'curl' command");
 
@@ -959,7 +915,7 @@ public final class WebUtil {
         // Position of an unquoted, unescaped '$' that a following quote would turn into bash's $'...' or $"..." quoting; -1 otherwise.
         int pendingDollar = -1;
 
-        for (int i = 0; i < len; i++) {
+        for (int i = 4; i < len; i++) {
             final char ch = str.charAt(i);
 
             if (quote == '\'') {
@@ -1067,40 +1023,37 @@ public final class WebUtil {
     /**
      * Creates an OkHttpRequest configured to log cURL commands for each HTTP request.
      *
-     * <p>This method creates an OkHttpRequest with a {@link CurlInterceptor} that
-     * automatically generates and logs the equivalent cURL command for each HTTP
-     * request made through the returned request object. This is extremely useful for:</p>
-     * <ul>
-     *   <li>Debugging API calls by reproducing them in a shell</li>
-     *   <li>Sharing reproducible API calls with team members or support</li>
-     *   <li>Documenting API usage in development logs</li>
-     *   <li>Testing API calls outside of the application</li>
-     * </ul>
+     * <p>An interceptor passes the generated command to {@code logHandler} for each request
+     * made through the returned {@link OkHttpRequest}.</p>
      *
      * <p>The generated cURL commands use single quotes (') by default as the quote
      * character. To use a different quote character, see
      * {@link #createCurlLoggingOkHttpRequest(String, char, Consumer)}.</p>
      *
-     * <p>The interceptor is added to a new {@code OkHttpClient} instance specifically
-     * created for this request, ensuring the logging doesn't affect other clients.</p>
+     * <p>Only this derived client logs the commands. It shares the default connection pool and dispatcher.
+     * The handler receives unredacted headers, URLs and body data. Remove credentials and other private
+     * data before writing commands to a log or sharing them.</p>
+     *
+     * <p>Only replayable, non-duplex text bodies with a known length of at most 1 MiB are captured.
+     * Encoded and recognized binary payloads are excluded. Unknown or excessive sizes produce an
+     * omission comment in the log. The actual request still sends the original body.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Create request with cURL logging
      * OkHttpRequest request = WebUtil.createCurlLoggingOkHttpRequest(
      *     "http://localhost:18080",
-     *     curl -> logger.debug("cURL command: {}", curl)
+     *     System.out::println
      * );
      *
      * // When you make a request, it will log the cURL equivalent
-     * request.header("Authorization", "Bearer token123")
-     *        .header("Content-Type", "application/json")
-     *        .jsonBody(requestData)
+     * request.header("Content-Type", "application/json")
+     *        .jsonBody("{\"key\":\"value\"}")
      *        .post(String.class);
      *
      * // The logHandler receives the command on a single line (framed by line breaks), with the
      * // URL as OkHttp normalized it and the header names in OkHttp's lower-case form:
-     * // curl -X POST 'http://localhost:18080/' --globoff -H 'authorization: Bearer token123' -H 'content-type: application/json' --data-raw '{"key":"value"}'
+     * // curl -X POST 'http://localhost:18080/' --globoff -H 'content-type: application/json' --data-raw '{"key":"value"}'
      * }</pre>
      *
      * @param url the base URL for the HTTP request, must not be {@code null}
@@ -1109,12 +1062,9 @@ public final class WebUtil {
      * @return an OkHttpRequest configured with cURL logging interceptor
      * @throws IllegalArgumentException if {@code url} is {@code null} or empty, or if {@code logHandler} is {@code null}.
      * @see #createCurlLoggingOkHttpRequest(String, char, Consumer)
-     * @see CurlInterceptor
      * @see <a href="https://github.com/mrmike/Ok2Curl">Ok2Curl - OkHttp to cURL converter</a>
      */
     public static OkHttpRequest createCurlLoggingOkHttpRequest(final String url, final Consumer<? super String> logHandler) throws IllegalArgumentException {
-        N.checkArgNotNull(logHandler, cs.logHandler);
-
         return createCurlLoggingOkHttpRequest(url, CurlInterceptor.DEFAULT_QUOTE_CHAR, logHandler);
     }
 
@@ -1136,7 +1086,8 @@ public final class WebUtil {
      * <ul>
      *   <li>URL</li>
      *   <li>Header values</li>
-     *   <li>Request body data</li>
+     *   <li>Captured request body data, subject to the same 1 MiB limit and exclusions as
+     *       {@link #createCurlLoggingOkHttpRequest(String, Consumer)}</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1165,7 +1116,6 @@ public final class WebUtil {
      * @throws IllegalArgumentException if {@code url} is {@code null} or empty, {@code quoteChar} is neither a single nor a double
      *         quote, or {@code logHandler} is {@code null}.
      * @see #createCurlLoggingOkHttpRequest(String, Consumer)
-     * @see CurlInterceptor
      */
     public static OkHttpRequest createCurlLoggingOkHttpRequest(final String url, final char quoteChar, final Consumer<? super String> logHandler)
             throws IllegalArgumentException {
@@ -1253,7 +1203,7 @@ public final class WebUtil {
      * @return a formatted cURL command string with line separators, ready for execution
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, {@code url} is {@code null}
      *         or empty, {@code quoteChar} is neither a single nor a double quote, or a header name is
-     *         {@code null}.
+     *         {@code null} or starts with {@code @}.
      * @throws ArithmeticException if a header value is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}
      * @see HttpHeaders#valueOf(String, Object)
      * @see Strings#escapeQuotes(String, char)
@@ -1271,7 +1221,7 @@ public final class WebUtil {
      * Method names containing shell-sensitive characters are quoted and escaped using {@code quoteChar};
      * ordinary alphanumeric method names retain their unquoted spelling.
      * @throws IllegalArgumentException if {@code httpMethod} or {@code url} is null or empty, {@code quoteChar} is neither a single nor a double
-     *         quote, or a header name is {@code null}
+     *         quote, or a header name is {@code null} or starts with {@code @}
      * @throws ArithmeticException if a header value is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}
      */
     static String buildCurlByMethodName(final String httpMethod, final String url, final Map<String, ?> headers, final String body,
@@ -1313,13 +1263,19 @@ public final class WebUtil {
                 if (shellSafeMethod) {
                     sb.append(httpMethod);
                 } else {
-                    sb.append(quoteChar).append(escapeForShellQuote(httpMethod, quoteChar)).append(quoteChar);
+                    appendQuoted(sb, httpMethod, quoteChar);
                 }
                 sb.append(' ');
             }
 
+            // Shell quotes do not stop curl from interpreting a leading '-' as an option.
+            if (url.charAt(0) == '-') {
+                sb.append("--url ");
+            }
+
             // Shell quoting does not disable cURL's own expansion of braces and bracket ranges.
-            sb.append(quoteChar).append(escapeForShellQuote(url, quoteChar)).append(quoteChar).append(" --globoff");
+            appendQuoted(sb, url, quoteChar);
+            sb.append(" --globoff");
 
             // Whether the loop below already put a Content-Type line in the command. The body's fallback type
             // is keyed off this rather than off the header's VALUE: a value test cannot tell an absent field
@@ -1329,10 +1285,10 @@ public final class WebUtil {
             boolean contentTypeEmitted = false;
 
             if (N.notEmpty(headers)) {
-                String headerValue = null;
-
                 for (final Map.Entry<String, ?> e : headers.entrySet()) {
                     N.checkArgNotNull(e.getKey(), "header name");
+                    // Even inside quotes, -H @... asks curl to read headers from a file.
+                    N.checkArgument(!e.getKey().startsWith("@"), "Header name cannot start with '@'");
 
                     if (!contentTypeEmitted && HttpHeaders.Names.CONTENT_TYPE.equalsIgnoreCase(e.getKey())) {
                         contentTypeEmitted = true;
@@ -1340,9 +1296,9 @@ public final class WebUtil {
 
                     // Field-aware: a Collection on Cookie is joined with "; " (RFC 6265 5.4), not with the
                     // ", " of the ordinary list fields, so the emitted -H line is one curl can actually send.
-                    headerValue = HttpHeaders.valueOf(e.getKey(), e.getValue());
-
-                    sb.append(" -H ").append(quoteChar).append(escapeForShellQuote(e.getKey(), quoteChar));
+                    final String headerValue = HttpHeaders.valueOf(e.getKey(), e.getValue());
+                    sb.append(" -H ").append(quoteChar);
+                    appendEscaped(sb, e.getKey(), quoteChar);
 
                     if (Strings.isBlank(headerValue)) {
                         // "Name: " is curl's spelling for *removing* a header, and curl skips the whitespace
@@ -1351,7 +1307,8 @@ public final class WebUtil {
                         // whitespace stripped anyway, so a blank value is written that way too.
                         sb.append(';');
                     } else {
-                        sb.append(": ").append(escapeForShellQuote(headerValue, quoteChar));
+                        sb.append(": ");
+                        appendEscaped(sb, headerValue, quoteChar);
                     }
 
                     sb.append(quoteChar);
@@ -1364,17 +1321,15 @@ public final class WebUtil {
                 // second line for the same field would make the command self-contradictory. Blank rather than
                 // empty on bodyContentType, because "-H 'Content-Type:   '" tells curl to REMOVE the header.
                 if (!contentTypeEmitted && Strings.isNotBlank(bodyContentType)) {
-                    sb.append(" -H ")
-                            .append(quoteChar)
-                            .append(HttpHeaders.Names.CONTENT_TYPE)
-                            .append(": ")
-                            .append(escapeForShellQuote(bodyContentType, quoteChar))
-                            .append(quoteChar);
+                    sb.append(" -H ").append(quoteChar).append(HttpHeaders.Names.CONTENT_TYPE).append(": ");
+                    appendEscaped(sb, bodyContentType, quoteChar);
+                    sb.append(quoteChar);
                 }
 
                 // Shell quoting does not prevent curl's -d option from treating a leading @ as
                 // a file name (or stdin for @-). The captured body is always literal text.
-                sb.append(" --data-raw ").append(quoteChar).append(escapeForShellQuote(body, quoteChar)).append(quoteChar);
+                sb.append(" --data-raw ");
+                appendQuoted(sb, body, quoteChar);
             }
 
             sb.append(IOUtil.LINE_SEPARATOR_UNIX);
@@ -1385,6 +1340,12 @@ public final class WebUtil {
         }
     }
 
+    private static void appendQuoted(final StringBuilder sb, final String value, final char quoteChar) {
+        sb.append(quoteChar);
+        appendEscaped(sb, value, quoteChar);
+        sb.append(quoteChar);
+    }
+
     /**
      * Escapes a value so it survives inside a shell-quoted argument in the generated cURL command.
      *
@@ -1393,36 +1354,30 @@ public final class WebUtil {
      * double quotes the shell still expands {@code $}, {@code `} and processes {@code \}, so those
      * (and {@code "}) are backslash-escaped.</p>
      *
-     * @param str the value to escape; may be {@code null} or empty (returned unchanged)
-     * @param quoteChar the quote character used to wrap the value; a single or double quote
-     * @return the escaped value, safe to place between two {@code quoteChar} characters
+     * @param sb the destination of the escaped text
+     * @param str the value to escape
+     * @param quoteChar the quote character used to wrap the value
      */
-    private static String escapeForShellQuote(final String str, final char quoteChar) {
-        if (Strings.isEmpty(str)) {
-            return str;
-        }
-
+    private static void appendEscaped(final StringBuilder sb, final String str, final char quoteChar) {
+        // Append unchanged runs directly. A logged body can be large, so avoid constructing
+        // a second escaped copy of the entire value before appending it to the command.
+        int start = 0;
         if (quoteChar == '\'') {
-            return str.replace("'", "'\\''");
-        }
-
-        final StringBuilder sb = Objectory.createStringBuilder(str.length() + 16);
-
-        try {
+            int quote;
+            while ((quote = str.indexOf('\'', start)) >= 0) {
+                sb.append(str, start, quote).append("'\\''");
+                start = quote + 1;
+            }
+        } else {
             for (int i = 0, len = str.length(); i < len; i++) {
                 final char ch = str.charAt(i);
-
                 if (ch == '\\' || ch == '"' || ch == '$' || ch == '`') {
-                    sb.append('\\');
+                    sb.append(str, start, i).append('\\');
+                    start = i;
                 }
-
-                sb.append(ch);
             }
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
         }
+        sb.append(str, start, str.length());
     }
 
     /**

@@ -6,16 +6,377 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 
 public class IteratorsCycleTest extends IteratorsTestSupport {
+
+    @Test
+    void bufferedSkipsCanCrossRoundsWithoutTruncatingAWideCycle() {
+        final ObjIterator<Integer> wide = Iterators.cycle(List.of(1, 2), Long.MAX_VALUE);
+        assertEquals(Long.MAX_VALUE, wide.skipBuffered(Long.MAX_VALUE));
+        assertEquals(2, wide.next());
+        assertEquals(Long.MAX_VALUE - 1, wide.skipBuffered(Long.MAX_VALUE));
+        assertFalse(wide.hasNext());
+
+        final AtomicInteger opened = new AtomicInteger();
+        final Iterable<Integer> source = () -> {
+            opened.incrementAndGet();
+            return List.of(1, 2).iterator();
+        };
+        final ObjIterator<Integer> caching = Iterators.cycle(source, 4);
+        assertEquals(0, caching.skipBuffered(8));
+        assertEquals(1, caching.next());
+        assertEquals(0, caching.skipBuffered(8));
+        assertEquals(2, caching.next());
+        assertTrue(caching.hasNext());
+        assertEquals(5, caching.skipBuffered(5));
+        assertEquals(2, caching.next());
+        assertFalse(caching.hasNext());
+        assertEquals(1, opened.get());
+    }
+
+    private static final class MappedSource extends AbstractCollection<Integer> {
+        private ObjIterator<Integer> view;
+        private boolean tested;
+
+        @Override
+        public int size() {
+            return 2;
+        }
+
+        @Override
+        public Iterator<Integer> iterator() {
+            return Iterators.map(List.of(1, 2), value -> {
+                if (!tested) {
+                    tested = true;
+                    assertEquals(-1L, view.repeatedPrefixSize());
+                    assertThrows(IllegalStateException.class, view::next);
+                    assertThrows(IllegalStateException.class, () -> Iterators.advance(view, 1));
+                    assertThrows(IllegalStateException.class, view::count);
+                }
+                return value;
+            });
+        }
+    }
+
+    private static void checkSourceReentry(final List<Integer> expected, final Function<MappedSource, ObjIterator<Integer>> factory) {
+        for (int mode = 0; mode < 4; mode++) {
+            final MappedSource source = new MappedSource();
+            final ObjIterator<Integer> view = factory.apply(source);
+            source.view = view;
+            final List<Integer> actual = new ArrayList<>();
+
+            switch (mode) {
+                case 0 -> {
+                    while (view.hasNext()) {
+                        actual.add(view.next());
+                    }
+                }
+                case 1 -> view.forEachRemaining(actual::add);
+                case 2 -> view.foreachRemaining(actual::add);
+                case 3 -> {
+                    assertEquals(1L, Iterators.advance(view, 1));
+                    actual.add(expected.getFirst());
+                    actual.addAll(view.toList());
+                }
+                default -> throw new AssertionError(mode);
+            }
+
+            assertTrue(source.tested);
+            assertEquals(expected, actual);
+            assertEquals(0L, view.count());
+        }
+    }
+
+    @Test
+    public void aSourceCannotOverwriteAnUncommittedCycleOrRepeatRun() {
+        checkSourceReentry(List.of(1), source -> Iterators.cycleToSize(source, 1));
+        checkSourceReentry(List.of(1, 2, 1, 2), source -> Iterators.cycle(source, 2));
+        checkSourceReentry(List.of(1, 2, 1, 2), source -> Iterators.cycle(source::iterator, 2));
+        checkSourceReentry(List.of(1, 1, 2, 2), source -> Iterators.repeatElements(source, 2));
+        checkSourceReentry(List.of(1), source -> Iterators.repeatElementsToSize(source, 1));
+        checkSourceReentry(List.of(1, 1, 1, 2, 2), source -> Iterators.repeatElementsToSize(source, 5));
+
+        final MappedSource source = new MappedSource();
+        source.view = Iterators.repeatElements(source, 3);
+        assertEquals(6, source.view.count());
+        assertTrue(source.tested);
+    }
+
+    @Test
+    public void aNewRoundCannotBeOpenedTwice() {
+        final class Source extends AbstractCollection<Integer> {
+            private int opened;
+            private ObjIterator<Integer> cycle;
+
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                if (++opened == 2) {
+                    assertThrows(IllegalStateException.class, cycle::next);
+                }
+                return List.of(1, 2).iterator();
+            }
+        }
+
+        for (final boolean sized : List.of(false, true)) {
+            final Source source = new Source();
+            source.cycle = sized ? Iterators.cycleToSize(source, 4) : Iterators.cycle(source, 2);
+            assertEquals(4, source.cycle.count());
+            assertEquals(2, source.opened);
+        }
+    }
+
+    @Test
+    public void sourceReadGuardIsReleasedWhenAnUncommittedReadFails() {
+        final class Source extends AbstractCollection<Integer> {
+            private ObjIterator<Integer> view;
+            private boolean tested;
+
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return new Iterator<>() {
+                    private int cursor;
+
+                    @Override
+                    public boolean hasNext() {
+                        return cursor < 2;
+                    }
+
+                    @Override
+                    public Integer next() {
+                        if (!tested) {
+                            tested = true;
+                            view.next();
+                        }
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return ++cursor;
+                    }
+                };
+            }
+        }
+
+        for (int mode = 0; mode < 5; mode++) {
+            final Source source = new Source();
+            source.view = switch (mode) {
+                case 0 -> Iterators.cycle(source, 2);
+                case 1 -> Iterators.cycle(source::iterator, 2);
+                case 2 -> Iterators.cycleToSize(source, 4);
+                case 3 -> Iterators.repeatElements(source, 2);
+                default -> Iterators.repeatElementsToSize(source, 4);
+            };
+            assertThrows(IllegalStateException.class, source.view::next);
+            assertEquals(mode < 3 ? List.of(1, 2, 1, 2) : List.of(1, 1, 2, 2), source.view.toList());
+        }
+    }
+
+    @Test
+    public void completeRoundsCanBeSkippedWithoutWalkingTheEntireSequence() {
+        final List<Integer> values = List.of(1, 2, 3);
+        final List<Collection<Integer>> sources = List.of(new LinkedList<>(values), new ArrayDeque<>(values), new HashSet<>(values),
+                new LinkedHashSet<>(values), Collections.singleton(null), Set.of(1, 2), Set.of(1, 2, 3));
+
+        for (final Collection<Integer> source : sources) {
+            final int size = source.size();
+            final long rounds = Long.MAX_VALUE / size;
+            final ObjIterator<Integer> finite = Iterators.cycle(source, rounds);
+            assertEquals(size, Iterators.advance(finite, size));
+
+            // Check a single bounded batch first so a missing shortcut fails without hanging the test.
+            final long skipped = finite.advanceBatch(Long.MAX_VALUE);
+            final long remaining = rounds * size - size - skipped;
+            assertTrue(remaining >= 0 && remaining <= size);
+            assertEquals(remaining, finite.count());
+            assertFalse(finite.hasNext());
+
+            final ObjIterator<Integer> sized = Iterators.cycleToSize(source, Long.MAX_VALUE);
+            final long advanced = sized.advanceBatch(Long.MAX_VALUE);
+            assertTrue(advanced >= Long.MAX_VALUE - 2L * size);
+            assertEquals(Long.MAX_VALUE - advanced, sized.count());
+            assertFalse(sized.hasNext());
+
+            if (size > 1) {
+                assertThrows(ArithmeticException.class, () -> Iterators.cycle(source, rounds + 1).count());
+            }
+        }
+    }
+
+    @Test
+    public void skippingWholeRoundsPreservesTheActiveIterator() {
+        for (final boolean sized : List.of(false, true)) {
+            final LinkedList<Integer> list = new LinkedList<>(List.of(1, 2, 3));
+            final ObjIterator<Integer> iter = sized ? Iterators.cycleToSize(list, 30) : Iterators.cycle(list, 10);
+            assertEquals(3, Iterators.advance(iter, 3));
+            list.removeLast();
+            list.removeLast();
+            assertEquals(4, Iterators.advance(iter, 4));
+            // The most recent one-element round leaves its cursor at position one.
+            list.add(4);
+            assertThrows(ConcurrentModificationException.class, iter::next);
+        }
+    }
+
+    @Test
+    public void customAndSnapshotCollectionsStillOpenEachRound() {
+        final AtomicInteger openings = new AtomicInteger();
+        final List<Integer> list = new LinkedList<>(List.of(1, 2)) {
+            @Override
+            public Iterator<Integer> iterator() {
+                openings.incrementAndGet();
+                return super.iterator();
+            }
+        };
+
+        assertEquals(18L, Iterators.cycle(list, 9).count());
+        assertEquals(9, openings.get());
+        assertEquals(14L, Iterators.cycleToSize(list, 14).count());
+        assertEquals(16, openings.get());
+
+        final CopyOnWriteArrayList<Integer> snapshot = new CopyOnWriteArrayList<>(list);
+        final ObjIterator<Integer> cycle = Iterators.cycle(snapshot, 4);
+        snapshot.add(3);
+        assertEquals(11L, cycle.count());
+    }
+
+    @Test
+    public void exactAdvanceRetainsTheSameFailFastCheckAsIndividualReads() {
+        for (final boolean bulk : List.of(false, true)) {
+            final List<Integer> values = new ArrayList<>(List.of(1, 2));
+            final ObjIterator<Integer> cycle = Iterators.cycle(values, 3);
+            if (bulk) {
+                assertEquals(6L, Iterators.advance(cycle, 6));
+            } else {
+                for (int i = 0; i < 6; i++) {
+                    cycle.next();
+                }
+            }
+
+            values.add(3);
+            assertThrows(ConcurrentModificationException.class, cycle::next);
+        }
+
+        final List<Integer> values = new ArrayList<>(List.of(1, 2));
+        final ObjIterator<Integer> cycle = Iterators.cycle(values, 3);
+        assertEquals(6L, Iterators.advance(cycle, 6));
+        assertFalse(cycle.hasNext());
+        values.add(3);
+        assertFalse(cycle.hasNext(), "A cycle that has reported exhaustion stays exhausted");
+    }
+
+    @Test
+    public void cycleSkipsAndCountsLargeRoundTotalsWithoutOverflow() {
+        final long rounds = Long.MAX_VALUE / 2 + 1;
+        for (final List<Integer> list : List.of(new ArrayList<>(List.of(1, 2)), List.of(1, 2), Arrays.asList(1, 2))) {
+            assertThrows(ArithmeticException.class, () -> Iterators.cycle(list, rounds).count());
+            assertEquals(Long.MAX_VALUE, Iterators.cycle(list, rounds).skip(1).count());
+            assertEquals(List.of(2), Iterators.cycle(list, rounds).skip(Long.MAX_VALUE).toList());
+            assertEquals(List.of(2, 1, 2), Iterators.cycle(list).skip(Long.MAX_VALUE).limit(3).toList());
+            assertEquals(List.of(2, 1), Iterators.cycleToSize(list, Long.MAX_VALUE).skip(Long.MAX_VALUE - 2).toList());
+        }
+
+        final List<String> repeated = Collections.nCopies(Integer.MAX_VALUE, "value");
+        assertEquals(2L * Integer.MAX_VALUE, Iterators.cycle(repeated, 2).count());
+        assertEquals(1, Iterators.cycleToSize(repeated, Long.MAX_VALUE).skip(Long.MAX_VALUE - 1).count());
+        assertEquals(Long.MAX_VALUE, Iterators.cycle(Collections.singletonList(1), Long.MAX_VALUE).count());
+    }
+
+    @Test
+    public void cycleOverFixedLengthListStillObservesSet() {
+        final List<Integer> values = Arrays.asList(1, 2);
+        final ObjIterator<Integer> iter = Iterators.cycle(values, 3);
+        assertEquals(1, iter.next());
+        values.set(1, 3);
+        assertEquals(3, iter.next());
+        values.set(0, 4);
+        assertEquals(List.of(4, 3, 4, 3), iter.toList());
+    }
+
+    @Test
+    public void cycleCallbacksUseTheCurrentCursorAcrossRounds() {
+        for (final List<Integer> list : List.of(new ArrayList<>(List.of(1, 2)), List.of(1, 2), new java.util.LinkedList<>(List.of(1, 2)))) {
+            for (final boolean checked : List.of(false, true)) {
+                final ObjIterator<Integer> iter = Iterators.cycle(list, 3);
+                final List<Integer> out = new ArrayList<>();
+                final java.util.function.Consumer<Integer> consume = value -> {
+                    out.add(value);
+                    if (out.size() == 3) {
+                        out.add(iter.next());
+                    } else if (out.size() == 6) {
+                        assertFalse(iter.hasNext());
+                    }
+                };
+
+                if (checked) {
+                    iter.foreachRemaining(consume::accept);
+                } else {
+                    iter.forEachRemaining(consume);
+                }
+
+                assertEquals(List.of(1, 2, 1, 2, 1, 2), out);
+                assertFalse(iter.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void failedTerminalCountCannotReplayAnIncompleteSnapshot() {
+        final IllegalStateException failure = new IllegalStateException("broken source");
+        final ObjIterator<Integer> source = new ObjIterator<>() {
+            private int index;
+            private boolean failed;
+
+            @Override
+            public boolean hasNext() {
+                return index < 3;
+            }
+
+            @Override
+            public Integer next() {
+                if (index == 2 && !failed) {
+                    failed = true;
+                    throw failure;
+                }
+
+                return ++index;
+            }
+        };
+
+        final ObjIterator<Integer> iter = Iterators.cycle(() -> source, 2);
+        assertEquals(1, iter.next());
+        assertEquals(failure, assertThrows(IllegalStateException.class, iter::count));
+        assertFalse(iter.hasNext());
+        assertEquals(0, iter.count());
+        assertEquals(3, source.next());
+    }
 
     // cycle
 

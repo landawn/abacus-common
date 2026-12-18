@@ -1,5 +1,6 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -82,6 +83,30 @@ public class JSONTypeTest extends TestBase {
         assertNull(jsonMapType.valueOf(""));
         assertNull(jsonListType.valueOf(""));
         assertNull(jsonCustomType.valueOf(""));
+    }
+
+    @Test
+    void objectConversionPreservesNamedFormatsInScalarsAndNestedValues() {
+        final byte[] bytes = { 1, 2, 3 };
+        for (final String name : List.of("Base64Encoded", "Bytes", "? extends Base64Encoded")) {
+            final Type<byte[]> scalar = Type.of("JSON<" + name + ">");
+            assertArrayEquals(bytes, scalar.valueOf(bytes));
+            assertArrayEquals(new byte[0], scalar.valueOf(new byte[0]));
+            assertArrayEquals(bytes, scalar.valueOf((Object) "AQID"));
+            assertNull(scalar.valueOf((Object) null));
+            assertNull(scalar.valueOf((Object) ""));
+
+            final Type<List<byte[]>> list = Type.of("JSON<? extends List<" + name + ">>");
+            assertArrayEquals(bytes, list.valueOf(List.of(bytes)).get(0));
+            assertArrayEquals(bytes, list.valueOf(new java.io.StringReader("[\"AQID\"]")).get(0));
+
+            final Type<java.util.Optional<byte[]>> optional = Type.of("JSON<JdkOptional<" + name + ">>");
+            assertArrayEquals(bytes, optional.valueOf(java.util.Optional.of("AQID")).orElseThrow());
+            assertArrayEquals(bytes, optional.valueOf(java.util.Optional.of(bytes)).orElseThrow());
+
+            final Type<Map<String, byte[]>> nested = Type.of("JSON<XML<Map<String, " + name + ">>>");
+            assertArrayEquals(bytes, nested.valueOf(Map.of("k", bytes)).get("k"));
+        }
     }
 
     @Test

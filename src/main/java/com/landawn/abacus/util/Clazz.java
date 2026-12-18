@@ -104,16 +104,14 @@ public final class Clazz {
      * of the two intents it has. Use {@link #MAP} when the {@code Map} interface, not this implementation, is what
      * the receiving API should see.</p>
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<LinkedHashMap<String, Object>> PROPS_MAP = (Class) LinkedHashMap.class;
+    public static final Class<LinkedHashMap<String, Object>> PROPS_MAP = of(LinkedHashMap.class);
 
     /**
      * A constant for {@code Map.class}, typed as {@code Class<Map<String, Object>>}.
      * This refers to the {@code Map} interface, not a specific implementation, so the receiving API chooses the
      * implementation. Use {@link #PROPS_MAP} or {@link #LINKED_HASH_MAP} to ask for a {@code LinkedHashMap}.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<Map<String, Object>> MAP = (Class) Map.class;
+    public static final Class<Map<String, Object>> MAP = of(Map.class);
 
     /**
      * A constant for {@code LinkedHashMap.class}, typed as {@code Class<LinkedHashMap<String, Object>>}.
@@ -121,78 +119,67 @@ public final class Clazz {
      *
      * <p>Identical in value and type to {@link #PROPS_MAP}.</p>
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<LinkedHashMap<String, Object>> LINKED_HASH_MAP = (Class) LinkedHashMap.class;
+    public static final Class<LinkedHashMap<String, Object>> LINKED_HASH_MAP = PROPS_MAP;
 
     /**
      * A constant representing the class type for {@code List<String>}.
      * One of the most commonly used generic list types.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<List<String>> STRING_LIST = (Class) List.class;
+    public static final Class<List<String>> STRING_LIST = of(List.class);
 
     /**
      * A constant representing the class type for {@code List<Integer>}.
      * Commonly used for lists of integer values.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<List<Integer>> INTEGER_LIST = (Class) List.class;
+    public static final Class<List<Integer>> INTEGER_LIST = of(List.class);
 
     /**
      * A constant representing the class type for {@code List<Long>}.
      * Commonly used for lists of long integer values.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<List<Long>> LONG_LIST = (Class) List.class;
+    public static final Class<List<Long>> LONG_LIST = of(List.class);
 
     /**
      * A constant representing the class type for {@code List<Double>}.
      * Commonly used for lists of floating-point values.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<List<Double>> DOUBLE_LIST = (Class) List.class;
+    public static final Class<List<Double>> DOUBLE_LIST = of(List.class);
 
     /**
      * A constant representing the class type for {@code List<Object>}.
      * Used for lists that can contain any type of objects.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<List<Object>> OBJECT_LIST = (Class) List.class;
+    public static final Class<List<Object>> OBJECT_LIST = of(List.class);
 
     /**
      * A constant representing the class type for {@code Set<String>}.
      * Commonly used for unique string collections.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<Set<String>> STRING_SET = (Class) Set.class;
+    public static final Class<Set<String>> STRING_SET = of(Set.class);
 
     /**
      * A constant representing the class type for {@code Set<Integer>}.
      * Commonly used for unique integer collections.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<Set<Integer>> INTEGER_SET = (Class) Set.class;
+    public static final Class<Set<Integer>> INTEGER_SET = of(Set.class);
 
     /**
      * A constant representing the class type for {@code Set<Long>}.
      * Commonly used for unique long integer collections.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<Set<Long>> LONG_SET = (Class) Set.class;
+    public static final Class<Set<Long>> LONG_SET = of(Set.class);
 
     /**
      * A constant representing the class type for {@code Set<Double>}.
      * Commonly used for unique floating-point collections.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<Set<Double>> DOUBLE_SET = (Class) Set.class;
+    public static final Class<Set<Double>> DOUBLE_SET = of(Set.class);
 
     /**
      * A constant representing the class type for {@code Set<Object>}.
      * Used for sets that can contain any type of objects.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public static final Class<Set<Object>> OBJECT_SET = (Class) Set.class;
+    public static final Class<Set<Object>> OBJECT_SET = of(Set.class);
 
     /**
      * Private constructor to prevent instantiation of this utility class.
@@ -202,18 +189,10 @@ public final class Clazz {
     }
 
     /**
-     * Returns a typed Class reference for the specified class.
-     * This method provides a convenient way to cast a class to a more specific generic type,
-     * allowing the compiler to infer generic type parameters without requiring explicit casting.
-     *
-     * <p>This method is particularly useful when working with APIs that accept {@code Class<?>}
-     * parameters but you want to maintain type safety at compile time. The method performs
-     * an unchecked cast internally but provides a cleaner API surface.</p>
-     *
-     * <p><b>Warning:</b> The returned Class object does NOT contain actual type parameter information
-     * due to Java's type erasure. At runtime, {@code ArrayList<String>.class} and
-     * {@code ArrayList<Integer>.class} are the same object. This method only provides compile-time
-     * type checking.</p>
+     * Retypes a raw class token with an unchecked cast. The caller must ensure the
+     * runtime class matches the erasure of the requested type. Type arguments remain
+     * unavailable at runtime, so a cast using the returned token cannot validate
+     * the element types of a collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -244,9 +223,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(Class)
      */
     @MayReturnNull
-    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @SuppressWarnings("unchecked")
     public static <T> Class<T> of(final Class<? super T> targetClass) {
-        return (Class) targetClass;
+        return (Class<T>) targetClass;
     }
 
     /**
@@ -266,9 +245,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<List<T>> ofList() {
-        return (Class) List.class;
+        return of(List.class);
     }
 
     /**
@@ -302,9 +280,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#ofList(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<List<T>> ofList(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) List.class;
+        return of(List.class);
     }
 
     /**
@@ -324,9 +301,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<LinkedList<T>> ofLinkedList() {
-        return (Class) LinkedList.class;
+        return of(LinkedList.class);
     }
 
     /**
@@ -347,9 +323,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<LinkedList<T>> ofLinkedList(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) LinkedList.class;
+        return of(LinkedList.class);
     }
 
     /**
@@ -372,10 +347,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<List<Map<K, V>>> ofListOfMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) List.class;
+        return of(List.class);
     }
 
     /**
@@ -398,10 +372,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<Set<Map<K, V>>> ofSetOfMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) Set.class;
+        return of(Set.class);
     }
 
     /**
@@ -421,9 +394,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Set<T>> ofSet() {
-        return (Class) Set.class;
+        return of(Set.class);
     }
 
     /**
@@ -445,9 +417,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Set<T>> ofSet(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) Set.class;
+        return of(Set.class);
     }
 
     /**
@@ -467,9 +438,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<LinkedHashSet<T>> ofLinkedHashSet() {
-        return (Class) LinkedHashSet.class;
+        return of(LinkedHashSet.class);
     }
 
     /**
@@ -490,9 +460,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<LinkedHashSet<T>> ofLinkedHashSet(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) LinkedHashSet.class;
+        return of(LinkedHashSet.class);
     }
 
     /**
@@ -512,9 +481,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<SortedSet<T>> ofSortedSet() {
-        return (Class) SortedSet.class;
+        return of(SortedSet.class);
     }
 
     /**
@@ -535,9 +503,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<SortedSet<T>> ofSortedSet(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) SortedSet.class;
+        return of(SortedSet.class);
     }
 
     /**
@@ -557,9 +524,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<NavigableSet<T>> ofNavigableSet() {
-        return (Class) NavigableSet.class;
+        return of(NavigableSet.class);
     }
 
     /**
@@ -580,9 +546,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<NavigableSet<T>> ofNavigableSet(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) NavigableSet.class;
+        return of(NavigableSet.class);
     }
 
     /**
@@ -602,9 +567,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<TreeSet<T>> ofTreeSet() {
-        return (Class) TreeSet.class;
+        return of(TreeSet.class);
     }
 
     /**
@@ -645,9 +609,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<TreeSet<T>> ofTreeSet(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) TreeSet.class;
+        return of(TreeSet.class);
     }
 
     /**
@@ -667,9 +630,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Queue<T>> ofQueue() {
-        return (Class) Queue.class;
+        return of(Queue.class);
     }
 
     /**
@@ -690,9 +652,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Queue<T>> ofQueue(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) Queue.class;
+        return of(Queue.class);
     }
 
     /**
@@ -712,9 +673,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Deque<T>> ofDeque() {
-        return (Class) Deque.class;
+        return of(Deque.class);
     }
 
     /**
@@ -735,9 +695,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Deque<T>> ofDeque(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) Deque.class;
+        return of(Deque.class);
     }
 
     /**
@@ -757,9 +716,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<ArrayDeque<T>> ofArrayDeque() {
-        return (Class) ArrayDeque.class;
+        return of(ArrayDeque.class);
     }
 
     /**
@@ -780,9 +738,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<ArrayDeque<T>> ofArrayDeque(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) ArrayDeque.class;
+        return of(ArrayDeque.class);
     }
 
     /**
@@ -802,9 +759,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<ConcurrentLinkedQueue<T>> ofConcurrentLinkedQueue() {
-        return (Class) ConcurrentLinkedQueue.class;
+        return of(ConcurrentLinkedQueue.class);
     }
 
     /**
@@ -825,9 +781,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<ConcurrentLinkedQueue<T>> ofConcurrentLinkedQueue(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) ConcurrentLinkedQueue.class;
+        return of(ConcurrentLinkedQueue.class);
     }
 
     /**
@@ -847,9 +802,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<PriorityQueue<T>> ofPriorityQueue() {
-        return (Class) PriorityQueue.class;
+        return of(PriorityQueue.class);
     }
 
     /**
@@ -870,9 +824,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<PriorityQueue<T>> ofPriorityQueue(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) PriorityQueue.class;
+        return of(PriorityQueue.class);
     }
 
     /**
@@ -892,9 +845,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<LinkedBlockingQueue<T>> ofLinkedBlockingQueue() {
-        return (Class) LinkedBlockingQueue.class;
+        return of(LinkedBlockingQueue.class);
     }
 
     /**
@@ -936,9 +888,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<LinkedBlockingQueue<T>> ofLinkedBlockingQueue(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) LinkedBlockingQueue.class;
+        return of(LinkedBlockingQueue.class);
     }
 
     /**
@@ -958,9 +909,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Collection<T>> ofCollection() {
-        return (Class) Collection.class;
+        return of(Collection.class);
     }
 
     /**
@@ -981,9 +931,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Collection<T>> ofCollection(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) Collection.class;
+        return of(Collection.class);
     }
 
     /**
@@ -1004,9 +953,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<Map<K, V>> ofMap() {
-        return (Class) Map.class;
+        return of(Map.class);
     }
 
     /**
@@ -1030,9 +978,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<Map<K, V>> ofMap(@SuppressWarnings("unused") final Class<K> keyCls, @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) Map.class;
+        return of(Map.class);
     }
 
     /**
@@ -1053,9 +1000,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<LinkedHashMap<K, V>> ofLinkedHashMap() {
-        return (Class) LinkedHashMap.class;
+        return of(LinkedHashMap.class);
     }
 
     /**
@@ -1078,10 +1024,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<LinkedHashMap<K, V>> ofLinkedHashMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) LinkedHashMap.class;
+        return of(LinkedHashMap.class);
     }
 
     /**
@@ -1102,9 +1047,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<SortedMap<K, V>> ofSortedMap() {
-        return (Class) SortedMap.class;
+        return of(SortedMap.class);
     }
 
     /**
@@ -1127,10 +1071,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<SortedMap<K, V>> ofSortedMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) SortedMap.class;
+        return of(SortedMap.class);
     }
 
     /**
@@ -1151,9 +1094,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<NavigableMap<K, V>> ofNavigableMap() {
-        return (Class) NavigableMap.class;
+        return of(NavigableMap.class);
     }
 
     /**
@@ -1176,10 +1118,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<NavigableMap<K, V>> ofNavigableMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) NavigableMap.class;
+        return of(NavigableMap.class);
     }
 
     /**
@@ -1200,9 +1141,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<TreeMap<K, V>> ofTreeMap() {
-        return (Class) TreeMap.class;
+        return of(TreeMap.class);
     }
 
     /**
@@ -1225,10 +1165,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<TreeMap<K, V>> ofTreeMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) TreeMap.class;
+        return of(TreeMap.class);
     }
 
     /**
@@ -1249,9 +1188,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<ConcurrentMap<K, V>> ofConcurrentMap() {
-        return (Class) ConcurrentMap.class;
+        return of(ConcurrentMap.class);
     }
 
     /**
@@ -1274,10 +1212,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<ConcurrentMap<K, V>> ofConcurrentMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) ConcurrentMap.class;
+        return of(ConcurrentMap.class);
     }
 
     /**
@@ -1298,9 +1235,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<ConcurrentHashMap<K, V>> ofConcurrentHashMap() {
-        return (Class) ConcurrentHashMap.class;
+        return of(ConcurrentHashMap.class);
     }
 
     /**
@@ -1340,10 +1276,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<ConcurrentHashMap<K, V>> ofConcurrentHashMap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) ConcurrentHashMap.class;
+        return of(ConcurrentHashMap.class);
     }
 
     /**
@@ -1364,9 +1299,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<BiMap<K, V>> ofBiMap() {
-        return (Class) BiMap.class;
+        return of(BiMap.class);
     }
 
     /**
@@ -1413,9 +1347,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> Class<BiMap<K, V>> ofBiMap(@SuppressWarnings("unused") final Class<K> keyCls, @SuppressWarnings("unused") final Class<V> valueCls) {
-        return (Class) BiMap.class;
+        return of(BiMap.class);
     }
 
     /**
@@ -1435,9 +1368,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Multiset<T>> ofMultiset() {
-        return (Class) Multiset.class;
+        return of(Multiset.class);
     }
 
     /**
@@ -1488,9 +1420,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Class<Multiset<T>> ofMultiset(@SuppressWarnings("unused") final Class<T> eleCls) {
-        return (Class) Multiset.class;
+        return of(Multiset.class);
     }
 
     /**
@@ -1511,9 +1442,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, E> Class<ListMultimap<K, E>> ofListMultimap() {
-        return (Class) ListMultimap.class;
+        return of(ListMultimap.class);
     }
 
     /**
@@ -1537,10 +1467,9 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, E> Class<ListMultimap<K, E>> ofListMultimap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<E> valueEleCls) {
-        return (Class) ListMultimap.class;
+        return of(ListMultimap.class);
     }
 
     /**
@@ -1561,9 +1490,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, E> Class<SetMultimap<K, E>> ofSetMultimap() {
-        return (Class) SetMultimap.class;
+        return of(SetMultimap.class);
     }
 
     /**
@@ -1587,9 +1515,8 @@ public final class Clazz {
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#of(Class)
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, E> Class<SetMultimap<K, E>> ofSetMultimap(@SuppressWarnings("unused") final Class<K> keyCls,
             @SuppressWarnings("unused") final Class<E> valueEleCls) {
-        return (Class) SetMultimap.class;
+        return of(SetMultimap.class);
     }
 }

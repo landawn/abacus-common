@@ -40,7 +40,7 @@ import com.landawn.abacus.util.cs;
  * @see java.util.function.ObjLongConsumer
  */
 @FunctionalInterface
-public interface LongObjConsumer<T> extends Throwables.LongObjConsumer<T, RuntimeException> { // NOSONAR //NOSONAR
+public interface LongObjConsumer<T> extends Throwables.LongObjConsumer<T, RuntimeException> { //NOSONAR
     /**
      * Performs this operation on the given arguments.
      *
@@ -85,14 +85,10 @@ public interface LongObjConsumer<T> extends Throwables.LongObjConsumer<T, Runtim
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongObjConsumer<User> updateTimestamp = (timestamp, user) ->
-     *     user.setLastModified(timestamp);
-     * LongObjConsumer<User> logUpdate = (timestamp, user) ->
-     *     System.out.println("User " + user.getName() + " updated at " + timestamp);
-     *
-     * LongObjConsumer<User> combined = updateTimestamp.andThen(logUpdate);
-     * combined.accept(System.currentTimeMillis(), user);
-     * // First updates the user's timestamp, then logs the update
+     * Map<String, Long> timestamps = new HashMap<>();
+     * LongObjConsumer<String> update = (time, name) -> timestamps.put(name, time);
+     * LongObjConsumer<String> report = (time, name) -> System.out.println(timestamps.get(name));
+     * update.andThen(report).accept(123L, "Alice");   // prints 123
      * }</pre>
      *
      * @param after the operation to perform after this operation.

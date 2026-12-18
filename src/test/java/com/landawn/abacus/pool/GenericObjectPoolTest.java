@@ -30,6 +30,8 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -489,34 +491,59 @@ public class GenericObjectPoolTest extends TestBase {
         assertThrows(IllegalStateException.class, () -> pool.poll(100, TimeUnit.MILLISECONDS));
     }
 
+    // Observe the consumer on the actual condition. Sleeping in a producer cannot
+    // guarantee that it runs before a short poll deadline on a busy machine.
+    private static FutureTask<TestPoolable> waitingPoll(final GenericObjectPool<TestPoolable> pool) throws Exception {
+        final FutureTask<TestPoolable> poll = new FutureTask<>(() -> pool.poll(30, TimeUnit.SECONDS));
+        Thread.ofPlatform().daemon().start(poll);
+        try {
+            final long start = System.nanoTime();
+            while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
+                pool.lock.lockInterruptibly();
+                try {
+                    if (pool.lock.hasWaiters(pool.notEmpty)) {
+                        return poll;
+                    }
+                } finally {
+                    pool.lock.unlock();
+                }
+                if (poll.isDone()) {
+                    throw new AssertionError("poll finished early with " + poll.get());
+                }
+                Thread.sleep(1);
+            }
+            throw new AssertionError("poll never waited on notEmpty");
+        } catch (final Throwable failure) {
+            poll.cancel(true);
+            throw failure;
+        }
+    }
+
     @Test
     public void testPoll_Timeout() throws InterruptedException {
-        long start = System.currentTimeMillis();
+        long start = System.nanoTime();
         assertNull(pool.poll(100, TimeUnit.MILLISECONDS));
-        assertTrue(System.currentTimeMillis() - start >= 90);
+        assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(90));
 
-        CountDownLatch added = new CountDownLatch(1);
-        new Thread(() -> {
-            try {
-                Thread.sleep(50);
-                pool.add(new TestPoolable("delayed"));
-                added.countDown();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }).start();
-        TestPoolable taken = pool.poll(200, TimeUnit.MILLISECONDS);
-        assertNotNull(taken);
-        assertEquals("delayed", taken.getId());
-        added.await();
-
-        TestPoolable expired = new TestPoolable("expired", 30, 30);
-        pool.add(expired);
-        Thread.sleep(50);
-        start = System.currentTimeMillis();
+        final TestPoolable expired = new TestPoolable("expired");
+        assertTrue(pool.add(expired));
+        expired.activityPrint().setCreatedTime(0);
+        start = System.nanoTime();
         assertNull(pool.poll(100, TimeUnit.MILLISECONDS));
-        assertTrue(System.currentTimeMillis() - start >= 90);
+        assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(90));
         assertTrue(expired.isDestroyed());
+    }
+
+    @Test
+    public void testPoll_WakesOnAdd() throws Exception {
+        final FutureTask<TestPoolable> pending = waitingPoll(pool);
+        try {
+            final TestPoolable added = new TestPoolable("delayed");
+            assertTrue(pool.add(added));
+            assertSame(added, pending.get(5, TimeUnit.SECONDS));
+        } finally {
+            pending.cancel(true);
+        }
     }
 
     @Test
@@ -586,28 +613,15 @@ public class GenericObjectPoolTest extends TestBase {
     }
 
     @Test
-    public void testPoll_ClosedWhileWaiting_NoSpuriousMiss() throws InterruptedException {
-        CountDownLatch takingLatch = new CountDownLatch(1);
-        CountDownLatch doneLatch = new CountDownLatch(1);
-        AtomicBoolean gotIllegalState = new AtomicBoolean();
-        Thread taker = new Thread(() -> {
-            try {
-                takingLatch.countDown();
-                pool.poll(10, TimeUnit.SECONDS);
-            } catch (IllegalStateException e) {
-                gotIllegalState.set(true);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } finally {
-                doneLatch.countDown();
-            }
-        });
-        taker.start();
-        assertTrue(takingLatch.await(2, TimeUnit.SECONDS));
-        Thread.sleep(100);
-        pool.close();
-        assertTrue(doneLatch.await(3, TimeUnit.SECONDS));
-        assertTrue(gotIllegalState.get());
+    public void testPoll_ClosedWhileWaiting_NoSpuriousMiss() throws Exception {
+        final FutureTask<TestPoolable> pending = waitingPoll(pool);
+        try {
+            pool.close();
+            final ExecutionException failure = assertThrows(ExecutionException.class, () -> pending.get(5, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof IllegalStateException);
+        } finally {
+            pending.cancel(true);
+        }
         assertEquals(0, pool.missCount.get());
         assertEquals(0, pool.hitCount.get());
     }
@@ -1973,45 +1987,25 @@ public class GenericObjectPoolTest extends TestBase {
             p.destroy(null, Poolable.Caller.EVICT);
             assertEquals(0, p.stats().evictionCount());
 
-            final AtomicBoolean takeFinishedEarly = new AtomicBoolean(false);
-            final Thread taker = new Thread(() -> {
-                try {
-                    if (p.poll(300, TimeUnit.MILLISECONDS) != null) {
-                        takeFinishedEarly.set(true);
-                    }
-                } catch (final InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-            });
-            taker.start();
-
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-            while (System.nanoTime() < deadline) {
+            final FutureTask<TestPoolable> pending = waitingPoll(p);
+            try {
+                // A signal would remove the consumer from the condition queue.
+                // Holding the reentrant lock prevents it from parking there again.
                 p.lock.lock();
                 try {
-                    if (p.lock.hasWaiters(p.notEmpty)) {
-                        break;
-                    }
+                    assertTrue(p.lock.hasWaiters(p.notEmpty));
+                    p.clear();
+                    assertTrue(p.lock.hasWaiters(p.notEmpty), "clear() signalled notEmpty");
                 } finally {
                     p.lock.unlock();
                 }
-                Thread.sleep(5);
-            }
 
-            // clear() under the (reentrant) pool lock: a notEmpty signal would move the parked taker off the condition
-            // queue, and it cannot re-park until the lock is released, so hasWaiters tells whether clear() signalled.
-            p.lock.lock();
-            try {
-                assertTrue(p.lock.hasWaiters(p.notEmpty), "the taker never parked on notEmpty");
-                p.clear();
-                assertTrue(p.lock.hasWaiters(p.notEmpty), "clear() signalled notEmpty");
+                final TestPoolable next = new TestPoolable("after clear");
+                assertTrue(p.add(next));
+                assertSame(next, pending.get(5, TimeUnit.SECONDS));
             } finally {
-                p.lock.unlock();
+                pending.cancel(true);
             }
-
-            taker.join(2_000);
-            assertFalse(taker.isAlive());
-            assertFalse(takeFinishedEarly.get());
         }
     }
 }

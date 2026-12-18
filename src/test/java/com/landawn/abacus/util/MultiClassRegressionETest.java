@@ -384,9 +384,8 @@ public class MultiClassRegressionETest extends TestBase {
     }
 
     @Test
-    public void testMedian_OnlyTheThreeElementRangeCanDivergeFromAStableSort() {
-        // Lengths 1, 2 and >= 4 return exactly the instance a stable sort would place at the median position.
-        for (final int len : new int[] { 1, 2, 4, 5, 6, 7 }) {
+    public void testMedian_PreservesBothStableTiesAcrossSelectionPaths() {
+        for (final int len : new int[] { 1, 2, 3, 4, 5, 6, 7, 1024, 1025 }) {
             final String[] equalButDistinct = new String[len];
             for (int i = 0; i < len; i++) {
                 equalButDistinct[i] = new String("x");
@@ -396,13 +395,19 @@ public class MultiClassRegressionETest extends TestBase {
             Arrays.sort(sorted, Comparator.naturalOrder());
             final String stableLower = sorted[len % 2 == 0 ? len / 2 - 1 : len / 2];
 
-            Assertions.assertSame(stableLower, Median.of(equalButDistinct, Comparator.<String> naturalOrder()).left(), "len=" + len);
+            final Pair<String, u.Nullable<String>> result = Median.of(equalButDistinct, Comparator.<String> naturalOrder());
+            Assertions.assertSame(stableLower, result.left(), "len=" + len);
+            Assertions.assertEquals(len % 2 == 0, result.right().isPresent(), "len=" + len);
+
+            if (len % 2 == 0) {
+                Assertions.assertSame(sorted[len / 2], result.right().get(), "len=" + len);
+            }
         }
     }
 
     @Test
     public void testMedian_ValuesAreCorrectAcrossThePathBoundaries() {
-        // Guards the len == 1/2/3 short paths against the len >= 4 copy-and-sort path.
+        // Check both middle ranks where the direct comparisons give way to selection on larger arrays.
         Assertions.assertEquals(1, Median.of(new int[] { 1 }).left());
         Assertions.assertEquals(1, Median.of(new int[] { 2, 1 }).left());
         Assertions.assertEquals(2, Median.of(new int[] { 2, 1 }).right().get());

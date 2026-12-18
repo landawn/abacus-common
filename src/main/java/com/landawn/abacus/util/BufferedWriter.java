@@ -14,8 +14,10 @@
 
 package com.landawn.abacus.util;
 
+import java.io.FileWriter;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -42,18 +44,24 @@ import com.landawn.abacus.exception.UncheckedIOException;
  * <p>The writer provides automatic buffer management with dynamic capacity expansion
  * and efficient memory usage through object pooling.</p>
  *
+ * <p>A destination must not write, flush, close or recycle this writer from inside its own output callbacks
+ * or its {@code toString()} method.
+ * Recursive I/O fails with an {@link IOException}. Repeating a close already in progress has no effect.
+ * Resetting or reinitializing this writer from a destination callback throws {@link IllegalStateException}.</p>
+ *
  * <p><b>Important:</b> This class is not thread-safe. If multiple threads access
  * an instance concurrently, external synchronization is required.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Writing to internal buffer
- * BufferedWriter writer = new BufferedWriter();
- * writer.write("Name: ");
- * writer.write(true);
- * writer.write(", Age: ");
- * writer.writeInt(25);
- * String result = writer.toString();   // "Name: true, Age: 25"
+ * try (BufferedWriter writer = new BufferedWriter()) {
+ *     writer.write("Name: ");
+ *     writer.write(true);
+ *     writer.write(", Age: ");
+ *     writer.writeInt(25);
+ *     String result = writer.toString();   // "Name: true, Age: 25"
+ * }
  *
  * // Writing to a file
  * try (BufferedWriter writer = new BufferedWriter(new FileWriter("output.txt"))) {
@@ -108,18 +116,18 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     protected int nextChar = 0;
 
     /**
-     * Whether this writer has accepted data for its external destination since that
-     * destination was last flushed through this writer.
+     * A successful write to the delegate needs a flush on recycle. Clear this before
+     * each delegate call so cleanup never retries a failed write or flush.
      */
     private boolean destinationDirty = false;
 
     // Shared by decimal and Unicode-escape output; bounded even when this writer is pooled.
     private char[] scalarBuffer;
 
-    /**
-     * Indicates whether this writer has been closed.
-     */
-    protected boolean isClosed = false;
+    private boolean isClosed;
+    // While the destination is reading our buffer a recursive write could overwrite it.
+    // Recycling would also let another borrower take the array before the callback returns.
+    private boolean inDestination;
 
     /**
      * Creates a BufferedWriter with an internal buffer.
@@ -226,12 +234,12 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     }
 
     /**
-     * Writes a single character. The integer is cast to a {@code char}, so only the
-     * low-order 16 bits are written and any higher-order bits are discarded.
+     * Writes a single character using the low 16 bits of {@code ch}.
+     * This is equivalent to calling {@link #write(char) write((char) ch)}. For decimal digits, use {@link #writeInt(int)}.
      *
-     * @param ch the character to write; the value is cast to {@code char} (0-65535)
+     * @param ch the value to cast to a character
      * @throws IOException if this writer is closed, or writing characters to the underlying writer fails
-     * @deprecated replaced by {@link #write(char)}
+     * @deprecated Use {@code write((char) ch)} to make the conversion explicit.
      */
     @Deprecated
     @Override
@@ -253,7 +261,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      */
     public void writeInt(final int i) throws IOException {
         if (i > N.intStringCacheLow && i < N.intStringCacheHigh) {
-            write(N.intStringCache[i - N.intStringCacheLow]);
+            write(N.stringOf(i));
         } else {
             writeUncachedInt(i);
         }
@@ -300,7 +308,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      */
     public void write(final long lng) throws IOException {
         if (lng > N.intStringCacheLow && lng < N.intStringCacheHigh) {
-            write(N.intStringCache[(int) (lng - N.intStringCacheLow)]);
+            write(N.stringOf(lng));
         } else {
             writeUncachedLong(lng);
         }
@@ -488,7 +496,6 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
             }
 
             _cbuf[nextChar++] = c;
-            destinationDirty = true;
         } else {
             if (count == value.length) {
                 expandCapacity(count <= Integer.MAX_VALUE - 64 ? count + 64 : count + 1);
@@ -571,7 +578,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      *         {@code off > str.length()}, or {@code length > str.length() - off}
      */
     @Internal
-    void writeNonNull(final String str, final int off, int length) throws IOException, NullPointerException, IndexOutOfBoundsException {
+    void writeNonNull(final String str, final int off, final int length) throws IOException, NullPointerException, IndexOutOfBoundsException {
         ensureOpen();
         N.requireNonNull(str, cs.str);
 
@@ -581,16 +588,13 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
             return;
         }
 
-        // write(InternalUtil.getCharsForReadOnly(str), off, len);
-
         if (value == null) {
             if (length > (Objectory.BUFFER_SIZE - nextChar)) {
                 if (nextChar > 0) {
                     flushBufferToWriter();
                 }
 
-                out.write(str, off, length);
-                destinationDirty = true;
+                writeToDestination(str, off, length);
             } else {
                 if (_cbuf == null) {
                     _cbuf = Objectory.createCharArrayBuffer();
@@ -598,7 +602,6 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
 
                 str.getChars(off, off + length, _cbuf, nextChar);
                 nextChar += length;
-                destinationDirty = true;
             }
         } else {
             if (length > (value.length - count)) {
@@ -607,6 +610,24 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
 
             str.getChars(off, off + length, value, count);
             count += length;
+        }
+    }
+
+    // OutputStreamWriter.write(String, ...) allocates a char[] as large as the entire range.
+    // Feed the encoder through our empty buffer and keep the destination lock across blocks
+    // so another caller cannot interleave bytes in the middle of this String.
+    private void encodeString(final String str, final int start, final int end) throws IOException {
+        if (_cbuf == null) {
+            _cbuf = Objectory.createCharArrayBuffer();
+        }
+
+        synchronized (out) {
+            for (int i = start; i < end;) {
+                final int count = Math.min(_cbuf.length, end - i);
+                str.getChars(i, i + count, _cbuf, 0);
+                out.write(_cbuf, 0, count);
+                i += count;
+            }
         }
     }
 
@@ -626,38 +647,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     @Override
     public void write(final char[] cbuf) throws IOException, NullPointerException {
         ensureOpen();
-
-        final int len = cbuf.length;
-
-        if (len == 0) {
-            return;
-        }
-
-        if (value == null) {
-            if (len > (Objectory.BUFFER_SIZE - nextChar)) {
-                if (nextChar > 0) {
-                    flushBufferToWriter();
-                }
-
-                out.write(cbuf, 0, len);
-                destinationDirty = true;
-            } else {
-                if (_cbuf == null) {
-                    _cbuf = Objectory.createCharArrayBuffer();
-                }
-
-                N.copy(cbuf, 0, _cbuf, nextChar, len);
-                nextChar += len;
-                destinationDirty = true;
-            }
-        } else {
-            if (len > (value.length - count)) {
-                expandCapacity(count + len);
-            }
-
-            N.copy(cbuf, 0, value, count, len);
-            count += len;
-        }
+        write(cbuf, 0, cbuf.length);
     }
 
     /**
@@ -678,7 +668,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      *         {@code off > cbuf.length}, or {@code length > cbuf.length - off}
      */
     @Override
-    public void write(final char[] cbuf, final int off, int length) throws IOException, NullPointerException, IndexOutOfBoundsException {
+    public void write(final char[] cbuf, final int off, final int length) throws IOException, NullPointerException, IndexOutOfBoundsException {
         ensureOpen();
         N.requireNonNull(cbuf, cs.cbuf);
 
@@ -694,8 +684,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
                     flushBufferToWriter();
                 }
 
-                out.write(cbuf, off, length);
-                destinationDirty = true;
+                writeToDestination(cbuf, off, length);
             } else {
                 if (_cbuf == null) {
                     _cbuf = Objectory.createCharArrayBuffer();
@@ -703,7 +692,6 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
 
                 N.copy(cbuf, off, _cbuf, nextChar, length);
                 nextChar += length;
-                destinationDirty = true;
             }
         } else {
             if (length > (value.length - count)) {
@@ -842,7 +830,6 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
 
             sb.getChars(start, end, _cbuf, nextChar);
             nextChar += len;
-            destinationDirty = true;
         } else {
             writeNonNull(sb.substring(start, end));
         }
@@ -877,15 +864,59 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      * @throws IOException if writing the pending buffered characters to the underlying writer fails
      */
     void flushBufferToWriter() throws IOException {
-        if (value == null) {
-            if (nextChar == 0) {
-                return;
-            }
-
-            out.write(_cbuf, 0, nextChar);
-
+        if (nextChar > 0) {
+            // The delegate can accept a prefix before throwing. Retire the chunk first
+            // so neither a later flush nor returning this writer to the pool replays it.
+            final int length = nextChar;
             nextChar = 0;
+            writeToDestination(_cbuf, 0, length);
         }
+    }
+
+    private void writeToDestination(final String str, final int offset, final int length) throws IOException {
+        destinationDirty = false;
+        inDestination = true;
+        try {
+            // Subclasses may override the String overload and must see the original write.
+            if (length > Objectory.BUFFER_SIZE && (out.getClass() == OutputStreamWriter.class || out.getClass() == FileWriter.class)) {
+                encodeString(str, offset, offset + length);
+            } else {
+                out.write(str, offset, length);
+            }
+            destinationDirty = true;
+        } finally {
+            inDestination = false;
+        }
+    }
+
+    private void writeToDestination(final char[] chars, final int offset, final int length) throws IOException {
+        destinationDirty = false;
+        inDestination = true;
+        try {
+            out.write(chars, offset, length);
+            destinationDirty = true;
+        } finally {
+            inDestination = false;
+        }
+    }
+
+    private void flushDelegate() throws IOException {
+        destinationDirty = false;
+        inDestination = true;
+        try {
+            out.flush();
+        } finally {
+            inDestination = false;
+        }
+    }
+
+    final boolean beginRecycle() {
+        if (isClosed || inDestination) {
+            return false;
+        }
+
+        isClosed = true;
+        return true;
     }
 
     /**
@@ -899,20 +930,17 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     void flushBufferToDestination() throws IOException {
         flushBufferToWriter();
 
-        if (value == null && out != null && destinationDirty) {
-            out.flush();
-            destinationDirty = false;
+        if (destinationDirty) {
+            flushDelegate();
         }
     }
 
     /**
      * Flushes the stream.
      *
-     * <p>In external writer mode, any characters saved in the flush buffer are written
-     * immediately to the underlying {@code out} writer, and that writer is then flushed.
-     * In internal buffer mode (created via {@code BufferedWriter()}) there is no
-     * underlying destination, so the accumulated content is retained and this method only
-     * releases the transient flush buffer.</p>
+     * <p>With an external destination, this writes any buffered characters and then flushes
+     * the destination. With an internal buffer, as supplied by {@link Objectory#createBufferedWriter()},
+     * this releases the transient flush buffer and retains the accumulated text.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -925,49 +953,53 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     @Override
     public void flush() throws IOException {
         ensureOpen();
+        flushDestination();
+    }
 
+    private void flushDestination() throws IOException {
         flushBufferToWriter();
 
-        if (value == null && out != null) {
-            out.flush();
-            destinationDirty = false;
+        if (out != null) {
+            flushDelegate();
         }
 
         Objectory.recycle(_cbuf);
         _cbuf = null;
         nextChar = 0;
-        destinationDirty = false;
     }
 
     /**
      * Ensures the writer is open before an I/O operation.
      *
-     * @throws IOException if the writer has been closed
+     * @throws IOException if the writer has been closed or its destination re-enters it
      */
     void ensureOpen() throws IOException {
         if (isClosed) {
             throw new IOException("Stream closed");
+        }
+
+        if (inDestination) {
+            throw new IOException("Recursive access to writer from its destination");
         }
     }
 
     /**
      * Closes the stream, flushing it first.
      *
-     * <p>Once the stream has been closed, further write() or flush() invocations
-     * will cause an IOException to be thrown. Closing a previously closed stream
-     * has no effect.</p>
+     * <p>Closing this writer also closes its destination. Further writes or calls to {@link #flush()}
+     * throw {@link IOException}. Closing the writer again has no effect. To return an open writer
+     * to the pool while leaving the destination open, use {@link Objectory#recycle(java.io.BufferedWriter)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BufferedWriter writer = new BufferedWriter(new FileWriter("file.txt"));
-     * try {
+     * java.io.StringWriter destination = new java.io.StringWriter();
+     * try (java.io.BufferedWriter writer = Objectory.createBufferedWriter(destination)) {
      *     writer.write("Hello World");
-     * } finally {
-     *     writer.close();   // closes in finally block
      * }
+     * String result = destination.toString();   // "Hello World"
      * }</pre>
      *
-     * @throws IOException if writing buffered characters, flushing, or closing the underlying writer fails
+     * @throws IOException if writing, flushing or closing fails, or if the destination tries to close this writer during a write or flush
      */
     @Override
     public void close() throws IOException {
@@ -975,19 +1007,20 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
             return;
         }
 
+        ensureOpen();
+        isClosed = true;
         try {
-            // Always attempt to close the underlying writer even if flush() throws,
-            // while preserving the original failure and suppressing close failures.
             Throwable exception = null;
 
             try {
-                flush();
+                flushDestination();
             } catch (final Throwable e) {
                 exception = e;
             }
 
             try {
                 if (out != null) {
+                    inDestination = true;
                     out.close();
                 }
             } catch (final Throwable e) {
@@ -998,6 +1031,8 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
                     // Throwable instance from flush() and close().
                     exception.addSuppressed(e);
                 }
+            } finally {
+                inDestination = false;
             }
 
             if (exception instanceof IOException) {
@@ -1011,26 +1046,28 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
             }
         } finally {
             _reset();
-            isClosed = true;
         }
     }
 
     /**
      * Returns the contents of the internal buffer as a string.
      *
-     * <p>For writers in internal buffer mode (created via {@code BufferedWriter()}),
-     * this returns all content written so far without flushing.
-     * For writers backed by an underlying output stream or writer, the flush buffer
-     * is first flushed to the underlying writer and then {@code out.toString()} is
-     * returned; the usefulness of that result depends on the underlying writer's own
-     * {@code toString()} implementation.</p>
+     * <p>An internal buffer, as supplied by {@link Objectory#createBufferedWriter()}, returns all
+     * content written so far without flushing. With an external destination, this method flushes
+     * the buffered text and returns the underlying writer's {@code toString()} result. That result
+     * depends on the writer and may describe the writer itself. A recursive call from the destination
+     * fails with {@link UncheckedIOException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BufferedWriter writer = new BufferedWriter();
-     * writer.write("Hello ");
-     * writer.write("World");
-     * String result = writer.toString();   // "Hello World"
+     * java.io.BufferedWriter writer = Objectory.createBufferedWriter();
+     * try {
+     *     writer.write("Hello ");
+     *     writer.write("World");
+     *     String result = writer.toString();   // "Hello World"
+     * } finally {
+     *     Objectory.recycle(writer);
+     * }
      * }</pre>
      *
      * @return the string representation of the written content
@@ -1045,9 +1082,23 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
                 throw new UncheckedIOException(e);
             }
 
-            return out.toString();
+            // The destination's toString() is application code too. It must not return this
+            // writer to the pool while its caller still owns it.
+            inDestination = true;
+            try {
+                return out.toString();
+            } finally {
+                inDestination = false;
+            }
         } else {
             return String.valueOf(value, 0, count);
+        }
+    }
+
+    // Reset and both reinitialization paths return arrays to the pool.
+    private void checkDestinationIdle() {
+        if (inDestination) {
+            throw new IllegalStateException("Cannot reset a writer from its destination");
         }
     }
 
@@ -1070,8 +1121,10 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      * System.out.println(writer.toString());   // "Second use"
      * }</pre>
      *
+     * @throws IllegalStateException if called from a destination callback
      */
     void reinit() {
+        checkDestinationIdle();
         isClosed = false;
         Objectory.recycle(_cbuf);
         _cbuf = null;
@@ -1107,6 +1160,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      *
      * @param os the new OutputStream to write to; must not be {@code null}
      * @throws IllegalArgumentException if {@code os} is {@code null}
+     * @throws IllegalStateException if called from a destination callback
      */
     void reinit(final OutputStream os) throws IllegalArgumentException {
         reinit(IOUtil.newOutputStreamWriter(os)); // NOSONAR
@@ -1138,10 +1192,14 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      *
      * @param writer the new Writer to write to; must not be {@code null}
      * @throws NullPointerException if {@code writer} is {@code null}
+     * @throws IllegalArgumentException if the writer would become its own destination
+     * @throws IllegalStateException if called from a destination callback
      */
-    void reinit(final Writer writer) throws NullPointerException {
+    void reinit(final Writer writer) throws NullPointerException, IllegalArgumentException {
         N.requireNonNull(writer, cs.writer);
+        N.checkArgument(writer != this, "A writer cannot write to itself");
 
+        checkDestinationIdle();
         isClosed = false;
         Objectory.recycle(_cbuf);
         _cbuf = null;
@@ -1159,8 +1217,10 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      * Releases and recycles both the internal buffer and the transient flush buffer, clears
      * all writer state, and marks this writer closed until reinitialized via one of the
      * {@code reinit} methods. Nothing is flushed and no underlying writer is closed.
+     * @throws IllegalStateException if called from a destination callback
      */
     void _reset() { //NOSONAR
+        checkDestinationIdle();
         Objectory.recycle(_cbuf);
         _cbuf = null;
         nextChar = 0;

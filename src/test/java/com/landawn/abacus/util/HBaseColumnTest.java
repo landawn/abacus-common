@@ -28,6 +28,9 @@ public class HBaseColumnTest extends TestBase {
         HBaseColumn<String> emptyStr = HBaseColumn.emptyOf(String.class);
         Assertions.assertNull(emptyStr.value());
         Assertions.assertEquals(0L, emptyStr.version());
+        Assertions.assertSame(HBaseColumn.EMPTY_OBJECT_COLUMN, HBaseColumn.emptyOf(null));
+        Assertions.assertSame(HBaseColumn.EMPTY_OBJECT_COLUMN, HBaseColumn.emptyOf(void.class));
+        Assertions.assertSame(HBaseColumn.EMPTY_OBJECT_COLUMN, HBaseColumn.emptyOf(Integer.class));
     }
 
     @Test

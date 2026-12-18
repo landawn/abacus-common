@@ -23,6 +23,7 @@ import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -31,7 +32,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.JsonXmlCreator;
+import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.JsonXmlValue;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.parser.Exclusion;
 import com.landawn.abacus.parser.JsonParser;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -69,6 +74,39 @@ public class ObjectArrayTypeTest extends TestBase {
         objectArrayType = (ObjectArrayType<Object>) createType(Object[].class);
         writer = createCharacterWriter();
         config = mock(JsonXmlSerConfig.class);
+    }
+
+    @Test
+    public void boxedArrayRenderingPreservesSpecialValuesAndNullSlots() throws IOException {
+        checkBoxedText(Type.of(Byte[].class), new Byte[] { Byte.MIN_VALUE, null, Byte.MAX_VALUE });
+        checkBoxedText(Type.of(Short[].class), new Short[] { Short.MIN_VALUE, null, Short.MAX_VALUE });
+        checkBoxedText(Type.of(Integer[].class), new Integer[] { Integer.MIN_VALUE, null, Integer.MAX_VALUE });
+        checkBoxedText(Type.of(Long[].class), new Long[] { Long.MIN_VALUE, null, Long.MAX_VALUE });
+        checkBoxedText(Type.of(Float[].class), new Float[] { -0f, Float.NaN, null, Float.MIN_VALUE, Float.NEGATIVE_INFINITY });
+        checkBoxedText(Type.of(Double[].class), new Double[] { -0d, Double.NaN, null, Double.MAX_VALUE, Double.POSITIVE_INFINITY });
+        checkBoxedText(Type.of(Boolean[].class), new Boolean[] { true, null, false });
+        checkBoxedText(Type.of(Character[].class), new Character[] { '\'', null, ',', '\t', '\u20ac', '\\' });
+    }
+
+    private static <T> void checkBoxedText(final Type<T[]> type, final T[] values) throws IOException {
+        final String expected = Arrays.toString(values);
+        final String serialized = type.stringOf(values);
+        assertArrayEquals(values, type.valueOf(serialized), type.name());
+        if (!(values instanceof Character[])) {
+            assertEquals(expected, serialized, type.name());
+        }
+
+        assertEquals(expected, type.toString(values), type.name());
+        final BufferedJsonWriter output = Objectory.createBufferedJsonWriter();
+
+        try {
+            for (final Appendable destination : List.of(new StringBuilder(), new StringBuffer(), new StringWriter(), output)) {
+                type.appendTo(destination, values);
+                assertEquals(expected, destination.toString(), type.name());
+            }
+        } finally {
+            Objectory.recycle(output);
+        }
     }
 
     @Test
@@ -483,6 +521,156 @@ public class ObjectArrayTypeTest extends TestBase {
         }
     }
 
+    @Test
+    void embeddedJsonKeepsDelimitersWhenTheParserRootIsUnbracketed() throws IOException {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final Type<Pair<Object, Object>> pairType = Type.of("Pair<Object, Object>");
+        final Type<Map.Entry<String, Object>> entryType = Type.of("Map.Entry<String, Object>");
+        final Type<List<Object>> listType = Type.of("List<Object>");
+        final Map<String, Object> map = new LinkedHashMap<>();
+        map.put("n", 1);
+        final Object[] elements = { "a", null, map };
+        final Pair<Object, Object> pair = Pair.of(map, elements);
+        final String arrayText = "[\"a\", null, {\"n\": 1}]";
+        final String pairText = "[{\"n\": 1}, " + arrayText + "]";
+
+        for (final boolean pretty : new boolean[] { false, true }) {
+            final JsonSerConfig cfg = JsonSerConfig.create().setPrettyFormat(pretty).setBracketRootValue(false);
+
+            assertEquals(arrayText, serializeToJsonWriter(objectArrayType, elements, cfg));
+            assertEquals(arrayText, serializeToJsonWriter(listType, Arrays.asList(elements), cfg));
+            assertEquals(arrayText.replace("\"", "&quot;"), serializeToXmlWriter(objectArrayType, elements, cfg));
+            assertEquals(pairText, serializeToJsonWriter(pairType, pair, cfg));
+            assertEquals(pairText, parser.serialize(pair, cfg));
+            assertEquals("{\"k\":" + arrayText + "}", serializeToJsonWriter(entryType, Map.entry("k", elements), cfg));
+            assertEquals("[{}, []]", serializeToJsonWriter(pairType, Pair.of(Map.of(), List.of()), cfg));
+
+            map.put("n", pair);
+            try {
+                assertThrows(ParsingException.class, () -> serializeToJsonWriter(pairType, pair, cfg));
+                assertEquals(pairText.replace(": 1", ": null"), serializeToJsonWriter(pairType, pair, cfg.copy().setCircularReferenceSupported(true)));
+            } finally {
+                map.put("n", 1);
+            }
+
+            assertEquals(pairText, serializeToJsonWriter(pairType, pair, cfg));
+            assertEquals(pretty, cfg.isPrettyFormat());
+            assertFalse(cfg.isBracketRootValue());
+            assertEquals("", parser.serialize(new Object[0], cfg));
+        }
+    }
+
+    private interface WireToken {
+        int value();
+    }
+
+    private record GeneratedToken(int value) implements WireToken {
+    }
+
+    public static final class RawWireBean {
+        @JsonXmlField(isJsonRawValue = true)
+        public Object raw;
+    }
+
+    public static final class WireList {
+        @JsonXmlValue
+        private final List<WireToken> tokens;
+
+        private WireList(final List<WireToken> tokens) {
+            this.tokens = tokens;
+        }
+
+        @JsonXmlCreator
+        public static WireList of(final List<WireToken> tokens) {
+            return new WireList(tokens);
+        }
+    }
+
+    @Test
+    void unbracketedArrayPreservesRegisteredInterfaceFormatForValuesAndNulls() throws IOException {
+        TypeFactory.registerType(WireToken.class, new AbstractType<WireToken>("ObjectArrayTestToken") {
+            @Override
+            public Class<WireToken> javaType() {
+                return WireToken.class;
+            }
+
+            @Override
+            public String stringOf(final WireToken token) {
+                return token == null ? null : Integer.toString(token.value());
+            }
+
+            @Override
+            public WireToken valueOf(final String value) {
+                return new GeneratedToken(Integer.parseInt(value));
+            }
+
+            @Override
+            public void serializeTo(final CharacterWriter out, final WireToken token, final JsonXmlSerConfig<?> cfg) throws IOException {
+                out.writeInt(token == null ? -1 : token.value());
+            }
+        });
+
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final JsonSerConfig bare = JsonSerConfig.create().setBracketRootValue(false);
+        final WireToken[] values = { null, new GeneratedToken(5), () -> 7, null };
+        assertEquals("[null, 5, 7, null]", Type.of(WireToken[].class).stringOf(values));
+        final Type<List<WireToken>> listType = Type.of("List<" + WireToken.class.getName() + ">");
+        assertEquals("[null, 5, 7, null]", listType.stringOf(Arrays.asList(values)));
+        assertEquals("[-1, 5, 7, -1]", serializeToJsonWriter(listType, Arrays.asList(values), JsonSerConfig.create()));
+        // The string form applies only to the outer slots. A nested row uses ordinary serialization.
+        assertEquals("[null, [-1, 5, 7, -1]]", Type.of(WireToken[][].class).stringOf(new WireToken[][] { null, values }));
+        assertEquals("[-1, 5, 7, -1]", parser.serialize(values));
+        assertEquals("-1, 5, 7, -1", parser.serialize(values, bare));
+        assertEquals(5, parser.deserialize("[5]", WireToken[].class)[0].value());
+
+        // Raw wrappers use stringOf, so a registered handler sees non-null values only.
+        // Cycle tracking must not turn null into the handler's ordinary replacement (-1).
+        final RawWireBean bean = new RawWireBean();
+        for (final Object wrapper : List.of(Holder.of(values), WireList.of(Arrays.asList(values)))) {
+            bean.raw = wrapper;
+            for (final Exclusion exclusion : Exclusion.values()) {
+                final JsonSerConfig config = JsonSerConfig.create().setExclusion(exclusion);
+                final String expected = "{\"raw\": [null, 5, 7, null]}";
+                assertEquals(expected, parser.serialize(bean, config));
+                assertEquals(expected, parser.serialize(bean, config.setCircularReferenceSupported(true)));
+            }
+        }
+
+        // A covariant row keeps the enclosing array's declaration. An independent root
+        // with the same runtime class has no such declaration and uses its record format.
+        final GeneratedToken[] row = { new GeneratedToken(9), null };
+        final WireToken[][] matrix = { values, row, row };
+        assertEquals("[[-1, 5, 7, -1], [9, -1], [9, -1]]", parser.serialize(matrix));
+        assertEquals("[-1, 5, 7, -1], [9, -1], [9, -1]", parser.serialize(matrix, bare.setCircularReferenceSupported(true)));
+        assertEquals("{\"value\": 9}, null", parser.serialize(row, bare));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    void structuredArrayElementsRetainNamedHandlersAcrossCompatibleArrayClasses() throws IOException {
+        final Type<Map<Boolean, byte[]>[]> type = Type.of("Map<BooleanChar, Base64Encoded>[]");
+        final byte[] bytes = { 1, 2 };
+        final LinkedHashMap<Boolean, byte[]> row = new LinkedHashMap<>(Map.of(true, bytes));
+        final Map<Boolean, byte[]>[] covariant = new LinkedHashMap[] { row, null, row };
+        final String json = "[{\"Y\": \"AQI=\"}, null, {\"Y\": \"AQI=\"}]";
+
+        assertEquals(json, type.stringOf(covariant));
+        assertEquals(json, serializeToJsonWriter(type, covariant, JsonSerConfig.create().setPrettyFormat(true).setCircularReferenceSupported(true)));
+        assertEquals(json.replace("\"", "&quot;"), serializeToXmlWriter(type, covariant, XmlSerConfig.create()));
+        final Map<Boolean, byte[]>[] result = type.valueOf(json);
+        assertArrayEquals(bytes, result[0].get(true));
+        assertNull(result[1]);
+        assertArrayEquals(bytes, result[2].get(true));
+
+        final Type<List<Map<Boolean, byte[]>[]>> nested = Type.of("List<Map<BooleanChar, Base64Encoded>[]>");
+        assertEquals("[" + json + "]", nested.stringOf(java.util.Collections.singletonList(covariant)));
+        assertArrayEquals(bytes, nested.valueOf("[" + json + "]").get(0)[2].get(true));
+
+        // An ordinary array of the same erased Java class keeps its original runtime form.
+        final Type<Map<Boolean, byte[]>[]> ordinary = Type.of("Map<Boolean, byte[]>[]");
+        assertEquals("[{\"true\": [1, 2]}, null, {\"true\": [1, 2]}]", ordinary.stringOf(covariant));
+    }
+
     private static void assertHeterogeneousElements(final Object[] a, final String label) {
         assertEquals(6, a.length, label);
         assertEquals(Integer.valueOf(1), a[0], label);
@@ -503,7 +691,7 @@ public class ObjectArrayTypeTest extends TestBase {
         // Before the fix every element went through SingleValueType.serializeTo: ["1", "a", null, "2.5", "true", "{\"name\"...}"]
         final String expected = "[1, \"a\", null, 2.5, true, {\"name\": \"z\", \"age\": 3}]";
         assertEquals(expected, serializeToJsonWriter(objectArrayType, het, jsc));
-        assertEquals(Utils.jsonParser.serialize(het, jsc), serializeToJsonWriter(objectArrayType, het, jsc));
+        assertEquals(Utils.Json.PARSER.serialize(het, jsc), serializeToJsonWriter(objectArrayType, het, jsc));
         assertEquals(objectArrayType.stringOf(het), serializeToJsonWriter(objectArrayType, het, jsc));
 
         final Type<ReviewBean[]> beanArrayType = TypeFactory.getType(ReviewBean[].class);
@@ -807,6 +995,20 @@ public class ObjectArrayTypeTest extends TestBase {
                 Type.of("List<org.springframework.util.MultiValueMap<String, Integer>>[]").reflectType());
         assertEquals("org.springframework.util.MultiValueMap<java.lang.String, java.lang.Integer>[]",
                 Type.of("org.springframework.util.MultiValueMap<String, Integer>[]").reflectType().getTypeName());
+    }
+
+    @Test
+    public void testObjectAndArrayHandlersShareMixedCycleRendering() {
+        final List<Object> values = new ArrayList<>();
+        final Object[] array = { values, values, new String[] { "x", null } };
+        values.add(array);
+        values.add(null);
+
+        final String expected = "[[[...], null], [[...], null], [x, null]]";
+        assertEquals(expected, Type.of(Object.class).toString(array));
+        assertEquals(expected, Type.of(Object[].class).toString(array));
+        assertEquals(Arrays.deepToString(array), Type.of(Object.class).deepToString(array));
+        assertEquals(Arrays.deepToString(array), Type.of(Object[].class).deepToString(array));
     }
 
     @Test

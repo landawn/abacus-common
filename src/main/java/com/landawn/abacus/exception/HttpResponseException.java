@@ -42,15 +42,15 @@ import com.landawn.abacus.util.Strings;
  * prefix of the error body as structured data, instead of leaving them only inside a message
  * string.</p>
  *
- * <p>The captured body is deliberately truncated (see {@link HttpUtil#MAX_ERROR_BODY_SIZE}) so
- * that an arbitrarily large error page cannot be materialized into an exception. To read an error
- * response in full, request {@link HttpResponse} as the result type instead, which returns the
- * response rather than throwing.</p>
+ * <p>The HTTP client captures at most {@link HttpUtil#MAX_ERROR_BODY_SIZE} bytes of the error
+ * body. To read an error response in full, request {@link HttpResponse} as the result type.
+ * When constructing this exception directly, limit the supplied text as appropriate. The
+ * constructors retain that text in full even when the exception message is shortened.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * try {
- *     User user = client.get(User.class);
+ *     return client.get(User.class);
  * } catch (HttpResponseException e) {
  *     if (e.statusCode() == 404) {
  *         return null;
@@ -187,7 +187,13 @@ public class HttpResponseException extends UncheckedIOException {
             // JDK wrappers also preserve the snapshot when this exception is serialized.
             final Map<String, List<String>> snapshot = N.newLinkedHashMap(headers.size());
             for (final Map.Entry<String, List<String>> entry : headers.entrySet()) {
-                snapshot.put(entry.getKey(), entry.getValue() == null ? null : Collections.unmodifiableList(new ArrayList<>(entry.getValue())));
+                final List<String> values = entry.getValue();
+                // Most headers have a single value. Preserve null elements without an ArrayList and its backing array.
+                snapshot.put(entry.getKey(), values == null ? null : switch (values.size()) {
+                    case 0 -> Collections.emptyList();
+                    case 1 -> Collections.singletonList(values.get(0));
+                    default -> Collections.unmodifiableList(new ArrayList<>(values));
+                });
             }
             this.headers = Collections.unmodifiableMap(snapshot);
         }
@@ -320,9 +326,9 @@ public class HttpResponseException extends UncheckedIOException {
     /**
      * Returns the captured error response body.
      *
-     * <p>The body is truncated to {@link HttpUtil#MAX_ERROR_BODY_SIZE} bytes when it is read, so
-     * this may be a prefix of the full response. Request {@link HttpResponse} as the result type to
-     * read an error body in full.</p>
+     * <p>For exceptions thrown by the HTTP client this may be a prefix of the full response.
+     * The client reads up to {@link HttpUtil#MAX_ERROR_BODY_SIZE} bytes. When constructing the
+     * exception directly, the complete supplied text is retained.</p>
      *
      * @return the captured error body; never {@code null}, empty when there was none
      */

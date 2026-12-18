@@ -413,11 +413,11 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
         assertEquals(0, IntStream.of(source2).step(10).first().get());
         assertEquals(1, source2.nextCalls);
 
-        // the skipped elements are read once each, with one hasNext() per element and two at the end
+        // Each element is read once. The last gap already discovered the end of the source.
         final CountingIter source3 = new CountingIter(10);
         assertArrayEquals(new int[] { 0, 4, 8 }, IntStream.of(source3).step(4).toArray());
         assertEquals(10, source3.nextCalls);
-        assertEquals(12, source3.hasNextCalls);
+        assertEquals(11, source3.hasNextCalls);
 
         // skip(1) and limit(..) in between: the same reads
         final CountingIter source4 = new CountingIter(10);
@@ -466,8 +466,20 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
         assertEquals(6, iter.nextInt());
         assertEquals(Arrays.asList(4L), source2.advances);
 
-        // the same behind the conversions, which have an advance of their own (asLongStream() over a plain source)
-        assertEquals("N=1 X N=2 N=5 N=8 N=11", walk(IntStream.of(failing(12, 'n', 2)).asLongStream().step(3).iterator(), true));
+        // A widening conversion must still delegate an opaque custom advance in one call.
+        final TrackingIter source3 = new TrackingIter(10_000, Integer.MAX_VALUE);
+        assertArrayEquals(new double[] { 0, 5000 }, IntStream.of(source3).asLongStream().asDoubleStream().step(5000).toArray());
+        assertEquals(Arrays.asList(4999L, 4999L), source3.advances);
+    }
+
+    @Test
+    public void testWideningPreservesResumableGaps() {
+        for (final boolean viaHasNext : new boolean[] { true, false }) {
+            final String expected = "N=1 X N=4 N=7 N=10";
+            assertEquals(expected, walk(IntStream.of(failing(12, 'n', 2)).asLongStream().step(3).iterator(), viaHasNext));
+            assertEquals(expected, walk(IntStream.of(failing(12, 'n', 3)).asFloatStream().asDoubleStream().step(3).iterator(), viaHasNext));
+            assertEquals(expected, walk(IntStream.of(failing(12, 'n', 3)).asLongStream().asFloatStream().boxed().step(3).iterator(), viaHasNext));
+        }
     }
 
     // An upstream whose resumable skip is the default walk (here a test iterator that opts in) is walked, and the walk
@@ -597,8 +609,8 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
 
             // a cycled source inside its first round, behind limit(..), which reads its gaps element by element
             assertEquals("N=1 X N=4 N=7 N=10 N=1 N=4 N=7 N=10 N=1 N=4", walk(IntStream.of(failing(12, 'n', 2)).cycled().limit(30).step(3).iterator(), true));
-            // ... and directly: cycled() has an advance of its own, a failure in its first round drops the gap (unchanged)
-            assertEquals("N=1 X N=2 N=5 N=8 N=11 N=2 N=5 N=8 N=11 N=2", walk(IntStream.of(failing(12, 'n', 2)).cycled().step(3).limit(10).iterator(), true));
+            // A direct cycle has the same first-round position as its limited view.
+            assertEquals("N=1 X N=4 N=7 N=10 N=1 N=4 N=7 N=10 N=1 N=4", walk(IntStream.of(failing(12, 'n', 2)).cycled().step(3).limit(10).iterator(), true));
         });
     }
 
@@ -621,15 +633,14 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
         }
     }
 
-    // A primitive IteratorEx handed to the object streams: one whose advance is the nextInt() loop (map) is now read by
-    // next() and counted (was: the gap was dropped); one with a resumable skip of its own (the plain-IntIterator wrapper)
-    // is skipped by its own advance(n), as before, also when it is supplied to ObjIteratorEx.defer.
+    // A resumable primitive source keeps its unfinished gap across object and deferred adapters,
+    // just as a source that advances through the default nextInt() loop does.
     @Test
     public void testStep_primitiveIteratorInsideAnObjectStream() {
         assertEquals("N=1 X N=4 N=7 N=10",
                 walk(Stream.of((Iterator<Integer>) IntStream.of(failing(12, 'n', 2)).map(x -> x).iteratorEx()).step(3).iterator(), true));
-        assertEquals("N=1 X N=2 N=5 N=8 N=11", walk(Stream.of((Iterator<Integer>) IntStream.of(failing(12, 'n', 2)).iteratorEx()).step(3).iterator(), true));
-        assertEquals("N=1 X N=2 N=5 N=8 N=11",
+        assertEquals("N=1 X N=4 N=7 N=10", walk(Stream.of((Iterator<Integer>) IntStream.of(failing(12, 'n', 2)).iteratorEx()).step(3).iterator(), true));
+        assertEquals("N=1 X N=4 N=7 N=10",
                 walk(Stream.of(ObjIteratorEx.<Integer> defer(() -> IntIteratorEx.of(failing(12, 'n', 2)))).step(3).iterator(), true));
         assertEquals(Arrays.asList(0, 4, 8), Stream.of((Iterator<Integer>) IntIteratorEx.of(range(11))).step(4).toList());
         assertEquals(Arrays.asList(0, 4, 8), Stream.of(ObjIteratorEx.<Integer> defer(() -> IntIteratorEx.of(range(11)))).step(4).toList());
@@ -716,18 +727,18 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
         // one advance(n) per gap, as before: these classes have an advance of their own and no resumable one
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntStream.from(java.util.stream.IntStream.of(ints)).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntStream.range(0, 10).iteratorEx()));
-        assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntStream.of(plain(10)).cycled().iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntStream.of(plain(10)).sorted().iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntStream.of(plain(10)).top(3).iteratorEx()));
-        assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntStream.of(plain(10)).asLongStream().iteratorEx()));
-        assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntIteratorEx.from(Arrays.asList(boxed).iterator())));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntIteratorEx.empty()));
         // ... these are read by next(), or skip resumably as their advance does
+        assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntStream.of(plain(10)).asLongStream().iteratorEx()));
+        assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntStream.of(plain(10)).cycled().iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_NEXT, ObjIteratorEx.skipKind(IntStream.of(plain(10)).map(x -> x).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_NEXT, ObjIteratorEx.skipKind(IntStream.of(plain(10)).filter(x -> true).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_NEXT, ObjIteratorEx.skipKind(Stream.of(boxed).mapToInt(x -> x).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntStream.of(plain(10)).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntIteratorEx.of(ints)));
+        assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntIteratorEx.from(Arrays.asList(boxed).iterator())));
         assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntStream.of(plain(10)).skip(1).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntStream.of(plain(10)).limit(5).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntStream.of(plain(10)).appendIfEmpty(IntStream::empty).iteratorEx()));
@@ -743,7 +754,7 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
     }
 
     // advanceResumably(n, left) called directly: n <= 0 skips nothing, a source shorter than n is exhausted, and a
-    // failure reports in left[0] the elements not consumed (left[0] means something only after a failure) - over a plain
+    // failure reports in left[0] the elements not consumed. A walk that reached the end records END_OF_SOURCE over a plain
     // IntIterator (the wrapper's loop), the default walk (map), the array iterator, a failure-atomic iterator, the
     // forwarding stages and a deferred iterator; and advanceAsBefore for an iterator with an advance of its own.
     @Test
@@ -760,6 +771,7 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
         assertEquals(2, plain.nextCalls);
         assertEquals(2, wrapper.nextInt());
         wrapper.advanceResumably(10, left);
+        assertEquals(ObjIteratorEx.END_OF_SOURCE, left[0]);
         assertFalse(wrapper.hasNext());
 
         final IntIteratorEx failingWrapper = IntIteratorEx.of(failing(10, 'n', 3));
@@ -1089,7 +1101,7 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
     }
 
     // ... and the same classification for the seven types: the plain-source wrapper, the array iterator, the forwarding
-    // stages and defer skip resumably, map/filter are read by next(), cycled() keeps its own advance.
+    // stages, iterator-backed cycles and defer skip resumably, map/filter are read by next().
     @Test
     public void testSkipKind_allSevenTypes() {
         final List<Iterator<?>> resumable = Arrays.asList(LongStream.of(LongIterator.of(1, 2)).iteratorEx(), LongIteratorEx.of(1L, 2L),
@@ -1101,7 +1113,10 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
                 }).iteratorEx(), ShortStream.of(ShortIterator.of((short) 1)).iteratorEx(), ShortIteratorEx.of((short) 1, (short) 2),
                 ShortStream.of(ShortIterator.of((short) 1)).limit(1).iteratorEx(), CharStream.of(CharIterator.of('a')).iteratorEx(),
                 CharIteratorEx.of('a', 'b'), CharStream.defer(CharStream::empty).iteratorEx(), ByteStream.of(ByteIterator.of((byte) 1)).iteratorEx(),
-                ByteIteratorEx.of((byte) 1, (byte) 2), ByteStream.of(ByteIterator.of((byte) 1)).skip(1).iteratorEx());
+                ByteIteratorEx.of((byte) 1, (byte) 2), ByteStream.of(ByteIterator.of((byte) 1)).skip(1).iteratorEx(),
+                LongStream.of(LongIterator.of(1, 2)).cycled().iteratorEx(), DoubleStream.of(DoubleIterator.of(1, 2)).cycled().iteratorEx(),
+                FloatStream.of(FloatIterator.of(1, 2)).cycled().iteratorEx(), ShortStream.of(ShortIterator.of((short) 1)).cycled().iteratorEx(),
+                CharStream.of(CharIterator.of('a')).cycled().iteratorEx(), ByteStream.of(ByteIterator.of((byte) 1)).cycled().iteratorEx());
 
         for (final Iterator<?> iter : resumable) {
             assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(iter), iter.getClass().getName());
@@ -1116,10 +1131,7 @@ public class DeepReview20261130PrimitiveStepResumeTest extends TestBase {
             assertEquals(ObjIteratorEx.SKIP_BY_NEXT, ObjIteratorEx.skipKind(iter), iter.getClass().getName());
         }
 
-        final List<Iterator<?>> ownAdvance = Arrays.asList(LongStream.of(LongIterator.of(1, 2)).cycled().iteratorEx(),
-                DoubleStream.of(DoubleIterator.of(1, 2)).cycled().iteratorEx(), FloatStream.of(FloatIterator.of(1, 2)).cycled().iteratorEx(),
-                ShortStream.of(ShortIterator.of((short) 1)).cycled().iteratorEx(), CharStream.of(CharIterator.of('a')).cycled().iteratorEx(),
-                ByteStream.of(ByteIterator.of((byte) 1)).cycled().iteratorEx(), LongIteratorEx.empty(), CharIteratorEx.empty());
+        final List<Iterator<?>> ownAdvance = Arrays.asList(LongIteratorEx.empty(), CharIteratorEx.empty());
 
         for (final Iterator<?> iter : ownAdvance) {
             assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(iter), iter.getClass().getName());

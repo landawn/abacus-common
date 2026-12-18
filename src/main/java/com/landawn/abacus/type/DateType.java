@@ -84,21 +84,27 @@ public class DateType extends AbstractDateType<Date> {
      * Converts an arbitrary object to a {@link java.sql.Date} instance.
      * The conversion rules are:
      * <ul>
-     *   <li>{@link Number}: treated as milliseconds since the Unix epoch</li>
+     *   <li>{@link Number} supplies epoch milliseconds. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Date}: the time instant is used to construct a new {@link java.sql.Date}</li>
      *   <li>{@link java.util.Calendar}: creates a new {@link java.sql.Date} from {@link java.util.Calendar#getTimeInMillis()}</li>
+     *   <li>{@link java.time.Instant}, {@link java.time.OffsetDateTime} and {@link java.time.ZonedDateTime}
+     *       supply the instant, truncated to milliseconds.</li>
+     *   <li>{@link java.time.LocalDate} and {@link java.time.LocalDateTime} use JDBC local calendar rules
+     *       in the default time zone. A date alone represents local midnight.</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>Any other type: converted to its string representation, then parsed via {@link #valueOf(String)}</li>
      * </ul>
      *
      * @param obj the object to convert; may be {@code null}
      * @return a {@link java.sql.Date} representing the input value, or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if the non-null value is not a supported date/time representation, or a non-lenient calendar contains invalid fields.
+     * @throws IllegalArgumentException if the number is non-finite or outside the {@code long} range, the epoch milliseconds overflow
+     *         a {@code long}, the {@link java.time.LocalDate} or {@link java.time.LocalDateTime} is outside the JDBC date range,
+     *         the date/time representation is unsupported, or a non-lenient calendar contains invalid fields.
      */
     @Override
     public Date valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number) {
-            return new Date(((Number) obj).longValue());
+        if (obj instanceof Number num) {
+            return new Date(epochMillis(num));
         } else if (obj instanceof java.util.Date) {
             return new Date(((java.util.Date) obj).getTime());
         } else if (obj instanceof java.util.Calendar cal) {
@@ -111,6 +117,14 @@ public class DateType extends AbstractDateType<Date> {
             return new Date(Utils.toEpochMilli(odt.toInstant(), obj));
         } else if (obj instanceof java.time.ZonedDateTime zdt) {
             return new Date(Utils.toEpochMilli(zdt.toInstant(), obj));
+        } else if (obj instanceof java.time.LocalDate || obj instanceof java.time.LocalDateTime) {
+            // The ISO text parser uses a proleptic Gregorian calendar. JDBC uses a hybrid
+            // calendar, so going through a String can shift dates before October 1582.
+            try {
+                return obj instanceof java.time.LocalDate date ? Utils.toSqlDate(date) : new Date(Utils.toEpochMilli((java.time.LocalDateTime) obj));
+            } catch (final ArithmeticException e) {
+                throw new IllegalArgumentException("Local value is outside the JDBC date range: " + obj, e);
+            }
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));
@@ -128,10 +142,6 @@ public class DateType extends AbstractDateType<Date> {
      *       ({@link IllegalArgumentException})</li>
      *   <li>All other values: parsed by {@link com.landawn.abacus.util.Dates#parseToDate(String)}</li>
      * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null} or empty
      * @return a {@link java.sql.Date} parsed from {@code str}, or {@code null} if {@code str} is {@code null}, empty, or the literal {@code "null"}
@@ -179,22 +189,7 @@ public class DateType extends AbstractDateType<Date> {
     @MayReturnNull
     @Override
     public Date valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Dates.createDate(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseDateTime(cbuf, offset, length, Dates::createDate);
     }
 
     /**

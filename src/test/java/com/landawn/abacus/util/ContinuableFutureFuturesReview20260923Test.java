@@ -822,9 +822,13 @@ public class ContinuableFutureFuturesReview20260923Test extends TestBase {
     }
 
     @Test
-    public void c016_withIsPrivate() throws Exception {
-        // Structural pin: the former package-private @Deprecated internal is now private (no deprecation needed).
-        assertTrue(Modifier.isPrivate(ContinuableFuture.class.getDeclaredMethod("with", Executor.class, long.class, TimeUnit.class).getModifiers()));
+    public void c016_withIsNotExposed() {
+        // A removed helper and a private helper both keep the internal configuration API inaccessible.
+        for (final var method : ContinuableFuture.class.getDeclaredMethods()) {
+            if ("with".equals(method.getName())) {
+                assertTrue(Modifier.isPrivate(method.getModifiers()));
+            }
+        }
     }
 
     @Test

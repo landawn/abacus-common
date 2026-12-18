@@ -15,13 +15,12 @@
  */
 
 /**
- * Core utility classes for Abacus: collections, strings, I/O, beans, CSV/JSON helpers, sequences,
- * functional factories, and value types.
+ * Utilities for collections, text, I/O, bean access, tabular data and functional programming.
  *
  * <h2>Where to start</h2>
  * <ul>
  *   <li>{@link N} &mdash; the primary facade (null-safe arrays, collections, objects, math, and more).</li>
- *   <li>Plural static-utility holders: {@link Strings}, {@link Numbers}, {@link Dates}, {@link Array},
+ *   <li>General utilities include {@link Strings}, {@link Numbers}, {@link Dates}, {@link Array},
  *       {@link Maps}, {@link Iterables}, {@link Iterators}, {@link Comparators}, {@link ClassUtil},
  *       {@link IOUtil}, {@link Beans}.</li>
  *   <li>Primitive lists: {@link BooleanList}, {@link CharList}, {@link ByteList}, {@link ShortList},
@@ -29,20 +28,19 @@
  *   <li>Collection types: {@link Multiset}, {@link Multimap}, {@link ListMultimap}, {@link SetMultimap},
  *       {@link BiMap}, and the {@code Immutable*} family ({@link ImmutableList}, {@link ImmutableSet},
  *       {@link ImmutableMap}, …).</li>
- *   <li>Tabular data: {@link Dataset}, {@link Sheet} (copy-producing {@code transposed()} vs in-place
- *       {@code sortBy*}).</li>
+ *   <li>{@link Dataset} and {@link Sheet} hold tabular data. {@link Sheet#transposed()} returns
+ *       a copy. The {@code sortBy*} methods change the order in place.</li>
  *   <li>Lazy sequences: {@link Seq} (checked-exception pipelines). Object and primitive streams live in
  *       {@link com.landawn.abacus.util.stream}.</li>
- *   <li>Text splitting/joining and CSV: {@link Splitter} ({@code split} allocates; {@code splitInto}
- *       writes into a caller-supplied destination), {@link Joiner}, {@link CsvParser}
- *       ({@code parseLine}/{@code parseLineToArray} allocate; {@code parseLineInto} fills an array or
- *       {@code Collection}), {@link CsvUtil}.</li>
+ *   <li>{@link Splitter} and {@link Joiner} split and join text. Use {@link CsvParser} for individual
+ *       CSV records and {@link CsvUtil} for tabular CSV data. To reuse an existing destination, see
+ *       {@link Splitter#splitInto} and {@link CsvParser#parseLineInto}.</li>
  *   <li>Functional factories: {@link Fn}, {@link Fnn} (throwable callbacks), plus {@link Consumers},
  *       {@link Predicates}, {@link Functions}, {@link Suppliers}, {@link BiConsumers},
  *       {@link BiPredicates}, {@link BiFunctions}, {@link UnaryOperators}, {@link BinaryOperators},
- *       {@link TriConsumers}, {@link TriPredicates}, {@link TriFunctions}. The interfaces themselves
- *       are in {@link com.landawn.abacus.util.function}; throwable variants are nested in
- *       {@link Throwables}.</li>
+ *       {@link TriPredicates}. {@link TriConsumers} and {@link TriFunctions} are reserved for future factories.
+ *       The interfaces live in {@link com.landawn.abacus.util.function}.
+ *       {@link Throwables} contains variants that can throw checked exceptions.</li>
  *   <li>Value types: {@link Pair}, {@link Triple}, {@link Tuple}, {@link Range}, {@link Duration}
  *       (millisecond granularity), {@link Holder}, {@link Indexed}, {@link Timed}, {@link Fraction}.
  *       Optional/nullable wrappers are nested in {@link u} ({@code u.Optional}, {@code u.Nullable},
@@ -52,16 +50,18 @@
  *   <li>Types: {@link TypeReference} captures generic {@link com.landawn.abacus.type.Type} arguments.</li>
  * </ul>
  *
- * <p>The terse facades {@link N}, {@link u}, {@link cs}, {@link Fn}, and {@link Fnn} are intentional
- * and frozen. New public types get descriptive names.</p>
+ * <p>When a {@code toCollection} method takes a factory, supply a fresh, empty collection
+ * independent of the source. For example, {@code iterator.toCollection(ArrayList::new)}
+ * collects the remaining elements of an {@link ObjIterator}. A factory that returns a populated
+ * collection can fail even when the input is empty.</p>
+ *
+ * <p>The short names {@link N}, {@link u}, {@link cs}, {@link Fn} and {@link Fnn} are retained for
+ * compatibility. New public types use descriptive names.</p>
  *
  * <h2>API naming conventions</h2>
  *
- * <p>This package (and the library as a whole) follows a small set of naming
- * conventions for new APIs. Legacy names that predate these rules remain for source and binary
- * compatibility, so existing methods do not always follow them. They are summarized here so new
- * public API stays predictable; the
- * complete contributor guide lives in {@code docs/naming-conventions.md}.</p>
+ * <p>These conventions apply to new APIs. Some older names remain for source and binary
+ * compatibility. The complete contributor guide is in {@code docs/naming-conventions.md}.</p>
  *
  * <h3>Guiding principles</h3>
  * <ul>
@@ -77,7 +77,7 @@
  * <h3>Verb / prefix dictionary</h3>
  * <ul>
  *   <li>{@code isXxx} / {@code hasXxx} / {@code canXxx} &mdash; side-effect-free
- *       boolean query. The only prefixes that return a bare boolean answer.</li>
+ *       boolean query. See also the collective predicates below.</li>
  *   <li>{@code checkXxx} &mdash; validate a precondition and <b>throw</b> on
  *       failure (returns {@code void} or the validated argument). A
  *       {@code check*} method never returns a plain boolean answer.</li>

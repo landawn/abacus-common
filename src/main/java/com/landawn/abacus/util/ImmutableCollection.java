@@ -293,14 +293,13 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
     public boolean containsAll(final Collection<?> c) {
         Objects.requireNonNull(c);
 
-        return coll.containsAll(c);
+        return coll.containsAll(N.membershipElements(c));
     }
 
     /**
      * Returns {@code true} if this collection contains the specified element.
-     * More formally, returns {@code true} if and only if this collection contains
-     * at least one element {@code e} such that
-     * {@code (valueToFind==null ? e==null : valueToFind.equals(e))}.
+     * Membership follows the backing collection. A wrapped {@link IdentityHashSet} compares
+     * references, and a sorted set may use its comparator to determine equivalence.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -324,6 +323,8 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
      * Returns an iterator over the elements in this collection.
      * The returned iterator's {@code remove()} method throws {@link UnsupportedOperationException}.
      *
+     * For {@link java.util.Collections#nCopies(int, Object)} the iterator can skip or
+     * count repeated positions without visiting them individually.
      * <p>The order of elements returned by the iterator depends on the underlying
      * collection type. For ordered collections (like List), the iteration order
      * is predictable. For unordered collections (like Set), the order may vary.</p>
@@ -341,7 +342,7 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
      */
     @Override
     public ObjIterator<E> iterator() {
-        return ObjIterator.of(coll.iterator());
+        return ObjIterator.of(coll);
     }
 
     /**
@@ -366,6 +367,8 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
      * Returns a {@link Spliterator} over the elements in this collection, delegating to the backing
      * collection's own spliterator so that its characteristics (for example {@code SIZED} plus
      * {@code ORDERED} for a list, or {@code DISTINCT} for a set) and its split policy are preserved.
+     * A {@link java.util.IdentityHashMap} key view can contain different references that compare
+     * equal, so its spliterator omits {@link Spliterator#DISTINCT}.
      *
      * <p><b>Note for subclasses:</b> any subclass that presents its backing collection in a different
      * iteration order must override this method (see {@code ImmutableList.ReverseImmutableList}),
@@ -375,7 +378,8 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
      */
     @Override
     public Spliterator<E> spliterator() {
-        return coll.spliterator();
+        final Spliterator<E> source = coll.spliterator();
+        return IdentityHashSet.IdentitySpliterator.isIdentityKeys(source) ? new IdentityHashSet.IdentitySpliterator<>(source) : source;
     }
 
     /**
@@ -545,5 +549,39 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
     public String toString() {
         // Format through this wrapper so direct self-references use the standard marker.
         return super.toString();
+    }
+
+    /**
+     * Shared by the list, set and map builders, which publish their storage without copying it.
+     * An input iterator, hash function or other callback can call back into the same builder.
+     * Publishing during such a callback would let the outer operation modify an already built result.
+     */
+    static abstract class BuilderSupport {
+        private boolean built;
+        private boolean mutating;
+
+        final void beginMutation() {
+            if (built) {
+                throw new IllegalStateException("This builder has already been consumed by build() and cannot be modified");
+            }
+
+            checkIdle();
+            mutating = true;
+        }
+
+        final void endMutation() {
+            mutating = false;
+        }
+
+        final void markBuilt() {
+            checkIdle();
+            built = true;
+        }
+
+        private void checkIdle() {
+            if (mutating) {
+                throw new IllegalStateException("This builder is already being modified");
+            }
+        }
     }
 }

@@ -113,7 +113,7 @@ class Log4Jv2Logger extends AbstractLogger {
      * @param name the name of the logger; must not be {@code null}
      * @throws IllegalArgumentException if {@code name} is {@code null}
      * @throws RuntimeException if no Log4j 2 logging provider is bound and {@code LogManager} falls back
-     *         to {@link SimpleLoggerContextFactory}
+     *         to {@link SimpleLoggerContextFactory}, or a provider returns no logger for the requested name
      */
     public Log4Jv2Logger(final String name) {
         super(name);
@@ -127,6 +127,10 @@ class Log4Jv2Logger extends AbstractLogger {
 
         loggerImpl = (ExtendedLogger) (Logger.ROOT_LOGGER_NAME.equals(name) ? org.apache.logging.log4j.LogManager.getRootLogger()
                 : org.apache.logging.log4j.LogManager.getLogger(name));
+
+        if (loggerImpl == null) {
+            throw new IllegalStateException("Log4j 2 returned no logger for " + name);
+        }
     }
 
     /**

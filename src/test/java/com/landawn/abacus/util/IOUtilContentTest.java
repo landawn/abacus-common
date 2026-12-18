@@ -15,6 +15,8 @@ import java.nio.file.Files;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.exception.UncheckedIOException;
+
 public class IOUtilContentTest extends IOUtilTestSupport {
 
     // contentEquals
@@ -204,6 +206,128 @@ public class IOUtilContentTest extends IOUtilTestSupport {
     }
 
     @Test
+    public void testContentEqualsDoesNotInventNulWhenReaderMakesNoProgress() {
+        assertFalse(IOUtil.contentEquals(stalledReader(), new StringReader("\0")));
+        assertTrue(IOUtil.contentEquals(stalledReader(), new StringReader("")));
+        assertTrue(IOUtil.contentEquals(new StringReader(""), stalledReader()));
+        assertTrue(IOUtil.contentEquals(stalledReader(), stalledReader()));
+    }
+
+    @Test
+    public void testContentEqualsRejectsCountsBeyondTheRequestedRange() {
+        final InputStream bytes = new ByteArrayInputStream(new byte[0]) {
+            @Override
+            public int read(final byte[] buffer, final int offset, final int length) {
+                return length + 1;
+            }
+        };
+
+        assertThrows(UncheckedIOException.class, () -> IOUtil.contentEquals(bytes, InputStream.nullInputStream()));
+        assertThrows(UncheckedIOException.class, () -> IOUtil.contentEquals(badReader(false), Reader.nullReader()));
+        assertThrows(UncheckedIOException.class, () -> IOUtil.contentEquals(badReader(true), Reader.nullReader()));
+        assertThrows(UncheckedIOException.class, () -> IOUtil.contentEquals(Reader.nullReader(), badReader(true)));
+    }
+
+    private static Reader badReader(final boolean stall) {
+        return new Reader() {
+            private boolean first = stall;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                if (first) {
+                    first = false;
+                    return 0;
+                }
+
+                return length + 1;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
+    @Test
+    public void testContentEqualsTreatsAllNegativeCountsAsEndOfInput() {
+        final InputStream bytes = new ByteArrayInputStream(new byte[0]) {
+            @Override
+            public int read(final byte[] buffer, final int offset, final int length) {
+                return -2;
+            }
+        };
+        final Reader chars = new StringReader("") {
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                return Integer.MIN_VALUE;
+            }
+        };
+
+        assertTrue(IOUtil.contentEquals(bytes, InputStream.nullInputStream()));
+        assertTrue(IOUtil.contentEquals(chars, Reader.nullReader()));
+    }
+
+    private static Reader stalledReader() {
+        return new Reader() {
+            private int calls;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                assertTrue(++calls <= 2, "comparing two stalled readers must stop after one retry");
+                return 0;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
+    @Test
+    public void testContentEqualsUsesOverriddenSingleReadForFinalProbe() {
+        final Reader reader = new Reader() {
+            @Override
+            public int read() {
+                return 0;
+            }
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                throw new AssertionError("Only the single-character probe is needed after the other reader ends");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        assertFalse(IOUtil.contentEquals(new StringReader(""), reader));
+    }
+
+    @Test
+    public void testContentEqualsRetryCanReadAGenuineNul() {
+        final Reader reader = new Reader() {
+            private int calls;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                if (calls++ == 0) {
+                    return 0;
+                }
+                if (calls == 2) {
+                    buffer[offset] = 0;
+                    return 1;
+                }
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        assertTrue(IOUtil.contentEquals(reader, new StringReader("\0")));
+    }
+
+    @Test
     public void testContentEqualsRejectsIdenticalDirectory() throws IOException {
         File directory = Files.createDirectory(tempFolder.resolve("content-directory")).toFile();
 
@@ -212,6 +336,52 @@ public class IOUtilContentTest extends IOUtilTestSupport {
     }
 
     // contentEqualsIgnoreEOL
+
+    @Test
+    public void testContentEqualsIgnoreEOL_stopsAtAMismatchOnAnUnterminatedLine() {
+        final Reader reader = new StringReader("a") {
+            private boolean read;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                if (read) {
+                    throw new IOException("the next block is unavailable");
+                }
+
+                read = true;
+                return super.read(buffer, offset, length);
+            }
+        };
+
+        assertFalse(IOUtil.contentEqualsIgnoreEOL(reader, new StringReader("b")));
+    }
+
+    @Test
+    public void testContentEqualsIgnoreEOL_preservesEmptyLinesAndCrossBufferTerminators() {
+        for (final int prefixLength : new int[] { 0, 1, Objectory.BUFFER_SIZE - 1, Objectory.BUFFER_SIZE }) {
+            final String prefix = "x".repeat(prefixLength);
+            for (final String left : new String[] { "", "\n", "\r\n", "\r\r", "\r\r\n", "\r\n\n", "\n\n\n", "\rx", "\r\nx\r" }) {
+                for (final String right : new String[] { "", "\r", "\n\n", "\nx", "\n\n\n" }) {
+                    final boolean equal = (prefix + left).lines().toList().equals((prefix + right).lines().toList());
+                    assertEquals(equal, IOUtil.contentEqualsIgnoreEOL(new StringReader(prefix + left), new StringReader(prefix + right)));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testContentEqualsIgnoreEOL_honorsCustomBufferedLineReaders() {
+        final Reader reader = new java.io.BufferedReader(new StringReader("ignored")) {
+            private int line;
+
+            @Override
+            public String readLine() {
+                return line++ == 0 ? "actual" : null;
+            }
+        };
+
+        assertTrue(IOUtil.contentEqualsIgnoreEOL(reader, new StringReader("actual\n")));
+    }
 
     @Test
     public void testContentEqualsIgnoreEOL_Files_DifferentContent() throws Exception {
@@ -232,7 +402,7 @@ public class IOUtilContentTest extends IOUtilTestSupport {
         File file2 = Files.createTempFile(tempFolder, "eol-win", ".txt").toFile();
 
         Files.write(file1.toPath(), "Line1\nLine2\n".getBytes(UTF_8));
-        Files.write(file2.toPath(), "Line1\nLine2\n".getBytes(UTF_8));
+        Files.write(file2.toPath(), "Line1\r\nLine2\r\n".getBytes(UTF_8));
 
         boolean result = IOUtil.contentEqualsIgnoreEOL(file1, file2, UTF_8.name());
 
@@ -281,7 +451,7 @@ public class IOUtilContentTest extends IOUtilTestSupport {
     @Test
     public void testContentEqualsIgnoreEOL_Readers_DifferentEOL() throws Exception {
         Reader r1 = new StringReader("Line1\nLine2");
-        Reader r2 = new StringReader("Line1\nLine2");
+        Reader r2 = new StringReader("Line1\rLine2");
 
         boolean result = IOUtil.contentEqualsIgnoreEOL(r1, r2);
 

@@ -23,31 +23,17 @@ import java.sql.SQLException;
 import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
- * Type handler for {@link java.net.URI} instances.
- * <p>
- * This class provides conversion between URI objects and their string representations,
- * as well as database operations for storing and retrieving URI values via JDBC.
- * </p>
+ * Converts relative and absolute {@link URI} references to and from text.
+ * JDBC reads and writes use strings, including the empty string for an empty reference.
  *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Get the URI type handler
- * Type<URI> type = TypeFactory.getType(URI.class);
- *
- * // Convert string to URI
- * URI uri = type.valueOf("https://example.com/path?query=value");
- *
- * // Convert URI to string
- * String str = type.stringOf(uri);
- *
- * // Use with PreparedStatement
- * type.set(preparedStatement, 1, uri);
- *
- * // Retrieve from ResultSet
- * URI result = type.get(resultSet, "uri_column");
+ * Type<URI> type = Type.of(URI.class);
+ * URI uri = type.valueOf("../items?q=test");
+ * String text = type.stringOf(uri);   // "../items?q=test"
  * }</pre>
  *
  * @see java.net.URI
+ * @see URLType
  * @see AbstractType
  */
 public class URIType extends AbstractType<URI> {
@@ -66,19 +52,9 @@ public class URIType extends AbstractType<URI> {
     }
 
     /**
-     * Returns the Class object representing the URI class.
-     * <p>
-     * This method returns {@code URI.class}, which is the Class object for the
-     * {@link java.net.URI} class that this URIType handles.
-     * </p>
+     * Returns the Java class handled by this type.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URI> type = TypeFactory.getType(URI.class);
-     * Class<URI> clazz = type.javaType();   // Returns URI.class
-     * }</pre>
-     *
-     * @return the Class object for URI.class
+     * @return {@code URI.class}
      */
     @Override
     public Class<URI> javaType() {
@@ -86,23 +62,7 @@ public class URIType extends AbstractType<URI> {
     }
 
     /**
-     * Converts a {@link URI} instance to its string representation (the URI text).
-     * <p>
-     * If the input URI is {@code null}, this method returns {@code null}.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URI> type = TypeFactory.getType(URI.class);
-     * URI uri = URI.create("https://example.com/path");
-     * String str = type.stringOf(uri);   // Returns "https://example.com/path"
-     * }</pre>
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Returns the URI text as supplied by {@link URI#toString()}.
      *
      * @param x the URI instance to convert to string
      * @return the string representation of the URI, or {@code null} if the input is null
@@ -111,42 +71,23 @@ public class URIType extends AbstractType<URI> {
      */
     @Override
     public String stringOf(final URI x) {
-        return (x == null) ? null : x.toString();
+        return x == null ? null : x.toString();
     }
 
     /**
-     * Parses a string representation to create a URI instance.
-     * <p>
-     * This method creates a URI instance from the provided string using {@link URI#create(String)}.
-     * If the string is {@code null}, this method returns {@code null}. An empty string is a valid
-     * relative URI reference under {@link URI}; it is therefore preserved as {@code URI.create("")}
-     * instead of being conflated with {@code null}.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URI> type = TypeFactory.getType(URI.class);
-     * URI uri = type.valueOf("https://example.com/path");   // Creates a URI
-     * }</pre>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type ({@code null} yields {@code null}, while {@code ""} yields {@code URI.create("")}).
-     * Strings produced by {@link Object#toString()} on arbitrary types are not guaranteed to be parseable in this way.</p>
+     * Uses {@link URI#create(String)} to parse the supplied URI reference.
+     * An empty string denotes the valid relative reference {@code URI.create("")}.
      *
      * @param str the string to convert to a URI
      * @return a URI instance created from the string, or {@code null} if the string is {@code null}
-     * @throws IllegalArgumentException if the string violates RFC 2396 URI syntax rules.
+     * @throws IllegalArgumentException if {@link URI#create(String)} rejects the supplied text
      * @see #valueOf(Object)
      * @see #stringOf(URI)
      */
     @MayReturnNull
     @Override
     public URI valueOf(final String str) throws IllegalArgumentException {
-        if (str == null) {
-            return null; // NOSONAR
-        }
-
-        return java.net.URI.create(str); // NOSONAR
+        return str == null ? null : java.net.URI.create(str);
     }
 
     /**
@@ -155,7 +96,7 @@ public class URIType extends AbstractType<URI> {
      * @param obj the object to convert; may be {@code null}
      * @return the same {@code URI} if {@code obj} is already a {@code URI}, a parsed {@code URI} otherwise,
      *         or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if the string representation violates RFC 2396 URI syntax rules
+     * @throws IllegalArgumentException if {@link URI#create(String)} rejects the string representation
      */
     @MayReturnNull
     @Override
@@ -175,21 +116,7 @@ public class URIType extends AbstractType<URI> {
     }
 
     /**
-     * Retrieves a URI value from a ResultSet at the specified column index.
-     * <p>
-     * This method reads a string value from the ResultSet and converts it to a URI
-     * using the {@link #valueOf(String)} method.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URI> type = TypeFactory.getType(URI.class);
-     * try (ResultSet rs = statement.executeQuery("SELECT homepage FROM websites")) {
-     *     if (rs.next()) {
-     *         URI homepage = type.get(rs, 1);   // Get URI from first column
-     *     }
-     * }
-     * }</pre>
+     * Parses the column text returned by {@link ResultSet#getString(int)}.
      *
      * @param rs the ResultSet to read from
      * @param columnIndex the column index (1-based) of the URI value
@@ -204,21 +131,7 @@ public class URIType extends AbstractType<URI> {
     }
 
     /**
-     * Retrieves a URI value from a ResultSet using the specified column label.
-     * <p>
-     * This method reads a string value from the ResultSet and converts it to a URI
-     * using the {@link #valueOf(String)} method.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URI> type = TypeFactory.getType(URI.class);
-     * try (ResultSet rs = statement.executeQuery("SELECT homepage FROM websites")) {
-     *     if (rs.next()) {
-     *         URI homepage = type.get(rs, "homepage");   // Get URI by column name
-     *     }
-     * }
-     * }</pre>
+     * Parses the column text returned by {@link ResultSet#getString(String)}.
      *
      * @param rs the ResultSet to read from
      * @param columnName the label of the column containing the URI value
@@ -233,18 +146,7 @@ public class URIType extends AbstractType<URI> {
     }
 
     /**
-     * Sets a URI value in a PreparedStatement at the specified parameter index.
-     * <p>
-     * This method converts the URI to its string representation and sets it in the
-     * PreparedStatement. If the URI is {@code null}, a NULL value is set.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URI> type = TypeFactory.getType(URI.class);
-     * PreparedStatement stmt = conn.prepareStatement("INSERT INTO websites (homepage) VALUES (?)");
-     * type.set(stmt, 1, URI.create("https://example.com"));   // Set URI at parameter index 1
-     * }</pre>
+     * Binds the URI text using {@link PreparedStatement#setString(int, String)}.
      *
      * @param statement the PreparedStatement to set the value in
      * @param columnIndex the parameter index (1-based) where to set the URI value
@@ -258,18 +160,7 @@ public class URIType extends AbstractType<URI> {
     }
 
     /**
-     * Sets a URI value in a CallableStatement using the specified parameter name.
-     * <p>
-     * This method converts the URI to its string representation and sets it in the
-     * CallableStatement. If the URI is {@code null}, a NULL value is set.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URI> type = TypeFactory.getType(URI.class);
-     * CallableStatement stmt = conn.prepareCall("{call update_website(?)}");
-     * type.set(stmt, "homepage", URI.create("https://example.com"));   // Set URI by parameter name
-     * }</pre>
+     * Binds the URI text using {@link CallableStatement#setString(String, String)}.
      *
      * @param statement the CallableStatement to set the value in
      * @param parameterName the name of the parameter where to set the URI value

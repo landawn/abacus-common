@@ -15,15 +15,13 @@
 package com.landawn.abacus.util;
 
 import java.lang.invoke.MethodHandles;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
 
 import com.esotericsoftware.reflectasm.ConstructorAccess;
 import com.esotericsoftware.reflectasm.FieldAccess;
@@ -31,23 +29,17 @@ import com.esotericsoftware.reflectasm.MethodAccess;
 import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
- * High-performance reflection utility class that leverages ASM (bytecode manipulation) for faster
- * field access, method invocation, and object construction compared to standard Java reflection.
+ * Internal adapter for ReflectASM bytecode generation, including method invocation, field
+ * access and object construction.
  * This class provides a fluent API, but its generic result casts are unchecked and callers remain
  * responsible for requesting the actual field or method result type.
  *
  * <p><b>Internal adapter.</b> This class is package-private: it exists to give {@link Reflection} a
  * ReflectASM-backed fast path and is not part of the public API. Application code should use
- * {@link Reflection}, which carries the equivalent public entry points. Its {@code get}/{@code set} fall
- * back to standard reflection whenever the generated accessor rejects the field or fails to link, so a
- * field ReflectASM cannot reach is still read and written. Its {@code invoke}/{@code call} select reflection
+ * {@link Reflection}. Its {@code get}/{@code set} use cached reflective fields. Its {@code invoke}/{@code call} select reflection
  * before invocation for members {@code canInvoke} rejects, including known visibility and module restrictions.
  * An {@link IllegalAccessError} from an accepted invocation is propagated without retrying the target. The examples below
  * illustrate this internal API and compile only from within {@code com.landawn.abacus.util}.</p>
- *
- * <p>ReflectASM uses the EsotericSoftware's ReflectASM library internally, which generates bytecode
- * at runtime to create direct field accessors and method invokers, avoiding the overhead of Java's
- * built-in reflection API. This results in significantly better performance for repeated operations.</p>
  *
  * <p>Generated accessors are cached per target class. Actual performance depends on the JVM,
  * access pattern, and warm-up state; callers should benchmark their own workload.</p>
@@ -102,28 +94,10 @@ import com.landawn.abacus.annotation.MayReturnNull;
  */
 final class ReflectASM<T> {
 
-    /** Shared empty parameter-type array used for no-argument lookups. */
-    @SuppressWarnings("rawtypes")
-    static final Class[] EMPTY_CLASSES = {};
-
     private static final ClassValue<FieldAccess> FIELD_ACCESS_CACHE = new ClassValue<>() {
         @Override
         protected FieldAccess computeValue(final Class<?> type) {
             return FieldAccess.get(type);
-        }
-    };
-
-    private static final ClassValue<Map<Field, Integer>> FIELD_INDEXES_BY_FIELD = new ClassValue<>() {
-        @Override
-        protected Map<Field, Integer> computeValue(final Class<?> type) {
-            final Field[] fields = FIELD_ACCESS_CACHE.get(type).getFields();
-            final Map<Field, Integer> result = N.newHashMap(fields.length);
-
-            for (int i = 0, n = fields.length; i < n; i++) {
-                result.put(fields[i], i);
-            }
-
-            return result;
         }
     };
 
@@ -159,18 +133,19 @@ final class ReflectASM<T> {
                 return Collections.emptyMap();
             }
 
-            final Map<String, int[]> result = new HashMap<>();
+            // Size each overload group once. Growing a new array for every overload copies a
+            // quadratic number of indices for heavily overloaded utility classes.
+            final Map<String, Integer> counts = new HashMap<>();
+            for (final String name : methodNames) {
+                counts.merge(name, 1, Integer::sum);
+            }
 
-            for (int i = 0, n = methodNames.length; i < n; i++) {
-                final int[] indexes = result.get(methodNames[i]);
-
-                if (indexes == null) {
-                    result.put(methodNames[i], new int[] { i });
-                } else {
-                    final int[] newIndexes = Arrays.copyOf(indexes, indexes.length + 1);
-                    newIndexes[indexes.length] = i;
-                    result.put(methodNames[i], newIndexes);
-                }
+            final Map<String, int[]> result = N.newHashMap(counts.size());
+            for (int i = methodNames.length - 1; i >= 0; i--) {
+                final String name = methodNames[i];
+                final int position = counts.get(name) - 1;
+                result.computeIfAbsent(name, key -> new int[position + 1])[position] = i;
+                counts.put(name, position);
             }
 
             return result;
@@ -188,27 +163,48 @@ final class ReflectASM<T> {
      * accessor. Its argument casts must satisfy both Java visibility and module exports; otherwise they fail with
      * {@link IllegalAccessError} before the method is reached.</p>
      */
-    private static final ClassValue<Map<String, Set<Integer>>> HIDDEN_METHOD_ARITIES = new ClassValue<>() {
+    private static final ClassValue<Map<String, BitSet>> HIDDEN_METHOD_ARITIES = new ClassValue<>() {
         @Override
-        protected Map<String, Set<Integer>> computeValue(final Class<?> type) {
-            final Map<String, Set<Integer>> result = new HashMap<>();
+        protected Map<String, BitSet> computeValue(final Class<?> type) {
+            final Map<String, BitSet> result = new HashMap<>();
+            // The array belongs to this lookup. Remove overrides during the hierarchy scan instead
+            // of probing each class for every Object method and throwing on each absent declaration.
+            final Method[] inherited = Object.class.getDeclaredMethods();
 
-            for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
                 for (final Method method : current.getDeclaredMethods()) {
-                    if (current == Object.class ? !isOverriddenBelowObject(type, method)
-                            : !Modifier.isPublic(method.getModifiers()) || !isAsmAccessibleType(current) || !hasAsmAccessibleParameterTypes(method)) {
-                        result.computeIfAbsent(method.getName(), k -> new HashSet<>()).add(method.getParameterCount());
+                    if (!Modifier.isPublic(method.getModifiers()) || !isAsmAccessibleType(current) || !hasAsmAccessibleParameterTypes(method)) {
+                        hide(result, method);
+                    } else if (!Modifier.isStatic(method.getModifiers())) {
+                        for (int i = 0; i < inherited.length; i++) {
+                            final Method other = inherited[i];
+
+                            if (other != null && method.getName().equals(other.getName()) && method.getParameterCount() == other.getParameterCount()
+                                    && Arrays.equals(method.getParameterTypes(), other.getParameterTypes())) {
+                                inherited[i] = null;
+                            }
+                        }
                     }
+                }
+            }
+
+            for (final Method method : inherited) {
+                if (method != null) {
+                    hide(result, method);
                 }
             }
 
             for (final Method method : type.getMethods()) {
                 if (method.getDeclaringClass().isInterface()) {
-                    result.computeIfAbsent(method.getName(), k -> new HashSet<>()).add(method.getParameterCount());
+                    hide(result, method);
                 }
             }
 
             return result;
+        }
+
+        private static void hide(final Map<String, BitSet> hidden, final Method method) {
+            hidden.computeIfAbsent(method.getName(), k -> new BitSet()).set(method.getParameterCount());
         }
     };
 
@@ -263,7 +259,7 @@ final class ReflectASM<T> {
      * accessibility (verified via {@link MethodHandles#publicLookup()}) in a package exported to all modules at
      * runtime. Note that {@code publicLookup().accessClass(type)} checks the JVM classfile {@code ACC_PUBLIC} flag
      * on {@code type} itself rather than walking enclosing classes, so a {@code public} nested class inside a
-     * non-public enclosing class is considered accessible. The metadata is cached so repeated field and method
+     * non-public enclosing class is considered accessible. The metadata is cached so repeated method
      * access does not inspect module exports. If an export is added later, a cached rejection merely retains the
      * safe reflection fallback.
      *
@@ -272,32 +268,6 @@ final class ReflectASM<T> {
      */
     static boolean isAsmAccessibleType(final Class<?> type) {
         return ASM_ACCESSIBLE_TYPES.get(type);
-    }
-
-    /**
-     * Whether a class between {@code type} and {@code Object} declares a non-private instance method with the same
-     * signature as {@code objectMethod} ({@code toString()}, {@code equals(Object)}, {@code hashCode()} and so on).
-     * Such an override is the only method of that name and parameter list ReflectASM can dispatch to, so it is not a
-     * hidden competitor; an {@code Object} method that is not overridden (or cannot be, like {@code getClass()}) is.
-     *
-     * @param type the class whose method table is being described
-     * @param objectMethod a method declared by {@code Object}
-     * @return {@code true} if the hierarchy below {@code Object} overrides it
-     */
-    private static boolean isOverriddenBelowObject(final Class<?> type, final Method objectMethod) {
-        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
-            try {
-                final Method declared = current.getDeclaredMethod(objectMethod.getName(), objectMethod.getParameterTypes());
-
-                if (!Modifier.isPrivate(declared.getModifiers()) && !Modifier.isStatic(declared.getModifiers())) {
-                    return true;
-                }
-            } catch (final NoSuchMethodException e) {
-                // not declared at this level
-            }
-        }
-
-        return false;
     }
 
     private final Class<T> cls;
@@ -504,7 +474,7 @@ final class ReflectASM<T> {
      * <p><b>Warning:</b> a {@code private} field that hides a non-private field of the same name in a
      * superclass is invisible to the underlying {@code FieldAccess} table, so the name lookup resolves to
      * the inherited field: this method then reads that superclass field and does not throw. Use
-     * {@link Reflection#get(String)}, or the {@code Field} overload of this method, when fields may hide
+     * {@link Reflection#get(String)} when fields may hide
      * one another. (An unshadowed private field, a static field or an absent field does throw, as
      * documented below.)</p>
      *
@@ -526,20 +496,6 @@ final class ReflectASM<T> {
         final FieldAccess fieldAccess = getFieldAccess();
 
         return (V) fieldAccess.get(instance, fieldName);
-    }
-
-    /**
-     * Reads the exact field selected by reflection, preserving its declaring class when a
-     * subclass hides an inherited field with the same name.
-     *
-     * @param <V> the expected field value type
-     * @param field the field to read
-     * @return the field value, cast to {@code V}
-     * @throws RuntimeException if field access cannot be created or the specified field cannot be accessed
-     * @throws NullPointerException if an instance field is accessed without an instance
-     */
-    <V> V get(final Field field) throws RuntimeException, NullPointerException {
-        return (V) getFieldAccess().get(instance, getFieldIndex(field));
     }
 
     /**
@@ -584,8 +540,8 @@ final class ReflectASM<T> {
      * <p><b>Warning:</b> a {@code private} field that hides a non-private field of the same name in a
      * superclass is invisible to the underlying {@code FieldAccess} table, so the name lookup resolves to
      * the inherited field: this method then writes that superclass field, leaves the subclass field
-     * untouched and does not throw. Use {@link Reflection#set(String, Object)}, or the {@code Field}
-     * overload of this method, when fields may hide one another. (An unshadowed private field, a static
+     * untouched and does not throw. Use {@link Reflection#set(String, Object)} when fields may hide
+     * one another. (An unshadowed private field, a static
      * field or an absent field does throw, as documented below.)</p>
      *
      * @param fieldName the name of the field to set; must not be {@code null}
@@ -609,31 +565,6 @@ final class ReflectASM<T> {
         fieldAccess.set(instance, fieldName, value);
 
         return this;
-    }
-
-    /**
-     * Writes the exact field selected by reflection, preserving its declaring class when a
-     * subclass hides an inherited field with the same name.
-     *
-     * @param field the field to write
-     * @param value the value to assign
-     * @throws RuntimeException if field access cannot be created or the specified field cannot be accessed
-     * @throws ClassCastException if {@code value} is not assignable to the field type or its primitive wrapper type
-     * @throws NullPointerException if a field is accessed without an instance, or {@code value} is {@code null} for a primitive field
-     * @throws IllegalAccessError if the field is final and the generated write is rejected
-     */
-    void set(final Field field, final Object value) throws RuntimeException, ClassCastException, NullPointerException, IllegalAccessError {
-        getFieldAccess().set(instance, getFieldIndex(field), value);
-    }
-
-    private int getFieldIndex(final Field field) {
-        final Integer index = FIELD_INDEXES_BY_FIELD.get(cls).get(field);
-
-        if (index == null) {
-            throw new IllegalArgumentException("Unable to find non-private field: " + field);
-        }
-
-        return index;
     }
 
     /**
@@ -703,10 +634,9 @@ final class ReflectASM<T> {
 
         try {
             return (V) methodAccess.invoke(instance, methodName, arguments == null ? N.EMPTY_OBJECT_ARRAY : arguments);
-        } catch (final Exception e) {
-            // Generated invocation can propagate checked exceptions without a throws declaration; routing all
-            // Exceptions through ExceptionUtil also unwraps UndeclaredThrowableException and applies registered mappers.
-            throw ExceptionUtil.toRuntimeException(e, true);
+        } catch (final Throwable failure) {
+            // Generated bytecode can propagate any checked Throwable directly, without a throws clause.
+            throw ExceptionUtil.toRuntimeException(failure, true, true);
         }
     }
 
@@ -795,20 +725,21 @@ final class ReflectASM<T> {
      *         owner, declaring class or parameter type, including a type in a package not exported to all modules)
      */
     boolean canInvoke(final String methodName, final Object... arguments) {
-        return invocableMethodIndex(methodName, arguments) >= 0;
+        return invocableMethodIndex(cls, methodName, arguments) >= 0;
     }
 
     /**
      * Performs the check of {@link #canInvoke(String, Object...)} and returns the position of the accepted method
      * in the class's {@link MethodAccess} table, so that the caller can invoke it with
-     * {@link #invokeMethodAt(int, Object...)} instead of having {@code MethodAccess} look the name up again.
+     * {@link #invokeMethodAt} instead of having {@code MethodAccess} look the name up again.
      *
+     * @param cls the target class
      * @param methodName the name of the method to look up
      * @param arguments the arguments the method would be invoked with
      * @return the table index of the single method {@code canInvoke} accepts, or {@code -1} where it returns
      *         {@code false}
      */
-    int invocableMethodIndex(final String methodName, final Object... arguments) {
+    static int invocableMethodIndex(final Class<?> cls, final String methodName, final Object... arguments) {
         // MethodAccess emits an instance call (invokeinterface) for every method of an interface type, so
         // a static interface method fails to link with IncompatibleClassChangeError when invoked. Standard
         // reflection gives the same results for the other methods of an interface type (the abstract and
@@ -821,9 +752,9 @@ final class ReflectASM<T> {
 
         try {
             final int argCount = arguments == null ? 0 : arguments.length;
-            final Set<Integer> hiddenArities = HIDDEN_METHOD_ARITIES.get(cls).get(methodName);
+            final BitSet hiddenArities = HIDDEN_METHOD_ARITIES.get(cls).get(methodName);
 
-            if (hiddenArities != null && hiddenArities.contains(argCount)) {
+            if (hiddenArities != null && hiddenArities.get(argCount)) {
                 // Leave all competing signatures to Reflection's type-aware resolver, including hidden
                 // overloads that happen to be incompatible with this particular argument. The class-scoped
                 // lookup avoids a reflective hierarchy scan on every invocation of an uncomplicated method.
@@ -839,17 +770,19 @@ final class ReflectASM<T> {
 
             final Class<?>[][] parameterTypes = getMethodAccess(cls).getParameterTypes();
 
-            int matchCount = 0;
             int matchIndex = -1;
 
             for (final int i : nameIndexes) {
                 if (parameterTypes[i].length == argCount) {
-                    matchCount++;
+                    if (matchIndex >= 0) {
+                        return -1;
+                    }
+
                     matchIndex = i;
                 }
             }
 
-            return matchCount == 1 && parametersAssignable(parameterTypes[matchIndex], arguments) ? matchIndex : -1;
+            return matchIndex >= 0 && parametersAssignable(parameterTypes[matchIndex], arguments) ? matchIndex : -1;
         } catch (final RuntimeException | LinkageError e) {
             // MethodAccess generation failed for this class; let the caller use standard reflection.
             // LinkageError is included because an incomplete ReflectASM deployment (for example one whose
@@ -862,24 +795,25 @@ final class ReflectASM<T> {
 
     /**
      * Invokes the method at {@code methodIndex} of the class's {@link MethodAccess} table, as returned by
-     * {@link #invocableMethodIndex(String, Object...)}. Because that method is the only table entry with its name
+     * {@link #invocableMethodIndex}. Because that method is the only table entry with its name
      * and argument count, this is exactly what {@link #invoke(String, Object...)} does after its own name lookup,
      * with the same exceptions.
      *
      * @param <V> the expected return type of the method
+     * @param cls the class whose method table holds the index
+     * @param instance the invocation target, or null for a static method
      * @param methodIndex the table index of the method to invoke
      * @param arguments the arguments to pass to the method
      * @return the return value of the method cast to {@code V}, or {@code null} for {@code void} methods
      */
     @SuppressWarnings("unchecked")
-    <V> V invokeMethodAt(final int methodIndex, final Object... arguments) {
+    static <V> V invokeMethodAt(final Class<?> cls, final Object instance, final int methodIndex, final Object... arguments) {
         final MethodAccess methodAccess = getMethodAccess(cls);
 
         try {
             return (V) methodAccess.invoke(instance, methodIndex, arguments == null ? N.EMPTY_OBJECT_ARRAY : arguments);
-        } catch (final Exception e) {
-            // Generated invocation can propagate checked exceptions without a throws declaration.
-            throw ExceptionUtil.toRuntimeException(e, true);
+        } catch (final Throwable failure) {
+            throw ExceptionUtil.toRuntimeException(failure, true, true);
         }
     }
 
@@ -893,16 +827,12 @@ final class ReflectASM<T> {
                 if (paramTypes[i].isPrimitive()) {
                     return false;
                 }
-            } else if (!wrap(paramTypes[i]).isAssignableFrom(arg.getClass())) {
+            } else if (!ClassUtil.wrapPrimitive(paramTypes[i]).isAssignableFrom(arg.getClass())) {
                 return false;
             }
         }
 
         return true;
-    }
-
-    private static Class<?> wrap(final Class<?> targetClass) {
-        return ClassUtil.isPrimitiveType(targetClass) ? ClassUtil.wrap(targetClass) : targetClass;
     }
 
     private FieldAccess getFieldAccess() {
@@ -920,7 +850,7 @@ final class ReflectASM<T> {
         return (ConstructorAccess<T>) CONSTRUCTOR_ACCESS_CACHE.get(targetClass);
     }
 
-    private MethodAccess getMethodAccess(final Class<?> targetClass) {
+    private static MethodAccess getMethodAccess(final Class<?> targetClass) {
         return METHOD_ACCESS_CACHE.get(targetClass);
     }
 }

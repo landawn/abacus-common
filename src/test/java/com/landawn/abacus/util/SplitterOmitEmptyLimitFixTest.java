@@ -414,11 +414,13 @@ public class SplitterOmitEmptyLimitFixTest extends TestBase {
             assertEquals(Arrays.asList("a", emoji), Splitter.with(',').stripResults().split("a, " + emoji + " "));
         }
 
-        /** C-003: entry-level config is captured at stream creation, key/value-level config on consumption. */
+        /** C-003: Entry and key-value settings are captured together at stream creation. */
         @Test
         public void mapSplitterStreamCapturesEntryConfigEagerly() {
             final MapSplitter ms = MapSplitter.with(",", "=");
-            final List<Map.Entry<String, String>> consumedNow = ms.splitToStream(" a = 1 , b = 2 ").toList();
+            final var pending = ms.splitToStream(" a = 1 , b = 2 ");
+            ms.trimResults().limit(1);
+            final List<Map.Entry<String, String>> consumedNow = pending.toList();
 
             assertEquals(2, consumedNow.size());
             assertEquals(" a ", consumedNow.get(0).getKey());

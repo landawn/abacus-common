@@ -127,6 +127,22 @@ public class FileSystemUtilTest extends TestBase {
     }
 
     @Test
+    public void testParseUnixIgnoresSpacesInFileSystemAndMountNames() throws IOException {
+        final FileSystemUtil fs = newFileSystemUtil();
+        final String header = "Filesystem 1K-blocks Used Available Use% Mounted on";
+        assertEquals(70, fs.parseUnix(List.of(header, "//host/shared files 100 30 70 30% /mnt/shared files"), "."));
+        assertEquals(70, fs.parseUnix(List.of(header, "local 10\t100\t30\t70\t30%\t/mnt/a b"), "."));
+        assertEquals(70, fs.parseUnix(List.of(header, "a long filesystem name", "100 30 70 30% /mnt/a b"), "."));
+        assertEquals(70, fs.parseUnix(List.of(header, "//server/very long disk name - 5% reserved 100 30 70 30% /mnt/x"), "."));
+        assertEquals(70, fs.parseUnix(List.of(header, "disk 100 30 70 30% 200 5000 4% /"), "."));
+        assertEquals(70, fs.parseUnix(List.of(header, "disk 100 30 70 /"), "."));
+        assertThrows(IOException.class, () -> fs.parseUnix(List.of(header, "share 10 100 30 unknown 30% /"), "."));
+        assertThrows(IOException.class, () -> fs.parseUnix(List.of(header, "network drive 100 105 -5 105% /mnt/x"), "."));
+        assertThrows(IOException.class, () -> fs.parseUnix(List.of(header, "disk 10"), "."));
+        assertThrows(IOException.class, () -> fs.parseUnix(List.of(header), "."));
+    }
+
+    @Test
     public void testFreeSpaceUnix_EmptyPath() {
         IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, () -> newFileSystemUtil().freeSpaceUnix("", true, false, 0));
         assertTrue(exception.getMessage().contains("Path must not be empty"));
@@ -266,6 +282,8 @@ public class FileSystemUtilTest extends TestBase {
         assertEquals(12345678L, fs.parseDir("  2 Dir(s)  12.345.678 octets libres", "."));
         assertEquals(1234L, fs.parseDir(",1.234,", "."));
         assertEquals(0L, fs.parseDir("0 bytes free", "."));
+        assertThrows(IOException.class, () -> fs.parseDir("-1", "."));
+        assertThrows(IOException.class, () -> fs.parseDir("  2 Dir(s)  -12,345 bytes free", "."));
         assertEquals(Long.MAX_VALUE, fs.parseDir("9,223,372,036,854,775,807 bytes free", "."));
         assertThrows(IOException.class, () -> fs.parseDir("99,999,999,999,999,999,999 bytes free", "."));
     }

@@ -162,7 +162,8 @@ class TypeMemoryReviewTest extends TestBase {
     @Test
     void nonWriterStopsAfterZeroProgressAndKeepsPreviouslyReadContent() throws IOException {
         for (final String content : new String[] { "", "partial content" }) {
-            final int expectedReads = content.isEmpty() ? 2 : 4;
+            // An optional data read, then a zero count and exactly one retry.
+            final int expectedReads = content.isEmpty() ? 2 : 3;
             final int[] reads = { 0 };
             final boolean[] closed = { false };
             final Reader reader = new Reader() {
@@ -200,7 +201,8 @@ class TypeMemoryReviewTest extends TestBase {
     void serializeToStopsAfterZeroProgressAndKeepsPreviouslyReadContent() throws IOException {
         for (final JsonSerConfig config : new JsonSerConfig[] { JsonSerConfig.create(), null }) {
             for (final String content : new String[] { "", "partial \"content\"" }) {
-                final int expectedReads = content.isEmpty() ? 2 : 4;
+                // A short fill already includes the failed retry, so another poll could consume later input.
+                final int expectedReads = content.isEmpty() ? 2 : 3;
                 final int[] reads = { 0 };
                 final Reader reader = new Reader() {
                     @Override

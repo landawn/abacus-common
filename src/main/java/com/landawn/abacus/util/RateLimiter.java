@@ -35,16 +35,17 @@ import com.landawn.abacus.util.SmoothRateLimiter.SmoothWarmingUp;
  * closely related, e.g., see <a href="http://en.wikipedia.org/wiki/Little%27s_law">Little's
  * Law</a>).</p>
  *
- * <p>A {@code RateLimiter} is defined primarily by the rate at which permits are issued. Absent
- * additional configuration, permits will be distributed at a fixed rate, defined in terms of
- * permits per second. Permits will be distributed smoothly, with the delay between individual
- * permits being adjusted to ensure that the configured rate is maintained.</p>
+ * <p>The stable rate sets the average number of permits issued per second. A bursty limiter
+ * stores unused permits during idle time. A limiter configured with a warmup period gradually
+ * increases its throughput from a cold start until it reaches the stable rate.</p>
  *
- * <p>It is possible to configure a {@code RateLimiter} to have a warmup period during which time
- * the permits issued each second steadily increase until it hits the stable rate.</p>
+ * <p>The clock and waiting times use whole microseconds. A fractional permit interval carries
+ * over to subsequent requests, so several permits can become available in one clock tick.
+ * A rate of {@link Double#POSITIVE_INFINITY} adds no delay to future reservations. Changing the
+ * rate preserves the delay already owed for earlier requests.</p>
  *
- * <p>As an example, imagine that we have a list of tasks to execute, but we don't want to submit
- * more than 2 per second:</p>
+ * <p>For example, to submit tasks at a sustained average of two per second, acquire one permit
+ * before each submission.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -79,12 +80,7 @@ import com.landawn.abacus.util.SmoothRateLimiter.SmoothWarmingUp;
  *
  * @author Dimitris Andreou
  */
-// TODO(user): switch to nano precision. A natural unit of cost is "bytes", and a micro precision
-// would mean a maximum rate of "1MB/s", which might be small in some cases.
 public abstract class RateLimiter {
-
-    // TODO(user): "This is equivalent to
-    // {@code createWithCapacity(permitsPerSecond, 1, TimeUnit.SECONDS)}".
     /**
      * Creates a {@code RateLimiter} with the specified stable throughput, given as
      * "permits per second" (commonly referred to as <i>QPS</i>, queries per second).
@@ -111,8 +107,7 @@ public abstract class RateLimiter {
      * RateLimiter.create(-1.0);  // throws IllegalArgumentException (negative rate)
      * }</pre>
      *
-     * @param permitsPerSecond the rate of the returned {@code RateLimiter}, measured in how many
-     *     permits become available per second, must be positive and not NaN
+     * @param permitsPerSecond the positive rate in permits per second, including {@link Double#POSITIVE_INFINITY}
      * @return a newly created {@code RateLimiter} with the specified rate
      * @throws IllegalArgumentException if {@code permitsPerSecond} is negative, zero, or NaN.
      */
@@ -130,7 +125,6 @@ public abstract class RateLimiter {
          * Due to the slight delay of T1, T2 would have to sleep till 2.05 seconds, and T3 would also
          * have to sleep till 3.05 seconds.
          */
-        // `NaN > 0.0` is already false, so a separate isNaN() check would be dead code.
         N.checkArgument(permitsPerSecond > 0.0, "rate must be positive: %s", permitsPerSecond);
         return create(permitsPerSecond, SleepingStopwatch.createFromSystemTimer());
     }
@@ -165,13 +159,9 @@ public abstract class RateLimiter {
      * <p>The returned {@code RateLimiter} starts in a "cold" state (i.e., the warmup period will
      * follow), and if it is left unused for long enough, it will return to that state.</p>
      *
-     * <p><b>Sub-microsecond warmup periods:</b> this class measures time in microseconds, so a
-     * {@code warmupPeriod} that converts to {@code 0} microseconds &mdash; a zero period, or any value
-     * below one microsecond such as {@code create(10.0, 999, TimeUnit.NANOSECONDS)} &mdash; has no
-     * warmup to ramp through. Such a call returns the same bursty limiter as {@link #create(double)},
-     * which allows a burst of up to one second's worth of accumulated permits; it does <em>not</em>
-     * return a warming-up limiter with a zero-length warmup. This diverges from Guava, which always
-     * builds a warming-up limiter here and whose ramp arithmetic degenerates for a zero warmup.</p>
+     * <p>The warmup period is converted to whole microseconds. A zero period, or any period
+     * shorter than a microsecond such as {@code 999} nanoseconds, selects the bursty behavior
+     * of {@link #create(double)} with up to one second of accumulated permits.</p>
      *
      * <p><b>Thread Safety:</b> This method is thread-safe. The returned {@code RateLimiter} instance
      * is also thread-safe and can be safely shared across multiple threads. All permit acquisition
@@ -189,8 +179,7 @@ public abstract class RateLimiter {
      * RateLimiter.create(0.0, 3, TimeUnit.SECONDS);    // throws IllegalArgumentException (zero rate)
      * }</pre>
      *
-     * @param permitsPerSecond the rate of the returned {@code RateLimiter}, measured in how many
-     *     permits become available per second, must be positive and not NaN
+     * @param permitsPerSecond the positive rate in permits per second, including {@link Double#POSITIVE_INFINITY}
      * @param warmupPeriod the duration of the period where the {@code RateLimiter} ramps up its rate,
      *     before reaching its stable (maximum) rate, must be non-negative
      * @param unit the time unit of the warmupPeriod argument, must not be null
@@ -209,8 +198,7 @@ public abstract class RateLimiter {
      * Creates a {@code RateLimiter} with warmup period, cold factor, and custom stopwatch.
      *
      * <p>A {@code warmupPeriod} that converts to {@code 0} microseconds yields a {@code SmoothBursty}
-     * limiter rather than a {@code SmoothWarmingUp} one: with no warmup interval, {@code SmoothWarmingUp}
-     * derives {@code maxPermits == thresholdPermits == 0} and its ramp slope becomes a division by zero.</p>
+     * limiter with one second of burst capacity.</p>
      *
      * @param permitsPerSecond the rate of permits per second
      * @param warmupPeriod the duration of the warmup period; must be non-negative
@@ -240,22 +228,8 @@ public abstract class RateLimiter {
      */
     private final SleepingStopwatch stopwatch;
 
-    // Can't be initialized in the constructor because mocks don't call the constructor.
-    private volatile Object mutexDoNotUseDirectly; //NOSONAR
-
-    private Object mutex() {
-        Object result = mutexDoNotUseDirectly;
-        if (result == null) {
-            synchronized (this) {
-                result = mutexDoNotUseDirectly;
-                if (result == null) {
-                    result = new Object();
-                    mutexDoNotUseDirectly = result;
-                }
-            }
-        }
-        return result;
-    }
+    // The factories call setRate before returning, so every limiter already needs its lock at construction.
+    private final Object mutex = new Object();
 
     /**
      * Creates a rate limiter that uses the supplied time source.
@@ -294,15 +268,14 @@ public abstract class RateLimiter {
      * limiter.setRate(-1.0);  // throws IllegalArgumentException (negative rate)
      * }</pre>
      *
-     * @param permitsPerSecond the new stable rate of this {@code RateLimiter}, must be positive and not NaN
+     * @param permitsPerSecond the new positive rate in permits per second, including {@link Double#POSITIVE_INFINITY}
      * @throws IllegalArgumentException if {@code permitsPerSecond} is negative, zero, or NaN.
      * @see #getRate()
      * @see #create(double)
      */
     public final void setRate(final double permitsPerSecond) throws IllegalArgumentException {
-        // `NaN > 0.0` is already false, so a separate isNaN() check would be dead code.
         N.checkArgument(permitsPerSecond > 0.0, "rate must be positive: %s", permitsPerSecond);
-        synchronized (mutex()) {
+        synchronized (mutex) {
             doSetRate(permitsPerSecond, stopwatch.readMicros());
         }
     }
@@ -333,10 +306,8 @@ public abstract class RateLimiter {
     abstract void doSetRate(double permitsPerSecond, long nowMicros);
 
     /**
-     * Returns the stable rate (as {@code permits per second}) with which this {@code RateLimiter} is
-     * configured. The initial value of this is the same as the {@code permitsPerSecond} argument
-     * passed in the factory method that produced this {@code RateLimiter}, and it is only updated
-     * after invocations to {@linkplain #setRate}.
+     * Returns the stable rate in permits per second, calculated from the permit interval
+     * established at construction or by the latest call to {@link #setRate(double)}.
      *
      * <p>This method is thread-safe and can be called concurrently with other rate limiter operations.</p>
      *
@@ -351,23 +322,19 @@ public abstract class RateLimiter {
      * warmupLimiter.getRate();                   // returns 7.499999999999999
      * }</pre>
      *
-     * <p>The rate is stored internally as a permit interval, so a rate that is not exactly
-     * representable does not round-trip: compare with a tolerance rather than for equality. Below
-     * roughly {@code 5.6e-303} permits per second that interval overflows to infinity and this method
-     * reports {@code 0.0} — a value {@link #setRate(double)} itself rejects. Such rates are far below
-     * anything usable (one permit per 1e295 years), but do not treat a {@code 0.0} result as proof that
-     * no rate was ever set.</p>
+     * <p>Converting a rate to an interval and back can introduce rounding error, even for
+     * an exactly representable input such as {@code 7.5}. Compare finite rates with a tolerance.
+     * Below roughly {@code 5.6e-303} permits per second, the interval overflows to infinity
+     * and this method reports {@code 0.0}, which {@link #setRate(double)} rejects.</p>
      *
-     * <p>At the other extreme {@link Double#POSITIVE_INFINITY} is accepted as a rate - it is positive and
-     * not {@code NaN}, so {@link #create(double)} and {@link #setRate(double)} both take it - and yields a
-     * zero permit interval, i.e. an effectively unlimited limiter that never throttles. This method then
-     * returns {@code Infinity}.</p>
+     * <p>A rate of {@link Double#POSITIVE_INFINITY} yields a zero permit interval and this
+     * method returns {@code Infinity}.</p>
      *
      * @return the current stable rate in permits per second
      * @see #setRate(double)
      */
     public final double getRate() {
-        synchronized (mutex()) {
+        synchronized (mutex) {
             return doGetRate();
         }
     }
@@ -410,7 +377,7 @@ public abstract class RateLimiter {
      * System.out.println("Waited " + waitTime + " seconds");
      *
      * RateLimiter fastLimiter = RateLimiter.create(1000.0);
-     * fastLimiter.acquire();                           // returns 0.0 (no wait needed at high rate)
+     * fastLimiter.acquire();                           // returns 0.0 for the first request
      * }</pre>
      *
      * @return the requested sleep duration to enforce the rate, in seconds; 0.0 if no sleep was requested
@@ -470,7 +437,7 @@ public abstract class RateLimiter {
      */
     final long reserve(final int permits) throws IllegalArgumentException {
         checkPermits(permits);
-        synchronized (mutex()) {
+        synchronized (mutex) {
             return reserveAndGetWaitLength(permits, stopwatch.readMicros());
         }
     }
@@ -558,10 +525,9 @@ public abstract class RateLimiter {
      * <pre>{@code
      * RateLimiter limiter = RateLimiter.create(10.0);
      * if (limiter.tryAcquire()) {
-     *     // Permit acquired immediately, proceed with operation
-     *     processRequest();
+     *     System.out.println("Processing request");
      * } else {
-     *     // No permit available, skip or defer operation
+     *     System.out.println("Deferring request");
      * }
      *
      * RateLimiter fastLimiter = RateLimiter.create(1000.0);
@@ -599,11 +565,9 @@ public abstract class RateLimiter {
      * <pre>{@code
      * RateLimiter limiter = RateLimiter.create(2.0);
      * if (limiter.tryAcquire(5, 2, TimeUnit.SECONDS)) {
-     *     // Acquired 5 permits after a requested wait of at most 2 seconds
-     *     processBatch();
+     *     System.out.println("Processing five items");
      * } else {
-     *     // Required reservation delay exceeds the timeout; no waiting occurred
-     *     handleTimeout();
+     *     System.out.println("Delay would exceed two seconds");
      * }
      * limiter.tryAcquire(1, 0, TimeUnit.MILLISECONDS);      // Try immediately (no wait)
      *
@@ -627,15 +591,17 @@ public abstract class RateLimiter {
         N.checkArgNotNull(unit, cs.unit);
 
         final long timeoutMicros = max(unit.toMicros(timeout), 0);
-        long microsToWait;
-        synchronized (mutex()) {
+        final long microsToWait;
+
+        synchronized (mutex) {
             final long nowMicros = stopwatch.readMicros();
             if (!canAcquire(nowMicros, timeoutMicros)) {
                 return false;
-            } else {
-                microsToWait = reserveAndGetWaitLength(permits, nowMicros);
             }
+
+            microsToWait = reserveAndGetWaitLength(permits, nowMicros);
         }
+
         stopwatch.sleepMicrosUninterruptibly(microsToWait);
         return true;
     }
@@ -815,7 +781,7 @@ public abstract class RateLimiter {
          * {@code RateLimiter} for production use.
          *
          * <p>The returned stopwatch starts measuring elapsed time immediately from the moment of creation.
-         * Time is measured in microseconds using a {@link Stopwatch} instance.</p>
+         * Elapsed microseconds are measured relative to an initial {@link System#nanoTime()} reading.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -831,11 +797,12 @@ public abstract class RateLimiter {
          */
         public static SleepingStopwatch createFromSystemTimer() {
             return new SleepingStopwatch() {
-                final Stopwatch stopwatch = Stopwatch.createStarted();
+                // This clock never stops, resets or switches tickers. Only its origin is needed.
+                private final long startNanos = System.nanoTime();
 
                 @Override
                 protected long readMicros() {
-                    return stopwatch.elapsed(MICROSECONDS);
+                    return TimeUnit.NANOSECONDS.toMicros(System.nanoTime() - startNanos);
                 }
 
                 @Override

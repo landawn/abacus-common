@@ -17,6 +17,63 @@ import com.landawn.abacus.TestBase;
 public class IdentityHashSetTest extends TestBase {
 
     @Test
+    public void duplicateHeavyCopyReadsOneSizeHintAndKeepsEqualReferencesSeparate() {
+        final String first = new String("same");
+        final String second = new String("same");
+        final List<String> items = new java.util.ArrayList<>(Collections.nCopies(50_000, first));
+        items.set(items.size() - 2, second);
+        items.set(items.size() - 1, null);
+
+        final class Source extends java.util.AbstractCollection<String> {
+            int sizeCalls;
+
+            @Override
+            public int size() {
+                sizeCalls++;
+                return items.size();
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return items.iterator();
+            }
+        }
+
+        final Source source = new Source();
+        final IdentityHashSet<String> set = new IdentityHashSet<>(source);
+        Assertions.assertEquals(1, source.sizeCalls);
+        Assertions.assertEquals(3, set.size());
+        Assertions.assertTrue(set.containsAll(Arrays.asList(first, second, null)));
+        Assertions.assertFalse(set.addAll(set));
+
+        final IdentityHashSet<String> other = new IdentityHashSet<>(Arrays.asList(second, null, new String("same")));
+        Assertions.assertTrue(set.retainAll(other));
+        Assertions.assertFalse(set.contains(first));
+        Assertions.assertTrue(set.contains(second));
+        Assertions.assertTrue(set.contains(null));
+    }
+
+    @Test
+    public void repeatedReferencesRetainIdentityMembership() {
+        final String first = new String("same");
+        final String second = new String("same");
+        final List<String> copies = Collections.nCopies(100_000, first);
+        final IdentityHashSet<String> set = new IdentityHashSet<>(copies);
+
+        Assertions.assertEquals(1, set.size());
+        Assertions.assertTrue(set.containsAll(copies));
+        Assertions.assertFalse(set.contains(second));
+        Assertions.assertFalse(set.addAll(copies));
+        Assertions.assertTrue(set.add(second));
+        Assertions.assertTrue(set.retainAll(copies));
+        Assertions.assertSame(first, set.iterator().next());
+        Assertions.assertTrue(set.removeAll(copies));
+        Assertions.assertTrue(set.isEmpty());
+        Assertions.assertTrue(set.addAll(Collections.nCopies(3, null)));
+        Assertions.assertTrue(set.contains(null));
+    }
+
+    @Test
     public void testRemoveAllSelfAndPreservesIdentityMembership() {
         String first = new String("same");
         String second = new String("same");
@@ -279,18 +336,21 @@ public class IdentityHashSetTest extends TestBase {
 
     @Test
     public void testIdentitySemantics() {
-        IdentityHashSet<Integer> set = new IdentityHashSet<>();
+        record Key(int value) {
+        }
 
-        Integer i1 = new Integer(128);
-        Integer i2 = new Integer(128);
+        final IdentityHashSet<Key> set = new IdentityHashSet<>();
+        final Key first = new Key(128);
+        final Key second = new Key(128);
+        Assertions.assertEquals(first, second);
 
-        set.add(i1);
-        set.add(i2);
+        set.add(first);
+        set.add(second);
 
         Assertions.assertEquals(2, set.size());
-        Assertions.assertTrue(set.contains(i1));
-        Assertions.assertTrue(set.contains(i2));
-        Assertions.assertFalse(set.contains(new Integer(128)));
+        Assertions.assertTrue(set.contains(first));
+        Assertions.assertTrue(set.contains(second));
+        Assertions.assertFalse(set.contains(new Key(128)));
     }
 
     @Test
@@ -576,9 +636,13 @@ public class IdentityHashSetTest extends TestBase {
         Assertions.assertFalse(sp.hasCharacteristics(java.util.Spliterator.DISTINCT));
         Assertions.assertEquals(2L, sp.getExactSizeIfKnown());
         final List<String> collected = new java.util.ArrayList<>();
+        Assertions.assertTrue(sp.tryAdvance(collected::add));
         sp.forEachRemaining(collected::add);
+        Assertions.assertFalse(sp.tryAdvance(collected::add));
         Assertions.assertEquals(2, collected.size());
-        Assertions.assertTrue(collected.get(0) != collected.get(1));
+        Assertions.assertNotSame(collected.get(0), collected.get(1));
+        Assertions.assertTrue(collected.get(0) == s1 || collected.get(0) == s2);
+        Assertions.assertTrue(collected.get(1) == s1 || collected.get(1) == s2);
         Assertions.assertEquals(1, set.stream().distinct().count());
         Assertions.assertEquals(1, set.parallelStream().distinct().count());
         final java.util.Spliterator<String> split = set.spliterator().trySplit();

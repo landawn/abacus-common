@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.PrintWriter;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
@@ -810,17 +811,108 @@ public class CsvUtilTest extends CsvUtilTestSupport {
     }
 
     @Test
-    public void testStream_RowFilterEqualsFailureDoesNotDoubleRecycleBufferedReader() {
-        final Predicate<String[]> throwingEqualsFilter = new Predicate<>() {
+    public void testRowFiltersAreNeverComparedByValue() {
+        final String source = "id,status\n1,no\n2,yes\n";
+        final Predicate<String[]> filter = new Predicate<>() {
             @Override
             public boolean test(final String[] row) {
-                return true;
+                return "yes".equals(row[1]);
             }
 
             @Override
             public boolean equals(final Object obj) {
-                throw new IllegalStateException("rowFilter.equals boom");
+                throw new AssertionError("Unexpected row filter equality check");
             }
+        };
+
+        final List<String> names = List.of("id");
+        assertEquals(List.of("2"), CsvUtil.load(new StringReader(source), names, 0, 10, filter).getColumn("id"));
+        try (Stream<String> rows = CsvUtil.stream(new StringReader(source), names, 0, 10, filter, String.class, true)) {
+            assertEquals(List.of("2"), rows.toList());
+        }
+        try (Stream<String> rows = CsvUtil.stream(new StringReader(source), names, 0, 10, filter, (cols, row) -> row.get(0), true)) {
+            assertEquals(List.of("2"), rows.toList());
+        }
+    }
+
+    @Test
+    public void testParserConfigurationIsRestoredWhenBuilderChangesDuringLoad() {
+        final CsvUtil.CsvLoader loader = CsvUtil.loader().source(new StringReader("id\n1"));
+        loader.rowFilter(row -> {
+            loader.setHeaderParser(CsvUtil.CSV_HEADER_PARSER_BY_SPLITTER);
+            loader.setLineParser(CsvUtil.CSV_LINE_PARSER_BY_SPLITTER);
+            loader.setEscapeCharToBackSlashForWrite();
+            return true;
+        });
+        final Function<String, String[]> header = CsvUtil.getCurrentHeaderParser();
+        final BiConsumer<String, String[]> line = CsvUtil.getCurrentLineParser();
+        final boolean escaped = CsvUtil.isBackSlashEscapeCharForWrite();
+        assertEquals(1, loader.load().size());
+        assertSame(header, CsvUtil.getCurrentHeaderParser());
+        assertSame(line, CsvUtil.getCurrentLineParser());
+        assertEquals(escaped, CsvUtil.isBackSlashEscapeCharForWrite());
+    }
+
+    @Test
+    public void csvRejectsImpossibleCountsIncludingOnASingleCharacterRetry() {
+        for (final boolean stall : new boolean[] { false, true }) {
+            assertThrows(UncheckedIOException.class, () -> CsvUtil.load(overreportingReader(stall)));
+            try (Stream<String> rows = CsvUtil.stream(overreportingReader(stall), String.class, true)) {
+                assertThrows(UncheckedIOException.class, rows::toList);
+            }
+        }
+    }
+
+    private static Reader overreportingReader(final boolean stall) {
+        return new StringReader("") {
+            int calls;
+
+            @Override
+            public int read(final char[] chars, final int offset, final int length) {
+                if (++calls == 1 && stall) {
+                    return 0;
+                }
+                return calls == (stall ? 2 : 1) ? length + 1 : -1;
+            }
+        };
+    }
+
+    @Test
+    public void testZeroReadAndOversizeRecordFailure() {
+        final Reader transientZero = new StringReader("id\n1") {
+            private boolean first = true;
+
+            @Override
+            public int read(final char[] dst, final int offset, final int len) throws IOException {
+                if (first) {
+                    first = false;
+                    return 0;
+                }
+                return super.read(dst, offset, len);
+            }
+        };
+        assertEquals(List.of("1"), CsvUtil.load(transientZero).getColumn("id"));
+
+        final Reader stalled = new StringReader("") {
+            private int calls;
+
+            @Override
+            public int read(final char[] dst, final int offset, final int len) {
+                assertTrue(++calls <= 2, "Stalled reader should not be polled repeatedly");
+                return 0;
+            }
+        };
+        assertThrows(UncheckedIOException.class, () -> CsvUtil.load(stalled));
+        final String input = "id\n1," + "x".repeat(100_000);
+        final ParsingException failure = assertThrows(ParsingException.class, () -> CsvUtil.load(new StringReader(input)));
+        assertTrue(failure.getMessage().contains("1,xxx"));
+        assertTrue(failure.getMessage().length() < 512);
+    }
+
+    @Test
+    public void testStream_RowFilterFailureDoesNotDoubleRecycleBufferedReader() {
+        final Predicate<String[]> throwingFilter = row -> {
+            throw new IllegalStateException("rowFilter.test boom");
         };
 
         // Drain the Objectory BufferedReader pool so only the reader recycled by the failing stream can be pooled.
@@ -831,8 +923,7 @@ public class CsvUtilTest extends CsvUtilTestSupport {
             }
 
             // 1) Class-typed stream overload
-            try (Stream<String[]> stream = CsvUtil.stream(new StringReader("a,b\n1,2\n"), null, 0, Long.MAX_VALUE, throwingEqualsFilter, String[].class,
-                    true)) {
+            try (Stream<String[]> stream = CsvUtil.stream(new StringReader("a,b\n1,2\n"), null, 0, Long.MAX_VALUE, throwingFilter, String[].class, true)) {
                 assertThrows(IllegalStateException.class, stream::toList);
             }
             final BufferedReader br1 = Objectory.createBufferedReader(new StringReader("x"));
@@ -842,8 +933,8 @@ public class CsvUtilTest extends CsvUtilTestSupport {
             assertNotSame(br1, br2);
 
             // 2) BiFunction rowMapper stream overload
-            try (Stream<String> stream = CsvUtil.stream(new StringReader("a,b\n1,2\n"), null, 0, Long.MAX_VALUE, throwingEqualsFilter,
-                    (cols, row) -> row.get(0), true)) {
+            try (Stream<String> stream = CsvUtil.stream(new StringReader("a,b\n1,2\n"), null, 0, Long.MAX_VALUE, throwingFilter, (cols, row) -> row.get(0),
+                    true)) {
                 assertThrows(IllegalStateException.class, stream::toList);
             }
             final BufferedReader br3 = Objectory.createBufferedReader(new StringReader("x"));
@@ -892,6 +983,58 @@ public class CsvUtilTest extends CsvUtilTestSupport {
         @Override
         public void close() {
         }
+    }
+
+    @Test
+    public void conversionsReportSuppressedPrintFailures() {
+        assertThrows(UncheckedIOException.class, () -> CsvUtil.csvToJson(new StringReader("a\nb"), null, new PrintWriter(new RejectingWriter()), null));
+        assertThrows(UncheckedIOException.class, () -> CsvUtil.csvToJson(new StringReader(""), null, new PrintWriter(new RejectingWriter()), null));
+        assertThrows(UncheckedIOException.class, () -> CsvUtil.jsonToCsv(new StringReader("[{\"a\":1}]"), null, new PrintWriter(new RejectingWriter())));
+    }
+
+    @Test
+    public void structuredValuesUseTheSameFlushScheduleAsOrdinaryFields() {
+        final class CountingWriter extends StringWriter {
+            int flushes;
+            boolean closed;
+
+            @Override
+            public void flush() {
+                flushes++;
+            }
+
+            @Override
+            public void close() {
+                closed = true;
+            }
+        }
+
+        final String row = "1,\"{\"\"k\"\":\"\"v\"\"}\"\n";
+        final String csv = "id,meta\n" + row.repeat(1000) + "2\n";
+        final CountingWriter destination = new CountingWriter();
+        final PrintWriter writer = new PrintWriter(destination);
+        assertEquals(1001, CsvUtil.csvToJson(new StringReader(csv), null, writer, StructuredCsvBean.class));
+        final String[] lines = destination.toString().split("\n");
+        assertEquals(1003, lines.length);
+        assertEquals("[", lines[0]);
+        for (int i = 1; i <= 1000; i++) {
+            assertEquals("{\"id\":1,\"meta\":{\"k\": \"v\"}},", lines[i]);
+        }
+        assertEquals("{\"id\":2,\"meta\":null}", lines[1001]);
+        assertEquals("]", lines[1002]);
+        assertEquals(2, destination.flushes);
+        assertFalse(destination.closed);
+
+        final String header = "a\"\\".repeat(8000);
+        final StringWriter json = new StringWriter();
+        CsvUtil.csvToJson(new StringReader("\"" + header.replace("\"", "\"\"") + "\"\nvalue"), null, json, null);
+        assertEquals("[\n{\"" + "a\\\"\\\\".repeat(8000) + "\":\"value\"}\n]", json.toString());
+
+        assertEquals(0, CsvUtil.jsonToCsv(new StringReader("[]"), null, writer));
+        assertEquals(2, destination.flushes);
+        assertEquals(1, CsvUtil.jsonToCsv(new StringReader("[{\"x\":1}]"), null, writer));
+        assertEquals(3, destination.flushes);
+        assertFalse(destination.closed);
     }
 
     // The pooled writer used to be recycled (= flushed) unconditionally: after a failed conversion the buffered part of

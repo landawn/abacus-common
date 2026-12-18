@@ -49,7 +49,7 @@ public interface FloatFunction<R> extends Throwables.FloatFunction<R, RuntimeExc
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * FloatFunction<String> formatter = value -> String.format("%.2f", value);
+     * FloatFunction<String> formatter = value -> String.format(Locale.ROOT, "%.2f", value);
      * String result = formatter.apply(3.14159f);   // Returns "3.14"
      *
      * FloatFunction<Integer> rounder = value -> Math.round(value);
@@ -73,7 +73,7 @@ public interface FloatFunction<R> extends Throwables.FloatFunction<R, RuntimeExc
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatFunction<Double> toDouble = value -> (double) value;
-     * Function<Double, String> format = d -> String.format("%.4f", d);
+     * Function<Double, String> format = d -> String.format(Locale.ROOT, "%.4f", d);
      *
      * // Composed function that converts float to double, then formats it
      * FloatFunction<String> floatToFormattedString = toDouble.andThen(format);
@@ -93,11 +93,8 @@ public interface FloatFunction<R> extends Throwables.FloatFunction<R, RuntimeExc
     }
 
     /**
-     * Returns a function that always returns its input argument as a {@link Float} object.
-     * This is the identity function for float values, boxing them into Float objects.
-     *
-     * <p>This method is useful when you need a {@code FloatFunction<Float>} that performs
-     * no transformation other than boxing the primitive value.</p>
+     * Returns the shared {@link #BOX} function, which boxes its {@code float} argument without changing its value.
+     * Use {@link FloatUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -111,10 +108,10 @@ public interface FloatFunction<R> extends Throwables.FloatFunction<R, RuntimeExc
      *     : FloatFunction.identity();
      * }</pre>
      *
-     * @return a function that always returns its input argument as a boxed Float
+     * @return the shared boxing function
      */
     static FloatFunction<Float> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

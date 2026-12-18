@@ -22,11 +22,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 import com.landawn.abacus.TestBase;
-import com.landawn.abacus.util.stream.BaseStream.SplitStrategy;
 import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.u.OptionalChar;
 import com.landawn.abacus.util.u.OptionalFloat;
 import com.landawn.abacus.util.u.OptionalShort;
+import com.landawn.abacus.util.stream.BaseStream.SplitStrategy;
 
 /**
  * Deep review 2026-11-30 (round 2, chunked claims): under {@code SplitStrategy.ITERATOR} the terminal operations of

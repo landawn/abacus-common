@@ -28,16 +28,15 @@ import com.landawn.abacus.annotation.Internal;
  *
  * <p>This class automatically detects whether it is running on Android and provides
  * access to Android's {@code AsyncTask} executors if available. On non-Android platforms,
- * or on Android platforms where {@code android.os.AsyncTask} or its {@code SERIAL_EXECUTOR} /
- * {@code THREAD_POOL_EXECUTOR} fields are unavailable or {@code null}, it provides equivalent
- * fallback executors using standard Java concurrency utilities: a single-threaded executor for
+ * or if {@code android.os.AsyncTask} cannot be loaded and initialized or either of its
+ * executor fields fails to provide an {@link Executor}, this class supplies a single-threaded executor for
  * serial execution and a fixed-size thread pool (sized to {@link IOUtil#CPU_CORES CPU_CORES})
  * for parallel execution. The fallback executors use daemon worker threads so that idle
- * framework executors do not keep an otherwise-finished JVM alive.</p>
+ * framework executors do not keep an otherwise-finished JVM alive. Neither the fallback workers
+ * nor their shutdown hook inherit callers' {@link InheritableThreadLocal} values.</p>
  *
- * <p>When fallback executors are created, a JVM shutdown hook is registered to gracefully
- * terminate the created executors on JVM exit. If this class is first initialized during
- * JVM shutdown, registration is no longer possible and the daemon executors remain usable
+ * <p>A JVM shutdown hook normally terminates the fallback executors on exit.
+ * If registration is denied or JVM shutdown has already begun, the daemon executors remain usable
  * without a hook. A shutdown hook submitting work must await it before returning, since
  * daemon workers do not delay JVM exit.</p>
  *
@@ -58,10 +57,10 @@ public final class AndroidUtil {
         if (IOUtil.IS_PLATFORM_ANDROID) {
             try {
                 final Class<?> asyncTaskClass = Class.forName("android.os.AsyncTask");
-                serial = (Executor) asyncTaskClass.getField("SERIAL_EXECUTOR").get(null); // android.os.AsyncTask.SERIAL_EXECUTOR;
-                tp = (Executor) asyncTaskClass.getField("THREAD_POOL_EXECUTOR").get(null); // android.os.AsyncTask.THREAD_POOL_EXECUTOR;
-            } catch (final ClassNotFoundException | IllegalArgumentException | IllegalAccessException | NoSuchFieldException | SecurityException ignored) {
-                // Fall back to standard daemon executors if android.os.AsyncTask is unavailable.
+                serial = (Executor) asyncTaskClass.getField("SERIAL_EXECUTOR").get(null);
+                tp = (Executor) asyncTaskClass.getField("THREAD_POOL_EXECUTOR").get(null);
+            } catch (final ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+                // An optional Android stub can be present but lack a dependency or expose incompatible fields.
             }
         }
 
@@ -69,27 +68,17 @@ public final class AndroidUtil {
             SERIAL_EXECUTOR = serial;
             TP_EXECUTOR = tp;
         } else {
-            // Wrap a single default factory instead of creating one per thread: every
-            // Executors.defaultThreadFactory() call allocates a fresh factory that takes the next
-            // JVM-wide pool number and starts its own thread counter, which would name every worker
-            // pool-N-thread-1 under a different N and shift the names of unrelated pools.
-            final ThreadFactory daemonThreadFactory = new ThreadFactory() {
-                private final ThreadFactory delegate = Executors.defaultThreadFactory();
-
-                @Override
-                public Thread newThread(final Runnable runnable) {
-                    final Thread thread = delegate.newThread(runnable);
-                    thread.setDaemon(true);
-                    return thread;
-                }
-            };
+            // The hook and pooled workers can outlive the first request that creates them.
+            // Share one thread counter and use pool zero to avoid the JDK factory's one-based pool numbers.
+            final Thread.Builder.OfPlatform threads = Thread.ofPlatform().inheritInheritableThreadLocals(false).priority(Thread.NORM_PRIORITY);
+            final ThreadFactory daemonThreadFactory = threads.daemon(true).name("pool-0-thread-", 1).factory();
             final ExecutorService serialExecutor = Executors.newSingleThreadExecutor(daemonThreadFactory);
             final ExecutorService tpExecutor = Executors.newFixedThreadPool(Math.max(1, IOUtil.CPU_CORES), daemonThreadFactory);
 
             SERIAL_EXECUTOR = serialExecutor;
             TP_EXECUTOR = tpExecutor;
 
-            final Thread shutdownHook = new Thread(() -> {
+            final Thread shutdownHook = threads.daemon(false).name("abacus-android-shutdown-hook").unstarted(() -> {
                 serialExecutor.shutdown();
                 tpExecutor.shutdown();
 
@@ -119,9 +108,8 @@ public final class AndroidUtil {
 
             try {
                 Runtime.getRuntime().addShutdownHook(shutdownHook);
-            } catch (final IllegalStateException ignored) {
-                // First use may occur from another shutdown hook. The fallback workers are daemon
-                // threads, so a missing cleanup hook must not make this class fail initialization.
+            } catch (final IllegalStateException | SecurityException ignored) {
+                // Workers are daemons even if shutdown has begun or registration is denied.
             }
         }
     }

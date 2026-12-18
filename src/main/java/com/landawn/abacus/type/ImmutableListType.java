@@ -18,11 +18,11 @@ import java.io.IOException;
 import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ImmutableList;
-import com.landawn.abacus.util.SK;
 
 /**
  * Type handler for {@link ImmutableList} objects.
@@ -52,15 +52,19 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
      * @param parameterTypeName the name of the element type parameter
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("rawtypes")
     ImmutableListType(final String parameterTypeName) throws IllegalArgumentException {
-        super(getTypeName(ImmutableList.class, parameterTypeName, false));
+        this(TypeFactory.getType(parameterTypeName), parameterTypeName);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    ImmutableListType(final Type<E> element, final String requestedName) {
+        super(CollectionType.resolvedName(ImmutableList.class, element, false));
 
         typeClass = (Class) ImmutableList.class;
-        declaringName = getTypeName(ImmutableList.class, parameterTypeName, true);
-        elementType = TypeFactory.getType(parameterTypeName);
+        declaringName = CollectionType.resolvedName(ImmutableList.class, element, true);
+        elementType = element;
         parameterTypes = List.of(elementType);
-        listType = TypeFactory.getType("List<" + parameterTypeName + ">");
+        listType = (Type) CollectionType.readType(List.class, element, requestedName);
     }
 
     /**
@@ -178,12 +182,6 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
      * Serializes an {@link ImmutableList} to its string representation by delegating to the
      * underlying list type handler.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the immutable list to serialize; may be {@code null}
      * @return the string representation, or {@code null} if {@code x} is {@code null}
      * @throws RuntimeException if a contained value is incompatible with its declared type or its type handler fails to produce a string.
@@ -199,10 +197,6 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
      * Deserializes a string into an {@link ImmutableList} instance.
      * First deserializes to a mutable list via the underlying list type handler,
      * then wraps it in an {@link ImmutableList}.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null} or blank
      * @return an {@link ImmutableList} containing the parsed elements (the shared empty instance for {@code "[]"}),
@@ -224,28 +218,19 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
     }
 
     /**
-     * Appends the string representation of an {@link ImmutableList} to an {@link Appendable},
-     * delegating to the underlying list type handler.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Appends the elements in iteration order as display text, such as {@code [a, b]}.
+     * A null list or element appears as the literal {@code null}. For a serialized
+     * representation, see {@link #stringOf(ImmutableList)}.
      *
-     * @param writer the {@link Appendable} to write to
-     * @param x the immutable list to append; may be {@code null}
-     * @throws NullPointerException if {@code writer} is {@code null}.
-     * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * <p>For a non-null list, the underlying list handler flushes any temporary buffer it creates.
+     * The caller retains ownership of the destination.</p>
+     *
+     * @param writer the destination
+     * @param x the immutable list to append, possibly {@code null}
+     * @throws NullPointerException if {@code writer} is {@code null}
+     * @throws IOException if writing or flushing the temporary buffer fails
+     * @throws IllegalArgumentException if the append path contains a cycle or more than 256 tracked containers
+     * @throws RuntimeException if an element is incompatible with its declared type or its handler fails
      */
     @Override
     public void appendTo(final Appendable writer, final ImmutableList<E> x) throws NullPointerException, IOException, RuntimeException {
@@ -253,17 +238,10 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
     }
 
     /**
-     * Writes the character representation of an {@link ImmutableList} to a {@link CharacterWriter},
-     * delegating to the underlying list type handler.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the immutable list in iteration order using its underlying list handler.
+     * The handler preserves duplicate elements.
+     * See {@link CollectionType#serializeTo(CharacterWriter, java.util.Collection, JsonXmlSerConfig)}
+     * for the treatment of structured elements and nulls.
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x the immutable list to write; may be {@code null}
@@ -278,6 +256,16 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
         listType.serializeTo(writer, x, config);
     }
 
+    // Delegate raw-JSON writes to listType so CollectionType's cycle tracking and XML present-null checks apply.
+    @Override
+    void writeRawJson(final BufferedJsonWriter writer, final ImmutableList<E> x, final JsonSerConfig config) throws IOException {
+        if (listType instanceof AbstractType<List<E>> builtin) {
+            builtin.writeRawJson(writer, x, config);
+        } else {
+            writer.write(listType.stringOf(x));
+        }
+    }
+
     /**
      * Generates a type name string for an ImmutableList type with the specified element type.
      * The format depends on whether a declaring name (simplified) or full name is requested.
@@ -290,10 +278,6 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
      */
     protected static String getTypeName(final Class<?> typeClass, final String parameterTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN;
-        }
+        return CollectionType.resolvedName(typeClass, TypeFactory.getType(parameterTypeName), isDeclaringName);
     }
 }

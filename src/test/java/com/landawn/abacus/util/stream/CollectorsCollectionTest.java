@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Array;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -24,12 +25,13 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Collector.Characteristics;
 import java.util.stream.Collector;
+import java.util.stream.Collector.Characteristics;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -50,6 +52,7 @@ import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.LongList;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.PrimitiveList;
 import com.landawn.abacus.util.ShortList;
 import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
@@ -1314,6 +1317,54 @@ public class CollectorsCollectionTest extends CollectorsTestSupport {
         Multiset<String> result = Stream.of("a", "b", "a", "c", "a").collect(Collectors.toMultiset(Multiset::new));
 
         Assertions.assertEquals(3, result.getCount("a"));
+    }
+
+    @Test
+    public void firstDistinctValuesPreserveNullElementsAndMapEachInputOnce() {
+        final List<String> input = Arrays.asList(null, "a", "bee", "", "ax", "band");
+        final AtomicInteger calls = new AtomicInteger();
+        final Function<String, Character> mapper = value -> {
+            calls.incrementAndGet();
+            return value == null || value.isEmpty() ? null : value.charAt(0);
+        };
+        final List<String> expected = Arrays.asList(null, "a", "bee");
+        assertEquals(expected, input.parallelStream().collect(Collectors.distinctByToList(mapper)));
+        assertEquals(input.size(), calls.getAndSet(0));
+        assertEquals(expected, input.parallelStream().collect(Collectors.distinctByToCollection(mapper, LinkedList::new)));
+        assertEquals(input.size(), calls.get());
+    }
+
+    @Test
+    public void primitiveCollectorReuse() {
+        assertPrimitiveCollectorReuse(List.of(true, false), Collectors.toBooleanList(), Collectors.toBooleanArray());
+        assertPrimitiveCollectorReuse(List.of('a', Character.MIN_VALUE, Character.MAX_VALUE), Collectors.toCharList(), Collectors.toCharArray());
+        assertPrimitiveCollectorReuse(List.of(Byte.MIN_VALUE, Byte.MAX_VALUE), Collectors.toByteList(), Collectors.toByteArray());
+        assertPrimitiveCollectorReuse(List.of(Short.MIN_VALUE, Short.MAX_VALUE), Collectors.toShortList(), Collectors.toShortArray());
+        assertPrimitiveCollectorReuse(List.of(Integer.MIN_VALUE, Integer.MAX_VALUE), Collectors.toIntList(), Collectors.toIntArray());
+        assertPrimitiveCollectorReuse(List.of(Long.MIN_VALUE, Long.MAX_VALUE), Collectors.toLongList(), Collectors.toLongArray());
+        assertPrimitiveCollectorReuse(List.of(-0f, 0f, Float.NaN), Collectors.toFloatList(), Collectors.toFloatArray());
+        assertPrimitiveCollectorReuse(List.of(-0d, 0d, Double.NaN), Collectors.toDoubleList(), Collectors.toDoubleArray());
+    }
+
+    private static <T, A, L extends PrimitiveList<T, A, L>> void assertPrimitiveCollectorReuse(final List<T> values, final Collector<T, ?, L> listCollector,
+            final Collector<T, ?, A> arrayCollector) {
+        final List<T> input = java.util.stream.IntStream.range(0, 521).mapToObj(i -> values.get(i % values.size())).toList();
+        final L list = input.parallelStream().collect(listCollector);
+        final A array = input.parallelStream().collect(arrayCollector);
+        assertEquals(Set.of(Characteristics.IDENTITY_FINISH), listCollector.characteristics());
+        assertTrue(arrayCollector.characteristics().isEmpty());
+        assertEquals(input, list.boxed());
+        assertEquals(input.size(), Array.getLength(array));
+        for (int i = 0; i < input.size(); i++) {
+            assertEquals(input.get(i), Array.get(array, i));
+        }
+
+        list.clear();
+        Array.set(array, 0, values.get(1));
+        assertEquals(input, Stream.of(input).collect(listCollector).boxed());
+        assertEquals(values.get(0), Array.get(Stream.of(input).collect(arrayCollector), 0));
+        assertThrows(NullPointerException.class, () -> Stream.of(values.get(0), null).collect(listCollector));
+        assertThrows(NullPointerException.class, () -> Stream.of(values.get(0), null).collect(arrayCollector));
     }
 
     @Test

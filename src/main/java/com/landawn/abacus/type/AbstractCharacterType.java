@@ -22,6 +22,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.DoubleAccumulator;
@@ -70,12 +71,6 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
      * Returns {@code null} if the input is {@code null}, otherwise returns
      * a single-character string.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code Character} value to convert
      * @return the string representation of the character, or {@code null} if the input is {@code null}
      * @see #valueOf(String)
@@ -98,10 +93,6 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
      * </ul>
      * <p>{@link #valueOf(char[], int, int)} applies exactly the same grammar to a multi-character region.</p>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert, may be {@code null}
      * @return the {@code Character} value, or the default value if the input is empty or {@code null}
      * @throws NumberFormatException if a multi-character string cannot be parsed as a numeric character code
@@ -120,8 +111,9 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
 
     /**
      * Converts an object to a {@code Character} value.
-     * {@code Character} values are returned directly, integral {@code Number} values are range-checked
-     * as UTF-16 code units ({@code 0..65535}), and all other non-null inputs use their string form.
+     * Returns a {@code Character} directly and range-checks integral numbers as UTF-16 code units
+     * ({@code 0..65535}). Fractional decimals and non-integral or non-finite floating-point
+     * values are rejected. Other non-null inputs use their text.
      *
      * <p>An integral {@code Number} (including a {@code Float}, {@code Double} or {@code BigDecimal} holding a whole
      * value) is therefore read as a character <i>code</i>, never as text: {@code Integer.valueOf(5)} yields
@@ -131,8 +123,10 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
      *
      * @param obj the object to convert, may be {@code null}
      * @return the {@code Character} value, or the default value if {@code obj} is {@code null}
-     * @throws NumberFormatException if a non-integral number or multi-character string cannot be parsed as a numeric character code
-     * @throws IllegalArgumentException if an integral number or numeric string is outside the {@code char} range ({@code 0..65535})
+     * @throws NumberFormatException if a decimal or floating-point value is fractional or non-finite,
+     *         an integral number exceeds the {@code long} range, or a multi-character string cannot be parsed as an integer
+     * @throws IllegalArgumentException if an integral number in the {@code long} range or a parsed integer
+     *         is outside the {@code char} range ({@code 0..65535})
      */
     @Override
     public Character valueOf(final Object obj) throws NumberFormatException, IllegalArgumentException {
@@ -148,69 +142,48 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
             return valueOf(str);
         }
 
-        // Behaviour change (kept by owner decision): an integral Number that fits in a long is treated as a
-        // UTF-16 code unit (range-checked with IllegalArgumentException), matching N.convert(Number, char.class).
-        // Integral values outside the long range fail directly with NumberFormatException using a bounded diagnostic
-        // message so arbitrarily wide BigInteger/BigDecimal inputs do not allocate huge decimal strings.
-        if (obj instanceof Number num && isIntegralNumber(num)) {
-            final long value;
-            boolean fitsInLong = true;
-
-            if (isFixedIntegral64(num)) {
-                value = num.longValue();
-            } else if (num instanceof BigInteger bi) {
-                if (bi.bitLength() > 63) {
-                    fitsInLong = false;
-                    value = 0;
-                } else {
-                    value = bi.longValue();
-                }
-            } else if (num instanceof BigDecimal bd) {
-                long parsed = 0;
-                try {
-                    parsed = bd.longValueExact();
-                } catch (final ArithmeticException e) {
-                    fitsInLong = false;
-                }
-                value = parsed;
-            } else {
-                // Float, Double, and all other Number subtypes (MutableDouble/Float, DoubleAdder, custom wide Numbers):
-                // check double range before narrowing to long to prevent silent 64-bit wraparound or saturation.
-                final double d = num.doubleValue();
-
-                // -0x1p63 is Long.MIN_VALUE (exact); 0x1p63 is Long.MAX_VALUE + 1 (outside long range).
-                if (d < -0x1p63 || d > 0x1p63) {
-                    fitsInLong = false;
-                    value = 0;
-                } else if ((d == 0x1p63 || d == -0x1p63) && !isFloatingPoint(num)) {
-                    // Fix (review 2026-11-26): doubleValue() of a custom integral Number rounds 64-bit values, so every long
-                    // in [Long.MAX_VALUE - 511, Long.MAX_VALUE] reads as 0x1p63 and was misreported as outside the long range
-                    // (NumberFormatException instead of the char-range IllegalArgumentException). At the two boundaries
-                    // where rounding is ambiguous, the exact longValue() decides when it rounds to the same double.
-                    final long exact = num.longValue();
-
-                    fitsInLong = exact == d; // exact is promoted to double, as the rounding check needs
-                    value = fitsInLong ? exact : 0;
-                } else if (d == 0x1p63) {
-                    fitsInLong = false;
-                    value = 0;
-                } else {
-                    value = (long) d;
-                }
-            }
-
-            if (fitsInLong) {
-                if (value < Character.MIN_VALUE || value > Character.MAX_VALUE) {
-                    throw new IllegalArgumentException("Integer value out of char range: " + value);
-                }
-
-                return Character.valueOf((char) value);
-            }
-
-            throw new NumberFormatException("Cannot convert integral value outside long range to char: " + describeForMessage(num));
+        if (!(obj instanceof Number number)) {
+            return super.valueOf(obj);
         }
 
-        return super.valueOf(obj);
+        // Integral Number values are UTF-16 code units even when they have one digit.
+        if (isFixedIntegral64(number)) {
+            return checkedChar(number.longValue());
+        } else if (number instanceof BigInteger integer) {
+            if (integer.bitLength() <= 63) {
+                return checkedChar(integer.longValue());
+            }
+        } else if (number instanceof BigDecimal decimal) {
+            // longValueExact checks both integrality and range. Rendering a rejected
+            // fractional decimal as text can otherwise copy millions of digits.
+            try {
+                return checkedChar(decimal.longValueExact());
+            } catch (final ArithmeticException e) {
+                throw new NumberFormatException("Cannot convert decimal to char: " + describeForMessage(decimal));
+            }
+        } else {
+            final double sample = number.doubleValue();
+            if (!Double.isFinite(sample) || sample != Math.rint(sample)) {
+                // A mutable floating-point value may change before a second read by toString().
+                if (isFloatingPoint(number)) {
+                    throw new NumberFormatException("Cannot convert floating-point value to char: " + sample);
+                }
+                return super.valueOf(obj);
+            }
+
+            // Custom integral numbers near Long.MAX_VALUE can round to 2^63.
+            // At either boundary use the exact long only when it rounds to this sample.
+            if ((sample == 0x1p63 || sample == -0x1p63) && !isFloatingPoint(number)) {
+                final long exact = number.longValue();
+                if (exact == sample) {
+                    return checkedChar(exact);
+                }
+            } else if (sample >= -0x1p63 && sample < 0x1p63) {
+                return checkedChar((long) sample);
+            }
+        }
+
+        throw new NumberFormatException("Cannot convert integral value outside long range to char: " + describeForMessage(number));
     }
 
     private static boolean isFixedIntegral64(final Number num) {
@@ -223,17 +196,6 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
     private static boolean isFloatingPoint(final Number num) {
         return num instanceof Double || num instanceof Float || num instanceof MutableDouble || num instanceof MutableFloat || num instanceof DoubleAdder
                 || num instanceof DoubleAccumulator;
-    }
-
-    private static boolean isIntegralNumber(final Number num) {
-        if (isFixedIntegral64(num) || num instanceof BigInteger) {
-            return true;
-        } else if (num instanceof BigDecimal bd) {
-            return bd.signum() == 0 || bd.scale() <= 0 || bd.stripTrailingZeros().scale() <= 0;
-        }
-
-        final double d = num.doubleValue();
-        return Double.isFinite(d) && d == Math.rint(d);
     }
 
     /**
@@ -255,18 +217,10 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
     @Override
     public Character valueOf(final char[] cbuf, final int offset, final int length)
             throws IndexOutOfBoundsException, NumberFormatException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
+        if (cbuf == null || length == 0) {
             return defaultValue();
         }
-
-        if (length == 1) {
-            return cbuf[offset];
-        }
-
-        // One grammar for both overloads: parseInt(char[]) tolerates a type suffix ("1L" -> U+0001, a silent wrong
-        // value) and rejects non-ASCII digits, so a JSON (char[]) and an XML (String) document parsed differently.
-        // parseChar also applies the char-range check (IllegalArgumentException).
-        return parseChar(new String(cbuf, offset, length));
+        return parseCharSlice(cbuf, offset, length);
     }
 
     /**
@@ -366,25 +320,11 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
     /**
      * Appends the specified character value to the given {@code Appendable}.
      * Writes "null" if the value is {@code null}, otherwise appends the character directly.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the {@code Appendable} to write to
      * @param x the {@code Character} value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Character x) throws NullPointerException, IOException {
@@ -396,18 +336,9 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
     }
 
     /**
-     * Writes the specified character value to the given {@code CharacterWriter} with optional configuration.
-     * <p>If quotation is specified in the configuration, the character is wrapped in quotes.
-     * Special handling is provided for single quotes when they are used as the quotation character.</p>
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying character quotation ({@code config.getCharQuotation()}) and character escaping
-     * according to the supplied serialization config (a {@code null} config means no surrounding quotation). It is the
-     * streaming counterpart of {@code stringOf} and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes a character with the configured character quotation and the destination's
+     * escaping rules. A single-quoted JSON character also escapes an apostrophe.
+     * A null value writes the literal {@code null}.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code Character} value to write
@@ -420,20 +351,27 @@ public abstract class AbstractCharacterType extends AbstractPrimaryType<Characte
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final char ch = config == null ? 0 : config.getCharQuotation();
-
-            if (ch == 0) {
-                writer.writeCharacter(x);
-            } else {
-                writer.write(ch);
-
-                if (x == '\'' && ch == '\'' && writer instanceof BufferedJsonWriter) {
-                    writer.write('\\');
-                }
-
-                writer.writeCharacter(x);
-                writer.write(ch);
-            }
+            writeCharacter(writer, x, config);
         }
+    }
+
+    static void writeCharacter(final CharacterWriter writer, final char value, final JsonXmlSerConfig<?> config) throws IOException {
+        Objects.requireNonNull(writer);
+        writeCharacter(writer, value, config == null ? 0 : config.getCharQuotation());
+    }
+
+    static void writeCharacter(final CharacterWriter writer, final char value, final char quotation) throws IOException {
+        if (quotation == 0) {
+            writer.writeCharacter(value);
+            return;
+        }
+
+        writer.write(quotation);
+        // Backslash-escaping an apostrophe belongs only in single-quoted JSON, never in XML or CSV text.
+        if (value == '\'' && quotation == '\'' && writer instanceof BufferedJsonWriter) {
+            writer.write('\\');
+        }
+        writer.writeCharacter(value);
+        writer.write(quotation);
     }
 }

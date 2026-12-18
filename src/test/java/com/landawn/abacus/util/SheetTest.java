@@ -15,7 +15,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -43,6 +42,8 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.exception.UncheckedIOException;
+import com.landawn.abacus.parser.KryoParser;
+import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Sheet.Cell;
 import com.landawn.abacus.util.Sheet.Point;
@@ -3243,20 +3244,18 @@ public class SheetTest extends SheetTestSupport {
             }
         }
 
-        final Field rowMapField = Sheet.class.getDeclaredField("_rowKeyIndexMap");
-        final Field colMapField = Sheet.class.getDeclaredField("_columnKeyIndexMap");
-        rowMapField.setAccessible(true);
-        colMapField.setAccessible(true);
+        final KryoParser parser = ParserFactory.createKryoParser();
+        final Sheet<String, String, Integer> original = Sheet.rows(rKeys, cKeys, data);
+        original.freeze();
+        final byte[] encoded = parser.encode(original);
 
         final int threads = 8;
         final ExecutorService pool = Executors.newFixedThreadPool(threads);
 
         try {
             for (int round = 0; round < 10; round++) {
-                final Sheet<String, String, Integer> deserialized = Sheet.rows(rKeys, cKeys, data);
-                deserialized.freeze();
-                rowMapField.set(deserialized, null);
-                colMapField.set(deserialized, null);
+                final Sheet<String, String, Integer> deserialized = parser.decode(encoded);
+                assertTrue(deserialized.isFrozen());
 
                 final CyclicBarrier barrier = new CyclicBarrier(threads);
                 final List<Future<?>> futures = new ArrayList<>(threads);

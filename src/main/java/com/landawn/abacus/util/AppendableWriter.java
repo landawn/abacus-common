@@ -50,7 +50,6 @@ import java.util.Objects;
 public sealed class AppendableWriter extends Writer permits StringWriter {
 
     private final Appendable appendable;
-    private final boolean flushable;
     private boolean closed;
 
     /**
@@ -69,8 +68,6 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
         N.checkArgNotNull(appendable, cs.appendable);
 
         this.appendable = appendable;
-        flushable = appendable instanceof Flushable;
-        closed = false;
     }
 
     /**
@@ -266,7 +263,12 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
         checkNotClosed();
         Objects.checkFromIndexSize(off, length, str == null ? 4 : str.length());
 
-        appendable.append(str, off, off + length);
+        if (appendable instanceof Writer writer) {
+            // Writer.append(CharSequence, int, int) normally creates an intermediate substring.
+            writer.write(str == null ? "null" : str, off, length);
+        } else {
+            appendable.append(str, off, off + length);
+        }
     }
 
     /**
@@ -287,8 +289,8 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
     public void flush() throws IOException {
         checkNotClosed();
 
-        if (flushable) {
-            ((Flushable) appendable).flush();
+        if (appendable instanceof Flushable flushable) {
+            flushable.flush();
         }
     }
 
@@ -302,7 +304,8 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
      *
      * <p>If the underlying {@code Appendable} implements {@link AutoCloseable},
      * its {@code close()} method will be called. Non-{@link java.io.IOException} exceptions
-     * thrown by the underlying {@code close()} are rethrown as unchecked exceptions.</p>
+     * thrown by the underlying {@code close()} are rethrown as unchecked exceptions.
+     * Converting a checked exception preserves suppressed failures on any discarded wrappers.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -318,25 +321,22 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
     @Override
     public void close() throws IOException, RuntimeException {
         if (!closed) {
-            // Mark closed first so a flush failure doesn't leave the stream
-            // in a state where subsequent close() retries can leak the
-            // underlying Appendable. The underlying close is still attempted
-            // in a finally block so resources are released even if flush throws.
+            // A flush callback can re-enter close(). Claim the close before invoking user code.
             closed = true;
 
             Throwable exception = null;
 
             try {
-                if (flushable) {
-                    ((Flushable) appendable).flush();
+                if (appendable instanceof Flushable flushable) {
+                    flushable.flush();
                 }
             } catch (final Throwable e) {
                 exception = e;
             }
 
             try {
-                if (appendable instanceof AutoCloseable) {
-                    ((AutoCloseable) appendable).close();
+                if (appendable instanceof AutoCloseable closeable) {
+                    closeable.close();
                 }
             } catch (final Throwable e) {
                 // Restore thread interrupt status even when flush() already threw and e is only attached as suppressed.
@@ -353,14 +353,15 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
                 }
             }
 
-            if (exception instanceof IOException) {
-                throw (IOException) exception;
-            } else if (exception instanceof RuntimeException) {
-                throw (RuntimeException) exception;
-            } else if (exception instanceof Error) {
-                throw (Error) exception;
-            } else if (exception instanceof Exception) {
-                throw ExceptionUtil.toRuntimeException((Exception) exception, true);
+            if (exception instanceof IOException e) {
+                throw e;
+            } else if (exception instanceof RuntimeException e) {
+                throw e;
+            } else if (exception instanceof Error e) {
+                throw e;
+            } else if (exception instanceof Exception e) {
+                // A wrapper thrown by close() can already carry failures from nested cleanup.
+                throw ExceptionUtil.convert(e, true, false, ExceptionUtil.WrapperSuppression.ALWAYS);
             } else if (exception != null) {
                 throw new RuntimeException(exception);
             }

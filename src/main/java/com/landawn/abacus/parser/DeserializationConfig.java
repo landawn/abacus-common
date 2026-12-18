@@ -452,29 +452,19 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * @return the type for the specified property, or {@code defaultType} if not configured
      */
     public <T> Type<T> getValueType(final String keyName, final Type<T> defaultType) {
-        Type<T> ret = null;
-
-        // A null key never matches a configured type, and a value-type map supplied through setValueTypes (Map.of,
-        // a TreeMap) may reject a null lookup with a NullPointerException, so it is not asked.
-        if (valueTypeMap != null && keyName != null) {
-            ret = (Type<T>) valueTypeMap.get(keyName);
+        // An unquoted JSON null key has no configured type. BeanInfo and maps such as Map.of reject null lookups.
+        if (keyName == null) {
+            return defaultType;
         }
 
-        // A null key (an unquoted JSON null map key) never names a bean property; BeanInfo.getPropInfo(null)
-        // would reject it with an IllegalArgumentException about an argument the caller never passed.
-        if (ret == null && beanInfoForValueTypes != null && keyName != null) {
-            final PropInfo propInfo = beanInfoForValueTypes.getPropInfo(keyName);
-
-            if (propInfo != null) {
-                // Bug fix: this used to return propInfo.type, the property's general type, which ignores a type
-                // configured for JSON/XML only (@JsonXmlField(type = ...)). The readers that ask here are the JSON/XML
-                // ones, so the value was read with a different type than the property itself reads and writes with.
-                // jsonXmlType equals type when no JSON/XML-specific type is declared.
-                ret = (Type<T>) (propInfo.jsonXmlType != null ? propInfo.jsonXmlType : propInfo.type);
-            }
+        final Type<?> configured = valueTypeMap == null ? null : valueTypeMap.get(keyName);
+        if (configured != null) {
+            return (Type<T>) configured;
         }
 
-        return ret == null ? defaultType : ret;
+        final PropInfo prop = beanInfoForValueTypes == null ? null : beanInfoForValueTypes.getPropInfo(keyName);
+        // The JSON/XML handler already incorporates the declared Java type when no format overrides it.
+        return prop == null ? defaultType : (Type<T>) prop.jsonXmlType;
     }
 
     /**
@@ -495,6 +485,8 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * @throws UnsupportedOperationException if the previously supplied value-type map does not support replacing or adding the entry.
      */
     public C setValueType(final String keyName, final Class<?> typeClass) throws IllegalArgumentException, UnsupportedOperationException {
+        // Type.of can register a new handler globally. Reject invalid keys before resolving the type.
+        N.checkArgNotNull(keyName, cs.keyName);
         return setValueType(keyName, Type.of(typeClass));
     }
 
@@ -548,6 +540,7 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * @throws UnsupportedOperationException if the previously supplied value-type map does not support replacing or adding the entry.
      */
     public C setValueType(final String keyName, final String typeName) throws IllegalArgumentException, UnsupportedOperationException {
+        N.checkArgNotNull(keyName, cs.keyName);
         return setValueType(keyName, Type.of(typeName));
     }
 
@@ -614,8 +607,7 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
         if (beanType == null) {
             beanInfoForValueTypes = null;
         } else {
-            // ParserUtil.getBeanInfo(Type) casts anything that is not a ParameterizedType to Class, which turns a
-            // GenericArrayType/WildcardType/TypeVariable into a ClassCastException instead of the documented IAE.
+            // Keep the configuration-specific diagnostic for unsupported reflective declarations.
             if (!(beanType instanceof Class || beanType instanceof ParameterizedType)) {
                 throw new IllegalArgumentException("Not a bean type: " + beanType + " (" + beanType.getClass().getSimpleName()
                         + "). Only a bean class or a parameterized bean type is supported");
@@ -631,8 +623,9 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * Creates a copy of this configuration.
      *
      * <p>In addition to the shallow copy made by {@link ParserConfig#copy()}, the value-type map is copied,
-     * so {@link #setValueType(String, Type)} on the copy never affects the original (and vice versa),
-     * regardless of whether the original already had value types when it was copied. The bean info set by
+     * so {@link #setValueType(String, Type)} on the copy never affects the original and vice versa.
+     * Copies preserve the key comparator of a {@link java.util.SortedMap} and identity lookups of an
+     * {@link java.util.IdentityHashMap}. Other maps use standard hash-based equality. The bean info set by
      * {@link #setValueTypesByBeanClass(java.lang.reflect.Type)} is immutable and shared. The ignored-property
      * map is copied by {@link ParserConfig#copy()}.</p>
      *
@@ -671,12 +664,12 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
     @Override
     public int hashCode() {
         int h = 17;
-        h = 31 * h + N.hashCode(getIgnoredPropNames());
+        h = 31 * h + ignoredNamesHash();
         h = 31 * h + N.hashCode(ignoreUnmatchedProperty);
         h = 31 * h + N.hashCode(elementType);
         h = 31 * h + N.hashCode(mapKeyType);
         h = 31 * h + N.hashCode(mapValueType);
-        h = 31 * h + N.hashCode(valueTypeMap);
+        h = 31 * h + N.hashCode(valueTypesKey(valueTypeMap));
         return 31 * h + N.hashCode(beanTypeForValueTypes());
     }
 
@@ -701,11 +694,11 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
             return false;
         }
 
-        final DeserializationConfig<C> other = (DeserializationConfig<C>) obj;
+        final DeserializationConfig<?> other = (DeserializationConfig<?>) obj;
 
-        return N.equals(getIgnoredPropNames(), other.getIgnoredPropNames()) && N.equals(ignoreUnmatchedProperty, other.ignoreUnmatchedProperty)
-                && N.equals(elementType, other.elementType) && N.equals(mapKeyType, other.mapKeyType) && N.equals(mapValueType, other.mapValueType)
-                && N.equals(valueTypeMap, other.valueTypeMap) && N.equals(beanTypeForValueTypes(), other.beanTypeForValueTypes());
+        return sameIgnoredNames(other) && N.equals(ignoreUnmatchedProperty, other.ignoreUnmatchedProperty) && N.equals(elementType, other.elementType)
+                && N.equals(mapKeyType, other.mapKeyType) && N.equals(mapValueType, other.mapValueType)
+                && N.equals(valueTypesKey(valueTypeMap), valueTypesKey(other.valueTypeMap)) && N.equals(beanTypeForValueTypes(), other.beanTypeForValueTypes());
     }
 
     /**

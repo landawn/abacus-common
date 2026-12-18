@@ -39,7 +39,7 @@ public interface ByteTriFunction<R> extends Throwables.ByteTriFunction<R, Runtim
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ByteTriFunction<String> formatter = (r, g, b) -> String.format("RGB(%d,%d,%d)", r & 0xFF, g & 0xFF, b & 0xFF);
+     * ByteTriFunction<String> formatter = (r, g, b) -> String.format(Locale.ROOT, "RGB(%d,%d,%d)", r & 0xFF, g & 0xFF, b & 0xFF);
      * String color = formatter.apply((byte) 255, (byte) 128, (byte) 0);   // Returns "RGB(255,128,0)"
      *
      * ByteTriFunction<Integer> sum = (a, b, c) -> (int) (a + b + c);

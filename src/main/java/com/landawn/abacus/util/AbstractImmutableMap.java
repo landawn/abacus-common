@@ -103,11 +103,10 @@ abstract class AbstractImmutableMap<K, V> extends AbstractMap<K, V> implements I
      *        need to be wrapped in an additional unmodifiable view
      * @param ownsBacking {@code true} only if no other modifiable reference to {@code map} survives this
      *        call; see {@link #ownsBacking}
-     * @throws NullPointerException if {@code map} is {@code null} and {@code isUnmodifiable} is false
+     * @throws NullPointerException if {@code map} is {@code null}
      */
     AbstractImmutableMap(final Map<? extends K, ? extends V> map, final boolean isUnmodifiable, final boolean ownsBacking) throws NullPointerException {
-        // to create immutable keySet(), values(), entrySet()
-        this.map = isUnmodifiable ? (Map<K, V>) map : Collections.unmodifiableMap(map);
+        this.map = isUnmodifiable ? (Map<K, V>) Objects.requireNonNull(map) : Collections.unmodifiableMap(map);
         this.ownsBacking = ownsBacking;
     }
 
@@ -569,7 +568,7 @@ abstract class AbstractImmutableMap<K, V> extends AbstractMap<K, V> implements I
             return true;
         }
 
-        if (obj instanceof AbstractImmutableMap im) {
+        if (obj instanceof AbstractImmutableMap<?, ?> im) {
             return map.equals(im.map);
         }
 

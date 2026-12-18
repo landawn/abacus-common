@@ -8,20 +8,344 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Random;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-/** Behavior contracts for the October 2026 performance and allocation changes. */
+/** Behavior contracts for performance and allocation changes. */
+@Tag("unit")
 public class StringsOptimizationRegressionTest {
+
+    @Test
+    void accentRemovalLeavesEastAsianTextIntactAndChecksTheRemainingCodePoints() {
+        final StringBuilder text = new StringBuilder("prefix");
+        for (final int[] range : new int[][] { { 0x3041, 0x3096 }, { 0x309B, 0x30FF }, { 0x3400, 0x9FFF }, { 0xAC00, 0xD7A3 }, { 0xFF01, 0xFF5E } }) {
+            for (int codePoint = range[0]; codePoint <= range[1]; codePoint++) {
+                text.appendCodePoint(codePoint);
+            }
+        }
+
+        final String wide = text.toString();
+        assertSame(wide, Strings.stripAccents(wide));
+        final String tail = "\u3099\u309A\u00C9\u0142\u0301\uD800";
+        final String clean = "\u3099\u309AEl\uD800";
+        assertEquals(wide + clean, Strings.stripAccents(wide + tail));
+        assertEquals(clean + wide + clean, Strings.stripAccents(tail + wide + tail));
+
+        // U+105C9 and U+105E4 have canonical decompositions only on newer JDKs.
+        final String supplementary = Character.toString(0x105C9) + Character.toString(0x105E4);
+        assertEquals(wide + StringsWhitespaceTest.stripAccentsReference(supplementary), Strings.stripAccents(wide + supplementary));
+
+        // Exhaust the small per-call cache, then end on a plain ASCII span.
+        final StringBuilder symbols = new StringBuilder();
+        for (int codePoint = 0x2500; codePoint < 0x2940; codePoint++) {
+            symbols.appendCodePoint(codePoint);
+        }
+
+        final String unchanged = symbols.append("tail").toString();
+        assertSame(unchanged, Strings.stripAccents(unchanged));
+        assertEquals(unchanged, Strings.stripAccents("\u0344" + unchanged));
+    }
+
+    @Test
+    void mixedCaseConversionPreservesDigitsAndUnicodeWordBoundaries() {
+        final String text = "\u00DC__XML.id-22beta_1!a-\u00DF_O\u03A3";
+        assertEquals("\u00FCXml.id22Beta1!ASsO\u03C2", Strings.toCamelCase(text));
+        assertEquals("\u00DCXml.id22Beta1!ASsO\u03C2", Strings.toUpperCamelCase(text));
+        assertEquals("\u00FC_xml.id_22beta_1!a_\u00DF_o\u03C2", Strings.toSnakeCase(text));
+        assertEquals("\u00FC-xml.id-22beta-1!a-\u00DF-o\u03C2", Strings.toKebabCase(text));
+        assertEquals("\u00DC_XML.ID_22BETA_1!A_SS_O\u03A3", Strings.toScreamingSnakeCase(text));
+
+        final String uncased = "123\u4E16\u754C\uD83D\uDE00".repeat(512);
+        assertSame(uncased, Strings.swapCase(uncased));
+        assertEquals(uncased + "aB", Strings.swapCase(uncased + "Ab"));
+        assertEquals(uncased + "a\u03C2", Strings.swapCase(uncased + "A\u03A3"));
+        assertEquals(uncased + "\uD801\uDC28", Strings.swapCase(uncased + "\uD801\uDC00"));
+    }
+
+    @Test
+    void asciiSwapPreservesNonlettersAndAUnicodeSuffixStillUsesFullMappings() {
+        final StringBuilder text = new StringBuilder();
+        final StringBuilder expected = new StringBuilder();
+        for (char ch = 0; ch < 128; ch++) {
+            text.append(ch);
+            expected.append(Strings.swapCase(ch));
+        }
+
+        final String input = text.toString().repeat(8);
+        final String swapped = expected.toString().repeat(8);
+        for (final int length : new int[] { 127, 128, 129, input.length() }) {
+            assertEquals(swapped.substring(0, length), Strings.swapCase(input.substring(0, length)));
+        }
+        assertEquals(swapped + "SS", Strings.swapCase(input + "\u00DF"));
+        assertEquals('\u01C6', Strings.swapCase('\u01C5'));
+    }
+
+    @Test
+    void longStripSetsRespectUnicodePageBoundariesAndUnpairedSurrogates() {
+        final String members = "?@\u0FFF\u1000\uFFFF" + Character.toString(0x10000) + Character.toString(0x10FFFF) + "\uD801!\uDC01";
+        final String chars = ".".repeat(4096) + "xyz" + members;
+        final String padding = "xyz".repeat(128);
+        final String edge = padding + members + padding;
+
+        // These include halves of a paired member and a pair made from two unpaired members.
+        for (final String middle : List.of("\uD800#\uDC00", "\uD801\uDC01", Character.toString(0x10FFFE), "\u1001", "\uE001")) {
+            final String input = edge + middle + edge;
+            assertEquals(middle, Strings.strip(input, chars));
+            assertEquals(middle + edge, Strings.stripStart(input, chars));
+            assertEquals(edge + middle, Strings.stripEnd(input, chars));
+            assertSame(middle, Strings.strip(middle, chars));
+        }
+
+        assertEquals("", Strings.strip(edge, chars));
+    }
+
+    @Test
+    void arrayStrippingSharesMembershipWithoutSharingBoundaries() {
+        final String max = Character.toString(Character.MAX_CODE_POINT);
+        final String chars = ".".repeat(2048) + "xyz" + max + "\uD801!\uDC01";
+        final String[] tokens = { "x", "y", "z", max, "\uD801", "\uDC01" };
+        final String[] inputs = new String[512];
+        final String[] expected = new String[inputs.length];
+        final String[] leading = new String[inputs.length];
+        final String[] trailing = new String[inputs.length];
+
+        for (int i = 1; i < inputs.length; i++) {
+            final String token = tokens[i % tokens.length];
+            final String text = i % 2 == 0 ? "keep" : "\uD801\uDC01";
+            inputs[i] = token + text + token;
+            expected[i] = text;
+            leading[i] = text + token;
+            trailing[i] = token + text;
+        }
+
+        final String[] starts = inputs.clone();
+        final String[] ends = inputs.clone();
+        Strings.stripEach(inputs, chars);
+        Strings.stripStartEach(starts, chars);
+        Strings.stripEndEach(ends, chars);
+
+        assertArrayEquals(expected, inputs);
+        assertArrayEquals(leading, starts);
+        assertArrayEquals(trailing, ends);
+    }
+
+    @Test
+    void compactJoinsHandleMoreThanIntegerMaxOccurrencesAndTrimmedRuns() {
+        final int max = Integer.MAX_VALUE;
+        final Multiset<String> words = new Multiset<>(LinkedHashMap.class);
+        words.add(" ", max);
+        words.add("\t", max);
+        words.add(" tail ");
+
+        assertEquals("[tail]", Strings.join(words, "", "[", "]", true));
+        assertEquals("[]", Strings.join(words, 0, max, "", "[", "]", true));
+        assertEquals("", Strings.join(Collections.nCopies(max, ""), null));
+        assertEquals("[]", Strings.join(ImmutableList.wrap(Collections.nCopies(max, " ")).reversed(), 3, max, null, "[", "]", true));
+
+        final Multiset<Object> values = new Multiset<>(LinkedHashMap.class);
+        values.add('\n', max);
+        values.add('\t', max);
+        values.add(-0d, 2);
+
+        assertEquals("[-0.0-0.0]", Strings.join(values, "", "[", "]", true));
+        assertEquals("[]", Strings.join(Collections.nCopies(max, ' '), 3, max, null, "[", "]", true));
+
+        final Multiset<String> oversized = new Multiset<>(LinkedHashMap.class);
+        oversized.add("first");
+        oversized.add("next", max);
+        assertThrows(OutOfMemoryError.class, () -> Strings.join(oversized, ""));
+        assertThrows(OutOfMemoryError.class, () -> Strings.join(Collections.nCopies(max, null), ","));
+    }
+
+    @Test
+    void compactJoinsKeepVisibleSeparatorsAndEveryCustomConversion() {
+        final int[] conversions = { 0 };
+        final Object changing = new Object() {
+            @Override
+            public String toString() {
+                return ++conversions[0] % 2 == 0 ? null : " x ";
+            }
+        };
+
+        final Multiset<Object> entries = new Multiset<>(LinkedHashMap.class);
+        entries.add(" ", 7);
+        entries.add(changing, 20);
+        entries.add(null, 3);
+        entries.add("\uD800", 6);
+
+        final String rendered = "x/null/".repeat(10);
+        assertEquals("[///" + rendered + "null/null/null/\uD800/\uD800]", Strings.join(entries, 4, 32, "/", "[", "]", true));
+        assertEquals(20, conversions[0]);
+        assertEquals(rendered + "x", Strings.join(Collections.nCopies(21, changing), "/", null, null, true));
+        assertEquals(41, conversions[0]);
+        assertEquals("[" + "null/x/".repeat(7) + "null/x]", Strings.join(Collections.nCopies(40, changing), 19, 35, "/", "[", "]", true));
+        assertEquals(57, conversions[0]);
+    }
+
+    @Test
+    void joinedCompactRunsRetainTheirDelimitersAtBothRangeBoundaries() {
+        final Multiset<String> entries = new Multiset<>(LinkedHashMap.class);
+        entries.add(" x ", 22);
+
+        assertEquals("[x" + "/x".repeat(21) + "]", Strings.join(entries, "/", "[", "]", true));
+        assertEquals(" x " + ": x ".repeat(15), Strings.join(entries, 4, 20, ":"));
+        assertEquals("x/x/x", Strings.join(Collections.nCopies(3, " x "), "/", null, null, true));
+
+        entries.add("y", 10);
+        assertEquals("x" + "/x".repeat(14) + "/y", Strings.join(entries, 7, 23, "/", null, null, true));
+    }
+
+    @Test
+    void repeatedEnumAndNumberConversionsCanVaryOnEachOccurrence() {
+        enum Label {
+            VALUE;
+
+            private int index;
+
+            @Override
+            public String toString() {
+                return Integer.toString(++index);
+            }
+        }
+
+        final java.util.concurrent.atomic.AtomicInteger number = new java.util.concurrent.atomic.AtomicInteger() {
+            @Override
+            public String toString() {
+                return Integer.toString(incrementAndGet());
+            }
+        };
+        Label.VALUE.index = 0;
+
+        for (final Object element : List.of(Label.VALUE, number)) {
+            final Multiset<Object> values = new Multiset<>(LinkedHashMap.class);
+            values.add(element, 16);
+
+            assertEquals("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16", Strings.join(values, ","));
+            assertEquals("[17, 18, 19]", N.toString(Collections.nCopies(3, element)));
+            assertEquals("20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35", Strings.join(Collections.nCopies(16, element), ","));
+            assertEquals("[36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51]", N.toString(values));
+        }
+    }
+
+    @Test
+    void compactRangeRejectsEarlyExhaustionAfterRenderingChangesALaterCount() {
+        final Multiset<Object> entries = new Multiset<>(LinkedHashMap.class);
+        entries.add(new Object() {
+            @Override
+            public String toString() {
+                // Mutate a later occurrence count without changing the set of distinct keys.
+                entries.setCount("last", 1);
+                return "first";
+            }
+        });
+        entries.add("last", 31);
+
+        assertThrows(java.util.NoSuchElementException.class, () -> Strings.join(entries, 0, 32, ","));
+    }
+
+    @Test
+    void fullMapJoinsConsumeTheIteratorEvenWhenTheSizeHintIsStale() {
+        final Map<String, Integer> entries = new LinkedHashMap<>();
+        entries.put("a", 1);
+        entries.put("b", 2);
+
+        for (final int estimate : new int[] { 0, 1, 3 }) {
+            final Map<String, Integer> map = new java.util.AbstractMap<>() {
+                @Override
+                public int size() {
+                    return estimate;
+                }
+
+                @Override
+                public java.util.Set<Entry<String, Integer>> entrySet() {
+                    return entries.entrySet();
+                }
+            };
+
+            assertEquals("a=1, b=2", Strings.joinEntries(map));
+            assertEquals("a=1/b=2", Strings.joinEntries(map, "/"));
+            assertEquals("a:1/b:2", Strings.joinEntries(map, "/", ":"));
+            assertEquals("[a:1/b:2]", Strings.joinEntries(map, "/", ":", "[", "]"));
+            assertEquals("[a:1/b:2]", Strings.joinEntries(map, "/", ":", "[", "]", true));
+        }
+
+        assertEquals("a=1", Strings.joinEntries(entries, 0, 1, ","));
+        assertThrows(IndexOutOfBoundsException.class, () -> Strings.joinEntries(entries, 0, 3, ","));
+    }
+
+    @Test
+    void emptyMapJoinsValidateTheRangeBeforeReturningTheAffixes() {
+        for (final Map<?, ?> entries : Arrays.asList(null, Collections.emptyMap())) {
+            assertEquals("", Strings.joinEntries(entries, 0, 0, ","));
+            assertEquals("[]", Strings.joinEntries(entries, 0, 0, ",", "=", "[", "]", true));
+            assertThrows(IndexOutOfBoundsException.class, () -> Strings.joinEntries(entries, 0, 1, ","));
+            assertThrows(IndexOutOfBoundsException.class, () -> Strings.joinEntries(entries, 1, 1, ",", "=", "[", "]"));
+            assertThrows(IndexOutOfBoundsException.class, () -> Strings.joinEntries(entries, -1, 0, ",", "=", "[", "]", false));
+        }
+    }
+
+    @Test
+    void entryJoiningProbesOncePerElementAndOnceAtEnd() {
+        final int[] probes = { 0 };
+        final Iterable<String> entries = () -> new Iterator<>() {
+            final Iterator<String> values = List.of("a", "b").iterator();
+
+            @Override
+            public boolean hasNext() {
+                probes[0]++;
+                return values.hasNext();
+            }
+
+            @Override
+            public String next() {
+                return values.next();
+            }
+        };
+        assertEquals("a=1,b=1", Strings.joinEntries(entries, ",", "=", s -> s, String::length));
+        assertEquals(3, probes[0]);
+    }
+
+    @Test
+    void nestedDelimitersRespectOverlapsAndUnclosedParentsAtTheLimit() {
+        final String text = "<<a<<b>><<c>><<d>>>>";
+        final Strings.DelimiterMatchMode mode = Strings.DelimiterMatchMode.OUTERMOST_ONLY;
+        assertEquals(List.of("b", "c"), Strings.substringsBetween(text, 0, text.length() - 1, "<<", ">>", mode, 2));
+        assertEquals(List.of("a<<b>><<c>><<d>>"), Strings.substringsBetween(text, 0, text.length(), "<<", ">>", mode, 2));
+        assertEquals(List.of("a", "z"), Strings.substringsBetween("ababcabzbc", "ab", "bc", mode));
+    }
+
+    @Test
+    public void suffixArrayTiesUseEarliestMatchAcrossRepeatedRanks() {
+        for (final String symbol : new String[] { "a", Character.toString(0x1F601) }) {
+            final String first = symbol.repeat(2048);
+            final String second = "b".repeat(2048);
+            assertEquals(first, Strings.longestCommonSubstring(first + "-" + second, second + "/" + first));
+            assertEquals(second, Strings.longestCommonSubstring(second + "/" + first, first + "-" + second));
+        }
+    }
+
+    @Test
+    public void membershipScanTracksOnlyTheFirstHitInEachDirection() {
+        final String text = "z".repeat(1024) + "a" + "z".repeat(1024);
+        final char[] candidates = { 'x', 'y', 'a', 'a', 'z', 'z', (char) 65535, (char) 0 };
+        assertEquals(1024, Strings.maxIndexOfAll(text, candidates));
+        assertEquals(1024, Strings.minLastIndexOfAll(text, candidates));
+    }
 
     @Test
     void tokenSearchPreservesLocalBoundariesAndBounds() {
@@ -244,6 +568,22 @@ public class StringsOptimizationRegressionTest {
     }
 
     @Test
+    void wholeStringMatchesReuseLongInputsWithoutSplittingSurrogatePairs() {
+        final String text = "abcdefghijklmnop\uD83D\uDE00".repeat(256);
+        final String pad = "x".repeat(128);
+        for (final String containing : List.of(text + pad, pad + text, pad + text + pad, "(" + text + ")")) {
+            assertSame(text, Strings.longestCommonSubstring(containing, text));
+            assertSame(text, Strings.longestCommonSubstring(text, containing));
+        }
+
+        // A matching prefix is insufficient, and a literal match may start or end inside a pair.
+        final String prefix = "abcdefghijklmnop";
+        assertEquals(prefix, Strings.longestCommonSubstring(pad + prefix + "Y" + pad, prefix + "Z"));
+        assertEquals(prefix, Strings.longestCommonSubstring(prefix + "\uD83D", prefix + "\uD83D\uDE00"));
+        assertEquals(prefix, Strings.longestCommonSubstring("\uD83D\uDE00" + prefix, "\uDE00" + prefix));
+    }
+
+    @Test
     void longestCommonSubstringReusesEqualInputsAndKeepsSuffixArrayResults() {
         final String text = "ab\uD83D\uDE00".repeat(2048);
         assertSame(text, Strings.longestCommonSubstring(text, text));
@@ -269,6 +609,12 @@ public class StringsOptimizationRegressionTest {
         }
         assertEquals(expected.toString(), Strings.concatNullToEmpty(parts));
         assertEquals("", Strings.concatNullToEmpty(new String[12]));
+
+        // Reuse the same segment. The logical result exceeds the maximum string size without a large input allocation.
+        final String[] excessive = new String[1 << 16];
+        Arrays.fill(excessive, "x".repeat(1 << 15));
+        final OutOfMemoryError overflow = assertThrows(OutOfMemoryError.class, () -> Strings.concatNullToEmpty(excessive));
+        assertTrue(overflow.getMessage().contains("Required string length"));
     }
 
     @Test
@@ -290,6 +636,110 @@ public class StringsOptimizationRegressionTest {
     }
 
     @Test
+    void removingInteriorRunsRespectsOffsetsAndTheLastRetainedCharacter() {
+        final String left = " x".repeat(512);
+        final String right = "\uD83D\uDE00".repeat(4096);
+        assertEquals(left + right, Strings.removeAll(left + " " + right + "  ", left.length(), ' '));
+        assertEquals("x".repeat(512) + right, Strings.removeWhitespace(left + "\t" + right + "\n"));
+
+        for (final int count : new int[] { 255, 256, 257, 258, 515, 516, 517, 4096 }) {
+            final String fields = ("a" + " ".repeat(64)).repeat(count) + "b";
+            final String expected = "a".repeat(count) + "b";
+            assertEquals(expected, Strings.removeWhitespace(fields));
+            assertEquals(left + expected, Strings.removeAll(left + fields, left.length(), ' '));
+            assertEquals(expected + right, Strings.removeAll(fields + right, ' '));
+            assertEquals(left + expected, Strings.removeAll(left + fields, left.length(), "  "));
+
+            final String tokens = ("a" + "Ab".repeat(32)).repeat(count) + "b";
+            assertEquals(expected, Strings.removeAllIgnoreCase(tokens, "aB"));
+            assertEquals("a!".repeat(count) + "b", Strings.replaceAll(tokens, "Ab".repeat(32), "!"));
+        }
+    }
+
+    @Test
+    void characterExclusionChecksTheTailAfterTheSearchWindowsStopGrowing() {
+        final String padded = ("a" + " ".repeat(512)).repeat(512);
+        assertTrue(Strings.containsNone(padded, 'x', 'y'));
+        assertFalse(Strings.containsNone(padded + "y", 'x', 'y'));
+    }
+
+    private static com.sun.management.ThreadMXBean allocationCounter() {
+        final var bean = ManagementFactory.getThreadMXBean();
+        assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean counter = (com.sun.management.ThreadMXBean) bean;
+        assumeTrue(counter.isThreadAllocatedMemorySupported() && counter.isThreadAllocatedMemoryEnabled());
+        return counter;
+    }
+
+    @Test
+    @Tag("slow-test")
+    void asciiWordsInMixedTextDoNotNeedIndividualCaseMappingBuffers() {
+        final com.sun.management.ThreadMXBean counter = allocationCounter();
+        final String text = "\u00DC_" + "XML-id__22NAME_fooBar_".repeat(4096);
+        final String expected = "\u00FC" + "XmlId22NameFooBar".repeat(4096);
+        assertEquals(expected, Strings.toCamelCase(text));
+        final long before = counter.getCurrentThreadAllocatedBytes();
+        final String actual = Strings.toCamelCase(text);
+        final long bytes = counter.getCurrentThreadAllocatedBytes() - before;
+        assertEquals(expected, actual);
+        assertTrue(bytes < 6L * text.length(), "Mixed camel case allocated " + bytes + " bytes");
+    }
+
+    @Test
+    @Tag("slow-test")
+    void tokenAtRequestedBoundDoesNotRequirePatternBuffers() {
+        final com.sun.management.ThreadMXBean counter = allocationCounter();
+        final String token = "abcd".repeat(8192);
+        final String upper = token.toUpperCase(Locale.ROOT);
+        final String text = "|" + token + "|" + token + "|";
+
+        for (int i = 0; i < 2; i++) {
+            final long before = counter.getCurrentThreadAllocatedBytes();
+            final int first = Strings.StrUtil.indexOfToken(text, token, "|", 1);
+            final int last = Strings.StrUtil.lastIndexOfToken(text, token, "|", 1);
+            final int firstIgnoreCase = Strings.StrUtil.indexOfTokenIgnoreCase(text, upper, "|", 1);
+            final int lastIgnoreCase = Strings.StrUtil.lastIndexOfTokenIgnoreCase(text, upper, "|", 1);
+            final long bytes = counter.getCurrentThreadAllocatedBytes() - before;
+            assertEquals(1, first);
+            assertEquals(1, last);
+            assertEquals(1, firstIgnoreCase);
+            assertEquals(1, lastIgnoreCase);
+            if (i > 0) {
+                assertTrue(bytes < token.length(), "Exact bounds allocated " + bytes + " bytes");
+            }
+        }
+    }
+
+    @Test
+    @Tag("slow-test")
+    void removingRepeatedPaddingUsesSpaceForTheSmallResult() {
+        final com.sun.management.ThreadMXBean counter = allocationCounter();
+
+        final String input = ("x" + " ".repeat(512) + "y").repeat(12_000);
+        final String expected = "xy".repeat(12_000);
+        final String withHeader = "ab  ".repeat(256) + input;
+        final String expectedWithHeader = "ab".repeat(256) + expected;
+        final String group = " ".repeat(512);
+        assertEquals(expected, Strings.removeWhitespace(input));
+        assertEquals(expected, Strings.removeAll(input, group));
+        assertEquals("x.y".repeat(12_000), Strings.replaceAllIgnoreCase(input, group, "."));
+        assertEquals(expectedWithHeader, Strings.removeWhitespace(withHeader));
+
+        final long before = counter.getCurrentThreadAllocatedBytes();
+        final String out = Strings.removeWhitespace(input);
+        final String deleted = Strings.removeAll(input, group);
+        final String shorter = Strings.replaceAllIgnoreCase(input, group, ".");
+        final String headerOut = Strings.removeWhitespace(withHeader);
+        final long bytes = counter.getCurrentThreadAllocatedBytes() - before;
+        assertEquals(expectedWithHeader, headerOut);
+        assertEquals(expected, out);
+        assertEquals(expected, deleted);
+        assertEquals("x.y".repeat(12_000), shorter);
+        // The unfiltered input would require a temporary char array of over eleven MiB.
+        assertTrue(bytes < input.length(), "Removal allocated " + bytes + " bytes");
+    }
+
+    @Test
     void unchangedTransformsReuseStringsWithoutChangingIgnoreCaseReplacement() {
         final String text = new String("Hello World");
         assertSame(text, Strings.capitalizeWords(text));
@@ -303,6 +753,24 @@ public class StringsOptimizationRegressionTest {
         assertEquals("aa", Strings.replaceAllIgnoreCase("AA", "a", "a"));
         assertEquals("i\u0307stanbul", Strings.uncapitalize("\u0130stanbul"));
         assertEquals("(Object[])null", Strings.lenientFormat("%s", (Object[]) null));
+    }
+
+    @Test
+    void asciiCamelCaseReusesUnchangedNamesAndPreservesWordBoundaries() {
+        for (final String name : List.of("id", "firstName", "aB2c", "2beta", "a.b", "version2Beta", "a".repeat(4096))) {
+            assertSame(name, Strings.toCamelCase(name));
+        }
+
+        for (final String name : List.of("Id", "FirstName", "A2b", "2Beta", "Version2Beta")) {
+            assertSame(name, Strings.toUpperCamelCase(name));
+        }
+
+        assertEquals("xmlParser", Strings.toCamelCase(" _XMLParser-"));
+        assertEquals("x2.Beta", Strings.toCamelCase("x_\t-2.beta"));
+        assertEquals("aB2c", Strings.toCamelCase("aB2C"));
+        assertEquals("word", Strings.toCamelCase("word___"));
+        assertEquals("", Strings.toUpperCamelCase(" -\t".repeat(1024)));
+        assertEquals("aBcDe", Strings.toCamelCase("aBCDe"));
     }
 
     @Test
@@ -406,6 +874,8 @@ public class StringsOptimizationRegressionTest {
         assertArrayEquals(trimmed, Strings.splitToLines(input, true, false));
         assertArrayEquals(Arrays.stream(trimmed).filter(s -> !s.isEmpty()).toArray(String[]::new), Strings.splitToLines(input, true, true));
         assertArrayEquals(new String[] { "" }, Strings.splitToLines("", true, false));
+        assertArrayEquals(new String[] { "tail" }, Strings.splitToLines("\n \r\n\t tail  ", true, true));
+        assertArrayEquals(new String[0], Strings.splitToLines(" \t", true, true));
         assertArrayEquals(new String[0], Strings.splitToLines(null, true, false));
     }
 

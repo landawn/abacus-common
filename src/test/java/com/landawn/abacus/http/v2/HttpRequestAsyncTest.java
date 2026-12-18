@@ -130,7 +130,7 @@ public class HttpRequestAsyncTest extends HttpRequestTestSupport {
             }
         };
         final HttpResponse<InputStream> response = mock(HttpResponse.class);
-        when(response.body()).thenReturn(delegate);
+        when(response.body()).thenReturn(delegate).thenThrow(new IllegalStateException("stream already claimed"));
         final CompletableFuture<HttpResponse<InputStream>> upstream = new CompletableFuture<>();
         final HttpClient ownedClient = mock(HttpClient.class, withSettings().extraInterfaces(AutoCloseable.class));
         when(ownedClient.sendAsync(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(upstream);
@@ -144,7 +144,9 @@ public class HttpRequestAsyncTest extends HttpRequestTestSupport {
 
         assertTrue(future.isCancelled());
         assertEquals(1, delegateCloseCount.get());
-        verify((AutoCloseable) ownedClient, times(1)).close();
+        verify(response).body();
+        verify(ownedClient, times(1)).shutdown();
+        verify(ownedClient, never()).close();
     }
 
     @Test
@@ -305,9 +307,8 @@ public class HttpRequestAsyncTest extends HttpRequestTestSupport {
     public void testAsyncExecute_ResultProcessingFailureDoesNotRepeatCompletedCleanup() throws Exception {
         final IllegalStateException failure = new IllegalStateException("result processing failure");
         final HttpResponse<byte[]> response = mock(HttpResponse.class);
-        when(response.body()).thenReturn(new byte[] { 1 }).thenThrow(failure);
-        when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of(), (name, value) -> true));
-        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(new byte[] { 1 });
+        when(response.headers()).thenThrow(failure);
         final HttpClient ownedClient = mock(HttpClient.class, withSettings().extraInterfaces(AutoCloseable.class));
         when(ownedClient.sendAsync(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn((CompletableFuture) CompletableFuture.completedFuture(response));
@@ -319,6 +320,7 @@ public class HttpRequestAsyncTest extends HttpRequestTestSupport {
 
         assertSame(failure, thrown.getCause());
         assertEquals(0, failure.getSuppressed().length);
+        verify(response).body();
         verify((AutoCloseable) ownedClient, times(1)).close();
     }
 
@@ -499,7 +501,7 @@ public class HttpRequestAsyncTest extends HttpRequestTestSupport {
         };
         final HttpClient ownedClient = mock(HttpClient.class, withSettings().extraInterfaces(AutoCloseable.class));
         final HttpRequest request = newOwnedAsyncInputStreamRequest(ownedClient, delegate);
-        final InputStream stream = request.asyncExecute(HttpMethod.GET, BodyHandlers.ofInputStream()).get(2, TimeUnit.SECONDS).body();
+        final InputStream stream = request.asyncExecute(HttpMethod.GET, InputStream.class).get(2, TimeUnit.SECONDS);
         final CountDownLatch allReady = new CountDownLatch(threadCount);
         final CountDownLatch releaseClose = new CountDownLatch(1);
         final ExecutorService executor = Executors.newFixedThreadPool(threadCount);
@@ -558,7 +560,7 @@ public class HttpRequestAsyncTest extends HttpRequestTestSupport {
         final HttpClient ownedClient = mock(HttpClient.class, withSettings().extraInterfaces(AutoCloseable.class));
         doThrow(cleanupFailure).when((AutoCloseable) ownedClient).close();
         final HttpRequest request = newOwnedAsyncInputStreamRequest(ownedClient, delegate);
-        final InputStream stream = request.asyncExecute(HttpMethod.GET, BodyHandlers.ofInputStream()).get(2, TimeUnit.SECONDS).body();
+        final InputStream stream = request.asyncExecute(HttpMethod.GET, InputStream.class).get(2, TimeUnit.SECONDS);
 
         final IOException thrown = assertThrows(IOException.class, stream::close);
 

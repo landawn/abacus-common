@@ -24,7 +24,9 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.type.AbstractStringType;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.MapEntity;
 import com.landawn.abacus.util.u;
 
@@ -147,12 +149,108 @@ public class XmlWrappedObjectRegressionTest extends TestBase {
         final XmlParser parser = parser(abacus, backend);
         final Map<String, Object> source = new LinkedHashMap<>();
         source.put("number", wrapper.wrap(42));
+        source.put("empty", wrapper.wrap(""));
         source.put("text", wrapper.wrap("null"));
         final String xml = parser.serialize(source, XmlSerConfig.create().setWriteTypeInfo(typeInfo));
         final Type<Map<String, Object>> target = Type.of(root + "<String, " + wrapper.typeName + "<Object>>");
         final Map<String, Object> actual = parser.deserialize(xml, target);
         assertEquals(wrapper.wrap(typeInfo ? (Object) 42 : "42"), actual.get("number"), xml);
+        assertEquals(wrapper.wrap(""), actual.get("empty"), xml);
         assertEquals(wrapper.wrap("null"), actual.get("text"), xml);
+    }
+
+    public record WrappedText(java.util.Optional<String> jdk, u.Optional<Object> optional, u.Nullable<String> nullable, Holder<String> holder,
+            java.util.Optional<Holder<u.Optional<String>>> nested, String tail) {
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void emptyTextIsPresentInsideBeanWrappers(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = abacus ? new AbacusXmlParserImpl(backend) : new XmlParserImpl(backend);
+        final WrappedText source = new WrappedText(java.util.Optional.of(""), u.Optional.of(""), u.Nullable.of(""), Holder.of(""),
+                java.util.Optional.of(Holder.of(u.Optional.of(""))), "end");
+        for (final boolean typeInfo : new boolean[] { false, true }) {
+            for (final boolean named : new boolean[] { false, true }) {
+                final String xml = parser.serialize(source, XmlSerConfig.create().setWriteTypeInfo(typeInfo).setTagByPropertyName(named));
+                assertEquals(source, parser.deserialize(xml, WrappedText.class), xml);
+            }
+        }
+    }
+
+    public record TextProperties(StringBuilder buffer, java.util.Optional<String> optional, String tail) {
+    }
+
+    @ParameterizedTest
+    @MethodSource("xmlBackends")
+    void emptyTextPropertiesRemainDistinctFromExplicitNulls(final XmlParserType backend) {
+        final XmlParser parser = new XmlParserImpl(backend);
+        final TextProperties empty = parser.deserialize("<bean><buffer/><optional></optional><tail>end</tail></bean>", TextProperties.class);
+        assertEquals("", empty.buffer().toString());
+        assertEquals(java.util.Optional.of(""), empty.optional());
+        assertEquals("end", empty.tail());
+
+        final TextProperties absent = parser.deserialize("<bean><buffer isNull=\"true\"/><optional isNull=\"true\"/><tail>end</tail></bean>",
+                TextProperties.class);
+        assertNull(absent.buffer());
+        assertEquals(java.util.Optional.empty(), absent.optional());
+        assertEquals("end", absent.tail());
+    }
+
+    @ParameterizedTest
+    @MethodSource("xmlBackends")
+    void mapElementNamesUseTheConfiguredStringKeyConverter(final XmlParserType backend) {
+        final XmlParser parser = new XmlParserImpl(backend);
+        final XmlDeserConfig config = XmlDeserConfig.create().setMapKeyType(new AbstractStringType("DecodedKey") {
+            @Override
+            public String valueOf(final String name) {
+                return "key:" + name;
+            }
+        }).setMapValueType(Integer.class);
+        assertEquals(Map.of("key:first", 1, "key:last", 2), parser.deserialize("<map><first>1</first><last>2</last></map>", config, Map.class));
+    }
+
+    @ParameterizedTest
+    @MethodSource("xmlBackends")
+    void compactMapTextMustBeTheEntireContentEvenWhenChildrenAreIgnored(final XmlParserType backend) {
+        final XmlParser parser = new XmlParserImpl(backend);
+        final XmlDeserConfig config = XmlDeserConfig.create().setMapValueType(Integer.class).setIgnoredPropNames(Map.class, Set.of("skip"));
+        final String json = "{\"json\":2}";
+        assertEquals(Map.of("json", 2), parser.deserialize("<map>" + json + "</map>", config, Map.class));
+        for (final String child : List.of("<kept>1</kept>", "<skip>1</skip>")) {
+            final Map<String, Integer> expected = child.startsWith("<skip>") ? Map.of() : Map.of("kept", 1);
+            assertEquals(expected, parser.deserialize("<map>" + child + json + "</map>", config, Map.class));
+            assertEquals(expected, parser.deserialize("<map>" + json + child + "</map>", config, Map.class));
+        }
+    }
+
+    @Test
+    void emptyWrappedValuesRespectScalarTypesAndExplicitNulls() {
+        final XmlParser parser = ParserFactory.createXmlParser();
+        final String xml = "<wrappedBean><jdk type=\"int\"/><optional type=\"Long\"/><nullable isNull=\"true\"/><tail>last</tail></wrappedBean>";
+        final WrappedBean bean = parser.deserialize(xml, WrappedBean.class);
+        assertEquals(java.util.Optional.of(0), bean.getJdk());
+        assertEquals(u.Optional.empty(), bean.getOptional());
+        assertEquals(u.Nullable.empty(), bean.getNullable());
+        assertEquals("last", bean.getTail());
+
+        final Map<String, Holder<StringBuilder>> buffers = parser.deserialize("<map><text/><absent isNull=\"true\"/></map>",
+                Type.of("Map<String, Holder<StringBuilder>>"));
+        assertEquals(0, buffers.get("text").value().length());
+        assertNull(buffers.get("absent").value());
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void explicitNullPreservesEachReadersMapValueConvention(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = parser(abacus, backend);
+        final String xml = abacus ? "<map><entry><key>k</key><value isNull='true'/></entry></map>" : "<map><k isNull='true'/></map>";
+        final boolean useDefault = !abacus && backend == XmlParserType.StAX;
+        for (final String name : List.of("java.util.Optional", "Optional", "Nullable", "Holder")) {
+            final Type<?> valueType = Type.of(name + "<String>");
+            final Map<String, ?> result = parser.deserialize(xml, Type.of("Map<String, " + valueType.name() + ">"));
+            assertTrue(result.containsKey("k"), name);
+            assertEquals(useDefault ? valueType.defaultValue() : null, result.get("k"), name);
+        }
     }
 
     @ParameterizedTest

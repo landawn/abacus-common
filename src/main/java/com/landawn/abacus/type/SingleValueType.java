@@ -25,6 +25,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Function;
 
 import com.landawn.abacus.annotation.JsonXmlCreator;
@@ -33,8 +34,6 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
-import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
@@ -76,9 +75,15 @@ import com.landawn.abacus.util.cs;
  * (their {@code toString()} form is written and cannot be read back into the declared type).
  *
  * <p>Detected value members retain their declared generic arguments. Class variables are resolved against
- * this handler's parameters; factory variables are inferred from its generic return type and value argument.
- * Unbound variables and wildcards are parsed using their upper bound. A broader creator parameter does not
- * erase the value member's type. Contradictory concrete arguments are rejected, including those inherited through a creator's superclass or interface.</p>
+ * this handler's parameters. Explicit handler names such as {@code Bytes}, {@code MillisTime},
+ * {@code NString} and application-defined scalar formats retain their text and JDBC conversions,
+ * including inside containers.
+ * Factory variables are inferred from the generic return type and value argument.
+ * Unbound variables and wildcards are parsed using their upper bound. For example, a
+ * {@code List<? extends Number>} member can supply a {@code Collection<Number>} parameter.
+ * Requesting {@code Collection<Integer>} would incorrectly assume that every element is an integer.
+ * The same checks apply to inherited arguments. The creator's declared return type must also satisfy
+ * the requested wrapper arguments.</p>
  * <p>Nested JSON values are passed through {@link #valueOf(String)} with their numeric tokens intact;
  * that conversion uses the value handler's parsing defaults, not the enclosing parser's property configuration.</p>
  *
@@ -86,8 +91,12 @@ import com.landawn.abacus.util.cs;
  */
 abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
 
-    /** Compact embedded JSON configuration retaining XML's present-null rejection. */
-    private static final JsonSerConfig XML_JSON_CONFIG = new XmlEmbeddedJsonConfig();
+    final Type<Object> wrappedType;
+
+    final boolean trackReferences;
+
+    /** Whether an applied argument changes the handler for the wrapped value. */
+    final boolean valueUsesArguments;
 
     /** The class handled by this type. */
     final Class<T> typeClass;
@@ -164,26 +173,32 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      *         present (a lone Jackson {@code @JsonValue} is tolerated on an enum only), if multiple annotated members
      *         are present for either role, if an annotated member violates its signature constraints, if
      *         {@code typeName} is not a well-formed type declaration, or if the annotated or auto-detected creator's
-     *         parameter cannot accept the value type.
+     *         parameter cannot accept the value type, its return type contradicts the wrapper arguments, or
+     *         the declared value types form a cycle.
      */
     @SuppressWarnings("null")
     protected SingleValueType(final String typeName, final Class<T> typeClass) throws IllegalArgumentException {
+        this(typeName, typeClass, null);
+    }
+
+    SingleValueType(final String typeName, final Class<T> typeClass, final TypeFactory.TypeArguments arguments) {
         super(typeName);
         N.checkArgNotNull(typeClass, cs.typeClass);
 
         this.typeClass = typeClass;
 
-        final TypeAttrParser attrs = TypeAttrParser.parse(typeName);
-        final String[] paramTypeNames = attrs.getTypeParameters();
-        isGenericType = paramTypeNames.length > 0; //NOSONAR
-        final Type<?>[] paramTypeArr = new Type<?>[paramTypeNames.length];
-
-        for (int i = 0, len = paramTypeArr.length; i < len; i++) {
-            paramTypeArr[i] = TypeFactory.getType(paramTypeNames[i]);
+        final String[] paramTypeNames = TypeAttrParser.parse(typeName).getTypeParameters();
+        isGenericType = paramTypeNames.length > 0;
+        if (isGenericType) {
+            final Type<?>[] paramTypeArr = new Type<?>[paramTypeNames.length];
+            for (int i = 0, len = paramTypeArr.length; i < len; i++) {
+                paramTypeArr[i] = arguments != null ? arguments.get(i) : TypeFactory.getType(paramTypeNames[i]);
+            }
+            parameterTypes = List.of(paramTypeArr);
+        } else {
+            parameterTypes = EMPTY_TYPE_LIST;
         }
-
-        parameterTypes = List.of(paramTypeArr);
-        final ValueTypeResolver resolver = new ValueTypeResolver(typeClass, parameterTypes);
+        final ValueTypeResolver resolver = new ValueTypeResolver(typeClass, parameterTypes, arguments == null ? null : arguments.declarations());
 
         Field localJsonValueField = null;
         Method localJsonValueMethod = null;
@@ -192,6 +207,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         java.lang.reflect.Type localJsonValueMetadata = null;
 
         final Method[] methods = typeClass.getDeclaredMethods();
+        final Field[] fields = typeClass.getDeclaredFields();
 
         for (final Method m : methods) {
             // javac copies method annotations onto the synthetic bridge of an overriding member with a narrowed
@@ -236,7 +252,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
             }
         }
 
-        for (final Field field : typeClass.getDeclaredFields()) {
+        for (final Field field : fields) {
             boolean isValue = field.isAnnotationPresent(JsonXmlValue.class);
 
             try {
@@ -302,7 +318,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                 throw new IllegalArgumentException("The 'JsonCreator' method must be static: " + localJsonCreatorMethod);
             }
 
-            if (N.len(localJsonCreatorMethod.getParameterTypes()) != 1) {
+            if (localJsonCreatorMethod.getParameterCount() != 1) {
                 throw new IllegalArgumentException("The 'JsonCreator' method must take exactly one parameter compatible with the 'JsonValue' type "
                         + localJsonValueType.getName() + ": " + localJsonCreatorMethod);
             }
@@ -330,7 +346,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         Tuple4<Type<Object>, Function<String, T>, Function<T, Object>, Function<Object, T>> creatorAndValueExtractor = null;
 
         if (jsonValueType == null && !typeClass.isEnum()) {
-            creatorAndValueExtractor = getCreatorAndValueExtractor(typeClass, resolver);
+            creatorAndValueExtractor = getCreatorAndValueExtractor(typeClass, resolver, fields, methods);
         }
 
         valueType = creatorAndValueExtractor == null ? null : creatorAndValueExtractor._1;
@@ -340,8 +356,13 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
 
         // A wrapped map/bean is writable through the parser even though its handler does not implement
         // direct scalar serialization. Keep the wrapper on the value path instead of rejecting it as unknown.
-        final Type<?> wrappedType = jsonValueType != null ? jsonValueType : valueExtractor == null ? null : valueType;
+        wrappedType = jsonValueType != null ? jsonValueType : valueExtractor == null ? null : valueType;
+        // A broad accessor (e.g. Object) can point back to the wrapper at runtime even when its declared
+        // return type passed validation. Primitive values, boxed primitives and strings are always leaves.
+        trackReferences = wrappedType != null && !wrappedType.isPrimitive() && !wrappedType.isPrimitiveWrapper()
+                && !String.class.equals(wrappedType.javaType());
         isSerializable = wrappedType != null && (wrappedType.isSerializable() || wrappedType.serializationType() != SerializationType.UNKNOWN);
+        valueUsesArguments = isSerializable && isGenericType && resolver.valueUsesArguments;
 
         isObjectType = jsonValueType == null && valueType == null && valueExtractor == null && !typeClass.isEnum();
     }
@@ -407,10 +428,13 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      *
      * <p>When an annotated or auto-detected creator/extractor pair is available, this representation is designed
      * to round-trip through {@link #valueOf(String)}. Generic object-mode values have no creator and therefore do
-     * not have that guarantee.</p>
+     * not have that guarantee. When reference tracking is active (for non-primitive, non-wrapper, non-{@code String}
+     * wrapped values), circular references and container nesting beyond 256 active containers are rejected with
+     * {@link com.landawn.abacus.exception.ParsingException}.</p>
      *
      * @param x the object to convert
      * @return the string representation, or {@code null} if {@code x} is {@code null}
+     * @throws com.landawn.abacus.exception.ParsingException if a tracked wrapper encounters a circular reference or container nesting exceeds 256 active containers
      * @throws RuntimeException if the annotated or auto-detected value accessor throws, propagated unwrapped
      * @see #valueOf(String)
      * @see #valueOf(Object)
@@ -422,23 +446,74 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
             return null; // NOSONAR
         }
 
-        if (jsonValueType != null) {
-            try {
-                if (jsonValueField != null) {
-                    return jsonValueType.stringOf(jsonValueField.get(x));
-                } else {
-                    return jsonValueType.stringOf(jsonValueMethod.invoke(x));
-                }
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
+        if (wrappedType != null) {
+            if (!trackReferences) {
+                return wrappedType.stringOf(unwrap(x));
             }
-        } else if (valueType != null && valueExtractor != null) {
-            return valueType.stringOf(valueExtractor.apply(x));
-        } else {
-            final Type<Object> realType = TypeFactory.getType(x.getClass());
 
-            return realType == this || (realType instanceof ObjectType<?> ot && ot.jsonValueType == null) ? x.toString() : realType.stringOf(x);
+            AbstractTupleType.enterMutableContainer(x, null);
+            try {
+                return wrappedType.stringOf(unwrap(x));
+            } finally {
+                AbstractTupleType.exitMutableContainer(x);
+            }
+        } else {
+            final Type<Object> realType = runtimeHandler(x);
+            return realType == null ? x.toString() : realType.stringOf(x);
+        }
+    }
+
+    String conversionText(final Object value) {
+        if (!TypeFactory.containsNamedValueHandler(wrappedType)) {
+            return N.stringOf(value);
+        }
+        // An erased wrapper can hold the payload or its encoded text. Read the accessor once
+        // and match its value against the target declaration before choosing the writer.
+        AbstractTupleType.enterMutableContainer(value, null);
+        try {
+            return Utils.conversionText(wrappedType, unwrap(typeClass.cast(value)));
+        } finally {
+            AbstractTupleType.exitMutableContainer(value);
+        }
+    }
+
+    private Type<Object> runtimeHandler(final T x) {
+        final Type<Object> realType = TypeFactory.getType(x.getClass());
+        return realType == this || realType instanceof ObjectType<?> ot && ot.jsonValueType == null ? null : realType;
+    }
+
+    @Override
+    void writeRawJson(final BufferedJsonWriter writer, final T x, final JsonSerConfig config) throws IOException {
+        if (isObjectType) {
+            final Type<Object> realType = runtimeHandler(x);
+            if (realType == null) {
+                writer.write(x.toString());
+            } else {
+                writeRawJsonValue(writer, realType, x, config);
+            }
+        } else if (!trackReferences) {
+            writer.write(stringOf(x));
+        } else if (!AbstractTupleType.enterMutableContainer(x, config)) {
+            writer.write(NULL_CHAR_ARRAY);
+        } else {
+            try {
+                writeRawJsonValue(writer, wrappedType, unwrap(x), config);
+            } finally {
+                AbstractTupleType.exitMutableContainer(x);
+            }
+        }
+    }
+
+    private Object unwrap(final T x) {
+        if (jsonValueType == null) {
+            return valueExtractor.apply(x);
+        }
+
+        try {
+            return jsonValueField == null ? jsonValueMethod.invoke(x) : jsonValueField.get(x);
+        } catch (final IllegalAccessException | InvocationTargetException e) {
+            // Preserve the accessor's own exception across all serialization and JDBC paths.
+            throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
 
@@ -465,25 +540,25 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
     @MayReturnNull
     @Override
     public T valueOf(final String str) throws UnsupportedOperationException, RuntimeException {
-        // throw new UnsupportedOperationException();
-
         if (str == null) {
             return null;
         }
 
         if (jsonValueType != null) {
             checkCreatorAvailable();
-
-            try {
-                return (T) jsonCreatorMethod.invoke(null, jsonValueType.valueOf(str));
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            return invokeCreator(jsonValueType.valueOf(str));
         } else if (creator != null) {
             return creator.apply(str);
         } else {
             return (T) str;
+        }
+    }
+
+    private T invokeCreator(final Object value) {
+        try {
+            return (T) jsonCreatorMethod.invoke(null, value);
+        } catch (final IllegalAccessException | InvocationTargetException e) {
+            throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
 
@@ -513,6 +588,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      * Retrieves a value of type T from the specified column in the ResultSet.
      * Annotated and auto-detected creators receive the value read through the wrapped value type's JDBC codec,
      * preserving binary data and timestamp precision. Object mode uses direct assignment or general conversion.
+     * The built-in JDBC handlers release an acquired locator or stream if the null check fails, the driver reports
+     * SQL NULL, or the creator throws or returns null. A successful creator takes ownership of its argument.
      *
      * @param rs the ResultSet containing the query results
      * @param columnIndex the index of the column to retrieve (1-based)
@@ -526,32 +603,25 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      */
     @Override
     public T get(final ResultSet rs, final int columnIndex) throws UnsupportedOperationException, NullPointerException, SQLException, RuntimeException {
-        if (jsonValueType != null) {
-            checkCreatorAvailable();
-
-            try {
-                final Object value = jsonValueType.get(rs, columnIndex);
-
-                return value == null || rs.wasNull() ? null : (T) jsonCreatorMethod.invoke(null, value);
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
-        } else if (creator != null) {
-            final Object value = valueType.get(rs, columnIndex);
-
-            return value == null || rs.wasNull() ? null : typedCreator.apply(value);
-        } else {
+        if (wrappedType == null) {
             final Object obj = rs.getObject(columnIndex);
 
             return obj == null || typeClass.isAssignableFrom(obj.getClass()) ? (T) obj : N.convert(obj, typeClass);
         }
+
+        if (jsonValueType != null) {
+            checkCreatorAvailable();
+        }
+
+        return wrapJdbcValue(rs, wrappedType.get(rs, columnIndex));
     }
 
     /**
      * Retrieves a value of type T from the specified column in the ResultSet.
      * Annotated and auto-detected creators receive the value read through the wrapped value type's JDBC codec,
      * preserving binary data and timestamp precision. Object mode uses direct assignment or general conversion.
+     * The built-in JDBC handlers release an acquired locator or stream if the null check fails, the driver reports
+     * SQL NULL, or the creator throws or returns null. A successful creator takes ownership of its argument.
      *
      * @param rs the ResultSet containing the query results
      * @param columnName the label of the column to retrieve
@@ -565,26 +635,38 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      */
     @Override
     public T get(final ResultSet rs, final String columnName) throws UnsupportedOperationException, NullPointerException, SQLException, RuntimeException {
-        if (jsonValueType != null) {
-            checkCreatorAvailable();
-
-            try {
-                final Object value = jsonValueType.get(rs, columnName);
-
-                return value == null || rs.wasNull() ? null : (T) jsonCreatorMethod.invoke(null, value);
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
-        } else if (creator != null) {
-            final Object value = valueType.get(rs, columnName);
-
-            return value == null || rs.wasNull() ? null : typedCreator.apply(value);
-        } else {
+        if (wrappedType == null) {
             final Object obj = rs.getObject(columnName);
 
             return obj == null || typeClass.isAssignableFrom(obj.getClass()) ? (T) obj : N.convert(obj, typeClass);
         }
+
+        if (jsonValueType != null) {
+            checkCreatorAvailable();
+        }
+
+        return wrapJdbcValue(rs, wrappedType.get(rs, columnName));
+    }
+
+    private T wrapJdbcValue(final ResultSet rs, final Object value) throws SQLException {
+        if (Utils.isJdbcNull(rs, wrappedType, value)) {
+            return null;
+        }
+
+        // Keep ownership until the creator accepts the value. Custom handlers can return
+        // shared objects and are deliberately excluded by the JDBC cleanup helpers.
+        final T result;
+        try {
+            result = jsonValueType == null ? typedCreator.apply(value) : invokeCreator(value);
+        } catch (final RuntimeException | Error failure) {
+            Utils.discardJdbcValueAfterFailure(wrappedType, value, failure);
+            throw failure;
+        }
+
+        if (result == null) {
+            Utils.discardJdbcValue(wrappedType, value);
+        }
+        return result;
     }
 
     /**
@@ -602,19 +684,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
     public void set(final PreparedStatement statement, final int columnIndex, final T x) throws NullPointerException, SQLException, RuntimeException {
         if (x == null) {
             statement.setObject(columnIndex, null);
-        } else if (jsonValueType != null) {
-            try {
-                if (jsonValueField != null) {
-                    jsonValueType.set(statement, columnIndex, jsonValueField.get(x));
-                } else {
-                    jsonValueType.set(statement, columnIndex, jsonValueMethod.invoke(x));
-                }
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
-        } else if (valueType != null && valueExtractor != null) {
-            valueType.set(statement, columnIndex, valueExtractor.apply(x));
+        } else if (wrappedType != null) {
+            wrappedType.set(statement, columnIndex, unwrap(x));
         } else {
             statement.setObject(columnIndex, x);
         }
@@ -635,19 +706,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
     public void set(final CallableStatement statement, final String parameterName, final T x) throws NullPointerException, SQLException, RuntimeException {
         if (x == null) {
             statement.setObject(parameterName, null);
-        } else if (jsonValueType != null) {
-            try {
-                if (jsonValueField != null) {
-                    jsonValueType.set(statement, parameterName, jsonValueField.get(x));
-                } else {
-                    jsonValueType.set(statement, parameterName, jsonValueMethod.invoke(x));
-                }
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
-        } else if (valueType != null && valueExtractor != null) {
-            valueType.set(statement, parameterName, valueExtractor.apply(x));
+        } else if (wrappedType != null) {
+            wrappedType.set(statement, parameterName, unwrap(x));
         } else {
             statement.setObject(parameterName, x);
         }
@@ -670,19 +730,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
             throws NullPointerException, SQLException, RuntimeException {
         if (x == null) {
             statement.setObject(columnIndex, null, sqlTypeOrLength);
-        } else if (jsonValueType != null) {
-            try {
-                if (jsonValueField != null) {
-                    jsonValueType.set(statement, columnIndex, jsonValueField.get(x), sqlTypeOrLength);
-                } else {
-                    jsonValueType.set(statement, columnIndex, jsonValueMethod.invoke(x), sqlTypeOrLength);
-                }
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
-        } else if (valueType != null && valueExtractor != null) {
-            valueType.set(statement, columnIndex, valueExtractor.apply(x), sqlTypeOrLength);
+        } else if (wrappedType != null) {
+            wrappedType.set(statement, columnIndex, unwrap(x), sqlTypeOrLength);
         } else {
             statement.setObject(columnIndex, x, sqlTypeOrLength);
         }
@@ -705,131 +754,73 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
             throws NullPointerException, SQLException, RuntimeException {
         if (x == null) {
             statement.setObject(parameterName, null, sqlTypeOrLength);
-        } else if (jsonValueType != null) {
-            try {
-                if (jsonValueField != null) {
-                    jsonValueType.set(statement, parameterName, jsonValueField.get(x), sqlTypeOrLength);
-                } else {
-                    jsonValueType.set(statement, parameterName, jsonValueMethod.invoke(x), sqlTypeOrLength);
-                }
-            } catch (IllegalAccessException | InvocationTargetException e) {
-                // Unwrap the reflective wrapper so the creator's/accessor's own exception (e.g. IAE) reaches the caller.
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
-        } else if (valueType != null && valueExtractor != null) {
-            valueType.set(statement, parameterName, valueExtractor.apply(x), sqlTypeOrLength);
+        } else if (wrappedType != null) {
+            wrappedType.set(statement, parameterName, unwrap(x), sqlTypeOrLength);
         } else {
             statement.setObject(parameterName, x, sqlTypeOrLength);
         }
     }
 
     /**
-     * Writes the character representation of a value to the given CharacterWriter for JSON/XML serialization.
-     * Extracts and writes the wrapped value if JSON annotations or value extractors are available. In generic
-     * object mode the value is dispatched on its runtime {@link Type}, exactly as {@link #stringOf(Object)} does:
-     * a serializable runtime type (numbers, booleans, dates, primitive arrays, ...) writes its own JSON/XML form
-     * honouring {@code config} (so {@code 5} is written as {@code 5}, not {@code "5"}); a structured runtime type
-     * (map, bean, collection, {@code Object[]}) is written as structural JSON when {@code config} is a
-     * {@link com.landawn.abacus.parser.JsonSerConfig} (as escaped character content when {@code writer} is not a JSON
-     * writer, e.g. an XML or CSV writer) and as escaped JSON text under an XML configuration, retaining XML's
-     * rejection of present-null {@code Nullable} values at any nested depth. Other configurations use escaped
-     * {@code stringOf} text; a value whose runtime type is an unannotated {@link ObjectType} (plain or auto-detected)
-     * is written as its quoted, escaped {@code toString()}, and a
-     * handler with no serialization category at all (the JDBC types Blob, Ref, RowId, SQLXML, SQL Array and Struct) writes through its
-     * own {@code serializeTo}.
-     * A {@code null} value writes the literal {@code null}.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
-     * <p>
-     * In object mode, a value whose runtime handler has no serializable form (a map, bean or collection) is written
-     * as embedded JSON. That embedded write is always compact: {@code prettyFormat} is deliberately not propagated
-     * to it, because this handler is not told the caller's current indentation and a pretty embedded structure
-     * would restart at the left margin.
+     * Extracts and writes the wrapped value using its handler. A null reference writes
+     * the literal {@code null}. In generic object mode the runtime handler determines
+     * the representation.
+     *
+     * <ul>
+     *   <li>Direct handlers apply their configured formats. For example, the integer
+     *       {@code 5} normally writes as a JSON number.</li>
+     *   <li>Structured values such as maps and beans use compact embedded JSON with a
+     *       {@link com.landawn.abacus.parser.JsonSerConfig}. An XML configuration writes
+     *       escaped JSON text and rejects a present-null {@code Nullable} at any depth.
+     *       See the {@link Type#serializeTo(CharacterWriter, Object, JsonXmlSerConfig) embedded JSON rules}.</li>
+     *   <li>Other configurations use escaped {@code stringOf} text for structured values.
+     *       An unannotated {@link ObjectType} uses its escaped {@code toString()} text.</li>
+     *   <li>JDBC handlers without a serialization category, including Blob, Ref, RowId,
+     *       SQLXML, SQL Array and Struct, use their own {@code serializeTo} methods.</li>
+     * </ul>
+     *
+     * <p>For a tracked wrapper (whose wrapped type is not a primitive, primitive wrapper or {@code String}),
+     * a reference back to an active wrapper writes unquoted {@code null} when
+     * {@link JsonXmlSerConfig#isCircularReferenceSupported()} is enabled and throws
+     * {@link com.landawn.abacus.exception.ParsingException} otherwise or when container nesting exceeds
+     * 256 active containers.</p>
      *
      * @param writer the CharacterWriter to write to
      * @param x the value to write, may be null
      * @param config the serialization configuration for formatting options
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the null literal or the selected wrapped/runtime value representation to {@code writer} fails
+     * @throws com.landawn.abacus.exception.ParsingException if a tracked wrapper encounters a circular reference while
+     *         circular-reference support is disabled, or if container nesting exceeds 256 active containers
      * @throws RuntimeException if the annotated or auto-detected value accessor throws, propagated unwrapped,
      *         or the selected runtime serializer rejects a value (including a present-null Nullable under XML)
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
+        Objects.requireNonNull(writer);
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else {
-            if (jsonValueType != null) {
-                try {
-                    if (jsonValueField != null) {
-                        AbstractTupleType.serializeSlot(writer, jsonValueType, jsonValueField.get(x), config);
-                    } else {
-                        AbstractTupleType.serializeSlot(writer, jsonValueType, jsonValueMethod.invoke(x), config);
-                    }
-                } catch (IllegalAccessException | InvocationTargetException e) {
-                    // Unwrap the reflective wrapper so the accessor's own exception reaches the caller.
-                    throw ExceptionUtil.toRuntimeException(e, true);
-                }
-            } else if (valueType != null && valueExtractor != null) {
-                // Structured wrapped values need the same JSON/XML dispatch as tuple and optional slots;
-                // their default Type.serializeTo would otherwise quote an entire map or bean as one string.
-                AbstractTupleType.serializeSlot(writer, valueType, valueExtractor.apply(x), config);
+        } else if (wrappedType != null) {
+            if (!trackReferences) {
+                AbstractTupleType.serializeSlot(writer, wrappedType, unwrap(x), config);
+            } else if (!AbstractTupleType.enterMutableContainer(x, config)) {
+                writer.write(NULL_CHAR_ARRAY);
             } else {
-                // Object mode: dispatch on the runtime type like stringOf() does, so an Integer/Date/int[] or
-                // explicitly @JsonXmlValue/@JsonValue-annotated ObjectType held in an Object slot keeps its JSON
-                // shape and config, while plain and auto-detected ObjectTypes stay on the quoted toString() path.
-                final Type<Object> realType = TypeFactory.getType(x.getClass());
-
-                if (realType == this || (realType instanceof ObjectType<?> ot && ot.jsonValueType == null)) {
-                    final String str = x.toString();
-
-                    if (str == null) {
-                        writer.write(NULL_CHAR_ARRAY);
-                        return;
-                    }
-
-                    final char ch = config == null ? 0 : config.getStringQuotation();
-
-                    if (ch == 0) {
-                        Utils.writeStringContent(writer, str, ch);
-                    } else {
-                        writer.write(ch);
-                        Utils.writeStringContent(writer, str, ch);
-                        writer.write(ch);
-                    }
-                } else if (realType.isSerializable() || realType.serializationType() == SerializationType.UNKNOWN) {
-                    // Same rule as AbstractTupleType.serializeSlot: a handler with no serialization category (the
-                    // JDBC types - Blob/Ref/RowId/SQLXML/SQL Array/Struct) has no JSON shape either, so it keeps its own
-                    // form (its stringOf text, or Blob's own descriptive exception) instead of the parser's "Unsupported class".
-                    realType.serializeTo(writer, x, config);
-                } else if (config instanceof JsonSerConfig jsc) {
-                    // Map/bean/collection: only the JSON parser can write the structural form. Pretty format is
-                    // deliberately not propagated to that embedded write: this handler is not told the caller's
-                    // current indentation, so a pretty embedded structure would restart at the left margin and
-                    // mis-align every one of its lines. Same rule as AbstractTupleType.serializeSlot,
-                    // CollectionType.serializeTo and ObjectArrayType.serializeTo.
-                    final JsonSerConfig embeddedConfig = jsc.isPrettyFormat() ? jsc.copy().setPrettyFormat(false) : jsc;
-
-                    if (writer instanceof BufferedJsonWriter) {
-                        Utils.jsonParser.serialize(x, embeddedConfig, writer);
-                    } else {
-                        // A JSON config can still arrive on an XML or CSV writer (Type.serializeTo is public API): the
-                        // parser would write raw JSON - unescaped ", < and & - into that format. Emit the text through
-                        // writeCharacter so it is escaped for the target format, as the three handlers named above do.
-                        writer.writeCharacter(Utils.jsonParser.serialize(x, embeddedConfig));
-                    }
-                } else {
-                    // Preserve the XML presence policy while the runtime structure is traversed as embedded JSON.
-                    writer.writeCharacter(config instanceof XmlSerConfig ? Utils.jsonParser.serialize(x, XML_JSON_CONFIG) : realType.stringOf(x));
+                try {
+                    AbstractTupleType.serializeSlot(writer, wrappedType, unwrap(x), config);
+                } finally {
+                    AbstractTupleType.exitMutableContainer(x);
                 }
+            }
+        } else {
+            final Type<Object> realType = runtimeHandler(x);
+
+            if (realType == null) {
+                // A plain ObjectType would dispatch back here. Keep the historical toString form.
+                writeText(writer, x.toString(), config);
+            } else {
+                AbstractTupleType.serializeSlot(writer, realType, x, config);
             }
         }
     }
@@ -844,10 +835,6 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
             throw new UnsupportedOperationException(
                     "No 'JsonCreator' method is declared in class " + typeClass.getName() + "; values can be written but not read back");
         }
-    }
-
-    private static Class<?> wrapPrimitive(final Class<?> cls) {
-        return cls.isPrimitive() ? ClassUtil.wrap(cls) : cls;
     }
 
     /**
@@ -928,7 +915,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
     static <T> Tuple3<Type<Object>, Function<String, T>, Function<T, Object>> getCreatorAndValueExtractor(final Class<T> typeClass)
             throws IllegalArgumentException {
         final Tuple4<Type<Object>, Function<String, T>, Function<T, Object>, Function<Object, T>> detected = getCreatorAndValueExtractor(typeClass,
-                new ValueTypeResolver(typeClass, List.of()));
+                new ValueTypeResolver(typeClass, List.of()), typeClass.getDeclaredFields(), typeClass.getDeclaredMethods());
         return Tuple.of(detected._1, detected._2, detected._3);
     }
 
@@ -938,15 +925,15 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      * @param <T> the wrapper type
      * @param typeClass the class to inspect
      * @param resolver the declared generic context and creator compatibility checker
+     * @param fields declared fields of the wrapper
+     * @param methods declared methods of the wrapper
      * @return the four detected components, or four nulls if no complete single-value pattern exists
      * @throws IllegalArgumentException if the creator's declared types are incompatible with the wrapped value
      */
     @SuppressFBWarnings("REC_CATCH_EXCEPTION")
     private static <T> Tuple4<Type<Object>, Function<String, T>, Function<T, Object>, Function<Object, T>> getCreatorAndValueExtractor(final Class<T> typeClass,
-            final ValueTypeResolver resolver) {
-        final Field[] fields = typeClass.getDeclaredFields();
+            final ValueTypeResolver resolver, final Field[] fields, final Method[] methods) {
         final Constructor<?>[] constructors = typeClass.getDeclaredConstructors();
-        final Method[] methods = typeClass.getDeclaredMethods();
         final boolean isAbstractClass = Modifier.isAbstract(typeClass.getModifiers());
         // Non-static member inner classes compile a 0-arg constructor with an implicit synthetic enclosing-instance parameter;
         // local and anonymous classes may also take captured variables (review 2026-11-26).
@@ -961,11 +948,11 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                     && !Modifier.isTransient(f.getModifiers()) && !f.isSynthetic() && f.getType() != typeClass //
                     && ((canUseConstructor && N.anyMatch(constructors, c -> Modifier.isPublic(c.getModifiers()) //
                             && c.getParameterCount() == 1 && c.getParameterTypes()[0] != typeClass //
-                            && wrapPrimitive(c.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(f.getType()))))
+                            && ClassUtil.wrapPrimitive(c.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrapPrimitive(f.getType()))))
                             || N.anyMatch(methods, m -> Modifier.isPublic(m.getModifiers()) && Modifier.isStatic(m.getModifiers())//
                                     && typeClass.isAssignableFrom(m.getReturnType()) //
                                     && m.getParameterCount() == 1 && m.getParameterTypes()[0] != typeClass //
-                                    && wrapPrimitive(m.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(f.getType())))));
+                                    && ClassUtil.wrapPrimitive(m.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrapPrimitive(f.getType())))));
         } catch (final Exception e) {
             // ignore
         }
@@ -1001,7 +988,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                         && Modifier.isStatic(it.getModifiers()) //
                         && typeClass.isAssignableFrom(it.getReturnType()) //
                         && it.getParameterCount() == 1 && it.getParameterTypes()[0] != typeClass //
-                        && wrapPrimitive(it.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(valueType))).orElseNull();
+                        && ClassUtil.wrapPrimitive(it.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrapPrimitive(valueType))).orElseNull();
             } catch (final Exception e) {
                 // ignore
             }
@@ -1026,7 +1013,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                             && it.getParameterTypes()[0].isAssignableFrom(valueType))
                             .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
                                     && it.getParameterCount() == 1 && it.getParameterTypes()[0] != typeClass //
-                                    && wrapPrimitive(it.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(valueType))))
+                                    && ClassUtil.wrapPrimitive(it.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrapPrimitive(valueType))))
                             .orElseNull();
                 } catch (final Exception e) {
                     // ignore

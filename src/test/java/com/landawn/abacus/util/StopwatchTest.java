@@ -142,6 +142,76 @@ public class StopwatchTest extends TestBase {
         assertEquals(0, overflow.elapsed(TimeUnit.NANOSECONDS));
     }
 
+    private static final class CallbackTicker extends MockTicker {
+        Runnable callback;
+
+        @Override
+        public long read() {
+            if (callback != null) {
+                final Runnable action = callback;
+                callback = null;
+                action.run();
+            }
+            return super.read();
+        }
+    }
+
+    @Test
+    void tickerCannotStartOrStopTheSameIntervalTwice() {
+        final CallbackTicker ticker = new CallbackTicker();
+        final Stopwatch watch = Stopwatch.createUnstarted(ticker);
+        ticker.callback = watch::start;
+        assertThrows(IllegalStateException.class, watch::start);
+        assertFalse(watch.isRunning());
+
+        watch.start();
+        ticker.advance(11);
+        ticker.callback = watch::stop;
+        assertThrows(IllegalStateException.class, watch::stop);
+        assertTrue(watch.isRunning());
+        ticker.advance(5);
+        assertEquals(Duration.ofNanos(16), watch.stop().elapsed());
+    }
+
+    @Test
+    void tickerCannotResetTheTotalOrRecursivelyReadTime() {
+        final CallbackTicker ticker = new CallbackTicker();
+        final Stopwatch watch = Stopwatch.createStarted(ticker);
+        ticker.advance(20);
+        watch.stop().start();
+        ticker.advance(3);
+        ticker.callback = watch::reset;
+        assertThrows(IllegalStateException.class, watch::elapsed);
+        assertTrue(watch.isRunning());
+        ticker.callback = watch::toString;
+        assertThrows(IllegalStateException.class, () -> watch.elapsed(TimeUnit.NANOSECONDS));
+        assertEquals(Duration.ofNanos(23), watch.elapsed());
+        assertEquals(Duration.ZERO, watch.reset().elapsed());
+    }
+
+    @Test
+    void tickerMayReadCommittedStateAndUseAnIndependentWatch() {
+        final CallbackTicker ticker = new CallbackTicker();
+        final Stopwatch watch = Stopwatch.createStarted(ticker);
+        final Stopwatch other = Stopwatch.createUnstarted(ticker);
+        ticker.advance(9);
+        watch.stop();
+        ticker.callback = () -> {
+            assertFalse(watch.isRunning());
+            assertEquals(Duration.ofNanos(9), watch.elapsed());
+            other.start();
+        };
+        watch.start();
+        ticker.advance(5);
+        ticker.callback = () -> {
+            assertTrue(watch.isRunning());
+            assertThrows(IllegalStateException.class, watch::reset);
+            other.stop();
+        };
+        assertEquals(Duration.ofNanos(14), watch.stop().elapsed());
+        assertEquals(Duration.ofNanos(5), other.elapsed());
+    }
+
     @Test
     public void testElapsed() {
         MockTicker ticker = new MockTicker();

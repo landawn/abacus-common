@@ -20,6 +20,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -50,7 +51,7 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  * <ul>
  *   <li>{@link #empty()} - returns an empty list</li>
  *   <li>{@link #of(Object)} (and arity-overloads up to ten elements) - creates lists with specific elements</li>
- *   <li>{@link #copyOf(Collection)} - creates a defensive copy from another collection</li>
+ *   <li>{@link #copyOf(Collection)} - creates an independent value from another collection</li>
  *   <li>{@link #wrap(List)} - wraps an existing list (changes to the underlying list will be reflected)</li>
  *   <li>{@link #builder()} - provides a builder for constructing lists incrementally</li>
  * </ul>
@@ -138,7 +139,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      *
      * @param list the list of elements to be included in this ImmutableList.
      * @param isUnmodifiable {@code true} if the provided list is already unmodifiable and does not need wrapping.
-     * @throws NullPointerException if {@code list} is {@code null} and {@code isUnmodifiable} is false
+     * @throws NullPointerException if {@code list} is {@code null}
      */
     ImmutableList(final List<? extends E> list, final boolean isUnmodifiable) throws NullPointerException {
         this(list, isUnmodifiable, false);
@@ -152,7 +153,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      * @param isUnmodifiable {@code true} if the provided list is already unmodifiable and does not need wrapping.
      * @param ownsBacking {@code true} only if no other modifiable reference to {@code list} survives this call;
      *        see {@link ImmutableCollection#ownsBacking}.
-     * @throws NullPointerException if {@code list} is {@code null} and {@code isUnmodifiable} is false
+     * @throws NullPointerException if {@code list} is {@code null}
      */
     @SuppressFBWarnings("BC_BAD_CAST_TO_ABSTRACT_COLLECTION")
     ImmutableList(final List<? extends E> list, final boolean isUnmodifiable, final boolean ownsBacking) throws NullPointerException {
@@ -175,7 +176,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      * @param isUnmodifiable {@code true} if {@code list} is already unmodifiable
      * @param ownsBacking see {@link ImmutableCollection#ownsBacking}
      * @return a new {@code ImmutableList} over {@code list}
-     * @throws NullPointerException if {@code list} is {@code null} and {@code isUnmodifiable} is false
+     * @throws NullPointerException if {@code list} is {@code null}
      */
     static <E> ImmutableList<E> create(final List<? extends E> list, final boolean isUnmodifiable, final boolean ownsBacking) throws NullPointerException {
         return list instanceof RandomAccess ? new RandomAccessImmutableList<>(list, isUnmodifiable, ownsBacking)
@@ -457,11 +458,14 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
     /**
      * Returns an ImmutableList containing all elements from the provided collection.
      * If the collection is {@code null} or empty, an empty ImmutableList is returned.
-     * Otherwise, a new ImmutableList is created with a defensive copy of the collection's elements.
-     * The order of elements is preserved as provided by the collection's iterator.
+     * The returned list preserves the collection's iteration order. It copies the element
+     * references from mutable sources. A list returned by {@link Collections#nCopies(int, Object)}
+     * is already immutable and can be retained without allocating one slot per occurrence.
+     * This also applies to {@link ImmutableCollection#wrap(Collection)} and to wrapped or
+     * reversed {@code ImmutableList} views over those copies.
      *
-     * <p>The copy is skipped only when {@code c} is an {@code ImmutableList} that already owns its
-     * backing storage - that is, one produced by {@code of(...)}, {@code copyOf(...)}, {@link #empty()},
+     * <p>An {@code ImmutableList} is returned unchanged when it owns its backing storage.
+     * This includes a list produced by {@code of(...)}, {@code copyOf(...)}, {@link #empty()},
      * by a consumed no-argument {@link #builder()}, by {@link ImmutableArray#asList()} on an owning
      * {@code ImmutableArray}, by {@code toImmutableList()} on an {@link ObjIterator}
      * (or on any other iterator type in this package), or by {@link #subList(int, int)} or
@@ -470,11 +474,9 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      * storage its creator may still modify, so it is copied like any other collection. The returned list
      * is therefore always an independent, stable value.</p>
      *
-     * <p><b>Note:</b> "independent" means independent of further <i>modification</i>, not of the source's
-     * <i>memory</i>. A sub-range of an owning list ({@link #subList(int, int)}) owns its backing storage too,
-     * so it is returned unchanged - and, like every {@code List} sub-view, it keeps the whole parent list
-     * reachable. Wrap the range in a fresh collection ({@code ImmutableList.copyOf(new ArrayList<>(sub))})
-     * when a small range of a large list must stop retaining it.</p>
+     * <p>A sublist of an owning list also owns its storage, so this method returns it unchanged.
+     * A small range may keep a large backing array reachable. To release that storage, first copy
+     * the range into a fresh collection ({@code ImmutableList.copyOf(new ArrayList<>(sub))}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -492,7 +494,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      *        may be {@code null} or empty.
      * @return the same instance if {@code c} is already an {@code ImmutableList} that owns its backing storage;
      *         an empty {@code ImmutableList} if {@code c} is {@code null} or empty;
-     *         otherwise a new {@code ImmutableList} containing a defensive copy of the collection's elements.
+     *         otherwise a new {@code ImmutableList} containing the collection's elements in order.
      * @see #copyOf(Object[])
      * @see #wrap(List)
      */
@@ -501,6 +503,14 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
             return (ImmutableList<E>) c;
         } else if (N.isEmpty(c)) {
             return empty();
+        } else if (N.occurrenceSource(c) instanceof List<? extends E> list && N.isCopiesList(list)) {
+            // All positions contain the same reference, even in a reversed view.
+            return create(list instanceof ImmutableList<? extends E> view ? view.list : list, true, true);
+        } else if (c.getClass() != ArrayList.class
+                && (InternalUtil.isIndexReadable(c) || c.getClass() == LinkedList.class || N.isStandardHashSet(c) || c instanceof Multiset<?>)) {
+            // These implementations return a fresh array. ArrayList(Collection) would copy
+            // it again for every source except an exact ArrayList. Keep isolating custom sources.
+            return create(Arrays.asList((E[]) c.toArray()), false, true);
         } else {
             return create(new ArrayList<>(c), false, true);
         }
@@ -540,7 +550,9 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
         } else if (list == null) {
             return empty();
         } else {
-            return create(list, false, false);
+            // nCopies is already immutable. Its concrete type lets rank and set operations
+            // use a single element even when the list is larger than a Java array.
+            return create(list, list.getClass() == InternalUtil.COPIES_LIST, false);
         }
     }
 
@@ -634,6 +646,8 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      * Returns an immutable list iterator over the elements in this list in proper sequence.
      * The returned iterator does not support {@code remove()}, {@code set()}, or {@code add()}
      * and will throw {@link UnsupportedOperationException} if any of those operations are called.
+     * For a {@link Collections#nCopies(int, Object)} list, skipping and counting use the cursor
+     * position directly, including in a reversed view.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -649,7 +663,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      */
     @Override
     public ImmutableListIterator<E> listIterator() {
-        return ImmutableListIterator.of(list.listIterator());
+        return listIterator(0);
     }
 
     /**
@@ -675,6 +689,18 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      */
     @Override
     public ImmutableListIterator<E> listIterator(final int index) throws IndexOutOfBoundsException {
+        if (N.isCopiesList(list)) {
+            if (index < 0 || index > list.size()) {
+                throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + list.size());
+            }
+
+            // The JDK list iterator loses the repetition metadata. Use the same compact cursor
+            // as ObjListIterator.of(list) so even a copy of the remaining elements stays compact.
+            final ObjListIterator<E> copies = ObjListIterator.of(list);
+            copies.advanceBatch(index);
+            return ImmutableListIterator.of(copies);
+        }
+
         return ImmutableListIterator.of(list.listIterator(index));
     }
 
@@ -749,6 +775,38 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
         if (fromIndex > toIndex) {
             throw new IllegalArgumentException("fromIndex(" + fromIndex + ") > toIndex(" + toIndex + ")");
         }
+    }
+
+    /**
+     * Returns the cursor a builder should ask for runs of identical references while it drains
+     * {@code cursor}: {@code null} if no run can occur, the leaf below a chain of skip, limit and
+     * read-only views when a run of the chain needs a run of that leaf, or {@code cursor} itself.
+     */
+    static ImmutableIterator<?> runSource(final ImmutableIterator<?> cursor) {
+        // These views rebind only to a node of their own chain, or to null once exhausted, and report
+        // a run only when their leaf does. Any other view (e.g. a deferred one) can open a new source.
+        Iterator<?> node = cursor;
+        Iterator<?> checkpoint = cursor;
+        int steps = 0;
+
+        while (node instanceof ImmutableIterator.Skip || node instanceof ImmutableIterator.ReadOnlyView) {
+            node = ((ImmutableIterator.Forwarding) node).input();
+
+            if (node == checkpoint) {
+                return cursor;
+            }
+
+            steps++;
+            if ((steps & (steps - 1)) == 0) {
+                checkpoint = node;
+            }
+        }
+
+        if (node == null || node instanceof ImmutableIterator.Forwarding) {
+            return cursor;
+        }
+
+        return node instanceof ImmutableIterator<?> leaf ? leaf : null;
     }
 
     /**
@@ -1140,6 +1198,11 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          */
         @Override
         public ImmutableListIterator<E> listIterator(final int index) throws IndexOutOfBoundsException {
+            if (N.isCopiesList(list)) {
+                // Reversing a run of the same reference changes neither its values nor its positions.
+                return forwardList.listIterator(index);
+            }
+
             final int size = size();
 
             // Reported the way the forward list reports it (AbstractList.rangeCheckForAdd): a zero-length
@@ -1334,6 +1397,10 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
                 return false;
             }
 
+            if (N.isCopiesList(list) && N.isCopiesList(other)) {
+                return forwardList.equals(other);
+            }
+
             final int size = size();
 
             if (other.size() != size) {
@@ -1372,6 +1439,10 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          */
         @Override
         public int hashCode() {
+            if (N.isCopiesList(list)) {
+                return list.hashCode();
+            }
+
             int hashCode = 1;
 
             if (ownsBacking && forwardList instanceof RandomAccess) {
@@ -1393,21 +1464,11 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          * Marks this list as a reordered view so {@link ImmutableCollection#equals(Object)} does not
          * compare it via the (forward-ordered) backing collection.
          *
-         * @return {@code true} always
+         * @return {@code false} for a run of the same reference, otherwise {@code true}
          */
         @Override
         boolean isReorderedView() {
-            return true;
-        }
-
-        /**
-         * Returns a string representation of this reversed list in iteration (reversed) order.
-         *
-         * @return a string representation of this list
-         */
-        @Override
-        public String toString() {
-            return super.toString();
+            return !N.isCopiesList(list);
         }
 
         private static int reverseIndex(final int index, final int size) {
@@ -1435,7 +1496,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          * @param list the backing list, which must itself be {@link RandomAccess}
          * @param isUnmodifiable {@code true} if {@code list} is already unmodifiable
          * @param ownsBacking see {@link ImmutableCollection#ownsBacking}
-         * @throws NullPointerException if {@code list} is {@code null} and {@code isUnmodifiable} is false
+         * @throws NullPointerException if {@code list} is {@code null}
          */
         RandomAccessImmutableList(final List<? extends E> list, final boolean isUnmodifiable, final boolean ownsBacking) throws NullPointerException {
             super(list, isUnmodifiable, ownsBacking);
@@ -1514,14 +1575,11 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      *
      * @param <E> the type of elements in the list being built.
      */
-    public static final class Builder<E> {
+    public static final class Builder<E> extends ImmutableCollection.BuilderSupport {
         private final List<E> list;
 
         /** Whether {@link #list} is the builder's own storage, unreachable to any caller. */
         private final boolean ownsStorage;
-
-        /** Set by {@link #build()}; further element additions are rejected from then on. */
-        private boolean built;
 
         /**
          * Constructs a {@code Builder} that uses the given list as its backing storage.
@@ -1535,15 +1593,6 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
         }
 
         /**
-         * @throws IllegalStateException if this builder has already been consumed by {@code build()}
-         */
-        private void assertNotBuilt() throws IllegalStateException {
-            if (built) {
-                throw new IllegalStateException("This builder has already been consumed by build() and cannot be modified");
-            }
-        }
-
-        /**
          * Adds a single element to the list being built.
          * The element is added to the end of the list.
          *
@@ -1554,12 +1603,16 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          *
          * @param element the element to add, may be {@code null}.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<E> add(final E element) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            list.add(element);
+            try {
+                list.add(element);
+            } finally {
+                endMutation();
+            }
 
             return this;
         }
@@ -1576,14 +1629,22 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          *
          * @param elements the elements to add, may be {@code null} or empty.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         @SafeVarargs
         public final Builder<E> add(final E... elements) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (N.notEmpty(elements)) {
-                list.addAll(Arrays.asList(elements));
+            try {
+                if (N.notEmpty(elements)) {
+                    if (ownsStorage) {
+                        N.copyArrayElements(elements, 0, elements.length, list);
+                    } else {
+                        list.addAll(Arrays.asList(elements));
+                    }
+                }
+            } finally {
+                endMutation();
             }
 
             return this;
@@ -1602,13 +1663,21 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          *
          * @param c the collection containing elements to add, may be {@code null} or empty.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<E> addAll(final Collection<? extends E> c) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (N.notEmpty(c)) {
-                list.addAll(c);
+            try {
+                if (N.notEmpty(c)) {
+                    if (ownsStorage) {
+                        N.appendToArrayList((ArrayList<E>) list, c);
+                    } else {
+                        list.addAll(c);
+                    }
+                }
+            } finally {
+                endMutation();
             }
 
             return this;
@@ -1629,18 +1698,61 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          *
          * @param iterator the iterator over elements to add, may be {@code null}.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<E> addAll(final Iterator<? extends E> iterator) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (iterator != null) {
-                while (iterator.hasNext()) {
-                    list.add(iterator.next());
+            try {
+                // N.appendRemaining asks the cursor for a run before every element, which walks a whole view
+                // chain. Ask the leaf below such a chain instead, and keep the plain loop over a plain source,
+                // where no run or known size can occur.
+                final ImmutableIterator<?> probe = ownsStorage && iterator instanceof ImmutableIterator<?> cursor ? runSource(cursor) : null;
+
+                if (probe == null) {
+                    if (iterator != null) {
+                        while (iterator.hasNext()) {
+                            list.add(iterator.next());
+                        }
+                    }
+                } else if (probe == iterator) {
+                    N.appendRemaining(iterator, (ArrayList<E>) list);
+                } else {
+                    appendRemaining(iterator, probe, (ArrayList<E>) list);
                 }
+            } finally {
+                endMutation();
             }
 
             return this;
+        }
+
+        // The same steps as N.appendRemaining, except that the view is asked for a run only when its
+        // leaf has one: a view can have a run only over a leaf run, and asking it walks its whole chain.
+        private static <E> void appendRemaining(final Iterator<? extends E> source, final ImmutableIterator<?> leaf, final ArrayList<E> result) {
+            if (!source.hasNext()) {
+                return;
+            }
+
+            final long remaining = ((ImmutableIterator<?>) source).remainingForCopy();
+            if (remaining > 0) {
+                N.checkedResultSize(remaining);
+                final int capacity = N.checkedResultSize(result.size() + remaining);
+                final E first = source.next();
+                result.ensureCapacity(capacity);
+                result.add(first);
+                if (!source.hasNext()) {
+                    return;
+                }
+            }
+
+            do {
+                if (leaf.repeatedPrefixSize() > 1) {
+                    N.appendNextRun(source, result);
+                } else {
+                    result.add(source.next());
+                }
+            } while (source.hasNext());
         }
 
         /**
@@ -1664,9 +1776,10 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          * }</pre>
          *
          * @return a new ImmutableList containing all added elements in the order they were added.
+         * @throws IllegalStateException if called while this builder is being modified.
          */
         public ImmutableList<E> build() {
-            built = true;
+            markBuilt();
 
             return create(list, false, ownsStorage);
         }

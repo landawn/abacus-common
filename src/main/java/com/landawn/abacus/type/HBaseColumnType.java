@@ -17,10 +17,8 @@ package com.landawn.abacus.type;
 import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
-import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.cs;
 
@@ -28,6 +26,10 @@ import com.landawn.abacus.util.cs;
  * Type handler for {@link HBaseColumn} objects.
  * An {@code HBaseColumn} represents a value with an associated version/timestamp, commonly used in HBase data modeling.
  * This class provides serialization and deserialization for {@code HBaseColumn} instances.
+ *
+ * <p>Rendering a nested value shares the 256-level limit of the other wrapper handlers.
+ * Appending and serialization both use {@link #stringOf(HBaseColumn)} and can therefore throw
+ * {@link com.landawn.abacus.exception.ParsingException} if the limit is exceeded.</p>
  *
  * @param <T> the type of value stored in the {@code HBaseColumn}
  * @see HBaseColumn
@@ -72,12 +74,15 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
      * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
     HBaseColumnType(final Class<HBaseColumn<T>> typeClass, final String parameterTypeName) throws IllegalArgumentException {
-        super(getTypeName(typeClass, parameterTypeName, false));
+        this(N.checkArgNotNull(typeClass, cs.typeClass), TypeFactory.getType(parameterTypeName));
+    }
 
-        declaringName = getTypeName(typeClass, parameterTypeName, true);
+    HBaseColumnType(final Class<HBaseColumn<T>> typeClass, final Type<T> element) {
+        super(CollectionType.resolvedName(HBaseColumn.class, element, false));
 
+        declaringName = CollectionType.resolvedName(HBaseColumn.class, element, true);
         this.typeClass = typeClass;
-        elementType = TypeFactory.getType(parameterTypeName);
+        elementType = element;
         parameterTypes = List.of(elementType);
     }
 
@@ -150,14 +155,9 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
      * {@code \~abacus-hbase-column:v1~V}; those forms collide with the reserved extension.
      * Newly emitted values beginning with the reserved prefix are escaped automatically.</p>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the HBaseColumn to serialize; may be {@code null}
      * @return the serialized string, or {@code null} if {@code x} is {@code null}
+     * @throws com.landawn.abacus.exception.ParsingException if nesting exceeds the shared wrapper limit
      * @throws RuntimeException if the stored value is incompatible with the declared value type or its type handler fails to produce a string.
      * @see #valueOf(String)
      * @see #valueOf(Object)
@@ -169,17 +169,23 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
             return null;
         }
 
-        if (x.value() == null) {
+        final T content = x.value();
+        if (content == null) {
             return x.version() + SEPARATOR + NULL_VALUE;
         }
 
-        final String value = elementType.stringOf(x.value());
+        // Dispatch nested raw columns directly to their runtime handler. Re-entering ObjectType
+        // for every link can use up a small stack before the shared nesting check runs.
+        final Type<T> type = content instanceof HBaseColumn<?> && elementType instanceof ObjectType<?> && elementType.javaType() == Object.class
+                ? TypeFactory.getType(HBaseColumn.class)
+                : elementType;
+        final String value = AbstractTupleType.stringOfWrapped(type, content);
 
         if (value == null) {
             return x.version() + SEPARATOR + NULL_REPRESENTATION;
         }
 
-        return x.version() + SEPARATOR + (value.startsWith(ENCODING_PREFIX) ? ESCAPED_VALUE_PREFIX + value : value);
+        return x.version() + SEPARATOR + (value.startsWith(ENCODING_PREFIX) ? ESCAPED_VALUE_PREFIX : "") + value;
     }
 
     /**
@@ -191,10 +197,6 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
      * extension emitted by {@link #stringOf(HBaseColumn)} is interpreted by this class.
      * Pre-existing payloads matching one of the reserved extension forms documented on
      * {@code stringOf} are the sole compatibility exception.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse in {@code "version:value"} format; may be {@code null} or empty
      * @return the deserialized column, or {@code null} if {@code str} is {@code null} or empty
@@ -214,31 +216,51 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
         final int index = str.indexOf(_SEPARATOR);
 
         if (index < 0) {
-            throw new IllegalArgumentException("Invalid HBaseColumn format. Expected 'version:value' but got: " + str);
+            throw new IllegalArgumentException("Invalid HBaseColumn format. Expected 'version:value' but got: " + describeForMessage(str));
         }
 
-        final long version = Long.parseLong(str.substring(0, index));
-        final String valueText = str.substring(index + 1);
+        final long version = parseVersion(str, index);
+        final int start = index + 1;
+        final int length = str.length() - start;
         final T value;
 
-        if (NULL_VALUE.equals(valueText)) {
+        // Inspect the original text so an escaped payload only needs one substring.
+        if (length == NULL_VALUE.length() && str.startsWith(NULL_VALUE, start)) {
             value = null;
-        } else if (NULL_REPRESENTATION.equals(valueText)) {
+        } else if (length == NULL_REPRESENTATION.length() && str.startsWith(NULL_REPRESENTATION, start)) {
             value = elementType.valueOf((String) null);
-        } else if (valueText.startsWith(ESCAPED_VALUE_PREFIX)) {
-            value = elementType.valueOf(valueText.substring(ESCAPED_VALUE_PREFIX.length()));
         } else {
-            value = elementType.valueOf(valueText);
+            final int offset = str.startsWith(ESCAPED_VALUE_PREFIX, start) ? start + ESCAPED_VALUE_PREFIX.length() : start;
+            value = elementType.valueOf(str.substring(offset));
         }
 
         return new HBaseColumn<>(value, version);
     }
 
+    private static long parseVersion(final String text, final int end) {
+        if (end <= 20) {
+            return Long.parseLong(text, 0, end, 10);
+        }
+
+        // A signed long has at most 19 significant decimal digits. Validate extra padding
+        // without copying an arbitrarily long malformed prefix into a parse exception.
+        final char sign = text.charAt(0);
+        final int start = end - 19;
+        for (int i = sign == '-' || sign == '+' ? 1 : 0; i < start; i++) {
+            if (Character.digit(text.charAt(i), 10) != 0) {
+                throw new NumberFormatException("Invalid HBaseColumn version of length " + end);
+            }
+        }
+
+        if (Character.digit(text.charAt(start), 10) < 0) {
+            throw new NumberFormatException("Invalid HBaseColumn version of length " + end);
+        }
+        return sign == '-' ? Long.parseLong("-" + text.substring(start, end)) : Long.parseLong(text, start, end, 10);
+    }
+
     /**
      * Generates a type name string for an HBaseColumn type with the specified value type.
      * The format depends on whether a declaring name (simplified) or a fully qualified name is requested.
-     * Note: the {@code typeClass} parameter is accepted for API consistency but is unused;
-     * the type name is always based on {@link com.landawn.abacus.util.HBaseColumn}.
      *
      * @param typeClass the HBaseColumn class; must not be {@code null} (the formatted name is always based on {@code HBaseColumn})
      * @param parameterTypeName the name of the value type stored in the HBaseColumn
@@ -250,10 +272,6 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
     protected static String getTypeName(final Class<?> typeClass, final String parameterTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
         N.checkArgNotNull(typeClass, cs.typeClass);
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(HBaseColumn.class) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(HBaseColumn.class) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN;
-        }
+        return CollectionType.resolvedName(HBaseColumn.class, TypeFactory.getType(parameterTypeName), isDeclaringName);
     }
 }

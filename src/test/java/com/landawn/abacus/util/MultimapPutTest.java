@@ -23,6 +23,38 @@ import org.junit.jupiter.api.Test;
 
 public class MultimapPutTest extends MultimapTestSupport {
 
+    @Test
+    public void addingMultisetValuesToThemselvesDoesNotExpandOccurrences() {
+        final Multimap<String, Integer, Multiset<Integer>> values = CommonUtil.newMultimap(HashMap::new, Multiset::new);
+        values.put("key", 1);
+        final Multiset<Integer> live = values.get("key");
+        live.add(1, Integer.MAX_VALUE - 1);
+
+        assertThrows(IllegalArgumentException.class, () -> values.putValues("key", live));
+        assertThrows(IllegalArgumentException.class, () -> values.putValues(values));
+        assertEquals(Integer.MAX_VALUE, live.getCount(1));
+        live.setCount(1, 1000);
+        assertTrue(values.putValues("key", live));
+        assertTrue(values.putValues(values));
+        assertEquals(4000, live.getCount(1));
+    }
+
+    @Test
+    public void repeatedInputsDoNotNeedExpansionForKnownSets() {
+        final SetMultimap<String, String> values = CommonUtil.newSetMultimap();
+        final Multiset<String> counts = Multiset.of("b");
+        counts.add("a", Integer.MAX_VALUE);
+
+        assertTrue(values.putValues("key", counts));
+        assertFalse(values.putValues("key", Collections.nCopies(Integer.MAX_VALUE, "a")));
+        assertEquals(Set.of("a", "b"), values.get("key"));
+        assertTrue(values.replaceValues("key", Collections.nCopies(Integer.MAX_VALUE, "c")));
+        assertEquals(Set.of("c"), values.get("key"));
+        assertTrue(values.replaceValues("key", counts));
+        assertEquals(Set.of("a", "b"), values.get("key"));
+        assertFalse(values.putValues(values));
+    }
+
     // put
 
     @Test

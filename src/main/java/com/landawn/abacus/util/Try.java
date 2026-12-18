@@ -19,7 +19,6 @@ import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
@@ -28,15 +27,11 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
- * A utility class that provides enhanced try-with-resources functionality and exception handling mechanisms.
+ * Runs a command that may throw a checked exception. Static methods convert the
+ * exception to a runtime exception or apply the selected recovery strategy.
+ * Instance methods also acquire and close an {@link AutoCloseable} resource.
  *
- * <p>This class offers two main capabilities:</p>
- * <ul>
- *   <li>Static methods for executing code that may throw checked exceptions, converting them to runtime exceptions</li>
- *   <li>Instance methods for managing AutoCloseable resources with automatic cleanup and optional final actions</li>
- * </ul>
- *
- * <p><b>Static usage examples:</b></p>
+ * <p><b>Static usage examples</b></p>
  * <pre>{@code
  * // Execute code that throws checked exceptions
  * Try.run(() -> {
@@ -51,9 +46,9 @@ import java.util.function.Supplier;
  *     ex -> System.err.println("Operation failed: " + ex.getMessage()));
  * }</pre>
  *
- * <p><b>Resource management examples:</b></p>
+ * <p><b>Resource management examples</b></p>
  * <pre>{@code
- * // Basic try-with-resources
+ * // The operation closes the stream even when reading fails.
  * Try.with(new ByteArrayInputStream("data".getBytes(StandardCharsets.UTF_8)))
  *    .run(stream -> System.out.println(new String(stream.readAllBytes(), StandardCharsets.UTF_8)));
  *
@@ -68,228 +63,210 @@ import java.util.function.Supplier;
  *    .run(writer -> writer.write("Hello, World!"));
  * }</pre>
  *
- * <p>Each instance operation closes the resource it uses. A {@code Try} created with an
- * already-open resource should therefore normally execute only one operation; invoking another
- * operation reuses the same, already-closed object. A supplier-backed instance may be reused when
- * its supplier returns a fresh, non-null resource for every invocation; a supplier that returns
- * {@code null} is a configuration error. The resulting {@link NullPointerException} is an
- * acquisition failure like any other: it reaches the caller only from the overloads that offer no
- * error handling - {@link #run(Throwables.Consumer)} and {@link #call(Throwables.Function)} - and is
- * routed to the error handler, fallback, or predicate of every other overload (the predicate-guarded
- * overloads rethrow it when the predicate returns {@code false}).</p>
+ * <h2>Resource lifetime and failures</h2>
+ * <ol>
+ *   <li>After validating the arguments, each instance call uses the supplied resource or calls its
+ *       supplier once. For repeated operations supply a fresh resource each time. Returning
+ *       {@code null} from the supplier causes a {@link NullPointerException} during acquisition.</li>
+ *   <li>The operation calls {@code close()} once on an acquired resource, even if the body fails.
+ *       A close failure discards a successful result. If both steps fail, the body failure remains
+ *       primary and the close failure is suppressed when possible. Suppression compares
+ *       exceptions by identity so it can skip a repeated failure.</li>
+ *   <li>The error handler, fallback or predicate applies to an {@link Exception} from acquisition,
+ *       the body or close. Rejecting an exception in a predicate propagates it as an unchecked
+ *       exception. A normal {@code null} result counts as success.</li>
+ *   <li>A configured final action runs last, even on acquisition failure. If it fails after success
+ *       or recovery, its failure replaces the result and bypasses recovery. If a failure is already
+ *       propagating, a distinct final failure is suppressed on it when possible.</li>
+ * </ol>
  *
- * <p>A configured final action runs after every attempted instance operation, including when resource
- * acquisition fails. If a resource was acquired, try-with-resources closes it before the final action.
- * A failure of the final action itself is <b>not</b> routed to a fallback: when the operation has no other
- * failure left to propagate - which includes every overload whose {@code actionOnError},
- * {@code supplier} or {@code defaultValue} has already handled one - the final action's exception is
- * thrown to the caller and the result is discarded; otherwise it is added as a suppressed exception on
- * the primary failure.</p>
+ * <p>An {@link Error} thrown directly by the operation bypasses recovery. A secondary error
+ * during cleanup follows the suppression rules above. See {@link Throwables#run(Throwables.Runnable)}
+ * and {@link Throwables#call(Throwables.Callable)} for commands that must convert errors, too.</p>
  *
- * <p><b>&#9888;&#65039; A failing {@code close()} fails the whole operation.</b> Every instance
- * {@code run}/{@code call} wraps acquisition, the body, <i>and</i> {@code close()} in one
- * try-with-resources, exactly as the language construct does: the operation has not completed
- * successfully until the resource is closed, because closing is where a buffer is flushed or a
- * transaction is committed. So if the body returns normally but {@code close()} throws, the body's
- * result is <b>discarded</b> and the close failure is routed to whichever error handling the overload
- * offers - the {@code actionOnError} consumer/function, the {@code supplier}, or the
- * {@code defaultValue}. Use a fallback value only where a close failure genuinely means the work
- * should be abandoned.</p>
+ * <h2>Conversion and interruption</h2>
+ * <p>Conversion unwraps {@link ExecutionException}, {@link InvocationTargetException} and
+ * {@link UndeclaredThrowableException}. A new runtime wrapper carries cleanup failures from
+ * discarded wrappers. A runtime cause returned directly may be shared by many callers of a
+ * {@code Future}, so conversion leaves its suppressed exceptions unchanged. If a final action
+ * throws a distinct failure after the cause was unwrapped, a new
+ * {@link com.landawn.abacus.exception.UncheckedException} carries that cause and the cleanup
+ * failures. A distinct failure in the final action is handled the same way for an
+ * exception returned as a replacement by a custom mapper.</p>
  *
- * <p><b>Overload note:</b> Because {@code with} accepts either a resource or a resource supplier, an
- * inline supplier lambda or constructor reference is ambiguous between the two and must be targeted
- * as a {@link Throwables.Supplier} (by assignment or cast). The same applies to a fallback that is a
- * no-argument method or constructor reference such as {@code Properties::new}, which fits both the
- * {@link Supplier} and the {@link Function} overload. Explicitly-shaped lambdas ({@code () -> x},
- * {@code ex -> x}) are <i>not</i> ambiguous and need no cast. Passing an uncast {@code null} literal
- * for {@code defaultValue} does not compile on the 2-argument {@code call} overloads (ambiguous
- * between {@code Function} and {@code Supplier}) and binds to the {@code Supplier} overload on the
- * 3-argument {@code call} overloads (throwing {@link IllegalArgumentException} at runtime); cast a
- * {@code null} fallback value to the result type (for example, {@code (String) null}).</p>
+ * <p>Before recovery, a local {@link InterruptedException} restores the current thread's
+ * interrupt status, including one in the cause chain or suppressed during close. A task's
+ * interruption under an {@link ExecutionException} or {@link CompletionException} belongs
+ * to the task. The scan still checks failures suppressed directly on the wrapper. Calling
+ * {@code Future.get()} can also throw an {@code InterruptedException} directly when the
+ * waiting thread is interrupted. An I/O timeout alone does not set the interrupt flag.
+ * A cause accessor that throws ends the search along that branch.</p>
  *
- * <p><b>{@code Error} is never caught.</b> Every {@code run}/{@code call} here catches {@link Exception}, so an
- * {@link Error} - {@link OutOfMemoryError}, {@link StackOverflowError}, a failed class initialization - propagates:
- * it is not wrapped, not passed to {@code actionOnError}, and never replaced by a fallback value. This
- * is the one behavioural difference from the similarly named {@link Throwables#run(Throwables.Runnable)} /
- * {@link Throwables#call(Throwables.Callable)} family, which is bounded on {@link Throwable} and therefore does
- * convert an {@code Error} into a runtime exception. Choose this class when an {@code Error} must reach the
- * caller untouched, and {@code Throwables} when every failure should be uniformly unchecked. A configured final
- * action still runs in either case.</p>
- *
- * <p>If an {@link InterruptedException} is converted, handled, or replaced with a fallback value,
- * the current thread's interrupted status is restored before control is passed to user recovery code.
- * This also applies when the interruption is a cause or a suppressed close failure. Only
- * {@code InterruptedException} itself counts: types that merely report an I/O timeout are deliberately
- * ignored, in particular {@link java.net.SocketTimeoutException}, which extends
- * {@link java.io.InterruptedIOException} but does not mean the thread was interrupted. An
- * {@code InterruptedException} found <i>under</i> an {@link ExecutionException} or a
- * {@link CompletionException} is ignored for the same reason: those wrappers report what a task threw on
- * another thread, so a task's interruption surfacing through {@code Try.call(future::get, fallback)} leaves
- * this thread's interrupted status alone. The {@code InterruptedException} that {@code get()} itself throws
- * is <i>not</i> wrapped and does mean this thread was interrupted while waiting, so that one still restores
- * the status. Exceptions suppressed on such a wrapper are also still examined, because they are attached
- * where the wrapper is built - on this thread.</p>
- *
- * <p>When an {@link ExecutionException}, {@link java.lang.reflect.InvocationTargetException} or
- * {@link java.lang.reflect.UndeclaredThrowableException} is converted into a new runtime exception (for a checked
- * cause), the exceptions suppressed on the wrapper - typically a resource's {@code close()} failure - are moved onto
- * that new exception. When the wrapper's cause is itself a {@code RuntimeException}, that cause is thrown as it is
- * and is not modified, so the wrapper's suppressed exceptions are not carried over: the cause may be shared, as the
- * exception a {@code Future} returns from every {@code get()} is.</p>
+ * <h2>Choosing an overload</h2>
+ * <p>Give a resource supplier an explicit {@link Throwables.Supplier} type to distinguish
+ * it from a resource. Specify the number of arguments to distinguish fallback functions
+ * ({@code ex -> value}) from suppliers ({@code () -> value}) when a method reference is
+ * ambiguous. To provide a null fallback, cast it to the result type, as in {@code (String) null}.
+ * A bare null is ambiguous on the two-argument {@code call} overloads and can select the
+ * supplier overload on a three-argument call.</p>
  *
  * @param <T> the type of the resource that extends {@link AutoCloseable}
  * @see Throwables
  * @see ExceptionUtil
  */
-@SuppressWarnings("try") // InterruptedException from close() is detected and restores the thread's status below.
 public final class Try<T extends AutoCloseable> {
     private final T targetResource;
     private final Throwables.Supplier<T, ? extends Exception> targetResourceSupplier;
     private final Runnable finalAction;
 
-    /**
-     * Package-private constructor. Use the static {@code with} factory methods to create instances.
-     *
-     * @param targetResource the pre-created resource, or {@code null} if a supplier is used
-     * @param targetResourceSupplier the supplier used to lazily create the resource, or {@code null} if the resource is pre-created
-     * @param finalAction the action to execute in the outer {@code finally} block after each attempted
-     *                    operation, or {@code null} if none
-     */
-    Try(final T targetResource, final Throwables.Supplier<T, ? extends Exception> targetResourceSupplier, final Runnable finalAction) {
+    private Try(final T targetResource, final Throwables.Supplier<T, ? extends Exception> targetResourceSupplier, final Runnable finalAction) {
         this.targetResource = targetResource;
         this.targetResourceSupplier = targetResourceSupplier;
         this.finalAction = finalAction;
     }
 
-    /**
-     * Performs acquireResource using the configured resource or operation.
-     * @throws IllegalArgumentException if no resource or supplier is configured
-     * @throws NullPointerException if the supplier returns {@code null}
-     * @throws Exception if acquiring a resource through the configured supplier throws
-     */
-    private T acquireResource() throws IllegalArgumentException, NullPointerException, Exception {
-        if (targetResource != null) {
-            return targetResource;
-        }
-
-        if (targetResourceSupplier == null) {
-            // Not reachable through the public factories: every with(...) overload stores exactly one of the two.
-            throw new IllegalArgumentException("No target resource and no target resource supplier was configured");
-        }
-
-        final T resource = targetResourceSupplier.get();
-
-        if (resource == null) {
-            // Name the supplier rather than 'targetResource': the caller passed a supplier, and a message
-            // naming a parameter they never supplied sends them looking in the wrong place.
-            throw new NullPointerException("'targetResourceSupplier' returned null; a supplied resource must not be null");
-        }
-
-        return resource;
+    private T acquireResource() throws Exception {
+        // Each factory configures exactly one of the two resource sources.
+        return targetResource != null ? targetResource
+                : N.requireNonNull(targetResourceSupplier.get(), "'targetResourceSupplier' returned null; a supplied resource must not be null");
     }
 
-    /**
-     * Performs executeWithFinalAction using the configured resource or operation.
-     * @throws RuntimeException if {@code operation} fails, or if the final action fails without an earlier failure; later failures are suppressed
-     */
-    private <R> R executeWithFinalAction(final Throwables.Callable<R, RuntimeException> operation) throws RuntimeException {
-        Throwable primaryFailure = null;
-
+    private static void closeAfterFailure(final AutoCloseable resource, final Throwable failure) {
+        // A buffered resource can rethrow the very same failure from close().
+        // Java's generated addSuppressed call would replace it with IllegalArgumentException.
         try {
-            return operation.call();
-        } catch (final RuntimeException | Error e) {
-            // An Error bypasses the `catch (final Exception e)` block that every operation wraps its body in,
-            // so its graph is examined here. Every other failure was already examined there, on the *original*
-            // exception: examining it again after ExceptionUtil.toRuntimeException(..) has unwrapped it would
-            // look at a graph that no longer holds the ExecutionException wrapper, and would mistake a task's
-            // interruption for this thread's.
-            if (e instanceof Error) {
-                restoreInterruptedStatusIfNeeded(e);
+            resource.close();
+        } catch (final Throwable closing) {
+            if (!ExceptionUtil.suppressOnce(failure, closing)) {
+                // Suppression is disabled. The later scan cannot find this interruption.
+                restoreInterruptedStatusIfNeeded(closing);
             }
+        }
+    }
 
-            primaryFailure = e;
-            throw e;
+    private <R> R execute(final Throwables.Function<? super T, ? extends R, ? extends Exception> command, final Predicate<? super Exception> predicate,
+            final Function<? super Exception, ? extends R> recovery) {
+        T pendingClose = null;
+        final R result;
+        try {
+            final T resource = acquireResource();
+            pendingClose = resource;
+            result = command.apply(resource);
+            // Clear before close so a failing close is never retried.
+            pendingClose = null;
+            resource.close();
+        } catch (final Exception failure) {
+            if (pendingClose != null) {
+                closeAfterFailure(pendingClose, failure);
+            }
+            return handleFailure(failure, predicate, recovery);
+        } catch (final Throwable failure) {
+            if (pendingClose != null) {
+                closeAfterFailure(pendingClose, failure);
+            }
+            restoreInterruptedStatusIfNeeded(failure);
+            finish(failure, null);
+            throw failure;
+        }
+
+        finish(null, null);
+        return result;
+    }
+
+    private <R> R handleFailure(final Exception failure, final Predicate<? super Exception> predicate,
+            final Function<? super Exception, ? extends R> recovery) {
+        // A supplier-backed Try can run concurrently. Keep conversion state local
+        // to the operation that failed and only allocate it if cleanup follows.
+        ExceptionUtil.FinalCleanup cleanup = null;
+        Throwable primary = null;
+        try {
+            if (recovery == null || predicate != null) {
+                if (finalAction != null) {
+                    cleanup = new ExceptionUtil.FinalCleanup();
+                }
+                final RuntimeException converted = convertUnlessHandled(failure, predicate, cleanup);
+                if (converted != null) {
+                    throw converted;
+                }
+            } else {
+                restoreInterruptedStatusIfNeeded(failure);
+            }
+            return recovery.apply(failure);
+        } catch (final Throwable thrown) {
+            primary = thrown;
+            // An unwrapped task failure no longer carries the ExecutionException
+            // that identifies its interrupt as remote. Only inspect an Error or
+            // an undeclared checked exception escaping the callback here.
+            if (!(thrown instanceof RuntimeException)) {
+                restoreInterruptedStatusIfNeeded(thrown);
+            }
+            throw thrown;
         } finally {
-            if (finalAction != null) {
-                try {
-                    finalAction.run();
-                } catch (final RuntimeException | Error finalActionFailure) {
-                    restoreInterruptedStatusIfNeeded(finalActionFailure);
+            finish(primary, cleanup);
+        }
+    }
 
-                    if (primaryFailure == null) {
-                        throw finalActionFailure;
-                    }
-
-                    if (primaryFailure != finalActionFailure) {
-                        primaryFailure.addSuppressed(finalActionFailure);
-                    }
+    private void finish(final Throwable primary, final ExceptionUtil.FinalCleanup cleanup) {
+        if (finalAction != null) {
+            try {
+                finalAction.run();
+            } catch (final Throwable failure) {
+                restoreInterruptedStatusIfNeeded(failure);
+                if (primary == null) {
+                    throw failure;
+                }
+                if (cleanup == null) {
+                    ExceptionUtil.suppressOnce(primary, failure);
+                } else {
+                    cleanup.suppress(primary, failure);
                 }
             }
         }
     }
 
-    private static RuntimeException toRuntimeExceptionPreservingSuppressed(final Exception e) {
-        final RuntimeException converted = ExceptionUtil.toRuntimeException(e, true);
+    private static RuntimeException convertUnlessHandled(final Exception e, final Predicate<? super Exception> predicate) {
+        return convertUnlessHandled(e, predicate, null);
+    }
 
-        // Only into an exception the conversion has just created (for example the UncheckedIOException around an
-        // IOException cause). Bug fix: when the conversion peels the wrapper and returns its cause as it is, that cause
-        // belongs to someone else and is often shared - a Future hands the same stored exception to every get() caller -
-        // so adding to it mutated it, and each call left one more suppressed entry on it (1, 2, 3, ...). A peeled cause
-        // is now returned unchanged, as it was before the transfer was added.
-        if (converted != e && !isInCauseChain(e, converted)) {
-            // Transfer suppressed exceptions (notably a resource close() failure from try-with-resources)
-            // from any wrapper discarded by ExceptionUtil.toRuntimeException so they are not lost.
-            Throwable current = e;
-            int depth = 0;
-
-            while ((current instanceof ExecutionException || current instanceof InvocationTargetException || current instanceof UndeclaredThrowableException)
-                    && current.getCause() != null && depth++ < 100) {
-                final Throwable[] suppressedList = current.getSuppressed();
-
-                if (suppressedList.length > 0 && !isInCauseChain(converted, current)) {
-                    for (final Throwable suppressed : suppressedList) {
-                        if (suppressed != converted && !hasSuppressed(converted, suppressed)) {
-                            converted.addSuppressed(suppressed);
-                        }
-                    }
+    private static RuntimeException convertUnlessHandled(final Exception e, final Predicate<? super Exception> predicate,
+            final ExceptionUtil.FinalCleanup cleanup) {
+        // The recovery predicate must see the local interrupt flag. A task cause is remote, but a
+        // suppressed close failure is local and can be the very same object as that task cause.
+        IdentityHashMap<Throwable, Throwable> causes = null;
+        if (e instanceof ExecutionException) {
+            final Throwable[] local = e.getSuppressed();
+            if (local.length != 0) {
+                causes = new IdentityHashMap<>(2);
+                if (local.length == 1) {
+                    restoreInterruptedStatusIfNeeded(local[0], causes);
+                } else {
+                    inspectBranches(e, null, local, causes);
                 }
-
-                current = current.getCause();
             }
+        } else {
+            if (e instanceof InvocationTargetException || e instanceof UndeclaredThrowableException) {
+                causes = new IdentityHashMap<>(2);
+            }
+            restoreInterruptedStatusIfNeeded(e, causes);
         }
 
-        return converted;
-    }
-
-    private static boolean isInCauseChain(final Throwable root, final Throwable target) {
-        Throwable cur = root;
-
-        for (int depth = 0; cur != null && depth <= 102; depth++) {
-            if (cur == target) {
-                return true;
-            }
-
-            cur = cur.getCause();
+        if (predicate != null && predicate.test(e)) {
+            return null;
         }
 
-        return false;
-    }
-
-    private static boolean hasSuppressed(final Throwable holder, final Throwable candidate) {
-        for (final Throwable existing : holder.getSuppressed()) {
-            if (existing == candidate) {
-                return true;
-            }
-        }
-
-        return false;
+        return ExceptionUtil.convert(e, true, false, ExceptionUtil.WrapperSuppression.ON_NEW_EXCEPTION, causes, cleanup);
     }
 
     static void restoreInterruptedStatusIfNeeded(final Throwable failure) {
-        // Fast path: walk linear cause chains without allocating an IdentityHashMap or ArrayDeque
-        // whenever no node along the chain carries suppressed exceptions.
-        Throwable slow = failure;
-        boolean advanceSlow = false;
+        restoreInterruptedStatusIfNeeded(failure, null);
+    }
+
+    private static void restoreInterruptedStatusIfNeeded(final Throwable failure, final IdentityHashMap<Throwable, Throwable> causes) {
+        // Walk single paths without allocating a stack, including a lone suppressed close
+        // failure. Brent's cycle check advances its checkpoint at exponentially growing intervals.
+        Throwable checkpoint = failure;
+        long interval = 1;
+        long distance = 0;
         Throwable cur = failure;
 
         while (cur != null) {
@@ -298,39 +275,59 @@ public final class Try<T extends AutoCloseable> {
                 return;
             }
 
-            if (cur.getSuppressed().length > 0) {
-                break;
-            }
-
-            if (cur instanceof ExecutionException || cur instanceof CompletionException) {
+            final Throwable cause = localCause(cur, causes);
+            final Throwable[] suppressed = cur.getSuppressed();
+            if (suppressed.length > 1 || (suppressed.length == 1 && cause != null)) {
+                inspectBranches(cur, cause, suppressed, causes);
                 return;
             }
 
-            cur = cur.getCause();
+            cur = suppressed.length == 0 ? cause : suppressed[0];
 
-            if (cur == slow) {
+            if (cur == checkpoint) {
                 return;
             }
 
-            if (advanceSlow) {
-                slow = slow.getCause();
+            if (++distance == interval) {
+                checkpoint = cur;
+                interval *= 2;
+                distance = 0;
             }
+        }
+    }
 
-            advanceSlow = !advanceSlow;
+    private static Throwable localCause(final Throwable failure, final IdentityHashMap<Throwable, Throwable> causes) {
+        // A task's cause belongs to its own thread. Suppressed close failures are local.
+        if (failure instanceof ExecutionException || failure instanceof CompletionException) {
+            return null;
         }
 
-        if (cur == null) {
-            return;
+        // Keep the observed conversion prefix bounded even for very deep cause chains.
+        final Throwable cause = ExceptionUtil.diagnosticCause(failure, causes);
+        if (causes != null && causes.size() <= ExceptionUtil.MAX_DEPTH_FOR_LOOP_CAUSE) {
+            causes.put(failure, cause);
         }
+        return cause;
+    }
 
-        final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        final ArrayDeque<Throwable> pending = new ArrayDeque<>();
-        pending.add(failure);
+    private static void inspectBranches(final Throwable root, final Throwable cause, final Throwable[] suppressed,
+            final IdentityHashMap<Throwable, Throwable> causes) {
+        // A cause and one suppressed exception are enough to reach this branch.
+        // Avoid a default-sized identity table and its separate set views.
+        final IdentityHashMap<Throwable, Boolean> visited = new IdentityHashMap<>(Math.min(32, suppressed.length + 2));
+        final ArrayDeque<Throwable> pending = new ArrayDeque<>(suppressed.length + 1);
+        visited.put(root, Boolean.TRUE);
+        // This is a stack. Follow the cause first so side branches cannot fill the bounded
+        // observations before we record the wrappers used by ExceptionUtil.convert.
+        Collections.addAll(pending, suppressed);
+        if (cause != null) {
+            pending.add(cause);
+        }
 
         while (!pending.isEmpty()) {
             final Throwable current = pending.removeLast();
 
-            if (!visited.add(current)) {
+            if (visited.put(current, Boolean.TRUE) != null) {
                 continue;
             }
 
@@ -339,17 +336,10 @@ public final class Try<T extends AutoCloseable> {
                 return;
             }
 
-            // An ExecutionException or CompletionException carries what a task threw on *another* thread, so an
-            // InterruptedException underneath one of them says nothing about this thread and must not interrupt
-            // it. Exceptions suppressed on the wrapper itself are still examined: those are attached here.
-            final Throwable cause = current instanceof ExecutionException || current instanceof CompletionException ? null : current.getCause();
-
-            if (cause != null) {
-                pending.add(cause);
-            }
-
-            for (final Throwable suppressed : current.getSuppressed()) {
-                pending.add(suppressed);
+            final Throwable nested = localCause(current, causes);
+            Collections.addAll(pending, current.getSuppressed());
+            if (nested != null) {
+                pending.add(nested);
             }
         }
     }
@@ -397,7 +387,7 @@ public final class Try<T extends AutoCloseable> {
      *
      * @param <T> the type of the resource that extends AutoCloseable.
      * @param targetResource the resource to be managed by the Try instance.
-     * @param finalAction the action to be executed after the resource is closed.
+     * @param finalAction the action to run after close and any recovery attempt.
      * @return a new Try instance managing the specified target resource and final action.
      * @throws IllegalArgumentException if the targetResource is {@code null}, or if {@code finalAction} is
      *         {@code null}.
@@ -468,7 +458,7 @@ public final class Try<T extends AutoCloseable> {
      * @param <T> the type of the resource that extends AutoCloseable.
      * @param targetResourceSupplier the supplier that provides the closeable resource; must not be {@code null},
      *                               and must not return {@code null} when it is invoked
-     * @param finalAction the action to be executed after the resource is closed.
+     * @param finalAction the action to run after close and any recovery attempt, even if acquisition fails.
      * @return a new Try instance managing the specified target resource supplier and final action.
      * @throws IllegalArgumentException if {@code targetResourceSupplier} or {@code finalAction} is {@code null}
      */
@@ -508,8 +498,7 @@ public final class Try<T extends AutoCloseable> {
         try {
             command.run();
         } catch (final Exception e) {
-            restoreInterruptedStatusIfNeeded(e);
-            throw toRuntimeExceptionPreservingSuppressed(e);
+            throw convertUnlessHandled(e, null);
         }
     }
 
@@ -581,8 +570,7 @@ public final class Try<T extends AutoCloseable> {
         try {
             return command.call();
         } catch (final Exception e) {
-            restoreInterruptedStatusIfNeeded(e);
-            throw toRuntimeExceptionPreservingSuppressed(e);
+            throw convertUnlessHandled(e, null);
         }
     }
 
@@ -639,8 +627,8 @@ public final class Try<T extends AutoCloseable> {
      * // Lazy default value computation
      * java.util.Properties config = Try.call(
      *     () -> { java.util.Properties p = new java.util.Properties(); p.load(new StringReader("mode=safe")); return p; },
-     *     (java.util.function.Supplier<java.util.Properties>) java.util.Properties::new   // cast required: a
-     *         // no-arg constructor reference fits both the Supplier and the Function overload
+     *     // The cast selects the supplier overload for this overloaded constructor.
+     *     (java.util.function.Supplier<java.util.Properties>) java.util.Properties::new
      * );
      *
      * // With expensive fallback
@@ -751,13 +739,11 @@ public final class Try<T extends AutoCloseable> {
         try {
             return command.call();
         } catch (final Exception e) {
-            restoreInterruptedStatusIfNeeded(e);
-
-            if (predicate.test(e)) {
-                return supplier.get();
-            } else {
-                throw toRuntimeExceptionPreservingSuppressed(e);
+            final RuntimeException failure = convertUnlessHandled(e, predicate);
+            if (failure != null) {
+                throw failure;
             }
+            return supplier.get();
         }
     }
 
@@ -802,13 +788,11 @@ public final class Try<T extends AutoCloseable> {
         try {
             return command.call();
         } catch (final Exception e) {
-            restoreInterruptedStatusIfNeeded(e);
-
-            if (predicate.test(e)) {
-                return defaultValue;
-            } else {
-                throw toRuntimeExceptionPreservingSuppressed(e);
+            final RuntimeException failure = convertUnlessHandled(e, predicate);
+            if (failure != null) {
+                throw failure;
             }
+            return defaultValue;
         }
     }
 
@@ -831,22 +815,16 @@ public final class Try<T extends AutoCloseable> {
      *
      * @param command the consumer that operates on the managed resource; must not be {@code null}.
      * @throws IllegalArgumentException if {@code command} is {@code null}.
-     * @throws RuntimeException if resource acquisition, the operation, or resource closing throws; checked exceptions are converted to unchecked exceptions, or if the configured final action throws after otherwise successful execution
+     * @throws RuntimeException if acquisition, the command, close or the configured final action fails.
+     *         Checked exceptions from the resource or command are converted to unchecked exceptions.
      */
     public void run(final Throwables.Consumer<? super T, ? extends Exception> command) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(command, cs.command);
 
-        executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                command.accept(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-
-                throw toRuntimeExceptionPreservingSuppressed(e);
-            }
-
+        execute(resource -> {
+            command.accept(resource);
             return null;
-        });
+        }, null, null);
     }
 
     /**
@@ -869,21 +847,18 @@ public final class Try<T extends AutoCloseable> {
      * @param actionOnError the error handler invoked with any exception thrown while creating the
      *                      resource, executing the {@code command}, or closing the resource; must not be {@code null}.
      * @throws IllegalArgumentException if any of {@code command}, {@code actionOnError} is {@code null}.
-     * @throws RuntimeException if the error handler throws while handling an acquisition, operation, or close failure, or if the configured final action throws after otherwise successful or recovered execution
+     * @throws RuntimeException if the error handler fails, or if the configured final action fails after success or recovery.
      */
     public void run(final Throwables.Consumer<? super T, ? extends Exception> command, final Consumer<? super Exception> actionOnError)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(command, cs.command);
         N.checkArgNotNull(actionOnError, cs.actionOnError);
 
-        executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                command.accept(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-                actionOnError.accept(e);
-            }
-
+        execute(resource -> {
+            command.accept(resource);
+            return null;
+        }, null, failure -> {
+            actionOnError.accept(failure);
             return null;
         });
     }
@@ -907,20 +882,13 @@ public final class Try<T extends AutoCloseable> {
      * @param command the function that operates on the managed resource and returns a result; must not be {@code null}.
      * @return the result produced by the function.
      * @throws IllegalArgumentException if {@code command} is {@code null}.
-     * @throws RuntimeException if resource acquisition, the operation, or resource closing throws; checked exceptions are converted to unchecked exceptions, or if the configured final action throws after otherwise successful execution
+     * @throws RuntimeException if acquisition, the command, close or the configured final action fails.
+     *         Checked exceptions from the resource or command are converted to unchecked exceptions.
      */
     public <R> R call(final Throwables.Function<? super T, ? extends R, ? extends Exception> command) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(command, cs.command);
 
-        return executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                return command.apply(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-
-                throw toRuntimeExceptionPreservingSuppressed(e);
-            }
-        });
+        return execute(command, null, null);
     }
 
     /**
@@ -941,30 +909,22 @@ public final class Try<T extends AutoCloseable> {
      *     );
      * }</pre>
      *
-     * <p><b>Note:</b> a failure from {@code close()} is handled here too, and it takes precedence over a
-     * successful body: if {@code command} returns normally but closing the resource throws, the body's result
-     * is discarded and the fallback is used instead.</p>
+     * <p>If closing the resource fails after a successful command, {@code actionOnError}
+     * computes a replacement result from the close failure.</p>
      *
      * @param <R> the type of the result.
      * @param command the function that operates on the managed resource and returns a result; must not be {@code null}.
      * @param actionOnError the function to transform exceptions into return values; must not be {@code null}.
      * @return the result from the command or from the error handler if an exception occurs.
      * @throws IllegalArgumentException if any of {@code command}, {@code actionOnError} is {@code null}.
-     * @throws RuntimeException if the error handler throws while handling an acquisition, operation, or close failure, or if the configured final action throws after otherwise successful or recovered execution
+     * @throws RuntimeException if the error handler fails, or if the configured final action fails after success or recovery.
      */
     public <R> R call(final Throwables.Function<? super T, ? extends R, ? extends Exception> command,
             final Function<? super Exception, ? extends R> actionOnError) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(command, cs.command);
         N.checkArgNotNull(actionOnError, cs.actionOnError);
 
-        return executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                return command.apply(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-                return actionOnError.apply(e);
-            }
-        });
+        return execute(command, null, actionOnError);
     }
 
     /**
@@ -980,34 +940,26 @@ public final class Try<T extends AutoCloseable> {
      * java.util.Properties props = Try.with(inputSupplier)
      *     .call(
      *         stream -> { java.util.Properties p = new java.util.Properties(); p.load(stream); return p; },
-     *         (java.util.function.Supplier<java.util.Properties>) java.util.Properties::new   // cast required
+     *         (java.util.function.Supplier<java.util.Properties>) java.util.Properties::new
      *     );
      * }</pre>
      *
-     * <p><b>Note:</b> a failure from {@code close()} is handled here too, and it takes precedence over a
-     * successful body: if {@code command} returns normally but closing the resource throws, the body's result
-     * is discarded and the fallback is used instead.</p>
+     * <p>If closing the resource fails after a successful command, the result is discarded
+     * and {@code supplier} provides the fallback.</p>
      *
      * @param <R> the type of the result.
      * @param command the function that operates on the managed resource and returns a result; must not be {@code null}.
      * @param supplier the supplier to provide a fallback value if an exception occurs; must not be {@code null}.
      * @return the result from the command or from the supplier if an exception occurs.
      * @throws IllegalArgumentException if any of {@code command}, {@code supplier} is {@code null}.
-     * @throws RuntimeException if the fallback supplier throws after a failure, or if the configured final action throws after otherwise successful or recovered execution
+     * @throws RuntimeException if the supplier fails, or if the configured final action fails after success or recovery.
      */
     public <R> R call(final Throwables.Function<? super T, ? extends R, ? extends Exception> command, final Supplier<R> supplier)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(command, cs.command);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                return command.apply(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-                return supplier.get();
-            }
-        });
+        return execute(command, null, failure -> supplier.get());
     }
 
     /**
@@ -1024,30 +976,22 @@ public final class Try<T extends AutoCloseable> {
      *     );
      * }</pre>
      *
-     * <p><b>Note:</b> a failure from {@code close()} is handled here too, and it takes precedence over a
-     * successful body: if {@code command} returns normally but closing the resource throws, the body's result
-     * is discarded and the fallback is used instead.</p>
+     * <p>If closing the resource fails after a successful command, the result is discarded
+     * and the method returns {@code defaultValue}.</p>
      *
      * @param <R> the type of the result.
      * @param command the function that operates on the managed resource and returns a result; must not be {@code null}.
      * @param defaultValue the value to return if an exception occurs; may be {@code null} (cast to {@code R}, e.g. {@code (String) null}, as a bare {@code null} literal is ambiguous)
      * @return the result from the command or the default value if an exception occurs.
      * @throws IllegalArgumentException if {@code command} is {@code null}.
-     * @throws RuntimeException if the configured final action throws after otherwise successful or recovered execution
+     * @throws RuntimeException if the configured final action fails after success or recovery.
      * @see #call(Throwables.Function, Supplier)
      */
     public <R> R call(final Throwables.Function<? super T, ? extends R, ? extends Exception> command, final R defaultValue)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(command, cs.command);
 
-        return executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                return command.apply(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-                return defaultValue;
-            }
-        });
+        return execute(command, null, failure -> defaultValue);
     }
 
     /**
@@ -1069,10 +1013,8 @@ public final class Try<T extends AutoCloseable> {
      *     );
      * }</pre>
      *
-     * <p><b>Note:</b> a failure from {@code close()} is handled here too, and it takes precedence over a
-     * successful body: if {@code command} returns normally but closing the resource throws, the body's result
-     * is discarded and the close failure is passed to {@code predicate} (falling back only if the predicate
-     * returns {@code true}, otherwise rethrowing).</p>
+     * <p>If closing the resource fails after a successful command, the result is discarded
+     * and {@code predicate} determines whether the close failure qualifies for recovery.</p>
      *
      * @param <R> the type of the result.
      * @param command the function that operates on the managed resource and returns a result; must not be {@code null}.
@@ -1080,7 +1022,8 @@ public final class Try<T extends AutoCloseable> {
      * @param supplier the supplier to provide a fallback value for matching exceptions; must not be {@code null} (for a {@code null} fallback value, cast to {@code R} to select {@link #call(Throwables.Function, Predicate, Object)}).
      * @return the result from the command or from the supplier if a matching exception occurs.
      * @throws IllegalArgumentException if any of {@code command}, {@code predicate}, {@code supplier} is {@code null}.
-     * @throws RuntimeException if the fallback supplier throws after a failure, or if the predicate throws or rejects the caught exception, or if the configured final action throws after otherwise successful or recovered execution
+     * @throws RuntimeException if the predicate rejects the exception, the predicate or supplier fails,
+     *         or the configured final action fails after success or recovery.
      */
     public <R> R call(final Throwables.Function<? super T, ? extends R, ? extends Exception> command, final Predicate<? super Exception> predicate,
             final Supplier<R> supplier) throws IllegalArgumentException, RuntimeException {
@@ -1088,19 +1031,7 @@ public final class Try<T extends AutoCloseable> {
         N.checkArgNotNull(predicate, cs.predicate);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                return command.apply(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-
-                if (predicate.test(e)) {
-                    return supplier.get();
-                } else {
-                    throw toRuntimeExceptionPreservingSuppressed(e);
-                }
-            }
-        });
+        return execute(command, predicate, failure -> supplier.get());
     }
 
     /**
@@ -1122,10 +1053,8 @@ public final class Try<T extends AutoCloseable> {
      *     );
      * }</pre>
      *
-     * <p><b>Note:</b> a failure from {@code close()} is handled here too, and it takes precedence over a
-     * successful body: if {@code command} returns normally but closing the resource throws, the body's result
-     * is discarded and the close failure is passed to {@code predicate} (falling back only if the predicate
-     * returns {@code true}, otherwise rethrowing).</p>
+     * <p>If closing the resource fails after a successful command, the result is discarded
+     * and {@code predicate} determines whether the close failure qualifies for recovery.</p>
      *
      * @param <R> the type of the result.
      * @param command the function that operates on the managed resource and returns a result; must not be {@code null}.
@@ -1133,7 +1062,8 @@ public final class Try<T extends AutoCloseable> {
      * @param defaultValue the value to return for matching exceptions; may be {@code null} (cast to {@code R}, e.g. {@code (String) null}, as a bare {@code null} literal binds to the {@code Supplier} overload)
      * @return the result from the command or the default value if a matching exception occurs.
      * @throws IllegalArgumentException if any of {@code command}, {@code predicate} is {@code null}.
-     * @throws RuntimeException if the predicate throws or rejects the caught exception, or if the configured final action throws after otherwise successful or recovered execution
+     * @throws RuntimeException if the predicate rejects the exception or fails,
+     *         or the configured final action fails after success or recovery.
      * @see #call(Throwables.Function, Predicate, Supplier)
      */
     public <R> R call(final Throwables.Function<? super T, ? extends R, ? extends Exception> command, final Predicate<? super Exception> predicate,
@@ -1141,18 +1071,6 @@ public final class Try<T extends AutoCloseable> {
         N.checkArgNotNull(command, cs.command);
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return executeWithFinalAction(() -> {
-            try (final T closeable = acquireResource()) {
-                return command.apply(closeable);
-            } catch (final Exception e) {
-                restoreInterruptedStatusIfNeeded(e);
-
-                if (predicate.test(e)) {
-                    return defaultValue;
-                } else {
-                    throw toRuntimeExceptionPreservingSuppressed(e);
-                }
-            }
-        });
+        return execute(command, predicate, failure -> defaultValue);
     }
 }

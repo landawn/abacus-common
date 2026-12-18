@@ -97,6 +97,32 @@ public class DeepReview20261127G07Test extends TestBase {
     }
 
     @Test
+    public void minMaxByCachesNullKeysWhenCombiningSingletons() {
+        final List<String> mapped = new ArrayList<>();
+        final Collector<String, ?, Optional<Pair<String, String>>> collector = Collectors.minMaxBy(value -> {
+            mapped.add(value);
+            return value.isEmpty() ? null : value.length();
+        });
+
+        assertEquals(Pair.of("a", "long"), combineSingletons(collector, mapped).get());
+        assertEquals(List.of("", "", "long", "a"), mapped);
+    }
+
+    private static <A> Optional<Pair<String, String>> combineSingletons(final Collector<String, A, Optional<Pair<String, String>>> collector,
+            final List<String> mapped) {
+        final A left = collector.supplier().get();
+        final A right = collector.supplier().get();
+        collector.accumulator().accept(left, "");
+        collector.accumulator().accept(right, "");
+        assertTrue(mapped.isEmpty());
+        final A merged = collector.combiner().apply(left, right);
+        assertEquals(2, mapped.size());
+        collector.accumulator().accept(merged, "long");
+        collector.accumulator().accept(merged, "a");
+        return collector.finisher().apply(merged);
+    }
+
+    @Test
     public void testKeyedMinMaxCombinerExtractsEachKeyOnce() {
         final AtomicInteger calls = new AtomicInteger();
         final Function<Integer, Integer> key = i -> {

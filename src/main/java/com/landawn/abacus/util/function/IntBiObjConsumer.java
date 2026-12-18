@@ -50,7 +50,7 @@ public interface IntBiObjConsumer<T, U> extends Throwables.IntBiObjConsumer<T, U
      * // Updating a list element at an index
      * IntBiObjConsumer<List<String>, String> listUpdater =
      *     (index, list, value) -> {
-     *         if (index < list.size()) list.set(index, value);
+     *         if (index >= 0 && index < list.size()) list.set(index, value);
      *     };
      * List<String> list = Arrays.asList("a", "b", "c");
      * listUpdater.accept(1, list, "updated");   // list is now ["a", "updated", "c"]

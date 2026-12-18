@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -30,6 +31,221 @@ import testfixtures.entity.extendDirty.basic.Account;
 import testfixtures.entity.extendDirty.basic.AccountContact;
 
 public class URLEncodedUtilTest extends AbstractTest {
+
+    public record QueryText(String text) implements CharSequence {
+        @Override
+        public int length() {
+            return text.length();
+        }
+
+        @Override
+        public char charAt(final int index) {
+            return text.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(final int start, final int end) {
+            return text.subSequence(start, end);
+        }
+
+        @Override
+        public String toString() {
+            return text;
+        }
+    }
+
+    @Test
+    public void textTakesPrecedenceOverBeanPropertiesForEveryDestination() {
+        for (final String text : List.of("fooBar=a%2Fb&fooBar=b+c", "two words/", "")) {
+            final QueryText query = new QueryText(text);
+            final String expected = text.contains("=") ? text : java.net.URLEncoder.encode(text, StandardCharsets.UTF_8);
+            assertEquals(expected, URLEncodedUtil.encode(query));
+            assertEquals(expected, Strings.encodeUrlQuery(query, StandardCharsets.UTF_8));
+            assertEquals(expected, URLEncodedUtil.encode(query, StandardCharsets.UTF_8, NamingPolicy.SNAKE_CASE));
+
+            final StringBuilder out = new StringBuilder("prefix");
+            URLEncodedUtil.encode(query, StandardCharsets.UTF_8, NamingPolicy.SNAKE_CASE, out);
+            assertEquals("prefix" + expected, out.toString());
+            assertEquals("/p?a=1" + (expected.isEmpty() ? "" : "&" + expected) + "#top", URLEncodedUtil.encode("/p?a=1#top", query));
+        }
+    }
+
+    @Test
+    public void suppliedMapRetainsUnrelatedEntriesAndCompletedParameters() {
+        final Map<String, String> existing = new LinkedHashMap<>();
+        existing.put("original", "keep");
+        existing.put("name", "old");
+        assertSame(existing, URLEncodedUtil.decode(null, StandardCharsets.UTF_8, () -> existing));
+        assertEquals("old", existing.get("name"));
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.decode("name=new&x=%FF", StandardCharsets.UTF_8, () -> existing));
+        assertEquals(Map.of("original", "keep", "name", "new"), existing);
+        assertSame(existing, URLEncodedUtil.decodeLenient("name=newer&x=%", null, () -> existing));
+        assertEquals(Map.of("original", "keep", "name", "newer", "x", "%"), existing);
+    }
+
+    @Test
+    public void componentEncodersKeepTheirDistinctAsciiPunctuation() throws IOException {
+        for (int i = 0; i < 128; i++) {
+            final char ch = (char) i;
+            final String raw = String.valueOf(ch);
+            final String escaped = String.format(java.util.Locale.ROOT, "%%%02X", i);
+            final boolean userInfo = Character.isLetterOrDigit(ch) || "-_.!~*'(),;:$&+=".indexOf(ch) >= 0;
+            final boolean path = userInfo || "/@".indexOf(ch) >= 0;
+            final boolean query = path || "?[]".indexOf(ch) >= 0;
+            final StringBuilder out = new StringBuilder();
+            URLEncodedUtil.encUserInfo(raw, StandardCharsets.UTF_8, out);
+            assertEquals(userInfo ? raw : escaped, out.toString());
+            out.setLength(0);
+            URLEncodedUtil.encPath(raw, StandardCharsets.UTF_8, out);
+            assertEquals(path ? raw : escaped, out.toString());
+            out.setLength(0);
+            URLEncodedUtil.encUric(raw, StandardCharsets.UTF_8, out);
+            assertEquals(query ? raw : escaped, out.toString());
+            assertEquals("k=" + java.net.URLEncoder.encode(raw, StandardCharsets.UTF_8), URLEncodedUtil.encode(Map.of("k", raw)));
+        }
+    }
+
+    @Test
+    public void escapedAsciiUsesTheSuppliedEncoderEvenWhenItsNameMatchesAStandardCharset() {
+        final Charset decodeOnly = new Charset(StandardCharsets.UTF_8.name(), null) {
+            @Override
+            public boolean contains(final Charset other) {
+                return StandardCharsets.UTF_8.contains(other);
+            }
+
+            @Override
+            public java.nio.charset.CharsetDecoder newDecoder() {
+                return StandardCharsets.UTF_8.newDecoder();
+            }
+
+            @Override
+            public java.nio.charset.CharsetEncoder newEncoder() {
+                throw new UnsupportedOperationException("decode only");
+            }
+
+            @Override
+            public boolean canEncode() {
+                return false;
+            }
+        };
+        assertEquals("k=two+words", URLEncodedUtil.encode(new Object[] { "k", "two words" }, decodeOnly));
+        assertThrows(UnsupportedOperationException.class, () -> URLEncodedUtil.encode(new Object[] { "k", "/" }, decodeOnly));
+    }
+
+    @Test
+    public void decodingPreservesFieldBoundariesAndRelativeFailureIndexes() {
+        final String prefix = "earlier=ok&n%3Dame=";
+        final IllegalArgumentException malformed = assertThrows(IllegalArgumentException.class,
+                () -> URLEncodedUtil.decode(prefix + "x+%41%42%F0%9F%98%80%C3%zz&later=z"));
+        assertEquals("Invalid percent-encoded byte sequence at index 2 for charset UTF-8", malformed.getMessage());
+        assertTrue(malformed.getCause() instanceof java.nio.charset.MalformedInputException);
+        assertEquals("x AB\ud83d\ude00\ufffd%zz", URLEncodedUtil.decodeLenient(prefix + "x+%41%42%F0%9F%98%80%C3%zz&later=z").get("n=ame"));
+        final IllegalArgumentException syntax = assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.decode("k=ok;bad%4=x&n=7"));
+        assertTrue(syntax.getMessage().startsWith("Invalid percent escape at index 3"));
+        assertEquals("==+ ", URLEncodedUtil.decode("x=1&&=%3d=%2B+;flag").get(""));
+        assertEquals(List.of(" ", "x", "="), URLEncodedUtil.decodeToMultimap("n=+&%6E=x;n==").get("n"));
+    }
+
+    @Test
+    public void largeUtf8FieldsAvoidRepeatedBufferGrowthAndPreservePartialOutputOnFailure() {
+        final String value = "Ab* +/é日本\ud83d\ude00".repeat(8192);
+        final StringBuilder output = new StringBuilder("base?");
+        URLEncodedUtil.encode(new Object[] { "k", value }, StandardCharsets.UTF_8, output);
+        assertEquals("base?k=" + java.net.URLEncoder.encode(value, StandardCharsets.UTF_8), output.toString());
+        assertTrue(output.capacity() < output.length() * 1.1, () -> "capacity " + output.capacity() + " for " + output.length());
+
+        output.setLength(0);
+        final String prefix = "key +".repeat(1024) + "end";
+        final String malformed = prefix + "é\ud800";
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.encode(new Object[] { "k", malformed }, StandardCharsets.UTF_8, output));
+        assertEquals("k=" + java.net.URLEncoder.encode(prefix, StandardCharsets.UTF_8), output.toString());
+    }
+
+    @Test
+    public void safeFormTextCanBeReusedAndUnsafeTextIsStillEscaped() {
+        final String plain = "A-z.*_012".repeat(2048);
+        assertSame(plain, URLEncodedUtil.encode(plain));
+        assertSame(plain, URLEncodedUtil.encode((Object) plain, StandardCharsets.UTF_16));
+        assertEquals(plain + "%2B%25+%7E", URLEncodedUtil.encode(plain + "+% ~"));
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.encode(plain + "\ud800"));
+    }
+
+    @Test
+    public void latin1EncodesEveryByteWithoutWritingAPartialInvalidRun() {
+        final StringBuilder input = new StringBuilder();
+        for (int i = 0; i < 256; i++) {
+            input.append((char) i);
+        }
+        final Charset latin1 = StandardCharsets.ISO_8859_1;
+        final String value = input.toString();
+        final String query = URLEncodedUtil.encode(new Object[] { "q", value }, latin1);
+        assertEquals("q=" + java.net.URLEncoder.encode(value, latin1), query);
+        assertEquals(value, URLEncodedUtil.decode(query, latin1).get("q"));
+
+        final StringBuilder prefix = new StringBuilder();
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> URLEncodedUtil.encode(new Object[] { "q", "x\u00e9/\u0100" }, latin1, prefix));
+        assertTrue(failure.getCause() instanceof java.nio.charset.UnmappableCharacterException);
+        assertEquals("q=x", prefix.toString());
+    }
+
+    @Test
+    public void alternatingLatin1RunsDoNotAllocateABufferPerCharacter() {
+        if (!(java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean allocations)
+                || !allocations.isThreadAllocatedMemorySupported() || !allocations.isThreadAllocatedMemoryEnabled()) {
+            return;
+        }
+
+        final int count = 32 * 1024;
+        final Object[] params = { "q", "x\u00e9".repeat(count) };
+        final StringBuilder destination = new StringBuilder(2 + 4 * count);
+        URLEncodedUtil.encode(params, StandardCharsets.ISO_8859_1, destination);
+        destination.setLength(0);
+        final long start = allocations.getCurrentThreadAllocatedBytes();
+        URLEncodedUtil.encode(params, StandardCharsets.ISO_8859_1, destination);
+        final long bytes = allocations.getCurrentThreadAllocatedBytes() - start;
+        assertEquals("q=" + "x%E9".repeat(count), destination.toString());
+        assertTrue(bytes < 4L * count, () -> "Escaping " + count + " single-byte runs allocated " + bytes + " bytes");
+    }
+
+    @Test
+    public void latin1EscapesDecodeAsSingleBytesAndPlusAlwaysRepresentsASpace() {
+        final StringBuilder query = new StringBuilder("q=+");
+        final StringBuilder expected = new StringBuilder(" ");
+        for (int i = 0; i < 256; i++) {
+            query.append('%').append(Character.forDigit(i >>> 4, 16)).append(Character.forDigit(i & 15, 16));
+            expected.append((char) i);
+        }
+        assertEquals(expected.toString(), URLEncodedUtil.decode(query.toString(), StandardCharsets.ISO_8859_1).get("q"));
+        assertEquals(expected.toString(), URLEncodedUtil.decodeLenient(query.toString(), StandardCharsets.ISO_8859_1).get("q"));
+        assertEquals(" A+ ", URLEncodedUtil.decode("q=+%00%41%00%2B+", StandardCharsets.UTF_16BE).get("q"));
+    }
+
+    @Test
+    public void longEscapedValuesDoNotRequireACopyOfTheEncodedField() {
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (!(bean instanceof com.sun.management.ThreadMXBean allocations) || !allocations.isThreadAllocatedMemorySupported()
+                || !allocations.isThreadAllocatedMemoryEnabled()) {
+            return;
+        }
+
+        final int count = 256 * 1024;
+        final String query = "q=" + "%41".repeat(count);
+        URLEncodedUtil.decode(query);
+        final long start = allocations.getCurrentThreadAllocatedBytes();
+        final String result = URLEncodedUtil.decode(query).get("q");
+        final long bytes = allocations.getCurrentThreadAllocatedBytes() - start;
+        assertEquals("A".repeat(count), result);
+        // Even with compact strings disabled, a builder and decoded result fit within this bound.
+        assertTrue(bytes < 5L * count, () -> "Decoding " + count + " escaped ASCII characters allocated " + bytes + " bytes");
+    }
+
+    @Test
+    public void appendAfterQuestionMarkInsideQueryValue() {
+        assertEquals("/search?q=?&page=2#top", URLEncodedUtil.encode("/search?q=?#top", Map.of("page", 2)));
+        assertEquals("/search?page=2#top", URLEncodedUtil.encode("/search?#top", Map.of("page", 2)));
+        assertEquals("/search?q=1&page=2", URLEncodedUtil.encode("/search?q=1&", Map.of("page", 2)));
+    }
 
     @Data
     public static class User {

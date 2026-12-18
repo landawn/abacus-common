@@ -262,7 +262,8 @@ public class ByteSummaryStatistics implements ByteConsumer {
      * Returns the arithmetic mean of values recorded, or zero if no values
      * have been recorded.
      *
-     * <p>The average is calculated as a {@code double} to preserve precision.</p>
+     * <p>The sum and count are converted to {@code double} before division.
+     * Values above 2<sup>53</sup> in magnitude can lose precision during this conversion.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

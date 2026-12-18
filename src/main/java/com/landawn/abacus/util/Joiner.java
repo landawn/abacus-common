@@ -113,6 +113,7 @@ import com.landawn.abacus.util.u.Optional;
  * // Result: "hello | world"
  *
  * // Bean property joining
+ * record Person(String name, int age, String title) {}
  * Person person = new Person("John", 30, "Engineer");
  * String info = Joiner.with(", ")
  *                     .appendBean(person)
@@ -124,7 +125,7 @@ import com.landawn.abacus.util.u.Optional;
  *     for (int i = 0; i < 1000; i++) {
  *         joiner.append(i);
  *     }
- *     return joiner.toString();
+ *     String numbers = joiner.toString();
  * }
  * }</pre>
  *
@@ -181,14 +182,6 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Call {@link #close()} or use try-with-resources when buffer reuse is enabled</li>
  *   <li>When buffer reuse is enabled, the internal buffer is recycled after {@link #toString()}</li>
  *   <li>Consider buffer reuse for operations with many small strings</li>
- * </ul>
- *
- * <p><b>Comparison with Alternatives:</b></p>
- * <ul>
- *   <li><b>vs Java 8 Collectors.joining():</b> More flexible with prefix/suffix and {@code null} handling</li>
- *   <li><b>vs StringBuilder:</b> Higher-level API with automatic separator management</li>
- *   <li><b>vs String.join():</b> More configuration options and type support</li>
- *   <li><b>vs Google Guava Joiner:</b> Similar API with additional bean and map support</li>
  * </ul>
  *
  * <p><b>Integration Points:</b></p>
@@ -744,7 +737,7 @@ public final class Joiner implements Closeable {
         assertNotClosed();
 
         if (element != null || !skipNulls) {
-            prepareBuilder().append(format(element));
+            appendString(prepareBuilder(), element);
         }
 
         return this;
@@ -753,7 +746,8 @@ public final class Joiner implements Closeable {
     /**
      * Appends a CharSequence to the joiner.
      * If the CharSequence is {@code null}, it will be handled according to the skipNulls and useForNull settings.
-     * If trimBeforeAppend or stripBeforeAppend is enabled, the CharSequence will be converted to a string and processed before appending.
+     * The selected {@link #trimBeforeAppend()} or {@link #stripBeforeAppend()} mode applies to
+     * the sequence's contents, including when it is a {@link StringBuilder}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -766,14 +760,19 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner append(final CharSequence element) throws IllegalStateException {
+        if (element instanceof StringBuilder builder) {
+            return append(builder);
+        } else if (element instanceof String text) {
+            return append(text);
+        }
+
         assertNotClosed();
 
         if (element != null || !skipNulls) {
             // Render before prepareBuilder(): that call commits the element separator, and a foreign
             // CharSequence's toString() may throw, which would leave a dangling separator behind.
-            final String rendered = format(element);
-
-            prepareBuilder().append(rendered);
+            final String rendered = element == null ? null : element.toString();
+            appendString(prepareBuilder(), rendered);
         }
 
         return this;
@@ -781,7 +780,8 @@ public final class Joiner implements Closeable {
 
     /**
      * Appends a subsequence of the specified CharSequence to the joiner.
-     * Characters from start (inclusive) to end (exclusive) will be appended.
+     * The joiner selects the range from {@code start} (inclusive) to {@code end} (exclusive)
+     * before applying {@link #trimBeforeAppend()} or {@link #stripBeforeAppend()}, if enabled.
      * If the CharSequence is {@code null}, it will be handled according to the skipNulls and useForNull settings.
      *
      * <p><b>Usage Examples:</b></p>
@@ -811,16 +811,13 @@ public final class Joiner implements Closeable {
             if (element == null) {
                 prepareBuilder().append(nullText);
             } else {
-                // Validate AND materialize BEFORE prepareBuilder(): that call commits the element separator.
-                // Range validation alone is not enough - StringBuilder.append(CharSequence, int, int) pulls the
-                // characters through the foreign charAt(), so a CharSequence that throws mid-copy would leave the
-                // separator plus a partial element behind. Copying the sub-range first keeps the buffer consistent.
+                // Validate before prepareBuilder() commits the element separator.
                 N.checkFromToIndex(start, end, element.length());
 
-                if (!trimBeforeAppend && !stripBeforeAppend && (element instanceof String || element instanceof StringBuilder)) {
-                    // Final JDK types cannot throw mid-copy once bounds are checked; append directly without substring allocation.
-                    prepareBuilder().append(element, start, end);
+                if (element instanceof String || element instanceof StringBuilder) {
+                    appendRange(prepareBuilder(), element, start, end);
                 } else {
+                    // Materialize first. A foreign subSequence() or toString() can throw.
                     final CharSequence subSequence = element.subSequence(start, end);
                     final String rendered = trimBeforeAppend || stripBeforeAppend ? format(subSequence) : subSequence.toString();
 
@@ -854,10 +851,8 @@ public final class Joiner implements Closeable {
         if (element != null || !skipNulls) {
             if (element == null) {
                 prepareBuilder().append(nullText);
-            } else if (trimBeforeAppend || stripBeforeAppend) {
-                prepareBuilder().append(format(element));
             } else {
-                prepareBuilder().append(element);
+                appendRange(prepareBuilder(), element, 0, element.length());
             }
         }
 
@@ -866,7 +861,7 @@ public final class Joiner implements Closeable {
 
     /**
      * Appends an Object to the joiner.
-     * The object is rendered with {@link N#toString(Object)}, which is <i>not</i> the same as calling
+     * The object is rendered with {@link N#toString(Object) N.toString}, which is <i>not</i> the same as calling
      * {@code toString()} on it: arrays are rendered element-wise ({@code new int[] {1, 2}} becomes
      * {@code "[1, 2]"} rather than {@code "[I@1b6d3586"}) and a {@link java.util.Collection} is rendered as
      * {@code "[a, b]"}. Every other type falls back to its own {@code toString()}.
@@ -884,7 +879,7 @@ public final class Joiner implements Closeable {
      * @param element the Object to append, may be null
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public Joiner append(final Object element) throws IllegalStateException { // Note: DO NOT remove/update this method because it also protects append(boolean/char/int/long/float/double) from NullPointerException.
         assertNotClosed();
@@ -892,9 +887,9 @@ public final class Joiner implements Closeable {
         if (element != null || !skipNulls) {
             // Render before prepareBuilder(): that call commits the element separator, and the element's own
             // toString() may throw, which would leave a dangling separator behind.
-            final String rendered = toString(element);
+            final String rendered = element == null || element instanceof String ? (String) element : N.toString(element);
 
-            prepareBuilder().append(rendered);
+            appendString(prepareBuilder(), rendered);
         }
 
         return this;
@@ -915,15 +910,11 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendIfNotNull(final Object element) throws IllegalStateException {
-        assertNotClosed();
-
         if (element != null) {
-            // Render before prepareBuilder() - see append(Object).
-            final String rendered = toString(element);
-
-            prepareBuilder().append(rendered);
+            return append(element);
         }
 
+        assertNotClosed();
         return this;
     }
 
@@ -974,13 +965,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final boolean[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1006,11 +991,12 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        // 5 is the width of "false", an upper bound: an all-true array reserves one unused char per value.
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 5);
         sb.append(a[fromIndex]);
 
         if (isEmptySeparator) {
@@ -1041,13 +1027,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final char[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1073,11 +1053,11 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 1);
 
         if (isEmptySeparator) {
             sb.append(a, fromIndex, toIndex - fromIndex);
@@ -1107,13 +1087,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final byte[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1139,11 +1113,11 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 1);
         sb.append(a[fromIndex]);
 
         if (isEmptySeparator) {
@@ -1174,13 +1148,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final short[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1206,11 +1174,11 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 1);
         sb.append(a[fromIndex]);
 
         if (isEmptySeparator) {
@@ -1241,13 +1209,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final int[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1273,11 +1235,11 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 1);
         sb.append(a[fromIndex]);
 
         if (isEmptySeparator) {
@@ -1308,13 +1270,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final long[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1340,11 +1296,11 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 1);
         sb.append(a[fromIndex]);
 
         if (isEmptySeparator) {
@@ -1375,13 +1331,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final float[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1407,11 +1357,11 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 3);
         sb.append(a[fromIndex]);
 
         if (isEmptySeparator) {
@@ -1442,13 +1392,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final double[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1474,11 +1418,11 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
-        final StringBuilder sb = prepareBuilder();
+        final StringBuilder sb = prepareArrayBuilder(toIndex - fromIndex, 3);
         sb.append(a[fromIndex]);
 
         if (isEmptySeparator) {
@@ -1510,13 +1454,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendAll(final Object[] a) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(a)) {
-            return appendAll(a, 0, a.length);
-        }
-
-        return this;
+        return appendAll(a, 0, a == null ? 0 : a.length);
     }
 
     /**
@@ -1543,7 +1481,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
@@ -1551,7 +1489,7 @@ public final class Joiner implements Closeable {
 
         for (int i = fromIndex; i < toIndex; i++) {
             if (a[i] != null || !skipNulls) {
-                sb = appendRendered(sb, toString(a[i]));
+                sb = appendElement(sb, a[i]);
             }
         }
 
@@ -1572,15 +1510,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final BooleanList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -1607,11 +1538,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
@@ -1628,15 +1555,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final CharList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -1663,11 +1583,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
@@ -1684,15 +1600,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final ByteList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -1719,11 +1628,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
@@ -1740,15 +1645,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final ShortList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -1775,11 +1673,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
@@ -1796,15 +1690,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final IntList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -1831,11 +1718,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
@@ -1852,15 +1735,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final LongList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -1887,11 +1763,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
@@ -1909,15 +1781,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final FloatList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -1945,11 +1810,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
@@ -1967,15 +1828,8 @@ public final class Joiner implements Closeable {
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed
      */
-    @SuppressWarnings("deprecation")
     public Joiner appendAll(final DoubleList c) throws IllegalStateException {
-        assertNotClosed();
-
-        if (N.notEmpty(c)) {
-            return appendAll(c.internalArray(), 0, c.size());
-        }
-
-        return this;
+        return appendAll(c, 0, c == null ? 0 : c.size());
     }
 
     /**
@@ -2003,17 +1857,16 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            return this;
-        }
-
-        return appendAll(c.internalArray(), fromIndex, toIndex);
+        return fromIndex == toIndex ? this : appendAll(c.internalArray(), fromIndex, toIndex);
     }
 
     /**
      * Appends all elements from a Collection to the joiner.
      * Each element is appended in sequence, separated by the configured separator.
      * Null elements are handled according to skipNulls and useForNull settings.
+     * Repeated strings, boxed primitives and nulls in a {@link Multiset} or a
+     * {@link java.util.Collections#nCopies(int, Object)} list may be rendered in batches.
+     * A custom {@code toString()} is called once per occurrence.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2067,8 +1920,13 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
+        }
+
+        final Collection<?> source = N.occurrenceSource(c);
+        if (N.hasCompactOccurrences(source)) {
+            return appendCompact(source, fromIndex, toIndex - fromIndex);
         }
 
         StringBuilder sb = null;
@@ -2078,7 +1936,7 @@ public final class Joiner implements Closeable {
                 final Object e = list.get(i);
 
                 if (e != null || !skipNulls) {
-                    sb = appendRendered(sb, toString(e));
+                    sb = appendElement(sb, e);
                 }
             }
 
@@ -2087,15 +1945,14 @@ public final class Joiner implements Closeable {
 
         final Iterator<?> iter;
 
-        if (c instanceof List) {
+        if (c instanceof List<?> list) {
             // LinkedList walks from the nearer end.
-            iter = ((List<?>) c).listIterator(fromIndex);
+            iter = list.listIterator(fromIndex);
         } else {
-            // A general Collection has no positional access, so the leading `fromIndex` elements must be walked over.
+            // Skip whole runs when the iterator supports batch traversal.
             iter = c.iterator();
-
-            for (int i = 0; i < fromIndex && iter.hasNext(); i++) {
-                iter.next();
+            if (Iterators.advance(iter, fromIndex) < fromIndex) {
+                return this;
             }
         }
 
@@ -2105,7 +1962,7 @@ public final class Joiner implements Closeable {
             final Object e = iter.next();
 
             if (e != null || !skipNulls) {
-                sb = appendRendered(sb, toString(e));
+                sb = appendElement(sb, e);
             }
         }
 
@@ -2130,6 +1987,11 @@ public final class Joiner implements Closeable {
     public Joiner appendAll(final Iterable<?> c) throws IllegalStateException {
         assertNotClosed();
 
+        if (N.occurrenceSource(c) instanceof Collection<?> values && N.hasCompactOccurrences(values)) {
+            // A multiset's size() saturates even when more occurrences follow.
+            return appendCompact(values, 0, Long.MAX_VALUE);
+        }
+
         // Index fast path only for the list classes InternalUtil.isIndexReadable allows (no iterator allocation);
         // every other Iterable, including other RandomAccess lists and ArrayList subclasses, is iterated without
         // calling size().
@@ -2140,7 +2002,7 @@ public final class Joiner implements Closeable {
                 final Object e = list.get(i);
 
                 if (e != null || !skipNulls) {
-                    sb = appendRendered(sb, toString(e));
+                    sb = appendElement(sb, e);
                 }
             }
         } else if (c != null) {
@@ -2148,8 +2010,35 @@ public final class Joiner implements Closeable {
 
             for (final Object e : c) {
                 if (e != null || !skipNulls) {
-                    sb = appendRendered(sb, toString(e));
+                    sb = appendElement(sb, e);
                 }
+            }
+        }
+
+        return this;
+    }
+
+    private Joiner appendCompact(final Collection<?> source, final int fromIndex, long remaining) {
+        final ObjIterator<?> iter = ObjIterator.of(source);
+        if (fromIndex > 0) {
+            Iterators.advance(iter, fromIndex);
+        }
+
+        while (remaining > 0 && iter.hasNext()) {
+            // Read the count captured for this entry before next() advances the cursor.
+            final long run = Math.min(remaining, iter.repeatedPrefixSize());
+            final Object element = iter.next();
+            if (run > 1 && (element == null || N.isStringOrBoxedPrimitive(element))) {
+                iter.advanceBatch(run - 1);
+                if (element != null || !skipNulls) {
+                    // A single multiset entry or copies list has an int-sized count.
+                    appendRepeated(toString(element), (int) run);
+                }
+                remaining -= run;
+            } else {
+                // A user-defined renderer can change the joiner or produce different text on each call.
+                append(element);
+                remaining--;
             }
         }
 
@@ -2186,7 +2075,7 @@ public final class Joiner implements Closeable {
                 final T e = list.get(i);
 
                 if (filter.test(e)) {
-                    sb = appendRendered(sb, toString(e));
+                    sb = appendElement(sb, e);
                 }
             }
         } else if (c != null) {
@@ -2197,7 +2086,7 @@ public final class Joiner implements Closeable {
                     continue;
                 }
 
-                sb = appendRendered(sb, toString(e));
+                sb = appendElement(sb, e);
             }
         }
 
@@ -2224,13 +2113,11 @@ public final class Joiner implements Closeable {
 
         if (iterator != null) {
             StringBuilder sb = null;
-            Object e = null;
-
             while (iterator.hasNext()) {
-                e = iterator.next();
+                final Object e = iterator.next();
 
                 if (e != null || !skipNulls) {
-                    sb = appendRendered(sb, toString(e));
+                    sb = appendElement(sb, e);
                 }
             }
         }
@@ -2264,16 +2151,14 @@ public final class Joiner implements Closeable {
 
         if (iterator != null) {
             StringBuilder sb = null;
-            T e = null;
-
             while (iterator.hasNext()) {
-                e = iterator.next();
+                final T e = iterator.next();
 
                 if (!filter.test(e)) {
                     continue;
                 }
 
-                sb = appendRendered(sb, toString(e));
+                sb = appendElement(sb, e);
             }
         }
 
@@ -2298,7 +2183,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final boolean value) throws IllegalStateException {
-        appendEntryPrefix(format(key)).append(value);
+        appendStringKey(key).append(value);
 
         return this;
     }
@@ -2321,7 +2206,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final char value) throws IllegalStateException {
-        appendEntryPrefix(format(key)).append(value);
+        appendStringKey(key).append(value);
 
         return this;
     }
@@ -2344,7 +2229,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final int value) throws IllegalStateException {
-        appendEntryPrefix(format(key)).append(value);
+        appendStringKey(key).append(value);
 
         return this;
     }
@@ -2367,7 +2252,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final long value) throws IllegalStateException {
-        appendEntryPrefix(format(key)).append(value);
+        appendStringKey(key).append(value);
 
         return this;
     }
@@ -2390,7 +2275,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final float value) throws IllegalStateException {
-        appendEntryPrefix(format(key)).append(value);
+        appendStringKey(key).append(value);
 
         return this;
     }
@@ -2413,7 +2298,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final double value) throws IllegalStateException {
-        appendEntryPrefix(format(key)).append(value);
+        appendStringKey(key).append(value);
 
         return this;
     }
@@ -2440,10 +2325,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final String value) throws IllegalStateException {
-        final String renderedKey = format(key);
-        final String renderedValue = format(value);
-
-        appendEntryPrefix(renderedKey).append(renderedValue);
+        appendString(appendStringKey(key), value);
 
         return this;
     }
@@ -2466,12 +2348,19 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final CharSequence value) throws IllegalStateException {
+        if (value instanceof StringBuilder builder) {
+            return appendEntry(key, builder);
+        } else if (value == null || value instanceof String) {
+            return appendEntry(key, (String) value);
+        }
+
         // Render both halves before prepareBuilder(): that call commits the element separator, and a foreign
         // CharSequence's toString() may throw, which would leave "<separator><key><keyValueDelimiter>" behind.
+        assertNotClosed();
         final String renderedKey = format(key);
-        final String renderedValue = format(value);
+        final String renderedValue = value.toString();
 
-        appendEntryPrefix(renderedKey).append(renderedValue);
+        appendString(appendEntryPrefix(renderedKey), renderedValue);
 
         return this;
     }
@@ -2494,18 +2383,11 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final StringBuilder value) throws IllegalStateException {
-        final String renderedKey = format(key);
-
+        final StringBuilder target = appendStringKey(key);
         if (value == null) {
-            appendEntryPrefix(renderedKey).append(nullText);
-        } else if (trimBeforeAppend || stripBeforeAppend) {
-            // Render before appendEntryPrefix() commits the element separator - see appendRendered(..).
-            final String renderedValue = format(value);
-
-            appendEntryPrefix(renderedKey).append(renderedValue);
+            target.append(nullText);
         } else {
-            // No formatting to apply, so the value goes straight in without an intermediate String.
-            appendEntryPrefix(renderedKey).append(value);
+            appendRange(target, value, 0, value.length());
         }
 
         return this;
@@ -2514,7 +2396,7 @@ public final class Joiner implements Closeable {
     /**
      * Appends a key-value pair with an Object value to the joiner.
      * The key and value are separated by the configured keyValueDelimiter.
-     * The value is rendered with {@link N#toString(Object)} (arrays and collections are rendered element-wise,
+     * The value is rendered with {@link N#toString(Object) N.toString} (arrays and collections are rendered element-wise,
      * not with {@code Object.toString()}); like the key, that rendering is then formatted according to the
      * trimBeforeAppend and stripBeforeAppend settings. A {@code null} key or value is rendered using the configured
      * {@code null} text, never skipped.
@@ -2532,11 +2414,17 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     public Joiner appendEntry(final String key, final Object value) throws IllegalStateException {
-        // Render both halves before prepareBuilder() - see appendEntry(String, CharSequence).
-        final String renderedKey = format(key);
-        final String renderedValue = toString(value);
+        if (value == null || value instanceof String) {
+            return appendEntry(key, (String) value);
+        }
 
-        appendEntryPrefix(renderedKey).append(renderedValue);
+        assertNotClosed();
+        // A user renderer can change the formatting flags or throw. Format the key first
+        // and obtain the value text before committing the separator.
+        final String renderedKey = format(key);
+        final String renderedValue = N.toString(value);
+
+        appendString(appendEntryPrefix(renderedKey), renderedValue);
 
         return this;
     }
@@ -2630,7 +2518,7 @@ public final class Joiner implements Closeable {
 
         N.checkFromToIndex(fromIndex, toIndex, m == null ? 0 : m.size());
 
-        if (N.isEmpty(m) || fromIndex == toIndex) {
+        if (fromIndex == toIndex) {
             return this;
         }
 
@@ -2698,7 +2586,8 @@ public final class Joiner implements Closeable {
     /**
      * Appends entries from a Map that satisfy the given key-value filter predicate.
      * Only entries whose key and value pass the filter test are appended.
-     * Each entry is formatted as key-value pair using the configured separators.
+     * The joiner renders the same key and value passed to the predicate. Replacing a map value
+     * in the predicate does not change which value is appended for that entry.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2728,11 +2617,12 @@ public final class Joiner implements Closeable {
         StringBuilder sb = null;
 
         for (final Map.Entry<K, V> entry : m.entrySet()) {
-            if (!filter.test(entry.getKey(), entry.getValue())) {
-                continue;
-            }
+            final K key = entry.getKey();
+            final V value = entry.getValue();
 
-            sb = appendRenderedEntry(sb, toString(entry.getKey()), toString(entry.getValue()));
+            if (filter.test(key, value)) {
+                sb = appendRenderedEntry(sb, toString(key), toString(value));
+            }
         }
 
         return this;
@@ -2866,7 +2756,8 @@ public final class Joiner implements Closeable {
      * {@link #appendBean(Object, boolean, Set)} with {@code ignoreNullProperty = true}; that overload's
      * set lists properties to exclude, rather than properties to select:</p>
      * <pre>{@code
-     * // Person { name = "John", age = null, city = "NYC" }
+     * record Person(String name, Integer age, String city) {}
+     * Person person = new Person("John", null, "NYC");
      * Joiner.with(", ").appendBean(person).toString();
      * // "name=John, city=NYC"                      -- null age skipped
      * Joiner.with(", ").appendBean(person, Arrays.asList("name", "age", "city")).toString();
@@ -2877,7 +2768,8 @@ public final class Joiner implements Closeable {
      * @param selectPropNames collection of property names to include; if {@code null} or empty, no properties are
      *            appended (an intentional "null = nothing" carve-out — see the note above). Every name must be a
      *            readable property of {@code bean}'s class. All names, including nested paths, are resolved before
-     *            any property values are read or appended.
+     *            any property values are read or appended. Each occurrence of a selected name invokes
+     *            its getter in encounter order, even when the selection stores only a repetition count.
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed. Checked before argument validation.
      * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid bean class
@@ -2903,11 +2795,17 @@ public final class Joiner implements Closeable {
 
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
 
-        final int propCount = selectPropNames.size();
+        final Collection<String> names = N.occurrenceSource(selectPropNames);
+        final boolean compact = N.hasCompactOccurrences(names);
+        final int propCount = compact ? 1 : Math.min(names.size(), 256);
         final List<String> validatedPropNames = new ArrayList<>(propCount);
         final List<PropInfo> resolvedPropInfos = new ArrayList<>(propCount);
+        final IntList counts = compact ? new IntList() : null;
+        final Iterator<String> iter = compact ? ObjIterator.of(names) : names.iterator();
 
-        for (final String propName : selectPropNames) {
+        while (iter.hasNext()) {
+            final int count = compact ? (int) Iterators.repeatedPrefixSize(iter) : 1;
+            final String propName = iter.next();
             final PropInfo propInfo = beanInfo.getPropInfo(propName);
 
             if (propInfo == null && beanInfo.getPropInfoChain(propName).isEmpty()) {
@@ -2916,17 +2814,23 @@ public final class Joiner implements Closeable {
 
             validatedPropNames.add(propName);
             resolvedPropInfos.add(propInfo);
+            if (compact) {
+                // Retain one lookup per entry, without merging equal names from an identity multiset.
+                counts.add(count);
+                Iterators.advance(iter, count - 1);
+            }
         }
 
         StringBuilder sb = null;
-        Object propValue = null;
 
         for (int i = 0, len = validatedPropNames.size(); i < len; i++) {
             final String propName = validatedPropNames.get(i);
             final PropInfo propInfo = resolvedPropInfos.get(i);
-            propValue = propInfo != null ? propInfo.getPropValue(bean) : beanInfo.getPropValue(bean, propName);
-
-            sb = appendRenderedEntry(sb, format(propName), toString(propValue));
+            final int count = compact ? counts.get(i) : 1;
+            for (int j = 0; j < count; j++) {
+                final Object propValue = propInfo != null ? propInfo.getPropValue(bean) : beanInfo.getPropValue(bean, propName);
+                sb = appendRenderedEntry(sb, format(propName), toString(propValue));
+            }
         }
 
         return this;
@@ -2998,14 +2902,13 @@ public final class Joiner implements Closeable {
         }
 
         StringBuilder sb = null;
-        Object propValue = null;
 
         for (final PropInfo propInfo : beanInfo.propInfoList) {
             if (canonicalIgnored != null && canonicalIgnored.contains(propInfo.name)) {
                 continue;
             }
 
-            propValue = propInfo.getPropValue(bean);
+            final Object propValue = propInfo.getPropValue(bean);
 
             if (propValue != null || !ignoreNullProperty) {
                 sb = appendRenderedEntry(sb, propInfo.name, toString(propValue));
@@ -3069,10 +2972,9 @@ public final class Joiner implements Closeable {
 
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
         StringBuilder sb = null;
-        Object propValue = null;
 
         for (final PropInfo propInfo : beanInfo.propInfoList) {
-            propValue = propInfo.getPropValue(bean);
+            final Object propValue = propInfo.getPropValue(bean);
 
             if (!filter.test(propInfo.name, propValue)) {
                 continue;
@@ -3128,7 +3030,7 @@ public final class Joiner implements Closeable {
      * If n is 0, nothing is appended.
      *
      * <p>The object is rendered exactly as {@link #append(Object)} renders it &mdash; with
-     * {@link N#toString(Object)}, <i>not</i> with a bare {@code Object.toString()} &mdash; so arrays and
+     * {@link N#toString(Object) N.toString}, <i>not</i> with a bare {@code Object.toString()} &mdash; so arrays and
      * collections are rendered element-wise, and the {@link #trimBeforeAppend()}, {@link #stripBeforeAppend()} and
      * {@link #useForNull(String)} settings apply. This method does <b>not</b> honor {@link #skipNulls()}: a
      * {@code null} object is repeated as the configured {@code null} text.</p>
@@ -3149,7 +3051,7 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed. Checked before argument validation.
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #append(Object)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public Joiner repeat(final Object obj, final int n) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
@@ -3208,39 +3110,9 @@ public final class Joiner implements Closeable {
         // `other` being open -- closing ends writing, not reading, and close() preserves the content.
 
         if (other.buffer != null) {
-            final int length = other.buffer.length();
-            final StringBuilder builder = prepareBuilder();
-            final int prefixLength = other.prefix.length();
-
-            if (other == this) {
-                // prepareBuilder() has just appended the separator to this same buffer: copy only the content before it.
-                builder.append(other.buffer, prefixLength, length);
-            } else if (prefixLength == 0) {
-                // append(CharSequence, int, int) copies a StringBuilder source one char at a time; the whole-builder
-                // append below is a bulk array copy.
-                builder.append(other.buffer);
-            } else if (length > prefixLength) {
-                boolean latin1Prefix = true;
-
-                for (int i = 0; i < prefixLength; i++) {
-                    if (other.prefix.charAt(i) > 0xFF) {
-                        latin1Prefix = false;
-                        break;
-                    }
-                }
-
-                if (latin1Prefix) {
-                    // Bulk-copy the whole content, then drop the other Joiner's prefix (another bulk move).
-                    // append(CharSequence, int, int) would copy a StringBuilder source one char at a time.
-                    final int start = builder.length();
-                    builder.append(other.buffer);
-                    builder.delete(start, start + prefixLength);
-                } else {
-                    // A non-Latin-1 prefix must not be copied at all: it would inflate a Latin-1 builder to UTF-16
-                    // even though it is deleted right after. substring() is a bulk copy that compresses the payload.
-                    builder.append(other.buffer.substring(prefixLength, length));
-                }
-            }
+            // Save the old end before prepareBuilder() adds the separator during a self-merge.
+            final int end = other.buffer.length();
+            appendBuilderRange(prepareBuilder(), other.buffer, other.prefix.length(), end);
         } else if (other.latestToStringValue != null) {
             // Once the other Joiner's pooled builder has been released -- by a reuse-mode toString(), or by
             // close() -- its content lives on in latestToStringValue.
@@ -3517,8 +3389,9 @@ public final class Joiner implements Closeable {
                 : (latestToStringValue != null ? (long) latestToStringValue.length() + separator.length() : prefix.length());
         final long requiredLen = baseLen + addedLen;
 
-        if (requiredLen > Integer.MAX_VALUE - 8) {
-            throw new OutOfMemoryError("Required length exceeds implementation limit: " + requiredLen);
+        // The suffix is appended only when materializing the result, but it must fit the same string.
+        if (requiredLen + suffix.length() > N.MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required length exceeds implementation limit: " + (requiredLen + suffix.length()));
         }
 
         // A real allocation failure (legal length, heap exhausted) must leave this joiner as it was, like the
@@ -3588,6 +3461,72 @@ public final class Joiner implements Closeable {
         }
     }
 
+    // Only for String and StringBuilder. Both are final, so the scan cannot invoke user
+    // code after we commit a separator. Keep the configured null text out of this path.
+    private void appendRange(final StringBuilder target, final CharSequence text, int start, int end) {
+        if (trimBeforeAppend) {
+            while (start < end && text.charAt(start) <= ' ') {
+                start++;
+            }
+            while (start < end && text.charAt(end - 1) <= ' ') {
+                end--;
+            }
+        } else if (stripBeforeAppend) {
+            while (start < end && Character.isWhitespace(text.charAt(start))) {
+                start++;
+            }
+            while (start < end && Character.isWhitespace(text.charAt(end - 1))) {
+                end--;
+            }
+        }
+
+        if (text instanceof StringBuilder builder) {
+            appendBuilderRange(target, builder, start, end);
+        } else {
+            target.append(text, start, end);
+        }
+    }
+
+    private static void appendBuilderRange(final StringBuilder target, final StringBuilder source, final int from, final int to) {
+        final int length = to - from;
+        final int omitted = source.length() - length;
+
+        if (omitted == 0) {
+            target.append(source);
+        } else if (target == source || length < 64 || omitted > 32 || source.length() > N.MAX_ARRAY_SIZE - target.length()) {
+            target.append(source, from, to);
+        } else {
+            // StringBuilder copies a range one character at a time. For a long value with
+            // short padding, a bulk copy and a shift are faster. Never copy a wide character
+            // from the discarded padding, as that would inflate an ASCII target to UTF-16.
+            for (int i = 0; i < omitted; i++) {
+                if (source.charAt(i < from ? i : i + length) > 0xff) {
+                    target.append(source, from, to);
+                    return;
+                }
+            }
+
+            final int offset = target.length();
+            target.append(source);
+            target.setLength(offset + to);
+            if (from > 0) {
+                target.delete(offset, offset + from);
+            }
+        }
+    }
+
+    private void appendString(final StringBuilder target, final String text) {
+        if (text == null) {
+            target.append(nullText);
+        } else if (trimBeforeAppend) {
+            Strings.appendTrimmed(target, text);
+        } else if (stripBeforeAppend) {
+            appendRange(target, text, 0, text.length());
+        } else {
+            target.append(text);
+        }
+    }
+
     private String format(final String text) {
         return text == null ? nullText : (stripBeforeAppend ? Strings.strip(text) : (trimBeforeAppend ? text.trim() : text));
     }
@@ -3605,15 +3544,24 @@ public final class Joiner implements Closeable {
     }
 
     /**
-     * Renders a foreign element/value. A closed Joiner is rejected first, for the reason given on
-     * {@link #format(CharSequence)}: this is the single rendering funnel every {@code append}, {@code appendAll},
-     * {@code appendEntry}, {@code appendEntries} and {@code appendBean} path goes through.
+     * Renders an element or value for paths that need its formatted text before appending.
+     * Reject a closed Joiner before invoking user code, as in {@link #format(CharSequence)}.
      * @throws IllegalStateException if this Joiner has been closed
      */
     private String toString(final Object obj) throws IllegalStateException {
         assertNotClosed();
 
         return obj == null ? nullText : format(N.toString(obj));
+    }
+
+    private StringBuilder appendElement(final StringBuilder sb, final Object element) {
+        if (element instanceof String text) {
+            final StringBuilder target = prepareElement(sb);
+            appendString(target, text);
+            return target;
+        }
+
+        return appendRendered(sb, toString(element));
     }
 
     /**
@@ -3631,14 +3579,18 @@ public final class Joiner implements Closeable {
      * @throws IllegalStateException if this Joiner has been closed
      */
     private StringBuilder appendRendered(final StringBuilder sb, final String rendered) throws IllegalStateException {
+        return prepareElement(sb).append(rendered);
+    }
+
+    private StringBuilder prepareElement(final StringBuilder sb) {
         assertNotClosed();
         // Rendering can call this joiner's toString(), returning the cached builder to the pool.
         // Only reuse it while this receiver still owns it; otherwise resume from its saved text.
         if (sb == null || sb != buffer) {
-            return prepareBuilder().append(rendered);
+            return prepareBuilder();
         }
 
-        return isEmptySeparator ? sb.append(rendered) : sb.append(separator).append(rendered);
+        return isEmptySeparator ? sb : sb.append(separator);
     }
 
     /**
@@ -3657,13 +3609,16 @@ public final class Joiner implements Closeable {
         return appendKeyValueDelimiter(appendRendered(sb, key)).append(value);
     }
 
+    // Only for typed values that can be appended without calling user code.
+    private StringBuilder appendStringKey(final String key) {
+        final StringBuilder target = prepareBuilder();
+        appendString(target, key);
+        return appendKeyValueDelimiter(target);
+    }
+
     /**
-     * Starts one key-value element: commits the element separator (through {@link #prepareBuilder()}), appends
-     * the already-rendered key and the key-value delimiter, and hands back the builder positioned for the value.
-     *
-     * <p>The caller then appends the value with whichever {@link StringBuilder} overload matches its static
-     * type, which keeps the primitive and {@code StringBuilder} paths free of an intermediate {@code String}.
-     * {@code renderedKey} must already be rendered, because this call commits the element separator.</p>
+     * Starts an entry after rendering both parts. User code can change the joiner's formatting
+     * or throw, so the key must be formatted before rendering a foreign value.
      *
      * @param renderedKey the fully rendered key text
      * @return the builder to append the value to
@@ -3675,6 +3630,19 @@ public final class Joiner implements Closeable {
 
     private StringBuilder appendKeyValueDelimiter(final StringBuilder sb) {
         return isEmptyKeyValueDelimiter ? sb : sb.append(keyValueDelimiter);
+    }
+
+    // Reserve the separators and a width for each value. Numeric and char arrays pass the shortest
+    // rendering (one char, or three for floating point, as even NaN needs three), so they never
+    // over-reserve; boolean arrays pass 5 ("false"), so true values over-reserve by one char each.
+    private StringBuilder prepareArrayBuilder(final int count, final int width) {
+        final StringBuilder sb = prepareBuilder();
+        final long length = sb.length() + (long) count * width + (long) (count - 1) * separator.length();
+        if (length > sb.capacity() && length <= N.MAX_ARRAY_SIZE) {
+            sb.ensureCapacity((int) length);
+        }
+
+        return sb;
     }
 
     /**

@@ -23,6 +23,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.xml.sax.InputSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.ParserFactory;
@@ -36,6 +37,88 @@ import com.landawn.abacus.util.TypeReference;
 public class SheetTypeTest extends TestBase {
 
     private SheetType<String, String, Integer> sheetType;
+
+    public static final class EncodedSheet {
+        @JsonXmlField(type = "Sheet<BooleanChar,BooleanInt,Base64Encoded>")
+        public Sheet<Boolean, Boolean, byte[]> data;
+    }
+
+    @Test
+    public void namedHandlersApplyToBothKeySetsRepeatedLabelsAndCells() {
+        final EncodedSheet holder = new EncodedSheet();
+        holder.data = Sheet.rows(List.of(true, false), List.of(false, true), new byte[][][] { { { 1, 2 }, { 3 } }, { {}, null } });
+        final Type<Sheet<Boolean, Boolean, byte[]>> type = Type.of("Sheet<BooleanChar,BooleanInt,Base64Encoded>");
+        final String text = type.stringOf(holder.data);
+
+        assertEquals("{\"rowKeySet\": [\"Y\", \"N\"], \"columnKeySet\": [\"0\", \"1\"], \"columns\": {\"0\": [\"AQI=\", \"\"], \"1\": [\"Aw==\", null]}}",
+                text);
+        assertEncodedCells(type.valueOf(text));
+
+        final var parser = ParserFactory.createJsonParser();
+        assertEquals("{\"data\": " + text + "}", parser.serialize(holder));
+        final String withTypes = parser.serialize(holder, JsonSerConfig.create().setWriteColumnType(true).setWriteRowColumnKeyType(true));
+        assertTrue(withTypes.contains("\"rowKeyType\": \"BooleanChar\""));
+        assertTrue(withTypes.contains("\"columnKeyType\": \"BooleanInt\""));
+        assertTrue(withTypes.contains("\"columnTypes\": [\"Base64Encoded\", \"Base64Encoded\"]"));
+        assertEncodedCells(parser.deserialize(withTypes, EncodedSheet.class).data);
+    }
+
+    private static void assertEncodedCells(final Sheet<Boolean, Boolean, byte[]> sheet) {
+        assertArrayEquals(new byte[] { 1, 2 }, sheet.get(true, false));
+        assertArrayEquals(new byte[] { 3 }, sheet.get(true, true));
+        assertArrayEquals(new byte[0], sheet.get(false, false));
+        assertNull(sheet.get(false, true));
+    }
+
+    @Test
+    public void repeatedBase64LabelsAndNestedCellAliasesRetainEncounterOrder() {
+        final Type<Sheet<String, byte[], List<Boolean>>> type = Type.of("Sheet<String,Bytes,List<BooleanChar>>");
+        final Sheet<String, byte[], List<Boolean>> source = Sheet.columns(List.of("row"), List.of(new byte[] { 1 }, new byte[] { 1 }),
+                List.of(List.of(List.of(true, false)), List.of(List.of(false))));
+        final String text = type.stringOf(source);
+        assertTrue(text.contains("\"columns\": {\"AQ==\": [[\"Y\", \"N\"]], \"AQ==\": [[\"N\"]]}"));
+        final Sheet<String, byte[], List<Boolean>> parsed = type.valueOf(text);
+        final List<byte[]> keys = new ArrayList<>(parsed.columnKeySet());
+        assertNotSame(keys.get(0), keys.get(1));
+        assertArrayEquals(keys.get(0), keys.get(1));
+        assertEquals(List.of(true, false), parsed.get("row", keys.get(0)));
+        assertEquals(List.of(false), parsed.get("row", keys.get(1)));
+    }
+
+    public enum Status {
+        FIRST {
+            @Override
+            public int code() {
+                return 4;
+            }
+        },
+        SECOND;
+
+        public int code() {
+            return 7;
+        }
+    }
+
+    @Test
+    public void numericEnumHandlersIncludeConstantSpecificSubclasses() {
+        final String name = Status.class.getCanonicalName();
+        final Type<Sheet<Status, Status, Status>> type = Type.of("Sheet<" + name + "(ORDINAL)," + name + "(CODE)," + name + "(CODE)>");
+        final Sheet<Status, Status, Status> source = Sheet.rows(List.of(Status.SECOND), List.of(Status.FIRST), new Status[][] { { Status.SECOND } });
+        final String text = type.stringOf(source);
+        assertEquals("{\"rowKeySet\": [1], \"columnKeySet\": [4], \"columns\": {\"4\": [7]}}", text);
+        assertEquals(source, type.valueOf(text));
+    }
+
+    @Test
+    public void declaredCellsKeepRawFallbackAndCircularReferencePolicy() {
+        final Sheet<String, String, Object> sheet = Sheet.rows(List.of("r"), List.of("c"), new Object[][] { { "raw" } });
+        final Type<Sheet<String, String, Object>> type = Type.of("Sheet<String,String,Base64Encoded>");
+        assertEquals(ParserFactory.createJsonParser().serialize(sheet), type.stringOf(sheet));
+        sheet.set("r", "c", sheet);
+        assertThrows(ParsingException.class, () -> type.stringOf(sheet));
+        sheet.set("r", "c", new byte[] { 1 });
+        assertTrue(type.stringOf(sheet).contains("\"c\": [\"AQ==\"]"));
+    }
 
     @BeforeEach
     public void setUp() {

@@ -58,6 +58,20 @@ public class ExcelUtilCsvShapeTest extends TestBase {
 
     @ParameterizedTest
     @EnumSource(ExcelFormat.class)
+    public void sparseMixedCellsKeepTheirOriginalColumnPositions(final ExcelFormat format) throws Exception {
+        final File file = workbook(format, sheet -> {
+            final var row = sheet.createRow(0);
+            row.createCell(7).setCellFormula("C1+1");
+            row.createCell(1).setCellValue("x,y");
+            row.createCell(2).setCellValue(5);
+            row.createCell(4).setBlank();
+            row.createCell(5).setCellValue(true);
+        });
+        assertEquals("\"\",\"x,y\",\"5\",\"\",\"\",true,\"\",\"C1+1\"", export(file, null));
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExcelFormat.class)
     public void widerReplacementHeadersPadDataAndKeepNullAndEmptyLabels(final ExcelFormat format) throws Exception {
         final File file = workbook(format, sheet -> {
             sheet.createRow(0).createCell(0).setCellValue("old");

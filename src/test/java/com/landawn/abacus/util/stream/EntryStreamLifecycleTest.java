@@ -10,19 +10,20 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map.Entry;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import com.landawn.abacus.util.Fn;
+import com.landawn.abacus.util.Duration;
 import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.N;
 
@@ -37,6 +38,25 @@ public class EntryStreamLifecycleTest extends EntryStreamTestSupport {
         EntryStream<String, Integer> stream = EntryStream.of(testMap).onClose(() -> closed.set(true));
         stream.close();
         assertTrue(closed.get());
+    }
+
+    @Test
+    public void negativeDelayReleasesMapAndPreservesCloseFailure() {
+        final AtomicInteger closes = new AtomicInteger();
+        final IllegalStateException closeFailure = new IllegalStateException("closing");
+        final EntryStream<String, Integer> stream = EntryStream.of(testMap).onClose(() -> {
+            closes.incrementAndGet();
+            throw closeFailure;
+        });
+
+        Assertions.assertSame(stream, stream.delay(Duration.ofMillis(0)));
+        Assertions.assertSame(testMap, stream._map);
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> stream.delay(Duration.ofMillis(-1)));
+        Assertions.assertArrayEquals(new Throwable[] { closeFailure }, failure.getSuppressed());
+        assertTrue(stream.isClosed());
+        Assertions.assertNull(stream._map);
+        stream.close();
+        assertEquals(1, closes.get());
     }
 
     @Test
@@ -61,6 +81,49 @@ public class EntryStreamLifecycleTest extends EntryStreamTestSupport {
         stream.close();
 
         Assertions.assertThrows(IllegalStateException.class, stream::values);
+    }
+
+    @Test
+    public void flatMapKeyAndValueRejectTheirOwnEntriesBeforeWrappingTheInnerStream() {
+        final AtomicInteger closes = new AtomicInteger();
+        final AtomicReference<EntryStream<Object, Integer>> keys = new AtomicReference<>();
+        keys.set(EntryStream.of("a", 1).onClose(closes::incrementAndGet).flatMapKey(k -> keys.get().entries()));
+        final IllegalStateException keyFailure = assertThrows(IllegalStateException.class, keys.get()::toList);
+        assertEquals("Cannot flatMap a stream into itself", keyFailure.getMessage());
+        assertEquals(1, closes.get());
+
+        final AtomicReference<EntryStream<String, Object>> values = new AtomicReference<>();
+        values.set(EntryStream.of("a", 1).onClose(closes::incrementAndGet).flatMapValue((k, v) -> values.get().entries().parallel(2)));
+        final IllegalStateException valueFailure = assertThrows(IllegalStateException.class, values.get()::toList);
+        assertEquals("Cannot flatMap a stream into itself", valueFailure.getMessage());
+        assertEquals(2, closes.get());
+    }
+
+    @Test
+    public void flatMapKeyAndValueRejectTheParentAndSharedIteratorViews() {
+        final AtomicInteger closes = new AtomicInteger();
+        final EntryStream<String, Integer> byKey = EntryStream.of(Map.of("a", 1, "b", 2)).onClose(closes::incrementAndGet);
+        final EntryStream<Object, Integer> keys = byKey.flatMapKey((k, v) -> byKey.entries().parallel(2));
+        assertThrows(IllegalStateException.class, keys::count);
+        assertEquals(1, closes.get());
+
+        final EntryStream<String, Integer> byValue = EntryStream.of("a", 1, "b", 2).onClose(closes::incrementAndGet);
+        final EntryStream<String, Object> values = byValue.flatMapValue(v -> byValue.entries());
+        assertThrows(IllegalStateException.class, values::count);
+        assertEquals(2, closes.get());
+    }
+
+    @Test
+    public void parallelFlatMapKeyRejectsAnExpansionReadingItsOwnResult() {
+        final AtomicInteger closes = new AtomicInteger();
+
+        for (final EntryStream<String, Integer> input : List.of(EntryStream.of("a", 1, "b", 2), EntryStream.of(Map.of("a", 1, "b", 2)))) {
+            final AtomicReference<EntryStream<Object, Integer>> ref = new AtomicReference<>();
+            ref.set(input.parallel(2).onClose(closes::incrementAndGet).flatMapKey(k -> ref.get().entries()));
+            assertThrows(IllegalStateException.class, ref.get()::toList);
+        }
+
+        assertEquals(2, closes.get());
     }
 
     /**

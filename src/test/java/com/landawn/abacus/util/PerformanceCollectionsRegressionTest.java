@@ -36,19 +36,21 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
 
     @Test
     public void duplicateCompositeKeysReuseUnretainedCandidates() throws Exception {
+        runAllocationProbe(DuplicateKeyAllocationProcess.class);
+    }
+
+    private static void runAllocationProbe(final Class<?> probe) throws Exception {
         allocated(() -> {
         }); // Skip consistently if this VM cannot report thread allocation.
-        // Concrete Mockito mocks instrument Object.equals for the rest of the suite, adding
-        // dispatch allocations to array-key comparisons. Measure production code in a fresh VM.
+        // Inline mocks and coverage instrumentation can change the cost of JDK calls
+        // (for example, comparing keys or returning List.of()). Isolate production allocations.
         final String executable = java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString();
         final String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        final java.nio.file.Path output = java.nio.file.Files.createTempFile("dedup-allocation-", ".log");
+        final java.nio.file.Path output = java.nio.file.Files.createTempFile(probe.getSimpleName(), ".log");
         Process process = null;
         try {
-            process = new ProcessBuilder(executable, "-cp", classpath, DuplicateKeyAllocationProcess.class.getName()).redirectErrorStream(true)
-                    .redirectOutput(output.toFile())
-                    .start();
-            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "allocation probe did not terminate");
+            process = new ProcessBuilder(executable, "-cp", classpath, probe.getName()).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), probe.getSimpleName() + " did not terminate");
             assertEquals(0, process.exitValue(), java.nio.file.Files.readString(output));
         } finally {
             if (process != null && process.isAlive()) {
@@ -377,6 +379,8 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
                         }
                         return value;
                     }) : Observer.of(List.of(1, 2, 1)).distinct();
+            // Capture the chain while it is still attached, so we can inspect the released state directly.
+            final Object head = observer.dispatcher.downDispatcher;
             final CountDownLatch terminal = new CountDownLatch(1);
             final List<Integer> values = new ArrayList<>();
             final AtomicReference<Exception> error = new AtomicReference<>();
@@ -386,7 +390,8 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
             }, terminal::countDown);
             assertTrue(terminal.await(5, TimeUnit.SECONDS));
             synchronized (field(observer, "eventGate")) {
-                Object dispatcher = observer.dispatcher;
+                assertNull(observer.dispatcher.downDispatcher);
+                Object dispatcher = head;
                 boolean found = false;
                 while (dispatcher != null) {
                     try {
@@ -415,6 +420,7 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
             final CountDownLatch stopped = new CountDownLatch(1);
             final java.util.concurrent.atomic.AtomicInteger terminalCalls = new java.util.concurrent.atomic.AtomicInteger();
             final Observer<Integer> observer = mode == 1 ? Observer.of(List.of(1)).distinct() : Observer.of(List.of(1)).distinctBy(value -> value);
+            final Object distinct = observer.dispatcher.downDispatcher;
             observer.observe(value -> {
                 Thread.currentThread().setUncaughtExceptionHandler((thread, failure) -> {
                     uncaught.set(failure);
@@ -437,7 +443,7 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
             assertSame(fatal, uncaught.get());
             assertEquals(mode == 0 ? 0 : 1, terminalCalls.get());
             synchronized (field(observer, "eventGate")) {
-                final Object distinct = field(observer.dispatcher, "downDispatcher");
+                assertNull(observer.dispatcher.downDispatcher);
                 assertNull(field(distinct, "set"), "fatal cleanup must release the distinct table");
             }
         }
@@ -519,13 +525,28 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
         columns.put("a", List.of(1, 2, 3));
         columns.put("b", List.of(4));
         assertEquals(List.of(Map.of("a", 1, "b", 4), Map.of("a", 2), Map.of("a", 3)), Maps.transpose(columns));
-        final Map<Integer, Integer> large = new HashMap<>();
-        for (int i = 0; i < 100000; i++) {
-            large.put(i, i);
+        assertEquals(Map.of("first", 1), Maps.filterByKey(map, "first"::equals));
+    }
+
+    @Test
+    public void aSparseFilterDoesNotReserveSpaceForAllInputKeys() throws Exception {
+        runAllocationProbe(SparseMapAllocationProcess.class);
+    }
+
+    public static final class SparseMapAllocationProcess {
+        public static void main(String[] args) {
+            final Map<Integer, Integer> large = new HashMap<>();
+            for (int i = 0; i < 100_000; i++) {
+                large.put(i, i);
+            }
+
+            // Warm the exact lambda call site used in the allocation measurement.
+            final Runnable filter = () -> allocationSink = Maps.filterByKey(large, key -> key == 0);
+            filter.run();
+            final long bytes = allocated(filter);
+            assertEquals(Map.of(0, 0), allocationSink);
+            assertTrue(bytes < 100_000, "a one-entry result should not allocate an input-sized table: " + bytes);
         }
-        Maps.filterByKey(large, key -> key == 0);
-        final long bytes = allocated(() -> allocationSink = Maps.filterByKey(large, key -> key == 0));
-        assertTrue(bytes < 100000, "a one-entry result should not allocate an input-sized table: " + bytes);
     }
 
     @Test
@@ -592,27 +613,7 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
                 value -> Arrays.asList(value, null));
         assertEquals(Arrays.asList(1, null, 2, null), expanded.getColumn("mapped"));
         assertEquals(List.of("a", "a", "b", "b"), expanded.getColumn("v"));
-        allocated(() -> {
-        }); // Skip consistently if this VM cannot report thread allocation.
-        // Inline Mockito mocks make List.of() allocate a fresh list for the rest of the suite.
-        // That cost is the test mapper, not column storage. Measure production code in a fresh VM.
-        final String executable = java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        final String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        final java.nio.file.Path output = java.nio.file.Files.createTempFile("flatmap-allocation-", ".log");
-        Process process = null;
-        try {
-            process = new ProcessBuilder(executable, "-cp", classpath, FlatMapEmptyAllocationProcess.class.getName()).redirectErrorStream(true)
-                    .redirectOutput(output.toFile())
-                    .start();
-            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "allocation probe did not terminate");
-            assertEquals(0, process.exitValue(), java.nio.file.Files.readString(output));
-        } finally {
-            if (process != null && process.isAlive()) {
-                process.destroyForcibly();
-                process.waitFor(5, TimeUnit.SECONDS);
-            }
-            java.nio.file.Files.deleteIfExists(output);
-        }
+        runAllocationProbe(FlatMapEmptyAllocationProcess.class);
     }
 
     public static final class FlatMapEmptyAllocationProcess {
@@ -623,8 +624,9 @@ public class PerformanceCollectionsRegressionTest extends TestBase {
 
     private static void verifyFlatMapEmptyAllocation() {
         final RowDataset data = dataset(List.of("k", "v"), Collections.nCopies(100000, 1), Collections.nCopies(100000, "x"));
-        data.flatMapColumn("k", "mapped", List.of("v"), value -> List.of());
-        final long bytes = allocated(() -> allocationSink = data.flatMapColumn("k", "mapped", List.of("v"), value -> List.of()));
+        final Runnable flatten = () -> allocationSink = data.flatMapColumn("k", "mapped", List.of("v"), value -> List.of());
+        flatten.run();
+        final long bytes = allocated(flatten);
         final Dataset empty = (Dataset) allocationSink;
         assertEquals(0, empty.size());
         assertEquals(List.of("v", "mapped"), empty.columnNames());

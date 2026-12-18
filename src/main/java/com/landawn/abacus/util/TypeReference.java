@@ -14,18 +14,16 @@
 
 package com.landawn.abacus.util;
 
-import java.lang.reflect.Array;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 
+import com.landawn.abacus.type.ReflectiveTypes;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 
@@ -76,6 +74,15 @@ public abstract class TypeReference<T> {
 
     private static final TypeVariable<?> TYPE_PARAMETER = TypeReference.class.getTypeParameters()[0];
 
+    // The generic declaration is fixed for a concrete subclass. Keep the resolved reflection type
+    // with that class, while allowing each new instance to see current TypeFactory registrations.
+    private static final ClassValue<java.lang.reflect.Type> CAPTURED_TYPES = new ClassValue<>() {
+        @Override
+        protected java.lang.reflect.Type computeValue(final Class<?> concreteClass) {
+            return captureTypeArgument(concreteClass);
+        }
+    };
+
     /**
      * The raw java.lang.reflect.Type instance representing the captured generic type information.
      * This field is initialized in the constructor by analyzing the generic
@@ -124,7 +131,7 @@ public abstract class TypeReference<T> {
      *         result, falling back to an object type for anything it does not recognise.
      */
     protected TypeReference() throws IllegalArgumentException, IllegalStateException {
-        javaType = captureTypeArgument(getClass());
+        javaType = CAPTURED_TYPES.get(getClass());
 
         try {
             type = TypeFactory.getType(javaType);
@@ -158,7 +165,7 @@ public abstract class TypeReference<T> {
             if (rawSuperType == TypeReference.class || rawSuperType == TypeToken.class) {
                 final java.lang.reflect.Type result = directParameterizedSuperClass.getActualTypeArguments()[0];
 
-                if (result == null || containsTypeVariable(result)) {
+                if (result == null || ReflectiveTypes.hasTypeVariables(result)) {
                     throw new IllegalArgumentException("TypeReference constructed without concrete type information: " + result);
                 }
 
@@ -187,7 +194,7 @@ public abstract class TypeReference<T> {
                 if (rawSuperClass == TypeReference.class) {
                     final java.lang.reflect.Type result = resolvedVariables.get(TYPE_PARAMETER);
 
-                    if (result == null || containsTypeVariable(result)) {
+                    if (result == null || ReflectiveTypes.hasTypeVariables(result)) {
                         throw new IllegalArgumentException("TypeReference constructed without concrete type information: " + result);
                     }
 
@@ -221,40 +228,6 @@ public abstract class TypeReference<T> {
         for (int i = 0; i < typeParameters.length; i++) {
             resolvedVariables.put(typeParameters[i], typeArguments[i]);
         }
-    }
-
-    private static boolean containsTypeVariable(final java.lang.reflect.Type typeToCheck) {
-        if (typeToCheck instanceof TypeVariable<?>) {
-            return true;
-        }
-
-        if (typeToCheck instanceof ParameterizedType parameterizedType) {
-            if (parameterizedType.getOwnerType() != null && containsTypeVariable(parameterizedType.getOwnerType())) {
-                return true;
-            }
-
-            for (final java.lang.reflect.Type argument : parameterizedType.getActualTypeArguments()) {
-                if (containsTypeVariable(argument)) {
-                    return true;
-                }
-            }
-        } else if (typeToCheck instanceof GenericArrayType arrayType) {
-            return containsTypeVariable(arrayType.getGenericComponentType());
-        } else if (typeToCheck instanceof WildcardType wildcardType) {
-            for (final java.lang.reflect.Type bound : wildcardType.getUpperBounds()) {
-                if (containsTypeVariable(bound)) {
-                    return true;
-                }
-            }
-
-            for (final java.lang.reflect.Type bound : wildcardType.getLowerBounds()) {
-                if (containsTypeVariable(bound)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
     }
 
     /**
@@ -296,15 +269,10 @@ public abstract class TypeReference<T> {
             final java.lang.reflect.Type owner = parameterizedType.getOwnerType();
             final java.lang.reflect.Type resolvedOwner = owner == null ? null : resolveType(owner, resolvedVariables, resolvingVariables);
             final java.lang.reflect.Type[] arguments = parameterizedType.getActualTypeArguments();
-            final java.lang.reflect.Type[] resolvedArguments = new java.lang.reflect.Type[arguments.length];
-            boolean changed = resolvedOwner != owner;
+            final java.lang.reflect.Type[] resolvedArguments = resolveTypes(arguments, resolvedVariables, resolvingVariables);
 
-            for (int i = 0; i < arguments.length; i++) {
-                resolvedArguments[i] = resolveType(arguments[i], resolvedVariables, resolvingVariables);
-                changed |= resolvedArguments[i] != arguments[i];
-            }
-
-            return changed ? new ResolvedParameterizedType(resolvedOwner, parameterizedType.getRawType(), resolvedArguments) : parameterizedType;
+            return resolvedOwner == owner && resolvedArguments == arguments ? parameterizedType
+                    : ReflectiveTypes.parameterized(resolvedOwner, parameterizedType.getRawType(), resolvedArguments);
         }
 
         if (source instanceof GenericArrayType arrayType) {
@@ -315,16 +283,16 @@ public abstract class TypeReference<T> {
                 return arrayType;
             }
 
-            return resolvedComponentType instanceof Class<?> componentClass ? Array.newInstance(componentClass, 0).getClass()
-                    : new ResolvedGenericArrayType(resolvedComponentType);
+            return ReflectiveTypes.array(resolvedComponentType);
         }
 
         if (source instanceof WildcardType wildcardType) {
-            final java.lang.reflect.Type[] upperBounds = resolveTypes(wildcardType.getUpperBounds(), resolvedVariables, resolvingVariables);
-            final java.lang.reflect.Type[] lowerBounds = resolveTypes(wildcardType.getLowerBounds(), resolvedVariables, resolvingVariables);
+            final java.lang.reflect.Type[] upper = wildcardType.getUpperBounds();
+            final java.lang.reflect.Type[] lower = wildcardType.getLowerBounds();
+            final java.lang.reflect.Type[] resolvedUpper = resolveTypes(upper, resolvedVariables, resolvingVariables);
+            final java.lang.reflect.Type[] resolvedLower = resolveTypes(lower, resolvedVariables, resolvingVariables);
 
-            return Arrays.equals(upperBounds, wildcardType.getUpperBounds()) && Arrays.equals(lowerBounds, wildcardType.getLowerBounds()) ? wildcardType
-                    : new ResolvedWildcardType(upperBounds, lowerBounds);
+            return upper == resolvedUpper && lower == resolvedLower ? wildcardType : ReflectiveTypes.wildcard(resolvedUpper, resolvedLower);
         }
 
         return source;
@@ -338,166 +306,22 @@ public abstract class TypeReference<T> {
     private static java.lang.reflect.Type[] resolveTypes(final java.lang.reflect.Type[] sources,
             final Map<TypeVariable<?>, java.lang.reflect.Type> resolvedVariables, final Set<TypeVariable<?>> resolvingVariables)
             throws IllegalArgumentException {
-        final java.lang.reflect.Type[] result = new java.lang.reflect.Type[sources.length];
+        // Preserve identity for unchanged bounds so callers can reuse the original reflection type.
+        java.lang.reflect.Type[] result = sources;
 
         for (int i = 0; i < sources.length; i++) {
-            result[i] = resolveType(sources[i], resolvedVariables, resolvingVariables);
+            final java.lang.reflect.Type resolved = resolveType(sources[i], resolvedVariables, resolvingVariables);
+
+            if (resolved != sources[i]) {
+                if (result == sources) {
+                    result = sources.clone();
+                }
+
+                result[i] = resolved;
+            }
         }
 
         return result;
-    }
-
-    private static final class ResolvedParameterizedType implements ParameterizedType {
-        private final java.lang.reflect.Type ownerType;
-        private final java.lang.reflect.Type rawType;
-        private final java.lang.reflect.Type[] typeArguments;
-
-        ResolvedParameterizedType(final java.lang.reflect.Type ownerType, final java.lang.reflect.Type rawType, final java.lang.reflect.Type[] typeArguments) {
-            this.ownerType = ownerType;
-            this.rawType = rawType;
-            this.typeArguments = typeArguments;
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getActualTypeArguments() {
-            return typeArguments.clone();
-        }
-
-        @Override
-        public java.lang.reflect.Type getRawType() {
-            return rawType;
-        }
-
-        @Override
-        public java.lang.reflect.Type getOwnerType() {
-            return ownerType;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof ParameterizedType other && Objects.equals(ownerType, other.getOwnerType()) && Objects.equals(rawType, other.getRawType())
-                    && Arrays.equals(typeArguments, other.getActualTypeArguments());
-        }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(typeArguments) ^ Objects.hashCode(ownerType) ^ Objects.hashCode(rawType);
-        }
-
-        @Override
-        public String getTypeName() {
-            final StringBuilder result;
-
-            if (ownerType != null && rawType instanceof Class<?> rawClass) {
-                result = new StringBuilder(ownerType.getTypeName()).append('$').append(rawClass.getSimpleName());
-            } else {
-                result = new StringBuilder(rawType.getTypeName());
-            }
-
-            if (typeArguments.length == 0) {
-                return result.toString();
-            }
-
-            result.append('<');
-
-            for (int i = 0; i < typeArguments.length; i++) {
-                if (i > 0) {
-                    result.append(", ");
-                }
-
-                result.append(typeArguments[i].getTypeName());
-            }
-
-            return result.append('>').toString();
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
-        }
-    }
-
-    /**
-     * Produced by {@link #resolveType} when a generic array's component resolves to something other than a
-     * {@link Class}, such as the parameterized component {@code List<String>} in {@code List<String>[]}.
-     * Preserves the substituted component for reflection and {@link TypeFactory} resolution.
-     */
-    private static final class ResolvedGenericArrayType implements GenericArrayType {
-        private final java.lang.reflect.Type componentType;
-
-        ResolvedGenericArrayType(final java.lang.reflect.Type componentType) {
-            this.componentType = componentType;
-        }
-
-        @Override
-        public java.lang.reflect.Type getGenericComponentType() {
-            return componentType;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof GenericArrayType other && Objects.equals(componentType, other.getGenericComponentType());
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hashCode(componentType);
-        }
-
-        @Override
-        public String getTypeName() {
-            return componentType.getTypeName() + "[]";
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
-        }
-    }
-
-    private static final class ResolvedWildcardType implements WildcardType {
-        private final java.lang.reflect.Type[] upperBounds;
-        private final java.lang.reflect.Type[] lowerBounds;
-
-        ResolvedWildcardType(final java.lang.reflect.Type[] upperBounds, final java.lang.reflect.Type[] lowerBounds) {
-            this.upperBounds = upperBounds;
-            this.lowerBounds = lowerBounds;
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getUpperBounds() {
-            return upperBounds.clone();
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getLowerBounds() {
-            return lowerBounds.clone();
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof WildcardType other && Arrays.equals(upperBounds, other.getUpperBounds())
-                    && Arrays.equals(lowerBounds, other.getLowerBounds());
-        }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(upperBounds) ^ Arrays.hashCode(lowerBounds);
-        }
-
-        @Override
-        public String getTypeName() {
-            if (lowerBounds.length > 0) {
-                return "? super " + lowerBounds[0].getTypeName();
-            }
-
-            return upperBounds.length == 0 || upperBounds[0] == Object.class ? "?" : "? extends " + upperBounds[0].getTypeName();
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
-        }
     }
 
     /**

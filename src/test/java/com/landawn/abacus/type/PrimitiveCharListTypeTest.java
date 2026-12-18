@@ -158,7 +158,8 @@ public class PrimitiveCharListTypeTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> type.valueOf("[1,,2]"));
         assertEquals(CharList.of('A'), type.valueOf("[65]"));
         assertEquals(CharList.of('a', '中'), type.valueOf("[a, 中]"));
-        final CharList special = CharList.of('a', '\'', ',', ' ', '"');
+        final CharList special = CharList.of('a', '\'', ',', ' ', '"', '\\', '/', '\b', '\r', '\n', '\t', '\f', (char) 1, (char) 0xD800);
+        assertEquals(Type.of(char[].class).stringOf(special.toArray()), type.stringOf(special));
         assertEquals(special, type.valueOf(type.stringOf(special)));
 
         assertNull(type.valueOf("   "));

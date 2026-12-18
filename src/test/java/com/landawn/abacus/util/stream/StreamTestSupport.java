@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -33,9 +32,8 @@ import com.landawn.abacus.AbstractTest;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.WindowAssigner;
-import com.landawn.abacus.util.function.Consumer;
-import com.landawn.abacus.util.function.Supplier;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.function.Supplier;
 
 /** Shared fixtures and lifecycle for the Stream contract tests. */
 public abstract class StreamTestSupport extends AbstractTest {

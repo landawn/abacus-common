@@ -13,7 +13,9 @@ import java.io.FileReader;
 import java.io.Reader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractMap;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -30,6 +32,66 @@ import com.landawn.abacus.util.PropertiesUtil.ResourceType;
 import testfixtures.properties.MyProperties;
 
 public class PropertiesTest extends AbstractTest {
+
+    @Test
+    public void bulkCallbacksUseTheBackingMapsSynchronizationAndSurviveRefresh() {
+        final Map<String, Integer> backing = Collections.synchronizedMap(new HashMap<>(Map.of("k", 1)));
+        final Properties<String, Integer> props = new Properties<>(backing);
+        props.forEach((key, value) -> assertTrue(Thread.holdsLock(backing)));
+        props.replaceAll((key, value) -> {
+            assertTrue(Thread.holdsLock(backing));
+            props.reset(new HashMap<>(Map.of("k", 10)));
+            return value + 1;
+        });
+        assertEquals(2, backing.get("k"));
+        assertEquals(10, props.get("k"));
+    }
+
+    @Test
+    public void renderingReadsEachLiveEntryComponentOnce() {
+        final Map<String, Integer> backing = new AbstractMap<>() {
+            @Override
+            public Set<Entry<String, Integer>> entrySet() {
+                return Collections.singleton(new SimpleEntry<>("k", 0) {
+                    private int reads;
+
+                    @Override
+                    public Integer getValue() {
+                        return ++reads;
+                    }
+                });
+            }
+        };
+
+        assertEquals("{k=1}", new Properties<>(backing).toString());
+    }
+
+    @Test
+    public void refreshDuringRemappingCannotOverwriteNewValues() {
+        final Properties<String, Integer> props = new Properties<>();
+        final Runnable refresh = () -> props.reset(new HashMap<>(Map.of("key", 100)));
+
+        assertEquals(1, props.computeIfAbsent("key", key -> {
+            refresh.run();
+            return 1;
+        }));
+        assertEquals(100, props.get("key"));
+        assertNull(props.computeIfPresent("key", (key, value) -> {
+            refresh.run();
+            return null;
+        }));
+        assertEquals(100, props.get("key"));
+        assertEquals(101, props.compute("key", (key, value) -> {
+            refresh.run();
+            return value + 1;
+        }));
+        assertEquals(100, props.get("key"));
+        assertEquals(102, props.merge("key", 2, (left, right) -> {
+            refresh.run();
+            return left + right;
+        }));
+        assertEquals(100, props.get("key"));
+    }
 
     @Test
     public void testCreate() {

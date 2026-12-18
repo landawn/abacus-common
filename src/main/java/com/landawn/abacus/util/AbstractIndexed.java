@@ -15,41 +15,45 @@
 package com.landawn.abacus.util;
 
 /**
- * An abstract base class for objects that pair a value with an associated index position.
- * Subclasses such as {@link Indexed}, {@link IndexedBoolean}, {@link IndexedByte}, etc.
- * use this class to wrap a typed value together with its index.
+ * Base class for immutable pairs of a value and a {@code long} index.
+ * This class stores the index. Each subclass stores the associated value.
  *
- * <p>The class is immutable once constructed. The index is stored as a {@code long} and
- * can be retrieved as either an {@code int} (via {@link #index()}, which throws
- * {@link ArithmeticException} on overflow) or as a {@code long} (via {@link #longIndex()}).</p>
- *
- * <p>This base class stores the value supplied by a subclass without imposing a sign constraint.
- * Public indexed-value factories may enforce a non-negative index as part of their own contract.</p>
+ * <p>The public {@code of} factories accept non-negative indices. The constructor
+ * stores the supplied index without checking its sign. Use {@link #index()} for
+ * an exact {@code int} conversion or {@link #longIndex()} for the full index.</p>
  *
  * @see Indexed
+ * @see IndexedBoolean
+ * @see IndexedByte
+ * @see IndexedChar
+ * @see IndexedShort
+ * @see IndexedInt
+ * @see IndexedLong
+ * @see IndexedFloat
+ * @see IndexedDouble
  */
 @com.landawn.abacus.annotation.Immutable
 abstract class AbstractIndexed implements Immutable {
 
-    /** The index value associated with this object, stored as a {@code long}. */
+    /** The index associated with the value. */
     protected final long index;
 
     /**
-     * Constructs an {@code AbstractIndexed} instance with the specified index value.
+     * Stores the supplied index without checking its sign.
      *
-     * @param index the index value to associate with this object
+     * @param index the index to store
      */
     protected AbstractIndexed(final long index) {
         this.index = index;
     }
 
     /**
-     * Mixes both halves of a {@code long} while preserving the historical hash value for values that fit
-     * in an {@code int}.
+     * Computes the hash contribution of a {@code long} index or value.
+     * Values in the {@code int} range retain their original hash. For larger or smaller
+     * values, both halves of the {@code long} contribute to the hash.
      *
-     * @param value the {@code long} value to hash
-     * @return {@code (int) value} when the value fits in an {@code int}; otherwise a hash that
-     *         also mixes in the high 32 bits
+     * @param value the index or value to hash
+     * @return the value itself if it fits in an {@code int}, otherwise a hash of both 32-bit halves
      */
     protected static int hashLong(final long value) {
         final int lowBits = (int) value;
@@ -58,41 +62,32 @@ abstract class AbstractIndexed implements Immutable {
     }
 
     /**
-     * Returns the index value as an {@code int}.
+     * Returns the index as an {@code int} using {@link Math#toIntExact(long)}.
+     * Use {@link #longIndex()} when the index may fall outside the {@code int} range.
      *
-     * <p>This method converts the internal {@code long} index to an {@code int}.
-     * If the index is outside the range from {@link Integer#MIN_VALUE} through
-     * {@link Integer#MAX_VALUE}, an {@link ArithmeticException} is thrown to prevent silent data
-     * loss. Use {@link #longIndex()} when the index may be outside the {@code int} range.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Indexed<String> item = Indexed.of("value", 5);
-     * int index = item.index();   // 5
+     * Indexed<String> item = Indexed.of("apple", 5);
+     * int position = item.index();  // 5
      * }</pre>
      *
-     * @return the index value as an {@code int}
-     * @throws ArithmeticException if the index value overflows an {@code int}
+     * @return the exact index as an {@code int}
+     * @throws ArithmeticException if the index is less than {@link Integer#MIN_VALUE}
+     *         or greater than {@link Integer#MAX_VALUE}
      * @see #longIndex()
-     * @see Math#toIntExact(long)
      */
     public int index() throws ArithmeticException {
         return Math.toIntExact(index);
     }
 
     /**
-     * Returns the index value as a {@code long}.
+     * Returns the full index as a {@code long}, even when it exceeds the {@code int} range.
      *
-     * <p>Unlike {@link #index()}, this method never throws an exception and
-     * safely represents any index value within the full {@code long} range.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Indexed<String> item = Indexed.of("value", 5_000_000_000L);
-     * long index = item.longIndex();   // 5000000000
+     * Indexed<String> item = Indexed.of("apple", 5_000_000_000L);
+     * long position = item.longIndex();  // 5_000_000_000L
      * }</pre>
      *
-     * @return the index value as a {@code long}
+     * @return the stored index
      * @see #index()
      */
     public long longIndex() {

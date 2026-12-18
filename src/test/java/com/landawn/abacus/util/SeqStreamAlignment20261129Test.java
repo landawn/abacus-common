@@ -1280,16 +1280,16 @@ public class SeqStreamAlignment20261129Test extends TestBase {
                 }
             }
         });
-        final List<?> original = (List<?>) readField(mapped.iteratorEx(), "buffer");
+        final var original = (InternalUtil.ExpansionBuffer<?>) readField(mapped.iteratorEx(), "buffer");
         try (Seq<Integer, InterruptedException> buffered = mapped.buffered()) {
             assertEquals(Integer.valueOf(0), buffered.iteratorEx().next());
             assertTrue(emitting.await(5, TimeUnit.SECONDS));
             buffered.close();
             resume.countDown();
             assertTrue(finished.await(5, TimeUnit.SECONDS));
-            // deep review 2026-11-30 (round 10, P9): close() clears the buffer (as Stream.mapMulti) instead of detaching
-            // it, so the former buffer is empty; the value emitted after the close is still dropped. Was List.of(1).
-            assertEquals(List.of(), original);
+            assertTrue(original.isClosed());
+            assertFalse(original.hasNext());
+            assertThrows(NoSuchElementException.class, original::next);
         } finally {
             resume.countDown();
         }

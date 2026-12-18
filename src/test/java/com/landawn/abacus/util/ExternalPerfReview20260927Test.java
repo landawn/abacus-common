@@ -528,10 +528,10 @@ public class ExternalPerfReview20260927Test extends TestBase {
         }
     }
 
-    // ---- N.SCHEDULED_EXECUTOR: removeOnCancelPolicy ----
+    // ---- N.Scheduler.EXECUTOR: removeOnCancelPolicy ----
 
     private static WeakReference<ScheduledFuture<?>> scheduleAndCancel() {
-        final ScheduledFuture<?> task = N.SCHEDULED_EXECUTOR.schedule(() -> {
+        final ScheduledFuture<?> task = N.Scheduler.EXECUTOR.schedule(() -> {
         }, 1, TimeUnit.HOURS);
         assertTrue(task.cancel(false));
         return new WeakReference<>(task);

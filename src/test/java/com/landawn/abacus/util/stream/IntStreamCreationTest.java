@@ -3,6 +3,7 @@ package com.landawn.abacus.util.stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -23,6 +24,7 @@ import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.u.OptionalInt;
+import com.landawn.abacus.util.function.ObjIntFunction;
 
 /** IntStream creation contracts. */
 public class IntStreamCreationTest extends IntStreamTestSupport {
@@ -871,6 +873,64 @@ public class IntStreamCreationTest extends IntStreamTestSupport {
                     assertFalse(iterator.hasNext());
                     assertThrows(NoSuchElementException.class, iterator::nextInt);
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testOfIndicesKeepsTheLookupPrivateUntilItReturns() {
+        IntIterator[] alias = new IntIterator[1];
+        List<Integer> starts = new ArrayList<>();
+        List<Integer> source = new ArrayList<>() {
+            private static final long serialVersionUID = 1L;
+            private boolean first = true;
+
+            @Override
+            public int size() {
+                if (first) {
+                    first = false;
+                    assertThrows(IllegalStateException.class, alias[0]::hasNext);
+                    throw new IllegalArgumentException("size failed");
+                }
+                return super.size();
+            }
+        };
+        source.addAll(List.of(1, 2, 3));
+
+        try (IntStream indices = IntStream.ofIndices(source, (input, from) -> {
+            starts.add(from);
+            if (starts.size() == 1) {
+                assertThrows(IllegalStateException.class, alias[0]::nextInt);
+            } else if (starts.size() == 2) {
+                // An uncaught recursive read must leave the same lookup available for retry.
+                alias[0].hasNext();
+            }
+            return from;
+        })) {
+            IntIterator iterator = alias[0] = indices.iterator();
+            assertEquals(0, iterator.nextInt());
+            assertEquals("size failed", assertThrows(IllegalArgumentException.class, iterator::hasNext).getMessage());
+            assertThrows(IllegalStateException.class, iterator::nextInt);
+            assertTrue(iterator.hasNext());
+            source.add(4);
+            assertArrayEquals(new int[] { 1, 2, 3 }, iterator.toArray());
+            assertEquals(List.of(0, 1, 1, 2, 3), starts);
+        }
+    }
+
+    @Test
+    public void testOfIndicesReleasesTheSourceAndLookupOnExhaustion() throws IllegalAccessException {
+        int[] source = { 1, 2, 3 };
+        ObjIntFunction<int[], Integer> lookup = (values, start) -> start;
+        try (IntStream indices = IntStream.ofIndices(source, 2, -1, lookup)) {
+            IntIterator iterator = indices.iterator();
+            assertArrayEquals(new int[] { 2, 1, 0 }, iterator.toArray());
+            assertFalse(iterator.hasNext());
+
+            for (var field : iterator.getClass().getDeclaredFields()) {
+                field.setAccessible(true);
+                assertNotSame(source, field.get(iterator));
+                assertNotSame(lookup, field.get(iterator));
             }
         }
     }

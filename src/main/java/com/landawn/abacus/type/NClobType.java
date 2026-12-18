@@ -20,14 +20,11 @@ import java.sql.NClob;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.Strings;
 
 /**
  * Type handler for {@link NClob} (National Character Large Object) objects, providing
@@ -63,15 +60,8 @@ public class NClobType extends AbstractType<NClob> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     NClobType(final Class<? extends NClob> targetClass) throws IllegalArgumentException {
-        super(resolveTypeName(targetClass));
+        super(Utils.resourceTypeName(targetClass));
         this.clazz = (Class<NClob>) targetClass;
-    }
-
-    // Fix (review 2026-11-26): an anonymous implementation has an empty simple name, which gave this handler an empty
-    // name(); fall back to the class name, as ClobType does.
-    private static String resolveTypeName(final Class<? extends NClob> targetClass) {
-        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
-        return simpleName.isEmpty() ? targetClass.getName() : simpleName;
     }
 
     /**
@@ -99,55 +89,12 @@ public class NClobType extends AbstractType<NClob> {
     @MayReturnNull
     @Override
     public String stringOf(final NClob x) throws UnsupportedOperationException, UncheckedSQLException {
-        if (x == null) {
-            return null;
-        }
-
-        Throwable primaryException = null;
-
-        try {
-            final long len = x.length();
-            if (len < 0) {
-                throw new SQLException("Negative NClob length: " + len);
-            }
-            if (len > Integer.MAX_VALUE) {
-                throw new UnsupportedOperationException("NClob too large to convert to String: " + len + " characters");
-            }
-            // Position 1 does not exist in a zero-length lob, so getSubString(1, 0) is rejected by
-            // some implementations (e.g. javax.sql.rowset.serial.SerialClob). Stay inside the try so
-            // the finally still frees the locator.
-            return len == 0 ? Strings.EMPTY : x.getSubString(1, (int) len);
-        } catch (final SQLException e) {
-            final UncheckedSQLException uncheckedException = new UncheckedSQLException(e);
-            primaryException = uncheckedException;
-            throw uncheckedException;
-        } catch (final RuntimeException | Error e) {
-            primaryException = e;
-            throw e;
-        } finally {
-            try {
-                x.free();
-            } catch (final SQLException e) {
-                final UncheckedSQLException freeException = new UncheckedSQLException(e);
-                if (primaryException != null) {
-                    primaryException.addSuppressed(freeException);
-                } else {
-                    throw freeException; //NOSONAR
-                }
-            } catch (final RuntimeException | Error e) {
-                if (primaryException == null) {
-                    throw e;
-                } else if (primaryException != e) {
-                    primaryException.addSuppressed(e);
-                }
-            }
-        }
+        return x == null ? null : Utils.readClob(x, NCLOB);
     }
 
     /**
-     * Converts a string representation to an {@link NClob} object.
-     * This operation is not supported as NCLOBs cannot be created from strings directly
-     * and must be obtained from database operations.
+     * This handler does not construct locators from text. To create a driver-specific NCLOB,
+     * supply a locator from {@link java.sql.Connection#createNClob()}.
      *
      * @param str the string to convert
      * @return never returns normally
@@ -159,28 +106,17 @@ public class NClobType extends AbstractType<NClob> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is an instance of the {@link NClob} class handled by
-     * this type; otherwise the conversion is not supported.
-     * Unlike the inherited default, this method never reads or frees the supplied object (including a
-     * plain {@link java.sql.Clob}, which is not an {@code NClob}): an NCLOB cannot be reconstructed
-     * from its string form, so converting through {@link #stringOf(NClob)} would only destroy the
-     * caller's locator before failing.
+     * Accepts a compatible {@link NClob} without reading or releasing the locator.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same {@link NClob} instance if {@code obj} is an instance of {@link #javaType()},
-     *         or {@code null} if {@code obj} is {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public NClob valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("NClob cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "NClob");
     }
 
     /**
@@ -190,11 +126,12 @@ public class NClobType extends AbstractType<NClob> {
      * @param columnIndex the 1-based index of the column to retrieve the {@code NClob} from
      * @return the {@code NClob} object, or {@code null} if the column value is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or {@code columnIndex} is invalid
      */
     @Override
     public NClob get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getNClob(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getNClob(columnIndex));
     }
 
     /**
@@ -204,11 +141,12 @@ public class NClobType extends AbstractType<NClob> {
      * @param columnName the label of the column to retrieve (as specified in the SQL AS clause)
      * @return the {@code NClob} object, or {@code null} if the column value is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or {@code columnName} is not found
      */
     @Override
     public NClob get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getNClob(columnName);
+        return Utils.jdbcValue(clazz, rs.getNClob(columnName));
     }
 
     /**
@@ -254,14 +192,7 @@ public class NClobType extends AbstractType<NClob> {
      */
     @Override
     public void appendTo(final Appendable appendable, final NClob x) throws NullPointerException, IOException {
-        // Validate destination before reading so a null appendable does not free the caller's NClob locator.
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -280,28 +211,6 @@ public class NClobType extends AbstractType<NClob> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final NClob x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        // Validate writer and read the NClob before emitting an opening quote so failures neither free the
-        // locator on a null writer nor leave an unmatched quote in the destination.
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
-                }
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

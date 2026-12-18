@@ -20,6 +20,36 @@ import com.landawn.abacus.util.ObjIterator;
 public class SpinedBufferTest extends TestBase {
 
     @Test
+    void multiChunkSizesTrackTheIteratorSnapshot() {
+        final SpinedBuffer<Integer> objects = new SpinedBuffer<>(1);
+        final SpinedBuffer.OfInt ints = new SpinedBuffer.OfInt(1);
+        final SpinedBuffer.OfLong longs = new SpinedBuffer.OfLong(1);
+        final SpinedBuffer.OfDouble doubles = new SpinedBuffer.OfDouble(1);
+        for (int i = 0; i < 32; i++) {
+            objects.add(i);
+            ints.add(i);
+            longs.add(i);
+            doubles.add(i);
+        }
+
+        final List<IteratorEx<?>> snapshots = List.of(objects.iterator(), ints.iterator(), longs.iterator(), doubles.iterator());
+        objects.add(32);
+        ints.add(32);
+        longs.add(32);
+        doubles.add(32);
+
+        for (final IteratorEx<?> snapshot : snapshots) {
+            Assertions.assertEquals(32, ObjIteratorEx.wrappedSize(snapshot));
+            snapshot.advance(18);
+            Assertions.assertEquals(14, ObjIteratorEx.wrappedSize(snapshot));
+            Assertions.assertEquals(18, ((Number) snapshot.next()).intValue());
+            Assertions.assertEquals(13, ObjIteratorEx.wrappedSize(snapshot));
+            Assertions.assertEquals(13, snapshot.count());
+            Assertions.assertEquals(0, ObjIteratorEx.wrappedSize(snapshot));
+        }
+    }
+
+    @Test
     public void testAccept() {
         SpinedBuffer<String> buffer = new SpinedBuffer<>();
         buffer.accept("test1");

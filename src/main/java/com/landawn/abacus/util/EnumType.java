@@ -5,29 +5,35 @@ package com.landawn.abacus.util;
  * The choice between {@link #NAME}, {@link #ORDINAL}, and {@link #CODE} affects data
  * portability, storage size, and resilience to code changes.
  *
- * <p><b>Usage Examples:</b></p>
+ * <p>Set the general or database representation with
+ * {@link com.landawn.abacus.annotation.Type#enumerated() @Type(enumerated = ...)}.
+ * For JSON and XML, see the precedence rules on
+ * {@link com.landawn.abacus.annotation.JsonXmlField#enumerated()} and
+ * {@link com.landawn.abacus.annotation.JsonXmlConfig#enumerated()}.</p>
+ *
+ * <p>For example, the same priority can be stored by name, declaration position, or explicit code.</p>
  * <pre>{@code
- * public enum Status { PENDING, ACTIVE, SUSPENDED, CLOSED }
+ * import com.landawn.abacus.annotation.Type;
+ * import com.landawn.abacus.util.EnumType;
  *
- * // Using NAME - stored as "ACTIVE", "SUSPENDED", etc.
- * @Type(enumerated = EnumType.NAME)
- * private Status accountStatus;
+ * class Task {
+ *     public enum Priority {
+ *         LOW(10), HIGH(20);
+ *         private final int code;
+ *         Priority(int code) { this.code = code; }
+ *         public int code() { return code; }
+ *     }
  *
- * // Using ORDINAL - stored as 0, 1, 2, 3
- * @Type(enumerated = EnumType.ORDINAL)
- * private Status orderStatus;
+ *     @Type(enumerated = EnumType.NAME)
+ *     public Priority byName = Priority.HIGH;      // "HIGH"
  *
- * // Using CODE - stored via public int code() (or int intValue())
- * public enum Priority {
- *     LOW(10), HIGH(20);
- *     private final int code;
- *     Priority(int code) { this.code = code; }
- *     public int code() { return code; }
+ *     @Type(enumerated = EnumType.ORDINAL)
+ *     public Priority byOrdinal = Priority.HIGH;   // 1
+ *
+ *     @Type(enumerated = EnumType.CODE)
+ *     public Priority byCode = Priority.HIGH;      // 20
  * }
- * @Type(enumerated = EnumType.CODE)
- * private Priority taskPriority;
  * }</pre>
- *
  */
 public enum EnumType {
 
@@ -76,14 +82,12 @@ public enum EnumType {
 
     /**
      * Persists an enumerated type property or field as an integer using a predefined code value,
-     * supplied by a public {@code int code()} method on the enum constant, or by a public
-     * {@code int intValue()} method when {@code code()} is not present.
+     * supplied by a public instance method {@code int code()} or {@code int intValue()}.
      *
-     * <p>Unlike {@link #ORDINAL}, the code value is explicitly assigned by the enum author
-     * and is stable across reordering, making it safer for long-lived persisted data.
-     * The enum must expose one of those public accessors with an exact primitive {@code int}
-     * return type (if both are present, {@code code()} takes precedence), and every constant must
-     * return a distinct code value; otherwise type resolution fails with a runtime exception.</p>
+     * <p>Reordering constants preserves their explicitly assigned codes. A qualifying method
+     * takes no arguments and returns a primitive {@code int}. The handler prefers {@code code()}
+     * when both methods qualify. Type resolution fails if no suitable accessor exists or if two
+     * constants return the same code.</p>
      */
     CODE
 }

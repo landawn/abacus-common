@@ -114,12 +114,6 @@ public class JdkOptionalIntType extends AbstractOptionalType<OptionalInt> {
      * If the optional is empty or {@code null}, returns {@code null}.
      * Otherwise, returns the string representation of the contained int value.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the OptionalInt to convert to string
      * @return the string representation of the int value, or {@code null} if empty or null
      * @see #valueOf(String)
@@ -135,10 +129,6 @@ public class JdkOptionalIntType extends AbstractOptionalType<OptionalInt> {
      * Empty or {@code null} strings result in an empty OptionalInt.
      * Non-empty strings are parsed as int values and wrapped in OptionalInt.
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to parse
      * @return OptionalInt.empty() if the string is {@code null} or empty, otherwise OptionalInt containing the parsed value
      * @throws NumberFormatException if a non-empty string is not a valid integer token
@@ -152,13 +142,30 @@ public class JdkOptionalIntType extends AbstractOptionalType<OptionalInt> {
     }
 
     /**
+     * Parses a slice with the grammar and empty-value policy of {@link #valueOf(String)}.
+     *
+     * @throws NumberFormatException if the nonempty slice is malformed
+     * @throws ArithmeticException if the integer is outside the target range
+     */
+    @Override
+    public OptionalInt valueOf(final char[] cbuf, final int offset, final int length)
+            throws IndexOutOfBoundsException, NumberFormatException, ArithmeticException {
+        final long value = getClass() == JdkOptionalIntType.class ? plainInteger(cbuf, offset, length) : Long.MIN_VALUE;
+        return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? OptionalInt.of((int) value) : super.valueOf(cbuf, offset, length);
+    }
+
+    /**
      * Converts an object to an {@link OptionalInt}.
+     *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
      *
      * @param obj the object to convert; may be {@code null}
      * @return an {@code OptionalInt} containing the converted value, or {@link OptionalInt#empty()} if {@code obj} is
      *         {@code null}, an empty optional, or converts to an empty string
      * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
      * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code int} range
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public OptionalInt valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
@@ -168,13 +175,11 @@ public class JdkOptionalIntType extends AbstractOptionalType<OptionalInt> {
             return opt;
         }
 
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return OptionalInt.empty();
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
             return OptionalInt.of(((Number) unwrapped).intValue());
@@ -272,51 +277,26 @@ public class JdkOptionalIntType extends AbstractOptionalType<OptionalInt> {
     }
 
     /**
-     * Appends the string representation of an OptionalInt to an Appendable.
-     * Empty optionals are written as "null".
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
+     * Appends the contained decimal value, or {@code null} for a null or empty optional.
      *
      * @param appendable the Appendable to write to
      * @param x the OptionalInt to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final OptionalInt x) throws NullPointerException, IOException {
         if (x == null || x.isEmpty()) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(N.stringOf(x.getAsInt()));
+            AbstractIntegerType.appendInt(appendable, x.getAsInt());
         }
     }
 
     /**
-     * Writes the character representation of an OptionalInt to a CharacterWriter.
-     * A {@code null} or empty optional is written as {@code null} unless {@code config.isWriteNullNumberAsZero()} is
-     * set, in which case {@code 0} is written - the same substitution {@code IntegerType} applies to a {@code null}
-     * value; a substituted zero reads back as a <i>present</i> {@code OptionalInt.of(0)}, which is what the flag asks
-     * for. The XML serializers represent an empty optional property with the {@code isNull="true"} attribute form
-     * rather than with the text written here.
-     * Present values are written as numeric values without quotes using the optimized writeInt method.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the numeric value of a present optional. A null or empty optional produces {@code null} by default.
+     * With {@code writeNullNumberAsZero}, it produces {@code 0}, which reads back as a present optional.
+     * XML serializers mark an empty optional property with the {@code isNull="true"} attribute.
      *
      * @param writer the CharacterWriter to write to
      * @param x the OptionalInt to write
@@ -326,14 +306,9 @@ public class JdkOptionalIntType extends AbstractOptionalType<OptionalInt> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final OptionalInt x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null || x.isEmpty()) {
-            if (config != null && config.isWriteNullNumberAsZero()) {
-                writer.writeInt(0);
-            } else {
-                writer.write(NULL_CHAR_ARRAY);
-            }
-        } else {
-            writer.writeInt(x.getAsInt());
+        final boolean absent = x == null || x.isEmpty();
+        if (!NumberType.writeNullNumberIfNeeded(writer, absent, config)) {
+            writer.writeInt(absent ? 0 : x.getAsInt());
         }
     }
 }

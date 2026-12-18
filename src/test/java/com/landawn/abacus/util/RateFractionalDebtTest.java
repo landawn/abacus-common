@@ -48,6 +48,36 @@ public class RateFractionalDebtTest extends TestBase {
     }
 
     @Test
+    void fullStoreTracksTheNewCapacityExactly() {
+        for (boolean warm : new boolean[] { false, true }) {
+            for (double rate : new double[] { 0.1, 0.7 }) {
+                Clock clock = new Clock();
+                SmoothRateLimiter limiter = (SmoothRateLimiter) (warm ? RateLimiter.create(rate, 1, TimeUnit.SECONDS, 3, clock)
+                        : RateLimiter.create(rate, clock));
+                clock.now = 2_000_000;
+                limiter.setRate(3);
+
+                // Rounding rate * 3 / rate can leave the store just above or just below capacity.
+                assertEquals(3, limiter.storedPermits);
+                assertTrue(limiter.tryAcquire(3));
+                assertEquals(0, limiter.storedPermits);
+                assertEquals(clock.now + (warm ? 1_500_000 : 0), limiter.queryEarliestAvailable(clock.now));
+            }
+        }
+    }
+
+    @Test
+    void reapplyingTheSameRatePreservesAPartialStore() {
+        Clock clock = new Clock();
+        SmoothRateLimiter limiter = make(0.1, false, clock);
+        clock.now = 500_000;
+        limiter.resync(clock.now);
+        assertEquals(0.05, limiter.storedPermits);
+        limiter.setRate(0.1);
+        assertEquals(0.05, limiter.storedPermits);
+    }
+
+    @Test
     void singletonAndBatchCostsIncludeWarmupPieces() throws Exception {
         for (boolean warm : new boolean[] { false, true }) {
             for (double rate : new double[] { 2e6, 6e5, 3e6 }) {

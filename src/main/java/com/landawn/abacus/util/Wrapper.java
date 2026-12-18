@@ -49,12 +49,13 @@ import java.util.function.ToIntFunction;
  * map.put(Wrapper.of(array1), "value");
  * String result = map.get(Wrapper.of(array2));   // returns "value"
  *
- * // Custom wrapper with specific hash/equals logic
- * Person person = new Person("John", 30);
- * Wrapper<Person> wrapper = Wrapper.of(person,
- *     p -> p.getName().hashCode(),
- *     (p1, p2) -> p1.getName().equals(p2.getName())
- * );
+ * // Use the same pair of functions for every wrapper compared by name.
+ * record Person(String name, int age) {}
+ * ToIntFunction<Person> hash = p -> p.name().hashCode();
+ * BiPredicate<Person, Person> sameName = (a, b) -> a.name().equals(b.name());
+ * Wrapper<Person> first = Wrapper.of(new Person("John", 30), hash, sameName);
+ * Wrapper<Person> second = Wrapper.of(new Person("John", 40), hash, sameName);
+ * first.equals(second);   // true
  * }</pre>
  *
  * <p><b>Note:</b> wrappers are comparable only when they use the same equality strategy. Wrappers
@@ -91,7 +92,7 @@ public abstract class Wrapper<T> implements Immutable {
 
     /**
      * Creates a new {@code Wrapper} instance for the given value using deep equality semantics
-     * (via {@link N#deepHashCode(Object)} and {@link N#deepEquals(Object, Object)}).
+     * (via {@link N#deepHashCode(Object) N.deepHashCode} and {@link N#deepEquals(Object, Object) N.deepEquals}).
      * When {@code value} is an array, this yields content-based hash/equals behaviour
      * suitable for using arrays as {@code Map} keys or {@code Set} elements.
      * Non-array values are also accepted; they will be compared with the same deep-equality functions.
@@ -132,13 +133,8 @@ public abstract class Wrapper<T> implements Immutable {
             return (Wrapper<T>) ArrayWrapper.WRAPPER_FOR_NULL_ARRAY;
         }
 
-        if (value.getClass().isArray() && java.lang.reflect.Array.getLength(value) == 0) {
-            // ClassValue provides atomic per-component-type identity without retaining component classes
-            // (and their defining class loaders) solely because an empty array was wrapped once.
-            return (Wrapper<T>) ArrayWrapper.WRAPPER_POOL.get(value.getClass().getComponentType());
-        }
-
-        return new ArrayWrapper<>(value);
+        final Class<?> type = value.getClass();
+        return type.isArray() ? forArray(value, type) : new ArrayWrapper<>(value);
     }
 
     /**
@@ -159,16 +155,12 @@ public abstract class Wrapper<T> implements Immutable {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Wrap a Person object but only consider the ID for equality
-     * Person person = new Person(123, "John", 30);
-     * Wrapper<Person> wrapper = Wrapper.of(person,
-     *     p -> p.getId(),
-     *     (p1, p2) -> p1.getId() == p2.getId()
-     * );
-     *
-     * // Use in a Set - only unique IDs allowed
+     * record Person(int id, String name) {}
+     * ToIntFunction<Person> hash = Person::id;
+     * BiPredicate<Person, Person> sameId = (a, b) -> a.id() == b.id();
      * Set<Wrapper<Person>> uniquePersons = new HashSet<>();
-     * uniquePersons.add(wrapper);
+     * uniquePersons.add(Wrapper.of(new Person(123, "John"), hash, sameId));   // true
+     * uniquePersons.add(Wrapper.of(new Person(123, "Jo"), hash, sameId));     // false
      *
      * // Case-insensitive string wrapper
      * String text = "Hello";
@@ -190,10 +182,7 @@ public abstract class Wrapper<T> implements Immutable {
      */
     public static <T> Wrapper<T> of(final T value, final ToIntFunction<? super T> hashFunction, final BiPredicate<? super T, ? super T> equalsFunction)
             throws IllegalArgumentException {
-        N.checkArgNotNull(hashFunction, cs.hashFunction);
-        N.checkArgNotNull(equalsFunction, cs.equalsFunction);
-
-        return new AnyWrapper<>(value, hashFunction, equalsFunction, defaultToStringFunction);
+        return new AnyWrapper<>(value, hashFunction, equalsFunction);
     }
 
     /**
@@ -212,18 +201,11 @@ public abstract class Wrapper<T> implements Immutable {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Complete custom behavior for a complex object
-     * ComplexObject obj = new ComplexObject(123, "data", Arrays.asList(1, 2, 3));
-     * Wrapper<ComplexObject> wrapper = Wrapper.of(obj,
-     *     o -> o.computeCustomHash(),
-     *     (o1, o2) -> o1.isEquivalent(o2),
-     *     o -> o.toDisplayString()
-     * );
-     *
-     * // Use in collections with custom display
-     * Map<Wrapper<ComplexObject>, String> map = new HashMap<>();
-     * map.put(wrapper, "value");
-     * System.out.println(wrapper);  // prints using custom toString
+     * // Identify an item by its code and use its label for display.
+     * record Item(int code, String label) {}
+     * Wrapper<Item> wrapper = Wrapper.of(new Item(123, "Tea"),
+     *     Item::code, (a, b) -> a.code() == b.code(), Item::label);
+     * System.out.println(wrapper);   // Wrapper[Tea]
      *
      * // Wrapper for tuples with specific formatting
      * Tuple.Tuple2<String, Integer> tuple = Tuple.of("key", 100);
@@ -248,10 +230,6 @@ public abstract class Wrapper<T> implements Immutable {
      */
     public static <T> Wrapper<T> of(final T value, final ToIntFunction<? super T> hashFunction, final BiPredicate<? super T, ? super T> equalsFunction,
             final Function<? super T, String> toStringFunction) throws IllegalArgumentException {
-        N.checkArgNotNull(hashFunction, cs.hashFunction);
-        N.checkArgNotNull(equalsFunction, cs.equalsFunction);
-        N.checkArgNotNull(toStringFunction, cs.toStringFunction);
-
         return new AnyWrapper<>(value, hashFunction, equalsFunction, toStringFunction);
     }
 
@@ -294,7 +272,7 @@ public abstract class Wrapper<T> implements Immutable {
      * <p>The computation depends on how this wrapper was created:</p>
      * <ul>
      *   <li>For wrappers created by {@link #of(Object)}: uses deep hash code computation
-     *       via {@link N#deepHashCode(Object)}, so two arrays with equal contents produce
+     *       via {@link N#deepHashCode(Object) N.deepHashCode}, so two arrays with equal contents produce
      *       the same hash code.</li>
      *   <li>For wrappers created by {@link #of(Object, ToIntFunction, BiPredicate)} or
      *       {@link #of(Object, ToIntFunction, BiPredicate, Function)}: delegates to the
@@ -322,7 +300,7 @@ public abstract class Wrapper<T> implements Immutable {
      * <p>The comparison depends on how this wrapper was created:</p>
      * <ul>
      *   <li>For wrappers created by {@link #of(Object)}: uses deep equality via
-     *       {@link N#deepEquals(Object, Object)}, so arrays compare by content (including
+     *       {@link N#deepEquals(Object, Object) N.deepEquals}, so arrays compare by content (including
      *       nested arrays) while non-array values retain their normal equality semantics.</li>
      *   <li>For wrappers created by {@link #of(Object, ToIntFunction, BiPredicate)} or
      *       {@link #of(Object, ToIntFunction, BiPredicate, Function)}: delegates to the

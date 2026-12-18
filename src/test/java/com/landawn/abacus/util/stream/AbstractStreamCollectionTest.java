@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
 
@@ -391,6 +392,30 @@ public class AbstractStreamCollectionTest extends AbstractStreamTestSupport {
     }
 
     // rollup
+
+    @Test
+    public void rollupRejectsRecursiveReadsDuringSnapshotAndPreservesPrefixOrder() {
+        final AtomicReference<ObjIteratorEx<List<Integer>>> cursor = new AtomicReference<>();
+        final AtomicInteger visited = new AtomicInteger();
+
+        try (Stream<List<Integer>> result = Stream.of(1, 2, 3).map(value -> {
+            if (visited.incrementAndGet() == 1) {
+                assertThrows(IllegalStateException.class, cursor.get()::hasNext);
+            }
+            return value;
+        }).rollup()) {
+            final ObjIteratorEx<List<Integer>> it = result.iteratorEx();
+            cursor.set(it);
+            assertEquals(List.of(), it.next());
+            assertEquals(3, visited.get());
+            assertEquals(3, it.remainingForCount());
+            it.advance(1);
+            assertEquals(List.of(1, 2), it.next());
+            assertEquals(List.of(1, 2, 3), it.next());
+            assertEquals(0, it.remainingForCount());
+            assertEquals(0, it.count());
+        }
+    }
 
     @Test
     public void test_rollup() {

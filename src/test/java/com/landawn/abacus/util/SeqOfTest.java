@@ -147,6 +147,47 @@ public class SeqOfTest extends SeqTestSupport {
     }
 
     @Test
+    public void fixedJdkListsKeepExactPositionsAndRejectOversizedOutput() {
+        for (final List<Integer> values : List.of(List.of(3, 4), Arrays.asList(3, 4), List.of(1, 3, 4).subList(1, 3))) {
+            final var source = Seq.<Integer, RuntimeException> of(values);
+            final var input = source.iteratorEx();
+            assertEquals(2, input.remainingForCount());
+
+            Seq<Integer, RuntimeException> result = source;
+            for (int i = 0; i < 31; i++) {
+                result = result.intersperse(-1);
+            }
+
+            final var cursor = result.iteratorEx();
+            assertThrows(IllegalStateException.class, cursor::toList);
+            assertThrows(IllegalStateException.class, cursor::toArray);
+            assertEquals(2, input.remainingForCount());
+            cursor.advance(1L << 31);
+            assertEquals(1, input.remainingForCount());
+            assertEquals(List.of(4), result.toList());
+            assertEquals(List.of(3, 4), values);
+        }
+    }
+
+    @Test
+    public void listSelectionPreservesReplacementSnapshotAndFailFastSemantics() {
+        final List<Integer> fixed = Arrays.asList(1, 2, 3);
+        final var later = Seq.<Integer, RuntimeException> of(fixed).skip(1);
+        fixed.set(1, 7);
+        assertEquals(List.of(7, 3), later.toList());
+
+        final List<Integer> snapshot = new java.util.concurrent.CopyOnWriteArrayList<>(fixed);
+        final var reader = Seq.<Integer, RuntimeException> of(Collections.unmodifiableList(snapshot));
+        snapshot.clear();
+        assertEquals(List.of(1, 7, 3), reader.toList());
+
+        final ArrayList<Integer> mutable = new ArrayList<>(fixed);
+        final var failFast = Seq.<Integer, RuntimeException> of(mutable).skip(1);
+        mutable.add(9);
+        assertThrows(java.util.ConcurrentModificationException.class, failFast::count);
+    }
+
+    @Test
     public void testOf_JavaOptional() throws Exception {
         assertEquals(Collections.singletonList("hello"), Seq.of(java.util.Optional.of("hello")).toList());
         assertTrue(Seq.of(java.util.Optional.<String> empty()).toList().isEmpty());

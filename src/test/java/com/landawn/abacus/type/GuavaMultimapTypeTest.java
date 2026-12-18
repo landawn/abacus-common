@@ -1,5 +1,6 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -30,6 +31,19 @@ public class GuavaMultimapTypeTest extends TestBase {
     @BeforeEach
     public void setUp() {
         multimapType = (GuavaMultimapType<String, Integer, Multimap<String, Integer>>) createType("com.google.common.collect.Multimap<String, Integer>");
+    }
+
+    @Test
+    void namedHandlersApplyToMutableAndImmutableValueViews() {
+        final byte[] bytes = { 1, 2 };
+        final ArrayListMultimap<Boolean, byte[]> list = ArrayListMultimap.create();
+        list.put(true, bytes);
+        for (final Multimap<Boolean, byte[]> source : List.of(list, ImmutableSetMultimap.of(true, bytes))) {
+            final Type<Multimap<Boolean, byte[]>> type = Type.of(source.getClass().getName() + "<BooleanInt, Base64Encoded>");
+            final String json = type.stringOf(source);
+            assertEquals("{\"1\": [\"AQI=\"]}", json);
+            assertArrayEquals(bytes, type.valueOf(json).get(true).iterator().next());
+        }
     }
 
     @Test

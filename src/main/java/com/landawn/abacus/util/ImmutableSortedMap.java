@@ -899,7 +899,7 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
         final Map.Entry<K, V> entry = sortedMap.firstEntry();
         // Delegate directly and snapshot into ImmutableEntry: avoids SequencedMap's iterator allocation and blocks
         // setValue() leaks if wrap() holds a custom SortedMap whose firstEntry() returns a live mutable entry.
-        return entry == null ? null : (entry instanceof ImmutableEntry<K, V> ie ? ie : ImmutableEntry.copyOf(entry));
+        return toImmutableEntry(entry);
     }
 
     /**
@@ -918,12 +918,14 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
     public ImmutableEntry<K, V> lastEntry() {
         final Map.Entry<K, V> entry = sortedMap.lastEntry();
         // Avoids SequencedMap.lastEntry() default (which allocates reversed() + entrySet().iterator()) and blocks setValue() leaks.
-        return entry == null ? null : (entry instanceof ImmutableEntry<K, V> ie ? ie : ImmutableEntry.copyOf(entry));
+        return toImmutableEntry(entry);
     }
 
-    // Overrides SortedMap.pollFirstEntry(), whose default returns null on an EMPTY map instead of
-    // throwing - the same silent no-op that AbstractImmutableMap.replaceAll() is overridden to block.
-    // ImmutableNavigableMap already blocks it unconditionally; this brings ImmutableSortedMap in line.
+    static <K, V> ImmutableEntry<K, V> toImmutableEntry(final Map.Entry<K, V> entry) {
+        return entry == null ? null : ImmutableEntry.copyOf(entry);
+    }
+
+    // The SortedMap default silently returns null for empty maps. All immutable maps reject mutation.
     /**
      * This operation is not supported by this immutable map.
      * Attempting to call this method will always throw an {@link UnsupportedOperationException}.

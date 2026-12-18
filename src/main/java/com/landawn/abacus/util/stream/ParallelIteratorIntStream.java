@@ -15,16 +15,14 @@
 package com.landawn.abacus.util.stream;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Deque;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
-import java.util.function.BiFunction;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
 import java.util.function.IntBinaryOperator;
@@ -39,18 +37,12 @@ import java.util.function.Supplier;
 import java.util.stream.Collector;
 
 import com.landawn.abacus.util.AsyncExecutor;
-import com.landawn.abacus.util.ByteIterator;
-import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.ContinuableFuture;
-import com.landawn.abacus.util.DoubleIterator;
-import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IntIterator;
-import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.MutableLong;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.ShortIterator;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.u.OptionalInt;
@@ -92,7 +84,8 @@ import com.landawn.abacus.util.function.IntToShortFunction;
  * }</pre>
  *
  * <p><b>Thread Safety:</b> A parallel operation synchronizes its own worker threads while they
- * consume the underlying iterator. The stream instance itself is not intended to be driven
+ * consume the underlying iterator. When one worker observes the end of the source, the others finish
+ * processing elements already taken without probing that iterator again. A stream cannot be driven
  * concurrently by multiple callers or reused for independent operations.
  *
  * <p><b>Encounter Order:</b> Unless an operation explicitly states otherwise, parallel intermediate
@@ -124,6 +117,8 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
     private final AsyncExecutor asyncExecutor;
     private final boolean cancelUncompletedThreads;
     private volatile IteratorIntStream sequential;
+    // The submitting thread can stop launching readers as soon as a worker reaches EOF.
+    private volatile boolean sourceExhausted;
 
     /**
      * Constructs a ParallelIteratorIntStream from an IntIterator with the specified configuration for parallel processing.
@@ -200,6 +195,21 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 mergeCloseHandlers(closeHandlers, stream));
     }
 
+    // Called under the elements monitor. Exhaustion belongs to the shared cursor, not to each worker.
+    // Keep it separate from cancellation so workers can finish draining their own mapped children.
+    private boolean hasNextSourceElement() {
+        if (sourceExhausted) {
+            return false;
+        }
+
+        if (elements.hasNext()) {
+            return true;
+        }
+
+        sourceExhausted = true;
+        return false;
+    }
+
     /**
      * Returns a parallel stream consisting of the elements of this stream that match the given predicate. Uses the
      * sequential implementation, without worker threads, when this stream is limited to a single thread
@@ -224,56 +234,46 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.filter(predicate);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<IntIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new IntIterator() {
-                private int next;
-                private boolean hasNext = false;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext) {
-                        try {
-                            while (stopped.isFalse()) {
-                                synchronized (source) {
-                                    if (stopped.isFalse() && source.hasNext()) {
-                                        next = source.nextInt();
-                                    } else {
-                                        break;
-                                    }
-                                }
-
-                                if (predicate.test(next)) {
-                                    hasNext = true;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                while (pull(null)) {
+                    if (predicate.test(value)) {
+                        return emit(value);
                     }
-
-                    return hasNext;
                 }
+                return false;
+            }
+        }).asIntStream();
+    }
 
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
+    // Reading and signalling a failed source share the same lock. User callbacks run outside it.
+    private abstract class SourceWorker extends ParallelPrimitiveBuffer.Worker {
+        int value;
 
-                    hasNext = false;
-                    return next;
-                }
-            });
+        SourceWorker(final MutableBoolean stopped) {
+            super(stopped);
         }
 
-        return new ParallelIteratorIntStream(ParallelPrimitiveBuffer.concatInt(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        final boolean pull(final MutableBoolean hasMore) {
+            synchronized (elements) {
+                if (stopped.isTrue() || (hasMore != null && hasMore.isFalse())) {
+                    return false;
+                }
+                try {
+                    // A probe or a read can close this stage before returning.
+                    if (!hasNextSourceElement() || stopped.isTrue()) {
+                        return false;
+                    }
+                    value = elements.nextInt();
+                    return stopped.isFalse();
+                } catch (final Throwable e) {
+                    stopped.setTrue();
+                    throw e;
+                }
+            }
+        }
     }
 
     /**
@@ -281,8 +281,8 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * element. Uses the sequential implementation, without worker threads, when this stream is limited to a single
      * thread ({@code maxThreadNum} is 1; the result is still a parallel stream); otherwise worker threads take the
      * elements one at a time from the shared iterator, test them concurrently and pass the retained elements to the
-     * returned stream through a bounded primitive buffer without boxing. No further element is taken from the iterator
-     * once an element fails the predicate.
+     * returned stream through a bounded primitive buffer without boxing. Workers stop claiming elements when they
+     * observe a failed match. A read already in progress may complete.
      *
      * <p><b>&#9888;&#65039; Parallel streams:</b> this operation does not guarantee encounter-order prefix semantics:
      * an element that follows the first non-matching one is still returned if a worker had already taken it and it
@@ -306,78 +306,21 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.takeWhile(predicate);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<IntIterator> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean hasMore = MutableBoolean.of(true);
         final MutableBoolean stopped = MutableBoolean.of(false);
+        final MutableBoolean hasMore = MutableBoolean.of(true);
 
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new IntIterator() {
-                private int next;
-                private boolean hasNext = false;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && hasMore.isTrue() && stopped.isFalse()) {
-                        final int candidate;
-
-                        synchronized (source) {
-                            if (hasMore.isFalse() || stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    candidate = source.nextInt();
-                                } else {
-                                    hasMore.setFalse();
-                                    return false;
-                                }
-                            } catch (final Throwable e) {
-                                hasMore.setFalse();
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        try {
-                            if (predicate.test(candidate)) {
-                                if (stopped.isFalse()) {
-                                    next = candidate;
-                                    hasNext = true;
-                                }
-                            } else {
-                                hasMore.setFalse();
-                            }
-                        } catch (final Throwable e) {
-                            hasMore.setFalse();
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return hasNext;
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                // An earlier input may already be in flight when another worker rejects a
+                // later value. Finish those predicates while blocking new source reads.
+                if (hasMore.isFalse() || !pull(hasMore) || !predicate.test(value)) {
+                    hasMore.setFalse();
+                    return false;
                 }
-
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-                    return next;
-                }
-            });
-        }
-
-        final Runnable stopWorkers = () -> {
-            stopped.setTrue();
-            hasMore.setFalse();
-        };
-
-        return new ParallelIteratorIntStream(ParallelPrimitiveBuffer.concatInt(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopWorkers, closeHandlersForNewStream(), true));
+                return stopped.isFalse() && emit(value);
+            }
+        }).asIntStream();
     }
 
     /**
@@ -406,93 +349,35 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.dropWhile(predicate);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<IntIterator> iters = new ArrayList<>(maxThreadNum);
-        final Object dropLock = new Object();
-        final AtomicBoolean dropped = new AtomicBoolean(false);
         final MutableBoolean stopped = MutableBoolean.of(false);
+        final MutableBoolean dropped = MutableBoolean.of(false);
 
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new IntIterator() {
-                private int next;
-                private boolean hasNext = false;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        if (!dropped.get()) {
-                            // Serialize prefix dropping on dropLock while releasing the source monitor before calling user predicate.
-                            synchronized (dropLock) {
-                                try {
-                                    while (!dropped.get()) {
-                                        if (stopped.isTrue()) {
-                                            return false;
-                                        }
-
-                                        final boolean pulled;
-
-                                        synchronized (source) {
-                                            if (stopped.isFalse() && source.hasNext()) {
-                                                next = source.nextInt();
-                                                pulled = true;
-                                            } else {
-                                                pulled = false;
-                                            }
-                                        }
-
-                                        if (!pulled) {
-                                            return false;
-                                        }
-
-                                        if (!predicate.test(next)) {
-                                            hasNext = true;
-                                            dropped.set(true);
-                                            return true;
-                                        }
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                if (dropped.isFalse()) {
+                    // Only prefix readers need this lock. The predicate never holds the source monitor.
+                    synchronized (dropped) {
+                        if (dropped.isFalse()) {
+                            try {
+                                while (pull(null)) {
+                                    if (!predicate.test(value)) {
+                                        return emit(value);
                                     }
-                                } catch (final Throwable e) {
-                                    stopped.setTrue();
-                                    throw e;
                                 }
-                            }
-                        }
-
-                        if (stopped.isFalse()) {
-                            synchronized (source) {
-                                if (stopped.isTrue()) {
-                                    return false;
-                                }
-
-                                try {
-                                    if (source.hasNext()) {
-                                        next = source.nextInt();
-                                        hasNext = true;
-                                    }
-                                } catch (final Throwable e) {
-                                    stopped.setTrue();
-                                    throw e;
-                                }
+                                return false;
+                            } catch (final Throwable e) {
+                                stopped.setTrue();
+                                throw e;
+                            } finally {
+                                dropped.setTrue();
                             }
                         }
                     }
-
-                    return hasNext;
                 }
-
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-                    return next;
-                }
-            });
-        }
-
-        return new ParallelIteratorIntStream(ParallelPrimitiveBuffer.concatInt(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+                return pull(null) && emit(value);
+            }
+        }).asIntStream();
     }
 
     /**
@@ -518,58 +403,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.map(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<IntIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new IntIterator() {
-                private int next;
-                private boolean hasNext;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    hasNext = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return hasNext;
-                }
-
-                @Override
-                public int nextInt() {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return mapper.applyAsInt(next);
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorIntStream(ParallelPrimitiveBuffer.concatInt(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                return pull(null) && emit(mapper.applyAsInt(value));
+            }
+        }).asIntStream();
     }
 
     /**
@@ -595,58 +435,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.mapToChar(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<CharIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new CharIterator() {
-                private int next;
-                private boolean hasNext;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    hasNext = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return hasNext;
-                }
-
-                @Override
-                public char nextChar() {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return mapper.applyAsChar(next);
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorCharStream(ParallelPrimitiveBuffer.concatChar(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                return pull(null) && emit(mapper.applyAsChar(value));
+            }
+        }).asCharStream();
     }
 
     /**
@@ -672,58 +467,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.mapToByte(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<ByteIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ByteIterator() {
-                private int next;
-                private boolean hasNext;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    hasNext = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return hasNext;
-                }
-
-                @Override
-                public byte nextByte() {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return mapper.applyAsByte(next);
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorByteStream(ParallelPrimitiveBuffer.concatByte(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                return pull(null) && emit(mapper.applyAsByte(value));
+            }
+        }).asByteStream();
     }
 
     /**
@@ -749,58 +499,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.mapToShort(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<ShortIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ShortIterator() {
-                private int next;
-                private boolean hasNext;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    hasNext = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return hasNext;
-                }
-
-                @Override
-                public short nextShort() {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return mapper.applyAsShort(next);
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorShortStream(ParallelPrimitiveBuffer.concatShort(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                return pull(null) && emit(mapper.applyAsShort(value));
+            }
+        }).asShortStream();
     }
 
     /**
@@ -826,58 +531,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.mapToLong(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<LongIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new LongIterator() {
-                private int next;
-                private boolean hasNext;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    hasNext = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return hasNext;
-                }
-
-                @Override
-                public long nextLong() {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return mapper.applyAsLong(next);
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorLongStream(ParallelPrimitiveBuffer.concatLong(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                return pull(null) && emit(mapper.applyAsLong(value));
+            }
+        }).asLongStream();
     }
 
     /**
@@ -903,58 +563,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.mapToFloat(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<FloatIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new FloatIterator() {
-                private int next;
-                private boolean hasNext;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    hasNext = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return hasNext;
-                }
-
-                @Override
-                public float nextFloat() {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return mapper.applyAsFloat(next);
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorFloatStream(ParallelPrimitiveBuffer.concatFloat(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                return pull(null) && emit(Float.floatToRawIntBits(mapper.applyAsFloat(value)));
+            }
+        }).asFloatStream();
     }
 
     /**
@@ -980,58 +595,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.mapToDouble(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<DoubleIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new DoubleIterator() {
-                private int next;
-                private boolean hasNext;
-
-                @Override
-                public boolean hasNext() {
-                    if (!hasNext && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
-
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    hasNext = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return hasNext;
-                }
-
-                @Override
-                public double nextDouble() {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return mapper.applyAsDouble(next);
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorDoubleStream(ParallelPrimitiveBuffer.concatDouble(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        return new ParallelPrimitiveBuffer.Workers(this, maxThreadNum, stopped, ignored -> new SourceWorker(stopped) {
+            @Override
+            boolean read() {
+                return pull(null) && emit(Double.doubleToRawLongBits(mapper.applyAsDouble(value)));
+            }
+        }).asDoubleStream();
     }
 
     /**
@@ -1059,58 +629,95 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.mapToObj(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<Iterator<T>> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
+        return Stream.parallelWorkers(this, maxThreadNum, stopped, ignored -> new MappedWorker<>(mapper, stopped));
+    }
 
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ObjIteratorEx<>() {
-                private int next;
-                private boolean ready;
+    // Normal map workers use the iterator interface and preserve null values. Flattening
+    // workers use get() to skip nulls (including empty batches normalized by their mapper).
+    private final class MappedWorker<T> extends ObjIteratorEx<T> implements Supplier<T> {
+        private final IntFunction<? extends T> mapper;
+        private final MutableBoolean stopped;
+        private int next;
+        private boolean ready;
 
-                @Override
-                public boolean hasNext() {
-                    if (!ready && stopped.isFalse()) {
-                        synchronized (source) {
-                            if (stopped.isTrue()) {
-                                return false;
-                            }
+        MappedWorker(final IntFunction<? extends T> mapper, final MutableBoolean stopped) {
+            this.mapper = mapper;
+            this.stopped = stopped;
+        }
 
-                            try {
-                                if (source.hasNext()) {
-                                    next = source.nextInt();
-                                    ready = true;
-                                }
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-                    }
-
-                    return ready;
-                }
-
-                @Override
-                public T next() throws NoSuchElementException {
-                    if (!ready && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    ready = false;
-
+        @Override
+        public boolean hasNext() {
+            if (!ready && stopped.isFalse()) {
+                synchronized (elements) {
                     try {
-                        return mapper.apply(next);
+                        if (stopped.isFalse() && hasNextSourceElement() && stopped.isFalse()) {
+                            next = elements.nextInt();
+                            ready = stopped.isFalse();
+                        }
                     } catch (final Throwable e) {
+                        // A sibling waiting on this cursor must see a failed read before it can poll again.
                         stopped.setTrue();
                         throw e;
                     }
                 }
-            });
+            }
+            return ready;
         }
 
-        return new ParallelIteratorStream<>(Stream.parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor), false, null,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        @Override
+        public T next() {
+            if (!ready && !hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            ready = false;
+            try {
+                return mapper.apply(next);
+            } catch (final Throwable e) {
+                stopped.setTrue();
+                throw e;
+            }
+        }
+
+        @Override
+        public T get() {
+            while (hasNext()) {
+                final T batch = next();
+                if (batch != null) {
+                    return batch;
+                }
+            }
+            return null;
+        }
+    }
+
+    private <S extends StreamBase<?, ?, ?, ?, ?, ?, ?, ?>, I extends IteratorEx<?>> S flatMapWorkers(final IntFunction<? extends S> mapper,
+            final ParallelPrimitiveBuffer.FlatMapStage<S, I> stage) {
+        return stage.fromWorkers(maxThreadNum, ignored -> new ParallelPrimitiveBuffer.FlatMapWorker<>(stage, false) {
+            @Override
+            S mapNext() {
+                final int value;
+                synchronized (elements) {
+                    if (this.stage.onGoing.isFalse()) {
+                        return finish();
+                    }
+
+                    try {
+                        if (!hasNextSourceElement() || this.stage.onGoing.isFalse()) {
+                            return finish();
+                        }
+                        value = elements.nextInt();
+                    } catch (final Throwable e) {
+                        // Signal stop before releasing the elements monitor so waiting siblings cannot poll a failed source.
+                        this.stage.onGoing.setFalse();
+                        throw e;
+                    }
+                }
+
+                return this.stage.onGoing.isFalse() ? finish() : mapper.apply(value);
+            }
+        });
     }
 
     /**
@@ -1121,13 +728,14 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded
      * primitive buffer without boxing.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param mapper a non-interfering, stateless function that returns an {@code IntStream} for each element
      * @return a new parallel {@code IntStream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns this stream, the result, or a view sharing either iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -1140,204 +748,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMap(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<IntIteratorEx> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the stream this method returns, for the workers' "flatMap into itself"
-        // check. That stream is built on the workers, so it does not exist yet while they are created: the holder is set right after the
-        // stream is created, before it is returned. No worker runs before that (the workers start on the first hasNext() of the returned
-        // stream), and starting them publishes the value to them.
-        final Holder<IntIteratorEx> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new IntIteratorEx() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private IntIterator cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final IntStream mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): as the sequential flatMap. The upstream itself was read by this worker
-                        // past the source lock and then closed by this stage (elements were lost), and the returned stream itself made this
-                        // worker wait for the buffer it feeds (a hang). Checked before the mapped stream is opened or adopted, so this
-                        // stage neither reads nor closes it; the failure stops the sibling workers and reaches the consumer as any worker
-                        // failure does.
-                        if (mapped == ParallelIteratorIntStream.this
-                                || (mapped instanceof final IteratorIntStream stream && stream.elements == resultIterator.value())) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.nextInt();
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
-                        throw e;
-                    }
-                }
-
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final IntStream result = new ParallelIteratorIntStream(ParallelPrimitiveBuffer.concatInt(iters, cancelUncompletedThreads, asyncExecutor), false,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+        return flatMapWorkers(mapper, ParallelPrimitiveBuffer.FlatMapStage.ofInt(this));
     }
 
     /**
@@ -1367,82 +778,10 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatmap(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<IntIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new IntIterator() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private Iterator<? extends Integer> cur = null;
-
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    try {
-                        while (!exhausted && stopped.isFalse()) {
-                            if (cur != null) {
-                                if (cur.hasNext()) {
-                                    hasNext = true;
-                                    return true;
-                                }
-
-                                // An exhausted iterator can retain the entire mapped collection.
-                                cur = null;
-                            }
-
-                            synchronized (source) {
-                                if (stopped.isFalse() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-
-                            final Collection<? extends Integer> c = mapper.apply(next);
-                            cur = N.isEmpty(c) ? null : c.iterator();
-                        }
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        cur = null;
-                        throw e;
-                    }
-
-                    cur = null;
-                    return false;
-                }
-
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-                    final Integer value;
-
-                    try {
-                        value = cur.next();
-                    } catch (final Throwable e) {
-                        // A failing collection iterator stops the sibling workers, as a failure in hasNext() does.
-                        stopped.setTrue();
-                        cur = null;
-                        throw e;
-                    }
-                    return value == null ? 0 : value;
-                }
-            });
-        }
-
-        return new ParallelIteratorIntStream(ParallelPrimitiveBuffer.concatInt(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        final IntFunction<Collection<Integer>> mapped = v -> ParallelIteratorStream.batchOrNull(mapper.apply(v), stopped);
+        return ParallelPrimitiveBuffer.<Integer> collections(this, maxThreadNum, stopped, ignored -> new MappedWorker<>(mapped, stopped), value -> value)
+                .asIntStream();
     }
 
     /**
@@ -1471,69 +810,11 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapArray(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        // Worker state (cur/idx/len/exhausted) is exclusively worker-owned; PrimitiveRing drops worker references on close without cross-thread mutation.
-        final List<IntIterator> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new IntIterator() {
-                private int next;
-                private boolean exhausted;
-                private int[] cur = null;
-                private int len = 0;
-                private int idx = 0;
-
-                @Override
-                public boolean hasNext() {
-                    try {
-                        while (idx >= len && !exhausted && stopped.isFalse()) {
-                            cur = null;
-
-                            synchronized (source) {
-                                if (stopped.isFalse() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-
-                            cur = mapper.apply(next);
-                            len = N.len(cur);
-                            idx = 0;
-                        }
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        cur = null;
-                        len = 0;
-                        idx = 0;
-                        throw e;
-                    }
-
-                    return idx < len;
-                }
-
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (idx >= len && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    final int val = cur[idx++];
-
-                    if (idx >= len) {
-                        cur = null;
-                    }
-
-                    return val;
-                }
-            });
-        }
-
-        return new ParallelIteratorIntStream(ParallelPrimitiveBuffer.concatInt(iters, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
-                splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        final IntFunction<int[]> mapped = v -> ParallelPrimitiveBuffer.batchOrNull(mapper.apply(v));
+        return ParallelPrimitiveBuffer
+                .<int[]> arrays(this, maxThreadNum, stopped, ignored -> new MappedWorker<>(mapped, stopped), a -> a.length, (a, i) -> a[i])
+                .asIntStream();
     }
 
     /**
@@ -1544,13 +825,14 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded
      * primitive buffer without boxing.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param mapper a non-interfering, stateless function that returns a {@code CharStream} for each element
      * @return a new parallel {@code CharStream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the result or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -1563,197 +845,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapToChar(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<CharIteratorEx> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the returned stream, for the workers' check; as in flatMap above.
-        final Holder<CharIteratorEx> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new CharIteratorEx() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private CharIterator cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final CharStream mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself (a hang or a wrong result before), checked as
-                        // in flatMap above; a mapped stream of another type cannot be the upstream.
-                        if (mapped instanceof final IteratorCharStream stream && stream.elements == resultIterator.value()) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public char nextChar() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.nextChar();
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
-                        throw e;
-                    }
-                }
-
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final CharStream result = new ParallelIteratorCharStream(ParallelPrimitiveBuffer.concatChar(iters, cancelUncompletedThreads, asyncExecutor), false,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+        return flatMapWorkers(mapper, ParallelPrimitiveBuffer.FlatMapStage.ofChar(this));
     }
 
     /**
@@ -1764,13 +856,14 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded
      * primitive buffer without boxing.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param mapper a non-interfering, stateless function that returns a {@code ByteStream} for each element
      * @return a new parallel {@code ByteStream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the result or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -1783,197 +876,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapToByte(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<ByteIteratorEx> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the returned stream, for the workers' check; as in flatMap above.
-        final Holder<ByteIteratorEx> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ByteIteratorEx() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private ByteIterator cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final ByteStream mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself (a hang or a wrong result before), checked as
-                        // in flatMap above; a mapped stream of another type cannot be the upstream.
-                        if (mapped instanceof final IteratorByteStream stream && stream.elements == resultIterator.value()) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public byte nextByte() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.nextByte();
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
-                        throw e;
-                    }
-                }
-
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final ByteStream result = new ParallelIteratorByteStream(ParallelPrimitiveBuffer.concatByte(iters, cancelUncompletedThreads, asyncExecutor), false,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+        return flatMapWorkers(mapper, ParallelPrimitiveBuffer.FlatMapStage.ofByte(this));
     }
 
     /**
@@ -1984,13 +887,14 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded
      * primitive buffer without boxing.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param mapper a non-interfering, stateless function that returns a {@code ShortStream} for each element
      * @return a new parallel {@code ShortStream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the result or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -2003,197 +907,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapToShort(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<ShortIteratorEx> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the returned stream, for the workers' check; as in flatMap above.
-        final Holder<ShortIteratorEx> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ShortIteratorEx() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private ShortIterator cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final ShortStream mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself (a hang or a wrong result before), checked as
-                        // in flatMap above; a mapped stream of another type cannot be the upstream.
-                        if (mapped instanceof final IteratorShortStream stream && stream.elements == resultIterator.value()) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public short nextShort() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.nextShort();
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
-                        throw e;
-                    }
-                }
-
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final ShortStream result = new ParallelIteratorShortStream(ParallelPrimitiveBuffer.concatShort(iters, cancelUncompletedThreads, asyncExecutor), false,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+        return flatMapWorkers(mapper, ParallelPrimitiveBuffer.FlatMapStage.ofShort(this));
     }
 
     /**
@@ -2204,13 +918,14 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded
      * primitive buffer without boxing.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param mapper a non-interfering, stateless function that returns a {@code LongStream} for each element
      * @return a new parallel {@code LongStream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the result or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -2223,197 +938,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapToLong(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<LongIteratorEx> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the returned stream, for the workers' check; as in flatMap above.
-        final Holder<LongIteratorEx> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new LongIteratorEx() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private LongIterator cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final LongStream mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself (a hang or a wrong result before), checked as
-                        // in flatMap above; a mapped stream of another type cannot be the upstream.
-                        if (mapped instanceof final IteratorLongStream stream && stream.elements == resultIterator.value()) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public long nextLong() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.nextLong();
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
-                        throw e;
-                    }
-                }
-
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final LongStream result = new ParallelIteratorLongStream(ParallelPrimitiveBuffer.concatLong(iters, cancelUncompletedThreads, asyncExecutor), false,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+        return flatMapWorkers(mapper, ParallelPrimitiveBuffer.FlatMapStage.ofLong(this));
     }
 
     /**
@@ -2424,13 +949,14 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded
      * primitive buffer without boxing.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param mapper a non-interfering, stateless function that returns a {@code FloatStream} for each element
      * @return a new parallel {@code FloatStream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the result or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -2443,197 +969,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapToFloat(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<FloatIteratorEx> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the returned stream, for the workers' check; as in flatMap above.
-        final Holder<FloatIteratorEx> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new FloatIteratorEx() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private FloatIterator cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final FloatStream mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself (a hang or a wrong result before), checked as
-                        // in flatMap above; a mapped stream of another type cannot be the upstream.
-                        if (mapped instanceof final IteratorFloatStream stream && stream.elements == resultIterator.value()) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public float nextFloat() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.nextFloat();
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
-                        throw e;
-                    }
-                }
-
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final FloatStream result = new ParallelIteratorFloatStream(ParallelPrimitiveBuffer.concatFloat(iters, cancelUncompletedThreads, asyncExecutor), false,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+        return flatMapWorkers(mapper, ParallelPrimitiveBuffer.FlatMapStage.ofFloat(this));
     }
 
     /**
@@ -2644,13 +980,14 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded
      * primitive buffer without boxing.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param mapper a non-interfering, stateless function that returns a {@code DoubleStream} for each element
      * @return a new parallel {@code DoubleStream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the result or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -2663,197 +1000,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapToDouble(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<DoubleIteratorEx> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the returned stream, for the workers' check; as in flatMap above.
-        final Holder<DoubleIteratorEx> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new DoubleIteratorEx() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private DoubleIterator cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final DoubleStream mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself (a hang or a wrong result before), checked as
-                        // in flatMap above; a mapped stream of another type cannot be the upstream.
-                        if (mapped instanceof final IteratorDoubleStream stream && stream.elements == resultIterator.value()) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public double nextDouble() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.nextDouble();
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
-                        throw e;
-                    }
-                }
-
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final DoubleStream result = new ParallelIteratorDoubleStream(ParallelPrimitiveBuffer.concatDouble(iters, cancelUncompletedThreads, asyncExecutor),
-                false, maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+        return flatMapWorkers(mapper, ParallelPrimitiveBuffer.FlatMapStage.ofDouble(this));
     }
 
     /**
@@ -2863,14 +1010,15 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      * parallel stream); otherwise worker threads take the elements one at a time from the shared iterator, call the
      * mapper concurrently and pass the elements of the mapped streams to the returned stream through a bounded buffer.
      *
-     * <p>A {@code null} mapped stream is treated as empty. Each mapped stream is closed once its elements have been
-     * consumed, and at the latest when the returned stream is closed. The order of elements in the resulting stream is
-     * not guaranteed when worker threads are used.
+     * <p>A {@code null} mapped stream is treated as empty. Workers close each child after consuming it. Closing
+     * the result closes active children. A worker that receives a new child after cancellation closes it itself.
+     * Parallel workers may emit results out of order.
      *
      * @param <T> the element type of the new stream
      * @param mapper a non-interfering, stateless function that returns a {@code Stream<? extends T>} for each element
      * @return a new parallel object {@code Stream} of the flattened mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the result or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @Override
@@ -2883,197 +1031,31 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatMapToObj(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<ObjIteratorEx<T>> iters = new ArrayList<>(maxThreadNum);
-        final MutableBoolean stopped = MutableBoolean.of(false);
-        // deep review 2026-11-30 (round 8, F-2): the iterator of the returned stream, for the workers' check; as in flatMap above.
-        final Holder<ObjIteratorEx<T>> resultIterator = new Holder<>();
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ObjIteratorEx<>() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private Iterator<? extends T> cur = null;
-                private final MappedStreamHolder mappedStream = new MappedStreamHolder();
-
-                // "resource": the mapped stream assigned in the loop below is either adopted by mappedStream (closed with
-                // this iterator) or closed here on failure. On the method because it is assigned after its declaration.
-                @SuppressWarnings("resource")
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
+        final ParallelIteratorStream.FlatMapStage<T> result = new ParallelIteratorStream.FlatMapStage<>(this);
+        return result.fromWorkers(maxThreadNum, ignored -> new ParallelIteratorStream.FlatMapWorker<>(result, false) {
+            @Override
+            Stream<? extends T> mapNext() {
+                final int value;
+                synchronized (elements) {
+                    if (stage.stopped.isTrue()) {
+                        return finish();
                     }
-
-                    while (!exhausted && stopped.isFalse()) {
-                        if (cur != null) {
-                            final boolean more;
-
-                            try {
-                                more = cur.hasNext();
-                            } catch (final Throwable e) {
-                                stopped.setTrue();
-                                closeMappedStreamOnFailure(e);
-                                throw e;
-                            }
-
-                            if (more) {
-                                hasNext = true;
-                                return true;
-                            }
-
-                            try {
-                                closeMappedStream();
-                            } catch (final Throwable e) {
-                                // A failing close of an exhausted mapped stream must stop the sibling workers too, as
-                                // every other failure here does; otherwise they keep pulling from an infinite source.
-                                stopped.setTrue();
-                                throw e;
-                            }
-                        }
-
-                        // Stop pulling and mapping once the stream is closed or a sibling worker failed (stopped); on an infinite
-                        // source the sibling workers would otherwise keep running forever.
-                        if (stopped.isTrue() || mappedStream.isClosed()) {
-                            exhausted = true;
-                            cur = null;
-                            break;
-                        }
-
-                        try {
-                            synchronized (source) {
-                                if (stopped.isFalse() && !mappedStream.isClosed() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        final Stream<? extends T> mapped;
-
-                        try {
-                            mapped = mapper.apply(next);
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself (a hang or a wrong result before), checked as
-                        // in flatMap above; a mapped stream of another type cannot be the upstream.
-                        if (mapped instanceof final IteratorStream<?> stream && stream.elements == resultIterator.value()) {
-                            stopped.setTrue();
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        try {
-                            // Obtain the iterator before publishing mapped to mappedStream so a concurrent closeResource()
-                            // cannot close mapped in between and make iteratorEx() throw IllegalStateException.
-                            cur = mapped == null ? null : mapped.iteratorEx();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            cur = null;
-
-                            if (mapped != null) {
-                                try {
-                                    mapped.close();
-                                } catch (final Throwable suppressed) {
-                                    addSuppressedIfDistinct(e, suppressed);
-                                }
-                            }
-
-                            throw e;
-                        }
-
-                        if (!mappedStream.adopt(mapped)) {
-                            // Clear worker state before close() so a throwing close handler never leaves cur dangling.
-                            exhausted = true;
-                            cur = null;
-
-                            if (mapped != null) {
-                                mapped.close();
-                            }
-
-                            break;
-                        }
-                    }
-
-                    if (cur != null) {
-                        try {
-                            closeMappedStream();
-                        } catch (final Throwable e) {
-                            stopped.setTrue();
-                            throw e;
-                        }
-                    }
-
-                    return false;
-                }
-
-                @Override
-                public T next() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
 
                     try {
-                        return cur.next();
+                        if (!hasNextSourceElement() || stage.stopped.isTrue()) {
+                            return finish();
+                        }
+                        value = elements.nextInt();
                     } catch (final Throwable e) {
-                        stopped.setTrue();
-                        closeMappedStreamOnFailure(e);
+                        // Signal stop before releasing the elements monitor so waiting siblings cannot poll a failed source.
+                        stage.stopped.setTrue();
                         throw e;
                     }
                 }
 
-                @Override
-                public void closeResource() {
-                    stopped.setTrue();
-                    closeMappedStream(true);
-                }
-
-                private void closeMappedStream() {
-                    closeMappedStream(false);
-                }
-
-                private void closeMappedStream(final boolean noMoreAdoptions) {
-                    if (!noMoreAdoptions) {
-                        cur = null;
-                    }
-
-                    mappedStream.close(noMoreAdoptions);
-                }
-
-                // Close the mapped stream as soon as its iteration fails instead of leaving it open until the outer
-                // stream is closed; a failure of that close is attached to the iteration failure.
-                private void closeMappedStreamOnFailure(final Throwable e) {
-                    try {
-                        closeMappedStream();
-                    } catch (final Throwable ce) {
-                        addSuppressedIfDistinct(e, ce);
-                    }
-                }
-            });
-        }
-
-        // Review 2026-11-26 (B4): set stopped BEFORE the upstream close handlers run; the workers used to keep pulling
-        // from the source and calling the mapper during the whole upstream teardown.
-        // Child first (review 2026-11-26): stop the workers, then close the open mapped streams, then run the upstream onClose handlers.
-        final Deque<LocalRunnable> newCloseHandlers = mergeCloseHandlers(stopped::setTrue,
-                closeHandlersForNewStream(mergeCloseHandlers(() -> closeIterators(iters), closeHandlers(), true)), true);
-
-        final Stream<T> result = new ParallelIteratorStream<>(Stream.parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor),
-                false, null, maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, newCloseHandlers);
-        resultIterator.setValue(result.iteratorEx()); // set before the stream is returned, so before any worker can start: see resultIterator above
-
-        return result;
+                return stage.stopped.isTrue() ? finish() : mapper.apply(value);
+            }
+        });
     }
 
     /**
@@ -3100,79 +1082,13 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         checkArgNotNull(mapper, cs.mapper);
 
         if (canBeSequential(maxThreadNum)) {
-            // Review 2026-11-27: as flatMapArray, the sequential view reads each mapped array in place (and stops after
-            // close()); the inherited path went through flatMapToObj(t -> Stream.of(mapper.apply(t))), one stream per element.
-            //noinspection resource
-            return new ParallelIteratorStream<>(sequential().flatMapArrayToObj(mapper), false, null, maxThreadNum, splitStrategy, asyncExecutor,
-                    cancelUncompletedThreads, null);
+            return super.flatMapArrayToObj(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<ObjIteratorEx<T>> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ObjIteratorEx<>() {
-                private int next;
-                private boolean exhausted;
-                private T[] cur = null;
-                private int len = 0;
-                private int idx = 0;
-
-                @Override
-                public boolean hasNext() {
-                    try {
-                        while (idx >= len && !exhausted && stopped.isFalse()) {
-                            cur = null;
-
-                            synchronized (source) {
-                                if (stopped.isFalse() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    break;
-                                }
-                            }
-
-                            cur = mapper.apply(next);
-                            len = N.len(cur);
-                            idx = 0;
-                        }
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        cur = null;
-                        len = 0;
-                        idx = 0;
-                        throw e;
-                    }
-
-                    if (idx < len) {
-                        return true;
-                    }
-
-                    cur = null;
-                    return false;
-                }
-
-                @Override
-                public T next() throws NoSuchElementException {
-                    if (idx >= len && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    final T ret = cur[idx++];
-
-                    if (idx >= len) {
-                        cur = null;
-                    }
-
-                    return ret;
-                }
-            });
-        }
-
-        return new ParallelIteratorStream<>(Stream.parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor), false, null,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        final IntFunction<T[]> mapped = v -> ParallelIteratorStream.batchOrNull(mapper.apply(v));
+        return Stream.parallelWorkers(this, maxThreadNum, stopped,
+                ignored -> new ParallelIteratorStream.ArrayResults<>(new MappedWorker<>(mapped, stopped), stopped));
     }
 
     /**
@@ -3202,80 +1118,10 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             return super.flatmapToObj(mapper);
         }
 
-        final IntIterator source = iteratorEx();
-        final List<ObjIteratorEx<T>> iters = new ArrayList<>(maxThreadNum);
         final MutableBoolean stopped = MutableBoolean.of(false);
-
-        for (int i = 0; i < maxThreadNum; i++) {
-            iters.add(new ObjIteratorEx<>() {
-                private int next;
-                private boolean exhausted;
-                private boolean hasNext;
-                private Iterator<? extends T> cur = null;
-
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    try {
-                        while (!exhausted && stopped.isFalse()) {
-                            if (cur != null) {
-                                if (cur.hasNext()) {
-                                    hasNext = true;
-                                    return true;
-                                }
-
-                                // An exhausted iterator can retain the entire mapped collection.
-                                cur = null;
-                            }
-
-                            synchronized (source) {
-                                if (stopped.isFalse() && source.hasNext()) {
-                                    next = source.nextInt();
-                                } else {
-                                    exhausted = true;
-                                    cur = null;
-                                    break;
-                                }
-                            }
-
-                            final Collection<? extends T> c = mapper.apply(next);
-                            cur = N.isEmpty(c) ? null : c.iterator();
-                        }
-                    } catch (final Throwable e) {
-                        stopped.setTrue();
-                        cur = null;
-                        throw e;
-                    }
-
-                    cur = null;
-                    return false;
-                }
-
-                @Override
-                public T next() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-
-                    try {
-                        return cur.next();
-                    } catch (final Throwable e) {
-                        // A failing collection iterator stops the sibling workers, as a failure in hasNext() does.
-                        stopped.setTrue();
-                        cur = null;
-                        throw e;
-                    }
-                }
-            });
-        }
-
-        return new ParallelIteratorStream<>(Stream.parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor), false, null,
-                maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(stopped::setTrue, closeHandlersForNewStream(), true));
+        final IntFunction<Collection<? extends T>> mapped = v -> ParallelIteratorStream.batchOrNull(mapper.apply(v), stopped);
+        return Stream.parallelWorkers(this, maxThreadNum, stopped,
+                ignored -> new ParallelIteratorStream.CollectionResults<T>(new MappedWorker<>(mapped, stopped), stopped));
     }
 
     /**
@@ -3339,7 +1185,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             asyncExecutorToUse = checkAsyncExecutor(asyncExecutor, maxThreadNum);
         } catch (final Throwable e) {
@@ -3359,7 +1205,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                             }
 
                             try {
-                                if (elements.hasNext()) {
+                                if (hasNextSourceElement()) {
                                     next = elements.nextInt();
                                 } else {
                                     break;
@@ -3377,7 +1223,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 }
             };
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && eHolder.value() == null; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, maxThreadNum, i, futureList, eHolder, worker);
             }
         } catch (final Throwable e) { // NOSONAR
@@ -3428,7 +1274,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         }
 
         try {
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && eHolder.value() == null; i++) {
                 final int workerIndex = i;
                 final Runnable worker = () -> {
                     if (eHolder.value() != null) {
@@ -3446,7 +1292,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                                 }
 
                                 try {
-                                    if (elements.hasNext()) {
+                                    if (hasNextSourceElement()) {
                                         next = elements.nextInt();
                                     } else {
                                         break;
@@ -3472,23 +1318,9 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             setError(eHolder, e);
         }
 
-        return completeAndFinishResult(futureList, eHolder, () -> {
-            M res = null;
-
-            for (final M partialMap : partialMaps) {
-                if (partialMap != null) {
-                    if (res == null || res.isEmpty()) {
-                        res = partialMap;
-                    } else if (!partialMap.isEmpty()) {
-                        for (final Map.Entry<K, V> entry : partialMap.entrySet()) {
-                            Collectors.merge(res, entry.getKey(), entry.getValue(), mergeFunction);
-                        }
-                    }
-                }
-            }
-
-            return res != null ? res : N.requireNonNull(mapFactory.get(), "mapFactory returned null");
-        }, this, asyncExecutor, asyncExecutorToUse, (E) null);
+        return completeAndFinishResult(futureList, eHolder,
+                () -> StreamBase.<K, V, M> finishMappedResults(Arrays.asList(partialMaps), mergeFunction, mapFactory), this, asyncExecutor, asyncExecutorToUse,
+                (E) null);
     }
 
     /**
@@ -3542,7 +1374,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         }
 
         try {
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && eHolder.value() == null; i++) {
                 final int workerIndex = i;
                 final Runnable worker = () -> {
                     if (eHolder.value() != null) {
@@ -3551,7 +1383,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
 
                     try {
                         @SuppressWarnings("rawtypes")
-                        final Map<K, Object> map = (Map) N.requireNonNull(mapFactory.get(), "mapFactory returned null");
+                        final Map<K, Object> map = (Map) Collectors.checkStreamGroupMap(mapFactory.get());
                         K key = null;
                         Object valueContainer = null;
                         int next = 0;
@@ -3563,7 +1395,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                                 }
 
                                 try {
-                                    if (elements.hasNext()) {
+                                    if (hasNextSourceElement()) {
                                         next = elements.nextInt();
                                     } else {
                                         break;
@@ -3598,51 +1430,9 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             setError(eHolder, e);
         }
 
-        return completeAndFinishResult(futureList, eHolder, () -> {
-            Map<K, Object> intermediate = null;
-
-            for (final Map<K, Object> partialMap : partialMaps) {
-                if (partialMap != null) {
-                    if (intermediate == null || intermediate.isEmpty()) {
-                        intermediate = partialMap;
-                    } else if (!partialMap.isEmpty()) {
-                        for (final Map.Entry<K, Object> entry : partialMap.entrySet()) {
-                            final K key = entry.getKey();
-                            final Object partialValue = entry.getValue();
-                            final Object v = intermediate.get(key);
-
-                            // deep review 2026-11-30 (round 22): a null value is no container, as on the sequential
-                            // path, which replaces a key -> null entry of the map from mapFactory by a new container
-                            // when the key occurs and keeps it when it does not. Every worker fills its own map from
-                            // mapFactory, where a listed key the worker did not meet still maps to null; that null was
-                            // passed to the combiner (NullPointerException).
-                            if (v == null) {
-                                if (partialValue != null || !intermediate.containsKey(key)) {
-                                    intermediate.put(key, partialValue);
-                                }
-                            } else if (partialValue != null) {
-                                intermediate.put(key, downstreamCombiner.apply(v, partialValue));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (intermediate == null) {
-                @SuppressWarnings("rawtypes")
-                final Map<K, Object> emptyMap = (Map) N.requireNonNull(mapFactory.get(), "mapFactory returned null");
-                intermediate = emptyMap;
-            }
-
-            if (!isIdentityFinish) {
-                final BiFunction<? super K, Object, Object> function = (k, v1) -> downstreamFinisher.apply(v1);
-
-                //noinspection DataFlowIssue
-                Collectors.replaceAll(intermediate, function);
-            }
-
-            return (M) intermediate;
-        }, this, asyncExecutor, asyncExecutorToUse, (E) null);
+        return completeAndFinishResult(futureList, eHolder,
+                () -> StreamBase.<K, D, M> finishGroupedMaps(Arrays.asList(partialMaps), downstreamCombiner, isIdentityFinish, downstreamFinisher, mapFactory),
+                this, asyncExecutor, asyncExecutorToUse, (E) null);
     }
 
     /**
@@ -3675,7 +1465,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             partialResults = new int[maxThreadNum];
             hasElements = new boolean[maxThreadNum];
@@ -3686,7 +1476,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         }
 
         try {
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && eHolder.value() == null; i++) {
                 final int workerIndex = i;
                 final Runnable worker = () -> {
                     int result = identity;
@@ -3701,7 +1491,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                                 }
 
                                 try {
-                                    if (elements.hasNext()) {
+                                    if (hasNextSourceElement()) {
                                         next = elements.nextInt();
                                     } else {
                                         break;
@@ -3736,7 +1526,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             boolean hasAny = false;
             int result = identity;
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < futureList.size(); i++) {
                 if (hasElements[i]) {
                     result = !hasAny ? partialResults[i] : accumulator.applyAsInt(result, partialResults[i]);
                     hasAny = true;
@@ -3772,7 +1562,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             partialResults = new int[maxThreadNum];
             hasValues = new boolean[maxThreadNum];
@@ -3783,7 +1573,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         }
 
         try {
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && eHolder.value() == null; i++) {
                 final int workerIndex = i;
                 final Runnable worker = () -> {
                     boolean hasValue = false;
@@ -3798,7 +1588,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                                 }
 
                                 try {
-                                    if (elements.hasNext()) {
+                                    if (hasNextSourceElement()) {
                                         next = elements.nextInt();
                                     } else {
                                         break;
@@ -3836,7 +1626,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
             boolean hasValue = false;
             int result = 0;
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < futureList.size(); i++) {
                 if (hasValues[i]) {
                     if (!hasValue) {
                         result = partialResults[i];
@@ -3887,7 +1677,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         }
 
         try {
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && eHolder.value() == null; i++) {
                 final int workerIndex = i;
                 final Runnable worker = () -> {
                     if (eHolder.value() != null) {
@@ -3905,7 +1695,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                                 }
 
                                 try {
-                                    if (elements.hasNext()) {
+                                    if (hasNextSourceElement()) {
                                         next = elements.nextInt();
                                     } else {
                                         break;
@@ -3934,7 +1724,10 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         return completeAndFinishResult(futureList, eHolder, () -> {
             R container = null;
 
-            for (final Object c : containers) {
+            for (int i = 0; i < containers.length; i++) {
+                final Object c = containers[i];
+                containers[i] = null;
+
                 if (c != null) {
                     @SuppressWarnings("unchecked")
                     final R partial = (R) c;
@@ -3980,7 +1773,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             result = MutableBoolean.of(false);
             asyncExecutorToUse = checkAsyncExecutor(asyncExecutor, maxThreadNum);
@@ -4001,7 +1794,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                             }
 
                             try {
-                                if (elements.hasNext()) {
+                                if (hasNextSourceElement()) {
                                     next = elements.nextInt();
                                 } else {
                                     break;
@@ -4022,7 +1815,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 }
             };
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && result.isFalse() && eHolder.value() == null; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, maxThreadNum, i, futureList, eHolder, worker);
             }
         } catch (final Throwable e) { // NOSONAR
@@ -4064,7 +1857,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             result = MutableBoolean.of(true);
             asyncExecutorToUse = checkAsyncExecutor(asyncExecutor, maxThreadNum);
@@ -4085,7 +1878,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                             }
 
                             try {
-                                if (elements.hasNext()) {
+                                if (hasNextSourceElement()) {
                                     next = elements.nextInt();
                                 } else {
                                     break;
@@ -4106,7 +1899,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 }
             };
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && result.isTrue() && eHolder.value() == null; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, maxThreadNum, i, futureList, eHolder, worker);
             }
         } catch (final Throwable e) { // NOSONAR
@@ -4147,7 +1940,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             result = MutableBoolean.of(true);
             asyncExecutorToUse = checkAsyncExecutor(asyncExecutor, maxThreadNum);
@@ -4168,7 +1961,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                             }
 
                             try {
-                                if (elements.hasNext()) {
+                                if (hasNextSourceElement()) {
                                     next = elements.nextInt();
                                 } else {
                                     break;
@@ -4189,7 +1982,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 }
             };
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && result.isTrue() && eHolder.value() == null; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, maxThreadNum, i, futureList, eHolder, worker);
             }
         } catch (final Throwable e) { // NOSONAR
@@ -4234,7 +2027,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             matched = MutableBoolean.of(false);
             bestIndex = new long[] { Long.MAX_VALUE };
@@ -4259,7 +2052,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                             }
 
                             try {
-                                if (elements.hasNext()) {
+                                if (hasNextSourceElement()) {
                                     nextIndex = index.getAndIncrement();
                                     next = elements.nextInt();
                                 } else {
@@ -4288,7 +2081,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 }
             };
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && matched.isFalse() && eHolder.value() == null; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, maxThreadNum, i, futureList, eHolder, worker);
             }
         } catch (final Throwable e) { // NOSONAR
@@ -4330,7 +2123,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             matched = MutableBoolean.of(false);
             matchedValue = new int[1];
@@ -4352,7 +2145,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                             }
 
                             try {
-                                if (elements.hasNext()) {
+                                if (hasNextSourceElement()) {
                                     next = elements.nextInt();
                                 } else {
                                     break;
@@ -4379,7 +2172,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 }
             };
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && matched.isFalse() && eHolder.value() == null; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, maxThreadNum, i, futureList, eHolder, worker);
             }
         } catch (final Throwable e) { // NOSONAR
@@ -4425,7 +2218,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         AsyncExecutor asyncExecutorToUse = null;
 
         try {
-            futureList = new ArrayList<>(maxThreadNum);
+            futureList = new ArrayList<>(Math.min(maxThreadNum, 64));
             eHolder = new Holder<>();
             resultLock = new Object();
             matched = new boolean[1];
@@ -4454,7 +2247,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                             }
 
                             try {
-                                if (elements.hasNext()) {
+                                if (hasNextSourceElement()) {
                                     nextIndex = index.getAndIncrement();
                                     next = elements.nextInt();
                                 } else {
@@ -4487,7 +2280,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                 }
             };
 
-            for (int i = 0; i < maxThreadNum; i++) {
+            for (int i = 0; i < maxThreadNum && !sourceExhausted && eHolder.value() == null; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, maxThreadNum, i, futureList, eHolder, worker);
             }
         } catch (final Throwable e) { // NOSONAR
@@ -4497,6 +2290,12 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
         completeAndShutdownTempExecutor(futureList, eHolder, this, asyncExecutor, asyncExecutorToUse);
 
         return matched[0] ? OptionalInt.of(bestValue[0]) : OptionalInt.empty();
+    }
+
+    // An unpadded zip cannot form more tuples than an array partner has elements. Keep the
+    // configured parallelism on the result, since subsequent operations may expand each tuple.
+    private int zipThreadNum(final IntStream partner) {
+        return partner instanceof ArrayIntStream array ? Math.min(maxThreadNum, array.toIndex - array.fromIndex) : maxThreadNum;
     }
 
     /**
@@ -4522,14 +2321,12 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                     cancelUncompletedThreads, null);
         }
 
-        // ParallelPrimitiveBuffer instead of the boxed Stream.parallelZip, which would box every element. (r148's
-        // Stream.parallelZip also deadlocked on an inline or CallerRuns executor - the consumer thread ran the producer and
-        // blocked on the full buffer; it no longer does, so avoiding the boxing is the reason now.)
-        return closingOpenedSources(this, b, this::iteratorEx, b::iteratorEx,
+        final int threadNum = zipThreadNum(b);
+
+        return closingOpenedSources(this, b, this::iteratorForPipeline, b::iteratorForPipeline,
                 (iterA, iterB) -> new ParallelIteratorIntStream(
-                        ParallelPrimitiveBuffer.parallelZip(iterA, iterB, zipFunction, maxThreadNum, cancelUncompletedThreads, asyncExecutor), false,
-                        maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads,
-                        mergeCloseHandlers(newCloseHandler(this, b), (Deque<LocalRunnable>) null)));
+                        ParallelPrimitiveBuffer.parallelZip(iterA, iterB, zipFunction, threadNum, cancelUncompletedThreads, asyncExecutor), false, maxThreadNum,
+                        splitStrategy, asyncExecutor, cancelUncompletedThreads, mergeCloseHandlers(newCloseHandler(this, b), (Deque<LocalRunnable>) null)));
     }
 
     /**
@@ -4557,12 +2354,11 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                     cancelUncompletedThreads, null);
         }
 
-        // ParallelPrimitiveBuffer instead of the boxed Stream.parallelZip, which would box every element. (r148's
-        // Stream.parallelZip also deadlocked on an inline or CallerRuns executor - the consumer thread ran the producer and
-        // blocked on the full buffer; it no longer does, so avoiding the boxing is the reason now.)
-        return closingOpenedSources(this, b, c, this::iteratorEx, b::iteratorEx, c::iteratorEx,
+        final int threadNum = Math.min(zipThreadNum(b), zipThreadNum(c));
+
+        return closingOpenedSources(this, b, c, this::iteratorForPipeline, b::iteratorForPipeline, c::iteratorForPipeline,
                 (iterA, iterB, iterC) -> new ParallelIteratorIntStream(
-                        ParallelPrimitiveBuffer.parallelZip(iterA, iterB, iterC, zipFunction, maxThreadNum, cancelUncompletedThreads, asyncExecutor), false,
+                        ParallelPrimitiveBuffer.parallelZip(iterA, iterB, iterC, zipFunction, threadNum, cancelUncompletedThreads, asyncExecutor), false,
                         maxThreadNum, splitStrategy, asyncExecutor, cancelUncompletedThreads,
                         mergeCloseHandlers(newCloseHandler(List.of(this, b, c)), (Deque<LocalRunnable>) null)));
     }
@@ -4591,10 +2387,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                     asyncExecutor, cancelUncompletedThreads, null);
         }
 
-        // ParallelPrimitiveBuffer instead of the boxed Stream.parallelZip, which would box every element. (r148's
-        // Stream.parallelZip also deadlocked on an inline or CallerRuns executor - the consumer thread ran the producer and
-        // blocked on the full buffer; it no longer does, so avoiding the boxing is the reason now.)
-        return closingOpenedSources(this, b, this::iteratorEx, b::iteratorEx,
+        return closingOpenedSources(this, b, this::iteratorForPipeline, b::iteratorForPipeline,
                 (iterA, iterB) -> new ParallelIteratorIntStream(
                         ParallelPrimitiveBuffer.parallelZip(iterA, iterB, valueForNoneA, valueForNoneB, zipFunction, maxThreadNum, cancelUncompletedThreads,
                                 asyncExecutor),
@@ -4627,10 +2420,7 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
                     splitStrategy, asyncExecutor, cancelUncompletedThreads, null);
         }
 
-        // ParallelPrimitiveBuffer instead of the boxed Stream.parallelZip, which would box every element. (r148's
-        // Stream.parallelZip also deadlocked on an inline or CallerRuns executor - the consumer thread ran the producer and
-        // blocked on the full buffer; it no longer does, so avoiding the boxing is the reason now.)
-        return closingOpenedSources(this, b, c, this::iteratorEx, b::iteratorEx, c::iteratorEx,
+        return closingOpenedSources(this, b, c, this::iteratorForPipeline, b::iteratorForPipeline, c::iteratorForPipeline,
                 (iterA, iterB, iterC) -> new ParallelIteratorIntStream(
                         ParallelPrimitiveBuffer.parallelZip(iterA, iterB, iterC, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction, maxThreadNum,
                                 cancelUncompletedThreads, asyncExecutor),
@@ -4693,8 +2483,6 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      */
     @Override
     protected int maxThreadNum() {
-        //    assertNotClosed();
-
         return maxThreadNum;
     }
 
@@ -4707,8 +2495,6 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      */
     @Override
     protected BaseStream.SplitStrategy splitStrategy() {
-        //   assertNotClosed();
-
         return splitStrategy;
     }
 
@@ -4719,8 +2505,6 @@ final class ParallelIteratorIntStream extends IteratorIntStream {
      */
     @Override
     protected AsyncExecutor asyncExecutor() {
-        //  assertNotClosed();
-
         return asyncExecutor;
     }
 

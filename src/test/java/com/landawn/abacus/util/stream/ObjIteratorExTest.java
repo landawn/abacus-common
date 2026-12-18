@@ -11,10 +11,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.FutureTask;
@@ -32,9 +37,387 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.Indexed;
+import com.landawn.abacus.util.IndexedInt;
+import com.landawn.abacus.util.InternalUtil;
+import com.landawn.abacus.util.Iterators;
+import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.ObjIterator;
 
 public class ObjIteratorExTest extends TestBase {
+
+    @Test
+    void failedAdvanceReportsOnlyTheSuffixAfterTheBufferedRun() {
+        for (int variant = 0; variant < 4; variant++) {
+            final AtomicInteger calls = new AtomicInteger();
+            final Iterable<Integer> source = () -> new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return calls.get() < 3;
+                }
+
+                @Override
+                public Integer next() {
+                    final int n = calls.incrementAndGet();
+                    if (n == 2) {
+                        throw new IllegalStateException("second read");
+                    }
+                    return n;
+                }
+            };
+            final ObjIterator<Integer> repeated = Iterators.repeatElements(source, 4096);
+            final Collection<Integer> collection = new AbstractCollection<>() {
+                @Override
+                public Iterator<Integer> iterator() {
+                    return repeated;
+                }
+
+                @Override
+                public int size() {
+                    return 8192;
+                }
+            };
+            final ObjIteratorEx<Integer> cursor = switch (variant) {
+                case 0 -> ObjIteratorEx.of(repeated);
+                case 1 -> ObjIteratorEx.defer(() -> repeated);
+                case 2 -> ObjIteratorEx.of(collection);
+                default -> Stream.of(collection).limit(5001).iteratorEx();
+            };
+            final long[] left = new long[1];
+            assertThrows(IllegalStateException.class, () -> cursor.advanceResumably(5000, left));
+            assertEquals(904, left[0]);
+            cursor.advance(left[0]);
+            assertEquals(3, cursor.next());
+            assertEquals(3, calls.get());
+            assertEquals(variant == 3 ? 0 : 3191, cursor.count());
+        }
+    }
+
+    @Test
+    void compactCollectionViewsKeepTheirSeekableCursor() {
+        final Collection<Integer> values = ImmutableCollection.wrap(Collections.nCopies(29, null));
+        final ObjIteratorEx<Integer> cursor = ObjIteratorEx.of(values);
+        assertTrue(cursor.supportsFailureAtomicAdvance());
+        assertEquals(29, cursor.remainingForCount());
+        cursor.advance(23);
+        assertNull(cursor.next());
+        assertEquals(5, cursor.count());
+        assertFalse(cursor.hasNext());
+    }
+
+    @Test
+    void droppingABufferedRunNeverOpensOrProbesTheNextInput() {
+        final Multiset<Integer> values = new Multiset<>(LinkedHashMap.class);
+        values.add(3, 17);
+        values.add(5, 2);
+        final AtomicInteger opens = new AtomicInteger();
+
+        for (final ObjIteratorEx<Integer> cursor : List.of(ObjIteratorEx.of(values), ObjIteratorEx.of(ImmutableCollection.wrap(values)),
+                ObjIteratorEx.of(values.iterator()), ObjIteratorEx.defer(() -> {
+                    opens.incrementAndGet();
+                    return values.iterator();
+                }))) {
+            assertEquals(0, cursor.skipBufferedResults(9));
+            assertEquals(0, opens.get());
+            assertEquals(3, cursor.next());
+            // The stream can skip this run even when its wrapper offers no generic batch guarantee.
+            assertEquals(0, InternalUtil.skipBuffered(cursor, 7));
+            assertEquals(7, cursor.skipBufferedResults(7));
+            assertEquals(9, cursor.skipBufferedResults(Long.MAX_VALUE));
+            assertEquals(0, cursor.skipBufferedResults(1));
+            assertEquals(5, cursor.next());
+            assertEquals(1, cursor.count());
+        }
+        assertEquals(1, opens.get());
+    }
+
+    @Test
+    void inspectingAnOrderDoesNotLoadItOrPromiseABufferedPrefix() {
+        final AtomicInteger closes = new AtomicInteger();
+        try (LongStream stream = LongStream.range(0, 10).onClose(closes::incrementAndGet).rotated(2)) {
+            final LongIteratorEx input = stream.iteratorEx();
+            final StreamBase.SeriesOrder<?> order = ((StreamBase.PrimitiveOrder) input).order();
+            assertEquals(-1, input.remainingForCount());
+            assertEquals(0, closes.get());
+
+            assertEquals(8L, input.nextLong());
+            assertEquals(1, closes.get());
+            assertEquals(9, input.remainingForCount());
+            assertEquals(0, InternalUtil.bufferedSize(order));
+            assertEquals(9L, input.nextLong());
+        }
+    }
+
+    @Test
+    void countingAnOversizedRemainderKeepsTheSizeHintSaturated() {
+        final Collection<Integer> values = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return Iterators.repeatElements(List.of(3, 5), 1L << 62);
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        final ObjIteratorEx<Integer> cursor = ObjIteratorEx.of(values);
+        assertEquals(3, cursor.next());
+        assertEquals(Long.MAX_VALUE, cursor.count());
+        assertEquals(Integer.MAX_VALUE, ((ObjIteratorEx.BufferedIterator<?>) cursor).max());
+    }
+
+    @Test
+    void arrayBackedListCountsRespectPartialTraversalAndFailFastChecks() {
+        final List<Integer> values = Arrays.asList(1, null, 3, 4, 5);
+        for (final List<Integer> source : List.of(values, new ArrayList<>(values))) {
+            assertEquals(values.size(), Stream.of(source).count());
+            final ObjIteratorEx<Integer> cursor = ObjIteratorEx.of(source);
+            assertEquals(1, cursor.next());
+            cursor.advance(2);
+            assertEquals(2, cursor.count());
+            assertFalse(cursor.hasNext());
+            assertEquals(0, cursor.count());
+            assertEquals(values.size(), ((ObjIteratorEx.BufferedIterator<?>) cursor).max());
+        }
+
+        final List<Integer> changed = new ArrayList<>(values);
+        final ObjIteratorEx<Integer> cursor = ObjIteratorEx.of(changed);
+        cursor.next();
+        changed.add(6);
+        assertThrows(ConcurrentModificationException.class, cursor::count);
+    }
+
+    @Test
+    void lastDrainsTheRemainingListAndKeepsItsFailFastCheck() {
+        for (final List<Integer> values : List.of(Arrays.asList(1, 2, 3, 4), new ArrayList<>(List.of(1, 2, 3, 4)))) {
+            final Stream<Integer> stream = Stream.of(values);
+            final ObjIteratorEx<Integer> cursor = stream.iteratorEx();
+            assertEquals(1, cursor.next());
+            values.set(3, 8);
+            assertEquals(8, stream.last().get());
+            assertFalse(cursor.hasNext());
+            assertEquals(4, ((ObjIteratorEx.BufferedIterator<?>) cursor).max());
+
+            values.set(3, null);
+            final Stream<Integer> nullable = Stream.of(values);
+            final ObjIteratorEx<Integer> remaining = nullable.iteratorEx();
+            assertThrows(NullPointerException.class, () -> nullable.intersperse(0).last());
+            assertFalse(remaining.hasNext());
+        }
+
+        final List<Integer> changed = new ArrayList<>(List.of(1, 2, 3));
+        final Stream<Integer> stream = Stream.of(changed);
+        assertEquals(1, stream.iteratorEx().next());
+        changed.remove(2);
+        assertThrows(ConcurrentModificationException.class, stream::last);
+    }
+
+    @Test
+    void lastFollowsTheIteratorOfAListSubclass() {
+        final AtomicInteger reads = new AtomicInteger();
+        final List<Integer> custom = new ArrayList<>(List.of(1, 2, 3)) {
+            @Override
+            public Iterator<Integer> iterator() {
+                return List.of(5, 4, 3, 2).stream().peek(i -> reads.incrementAndGet()).iterator();
+            }
+
+            @Override
+            public Integer getLast() {
+                throw new AssertionError("Custom lists must be read through their iterator");
+            }
+        };
+        assertEquals(2, Stream.of(custom).last().get());
+        assertEquals(4, reads.get());
+    }
+
+    @Test
+    void listSubclassCountStillVisitsItsIterator() {
+        final AtomicInteger calls = new AtomicInteger();
+        final List<Integer> custom = new ArrayList<>(List.of(1, 2, 3)) {
+            @Override
+            public Iterator<Integer> iterator() {
+                final Iterator<Integer> input = super.iterator();
+                return new Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return input.hasNext();
+                    }
+
+                    @Override
+                    public Integer next() {
+                        calls.incrementAndGet();
+                        return input.next();
+                    }
+                };
+            }
+        };
+        assertEquals(3, Stream.of(custom).count());
+        assertEquals(3, calls.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void indexedNumbersSuccessfulReadsInCompletionOrder(final boolean moveFirst) {
+        final AtomicReference<ObjIteratorEx<Indexed<Integer>>> cursor = new AtomicReference<>();
+        final Iterator<Integer> input = new Iterator<>() {
+            private int position;
+            private boolean nested;
+
+            @Override
+            public boolean hasNext() {
+                return position < 4;
+            }
+
+            @Override
+            public Integer next() {
+                if (nested) {
+                    return position++;
+                }
+                nested = true;
+                final int first = moveFirst ? position++ : -1;
+                assertEquals(Indexed.of(moveFirst ? 1 : 0, 0), cursor.get().next());
+                cursor.get().advance(1);
+                return moveFirst ? first : position++;
+            }
+        };
+
+        try (var indexed = Stream.of(input).indexed()) {
+            final var iter = indexed.iteratorEx();
+            cursor.set(iter);
+            assertEquals(Indexed.of(moveFirst ? 0 : 2, 2), iter.next());
+            assertEquals(Indexed.of(3, 3), iter.next());
+            assertFalse(iter.hasNext());
+        }
+    }
+
+    @Test
+    void indexedPrimitiveDoesNotReserveAnIndexForAFailedOuterRead() {
+        final AtomicReference<ObjIteratorEx<IndexedInt>> cursor = new AtomicReference<>();
+        final IllegalStateException failure = new IllegalStateException("outer");
+        try (var indexed = Stream.of(10, 20, 30, 40).mapToInt(value -> {
+            if (value == 10) {
+                assertEquals(IndexedInt.of(20, 0), cursor.get().next());
+                throw failure;
+            }
+            if (value == 30) {
+                assertEquals(IndexedInt.of(40, 1), cursor.get().next());
+            }
+            return value;
+        }).indexed()) {
+            final var iter = indexed.iteratorEx();
+            cursor.set(iter);
+            assertSame(failure, assertThrows(IllegalStateException.class, iter::next));
+            assertEquals(IndexedInt.of(30, 2), iter.next());
+            assertFalse(iter.hasNext());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void indexedChecksForOverflowAfterANestedReadOrSkip(final boolean skip) {
+        final AtomicReference<ObjIteratorEx<Indexed<Integer>>> cursor = new AtomicReference<>();
+        final AtomicInteger reads = new AtomicInteger();
+        final ObjIteratorEx<Integer> input = new ObjIteratorEx<>() {
+            private boolean ready;
+
+            @Override
+            protected boolean canSeekWithoutTraversal() {
+                return !ready;
+            }
+
+            @Override
+            public void advance(final long n) {
+                assertEquals(Long.MAX_VALUE, n);
+                ready = true;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return reads.get() < 3;
+            }
+
+            @Override
+            public Integer next() {
+                assertTrue(ready, "Expected a single bulk skip");
+                final int value = reads.getAndIncrement();
+                if (value == 0) {
+                    if (skip) {
+                        cursor.get().advance(1);
+                    } else {
+                        assertEquals(Indexed.of(1, Long.MAX_VALUE), cursor.get().next());
+                    }
+                }
+                return value;
+            }
+        };
+
+        try (var indexed = Stream.of(input).indexed()) {
+            final var iter = indexed.iteratorEx();
+            cursor.set(iter);
+            iter.advance(Long.MAX_VALUE);
+            assertThrows(ArithmeticException.class, iter::next);
+            assertThrows(ArithmeticException.class, iter::next);
+            assertEquals(2, reads.get());
+            iter.advance(1);
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+    }
+
+    @Test
+    void streamSkipUsesOnlyOptedInSeeksAndRetriesTheFullDistanceAfterFailure() {
+        final IllegalStateException failure = new IllegalStateException("seek");
+        for (final boolean seekable : new boolean[] { false, true }) {
+            final long distance = seekable ? Long.MAX_VALUE - 1 : 3;
+            final AtomicInteger seeks = new AtomicInteger();
+            final AtomicInteger reads = new AtomicInteger();
+            final ObjIteratorEx<Long> source = new ObjIteratorEx<>() {
+                private long position;
+
+                @Override
+                protected boolean canSeekWithoutTraversal() {
+                    return seekable;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    assertTrue(seekable);
+                    assertEquals(distance, n);
+                    if (seeks.incrementAndGet() == 1) {
+                        throw failure;
+                    }
+                    position += Math.min(n, Long.MAX_VALUE - position);
+                }
+
+                @Override
+                public boolean hasNext() {
+                    return position < Long.MAX_VALUE;
+                }
+
+                @Override
+                public Long next() {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    assertTrue(reads.incrementAndGet() <= 4, "unexpected element-by-element skip");
+                    return position++;
+                }
+            };
+
+            try (var stream = Stream.of(source).skip(distance)) {
+                final var iter = stream.iteratorEx();
+                if (seekable) {
+                    assertSame(failure, assertThrows(IllegalStateException.class, iter::hasNext));
+                    assertEquals(0, reads.get());
+                }
+                assertEquals(distance, iter.next());
+                assertEquals(seekable ? 2 : 0, seeks.get());
+                assertEquals(seekable ? 1 : 4, reads.get());
+            }
+        }
+    }
 
     @Test
     public void testEmptySingleton() {
@@ -810,13 +1193,27 @@ public class ObjIteratorExTest extends TestBase {
         return new CloseableIterator();
     }
 
-    private static void assertNoRetainedDelegate(final ObjIteratorEx<?> deferred) throws Exception {
-        // Inspect ownership directly; this regression does not need GC timing or large allocations.
-        for (final String name : List.of("iter", "iterEx")) {
-            final Field field = deferred.getClass().getDeclaredField(name);
+    private static void assertNoRetainedDelegate(final ObjIteratorEx<?> deferred) throws IllegalAccessException {
+        // The deferred cursor can share one field for ordinary and extended iterators.
+        // Also check the factory because its closure can retain the rejected source.
+        boolean checkedDelegate = false;
+        for (final Field field : deferred.getClass().getDeclaredFields()) {
+            if (Modifier.isStatic(field.getModifiers())) {
+                continue;
+            }
+
             field.setAccessible(true);
-            Assertions.assertNull(field.get(deferred), "Failed initialization retained " + name);
+            final Object value = field.get(deferred);
+            if (Iterator.class.isAssignableFrom(field.getType())) {
+                checkedDelegate = true;
+                assertNull(value, "Failed initialization retained " + field.getName());
+            } else if (value instanceof Holder<?> holder) {
+                assertNull(holder.value(), "Failed initialization retained the supplier");
+            } else {
+                assertFalse(value instanceof Iterator<?> || value instanceof Supplier<?>, field.getName());
+            }
         }
+        assertTrue(checkedDelegate, "No iterator field was checked");
     }
 
     // A self-returning deferred iterator fails on every traversal path; closeResource stays a safe no-op.

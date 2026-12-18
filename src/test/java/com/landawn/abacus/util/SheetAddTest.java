@@ -92,7 +92,7 @@ public class SheetAddTest extends SheetTestSupport {
         assertEquals(Arrays.asList(null, null, null, null, 9), new ArrayList<>(initialized.columnValues("mid")));
         assertEquals(Arrays.asList(null, 1, 3, 5, 8), new ArrayList<>(initialized.columnValues("c1")));
 
-        // uninitialized sheet: addColumn initializes it with all-null columns
+        // Adding a null or empty column to a sheet without stored values leaves every cell null.
         final Sheet<String, String, Integer> uninitialized = new Sheet<>(Arrays.asList("r1", "r2"), Arrays.asList("c1"));
         uninitialized.addColumn(0, "x", null);
         uninitialized.addColumn("y", Collections.emptyList());
@@ -129,8 +129,7 @@ public class SheetAddTest extends SheetTestSupport {
 
     @Test
     public void testAddColumnAfterMoveColumn_indexMapResetRegression() {
-        // moveColumn() sets _columnKeyIndexMap = null while the sheet stays initialized.
-        // Before the fix, addColumn() threw NullPointerException for the same reason.
+        // Moving a column used to discard the index and break a subsequent addColumn().
         Sheet<String, String, Integer> s = Sheet.rows(Arrays.asList("r1"), Arrays.asList("c1", "c2"), new Integer[][] { { 10, 20 } });
 
         s.moveColumn("c1", 1);
@@ -290,9 +289,7 @@ public class SheetAddTest extends SheetTestSupport {
 
     @Test
     public void testAddRowAfterMoveRow_indexMapResetRegression() {
-        // moveRow() sets _rowKeyIndexMap = null while the sheet stays initialized.
-        // Before the fix, addRow() relied on init() (a no-op when already initialized)
-        // and threw NullPointerException because the index map was still null.
+        // Moving a row used to discard the index and break a subsequent addRow().
         Sheet<String, String, Integer> s = Sheet.rows(Arrays.asList("r1", "r2"), Arrays.asList("c1"), new Integer[][] { { 1 }, { 2 } });
 
         s.moveRow("r1", 1);
@@ -337,7 +334,7 @@ public class SheetAddTest extends SheetTestSupport {
     public void testAddRowAtIndexAfterMoveRow_indexMapResetRegression() {
         Sheet<String, String, Integer> s = Sheet.rows(Arrays.asList("r1", "r2", "r3"), Arrays.asList("c1"), new Integer[][] { { 1 }, { 2 }, { 3 } });
 
-        s.moveRow("r3", 0); // resets _rowKeyIndexMap to null; order -> r3, r1, r2
+        s.moveRow("r3", 0); // The new order is r3, r1, r2.
 
         s.addRow(1, "rX", Arrays.asList(99)); // before fix: NPE at _rowKeyIndexMap.size()
 

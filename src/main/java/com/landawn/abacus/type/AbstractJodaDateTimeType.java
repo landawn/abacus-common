@@ -15,7 +15,10 @@
 package com.landawn.abacus.type;
 
 import java.io.IOException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.Objects;
+import java.util.function.LongFunction;
 
 import org.joda.time.base.AbstractInstant;
 import org.joda.time.chrono.ISOChronology;
@@ -41,12 +44,11 @@ import com.landawn.abacus.util.Dates;
  */
 public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extends AbstractType<T> {
 
-    /** Pre-configured Joda {@code DateTimeFormatter} for ISO 8601 date-time format */
-    // withChronology(ISO UTC): the pattern's 'Z' is a LITERAL, so the formatter must not follow the value's own
-    // chronology. Pinning only the ZONE (withZoneUTC) fixed the wall-time drift but still printed the value's
-    // CALENDAR year - a BuddhistChronology DateTime came out as "2566-..Z", which every parser in the family reads
-    // as ISO year 2566, 543 years off the real instant. Pinning the whole chronology prints (and parses) ISO UTC
-    // for any input; for ISO-chronology values the output is byte-identical to the withZoneUTC form.
+    /**
+     * Parses and prints UTC wall time with the ISO chronology. The pattern contains a literal
+     * {@code Z}. Pinning the chronology prevents a Buddhist calendar year from appearing in
+     * text that readers interpret as an ISO year.
+     */
     protected static final DateTimeFormatter jodaISO8601DateTimeFT = org.joda.time.format.DateTimeFormat.forPattern(Dates.ISO_8601_DATE_TIME_FORMAT)
             .withChronology(ISOChronology.getInstanceUTC());
 
@@ -62,6 +64,49 @@ public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extend
      */
     protected AbstractJodaDateTimeType(final String typeName) throws IllegalArgumentException {
         super(typeName);
+    }
+
+    // Parse UTC wall time into milliseconds. The target constructor then applies its own
+    // zone without creating an intermediate UTC DateTime.
+    static long parseDateTimeMillis(final String text) {
+        if (isPossibleMillis(text)) {
+            try {
+                return Long.parseLong(text);
+            } catch (final NumberFormatException e) {
+                // Report overflow through the same formatted-date fallback as the char[] path.
+            }
+        }
+
+        final int len = text.length();
+        if ((len == 20 || len == 24) && (text.charAt(len - 1) == 'Z' || text.charAt(len - 1) == 'z')) {
+            final LocalDateTime utc = AbstractTemporalType.tryIsoDateTime(text, true);
+            if (utc != null) {
+                return utc.toInstant(ZoneOffset.UTC).toEpochMilli();
+            }
+
+            try {
+                // Joda accepts lowercase t/z and year 0000. Other 20/24-character forms,
+                // including compact numeric offsets, still need the general timestamp parser.
+                return (len == 20 ? jodaISO8601DateTimeFT : jodaISO8601TimestampFT).parseMillis(text);
+            } catch (final IllegalArgumentException e) {
+                // The fixed format rejected this Z-suffixed text.
+            }
+        }
+
+        return Dates.parseToTimestamp(text).getTime();
+    }
+
+    final T parseJodaDateTime(final char[] cbuf, final int offset, final int length, final LongFunction<T> fromMillis) {
+        // Limit this path to the two fixed UTC formats. Longer fractions and other
+        // offsets have different acceptance rules in the general timestamp parser.
+        if (cbuf != null && (length == 20 || length == 24)) {
+            final LocalDateTime utc = AbstractTemporalType.tryIsoDateTime(cbuf, offset, length, true);
+            if (utc != null) {
+                return fromMillis.apply(utc.toInstant(ZoneOffset.UTC).toEpochMilli());
+            }
+        }
+
+        return parseDateTime(cbuf, offset, length, fromMillis);
     }
 
     /**
@@ -103,12 +148,6 @@ public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extend
      * {@code BuddhistChronology} prints its ISO (Gregorian) year, not its Buddhist year.
      * </p>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * <p>Unlike the {@code java.util.Date}/{@code Calendar} handlers, no year-range check is applied here: an instant
      * outside Common Era years 0001 through 9999 is printed as is, for example {@code "10000-01-01T00:00:00.000Z"},
      * {@code "292278994-08-17T07:12:55.807Z"} or {@code "-0001-01-01T00:00:00.000Z"}. Text whose year has more than
@@ -124,7 +163,7 @@ public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extend
      */
     @Override
     public String stringOf(final T x) {
-        return (x == null) ? null : jodaISO8601TimestampFT.print(x);
+        return x == null ? null : jodaISO8601TimestampFT.print(x.getMillis());
     }
 
     /**
@@ -132,32 +171,18 @@ public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extend
      * <p>
      * Writes {@code "null"} if the value is {@code null}, otherwise writes the ISO 8601 timestamp format.
      * </p>
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the {@code Appendable} to write to
      * @param x the Joda {@code DateTime} instant value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if appending the value to {@code appendable} fails
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            jodaISO8601TimestampFT.printTo(appendable, x);
+            jodaISO8601TimestampFT.printTo(appendable, x.getMillis());
         }
     }
 
@@ -174,16 +199,8 @@ public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extend
      * </ul>
      * <p>
      * String quotation is applied based on configuration unless using {@code LONG} format.
+     * Both ISO formats use UTC and the ISO chronology. A mutable value's instant is read once before writing.
      * </p>
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the Joda {@code DateTime} instant value to write
@@ -191,47 +208,33 @@ public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extend
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the serialized value to {@code writer} fails
      */
-    @SuppressWarnings("null")
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         Objects.requireNonNull(writer);
 
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final DateTimeFormat dateTimeFormat = config == null ? null : config.getDateTimeFormat();
-            final DateTimeFormatter formatter;
+            return;
+        }
 
-            if (dateTimeFormat == null) {
-                formatter = jodaISO8601TimestampFT;
-            } else {
-                switch (dateTimeFormat) {
-                    case LONG:
-                        writer.write(x.getMillis());
-                        return;
+        // Writing the opening quote can flush to user code that mutates a MutableDateTime.
+        final long millis = x.getMillis();
+        final DateTimeFormat format = config == null ? null : config.getDateTimeFormat();
+        if (format == DateTimeFormat.LONG) {
+            writer.write(millis);
+            return;
+        }
 
-                    case ISO_8601_DATE_TIME:
-                        formatter = jodaISO8601DateTimeFT;
-                        break;
+        final DateTimeFormatter formatter = format == DateTimeFormat.ISO_8601_DATE_TIME ? jodaISO8601DateTimeFT : jodaISO8601TimestampFT;
+        final char quote = config == null ? 0 : config.getStringQuotation();
+        if (quote != 0) {
+            writer.write(quote);
+        }
 
-                    case ISO_8601_TIMESTAMP:
-                        formatter = jodaISO8601TimestampFT;
-                        break;
+        formatter.printTo(writer, millis);
 
-                    default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
-                }
-            }
-
-            final char quotation = config == null ? 0 : config.getStringQuotation();
-
-            if (quotation != 0) {
-                writer.write(quotation);
-                formatter.printTo(writer, x);
-                writer.write(quotation);
-            } else {
-                formatter.printTo(writer, x);
-            }
+        if (quote != 0) {
+            writer.write(quote);
         }
     }
 }

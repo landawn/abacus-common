@@ -22,16 +22,12 @@ import com.landawn.abacus.util.Strings;
  * Converts between raw byte arrays and their standard Base64 string representations,
  * enabling storage and transmission of binary data in text-based formats.
  *
- * <p>The underlying Java type is {@code byte[]}. Unlike {@link BytesType}, which also uses Base64
- * encoding, this type is registered under the name {@code "Base64Encoded"} and treats a
- * {@code null} input to {@link #stringOf(byte[])} as an empty string rather than {@code null}.</p>
+ * <p>This handler is registered as {@code "Base64Encoded"}. A null array encodes as
+ * empty text and is bound to JDBC as an empty string. Both SQL {@code NULL} and
+ * empty text decode to an empty array. Use {@link BytesType} for binary JDBC columns.</p>
  *
- * <p>The JDBC, {@code appendTo}, and {@code serializeTo} methods are inherited from {@link AbstractType}.
- * In JDBC, {@code stringOf(x)} is bound as a {@code VARCHAR} and read back through {@link #valueOf(String)}:
- * consequently a {@code null} array is bound as an empty string (<em>not</em> SQL {@code NULL}), and a SQL
- * {@code NULL} column is read back as an empty array (not {@code null}). By contrast,
- * {@code appendTo(appendable, null)} and {@code serializeTo(writer, null, config)} check {@code x == null}
- * directly and emit {@code "null"}.</p>
+ * <p>{@code appendTo} and {@code serializeTo} check for null before calling the encoder,
+ * so both write the literal {@code null} for a null array.</p>
  *
  * @see BytesType
  */
@@ -65,15 +61,6 @@ public class Base64EncodedType extends AbstractType<byte[]> {
      * Encodes a byte array as a standard Base64 string.
      * Uses {@link com.landawn.abacus.util.Strings#base64Encode(byte[])} internally.
      *
-     * <p>Unlike most {@code stringOf} implementations in this package, a {@code null} or empty input
-     * yields an empty string (never {@code null}), because {@code Strings.base64Encode} short-circuits
-     * to {@link com.landawn.abacus.util.Strings#EMPTY} for both cases.</p>
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-empty arrays round-trip exactly; {@code null} and empty arrays both encode
-     * to an empty string and decode to an empty array. This is the key distinction from {@link Object#toString()},
-     * whose result is not guaranteed to be convertible back into the original value.</p>
-     *
      * @param x the byte array to encode; may be {@code null}
      * @return the Base64-encoded string representation of the byte array;
      *         an empty string if {@code x} is {@code null} or empty
@@ -88,10 +75,6 @@ public class Base64EncodedType extends AbstractType<byte[]> {
     /**
      * Decodes a Base64-encoded string back to a byte array.
      * Uses {@link com.landawn.abacus.util.Strings#base64Decode(String)} internally.
-     *
-     * <p>This method parses strings produced by {@code stringOf} back into values of this type. Non-empty arrays
-     * round-trip exactly; {@code null} and empty inputs decode to an empty array. Strings produced by
-     * {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param base64String the Base64-encoded string to decode; may be {@code null} or empty
      * @return the decoded byte array; an empty byte array if the input is {@code null} or empty
@@ -118,13 +101,8 @@ public class Base64EncodedType extends AbstractType<byte[]> {
      */
     @Override
     public byte[] valueOf(final Object obj) throws IllegalArgumentException {
-        // The inherited default would render a byte[] as its list text ("[1, 2, 3]") and then try to
-        // Base64-decode that text.
-        if (obj instanceof byte[] bytes) {
-            return bytes;
-        }
-
-        return super.valueOf(obj);
+        // A byte array's runtime handler would render a list of numbers instead of Base64.
+        return obj instanceof byte[] bytes ? bytes : super.valueOf(obj);
     }
 
     /**

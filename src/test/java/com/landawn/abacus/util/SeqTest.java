@@ -29,6 +29,7 @@ import java.util.NoSuchElementException;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,11 +41,13 @@ import java.util.stream.Collector;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.stream.Collectors;
 
+@Isolated("The construction failure test restores Mockito's JVM-wide instrumentation")
 public class SeqTest extends SeqTestSupport {
 
     @Test
@@ -135,6 +138,16 @@ public class SeqTest extends SeqTestSupport {
 
     @Test
     public void testConstructionErrorClosesEveryOwnedSourceAndPreservesIdentity() throws Exception {
+        try {
+            checkConstructionErrorCleanup();
+        } finally {
+            // Closing MockedStatic removes the stub, but Mockito still intercepts every Seq.map and
+            // Seq.close in later tests. Restore the original bytecode before measuring allocations.
+            org.mockito.Mockito.clearAllCaches();
+        }
+    }
+
+    private static void checkConstructionErrorCleanup() throws Exception {
         for (int variant = 0; variant < 8; variant++) {
             for (boolean cleanupRethrowsPrimary : new boolean[] { false, true }) {
                 final AssertionError failure = new AssertionError("construction failed");
@@ -214,6 +227,48 @@ public class SeqTest extends SeqTestSupport {
                 Seq.concat(Seq.of("a", "b").onClose(() -> s1Closed.set(true)), Seq.of("c", "d").onClose(() -> s2Closed.set(true))).toList());
         assertTrue(s1Closed.get() && s2Closed.get());
         assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8), Seq.concat(new Integer[] { 1, 2, 3 }, new Integer[] { 4, 5 }, new Integer[] { 6, 7, 8 }).toList());
+    }
+
+    @Test
+    public void concatRechecksAnIndependentlyDrainedLeaf() {
+        for (final Seq<Integer, RuntimeException> source : List.<Seq<Integer, RuntimeException>> of(Seq.of(1, 2), Seq.of(Arrays.asList(1, 2)),
+                Seq.of(new ArrayList<>(List.of(1, 2))), Seq.range(1, 3), Seq.of(List.of(1, 2).iterator()))) {
+            final var input = source.iteratorEx();
+            try (var concat = Seq.concat(Seq.concat(Seq.empty(), source), Seq.just(3))) {
+                final var cursor = concat.iteratorEx();
+                assertEquals(1, cursor.next());
+                assertTrue(cursor.hasNext());
+                assertEquals(2, input.next());
+                assertEquals(3, cursor.next());
+                assertFalse(cursor.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void concatKeepsSuccessfulCustomProbes() {
+        final AtomicInteger probes = new AtomicInteger();
+        final Iterator<Integer> values = List.of(1).iterator();
+        try (var concat = Seq.concat(Seq.<Integer, RuntimeException> of(new Iterator<Integer>() {
+            @Override
+            public boolean hasNext() {
+                probes.incrementAndGet();
+                return values.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return values.next();
+            }
+        }), Seq.just(2))) {
+            final var cursor = concat.iteratorEx();
+            assertTrue(cursor.hasNext());
+            assertTrue(cursor.hasNext());
+            assertEquals(1, cursor.next());
+            assertEquals(1, probes.get());
+            assertEquals(2, cursor.next());
+            assertEquals(2, probes.get());
+        }
     }
 
     @Test
@@ -1145,6 +1200,380 @@ public class SeqTest extends SeqTestSupport {
     }
 
     @Test
+    public void testReorderedRangesCanReadBothEndsWithoutAnArray() throws Exception {
+        final int min = Integer.MIN_VALUE;
+        final int max = Integer.MAX_VALUE;
+        final long size = 1L << 32;
+        assertEquals(List.of(max, max - 1), Seq.rangeClosed(min, max).reversed().limit(2).toList());
+        assertEquals(List.of(min + 1, min), Seq.rangeClosed(min, max).reversed().skip(size - 2).toList());
+        assertEquals(List.of(max, min, min + 1), Seq.rangeClosed(min, max).rotated(1).limit(3).toList());
+        assertEquals(List.of(max, min), Seq.rangeClosed(min, max).rotated(-1).skip(size - 2).toList());
+        assertEquals(0, Seq.rangeClosed(min, max).rotated(min).first().get());
+        assertEquals(min, Seq.rangeClosed(max, min, -1).sorted().first().get());
+        assertEquals(max, Seq.rangeClosed(min, max).reverseSorted().first().get());
+        assertEquals(List.of(-1, max), Seq.rangeClosed(max, min, min).sorted().toList());
+        assertEquals(min, Seq.rangeClosed(min, max).reversed().last().get());
+        assertEquals(size / 2, Seq.rangeClosed(min, max).rotated(-1).step(2).count());
+        assertEquals(max - 2, Seq.rangeClosed(min, max).rotated(2).step(3).skip((size - 1) / 3).first().get());
+        assertFalse(Seq.rangeClosed(min, max).reversed().containsDuplicates());
+        assertTrue(Seq.rangeClosed(min, max).reversed().containsAll(min, min + 1, max));
+        assertEquals(1, Seq.rangeClosed(min, max).rotated(1).kthLargest(max, Comparator.naturalOrder()).get());
+        assertThrows(IllegalStateException.class, () -> Seq.rangeClosed(min, max).rotated(-1).toArray());
+        assertThrows(IllegalStateException.class, () -> Seq.rangeClosed(min, max).reverseSorted().toList());
+    }
+
+    @Test
+    public void testReorderedRepetitionsReuseTheSameValueAndRespectUserCode() throws Exception {
+        final Object value = new Object();
+        assertSame(value, Seq.repeat(value, Long.MAX_VALUE).reversed().first().get());
+        assertSame(value, Seq.repeat(value, Long.MAX_VALUE).reversed().last().get());
+        assertEquals(7, Seq.repeat(7, Long.MAX_VALUE).rotated(1).percentiles().get().values().iterator().next());
+        assertEquals(7, Seq.repeat(7, Long.MAX_VALUE).rotated(1).kthLargest(Integer.MAX_VALUE, Comparator.naturalOrder()).get());
+        assertSame(value, Seq.repeat(value, Long.MAX_VALUE).rotated(-3).skip(Long.MAX_VALUE - 1).first().get());
+        assertEquals(Set.of(7), Seq.repeat(7, Long.MAX_VALUE).sorted().toSet());
+        assertEquals(Integer.MAX_VALUE, Seq.repeat(7, Integer.MAX_VALUE).reverseSorted().toMultiset().count(7));
+        assertEquals(Integer.MAX_VALUE, Seq.repeat(7, Integer.MAX_VALUE).rotated(1).toImmutableList().size());
+        assertTrue(Seq.repeat(7, Long.MAX_VALUE).reversed().containsNone(2, 3));
+        assertThrows(NullPointerException.class, () -> Seq.repeat((String) null, 2).sorted(Comparator.naturalOrder()).count());
+
+        final AtomicInteger comparisons = new AtomicInteger();
+        final Comparator<Integer> observer = (a, b) -> {
+            comparisons.incrementAndGet();
+            return Integer.compare(a, b);
+        };
+        assertEquals(9, Seq.repeat(9, 4).sorted(observer).first().get());
+        assertTrue(comparisons.get() > 0);
+        final Random actual = new Random(89);
+        final Random expected = new Random(89);
+        Seq.repeat(1, 10).shuffled(actual).count();
+        Seq.of(new ArrayList<>(Collections.nCopies(10, 1))).shuffled(expected).count();
+        assertEquals(expected.nextLong(), actual.nextLong());
+    }
+
+    @Test
+    public void testReorderLoadsTheCurrentSuffixAndClosesBeforePublishingIt() {
+        final var source = Seq.<RuntimeException> range(2, 12, 2);
+        final var alias = source.iteratorEx();
+        final List<String> events = new ArrayList<>();
+        final var rotated = source.onClose(() -> events.add("closed")).rotated(1);
+        final var cursor = rotated.iteratorEx();
+        assertTrue(events.isEmpty());
+        assertEquals(2, alias.next());
+        assertEquals(10, cursor.next());
+        assertEquals(List.of("closed"), events);
+        assertThrows(IllegalStateException.class, source::count);
+        final Integer[] output = { 0, 0, 0, 40 };
+        assertSame(output, rotated.toArray(size -> {
+            assertEquals(3, size);
+            assertFalse(cursor.hasNext());
+            return output;
+        }));
+        assertArrayEquals(new Integer[] { 4, 6, 8, 40 }, output);
+
+        final RuntimeException problem = new RuntimeException("closing");
+        try (var failed = Seq.<RuntimeException> range(1, 5).onClose(() -> {
+            throw problem;
+        }).reversed()) {
+            final var iterator = failed.iteratorEx();
+            assertSame(problem, assertThrows(RuntimeException.class, iterator::hasNext));
+            assertThrows(IllegalStateException.class, iterator::next);
+        }
+    }
+
+    @Test
+    public void testRotatedSuffixKeepsTheExactRankAndMembershipPositions() {
+        // After reading 7, the remaining positions in the original
+        // progression are [0, 7) and [8, 10).
+        final var order = Seq.<RuntimeException> range(0, 10).rotated(3);
+        final var cursor = order.iteratorEx();
+        assertEquals(7, cursor.next());
+        assertFalse(Seq.of(cursor).containsNone(2, 8, 7));
+        assertEquals(9, cursor.next());
+        assertFalse(Seq.of(cursor).containsNone(1, 0));
+        assertEquals(1, cursor.next());
+        assertEquals(5, order.count());
+
+        final var ranked = Seq.<RuntimeException> range(0, 10).rotated(3);
+        assertEquals(7, ranked.iteratorEx().next());
+        assertEquals(N.percentilesOfSorted(List.of(0, 1, 2, 3, 4, 5, 6, 8, 9)), ranked.percentiles().get());
+
+        final var descending = Seq.<RuntimeException> range(10, 0, -1).rotated(3);
+        descending.iteratorEx().advance(5);
+        assertEquals(8, descending.max(Comparator.naturalOrder()).get());
+
+        final var membership = Seq.<RuntimeException> range(0, 10).rotated(3);
+        assertEquals(7, membership.iteratorEx().next());
+        assertFalse(membership.containsAll(7, 8));
+    }
+
+    @Test
+    public void testReorderedBulkDestinationWaitsForTheSourceToClose() {
+        final List<Integer> result = new CopyOnWriteArrayList<>();
+        final var values = Seq.<RuntimeException> range(0, 5).onClose(() -> assertTrue(result.isEmpty())).rotated(2);
+        assertSame(result, values.toCollection(() -> result));
+        assertEquals(List.of(3, 4, 0, 1, 2), result);
+
+        final var repeated = Seq.<Integer, RuntimeException> repeat(1, Long.MAX_VALUE).reversed();
+        assertThrows(IllegalStateException.class, () -> repeated.toCollection(CopyOnWriteArrayList::new));
+        final var range = Seq.<RuntimeException> rangeClosed(Integer.MIN_VALUE, Integer.MAX_VALUE).reversed();
+        assertThrows(IllegalStateException.class, () -> range.toCollection(ArrayList::new));
+    }
+
+    @Test
+    public void testCycleRecordsAJumpAtTheRotationEvenOnAnExactSkip() {
+        final int min = Integer.MIN_VALUE;
+        final int max = Integer.MAX_VALUE;
+        final long size = 1L << 32;
+        final int pivot = 2048;
+
+        try (var replay = Seq.<RuntimeException> rangeClosed(min, max).rotated(pivot).cycled(3)) {
+            final var it = replay.iteratorEx();
+            it.advance(pivot);
+            final Integer first = it.next();
+            assertEquals(min, first);
+            it.advance(size - 1);
+            assertSame(first, it.next());
+            assertEquals(min + 1, it.next());
+            assertEquals(size * 2 - pivot - 2, it.count());
+        }
+
+        try (var replay = Seq.<RuntimeException> rangeClosed(max, min, -1).rotated(1).cycled()) {
+            final var it = replay.iteratorEx();
+            it.advance(size);
+            assertEquals(min, it.next());
+            assertEquals(max, it.next());
+            assertEquals(max - 1, it.next());
+        }
+
+        assertEquals(size * 2, Seq.<RuntimeException> rangeClosed(min, max).reversed().cycled(2).count());
+        assertEquals(size, Seq.<RuntimeException> rangeClosed(min, max).rotated(min).cycled().skip(size).limit(size).count());
+        assertEquals(List.of(42, 42), Seq.<Integer, RuntimeException> repeat(42, Long.MAX_VALUE).rotated(-1).cycled(2).skip(Long.MAX_VALUE).limit(2).toList());
+    }
+
+    @Test
+    public void testReorderedCycleExcludesPositionsRemovedBySharedReader() {
+        final int size = 2_000_000;
+        final var source = Seq.<RuntimeException> range(0, size).rotated(4096);
+        final var alias = source.iteratorEx();
+        try (var replay = source.cycled(2)) {
+            final var it = replay.iteratorEx();
+            it.advance(2048);
+            alias.advance(100);
+            final Integer observed = it.next();
+            assertEquals(size - 4096 + 2148, observed);
+            it.advance(size - 100 - 1L);
+            assertSame(observed, it.next());
+            it.advance(4096 - 2149);
+            assertEquals(0, it.next());
+            assertEquals(size - 4096 - 1, it.count());
+        }
+    }
+
+    @Test
+    public void testNestedOrdersPreserveFullWidthAndDoNotGrowTheCallStack() {
+        final int min = Integer.MIN_VALUE;
+        final int max = Integer.MAX_VALUE;
+        final long size = 1L << 32;
+        assertEquals(max - 7, Seq.<RuntimeException> rangeClosed(min, max).rotated(5).reversed().rotated(-2).first().get());
+        assertEquals(List.of(max - 1, max), Seq.<RuntimeException> rangeClosed(min, max).rotated(5).reversed().sorted().skip(size - 2).toList());
+        final Object token = new Object();
+        assertSame(token,
+                Seq.<Object, RuntimeException> repeat(token, Long.MAX_VALUE).rotated(23).reversed().rotated(-8).skip(Long.MAX_VALUE - 1).first().get());
+
+        // Repeating the same reflection twice restores the original order.
+        Seq<Integer, RuntimeException> deep = Seq.range(0, 6);
+        for (int i = 0; i < 5_000; i++) {
+            deep = deep.rotated(2).reversed();
+        }
+        assertEquals(List.of(0, 1, 2, 3, 4, 5), deep.toList());
+    }
+
+    private static Seq<Integer, RuntimeException> cutAtTwoRotations(final int size) {
+        final var first = Seq.<RuntimeException> range(0, size).rotated(5);
+        final var alias = first.iteratorEx();
+        final var second = first.rotated(size - 8);
+        alias.advance(2); // remove size - 5 and size - 4
+        final var other = second.iteratorEx();
+        final var third = second.reversed();
+        other.advance(3); // remove 3, 4, 5
+        return third;
+    }
+
+    @Test
+    public void testNestedOrdersTrackGapsInRanksAndCyclicReplay() {
+        assertEquals(List.of(2, 1, 0, 19, 18, 17, 14, 13, 12, 11, 10, 9, 8, 7, 6), cutAtTwoRotations(20).toList());
+        assertEquals(N.percentilesOfSorted(List.of(0, 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 18, 19)), cutAtTwoRotations(20).percentiles().get());
+
+        final int size = Integer.MAX_VALUE;
+        assertTrue(cutAtTwoRotations(size).containsNone(3, 4, 5, size - 5, size - 4));
+        assertEquals(size - 6, cutAtTwoRotations(size).kthLargest(4, Comparator.naturalOrder()).get());
+        assertEquals(List.of(size - 2, size - 3, size - 6, size - 7), cutAtTwoRotations(size).skipLast(3).skip(4).limit(4).toList());
+        try (var replay = cutAtTwoRotations(size).cycled(3)) {
+            final var it = replay.iteratorEx();
+            final long period = size - 5L;
+            it.advance(period + 1);
+            assertEquals(1, it.next());
+            assertEquals(0, it.next());
+            final Integer high = it.next();
+            assertEquals(size - 1, high);
+            assertEquals(size - 2, it.next());
+            assertEquals(size - 3, it.next());
+            assertEquals(size - 6, it.next());
+            it.advance(period - 4);
+            assertSame(high, it.next());
+        }
+    }
+
+    @Test
+    public void testRangeGapsRebaseWhenAReversalTrimsTheSortedSequence() {
+        final var ascending = cutAtTwoRotations(20).sorted();
+        ascending.iteratorEx().advance(4); // Consume 0, 1, 2 and 6, passing the first gap.
+        final var descending = ascending.reversed();
+        final var cursor = descending.iteratorEx();
+        assertEquals(19, cursor.next());
+        assertEquals(18, cursor.next());
+        assertEquals(17, cursor.next());
+        assertEquals(List.of(7, 8, 9, 10, 11, 12, 13, 14), descending.reversed().toList());
+    }
+
+    @Test
+    public void testExhaustedOrdersReleaseGapsWithoutChangingDetachedValues() throws ReflectiveOperationException {
+        final List<Integer> expected = List.of(2, 1, 0, 19, 18, 17, 14, 13, 12, 11, 10, 9, 8, 7, 6);
+        final List<Integer> ordered = expected.stream().sorted().toList();
+
+        for (int mode = 0; mode < 10; mode++) {
+            try (var sequence = cutAtTwoRotations(20)) {
+                final var input = sequence.iteratorEx();
+                assertTrue(input.hasNext());
+                final var gaps = input.getClass().getDeclaredField("gaps");
+                gaps.setAccessible(true);
+                Assertions.assertNotNull(gaps.get(input));
+
+                switch (mode) {
+                    case 0 -> expected.forEach(value -> assertEquals(value, input.next()));
+                    case 1 -> input.advance(Long.MAX_VALUE);
+                    case 2 -> assertEquals(expected.size(), input.count());
+                    case 3 -> assertEquals(N.percentilesOfSorted(ordered), sequence.percentiles().get());
+                    case 4 -> assertArrayEquals(expected.toArray(), sequence.toArray(n -> {
+                        assertEquals(0, input.count());
+                        return new Integer[n];
+                    }));
+                    case 5 -> assertEquals(expected.reversed(), sequence.onClose(() -> assertEquals(0, input.count())).reversed().toList());
+                    case 6 -> assertEquals(expected.subList(2, expected.size()), sequence.takeLast(expected.size() - 2).toList());
+                    case 7 -> assertEquals(ordered.subList(10, 15), sequence.top(5).toList());
+                    case 8 -> assertEquals(expected.subList(0, 10), sequence.skipLast(5).toList());
+                    default -> assertEquals(ordered.subList(0, 5).reversed(), sequence.top(5, Comparator.reverseOrder()).toList());
+                }
+                Assertions.assertNull(gaps.get(input), "mode " + mode);
+            }
+        }
+    }
+
+    @Test
+    public void testNestedOrdersCloseInsideOutAndSuppressLaterFailures() {
+        final List<Integer> events = new ArrayList<>();
+        final RuntimeException first = new RuntimeException("first");
+        final RuntimeException second = new RuntimeException("second");
+        try (var ordered = Seq.<RuntimeException> range(0, 7).onClose(() -> {
+            events.add(1);
+            throw first;
+        }).rotated(2).onClose(() -> {
+            events.add(2);
+            throw second;
+        }).reversed().onClose(() -> events.add(3)).rotated(1)) {
+            final var it = ordered.iteratorEx();
+            assertTrue(events.isEmpty());
+            assertSame(first, assertThrows(RuntimeException.class, it::hasNext));
+            assertArrayEquals(new Throwable[] { second }, first.getSuppressed());
+            assertEquals(List.of(1, 2, 3), events);
+            assertThrows(IllegalStateException.class, it::next);
+        }
+    }
+
+    @Test
+    public void testNestedOrdersCloseRemainingOwnersAfterAnIntermediateCloseFails() {
+        final List<String> events = new ArrayList<>();
+        final RuntimeException first = new RuntimeException("rotation");
+        final RuntimeException second = new RuntimeException("reversal");
+        try (var ordered = Seq.<RuntimeException> range(0, 7).onClose(() -> events.add("source")).rotated(2).onClose(() -> {
+            events.add("rotation");
+            throw first;
+        }).reversed().onClose(() -> {
+            events.add("reversal");
+            throw second;
+        }).rotated(1)) {
+            final var it = ordered.iteratorEx();
+            assertSame(first, assertThrows(RuntimeException.class, it::hasNext));
+            assertArrayEquals(new Throwable[] { second }, first.getSuppressed());
+            assertThrows(IllegalStateException.class, it::next);
+        }
+        assertEquals(List.of("source", "rotation", "reversal"), events);
+    }
+
+    @Test
+    public void testRangeGapsHandleUnsignedPositionsAndCoalesceCuts() {
+        final var gaps = new InternalUtil.RangeGaps();
+        assertTrue(gaps.isEmpty());
+        // Positions at and above 2^63 retain their unsigned order.
+        final long pivot = Long.MIN_VALUE + 16;
+        gaps.omit(pivot, 5);
+        gaps.omit(2, 3);
+        assertEquals(Long.MAX_VALUE, gaps.linearRemaining(2, false));
+        assertEquals(3, gaps.linearRemaining(pivot - 6, false));
+        assertEquals(1, gaps.linearRemaining(pivot - 3, true));
+        assertEquals(-1L, gaps.rankOf(pivot + 1));
+        assertEquals(pivot + 5, gaps.positionOf(pivot - 3));
+        assertEquals(-9L, gaps.rankOf(-1L));
+        assertEquals(-1L, gaps.positionOf(-9L));
+
+        assertFalse(gaps.isEmpty());
+        assertEquals(0, gaps.positionOf(0));
+        gaps.omit(0, 2);
+        assertEquals(5, gaps.clip(0, pivot));
+        assertEquals(pivot, gaps.positionOf(pivot - 5));
+        assertEquals(pivot - 5, gaps.rankOf(pivot));
+        assertEquals(5, gaps.clip(pivot - 5, 3));
+        assertTrue(gaps.isEmpty());
+
+        final var wide = new InternalUtil.RangeGaps();
+        wide.omit(2, Long.MIN_VALUE);
+        assertEquals(-1L, wide.rankOf(Long.MIN_VALUE + 1));
+        assertEquals(2, wide.rankOf(Long.MIN_VALUE + 2));
+        assertEquals(Long.MIN_VALUE + 2, wide.positionOf(2));
+    }
+
+    @Test
+    public void testRangeGapsRebaseAndCoalesceAfterCutsAtBothEnds() {
+        final var gaps = new InternalUtil.RangeGaps();
+        final List<Integer> source = new ArrayList<>();
+        for (int i = 0; i < 256; i++) {
+            source.add(i);
+        }
+
+        // Alternate the side receiving a new gap, then slice through both groups.
+        for (int i = 0; i < 64; i++) {
+            final int rank = i % 2 == 0 ? 90 - i : 105 + i;
+            gaps.omit(rank, 1);
+            source.remove(rank);
+        }
+        final int origin = source.get(42);
+        assertEquals(origin - 42, gaps.clip(42, 124));
+        final List<Integer> retained = new ArrayList<>(source.subList(42, 166));
+        retained.replaceAll(position -> position - origin);
+
+        for (final int[] cut : new int[][] { { 4, 12 }, { 73, 18 }, { 20, 64 }, { 2, 3 }, { 7, 10 } }) {
+            gaps.omit(cut[0], cut[1]);
+            retained.subList(cut[0], cut[0] + cut[1]).clear();
+            for (int rank = 0; rank < retained.size(); rank++) {
+                assertEquals(retained.get(rank).longValue(), gaps.positionOf(rank));
+            }
+            for (int position = 0; position <= retained.getLast(); position++) {
+                assertEquals(retained.indexOf(position), gaps.rankOf(position));
+            }
+        }
+    }
+
+    @Test
     public void testSkipAndLimitHonorsLongMaxValueForUnboundedSource() throws Exception {
         for (long offset : new long[] { 0, 1 }) {
             List<Long> advances = new ArrayList<>();
@@ -1367,6 +1796,36 @@ public class SeqTest extends SeqTestSupport {
     }
 
     // top
+
+    @Test
+    public void testTopSelectsTheCorrectEndWithoutBufferingAnEntireRun() throws Exception {
+        final int min = Integer.MIN_VALUE;
+        final int max = Integer.MAX_VALUE;
+        assertEquals(List.of(max - 2, max - 1, max), Seq.rangeClosed(min, max).top(3).toList());
+        assertEquals(Set.of(min, min + 1, min + 2), Seq.rangeClosed(min, max).top(3, Comparator.reverseOrder()).toSet());
+        assertEquals(Set.of(max, max - 1, max - 2), Seq.rangeClosed(max, min, -1).top(3).toSet());
+        assertEquals(Set.of(min, min + 1, min + 2), Seq.rangeClosed(max, min, -1).top(3, Comparators.reverseOrder()).toSet());
+        assertEquals(max, Seq.repeat(7, Long.MAX_VALUE).top(max).count());
+        assertEquals(List.of(7, 7), Seq.repeat(7, Long.MAX_VALUE).top(max).skip(max - 2L).toList());
+        assertThrows(IllegalStateException.class, () -> Seq.rangeClosed(min, max).top(max).toArray());
+
+        try (var source = Seq.range(12, 0, -1)) {
+            final var top = source.top(2);
+            assertEquals(12, source.iteratorEx().next());
+            assertEquals(Set.of(10, 11), top.toSet());
+            assertThrows(IllegalStateException.class, source::count);
+        }
+    }
+
+    @Test
+    public void testTopPublishesCompactValuesBeforeUpstreamCloseDuringCount() {
+        final var observed = new java.util.concurrent.atomic.AtomicReference<Throwables.Iterator<Integer, RuntimeException>>();
+        final AtomicInteger first = new AtomicInteger();
+        final var selected = Seq.<RuntimeException> range(1, 8).onClose(() -> first.set(observed.get().next())).top(3);
+        observed.set(selected.iteratorEx());
+        assertEquals(2, selected.count());
+        assertEquals(5, first.get());
+    }
 
     @Test
     public void testTop() throws Exception {
@@ -1881,6 +2340,92 @@ public class SeqTest extends SeqTestSupport {
         final Map<Percentage, Integer> p = Seq.<Integer, RuntimeException> of(3, 1, 2).sorted().percentiles().get();
         assertEquals(1, p.get(Percentage._0_0001));
         assertEquals(3, p.get(Percentage._99_9999));
+    }
+
+    @Test
+    public void testPercentilesUseRangePositionsAcrossBothIntegerLimits() throws Exception {
+        final int min = Integer.MIN_VALUE;
+        final int max = Integer.MAX_VALUE;
+        final var ascending = Seq.rangeClosed(min, max).percentiles().get();
+        assertEquals(0, ascending.get(Percentage._50));
+        assertEquals(min + 4_294, ascending.get(Percentage._0_0001));
+        assertEquals(max - 4_294, ascending.get(Percentage._99_9999));
+        assertEquals(ascending, Seq.rangeClosed(max, min, -1).percentiles().get());
+        assertEquals(-1, Seq.rangeClosed(min, max).percentiles(Comparator.reverseOrder()).get().get(Percentage._50));
+
+        final var two = Seq.rangeClosed(max, min, min).percentiles().get();
+        assertEquals(-1, two.get(Percentage._0_0001));
+        assertEquals(max, two.get(Percentage._50));
+        assertSame(two.get(Percentage._50), two.get(Percentage._99_9999));
+    }
+
+    @Test
+    public void testPercentilesCanShareOneScalarAcrossLongRuns() throws Exception {
+        final String key = new String("shared");
+        final var repeated = Seq.repeat(key, Long.MAX_VALUE).percentiles().get();
+        assertEquals(Percentage.values().length, repeated.size());
+        repeated.values().forEach(value -> assertSame(key, value));
+        assertTrue(Seq.repeat(null, Long.MAX_VALUE).percentiles().get().values().stream().allMatch(value -> value == null));
+        assertThrows(NullPointerException.class, () -> Seq.repeat((String) null, 2).percentiles(Comparator.naturalOrder()));
+    }
+
+    @Test
+    public void testCompactPercentilesCloseInTheSameOrderAsASortedArray() throws Exception {
+        final var sorted = Seq.<RuntimeException> range(1000, 1010);
+        assertEquals(1000, sorted.iteratorEx().next());
+        final List<Long> remaining = new ArrayList<>();
+        final var actual = sorted.onClose(() -> remaining.add(sorted.count())).percentiles().get();
+        assertEquals(N.percentilesOfSorted(Seq.range(1001, 1010).toList()), actual);
+        assertEquals(List.of(0L), remaining);
+
+        final var unsorted = Seq.<RuntimeException> range(100, 90, -1);
+        final var closed = new AtomicBoolean();
+        unsorted.onClose(() -> {
+            assertThrows(IllegalStateException.class, unsorted::count);
+            closed.set(true);
+        }).percentiles();
+        assertTrue(closed.get());
+    }
+
+    @Test
+    public void testRankSelectionUsesTheRemainingRangeAndPreservesComparatorCalls() throws Exception {
+        for (final Comparator<Integer> order : List.of(Comparators.<Integer> naturalOrder(), Comparators.<Integer> reverseOrder(),
+                Comparator.<Integer> naturalOrder(), Comparator.<Integer> reverseOrder(), Comparators.<Integer> nullsLast())) {
+            for (final int step : new int[] { 6, -6 }) {
+                final int start = step > 0 ? -35 : 35;
+                final List<Integer> sorted = Seq.range(start, -start, step).toList();
+                sorted.sort(order);
+                assertEquals(sorted.getFirst(), Seq.range(start, -start, step).min(order).get());
+                assertEquals(sorted.getLast(), Seq.range(start, -start, step).max(order).get());
+                assertEquals(N.percentilesOfSorted(sorted), Seq.range(start, -start, step).percentiles(order).get());
+                for (int rank = 1; rank <= sorted.size(); rank++) {
+                    assertEquals(sorted.get(sorted.size() - rank), Seq.range(start, -start, step).kthLargest(rank, order).get());
+                }
+                assertTrue(Seq.range(start, -start, step).kthLargest(sorted.size() + 1, order).isEmpty());
+            }
+        }
+
+        try (var range = Seq.range(10, 0, -1)) {
+            assertEquals(10, range.iteratorEx().next());
+            assertEquals(8, Seq.of(range.iteratorEx()).kthLargest(2, Comparator.naturalOrder()).get());
+            assertEquals(0, range.count());
+        }
+        assertEquals(1, Seq.rangeClosed(Integer.MAX_VALUE, Integer.MIN_VALUE, -1).kthLargest(Integer.MAX_VALUE, Comparator.naturalOrder()).get());
+        assertEquals(7, Seq.repeat(7, Long.MAX_VALUE).kthLargest(Integer.MAX_VALUE, Comparator.reverseOrder()).get());
+        assertTrue(Seq.repeat((String) null, Long.MAX_VALUE).max(Comparators.naturalOrder()).isNull());
+        assertThrows(NullPointerException.class, () -> Seq.repeat((String) null, 2).min(Comparator.naturalOrder()));
+
+        final AtomicInteger calls = new AtomicInteger();
+        final Comparator<Integer> observed = (a, b) -> {
+            calls.incrementAndGet();
+            return Integer.compare(a, b);
+        };
+        Seq.repeat(9, 7).min(observed);
+        assertEquals(6, calls.get());
+        Seq.range(0, 6).max(observed);
+        assertEquals(11, calls.get());
+        Seq.repeat(9, 4).percentiles(observed);
+        assertTrue(calls.get() > 11);
     }
 
     @Test

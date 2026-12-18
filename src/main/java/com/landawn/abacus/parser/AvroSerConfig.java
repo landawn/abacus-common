@@ -21,19 +21,15 @@ import com.landawn.abacus.util.N;
 
 /**
  * Configuration class for Apache Avro serialization operations.
- * This class extends {@link SerializationConfig} and adds the Avro {@link Schema} required for
- * serializing types that are not {@code SpecificRecord} instances.
+ * Supply a {@link Schema} for each non-null value unless the parser can infer it from a
+ * {@code SpecificRecord} or a nonempty collection of records of one specific class.
  *
  * <p><b>Settings applied by {@link AvroParser}:</b> {@link #getSchema()}/{@link #setSchema(Schema)} and {@link #setIgnoreUnknownFields(boolean)}.
  * Inherited options such as exclusion and skip-transient are not consulted; Avro field inclusion is
  * driven by the schema and the Avro type model.</p>
  *
- * <p><b>Design note:</b> The {@link #getSchema()}/{@link #setSchema(Schema)} pair is intentionally
- * duplicated between this class and {@link AvroDeserConfig}. A shared {@code AvroConfig} base is not
- * possible because the two classes have different (and unrelated) supertypes —
- * {@code AvroSerConfig extends SerializationConfig} while {@code AvroDeserConfig extends DeserializationConfig} —
- * so the schema accessors (and their {@code equals}/{@code hashCode}/{@code toString} contributions) are
- * declared independently on each.</p>
+ * <p>With a record schema, a collection writes one datum for each element. With an array
+ * schema, the entire collection becomes a single datum, even when the collection is empty.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

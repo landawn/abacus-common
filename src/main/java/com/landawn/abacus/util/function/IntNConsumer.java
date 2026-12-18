@@ -36,7 +36,7 @@ public interface IntNConsumer {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntNConsumer summer = values -> {
-     *     int sum = 0;
+     *     long sum = 0;
      *     for (int v : values) sum += v;
      *     System.out.println("Sum: " + sum);
      * };
@@ -57,7 +57,7 @@ public interface IntNConsumer {
      * <pre>{@code
      * IntNConsumer logger = values -> System.out.println("Count: " + values.length);
      * IntNConsumer summer = values -> {
-     *     int sum = 0;
+     *     long sum = 0;
      *     for (int v : values) sum += v;
      *     System.out.println("Sum: " + sum);
      * };

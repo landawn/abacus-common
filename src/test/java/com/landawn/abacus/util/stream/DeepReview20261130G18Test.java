@@ -12,7 +12,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -66,11 +68,16 @@ public class DeepReview20261130G18Test extends TestBase {
     private static void awaitInterruptHandled(final Thread waiter) {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
 
-        while ((waiter.isInterrupted() || waiter.getState() != Thread.State.WAITING) && waiter.isAlive() && System.nanoTime() < deadline) {
+        while (waiter.isAlive() && System.nanoTime() < deadline) {
+            // Accept a successful observation once. A parked thread may wake between two state reads.
+            if (!waiter.isInterrupted() && waiter.getState() == Thread.State.WAITING) {
+                return;
+            }
+
             Thread.yield();
         }
 
-        assertTrue(waiter.isAlive() && !waiter.isInterrupted() && waiter.getState() == Thread.State.WAITING, "the waiting thread did not handle the interrupt");
+        throw new AssertionError("the waiting thread did not handle the interrupt");
     }
 
     private static void assertInterruptStopsWorkers(final String name, final ParallelTerminal terminal) throws Exception {
@@ -192,20 +199,30 @@ public class DeepReview20261130G18Test extends TestBase {
     }
 
     /**
-     * Runs {@code StreamBase.complete} on a new thread over one future that is blocked on {@code release}, interrupts
+     * Runs {@code StreamBase.complete} on a new thread over an incomplete future, interrupts
      * the thread while it waits and lets {@code whileWaiting} look at the holder before the future is released.
      */
     private static Throwable interruptWhileCompleting(final Holder<Throwable> eHolder, final boolean checkedVariant, final Runnable whileWaiting,
             final AtomicBoolean interruptedAfterwards) throws Exception {
-        final CountDownLatch taskStarted = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch waiting = new CountDownLatch(1);
+        final CountDownLatch retried = new CountDownLatch(1);
         final AtomicReference<Throwable> thrown = new AtomicReference<>();
 
-        final List<ContinuableFuture<Void>> futureList = new ArrayList<>();
-        futureList.add(StreamBase.DEFAULT_ASYNC_EXECUTOR.execute(() -> {
-            taskStarted.countDown();
-            awaitUninterruptibly(release);
-        }));
+        // A second get() occurs only after complete has handled the interrupt. Its latch also makes
+        // the recorded failure visible to whileWaiting without polling a transient thread state.
+        final CompletableFuture<Void> future = new CompletableFuture<>() {
+            @Override
+            public Void get() throws InterruptedException, ExecutionException {
+                if (waiting.getCount() == 0) {
+                    retried.countDown();
+                } else {
+                    waiting.countDown();
+                }
+
+                return super.get();
+            }
+        };
+        final List<ContinuableFuture<Void>> futureList = List.of(ContinuableFuture.wrap(future));
 
         final Thread waiter = new Thread(() -> {
             try {
@@ -225,12 +242,12 @@ public class DeepReview20261130G18Test extends TestBase {
         waiter.start();
 
         try {
-            assertTrue(taskStarted.await(WAIT_SECONDS, TimeUnit.SECONDS));
+            assertTrue(waiting.await(WAIT_SECONDS, TimeUnit.SECONDS));
             waiter.interrupt();
-            awaitInterruptHandled(waiter);
+            assertTrue(retried.await(WAIT_SECONDS, TimeUnit.SECONDS), "the interrupted caller must resume waiting");
             whileWaiting.run();
         } finally {
-            release.countDown();
+            future.complete(null);
         }
 
         waiter.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));

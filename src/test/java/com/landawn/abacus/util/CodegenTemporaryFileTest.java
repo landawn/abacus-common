@@ -55,7 +55,7 @@ public class CodegenTemporaryFileTest extends TestBase {
         Files.createDirectories(packageDirectory);
         final Path source = packageDirectory.resolve(name + ".java");
         final Path sentinel = packageDirectory.resolve(name + ".java.codegen.tmp");
-        Files.writeString(source, "public class " + name + " {\n}\n");
+        Files.writeString(source, "package " + Entity.class.getPackageName() + ";\npublic class " + name + " {\n}\n");
         Files.writeString(sentinel, "unrelated\uD83D\uDE00");
         CodeGenerationUtil.generatePropNameTableClass(Entity.class, "Props", directory.toString());
         assertTrue(Files.readString(source).contains("public interface Props"));

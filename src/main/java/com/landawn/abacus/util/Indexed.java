@@ -15,53 +15,43 @@
 package com.landawn.abacus.util;
 
 /**
- * An immutable pairing of a value with a {@code long} index position - the value's place in a sequence, carried
- * alongside the value itself. Useful wherever a transformation must survive without losing where each element came
- * from: filtering, sorting, or parallel processing that has to report original positions.
+ * An immutable pair of a value and its {@code long} index in a sequence.
  *
- * <p>The index is stored as a {@code long}, so it spans sequences longer than
- * {@link Integer#MAX_VALUE}; read it with {@link #index()} for an {@code int} (which throws
- * {@link ArithmeticException} on overflow) or {@link #longIndex()} for the full range. The factory methods reject a
- * negative index. The value may be {@code null}.</p>
+ * <p>Both {@link #of(Object, int)} and {@link #of(Object, long)} take the value first
+ * and require a non-negative index. Use {@link #longIndex()} to read the full index.
+ * {@link #index()} throws {@link ArithmeticException} if the index does not fit in an {@code int}.</p>
  *
- * <p>Two instances are equal when their indices are equal and their values are equal, {@code null} included;
- * {@link #hashCode()} mixes both halves of the index so a large index is not truncated away. Array values compare
- * and hash by identity ({@link Object#equals(Object)} / {@link Object#hashCode()}), whereas {@link #toString()}
- * renders as {@code [index]=value} with arrays formatted by content.</p>
+ * <p>The value may be {@code null}. The pair holds the original reference, so changes to
+ * a mutable value are visible through {@link #value()}. If those changes affect equality
+ * or hashing, avoid making them while the pair is a map key or a set element.</p>
  *
- * <p>Only the pairing is immutable. A mutable value is not copied or frozen, so the usual caution applies: mutating
- * it after the {@code Indexed} is in a hash-based collection corrupts that collection.</p>
+ * <p>Two pairs are equal when they have the same concrete class, index, and value.
+ * Arrays compare by identity. {@link #toString()} displays their contents.</p>
  *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * Indexed<String> indexed = Indexed.of("Hello", 5);
- * indexed.value();     // "Hello"
- * indexed.index();     // 5
- * indexed.toString();  // "[5]=Hello"
- *
- * // Keep the original position through a filter
- * List<String> items = Arrays.asList("a", "bb", "c");
- * List<Indexed<String>> longOnes = IntStream.range(0, items.size())
- *         .mapToObj(i -> Indexed.of(items.get(i), i))
- *         .filter(idx -> idx.value().length() > 1)
- *         .collect(Collectors.toList());
- * // [ [1]=bb ] - the element still knows it was second
- *
- * // Sort by value, recover the original order afterwards
- * List<Indexed<Integer>> numbers = new ArrayList<>(List.of(
- *         Indexed.of(30, 0), Indexed.of(10, 1), Indexed.of(20, 2)));
- * numbers.sort(Comparator.comparing(Indexed::value));
- * // [ [1]=10, [2]=20, [0]=30 ]
- *
- * // Indices beyond int range
- * Indexed.of("data", 5_000_000_000L);
+ * Indexed<String> item = Indexed.of("apple", 5);
+ * String value = item.value();  // "apple"
+ * int index = item.index();  // 5
+ * item.toString();  // "[5]=apple"
  * }</pre>
  *
- * <p>For primitive values, the specializations below avoid boxing: {@link IndexedBoolean}, {@link IndexedByte},
- * {@link IndexedChar}, {@link IndexedShort}, {@link IndexedInt}, {@link IndexedLong}, {@link IndexedFloat},
- * {@link IndexedDouble}.</p>
+ * <p>Pairing each value with its position before filtering or sorting preserves
+ * the original index of every retained element.</p>
  *
- * @param <T> the type of the value being indexed; the value itself may be {@code null}.
+ * <pre>{@code
+ * List<String> words = List.of("pear", "a", "apple");
+ * List<Indexed<String>> selected = java.util.stream.IntStream.range(0, words.size())
+ *         .mapToObj(i -> Indexed.of(words.get(i), i))
+ *         .filter(word -> word.value().length() > 1)
+ *         .sorted(Comparator.comparing(Indexed::value))
+ *         .toList();
+ * selected.get(0).value();  // "apple"
+ * selected.get(0).index();  // 2
+ * }</pre>
+ *
+ * <p>Use a primitive specialization such as {@link IndexedInt} to avoid boxing.</p>
+ *
+ * @param <T> the type of the indexed value
  * @see IndexedBoolean
  * @see IndexedByte
  * @see IndexedChar
@@ -74,19 +64,15 @@ package com.landawn.abacus.util;
 @com.landawn.abacus.annotation.Immutable
 public final class Indexed<T> extends AbstractIndexed {
 
+    /** The value reference associated with the index, which may be {@code null}. */
     private final T value;
 
     /**
-     * Constructs an {@code Indexed} instance with the specified index and value.
-     * This is a package-private constructor; use {@link #of(Object, int)} or
-     * {@link #of(Object, long)} factory methods for creating instances, as those
-     * validate that the index is non-negative.
+     * Stores the index and value without checking the sign of the index.
+     * The public factories {@link #of(Object, int)} and {@link #of(Object, long)} validate the index.
      *
-     * <p>The constructor delegates index storage to the superclass and stores the value in
-     * this class. Both fields are {@code final} and cannot be changed after construction.</p>
-     *
-     * @param index the index position; the factory methods enforce that this is non-negative.
-     * @param value the value to be associated with the index; may be {@code null}.
+     * @param index the index to store
+     * @param value the value to associate with the index, which may be {@code null}
      */
     Indexed(final long index, final T value) {
         super(index);
@@ -94,39 +80,21 @@ public final class Indexed<T> extends AbstractIndexed {
     }
 
     /**
-     * Creates a new Indexed instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code int} index.
+     * Use {@link #of(Object, long)} for indices greater than {@link Integer#MAX_VALUE}.
      *
-     * <p>This is a static factory method that provides a convenient and type-safe way to create
-     * an Indexed instance. The method allows for type inference, making the code more concise.
-     * The value can be {@code null}, allowing representation of optional or absent data at a
-     * specific position. The returned instance is immutable.</p>
-     *
-     * <p>This overload accepts an int index, which is suitable for most use cases where indices
-     * are within the range of Integer.MAX_VALUE. For larger indices, use {@link #of(Object, long)}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Basic usage
-     * Indexed<String> indexed = Indexed.of("Hello", 5);
-     *
-     * // With null value
-     * Indexed<String> nullValue = Indexed.of(null, 0);
-     *
-     * // Using in stream operations
-     * List<String> items = Arrays.asList("a", "b", "c");
-     * List<Indexed<String>> withIndices = IntStream.range(0, items.size())
-     *     .mapToObj(i -> Indexed.of(items.get(i), i))
-     *     .collect(Collectors.toList());
-     *
-     * // With complex types
-     * Indexed<List<Integer>> listIndexed = Indexed.of(Arrays.asList(1, 2, 3), 10);
+     * Indexed<String> item = Indexed.of("apple", 0);
+     * int position = item.index();  // 0
+     * Indexed<String> missing = Indexed.of(null, 1);
      * }</pre>
      *
-     * @param <T> the type of the value to be indexed.
-     * @param value the value to be associated with the index (may be {@code null}).
-     * @param index the index position (must be non-negative, 0 to Integer.MAX_VALUE).
-     * @return a new immutable Indexed instance containing the specified value and index.
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param <T> the type of the indexed value
+     * @param value the value to associate with the index, which may be {@code null}
+     * @param index the position, from zero through {@link Integer#MAX_VALUE}
+     * @return a new {@code Indexed<T>} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(Object, long)
      */
     public static <T> Indexed<T> of(final T value, final int index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -135,44 +103,21 @@ public final class Indexed<T> extends AbstractIndexed {
     }
 
     /**
-     * Creates a new Indexed instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code long} index.
+     * Use {@link #longIndex()} to read an index greater than {@link Integer#MAX_VALUE}.
      *
-     * <p>This is a static factory method that provides a convenient and type-safe way to create
-     * an Indexed instance with a long index. This overload accepts a long index for cases where
-     * the index might exceed Integer.MAX_VALUE, such as when working with very large datasets,
-     * unbounded streams, or distributed systems where indices can grow beyond the int range.</p>
-     *
-     * <p>The method allows for type inference, making the code more concise. The value can be
-     * {@code null}, allowing representation of optional or absent data at a specific position.
-     * The returned instance is immutable.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Basic usage with long index
-     * Indexed<String> indexed = Indexed.of("Hello", 5_000_000_000L);
-     *
-     * // Working with large datasets
-     * Indexed<byte[]> dataChunk = Indexed.of(dataBytes, 9_999_999_999L);
-     *
-     * // Using with LongStream
-     * List<Indexed<Long>> squares = LongStream.range(0, 10)
-     *     .mapToObj(i -> Indexed.of(i * i, i))
-     *     .collect(Collectors.toList());
-     *
-     * // Passing a long literal to select this overload explicitly
-     * long position = 100L;
-     * Indexed<String> item = Indexed.of("item", position);   // resolves to of(T, long)
-     *
-     * // Representing positions in distributed systems
-     * long globalOffset = 10_000_000_000L;
-     * Indexed<Record> record = Indexed.of(recordData, globalOffset);
+     * Indexed<String> item = Indexed.of("apple", 5_000_000_000L);
+     * long position = item.longIndex();  // 5_000_000_000L
+     * item.index();  // throws ArithmeticException
      * }</pre>
      *
-     * @param <T> the type of the value to be indexed.
-     * @param value the value to be associated with the index (may be {@code null}).
-     * @param index the index position (must be non-negative, 0 to Long.MAX_VALUE).
-     * @return a new immutable Indexed instance containing the specified value and index.
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param <T> the type of the indexed value
+     * @param value the value to associate with the index, which may be {@code null}
+     * @param index the position, from zero through {@link Long#MAX_VALUE}
+     * @return a new {@code Indexed<T>} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(Object, int)
      */
     public static <T> Indexed<T> of(final T value, final long index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -181,83 +126,41 @@ public final class Indexed<T> extends AbstractIndexed {
     }
 
     /**
-     * Returns the value stored in this Indexed instance.
+     * Returns the value associated with this index.
+     * This method returns the original reference, so changes to a mutable value remain visible.
      *
-     * <p>This method provides direct access to the value component of the index-value pair.
-     * The returned value may be {@code null} if the Indexed instance was created with a {@code null} value.
-     * This is useful for extracting the actual data while the index can be accessed separately
-     * through {@link #index()} or {@link #longIndex()}.</p>
-     *
-     * <p>Since Indexed is immutable, this method always returns the same value that was provided
-     * during construction. However, if the value itself is a mutable object (such as a List or array),
-     * modifications to that object will be reflected in subsequent calls to this method.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Basic value retrieval
-     * Indexed<String> indexed = Indexed.of("Hello", 5);
-     * String value = indexed.value();  // returns "Hello"
-     * int index = indexed.index();     // returns 5
+     * Indexed<String> item = Indexed.of("apple", 5);
+     * String value = item.value();  // "apple"
+     * Indexed<String> missing = Indexed.of(null, 0);
+     * missing.value();  // null
      *
-     * // Handling null values
-     * Indexed<String> nullIndexed = Indexed.of(null, 0);
-     * String nullValue = nullIndexed.value();   // returns null
-     *
-     * // Using in stream operations
-     * List<Indexed<String>> indexedItems = Arrays.asList(
-     *     Indexed.of("apple", 0),
-     *     Indexed.of("banana", 1),
-     *     Indexed.of("cherry", 2)
-     * );
-     * List<String> values = indexedItems.stream()
-     *     .map(Indexed::value)
-     *     .collect(Collectors.toList());
-     * // values: ["apple", "banana", "cherry"]
-     *
-     * // Filtering based on value
-     * List<Indexed<Integer>> numbers = Arrays.asList(
-     *     Indexed.of(10, 0),
-     *     Indexed.of(25, 1),
-     *     Indexed.of(30, 2)
-     * );
-     * List<Integer> indicesOfLargeNumbers = numbers.stream()
-     *     .filter(idx -> idx.value() > 20)
-     *     .map(Indexed::index)
-     *     .collect(Collectors.toList());
-     * // indicesOfLargeNumbers: [1, 2]
+     * int[] data = {1, 2};
+     * Indexed<int[]> pair = Indexed.of(data, 0);
+     * data[0] = 3;
+     * int first = pair.value()[0];  // 3
      * }</pre>
      *
-     * @return the value associated with this index, may be {@code null}.
+     * @return the stored value, which may be {@code null}
+     * @see #index()
+     * @see #longIndex()
      */
     public T value() {
         return value;
     }
 
     /**
-     * Returns the hash code of this Indexed instance.
+     * Returns a hash code computed from the value and the full {@code long} index.
+     * {@link N#hashCode(Object)} returns the value's hash code or zero for {@code null}.
+     * Arrays use their identity hash codes.
      *
-     * <p>The hash code is computed from all bits of the {@code long} index and {@link N#hashCode(Object)}
-     * of the value ({@code 0} when {@code value} is {@code null}, {@code value.hashCode()} otherwise).
-     * Equal instances therefore have equal hash codes and the upper half of a {@code long} index is not
-     * discarded. Note that array values hash by identity, consistent with {@link #equals(Object)}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Indexed<String> idx1 = Indexed.of("Hello", 5);
-     * Indexed<String> idx2 = Indexed.of("Hello", 5);
-     * Indexed<String> idx3 = Indexed.of("World", 5);
-     *
-     * boolean sameHash = idx1.hashCode() == idx2.hashCode();       // true (same index and value)
-     * boolean differentHash = idx1.hashCode() != idx3.hashCode();  // true for these values
-     *
-     * // Using in HashSet
-     * Set<Indexed<String>> set = new HashSet<>();
-     * set.add(Indexed.of("A", 0));
-     * set.add(Indexed.of("A", 0));
-     * int size = set.size();         // 1
+     * Indexed<String> item = Indexed.of("apple", 5);
+     * boolean sameHash = item.hashCode() == Indexed.of("apple", 5L).hashCode();  // true
      * }</pre>
      *
-     * @return the hash code value for this Indexed instance.
+     * @return the hash code of this pair
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -265,59 +168,25 @@ public final class Indexed<T> extends AbstractIndexed {
     }
 
     /**
-     * Compares this Indexed instance to the specified object for equality.
-     * Returns {@code true} if and only if the specified object is also an Indexed instance,
-     * and both instances have the same index and equal values.
+     * Returns {@code true} if {@code obj} is an {@code Indexed<?>} with the same
+     * index and an equal value.
      *
-     * <p>Two Indexed instances are equal if they have the same index (primitive long comparison)
-     * and equal values. Values are compared using {@link N#equals(Object, Object)}, which properly
-     * handles {@code null} values - two {@code null} values are considered equal to each other.
-     * Array values compare by identity ({@link Object#equals(Object)}), not by element contents.</p>
+     * <p>Values are compared using {@link N#equals(Object, Object)}. Two {@code null} values
+     * are equal. Two arrays compare equal only when they are the same array.</p>
      *
-     * <p>This implementation follows the general contract of {@link Object#equals(Object)}:</p>
-     * <ul>
-     *   <li>Reflexive: {@code x.equals(x)} returns {@code true}</li>
-     *   <li>Symmetric: {@code x.equals(y)} returns {@code true} if and only if {@code y.equals(x)} returns {@code true}</li>
-     *   <li>Transitive: If {@code x.equals(y)} and {@code y.equals(z)}, then {@code x.equals(z)}</li>
-     *   <li>Consistent: Multiple invocations return the same result (assuming no modification)</li>
-     *   <li>Null comparison: {@code x.equals(null)} returns {@code false}</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Basic equality
-     * Indexed<String> idx1 = Indexed.of("Hello", 5);
-     * Indexed<String> idx2 = Indexed.of("Hello", 5);
-     * Indexed<String> idx3 = Indexed.of("World", 5);
-     * Indexed<String> idx4 = Indexed.of("Hello", 6);
-     *
-     * idx1.equals(idx2);  // returns true (same index and value)
-     * idx1.equals(idx3);  // returns false (different values)
-     * idx1.equals(idx4);  // returns false (different indices)
-     *
-     * // Null value handling
-     * Indexed<String> nullIdx1 = Indexed.of(null, 0);
-     * Indexed<String> nullIdx2 = Indexed.of(null, 0);
-     * Indexed<String> nullIdx3 = Indexed.of(null, 1);
-     *
-     * nullIdx1.equals(nullIdx2);  // returns true (both have null values and same index)
-     * nullIdx1.equals(nullIdx3);  // returns false (different indices)
-     *
-     * // Different types
-     * Indexed<String> strIdx = Indexed.of("Hello", 5);
-     * String str = "Hello";
-     * strIdx.equals(str);   // returns false (different types)
-     *
-     * // Using in collections
-     * List<Indexed<String>> list = new ArrayList<>();
-     * Indexed<String> item = Indexed.of("test", 0);
-     * list.add(item);
-     * list.contains(Indexed.of("test", 0));  // returns true
-     * list.contains(Indexed.of("test", 1));  // returns false
+     * Indexed<String> item = Indexed.of("apple", 5);
+     * item.equals(Indexed.of("apple", 5L));  // true
+     * item.equals(Indexed.of("apple", 6));  // false
+     * item.equals(Indexed.of("pear", 5));  // false
+     * Indexed.of(null, 5).equals(Indexed.of(null, 5));  // true
+     * int[] data = {1, 2};
+     * Indexed.of(data, 5).equals(Indexed.of(data.clone(), 5));  // false
      * }</pre>
      *
-     * @param obj the object to be compared for equality with this Indexed instance.
-     * @return {@code true} if the specified object is equal to this Indexed instance, {@code false} otherwise.
+     * @param obj the object to compare with this pair
+     * @return {@code true} if the pairs are equal, {@code false} otherwise
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {
@@ -333,56 +202,18 @@ public final class Indexed<T> extends AbstractIndexed {
     }
 
     /**
-     * Returns a string representation of this Indexed instance.
+     * Returns this pair in the format {@code [index]=value}.
+     * {@link N#toString(Object)} formats the value. It renders {@code null} as
+     * {@code "null"} and displays arrays and collections by their contents.
      *
-     * <p>The string representation is formatted as {@code [index]=value}, where the index
-     * is enclosed in square brackets followed by an equals sign and the string representation
-     * of the value. This format clearly shows both the position and the associated data,
-     * making it useful for debugging and logging purposes.</p>
-     *
-     * <p>The value is converted to a string using {@link N#toString(Object)}, which properly
-     * handles {@code null} values by converting them to the string {@code "null"}. An array value is
-     * rendered by content (an {@code int[] {1, 2}} prints as {@code [1, 2]}, not {@code [I@...}) and a
-     * {@code Collection} element by element, without calling the collection's own {@code toString()};
-     * other objects use their {@code toString()} implementation.</p>
-     *
-     * <p><b>Format:</b> {@code [index]=value}</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Basic string representation
-     * Indexed<String> indexed = Indexed.of("Hello", 5);
-     * System.out.println(indexed);   // prints [5]=Hello
-     *
-     * // With null value
-     * Indexed<String> nullIndexed = Indexed.of(null, 0);
-     * System.out.println(nullIndexed);   // prints [0]=null
-     *
-     * // With different types
-     * Indexed<Integer> intIndexed = Indexed.of(42, 10);
-     * System.out.println(intIndexed);   // prints [10]=42
-     *
-     * Indexed<List<String>> listIndexed = Indexed.of(Arrays.asList("a", "b"), 3);
-     * System.out.println(listIndexed);   // prints [3]=[a, b]
-     *
-     * // Using in logging
-     * List<Indexed<String>> items = Arrays.asList(
-     *     Indexed.of("apple", 0),
-     *     Indexed.of("banana", 1),
-     *     Indexed.of("cherry", 2)
-     * );
-     * items.forEach(System.out::println);
-     * // Output:
-     * // [0]=apple
-     * // [1]=banana
-     * // [2]=cherry
-     *
-     * // Large index values
-     * Indexed<String> largeIdx = Indexed.of("data", 5_000_000_000L);
-     * System.out.println(largeIdx);   // prints [5000000000]=data
+     * Indexed<String> item = Indexed.of("apple", 5);
+     * String text = item.toString();  // "[5]=apple"
+     * Indexed.of(null, 0).toString();  // "[0]=null"
+     * Indexed.of(new int[] {1, 2}, 3).toString();  // "[3]=[1, 2]"
      * }</pre>
      *
-     * @return a string representation in the format {@code [index]=value}.
+     * @return the full index in brackets, followed by {@code =} and the value
      */
     @Override
     public String toString() {

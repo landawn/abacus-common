@@ -13,7 +13,11 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
@@ -47,11 +51,15 @@ import com.sun.net.httpserver.HttpServer;
 public class HttpStreamingTest extends TestBase {
     private static final String URL = "http://localhost:18080/stream";
 
+    enum Delivery {
+        LINES, PUBLISHER, INPUT_STREAM, BUFFERED_HANDLER, TYPED_INPUT_STREAM
+    }
+
     static Stream<Arguments> deliveryCases() {
         return Stream.of(false, true)
-                .flatMap(async -> Stream.of(false, true)
-                        .flatMap(publisher -> Stream.of(false, true)
-                                .flatMap(owned -> Stream.of("full", "empty", "early").map(mode -> Arguments.of(async, publisher, owned, mode)))));
+                .flatMap(async -> Stream.of(Delivery.values())
+                        .flatMap(delivery -> Stream.of(false, true)
+                                .flatMap(owned -> Stream.of("full", "empty", "early").map(mode -> Arguments.of(async, delivery, owned, mode)))));
     }
 
     static Stream<Arguments> cleanupCases() {
@@ -62,16 +70,20 @@ public class HttpStreamingTest extends TestBase {
     }
 
     static Stream<Arguments> failureCases() {
-        return Stream.of(false, true).flatMap(async -> Stream.of(false, true).map(publisher -> Arguments.of(async, publisher)));
+        return Stream.of(false, true)
+                .flatMap(async -> Stream.of(Delivery.PUBLISHER, Delivery.LINES, Delivery.INPUT_STREAM).map(delivery -> Arguments.of(async, delivery)));
     }
 
     static Stream<Arguments> realOrphanCases() {
-        return Stream.of(false, true).flatMap(publisher -> Stream.of(false, true).map(owned -> Arguments.of(publisher, owned)));
+        return Stream.concat(
+                Stream.of(Delivery.PUBLISHER, Delivery.LINES, Delivery.BUFFERED_HANDLER)
+                        .flatMap(delivery -> Stream.of(false, true).map(owned -> Arguments.of(delivery, owned))),
+                Stream.of(Arguments.of(Delivery.TYPED_INPUT_STREAM, true)));
     }
 
     @ParameterizedTest
     @MethodSource("realOrphanCases")
-    public void testCancelledRealExchangeReleasesStandardStreamingBody(final boolean publisher, final boolean owned) throws Exception {
+    public void testCancelledRealExchangeReleasesStreamingBody(final Delivery delivery, final boolean owned) throws Exception {
         final CountDownLatch received = new CountDownLatch(1);
         final CountDownLatch releaseHeaders = new CountDownLatch(1);
         final CountDownLatch releaseBody = new CountDownLatch(1);
@@ -98,9 +110,11 @@ public class HttpStreamingTest extends TestBase {
         server.start();
         try {
             final HttpRequest request = HttpRequest.create("http://127.0.0.1:" + server.getAddress().getPort(), client).closeHttpClientAfterExecution(owned);
-            final BodyHandler<?> handler;
-            if (publisher) {
-                handler = info -> BodySubscribers.mapping(BodyHandlers.ofPublisher().apply(info),
+            final CompletableFuture<?> result;
+            if (delivery == Delivery.TYPED_INPUT_STREAM) {
+                result = request.asyncGet(InputStream.class);
+            } else if (delivery == Delivery.PUBLISHER) {
+                result = request.asyncGet(info -> BodySubscribers.mapping(BodyHandlers.ofPublisher().apply(info),
                         original -> (Flow.Publisher<List<ByteBuffer>>) subscriber -> original.subscribe(new Flow.Subscriber<>() {
                             @Override
                             public void onSubscribe(final Flow.Subscription subscription) {
@@ -135,15 +149,28 @@ public class HttpStreamingTest extends TestBase {
                             public void onComplete() {
                                 subscriber.onComplete();
                             }
-                        }));
+                        })));
+            } else if (delivery == Delivery.BUFFERED_HANDLER) {
+                result = request.asyncGet(info -> BodySubscribers.mapping(BodySubscribers.ofInputStream(), input -> new BufferedInputStream(input) {
+                    @Override
+                    public void close() throws IOException {
+                        try {
+                            super.close();
+                        } finally {
+                            disposed.countDown();
+                        }
+                    }
+                }));
             } else {
-                handler = info -> BodySubscribers.mapping(BodyHandlers.ofLines().apply(info), lines -> lines.onClose(disposed::countDown));
+                result = request.asyncGet(info -> BodySubscribers.mapping(BodyHandlers.ofLines().apply(info), lines -> lines.onClose(disposed::countDown)));
             }
-            final CompletableFuture<?> result = request.asyncGet(handler);
             assertTrue(received.await(10, TimeUnit.SECONDS));
             assertTrue(result.cancel(true));
             releaseHeaders.countDown();
-            assertTrue(disposed.await(10, TimeUnit.SECONDS), "late response body must be closed/cancelled without a consumer");
+            // For the unwrapped JDK subscriber, termination with a stalled body proves cancellation.
+            if (delivery != Delivery.TYPED_INPUT_STREAM) {
+                assertTrue(disposed.await(10, TimeUnit.SECONDS), "late response body must be closed/cancelled without a consumer");
+            }
             if (owned) {
                 assertTrue(client.awaitTermination(Duration.ofSeconds(10)));
             } else {
@@ -158,10 +185,50 @@ public class HttpStreamingTest extends TestBase {
         }
     }
 
+    private static <T> T readWith(final HttpRequest request, final BodyHandler<T> handler, final boolean async) throws Exception {
+        return async ? request.asyncGet(handler).get(10, TimeUnit.SECONDS).body() : request.get(handler).body();
+    }
+
+    private static Object openBody(final HttpRequest request, final Delivery delivery, final boolean async) throws Exception {
+        return switch (delivery) {
+            case LINES -> readWith(request, BodyHandlers.ofLines(), async);
+            case PUBLISHER -> readWith(request, BodyHandlers.ofPublisher(), async);
+            case INPUT_STREAM -> readWith(request, BodyHandlers.ofInputStream(), async);
+            case BUFFERED_HANDLER -> {
+                final BodyHandler<BufferedInputStream> handler = info -> BodySubscribers.mapping(BodySubscribers.ofInputStream(), BufferedInputStream::new);
+                final BufferedInputStream stream = readWith(request, handler, async);
+                yield stream;
+            }
+            case TYPED_INPUT_STREAM -> async ? request.asyncGet(InputStream.class).get(10, TimeUnit.SECONDS) : request.get(InputStream.class);
+        };
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void customInputStreamHandlerPreservesItsExactResult() throws Exception {
+        for (final boolean async : new boolean[] { false, true }) {
+            for (final boolean owned : new boolean[] { false, true }) {
+                final HttpClient client = mock(HttpClient.class);
+                final ByteArrayInputStream expected = new ByteArrayInputStream(new byte[] { 42 });
+                final HttpResponse response = mock(HttpResponse.class);
+                when(response.body()).thenReturn(expected);
+                when(client.send(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn(response);
+                when(client.sendAsync(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn(CompletableFuture.completedFuture(response));
+                final HttpRequest request = HttpRequest.create(URL, client).closeHttpClientAfterExecution(owned);
+                try (ByteArrayInputStream body = readWith(request, BodyHandlers.replacing(expected), async)) {
+                    assertSame(expected, body);
+                    assertEquals(42, body.read());
+                }
+                verify(client, times(owned ? 1 : 0)).shutdown();
+                verify(client, never()).close();
+            }
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("deliveryCases")
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    public void testStreamingDeliveryPrecedesConsumptionAndPreservesOwnership(final boolean async, final boolean publisher, final boolean owned,
+    @SuppressWarnings("unchecked")
+    public void testStreamingDeliveryPrecedesConsumptionAndPreservesOwnership(final boolean async, final Delivery delivery, final boolean owned,
             final String mode) throws Exception {
         final CountDownLatch releaseBody = new CountDownLatch(1);
         final String content = mode.equals("empty") ? "" : "first\n" + "caf\u00e9\u4e2d\ud83d\ude00\n".repeat(12000);
@@ -197,20 +264,21 @@ public class HttpStreamingTest extends TestBase {
         try {
             final String url = "http://127.0.0.1:" + server.getAddress().getPort();
             final HttpRequest request = HttpRequest.create(url, client).closeHttpClientAfterExecution(owned);
-            final BodyHandler handler = publisher ? BodyHandlers.ofPublisher() : BodyHandlers.ofLines();
             // Both caller and client have one thread. Delivery must leave the caller free to release the body gate.
-            final HttpResponse<?> response = caller
-                    .<HttpResponse<?>> submit(() -> async ? (HttpResponse<?>) request.asyncGet(handler).get(10, TimeUnit.SECONDS) : request.get(handler))
-                    .get(12, TimeUnit.SECONDS);
+            final Object body = caller.submit(() -> openBody(request, delivery, async)).get(12, TimeUnit.SECONDS);
             if (mode.equals("early")) {
-                dispose(response.body());
+                dispose(body);
                 releaseBody.countDown();
             } else {
                 caller.submit(releaseBody::countDown).get(5, TimeUnit.SECONDS);
-                if (publisher) {
-                    assertEquals(content, consume((Flow.Publisher<List<ByteBuffer>>) response.body()).get(10, TimeUnit.SECONDS));
+                if (delivery == Delivery.PUBLISHER) {
+                    assertEquals(content, consume((Flow.Publisher<List<ByteBuffer>>) body).get(10, TimeUnit.SECONDS));
+                } else if (body instanceof InputStream input) {
+                    try (input) {
+                        assertEquals(content, new String(input.readAllBytes(), StandardCharsets.UTF_8));
+                    }
                 } else {
-                    try (Stream<String> lines = (Stream<String>) response.body()) {
+                    try (Stream<String> lines = (Stream<String>) body) {
                         assertEquals(content.lines().toList(), lines.toList());
                     }
                 }
@@ -261,6 +329,7 @@ public class HttpStreamingTest extends TestBase {
         upstream.complete(response);
         assertTrue(result.isCancelled());
         assertEquals(1, disposed.get());
+        verify(response).body();
         verify(client, times(owned ? 1 : 0)).shutdown();
         verify(client, never()).close();
         verify(client, never()).shutdownNow();
@@ -269,18 +338,30 @@ public class HttpStreamingTest extends TestBase {
     @ParameterizedTest
     @MethodSource("failureCases")
     @SuppressWarnings({ "unchecked", "rawtypes" })
-    public void testShutdownFailureDisposesUndeliveredBodyWithoutBlockingClose(final boolean async, final boolean publisher) throws Exception {
+    public void testShutdownFailureDisposesUndeliveredBodyWithoutBlockingClose(final boolean async, final Delivery delivery) throws Exception {
         for (final Throwable failure : new Throwable[] { new IllegalStateException("shutdown failed"), new AssertionError("shutdown failed") }) {
             final HttpClient client = mock(HttpClient.class);
             final AtomicInteger disposed = new AtomicInteger();
-            final Object body = publisher ? cancellingPublisher(disposed) : Stream.empty().onClose(disposed::incrementAndGet);
+            final Object body;
+            final BodyHandler<?> handler;
+            if (delivery == Delivery.INPUT_STREAM) {
+                handler = BodyHandlers.ofInputStream();
+                body = new ByteArrayInputStream(new byte[0]) {
+                    @Override
+                    public void close() {
+                        disposed.incrementAndGet();
+                    }
+                };
+            } else {
+                handler = delivery == Delivery.PUBLISHER ? BodyHandlers.ofPublisher() : BodyHandlers.ofLines();
+                body = delivery == Delivery.PUBLISHER ? cancellingPublisher(disposed) : Stream.empty().onClose(disposed::incrementAndGet);
+            }
             final HttpResponse response = mock(HttpResponse.class);
             when(response.body()).thenReturn(body);
             when(client.send(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn(response);
             when(client.sendAsync(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn(CompletableFuture.completedFuture(response));
             doThrow(failure).when(client).shutdown();
             final HttpRequest request = HttpRequest.create(URL, client).closeHttpClientAfterExecution(true);
-            final BodyHandler handler = publisher ? BodyHandlers.ofPublisher() : BodyHandlers.ofLines();
             if (async) {
                 assertSame(failure, assertThrows(CompletionException.class, () -> request.asyncGet(handler).join()).getCause());
             } else {
@@ -306,8 +387,10 @@ public class HttpStreamingTest extends TestBase {
         });
     }
 
-    private static void dispose(final Object body) {
-        if (body instanceof Stream<?> stream) {
+    private static void dispose(final Object body) throws IOException {
+        if (body instanceof InputStream input) {
+            input.close();
+        } else if (body instanceof Stream<?> stream) {
             stream.close();
         } else if (body instanceof Flow.Publisher<?> publisher) {
             publisher.subscribe(new Flow.Subscriber<Object>() {

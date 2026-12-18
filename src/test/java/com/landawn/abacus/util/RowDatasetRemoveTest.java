@@ -20,6 +20,64 @@ import com.landawn.abacus.util.function.Function;
 public class RowDatasetRemoveTest extends RowDatasetTestSupport {
 
     @Test
+    public void deduplicationOnlyMovesSurvivorsAfterTheFirstGap() {
+        class CountingColumn extends ArrayList<Object> {
+            int writes;
+
+            @Override
+            public Object set(final int index, final Object value) {
+                writes++;
+                return super.set(index, value);
+            }
+        }
+
+        for (final boolean compound : new boolean[] { false, true }) {
+            final List<Object> keys = new ArrayList<>();
+            final List<Object> groups = new ArrayList<>();
+            final CountingColumn payload = new CountingColumn();
+
+            for (int i = 0; i < 268; i++) {
+                // The first gap is at 130. The two surviving rows span several bitmap words.
+                keys.add(i < 130 ? i : 0);
+                groups.add("a");
+                payload.add(i);
+            }
+
+            keys.set(131, null);
+            keys.set(132, null);
+            keys.set(266, 999);
+
+            final RowDataset ds = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("key", "group", "payload")),
+                    new ArrayList<>(List.of(keys, groups, payload)));
+
+            if (compound) {
+                ds.removeDuplicateRowsBy(List.of("key", "group"));
+            } else {
+                ds.removeDuplicateRowsBy("key");
+            }
+
+            assertEquals(132, ds.size());
+            assertEquals(2, payload.writes);
+            assertEquals(Arrays.asList(129, null, 999), keys.subList(129, 132));
+            assertEquals(List.of(129, 131, 266), payload.subList(129, 132));
+
+            final Dataset view = ds.slice(129, 132);
+            ds.removeDuplicateRowsBy("key");
+            assertEquals(List.of(129, 131, 266), view.getColumn("payload"));
+            assertEquals(2, payload.writes);
+        }
+    }
+
+    @Test
+    public void deduplicationTrimsATrailingRunWithNoLaterSurvivors() {
+        final RowDataset ds = new RowDataset(List.of("key", "payload"), List.of(List.of(1, 2, 2, 1, 2), List.of("first", "second", "a", "b", "c")));
+        ds.removeDuplicateRowsBy("key");
+
+        assertEquals(List.of(1, 2), ds.getColumn("key"));
+        assertEquals(List.of("first", "second"), ds.getColumn("payload"));
+    }
+
+    @Test
     public void testRemoveDuplicateRowsClampsCurrentRowIndex() {
         final RowDataset ds = new RowDataset(new ArrayList<>(Arrays.asList("id")), new ArrayList<>(Arrays.asList(new ArrayList<>(Arrays.asList(1, 1, 2)))));
         ds.moveToRow(2);

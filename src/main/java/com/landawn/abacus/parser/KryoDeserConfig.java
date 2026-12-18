@@ -27,8 +27,8 @@ package com.landawn.abacus.parser;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * KryoParser parser = ParserFactory.createKryoParser();
- * // config may be null; KryoDeserConfig is accepted for API symmetry
- * MyObject obj = parser.deserialize(kryoData, KryoDeserConfig.create(), MyObject.class);
+ * String base64 = parser.serialize("Hello");
+ * String value = parser.deserialize(base64, KryoDeserConfig.create(), String.class);
  * }</pre>
  *
  * @see DeserializationConfig
@@ -49,46 +49,15 @@ public class KryoDeserConfig extends DeserializationConfig<KryoDeserConfig> {
     }
 
     /**
-     * Computes a hash code for this configuration based on its settings.
-     *
-     * @return a hash code value for this configuration
-     */
-    @Override
-    public int hashCode() {
-        return super.hashCode();
-    }
-
-    /**
-     * Compares this configuration with another object for equality.
-     *
-     * @param obj the object to compare with
-     * @return {@code true} if the objects are equal, {@code false} otherwise
-     */
-    @Override
-    public boolean equals(final Object obj) {
-        return this == obj || (obj instanceof KryoDeserConfig && super.equals(obj));
-    }
-
-    /**
-     * Returns a string representation of this configuration.
-     *
-     * <p>The string includes all configuration settings in the format:
-     * {@code {ignoredPropNames=..., ignoreUnmatchedProperty=..., ...}}</p>
-     *
-     * @return a string representation of this configuration
-     */
-    @Override
-    public String toString() {
-        return super.toString();
-    }
-
-    /**
      * Creates a new instance of {@code KryoDeserConfig} with default settings.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * KryoParser parser = ParserFactory.createKryoParser();
      * KryoDeserConfig config = KryoDeserConfig.create();
-     * MyObject obj = parser.deserialize(data, config, MyObject.class);
+     * java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+     * parser.serialize("Hello", null, data);
+     * String value = parser.deserialize(new java.io.ByteArrayInputStream(data.toByteArray()), config, String.class);
      * }</pre>
      *
      * @return a new {@code KryoDeserConfig} instance

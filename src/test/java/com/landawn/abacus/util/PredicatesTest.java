@@ -24,6 +24,24 @@ import com.landawn.abacus.util.function.Predicate;
 public class PredicatesTest extends TestBase {
 
     @Test
+    public void sentinelValuesAndNullAreDistinctInputs() {
+        final Predicate<Object> direct = Predicates.concurrentDistinct();
+        final Predicate<Object> mapped = Predicates.concurrentDistinctBy(value -> value);
+        for (final Predicate<Object> predicate : List.of(direct, mapped)) {
+            assertTrue(predicate.test(null));
+            assertTrue(predicate.test(Fn.NONE));
+            assertFalse(predicate.test(null));
+            assertFalse(predicate.test(Fn.NONE));
+        }
+
+        final Predicate<Object> consecutive = Predicates.skipRepeats();
+        assertTrue(consecutive.test(Fn.NONE));
+        assertFalse(consecutive.test(Fn.NONE));
+        assertTrue(consecutive.test(null));
+        assertFalse(consecutive.test(null));
+    }
+
+    @Test
     public void testIndexed() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> Predicates.indexed(null));
 

@@ -18,7 +18,7 @@ import com.landawn.abacus.util.stream.Stream;
  * Tests for round 13 of the deep review 2026-11-30 (utility methods aligned with fixes already made in the stream
  * classes):
  * <ul>
- * <li>F2: padded iterator zips consume earlier inputs when a later input throws.</li>
+ * <li>F2: padded iterator zips retain earlier values when a later input throws.</li>
  * <li>F3: {@code N.forEachPair} / {@code N.forEachTriple} (Iterator and Iterable forms) end after a partial window and do
  * not ask the iterator again after it reported its end within a window, as {@code Seq.forEachPair} /
  * {@code Seq.forEachTriple}; the windows are those of {@code Seq} for every increment, also for an iterator that
@@ -101,54 +101,54 @@ public class DeepReview20261130UtilZipPairTest extends TestBase {
     }
 
     @Test
-    public void testF2_twoInputs_aFailureOfTheSecondInputConsumesTheFirstValue() {
+    public void testF2_twoInputs_aFailureOfTheSecondInputPreservesTheFirstValue() {
         // a = [a0, a1], b = [b0, b1]; b.next() fails once at b0, after a0 was read for the first pair
         Iterator<String> it = Iterators.zip(new FailingSource("a", 2, -1, false), new FailingSource("b", 2, 0, false), "A", "B", (x, y) -> x + y);
-        assertEquals(Arrays.asList("X", "a1b0", "Ab1"), drainWithRetries(it));
+        assertEquals(Arrays.asList("X", "a0b0", "a1b1"), drainWithRetries(it));
 
         // the same with a failing b.hasNext()
         it = Iterators.zip(new FailingSource("a", 2, -1, false), new FailingSource("b", 2, 1, true), "A", "B", (x, y) -> x + y);
-        assertEquals(Arrays.asList("a0b0", "X", "Ab1"), drainWithRetries(it));
+        assertEquals(Arrays.asList("a0b0", "X", "a1b1"), drainWithRetries(it));
 
         // b runs out: its default fills in, also after a failure at its end
         it = Iterators.zip(new FailingSource("a", 3, -1, false), new FailingSource("b", 1, 1, true), "A", "B", (x, y) -> x + y);
-        assertEquals(Arrays.asList("a0b0", "X", "a2B"), drainWithRetries(it));
+        assertEquals(Arrays.asList("a0b0", "X", "a1B", "a2B"), drainWithRetries(it));
 
         // Iterable form
         final List<String> la = Arrays.asList("a0", "a1");
         final Iterable<String> lb = () -> new FailingSource("b", 2, 0, true);
-        assertEquals(Arrays.asList("X", "a1b0", "Ab1"), drainWithRetries(Iterators.zip(la, lb, "A", "B", (x, y) -> x + y)));
+        assertEquals(Arrays.asList("X", "a0b0", "a1b1"), drainWithRetries(Iterators.zip(la, lb, "A", "B", (x, y) -> x + y)));
     }
 
     @Test
-    public void testF2_threeInputs_aFailureOfALaterInputConsumesEarlierValues() {
+    public void testF2_threeInputs_aFailureOfALaterInputPreservesEarlierValues() {
         // c.next() fails after a0 and b0 were read
         Iterator<String> it = Iterators.zip(new FailingSource("a", 2, -1, false), new FailingSource("b", 2, -1, false), new FailingSource("c", 2, 0, false),
                 "A", "B", "C", (x, y, z) -> x + y + z);
-        assertEquals(Arrays.asList("X", "a1b1c0", "ABc1"), drainWithRetries(it));
+        assertEquals(Arrays.asList("X", "a0b0c0", "a1b1c1"), drainWithRetries(it));
 
         // b.hasNext() fails after a1 was read
         it = Iterators.zip(new FailingSource("a", 2, -1, false), new FailingSource("b", 2, 1, true), new FailingSource("c", 2, -1, false), "A", "B", "C",
                 (x, y, z) -> x + y + z);
-        assertEquals(Arrays.asList("a0b0c0", "X", "Ab1c1"), drainWithRetries(it));
+        assertEquals(Arrays.asList("a0b0c0", "X", "a1b1c1"), drainWithRetries(it));
 
-        // a is exhausted: b's element is consumed when c fails
+        // The first input is exhausted. The second input's value survives the third input's failure.
         it = Iterators.zip(new FailingSource("a", 1, -1, false), new FailingSource("b", 2, -1, false), new FailingSource("c", 2, 1, false), "A", "B", "C",
                 (x, y, z) -> x + y + z);
-        assertEquals(Arrays.asList("a0b0c0", "X", "ABc1"), drainWithRetries(it));
+        assertEquals(Arrays.asList("a0b0c0", "X", "Ab1c1"), drainWithRetries(it));
 
         // Iterable form
         final List<String> la = Arrays.asList("a0", "a1");
         final List<String> lb = Arrays.asList("b0");
         final Iterable<String> lc = () -> new FailingSource("c", 3, 1, false);
-        assertEquals(Arrays.asList("a0b0c0", "X", "ABc1", "ABc2"), drainWithRetries(Iterators.zip(la, lb, lc, "A", "B", "C", (x, y, z) -> x + y + z)));
+        assertEquals(Arrays.asList("a0b0c0", "X", "a1Bc1", "ABc2"), drainWithRetries(Iterators.zip(la, lb, lc, "A", "B", "C", (x, y, z) -> x + y + z)));
     }
 
     @Test
-    public void testF2_retryReadsTheNextValueFromTheEarlierInput() {
+    public void testF2_retryDoesNotProbeOrReadTheEarlierInputAgain() {
         final FailingSource a = new FailingSource("a", 3, -1, false);
         final FailingSource b = new FailingSource("b", 3, 1, false);
-        assertEquals(Arrays.asList("a0b0", "X", "a2b1", "Ab2"), drainWithRetries(Iterators.zip(a, b, "A", "B", (x, y) -> x + y)));
+        assertEquals(Arrays.asList("a0b0", "X", "a1b1", "a2b2"), drainWithRetries(Iterators.zip(a, b, "A", "B", (x, y) -> x + y)));
 
         final FailingSource a2 = new FailingSource("a", 3, -1, false);
         final FailingSource b2 = new FailingSource("b", 3, -1, false);

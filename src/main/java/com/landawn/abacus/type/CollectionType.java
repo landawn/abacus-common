@@ -18,6 +18,7 @@ import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.Writer;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Queue;
@@ -26,15 +27,12 @@ import java.util.Set;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
-import com.landawn.abacus.parser.XmlSerConfig;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.Immutable;
 import com.landawn.abacus.util.ImmutableCollection;
 import com.landawn.abacus.util.N;
@@ -71,9 +69,6 @@ import com.landawn.abacus.util.cs;
 @SuppressWarnings("java:S2160")
 public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> {
 
-    /** Compact embedded JSON configuration retaining XML's present-null rejection. */
-    private static final JsonSerConfig XML_JSON_CONFIG = new XmlEmbeddedJsonConfig();
-
     private static final Class<?> GUAVA_IMMUTABLE_COLLECTION_CLASS;
 
     static {
@@ -102,13 +97,18 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
 
     private final boolean isImmutable;
 
-    private final JsonDeserConfig jdc;
+    final boolean inheritedElement;
+
+    // True when a serializable element handler (e.g. Optional<Object>, Pair<Object, String>,
+    // TupleN, Holder, or a single-value wrapper) can hold a nested reference back to this collection.
+    private final boolean mayHoldNestedReference;
 
     /**
      * Package-private constructor for {@code CollectionType}.
      * Instances are created by the {@code TypeFactory} using a collection class and its element type name.
-     * The declaring name is resolved to the most specific collection interface implemented by
-     * {@code typeClass} (e.g., {@code List}, {@code Set}, or {@code Queue}).
+     * Interface declarations retain their own names. Concrete lists, sets and queues use
+     * {@link List}, {@link Set} and {@link Queue}, respectively. Other classes use the first
+     * directly implemented subinterface of {@link Collection}, falling back to {@code Collection}.
      *
      * @param typeClass         the concrete or interface collection class to handle
      * @param parameterTypeName the name of the element type (e.g., {@code "String"} or {@code "java.lang.Integer"})
@@ -128,46 +128,42 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
      * @throws IllegalArgumentException if {@code typeClass} or {@code elementType} is {@code null}
      */
     CollectionType(final Class<T> typeClass, final Type<E> elementType) throws IllegalArgumentException {
-        super(getTypeName(typeClass, elementType, false));
+        this(typeClass, elementType, false);
+    }
 
-        String declaringNameValue;
+    CollectionType(final Class<T> typeClass, final Type<E> elementType, final boolean inheritedElement) {
+        super(resolvedName(typeClass, elementType, false));
+        this.inheritedElement = inheritedElement;
 
-        if (typeClass.isInterface()) {
-            declaringNameValue = getTypeName(typeClass, elementType, true);
-        } else {
-            if (List.class.isAssignableFrom(typeClass)) {
-                declaringNameValue = getTypeName(List.class, elementType, true);
-            } else if (Set.class.isAssignableFrom(typeClass)) {
-                declaringNameValue = getTypeName(Set.class, elementType, true);
+        this.typeClass = typeClass;
+        this.elementType = elementType;
+        parameterTypes = List.of(elementType);
+        isList = List.class.isAssignableFrom(typeClass);
+        isSet = Set.class.isAssignableFrom(typeClass);
+
+        Class<?> declaringClass = typeClass;
+        if (!typeClass.isInterface()) {
+            if (isList) {
+                declaringClass = List.class;
+            } else if (isSet) {
+                declaringClass = Set.class;
             } else if (Queue.class.isAssignableFrom(typeClass)) {
-                declaringNameValue = getTypeName(Queue.class, elementType, true);
+                declaringClass = Queue.class;
             } else {
-                declaringNameValue = getTypeName(Collection.class, elementType, true);
-
-                final Class<?>[] interfaceClasses = typeClass.getInterfaces();
-
-                for (final Class<?> interfaceClass : interfaceClasses) {
-                    if (Collection.class.isAssignableFrom(interfaceClass) && !interfaceClass.equals(Collection.class)) {
-                        declaringNameValue = getTypeName(interfaceClass, elementType, true);
-
+                declaringClass = Collection.class;
+                for (final Class<?> interfaceClass : typeClass.getInterfaces()) {
+                    if (interfaceClass != Collection.class && Collection.class.isAssignableFrom(interfaceClass)) {
+                        declaringClass = interfaceClass;
                         break;
                     }
                 }
             }
         }
 
-        declaringName = declaringNameValue;
-
-        this.typeClass = typeClass;
-        this.elementType = elementType;
-        parameterTypes = List.of(elementType);
-
-        jdc = JsonDeserConfig.create().setElementType(elementType);
-
-        isList = List.class.isAssignableFrom(this.typeClass);
-        isSet = Set.class.isAssignableFrom(this.typeClass);
+        declaringName = resolvedName(declaringClass, elementType, true);
         isImmutable = Immutable.class.isAssignableFrom(this.typeClass)
                 || (GUAVA_IMMUTABLE_COLLECTION_CLASS != null && GUAVA_IMMUTABLE_COLLECTION_CLASS.isAssignableFrom(this.typeClass));
+        mayHoldNestedReference = mayHoldNestedReference(elementType);
     }
 
     /**
@@ -265,21 +261,22 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
     }
 
     /**
-     * Checks whether the element type of this collection is directly serializable by the type system.
-     * If the element type is serializable, the collection as a whole can be written without delegating
-     * to a full JSON serializer.
+     * Checks whether this collection uses direct element serialization.
+     * A collection class with a fixed inherited element type keeps its structural
+     * representation. Native XML readers can then construct that class using its
+     * registered collection factory, as they could before the element was inferred.
      *
-     * @return {@code true} if the element type is serializable, {@code false} otherwise
+     * @return {@code true} for an explicitly serializable element type
      */
     @Override
     public boolean isSerializable() {
-        return elementType.isSerializable();
+        return !inheritedElement && elementType.isSerializable();
     }
 
     /**
      * Returns the serialization type category for this collection.
      *
-     * @return {@link SerializationType#SERIALIZABLE} if the element type is directly serializable,
+     * @return {@link SerializationType#SERIALIZABLE} for direct element serialization,
      *         or {@link SerializationType#COLLECTION} otherwise
      */
     @Override
@@ -292,15 +289,9 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
      * <ul>
      *   <li>{@code null} input returns {@code null}.</li>
      *   <li>An empty collection returns {@code "[]"}.</li>
-     *   <li>Otherwise each element is serialized according to its element type and the results are
-     *       joined in a JSON array.</li>
+     *   <li>Otherwise the elements are written as a JSON array. A null element is written as literal
+     *       JSON {@code null} even when its handler substitutes another value during ordinary serialization.</li>
      * </ul>
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
      *
      * @param x the collection to serialize; may be {@code null}
      * @return the JSON array string, or {@code null} if {@code x} is {@code null}
@@ -321,27 +312,12 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
             return STR_FOR_EMPTY_ARRAY;
         }
 
-        if (this.isSerializable()) {
+        if (isSerializable()) {
             final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
             Throwable failure = null;
 
             try {
-                bw.write(SK._BRACKET_L);
-
-                int i = 0;
-                for (final E element : x) {
-                    if (i++ > 0) {
-                        bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                    }
-
-                    if (element == null) {
-                        bw.write(NULL_CHAR_ARRAY);
-                    } else {
-                        elementType.serializeTo(bw, element, Utils.jsc);
-                    }
-                }
-
-                bw.write(SK._BRACKET_R);
+                writeStringForm(bw, x, Utils.Json.CONFIG);
 
                 return bw.toString();
             } catch (final IOException e) {
@@ -355,7 +331,7 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
                 Utils.recycle(bw, failure);
             }
         } else {
-            return Utils.jsonParser.serialize(x, Utils.jsc);
+            return ParserUtil.serializeContainer(Utils.Json.PARSER, x, this, Utils.Json.CONFIG);
         }
     }
 
@@ -366,10 +342,6 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
      *   <li>{@code "[]"} returns an empty collection of the appropriate type.</li>
      *   <li>Otherwise the string is deserialized by the JSON parser with the configured element type.</li>
      * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON array string to parse; may be {@code null}
      * @return a new collection containing the parsed elements, or {@code null} if {@code str} is {@code null} or blank
@@ -387,66 +359,58 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
             return null; // NOSONAR
         } else if (STR_FOR_EMPTY_ARRAY.equals(str) && !ImmutableCollection.class.isAssignableFrom(typeClass) && !typeClass.isAnonymousClass()) {
             final Collection<?> result = N.newCollection(typeClass);
-            return typeClass.isInstance(result) ? (T) result : Utils.jsonParser.deserialize(str, jdc, typeClass);
-        } else {
-            return Utils.jsonParser.deserialize(str, jdc, typeClass);
+            if (typeClass.isInstance(result)) {
+                return (T) result;
+            }
         }
+
+        // Preserve the selected element handler even when the raw class declares another default.
+        return Utils.Json.PARSER.deserialize(str, this);
     }
 
     /**
-     * Appends the {@code toString()}-style string representation of a collection to an {@link Appendable}.
-     * When the {@link Appendable} is a {@link java.io.Writer}, a buffered wrapper is used for
-     * better I/O performance. If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * Each element is appended by the declared element type's handler. When that declared type is {@code Object} the
-     * handler of the element's runtime class is used instead, exactly as {@code AbstractTupleType.appendElement} -
-     * the slot writer the Pair/Triple/Tuple, {@code Map.Entry} and optional handlers use - resolves a slot:
-     * {@code ObjectType} has no {@code appendTo} of its own, so it would otherwise fall back to {@code stringOf}, i.e.
-     * the JSON form. A map, collection or bean element therefore keeps the {@code toString()}-style form
-     * ({@code [{k:1}]}, not {@code [{"k": 1}]}), matching what the same value appends as when it is not in a container.
-     * A {@code null} element is appended as the literal {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Appends the collection as display text, for example {@code [{k:1}]}.
+     * A null collection or element appears as the literal {@code null}.
+     *
+     * <p>Each element uses its declared handler. A non-null element declared as
+     * {@code Object} uses the handler for its runtime class. This keeps nested maps,
+     * collections and arrays in their plain text form.
+     * For a serialized representation, see {@link #stringOf(Collection)}.</p>
+     *
+     * <p>When appending a non-null collection to an unbuffered {@link java.io.Writer},
+     * this method flushes its temporary buffer before returning. The caller retains
+     * ownership of the destination.</p>
      *
      * @param appendable the {@link Appendable} to write to
      * @param x          the collection to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws ClassCastException if an element is not compatible with the declared element type (each element is written by the
-     *         declared element type's writer; a declared {@code Object} element type dispatches on the element's runtime class
-     *         instead, which by construction matches)
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * @throws IllegalArgumentException if the append path contains a cycle or more than 256 tracked containers
+     * @throws ClassCastException if an element is incompatible with its declared type
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException, ClassCastException, RuntimeException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else {
+            return;
+        }
+
+        AbstractTupleType.enterAppendContainer(x);
+        try {
             if (appendable instanceof Writer writer) {
-                final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
-                final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+                final BufferedWriter bw = Utils.appendWriter(writer);
                 Throwable failure = null;
 
                 try {
                     bw.write(SK._BRACKET_L);
 
-                    int i = 0;
+                    boolean hasPrevious = false;
                     for (final E element : x) {
-                        if (i++ > 0) {
+                        if (hasPrevious) {
                             bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
                         }
+                        hasPrevious = true;
 
                         if (element == null) {
                             bw.write(NULL_CHAR_ARRAY);
@@ -456,26 +420,23 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
                     }
 
                     bw.write(SK._BRACKET_R);
-
-                    if (!isBufferedWriter) {
-                        bw.flush();
-                    }
                 } catch (final IOException | RuntimeException | Error e) {
                     failure = e;
                     throw e;
                 } finally {
-                    if (!isBufferedWriter) {
-                        Utils.recycle((BufferedWriter) bw, failure);
+                    if (bw != writer) {
+                        Utils.recycle(bw, failure);
                     }
                 }
             } else {
                 appendable.append(SK._BRACKET_L);
 
-                int i = 0;
+                boolean hasPrevious = false;
                 for (final E element : x) {
-                    if (i++ > 0) {
+                    if (hasPrevious) {
                         appendable.append(ELEMENT_SEPARATOR);
                     }
+                    hasPrevious = true;
 
                     if (element == null) {
                         appendable.append(NULL_STRING);
@@ -486,46 +447,36 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
 
                 appendable.append(SK._BRACKET_R);
             }
+        } finally {
+            AbstractTupleType.exitAppendContainer(x);
         }
     }
 
     /**
-     * Writes the JSON array representation of a collection to a {@link CharacterWriter}.
-     * Each element &mdash; including a {@code null} element &mdash; is written using the declared element type's
-     * {@code serializeTo} method, so element-level quotation and escaping are applied correctly.
-     * If {@code x} itself is {@code null}, the literal {@code null} is written.
-     * <p>
-     * When the declared element type is not serializable ({@code Object}, a bean, a nested container...) and
-     * {@code config} is not {@code null}, the collection is rendered the way {@link #stringOf(Collection)} renders it,
-     * so each element is emitted in its structural JSON form ({@code [1, "a", null, 2.5, {"name": "x"}]}) rather than
-     * as a quoted {@code stringOf} string per element ({@code ["1", "a", ...]}). Under a {@link JsonSerConfig} the JSON
-     * parser writes that form, handed the {@code writer} directly only when it is a JSON writer; on any other writer
-     * (XML, CSV) the JSON text is written as escaped character content instead of raw JSON. Under any other
-     * configuration &mdash; an XML configuration in practice &mdash; the JSON text of the whole collection
-     * is written as escaped character content, retaining XML's rejection of present-null {@code Nullable} values at
-     * any nested depth. This is the form {@link #valueOf(String)} can read back.
-     * That embedded JSON is always written compactly: {@code prettyFormat} is
-     * not propagated to it, because this handler is not told the caller's current indentation and a pretty embedded
-     * collection would restart at the left margin. With no config at all the elements are written element by element
-     * without quotation, as before.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the elements in iteration order inside brackets, or the literal {@code null} for a null collection.
+     *
+     * <p>For {@linkplain #isSerializable() direct serialization}, the handler writes each element,
+     * including nulls, using the supplied configuration. For example, enabling
+     * {@link JsonXmlSerConfig#setWriteNullNumberAsZero(boolean)} changes a
+     * {@code List<Integer>} containing {@code 1} and null to {@code [1, 0]}.</p>
+     *
+     * <p>For structured or mixed elements, such as {@code List<Object>}, a JSON configuration
+     * produces compact embedded JSON. The result keeps its brackets even when the parser
+     * would omit them at the root. A non-JSON writer escapes this text as character data.
+     * An XML configuration uses the XML embedding defaults and rejects present-null
+     * {@code Nullable} values even inside nested structures. See the
+     * {@link Type#serializeTo(CharacterWriter, Object, JsonXmlSerConfig) embedded JSON rules}.</p>
+     *
+     * <p>With a null configuration this method writes each element using its declared
+     * handler, which can omit surrounding string quotation marks.</p>
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x      the collection to write; may be {@code null}
      * @param config serialization configuration forwarded to each element's writer; may be {@code null}
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws ClassCastException if an element is not compatible with the declared element type (each element is written by the
-     *         declared element type's writer)
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
+     * @throws ClassCastException if an element is incompatible with its declared type
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config)
@@ -534,55 +485,117 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
 
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (!x.isEmpty() && !isSerializable() && config != null) {
-            // A non-serializable element type (Object, beans, ...) has no typed writer: elementType.serializeTo would
-            // quote stringOf(element) and emit ["1", "a", ...] (read back as Strings), and under an XmlSerConfig it
-            // would drop the quoting altogether. Write the whole structure the way stringOf() does instead, as
-            // ObjectArrayType does for the same shape.
-            if (config instanceof JsonSerConfig jsc) {
-                // Pretty format is deliberately not propagated to the embedded write: this handler is not told the
-                // caller's current indentation, so a pretty embedded collection would restart at the left margin and
-                // mis-align every one of its lines. Same rule as AbstractTupleType.serializeSlot.
-                final JsonSerConfig embeddedConfig = jsc.isPrettyFormat() ? jsc.copy().setPrettyFormat(false) : jsc;
-
-                if (writer instanceof BufferedJsonWriter) {
-                    Utils.jsonParser.serialize(x, embeddedConfig, writer);
-                } else {
-                    // A JSON config can still arrive on an XML or CSV writer (Type.serializeTo is public API): the
-                    // parser would write raw JSON - unescaped ", < and & - into that format. Emit the text through
-                    // writeCharacter so it is escaped for the target format, as ObjectArrayType does.
-                    writer.writeCharacter(Utils.jsonParser.serialize(x, embeddedConfig));
-                }
-            } else {
-                // stringOf uses ordinary JSON settings and would lose XML's present-null guard inside nested values.
-                writer.writeCharacter(config instanceof XmlSerConfig ? Utils.jsonParser.serialize(x, XML_JSON_CONFIG) : stringOf(x));
-            }
+        } else if (!x.isEmpty() && config != null && (!isSerializable() || (getClass() == CollectionType.class && mayHoldNestedReference))) {
+            // A structured element's own writer could quote its JSON as a string, and a serializable
+            // wrapper/tuple element can hold a back-reference to this collection. Route both through
+            // the container path for compact JSON, active cycle tracking, XML presence checks and escaping.
+            AbstractTupleType.serializeContainer(writer, this, x, config);
         } else {
-            writer.write(SK._BRACKET_L);
-
-            int i = 0;
-            for (final E element : x) {
-                if (i++ > 0) {
-                    writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                }
-
-                elementType.serializeTo(writer, element, config);
-            }
-
-            writer.write(SK._BRACKET_R);
+            writeElements(writer, x, config, false);
         }
     }
 
-    private static String getTypeName(final Class<?> typeClass, final Type<?> elementType, final boolean isDeclaringName) throws IllegalArgumentException {
+    @Override
+    void writeRawJson(final BufferedJsonWriter writer, final T x, final JsonSerConfig config) throws IOException {
+        if (isSerializable()) {
+            writeStringForm(writer, x, config);
+        } else if (x.isEmpty()) {
+            writer.write(STR_FOR_EMPTY_ARRAY);
+        } else {
+            AbstractTupleType.serializeContainer(writer, this, x, config);
+        }
+    }
+
+    private void writeStringForm(final BufferedJsonWriter writer, final T x, final JsonSerConfig config) throws IOException {
+        if (getClass() == CollectionType.class && mayHoldNestedReference) {
+            ParserUtil.serializeRawContainer(Utils.Json.PARSER, x, this, config, writer);
+        } else {
+            writeElements(writer, x, config, true);
+        }
+    }
+
+    static boolean mayHoldNestedReference(final Type<?> type) {
+        return mayHoldNestedReference(type, null);
+    }
+
+    private static boolean mayHoldNestedReference(final Type<?> type, IdentityHashMap<Type<?>, Boolean> seen) {
+        final Type<?> handler = TypeFactory.effectiveHandler(type);
+        if (handler == null) {
+            return false;
+        }
+        if (!handler.isSerializable() || !TypeFactory.isBuiltInHandler(handler)) {
+            return true;
+        }
+        if (handler instanceof SingleValueType<?> single) {
+            return single.trackReferences;
+        }
+        if (handler instanceof CollectionType<?, ?> collection) {
+            return collection.mayHoldNestedReference;
+        }
+        if (handler instanceof ObjectArrayType<?> array) {
+            return array.mayHoldNestedReference;
+        }
+        if (handler.isPrimitive() || handler.isPrimitiveWrapper() || handler.isPrimitiveArray() || handler.isPrimitiveList()
+                || String.class.equals(handler.javaType()) || handler instanceof ClazzType || handler instanceof TypeType) {
+            return false;
+        }
+        final List<Type<?>> params = handler.parameterTypes();
+        if (!params.isEmpty()) {
+            final int len = params.size();
+            for (int i = 0; i < len; i++) {
+                final Type<?> param = params.get(i);
+                if (seen == null) {
+                    if (len == 1) {
+                        return mayHoldNestedReference(param, null);
+                    }
+                    seen = new IdentityHashMap<>(4);
+                    seen.put(handler, Boolean.TRUE);
+                }
+                if (seen.put(param, Boolean.TRUE) == null && mayHoldNestedReference(param, seen)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // stringOf (including raw properties) writes null directly. serializeTo delegates
+    // even null slots to the element handler, which may have a configured replacement.
+    private void writeElements(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config, final boolean stringForm) throws IOException {
+        writer.write(SK._BRACKET_L);
+
+        boolean hasPrevious = false;
+        for (final E element : x) {
+            if (hasPrevious) {
+                writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+            }
+            hasPrevious = true;
+
+            if (stringForm && element == null) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else {
+                elementType.serializeTo(writer, element, config);
+            }
+        }
+
+        writer.write(SK._BRACKET_R);
+    }
+
+    // String declarations can name a registered collection handler. A captured
+    // element from a separate loader must instead stay attached to its handler.
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    static Type<?> readType(final Class<?> raw, final Type<?> element, final String requestedName) {
+        return requestedName == null ? new CollectionType(raw, element) : TypeFactory.getType(raw.getSimpleName() + "<" + requestedName + ">");
+    }
+
+    static String resolvedName(final Class<?> typeClass, final Type<?> elementType, final boolean declaring) {
         N.checkArgNotNull(typeClass, cs.typeClass);
         N.checkArgNotNull(elementType, cs.elementType);
+        return resolvedName(declaring ? ClassUtil.getSimpleClassName(typeClass) : ClassUtil.getCanonicalClassName(typeClass), elementType, declaring);
+    }
 
-        // Format directly from elementType so unpooled or colliding custom handlers are not re-resolved via TypeFactory.
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN;
-        }
+    static String resolvedName(final String prefix, final Type<?> element, final boolean declaring) {
+        return prefix + SK.LESS_THAN + (declaring ? element.declaringName() : element.name()) + SK.GREATER_THAN;
     }
 
     /**
@@ -600,6 +613,6 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
     protected static String getTypeName(final Class<?> typeClass, final String parameterTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
         N.checkArgNotNull(typeClass, cs.typeClass);
-        return getTypeName(typeClass, TypeFactory.getType(parameterTypeName), isDeclaringName);
+        return resolvedName(typeClass, TypeFactory.getType(parameterTypeName), isDeclaringName);
     }
 }

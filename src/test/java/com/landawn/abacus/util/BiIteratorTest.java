@@ -36,6 +36,48 @@ import com.landawn.abacus.util.stream.EntryStream;
 
 public class BiIteratorTest extends TestBase {
 
+    @Test
+    public void overskipDoesNotProbeAgainAfterExhaustion() {
+        final Iterator<Map.Entry<Integer, Integer>> entries = new Iterator<>() {
+            private boolean checked;
+
+            @Override
+            public boolean hasNext() {
+                assertFalse(checked);
+                checked = true;
+                return false;
+            }
+
+            @Override
+            public Map.Entry<Integer, Integer> next() {
+                throw new NoSuchElementException();
+            }
+        };
+        assertTrue(BiIterator.of(entries).skip(2).toList().isEmpty());
+
+        final TriIterator<Integer, Integer, Integer> triples = new TriIterator<>() {
+            private boolean checked;
+
+            @Override
+            public boolean hasNext() {
+                assertFalse(checked);
+                checked = true;
+                return false;
+            }
+
+            @Override
+            public Triple<Integer, Integer, Integer> next() {
+                throw new NoSuchElementException();
+            }
+
+            @Override
+            protected <E extends Exception> void next(final Throwables.TriConsumer<? super Integer, ? super Integer, ? super Integer, E> action) {
+                throw new NoSuchElementException();
+            }
+        };
+        assertEquals(0L, triples.skip(2).count());
+    }
+
     private static Map<String, Integer> abc() {
         Map<String, Integer> map = new LinkedHashMap<>();
         map.put("a", 1);

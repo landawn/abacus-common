@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 
-/** Numeric and resource-retention contracts for the October 2026 performance changes. */
+/** Numeric and resource-retention contracts for arithmetic and conversion optimizations. */
 public class NumbersOptimizationRegressionTest extends TestBase {
 
     @Test
@@ -47,6 +47,60 @@ public class NumbersOptimizationRegressionTest extends TestBase {
     }
 
     @Test
+    public void promotedIntegersExcludeOnlyTheAllowedLongSuffix() {
+        final String octal = "000" + "7".repeat(65_536);
+        final BigInteger magnitude = BigInteger.ONE.shiftLeft(3 * 65_536).subtract(BigInteger.ONE);
+        final String token = "-" + octal + "L";
+
+        assertEquals(magnitude.negate(), Numbers.createNumber(token));
+        assertEquals(magnitude, Numbers.tryCreateNumber("+" + octal + "l").get());
+        assertThrows(NumberFormatException.class, () -> Numbers.decodeBigInteger(token));
+        assertThrows(NumberFormatException.class, () -> Numbers.createNumber(octal + "8L"));
+        assertFalse(Numbers.tryCreateNumber("0x" + octal + "L").isPresent());
+
+        // A large power-of-two magnitude needs only the packed bytes and the BigInteger's own words.
+        final var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean sun && sun.isThreadAllocatedMemorySupported() && sun.isThreadAllocatedMemoryEnabled()) {
+            final long before = sun.getCurrentThreadAllocatedBytes();
+            final Number result = Numbers.createNumber(token);
+            final long allocated = sun.getCurrentThreadAllocatedBytes() - before;
+            assertEquals(magnitude.negate(), result);
+            assertTrue(allocated < token.length(), "Unexpected input-sized copy: " + allocated);
+        }
+
+        final BigInteger aboveLong = BigInteger.ONE.shiftLeft(63);
+        assertEquals(aboveLong, Numbers.createNumber("+" + aboveLong + "l"));
+        assertEquals(Long.MIN_VALUE, Numbers.createNumber("-" + aboveLong + "L"));
+        assertEquals(aboveLong.negate().subtract(BigInteger.ONE), Numbers.createNumber("-9223372036854775809L"));
+        assertEquals(aboveLong.negate().subtract(BigInteger.ONE), Numbers.decodeBigInteger("-9223372036854775809"));
+    }
+
+    @Test
+    public void bigIntegerDivisionRoundsAcrossTheSignedLongBoundary() {
+        final BigInteger limit = BigInteger.ONE.shiftLeft(63);
+        final BigInteger half = limit.shiftRight(1);
+        final BigInteger[] values = { limit.negate().subtract(BigInteger.ONE), limit.negate(), half.negate(), BigInteger.ONE.negate(), BigInteger.ZERO,
+                BigInteger.ONE, BigInteger.TWO, half.subtract(BigInteger.ONE), half, half.add(BigInteger.ONE), limit.subtract(BigInteger.ONE), limit };
+
+        for (final BigInteger p : values) {
+            for (final BigInteger q : values) {
+                if (q.signum() == 0) {
+                    continue;
+                }
+
+                for (final RoundingMode mode : RoundingMode.values()) {
+                    if (mode == RoundingMode.UNNECESSARY && p.remainder(q).signum() != 0) {
+                        final ArithmeticException error = assertThrows(ArithmeticException.class, () -> Numbers.divide(p, q, mode));
+                        assertTrue(error.getCause() instanceof ArithmeticException);
+                    } else {
+                        assertEquals(new BigDecimal(p).divide(new BigDecimal(q), 0, mode).toBigIntegerExact(), Numbers.divide(p, q, mode));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void roundedLog2KeepsTheExactFallbackAtTheSquareRootBoundary() {
         for (final int floor : new int[] { 255, 256, 257, 511, 1024, 4096 }) {
             final BigInteger thresholdSquared = BigInteger.ONE.shiftLeft(2 * floor + 1);
@@ -59,6 +113,52 @@ public class NumbersOptimizationRegressionTest extends TestBase {
                 for (final RoundingMode mode : new RoundingMode[] { RoundingMode.HALF_DOWN, RoundingMode.HALF_UP, RoundingMode.HALF_EVEN }) {
                     assertEquals(expected, Numbers.log2(value, mode), floor + "/" + offset + "/" + mode);
                 }
+            }
+        }
+    }
+
+    @Test
+    public void largeRoundedLogsRefineOnlyAmbiguousLeadingBits() {
+        final int floor = 65_536;
+        final BigInteger prefix = BigInteger.ONE.shiftLeft(513).sqrt();
+        final BigInteger below = prefix.shiftLeft(floor - 256).add(BigInteger.ONE);
+        // Both numbers share the first 257 bits with the midpoint. Lower bits decide which side they lie on.
+        final BigInteger above = prefix.add(BigInteger.ONE).shiftLeft(floor - 256).subtract(BigInteger.ONE);
+        final BigInteger decimalMidpointFloor = BigInteger.TEN.pow(2049).sqrt();
+
+        for (final RoundingMode mode : new RoundingMode[] { RoundingMode.HALF_DOWN, RoundingMode.HALF_UP, RoundingMode.HALF_EVEN }) {
+            assertEquals(floor, Numbers.log2(below, mode));
+            assertEquals(floor + 1, Numbers.log2(above, mode));
+            assertEquals(1024, Numbers.log10(decimalMidpointFloor, mode));
+            assertEquals(1025, Numbers.log10(decimalMidpointFloor.add(BigInteger.ONE), mode));
+        }
+
+        final var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean sun && sun.isThreadAllocatedMemorySupported() && sun.isThreadAllocatedMemoryEnabled()) {
+            final long before = sun.getCurrentThreadAllocatedBytes();
+            final int result = Numbers.log2(below, RoundingMode.HALF_EVEN);
+            final long allocated = sun.getCurrentThreadAllocatedBytes() - before;
+            assertEquals(floor, result);
+            // A full square used to allocate hundreds of KiB here and failed entirely beyond 2^30 input bits.
+            assertTrue(allocated < 32_768);
+        }
+    }
+
+    @Test
+    public void logarithmFallbackMatchesExactSquaresAtConvergentsOfBothRoots() {
+        for (final int n : new int[] { 1, 3 }) {
+            final BigInteger base = BigInteger.valueOf(n * n + 1);
+            BigInteger previous = BigInteger.ZERO;
+            BigInteger denominator = BigInteger.ONE;
+
+            // Consecutive convergents force long common quotient sequences and alternate the comparison direction.
+            for (int i = 0; i < 128; i++) {
+                final BigInteger below = denominator.pow(2).multiply(base).sqrt();
+                assertFalse(Numbers.ratioAboveRoot(below, denominator, n));
+                assertTrue(Numbers.ratioAboveRoot(below.add(BigInteger.ONE), denominator, n));
+                final BigInteger next = denominator.multiply(BigInteger.valueOf(2L * n)).add(previous);
+                previous = denominator;
+                denominator = next;
             }
         }
     }
@@ -223,6 +323,42 @@ public class NumbersOptimizationRegressionTest extends TestBase {
     }
 
     @Test
+    public void truncatedScientificTextUsesTheSignificantPrefixOnce() {
+        for (final String text : new String[] { "-.987e3", "+001.234e-1", "00987.600e+3", "1.200E-00000000000001", "1234567890123456789.987E-1",
+                "12345678901234567890.987E-1", "-123456789012345678901.23E-1", "1.2345678901234567890123456e20", "0.1e+23", "999e25", "1.0e+" }) {
+            final TextNumber source = new TextNumber(text);
+            final boolean malformed = text.endsWith("+");
+            final BigInteger expected = malformed ? BigInteger.valueOf(37) : new BigDecimal(text).toBigInteger();
+            assertEquals(expected, Numbers.convert(source, BigInteger.class), text);
+            assertEquals(1, source.textCalls, text);
+            assertEquals(malformed ? 1 : 0, source.doubleCalls, text);
+        }
+
+        // All three produce a small integer. The latter two take more than 19 digits from the text,
+        // one crossing the original point and the other starting after it.
+        final String tail = "9".repeat(50_000);
+        checkTruncatedPrefix("-1." + tail + "e+1", BigInteger.valueOf(-19));
+        checkTruncatedPrefix("-1.2345678901234567890" + tail + "e+19", new BigInteger("-12345678901234567890"));
+        checkTruncatedPrefix("+.0012345678901234567890" + tail + "e+22", new BigInteger("12345678901234567890"));
+    }
+
+    private static void checkTruncatedPrefix(final String text, final BigInteger expected) {
+        final TextNumber source = new TextNumber(text);
+        final var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        final long before = bean instanceof com.sun.management.ThreadMXBean sun && sun.isThreadAllocatedMemorySupported()
+                && sun.isThreadAllocatedMemoryEnabled() ? sun.getCurrentThreadAllocatedBytes() : -1;
+        final BigInteger actual = Numbers.convert(source, BigInteger.class);
+
+        if (before >= 0 && bean instanceof com.sun.management.ThreadMXBean sun) {
+            // A BigDecimal parse alone used to copy the entire fractional suffix into a char array.
+            assertTrue(sun.getCurrentThreadAllocatedBytes() - before < 32_768);
+        }
+        assertEquals(expected, actual);
+        assertEquals(1, source.textCalls);
+        assertEquals(0, source.doubleCalls);
+    }
+
+    @Test
     public void binaryFractionBoundPreservesValuesAroundOneAndScaleCutoffs() {
         for (final int scale : new int[] { 18, 19, 20, 64, 1024, 9999, 10000, 10001 }) {
             final BigInteger power = BigInteger.TEN.pow(scale);
@@ -255,6 +391,9 @@ public class NumbersOptimizationRegressionTest extends TestBase {
         final BigInteger ceiling = Numbers.ceilingPowerOfTwo(subclass);
         assertEquals(subclass, ceiling);
         assertSame(BigInteger.class, ceiling.getClass());
+        final BigInteger floor = Numbers.floorPowerOfTwo(subclass);
+        assertEquals(subclass, floor);
+        assertSame(BigInteger.class, floor.getClass());
     }
 
     @Test
@@ -287,6 +426,18 @@ public class NumbersOptimizationRegressionTest extends TestBase {
             assertEquals(power.shiftLeft(1), Numbers.ceilingPowerOfTwo(power.add(BigInteger.ONE)));
             if (exponent > 1) {
                 assertEquals(power, Numbers.ceilingPowerOfTwo(power.subtract(BigInteger.ONE)));
+            }
+        }
+    }
+
+    @Test
+    public void floorPowerReusesExactInputsAndPreservesAdjacentResults() {
+        for (final int exponent : new int[] { 0, 1, 63, 64, 255, 4096, 65536 }) {
+            final BigInteger power = BigInteger.ONE.shiftLeft(exponent);
+            assertSame(power, Numbers.floorPowerOfTwo(power));
+            if (exponent > 0) {
+                assertEquals(power, Numbers.floorPowerOfTwo(power.add(BigInteger.ONE)));
+                assertEquals(power.shiftRight(1), Numbers.floorPowerOfTwo(power.subtract(BigInteger.ONE)));
             }
         }
     }

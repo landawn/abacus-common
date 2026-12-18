@@ -20,6 +20,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodHandles.Lookup;
 import java.lang.invoke.VarHandle;
 import java.lang.invoke.VarHandle.AccessMode;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.GenericArrayType;
@@ -42,6 +43,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.AbstractCollection;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
@@ -56,6 +58,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.SequencedSet;
 import java.util.Set;
 import java.util.SortedSet;
@@ -63,9 +66,12 @@ import java.util.Spliterator;
 import java.util.TimeZone;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.DelayQueue;
+import java.util.concurrent.PriorityBlockingQueue;
 import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -90,7 +96,9 @@ import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.type.BeanType;
+import com.landawn.abacus.type.MultimapType;
 import com.landawn.abacus.type.ObjectType;
+import com.landawn.abacus.type.ReflectiveTypes;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.Beans;
@@ -103,6 +111,7 @@ import com.landawn.abacus.util.Dates;
 import com.landawn.abacus.util.EnumType;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.ExceptionUtil;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.InternalUtil;
@@ -112,7 +121,7 @@ import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
-import com.landawn.abacus.util.Splitter;
+import com.landawn.abacus.util.Sheet;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.TypeAttrParser;
 import com.landawn.abacus.util.cs;
@@ -147,22 +156,6 @@ public final class ParserUtil {
 
     static final char[] NULL_CHAR_ARRAY = "null".toCharArray();
 
-    // private static final PropInfo PROP_INFO_MASK = new PropInfo("PROP_INFO_MASK");
-
-    private static final char PROP_NAME_SEPARATOR = '.';
-
-    // Shared, stateless splitter for nested property paths (e.g. "address.city"); reused to avoid per-call allocation.
-    private static final Splitter PROP_NAME_SPLITTER = Splitter.with(PROP_NAME_SEPARATOR);
-
-    // Conventional JavaBean accessor prefixes.
-    private static final String GET = "get";
-
-    private static final String SET = "set";
-
-    private static final String IS = "is";
-
-    private static final String HAS = "has";
-
     private static final Set<Class<?>> idTypeSet = N.asSet(int.class, Integer.class, long.class, Long.class, String.class, Timestamp.class, UUID.class);
 
     @SuppressWarnings("deprecation")
@@ -178,6 +171,18 @@ public final class ParserUtil {
     // Bean metadata cache, keyed by the complete reflective type.
     private static final Map<java.lang.reflect.Type, BeanInfo> beanInfoPool = new ConcurrentCacheMap<>(POOL_SIZE);
 
+    // A BeanInfo strongly references its class. Weak keys alone cannot release
+    // that cycle. Keep each isolated pool on the class and retain only weak
+    // references here for refreshes (both ends are guarded by beanInfoPool).
+    private static final ClassValue<Map<java.lang.reflect.Type, BeanInfo>> ISOLATED_POOLS = new ClassValue<>() {
+        @Override
+        protected Map<java.lang.reflect.Type, BeanInfo> computeValue(final Class<?> type) {
+            return new ConcurrentHashMap<>(4);
+        }
+    };
+
+    private static final Map<Class<?>, WeakReference<Map<java.lang.reflect.Type, BeanInfo>>> isolatedPools = new WeakHashMap<>();
+
     // Monotonic epoch incremented on refreshBeanPropInfo (guarded by beanInfoPool) so an unlocked build
     // that started before a refresh never republishes stale metadata into beanInfoPool.
     private static long beanInfoPoolEpoch = 0;
@@ -191,7 +196,7 @@ public final class ParserUtil {
      *
      * <p>Those caches are keyed by caller-supplied strings (JSON keys, XML element names, map keys), so without
      * a cap a stream of documents with distinct unknown names grows them for the lifetime of the JVM (the
-     * {@code BeanInfo} itself is pooled forever). Skipping an insert only costs a recomputation on the next
+     * {@code BeanInfo} itself can stay pooled indefinitely). Skipping an insert only costs a recomputation on the next
      * lookup and changes no result. Same precedent as {@code Beans.MAX_CACHED_NAMES}.</p>
      */
     private static final int MAX_CACHED_PROP_NAMES = POOL_SIZE * 2;
@@ -209,6 +214,248 @@ public final class ParserUtil {
 
     private ParserUtil() {
         // Singleton.
+    }
+
+    /**
+     * Writes a structured type handler's JSON text without erasing nested map, array and collection
+     * declarations. Ordinary parser calls without a declaration still use runtime types.
+     *
+     * @param parser the JSON parser supplied by the type system
+     * @param value the structured value
+     * @param type its declared type
+     * @param config the serialization settings
+     * @return the JSON text
+     */
+    @Internal
+    public static String serializeContainer(final JsonParser parser, final Object value, final Type<?> type, final JsonSerConfig config) {
+        return parser instanceof JsonParserImpl impl ? impl.serializeContainer(value, type, config) : parser.serialize(value, config);
+    }
+
+    /**
+     * Produces the JSON string of an embedded map view or wrapper key while tracking ancestors in the enclosing document.
+     *
+     * @param parser the JSON parser supplied by the type system
+     * @param value the structured value
+     * @param type its declared type, or {@code null} to use runtime handlers
+     * @param config the serialization settings for the embedded text
+     * @param enclosingWriter the writer that will quote the returned text
+     * @return the JSON text before quoting
+     */
+    @Internal
+    public static String serializeEmbeddedContainer(final JsonParser parser, final Object value, final Type<?> type, final JsonSerConfig config,
+            final CharacterWriter enclosingWriter) {
+        return parser instanceof JsonParserImpl impl ? impl.serializeContainer(value, type, config, enclosingWriter) : parser.serialize(value, config);
+    }
+
+    /**
+     * Writes a map, collection or object array with named element formats as compact content
+     * inside its XML container element.
+     *
+     * @param parser the XML parser supplied by the type system
+     * @param value the non-null container
+     * @param type its declared type
+     * @return the XML document
+     */
+    @Internal
+    public static String serializeContainer(final XmlParser parser, final Object value, final Type<?> type) {
+        return parser instanceof AbstractNativeXmlParser impl ? impl.serializeNamedContainer(value, type) : parser.serialize(value);
+    }
+
+    /**
+     * Writes a structured type handler's JSON into the active writer, retaining the current
+     * circular-reference path as well as any declared map, array and collection types.
+     *
+     * @param parser the JSON parser supplied by the type system
+     * @param value the structured value
+     * @param type its declared type
+     * @param config the serialization settings
+     * @param writer the JSON destination
+     */
+    @Internal
+    public static void serializeContainer(final JsonParser parser, final Object value, final Type<?> type, final JsonSerConfig config,
+            final BufferedJsonWriter writer) {
+        if (parser instanceof JsonParserImpl impl) {
+            impl.serializeContainer(value, type, config, writer, null);
+        } else {
+            parser.serialize(value, config, writer);
+        }
+    }
+
+    /**
+     * Writes the string form of a serializable array or collection on the active JSON path.
+     * Only this container's null slots bypass the declared element handler.
+     *
+     * @param parser the type system's JSON parser
+     * @param value the non-null container
+     * @param type its declared type
+     * @param config the compact string-form settings
+     * @param writer the JSON destination
+     */
+    @Internal
+    public static void serializeRawContainer(final JsonParser parser, final Object value, final Type<?> type, final JsonSerConfig config,
+            final BufferedJsonWriter writer) {
+        if (parser instanceof JsonParserImpl impl) {
+            impl.serializeContainer(value, type, config, writer, null, JsonParserImpl.WriteMode.STRING_FORM);
+        } else {
+            parser.serialize(value, config, writer);
+        }
+    }
+
+    /**
+     * Writes one nested JSON value, such as an array element or an object member's value.
+     * The caller writes the surrounding syntax and decides when to flush.
+     *
+     * @param writer the caller's buffered JSON writer
+     * @param value the value to write, possibly {@code null}
+     * @param config the serialization settings, or {@code null} for the defaults
+     * @throws IllegalArgumentException if {@code writer} is {@code null}
+     * @throws IOException if reading a resource-backed value or writing the element fails
+     * @throws ParsingException if the value cannot be serialized with the selected settings
+     */
+    @Internal
+    public static void writeJsonValue(final BufferedJsonWriter writer, final Object value, final JsonSerConfig config)
+            throws IllegalArgumentException, IOException, ParsingException {
+        try {
+            JsonValues.PARSER.serializeContainer(value, null, config, writer, null, JsonParserImpl.WriteMode.NESTED_VALUE);
+        } catch (final UncheckedIOException e) {
+            throw e.getCause();
+        }
+    }
+
+    /**
+     * Reads one nested JSON value from a string range using its declared handler.
+     * A scalar in this position follows array-element quoting and numeric conversion rules.
+     *
+     * @param source the JSON source
+     * @param fromIndex the inclusive start of the value
+     * @param toIndex the exclusive end of the value
+     * @param type the declared element type
+     * @return the decoded value, possibly {@code null}
+     * @throws NullPointerException if {@code source} or {@code type} is {@code null}
+     * @throws IndexOutOfBoundsException if the range is outside {@code source} or reversed
+     * @throws ParsingException if the range does not contain exactly one JSON value
+     * @throws RuntimeException if the selected handler rejects the value
+     */
+    @Internal
+    public static Object readJsonValue(final String source, final int fromIndex, final int toIndex, final Type<?> type) {
+        Objects.checkFromToIndex(fromIndex, toIndex, source.length());
+        return JsonValues.PARSER.readJsonValue(source, fromIndex, toIndex, Objects.requireNonNull(type, "type"));
+    }
+
+    private static final class JsonValues {
+        static final JsonParserImpl PARSER = new JsonParserImpl();
+    }
+
+    /**
+     * Selects the writer for a map key, value, array or collection element. A named
+     * handler such as {@code Base64Encoded} can share its Java class with other handlers.
+     * Preserve it on a match, using the runtime handler for an open or incompatible raw slot
+     * and for more specific bean subclasses.
+     *
+     * @param declared the slot declaration, if available
+     * @param value the value, or null to keep the declared handler
+     * @return the handler to use for this value
+     */
+    @Internal
+    @SuppressWarnings("unchecked")
+    public static Type<Object> containerElementType(final Type<?> declared, final Object value) {
+        // Unwrap UpperBoundedWildcardType to its bound handler so wildcard slots keep declared
+        // named/container handlers and downstream handler-class checks see the concrete Type.
+        final Type<?> effective = TypeFactory.effectiveHandler(declared);
+        if (value == null) {
+            return effective == null ? Type.of(Object.class) : (Type<Object>) effective;
+        }
+
+        final Class<?> actual = value.getClass();
+        if (effective == null) {
+            return Type.of(actual);
+        }
+
+        final Class<?> target = effective.javaType();
+        if (target == actual || (target.isPrimitive() && ClassUtil.wrap(target) == actual)) {
+            return (Type<Object>) effective;
+        }
+
+        if (effective.isObject() || !target.isInstance(value)) {
+            return Type.of(actual);
+        }
+        if (TypeFactory.isNamedValueHandler(effective)) {
+            // An application handler may be the only way to write this implementation.
+            return (Type<Object>) effective;
+        }
+
+        final Type<Object> runtime = Type.of(actual);
+        // A SimpleImmutableEntry has a distinct runtime handler, but the same JSON shape as Map.Entry.
+        // ListMultimap/SetMultimap resolve to MultimapType subclasses; keep a declared MultimapType's handlers.
+        if ((effective.isMap() && runtime.isMap()) || (effective.isCollection() && runtime.isCollection())
+                || (effective.isObjectArray() && TypeFactory.containsNamedValueHandler(effective))
+                || (target == Map.Entry.class && value instanceof AbstractMap.SimpleImmutableEntry<?, ?>)
+                || (effective instanceof MultimapType<?, ?, ?, ?> && runtime instanceof MultimapType<?, ?, ?, ?>)
+                || (effective.isParameterizedType() && !effective.isBean() && effective.getClass() == runtime.getClass())) {
+            return (Type<Object>) effective;
+        }
+
+        return runtime;
+    }
+
+    /**
+     * Checks an entire unquoted token against the JSON number grammar. This only checks syntax,
+     * so a valid token can still exceed the range of a particular numeric type.
+     *
+     * @param s the token, without surrounding whitespace
+     * @return {@code false} for null, empty or malformed input
+     */
+    @Internal
+    public static boolean isJsonNumber(final String s) {
+        if (Strings.isEmpty(s)) {
+            return false;
+        }
+
+        int i = 0;
+        final int len = s.length();
+        if (s.charAt(0) == '-') {
+            if (len == 1) {
+                return false;
+            }
+            i = 1;
+        }
+        if (s.charAt(i) == '0') {
+            i++;
+            if (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                return false;
+            }
+        } else if (s.charAt(i) >= '1' && s.charAt(i) <= '9') {
+            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+        } else {
+            return false;
+        }
+
+        if (i < len && s.charAt(i) == '.') {
+            i++;
+            if (i == len || s.charAt(i) < '0' || s.charAt(i) > '9') {
+                return false;
+            }
+            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+        }
+
+        if (i < len && (s.charAt(i) == 'e' || s.charAt(i) == 'E')) {
+            i++;
+            if (i < len && (s.charAt(i) == '+' || s.charAt(i) == '-')) {
+                i++;
+            }
+            if (i == len || s.charAt(i) < '0' || s.charAt(i) > '9') {
+                return false;
+            }
+            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+        }
+
+        return i == len;
     }
 
     /**
@@ -261,20 +508,24 @@ public final class ParserUtil {
      *         name is not a valid regular expression
      */
     static boolean isJsonXmlSerializable(final String propName, final Field field, final JsonXmlConfig jsonXmlConfig) throws PatternSyntaxException {
-        return isJsonXmlSerializable(propName, field, jsonXmlConfig, null);
+        return isJsonXmlSerializable(propName, field, jsonXmlConfig == null ? null : jsonXmlConfig.ignoredFields(), null);
     }
 
-    private static boolean isJsonXmlSerializable(final String propName, final Field field, final JsonXmlConfig jsonXmlConfig,
+    private static boolean isJsonXmlSerializable(final String propName, final Field field, final String[] ignoredFields,
             final Map<String, Pattern> ignoredFieldPatterns) throws PatternSyntaxException {
         if (field != null) {
-            if (Modifier.isStatic(field.getModifiers())
-                    || (field.isAnnotationPresent(JsonXmlField.class) && field.getAnnotation(JsonXmlField.class).ignore())) {
+            if (Modifier.isStatic(field.getModifiers())) {
+                return false;
+            }
+
+            final JsonXmlField annotation = field.getAnnotation(JsonXmlField.class);
+            if (annotation != null && annotation.ignore()) {
                 return false;
             }
 
             try {
-                if (field.isAnnotationPresent(com.alibaba.fastjson2.annotation.JSONField.class)
-                        && !field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).serialize()) {
+                final var fastJson = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class);
+                if (fastJson != null && !fastJson.serialize()) {
                     return false;
                 }
             } catch (final Throwable e) { // NOSONAR
@@ -282,8 +533,8 @@ public final class ParserUtil {
             }
 
             try {
-                if (field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonIgnore.class)
-                        && field.getAnnotation(com.fasterxml.jackson.annotation.JsonIgnore.class).value()) {
+                final var jackson = field.getAnnotation(com.fasterxml.jackson.annotation.JsonIgnore.class);
+                if (jackson != null && jackson.value()) {
                     return false;
                 }
             } catch (final Throwable e) { // NOSONAR
@@ -291,12 +542,12 @@ public final class ParserUtil {
             }
         }
 
-        if (jsonXmlConfig != null && N.notEmpty(jsonXmlConfig.ignoredFields())) {
+        if (N.notEmpty(ignoredFields)) {
             // Match the PROPERTY name so a getter-only property can be ignored; keep matching the field name
             // too so an existing config that lists a differently-named backing field keeps working.
             final String fieldName = field == null || field.getName().equals(propName) ? null : field.getName();
 
-            for (final String ignoreFieldName : jsonXmlConfig.ignoredFields()) {
+            for (final String ignoreFieldName : ignoredFields) {
                 if (isIgnoredName(propName, ignoreFieldName, ignoredFieldPatterns) || isIgnoredName(fieldName, ignoreFieldName, ignoredFieldPatterns)) {
                     return false;
                 }
@@ -337,23 +588,24 @@ public final class ParserUtil {
      */
     static String getDateFormat(final Field field, final JsonXmlConfig jsonXmlConfig) {
         if (field != null) {
-            if (field.isAnnotationPresent(JsonXmlField.class) && Strings.isNotEmpty(field.getAnnotation(JsonXmlField.class).dateFormat())) {
-                return field.getAnnotation(JsonXmlField.class).dateFormat();
+            final JsonXmlField annotation = field.getAnnotation(JsonXmlField.class);
+            if (annotation != null && Strings.isNotEmpty(annotation.dateFormat())) {
+                return annotation.dateFormat();
             }
 
             try {
-                if (field.isAnnotationPresent(com.alibaba.fastjson2.annotation.JSONField.class)
-                        && Strings.isNotEmpty(field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).format())) {
-                    return field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).format();
+                final var fastJson = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class);
+                if (fastJson != null && Strings.isNotEmpty(fastJson.format())) {
+                    return fastJson.format();
                 }
             } catch (final Throwable e) { // NOSONAR
                 // ignore
             }
 
             try {
-                if (field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonFormat.class)
-                        && Strings.isNotEmpty(field.getAnnotation(com.fasterxml.jackson.annotation.JsonFormat.class).pattern())) {
-                    return field.getAnnotation(com.fasterxml.jackson.annotation.JsonFormat.class).pattern();
+                final var jackson = field.getAnnotation(com.fasterxml.jackson.annotation.JsonFormat.class);
+                if (jackson != null && Strings.isNotEmpty(jackson.pattern())) {
+                    return jackson.pattern();
                 }
             } catch (final Throwable e) { // NOSONAR
                 // ignore
@@ -391,13 +643,15 @@ public final class ParserUtil {
      */
     static String getTimeZone(final Field field, final JsonXmlConfig jsonXmlConfig) {
         if (field != null) {
-            if (field.isAnnotationPresent(JsonXmlField.class) && Strings.isNotEmpty(field.getAnnotation(JsonXmlField.class).timeZone())) {
-                return field.getAnnotation(JsonXmlField.class).timeZone();
+            final JsonXmlField annotation = field.getAnnotation(JsonXmlField.class);
+            if (annotation != null && Strings.isNotEmpty(annotation.timeZone())) {
+                return annotation.timeZone();
             }
 
             try {
-                if (field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonFormat.class)) {
-                    final String timeZone = field.getAnnotation(com.fasterxml.jackson.annotation.JsonFormat.class).timezone();
+                final var jackson = field.getAnnotation(com.fasterxml.jackson.annotation.JsonFormat.class);
+                if (jackson != null) {
+                    final String timeZone = jackson.timezone();
 
                     // Jackson's sentinel leaves the context default unspecified; treating it as a zone ID silently selects GMT.
                     if (Strings.isNotEmpty(timeZone) && !com.fasterxml.jackson.annotation.JsonFormat.DEFAULT_TIMEZONE.equals(timeZone)) {
@@ -438,8 +692,9 @@ public final class ParserUtil {
      * @return the number format pattern, or {@code null} if none is specified
      */
     static String getNumberFormat(final Field field, final JsonXmlConfig jsonXmlConfig) {
-        if ((field != null) && (field.isAnnotationPresent(JsonXmlField.class) && Strings.isNotEmpty(field.getAnnotation(JsonXmlField.class).numberFormat()))) {
-            return field.getAnnotation(JsonXmlField.class).numberFormat();
+        final JsonXmlField annotation = field == null ? null : field.getAnnotation(JsonXmlField.class);
+        if (annotation != null && Strings.isNotEmpty(annotation.numberFormat())) {
+            return annotation.numberFormat();
         }
 
         if (jsonXmlConfig != null && Strings.isNotEmpty(jsonXmlConfig.numberFormat())) {
@@ -479,8 +734,9 @@ public final class ParserUtil {
         // Annotation methods never return null, so compare against the NAME default to detect an unset
         // field-level value; otherwise a field annotated for any other attribute (e.g. name) would always
         // report NAME and silently override the class-level @JsonXmlConfig(enumerated = ...) setting.
-        if ((field != null) && field.isAnnotationPresent(JsonXmlField.class) && field.getAnnotation(JsonXmlField.class).enumerated() != EnumType.NAME) {
-            return field.getAnnotation(JsonXmlField.class).enumerated();
+        final JsonXmlField annotation = field == null ? null : field.getAnnotation(JsonXmlField.class);
+        if (annotation != null && annotation.enumerated() != EnumType.NAME) {
+            return annotation.enumerated();
         }
 
         if (jsonXmlConfig != null && jsonXmlConfig.enumerated() != null) {
@@ -496,7 +752,7 @@ public final class ParserUtil {
      * <p>A field is considered a raw JSON value if it's annotated with:</p>
      * <ul>
      *   <li>{@code @JsonXmlField(isJsonRawValue=true)}</li>
-     *   <li>{@code @JsonRawValue}</li>
+     *   <li>{@code @JsonRawValue} with its value enabled</li>
      *   <li>{@code @JSONField(jsonDirect=true)}</li>
      * </ul>
      *
@@ -504,46 +760,38 @@ public final class ParserUtil {
      * <pre>{@code
      * Field jsonField = MyBean.class.getDeclaredField("rawJson");
      * boolean isRaw = ParserUtil.isJsonRawValue(jsonField);
-     * // Returns true if field has @JsonRawValue annotation
+     * // Returns true for @JsonRawValue and false for @JsonRawValue(false) alone
      * }</pre>
      *
      * @param field the field to check for raw JSON value annotations
      * @return {@code true} if the field should be serialized as raw JSON, {@code false} otherwise
      */
     static boolean isJsonRawValue(final Field field) {
-        boolean isJsonRawValue = false;
-
-        if (field != null && field.isAnnotationPresent(JsonXmlField.class)) {
-            isJsonRawValue = field.getAnnotation(JsonXmlField.class).isJsonRawValue();
+        if (field == null) {
+            return false;
         }
 
-        if (!isJsonRawValue) {
-            try {
-                if (field != null && field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonRawValue.class)
-                        && field.getAnnotation(com.fasterxml.jackson.annotation.JsonRawValue.class).value()) {
-                    isJsonRawValue = true;
-                }
-            } catch (final Throwable e) { // NOSONAR
-                // ignore.
+        final JsonXmlField annotation = field.getAnnotation(JsonXmlField.class);
+        if (annotation != null && annotation.isJsonRawValue()) {
+            return true;
+        }
+
+        try {
+            final var jackson = field.getAnnotation(com.fasterxml.jackson.annotation.JsonRawValue.class);
+            if (jackson != null && jackson.value()) {
+                return true;
             }
+        } catch (final Throwable e) { // NOSONAR
+            // Jackson is optional.
         }
 
-        if (!isJsonRawValue) {
-            try {
-                if (field != null && field.isAnnotationPresent(com.alibaba.fastjson2.annotation.JSONField.class)
-                        && field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).jsonDirect()) {
-                    isJsonRawValue = true;
-                }
-            } catch (final Throwable e) { // NOSONAR
-                // ignore.
-            }
+        try {
+            final var fastJson = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class);
+            return fastJson != null && fastJson.jsonDirect();
+        } catch (final Throwable e) { // NOSONAR
+            // Fastjson is optional.
+            return false;
         }
-
-        //    if (isJsonRawValue && !CharSequence.class.isAssignableFrom(field.getType())) {
-        //        throw new IllegalArgumentException("'isJsonRawValue' can only be applied to CharSequence type field");
-        //    }
-
-        return isJsonRawValue;
     }
 
     /**
@@ -564,14 +812,19 @@ public final class ParserUtil {
      * @return an array of JSON name tags, indexed by {@link NamingPolicy#ordinal()}
      */
     static JsonNameTag[] getJsonNameTags(final String name) {
-        final NamingPolicy[] namingPolicies = NAMING_POLICIES;
-        final String[] names = new String[namingPolicies.length];
+        return buildJsonNameTags(policyNames(name, null));
+    }
 
-        for (int i = 0, len = namingPolicies.length; i < len; i++) {
-            names[i] = convertName(name, namingPolicies[i]);
+    private static String[] policyNames(final String name, final String customName) {
+        final String[] names = new String[NAMING_POLICIES.length];
+        if (Strings.isNotEmpty(customName)) {
+            Arrays.fill(names, customName);
+        } else {
+            for (int i = 0; i < names.length; i++) {
+                names[i] = convertName(name, NAMING_POLICIES[i]);
+            }
         }
-
-        return buildJsonNameTags(names);
+        return names;
     }
 
     /**
@@ -593,14 +846,7 @@ public final class ParserUtil {
      * @return an array of XML name tags, indexed by {@link NamingPolicy#ordinal()}
      */
     static XmlNameTag[] getXmlNameTags(final String name, final String typeName, final boolean isBean) {
-        final NamingPolicy[] namingPolicies = NAMING_POLICIES;
-        final String[] names = new String[namingPolicies.length];
-
-        for (int i = 0, len = namingPolicies.length; i < len; i++) {
-            names[i] = convertName(name, namingPolicies[i]);
-        }
-
-        return buildXmlNameTags(names, typeName, isBean);
+        return buildXmlNameTags(policyNames(name, null), typeName, isBean);
     }
 
     /**
@@ -624,17 +870,7 @@ public final class ParserUtil {
      * @throws IllegalArgumentException if the custom name contains leading/trailing whitespace.
      */
     static JsonNameTag[] getJsonNameTags(final String propName, final Field field) throws IllegalArgumentException {
-        final String jsonXmlFieldName = getCustomFieldName(field);
-
-        final NamingPolicy[] namingPolicies = NAMING_POLICIES;
-        final String[] names = new String[namingPolicies.length];
-        final boolean hasCustomName = Strings.isNotEmpty(jsonXmlFieldName);
-
-        for (int i = 0, len = namingPolicies.length; i < len; i++) {
-            names[i] = hasCustomName ? jsonXmlFieldName : convertName(propName, namingPolicies[i]);
-        }
-
-        return buildJsonNameTags(names);
+        return buildJsonNameTags(policyNames(propName, getCustomFieldName(field)));
     }
 
     /**
@@ -648,37 +884,34 @@ public final class ParserUtil {
      * @throws IllegalArgumentException if the custom name contains leading/trailing whitespace.
      */
     private static String getCustomFieldName(final Field field) throws IllegalArgumentException {
-        String jsonXmlFieldName = null;
+        if (field == null) {
+            return null;
+        }
 
-        if (field != null) {
-            if (field.isAnnotationPresent(JsonXmlField.class) && Strings.isNotEmpty(field.getAnnotation(JsonXmlField.class).name())) {
-                jsonXmlFieldName = field.getAnnotation(JsonXmlField.class).name();
-            } else {
-                if (Strings.isEmpty(jsonXmlFieldName)) {
-                    try {
-                        if (field.isAnnotationPresent(com.alibaba.fastjson2.annotation.JSONField.class)
-                                && Strings.isNotEmpty(field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).name())) {
-                            jsonXmlFieldName = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).name();
-                        }
-                    } catch (final Throwable e) { // NOSONAR
-                        // ignore
-                    }
-                }
-
-                if (Strings.isEmpty(jsonXmlFieldName)) {
-                    try {
-                        if (field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonProperty.class)
-                                && Strings.isNotEmpty(field.getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class).value())) {
-                            jsonXmlFieldName = field.getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class).value();
-                        }
-                    } catch (final Throwable e) { // NOSONAR
-                        // ignore
-                    }
-                }
+        final JsonXmlField annotation = field.getAnnotation(JsonXmlField.class);
+        String jsonXmlFieldName = annotation == null ? null : annotation.name();
+        if (Strings.isEmpty(jsonXmlFieldName)) {
+            try {
+                final var fastJson = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class);
+                jsonXmlFieldName = fastJson == null ? null : fastJson.name();
+            } catch (final Throwable e) { // NOSONAR
+                // Fastjson is optional.
             }
         }
 
-        if (Strings.isNotEmpty(jsonXmlFieldName) && !jsonXmlFieldName.equals(Strings.strip(jsonXmlFieldName))) {
+        if (Strings.isEmpty(jsonXmlFieldName)) {
+            try {
+                final var jackson = field.getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class);
+                jsonXmlFieldName = jackson == null ? null : jackson.value();
+            } catch (final Throwable e) { // NOSONAR
+                // Jackson is optional.
+            }
+        }
+
+        if (Strings.isEmpty(jsonXmlFieldName)) {
+            return null;
+        }
+        if (!jsonXmlFieldName.equals(Strings.strip(jsonXmlFieldName))) {
             throw new IllegalArgumentException(
                     "JsonXmlFieldName name: \"" + jsonXmlFieldName + "\" must not start or end with any whitespace for field: " + field);
         }
@@ -707,17 +940,7 @@ public final class ParserUtil {
      * @throws IllegalArgumentException if the custom name contains leading/trailing whitespace.
      */
     static XmlNameTag[] getXmlNameTags(final String propName, final Field field, final String typeName, final boolean isBean) throws IllegalArgumentException {
-        final String jsonXmlFieldName = getCustomFieldName(field);
-
-        final NamingPolicy[] namingPolicies = NAMING_POLICIES;
-        final String[] names = new String[namingPolicies.length];
-        final boolean hasCustomName = Strings.isNotEmpty(jsonXmlFieldName);
-
-        for (int i = 0, len = namingPolicies.length; i < len; i++) {
-            names[i] = hasCustomName ? jsonXmlFieldName : convertName(propName, namingPolicies[i]);
-        }
-
-        return buildXmlNameTags(names, typeName, isBean);
+        return buildXmlNameTags(policyNames(propName, getCustomFieldName(field)), typeName, isBean);
     }
 
     /**
@@ -752,42 +975,31 @@ public final class ParserUtil {
      *         declared alias was the field's own name, which is always removed
      */
     static String[] getAliases(final Field field) {
-        String[] alias = null;
+        if (field == null) {
+            return null;
+        }
 
-        if (field != null) {
-            if (field.isAnnotationPresent(JsonXmlField.class) && N.notEmpty(field.getAnnotation(JsonXmlField.class).aliases())) {
-                alias = field.getAnnotation(JsonXmlField.class).aliases();
-            } else {
-                if (N.isEmpty(alias)) {
-                    try {
-                        if (field.isAnnotationPresent(com.alibaba.fastjson2.annotation.JSONField.class)
-                                && N.notEmpty(field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).alternateNames())) {
-                            alias = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).alternateNames();
-                        }
-                    } catch (final Throwable e) { // NOSONAR
-                        // ignore
-                    }
-                }
-
-                if (N.isEmpty(alias)) {
-                    try {
-                        if (field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonAlias.class)
-                                && N.notEmpty(field.getAnnotation(com.fasterxml.jackson.annotation.JsonAlias.class).value())) {
-                            alias = field.getAnnotation(com.fasterxml.jackson.annotation.JsonAlias.class).value();
-                        }
-                    } catch (final Throwable e) { // NOSONAR
-                        // ignore
-                    }
-                }
+        final JsonXmlField annotation = field.getAnnotation(JsonXmlField.class);
+        String[] aliases = annotation == null ? null : annotation.aliases();
+        if (N.isEmpty(aliases)) {
+            try {
+                final var fastJson = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class);
+                aliases = fastJson == null ? null : fastJson.alternateNames();
+            } catch (final LinkageError ignored) {
+                // Fastjson is optional.
             }
         }
 
-        //noinspection ConstantValue
-        if (N.notEmpty(alias) && field != null) {
-            alias = N.removeAllOccurrences(alias, field.getName());
+        if (N.isEmpty(aliases)) {
+            try {
+                final var jackson = field.getAnnotation(com.fasterxml.jackson.annotation.JsonAlias.class);
+                aliases = jackson == null ? null : jackson.value();
+            } catch (final LinkageError ignored) {
+                // Jackson is optional.
+            }
         }
 
-        return alias;
+        return N.isEmpty(aliases) ? null : N.removeAllOccurrences(aliases, field.getName());
     }
 
     /**
@@ -884,15 +1096,10 @@ public final class ParserUtil {
      *
      * @param a the character array
      * @return the hash code value
+     * @throws NullPointerException if {@code a} is {@code null}
      */
     static int hashCode(final char[] a) {
-        int result = 1;
-
-        for (final char e : a) {
-            result = 31 * result + e;
-        }
-
-        return result;
+        return Arrays.hashCode(Objects.requireNonNull(a));
     }
 
     /**
@@ -916,6 +1123,20 @@ public final class ParserUtil {
         return N.hashCode(a, fromIndex, toIndex);
     }
 
+    // A List<T> or Optional<T> exposes T both as a parameter and as its element. Visiting both doubles
+    // the work at every nesting level. Keep a distinct handler even when it represents an equal type.
+    static Type<?> distinctElementType(final Type<?> type, final List<Type<?>> parameters) {
+        final Type<?> element = type.elementType();
+        if (element != null) {
+            for (final Type<?> parameter : parameters) {
+                if (parameter == element) {
+                    return null;
+                }
+            }
+        }
+        return element;
+    }
+
     /**
      * Retrieves or creates a {@link BeanInfo} instance for the specified java type.
      *
@@ -926,11 +1147,13 @@ public final class ParserUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BeanInfo beanInfo = ParserUtil.getBeanInfo(MyBean.class);
-     * List<PropInfo> properties = beanInfo.propInfoList;
+     * record Message<T>(T value) {}
+     * java.lang.reflect.Type messageType = new com.landawn.abacus.util.TypeReference<Message<String>>() {}.reflectType();
+     * ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(messageType);
+     * Class<?> valueType = beanInfo.propInfoList.get(0).clazz;   // String.class
      * }</pre>
      *
-     * @param beanType the java type of the bean class to get information for: a {@link Class}, or a
+     * @param beanType the Java type of the bean class to inspect, either a {@link Class} or a
      *        {@link ParameterizedType} whose raw type is a {@code Class}
      * @return a BeanInfo instance containing metadata about the class
      * @throws IllegalArgumentException if {@code beanType} is {@code null}, is neither a {@code Class} nor a
@@ -1009,9 +1232,21 @@ public final class ParserUtil {
         BeanInfo beanInfo = beanInfoPool.get(javaType);
 
         if (beanInfo == null) {
+            final Class<?> owner = ReflectiveTypes.cacheOwner(javaType);
+            if (owner == void.class) {
+                return new BeanInfo(beanClass, javaType);
+            }
+            final Map<java.lang.reflect.Type, BeanInfo> pool = owner == null ? beanInfoPool : ISOLATED_POOLS.get(owner);
+            if (owner != null) {
+                // Lock-free fast path for isolated-classloader cache hits (pool is a ConcurrentHashMap).
+                beanInfo = pool.get(javaType);
+                if (beanInfo != null) {
+                    return beanInfo;
+                }
+            }
             final long epoch;
             synchronized (beanInfoPool) {
-                beanInfo = beanInfoPool.get(javaType);
+                beanInfo = pool.get(javaType);
 
                 if (beanInfo != null) {
                     return beanInfo;
@@ -1025,7 +1260,7 @@ public final class ParserUtil {
             final BeanInfo created = new BeanInfo(beanClass, javaType);
 
             synchronized (beanInfoPool) {
-                beanInfo = beanInfoPool.get(javaType);
+                beanInfo = pool.get(javaType);
 
                 if (beanInfo == null) {
                     beanInfo = created;
@@ -1039,14 +1274,17 @@ public final class ParserUtil {
                         // eviction O(1) without usage tracking. Consequence: an evicted type gets a NEW BeanInfo (and new
                         // PropInfo/accessors) on its next lookup, so two lookups of one type are no longer guaranteed to
                         // return the same instance once the cap is reached; instances handed out earlier stay usable.
-                        if (beanInfoPool.size() >= MAX_BEAN_INFO_POOL_SIZE) {
-                            final var it = beanInfoPool.keySet().iterator();
+                        if (pool.size() >= MAX_BEAN_INFO_POOL_SIZE) {
+                            final var it = pool.keySet().iterator();
                             if (it.hasNext()) {
                                 it.next();
                                 it.remove();
                             }
                         }
-                        beanInfoPool.put(javaType, beanInfo);
+                        if (owner != null && pool.isEmpty()) {
+                            isolatedPools.put(owner, new WeakReference<>(pool));
+                        }
+                        pool.put(javaType, beanInfo);
                     }
                 }
             }
@@ -1129,23 +1367,46 @@ public final class ParserUtil {
     public static void refreshBeanPropInfo(final java.lang.reflect.Type beanType) {
         synchronized (beanInfoPool) {
             beanInfoPoolEpoch++;
-            beanInfoPool.remove(beanType);
-
-            // The pool is keyed by the full reflective type, so a parameterized use of the class (Box<String>)
-            // has its own BeanInfo built from the same class metadata; evict it too.
-            if (beanType instanceof Class) {
-                beanInfoPool.keySet().removeIf(key -> key instanceof ParameterizedType pt && beanType.equals(pt.getRawType()));
-            }
-
-            // Another bean's memoized nested-path chain (e.g. "inner.city" on Outer) holds PropInfos taken from the
-            // evicted BeanInfo, and lookup-time alias/miss caches (fuzzyPropInfoMap / missedPropNames) depend on
-            // whether nested properties exist on referenced bean classes; clear them so they re-resolve cleanly.
-            for (final BeanInfo cachedBeanInfo : beanInfoPool.values()) {
-                cachedBeanInfo.propInfoQueueMap.clear();
-                cachedBeanInfo.fuzzyPropInfoMap.clear();
-                cachedBeanInfo.missedPropNames.clear();
+            refreshBeanPropInfo(beanInfoPool, beanType);
+            for (final WeakReference<Map<java.lang.reflect.Type, BeanInfo>> ref : isolatedPools.values()) {
+                final Map<java.lang.reflect.Type, BeanInfo> pool = ref.get();
+                if (pool != null) {
+                    refreshBeanPropInfo(pool, beanType);
+                }
             }
         }
+    }
+
+    private static void refreshBeanPropInfo(final Map<java.lang.reflect.Type, BeanInfo> pool, final java.lang.reflect.Type beanType) {
+        // Isolated pools use ConcurrentHashMap, whose remove(null) throws NullPointerException.
+        if (beanType != null) {
+            pool.remove(beanType);
+        }
+
+        // A parameterized use of this class has its own metadata built from the same fields and accessors.
+        if (beanType instanceof Class) {
+            pool.keySet().removeIf(key -> key instanceof ParameterizedType pt && beanType.equals(pt.getRawType()));
+        }
+
+        // A different bean can hold PropInfos from an evicted class, or remember a failed nested lookup.
+        for (final BeanInfo cachedBeanInfo : pool.values()) {
+            cachedBeanInfo.propInfoQueueMap.clear();
+            cachedBeanInfo.fuzzyPropInfoMap.clear();
+            cachedBeanInfo.missedPropNames.clear();
+        }
+    }
+
+    /**
+     * Checks whether a mutable property accepts values only through a collection or map
+     * returned by an XML binding getter. Clearing such a property leaves the reference
+     * available to later nested assignments.
+     *
+     * @param property the resolved property
+     * @return whether the getter supplies the write destination
+     */
+    @Internal
+    public static boolean isGetterOnlyContainer(final PropInfo property) {
+        return property.canSetFieldByGetMethod && !property.isImmutableBean && !property.isFieldSettable && property.setMethod == null;
     }
 
     /**
@@ -1227,8 +1488,8 @@ public final class ParserUtil {
      * <p>BeanInfo provides access to all property information, annotations, naming policies,
      * and other metadata needed for serialization/deserialization operations.</p>
      *
-     * <p>This class implements {@link JsonReader.SymbolReader} for efficient property lookup
-     * during JSON parsing.</p>
+     * <p>During JSON parsing, {@link #readPropInfo(char[], int, int)} looks up names directly in the
+     * input buffer. {@link #getPropInfo(String)} also accepts alternative spellings.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1306,30 +1567,20 @@ public final class ParserUtil {
         /** The name of {@link #type}, used as the XML {@code type} attribute for this bean. */
         final String typeName;
 
-        /** JSON tags for this bean's own element name, indexed by {@link NamingPolicy#ordinal()}. */
-        final JsonNameTag[] jsonNameTags;
+        private volatile XmlNameTag[] xmlNameTags;
 
-        /** XML tags for this bean's own element name, indexed by {@link NamingPolicy#ordinal()}. */
-        final XmlNameTag[] xmlNameTags;
-
-        /** All properties of the bean, in declaration order; the array backing {@link #propInfoList}. */
-        final PropInfo[] propInfos;
-
-        /** The subset of {@link #propInfos} that is not excluded from JSON/XML serialization. */
+        /** Properties from {@link #propInfoList} included in JSON/XML serialization. */
         final PropInfo[] jsonXmlSerializablePropInfos;
 
         /** The serializable properties that are not transient - the ones written by default. */
         final PropInfo[] nonTransientSeriPropInfos;
-
-        /** The serializable properties that are transient - written only when transient output is requested. */
-        final PropInfo[] transientSeriPropInfos;
 
         /**
          * Declared property names, naming-policy tags, column names and aliases. Populated only during
          * construction; fuzzy resolution must scan this stable vocabulary rather than previous lookup results.
          *
          * <p>Kept as a {@code ConcurrentCacheMap} with its original capacity although it is read-only after
-         * construction: {@link #resolveAlias(String)} breaks equal-rank ties by iteration order, and
+         * construction. Alias resolution breaks equal-rank ties by iteration order, and
          * {@code get(null)} must return {@code null} so that {@link #getPropInfo(String)} rejects a {@code null}
          * name with {@code IllegalArgumentException} rather than a {@code NullPointerException}.</p>
          */
@@ -1369,7 +1620,6 @@ public final class ParserUtil {
         /** Optional table name if this bean is mapped to a database table */
         public final Optional<String> tableName;
 
-        private final Class<?>[] fieldTypes;
         private final Object[] defaultFieldValues;
         private final Constructor<?> noArgsConstructor;
         private final Constructor<?> allArgsConstructor;
@@ -1440,7 +1690,21 @@ public final class ParserUtil {
             final Map<Class<?>, Map<TypeVariable<?>, java.lang.reflect.Type>> typeParamArgMapByClass = new HashMap<>();
             collectTypeArguments(beanType, Collections.emptyMap(), typeParamArgMapByClass, new HashSet<>());
 
-            propNameList = Beans.getPropNameList(beanClass);
+            // Capture one generation of declared members before probing the constructor.
+            // User code there can register a different model, leaving a property name with
+            // no member in the new generation. Each publication creates its own name list.
+            ImmutableList<String> names;
+            ImmutableMap<String, Field> declaredFields;
+            ImmutableMap<String, Method> declaredGetters;
+            ImmutableMap<String, Method> declaredSetters;
+            do {
+                names = Beans.getPropNameList(beanClass);
+                declaredFields = Beans.getPropFields(beanClass);
+                declaredGetters = Beans.getPropGetters(beanClass);
+                declaredSetters = Beans.getPropSetters(beanClass);
+            } while (names != Beans.getPropNameList(beanClass));
+
+            propNameList = names;
 
             boolean localIsImmutable = true;
 
@@ -1461,14 +1725,14 @@ public final class ParserUtil {
                     Method setMethod = null;
 
                     for (final String propName : propNameList) {
-                        field = Beans.getPropField(beanClass, propName);
-                        setMethod = Beans.getPropSetter(beanClass, propName);
+                        field = declaredFields.get(propName);
+                        setMethod = declaredSetters.get(propName);
 
                         if (setMethod != null) {
                             localIsImmutable = false;
                             break;
                         } else if (field != null) {
-                            final Method getMethod = Beans.getPropGetter(beanClass, propName);
+                            final Method getMethod = declaredGetters.get(propName);
                             final boolean isAccessFieldByMethod = annotations.containsKey(AccessFieldByMethod.class)
                                     || field.isAnnotationPresent(AccessFieldByMethod.class)
                                     || (getMethod != null && getMethod.isAnnotationPresent(AccessFieldByMethod.class));
@@ -1491,14 +1755,12 @@ public final class ParserUtil {
             isByBuilder = localIsImmutable && builderInfo != null;
 
             final JsonXmlConfig jsonXmlConfig = (JsonXmlConfig) annotations.get(JsonXmlConfig.class);
-            // Shared only while building this metadata; avoid recompiling each ignored expression per property.
-            final Map<String, Pattern> ignoredFieldPatterns = jsonXmlConfig == null ? null : new HashMap<>();
+            // Annotation array access returns a copy. Share the names and lazily compiled patterns
+            // across all properties of this bean, then release both when construction finishes.
+            final String[] ignoredFields = jsonXmlConfig == null ? null : jsonXmlConfig.ignoredFields();
+            final Map<String, Pattern> ignoredFieldPatterns = N.isEmpty(ignoredFields) ? null : new HashMap<>();
             jsonXmlNamingPolicy = jsonXmlConfig == null || jsonXmlConfig.namingPolicy() == null ? NamingPolicy.CAMEL_CASE : jsonXmlConfig.namingPolicy();
             jsonXmlSeriExclusion = jsonXmlConfig == null || jsonXmlConfig.exclusion() == null ? Exclusion.NULL : jsonXmlConfig.exclusion();
-
-            final String name = Beans.normalizePropName(simpleClassName);
-            jsonNameTags = getJsonNameTags(name);
-            xmlNameTags = getXmlNameTags(name, typeName, true);
 
             final List<String> idPropNames = new ArrayList<>();
             final List<String> readOnlyIdPropNames = new ArrayList<>();
@@ -1518,18 +1780,16 @@ public final class ParserUtil {
                 readOnlyIdPropNames.addAll(Arrays.asList(values));
             }
 
-            final List<PropInfo> seriPropInfoList = new ArrayList<>();
-            final List<PropInfo> nonTransientSeriPropInfoList = new ArrayList<>();
-            final List<PropInfo> transientSeriPropInfoList = new ArrayList<>();
+            final List<PropInfo> seriPropInfoList = new ArrayList<>(propNameList.size());
+            int nonTransientCount = 0;
 
-            propInfos = new PropInfo[propNameList.size()];
+            final PropInfo[] propInfos = new PropInfo[propNameList.size()];
             propInfoMap = new ConcurrentCacheMap<>((propNameList.size() + 1) * 2);
             propInfoQueueMap = new ConcurrentCacheMap<>((propNameList.size() + 1) * 2);
 
             PropInfo propInfo = null;
             int idx = 0;
 
-            final Multiset<Integer> multiSet = N.newMultiset(propNameList.size() + 16);
             int maxLength = 0;
             Field field = null;
             Method getMethod = null;
@@ -1539,9 +1799,9 @@ public final class ParserUtil {
             final ZoneId defaultZoneId = defaultTimeZone.toZoneId();
 
             for (final String propName : propNameList) {
-                field = Beans.getPropField(beanClass, propName);
-                getMethod = Beans.getPropGetter(beanClass, propName);
-                setMethod = isByBuilder ? Beans.getPropSetter(builderInfo.builderClass(), propName) : Beans.getPropSetter(beanClass, propName);
+                field = declaredFields.get(propName);
+                getMethod = declaredGetters.get(propName);
+                setMethod = isByBuilder ? Beans.getPropSetter(builderInfo.builderClass(), propName) : declaredSetters.get(propName);
 
                 // When isByBuilder is true, setMethod belongs to the builder class (not the bean hierarchy in
                 // typeParamArgMapByClass), so prefer getMethod on the bean class just like declaringClass does.
@@ -1568,29 +1828,22 @@ public final class ParserUtil {
                 final boolean implicitReadOnlyDirection = propInfo.isReadOnlyProperty && (field == null || !field.isAnnotationPresent(JsonXmlField.class)
                         || field.getAnnotation(JsonXmlField.class).direction() == JsonXmlField.Direction.BOTH);
 
-                if (!isJsonXmlSerializable(propInfo.name, propInfo.field, jsonXmlConfig, ignoredFieldPatterns)) {
+                if (!isJsonXmlSerializable(propInfo.name, propInfo.field, ignoredFields, ignoredFieldPatterns)) {
                     if (propInfo.jsonXmlExpose != JsonXmlField.Direction.BOTH && !implicitReadOnlyDirection) {
                         throw new IllegalArgumentException(
                                 "JsonXmlField.Expose cannot be: " + propInfo.jsonXmlExpose + " for non-serializable field: " + propInfo.field);
                     }
-
-                    // skip
                 } else {
                     seriPropInfoList.add(propInfo);
 
-                    if (propInfo.isTransient) {
-                        if (propInfo.jsonXmlExpose != JsonXmlField.Direction.BOTH && !implicitReadOnlyDirection) {
-                            throw new IllegalArgumentException(
-                                    "JsonXmlField.Expose cannot be: " + propInfo.jsonXmlExpose + " for transient field: " + propInfo.field);
-                        }
-
-                        transientSeriPropInfoList.add(propInfo);
-                    } else {
-                        nonTransientSeriPropInfoList.add(propInfo);
+                    if (!propInfo.isTransient) {
+                        nonTransientCount++;
+                    } else if (propInfo.jsonXmlExpose != JsonXmlField.Direction.BOTH && !implicitReadOnlyDirection) {
+                        throw new IllegalArgumentException(
+                                "JsonXmlField.Expose cannot be: " + propInfo.jsonXmlExpose + " for transient field: " + propInfo.field);
                     }
                 }
 
-                multiSet.add(propInfo.jsonNameTags[defaultNameIndex].name.length);
                 maxLength = Math.max(propInfo.jsonNameTags[defaultNameIndex].name.length, maxLength);
             }
 
@@ -1602,6 +1855,7 @@ public final class ParserUtil {
             //   pass 3b: explicit custom field names (@JsonXmlField(name=...), @JSONField, @JsonProperty), before derived spellings;
             //   pass 4: naming-policy tags, first declared wins, and never over an explicit binding, so an
             //           explicit alias or custom name beats another property's derived spelling in every declaration order.
+            boolean sharedNameTags = false;
             for (final PropInfo e : propInfos) {
                 if (e.columnName.isPresent()) {
                     final String colName = e.columnName.get();
@@ -1623,6 +1877,8 @@ public final class ParserUtil {
                         if (!propInfoMap.containsKey(upper)) {
                             propInfoMap.put(upper, e);
                         }
+                    } else {
+                        sharedNameTags = true;
                     }
                 }
             }
@@ -1676,49 +1932,51 @@ public final class ParserUtil {
                         continue;
                     }
                     prevTag = nameTag;
-                    final String jsonTagName = String.valueOf(nameTag.name);
-
-                    if (!propInfoMap.containsKey(jsonTagName)) {
-                        propInfoMap.put(jsonTagName, e);
+                    final PropInfo existing = propInfoMap.get(nameTag.text);
+                    if (existing == null) {
+                        propInfoMap.put(nameTag.text, e);
+                    } else if (existing != e) {
+                        sharedNameTags = true;
                     }
                 }
             }
 
-            jsonXmlSerializablePropInfos = seriPropInfoList.isEmpty() ? EMPTY_PROP_INFOS : seriPropInfoList.toArray(EMPTY_PROP_INFOS);
-            nonTransientSeriPropInfos = nonTransientSeriPropInfoList.isEmpty() ? EMPTY_PROP_INFOS : nonTransientSeriPropInfoList.toArray(EMPTY_PROP_INFOS);
-            transientSeriPropInfos = transientSeriPropInfoList.isEmpty() ? EMPTY_PROP_INFOS : transientSeriPropInfoList.toArray(EMPTY_PROP_INFOS);
+            hasSharedNameTags = sharedNameTags;
+            // These arrays are read-only after construction. Most beans expose every property
+            // under both settings, in which case all three views can use the same array.
+            propInfoList = propInfos.length == 0 ? ImmutableList.empty() : ImmutableList.wrap(Arrays.asList(propInfos));
+            jsonXmlSerializablePropInfos = seriPropInfoList.size() == propInfos.length ? propInfos : seriPropInfoList.toArray(EMPTY_PROP_INFOS);
+            if (nonTransientCount == jsonXmlSerializablePropInfos.length) {
+                nonTransientSeriPropInfos = jsonXmlSerializablePropInfos;
+            } else {
+                nonTransientSeriPropInfos = nonTransientCount == 0 ? EMPTY_PROP_INFOS : new PropInfo[nonTransientCount];
+                int index = 0;
+                for (final PropInfo prop : jsonXmlSerializablePropInfos) {
+                    if (!prop.isTransient) {
+                        nonTransientSeriPropInfos[index++] = prop;
+                    }
+                }
+            }
 
             maxPropNameLength = maxLength;
             propInfoArray = new PropInfo[Math.min(maxLength, MAX_CACHED_PROP_NAME_LENGTH) + 1];
             sortedPropInfos = propInfos.clone();
             Arrays.sort(sortedPropInfos, (a, b) -> Arrays.compare(a.jsonNameTags[defaultNameIndex].name, b.jsonNameTags[defaultNameIndex].name));
-            boolean sharedNameTags = false;
 
+            // Only unique lengths qualify for direct lookup. Remember collisions even after
+            // clearing the candidate, so a third property cannot make the length unique again.
+            final boolean[] sharedLengths = new boolean[propInfoArray.length];
             for (final PropInfo e : propInfos) {
                 final int nameLength = e.jsonNameTags[defaultNameIndex].name.length;
-                if (nameLength < propInfoArray.length && multiSet.getCount(nameLength) == 1) {
-                    propInfoArray[nameLength] = e;
-                }
-
-                // readPropInfo accepts a candidate through any of its tags/column; note whether one of those
-                // spellings is bound to another property, so that only such beans pay for the exact check.
-                JsonNameTag prevTag = null;
-                for (final JsonNameTag nameTag : e.jsonNameTags) {
-                    if (nameTag == prevTag) {
-                        continue;
+                if (nameLength < propInfoArray.length && !sharedLengths[nameLength]) {
+                    if (propInfoArray[nameLength] == null) {
+                        propInfoArray[nameLength] = e;
+                    } else {
+                        sharedLengths[nameLength] = true;
+                        propInfoArray[nameLength] = null;
                     }
-                    prevTag = nameTag;
-                    sharedNameTags |= propInfoMap.get(String.valueOf(nameTag.name)) != e;
-                }
-
-                if (e.columnName.isPresent()) {
-                    sharedNameTags |= propInfoMap.get(e.columnName.get()) != e;
                 }
             }
-
-            hasSharedNameTags = sharedNameTags;
-
-            propInfoList = propInfos.length == 0 ? ImmutableList.empty() : ImmutableList.wrap(N.toList(propInfos));
 
             final List<PropInfo> tmpIdPropInfoList = N.filter(propInfos, it -> it.isMarkedAsId);
 
@@ -1774,6 +2032,7 @@ public final class ParserUtil {
 
             noArgsConstructor = ClassUtil.getDeclaredConstructor(beanClass);
 
+            final Class<?>[] fieldTypes;
             if (beanClass.isRecord()) {
                 // Derived get*/is*/has* helper methods on a record appear in propInfos as method-only properties,
                 // whereas the canonical constructor takes only the record's declared components.
@@ -1864,6 +2123,25 @@ public final class ParserUtil {
             }
 
             isMarkedAsBean = tmpIsMarkedToBean;
+        }
+
+        // Select the policy once for both a bean's wrapper and its properties, even if the
+        // configuration changes during a getter or a call to the output writer.
+        final int nameTagIndex(final JsonXmlSerConfig<?> config) {
+            final NamingPolicy policy = config.getPropNamingPolicy();
+            return (policy == null ? jsonXmlNamingPolicy : policy).ordinal();
+        }
+
+        // Each XML tag includes both the named and generic element forms. Defer their character
+        // arrays for JSON-only and reflection-only uses. A racing first read may build an equivalent
+        // array, but the volatile write always publishes a fully constructed set of tags.
+        final XmlNameTag[] xmlNameTags() {
+            XmlNameTag[] tags = xmlNameTags;
+            if (tags == null) {
+                tags = getXmlNameTags(Beans.normalizePropName(simpleClassName), typeName, true);
+                xmlNameTags = tags;
+            }
+            return tags;
         }
 
         private static void collectTypeArguments(final java.lang.reflect.Type currentType, final Map<TypeVariable<?>, java.lang.reflect.Type> incomingBindings,
@@ -2021,9 +2299,11 @@ public final class ParserUtil {
                 // asking it first let a getter-backed `children` win "haschildren" over a field-only
                 // `hasChildren` through the has-prefix rule. propInfoMap holds bindings only (misses are kept
                 // apart in missedPropNames), so this scan is bounded by the bean's own vocabulary.
-                propInfo = resolveAlias(propName);
+                propInfo = Beans.resolvePropInfoAlias(clazz, propName, propInfoMap);
 
-                if (propInfo == null) {
+                // The ranked scan already handled class-qualified aliases. Looking up a dotted
+                // path again on the raw class would erase a parameterized root's type bindings.
+                if (propInfo == null && propName.indexOf(SK._PERIOD) < 0) {
                     final Method method = Beans.getPropGetter(clazz, propName);
 
                     if (method != null) {
@@ -2032,13 +2312,9 @@ public final class ParserUtil {
                 }
 
                 if (propInfo == null) {
-                    // the normalized candidate is computed WITHOUT Beans.normalizePropName,
-                    // which memoizes every input into Beans' name pools and NameUtil's process-global pool. Here
-                    // the input is an unknown caller-supplied spelling - a JSON/XML key the bean lacks under
-                    // ignoreUnmatchedProperty, a foreign map key, a DataSet column - and a stream of them filled
-                    // those bounded pools with junk for the JVM's lifetime (NameUtil then refused every later
-                    // legitimate name). Resolved spellings are memoized on the HIT path (fuzzyPropInfoMap).
-                    final String normalized = normalizePropNameUncached(propName);
+                    // Unknown keys must not displace real names from the global bean name caches.
+                    // Successful fuzzy matches are remembered in this bean's own lookup table.
+                    final String normalized = Beans.normalizePropNameUncached(propName);
 
                     if (!propName.equalsIgnoreCase(normalized)) {
                         // The recursive call memoizes its own outcome under the normalized spelling, through
@@ -2128,6 +2404,7 @@ public final class ParserUtil {
          * @throws IllegalArgumentException if {@code propName} is {@code null} or no getter method is found for the property.
          * @throws IndexOutOfBoundsException if {@code obj} (or an intermediate immutable-bean constructor-argument {@code Object[]})
          *         is shorter than the target property's constructor slot index
+         * @throws UnsupportedOperationException if a property on the path has no getter and cannot be read directly
          * @throws RuntimeException if reading a property on the path fails (see {@link PropInfo#getPropValue(Object)})
          */
         @SuppressWarnings("unchecked")
@@ -2153,7 +2430,7 @@ public final class ParserUtil {
                             propBean = N.firstOrNullIfEmpty((Collection<?>) propBean);
                         }
 
-                        if (propBean == null) {
+                        if (propBean == null && i < len - 1) {
                             return (T) propInfoQueue.get(len - 1).type.defaultValue();
                         }
                     }
@@ -2185,13 +2462,9 @@ public final class ParserUtil {
          *         property (the last property of a nested path) is read-only (no supported write path).
          * @throws RuntimeException if reading an intermediate property on a nested path, creating a missing intermediate value, or storing
          *         the value fails (see {@link PropInfo#setPropValue(Object, Object)})
-         * @throws UnsupportedOperationException if an intermediate property on a nested path is read-only and its value is
-         *         {@code null} (so a newly created value would have to be stored into it), or if an intermediate
-         *         {@link Set} on a nested path cannot be updated without breaking set invariants or losing data: it does
-         *         not support both removing and adding elements (such as an unmodifiable set or a {@link Map#keySet()}
-         *         view), it wraps a {@link ConcurrentHashMap} key set, or it is a concurrent set that cannot remove the
-         *         selected element atomically and is not coordinated through its monitor (see
-         *         {@link #setPropValue(Object, String, Object, boolean)})
+         * @throws UnsupportedOperationException if a nested path requires replacing a read-only intermediate value
+         *         or updating a collection that cannot safely store the modified element
+         *         (see {@link #setPropValue(Object, String, Object, boolean)})
          */
         public void setPropValue(final Object obj, final String propName, final Object propValue)
                 throws IllegalArgumentException, RuntimeException, UnsupportedOperationException {
@@ -2202,12 +2475,22 @@ public final class ParserUtil {
          * Sets the value of a property on the specified object with optional unmatched property handling.
          *
          * <p>Supports nested property access using dot notation. For nested properties,
-         * intermediate objects are created as needed if they are {@code null}. When an intermediate property is a
-         * non-empty {@link Collection}, the write targets its first element (materializing a new element if that slot
-         * is {@code null}); for a {@link CopyOnWriteArraySet}, replacing a leading {@code null} appends the new element
-         * after existing members rather than reordering them, so a subsequent nested write targets the current head
-         * element (unlike insertion-ordered sets such as {@link LinkedHashSet}, which keep the replacement at the head;
-         * sorted sets such as {@link TreeSet} place the replacement according to their sort order).</p>
+         * intermediate objects are created as needed if they are {@code null}. For a nonempty
+         * {@link Collection} on the path, the write targets its first element. A leading {@code null} can
+         * be replaced in a list or set. A {@link CopyOnWriteArraySet} appends the replacement after existing
+         * members, so the next write targets the current head. A {@link LinkedHashSet} keeps the replacement
+         * at the head and a {@link TreeSet} places it according to its sort order.</p>
+         * <p>For an exact {@link PriorityQueue}, {@link PriorityBlockingQueue} or {@link DelayQueue}, all occurrences
+         * of the selected object are detached before the write and reinserted afterwards, even on failure.
+         * Equal but distinct elements stay in the queue. The next write targets the new head. Callers must
+         * coordinate structural changes during the call. A nonempty Abacus or Guava multiset cannot be
+         * updated through a collection property because changing a key may merge counts or overflow one.
+         * Priority queue subclasses and Guava min-max queues can impose additional insertion rules,
+         * so writes through them are supported only while empty.
+         * Other collections and views that hide their backing type must permit in-place changes to the
+         * selected object. Only lists and sets support replacement of a leading {@code null}.</p>
+         * <p>Updates are not transactional. A bounded or filtered view must admit the updated member too.
+         * If reinsertion fails, the exception is reported and one or more occurrences can remain absent.</p>
          * <p>For a key set created by {@link ConcurrentHashMap#keySet(Object)}, an existing key is detached before
          * its properties are written. If reinserted, it retains the value object associated with it at removal.
          * An equal key already present at reinsertion keeps its mapping. For all sets, including map-backed and
@@ -2250,19 +2533,16 @@ public final class ParserUtil {
          * @param ignoreUnmatchedProperty if {@code true}, silently ignore properties that don't exist or that are
          *        read-only (no supported write path); for a nested path, the last property is checked
          *        before any missing intermediate value is created
-         * @return {@code true} if the property was set, {@code false} if it was ignored
+         * @return {@code true} if the name was handled, including a property intentionally omitted by an immutable
+         *         bean's builder or constructor, or {@code false} for an ignored unmatched or read-only property
          * @throws IllegalArgumentException if {@code propName} is {@code null}, or if no setter is found for {@code propName} or the
          *         property (the last property of a nested path) is read-only and {@code ignoreUnmatchedProperty} is {@code false}.
          * @throws RuntimeException if reading an intermediate property on a nested path, creating a missing intermediate value, or storing
          *         the value fails (see {@link PropInfo#setPropValue(Object, Object)})
-         * @throws UnsupportedOperationException if an intermediate property on a nested path is read-only and its value is
-         *         {@code null} (so a newly created value would have to be stored into it), or if an intermediate
-         *         {@link Set} on a nested path cannot be updated without breaking set invariants or losing data: it does
-         *         not support both removing and adding elements (such as an unmodifiable set or a {@link Map#keySet()}
-         *         view), it wraps a {@link ConcurrentHashMap} key set (a remove and add through the wrapper would replace
-         *         the key's mapped value), or it is a concurrent set (other than a {@link ConcurrentSkipListSet}, a
-         *         {@link ConcurrentHashMap} key set or a set from {@link Collections#newSetFromMap(Map)} over an unsorted
-         *         concurrent map) that cannot remove the selected element atomically and whose monitor is not held
+         * @throws UnsupportedOperationException if a nested write requires replacing a read-only intermediate value,
+         *         a leading {@code null} outside a list or set, or a member of an unsupported nonempty collection
+         *         (multiset, priority queue subclass or Guava min-max queue), or if a set cannot safely detach and
+         *         reinsert its member under the coordination rules above
          */
         @SuppressWarnings("rawtypes")
         public boolean setPropValue(final Object obj, final String propName, final Object propValue, final boolean ignoreUnmatchedProperty)
@@ -2303,11 +2583,10 @@ public final class ParserUtil {
                     Object propBean = obj;
                     Object subPropValue = null;
 
-                    // Deferred Set insertions/rehashes run in reverse order (innermost first) after the leaf
+                    // Collection insertions and repairs run in reverse order (innermost first) after the leaf
                     // property is populated. Actions flagged runOnError restore existing elements that were
                     // temporarily removed before mutation so a failing leaf write or inner setter never drops them.
-                    List<Runnable> deferredSetActions = null;
-                    List<Boolean> deferredRunOnError = null;
+                    DeferredSetAction deferred = null;
                     boolean leafWritten = false;
                     Throwable primaryFailure = null;
 
@@ -2322,49 +2601,41 @@ public final class ParserUtil {
                                 subPropValue = propInfo.getPropValue(propBean);
 
                                 if (subPropValue == null) {
+                                    // A live child can be updated through a getter. An absent child has to be
+                                    // attached, so reject a read-only slot before running any child constructor.
+                                    if (propInfo.isReadOnlyProperty) {
+                                        throw new UnsupportedOperationException(propInfo.readOnlyMessage());
+                                    }
+
                                     if (propInfo.type.isCollection()) {
                                         subPropValue = N.newInstance(propInfo.type.elementType().javaType());
                                         final Collection c = N.newCollection((Class) propInfo.type.javaType());
-                                        if (c instanceof Set) {
-                                            // Defer both inserting into the Set and invoking the parent setter until after
-                                            // the leaf property is populated so hashCode/equals reflect the updated state
-                                            // and setters that defensively copy their argument receive the populated Set.
+                                        if (needsPopulatedElement(c)) {
+                                            // Hashing and ordering must see the final state. A setter that copies
+                                            // its argument must also receive the populated collection.
                                             final Object elemToAdd = subPropValue;
                                             final PropInfo ownerPropInfo = propInfo;
                                             final Object ownerBean = propBean;
-                                            if (deferredSetActions == null) {
-                                                deferredSetActions = new ArrayList<>(2);
-                                                deferredRunOnError = new ArrayList<>(2);
-                                            }
-                                            deferredSetActions.add(() -> {
+                                            deferred = new DeferredSetAction(deferred, false, () -> {
                                                 c.add(elemToAdd);
                                                 ownerPropInfo.setPropValue(ownerBean, c);
                                             });
-                                            deferredRunOnError.add(Boolean.FALSE);
                                         } else {
                                             c.add(subPropValue);
                                             propInfo.setPropValue(propBean, c);
                                         }
                                     } else {
-                                        // TODO: What about when propInfo.clazz is immutable, such as a record?
-                                        // For example: set "account.Name.firstName" key in Beans.mapToBean, if Account.Name is a Record?
                                         subPropValue = N.newInstance(propInfo.clazz);
                                         propInfo.setPropValue(propBean, subPropValue);
                                     }
                                 } else if (propInfo.type.isCollection()) {
                                     final Collection c = (Collection) subPropValue;
 
-                                    if (c.size() == 0) {
-                                        // Validate the new leaf before publishing it, including for opaque map views.
+                                    if (c.isEmpty()) {
                                         subPropValue = N.newInstance(propInfo.type.elementType().javaType());
-                                        if (c instanceof Set) {
+                                        if (needsPopulatedElement(c)) {
                                             final Object elemToAdd = subPropValue;
-                                            if (deferredSetActions == null) {
-                                                deferredSetActions = new ArrayList<>(2);
-                                                deferredRunOnError = new ArrayList<>(2);
-                                            }
-                                            deferredSetActions.add(() -> c.add(elemToAdd));
-                                            deferredRunOnError.add(Boolean.FALSE);
+                                            deferred = new DeferredSetAction(deferred, false, () -> c.add(elemToAdd));
                                         } else {
                                             c.add(subPropValue);
                                         }
@@ -2379,12 +2650,7 @@ public final class ParserUtil {
                                         if (!cowIter.hasNext()) {
                                             final Object elemToAdd = N.newInstance(propInfo.type.elementType().javaType());
                                             subPropValue = elemToAdd;
-                                            if (deferredSetActions == null) {
-                                                deferredSetActions = new ArrayList<>(2);
-                                                deferredRunOnError = new ArrayList<>(2);
-                                            }
-                                            deferredSetActions.add(() -> c.add(elemToAdd));
-                                            deferredRunOnError.add(Boolean.FALSE);
+                                            deferred = new DeferredSetAction(deferred, false, () -> c.add(elemToAdd));
                                         } else {
                                             final Object firstElem = cowIter.next();
                                             // Do not probe c.add(firstElem) here: CopyOnWriteArraySet uses a snapshot iterator,
@@ -2393,24 +2659,14 @@ public final class ParserUtil {
                                             if (firstElem == null) {
                                                 final Object replacement = N.newInstance(propInfo.type.elementType().javaType());
                                                 subPropValue = replacement;
-                                                if (deferredSetActions == null) {
-                                                    deferredSetActions = new ArrayList<>(2);
-                                                    deferredRunOnError = new ArrayList<>(2);
-                                                }
-                                                deferredSetActions.add(() -> replaceLeadingNullInCopyOnWriteSet(c, replacement));
-                                                deferredRunOnError.add(Boolean.FALSE);
+                                                deferred = new DeferredSetAction(deferred, false, () -> replaceLeadingNullInCopyOnWriteSet(c, replacement));
                                             } else {
                                                 // Mutate in place so element order and concurrent add/remove operations are untouched.
                                                 // Run collision cleanup in finally even if the setter throws after mutating key fields,
                                                 // and remove strictly by identity (==) so a concurrent removal of firstElem never
                                                 // deletes an equal sibling.
                                                 subPropValue = firstElem;
-                                                if (deferredSetActions == null) {
-                                                    deferredSetActions = new ArrayList<>(2);
-                                                    deferredRunOnError = new ArrayList<>(2);
-                                                }
-                                                deferredSetActions.add(() -> deduplicateMutatedCopyOnWriteElement(c, firstElem));
-                                                deferredRunOnError.add(Boolean.TRUE);
+                                                deferred = new DeferredSetAction(deferred, true, () -> deduplicateMutatedCopyOnWriteElement(c, firstElem));
                                             }
                                         }
                                     } else if (c instanceof ConcurrentSkipListSet<?> skipListSet) {
@@ -2422,20 +2678,10 @@ public final class ParserUtil {
                                         if (polled == null) {
                                             final Object elemToAdd = N.newInstance(propInfo.type.elementType().javaType());
                                             subPropValue = elemToAdd;
-                                            if (deferredSetActions == null) {
-                                                deferredSetActions = new ArrayList<>(2);
-                                                deferredRunOnError = new ArrayList<>(2);
-                                            }
-                                            deferredSetActions.add(() -> c.add(elemToAdd));
-                                            deferredRunOnError.add(Boolean.FALSE);
+                                            deferred = new DeferredSetAction(deferred, false, () -> c.add(elemToAdd));
                                         } else {
                                             subPropValue = polled;
-                                            if (deferredSetActions == null) {
-                                                deferredSetActions = new ArrayList<>(2);
-                                                deferredRunOnError = new ArrayList<>(2);
-                                            }
-                                            deferredSetActions.add(() -> c.add(polled));
-                                            deferredRunOnError.add(Boolean.TRUE);
+                                            deferred = new DeferredSetAction(deferred, true, () -> c.add(polled));
                                         }
                                     } else if (c instanceof ConcurrentHashMap.KeySetView<?, ?> keySetView) {
                                         ensureSetSupportsAdd(keySetView);
@@ -2443,12 +2689,7 @@ public final class ParserUtil {
                                         if (!kvIter.hasNext()) {
                                             final Object elemToAdd = N.newInstance(propInfo.type.elementType().javaType());
                                             subPropValue = elemToAdd;
-                                            if (deferredSetActions == null) {
-                                                deferredSetActions = new ArrayList<>(2);
-                                                deferredRunOnError = new ArrayList<>(2);
-                                            }
-                                            deferredSetActions.add(() -> c.add(elemToAdd));
-                                            deferredRunOnError.add(Boolean.FALSE);
+                                            deferred = new DeferredSetAction(deferred, false, () -> c.add(elemToAdd));
                                         } else {
                                             final Object firstElem = kvIter.next();
                                             @SuppressWarnings("unchecked")
@@ -2456,12 +2697,7 @@ public final class ParserUtil {
                                             final Object savedValue = removeIdenticalKeyFromConcurrentHashMap(backingMap, firstElem);
                                             subPropValue = firstElem;
                                             if (savedValue != null) {
-                                                if (deferredSetActions == null) {
-                                                    deferredSetActions = new ArrayList<>(2);
-                                                    deferredRunOnError = new ArrayList<>(2);
-                                                }
-                                                deferredSetActions.add(() -> backingMap.putIfAbsent(firstElem, savedValue));
-                                                deferredRunOnError.add(Boolean.TRUE);
+                                                deferred = new DeferredSetAction(deferred, true, () -> backingMap.putIfAbsent(firstElem, savedValue));
                                             }
                                         }
                                     } else if (c instanceof Set) {
@@ -2482,16 +2718,11 @@ public final class ParserUtil {
                                                 existingOrNull = N.newInstance(propInfo.type.elementType().javaType());
                                                 subPropValue = existingOrNull;
                                                 final Object elemToAdd = existingOrNull;
-                                                if (deferredSetActions == null) {
-                                                    deferredSetActions = new ArrayList<>(2);
-                                                    deferredRunOnError = new ArrayList<>(2);
-                                                }
-                                                deferredSetActions.add(() -> {
+                                                deferred = new DeferredSetAction(deferred, false, () -> {
                                                     synchronized (c) {
                                                         c.add(elemToAdd);
                                                     }
                                                 });
-                                                deferredRunOnError.add(Boolean.FALSE);
                                             } else {
                                                 existingOrNull = firstIter.next();
                                                 if (existingOrNull == null) {
@@ -2508,12 +2739,7 @@ public final class ParserUtil {
                                                     // an existing default-state element nor gets hashed with stale fields.
                                                     final Object replacement = N.newInstance(propInfo.type.elementType().javaType());
                                                     subPropValue = replacement;
-                                                    if (deferredSetActions == null) {
-                                                        deferredSetActions = new ArrayList<>(2);
-                                                        deferredRunOnError = new ArrayList<>(2);
-                                                    }
-                                                    deferredSetActions.add(() -> replaceLeadingNullInSet(c, replacement));
-                                                    deferredRunOnError.add(Boolean.FALSE);
+                                                    deferred = new DeferredSetAction(deferred, false, () -> replaceLeadingNullInSet(c, replacement));
                                                 } else {
                                                     // Remove before mutating so a property contributing to hashCode()/equals()/compareTo()
                                                     // neither strands the element in a stale bucket, corrupts TreeSet order, nor leaves
@@ -2556,27 +2782,21 @@ public final class ParserUtil {
                                         }
                                         if (removedExisting) {
                                             final Object existingElem = existingOrNull;
-                                            if (deferredSetActions == null) {
-                                                deferredSetActions = new ArrayList<>(2);
-                                                deferredRunOnError = new ArrayList<>(2);
-                                            }
-                                            deferredSetActions.add(() -> reinsertSetElementIfAbsent(c, existingElem));
-                                            deferredRunOnError.add(Boolean.TRUE);
+                                            deferred = new DeferredSetAction(deferred, true, () -> reinsertSetElementIfAbsent(c, existingElem));
                                         }
                                     } else {
-                                        final Iterator<?> iter = c.iterator();
-                                        subPropValue = iter.next();
+                                        if (REQUIRES_STABLE_ELEMENT.get(c.getClass())) {
+                                            throw new UnsupportedOperationException("Cannot update a member in place in " + c.getClass().getName());
+                                        }
+
+                                        subPropValue = c.iterator().next();
                                         if (subPropValue == null) {
-                                            final Object replacement = N.newInstance(propInfo.type.elementType().javaType());
-                                            subPropValue = replacement;
-                                            try {
-                                                iter.remove();
-                                            } catch (final UnsupportedOperationException uoe) {
-                                                if (!c.remove(null)) {
-                                                    throw uoe;
-                                                }
-                                            }
-                                            c.add(replacement);
+                                            // A general collection cannot replace a slot. Map values, for example,
+                                            // allow removing a null but reject adding its replacement.
+                                            throw new UnsupportedOperationException("Cannot replace a leading null outside a list or set");
+                                        }
+                                        if (isPriorityQueue(c)) {
+                                            deferred = new DeferredSetAction(deferred, true, detachPriorityElement(c, subPropValue));
                                         }
                                     }
                                 }
@@ -2588,40 +2808,8 @@ public final class ParserUtil {
                         primaryFailure = t;
                         throw t;
                     } finally {
-                        if (deferredSetActions != null) {
-                            Throwable deferredFailure = null;
-                            for (int i = deferredSetActions.size() - 1; i >= 0; i--) {
-                                if ((leafWritten && deferredFailure == null) || Boolean.TRUE.equals(deferredRunOnError.get(i))) {
-                                    try {
-                                        deferredSetActions.get(i).run();
-                                    } catch (final Throwable t) {
-                                        if (deferredFailure == null) {
-                                            deferredFailure = t;
-                                        } else if (t != deferredFailure) {
-                                            // Fix (review 2026-11-26): the same cached Throwable thrown again would make
-                                            // addSuppressed throw IllegalArgumentException ("Self-suppression not permitted").
-                                            deferredFailure.addSuppressed(t);
-                                        }
-                                    }
-                                }
-                            }
-                            if (deferredFailure != null) {
-                                if (primaryFailure != null) {
-                                    // Fix (review 2026-11-26): a deferred action rethrowing the primary failure's own
-                                    // instance must not replace it with "Self-suppression not permitted".
-                                    if (deferredFailure != primaryFailure) {
-                                        primaryFailure.addSuppressed(deferredFailure);
-                                    }
-                                } else {
-                                    if (deferredFailure instanceof RuntimeException re) {
-                                        throw re;
-                                    }
-                                    if (deferredFailure instanceof Error err) {
-                                        throw err;
-                                    }
-                                    throw new RuntimeException(deferredFailure);
-                                }
-                            }
+                        if (deferred != null) {
+                            deferred.finish(leafWritten, primaryFailure);
                         }
                     }
                 }
@@ -2630,6 +2818,103 @@ public final class ParserUtil {
             }
 
             return true;
+        }
+
+        private static boolean needsPopulatedElement(final Collection<?> c) {
+            return c instanceof Set || isPriorityQueue(c) || (!(c instanceof List) && REQUIRES_STABLE_ELEMENT.get(c.getClass()));
+        }
+
+        private static final ClassValue<Boolean> REQUIRES_STABLE_ELEMENT = new ClassValue<>() {
+            @Override
+            protected Boolean computeValue(final Class<?> type) {
+                // Guava is optional. Inspect actual runtime types without loading its classes.
+                if (type == Multiset.class || "com.google.common.collect.MinMaxPriorityQueue".equals(type.getName())) {
+                    return true;
+                }
+                for (final Class<?> iface : ClassUtil.getAllInterfaces(type)) {
+                    if ("com.google.common.collect.Multiset".equals(iface.getName())) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        };
+
+        private static boolean isPriorityQueue(final Collection<?> c) {
+            return c instanceof PriorityQueue || c instanceof PriorityBlockingQueue || c instanceof DelayQueue;
+        }
+
+        private static <T> Runnable detachPriorityElement(final Collection<T> queue, final T selected) {
+            final Class<?> type = queue.getClass();
+            if (type != PriorityQueue.class && type != PriorityBlockingQueue.class && type != DelayQueue.class) {
+                throw new UnsupportedOperationException("Cannot guarantee reinsertion into a priority queue subclass");
+            }
+
+            // Mutating one reference changes every occurrence in the heap. A single poll
+            // misses aliases, while remove(Object) can detach an equal but distinct peer.
+            final int[] occurrences = { 0 };
+            if (!queue.removeIf(element -> {
+                if (element == selected) {
+                    occurrences[0]++;
+                    return true;
+                }
+                return false;
+            })) {
+                throw new UnsupportedOperationException("Cannot detach the selected priority queue element");
+            }
+
+            return () -> {
+                for (int i = 0; i < occurrences[0]; i++) {
+                    queue.add(selected);
+                }
+            };
+        }
+
+        // Prepending keeps restoration in innermost-first order without separate lists of actions and flags.
+        private record DeferredSetAction(DeferredSetAction previous, boolean runOnError, Runnable task) {
+            void finish(final boolean written, final Throwable primaryFailure) {
+                Throwable failure = null;
+                for (DeferredSetAction action = this; action != null; action = action.previous) {
+                    if ((written && failure == null) || action.runOnError) {
+                        try {
+                            action.task.run();
+                        } catch (final Throwable t) {
+                            failure = combineFailures(primaryFailure, failure, t);
+                        }
+                    }
+                }
+                reportRestorationFailure(primaryFailure, failure);
+            }
+        }
+
+        private static Throwable combineFailures(final Throwable primaryFailure, final Throwable first, final Throwable next) {
+            // A second repair can throw the original exception again. Adding it to
+            // the first repair failure would create a cycle when reporting both.
+            if (next == primaryFailure) {
+                return first;
+            }
+            if (first == null) {
+                return next;
+            }
+            if (first != next) {
+                first.addSuppressed(next);
+            }
+            return first;
+        }
+
+        private static void reportRestorationFailure(final Throwable primaryFailure, final Throwable failure) {
+            if (failure == null) {
+                return;
+            }
+            if (primaryFailure != null) {
+                primaryFailure.addSuppressed(failure);
+            } else if (failure instanceof RuntimeException re) {
+                throw re;
+            } else if (failure instanceof Error err) {
+                throw err;
+            } else {
+                throw new RuntimeException(failure);
+            }
         }
 
         private static final Class<?> SET_FROM_MAP_CLASS = Collections.newSetFromMap(new HashMap<>(0)).getClass();
@@ -2943,15 +3228,15 @@ public final class ParserUtil {
         /**
          * Moves {@code headElem} to the head of an insertion-ordered set by detaching every element ahead of it and adding
          * those elements back in their original order. Detaching uses the iterator, then {@code removeIf}, then
-         * {@code remove(Object)} for sets whose iterator is read-only. Every detached element is added back even if a
-         * later step fails, so a failure can change only the order, never the contents.
+         * {@code remove(Object)} for sets whose iterator is read-only. If a set rejects a re-insertion,
+         * restoration continues for the other members before the failure is reported.
          *
          * @param c the insertion-ordered set, already containing {@code headElem}
          * @param headElem the element to place first
          */
         @SuppressWarnings({ "rawtypes", "unchecked" })
         private static void moveInsertedElementToHead(final Collection c, final Object headElem) {
-            // An element is recorded before it is detached. Adding back one that is still present does nothing.
+            Throwable primaryFailure = null;
             final List<Object> moved = new ArrayList<>();
             try {
                 boolean iteratorRemoves = true;
@@ -2997,10 +3282,20 @@ public final class ParserUtil {
                         }
                     }
                 }
+            } catch (final Throwable t) {
+                primaryFailure = t;
+                throw t;
             } finally {
+                // A failed re-insertion must not discard all the unrelated members still waiting for their turn.
+                Throwable failure = null;
                 for (final Object e : moved) {
-                    c.add(e);
+                    try {
+                        c.add(e);
+                    } catch (final Throwable t) {
+                        failure = combineFailures(primaryFailure, failure, t);
+                    }
                 }
+                reportRestorationFailure(primaryFailure, failure);
             }
         }
 
@@ -3106,8 +3401,8 @@ public final class ParserUtil {
          * @throws RuntimeException if storing the value into the matched property fails (see
          *         {@link #setPropValue(Object, String, Object, boolean)})
          * @throws UnsupportedOperationException if the matched name is a nested path through a read-only intermediate property
-         *         whose value is {@code null}, or through an intermediate {@link Set} that cannot be updated without breaking
-         *         set invariants or losing data (see {@link #setPropValue(Object, String, Object, boolean)})
+         *         whose value is {@code null}, or through a collection that cannot safely store the modified element
+         *         (see {@link #setPropValue(Object, String, Object, boolean)})
          */
         public void setPropValue(final Object obj, final PropInfo propInfoFromOtherBean, final Object propValue)
                 throws IllegalArgumentException, RuntimeException, UnsupportedOperationException {
@@ -3133,15 +3428,16 @@ public final class ParserUtil {
          * @param propValue the value to set
          * @param ignoreUnmatchedProperty if {@code true}, silently ignore properties that don't exist or that are
          *        read-only (no supported write path)
-         * @return {@code true} if the property was set, {@code false} if it was ignored
+         * @return {@code true} if the name was handled, including a property intentionally omitted by an immutable
+         *         bean's builder or constructor, or {@code false} for an ignored unmatched or read-only property
          * @throws NullPointerException if {@code propInfoFromOtherBean} is {@code null}
          * @throws IllegalArgumentException if no writable property is found for the name or any of its aliases and
          *         {@code ignoreUnmatchedProperty} is {@code false}.
          * @throws RuntimeException if storing the value into the matched property fails (see
          *         {@link #setPropValue(Object, String, Object, boolean)})
          * @throws UnsupportedOperationException if the matched name is a nested path through a read-only intermediate property
-         *         whose value is {@code null}, or through an intermediate {@link Set} that cannot be updated without breaking
-         *         set invariants or losing data (see {@link #setPropValue(Object, String, Object, boolean)})
+         *         whose value is {@code null}, or through a collection that cannot safely store the modified element
+         *         (see {@link #setPropValue(Object, String, Object, boolean)})
          */
         public boolean setPropValue(final Object obj, final PropInfo propInfoFromOtherBean, final Object propValue, final boolean ignoreUnmatchedProperty)
                 throws IllegalArgumentException, RuntimeException, UnsupportedOperationException {
@@ -3165,129 +3461,6 @@ public final class ParserUtil {
 
                 return false;
             }
-        }
-
-        /**
-         * {@code Beans.normalizePropName} without the memoization: {@link Strings#toCamelCase(String)} plus the
-         * single {@code "class" -> "clazz"} keyword remapping that method applies, computed fresh so an unknown
-         * spelling is never written into Beans' name pools or NameUtil's process-global pool. A copy of
-         * {@code Beans.normalizePropNameUncached} (package-private there, different package here) - keep the two
-         * in sync.
-         *
-         * @param propName the caller-supplied spelling; returned as-is if empty
-         * @return the normalized spelling
-         */
-        private static String normalizePropNameUncached(final String propName) {
-            if (Strings.isEmpty(propName)) {
-                return propName;
-            }
-
-            final String camel = Strings.toCamelCase(propName);
-
-            return "class".equalsIgnoreCase(camel) ? "clazz" : camel;
-        }
-
-        /**
-         * Resolves a tolerant spelling against this bean's bound names by <b>best</b> match: the lowest
-         * {@link #aliasRank} wins and the first entry wins a tie, instead of the first entry any alias rule
-         * accepts (which made {@code "haschildren"} resolve to {@code children} whenever that was reached first).
-         *
-         * <p>Nested paths win over the class-qualified alias: when the best match is the qualified form
-         * ({@code "node.name"} read as {@code Node.name}) but the head segment names a property whose type is a bean
-         * class on which the remainder resolves, {@code null} is returned so {@link #getPropInfoChain(String)} can
-         * handle the path. Names longer than 128 characters (after trimming) never match.</p>
-         *
-         * <p>A copy of {@code Beans.resolveAlias} (private there, different package here; sharing one would need
-         * new public API). Keep the two in sync - they have diverged before. Both decide the nested-path override
-         * with {@code ParserUtil.getBeanInfo(headType).getPropInfo(tail)}, so a tail backed
-         * only by a public field is a nested path for both, and the {@code Beans.getPropGetter} fallback in
-         * {@link #getPropInfo(String)} can no longer re-resolve such a name to the outer property.</p>
-         *
-         * @param propName the caller-supplied spelling
-         * @return the best match, or {@code null}
-         */
-        private PropInfo resolveAlias(final String propName) {
-            // Trim before measuring: the cap is about the length of the name, not of the caller's padding.
-            final String input = propName.trim();
-
-            if (input.length() > 128) {
-                return null;
-            }
-
-            final int dot = input.indexOf(SK._PERIOD);
-            final String head = dot > 0 ? input.substring(0, dot) : null;
-            // computed once per lookup rather than once per candidate inside aliasRank.
-            final String inputWithoutUnderscores = input.indexOf(SK._UNDERSCORE) >= 0 ? input.replace(SK.UNDERSCORE, Strings.EMPTY) : null;
-            PropInfo headProp = null;
-            PropInfo best = null;
-            int bestRank = Integer.MAX_VALUE;
-
-            for (final Map.Entry<String, PropInfo> entry : propInfoMap.entrySet()) { //NOSONAR
-                if (head != null && headProp == null && head.equalsIgnoreCase(entry.getKey())) {
-                    headProp = entry.getValue();
-                }
-
-                final int rank = aliasRank(simpleClassName, input, inputWithoutUnderscores, entry.getKey());
-
-                if (rank != 0 && rank < bestRank) {
-                    best = entry.getValue();
-                    bestRank = rank;
-
-                    if (rank == 1) {
-                        break;
-                    }
-                }
-            }
-
-            if (bestRank == 3 && headProp != null && dot < input.length() - 1) {
-                final Type<?> headType = headProp.type.isCollection() ? headProp.type.elementType() : headProp.type;
-                if (Beans.isBeanClass(headType.javaType()) && ParserUtil.getBeanInfo(headType.reflectType()).getPropInfo(input.substring(dot + 1)) != null) {
-                    return null;
-                }
-            }
-
-            return best;
-        }
-
-        /**
-         * How well the trimmed spelling {@code input} names the property {@code propNameByMethod}: {@code 1}
-         * case-insensitive equal, {@code 2} equal once underscores are removed, {@code 3} the class-qualified form
-         * {@code SimpleClassName.prop}, {@code 4} equal once a get/set/is/has prefix is removed; {@code 0} no match.
-         * A copy of {@code Beans.aliasRank} - keep the two in sync.
-         *
-         * @param simpleClassName the simple name of the class containing the property
-         * @param input the trimmed caller-supplied spelling
-         * @param inputWithoutUnderscores {@code input} with every underscore removed, or {@code null} when it has
-         *        none; computed once per lookup by {@link #resolveAlias(String)}, not once per candidate
-         * @param propNameByMethod the bound property name
-         * @return the rank, {@code 0} for no match
-         */
-        private static int aliasRank(final String simpleClassName, final String input, final String inputWithoutUnderscores, final String propNameByMethod) {
-            if (input.equalsIgnoreCase(propNameByMethod)) {
-                return 1;
-            }
-
-            // The underscore-stripped spelling is computed once per lookup by resolveAlias. Qualified and
-            // accessor-prefixed forms are compared in place, without a temporary String per candidate.
-            if (inputWithoutUnderscores != null && inputWithoutUnderscores.equalsIgnoreCase(propNameByMethod)) {
-                return 2;
-            }
-
-            if (input.length() == (simpleClassName.length() + 1 + propNameByMethod.length()) && input.charAt(simpleClassName.length()) == SK._PERIOD
-                    && input.regionMatches(true, 0, simpleClassName, 0, simpleClassName.length())
-                    && input.regionMatches(true, simpleClassName.length() + 1, propNameByMethod, 0, propNameByMethod.length())) {
-                return 3;
-            }
-
-            if ((input.length() == propNameByMethod.length() + 3 && input.length() > 3
-                    && (input.startsWith(GET) || input.startsWith(SET) || input.startsWith(HAS))
-                    && input.regionMatches(true, 3, propNameByMethod, 0, propNameByMethod.length()))
-                    || (input.length() == propNameByMethod.length() + 2 && input.length() > 2 && input.startsWith(IS)
-                            && input.regionMatches(true, 2, propNameByMethod, 0, propNameByMethod.length()))) {
-                return 4;
-            }
-
-            return 0;
         }
 
         /**
@@ -3316,39 +3489,36 @@ public final class ParserUtil {
             if (propInfoQueue == null) {
                 // A name without a separator can never be a chain. Answer without caching: the tolerant map/bean
                 // paths ask for every unmatched flat key, and each one would otherwise pin an empty list here.
-                if (propName.indexOf(PROP_NAME_SEPARATOR) < 0) {
+                int dot = propName.indexOf(SK._PERIOD);
+
+                if (dot < 0) {
                     return N.emptyList();
                 }
 
-                propInfoQueue = new ArrayList<>();
+                // A missing first segment is common. Leave an arbitrarily long suffix unexamined.
+                PropInfo propInfo = getPropInfo(propName.substring(0, dot));
 
-                final String[] strs = PROP_NAME_SPLITTER.splitToArray(propName);
+                if (propInfo == null) {
+                    return N.emptyList();
+                }
 
-                if (strs.length > 1) {
-                    BeanInfo propBeanInfo = this;
+                propInfoQueue = new ArrayList<>(2);
+                propInfoQueue.add(propInfo);
 
-                    PropInfo propInfo = null;
+                while (dot >= 0) {
+                    // A raw Class loses bindings such as Box<Child>, preventing the next segment from resolving through T.
+                    final Type<?> propType = propInfo.type.isCollection() ? propInfo.type.elementType() : propInfo.type;
+                    final BeanInfo owner = Beans.isBeanClass(propType.javaType()) ? ParserUtil.getBeanInfo(propType.reflectType()) : null;
+                    final int start = dot + 1;
+                    dot = propName.indexOf(SK._PERIOD, start);
+                    propInfo = owner == null ? null : owner.getPropInfo(propName.substring(start, dot < 0 ? propName.length() : dot));
 
-                    for (int i = 0, len = strs.length; i < len; i++) {
-                        propInfo = propBeanInfo == null ? null : propBeanInfo.getPropInfo(strs[i]);
-
-                        if (propInfo == null) {
-                            if (i == 0) {
-                                return N.emptyList(); // return directly because the first part is not valid property/field name of the target bean class.
-                            }
-
-                            propInfoQueue.clear();
-                            break;
-                        }
-
-                        propInfoQueue.add(propInfo);
-
-                        if (i < len - 1) {
-                            // A raw Class loses bindings such as Box<Child>, preventing the next segment from resolving through T.
-                            final Type<?> propType = propInfo.type.isCollection() ? propInfo.type.elementType() : propInfo.type;
-                            propBeanInfo = Beans.isBeanClass(propType.javaType()) ? ParserUtil.getBeanInfo(propType.reflectType()) : null;
-                        }
+                    if (propInfo == null) {
+                        propInfoQueue.clear();
+                        break;
                     }
+
+                    propInfoQueue.add(propInfo);
                 }
 
                 propInfoQueue = N.isEmpty(propInfoQueue) ? N.emptyList() : ImmutableList.wrap(propInfoQueue);
@@ -3387,15 +3557,21 @@ public final class ParserUtil {
          * PropInfo propInfo = beanInfo.readPropInfo(buffer, 0, buffer.length);
          * }</pre>
          *
-         * @param cbuf the character buffer containing the property name
+         * @param cbuf the character buffer containing the property name, or {@code null} for an empty range
          * @param fromIndex the starting index in the buffer (inclusive)
          * @param toIndex the ending index in the buffer (exclusive)
-         * @return the PropInfo if found, {@code null} otherwise
+         * @return the PropInfo if found, or {@code null} for an empty range or unknown name
          * @throws NullPointerException if {@code cbuf} is {@code null} when {@code fromIndex != toIndex}
-         * @throws IndexOutOfBoundsException if the specified range is out of bounds for {@code cbuf}
+         * @throws IndexOutOfBoundsException if {@code cbuf} is non-null and the range falls outside it or is reversed
          */
         @Override
         public PropInfo readPropInfo(final char[] cbuf, final int fromIndex, final int toIndex) {
+            if (cbuf == null && fromIndex == toIndex) {
+                return null;
+            }
+
+            // Validate before subtraction so an overflowing reversed range cannot select a valid name bucket.
+            Objects.checkFromToIndex(fromIndex, toIndex, cbuf.length);
             final int len = toIndex - fromIndex;
 
             if (len == 0) {
@@ -3574,10 +3750,8 @@ public final class ParserUtil {
             classes.add(targetClass);
 
             for (final Class<?> e : classes) {
-                if (N.notEmpty(e.getAnnotations())) {
-                    for (final Annotation anno : e.getAnnotations()) {
-                        annos.put(anno.annotationType(), anno);
-                    }
+                for (final Annotation anno : e.getAnnotations()) {
+                    annos.put(anno.annotationType(), anno);
                 }
             }
 
@@ -3783,8 +3957,6 @@ public final class ParserUtil {
      * @see JsonXmlField
      */
     public static class PropInfo {
-        private static final Pattern JSON_NUMBER_TOKEN = Pattern.compile("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?");
-
         /**
          * The class that declares this property.
          * This is the class where the field or getter method is defined.
@@ -3814,6 +3986,12 @@ public final class ParserUtil {
          * May differ from the general type if custom type mappings are specified.
          */
         public final Type<Object> jsonXmlType;
+
+        // A runtime class loses both explicit formats (Base64Encoded) and generic
+        // value handlers such as a Box<List<Long>> inside a Map or List.
+        final boolean hasNamedJsonXmlHandler;
+        final boolean retainNativeXmlShape;
+        final boolean omitXmlPropertyType;
 
         /**
          * The Type object specifically for database operations.
@@ -3850,11 +4028,11 @@ public final class ParserUtil {
          */
         public final Method setMethod;
 
+        /** The field or setter's actual Java parameter type, which a configured conversion type need not match. */
+        final Class<?> writeClass;
+
         final VarHandle fieldHandle;
         private final boolean isFieldVolatile;
-
-        //    final MethodHandle getMethodHandle;
-        //    final MethodHandle setMethodHandle;
 
         /**
          * Indicates whether the field is accessible for direct read access.
@@ -3871,18 +4049,13 @@ public final class ParserUtil {
         final boolean isFieldHandleGettable;
         final boolean isFieldHandleSettable;
 
-        //    final boolean isMethodHandleGettable;
-        //    final boolean isMethodHandleSettable;
-
         /**
          * Array of JSON name tags for custom JSON field naming.
          */
         final JsonNameTag[] jsonNameTags;
 
-        /**
-         * Array of XML name tags for custom XML element/attribute naming.
-         */
-        final XmlNameTag[] xmlNameTags;
+        private final String xmlTypeName;
+        private volatile XmlNameTag[] xmlNameTags;
 
         /**
          * The date format pattern for formatting/parsing date values.
@@ -4121,7 +4294,7 @@ public final class ParserUtil {
             this.field = field;
             this.name = propName;
             final String[] rawAliases = getAliases(field);
-            this.aliases = N.isEmpty(rawAliases) ? ImmutableList.empty() : ImmutableList.wrap(N.toList(rawAliases));
+            this.aliases = N.isEmpty(rawAliases) ? ImmutableList.empty() : ImmutableList.wrap(Arrays.asList(rawAliases));
 
             this.getMethod = getMethod;
             this.setMethod = setMethod;
@@ -4131,8 +4304,6 @@ public final class ParserUtil {
 
             this.fieldHandle = unreflect(declaringClass, field);
             isFieldVolatile = field != null && Modifier.isVolatile(field.getModifiers());
-            //    this.getMethodHandle = unreflect(declaringClass, getMethod);
-            //    this.setMethodHandle = unreflect(declaringClass, setMethod);
 
             final boolean isAccessFieldByMethod = annotations.containsKey(AccessFieldByMethod.class) || classAnnotations.containsKey(AccessFieldByMethod.class);
 
@@ -4159,26 +4330,39 @@ public final class ParserUtil {
 
             final java.lang.reflect.Type rawGenericPropType = field != null ? field.getGenericType()
                     : ((!isByBuilder && setMethod != null) || getMethod == null ? setMethod.getGenericParameterTypes()[0] : getMethod.getGenericReturnType());
-            final Class<?> propClass = rawClassOf(resolvePropertyType(rawGenericPropType, typeParamArgMap));
+            final java.lang.reflect.Type resolvedPropType = resolvePropertyType(rawGenericPropType, typeParamArgMap);
+            final Class<?> propClass = ReflectiveTypes.rawClassOf(resolvedPropType);
 
-            final String annoTypeStr = getAnnoType(this.field, propClass, jsonXmlConfig);
-            final String jsonXmlAnnoTypeStr = getJsonXmlAnnoType(this.field, propClass, jsonXmlConfig);
-            final String dbAnnoTypeStr = getDBAnnoType(propClass);
+            // Resolving @Type can instantiate and register a custom handler. Do it once for
+            // the property, even when all three views use it.
+            final com.landawn.abacus.annotation.Type typeAnno = getAnnotation(com.landawn.abacus.annotation.Type.class);
+            final String typeName = typeAnno == null ? null : getTypeName(typeAnno, propClass);
+            final Scope scope = typeAnno == null ? Scope.ALL : typeAnno.scope();
+            final String generalName = scope == Scope.PERSISTENCE ? null : typeName;
+            final String jsonXmlName = getJsonXmlTypeName(propClass, jsonXmlConfig);
+            final String annoTypeStr = generalName == null ? jsonXmlName : generalName;
+            final String jsonXmlAnnoTypeStr = jsonXmlName == null ? generalName : jsonXmlName;
+            final String dbAnnoTypeStr = scope == Scope.SERIALIZATION ? null : typeName;
 
-            type = getType(annoTypeStr, this.field, this.getMethod, this.setMethod, declaringClass, typeParamArgMap);
-            jsonXmlType = Objects.equals(jsonXmlAnnoTypeStr, annoTypeStr) ? type
-                    : getType(jsonXmlAnnoTypeStr, this.field, this.getMethod, this.setMethod, declaringClass, typeParamArgMap);
+            type = getType(annoTypeStr, resolvedPropType);
+            jsonXmlType = Objects.equals(jsonXmlAnnoTypeStr, annoTypeStr) ? type : getType(jsonXmlAnnoTypeStr, resolvedPropType);
+            final boolean container = jsonXmlType.isCollection() || jsonXmlType.isMap() || jsonXmlType.isObjectArray() || jsonXmlType.isOptionalOrNullable()
+                    || Holder.class.equals(jsonXmlType.javaType()) || Sheet.class.equals(jsonXmlType.javaType());
+            hasNamedJsonXmlHandler = (jsonXmlAnnoTypeStr != null || container) && TypeFactory.containsNamedValueHandler(jsonXmlType);
+            // Application handlers registered by class keep their native XML shape.
+            // Explicit names and type-dependent formats need the whole schema.
+            retainNativeXmlShape = hasNamedJsonXmlHandler && jsonXmlAnnoTypeStr == null && !TypeFactory.needsDeclaredValueType(jsonXmlType, false);
+            xmlTypeName = jsonXmlType.name();
+            omitXmlPropertyType = hasNamedJsonXmlHandler && !retainNativeXmlShape || container && xmlTypeName.indexOf('?') >= 0
+                    || TypeFactory.needsDeclaredValueType(jsonXmlType, true);
             dbType = Objects.equals(dbAnnoTypeStr, annoTypeStr) ? type
-                    : (Objects.equals(dbAnnoTypeStr, jsonXmlAnnoTypeStr) ? jsonXmlType
-                            : getType(dbAnnoTypeStr, this.field, this.getMethod, this.setMethod, declaringClass, typeParamArgMap));
+                    : (Objects.equals(dbAnnoTypeStr, jsonXmlAnnoTypeStr) ? jsonXmlType : getType(dbAnnoTypeStr, resolvedPropType));
 
             clazz = type.javaType();
             final Class<?> jsonXmlClass = jsonXmlType.javaType();
 
-            final String rawCustomFieldName = getCustomFieldName(field);
-            customFieldName = Strings.isEmpty(rawCustomFieldName) ? null : rawCustomFieldName;
-            jsonNameTags = getJsonNameTags(propName, field);
-            xmlNameTags = getXmlNameTags(propName, field, jsonXmlType.name(), false);
+            customFieldName = getCustomFieldName(field);
+            jsonNameTags = buildJsonNameTags(policyNames(propName, customFieldName));
 
             final String timeZoneStr = Strings.trim(getTimeZone(field, jsonXmlConfig));
             // The class-level dateFormat applies to date/time properties only. propFuncMap also holds String/long/Long
@@ -4317,6 +4501,16 @@ public final class ParserUtil {
             canSetFieldByGetMethod = Beans.isRegisteredXmlBindingClass(declaringClass) && getMethod != null
                     && (Map.class.isAssignableFrom(getMethod.getReturnType()) || Collection.class.isAssignableFrom(getMethod.getReturnType()));
 
+            // A learned conversion must still accept everything a direct assignment would. Use the setter's
+            // exact parameter (including for bridge overloads) and avoid cloning its parameter array on each write.
+            if (isFieldSettable) {
+                writeClass = field.getType();
+            } else if (setMethod != null) {
+                writeClass = setMethod.getParameterTypes()[0];
+            } else {
+                writeClass = field != null && !canSetFieldByGetMethod ? field.getType() : clazz;
+            }
+
             // A method-only property must not reach the final field.set fallback just because its setter is absent.
             // Constructor/builder slots and supported getter-bound collections still provide valid write paths.
             isReadOnlyProperty = (field == null || isAccessFieldByMethod) && setMethod == null && !canSetFieldByGetMethod && !isImmutableBean;
@@ -4336,10 +4530,26 @@ public final class ParserUtil {
             this.isImmutableBean = isImmutableBean;
         }
 
+        // Match BeanInfo.xmlNameTags(). Reuse the names resolved at metadata construction,
+        // including custom annotations and naming policies, without querying the field again.
+        final XmlNameTag xmlNameTag(final int index) {
+            XmlNameTag[] tags = xmlNameTags;
+            if (tags == null) {
+                final String[] names = new String[jsonNameTags.length];
+                for (int i = 0; i < names.length; i++) {
+                    names[i] = jsonNameTags[i].text;
+                }
+                tags = buildXmlNameTags(names, xmlTypeName, false);
+                xmlNameTags = tags;
+            }
+            return tags[index];
+        }
+
         /**
-         * Returns {@code true} if {@link #setPropValue(Object, Object)} cannot write this property (either because
-         * it is read-only on a mutable bean, or because this bean is immutable and has no constructor parameter or
-         * builder setter for this property).
+         * Checks whether this property is read-only on a mutable bean or lacks a constructor parameter
+         * or builder setter on an immutable bean.
+         *
+         * @return {@code true} if {@link #setPropValue(Object, Object)} cannot write this property
          */
         public boolean isSkippedOnWrite() {
             return isReadOnlyProperty || (isImmutableBean && (isByBuilder ? setMethod == null : fieldOrder < 0));
@@ -4394,6 +4604,8 @@ public final class ParserUtil {
          * @return the property value, cast to type T (may be {@code null})
          * @throws IndexOutOfBoundsException if this property belongs to an immutable bean, {@code obj} is an {@code Object[]}
          *         constructor-argument buffer, {@code fieldOrder >= 0}, and {@code obj.length <= fieldOrder}
+         * @throws UnsupportedOperationException if there is no getter and the field cannot be read directly,
+         *         for example when {@link AccessFieldByMethod} requires a getter
          * @throws RuntimeException if the target is incompatible with this property, or reading its field or invoking its getter
          *         throws an exception
          */
@@ -4407,9 +4619,14 @@ public final class ParserUtil {
                 if (isFieldHandleGettable) {
                     // VarHandle's access mode overrides the field modifier: plain get loses volatile read semantics.
                     return (T) (isFieldVolatile ? fieldHandle.getVolatile(obj) : fieldHandle.get(obj));
-                } else {
-                    return (T) (isFieldGettable ? field.get(obj) : getMethod.invoke(obj));
+                } else if (isFieldGettable) {
+                    return (T) field.get(obj);
+                } else if (getMethod == null) {
+                    throw new UnsupportedOperationException("Property '" + name + "' of class " + ClassUtil.getCanonicalClassName(declaringClass)
+                            + " cannot be read (no permitted field read or getter)");
                 }
+
+                return (T) getMethod.invoke(obj);
             } catch (final Exception e) {
                 throw ExceptionUtil.toRuntimeException(e, true);
             }
@@ -4445,15 +4662,20 @@ public final class ParserUtil {
          * </ol>
          *
          * <p>For a builder-based immutable bean {@code obj} is the builder instance, so the value is routed to the
-         * <i>builder's</i> setter. A property whose builder declares no setter is silently skipped - the bean's own
-         * field cannot be written into the builder, and the builder author chose not to accept that property.</p>
+         * <i>builder's</i> setter. A property whose builder declares no setter is silently skipped before any
+         * conversion or raw JSON serialization. The same applies to a derived property with no constructor slot.</p>
          *
          * <p>For a constructor-based immutable bean, {@code obj} holds constructor arguments. Values already
          * accepted by the constructor, including unboxing followed by primitive widening, are retained; other
          * values use the same configured-type conversion as mutable properties. A {@code null} uses the property's
          * default value, so primitive constructor arguments remain valid.</p>
          * <p>A resolved generic property is converted to its bound type when needed, even when its erased
-         * field or setter parameter would accept the original value as {@code Object}.</p>
+         * field or setter parameter would accept the original value as {@code Object}. Otherwise a value
+         * directly assignable to the member retains its type, even after repeated inputs that require conversion.
+         * Reflective writes to a primitive {@code double} widen a {@link Float} exactly. Generated accessors
+         * require the matching wrapper and use the configured conversion, which preserves the float's
+         * canonical decimal value for a {@code double} property. Exceptions thrown by the setter propagate
+         * without a second invocation.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4474,8 +4696,13 @@ public final class ParserUtil {
          */
         @SuppressFBWarnings
         public void setPropValue(final Object obj, Object propValue) throws UnsupportedOperationException, RuntimeException {
-            if (isReadOnlyProperty) {
-                throw new UnsupportedOperationException(readOnlyMessage());
+            if (isSkippedOnWrite()) {
+                if (isReadOnlyProperty) {
+                    throw new UnsupportedOperationException(readOnlyMessage());
+                }
+
+                // The builder or constructor omits this property. Even normalizing a raw value can run user code.
+                return;
             }
 
             if (isJsonRawValue && propValue != null && !clazz.isAssignableFrom(propValue.getClass())) {
@@ -4484,29 +4711,15 @@ public final class ParserUtil {
 
             propValue = resolvedGenericValue(this, propValue);
 
-            if (isImmutableBean) {
-                if (!isByBuilder) {
-                    if (fieldOrder >= 0) {
-                        ((Object[]) obj)[fieldOrder] = constructorArgument(this, propValue);
-                    }
-                    return;
-                }
-
-                if (setMethod == null) {
-                    // `obj` is the BUILDER and the builder declares no setter for this property, so the value has
-                    // nowhere to go: every writer below ends up at `field`, which belongs to the BEAN, and writing it
-                    // into the builder throws ("Can not set final ... field Bean.x to Bean$Builder"). The builder
-                    // author chose not to accept this property, so skip it - the same thing the parsers do for a
-                    // value the target cannot take (ignoreUnmatchedProperty defaults to true), and what keeps
-                    // fromJson(toJson(bean)), mapToBean(beanToMap(bean)) and copyAs(bean, sameClass) working for a
-                    // bean whose builder omits a property the bean itself still serializes.
-                    return;
-                }
+            if (isImmutableBean && !isByBuilder) {
+                ((Object[]) obj)[fieldOrder] = constructorArgument(this, propValue);
+                return;
             }
 
             propValue = propValue == null ? type.defaultValue() : propValue;
 
-            if (failureCountForSetProp > 100 && propValue != null && !clazz.isInstance(propValue) && !acceptsPrimitiveArgument(clazz, propValue.getClass())) {
+            if (failureCountForSetProp > 100 && propValue != null && !writeClass.isInstance(propValue)
+                    && !acceptsPrimitiveArgument(writeClass, propValue.getClass())) {
                 // Review 2026-11-28 (owner decision): convert to the Java type (type: @Type first), not jsonXmlType - the two
                 // differ only when @Type and @JsonXmlField(type) disagree, and then jsonXmlType names the JSON/XML text type.
                 propValue = N.convert(propValue, type);
@@ -4554,8 +4767,8 @@ public final class ParserUtil {
                     throw ExceptionUtil.toRuntimeException(e, true);
                 } catch (final Exception e) {
                     if (obj != null && (setMethod != null ? setMethod.getDeclaringClass().isInstance(obj) : declaringClass.isInstance(obj))
-                            && (propValue == null ? !clazz.isPrimitive()
-                                    : (clazz.isInstance(propValue) || acceptsPrimitiveArgument(clazz, propValue.getClass())))) {
+                            && (propValue == null ? !writeClass.isPrimitive()
+                                    : (writeClass.isInstance(propValue) || acceptsPrimitiveArgument(writeClass, propValue.getClass())))) {
                         throw ExceptionUtil.toRuntimeException(e, true);
                     }
 
@@ -4609,8 +4822,7 @@ public final class ParserUtil {
          * @throws RuntimeException if conversion to the resolved type fails
          */
         private static Object resolvedGenericValue(final PropInfo propInfo, final Object value) throws RuntimeException {
-            if (value == null || propInfo.clazz.isPrimitive() || propInfo.clazz.isInstance(value)
-                    || (propInfo.isImmutableBean && (propInfo.isByBuilder ? propInfo.setMethod == null : propInfo.fieldOrder < 0))) {
+            if (value == null || propInfo.clazz.isPrimitive() || propInfo.clazz.isInstance(value)) {
                 return value;
             }
 
@@ -4621,7 +4833,7 @@ public final class ParserUtil {
                 erasedClass = propInfo.field.getType();
                 genericType = propInfo.field.getGenericType();
             } else if (propInfo.setMethod != null) {
-                erasedClass = propInfo.setMethod.getParameterTypes()[0];
+                erasedClass = propInfo.writeClass;
                 genericType = propInfo.setMethod.getGenericParameterTypes()[0];
             } else {
                 return value;
@@ -5049,8 +5261,7 @@ public final class ParserUtil {
                             }
 
                             if (propInfo.isLongDateFormat) {
-                                final org.joda.time.DateTime dt = new org.joda.time.DateTime(Numbers.toLong(strValue));
-                                return dt.getZone().equals(propInfo.jodaDTFH.dtz) ? dt : dt.withZone(propInfo.jodaDTFH.dtz);
+                                return new org.joda.time.DateTime(Numbers.toLong(strValue), propInfo.jodaDTFH.dtz);
                             } else {
                                 return propInfo.jodaDTFH.dtf.parseDateTime(strValue);
                             }
@@ -5074,13 +5285,7 @@ public final class ParserUtil {
                             }
 
                             if (propInfo.isLongDateFormat) {
-                                final org.joda.time.MutableDateTime dt = new org.joda.time.MutableDateTime(Numbers.toLong(strValue));
-
-                                if (!propInfo.jodaDTFH.dtz.equals(dt.getZone())) {
-                                    dt.setZone(propInfo.jodaDTFH.dtz);
-                                }
-
-                                return dt;
+                                return new org.joda.time.MutableDateTime(Numbers.toLong(strValue), propInfo.jodaDTFH.dtz);
                             } else {
                                 return propInfo.jodaDTFH.dtf.parseMutableDateTime(strValue);
                             }
@@ -5098,6 +5303,32 @@ public final class ParserUtil {
                 }
             } catch (final Throwable e) {
                 // ignore.
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private DateTimeReaderWriter<Object> dateTimeHandler(final Class<?> valueClass) {
+            final DateTimeReaderWriter<?> handler = propFuncMap.get(valueClass);
+            if (handler == null) {
+                throw new UnsupportedOperationException("Cannot apply date format '" + dateFormat + "' to " + ClassUtil.getCanonicalClassName(valueClass)
+                        + " property " + ClassUtil.getCanonicalClassName(declaringClass) + "." + name);
+            }
+
+            return (DateTimeReaderWriter<Object>) handler;
+        }
+
+        private String formattedDateText(final DateTimeReaderWriter<Object> handler, final Object value, final Class<?> valueClass) throws IOException {
+            // A field-level date format on String preserves the supplied text. Avoid copying it into a temporary writer.
+            if (valueClass == String.class) {
+                return (String) value;
+            }
+
+            final BufferedJsonWriter formatted = Objectory.createBufferedJsonWriter();
+            try {
+                handler.write(this, value, formatted);
+                return formatted.toString();
+            } finally {
+                Objectory.recycle(formatted);
             }
         }
 
@@ -5159,16 +5390,7 @@ public final class ParserUtil {
                 throws UnsupportedOperationException, IllegalArgumentException, DateTimeException, ArithmeticException, ParsingException, RuntimeException {
             if (hasFormat) {
                 if (dateFormat != null) {
-                    final Class<?> jsonXmlClass = jsonXmlType.javaType();
-                    final DateTimeReaderWriter<?> func = propFuncMap.get(jsonXmlClass);
-
-                    if (func == null) {
-                        throw new UnsupportedOperationException("'DateFormat' annotation for field: " + field
-                                + " is only supported for types: java.util.Date/Calendar, java.sql.Date/Time/Timestamp, java.time.LocalDateTime/LocalDate/LocalTime/ZonedDateTime, not supported for: "
-                                + ClassUtil.getCanonicalClassName(jsonXmlClass));
-                    }
-
-                    return func.read(this, strValue);
+                    return dateTimeHandler(jsonXmlType.javaType()).read(this, strValue);
                 } else {
                     // Date-format readers in propFuncMap each null-check strValue. NumberFormat.parse(null)
                     // does not — it NPEs. JSON literal null deserializes to a Java null string here, so
@@ -5253,15 +5475,7 @@ public final class ParserUtil {
                 } else if (dateFormat != null) {
                     final boolean isQuote = (config != null) && (config.getStringQuotation() != 0);
                     final Class<?> jsonXmlClass = jsonXmlType.javaType();
-
-                    @SuppressWarnings("rawtypes")
-                    final DateTimeReaderWriter func = propFuncMap.get(jsonXmlClass);
-
-                    if (func == null) {
-                        throw new UnsupportedOperationException("'DateFormat' annotation for field: " + field
-                                + " is only supported for types: java.util.Date/Calendar, java.sql.Date/Time/Timestamp, java.time.LocalDateTime/LocalDate/LocalTime/ZonedDateTime, not supported for: "
-                                + ClassUtil.getCanonicalClassName(jsonXmlClass));
-                    }
+                    final DateTimeReaderWriter<Object> func = dateTimeHandler(jsonXmlClass);
 
                     if (isLongDateFormat && !String.class.equals(jsonXmlClass)) {
                         final boolean quoteEpoch = config instanceof JsonSerConfig && isQuote;
@@ -5273,26 +5487,13 @@ public final class ParserUtil {
                             writer.write(config.getStringQuotation());
                         }
                     } else if ((config instanceof JsonSerConfig && isQuote) || config instanceof XmlSerConfig) {
-                        // Formatters write literal text; their quotes, backslashes and controls must
-                        // pass through the same escaping as other JSON strings - and, for XML, their
-                        // markup characters must be escaped as entities. Writing the formatted text raw
-                        // produced XML this library's own parser rejects: a String property carrying a
-                        // dateFormat and the value "a<b>&c" was emitted as <value>a<b>&c</value>, while
-                        // the same property without the annotation is correctly written as
-                        // <value>a&lt;b&gt;&amp;c</value>.
-                        // JSON with stringQuotation == 0 deliberately stays on the raw branch below -
-                        // ParserDateFormatTest.quotationModesAndXmlKeepTheirConventions pins that.
-                        final BufferedJsonWriter formatted = Objectory.createBufferedJsonWriter();
-                        try {
-                            func.write(this, x, formatted);
-                            final String formattedText = formatted.toString();
-                            if (config instanceof XmlSerConfig) {
-                                AbstractXmlParser.checkXmlText(formattedText, "Property", name);
-                            }
-                            STRING_TYPE.serializeTo(writer, formattedText, config);
-                        } finally {
-                            Objectory.recycle(formatted);
+                        // Formatted text may contain quotes, controls or markup. Escape it once in the destination format.
+                        // Unquoted JSON deliberately stays on the raw branch below.
+                        final String formattedText = formattedDateText(func, x, jsonXmlClass);
+                        if (config instanceof XmlSerConfig) {
+                            AbstractXmlParser.checkXmlText(formattedText, "Property", name);
                         }
+                        STRING_TYPE.serializeTo(writer, formattedText, config);
                     } else {
                         if (isQuote) {
                             writer.write(config.getStringQuotation());
@@ -5306,7 +5507,7 @@ public final class ParserUtil {
                     final String formatted = numberFormatTL.get().format(x);
                     // Grouping separators, affixes and leading zeroes are legal DecimalFormat output,
                     // but not JSON numbers. Use the normal string writer for quoting and escaping.
-                    if (config instanceof JsonSerConfig && !JSON_NUMBER_TOKEN.matcher(formatted).matches()) {
+                    if (config instanceof JsonSerConfig && !isJsonNumber(formatted)) {
                         STRING_TYPE.serializeTo(writer, formatted, config);
                     } else if (config instanceof XmlSerConfig) {
                         // A pattern affix is literal text (e.g. "'<'0.00" or "'R&D '0"); written raw it made the XML
@@ -5380,19 +5581,19 @@ public final class ParserUtil {
         private Map<Class<? extends Annotation>, Annotation> getAnnotations() {
             final Map<Class<? extends Annotation>, Annotation> annos = new HashMap<>();
 
-            if (field != null && N.notEmpty(field.getAnnotations())) {
+            if (field != null) {
                 for (final Annotation anno : field.getAnnotations()) {
                     annos.put(anno.annotationType(), anno);
                 }
             }
 
-            if (getMethod != null && N.notEmpty(getMethod.getAnnotations())) {
+            if (getMethod != null) {
                 for (final Annotation anno : getMethod.getAnnotations()) {
                     annos.put(anno.annotationType(), anno);
                 }
             }
 
-            if (setMethod != null && N.notEmpty(setMethod.getAnnotations())) {
+            if (setMethod != null) {
                 for (final Annotation anno : setMethod.getAnnotations()) {
                     annos.put(anno.annotationType(), anno);
                 }
@@ -5401,43 +5602,18 @@ public final class ParserUtil {
             return annos;
         }
 
-        /**
-         * Gets the annotated type name for general serialization.
-         *
-         * @param field the declared field for the property being serialized
-         * @param propClass the property class
-         * @param jsonXmlConfig the optional JSON/XML serialization configuration
-         * @return the type name or {@code null} if not specified
-         * @throws IllegalArgumentException if the {@code @Type} or {@code @JsonXmlField} annotation names a type with surrounding whitespace or a type class without a
-         *         usable constructor
-         */
-        @SuppressWarnings("unused")
-        private String getAnnoType(final Field field, final Class<?> propClass, final JsonXmlConfig jsonXmlConfig) throws IllegalArgumentException {
-            final com.landawn.abacus.annotation.Type typeAnno = getAnnotation(com.landawn.abacus.annotation.Type.class);
-
-            if (typeAnno != null && (typeAnno.scope() == Scope.ALL || typeAnno.scope() == Scope.SERIALIZATION)) {
-                final String typeName = getTypeName(typeAnno, propClass);
-
-                if (Strings.isNotEmpty(typeName)) {
-                    return typeName;
-                }
-            }
-
+        private String getJsonXmlTypeName(final Class<?> propClass, final JsonXmlConfig jsonXmlConfig) {
             final JsonXmlField jsonXmlFieldAnno = getAnnotation(JsonXmlField.class);
 
-            if (jsonXmlFieldAnno != null) {
-                if (Strings.isNotEmpty(jsonXmlFieldAnno.type())) {
-                    final String rawType = jsonXmlFieldAnno.type();
-                    if (!rawType.equals(Strings.strip(rawType))) {
-                        throw new IllegalArgumentException("Type name: \"" + rawType + "\" must not start or end with any whitespace for field: " + field);
-                    }
-                    return rawType;
-                } else if (propClass.isEnum()) {
-                    return ClassUtil.getCanonicalClassName(propClass) + "(" + getEnumerated(field, jsonXmlConfig).name() + ")";
+            if (jsonXmlFieldAnno != null && Strings.isNotEmpty(jsonXmlFieldAnno.type())) {
+                final String rawType = jsonXmlFieldAnno.type();
+                if (!rawType.equals(Strings.strip(rawType))) {
+                    throw new IllegalArgumentException("Type name: \"" + rawType + "\" must not start or end with any whitespace for field: " + field);
                 }
+                return rawType;
             }
 
-            if (jsonXmlConfig != null && propClass.isEnum()) {
+            if ((jsonXmlFieldAnno != null || jsonXmlConfig != null) && propClass.isEnum()) {
                 return ClassUtil.getCanonicalClassName(propClass) + "(" + getEnumerated(field, jsonXmlConfig).name() + ")";
             }
 
@@ -5445,73 +5621,7 @@ public final class ParserUtil {
         }
 
         /**
-         * Gets the annotated type name specifically for JSON/XML serialization.
-         *
-         * @param field the declared field for the property being serialized
-         * @param propClass the property class
-         * @param jsonXmlConfig the optional JSON/XML serialization configuration
-         * @return the type name or {@code null} if not specified
-         * @throws IllegalArgumentException if the {@code @Type} or {@code @JsonXmlField} annotation names a type with surrounding whitespace or a type class without a
-         *         usable constructor
-         */
-        @SuppressWarnings("unused")
-        private String getJsonXmlAnnoType(final Field field, final Class<?> propClass, final JsonXmlConfig jsonXmlConfig) throws IllegalArgumentException {
-            final JsonXmlField jsonXmlFieldAnno = getAnnotation(JsonXmlField.class);
-
-            if (jsonXmlFieldAnno != null) {
-                if (Strings.isNotEmpty(jsonXmlFieldAnno.type())) {
-                    final String rawType = jsonXmlFieldAnno.type();
-                    if (!rawType.equals(Strings.strip(rawType))) {
-                        throw new IllegalArgumentException("Type name: \"" + rawType + "\" must not start or end with any whitespace for field: " + field);
-                    }
-                    return rawType;
-                } else if (propClass.isEnum()) {
-                    return ClassUtil.getCanonicalClassName(propClass) + "(" + getEnumerated(field, jsonXmlConfig).name() + ")";
-                }
-            }
-
-            if (jsonXmlConfig != null && propClass.isEnum()) {
-                return ClassUtil.getCanonicalClassName(propClass) + "(" + getEnumerated(field, jsonXmlConfig).name() + ")";
-            }
-
-            final com.landawn.abacus.annotation.Type typeAnno = getAnnotation(com.landawn.abacus.annotation.Type.class);
-
-            if (typeAnno != null && (typeAnno.scope() == Scope.ALL || typeAnno.scope() == Scope.SERIALIZATION)) {
-                final String typeName = getTypeName(typeAnno, propClass);
-
-                if (Strings.isNotEmpty(typeName)) {
-                    return typeName;
-                }
-            }
-
-            return null;
-        }
-
-        /**
-         * Gets the annotated type name for database operations.
-         *
-         * @param propClass the property class
-         * @return the type name or {@code null} if not specified
-         * @throws IllegalArgumentException if the {@code @Type} annotation names a type with surrounding whitespace or a type class without a
-         *         usable constructor
-         */
-        @SuppressWarnings("unused")
-        private String getDBAnnoType(final Class<?> propClass) throws IllegalArgumentException {
-            final com.landawn.abacus.annotation.Type typeAnno = getAnnotation(com.landawn.abacus.annotation.Type.class);
-
-            if (typeAnno != null && (typeAnno.scope() == Scope.ALL || typeAnno.scope() == Scope.PERSISTENCE)) {
-                final String typeName = getTypeName(typeAnno, propClass);
-
-                if (Strings.isNotEmpty(typeName)) {
-                    return typeName;
-                }
-            }
-
-            return null;
-        }
-
-        /**
-         * @throws IllegalArgumentException if an explicit type name has surrounding whitespace or the type handler lacks a required no-argument constructor
+         * @throws IllegalArgumentException if the name is padded, the handler cannot be constructed or its name conflicts with another handler
          */
         private String getTypeName(final com.landawn.abacus.annotation.Type typeAnno, final Class<?> propClass) throws IllegalArgumentException {
             @SuppressWarnings("deprecation")
@@ -5525,28 +5635,16 @@ public final class ParserUtil {
             final Class<? extends Type> typeClass = typeAnno.clazz();
 
             if (typeClass != null && !typeClass.equals(Type.class)) {
-                Type<?> localType = null;
                 @SuppressWarnings("rawtypes")
-                Constructor<? extends Type> constructor = null;
+                final Constructor<? extends Type> namedConstructor = typeName.isPresent() ? ClassUtil.getDeclaredConstructor(typeClass, String.class) : null;
+                final Type<?> localType;
 
-                if (typeName.isPresent()) {
-                    constructor = ClassUtil.getDeclaredConstructor(typeClass, String.class);
-
-                    if (constructor != null) {
-                        ClassUtil.setAccessibleQuietly(constructor, true);
-                        localType = ClassUtil.invokeConstructor(constructor, typeName.get());
-                    } else {
-                        constructor = ClassUtil.getDeclaredConstructor(typeClass);
-
-                        if (constructor == null) {
-                            throw new IllegalArgumentException("No default constructor found in type class: " + typeClass);
-                        }
-
-                        ClassUtil.setAccessibleQuietly(constructor, true);
-                        localType = ClassUtil.invokeConstructor(constructor);
-                    }
+                if (namedConstructor != null) {
+                    ClassUtil.setAccessibleQuietly(namedConstructor, true);
+                    localType = ClassUtil.invokeConstructor(namedConstructor, typeName.get());
                 } else {
-                    constructor = ClassUtil.getDeclaredConstructor(typeClass);
+                    @SuppressWarnings("rawtypes")
+                    final Constructor<? extends Type> constructor = ClassUtil.getDeclaredConstructor(typeClass);
 
                     if (constructor == null) {
                         throw new IllegalArgumentException("No default constructor found in type class: " + typeClass);
@@ -5556,13 +5654,7 @@ public final class ParserUtil {
                     localType = ClassUtil.invokeConstructor(constructor);
                 }
 
-                try {
-                    TypeFactory.registerType(localType);
-                } catch (final Exception e) {
-                    // ignore.
-                }
-
-                return localType.name();
+                return TypeFactory.registerAnnotatedType(localType);
             } else if (typeName.isPresent()) {
                 return typeName.get();
             } else if (propClass.isEnum()) {
@@ -5573,28 +5665,9 @@ public final class ParserUtil {
             return null;
         }
 
-        @SuppressWarnings({ "unused", "unchecked" })
-        private <T> Type<T> getType(final String annoType, final Field field, final Method getMethod, final Method setMethod, final Class<?> beanClass,
-                final Map<TypeVariable<?>, java.lang.reflect.Type> typeParamArgMap) {
+        private <T> Type<T> getType(final String annoType, final java.lang.reflect.Type resolvedPropType) {
             if (Strings.isEmpty(annoType)) {
-                java.lang.reflect.Type genericType = field != null ? field.getGenericType()
-                        : ((!isByBuilder && setMethod != null) || getMethod == null ? setMethod.getGenericParameterTypes()[0]
-                                : getMethod.getGenericReturnType());
-
-                if (genericType instanceof Class<?> cls) {
-                    return (Type<T>) Type.of(cls);
-                } else if ((genericType instanceof TypeVariable) && typeParamArgMap.containsKey(genericType)) {
-                    return getType(genericType, typeParamArgMap);
-                } else if (genericType instanceof GenericArrayType genericArrayType) {
-                    return getType(genericArrayType, typeParamArgMap);
-                } else if (genericType instanceof ParameterizedType parameterizedType) {
-                    return getType(parameterizedType, typeParamArgMap);
-                } else {
-                    final String parameterizedTypeName = field != null ? ClassUtil.getParameterizedTypeNameByField(field)
-                            : ClassUtil.getParameterizedTypeNameByMethod(((!isByBuilder && setMethod != null) || getMethod == null) ? setMethod : getMethod);
-
-                    return Type.of(parameterizedTypeName);
-                }
+                return Type.of(resolvedPropType);
             } else {
                 Type<T> localType = null;
                 RuntimeException lookupFailure = null;
@@ -5605,7 +5678,7 @@ public final class ParserUtil {
                     lookupFailure = e;
                 }
 
-                final String pkgName = ClassUtil.getPackageName(beanClass);
+                final String pkgName = ClassUtil.getPackageName(declaringClass);
                 if ((localType == null || containsUnresolvedObjectType(localType, annoType)) && Strings.isNotEmpty(pkgName)) {
                     final StringBuilder sb = new StringBuilder(annoType.length() + pkgName.length() + 1);
                     int start = 0;
@@ -5694,26 +5767,15 @@ public final class ParserUtil {
                     }
                 }
             }
-            // Bug fix: for List<T>, Set<T>, arrays, etc. elementType() is the same handler as a parameter type. Visiting
-            // it again doubled the work per nesting level (2^depth visits of the same leaf).
-            final Type<?> elementType = type.elementType();
-            return elementType != null && !containsSame(parameterTypes, elementType) && containsUnresolvedObjectType(elementType, elementType.name());
-        }
-
-        private static boolean containsSame(final List<Type<?>> types, final Type<?> type) {
-            for (final Type<?> t : types) {
-                if (t == type) {
-                    return true;
-                }
-            }
-            return false;
+            final Type<?> elementType = distinctElementType(type, parameterTypes);
+            return elementType != null && containsUnresolvedObjectType(elementType, elementType.name());
         }
 
         // Keep structural generic metadata when substituting bean property variables. Rendering a
         // name here erases bean component arguments before TypeFactory can preserve them.
         private static java.lang.reflect.Type resolvePropertyType(final java.lang.reflect.Type source,
                 final Map<TypeVariable<?>, java.lang.reflect.Type> resolvedVariables) {
-            return resolvePropertyType(source, resolvedVariables, new HashSet<>());
+            return source instanceof Class<?> ? source : resolvePropertyType(source, resolvedVariables, new HashSet<>());
         }
 
         private static java.lang.reflect.Type resolvePropertyType(final java.lang.reflect.Type source,
@@ -5729,15 +5791,10 @@ public final class ParserUtil {
                 final java.lang.reflect.Type owner = parameterizedType.getOwnerType();
                 final java.lang.reflect.Type resolvedOwner = owner == null ? null : resolvePropertyType(owner, resolvedVariables, resolvingVariables);
                 final java.lang.reflect.Type[] arguments = parameterizedType.getActualTypeArguments();
-                final java.lang.reflect.Type[] resolvedArguments = new java.lang.reflect.Type[arguments.length];
-                boolean changed = resolvedOwner != owner;
+                final java.lang.reflect.Type[] resolvedArguments = resolvePropertyTypes(arguments, resolvedVariables, resolvingVariables);
 
-                for (int i = 0; i < arguments.length; i++) {
-                    resolvedArguments[i] = resolvePropertyType(arguments[i], resolvedVariables, resolvingVariables);
-                    changed |= resolvedArguments[i] != arguments[i];
-                }
-
-                return changed ? new ResolvedParameterizedType(resolvedOwner, parameterizedType.getRawType(), resolvedArguments) : parameterizedType;
+                return resolvedOwner == owner && resolvedArguments == arguments ? parameterizedType
+                        : ReflectiveTypes.parameterized(resolvedOwner, parameterizedType.getRawType(), resolvedArguments);
             }
 
             if (source instanceof GenericArrayType arrayType) {
@@ -5765,7 +5822,7 @@ public final class ParserUtil {
                         resolvedComponentType = Object.class;
                     } else {
                         try {
-                            resolvedComponentType = rawClassOf(resolvePropertyType(bounds[0], resolvedVariables, resolvingVariables));
+                            resolvedComponentType = ReflectiveTypes.rawClassOf(resolvePropertyType(bounds[0], resolvedVariables, resolvingVariables));
                         } finally {
                             resolvingVariables.remove(unmappedVar);
                         }
@@ -5776,209 +5833,37 @@ public final class ParserUtil {
                     return arrayType;
                 }
 
-                return resolvedComponentType instanceof Class<?> componentClass ? java.lang.reflect.Array.newInstance(componentClass, 0).getClass()
-                        : new ResolvedGenericArrayType(resolvedComponentType);
+                return ReflectiveTypes.array(resolvedComponentType);
             }
 
             if (source instanceof WildcardType wildcardType) {
-                final java.lang.reflect.Type[] upperBounds = resolvePropertyTypes(wildcardType.getUpperBounds(), resolvedVariables, resolvingVariables);
-                final java.lang.reflect.Type[] lowerBounds = resolvePropertyTypes(wildcardType.getLowerBounds(), resolvedVariables, resolvingVariables);
+                final java.lang.reflect.Type[] upper = wildcardType.getUpperBounds();
+                final java.lang.reflect.Type[] lower = wildcardType.getLowerBounds();
+                final java.lang.reflect.Type[] resolvedUpper = resolvePropertyTypes(upper, resolvedVariables, resolvingVariables);
+                final java.lang.reflect.Type[] resolvedLower = resolvePropertyTypes(lower, resolvedVariables, resolvingVariables);
 
-                return Arrays.equals(upperBounds, wildcardType.getUpperBounds()) && Arrays.equals(lowerBounds, wildcardType.getLowerBounds()) ? wildcardType
-                        : new ResolvedWildcardType(upperBounds, lowerBounds);
+                return resolvedUpper == upper && resolvedLower == lower ? wildcardType : ReflectiveTypes.wildcard(resolvedUpper, resolvedLower);
             }
 
             return source;
         }
 
-        private static Class<?> rawClassOf(final java.lang.reflect.Type type) {
-            if (type instanceof Class<?> cls) {
-                return cls;
-            }
-            if (type instanceof ParameterizedType pt && pt.getRawType() instanceof Class<?> cls) {
-                return cls;
-            }
-            if (type instanceof GenericArrayType gat) {
-                return java.lang.reflect.Array.newInstance(rawClassOf(gat.getGenericComponentType()), 0).getClass();
-            }
-            if (type instanceof TypeVariable<?> tv) {
-                final java.lang.reflect.Type[] bounds = tv.getBounds();
-                return bounds.length == 0 ? Object.class : rawClassOf(bounds[0]);
-            }
-            if (type instanceof WildcardType wt) {
-                final java.lang.reflect.Type[] upperBounds = wt.getUpperBounds();
-                return upperBounds.length == 0 ? Object.class : rawClassOf(upperBounds[0]);
-            }
-            return Object.class;
-        }
-
         private static java.lang.reflect.Type[] resolvePropertyTypes(final java.lang.reflect.Type[] sources,
                 final Map<TypeVariable<?>, java.lang.reflect.Type> resolvedVariables, final Set<TypeVariable<?>> resolvingVariables) {
-            final java.lang.reflect.Type[] result = new java.lang.reflect.Type[sources.length];
+            java.lang.reflect.Type[] result = sources;
 
             for (int i = 0; i < sources.length; i++) {
-                result[i] = resolvePropertyType(sources[i], resolvedVariables, resolvingVariables);
+                final java.lang.reflect.Type resolved = resolvePropertyType(sources[i], resolvedVariables, resolvingVariables);
+
+                if (resolved != sources[i]) {
+                    if (result == sources) {
+                        result = Arrays.copyOf(sources, sources.length, java.lang.reflect.Type[].class);
+                    }
+                    result[i] = resolved;
+                }
             }
 
             return result;
-        }
-
-        private static final class ResolvedParameterizedType implements ParameterizedType {
-            private final java.lang.reflect.Type ownerType;
-            private final java.lang.reflect.Type rawType;
-            private final java.lang.reflect.Type[] typeArguments;
-
-            ResolvedParameterizedType(final java.lang.reflect.Type ownerType, final java.lang.reflect.Type rawType,
-                    final java.lang.reflect.Type[] typeArguments) {
-                this.ownerType = ownerType;
-                this.rawType = rawType;
-                this.typeArguments = typeArguments;
-            }
-
-            @Override
-            public java.lang.reflect.Type[] getActualTypeArguments() {
-                return typeArguments.clone();
-            }
-
-            @Override
-            public java.lang.reflect.Type getRawType() {
-                return rawType;
-            }
-
-            @Override
-            public java.lang.reflect.Type getOwnerType() {
-                return ownerType;
-            }
-
-            @Override
-            public boolean equals(final Object obj) {
-                return obj instanceof ParameterizedType other && Objects.equals(ownerType, other.getOwnerType()) && Objects.equals(rawType, other.getRawType())
-                        && Arrays.equals(typeArguments, other.getActualTypeArguments());
-            }
-
-            @Override
-            public int hashCode() {
-                return Arrays.hashCode(typeArguments) ^ Objects.hashCode(ownerType) ^ Objects.hashCode(rawType);
-            }
-
-            @Override
-            public String getTypeName() {
-                final StringBuilder result;
-
-                if (ownerType != null && rawType instanceof Class<?> rawClass) {
-                    result = new StringBuilder(ownerType.getTypeName()).append('$').append(rawClass.getSimpleName());
-                } else {
-                    result = new StringBuilder(rawType.getTypeName());
-                }
-
-                if (typeArguments.length == 0) {
-                    return result.toString();
-                }
-
-                result.append('<');
-
-                for (int i = 0; i < typeArguments.length; i++) {
-                    if (i > 0) {
-                        result.append(", ");
-                    }
-
-                    result.append(typeArguments[i].getTypeName());
-                }
-
-                return result.append('>').toString();
-            }
-
-            @Override
-            public String toString() {
-                return getTypeName();
-            }
-        }
-
-        /**
-         * Produced by {@link #resolvePropertyType} when a generic array's component resolves to something other than a
-         * {@link Class}, such as the parameterized component {@code List<String>} in {@code List<String>[]}.
-         * Preserves the substituted component for reflection and {@link TypeFactory} resolution.
-         */
-        private static final class ResolvedGenericArrayType implements GenericArrayType {
-            private final java.lang.reflect.Type componentType;
-
-            ResolvedGenericArrayType(final java.lang.reflect.Type componentType) {
-                this.componentType = componentType;
-            }
-
-            @Override
-            public java.lang.reflect.Type getGenericComponentType() {
-                return componentType;
-            }
-
-            @Override
-            public boolean equals(final Object obj) {
-                return obj instanceof GenericArrayType other && Objects.equals(componentType, other.getGenericComponentType());
-            }
-
-            @Override
-            public int hashCode() {
-                return Objects.hashCode(componentType);
-            }
-
-            @Override
-            public String getTypeName() {
-                return componentType.getTypeName() + "[]";
-            }
-
-            @Override
-            public String toString() {
-                return getTypeName();
-            }
-        }
-
-        private static final class ResolvedWildcardType implements WildcardType {
-            private final java.lang.reflect.Type[] upperBounds;
-            private final java.lang.reflect.Type[] lowerBounds;
-
-            ResolvedWildcardType(final java.lang.reflect.Type[] upperBounds, final java.lang.reflect.Type[] lowerBounds) {
-                this.upperBounds = upperBounds;
-                this.lowerBounds = lowerBounds;
-            }
-
-            @Override
-            public java.lang.reflect.Type[] getUpperBounds() {
-                return upperBounds.clone();
-            }
-
-            @Override
-            public java.lang.reflect.Type[] getLowerBounds() {
-                return lowerBounds.clone();
-            }
-
-            @Override
-            public boolean equals(final Object obj) {
-                return obj instanceof WildcardType other && Arrays.equals(upperBounds, other.getUpperBounds())
-                        && Arrays.equals(lowerBounds, other.getLowerBounds());
-            }
-
-            @Override
-            public int hashCode() {
-                return Arrays.hashCode(upperBounds) ^ Arrays.hashCode(lowerBounds);
-            }
-
-            @Override
-            public String getTypeName() {
-                if (lowerBounds.length > 0) {
-                    return "? super " + lowerBounds[0].getTypeName();
-                }
-
-                return upperBounds.length == 0 || upperBounds[0] == Object.class ? "?" : "? extends " + upperBounds[0].getTypeName();
-            }
-
-            @Override
-            public String toString() {
-                return getTypeName();
-            }
-        }
-
-        private <T> Type<T> getType(java.lang.reflect.Type genericType, final Map<TypeVariable<?>, java.lang.reflect.Type> typeParamArgMap) {
-            return Type.of(resolvePropertyType(genericType, typeParamArgMap));
         }
 
         /**
@@ -6142,6 +6027,8 @@ public final class ParserUtil {
          * {@code FieldAccess} cannot reach is read through the inherited field access, never through the getter.</p>
          * @throws IndexOutOfBoundsException if this property belongs to an immutable bean, {@code obj} is an {@code Object[]}
          *         constructor-argument buffer, {@code fieldOrder >= 0}, and {@code obj.length <= fieldOrder}
+         * @throws UnsupportedOperationException if there is no getter and the field cannot be read directly,
+         *         for example when {@link AccessFieldByMethod} requires a getter
          * @throws RuntimeException if the target is incompatible with this property, or reading its field or invoking its getter
          *         throws an exception
          */
@@ -6157,7 +6044,7 @@ public final class ParserUtil {
             }
 
             // Field-first (see AccessFieldByMethod): the getter is used only when the field cannot be.
-            if (isFieldGettable) {
+            if (isFieldGettable || getMethodAccess == null) {
                 return super.getPropValue(obj);
             }
 
@@ -6166,6 +6053,20 @@ public final class ParserUtil {
                 return (T) getMethodAccess.invoke(obj, getMethodAccessIndex);
             } catch (final Exception e) {
                 throw ExceptionUtil.toRuntimeException(e, true);
+            }
+        }
+
+        private boolean acceptsGeneratedArgument(final Object value) {
+            // Generated primitive accessors cast to the exact wrapper before unboxing.
+            return value == null ? !writeClass.isPrimitive()
+                    : writeClass.isInstance(value) || (writeClass.isPrimitive() && ClassUtil.wrap(writeClass) == value.getClass());
+        }
+
+        private void writeGenerated(final Object obj, final Object value) {
+            if (setMethodAccessIndex >= 0) {
+                setMethodAccess.invoke(obj, setMethodAccessIndex, value);
+            } else {
+                fieldAccess.set(obj, fieldAccessIndex, value);
             }
         }
 
@@ -6182,15 +6083,14 @@ public final class ParserUtil {
         @SuppressFBWarnings
         @Override
         public void setPropValue(final Object obj, Object propValue) throws UnsupportedOperationException, RuntimeException {
-            if (isFieldSettable && fieldAccessIndex < 0) {
-                // Field-first (see AccessFieldByMethod): a settable field the generated FieldAccess cannot reach is
-                // written exactly as PropInfo writes it, not through the setter.
+            // Constructor slots and properties without a generated writer use the inherited handling, including
+            // the checks for read-only properties and slots deliberately omitted by a builder.
+            // Widen Character by code unit ('7' becomes 55). Numeric wrapper mismatches on generated
+            // writes retain the configured conversion, including Float to double via its decimal text.
+            if ((isImmutableBean && !isByBuilder) || (setMethodAccessIndex < 0 && (!isFieldSettable || fieldAccessIndex < 0))
+                    || (propValue instanceof Character && writeClass != char.class && PropInfo.acceptsPrimitiveArgument(writeClass, Character.class))) {
                 super.setPropValue(obj, propValue);
                 return;
-            }
-
-            if (isReadOnlyProperty) {
-                throw new UnsupportedOperationException(readOnlyMessage());
             }
 
             // Same raw-JSON conversion as PropInfo.setPropValue. Without it a non-String value (an enum, say) fell
@@ -6202,42 +6102,17 @@ public final class ParserUtil {
 
             propValue = PropInfo.resolvedGenericValue(this, propValue);
 
-            if (isImmutableBean) {
-                if (!isByBuilder) {
-                    if (fieldOrder >= 0) {
-                        ((Object[]) obj)[fieldOrder] = PropInfo.constructorArgument(this, propValue);
-                    }
-
-                    return;
-                }
-
-                if (setMethod == null) {
-                    // Same as PropInfo.setPropValue: with no setter on the builder the value has nowhere to go, and
-                    // the `field.set(obj, ..)` fallback below would write the BEAN's field into the BUILDER instance.
-                    return;
-                }
-            }
-
             propValue = propValue == null ? type.defaultValue() : propValue;
 
             // Generated primitive accessors cast to the exact wrapper; unlike reflective Field/Method access,
             // they do not accept widening from another wrapper. Exact boxed values can still try the raw path.
-            if (failureCountForSetProp > 100 && propValue != null && !clazz.isInstance(propValue)
-                    && (!clazz.isPrimitive() || ClassUtil.wrap(clazz) != propValue.getClass())) {
+            if (failureCountForSetProp > 100 && propValue != null && !acceptsGeneratedArgument(propValue)) {
                 // Review 2026-11-28 (owner decision): convert to the Java type (type: @Type first), not jsonXmlType - the two
                 // differ only when @Type and @JsonXmlField(type) disagree, and then jsonXmlType names the JSON/XML text type.
                 propValue = N.convert(propValue, type);
 
                 try {
-                    if (isFieldSettable && fieldAccessIndex > -1) {
-                        fieldAccess.set(obj, fieldAccessIndex, propValue);
-                    } else if (setMethodAccessIndex > -1) {
-                        setMethodAccess.invoke(obj, setMethodAccessIndex, propValue);
-                    } else if (canSetFieldByGetMethod) {
-                        Beans.setPropValueByGetter(obj, getMethod, propValue);
-                    } else {
-                        field.set(obj, propValue); //NOSONAR
-                    }
+                    writeGenerated(obj, propValue);
                 } catch (final Exception e) {
                     throw ExceptionUtil.toRuntimeException(e, true);
                 }
@@ -6245,33 +6120,16 @@ public final class ParserUtil {
                 // Keep conversion mode until an unconverted assignment succeeds, as in PropInfo above.
             } else {
                 try {
-                    if (isFieldSettable && fieldAccessIndex > -1) {
-                        fieldAccess.set(obj, fieldAccessIndex, propValue);
-                    } else if (setMethodAccessIndex > -1) {
-                        setMethodAccess.invoke(obj, setMethodAccessIndex, propValue);
-                    } else if (canSetFieldByGetMethod) {
-                        Beans.setPropValueByGetter(obj, getMethod, propValue);
-                    } else {
-                        field.set(obj, propValue); //NOSONAR
-                    }
+                    writeGenerated(obj, propValue);
 
                     if (failureCountForSetProp > 0) {
                         //noinspection NonAtomicOperationOnVolatileField
                         failureCountForSetProp--; // NOSONAR
                     }
-                } catch (final IllegalAccessException e) {
-                    throw ExceptionUtil.toRuntimeException(e, true);
                 } catch (final Exception e) {
-                    // The value type is not checked before the set above: the set is expected to succeed 99% of the time,
-                    // so an up-front check would only slow the common path. It is checked here, after a failure.
-                    // Bug fix: when the target is an instance of the declaring class and the value already fits the
-                    // property (assignable, the exact wrapper of a primitive, or null for a non-primitive), the failure
-                    // cannot be a type mismatch - it is the setter's own exception. It used to be counted as a set
-                    // failure (and could log the "Failed to set value" warning) before being rethrown further down;
-                    // it is now rethrown at once, without touching the counter, converting or retrying.
-                    if (obj != null && (setMethod != null ? setMethod.getDeclaringClass().isInstance(obj) : declaringClass.isInstance(obj))
-                            && (propValue == null ? !clazz.isPrimitive()
-                                    : (clazz.isInstance(propValue) || (clazz.isPrimitive() && ClassUtil.wrap(clazz) == propValue.getClass())))) {
+                    // reflectasm calls the setter directly. An argument accepted by the actual parameter needs no
+                    // conversion, even when @Type names a narrower class. Retrying could invoke a rejecting setter twice.
+                    if (acceptsGeneratedArgument(propValue)) {
                         throw ExceptionUtil.toRuntimeException(e, true);
                     }
 
@@ -6289,25 +6147,13 @@ public final class ParserUtil {
                     // differ only when @Type and @JsonXmlField(type) disagree, and then jsonXmlType names the JSON/XML text type.
                     final Object convertedValue = N.convert(propValue, type);
 
-                    // reflectasm invokes the setter directly, so an exception the setter itself throws lands here too
-                    // (the reflective PropInfo path sees it wrapped in InvocationTargetException and rethrows it).
-                    // When conversion leaves the value unchanged, the retry could only run the setter a second time.
+                    // An unchanged argument would fail the same cast a second time.
                     if (convertedValue == propValue) {
                         throw ExceptionUtil.toRuntimeException(e, true);
                     }
 
-                    propValue = convertedValue;
-
                     try {
-                        if (isFieldSettable && fieldAccessIndex > -1) {
-                            fieldAccess.set(obj, fieldAccessIndex, propValue);
-                        } else if (setMethodAccessIndex > -1) {
-                            setMethodAccess.invoke(obj, setMethodAccessIndex, propValue);
-                        } else if (canSetFieldByGetMethod) {
-                            Beans.setPropValueByGetter(obj, getMethod, propValue);
-                        } else {
-                            field.set(obj, propValue); //NOSONAR
-                        }
+                        writeGenerated(obj, convertedValue);
                     } catch (final Exception e2) {
                         throw ExceptionUtil.toRuntimeException(e2, true);
                     }
@@ -6324,14 +6170,14 @@ public final class ParserUtil {
      * per value. Instances are shared between naming policies that resolve to the same name.</p>
      */
     static class JsonNameTag {
+        /** Original spelling used for exact lookups and XML tag construction. */
+        final String text;
         /** The bare name, e.g. {@code id}. */
         final char[] name;
         /** The bare name followed by {@code ": "}. */
         final char[] nameWithColon;
         /** The bare name followed by {@code ": null"}. */
         final char[] nameNull;
-        /** The name wrapped in double quotes, e.g. {@code "id"}. */
-        final char[] quotedName;
         /** The quoted name followed by {@code ": "}. */
         final char[] quotedNameWithColon;
         /** The quoted name followed by {@code ": null"}. */
@@ -6347,17 +6193,17 @@ public final class ParserUtil {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * ParserUtil.JsonNameTag tag = new ParserUtil.JsonNameTag("id");
-         * char[] quoted = tag.quotedName; // "\"id\""
+         * char[] quoted = tag.quotedNameWithColon; // "\"id\": "
          * }</pre>
          *
          * @param name the property name to prepare tag variants for
          */
         public JsonNameTag(final String name) {
+            text = name;
             this.name = name.toCharArray();
             nameWithColon = (name + ": ").toCharArray();
             nameNull = (name + ": null").toCharArray();
             final String escapedName = EscapeUtil.escapeJson(name);
-            quotedName = ("\"" + escapedName + "\"").toCharArray();
             quotedNameWithColon = ("\"" + escapedName + "\": ").toCharArray();
             quotedNameNull = ("\"" + escapedName + "\": null").toCharArray();
         }

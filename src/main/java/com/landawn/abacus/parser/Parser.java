@@ -33,15 +33,11 @@ import com.landawn.abacus.type.Type;
  * Format-specific implementations can restrict supported input/output forms and override empty-input
  * and resource-ownership behavior; consult their method documentation.</p>
  *
- * <p>Design principles:</p>
- * <ul>
- *   <li>1. Simple (is beautiful)</li>
- *   <li>2. Fast (is powerful)</li>
- *   <li>3. Concepts (must be integral and consistent)</li>
- * </ul>
+ * <p>When flushing a directly supplied {@link java.io.PrintStream} or {@link java.io.PrintWriter},
+ * the built-in parsers check its error flag and throw {@link UncheckedIOException} if it is set.
+ * The flag can also reflect an earlier failure. The caller retains ownership of the destination.</p>
  *
- * <p>These principles can't be broken by any change or reason. Programmability is
- * prioritized over configurability. Configuration is supplied programmatically, and
+ * <p>Configuration is supplied programmatically. Format-specific
  * implementations also honor supported annotations such as {@link JsonXmlField} and
  * {@link com.landawn.abacus.annotation.JsonXmlConfig}.</p>
  *
@@ -164,8 +160,8 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param obj the object to serialize (may be {@code null})
-     * @param output the output stream to write to (must not be {@code null})
-     * @throws IllegalArgumentException if {@code output} is {@code null}.
+     * @param output the destination stream (required unless the Avro parser receives a null object)
+     * @throws IllegalArgumentException if a required {@code output} is {@code null}
      * @throws UncheckedIOException if writing serialized data to {@code output} or flushing buffered output fails
      * @throws RuntimeException if the selected parser or a value/property type handler cannot serialize the supplied object.
      */
@@ -189,8 +185,8 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      *
      * @param obj the object to serialize (may be {@code null})
      * @param config the serialization configuration to use (may be {@code null} for default behavior)
-     * @param output the output stream to write to (must not be {@code null})
-     * @throws IllegalArgumentException if {@code output} is {@code null}.
+     * @param output the destination stream (required unless the Avro parser receives a null object)
+     * @throws IllegalArgumentException if a required {@code output} is {@code null}
      * @throws UncheckedIOException if writing serialized data to {@code output} or flushing buffered output fails
      * @throws RuntimeException if the selected parser or a value/property type handler cannot serialize the supplied object.
      */
@@ -205,7 +201,7 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (FileWriter writer = new FileWriter("output.json")) {
+     * try (FileWriter writer = new FileWriter("output.json", StandardCharsets.UTF_8)) {
      *     parser.serialize(myObject, writer);
      * }
      * }</pre>
@@ -231,7 +227,7 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * JsonSerConfig config = new JsonSerConfig().setIndentation("  ");
-     * try (FileWriter writer = new FileWriter("output.json")) {
+     * try (FileWriter writer = new FileWriter("output.json", StandardCharsets.UTF_8)) {
      *     parser.serialize(myObject, config, writer);
      * }
      * }</pre>
@@ -565,7 +561,7 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (FileReader reader = new FileReader("input.json")) {
+     * try (FileReader reader = new FileReader("input.json", StandardCharsets.UTF_8)) {
      *     MyClass obj = parser.deserialize(reader, Type.of(MyClass.class));
      * }
      * }</pre>
@@ -592,7 +588,7 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (FileReader reader = new FileReader("input.json")) {
+     * try (FileReader reader = new FileReader("input.json", StandardCharsets.UTF_8)) {
      *     MyClass obj = parser.deserialize(reader, MyClass.class);
      * }
      * }</pre>
@@ -625,7 +621,7 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * JsonDeserConfig config = new JsonDeserConfig()
      *     .setMapKeyType(String.class)
      *     .setMapValueType(Integer.class);
-     * try (FileReader reader = new FileReader("input.json")) {
+     * try (FileReader reader = new FileReader("input.json", StandardCharsets.UTF_8)) {
      *     Map<String, Integer> map = parser.deserialize(reader, config, Type.of(Map.class));
      * }
      * }</pre>
@@ -657,7 +653,7 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * JsonDeserConfig config = new JsonDeserConfig()
      *     .setMapKeyType(String.class)
      *     .setMapValueType(Integer.class);
-     * try (FileReader reader = new FileReader("input.json")) {
+     * try (FileReader reader = new FileReader("input.json", StandardCharsets.UTF_8)) {
      *     Map<String, Integer> map = parser.deserialize(reader, config, Map.class);
      * }
      * }</pre>

@@ -4,8 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -23,6 +25,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -198,6 +201,29 @@ public class AbstractLongTypeTest extends TestBase {
         when(config.getStringQuotation()).thenReturn('"');
         longType.serializeTo(writer, 987654321L, config);
         verify(writer).write(987654321L);
+    }
+
+    @Test
+    public void readsTheNumberBeforeStartingOutput() throws IOException {
+        final AtomicLong value = new AtomicLong(45L);
+        when(config.isWriteLongAsString()).thenReturn(true);
+        when(config.getStringQuotation()).thenReturn('"');
+        doAnswer(invocation -> {
+            value.incrementAndGet();
+            return null;
+        }).when(writer).write('"');
+
+        longType.serializeTo(writer, value, config);
+        verify(writer).write(45L);
+    }
+
+    @Test
+    public void missingDestinationFailsBeforeReadingNumberOrConfiguration() {
+        final Number number = mock(Number.class);
+        assertThrows(NullPointerException.class, () -> longType.serializeTo(null, number, config));
+        assertThrows(NullPointerException.class, () -> longType.serializeTo(null, null, config));
+        assertThrows(NullPointerException.class, () -> longType.appendTo(null, number));
+        verifyNoInteractions(number, config);
     }
 
     // Bug: appendTo previously called x.toString() for any Number,

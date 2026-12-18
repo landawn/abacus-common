@@ -10,8 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.sql.Timestamp;
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +31,76 @@ import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 
 public class FnnTest extends TestBase {
+
+    @Test
+    public void memoizedFunctionsPreserveSentinelResultsForEveryKey() throws Exception {
+        final AtomicInteger computations = new AtomicInteger();
+        final Throwables.Function<String, Object, IOException> checked = Fnn.memoize(key -> {
+            computations.incrementAndGet();
+            return Fn.NONE;
+        });
+        final java.util.function.Function<String, Object> unchecked = Fn.memoize(key -> {
+            computations.incrementAndGet();
+            return Fn.NONE;
+        });
+
+        for (final String key : new String[] { null, "value", null, "value" }) {
+            assertSame(Fn.NONE, checked.apply(key));
+            assertSame(Fn.NONE, unchecked.apply(key));
+        }
+        assertEquals(4, computations.get());
+    }
+
+    @Test
+    public void memoizationMarksTheActiveKeyWhenEqualityIsAsymmetric() throws IOException {
+        // Date considers this Timestamp equal, but the Timestamp does not consider the Date equal.
+        final Date active = new Timestamp(99);
+        final Date reentry = new Date(99);
+
+        for (final boolean nested : new boolean[] { false, true }) {
+            final AtomicReference<Throwables.Function<Date, String, IOException>> memo = new AtomicReference<>();
+            memo.set(Fnn.memoize(key -> {
+                if (key == null) {
+                    return memo.get().apply(active);
+                }
+                if (key == active) {
+                    assertThrows(IllegalStateException.class, () -> memo.get().apply(reentry));
+                    return "must not be cached";
+                }
+                return "retried";
+            }));
+
+            assertThrows(IllegalStateException.class, () -> memo.get().apply(nested ? null : active));
+            assertEquals("retried", memo.get().apply(reentry));
+        }
+    }
+
+    @Test
+    public void propagatedRecursionDoesNotPoisonTheNextCall() {
+        final Date active = new Timestamp(99);
+        final Date reentry = new Date(99);
+        final AtomicReference<java.util.function.Function<Date, String>> memo = new AtomicReference<>();
+        memo.set(Fn.memoize(key -> key == active ? memo.get().apply(reentry) : "retried"));
+
+        assertThrows(IllegalStateException.class, () -> memo.get().apply(active));
+        assertEquals("retried", memo.get().apply(reentry));
+    }
+
+    @Test
+    public void nestedNullKeyRecursionIsDetectedAndCanRetry() throws IOException {
+        final AtomicReference<Throwables.Function<String, String, IOException>> memo = new AtomicReference<>();
+        final AtomicInteger attempts = new AtomicInteger();
+        memo.set(Fnn.memoize(key -> {
+            if (key != null) {
+                return memo.get().apply(null);
+            }
+            return attempts.getAndIncrement() == 0 ? memo.get().apply(null) : "retried";
+        }));
+
+        assertThrows(IllegalStateException.class, () -> memo.get().apply("outer"));
+        assertEquals("retried", memo.get().apply("outer"));
+        assertEquals(2, attempts.get());
+    }
 
     // --- memoize(Supplier) ---
 

@@ -38,7 +38,7 @@ public interface BiObjIntPredicate<T, U> extends Throwables.BiObjIntPredicate<T,
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BiObjIntPredicate<String, String> lengthCheck = (s1, s2, len) -> (s1.length() + s2.length()) >= len;
+     * BiObjIntPredicate<String, String> lengthCheck = (s1, s2, len) -> (long) s1.length() + s2.length() >= len;
      * boolean result = lengthCheck.test("Hello", "World", 10);   // Returns true (10 >= 10)
      * }</pre>
      *
@@ -55,7 +55,7 @@ public interface BiObjIntPredicate<T, U> extends Throwables.BiObjIntPredicate<T,
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BiObjIntPredicate<String, String> hasLength = (s1, s2, len) -> (s1 + s2).length() == len;
+     * BiObjIntPredicate<String, String> hasLength = (s1, s2, len) -> (long) s1.length() + s2.length() == len;
      * BiObjIntPredicate<String, String> notHasLength = hasLength.negate();
      * }</pre>
      *
@@ -100,7 +100,7 @@ public interface BiObjIntPredicate<T, U> extends Throwables.BiObjIntPredicate<T,
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BiObjIntPredicate<String, String> longStrings = (s1, s2, i) -> (s1 + s2).length() > 100;
+     * BiObjIntPredicate<String, String> longStrings = (s1, s2, i) -> (long) s1.length() + s2.length() > 100;
      * BiObjIntPredicate<String, String> largeInt = (s1, s2, i) -> i > 1000;
      * BiObjIntPredicate<String, String> combined = longStrings.or(largeInt);
      * }</pre>

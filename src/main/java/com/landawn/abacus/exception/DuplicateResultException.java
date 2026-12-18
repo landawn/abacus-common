@@ -108,11 +108,9 @@ public class DuplicateResultException extends IllegalStateException {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try {
-     *     // database operation
-     * } catch (SQLException e) {
-     *     throw new DuplicateResultException(e);
-     * }
+     * IllegalStateException cause = new IllegalStateException("Expected one active account, found two");
+     * DuplicateResultException failure = new DuplicateResultException(cause);
+     * boolean sameCause = failure.getCause() == cause;   // true
      * }</pre>
      *
      * @param cause the cause (which is saved for later retrieval by the {@link #getCause()} method).

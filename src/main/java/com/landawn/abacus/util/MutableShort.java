@@ -19,40 +19,32 @@ package com.landawn.abacus.util;
 import java.io.Serial;
 
 /**
- * A mutable wrapper for a {@code short} value, providing methods to modify the wrapped value.
+ * A mutable wrapper for a {@code short} value. A method or lambda can update
+ * the value through a shared reference, and the caller can read it with {@link #value()}.
  *
- * <p>This class is useful in scenarios where you need to pass a short by reference,
- * accumulate short values in lambda expressions, or store frequently changing short values
- * in collections without creating new Short objects.</p>
+ * <p>Arithmetic results are narrowed to {@code short}. Overflow wraps around.
+ * Incrementing {@link Short#MAX_VALUE} produces {@link Short#MIN_VALUE}.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableShort instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p>The inherited {@link Number#byteValue()} keeps the low eight bits of the value.
+ * For example, {@code MutableShort.of((short) 255).byteValue()} returns {@code -1}.</p>
  *
- * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
- * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
- * an element of a hash set; changing the value can make the entry unreachable in its current
- * bucket.</p>
+ * <p><strong>Thread safety.</strong> This class is not thread-safe. If multiple threads
+ * access the same instance and any thread modifies it, synchronize all access externally.
+ * Operations such as {@link #getAndSet(short)} and {@link #getAndIncrement()} are not atomic.</p>
  *
- * <p>Arithmetic methods use standard Java {@code short} narrowing conversions; overflow and
- * underflow wrap around rather than throwing.</p>
+ * <p><strong>Keys and set elements.</strong> Equality, hashing, and ordering depend on the
+ * current value. Changing it while the wrapper is a map key or a set element can make
+ * the entry unreachable. Remove the wrapper before changing its value.</p>
  *
- * <p><b>Note:</b> {@code byteValue()} is inherited from {@link Number} and performs a narrowing
- * primitive conversion {@code (byte) intValue()}. For wrapped values outside the range
- * {@code [-128, 127]} the high-order bits are silently discarded, consistent with
- * {@link Short#byteValue()}.</p>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * short[] values = { 1, 2, 3 };
- * MutableShort counter = MutableShort.of((short) 0);
- * for (short value : values) {
- *     counter.add(value);
+ * MutableShort sum = MutableShort.of((short) 0);
+ * for (short value : new short[] {1, 2, 3}) {
+ *     sum.add(value);
  * }
- * System.out.println("Sum: " + counter.value());
+ * sum.value();  // 6
  * }</pre>
  *
- * <p>Note: This class is adapted from Apache Commons Lang.</p>
+ * <p>This class is adapted from Apache Commons Lang.</p>
  *
  * @see Short
  * @see Number
@@ -61,66 +53,69 @@ import java.io.Serial;
  */
 public final class MutableShort extends Number implements Comparable<MutableShort>, Mutable {
 
+    /** Identifies compatible versions of this class during deserialization. */
     @Serial
     private static final long serialVersionUID = -2135791679L;
 
     /**
-     * The mutable short value.
+     * The current {@code short} value.
      */
     private short value;
 
     /**
-     * Constructs a new MutableShort with the default value of zero.
+     * Creates a wrapper initialized to {@code 0}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short) 0);
+     * MutableShort num = new MutableShort();
+     * num.value();  // 0
      * }</pre>
      *
+     * @see #of(short)
      */
     MutableShort() {
     }
 
     /**
-     * Constructs a new MutableShort with the specified initial value.
+     * Creates a wrapper with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short) 100);
+     * MutableShort num = new MutableShort((short) 10);
+     * num.value();  // 10
      * }</pre>
      *
-     * @param value the initial value to store
+     * @param value the initial value
+     * @see #of(short)
      */
     MutableShort(final short value) {
         this.value = value;
     }
 
     /**
-     * Creates a new MutableShort instance with the specified value.
-     * This is a factory method that provides a more fluent way to create instances.
+     * Creates a new {@code MutableShort} with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort count = MutableShort.of((short)42);
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.value();  // 10
      * }</pre>
      *
      * @param value the initial value
-     * @return a new MutableShort instance containing the specified value
+     * @return a new wrapper containing {@code value}
+     * @see #value()
      */
     public static MutableShort of(final short value) {
         return new MutableShort(value);
     }
 
     /**
-     * Returns the current short value.
+     * Returns the current {@code short} value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)42);
-     * short val = num.value();   // returns 42
+     * MutableShort num = MutableShort.of((short) 10);
+     * short current = num.value();  // 10
      * }</pre>
      *
-     * @return the current short value
+     * @return the current {@code short} value
+     * @see #setValue(short)
      */
     public short value() {
         return value;
@@ -129,22 +124,17 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     //-----------------------------------------------------------------------
 
     /**
-     * Gets the value as a primitive short.
+     * Returns the current {@code short} value. This method is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short) 42);
-     * short val = num.getValue();        // returns 42, value is unchanged
-     *
-     * num.setValue((short) 7);
-     * val = num.getValue();              // returns 7, value is unchanged
-     *
-     * MutableShort max = MutableShort.of(Short.MAX_VALUE);
-     * val = max.getValue();              // returns 32767 (Short.MAX_VALUE)
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.getValue();  // 10
+     * num.setValue((short) 20);
+     * num.getValue();  // 20
      * }</pre>
      *
-     * @return the current short value
-     * @deprecated replaced by {@link #value()}.
+     * @return the current {@code short} value
+     * @deprecated Use {@link #value()} instead.
      */
     @Deprecated
     public short getValue() {
@@ -152,35 +142,37 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Sets the value to the specified short.
+     * Replaces the current value with {@code newValue}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * num.setValue((short)20);   // value is now 20
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.setValue((short) 20);
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the value to set
+     * @param newValue the value to store
+     * @see #value()
+     * @see #getAndSet(short)
+     * @see #setAndGet(short)
      */
     public void setValue(final short newValue) {
         this.value = newValue;
     }
 
     /**
-     * Returns the current value and then sets the new value.
+     * Stores {@code newValue} and returns the previous value.
+     * The read and write are separate operations. Use external synchronization for an atomic update.
      *
-     * <p><strong>Note:</strong> this is not atomic; it simply returns the previous value
-     * and assigns the new one within a single method call. External synchronization is
-     * required for concurrent use.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short old = num.getAndSet((short)20);   // returns 10, value is now 20
+     * MutableShort num = MutableShort.of((short) 10);
+     * short previous = num.getAndSet((short) 20);  // 10
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the value before it was updated
+     * @param newValue the value to store
+     * @return the value before the assignment
+     * @see #setAndGet(short)
+     * @see #setValue(short)
      */
     public short getAndSet(final short newValue) {
         final short result = this.value;
@@ -189,17 +181,18 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Sets the value and then returns it.
-     * This is useful when you want to update and immediately use the new value.
+     * Stores {@code newValue} and returns the assigned value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short newVal = num.setAndGet((short)20);   // returns 20, value is now 20
+     * MutableShort num = MutableShort.of((short) 10);
+     * short current = num.setAndGet((short) 20);  // 20
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the new value after it has been set
+     * @param newValue the value to store
+     * @return the assigned value, {@code newValue}
+     * @see #getAndSet(short)
+     * @see #setValue(short)
      */
     public short setAndGet(final short newValue) {
         this.value = newValue;
@@ -207,22 +200,25 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Sets the value to {@code newValue} if the predicate evaluates to {@code true} when testing the current value.
-     * If the predicate returns {@code false}, the value remains unchanged.
+     * Tests the current value once and stores {@code newValue} if the predicate returns {@code true}.
+     * If the predicate returns {@code false} or throws, this method makes no assignment.
+     * The test and assignment are separate operations.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * boolean updated = num.setIf(v -> v < 15, (short)20);  // returns true, value is now 20
-     * updated = num.setIf(v -> v < 15, (short)30);          // returns false, value remains 20
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.setIf(v -> v < 15, (short) 20);  // true
+     * num.setIf(v -> v < 15, (short) 10);  // false
+     * num.setIf(v -> true, (short) 20);  // true
+     * num.value();  // 20
      * }</pre>
      *
      * @param <E> the type of exception the predicate may throw
-     * @param predicate the predicate to test the current value
-     * @param newValue the new value to set if the condition is met
-     * @return {@code true} if the value was updated, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate to apply to the current value
+     * @param newValue the value to store if the predicate returns {@code true}
+     * @return the predicate result, even when {@code newValue} equals the current value
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
+     * @see #setValue(short)
      */
     public <E extends Exception> boolean setIf(final Throwables.ShortPredicate<E> predicate, final short newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -238,32 +234,42 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     //-----------------------------------------------------------------------
 
     /**
-     * Increments the value by one.
+     * Increments the current value by one.
+     * The value wraps from {@link Short#MAX_VALUE} to {@link Short#MIN_VALUE}.
      *
-     * <p><b>Note:</b> Short overflow will wrap around (e.g., 32767 + 1 = -32768).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * num.increment();   // value is now 11
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.increment();
+     * num.value();  // 11
+     *
+     * num.setValue(Short.MAX_VALUE);
+     * num.increment();
+     * num.value();  // Short.MIN_VALUE
      * }</pre>
      *
+     * @see #getAndIncrement()
+     * @see #incrementAndGet()
      */
     public void increment() {
         value++;
     }
 
     /**
-     * Decrements the value by one.
+     * Decrements the current value by one.
+     * The value wraps from {@link Short#MIN_VALUE} to {@link Short#MAX_VALUE}.
      *
-     * <p><b>Note:</b> Short underflow will wrap around (e.g., -32768 - 1 = 32767).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * num.decrement();   // value is now 9
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.decrement();
+     * num.value();  // 9
+     *
+     * num.setValue(Short.MIN_VALUE);
+     * num.decrement();
+     * num.value();  // Short.MAX_VALUE
      * }</pre>
      *
+     * @see #getAndDecrement()
+     * @see #decrementAndGet()
      */
     public void decrement() {
         value--;
@@ -272,120 +278,127 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     //-----------------------------------------------------------------------
 
     /**
-     * Adds the specified delta to the current value.
+     * Adds {@code delta} to the current value.
+     * The result wraps around if it falls outside the {@code short} range.
      *
-     * <p><b>Note:</b> Short overflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * num.add((short)5);   // value is now 15
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.add((short) 3);
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
+     * @param delta the amount to add
+     * @see #subtract(short)
+     * @see #getAndAdd(short)
+     * @see #addAndGet(short)
      */
     public void add(final short delta) {
         value += delta;
     }
 
     /**
-     * Subtracts the specified delta from the current value.
+     * Subtracts {@code delta} from the current value.
+     * The result wraps around if it falls outside the {@code short} range.
      *
-     * <p><b>Note:</b> Short underflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * num.subtract((short)3);   // value is now 7
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.subtract((short) 3);
+     * num.value();  // 7
      * }</pre>
      *
-     * @param delta the value to subtract from the current value
+     * @param delta the amount to subtract
+     * @see #add(short)
      */
     public void subtract(final short delta) {
         value -= delta;
     }
 
     /**
-     * Returns the current value and then increments it by one.
+     * Increments the current value by one and returns the previous value.
+     * The value wraps from {@link Short#MAX_VALUE} to {@link Short#MIN_VALUE}.
      *
-     * <p><b>Note:</b> Short overflow will wrap around (e.g., 32767 + 1 = -32768).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short old = num.getAndIncrement();   // returns 10, value is now 11
+     * MutableShort num = MutableShort.of((short) 10);
+     * short previous = num.getAndIncrement();  // 10
+     * num.value();  // 11
      * }</pre>
      *
      * @return the value before incrementing
+     * @see #incrementAndGet()
+     * @see #increment()
      */
     public short getAndIncrement() {
         return value++;
     }
 
     /**
-     * Returns the current value and then decrements it by one.
+     * Decrements the current value by one and returns the previous value.
+     * The value wraps from {@link Short#MIN_VALUE} to {@link Short#MAX_VALUE}.
      *
-     * <p><b>Note:</b> Short underflow will wrap around (e.g., -32768 - 1 = 32767).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short old = num.getAndDecrement();   // returns 10, value is now 9
+     * MutableShort num = MutableShort.of((short) 10);
+     * short previous = num.getAndDecrement();  // 10
+     * num.value();  // 9
      * }</pre>
      *
      * @return the value before decrementing
+     * @see #decrementAndGet()
+     * @see #decrement()
      */
     public short getAndDecrement() {
         return value--;
     }
 
     /**
-     * Increments the value by one and then returns it.
+     * Increments the current value by one and returns the new value.
+     * The value wraps from {@link Short#MAX_VALUE} to {@link Short#MIN_VALUE}.
      *
-     * <p><b>Note:</b> Short overflow will wrap around (e.g., 32767 + 1 = -32768).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short newVal = num.incrementAndGet();   // returns 11, value is now 11
+     * MutableShort num = MutableShort.of((short) 10);
+     * short current = num.incrementAndGet();  // 11
+     * num.value();  // 11
      * }</pre>
      *
      * @return the value after incrementing
+     * @see #getAndIncrement()
+     * @see #increment()
      */
     public short incrementAndGet() {
         return ++value;
     }
 
     /**
-     * Decrements the value by one and then returns it.
+     * Decrements the current value by one and returns the new value.
+     * The value wraps from {@link Short#MIN_VALUE} to {@link Short#MAX_VALUE}.
      *
-     * <p><b>Note:</b> Short underflow will wrap around (e.g., -32768 - 1 = 32767).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short newVal = num.decrementAndGet();   // returns 9, value is now 9
+     * MutableShort num = MutableShort.of((short) 10);
+     * short current = num.decrementAndGet();  // 9
+     * num.value();  // 9
      * }</pre>
      *
      * @return the value after decrementing
+     * @see #getAndDecrement()
+     * @see #decrement()
      */
     public short decrementAndGet() {
         return --value;
     }
 
     /**
-     * Returns the current value and then adds the specified delta to it.
+     * Adds {@code delta} to the current value and returns the previous value.
+     * The result wraps around if it falls outside the {@code short} range.
      *
-     * <p><b>Note:</b> Short overflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short old = num.getAndAdd((short)5);   // returns 10, value is now 15
+     * MutableShort num = MutableShort.of((short) 10);
+     * short previous = num.getAndAdd((short) 3);  // 10
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value before adding
+     * @param delta the amount to add
+     * @return the value before the addition
+     * @see #addAndGet(short)
+     * @see #add(short)
      */
     public short getAndAdd(final short delta) {
         final short prev = value;
@@ -394,18 +407,19 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Adds the specified delta to the current value and then returns it.
+     * Adds {@code delta} to the current value and returns the new value.
+     * The result wraps around if it falls outside the {@code short} range.
      *
-     * <p><b>Note:</b> Short overflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)10);
-     * short newVal = num.addAndGet((short)5);   // returns 15, value is now 15
+     * MutableShort num = MutableShort.of((short) 10);
+     * short current = num.addAndGet((short) 3);  // 13
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value after adding
+     * @param delta the amount to add
+     * @return the value after the addition
+     * @see #getAndAdd(short)
+     * @see #add(short)
      */
     public short addAndGet(final short delta) {
         return value += delta;
@@ -415,16 +429,14 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     // byteValue relies on Number implementation
 
     /**
-     * Returns the value of this MutableShort as a short.
-     * This is equivalent to calling {@link #value()}.
+     * Returns the current value as a {@code short}. This is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)42);
-     * short val = num.shortValue();   // returns 42
+     * MutableShort.of((short) 10).shortValue();  // 10
      * }</pre>
      *
-     * @return the short value represented by this object
+     * @return the current value as a {@code short}
+     * @see #value()
      */
     @Override
     public short shortValue() {
@@ -432,16 +444,14 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Returns the value of this MutableShort as an int after a widening primitive conversion.
-     * The short value is sign-extended to create the int value.
+     * Returns the current value as an {@code int}. The conversion preserves the sign and value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)100);
-     * int val = num.intValue();   // returns 100
+     * MutableShort.of((short) -42).intValue();  // -42
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type int
+     * @return the current value as an {@code int}
+     * @see #value()
      */
     @Override
     public int intValue() {
@@ -449,16 +459,14 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Returns the value of this MutableShort as a long after a widening primitive conversion.
-     * The short value is sign-extended to create the long value.
+     * Returns the current value as a {@code long}. The conversion preserves the sign and value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)50);
-     * long val = num.longValue();   // returns 50L
+     * MutableShort.of((short) -42).longValue();  // -42L
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type long
+     * @return the current value as a {@code long}
+     * @see #value()
      */
     @Override
     public long longValue() {
@@ -466,16 +474,15 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Returns the value of this MutableShort as a float after a widening primitive conversion.
-     * The conversion is exact (no loss of precision).
+     * Returns the current value as a {@code float}. Every {@code short} value is exactly representable
+     * as a {@code float}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)75);
-     * float val = num.floatValue();   // returns 75.0f
+     * MutableShort.of((short) 42).floatValue();  // 42.0f
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type float
+     * @return the current value as a {@code float}
+     * @see #value()
      */
     @Override
     public float floatValue() {
@@ -483,16 +490,15 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Returns the value of this MutableShort as a double after a widening primitive conversion.
-     * The conversion is exact (no loss of precision).
+     * Returns the current value as a {@code double}. Every {@code short} value is exactly representable
+     * as a {@code double}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)-128);
-     * double val = num.doubleValue();   // returns -128.0
+     * MutableShort.of((short) 42).doubleValue();  // 42.0
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type double
+     * @return the current value as a {@code double}
+     * @see #value()
      */
     @Override
     public double doubleValue() {
@@ -502,20 +508,21 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this MutableShort to another MutableShort in ascending order.
-     * Returns a negative value if this is less than the other, zero if equal,
-     * or a positive value if this is greater than the other.
+     * Compares the current values of the two wrappers using {@link Short#compare(short, short)}.
+     * The comparison uses signed values.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort a = MutableShort.of((short)10);
-     * MutableShort b = MutableShort.of((short)20);
-     * int result = a.compareTo(b);   // returns negative value
+     * MutableShort a = MutableShort.of((short) 10);
+     * MutableShort b = MutableShort.of((short) 20);
+     * boolean less = a.compareTo(b) < 0;  // true
+     * a.compareTo(MutableShort.of((short) 10));  // 0
      * }</pre>
      *
-     * @param other the other MutableShort to compare to, not {@code null}
-     * @return negative if this is less, zero if equal, positive if greater
+     * @param other the wrapper to compare with this one
+     * @return a negative integer, zero, or a positive integer if this value is less than,
+     *         equal to, or greater than the other value, respectively
      * @throws NullPointerException if {@code other} is {@code null}
+     * @see #equals(Object)
      */
     @Override
     public int compareTo(final MutableShort other) throws NullPointerException {
@@ -525,19 +532,19 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this object to the specified object. The result is {@code true} if and only if
-     * the argument is not {@code null} and is a {@code MutableShort} object that contains the
-     * same {@code short} value as this object.
+     * Returns {@code true} if {@code obj} is a {@code MutableShort} with the same current value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort a = MutableShort.of((short)10);
-     * MutableShort b = MutableShort.of((short)10);
-     * boolean equal = a.equals(b);   // returns true
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.equals(MutableShort.of((short) 10));  // true
+     * num.equals(MutableShort.of((short) 20));  // false
+     * num.equals(Short.valueOf((short) 10));  // false
      * }</pre>
      *
-     * @param obj the object to compare with, {@code null} returns false
-     * @return {@code true} if the objects represent the same short value; {@code false} otherwise
+     * @param obj the object to compare with this wrapper
+     * @return {@code true} if the wrappers are equal, {@code false} otherwise
+     * @see #hashCode()
+     * @see #compareTo(MutableShort)
      */
     @Override
     public boolean equals(final Object obj) {
@@ -545,21 +552,19 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     }
 
     /**
-     * Returns a hash code for this MutableShort.
-     * The hash code is computed using {@link Short#hashCode(short)} (equal to the wrapped
-     * {@code short} value widened to {@code int}).
+     * Returns the hash code of the current value using {@link Short#hashCode(short)}.
+     * The hash is the signed value widened to {@code int}.
      *
-     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
-     * key in a hash-based collection, because changing the value can make the entry unreachable in
-     * its current bucket (see {@link Mutable}).</p>
+     * <p>Changing the value can change the hash code. Remove this wrapper from any
+     * hash-based map or set that uses it as a key or element before changing it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short) 42);
-     * int hash = num.hashCode();   // returns 42
+     * MutableShort num = MutableShort.of((short) 10);
+     * num.hashCode();  // 10
      * }</pre>
      *
-     * @return a hash code value for this object
+     * @return the hash code of the current value
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -569,15 +574,16 @@ public final class MutableShort extends Number implements Comparable<MutableShor
     //-----------------------------------------------------------------------
 
     /**
-     * Returns the String representation of this MutableShort's value.
+     * Returns the string representation of the current value.
+     * The result uses signed decimal notation.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)42);
-     * String str = num.toString();   // returns "42"
+     * MutableShort num = MutableShort.of((short) 10);
+     * String text = num.toString();  // "10"
      * }</pre>
      *
-     * @return the String representation of the current value
+     * @return the current value as a string
+     * @see N#stringOf(short)
      */
     @Override
     public String toString() {

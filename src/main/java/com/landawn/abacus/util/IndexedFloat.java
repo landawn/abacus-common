@@ -15,20 +15,23 @@
 package com.landawn.abacus.util;
 
 /**
- * Represents a primitive float value paired with an index position.
+ * An immutable pair of a primitive {@code float} value and its {@code long} index in a sequence.
  *
- * <p>This class is a specialized version of {@code Indexed<Float>} for primitive float
- * values, providing better performance by avoiding boxing/unboxing overhead.</p>
+ * <p>Both {@link #of(float, int)} and {@link #of(float, long)} take the value first
+ * and require a non-negative index. Use {@link #longIndex()} to read the full index.
+ * {@link #index()} throws {@link ArithmeticException} if the index does not fit in an {@code int}.</p>
  *
- * <p>This class is immutable. The index is stored as a {@code long}; read it as an {@code int} via
- * {@link #index()} (which throws {@link ArithmeticException} on overflow) or as a {@code long} via
- * {@link #longIndex()}.</p>
+ * <p>This specialization of {@link Indexed} stores and returns the value without boxing
+ * it in a {@link Float} object.</p>
  *
- * <p><b>Usage Examples:</b></p>
+ * <p>Two pairs are equal when they have the same concrete class, index, and value.
+ * All NaNs compare equal, and positive and negative zero are distinct.</p>
+ *
  * <pre>{@code
- * IndexedFloat indexedFloat = IndexedFloat.of(3.14f, 2);
- * float value = indexedFloat.value();  // returns 3.14f
- * int index = indexedFloat.index();    // returns 2
+ * IndexedFloat item = IndexedFloat.of(3.5f, 5);
+ * float value = item.value();  // 3.5
+ * int index = item.index();  // 5
+ * item.toString();  // "[5]=3.5"
  * }</pre>
  *
  * @see Indexed
@@ -43,16 +46,15 @@ package com.landawn.abacus.util;
 @com.landawn.abacus.annotation.Immutable
 public final class IndexedFloat extends AbstractIndexed {
 
-    /** The float value associated with the index. */
+    /** The {@code float} value associated with the index. */
     private final float value;
 
     /**
-     * Constructs an IndexedFloat instance with the specified index and value.
-     * This is a package-private constructor; use {@link #of(float, int)} or
-     * {@link #of(float, long)} factory methods for creating instances.
+     * Stores the index and value without checking the sign of the index.
+     * The public factories {@link #of(float, int)} and {@link #of(float, long)} validate the index.
      *
-     * @param index the index position (non-negative long value)
-     * @param value the float value to be associated with the index
+     * @param index the index to store
+     * @param value the value to associate with the index
      */
     IndexedFloat(final long index, final float value) {
         super(index);
@@ -60,17 +62,19 @@ public final class IndexedFloat extends AbstractIndexed {
     }
 
     /**
-     * Creates a new IndexedFloat instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code int} index.
+     * Use {@link #of(float, long)} for indices greater than {@link Integer#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedFloat indexed = IndexedFloat.of(2.718f, 10);
+     * IndexedFloat item = IndexedFloat.of(3.5f, 0);
+     * int position = item.index();  // 0
      * }</pre>
      *
-     * @param value the float value to be associated with the index
-     * @param index the index position (must be non-negative, 0 to Integer.MAX_VALUE)
-     * @return a new immutable IndexedFloat instance containing the specified value and index
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param value the value to associate with the index
+     * @param index the position, from zero through {@link Integer#MAX_VALUE}
+     * @return a new {@code IndexedFloat} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(float, long)
      */
     public static IndexedFloat of(final float value, final int index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -79,19 +83,20 @@ public final class IndexedFloat extends AbstractIndexed {
     }
 
     /**
-     * Creates a new IndexedFloat instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code long} index.
+     * Use {@link #longIndex()} to read an index greater than {@link Integer#MAX_VALUE}.
      *
-     * <p>This overload accepts a long index for cases where the index might exceed Integer.MAX_VALUE.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedFloat indexed = IndexedFloat.of(1.414f, 5_000_000_000L);
+     * IndexedFloat item = IndexedFloat.of(3.5f, 5_000_000_000L);
+     * long position = item.longIndex();  // 5_000_000_000L
+     * item.index();  // throws ArithmeticException
      * }</pre>
      *
-     * @param value the float value to be associated with the index
-     * @param index the index position (must be non-negative, 0 to Long.MAX_VALUE)
-     * @return a new immutable IndexedFloat instance containing the specified value and index
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param value the value to associate with the index
+     * @param index the position, from zero through {@link Long#MAX_VALUE}
+     * @return a new {@code IndexedFloat} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(float, int)
      */
     public static IndexedFloat of(final float value, final long index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -100,30 +105,33 @@ public final class IndexedFloat extends AbstractIndexed {
     }
 
     /**
-     * Returns the float value stored in this IndexedFloat instance.
+     * Returns the {@code float} value associated with this index.
      *
-     * <p>The index associated with this value can be retrieved through {@link #index()}
-     * or {@link #longIndex()}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedFloat indexed = IndexedFloat.of(2.718f, 10);
-     * float v = indexed.value();  // returns 2.718f
-     * int i = indexed.index();    // returns 10
+     * IndexedFloat item = IndexedFloat.of(3.5f, 5);
+     * float value = item.value();  // 3.5
      * }</pre>
      *
-     * @return the float value associated with this index
+     * @return the stored value
+     * @see #index()
+     * @see #longIndex()
      */
     public float value() {
         return value;
     }
 
     /**
-     * Returns the hash code of this {@code IndexedFloat} instance.
+     * Returns a hash code computed from the value and the full {@code long} index.
+     * {@link Float#hashCode(float)} gives all NaNs the same hash code and
+     * distinguishes positive and negative zero.
      *
-     * <p>The hash code is computed from all bits of both the index and the value.</p>
+     * <pre>{@code
+     * IndexedFloat item = IndexedFloat.of(3.5f, 5);
+     * boolean sameHash = item.hashCode() == IndexedFloat.of(3.5f, 5L).hashCode();  // true
+     * }</pre>
      *
-     * @return the hash code value for this object
+     * @return the hash code of this pair
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -131,26 +139,24 @@ public final class IndexedFloat extends AbstractIndexed {
     }
 
     /**
-     * Checks if this {@code IndexedFloat} instance is equal to another object.
+     * Returns {@code true} if {@code obj} is an {@code IndexedFloat} with the same
+     * index and an equal value.
      *
-     * <p>Two {@code IndexedFloat} instances are equal if they have the same index and value.
-     * Float comparison is delegated to {@link N#equals(float, float)} ({@link Float#compare(float, float)}),
-     * which treats {@code NaN} as equal to {@code NaN} and distinguishes {@code 0.0f} from {@code -0.0f},
-     * consistent with {@link #hashCode()}.</p>
+     * <p>{@link N#equals(float, float)} compares values using {@link Float#compare(float, float)}.
+     * All NaNs compare equal, and positive and negative zero are distinct.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedFloat indexed1 = IndexedFloat.of(3.14f, 5);
-     * IndexedFloat indexed2 = IndexedFloat.of(3.14f, 5);
-     * IndexedFloat indexed3 = IndexedFloat.of(2.71f, 5);
-     *
-     * indexed1.equals(indexed2);  // returns true
-     * indexed1.equals(indexed3);  // returns false
+     * IndexedFloat item = IndexedFloat.of(3.5f, 5);
+     * item.equals(IndexedFloat.of(3.5f, 5L));  // true
+     * item.equals(IndexedFloat.of(3.5f, 6));  // false
+     * item.equals(IndexedFloat.of(4.5f, 5));  // false
+     * IndexedFloat.of(Float.NaN, 5).equals(IndexedFloat.of(Float.NaN, 5));  // true
+     * IndexedFloat.of(0.0f, 5).equals(IndexedFloat.of(-0.0f, 5));  // false
      * }</pre>
      *
-     * @param obj the object to compare with this {@code IndexedFloat} instance for equality
-     * @return {@code true} if the specified object is an {@code IndexedFloat} with the same
-     *         index and value, {@code false} otherwise
+     * @param obj the object to compare with this pair
+     * @return {@code true} if the pairs are equal, {@code false} otherwise
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {
@@ -158,17 +164,14 @@ public final class IndexedFloat extends AbstractIndexed {
     }
 
     /**
-     * Returns a string representation of this IndexedFloat instance.
+     * Returns this pair in the format {@code [index]=value}.
      *
-     * <p>The format is: {@code [index]=value}</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedFloat indexed = IndexedFloat.of(3.14f, 7);
-     * System.out.println(indexed);   // prints [7]=3.14
+     * IndexedFloat item = IndexedFloat.of(3.5f, 5);
+     * String text = item.toString();  // "[5]=3.5"
      * }</pre>
      *
-     * @return a string representation in the format {@code [index]=value}
+     * @return the full index in brackets, followed by {@code =} and the value
      */
     @Override
     public String toString() {

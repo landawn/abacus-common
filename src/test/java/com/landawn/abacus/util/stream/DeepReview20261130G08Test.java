@@ -184,7 +184,7 @@ public class DeepReview20261130G08Test extends TestBase {
                         .collect(Collectors.summarizingBigDecimal(d -> d))
                         .getAverage()
                         .toString());
-        assertEquals(-4.611686018427388E18d, Stream.of(Long.MAX_VALUE, 1L).collect(Collectors.averagingLong(l -> l)));
+        assertEquals(4.611686018427388E18d, Stream.of(Long.MAX_VALUE, 1L).collect(Collectors.averagingLong(l -> l)));
         assertEquals(0.0d, Stream.of(Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, -Double.MAX_VALUE).collect(Collectors.averagingDouble(d -> d)));
     }
 
@@ -623,13 +623,13 @@ public class DeepReview20261130G08Test extends TestBase {
         collectors.put("maxAll(cmp)", () -> Collectors.maxAll(mod));
         collectors.put("minAll(cmp, 2)", () -> Collectors.minAll(mod, 2));
         collectors.put("maxAll(cmp, 2)", () -> Collectors.maxAll(mod, 2));
-        collectors.put("minAll(toList)", () -> Collectors.minAll(Collectors.toList()));
-        collectors.put("maxAll(toList)", () -> Collectors.maxAll(Collectors.toList()));
+        collectors.put("minAll(toList)", () -> Collectors.<Integer, List<Integer>> minAll(Collectors.toList()));
+        collectors.put("maxAll(toList)", () -> Collectors.<Integer, List<Integer>> maxAll(Collectors.toList()));
         collectors.put("minAll(cmp, toList)", () -> Collectors.minAll(mod, Collectors.toList()));
         collectors.put("maxAll(cmp, counting)", () -> Collectors.maxAll(mod, Collectors.counting()));
-        collectors.put("minAllWith", () -> Collectors.minAllWith(Collectors.toList()));
+        collectors.put("minAllWith", () -> Collectors.<Integer, List<Integer>> minAllWith(Collectors.toList()));
         collectors.put("minAllWith(cmp)", () -> Collectors.minAllWith(mod, Collectors.toList()));
-        collectors.put("maxAllWith", () -> Collectors.maxAllWith(Collectors.toList()));
+        collectors.put("maxAllWith", () -> Collectors.<Integer, List<Integer>> maxAllWith(Collectors.toList()));
         collectors.put("maxAllWith(cmp)", () -> Collectors.maxAllWith(mod, Collectors.toList()));
         collectors.put("maxAllWith(cmp, finisher)", () -> Collectors.maxAllWith(mod, Collectors.toList(), o -> o.isPresent() ? o.get().toString() : "none"));
         collectors.put("minMax", () -> Collectors.minMax());
@@ -679,13 +679,13 @@ public class DeepReview20261130G08Test extends TestBase {
         collectors.put("reducing(mapper)", () -> Collectors.<Integer, String> reducing(String::valueOf, String::concat));
         collectors.put("reducingOrElseGet(mapper)", () -> Collectors.<Integer, String> reducingOrElseGet(String::valueOf, String::concat, () -> "E"));
         collectors.put("reducingOrElseThrow(mapper)", () -> Collectors.<Integer, String> reducingOrElseThrow(String::valueOf, String::concat));
-        collectors.put("groupingBy", () -> Collectors.groupingBy(i -> Objects.hashCode(i) % 3));
-        collectors.put("groupingBy(TreeMap)", () -> Collectors.groupingBy(i -> Objects.hashCode(i) % 3, TreeMap::new));
-        collectors.put("groupingBy(counting)", () -> Collectors.groupingBy(i -> Objects.hashCode(i) % 3, Collectors.counting()));
-        collectors.put("groupingBy(joining, TreeMap)",
-                () -> Collectors.groupingBy(i -> Objects.hashCode(i) % 3, Collectors.mapping(String::valueOf, Collectors.joining(",")), TreeMap::new));
-        collectors.put("groupingByConcurrent", () -> Collectors.groupingByConcurrent(i -> Objects.hashCode(i) % 3));
-        collectors.put("groupingByConcurrent(counting)", () -> Collectors.groupingByConcurrent(i -> Objects.hashCode(i) % 3, Collectors.counting()));
+        collectors.put("groupingBy", () -> Collectors.groupingBy((Integer i) -> Objects.hashCode(i) % 3));
+        collectors.put("groupingBy(TreeMap)", () -> Collectors.groupingBy((Integer i) -> Objects.hashCode(i) % 3, TreeMap::new));
+        collectors.put("groupingBy(counting)", () -> Collectors.groupingBy((Integer i) -> Objects.hashCode(i) % 3, Collectors.counting()));
+        collectors.put("groupingBy(joining, TreeMap)", () -> Collectors.groupingBy((Integer i) -> Objects.hashCode(i) % 3,
+                Collectors.mapping(String::valueOf, Collectors.joining(",")), TreeMap::new));
+        collectors.put("groupingByConcurrent", () -> Collectors.groupingByConcurrent((Integer i) -> Objects.hashCode(i) % 3));
+        collectors.put("groupingByConcurrent(counting)", () -> Collectors.groupingByConcurrent((Integer i) -> Objects.hashCode(i) % 3, Collectors.counting()));
 
         final Random rnd = new Random(42);
 

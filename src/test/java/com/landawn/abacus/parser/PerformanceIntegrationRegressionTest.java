@@ -6,13 +6,21 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.StringReader;
 import java.lang.management.ManagementFactory;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,9 +33,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.parser.discovery.PetMarker;
+import com.landawn.abacus.util.Beans;
+import com.landawn.abacus.util.ClassUtil;
 
 import performanceintegration.PerformanceIntegrationXmlModel;
 
@@ -243,6 +255,79 @@ class PerformanceIntegrationRegressionTest extends TestBase {
         final Method method = AbacusXmlParserImpl.class.getDeclaredMethod("getClassByNodeName", String.class, Class.class);
         method.setAccessible(true);
         return method;
+    }
+
+    @Test
+    void xmlDiscoveryScansOnceAndRanksCandidatesIndependentlyOfResourceOrder(@TempDir final Path temp) throws Exception {
+        final Path first = temp.resolve("first");
+        final Path second = temp.resolve("second");
+        final String root = "com/landawn/abacus/";
+        final List<URL> packages = List.of(Files.createDirectories(first.resolve(root)).toUri().toURL(),
+                Files.createDirectories(second.resolve(root)).toUri().toURL());
+        final AtomicInteger scans = new AtomicInteger();
+        final URL[] urls = { first.toUri().toURL(), second.toUri().toURL(), AbacusXmlParserImpl.class.getProtectionDomain().getCodeSource().getLocation(),
+                ClassUtil.class.getProtectionDomain().getCodeSource().getLocation(), ParserFactory.class.getProtectionDomain().getCodeSource().getLocation(),
+                PetMarker.class.getProtectionDomain().getCodeSource().getLocation() };
+
+        try (URLClassLoader loader = new URLClassLoader(urls, ClassLoader.getPlatformClassLoader()) {
+            @Override
+            public Enumeration<URL> getResources(final String name) throws IOException {
+                if (root.equals(name)) {
+                    scans.incrementAndGet();
+                    return Collections.enumeration(packages);
+                }
+                return super.getResources(name);
+            }
+        }) {
+            final Class<?> parser = Class.forName(AbacusXmlParserImpl.class.getName(), true, loader);
+            final Class<?> marker = Class.forName(PetMarker.class.getName(), false, loader);
+            final Method resolve = parser.getDeclaredMethod("getClassByNodeName", String.class, Class.class);
+            resolve.setAccessible(true);
+
+            // No classes yet. Trying the normalized spelling must reuse the original package scan.
+            assertNull(resolve.invoke(null, "pet-thing", marker));
+            assertEquals(1, scans.get());
+
+            // Put sub2 first physically. Another anchor must see the new classes despite the first anchor's miss.
+            copyCandidate(first, com.landawn.abacus.parser.discovery.sub2.PetThing.class);
+            copyCandidate(second, com.landawn.abacus.parser.discovery.sub1.PetThing.class);
+            final Class<?> preferred = Class.forName(com.landawn.abacus.parser.discovery.sub1.PetThing.class.getName(), false, loader);
+            assertSame(preferred, resolve.invoke(null, "pet-thing", parser));
+            assertSame(preferred, resolve.invoke(null, "pet-thing", parser));
+            assertEquals(2, scans.get());
+
+            // An exact spelling still takes precedence over all normalized alternatives.
+            copyCandidate(second, com.landawn.abacus.parser.discovery.sub1.Pet_Thing.class);
+            final Class<?> exact = Class.forName(com.landawn.abacus.parser.discovery.sub1.Pet_Thing.class.getName(), false, loader);
+            assertSame(exact, resolve.invoke(null, "pet_thing", marker));
+            assertEquals(3, scans.get());
+        }
+    }
+
+    private static void copyCandidate(final Path root, final Class<?> type) throws IOException {
+        final String entry = type.getName().replace('.', '/') + ".class";
+        final Path file = root.resolve(entry);
+        Files.createDirectories(file.getParent());
+        try (InputStream in = type.getResourceAsStream("/" + entry)) {
+            Files.copy(in, file);
+        }
+    }
+
+    @Test
+    void unnamedAnchorUsesTheCallerPackageAndUnknownNodesStayOutOfGlobalBeanCaches() throws Exception {
+        final Method resolve = AbacusXmlParserImpl.class.getDeclaredMethod("getClassByNodeName", String.class, Class.class, String[].class);
+        resolve.setAccessible(true);
+        final Class<?> unnamed = Class.forName("UnnamedDiscoveryCandidate");
+        final String[] caller = { PerformanceIntegrationXmlModel.class.getPackageName() };
+        assertSame(PerformanceIntegrationXmlModel.Inner.class, resolve.invoke(null, "inner", unnamed, caller));
+
+        final String unknown = "missing_xml_discovery_node_92308";
+        assertNull(resolve.invoke(null, unknown, unnamed, caller));
+        for (final String pool : List.of("formalizedPropNamePool", "camelCasePropNamePool")) {
+            final Field field = Beans.class.getDeclaredField(pool);
+            field.setAccessible(true);
+            assertNull(((Map<?, ?>) field.get(null)).get(unknown));
+        }
     }
 
     @Test

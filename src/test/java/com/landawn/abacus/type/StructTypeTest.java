@@ -304,4 +304,60 @@ public class StructTypeTest extends TestBase {
         assertThrows(UnsupportedOperationException.class, () -> typeA.valueOf((Object) structB));
         verifyNoInteractions(structA, structB);
     }
+
+    @Test
+    public void testGetReleasesRejectedJdbcLocatorsOnBothOverloads() throws SQLException {
+        final java.sql.Blob blobByIndex = mock(java.sql.Blob.class);
+        final java.sql.Blob blobByName = mock(java.sql.Blob.class);
+        final java.sql.Clob clobByIndex = mock(java.sql.Clob.class);
+        final java.sql.Clob clobByName = mock(java.sql.Clob.class);
+        final java.sql.Array arrayByIndex = mock(java.sql.Array.class);
+        final java.sql.Array arrayByName = mock(java.sql.Array.class);
+        final java.sql.SQLXML xmlByIndex = mock(java.sql.SQLXML.class);
+        final java.sql.SQLXML xmlByName = mock(java.sql.SQLXML.class);
+        final SQLException freeFailure = new SQLException("free failed");
+        doThrow(freeFailure).when(xmlByName).free();
+
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getObject(1)).thenReturn(blobByIndex);
+        when(rs.getObject("blob")).thenReturn(blobByName);
+        when(rs.getObject(2)).thenReturn(clobByIndex);
+        when(rs.getObject("clob")).thenReturn(clobByName);
+        when(rs.getObject(3)).thenReturn(arrayByIndex);
+        when(rs.getObject("arr")).thenReturn(arrayByName);
+        when(rs.getObject(4)).thenReturn(xmlByIndex);
+        when(rs.getObject("xml")).thenReturn(xmlByName);
+
+        assertThrows(ClassCastException.class, () -> type.get(rs, 1));
+        assertThrows(ClassCastException.class, () -> type.get(rs, "blob"));
+        assertThrows(ClassCastException.class, () -> type.get(rs, 2));
+        assertThrows(ClassCastException.class, () -> type.get(rs, "clob"));
+        assertThrows(ClassCastException.class, () -> type.get(rs, 3));
+        assertThrows(ClassCastException.class, () -> type.get(rs, "arr"));
+        assertThrows(ClassCastException.class, () -> type.get(rs, 4));
+        final ClassCastException xmlThrown = assertThrows(ClassCastException.class, () -> type.get(rs, "xml"));
+        assertSame(freeFailure, xmlThrown.getSuppressed()[0]);
+
+        verify(blobByIndex).free();
+        verify(blobByName).free();
+        verify(clobByIndex).free();
+        verify(clobByName).free();
+        verify(arrayByIndex).free();
+        verify(arrayByName).free();
+        verify(xmlByIndex).free();
+        verify(xmlByName).free();
+    }
+
+    @Test
+    public void testGetByNameRejectsMismatchedStructSubtype() throws SQLException {
+        final Type<StructSubtypeA> typeA = TypeFactory.getType(StructSubtypeA.class);
+        final StructSubtypeB structB = mock(StructSubtypeB.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getObject(1)).thenReturn(structB);
+        when(rs.getObject("struct_col")).thenReturn(structB);
+
+        assertThrows(ClassCastException.class, () -> typeA.get(rs, 1));
+        assertThrows(ClassCastException.class, () -> typeA.get(rs, "struct_col"));
+        verifyNoInteractions(structB);
+    }
 }

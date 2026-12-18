@@ -15,14 +15,12 @@
 package com.landawn.abacus.util.stream;
 
 import java.nio.IntBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.IntSummaryStatistics;
 import java.util.Iterator;
 import java.util.List;
-import java.util.ListIterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
@@ -54,12 +52,12 @@ import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.TerminalOp;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.BiConsumers;
-import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Fn.FI;
 import com.landawn.abacus.util.IndexedInt;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.InternalUtil;
+import com.landawn.abacus.util.InternalUtil.ConcatSources;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Pair;
@@ -85,57 +83,40 @@ import com.landawn.abacus.util.function.ObjIntFunction;
 import com.landawn.abacus.util.function.ToIntFunction;
 
 /**
- * A specialized stream implementation for processing sequences of integer values with functional-style operations.
- * This abstract class extends {@link StreamBase} and provides comprehensive integer-specific operations including
- * filtering, mapping, reduction, and collection operations optimized for int data types.
+ * A stream of primitive {@code int} values.
+ * Sequential and parallel operations such as {@code filter}, {@code map}, and {@code reduce}
+ * pass values directly to primitive callbacks without boxing.
  *
- * <p>IntStream represents a sequence of integer elements supporting sequential and parallel aggregate operations.
- * It provides a more efficient alternative to generic {@link Stream} when working specifically with integer values,
- * avoiding boxing/unboxing overhead and offering integer-specific utility methods for numerical computations.
+ * <h2>Using a stream</h2>
+ * <p>Create, configure, and consume a pipeline on one thread. Each stream supports a single
+ * traversal. Continue with the stream returned by each intermediate operation. To branch or
+ * repeat a computation, create a fresh stream. Unless a method documents a snapshot, keep
+ * the source and other inputs unchanged until traversal finishes or the stream closes.</p>
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Primitive Specialization:</b> Compile-time {@code int} operations without boxing</li>
- *   <li><b>Performance:</b> Optimized for int primitives, avoiding boxing overhead</li>
- *   <li><b>Numerical Operations:</b> Specialized methods for mathematical computations and statistical analysis</li>
- *   <li><b>Range Generation:</b> Built-in support for generating integer ranges and sequences</li>
- *   <li><b>Parallel Support:</b> Efficient parallel processing capabilities for large integer datasets</li>
- *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
- * </ul>
+ * <p>Most intermediate operations are lazy. A terminal operation consumes the pipeline and
+ * closes it on success or failure. For manual traversal with {@link #iterator()}, use
+ * try-with-resources to close the stream. Repeated calls to {@link #close()} are safe.
+ * A closed stream rejects further processing with {@link IllegalStateException}.</p>
  *
- * <p><b>IMPORTANT - one thread, one pipeline:</b></p>
- * <ol>
- *   <li><b>A stream must not be used by more than one thread.</b> {@code IntStream} is not thread-safe: create it, call
- *       its operations and consume it on a single thread. A parallel {@code IntStream} ({@code parallel(..)}) runs its
- *       stages on worker threads. That concurrency is internal to the stream; it does not make the stream itself safe
- *       to be called from several threads. The one exception is {@code close()}, which may be called from another
- *       thread to stop a traversal under way.</li>
- *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
- *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
- *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
- *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
- *       undefined; create a new stream for each pipeline.</li>
- * </ol>
+ * <p>Parallel stages use workers internally. This does not make a stream thread-safe.
+ * Another thread can request cancellation with {@code close()}, subject to the restrictions
+ * on subscriber handoff described in {@link Stream}.</p>
  *
- * <p><b>IMPORTANT - Stream Lifecycle:</b>
- * <ul>
- *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
- *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
- *   <li>Streams are automatically closed after terminal operations complete</li>
- *   <li>Use try-with-resources for streams created from I/O sources</li>
- *   <li>Underlying sources and input collections or arrays passed to stream operations should not be modified during stream construction or traversal; otherwise, unexpected behavior or results may occur</li>
- * </ul>
+ * <h2>Parallel execution and order</h2>
+ * <p>Parallel stages such as {@code map}, {@code filter}, and {@code flatMap} can emit results
+ * in completion order. Stay sequential when encounter order matters. Switching back to
+ * {@code sequential()} does not restore an order lost upstream.</p>
  *
- * <p><b>Common Use Cases:</b>
- * <ul>
- *   <li><b>Mathematical Computations:</b> Numerical analysis, statistical calculations, aggregations</li>
- *   <li><b>Data Processing:</b> Processing large datasets of integer numbers</li>
- *   <li><b>Range Operations:</b> Generating sequences, loops, and iterative computations</li>
- *   <li><b>Array Processing:</b> Efficient processing of integer arrays and collections</li>
- *   <li><b>Index Operations:</b> Working with array indices and position-based computations</li>
- * </ul>
+ * <p>Use associative, commutative operations for parallel reductions. When several
+ * elements map to the same key, {@code toMap} can merge their values in any order and
+ * {@code groupTo} can pass them to the downstream collector in any order.</p>
  *
- * <p><b>Usage Examples:</b></p>
+ * <h2>Working with {@code int} values</h2>
+ * <p><b>Set operations:</b> {@code intersection(Collection)} and {@code difference(Collection)} accept any
+ * {@code Collection<?>} and compare each element as a boxed {@code Integer} using {@code equals}, so a collection of
+ * another box type silently matches nothing: {@code IntStream.of(1, 2).intersection(List.of(1L, 2L))} (a {@code List<Long>}) is empty.
+ *
+ * <h2>Usage examples</h2>
  * <pre>{@code
  * // Basic integer stream operations
  * IntStream.of(1, 2, 3, 4, 5)
@@ -150,19 +131,19 @@ import com.landawn.abacus.util.function.ToIntFunction;
  *     .toArray();               // [2, 4, 6, 8, 10, 12, 14, 16, 18, 20]
  *
  * // Statistical operations
- * IntSummaryStatistics stats = IntStream.of(scores)
+ * IntSummaryStatistics stats = IntStream.of(42, -1, 85)
  *     .filter(score -> score >= 0)  // filters valid scores
  *     .summaryStatistics();         // gets min, max, avg, count
  *
  * // Parallel processing for large datasets
  * long result = IntStream.range(1, 1_000_000)
  *     .parallel()                    // uses parallel processing
- *     .filter(this::isPrime)         // filters prime numbers
+ *     .filter(i -> i % 2 == 0)       // keeps even numbers
  *     .mapToLong(i -> (long) i * i)  // squares in long precision
  *     .sum();                        // sums the squares
  *
  * // Integration with other stream types
- * DoubleStream averages = IntStream.of(data)
+ * DoubleStream averages = IntStream.of(42, 56, 85)
  *     .mapToDouble(i -> i / 100.0)  // maps to percentages
  *     .filter(d -> d > 0.5);        // keeps values > 50%
  * }</pre>
@@ -176,14 +157,6 @@ import com.landawn.abacus.util.function.ToIntFunction;
  *   <li>{@code range()}, {@code rangeClosed()} - Generate integer sequences</li>
  *   <li>{@code mapToLong()}, {@code mapToDouble()}, {@code mapToObj()} - Convert to other stream types</li>
  *   <li>{@code boxed()} - Convert to Stream&lt;Integer&gt;</li>
- * </ul>
- *
- * <p><b>Performance Considerations:</b>
- * <ul>
- *   <li>Use IntStream instead of {@code Stream<Integer>} to avoid boxing overhead</li>
- *   <li>The benefit of parallel processing depends on input size, operation cost, and available processors; benchmark representative workloads</li>
- *   <li>Sequential processing is more efficient for small datasets and simple operations</li>
- *   <li>Most intermediate operations defer processing until traversal; consult each operation for eager evaluation or buffering</li>
  * </ul>
  *
  * <p><b>abacus {@code IntStream} vs. {@link java.util.stream.IntStream JDK IntStream} &mdash; how they differ:</b>
@@ -260,11 +233,14 @@ import com.landawn.abacus.util.function.ToIntFunction;
  *     </tr>
  *     <tr>
  *       <td>{@code count()}</td>
- *       <td><b><i>abacus</i></b>: traverses the pipeline, so an upstream {@code peek}/{@code filter} still runs. The one exception is a stream created by {@code from(java.util.stream.*)} with no abacus operation after it other than {@code skip}: that delegates {@code count()} (after the skip) straight to the wrapped JDK stream, which may skip its own {@code peek} &middot; &#9888;&#65039; <b><i>JDK</i></b> (9+): may return the count without traversal when the element count is already known</td>
+ *       <td><b><i>abacus</i></b> evaluates upstream abacus {@code peek} and {@code filter} stages.
+ *           A known source size may avoid other traversal. In particular, {@code from(java.util.stream.*)}
+ *           can delegate directly to the JDK, including after a skip, so JDK stages follow JDK rules.
+ *           &middot; &#9888;&#65039; <b><i>JDK</i></b> may return the count without traversal when the size is known.</td>
  *     </tr>
  *     <tr>
  *       <td>{@code peek}/{@code onEach}</td>
- *       <td><b><i>abacus</i></b>: always invokes the action for every element pulled &middot; &#9888;&#65039; <b><i>JDK</i></b>: the action "may not be invoked" for elements it optimizes away (e.g. under a short-circuiting {@code count()})</td>
+ *       <td><b><i>abacus</i></b>: always invokes the action for every element pulled &middot; &#9888;&#65039; <b><i>JDK</i></b>: the action "may not be invoked" for elements it optimizes away (e.g. when {@code count()} uses the known size)</td>
  *     </tr>
  *     <tr>
  *       <td>{@code iterator()}</td>
@@ -285,15 +261,15 @@ import com.landawn.abacus.util.function.ToIntFunction;
  * {@link #toJdkStream()} returns one, while {@link #boxed()}, {@link #asLongStream()} and
  * {@link #asDoubleStream()} bridge to the object and wider primitive streams.
  *
- * <p><b>Set operations:</b> {@code intersection(Collection)} and {@code difference(Collection)} accept any
- * {@code Collection<?>} and compare each element as a boxed {@code Integer} using {@code equals}, so a collection of
- * another box type silently matches nothing: {@code IntStream.of(1, 2).intersection(List.of(1L, 2L))} (a {@code List<Long>}) is empty.
- *
- * @see StreamBase
- * @see LongStream
- * @see DoubleStream
- * @see FloatStream
+ * @see BaseStream
  * @see Stream
+ * @see EntryStream
+ * @see ByteStream
+ * @see CharStream
+ * @see ShortStream
+ * @see LongStream
+ * @see FloatStream
+ * @see DoubleStream
  * @see IntIterator
  * @see IntList
  * @see IntSummaryStatistics
@@ -315,11 +291,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Returns a stream consisting of the elements of this stream that match the given predicate.
-     * This is an intermediate operation that filters elements based on the provided condition.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The predicate should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the elements that match {@code predicate}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -328,10 +300,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toArray();   // returns [4, 5]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine if it should be included
-     * @return a new stream consisting of the elements that match the given predicate
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of the matching elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#filter(Predicate)
@@ -342,36 +315,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream filter(final IntPredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the longest prefix of elements from this stream
-     * that satisfy the given predicate. As soon as an element fails the predicate test,
-     * no further elements are processed for inclusion. This is an intermediate operation.
+     * Returns the longest matching prefix of a sequential stream.
+     * The first element for which {@code predicate} returns {@code false} is excluded.
      *
-     * <p>The returned stream stops once it encounters an element for which the predicate returns {@code false}.
-     * For sorted data, this acts as a logical "take while condition is true" operation.
-     *
-     * <p><b>Notes on parallel streams:</b><br>
-     * ⚠️ In a parallel stream, elements after the first unmatched element (the first element for which
-     * the predicate returns {@code false}) may still be processed and included in the result if they
-     * individually satisfy the predicate.<br>
-     * There is no guarantee of encounter-order prefix semantics in parallel streams.
-     *
-     * <p>Parallel-stream behavior of these related operations:</p>
-     * <pre>
-     * ┌─────────────────┬─────────────────────────┬────────────────────────────────────────────────────────────────┐
-     * │     Method      │        Boundary         │                            Warning                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ takeWhile       │ first unmatched         │ elements after it may still be processed and included if they  │
-     * │                 │ (predicate false)       │ individually satisfy the predicate                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ dropWhile (+    │ first unmatched         │ prefix boundary is preserved: only the leading run is          │
-     * │ onDrop)         │ (predicate false)       │ dropped (predicate checks are serialized). Downstream          │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ skipUntil       │ first matched           │ prefix boundary is preserved: only the leading run is          │
-     * │                 │ (predicate true)        │ skipped (it is dropWhile(not predicate)). Downstream           │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * └─────────────────┴─────────────────────────┴────────────────────────────────────────────────────────────────┘
-     * </pre>
+     * <p>In parallel, workers can test and emit matching elements beyond the first
+     * nonmatching element. Use a sequential pipeline when the exact prefix matters.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -385,10 +333,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [2, 4, 6, 8]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine when to stop taking elements
-     * @return a new stream consisting of elements from this stream until an element is encountered that doesn't match the predicate
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of matching elements subject to the parallel ordering rules above
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#takeWhile(Predicate)
@@ -399,34 +348,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream takeWhile(final IntPredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements from the start while the given predicate evaluates to
-     * {@code true}. Once an element fails the predicate test, all subsequent elements
-     * are included without further filtering. This is an intermediate operation.
+     * Skips the leading elements while {@code predicate} returns {@code true}.
+     * The first nonmatching element and all subsequent elements are retained
+     * without further predicate checks.
      *
-     * <p>The resulting stream begins with the first element for which the predicate
-     * returns {@code false}, effectively performing a "drop while condition is true"
-     * operation that preserves encounter order in sequential streams.
-     *
-     * <p><b>Notes on parallel streams:</b> The initial matching prefix is determined in the order this
-     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized (made one
-     * at a time, in the order the elements are taken), so exactly the leading run of that arrival order is dropped. That is
-     * source encounter order only when no parallel stage precedes this one. An upstream parallel stage
-     * merges its workers' output in completion order, so the prefix dropped here can differ from the
-     * source-order prefix, and elements that follow the source-order boundary can be dropped with it.
-     * Once the predicate first returns {@code false}, that element and all later elements are retained
-     * without further predicate checks. Parallel downstream processing may reorder the retained elements.
-     *
-     * <p>Parallel-stream behavior of these related operations:</p>
-     * <ul>
-     *   <li>{@code takeWhile}: elements after the first predicate failure may still be included
-     *       if they individually satisfy the predicate.</li>
-     *   <li>{@code dropWhile}, including the {@code onDrop} overload: drops only the initial
-     *       matching prefix; the first nonmatching element and all later elements are retained.</li>
-     *   <li>{@code skipUntil}: skips only the initial nonmatching prefix; the first matching
-     *       element and all later elements are retained.</li>
-     * </ul>
-     * <p>Parallel processing does not guarantee the encounter order of the retained elements.</p>
+     * <p>Parallel workers take and test each element under the same lock. This preserves
+     * the prefix boundary, although retained elements may be emitted out of order.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -440,11 +367,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [3, 10]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine when to stop dropping elements
-     * @return a new stream consisting of the remaining elements of this stream after dropping elements
-     *         while the given predicate returns {@code true}
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of the elements following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#dropWhile(Predicate)
@@ -455,11 +382,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream dropWhile(final IntPredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an IntStream consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that transforms each int element using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code int} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -468,12 +391,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toArray();   // returns [2, 4, 6, 8]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to int
-     * @return a new IntStream consisting of the results of applying the mapper function to each element
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code int} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#map(Function)
@@ -483,12 +405,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream map(IntUnaryOperator mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a CharStream consisting of the results of applying the given
-     * function to the elements of this stream. This is an intermediate operation
-     * that transforms each int element to a char value using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code char} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -503,12 +420,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toCharList();   // returns ['0', '1', '2', '3', '4']
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to char
-     * @return a new CharStream consisting of the results of applying the mapper function to each element
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code char} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(IntUnaryOperator)
@@ -519,12 +435,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract CharStream mapToChar(IntToCharFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a ByteStream consisting of the results of applying the given
-     * function to the elements of this stream. This is an intermediate operation
-     * that transforms each int element to a byte value using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code byte} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -539,12 +450,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toByteList();   // returns [52, 120] (bit patterns 0x34 and 0x78)
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to byte
-     * @return a new ByteStream consisting of the results of applying the mapper function to each element
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code byte} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(IntUnaryOperator)
@@ -555,12 +465,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract ByteStream mapToByte(IntToByteFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a ShortStream consisting of the results of applying the given
-     * function to the elements of this stream. This is an intermediate operation
-     * that transforms each int element to a short value using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code short} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -575,12 +480,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toShortList();   // returns [22136, -4351] (bit patterns 0x5678 and 0xEF01)
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to short
-     * @return a new ShortStream consisting of the results of applying the mapper function to each element of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code short} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(IntUnaryOperator)
@@ -591,12 +495,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract ShortStream mapToShort(IntToShortFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a LongStream consisting of the results of applying the given
-     * function to the elements of this stream. This is an intermediate operation
-     * that transforms each int element to a long value using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code long} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -611,12 +510,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toArray();   // returns [100000000L, 400000000L, 900000000L]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to long
-     * @return a new LongStream consisting of the results of applying the mapper function to each element of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code long} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(IntUnaryOperator)
@@ -627,12 +525,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract LongStream mapToLong(IntToLongFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a FloatStream consisting of the results of applying the given
-     * function to the elements of this stream. This is an intermediate operation
-     * that transforms each int element to a float value using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code float} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -647,12 +540,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toArray();   // returns [0.25f, 0.5f, 0.75f, 1.0f]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to float
-     * @return a new FloatStream consisting of the results of applying the mapper function to each element of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code float} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(IntUnaryOperator)
@@ -663,12 +555,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract FloatStream mapToFloat(IntToFloatFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a DoubleStream consisting of the results of applying the given
-     * function to the elements of this stream. This is an intermediate operation
-     * that transforms each int element to a double value using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code double} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -683,12 +570,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toArray();   // returns [1.0, 2.0, 3.0, 4.0]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to double
-     * @return a new DoubleStream consisting of the results of applying the mapper function to each element of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code double} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(IntUnaryOperator)
@@ -700,12 +586,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract DoubleStream mapToDouble(IntToDoubleFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued Stream consisting of the results of applying the
-     * given function to the elements of this stream. This is an intermediate operation
-     * that transforms each int element to an object of type T using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the elements produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -714,19 +595,18 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .mapToObj(String::valueOf)
      *       .toList();   // returns ["1", "2", "3", "4"]
      *
-     * // Create objects from integers
+     * record Point(int x, int y) {}
      * IntStream.range(0, 3)
      *       .mapToObj(i -> new Point(i, i * 2))
-     *       .toList();   // returns [Point(0,0), Point(1,2), Point(2,4)]
+     *       .toList();   // returns [Point[x=0, y=0], Point[x=1, y=2], Point[x=2, y=4]]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element from int to T
-     * @return a new Stream of objects resulting from applying the mapper function to each element of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #map(IntUnaryOperator)
@@ -737,11 +617,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract <T> Stream<T> mapToObj(IntFunction<? extends T> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element. Each non-null mapped stream is
-     * closed after its contents are consumed or when the resulting stream is closed.
-     * A null mapped stream is treated as empty.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code int} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -765,14 +643,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [1, 1, 2, 2, 3, 3]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to IntStream
-     * @return a new {@link IntStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code int} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
+     *         returned stream, when {@code mapper} returns this stream, the result itself, or a view sharing either iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      */
@@ -781,8 +658,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream flatMap(IntFunction<? extends IntStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of a mapped {@link java.util.Collection Collection} produced by applying the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting collections
+     * into a single stream of {@code int} values. A {@code null} result contributes no elements.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -793,16 +670,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *   <li>{@link #flattMap(IntFunction) flattMap} (double 't', uppercase 'M') - transforms each element into a standard {@link java.util.stream.IntStream java.util.stream.IntStream} (JDK).</li>
      * </ul>
      *
-     * <p>Each element is transformed into a collection, and all resulting collections are flattened
-     * into a single {@code IntStream}. If the mapper returns {@code null} or an empty collection
-     * for a given element, that element contributes no values to the resulting stream.
-     *
      * <p><b>Null elements within a collection</b> returned by the mapper are <em>not</em> propagated as
      * exceptions. Each {@code null} {@link Integer} entry is replaced with the primitive default value
      * {@code 0} so that this operation never throws {@link NullPointerException} when unboxing.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -816,12 +686,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *          .toArray();   // [0, 7]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to {@code Collection<Integer>}
-     * @return a new {@code IntStream} consisting of the flattened contents of the collections produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to a collection
+     * @return a stream of the {@code int} values from the mapped collections
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(IntFunction)
@@ -834,9 +703,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream flatmap(IntFunction<? extends Collection<Integer>> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of the array produced by applying the provided mapping function to each element.
-     * A {@code null} mapped array is treated as empty.
+     * Applies {@code mapper} to each element and flattens the resulting arrays
+     * into a single stream of {@code int} values. A {@code null} result contributes no elements.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -846,9 +714,6 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *   <li>{@link #flatMapArray(IntFunction) flatMapArray} (this method) - transforms elements into an {@code int[]} array.</li>
      *   <li>{@link #flattMap(IntFunction) flattMap} (double 't', uppercase 'M') - transforms elements into a standard {@link java.util.stream.IntStream java.util.stream.IntStream} (JDK).</li>
      * </ul>
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -863,12 +728,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [1, 11, 2, 12, 3, 13]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from int to int[]
-     * @return a new {@code IntStream} consisting of the flattened contents of the arrays produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to an array
+     * @return a stream of the {@code int} values from the mapped arrays
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(IntFunction)
@@ -911,10 +775,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Returns a stream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element. The mapped streams are
-     * standard JDK IntStreams.
+     * Applies {@code mapper} to each element and flattens the resulting JDK streams
+     * into a single stream of {@code int} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -938,15 +801,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [5, 10, 10, 20]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped JDK stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a JDK IntStream
-     * @return a new {@code IntStream} consisting of the flattened contents of the mapped JDK {@code IntStream} instances
+     * @param mapper a stateless, non-interfering function that maps each element to a JDK stream
+     * @return a stream of the {@code int} values from the mapped JDK streams
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(IntFunction)
@@ -976,12 +835,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns []
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param mapper a non-interfering, stateless function to apply to each element
      * @return a new {@link IntStream} consisting of the flattened contents of the mapped JDK streams
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @Beta
     @ParallelSupported
@@ -995,9 +855,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Returns a CharStream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code char} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1012,17 +872,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toCharList();   // returns ['*', '*', '*', '*', '*']
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a CharStream
-     * @return a new {@link CharStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code char} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -1030,9 +886,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract CharStream flatMapToChar(IntFunction<? extends CharStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a ByteStream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code byte} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1042,17 +898,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toByteList();   // returns [1, 10, 2, 20]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a ByteStream
-     * @return a new {@link ByteStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code byte} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -1060,9 +912,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract ByteStream flatMapToByte(IntFunction<? extends ByteStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a ShortStream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code short} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1072,17 +924,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toShortList();   // returns [100, 101, 200, 201]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a ShortStream
-     * @return a new {@link ShortStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code short} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -1090,9 +938,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract ShortStream flatMapToShort(IntFunction<? extends ShortStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a LongStream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code long} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1102,17 +950,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toLongList();   // returns [1L, 100L, 2L, 200L]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a LongStream
-     * @return a new {@link LongStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code long} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -1120,9 +964,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract LongStream flatMapToLong(IntFunction<? extends LongStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a FloatStream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code float} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1132,17 +976,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toFloatList();   // returns [1.0f, 1.5f, 2.0f, 2.5f]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a FloatStream
-     * @return a new {@link FloatStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code float} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -1150,9 +990,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract FloatStream flatMapToFloat(IntFunction<? extends FloatStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a DoubleStream consisting of the results of replacing each element of
-     * this stream with the contents of a mapped stream produced by applying
-     * the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code double} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1162,17 +1002,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toDoubleList();   // returns [1.0, 1.5, 2.0, 2.5]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a DoubleStream
-     * @return a new {@link DoubleStream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code double} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -1180,13 +1016,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract DoubleStream flatMapToDouble(IntFunction<? extends DoubleStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued Stream consisting of the results of replacing each element of this stream
-     * with the contents of a mapped stream produced by applying the provided mapping function to each element.
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of elements. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1196,15 +1028,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toList();   // returns ["1", "num1", "2", "num2"]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element to a Stream
-     * @return a new object-valued {@link Stream} consisting of the flattened contents of the mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the elements from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(IntFunction)
      * @see #flatmapToObj(IntFunction)
@@ -1214,12 +1045,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract <T> Stream<T> flatMapToObj(IntFunction<? extends Stream<? extends T>> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued Stream consisting of the results of replacing each element of this stream
-     * with the contents of a collection produced by applying the provided mapping function to each element.
-     * A {@code null} mapped collection is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting collections
+     * into a single stream of elements. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1229,13 +1056,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toList();   // returns ["1", "x1", "2", "x2"]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element to a Collection
-     * @return a new object-valued {@link Stream} consisting of the flattened contents of the collections produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to a collection
+     * @return a stream of the elements from the mapped collections
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToObj(IntFunction)
@@ -1246,12 +1072,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract <T> Stream<T> flatmapToObj(IntFunction<? extends Collection<? extends T>> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns an object-valued Stream consisting of the results of replacing each element of this stream
-     * with the contents of an array produced by applying the provided mapping function to each element.
-     * A {@code null} mapped array is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting arrays
+     * into a single stream of elements. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1261,13 +1083,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toList();   // returns ["1", "x1", "2", "x2"]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element to an array
-     * @return a new object-valued {@link Stream} consisting of the flattened contents of the arrays produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to an array
+     * @return a stream of the elements from the mapped arrays
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToObj(IntFunction)
@@ -1279,9 +1100,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract <T> Stream<T> flatMapArrayToObj(IntFunction<T[]> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given
-     * multi-mapping function to each element. The multi-mapping function
-     * can map each element to zero, one, or multiple output elements.
+     * Returns a stream of the elements emitted by {@code mapper}.
+     * For each input element, the mapper can pass zero or more output elements
+     * to the supplied consumer.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1294,7 +1115,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [1, 10, 2, 20, 3, 30]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p>During sequential traversal, a source callback or mapper that recursively probes or reads
+     * the same open result iterator receives an {@link IllegalStateException}. The callback can
+     * still close the result.</p>
      *
      * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
      * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result.</p>
@@ -1302,9 +1125,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported};
      * buffers the values emitted for one input element before exposing them downstream.
      *
-     * @param mapper a non-interfering, stateless function that generates zero or more
-     *               output values for each input value
-     * @return a new {@link IntStream} consisting of the elements generated by the mapper
+     * @param mapper a stateless, non-interfering function that emits zero or more elements per input
+     * @return a stream of the emitted elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
@@ -1313,8 +1135,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream mapMulti(IntMapMultiConsumer mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream containing the values from the non-empty optional results produced by the
-     * mapping function. Empty optional results contribute no elements.
+     * Applies {@code mapper} to each element and returns a stream of the
+     * values present in the resulting optionals. Empty optionals contribute no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1324,17 +1146,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [20, 40]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
      * <p>Note: copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License 2.0 and may be modified.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an element that has no result; a {@code null}
      * return fails with a {@link NullPointerException} when the element is reached.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param mapper a non-interfering, stateless function that transforms each element to an OptionalInt
-     * @return a new {@link IntStream} consisting of the present values from the non-empty {@code OptionalInt} results produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to a non-null optional
+     * @return a stream of the values present in the mapped optionals
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
@@ -1344,8 +1165,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream mapPartial(IntFunction<OptionalInt> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream containing the values from the non-empty optional results produced by the
-     * mapping function. Empty optional results contribute no elements.
+     * Applies {@code mapper} to each element and returns a stream of the
+     * values present in the resulting JDK optionals. Empty optionals contribute no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1355,17 +1176,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [6, 8]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
      * <p>Note: copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License 2.0 and may be modified.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an element that has no result; a {@code null}
      * return fails with a {@link NullPointerException} when the element is reached.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param mapper a non-interfering, stateless function that transforms each element to a JDK OptionalInt
-     * @return a new {@link IntStream} consisting of the present values from the non-empty {@code java.util.OptionalInt} results produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to a non-null optional
+     * @return a stream of the values present in the mapped optionals
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
@@ -1375,10 +1195,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream mapPartialJdk(IntFunction<java.util.OptionalInt> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given mapper function to the first and last element of the ranges in this stream,
-     * where elements in a range are determined by the sameRange predicate.
-     * The first argument tested by sameRange is the first element of the current range, and the second argument is the next element to check.
-     * If {@code true} is returned, the next element belongs to the same range as the first element.
+     * Maps each consecutive range to one result using its first and last elements.
+     * The first element starts a range. For each candidate, {@code sameRange} compares
+     * the first element of the current range with the candidate. A failed test starts
+     * a new range at that candidate. For a one-element range, {@code mapper} receives
+     * the same element twice.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1394,15 +1215,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}. The range mapper runs after the group is complete.</p>
      *
-     * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
-     *              If {@code true} is returned, the next element belongs to the same range as the first element.
-     * @param mapper a function that maps a range (defined by its first and last element) to an output element
-     * @return a new stream consisting of the results of applying the mapper function to each range of elements
+     * @param sameRange a predicate that tests the first element of a range and the next candidate
+     * @param mapper a function that maps the first and last elements of a range to a result
+     * @return a stream containing one result per range
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code sameRange}, {@code mapper} is {@code null}
      * @see Stream#rangeMap(BiPredicate, BiFunction)
@@ -1412,10 +1232,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream rangeMap(final IntBiPredicate sameRange, final IntBinaryOperator mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given mapper function to the first and last element of the ranges in this stream,
-     * where elements in a range are determined by the sameRange predicate.
-     * The first argument tested by sameRange is the first element of the current range, and the second argument is the next element to check.
-     * If {@code true} is returned, the next element belongs to the same range as the first element.
+     * Maps each consecutive range to one result using its first and last elements.
+     * The first element starts a range. For each candidate, {@code sameRange} compares
+     * the first element of the current range with the candidate. A failed test starts
+     * a new range at that candidate. For a one-element range, {@code mapper} receives
+     * the same element twice.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1432,16 +1253,15 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}. The range mapper runs after the group is complete.</p>
      *
      * @param <T> the element type of the new stream
-     * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
-     *              If {@code true} is returned, the next element belongs to the same range as the first element.
-     * @param mapper a function that maps a range (defined by its first and last element) to an output object of type T
-     * @return a new stream consisting of the results of applying the mapper function to each range of elements
+     * @param sameRange a predicate that tests the first element of a range and the next candidate
+     * @param mapper a function that maps the first and last elements of a range to a result
+     * @return a stream containing one result per range
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code sameRange}, {@code mapper} is {@code null}
      * @see Stream#rangeMap(BiPredicate, BiFunction)
@@ -1452,8 +1272,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream into groups based on a predicate.
-     * Elements for which the predicate returns {@code true} when applied to adjacent elements are grouped together into lists.
+     * Groups consecutive elements into lists.
+     * The predicate {@code collapsible} tests each pair of adjacent input elements.
+     * A failed test starts a new group at the second element of the pair.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1472,13 +1293,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential};
      * buffers the current group in an {@link IntList}.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last(not the first) element of the current group, and the second parameter is the next element to check.
-     * @return a stream of lists, each containing a sequence of consecutive elements that are collapsible with each other
+     * @param collapsible a predicate that tests whether adjacent elements belong to the same group
+     * @return a stream containing one list per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code collapsible} is {@code null}
      * @see Stream#collapse(BiPredicate)
@@ -1488,8 +1309,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract Stream<IntList> collapse(final IntBiPredicate collapsible) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream by applying a merge function when elements are collapsible.
-     * When adjacent elements satisfy the collapsible predicate, they are merged using the provided merge function.
+     * Groups consecutive elements and reduces each group to a single value.
+     * The predicate {@code collapsible} tests each pair of adjacent input elements.
+     * A failed test starts a new group at the second element of the pair.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1521,14 +1343,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last(not the first) element of the current group, and the second parameter is the next element to check.
-     * @param mergeFunction a function to merge two collapsible elements into one
-     * @return a stream of merged elements
+     * @param collapsible a predicate that tests whether adjacent elements belong to the same group
+     * @param mergeFunction a function that combines the current result with the next element of the group
+     * @return a stream containing one result per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
      * @see Stream#collapse(BiPredicate, BinaryOperator)
@@ -1539,9 +1361,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream by applying a merge function when elements are collapsible.
-     * Elements for which the predicate returns {@code true} when applied to the first and last elements of the group and the next element are merged using the provided merge function.
-     * The collapsible predicate takes three elements: the first and last elements of the group, and the next element in the stream.
+     * Groups consecutive elements and reduces each group to a single value.
+     * For each candidate, {@code collapsible} tests the first and last elements of the
+     * current group together with the candidate.
+     * A failed test starts a new group at the candidate.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1568,14 +1391,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
-     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
-     * @param mergeFunction a function to merge two collapsible elements into one
-     * @return a stream of merged elements
+     * @param collapsible a predicate that tests the first and last group elements and the next candidate
+     * @param mergeFunction a function that combines the current result with the next element of the group
+     * @return a stream containing one result per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
      * @see Stream#collapse(com.landawn.abacus.util.function.TriPredicate, BinaryOperator)
@@ -1586,9 +1409,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining the elements in encounter order.
+     * The first element becomes the first result without invoking {@code accumulator}.
+     * An empty stream produces no results.
      *
      * <p>For example, given a stream of numbers [1, 2, 3, 4], and an accumulator that performs addition,
      * the output would be a stream of numbers [1, 3, 6, 10].
@@ -1613,8 +1436,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p>The first successfully read source element initializes the result without invoking the accumulator.</p>
      *
-     * @param accumulator an {@code IntBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code IntStream} consisting of the results of the scan operation on the elements of the original stream.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(BinaryOperator)
@@ -1624,9 +1450,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream scan(final IntBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining each element with the preceding result,
+     * starting with {@code init}. The initial value is not emitted. An empty stream produces
+     * no results.
      *
      * <p>For example, given a stream of numbers [1, 2, 3, 4], an initial value of 10, and an accumulator that performs addition,
      * the output would be a stream of numbers [11, 13, 16, 20].
@@ -1649,10 +1475,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param init the initial value. It's only used once by the accumulator to calculate the first element in the returned stream.
-     *        It will be ignored if this stream is empty and won't be the first element of the returned stream.
-     * @param accumulator an {@code IntBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code IntStream} consisting of the results of the scan operation on the elements of the original stream.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param init the initial value of the accumulator
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(Object, BiFunction)
@@ -1662,9 +1490,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream scan(final int init, final IntBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining each element with the preceding result,
+     * starting with {@code init}. If {@code initIncluded} is {@code true}, the stream emits
+     * {@code init} before reading any elements, even if the input is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1684,13 +1512,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param init the seed. If {@code initIncluded} is {@code false}, used once to compute the first
-     *        output element and omitted if this stream is empty. If {@code initIncluded} is {@code true},
-     *        {@code init} is the first output element (even when this stream is empty) and is then fed
-     *        to {@code accumulator} for subsequent elements.
-     * @param initIncluded a boolean value that determines if the initial value should be included as the first element in the returned stream.
-     * @param accumulator an {@code IntBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code IntStream} consisting of the results of the scan operation on the elements of the original stream.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param init the initial value of the accumulator
+     * @param initIncluded whether to emit {@code init} before the first accumulated result
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(Object, boolean, BiFunction)
@@ -1701,7 +1529,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the specified elements followed by the elements of this stream.
+     * Returns a stream with the values in {@code a} before the elements of this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1715,7 +1543,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param a the elements to prepend to this stream
+     * @param a the values to prepend, or {@code null} for no values
      * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
@@ -1724,7 +1552,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream prepend(final int... a) throws IllegalStateException;
 
     /**
-     * Returns a stream consisting of the elements of this stream with the specified elements appended.
+     * Returns a stream with the values in {@code a} after the elements of this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1738,7 +1566,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param a the elements to append to this stream
+     * @param a the values to append, or {@code null} for no values
      * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
@@ -1747,7 +1575,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream append(final int... a) throws IllegalStateException;
 
     /**
-     * Returns a stream consisting of this stream's elements when it is non-empty, or the specified elements when it is empty.
+     * Returns a stream of the elements of this stream, or the values in {@code a} if this stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1761,11 +1589,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [1, 2]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param a the elements to append if this stream is empty
+     * @param a the values to use if this stream is empty, or {@code null} for no values
      * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements;
      *         this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
@@ -1775,9 +1601,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream appendIfEmpty(final int... a) throws IllegalStateException;
 
     /**
-     * Returns an IntStream consisting of the top n elements of this stream, according to the natural order of the elements.
-     * If this stream contains fewer elements than {@code n}, all elements are returned.
-     * There is no guarantee on the order of the returned elements.
+     * Selects up to {@code n} of the greatest elements in natural order.
+     * If the stream contains fewer than {@code n} elements, all are selected.
+     * The order of the selected elements is unspecified.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1788,19 +1614,21 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [7, 8, 9] (order not guaranteed without sorted)
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel stream.
+     * <p>Selection runs sequentially, even for a parallel stream. For positive {@code n}, the first
+     * traversal consumes and closes an iterator-backed source before returning any value.
+     * With the built-in natural order, a direct range or repetition can skip positions that cannot
+     * affect the result, even after a reversal or rotation.</p>
      *
-     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
-     * traversed and is closed at that point, before the returned stream returns its first element, as by
-     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
-     * closing the returned stream closes this stream.
-     *
-     * <p>This is an intermediate operation.
+     * <p>If a source read fails, the source remains open. Retrying resumes selection,
+     * and closing the result closes the source.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements.
      *
-     * @param n the number of elements to return
-     * @return a new {@link IntStream} consisting of the top {@code n} elements; the order of the returned elements is not guaranteed
+     * <p>A source or comparison callback that recursively traverses the same result iterator while it is
+     * selecting candidates receives an {@link IllegalStateException}.</p>
+     *
+     * @param n the maximum number of elements to select, which must be nonnegative
+     * @return a stream of the selected elements in unspecified order
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative.
      */
@@ -1809,9 +1637,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream top(int n) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an IntStream consisting of the top n elements of this stream compared by the provided Comparator.
-     * If this stream contains fewer elements than {@code n}, all elements are returned.
-     * There is no guarantee on the order of the returned elements.
+     * Selects up to {@code n} of the greatest elements according to {@code comparator}.
+     * If the stream contains fewer than {@code n} elements, all are selected.
+     * The order of the selected elements is unspecified.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1822,22 +1650,27 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [1, 2, 3] (order not guaranteed without sorted)
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel stream.
+     * <p>Selection runs sequentially, even for a parallel stream. For positive {@code n}, the first
+     * traversal consumes and closes an iterator-backed source before returning any value.
+     * With the built-in natural order, a direct range or repetition can skip positions that cannot
+     * affect the result, even after a reversal or rotation.</p>
      *
-     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
-     * traversed and is closed at that point, before the returned stream returns its first element, as by
-     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
-     * closing the returned stream closes this stream.
-     *
-     * <p>This is an intermediate operation.
+     * <p>If a source read fails, the source remains open. Retrying resumes selection,
+     * and closing the result closes the source.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements,
      * except that an unsorted array-backed stream may select the result in a copy of all its elements (for
      * {@code Comparators.naturalOrder()} and {@code n > 64}).
      *
-     * @param n the number of elements to return
-     * @param comparator a non-interfering, stateless Comparator to be used to compare stream elements
-     * @return a new {@link IntStream} consisting of the top {@code n} elements as determined by the comparator; the order of the returned elements is not guaranteed
+     * <p>During manual iteration over an iterator-backed source, a failed comparison leaves earlier
+     * candidates intact. A retry resumes after the element whose comparison failed.</p>
+     *
+     * <p>A source or comparison callback that recursively traverses the same result iterator while it is
+     * selecting candidates receives an {@link IllegalStateException}.</p>
+     *
+     * @param n the maximum number of elements to select, which must be nonnegative
+     * @param comparator the comparator that determines which elements are greatest
+     * @return a stream of the selected elements in unspecified order
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative, or if {@code comparator} is {@code null}.
      */
@@ -1846,7 +1679,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream top(final int n, Comparator<? super Integer> comparator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an IntList containing all the elements of this stream.
+     * Collects the elements of this stream into an {@link IntList} without boxing.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1855,21 +1688,20 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns IntList [3, 4, 5]
      * }</pre>
      *
-     * <p>This is a terminal operation.
-     *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
-     * @return an IntList containing all stream elements
-     * @throws IllegalStateException if the stream is already closed
+     * @return a list containing the elements of this stream
+     * @throws IllegalStateException if the stream is already closed or the result is known to contain more than
+     *         {@code Integer.MAX_VALUE - 8} elements
      */
     @SequentialOnly
     @TerminalOp
     public abstract IntList toIntList() throws IllegalStateException;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     * The keys are produced by applying the key mapper function and values by applying the value mapper function
-     * to each element. If the mapped keys contain duplicates, an IllegalStateException is thrown.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1877,8 +1709,6 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toMap(i -> "key" + i, i -> i * 10);
      * // returns {"key1"=10, "key2"=20, "key3"=30}
      * }</pre>
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; retains the accumulated result map; memory use depends on its keys and mapped values.
      *
@@ -1888,8 +1718,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param <E2> the type of exception thrown by the value mapper
      * @param keyMapper a non-interfering, stateless function to apply to each element to produce keys
      * @param valueMapper a non-interfering, stateless function to apply to each element to produce values
-     * @return a Map whose keys and values are the result of applying the mapper functions to the input elements
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper} is {@code null}
      * @throws E if the key mapper throws an exception
      * @throws E2 if the value mapper throws an exception
@@ -1901,11 +1731,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             Throwables.IntFunction<? extends V, E2> valueMapper) throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     * The keys are produced by applying the key mapper function and values by applying the value mapper function
-     * to each element. The Map is created by the provided supplier function.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value. The {@code mapFactory} creates the result map.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1938,8 +1766,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param keyMapper a non-interfering, stateless function to apply to each element to produce keys
      * @param valueMapper a non-interfering, stateless function to apply to each element to produce values
      * @param mapFactory a supplier which returns a new, empty Map into which the results will be inserted
-     * @return a Map whose keys and values are the result of applying the mapper functions to the input elements
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mapFactory} is {@code null}
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the key mapper throws an exception
@@ -1953,15 +1781,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     * The keys are produced by applying the key mapper function and values by applying the value mapper function
-     * to each element. If the mapped keys contain duplicates, the values are merged using the provided merging function.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p>On a parallel stream the values of a key reach {@code mergeFunction} in an unspecified order, so an
      * order-sensitive merge function (such as keeping the first value, as in the sequential examples below) can give a
      * different result.
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1993,7 +1819,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param keyMapper a non-interfering, stateless function to apply to each element to produce keys
      * @param valueMapper a non-interfering, stateless function to apply to each element to produce values
      * @param mergeFunction a merge function, used to resolve collisions between values associated with the same key
-     * @return a Map whose keys and values are the result of applying the mapper functions to the input elements
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction} is {@code null}
      * @throws E if the key mapper throws an exception
@@ -2006,15 +1832,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             Throwables.IntFunction<? extends V, E2> valueMapper, BinaryOperator<V> mergeFunction) throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
-     * Returns a Map containing the results of applying the given functions to the elements of this stream.
-     * The keys are produced by applying the key mapper function and values by applying the value mapper function
-     * to each element. If the mapped keys contain duplicates, the values are merged using the provided merging function.
-     * The Map is created by the provided supplier function.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value. The {@code mapFactory} creates the result map.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p>On a parallel stream the values of a key reach {@code mergeFunction} in an unspecified order, so an
      * order-sensitive merge function (such as keeping the first value) can give a different result.
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2044,7 +1867,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param valueMapper a non-interfering, stateless function to apply to each element to produce values
      * @param mergeFunction a merge function, used to resolve collisions between values associated with the same key
      * @param mapFactory a supplier which returns a new, empty Map into which the results will be inserted
-     * @return a Map whose keys and values are the result of applying the mapper functions to the input elements
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction}, {@code mapFactory} is {@code null}
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
@@ -2059,8 +1882,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
 
     /**
-     * Groups the elements of this stream according to a classification function and performs a reduction
-     * on the values associated with each key using the specified downstream Collector.
+     * Groups the elements by the keys returned by {@code keyMapper}.
+     * The {@code downstream} collector reduces each group to a single result.
      *
      * <p>On a parallel stream the downstream collector receives the elements of a key in an unspecified order, so an
      * order-sensitive downstream such as {@code toList()} holds a permutation of them.
@@ -2071,8 +1894,6 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .groupTo(i -> i % 2 == 0 ? "even" : "odd", Collectors.counting());
      * // returns {"even"=3, "odd"=3}
      * }</pre>
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Note:</b> Each {@code int} element is boxed to {@link Integer} before being passed to the
      * downstream collector, since {@link Collector} cannot be parameterized on a primitive type.
@@ -2085,7 +1906,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param <E> the type of exception thrown by the classifier
      * @param keyMapper a classifier function mapping input elements to keys; {@code null} keys are permitted
      * @param downstream a Collector implementing the downstream reduction
-     * @return a Map containing the results of the group-by operation
+     * @return a map from each key to the result of the downstream reduction
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
      * @throws E if the keyMapper throws an exception
@@ -2097,14 +1918,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             final Collector<? super Integer, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Groups the elements of this stream according to a classification function and performs a reduction
-     * on the values associated with each key using the specified downstream Collector. The Map is created
-     * by the provided supplier function.
+     * Groups the elements by the keys returned by {@code keyMapper}.
+     * The {@code downstream} collector reduces each group to a single result. The {@code mapFactory} creates the result map.
      *
      * <p>On a parallel stream the downstream collector receives the elements of a key in an unspecified order, so an
      * order-sensitive downstream such as {@code toList()} holds a permutation of them.
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2129,6 +1947,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported};
      * maintains a downstream accumulation result for each key; additional buffering depends on the collector.
      *
+     * <p>During reduction, the supplied map can temporarily hold intermediate values whose type differs
+     * from the final result type. If the downstream collector changes the type, use a map that permits
+     * those values. A runtime type check on values can otherwise cause a {@link ClassCastException}.</p>
+     *
      * @param <K> the type of the keys
      * @param <D> the result type of the downstream reduction
      * @param <M> the type of the resulting Map
@@ -2136,10 +1958,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param keyMapper a classifier function mapping input elements to keys; a {@code null} key is allowed
      *        when the map created by {@code mapFactory} permits it
      * @param downstream a Collector implementing the downstream reduction
-     * @param mapFactory a supplier which returns a new, empty Map into which the results will be inserted
-     * @return a Map containing the results of the group-by operation
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        Each unseen key retains its {@code null} placeholder, which is passed to any non-identity finisher.
+     * @return a map from each key to the result of the downstream reduction
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null}
+     * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the keyMapper throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
@@ -2151,8 +1975,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
 
     /**
-     * Performs a reduction on the elements of this stream, using the provided identity value and an
-     * associative accumulation function, and returns the reduced value.
+     * Combines the elements of this stream using {@code accumulator}.
+     * The reduction starts with {@code identity}, which is also the result for an empty stream.
      *
      * <p>The {@code identity} value must be an identity for the {@code accumulator} function, meaning that for all
      * {@code x}, {@code accumulator.applyAsInt(identity, x) == x} (and {@code accumulator.applyAsInt(x, identity) == x}
@@ -2183,7 +2007,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * @param identity the identity value for the accumulating function (and the value returned when the stream is empty)
      * @param accumulator an associative (and, for parallel streams, commutative), non-interfering, stateless function for combining two values
-     * @return the result of the reduction
+     * @return the reduced value, or {@code identity} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#reduce(Object, BinaryOperator)
@@ -2193,10 +2017,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract int reduce(int identity, IntBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a reduction on the elements of this stream, using an associative accumulation
-     * function, and returns an OptionalInt describing the reduced value, if any.
-     *
-     * <p>This is a terminal operation.
+     * Combines the elements of this stream using {@code accumulator}.
+     * The first element supplies the initial value. An empty stream produces an empty optional.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2221,7 +2043,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param accumulator an associative, non-interfering, stateless function for combining two values
-     * @return an OptionalInt describing the result of the reduction, or an empty OptionalInt if the stream is empty
+     * @return the reduced value, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#reduce(BinaryOperator)
@@ -2231,12 +2053,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract OptionalInt reduce(IntBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using explicit supplier,
-     * accumulator, and combiner functions.
-     * A mutable reduction collects input elements into a mutable result container, such as a
-     * Collection or Map.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a mutable result container.
+     * The {@code supplier} creates a fresh container and {@code accumulator} adds each element.
+     * In parallel, workers can create separate containers. The {@code combiner} merges the
+     * second container into the first. It must be associative and compatible with the accumulator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2258,14 +2078,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> the type of the result
-     * @param supplier a function that creates a new result container. For a parallel execution,
-     *                 this function may be called multiple times and must return a fresh value each time.
-     * @param accumulator an associative, non-interfering, stateless function for incorporating an
-     *                    additional element into a result
-     * @param combiner an associative, non-interfering, stateless function for combining two values,
-     *                 which must be compatible with the accumulator function. It's unnecessary to specify
-     *                 {@code combiner} if {@code R} is a {@code Map/Collection/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
-     * @return the result of the reduction
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an element to a container
+     * @param combiner an associative function that merges the second result container into the first
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code accumulator}, {@code combiner} is {@code null}
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked for every container it creates,
@@ -2280,12 +2096,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using explicit supplier
-     * and accumulator functions, without requiring a combiner.
-     * A mutable reduction collects input elements into a mutable result container, such as a
-     * Collection or Map.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements into a mutable result container.
+     * The {@code supplier} creates a fresh container and {@code accumulator} adds each element.
      *
      * <p>Only call this method when the returned type {@code R} is one of these types:
      * {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
@@ -2306,11 +2118,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> the type of the result. It must be {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
-     * @param supplier a function that creates a new result container. For a parallel execution,
-     *                 this function may be called multiple times and must return a fresh value each time.
-     * @param accumulator an associative, non-interfering, stateless function for incorporating an
-     *                    additional element into a result
-     * @return the result of the reduction
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an element to a container
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code accumulator} is {@code null}
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked for every container it creates,
@@ -2334,14 +2144,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, NullPointerException;
 
     /**
-     * Performs an action for each element of this stream.
-     * This is a convenience method that delegates to {@link #forEach(Throwables.IntConsumer)}.
+     * Applies {@code action} to each element. This is a convenience method for
+     * {@link #forEach(Throwables.IntConsumer)}.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2352,9 +2159,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param action a non-interfering action to perform on the elements
+     * @param action the action to perform on each element
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      * @see #forEach(Throwables.IntConsumer)
      */
     @ParallelSupported
@@ -2368,13 +2175,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Performs an action for each element of this stream.
+     * Applies {@code action} to each element.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2385,8 +2189,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the action
-     * @param action a non-interfering action to perform on the elements
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on each element
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws E if the action throws an exception
@@ -2396,13 +2200,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract <E extends Exception> void forEach(final Throwables.IntConsumer<E> action) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Performs an action for each element of this stream, providing the element index to the action.
+     * Applies {@code action} to the index and value of each element.
+     * On a sequential stream, the zero-based index is the position in the current pipeline.
+     * On a parallel stream, workers share an invocation counter. Use {@link #indexed()}
+     * before processing if each element must retain its pipeline position.
+     * An index above {@link Integer#MAX_VALUE} causes an {@link ArithmeticException}.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2417,15 +2222,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the action
-     * @param action a non-interfering action to perform on the elements. The first parameter is the
-     *               element index and the second parameter is the element value. &#9888;&#65039; On a
-     *               parallel stream the first parameter is an invocation counter shared by the
-     *               workers, not the element's position; only sequential execution pairs an element
-     *               with its true index. It is an {@code int}; an {@link ArithmeticException} is thrown if it exceeds {@code Integer.MAX_VALUE}.
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the index and value of each element
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws ArithmeticException if the element index exceeds {@code Integer.MAX_VALUE}
+     * @throws ArithmeticException if the index exceeds {@code Integer.MAX_VALUE}
      * @throws E if the action throws an exception
      */
     @ParallelSupported
@@ -2434,11 +2235,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
-     * Returns whether any elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code false} is returned and the predicate is not evaluated.
+     * Returns whether at least one element matches {@code predicate}.
+     * An empty stream returns {@code false} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first matching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2457,10 +2258,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate to apply to elements of this stream
-     * @return {@code true} if any elements of the stream match the provided predicate,
-     *         otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if at least one element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2471,11 +2271,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns whether all elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code true} is returned and the predicate is not evaluated.
+     * Returns whether every element matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first nonmatching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2494,10 +2294,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate to apply to elements of this stream
-     * @return {@code true} if either all elements of the stream match the provided predicate or
-     *         the stream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if every element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2508,11 +2307,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns whether no elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code true} is returned and the predicate is not evaluated.
+     * Returns whether no element matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first matching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2531,10 +2330,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate to apply to elements of this stream
-     * @return {@code true} if either no elements of the stream match the provided predicate or
-     *         the stream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if no element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2545,15 +2343,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns the first element of this stream wrapped in an {@code OptionalInt}, or an empty
-     * {@code OptionalInt} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first element without processing the rest of the stream, which is then closed.
+     * Returns the first element, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()} even in parallel: it does not race workers at the
-     * terminal. Sequential streams return the encounter-order first element. Parallel streams return
-     * the first element of the current pipeline iterator after any upstream reordering.
-     * Use {@link #findAny(Throwables.IntPredicate)} for unordered parallel search. The {@code findFirst} name is kept to align with
-     * the standard {@link java.util.stream.IntStream#findFirst()} API.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * element of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2563,7 +2358,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
-     * @return an {@code OptionalInt} containing the first element of the stream, or an empty {@code OptionalInt} if the stream is empty
+     * @return the first element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @see #first()
      * @see #findAny()
@@ -2580,14 +2375,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Returns the first element of this stream wrapped in an {@code OptionalInt}, or an empty
-     * {@code OptionalInt} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first element without processing the rest of the stream, which is then closed.
+     * Returns the first element, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()} even in parallel: it does not race workers at the
-     * terminal. Sequential streams return the encounter-order first element. Parallel streams return
-     * the first element of the current pipeline iterator after any upstream reordering.
-     * Use {@link #findAny(Throwables.IntPredicate)} for unordered parallel search. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * element of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2597,7 +2390,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
-     * @return an {@code OptionalInt} containing the first element of the stream, or an empty {@code OptionalInt} if the stream is empty
+     * @return the first element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @see #first()
      * @see #findFirst()
@@ -2614,14 +2407,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Returns the first element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalInt}, or an empty {@code OptionalInt} if no element matches. This is a
-     * short-circuiting terminal operation: it stops at the first match, and the stream is then closed.
+     * Returns the first matching element, or an empty optional if no element matches.
      *
-     * <p>When several elements match, the one at the smallest encounter-order index in the current
-     * pipeline wins. Parallel intermediate operations may already have reordered the original source.
-     * If that ordering guarantee is not needed,
-     * {@link #findAny(Throwables.IntPredicate)} may find a match faster in parallel.</p>
+     * <p>The first match is the one with the lowest index in the current pipeline.
+     * Parallel workers may test later elements before the result is known. Use
+     * {@code findAny(predicate)} when any match will do.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2631,9 +2422,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalInt} containing the first element that matches the predicate, or an empty {@code OptionalInt} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return the first matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2647,15 +2438,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns any element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalInt}, or an empty {@code OptionalInt} if no element matches. This is a
-     * short-circuiting terminal operation: it stops as soon as a match is found, and the stream is then closed.
+     * Returns a matching element, or an empty optional if no element matches.
      *
-     * <p>In sequential streams this behaves exactly like {@link #findFirst(Throwables.IntPredicate)}. In parallel
-     * streams there is no ordering guarantee: the matching element found first by any worker thread is
-     * returned, so the result may differ between runs — which is what can make it faster than
-     * {@link #findFirst(Throwables.IntPredicate)} in parallel. (Note the contrast with the no-arg {@link #findAny()},
-     * which is an alias of {@link #first()}.)</p>
+     * <p>A sequential search returns the first match. A parallel search can return any
+     * match, so repeated searches over the same source may give different results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2665,9 +2451,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalInt} containing a matching element, or an empty {@code OptionalInt} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2681,14 +2467,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns the last element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalInt}, or an empty {@code OptionalInt} if no element matches. This is a terminal
-     * operation, and the stream is then closed.
+     * Returns the last matching element, or an empty optional if no element matches.
      *
-     * <p>Finding the last match generally requires traversing the source. Array-backed streams may
-     * instead search backwards and stop at the first matching element. When several elements match,
-     * the one at the largest encounter-order index in the current pipeline wins. Parallel
-     * intermediate operations may already have reordered the original source.</p>
+     * <p>The last match is the one with the highest index in the current pipeline.
+     * Iterator-backed streams generally traverse the remaining elements. An array-backed
+     * stream can search backwards and stop at the first match it encounters.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2698,9 +2482,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalInt} containing the last element that matches the predicate, or an empty {@code OptionalInt} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return the last matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2715,10 +2499,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns an OptionalInt describing the minimum element of this stream,
-     * or an empty optional if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the minimum element, or an empty optional if the stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2732,8 +2513,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an OptionalInt containing the minimum element of this stream,
-     *         or an empty OptionalInt if the stream is empty
+     * @return the minimum element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2741,10 +2521,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract OptionalInt min() throws IllegalStateException;
 
     /**
-     * Returns an OptionalInt describing the maximum element of this stream,
-     * or an empty optional if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the maximum element, or an empty optional if the stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2758,8 +2535,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an OptionalInt containing the maximum element of this stream,
-     *         or an empty OptionalInt if the stream is empty
+     * @return the maximum element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2767,10 +2543,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract OptionalInt max() throws IllegalStateException;
 
     /**
-     * Returns the <i>k-th</i> largest element in the stream.
-     * If the stream is empty or the count of elements is less than k, an empty OptionalInt is returned.
-     *
-     * <p>This is a terminal operation.
+     * Returns the {@code k}th largest element, or an empty optional if the stream contains
+     * fewer than {@code k} elements. The largest element has rank one.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2787,8 +2561,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers up to {@code k} elements,
      * except that an unsorted array-backed stream may select the result in a copy of all its elements.
      *
-     * @param k the position (1-based) of the largest element to retrieve; must be positive
-     * @return an OptionalInt containing the k-th largest element, or an empty OptionalInt if the stream is empty or the count of elements is less than k
+     * @param k the one-based rank in descending order
+     * @return the {@code k}th largest element, or an empty optional if there are fewer than {@code k} elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code k} is not positive.
      */
@@ -2797,9 +2571,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract OptionalInt kthLargest(int k) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns the sum of elements in this stream. This is a special case of a reduction.
-     *
-     * <p>This is a terminal operation.
+     * Returns the sum of the elements as an {@code int}, or {@code 0} if the stream is empty.
      *
      * <p><b>Note on overflow:</b> The sum is accumulated in a {@code long}, and an {@code ArithmeticException}
      * is thrown if the exact total is outside the {@code int} range. The check stays exact for streams of more than
@@ -2820,9 +2592,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return the sum of elements in this stream. Returns 0 if the stream is empty.
+     * @return the sum of the elements, or zero if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws ArithmeticException if the sum overflows the {@code int} range
+     * @throws ArithmeticException if the sum is outside the {@code int} range
      * @see #average()
      * @see #reduce(int, IntBinaryOperator)
      */
@@ -2831,10 +2603,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract int sum() throws IllegalStateException, ArithmeticException;
 
     /**
-     * Returns an OptionalDouble describing the arithmetic mean of elements of this stream,
-     * or an empty optional if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the arithmetic mean of the elements, or an empty optional if the stream is empty.
      *
      * <p>The mean is computed from the exact sum, so it does not overflow even for streams of more than
      * 2<sup>32</sup> elements (unlike {@code java.util.stream.IntStream.average()}, whose {@code long} sum wraps).
@@ -2853,8 +2622,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an OptionalDouble containing the arithmetic mean of elements of this stream,
-     *         or an empty optional if the stream is empty
+     * @return the arithmetic mean of the elements, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2862,10 +2630,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract OptionalDouble average() throws IllegalStateException;
 
     /**
-     * Returns an IntSummaryStatistics describing various summary data about the elements of this stream.
-     * The statistics include count, sum, min, max, and average.
-     *
-     * <p>This is a terminal operation.
+     * Returns the count, sum, minimum, maximum, and average of the elements in this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2884,21 +2649,27 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * an average of {@code -2.147483645E9}. Unlike this method, {@link #sum()} throws {@code ArithmeticException} instead
      * of wrapping, and {@link #average()} returns the exact mean ({@code 2.147483647E9} for the same data).
      *
+     * <p>For a direct range or {@link #repeat(int, long)} source, this operation computes the statistics
+     * from the remaining values in constant time. After a reversal, rotation or sort,
+     * each remaining arithmetic run contributes its endpoints and length. The count must fit in a signed {@code long}, even when the sum wraps.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an IntSummaryStatistics describing various summary data about the elements of this stream
+     * @return the summary statistics for the elements
      * @throws IllegalStateException if the stream is already closed
+     * @throws ArithmeticException if there are more than {@link Long#MAX_VALUE} elements
      */
     @SequentialOnly
     @TerminalOp
     public abstract IntSummaryStatistics summaryStatistics() throws IllegalStateException;
 
     /**
-     * Returns a pair consisting of IntSummaryStatistics for the elements of this stream,
-     * and an Optional containing a map of percentiles if the stream is not empty.
-     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted (using parallel sort when this stream is parallel) if not already sorted.
+     * Returns the summary statistics and an optional map of percentiles for this stream.
+     * For an empty stream, the statistics have a count of zero and the optional is empty.
      *
-     * <p>This is a terminal operation.
+     * <p>Direct ranges and repetitions, including their sequential reversed, rotated and sorted views,
+     * compute statistics and percentile ranks without buffering every value.
+     * Other sources are collected into an array and sorted when necessary, in parallel for parallel streams.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2927,11 +2698,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * // empty.right().isPresent() == false
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
+     * <p><b>Note on overflow:</b> as with {@link #summaryStatistics()}, the statistics' {@code getSum()} and
+     * {@code getAverage()} silently wrap when the true sum leaves the {@code long} range, which takes more than
+     * 2<sup>32</sup> elements (for example a large {@link #repeat(int, long)}); use {@link #average()} for a mean
+     * computed from the exact total.
      *
-     * @return a Pair where the first element is IntSummaryStatistics and the second element is
-     *         an Optional containing a map from each {@link Percentage} to its corresponding value,
-     *         or an empty Optional if the stream is empty
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; may buffer all elements in memory.
+     *
+     * @return a pair of summary statistics and an optional map from each {@link Percentage} to its value
      * @throws IllegalStateException if the stream is already closed
      */
     @ParallelSupported
@@ -2939,8 +2713,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract Pair<IntSummaryStatistics, Optional<Map<Percentage, Integer>>> summaryStatisticsAndPercentiles() throws IllegalStateException;
 
     /**
-     * Merges this stream with another stream, selecting elements based on the provided selector function.
-     * The selector function determines which element to take from the two streams at each step.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2965,9 +2740,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential merge} (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param b the stream to merge with this stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned,
-     *                     otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return the merged stream
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
@@ -2979,12 +2752,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with the given stream using the provided zip function.
-     * The zip function takes elements from this stream and the given stream until either the current stream or the given stream runs out of elements.
-     * The resulting stream will have the length of the shorter of the current stream and the given stream.
-     * This is an intermediate operation.
-     *
-     * <p>This operation can be parallelized if the stream supports parallel processing.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2994,11 +2763,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *          .toArray();   // returns [11, 22, 33]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the IntStream to be combined with the current IntStream. Must be {@code non-null}. Will be closed along with this stream.
-     * @param zipFunction an IntBinaryOperator that determines the combination of elements in the combined IntStream.
-     * @return a new IntStream that is the result of combining the current IntStream with the given IntStream
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}
      * @see #zipWith(IntStream, int, int, IntBinaryOperator)
@@ -3008,8 +2778,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream zipWith(IntStream b, IntBinaryOperator zipFunction) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with two other streams using the provided zip function.
-     * This is an intermediate operation that combines elements from three streams.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p>The resulting stream will have the length of the shortest of the three streams.
      * If any stream is longer, its remaining elements are ignored.
@@ -3022,12 +2792,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *          .toArray();   // returns [121, 142]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the second IntStream to be combined with the current IntStream. Will be closed along with this IntStream.
      * @param c the third IntStream to be combined with the current IntStream. Will be closed along with this IntStream.
-     * @param zipFunction an IntTernaryOperator that determines the combination of elements in the combined IntStream.
-     * @return a new IntStream that is the result of combining the current IntStream with the given IntStreams
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream, {@code b}, or {@code c} is already closed
      * @throws IllegalArgumentException if {@code b}, {@code c}, or {@code zipFunction} is {@code null}
      * @see #zipWith(IntStream, IntStream, int, int, int, IntTernaryOperator)
@@ -3037,11 +2808,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract IntStream zipWith(IntStream b, IntStream c, IntTernaryOperator zipFunction) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with the given stream using the provided zip function, with default values for missing elements.
-     * This is an intermediate operation that combines elements from two streams pairwise.
-     *
-     * <p>The resulting stream will have the length of the longer of the two streams.
-     * Default values are used when one stream runs out of elements before the other.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3050,13 +2819,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *          .toArray();   // returns [11, 2, 3]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the IntStream to be combined with the current IntStream. Will be closed along with this IntStream.
-     * @param valueForNoneA the default value to use for the current IntStream when it runs out of elements
-     * @param valueForNoneB the default value to use for the given IntStream when it runs out of elements
-     * @param zipFunction an IntBinaryOperator that determines the combination of elements in the combined IntStream.
-     * @return a new IntStream that is the result of combining the current IntStream with the given IntStream
+     * @param valueForNoneA the default value after this stream is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}
      */
@@ -3066,8 +2836,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with two other streams using the provided zip function, with default values for missing elements.
-     * This is an intermediate operation that combines elements from three streams.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p>The resulting stream will have the length of the longest of the three streams.
      * Default values are used when any stream runs out of elements before the others.
@@ -3081,15 +2852,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *          .toArray();   // returns [111, 2, 3]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the second IntStream to be combined with the current IntStream. Will be closed along with this IntStream.
      * @param c the third IntStream to be combined with the current IntStream. Will be closed along with this IntStream.
-     * @param valueForNoneA the default value to use for the current IntStream when it runs out of elements
-     * @param valueForNoneB the default value to use for the second IntStream when it runs out of elements
-     * @param valueForNoneC the default value to use for the third IntStream when it runs out of elements
-     * @param zipFunction an IntTernaryOperator that determines the combination of elements in the combined IntStream.
-     * @return a new IntStream that is the result of combining the current IntStream with the given IntStreams
+     * @param valueForNoneA the default value after this stream is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream, {@code b}, or {@code c} is already closed
      * @throws IllegalArgumentException if {@code b}, {@code c}, or {@code zipFunction} is {@code null}
      */
@@ -3099,8 +2871,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Converts this IntStream to a LongStream by widening each int element to a long element.
-     * This is an intermediate operation that transforms the stream type while preserving all values.
+     * Returns a stream in which each {@code int} value is converted to {@code long}.
      *
      * <p>This operation performs a lossless conversion where each int value is widened to its
      * corresponding long value. This is useful when you need to perform operations that require
@@ -3125,11 +2896,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .append(100L, 200L, 300L);
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a LongStream containing the elements of this stream widened to long
+     * @return a stream of the converted {@code long} values
      * @throws IllegalStateException if the stream is already closed
      * @see #asFloatStream()
      * @see #asDoubleStream()
@@ -3140,8 +2909,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract LongStream asLongStream() throws IllegalStateException;
 
     /**
-     * Converts this IntStream to a FloatStream by converting each int element to a float element.
-     * This is an intermediate operation that transforms the stream type to floating-point representation.
+     * Returns a stream in which each {@code int} value is converted to {@code float}.
+     * Values that cannot be represented exactly are rounded.
      *
      * <p>This operation converts each int value to its float representation. Every value from
      * -2<sup>24</sup> through 2<sup>24</sup> is represented exactly; values outside that range may
@@ -3167,11 +2936,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .map(f -> f * 1.5f);      // maps each value to itself times 1.5
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a FloatStream containing the elements of this stream converted to float
+     * @return a stream of the converted {@code float} values
      * @throws IllegalStateException if the stream is already closed
      * @see #asLongStream()
      * @see #asDoubleStream()
@@ -3182,8 +2949,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract FloatStream asFloatStream() throws IllegalStateException;
 
     /**
-     * Converts this IntStream to a DoubleStream by converting each int element to a double element.
-     * This is an intermediate operation that transforms the stream type to double-precision floating-point.
+     * Returns a stream in which each {@code int} value is converted to {@code double}.
      *
      * <p>This operation performs a lossless conversion where each int value is converted to its
      * exact double representation. All int values can be represented exactly as doubles since
@@ -3209,6 +2975,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .map(d -> d * 2);  // maps each result to double
      *
      * // Useful for statistical calculations
+     * int[] scores = { 42, 56, 85 };
+     * double mean = IntStream.of(scores).average().orElse(0.0);
      * double stdDev = IntStream.of(scores)
      *     .asDoubleStream()
      *     .map(d -> Math.pow(d - mean, 2))
@@ -3217,11 +2985,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .orElse(0.0);
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a DoubleStream containing the elements of this stream converted to double
+     * @return a stream of the converted {@code double} values
      * @throws IllegalStateException if the stream is already closed
      * @see #asLongStream()
      * @see #asFloatStream()
@@ -3232,7 +2998,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract DoubleStream asDoubleStream() throws IllegalStateException;
 
     /**
-     * Returns a Stream consisting of the elements of this stream, each boxed to an Integer.
+     * Returns a stream in which each {@code int} value is boxed as an {@link Integer}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3253,11 +3019,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toList();   // returns []
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a Stream consisting of the elements of this stream, each boxed to an Integer
+     * @return a stream of the boxed values
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -3265,8 +3029,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract Stream<Integer> boxed() throws IllegalStateException;
 
     /**
-     * Converts this IntStream to a java.util.stream.IntStream.
-     * This allows interoperability with the standard Java Stream API.
+     * Returns a {@link java.util.stream.IntStream} over the elements of this stream.
+     * The JDK stream has the same execution mode and uses the current pipeline order,
+     * which upstream parallel stages may already have changed.
+     *
+     * <p>JDK terminal operations leave the stream open. Use try-with-resources to
+     * close the returned JDK stream. Closing it also closes this stream and runs
+     * its close handlers exactly once.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3279,18 +3048,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * empty.count();   // returns 0
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * The conversion preserves the execution mode and does not materialize the input.
      *
-     * <p>Closing the returned JDK stream closes this stream (even when it has no close handlers) and invokes its close
-     * handlers exactly once.</p>
-     *
-     * <p>JDK terminal operations never close a stream, so the abacus "closed after a terminal operation" guarantee
-     * does not carry over: when this stream holds resources (files, readers, close handlers), close the returned
-     * JDK stream explicitly, e.g. with try-with-resources.</p>
-     *
-     * <p>The returned JDK stream preserves this stream's parallel or sequential execution mode.</p>
-     *
-     * @return a java.util.stream.IntStream containing the elements of this stream
+     * @return a JDK stream over the elements of this stream
      * @throws IllegalStateException if the stream is already closed
      */
     @ParallelSupported
@@ -3298,9 +3059,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public abstract java.util.stream.IntStream toJdkStream() throws IllegalStateException;
 
     /**
-     * Transforms this IntStream using the provided function that operates on java.util.stream.IntStream.
-     * This method allows applying standard Java Stream API operations and converting back to IntStream.
-     * The transformation is applied immediately (not deferred).
+     * Applies {@code transfer} to a JDK stream view of this stream and wraps the resulting
+     * JDK stream as an {@link IntStream}. The transformation runs immediately.
      *
      * <p>The function receives a JDK stream with this stream's current execution mode. The result adopts
      * the execution mode of the JDK stream returned by the function; when both this stream and that JDK stream are
@@ -3308,6 +3068,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * executor). Closing the result also closes this stream.
      * If the transfer function throws, this stream is closed before the exception propagates.
      * If it returns {@code null}, this stream is closed and {@code NullPointerException} is thrown.
+     *
+     * <p>The JDK input view is closed with the result or on failure to construct it. This runs
+     * handlers registered on that view even if the function returns an unrelated pipeline.</p>
      *
      * <p>The JDK pipeline returned by {@code transfer} is never traversed in parallel, not even when it is parallel: the
      * result is built with {@link #from(java.util.stream.IntStream)}, which switches a parallel JDK pipeline to sequential,
@@ -3331,10 +3094,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation. The transfer function is invoked immediately;
      * buffering and traversal behavior depend on the returned JDK pipeline.
      *
-     * @param transfer the function to transform the java.util.stream.IntStream
-     * @return a new IntStream resulting from the transformation
+     * @param transfer a function that transforms the JDK stream view and returns a non-null JDK stream
+     * @return a stream over the transformed elements
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws IllegalArgumentException if {@code transfer} is {@code null}
      * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      */
     @Beta
@@ -3342,16 +3105,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     @IntermediateOp
     public IntStream transformViaJdkStream(final Function<? super java.util.stream.IntStream, ? extends java.util.stream.IntStream> transfer)
             throws IllegalStateException, IllegalArgumentException, NullPointerException {
-        assertNotClosed();
-
-        checkArgNotNull(transfer, cs.transfer);
-
         return transformViaJdkStream(transfer, false);
     }
 
     /**
-     * Transforms this IntStream using the provided function that operates on java.util.stream.IntStream.
-     * This method allows applying standard Java Stream API operations and converting back to IntStream.
+     * Applies {@code transfer} to a JDK stream view of this stream and wraps the resulting
+     * JDK stream as an {@link IntStream}. If {@code deferred} is {@code true}, the transformation runs
+     * when traversal needs the input. Closing the result before then closes this stream
+     * without calling {@code transfer}. Otherwise the transformation runs immediately.
      *
      * <p>The function receives a JDK stream with this stream's current execution mode. Without deferral,
      * the result adopts the returned JDK pipeline's mode, and when both this stream and that pipeline are parallel
@@ -3363,6 +3124,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * {@code NullPointerException}.
      * In both modes the JDK pipeline returned by {@code transfer} is traversed sequentially, one element at a time, never
      * in the JDK common pool (see {@link #transformViaJdkStream(Function)}).
+     *
+     * <p>The JDK input view is closed with the result or on failure to construct it. This runs
+     * handlers registered on that view even if the function returns an unrelated pipeline.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3381,12 +3145,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation. The transfer function is invoked on first traversal (never by a close before it) when
      * {@code deferred} is {@code true}, and immediately otherwise; buffering and traversal behavior depend on the returned JDK pipeline.
      *
-     * @param transfer the function to transform the java.util.stream.IntStream
-     * @param deferred if {@code true}, the transformation is deferred until the returned stream is first traversed (closing it before that closes this stream without invoking {@code transfer});
-     *                 if {@code false}, the transformation is applied immediately
-     * @return a new IntStream resulting from the transformation
+     * @param transfer a function that transforms the JDK stream view and returns a non-null JDK stream
+     * @param deferred whether to defer the transformation until traversal needs the input
+     * @return a stream over the transformed elements
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws IllegalArgumentException if {@code transfer} is {@code null}
      * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      */
     @Beta
@@ -3399,77 +3162,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         checkArgNotNull(transfer, cs.transfer);
 
         if (deferred) {
-            final Object lock = new Object();
-            final IntStream[] initialized = new IntStream[1];
-            final boolean[] closed = { false };
+            final DeferredTransfer<IntStream, IntIteratorEx> deferredTransfer = new DeferredTransfer<>(this,
+                    () -> transferJdkInput(toJdkStream(), transfer, IntStream::from, "transfer returned null"), IntStream::iteratorEx, IntIteratorEx.empty());
+            final IntIteratorEx iter = IntIteratorEx.deferEx(deferredTransfer);
 
-            // As Stream.transformViaJdkStream (review 2026-11-27): closing the result before it is traversed closes this stream
-            // without invoking transfer, which would also fail if this stream had been closed first.
-            @SuppressWarnings("resource") // the stream taken from initialized[0] is closed here
-            final Runnable closeInitialized = () -> {
-                final IntStream s;
-
-                synchronized (lock) {
-                    closed[0] = true;
-                    s = initialized[0];
-                    initialized[0] = null;
-                }
-
-                if (s != null) {
-                    s.close();
-                }
-            };
-
-            @SuppressWarnings("resource") // the transferred stream is published to initialized[0] (closed by closeInitialized) or closed here
-            final IntIteratorEx iter = IntIteratorEx.deferEx(() -> {
-                synchronized (lock) {
-                    if (closed[0]) {
-                        return IntIteratorEx.empty();
-                    }
-                }
-
-                java.util.stream.IntStream jdkResult = null;
-                IntStream s = null;
-                final IntIteratorEx resultIter;
-
-                try {
-                    // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException (this stream is
-                    // closed below, as on any failure of transfer), as Stream.transform. It used to be an empty stream.
-                    jdkResult = N.requireNonNull(transfer.apply(toJdkStream()), "transfer returned null");
-                    s = IntStream.from(jdkResult);
-                    resultIter = s.iteratorEx();
-                } catch (final Throwable e) { // NOSONAR
-                    closeOpenedSource(s != null ? s : jdkResult, e);
-                    closeAfterFailure(e);
-                    throw e;
-                }
-
-                final boolean closeNow;
-
-                synchronized (lock) {
-                    if (closed[0]) {
-                        closeNow = true;
-                    } else {
-                        initialized[0] = s;
-                        closeNow = false;
-                    }
-                }
-
-                if (closeNow) {
-                    s.close();
-                    return IntIteratorEx.empty();
-                }
-
-                return resultIter;
-            });
-
-            return new IteratorIntStream(iter, false, mergeCloseHandlers(closeInitialized, closeHandlersForNewStream(), true));
+            return new IteratorIntStream(iter, false, mergeCloseHandlers(deferredTransfer, closeHandlersForNewStream(), true));
         } else {
             // The transfer runs eagerly here, so a failure must close this stream (and its source) before propagating,
             // like transform/sps/psp; linkCloseToThisAfter does that and then links close on success.
             return linkCloseToThisAfter(() -> {
-                // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException; see the deferred branch.
-                final IntStream result = IntStream.from(N.requireNonNull(transfer.apply(toJdkStream()), "transfer returned null"));
+                final IntStream result = transferJdkInput(toJdkStream(), transfer, IntStream::from, "transfer returned null");
 
                 // from(jdk) switches to parallel() with the DEFAULT settings when the JDK stream is parallel. Carry this
                 // stream's maxThreadNum/splitStrategy/executor/cancel flag over instead, as every other conversion does,
@@ -3482,10 +3184,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
 
     /**
      * Returns an iterator over the elements of this stream.
+     * The iterator does not close the stream, even when it reaches the end.
+     * Use try-with-resources to close the stream after traversal.
      *
-     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
-     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
-     * close handlers. Prefer an eager terminal operation such as {@link #toArray()} when lazy pulling is not needed.
+     * <p>Stop using the iterator when the stream closes. An iterator may still return
+     * values after closure, but its underlying resources may already have been released.
+     * See {@link BaseStream#iterator()} for details.</p>
+     *
+     * <p>If this stream has close handlers, requesting an iterator logs a warning.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3499,20 +3205,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * } // closes the stream
      * }</pre>
      *
-     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
-     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
-     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
-     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
-     *
      * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @return an iterator over the elements of this stream
      * @throws IllegalStateException if the stream is already closed
-     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
-     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
-     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
-     *             such as {@link #toArray()} when lazy pull semantics are not required. It is intentionally kept
-     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @deprecated This method remains supported with no plans for removal. Manual traversal
+     *             requires explicit closure. Prefer an auto-closing terminal operation such as
+     *             {@link #toArray()} when manual traversal is unnecessary.
      * @see BaseStream#iterator()
      * @see #toArray()
      */
@@ -3522,9 +3221,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public IntIterator iterator() throws IllegalStateException {
         assertNotClosed();
 
-        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
-            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
-        }
+        warnIfCloseHandlers();
 
         return iteratorEx();
     }
@@ -3538,10 +3235,18 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      */
     abstract IntIteratorEx iteratorEx() throws IllegalStateException;
 
-    // private static final IntStream EMPTY_STREAM = new ArrayIntStream(N.EMPTY_INT_ARRAY, true, null);
+    // Internal traversal must not mark a private cycle as retained. Preserve acquisition
+    // hooks on custom streams and leave any previously exposed cursor marked.
+    final IntIteratorEx iteratorForPipeline() {
+        if (getClass() == IteratorIntStream.class || this instanceof ParallelIteratorIntStream) {
+            assertNotClosed();
+            return ((IteratorIntStream) this).elements;
+        }
+        return iteratorEx();
+    }
 
     /**
-     * Returns an empty IntStream.
+     * Returns an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3549,37 +3254,34 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream empty = IntStream.empty();
      * long count = empty.count();   // returns 0
      *
-     * // Useful as a default return value
-     * public IntStream getNumbers(boolean condition) {
-     *     return condition ? IntStream.of(1, 2, 3) : IntStream.empty();
-     * }
+     * // Use an empty stream to omit optional values.
+     * boolean includeExtras = false;
+     * IntStream extras = includeExtras ? IntStream.of(2, 3) : IntStream.empty();
+     * IntStream.of(1).append(extras).toArray();   // [1]
      * }</pre>
      *
-     * @return an empty IntStream
+     * @return an empty stream
      */
     public static IntStream empty() {
         return new ArrayIntStream(N.EMPTY_INT_ARRAY, true, null);
     }
 
     /**
-     * Returns an IntStream that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed.
+     * Returns a sequential stream that calls {@code supplier} only when traversal needs input.
+     * A {@code null} result is treated as an empty stream.
      *
-     * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
-     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
-     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toArray()}), the
-     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
-     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
-     * elements, whether or not it had been traversed. A {@code null} result is treated as an empty stream.
+     * <p>The supplier runs at most once. The stream remembers the supplied stream or
+     * the failure, so retrying a failed initialization rethrows the same exception.
+     * Stages already attached to a parallel input keep their execution mode.</p>
      *
-     * <p>The returned stream is sequential, also when the supplied stream is parallel: the stages already attached to
-     * the supplied stream keep running in parallel, but operations added to the returned stream run sequentially unless
-     * {@code parallel()} is called on it.
+     * <p>Closing the returned stream closes the supplied stream if one was obtained.
+     * Closing alone never invokes the supplier. An iterator obtained before closure
+     * then reports no more elements.</p>
      *
-     * <p><b>Implementation Note:</b> a supplier that returns the deferred stream itself fails with {@code IllegalStateException}
-     * instead of {@code StackOverflowError}; a stream derived from the deferred stream (for example {@code self.map(f)}) is
-     * not detected (see {@link Stream#defer(Supplier)}).
+     * <p>Recursive initialization and cycles of deferred or fallback streams throw
+     * {@link IllegalStateException} during traversal. Do not return a pipeline derived
+     * from the deferred stream itself. Ordinary mapping stages allow cycle detection,
+     * but other adapters can hide a cycle.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3600,9 +3302,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * );
      * }</pre>
      *
-     * @param supplier the supplier that provides the IntStream
-     * @return a new IntStream supplied by the given supplier
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @param supplier the supplier of the input stream
+     * @return a sequential stream that obtains its input on demand
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}
      * @see Stream#defer(Supplier)
      */
     public static IntStream defer(final Supplier<? extends IntStream> supplier) throws IllegalArgumentException {
@@ -3624,10 +3326,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         // close() went on delivering the elements of the closed supplied stream (or, first asked after the close, failed
         // with IllegalStateException); it now reports no further elements. Run-once: a derived stage reaches the handler
         // both through its inherited handlers and through the deferred stream's own close().
-        final IntStream result = IntStream.of(iter).onClose(newCloseHandler((Runnable) () -> {
-            iter.stop();
-            deferred.closeSupplied();
-        }));
+        final IntStream result = IntStream.of(iter).onClose(deferred.closeHandler(iter));
 
         deferred.setDeferredStream(result);
 
@@ -3635,15 +3334,19 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Creates an IntStream from a java.util.stream.IntStream.
-     * This allows conversion from the standard Java Stream API to this IntStream implementation.
+     * Wraps a {@link java.util.stream.IntStream} in a stream with the same execution mode.
+     * A {@code null} input produces an empty stream. Closing the returned stream also
+     * closes the JDK stream.
      *
-     * <p>The returned IntStream is parallel if the provided java.util.stream.IntStream is parallel. A parallel JDK
-     * stream is switched to sequential when this method is called (the caller's JDK stream is modified at call time,
-     * even if the returned IntStream is never consumed). The stages already attached to the JDK pipeline therefore
-     * run one element at a time on whichever thread pulls the next element of the returned IntStream (the caller, or a
-     * worker of a parallel stage added afterwards), not in the JDK common pool; only the stages added to the returned
-     * IntStream afterwards are executed in parallel.
+     * <p>This method immediately switches a parallel JDK input to sequential mode,
+     * even if the result is never consumed. The existing JDK stages run on the thread
+     * that requests the next element. Stages added to the returned stream can still
+     * run in parallel.</p>
+     *
+     * <p>The adapter owns the input. If wrapping fails, the input is closed and a close failure is suppressed
+     * on the original exception. Closing the adapter releases its reference to the JDK pipeline and stops
+     * further iteration. A direct count can delegate to the JDK, including after a skip, so the JDK may
+     * omit its own {@code peek} callbacks when the size is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3657,8 +3360,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .filter(i -> i % 2 == 0);
      * }</pre>
      *
-     * @param stream the java.util.stream.IntStream to convert
-     * @return an IntStream containing the elements from the input stream, or empty stream if input is null
+     * @param stream the JDK stream to wrap, which may be {@code null}
+     * @return a stream over the elements of the JDK stream
      */
     public static IntStream from(final java.util.stream.IntStream stream) {
         if (stream == null) {
@@ -3666,142 +3369,71 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         }
 
         try {
-            // Switch the JDK pipeline to sequential so iterator/count/toArray never run on ForkJoinPool.commonPool()
-            // when the caller subsequently invokes .sequential() or configures a custom parallel executor.
+            // Pull the JDK pipeline sequentially. Only stages added to the adapter use our parallel settings.
             final boolean isParallel = stream.isParallel();
-            final java.util.stream.IntStream initialSeqStream = isParallel ? stream.sequential() : stream;
-
+            final JdkInput<java.util.stream.IntStream, PrimitiveIterator.OfInt> input = new JdkInput<>(isParallel ? stream.sequential() : stream,
+                    java.util.stream.IntStream::skip, java.util.stream.IntStream::iterator);
             final IntIteratorEx iterEx = new IntIteratorEx() {
-                private java.util.stream.IntStream seqStream = initialSeqStream;
-                private long pendingSkip = 0;
-                private PrimitiveIterator.OfInt iter = null;
-                private boolean exhausted = false;
-
-                private java.util.stream.IntStream consumeStreamForTerminal() {
-                    // The field is kept (as before pendingSkip existed): a retry after a failing terminal call, e.g. on a JDK
-                    // stream already operated upon, fails again with IllegalStateException instead of NullPointerException.
-                    if (pendingSkip > 0) {
-                        seqStream = seqStream.skip(pendingSkip);
-                        pendingSkip = 0;
-                    }
-
-                    return seqStream;
-                }
-
                 @Override
                 public boolean hasNext() {
-                    if (exhausted) {
-                        return false;
-                    }
-
-                    if (iter == null) {
-                        iter = consumeStreamForTerminal().iterator();
-                    }
-
-                    final boolean ret = iter.hasNext();
-
-                    if (!ret) {
-                        exhausted = true;
-                        iter = null;
-                    }
-
-                    return ret;
+                    return input.hasNext();
                 }
 
                 @Override
                 public int nextInt() throws NoSuchElementException {
-                    if (exhausted) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    if (iter == null) {
-                        iter = consumeStreamForTerminal().iterator();
-                    }
-
-                    return iter.nextInt();
+                    return input.requireIterator().nextInt();
                 }
 
                 @Override
                 public long count() {
-                    if (exhausted) {
-                        return 0;
+                    final var source = input.direct();
+                    if (source == null) {
+                        return input.hasIterator() ? super.count() : 0;
                     }
 
-                    if (iter == null) {
-                        // deep review 2026-11-30 G21: exhausted only once the JDK call returns, as in Stream.from: a retry
-                        // after it failed fails again (the JDK stream is consumed) instead of reporting 0.
-                        final long ret = consumeStreamForTerminal().count();
-                        exhausted = true;
-                        return ret;
-                    }
-
-                    final long ret = super.count();
-                    exhausted = true;
-                    iter = null;
-                    return ret;
+                    final long result = source.count();
+                    input.finish();
+                    return result;
                 }
 
                 @Override
                 boolean supportsFailureAtomicAdvance() {
-                    // Before iter is materialized, advance(n) only adds to pendingSkip and consumes nothing.
-                    return iter == null;
+                    return !input.hasIterator();
                 }
 
                 @Override
                 public void advance(final long n) {
-                    if (n <= 0 || exhausted) {
-                        return;
-                    }
-
-                    if (iter == null) {
-                        if (Long.MAX_VALUE - pendingSkip < n) {
-                            seqStream = seqStream.skip(pendingSkip);
-                            pendingSkip = n;
-                        } else {
-                            pendingSkip += n;
-                        }
-                    } else {
+                    if (n > 0 && !input.deferSkip(n)) {
                         super.advance(n);
                     }
                 }
 
                 @Override
                 public int[] toArray() {
-                    if (exhausted) {
-                        return N.EMPTY_INT_ARRAY;
+                    final var source = input.direct();
+                    if (source == null) {
+                        return input.hasIterator() ? super.toArray() : N.EMPTY_INT_ARRAY;
                     }
 
-                    if (iter == null) {
-                        // deep review 2026-11-30 G21: as in count(), exhausted only once the JDK call returns.
-                        final int[] ret = consumeStreamForTerminal().toArray();
-                        exhausted = true;
-                        return ret;
-                    }
-
-                    final int[] ret = super.toArray();
-                    exhausted = true;
-                    iter = null;
-                    return ret;
+                    final int[] result = source.toArray();
+                    input.finish();
+                    return result;
                 }
 
                 @Override
                 public IntList toList() {
-                    if (exhausted) {
-                        return new IntList();
+                    final var source = input.direct();
+                    if (source == null) {
+                        return input.hasIterator() ? super.toList() : new IntList();
                     }
 
-                    if (iter == null) {
-                        return IntList.of(toArray());
-                    }
-
-                    final IntList ret = super.toList();
-                    exhausted = true;
-                    iter = null;
-                    return ret;
+                    final IntList result = IntList.of(source.toArray());
+                    input.finish();
+                    return result;
                 }
             };
 
-            final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(initialSeqStream::close, null);
+            final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(input, null);
 
             return isParallel
                     ? new ParallelIteratorIntStream(iterEx, false, checkMaxThreadNum(DEFAULT_MAX_THREAD_NUM, DEFAULT_ASYNC_EXECUTOR), DEFAULT_SPLIT_STRATEGY,
@@ -3814,8 +3446,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Creates an IntStream containing a single Integer element.
-     * If the element is {@code null}, returns an empty stream.
+     * Returns a stream containing the unboxed value of {@code e}, or an empty stream if {@code e} is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3826,19 +3457,20 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.ofNullable(null).count();   // returns 0
      *
      * // Useful in optional chaining
-     * Integer value = getValue();   // value is possibly null
+     * Integer value = Map.of("a", 1).get("b");
      * IntStream.ofNullable(value).forEach(System.out::println);
      * }</pre>
      *
-     * @param e the Integer element (nullable)
-     * @return an IntStream containing the element, or empty stream if the element is null
+     * @param e the element to include, or {@code null} for an empty stream
+     * @return a stream containing zero or one element
      */
     public static IntStream ofNullable(final Integer e) {
         return e == null ? empty() : of(e);
     }
 
     /**
-     * Creates an IntStream from an array of int values.
+     * Returns a stream over the array in index order.
+     * A {@code null} or empty array produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3853,15 +3485,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of().count();   // returns 0
      * }</pre>
      *
-     * @param a the array of int values ({@code null} gives an empty stream)
-     * @return an IntStream containing the elements from the array
+     * @param a the source array, which may be {@code null}
+     * @return a stream of the values in the array
      */
     public static IntStream of(final int... a) {
         return N.isEmpty(a) ? empty() : new ArrayIntStream(a);
     }
 
     /**
-     * Creates an IntStream from a portion of an int array.
+     * Returns a stream over the specified array range, from {@code fromIndex} (inclusive)
+     * to {@code toIndex} (exclusive). A {@code null} array has length zero.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3877,20 +3510,20 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of(numbers, 7, 10).toArray();   // returns [8, 9, 10]
      * }</pre>
      *
-     * @param a the array of int values
-     * @param fromIndex the starting index (inclusive)
-     * @param toIndex the ending index (exclusive)
-     * @return an IntStream containing the specified range of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex} is negative, {@code toIndex} is greater than
-     *         the array length, or {@code fromIndex} is greater than {@code toIndex}
+     * @param a the source array, which may be {@code null}
+     * @param fromIndex the inclusive start index
+     * @param toIndex the exclusive end index
+     * @return a stream of the values in the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the array length, or {@code fromIndex > toIndex}
      */
     public static IntStream of(final int[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : new ArrayIntStream(a, fromIndex, toIndex);
     }
 
     /**
-     * Creates an IntStream from an array of Integer objects.
-     * Each Integer is unboxed to its primitive int value.
+     * Returns a stream over the array in index order.
+     * A {@code null} or empty array produces an empty stream.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3903,16 +3536,17 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of(boxed).toArray();   // returns [10, 20]
      * }</pre>
      *
-     * @param a the array of Integer objects ({@code null} elements are unboxed to {@code 0})
-     * @return an IntStream containing the unboxed elements from the array
+     * @param a the source array, which may be {@code null}
+     * @return a stream of the unboxed values in the array
      */
     public static IntStream of(final Integer[] a) {
         return N.isEmpty(a) ? empty() : Stream.of(a).mapToInt(FI.unbox());
     }
 
     /**
-     * Creates an IntStream from a portion of an Integer array.
-     * Each Integer is unboxed to its primitive int value.
+     * Returns a stream over the specified array range, from {@code fromIndex} (inclusive)
+     * to {@code toIndex} (exclusive). A {@code null} array has length zero.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3925,20 +3559,20 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of(values, 0, 2).sum();   // returns 30
      * }</pre>
      *
-     * @param a the array of Integer objects ({@code null} elements in the range are unboxed to {@code 0})
-     * @param fromIndex the starting index (inclusive)
-     * @param toIndex the ending index (exclusive)
-     * @return an IntStream containing the unboxed elements from the specified range of the array
-     * @throws IndexOutOfBoundsException if {@code fromIndex} is negative, {@code toIndex} is greater than
-     *         the array length, or {@code fromIndex} is greater than {@code toIndex}
+     * @param a the source array, which may be {@code null}
+     * @param fromIndex the inclusive start index
+     * @param toIndex the exclusive end index
+     * @return a stream of the unboxed values in the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the array length, or {@code fromIndex > toIndex}
      */
     public static IntStream of(final Integer[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : Stream.of(a, fromIndex, toIndex).mapToInt(FI.unbox());
     }
 
     /**
-     * Creates an IntStream from a Collection of Integer objects.
-     * Each Integer is unboxed to its primitive int value.
+     * Returns a stream over the collection in iteration order.
+     * A {@code null} or empty collection produces an empty stream.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3951,15 +3585,30 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of(set).forEach(System.out::println);
      * }</pre>
      *
-     * @param c the Collection of Integer objects ({@code null} elements are unboxed to {@code 0})
-     * @return an IntStream containing the unboxed elements from the collection
+     * @param c the source collection, which may be {@code null}
+     * @return a stream of the unboxed values in the collection
      */
     public static IntStream of(final Collection<? extends Integer> c) {
-        return N.isEmpty(c) ? empty() : Stream.of(c).mapToInt(FI.unbox());
+        if (N.isEmpty(c)) {
+            return empty();
+        }
+
+        final List<?> copies = InternalUtil.copiesList(c);
+        if (copies != null) {
+            final Object value = copies.getFirst();
+            if (value == null || value instanceof Integer) {
+                return repeat(value == null ? 0 : (Integer) value, copies.size());
+            }
+        }
+
+        return Stream.of(ObjIteratorEx.ofCollectionIterator(c)).mapToInt(FI.unbox());
     }
 
     /**
-     * Creates an IntStream from an IntIterator.
+     * Returns a stream over the remaining elements of {@code iterator}.
+     * A {@code null} iterator produces an empty stream. Traversal advances the supplied
+     * iterator, so do not use it independently while the stream is open. A short-circuiting
+     * operation may leave elements unread. Closing the stream does not drain the iterator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3972,16 +3621,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of(intList.iterator()).sum();   // returns 60
      * }</pre>
      *
-     * @param iterator the IntIterator providing the elements
-     * @return an IntStream containing the elements from the iterator, or empty stream if iterator is null
+     * @param iterator the source iterator, which may be {@code null}
+     * @return a stream over the remaining elements
      */
     public static IntStream of(final IntIterator iterator) {
         return iterator == null ? empty() : new IteratorIntStream(iterator);
     }
 
     /**
-     * Creates an IntStream from an OptionalInt.
-     * If the OptionalInt is empty or {@code null}, returns an empty stream.
+     * Returns a stream containing the value of {@code optional} if present.
+     * A {@code null} or empty optional produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3999,16 +3648,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .sum();   // returns 20
      * }</pre>
      *
-     * @param optional the OptionalInt containing the value
-     * @return an IntStream containing the value if present, otherwise empty stream
+     * @param optional the optional to read, which may be {@code null}
+     * @return a stream containing zero or one element
      */
     public static IntStream of(final OptionalInt optional) {
         return optional == null || optional.isEmpty() ? IntStream.empty() : IntStream.of(optional.get());
     }
 
     /**
-     * Creates an IntStream from a java.util.OptionalInt.
-     * If the OptionalInt is empty or {@code null}, returns an empty stream.
+     * Returns a stream containing the value of {@code optional} if present.
+     * A {@code null} or empty optional produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4021,18 +3670,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of(empty).count();   // returns 0
      * }</pre>
      *
-     * @param optional the {@link java.util.OptionalInt} containing the value (may be {@code null})
-     * @return an IntStream containing the value if present, otherwise empty stream
+     * @param optional the optional to read, which may be {@code null}
+     * @return a stream containing zero or one element
      */
     public static IntStream of(final java.util.OptionalInt optional) {
         return optional == null || optional.isEmpty() ? IntStream.empty() : IntStream.of(optional.getAsInt());
     }
 
     /**
-     * Creates an IntStream from an {@link IntBuffer}, reading elements from the buffer's
-     * current {@link IntBuffer#position() position} (inclusive) to its
-     * {@link IntBuffer#limit() limit} (exclusive). Returns an empty stream if {@code buf}
-     * is {@code null}.
+     * Returns a stream over the remaining values of {@code buf}, from its current
+     * position (inclusive) to its limit (exclusive). A {@code null} buffer produces an empty stream.
      *
      * <p>The window {@code [position, limit)} is fixed when this method is called. The elements are read from the
      * buffer when the stream is traversed (directly from its backing array when {@link IntBuffer#hasArray()} is
@@ -4040,7 +3687,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * method is called), so the stream is a live view of that window: a write to the buffer is seen by elements not
      * yet read. This method never changes the buffer's position or limit, and changing them afterwards (for example
      * with {@code limit(n)}, {@code flip()} or {@code clear()}) does not affect the stream, so the buffer remains
-     * usable right away.
+     * usable right away. For a buffer without an accessible backing array, exhaustion or stream closure
+     * releases the stream's reference to the duplicate.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4056,9 +3704,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.of(positioned).toArray();  // returns [30, 40, 50]
      * }</pre>
      *
-     * @param buf the IntBuffer to read from (may be {@code null})
-     * @return an IntStream over elements in {@code buf} from {@code position} (inclusive)
-     *         to {@code limit} (exclusive), or an empty stream if {@code buf} is {@code null}
+     * @param buf the source buffer, which may be {@code null}
+     * @return a stream over the remaining values in the buffer
      */
     public static IntStream of(final IntBuffer buf) {
         if (buf == null) {
@@ -4081,44 +3728,24 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         // Read through a duplicate taken now: it shares the content (so the stream stays a live view) but has its own
         // position and limit, so a later limit(n)/flip()/clear() on the caller's buffer cannot shrink the window under
         // the stream - get(int) checks the CURRENT limit and would throw mid-traversal. The array path above is immune.
-        final IntBuffer view = buf.duplicate();
+        final BufferWindow<IntBuffer> window = new BufferWindow<>(buf.duplicate());
 
-        // Keep one run-once no-op close handler (not EMPTY_CLOSE_HANDLER, which counts as none) so iterator()'s close
-        // warning and onClose()/close() behaviour stay consistent with the original range().map*(view::get) shape.
-        final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(() -> {
-            // the internal range stream's close(): nothing to release
-        }, null);
-
-        // Local class avoids capturing view/buf in synthetic final fields so the buffer is released on exhaustion.
-        final class BufferIterator extends IntIteratorEx {
-            private IntBuffer buffer;
-            private int cursor;
-            private final int toIndex;
-
-            BufferIterator(final IntBuffer buffer) {
-                this.buffer = buffer;
-                this.cursor = buffer.position();
-                this.toIndex = buffer.limit();
-            }
-
+        return new IteratorIntStream(new IntIteratorEx() {
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return window.view() != null;
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                final int result = window.current().get(window.position());
+                window.consumed();
+                return result;
+            }
 
-                final int ret = buffer.get(cursor++);
-
-                if (cursor == toIndex) {
-                    buffer = null;
-                }
-
-                return ret;
+            @Override
+            long remainingForCount() {
+                return window.remaining();
             }
 
             @Override
@@ -4128,35 +3755,24 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || cursor >= toIndex) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-
-                if (cursor == toIndex) {
-                    buffer = null;
-                }
+                window.advance(n);
             }
 
             @Override
             public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                buffer = null;
-                return ret;
+                return window.count();
             }
 
             @Override
             public int[] toArray() {
-                if (cursor >= toIndex) {
-                    return N.EMPTY_INT_ARRAY; // what the inherited toList().trimToSize().internalArray() returned
+                final IntBuffer current = window.view();
+                if (current == null) {
+                    return N.EMPTY_INT_ARRAY;
                 }
 
-                final int[] result = new int[toIndex - cursor];
-                buffer.get(cursor, result);
-                cursor = toIndex;
-                buffer = null;
+                final int[] result = new int[current.limit() - window.position()];
+                current.get(window.position(), result);
+                window.run();
                 return result;
             }
 
@@ -4164,9 +3780,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             public IntList toList() {
                 return IntList.of(toArray());
             }
-        }
 
-        return new IteratorIntStream(new BufferIterator(view), closeHandlers);
+            @Override
+            public void closeResource() {
+                window.run();
+            }
+        }, mergeCloseHandlers(window, null));
     }
 
     /**
@@ -4331,6 +3950,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     IntStream.of(a, from, to).sum()).toArray();   // returns [3, 7, 5, 6, 7] (chunk sums)
      * }</pre>
      *
+     * <p>Skipping chunks or counting the remainder can bypass the mapper. A chunk is consumed even if its mapper throws.
+     *
      * @param totalSize the total size to be split. It could be the size of an array, list, etc.
      * @param maxChunkCount the maximum number of chunks to split into
      * @param mapper a function that maps a chunk defined by its from index (inclusive) and to index (exclusive) to an int value in the resulting stream
@@ -4361,6 +3982,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     toIndex - fromIndex).toArray();   // returns [2, 2, 1, 1, 1]
      * }</pre>
      *
+     * <p>Skipping chunks or counting the remainder can bypass the mapper. A chunk is consumed even if its mapper throws.
+     *
      * @param totalSize the total size to be split. It could be the size of an array, list, etc.
      * @param maxChunkCount the maximum number of chunks to split into
      * @param sizeSmallerFirst if {@code true}, smaller chunks will be created first; otherwise, larger chunks will be created first
@@ -4381,103 +4004,61 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         }
 
         final int count = Math.min(totalSize, maxChunkCount);
-        final int biggerSize = totalSize % maxChunkCount == 0 ? totalSize / maxChunkCount : totalSize / maxChunkCount + 1;
-        final int biggerCount = totalSize % maxChunkCount;
-        final int smallerSize = Math.max(totalSize / maxChunkCount, 1);
-        final int smallerCount = count - biggerCount;
+        final int largerCount = totalSize % count;
+        final int smallerSize = totalSize / count;
+        final int largerSize = largerCount == 0 ? smallerSize : smallerSize + 1;
+        final int firstCount = sizeSmallerFirst ? count - largerCount : largerCount;
+        final int firstSize = sizeSmallerFirst ? smallerSize : largerSize;
+        final int secondSize = sizeSmallerFirst ? largerSize : smallerSize;
 
-        IntIterator iter = null;
+        return IntStream.of(new IntIteratorEx() {
+            private int emitted;
+            private int cursor;
 
-        if (sizeSmallerFirst) {
-            iter = new IntIteratorEx() {
-                private int cnt = 0;
-                private int cursor = 0;
+            @Override
+            public boolean hasNext() {
+                return emitted < count;
+            }
 
-                @Override
-                public boolean hasNext() {
-                    return cursor < totalSize;
+            @Override
+            public int nextInt() throws NoSuchElementException {
+                if (emitted >= count) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (cursor >= totalSize) {
-                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
+                final int start = cursor;
+                cursor += emitted++ < firstCount ? firstSize : secondSize;
+                return mapper.applyAsInt(start, cursor);
+            }
 
-                    return mapper.applyAsInt(cursor, cursor = (cnt++ < smallerCount ? cursor + smallerSize : cursor + biggerSize));
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n > 0) {
+                    emitted += (int) Math.min(n, count - emitted);
+                    // The skipped prefix spans at most two chunk sizes. Its end never exceeds totalSize.
+                    final int first = Math.min(emitted, firstCount);
+                    cursor = first * firstSize + (emitted - first) * secondSize;
                 }
+            }
 
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(long n) {
-                    if (n > 0) {
-                        cnt += (int) Math.min(n, count - cnt);
-                        // The skipped prefix has at most two chunk sizes; jump directly to its end without invoking the mapper.
-                        cursor = Math.min(cnt, smallerCount) * smallerSize + Math.max(0, cnt - smallerCount) * biggerSize;
-                    }
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    cursor = totalSize;
-                    return ret;
-                }
-            };
-        } else {
-            iter = new IntIteratorEx() {
-                private int cnt = 0;
-                private int cursor = 0;
-
-                @Override
-                public boolean hasNext() {
-                    return cursor < totalSize;
-                }
-
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (cursor >= totalSize) {
-                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    return mapper.applyAsInt(cursor, cursor = (cnt++ < biggerCount ? cursor + biggerSize : cursor + smallerSize));
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(long n) {
-                    if (n > 0) {
-                        cnt += (int) Math.min(n, count - cnt);
-                        // The skipped prefix has at most two chunk sizes; jump directly to its end without invoking the mapper.
-                        cursor = Math.min(cnt, biggerCount) * biggerSize + Math.max(0, cnt - biggerCount) * smallerSize;
-                    }
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    cursor = totalSize;
-                    return ret;
-                }
-            };
-        }
-
-        return IntStream.of(iter);
+            @Override
+            public long count() {
+                final int remaining = count - emitted;
+                emitted = count;
+                cursor = totalSize;
+                return remaining;
+            }
+        });
     }
 
     /**
-     * Flattens a two-dimensional int array into a single IntStream.
-     * Elements are read row by row (horizontally).
+     * Returns a stream of the array elements in row order.
+     * A {@code null} array produces an empty stream. Null rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4492,19 +4073,17 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * int sum = IntStream.flatten(matrix).sum();   // returns 45
      * }</pre>
      *
-     * @param a the two-dimensional int array to flatten ({@code null} rows are treated as empty)
-     * @return an IntStream containing all elements from the array in row-major order
+     * @param a the two-dimensional array to flatten
+     * @return a stream of the flattened elements
      */
     public static IntStream flatten(final int[][] a) {
-        if (N.isEmpty(a)) {
-            return empty();
-        }
-
         return concat(a);
     }
 
     /**
-     * Flattens a two-dimensional int array into a single IntStream.
+     * Returns a stream of the array elements in row order or column order.
+     * Skips missing positions in shorter rows.
+     * A {@code null} array produces an empty stream. Null rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4521,231 +4100,81 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.flatten(matrix, true).toArray();   // returns [1, 4, 7, 2, 5, 8, 3, 6, 9]
      * }</pre>
      *
-     * @param a the two-dimensional int array to flatten ({@code null} rows are treated as empty)
-     * @param vertically if {@code true}, elements are read column by column; if {@code false}, row by row
-     * @return an IntStream containing all elements from the array
+     * <p>Horizontal traversal obtains each row when needed. Vertical traversal fixes the element count
+     * at this call and binds a single row immediately. Keep row lengths stable during vertical traversal.
+     * Shortening a row may cause a {@link java.util.ConcurrentModificationException}.
+     * A direct vertical skip over a rectangular array takes constant time.
+     *
+     * @param a the two-dimensional array to flatten
+     * @param vertically {@code true} to read column by column, {@code false} to read row by row
+     * @return a stream of the flattened elements
      */
     public static IntStream flatten(final int[][] a, final boolean vertically) {
-        if (N.isEmpty(a)) {
-            return empty();
-        } else if (!vertically) {
+        if (!vertically) {
             return concat(a);
+        } else if (N.isEmpty(a)) {
+            return empty();
         } else if (a.length == 1) {
-            // The vertical walk below sizes itself from the rows at this call, so a single row is taken here too: a row
-            // replaced before traversal could otherwise disagree with that size (wrong output, or a walk that never ends).
             return of(a[0]);
         }
 
-        long n = 0;
-        int maxLen = 0;
-        int nonEmptyRows = 0;
-
-        for (final int[] e : a) {
-            final int len = N.len(e);
-
-            if (len > 0) {
-                n += len;
-                nonEmptyRows++;
-
-                if (len > maxLen) {
-                    maxLen = len;
-                }
-            }
-        }
-
-        if (n == 0) {
+        final VerticalCursor<int[]> cursor = new VerticalCursor<>(a);
+        if (!cursor.hasNext()) {
             return empty();
         }
 
-        // No of(row) shortcut for a single non-empty row (review 2026-11-26): the walks below read the rows when they
-        // are traversed, as in r148, so a row replaced in the outer array before traversal is the one returned.
-
-        final int rows = N.len(a);
-        final long count = n;
-
-        // The walk below checks about rows * maxLen positions, rescanning null or too short rows in every later column.
-        // It is the fastest per element, so it is kept unless most of those positions are empty (jagged input such as
-        // one long row among many short ones), where it would be up to 'rows' times slower than the elements it returns.
-        if (((long) rows * maxLen) >>> 2 > n) {
-            return of(flattenJaggedVertically(a, count, nonEmptyRows));
-        }
-
-        final IntIterator iter = new IntIteratorEx() {
-            private int rowNum = 0;
-            private int colNum = 0;
-            private long cnt = 0;
-
+        return of(new IntIteratorEx() {
             @Override
             public boolean hasNext() {
-                return cnt < count;
+                return cursor.hasNext();
             }
 
             @Override
-            public int nextInt() throws NoSuchElementException {
-                if (cnt >= count) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+            public int nextInt() {
+                final int[] row = cursor.nextRow();
+                return row[cursor.column];
+            }
 
-                cnt++;
+            @Override
+            long remainingForCount() {
+                return cursor.remaining;
+            }
 
-                if (rowNum == rows) {
-                    rowNum = 0;
-                    colNum++;
-                }
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
 
-                while (a[rowNum] == null || colNum >= a[rowNum].length) {
-                    if (rowNum < rows - 1) {
-                        rowNum++;
-                    } else {
-                        rowNum = 0;
-                        colNum++;
-                    }
-                }
-
-                return a[rowNum++][colNum];
+            @Override
+            public void advance(final long n) {
+                cursor.advance(n);
             }
 
             @Override
             public long count() {
-                final long ret = count - cnt;
-                cnt = count;
-                return ret;
+                return cursor.count();
             }
 
-            // The remaining size is known: fill an exactly sized list with the same nextInt() calls instead of growing
-            // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public IntList toList() {
-                final long remaining = count - cnt;
-
-                if (remaining <= 0) {
+                if (!cursor.hasNext()) {
                     return new IntList();
                 }
 
-                if (remaining > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                }
-
-                final int[] result = new int[(int) remaining];
-
+                final int[] result = new int[checkedArraySize(cursor.remaining)];
                 for (int i = 0; i < result.length; i++) {
                     result[i] = nextInt();
                 }
-
+                cursor.count();
                 return IntList.of(result);
             }
-        };
-
-        return of(iter);
+        });
     }
 
     /**
-     * Column-major iterator over a jagged {@code int[][]} (rows of different lengths, or {@code null} rows) holding
-     * {@code count > 0} elements in total. It keeps the indices (in row order) of the rows that have an element in the
-     * current column. A row that is too short for one column is too short for every later one, so it is dropped once
-     * instead of being rescanned for every column: O(count + rows) in total instead of O(rows * longest row).
-     */
-    private static IntIterator flattenJaggedVertically(final int[][] a, final long count, final int nonEmptyRows) {
-        return new IntIteratorEx() {
-            private int[] activeRows = null;
-            private int activeCount = 0;
-            private int activeIndex = 0;
-            private int colNum = 0;
-            private long cnt = 0;
-
-            @Override
-            public boolean hasNext() {
-                return cnt < count;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (cnt >= count) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt++;
-
-                if (activeIndex == activeCount) {
-                    nextColumn();
-                }
-
-                final int ret = a[activeRows[activeIndex++]][colNum];
-
-                if (cnt == count) {
-                    activeRows = null;
-                }
-
-                return ret;
-            }
-
-            // Moves to the next column (the first one on the first call), keeping only the rows that have an element in it.
-            private void nextColumn() {
-                if (activeRows == null) {
-                    activeRows = new int[nonEmptyRows];
-
-                    for (int rowNum = 0; rowNum < a.length; rowNum++) {
-                        if (a[rowNum] != null && a[rowNum].length > 0) {
-                            if (activeCount == activeRows.length) {
-                                activeRows = Arrays.copyOf(activeRows, Math.max(activeRows.length * 2, 16));
-                            }
-
-                            activeRows[activeCount++] = rowNum;
-                        }
-                    }
-                } else {
-                    colNum++;
-
-                    int kept = 0;
-
-                    for (int i = 0; i < activeCount; i++) {
-                        if (colNum < a[activeRows[i]].length) {
-                            activeRows[kept++] = activeRows[i];
-                        }
-                    }
-
-                    activeCount = kept;
-                }
-
-                activeIndex = 0;
-            }
-
-            @Override
-            public long count() {
-                final long ret = count - cnt;
-                cnt = count;
-                activeRows = null;
-                return ret;
-            }
-
-            // The remaining size is known: fill an exactly sized list with the same nextInt() calls instead of growing
-            // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-            @Override
-            public IntList toList() {
-                final long remaining = count - cnt;
-
-                if (remaining <= 0) {
-                    return new IntList();
-                }
-
-                if (remaining > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                }
-
-                final int[] result = new int[(int) remaining];
-
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = nextInt();
-                }
-
-                return IntList.of(result);
-            }
-        };
-    }
-
-    /**
-     * Flattens a two-dimensional int array into a single IntStream with alignment.
-     * If arrays have different lengths, shorter arrays are padded with the specified value.
+     * Returns a stream of the array elements in row order or column order.
+     * Pads shorter rows to the length of the longest row using {@code valueForAlignment}.
+     * A {@code null} array produces an empty stream. A {@code null} row receives only padding.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4762,10 +4191,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.flatten(data, -1, false).toArray();   // returns [1, 2, 3, -1]
      * }</pre>
      *
-     * @param a the two-dimensional int array to flatten (a {@code null} row is treated as an empty row, so it is padded entirely)
-     * @param valueForAlignment the element to append so each row/column has the same number of elements
-     * @param vertically if {@code true}, elements are read column by column; if {@code false}, row by row
-     * @return an IntStream containing all elements from the array with alignment padding
+     * <p>The width is fixed at this call. A single row is bound immediately. A direct skip or count
+     * after construction takes constant time in either traversal order.
+     *
+     * @param a the two-dimensional array to flatten
+     * @param valueForAlignment the value to use for missing positions in shorter rows
+     * @param vertically {@code true} to read column by column, {@code false} to read row by row
+     * @return a stream of the flattened elements
      */
     public static IntStream flatten(final int[][] a, final int valueForAlignment, final boolean vertically) {
         if (N.isEmpty(a)) {
@@ -4775,232 +4207,66 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return of(a[0]);
         }
 
-        long n = 0;
-        int maxLen = 0;
-
-        for (final int[] e : a) {
-            n += N.len(e);
-            maxLen = N.max(maxLen, N.len(e));
-        }
-
-        if (n == 0) {
+        final PaddedCursor<int[]> cursor = new PaddedCursor<>(a, vertically);
+        if (!cursor.hasNext()) {
             return empty();
         }
 
-        final int rows = N.len(a);
-        final int cols = maxLen;
-        final long count = (long) rows * cols;
-        IntIterator iter = null;
+        return of(new IntIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return cursor.hasNext();
+            }
 
-        if (vertically) {
-            iter = new IntIteratorEx() {
-                private int rowNum = 0;
-                private int colNum = 0;
-                private long cnt = 0;
+            @Override
+            public int nextInt() {
+                final int[] row = cursor.nextRow();
+                return cursor.column < N.len(row) ? row[cursor.column] : valueForAlignment;
+            }
 
-                @Override
-                public boolean hasNext() {
-                    return cnt < count;
+            @Override
+            long remainingForCount() {
+                return cursor.remaining;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                cursor.advance(n);
+            }
+
+            @Override
+            public long count() {
+                return cursor.count();
+            }
+
+            @Override
+            public IntList toList() {
+                if (!cursor.hasNext()) {
+                    return new IntList();
                 }
 
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (cnt >= count) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    cnt++;
-
-                    if (rowNum == rows) {
-                        rowNum = 0;
-                        colNum++;
-                    }
-
-                    if (a[rowNum] == null || colNum >= a[rowNum].length) {
-                        rowNum++;
-                        return valueForAlignment;
-                    } else {
-                        return a[rowNum++][colNum];
-                    }
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0) {
-                        return;
-                    }
-
-                    if (n >= count - cnt) {
-                        cnt = count;
-                        return;
-                    }
-
-                    cnt += n;
-                    colNum = (int) (cnt / rows);
-                    rowNum = (int) (cnt % rows);
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    return ret;
-                }
-
-                // The remaining size is known: fill an exactly sized list with the same nextInt() calls instead of
-                // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-                @Override
-                public IntList toList() {
-                    final long remaining = count - cnt;
-
-                    if (remaining <= 0) {
-                        return new IntList();
-                    }
-
-                    if (remaining > Integer.MAX_VALUE - 8) {
-                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                    }
-
-                    final int[] result = new int[(int) remaining];
-
+                final int[] result = new int[checkedArraySize(cursor.remaining)];
+                if (!vertically) {
+                    cursor.copyRows(result, valueForAlignment == 0 ? null : (from, to) -> Arrays.fill(result, from, to, valueForAlignment));
+                } else {
                     for (int i = 0; i < result.length; i++) {
                         result[i] = nextInt();
                     }
-
-                    return IntList.of(result);
                 }
-            };
-
-        } else {
-            iter = new IntIteratorEx() {
-
-                private int rowNum = 0;
-                private int colNum = 0;
-                private long cnt = 0;
-
-                @Override
-                public boolean hasNext() {
-                    return cnt < count;
-                }
-
-                @Override
-                public int nextInt() throws NoSuchElementException {
-                    if (cnt >= count) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    cnt++;
-
-                    if (colNum >= cols) {
-                        colNum = 0;
-                        rowNum++;
-                    }
-
-                    if (a[rowNum] == null || colNum >= a[rowNum].length) {
-                        colNum++;
-                        return valueForAlignment;
-                    } else {
-                        return a[rowNum][colNum++];
-                    }
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0) {
-                        return;
-                    }
-
-                    if (n >= count - cnt) {
-                        cnt = count;
-                        return;
-                    }
-
-                    cnt += n;
-                    rowNum = (int) (cnt / cols);
-                    colNum = (int) (cnt % cols);
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    return ret;
-                }
-
-                // The remaining size is known: fill row-by-row with System.arraycopy and Arrays.fill instead of
-                // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-                @Override
-                public IntList toList() {
-                    final long remaining = count - cnt;
-
-                    if (remaining <= 0) {
-                        return new IntList();
-                    }
-
-                    if (remaining > Integer.MAX_VALUE - 8) {
-                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                    }
-
-                    final int[] result = new int[(int) remaining];
-                    final boolean fillPadding = valueForAlignment != 0;
-
-                    if (colNum >= cols) {
-                        colNum = 0;
-                        rowNum++;
-                    }
-
-                    int pos = 0;
-                    int r = rowNum;
-                    int startCol = colNum;
-
-                    while (r < rows) {
-                        final int[] row = a[r++];
-                        final int rowLen = N.len(row);
-                        final int copyLen = rowLen > startCol ? Math.min(rowLen, cols) - startCol : 0;
-
-                        if (copyLen > 0) {
-                            System.arraycopy(row, startCol, result, pos, copyLen);
-                            pos += copyLen;
-                        }
-
-                        final int padLen = cols - startCol - copyLen;
-
-                        if (padLen > 0) {
-                            if (fillPadding) {
-                                Arrays.fill(result, pos, pos + padLen, valueForAlignment);
-                            }
-
-                            pos += padLen;
-                        }
-
-                        startCol = 0;
-                    }
-
-                    cnt = count;
-                    rowNum = rows;
-                    colNum = 0;
-
-                    return IntList.of(result);
-                }
-            };
-        }
-
-        return of(iter);
+                cursor.count();
+                return IntList.of(result);
+            }
+        });
     }
 
     /**
-     * Flattens a three-dimensional int array into a single IntStream.
-     * Elements are read in the order: array[i][j][k] for all valid indices.
+     * Returns a stream of the elements of the three-dimensional array in nested index order.
+     * A {@code null} array produces an empty stream. Null subarrays at any level are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5014,16 +4280,20 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * int sum = IntStream.flatten(cube).sum();   // returns 36
      * }</pre>
      *
-     * @param a the three-dimensional int array to flatten ({@code null} sub-arrays at any level are treated as empty)
-     * @return an IntStream containing all elements from the array
+     * @param a the three-dimensional array to flatten
+     * @return a stream of the flattened elements
      */
     public static IntStream flatten(final int[][][] a) {
         return N.isEmpty(a) ? empty() : Stream.of(a).flatMapToInt(flattMapper);
     }
 
     /**
-     * Creates an IntStream of sequential integers from startInclusive (inclusive) to endExclusive (exclusive).
-     * If startInclusive &gt;= endExclusive, an empty stream is returned.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code 1}.
+     * The stream stops before {@code endExclusive}.
+     * The stream is empty if {@code startInclusive >= endExclusive}.
+     *
+     * <p>On any unmodified {@code range} or {@code rangeClosed}, {@code min()}, {@code max()},
+     * {@code last()} and {@code kthLargest(k)} take constant time and space for either step direction.</p>
      *
      * <p>Like the JDK's {@code IntStream.range}, the returned stream is known to be sorted, so {@code sorted()} returns it as is
      * and {@code distinct()}, {@code min()} and {@code top(n)} use their streaming sorted paths instead of buffering or hashing.
@@ -5036,6 +4306,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * traversal, {@code skip}, {@code limit} and {@code count()} handle that exactly, but {@code toArray()} and {@code toIntList()}
      * of this and the other {@code range}/{@code rangeClosed} overloads throw {@link IllegalStateException} up front, without
      * allocating, when more than {@code Integer.MAX_VALUE - 8} (the maximum array size) elements remain.
+     * Direct calls to {@link #sum()} and {@link #average()} on the returned stream take constant time.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5050,106 +4321,26 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.range(10, 5).count();  // returns 0
      * }</pre>
      *
-     * @param startInclusive the starting value (inclusive)
-     * @param endExclusive the ending value (exclusive)
-     * @return an IntStream of sequential integers
+     * @param startInclusive the first value of a nonempty range
+     * @param endExclusive the exclusive end of the range
+     * @return a stream of values in the specified range
      */
     public static IntStream range(final int startInclusive, final int endExclusive) {
         if (startInclusive >= endExclusive) {
             return empty();
         }
 
-        // Flagged sorted (strictly ascending, distinct): sorted()/distinct()/min()/top() take their sorted fast paths,
-        // as JDK IntStream.range reports SORTED.
-        return new IteratorIntStream(new IntIteratorEx() {
-            private int next = startInclusive;
-            private long cnt = (long) endExclusive - startInclusive;
-
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt--;
-                return next++;
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n >= cnt) {
-                    cnt = 0;
-                    return;
-                }
-
-                cnt -= n;
-                next = (int) (next + n);
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
-                cnt = 0;
-                return ret;
-            }
-
-            /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} (MAX_ARRAY_SIZE).
-             */
-            @Override
-            public int[] toArray() throws IllegalStateException {
-                // Same limit as toList() and every other sized toArray(): a count in (MAX_ARRAY_SIZE, Integer.MAX_VALUE]
-                // used to attempt the allocation and fail with OutOfMemoryError (review 2026-11-26 nit I4g).
-                if (cnt == 0) {
-                    return N.EMPTY_INT_ARRAY;
-                }
-
-                if (cnt > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
-                }
-
-                final int[] result = new int[(int) cnt];
-                int value = next;
-
-                // deep review 2026-11-30 G21: a local value and an int bound (the array length) instead of the 'next' and
-                // long 'cnt' fields make this a plain counted loop for the JIT (measured about 1.8x faster for 4M elements).
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = value++;
-                }
-
-                next = value;
-                cnt = 0;
-
-                return result;
-            }
-
-            // toIntList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder returns an empty list, and an over-limit remainder (> MAX_ARRAY_SIZE) throws IllegalStateException immediately.
-            @Override
-            public IntList toList() {
-                return cnt <= 0 ? new IntList() : IntList.of(toArray()); // toArray() rejects an over-limit cnt first
-            }
-        }, true, null);
+        return new IteratorIntStream(new RangeIterator(startInclusive, 1, (long) endExclusive - startInclusive), true, null);
     }
 
     /**
-     * Creates an IntStream of integers from startInclusive (inclusive) to endExclusive (exclusive) with the specified step.
-     * The step can be positive or negative but cannot be zero.
-     * An ascending range ({@code by > 0}) is known to be sorted, and {@code toArray()}/{@code toIntList()} are size-limited as described in {@link #range(int, int)}.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code by}.
+     * The stream stops before {@code endExclusive}.
+     * A step pointing away from the end produces an empty stream.
+     * Equal bounds produce an empty stream.
+     *
+     * <p>An ascending range ({@code by > 0}) is known to be sorted, and {@code toArray()}/{@code toIntList()} are size-limited as described in {@link #range(int, int)}.
+     * Direct calls to {@link #sum()} and {@link #average()} on the returned stream take constant time.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5163,11 +4354,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.range(5, 25, 5).toArray();   // returns [5, 10, 15, 20]
      * }</pre>
      *
-     * @param startInclusive the starting value (inclusive)
-     * @param endExclusive the ending value (exclusive)
-     * @param by the step value
-     * @return an IntStream of integers with the specified step
-     * @throws IllegalArgumentException if {@code by} is zero.
+     * @param startInclusive the first value of a nonempty range
+     * @param endExclusive the exclusive end of the range
+     * @param by the nonzero step between successive values, positive for ascending ranges and negative for descending ranges
+     * @return a stream of values in the specified range
+     * @throws IllegalArgumentException if {@code by} is zero
      */
     public static IntStream range(final int startInclusive, final int endExclusive, final int by) throws IllegalArgumentException {
         if (by == 0) {
@@ -5182,97 +4373,19 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return empty();
         }
 
-        // An ascending range (by > 0) is flagged sorted so the sorted fast paths apply; a descending one is not.
-        return new IteratorIntStream(new IntIteratorEx() {
-            private int next = startInclusive;
-            private long cnt = ((long) endExclusive - startInclusive) / by + (((long) endExclusive - startInclusive) % by == 0 ? 0 : 1);
+        final long span = (long) endExclusive - startInclusive;
+        final long count = span / by + (span % by == 0 ? 0 : 1);
 
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt--;
-                final int result = next;
-                next += by;
-                return result;
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n >= cnt) {
-                    cnt = 0;
-                    return;
-                }
-
-                cnt -= n;
-                next = (int) (next + n * by);
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
-                cnt = 0;
-                return ret;
-            }
-
-            /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} (MAX_ARRAY_SIZE).
-             */
-            @Override
-            public int[] toArray() throws IllegalStateException {
-                // Same limit as toList() and every other sized toArray(): a count in (MAX_ARRAY_SIZE, Integer.MAX_VALUE]
-                // used to attempt the allocation and fail with OutOfMemoryError (review 2026-11-26 nit I4g).
-                if (cnt == 0) {
-                    return N.EMPTY_INT_ARRAY;
-                }
-
-                if (cnt > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
-                }
-
-                final int[] result = new int[(int) cnt];
-                int value = next;
-
-                // deep review 2026-11-30 G21: plain counted loop over locals, see range(int, int).
-                for (int i = 0; i < result.length; i++, value += by) {
-                    result[i] = value;
-                }
-
-                next = value;
-                cnt = 0;
-
-                return result;
-            }
-
-            // toIntList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder returns an empty list, and an over-limit remainder (> MAX_ARRAY_SIZE) throws IllegalStateException immediately.
-            @Override
-            public IntList toList() {
-                return cnt <= 0 ? new IntList() : IntList.of(toArray()); // toArray() rejects an over-limit cnt first
-            }
-        }, by > 0, null);
+        return new IteratorIntStream(new RangeIterator(startInclusive, by, count), by > 0, null);
     }
 
     /**
-     * Creates an IntStream of sequential integers from startInclusive (inclusive) to endInclusive (inclusive).
-     * If startInclusive &gt; endInclusive, an empty stream is returned.
-     * The stream is known to be sorted, and {@code toArray()}/{@code toIntList()} are size-limited as described in {@link #range(int, int)}.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code 1}.
+     * The stream includes {@code endInclusive} if a step lands on it.
+     * The stream is empty if {@code startInclusive > endInclusive}.
+     *
+     * <p>The stream is known to be sorted, and {@code toArray()}/{@code toIntList()} are size-limited as described in {@link #range(int, int)}.
+     * Direct calls to {@link #sum()} and {@link #average()} on the returned stream take constant time.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5286,9 +4399,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.rangeClosed(10, 5).count();   // returns 0
      * }</pre>
      *
-     * @param startInclusive the starting value (inclusive)
-     * @param endInclusive the ending value (inclusive)
-     * @return an IntStream of sequential integers
+     * @param startInclusive the first value of a nonempty range
+     * @param endInclusive the inclusive end of the range
+     * @return a stream of values in the specified range
      */
     public static IntStream rangeClosed(final int startInclusive, final int endInclusive) {
         if (startInclusive > endInclusive) {
@@ -5297,95 +4410,17 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return new ArrayIntStream(new int[] { startInclusive }, true, null); // one element: trivially sorted
         }
 
-        // Flagged sorted (strictly ascending, distinct); see range(int, int).
-        return new IteratorIntStream(new IntIteratorEx() {
-            private int next = startInclusive;
-            private long cnt = (long) endInclusive - startInclusive + 1;
-
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cnt--;
-                return next++;
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n >= cnt) {
-                    cnt = 0;
-                    return;
-                }
-
-                cnt -= n;
-                next = (int) (next + n);
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
-                cnt = 0;
-                return ret;
-            }
-
-            /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} (MAX_ARRAY_SIZE).
-             */
-            @Override
-            public int[] toArray() throws IllegalStateException {
-                // Same limit as toList() and every other sized toArray(): a count in (MAX_ARRAY_SIZE, Integer.MAX_VALUE]
-                // used to attempt the allocation and fail with OutOfMemoryError (review 2026-11-26 nit I4g).
-                if (cnt == 0) {
-                    return N.EMPTY_INT_ARRAY;
-                }
-
-                if (cnt > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
-                }
-
-                final int[] result = new int[(int) cnt];
-                int value = next;
-
-                // deep review 2026-11-30 G21: plain counted loop over locals, see range(int, int).
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = value++;
-                }
-
-                next = value;
-                cnt = 0;
-
-                return result;
-            }
-
-            // toIntList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder returns an empty list, and an over-limit remainder (> MAX_ARRAY_SIZE) throws IllegalStateException immediately.
-            @Override
-            public IntList toList() {
-                return cnt <= 0 ? new IntList() : IntList.of(toArray()); // toArray() rejects an over-limit cnt first
-            }
-        }, true, null);
+        return new IteratorIntStream(new RangeIterator(startInclusive, 1, (long) endInclusive - startInclusive + 1), true, null);
     }
 
     /**
-     * Creates an IntStream of integers from startInclusive (inclusive) to endInclusive (inclusive) with the specified step.
-     * The step can be positive or negative but cannot be zero.
-     * An ascending range ({@code by > 0}) is known to be sorted, and {@code toArray()}/{@code toIntList()} are size-limited as described in {@link #range(int, int)}.
+     * Returns a sequential stream starting at {@code startInclusive} with a step of {@code by}.
+     * The stream includes {@code endInclusive} if a step lands on it.
+     * A step pointing away from the end produces an empty stream.
+     * Equal bounds produce one element.
+     *
+     * <p>An ascending range ({@code by > 0}) is known to be sorted, and {@code toArray()}/{@code toIntList()} are size-limited as described in {@link #range(int, int)}.
+     * Direct calls to {@link #sum()} and {@link #average()} on the returned stream take constant time.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5399,11 +4434,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.rangeClosed(3, 15, 3).toArray();   // returns [3, 6, 9, 12, 15]
      * }</pre>
      *
-     * @param startInclusive the starting value (inclusive)
-     * @param endInclusive the ending value (inclusive)
-     * @param by the step value
-     * @return an IntStream of integers with the specified step
-     * @throws IllegalArgumentException if {@code by} is zero.
+     * @param startInclusive the first value of a nonempty range
+     * @param endInclusive the inclusive end of the range
+     * @param by the nonzero step between successive values, positive for ascending ranges and negative for descending ranges
+     * @return a stream of values in the specified range
+     * @throws IllegalArgumentException if {@code by} is zero
      */
     public static IntStream rangeClosed(final int startInclusive, final int endInclusive, final int by) throws IllegalArgumentException {
         if (by == 0) {
@@ -5418,99 +4453,157 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return empty();
         }
 
-        // An ascending range (by > 0) is flagged sorted so the sorted fast paths apply; a descending one is not.
-        return new IteratorIntStream(new IntIteratorEx() {
-            private int next = startInclusive;
-            private long cnt = ((long) endInclusive - startInclusive) / by + 1;
+        final long count = ((long) endInclusive - startInclusive) / by + 1;
 
-            @Override
-            public boolean hasNext() {
-                return cnt > 0;
-            }
+        return new IteratorIntStream(new RangeIterator(startInclusive, by, count), by > 0, null);
+    }
 
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (cnt <= 0) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+    // The aggregate shortcuts apply only to this cursor, never to a wrapper that may run user code.
+    static final class RangeIterator extends IntIteratorEx implements PrimitiveSeries<Integer> {
+        private final int by;
+        private int next;
+        private long cnt;
 
-                cnt--;
-                final int result = next;
-                next += by;
-                return result;
-            }
+        private RangeIterator(final int start, final int by, final long count) {
+            this.next = start;
+            this.by = by;
+            this.cnt = count;
+        }
 
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
+        @Override
+        public Integer boxedAt(final long index) {
+            return rawAt(index);
+        }
 
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
+        int rawAt(final long index) {
+            return (int) (next + index * by);
+        }
 
-                if (n >= cnt) {
-                    cnt = 0;
-                    return;
-                }
+        @Override
+        public boolean descending() {
+            return by < 0;
+        }
 
-                cnt -= n;
-                next = (int) (next + n * by);
-            }
-
-            @Override
-            public long count() {
-                final long ret = cnt;
+        @Override
+        public void retainRank(final int rank, final boolean fromEnd) {
+            if (cnt < rank) {
                 cnt = 0;
-                return ret;
+                return;
             }
 
-            /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} (MAX_ARRAY_SIZE).
-             */
-            @Override
-            public int[] toArray() throws IllegalStateException {
-                // Same limit as toList() and every other sized toArray(): a count in (MAX_ARRAY_SIZE, Integer.MAX_VALUE]
-                // used to attempt the allocation and fail with OutOfMemoryError (review 2026-11-26 nit I4g).
-                if (cnt == 0) {
-                    return N.EMPTY_INT_ARRAY;
-                }
+            next = (int) (next + (fromEnd ? cnt - rank : rank - 1L) * by);
+            cnt = 1;
+        }
 
-                if (cnt > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
-                }
+        @Override
+        public boolean hasNext() {
+            return cnt > 0;
+        }
 
-                final int[] result = new int[(int) cnt];
-                int value = next;
+        @Override
+        public int nextInt() throws NoSuchElementException {
+            if (cnt <= 0) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
 
-                // deep review 2026-11-30 G21: plain counted loop over locals, see range(int, int).
-                for (int i = 0; i < result.length; i++, value += by) {
-                    result[i] = value;
-                }
+            cnt--;
+            final int result = next;
+            next += by;
+            return result;
+        }
 
-                next = value;
+        @Override
+        long remainingForCount() {
+            return cnt;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return true;
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n <= 0) {
+                return;
+            }
+
+            if (n >= cnt) {
                 cnt = 0;
-
-                return result;
+                return;
             }
 
-            // toIntList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty remainder returns an empty list, and an over-limit remainder (> MAX_ARRAY_SIZE) throws IllegalStateException immediately.
-            @Override
-            public IntList toList() {
-                return cnt <= 0 ? new IntList() : IntList.of(toArray()); // toArray() rejects an over-limit cnt first
+            cnt -= n;
+            next = (int) (next + n * by);
+        }
+
+        @Override
+        public long count() {
+            final long ret = cnt;
+            cnt = 0;
+            return ret;
+        }
+
+        IntSummaryStatistics drainStatistics() {
+            if (cnt == 0) {
+                return new IntSummaryStatistics();
             }
-        }, by > 0, null);
+
+            final long size = cnt;
+            final int last = (int) (next + (size - 1) * by);
+            return new IntSummaryStatistics(size, Math.min(next, last), Math.max(next, last), drainSum());
+        }
+
+        long drainSum() {
+            final long size = count();
+
+            // Every signed int occurs at most once, so even twice the sum of all the negative
+            // values (the largest possible magnitude) fits in a long.
+            return size * (2L * next + (size - 1) * by) / 2;
+        }
+
+        /**
+         * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} (MAX_ARRAY_SIZE).
+         */
+        @Override
+        public int[] toArray() throws IllegalStateException {
+            if (cnt == 0) {
+                return N.EMPTY_INT_ARRAY;
+            }
+
+            if (cnt > Integer.MAX_VALUE - 8) {
+                throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
+            }
+
+            final int[] result = new int[(int) cnt];
+            int value = next;
+
+            // A local value and a fixed array bound let the JIT optimize this as a counted loop.
+            for (int i = 0; i < result.length; i++, value += by) {
+                result[i] = value;
+            }
+
+            next = value;
+            cnt = 0;
+
+            return result;
+        }
+
+        @Override
+        public IntList toList() {
+            return hasNext() ? IntList.of(toArray()) : new IntList();
+        }
     }
 
     /**
-     * Creates an IntStream that repeats the specified element for the given number of times.
+     * Returns a stream containing {@code n} copies of {@code element}.
+     * A count of zero produces an empty stream.
      *
      * <p>{@code n} may exceed {@code Integer.MAX_VALUE}: traversal, {@code skip}, {@code limit} and {@code count()} handle
      * that exactly, but {@code toArray()} and {@code toIntList()} throw {@link IllegalStateException} up front, without
      * allocating, when more than {@code Integer.MAX_VALUE - 8} (the maximum array size) elements remain.
+     *
+     * <p>On the returned sequential stream, {@link #sum()} and {@link #average()} take constant time, even for large counts.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5524,9 +4617,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * int sum = IntStream.repeat(10, 5).sum();   // returns 50
      * }</pre>
      *
-     * @param element the int value to repeat
-     * @param n the number of times to repeat the element
-     * @return an IntStream containing n copies of the element
+     * <p>On this source, {@code min()}, {@code max()}, {@code last()}, {@code kthLargest(k)}, {@code distinct()}, {@code toSet()}
+     * and {@code toMultiset()} take constant time and space. If more than {@link Integer#MAX_VALUE} elements
+     * remain, {@code toMultiset()} consumes the first excess element and throws {@link IllegalArgumentException}.</p>
+     *
+     * @param element the element to repeat
+     * @param n the number of copies, which must be nonnegative
+     * @return a stream containing {@code n} copies of {@code element}
      * @throws IllegalArgumentException if {@code n} is negative.
      */
     public static IntStream repeat(final int element, final long n) throws IllegalArgumentException {
@@ -5538,8 +4635,28 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return new ArrayIntStream(Array.repeat(element, (int) n), true, null);
         }
 
-        return new IteratorIntStream(new IntIteratorEx() {
+        class RepeatIterator extends IntIteratorEx implements RepeatedIntegral, RepeatedPrimitive<Integer> {
             private long cnt = n;
+
+            @Override
+            RepeatedPrimitive<Integer> repeatedSource() {
+                return this;
+            }
+
+            @Override
+            public Integer boxedAt(final long index) {
+                return element;
+            }
+
+            @Override
+            public void retainRank(final int rank, final boolean fromEnd) {
+                cnt = cnt >= rank ? 1 : 0;
+            }
+
+            @Override
+            public long repeatedValue() {
+                return element;
+            }
 
             @Override
             public boolean hasNext() {
@@ -5554,6 +4671,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
 
                 cnt--;
                 return element;
+            }
+
+            @Override
+            long remainingForCount() {
+                return cnt;
             }
 
             @Override
@@ -5605,11 +4727,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             public IntList toList() {
                 return cnt <= 0 ? new IntList() : IntList.of(toArray()); // toArray() rejects an over-limit cnt first
             }
-        }, true, null);
+        }
+
+        return new IteratorIntStream(new RepeatIterator(), true, null);
     }
 
     /**
-     * Creates an infinite IntStream of random integers.
+     * Returns an infinite stream of uniformly distributed pseudorandom {@code int} values
+     * over the full range of the type. The source uses {@link java.util.concurrent.ThreadLocalRandom}.
      *
      * <p><b>Source of randomness:</b> each value is drawn from
      * {@link java.util.concurrent.ThreadLocalRandom#current()} of the thread that pulls it, so the stream is fast
@@ -5630,7 +4755,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .forEach(System.out::println);
      * }</pre>
      *
-     * @return an infinite IntStream of random integers
+     * @return an infinite stream of pseudorandom {@code int} values
      */
     public static IntStream random() {
         return generate(() -> ThreadLocalRandom.current().nextInt());
@@ -5688,11 +4813,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param lengthOrSize the length or size of a collection, map, array, CharSequence, etc.
      * @return an IntStream of indices from 0 to {@code lengthOrSize} (exclusive)
      * @throws IllegalArgumentException if {@code lengthOrSize} is negative.
-     * @see N#len(CharSequence)
-     * @see N#len(int[])
-     * @see N#len(Object[])
-     * @see N#size(Collection)
-     * @see N#size(Map)
+     * @see N#len(CharSequence) N.len(CharSequence)
+     * @see N#len(int[]) N.len(int[])
+     * @see N#len(Object[]) N.len(Object[])
+     * @see N#size(Collection) N.size(Collection)
+     * @see N#size(Map) N.size(Map)
      * @see N#forEach(int, int, Throwables.IntConsumer)
      */
     @Beta
@@ -5725,11 +4850,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @return an IntStream of indices from 0 to {@code lengthOrSize} (exclusive) with the specified step when it is positive,
      * or from {@code lengthOrSize} - 1 to 0 (inclusive) with the specified step when it is negative.
      * @throws IllegalArgumentException if {@code lengthOrSize} is negative, or if {@code step} is zero.
-     * @see N#len(CharSequence)
-     * @see N#len(int[])
-     * @see N#len(Object[])
-     * @see N#size(Collection)
-     * @see N#size(Map)
+     * @see N#len(CharSequence) N.len(CharSequence)
+     * @see N#len(int[]) N.len(int[])
+     * @see N#len(Object[]) N.len(Object[])
+     * @see N#size(Collection) N.size(Collection)
+     * @see N#size(Map) N.size(Map)
      * @see N#forEach(int, int, int, Throwables.IntConsumer)
      */
     @Beta
@@ -5769,14 +4894,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param indexFunction the function that returns the first index at or after the given start index, or a negative
      *        value (or {@code null}) if there is none, which ends the stream
      * @return an IntStream of indices
-     * @throws IllegalArgumentException if {@code indexFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code indexFunction} is {@code null}
      * @see #ofIndices(Object, int, int, ObjIntFunction)
      */
     @Beta
     public static <AC> IntStream ofIndices(final AC source, final ObjIntFunction<? super AC, Integer> indexFunction) throws IllegalArgumentException {
-        N.checkArgNotNull(indexFunction, cs.indexFunction);
-
-        return ofIndices(source, 0, indexFunction);
+        return ofIndices(source, 0, 1, indexFunction);
     }
 
     /**
@@ -5809,9 +4932,6 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     @Beta
     public static <AC> IntStream ofIndices(final AC source, final int fromIndex, final ObjIntFunction<? super AC, Integer> indexFunction)
             throws IllegalArgumentException {
-        N.checkArgNotNegative(fromIndex, cs.fromIndex);
-        N.checkArgNotNull(indexFunction, cs.indexFunction);
-
         return ofIndices(source, fromIndex, 1, indexFunction);
     }
 
@@ -5820,6 +4940,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * advancing by the specified increment, using the provided index function.
      * A positive increment iterates forward; a negative increment iterates backward.
      * If an index lookup fails during manual iteration, the next pull retries that lookup from the same starting index.
+     * A lookup or source length check cannot recursively probe or read the same result iterator.
+     * Such a call throws {@link IllegalStateException} and leaves the original lookup in progress.
      *
      * <p>The first element is {@code indexFunction.apply(source, fromIndex)}; after an index {@code i} has been returned,
      * the next lookup is {@code indexFunction.apply(source, i + increment)}. The stream ends when the function returns a
@@ -5876,48 +4998,61 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return IntStream.empty();
         }
 
-        // Lazy, like every other factory: both the initial lookup and the live source length are read during
-        // traversal rather than when the stream is built, so mutable sources (List, StringBuilder) are not truncated.
-        return of(new IntIteratorEx() {
-            private boolean started = false;
-            private boolean hasNextVal = false;
-            private int cur = N.INDEX_NOT_FOUND;
+        final class IndexIterator extends IntIteratorEx {
+            private AC input;
+            private ObjIntFunction<? super AC, Integer> lookup;
+            private int index;
+            private byte state = UNTESTED;
+
+            IndexIterator(final AC input, final int start, final ObjIntFunction<? super AC, Integer> lookup) {
+                this.input = input;
+                this.index = start;
+                this.lookup = lookup;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNextVal) {
-                    if (!started) {
-                        final Integer idx = indexFunction.apply(source, fromIndex);
-                        cur = idx == null ? N.INDEX_NOT_FOUND : idx;
-                        started = true;
-                    } else if (cur >= 0) {
-                        final long nextIndex = (long) cur + increment;
-
-                        if (nextIndex < 0 || (increment > 0 && nextIndex >= sourceLength(source))) {
-                            cur = N.INDEX_NOT_FOUND;
-                        } else {
-                            final Integer idx = indexFunction.apply(source, (int) nextIndex);
-                            cur = idx == null ? N.INDEX_NOT_FOUND : idx;
-                        }
-                    }
-
-                    hasNextVal = cur >= 0;
+                if (state != UNTESTED && state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNextVal;
+                // Both size() and the lookup can call back into this iterator. Keep the old position until both return.
+                final byte previous = state;
+                state = SELECTING;
+                try {
+                    final long from = previous == UNTESTED ? index : (long) index + increment;
+                    if (previous == UNTESTED || (from >= 0 && (increment < 0 || from < sourceLength(input)))) {
+                        final Integer match = lookup.apply(input, (int) from);
+                        if (match != null && match >= 0) {
+                            index = match;
+                            state = BUFFERED;
+                            return true;
+                        }
+                    }
+                } catch (final Throwable failure) {
+                    state = previous;
+                    throw failure;
+                }
+
+                input = null;
+                lookup = null;
+                state = EXHAUSTED;
+                return false;
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextVal = false;
-
-                return cur;
+                state = UNBUFFERED;
+                return index;
             }
-        });
+        }
+
+        return new IteratorIntStream(new IndexIterator(source, fromIndex, indexFunction));
     }
 
     // Returns the exclusive upper bound on valid int indices; unknown source types allow indices up to Integer.MAX_VALUE inclusive.
@@ -5936,9 +5071,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Creates a stream that iterates using the given <i>hasNext</i> and <i>next</i> suppliers.
-     * After the {@code hasNext} supplier first returns {@code false}, the stream remains exhausted
-     * and that supplier is not invoked again.
+     * Returns a stream that calls {@code next} for each element while {@code hasNext} returns {@code true}.
+     * Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a successful {@code hasNext} check is kept until {@code next}
+     * produces a value. A retry after a transient failure invokes only {@code next}. Avoid retrying
+     * a supplier that may already have consumed its input before throwing.
+     *
+     * <p>Recursively consuming the same iterator from either callback throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5953,9 +5093,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .sum();   // returns 60
      * }</pre>
      *
-     * @param hasNext a BooleanSupplier that returns {@code true} if the iteration should continue
-     * @param next an IntSupplier that provides the next int in the iteration
-     * @return an IntStream of elements generated by the iteration
+     * @param hasNext a supplier that determines whether to produce another element
+     * @param next the supplier of successive elements
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code next} is {@code null}.
      * @see Stream#iterate(BooleanSupplier, Supplier)
      */
@@ -5963,40 +5103,18 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(next, cs.next);
 
-        return new IteratorIntStream(new IntIteratorEx() {
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
-
-            @Override
-            public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    hasNextVal = hasNext.getAsBoolean();
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
-                }
-
-                return hasNextVal;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNextVal = false;
-                return next.getAsInt();
-            }
-        });
+        return of(IntIterator.generate(hasNext, next));
     }
 
     /**
-     * Creates a stream that iterates from an initial value, applying a function to generate subsequent values,
-     * and continues as long as the hasNext supplier returns {@code true}.
-     * After the {@code hasNext} supplier first returns {@code false}, the stream remains exhausted
-     * and that supplier is not invoked again.
+     * Returns a stream that checks {@code hasNext} before producing each element.
+     * The first element is {@code init}. Each subsequent element is the result of applying
+     * {@code f} to the preceding element. Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a failed call to {@code f} can be retried with the same previous
+     * value. The successful {@code hasNext} check is kept until that step produces a value.
+     *
+     * <p>Recursively consuming the same iterator from either callback throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6013,9 +5131,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * }</pre>
      *
      * @param init the initial value
-     * @param hasNext a BooleanSupplier that returns {@code true} if the iteration should continue
-     * @param f a function to apply to the previous element to generate the next element
-     * @return an IntStream of elements generated by the iteration
+     * @param hasNext a supplier that determines whether to produce another element
+     * @param f a function that computes the next candidate from the preceding value
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code f} is {@code null}.
      * @see Stream#iterate(Object, BooleanSupplier, java.util.function.UnaryOperator)
      */
@@ -6023,50 +5141,30 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(f, cs.f);
 
-        return new IteratorIntStream(new IntIteratorEx() {
-            private int cur = 0;
-            private boolean isFirst = true;
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
+        return of(IntIterator.generate(hasNext, new IntSupplier() {
+            private int value = init;
+            private boolean first = true;
 
             @Override
-            public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    hasNextVal = hasNext.getAsBoolean();
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
-                }
-
-                return hasNextVal;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNextVal = false;
-
-                if (isFirst) {
-                    isFirst = false;
-                    cur = init;
+            public int getAsInt() {
+                if (first) {
+                    first = false;
                 } else {
-                    cur = f.applyAsInt(cur);
+                    value = f.applyAsInt(value);
                 }
-
-                return cur;
+                return value;
             }
-        });
+        }));
     }
 
     /**
-     * Creates a stream that iterates from an initial value, applying a function to generate subsequent values,
-     * and continues as long as a predicate is satisfied.
-     * After the {@code hasNext} predicate first returns {@code false}, the stream remains exhausted
-     * and neither {@code hasNext} nor {@code f} is invoked again.
+     * Returns a stream that tests {@code init} and each successive value produced by {@code f}.
+     * The first candidate that fails {@code hasNext} is excluded. Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a retry after a transient predicate failure tests the same
+     * candidate again. If {@code f} throws, a retry applies it to the same previous value.
+     *
+     * <p>A recursive read of the same iterator from the predicate or step function throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6084,9 +5182,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * }</pre>
      *
      * @param init the initial value
-     * @param hasNext a predicate that determines if the returned stream has next by testing hasNext.test(init) for first time and hasNext.test(f.applyAsInt(previous)) for remaining elements
-     * @param f a function to apply to the previous element to generate the next element
-     * @return an IntStream of elements generated by the iteration
+     * @param hasNext a predicate that tests each candidate before it is emitted
+     * @param f a function that computes the next candidate from the preceding value
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code f} is {@code null}.
      * @see Stream#iterate(Object, java.util.function.Predicate, java.util.function.UnaryOperator)
      */
@@ -6094,57 +5192,71 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(f, cs.f);
 
-        return new IteratorIntStream(new IntIteratorEx() {
-            private int cur = 0;
-            private boolean isFirst = true;
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
-            private int pending;
-            private boolean hasPending = false;
+        final class ConditionalIterator extends IntIteratorEx {
+            private IntPredicate condition;
+            private IntUnaryOperator step;
+            private int candidate;
+            private byte state = UNTESTED;
+
+            ConditionalIterator(final int seed, final IntPredicate condition, final IntUnaryOperator step) {
+                candidate = seed;
+                this.condition = condition;
+                this.step = step;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    if (isFirst) {
-                        hasNextVal = hasNext.test(init);
-                        if (hasNextVal) {
-                            isFirst = false;
-                            cur = init;
-                        }
-                    } else {
-                        if (!hasPending) {
-                            pending = f.applyAsInt(cur);
-                            hasPending = true;
-                        }
-                        hasNextVal = hasNext.test(pending);
-                        hasPending = false;
-                        if (hasNextVal) {
-                            cur = pending;
-                        }
+                // A failed step needs its predecessor. A failed test needs the untested candidate.
+                if (state == UNBUFFERED) {
+                    state = SELECTING;
+                    try {
+                        candidate = step.applyAsInt(candidate);
+                    } catch (final Throwable failure) {
+                        state = UNBUFFERED;
+                        throw failure;
                     }
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
+                } else if (state == UNTESTED) {
+                    state = SELECTING;
+                } else {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNextVal;
+                try {
+                    if (condition.test(candidate)) {
+                        state = BUFFERED;
+                        return true;
+                    }
+
+                    condition = null;
+                    step = null;
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = UNTESTED;
+                    throw failure;
+                }
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextVal = false;
-                return cur;
+                state = UNBUFFERED;
+                return candidate;
             }
-        });
+        }
+
+        return new IteratorIntStream(new ConditionalIterator(init, hasNext, f));
     }
 
     /**
-     * Creates a stream that iterates from an initial value, applying a function to generate subsequent values.
+     * Returns an infinite stream starting with {@code init}. Each subsequent element is
+     * the result of applying {@code f} to the preceding element.
+     *
+     * <p>Calling this iterator's {@code nextInt()} from {@code f} throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6165,17 +5277,18 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * }</pre>
      *
      * @param init the initial value
-     * @param f a function to apply to the previous element to generate the next element
-     * @return an IntStream of elements generated by the iteration
-     * @throws IllegalArgumentException if {@code f} is {@code null}.
+     * @param f a function that computes the next candidate from the preceding value
+     * @return an infinite stream of the generated elements
+     * @throws IllegalArgumentException if {@code f} is {@code null}
      * @see Stream#iterate(Object, java.util.function.UnaryOperator)
      */
     public static IntStream iterate(final int init, final IntUnaryOperator f) throws IllegalArgumentException {
         N.checkArgNotNull(f, cs.f);
 
         return new IteratorIntStream(new IntIteratorEx() {
-            private int cur = 0;
-            private boolean isFirst = true;
+            private int cur = init;
+            // The seed is already available. Only later reads need a call to the step function.
+            private byte state = BUFFERED;
 
             @Override
             public boolean hasNext() {
@@ -6184,11 +5297,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
 
             @Override
             public int nextInt() {
-                if (isFirst) {
-                    isFirst = false;
-                    cur = init;
+                if (state == UNBUFFERED) {
+                    state = SELECTING;
+                    try {
+                        cur = f.applyAsInt(cur);
+                    } finally {
+                        state = UNBUFFERED;
+                    }
                 } else {
-                    cur = f.applyAsInt(cur);
+                    checkSelection(state == SELECTING);
+                    state = UNBUFFERED;
                 }
 
                 return cur;
@@ -6197,8 +5315,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Generates an IntStream using the provided IntSupplier.
-     * The supplier is used to generate each element of the stream.
+     * Returns an infinite stream that obtains each element from {@code s} on demand.
+     * Use {@link #limit(long)} or a short-circuiting operation to bound traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6220,9 +5338,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *     .toArray();   // returns [1, 2, 3, 4, 5]
      * }</pre>
      *
-     * @param s the IntSupplier that provides the elements of the stream
-     * @return an IntStream generated by the given supplier
-     * @throws IllegalArgumentException if {@code s} is {@code null}.
+     * @param s the supplier of successive elements
+     * @return an infinite stream of the supplied elements
+     * @throws IllegalArgumentException if {@code s} is {@code null}
      * @see Stream#generate(Supplier)
      */
     public static IntStream generate(final IntSupplier s) throws IllegalArgumentException {
@@ -6242,7 +5360,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Concatenates multiple arrays of ints into a single IntStream.
+     * Returns a stream that traverses the supplied arrays in order, one at a time.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6256,7 +5374,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * IntStream.concat(new int[]{1, 2}, new int[]{}, new int[]{3}).toArray();   // returns [1, 2, 3]
      * }</pre>
      *
-     * @param a the arrays of ints to concatenate ({@code null} arrays are treated as empty)
+     * @param a the arrays of ints to concatenate ({@code null} arrays are treated as empty).
+     *        The arrays are not copied. Each row is selected when traversal reaches it.
      * @return an IntStream containing all the ints from the input arrays
      * @see Stream#concat(Object[][])
      */
@@ -6268,34 +5387,51 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return empty();
         }
 
-        return of(new IntIteratorEx() {
-            private int rowIndex = 0;
-            private int[] cur = null;
-            private int cursor = 0;
+        // A constructor argument avoids retaining the caller's outer array in a synthetic
+        // field. Once the last row is selected, only that row is needed.
+        final class Rows extends IntIteratorEx {
+            private int[][] rows;
+            private int[] current;
+            private int next;
+            private int cursor;
+            private int length;
+
+            Rows(final int[][] rows) {
+                this.rows = rows;
+            }
 
             @Override
             public boolean hasNext() {
-                while (cur == null || cursor >= cur.length) {
-                    if (rowIndex >= a.length) {
-                        cur = null;
-                        cursor = 0;
-                        return false;
+                return cursor < length || nextRow();
+            }
+
+            private boolean nextRow() {
+                while (rows != null) {
+                    final int[] row = rows[next++];
+                    if (next == rows.length) {
+                        rows = null;
                     }
 
-                    cur = a[rowIndex++];
-                    cursor = 0;
+                    if (row != null && row.length > 0) {
+                        current = row;
+                        cursor = 0;
+                        length = row.length;
+                        return true;
+                    }
                 }
 
-                return true;
+                // Release the final row on the first end probe, as in IteratorEx.of(array).
+                current = null;
+                return false;
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                if (cursor >= length && !nextRow()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[cursor++];
+                return current[cursor++];
             }
 
             @Override
@@ -6308,65 +5444,75 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
                 long remaining = n;
 
                 while (remaining > 0 && hasNext()) {
-                    final int step = (int) Math.min(remaining, cur.length - cursor);
-                    cursor += step;
+                    final int step = length - cursor;
+                    if (remaining < step) {
+                        cursor += (int) remaining;
+                        return;
+                    }
+
+                    cursor = length;
                     remaining -= step;
                 }
+
+                if (cursor == length && rows == null) {
+                    current = null;
+                }
+            }
+
+            private long remainingCount() {
+                long size = length - cursor;
+                if (rows != null) {
+                    for (int i = next; i < rows.length; i++) {
+                        size += N.len(rows[i]);
+                    }
+                }
+
+                return size;
+            }
+
+            @Override
+            long remainingForCount() {
+                return remainingCount();
+            }
+
+            private void finish() {
+                rows = null;
+                current = null;
+                cursor = length;
             }
 
             @Override
             public long count() {
-                long result = cur == null ? 0 : cur.length - cursor;
-                cur = null;
-                cursor = 0;
-
-                while (rowIndex < a.length) {
-                    result += N.len(a[rowIndex++]);
-                }
-
+                final long result = remainingCount();
+                finish();
                 return result;
             }
 
             @Override
             public int[] toArray() {
-                long total = cur == null ? 0 : cur.length - cursor;
-
-                for (int i = rowIndex; i < a.length; i++) {
-                    total += N.len(a[i]);
-                }
-
-                if (total == 0) {
-                    cur = null;
-                    cursor = 0;
-                    rowIndex = a.length;
-                    return N.EMPTY_INT_ARRAY;
-                }
-
+                final long total = remainingCount();
                 if (total > Integer.MAX_VALUE - 8) {
                     throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
                 }
 
-                final int[] result = new int[(int) total];
-                int pos = 0;
+                final int[] result = total == 0 ? N.EMPTY_INT_ARRAY : new int[(int) total];
+                int pos = length - cursor;
 
-                if (cur != null && cursor < cur.length) {
-                    final int len = cur.length - cursor;
-                    System.arraycopy(cur, cursor, result, 0, len);
-                    pos = len;
+                if (pos > 0) {
+                    System.arraycopy(current, cursor, result, 0, pos);
                 }
 
-                while (rowIndex < a.length) {
-                    final int[] row = a[rowIndex++];
-                    final int len = N.len(row);
-
-                    if (len > 0) {
-                        System.arraycopy(row, 0, result, pos, len);
-                        pos += len;
+                if (rows != null) {
+                    for (int i = next; i < rows.length; i++) {
+                        final int[] row = rows[i];
+                        if (row != null && row.length > 0) {
+                            System.arraycopy(row, 0, result, pos, row.length);
+                            pos += row.length;
+                        }
                     }
                 }
 
-                cur = null;
-                cursor = 0;
+                finish();
                 return result;
             }
 
@@ -6374,11 +5520,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             public IntList toList() {
                 return IntList.of(toArray());
             }
-        });
+        }
+
+        return of(new Rows(a));
     }
 
     /**
-     * Concatenates multiple IntIterators into a single IntStream.
+     * Returns a stream that traverses the supplied iterators in order, one at a time.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6407,7 +5555,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Concatenates multiple IntStreams into a single IntStream.
+     * Returns a stream that traverses the supplied streams in order, one at a time.
      *
      * <p>The resulting stream will automatically close all input streams when it is closed.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
@@ -6446,12 +5594,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Concatenates a list of int arrays into a single IntStream.
+     * Returns a stream that traverses the supplied arrays in order, one at a time.
      *
-     * <p>The list is not copied: it is read, while the stream is traversed, through an iterator obtained when this
-     * method is called. It must therefore not be structurally modified between this call and the end of the traversal
-     * (a change in between may fail the traversal with {@code ConcurrentModificationException}, or be seen by it: an
-     * {@code ArrayList} cleared before the traversal gives an empty stream).
+     * <p>For an ordinary list, this method obtains the iterator immediately. Avoid structural changes
+     * until traversal finishes. They may affect the result or cause a {@code ConcurrentModificationException}.
+     * A list created by {@link java.util.Collections#nCopies(int, Object)} can be traversed by indexing the
+     * repeated array directly. Changes to array contents remain visible in either case.
+     *
+     * <p>A list iterator that recursively reads this stream while fetching a row gets an {@code IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6480,108 +5630,96 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return empty();
         }
 
-        return of(new IntIteratorEx() {
-            private final Iterator<int[]> iter = c.iterator();
-            private int[] cur;
-            private int cursor = 0;
-
-            @Override
-            public boolean hasNext() {
-                while (N.isEmpty(cur) || cursor >= cur.length) {
-                    cur = null;
-                    cursor = 0;
-
-                    if (!iter.hasNext()) {
-                        return false;
-                    }
-
-                    cur = iter.next();
+        final List<?> copies = InternalUtil.copiesList(c);
+        if (copies != null) {
+            final Object row = copies.getFirst();
+            if (row == null) {
+                return empty();
+            }
+            if (row instanceof int[] values) {
+                if (values.length == 0) {
+                    return empty();
                 }
 
-                return true;
+                return new IteratorIntStream(new ArrayIntStream.ArrayCycleIterator(values, 0, values.length, copies.size()));
+            }
+        }
+
+        final ArrayChunks<int[]> chunks = new ArrayChunks<>(c, a -> a.length);
+
+        return of(new IntIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return chunks.hasNext();
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                if (!chunks.hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[cursor++];
+                return chunks.current[chunks.cursor++];
             }
 
-            // Do not override supportsFailureAtomicAdvance(): c.iterator() is caller-supplied and may throw
-            // on a later chunk after earlier chunks have already been consumed.
             @Override
             public void advance(final long n) {
-                long remaining = n;
+                chunks.advance(n, null);
+            }
 
-                while (remaining > 0 && hasNext()) {
-                    final int step = (int) Math.min(remaining, cur.length - cursor);
-                    cursor += step;
-                    remaining -= step;
-                }
+            @Override
+            void advanceResumably(final long n, final long[] left) {
+                chunks.advance(n, left);
             }
 
             @Override
             public long count() {
-                long result = cur == null ? 0 : cur.length - cursor;
-                cur = null;
-                cursor = 0;
-
-                while (iter.hasNext()) {
-                    result += N.len(iter.next());
-                }
-
-                return result;
+                return chunks.count();
             }
 
             @Override
             public IntList toList() {
-                IntList result = null;
-
-                while (true) {
-                    final int len = N.len(cur);
-
-                    if (cursor < len) {
-                        if (result == null && cursor > 0 && len - cursor >= 16 && len - cursor <= Integer.MAX_VALUE - 8) {
-                            result = IntList.of(N.copyOfRange(cur, cursor, len));
-                        } else {
-                            if (result == null) {
-                                result = new IntList();
-                            }
-
-                            if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
-                                for (int i = cursor; i < len; i++) {
-                                    result.add(cur[i]);
-                                }
-                            } else {
-                                result.addAll(cur);
-                            }
-                        }
-
-                        cursor = len;
-                    }
-
-                    if (!iter.hasNext()) {
-                        cur = null;
-                        cursor = 0;
-                        break;
-                    }
-
-                    cur = null;
-                    cursor = 0;
-                    cur = iter.next();
+                if (!chunks.hasNext()) {
+                    return new IntList();
                 }
 
-                return result == null ? new IntList() : result;
+                final int size = chunks.stableSize();
+                if (size >= 0) {
+                    final int[] result = new int[size];
+                    int offset = chunks.current.length - chunks.cursor;
+                    System.arraycopy(chunks.current, chunks.cursor, result, 0, offset);
+                    chunks.discardRow();
+
+                    for (int[] next = chunks.nextRow(); next != null; next = chunks.nextRow()) {
+                        if (next.length == 1) {
+                            result[offset++] = next[0];
+                        } else {
+                            System.arraycopy(next, 0, result, offset, next.length);
+                            offset += next.length;
+                        }
+                    }
+
+                    return IntList.of(result);
+                }
+
+                final IntList values = IntList.of(Arrays.copyOfRange(chunks.current, chunks.cursor, chunks.current.length));
+                chunks.discardRow();
+
+                for (int[] next = chunks.nextRow(); next != null; next = chunks.nextRow()) {
+                    checkedArraySize((long) values.size() + next.length);
+                    values.addAll(next);
+                }
+
+                return values;
             }
         });
     }
 
     /**
-     * Concatenates a collection of IntStreams into a single IntStream.
+     * Returns a stream that traverses the supplied streams in order, one at a time.
      * The collection's membership and encounter order are snapshotted when this method is called.
+     * The snapshot stores one reference per run for {@link java.util.Collections#nCopies(int, Object) nCopies}
+     * and {@link com.landawn.abacus.util.Multiset Multiset}. A repeated stream still fails when opened after its first close.
      * Closing the returned stream closes every snapshotted input stream.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
@@ -6620,116 +5758,60 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return empty();
         }
 
-        final List<? extends IntStream> sources = new ArrayList<>(streams);
+        final ConcatSources<IntStream> sources = new ConcatSources<>(streams);
+        final class ConcatIterator extends IntIteratorEx implements Concatenated {
+            private ConcatCursor<IntStream, IntIteratorEx> owner;
 
-        // deep review 2026-11-30 G21: a named local class instead of an anonymous one, so that count()/toList() below can
-        // recognize the iterator of a nested concat (a.append(b).append(c) is concat(concat(a, b), c)).
-        final class ConcatIterator extends IntIteratorEx {
-            private final ListIterator<? extends IntStream> iterators = sources.listIterator();
-            private IntStream cur;
-            private IntIterator iter;
-            private boolean hasNextVal = false;
-            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
-            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
-            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
-            // other closed flags: a close() from another thread is seen on a best-effort basis.
-            private boolean closed = false;
+            ConcatIterator(final ConcatSources<IntStream> inputs) {
+                owner = new ConcatCursor<>(inputs, IntStream::iteratorForPipeline);
+            }
+
+            @Override
+            public ConcatCursor<?, ?> cursor() {
+                return owner;
+            }
 
             @Override
             public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                // Cache availability so nested concat/append chains probe each child once (O(d), not O(2^d)).
-                while (!hasNextVal && (iter == null || !iter.hasNext())) {
-                    if (closed) {
-                        return false; // closed by a callback of the input just polled
-                    }
-
-                    if (cur != null) {
-                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
-                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
-                        // finds no further input and returns false.
-
-                        // Clear cur/iter and snapshot slot before close(): a close handler that re-enters this
-                        // iterator may advance iterators onto a later stream, which the loop must re-check.
-                        final int index = iterators.previousIndex();
-                        final IntStream toClose = cur;
-                        cur = null;
-                        iter = null;
-                        // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
-                        // otherwise it keeps whatever the exhausted input still references, such as the array of a
-                        // sorted() input, reachable until this stream itself is unreachable.
-                        sources.set(index, null);
-                        toClose.close();
-                        continue;
-                    }
-
-                    if (!iterators.hasNext()) {
-                        return false;
-                    }
-
-                    cur = iterators.next();
-                    iter = cur == null ? null : cur.iteratorEx();
-                }
-
-                if (closed) {
-                    return false; // closed by the callback that produced this element
-                }
-
-                hasNextVal = true;
-                return true;
+                final ConcatCursor<IntStream, IntIteratorEx> state = owner;
+                return state != null && state.hasNext();
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (closed || (!hasNextVal && !hasNext())) {
+                final ConcatCursor<IntStream, IntIteratorEx> state = owner;
+                if (state == null) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
-
-                hasNextVal = false;
-                return iter.nextInt();
-            }
-
-            // deep review 2026-11-30 G21: count() and toList() (which the inherited toArray() uses) take the rest of an
-            // array-backed input in one step - an O(1) count or one array copy - instead of one hasNext()/nextInt() pair per
-            // element (measured about 10x faster for of(a).append(b).toArray() with two arrays of 1M elements). Only two
-            // kinds of input are taken that way, because for them the result is exactly the element-wise one: an
-            // array-backed stream, whose iterator runs no callback (so nothing can close this stream in the middle of the
-            // step), and a nested concat without further stages, whose own count()/toList() follow this same rule and
-            // which is closed, and so stopped, together with this stream. Every other input is still read element by
-            // element, with the same hasNext()/nextInt() calls as the inherited implementations.
-            private boolean isBulkInput() {
-                return cur instanceof ArrayIntStream || iter instanceof ConcatIterator;
+                return state.nextInput().input.nextInt();
             }
 
             @Override
             public long count() {
+                final ConcatCursor<IntStream, IntIteratorEx> state = owner;
                 long result = 0;
-
-                while (hasNext()) {
-                    if (isBulkInput()) {
-                        hasNextVal = false;
-                        result += iter.count();
+                while (state != null && state.hasNext()) {
+                    final ConcatCursor<IntStream, IntIteratorEx> leaf = state.nextInput();
+                    // A known size allows bulk counting without omitting any source callbacks.
+                    if (leaf.input.remainingForCount() >= 0) {
+                        result = Math.addExact(result, leaf.input.count());
                     } else {
-                        nextInt();
-                        result++;
+                        leaf.input.nextInt();
+                        result = Math.incrementExact(result);
                     }
                 }
-
                 return result;
             }
 
             @Override
             public IntList toList() {
+                final ConcatCursor<IntStream, IntIteratorEx> state = owner;
                 IntList result = null;
+                while (state != null && state.hasNext()) {
+                    final ConcatCursor<IntStream, IntIteratorEx> leaf = state.nextInput();
 
-                while (hasNext()) {
-                    if (isBulkInput()) {
-                        hasNextVal = false;
-                        final int[] part = iter.toArray();
-
+                    if (leaf.source instanceof ArrayIntStream) {
+                        final int[] part = leaf.input.toArray();
                         if (result == null) {
                             result = IntList.of(part);
                         } else {
@@ -6739,31 +5821,34 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
                         if (result == null) {
                             result = new IntList();
                         }
-
-                        result.add(nextInt());
+                        result.add(leaf.input.nextInt());
                     }
                 }
-
                 return result == null ? new IntList() : result;
             }
 
             @Override
             public void closeResource() {
-                closed = true;
+                // Detach the whole path. A buffered producer may still hold its local cursor.
+                final ConcatCursor<IntStream, IntIteratorEx> state = owner;
+                if (state != null) {
+                    state.closed = true;
+                    owner = null;
+                }
             }
         }
 
-        final ConcatIterator concatIter = new ConcatIterator();
-
+        final ConcatIterator concatIter = new ConcatIterator(sources);
         return new IteratorIntStream(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
-     * Concatenates a collection of IntIterators into a single IntStream.
+     * Returns a stream that traverses the supplied iterators in order, one at a time.
      *
      * <p>The collection's membership and encounter order are snapshotted when this method is called, so later
      * changes to the collection are not seen by the returned stream. Snapshotting does not traverse the supplied
      * iterators or modify the supplied collection.
+     * Each occurrence of a repeated iterator continues from the same cursor position.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6792,57 +5877,23 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             return empty();
         }
 
-        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
-        // leaked into the stream or raised ConcurrentModificationException during traversal.
-        final List<IntIterator> sources = new ArrayList<>(intIterators);
-
-        if (sources.isEmpty()) {
-            return empty();
-        }
-
+        final BorrowedIterators<IntIterator> inputs = new BorrowedIterators<>(intIterators);
         return new IteratorIntStream(new IntIteratorEx() {
-            private final ListIterator<IntIterator> iter = sources.listIterator();
-            private IntIterator cur;
-            private boolean hasNext;
-
             @Override
             public boolean hasNext() {
-                if (hasNext) {
-                    return true;
-                }
-
-                while (cur == null || !cur.hasNext()) {
-                    if (!iter.hasNext()) {
-                        cur = null;
-                        return false;
-                    }
-
-                    cur = iter.next();
-                    iter.set(null);
-                }
-
-                hasNext = true;
-                return true;
+                return inputs.hasNext();
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNext = false;
-                return cur.nextInt();
+                return inputs.nextInput().nextInt();
             }
         });
     }
 
     /**
-     * Zips two int arrays into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two int arrays using a zip function.
-     *
-     * <p>The operation stops when either array runs out of values. No default values are used
-     * for the shorter array.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6854,9 +5905,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * @param a the first int array ({@code null} is treated as empty)
      * @param b the second int array ({@code null} is treated as empty)
-     * @param zipFunction the function to combine pairs of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(int[], int[], int, int, IntBinaryOperator)
      */
     public static IntStream zip(final int[] a, final int[] b, final IntBinaryOperator zipFunction) throws IllegalArgumentException {
@@ -6911,11 +5962,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips three int arrays into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from three int arrays using a zip function.
-     *
-     * <p>The operation stops when any array runs out of values. No default values are used
-     * for the shorter arrays.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6929,9 +5977,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param a the first int array ({@code null} is treated as empty)
      * @param b the second int array ({@code null} is treated as empty)
      * @param c the third int array ({@code null} is treated as empty)
-     * @param zipFunction the function to combine triples of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(int[], int[], int[], int, int, int, IntTernaryOperator)
      */
     public static IntStream zip(final int[] a, final int[] b, final int[] c, final IntTernaryOperator zipFunction) throws IllegalArgumentException {
@@ -6986,11 +6034,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips two int iterators into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two int iterators using a zip function.
+     * Combines pairs of {@code int} values in iterator order using {@code zipFunction}.
+     * Stops when an input cannot complete the next row. A {@code null} iterator is empty.
      *
-     * <p>The operation stops when either iterator runs out of values. No default values are used
-     * for the shorter iterator. Null iterators are treated as empty iterators.
+     * <p>When the same iterator occurs more than once, its columns draw successive values. A call to
+     * {@code hasNext()} may consume an incomplete final group from that iterator. Distinct iterators
+     * must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7000,50 +6049,94 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [4, 10]
      * }</pre>
      *
+     * <p>When iterating manually, if a later input throws, a retry keeps the values already read for that
+     * pair. An exception from the zip function consumes the complete pair.
+     * Once any input reports its end, the iterator stops probing all inputs.
+     * Recursively probing or reading the result iterator from an input throws {@link IllegalStateException}.</p>
+     *
      * @param a the first int iterator. Can be {@code null} (treated as empty)
      * @param b the second int iterator. Can be {@code null} (treated as empty)
-     * @param zipFunction the function to combine pairs of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(IntIterator, IntIterator, int, int, IntBinaryOperator)
      */
     public static IntStream zip(final IntIterator a, final IntIterator b, final IntBinaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorIntStream(new IntIteratorEx() {
-            private final IntIterator iterA = a == null ? IntIterator.empty() : a;
-            private final IntIterator iterB = b == null ? IntIterator.empty() : b;
-            // Cache the hasNext() result and guard nextInt() with it: without the guard, nextInt() on an exhausted
-            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
-            private boolean hasNext = false;
+        // Constructor arguments avoid retaining exhausted inputs in synthetic capture fields.
+        class ZipIterator extends IntIteratorEx {
+            private IntIterator iterA;
+            private IntIterator iterB;
+            private byte state;
+            private byte filled;
+            private int valueA;
+
+            ZipIterator(final IntIterator iterA, final IntIterator iterB) {
+                final ZipInputs<IntIterator> shared = ZipInputs.aliases(iterA, iterB, null, false, StreamBase::zipIntColumn);
+                this.iterA = shared == null ? (iterA == null ? IntIterator.empty() : iterA) : shared.first();
+                this.iterB = shared == null ? (iterB == null ? IntIterator.empty() : iterB) : shared.second();
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    hasNext = iterA.hasNext() && iterB.hasNext();
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                state = SELECTING;
+                try {
+                    if ((filled >= 1 || iterA.hasNext()) && iterB.hasNext()) {
+                        state = BUFFERED;
+                        return true;
+                    }
+                } catch (final Throwable e) { // NOSONAR
+                    state = UNBUFFERED;
+                    throw e;
+                }
+
+                state = EXHAUSTED;
+                iterA = null;
+                iterB = null;
+                return false;
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-                return zipFunction.applyAsInt(iterA.nextInt(), iterB.nextInt());
+                final int valueB;
+                state = SELECTING;
+                try {
+                    if (filled == 0) {
+                        valueA = iterA.nextInt();
+                        filled = 1;
+                    }
+
+                    valueB = iterB.nextInt();
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                // Only input failures leave the tuple pending. A failing zip function consumes it.
+                filled = 0;
+                return zipFunction.applyAsInt(valueA, valueB);
             }
-        });
+        }
+
+        return new IteratorIntStream(new ZipIterator(a, b));
     }
 
     /**
-     * Zips three int iterators into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from three int iterators using a zip function.
+     * Combines triples of {@code int} values in iterator order using {@code zipFunction}.
+     * Stops when an input cannot complete the next row. A {@code null} iterator is empty.
      *
-     * <p>The operation stops when any iterator runs out of values. No default values are used
-     * for the shorter iterators. Null iterators are treated as empty iterators.
+     * <p>When the same iterator occurs more than once, its columns draw successive values. A call to
+     * {@code hasNext()} may consume an incomplete final group from that iterator. Distinct iterators
+     * must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7054,53 +6147,103 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *       .toIntList();   // returns [12, 15]
      * }</pre>
      *
+     * <p>When iterating manually, if a later input throws, a retry keeps the values already read for that
+     * triple. An exception from the zip function consumes the complete triple.
+     * Once any input reports its end, the iterator stops probing all inputs.
+     * Recursively probing or reading the result iterator from an input throws {@link IllegalStateException}.</p>
+     *
      * @param a the first int iterator. Can be {@code null} (treated as empty)
      * @param b the second int iterator. Can be {@code null} (treated as empty)
      * @param c the third int iterator. Can be {@code null} (treated as empty)
-     * @param zipFunction the function to combine triples of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(IntIterator, IntIterator, IntIterator, int, int, int, IntTernaryOperator)
      */
     public static IntStream zip(final IntIterator a, final IntIterator b, final IntIterator c, final IntTernaryOperator zipFunction)
             throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorIntStream(new IntIteratorEx() {
-            private final IntIterator iterA = a == null ? IntIterator.empty() : a;
-            private final IntIterator iterB = b == null ? IntIterator.empty() : b;
-            private final IntIterator iterC = c == null ? IntIterator.empty() : c;
-            // Cache the hasNext() result and guard nextInt() with it: without the guard, nextInt() on an exhausted
-            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
-            private boolean hasNext = false;
+        // Constructor arguments avoid retaining exhausted inputs in synthetic capture fields.
+        class ZipIterator extends IntIteratorEx {
+            private IntIterator iterA;
+            private IntIterator iterB;
+            private IntIterator iterC;
+            private byte state;
+            private byte filled;
+            private int valueA;
+            private int valueB;
+
+            ZipIterator(final IntIterator iterA, final IntIterator iterB, final IntIterator iterC) {
+                final ZipInputs<IntIterator> shared = iterA == null || iterB == null || iterC == null ? null
+                        : ZipInputs.aliases(iterA, iterB, iterC, false, StreamBase::zipIntColumn);
+                this.iterA = shared == null ? (iterA == null ? IntIterator.empty() : iterA) : shared.first();
+                this.iterB = shared == null ? (iterB == null ? IntIterator.empty() : iterB) : shared.second();
+                this.iterC = shared == null ? (iterC == null ? IntIterator.empty() : iterC) : shared.third();
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                state = SELECTING;
+                try {
+                    if ((filled >= 1 || iterA.hasNext()) && (filled >= 2 || iterB.hasNext()) && iterC.hasNext()) {
+                        state = BUFFERED;
+                        return true;
+                    }
+                } catch (final Throwable e) { // NOSONAR
+                    state = UNBUFFERED;
+                    throw e;
+                }
+
+                state = EXHAUSTED;
+                iterA = null;
+                iterB = null;
+                iterC = null;
+                return false;
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-                return zipFunction.applyAsInt(iterA.nextInt(), iterB.nextInt(), iterC.nextInt());
+                final int valueC;
+                state = SELECTING;
+                try {
+                    if (filled == 0) {
+                        valueA = iterA.nextInt();
+                        filled = 1;
+                    }
+
+                    if (filled == 1) {
+                        valueB = iterB.nextInt();
+                        filled = 2;
+                    }
+
+                    valueC = iterC.nextInt();
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                // Only input failures leave the tuple pending. A failing zip function consumes it.
+                filled = 0;
+                return zipFunction.applyAsInt(valueA, valueB, valueC);
             }
-        });
+        }
+
+        return new IteratorIntStream(new ZipIterator(a, b, c));
     }
 
     /**
-     * Zips two int streams into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two int streams using a zip function.
-     *
-     * <p>The operation stops when either stream runs out of values. No default values are used
-     * for the shorter stream. The resulting stream will automatically close both input streams when it is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7112,9 +6255,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * @param a the first IntStream ({@code null} is treated as an empty stream)
      * @param b the second IntStream ({@code null} is treated as an empty stream)
-     * @param zipFunction the function to combine pairs of values from the streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @see #zip(IntStream, IntStream, int, int, IntBinaryOperator)
      */
@@ -7126,11 +6269,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips three int streams into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from three int streams using a zip function.
-     *
-     * <p>The operation stops when any stream runs out of values. No default values are used
-     * for the shorter streams. The resulting stream will automatically close all input streams when it is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7144,9 +6285,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param a the first IntStream ({@code null} is treated as an empty stream)
      * @param b the second IntStream ({@code null} is treated as an empty stream)
      * @param c the third IntStream ({@code null} is treated as an empty stream)
-     * @param zipFunction the function to combine triples of values from the streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see #zip(IntStream, IntStream, IntStream, int, int, int, IntTernaryOperator)
@@ -7160,8 +6301,8 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips multiple int streams into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from a collection of int streams using a zip function.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p>The operation stops when any stream runs out of values. No default values are used
      * for the shorter streams. The zip function receives an array containing one element from each stream.
@@ -7186,9 +6327,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param streams the collection of int streams to zip; its contents are snapshotted, and {@code null} streams are treated as empty
      * @param zipFunction the function to combine arrays of values from the streams; it must not return {@code null}
      * @return a stream of combined values. Empty if the collection is empty
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
-     * @throws IllegalStateException if any stream in {@code streams} is already closed
+     * @throws IllegalStateException if there are more than {@code Integer.MAX_VALUE - 8} columns or any stream in {@code streams} is already closed
      *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see #zip(Collection, int[], IntNFunction)
      */
@@ -7201,11 +6342,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips two int arrays into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two int arrays using a zip function.
-     *
-     * <p>The operation continues until both arrays are exhausted. When one array runs out of values,
-     * the specified default value (valueForNoneA or valueForNoneB) is used for that array.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7219,11 +6358,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * @param a the first int array ({@code null} is treated as empty)
      * @param b the second int array ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use when the first array runs out of values
-     * @param valueForNoneB the default value to use when the second array runs out of values
-     * @param zipFunction the function to combine pairs of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(int[], int[], IntBinaryOperator)
      */
     public static IntStream zip(final int[] a, final int[] b, final int valueForNoneA, final int valueForNoneB, final IntBinaryOperator zipFunction)
@@ -7283,11 +6422,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips three int arrays into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three int arrays using a zip function.
-     *
-     * <p>The operation continues until all arrays are exhausted. When one array runs out of values,
-     * the specified default value (valueForNoneA, valueForNoneB, or valueForNoneC) is used for that array.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7303,12 +6440,12 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param a the first int array ({@code null} is treated as empty)
      * @param b the second int array ({@code null} is treated as empty)
      * @param c the third int array ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use when the first array runs out of values
-     * @param valueForNoneB the default value to use when the second array runs out of values
-     * @param valueForNoneC the default value to use when the third array runs out of values
-     * @param zipFunction the function to combine triples of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(int[], int[], int[], IntTernaryOperator)
      */
     public static IntStream zip(final int[] a, final int[] b, final int[] c, final int valueForNoneA, final int valueForNoneB, final int valueForNoneC,
@@ -7368,12 +6505,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips two int iterators into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two int iterators using a zip function.
+     * Combines pairs of {@code int} values in iterator order using {@code zipFunction}.
+     * Uses each column's default for missing values until all inputs end. A {@code null} iterator is empty.
      *
-     * <p>The operation continues until both iterators are exhausted. When one iterator runs out of values,
-     * the specified default value (valueForNoneA or valueForNoneB) is used for that iterator.
-     * Null iterators are treated as empty iterators.
+     * <p>Repeated columns draw successive values from the same iterator and share its first end signal.
+     * Distinct iterators must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7385,59 +6521,91 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
-     * so no element is lost and the later pairs are not shifted.</p>
+     * so no element is lost and the later pairs are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining input drains. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first int iterator, may be {@code null} (treated as empty)
      * @param b the second int iterator, may be {@code null} (treated as empty)
-     * @param valueForNoneA the default value to use when the first iterator runs out of values
-     * @param valueForNoneB the default value to use when the second iterator runs out of values
-     * @param zipFunction the function to combine pairs of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(IntIterator, IntIterator, IntBinaryOperator)
      */
     public static IntStream zip(final IntIterator a, final IntIterator b, final int valueForNoneA, final int valueForNoneB, final IntBinaryOperator zipFunction)
             throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorIntStream(new IntIteratorEx() {
-            private IntIterator iterA = a == null ? IntIterator.empty() : a; // not final: see pushBackA
-            private final IntIterator iterB = b == null ? IntIterator.empty() : b;
+        // Constructor parameters avoid hidden captures that would retain each input after its field is cleared.
+        class ZipIterator extends IntIteratorEx {
+            private IntIterator iterA;
+            private IntIterator iterB;
+            private boolean reading;
+
+            ZipIterator(final IntIterator iterA, final IntIterator iterB) {
+                final ZipInputs<IntIterator> shared = ZipInputs.aliases(iterA, iterB, null, true, StreamBase::zipIntColumn);
+                this.iterA = shared == null ? iterA : shared.first();
+                this.iterB = shared == null ? iterB : shared.second();
+            }
+
+            // Stop polling a finished input while the others drain. A thrown probe leaves the input available for retry.
+            private boolean hasA() {
+                if (iterA != null && iterA.hasNext()) {
+                    return true;
+                }
+                iterA = null;
+                return false;
+            }
+
+            private boolean hasB() {
+                if (iterB != null && iterB.hasNext()) {
+                    return true;
+                }
+                iterB = null;
+                return false;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext();
+                checkSelection(reading);
+                reading = true;
+                try {
+                    return hasA() || hasB();
+                } finally {
+                    reading = false;
+                }
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
-                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
-                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
-                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
-                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
-                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
-                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
-                // is unchanged.
-                if (iterA.hasNext()) {
-                    final int nextA = iterA.nextInt();
-                    final int nextB;
+                checkSelection(reading);
+                final int nextA;
+                final int nextB;
+
+                // Only a successfully read input needs to be replayed after a later failure.
+                reading = true;
+                try {
+                    nextA = hasA() ? iterA.nextInt() : valueForNoneA;
 
                     try {
-                        nextB = iterB.hasNext() ? iterB.nextInt() : valueForNoneB;
+                        nextB = hasB() ? iterB.nextInt() : valueForNoneB;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
                         throw e;
                     }
 
-                    return zipFunction.applyAsInt(nextA, nextB);
-                } else if (iterB.hasNext()) {
-                    return zipFunction.applyAsInt(valueForNoneA, iterB.nextInt());
-                } else {
-                    // All inputs exhausted: this branch used to delegate to the last iterator's nextInt(), so the
-                    // outcome depended on that iterator instead of always being NoSuchElementException.
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    if (iterA == null && iterB == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                } finally {
+                    reading = false;
                 }
+
+                return zipFunction.applyAsInt(nextA, nextB);
             }
 
             // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
@@ -7458,16 +6626,17 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
                     }
                 };
             }
-        });
+        }
+
+        return new IteratorIntStream(new ZipIterator(a, b));
     }
 
     /**
-     * Zips three int iterators into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three int iterators using a zip function.
+     * Combines triples of {@code int} values in iterator order using {@code zipFunction}.
+     * Uses each column's default for missing values until all inputs end. A {@code null} iterator is empty.
      *
-     * <p>The operation continues until all iterators are exhausted. When one iterator runs out of values,
-     * the specified default value (valueForNoneA, valueForNoneB, or valueForNoneC) is used for that iterator.
-     * Null iterators are treated as empty iterators.
+     * <p>Repeated columns draw successive values from the same iterator and share its first end signal.
+     * Distinct iterators must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7480,84 +6649,116 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current triple are kept: the next call completes that triple from the failed input
-     * on, so no element is lost and the later triples are not shifted.</p>
+     * on, so no element is lost and the later triples are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining inputs drain. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first int iterator, may be {@code null} (treated as empty)
      * @param b the second int iterator, may be {@code null} (treated as empty)
      * @param c the third int iterator, may be {@code null} (treated as empty)
-     * @param valueForNoneA the default value to use when the first iterator runs out of values
-     * @param valueForNoneB the default value to use when the second iterator runs out of values
-     * @param valueForNoneC the default value to use when the third iterator runs out of values
-     * @param zipFunction the function to combine triples of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see #zip(IntIterator, IntIterator, IntIterator, IntTernaryOperator)
      */
     public static IntStream zip(final IntIterator a, final IntIterator b, final IntIterator c, final int valueForNoneA, final int valueForNoneB,
             final int valueForNoneC, final IntTernaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorIntStream(new IntIteratorEx() {
-            private IntIterator iterA = a == null ? IntIterator.empty() : a; // not final: see pushBackA
-            private IntIterator iterB = b == null ? IntIterator.empty() : b; // not final: see pushBackB
-            private final IntIterator iterC = c == null ? IntIterator.empty() : c;
+        // Constructor parameters avoid hidden captures that would retain each input after its field is cleared.
+        class ZipIterator extends IntIteratorEx {
+            private IntIterator iterA;
+            private IntIterator iterB;
+            private IntIterator iterC;
+            private boolean reading;
+
+            ZipIterator(final IntIterator iterA, final IntIterator iterB, final IntIterator iterC) {
+                final ZipInputs<IntIterator> shared = ZipInputs.aliases(iterA, iterB, iterC, true, StreamBase::zipIntColumn);
+                this.iterA = shared == null ? iterA : shared.first();
+                this.iterB = shared == null ? iterB : shared.second();
+                this.iterC = shared == null ? iterC : shared.third();
+            }
+
+            // Stop polling a finished input while the others drain. A thrown probe leaves the input available for retry.
+            private boolean hasA() {
+                if (iterA != null && iterA.hasNext()) {
+                    return true;
+                }
+                iterA = null;
+                return false;
+            }
+
+            private boolean hasB() {
+                if (iterB != null && iterB.hasNext()) {
+                    return true;
+                }
+                iterB = null;
+                return false;
+            }
+
+            private boolean hasC() {
+                if (iterC != null && iterC.hasNext()) {
+                    return true;
+                }
+                iterC = null;
+                return false;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext() || iterC.hasNext();
+                checkSelection(reading);
+                reading = true;
+                try {
+                    return hasA() || hasB() || hasC();
+                } finally {
+                    reading = false;
+                }
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
-                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
-                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
-                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
-                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
-                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
-                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
-                // counts as not read, and the number of hasNext() calls is unchanged.
-                if (iterA.hasNext()) {
-                    final int nextA = iterA.nextInt();
-                    final int nextB;
+                checkSelection(reading);
+                final int nextA;
+                final int nextB;
+                final int nextC;
+
+                // Only a successfully read input needs to be replayed after a later failure.
+                reading = true;
+                try {
+                    nextA = hasA() ? iterA.nextInt() : valueForNoneA;
 
                     try {
-                        nextB = iterB.hasNext() ? iterB.nextInt() : valueForNoneB;
+                        nextB = hasB() ? iterB.nextInt() : valueForNoneB;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
                         throw e;
                     }
 
-                    final int nextC;
-
                     try {
-                        nextC = iterC.hasNext() ? iterC.nextInt() : valueForNoneC;
+                        nextC = hasC() ? iterC.nextInt() : valueForNoneC;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
-                        pushBackB(nextB);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
+                        if (iterB != null) {
+                            pushBackB(nextB);
+                        }
                         throw e;
                     }
 
-                    return zipFunction.applyAsInt(nextA, nextB, nextC);
-                } else if (iterB.hasNext()) {
-                    final int nextB = iterB.nextInt();
-                    final int nextC;
-
-                    try {
-                        nextC = iterC.hasNext() ? iterC.nextInt() : valueForNoneC;
-                    } catch (final Throwable e) { // NOSONAR
-                        pushBackB(nextB);
-                        throw e;
+                    if (iterA == null && iterB == null && iterC == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
-
-                    return zipFunction.applyAsInt(valueForNoneA, nextB, nextC);
-                } else if (iterC.hasNext()) {
-                    return zipFunction.applyAsInt(valueForNoneA, valueForNoneB, iterC.nextInt());
-                } else {
-                    // All inputs exhausted: this branch used to delegate to the last iterator's nextInt(), so the
-                    // outcome depended on that iterator instead of always being NoSuchElementException.
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                } finally {
+                    reading = false;
                 }
+
+                return zipFunction.applyAsInt(nextA, nextB, nextC);
             }
 
             // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
@@ -7597,16 +6798,16 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
                     }
                 };
             }
-        });
+        }
+
+        return new IteratorIntStream(new ZipIterator(a, b, c));
     }
 
     /**
-     * Zips two int streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two int streams using a zip function.
-     *
-     * <p>The operation continues until both streams are exhausted. When one stream runs out of values,
-     * the specified default value (valueForNoneA or valueForNoneB) is used for that stream.
-     * The returned stream will handle closing of the input streams when it is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7618,15 +6819,17 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
-     * so no element is lost and the later pairs are not shifted.</p>
+     * so no element is lost and the later pairs are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining input drains. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first int stream ({@code null} is treated as an empty stream)
      * @param b the second int stream ({@code null} is treated as an empty stream)
-     * @param valueForNoneA the default value to use when the first stream runs out of values
-     * @param valueForNoneB the default value to use when the second stream runs out of values
-     * @param zipFunction the function to combine pairs of values from the streams.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
      * @return a stream of combined values that will close the input streams when closed
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @see #zip(IntStream, IntStream, IntBinaryOperator)
      */
@@ -7639,12 +6842,10 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips three int streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three int streams using a zip function.
-     *
-     * <p>The operation continues until all streams are exhausted. When one stream runs out of values,
-     * the specified default value (valueForNoneA, valueForNoneB, or valueForNoneC) is used for that stream.
-     * The returned stream will handle closing of the input streams when it is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7657,17 +6858,19 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current triple are kept: the next call completes that triple from the failed input
-     * on, so no element is lost and the later triples are not shifted.</p>
+     * on, so no element is lost and the later triples are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining inputs drain. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first int stream ({@code null} is treated as an empty stream)
      * @param b the second int stream ({@code null} is treated as an empty stream)
      * @param c the third int stream ({@code null} is treated as an empty stream)
-     * @param valueForNoneA the default value to use when the first stream runs out of values
-     * @param valueForNoneB the default value to use when the second stream runs out of values
-     * @param valueForNoneC the default value to use when the third stream runs out of values
-     * @param zipFunction the function to combine triples of values from the streams.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
      * @return a stream of combined values that will close the input streams when closed
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see #zip(IntStream, IntStream, IntStream, IntTernaryOperator)
@@ -7681,8 +6884,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Zips multiple int streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from a collection of int streams using a zip function.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p>The operation continues until all streams are exhausted. When one stream runs out of values,
      * the corresponding default value from valuesForNone is used for that stream.
@@ -7718,7 +6922,7 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of {@code streams},
      *         or if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
-     * @throws IllegalStateException if any stream in {@code streams} is already closed
+     * @throws IllegalStateException if there are more than {@code Integer.MAX_VALUE - 8} columns or any stream in {@code streams} is already closed
      *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see #zip(Collection, IntNFunction)
      */
@@ -7729,8 +6933,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Merges two int arrays into a single IntStream by selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from the two arrays.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>This method is useful for merging sorted arrays while maintaining order, or for implementing
      * custom merge strategies. The selector is called with the next available elements from both arrays.</p>
@@ -7752,11 +6957,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * @param a the first int array ({@code null} is treated as empty)
      * @param b the second int array ({@code null} is treated as empty)
-     * @param nextSelector a function that determines which element to select next. It receives the next elements from both sources
-     *                     and returns {@code MergeResult.TAKE_FIRST} to select the first or {@code MergeResult.TAKE_SECOND} to select
-     *                     the second
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a new IntStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(int[], int[], int[], IntBiFunction)
      * @see Stream#merge(Object[], Object[], BiFunction)
@@ -7804,6 +7007,22 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
                 }
             }
 
+            @Override
+            public long count() {
+                long result = 0;
+                while (cursorA < lenA && cursorB < lenB) {
+                    nextInt();
+                    result++;
+                }
+
+                // No selector runs on the remaining suffix. Use the current cursors after any nested reads.
+                result += lenA - cursorA;
+                result += lenB - cursorB;
+                cursorA = lenA;
+                cursorB = lenB;
+                return result;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextInt() calls instead of
             // growing one element by element (a callback that consumes this iterator re-entrantly still ends the walk early).
             // The inherited toArray() uses this, and its trimToSize() then copies nothing.
@@ -7831,8 +7050,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Merges three int arrays into a single IntStream by selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from pairs of elements.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>This method first merges the first two arrays, then merges the result with the third array.
      * The selector is applied in a pairwise fashion.</p>
@@ -7856,9 +7076,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param a the first int array ({@code null} is treated as empty)
      * @param b the second int array ({@code null} is treated as empty)
      * @param c the third int array ({@code null} is treated as empty)
-     * @param nextSelector a function that determines which element to select next from pairs of elements
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a new IntStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(int[], int[], IntBiFunction)
      * @see Stream#merge(Object[], Object[], Object[], BiFunction)
@@ -7871,8 +7091,13 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Merges two IntIterators into a single IntStream by selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from the two iterators.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
+     *
+     * <p>A failed comparison leaves both values pending for a retry by a manual iterator.
+     * A source or selector that recursively advances the same merged iterator receives
+     * an {@link IllegalStateException}.
      *
      * <p>This method is useful for merging sorted iterators while maintaining order, or for implementing
      * custom merge strategies. The selector is called with the next available elements from both iterators.</p>
@@ -7894,11 +7119,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * @param a the first IntIterator ({@code null} is treated as an empty iterator)
      * @param b the second IntIterator ({@code null} is treated as an empty iterator)
-     * @param nextSelector a function that determines which element to select next. It receives the next elements from both sources
-     *                     and returns {@code MergeResult.TAKE_FIRST} to select the first or {@code MergeResult.TAKE_SECOND} to select
-     *                     the second
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a new IntStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(IntIterator, IntIterator, IntIterator, IntBiFunction)
      * @see Stream#merge(Iterator, Iterator, BiFunction)
@@ -7906,93 +7129,93 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     public static IntStream merge(final IntIterator a, final IntIterator b, final IntBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        // Local class avoids capturing a/b in synthetic final fields so exhausted subtrees can be collected and pruned in O(1).
-        final class MergeIterator extends IntIteratorEx {
-            private IntIterator iterA;
-            private IntIterator iterB;
-            private int nextA = 0;
-            private int nextB = 0;
-            private boolean hasNextA = false;
-            private boolean hasNextB = false;
+        return new IteratorIntStream(new MergeIterator(a, b, nextSelector));
+    }
 
-            MergeIterator(final IntIterator iterA, final IntIterator iterB) {
-                this.iterA = iterA;
-                this.iterB = iterB;
+    private static final class MergeIterator extends IntIteratorEx {
+        private IntIterator iterA;
+        private IntIterator iterB;
+        private IntBiFunction<MergeResult> selector;
+        private int nextA;
+        private int nextB;
+        private boolean hasNextA;
+        private boolean hasNextB;
+        private boolean reading;
+
+        MergeIterator(final IntIterator iterA, final IntIterator iterB, final IntBiFunction<MergeResult> selector) {
+            this.iterA = iterA;
+            this.iterB = iterB;
+            this.selector = selector;
+        }
+
+        // Once a source ends its subtree and the selector are no longer needed.
+        private boolean availableA() {
+            if (iterA != null && iterA.hasNext()) {
+                return true;
             }
+            iterA = null;
+            selector = null;
+            return false;
+        }
 
-            @Override
-            public boolean hasNext() {
-                // A buffered head already proves availability; latch exhausted inputs to prune subtrees in k-way merge.
-                if (hasNextA || hasNextB) {
-                    return true;
-                }
-
-                if (iterA != null) {
-                    if (iterA.hasNext()) {
-                        return true;
-                    }
-
-                    iterA = null;
-                }
-
-                if (iterB != null) {
-                    if (iterB.hasNext()) {
-                        return true;
-                    }
-
-                    iterB = null;
-                }
-
-                return false;
+        private boolean availableB() {
+            if (iterB != null && iterB.hasNext()) {
+                return true;
             }
+            iterB = null;
+            selector = null;
+            return false;
+        }
 
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                // Peek both heads before calling the selector so a throwing selector retries the same values.
-                if (!hasNextA && iterA != null) {
-                    if (iterA.hasNext()) {
-                        nextA = iterA.nextInt();
-                        hasNextA = true;
-                    } else {
-                        iterA = null;
-                    }
-                }
-
-                if (!hasNextB && iterB != null) {
-                    if (iterB.hasNext()) {
-                        nextB = iterB.nextInt();
-                        hasNextB = true;
-                    } else {
-                        iterB = null;
-                    }
-                }
-
-                if (hasNextA && hasNextB) {
-                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
-                        hasNextA = false;
-                        return nextA;
-                    } else {
-                        hasNextB = false;
-                        return nextB;
-                    }
-                } else if (hasNextA) {
-                    hasNextA = false;
-                    return nextA;
-                } else if (hasNextB) {
-                    hasNextB = false;
-                    return nextB;
-                } else {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+        @Override
+        public boolean hasNext() {
+            if (hasNextA || hasNextB) {
+                return true;
+            }
+            checkSelection(reading);
+            reading = true;
+            try {
+                return availableA() || availableB();
+            } finally {
+                reading = false;
             }
         }
 
-        return new IteratorIntStream(new MergeIterator(a, b));
+        @Override
+        public int nextInt() throws NoSuchElementException {
+            // Mark each head pending before probing the other input. A failed comparison
+            // retries both heads, and a recursive read cannot take the selected one twice.
+            checkSelection(reading);
+            reading = true;
+            try {
+                if (!hasNextA && availableA()) {
+                    nextA = iterA.nextInt();
+                    hasNextA = true;
+                }
+                if (!hasNextB && availableB()) {
+                    nextB = iterB.nextInt();
+                    hasNextB = true;
+                }
+
+                if (hasNextA && (!hasNextB || N.requireNonNull(selector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST)) {
+                    hasNextA = false;
+                    return nextA;
+                }
+                if (hasNextB) {
+                    hasNextB = false;
+                    return nextB;
+                }
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            } finally {
+                reading = false;
+            }
+        }
     }
 
     /**
-     * Merges three IntIterators into a single IntStream by selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from pairs of elements.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>This method first merges the first two iterators, then merges the result with the third iterator.
      * The selector is applied in a pairwise fashion.</p>
@@ -8016,9 +7239,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param a the first IntIterator ({@code null} is treated as an empty iterator)
      * @param b the second IntIterator ({@code null} is treated as an empty iterator)
      * @param c the third IntIterator ({@code null} is treated as an empty iterator)
-     * @param nextSelector a function that determines which element to select next from pairs of elements
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a new IntStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(IntIterator, IntIterator, IntBiFunction)
      * @see Stream#merge(Iterator, Iterator, Iterator, BiFunction)
@@ -8032,8 +7255,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Merges two IntStreams into a single IntStream by selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from the two streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>Both input streams will be automatically closed when the returned stream is closed. This ensures
      * proper resource management when working with streams that hold resources.</p>
@@ -8055,11 +7279,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      *
      * @param a the first IntStream ({@code null} is treated as an empty stream)
      * @param b the second IntStream ({@code null} is treated as an empty stream)
-     * @param nextSelector a function that determines which element to select next. It receives the next elements from both sources
-     *                     and returns {@code MergeResult.TAKE_FIRST} to select the first or {@code MergeResult.TAKE_SECOND} to select
-     *                     the second
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a new IntStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(IntStream, IntStream, IntStream, IntBiFunction)
@@ -8073,8 +7295,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Merges three IntStreams into a single IntStream by selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from pairs of elements.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>All input streams will be automatically closed when the returned stream is closed. This ensures
      * proper resource management when working with streams that hold resources.</p>
@@ -8101,9 +7324,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * @param a the first IntStream ({@code null} is treated as an empty stream)
      * @param b the second IntStream ({@code null} is treated as an empty stream)
      * @param c the third IntStream ({@code null} is treated as an empty stream)
-     * @param nextSelector a function that determines which element to select next from pairs of elements
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a new IntStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
@@ -8118,8 +7341,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
     }
 
     /**
-     * Merges multiple IntStreams into a single IntStream by selecting elements based on the provided selector function.
-     * The selector function determines which element to take next from pairs of elements.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>The streams are merged lazily as a balanced tree of pairwise merges of <i>adjacent</i> streams, so each
      * element passes through about {@code log2(k)} selector calls for {@code k} streams (when more than one stream is
@@ -8128,9 +7352,11 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * according to the same ordering that the nextSelector function expects; for a {@code nextSelector} that returns
      * {@code TAKE_FIRST} on ties, elements it treats as equal keep their source order, and the result is the same as
      * merging the streams one after another from left to right.
-     * The returned stream will automatically close all input streams when it is closed. If an input stream is found
-     * to be already closed, the streams that precede it in the collection are closed, the ones after it are left
-     * untouched, and the exception is rethrown.
+     *
+     * <p>Closing the result closes all inputs. The collection must remain stable during construction.
+     * If fetching a source fails, the sources already obtained are closed. If an input is already
+     * closed, only its predecessors are closed. In either case the original failure is rethrown
+     * with distinct cleanup failures suppressed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8152,9 +7378,9 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
      * }</pre>
      *
      * @param streams the collection of IntStreams to merge; a {@code null} collection and {@code null} elements are treated as empty
-     * @param nextSelector a function that determines which element to select next from pairs of elements
-     * @return a new IntStream containing the merged elements, or an empty stream if the collection is empty
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
+     * @return an IntStream containing the merged elements, or an empty stream if the collection is empty
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(IntStream, IntStream, IntBiFunction)
@@ -8164,85 +7390,14 @@ public abstract class IntStream extends StreamBase<Integer, int[], IntPredicate,
             throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        if (N.isEmpty(streams)) {
-            return empty();
-        }
-
-        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
-        // change during this call.
-        Iterator<? extends IntStream> iter = streams.iterator();
-        int size = streams.size();
-
-        if (size == 1) {
-            final IntStream stream = iter.next();
-            return stream == null ? empty() : stream;
-        } else if (size == 2) {
-            final IntStream a = iter.next();
-            final IntStream b;
-
-            try {
-                b = iter.next();
-            } catch (final RuntimeException | Error e) {
-                closeOpenedSource(a, e);
-                throw e;
-            }
-
-            return merge(a, b, nextSelector);
-        }
-
-        // Merge adjacent pairs level by level - a balanced tree, as Stream.merge(Collection) does (C-104) - instead of
-        // folding left. The left fold merge(merge(merge(s1, s2), s3), ...) is k - 1 merges deep: an element of an early
-        // source passed through up to k - 1 selector calls (O(n * k) in total), and every hasNext()/next()/close()
-        // recursed through all levels (StackOverflowError, with sources left open, at about 2,000 sources). The tree is
-        // ceil(log2(k)) deep. Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in
-        // source order, so for such a selector the result is exactly the left fold's.
-        final List<IntStream> created = new ArrayList<>(size - 1);
-
-        try {
-            while (size > 1) {
-                final List<IntStream> nextLevel = new ArrayList<>((size + 1) / 2);
-
-                for (int i = 0; i + 1 < size; i += 2) {
-                    final IntStream a = iter.next();
-                    final IntStream b;
-
-                    try {
-                        b = iter.next();
-                    } catch (final RuntimeException | Error e) {
-                        closeOpenedSource(a, e);
-                        throw e;
-                    }
-
-                    final IntStream merged = merge(a, b, nextSelector);
-                    created.add(merged);
-                    nextLevel.add(merged);
-                }
-
-                if (size % 2 == 1) {
-                    nextLevel.add(iter.next());
-                }
-
-                iter = nextLevel.iterator();
-                size = nextLevel.size();
-            }
-        } catch (final RuntimeException | Error e) {
-            // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
-            // the sources it consumed; closing twice is a no-op). Sources not reached yet are left untouched.
-            for (int i = created.size() - 1; i >= 0; i--) {
-                closeOpenedSource(created.get(i), e);
-            }
-
-            throw e;
-        }
-
-        return iter.next();
+        final IntStream result = StreamBase.<IntStream> mergeBalanced(streams, (left, right) -> merge(left, right, nextSelector));
+        return result == null ? empty() : result;
     }
 
     /**
-     * Abstract extension of {@code IntStream}, reserved for internal use by the stream framework.
-     *
-     * <p>Its only constructor is private, so it cannot be subclassed outside {@code IntStream}; it currently has no
-     * subclasses (the internal implementations extend {@code IntStream} through {@code AbstractIntStream}).
+     * Provides access to the static factories of {@link IntStream} through the name
+     * {@code IntStreamEx}, for example {@code IntStreamEx.empty()}. This class declares
+     * no additional operations. Its private constructor prevents external subclassing.
      */
     public abstract static class IntStreamEx extends IntStream {
         private IntStreamEx(final boolean sorted, final Collection<LocalRunnable> closeHandlers) { //NOSONAR

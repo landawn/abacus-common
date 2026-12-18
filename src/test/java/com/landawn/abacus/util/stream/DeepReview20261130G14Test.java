@@ -459,10 +459,10 @@ public class DeepReview20261130G14Test extends TestBase {
         words[2] = "changed";
         assertEquals(Arrays.asList("z", "c", "d"), list);
 
-        // appended to what the supplied list already holds
+        // Validate the empty-target contract before attempting the bulk copy.
         final ArrayList<String> prefilled = new ArrayList<>(Arrays.asList("x", "y"));
-        assertSame(prefilled, new ArrayStream<>(new String[] { "a", "b" }).toCollection(() -> prefilled));
-        assertEquals(Arrays.asList("x", "y", "a", "b"), prefilled);
+        assertThrows(IllegalArgumentException.class, () -> new ArrayStream<>(new String[] { "a", "b" }).toCollection(() -> prefilled));
+        assertEquals(Arrays.asList("x", "y"), prefilled);
 
         // null elements, more elements than the default capacity, and the stream is closed
         final List<String> events = new ArrayList<>();
@@ -611,9 +611,8 @@ public class DeepReview20261130G14Test extends TestBase {
             list.set(0, 6);
 
             final ArrayList<Integer> prefilled = new ArrayList<>(Arrays.asList(-7, -8));
-            assertSame(prefilled, new ArrayStream<>(a, 1, n + 1).toCollection(() -> prefilled));
-            assertEquals(Arrays.asList(-7, -8), prefilled.subList(0, 2));
-            assertEquals(expectedSequence(0, n), prefilled.subList(2, n + 2), "n=" + n);
+            assertThrows(IllegalArgumentException.class, () -> new ArrayStream<>(a, 1, n + 1).toCollection(() -> prefilled));
+            assertEquals(Arrays.asList(-7, -8), prefilled, "n=" + n);
 
             // a subclass of ArrayList gets a collection whose toArray() is a copy
             final ArrayList<Integer> subclass = new ArrayStream<>(a, 1, n + 1).toCollection(() -> new ArrayList<Integer>() {

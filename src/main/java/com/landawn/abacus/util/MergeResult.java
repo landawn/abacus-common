@@ -43,9 +43,11 @@ import com.landawn.abacus.util.function.BiFunction;
  * // Merge taking the minimum value
  * Stream<Integer> merged = Stream.merge(stream1, stream2, MergeResult::minFirst);
  *
- * // Using with custom comparator
+ * // Compare by age instead of natural order
+ * record Person(String name, int age) {}
  * BiFunction<Person, Person, MergeResult> elderFirst =
- *     MergeResult.maxFirst(Comparator.comparing(Person::getAge));
+ *     MergeResult.maxFirst(Comparator.comparingInt(Person::age));
+ * elderFirst.apply(new Person("Jo", 35), new Person("Sam", 23));   // TAKE_FIRST
  * }</pre>
  *
  * @see BiFunction
@@ -67,8 +69,6 @@ public enum MergeResult {
      * the second of the two compared values should be selected.</p>
      */
     TAKE_SECOND;
-
-    /*, THIRD, FOURTH, FIFTH, SIXTH, SEVENTH*/
 
     /**
      * Compares two comparable values and returns a MergeResult indicating
@@ -189,7 +189,8 @@ public enum MergeResult {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BiFunction<Integer, Integer, MergeResult> minMerger = MergeResult.minFirst();
-     * Stream<Integer> merged = Stream.merge(stream1, stream2, minMerger);
+     * Stream<Integer> merged = Stream.merge(Stream.of(1, 3), Stream.of(2, 4), minMerger);
+     * merged.toList();   // [1, 2, 3, 4]
      * }</pre>
      *
      * @param <T> the mutually comparable value type, implementing {@code Comparable<? super T>}
@@ -210,9 +211,10 @@ public enum MergeResult {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BiFunction<Person, Person, MergeResult> youngerFirst =
-     *     MergeResult.minFirst(Comparator.comparing(Person::getAge));
-     * Stream<Person> merged = Stream.merge(stream1, stream2, youngerFirst);
+     * BiFunction<String, String, MergeResult> shorterFirst =
+     *     MergeResult.minFirst(Comparator.comparingInt(String::length));
+     * Stream<String> merged = Stream.merge(Stream.of("a", "cat"), Stream.of("be", "tree"), shorterFirst);
+     * merged.toList();   // [a, be, cat, tree]
      * }</pre>
      *
      * @param <T> the type of the values being compared
@@ -241,7 +243,8 @@ public enum MergeResult {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BiFunction<Integer, Integer, MergeResult> maxMerger = MergeResult.maxFirst();
-     * Stream<Integer> merged = Stream.merge(stream1, stream2, maxMerger);
+     * Stream<Integer> merged = Stream.merge(Stream.of(3, 1), Stream.of(4, 2), maxMerger);
+     * merged.toList();   // [4, 3, 2, 1]
      * }</pre>
      *
      * @param <T> the mutually comparable value type, implementing {@code Comparable<? super T>}
@@ -262,9 +265,10 @@ public enum MergeResult {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BiFunction<Person, Person, MergeResult> elderFirst =
-     *     MergeResult.maxFirst(Comparator.comparing(Person::getAge));
-     * Stream<Person> merged = Stream.merge(stream1, stream2, elderFirst);
+     * BiFunction<String, String, MergeResult> longerFirst =
+     *     MergeResult.maxFirst(Comparator.comparingInt(String::length));
+     * Stream<String> merged = Stream.merge(Stream.of("cat", "a"), Stream.of("tree", "be"), longerFirst);
+     * merged.toList();   // [tree, cat, be, a]
      * }</pre>
      *
      * @param <T> the type of the values being compared

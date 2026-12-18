@@ -133,6 +133,30 @@ public class ImmutableListIteratorTest extends TestBase {
     }
 
     @Test
+    public void repeatedReadOnlyViewsShareTheCursorWithoutStackGrowth() {
+        final ArrayList<Integer> values = new ArrayList<>(Arrays.asList(1, 2, 3));
+        final ListIterator<Integer> source = values.listIterator();
+        final ImmutableListIterator<Integer> first = ImmutableListIterator.of(source);
+        ImmutableListIterator<Integer> current = first;
+
+        for (int i = 0; i < 50_000; i++) {
+            current = ImmutableListIterator.of((i & 1) == 0 ? current : ObjListIterator.of(current));
+        }
+
+        final ImmutableListIterator<Integer> last = current;
+        Assertions.assertNotSame(first, last);
+        Assertions.assertEquals(1, last.next());
+        Assertions.assertEquals(1, source.nextIndex());
+        Assertions.assertEquals(2, first.next());
+        Assertions.assertEquals(2, last.previous());
+        Assertions.assertEquals(1, first.nextIndex());
+        Assertions.assertThrows(UnsupportedOperationException.class, last::remove);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> last.set(0));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> last.add(4));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3), values);
+    }
+
+    @Test
     public void testOf_DoesNotTrustMutableSubclass() {
         ArrayList<String> list = new ArrayList<>(Arrays.asList("a", "b"));
         ListIterator<String> delegate = list.listIterator();

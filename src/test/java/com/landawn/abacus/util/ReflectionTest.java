@@ -607,36 +607,28 @@ public class ReflectionTest extends TestBase {
         }
     }
 
-    /**
-     * A write the ReflectASM accessor cannot link must not be retried through it on every access: the JVM
-     * re-raises the accessor's resolution failure on every execution and {@link ClassValue} caches nothing for a
-     * {@code computeValue} that threw, so the uncached fallback cost ~6.2us per access - about 200x the fast path
-     * and ~400x the same read with the optional jar merely absent. Assigning a final field was the case that
-     * failed to link (and was then memoized); since 2026-10-10 such a write is recognized up front and goes
-     * straight to standard reflection, so it never reaches the accessor and has nothing to memoize. The memo
-     * remains for an unexpected linkage failure, such as an incomplete ReflectASM deployment.
-     */
+    /** Reading and rewriting a writable final field must reuse the selected reflective member. */
     @Test
-    public void reviewFixes20260911_aFinalFieldWriteNeverRetriesTheAsmAccessor() throws Exception {
+    public void reviewFixes20260911_aFinalFieldWriteReusesTheSelectedField() throws Exception {
         final MemoHolder holder = new MemoHolder(new String("old"));
         final Reflection<MemoHolder> reflection = Reflection.on(holder);
 
-        // Assigning a final field always defeats the generated accessor, so standard reflection writes it.
         assertSame(reflection, reflection.set("text", "new"));
         assertEquals("new", MemoHolder.class.getDeclaredField("text").get(holder));
 
-        // It was never attempted through ReflectASM, so no linkage failure was recorded.
-        assertFalse(Reflection.asmUnreachableFields.get(MemoHolder.class).contains("text"));
+        final var fields = Reflection.clsFieldPool.get(MemoHolder.class);
+        final var cached = fields.get("text");
+        assertEquals(MemoHolder.class.getDeclaredField("text"), cached);
 
         // The cached path must still produce exactly the same answers.
         reflection.set("text", "newer");
         assertEquals("newer", MemoHolder.class.getDeclaredField("text").get(holder));
         assertEquals("newer", reflection.get("text"));
 
-        // A field whose accessor links is never recorded, so the fast path keeps its cost.
+        assertSame(cached, fields.get("text"));
         reflection.set("plain", "written");
         assertEquals("written", reflection.get("plain"));
-        assertFalse(Reflection.asmUnreachableFields.get(MemoHolder.class).contains("plain"));
+        assertEquals(MemoHolder.class.getDeclaredField("plain"), fields.get("plain"));
     }
 
     public static class VarargsOnlyTarget {
@@ -796,6 +788,7 @@ public class ReflectionTest extends TestBase {
         private int count = 1;
         public String open = "o0";
         public long wide;
+        public volatile double amount;
     }
 
     public static class PerfMemoParent {
@@ -848,51 +841,56 @@ public class ReflectionTest extends TestBase {
         assertThrows(RuntimeException.class, () -> reflection.set("count", "x"));
         assertEquals(6, bean.count);
 
-        // A public field keeps the fast path.
+        // Public fields share the same class-scoped cache.
         assertEquals("o0", reflection.get("open"));
         reflection.set("open", "o1");
         assertEquals("o1", bean.open);
-        assertFalse(Reflection.asmUnreachableFields.get(PerfMemoBean.class).contains("open"));
+        assertSame(PerfMemoBean.class, Reflection.clsFieldPool.get(PerfMemoBean.class).get("open").getDeclaringClass());
 
         // Unknown fields are never recorded.
         assertThrows(RuntimeException.class, () -> reflection.get("noSuchField"));
         assertThrows(RuntimeException.class, () -> reflection.set("noSuchField", 1));
-        assertFalse(Reflection.asmUnreachableFields.get(PerfMemoBean.class).contains("noSuchField"));
+        assertFalse(Reflection.clsFieldPool.get(PerfMemoBean.class).containsKey("noSuchField"));
     }
 
-    // G064-01: a private field must not pay ReflectASM's rejection on every access. It was memoized after the
-    // first rejection; since 2026-10-10 a non-public field is recognized up front and never reaches ReflectASM.
     @Test
-    public void testGet_privateFieldSkipsTheAsmFastPath() {
+    public void testGet_privateFieldRetainsTheExactDeclaringClass() {
         final PerfMemoChild child = new PerfMemoChild();
         final Reflection<PerfMemoChild> reflection = Reflection.on(child);
 
         assertEquals("child", reflection.get("name"));
-        assertFalse(Reflection.asmUnreachableFields.get(PerfMemoChild.class).contains("name"));
+        assertSame(PerfMemoChild.class, Reflection.clsFieldPool.get(PerfMemoChild.class).get("name").getDeclaringClass());
         assertEquals("child", reflection.get("name"));
 
         final PerfMemoBean bean = new PerfMemoBean();
         Reflection.on(bean).set("count", 9);
-        assertFalse(Reflection.asmUnreachableFields.get(PerfMemoBean.class).contains("count"));
+        assertSame(int.class, Reflection.clsFieldPool.get(PerfMemoBean.class).get("count").getType());
         assertEquals(9, (Integer) Reflection.on(bean).get("count"));
     }
 
-    // G064-01: a value-dependent ClassCastException on a public field is NOT memoized
     @Test
-    public void testSet_publicFieldWideningFallbackNotMemoized() {
+    public void testSet_publicFieldWideningReusesTheSameField() {
         final PerfMemoBean bean = new PerfMemoBean();
         final Reflection<PerfMemoBean> reflection = Reflection.on(bean);
 
-        reflection.set("wide", 5); // Integer into a long field: the fast path fails its cast, reflection widens
+        reflection.set("wide", 5);
         assertEquals(5L, bean.wide);
-        assertFalse(Reflection.asmUnreachableFields.get(PerfMemoBean.class).contains("wide"));
+        final var field = Reflection.clsFieldPool.get(PerfMemoBean.class).get("wide");
+        assertSame(long.class, field.getType());
 
         reflection.set("wide", 7L);
         assertEquals(7L, bean.wide);
         assertEquals(7L, (Long) reflection.get("wide"));
         assertThrows(RuntimeException.class, () -> reflection.set("wide", "x"));
         assertEquals(7L, bean.wide);
-        assertFalse(Reflection.asmUnreachableFields.get(PerfMemoBean.class).contains("wide"));
+        assertSame(field, Reflection.clsFieldPool.get(PerfMemoBean.class).get("wide"));
+
+        reflection.set("amount", 1.1f);
+        assertEquals((double) 1.1f, bean.amount);
+        bean.amount = -0.0d;
+        assertEquals(-0.0d, reflection.<Double> get("amount"));
+        assertThrows(IllegalArgumentException.class, () -> reflection.set("amount", null));
+        assertEquals(-0.0d, bean.amount);
     }
 
     // G064-01: a private subclass field hiding a public superclass field, and a static field, repeated
@@ -1396,6 +1394,18 @@ public class ReflectionTest extends TestBase {
     }
 
     public static class ThrowableParityTarget {
+        private int calls;
+
+        public void throwPublic(final Throwable failure) throws Throwable {
+            calls++;
+            throw failure;
+        }
+
+        private void throwPrivate(final Throwable failure) throws Throwable {
+            calls++;
+            throw failure;
+        }
+
         public String throwPublicError() {
             throw new AssertionError("public-error");
         }
@@ -1411,6 +1421,38 @@ public class ReflectionTest extends TestBase {
         private String throwPrivateUndeclaredIo() {
             throw new java.lang.reflect.UndeclaredThrowableException(new java.io.IOException("private-io"));
         }
+    }
+
+    @Test
+    public void generatedAndReflectiveInvocationConvertTheSameTargetFailureExactlyOnce() {
+        final ThrowableParityTarget target = new ThrowableParityTarget();
+        final Reflection<ThrowableParityTarget> reflection = Reflection.on(target);
+        final Throwable checked = new Throwable("checked");
+        final AssertionError error = new AssertionError("error");
+
+        for (final String method : new String[] { "throwPublic", "throwPrivate" }) {
+            assertSame(checked, assertThrows(com.landawn.abacus.exception.UncheckedException.class, () -> reflection.invoke(method, checked)).getCause());
+            assertSame(error, assertThrows(AssertionError.class, () -> reflection.call(method, new java.lang.reflect.UndeclaredThrowableException(error))));
+            assertSame(error, assertThrows(AssertionError.class, () -> reflection.invoke(method, new java.lang.reflect.InvocationTargetException(error))));
+            assertSame(error, assertThrows(AssertionError.class, () -> reflection.invoke(method, new java.util.concurrent.ExecutionException(error))));
+
+            Throwable wrapped = error;
+            for (int i = 0; i < ExceptionUtil.MAX_DEPTH_FOR_LOOP_CAUSE; i++) {
+                wrapped = new java.lang.reflect.UndeclaredThrowableException(wrapped);
+            }
+
+            final Throwable atLimit = wrapped;
+            assertSame(error, assertThrows(AssertionError.class, () -> reflection.invoke(method, atLimit)));
+            assertSame(error, assertThrows(com.landawn.abacus.exception.UncheckedException.class,
+                    () -> reflection.invoke(method, new java.lang.reflect.UndeclaredThrowableException(atLimit))).getCause().getCause());
+        }
+
+        assertEquals(12, target.calls);
+        assertSame(checked,
+                assertThrows(com.landawn.abacus.exception.UncheckedException.class, () -> ReflectASM.on(target).invoke("throwPublic", checked)).getCause());
+        assertSame(error, assertThrows(AssertionError.class,
+                () -> ReflectASM.on(target).invoke("throwPublic", new java.lang.reflect.UndeclaredThrowableException(error))));
+        assertEquals(14, target.calls);
     }
 
     @Test

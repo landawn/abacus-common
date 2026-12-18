@@ -35,7 +35,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
@@ -51,6 +53,27 @@ import com.landawn.abacus.util.N;
 import com.sun.net.httpserver.HttpServer;
 
 public class HttpTypedStreamingReview20261004Test extends HttpRequestTestSupport {
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    void typedResponseConversionDoesNotDependOnTheTransportFuturesExecutor() throws Exception {
+        final CompletableFuture<HttpResponse<InputStream>> transport = new CompletableFuture<>() {
+            @Override
+            public Executor defaultExecutor() {
+                return task -> {
+                    throw new RejectedExecutionException("transport executor closed");
+                };
+            }
+        };
+        final HttpClient client = mock(HttpClient.class);
+        when(client.sendAsync(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn((CompletableFuture) transport);
+        final HttpRequest request = HttpRequest.create(TEST_URL, client).closeHttpClientAfterExecution(true);
+        final CompletableFuture<TestBean> result = request.asyncGet(TestBean.class);
+        transport.complete(response(new ByteArrayInputStream("{\"name\":\"parsed\"}".getBytes(StandardCharsets.UTF_8)), "application/json", null));
+
+        assertEquals("parsed", result.get(5, TimeUnit.SECONDS).getName());
+        verify(client).close();
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = { false, true })
@@ -181,6 +204,25 @@ public class HttpTypedStreamingReview20261004Test extends HttpRequestTestSupport
                 assertEquals(1, closes.get(), "owned client close: " + type);
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void untypedContainersUseJsonWithoutChangingPlainText(final boolean async) throws Exception {
+        final byte[] array = "[\"a\",\"b\"]".getBytes(StandardCharsets.UTF_8);
+        final AtomicInteger closes = new AtomicInteger();
+        final HttpRequest request = responseRequest(array, "text/plain", null, 200, closes);
+        assertEquals(List.of("a", "b"), execute(request, HttpMethod.GET, List.class, async));
+        assertArrayEquals(new String[] { "a", "b" }, (String[]) execute(request, HttpMethod.GET, String[].class, async));
+        assertEquals(new String(array, StandardCharsets.UTF_8), execute(request, HttpMethod.GET, String.class, async));
+        assertArrayEquals(array, (byte[]) execute(request, HttpMethod.GET, byte[].class, async));
+
+        final HttpRequest empty = responseRequest(new byte[0], "text/plain", null, 200, closes);
+        assertEquals(Map.of(), execute(empty, HttpMethod.GET, Map.class, async));
+        final HttpRequest plain = responseRequest("42".getBytes(StandardCharsets.UTF_8), "text/plain", null, 200, closes);
+        assertEquals(42, execute(plain, HttpMethod.GET, Integer.class, async));
+        assertEquals("42", execute(plain, HttpMethod.GET, String.class, async));
+        assertEquals(7, closes.get());
     }
 
     @ParameterizedTest

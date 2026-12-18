@@ -14,12 +14,23 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoField;
 import java.time.temporal.Temporal;
+
+import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.DateTimeFormat;
+import com.landawn.abacus.util.Throwables;
 
 /**
  * The abstract base class for temporal type handling in the type system.
@@ -33,30 +44,43 @@ import java.time.temporal.Temporal;
 public abstract class AbstractTemporalType<T extends Temporal> extends AbstractType<T> {
 
     /**
-     * The default time zone ID used for temporal operations.
-     * <p>
-     * This is initialized from the JVM default zone.
-     * </p>
+     * The system default zone captured when this class was initialized.
+     * Subclasses that use it for epoch conversions keep that zone even after
+     * {@link java.util.TimeZone#setDefault(java.util.TimeZone)} changes the JVM default.
      */
     protected static final ZoneId DEFAULT_ZONE_ID = ZoneId.systemDefault();
+
+    // Preserve the driver's original diagnostic if both the JDBC 4.2 call and its legacy fallback fail.
+    static <R> R jdbcFallback(final SQLException original, final Throwables.Supplier<R, SQLException> fallback) throws SQLException {
+        try {
+            return fallback.get();
+        } catch (final SQLException | RuntimeException failure) {
+            if (failure != original) {
+                failure.addSuppressed(original);
+            }
+            throw failure;
+        }
+    }
+
+    static void bindFallback(final SQLException original, final Throwables.Runnable<SQLException> fallback) throws SQLException {
+        jdbcFallback(original, () -> {
+            fallback.run();
+            return null;
+        });
+    }
 
     /**
      * {@link DateTimeFormatter} for the ISO 8601 date-time format with UTC offset.
      * <p>
      * Emits whole-second precision and an offset, such as
      * {@code 2011-12-03T10:15:30+01:00}; UTC is emitted as {@code Z}.
-     * Used by built-in subclasses when the {@link com.landawn.abacus.util.DateTimeFormat#ISO_8601_DATE_TIME}
-     * serialization option is selected. Configured with {@link ResolverStyle#STRICT}, so any subclass or caller using
-     * it for parsing rejects impossible calendar values ({@code 2023-02-30}, {@code 2023-04-31}, {@code 2023-02-29},
-     * {@code 24:00}) instead of rounding them to a nearby valid date.
+     * Matches the {@link DateTimeFormat#ISO_8601_DATE_TIME} layout, including offset seconds when present.
+     * Its {@link ResolverStyle#STRICT} rejects impossible calendar values such as
+     * {@code 2023-02-30}, {@code 2023-04-31}, {@code 2023-02-29} and {@code 24:00}.
      * </p>
      *
      * @see #iso8601TimestampDTF
      */
-    // STRICT: DateTimeFormatterBuilder.toFormatter() defaults to SMART, which silently moved Feb 30 -> Feb 28,
-    // Apr 31 -> Apr 30, 24:00 -> next-day midnight on the very shapes stringOf/serializeTo emit, while the same text
-    // one character longer or shorter went to the STRICT JDK parsers and was rejected. Safe here because the date part
-    // is ISO_LOCAL_DATE (proleptic YEAR, not the era-bound 'yyyy'), so STRICT needs no era; formatting is unaffected.
     protected static final DateTimeFormatter iso8601DateTimeDTF = new DateTimeFormatterBuilder().append(DateTimeFormatter.ISO_LOCAL_DATE)
             .appendLiteral('T')
             .appendPattern("HH:mm:ss")
@@ -69,9 +93,8 @@ public abstract class AbstractTemporalType<T extends Temporal> extends AbstractT
      * <p>
      * Emits exactly millisecond precision and an offset, such as
      * {@code 2011-12-03T10:15:30.123+01:00}; UTC is emitted as {@code Z}.
-     * Used by built-in subclasses when the {@link com.landawn.abacus.util.DateTimeFormat#ISO_8601_TIMESTAMP}
-     * serialization option is selected. Configured with {@link ResolverStyle#STRICT} (impossible calendar values are
-     * rejected if used for parsing), see {@link #iso8601DateTimeDTF}.
+     * Matches the {@link DateTimeFormat#ISO_8601_TIMESTAMP} layout, including offset seconds when present.
+     * Uses the same strict resolution as {@link #iso8601DateTimeDTF}.
      * </p>
      *
      * @see #iso8601DateTimeDTF
@@ -92,6 +115,120 @@ public abstract class AbstractTemporalType<T extends Temporal> extends AbstractT
      */
     protected AbstractTemporalType(final String typeName) throws IllegalArgumentException {
         super(typeName);
+    }
+
+    // Epoch text is decimal only. Leave malformed or out-of-range numbers to the
+    // type's ISO parser so both entry points report the same DateTimeParseException.
+    static Instant tryEpochMillis(final String text) {
+        if (isPossibleMillis(text)) {
+            try {
+                return Instant.ofEpochMilli(Long.parseLong(text));
+            } catch (final NumberFormatException e) {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    static Instant tryEpochMillis(final char[] cbuf, final int offset, final int length) {
+        if (isPossibleMillis(cbuf, offset, length)) {
+            try {
+                return Instant.ofEpochMilli(parseLong(cbuf, offset, length));
+            } catch (final NumberFormatException | ArithmeticException e) {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    static int parseTwoDigits(final String text, final int index) {
+        return parseTwoDigits(text.charAt(index), text.charAt(index + 1));
+    }
+
+    static int parseTwoDigits(final char[] cbuf, final int index) {
+        return parseTwoDigits(cbuf[index], cbuf[index + 1]);
+    }
+
+    private static int parseTwoDigits(final char first, final char second) {
+        final int high = first - '0';
+        final int low = second - '0';
+
+        return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
+    }
+
+    // Only the common four-digit year and local or UTC suffix are shared. Let the
+    // specific JDK parser handle regional offsets, leap seconds and other spellings.
+    static LocalDateTime tryIsoDateTime(final String text, final boolean utc) {
+        final int length = text.length();
+        if (length < 16 || text.charAt(10) != 'T' || utc && text.charAt(length - 1) != 'Z') {
+            return null;
+        }
+
+        final LocalDate date = LocalDateType.parseIsoLocalDate(text);
+        final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(text, 11, utc ? length - 1 : length, utc);
+
+        return time == null ? null : LocalDateTime.of(date, time);
+    }
+
+    static LocalDateTime tryIsoDateTime(final char[] cbuf, final int offset, final int length, final boolean utc) {
+        // An invalid slice must still take the caller's normal bounds-checking path.
+        if (length < 16 || offset < 0 || offset > cbuf.length - length || cbuf[offset + 10] != 'T' || utc && cbuf[offset + length - 1] != 'Z') {
+            return null;
+        }
+
+        final LocalDate date = LocalDateType.parseIsoLocalDate(cbuf, offset);
+        final int end = offset + length;
+        final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(cbuf, offset + 11, utc ? end - 1 : end, utc);
+
+        return time == null ? null : LocalDateTime.of(date, time);
+    }
+
+    // Write the two fixed-precision layouts directly. A ZoneOffset ID includes
+    // nonzero offset seconds and uses Z for UTC, exactly like appendOffsetId().
+    static void writeIsoOffset(final CharacterWriter writer, final LocalDateTime value, final ZoneOffset offset, final DateTimeFormat format,
+            final char quotation) throws IOException {
+        if (quotation != 0) {
+            writer.write(quotation);
+        }
+
+        final int year = value.getYear();
+        if (year >= 0 && year <= 9999) {
+            writeTwoDigits(writer, year / 100);
+            writeTwoDigits(writer, year % 100);
+            writer.write('-');
+            writeTwoDigits(writer, value.getMonthValue());
+            writer.write('-');
+            writeTwoDigits(writer, value.getDayOfMonth());
+        } else {
+            writer.write(value.toLocalDate().toString());
+        }
+
+        writer.write('T');
+        writeTwoDigits(writer, value.getHour());
+        writer.write(':');
+        writeTwoDigits(writer, value.getMinute());
+        writer.write(':');
+        writeTwoDigits(writer, value.getSecond());
+
+        if (format == DateTimeFormat.ISO_8601_TIMESTAMP) {
+            final int millis = value.getNano() / 1_000_000;
+            writer.write('.');
+            writer.write((char) ('0' + millis / 100));
+            writeTwoDigits(writer, millis % 100);
+        }
+
+        writer.write(offset.getId());
+
+        if (quotation != 0) {
+            writer.write(quotation);
+        }
+    }
+
+    private static void writeTwoDigits(final CharacterWriter writer, final int value) throws IOException {
+        writer.write((char) ('0' + value / 10));
+        writer.write((char) ('0' + value % 10));
     }
 
     /**

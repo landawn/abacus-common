@@ -13,7 +13,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -279,139 +282,65 @@ public class SynchronizedTest extends TestBase {
     }
 
     @Test
-    public void testThreadSafety() throws InterruptedException {
-        List<Integer> list = new ArrayList<>();
-        Synchronized<List<Integer>> sync = Synchronized.on(list);
-        int threadCount = 10;
-        CountDownLatch latch = new CountDownLatch(threadCount);
-        for (int i = 0; i < threadCount; i++) {
-            final int value = i;
-            new Thread(() -> {
-                sync.run(() -> list.add(value));
-                latch.countDown();
-            }).start();
-        }
-        latch.await();
-        assertEquals(threadCount, list.size());
+    public void testThreadSafety() throws Exception {
+        final int workers = 6;
+        final int rounds = 100;
+        final CyclicBarrier start = new CyclicBarrier(workers);
+        final List<Integer> list = new ArrayList<>();
+        final StringBuilder text = new StringBuilder();
+        final Map<String, Integer> map = new HashMap<>();
+        map.put("count", 0);
+        final int[] sequence = { 0 };
+        final var listLock = Synchronized.on(list);
+        final var textLock = Synchronized.on(text);
+        final var sequenceLock = Synchronized.on(sequence);
+        final List<Callable<int[]>> tasks = new ArrayList<>();
 
-        AtomicInteger counter = new AtomicInteger(0);
-        CountDownLatch callLatch = new CountDownLatch(threadCount);
-        List<Integer> results = new ArrayList<>();
-        for (int i = 0; i < threadCount; i++) {
-            new Thread(() -> {
-                Integer result = Synchronized.on(counter).call(counter::incrementAndGet);
-                synchronized (results) {
-                    results.add(result);
+        for (int worker = 0; worker < workers; worker++) {
+            final boolean useInstance = (worker & 1) == 0;
+            tasks.add(() -> {
+                final int[] assigned = new int[rounds];
+                start.await(10, TimeUnit.SECONDS);
+                for (int i = 0; i < rounds; i++) {
+                    // Both forms must coordinate on each underlying object, even when
+                    // a different wrapper is created for every operation.
+                    if (useInstance) {
+                        final int value = sequenceLock.call(() -> sequence[0]++);
+                        listLock.run(() -> list.add(value));
+                        textLock.accept(s -> s.append('a'));
+                        Synchronized.on(map).accept(m -> m.put("count", m.get("count") + 1));
+                        assigned[i] = value;
+                    } else {
+                        final int value = Synchronized.apply(sequence, s -> s[0]++);
+                        Synchronized.run(list, () -> list.add(value));
+                        Synchronized.accept(text, s -> s.append('b'));
+                        Synchronized.accept(map, m -> m.put("count", m.get("count") + 1));
+                        assigned[i] = value;
+                    }
                 }
-                callLatch.countDown();
-            }).start();
+                return assigned;
+            });
         }
-        callLatch.await();
-        assertEquals(threadCount, results.size());
-        assertEquals(threadCount, counter.get());
 
-        StringBuilder sb = new StringBuilder();
-        Synchronized<StringBuilder> syncSb = Synchronized.on(sb);
-        CountDownLatch acceptLatch = new CountDownLatch(threadCount);
-        for (int i = 0; i < threadCount; i++) {
-            final int value = i;
-            new Thread(() -> {
-                syncSb.accept(s -> s.append(value).append(","));
-                acceptLatch.countDown();
-            }).start();
-        }
-        acceptLatch.await();
-        assertEquals(threadCount * 2, sb.toString().length());
-
-        Map<String, Integer> map = new HashMap<>();
-        map.put("counter", 0);
-        CountDownLatch mapLatch = new CountDownLatch(20);
-        for (int i = 0; i < 20; i++) {
-            new Thread(() -> {
-                Synchronized.on(map).accept(m -> m.put("counter", m.get("counter") + 1));
-                mapLatch.countDown();
-            }).start();
-        }
-        mapLatch.await();
-        assertEquals(20, map.get("counter").intValue());
-
-        AtomicInteger mixed = new AtomicInteger(0);
-        Synchronized<AtomicInteger> syncMixed = Synchronized.on(mixed);
-        CountDownLatch mixedLatch = new CountDownLatch(30);
-        AtomicBoolean allPassed = new AtomicBoolean(true);
-        for (int i = 0; i < 10; i++) {
-            new Thread(() -> {
-                try {
-                    syncMixed.run(mixed::incrementAndGet);
-                } catch (Exception e) {
-                    allPassed.set(false);
+        final int total = workers * rounds;
+        final boolean[] seen = new boolean[total];
+        try (var pool = Executors.newFixedThreadPool(workers)) {
+            for (final var result : pool.invokeAll(tasks, 20, TimeUnit.SECONDS)) {
+                for (final int value : result.get()) {
+                    assertFalse(seen[value], "duplicate sequence number " + value);
+                    seen[value] = true;
                 }
-                mixedLatch.countDown();
-            }).start();
+            }
         }
-        for (int i = 0; i < 10; i++) {
-            new Thread(() -> {
-                try {
-                    syncMixed.call(mixed::incrementAndGet);
-                } catch (Exception e) {
-                    allPassed.set(false);
-                }
-                mixedLatch.countDown();
-            }).start();
-        }
-        for (int i = 0; i < 10; i++) {
-            new Thread(() -> {
-                try {
-                    syncMixed.accept(AtomicInteger::incrementAndGet);
-                } catch (Exception e) {
-                    allPassed.set(false);
-                }
-                mixedLatch.countDown();
-            }).start();
-        }
-        mixedLatch.await();
-        assertTrue(allPassed.get());
-        assertEquals(30, mixed.get());
 
-        List<Integer> staticList = new ArrayList<>();
-        CountDownLatch staticLatch = new CountDownLatch(threadCount);
-        for (int i = 0; i < threadCount; i++) {
-            final int value = i;
-            new Thread(() -> {
-                Synchronized.run(staticList, () -> staticList.add(value));
-                staticLatch.countDown();
-            }).start();
+        assertEquals(total, sequence[0]);
+        assertEquals(total, text.length());
+        assertEquals(total, map.get("count"));
+        assertEquals(total, list.size());
+        list.sort(null);
+        for (int i = 0; i < total; i++) {
+            assertEquals(i, list.get(i));
         }
-        staticLatch.await();
-        assertEquals(threadCount, staticList.size());
-
-        AtomicInteger staticCounter = new AtomicInteger(0);
-        List<Thread> threads = new ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            Thread thread = new Thread(() -> Synchronized.run(staticCounter, () -> {
-                int current = staticCounter.get();
-                Thread.yield();
-                staticCounter.set(current + 1);
-            }));
-            threads.add(thread);
-            thread.start();
-        }
-        for (Thread thread : threads) {
-            thread.join();
-        }
-        assertEquals(10, staticCounter.get());
-
-        Map<String, Integer> staticMap = new HashMap<>();
-        staticMap.put("counter", 0);
-        CountDownLatch staticAcceptLatch = new CountDownLatch(20);
-        for (int i = 0; i < 20; i++) {
-            new Thread(() -> {
-                Synchronized.accept(staticMap, m -> m.put("counter", m.get("counter") + 1));
-                staticAcceptLatch.countDown();
-            }).start();
-        }
-        staticAcceptLatch.await();
-        assertEquals(20, staticMap.get("counter").intValue());
     }
 
     @Test

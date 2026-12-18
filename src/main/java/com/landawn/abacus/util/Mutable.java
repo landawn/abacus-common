@@ -20,17 +20,9 @@ package com.landawn.abacus.util;
 /**
  * A marker interface for value holders whose contents can be changed after construction.
  *
- * <p>This interface declares no methods; it serves purely as a common marker for the mutable
- * wrapper implementations in this package. It identifies classes that wrap primitive or object
- * values and allow those values to be replaced after construction.</p>
- *
- * <p>The primary use cases for mutable wrappers include:</p>
- * <ul>
- *   <li>Passing primitive values by reference to methods that need to modify them</li>
- *   <li>Storing frequently changing values in collections without creating new wrapper objects</li>
- *   <li>Accumulating values within lambda expressions or anonymous inner classes</li>
- *   <li>Avoiding the overhead of autoboxing when working with primitive values that change frequently</li>
- * </ul>
+ * <p>A lambda can capture a holder and update its contents while the reference to
+ * the holder stays fixed. A method can also use a holder to pass a result back to
+ * the caller.</p>
  *
  * <p>The primitive wrapper implementations are:</p>
  * <ul>
@@ -44,37 +36,37 @@ package com.landawn.abacus.util;
  *   <li>{@link MutableChar} - for char values</li>
  * </ul>
  *
- * <p>{@link Holder}, {@link Pair} and {@link Triple} also implement this interface: they hold
- * object references that can be reassigned after construction.</p>
+ * <p>{@link Holder}, {@link Pair} and {@link Triple} hold object references that
+ * can be reassigned after construction.</p>
  *
- * <p>Example usage with a mutable counter in a lambda:</p>
+ * <p>A counter can track the number of positive values in a sequential loop.</p>
  * <pre>{@code
  * MutableInt counter = MutableInt.of(0);
- * list.forEach(item -> {
- *     if (item.isValid()) {
+ * List.of(-1, 0, 2, 3).forEach(value -> {
+ *     if (value > 0) {
  *         counter.increment();
  *     }
  * });
- * System.out.println("Valid items: " + counter.value());
+ * System.out.println(counter.value());   // 2
  * }</pre>
  *
- * <p>Example usage for passing by reference:</p>
+ * <p>Two holders can collect different results from the same traversal.</p>
  * <pre>{@code
- * public void processData(List<Integer> data, MutableLong sum, MutableInt count) {
- *     for (Integer value : data) {
- *         sum.add(value);
- *         count.increment();
- *     }
- * }
+ * MutableLong sum = MutableLong.of(0);
+ * MutableInt count = MutableInt.of(0);
+ * List.of(3, 5, 7).forEach(value -> {
+ *     sum.add(value);
+ *     count.increment();
+ * });
+ * System.out.println(sum.value() / (double) count.value());   // 5.0
  * }</pre>
  *
- * <p><strong>Thread Safety:</strong> Implementations of this interface are generally
- * NOT thread-safe. If multiple threads access a mutable instance concurrently,
- * and at least one thread modifies it, external synchronization is required.</p>
+ * <p><strong>Concurrency.</strong> This marker provides no synchronization.
+ * Check the implementation before sharing a holder between threads.</p>
  *
- * <p><strong>Hash-based collections:</strong> Implementations with value-based
- * {@code equals}/{@code hashCode} should not be mutated while used as keys in a hash-based
- * collection; changing the value can make the entry unreachable in its current bucket.</p>
+ * <p><strong>Keys and set members.</strong> Changing a value that affects
+ * {@code equals}, {@code hashCode}, or the sort order may make an entry
+ * unreachable. Remove it from the map or set before changing it.</p>
  *
  * <p>Note: This interface is adapted from Apache Commons Lang.</p>
  */

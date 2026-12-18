@@ -23,7 +23,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.ToDoubleFunction;
@@ -39,295 +38,26 @@ import com.landawn.abacus.util.function.ToFloatFunction;
 import com.landawn.abacus.util.function.ToShortFunction;
 
 /**
- * A comprehensive factory utility class providing static methods for creating and combining
- * {@link Comparator} instances with sophisticated {@code null} handling, type-specific optimizations,
- * and complex comparison scenarios. This final class serves as a central hub for all comparison
- * operations, offering pre-built comparators for common data types and flexible builder patterns
- * for custom comparison logic.
+ * Factories for natural, reversed, key-based and lexicographic comparators.
  *
- * <p>This class addresses the limitations of the standard Java {@link Comparator} interface by
- * providing consistent {@code null} handling semantics, specialized comparators for primitive arrays and
- * collections, and advanced features like case-insensitive string comparison, length-based
- * comparisons, and bean property comparisons. All comparators follow predictable {@code null} handling
- * rules and provide both natural and reversed ordering variants.</p>
+ * <p>{@link #naturalOrder()} puts nulls first and {@link #reverseOrder()} puts them last.
+ * For an extracted key, the key comparator determines where a null key sorts. This does
+ * not protect the extractor from null objects. Use {@link #nullsFirst(Comparator)} or
+ * {@link #nullsLast(Comparator)} around the result to handle those separately.</p>
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Comprehensive Null Handling:</b> Consistent null-first and null-last semantics across all comparators</li>
- *   <li><b>Type-Specific Optimizations:</b> Specialized comparators for primitives, arrays, and collections</li>
- *   <li><b>Functional Integration:</b> Key extractor support with lambda expressions and method references</li>
- *   <li><b>Flexible Ordering:</b> Natural and reversed ordering variants for all comparison types</li>
- *   <li><b>Advanced String Handling:</b> Case-insensitive and length-based string comparisons</li>
- *   <li><b>Collection Support:</b> Size-based and element-wise comparisons for collections and maps</li>
- *   <li><b>Bean Integration:</b> Property-based comparison for Java beans and POJOs</li>
- *   <li><b>Optional Handling:</b> Specialized comparators for Optional values with empty-first/last semantics</li>
- * </ul>
- *
- * <p><b>IMPORTANT - Final Class &amp; Design:</b>
- * <ul>
- *   <li>This is a <b>final class</b> that cannot be extended for API stability</li>
- *   <li>All methods are static - no instance creation needed or allowed</li>
- *   <li>The predefined comparator constants are stateless and thread-safe. A comparator returned
- *       by a factory is thread-safe only when every supplied extractor/comparator is thread-safe</li>
- *   <li>Null handling behavior is consistent and well-defined across all methods</li>
- * </ul>
- *
- * <p><b>Null Handling Semantics:</b>
- * <ul>
- *   <li><b>nullsFirst():</b> Treats {@code null} as the minimum value (null &lt; any {@code non-null} value)</li>
- *   <li><b>nullsLast():</b> Treats {@code null} as the maximum value (null &gt; any {@code non-null} value)</li>
- *   <li><b>Lexicographic factories</b> (arrays, collections, iterables, iterators, maps) and the
- *       {@code *_ARRAY_COMPARATOR} / {@link #COLLECTION_COMPARATOR} constants all follow one rule: a
- *       {@code null} container is less than <i>any</i> non-{@code null} container, including an empty one,
- *       and an empty container is less than a non-empty one. This matches
- *       {@link java.util.Arrays#compare(int[], int[])} and keeps {@code null} distinguishable from empty in
- *       sorted sets and maps</li>
- *   <li><b>Projection factories</b> ({@link #comparingByLength()}, {@link #comparingBySize()},
- *       {@link #comparingByMapSize()}, {@link #comparingByArrayLength()}) deliberately differ: they compare
- *       only a length/size, so a {@code null} container and an empty one both project to {@code 0} and
- *       compare <i>equal</i>. This is intentional, not an oversight</li>
- *   <li><b>Extractor-based comparators</b> generally require a non-{@code null} object; use the
- *       {@code comparingByIfNotNullOrElse*} variants when the objects themselves may be {@code null}</li>
- *   <li><b>Consistency:</b> Both nulls compare as equal (null == {@code null} returns 0)</li>
- * </ul>
- *
- * <p><b>Common Use Cases:</b>
- * <ul>
- *   <li><b>Sorting Collections:</b> Providing comparators for Collections.sort() and Stream.sorted()</li>
- *   <li><b>Data Processing:</b> Complex sorting logic for business objects and data structures</li>
- *   <li><b>Search Operations:</b> Binary search with consistent ordering in sorted collections</li>
- *   <li><b>Priority Queues:</b> Custom ordering for priority-based data structures</li>
- *   <li><b>Database Ordering:</b> Mimicking SQL ORDER BY behavior in application code</li>
- *   <li><b>Report Generation:</b> Sorting data for presentation and reporting purposes</li>
- *   <li><b>Algorithm Implementation:</b> Providing ordering for sorting algorithms and tree structures</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Basic null-safe natural ordering
- * List<String> names = Arrays.asList("Alice", null, "Bob", "Charlie");
- * names.sort(Comparators.nullsFirst());
- * // Result: [null, "Alice", "Bob", "Charlie"]
- *
- * // Key extractor with null handling
- * List<Person> people = Arrays.asList(
- *     new Person("Alice", 30),
- *     new Person(null, 25),
- *     new Person("Bob", 35)
- * );
- * people.sort(Comparators.nullsFirstBy(Person::getName));
- *
- * // Primitive-optimized comparisons
- * List<Person> byAge = people.stream()
- *     .sorted(Comparators.comparingInt(Person::getAge))
- *     .collect(Collectors.toList());
- *
- * // Case-insensitive string comparison
- * List<String> words = Arrays.asList("apple", "BANANA", "Cherry");
- * words.sort(Comparators.comparingIgnoreCase());
- * // Result: ["apple", "BANANA", "Cherry"]
- *
- * // Collection size comparison
- * List<List<String>> lists = Arrays.asList(
- *     Arrays.asList("a", "b"),
- *     Arrays.asList("x"),
- *     Arrays.asList("p", "q", "r")
- * );
- * lists.sort(Comparators.comparingBySize());
- * // Sorted by: [1], [2], [3] elements
- *
- * // Map entry comparisons
- * Map<String, Integer> scores = Map.of("Alice", 95, "Bob", 87, "Charlie", 92);
- * List<Map.Entry<String, Integer>> sortedEntries = scores.entrySet().stream()
- *     .sorted(Comparators.comparingByValue())
- *     .collect(Collectors.toList());
- *
- * // Array comparisons with element-wise logic
- * List<int[]> arrays = Arrays.asList(
- *     new int[]{1, 2, 3},
- *     new int[]{1, 2},
- *     new int[]{1, 2, 4}
- * );
- * arrays.sort(Comparators.INT_ARRAY_COMPARATOR);
- *
- * // Reversed ordering variants
- * people.sort(Comparators.reversedComparingInt(Person::getAge));
- *
- * // Optional value handling
- * List<u.Optional<String>> optionals = Arrays.asList(
- *     u.Optional.of("Alice"),
- *     u.Optional.empty(),
- *     u.Optional.of("Bob")
- * );
- * optionals.sort(Comparators.emptiesFirst());
- * // Result: [empty, "Alice", "Bob"]
+ * Comparator<Person> byAge = Comparators.comparingInt(Person::getAge);
+ * people.sort(Comparators.nullsLast(byAge.thenComparing(Person::getName, Comparators.naturalOrder())));
  * }</pre>
  *
- * <p><b>Predefined Comparators:</b>
- * <ul>
- *   <li><b>Array Comparators:</b> Element-wise comparison for all primitive array types</li>
- *   <li><b>Collection Comparators:</b> Size-based and element-wise comparison for collections</li>
- *   <li><b>String Comparators:</b> Case-insensitive and length-based string comparison</li>
- *   <li><b>Natural Order:</b> Null-safe natural ordering for Comparable types</li>
- *   <li><b>Reversed Order:</b> Inverted natural ordering with consistent {@code null} handling</li>
- * </ul>
+ * <p>Size and length comparators treat null as empty. Lexicographic comparators place a
+ * null container before an empty one. They compare elements in iteration order, so
+ * unordered containers may produce different results for equal sets or maps. Comparing
+ * iterators consumes their common prefix and the first differing pair, if any. Two
+ * references to the same iterator compare equal without consuming any elements.</p>
  *
- * <p><b>Factory Method Categories:</b>
- * <ul>
- *   <li><b>Basic Ordering:</b> {@code naturalOrder()}, {@code reverseOrder()}, {@code nullsFirst()}, {@code nullsLast()}</li>
- *   <li><b>Key Extraction:</b> {@code comparingBy()}, {@code comparingInt()}, {@code comparingLong()}, etc.</li>
- *   <li><b>String Comparison:</b> {@code comparingIgnoreCase()}, {@code comparingByLength()}</li>
- *   <li><b>Collection Comparison:</b> {@code comparingBySize()}, {@code comparingCollection()}</li>
- *   <li><b>Array Comparison:</b> {@code comparingArray()}, {@code comparingByArrayLength()}</li>
- *   <li><b>Map Comparison:</b> {@code comparingByKey()}, {@code comparingByValue()}, {@code comparingMapByKey()}</li>
- *   <li><b>Optional Handling:</b> {@code emptiesFirst()}, {@code emptiesLast()}</li>
- * </ul>
- *
- * <p><b>Key Extractor Patterns:</b>
- * All key extractor methods follow consistent naming and behavior patterns:
- * <ul>
- *   <li><b>Primitive Extractors:</b> {@code comparingInt()}, {@code comparingLong()}, {@code comparingDouble()}, etc.</li>
- *   <li><b>Object Extractors:</b> {@code comparingBy()} for Comparable objects</li>
- *   <li><b>Null-Safe Variants:</b> {@code comparingByIfNotNullOrElseNullsFirst/Last()}</li>
- *   <li><b>Reversed Variants:</b> {@code reversedComparingInt()}, {@code reversedComparingBy()}, etc.</li>
- * </ul>
- *
- * <p><b>Performance Characteristics:</b>
- * <ul>
- *   <li>Primitive comparators: O(1) time with no boxing overhead</li>
- *   <li>Array comparators: O(min(m,n)) where m,n are array lengths</li>
- *   <li>Collection comparators: O(min(m,n)) for element-wise; size-based ones cost one {@code size()} call
- *       per argument, which is O(1) for most implementations but O(n) for some (a concurrent queue or skip
- *       list, for instance)</li>
- *   <li>String comparators: O(min(m,n)) for content comparison, O(1) for length</li>
- *   <li>Memory usage: No additional allocations for most operations</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b>
- * The predefined comparator constants are <b>thread-safe</b>. Comparators created by factory
- * methods may capture caller-supplied functions or comparators and inherit their thread-safety:
- * <ul>
- *   <li>Predefined constants are stateless and can be safely shared between threads</li>
- *   <li>Factory results with stateless/thread-safe collaborators can likewise be shared safely</li>
- *   <li>A stateful extractor or delegate comparator may require external synchronization</li>
- * </ul>
- *
- * <p><b>Two {@code null} policies:</b>
- * <ul>
- *   <li><b>Lexicographic comparators</b> - the {@code *_ARRAY_COMPARATOR} constants,
- *       {@link #COLLECTION_COMPARATOR}, and {@code comparingArray}/{@code comparingCollection}/
- *       {@code comparingIterable}/{@code comparingIterator}/{@code comparingMapByKey}/
- *       {@code comparingMapByValue} - order a {@code null} argument <i>strictly before</i> every
- *       non-{@code null} one, an empty array/collection included, and two {@code null}s equal.</li>
- *   <li><b>Metric comparators</b> - {@link #comparingByLength()}, {@link #comparingBySize()},
- *       {@link #comparingByMapSize()} and {@link #comparingByArrayLength()} - project each argument onto a
- *       length or size and read {@code null} as {@code 0}, so a {@code null} argument compares
- *       <i>equal</i> to an empty one. Wrap them in {@link #nullsFirst(Comparator)} or
- *       {@link #nullsLast(Comparator)} if {@code null} must be ordered apart from empty.</li>
- * </ul>
- *
- * <p><b>Serialization:</b>
- * Three groups of comparators are {@link Serializable}:
- * <ul>
- *   <li>the primitive key-extractor factories - {@link #comparingInt(ToIntFunction)} and its seven siblings,
- *       and their {@code reversedComparingXxx} counterparts. Serializing one succeeds exactly when the key
- *       extractor it was given is itself serializable;</li>
- *   <li>the metric comparators {@link #comparingByLength()}, {@link #comparingByArrayLength()},
- *       {@link #comparingBySize()} and {@link #comparingByMapSize()}, which hold nothing of the caller's and
- *       therefore always serialize;</li>
- *   <li>{@link #reverseOrder(Comparator)} when the delegated {@link Collections#reverseOrder(Comparator)}
- *       creates a serializable wrapper. That method may instead unwrap an existing reverse comparator,
- *       returning its original comparator with that comparator's serialization properties. This class's own
- *       {@link #naturalOrder()} and {@link #reverseOrder()} short-circuit to non-serializable constants.</li>
- * </ul>
- * Everything else this class returns - the shared ordering comparators ({@link #naturalOrder()},
- * {@link #reverseOrder()}, {@link #nullsFirst()}, {@link #nullsLast()}), the {@code *_ARRAY_COMPARATOR}
- * constants, and every other factory built over a caller-supplied {@code Function} or {@code Comparator}
- * (including {@link #nullsFirst(Comparator)} and {@link #nullsLast(Comparator)}, which do <i>not</i> reuse
- * the JDK's serializable null-wrapper) - is not serializable and does not claim to be.
- *
- * <p><b>Array Comparison Details:</b>
- * <ul>
- *   <li><b>Element-wise:</b> Compares arrays lexicographically element by element</li>
- *   <li><b>Length Handling:</b> Shorter arrays are considered "less than" longer arrays when all compared elements are equal</li>
- *   <li><b>Null Arrays:</b> A {@code null} array is less than any non-{@code null} array, including an empty one</li>
- *   <li><b>Type Safety:</b> Separate comparators for each primitive array type</li>
- * </ul>
- *
- * <p><b>Collection Comparison Strategies:</b>
- * <ul>
- *   <li><b>Size-based:</b> Compare collections by their size only</li>
- *   <li><b>Element-wise:</b> Lexicographic comparison of collection elements</li>
- *   <li><b>Iterator-based:</b> Works with any Iterable, including custom implementations</li>
- *   <li><b>Type Flexibility:</b> Generic typing supports various collection types</li>
- * </ul>
- *
- * <p><b>Integration with Java Streams:</b>
- * <ul>
- *   <li>Perfect integration with {@code Stream.sorted()} operations</li>
- *   <li>Chainable with {@code Comparator.thenComparing()} for multi-level sorting</li>
- *   <li>Compatible with parallel streams for high-performance sorting</li>
- *   <li>Works seamlessly with collectors and terminal operations</li>
- * </ul>
- *
- * <p><b>Advanced Features:</b>
- * <ul>
- *   <li><b>Conditional Null Handling:</b> Different {@code null} strategies based on context</li>
- *   <li><b>Multi-level Sorting:</b> Chain comparators for complex sort orders</li>
- *   <li><b>Type-specific Optimization:</b> Avoid boxing for primitive comparisons</li>
- *   <li><b>Functional Composition:</b> Combine with method references and lambdas</li>
- * </ul>
- *
- * <p><b>Best Practices:</b>
- * <ul>
- *   <li>Use primitive-specific methods (comparingInt vs comparingBy) for better performance</li>
- *   <li>Cache frequently used comparators in static final fields</li>
- *   <li>Choose appropriate {@code null} handling strategy based on domain requirements</li>
- *   <li>Use method references with key extractors for readable and efficient code</li>
- *   <li>Combine comparators with thenComparing() for multi-level sorting</li>
- * </ul>
- *
- * <p><b>Error Handling:</b>
- * <ul>
- *   <li>Key extractors and delegate comparators are validated eagerly: passing {@code null} to a factory
- *       method throws {@link IllegalArgumentException} from that method, not later from the comparator</li>
- *   <li>Handles {@code null} inputs gracefully according to configured {@code null} semantics</li>
- *   <li>Preserves natural ordering contracts for Comparable types</li>
- *   <li>Provides consistent behavior across all comparison operations</li>
- * </ul>
- *
- * <p><b>Comparison with JDK Comparator:</b>
- * <ul>
- *   <li><b>Enhanced Null Handling:</b> More sophisticated and consistent {@code null} strategies</li>
- *   <li><b>Additional Types:</b> Built-in support for arrays, collections, and complex types</li>
- *   <li><b>Performance Optimizations:</b> Primitive-specific comparators avoid boxing</li>
- *   <li><b>Convenience Methods:</b> More factory methods for common comparison scenarios</li>
- * </ul>
- *
- * <p><b>Public constants:</b>
- * <ul>
- *   <li>{@code *_ARRAY_COMPARATOR} - Predefined element-wise comparators for each primitive array type,
- *       plus {@link #OBJECT_ARRAY_COMPARATOR}</li>
- *   <li>{@link #COLLECTION_COMPARATOR} - Element-wise collection comparison</li>
- * </ul>
- * <p>The natural-order and reverse-natural-order comparators are not exposed as constants; obtain them
- * from {@link #naturalOrder()} (nulls first) and {@link #reverseOrder()} (nulls last).</p>
- *
- * <p><b>Integration Points:</b>
- * <ul>
- *   <li><b>{@link ComparisonBuilder}:</b> Fluent chained comparisons</li>
- *   <li><b>{@link Comparator}:</b> Full compatibility with standard Java Comparator interface</li>
- *   <li><b>{@link Collections}:</b> Works with Collections.sort() and related methods</li>
- *   <li><b>{@link com.landawn.abacus.util.stream.Stream}:</b> Seamless integration with stream sorting operations</li>
- * </ul>
- *
- * <p><b>Memory Efficiency:</b>
- * <ul>
- *   <li>Reuse predefined static comparators when possible</li>
- *   <li>Primitive comparators avoid autoboxing overhead</li>
- *   <li>Lambda-based implementations minimize object allocation</li>
- *   <li>Consider caching for frequently used custom comparators</li>
- * </ul>
+ * <p>Do not assume every comparator is serializable. Even if a wrapper implements
+ * {@link Serializable}, its captured comparator or extractor must also be serializable.</p>
  *
  * @see Comparator
  * @see Comparable
@@ -514,35 +244,8 @@ public final class Comparators {
      * A {@code null} collection is less than any non-{@code null} collection, including an empty one; two
      * {@code null} collections are equal. An empty collection is less than a non-empty collection.
      */
-    @SuppressWarnings("rawtypes")
-    public static final Comparator<Collection> COLLECTION_COMPARATOR = (a, b) -> {
-        if (a == b) {
-            return 0;
-        }
-
-        if (a == null) {
-            return -1;
-        } else if (b == null) {
-            return 1;
-        }
-
-        // Driven by the iterators rather than by size(): a collection whose size() disagrees with what its
-        // iterator yields (a lazily computed view, a concurrently mutated collection) must not make this
-        // throw NoSuchElementException.
-        final Iterator<Object> iterA = a.iterator();
-        final Iterator<Object> iterB = b.iterator();
-        int result = 0;
-
-        while (iterA.hasNext() && iterB.hasNext()) {
-            result = NATURAL_ORDER.compare(iterA.next(), iterB.next());
-
-            if (result != 0) {
-                return result;
-            }
-        }
-
-        return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
-    };
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static final Comparator<Collection> COLLECTION_COMPARATOR = (a, b) -> compareIterables(a, b, NATURAL_ORDER);
 
     private Comparators() {
         // Utility class.
@@ -996,10 +699,7 @@ public final class Comparators {
             throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        @SuppressWarnings("rawtypes")
-        final Comparator<Comparable> cmp = NULL_FIRST_COMPARATOR;
-
-        return (a, b) -> a == null ? (b == null ? 0 : -1) : (b == null ? 1 : cmp.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
+        return (a, b) -> a == null ? (b == null ? 0 : -1) : (b == null ? 1 : NULL_FIRST_COMPARATOR.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
     }
 
     /**
@@ -1035,10 +735,7 @@ public final class Comparators {
             throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        @SuppressWarnings("rawtypes")
-        final Comparator<Comparable> cmp = NULL_LAST_COMPARATOR;
-
-        return (a, b) -> a == null ? (b == null ? 0 : 1) : (b == null ? -1 : cmp.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
+        return (a, b) -> a == null ? (b == null ? 0 : 1) : (b == null ? -1 : NULL_LAST_COMPARATOR.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
     }
 
     /**
@@ -1053,20 +750,14 @@ public final class Comparators {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * class Person {
-     *     String name;
-     *     Address address;
-     * }
-     * class Address {
-     *     String city;
-     * }
-     * Comparator<String> cityComparator = String.CASE_INSENSITIVE_ORDER;
-     * List<Person> people = new ArrayList<>(Arrays.asList(
-     *     new Person() {{ name = "Bob"; address = new Address(); address.city = "seattle"; }},
-     *     new Person() {{ name = "Alice"; address = new Address(); address.city = "Austin"; }}
-     * ));
-     * people.sort(Comparators.comparingBy(p -> p.address.city, cityComparator));
-     * // Sorts people by city name case-insensitively
+     * record Address(String city) {}
+     * record Person(String name, Address address) {}
+     * List<Person> people = Arrays.asList(
+     *     new Person("Bob", new Address("seattle")),
+     *     new Person("Alice", new Address("Austin"))
+     * );
+     * people.sort(Comparators.comparingBy(p -> p.address().city(), String.CASE_INSENSITIVE_ORDER));
+     * people.get(0).name();   // returns "Alice"
      * }</pre>
      *
      * @param <T> the type of the objects being compared
@@ -1857,37 +1548,13 @@ public final class Comparators {
             return (Comparator<C>) (Comparator<?>) COLLECTION_COMPARATOR;
         }
 
-        return (a, b) -> {
-            if (a == b) {
-                return 0;
-            }
-
-            if (a == null) {
-                return -1;
-            } else if (b == null) {
-                return 1;
-            }
-
-            // Driven by the iterators rather than by size(): a collection whose size() disagrees with what
-            // its iterator yields must not make this throw NoSuchElementException.
-            final Iterator<? extends T> iterA = a.iterator();
-            final Iterator<? extends T> iterB = b.iterator();
-            int result = 0;
-
-            while (iterA.hasNext() && iterB.hasNext()) {
-                result = comparator.compare(iterA.next(), iterB.next());
-
-                if (result != 0) {
-                    return result;
-                }
-            }
-
-            return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
-        };
+        return (a, b) -> compareIterables(a, b, comparator);
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private static final Comparator<Iterable> ITERABLE_COMPARATOR = (a, b) -> {
+    private static final Comparator<Iterable> ITERABLE_COMPARATOR = (a, b) -> compareIterables(a, b, NATURAL_ORDER);
+
+    private static <T> int compareIterables(final Iterable<? extends T> a, final Iterable<? extends T> b, final Comparator<? super T> comparator) {
         if (a == b) {
             return 0;
         }
@@ -1898,20 +1565,8 @@ public final class Comparators {
             return 1;
         }
 
-        final Iterator<Object> iterA = a.iterator();
-        final Iterator<Object> iterB = b.iterator();
-        int result = 0;
-
-        while (iterA.hasNext() && iterB.hasNext()) {
-            result = NATURAL_ORDER.compare(iterA.next(), iterB.next());
-
-            if (result != 0) {
-                return result;
-            }
-        }
-
-        return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
-    };
+        return compareIterators(CommonUtil.comparisonIterator(a), CommonUtil.comparisonIterator(b), comparator);
+    }
 
     /**
      * Returns a comparator that compares {@link Iterable} objects containing {@link Comparable}
@@ -1981,36 +1636,14 @@ public final class Comparators {
             return (Comparator<C>) (Comparator<?>) ITERABLE_COMPARATOR;
         }
 
-        return (a, b) -> {
-            if (a == b) {
-                return 0;
-            }
-
-            // Two null iterables were already handled by the identity check above.
-            if (a == null) {
-                return -1;
-            } else if (b == null) {
-                return 1;
-            }
-
-            final Iterator<? extends T> iterA = a.iterator();
-            final Iterator<? extends T> iterB = b.iterator();
-            int result = 0;
-
-            while (iterA.hasNext() && iterB.hasNext()) {
-                result = comparator.compare(iterA.next(), iterB.next());
-
-                if (result != 0) {
-                    return result;
-                }
-            }
-
-            return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
-        };
+        return (a, b) -> compareIterables(a, b, comparator);
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private static final Comparator<Iterator> ITERATOR_COMPARATOR = (a, b) -> {
+    private static final Comparator<Iterator> ITERATOR_COMPARATOR = (a, b) -> compareIterators(a, b, NATURAL_ORDER);
+
+    static <T> int compareIterators(final Iterator<? extends T> a, final Iterator<? extends T> b, final Comparator<? super T> comparator) {
+        // Distinct one-shot iterables may return the same iterator. Advancing it twice would skip elements.
         if (a == b) {
             return 0;
         }
@@ -2021,18 +1654,27 @@ public final class Comparators {
             return 1;
         }
 
-        int result = 0;
+        // A view's size may no longer match the number of elements its iterator returns.
+        final boolean runs = ImmutableIterator.independentRuns(a, b);
+        while (a.hasNext()) {
+            if (!b.hasNext()) {
+                return 1;
+            }
 
-        while (a.hasNext() && b.hasNext()) {
-            result = NATURAL_ORDER.compare(a.next(), b.next());
-
+            final T left = a.next();
+            final T right = b.next();
+            final int result = comparator.compare(left, right);
             if (result != 0) {
                 return result;
             }
+
+            if (runs && CommonUtil.canSkipSelfComparisons(left, comparator) && CommonUtil.isBuiltinScalar(right)) {
+                ImmutableIterator.skipEqualTails(a, b, Long.MAX_VALUE);
+            }
         }
 
-        return a.hasNext() ? 1 : (b.hasNext() ? -1 : 0);
-    };
+        return b.hasNext() ? -1 : 0;
+    }
 
     /**
      * Returns a comparator that compares {@link Iterator} objects containing {@link Comparable}
@@ -2104,30 +1746,7 @@ public final class Comparators {
             return (Comparator<C>) (Comparator<?>) ITERATOR_COMPARATOR;
         }
 
-        return (a, b) -> {
-            if (a == b) {
-                return 0;
-            }
-
-            // Two null iterators were already handled by the identity check above.
-            if (a == null) {
-                return -1;
-            } else if (b == null) {
-                return 1;
-            }
-
-            int result = 0;
-
-            while (a.hasNext() && b.hasNext()) {
-                result = comparator.compare(a.next(), b.next());
-
-                if (result != 0) {
-                    return result;
-                }
-            }
-
-            return a.hasNext() ? 1 : (b.hasNext() ? -1 : 0);
-        };
+        return (a, b) -> compareIterators(a, b, comparator);
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -2142,19 +1761,7 @@ public final class Comparators {
             return 1;
         }
 
-        final Iterator<Object> iterA = a.keySet().iterator();
-        final Iterator<Object> iterB = b.keySet().iterator();
-        int result = 0;
-
-        while (iterA.hasNext() && iterB.hasNext()) {
-            result = NATURAL_ORDER.compare(iterA.next(), iterB.next());
-
-            if (result != 0) {
-                return result;
-            }
-        }
-
-        return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
+        return compareIterators(a.keySet().iterator(), b.keySet().iterator(), NATURAL_ORDER);
     };
 
     /**
@@ -2242,21 +1849,7 @@ public final class Comparators {
                 return 1;
             }
 
-            // Driven by the iterators rather than by size(), so a map whose size() disagrees with what its
-            // keySet() view yields cannot make this throw NoSuchElementException.
-            final Iterator<? extends K> iterA = a.keySet().iterator();
-            final Iterator<? extends K> iterB = b.keySet().iterator();
-            int result = 0;
-
-            while (iterA.hasNext() && iterB.hasNext()) {
-                result = comparator.compare(iterA.next(), iterB.next());
-
-                if (result != 0) {
-                    return result;
-                }
-            }
-
-            return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
+            return compareIterators(a.keySet().iterator(), b.keySet().iterator(), comparator);
         };
     }
 
@@ -2272,19 +1865,7 @@ public final class Comparators {
             return 1;
         }
 
-        final Iterator<Object> iterA = a.values().iterator();
-        final Iterator<Object> iterB = b.values().iterator();
-        int result = 0;
-
-        while (iterA.hasNext() && iterB.hasNext()) {
-            result = NATURAL_ORDER.compare(iterA.next(), iterB.next());
-
-            if (result != 0) {
-                return result;
-            }
-        }
-
-        return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
+        return compareIterators(a.values().iterator(), b.values().iterator(), NATURAL_ORDER);
     };
 
     /**
@@ -2363,29 +1944,17 @@ public final class Comparators {
                 return 1;
             }
 
-            // Driven by the iterators rather than by size(), so a map whose size() disagrees with what its
-            // values() view yields cannot make this throw NoSuchElementException.
-            final Iterator<? extends V> iterA = a.values().iterator();
-            final Iterator<? extends V> iterB = b.values().iterator();
-            int result = 0;
-
-            while (iterA.hasNext() && iterB.hasNext()) {
-                result = comparator.compare(iterA.next(), iterB.next());
-
-                if (result != 0) {
-                    return result;
-                }
-            }
-
-            return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
+            return compareIterators(a.values().iterator(), b.values().iterator(), comparator);
         };
     }
 
     /**
      * Returns a comparator that compares Java beans by extracting and comparing the specified
      * properties using reflection. Properties are compared in the order they appear in the
-     * collection, using their natural ordering. The supplied collection is defensively copied,
-     * so subsequent changes to {@code propNamesToCompare} do not affect the returned comparator.
+     * collection, using their natural ordering. The comparator takes a snapshot, so changes to
+     * {@code propNamesToCompare} do not affect it. Repeated names from {@link Collections#nCopies}
+     * or a {@link Multiset} are stored with their counts. Each occurrence still reads both property values
+     * until the comparison finds a difference.
      *
      * <p><strong>Performance Warning:</strong> This method uses reflection to access properties,
      * which can significantly impact performance. For better performance, use explicit comparators
@@ -2402,7 +1971,7 @@ public final class Comparators {
      *
      * <p><b>Behavior of the returned comparator:</b> it rejects {@code null} objects and validates the
      * compared objects lazily, because the work is delegated to
-     * {@link N#compareByProps(Object, Object, Collection)} at comparison time. It throws:</p>
+     * {@link N#compareByProps(Object, Object, Collection) N.compareByProps} at comparison time. It throws:</p>
      * <ul>
      *   <li>{@link IllegalArgumentException} if either compared object is {@code null}, is not a bean class,
      *       or does not declare one of the requested properties</li>
@@ -2416,16 +1985,19 @@ public final class Comparators {
      * @throws IllegalArgumentException if {@code propNamesToCompare} is {@code null} or empty.
      * @see Builder#compare(Object, Object, Comparator)
      * @see ComparisonBuilder
-     * @see N#compareByProps(Object, Object, Collection)
+     * @see N#compareByProps(Object, Object, Collection) N.compareByProps(Object, Object, Collection)
      * @deprecated calling {@code getPropValue} by reflection APIs during comparison or sorting may have a huge impact on performance. Use {@link ComparisonBuilder} instead.
      */
     @Deprecated
     public static <T> Comparator<T> comparingBeanByProps(final Collection<String> propNamesToCompare) throws IllegalArgumentException {
         N.checkArgNotEmpty(propNamesToCompare, cs.propNamesToCompare);
 
-        final List<String> propNames = new ArrayList<>(propNamesToCompare);
+        final Collection<String> source = N.occurrenceSource(propNamesToCompare);
+        // A repeated name may need more getter calls than an array can hold. Snapshot the
+        // counts, but keep a copies list as-is since it already has immutable membership.
+        final Collection<String> propNames = source instanceof Multiset<String> counts ? new InternalUtil.RunSnapshot<>(counts)
+                : N.isCopiesList(source) ? source : new ArrayList<>(source);
         N.checkArgNotEmpty(propNames, cs.propNamesToCompare);
-
         return (a, b) -> N.compareByProps(a, b, propNames);
     }
 
@@ -2567,12 +2139,11 @@ public final class Comparators {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * List<DataPacket> packets = getPackets();
-     * // Sort packets by priority byte in reverse order (highest priority first)
-     * packets.sort(Comparators.reversedComparingByte(DataPacket::getPriority));
-     *
-     * // Sort by compression level in reverse order
-     * files.sort(Comparators.reversedComparingByte(File::getCompressionLevel));
+     * record DataPacket(byte priority) {}
+     * List<DataPacket> packets = new ArrayList<>(List.of(
+     *     new DataPacket((byte) 2), new DataPacket((byte) 7)));
+     * packets.sort(Comparators.reversedComparingByte(DataPacket::priority));
+     * // Priorities are now 7, 2
      * }</pre>
      *
      * @param <T> the type of objects to compare
@@ -2592,12 +2163,11 @@ public final class Comparators {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * List<Product> products = getProducts();
-     * // Sort products by quantity in reverse order (highest quantity first)
-     * products.sort(Comparators.reversedComparingShort(Product::getQuantity));
-     *
-     * // Sort by year in reverse order (newest first)
-     * records.sort(Comparators.reversedComparingShort(Record::getYear));
+     * record Product(short quantity) {}
+     * List<Product> products = new ArrayList<>(List.of(
+     *     new Product((short) 20), new Product((short) 120)));
+     * products.sort(Comparators.reversedComparingShort(Product::quantity));
+     * // Quantities are now 120, 20
      * }</pre>
      *
      * @param <T> the type of objects to compare
@@ -2648,12 +2218,8 @@ public final class Comparators {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * List<Transaction> transactions = getTransactions();
-     * // Sort transactions by timestamp (newest first)
-     * transactions.sort(Comparators.reversedComparingLong(Transaction::getTimestamp));
-     *
-     * // Sort files by size (largest first)
-     * files.sort(Comparators.reversedComparingLong(File::getSize));
+     * List<File> files = new ArrayList<>(List.of(new File("a.txt"), new File("b.txt")));
+     * files.sort(Comparators.reversedComparingLong(File::length));   // Largest first
      * }</pre>
      *
      * @param <T> the type of objects to compare
@@ -2820,10 +2386,7 @@ public final class Comparators {
             final Function<? super T, ? extends K> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        @SuppressWarnings("rawtypes")
-        final Comparator<Comparable> cmp = NULL_FIRST_REVERSED_ORDER;
-
-        return (a, b) -> a == null ? (b == null ? 0 : -1) : (b == null ? 1 : cmp.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
+        return (a, b) -> a == null ? (b == null ? 0 : -1) : (b == null ? 1 : NULL_FIRST_REVERSED_ORDER.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
     }
 
     /**
@@ -2856,10 +2419,7 @@ public final class Comparators {
             final Function<? super T, ? extends K> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        @SuppressWarnings("rawtypes")
-        final Comparator<Comparable> cmp = NULL_LAST_REVERSED_ORDER;
-
-        return (a, b) -> a == null ? (b == null ? 0 : 1) : (b == null ? -1 : cmp.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
+        return (a, b) -> a == null ? (b == null ? 0 : 1) : (b == null ? -1 : NULL_LAST_REVERSED_ORDER.compare(keyExtractor.apply(a), keyExtractor.apply(b)));
     }
 
     /**
@@ -2947,9 +2507,15 @@ public final class Comparators {
     public static <K, V> Comparator<Map.Entry<K, V>> reversedComparingByKey(final Comparator<? super K> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
-        final Comparator<? super K> reversedOrder = reverseOrder(comparator);
-
-        return (a, b) -> reversedOrder.compare(a.getKey(), b.getKey());
+        if (comparator == Comparator.naturalOrder() || comparator == Comparator.reverseOrder()) {
+            // The JDK can supply the opposite singleton directly, including its null diagnostics.
+            return comparingByKey(reverseOrder(comparator));
+        }
+        // Read the entries in encounter order and reverse only the comparison.
+        return (a, b) -> {
+            final K left = a.getKey();
+            return comparator.compare(b.getKey(), left);
+        };
     }
 
     /**
@@ -2983,8 +2549,12 @@ public final class Comparators {
     public static <K, V> Comparator<Map.Entry<K, V>> reversedComparingByValue(final Comparator<? super V> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
-        final Comparator<? super V> reversedOrder = reverseOrder(comparator);
-
-        return (a, b) -> reversedOrder.compare(a.getValue(), b.getValue());
+        if (comparator == Comparator.naturalOrder() || comparator == Comparator.reverseOrder()) {
+            return comparingByValue(reverseOrder(comparator));
+        }
+        return (a, b) -> {
+            final V left = a.getValue();
+            return comparator.compare(b.getValue(), left);
+        };
     }
 }

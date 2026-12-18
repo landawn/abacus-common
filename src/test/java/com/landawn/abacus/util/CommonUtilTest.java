@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.sql.Timestamp;
@@ -62,6 +63,519 @@ import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalInt;
 
 public class CommonUtilTest extends CommonUtilTestSupport {
+
+    @Test
+    public void mergeChecksCombinedRowsBeforeExpandingRepeatedDatasets() {
+        final Map<String, Object> properties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        properties.put("Source", "empty");
+        final Dataset empty = N.newEmptyDataset(List.of("id"), properties);
+        final Collection<Dataset> manyEmpty = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, empty));
+        final Dataset merged = N.merge(manyEmpty, true);
+        assertEquals(0, merged.size());
+        assertEquals(List.of("id"), merged.columnNames());
+        assertEquals("empty", merged.getProperties().get("SOURCE"));
+        assertNotSame(empty, merged);
+
+        final Dataset rows = N.newDataset("id", List.of(2, 3));
+        assertThrows(IllegalArgumentException.class, () -> N.merge(Collections.nCopies(Integer.MAX_VALUE / 2, rows)));
+        assertEquals("null element is found in datasets",
+                assertThrows(IllegalArgumentException.class, () -> N.merge(Collections.nCopies(Integer.MAX_VALUE, null), true)).getMessage());
+
+        final Multiset<Dataset> inputs = new Multiset<>(LinkedHashMap.class);
+        inputs.add(empty, Integer.MAX_VALUE);
+        inputs.add(rows, 3);
+        inputs.add(N.newDataset("tag", List.of("end")), 2);
+        final Dataset combined = N.merge(inputs);
+        assertEquals(Arrays.asList(2, 3, 2, 3, 2, 3, null, null), combined.getColumn("id"));
+        assertEquals(Arrays.asList(null, null, null, null, null, null, "end", "end"), combined.getColumn("tag"));
+        assertThrows(IllegalArgumentException.class, () -> N.merge(inputs, true));
+    }
+
+    @Test
+    public void compactDatasetMergesPreservePropertyComparatorCalls() {
+        final LongAdder calls = new LongAdder();
+        final Map<String, Object> properties = new TreeMap<>((left, right) -> {
+            calls.increment();
+            return String.CASE_INSENSITIVE_ORDER.compare(left, right);
+        });
+        properties.put("Source", "first");
+        final Dataset first = N.newEmptyDataset(List.of("x"), properties);
+        final Dataset later = N.newEmptyDataset(List.of("x", "y"), Map.of("source", "last"));
+        final Multiset<Dataset> inputs = new Multiset<>(LinkedHashMap.class);
+        inputs.add(first, 2);
+        inputs.add(later, 3);
+
+        calls.reset();
+        final Dataset expected = N.merge(List.of(first, first, later, later, later));
+        final long expectedCalls = calls.sumThenReset();
+        final Dataset result = N.merge(inputs);
+        assertTrue(expectedCalls > 0);
+        assertEquals(expectedCalls, calls.sum());
+        assertEquals(expected.getProperties(), result.getProperties());
+        assertEquals("last", result.getProperties().get("SOURCE"));
+    }
+
+    @Test
+    public void nullChecksHandleRepeatedReferencesWithoutExpandingTheList() {
+        for (final int count : new int[] { 0, 1, Integer.MAX_VALUE }) {
+            for (final Object value : new Object[] { null, "value" }) {
+                final List<Object> copies = Collections.nCopies(count, value);
+                for (final List<Object> list : List.of(copies, ImmutableList.wrap(copies).reversed(), ImmutableList.copyOf(copies))) {
+                    final boolean containsNull = count != 0 && value == null;
+                    assertEquals(containsNull, N.anyNull(list));
+                    assertEquals(count == 0 || value == null, N.allNull(list));
+                    if (containsNull) {
+                        final var ex = assertThrows(IllegalArgumentException.class, () -> N.checkElementNotNull(list, "items"));
+                        assertEquals("null element is found in items", ex.getMessage());
+                    } else {
+                        assertDoesNotThrow(() -> N.checkElementNotNull(list, "items"));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void nullChecksKeepTheEncounterAndShortCircuitBehaviorOfCustomSources() {
+        final HashSet<String> values = new LinkedHashSet<>() {
+            @Override
+            public boolean contains(final Object ignored) {
+                throw new AssertionError("Only exact JDK sets may use contains(null)");
+            }
+        };
+        values.add("one");
+        values.add(null);
+        assertTrue(N.anyNull(values));
+        assertFalse(N.allNull(values));
+        assertThrows(IllegalArgumentException.class, () -> N.checkElementNotNull(values, "items"));
+        values.remove(null);
+        assertFalse(N.anyNull(values));
+        assertDoesNotThrow(() -> N.checkElementNotNull(values, "items"));
+
+        final Iterator<String> it = Arrays.asList("one", null, "two", "three").iterator();
+        final Iterable<String> remaining = () -> it;
+        assertTrue(N.anyNull(remaining));
+        assertFalse(N.allNull(remaining));
+        assertEquals("three", it.next());
+    }
+
+    @Test
+    public void multisetMembershipUsesOnlyVisibleKeys() {
+        final Map<String, MutableInt> backing = new LinkedHashMap<>();
+        final Multiset<String> values = new Multiset<>(() -> backing);
+        // The occurrence iterator ignores nonpositive counters in a caller-supplied backing map.
+        backing.put("missing", MutableInt.of(-1));
+        backing.put(null, MutableInt.of(0));
+        values.add("seen", Integer.MAX_VALUE);
+
+        assertEquals("seen", N.firstNonEmpty(values).get());
+        assertEquals("seen", N.firstNonBlank(values).get());
+        assertFalse(N.anyNull(values));
+        assertFalse(N.anyEmpty(values));
+        assertFalse(N.anyBlank(values));
+        assertDoesNotThrow(() -> N.checkElementNotNull(values, "values"));
+        assertEquals(Set.of("seen"), N.newHashSet(values));
+        assertEquals(List.of("seen"), new ArrayList<>(N.newLinkedHashSet(values)));
+        assertEquals(Set.of("seen"), N.newTreeSet(values));
+        assertEquals(Set.of("seen"), N.newConcurrentHashSet(values));
+        assertTrue(N.equalsByKeys(Map.of("seen", 1), Map.of("seen", 1, "missing", 2), values));
+
+        backing.get("seen").setValue(0);
+        assertEquals("fallback", N.firstNonBlankOrDefault(values, "fallback"));
+        assertTrue(N.allNull(values));
+        assertTrue(N.allEmpty(values));
+        assertTrue(N.allBlank(values));
+        assertTrue(N.containsSameElements(values, Collections.emptyList()));
+    }
+
+    @Test
+    public void multisetLookupsIgnoreNonpositiveBackingCounters() {
+        final Map<String, MutableInt> backing = new LinkedHashMap<>();
+        backing.put("invalid", MutableInt.of(-1));
+        backing.put("zero", MutableInt.of(0));
+        backing.put("a", MutableInt.of(64));
+        backing.put("absent", MutableInt.of(0));
+        backing.put("b", MutableInt.of(1));
+        final Multiset<String> values = new Multiset<>(backing);
+
+        assertEquals("a", N.getElement(values, 63));
+        assertEquals("b", N.getElement(values, 64L));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.getElement(values, 65));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.getElement(values, Long.MAX_VALUE));
+        assertEquals(64, N.indexOf(values, "b"));
+        assertEquals(-1, N.indexOf(values, "absent"));
+        assertEquals(63, N.lastIndexOf(values, "a"));
+        assertEquals(-1, N.lastIndexOf(values, "absent"));
+        assertEquals(64, N.findLastIndex(values, "b"::equals).getAsInt());
+    }
+
+    @Test
+    public void multisetSortingAndExtremaUseVisibleOccurrences() {
+        final Map<Integer, MutableInt> backing = new LinkedHashMap<>();
+        backing.put(2, MutableInt.of(2));
+        backing.put(0, MutableInt.of(0));
+        backing.put(9, MutableInt.of(-1));
+        backing.put(3, MutableInt.of(1));
+        final Multiset<Integer> values = new Multiset<>(backing);
+
+        assertTrue(N.isSorted(values));
+        assertTrue(N.isSorted(values, 1, 3));
+        assertArrayEquals(new int[] { 0, 1 }, N.indicesOfMin(values));
+        assertArrayEquals(new int[] { 2 }, N.indicesOfMax(values));
+    }
+
+    @Test
+    public void multisetEqualitySkipsInvisibleKeysAtAnyTotal() {
+        final Map<Integer, MutableInt> backing = new LinkedHashMap<>();
+        backing.put(-1, MutableInt.of(-3));
+        backing.put(0, MutableInt.of(0));
+        backing.put(1, MutableInt.of(2));
+        final Multiset<Integer> values = new Multiset<>(backing);
+        final Multiset<Integer> expected = Multiset.of(1, 1);
+
+        assertTrue(N.containsSameElements(expected, values));
+        assertTrue(N.containsSameElements(values, expected));
+        values.add(2, Integer.MAX_VALUE);
+        expected.add(2, Integer.MAX_VALUE);
+        assertTrue(N.containsSameElements(expected, values));
+        assertTrue(N.containsSameElements(values, expected));
+    }
+
+    @Test
+    public void multisetMembershipRetainsEqualObjectsFromDistinctRuns() {
+        final Map<String, MutableInt> backing = new java.util.IdentityHashMap<>();
+        final String first = new String("same");
+        final String second = new String("same");
+        backing.put(first, MutableInt.of(1));
+        backing.put(second, MutableInt.of(2));
+        backing.put(new String("same"), MutableInt.of(0));
+
+        final IdentityHashSet<String> keys = new IdentityHashSet<>(new Multiset<>(backing));
+        assertEquals(2, keys.size());
+        assertTrue(keys.contains(first));
+        assertTrue(keys.contains(second));
+    }
+
+    @Test
+    public void iteratorLookupCommitsOnlyTheRequestedPrefix() {
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add("a", Integer.MAX_VALUE);
+        values.add("b", 2);
+        final Iterator<String> iter = values.iterator();
+        assertEquals("b", N.getElement(iter, (long) Integer.MAX_VALUE));
+        assertEquals("b", iter.next());
+        assertFalse(iter.hasNext());
+
+        final List<Integer> seen = new ArrayList<>();
+        final ObjIterator<Integer> mapped = ObjIterator.of(1, 2, 3).map(value -> {
+            seen.add(value);
+            return value * 2;
+        });
+        assertEquals(4, N.getElement(mapped, 1L).intValue());
+        assertEquals(List.of(1, 2), seen);
+        assertEquals(6, mapped.next().intValue());
+    }
+
+    @Test
+    public void extremeIndicesRememberTheComparedValueWhenAComparatorChangesTheSlot() {
+        final Integer[] values = { 3, 1, 2 };
+        assertArrayEquals(new int[] { 1 }, N.indicesOfMin(values, (left, right) -> {
+            values[1] = 10;
+            return Integer.compare(left, right);
+        }));
+        assertArrayEquals(new int[] { 1 }, N.indicesOfMax(values, (left, right) -> {
+            values[1] = 1;
+            return Integer.compare(left, right);
+        }));
+    }
+
+    @Test
+    public void steppedCopiesHandleMinimumStrideAndInclusiveReverseStart() {
+        assertArrayEquals(new int[] { 3 }, N.copyOfRange(new int[] { 1, 2, 3 }, 2, -1, Integer.MIN_VALUE));
+        assertEquals(List.of(3), N.copyOfRange(new LinkedList<>(List.of(1, 2, 3)), 2, -1, Integer.MIN_VALUE));
+        assertEquals("c", N.copyOfRange("abc", 2, -1, Integer.MIN_VALUE));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.copyOfRange("abc", 3, -1, -1));
+        assertEquals(0, N.copyOfRange(new String[0], -1, -1, -1, String[].class).length);
+    }
+
+    @Test
+    public void repeatedListsRejectUnsupportedBackingArraySizesBeforeAllocation() {
+        assertThrows(IllegalArgumentException.class, () -> N.repeat("x", Integer.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> N.repeatElements(List.of("x"), Integer.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> N.repeatElementsToSize(List.of("x"), Integer.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> N.cycle(List.of("x"), Integer.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> N.cycleToSize(List.of("x"), Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void arrayBackedGrowthFailsBeforePaddingOrReplacing() {
+        for (final List<Integer> values : List.of(new ArrayList<>(List.of(1, 2)), new java.util.concurrent.CopyOnWriteArrayList<>(List.of(1, 2)))) {
+            assertThrows(IndexOutOfBoundsException.class, () -> N.fill(values, -1, Integer.MAX_VALUE, 7));
+            assertThrows(ArithmeticException.class, () -> N.fill(values, 1, Integer.MAX_VALUE, 7));
+            assertThrows(ArithmeticException.class, () -> N.fill(values, 3, Integer.MAX_VALUE, 7));
+            assertThrows(ArithmeticException.class, () -> N.padLeft(values, Integer.MAX_VALUE, 7));
+            assertThrows(ArithmeticException.class, () -> N.padRight(values, Integer.MAX_VALUE, 7));
+            assertEquals(List.of(1, 2), values);
+        }
+
+        final List<Integer> virtual = Collections.nCopies(Integer.MAX_VALUE, 1);
+        assertFalse(N.padLeft(virtual, Integer.MAX_VALUE, 7));
+        assertFalse(N.padRight(virtual, Integer.MAX_VALUE, 7));
+        N.fill(virtual, Integer.MAX_VALUE, Integer.MAX_VALUE, 7);
+        assertThrows(UnsupportedOperationException.class, () -> N.fill(virtual, Integer.MAX_VALUE - 1, Integer.MAX_VALUE, 7));
+    }
+
+    @Test
+    public void referenceRotationsPreserveSliceBoundariesAndIdentity() {
+        final Object[] values = { "prefix", new String("x"), null, new String("x"), "suffix" };
+        final List<Object> expected = new ArrayList<>(Arrays.asList(values));
+        for (final int distance : new int[] { 1, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, 3, -2 }) {
+            Collections.rotate(expected.subList(1, 4), distance);
+            N.rotate(values, 1, 4, distance);
+            for (int i = 0; i < values.length; i++) {
+                assertSame(expected.get(i), values[i]);
+            }
+        }
+    }
+
+    @Test
+    public void fillCopyOnWriteAppendsPaddingAndReplacesOnlySelectedRange() {
+        final List<Integer> values = new java.util.concurrent.CopyOnWriteArrayList<>(List.of(1, 2, 3));
+        final Iterator<Integer> snapshot = values.iterator();
+        N.fill(values, 1, 5, 9);
+        N.fill(values, 7, 8, 6);
+        assertEquals(Arrays.asList(1, 9, 9, 9, 9, null, null, 6), values);
+        assertEquals(List.of(1, 2, 3), N.firstElements(snapshot, 4));
+    }
+
+    @Test
+    public void minimumRotationDistanceHasTheSameDirectionOnSequentialLists() {
+        final List<Integer> source = java.util.stream.IntStream.range(0, 101).boxed().toList();
+        final List<Integer> actual = new LinkedList<>(source);
+        N.rotate(actual, Integer.MIN_VALUE);
+        for (int i = 0; i < source.size(); i++) {
+            assertEquals(source.get(i), actual.get(Math.floorMod(i + Integer.MIN_VALUE, source.size())));
+        }
+    }
+
+    @Test
+    public void arrayFindLastReturnsTheValuePassedToThePredicate() {
+        final String[] source = { "first", "last" };
+        assertEquals("last", N.findLast(source, value -> {
+            source[1] = null;
+            return true;
+        }).get());
+        assertEquals("first", N.findLastNonNull(source, value -> {
+            source[0] = null;
+            return true;
+        }).get());
+    }
+
+    @Test
+    public void primitiveComparisonsAndIteratorTerminationAreIndependentOfThresholds() {
+        for (final int size : new int[] { 1000, 1001 }) {
+            final byte[] first = new byte[size];
+            final byte[] second = new byte[size];
+            first[size - 1] = Byte.MIN_VALUE;
+            second[size - 1] = Byte.MAX_VALUE;
+            assertEquals(-1, N.compare(first, second));
+            assertEquals(1, N.compare(second, 0, first, 0, size));
+            assertEquals(size - 1, N.mismatch(first, second));
+            assertEquals(size - 2, N.mismatch(first, 1, second, 1, size - 1));
+        }
+
+        final Iterator<Integer> empty = new Iterator<>() {
+            private boolean finished;
+
+            @Override
+            public boolean hasNext() {
+                assertFalse(finished);
+                finished = true;
+                return false;
+            }
+
+            @Override
+            public Integer next() {
+                throw new AssertionError();
+            }
+        };
+        assertTrue(N.compare(empty, List.of(1).iterator()) < 0);
+    }
+
+    @Test
+    public void bulkCopiesKeepInputPrivateEvenForAnArrayListSubclass() {
+        final String[] values = Collections.nCopies(32, "x").toArray(String[]::new);
+        final List<String> output = N.toCollection(values, ArrayList::new);
+        output.set(0, "y");
+        assertEquals("x", values[0]);
+        values[1] = "z";
+        assertEquals("x", output.get(1));
+
+        final List<String> custom = N.toCollection(values, size -> new ArrayList<String>(size) {
+            @Override
+            public boolean addAll(final Collection<? extends String> elements) {
+                elements.toArray()[0] = null;
+                return super.addAll(elements);
+            }
+        });
+        assertEquals("x", values[0]);
+        assertEquals(Arrays.asList(values), custom);
+    }
+
+    @Test
+    public void inferredRowsAndMergesTraverseTheirSourcesOnce() {
+        final Collection<Map<String, Integer>> rows = new AbstractCollection<>() {
+            private int generation;
+
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Iterator<Map<String, Integer>> iterator() {
+                return List.of(Map.of("id", ++generation), Map.of("id", ++generation)).iterator();
+            }
+        };
+        assertEquals(List.of(1, 2), N.newDataset(rows).getColumn("id"));
+
+        final Collection<Dataset> inputs = new AbstractCollection<>() {
+            private int generation;
+
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Iterator<Dataset> iterator() {
+                return List.of(N.newDataset("id", List.of(++generation)), N.newDataset("id", List.of(++generation))).iterator();
+            }
+        };
+        assertEquals(List.of(1, 2), N.merge(inputs, true).getColumn("id"));
+    }
+
+    @Test
+    public void shortIteratorTerminatesArrayAtTheLastCopiedValueAndCannotTruncateARow() {
+        final Collection<String> values = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 4;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return List.of("a", "b").iterator();
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> N.newDataset(List.of("a", "b", "c", "d"), List.of(values)));
+        // A Class requests an exact-size result. A caller-supplied buffer can retain a null-terminated tail.
+        assertArrayEquals(new String[] { "a", "b" }, N.toArray(values, String[].class));
+        assertArrayEquals(new String[] { "a", "b" }, N.toArray(values, 0, values.size(), String[].class));
+        assertArrayEquals(new String[] { "a", "b", null, null }, N.toArray(values, String[]::new));
+        final String[] destination = { "x", "x", "x", "x" };
+        assertSame(destination, N.toArray(values, 1, 4, destination));
+        assertArrayEquals(new String[] { "b", null, "x", "x" }, destination);
+        assertArrayEquals(new String[] { "b" }, N.toArray(values, 1, 4, String[].class));
+        assertArrayEquals(new Object[] { "b" }, N.toArray(values, 1, 4));
+        assertArrayEquals(new String[] { "b", null, null }, N.toArray(values, 1, 4, String[]::new));
+    }
+
+    @Test
+    public void arrayDequeCapacityMustBeNonnegative() {
+        assertThrows(IllegalArgumentException.class, () -> N.newArrayDeque(-1));
+        final Deque<Integer> deque = N.newArrayDeque(0);
+        deque.add(42);
+        assertEquals(42, deque.remove());
+    }
+
+    @Test
+    public void equalsByKeysAcceptsAccessOrderedViews() {
+        final Map<String, String> ordered = new LinkedHashMap<>(4, 0.75f, true);
+        ordered.put("a", "a");
+        ordered.put("b", "b");
+        ordered.put("c", "c");
+        final Map<String, String> copy = new HashMap<>(ordered);
+
+        assertTrue(N.equalsByKeys(ordered, copy, ordered.keySet()));
+        assertTrue(N.equalsByKeys(copy, ordered, ordered.values()));
+        copy.remove("c");
+        assertFalse(N.equalsByKeys(copy, Collections.unmodifiableMap(ordered), ordered.keySet()));
+    }
+
+    @Test
+    public void equalOneShotViewsDoNotAdvanceTheirSharedIterator() {
+        final Iterator<String> shared = List.of("a", "b", "c").iterator();
+        final Iterable<String> left = () -> shared;
+        final Iterable<String> right = () -> shared;
+        assertTrue(N.equalsEverything(left, right));
+        assertEquals("a", shared.next());
+    }
+
+    @Test
+    public void deepArrayDispatchPreservesNestedTypesAndCycleHandling() {
+        final Object[] values = { new boolean[] { true }, new char[] { 'a' }, new byte[] { -1 }, new short[] { 2 }, new int[] { 3 }, new long[] { 4 },
+                new float[] { -0.0f }, new double[] { Double.NaN }, new String[] { "x", null } };
+        for (final Object a : values) {
+            assertEquals(Arrays.deepHashCode(new Object[] { a }) - 31, N.deepHashCode(a));
+            assertEquals(N.toString(a), N.deepToString(a));
+        }
+        assertEquals(Arrays.deepHashCode(values), N.deepHashCode((Object) values));
+        assertEquals(Arrays.deepToString(values), N.deepToString((Object) values));
+
+        final Object[] cycle = { values, values, null };
+        cycle[2] = cycle;
+        assertEquals(Arrays.deepToString(cycle), N.deepToString(cycle));
+    }
+
+    @Test
+    public void asciiCharacterStringsShareInstancesAndMatchTheJdk() {
+        for (char ch = 0; ch <= 128; ch++) {
+            final String text = N.stringOf(ch);
+            assertEquals(String.valueOf(ch), text);
+            if (ch < 128) {
+                assertSame(text, N.stringOf(ch));
+            }
+        }
+    }
+
+    @Test
+    public void integerStringsAndParsingAgreeAcrossCacheBoundaries() throws IOException {
+        for (int i = -1002; i <= 10002; i++) {
+            final String text = Integer.toString(i);
+            assertEquals(text, N.stringOf(i));
+            assertEquals(text, N.stringOf((long) i));
+            assertEquals(text, N.stringOf((short) i));
+            if (i >= -1000 && i <= 10000) {
+                assertSame(N.stringOf(i), N.stringOf((long) i));
+                assertSame(N.stringOf(i), N.stringOf((short) i));
+            }
+            assertEquals(i, Numbers.toInt(text));
+            assertEquals(i, Numbers.parseLongOrElse(text, Long.MIN_VALUE));
+        }
+
+        final java.io.StringWriter out = new java.io.StringWriter();
+        try (BufferedWriter writer = new BufferedWriter(out)) {
+            writer.writeInt(-1000);
+            writer.write(10000L);
+            writer.writeInt(-1001);
+            writer.write(10001L);
+        }
+        assertEquals("-100010000-100110001", out.toString());
+    }
+
+    @Test
+    public void shortIntegerTokensRetainRadixAndOverflowRules() {
+        assertEquals(0xFFF_FFFF_FFFF_FFFFL, Numbers.toLong("0xfffffffffffffff"));
+        assertEquals(-0xFFF_FFFF_FFFF_FFFFL, Numbers.toLong("-#fffffffffffffff"));
+        assertEquals(0x1000_0000_0000_0000L, Numbers.toLong("0x1000000000000000"));
+        assertEquals(Integer.MIN_VALUE, Numbers.toInt("-0x80000000"));
+        assertThrows(ArithmeticException.class, () -> Numbers.toInt("0x80000000"));
+        assertThrows(ArithmeticException.class, () -> Numbers.toByte("-129"));
+        assertThrows(NumberFormatException.class, () -> Numbers.toInt("0x12z"));
+        assertEquals(17, Numbers.parseIntOrElse("123456789012345", 17));
+        assertFalse(Numbers.tryParseLong("0x12345678901234z").isPresent());
+    }
 
     // Anonymous containers are rejected rather than substituted or recreated with initializer data. Anonymous beans
     // retain their runtime type and existing initialization/copy behavior.
@@ -320,6 +834,57 @@ public class CommonUtilTest extends CommonUtilTestSupport {
     }
 
     @Test
+    void groupedFrequencyLookupAlsoAppliesBelowTheSaturatedSize() {
+        final class Key {
+            private int hashes;
+
+            @Override
+            public int hashCode() {
+                assertTrue(++hashes < 50, "matched each identical occurrence separately");
+                return 17;
+            }
+        }
+
+        final Key key = new Key();
+        final ImmutableCollection<Key> copies = ImmutableCollection.wrap(Collections.nCopies(100_000, key));
+        final Multiset<Key> counts = new Multiset<>();
+        counts.add(key, 100_000);
+        final ImmutableCollection<Key> wrapped = ImmutableCollection.wrap(counts);
+        assertTrue(N.containsSameElements(copies, wrapped));
+        assertTrue(N.containsSameElements(wrapped, copies));
+        assertTrue(N.containsSameElements(copies, ImmutableCollection.wrap(Collections.nCopies(100_000, key))));
+        counts.remove(key);
+        assertFalse(N.containsSameElements(wrapped, copies));
+    }
+
+    @Test
+    void primitiveFrequenciesIgnoreMatchingEndsWithoutLosingSpecialValues() {
+        final int n = 8192;
+        final int middle = n / 2;
+        final int[] left = new int[n];
+        final int[] right = new int[n];
+        left[middle] = right[middle + 2] = Integer.MIN_VALUE;
+        right[middle] = left[middle + 2] = Integer.MAX_VALUE;
+        assertTrue(N.containsSameElements(left, right));
+        right[middle + 1] = 1;
+        assertFalse(N.containsSameElements(left, right));
+
+        final short[] a = new short[n];
+        final short[] b = new short[n];
+        a[middle] = b[middle + 1] = Short.MAX_VALUE;
+        assertTrue(N.containsSameElements(a, b));
+        b[middle + 1] = 0;
+        assertFalse(N.containsSameElements(a, b));
+
+        final float[] positive = { Float.NaN, 1f, -0f, 0f, Float.NaN };
+        final float[] swapped = { Float.intBitsToFloat(0x7fc00001), 1f, 0f, -0f, Float.intBitsToFloat(0x7fc00002) };
+        assertTrue(N.containsSameElements(positive, swapped));
+        swapped[3] = 0f;
+        assertFalse(N.containsSameElements(positive, swapped));
+        assertTrue(N.containsSameElements(new double[] { 0d, -0d, Double.NaN }, new double[] { -0d, 0d, Double.NaN }));
+    }
+
+    @Test
     public void testContainsSameElements_FloatDouble_NaNAndSignedZero() {
         assertTrue(CommonUtil.containsSameElements(new float[] { Float.NaN, 1.0f }, new float[] { 1.0f, Float.NaN }));
         assertFalse(CommonUtil.containsSameElements(new float[] { 0.0f }, new float[] { -0.0f }));
@@ -531,6 +1096,30 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         assertFalse(CommonUtil.emptyListIterator().hasNext());
         assertNotNull(CommonUtil.emptyInputStream());
         assertTrue(CommonUtil.emptyDataset().isEmpty());
+    }
+
+    @Test
+    public void emptyInputStreamRemainsReusableAfterClose() throws IOException {
+        final InputStream empty = N.emptyInputStream();
+        assertTrue(empty.markSupported());
+        empty.mark(4);
+        assertEquals(0, empty.available());
+        assertEquals(0, empty.skip(Long.MAX_VALUE));
+        assertEquals(0, empty.skip(-1));
+        empty.reset();
+        empty.close();
+
+        assertSame(empty, N.emptyInputStream());
+        assertEquals(-1, empty.read());
+        assertEquals(0, empty.read(new byte[1], 1, 0));
+        assertEquals(-1, empty.read(new byte[1]));
+        assertThrows(IndexOutOfBoundsException.class, () -> empty.read(new byte[1], 1, 1));
+        assertSame(N.EMPTY_BYTE_ARRAY, empty.readAllBytes());
+        assertThrows(java.io.EOFException.class, () -> empty.skipNBytes(1));
+        assertThrows(NullPointerException.class, () -> empty.transferTo(null));
+        final java.io.ByteArrayOutputStream target = new java.io.ByteArrayOutputStream();
+        assertEquals(0, empty.transferTo(target));
+        assertEquals(0, target.size());
     }
 
     @Test
@@ -1251,12 +1840,12 @@ public class CommonUtilTest extends CommonUtilTestSupport {
     }
 
     @Test
-    public void reviewFixes20260906_toStringOfASelfReferentialCollectionIsNotCycleSafe() {
+    public void reviewFixes20260906_toStringMarksASelfReferentialCollection() {
         final java.util.List<Object> cyclic = new java.util.ArrayList<>();
         cyclic.add("a");
         cyclic.add(cyclic);
         assertEquals("[a, (this Collection)]", cyclic.toString());
-        assertThrows(StackOverflowError.class, () -> CommonUtil.toString(cyclic));
+        assertEquals("[a, (this Collection)]", CommonUtil.toString(cyclic));
         assertEquals("[[a, (this Collection)]]", CommonUtil.deepToString(new Object[] { cyclic }));
     }
 
@@ -1517,6 +2106,95 @@ public class CommonUtilTest extends CommonUtilTestSupport {
     }
 
     @Test
+    void repeatedScalarsKeepTheirOrderAndTheirRecursiveHash() {
+        final int size = Integer.MAX_VALUE;
+        final List<String> values = Collections.nCopies(size, new String("same"));
+        final List<String> reversed = ImmutableList.wrap(Collections.nCopies(size, "same")).reversed();
+        final Multiset<String> grouped = new Multiset<>(LinkedHashMap.class);
+        grouped.add("same", size);
+        final long expected = hashCopies(1, "same", size);
+
+        for (final Collection<String> other : List.of(values, reversed, grouped)) {
+            assertTrue(N.equalsInOrder(grouped, other));
+            assertTrue(N.equalsEverything(values, other));
+            assertEquals(expected, N.hashCodeEverything(other));
+        }
+
+        // Both sizes saturate at the same value, but one iterator has another run.
+        grouped.add(null, size);
+        assertFalse(N.equalsInOrder(grouped, values));
+        assertFalse(N.equalsEverything(values, grouped));
+        assertEquals(hashCopies(expected, null, size), N.hashCodeEverything(grouped));
+    }
+
+    @Test
+    void recursiveHashCombinesRunsWhoseTotalExceedsLong() {
+        final long copies = Long.MAX_VALUE;
+        final ObjIterator<Integer> source = Iterators.concat(Iterators.repeat(Integer.MIN_VALUE, copies), Iterators.repeat(null, copies), ObjIterator.of(1, 2));
+        final long prefix = hashCopies(hashCopies(1, Integer.MIN_VALUE, copies), null, copies);
+        assertEquals(31 * (31 * prefix + N.hashCodeEverything(1)) + N.hashCodeEverything(2), N.hashCodeEverything(source));
+        assertFalse(source.hasNext());
+
+        for (int size = 0; size < 70; size++) {
+            final List<String> repeated = Collections.nCopies(size, "v");
+            assertEquals(N.hashCodeEverything(new ArrayList<>(repeated)), N.hashCodeEverything(repeated));
+        }
+    }
+
+    private static long hashCopies(final long initial, final Object value, final long count) {
+        // Retain a factor of 30 in the modulus so the geometric sum can be divided exactly.
+        final BigInteger divisor = BigInteger.valueOf(30);
+        final BigInteger power = BigInteger.valueOf(31).modPow(BigInteger.valueOf(count), divisor.shiftLeft(Long.SIZE));
+        final long sum = power.subtract(BigInteger.ONE).divide(divisor).longValue();
+        return power.longValue() * initial + sum * N.hashCodeEverything(value);
+    }
+
+    @Test
+    void repeatedValuesStillVisitUserMethodsAndEnumContainers() {
+        class Key {
+            private int comparisons;
+            private int hashes;
+
+            @Override
+            public boolean equals(final Object other) {
+                return other instanceof Key && ++comparisons < 4;
+            }
+
+            @Override
+            public int hashCode() {
+                return ++hashes;
+            }
+        }
+
+        final Key key = new Key();
+        final List<Key> repeated = Collections.nCopies(17, key);
+        assertFalse(N.equalsInOrder(repeated, Collections.nCopies(17, new Key())));
+        assertEquals(4, key.comparisons);
+        final long actual = N.hashCodeEverything(repeated);
+        assertEquals(17, key.hashes);
+        assertEquals(N.hashCodeEverything(new ArrayList<>(Collections.nCopies(17, new Key()))), actual);
+
+        enum Values implements Iterable<Integer> {
+            FIRST, SECOND;
+
+            private int reads;
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return List.of(++reads).iterator();
+            }
+        }
+
+        Values.FIRST.reads = Values.SECOND.reads = 0;
+        assertTrue(N.equalsEverything(Collections.nCopies(17, Values.FIRST), Collections.nCopies(17, Values.SECOND)));
+        assertEquals(17, Values.FIRST.reads);
+        assertEquals(17, Values.SECOND.reads);
+        assertEquals(N.hashCodeEverything(Collections.nCopies(17, Values.FIRST)), N.hashCodeEverything(Collections.nCopies(17, Values.SECOND)));
+        assertEquals(34, Values.FIRST.reads);
+        assertEquals(34, Values.SECOND.reads);
+    }
+
+    @Test
     public void testEqualsEverything() {
         final Map<String, Integer> m1 = new HashMap<>();
         m1.put("a", 1);
@@ -1697,6 +2375,45 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         assertTrue(fromNullIter.isEmpty());
 
         assertTrue(CommonUtil.toReversedList(new ArrayList<String>()).isEmpty());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void defaultMapHintsCannotHideLaterKeyFailures() {
+        final List<String> repeated = Collections.nCopies(Integer.MAX_VALUE, "x");
+        final Multiset<String> many = new Multiset<>();
+        many.add("x", Integer.MAX_VALUE);
+        final List<String> lazy = new java.util.AbstractList<>() {
+            @Override
+            public String get(final int index) {
+                return "x";
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        for (final Collection<String> source : List.of(repeated, ImmutableList.wrap(repeated).reversed(), many, lazy)) {
+            final int[] calls = { 0 };
+            final IllegalArgumentException failure = new IllegalArgumentException("second key");
+            final java.util.function.Function<String, Integer> key = value -> {
+                if (++calls[0] == 2) {
+                    throw failure;
+                }
+                return 1;
+            };
+            assertSame(failure, assertThrows(IllegalArgumentException.class, () -> N.toMap(source, key)));
+            calls[0] = 0;
+            assertSame(failure, assertThrows(IllegalArgumentException.class, () -> N.newHashMap(source, key)));
+            calls[0] = 0;
+            assertSame(failure, assertThrows(IllegalArgumentException.class, () -> N.newLinkedHashMap(source, key)));
+            calls[0] = 0;
+            assertSame(failure, assertThrows(IllegalArgumentException.class, () -> N.toMap(source, key, value -> value, size -> {
+                assertEquals(Integer.MAX_VALUE, size);
+                return new LinkedHashMap<>();
+            })));
+        }
     }
 
     @Test
@@ -2732,9 +3449,7 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         assertEquals(2 + 4, steps[0]);
     }
 
-    // Iterates 2^31 elements per comparison (tens of seconds), so it stays out of the unit suite.
     @Test
-    @org.junit.jupiter.api.Tag("slow-test")
     public void testContainsSameElements_exactTotalAgainstSaturatedSize() {
         final Multiset<String> abacus = new Multiset<>();
         abacus.setCount("a", Integer.MAX_VALUE);
@@ -2753,7 +3468,126 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         guava.remove("b");
         assertFalse(CommonUtil.containsSameElements(abacus, guava));
         assertFalse(CommonUtil.containsSameElements(guava, abacus));
+    }
 
+    @Test
+    void saturatedGuavaCountsCompareEveryFrequency() {
+        final com.google.common.collect.Multiset<String> left = com.google.common.collect.LinkedHashMultiset.create();
+        left.add("a", Integer.MAX_VALUE);
+        left.add("b", Integer.MAX_VALUE);
+        final com.google.common.collect.Multiset<String> right = com.google.common.collect.HashMultiset.create(left);
+        assertTrue(CommonUtil.containsSameElements(left, right));
+        assertTrue(CommonUtil.containsSameElements(right, com.google.common.collect.ImmutableMultiset.copyOf(left)));
+
+        right.remove("b");
+        right.add("c");
+        assertFalse(CommonUtil.containsSameElements(right, left));
+        assertFalse(CommonUtil.containsSameElements(left, right));
+
+        right.remove("c");
+        right.add(null);
+        left.remove("b");
+        left.add(null);
+        assertTrue(CommonUtil.containsSameElements(right, left));
+        assertTrue(CommonUtil.containsSameElements(left, right));
+    }
+
+    @Test
+    void guavaComparisonPreservesCustomIterationAndHashCalls() {
+        final class Key {
+            int hashes;
+
+            @Override
+            public int hashCode() {
+                hashes++;
+                return 0;
+            }
+        }
+
+        final Key key = new Key();
+        final com.google.common.collect.Multiset<Object> wrapped = com.google.common.collect.LinkedHashMultiset.create();
+        wrapped.add(key, 3);
+        wrapped.add("surplus");
+        wrapped.add("tail", Integer.MAX_VALUE);
+        final Multiset<Object> required = Multiset.create(List.of(key, key, key));
+        required.add("tail", Integer.MAX_VALUE);
+
+        // Use an opaque collection with the same prefix to establish the normal
+        // number of hash callbacks without expanding the rest of the input.
+        final Collection<Object> ordinary = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Iterator<Object> iterator() {
+                return wrapped.iterator();
+            }
+        };
+        key.hashes = 0;
+        assertFalse(CommonUtil.containsSameElements(required, ordinary));
+        final int expected = key.hashes;
+        key.hashes = 0;
+        assertFalse(CommonUtil.containsSameElements(required, wrapped));
+        assertEquals(expected, key.hashes);
+        assertTrue(expected >= 3);
+
+        final int[] reads = { 0 };
+        final com.google.common.collect.Multiset<Object> view = new com.google.common.collect.ForwardingMultiset<>() {
+            @Override
+            protected com.google.common.collect.Multiset<Object> delegate() {
+                return wrapped;
+            }
+
+            @Override
+            public Iterator<Object> iterator() {
+                reads[0]++;
+                return List.<Object> of("wrong").iterator();
+            }
+        };
+        assertFalse(CommonUtil.containsSameElements(required, view));
+        assertEquals(1, reads[0]);
+    }
+
+    @Test
+    void compactInputsPreserveOrderAndRepresentativesAboveTheListLimit() {
+        final String first = new String("equal");
+        final String second = new String("equal");
+        final com.google.common.collect.Multiset<String> left = com.google.common.collect.LinkedHashMultiset.create();
+        left.add("common", Integer.MAX_VALUE);
+        left.add("tail", Integer.MAX_VALUE);
+        left.add(first);
+        left.add("left");
+        final Multiset<String> right = new Multiset<>(LinkedHashMap.class);
+        right.add("common", Integer.MAX_VALUE);
+        right.add("tail", Integer.MAX_VALUE);
+        right.add(second);
+        right.add("right");
+
+        assertEquals(List.of("left"), N.difference(left, right));
+        assertEquals(List.of("right"), N.difference(right, left));
+        assertEquals(List.of("left", "right"), N.symmetricDifference(left, right));
+        assertEquals(List.of("right", "left"), N.symmetricDifference(right, left));
+
+        final List<String> small = List.of("left", second);
+        assertSame(first, N.intersection(left, small).getFirst());
+        assertSame(second, N.intersection(small, left).getLast());
+        assertSame(first, N.intersection(List.of(left, right, small)).getFirst());
+        assertFalse(N.isSubCollection(List.of("missing"), left));
+        assertTrue(N.isProperSubCollection(Collections.nCopies(Integer.MAX_VALUE, "tail"), left));
+
+        assertThrows(ArithmeticException.class, () -> N.difference(left, List.of()));
+        assertThrows(ArithmeticException.class, () -> N.difference(left, List.of("other")));
+        assertThrows(ArithmeticException.class, () -> N.symmetricDifference(left, List.of("other")));
+        assertThrows(ArithmeticException.class, () -> N.intersection(left, right));
+        assertThrows(ArithmeticException.class, () -> N.intersection(List.of(left, right, left)));
+    }
+
+    // The custom iterators below must still visit 2^31 elements on each side.
+    @Test
+    @org.junit.jupiter.api.Tag("slow-test")
+    public void saturatedUnknownInputsExhaustBothIterators() {
         // One element occurring 2^31 times does not overflow the comparison.
         final long[] steps = { 0 };
         assertTrue(CommonUtil.containsSameElements(twoToThe31CopiesOf("a", steps), twoToThe31CopiesOf("a", steps)));
@@ -2969,6 +3803,48 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         Iterator<T> descendingIterator();
     }
 
+    private interface SharedDescending extends Iterable<Integer> {
+        Iterator<Integer> descendingIterator();
+    }
+
+    private interface LeftDescending extends SharedDescending {
+    }
+
+    private interface RightDescending extends SharedDescending {
+    }
+
+    private interface BothDescending extends LeftDescending, RightDescending {
+    }
+
+    private interface PublicDescendingPath extends LeftDescending, RightDescending, Wave10PublicDescendingIterable<Integer> {
+    }
+
+    @Test
+    public void descendingIteratorVisitsSharedInterfacesOnceAndPrefersPublicDeclaration() throws ReflectiveOperationException {
+        final class Diamond implements BothDescending, PublicDescendingPath {
+            @Override
+            public Iterator<Integer> iterator() {
+                return List.of(1, 2).iterator();
+            }
+
+            @Override
+            public Iterator<Integer> descendingIterator() {
+                return List.of(2, 1).iterator();
+            }
+        }
+
+        final Diamond instance = new Diamond();
+        assertEquals(2, CommonUtil.getDescendingIteratorIfPossible(instance).next());
+
+        // The common non-public ancestor is encountered before the only public path.
+        final java.lang.reflect.Field cache = CommonUtil.class.getDeclaredField("descendingIteratorMethodPool");
+        cache.setAccessible(true);
+        final Object value = ((ClassValue<?>) cache.get(null)).get(Diamond.class);
+        final java.lang.reflect.Field method = value.getClass().getDeclaredField("method");
+        method.setAccessible(true);
+        assertSame(Wave10PublicDescendingIterable.class, ((java.lang.reflect.Method) method.get(value)).getDeclaringClass());
+    }
+
     private static final class Wave10PrivateDescendingList<T> implements Wave10PublicDescendingIterable<T> {
         private final List<T> data;
 
@@ -3010,6 +3886,10 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         };
         assertEquals("v=null", CommonUtil.format("v={}", nullStr));
         assertEquals("v=null", CommonUtil.format("v=%s", nullStr));
+        assertEquals("null", CommonUtil.format("{}", nullStr));
+        assertEquals("null: [null, null, tail]", CommonUtil.format(null, nullStr, null, "tail"));
+        assertEquals("%s x: [null, null]", CommonUtil.format("%s {}", "x", null, nullStr));
+        assertEquals("null-null-%s", CommonUtil.format("%s-%s-%s", nullStr, null));
         assertEquals("v=null", CommonUtil.format("v={}", (Object[]) null));
         assertEquals("plain: [null]", CommonUtil.format("plain", (Object[]) null));
         assertEquals("plain", CommonUtil.format("plain", new Object[0]));

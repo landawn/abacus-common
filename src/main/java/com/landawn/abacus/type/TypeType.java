@@ -22,39 +22,15 @@ import com.landawn.abacus.util.TypeAttrParser;
 import com.landawn.abacus.util.cs;
 
 /**
- * Type handler for {@link Type} objects themselves, allowing Type instances to be serialized,
- * deserialized, and converted within the abacus-common type system.
+ * Converts {@link Type} instances to their {@linkplain Type#name() handler names}
+ * and resolves those names through {@link TypeFactory}. A name is meaningful in the
+ * receiving registry, so an application-defined handler must be registered there too.
  *
- * <p>This class provides the ability to treat Type objects as first-class values that can be:</p>
- * <ul>
- *   <li>Serialized to and from strings (using the type name)</li>
- *   <li>Used as column values in Dataset operations</li>
- *   <li>Stored in databases as type metadata</li>
- *   <li>Passed as parameters in dynamic type scenarios</li>
- * </ul>
- *
- * <p>This is particularly useful in scenarios where type information needs to be:</p>
- * <ul>
- *   <li>Stored as configuration data</li>
- *   <li>Transmitted over network protocols</li>
- *   <li>Used in reflection-based frameworks</li>
- *   <li>Dynamically determined at runtime</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Convert Type to string
- * Type<String> stringType = TypeFactory.getType(String.class);
- * Type<Type> typeHandler = TypeFactory.getType(Type.class);
- * String typeName = typeHandler.stringOf(stringType);   // "String"
- *
- * // Convert string back to Type
- * Type<?> reconstructed = typeHandler.valueOf("String");
- * assert reconstructed.equals(stringType);
- *
- * // Store type information in a map
- * Map<String, Type<?>> typeRegistry = new HashMap<>();
- * typeRegistry.put("userType", TypeFactory.getType(User.class));
+ * Type<Type> handler = Type.of(Type.class);
+ * String name = handler.stringOf(Type.of(String.class));   // "String"
+ * Type<?> restored = handler.valueOf(name);
+ * assert restored.javaType() == String.class;
  * }</pre>
  *
  * @see Type
@@ -72,8 +48,7 @@ public class TypeType extends AbstractType<Type> {
     private final List<Type<?>> parameterTypes;
 
     /**
-     * Constructs a TypeType instance with the default type name.
-     * This constructor is package-private and should only be called by TypeFactory.
+     * Constructs the handler for an unparameterized {@code Type}.
      */
     TypeType() {
         super(TYPE);
@@ -81,11 +56,7 @@ public class TypeType extends AbstractType<Type> {
     }
 
     /**
-     * Constructs a TypeType instance from the specified type declaration.
-     * Any optional generic type parameter is resolved via {@link TypeFactory#getType(String)}, and the resulting
-     * handler name is normalized to {@code "Type"} (when unparameterized) or {@code "Type<" + paramType.name() + ">"}
-     * (discarding any other base name and normalizing the parameter type name).
-     * This constructor is package-private and should only be called by TypeFactory or subclasses.
+     * Builds a handler from a declaration using the resolved argument's name.
      *
      * @param typeName the type declaration to parse for an optional generic parameter (normalized to {@code "Type"} or {@code "Type<...>"})
      * @throws IllegalArgumentException if {@code typeName} is {@code null}, or a generic parameter name is blank or structurally invalid.
@@ -94,7 +65,7 @@ public class TypeType extends AbstractType<Type> {
         this(resolveParameterType(typeName));
     }
 
-    private TypeType(final Type<?> paramType) {
+    TypeType(final Type<?> paramType) {
         super(paramType == null ? TYPE : TYPE + "<" + paramType.name() + ">");
         parameterTypes = paramType == null ? EMPTY_TYPE_LIST : List.of(paramType);
     }
@@ -137,8 +108,7 @@ public class TypeType extends AbstractType<Type> {
     }
 
     /**
-     * Returns {@code true} because {@code Type} instances are immutable — they represent
-     * type metadata that does not change after creation.
+     * Treats type descriptors as immutable metadata.
      *
      * @return {@code true}, always
      */
@@ -148,14 +118,7 @@ public class TypeType extends AbstractType<Type> {
     }
 
     /**
-     * Returns the registered name of the given {@code Type} instance ({@link Type#name()}),
-     * or {@code null} if the input is {@code null}.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Returns the handler name of the supplied descriptor.
      *
      * @param x the {@code Type} instance to convert to string, may be {@code null}
      * @return the type name, or {@code null} if the input is {@code null}
@@ -164,24 +127,13 @@ public class TypeType extends AbstractType<Type> {
      */
     @Override
     public String stringOf(final Type x) {
-        return (x == null) ? null : x.name();
+        return x == null ? null : x.name();
     }
 
     /**
-     * Converts a string to a {@code Type} instance.
-     * <p>
-     * This method retrieves a {@code Type} instance from the {@link TypeFactory} using the provided
-     * string as the type name. If the string is {@code null} or empty, this method returns {@code null}.
-     * For unrecognized type names, {@link TypeFactory} falls back to an {@code ObjectType} wrapper.
-     * </p>
-     * <p>
-     * The string should be a valid type name registered with the {@link TypeFactory},
-     * such as {@code "String"}, {@code "Integer"}, {@code "List<String>"}, etc.
-     * </p>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * Resolves a name such as {@code "String"} or {@code "List<String>"} through
+     * {@link TypeFactory#getType(String)}. An unrecognized class name can resolve
+     * to an {@code ObjectType} fallback.
      *
      * @param str the type name string to convert to a {@code Type} instance
      * @return the {@code Type} instance corresponding to the type name, or {@code null} if the string is {@code null} or empty
@@ -192,7 +144,7 @@ public class TypeType extends AbstractType<Type> {
      */
     @Override
     public Type valueOf(final String str) throws IllegalArgumentException {
-        return (Strings.isEmpty(str)) ? null : TypeFactory.getType(str);
+        return Strings.isEmpty(str) ? null : TypeFactory.getType(str);
     }
 
     /**

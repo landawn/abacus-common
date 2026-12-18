@@ -20,6 +20,8 @@ import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.util.BeansRegisterTest.BuilderSymmetryBean;
+
 public class BeansRegisterTest extends BeansTestSupport {
 
     /**

@@ -20,6 +20,7 @@ import com.landawn.abacus.util.MutableInt;
 import com.landawn.abacus.util.MutableLong;
 import com.landawn.abacus.util.MutableShort;
 import com.landawn.abacus.util.Objectory;
+import com.landawn.abacus.util.u.OptionalLong;
 
 /**
  * Mutable and Atomic Type.serializeTo must honor the same JSON/XML null-substitution and
@@ -64,6 +65,29 @@ public class MutableAtomicTypeSerializeToConfigTest extends TestBase {
         final JsonSerConfig cfg = JsonSerConfig.create().setWriteLongAsString(true);
         assertEquals("\"9007199254740993\"", ser(MutableLong.class, MutableLong.of(9007199254740993L), cfg));
         assertEquals("\"9007199254740993\"", ser(AtomicLong.class, new AtomicLong(9007199254740993L), cfg));
+    }
+
+    @Test
+    public void usesOneQuotationPerLongValue() throws IOException {
+        assertEquals("\"14\"", ser(Long.class, 14L, changingQuotation()));
+        assertEquals("\"14\"", ser(MutableLong.class, MutableLong.of(14L), changingQuotation()));
+        assertEquals("\"14\"", ser(AtomicLong.class, new AtomicLong(14L), changingQuotation()));
+        assertEquals("\"14\"", ser(OptionalLong.class, OptionalLong.of(14L), changingQuotation()));
+        assertEquals("\"14\"", ser(java.util.OptionalLong.class, java.util.OptionalLong.of(14L), changingQuotation()));
+        assertEquals("\"0\"", ser(OptionalLong.class, OptionalLong.empty(), changingQuotation()));
+        assertEquals("[\"14\", \"0\", \"27\"]", ser(Long[].class, new Long[] { 14L, null, 27L }, changingQuotation()));
+        assertEquals("[\"14\", \"27\"]", ser(long[].class, new long[] { 14L, 27L }, changingQuotation()));
+    }
+
+    private static JsonSerConfig changingQuotation() {
+        return new JsonSerConfig() {
+            private int calls;
+
+            @Override
+            public char getStringQuotation() {
+                return ++calls == 1 ? '"' : 0;
+            }
+        }.setWriteLongAsString(true).setWriteNullNumberAsZero(true);
     }
 
     @Test

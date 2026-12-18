@@ -80,13 +80,7 @@ public final class CharacterType extends AbstractCharacterType {
     @MayReturnNull
     @Override
     public Character get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        final String result = rs.getString(columnIndex);
-
-        if (result == null || result.isEmpty()) {
-            return null; // NOSONAR
-        } else {
-            return result.charAt(0);
-        }
+        return super.get(rs, columnIndex);
     }
 
     /**
@@ -102,12 +96,6 @@ public final class CharacterType extends AbstractCharacterType {
     @MayReturnNull
     @Override
     public Character get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        final String result = rs.getString(columnName);
-
-        if (result == null || result.isEmpty()) {
-            return null; // NOSONAR
-        } else {
-            return result.charAt(0);
-        }
+        return super.get(rs, columnName);
     }
 }

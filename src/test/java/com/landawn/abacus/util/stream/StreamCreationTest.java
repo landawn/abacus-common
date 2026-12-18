@@ -23,9 +23,9 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.Enumeration;
@@ -37,28 +37,40 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Random;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.Vector;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
-import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.Charsets;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.MutableInt;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u;
+import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.function.BooleanSupplier;
 import com.landawn.abacus.util.function.Predicate;
 import com.landawn.abacus.util.function.Supplier;
 import com.landawn.abacus.util.function.UnaryOperator;
-import com.landawn.abacus.util.u.Optional;
-import com.landawn.abacus.util.u;
 
 /** Stream creation contracts. */
 public class StreamCreationTest extends StreamTestSupport {
+
+    @Test
+    void collectionRangeHonorsTheExclusiveEndWhenSizeSaturates() {
+        final Multiset<Integer> input = new Multiset<>(LinkedHashMap.class);
+        input.add(7, Integer.MAX_VALUE);
+        input.add(9, 2);
+        assertEquals(Integer.MAX_VALUE + 2L, Stream.of(input).count());
+        assertEquals(Integer.MAX_VALUE, Stream.of(input, 0, Integer.MAX_VALUE).count());
+        assertEquals(List.of(7, 7), Stream.of(input, Integer.MAX_VALUE - 2, Integer.MAX_VALUE).toList());
+    }
 
     @Test
     public void testOf_PrimitiveArrays_CountAndAdvance() {
@@ -1054,6 +1066,150 @@ public class StreamCreationTest extends StreamTestSupport {
     }
 
     // listFiles
+
+    @Test
+    public void recursiveListingRetriesTheSameDirectoryAndRejectsNestedReads() {
+        final AtomicReference<Iterator<File>> cursor = new AtomicReference<>();
+        final SecurityException failure = new SecurityException("first listing");
+        final File child = new File("child") {
+            @Override
+            public boolean isDirectory() {
+                assertThrows(IllegalStateException.class, cursor.get()::hasNext);
+                return false;
+            }
+        };
+        final File root = new File("root") {
+            private boolean first = true;
+
+            @Override
+            public File[] listFiles() {
+                if (first) {
+                    first = false;
+                    throw failure;
+                }
+
+                assertThrows(IllegalStateException.class, cursor.get()::next);
+                return new File[] { child };
+            }
+        };
+
+        try (Stream<File> files = Stream.listFiles(root, true)) {
+            final Iterator<File> iterator = files.iterator();
+            cursor.set(iterator);
+
+            assertSame(failure, assertThrows(SecurityException.class, iterator::hasNext));
+            assertTrue(iterator.hasNext());
+            assertSame(child, iterator.next());
+            assertFalse(iterator.hasNext());
+        }
+    }
+
+    @Test
+    public void recursiveListingChecksQueuedDirectoriesWhenReached() {
+        final SecurityException failure = new SecurityException("first descent");
+        final File leaf = new File(tempDir.toFile(), "leaf");
+        final File sibling = new File(tempDir.toFile(), "sibling");
+        final File child = new File(tempDir.toFile(), "branch") {
+            private boolean first = true;
+
+            @Override
+            public boolean isDirectory() {
+                return true;
+            }
+
+            @Override
+            public Path toPath() {
+                if (first) {
+                    first = false;
+                    throw failure;
+                }
+                return super.toPath();
+            }
+
+            @Override
+            public File[] listFiles() {
+                return new File[] { leaf };
+            }
+        };
+        final File root = new File("root") {
+            @Override
+            public File[] listFiles() {
+                return new File[] { child, sibling };
+            }
+        };
+
+        try (Stream<File> files = Stream.listFiles(root, true)) {
+            final Iterator<File> iterator = files.iterator();
+            assertSame(child, iterator.next());
+            assertSame(sibling, iterator.next());
+
+            // The next directory's identity must be checked after the siblings, immediately before descent.
+            assertSame(failure, assertThrows(SecurityException.class, iterator::hasNext));
+            assertSame(leaf, iterator.next());
+            assertFalse(iterator.hasNext());
+        }
+    }
+
+    @Test
+    void closingAListingDiscardsUnreadEntriesAndAvoidsLateFileAccess() {
+        for (final boolean recursively : List.of(false, true)) {
+            for (final boolean opened : List.of(false, true)) {
+                final AtomicInteger reads = new AtomicInteger();
+                final File root = new File("root") {
+                    @Override
+                    public File[] listFiles() {
+                        reads.incrementAndGet();
+                        return new File[] { new File("first"), new File("second") };
+                    }
+                };
+
+                final Stream<File> files = Stream.listFiles(root, recursively);
+                final ObjIteratorEx<File> iterator = files.iteratorEx();
+                if (opened) {
+                    assertEquals(new File("first"), iterator.next());
+                }
+                files.close();
+                assertFalse(iterator.hasNext());
+                assertThrows(NoSuchElementException.class, iterator::next);
+                assertEquals(0, iterator.count());
+                assertEquals(opened ? 1 : 0, reads.get());
+            }
+        }
+    }
+
+    @Test
+    void directListingCachesFailuresAndStopsIfClosedDuringOpening() {
+        final AtomicInteger reads = new AtomicInteger();
+        final SecurityException failure = new SecurityException("directory");
+        final File root = new File("root") {
+            @Override
+            public File[] listFiles() {
+                reads.incrementAndGet();
+                throw failure;
+            }
+        };
+        try (Stream<File> files = Stream.listFiles(root)) {
+            final ObjIteratorEx<File> iterator = files.iteratorEx();
+            assertSame(failure, assertThrows(SecurityException.class, iterator::hasNext));
+            assertSame(failure, assertThrows(SecurityException.class, iterator::next));
+            assertEquals(1, reads.get());
+        }
+
+        for (final boolean recursive : List.of(false, true)) {
+            final AtomicReference<Stream<File>> current = new AtomicReference<>();
+            final File closing = new File("closing") {
+                @Override
+                public File[] listFiles() {
+                    current.get().close();
+                    return new File[] { new File("discarded") };
+                }
+            };
+            try (Stream<File> files = Stream.listFiles(closing, recursive)) {
+                current.set(files);
+                assertFalse(files.iteratorEx().hasNext());
+            }
+        }
+    }
 
     @Test
     public void testListFiles() throws IOException {
@@ -2325,6 +2481,37 @@ public class StreamCreationTest extends StreamTestSupport {
     }
 
     // ofReversed
+
+    @Test
+    void oversizedReverseListRejectsMaterializationBeforeReadingAnyElement() {
+        final class VirtualList extends AbstractList<Integer> implements RandomAccess {
+            private int reads;
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Integer get(final int index) {
+                reads++;
+                return index;
+            }
+        }
+
+        final VirtualList list = new VirtualList();
+        try (Stream<Integer> reversed = Stream.ofReversed(list)) {
+            final ObjIteratorEx<Integer> cursor = reversed.iteratorEx();
+            assertThrows(IllegalStateException.class, cursor::toList);
+            assertThrows(IllegalStateException.class, cursor::toArray);
+            assertEquals(0, list.reads);
+            assertEquals(Integer.MAX_VALUE - 1, cursor.next());
+            cursor.advance(Integer.MAX_VALUE - 4L);
+            assertEquals(List.of(2, 1, 0), cursor.toList());
+        }
+
+        assertEquals(Integer.MAX_VALUE, Stream.ofReversed(list).count());
+    }
 
     @Test
     public void testOfReversed() {

@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.util.function.ToBooleanFunction;
 import com.landawn.abacus.util.function.ToByteFunction;
 import com.landawn.abacus.util.function.ToCharFunction;
@@ -39,6 +40,19 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 
 public class ComparatorsTest extends TestBase {
+
+    @Test
+    public void comparingIterablesWithSharedIteratorDoesNotAdvanceIt() {
+        final Iterator<Integer> shared = List.of(42).iterator();
+        final Iterable<Integer> left = () -> shared;
+        final Iterable<Integer> right = () -> shared;
+        final Comparator<Iterable<Integer>> natural = Comparators.comparingIterable();
+        final Comparator<Iterable<Integer>> reverse = Comparators.comparingIterable(Comparator.reverseOrder());
+
+        assertEquals(0, natural.compare(left, right));
+        assertEquals(0, reverse.compare(left, right));
+        assertEquals(42, shared.next());
+    }
 
     @Data
     @AllArgsConstructor
@@ -2267,6 +2281,47 @@ public class ComparatorsTest extends TestBase {
         people.sort(cmp);
 
         assertEquals(Arrays.asList(new Person("Bob", 25), new Person("Alice", 30), new Person("Charlie", 30)), people);
+    }
+
+    @AccessFieldByMethod
+    public static class ChangingAge extends Person {
+        public ChangingAge() {
+            super("Alice", 25);
+        }
+
+        @Override
+        public Integer getAge() {
+            return age++;
+        }
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void repeatedPropertyNamesStayCompactAndGettersStillRunInOrder() {
+        final Comparator<Person> byAge = Comparators.comparingBeanByProps(ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, "age")));
+        assertTrue(byAge.compare(new Person("Alice", 25), new Person("Bob", 30)) < 0);
+
+        final Multiset<String> properties = new Multiset<>(LinkedHashMap.class);
+        properties.add("age", 2);
+        properties.add("name");
+        final Comparator<Person> snapshot = Comparators.comparingBeanByProps(ImmutableCollection.wrap(properties));
+        properties.clear();
+        final Person changesOnSecondRead = new ChangingAge();
+
+        assertTrue(snapshot.compare(changesOnSecondRead, new Person("Bob", 25)) > 0);
+        assertEquals(27, changesOnSecondRead.age);
+        assertTrue(snapshot.compare(new Person("Alice", 25), new Person("Bob", 25)) < 0);
+
+        // Name validation must precede getters even when expanded input would exceed the array limit.
+        properties.add("age", Integer.MAX_VALUE);
+        properties.add("name");
+        final Comparator<Person> many = Comparators.comparingBeanByProps(properties);
+        properties.add("missing");
+        final Comparator<Person> invalid = Comparators.comparingBeanByProps(properties);
+        properties.clear();
+        assertTrue(many.compare(new Person("Alice", 25), new Person("Bob", 30)) < 0);
+        assertThrows(IllegalArgumentException.class, () -> invalid.compare(changesOnSecondRead, new Person("Bob", 30)));
+        assertEquals(27, changesOnSecondRead.age);
     }
 
     @Test

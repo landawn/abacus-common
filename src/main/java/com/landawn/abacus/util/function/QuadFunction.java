@@ -43,17 +43,10 @@ public interface QuadFunction<A, B, C, D, R> extends Throwables.QuadFunction<A, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * QuadFunction<Integer, Integer, Integer, Integer, Integer> sum4 =
-     *     (a, b, c, d) -> Math.addExact(Math.addExact(a, b), Math.addExact(c, d));
-     *
-     * QuadFunction<String, String, String, String, Address> createAddress =
-     *     (street, city, state, zip) -> new Address(street, city, state, zip);
-     *
-     * QuadFunction<Double, Double, Double, Double, Double> calculateAverage =
-     *     (a, b, c, d) -> (a + b + c + d) / 4.0;
-     *
-     * Integer total = sum4.apply(10, 20, 30, 40);   // Returns 100
-     * Address addr = createAddress.apply("123 Main St", "Springfield", "IL", "62701");
+     * record Address(String street, String city, String state, String zip) {}
+     * QuadFunction<String, String, String, String, Address> create = Address::new;
+     * Address address = create.apply("123 Main St", "Springfield", "IL", "62701");
+     * address.city();   // "Springfield"
      * }</pre>
      *
      * @param a the first function argument
@@ -73,25 +66,11 @@ public interface QuadFunction<A, B, C, D, R> extends Throwables.QuadFunction<A, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * QuadFunction<Integer, Integer, Integer, Integer, Integer> sum4 =
-     *     (a, b, c, d) -> Math.addExact(Math.addExact(a, b), Math.addExact(c, d));
-     * Function<Integer, String> intToString =
-     *     num -> "Total: " + num;
-     *
-     * QuadFunction<Integer, Integer, Integer, Integer, String> sumAndFormat =
-     *     sum4.andThen(intToString);
-     *
-     * String result = sumAndFormat.apply(10, 20, 30, 40);   // Returns "Total: 100"
-     *
-     * // More complex example
-     * QuadFunction<User, Product, Integer, Double, Order> createOrder =
-     *     (user, product, quantity, discount) ->
-     *         new Order(user, product, quantity, discount);
-     * Function<Order, OrderConfirmation> processOrder =
-     *     order -> orderService.process(order);
-     *
-     * QuadFunction<User, Product, Integer, Double, OrderConfirmation> placeOrder =
-     *     createOrder.andThen(processOrder);
+     * QuadFunction<Integer, Integer, Integer, Integer, Integer> sum =
+     *         (a, b, c, d) -> Math.addExact(Math.addExact(a, b), Math.addExact(c, d));
+     * QuadFunction<Integer, Integer, Integer, Integer, String> formatted =
+     *         sum.andThen(total -> "Total: " + total);
+     * formatted.apply(10, 20, 30, 40);   // "Total: 100"
      * }</pre>
      *
      * @param <V> the type of output of the {@code after} function, and of the

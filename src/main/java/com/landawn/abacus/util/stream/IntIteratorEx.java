@@ -16,7 +16,6 @@ package com.landawn.abacus.util.stream;
 
 import static com.landawn.abacus.util.stream.StreamBase.ERROR_MSG_FOR_NO_SUCH_EX;
 
-import java.util.Arrays;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
@@ -32,13 +31,26 @@ import com.landawn.abacus.util.ObjListIterator;
 import com.landawn.abacus.util.cs;
 
 /**
- * An extended iterator over primitive int values with additional functionality.
- * This class extends {@link IntIterator} and implements {@link IteratorEx} to provide
- * advanced iteration capabilities such as skipping elements, counting remaining elements,
- * and converting to arrays/lists.
+ * An internal stream iterator over primitive {@code int} values. Like {@link IntIterator},
+ * it has a mutable cursor. {@link #advance(long)} moves that cursor immediately,
+ * and {@link #count()} consumes all remaining elements.
  *
- * <p>This is an internal API marked with {@link Internal} annotation and is subject to change.
- * It provides factory methods for creating iterators from arrays and other iterators.
+ * <p>Traversal is not thread-safe unless an implementation says otherwise.
+ * If you own the iterator, call {@link #closeResource()} when finished.
+ * If you obtained it from a stream, close the owning stream instead.</p>
+ *
+ * <p>This {@link Internal} API is subject to change.</p>
+ *
+ * <p><b>Usage Examples:</b></p>
+ * <pre>{@code
+ * IntIteratorEx iter = IntIteratorEx.of(1, 2, 3);
+ * try {
+ *     iter.advance(1);
+ *     iter.nextInt();   // 2
+ * } finally {
+ *     iter.closeResource();
+ * }
+ * }</pre>
  *
  * @see IntIterator
  * @see IteratorEx
@@ -48,10 +60,63 @@ import com.landawn.abacus.util.cs;
 public abstract class IntIteratorEx extends IntIterator implements IteratorEx<Integer> {
 
     /**
-     * Constructs a new IntIteratorEx.
-     * This constructor is protected to allow subclassing.
+     * Constructs an {@code IntIteratorEx} for use by subclasses.
      */
     protected IntIteratorEx() {
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * @throws IllegalStateException if the known result size exceeds the maximum supported array length
+     */
+    @Override
+    public IntList toList() {
+        if (!hasNext()) {
+            return new IntList();
+        }
+
+        final int capacity = StreamBase.primitiveCopyCapacity(this, "array");
+        final IntList result = capacity < 0 ? new IntList() : new IntList(capacity);
+        do {
+            result.add(nextInt());
+        } while (hasNext());
+        return result;
+    }
+
+    /**
+     * Returns the remaining size capped at Long.MAX_VALUE, {@link StreamBase#UNBOUNDED_SIZE} for
+     * an infinite source, or -1 if counting requires a walk. Only a known size allows advance(n)
+     * to replace n reads without bypassing callbacks. Resolving it can consume a pending skip.
+     * Once {@code hasNext()} returns true, a successful size query must preserve that next
+     * element unless the traversal is cancelled. A flatMap count may read it without another probe.
+     */
+    long remainingForCount() {
+        return -1;
+    }
+
+    // Only a direct, callback-free repeat can collapse duplicate values during collection.
+    StreamBase.RepeatedPrimitive<Integer> repeatedSource() {
+        return null;
+    }
+
+    // An unbounded terminal count may finish the first round of a cycle to learn its size.
+    // A limited count must never request this because it can run callbacks beyond the limit.
+    boolean coversPrefixForCount(final long length) {
+        return remainingForCount() >= length;
+    }
+
+    /** Counts a terminal stream whose iterator will be closed even if its source throws. */
+    long countForTerminal() {
+        final long result = tryCountCycle(0, Long.MAX_VALUE, false);
+        return result < 0 ? count() : result;
+    }
+
+    // Cycles and flatMap can count with a pending skip. Return -1 without consuming anything if unsupported.
+    // A prefix bounds traversal (limit), while a cap alone only bounds the reported result (takeLast).
+    @SuppressWarnings("unused")
+    long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+        return -1;
     }
 
     /**
@@ -67,8 +132,8 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     /**
      * Internal: skips up to {@code n} elements, as {@link #advance(long)} does, for a caller that resumes the skip after a
      * failure ({@code step}, for the gap between two selected elements), with the contract of
-     * {@code ObjIteratorEx.advanceResumably(long, long[])}: a normal return means that the skip is complete (or that the
-     * source ended), and {@code left[0]} is then meaningless (it need not be written); if this method throws,
+     * {@code ObjIteratorEx.advanceResumably(long, long[])}: the caller starts with a non-negative {@code left[0]}. A walk that
+     * observes exhaustion sets it to {@code ObjIteratorEx.END_OF_SOURCE}. If this method throws,
      * {@code left[0]} holds how many of the {@code n} elements are still to be skipped (an element whose read failed
      * counts as not consumed). Callers use it only on an iterator whose {@code ObjIteratorEx.skipKind(Iterator)} is not
      * {@code SKIP_BY_OWN_ADVANCE}; an override reads exactly the elements that the {@code advance(n)} of its class reads.
@@ -81,11 +146,11 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
      * the loop shape of {@code ObjIteratorEx.advanceResumably}.)
      *
      * @param n the number of elements to skip; nothing is skipped if it is zero or negative
-     * @param left a one-element array that receives, if this method throws, the number of elements still to be skipped
+     * @param left a one-element array reporting exhaustion or the number of elements left after a failure
      */
     // deep review 2026-11-30 (round 8, T-2): ObjIteratorEx.advanceResumably (round 7, step) for int iterators. The walk
     // lives here, so that its call sites are shared only by the int iterator classes that keep this default (map, filter,
-    // peek ...), as those of the inherited advance(n) loop are; counted in a local and written to left[0] only on a failure.
+    // peek ...), as those of the inherited advance(n) loop are; counted in a local and written to left[0] only on failure or exhaustion.
     // Each try block encloses one element, and a skip of one element (step(2)) takes a path without a loop: with one try
     // block around the whole counted loop, as ObjIteratorEx had it then, map(..).step(2) measured 1.5-1.6x and map(..).step(3)
     // 1.3-1.4x slower than r169's advance(n) in a JVM running only that pipeline (in this shape: step(2) faster than r169,
@@ -95,21 +160,22 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
             return;
         }
 
-        if (supportsFailureAtomicAdvance()) {
-            try {
+        try {
+            if (supportsFailureAtomicAdvance()) {
                 advance(n);
-            } catch (final Throwable e) {
-                left[0] = n; // a failed failure-atomic advance consumed nothing
-                throw e;
+                return;
             }
-
-            return;
+        } catch (final Throwable e) {
+            left[0] = n; // Neither a failed capability check nor a failed atomic advance consumes elements.
+            throw e;
         }
 
         if (n == 1) {
             try {
                 if (hasNext()) {
                     nextInt();
+                } else {
+                    left[0] = ObjIteratorEx.END_OF_SOURCE;
                 }
             } catch (final Throwable e) {
                 left[0] = 1;
@@ -127,7 +193,8 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
             while (rest > recheckAt) {
                 try {
                     if (!hasNext()) {
-                        return; // the source ended inside the skip
+                        left[0] = ObjIteratorEx.END_OF_SOURCE;
+                        return;
                     }
 
                     nextInt();
@@ -154,9 +221,7 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     }
 
     /**
-     * An empty IntIteratorEx instance that contains no elements.
-     * Calling {@code hasNext()} always returns {@code false}, and calling {@code nextInt()}
-     * throws a {@link NoSuchElementException}.
+     * The shared empty iterator returned by {@link #empty()}.
      */
     @SuppressWarnings("java:S1845")
     public static final IntIteratorEx EMPTY = new IntIteratorEx() {
@@ -168,6 +233,11 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
         @Override
         public int nextInt() throws NoSuchElementException {
             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+        }
+
+        @Override
+        long remainingForCount() {
+            return 0;
         }
 
         @Override
@@ -193,16 +263,18 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     };
 
     /**
-     * Returns an empty IntIteratorEx with no elements.
-     * This iterator's hasNext() will always return {@code false} and nextInt() will throw NoSuchElementException.
+     * Returns the shared empty iterator.
+     * {@link #hasNext()} always returns {@code false}, and {@link #nextInt()} always
+     * throws {@link NoSuchElementException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntIteratorEx iter = IntIteratorEx.empty();
-     * assertFalse(iter.hasNext());
+     * iter.hasNext();   // false
      * }</pre>
      *
-     * @return an empty IntIteratorEx instance
+     * @return the empty {@code IntIteratorEx}
+     * @see #EMPTY
      */
     @SuppressWarnings({ "java:S1845", "SameReturnValue" })
     public static IntIteratorEx empty() {
@@ -210,39 +282,41 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     }
 
     /**
-     * Creates an IntIteratorEx from the given int array.
-     * Returns an empty iterator if the array is {@code null} or empty.
+     * Returns an iterator over the array in index order.
+     * The iterator reads directly from the array, so changes to unread elements are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IntIteratorEx iter = IntIteratorEx.of(1, 2, 3);
-     * assertEquals(1, iter.nextInt());
+     * int[] values = {1, 2, 3};
+     * IntIteratorEx iter = IntIteratorEx.of(values);
+     * iter.count();   // 3
      * }</pre>
      *
-     * @param a the int array to iterate over (can be {@code null} or empty)
-     * @return an IntIteratorEx for the given array, or empty iterator if array is null/empty
+     * @param a the source array, which may be {@code null}
+     * @return an iterator over the array, or an empty iterator if {@code a} is {@code null} or empty
      */
     public static IntIteratorEx of(final int... a) {
         return N.isEmpty(a) ? EMPTY : of(a, 0, a.length);
     }
 
     /**
-     * Creates an IntIteratorEx from a portion of the given int array.
-     * The iterator will include elements from fromIndex (inclusive) to toIndex (exclusive).
+     * Returns an iterator over the array from {@code fromIndex} inclusive to {@code toIndex} exclusive.
+     * The iterator reads directly from the array, so changes to unread elements are visible.
+     * A {@code null} array has length zero for range checks.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * int[] arr = {1, 2, 3, 4, 5};
-     * IntIteratorEx iter = IntIteratorEx.of(arr, 1, 4);
-     * assertEquals(2, iter.nextInt());   // starts at index 1
+     * int[] values = {1, 2, 3};
+     * IntIteratorEx iter = IntIteratorEx.of(values, 1, 3);
+     * iter.nextInt();   // 2
      * }</pre>
      *
-     * @param a the int array to iterate over
+     * @param a the source array, which may be {@code null}
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return an IntIteratorEx for the specified array range
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > a.length},
-     *         or {@code fromIndex > toIndex}; a {@code null} array is treated as having length zero
+     * @return an iterator over the range, or an empty iterator if the range is empty
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex},
+     *         or {@code toIndex} exceeds the array length
      */
     public static IntIteratorEx of(final int[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
@@ -251,7 +325,7 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
             return EMPTY;
         }
 
-        final class ArrayIterator extends IntIteratorEx {
+        final class ArrayIterator extends IntIteratorEx implements StreamBase.ArrayCursor {
             private int[] arr;
             private int cursor;
             private final int endIndex;
@@ -286,13 +360,18 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
             }
 
             @Override
+            long remainingForCount() {
+                return hasNext() ? endIndex - cursor : 0;
+            }
+
+            @Override
             boolean supportsFailureAtomicAdvance() {
                 return true;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || cursor >= endIndex) {
+                if (n <= 0) {
                     return;
                 }
 
@@ -349,8 +428,10 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     }
 
     /**
-     * Wraps an IntIterator as an IntIteratorEx.
-     * If the iterator is already an IntIteratorEx, it is returned as-is.
+     * Returns a stream iterator that shares the supplied iterator's cursor.
+     * An existing {@code IntIteratorEx} is returned unchanged. Otherwise the adapter
+     * forwards resource cleanup to the source if it implements {@link IteratorEx}
+     * or {@link AutoCloseable}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -358,8 +439,8 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
      * IntIteratorEx iterEx = IntIteratorEx.of(iter);
      * }</pre>
      *
-     * @param iterator the IntIterator to wrap (can be null)
-     * @return the same instance if {@code iterator} is already an IntIteratorEx, an IntIteratorEx wrapping the given iterator, or an empty iterator if {@code iterator} is null
+     * @param iterator the iterator to adapt, which may be {@code null}
+     * @return an {@code IntIteratorEx} over the same source, or an empty iterator if {@code iterator} is {@code null}
      */
     public static IntIteratorEx of(final IntIterator iterator) {
         if (iterator == null || iterator == IntIterator.EMPTY) {
@@ -372,7 +453,12 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
         // deep review 2026-11-30 (round 8, T-2): see advanceResumably below (looked up here, once, and only for an IteratorEx)
         final boolean iterExSkipsByNext = iteratorEx != null && ObjIteratorEx.skipKind(iteratorEx) == ObjIteratorEx.SKIP_BY_NEXT;
 
-        return new IntIteratorEx() {
+        final class View extends IntIteratorEx implements StreamBase.ProbeView {
+            @Override
+            public Iterator<?> probeInput() {
+                return iterator;
+            }
+
             @Override
             public boolean hasNext() {
                 return iterator.hasNext();
@@ -398,7 +484,7 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
 
             // deep review 2026-11-30 (round 8, T-2): as the of(Iterator) wrapper of ObjIteratorEx (round 7, step): a plain
             // IntIterator is never failure-atomic, so the skipped elements are counted in this wrapper's own loop, with no
-            // re-check; its hasNext()/nextInt() calls are bound statically (this anonymous class has no subclass), so the
+            // re-check; its hasNext()/nextInt() calls are bound statically (the adapter is final), so the
             // loop sees only the wrapped iterator classes. A wrapped IteratorEx whose advance(n) is the next() loop takes
             // the default (the same reads); one with an advance(n) of its own is skipped by it, as before. (Unlike the
             // default walk, this loop keeps the round-7 shape: with the default's shape, step(64) over a plain source
@@ -421,6 +507,10 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                     while (rest > 0 && hasNext()) {
                         nextInt();
                         rest--;
+                    }
+
+                    if (rest > 0) {
+                        left[0] = ObjIteratorEx.END_OF_SOURCE;
                     }
                 } catch (final Throwable e) {
                     left[0] = rest;
@@ -447,7 +537,8 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
             public void closeResource() {
                 ObjIteratorEx.closeResource(iterator);
             }
-        };
+        }
+        return new View();
     }
 
     /**
@@ -492,28 +583,58 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
             private int suppliedKind = 0;
 
             @Override
-            public boolean hasNext() {
+            public IntIteratorEx selectedInput() {
+                return isInitialized ? iter : null;
+            }
+
+            @Override
+            public IntIteratorEx open(final boolean next, final long n, final long[] left) {
                 if (!ready) {
-                    // deep review 2026-11-30 (round 6, primitive defer): no further element once the creator has stopped
-                    // this iterator (IntStream.defer does when the deferred stream is closed), as ObjIteratorEx.deferEx.
-                    // The check comes before init(), so that an iterator first asked after the stop does not invoke the
-                    // supplier and a cached supplier failure is not rethrown any more: the close wins. nextInt()
-                    // deliberately does not check it: an element that hasNext() reported before the stop is still
-                    // returned.
-                    if (stopped) {
-                        return false;
+                    // A value reported before stop() may still be fetched by next().
+                    // Other operations stop before opening or rethrowing a cached failure.
+                    if (!next && stopped) {
+                        return null;
                     }
-
-                    init(); // initializes, or rethrows the cached failure
+                    if (left != null) {
+                        left[0] = n; // A failing initialization has consumed none of the requested prefix.
+                    }
+                    init();
                 }
+                return iter;
+            }
 
-                return iter.hasNext();
+            private IntIteratorEx input(final boolean next, final long n, final long[] left) {
+                final IntIteratorEx current = open(next, n, left);
+                return current instanceof DeferredIterator ? ObjIteratorEx.DeferredInput.resolve(current, next, n, left) : current;
+            }
+
+            @Override
+            public boolean hasNext() {
+                final IntIteratorEx current = input(false, 0, null);
+                return current != null && current.hasNext();
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                init();
-                return iter.nextInt();
+                return input(true, 0, null).nextInt();
+            }
+
+            @Override
+            long remainingForCount() {
+                final IntIteratorEx current = input(false, 0, null);
+                return current == null ? 0 : current.remainingForCount();
+            }
+
+            @Override
+            boolean coversPrefixForCount(final long length) {
+                final IntIteratorEx current = input(false, 0, null);
+                return current == null ? length == 0 : current.coversPrefixForCount(length);
+            }
+
+            @Override
+            long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+                final IntIteratorEx current = input(false, 0, null);
+                return current == null ? 0 : current.tryCountCycle(skipped, cap, prefix);
             }
 
             @Override
@@ -521,22 +642,16 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                 // deep review 2026-12-04 G20: a stopped iterator skips nothing (see advance(n)), so its skip cannot fail.
                 // Checked before init(), as in hasNext(): a stage that asks before it skips (skip(n), step(n) ...) used to
                 // invoke the supplier after the stop, or rethrow its cached failure, where hasNext() reports the end.
-                if (isStopped()) {
-                    return true;
-                }
-
-                init();
-                return iter.supportsFailureAtomicAdvance();
+                final IntIteratorEx current = input(false, 0, null);
+                return current == null || current.supportsFailureAtomicAdvance();
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || isStopped()) { // see hasNext(); the same for the bulk reads below
-                    return;
+                final IntIteratorEx current = n <= 0 ? null : input(false, 0, null);
+                if (current != null) {
+                    current.advance(n);
                 }
-
-                init();
-                iter.advance(n);
             }
 
             // deep review 2026-11-30 (round 8, T-2): as advance(n), which hands the skip to the supplied iterator: its
@@ -547,20 +662,10 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
             // 1.15-1.25x slower than r169 in a JVM running many stream shapes.
             @Override
             void advanceResumably(final long n, final long[] left) {
-                if (n <= 0) {
+                final IntIteratorEx it = n <= 0 ? null : input(false, n, left);
+                if (it == null) {
                     return;
                 }
-
-                if (!ready) {
-                    if (stopped) { // see advance(n)
-                        return;
-                    }
-
-                    left[0] = n; // a failing (or failed) initialization skipped nothing
-                    init();
-                }
-
-                final IntIteratorEx it = iter;
 
                 if (suppliedKind == 0) {
                     suppliedKind = ObjIteratorEx.skipKind(it); // looked up once
@@ -575,63 +680,54 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
 
             @Override
             public long count() {
-                if (isStopped()) {
-                    return 0;
-                }
-
-                init();
-                return iter.count();
+                final IntIteratorEx current = input(false, 0, null);
+                return current == null ? 0 : current.count();
             }
 
             @Override
             public int[] toArray() {
-                if (isStopped()) {
-                    return N.EMPTY_INT_ARRAY;
-                }
-
-                init();
-                return iter.toArray();
+                final IntIteratorEx current = input(false, 0, null);
+                return current == null ? N.EMPTY_INT_ARRAY : current.toArray();
             }
 
             @Override
             public IntList toList() {
-                if (isStopped()) {
-                    return new IntList();
-                }
-
-                init();
-                return iter.toList();
+                final IntIteratorEx current = input(false, 0, null);
+                return current == null ? new IntList() : current.toList();
             }
 
             @Override
-            void stop() {
+            public void stop() {
                 synchronized (supplierHolder) {
                     stopped = true;
                     ready = false;
+                    StreamBase.LazyCursor.STOPS.incrementAndGet();
                 }
-            }
-
-            private boolean isStopped() {
-                return !ready && stopped;
             }
 
             @Override
             public void closeResource() {
-                final IntIteratorEx toClose;
+                final IntIteratorEx current = ObjIteratorEx.DeferredInput.claim(this);
+                if (current != null) {
+                    current.closeResource();
+                }
+            }
 
+            @Override
+            public IntIteratorEx takeForClose() {
+                // Initialization owns a resource that arrives after this close. Otherwise
+                // claim each cursor once before invoking the underlying close outside the lock.
                 synchronized (supplierHolder) {
                     if (isInitializing) {
                         closedWhileInitializing = true;
-                        return;
+                        return null;
                     }
                     if (!isInitialized || resourceClosed || iter == null) {
-                        return;
+                        return null;
                     }
                     resourceClosed = true;
-                    toClose = iter;
+                    return iter;
                 }
-
-                toClose.closeResource();
             }
 
             @SuppressWarnings("removal")
@@ -664,6 +760,10 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                                 if (iter == this) {
                                     throw new IllegalStateException("Iterator supplier returned the deferred iterator itself");
                                 }
+                                if (StreamBase.SelectedInput.circular(this, iter)) {
+                                    iter = null; // The caller still owns the circular input.
+                                    throw new IllegalStateException("Recursive deferred iterator chain");
+                                }
                             } catch (final Throwable e) {
                                 if (initializationFailure == null) {
                                     initializationFailure = e;
@@ -674,14 +774,14 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                                     // the earlier failure suppressed on it.
                                     if (e instanceof VirtualMachineError || e instanceof ThreadDeath) {
                                         try {
-                                            e.addSuppressed(initializationFailure);
+                                            StreamBase.addSuppressedIfDistinct(e, initializationFailure);
                                         } catch (final Throwable ignored) { //NOSONAR
                                             // Recording context must not replace the fatal error, even if it runs out of memory.
                                         }
 
                                         initializationFailure = e;
-                                    } else if (!Arrays.asList(initializationFailure.getSuppressed()).contains(e)) {
-                                        initializationFailure.addSuppressed(e);
+                                    } else {
+                                        StreamBase.addSuppressedIfDistinct(initializationFailure, e);
                                     }
                                 }
                             } finally {
@@ -721,16 +821,14 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                         // A rejected iterator exists only after the recursive-access IllegalStateException,
                         // so this fatal error is never the cached failure itself.
                         try {
-                            closeFailure.addSuppressed(initializationFailure);
+                            StreamBase.addSuppressedIfDistinct(closeFailure, initializationFailure);
                         } catch (final Throwable ignored) { //NOSONAR
                             // Recording context must not replace the fatal error, even if it runs out of memory.
                         }
 
                         throw closeFailure;
                     } catch (final Throwable closeFailure) {
-                        if (closeFailure != initializationFailure) {
-                            initializationFailure.addSuppressed(closeFailure);
-                        }
+                        StreamBase.addSuppressedIfDistinct(initializationFailure, closeFailure);
                     }
                 }
 
@@ -742,8 +840,14 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     }
 
     /**
-     * Creates an IntIteratorEx from an Iterator of Integer objects.
-     * Automatically unwraps Integer objects to primitive ints.
+     * Returns a stream iterator that unboxes {@link Integer} values on demand.
+     * The returned iterator shares the source cursor. If the source implements
+     * {@link PrimitiveIterator.OfInt}, the adapter can read primitive values directly.
+     *
+     * <p>Unboxing a {@code null} element in {@link #nextInt()}, {@link #toArray()},
+     * or {@link #toList()} throws {@link NullPointerException}. The adapter can
+     * count or skip a {@code null} element with {@link #count()} or {@link #advance(long)}
+     * without unboxing it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -751,12 +855,9 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
      * IntIteratorEx iterEx = IntIteratorEx.from(iter);
      * }</pre>
      *
-     * <p>The returned iterator throws {@link NullPointerException} when a {@code null} element
-     * is unboxed by its next method (and so by {@code toArray()} and {@code toList()}). {@link #count()} and
-     * {@link #advance(long)} do not unbox the elements they consume, so they count or skip a {@code null} element.</p>
-     *
-     * @param iterator the Iterator of Integer objects (can be null)
-     * @return an IntIteratorEx unwrapping the given iterator, or empty iterator if {@code iterator} is {@code null}
+     * @param iterator the iterator to adapt, which may be {@code null}
+     * @return an iterator over the unboxed values, or an empty iterator if {@code iterator} is {@code null}
+     * @see #of(IntIterator)
      */
     public static IntIteratorEx from(final Iterator<Integer> iterator) {
         if (iterator == null || iterator == ObjIterator.<Integer> empty() || iterator == ObjListIterator.<Integer> empty()
@@ -797,6 +898,15 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                 }
 
                 @Override
+                void advanceResumably(final long n, final long[] left) {
+                    if (iteratorEx == null || ObjIteratorEx.skipKind(iteratorEx) == ObjIteratorEx.SKIP_BY_NEXT) {
+                        super.advanceResumably(n, left);
+                    } else {
+                        ObjIteratorEx.advanceAsBefore(iteratorEx, n, left);
+                    }
+                }
+
+                @Override
                 public long count() {
                     if (iteratorEx != null) {
                         return iteratorEx.count();
@@ -811,50 +921,14 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                 }
             };
         } else if (iterator instanceof IteratorEx<Integer> iteratorEx) {
-
-            return new IntIteratorEx() {
-                @Override
-                public boolean hasNext() {
-                    return iteratorEx.hasNext();
-                }
-
-                /**
-                 * {@inheritDoc}
-                 *
-                 * @throws NoSuchElementException if the source iterator is exhausted
-                 * @throws NullPointerException if the source iterator returns {@code null}
-                 */
-                @Override
-                public int nextInt() throws NoSuchElementException, NullPointerException {
-                    return iteratorEx.next();
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return ObjIteratorEx.supportsFailureAtomicAdvance(iteratorEx);
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0) {
-                        return;
-                    }
-
-                    iteratorEx.advance(n);
-                }
-
-                @Override
-                public long count() {
-                    return iteratorEx.count();
-                }
-
-                @Override
-                public void closeResource() {
-                    iteratorEx.closeResource();
-                }
-            };
+            return new Unboxed<>(iteratorEx);
         } else {
-            return new IntIteratorEx() {
+            final class View extends IntIteratorEx implements StreamBase.ProbeView {
+                @Override
+                public Iterator<?> probeInput() {
+                    return iterator;
+                }
+
                 @Override
                 public boolean hasNext() {
                     return iterator.hasNext();
@@ -884,6 +958,11 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                 }
 
                 @Override
+                void advanceResumably(final long n, final long[] left) {
+                    ObjIteratorEx.advanceBoxedResumably(iterator, n, left);
+                }
+
+                @Override
                 public long count() {
                     if (iterator instanceof ObjIterator<?> objIter) {
                         return objIter.count();
@@ -905,33 +984,30 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
                 public void closeResource() {
                     ObjIteratorEx.closeResource(iterator);
                 }
-            };
+            }
+            return new View();
         }
     }
 
     /**
-     * Advances the iterator by skipping up to {@code n} elements.
-     * This default implementation calls {@link #nextInt()} repeatedly.
-     * Subclasses may override for a more efficient implementation.
+     * Immediately skips up to {@code n} remaining elements. If fewer elements
+     * remain, this iterator advances to the end. A nonpositive {@code n} has no effect.
+     *
+     * <p>The default implementation calls {@link #nextInt()} repeatedly.
+     * Subclasses may skip elements in bulk.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IntIteratorEx iter = IntIteratorEx.of(1, 2, 3, 4, 5);
-     * iter.advance(3);
-     * assertEquals(4, iter.nextInt());
-     *
-     * // Non-positive values are ignored
-     * IntIteratorEx iter2 = IntIteratorEx.of(1, 2);
-     * iter2.advance(0);
-     * assertEquals(1, iter2.nextInt());
-     *
-     * // Advancing beyond available elements exhausts the iterator
-     * IntIteratorEx iter3 = IntIteratorEx.of(1, 2);
-     * iter3.advance(100);
-     * assertFalse(iter3.hasNext());
+     * IntIteratorEx iter = IntIteratorEx.of(1, 2, 3);
+     * iter.advance(1);
+     * iter.nextInt();   // 2
+     * iter.advance(10);
+     * iter.hasNext();   // false
      * }</pre>
      *
-     * @param n the number of elements to skip; non-positive values are ignored
+     * @param n the number of elements to skip
+     * @see #skip(long)
+     * @see #count()
      */
     @Override
     public void advance(long n) {
@@ -946,23 +1022,20 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     }
 
     /**
-     * Counts the remaining elements by consuming them all.
-     * After this call the iterator is exhausted.
-     * This default implementation calls {@link #nextInt()} repeatedly.
-     * Subclasses may override for a more efficient implementation.
+     * Counts and consumes the remaining elements. On normal completion, the cursor
+     * is at the end of the iteration. The default implementation calls {@link #nextInt()}
+     * repeatedly. Subclasses may count elements in bulk.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntIteratorEx iter = IntIteratorEx.of(1, 2, 3);
-     * assertEquals(3, iter.count());
-     * assertFalse(iter.hasNext()); // iterator is exhausted after count()
-     *
-     * // Empty iterator returns 0
-     * IntIteratorEx empty = IntIteratorEx.empty();
-     * assertEquals(0, empty.count());
+     * iter.nextInt();
+     * iter.count();     // 2
+     * iter.hasNext();   // false
      * }</pre>
      *
-     * @return the number of elements that remained before this call
+     * @return the number of remaining elements, or {@code 0} if none remain
+     * @see #advance(long)
      */
     @Override
     public long count() {
@@ -977,26 +1050,135 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
     }
 
     /**
-     * Closes this iterator and releases any resources it holds.
-     * The default implementation is a no-op. Subclasses that hold
-     * resources should override this method.
+     * Releases resources held by this iterator. The default implementation does nothing.
+     * Subclasses that own resources should override this method. Discard the iterator
+     * after cleanup, even if it still permits reads.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * IntIteratorEx iter = IntIteratorEx.of(1, 2);
-     * iter.closeResource();        // releases resources (a no-op for this implementation)
-     * assertTrue(iter.hasNext());  // closeResource() does not consume elements
-     *
-     * // Safe to call closeResource() multiple times
-     * IntIteratorEx iter2 = IntIteratorEx.of(3, 4);
-     * iter2.closeResource();
-     * iter2.closeResource(); // leaves the iterator unchanged
-     * }</pre>
-     *
+     * @see IteratorEx#closeResource()
      */
     @Override
     public void closeResource() {
         // Do nothing.
+    }
+
+    private static class Unboxed<I extends IteratorEx<Integer>> extends IntIteratorEx implements StreamBase.ProbeView {
+        final I source;
+
+        Unboxed(final I source) {
+            this.source = source;
+        }
+
+        @Override
+        public final Iterator<?> probeInput() {
+            return source;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return source.hasNext();
+        }
+
+        /**
+         * {@inheritDoc}
+         *
+         * @throws NoSuchElementException if the source iterator is exhausted
+         * @throws NullPointerException if the source iterator returns {@code null}
+         */
+        @Override
+        public int nextInt() throws NoSuchElementException, NullPointerException {
+            return source.next();
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return ObjIteratorEx.supportsFailureAtomicAdvance(source);
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n <= 0) {
+                return;
+            }
+
+            source.advance(n);
+        }
+
+        @Override
+        void advanceResumably(final long n, final long[] left) {
+            ObjIteratorEx.advanceBoxedResumably(source, n, left);
+        }
+
+        @Override
+        public long count() {
+            return source.count();
+        }
+
+        @Override
+        public void closeResource() {
+            source.closeResource();
+        }
+    }
+
+    static final class Ordered extends Unboxed<StreamBase.SeriesOrder<Integer>> implements StreamBase.PrimitiveOrder {
+        Ordered(final StreamBase.SeriesOrder<Integer> order) {
+            super(order);
+        }
+
+        @Override
+        public StreamBase.SeriesOrder<Integer> order() {
+            return source;
+        }
+
+        @Override
+        public int nextInt() {
+            // The last advance releases the source, so keep it locally for this read.
+            final StreamBase.SeriesInput<? extends Integer> values = source.values();
+            final long index = source.nextIndex();
+            if (values instanceof IntStream.RangeIterator range) {
+                return range.rawAt(index);
+            }
+            return values instanceof StreamBase.RepeatedIntegral repeat ? (int) repeat.repeatedValue() : values.boxedAt(index);
+        }
+
+        @Override
+        public int[] toArray() {
+            final StreamBase.SeriesInput<? extends Integer> values = source.values();
+            if (values == null) {
+                return N.EMPTY_INT_ARRAY;
+            }
+
+            final int[] result = new int[StreamBase.checkedSeriesSize(this, "array")];
+            if (values instanceof IntStream.RangeIterator range) {
+                int offset = 0;
+                while (offset < result.length) {
+                    final int end = copyRunEnd(offset, result.length);
+                    long index = source.remainingIndex(offset);
+                    final long stride = end - offset > 1 ? source.remainingIndex(offset + 1) - index : 1;
+                    for (; offset < end; offset++, index += stride) {
+                        result[offset] = range.rawAt(index);
+                    }
+                }
+            } else if (values instanceof StreamBase.RepeatedIntegral repeat) {
+                N.fill(result, (int) repeat.repeatedValue());
+            } else {
+                for (int i = 0; i < result.length; i++) {
+                    result[i] = values.boxedAt(source.remainingIndex(i));
+                }
+            }
+            source.count();
+            return result;
+        }
+
+        @Override
+        public IntList toList() {
+            return IntList.of(toArray());
+        }
+
+        @Override
+        long remainingForCount() {
+            // Inspecting an unused adapter must not detach and close its source.
+            return source.loadedRemainingForCount();
+        }
     }
 
     /**
@@ -1004,7 +1186,7 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
      * {@link #stop() stop} it.
      */
     // deep review 2026-11-30 (round 6, primitive defer): as ObjIteratorEx.DeferredIterator (round 5, S-12)
-    abstract static class DeferredIterator extends IntIteratorEx {
+    abstract static class DeferredIterator extends IntIteratorEx implements ObjIteratorEx.DeferredInput<IntIteratorEx> {
         /**
          * Makes this iterator report no further elements from now on - {@link #hasNext()} returns {@code false}, and
          * the bulk reads ({@code advance}, {@code count}, {@code toArray}, {@code toList}) find nothing - whatever the
@@ -1013,6 +1195,67 @@ public abstract class IntIteratorEx extends IntIterator implements IteratorEx<In
          * affected: an element that {@code hasNext()} reported before the stop is still returned. The stop may come
          * from another thread than the one that traverses this iterator.
          */
-        abstract void stop();
+        @Override
+        public abstract void stop();
+    }
+
+    // Widening cannot reject an element or run a callback. Preserve terminal size and cycle
+    // accounting as well as the upstream skip progress, without boxing individual values.
+    abstract static class Widened<I extends IteratorEx<?>> extends IntIteratorEx implements ObjIteratorEx.Widening {
+        final I source;
+
+        Widened(final I source) {
+            this.source = source;
+        }
+
+        @Override
+        public final IteratorEx<?> input() {
+            return source;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            return source.hasNext();
+        }
+
+        @Override
+        public final long count() {
+            return source.count();
+        }
+
+        @Override
+        final long remainingForCount() {
+            return ObjIteratorEx.wrappedSize(source);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return ObjIteratorEx.wrappedCoversPrefix(source, length);
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return ObjIteratorEx.tryCountCycle(source, skipped, cap, prefix);
+        }
+
+        @Override
+        final boolean supportsFailureAtomicAdvance() {
+            return ObjIteratorEx.supportsFailureAtomicAdvance(source);
+        }
+
+        @Override
+        public final void advance(final long n) {
+            source.advance(n);
+        }
+
+        @Override
+        final void advanceResumably(final long n, final long[] left) {
+            ObjIteratorEx.forwardResumableAdvance(source, n, left);
+        }
+
+        @Override
+        public void closeResource() {
+            source.closeResource();
+        }
     }
 }

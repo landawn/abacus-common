@@ -43,65 +43,13 @@ import com.landawn.abacus.util.stream.ShortStream;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * A comprehensive utility class providing Optional and {@code Nullable} container implementations for all primitive
- * types and objects. This utility class serves as the central hub for optional value handling in functional
- * programming contexts. Its type-safe containers may be empty or contain a value (including an explicit
- * {@code null} in {@link Nullable}) and provide extensive functional operations, stream integration, and
- * null-safe transformations.
+ * Containers for values that may be absent. {@link Optional} holds a non-null value or is empty.
+ * {@link Nullable} also represents a present {@code null}, such as the value of an existing map key.
+ * Each primitive type has a specialized container that stores its value without boxing.
  *
- * <p>The class name "u" follows the pattern of short, memorable utility class names (similar to Arrays, Collections)
- * and provides a complete set of Optional implementations that extend beyond Java's standard Optional to include
- * all primitive types (boolean, char, byte, short, int, long, float, double) with consistent APIs and enhanced
- * functionality for functional programming patterns and stream processing.</p>
- *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Complete Primitive Coverage:</b> Optional implementations that store every primitive type without boxing</li>
- *   <li><b>Functional Programming Support:</b> map, flatMap, filter, and other functional operations for all types</li>
- *   <li><b>Stream Integration:</b> Seamless conversion to streams for pipeline processing</li>
- *   <li><b>Type-Safe Transformations:</b> Cross-type mapping between different primitive types and objects</li>
- *   <li><b>Exception-Safe Operations:</b> Support for exception-throwing functional interfaces</li>
- *   <li><b>Structurally Immutable Design:</b> Container state cannot change after construction</li>
- *   <li><b>Null Safety:</b> Comprehensive {@code null} handling with explicit empty state representation</li>
- *   <li><b>Collection Conversion:</b> Direct conversion to various collection types with proper handling</li>
- * </ul>
- *
- * <p><b>Core Problem Solved:</b>
- * Java provides {@code OptionalInt}, {@code OptionalLong}, and {@code OptionalDouble}, but the other
- * primitive types still require a boxed {@code Optional<Wrapper>}. Boxing primitive values:</p>
- * <ul>
- *   <li>Creates unnecessary object allocation overhead</li>
- *   <li>Reduces performance in primitive-heavy computations</li>
- *   <li>Lacks type-specific operations for primitive types</li>
- *   <li>Forces developers to use wrapper types or {@code null} sentinels instead of primitives</li>
- * </ul>
- * <p>This class solves these issues by providing dedicated Optional implementations for each primitive type
- * with optimized performance and type-specific operations.</p>
- *
- * <p><b>Available Optional Types:</b></p>
- * <ul>
- *   <li><b>{@code OptionalBoolean}:</b> Container for boolean values with logical operations</li>
- *   <li><b>{@code OptionalChar}:</b> Container for character values with character-specific operations</li>
- *   <li><b>{@code OptionalByte}:</b> Container for byte values with numeric operations</li>
- *   <li><b>{@code OptionalShort}:</b> Container for short values with numeric operations</li>
- *   <li><b>{@code OptionalInt}:</b> Container for int values with enhanced numeric operations</li>
- *   <li><b>{@code OptionalLong}:</b> Container for long values with enhanced numeric operations</li>
- *   <li><b>{@code OptionalFloat}:</b> Container for float values with floating-point operations</li>
- *   <li><b>{@code OptionalDouble}:</b> Container for double values with enhanced floating-point operations</li>
- *   <li><b>{@code Optional<T>}:</b> Enhanced object container with additional functional operations</li>
- *   <li><b>{@code Nullable<T>}:</b> Specialized container allowing explicit {@code null} value storage</li>
- * </ul>
- *
- * <p><b>Common Use Cases:</b></p>
- * <ul>
- *   <li><b>Safe Primitive Operations:</b> Handling potentially absent primitive values without boxing</li>
- *   <li><b>Stream Processing:</b> Optional values in stream pipelines with type safety</li>
- *   <li><b>Configuration Values:</b> Optional configuration parameters with default fallbacks</li>
- *   <li><b>Database Operations:</b> Handling {@code nullable} database fields with type safety</li>
- *   <li><b>API Responses:</b> Optional fields in API responses with proper {@code null} handling</li>
- *   <li><b>Mathematical Computations:</b> Safe division, square root, and other operations that may fail</li>
- *   <li><b>Resource Management:</b> Optional resource availability with safe access patterns</li>
- * </ul>
+ * <p>Operations accepting {@link Throwables} callbacks propagate their declared exceptions.
+ * The containers are immutable, but they share references to their contents. Sharing an object
+ * container between threads requires the same care as sharing the value itself.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -156,49 +104,6 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Stream conversion: O(1) for single-element or empty stream creation</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b></p>
- * <ul>
- *   <li><b>Immutable Container State:</b> Each container contains only final fields</li>
- *   <li><b>Primitive Containers:</b> Primitive optional instances are safe to share between threads</li>
- *   <li><b>Object Containers:</b> Sharing an {@code Optional<T>} or {@code Nullable<T>} is only as safe as
- *       sharing the contained value and the callbacks supplied to its methods</li>
- * </ul>
- *
- * <p><b>Functional Programming Support:</b>
- * Each Optional type provides comprehensive functional programming operations:</p>
- * <ul>
- *   <li><b>Filtering:</b> {@code filter()} with type-specific predicates</li>
- *   <li><b>Mapping:</b> {@code map()} for same-type transformations</li>
- *   <li><b>Cross-Type Mapping:</b> {@code mapToInt()}, {@code mapToDouble()}, {@code mapToObj()}, etc.</li>
- *   <li><b>Flat Mapping:</b> {@code flatMap()} for optional-returning transformations</li>
- *   <li><b>Conditional Actions:</b> {@code ifPresent()}, {@code ifPresentOrElse()}</li>
- *   <li><b>Alternative Values:</b> {@code or()}, {@code orElse()}, {@code orElseGet()}, {@code orElseThrow()}</li>
- * </ul>
- *
- * <p><b>Exception Handling Integration:</b></p>
- * <ul>
- *   <li><b>Throwables Support:</b> Mapping, filtering, and conditional methods accept exception-throwing interfaces where declared</li>
- *   <li><b>Type-Safe Exceptions:</b> Generic exception types provide compile-time safety</li>
- *   <li><b>Exception Propagation:</b> Exceptions are properly propagated through functional chains</li>
- *   <li><b>Checked Exceptions:</b> Callback exception types are propagated through generic method signatures</li>
- * </ul>
- *
- * <p><b>Stream Integration:</b></p>
- * <ul>
- *   <li><b>Direct Conversion:</b> {@code stream()} method for immediate stream creation</li>
- *   <li><b>Type-Specific Streams:</b> Returns appropriate stream type (IntStream, DoubleStream, etc.)</li>
- *   <li><b>Empty Handling:</b> Empty optionals produce empty streams</li>
- *   <li><b>Pipeline Compatibility:</b> Seamless integration with stream processing pipelines</li>
- * </ul>
- *
- * <p><b>Collection Conversion:</b></p>
- * <ul>
- *   <li><b>Standard Collections:</b> {@code toList()}, {@code toSet()} for mutable collections</li>
- *   <li><b>Immutable Collections:</b> {@code toImmutableList()}, {@code toImmutableSet()} for immutable variants</li>
- *   <li><b>Proper Sizing:</b> Collections are properly sized (empty or single-element)</li>
- *   <li><b>Type Safety:</b> Collections maintain proper generic types</li>
- * </ul>
- *
  * <p><b>Cross-Type Transformations:</b></p>
  * <ul>
  *   <li><b>From {@code Optional}/{@code Nullable}:</b> a complete set - {@code mapToBoolean()},
@@ -214,14 +119,6 @@ import com.landawn.abacus.util.stream.Stream;
  *       result yields an empty {@code Optional}) and back via {@code Optional.mapToXxx()}</li>
  * </ul>
  *
- * <p><b>Null Safety Features:</b></p>
- * <ul>
- *   <li><b>Explicit Empty State:</b> Clear distinction between empty and null</li>
- *   <li><b>Null-Safe Factories:</b> {@code ofNullable()} methods handle {@code null} inputs gracefully</li>
- *   <li><b>Safe Unwrapping:</b> {@code orElse()} and related methods provide safe value extraction</li>
- *   <li><b>Nullable Variant:</b> Separate {@code Nullable} type for cases where {@code null} values are meaningful</li>
- * </ul>
- *
  * <p><b>Comparison and Equality:</b></p>
  * <ul>
  *   <li><b>Value-Based Equality:</b> Equality based on presence and value comparison</li>
@@ -229,54 +126,6 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Natural Ordering:</b> Primitive optional implementations use empty-first ordering; object
  *       {@code Optional} and {@code Nullable} do not implement {@link Comparable}</li>
  *   <li><b>Type Safety:</b> Comparison only between same Optional types</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use primitive optionals instead of Optional&lt;Wrapper&gt; for better performance</li>
- *   <li>Prefer functional operations (map, filter) over imperative isPresent() checks</li>
- *   <li>Use appropriate orElse methods to provide meaningful default values</li>
- *   <li>Chain operations functionally rather than nested isPresent() calls</li>
- *   <li>Consider using {@code Nullable} when {@code null} is a meaningful value rather than absence</li>
- * </ul>
- *
- * <p><b>Error Handling:</b></p>
- * <ul>
- *   <li>Throws {@link NoSuchElementException} when accessing absent values via {@code get()}</li>
- *   <li>Null callback handling and exception types are documented by individual methods</li>
- *   <li>Provides safe alternatives to exception-throwing operations</li>
- *   <li>Clear error messages for debugging absent value access</li>
- * </ul>
- *
- * <p><b>Memory Management:</b></p>
- * <ul>
- *   <li>Small, fixed container state: a value plus a presence flag where required</li>
- *   <li>Object containers retain a strong reference to their value for the lifetime of the container</li>
- *   <li>Empty instances and selected common values use small, bounded static caches</li>
- * </ul>
- *
- * <p><b>Integration with Standard APIs:</b></p>
- * <ul>
- *   <li><b>Java Optional:</b> Conversion methods to/from standard Optional where appropriate</li>
- *   <li><b>Stream API:</b> Native integration with all stream types</li>
- *   <li><b>Collection Framework:</b> Direct conversion to standard collection types</li>
- *   <li><b>Async-friendly values:</b> Optional results can be returned from async callbacks and futures without special integration APIs</li>
- * </ul>
- *
- * <p><b>Specialized Features by Type:</b></p>
- * <ul>
- *   <li><b>Numeric Types:</b> Type-specific filtering, mapping, conversion, and stream access</li>
- *   <li><b>Character Type:</b> Character filtering, mapping, conversion, and stream access</li>
- *   <li><b>Boolean Type:</b> Boolean filtering, mapping, and conditional execution</li>
- *   <li><b>Object Types:</b> Null-aware filtering, mapping, flat mapping, and conversions</li>
- * </ul>
- *
- * <p><b>Comparison with Standard Optional:</b></p>
- * <ul>
- *   <li><b>Performance:</b> Primitive values are stored without boxing</li>
- *   <li><b>Type Safety:</b> Compile-time type checking for primitive operations</li>
- *   <li><b>Functionality:</b> Enhanced operations specific to each primitive type</li>
- *   <li><b>Integration:</b> Better integration with primitive streams and collections</li>
  * </ul>
  *
  * @see java.util.Optional
@@ -292,7 +141,7 @@ import com.landawn.abacus.util.stream.Stream;
  * @see FloatStream
  * @see DoubleStream
  */
-public class u { // NOSONAR
+public final class u { // NOSONAR
 
     private static final String NO_VALUE_PRESENT = "No value present"; // deliberately matches java.util.Optional's message for the primitive optionals; Optional/Nullable use InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX
 
@@ -307,14 +156,28 @@ public class u { // NOSONAR
 
     /**
      * Message for a supplier that returns {@code null} where a non-null result is required
-     * ({@code or}, {@code orIfNull}). Like {@link #MAPPER_RETURNED_NULL}, every such site throws
-     * {@code NullPointerException} via {@code N.requireNonNull}; a {@code null} supplier argument is still an
-     * {@code IllegalArgumentException}.
+     * ({@code or}, {@code orIfNull}, {@code orElseThrow}, {@code orElseThrowIfNull}). A supplier that
+     * violates this postcondition triggers {@code NullPointerException}. Passing a {@code null} supplier
+     * argument triggers {@code IllegalArgumentException}.
      */
     private static final String SUPPLIER_RETURNED_NULL = "The supplier must not return null";
 
     private u() {
         // utility class
+    }
+
+    // These conversions return independent, mutable collections, including for a present null.
+    // Call the helpers only on the present branch to avoid boxing absent primitive values.
+    private static <T> List<T> mutableListOf(final T value) {
+        final List<T> list = new ArrayList<>(1);
+        list.add(value);
+        return list;
+    }
+
+    private static <T> Set<T> mutableSetOf(final T value) {
+        final Set<T> set = N.newHashSet(1);
+        set.add(value);
+        return set;
     }
 
     /**
@@ -437,7 +300,7 @@ public class u { // NOSONAR
          * @see #get()
          */
         @Beta
-        public boolean getAsBoolean() throws NoSuchElementException { // For AI
+        public boolean getAsBoolean() throws NoSuchElementException {
             return orElseThrow();
         }
 
@@ -499,7 +362,7 @@ public class u { // NOSONAR
 
         /**
          * If a value is present, performs the given action with the value,
-         * otherwise performs the given empty-based action.
+         * otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -510,7 +373,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed, if a value is present
-         * @param emptyAction the empty-based action to be performed, if no value is present
+         * @param emptyAction the action to be performed, if no value is present
          * @return this {@code OptionalBoolean}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -803,10 +666,7 @@ public class u { // NOSONAR
         /**
          * Returns the contained value if present; otherwise returns {@code false}.
          *
-         * <p>This is a convenience method equivalent to:</p>
-         * <pre>{@code
-         * return optional.orElse(false);
-         * }</pre>
+         * <p>Equivalent to {@code orElse(false)}.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -825,10 +685,7 @@ public class u { // NOSONAR
         /**
          * Returns the contained value if present; otherwise returns {@code true}.
          *
-         * <p>This is a convenience method equivalent to:</p>
-         * <pre>{@code
-         * return optional.orElse(true);
-         * }</pre>
+         * <p>Equivalent to {@code orElse(true)}.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1051,7 +908,7 @@ public class u { // NOSONAR
             if (isPresent) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -1085,16 +942,10 @@ public class u { // NOSONAR
          * OptionalBoolean.empty().toList();   // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the value if present, otherwise an empty {@code List}
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Boolean> toList() {
-            if (isPresent) {
-                final List<Boolean> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -1107,16 +958,10 @@ public class u { // NOSONAR
          * OptionalBoolean.empty().toSet();   // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the value if present, otherwise an empty {@code Set}
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Boolean> toSet() {
-            if (isPresent) {
-                final Set<Boolean> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -1200,8 +1045,6 @@ public class u { // NOSONAR
          */
         @Override
         public int compareTo(final OptionalBoolean optional) throws NullPointerException {
-            // N.requireNonNull, as OptionalInt/Long/Float/Double do: message "'optional' cannot be null" (r151: "optional";
-            // review 2026-11-26 nit I5e).
             N.requireNonNull(optional, cs.optional);
 
             if (!optional.isPresent) {
@@ -1305,12 +1148,14 @@ public class u { // NOSONAR
         /** The maximum character value that is cached (inclusive), corresponding to character code {@code 128}. */
         private static final char MAX_CACHED_VALUE = 128;
 
-        /** Pre-allocated cache of {@code OptionalChar} instances for character values 0–128 to avoid redundant allocation. */
-        private static final OptionalChar[] cached = new OptionalChar[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
+        // Defer the value table until the first cache hit.
+        private static final class Cache {
+            private static final OptionalChar[] VALUES = new OptionalChar[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
 
-        static {
-            for (int i = 0; i < cached.length; i++) {
-                cached[i] = new OptionalChar((char) (i + MIN_CACHED_VALUE));
+            static {
+                for (int i = 0; i < VALUES.length; i++) {
+                    VALUES[i] = new OptionalChar((char) (i + MIN_CACHED_VALUE));
+                }
             }
         }
 
@@ -1357,8 +1202,7 @@ public class u { // NOSONAR
          * @return an {@code OptionalChar} with the value present
          */
         public static OptionalChar of(final char value) {
-            //noinspection ConstantValue
-            return value >= MIN_CACHED_VALUE && value <= MAX_CACHED_VALUE ? cached[value - MIN_CACHED_VALUE] : new OptionalChar(value);
+            return value <= MAX_CACHED_VALUE ? Cache.VALUES[value - MIN_CACHED_VALUE] : new OptionalChar(value);
         }
 
         /**
@@ -1417,7 +1261,7 @@ public class u { // NOSONAR
          * @see #get()
          */
         @Beta
-        public char getAsChar() throws NoSuchElementException { // For AI
+        public char getAsChar() throws NoSuchElementException {
             return orElseThrow();
         }
 
@@ -1479,7 +1323,7 @@ public class u { // NOSONAR
 
         /**
          * If a value is present, performs the given action with the value,
-         * otherwise performs the given empty-based action.
+         * otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1497,7 +1341,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed, if a value is present
-         * @param emptyAction the empty-based action to be performed, if no value is present
+         * @param emptyAction the action to be performed, if no value is present
          * @return this {@code OptionalChar}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -1956,7 +1800,7 @@ public class u { // NOSONAR
             if (isPresent()) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -1995,16 +1839,10 @@ public class u { // NOSONAR
          * OptionalChar.empty().toList();  // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the value if present, otherwise an empty {@code List}
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Character> toList() {
-            if (isPresent) {
-                final List<Character> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -2019,16 +1857,10 @@ public class u { // NOSONAR
          * OptionalChar.empty().toSet();  // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the value if present, otherwise an empty {@code Set}
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Character> toSet() {
-            if (isPresent) {
-                final Set<Character> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -2119,8 +1951,6 @@ public class u { // NOSONAR
          */
         @Override
         public int compareTo(final OptionalChar optional) throws NullPointerException {
-            // N.requireNonNull, as OptionalInt/Long/Float/Double do: message "'optional' cannot be null" (r151: "optional";
-            // review 2026-11-26 nit I5e).
             N.requireNonNull(optional, cs.optional);
 
             if (!optional.isPresent) {
@@ -2223,12 +2053,14 @@ public class u { // NOSONAR
         /** The maximum byte value that is cached (inclusive), equal to {@link Byte#MAX_VALUE} ({@code 127}). */
         private static final byte MAX_CACHED_VALUE = Byte.MAX_VALUE;
 
-        /** Pre-allocated cache of {@code OptionalByte} instances covering all possible byte values (-128 to 127). */
-        private static final OptionalByte[] cached = new OptionalByte[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
+        // An empty optional does not need a table of every byte value.
+        private static final class Cache {
+            private static final OptionalByte[] VALUES = new OptionalByte[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
 
-        static {
-            for (int i = 0; i < cached.length; i++) {
-                cached[i] = new OptionalByte((byte) (i + MIN_CACHED_VALUE));
+            static {
+                for (int i = 0; i < VALUES.length; i++) {
+                    VALUES[i] = new OptionalByte((byte) (i + MIN_CACHED_VALUE));
+                }
             }
         }
 
@@ -2276,7 +2108,7 @@ public class u { // NOSONAR
          * @return an {@code OptionalByte} with the value present
          */
         public static OptionalByte of(final byte value) {
-            return cached[value - MIN_CACHED_VALUE];
+            return Cache.VALUES[value - MIN_CACHED_VALUE];
         }
 
         /**
@@ -2332,7 +2164,7 @@ public class u { // NOSONAR
          * @see #get()
          */
         @Beta
-        public byte getAsByte() throws NoSuchElementException { // For AI
+        public byte getAsByte() throws NoSuchElementException {
             return orElseThrow();
         }
 
@@ -2415,7 +2247,7 @@ public class u { // NOSONAR
 
         /**
          * If a value is present, performs the given action with the value,
-         * otherwise performs the given empty-based action.
+         * otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2426,7 +2258,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception the action may throw
          * @param <E2> the type of exception the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code OptionalByte}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -2844,7 +2676,7 @@ public class u { // NOSONAR
             if (isPresent) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -2894,16 +2726,10 @@ public class u { // NOSONAR
          * System.out.println(emptyList);  // prints []
          * }</pre>
          *
-         * @return a {@code List} containing the optional value if present, otherwise an empty list
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Byte> toList() {
-            if (isPresent) {
-                final List<Byte> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -2924,16 +2750,10 @@ public class u { // NOSONAR
          * System.out.println(emptySet);  // prints []
          * }</pre>
          *
-         * @return a {@code Set} containing the optional value if present, otherwise an empty set
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Byte> toSet() {
-            if (isPresent) {
-                final Set<Byte> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -3017,8 +2837,6 @@ public class u { // NOSONAR
          */
         @Override
         public int compareTo(final OptionalByte optional) throws NullPointerException {
-            // N.requireNonNull, as OptionalInt/Long/Float/Double do: message "'optional' cannot be null" (r151: "optional";
-            // review 2026-11-26 nit I5e).
             N.requireNonNull(optional, cs.optional);
 
             if (!optional.isPresent) {
@@ -3121,12 +2939,14 @@ public class u { // NOSONAR
         /** The maximum short value that is cached (inclusive): {@code 256}. */
         private static final short MAX_CACHED_VALUE = 256;
 
-        /** Pre-allocated cache of {@code OptionalShort} instances for values in the range [{@code -128}, {@code 256}]. */
-        private static final OptionalShort[] cached = new OptionalShort[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
+        // Defer the value table until the first cache hit.
+        private static final class Cache {
+            private static final OptionalShort[] VALUES = new OptionalShort[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
 
-        static {
-            for (int i = 0; i < cached.length; i++) {
-                cached[i] = new OptionalShort((short) (i + MIN_CACHED_VALUE));
+            static {
+                for (int i = 0; i < VALUES.length; i++) {
+                    VALUES[i] = new OptionalShort((short) (i + MIN_CACHED_VALUE));
+                }
             }
         }
 
@@ -3174,7 +2994,7 @@ public class u { // NOSONAR
          * @return an {@code OptionalShort} with the value present
          */
         public static OptionalShort of(final short value) {
-            return value >= MIN_CACHED_VALUE && value <= MAX_CACHED_VALUE ? cached[value - MIN_CACHED_VALUE] : new OptionalShort(value);
+            return value >= MIN_CACHED_VALUE && value <= MAX_CACHED_VALUE ? Cache.VALUES[value - MIN_CACHED_VALUE] : new OptionalShort(value);
         }
 
         /**
@@ -3230,7 +3050,7 @@ public class u { // NOSONAR
          * @see #get()
          */
         @Beta
-        public short getAsShort() throws NoSuchElementException { // For AI
+        public short getAsShort() throws NoSuchElementException {
             return orElseThrow();
         }
 
@@ -3292,7 +3112,7 @@ public class u { // NOSONAR
 
         /**
          * If a value is present, performs the given action with the value,
-         * otherwise performs the given empty-based action.
+         * otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3303,7 +3123,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception the action may throw
          * @param <E2> the type of exception the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code OptionalShort}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -3721,7 +3541,7 @@ public class u { // NOSONAR
             if (isPresent) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -3755,16 +3575,10 @@ public class u { // NOSONAR
          * OptionalShort.empty().toList();         // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the optional value if present, otherwise an empty list
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Short> toList() {
-            if (isPresent) {
-                final List<Short> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -3777,16 +3591,10 @@ public class u { // NOSONAR
          * OptionalShort.empty().toSet();         // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the optional value if present, otherwise an empty set
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Short> toSet() {
-            if (isPresent) {
-                final Set<Short> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -3870,8 +3678,6 @@ public class u { // NOSONAR
          */
         @Override
         public int compareTo(final OptionalShort optional) throws NullPointerException {
-            // N.requireNonNull, as OptionalInt/Long/Float/Double do: message "'optional' cannot be null" (r151: "optional";
-            // review 2026-11-26 nit I5e).
             N.requireNonNull(optional, cs.optional);
 
             if (!optional.isPresent) {
@@ -4044,12 +3850,14 @@ public class u { // NOSONAR
         /** The maximum int value that is cached (inclusive): {@code 1024}. */
         private static final int MAX_CACHED_VALUE = 1024;
 
-        /** Pre-allocated cache of {@code OptionalInt} instances for values in the range [{@code -256}, {@code 1024}]. */
-        private static final OptionalInt[] cached = new OptionalInt[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
+        // Defer the value table until the first cache hit.
+        private static final class Cache {
+            private static final OptionalInt[] VALUES = new OptionalInt[MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1];
 
-        static {
-            for (int i = 0; i < cached.length; i++) {
-                cached[i] = new OptionalInt(i + MIN_CACHED_VALUE);
+            static {
+                for (int i = 0; i < VALUES.length; i++) {
+                    VALUES[i] = new OptionalInt(i + MIN_CACHED_VALUE);
+                }
             }
         }
 
@@ -4097,7 +3905,7 @@ public class u { // NOSONAR
          * @return an {@code OptionalInt} with the value present
          */
         public static OptionalInt of(final int value) {
-            return value >= MIN_CACHED_VALUE && value <= MAX_CACHED_VALUE ? cached[value - MIN_CACHED_VALUE] : new OptionalInt(value);
+            return value >= MIN_CACHED_VALUE && value <= MAX_CACHED_VALUE ? Cache.VALUES[value - MIN_CACHED_VALUE] : new OptionalInt(value);
         }
 
         /**
@@ -4241,7 +4049,7 @@ public class u { // NOSONAR
 
         /**
          * If a value is present, performs the given action with the value,
-         * otherwise performs the given empty-based action.
+         * otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4252,7 +4060,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception the action may throw
          * @param <E2> the type of exception the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code OptionalInt}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -4768,7 +4576,7 @@ public class u { // NOSONAR
             if (isPresent) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -4800,16 +4608,10 @@ public class u { // NOSONAR
          * OptionalInt.empty().toList();  // returns []
          * }</pre>
          *
-         * @return a List containing the value if present, otherwise an empty List
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Integer> toList() {
-            if (isPresent) {
-                final List<Integer> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -4821,16 +4623,10 @@ public class u { // NOSONAR
          * OptionalInt.empty().toSet();  // returns []
          * }</pre>
          *
-         * @return a Set containing the value if present, otherwise an empty Set
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Integer> toSet() {
-            if (isPresent) {
-                final Set<Integer> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -5102,12 +4898,14 @@ public class u { // NOSONAR
         /** The maximum long value that is cached (inclusive): {@code 1024}. */
         private static final long MAX_CACHED_VALUE = 1024;
 
-        /** Pre-allocated cache of {@code OptionalLong} instances for values in the range [{@code -256}, {@code 1024}]. */
-        private static final OptionalLong[] cached = new OptionalLong[(int) (MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1)];
+        // Defer the value table until the first cache hit.
+        private static final class Cache {
+            private static final OptionalLong[] VALUES = new OptionalLong[(int) (MAX_CACHED_VALUE - MIN_CACHED_VALUE + 1)];
 
-        static {
-            for (int i = 0; i < cached.length; i++) {
-                cached[i] = new OptionalLong(i + MIN_CACHED_VALUE);
+            static {
+                for (int i = 0; i < VALUES.length; i++) {
+                    VALUES[i] = new OptionalLong(i + MIN_CACHED_VALUE);
+                }
             }
         }
 
@@ -5154,7 +4952,7 @@ public class u { // NOSONAR
          * @return an {@code OptionalLong} with the value present
          */
         public static OptionalLong of(final long value) {
-            return value >= MIN_CACHED_VALUE && value <= MAX_CACHED_VALUE ? cached[(int) (value - MIN_CACHED_VALUE)] : new OptionalLong(value);
+            return value >= MIN_CACHED_VALUE && value <= MAX_CACHED_VALUE ? Cache.VALUES[(int) (value - MIN_CACHED_VALUE)] : new OptionalLong(value);
         }
 
         /**
@@ -5293,7 +5091,7 @@ public class u { // NOSONAR
         }
 
         /**
-         * If a value is present, performs the given action with the value, otherwise performs the given empty-based action.
+         * If a value is present, performs the given action with the value, otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -5304,7 +5102,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code OptionalLong}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -5735,7 +5533,7 @@ public class u { // NOSONAR
             if (isPresent) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -5767,16 +5565,10 @@ public class u { // NOSONAR
          * OptionalLong.empty().toList();  // returns []
          * }</pre>
          *
-         * @return a List containing the value if present, otherwise an empty List
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Long> toList() {
-            if (isPresent) {
-                final List<Long> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -5788,16 +5580,10 @@ public class u { // NOSONAR
          * OptionalLong.empty().toSet();  // returns []
          * }</pre>
          *
-         * @return a Set containing the value if present, otherwise an empty Set
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Long> toSet() {
-            if (isPresent) {
-                final Set<Long> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -6071,7 +5857,8 @@ public class u { // NOSONAR
          * @return an {@code OptionalFloat} with the value present
          */
         public static OptionalFloat of(final float value) {
-            return Float.compare(value, 0f) == 0 ? ZERO : new OptionalFloat(value);
+            // Only positive zero has an all-zero representation.
+            return Float.floatToRawIntBits(value) == 0 ? ZERO : new OptionalFloat(value);
         }
 
         /**
@@ -6125,7 +5912,7 @@ public class u { // NOSONAR
          * @see #get()
          */
         @Beta
-        public float getAsFloat() throws NoSuchElementException { // For AI
+        public float getAsFloat() throws NoSuchElementException {
             return orElseThrow();
         }
 
@@ -6185,7 +5972,7 @@ public class u { // NOSONAR
         }
 
         /**
-         * If a value is present, performs the given action with the value, otherwise performs the given empty-based action.
+         * If a value is present, performs the given action with the value, otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -6196,7 +5983,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code OptionalFloat}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -6627,7 +6414,7 @@ public class u { // NOSONAR
             if (isPresent) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -6659,16 +6446,10 @@ public class u { // NOSONAR
          * OptionalFloat.empty().toList();    // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the value if present, otherwise an empty list
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Float> toList() {
-            if (isPresent) {
-                final List<Float> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -6680,16 +6461,10 @@ public class u { // NOSONAR
          * OptionalFloat.empty().toSet();    // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the value if present, otherwise an empty set
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Float> toSet() {
-            if (isPresent) {
-                final Set<Float> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -6989,7 +6764,8 @@ public class u { // NOSONAR
          * @return an {@code OptionalDouble} containing the specified value
          */
         public static OptionalDouble of(final double value) {
-            return Double.compare(value, 0d) == 0 ? ZERO : new OptionalDouble(value);
+            // Only positive zero has an all-zero representation.
+            return Double.doubleToRawLongBits(value) == 0 ? ZERO : new OptionalDouble(value);
         }
 
         /**
@@ -7128,7 +6904,7 @@ public class u { // NOSONAR
         }
 
         /**
-         * If a value is present, performs the given action with the value, otherwise performs the given empty-based action.
+         * If a value is present, performs the given action with the value, otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -7139,7 +6915,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code OptionalDouble}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -7562,7 +7338,7 @@ public class u { // NOSONAR
             if (isPresent) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -7594,16 +7370,10 @@ public class u { // NOSONAR
          * OptionalDouble.empty().toList();   // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the value if present, otherwise an empty list
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<Double> toList() {
-            if (isPresent) {
-                final List<Double> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -7615,16 +7385,10 @@ public class u { // NOSONAR
          * OptionalDouble.empty().toSet();   // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the value if present, otherwise an empty set
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<Double> toSet() {
-            if (isPresent) {
-                final Set<Double> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -7822,21 +7586,6 @@ public class u { // NOSONAR
      * {@code NullPointerException} for a {@code null} value, and {@link #ofNullable(Object)} returns
      * {@link #empty()} for one. This mirrors the contract of {@link java.util.Optional}.
      *
-     * <p><b>Passing a bare {@code null} literal:</b> {@code Optional.of(null)} and
-     * {@code Optional.ofNullable(null)} do <i>not</i> reach the generic overloads above. The
-     * {@code String} overloads ({@link #of(String)}, {@link #ofNullable(String)}) are more specific and
-     * win, so the expression has static type {@code Optional<String>} and will not compile against any
-     * other target type - and an explicit type witness such as {@code Optional.<Integer>of(null)} does
-     * not change that (a non-generic method stays applicable when type arguments are supplied). Cast the
-     * argument instead: {@code Optional.of((Integer) null)}. Behaviour is unaffected either way -
-     * {@code of} throws {@code NullPointerException} and {@code ofNullable} returns {@code empty()}
-     * on every route.
-     *
-     * <p>The same precedence applies to <i>every</i> {@code String} argument, not only to
-     * {@code null}: {@code Optional<Object> o = Optional.of("abc");} does not compile, because the
-     * expression has static type {@code Optional<String>}. Cast the argument -
-     * {@code Optional.of((Object) "abc")} - whenever a wider element type is required.
-     *
      * <p>Container immutability is shallow: the value is not defensively copied. Mutating a contained
      * object can change what callers observe and can change this container's equality and hash code.
      * Thread-safe sharing therefore depends on the contained value.
@@ -7891,11 +7640,17 @@ public class u { // NOSONAR
      * <p>Conversion helpers are provided in both directions: {@link #from(java.util.Optional)},
      * {@link #toJdkOptional()}, {@link Nullable#from(Optional)}, and {@link Nullable#toOptional()}.
      *
+     * <p>{@link #of(Object)} and {@link #ofNullable(Object)} infer the target type even for strings
+     * and null literals. For example, {@code Optional<CharSequence> text = Optional.of("abc");}
+     * is valid. Recompile callers that used the former beta {@code of(String)} or
+     * {@code ofNullable(String)} overloads so they link to the generic factories.</p>
+     *
      * <p><b>Usage Example</b></p>
      * <pre>{@code
-     * Optional<User> user = repo.findById(id);          // returns empty if not found
-     * String displayName = user.map(User::getName)
-     *                          .orElse("(anonymous)");
+     * record User(String name) {}
+     * Map<Integer, User> users = Map.of(1, new User("Ada"));
+     * Optional<User> user = Optional.ofNullable(users.get(2));
+     * String displayName = user.map(User::name).orElse("(anonymous)");   // returns "(anonymous)"
      * }</pre>
      *
      * @param <T> the type of value
@@ -7956,36 +7711,8 @@ public class u { // NOSONAR
 
         /**
          * Returns an {@code Optional} containing the specified {@code non-null} value.
-         * Empty strings reuse a pre-allocated instance.
-         *
-         * <p><b>Usage Examples:</b></p>
-         * <pre>{@code
-         * Optional<String> opt = Optional.of("Hello");
-         * opt.get();   // returns "Hello"
-         * }</pre>
-         *
-         * <p><b>Note:</b> this overload is more specific than {@link #of(Object)}, so a bare {@code null}
-         * literal binds here and the expression has static type {@code Optional<String>}. See the
-         * class javadoc for the details and the cast that works around it.
-         *
-         * @param value the {@code non-null} value to store
-         * @return an {@code Optional} containing the specified value
-         * @throws NullPointerException if {@code value} is {@code null}
-         */
-        @Beta
-        public static Optional<String> of(final String value) throws NullPointerException {
-            Objects.requireNonNull(value);
-
-            if (value.isEmpty()) {
-                return EMPTY_STRING;
-            }
-
-            return new Optional<>(value);
-        }
-
-        /**
-         * Returns an {@code Optional} containing the specified {@code non-null} value.
-         * Canonical Boolean values and empty strings reuse pre-allocated instances.
+         * The canonical Boolean constants and {@link Strings#EMPTY} reuse pre-allocated containers.
+         * A distinct empty string retains its original reference.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -8006,37 +7733,8 @@ public class u { // NOSONAR
                 return (Optional<T>) TRUE;
             } else if (value == Boolean.FALSE) {
                 return (Optional<T>) FALSE;
-            } else if (value instanceof String str && str.isEmpty()) {
+            } else if (value == Strings.EMPTY) { // Identity preserves a caller's distinct, empty String.
                 return (Optional<T>) EMPTY_STRING;
-            }
-
-            return new Optional<>(value);
-        }
-
-        /**
-         * Returns an {@code Optional} containing the specified {@code String} value if {@code non-null}, otherwise returns an empty {@code Optional}.
-         * Special handling for empty strings: returns a cached instance for empty strings.
-         *
-         * <p><b>Usage Examples:</b></p>
-         * <pre>{@code
-         * Optional.ofNullable("abc").get();                // returns "abc"
-         * Optional.ofNullable("").get();                   // returns ""
-         * Optional.ofNullable((String) null).isPresent();  // returns false
-         * }</pre>
-         *
-         * <p><b>Note:</b> this overload is more specific than {@link #ofNullable(Object)}, so a bare {@code null}
-         * literal binds here and the expression has static type {@code Optional<String>}. See the
-         * class javadoc for the details and the cast that works around it.
-         *
-         * @param value the possibly-null value to store
-         * @return an {@code Optional} containing the specified value if {@code non-null}, otherwise an empty {@code Optional}
-         */
-        @Beta
-        public static Optional<String> ofNullable(final String value) {
-            if (value == null) {
-                return empty();
-            } else if (value.isEmpty()) {
-                return EMPTY_STRING;
             }
 
             return new Optional<>(value);
@@ -8163,7 +7861,7 @@ public class u { // NOSONAR
         }
 
         /**
-         * If a value is present, performs the given action with the value, otherwise performs the given empty-based action.
+         * If a value is present, performs the given action with the value, otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -8174,7 +7872,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code Optional}
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -8548,7 +8246,7 @@ public class u { // NOSONAR
          */
         @Beta
         public T orElseNull() {
-            return isPresent() ? value : null;
+            return value;
         }
 
         /**
@@ -8754,7 +8452,7 @@ public class u { // NOSONAR
             if (isPresent()) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -8786,16 +8484,10 @@ public class u { // NOSONAR
          * Optional.empty().toList();     // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the value if present, otherwise an empty {@code List}
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<T> toList() {
-            if (isPresent()) {
-                final List<T> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent() ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -8807,16 +8499,10 @@ public class u { // NOSONAR
          * Optional.empty().toSet();     // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the value if present, otherwise an empty {@code Set}
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<T> toSet() {
-            if (isPresent()) {
-                final Set<T> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent() ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -8870,11 +8556,7 @@ public class u { // NOSONAR
          * @return a {@code java.util.Optional} containing the value if present, otherwise an empty {@code java.util.Optional}
          */
         public java.util.Optional<T> toJdkOptional() {
-            if (isPresent()) {
-                return java.util.Optional.of(value);
-            } else {
-                return java.util.Optional.empty();
-            }
+            return java.util.Optional.ofNullable(value);
         }
 
         /**
@@ -8964,43 +8646,9 @@ public class u { // NOSONAR
      * {@link #isPresent()} to discriminate absent from present, and {@link #isNull()} /
      * {@link #isNotNull()} to discriminate {@code null} from {@code non-null} within the present case.
      *
-     * <p><b>Passing a bare {@code null} literal:</b> {@code Nullable.of(null)} does <i>not</i> reach
-     * {@link #of(Object)}. The {@code String} overload {@link #of(String)} is more specific and wins, so
-     * the expression has static type {@code Nullable<String>} and will not compile against any other
-     * target type - and an explicit type witness such as {@code Nullable.<Integer>of(null)} does not
-     * change that (a non-generic method stays applicable when type arguments are supplied). Cast the
-     * argument instead: {@code Nullable.of((Integer) null)}. Behaviour is identical on either route -
-     * both return the shared present-{@code null} instance.
-     *
-     * <p>The same precedence applies to <i>every</i> {@code String} argument, not only to
-     * {@code null}: {@code Nullable<Object> n = Nullable.of("abc");} does not compile, because the
-     * expression has static type {@code Nullable<String>}. Cast the argument -
-     * {@code Nullable.of((Object) "abc")} - whenever a wider element type is required.
-     *
      * <p>Container immutability is shallow: the value is not defensively copied. Mutating a contained
      * object can change what callers observe and can change this container's equality and hash code.
      * Thread-safe sharing therefore depends on the contained value.
-     *
-     * <p><b>Why {@code Nullable}?</b></p>
-     *
-     * <p><b>Logical Meaning of {@code null}</b></p>
-     * {@code null} does not always represent "nonexistent."
-     * For example, a collection may contain {@code null} elements, which does not mean the collection itself is empty.
-     * Similarly, when retrieving a column value from a database record, the value may be {@code null}
-     * even though the record itself exists.
-     * In such cases, allowing {@code null} as a valid value is both useful and necessary.
-     *
-     * <p><b>Limited and Optional Usage</b></p>
-     * <p>{@code Nullable} is intended for APIs that must distinguish absence from a present {@code null}.
-     * For APIs where {@code null} has no distinct meaning, prefer {@link Optional} or a non-null-returning alternative.</p>
-     * <p>For example:</p>
-     * <ul>
-     *   <li>{@code N.findFirstNonNull/N.findLastNonNull} as alternatives to {@code N.findFirst/N.findLast}</li>
-     *   <li>{@code AbstractQuery.queryForSingleNonNull/queryForUniqueNonNull} as alternatives to {@code AbstractQuery.queryForSingleValue/queryForUniqueValue}</li>
-     * </ul>
-     * <p>
-     * Outside of this library, whether to use {@code Nullable} is entirely up to you — the API is flexible enough to support both preferences.
-     * </p>
      *
      * <p><b>Comparison with {@link Optional} and {@link java.util.Optional}</b></p>
      * <table>
@@ -9064,6 +8712,11 @@ public class u { // NOSONAR
      * v3.orElse("x");  // returns "x"
      * }</pre>
      *
+     * <p>{@link #of(Object)} infers the target type even for strings and null literals.
+     * For example, {@code Nullable<Integer> value = Nullable.of(null);} represents a present null.
+     * Recompile callers that used the former beta {@code of(String)} overload so they link to
+     * the generic factory.</p>
+     *
      * @param <T> the type of value
      * @see com.landawn.abacus.util.u.Optional
      * @see java.util.Optional
@@ -9082,16 +8735,8 @@ public class u { // NOSONAR
         /** Cached instance representing {@code Boolean.FALSE}. */
         public static final Nullable<Boolean> FALSE = new Nullable<>(Boolean.FALSE);
 
-        /** Pre-allocated wildcard instance representing a present {@code null} value, shared by typed {@code null} constants. */
+        /** A present null carries no element type and can be shared by every Nullable. */
         private static final Nullable<?> NULL_VALUE = new Nullable<>(null);
-
-        /**
-         * Pre-allocated instance representing a {@code null} {@code String} value. This is the very same
-         * object as {@link #NULL_VALUE}, re-typed: a present {@code null} carries no element type, so one
-         * instance serves every {@code Nullable<?>} holding {@code null}.
-         */
-        @SuppressWarnings("unchecked")
-        private static final Nullable<String> NULL_STRING = (Nullable<String>) NULL_VALUE;
 
         /** Pre-allocated instance for the common value of an empty {@link String}. */
         private static final Nullable<String> EMPTY_STRING = new Nullable<>(Strings.EMPTY);
@@ -9132,39 +8777,9 @@ public class u { // NOSONAR
         }
 
         /**
-         * Returns a {@code Nullable} containing the specified {@code String} value.
-         * Special handling is provided for {@code null} and empty strings to return singleton instances.
-         *
-         * <p><b>Usage Examples:</b></p>
-         * <pre>{@code
-         * Nullable<String> nullable = Nullable.of("Hello");
-         * Nullable<String> nullValue = Nullable.of((String) null);
-         * nullable.isPresent();   // returns true
-         * nullValue.isPresent();  // returns true
-         * nullValue.isNull();     // returns true
-         * }</pre>
-         *
-         * <p><b>Note:</b> this overload is more specific than {@link #of(Object)}, so a bare {@code null}
-         * literal binds here and the expression has static type {@code Nullable<String>}. See the
-         * class javadoc for the details and the cast that works around it.
-         *
-         * @param value the value to be present, which may be {@code null}
-         * @return a {@code Nullable} containing the value
-         */
-        @Beta
-        public static Nullable<String> of(final String value) {
-            if (value == null) {
-                return NULL_STRING;
-            } else if (value.isEmpty()) {
-                return EMPTY_STRING;
-            }
-
-            return new Nullable<>(value);
-        }
-
-        /**
          * Returns a {@code Nullable} containing the specified value.
-         * Canonical Boolean values and empty strings reuse pre-allocated instances.
+         * The canonical Boolean constants, {@code null} and {@link Strings#EMPTY} reuse pre-allocated containers.
+         * A distinct empty string retains its original reference.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -9187,7 +8802,7 @@ public class u { // NOSONAR
                 return (Nullable<T>) TRUE;
             } else if (value == Boolean.FALSE) {
                 return (Nullable<T>) FALSE;
-            } else if (value instanceof String str && str.isEmpty()) {
+            } else if (value == Strings.EMPTY) { // Keep reference identity, just as Optional.of does.
                 return (Nullable<T>) EMPTY_STRING;
             }
 
@@ -9257,7 +8872,7 @@ public class u { // NOSONAR
         /**
          * Returns the value if present, otherwise throws {@code NoSuchElementException}.
          *
-         * <p>"Present" includes a present {@code null}, so this returns {@code null} rather than
+         * <p>"Present" includes a present {@code null}, so this returns {@code null} instead of
          * throwing for a {@code Nullable} holding {@code null}. Use {@link #orElseThrowIfNull()} to
          * reject that case too.
          *
@@ -9397,7 +9012,7 @@ public class u { // NOSONAR
         }
 
         /**
-         * If a value is present, performs the given action with the value, otherwise performs the given empty-based action.
+         * If a value is present, performs the given action with the value, otherwise performs the action for an empty container.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -9408,7 +9023,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed if a value is present
-         * @param emptyAction the empty-based action to be performed if no value is present
+         * @param emptyAction the action to be performed if no value is present
          * @return this {@code Nullable} instance
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if a value is present and {@code action} throws while processing it
@@ -9455,7 +9070,8 @@ public class u { // NOSONAR
 
         /**
          * If a value is present and is not {@code null}, performs the given action with the value,
-         * otherwise performs the given empty-based action.
+         * otherwise performs {@code emptyAction} (both when this {@code Nullable} is empty and when
+         * it holds a present {@code null} value).
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -9466,7 +9082,7 @@ public class u { // NOSONAR
          * @param <E> the type of exception that the action may throw
          * @param <E2> the type of exception that the empty action may throw
          * @param action the action to be performed if a {@code non-null} value is present
-         * @param emptyAction the empty-based action to be performed if the value is {@code null} or not present
+         * @param emptyAction the action to be performed if the value is {@code null} or not present
          * @return this {@code Nullable} instance
          * @throws IllegalArgumentException if any of {@code action}, {@code emptyAction} is {@code null}.
          * @throws E if the value is non-null and {@code action} throws while processing it
@@ -10313,7 +9929,7 @@ public class u { // NOSONAR
          */
         @Beta
         public T orElseNull() {
-            return isPresent() ? value : null;
+            return value;
         }
 
         /**
@@ -10595,7 +10211,7 @@ public class u { // NOSONAR
             if (isPresent()) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -10763,7 +10379,7 @@ public class u { // NOSONAR
             if (isNotNull()) {
                 return value;
             } else {
-                throw exceptionSupplier.get();
+                throw N.requireNonNull(exceptionSupplier.get(), SUPPLIER_RETURNED_NULL);
             }
         }
 
@@ -10831,16 +10447,10 @@ public class u { // NOSONAR
          * Nullable.empty().toList();            // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the value if present, otherwise an empty {@code List}
+         * @return a new mutable {@code List} containing the value if present, otherwise an empty one
          */
         public List<T> toList() {
-            if (isPresent()) {
-                final List<T> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isPresent() ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -10858,16 +10468,10 @@ public class u { // NOSONAR
          * Nullable.empty().toListIfNotNull();            // returns []
          * }</pre>
          *
-         * @return a {@code List} containing the value if not {@code null}, otherwise an empty {@code List}
+         * @return a new mutable {@code List} containing the value if non-null, otherwise an empty one
          */
         public List<T> toListIfNotNull() {
-            if (isNotNull()) {
-                final List<T> list = new ArrayList<>(1);
-                list.add(value);
-                return list;
-            } else {
-                return new ArrayList<>();
-            }
+            return isNotNull() ? mutableListOf(value) : new ArrayList<>();
         }
 
         /**
@@ -10884,16 +10488,10 @@ public class u { // NOSONAR
          * Nullable.empty().toSet();            // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the value if present, otherwise an empty {@code Set}
+         * @return a new mutable {@code Set} containing the value if present, otherwise an empty one
          */
         public Set<T> toSet() {
-            if (isPresent()) {
-                final Set<T> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isPresent() ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -10911,16 +10509,10 @@ public class u { // NOSONAR
          * Nullable.empty().toSetIfNotNull();            // returns []
          * }</pre>
          *
-         * @return a {@code Set} containing the value if not {@code null}, otherwise an empty {@code Set}
+         * @return a new mutable {@code Set} containing the value if non-null, otherwise an empty one
          */
         public Set<T> toSetIfNotNull() {
-            if (isNotNull()) {
-                final Set<T> set = N.newHashSet(1);
-                set.add(value);
-                return set;
-            } else {
-                return N.newHashSet();
-            }
+            return isNotNull() ? mutableSetOf(value) : N.newHashSet();
         }
 
         /**
@@ -11040,11 +10632,7 @@ public class u { // NOSONAR
          * @return an {@code Optional} containing the value if present and not {@code null}, otherwise an empty {@code Optional}
          */
         public Optional<T> toOptional() {
-            if (value == null) {
-                return Optional.empty();
-            } else {
-                return Optional.of(value);
-            }
+            return Optional.ofNullable(value);
         }
 
         /**
@@ -11066,11 +10654,7 @@ public class u { // NOSONAR
          * @return a {@code java.util.Optional} containing the value if present and not {@code null}, otherwise an empty {@code java.util.Optional}
          */
         public java.util.Optional<T> toJdkOptional() {
-            if (value == null) {
-                return java.util.Optional.empty();
-            } else {
-                return java.util.Optional.of(value);
-            }
+            return java.util.Optional.ofNullable(value);
         }
 
         /**

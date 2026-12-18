@@ -17,6 +17,56 @@ import com.landawn.abacus.TestBase;
 public class JavaVersionTest extends TestBase {
 
     @Test
+    public void futureVersionComparisonDoesNotRequireNumericConversion() {
+        assertEquals(JavaVersion.JAVA_39, JavaVersion.of("39"));
+        assertEquals(JavaVersion.JAVA_RECENT, JavaVersion.of("40"));
+        assertEquals(JavaVersion.JAVA_RECENT, JavaVersion.of("1" + "0".repeat(2000)));
+        assertThrows(IllegalArgumentException.class, () -> JavaVersion.of("040"));
+    }
+
+    @Test
+    public void featureNumbersResolveIndependentlyOfBuildSuffixes() {
+        for (final JavaVersion version : JavaVersion.values()) {
+            if (version == JavaVersion.JAVA_RECENT) {
+                continue;
+            }
+
+            final String name = version.toString();
+            assertEquals(version, JavaVersion.of(name + ".0.1+vendor.ignored"));
+            assertEquals(version, JavaVersion.get(name + ".0.1+build"));
+            assertThrows(IllegalArgumentException.class, () -> JavaVersion.get(name + "-ea"));
+            assertEquals(version, JavaVersion.of(name + "-ea"));
+        }
+
+        assertEquals(JavaVersion.JAVA_1_8, JavaVersion.of("1.8.0_292-b10"));
+        assertThrows(IllegalArgumentException.class, () -> JavaVersion.of("0.90.1"));
+        assertThrows(IllegalArgumentException.class, () -> JavaVersion.of("1.81.0"));
+        assertThrows(IllegalArgumentException.class, () -> JavaVersion.of("9".repeat(65536) + "f+12"));
+    }
+
+    @Test
+    public void longFeatureNumberAndExtraComponentsDoNotRequireTemporaryCopies() throws Exception {
+        final String future = "9".repeat(256 * 1024) + "-ea";
+        final String dotted = "17.2" + ".3".repeat(64 * 1024);
+        assertEquals(JavaVersion.JAVA_RECENT, JavaVersion.of(future));
+        assertEquals(17.2f, toFloatVersion(dotted));
+        assertEquals(-1f, toFloatVersion("17..."));
+        assertEquals(17f, toFloatVersion("17..3"));
+
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean allocations && allocations.isThreadAllocatedMemorySupported()
+                && allocations.isThreadAllocatedMemoryEnabled()) {
+            final long start = allocations.getCurrentThreadAllocatedBytes();
+            final JavaVersion version = JavaVersion.of(future);
+            final float numeric = toFloatVersion(dotted);
+            final long bytes = allocations.getCurrentThreadAllocatedBytes() - start;
+            assertEquals(JavaVersion.JAVA_RECENT, version);
+            assertEquals(17.2f, numeric);
+            assertTrue(bytes < 65536, () -> "Parsing two long version strings allocated " + bytes + " bytes");
+        }
+    }
+
+    @Test
     public void testAtLeast() {
         assertTrue(JavaVersion.JAVA_1_8.atLeast(JavaVersion.JAVA_1_8));
 
@@ -68,7 +118,6 @@ public class JavaVersionTest extends TestBase {
         JavaVersion prev = JavaVersion.JAVA_1_1;
         for (JavaVersion v : JavaVersion.values()) {
             if (v != JavaVersion.JAVA_ANDROID_0_9 && v.atMost(JavaVersion.JAVA_RECENT)) {
-                N.println(prev + ", " + v);
                 assertTrue(v.atLeast(prev));
                 assertTrue(prev.atMost(v));
                 prev = v;
@@ -200,10 +249,18 @@ public class JavaVersionTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> JavaVersion.of("0."));
     }
 
+    private static Method maxVersionMethod() throws NoSuchMethodException {
+        // Class literals do not initialize the enum. Capture the actual runtime version before
+        // a reflection test temporarily changes the property used by JAVA_RECENT.
+        assertNotNull(JavaVersion.JAVA_RECENT);
+        final Method method = JavaVersion.class.getDeclaredMethod("maxVersion");
+        method.setAccessible(true);
+        return method;
+    }
+
     @Test
     public void testJavaRecent_MaxVersionFallback() throws Exception {
-        final Method maxVersionMethod = JavaVersion.class.getDeclaredMethod("maxVersion");
-        maxVersionMethod.setAccessible(true);
+        final Method maxVersionMethod = maxVersionMethod();
 
         final String previousVersion = System.getProperty("java.specification.version");
 
@@ -329,16 +386,8 @@ public class JavaVersionTest extends TestBase {
     }
 
     /**
-     * Pins what "a run of ASCII decimal digits" in {@code of}'s javadoc means, and the matching comment in
-     * {@code get}: the guard is {@link Strings#isAsciiNumeric(CharSequence)}, NOT
-     * {@link Strings#isNumeric(CharSequence)} ({@link Character#isDigit(int)}), so a decimal digit from another
-     * script is stopped BY the guard.
-     *
-     * <p>It used to pass the guard and be rejected only incidentally, one step later: {@code Numbers.toFloat}
-     * raises {@link NumberFormatException} for a token {@code Float.parseFloat} cannot read and
-     * {@code toFloatVersion} rethrows that as {@link IllegalArgumentException}, so the {@code > 39} test named in
-     * the old comment was never reached at all. The exception TYPE is the same either way, which is why the cause
-     * is asserted here: the guard reports without one, a parse failure carries the {@code NumberFormatException}.
+     * Reject non-ASCII digits before attempting numeric conversion. An exception from the
+     * numeric parser would include a NumberFormatException as its cause.
      */
     @Test
     public void testNonAsciiDecimalDigitsAreRejectedByTheNumericGuard() {
@@ -361,9 +410,7 @@ public class JavaVersionTest extends TestBase {
 
     /**
      * {@link JavaVersion#JAVA_RECENT}'s display name is the current {@code java.specification.version} rendered as
-     * a {@code float} ({@code "25.0"} on a Java 25 JVM), not the raw property value - and it comes from the
-     * <em>spec</em> version, not from the comparison value, which is what proves the two-argument constructor is
-     * the one in use.
+     * a {@code float}, even when its comparison value is floored at 40.
      */
     @Test
     public void testJavaRecentDisplayNameIsTheSpecVersionRenderedAsAFloat() {
@@ -375,8 +422,7 @@ public class JavaVersionTest extends TestBase {
         assertEquals(Float.toString(specValue), JavaVersion.JAVA_RECENT.toString());
         assertTrue(JavaVersion.JAVA_RECENT.toString().indexOf('.') > 0, "a float rendering always carries a dot");
 
-        // Had JAVA_RECENT been built by the single-argument constructor its name would have been derived from the
-        // COMPARISON value instead, which is floored at 40.
+        // Only the comparison value has a floor of 40.
         if (specValue < 40.0f) {
             assertNotEquals(Float.toString(Math.max(specValue, 40.0f)), JavaVersion.JAVA_RECENT.toString());
         }
@@ -464,8 +510,7 @@ public class JavaVersionTest extends TestBase {
 
     @Test
     public void testMaxVersion_rejectsNonFinitePropertyValues() throws Exception {
-        final Method maxVersionMethod = JavaVersion.class.getDeclaredMethod("maxVersion");
-        maxVersionMethod.setAccessible(true);
+        final Method maxVersionMethod = maxVersionMethod();
 
         final String previousVersion = System.getProperty("java.specification.version");
 

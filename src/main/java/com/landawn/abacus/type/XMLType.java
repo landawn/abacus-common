@@ -16,6 +16,7 @@ package com.landawn.abacus.type;
 
 import java.util.List;
 
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -39,6 +40,7 @@ public class XMLType<T> extends AbstractType<T> {
     private final String declaringName;
 
     private final Type<T> targetType;
+    private final boolean namedContainer;
     private final Class<T> typeClass;
     private final List<Type<?>> parameterTypes;
 
@@ -55,10 +57,11 @@ public class XMLType<T> extends AbstractType<T> {
         this((Type<T>) TypeFactory.getType(className));
     }
 
-    private XMLType(final Type<T> targetType) {
+    XMLType(final Type<T> targetType) {
         super(XML + SK.LESS_THAN + targetType.name() + SK.GREATER_THAN);
 
         this.targetType = targetType;
+        namedContainer = (targetType.isMap() || targetType.isCollection() || targetType.isObjectArray()) && TypeFactory.containsNamedValueHandler(targetType);
         declaringName = XML + SK.LESS_THAN + targetType.declaringName() + SK.GREATER_THAN;
         typeClass = targetType.javaType();
         parameterTypes = List.of(targetType);
@@ -108,11 +111,11 @@ public class XMLType<T> extends AbstractType<T> {
      * If the input object is {@code null}, this method returns {@code null}.
      * </p>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * <p>A map, collection or object array with named element formats uses compact JSON
+     * inside its XML root element. For example, {@code XML<Map<String, Base64Encoded>>}
+     * writes each byte array as Base64 text. Ordinary containers retain the default XML
+     * representation. A scalar root produces escaped text without an enclosing element.
+     * Wrap it in a map or bean for a document that {@link #valueOf(String)} can read.</p>
      *
      * @param x the object to convert to XML
      * @return the XML string representation of the object, or {@code null} if the input is null
@@ -129,7 +132,7 @@ public class XMLType<T> extends AbstractType<T> {
 
         checkXmlParserAvailable();
 
-        return Utils.xmlParser.serialize(x);
+        return namedContainer && typeClass.isInstance(x) ? Utils.serializeNamedContainer(targetType, x, true) : Utils.Xml.PARSER.serialize(x);
     }
 
     /**
@@ -139,10 +142,6 @@ public class XMLType<T> extends AbstractType<T> {
      * object of the target class. If the string is {@code null}, empty or blank (whitespace only), this method
      * returns {@code null}, consistent with {@link JSONType#valueOf(String)}.
      * </p>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the XML string to deserialize; may be {@code null}, empty or blank
      * @return an object of type {@code T} deserialized from the XML string, or {@code null} if the string is
@@ -161,18 +160,17 @@ public class XMLType<T> extends AbstractType<T> {
 
         checkXmlParserAvailable();
 
-        return Utils.xmlParser.deserialize(str, targetType);
+        return Utils.Xml.PARSER.deserialize(str, targetType);
     }
 
     /**
      * Converts an object to a value of this type.
      * <p>
-     * If the target type is a bean, map, collection, array or {@code MapEntity} type, an instance of the target class is converted through
-     * this type's own XML form, as {@code valueOf(stringOf(obj))}: the result is a new value whose contents are converted
-     * to the target type's parameters (for example, {@code Long} map values become {@code Integer} for
-     * {@code XML<Map<String, Integer>>}). Any other object, including XML text given as a {@code String} or {@code Reader}
-     * and every object for a target such as {@code XML<Object>}, is converted by the inherited default: the string form
-     * of the object's own type is parsed by {@link #valueOf(String)}.
+     * For a bean, map, collection, array or {@code MapEntity} target, an instance of the target class
+     * is converted through this type's own XML form as {@code valueOf(stringOf(obj))}. This applies
+     * the declared element conversions, for example from {@code Long} to {@code Integer} values in
+     * {@code XML<Map<String, Integer>>}. Other objects, including XML text supplied as a {@code String}
+     * or {@code Reader}, provide their runtime string form as the XML input.
      * </p>
      *
      * @param obj the object to convert; may be {@code null}
@@ -185,26 +183,25 @@ public class XMLType<T> extends AbstractType<T> {
      */
     @Override
     public T valueOf(final Object obj) throws UnsupportedOperationException, RuntimeException {
-        // The inherited default renders a bean/map/collection/array/MapEntity with its own type's string form (JSON-like text)
-        // and then parses that text as XML, which always fails. Text sources (String, Reader, ...) keep that path: their
-        // content is the XML to parse. So does a non-container target such as Object: its XML reader yields a MapEntity,
-        // which would silently drop the elements of a collection or array.
+        // A runtime container's string form is usually JSON. Convert matching containers through XML,
+        // but leave text sources and Object targets on the ordinary input path. Reading a collection
+        // document as Object produces a MapEntity that would silently drop its elements.
         if ((targetType.isBean() || targetType.isMap() || targetType.isCollection() || targetType.isArray() || targetType.isMapEntity())
                 && typeClass.isInstance(obj)) {
             return valueOf(stringOf(typeClass.cast(obj)));
         }
 
-        return super.valueOf(obj);
+        return valueOf(N.stringOf(obj));
     }
 
     /**
-     * Fails with a descriptive exception instead of an NPE when {@code Utils.xmlParser} is {@code null}
-     * (no StAX implementation on the classpath). Checked lazily on use, not in the constructor, so that merely
-     * resolving an {@code XML<...>} type name never fails.
+     * Checks XML availability on first use so resolving an {@code XML<...>} type name does not
+     * require an XML parser on the classpath.
+     *
      * @throws UnsupportedOperationException if no XML parser implementation is available on the classpath
      */
     private static void checkXmlParserAvailable() throws UnsupportedOperationException {
-        if (Utils.xmlParser == null) {
+        if (Utils.Xml.PARSER == null) {
             throw new UnsupportedOperationException("XML parser is not available: no XML parsing library found on the classpath");
         }
     }

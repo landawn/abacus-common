@@ -55,38 +55,20 @@ import java.lang.annotation.Target;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * @Data
- * public class User {
- *     private Long id;
- *     private String username;
- *     private String email;
+ * record User(long id, String email, @DiffIgnore int revision) {}
+ * User before = new User(42, "old@example.org", 1);
+ * User after = new User(42, "new@example.org", 2);
  *
- *     @DiffIgnore
- *     private Timestamp lastModified;  // lastModified is changed on every update.
+ * var diff = Difference.BeanDifference.of(before, after);
+ * diff.common();           // {id=42}
+ * diff.differentValues();  // {email=(old@example.org, new@example.org)}
  *
- *     @DiffIgnore
- *     private Integer version;         // version is an optimistic locking field.
+ * // Requesting revision explicitly includes the change from 1 to 2.
+ * var selected = Difference.BeanDifference.of(before, after, List.of("email", "revision"));
+ * selected.differentValues().containsKey("revision");   // true
  *
- *     @DiffIgnore
- *     private String sessionToken;     // sessionToken holds transient runtime data.
- * }
- *
- * User user1 = repository.findById(42L);
- * User user2 = repository.findById(42L);   // user2 is the same row, re-loaded later.
- * user2.setEmail("new@example.com");
- *
- * // Compares every property except lastModified, version, sessionToken.
- * BeanDifference<Map<String, Object>, Map<String, Object>, Map<String, Pair<Object, Object>>> diff
- *         = Difference.BeanDifference.of(user1, user2);
- *
- * diff.common();           // {id=42, username=..., ...}
- * diff.differentValues();  // {email=Pair.of("old@example.com", "new@example.com")}
- *
- * // Explicit non-empty property list: @DiffIgnore is NOT honored here.
- * Difference.BeanDifference.of(user1, user2, List.of("email", "lastModified"));
- *
- * // Empty list: same as of(user1, user2) - every property except the @DiffIgnore ones.
- * Difference.BeanDifference.of(user1, user2, List.of());
+ * // An empty list uses the default comparison and respects @DiffIgnore.
+ * Difference.BeanDifference.of(before, after, List.of()).differentValues().containsKey("revision");   // false
  * }</pre>
  *
  * @see com.landawn.abacus.util.Difference.BeanDifference

@@ -14,10 +14,14 @@
 
 package com.landawn.abacus.util;
 
+import java.util.AbstractSet;
 import java.util.EnumSet;
+import java.util.Iterator;
 import java.util.Map;
-import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Enumeration representing common percentage values with their string representations and decimal equivalents.
@@ -36,9 +40,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * ImmutableSet<Percentage> highPercentages = Percentage.range(Percentage._90, Percentage._99);
  * }</pre>
  *
- * <p>Range results are cached atomically and iterate in ascending order. Concurrent calls with the same arguments
- * return the same immutable set. Inclusive and exclusive upper bounds that describe the same interval share
- * a cache entry for the same step.</p>
+ * <p>Ranges iterate in ascending order. The cache shares one immutable result for every
+ * distinct set of percentages, even when the requested steps or bounds differ.</p>
  *
  * @see #range(Percentage, Percentage)
  * @see #rangeClosed(Percentage, Percentage)
@@ -134,7 +137,7 @@ public enum Percentage {
 
     private static final Percentage[] VALUES = values();
 
-    private static final Map<Integer, ImmutableSet<Percentage>> rangePool = new ConcurrentHashMap<>();
+    private static final AtomicReferenceArray<RangeCache> RANGES = new AtomicReferenceArray<>(VALUES.length);
 
     private final String str;
 
@@ -167,7 +170,7 @@ public enum Percentage {
         N.checkArgNotNull(startInclusive, cs.startInclusive);
         N.checkArgNotNull(endExclusive, cs.endExclusive);
 
-        return cachedRange(startInclusive.ordinal(), endExclusive.ordinal());
+        return startInclusive.cachedRange(endExclusive.ordinal(), _0_0001);
     }
 
     /**
@@ -176,10 +179,10 @@ public enum Percentage {
      *
      * <p>The step is applied to this enum's discrete table, not to a continuous percent line.
      * A constant {@code p} is kept when {@code (scaled(p) - scaled(start)) % scaled(by) == 0},
-     * where {@code scaled} is the decimal value times {@code 1_000_000}. Because the table is
-     * not uniformly spaced, a start that is not on the same grid as later constants yields
-     * only that start (for example {@code range(_1, _50, _10)} is {@code {_1}}, not every
-     * 10&nbsp;percent). Empty or inverted ranges ({@code start >= end}) return an empty set.</p>
+     * where {@code scaled} is the decimal value times {@code 1_000_000}. Some steps
+     * skip every later constant in the interval. For example, {@code range(_1, _50, _10)}
+     * returns only {@code _1} because the table omits 11%, 21%, 31% and 41%.
+     * Empty or inverted ranges ({@code start >= end}) return an empty set.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -199,7 +202,7 @@ public enum Percentage {
         N.checkArgNotNull(endExclusive, cs.endExclusive);
         N.checkArgNotNull(by, cs.by);
 
-        return cachedRange(startInclusive.ordinal(), endExclusive.ordinal(), by);
+        return startInclusive.cachedRange(endExclusive.ordinal(), by);
     }
 
     /**
@@ -221,7 +224,7 @@ public enum Percentage {
         N.checkArgNotNull(startInclusive, cs.startInclusive);
         N.checkArgNotNull(endInclusive, cs.endInclusive);
 
-        return cachedRange(startInclusive.ordinal(), endInclusive.ordinal() + 1);
+        return startInclusive.cachedRange(endInclusive.ordinal() + 1, _0_0001);
     }
 
     /**
@@ -250,70 +253,97 @@ public enum Percentage {
         N.checkArgNotNull(endInclusive, cs.endInclusive);
         N.checkArgNotNull(by, cs.by);
 
-        return cachedRange(startInclusive.ordinal(), endInclusive.ordinal() + 1, by);
+        return startInclusive.cachedRange(endInclusive.ordinal() + 1, by);
     }
 
-    // Cache both public bound conventions as half-open ordinals. The exclusive end may be VALUES.length.
-    private static ImmutableSet<Percentage> cachedRange(final int startOrdinal, final int endOrdinal) {
-        if (startOrdinal >= endOrdinal) {
+    // Convert both upper-bound conventions to an exclusive ordinal, which can equal VALUES.length.
+    private ImmutableSet<Percentage> cachedRange(final int end, final Percentage step) {
+        final int start = ordinal();
+        if (start >= end) {
             return ImmutableSet.empty();
         }
 
-        final int key = (startOrdinal << 16) | (endOrdinal << 8);
-        return rangePool.computeIfAbsent(key, ignored -> {
-            final int count = endOrdinal - startOrdinal;
-
-            if (count == 1) {
-                return ImmutableSet.of(VALUES[startOrdinal]);
-            }
-
-            final Set<Percentage> set = N.newLinkedHashSet(count);
-
-            for (int i = startOrdinal; i < endOrdinal; i++) {
-                set.add(VALUES[i]);
-            }
-
-            return new ImmutableSet<>(set, false, true);
-        });
-    }
-
-    private static ImmutableSet<Percentage> cachedRange(final int startOrdinal, final int endOrdinal, final Percentage by) {
-        // The smallest scaled step includes every value; a single possible value matches every step.
-        if (by.intVal == 1 || endOrdinal - startOrdinal <= 1) {
-            return cachedRange(startOrdinal, endOrdinal);
+        RangeCache cache = RANGES.get(start);
+        if (cache == null) {
+            final RangeCache candidate = new RangeCache(this);
+            final RangeCache existing = RANGES.compareAndExchange(start, null, candidate);
+            cache = existing == null ? candidate : existing;
         }
 
-        final int key = (startOrdinal << 16) | (endOrdinal << 8) | (by.ordinal() + 1);
-        return rangePool.computeIfAbsent(key, ignored -> {
-            final Percentage first = VALUES[startOrdinal];
-            final EnumSet<Percentage> matched = EnumSet.of(first);
-            final int startVal = intValue(first);
-            final int byVal = intValue(by);
-
-            for (int i = startOrdinal + 1; i < endOrdinal; i++) {
-                final Percentage p = VALUES[i];
-
-                if ((intValue(p) - startVal) % byVal == 0) {
-                    matched.add(p);
-                }
-            }
-
-            // EnumSet compactly records the matches. The published set also reports ORDERED to JDK streams.
-            return matched.size() == 1 ? ImmutableSet.of(first) : ImmutableSet.copyOf(matched);
-        });
+        return cache.get(end, step);
     }
 
-    /**
-     * Converts a Percentage enum value to its integer representation.
-     * The integer value is calculated by multiplying the decimal value by 1,000,000.
-     * This internal method is used for precise comparisons and calculations.
-     *
-     * @param p the percentage to convert, must not be {@code null}.
-     * @return the integer representation of the percentage.
-     * @throws NullPointerException if {@code p} is {@code null}.
-     */
-    private static int intValue(final Percentage p) throws NullPointerException {
-        return p.intVal;
+    // Each nonempty range contains its start, so equal results always belong to the same cache.
+    static final class RangeCache {
+        private final Percentage first;
+        private final AtomicReferenceArray<AtomicReferenceArray<ImmutableSet<Percentage>>> rows = new AtomicReferenceArray<>(VALUES.length);
+        private final Map<EnumSet<Percentage>, ImmutableSet<Percentage>> results = new ConcurrentHashMap<>();
+
+        RangeCache(final Percentage first) {
+            this.first = first;
+        }
+
+        ImmutableSet<Percentage> get(final int end, final Percentage step) {
+            final int start = first.ordinal();
+            final int index = step.ordinal();
+            AtomicReferenceArray<ImmutableSet<Percentage>> row = rows.get(index);
+
+            if (row == null) {
+                final AtomicReferenceArray<ImmutableSet<Percentage>> candidate = new AtomicReferenceArray<>(VALUES.length - start);
+                final AtomicReferenceArray<ImmutableSet<Percentage>> existing = rows.compareAndExchange(index, null, candidate);
+                row = existing == null ? candidate : existing;
+            }
+
+            final int slot = end - start - 1;
+            ImmutableSet<Percentage> result = row.get(slot);
+
+            if (result == null) {
+                final EnumSet<Percentage> matched = EnumSet.of(first);
+
+                for (int i = start + 1; i < end; i++) {
+                    if ((VALUES[i].intVal - first.intVal) % step.intVal == 0) {
+                        matched.add(VALUES[i]);
+                    }
+                }
+
+                // Many bounds and steps select the same discrete values. The private EnumSet is never
+                // mutated after publication. Concurrent misses always publish the same immutable result.
+                result = results.computeIfAbsent(matched, members -> new ImmutableSet<>(new OrderedRange(members), false, true));
+                row.set(slot, result);
+            }
+
+            return result;
+        }
+    }
+
+    // EnumSet stores this table in a single word and iterates in declaration order, but its
+    // spliterator does not advertise ORDERED. Preserve that guarantee for parallel callers.
+    private static final class OrderedRange extends AbstractSet<Percentage> {
+        private final EnumSet<Percentage> members;
+
+        OrderedRange(final EnumSet<Percentage> members) {
+            this.members = members;
+        }
+
+        @Override
+        public int size() {
+            return members.size();
+        }
+
+        @Override
+        public boolean contains(final Object value) {
+            return members.contains(value);
+        }
+
+        @Override
+        public Iterator<Percentage> iterator() {
+            return members.iterator();
+        }
+
+        @Override
+        public Spliterator<Percentage> spliterator() {
+            return Spliterators.spliterator(members, Spliterator.DISTINCT | Spliterator.ORDERED | Spliterator.NONNULL | Spliterator.IMMUTABLE);
+        }
     }
 
     /**

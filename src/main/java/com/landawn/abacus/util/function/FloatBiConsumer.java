@@ -39,7 +39,7 @@ public interface FloatBiConsumer extends Throwables.FloatBiConsumer<RuntimeExcep
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatBiConsumer pointPrinter = (x, y) ->
-     *     System.out.printf("Point: (%.2f, %.2f)%n", x, y);
+     *     System.out.printf(Locale.ROOT, "Point: (%.2f, %.2f)%n", x, y);
      * pointPrinter.accept(3.5f, 7.2f);   // Prints: Point: (3.50, 7.20)
      *
      * Map<Float, Float> coords = new HashMap<>();
@@ -67,10 +67,10 @@ public interface FloatBiConsumer extends Throwables.FloatBiConsumer<RuntimeExcep
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * FloatBiConsumer logValues = (x, y) -> System.out.printf("Point: (%.2f, %.2f)%n", x, y);
+     * FloatBiConsumer logValues = (x, y) -> System.out.printf(Locale.ROOT, "Point: (%.2f, %.2f)%n", x, y);
      * FloatBiConsumer calculateDistance = (x, y) -> {
-     *     float distance = (float) Math.sqrt(x * x + y * y);
-     *     System.out.printf("Distance from origin: %.2f%n", distance);
+     *     double distance = Math.hypot(x, y);
+     *     System.out.printf(Locale.ROOT, "Distance from origin: %.2f%n", distance);
      * };
      *
      * // This will first log the coordinates, then calculate and print the distance

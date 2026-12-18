@@ -17,24 +17,15 @@ package com.landawn.abacus.util;
 import com.landawn.abacus.annotation.Beta;
 
 /**
- * A utility class that provides thread-safe synchronized operations on objects.
- * This class offers both static methods for one-time synchronized operations and instance methods
- * for repeated synchronized operations on the same object (mutex).
+ * Runs a callback while holding the monitor of a caller-supplied object.
+ * Static methods take the mutex on each call. {@link #on(Object)} remembers it
+ * for repeated calls.
  *
- * <p>The class is designed to simplify synchronized code blocks by providing a fluent API that handles
- * the synchronization mechanism internally. It supports various operation types including:</p>
- * <ul>
- *   <li>Runnable operations (no return value)</li>
- *   <li>Callable operations (with return value)</li>
- *   <li>Predicate operations (boolean tests)</li>
- *   <li>Consumer operations (accepting the mutex as input)</li>
- *   <li>Function operations (transforming the mutex)</li>
- * </ul>
- *
- * <p>All operations synchronize on the provided mutex object. This provides mutual exclusion only
- * with code that locks the exact same object; it does not make the mutex or returned values
- * intrinsically thread-safe. Because the mutex is externally accessible, callers should also avoid
- * lock-order inversions with other monitors.</p>
+ * <p>Both forms coordinate with each other and with ordinary {@code synchronized}
+ * blocks that lock the same object. Calls are reentrant. Returning normally or
+ * throwing an exception releases the monitor acquired by this call. The caller
+ * remains responsible for synchronizing later access to shared results and for
+ * acquiring multiple locks in a consistent order.</p>
  *
  * <p><b>&#9888;&#65039; Choose the mutex carefully.</b> Any non-{@code null} object is accepted, which
  * makes it easy to lock on something that is shared far more widely than intended, so that unrelated
@@ -77,10 +68,8 @@ public final class Synchronized<T> {
      * @param mutex the object to synchronize on; must not be {@code null}
      * @throws IllegalArgumentException if {@code mutex} is {@code null}.
      */
-    Synchronized(final T mutex) throws IllegalArgumentException {
-        N.checkArgNotNull(mutex, cs.mutex);
-
-        this.mutex = mutex;
+    private Synchronized(final T mutex) throws IllegalArgumentException {
+        this.mutex = N.checkArgNotNull(mutex, cs.mutex);
     }
 
     /**
@@ -409,11 +398,7 @@ public final class Synchronized<T> {
      * @throws E if the command throws an exception or error of type {@code E}.
      */
     public <E extends Throwable> void run(final Throwables.Runnable<E> command) throws IllegalArgumentException, E {
-        N.checkArgNotNull(command, cs.command);
-
-        synchronized (mutex) {
-            command.run();
-        }
+        Synchronized.run(mutex, command);
     }
 
     /**
@@ -438,11 +423,7 @@ public final class Synchronized<T> {
      * @throws E if the callable throws an exception or error of type {@code E}.
      */
     public <R, E extends Throwable> R call(final Throwables.Callable<? extends R, E> command) throws IllegalArgumentException, E {
-        N.checkArgNotNull(command, cs.command);
-
-        synchronized (mutex) {
-            return command.call();
-        }
+        return Synchronized.call(mutex, command);
     }
 
     /**
@@ -466,11 +447,7 @@ public final class Synchronized<T> {
      * @throws E if the predicate throws an exception or error of type {@code E}.
      */
     public <E extends Throwable> boolean test(final Throwables.Predicate<? super T, E> predicate) throws IllegalArgumentException, E {
-        N.checkArgNotNull(predicate, cs.predicate);
-
-        synchronized (mutex) {
-            return predicate.test(mutex);
-        }
+        return Synchronized.test(mutex, predicate);
     }
 
     /**
@@ -493,11 +470,7 @@ public final class Synchronized<T> {
      * @throws E if the consumer throws an exception or error of type {@code E}.
      */
     public <E extends Throwable> void accept(final Throwables.Consumer<? super T, E> consumer) throws IllegalArgumentException, E {
-        N.checkArgNotNull(consumer, cs.consumer);
-
-        synchronized (mutex) {
-            consumer.accept(mutex);
-        }
+        Synchronized.accept(mutex, consumer);
     }
 
     /**
@@ -522,10 +495,6 @@ public final class Synchronized<T> {
      * @throws E if the function throws an exception or error of type {@code E}.
      */
     public <R, E extends Throwable> R apply(final Throwables.Function<? super T, ? extends R, E> function) throws IllegalArgumentException, E {
-        N.checkArgNotNull(function, cs.function);
-
-        synchronized (mutex) {
-            return function.apply(mutex);
-        }
+        return Synchronized.apply(mutex, function);
     }
 }

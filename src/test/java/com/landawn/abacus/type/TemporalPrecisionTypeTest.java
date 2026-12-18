@@ -55,6 +55,26 @@ public class TemporalPrecisionTypeTest extends TestBase {
     }
 
     @Test
+    void fixedPrecisionWritersMatchTheIsoFormattersForOffsetsAndExtendedYears() throws Exception {
+        final JsonSerConfig config = JsonSerConfig.create();
+        for (final DateTimeFormat format : new DateTimeFormat[] { DateTimeFormat.ISO_8601_DATE_TIME, DateTimeFormat.ISO_8601_TIMESTAMP }) {
+            config.setDateTimeFormat(format);
+            final var formatter = format == DateTimeFormat.ISO_8601_TIMESTAMP ? AbstractTemporalType.iso8601TimestampDTF
+                    : AbstractTemporalType.iso8601DateTimeDTF;
+            for (final int year : new int[] { -12345, -1, 0, 5, 99, 999, 2024, 9999, 10000 }) {
+                final LocalDateTime local = LocalDateTime.of(year, 1, 2, 3, 4, 0, 7_999_999);
+                final OffsetDateTime offset = local.atOffset(ZoneOffset.ofHoursMinutesSeconds(-1, -23, -45));
+                final String expected = "\"" + formatter.format(offset) + "\"";
+                assertEquals(expected, serialized(Type.of(OffsetDateTime.class), offset, config));
+                assertEquals(expected, serialized(Type.of(ZonedDateTime.class), offset.toZonedDateTime(), config));
+
+                final Instant instant = local.toInstant(ZoneOffset.UTC);
+                assertEquals("\"" + formatter.format(local.atOffset(ZoneOffset.UTC)) + "\"", serialized(Type.of(Instant.class), instant, config));
+            }
+        }
+    }
+
+    @Test
     void timestampObjectConversionsPreserveNanoseconds() {
         for (Instant instant : new Instant[] { Instant.EPOCH, Instant.ofEpochSecond(-1, 999999999), Instant.ofEpochSecond(1700000000, 123456789) }) {
             Timestamp timestamp = Timestamp.from(instant);
@@ -80,8 +100,8 @@ public class TemporalPrecisionTypeTest extends TestBase {
         assertNull(type.valueOf((String) null));
         assertNull(type.valueOf(""));
         assertThrows(RuntimeException.class, () -> type.valueOf("P\uD83D\uDE00"));
-        assertEquals("[\"PT0.000000001S\"]", Utils.jsonParser.serialize(new Duration[] { Duration.ofNanos(1) }));
-        Duration[] restored = Utils.jsonParser.deserialize("[\"PT0.000000001S\"]", Duration[].class);
+        assertEquals("[\"PT0.000000001S\"]", Utils.Json.PARSER.serialize(new Duration[] { Duration.ofNanos(1) }));
+        Duration[] restored = Utils.Json.PARSER.deserialize("[\"PT0.000000001S\"]", Duration[].class);
         assertEquals(Duration.ofNanos(1), restored[0]);
     }
 
@@ -115,7 +135,7 @@ public class TemporalPrecisionTypeTest extends TestBase {
         assertEquals("\"" + type.stringOf(value) + "\"", serialized(type, value, config));
     }
 
-    private static <T> String serialized(Type<T> type, T value, JsonSerConfig config) throws Exception {
+    static <T> String serialized(Type<T> type, T value, JsonSerConfig config) throws java.io.IOException {
         StringWriter text = new StringWriter();
         BufferedJsonWriter writer = Objectory.createBufferedJsonWriter(text);
         try {

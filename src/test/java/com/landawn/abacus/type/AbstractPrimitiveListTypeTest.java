@@ -2,7 +2,13 @@ package com.landawn.abacus.type;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.io.Writer;
+import java.util.Arrays;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,6 +19,7 @@ import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.BufferedXmlWriter;
+import com.landawn.abacus.util.CharList;
 import com.landawn.abacus.util.CsvUtil;
 import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.Objectory;
@@ -29,6 +36,103 @@ public class AbstractPrimitiveListTypeTest extends TestBase {
     @Test
     public void testIsPrimitiveList() {
         assertTrue(intListType.isPrimitiveList());
+    }
+
+    @Test
+    public void characterArraysAndListsPreserveEscapesAcrossOutputBuffers() throws IOException {
+        final char[] symbols = { '\'', '"', '/', '\\', '<', '&', '>', '\n', '\t', 'a', ',', ']', 0, 0x7f, 0x80, 0xd800, 0xdfff, 0xffff };
+
+        for (final int length : new int[] { 0, 1, 2, 3, 12, 127, 128, 129, 4097 }) {
+            final char[] values = new char[length];
+            final Character[] boxed = new Character[length];
+
+            for (int i = 0; i < length; i++) {
+                values[i] = symbols[i % symbols.length];
+                boxed[i] = i % 11 == 0 ? null : values[i];
+            }
+
+            final char[] backing = Arrays.copyOf(values, length + 1);
+            backing[length] = '!';
+            assertEscapedText(Type.of(char[].class), values);
+            assertEscapedText(Type.of(Character[].class), boxed);
+            assertEscapedText(Type.of(CharList.class), CharList.of(backing, length));
+        }
+    }
+
+    private static <T> void assertEscapedText(final Type<T> type, final T value) throws IOException {
+        final String text = type.stringOf(value);
+        final BufferedCsvWriter csv = Objectory.createBufferedCsvWriter();
+        final BufferedCsvWriter expectedCsv = Objectory.createBufferedCsvWriter();
+        final BufferedXmlWriter xml = Objectory.createBufferedXmlWriter();
+        final BufferedXmlWriter expectedXml = Objectory.createBufferedXmlWriter();
+
+        try {
+            expectedCsv.writeCharacter(text);
+            expectedXml.writeCharacter(text);
+            type.serializeTo(csv, value, null);
+            type.serializeTo(xml, value, XmlSerConfig.create().setCharQuotation('"'));
+            assertEquals(expectedCsv.toString(), csv.toString());
+            assertEquals(expectedXml.toString(), xml.toString());
+        } finally {
+            Objectory.recycle(csv);
+            Objectory.recycle(expectedCsv);
+            Objectory.recycle(xml);
+            Objectory.recycle(expectedXml);
+        }
+    }
+
+    @Test
+    public void nestedCharacterSerializationAndWriteFailureDoNotCorruptTheNextBuffer() throws IOException {
+        final Type<char[]> type = Type.of(char[].class);
+        final char[] values = new char[32_768];
+        Arrays.fill(values, (char) 0xffff);
+        final IOException failure = new IOException("destination");
+
+        class Destination extends Writer {
+            private final StringBuilder result = new StringBuilder();
+            private boolean invoked;
+            private boolean fail;
+
+            @Override
+            public void write(final char[] buffer, final int offset, final int length) throws IOException {
+                if (!invoked) {
+                    invoked = true;
+                    assertEscapedText(type, new char[257]);
+
+                    if (fail) {
+                        throw failure;
+                    }
+                }
+
+                result.append(buffer, offset, length);
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        }
+
+        for (final boolean fail : new boolean[] { true, false }) {
+            final Destination sink = new Destination();
+            sink.fail = fail;
+            final BufferedCsvWriter writer = Objectory.createBufferedCsvWriter(sink);
+            try {
+                if (fail) {
+                    assertSame(failure, assertThrows(IOException.class, () -> type.serializeTo(writer, values, null)));
+                } else {
+                    type.serializeTo(writer, values, null);
+                    assertTrue(sink.invoked);
+                    writer.flush();
+                    assertEquals(type.stringOf(values), sink.result.toString());
+                }
+            } finally {
+                Objectory.recycle(writer);
+            }
+        }
     }
 
     // ---- perf review 2026-09-26 G012 begin ----

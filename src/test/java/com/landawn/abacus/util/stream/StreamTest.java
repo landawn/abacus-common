@@ -60,6 +60,7 @@ import com.landawn.abacus.util.Profiler;
 import com.landawn.abacus.util.ShortIterator;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Throwables;
+import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.function.BiFunction;
 import com.landawn.abacus.util.function.Consumer;
 import com.landawn.abacus.util.function.Function;
@@ -67,11 +68,53 @@ import com.landawn.abacus.util.function.Predicate;
 import com.landawn.abacus.util.function.Supplier;
 import com.landawn.abacus.util.function.ToIntFunction;
 import com.landawn.abacus.util.stream.Stream.WindowHandler;
-import com.landawn.abacus.util.u.Optional;
-import com.landawn.abacus.util.u;
 
 /** Stream general contracts. */
 public class StreamTest extends StreamTestSupport {
+
+    @Test
+    public void delegatedAliasesCloseOnceAndPreserveValidationFailures() {
+        final List<Consumer<Stream<Integer>>> invalidCalls = List.of(s -> s.countBy(null), s -> s.countByToEntry(null), s -> s.countByToEntry(x -> x, null),
+                s -> s.distinct(null), s -> s.peek(null), s -> s.peekFirst(null), s -> s.peekLast(null), s -> s.toImmutableMap(null, x -> x),
+                s -> s.toImmutableMap(x -> x, x -> x, null), s -> s.reduce(0, null));
+
+        for (final Consumer<Stream<Integer>> call : invalidCalls) {
+            for (final Stream<Integer> input : List.of(Stream.of(1, 2), Stream.range(1, 3), Stream.of(1, 2).parallel(2), Stream.range(1, 3).parallel(2))) {
+                final IllegalStateException closeFailure = new IllegalStateException("close");
+                final AtomicInteger closes = new AtomicInteger();
+                final Stream<Integer> source = input.onClose(() -> {
+                    closes.incrementAndGet();
+                    throw closeFailure;
+                });
+
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> call.accept(source));
+                assertArrayEquals(new Throwable[] { closeFailure }, failure.getSuppressed());
+                assertThrows(IllegalStateException.class, () -> call.accept(source));
+                assertEquals(1, closes.get());
+            }
+        }
+    }
+
+    @Test
+    public void nullSkippingFlatMapRetainsNullsFromTheLastMappingOnly() {
+        final List<Integer> intermediate = new ArrayList<>();
+        final List<Integer> result = Stream.of(null, 0, 1, 2).flatmapIfNotNull(n -> n == 0 ? null : Arrays.asList(null, n), n -> {
+            intermediate.add(n);
+            return n == 1 ? null : Arrays.asList(n, null);
+        }).toList();
+
+        assertEquals(List.of(1, 2), intermediate);
+        assertEquals(Arrays.asList(2, null), result);
+    }
+
+    @Test
+    public void defaultValueIsOneElementEvenWhenNullOrAnArray() {
+        final String[] fallback = { "a", "b" };
+
+        assertSame(fallback, Stream.<String[]> empty().defaultIfEmpty(fallback).first().get());
+        assertEquals(Collections.singletonList(null), Stream.<String> of(Collections.emptyIterator()).defaultIfEmpty((String) null).toList());
+        assertEquals(List.of("present"), Stream.just("present").defaultIfEmpty((String) null).toList());
+    }
 
     @Test
     public void test_02() {

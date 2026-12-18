@@ -15,9 +15,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 import org.apache.avro.AvroRuntimeException;
 import org.apache.avro.Schema;
@@ -26,10 +29,13 @@ import org.apache.avro.file.DataFileWriter.AppendWriteException;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumReader;
 import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.util.Utf8;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.entity.User;
+import com.landawn.abacus.util.ExceptionUtil;
 
 public class ParserAvroSchemaWriteTest extends TestBase {
     private final AvroParser parser = new AvroParser();
@@ -52,6 +58,150 @@ public class ParserAvroSchemaWriteTest extends TestBase {
             }
             return new FileContents(input.getSchema(), values);
         }
+    }
+
+    @Test
+    void recordsWithReorderedSchemasPreserveFieldNamesAtEveryDepth() throws Exception {
+        final Schema source = new Schema.Parser().parse("""
+                {"type":"record","name":"Pair","fields":[{"name":"left","type":"string"},{"name":"right","type":"string"}]}
+                """);
+        final Schema target = new Schema.Parser().parse("""
+                {"type":"record","name":"Pair","fields":[{"name":"right","type":"string"},{"name":"left","type":"string"}]}
+                """);
+        final GenericRecord pair = new GenericData.Record(source);
+        pair.put("left", "L");
+        pair.put("right", "R");
+        final GenericRecord root = (GenericRecord) read(write(pair, target)).values().getFirst();
+        assertEquals("L", root.get("left").toString());
+        assertEquals("R", root.get("right").toString());
+
+        final Schema wrapper = Schema.createRecord("Wrapper", null, null, false, List.of(new Schema.Field("pair", target)));
+        final GenericRecord record = new GenericData.Record(wrapper);
+        record.put("pair", pair);
+        final GenericRecord outer = (GenericRecord) read(write(record, wrapper)).values().getFirst();
+        final GenericRecord nested = (GenericRecord) outer.get("pair");
+        assertEquals("L", nested.get("left").toString());
+        assertEquals("R", nested.get("right").toString());
+    }
+
+    @Test
+    void recordBatchUsesOneSchemaAndFieldPolicy() throws Exception {
+        final Schema schema = recordSchema("Snapshot");
+        final AvroSerConfig config = new AvroSerConfig() {
+            private boolean schemaRead;
+            private boolean policyRead;
+
+            @Override
+            public Schema getSchema() {
+                final Schema value = schemaRead ? null : schema;
+                schemaRead = true;
+                return value;
+            }
+
+            @Override
+            public boolean isIgnoreUnknownFields() {
+                final boolean value = !policyRead;
+                policyRead = true;
+                return value;
+            }
+        };
+
+        final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        parser.serialize(List.of(Map.of("name", "first", "extra", "x"), Map.of("name", "second", "extra", "y")), config, output);
+        final FileContents result = read(output.toByteArray());
+        assertEquals(schema, result.schema());
+        assertEquals(List.of("first", "second"), result.values().stream().map(row -> ((GenericRecord) row).get("name").toString()).toList());
+    }
+
+    @Test
+    void avroRejectsOverreportedBulkReadBeforeTrackingTheBlock() {
+        final Schema schema = recordSchema("ReadCount");
+        final AvroDeserConfig config = AvroDeserConfig.create().setSchema(schema).setElementType(GenericRecord.class);
+        final ByteArrayInputStream input = new ByteArrayInputStream(write(List.of(Map.of("name", "first")), schema)) {
+            @Override
+            public int read(final byte[] bytes, final int offset, final int length) {
+                final int count = super.read(bytes, offset, length);
+                return count > 0 ? length + 1 : count;
+            }
+        };
+
+        final UncheckedIOException error = assertThrows(UncheckedIOException.class, () -> parser.deserialize(input, config, List.class));
+        // Avro wraps an I/O failure during the initial four bytes in its own invalid-file exception.
+        assertTrue(ExceptionUtil.getRootCause(error).getMessage().contains("Read reported"));
+    }
+
+    @Test
+    void truncatedAvroContainerCannotConsumeTheNextInput() {
+        final Schema schema = recordSchema("EndOfContainer");
+        final AvroDeserConfig config = AvroDeserConfig.create().setSchema(schema).setElementType(GenericRecord.class);
+        final byte[] bytes = write(List.of(Map.of("name", "first")), schema);
+        final ByteArrayInputStream input = new ByteArrayInputStream(bytes, 0, bytes.length - 1) {
+            // The next input happens to start with the missing byte of the sync marker.
+            private int exposeTailAfterEof(final int result) {
+                if (result < 0) {
+                    count = bytes.length;
+                }
+                return result;
+            }
+
+            @Override
+            public int read(final byte[] buffer, final int offset, final int length) {
+                return exposeTailAfterEof(super.read(buffer, offset, length));
+            }
+
+            @Override
+            public int read() {
+                return exposeTailAfterEof(super.read());
+            }
+        };
+
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(input, config, List.class));
+        assertEquals(bytes[bytes.length - 1] & 0xff, input.read());
+    }
+
+    @Test
+    void zeroLengthBulkReadsStillAdvanceAndDetectTruncation() {
+        final Schema schema = recordSchema("ShortReads");
+        final byte[] data = write(List.of(Map.of("name", "first"), Map.of("name", "last")), schema);
+        final AvroDeserConfig config = AvroDeserConfig.create().setSchema(schema).setElementType(GenericRecord.class);
+
+        class SingleByteSource extends ByteArrayInputStream {
+            boolean bulkRetried;
+            boolean closed;
+
+            SingleByteSource(byte[] bytes) {
+                super(bytes);
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (len != 0) {
+                    assertFalse(bulkRetried, "empty bulk reads must make progress");
+                    bulkRetried = true;
+                }
+                return 0;
+            }
+
+            @Override
+            public int read() {
+                bulkRetried = false;
+                return super.read();
+            }
+
+            @Override
+            public void close() {
+                closed = true;
+            }
+        }
+
+        final SingleByteSource source = new SingleByteSource(data);
+        final List<?> records = parser.deserialize(source, config, List.class);
+        assertEquals(List.of("first", "last"), records.stream().map(row -> ((GenericRecord) row).get("name").toString()).toList());
+        assertFalse(source.closed);
+
+        final SingleByteSource truncated = new SingleByteSource(Arrays.copyOf(data, data.length - 1));
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(truncated, config, List.class));
+        assertFalse(truncated.closed);
     }
 
     @Test
@@ -136,6 +286,38 @@ public class ParserAvroSchemaWriteTest extends TestBase {
         assertTrue(((Map<?, ?>) values.get(1)).isEmpty());
         Collection<?> strings = (Collection<?>) ((Map<?, ?>) values.get(0)).values().iterator().next();
         assertEquals(List.of("", "\ud83d\ude00"), strings.stream().map(Object::toString).toList());
+    }
+
+    @Test
+    void mapKeysFollowAvroTextEvenWhenJavaKeysCompareEqual() throws Exception {
+        final Schema schema = Schema.createMap(Schema.create(Schema.Type.LONG));
+        final java.sql.Date date = new java.sql.Date(0);
+        final java.sql.Time time = new java.sql.Time(0);
+        assertEquals(date, time);
+        final Map<Utf8, Long> expected = Map.of(new Utf8(date.toString()), 1L, new Utf8(time.toString()), 2L);
+        final List<Map<Object, Long>> sources = List.of(new IdentityHashMap<>(), new TreeMap<>(Comparator.comparing(Object::toString)));
+
+        for (final Map<Object, Long> source : sources) {
+            source.put(date, 1L);
+            source.put(time, 2L);
+            assertEquals(List.of(expected), read(write(source, schema)).values());
+            assertEquals(List.of(List.of(expected)), read(write(List.of(source), Schema.createArray(schema))).values());
+            assertEquals(2, source.size());
+        }
+    }
+
+    @Test
+    void mapDatumUsesLastValueForDuplicateTextAndRejectsNullKeys() throws Exception {
+        final Schema schema = Schema.createMap(Schema.create(Schema.Type.LONG));
+        final Map<Object, Long> source = new LinkedHashMap<>();
+        source.put(1, 1L);
+        source.put("1", 2L);
+        source.put(new Utf8("1"), 3L);
+        source.put("null", 4L);
+        assertEquals(List.of(Map.of(new Utf8("1"), 3L, new Utf8("null"), 4L)), read(write(source, schema)).values());
+
+        source.put(null, 5L);
+        assertThrows(AppendWriteException.class, () -> write(source, schema));
     }
 
     @Test

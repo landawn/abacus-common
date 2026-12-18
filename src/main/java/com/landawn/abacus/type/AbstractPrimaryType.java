@@ -14,16 +14,12 @@
 
 package com.landawn.abacus.type;
 
+import com.landawn.abacus.util.N;
+
 /**
- * The abstract base class for primary types in the type system.
- * <p>
- * Primary types are fundamental value types that can be directly converted from arbitrary objects.
- * This base implementation treats them as immutable and comparable. Specialized subclasses may
- * override those defaults when the represented values are mutable or not naturally comparable.
- * This includes primitive wrappers
- * ({@code Integer}, {@code Long}, {@code Double}, etc.),
- * {@code String}, {@code Character}, {@code Boolean}, and other basic value types.
- * </p>
+ * Common conversion and comparison defaults for scalar types such as strings,
+ * booleans and primitive wrappers. Subclasses can override these defaults for
+ * mutable values and classes without a natural order.
  *
  * @param <T> the primary type (e.g., {@code Integer}, {@code String}, {@code Boolean}, {@code Character})
  */
@@ -63,16 +59,8 @@ public abstract class AbstractPrimaryType<T> extends AbstractType<T> {
 
     /**
      * Converts an object to this primary type.
-     * <p>
-     * This method provides a generic way to convert an object to the primary type:
-     * </p>
-     * <ul>
-     *   <li>Returns the default value if the input object is {@code null}.</li>
-     *   <li>If the object is already a {@code String}, it is parsed directly via {@link #valueOf(String)}.</li>
-     *   <li>Otherwise the object is first converted to a string representation using the type
-     *       registered for the object's actual class, and that string is then parsed via
-     *       {@link #valueOf(String)} to create the primary type value.</li>
-     * </ul>
+     * String inputs go directly to {@link #valueOf(String)}. For other non-null
+     * inputs the runtime handler first renders the value as text.
      *
      * @param obj the object to convert, may be {@code null}
      * @return the converted primary type value, or the default value if {@code obj} is {@code null}
@@ -84,10 +72,6 @@ public abstract class AbstractPrimaryType<T> extends AbstractType<T> {
             return defaultValue();
         }
 
-        if (obj instanceof String) {
-            return valueOf((String) obj);
-        }
-
-        return valueOf(Type.<Object> of(obj.getClass()).stringOf(obj));
+        return valueOf(obj instanceof String text ? text : N.stringOf(obj));
     }
 }

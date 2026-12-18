@@ -14,9 +14,8 @@
 
 package com.landawn.abacus.type;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
+import java.io.IOException;
+import java.util.AbstractMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,9 +30,11 @@ import com.google.common.collect.TreeMultiset;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -58,6 +59,7 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
     private final Type<E> elementType;
 
     private final JsonDeserConfig jdc;
+    private final Type<?> mapViewType;
 
     /**
      * Package-private constructor for GuavaMultisetType.
@@ -67,13 +69,16 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      * @param parameterTypeName the name of the element type parameter
      * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("unchecked")
     GuavaMultisetType(final Class<T> typeClass, final String parameterTypeName) throws IllegalArgumentException {
-        super(getTypeName(typeClass, parameterTypeName, false));
+        this(typeClass, TypeFactory.getType(parameterTypeName));
+    }
+
+    GuavaMultisetType(final Class<T> typeClass, final Type<E> element) {
+        super(CollectionType.resolvedName(ClassUtil.getCanonicalClassName(typeClass), element, false));
 
         this.typeClass = typeClass;
-        declaringName = getTypeName(typeClass, parameterTypeName, true);
-        elementType = TypeFactory.getType(parameterTypeName);
+        declaringName = CollectionType.resolvedName(ClassUtil.getCanonicalClassName(typeClass), element, true);
+        elementType = element;
         parameterTypes = List.of(elementType);
 
         // Linked/immutable targets can only keep the order they are given: the intermediate map must be linked too.
@@ -82,6 +87,7 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
                 .setMapValueType(Integer.class)
                 .setElementType(elementType)
                 .setMapInstanceType(LinkedHashMap.class);
+        mapViewType = MultimapType.mapViewType(jdc);
     }
 
     /**
@@ -143,11 +149,11 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      * Indicates whether instances of this type can be serialized.
      * Guava multisets are serializable through their {@link java.util.Map} representation.
      *
-     * <p>Because this type is reported as serializable and does not override {@code serializeTo}, a multiset that is
-     * nested in a bean property, a map value or a collection element is written as a quoted JSON <i>string</i> holding
-     * the value of {@link #stringOf(Multiset)} (e.g. {@code {"ms": "{\"a\": 2}"}}), not as a JSON object; in XML the
-     * same text is written as the element's escaped character content. The JSON and XML parsers read that form back.
-     * Only a multiset serialized as the root value is emitted as a plain JSON object.</p>
+     * <p>By default, a multiset in a bean, map or collection is a quoted JSON string containing
+     * {@link #stringOf(Multiset)} (e.g. {@code {"ms": "{\"a\": 2}"}}). XML embeds that text as escaped character content.
+     * The JSON and XML parsers read those forms back. At the root of a JSON document or in a
+     * {@link com.landawn.abacus.annotation.JsonXmlField#isJsonRawValue() raw JSON property},
+     * the multiset is written as a JSON object.</p>
      *
      * @return {@code true}, always, because multisets are serialized as element-to-count maps
      */
@@ -174,13 +180,10 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      * declared multiset class: an ordered multiset ({@link LinkedHashMultiset}, {@link ImmutableMultiset} and
      * {@link SortedMultiset} implementations) keeps its insertion or sort order, also when it is held by a handler for an
      * unordered type such as {@link Multiset} or {@link HashMultiset}, and an unordered multiset is written in its own
-     * (unspecified) iteration order.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * (unspecified) iteration order. Entries are read directly, so the multiset must remain unchanged
+     * during serialization. Explicit element handlers such as {@code BooleanChar} apply to
+     * the keys. As in {@link MapType}, null keys are written as {@code "null"} and elements
+     * with identical key text cannot be distinguished when read back.
      *
      * @param x the multiset to serialize; may be {@code null}
      * @return the JSON string representation, or {@code null} if {@code x} is {@code null}
@@ -191,20 +194,27 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
     @MayReturnNull
     @Override
     public String stringOf(final T x) throws RuntimeException {
+        return textForWriter(x, null, null);
+    }
+
+    @Override
+    String textForWriter(final T x, final CharacterWriter writer, final JsonXmlSerConfig<?> config) {
         if (x == null) {
             return null;
         } else if (x.isEmpty()) {
             return "{}";
         }
 
-        final int distinctElementCount = x.elementSet().size();
-        final Map<E, Integer> map = N.newLinkedHashMap(distinctElementCount);
+        return MultimapType.serializeMapView(x, countView(x), mapViewType, writer, config);
+    }
 
-        for (final Multiset.Entry<E> entry : x.entrySet()) {
-            map.put(entry.getElement(), entry.getCount());
-        }
+    @Override
+    void writeRawJson(final BufferedJsonWriter writer, final T x, final JsonSerConfig config) throws IOException {
+        MultimapType.writeRawMap(writer, x, x.isEmpty() ? null : countView(x), mapViewType, config);
+    }
 
-        return Utils.jsonParser.serialize(map, Utils.jsc);
+    private static <E> Map<E, Integer> countView(final Multiset<E> x) {
+        return new MultisetType.CountMap<>(x.entrySet(), entry -> new AbstractMap.SimpleImmutableEntry<>(entry.getElement(), entry.getCount()));
     }
 
     /**
@@ -221,15 +231,12 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      * added, so it is absent from the result. The counts are copied entry by entry, so a large count (up to
      * {@link Integer#MAX_VALUE}) costs no more than a small one, for every target class.</p>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the JSON string to parse; may be {@code null} or empty
      * @return the deserialized multiset, or {@code null} if {@code str} is {@code null} or blank
      * @throws ParsingException if {@code str} is not a well-formed JSON object text
-     * @throws IllegalArgumentException if a count is negative, or the target is a custom multiset class with no no-arg or
-     *         {@code (int)} constructor and no public static {@code create()} or {@code create(int)} factory returning it
+     * @throws IllegalArgumentException if a count is negative, a selected factory returns null, or a
+     *         custom type has neither a usable constructor nor a public static {@code create} factory.
+     *         Both forms accept either no arguments or one {@code int} size hint.
      * @throws NumberFormatException if a count cannot be converted to an integer; unquoted fractional numbers
      *         follow the JSON parser's truncation rules, while quoted fractions are rejected
      * @throws ArithmeticException if a count does not fit in an {@code int}
@@ -255,34 +262,22 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
         }
 
         // jdc targets a LinkedHashMap (see the constructor), so the entries below are in document order.
-        final Map<E, Integer> map = Utils.jsonParser.deserialize(str, jdc, Map.class);
+        final Map<E, Integer> map = Utils.Json.PARSER.deserialize(str, jdc, Map.class);
 
         if (map == null) {
             return null;
         }
 
-        if (ImmutableSortedMultiset.class.isAssignableFrom(typeClass)) {
-            final ImmutableSortedMultiset.Builder builder = ImmutableSortedMultiset.naturalOrder();
+        if (ImmutableMultiset.class.isAssignableFrom(typeClass)) {
+            // Build directly from the ordered map to preserve the document order for unsorted targets.
+            final ImmutableMultiset.Builder builder = ImmutableSortedMultiset.class.isAssignableFrom(typeClass) ? ImmutableSortedMultiset.naturalOrder()
+                    : ImmutableMultiset.builder();
 
             for (final Map.Entry<E, Integer> entry : map.entrySet()) {
-                // Bug fix: skip a 0 count before the builder sees the element. The builder checks the element for null
-                // before the count, so {null: 0} threw NullPointerException although a 0 count adds nothing (the
-                // TreeMultiset path used before returned an empty multiset). A negative count still fails.
-                if (isAddedCount(entry.getValue())) {
-                    builder.addCopies(entry.getKey(), entry.getValue());
-                }
-            }
-
-            return (T) builder.build();
-        } else if (ImmutableMultiset.class.isAssignableFrom(typeClass)) {
-            // Build the immutable result straight from the ordered map: the builder keeps put order,
-            // whereas the HashMultiset temporary newInstance() would return scrambles it.
-            final ImmutableMultiset.Builder<E> builder = ImmutableMultiset.builder();
-
-            for (final Map.Entry<E, Integer> entry : map.entrySet()) {
-                // A null or 0 count ({"a": null}, {"a": 0}) adds nothing; skipping it also keeps {null: 0} from failing.
-                if (isAddedCount(entry.getValue())) {
-                    builder.addCopies(entry.getKey(), entry.getValue());
+                // Skip zero before a builder checks for a null element. Negative counts still fail.
+                final Integer count = entry.getValue();
+                if (isAddedCount(count)) {
+                    builder.addCopies(entry.getKey(), count);
                 }
             }
 
@@ -292,9 +287,9 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
         final T multiset = newInstance(map.size());
 
         for (final Map.Entry<E, Integer> entry : map.entrySet()) {
-            // A null or 0 count ({"a": null}, {"a": 0}) adds nothing.
-            if (isAddedCount(entry.getValue())) {
-                multiset.add(entry.getKey(), entry.getValue());
+            final Integer count = entry.getValue();
+            if (isAddedCount(count)) {
+                multiset.add(entry.getKey(), count);
             }
         }
 
@@ -326,11 +321,7 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      */
     protected static String getTypeName(final Class<?> typeClass, final String parameterTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN;
-        }
+        return CollectionType.resolvedName(ClassUtil.getCanonicalClassName(typeClass), TypeFactory.getType(parameterTypeName), isDeclaringName);
     }
 
     /**
@@ -346,9 +337,9 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      *
      * @param size the expected number of distinct elements
      * @return a new multiset instance
-     * @throws IllegalArgumentException if no suitable constructor or factory method is found.
+     * @throws IllegalArgumentException if no suitable constructor or factory is found, or a factory returns null.
      */
-    protected T newInstance(int size) throws IllegalArgumentException {
+    protected T newInstance(final int size) throws IllegalArgumentException {
         if (SortedMultiset.class.isAssignableFrom(typeClass) && typeClass.isAssignableFrom(TreeMultiset.class)) {
             return (T) TreeMultiset.create();
         } else if (LinkedHashMultiset.class.isAssignableFrom(typeClass)) {
@@ -356,50 +347,7 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
         } else if (typeClass.isAssignableFrom(HashMultiset.class)) {
             return (T) HashMultiset.create(size);
         } else {
-            final boolean isAbstract = Modifier.isAbstract(typeClass.getModifiers());
-            // Prefer public constructors first (for concrete types), then Guava-idiomatic public static create(...)
-            // factories (which also support abstract custom subtypes), and finally non-public declared constructors.
-            final Constructor<T> noArgCtor = isAbstract ? null : ClassUtil.getDeclaredConstructor(typeClass);
-
-            if (noArgCtor != null && Modifier.isPublic(noArgCtor.getModifiers())) {
-                ClassUtil.setAccessibleQuietly(noArgCtor, true);
-                return ClassUtil.invokeConstructor(noArgCtor);
-            }
-
-            final Constructor<T> sizedCtor = isAbstract ? null : ClassUtil.getDeclaredConstructor(typeClass, int.class);
-
-            if (sizedCtor != null && Modifier.isPublic(sizedCtor.getModifiers())) {
-                ClassUtil.setAccessibleQuietly(sizedCtor, true);
-                return ClassUtil.invokeConstructor(sizedCtor, size);
-            }
-
-            Method method = ClassUtil.getDeclaredMethod(typeClass, "create");
-
-            if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
-                    && typeClass.isAssignableFrom(method.getReturnType())) {
-                ClassUtil.setAccessibleQuietly(method, true);
-                return ClassUtil.invokeMethod(method);
-            }
-
-            method = ClassUtil.getDeclaredMethod(typeClass, "create", int.class);
-
-            if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
-                    && typeClass.isAssignableFrom(method.getReturnType())) {
-                ClassUtil.setAccessibleQuietly(method, true);
-                return ClassUtil.invokeMethod(method, size);
-            }
-
-            if (noArgCtor != null) {
-                ClassUtil.setAccessibleQuietly(noArgCtor, true);
-                return ClassUtil.invokeConstructor(noArgCtor);
-            }
-
-            if (sizedCtor != null) {
-                ClassUtil.setAccessibleQuietly(sizedCtor, true);
-                return ClassUtil.invokeConstructor(sizedCtor, size);
-            }
-
-            throw new IllegalArgumentException("Unsupported Multiset type: " + typeClass.getName() + ". No constructor or static factory method found.");
+            return GuavaMultimapType.newCustomCollection(typeClass, size);
         }
     }
 }

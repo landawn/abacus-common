@@ -15,4 +15,7 @@ public final class UtilConverterSources {
     public static class FacadeSource {
         public String value = "facade";
     }
+
+    public static final class DriverValue {
+    }
 }

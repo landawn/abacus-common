@@ -22,7 +22,6 @@ import java.lang.reflect.Type;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.regex.Pattern;
 
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.AbstractJsonHttpMessageConverter;
@@ -33,6 +32,7 @@ import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.JsonParser;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.type.EnumType;
 import com.landawn.abacus.type.GuavaMultimapType;
 import com.landawn.abacus.type.GuavaMultisetType;
@@ -121,10 +121,11 @@ import com.landawn.abacus.util.u.Optional;
  * configurations, and inherited converter settings such as supported media types, are not mutated
  * concurrently with request processing.</p>
  *
- * <p>Scalar roots use JSON value syntax: strings are quoted and escaped, and {@code null} is written
- * as the JSON literal. Scalar input must contain one valid JSON value; empty bodies and nonstandard
- * scalar syntax are rejected. Scalar serialization settings must also produce valid JSON (for example,
- * nonfinite numbers are rejected).</p>
+ * <p>A scalar body must contain exactly one JSON value. Strings are quoted and escaped.
+ * The converter checks the decoded token against an open supertype such as {@code CharSequence}
+ * or {@code Serializable}. For instance, {@code "123"} is accepted as a {@code CharSequence} and
+ * the number {@code 123} is rejected. Elements of a typed collection follow the parser's normal
+ * conversions. Scalar serialization settings must produce valid JSON, so nonfinite numbers are rejected.</p>
  *
  * <p><b>Serialization settings that cannot produce JSON are rejected outright</b>, so a bean, map or
  * collection root obeys the same "emit valid JSON" rule as a scalar root rather than quietly writing
@@ -132,6 +133,11 @@ import com.landawn.abacus.util.u.Optional;
  * {@code '"'}, or which has {@code quotePropName}, {@code quoteMapKey} or {@code bracketRootValue}
  * turned off, is refused with an {@link IllegalArgumentException} - by the constructors, and again on
  * each write, because the configuration is mutable and is retained by reference.</p>
+ *
+ * <p>JSON object names must be strings. A map or entry with an array, collection, map or bean
+ * emitted as a structured key fails with a {@link ParsingException}, including when nested.
+ * The Abacus parser supports such keys as an extension, but HTTP JSON clients expect
+ * quoted member names. For large responses a prefix may already have been written.</p>
  *
  * <p><b>Nonfinite numbers are rejected wherever they occur.</b> JSON has no representation for
  * {@code NaN}, {@code Infinity} or {@code -Infinity}, so a nonfinite {@code double} or {@code float} -
@@ -165,8 +171,6 @@ import com.landawn.abacus.util.u.Optional;
  * @see JsonDeserConfig
  */
 public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
-
-    private static final Pattern JSON_NUMBER = Pattern.compile("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?");
 
     private final JsonSerConfig jsc;
     private final JsonDeserConfig jdc;
@@ -243,12 +247,7 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
      * @see com.landawn.abacus.parser.Exclusion
      */
     public JsonHttpMessageConverter(final JsonSerConfig jsonSerConfig, final JsonDeserConfig jsonDeserConfig) throws IllegalArgumentException {
-        N.checkArgNotNull(jsonSerConfig, cs.jsonSerConfig);
-        N.checkArgNotNull(jsonDeserConfig, cs.jsonDeserConfig);
-        checkJsonCapable(jsonSerConfig);
-
-        this.jsc = jsonSerConfig;
-        this.jdc = jsonDeserConfig;
+        this(jsonSerConfig, jsonDeserConfig, List.of());
     }
 
     /**
@@ -274,7 +273,6 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
      * @throws IllegalArgumentException if {@code supportedMediaTypes} contains a {@code null} element
      * @see #JsonHttpMessageConverter(JsonSerConfig, JsonDeserConfig, MediaType...)
      */
-    @SafeVarargs
     public JsonHttpMessageConverter(final MediaType... supportedMediaTypes) {
         this(new JsonSerConfig(), new JsonDeserConfig(), supportedMediaTypes);
     }
@@ -310,22 +308,9 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
      * @see JsonSerConfig
      * @see JsonDeserConfig
      */
-    @SafeVarargs
     public JsonHttpMessageConverter(final JsonSerConfig jsonSerConfig, final JsonDeserConfig jsonDeserConfig, final MediaType... supportedMediaTypes)
             throws IllegalArgumentException {
-        N.checkArgNotNull(jsonSerConfig, cs.jsonSerConfig);
-        N.checkArgNotNull(jsonDeserConfig, cs.jsonDeserConfig);
-        checkJsonCapable(jsonSerConfig);
-
-        final List<MediaType> mediaTypes = supportedMediaTypes == null ? null : Arrays.asList(supportedMediaTypes);
-        checkNoNullMediaType(mediaTypes);
-
-        this.jsc = jsonSerConfig;
-        this.jdc = jsonDeserConfig;
-
-        if (N.notEmpty(mediaTypes)) {
-            setSupportedMediaTypes(mediaTypes);
-        }
+        this(jsonSerConfig, jsonDeserConfig, supportedMediaTypes == null ? null : Arrays.asList(supportedMediaTypes));
     }
 
     /**
@@ -454,22 +439,19 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
     protected Object readInternal(final Type resolvedType, final Reader reader) throws ParsingException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(resolvedType, cs.resolvedType);
         N.checkArgNotNull(reader, cs.reader);
-        return readJson(TypeFactory.getType(resolvedType), reader);
+        return readJson(TypeFactory.getType(resolvedType), new PushbackReader(reader));
     }
 
     /**
      * @throws UncheckedIOException if reading from the request reader fails
      * @throws ParsingException if the request does not contain exactly one JSON value compatible with the target type
      */
-    private Object readJson(final com.landawn.abacus.type.Type<?> targetType, final Reader reader) throws UncheckedIOException, ParsingException {
-        // Upper-bounded handlers delegate conversion but hide the concrete handler class used to select JSON shape.
-        // Read through the bound while retaining all of its declared element types (including inside Optional).
-        if (targetType.name().startsWith("? extends ")) {
-            return readJson(TypeFactory.getType(targetType.name().substring(10)), reader);
-        }
+    private Object readJson(final com.landawn.abacus.type.Type<?> declaration, final PushbackReader input) throws UncheckedIOException, ParsingException {
+        // Use the resolved wildcard bound for shape selection. Parsing its display name
+        // would discard type-variable bounds and the declaring class loader's identity.
+        final var targetType = TypeFactory.effectiveHandler(declaration);
 
         try {
-            final PushbackReader input = new PushbackReader(reader);
             int first;
 
             do {
@@ -517,11 +499,7 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
                 end--;
             }
             final String scalar = source.substring(0, end);
-            // TypeFactory fabricates an ObjectType (isObject() true, isSerializable() false) for any unknown non-bean
-            // type, both for scalar supertypes such as Serializable, Comparable or CharSequence - which a decoded
-            // String/Number/Boolean legitimately fills - and for types such as java.util.Locale or Runnable, which it
-            // cannot. The scalar is therefore accepted for every ObjectType and the decoded value is checked against
-            // targetClass below, instead of rejecting every ObjectType but Object itself.
+            // Accept scalar tokens for open types, then check their decoded class below.
             if (!isJsonScalar(scalar) || (!targetType.isObject() && !usesDirectValueConversion(targetType) && !"null".equals(scalar))) {
                 throw new ParsingException("Expected one JSON scalar value");
             }
@@ -529,17 +507,15 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
                 return Holder.of(null);
             }
 
-            // The parser's root scalar shortcut converts raw text. A singleton array selects its
-            // JSON token conversion instead. Disable filtering only on this private scalar wrapper
-            // so null/empty values retain their slot, without changing the caller's configuration.
-            final JsonDeserConfig scalarConfig = jdc.copy().setElementType(targetType).setIgnoreNullOrEmpty(false);
+            // A private singleton array invokes JSON token decoding and keeps null and empty slots.
+            // For an open target, request the original token. A typed CharSequence slot, for example,
+            // would otherwise turn numbers and booleans into strings before the assignability check.
+            final var tokenType = targetType.isObject() ? TypeFactory.getType(Object.class) : targetType;
+            final JsonDeserConfig scalarConfig = jdc.copy().setElementType(tokenType).setIgnoreNullOrEmpty(false);
             final Object[] values = N.fromJson("[" + scalar + "]", scalarConfig, Object[].class);
             if (values.length != 1) {
                 throw new ParsingException("Expected one JSON scalar value");
             }
-            // Bug fix: a scalar decoded for an ObjectType target must actually be an instance of it, so Locale/Runnable
-            // reject a non-null scalar (rather than a ClassCastException at the call site) while Serializable,
-            // Comparable and CharSequence targets keep receiving the decoded String/Number/Boolean.
             if (values[0] != null && targetType.isObject() && !targetClass.isInstance(values[0])) {
                 throw new ParsingException("JSON scalar of type " + values[0].getClass().getSimpleName() + " cannot be converted to " + targetClass.getName());
             }
@@ -582,7 +558,7 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
             return false;
         }
         if (value.charAt(0) != '"') {
-            return "null".equals(value) || "true".equals(value) || "false".equals(value) || JSON_NUMBER.matcher(value).matches();
+            return "null".equals(value) || "true".equals(value) || "false".equals(value) || ParserUtil.isJsonNumber(value);
         }
 
         // Scan strings iteratively: a repeated regex alternative can overflow the stack on large
@@ -742,7 +718,7 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
                 value = opt.isPresent() ? opt.get() : null;
             } else if (value instanceof Holder<?> holder) {
                 if (holders == null) {
-                    holders = new IdentityHashMap<>();
+                    holders = new IdentityHashMap<>(2);
                 }
                 if (holders.put(holder, Boolean.TRUE) != null) {
                     throw new ParsingException("Circular reference in root value holders");
@@ -862,9 +838,9 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
 
     private static void validateAndWriteStructuredJson(final String json, final Writer writer) throws ParsingException, UncheckedIOException {
         STRUCTURE_VALIDATOR.validate(json);
-        // The validator accepts bare NaN/Infinity tokens; skip guard scan when neither letter appears.
-        if (json.indexOf('N') >= 0 || json.indexOf('I') >= 0) {
-            new NonfiniteNumberGuard(null).scan(json, 0, json.length());
+        // Abacus syntax also permits nonfinite numbers and structured keys.
+        if (json.indexOf('N') >= 0 || json.indexOf('I') >= 0 || json.indexOf(':') >= 0) {
+            new NonfiniteNumberGuard(null).scan(json, null, 0, json.length());
         }
         try {
             writer.write(json);
@@ -874,17 +850,10 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
     }
 
     /**
-     * Passes serialized JSON text on to a target writer and fails on a bare {@code NaN}, {@code Infinity} or
-     * {@code -Infinity} token, which is how the JSON writer prints a nonfinite {@code double} or {@code float} wherever
-     * it occurs (bean property, map value, collection or array element, wrapper content, ...).
-     *
-     * <p>The writer has no setting or hook for nonfinite numbers. A pre-pass over the value would have to repeat its
-     * selection rules to stay exact - ignored, excluded and transient properties are not written, map keys are always
-     * quoted, a number-formatted property can be written as a string - or it would refuse output that is valid JSON
-     * today, and it would walk the value a second time. Checking the produced text sees exactly what is written, in the
-     * same pass. It relies on {@code checkJsonCapable}: with every string, property name and map key in
-     * double quotes, a run of letters outside a string is {@code true}, {@code false}, {@code null}, an exponent
-     * marker, or one of the nonfinite tokens.</p>
+     * Checks the text as it is written for nonfinite numbers and unquoted object keys.
+     * This preserves property selection, formatting and callback semantics without a second
+     * traversal. A quoted number-format result, for example, is valid JSON even if its
+     * original value was nonfinite.
      *
      * <p>Each chunk is checked before it is passed on, so the target never receives the chunk that holds the token; the
      * serializer hands over its buffer in large chunks, so a small response fails with nothing written. After a failure
@@ -931,7 +900,7 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
         public void write(final char[] cbuf, final int off, final int len) throws IOException {
             if (!failed) {
                 if (!targetFailed) {
-                    scan(cbuf, off, off + len);
+                    scan(null, cbuf, off, off + len);
                 }
 
                 targetFailed = true;
@@ -944,7 +913,7 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
         public void write(final String str, final int off, final int len) throws IOException {
             if (!failed) {
                 if (!targetFailed) {
-                    scan(str, off, len);
+                    scan(str, null, off, off + len);
                 }
 
                 targetFailed = true;
@@ -977,6 +946,9 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
             } else if (ch == '"') {
                 inString = true;
                 matched = 0;
+            } else if (ch == ':' && previous != '"') {
+                failed = true;
+                throw new ParsingException("JSON object keys must be quoted strings");
             } else if (matched > 0) {
                 if (ch != candidate.charAt(matched)) {
                     matched = 0;
@@ -991,172 +963,44 @@ public class JsonHttpMessageConverter extends AbstractJsonHttpMessageConverter {
                 matched = 1;
             }
 
-            previous = ch;
+            if (!isJsonWhitespace(ch)) {
+                previous = ch;
+            }
         }
 
-        // Scans String inputs directly without allocating a temporary char[] copy buffer.
-        private void scan(final String str, final int off, final int len) {
-            boolean inString = this.inString;
-            boolean escaped = this.escaped;
-            int matched = this.matched;
+        // Both writers use this scanner without copying the input. Skip ordinary spans in
+        // bulk and let scanChar handle the syntax, including escapes split between chunks.
+        private void scan(final String str, final char[] chars, final int off, final int end) {
             int i = off;
-            final int end = off + len;
-
             while (i < end) {
-                if (inString) {
-                    if (escaped) {
-                        escaped = false;
-                        i++;
-                    }
-
+                if (inString && !escaped) {
                     while (i < end) {
-                        final char c = str.charAt(i);
-                        if (c == '"' || c == '\\') {
+                        final char ch = str == null ? chars[i] : str.charAt(i);
+                        if (ch == '"' || ch == '\\') {
                             break;
                         }
                         i++;
                     }
-
-                    if (i < end) {
-                        if (str.charAt(i) == '\\') {
-                            escaped = true;
-                        } else {
-                            inString = false;
+                } else if (!inString && matched == 0) {
+                    char last = previous;
+                    while (i < end) {
+                        final char ch = str == null ? chars[i] : str.charAt(i);
+                        if (ch == '"' || ch == ':' || ch == 'N' || ch == 'I') {
+                            break;
                         }
-
-                        i++;
-                    }
-
-                    continue;
-                }
-
-                if (matched == 0) {
-                    char next;
-
-                    while (i < end && (next = str.charAt(i)) != '"' && next != 'N' && next != 'I') {
-                        i++;
-                    }
-
-                    if (i == end) {
-                        break;
-                    }
-                }
-
-                final char ch = str.charAt(i);
-
-                if (ch == '"') {
-                    inString = true;
-                    matched = 0;
-                } else if (matched > 0) {
-                    if (ch != candidate.charAt(matched)) {
-                        matched = 0;
-                    } else if (++matched == candidate.length()) {
-                        failed = true;
-                        throw new ParsingException("Serialization did not produce a valid JSON value: the nonfinite number " + (negative ? "-" : "") + candidate
-                                + " has no JSON representation");
-                    }
-                } else if (ch == 'N' || ch == 'I') {
-                    final char before = i > off ? str.charAt(i - 1) : previous;
-
-                    if (!isLetter(before)) {
-                        candidate = ch == 'N' ? NAN : INFINITY;
-                        negative = before == '-';
-                        matched = 1;
-                    }
-                }
-
-                i++;
-            }
-
-            if (end > off) {
-                previous = str.charAt(end - 1);
-            }
-
-            this.inString = inString;
-            this.escaped = escaped;
-            this.matched = matched;
-        }
-
-        // Runs over every character of every response: string content is skipped by a tight loop, and outside strings only
-        // a quote, an 'N' or 'I' that starts a run of letters, and the letters of a started token need work. The state is
-        // kept in locals in the loop and in the fields between chunks, so a token or an escape split across two writes is
-        // still read correctly. A letter outside a string follows a character outside a string or a closing quote, so the
-        // character before it (previous, at a chunk start) tells whether it starts a run of letters and follows a '-'.
-        private void scan(final char[] cbuf, final int off, final int end) {
-            boolean inString = this.inString;
-            boolean escaped = this.escaped;
-            int matched = this.matched;
-            int i = off;
-
-            while (i < end) {
-                if (inString) {
-                    if (escaped) {
-                        escaped = false;
-                        i++;
-                    }
-
-                    while (i < end && cbuf[i] != '"' && cbuf[i] != '\\') {
-                        i++;
-                    }
-
-                    if (i < end) {
-                        if (cbuf[i] == '\\') {
-                            escaped = true;
-                        } else {
-                            inString = false;
+                        if (!isJsonWhitespace(ch)) {
+                            last = ch;
                         }
-
                         i++;
                     }
-
-                    continue;
+                    previous = last;
                 }
 
-                if (matched == 0) {
-                    char next;
-
-                    while (i < end && (next = cbuf[i]) != '"' && next != 'N' && next != 'I') {
-                        i++;
-                    }
-
-                    if (i == end) {
-                        break;
-                    }
+                if (i < end) {
+                    scanChar(str == null ? chars[i] : str.charAt(i));
+                    i++;
                 }
-
-                final char ch = cbuf[i];
-
-                if (ch == '"') {
-                    inString = true;
-                    matched = 0;
-                } else if (matched > 0) {
-                    if (ch != candidate.charAt(matched)) {
-                        matched = 0;
-                    } else if (++matched == candidate.length()) {
-                        failed = true;
-                        throw new ParsingException("Serialization did not produce a valid JSON value: the nonfinite number " + (negative ? "-" : "") + candidate
-                                + " has no JSON representation");
-                    }
-                } else if (ch == 'N' || ch == 'I') {
-                    final char before = i > off ? cbuf[i - 1] : previous;
-
-                    if (!isLetter(before)) {
-                        candidate = ch == 'N' ? NAN : INFINITY;
-                        negative = before == '-';
-                        matched = 1;
-                    }
-                }
-
-                i++;
             }
-
-            if (end > off) {
-                previous = cbuf[end - 1];
-            }
-
-            this.inString = inString;
-            this.escaped = escaped;
-            this.matched = matched;
         }
 
         private static boolean isLetter(final char ch) {

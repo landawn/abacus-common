@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -13,6 +14,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -128,6 +130,58 @@ public class CommonUtilToTest extends CommonUtilTestSupport {
         LinkedList<Character> linked = new LinkedList<>(Arrays.asList('a', 'b', null, 'd', 'e'));
         assertArrayEquals(new char[] { 'b', 'X', 'd' }, CommonUtil.toCharArray(linked, 1, 4, 'X'));
         assertEquals(0, CommonUtil.toCharArray(linked, 2, 2, 'X').length);
+    }
+
+    @Test
+    public void collectionCopiesPreserveWrappedKeyCallbacks() {
+        class ObservedKey {
+            int hashCalls;
+
+            @Override
+            public int hashCode() {
+                hashCalls++;
+                return 42;
+            }
+        }
+
+        final ObservedKey key = new ObservedKey();
+        final Collection<ObservedKey> repeated = ImmutableCollection.wrap(Collections.nCopies(7, key));
+        final Multiset<ObservedKey> direct = new Multiset<>();
+        direct.addAll(repeated);
+        final int calls = key.hashCalls;
+        key.hashCalls = 0;
+
+        final Multiset<ObservedKey> copy = N.toCollection(repeated, IntFunctions.ofMultiset());
+        assertEquals(calls, key.hashCalls);
+        assertEquals(7, copy.getCount(key));
+    }
+
+    @Test
+    public void collectionCopiesKeepRepeatedElementsAndStopAtCountOverflow() {
+        final Multiset<Integer> all = N.toCollection(Iterators.repeat(3, Integer.MAX_VALUE), Suppliers.ofMultiset());
+        assertEquals(Integer.MAX_VALUE, all.getCount(3));
+
+        final Iterator<String> remaining = Iterators.repeat("x", (long) Integer.MAX_VALUE + 2);
+        final Multiset<String> target = new Multiset<>();
+        assertThrows(IllegalArgumentException.class, () -> N.toCollection(remaining, () -> target));
+        assertEquals(Integer.MAX_VALUE, target.getCount("x"));
+        assertEquals("x", remaining.next());
+        assertFalse(remaining.hasNext());
+    }
+
+    @Test
+    public void linkedListFactoryExpandsInOrderAndChecksSizeBeforeCreatingNodes() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", 2);
+        counts.add(null, 1);
+        counts.add("b", 3);
+        assertEquals(Arrays.asList("a", "a", null, "b", "b", "b"), N.toCollection(ImmutableCollection.wrap(counts), IntFunctions.ofLinkedList()));
+        assertEquals(List.of("c", "c"), N.toCollection(ImmutableCollection.wrap(Collections.nCopies(2, "c")), IntFunctions.ofLinkedList()));
+
+        counts.add("large", Integer.MAX_VALUE);
+        assertThrows(IllegalStateException.class, () -> N.toCollection(counts, IntFunctions.ofLinkedList()));
+        final Collection<String> repeated = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, "x"));
+        assertThrows(ArithmeticException.class, () -> N.toCollection(repeated, IntFunctions.ofLinkedList()));
     }
 
     @Test
@@ -286,6 +340,21 @@ public class CommonUtilToTest extends CommonUtilTestSupport {
     }
 
     @Test
+    public void alternatingMapPairsKeepTheLastValueAndFirstInsertionPosition() {
+        final Object[] pairs = { null, 2, "b", null, "a", 4, null, 5 };
+        final Map<Object, Object> unordered = N.toMap("a", 1, pairs);
+        final Map<Object, Object> ordered = N.toLinkedHashMap("a", 1, pairs);
+        assertEquals(HashMap.class, unordered.getClass());
+        assertEquals(LinkedHashMap.class, ordered.getClass());
+        assertEquals(unordered, ordered);
+        assertEquals(Arrays.asList("a", null, "b"), new ArrayList<>(ordered.keySet()));
+        assertEquals(Arrays.asList(4, 5, null), new ArrayList<>(ordered.values()));
+        assertEquals(Map.of("a", 1), N.toMap("a", 1, (Object[]) null));
+        assertEquals(Map.of("a", 1), N.toLinkedHashMap("a", 1, (Object[]) null));
+        assertThrows(IllegalArgumentException.class, () -> N.toMap("a", 1, new Object[] { "b", 2, "c" }));
+    }
+
+    @Test
     public void testToSet() {
         assertEquals(new HashSet<>(Arrays.asList("a", "b", "c")), CommonUtil.toSet(new String[] { "a", "b", "c", "a" }));
         assertEquals(new HashSet<>(), CommonUtil.toSet(new String[0]));
@@ -388,8 +457,320 @@ public class CommonUtilToTest extends CommonUtilTestSupport {
 
         final Object[] self = new Object[1];
         self[0] = self;
-        assertThrows(StackOverflowError.class, () -> CommonUtil.toString(self));
+        assertEquals("[[...]]", CommonUtil.toString(self));
         assertEquals("[[...]]", CommonUtil.deepToString(self));
+
+        final StringBuilder output = new StringBuilder("prefix");
+        CommonUtil.toString(output, self);
+        assertEquals("prefix[[...]]", output.toString());
+    }
+
+    @Test
+    public void testToStringTracksTheCurrentPathAcrossArraysAndCollections() {
+        final List<Object> list = new ArrayList<>() {
+            @Override
+            public int hashCode() {
+                throw new AssertionError("cycle detection must use identity");
+            }
+
+            @Override
+            public boolean equals(final Object object) {
+                throw new AssertionError("cycle detection must use identity");
+            }
+        };
+        final Object[] root = { list, 1, list };
+        list.add(root);
+        list.add("x");
+
+        assertEquals("[[[...], x], 1, [[...], x]]", N.toString(root));
+        assertEquals("[[(this Collection), 1, (this Collection)], x]", N.toString(list));
+        assertEquals("[[[...], x]]", N.toString(root, 2, 3));
+        assertEquals("[]", N.toString(root, 2, 2));
+        assertEquals(Arrays.deepToString(root), N.deepToString(root));
+
+        final Object[] back = { null, root };
+        back[0] = new Object[] { back, root };
+        assertEquals("[[[...], [[[...], x], 1, [[...], x]]], [[[...], x], 1, [[...], x]]]", N.toString(back));
+        assertEquals(Arrays.deepToString(back), N.deepToString(back));
+        assertEquals("[[[...], " + Arrays.deepToString(root) + "]]", N.deepToString(back, 0, 1));
+
+        final StringBuilder result = new StringBuilder("prefix");
+        CommonUtil.toString(result, root, 0, 1);
+        assertEquals("prefix[[[...], x]]", result.toString());
+        result.setLength(0);
+        CommonUtil.toString(result, new Object[] { new Object[] { result } });
+        assertEquals("[[[]]", result.toString());
+    }
+
+    @Test
+    public void appendingArrayLeavesPreservesElementTextAndTheCallersBuffer() {
+        final StringBuilder output = new StringBuilder("prefix");
+        final Object[] values = { "skip", true, 'x', (byte) -1, (short) 2, 4_096, Long.MIN_VALUE, -0.0f, Double.NaN, null, new int[] { 3, 5 },
+                new char[] { 'a', 'b' }, new String[] { "a", null }, "skip" };
+        CommonUtil.toString(output, values, 1, values.length - 1);
+        assertEquals("prefix" + CommonUtil.toString(values, 1, values.length - 1), output.toString());
+
+        output.setLength(0);
+        final Object observer = new Object() {
+            @Override
+            public String toString() {
+                assertEquals("[[1, 2], ", output.toString());
+                output.append('!');
+                return null;
+            }
+        };
+        CommonUtil.toString(output, new Object[] { new int[] { 1, 2 }, observer, output });
+        assertEquals("[[1, 2], !null, [[1, 2], !null, ]", output.toString());
+    }
+
+    @Test
+    public void testDeepRenderingDoesNotRequireTheJavaCallStack() {
+        final int depth = 20_000;
+        final Object[] root = new Object[1];
+        Object[] tail = root;
+
+        for (int i = 1; i < depth; i++) {
+            final Object[] child = new Object[1];
+            tail[0] = child;
+            tail = child;
+        }
+
+        final String left = "[".repeat(depth);
+        final String right = "]".repeat(depth);
+        tail[0] = "x";
+        assertEquals(left + "x" + right, N.toString(root));
+        assertEquals(left + "x" + right, N.deepToString(root));
+
+        tail[0] = root;
+        assertEquals(left + "[...]" + right, N.toString(root));
+        assertEquals(left + "[...]" + right, N.deepToString(root));
+
+        tail[0] = List.of((Object) root);
+        assertEquals(left + "[[...]]" + right, N.toString(root));
+    }
+
+    @Test
+    public void testRenderingReadsEachElementOnlyWhenItsTurnArrives() {
+        final StringBuilder trace = new StringBuilder();
+        final Object[] child = { null, "before" };
+        child[0] = new Object() {
+            @Override
+            public String toString() {
+                trace.append('v');
+                child[1] = "after";
+                return null;
+            }
+        };
+
+        final Collection<Object> root = new java.util.AbstractCollection<>() {
+            @Override
+            public Iterator<Object> iterator() {
+                trace.append('i');
+                return new Iterator<>() {
+                    private int count;
+
+                    @Override
+                    public boolean hasNext() {
+                        trace.append('h');
+                        return count < 2;
+                    }
+
+                    @Override
+                    public Object next() {
+                        trace.append('n');
+                        return count++ == 0 ? child : child[0];
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                trace.append('s');
+                return 1; // Merely a size hint.
+            }
+        };
+
+        assertEquals("[[null, after], null]", N.toString(root));
+        assertEquals("ishnvhnvh", trace.toString());
+        trace.setLength(0);
+        assertEquals("[[[null, after], null]]", N.toString(new Object[] { root }));
+        assertEquals("ishnvhnvh", trace.toString());
+        trace.setLength(0);
+        assertEquals("[null]", N.toString(List.of(child[0])));
+        assertEquals("v", trace.toString());
+        assertNull(N.toString(child[0]));
+        assertNull(N.deepToString(child[0]));
+    }
+
+    @Test
+    public void testBoxedPrimitivesKeepTheirTextInNestedAndRepeatedInputs() {
+        final Object[] values = { null, true, '\uD800', Character.MAX_VALUE, Byte.MIN_VALUE, Short.MAX_VALUE, Integer.MIN_VALUE, Long.MAX_VALUE, -0f, 0f,
+                Float.intBitsToFloat(0xffb3cc51), Float.MIN_VALUE, -0d, Double.longBitsToDouble(0xfff0101010101234L), Double.MAX_VALUE,
+                Double.POSITIVE_INFINITY };
+
+        assertEquals(Arrays.toString(values), N.toString(values));
+        assertEquals(Arrays.toString(values), N.toString(Arrays.asList(values)));
+        final Object[] nested = { values, values };
+        assertEquals(Arrays.deepToString(nested), N.deepToString(nested));
+        assertEquals(Arrays.deepToString(nested), N.toString(nested));
+
+        for (final Object value : values) {
+            final List<?> copies = java.util.Collections.nCopies(21, value);
+            assertEquals(copies.toString(), N.toString(copies));
+            assertEquals("[" + copies + "]", N.toString(new Object[] { ImmutableList.wrap(copies).reversed() }));
+        }
+    }
+
+    @Test
+    public void wrappedRepeatedValuesRetainTheirCyclePathAndLengthChecks() {
+        final Object[] root = new Object[1];
+        final Multiset<Object[]> counts = new Multiset<>();
+        counts.add(root, 3);
+
+        for (final Collection<Object[]> values : List.of(ImmutableCollection.wrap(java.util.Collections.nCopies(3, root)), ImmutableCollection.wrap(counts))) {
+            root[0] = values;
+            assertEquals("[[[...], [...], [...]]]", N.toString(root));
+            assertEquals("[[(this Collection)], [(this Collection)], [(this Collection)]]", N.toString(values));
+        }
+
+        final Multiset<String> many = new Multiset<>();
+        many.add("x", Integer.MAX_VALUE);
+        for (final Collection<String> values : List.of(ImmutableCollection.wrap(java.util.Collections.nCopies(Integer.MAX_VALUE, "x")),
+                ImmutableCollection.wrap(many))) {
+            // The explicit length guard reports the oversized result without allocating it.
+            final String message = "Required string length exceeds the implementation limit of " + N.MAX_ARRAY_SIZE;
+            assertEquals(message, assertThrows(OutOfMemoryError.class, () -> N.toString(values)).getMessage());
+            assertEquals(message, assertThrows(OutOfMemoryError.class, () -> N.toString(new Object[] { values })).getMessage());
+        }
+    }
+
+    @Test
+    public void testCompactContainersKeepMultiplicityAndCycleMarkers() {
+        final Object[] root = new Object[1];
+        final List<Object[]> copies = java.util.Collections.nCopies(37, root);
+        root[0] = ImmutableList.wrap(copies).reversed();
+        assertEquals("[[" + String.join(", ", java.util.Collections.nCopies(37, "[...]")) + "]]", N.toString(root));
+
+        final Multiset<Object> counts = new Multiset<>(LinkedHashMap.class);
+        root[0] = counts;
+        counts.add(root, 31);
+        counts.add(null, 2);
+        counts.add(new Object() {
+            private int index;
+
+            @Override
+            public String toString() {
+                counts.setCount("tail", 1);
+                return "v" + index++;
+            }
+        }, 3);
+        counts.add("tail", 20);
+
+        final String markers = String.join(", ", java.util.Collections.nCopies(31, "[...]"));
+        assertEquals("[[" + markers + ", null, null, v0, v1, v2, tail]]", N.toString(root));
+        assertEquals("[" + String.join(", ", java.util.Collections.nCopies(31, "[(this Collection)]")) + ", null, null, v3, v4, v5, tail]", N.toString(counts));
+    }
+
+    @Test
+    public void testRenderingRecoversAfterNestedFailureAndAllowsReentrantCalls() {
+        final RuntimeException failure = new IllegalStateException("broken value");
+        final Object[] cyclic = new Object[1];
+        cyclic[0] = cyclic;
+        final Object flaky = new Object() {
+            private boolean fail = true;
+
+            @Override
+            public String toString() {
+                if (fail) {
+                    fail = false;
+                    throw failure;
+                }
+
+                return N.toString(cyclic) + N.deepToString(cyclic);
+            }
+        };
+
+        final Object[] nested = { new Object[] { new Object[] { flaky, cyclic }, flaky } };
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> N.deepToString(nested)));
+        final String expected = "[[[[[...]][[...]], [[...]]], [[...]][[...]]]]";
+        assertEquals(expected, N.deepToString(nested));
+        assertEquals(expected, N.toString(nested));
+    }
+
+    @Test
+    public void testDelegatedRenderingHasAnIndependentActivePath() {
+        final Object[] root = new Object[1];
+        root[0] = new Object() {
+            private boolean active;
+
+            @Override
+            public String toString() {
+                if (active) {
+                    return "inner";
+                }
+
+                active = true;
+                try {
+                    return N.toString(root);
+                } finally {
+                    active = false;
+                }
+            }
+        };
+
+        assertEquals("[[inner]]", N.toString(root));
+        assertEquals("[[inner]]", N.deepToString(root));
+
+        final Map<String, Object> map = new LinkedHashMap<>();
+        map.put("self", map);
+        assertEquals("[{self=(this Map)}]", N.toString(new Object[] { map }));
+
+        root[0] = root;
+        assertEquals("bad [[...]]", assertThrows(IllegalArgumentException.class, () -> N.checkArgument(false, "bad %s", (Object) root)).getMessage());
+        assertEquals("bad [[...]]", assertThrows(IllegalStateException.class, () -> N.checkState(false, "bad {}", (Object) root)).getMessage());
+    }
+
+    private static final class TextCollection extends java.util.AbstractCollection<Object> implements CharSequence {
+        @Override
+        public Iterator<Object> iterator() {
+            throw new AssertionError("a text value must not be iterated");
+        }
+
+        @Override
+        public int size() {
+            throw new AssertionError("a text value must not be sized");
+        }
+
+        @Override
+        public int length() {
+            return 4;
+        }
+
+        @Override
+        public char charAt(final int index) {
+            return "text".charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(final int start, final int end) {
+            return "text".subSequence(start, end);
+        }
+
+        @Override
+        public String toString() {
+            return "text";
+        }
+    }
+
+    @Test
+    public void testNestedValuesPreserveLeafConversionRules() {
+        final Map<?, ?> map = Map.of("key", new int[] { 1 });
+        final Object[] values = { new TextCollection(), new double[] { -0d, 0d, Double.longBitsToDouble(0x7ff8_0000_0000_0001L) },
+                new float[] { -0f, 0f, Float.intBitsToFloat(0x7fc0_0111) }, map, new String[] { "value", null } };
+        final String expected = "[text, [-0.0, 0.0, NaN], [-0.0, 0.0, NaN], " + map + ", [value, null]]";
+        assertEquals(expected, N.toString(values));
+        assertEquals(expected, N.deepToString(values));
+        assertEquals("[" + expected + "]", N.toString(List.of((Object) values)));
     }
 
     @Test

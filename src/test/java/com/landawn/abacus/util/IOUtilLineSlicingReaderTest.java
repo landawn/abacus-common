@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PushbackReader;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
@@ -108,6 +109,22 @@ public class IOUtilLineSlicingReaderTest extends TestBase {
     // ------------------------------------------------------------------------------------------------------
     // B1 - the bounded Reader overloads leave the reader exactly where the returned content ends.
     // ------------------------------------------------------------------------------------------------------
+
+    @Test
+    public void testPushbackReaderKeepsTheCharacterAfterALoneCarriageReturn() throws IOException {
+        try (PushbackReader reader = new PushbackReader(new StringReader("first\rsecond\r\nthird\rfourth\r\rlast"))) {
+            assertEquals("first", IOUtil.readFirstLine(reader));
+            assertEquals(List.of("second", "third"), IOUtil.readLines(reader, 0, 2));
+            assertEquals("", IOUtil.readLine(reader, 1));
+            assertEquals("last", drain(reader));
+        }
+
+        try (PushbackReader reader = new PushbackReader(new StringReader("B"), 3)) {
+            reader.unread("a\rA".toCharArray());
+            assertEquals("a", IOUtil.readFirstLine(reader));
+            assertEquals("AB", drain(reader));
+        }
+    }
 
     @Test
     public void testB1_lineSlicersLeaveTheReaderExactlyAfterTheLastLineReturned() throws IOException {

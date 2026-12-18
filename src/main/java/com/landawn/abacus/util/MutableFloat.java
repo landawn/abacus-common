@@ -19,29 +19,32 @@ package com.landawn.abacus.util;
 import java.io.Serial;
 
 /**
- * A mutable wrapper for a {@code float} value, providing methods to modify the wrapped value.
+ * A mutable wrapper for a {@code float} value. A method or lambda can update
+ * the value through a shared reference, and the caller can read it with {@link #value()}.
  *
- * <p>This class is useful in scenarios where you need to pass a float by reference,
- * accumulate float values in lambda expressions, or store frequently changing float values
- * in collections without creating new Float objects.</p>
+ * <p>Updates use Java {@code float} arithmetic. Rounding can leave the value unchanged,
+ * and overflow can produce an infinity. Equality and ordering follow
+ * {@link Float#compare(float, float)}. All NaNs compare equal, and negative zero
+ * precedes positive zero.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableFloat instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p>The inherited {@link Number#byteValue()} and {@link Number#shortValue()} methods
+ * narrow the result of {@link #intValue()} to eight and sixteen bits, respectively.</p>
  *
- * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
- * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
- * an element of a hash set; changing the value can make the entry unreachable in its current
- * bucket.</p>
+ * <p><strong>Thread safety.</strong> This class is not thread-safe. If multiple threads
+ * access the same instance and any thread modifies it, synchronize all access externally.
+ * Operations such as {@link #getAndSet(float)} and {@link #getAndIncrement()} are not atomic.</p>
  *
- * <p><b>Usage Examples:</b></p>
+ * <p><strong>Keys and set elements.</strong> Equality, hashing, and ordering depend on the
+ * current value. Changing it while the wrapper is a map key or a set element can make
+ * the entry unreachable. Remove the wrapper before changing its value.</p>
+ *
  * <pre>{@code
  * MutableFloat sum = MutableFloat.of(0.0f);
- * floatList.forEach(value -> sum.add(value));
- * System.out.println("Total: " + sum.value());
+ * List.of(1.5f, 2.0f, 0.5f).forEach(sum::add);
+ * sum.value();  // 4.0f
  * }</pre>
  *
- * <p>Note: This class is adapted from Apache Commons Lang.</p>
+ * <p>This class is adapted from Apache Commons Lang.</p>
  *
  * @see Float
  * @see Number
@@ -50,66 +53,69 @@ import java.io.Serial;
  */
 public final class MutableFloat extends Number implements Comparable<MutableFloat>, Mutable {
 
+    /** Identifies compatible versions of this class during deserialization. */
     @Serial
     private static final long serialVersionUID = 5787169186L;
 
     /**
-     * The mutable float value.
+     * The current {@code float} value.
      */
     private float value;
 
     /**
-     * Constructs a new MutableFloat with the default value of zero.
+     * Creates a wrapper initialized to {@code 0.0f}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(0.0f);
+     * MutableFloat num = new MutableFloat();
+     * num.value();  // 0.0f
      * }</pre>
      *
+     * @see #of(float)
      */
     MutableFloat() {
     }
 
     /**
-     * Constructs a new MutableFloat with the specified initial value.
+     * Creates a wrapper with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(3.14f);
+     * MutableFloat num = new MutableFloat(10.5f);
+     * num.value();  // 10.5f
      * }</pre>
      *
-     * @param value the initial value to store
+     * @param value the initial value
+     * @see #of(float)
      */
     MutableFloat(final float value) {
         this.value = value;
     }
 
     /**
-     * Creates a new MutableFloat instance with the specified value.
-     * This is a factory method that provides a more fluent way to create instances.
+     * Creates a new {@code MutableFloat} with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat temperature = MutableFloat.of(98.6f);
+     * MutableFloat num = MutableFloat.of(10.5f);
+     * num.value();  // 10.5f
      * }</pre>
      *
      * @param value the initial value
-     * @return a new MutableFloat instance containing the specified value
+     * @return a new wrapper containing {@code value}
+     * @see #value()
      */
     public static MutableFloat of(final float value) {
         return new MutableFloat(value);
     }
 
     /**
-     * Returns the current float value.
+     * Returns the current {@code float} value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(42.5f);
-     * float val = num.value();   // returns 42.5f
+     * MutableFloat num = MutableFloat.of(10.5f);
+     * float current = num.value();  // 10.5f
      * }</pre>
      *
-     * @return the current float value
+     * @return the current {@code float} value
+     * @see #setValue(float)
      */
     public float value() {
         return value;
@@ -118,22 +124,17 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     //-----------------------------------------------------------------------
 
     /**
-     * Gets the value as a primitive float.
+     * Returns the current {@code float} value. This method is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(42.5f);
-     * float val = num.getValue();        // returns 42.5f, value is unchanged
-     *
-     * num.setValue(7.25f);
-     * val = num.getValue();              // returns 7.25f, value is unchanged
-     *
-     * MutableFloat max = MutableFloat.of(Float.MAX_VALUE);
-     * val = max.getValue();              // returns 3.4028235E38f (Float.MAX_VALUE)
+     * MutableFloat num = MutableFloat.of(10.5f);
+     * num.getValue();  // 10.5f
+     * num.setValue(20.5f);
+     * num.getValue();  // 20.5f
      * }</pre>
      *
-     * @return the current float value
-     * @deprecated replaced by {@link #value()}.
+     * @return the current {@code float} value
+     * @deprecated Use {@link #value()} instead.
      */
     @Deprecated
     public float getValue() {
@@ -141,50 +142,38 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Sets the value to the specified float.
+     * Replaces the current value with {@code newValue}.
+     * The new value may be NaN or either infinity.
      *
-     * <p>This method allows setting any valid float value including special values
-     * like {@link Float#NaN}, {@link Float#POSITIVE_INFINITY}, and {@link Float#NEGATIVE_INFINITY}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * num.setValue(20.7f);   // value is now 20.7f
-     *
-     * // Special values are allowed
-     * num.setValue(Float.NaN);
-     * num.setValue(Float.POSITIVE_INFINITY);
+     * num.setValue(20.5f);
+     * num.value();  // 20.5f
      * }</pre>
      *
-     * @param newValue the value to set
+     * @param newValue the value to store
+     * @see #value()
+     * @see #getAndSet(float)
+     * @see #setAndGet(float)
      */
     public void setValue(final float newValue) {
         this.value = newValue;
     }
 
     /**
-     * Returns the current value and then sets the new value.
+     * Stores {@code newValue} and returns the previous value.
+     * The read and write are separate operations. Use external synchronization for an atomic update.
      *
-     * <p>This method is useful when you need both the old and new values in a single call,
-     * such as calculating deltas or maintaining state transitions.</p>
-     *
-     * <p><strong>Note:</strong> this is not atomic; it simply returns the previous value
-     * and assigns the new one within a single method call. External synchronization is
-     * required for concurrent use.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float old = num.getAndSet(20.7f);   // returns 10.5f, value is now 20.7f
-     *
-     * // Useful for tracking changes
-     * MutableFloat temperature = MutableFloat.of(98.5f);
-     * float previousTemp = temperature.getAndSet(99.0f);
-     * float delta = temperature.value() - previousTemp;  // delta is 0.5f
+     * float previous = num.getAndSet(20.5f);  // 10.5f
+     * num.value();  // 20.5f
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the value before it was updated
+     * @param newValue the value to store
+     * @return the value before the assignment
+     * @see #setAndGet(float)
+     * @see #setValue(float)
      */
     public float getAndSet(final float newValue) {
         final float result = this.value;
@@ -193,24 +182,18 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Sets the value and then returns it.
-     * This is useful when you want to update and immediately use the new value.
+     * Stores {@code newValue} and returns the assigned value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float newVal = num.setAndGet(20.7f);   // returns 20.7f, value is now 20.7f
-     *
-     * // Useful in method chaining or inline assignments
-     * MutableFloat score = MutableFloat.of(0.0f);
-     * System.out.println("New score: " + score.setAndGet(95.5f));   // prints "New score: 95.5"
-     *
-     * // Can be used in calculations
-     * float result = score.setAndGet(100.0f) * 0.9f;  // value is now 100.0f, result is 90.0f
+     * float current = num.setAndGet(20.5f);  // 20.5f
+     * num.value();  // 20.5f
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the new value after it has been set
+     * @param newValue the value to store
+     * @return the assigned value, {@code newValue}
+     * @see #getAndSet(float)
+     * @see #setValue(float)
      */
     public float setAndGet(final float newValue) {
         this.value = newValue;
@@ -218,37 +201,25 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Sets the value to {@code newValue} if the predicate evaluates to {@code true} when testing the current value.
-     * If the predicate returns {@code false}, the value remains unchanged.
+     * Tests the current value once and stores {@code newValue} if the predicate returns {@code true}.
+     * If the predicate returns {@code false} or throws, this method makes no assignment.
+     * The test and assignment are separate operations.
      *
-     * <p>This method provides conditional update functionality, useful for implementing
-     * business rules, validation, or state machine transitions.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * boolean updated = num.setIf(v -> v < 15.0f, 20.5f);  // returns true, value is now 20.5f
-     * updated = num.setIf(v -> v < 15.0f, 30.5f);          // returns false, value remains 20.5f
-     *
-     * // More complex predicates
-     * MutableFloat temperature = MutableFloat.of(98.6f);
-     * // Only update if temperature is within normal range
-     * temperature.setIf(t -> t >= 97.0f && t <= 100.0f, 99.5f);
-     *
-     * // With exception handling
-     * MutableFloat price = MutableFloat.of(100.0f);
-     * price.setIf(p -> {
-     *     if (p < 0) throw new IllegalStateException("Negative price");
-     *     return p < 150.0f;
-     * }, 120.0f);
+     * num.setIf(v -> v < 15, 20.5f);  // true
+     * num.setIf(v -> v < 15, 10.5f);  // false
+     * num.setIf(v -> true, 20.5f);  // true
+     * num.value();  // 20.5f
      * }</pre>
      *
      * @param <E> the type of exception the predicate may throw
-     * @param predicate the predicate to test the current value
-     * @param newValue the new value to set if the condition is met
-     * @return {@code true} if the value was updated, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate to apply to the current value
+     * @param newValue the value to store if the predicate returns {@code true}
+     * @return the predicate result, even when {@code newValue} equals the current value
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
+     * @see #setValue(float)
      */
     public <E extends Exception> boolean setIf(final Throwables.FloatPredicate<E> predicate, final float newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -264,30 +235,33 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     //-----------------------------------------------------------------------
 
     /**
-     * Checks whether the float value is the special NaN (Not-a-Number) value.
+     * Returns {@code true} if the current value is NaN (not a number).
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(Float.NaN);
-     * boolean isNaN = num.isNaN();   // returns true
+     * MutableFloat.of(Float.NaN).isNaN();  // true
+     * MutableFloat.of(Float.POSITIVE_INFINITY).isNaN();  // false
      * }</pre>
      *
-     * @return {@code true} if the value is NaN, {@code false} otherwise
+     * @return {@code true} for NaN, {@code false} otherwise
+     * @see Float#isNaN(float)
+     * @see #isInfinite()
      */
     public boolean isNaN() {
         return Float.isNaN(value);
     }
 
     /**
-     * Checks whether the float value is infinite (positive or negative infinity).
+     * Returns {@code true} if the current value is positive or negative infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(Float.POSITIVE_INFINITY);
-     * boolean isInf = num.isInfinite();   // returns true
+     * MutableFloat.of(Float.POSITIVE_INFINITY).isInfinite();  // true
+     * MutableFloat.of(Float.NEGATIVE_INFINITY).isInfinite();  // true
+     * MutableFloat.of(Float.NaN).isInfinite();  // false
      * }</pre>
      *
-     * @return {@code true} if the value is infinite, {@code false} otherwise
+     * @return {@code true} for either infinity, {@code false} otherwise
+     * @see Float#isInfinite(float)
+     * @see #isNaN()
      */
     public boolean isInfinite() {
         return Float.isInfinite(value);
@@ -296,28 +270,42 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     //-----------------------------------------------------------------------
 
     /**
-     * Increments the value by one.
+     * Increments the current value by one.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * num.increment();   // value is now 11.5f
+     * num.increment();
+     * num.value();  // 11.5f
+     *
+     * num.setValue(16_777_216.0f);
+     * num.increment();
+     * num.value();  // 16_777_216.0f
      * }</pre>
      *
+     * @see #getAndIncrement()
+     * @see #incrementAndGet()
      */
     public void increment() {
         value++;
     }
 
     /**
-     * Decrements the value by one.
+     * Decrements the current value by one.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * num.decrement();   // value is now 9.5f
+     * num.decrement();
+     * num.value();  // 9.5f
+     *
+     * num.setValue(-16_777_216.0f);
+     * num.decrement();
+     * num.value();  // -16_777_216.0f
      * }</pre>
      *
+     * @see #getAndDecrement()
+     * @see #decrementAndGet()
      */
     public void decrement() {
         value--;
@@ -326,139 +314,135 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     //-----------------------------------------------------------------------
 
     /**
-     * Adds the specified delta to the current value.
+     * Adds {@code delta} to the current value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p>Note: Float addition may result in precision loss or overflow to infinity.
-     * This operation follows standard IEEE 754 floating-point arithmetic rules.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * num.add(5.3f);   // value is now 15.8f
+     * num.add(2.25f);
+     * num.value();  // 12.75f
      *
-     * // Accumulating values in a loop
-     * MutableFloat sum = MutableFloat.of(0.0f);
-     * for (float value : floatArray) {
-     *     sum.add(value);
-     * }
-     *
-     * // Be aware of overflow
-     * MutableFloat large = MutableFloat.of(Float.MAX_VALUE);
-     * large.add(Float.MAX_VALUE);   // Results in POSITIVE_INFINITY
+     * num.setValue(Float.MAX_VALUE);
+     * num.add(Float.MAX_VALUE);
+     * num.value();  // Float.POSITIVE_INFINITY
      * }</pre>
      *
-     * @param delta the value to add to the current value
+     * @param delta the amount to add
+     * @see #subtract(float)
+     * @see #getAndAdd(float)
+     * @see #addAndGet(float)
      */
     public void add(final float delta) {
         value += delta;
     }
 
     /**
-     * Subtracts the specified delta from the current value.
+     * Subtracts {@code delta} from the current value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p>Note: Float subtraction may result in precision loss, overflow to an infinity, or
-     * underflow toward a signed zero.
-     * This operation follows standard IEEE 754 floating-point arithmetic rules.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * num.subtract(3.2f);   // value is now 7.3f
+     * num.subtract(2.25f);
+     * num.value();  // 8.25f
      *
-     * // Tracking decrements
-     * MutableFloat balance = MutableFloat.of(1000.0f);
-     * balance.subtract(250.0f);   // balance is now 750.0f
-     *
-     * // Be aware of overflow to negative infinity
-     * MutableFloat small = MutableFloat.of(-Float.MAX_VALUE);
-     * small.subtract(Float.MAX_VALUE);   // Results in NEGATIVE_INFINITY
+     * num.setValue(-Float.MAX_VALUE);
+     * num.subtract(Float.MAX_VALUE);
+     * num.value();  // Float.NEGATIVE_INFINITY
      * }</pre>
      *
-     * @param delta the value to subtract from the current value
+     * @param delta the amount to subtract
+     * @see #add(float)
      */
     public void subtract(final float delta) {
         value -= delta;
     }
 
     /**
-     * Returns the current value and then increments it by one.
+     * Increments the current value by one and returns the previous value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float old = num.getAndIncrement();   // returns 10.5f, value is now 11.5f
+     * float previous = num.getAndIncrement();  // 10.5f
+     * num.value();  // 11.5f
      * }</pre>
      *
      * @return the value before incrementing
+     * @see #incrementAndGet()
+     * @see #increment()
      */
     public float getAndIncrement() {
         return value++;
     }
 
     /**
-     * Returns the current value and then decrements it by one.
+     * Decrements the current value by one and returns the previous value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float old = num.getAndDecrement();   // returns 10.5f, value is now 9.5f
+     * float previous = num.getAndDecrement();  // 10.5f
+     * num.value();  // 9.5f
      * }</pre>
      *
      * @return the value before decrementing
+     * @see #decrementAndGet()
+     * @see #decrement()
      */
     public float getAndDecrement() {
         return value--;
     }
 
     /**
-     * Increments the value by one and then returns it.
+     * Increments the current value by one and returns the new value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float newVal = num.incrementAndGet();   // returns 11.5f, value is now 11.5f
+     * float current = num.incrementAndGet();  // 11.5f
+     * num.value();  // 11.5f
      * }</pre>
      *
      * @return the value after incrementing
+     * @see #getAndIncrement()
+     * @see #increment()
      */
     public float incrementAndGet() {
         return ++value;
     }
 
     /**
-     * Decrements the value by one and then returns it.
+     * Decrements the current value by one and returns the new value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float newVal = num.decrementAndGet();   // returns 9.5f, value is now 9.5f
+     * float current = num.decrementAndGet();  // 9.5f
+     * num.value();  // 9.5f
      * }</pre>
      *
      * @return the value after decrementing
+     * @see #getAndDecrement()
+     * @see #decrement()
      */
     public float decrementAndGet() {
         return --value;
     }
 
     /**
-     * Returns the current value and then adds the specified delta to it.
+     * Adds {@code delta} to the current value and returns the previous value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p>This method is useful when you need to know the value before modification,
-     * commonly used in delta calculations or state tracking.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float old = num.getAndAdd(5.3f);   // returns 10.5f, value is now 15.8f
-     *
-     * // Tracking changes
-     * MutableFloat counter = MutableFloat.of(100.0f);
-     * float previous = counter.getAndAdd(25.5f);
-     * float change = counter.value() - previous;  // change is 25.5f
+     * float previous = num.getAndAdd(2.25f);  // 10.5f
+     * num.value();  // 12.75f
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value before adding
+     * @param delta the amount to add
+     * @return the value before the addition
+     * @see #addAndGet(float)
+     * @see #add(float)
      */
     public float getAndAdd(final float delta) {
         final float prev = value;
@@ -467,29 +451,19 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Adds the specified delta to the current value and then returns it.
+     * Adds {@code delta} to the current value and returns the new value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p>This method is useful when you need the updated value immediately after modification,
-     * commonly used in calculations or conditional logic.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat num = MutableFloat.of(10.5f);
-     * float newVal = num.addAndGet(5.3f);   // returns 15.8f, value is now 15.8f
-     *
-     * // Using the result directly in calculations
-     * MutableFloat score = MutableFloat.of(85.0f);
-     * float bonus = score.addAndGet(10.0f) * 0.1f;  // Adds 10, then calculates 10% of 95.0f
-     *
-     * // Conditional logic based on updated value
-     * MutableFloat progress = MutableFloat.of(75.0f);
-     * if (progress.addAndGet(25.0f) >= 100.0f) {
-     *     System.out.println("Task complete!");   // Executes: progress reached 100%
-     * }
+     * float current = num.addAndGet(2.25f);  // 12.75f
+     * num.value();  // 12.75f
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value after adding
+     * @param delta the amount to add
+     * @return the value after the addition
+     * @see #getAndAdd(float)
+     * @see #add(float)
      */
     public float addAndGet(final float delta) {
         return value += delta;
@@ -499,25 +473,20 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     // shortValue and byteValue rely on Number implementation
 
     /**
-     * Returns the value of this MutableFloat as an int by truncating the fractional part.
+     * Returns the current value as an {@code int}.
+     * The conversion truncates toward zero. NaN becomes zero. Values below
+     * {@link Integer#MIN_VALUE}, including negative infinity, become that minimum.
+     * Values above {@link Integer#MAX_VALUE}, including positive infinity, become that maximum.
      *
-     * <p>The conversion follows standard Java casting rules from float to int:</p>
-     * <ul>
-     * <li>The fractional part is discarded (truncated towards zero)</li>
-     * <li>NaN is converted to 0</li>
-     * <li>Values larger than {@code Integer.MAX_VALUE} are converted to {@code Integer.MAX_VALUE}</li>
-     * <li>Values smaller than {@code Integer.MIN_VALUE} are converted to {@code Integer.MIN_VALUE}</li>
-     * <li>Positive infinity is converted to {@code Integer.MAX_VALUE}</li>
-     * <li>Negative infinity is converted to {@code Integer.MIN_VALUE}</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(42.7f);
-     * int intVal = num.intValue();   // returns 42
+     * MutableFloat.of(-3.75f).intValue();  // -3
+     * MutableFloat.of(Float.NaN).intValue();  // 0
+     * MutableFloat.of(Float.POSITIVE_INFINITY).intValue();  // Integer.MAX_VALUE
+     * MutableFloat.of(Float.NEGATIVE_INFINITY).intValue();  // Integer.MIN_VALUE
      * }</pre>
      *
-     * @return the value as an int, with fractional part truncated
+     * @return the current value as an {@code int}
+     * @see #value()
      */
     @Override
     public int intValue() {
@@ -525,25 +494,20 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Returns the value of this MutableFloat as a long by truncating the fractional part.
+     * Returns the current value as a {@code long}.
+     * The conversion truncates toward zero. NaN becomes zero. Values below
+     * {@link Long#MIN_VALUE}, including negative infinity, become that minimum.
+     * Values above {@link Long#MAX_VALUE}, including positive infinity, become that maximum.
      *
-     * <p>The conversion follows standard Java casting rules from float to long:</p>
-     * <ul>
-     * <li>The fractional part is discarded (truncated towards zero)</li>
-     * <li>NaN is converted to 0</li>
-     * <li>Values larger than {@code Long.MAX_VALUE} are converted to {@code Long.MAX_VALUE}</li>
-     * <li>Values smaller than {@code Long.MIN_VALUE} are converted to {@code Long.MIN_VALUE}</li>
-     * <li>Positive infinity is converted to {@code Long.MAX_VALUE}</li>
-     * <li>Negative infinity is converted to {@code Long.MIN_VALUE}</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(42.7f);
-     * long longVal = num.longValue();   // returns 42L
+     * MutableFloat.of(-3.75f).longValue();  // -3L
+     * MutableFloat.of(Float.NaN).longValue();  // 0L
+     * MutableFloat.of(Float.POSITIVE_INFINITY).longValue();  // Long.MAX_VALUE
+     * MutableFloat.of(Float.NEGATIVE_INFINITY).longValue();  // Long.MIN_VALUE
      * }</pre>
      *
-     * @return the value as a long, with fractional part truncated
+     * @return the current value as a {@code long}
+     * @see #value()
      */
     @Override
     public long longValue() {
@@ -551,16 +515,14 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Returns the value of this MutableFloat as a float.
-     * This is an exact representation of the stored value with no conversion.
+     * Returns the current value as a {@code float}. This is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(42.5f);
-     * float val = num.floatValue();   // returns 42.5f
+     * MutableFloat.of(10.5f).floatValue();  // 10.5f
      * }</pre>
      *
-     * @return the float value represented by this object
+     * @return the current value as a {@code float}
+     * @see #value()
      */
     @Override
     public float floatValue() {
@@ -568,18 +530,17 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Returns the value of this MutableFloat as a double after a widening primitive conversion.
-     * Every finite {@code float} value is exactly representable as a {@code double},
-     * so no precision is lost. Special values ({@code NaN}, positive and negative infinity)
-     * are also preserved exactly.
+     * Returns the current value as a {@code double}.
+     * Every finite {@code float} is exactly representable as a {@code double}.
+     * The conversion preserves signed zeros, infinities, and NaN.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(42.5f);
-     * double val = num.doubleValue();   // returns 42.5
+     * MutableFloat.of(3.5f).doubleValue();  // 3.5
+     * MutableFloat.of(Float.NEGATIVE_INFINITY).doubleValue();  // Double.NEGATIVE_INFINITY
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type double
+     * @return the current value as a {@code double}
+     * @see #value()
      */
     @Override
     public double doubleValue() {
@@ -589,31 +550,22 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this MutableFloat to another MutableFloat in ascending order.
-     * The comparison is consistent with {@link Float#compare(float, float)} and properly handles
-     * NaN and signed zero values according to IEEE 754 standards.
+     * Compares the current values of the two wrappers using {@link Float#compare(float, float)}.
+     * Negative zero precedes positive zero. All NaNs compare equal and follow positive infinity.
      *
-     * <p>Comparison rules:</p>
-     * <ul>
-     * <li>NaN is considered equal to NaN and greater than all other float values, including positive infinity</li>
-     * <li>Positive zero ({@code +0.0f}) is considered greater than negative zero ({@code -0.0f})</li>
-     * <li>All other comparisons follow natural numeric ordering</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableFloat a = MutableFloat.of(10.5f);
      * MutableFloat b = MutableFloat.of(20.5f);
-     * int result = a.compareTo(b);   // returns negative value (a < b)
-     *
-     * MutableFloat nan = MutableFloat.of(Float.NaN);
-     * result = nan.compareTo(MutableFloat.of(Float.POSITIVE_INFINITY));   // returns positive value
+     * boolean less = a.compareTo(b) < 0;  // true
+     * a.compareTo(MutableFloat.of(10.5f));  // 0
+     * boolean nanLast = MutableFloat.of(Float.NaN).compareTo(MutableFloat.of(Float.POSITIVE_INFINITY)) > 0;  // true
      * }</pre>
      *
-     * @param other the other MutableFloat to compare to, not {@code null}
-     * @return a negative integer, zero, or a positive integer as this object
-     *         is less than, equal to, or greater than the specified object
+     * @param other the wrapper to compare with this one
+     * @return a negative integer, zero, or a positive integer if this value is less than,
+     *         equal to, or greater than the other value, respectively
      * @throws NullPointerException if {@code other} is {@code null}
+     * @see #equals(Object)
      */
     @Override
     public int compareTo(final MutableFloat other) throws NullPointerException {
@@ -623,39 +575,23 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this object to the specified object. The result is {@code true} if and only if
-     * the argument is not {@code null} and is a {@code MutableFloat} object that contains the
-     * same {@code float} value as this object.
+     * Returns {@code true} if {@code obj} is a {@code MutableFloat} with a value that compares equal
+     * to the current value under {@link Float#compare(float, float)}.
+     * All NaNs compare equal, and the two signed zeros are distinct.
      *
-     * <p>The comparison is performed via {@link Float#compare(float, float)}, so two float values
-     * are considered the same if and only if {@code Float.compare} returns {@code 0} for them.
-     * This is equivalent to comparing the values returned by {@link Float#floatToIntBits(float)}
-     * (which canonicalizes all NaN values to a single bit pattern) and allows hash tables to
-     * operate properly.</p>
-     *
-     * <p>Note that in most cases, for two instances of class {@code MutableFloat}, {@code f1}
-     * and {@code f2}, the value of {@code f1.equals(f2)} is {@code true} if and only if
-     * {@code f1.floatValue() == f2.floatValue()} also has the value {@code true}. However,
-     * there are two exceptions:</p>
-     * <ul>
-     * <li>If {@code f1} and {@code f2} both represent {@code Float.NaN}, then the
-     * {@code equals} method returns {@code true}, even though {@code Float.NaN==Float.NaN}
-     * has the value {@code false}.</li>
-     * <li>If {@code f1} represents {@code +0.0f} while {@code f2} represents {@code -0.0f},
-     * or vice versa, the {@code equals} test has the value {@code false}, even though
-     * {@code 0.0f==-0.0f} has the value {@code true}. This allows hashtables to operate properly.</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat a = MutableFloat.of(10.5f);
-     * MutableFloat b = MutableFloat.of(10.5f);
-     * boolean eq = a.equals(b);   // returns true
+     * MutableFloat num = MutableFloat.of(10.5f);
+     * num.equals(MutableFloat.of(10.5f));  // true
+     * num.equals(MutableFloat.of(20.5f));  // false
+     * num.equals(Float.valueOf(10.5f));  // false
+     * MutableFloat.of(Float.NaN).equals(MutableFloat.of(Float.NaN));  // true
+     * MutableFloat.of(-0.0f).equals(MutableFloat.of(0.0f));  // false
      * }</pre>
      *
-     * @param obj the object to compare with, {@code null} returns false
-     * @return {@code true} if the objects represent the same float value; {@code false} otherwise
-     * @see java.lang.Float#floatToIntBits(float)
+     * @param obj the object to compare with this wrapper
+     * @return {@code true} if the wrappers are equal, {@code false} otherwise
+     * @see #hashCode()
+     * @see #compareTo(MutableFloat)
      */
     @Override
     public boolean equals(final Object obj) {
@@ -663,21 +599,19 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     }
 
     /**
-     * Returns a hash code for this MutableFloat.
-     * The hash code is computed using {@link Float#hashCode(float)} to ensure consistency
-     * with {@link #equals(Object)}.
+     * Returns the hash code of the current value using {@link Float#hashCode(float)}.
+     * All NaNs have the same hash code. Positive and negative zero have different hash codes.
      *
-     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
-     * key in a hash-based collection, because changing the value can make the entry unreachable in
-     * its current bucket (see {@link Mutable}).</p>
+     * <p>Changing the value can change the hash code. Remove this wrapper from any
+     * hash-based map or set that uses it as a key or element before changing it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(42.5f);
-     * int hash = num.hashCode();   // returns Float.hashCode(42.5f)
+     * MutableFloat num = MutableFloat.of(10.5f);
+     * boolean sameHash = num.hashCode() == Float.hashCode(10.5f);  // true
      * }</pre>
      *
-     * @return a suitable hash code
+     * @return the hash code of the current value
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -687,15 +621,18 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
     //-----------------------------------------------------------------------
 
     /**
-     * Returns the String representation of this MutableFloat's value.
+     * Returns the string representation of the current value.
+     * The format follows {@link Float#toString(float)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableFloat num = MutableFloat.of(3.14f);
-     * String str = num.toString();   // returns "3.14"
+     * MutableFloat num = MutableFloat.of(10.5f);
+     * String text = num.toString();  // "10.5"
+     * MutableFloat.of(-0.0f).toString();  // "-0.0"
+     * MutableFloat.of(Float.NaN).toString();  // "NaN"
      * }</pre>
      *
-     * @return the String representation of the current value
+     * @return the current value as a string
+     * @see N#stringOf(float)
      */
     @Override
     public String toString() {

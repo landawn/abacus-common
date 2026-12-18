@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 import java.util.function.BinaryOperator;
 import java.util.function.BooleanSupplier;
@@ -48,64 +50,30 @@ import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.NotNull;
 import com.landawn.abacus.annotation.Record;
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.u.Nullable;
+import com.landawn.abacus.util.function.ObjIntFunction;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * A comprehensive utility class providing an extensive collection of static methods for JavaBean operations,
- * introspection, property manipulation, and object transformation. This class serves as the primary bean
- * utility facade in the Abacus library, offering performance-optimized operations for JavaBean patterns
- * with extensive support for reflection, type conversion, and object lifecycle management.
+ * Inspects JavaBean properties and uses them to copy, merge and convert objects.
+ * See {@link #getPropNameList(Class)} for the discovery rules and {@link #getBuilderInfo(Class)}
+ * for supported builder patterns.
  *
- * <p>The {@code Beans} class is designed as a final utility class that provides a complete toolkit
- * for JavaBean processing including property access, bean-to-map conversion, map-to-bean conversion,
- * object cloning, merging, validation, and introspection. Its static methods coordinate internal metadata
- * access; callers must coordinate access to shared mutable beans, collections, output maps and callbacks.
- * The {@link BeanMapBuilder} returned by {@link #mapBuilder(Object)} is a single-threaded, single-use builder.
- * Metadata is cached so that repeated operations on the same class avoid re-running reflection.</p>
- *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Bean Introspection:</b> Complete property discovery and analysis using reflection</li>
- *   <li><b>Property Access:</b> Dynamic getter/setter invocation with type safety</li>
- *   <li><b>Object Conversion:</b> Bean-to-Map and Map-to-Bean transformations</li>
- *   <li><b>Deep Cloning:</b> Recursive object copying via {@link #deepCopy(Object)}. Same-class copies
- *       use Kryo when it is on the classpath and preserve shared identity and cycles; otherwise an XML
- *       round-trip is used, which has a serialization depth cap and cannot restore cyclic graphs</li>
- *   <li><b>Bean Merging:</b> Intelligent object merging with customizable merge strategies</li>
- *   <li><b>Type Conversion:</b> Automatic type conversion between compatible types</li>
- *   <li><b>Performance Caching:</b> Extensive caching of reflection metadata for optimal performance</li>
- *   <li><b>Annotation Support:</b> JAXB XML-binding annotations plus {@code @Entity}, {@code @Record} and
- *       {@code @DiffIgnore}</li>
- * </ul>
- *
- * <p><b>Core Functional Categories:</b>
- * <ul>
- *   <li><b>Bean Validation:</b> {@link #isBeanClass(Class)}, {@link #isRecordClass(Class)} for type checking</li>
- *   <li><b>Property Discovery:</b> {@link #getPropNameList(Class)}, {@link #getPropNames(Object, boolean)} for introspection</li>
- *   <li><b>Property Access:</b> {@link #getPropValue(Object, String)}, {@link #setPropValue(Object, Method, Object)} with type-safe operations</li>
- *   <li><b>Object Conversion:</b> {@link #beanToMap(Object)}, {@link #mapToBean(Map, Class)} with deep and shallow conversion options</li>
- *   <li><b>Object Lifecycle:</b> {@link #newBean(Class)}, {@link #copyAs(Object, Class)}, {@link #deepCopy(Object)}, {@link #mergeInto(Object, Object)} for object management</li>
- *   <li><b>Comparison Operations:</b> {@link N#equalsByProps(Object, Object, Collection)}, {@link N#compareByProps(Object, Object, Collection)} with configurable properties</li>
- *   <li><b>Transformation:</b> {@link #randomize(Object)} for object manipulation</li>
- * </ul>
- *
- * <p><b>Design Philosophy:</b>
  * <ul>
  *   <li><b>JavaBean Conventions:</b> Getter/setter patterns and no-arg constructors, extended beyond
  *       {@link java.beans.Introspector} to also expose public mutable fields, records, and builder classes.
- *       A property is normally a getter <i>with a matching setter</i>; a setter alone is never a property, and
- *       a getter alone is one only on a class that cannot have setters (record, builder-based, immutable,
- *       {@code @Entity}, JAXB). A {@code public} non-{@code static} non-{@code final} field is a property on
- *       its own. See {@link #getPropNameList(Class)} for the exact rule</li>
+ *       A property normally has a getter and a matching setter. Records, {@code @Entity} classes,
+ *       JAXB-bound collections and field-backed getters on builder-based or immutable beans can also
+ *       expose getter-only properties. A mutable public instance field is itself a property. See
+ *       {@link #getPropNameList(Class)} for the full rules</li>
  *   <li><b>Null Handling:</b> There is no single rule; each method documents its own, and the three shapes
  *       are: the conversion, copy and merge families treat a {@code null} bean or map as "nothing to do"
  *       (an empty map, {@code null}, or an unmodified target); most introspection, creation and randomization
@@ -119,54 +87,7 @@ import com.landawn.abacus.util.stream.Stream;
  *       method is an instance method - for {@code setPropValueByGetter} only when {@code propValue} is
  *       non-{@code null}, since a {@code null} value is a no-op. The classifiers {@code isBeanClass(null)}
  *       and {@code isRecordClass(null)} return {@code false}</li>
- *   <li><b>Performance First:</b> Extensive caching of reflection metadata to minimize runtime overhead</li>
- *   <li><b>Type Safety:</b> Generic methods with compile-time type checking and runtime validation</li>
- *   <li><b>Flexibility:</b> Support for various object patterns including builders, records, and entities</li>
  * </ul>
- *
- * <p><b>Usage Examples:</b></p>
- * <pre>{@code
- * // Bean validation and introspection
- * boolean isBean = Beans.isBeanClass(User.class);                    // returns true for a standard bean class
- * List<String> properties = Beans.getPropNameList(User.class);       // returns cached property names
- * Beans.BuilderInfo builderInfo = Beans.getBuilderInfo(User.class);  // returns null if User has no builder pattern
- *
- * // Property access operations
- * User user = new User();
- * Beans.setPropValue(user, "name", "John Doe");    // user is updated with name "John Doe"
- * String name = Beans.getPropValue(user, "name");  // returns "John Doe"
- *
- * // Object creation and instantiation
- * User newUser = Beans.newBean(User.class);      // returns a new User instance
- * User copied = Beans.copyAs(user, User.class);  // returns a copy with matching properties
- * User cloned = Beans.deepCopy(user);            // returns a deep copy
- *
- * // Bean to Map conversion (various formats)
- * Map<String, Object> shallowMap = Beans.beanToMap(user);                                   // returns a map of non-null properties
- * Map<String, Object> deepMap = Beans.deepBeanToMap(user);                                  // returns nested bean properties as maps
- * Map<String, Object> selectedMap = Beans.beanToMap(user, Arrays.asList("name", "email"));  // returns selected properties only
- *
- * // Map to Bean conversion
- * Map<String, Object> userData = Map.of("name", "Jane", "age", 25, "email", "jane@example.com");
- * User userFromMap = Beans.mapToBean(userData, User.class);                     // returns a populated User
- * User userFromMapIgnoreUnknown = Beans.mapToBean(userData, true, User.class);  // treats unknown properties as ignored
- *
- * // Object merging with strategies
- * User source = new User("John", 30, "john@example.com");
- * User target = new User("Jane", 25, null);
- * Beans.mergeInto(source, target);                                       // target is updated from source
- * Beans.mergeInto(source, target, (sourceVal, targetVal) -> sourceVal);  // uses source values
- *
- * // Object comparison operations
- * User user1 = new User("John", 30);
- * User user2 = new User("John", 40);
- * boolean isEqual = N.equalsByProps(user1, user2, Arrays.asList("name"));   // returns true
- *
- * // Null-safe operations
- * Map<String, Object> nullSafeMap = Beans.beanToMap(null);  // returns empty map
- * User nullSafeUser = Beans.mapToBean(null, User.class);    // returns null
- * boolean nullClassCheck = Beans.isBeanClass(null);         // returns false
- * }</pre>
  *
  * <p><b>Key Naming:</b> the bean-to-map methods take a {@link NamingPolicy} for the map keys, defaulting to
  * {@link NamingPolicy#CAMEL_CASE}. {@code CAMEL_CASE} and {@link NamingPolicy#NO_CHANGE} both emit the bean's
@@ -188,6 +109,10 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code beanToMap(user, null, NamingPolicy.SNAKE_CASE, IntFunctions.ofLinkedHashMap())} does. A corollary is
  * that two spellings of one property collapse to a single entry:
  * {@code beanToMap(user, List.of("firstName", "first_name"))} produces one {@code firstName} entry.
+ * If a naming policy maps two different sibling properties to the same key (for example
+ * {@code fooBar} and {@code foo_bar} under {@link NamingPolicy#SNAKE_CASE}), conversion
+ * throws {@link IllegalArgumentException}. A generated key can still replace a pre-existing
+ * entry in a caller-supplied output map.
  *
  * <p><b>Which property a tolerant spelling names:</b> when a spelling could name more than one property, the
  * best match wins, not the first one declared - an exact case-insensitive match beats an underscore-stripped
@@ -195,8 +120,9 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code get}/{@code set}/{@code is}/{@code has}-prefixed one. So {@code "haschildren"} names
  * {@code hasChildren}, never {@code children}. A dotted name is a nested path whenever it can be one:
  * {@code "node.name"} on a class {@code Node} with a bean-typed property {@code node} (through which
- * {@code name} resolves) reads {@code node.getName()}, not the outer {@code name}; the same holds when
- * {@code node} is a {@code Collection} whose element type is such a bean class (say {@code List<Node>}). The
+ * {@code name} resolves) refers to the child's name. The same precedence applies to a collection
+ * of beans, including an inherited generic collection. Such paths are writable through the first
+ * element. Single-value reads cannot walk a collection. The
  * class-qualified form is only used when the qualifier is not such a property. The single-property lookups
  * ({@link #getPropField(Class, String)}, {@link #getPropGetter(Class, String)},
  * {@link #getPropSetter(Class, String)}) do not walk nested paths, so for such a dotted name they return
@@ -224,27 +150,10 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link #mapToBean(Map, Class)}: both directions ask one shared predicate, so what is written as a nested map
  * is exactly what is read back as a nested bean.
  *
- * <p><b>Bean-to-Map Conversion Options:</b>
- * <ul>
- *   <li><b>Flat Conversion:</b> {@code beanToFlatMap(bean)} - Flat map representation with dot notation</li>
- *   <li><b>Deep Conversion:</b> {@code deepBeanToMap(bean)} - Recursive nested object conversion</li>
- *   <li><b>Selected Conversion:</b> {@code beanToMap(bean, selectPropNames)} - Specific property selection</li>
- * </ul>
- *
- * <p><b>Map-to-Bean Conversion Features:</b>
- * <ul>
- *   <li><b>Type Conversion:</b> Automatic conversion between compatible types</li>
- *   <li><b>Unknown Property Handling:</b> Option to ignore or throw exceptions for unknown properties</li>
- *   <li><b>Nested Object Support:</b> Recursive conversion of nested maps to nested beans</li>
- *   <li><b>Collection Support:</b> Conversion of map collections to bean collections</li>
- * </ul>
- *
- * <p><b>Object Merging Strategies:</b>
- * <ul>
- *   <li><b>Default Merge:</b> Source values overwrite target values unless the source value is {@code null}</li>
- *   <li><b>Custom Functions:</b> User-defined merge logic with BiFunction parameters</li>
- *   <li><b>Partial Merge:</b> Merge only selected properties</li>
- * </ul>
+ * <p>Bean-to-map and map-to-bean conversions traverse up to 512 nested levels below the root.
+ * A cycle on the active path or a deeper graph raises {@link IllegalArgumentException}. Shared
+ * children are converted independently. A custom map supplier for deep conversion must return
+ * a different map on every call, including for the root and each sibling.</p>
  *
  * <p><b>Performance Characteristics:</b>
  * <ul>
@@ -252,7 +161,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>BeanInfo Caching:</b> Cached property metadata for repeated operations</li>
  *   <li><b>Lazy Initialization:</b> On-demand initialization of expensive reflection operations. A class is
  *       instantiated during discovery only to probe a JAXB-style {@link Collection}/{@link Map} getter, and at
- *       most once. Reading its {@code public static final String} constants does, however, run its static
+ *       most once per scan. Reading its {@code public static final String} constants does, however, run its static
  *       initializer; a failure there is swallowed rather than propagated to the caller</li>
  *   <li><b>Cache Lifetime and Bounds:</b> Derived per-class metadata is held through {@link ClassValue},
  *       allowing it to be collected with the class; explicit registrations are held permanently.
@@ -310,62 +219,6 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Builder Integration:</b> Seamless integration with bean conversion operations</li>
  *   <li><b>Builder Setter Overrides:</b> Individual builder setters can be adjusted via
  *       {@link #registerPropertyAccessor(String, Method)} and {@link #registerNonPropertyAccessor(Class, String)}</li>
- * </ul>
- *
- * <p><b>Error Handling Strategy:</b>
- * <ul>
- *   <li><b>Contract Validation:</b> Invalid property names, incompatible values, and unsupported
- *       bean shapes may result in documented exceptions</li>
- *   <li><b>Null Handling:</b> Null behavior is method-specific; consult the individual method contract</li>
- *   <li><b>Type Safety:</b> Runtime type validation with clear error messages</li>
- *   <li><b>Exception Wrapping:</b> Reflection exceptions wrapped in clear, actionable messages</li>
- * </ul>
- *
- * <p><b>Integration with Abacus Framework:</b>
- * <ul>
- *   <li><b>Type System:</b> Full integration with Abacus type conversion system</li>
- *   <li><b>Parser Utilities:</b> Integration with ParserUtil for advanced parsing</li>
- *   <li><b>Stream API:</b> Compatible with Abacus Stream operations</li>
- *   <li><b>Collection Utilities:</b> Integration with Maps, Iterables, and other utilities</li>
- * </ul>
- *
- * <p><b>Best Practices:</b>
- * <ul>
- *   <li>Use cached property access methods for better performance in loops</li>
- *   <li>Prefer specific property selection over full bean conversion when possible</li>
- *   <li>Use appropriate merge strategies based on your use case requirements</li>
- *   <li>Leverage builder pattern support for immutable object creation</li>
- *   <li>Use null-safe operations to build robust applications</li>
- *   <li>Cache BeanInfo objects for repeated operations on the same class</li>
- * </ul>
- *
- * <p><b>Performance Tips:</b>
- * <ul>
- *   <li>Use property name constants to keep repeated property references consistent</li>
- *   <li>Batch multiple property operations when working with the same object</li>
- *   <li>Consider using flat maps instead of deep conversion for simple use cases</li>
- *   <li>Leverage the caching mechanisms by reusing the same classes</li>
- *   <li>Use appropriate collection types for optimal conversion performance</li>
- * </ul>
- *
- * <p><b>Common Patterns:</b>
- * <ul>
- *   <li><b>Bean Validation:</b> {@code boolean isBeanType = Beans.isBeanClass(User.class);}</li>
- *   <li><b>Safe Property Access:</b> {@code Object value = Beans.getPropValue(bean, propName);}</li>
- *   <li><b>DTO Conversion:</b> {@code DTO dto = Beans.copyAs(entity, DTO.class);}</li>
- *   <li><b>Configuration Mapping:</b> {@code Config config = Beans.mapToBean(properties, Config.class);}</li>
- * </ul>
- *
- * <p><b>Related Utility Classes:</b>
- * <ul>
- *   <li><b>{@link com.landawn.abacus.parser.ParserUtil}:</b> Parser utilities and BeanInfo management</li>
- *   <li><b>{@link com.landawn.abacus.util.Maps}:</b> Map utilities for bean-map conversion</li>
- *   <li><b>{@link com.landawn.abacus.util.N}:</b> General utility class with object operations</li>
- *   <li><b>{@link com.landawn.abacus.util.CommonUtil}:</b> Base utility operations</li>
- *   <li><b>{@link com.landawn.abacus.util.Strings}:</b> String utilities for property name transformation</li>
- *   <li><b>{@link com.landawn.abacus.util.TypeReference}:</b> Type utilities for conversion operations</li>
- *   <li><b>{@link com.landawn.abacus.util.Clazz}:</b> Class utilities and reflection helpers</li>
- *   <li><b>{@link java.beans.BeanInfo}:</b> Standard Java bean introspection</li>
  * </ul>
  *
  * <p><b>Usage Examples: Complex Object Processing</b></p>
@@ -453,54 +306,6 @@ import com.landawn.abacus.util.stream.Stream;
  * boolean isEqual = N.equalsByProps(user, cloned, Arrays.asList("name", "age"));
  * }</pre>
  *
- * <p><b>Usage Examples: Configuration Management</b></p>
- * <pre>{@code
- * // Configuration bean processing
- * class DatabaseConfig {
- *     private String host = "localhost";
- *     private int port = 5432;
- *     private String database;
- *     private String username;
- *     private String password;
- *     private boolean ssl = false;
- *     public String getHost() { return host; }
- *     public void setHost(String host) { this.host = host; }
- *     public int getPort() { return port; }
- *     public void setPort(int port) { this.port = port; }
- *     public String getDatabase() { return database; }
- *     public void setDatabase(String database) { this.database = database; }
- *     public String getUsername() { return username; }
- *     public void setUsername(String username) { this.username = username; }
- *     public String getPassword() { return password; }
- *     public void setPassword(String password) { this.password = password; }
- *     public boolean isSsl() { return ssl; }
- *     public void setSsl(boolean ssl) { this.ssl = ssl; }
- * }
- *
- * // Load configuration from multiple sources
- * // Merge configuration from multiple sources
- * Map<String, Object> envVars = N.asMap("host", "db.example.com", "username", "app");
- * Map<String, Object> properties = N.asMap("port", 5433, "database", "orders");
- * Map<String, Object> defaults = Beans.beanToMap(new DatabaseConfig());   // returns default property values
- *
- * // Merge configurations with precedence: env vars > properties > defaults
- * Map<String, Object> finalConfig = new HashMap<>(defaults);
- * finalConfig.putAll(properties);
- * finalConfig.putAll(envVars);
- *
- * // Convert to configuration bean
- * DatabaseConfig config = Beans.mapToBean(finalConfig, DatabaseConfig.class);
- *
- * // Validate configuration
- * boolean isValidBean = Beans.isBeanClass(DatabaseConfig.class);
- * List<String> requiredProps = Arrays.asList("host", "port", "database", "username");
- * boolean hasAllRequired = requiredProps.stream()
- *     .allMatch(prop -> Beans.getPropValue(config, prop) != null);
- *
- * // Generate configuration summary
- * Map<String, Object> summary = Beans.beanToMap(config, Arrays.asList("host", "port", "database", "ssl"));
- * }</pre>
- *
  * <p><b>Selection convention:</b> for methods that take a {@code selectPropNames} collection (such as
  * {@code beanToMap}, {@code deepBeanToMap}, {@code beanToFlatMap}, {@code copy}, {@code copyAs},
  * {@code mapToBean}), a {@code null} value means "not specified" and selects ALL properties, whereas an
@@ -526,7 +331,6 @@ import com.landawn.abacus.util.stream.Stream;
  * @see com.landawn.abacus.parser.ParserUtil.PropInfo
  * @see com.landawn.abacus.util.Maps
  * @see com.landawn.abacus.util.N
- * @see com.landawn.abacus.util.CommonUtil
  * @see com.landawn.abacus.util.Strings
  * @see com.landawn.abacus.util.TypeReference
  * @see com.landawn.abacus.util.Clazz
@@ -545,11 +349,9 @@ public final class Beans {
 
     private static final Logger logger = LoggerFactory.getLogger(Beans.class);
 
-    // Nested property-path syntax and parser.
-    private static final String PROP_NAME_SEPARATOR = ".";
-
     // Shared, stateless splitter for nested property paths (e.g. "address.city"); reused to avoid per-call allocation.
-    private static final Splitter PROP_NAME_SPLITTER = Splitter.with(PROP_NAME_SEPARATOR);
+    private static final Splitter PROP_NAME_SPLITTER = Splitter.with(SK._PERIOD);
+    private static final int MAX_CONVERSION_DEPTH = 512;
 
     // Conventional JavaBean accessor prefixes.
     private static final String GET = "get";
@@ -703,9 +505,6 @@ public final class Beans {
 
     private static final ClassCache<Map<String, List<Method>>> beanInlinePropGetMethodPool = new ClassCache<>();
 
-    //    /** The Constant beanInlinePropSetMethodPool. */
-    //    private static final Map<Class<?>, Map<String, List<Method>>> beanInlinePropSetMethodPool = new ConcurrentCacheMap<>(POOL_SIZE);
-
     // Normalized property names and reflected method-name metadata.
     private static final Map<String, String> formalizedPropNamePool = new ConcurrentCacheMap<>(POOL_SIZE * 2);
 
@@ -730,20 +529,7 @@ public final class Beans {
     // Only real, one-argument members are admitted; the declaring class owns their lifetime.
     private static final ClassCache<Map<Method, SetterParamMeta>> methodParameterTypePool = new ClassCache<>();
 
-    // Java keywords mapped to legal property identifiers.
-    private static final Map<String, String> keyWordMapper = new HashMap<>(16);
-
-    static {
-        keyWordMapper.put("class", "clazz");
-    }
-
-    private static final Set<String> nonGetSetMethodName = N.newHashSet(16);
-
-    static {
-        nonGetSetMethodName.add("getClass");
-        nonGetSetMethodName.add("hashCode");
-        nonGetSetMethodName.add("toString");
-    }
+    private static final Set<String> nonGetSetMethodName = Set.of("getClass", "hashCode", "toString");
 
     private static final ClassCache<ImmutableSet<String>> beanDiffIgnoredPropNamesPool = new ClassCache<>();
     private static final ClassCache<BuilderInfo> builderMap = new ClassCache<>();
@@ -802,20 +588,6 @@ public final class Beans {
         registeredNonBeanClass.put(RuntimeException.class, RuntimeException.class);
     }
 
-    private static final Class<?> recordClass;
-
-    static {
-        Class<?> cls = null;
-
-        try {
-            cls = Class.forName("java.lang.Record");
-        } catch (final ClassNotFoundException e) {
-            // ignore.
-        }
-
-        recordClass = cls;
-    }
-
     private static final ClassCache<Boolean> recordClassPool = new ClassCache<>();
 
     /**
@@ -835,8 +607,8 @@ public final class Beans {
      *
      * <p>This bounds fuzzy comparison work and retained caller data; it is not a limit on Java property names.
      * Longer declared names still resolve through exact metadata lookup. Refusing to match longer aliases keeps
-     * the fuzzy comparison (which strips underscores and accessor prefixes) from scanning arbitrarily long strings.
-     * The alias resolver in {@code ParserUtil.BeanInfo} applies the same limit - keep the two in sync.</p>
+     * the fuzzy comparison (which strips underscores and accessor prefixes) from scanning arbitrarily long strings,
+     * including lookups delegated from {@code ParserUtil.BeanInfo} via {@link #resolvePropInfoAlias(Class, String, Map)}.</p>
      */
     private static final int MAX_PROP_NAME_LENGTH = 128;
 
@@ -882,11 +654,7 @@ public final class Beans {
      * @param value the resolved accessor, or the cache's not-found sentinel
      */
     private static <V> void cachePropLookup(final Map<String, V> propMap, final String propName, final V value) {
-        // The entry cap alone would still retain arbitrarily large caller strings. This controls
-        // admission only: exact property lookup and name conversion retain their normal behavior.
-        if (propName.length() <= MAX_PROP_NAME_LENGTH && propMap.size() < MAX_CACHED_NAMES) {
-            propMap.put(propName, value);
-        }
+        cacheName(propMap, propName, value);
     }
 
     /**
@@ -1046,31 +814,29 @@ public final class Beans {
      * spelling the caller used - {@code "first_name"}, {@code "FirstName"} and {@code "firstName"} all exclude
      * {@code firstName}, exactly as they would all select it.
      *
-     * <p>Exclusion sets used to be compared verbatim against canonical names, so a mis-cased or snake-cased
-     * entry silently excluded nothing: an exclusion list is typically there to strip sensitive fields, and that
-     * failed open. A name that matches no property (and a {@code null} element) is kept as written rather than
-     * rejected - an exclusion is a filter, not a selection, so it simply excludes nothing.</p>
-     *
-     * <p>Private: nothing outside this class uses it, like the rest of this helper family.</p>
+     * <p>An unknown name or a {@code null} element excludes nothing. A shared exclusion set can be much
+     * larger than this bean's property list, so keep only names that matched.</p>
      *
      * @param beanInfo the bean the names are resolved against
      * @param propNames the names to resolve; may be {@code null} or empty
-     * @return the canonical names, or {@code null} if {@code propNames} is {@code null} or empty
+     * @return the canonical names, or {@code null} if there is nothing to exclude
      */
     private static Set<String> canonicalPropNames(final BeanInfo beanInfo, final Collection<String> propNames) {
         if (N.isEmpty(propNames)) {
             return null;
         }
 
-        final Set<String> canonical = N.newHashSet(propNames.size());
+        final Set<String> canonical = N.newHashSet(Math.min(propNames.size(), beanInfo.propInfoList.size()));
 
         for (final String propName : propNames) {
             final PropInfo propInfo = propName == null ? null : beanInfo.getPropInfo(propName);
 
-            canonical.add(propInfo == null ? propName : propInfo.name);
+            if (propInfo != null) {
+                canonical.add(propInfo.name);
+            }
         }
 
-        return canonical;
+        return canonical.isEmpty() ? null : canonical;
     }
 
     /**
@@ -1078,7 +844,7 @@ public final class Beans {
      *
      * <p>A class is considered a record class if:</p>
      * <ul>
-     *   <li>It extends java.lang.Record (Java 14+)</li>
+     *   <li>It is a Java record, as determined by {@link Class#isRecord()}</li>
      *   <li>It is annotated with {@code @Record}</li>
      * </ul>
      *
@@ -1099,9 +865,7 @@ public final class Beans {
             return false;
         }
 
-        // The mapping function uses its own argument (not targetClass) so it captures nothing and is not re-allocated per call.
-        return recordClassPool.computeIfAbsent(targetClass,
-                k -> (recordClass != null && recordClass.isAssignableFrom(k)) || k.getAnnotation(Record.class) != null);
+        return recordClassPool.computeIfAbsent(targetClass, k -> k.isRecord() || k.isAnnotationPresent(Record.class));
     }
 
     private static final BuilderInfo NO_BUILDER_INFO = new BuilderInfo(null, null, null);
@@ -1266,8 +1030,7 @@ public final class Beans {
                 continue;
             }
 
-            if (candidate.getParameterCount() == 0 && Modifier.isStatic(candidate.getModifiers()) && Modifier.isPublic(candidate.getModifiers())
-                    && !void.class.equals(candidate.getReturnType())) {
+            if (Modifier.isStatic(candidate.getModifiers()) && Modifier.isPublic(candidate.getModifiers()) && candidate.getReturnType() != void.class) {
                 final Method buildMethod = getBuildMethod(candidate.getReturnType(), beanClass);
 
                 if (buildMethod != null) {
@@ -1471,9 +1234,8 @@ public final class Beans {
             final Set<Class<?>> classesToRefresh = N.newLinkedHashSet();
             classesToRefresh.add(targetClass);
 
-            // A registration for a base type also applies to already-introspected subtypes. The index is
-            // copied because invalidateBeanMetadata below removes from it.
-            for (final Class<?> cachedClass : new ArrayList<>(introspectedClasses.keySet())) {
+            // Finish the traversal before invalidation removes any of these weak keys.
+            for (final Class<?> cachedClass : introspectedClasses.keySet()) {
                 if (targetClass.isAssignableFrom(cachedClass)) {
                     classesToRefresh.add(cachedClass);
                 } else {
@@ -1891,79 +1653,33 @@ public final class Beans {
 
         if (propName == null) {
             final String methodName = getSetMethod.getName();
-            final Class<?>[] paramTypes = getSetMethod.getParameterTypes();
-            final boolean isGetter = N.isEmpty(paramTypes);
-            final Class<?> targetType = isGetter ? getSetMethod.getReturnType() : paramTypes[0];
-            final Class<?> declaringClass = getSetMethod.getDeclaringClass();
+            final boolean isGetter = getSetMethod.getParameterCount() == 0;
+            final Class<?> targetType = isGetter ? getSetMethod.getReturnType() : getSetMethod.getParameterTypes()[0];
+            final Class<?> owner = getSetMethod.getDeclaringClass();
 
-            Field field = getDeclaredField(declaringClass, methodName);
+            propName = matchingFieldName(owner, methodName, targetType, isGetter, true);
 
-            if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                propName = field.getName();
-            }
+            if (propName == null && (hasGetterPrefix(methodName) || hasSetterPrefix(methodName))) {
+                final String suffix = accessorSuffix(methodName);
+                final boolean tryUnderscore = suffix.charAt(0) != '_';
+                final String uncapitalized = Strings.uncapitalize(suffix);
+                propName = matchingFieldName(owner, uncapitalized, targetType, isGetter, tryUnderscore);
 
-            if (Strings.isEmpty(propName)) {
-                field = getDeclaredField(declaringClass, "_" + methodName);
-
-                if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                    propName = field.getName();
-                }
-            }
-
-            if (Strings.isEmpty(propName) && ((methodName.startsWith(IS) && methodName.length() > 2)
-                    || ((methodName.startsWith(GET) || methodName.startsWith(SET) || methodName.startsWith(HAS)) && methodName.length() > 3))) {
-                final String newName = methodName.substring(methodName.startsWith(IS) ? 2 : 3);
-                field = getDeclaredField(declaringClass, Strings.uncapitalize(newName));
-
-                if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                    propName = field.getName();
+                // A verbatim instance field such as URL takes precedence over the normalized url.
+                if (propName == null && !suffix.equals(uncapitalized)) {
+                    propName = matchingFieldName(owner, suffix, targetType, isGetter, tryUnderscore);
                 }
 
-                if (Strings.isEmpty(propName) && Strings.isNotEmpty(newName) && newName.charAt(0) != '_') {
-                    field = getDeclaredField(declaringClass, "_" + Strings.uncapitalize(newName));
+                if (propName == null) {
+                    final String normalized = normalizePropName(suffix);
 
-                    if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                        propName = field.getName();
+                    if (!normalized.equals(uncapitalized) && !normalized.equals(suffix)) {
+                        propName = matchingFieldName(owner, normalized, targetType, isGetter, tryUnderscore);
                     }
-                }
 
-                // review 2026-11-26: the two verbatim-name steps (added after r148) skip a static field. A constant such
-                // as `public static final String URL` matched getURL() here and returned "URL" ahead of the instance field
-                // `url` that the normalizePropName step below finds (r148: "url"). A static field never backs a property.
-                if (Strings.isEmpty(propName)) {
-                    field = getDeclaredField(declaringClass, newName);
-
-                    if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                        propName = field.getName();
+                    if (propName == null) {
+                        propName = normalized;
                     }
-                }
-
-                if (Strings.isEmpty(propName) && Strings.isNotEmpty(newName) && newName.charAt(0) != '_') {
-                    field = getDeclaredField(declaringClass, "_" + newName);
-
-                    if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                        propName = field.getName();
-                    }
-                }
-
-                if (Strings.isEmpty(propName)) {
-                    field = getDeclaredField(declaringClass, Beans.normalizePropName(newName));
-
-                    if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                        propName = field.getName();
-                    }
-                }
-
-                if (Strings.isEmpty(propName) && Strings.isNotEmpty(newName) && newName.charAt(0) != '_') {
-                    field = getDeclaredField(declaringClass, "_" + Beans.normalizePropName(newName));
-
-                    if (isFieldCompatibleWithMethod(field, targetType, isGetter)) {
-                        propName = field.getName();
-                    }
-                }
-
-                if (Strings.isEmpty(propName)) {
-                    propName = Beans.normalizePropName(newName);
                 }
             }
 
@@ -1975,6 +1691,25 @@ public final class Beans {
         }
 
         return propName;
+    }
+
+    private static String matchingFieldName(final Class<?> owner, final String name, final Class<?> targetType, final boolean isGetter,
+            final boolean tryUnderscore) {
+        final Field direct = getDeclaredField(owner, name);
+
+        if (isFieldCompatibleWithMethod(direct, targetType, isGetter)) {
+            return direct.getName();
+        }
+
+        if (tryUnderscore) {
+            final Field prefixed = getDeclaredField(owner, "_" + name);
+
+            if (isFieldCompatibleWithMethod(prefixed, targetType, isGetter)) {
+                return prefixed.getName();
+            }
+        }
+
+        return null;
     }
 
     private static boolean isFieldCompatibleWithMethod(final Field field, final Class<?> targetType, final boolean isGetter) {
@@ -2103,17 +1838,14 @@ public final class Beans {
      * }</pre>
      *
      * @param targetClass the class whose property names are to be retrieved; must not be {@code null}.
-     * @param propNameToExclude the collection of property names to exclude from the result. Each name is compared
-     *        exactly (case-sensitively) with the canonical names of {@link #getPropNameList(Class)}; unlike the
-     *        {@code ignoredPropNames} parameters of the conversion methods, other spellings such as
-     *        {@code "first_name"} or {@code "FirstName"} are not resolved and exclude nothing.
+     * @param propNameToExclude names to exclude, using the supplied set's membership rules or case-sensitive
+     *        equality for other collections. Only canonical names are tested. Aliases are not resolved.
      * @return a list of property names for the specified class, excluding the specified property names.
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      * @deprecated replaced by {@link #getPropNames(Class, Set)}
      * @see #getPropNames(Class, Set)
      */
     @Deprecated
-    @SuppressWarnings("rawtypes")
     public static List<String> getPropNames(final Class<?> targetClass, final Collection<String> propNameToExclude) throws IllegalArgumentException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
@@ -2121,8 +1853,8 @@ public final class Beans {
             return new ArrayList<>(getPropNameList(targetClass));
         }
 
-        if (propNameToExclude instanceof Set) {
-            return getPropNames(targetClass, (Set) propNameToExclude);
+        if (propNameToExclude instanceof Set<String> exclusions) {
+            return getPropNames(targetClass, exclusions);
         }
 
         return getPropNames(targetClass, N.newHashSet(propNameToExclude));
@@ -2154,10 +1886,8 @@ public final class Beans {
      * }</pre>
      *
      * @param targetClass the class whose property names are to be retrieved; must not be {@code null}.
-     * @param propNameToExclude the set of property names to exclude from the result. Each name is compared
-     *        exactly (case-sensitively) with the canonical names of {@link #getPropNameList(Class)}; unlike the
-     *        {@code ignoredPropNames} parameters of the conversion methods, other spellings such as
-     *        {@code "first_name"} or {@code "FirstName"} are not resolved and exclude nothing.
+     * @param propNameToExclude names to exclude. Each canonical name from {@link #getPropNameList(Class)} is
+     *        tested with the supplied set's {@link Set#contains(Object)} method. Aliases are not resolved.
      * @return a list of property names for the specified class, excluding the specified property names.
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
@@ -2181,7 +1911,7 @@ public final class Beans {
         return result;
     }
 
-    static final BiPredicate<String, Object> NON_PROP_VALUE = (propName, propValue) -> propValue != null;
+    private static final BiPredicate<String, Object> NON_NULL_PROP_VALUE = (propName, propValue) -> propValue != null;
 
     /**
      * Retrieves the property names of the given bean object, optionally filtering out
@@ -2209,7 +1939,7 @@ public final class Beans {
         N.checkArgNotNull(bean, cs.bean);
 
         if (ignoreNullValue) {
-            return getPropNames(bean, NON_PROP_VALUE);
+            return getPropNames(bean, NON_NULL_PROP_VALUE);
         }
 
         final Class<?> targetClass = bean.getClass();
@@ -2388,11 +2118,10 @@ public final class Beans {
 
     private static final Class<? extends Annotation> JAKARTA_ENTITY_ANNOTATION = loadAnnotationClass("jakarta.persistence.Entity");
 
-    @SuppressWarnings("unchecked")
     private static Class<? extends Annotation> loadAnnotationClass(final String className) {
         try {
-            return (Class<? extends Annotation>) Class.forName(className);
-        } catch (final Throwable e) { // NoClassDefFoundError/LinkageError as well as ClassNotFoundException
+            return Class.forName(className, false, Beans.class.getClassLoader()).asSubclass(Annotation.class);
+        } catch (final ReflectiveOperationException | LinkageError | SecurityException | ClassCastException e) {
             return null;
         }
     }
@@ -2410,13 +2139,13 @@ public final class Beans {
      * <p>The getter is kept (the method returns {@code false}) in each of these cases:</p>
      * <ul>
      *   <li>The types are related. Both the claimed field's type and the getter's return type are first passed through
-     *       {@link ClassUtil#wrap(Class)}, which maps a primitive type to its wrapper and a one-dimensional primitive
-     *       array to the matching wrapper array and leaves every other type alone. The two results are related when
-     *       either one is assignable from the other ({@code int}/{@code Integer}, {@code int}/{@code Number},
-     *       {@code Collection}/{@code List}, {@code String}/{@code Object}, {@code int[]}/{@code Integer[]}), or when
-     *       both are among {@code Byte}, {@code Short}, {@code Integer}, {@code Long}, {@code Float}, {@code Double}
-     *       and {@code Character} - the types Java converts between by primitive widening or narrowing
-     *       ({@code int}/{@code long}, {@code int}/{@code Long}, {@code float}/{@code double}, {@code char}/{@code int}).</li>
+     *       {@link ClassUtil#wrapPrimitive(Class)}, which maps a primitive type to its wrapper and leaves every other
+     *       type (including primitive arrays) alone. The two results are related when either one is assignable from
+     *       the other ({@code int}/{@code Integer}, {@code int}/{@code Number}, {@code Collection}/{@code List},
+     *       {@code String}/{@code Object}), or when both are among {@code Byte}, {@code Short}, {@code Integer},
+     *       {@code Long}, {@code Float}, {@code Double} and {@code Character} - the types Java converts between by
+     *       primitive widening or narrowing ({@code int}/{@code long}, {@code int}/{@code Long},
+     *       {@code float}/{@code double}, {@code char}/{@code int}).</li>
      *   <li>The property is restricted to accessor access by {@link AccessFieldByMethod}, whatever the two types are.
      *       The decision mirrors {@code ParserUtil.PropInfo}: the annotation is present on the bean class or on any of
      *       its superclasses or interfaces, on the claimed field itself, on the
@@ -2425,9 +2154,9 @@ public final class Beans {
      *       unusable.</li>
      * </ul>
      *
-     * <p>Otherwise - for example {@code public int value} beside {@code String getValue()}, {@code List}/{@code Set}
-     * or {@code int[]}/{@code long[]}, with no {@code @AccessFieldByMethod} involved - the getter is skipped and the
-     * property stays a plain field property. The setter needs no type test of its own:
+     * <p>Otherwise - for example {@code public int value} beside {@code String getValue()}, {@code List}/{@code Set},
+     * {@code int[]}/{@code Integer[]} or {@code int[]}/{@code long[]}, with no {@code @AccessFieldByMethod} involved -
+     * the getter is skipped and the property stays a plain field property. The setter needs no type test of its own:
      * {@link #getSetMethod(Class, AccessorCandidates, Method)} only pairs a setter whose parameter type is the getter's
      * return type, so the same rule decides it.</p>
      *
@@ -2452,8 +2181,8 @@ public final class Beans {
         // getPropGetter/getPropSetter answered the String accessors, which never see those values. Such a getter is
         // now skipped, so the property is the public field alone and getPropGetter/getPropSetter answer null. Related
         // types, and properties under @AccessFieldByMethod (where only the accessors may be used), are fused as before.
-        final Class<?> fieldType = ClassUtil.wrap(claimedField.getType());
-        final Class<?> returnType = ClassUtil.wrap(method.getReturnType());
+        final Class<?> fieldType = ClassUtil.wrapPrimitive(claimedField.getType());
+        final Class<?> returnType = ClassUtil.wrapPrimitive(method.getReturnType());
 
         if (returnType.isAssignableFrom(fieldType) || fieldType.isAssignableFrom(returnType)
                 || (isNumericOrCharacterWrapper(fieldType) && isNumericOrCharacterWrapper(returnType))) {
@@ -2687,8 +2416,8 @@ public final class Beans {
             return 2;
         }
 
-        if (input.length() == (simpleClassName.length() + 1 + propNameByMethod.length())
-                && input.regionMatches(true, 0, simpleClassName, 0, simpleClassName.length()) && input.charAt(simpleClassName.length()) == SK._PERIOD
+        if (input.length() == (simpleClassName.length() + 1 + propNameByMethod.length()) && input.charAt(simpleClassName.length()) == SK._PERIOD
+                && input.regionMatches(true, 0, simpleClassName, 0, simpleClassName.length())
                 && input.regionMatches(true, simpleClassName.length() + 1, propNameByMethod, 0, propNameByMethod.length())) {
             return 3;
         }
@@ -2704,6 +2433,26 @@ public final class Beans {
     }
 
     /**
+     * Resolves a property spelling against a bean's complete set of names, columns and aliases.
+     * Metadata and reflective accessors use the same ranking and nested-path precedence.
+     *
+     * @param targetClass the bean class
+     * @param propName the caller-supplied spelling
+     * @param candidates property metadata keyed by non-null declared spellings
+     * @return the best matching property, or {@code null} for an unknown name or nested path
+     * @throws IllegalArgumentException if any argument is {@code null}
+     */
+    @Internal
+    public static PropInfo resolvePropInfoAlias(final Class<?> targetClass, final String propName, final Map<String, PropInfo> candidates)
+            throws IllegalArgumentException {
+        N.checkArgNotNull(targetClass, cs.targetClass);
+        N.checkArgNotNull(propName, cs.propName);
+        N.checkArgNotNull(candidates, "candidates");
+
+        return resolveAlias(targetClass, propName, candidates, true);
+    }
+
+    /**
      * Resolves a tolerant spelling of a property name against {@code candidates} (canonical property name to
      * accessor) by <b>best</b> match - the lowest {@link #aliasRank} wins, the first entry wins a tie - instead of
      * the first entry that any alias rule accepts.
@@ -2715,17 +2464,12 @@ public final class Beans {
      *
      * <p>Nested paths win over the class-qualified alias: when the best match is rank 3 ({@code "node.name"}
      * read as {@code Node.name}) but the leading segment also names a property of {@code targetClass} whose type is a
-     * bean class - or a {@code Collection} whose element type is a bean class, as {@code ParserUtil.BeanInfo}'s copy
-     * treats it - on which the remainder resolves, {@code null} is returned so the caller's nested-path logic
+     * bean class or a collection of beans on which the remainder resolves, {@code null} is returned so the caller's nested-path logic
      * handles the input. A qualifier that names a non-bean property (say a {@code String}, or a collection of
      * non-bean elements) keeps the alias.</p>
      *
      * <p>Names longer than {@link #MAX_PROP_NAME_LENGTH} (after trimming) simply do not match - an over-long
      * name is "no such property", never an exception, so the tolerant lookup modes stay tolerant.</p>
-     *
-     * <p>{@code ParserUtil.BeanInfo} has a copy of this resolver (the two live in different packages and neither
-     * can see the other's private members, and sharing one would need new public API). Keep the two in sync;
-     * they have diverged before.</p>
      *
      * @param <V> the accessor type
      * @param targetClass the class the property is being looked up on
@@ -2734,6 +2478,10 @@ public final class Beans {
      * @return the best-matching accessor, or {@code null}
      */
     private static <V> V resolveAlias(final Class<?> targetClass, final String propName, final Map<String, V> candidates) {
+        return resolveAlias(targetClass, propName, candidates, false);
+    }
+
+    private static <V> V resolveAlias(final Class<?> targetClass, final String propName, final Map<String, V> candidates, final boolean propInfoCandidates) {
         final String input = propName.trim();
 
         if (input.length() > MAX_PROP_NAME_LENGTH) {
@@ -2746,11 +2494,13 @@ public final class Beans {
         V best = null;
         int bestRank = Integer.MAX_VALUE;
 
-        for (final Map.Entry<String, V> entry : candidates.entrySet()) {
-            final int rank = aliasRank(simpleClassName, input, inputWithoutUnderscores, entry.getKey());
+        // ConcurrentHashMap and immutable map views can allocate a Map.Entry per candidate.
+        // Iterate just the names and fetch an accessor only when it improves the best match.
+        for (final String name : candidates.keySet()) {
+            final int rank = aliasRank(simpleClassName, input, inputWithoutUnderscores, name);
 
             if (rank != 0 && rank < bestRank) {
-                best = entry.getValue();
+                best = candidates.get(name);
                 bestRank = rank;
 
                 if (rank == 1) {
@@ -2759,7 +2509,7 @@ public final class Beans {
             }
         }
 
-        if (bestRank == 3 && isNestedPathThroughBeanProperty(targetClass, input, candidates)) {
+        if (bestRank == 3 && isNestedPathThroughBeanProperty(targetClass, input, candidates, propInfoCandidates)) {
             return null;
         }
 
@@ -2770,11 +2520,10 @@ public final class Beans {
      * Whether the dotted {@code input} is a genuine nested path of {@code targetClass}: its head segment names a property
      * whose type is a bean class, or a {@code Collection} whose element type is a bean class (including a head backed
      * only by a public field), and the remainder resolves as a <i>property</i> of that (element) type - through
-     * {@code ParserUtil.BeanInfo.getPropInfo}, the lookup {@code BeanInfo.getPropInfoChain} walks the path with
-     * and the one {@code ParserUtil.BeanInfo}'s copy of the resolver uses - so a tail backed only by a public
-     * field counts. See {@link #resolveAlias(Class, String, Map)}.
+     * {@code ParserUtil.BeanInfo.getPropInfo}, including tails backed only by a public field.
      */
-    private static boolean isNestedPathThroughBeanProperty(final Class<?> targetClass, final String input, final Map<String, ?> candidates) {
+    private static boolean isNestedPathThroughBeanProperty(final Class<?> targetClass, final String input, final Map<String, ?> candidates,
+            final boolean propInfoCandidates) {
         final int dot = input.indexOf(SK._PERIOD);
 
         if (dot <= 0 || dot == input.length() - 1) {
@@ -2782,81 +2531,51 @@ public final class Beans {
         }
 
         final String head = input.substring(0, dot);
-        Object headAccessor = null;
+        final PropInfo info;
 
-        for (final Map.Entry<String, ?> entry : candidates.entrySet()) {
-            if (head.equalsIgnoreCase(entry.getKey())) {
-                headAccessor = entry.getValue();
-                break;
-            }
+        if (propInfoCandidates) {
+            // Stay in the caller's PropInfo map so a parameterized BeanInfo keeps its bound
+            // property types even when the head matches through alias rules or normalization,
+            // instead of falling back to the erased raw targetClass.
+            @SuppressWarnings("unchecked")
+            final Map<String, PropInfo> propInfos = (Map<String, PropInfo>) candidates;
+            info = resolvePropInfoHead(targetClass, head, propInfos);
+        } else if (isBeanClass(targetClass)) {
+            info = ParserUtil.getBeanInfo(targetClass).getPropInfo(head);
+        } else {
+            return false;
         }
 
-        if (headAccessor == null && isBeanClass(targetClass)) {
-            // The head property may have no entry in this particular map (say a getter-only property while the
-            // field map is being scanned); the getter map is the property model's reference.
-            for (final Map.Entry<String, Method> entry : getPropGetters(targetClass).entrySet()) {
-                if (head.equalsIgnoreCase(entry.getKey())) {
-                    headAccessor = entry.getValue();
-                    break;
-                }
-            }
+        if (info == null) {
+            return false;
         }
 
-        if (headAccessor == null) {
-            // A getter/setter lookup has no candidate for a field-only head. Consult the published field
-            // model too, or the fallback from BeanInfo reinterprets a genuine path as the outer alias.
-            for (final Map.Entry<String, Field> entry : getPropFields(targetClass).entrySet()) {
-                if (head.equalsIgnoreCase(entry.getKey())) {
-                    headAccessor = entry.getValue();
-                    break;
-                }
-            }
-        }
-
-        Class<?> headType = headAccessor == null ? null : accessorType(headAccessor);
-
-        // Bug fix: unwrap Collection element types to stay in sync with ParserUtil.BeanInfo.resolveAlias, which
-        // treats a collection-headed path like "team.name" through List<Member> as a nested path. Previously the
-        // head type List was not a bean class, so on a class Team the class-qualified alias won and
-        // getPropGetter(Team.class, "team.name") / "Team.name" returned Team's own getName; now they return null.
-        if (headType != null && Collection.class.isAssignableFrom(headType)) {
-            final java.lang.reflect.Type genericType = accessorGenericType(headAccessor);
-            if (genericType != null) {
-                final com.landawn.abacus.type.Type<?> elemType = com.landawn.abacus.type.Type.of(genericType).elementType();
-                headType = elemType == null ? null : elemType.javaType();
-            }
-        }
-
-        // decide with BeanInfo.getPropInfo, not getPropGetter. The getter map has no entry
-        // for a property backed solely by a public field, so for `class Inner { public String name; }` this
-        // answered false, the class-qualified alias won and "outer.name" read and wrote the OUTER name - while
-        // ParserUtil's copy of the resolver (and getPropInfoChain, which mapToBean writes through) resolved the
-        // nested path. One predicate for both resolvers keeps them in sync.
-        return headType != null && isBeanClass(headType) && ParserUtil.getBeanInfo(headType).getPropInfo(input.substring(dot + 1)) != null;
+        final Type<?> type = info.type.isCollection() ? info.type.elementType() : info.type;
+        return type != null && isBeanClass(type.javaType()) && ParserUtil.getBeanInfo(type.reflectType()).getPropInfo(input.substring(dot + 1)) != null;
     }
 
-    private static java.lang.reflect.Type accessorGenericType(final Object accessor) {
-        if (accessor instanceof Field f) {
-            return f.getGenericType();
+    private static PropInfo resolvePropInfoHead(final Class<?> targetClass, final String head, final Map<String, PropInfo> propInfos) {
+        String current = head;
+
+        while (true) {
+            PropInfo info = propInfos.get(current);
+
+            if (info == null) {
+                info = resolveAlias(targetClass, current, propInfos, true);
+            }
+
+            if (info != null) {
+                return info;
+            }
+
+            final String normalized = normalizePropNameUncached(current);
+
+            if (current.equalsIgnoreCase(normalized)) {
+                return null;
+            }
+
+            current = normalized;
         }
-
-        if (accessor instanceof Method m) {
-            return m.getParameterCount() == 1 ? m.getGenericParameterTypes()[0] : m.getGenericReturnType();
-        }
-
-        return null;
-    }
-
-    private static Class<?> accessorType(final Object accessor) {
-        if (accessor instanceof Field f) {
-            return f.getType();
-        }
-
-        if (accessor instanceof Method m) {
-            return m.getParameterCount() == 1 ? m.getParameterTypes()[0] : m.getReturnType();
-        }
-
-        return null;
     }
 
     private static boolean isSetMethod(final Method method) {
@@ -2959,7 +2678,7 @@ public final class Beans {
 
             List<Class<?>> subclassesToRefresh = N.emptyList();
 
-            for (final Class<?> cachedClass : new ArrayList<>(introspectedClasses.keySet())) {
+            for (final Class<?> cachedClass : introspectedClasses.keySet()) {
                 if (cachedClass != targetClass && targetClass.isAssignableFrom(cachedClass)) {
                     if (subclassesToRefresh.isEmpty()) {
                         subclassesToRefresh = new ArrayList<>();
@@ -3041,20 +2760,20 @@ public final class Beans {
 
                     // Ownership checks also consider zero-argument prefixed methods returning void.
                     if (hasGetterPrefix(name)) {
-                        gettersByExactSuffix.computeIfAbsent(suffix, k -> new ArrayList<>()).add(method);
+                        gettersByExactSuffix.computeIfAbsent(suffix, k -> new ArrayList<>(1)).add(method);
                     }
 
                     if (isGetMethod(method)) {
                         final AccessorCandidate candidate = new AccessorCandidate(method, i, suffix, null);
-                        gettersByFieldName.computeIfAbsent(suffix, k -> new ArrayList<>()).add(candidate);
+                        gettersByFieldName.computeIfAbsent(suffix, k -> new ArrayList<>(1)).add(candidate);
 
                         // A field named literally "getName" can own getName(), independently of its suffix "Name".
                         if (!suffix.equalsIgnoreCase(name) && hasDeclaredInstanceField(method.getDeclaringClass(), name)) {
-                            gettersByFieldName.computeIfAbsent(name, k -> new ArrayList<>()).add(candidate);
+                            gettersByFieldName.computeIfAbsent(name, k -> new ArrayList<>(1)).add(candidate);
                         }
                     }
                 } else if (parameterCount == 1) {
-                    settersByName.computeIfAbsent(name, k -> new ArrayList<>()).add(new AccessorCandidate(method, i, null, method.getParameterTypes()[0]));
+                    settersByName.computeIfAbsent(name, k -> new ArrayList<>(1)).add(new AccessorCandidate(method, i, null, method.getParameterTypes()[0]));
                 }
             }
         }
@@ -3083,8 +2802,12 @@ public final class Beans {
                 }
             }
 
-            merged.addAll(direct.subList(i, direct.size()));
-            merged.addAll(withoutUnderscore.subList(j, withoutUnderscore.size()));
+            while (i < direct.size()) {
+                merged.add(direct.get(i++));
+            }
+            while (j < withoutUnderscore.size()) {
+                merged.add(withoutUnderscore.get(j++));
+            }
             return merged;
         }
     }
@@ -3196,7 +2919,7 @@ public final class Beans {
             }
 
             if (fieldGetMethod == null) {
-                if (Modifier.isPublic(field.getModifiers()) && !Modifier.isStatic(field.getModifiers()) && !Modifier.isFinal(field.getModifiers())) {
+                if (Modifier.isPublic(field.getModifiers()) && !Modifier.isFinal(field.getModifiers())) {
                     fieldGetMethodList.add(Tuple.of(field, null));
                 }
             } else {
@@ -3317,7 +3040,6 @@ public final class Beans {
      * @param targetClass the class to scan
      * @return the derived model
      */
-    @SuppressFBWarnings("RV_RETURN_VALUE_IGNORED_NO_SIDE_EFFECT")
     private static PropScan scanPropAccessors(final Class<?> targetClass) {
         // Property-list APIs must agree with isBeanClass for Throwable and explicitly registered non-bean classes.
         if (Throwable.class.isAssignableFrom(targetClass) || registeredNonBeanClass.containsKey(targetClass)) {
@@ -3424,7 +3146,7 @@ public final class Beans {
                             propName = field.getName();
                         }
 
-                        propName = (staticFinalFields.get(propName) != null) ? staticFinalFields.get(propName) : propName;
+                        propName = staticFinalFields.getOrDefault(propName, propName);
 
                         if (propGetMethodMap.containsKey(propName)) {
                             continue;
@@ -3433,7 +3155,6 @@ public final class Beans {
                         setMethod = getSetMethod(targetClass, beanCandidates, method);
 
                         if (setMethod != null) {
-                            //ClassUtil.setAccessibleQuietly(field, true);
                             ClassUtil.setAccessibleQuietly(method, true);
                             ClassUtil.setAccessibleQuietly(setMethod, true);
 
@@ -3464,7 +3185,7 @@ public final class Beans {
                         }
                     } else if (isPublicMutableField) {
                         propName = field.getName();
-                        propName = (staticFinalFields.get(propName) != null) ? staticFinalFields.get(propName) : propName;
+                        propName = staticFinalFields.getOrDefault(propName, propName);
 
                         // Rule: a bare public field replaces a bare public field already claimed under this name. Levels
                         // are walked superclass-first, so that earlier claim can only be an inherited field this one
@@ -3489,9 +3210,9 @@ public final class Beans {
                 final boolean wantBridge = bridgePass == 1;
 
                 for (final Method method : methods.methods) {
-                    if (method.isBridge() == wantBridge && isGetMethod(method)) {
+                    if (method.isBridge() == wantBridge && isGetMethod(method) && !claimedGetMethods.contains(method)) {
                         propName = getPropNameByMethod(method);
-                        propName = (staticFinalFields.get(propName) != null) ? staticFinalFields.get(propName) : propName;
+                        propName = staticFinalFields.getOrDefault(propName, propName);
 
                         // A getter is skipped when its type is unrelated to an already-claimed bare public field
                         // and the property is not restricted to accessor access by @AccessFieldByMethod.
@@ -3502,7 +3223,7 @@ public final class Beans {
 
                         setMethod = getSetMethod(targetClass, beanCandidates, method);
 
-                        if (setMethod != null && !claimedGetMethods.contains(method)) {
+                        if (setMethod != null) {
                             ClassUtil.setAccessibleQuietly(method, true);
                             ClassUtil.setAccessibleQuietly(setMethod, true);
 
@@ -3514,8 +3235,7 @@ public final class Beans {
                         }
 
                         // isJAXBGetMethod last - see the field loop above.
-                        if ((isEntityLevel || Beans.isRecordClass(clazz) || isJAXBGetMethod(targetClass, instance, method, null))
-                                && !claimedGetMethods.contains(method)) {
+                        if (isEntityLevel || Beans.isRecordClass(clazz) || isJAXBGetMethod(targetClass, instance, method, null)) {
                             ClassUtil.setAccessibleQuietly(method, true);
 
                             propGetMethodMap.put(propName, method);
@@ -3602,51 +3322,46 @@ public final class Beans {
             removeRegisteredNonPropAccessors(builderClass, builderPropSetMethodMap);
 
             unmodifiableBuilderPropSetMethodMap = ImmutableMap.wrap(builderPropSetMethodMap);
-            //noinspection ResultOfMethodCallIgnored
-            unmodifiableBuilderPropSetMethodMap.keySet(); // initialize? //NOSONAR
 
-            builderTmp = new ConcurrentCacheMap<>(N.max(64, builderPropSetMethodMap.size()));
+            builderTmp = new ConcurrentCacheMap<>(N.max(4, builderPropSetMethodMap.size()));
             builderTmp.putAll(builderPropSetMethodMap);
         }
 
-        // for Double-Checked Locking is Broke initialize it before
         final ImmutableMap<String, Field> unmodifiableFieldMap = ImmutableMap.wrap(propFieldMap);
-        //noinspection ResultOfMethodCallIgnored
-        unmodifiableFieldMap.keySet(); // initialize? //NOSONAR
         beanDeclaredPropFieldPool.put(targetClass, unmodifiableFieldMap);
 
-        // put it into map.
-        final Map<String, Field> tempFieldMap = new ConcurrentCacheMap<>(N.max(64, propFieldMap.size()));
+        final Map<String, Field> tempFieldMap = new ConcurrentCacheMap<>(N.max(4, propFieldMap.size()));
         tempFieldMap.putAll(propFieldMap);
         beanPropFieldPool.put(targetClass, tempFieldMap);
 
         final ImmutableMap<String, Method> unmodifiableGetMethodMap = ImmutableMap.wrap(propGetMethodMap);
-        //noinspection ResultOfMethodCallIgnored
-        unmodifiableGetMethodMap.keySet(); // initialize? //NOSONAR
 
         // Replace, never merge into whatever is there. Nothing can publish getters for `cls` before this
         // point - the caller holds METADATA_LOCK and has just checked that cls has not been introspected -
         // so the old "merge if present" branch was unreachable for getters, and had it ever run it would
         // have carried SENTINEL_METHOD negative-lookup entries across an invalidation.
-        final Map<String, Method> newGetMethodMap = new ConcurrentCacheMap<>(N.max(64, propGetMethodMap.size()));
+        final Map<String, Method> newGetMethodMap = new ConcurrentCacheMap<>(N.max(4, propGetMethodMap.size()));
         newGetMethodMap.putAll(propGetMethodMap);
         beanPropGetMethodPool.put(targetClass, newGetMethodMap);
 
-        // for Double-Checked Locking is Broke to initialize it before put it into map.
         final ImmutableMap<String, Method> unmodifiableSetMethodMap = ImmutableMap.wrap(propSetMethodMap);
-        //noinspection ResultOfMethodCallIgnored
-        unmodifiableSetMethodMap.keySet(); // initialize? //NOSONAR
         beanDeclaredPropSetMethodPool.put(targetClass, unmodifiableSetMethodMap);
 
-        final Map<String, Method> newSetMethodMap = new ConcurrentCacheMap<>(N.max(64, propSetMethodMap.size()));
+        final Map<String, Method> newSetMethodMap = new ConcurrentCacheMap<>(N.max(4, propSetMethodMap.size()));
         newSetMethodMap.putAll(propSetMethodMap);
         beanPropSetMethodPool.put(targetClass, newSetMethodMap);
 
-        // LinkedHashSet keeps field-then-getter order while making membership O(1)
-        // (the previous ArrayList.contains() merge was O(n²) for large beans).
-        final Set<String> propNameSet = new LinkedHashSet<>(propFieldMap.keySet());
-        propNameSet.addAll(propGetMethodMap.keySet());
-        final List<String> propNameList = new ArrayList<>(propNameSet);
+        // Each map already has unique names. Keep field order, then append only getter-only
+        // names, using the field index instead of building a third hash table.
+        final List<String> propNameList = new ArrayList<>(Math.max(propFieldMap.size(), propGetMethodMap.size()));
+        for (final String name : propFieldMap.keySet()) {
+            propNameList.add(name);
+        }
+        for (final String name : propGetMethodMap.keySet()) {
+            if (!propFieldMap.containsKey(name)) {
+                propNameList.add(name);
+            }
+        }
 
         beanDeclaredPropNameListPool.put(targetClass, ImmutableList.wrap(propNameList));
 
@@ -3819,7 +3534,7 @@ public final class Beans {
             return 4;
         }
 
-        if (ClassUtil.wrap(paramType).equals(ClassUtil.wrap(expectedPropType))) {
+        if (ClassUtil.wrapPrimitive(paramType) == ClassUtil.wrapPrimitive(expectedPropType)) {
             return 3;
         }
 
@@ -3910,6 +3625,10 @@ public final class Beans {
             return;
         }
 
+        if (registeredMethodPool.isEmpty()) {
+            return;
+        }
+
         final List<Map.Entry<Class<?>, Map<String, Method>>> applicableRegistrations = new ArrayList<>();
         final Set<String> registeredPropNames = new LinkedHashSet<>();
 
@@ -3995,24 +3714,13 @@ public final class Beans {
      * @return the matching setter, or {@code null} if there is none
      */
     private static Method getSetMethod(final Class<?> beanClass, final AccessorCandidates candidates, final Method getMethod) {
-        final Class<?> declaringClass = getMethod.getDeclaringClass();
         final String getMethodName = getMethod.getName();
-        final Class<?> propType = getMethod.getReturnType();
-
-        final String setMethodName = SET + getterSuffix(getMethodName);
-
-        Method setMethod = resolveSetter(beanClass, declaringClass, candidates, setMethodName, propType);
-
-        // The case-insensitive fallback must not borrow a sibling property's setter: with getUserName() and
-        // getUsername() but only setUsername(), writing userName would otherwise overwrite username.
-        if (setMethod != null && !setMethod.getName().equals(setMethodName) && isSetterOfAnotherGetter(candidates, getMethod, setMethod)) {
-            setMethod = null;
-        }
+        Method setMethod = resolveSetter(beanClass, candidates, getMethod, SET + getterSuffix(getMethodName));
 
         // A getter named exactly like its field (`name()` rather than `getName()`) pairs with a setter of the
         // same name (`name(String)`).
-        if (setMethod == null && hasDeclaredInstanceField(declaringClass, getMethodName)) {
-            setMethod = resolveSetter(beanClass, declaringClass, candidates, getMethodName, propType);
+        if (setMethod == null && hasDeclaredInstanceField(getMethod.getDeclaringClass(), getMethodName)) {
+            setMethod = resolveSetter(beanClass, candidates, getMethod, getMethodName);
         }
 
         return ((setMethod != null)
@@ -4036,11 +3744,24 @@ public final class Beans {
             }
         }
 
+        // A fluent username() can own either username(String) or setUsername(String).
+        // Neither should make its otherwise getter-only sibling userName() writable.
+        final List<AccessorCandidate> fluent = candidates.gettersByFieldName.get(suffix);
+        if (fluent != null) {
+            for (final AccessorCandidate candidate : fluent) {
+                final String name = candidate.method().getName();
+
+                if (!name.equals(getMethod.getName()) && (name.equals(suffix) || Strings.capitalize(name).equals(suffix))) {
+                    return true;
+                }
+            }
+        }
+
         return false;
     }
 
     /**
-     * Resolves a setter named {@code setMethodName} taking {@code propType}, in decreasing order of
+     * Resolves a setter named {@code setMethodName} taking the getter's return type, in decreasing order of
      * confidence:
      * <ol>
      *   <li>an exact name match among {@code candidates} - the bean's whole public API, inherited included;</li>
@@ -4054,34 +3775,46 @@ public final class Beans {
      * <p>The case-insensitive sweep runs <b>after</b> the declared lookups on purpose: running it with the
      * exact sweep would let an inherited {@code setname} shadow a declared {@code setName}.</p>
      */
-    private static Method resolveSetter(final Class<?> beanClass, final Class<?> declaringClass, final AccessorCandidates candidates,
-            final String setMethodName, final Class<?> propType) {
+    private static Method resolveSetter(final Class<?> beanClass, final AccessorCandidates candidates, final Method getMethod, final String setMethodName) {
+        final Class<?> declaringClass = getMethod.getDeclaringClass();
+        final Class<?> propType = getMethod.getReturnType();
         Method setMethod = findAccessibleSetter(candidates, setMethodName, propType, true);
 
         if (setMethod == null) {
-            setMethod = ClassUtil.lookupDeclaredMethod(declaringClass, setMethodName, propType);
+            setMethod = declaredInstanceSetter(declaringClass, setMethodName, propType);
         }
 
         if (setMethod == null && !beanClass.equals(declaringClass)) {
-            setMethod = ClassUtil.lookupDeclaredMethod(beanClass, setMethodName, propType);
+            setMethod = declaredInstanceSetter(beanClass, setMethodName, propType);
         }
 
-        return setMethod != null ? setMethod : findAccessibleSetter(candidates, setMethodName, propType, false);
+        if (setMethod == null) {
+            setMethod = findAccessibleSetter(candidates, setMethodName, propType, false);
+        }
+
+        // The declared-method fallback can also return a case-insensitive match.
+        if (setMethod != null && !setMethod.getName().equals(setMethodName) && isSetterOfAnotherGetter(candidates, getMethod, setMethod)) {
+            return null;
+        }
+
+        return setMethod;
+    }
+
+    private static Method declaredInstanceSetter(final Class<?> owner, final String name, final Class<?> type) {
+        // The declared-method fallback includes static methods. Invoking one would discard the
+        // supplied bean and potentially change global state instead of its property.
+        final Method method = ClassUtil.lookupDeclaredMethod(owner, name, type);
+        return method == null || Modifier.isStatic(method.getModifiers()) ? null : method;
     }
 
     /**
-     * Finds a one-argument, non-{@code static} method named {@code setMethodName} taking {@code propType}
-     * among {@code candidates}.
+     * Finds a one-argument instance method named {@code setMethodName} taking {@code propType}.
      *
-     * <p>{@code static} is excluded here: a static {@code setX(String)} would be invoked with the bean
-     * discarded, and {@link Class#getMethods()} reports inherited statics that no other source did, so
-     * without this filter widening the search would have started matching them.
-     * <br><b>This does not make a static setter unreachable</b>: the declared-method fallbacks in
-     * {@link #resolveSetter} do not filter by modifier, so a {@code static setX} declared in the getter's
-     * own class is still paired with it, exactly as before. That is pre-existing behaviour and is left
-     * alone deliberately - changing it is an API decision, not part of widening the search.</p>
-     *
+     * @param candidates the accessible methods indexed for the bean
+     * @param setMethodName the expected setter name
+     * @param propType the exact parameter type required by the getter
      * @param exactName {@code true} to require an exact name match, {@code false} to match ignoring case
+     * @return the first matching non-bridge method, a matching bridge if necessary, or {@code null} if none match
      */
     private static Method findAccessibleSetter(final AccessorCandidates candidates, final String setMethodName, final Class<?> propType,
             final boolean exactName) {
@@ -4122,23 +3855,20 @@ public final class Beans {
         // computeIfAbsent locks only this class's slot, where the old double-checked block locked the whole
         // pool for every class in the JVM.
         final Map<String, Field> fieldMap = declaredFieldPool.computeIfAbsent(targetClass, k -> {
-            Field[] fields = null;
-
+            final Field[] fields;
             try {
                 fields = k.getDeclaredFields();
             } catch (final SecurityException e) {
-                // ignore
+                return Map.of();
             }
 
-            final Map<String, Field> m = new ConcurrentCacheMap<>(fields == null ? 0 : N.max(16, fields.length));
-
-            if (fields != null) {
-                for (final Field field : fields) {
-                    m.put(field.getName(), field);
-                }
+            // Published once via the volatile slot and never mutated afterwards.
+            final Map<String, Field> byName = HashMap.newHashMap(fields.length);
+            for (final Field field : fields) {
+                byName.put(field.getName(), field);
             }
 
-            return m;
+            return byName;
         });
 
         return fieldMap.get(fieldName);
@@ -4191,7 +3921,8 @@ public final class Beans {
      * Retrieves the field associated with the specified property name from the given class.
      *
      * <p>This method searches for fields that correspond to JavaBean property names,
-     * handling various naming conventions and transformations.</p>
+     * handling various naming conventions and transformations. If the exact property exists
+     * without a field, this method returns {@code null} even if a sibling's field matches an alias.</p>
      *
      * <p>This lookup does not walk nested paths. A dotted spelling such as {@code "Team.name"} is read as the
      * class-qualified alias of {@code name} only when its leading segment does not also name a property of
@@ -4233,6 +3964,11 @@ public final class Beans {
                 throw newNotABeanClassException(targetClass);
             }
 
+            // An exact, accessor-only property named getFoo must not acquire foo's field.
+            if (getPropGetters(targetClass).containsKey(propName)) {
+                return null;
+            }
+
             // No METADATA_LOCK here (see its javadoc): the scan reads published immutable maps and the cache
             // write tolerates a lost or duplicated insert.
             //
@@ -4265,7 +4001,6 @@ public final class Beans {
                 field = ClassUtil.SENTINEL_FIELD;
             }
 
-            //    ClassUtil.setAccessibleQuietly(field, true);
             cachePropLookup(propFieldMap, propName, field);
         }
 
@@ -4307,6 +4042,7 @@ public final class Beans {
      * Returns the property get method available on the specified {@code targetClass}, including inherited methods,
      * with the specified property name {@code propName}.
      * {@code null} is returned if no matching method is found and {@code targetClass} is a bean class.
+     * An exact field-only property never borrows a getter from a similarly named property.
      *
      * <p>Call {@link #registerXmlBindingClass(Class)} first to retrieve the property
      * getter/setter method for a class/bean generated according to the JAXB specification.</p>
@@ -4350,6 +4086,10 @@ public final class Beans {
         if (method == null) {
             if (!Beans.isBeanClass(targetClass)) {
                 throw newNotABeanClassException(targetClass);
+            }
+
+            if (getPropFields(targetClass).containsKey(propName)) {
+                return null;
             }
 
             // No METADATA_LOCK here - see getPropField(Class, String).
@@ -4410,6 +4150,7 @@ public final class Beans {
      * Returns the property set method available on the specified {@code targetClass}, including inherited methods,
      * with the specified property name {@code propName}.
      * {@code null} is returned if no matching method is found and {@code targetClass} is a bean class.
+     * An exact property without a setter never borrows a setter from a similarly named property.
      *
      * <p>Call {@link #registerXmlBindingClass(Class)} first to retrieve the property
      * getter/setter method for a class/bean generated according to the JAXB specification.</p>
@@ -4472,6 +4213,10 @@ public final class Beans {
                 throw newNotABeanClassException(targetClass);
             }
 
+            if (hasDeclaredProperty(targetClass, propName)) {
+                return null;
+            }
+
             // No METADATA_LOCK here - see getPropField(Class, String).
             method = resolveAlias(targetClass, propName, getPropSetters(targetClass));
 
@@ -4486,7 +4231,7 @@ public final class Beans {
 
             // Cache the outcome - hit or miss - so the same spelling is not re-scanned next time. Both
             // go through cachePropLookup: the key is the caller's spelling, which is unbounded either way.
-            if (method == null) {
+            if (method == null || belongsToBuilderSibling(targetClass, propName, method)) {
                 method = ClassUtil.SENTINEL_METHOD;
             }
 
@@ -4494,6 +4239,27 @@ public final class Beans {
         }
 
         return (method == ClassUtil.SENTINEL_METHOD) ? null : method;
+    }
+
+    private static boolean hasDeclaredProperty(final Class<?> targetClass, final String name) {
+        return getPropFields(targetClass).containsKey(name) || getPropGetters(targetClass).containsKey(name);
+    }
+
+    private static boolean belongsToBuilderSibling(final Class<?> builderClass, final String name, final Method candidate) {
+        final Class<?> owner = builderOwnerMap.get(builderClass);
+        if (owner == null || owner == builderClass || !hasDeclaredProperty(owner, name)) {
+            return false;
+        }
+
+        // Builder methods can have a different spelling from the property they populate.
+        // Respect that convention unless the method already belongs to another exact property.
+        for (final Map.Entry<String, Method> entry : getPropSetters(builderClass).entrySet()) {
+            if (candidate.equals(entry.getValue()) && !name.equals(entry.getKey()) && hasDeclaredProperty(owner, entry.getKey())) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -4588,7 +4354,7 @@ public final class Beans {
         N.checkArgNotNull(propGetMethod, cs.propGetMethod);
 
         try {
-            return (T) propGetMethod.invoke(bean);
+            return (T) propGetMethod.invoke(bean, N.EMPTY_OBJECT_ARRAY);
         } catch (IllegalAccessException | InvocationTargetException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
         }
@@ -4684,38 +4450,24 @@ public final class Beans {
         List<Method> inlinePropGetMethodQueue = inlinePropGetMethodMap.get(propName);
 
         if (inlinePropGetMethodQueue == null) {
-            final String[] strs = PROP_NAME_SPLITTER.splitToArray(propName);
+            final ObjIterator<String> segments = PROP_NAME_SPLITTER.iterate(propName);
+            final List<Method> resolved = new ArrayList<>(2);
+            Class<?> currentClass = targetClass;
 
-            if (strs.length <= 1) {
-                inlinePropGetMethodQueue = N.emptyList();
-            } else {
-                final List<Method> resolved = new ArrayList<>(strs.length);
-                Class<?> currentClass = targetClass;
+            while (segments.hasNext()) {
+                // Stop at the first miss without splitting the remaining caller-supplied suffix.
+                final Method method = isBeanClass(currentClass) ? getPropGetter(currentClass, segments.next()) : null;
 
-                for (final String str : strs) {
-                    // A non-bean intermediate type can't be navigated further: stop here (path unresolvable)
-                    // rather than letting getPropGetter throw for a non-bean class.
-                    if (!isBeanClass(currentClass)) {
-                        resolved.clear();
-
-                        break;
-                    }
-
-                    final Method method = getPropGetter(currentClass, str);
-
-                    if (method == null) {
-                        resolved.clear();
-
-                        break;
-                    }
-
-                    resolved.add(method);
-
-                    currentClass = method.getReturnType();
+                if (method == null) {
+                    resolved.clear();
+                    break;
                 }
 
-                inlinePropGetMethodQueue = resolved.isEmpty() ? N.emptyList() : ImmutableList.wrap(resolved);
+                resolved.add(method);
+                currentClass = method.getReturnType();
             }
+
+            inlinePropGetMethodQueue = resolved.isEmpty() ? N.emptyList() : ImmutableList.wrap(resolved);
 
             // Capped for the same reason the accessor caches are (see cachePropLookup): this branch is
             // reached only for names BeanInfo could not resolve, so the key is an unresolved, caller-supplied
@@ -4735,11 +4487,10 @@ public final class Beans {
      * properties {@link BeanInfo#getPropInfoChain(String)} resolves - the same chain {@code mapToBean} writes
      * through - so a segment backed only by a public field is read as well (a {@code Collection}-typed
      * intermediate segment cannot be walked and the path is "not found").</p>
-     *
      * <p>For nested paths, if any segment (intermediate or leaf) evaluates to {@code null}, this method returns
-     * {@link N#defaultValueOf(Class)} for the leaf property's type ({@code 0} for primitive numeric types,
-     * {@code false} for {@code boolean}, {@code '\0'} for {@code char}, the empty instance for JDK {@code Optional*},
-     * {@code u.Optional*}, and {@link com.landawn.abacus.util.u.Nullable}, and {@code null} for other reference types).
+     * {@link N#defaultValueOf(Class) N.defaultValueOf} for the leaf property's type. Primitives use their zero values, optional
+     * types and {@link com.landawn.abacus.util.u.Nullable} use their empty instances, and {@link Holder} uses
+     * a new holder containing {@code null}. Most other reference types default to {@code null}.
      * That keeps a primitive-typed leaf assignable without unboxing a {@code null}, but it means the result cannot be
      * told apart from a property that genuinely holds the default: use {@link #getPropValueIfPresent(Object, String)},
      * which returns {@link com.landawn.abacus.util.u.Nullable#empty()} for an unreachable path and
@@ -4946,7 +4697,7 @@ public final class Beans {
      * <p>If the setter rejects {@code propValue} outright, the value is converted to the setter's own parameter
      * type (or, when {@code propSetMethod} is the bean property's setter, to that property's declared type) and
      * the setter is retried. This works for any one-argument setter, including a setter-only method and a
-     * builder's setter. That conversion is performed by {@link N#convert(Object, Type)} and can
+     * builder's setter. That conversion is performed by {@link N#convert(Object, Type) N.convert(Object, Type)} and can
      * itself fail, so this method may also propagate whatever that throws - typically
      * {@link IllegalArgumentException} or {@link com.landawn.abacus.exception.ParsingException} - rather than a
      * wrapped reflection exception.</p>
@@ -4968,8 +4719,8 @@ public final class Beans {
      * @param propValue the value to be set; if {@code null}, the type's default value is used instead.
      * @return the actual value that was passed to the setter (after any type conversion); may be {@code null}
      *         when {@code propValue} is {@code null} and the resolved parameter/property type has a {@code null}
-     *         default value (ordinary reference types default to {@code null}, whereas {@code Optional} and
-     *         {@link com.landawn.abacus.util.u.Nullable} types default to their empty instance).
+     *         default value. Optional and {@link com.landawn.abacus.util.u.Nullable} types default to their empty
+     *         instance and {@link Holder} to a new holder containing {@code null}.
      * @throws IllegalArgumentException if {@code propSetMethod} is {@code null}, has the wrong parameter count,
      *         {@code bean} is not an instance of {@code propSetMethod}'s declaring class, or {@code propValue} cannot be converted to the property's type.
      * @throws NullPointerException if {@code bean} is {@code null} and {@code propSetMethod} is an instance method.
@@ -5266,7 +5017,10 @@ public final class Beans {
      *
      * <p>The input contents are captured before the destination is cleared, so a backed view of the
      * destination is supported. Map entries retain their key identities and encounter order during the
-     * copy; the destination map determines key equivalence when those entries are inserted.</p>
+     * copy; the destination map determines key equivalence when those entries are inserted.
+     * When copying a {@link Multiset}, {@link Collections#nCopies(int, Object)}, or an {@link ImmutableCollection}
+     * view over either into a multiset or a {@link Set}, the snapshot holds one entry per distinct source element,
+     * even if the total number of occurrences exceeds the array limit.</p>
      *
      * <p>This method is particularly useful for JAXB-style beans where collections
      * are exposed only through getter methods without corresponding setters.</p>
@@ -5317,7 +5071,7 @@ public final class Beans {
                 return;
             }
 
-            if (!(propValue instanceof Collection)) {
+            if (!(propValue instanceof Collection<?> source)) {
                 throw new IllegalArgumentException("Getter method '" + propGetMethod.getName() + "' returns a Collection, but the specified value is a: "
                         + propValue.getClass().getCanonicalName());
             }
@@ -5325,31 +5079,64 @@ public final class Beans {
             // Snapshot before clearing: propValue is frequently a view over the very collection about to be
             // cleared (Collections.unmodifiableList(bean.getTags()), list.subList(..)), and clearing first
             // emptied both - silently, or with a ConcurrentModificationException.
-            final List<Object> newValues = new ArrayList<>((Collection<Object>) propValue);
+            if (c instanceof Multiset) {
+                // Unwrap ImmutableCollection views over compact sources (Multiset, nCopies) so we
+                // copy distinct counts without expanding potentially billions of occurrences.
+                final Collection<?> compactSource = N.occurrenceSource(source);
 
-            c.clear();
-            ((Collection<Object>) c).addAll(newValues);
+                if (compactSource instanceof Multiset<?> counts) {
+                    // Capture counts and identity-distinct elements together, without expanding occurrences.
+                    final InternalUtil.RunSnapshot<?> entries = new InternalUtil.RunSnapshot<>(counts);
+                    final Multiset<Object> target = (Multiset<Object>) c;
+                    target.clear();
+                    for (int i = 0, size = entries.size(); i < size; i++) {
+                        target.add(entries.get(i), entries.count(i));
+                    }
+                } else if (N.isCopiesList(compactSource)) {
+                    final Multiset<Object> target = (Multiset<Object>) c;
+                    if (compactSource.isEmpty()) {
+                        target.clear();
+                    } else {
+                        final Object element = ((List<?>) compactSource).getFirst();
+                        final int count = compactSource.size();
+                        target.clear();
+                        target.add(element, count);
+                    }
+                } else {
+                    final List<?> newValues = new ArrayList<>(source);
+                    c.clear();
+                    ((Collection<Object>) c).addAll(newValues);
+                }
+            } else if (c.getClass() == ArrayList.class) {
+                // The index-readable JDK lists cannot be backed by a different ArrayList.
+                // For possible views, let the target copy the detached array directly.
+                final List<Object> target = (List<Object>) c;
+                final Collection<?> newValues = InternalUtil.isIndexReadable(source) ? source : CommonUtil.insertionSource(target, source.toArray());
+                target.clear();
+                target.addAll(newValues);
+            } else {
+                // For Set targets, N.setElements collapses both Multiset and nCopies (including ImmutableCollection views).
+                final List<?> newValues = new ArrayList<>(c instanceof Set ? N.setElements(source) : source);
+                c.clear();
+                ((Collection<Object>) c).addAll(newValues);
+            }
         } else if (rt instanceof Map<?, ?> m) {
             if (rt == propValue) {
                 return;
             }
 
-            if (!(propValue instanceof Map)) {
+            if (!(propValue instanceof Map<?, ?> source)) {
                 throw new IllegalArgumentException("Getter method '" + propGetMethod.getName() + "' returns a Map, but the specified value is a: "
                         + propValue.getClass().getCanonicalName());
             }
 
             // Snapshot entries without imposing a different key equivalence, and detach live map entries before clearing.
-            final List<ImmutableEntry<Object, Object>> newEntries = new ArrayList<>(((Map<?, ?>) propValue).size());
-
-            for (final Map.Entry<?, ?> entry : ((Map<?, ?>) propValue).entrySet()) {
-                newEntries.add(ImmutableEntry.of(entry.getKey(), entry.getValue()));
-            }
+            final Maps.EntrySnapshot<?, ?> entries = new Maps.EntrySnapshot<>(source);
 
             m.clear();
 
-            for (final ImmutableEntry<Object, Object> entry : newEntries) {
-                ((Map<Object, Object>) m).put(entry.getKey(), entry.getValue());
+            for (int i = 0, size = entries.keys.size(); i < size; i++) {
+                ((Map<Object, Object>) m).put(entries.keys.get(i), entries.values.get(i));
             }
         } else {
             throw new IllegalArgumentException("Failed to set property value by getter method '" + propGetMethod.getName() + "': it returns "
@@ -5392,16 +5179,7 @@ public final class Beans {
         String newPropName = formalizedPropNamePool.get(str);
 
         if (newPropName == null) {
-            newPropName = Beans.toCamelCase(str);
-
-            for (final Map.Entry<String, String> entry : keyWordMapper.entrySet()) { //NOSONAR
-                if (entry.getKey().equalsIgnoreCase(newPropName)) {
-                    newPropName = entry.getValue();
-
-                    break;
-                }
-            }
-
+            newPropName = mapKeyword(Beans.toCamelCase(str));
             cacheName(formalizedPropNamePool, str, newPropName);
         }
 
@@ -5414,16 +5192,16 @@ public final class Beans {
      * {@code camelCasePropNamePool} or {@code NameUtil}'s process-global name pool (an existing
      * {@code formalizedPropNamePool} entry is reused, read-only).
      *
-     * <p>For the tolerant lookup miss paths - {@link #getPropGetter(Class, String)}, {@link #getPropSetter(Class, String)},
-     * {@link #getPropField(Class, String)}, and {@code ParserUtil.BeanInfo.getPropInfo}, which carries a copy of
-     * this logic (keep the two in sync): there the input is an unknown, caller-supplied spelling, while those
-     * pools exist for the bounded set of real class and property names.</p>
+     * <p>Used by {@link #getPropGetter(Class, String)}, {@link #getPropSetter(Class, String)},
+     * {@link #getPropField(Class, String)} and parser lookups for unknown properties and XML node names.
+     * These caller-supplied spellings would otherwise fill the pools intended for real class and property names.</p>
      *
      * @param str the property name to normalize; returned as-is if {@code null} or empty
      * @return the normalized name, computed without memoizing it
      */
+    @Internal
     @MayReturnNull
-    static String normalizePropNameUncached(final String str) {
+    public static String normalizePropNameUncached(final String str) {
         if (Strings.isEmpty(str)) {
             return str;
         }
@@ -5434,15 +5212,11 @@ public final class Beans {
             return cached;
         }
 
-        final String camel = Strings.toCamelCase(str);
+        return mapKeyword(Strings.toCamelCase(str));
+    }
 
-        for (final Map.Entry<String, String> entry : keyWordMapper.entrySet()) { //NOSONAR
-            if (entry.getKey().equalsIgnoreCase(camel)) {
-                return entry.getValue();
-            }
-        }
-
-        return camel;
+    private static String mapKeyword(final String name) {
+        return "class".equalsIgnoreCase(name) ? "clazz" : name;
     }
 
     /**
@@ -5621,6 +5395,7 @@ public final class Beans {
      * @return a new bean of the specified type with properties populated from the map,
      *         or {@code null} if {@code map} is {@code null}.
      * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not a valid bean class.
+     *         Nested map conversion also rejects a cycle or more than 512 levels below the root.
      * @throws UnsupportedOperationException if {@code map} is not {@code null} and {@code targetType} cannot be instantiated
      *         (it is abstract without a builder, or has no accessible no-arg constructor and neither a builder nor a constructor
      *         taking all its properties), or if {@code map} has a dot-separated key that traverses a separate-builder target or
@@ -5672,6 +5447,7 @@ public final class Beans {
      *         or {@code null} if {@code map} is {@code null}.
      * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not a valid bean class, or if
      *         {@code ignoreUnmatchedProperty} is {@code false} and an unmatched or {@code null} key is encountered.
+     *         Nested map conversion also rejects a cycle or more than 512 levels below the root.
      * @throws UnsupportedOperationException if {@code map} is not {@code null} and {@code targetType} cannot be instantiated
      *         (it is abstract without a builder, or has no accessible no-arg constructor and neither a builder nor a constructor
      *         taking all its properties), or if {@code map} has a dot-separated key that traverses a separate-builder target or
@@ -5680,7 +5456,6 @@ public final class Beans {
      * @see #mapToBean(Map, Collection, Class)
      */
     @MayReturnNull
-    @SuppressWarnings("unchecked")
     public static <T> T mapToBean(final Map<String, Object> map, final boolean ignoreUnmatchedProperty, final Class<? extends T> targetType)
             throws IllegalArgumentException {
         N.checkArgNotNull(targetType, cs.targetType);
@@ -5818,6 +5593,10 @@ public final class Beans {
             visited.put(parentMap, Boolean.TRUE);
         }
 
+        if (visited.size() > MAX_CONVERSION_DEPTH) {
+            throw new IllegalArgumentException("Map conversion exceeds the nesting limit of " + MAX_CONVERSION_DEPTH);
+        }
+
         if (visited.put(nestedMap, Boolean.TRUE) != null) {
             throw new IllegalArgumentException("Cyclic map reference cannot be converted to a bean: " + ClassUtil.getCanonicalClassName(nestedBeanInfo.clazz));
         }
@@ -5877,7 +5656,8 @@ public final class Beans {
      * @return a new bean of the specified type with the selected properties populated from the map,
      *         or {@code null} if {@code map} is {@code null}.
      * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not a valid bean class, or if a selected property
-     *         does not exist in the target bean class, or if a cyclic map reference is encountered during nested bean conversion.
+     *         does not exist in the target bean class. Nested map conversion also rejects a cycle or more than
+     *         512 levels below the root.
      *         A key of a <i>nested</i> map that the nested bean type has no property for does not throw - it is ignored; see above.
      *         A read-only property (one with no permitted write path), or a dot-separated path ending in one,
      *         is rejected with this exception as well when that selected name is reached (after earlier selected
@@ -5889,7 +5669,6 @@ public final class Beans {
      * @see #mapToBean(Map, boolean, Class)
      */
     @MayReturnNull
-    @SuppressWarnings("unchecked")
     public static <T> T mapToBean(final Map<String, Object> map, final Collection<String> selectPropNames, final Class<? extends T> targetType)
             throws IllegalArgumentException, UnsupportedOperationException {
         N.checkArgNotNull(targetType, cs.targetType);
@@ -5903,16 +5682,14 @@ public final class Beans {
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(targetType);
 
         if (map == null) {
-            for (final String propName : selectPropNames) {
+            for (final String propName : N.setElements(selectPropNames)) {
                 checkPropExists(beanInfo, propName);
             }
 
             return null;
         }
 
-        if (!isRegisteredXmlBindingClass(beanInfo.clazz)) {
-            checkInstantiableBeanClass(beanInfo.clazz);
-        }
+        checkInstantiableTarget(beanInfo);
         final Object result = beanInfo.createBeanResult();
 
         for (final String propName : selectPropNames) {
@@ -5921,31 +5698,32 @@ public final class Beans {
             final PropInfo propInfo = beanInfo.getPropInfo(propName);
             checkPropExists(beanInfo, propName, propInfo);
 
-            // A selected name the map does not contain is skipped rather than written as the type's default:
-            // writing it clobbered a constructor/field initializer, and the sibling mapToBean(Map, Class),
-            // which iterates entrySet(), already leaves such a property alone. An explicit null in the map is
-            // still written, so clearing a property remains possible.
-            if (!map.containsKey(propName)) {
-                continue;
-            }
-
-            final Object propValue = map.get(propName);
-
-            if (propInfo == null) {
-                final Object convertedValue = convertDottedNestedMap(map, beanInfo, propName, propValue, true, null);
-                beanInfo.setPropValue(result, propName, convertedValue, false);
-            } else if (propValue instanceof Map && isNestedBeanProp(propInfo)) {
-                // Deliberately lenient for nested maps: this method's strictness is about the *selection*,
-                // which only names top-level properties. An unmatched key inside a nested map is dropped -
-                // documented above. mapToBean(Map, boolean, Class) is the overload that propagates strictness.
-                propInfo.setPropValue(result,
-                        convertNestedMap(map, (Map<String, Object>) propValue, true, ParserUtil.getBeanInfo(propInfo.jsonXmlType.reflectType()), null));
-            } else {
-                propInfo.setPropValue(result, propValue);
-            }
+            writeSelectedProp(map, beanInfo, result, propName, propInfo);
         }
 
         return beanInfo.finishBeanResult(result);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void writeSelectedProp(final Map<String, Object> map, final BeanInfo beanInfo, final Object result, final String propName,
+            final PropInfo propInfo) {
+        // Preserve constructor defaults for absent entries, but let an explicit null clear the property.
+        if (!map.containsKey(propName)) {
+            return;
+        }
+
+        // The selection is strict only at the top level. Nested maps may contain unmatched properties.
+        final Object propValue = map.get(propName);
+
+        if (propInfo == null) {
+            final Object convertedValue = convertDottedNestedMap(map, beanInfo, propName, propValue, true, null);
+            beanInfo.setPropValue(result, propName, convertedValue, false);
+        } else if (propValue instanceof Map && isNestedBeanProp(propInfo)) {
+            propInfo.setPropValue(result,
+                    convertNestedMap(map, (Map<String, Object>) propValue, true, ParserUtil.getBeanInfo(propInfo.jsonXmlType.reflectType()), null));
+        } else {
+            propInfo.setPropValue(result, propValue);
+        }
     }
 
     /**
@@ -5978,6 +5756,7 @@ public final class Beans {
      * @param targetType the class of the bean to create for each map; must be a valid bean class.
      * @return a list of new bean instances with properties populated from the corresponding map entries.
      * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not a valid bean class.
+     *         Nested map conversion also rejects a cycle or more than 512 levels below the root.
      * @throws UnsupportedOperationException if {@code mapList} contains a non-{@code null} map and {@code targetType} cannot be
      *         instantiated (it is abstract without a builder, or has no accessible no-arg constructor and neither a builder nor a
      *         constructor taking all its properties), or if a map has a dot-separated key that traverses a separate-builder target
@@ -6026,6 +5805,7 @@ public final class Beans {
      * @return a list of new bean instances with properties populated from the corresponding map entries.
      * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not a valid bean class, or if
      *         {@code ignoreUnmatchedProperty} is {@code false} and a map contains an unmatched key.
+     *         Nested map conversion also rejects a cycle or more than 512 levels below the root.
      * @throws UnsupportedOperationException if {@code mapList} contains a non-{@code null} map and {@code targetType} cannot be
      *         instantiated (it is abstract without a builder, or has no accessible no-arg constructor and neither a builder nor a
      *         constructor taking all its properties), or if a map has a dot-separated key that traverses a separate-builder target
@@ -6066,14 +5846,12 @@ public final class Beans {
 
     /**
      * Converts a collection of maps into a list of bean objects of the specified type, including only selected properties.
-     * This method takes a collection of maps where each map represents a bean object.
-     * The keys in the map are the property names and the values are the corresponding property values.
-     * Only the properties specified in selectPropNames will be set on the beans.
+     * The map keys are property names. Repeated names in {@code selectPropNames} retain their order and multiplicity.
      *
      * <p>Each non-{@code null} map is populated using the selection rules of {@link #mapToBean(Map, Collection, Class)},
-     * after validating {@code selectPropNames} up front across the batch; among the selected properties, a
-     * nested-bean property may be supplied as a nested {@code Map} value or as flat, dot-separated keys (e.g.
-     * {@code "address.city"}); see {@link #mapToBean(Map, Class)} for details and examples.
+     * after validating the selection even when the input collection is empty. A nested property may be supplied as a
+     * nested {@code Map} value or as flat, dot-separated keys such as {@code "address.city"}.
+     * See {@link #mapToBean(Map, Class)} for details and examples.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6095,15 +5873,15 @@ public final class Beans {
      * @param targetType the class of the bean to create for each map; must be a valid bean class.
      * @return a list of new bean instances with the selected properties populated from the corresponding maps.
      * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not a valid bean class, or if a selected property
-     *         does not exist in the target bean class or has no permitted write path, or if a cyclic map reference is encountered during
-     *         nested bean conversion. For a dot-separated path, the last property must be writable.
+     *         does not exist in the target bean class or has no permitted write path. For a dot-separated path,
+     *         the last property must be writable. Nested map conversion also rejects a cycle or more than
+     *         512 levels below the root.
      * @throws UnsupportedOperationException if {@code mapList} contains a non-{@code null} map and {@code targetType} cannot be
      *         instantiated (it is abstract without a builder, or has no accessible no-arg constructor and neither a builder nor a
      *         constructor taking all its properties), or if {@code selectPropNames} contains a dot-separated path that traverses a
      *         separate-builder target or a nested immutable bean (even if {@code mapList} is {@code null} or empty).
      * @see #mapToBean(Map, Class)
      */
-    @SuppressWarnings("unchecked")
     public static <T> List<T> mapsToBeans(final Collection<? extends Map<String, Object>> mapList, final Collection<String> selectPropNames,
             final Class<? extends T> targetType) throws IllegalArgumentException, UnsupportedOperationException {
         N.checkArgNotNull(targetType, cs.targetType);
@@ -6113,7 +5891,16 @@ public final class Beans {
         }
 
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(targetType);
-        final String[] propNames = selectPropNames.toArray(N.EMPTY_STRING_ARRAY);
+
+        // Keep the exact selected spelling for map lookups, including aliases of the same property.
+        final List<SelectedWrite> repeated = N.hasCompactOccurrences(N.occurrenceSource(selectPropNames))
+                ? resolveRepeatedWrites(selectPropNames, (name, count) -> {
+                    final PropInfo propInfo = beanInfo.getPropInfo(name);
+                    checkPropExists(beanInfo, name, propInfo);
+                    return new SelectedWrite(name, propInfo, count);
+                })
+                : null;
+        final String[] propNames = repeated == null ? selectPropNames.toArray(N.EMPTY_STRING_ARRAY) : N.EMPTY_STRING_ARRAY;
         final int propCount = propNames.length;
         final PropInfo[] propInfos = propCount == 0 ? EMPTY_PROP_INFOS : new PropInfo[propCount];
 
@@ -6148,24 +5935,13 @@ public final class Beans {
 
             final Object result = beanInfo.createBeanResult();
 
-            for (int i = 0; i < propCount; i++) {
-                final String propName = propNames[i];
-
-                if (!map.containsKey(propName)) {
-                    continue;
+            if (repeated == null) {
+                for (int i = 0; i < propCount; i++) {
+                    writeSelectedProp(map, beanInfo, result, propNames[i], propInfos[i]);
                 }
-
-                final PropInfo propInfo = propInfos[i];
-                final Object propValue = map.get(propName);
-
-                if (propInfo == null) {
-                    final Object convertedValue = convertDottedNestedMap(map, beanInfo, propName, propValue, true, null);
-                    beanInfo.setPropValue(result, propName, convertedValue, false);
-                } else if (propValue instanceof Map && isNestedBeanProp(propInfo)) {
-                    propInfo.setPropValue(result,
-                            convertNestedMap(map, (Map<String, Object>) propValue, true, ParserUtil.getBeanInfo(propInfo.jsonXmlType.reflectType()), null));
-                } else {
-                    propInfo.setPropValue(result, propValue);
+            } else {
+                for (final SelectedWrite write : repeated) {
+                    write.apply(map, beanInfo, result);
                 }
             }
 
@@ -6173,6 +5949,14 @@ public final class Beans {
         }
 
         return beanList;
+    }
+
+    private record SelectedWrite(String name, PropInfo propInfo, int count) {
+        void apply(final Map<String, Object> map, final BeanInfo beanInfo, final Object result) {
+            for (int i = 0; i < count; i++) {
+                writeSelectedProp(map, beanInfo, result, name, propInfo);
+            }
+        }
     }
 
     /**
@@ -6219,6 +6003,14 @@ public final class Beans {
         }
 
         return targetPropInfo;
+    }
+
+    private static PropInfo resolveMergeTarget(final BeanInfo target, final PropInfo source, final String name) {
+        if (name == null) {
+            return null;
+        }
+        // Only an unchanged name may fall back to the source property's aliases.
+        return source.name.equals(name) ? writableTargetPropInfo(target, source) : target.getPropInfo(name);
     }
 
     private static String noSetterFoundMessage(final String propName, final Class<?> targetType) {
@@ -6281,8 +6073,6 @@ public final class Beans {
      */
     public static <M extends Map<String, Object>> M beanToMap(final Object bean, final IntFunction<? extends M> mapSupplier)
             throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return beanToMap(bean, null, mapSupplier);
     }
 
@@ -6350,8 +6140,6 @@ public final class Beans {
      */
     public static <M extends Map<String, Object>> M beanToMap(final Object bean, final Collection<String> selectPropNames,
             final IntFunction<? extends M> mapSupplier) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return beanToMap(bean, selectPropNames, NamingPolicy.CAMEL_CASE, mapSupplier);
     }
 
@@ -6397,8 +6185,9 @@ public final class Beans {
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @param mapSupplier a function that creates a new Map instance given an initial capacity.
      * @return a map of the specified type with property name-value pairs; never {@code null}.
-     * @throws IllegalArgumentException if a selected property does not exist in the bean class, or if {@code mapSupplier} is {@code null}, or if
-     *         {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if a selected property does not exist in the bean class, or if {@code mapSupplier} is
+     *         {@code null}, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      */
     public static <M extends Map<String, Object>> M beanToMap(final Object bean, final Collection<String> selectPropNames, final NamingPolicy keyNamingPolicy,
@@ -6524,8 +6313,9 @@ public final class Beans {
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @param output the map into which the bean's properties will be put. Existing entries are preserved unless overwritten by a generated key. Must
      *        not be {@code null}.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist in the bean class,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist in the bean
+     *         class, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      */
     public static void beanToMap(final Object bean, final Collection<String> selectPropNames, final NamingPolicy keyNamingPolicy,
             final Map<String, Object> output) throws IllegalArgumentException {
@@ -6544,14 +6334,12 @@ public final class Beans {
         }
     }
 
-    private static void beanToMapSelected(final Object bean, final List<PropInfo> selectedProps, NamingPolicy keyNamingPolicy,
+    private static void beanToMapSelected(final Object bean, final List<PropInfo> selectedProps, final NamingPolicy keyNamingPolicy,
             final Map<String, Object> output) {
-        keyNamingPolicy = keyNamingPolicy == null ? NamingPolicy.CAMEL_CASE : keyNamingPolicy;
-        final boolean isCamelCaseOrNoChange = isVerbatimKeyPolicy(keyNamingPolicy);
+        final MapKeys keys = MapKeys.forProperties(keyNamingPolicy, selectedProps.size());
 
         for (final PropInfo propInfo : selectedProps) {
-            final String propName = propInfo.name;
-            output.put(isCamelCaseOrNoChange ? propName : convertPropName(propName, keyNamingPolicy), propInfo.getPropValue(bean));
+            output.put(keys.key(propInfo.name), propInfo.getPropValue(bean));
         }
     }
 
@@ -6564,17 +6352,21 @@ public final class Beans {
             return N.emptyList();
         }
 
-        final List<PropInfo> selectedProps = new ArrayList<>(selectPropNames.size());
-        final Set<String> seen = N.newHashSet(selectPropNames.size());
+        // Aliases and repeated names can resolve to at most one entry per property.
+        final int capacity = Math.min(selectPropNames.size(), beanInfo.propInfoList.size());
+        final List<PropInfo> selectedProps = new ArrayList<>(capacity);
+        // For short selections the result list itself is a cheaper membership check.
+        // Aliases resolve to the same PropInfo in this BeanInfo.
+        final Set<String> seen = capacity <= 4 ? null : N.newHashSet(capacity);
 
-        for (final String propName : selectPropNames) {
+        for (final String propName : N.setElements(selectPropNames)) {
             final PropInfo propInfo = beanInfo.getPropInfo(propName);
 
             if (propInfo == null) {
                 throw new IllegalArgumentException("Property: " + propName + " is not found in bean class: " + beanInfo.clazz); //NOSONAR
             }
 
-            if (seen.add(propInfo.name)) {
+            if (seen == null ? !selectedProps.contains(propInfo) : seen.add(propInfo.name)) {
                 selectedProps.add(propInfo);
             }
         }
@@ -6582,19 +6374,36 @@ public final class Beans {
         return selectedProps;
     }
 
-    /**
-     * The map key for {@code propName} under {@code keyNamingPolicy}.
-     *
-     * <p>{@link NamingPolicy#CAMEL_CASE} (the default, including a {@code null} policy) and
-     * {@link NamingPolicy#NO_CHANGE} both emit the property name verbatim rather than re-running the
-     * camelCase converter over it &mdash; see the class documentation for why.</p>
-     *
-     * @param propName the property name to convert
-     * @param keyNamingPolicy the policy to apply; {@code null} is treated as {@link NamingPolicy#CAMEL_CASE}
-     * @return the key to store under
-     */
-    private static String convertMapKey(final String propName, final NamingPolicy keyNamingPolicy) {
-        return isVerbatimKeyPolicy(keyNamingPolicy) ? propName : convertPropName(propName, keyNamingPolicy);
+    // A naming policy can collapse distinct properties (fooBar and foo_bar). Track only
+    // the keys emitted by this bean so that callers can still update a pre-populated map.
+    private static final class MapKeys {
+        private static final MapKeys VERBATIM = new MapKeys(null, 0);
+
+        private final NamingPolicy policy;
+        private final Set<String> converted;
+
+        private MapKeys(final NamingPolicy policy, final int size) {
+            this.policy = policy;
+            converted = size > 1 ? HashSet.newHashSet(size) : null;
+        }
+
+        static MapKeys forProperties(final NamingPolicy policy, final int size) {
+            return policy == null || policy == NamingPolicy.CAMEL_CASE || policy == NamingPolicy.NO_CHANGE ? VERBATIM : new MapKeys(policy, size);
+        }
+
+        String key(final String propName) {
+            if (policy == null) {
+                return propName;
+            }
+
+            final String key = convertPropName(propName, policy);
+
+            if (converted != null && !converted.add(key)) {
+                throw new IllegalArgumentException("Multiple bean properties map to key '" + key + "' under " + policy);
+            }
+
+            return key;
+        }
     }
 
     /**
@@ -6618,21 +6427,6 @@ public final class Beans {
         } else {
             return keyNamingPolicy.convert(propName);
         }
-    }
-
-    /**
-     * Whether {@code keyNamingPolicy} emits property names verbatim, so the converter never has to run.
-     *
-     * <p>This is the single definition of that rule. The conversion loops hoist it out of their per-property
-     * loop rather than calling {@link #convertMapKey(String, NamingPolicy)} for every entry, and the rule had
-     * ended up spelled out inline at each of those sites - four copies of one decision that has to stay
-     * identical for the naming contract in the class documentation to hold.</p>
-     *
-     * @param keyNamingPolicy the policy to test; {@code null} is treated as {@link NamingPolicy#CAMEL_CASE}
-     * @return {@code true} if keys are the bean's property names unchanged
-     */
-    private static boolean isVerbatimKeyPolicy(final NamingPolicy keyNamingPolicy) {
-        return keyNamingPolicy == null || NamingPolicy.CAMEL_CASE == keyNamingPolicy || NamingPolicy.NO_CHANGE == keyNamingPolicy;
     }
 
     /**
@@ -6667,17 +6461,15 @@ public final class Beans {
      * {@link Throwable} subclasses are excluded from the bean model altogether.</p>
      *
      * @param propInfo metadata for the property being emitted
-     * @param propName the name to derive the key from
+     * @param key the converted key for this property
      * @param propValue the value already read from the bean
      * @param ignoreNullProperty whether {@code null}-valued properties of the nested bean are dropped
      * @param keyNamingPolicy the policy applied to the key
      * @param nestedMapSupplier creates the map for a nested bean; {@code null} means {@link java.util.LinkedHashMap}
      * @param output the map being filled
      */
-    private static void putDeep(final PropInfo propInfo, final String propName, final Object propValue, final boolean ignoreNullProperty,
+    private static void putDeep(final PropInfo propInfo, final String key, final Object propValue, final boolean ignoreNullProperty,
             final NamingPolicy keyNamingPolicy, final IntFunction<? extends Map<String, Object>> nestedMapSupplier, final Map<String, Object> output) {
-        final String key = convertMapKey(propName, keyNamingPolicy);
-
         if (!isNestedBeanValue(propInfo, propValue)) {
             output.put(key, propValue);
         } else {
@@ -6687,9 +6479,7 @@ public final class Beans {
 
     private static Map<String, Object> nestedBeanToDeepMap(final Object propValue, final boolean ignoreNullProperty, final NamingPolicy keyNamingPolicy,
             final IntFunction<? extends Map<String, Object>> nestedMapSupplier) {
-        if (!enterDeepBean(propValue)) {
-            throw new IllegalArgumentException("Cyclic bean reference cannot be converted to a map: " + ClassUtil.getCanonicalClassName(propValue.getClass()));
-        }
+        enterDeepBean(propValue, false);
         try {
             final ParserUtil.BeanInfo nestedBeanInfo = ParserUtil.getBeanInfo(propValue.getClass());
             final IntFunction<? extends Map<String, Object>> supplier = nestedMapSupplierOrDefault(nestedMapSupplier);
@@ -6712,21 +6502,47 @@ public final class Beans {
         return nestedMapSupplier == null ? IntFunctions.ofLinkedHashMap() : nestedMapSupplier;
     }
 
+    private static IntFunction<? extends Map<String, Object>> checkedNestedSupplier(final IntFunction<? extends Map<String, Object>> supplier,
+            final Map<String, Object> root) {
+        if (supplier == IntFunctions.<String, Object> ofLinkedHashMap() || supplier == IntFunctions.<String, Object> ofMap()) {
+            return supplier;
+        }
+
+        // Checking just the active path misses suppliers that reuse a completed sibling's map.
+        // Track identities only for custom factories and only once they create a nested map.
+        return new IntFunction<>() {
+            private IdentityHashMap<Map<?, ?>, Boolean> created;
+
+            @Override
+            public Map<String, Object> apply(final int size) {
+                final Map<String, Object> result = N.requireNonNull(supplier.apply(size), "mapSupplier returned null");
+
+                if (created == null) {
+                    created = new IdentityHashMap<>(4);
+                }
+
+                if (result == root || created.put(result, Boolean.TRUE) != null) {
+                    throw new IllegalArgumentException("mapSupplier must return a distinct map for every bean");
+                }
+
+                return result;
+            }
+        };
+    }
+
     /**
      * Emits one already-read property into a <i>flat</i> bean-to-map result, recursing under a dotted key
      * when the property's declared type is a bean. See {@link #putDeep} for why the declared type decides.
      *
      * @param propInfo metadata for the property being emitted
-     * @param propName the name to derive the key from
+     * @param key the converted key for this property
      * @param propValue the value already read from the bean
      * @param ignoreNullProperty whether {@code null}-valued properties of the nested bean are dropped
      * @param keyNamingPolicy the policy applied to the key
      * @param output the map being filled
      */
-    private static void putFlat(final PropInfo propInfo, final String propName, final Object propValue, final boolean ignoreNullProperty,
+    private static void putFlat(final PropInfo propInfo, final String key, final Object propValue, final boolean ignoreNullProperty,
             final NamingPolicy keyNamingPolicy, final Map<String, Object> output) {
-        final String key = convertMapKey(propName, keyNamingPolicy);
-
         if (!isNestedBeanValue(propInfo, propValue)) {
             output.put(key, propValue);
         } else {
@@ -6824,8 +6640,6 @@ public final class Beans {
      */
     public static <M extends Map<String, Object>> M beanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
             final IntFunction<? extends M> mapSupplier) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return beanToMap(bean, ignoreNullProperty, ignoredPropNames, NamingPolicy.CAMEL_CASE, mapSupplier);
     }
 
@@ -6863,6 +6677,7 @@ public final class Beans {
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @return a {@link java.util.LinkedHashMap} with the bean's property name-value pairs; never {@code null}.
      * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      */
     public static Map<String, Object> beanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
             final NamingPolicy keyNamingPolicy) throws IllegalArgumentException {
@@ -6902,8 +6717,9 @@ public final class Beans {
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @param mapSupplier a function that creates a new Map instance given an initial capacity.
      * @return a map of the specified type with the bean's property name-value pairs; never {@code null}.
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if {@code bean} is not {@code null} and its class is not a bean
-     *         class.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      */
     public static <M extends Map<String, Object>> M beanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
@@ -7018,8 +6834,9 @@ public final class Beans {
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @param output the map into which the bean's properties will be put. Existing entries are preserved unless overwritten by a generated key. Must
      *        not be {@code null}.
-     * @throws IllegalArgumentException if {@code output} is {@code null},
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if {@code bean} is not {@code null} and its class is
+     *         not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      */
     public static void beanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames, final NamingPolicy keyNamingPolicy,
             final Map<String, Object> output) throws IllegalArgumentException {
@@ -7033,29 +6850,31 @@ public final class Beans {
     }
 
     private static void beanToMap(final Object bean, final BeanInfo beanInfo, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
-            NamingPolicy keyNamingPolicy, final Map<String, Object> output) {
-        keyNamingPolicy = keyNamingPolicy == null ? NamingPolicy.CAMEL_CASE : keyNamingPolicy;
-        final boolean isCamelCaseOrNoChange = isVerbatimKeyPolicy(keyNamingPolicy);
-        final Set<String> canonicalIgnoredPropNames = canonicalPropNames(beanInfo, ignoredPropNames);
-        final boolean hasIgnoredPropNames = canonicalIgnoredPropNames != null;
+            final NamingPolicy keyNamingPolicy, final Map<String, Object> output) {
+        writeMapProperties(bean, beanInfo, ignoreNullProperty, ignoredPropNames, keyNamingPolicy, null, output);
+    }
 
-        String propName = null;
-        Object propValue = null;
+    private static void writeMapProperties(final Object bean, final BeanInfo beanInfo, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
+            final NamingPolicy keyNamingPolicy, final IntFunction<? extends Map<String, Object>> nestedSupplier, final Map<String, Object> output) {
+        final MapKeys keys = MapKeys.forProperties(keyNamingPolicy, beanInfo.propInfoList.size());
+        final Set<String> ignored = canonicalPropNames(beanInfo, ignoredPropNames);
 
-        for (final ParserUtil.PropInfo propInfo : beanInfo.propInfoList) {
-            propName = propInfo.name;
-
-            if (hasIgnoredPropNames && canonicalIgnoredPropNames.contains(propName)) {
+        for (final PropInfo propInfo : beanInfo.propInfoList) {
+            if (ignored != null && ignored.contains(propInfo.name)) {
                 continue;
             }
 
-            propValue = propInfo.getPropValue(bean);
-
-            if (ignoreNullProperty && (propValue == null)) {
+            final Object value = propInfo.getPropValue(bean);
+            if (ignoreNullProperty && value == null) {
                 continue;
             }
 
-            output.put(isCamelCaseOrNoChange ? propName : convertPropName(propName, keyNamingPolicy), propValue);
+            final String key = keys.key(propInfo.name);
+            if (nestedSupplier == null) {
+                output.put(key, value);
+            } else {
+                putDeep(propInfo, key, value, ignoreNullProperty, keyNamingPolicy, nestedSupplier, output);
+            }
         }
     }
 
@@ -7090,8 +6909,8 @@ public final class Beans {
      *
      * @param bean the bean to be converted into a Map; if {@code null}, an empty map is returned.
      * @return a {@link java.util.LinkedHashMap} representation of the provided bean; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> deepBeanToMap(final Object bean) throws IllegalArgumentException {
@@ -7130,15 +6949,14 @@ public final class Beans {
      * @param mapSupplier a supplier function to create the Map instance. It is used for <i>every</i> map the
      *        conversion creates, including the nested map of each nested bean.
      * @return a Map of the specified type representing the provided bean; never {@code null}.
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a reference cycle, or if
-     *         {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The supplier must return a distinct map for each bean.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static <M extends Map<String, Object>> M deepBeanToMap(final Object bean, final IntFunction<? extends M> mapSupplier)
             throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return deepBeanToMap(bean, null, mapSupplier);
     }
 
@@ -7183,8 +7001,8 @@ public final class Beans {
      *        empty nested object in a flat key space, drops it instead. Use {@link Beans#mapBuilder(Object)},
      *        whose null policy applies at every level, when the nested {@code null}s must survive.
      * @return a {@link java.util.LinkedHashMap} representation of the provided bean; never {@code null}.
-     * @throws IllegalArgumentException if a selected property does not exist, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if a selected property does not exist, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> deepBeanToMap(final Object bean, final Collection<String> selectPropNames) throws IllegalArgumentException {
@@ -7234,15 +7052,15 @@ public final class Beans {
      * @param mapSupplier a supplier function to create the Map instance. It is used for <i>every</i> map the
      *        conversion creates, including the nested map of each nested bean.
      * @return a Map of the specified type representing the provided bean; never {@code null}.
-     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the traversed bean
-     *         graph contains a reference cycle, or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
+     *         The supplier must return a distinct map for each bean.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static <M extends Map<String, Object>> M deepBeanToMap(final Object bean, final Collection<String> selectPropNames,
             final IntFunction<? extends M> mapSupplier) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return deepBeanToMap(bean, selectPropNames, NamingPolicy.CAMEL_CASE, mapSupplier);
     }
 
@@ -7294,8 +7112,11 @@ public final class Beans {
      *        put. It is used for <i>every</i> map the conversion creates, including the nested map of each
      *        nested bean.
      * @return a Map of the specified type representing the provided bean; never {@code null}.
-     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the traversed bean
-     *         graph contains a reference cycle, or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
+     *         The supplier must return a distinct map for each bean.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      */
     public static <M extends Map<String, Object>> M deepBeanToMap(final Object bean, final Collection<String> selectPropNames,
@@ -7309,12 +7130,10 @@ public final class Beans {
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
 
         if (selectPropNames == null) {
-            if (!enterDeepBean(bean)) {
-                throw new IllegalArgumentException("Cyclic bean reference cannot be converted to a map: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-            }
+            enterDeepBean(bean, false);
             try {
                 final M output = N.requireNonNull(mapSupplier.apply(beanInfo.propInfoList.size()), "mapSupplier returned null");
-                deepBeanToMapAllBody(bean, beanInfo, true, null, keyNamingPolicy, mapSupplier, output);
+                deepBeanToMapAllBody(bean, beanInfo, true, null, keyNamingPolicy, checkedNestedSupplier(mapSupplier, output), output);
                 return output;
             } finally {
                 exitDeepBean(bean);
@@ -7323,12 +7142,10 @@ public final class Beans {
 
         final List<PropInfo> selectedProps = resolveSelectedProps(beanInfo, selectPropNames);
 
-        if (!enterDeepBean(bean)) {
-            throw new IllegalArgumentException("Cyclic bean reference cannot be converted to a map: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-        }
+        enterDeepBean(bean, false);
         try {
             final M output = N.requireNonNull(mapSupplier.apply(selectedProps.size()), "mapSupplier returned null");
-            deepBeanToMapSelectedProps(bean, selectedProps, true, keyNamingPolicy, mapSupplier, output);
+            deepBeanToMapSelectedProps(bean, selectedProps, true, keyNamingPolicy, checkedNestedSupplier(mapSupplier, output), output);
             return output;
         } finally {
             exitDeepBean(bean);
@@ -7371,8 +7188,8 @@ public final class Beans {
      *        {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void deepBeanToMap(final Object bean, final Map<String, Object> output) throws IllegalArgumentException {
@@ -7425,9 +7242,9 @@ public final class Beans {
      *        {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the traversed bean graph contains a
-     *         reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void deepBeanToMap(final Object bean, final Collection<String> selectPropNames, final Map<String, Object> output)
@@ -7484,9 +7301,10 @@ public final class Beans {
      *        {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the traversed bean graph contains a
-     *         reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void deepBeanToMap(final Object bean, final Collection<String> selectPropNames, final NamingPolicy keyNamingPolicy,
@@ -7525,9 +7343,7 @@ public final class Beans {
 
             // Track the root bean on the visited stack so a selected nested bean pointing back to `bean`
             // is rejected as a cycle on the first revisit instead of converting `bean` a second time.
-            if (!enterDeepBean(bean)) {
-                throw new IllegalArgumentException("Cyclic bean reference cannot be converted to a map: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-            }
+            enterDeepBean(bean, false);
             try {
                 deepBeanToMapSelectedProps(bean, selectedProps, nestedIgnoreNullProperty, keyNamingPolicy, nestedMapSupplier, output);
             } finally {
@@ -7538,8 +7354,10 @@ public final class Beans {
 
     private static void deepBeanToMapSelectedProps(final Object bean, final List<PropInfo> selectedProps, final boolean nestedIgnoreNullProperty,
             final NamingPolicy keyNamingPolicy, final IntFunction<? extends Map<String, Object>> nestedMapSupplier, final Map<String, Object> output) {
+        final MapKeys keys = MapKeys.forProperties(keyNamingPolicy, selectedProps.size());
+
         for (final PropInfo propInfo : selectedProps) {
-            putDeep(propInfo, propInfo.name, propInfo.getPropValue(bean), nestedIgnoreNullProperty, keyNamingPolicy, nestedMapSupplier, output);
+            putDeep(propInfo, keys.key(propInfo.name), propInfo.getPropValue(bean), nestedIgnoreNullProperty, keyNamingPolicy, nestedMapSupplier, output);
         }
     }
 
@@ -7569,8 +7387,8 @@ public final class Beans {
      * @param bean the bean object to be converted into a Map; if {@code null}, an empty map is returned.
      * @param ignoreNullProperty if {@code true}, properties with {@code null} values will not be included in the resulting Map.
      * @return a {@link java.util.LinkedHashMap} representation of the bean where nested beans are recursively converted to Maps; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> deepBeanToMap(final Object bean, final boolean ignoreNullProperty) throws IllegalArgumentException {
@@ -7603,8 +7421,8 @@ public final class Beans {
      *        accepted spelling of a property excludes it; a name matching no property excludes nothing.
      *        Applies to TOP-LEVEL property names only; properties inside nested beans are not matched.
      * @return a {@link java.util.LinkedHashMap} representation of the bean with specified properties excluded; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> deepBeanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames)
@@ -7642,15 +7460,14 @@ public final class Beans {
      *        capacity. It is used for <i>every</i> map the conversion creates, including the nested map of each
      *        nested bean.
      * @return a Map of the specified type containing the bean properties; never {@code null}.
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a reference cycle, or if
-     *         {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The supplier must return a distinct map for each bean.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static <M extends Map<String, Object>> M deepBeanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
             final IntFunction<? extends M> mapSupplier) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return deepBeanToMap(bean, ignoreNullProperty, ignoredPropNames, NamingPolicy.CAMEL_CASE, mapSupplier);
     }
 
@@ -7690,8 +7507,9 @@ public final class Beans {
      *        {@link NamingPolicy#CAMEL_CASE}. {@link NamingPolicy#CAMEL_CASE} and {@link NamingPolicy#NO_CHANGE}
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @return a {@link java.util.LinkedHashMap} representation of the bean with keys transformed according to the naming policy; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> deepBeanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
@@ -7735,8 +7553,10 @@ public final class Beans {
      *        capacity. It is used for <i>every</i> map the conversion creates, including the nested map of each
      *        nested bean.
      * @return a Map of the specified type with full customization applied; never {@code null}.
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a reference cycle, or if
-     *         {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
+     *         The supplier must return a distinct map for each bean.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
@@ -7751,12 +7571,10 @@ public final class Beans {
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
         final int initCapacity = N.max(0, beanInfo.propInfoList.size() - N.size(ignoredPropNames));
 
-        if (!enterDeepBean(bean)) {
-            throw new IllegalArgumentException("Cyclic bean reference cannot be converted to a map: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-        }
+        enterDeepBean(bean, false);
         try {
             final M output = N.requireNonNull(mapSupplier.apply(initCapacity), "mapSupplier returned null");
-            deepBeanToMapAllBody(bean, beanInfo, ignoreNullProperty, ignoredPropNames, keyNamingPolicy, mapSupplier, output);
+            deepBeanToMapAllBody(bean, beanInfo, ignoreNullProperty, ignoredPropNames, keyNamingPolicy, checkedNestedSupplier(mapSupplier, output), output);
             return output;
         } finally {
             exitDeepBean(bean);
@@ -7790,8 +7608,8 @@ public final class Beans {
      *        taking a {@code mapSupplier} to control the nested map type as well. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void deepBeanToMap(final Object bean, final boolean ignoreNullProperty, final Map<String, Object> output) throws IllegalArgumentException {
@@ -7830,8 +7648,8 @@ public final class Beans {
      *        taking a {@code mapSupplier} to control the nested map type as well. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @see #deepBeanToMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void deepBeanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames, final Map<String, Object> output)
@@ -7874,8 +7692,9 @@ public final class Beans {
      *        Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      */
     public static void deepBeanToMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
             final NamingPolicy keyNamingPolicy, final Map<String, Object> output) throws IllegalArgumentException {
@@ -7909,9 +7728,7 @@ public final class Beans {
         // `parent <-> child` references), reject the input instead of infinite-recursing into a
         // StackOverflowError. Bailing out silently used to hand back a map that was quietly missing a whole
         // branch; Maps.flatten already refuses a cyclic structure the same way.
-        if (!enterDeepBean(bean)) {
-            throw new IllegalArgumentException("Cyclic bean reference cannot be converted to a map: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-        }
+        enterDeepBean(bean, false);
         try {
             deepBeanToMapAllBody(bean, beanInfo, ignoreNullProperty, ignoredPropNames, keyNamingPolicy, nestedMapSupplier, output);
         } finally {
@@ -7921,37 +7738,7 @@ public final class Beans {
 
     private static void deepBeanToMapAllBody(final Object bean, final BeanInfo beanInfo, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
             final NamingPolicy keyNamingPolicy, final IntFunction<? extends Map<String, Object>> nestedMapSupplier, final Map<String, Object> output) {
-        final boolean isCamelCaseOrNoChange = isVerbatimKeyPolicy(keyNamingPolicy);
-        final Set<String> canonicalIgnoredPropNames = canonicalPropNames(beanInfo, ignoredPropNames);
-        final boolean hasIgnoredPropNames = canonicalIgnoredPropNames != null;
-
-        String propName = null;
-        Object propValue = null;
-
-        for (final ParserUtil.PropInfo propInfo : beanInfo.propInfoList) {
-            propName = propInfo.name;
-
-            if (hasIgnoredPropNames && canonicalIgnoredPropNames.contains(propName)) {
-                continue;
-            }
-
-            propValue = propInfo.getPropValue(bean);
-
-            if (ignoreNullProperty && (propValue == null)) {
-                continue;
-            }
-
-            final String key = isCamelCaseOrNoChange ? propName : convertPropName(propName, keyNamingPolicy);
-
-            if (!isNestedBeanValue(propInfo, propValue)) {
-                output.put(key, propValue);
-            } else {
-                // The caller's supplier builds every level, not just the outermost map: a
-                // deepBeanToMap(bean, IntFunctions.ofTreeMap()) whose nested beans came back as
-                // LinkedHashMaps was silently ignoring the supplier everywhere but the top.
-                output.put(key, nestedBeanToDeepMap(propValue, ignoreNullProperty, keyNamingPolicy, nestedMapSupplier));
-            }
-        }
+        writeMapProperties(bean, beanInfo, ignoreNullProperty, ignoredPropNames, keyNamingPolicy, nestedMapSupplierOrDefault(nestedMapSupplier), output);
     }
 
     /**
@@ -7961,16 +7748,24 @@ public final class Beans {
      * created once per top-level call: it starts small (the default capacity allocates a 64-slot table) and
      * grows on demand for a deeply nested graph.
      */
-    private static final ThreadLocal<java.util.IdentityHashMap<Object, Boolean>> DEEP_BEAN_VISITED = ThreadLocal
-            .withInitial(() -> new java.util.IdentityHashMap<>(4));
+    private static final ThreadLocal<IdentityHashMap<Object, Boolean>> DEEP_BEAN_VISITED = ThreadLocal.withInitial(() -> new IdentityHashMap<>(4));
 
-    /** @return true if the bean was added (no cycle); false if it was already in progress. */
-    private static boolean enterDeepBean(final Object bean) {
-        return DEEP_BEAN_VISITED.get().putIfAbsent(bean, Boolean.TRUE) == null;
+    private static void enterDeepBean(final Object bean, final boolean flat) {
+        final IdentityHashMap<Object, Boolean> visited = DEEP_BEAN_VISITED.get();
+
+        // Check before adding the identity. A rejected entry has no matching finally block.
+        if (visited.size() > MAX_CONVERSION_DEPTH) {
+            throw new IllegalArgumentException("Bean conversion exceeds the nesting limit of " + MAX_CONVERSION_DEPTH);
+        }
+
+        if (visited.put(bean, Boolean.TRUE) != null) {
+            final String prefix = flat ? "Cyclic bean reference cannot be flattened: " : "Cyclic bean reference cannot be converted to a map: ";
+            throw new IllegalArgumentException(prefix + ClassUtil.getCanonicalClassName(bean.getClass()));
+        }
     }
 
     private static void exitDeepBean(final Object bean) {
-        final java.util.IdentityHashMap<Object, Boolean> visited = DEEP_BEAN_VISITED.get();
+        final IdentityHashMap<Object, Boolean> visited = DEEP_BEAN_VISITED.get();
         visited.remove(bean);
         if (visited.isEmpty()) {
             DEEP_BEAN_VISITED.remove();
@@ -8004,8 +7799,8 @@ public final class Beans {
      *
      * @param bean the bean object to be converted into a flat map; if {@code null}, an empty map is returned.
      * @return a map representing the bean object with nested properties flattened using dot notation; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> beanToFlatMap(final Object bean) throws IllegalArgumentException {
@@ -8034,15 +7829,13 @@ public final class Beans {
      * @param bean the bean object to be converted into a flat map; if {@code null}, an empty map is returned.
      * @param mapSupplier a function that creates a new Map instance. The function argument is the initial capacity.
      * @return a map of the specified type with nested properties flattened; never {@code null}.
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a reference cycle, or if
-     *         {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static <M extends Map<String, Object>> M beanToFlatMap(final Object bean, final IntFunction<? extends M> mapSupplier)
             throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return beanToFlatMap(bean, null, mapSupplier);
     }
 
@@ -8084,8 +7877,8 @@ public final class Beans {
      *        property must always appear: {@code mapBuilder(user).flat().select("address").toMap()} yields
      *        {@code {address.city=null}}.
      * @return a map with only the selected properties flattened; never {@code null}.
-     * @throws IllegalArgumentException if a selected property does not exist, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if a selected property does not exist, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      */
     public static Map<String, Object> beanToFlatMap(final Object bean, final Collection<String> selectPropNames) throws IllegalArgumentException {
         return beanToFlatMap(bean, selectPropNames, IntFunctions.ofLinkedHashMap());
@@ -8128,15 +7921,14 @@ public final class Beans {
      *        {@code {address.city=null}}.
      * @param mapSupplier a function that creates a new Map instance. The function argument is the initial capacity.
      * @return a map of the specified type with selected properties flattened; never {@code null}.
-     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the traversed bean
-     *         graph contains a reference cycle, or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static <M extends Map<String, Object>> M beanToFlatMap(final Object bean, final Collection<String> selectPropNames,
             final IntFunction<? extends M> mapSupplier) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return beanToFlatMap(bean, selectPropNames, NamingPolicy.CAMEL_CASE, mapSupplier);
     }
 
@@ -8184,8 +7976,10 @@ public final class Beans {
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @param mapSupplier a function that generates a new map instance. The function argument is the initial map capacity.
      * @return a map of the specified type with the bean's (selected) properties flattened using dot notation for nested beans; never {@code null}.
-     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the traversed bean
-     *         graph contains a reference cycle, or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if a selected property does not exist, or if {@code mapSupplier} is {@code null}, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      */
     public static <M extends Map<String, Object>> M beanToFlatMap(final Object bean, final Collection<String> selectPropNames,
@@ -8199,9 +7993,7 @@ public final class Beans {
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
 
         if (selectPropNames == null) {
-            if (!enterDeepBean(bean)) {
-                throw new IllegalArgumentException("Cyclic bean reference cannot be flattened: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-            }
+            enterDeepBean(bean, true);
             try {
                 final M output = N.requireNonNull(mapSupplier.apply(beanInfo.propInfoList.size()), "mapSupplier returned null");
                 beanToFlatMapBody(bean, beanInfo, true, null, keyNamingPolicy, null, false, output);
@@ -8213,9 +8005,7 @@ public final class Beans {
 
         final List<PropInfo> selectedProps = resolveSelectedProps(beanInfo, selectPropNames);
 
-        if (!enterDeepBean(bean)) {
-            throw new IllegalArgumentException("Cyclic bean reference cannot be flattened: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-        }
+        enterDeepBean(bean, true);
         try {
             final M output = N.requireNonNull(mapSupplier.apply(selectedProps.size()), "mapSupplier returned null");
             beanToFlatMapSelectedProps(bean, selectedProps, true, keyNamingPolicy, output);
@@ -8250,8 +8040,8 @@ public final class Beans {
      *        generated key. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void beanToFlatMap(final Object bean, final Map<String, Object> output) throws IllegalArgumentException {
@@ -8297,9 +8087,9 @@ public final class Beans {
      * @param output the Map instance into which the flattened bean properties will be put. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the traversed bean graph contains a
-     *         reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void beanToFlatMap(final Object bean, final Collection<String> selectPropNames, final Map<String, Object> output)
@@ -8349,9 +8139,10 @@ public final class Beans {
      * @param output the Map instance into which the flattened bean properties will be put. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the traversed bean graph contains a
-     *         reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if a selected property does not exist, or if the
+     *         traversed bean graph contains a cycle or exceeds 512 nested levels, or if {@code bean} is not {@code null} and its
+     *         class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void beanToFlatMap(final Object bean, final Collection<String> selectPropNames, final NamingPolicy keyNamingPolicy,
@@ -8375,12 +8166,10 @@ public final class Beans {
      *         property does not exist, or if the traversed bean graph is cyclic
      */
     private static void beanToFlatMapSelected(final Object bean, final Collection<String> selectPropNames, final boolean nestedIgnoreNullProperty,
-            NamingPolicy keyNamingPolicy, final Map<String, Object> output) throws IllegalArgumentException {
+            final NamingPolicy keyNamingPolicy, final Map<String, Object> output) throws IllegalArgumentException {
         if (bean == null) {
             return;
         }
-
-        keyNamingPolicy = keyNamingPolicy == null ? NamingPolicy.CAMEL_CASE : keyNamingPolicy;
 
         if (selectPropNames == null) {
             beanToFlatMap(bean, nestedIgnoreNullProperty, null, keyNamingPolicy, output);
@@ -8388,9 +8177,7 @@ public final class Beans {
             final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
             final List<PropInfo> selectedProps = resolveSelectedProps(beanInfo, selectPropNames);
 
-            if (!enterDeepBean(bean)) {
-                throw new IllegalArgumentException("Cyclic bean reference cannot be flattened: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-            }
+            enterDeepBean(bean, true);
             try {
                 beanToFlatMapSelectedProps(bean, selectedProps, nestedIgnoreNullProperty, keyNamingPolicy, output);
             } finally {
@@ -8401,8 +8188,10 @@ public final class Beans {
 
     private static void beanToFlatMapSelectedProps(final Object bean, final List<PropInfo> selectedProps, final boolean nestedIgnoreNullProperty,
             final NamingPolicy keyNamingPolicy, final Map<String, Object> output) {
+        final MapKeys keys = MapKeys.forProperties(keyNamingPolicy, selectedProps.size());
+
         for (final PropInfo propInfo : selectedProps) {
-            putFlat(propInfo, propInfo.name, propInfo.getPropValue(bean), nestedIgnoreNullProperty, keyNamingPolicy, output);
+            putFlat(propInfo, keys.key(propInfo.name), propInfo.getPropValue(bean), nestedIgnoreNullProperty, keyNamingPolicy, output);
         }
     }
 
@@ -8430,8 +8219,8 @@ public final class Beans {
      * @param bean the bean object to be converted into a flat map; if {@code null}, an empty map is returned.
      * @param ignoreNullProperty if {@code true}, properties with {@code null} values will not be included in the resulting map.
      * @return a flat map representation of the bean with {@code null} handling as specified; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> beanToFlatMap(final Object bean, final boolean ignoreNullProperty) throws IllegalArgumentException {
@@ -8466,8 +8255,8 @@ public final class Beans {
      *        Applies to TOP-LEVEL property names only; properties inside nested beans are not
      *        matched (dotted names such as {@code "address.city"} are not supported).
      * @return a flat map with the specified filtering applied; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> beanToFlatMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames)
@@ -8506,15 +8295,13 @@ public final class Beans {
      *        matched (dotted names such as {@code "address.city"} are not supported).
      * @param mapSupplier a function that creates a new Map instance. The function argument is the initial capacity.
      * @return a map of the specified type with filtering applied; never {@code null}.
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a reference cycle, or if
-     *         {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static <M extends Map<String, Object>> M beanToFlatMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
             final IntFunction<? extends M> mapSupplier) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(mapSupplier, cs.mapSupplier);
-
         return beanToFlatMap(bean, ignoreNullProperty, ignoredPropNames, NamingPolicy.CAMEL_CASE, mapSupplier);
     }
 
@@ -8553,8 +8340,9 @@ public final class Beans {
      *        {@link NamingPolicy#CAMEL_CASE}. {@link NamingPolicy#CAMEL_CASE} and {@link NamingPolicy#NO_CHANGE}
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @return a flat map with comprehensive customization applied; never {@code null}.
-     * @throws IllegalArgumentException if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if the traversed bean graph contains a cycle or exceeds 512 nested levels, or if
+     *         {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static Map<String, Object> beanToFlatMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
@@ -8599,8 +8387,9 @@ public final class Beans {
      *        both emit the bean's property names unchanged &mdash; see the class documentation.
      * @param mapSupplier a function that creates a new Map instance. The function argument is the initial capacity.
      * @return a fully customized flat map representation of the bean; never {@code null}.
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a reference cycle, or if
-     *         {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
@@ -8615,9 +8404,7 @@ public final class Beans {
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
         final int initCapacity = N.max(0, beanInfo.propInfoList.size() - N.size(ignoredPropNames));
 
-        if (!enterDeepBean(bean)) {
-            throw new IllegalArgumentException("Cyclic bean reference cannot be flattened: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-        }
+        enterDeepBean(bean, true);
         try {
             final M output = N.requireNonNull(mapSupplier.apply(initCapacity), "mapSupplier returned null");
             beanToFlatMapBody(bean, beanInfo, ignoreNullProperty, ignoredPropNames, keyNamingPolicy, null, false, output);
@@ -8653,8 +8440,8 @@ public final class Beans {
      * @param output the map into which the flattened bean properties will be put. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void beanToFlatMap(final Object bean, final boolean ignoreNullProperty, final Map<String, Object> output) throws IllegalArgumentException {
@@ -8692,8 +8479,8 @@ public final class Beans {
      * @param output the map into which the flattened bean properties will be put. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void beanToFlatMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames, final Map<String, Object> output)
@@ -8737,8 +8524,9 @@ public final class Beans {
      * @param output the map into which the flattened bean properties will be put. Must not be {@code null}.
      *        The conversion is not atomic: if it throws (a reference cycle, or a getter that throws), {@code output}
      *        may already hold the entries written before the failure.
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a reference cycle,
-     *         or if {@code bean} is not {@code null} and its class is not a bean class.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, or if the traversed bean graph contains a cycle or
+     *         exceeds 512 nested levels, or if {@code bean} is not {@code null} and its class is not a bean class.
+     *         The naming policy must produce different keys for distinct sibling properties.
      * @see #beanToFlatMap(Object, Collection, NamingPolicy, IntFunction)
      */
     public static void beanToFlatMap(final Object bean, final boolean ignoreNullProperty, final Set<String> ignoredPropNames,
@@ -8767,9 +8555,7 @@ public final class Beans {
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
 
         // Cycle guard - see deepBeanToMap(Object, boolean, Set, NamingPolicy, Map).
-        if (!enterDeepBean(bean)) {
-            throw new IllegalArgumentException("Cyclic bean reference cannot be flattened: " + ClassUtil.getCanonicalClassName(bean.getClass()));
-        }
+        enterDeepBean(bean, true);
         try {
             beanToFlatMapBody(bean, beanInfo, ignoreNullProperty, ignoredPropNames, keyNamingPolicy, path, hasParent, output);
         } finally {
@@ -8780,7 +8566,7 @@ public final class Beans {
     private static void beanToFlatMapBody(final Object bean, final BeanInfo beanInfo, final boolean ignoreNullProperty,
             final Collection<String> ignoredPropNames, final NamingPolicy keyNamingPolicy, StringBuilder path, final boolean hasParent,
             final Map<String, Object> output) {
-        final boolean isCamelCaseOrNoChange = isVerbatimKeyPolicy(keyNamingPolicy);
+        final MapKeys keys = MapKeys.forProperties(keyNamingPolicy, beanInfo.propInfoList.size());
         final Set<String> canonicalIgnoredPropNames = canonicalPropNames(beanInfo, ignoredPropNames);
         final boolean hasIgnoredPropNames = canonicalIgnoredPropNames != null;
 
@@ -8801,7 +8587,7 @@ public final class Beans {
             }
 
             final boolean nested = isNestedBeanValue(propInfo, propValue);
-            final String key = isCamelCaseOrNoChange ? propName : convertPropName(propName, keyNamingPolicy);
+            final String key = keys.key(propName);
 
             if (!hasParent && !nested) {
                 output.put(key, propValue);
@@ -8917,15 +8703,17 @@ public final class Beans {
         }
 
         /**
-         * Restricts the conversion to the specified properties. By default all properties are converted; passing
-         * {@code null} clears the selection (all properties). Calling this replaces any previously specified selection.
+         * Restricts the conversion to the specified properties. Each property is considered once per conversion,
+         * in order of first selection. The builder takes a snapshot of the names. Passing {@code null} clears the selection and
+         * restores the default of all properties.
          *
          * @param propNames the property names to include; {@code null} clears the selection.
          * @return this builder.
          */
         public BeanMapBuilder select(final Collection<String> propNames) {
-            // Copied, like exclude(..): a later change to the caller's collection must not alter this builder.
-            this.selectPropNames = propNames == null ? null : new ArrayList<>(propNames);
+            // Selection de-duplicates by canonical name. Do not expand a compact multiset or nCopies list
+            // into a potentially enormous snapshot of repeated references.
+            this.selectPropNames = propNames == null ? null : new ArrayList<>(N.setElements(propNames));
             return this;
         }
 
@@ -9029,9 +8817,10 @@ public final class Beans {
          * Performs the conversion, returning a {@link java.util.LinkedHashMap}.
          *
          * @return a new {@link java.util.LinkedHashMap} with the converted properties; never {@code null}.
-         * @throws IllegalArgumentException if a property selected via {@code select(...)} is not found in the bean class,
-         *         or if the bean given to {@link Beans#mapBuilder(Object)} is not {@code null} and its class is not a bean class,
-         *         or if, under {@link #deep()} or {@link #flat()}, the traversed bean graph contains a reference cycle.
+         * @throws IllegalArgumentException if a property selected via {@code select(...)} is not found in the bean class, or if
+         *         the bean given to {@link Beans#mapBuilder(Object)} is not {@code null} and its class is not a bean class, or if,
+         *         under {@link #deep()} or {@link #flat()}, the traversed bean graph contains a cycle or exceeds 512 nested levels.
+         *         The naming policy must produce different keys for distinct sibling properties.
          */
         public Map<String, Object> toMap() throws IllegalArgumentException {
             return toMap(IntFunctions.ofLinkedHashMap());
@@ -9044,18 +8833,34 @@ public final class Beans {
          * @param <M> the map type.
          * @param mapSupplier a function that creates a new map given an initial capacity.
          * @return the created map with the converted properties; never {@code null}.
-         * @throws IllegalArgumentException if a property selected via {@code select(...)} is not found in the bean class, or if {@code mapSupplier}
-         *         is {@code null}, or if the bean given to {@link Beans#mapBuilder(Object)} is not {@code null} and its class is not a bean class, or
-         *         if, under {@link #deep()} or {@link #flat()}, the traversed bean graph contains a reference cycle.
+         * @throws IllegalArgumentException if a property selected via {@code select(...)} is not found in the bean class, or if
+         *         {@code mapSupplier} is {@code null}, or if the bean given to {@link Beans#mapBuilder(Object)} is not
+         *         {@code null} and its class is not a bean class, or if, under {@link #deep()} or {@link #flat()}, the traversed
+         *         bean graph contains a cycle or exceeds 512 nested levels.
+         *         The naming policy must produce different keys for distinct sibling properties.
+         *         The supplier must return a distinct map for each bean.
          * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
          */
         public <M extends Map<String, Object>> M toMap(final IntFunction<? extends M> mapSupplier) throws IllegalArgumentException, NullPointerException {
             N.checkArgNotNull(mapSupplier, cs.mapSupplier);
 
-            final Selection selection = select();
-            final M output = N.requireNonNull(mapSupplier.apply(selection == null ? 0 : selection.propInfos().size()), "mapSupplier returned null");
-            fill(selection, mapSupplier, output);
-            return output;
+            // A filter, getter or supplier can re-enter conversion before any output is written.
+            final boolean guarded = bean != null && shape != Shape.SHALLOW;
+            if (guarded) {
+                enterDeepBean(bean, shape == Shape.FLAT);
+            }
+            try {
+                final Selection selection = select();
+                final M output = N.requireNonNull(mapSupplier.apply(selection == null ? 0 : selection.propInfos().size()), "mapSupplier returned null");
+                if (selection != null) {
+                    fillProps(selection, shape == Shape.DEEP ? checkedNestedSupplier(mapSupplier, output) : null, output);
+                }
+                return output;
+            } finally {
+                if (guarded) {
+                    exitDeepBean(bean);
+                }
+            }
         }
 
         /**
@@ -9067,16 +8872,30 @@ public final class Beans {
          * @param <M> the map type.
          * @param output the map to fill; must not be {@code null}.
          * @return {@code output}.
-         * @throws IllegalArgumentException if {@code output} is {@code null}, or if a property selected via
-         *         {@code select(...)} is not found in the bean class,
-         *         or if the bean given to {@link Beans#mapBuilder(Object)} is not {@code null} and its class is not a bean class,
-         *         or if, under {@link #deep()} or {@link #flat()}, the traversed bean graph contains a reference cycle.
+         * @throws IllegalArgumentException if {@code output} is {@code null}, or if a property selected via {@code select(...)} is
+         *         not found in the bean class, or if the bean given to {@link Beans#mapBuilder(Object)} is not {@code null} and
+         *         its class is not a bean class, or if, under {@link #deep()} or {@link #flat()}, the traversed bean graph
+         *         contains a cycle or exceeds 512 nested levels.
+         *         The naming policy must produce different keys for distinct sibling properties.
          */
         public <M extends Map<String, Object>> M into(final M output) throws IllegalArgumentException {
             N.checkArgNotNull(output, cs.output);
 
-            fill(select(), null, output);
+            if (bean == null) {
+                return output;
+            }
 
+            final boolean guarded = shape != Shape.SHALLOW;
+            if (guarded) {
+                enterDeepBean(bean, shape == Shape.FLAT);
+            }
+            try {
+                fillProps(select(), null, output);
+            } finally {
+                if (guarded) {
+                    exitDeepBean(bean);
+                }
+            }
             return output;
         }
 
@@ -9112,7 +8931,13 @@ public final class Beans {
 
             final BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
             final boolean needValue = skipNulls || propFilter != null;
-            final int expectedSize = selectPropNames == null ? beanInfo.propInfoList.size() : selectPropNames.size();
+
+            if (!needValue && excludePropNames == null) {
+                return new Selection(selectPropNames == null ? beanInfo.propInfoList : resolveSelectedProps(beanInfo, selectPropNames), null);
+            }
+
+            final int count = beanInfo.propInfoList.size();
+            final int expectedSize = selectPropNames == null ? count : Math.min(count, selectPropNames.size());
             final List<PropInfo> propInfos = new ArrayList<>(expectedSize);
             final List<Object> values = needValue ? new ArrayList<>(expectedSize) : null;
             final Set<String> excludes = canonicalPropNames(beanInfo, excludePropNames);
@@ -9126,7 +8951,7 @@ public final class Beans {
                 // Two accepted spellings of one property (say "firstName" and "first_name") resolve to the
                 // same PropInfo and must contribute one entry: without this the getter would be read twice
                 // and a propFilter consulted twice for the same value.
-                final Set<String> seen = N.newHashSet(selectPropNames.size());
+                final Set<String> seen = N.newHashSet(expectedSize);
 
                 for (final String propName : selectPropNames) {
                     final PropInfo propInfo = beanInfo.getPropInfo(propName);
@@ -9186,48 +9011,26 @@ public final class Beans {
          *        {@link java.util.LinkedHashMap}
          * @param output the map being filled
          */
-        private void fill(final Selection selection, final IntFunction<? extends Map<String, Object>> nestedMapSupplier, final Map<String, Object> output) {
-            if (bean == null) {
-                return;
-            }
-
-            if (shape == Shape.SHALLOW) {
-                fillProps(selection, null, output);
-                return;
-            }
-
-            if (!enterDeepBean(bean)) {
-                final String prefix = shape == Shape.FLAT ? "Cyclic bean reference cannot be flattened: "
-                        : "Cyclic bean reference cannot be converted to a map: ";
-                throw new IllegalArgumentException(prefix + ClassUtil.getCanonicalClassName(bean.getClass()));
-            }
-            try {
-                fillProps(selection, nestedMapSupplier, output);
-            } finally {
-                exitDeepBean(bean);
-            }
-        }
-
         private void fillProps(final Selection selection, final IntFunction<? extends Map<String, Object>> nestedMapSupplier,
                 final Map<String, Object> output) {
             final List<PropInfo> propInfos = selection.propInfos();
             final List<Object> values = selection.values();
-            final boolean isCamelCaseOrNoChange = isVerbatimKeyPolicy(namingPolicy);
+            final MapKeys keys = MapKeys.forProperties(namingPolicy, propInfos.size());
 
             for (int i = 0, size = propInfos.size(); i < size; i++) {
                 final PropInfo propInfo = propInfos.get(i);
-                final String propName = propInfo.name;
+                final String key = keys.key(propInfo.name);
                 final Object propValue = values != null ? values.get(i) : propInfo.getPropValue(bean);
 
                 switch (shape) {
                     case DEEP:
-                        putDeep(propInfo, propName, propValue, skipNulls, namingPolicy, nestedMapSupplier, output);
+                        putDeep(propInfo, key, propValue, skipNulls, namingPolicy, nestedMapSupplier, output);
                         break;
                     case FLAT:
-                        putFlat(propInfo, propName, propValue, skipNulls, namingPolicy, output);
+                        putFlat(propInfo, key, propValue, skipNulls, namingPolicy, output);
                         break;
                     default:
-                        output.put(isCamelCaseOrNoChange ? propName : convertPropName(propName, namingPolicy), propValue);
+                        output.put(key, propValue);
                 }
             }
         }
@@ -9236,7 +9039,7 @@ public final class Beans {
     /**
      * Creates a new instance of the specified class.
      *
-     * <p>This method simply delegates to {@link N#newInstance(Class)}: it does <b>not</b> check that
+     * <p>This method simply delegates to {@link N#newInstance(Class) N.newInstance}: it does <b>not</b> check that
      * {@code targetType} is a bean class, and it inherits that method's rules. A concrete class is created
      * through its accessible no-argument constructor. An abstract {@link java.util.Collection} or {@link Map}
      * type (e.g. {@code List}, {@code Set}, {@code Map}) is created as its registered default implementation
@@ -9290,9 +9093,9 @@ public final class Beans {
     }
 
     /**
-     * Remembers, per class, that Kryo could not <i>shallow</i>-copy it, so the next shallow copy of the same
-     * class does not pay for the failed attempt again. A shallow copy only touches the root object, so its
-     * failure really is a verdict on the class.
+     * Remembers a missing no-arg constructor after Kryo has failed to copy a class. A custom
+     * serializer can supply its own construction logic, and either a serializer or a copy hook
+     * can fail for just one instance. Those failures must not disable later attempts.
      *
      * <p>Deep-copy failures are deliberately <b>not</b> memoized. They are usually caused by the data - an
      * {@code Object}-, interface- or collection-typed field holding a value Kryo cannot instantiate - and say
@@ -9305,9 +9108,6 @@ public final class Beans {
      * life of the JVM. {@code ClassValue} stores its value on the class itself, so the entry dies with the
      * class. (A {@code WeakHashMap<Class<?>, ?>} would <em>not</em> work here for the general case: a value
      * that refers back to its key keeps the weak entry alive.)</p>
-     *
-     * <p>There used to be a deep-copy flag here as well; one shared flag once disabled both paths on either
-     * failure, and a separate deep flag still made the deep path depend on what had been copied before.</p>
      */
     private static final ClassValue<KryoSupport> kryoSupport = new ClassValue<>() {
         @Override
@@ -9316,9 +9116,80 @@ public final class Beans {
         }
     };
 
+    private static final long KRYO_SHALLOW_COPY_SUPPORTED = -1L;
+
     /** Per-class Kryo fallback state; see {@link #kryoSupport}. */
     private static final class KryoSupport {
-        private volatile boolean shallowCopyUnsupported = false;
+        // Stores the global Kryo registration version at which shallow copy was confirmed unsupported,
+        // or KRYO_SHALLOW_COPY_SUPPORTED (-1L) when shallow copy is not currently bypassed.
+        // Keep this as the sole non-synthetic declared field (and preserve its name).
+        private volatile long shallowCopyUnsupported = KRYO_SHALLOW_COPY_SUPPORTED;
+    }
+
+    // Lazily resolved only when Kryo is available and tryShallowCopy runs.
+    // Reading ParserFactory._kryoRegistrationVersion keeps the unsupported-class fast path
+    // lock-free instead of entering KryoParser's global kryoPool and _kryoRegistrationLock monitors.
+    private static final class KryoRegistrationVersionHolder {
+        static final AtomicLong VERSION = resolveVersion();
+
+        private static AtomicLong resolveVersion() {
+            try {
+                final Field field = ParserFactory.class.getDeclaredField("_kryoRegistrationVersion");
+
+                return ClassUtil.setAccessibleQuietly(field, true) ? (AtomicLong) field.get(null) : null;
+            } catch (final ReflectiveOperationException | RuntimeException e) {
+                return null;
+            }
+        }
+
+        private KryoRegistrationVersionHolder() {
+        }
+    }
+
+    // Kryo copies fields verbatim, so only unfiltered copies without renaming may take this shortcut.
+    private static <T> T tryShallowCopy(final Object sourceBean, final Class<? extends T> targetType) {
+        if (sourceBean == null || targetType != sourceBean.getClass() || Utils.Kryo.PARSER == null) {
+            return null;
+        }
+
+        final KryoSupport support = kryoSupport.get(targetType);
+        final AtomicLong registrationVersion = KryoRegistrationVersionHolder.VERSION;
+        final long unsupportedVersion = support.shallowCopyUnsupported;
+
+        if (unsupportedVersion != KRYO_SHALLOW_COPY_SUPPORTED) {
+            final long currentVersion = registrationVersion == null ? KRYO_SHALLOW_COPY_SUPPORTED : registrationVersion.get();
+
+            if (registrationVersion != null && currentVersion == unsupportedVersion) {
+                return null;
+            }
+
+            // A global Kryo serializer may have been registered since this class last failed.
+            // Re-check only this class and advance its cached version if it still has no custom copy.
+            if (!Utils.Kryo.PARSER.hasCustomCopy(targetType)) {
+                if (registrationVersion != null) {
+                    // Record the version read BEFORE hasCustomCopy so a concurrent registration
+                    // increments past it and forces a re-check on the next call.
+                    support.shallowCopyUnsupported = currentVersion;
+                }
+
+                return null;
+            }
+
+            support.shallowCopyUnsupported = KRYO_SHALLOW_COPY_SUPPORTED;
+        }
+
+        try {
+            return targetType.cast(Utils.Kryo.PARSER.shallowCopy(sourceBean));
+        } catch (final RuntimeException e) {
+            // Capture the version BEFORE hasCustomCopy so a concurrent registration cannot be missed.
+            final long versionBeforeCheck = registrationVersion == null ? 0L : registrationVersion.get();
+
+            if (!targetType.isRecord() && !Utils.Kryo.PARSER.hasCustomCopy(targetType) && ClassUtil.getDeclaredConstructor(targetType) == null) {
+                support.shallowCopyUnsupported = versionBeforeCheck;
+            }
+
+            return null;
+        }
     }
 
     /**
@@ -9381,7 +9252,7 @@ public final class Beans {
      *
      * <p>If the source object is {@code null}, the method creates a new instance of the
      * target type by calling {@link #copyAs(Object, Class)} for bean targets or
-     * {@link N#newInstance(Class)} for non-bean targets (which requires an accessible no-arg
+     * {@link N#newInstance(Class) N.newInstance} for non-bean targets (which requires an accessible no-arg
      * constructor).</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -9426,9 +9297,9 @@ public final class Beans {
         final Class<?> srcCls = obj.getClass();
         Object copy = null;
 
-        if (Utils.kryoParser != null && targetType.equals(srcCls)) {
+        if (targetType == srcCls && Utils.Kryo.PARSER != null) {
             try {
-                copy = Utils.kryoParser.deepCopy(obj);
+                copy = Utils.Kryo.PARSER.deepCopy(obj);
             } catch (final RuntimeException e) {
                 // RuntimeException only, never Throwable: an OutOfMemoryError or StackOverflowError must reach
                 // the caller. And NOT memoized per class: a deep-copy failure is usually caused by this
@@ -9442,8 +9313,8 @@ public final class Beans {
         }
 
         if (copy == null) {
-            final String xml = Utils.abacusXmlParser.serialize(obj, Utils.xscForClone);
-            copy = Utils.abacusXmlParser.deserialize(xml, targetType);
+            final String xml = Utils.AbacusXml.PARSER.serialize(obj, Utils.AbacusXml.CLONE_CONFIG);
+            copy = Utils.AbacusXml.PARSER.deserialize(xml, targetType);
         }
 
         return (T) copy;
@@ -9466,6 +9337,9 @@ public final class Beans {
      * private field with no accessor, for instance), and it is only available when the optional Kryo library
      * initializes successfully. Do not rely on non-property field state being either preserved or reset; pass an
      * explicit selection when only the properties must be copied.</p>
+     *
+     * <p>The shortcut can be retried after a data-dependent failure. A missing constructor is
+     * remembered until a custom serializer is supplied for that class.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9719,26 +9593,10 @@ public final class Beans {
         N.checkArgNotNull(propNameConverter, cs.propNameConverter);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        if (sourceBean != null) {
-            final Class<?> srcCls = sourceBean.getClass();
-
-            // The Kryo shortcut copies properties verbatim, so it must not be taken when a
-            // non-identity propNameConverter is supposed to remap property names.
-            if (selectPropNames == null && propNameConverter == Fn.<String> identity() && Utils.kryoParser != null && targetType.equals(srcCls)
-                    && !kryoSupport.get(srcCls).shallowCopyUnsupported) {
-                try {
-                    final T copy = (T) Utils.kryoParser.shallowCopy(sourceBean);
-
-                    if (copy != null) {
-                        return copy;
-                    }
-                } catch (final RuntimeException e) {
-                    // A shallow copy only touches the root, so a RuntimeException is Kryo's structural verdict
-                    // on the class and is remembered (see kryoSupport); an Error must reach the caller.
-                    kryoSupport.get(srcCls).shallowCopyUnsupported = true;
-
-                    // Fall through to the property-by-property copy below.
-                }
+        if (selectPropNames == null && propNameConverter == Fn.<String> identity()) {
+            final T copy = tryShallowCopy(sourceBean, targetType);
+            if (copy != null) {
+                return copy;
             }
         }
 
@@ -9854,26 +9712,10 @@ public final class Beans {
         N.checkArgNotNull(propNameConverter, cs.propNameConverter);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        if (sourceBean != null) {
-            final Class<?> srcCls = sourceBean.getClass();
-
-            // The Kryo shortcut copies properties verbatim, so it must not be taken when a
-            // non-identity propNameConverter is supposed to remap property names.
-            if (propFilter == BiPredicates.alwaysTrue() && propNameConverter == Fn.<String> identity() && Utils.kryoParser != null && targetType.equals(srcCls)
-                    && !kryoSupport.get(srcCls).shallowCopyUnsupported) {
-                try {
-                    final T copy = (T) Utils.kryoParser.shallowCopy(sourceBean);
-
-                    if (copy != null) {
-                        return copy;
-                    }
-                } catch (final RuntimeException e) {
-                    // A shallow copy only touches the root, so a RuntimeException is Kryo's structural verdict
-                    // on the class and is remembered (see kryoSupport); an Error must reach the caller.
-                    kryoSupport.get(srcCls).shallowCopyUnsupported = true;
-
-                    // Fall through to the property-by-property copy below.
-                }
+        if (propFilter == BiPredicates.alwaysTrue() && propNameConverter == Fn.<String> identity()) {
+            final T copy = tryShallowCopy(sourceBean, targetType);
+            if (copy != null) {
+                return copy;
             }
         }
 
@@ -10188,11 +10030,9 @@ public final class Beans {
         final Set<String> canonicalIgnoredPropNames = canonicalPropNames(srcBeanInfo, ignoredPropNames);
         final BinaryOperator<Object> objMergeFunc = (BinaryOperator<Object>) mergeFunction;
 
-        // Two passes - see MergeStep: every source value is read (and, with ignoreUnmatchedProperty == false, every
-        // property validated) before the first write, so a throwing source getter or the first unmatched property
-        // leaves the caller's target untouched. Fix: a single pass for ignoreUnmatchedProperty == true wrote the
-        // properties read before a throwing getter, leaving the target half-merged where r148 left it untouched.
-        final List<MergeStep> steps = new ArrayList<>(srcBeanInfo.propInfoList.size());
+        // Read every matched source value before the first write. A failing getter or an
+        // unmatched property in strict mode must leave the target untouched.
+        final MergePlan steps = new MergePlan(srcBeanInfo.propInfoList.size());
         PropInfo targetPropInfo = null;
 
         for (final PropInfo propInfo : srcBeanInfo.propInfoList) {
@@ -10207,12 +10047,12 @@ public final class Beans {
                                         : readOnlyPropMessage(propInfo.name, targetBeanInfo.clazz));
                     }
                 } else {
-                    steps.add(new MergeStep(targetPropInfo, propInfo.getPropValue(sourceBean)));
+                    steps.add(targetPropInfo, propInfo.getPropValue(sourceBean));
                 }
             }
         }
 
-        applyMergeSteps(steps, targetBean, objMergeFunc);
+        steps.apply(targetBean, objMergeFunc);
 
         return targetBean;
     }
@@ -10415,8 +10255,8 @@ public final class Beans {
      * Merges selected properties from the source bean into the target bean with property name conversion
      * and a custom merge function.
      *
-     * <p>This method provides the most flexible selective merging, combining property selection,
-     * name conversion, and custom merge logic.</p>
+     * <p>Each selected source property is merged once in first-encounter order, even when several
+     * names resolve to the same property. An invalid selection leaves the target unchanged.</p>
      *
      * <p>Matching source values are read before any target property is written when properties are explicitly
      * selected or source and target are the same bean. With {@code selectPropNames == null} and distinct beans,
@@ -10506,57 +10346,36 @@ public final class Beans {
 
         if (selectPropNames == null) {
             // A self-merge must read all source values before a renamed assignment can overwrite one.
-            // Distinct beans retain the direct-copy path without a list and one record per property.
-            final List<MergeStep> steps = sourceBean == targetBean ? new ArrayList<>(srcBeanInfo.propInfoList.size()) : null;
-            final boolean selectFirst = steps == null && objMergeFunc == SELECT_FIRST_MERGE_FUNC;
-            final boolean defaultMerge = steps == null && objMergeFunc == DEFAULT_MERGE_FUNC;
+            final MergePlan steps = sourceBean == targetBean ? new MergePlan(srcBeanInfo.propInfoList.size()) : null;
 
             for (final PropInfo propInfo : srcBeanInfo.propInfoList) {
-                if (isIdentityPropNameConverter) {
-                    targetPropInfo = writableTargetPropInfo(targetBeanInfo, propInfo);
-                } else {
-                    targetPropName = propNameConverter.apply(propInfo.name);
-
-                    if (targetPropName == null) {
-                        targetPropInfo = null;
-                    } else if (propInfo.name.equals(targetPropName)) {
-                        targetPropInfo = writableTargetPropInfo(targetBeanInfo, propInfo);
-                    } else {
-                        targetPropInfo = targetBeanInfo.getPropInfo(targetPropName);
-                    }
-                }
+                targetPropName = isIdentityPropNameConverter ? propInfo.name : propNameConverter.apply(propInfo.name);
+                targetPropInfo = resolveMergeTarget(targetBeanInfo, propInfo, targetPropName);
 
                 if (targetPropInfo == null || isReadOnlyProp(targetPropInfo)) {
-                    // unmatched source properties are deliberately skipped on this path
-                    // (the selectPropNames-based overload throws for explicitly selected names); a read-only
-                    // target property counts as unmatched
-                } else if (steps != null) {
-                    steps.add(new MergeStep(targetPropInfo, propInfo.getPropValue(sourceBean)));
-                } else {
-                    final Object sourceValue = propInfo.getPropValue(sourceBean);
+                    continue;
+                }
 
-                    if (defaultMerge) {
-                        if (sourceValue != null) {
-                            targetPropInfo.setPropValue(targetBean, sourceValue);
-                        }
-                    } else {
-                        targetPropInfo.setPropValue(targetBean,
-                                selectFirst ? sourceValue : objMergeFunc.apply(sourceValue, targetPropInfo.getPropValue(targetBean)));
-                    }
+                final Object sourceValue = propInfo.getPropValue(sourceBean);
+                if (steps == null) {
+                    mergeValue(targetBean, targetPropInfo, sourceValue, objMergeFunc);
+                } else {
+                    steps.add(targetPropInfo, sourceValue);
                 }
             }
 
             if (steps != null) {
-                applyMergeSteps(steps, targetBean, objMergeFunc);
+                steps.apply(targetBean, objMergeFunc);
             }
         } else {
             // Two passes: an explicitly selected name that is missing from either bean must not leave the
             // caller's target half-merged. Resolving first also reads each source getter exactly once.
-            final List<MergeStep> steps = new ArrayList<>(selectPropNames.size());
-            final Set<String> seen = N.newHashSet(selectPropNames.size());
+            final int capacity = Math.min(selectPropNames.size(), srcBeanInfo.propInfoList.size());
+            final MergePlan steps = new MergePlan(capacity);
+            final Set<String> seen = N.newHashSet(capacity);
             PropInfo propInfo = null;
 
-            for (final String propName : selectPropNames) {
+            for (final String propName : N.setElements(selectPropNames)) {
                 propInfo = srcBeanInfo.getPropInfo(propName);
 
                 if (propInfo == null) {
@@ -10567,19 +10386,8 @@ public final class Beans {
                     continue;
                 }
 
-                if (isIdentityPropNameConverter) {
-                    targetPropInfo = writableTargetPropInfo(targetBeanInfo, propInfo);
-                } else {
-                    targetPropName = propNameConverter.apply(propInfo.name);
-
-                    if (targetPropName == null) {
-                        targetPropInfo = null;
-                    } else if (propInfo.name.equals(targetPropName)) {
-                        targetPropInfo = writableTargetPropInfo(targetBeanInfo, propInfo);
-                    } else {
-                        targetPropInfo = targetBeanInfo.getPropInfo(targetPropName);
-                    }
-                }
+                targetPropName = isIdentityPropNameConverter ? propInfo.name : propNameConverter.apply(propInfo.name);
+                targetPropInfo = resolveMergeTarget(targetBeanInfo, propInfo, targetPropName);
 
                 final String missingTargetName = isIdentityPropNameConverter ? propName : targetPropName;
 
@@ -10593,55 +10401,60 @@ public final class Beans {
                     throw new IllegalArgumentException(readOnlyPropMessage(missingTargetName, targetBeanInfo.clazz));
                 }
 
-                steps.add(new MergeStep(targetPropInfo, propInfo.getPropValue(sourceBean)));
+                steps.add(targetPropInfo, propInfo.getPropValue(sourceBean));
             }
 
-            applyMergeSteps(steps, targetBean, objMergeFunc);
+            steps.apply(targetBean, objMergeFunc);
         }
 
         return targetBean;
     }
 
     /**
-     * One resolved source-value-to-target-property assignment, queued when selected properties need
-     * prevalidation, a self-merge could overwrite unread source values, or (in
-     * {@code mergeInto(Object, Object, boolean, Set, BinaryOperator)}) every source value must be read before the
-     * first write. Collecting the whole plan before the first {@code setPropValue} also prevents resolution and
-     * source-read failures from leaving a partially updated target.
-     * A failure while applying the plan can still leave earlier assignments in place.
-     *
-     * @param targetPropInfo the property to write on the target bean
-     * @param sourceValue the value already read from the source bean
+     * Stages assignments until validation and source reads have succeeded. Parallel arrays
+     * avoid a record per assignment. The source bean's property count bounds the number of
+     * distinct assignments. A collection's reported size is only an initial capacity hint.
      */
-    private record MergeStep(PropInfo targetPropInfo, Object sourceValue) {
+    private static final class MergePlan {
+        private PropInfo[] targets;
+        private Object[] values;
+        private int size;
+
+        MergePlan(final int capacity) {
+            targets = capacity == 0 ? EMPTY_PROP_INFOS : new PropInfo[capacity];
+            values = capacity == 0 ? N.EMPTY_OBJECT_ARRAY : new Object[capacity];
+        }
+
+        void add(final PropInfo target, final Object value) {
+            // A concurrent selection can grow between the initial size hint and iterator creation.
+            // Keep staging values so a later invalid name still fails before any target write.
+            if (size == targets.length) {
+                final int capacity = size + (size >> 1) + 1;
+                targets = Arrays.copyOf(targets, capacity);
+                values = Arrays.copyOf(values, capacity);
+            }
+
+            targets[size] = target;
+            values[size++] = value;
+        }
+
+        void apply(final Object bean, final BinaryOperator<Object> mergeFunction) {
+            // Read each target value at assignment time. A failing setter or merge
+            // function can leave earlier assignments in place.
+            for (int i = 0; i < size; i++) {
+                mergeValue(bean, targets[i], values[i], mergeFunction);
+            }
+        }
     }
 
-    /**
-     * Writes a resolved merge plan onto the target bean. The target value is read here rather than during
-     * resolution, so a merge function still sees the target's state as of its own assignment.
-     *
-     * @param steps the resolved assignments, in source-property order
-     * @param targetBean the bean being merged into
-     * @param mergeFunction receives {@code (sourceValue, targetValue)} and returns the value to write
-     */
-    private static void applyMergeSteps(final List<MergeStep> steps, final Object targetBean, final BinaryOperator<Object> mergeFunction) {
-        // See SELECT_FIRST_MERGE_FUNC: selectFirst ignores the target value, so reading it is not just wasted
-        // work - it is what made copyAs/copy throw for a builder-based target. Likewise, DEFAULT_MERGE_FUNC leaves
-        // null source properties untouched without reading or writing the target property.
-        final boolean selectFirst = mergeFunction == SELECT_FIRST_MERGE_FUNC;
-        final boolean defaultMerge = mergeFunction == DEFAULT_MERGE_FUNC;
-
-        for (final MergeStep step : steps) {
-            final Object sourceValue = step.sourceValue();
-
-            if (defaultMerge) {
-                if (sourceValue != null) {
-                    step.targetPropInfo().setPropValue(targetBean, sourceValue);
-                }
-            } else {
-                step.targetPropInfo()
-                        .setPropValue(targetBean, selectFirst ? sourceValue : mergeFunction.apply(sourceValue, step.targetPropInfo().getPropValue(targetBean)));
+    private static void mergeValue(final Object bean, final PropInfo target, final Object value, final BinaryOperator<Object> mergeFunction) {
+        if (mergeFunction == DEFAULT_MERGE_FUNC) {
+            if (value != null) {
+                target.setPropValue(bean, value);
             }
+        } else {
+            // A builder or constructor argument buffer has no target getter.
+            target.setPropValue(bean, mergeFunction == SELECT_FIRST_MERGE_FUNC ? value : mergeFunction.apply(value, target.getPropValue(bean)));
         }
     }
 
@@ -10892,9 +10705,7 @@ public final class Beans {
         final BeanInfo srcBeanInfo = ParserUtil.getBeanInfo(sourceBean.getClass());
         final BinaryOperator<Object> objPropMergeFunc = (BinaryOperator<Object>) mergeFunction;
 
-        // Two passes - see MergeStep: the plan is resolved before the first write so a failure part-way
-        // through cannot leave the caller's target half-merged.
-        final List<MergeStep> steps = new ArrayList<>(srcBeanInfo.propInfoList.size());
+        final MergePlan steps = new MergePlan(srcBeanInfo.propInfoList.size());
         Object propValue = null;
         PropInfo targetPropInfo = null;
         String targetPropName = null;
@@ -10903,19 +10714,8 @@ public final class Beans {
             propValue = propInfo.getPropValue(sourceBean);
 
             if (propFilter.test(propInfo.name, propValue)) {
-                if (isIdentityPropNameConverter) {
-                    targetPropInfo = writableTargetPropInfo(targetBeanInfo, propInfo);
-                } else {
-                    targetPropName = propNameConverter.apply(propInfo.name);
-
-                    if (targetPropName == null) {
-                        targetPropInfo = null;
-                    } else if (propInfo.name.equals(targetPropName)) {
-                        targetPropInfo = writableTargetPropInfo(targetBeanInfo, propInfo);
-                    } else {
-                        targetPropInfo = targetBeanInfo.getPropInfo(targetPropName);
-                    }
-                }
+                targetPropName = isIdentityPropNameConverter ? propInfo.name : propNameConverter.apply(propInfo.name);
+                targetPropInfo = resolveMergeTarget(targetBeanInfo, propInfo, targetPropName);
 
                 if (targetPropInfo == null) {
                     // Deliberately strict, and test-locked (BeansTest.testCopyAs_biPredicate_
@@ -10932,12 +10732,12 @@ public final class Beans {
                 // (name, value) -> true or value != null selects every property, computed ones included, and a
                 // "copy everything" filter must not fail on a value the target derives by itself.
                 if (!isReadOnlyProp(targetPropInfo)) {
-                    steps.add(new MergeStep(targetPropInfo, propValue));
+                    steps.add(targetPropInfo, propValue);
                 }
             }
         }
 
-        applyMergeSteps(steps, targetBean, objPropMergeFunc);
+        steps.apply(targetBean, objPropMergeFunc);
 
         return targetBean;
     }
@@ -10950,8 +10750,12 @@ public final class Beans {
      *   <li>Primitive numeric types: 0</li>
      *   <li>Primitive char: {@code '\0'}</li>
      *   <li>Primitive boolean: {@code false}</li>
-     *   <li>Object references: {@code null} (except {@code Optional} and {@link com.landawn.abacus.util.u.Nullable} types, which default to their empty instance)</li>
+     *   <li>Object references default to {@code null}. Optional types, {@link com.landawn.abacus.util.u.Nullable}
+     *       and {@link Holder} default to empty instances. A collection or map writable only through its getter is
+     *       left unchanged.</li>
      * </ul>
+     *
+     * <p>See {@link #clearProps(Object, Collection)} for validation and nested property behavior.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10974,7 +10778,8 @@ public final class Beans {
      * @throws UnsupportedOperationException if {@code bean} is an instance of a class treated as an immutable bean
      *         (a record, a builder-based class, one with no writable property, or one with no accessible no-arg
      *         constructor), or if {@code propNames} contains a dot-separated path whose leaf or missing intermediate
-     *         property belongs to a nested immutable bean; its properties cannot be set in place - build a new instance instead.
+     *         property belongs to a nested immutable bean, or a missing intermediate value cannot be attached
+     *         because its property is read-only.
      */
     public static void clearProps(final Object bean, final String... propNames) throws IllegalArgumentException, UnsupportedOperationException {
         if (bean == null || N.isEmpty(propNames)) {
@@ -10987,8 +10792,14 @@ public final class Beans {
     /**
      * Erases (sets to default values) the specified properties of the given bean.
      *
-     * <p>This method sets the specified properties to their default values.
-     * This overload accepts a collection of property names instead of varargs.</p>
+     * <p>Uses the defaults described in {@link #clearProps(Object, String...)}. Names are checked before
+     * writing. Repeated names are cleared in encounter order. Clearing an ancestor invalidates the original
+     * values below it when validating subsequent paths. A nested property may be cleared through a
+     * read-only intermediate if its getter returns an existing mutable value. A reachable read-only
+     * intermediate that returns {@code null} is rejected during validation.</p>
+     *
+     * <p>Changes are not rolled back if a constructor, getter or setter fails during the write pass, or
+     * if creating a missing parent reveals another missing child that cannot be attached.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11011,7 +10822,8 @@ public final class Beans {
      * @throws UnsupportedOperationException if {@code bean} is an instance of a class treated as an immutable bean
      *         (a record, a builder-based class, one with no writable property, or one with no accessible no-arg
      *         constructor), or if {@code propNames} contains a dot-separated path whose leaf or missing intermediate
-     *         property belongs to a nested immutable bean; its properties cannot be set in place - build a new instance instead.
+     *         property belongs to a nested immutable bean, or a missing intermediate value cannot be attached
+     *         because its property is read-only.
      */
     public static void clearProps(final Object bean, final Collection<String> propNames) throws IllegalArgumentException, UnsupportedOperationException {
         if (bean == null || N.isEmpty(propNames)) {
@@ -11025,42 +10837,202 @@ public final class Beans {
         // Review 2026-11-28: a dotted path is checked against the state the names before it leave behind - an earlier
         // name may clear one of its intermediates ("mid" before "mid.leaf.name"), and the later write must then create
         // that intermediate, which an immutable bean cannot be.
-        final List<List<PropInfo>> clearedChains = new ArrayList<>(propNames.size());
+        final ClearPlan plan = new ClearPlan(bean, beanInfo, Math.min(propNames.size(), beanInfo.propInfoList.size()));
+        final Iterable<String> repeated = N.hasCompactOccurrences(N.occurrenceSource(propNames)) ? repeatedAssignments(propNames, plan) : null;
 
-        for (final String propName : propNames) {
-            final List<PropInfo> chain = checkPropExistsOnInstance(bean, beanInfo, propName, clearedChains);
-            clearedChains.add(chain);
+        if (repeated == null) {
+            for (final String name : propNames) {
+                plan.apply(name, 1);
+            }
         }
 
-        for (final String propName : propNames) {
+        // The first setter may change the caller's collection. Apply exactly the paths we validated.
+        for (final String propName : repeated == null ? plan.names : repeated) {
             beanInfo.setPropValue(bean, propName, null);
         }
     }
 
-    /**
-     * The length of the longest chain in {@code clearedChains} that is a proper prefix of {@code chain} (the same
-     * {@code PropInfo} instances), or 0: the segments from that index on are {@code null} once those names are cleared.
-     */
-    private static int clearedPrefixLength(final List<PropInfo> chain, final List<List<PropInfo>> clearedChains) {
-        int longest = 0;
+    private static final class ClearPlan implements ObjIntFunction<String, String> {
+        private final Object bean;
+        private final BeanInfo beanInfo;
+        private final List<String> names;
+        private ClearedPaths cleared;
+        private int shortestDepth = Integer.MAX_VALUE;
 
-        for (final List<PropInfo> cleared : clearedChains) {
-            final int len = cleared.size();
+        ClearPlan(final Object bean, final BeanInfo beanInfo, final int capacity) {
+            this.bean = bean;
+            this.beanInfo = beanInfo;
+            names = new ArrayList<>(capacity);
+        }
 
-            if (len > longest && len < chain.size()) {
-                boolean prefix = true;
+        @Override
+        public String apply(final String name, final int count) {
+            final PropInfo propInfo = beanInfo.getPropInfo(name);
 
-                for (int i = 0; i < len && prefix; i++) {
-                    prefix = cleared.get(i) == chain.get(i);
+            if (propInfo != null) {
+                if (isReadOnlyProp(propInfo)) {
+                    throw new IllegalArgumentException(readOnlyPropMessage(name, beanInfo.clazz));
                 }
 
-                if (prefix) {
-                    longest = len;
+                shortestDepth = 1;
+
+                if (cleared != null) {
+                    cleared.add(propInfo);
                 }
+            } else {
+                if (name.indexOf(SK._PERIOD) < 0) {
+                    throw new IllegalArgumentException(noSetterFoundMessage(name, beanInfo.clazz));
+                }
+
+                checkNestedClear(name, count);
+            }
+
+            // One name per compact run suffices for prefix checks. Its count is retained separately.
+            names.add(name);
+            return name;
+        }
+
+        /**
+         * Checks a name against the current bean and the paths earlier writes would clear.
+         * A read-only or unknown leaf throws {@link IllegalArgumentException}. An immutable leaf owner or
+         * an immutable intermediate that would need to be created throws {@link UnsupportedOperationException}.
+         */
+        private void checkNestedClear(final String propName, final int count) throws IllegalArgumentException, UnsupportedOperationException {
+            final List<PropInfo> chain = beanInfo.getPropInfoChain(propName);
+
+            if (N.isEmpty(chain)) {
+                final List<PropInfo> prefixWithPlaceholderLeaf = resolvableDottedPrefix(beanInfo, propName);
+
+                if (prefixWithPlaceholderLeaf != null) {
+                    checkInPlaceDottedPathMutable(bean, beanInfo, propName, prefixWithPlaceholderLeaf, clearedPrefix(prefixWithPlaceholderLeaf, false), false);
+                }
+
+                throw new IllegalArgumentException(noSetterFoundMessage(propName, beanInfo.clazz));
+            }
+
+            // Check mutability before the leaf so a key through an immutable intermediate consistently fails there.
+            final int prefix = clearedPrefix(chain, true);
+            checkInPlaceDottedPathMutable(bean, beanInfo, propName, chain, prefix, true);
+
+            if (isReadOnlyProp(chain.getLast())) {
+                throw new IllegalArgumentException(readOnlyPropMessage(propName, beanInfo.clazz));
+            }
+
+            // Repeated dotted names can invoke a getter whose result changes between calls.
+            if (count > 1 && prefix != 1 && readsIntermediate(chain, true)) {
+                for (int i = 1; i < count; i++) {
+                    checkInPlaceDottedPathMutable(bean, beanInfo, propName, chain, prefix, true);
+                }
+            }
+
+            shortestDepth = Math.min(shortestDepth, chain.size());
+
+            if (cleared != null && prefix == 0) {
+                cleared.add(chain);
             }
         }
 
-        return longest;
+        private int clearedPrefix(final List<PropInfo> chain, final boolean checkReadOnlyIntermediate) {
+            // Only a strictly shorter path can clear an intermediate. Use resolved depth because
+            // even a name containing a dot can be a direct alias. Delay indexing sibling selections.
+            if (cleared == null && shortestDepth < chain.size() && readsIntermediate(chain, checkReadOnlyIntermediate)) {
+                cleared = new ClearedPaths();
+
+                for (final String previous : names) {
+                    final PropInfo prop = beanInfo.getPropInfo(previous);
+
+                    if (prop != null) {
+                        cleared.add(prop);
+                    } else {
+                        cleared.add(beanInfo.getPropInfoChain(previous));
+                    }
+                }
+            }
+
+            return cleared == null ? 0 : cleared.prefixLength(chain);
+        }
+    }
+
+    // Index by the actual properties, so aliases of an earlier name count as the same path.
+    // The shortest cleared ancestor wins. After clearing "a.b.c" and then "a", no later
+    // validation may use the original a or b to decide whether "a.b.c.name" is writable.
+    private static final class ClearedPaths {
+        private static final ClearedPaths CLEARED = new ClearedPaths();
+
+        private final IdentityHashMap<PropInfo, ClearedPaths> children = new IdentityHashMap<>(2);
+
+        int prefixLength(final List<PropInfo> chain) {
+            ClearedPaths current = this;
+
+            for (int i = 0, last = chain.size() - 1; i < last; i++) {
+                current = current.children.get(chain.get(i));
+
+                if (current == null) {
+                    return 0;
+                }
+
+                if (current == CLEARED) {
+                    return i + 1;
+                }
+            }
+
+            return 0;
+        }
+
+        void add(final PropInfo propInfo) {
+            if (!ParserUtil.isGetterOnlyContainer(propInfo)) {
+                children.put(propInfo, CLEARED);
+            }
+        }
+
+        void add(final List<PropInfo> chain) {
+            ClearedPaths current = this;
+
+            for (int i = 0, last = chain.size() - 1; i < last; i++) {
+                current = current.children.computeIfAbsent(chain.get(i), ignored -> new ClearedPaths());
+
+                // While replaying earlier names a parent may already have been cleared.
+                if (current == CLEARED) {
+                    return;
+                }
+            }
+
+            current.add(chain.getLast());
+        }
+    }
+
+    /**
+     * Resolves compact name runs before invoking setters. The callback receives the
+     * number of occurrences of each name. Returns {@code null} for ordinary inputs.
+     */
+    @MayReturnNull
+    private static <T> List<T> resolveRepeatedWrites(final Collection<String> names, final ObjIntFunction<String, T> resolve) {
+        // Unwrap ImmutableCollection views over compact sources (nCopies, Multiset) so they stay O(distinct).
+        final Collection<String> source = N.occurrenceSource(names);
+
+        if (N.isCopiesList(source) && source.size() > 1) {
+            return Collections.singletonList(resolve.apply(((List<String>) source).getFirst(), source.size()));
+        }
+
+        if (source instanceof Multiset<String> counts && N.useMultisetCounts(counts, counts.size())) {
+            final List<T> runs = new ArrayList<>();
+            counts.forEach((name, count) -> runs.add(resolve.apply(name, count)));
+            return runs;
+        }
+
+        return null;
+    }
+
+    // A single name can occur billions of times, and the total can exceed the largest List size.
+    @MayReturnNull
+    private static <T> Iterable<T> repeatedAssignments(final Collection<String> names, final ObjIntFunction<String, T> resolve) {
+        final List<List<T>> runs = resolveRepeatedWrites(names, (name, count) -> Collections.nCopies(count, resolve.apply(name, count)));
+
+        if (runs == null) {
+            return null;
+        }
+
+        return runs.size() == 1 ? runs.getFirst() : () -> Iterators.concatIterables(runs);
     }
 
     /**
@@ -11102,53 +11074,6 @@ public final class Beans {
     }
 
     /**
-     * The in-place counterpart of {@code checkPropExists(BeanInfo, String)} for writes into an existing {@code bean}:
-     * rejects an unknown or read-only property with {@link IllegalArgumentException} and a dotted path through an
-     * immutable bean with {@link UnsupportedOperationException}, before anything is written. For clearProps,
-     * {@code clearedChains} are the chains of the names before {@code propName} in the same call: an intermediate those
-     * writes set to {@code null} counts as {@code null}.
-     *
-     * @return the chain of {@code propName} (a single-element list for a plain property)
-     */
-    private static List<PropInfo> checkPropExistsOnInstance(final Object bean, final BeanInfo beanInfo, final String propName,
-            final List<List<PropInfo>> clearedChains) throws IllegalArgumentException, UnsupportedOperationException {
-        final PropInfo propInfo = beanInfo.getPropInfo(propName);
-
-        if (propInfo != null) {
-            if (isReadOnlyProp(propInfo)) {
-                throw new IllegalArgumentException(readOnlyPropMessage(propName, beanInfo.clazz));
-            }
-
-            return java.util.Collections.singletonList(propInfo);
-        }
-
-        final List<PropInfo> chain = propName != null && propName.indexOf(SK._PERIOD) >= 0 ? beanInfo.getPropInfoChain(propName) : null;
-
-        if (N.isEmpty(chain)) {
-            final List<PropInfo> prefixWithPlaceholderLeaf = resolvableDottedPrefix(beanInfo, propName);
-
-            if (prefixWithPlaceholderLeaf != null) {
-                // As for a resolvable chain below: an intermediate an earlier name of this call clears counts as null, so
-                // an unresolvable key through it reports the same exception whatever the order of the keys.
-                checkInPlaceDottedPathMutable(bean, beanInfo, propName, prefixWithPlaceholderLeaf,
-                        clearedPrefixLength(prefixWithPlaceholderLeaf, clearedChains));
-            }
-
-            throw new IllegalArgumentException(noSetterFoundMessage(propName, beanInfo.clazz));
-        }
-
-        // Review 2026-11-28: the path's mutability is checked before its leaf is checked for read-only, so a key into an
-        // immutable intermediate always reports UnsupportedOperationException, whatever the order of the other keys.
-        checkInPlaceDottedPathMutable(bean, beanInfo, propName, chain, clearedPrefixLength(chain, clearedChains));
-
-        if (isReadOnlyProp(chain.get(chain.size() - 1))) {
-            throw new IllegalArgumentException(readOnlyPropMessage(propName, beanInfo.clazz));
-        }
-
-        return chain;
-    }
-
-    /**
      * The bean metadata of the value at {@code chain[segmentIndex]} (its element type for a collection-typed segment),
      * {@code rootBeanInfo} for index {@code -1}, or {@code null} if that segment is not a bean type.
      */
@@ -11180,36 +11105,46 @@ public final class Beans {
     }
 
     /**
-     * The property chain of the longest proper prefix of the dotted {@code propName} that resolves (dropping one trailing
-     * segment at a time), followed by a placeholder leaf, or {@code null} if not even the first segment resolves. The
+     * The property chain of the longest proper prefix of the dotted {@code propName} that resolves, followed by a
+     * placeholder leaf, or {@code null} if not even the first segment resolves. The
      * placeholder makes every resolved segment an intermediate, which is what the {@code check*DottedPathMutable}
      * methods inspect.
      */
     private static List<PropInfo> resolvableDottedPrefix(final BeanInfo beanInfo, final String propName) {
-        if (propName == null) {
+        int dot = propName == null ? -1 : propName.indexOf(SK._PERIOD);
+
+        if (dot <= 0) {
             return null;
         }
 
-        for (int dot = propName.lastIndexOf(SK._PERIOD); dot > 0; dot = propName.lastIndexOf(SK._PERIOD, dot - 1)) {
-            final String prefix = propName.substring(0, dot);
-            final List<PropInfo> prefixChain;
+        // Walking backwards and resolving each successively shorter prefix copied and split a long
+        // unknown suffix quadratically. Walk only the intermediate segments, in declaration context.
+        final List<PropInfo> prefix = new ArrayList<>(3);
+        BeanInfo owner = beanInfo;
+        int start = 0;
 
-            if (prefix.indexOf(SK._PERIOD) >= 0) {
-                prefixChain = beanInfo.getPropInfoChain(prefix);
-            } else {
-                final PropInfo first = beanInfo.getPropInfo(prefix);
-                prefixChain = first == null ? java.util.Collections.emptyList() : java.util.Collections.singletonList(first);
+        while (dot >= 0 && owner != null) {
+            final PropInfo segment = owner.getPropInfo(propName.substring(start, dot));
+
+            if (segment == null) {
+                break;
             }
 
-            if (N.notEmpty(prefixChain)) {
-                final List<PropInfo> withLeaf = new ArrayList<>(prefixChain.size() + 1);
-                withLeaf.addAll(prefixChain);
-                withLeaf.add(prefixChain.get(prefixChain.size() - 1));
-                return withLeaf;
+            prefix.add(segment);
+            start = dot + 1;
+            dot = propName.indexOf(SK._PERIOD, start);
+
+            if (dot >= 0) {
+                owner = resolveSegmentBeanInfo(beanInfo, prefix, prefix.size() - 1);
             }
         }
 
-        return null;
+        if (prefix.isEmpty()) {
+            return null;
+        }
+
+        prefix.add(prefix.getLast());
+        return prefix;
     }
 
     /**
@@ -11249,16 +11184,21 @@ public final class Beans {
      */
     private static void checkInPlaceDottedPathMutable(final Object bean, final BeanInfo beanInfo, final String propName, final List<PropInfo> chain)
             throws UnsupportedOperationException {
-        checkInPlaceDottedPathMutable(bean, beanInfo, propName, chain, 0);
+        checkInPlaceDottedPathMutable(bean, beanInfo, propName, chain, 0, false);
+    }
+
+    private static boolean readsIntermediate(final List<PropInfo> chain, final boolean checkReadOnlyIntermediate) {
+        return chain.size() > 2 || (checkReadOnlyIntermediate && isReadOnlyProp(chain.getFirst()));
     }
 
     /**
      * As {@link #checkInPlaceDottedPathMutable(Object, BeanInfo, String, List)}, with the value of every segment at
      * index {@code nullFromSegment - 1} or later counted as {@code null} when {@code nullFromSegment > 0} (an earlier
-     * write of the same call clears it).
+     * write of the same call clears it). During validation of a clear, also reject a reachable read-only
+     * slot that cannot accept a missing child. Single writes check this as they walk the path.
      */
     private static void checkInPlaceDottedPathMutable(final Object bean, final BeanInfo beanInfo, final String propName, final List<PropInfo> chain,
-            final int nullFromSegment) throws UnsupportedOperationException {
+            final int nullFromSegment, final boolean checkReadOnlyIntermediate) throws UnsupportedOperationException {
         final int lastIntermediate = chain.size() - 2;
         final BeanInfo leafOwnerBeanInfo = resolveSegmentBeanInfo(beanInfo, chain, lastIntermediate);
 
@@ -11266,7 +11206,7 @@ public final class Beans {
             throw cannotSetNestedInPlace(propName, leafOwnerBeanInfo.clazz);
         }
 
-        if (lastIntermediate < 1) {
+        if (!readsIntermediate(chain, checkReadOnlyIntermediate)) {
             return;
         }
 
@@ -11291,6 +11231,11 @@ public final class Beans {
                     if (segBeanInfo != null && segBeanInfo.isImmutable) {
                         throw cannotSetNestedInPlace(propName, segBeanInfo.clazz);
                     }
+                }
+
+                if (checkReadOnlyIntermediate && isReadOnlyProp(seg)) {
+                    throw new UnsupportedOperationException(
+                            "Cannot set nested property '" + propName + "' because read-only intermediate property '" + seg.name + "' is null.");
                 }
 
                 return;
@@ -11349,15 +11294,23 @@ public final class Beans {
      * @return the writable properties
      */
     private static List<PropInfo> writablePropInfos(final BeanInfo beanInfo) {
-        final List<PropInfo> result = new ArrayList<>(beanInfo.propInfoList.size());
+        final List<PropInfo> all = beanInfo.propInfoList;
+        List<PropInfo> writable = null;
 
-        for (final PropInfo propInfo : beanInfo.propInfoList) {
-            if (!isReadOnlyProp(propInfo)) {
-                result.add(propInfo);
+        for (int i = 0, size = all.size(); i < size; i++) {
+            final PropInfo prop = all.get(i);
+
+            if (isReadOnlyProp(prop)) {
+                if (writable == null) {
+                    writable = new ArrayList<>(size - 1);
+                    writable.addAll(all.subList(0, i));
+                }
+            } else if (writable != null) {
+                writable.add(prop);
             }
         }
 
-        return result;
+        return writable == null ? all : writable;
     }
 
     private static void checkInstantiableBeanClass(final Class<?> beanClass) throws UnsupportedOperationException {
@@ -11418,7 +11371,9 @@ public final class Beans {
      *   <li>Primitive numeric types: 0</li>
      *   <li>Primitive char: {@code '\0'}</li>
      *   <li>Primitive boolean: {@code false}</li>
-     *   <li>Object references: {@code null} (except {@code Optional} and {@link com.landawn.abacus.util.u.Nullable} types, which default to their empty instance)</li>
+     *   <li>Object references default to {@code null}. Optional types, {@link com.landawn.abacus.util.u.Nullable}
+     *       and {@link Holder} default to empty instances. A collection or map writable only through its getter is
+     *       left unchanged.</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -11645,7 +11600,7 @@ public final class Beans {
         N.checkArgNotNull(beanClass, cs.beanClass);
 
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(beanClass);
-        final List<PropInfo> propInfos = resolvePropInfos(beanInfo, propNamesToFill);
+        final Iterable<PropInfo> propInfos = resolvePropInfos(beanInfo, propNamesToFill);
         checkInstantiableBeanClass(beanClass);
 
         final Object result = beanInfo.createBeanResult();
@@ -11675,7 +11630,7 @@ public final class Beans {
      * @param bean the instance (or the constructor-argument array) to write into
      * @param propInfos the already-resolved properties to fill
      */
-    private static void fillInRandomScope(final Class<?> beanClass, final Object bean, final List<PropInfo> propInfos) {
+    private static void fillInRandomScope(final Class<?> beanClass, final Object bean, final Iterable<PropInfo> propInfos) {
         final int scopeState = enterRandomScope(beanClass);
 
         try {
@@ -11686,7 +11641,7 @@ public final class Beans {
     }
 
     /**
-     * Marks {@code beanClass} as being filled on this thread. Mirrors {@link #enterDeepBean(Object)}.
+     * Marks {@code beanClass} as being filled on this thread. Mirrors {@link #enterDeepBean(Object, boolean)}.
      *
      * @param beanClass the class entering the scope
      * @return bitmask recording whether this call opened the outermost scope and whether it newly added
@@ -11765,7 +11720,8 @@ public final class Beans {
     /**
      * Creates multiple instances of the specified bean class with only the specified properties filled.
      *
-     * <p>Each instance will have the same set of properties filled but with different random values.</p>
+     * <p>Names are checked even for a zero count. Each property occurrence is filled independently
+     * in encounter order for each bean.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11814,7 +11770,7 @@ public final class Beans {
         // Resolve once, up front: with count == 0 the loop below never runs, so validating inside it would
         // let newRandomBeanList(cls, null, 0) and newRandomBeanList(cls, List.of("bogus"), 0) return an empty
         // list instead of throwing, contradicting this method's @throws.
-        final List<PropInfo> propInfos = resolvePropInfos(beanInfo, propNamesToFill);
+        final Iterable<PropInfo> propInfos = resolvePropInfos(beanInfo, propNamesToFill);
         N.checkArgNotNegative(count, cs.count);
 
         if (count == 0) {
@@ -11826,7 +11782,7 @@ public final class Beans {
         return createRandomBeanList(beanClass, beanInfo, propInfos, count);
     }
 
-    private static <T> List<T> createRandomBeanList(final Class<?> beanClass, final BeanInfo beanInfo, final List<PropInfo> propInfos, final int count) {
+    private static <T> List<T> createRandomBeanList(final Class<?> beanClass, final BeanInfo beanInfo, final Iterable<PropInfo> propInfos, final int count) {
         final List<T> resultList = new ArrayList<>(count);
         Object result = null;
 
@@ -11865,29 +11821,41 @@ public final class Beans {
      * @throws IllegalArgumentException if {@code propNamesToFill} is {@code null} or names a property that the
      *         bean class does not have or cannot write because it is read-only
      */
-    private static List<PropInfo> resolvePropInfos(final BeanInfo beanInfo, final Collection<String> propNamesToFill) throws IllegalArgumentException {
+    private static Iterable<PropInfo> resolvePropInfos(final BeanInfo beanInfo, final Collection<String> propNamesToFill) throws IllegalArgumentException {
         N.checkArgNotNull(propNamesToFill, cs.propNamesToFill);
 
-        final List<PropInfo> propInfos = new ArrayList<>(propNamesToFill.size());
+        if (N.hasCompactOccurrences(N.occurrenceSource(propNamesToFill))) {
+            final Iterable<PropInfo> repeated = repeatedAssignments(propNamesToFill, (name, ignored) -> resolveWritableProperty(beanInfo, name));
+
+            if (repeated != null) {
+                return repeated;
+            }
+        }
+
+        final List<PropInfo> propInfos = new ArrayList<>(Math.min(propNamesToFill.size(), beanInfo.propInfoList.size()));
 
         for (final String propName : propNamesToFill) {
-            final PropInfo propInfo = beanInfo.getPropInfo(propName);
-
-            if (propInfo == null) {
-                throw new IllegalArgumentException("Property: " + propName + " is not found in bean class: " + beanInfo.clazz);
-            }
-
-            if (isReadOnlyProp(propInfo)) {
-                throw new IllegalArgumentException(readOnlyPropMessage(propName, beanInfo.clazz));
-            }
-
-            propInfos.add(propInfo);
+            propInfos.add(resolveWritableProperty(beanInfo, propName));
         }
 
         return propInfos;
     }
 
-    private static void populateWithRandomValues(final Object bean, final List<PropInfo> propInfos) {
+    private static PropInfo resolveWritableProperty(final BeanInfo beanInfo, final String name) {
+        final PropInfo propInfo = beanInfo.getPropInfo(name);
+
+        if (propInfo == null) {
+            throw new IllegalArgumentException("Property: " + name + " is not found in bean class: " + beanInfo.clazz);
+        }
+
+        if (isReadOnlyProp(propInfo)) {
+            throw new IllegalArgumentException(readOnlyPropMessage(name, beanInfo.clazz));
+        }
+
+        return propInfo;
+    }
+
+    private static void populateWithRandomValues(final Object bean, final Iterable<PropInfo> propInfos) {
         final ThreadLocalRandom random = ThreadLocalRandom.current();
         Type<Object> type = null;
         Class<?> parameterClass = null;
@@ -11903,12 +11871,7 @@ public final class Beans {
             type = propInfo.type;
 
             if (String.class.equals(parameterClass)) {
-                // randomUuid(random), not Strings.uuid(): see randomUuid.
-                if (Strings.containsIgnoreCase(propName, "email")) {
-                    propValue = randomUuid(random).substring(0, 12) + "@email.com";
-                } else {
-                    propValue = randomUuid(random).substring(0, 16);
-                }
+                propValue = randomStringValue(random, Strings.containsIgnoreCase(propName, "email"));
             } else if (boolean.class.equals(parameterClass) || Boolean.class.equals(parameterClass)) {
                 propValue = random.nextBoolean();
             } else if (char.class.equals(parameterClass) || Character.class.equals(parameterClass)) {
@@ -11955,24 +11918,20 @@ public final class Beans {
         }
     }
 
-    /**
-     * A random version-4 UUID in the canonical string form of {@link java.util.UUID#randomUUID()}, drawn from
-     * {@code random}.
-     *
-     * <p>{@code UUID.randomUUID()} - which {@link Strings#uuid()} returns - draws from a shared, synchronized
-     * {@code SecureRandom}. That one call cost several times the rest of a random fill and serialized concurrent
-     * callers, while every other random value of this fill already comes from {@link ThreadLocalRandom}. The
-     * version and variant bits are set exactly as {@code UUID.randomUUID()} sets them, so the string has the same
-     * shape: 32 lowercase hex digits in 8-4-4-4-12 groups, a {@code 4} at index 14.</p>
-     *
-     * @param random the generator of the current fill
-     * @return a new random UUID string
-     */
-    private static String randomUuid(final ThreadLocalRandom random) {
-        final long mostSigBits = (random.nextLong() & ~0xF000L) | 0x4000L; // version 4
-        final long leastSigBits = (random.nextLong() & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L; // IETF variant
+    // Only the first 12 or 16 characters of a version-4 UUID are used. One draw supplies
+    // all 11 or 13 random hex digits. Keep the separators, version digit and email suffix.
+    private static String randomStringValue(final ThreadLocalRandom random, final boolean email) {
+        final char[] value = (email ? "00000000-000@email.com" : "00000000-0000-40").toCharArray();
+        long bits = random.nextLong();
 
-        return new java.util.UUID(mostSigBits, leastSigBits).toString();
+        for (int i = 0, end = email ? 12 : 16; i < end; i++) {
+            if (value[i] == '0') {
+                value[i] = "0123456789abcdef".charAt((int) bits & 0xf);
+                bits >>>= 4;
+            }
+        }
+
+        return new String(value);
     }
 
     // newRandomBean(beanClass) for a nested bean property, except that a concrete bean type which cannot be instantiated

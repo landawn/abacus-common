@@ -58,12 +58,6 @@ public class BSONObjectIdType extends AbstractType<ObjectId> {
      * Converts an {@link org.bson.types.ObjectId} to its 24-character hexadecimal string representation.
      * Delegates to {@link org.bson.types.ObjectId#toHexString()}.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code ObjectId} to convert; may be {@code null}
      * @return the 24-character lowercase hexadecimal string representing the 12-byte ObjectId,
      *         or {@code null} if {@code x} is {@code null}
@@ -78,10 +72,6 @@ public class BSONObjectIdType extends AbstractType<ObjectId> {
     /**
      * Parses a 24-character hexadecimal string and returns a new {@link org.bson.types.ObjectId}.
      * Leading and trailing whitespace is trimmed before parsing.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the 24-character hexadecimal string to parse; may be {@code null} or blank
      * @return a new {@code ObjectId} created from the hexadecimal string,

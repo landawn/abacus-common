@@ -16,30 +16,37 @@
 
 package com.landawn.abacus.util;
 
-import java.io.BufferedWriter;
-import java.io.IOException;
-import java.io.Writer;
 import java.util.AbstractList;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.RandomAccess;
 import java.util.Set;
+import java.util.Spliterator;
+import java.util.Spliterators;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.IntBinaryOperator;
+import java.util.function.IntFunction;
 import java.util.function.Predicate;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.util.If.OrElse;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.u.Optional;
@@ -48,43 +55,20 @@ import com.landawn.abacus.util.function.IntBiPredicate;
 import com.landawn.abacus.util.function.IntObjFunction;
 import com.landawn.abacus.util.function.TriFunction;
 import com.landawn.abacus.util.function.TriPredicate;
-import com.landawn.abacus.util.stream.IntStream;
-import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * A two-dimensional tabular data structure that stores values in cells identified by row and column keys,
- * providing a flexible and powerful API for working with structured data. This final class combines the
- * functionality of spreadsheets and database tables, enabling efficient manipulation, transformation,
- * and analysis of tabular data with strongly-typed row keys, column keys, and cell values.
+ * An ordered grid with unique, non-null row and column keys and nullable cell values.
+ * Keyed methods use the keys even when they are integers. Use {@link #getAt(int, int)}
+ * or {@link #setAt(int, int, Object)} for zero-based coordinates.
  *
- * <p>Sheet provides a rich set of operations for data manipulation including cell-level access, bulk
- * row/column operations, sorting, filtering, transposition, and export capabilities. It serves as a
- * bridge between raw data structures and higher-level data processing frameworks, making it ideal
- * for data analysis, reporting, and transformation scenarios.</p>
+ * <p>A sheet created from keys alone reads as all nulls. Writing a non-null cell allocates
+ * storage for its column. Other columns can stay empty until their first write.
+ * See <a href="#view-semantics">View semantics</a> for the lifetime of returned collections.</p>
  *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Two-Dimensional Structure:</b> Organizes data in a grid with row and column identifiers</li>
- *   <li><b>Strongly Typed:</b> Separate type parameters for row keys, column keys, and cell values</li>
- *   <li><b>Flexible Access:</b> Access cells by keys or indices with efficient lookup operations</li>
- *   <li><b>Rich Operations:</b> Comprehensive API for sorting, filtering, merging, and transforming data</li>
- *   <li><b>Stream Integration:</b> Full support for functional programming with Stream operations</li>
- *   <li><b>Export Capabilities:</b> Convert to arrays, datasets, and formatted output</li>
- *   <li><b>Immutability Support:</b> In-place freeze functionality for preventing further structural or cell updates</li>
- *   <li><b>Memory Efficient:</b> Optimized internal storage with column-wise organization</li>
- * </ul>
- *
- * <p><b>Common Use Cases:</b></p>
- * <ul>
- *   <li><b>Data Analysis:</b> Statistical analysis and data exploration with tabular structures</li>
- *   <li><b>Report Generation:</b> Creating formatted reports and pivot tables</li>
- *   <li><b>Data Transformation:</b> ETL operations, data cleaning, and format conversion</li>
- *   <li><b>Configuration Management:</b> Structured configuration data with key-value mappings</li>
- *   <li><b>Matrix Operations:</b> Mathematical operations on two-dimensional data</li>
- *   <li><b>Spreadsheet-like Operations:</b> Programmatic spreadsheet functionality</li>
- *   <li><b>Database Result Processing:</b> In-memory manipulation of query results</li>
- * </ul>
+ * <p>Display methods leave the destination open. When a directly supplied
+ * {@link java.io.PrintWriter} or {@link java.io.PrintStream} reports an error,
+ * including one set before printing, they throw {@link UncheckedIOException}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -132,58 +116,32 @@ import com.landawn.abacus.util.stream.Stream;
  * // clone(true) already returns a frozen copy
  * }</pre>
  *
- * <p><b>Data Organization:</b></p>
- * <ul>
- *   <li><b>Row Keys (R):</b> Unique identifiers for rows, can be any type</li>
- *   <li><b>Column Keys (C):</b> Unique identifiers for columns, can be any type</li>
- *   <li><b>Cell Values (V):</b> Data stored in cells, can be any type including {@code null}</li>
- *   <li><b>Internal Storage:</b> Column-wise organization for memory efficiency</li>
- * </ul>
- *
- * <p><b>Factory Methods:</b></p>
- * <ul>
- *   <li>{@link #empty()} - Create an empty sheet</li>
- *   <li>{@link #rows(Collection, Collection, Object[][])} - Create from row-wise data</li>
- *   <li>{@link #columns(Collection, Collection, Object[][])} - Create from column-wise data</li>
- *   <li>Constructors for various initialization scenarios</li>
- * </ul>
- *
- * <p><b>Access Patterns:</b></p>
- * <ul>
- *   <li><b>By Keys:</b> {@code get(rowKey, columnKey)}, {@code set(rowKey, columnKey, value)}</li>
- *   <li><b>By Indices:</b> {@code getAt(rowIndex, columnIndex)}, {@code setAt(rowIndex, columnIndex, value)}</li>
- *   <li><b>By Point:</b> {@code get(point)}, {@code set(point, value)} for coordinate-based access</li>
- *   <li><b>Bulk Access:</b> {@code rowValues()}, {@code columnValues()}, {@code setRow()}, {@code setColumn()}</li>
- * </ul>
- *
- * <p><b>Stream Operations:</b></p>
- * <ul>
- *   <li><b>Horizontal Streaming:</b> {@code rowMajorStream()}, {@code rowMajorCells()} - Row-by-row processing</li>
- *   <li><b>Vertical Streaming:</b> {@code columnMajorStream()}, {@code columnMajorCells()} - Column-by-column processing</li>
- *   <li><b>Row Streaming:</b> {@code rowStreams()}, {@code rows()} - Stream of rows</li>
- *   <li><b>Column Streaming:</b> {@code columnStreams()}, {@code columns()} - Stream of columns</li>
- * </ul>
- *
  * <p><b>Performance Characteristics:</b></p>
  * <ul>
- *   <li>Cell access: O(1) average time with hash-based key lookup</li>
- *   <li>Reading or writing a whole row/column: O(n) where n is the number of cells in that row/column</li>
+ *   <li>Keyed access takes constant time on average. The first non-null write reserves one slot
+ *       per column and allocates one column of cells. Each additional column costs O(r) on first use.</li>
+ *   <li>Reading a row or column takes time linear in its length. Replacing a row also incurs the
+ *       first-write cost for any newly populated columns.</li>
  *   <li>Adding a row/column at a position, or removing one, also re-indexes every later row/column key, and
  *       row insertion/removal shifts every column's tail: O(r × c) in the worst case, so removing many rows
  *       one at a time from the front is quadratic. Appending at the end, or removing from the end, is cheap.</li>
- *   <li>Sorting: O(n log n) where n depends on the sort dimension</li>
- *   <li>Memory usage: O(r × c) where r is rows and c is columns</li>
- *   <li>Column-wise storage provides cache-friendly access patterns</li>
+ *   <li>Renaming a key or swapping columns takes constant time on average. A row swap also exchanges one pair
+ *       of values in each initialized column. Moves shift the intervening keys and their associated data.</li>
+ *   <li>Shifting a large fraction of an axis or sorting its keys into a new order builds a reusable
+ *       list of positions. Appends, removals from the end, swaps and renames need no such list.</li>
+ *   <li>Sorting an axis of length n takes O(n log n) comparisons plus the cost of moving the data.</li>
+ *   <li>For r rows, c columns and k allocated columns, storage is O(r + c + r &times; k).
+ *       Array and Dataset exports materialize the full grid. Kryo serialization retains the
+ *       dense format expected by older readers.</li>
  * </ul>
  *
  * <p><b>Thread Safety and Mutation During Calls:</b>
- * Sheet instances are <b>not thread-safe</b>. A {@code Sheet} instance must not be modified while one of its
+ * Sheet instances are <b>not thread-safe</b>. Unless a method explicitly permits a callback to write values, a {@code Sheet} instance must not be modified while one of its
  * instance methods is executing on it - neither re-entrantly from a callback passed to that method nor
- * concurrently from another thread - nor while a lazy stream obtained from it is being traversed. Input
- * collections or maps passed to its methods (such as {@code setRow}, {@code addRow}, {@code setColumn},
- * {@code addColumn}, or key-selection methods, including live views backed by this sheet) are not defensively
- * snapshotted and must not be modified during the call either. None of this is checked: otherwise, unexpected
- * behavior or results may happen. For concurrent access:</p>
+ * concurrently from another thread - nor while a lazy stream obtained from it is being traversed.
+ * Do not modify input collections during a call. You may pass this sheet's live row and column
+ * values to {@code setRow}, {@code setColumn}, {@code addRow} and {@code addColumn}.
+ * These methods preserve the input values even when the source and destination overlap.</p>
  * <ul>
  *   <li>Use external synchronization for write operations</li>
  *   <li>Read operations can be safely performed concurrently if no writes occur: the key-to-index maps that back
@@ -195,26 +153,11 @@ import com.landawn.abacus.util.stream.Stream;
  * <p><b>Memory Management:</b></p>
  * <ul>
  *   <li>Use {@link #trimToSize()} to reduce memory footprint after bulk operations</li>
- *   <li>Use {@link #clear()} to release references held by cells while preserving keys and allocated storage</li>
+ *   <li>Use {@link #clear()} to release cell storage while preserving the row and column keys</li>
+ *   <li>A column needs no cell storage until its first non-null value. After individual cells are cleared,
+ *       {@link #trimToSize()} releases the storage of any columns that are now entirely null.</li>
  *   <li>Use {@link #copy()} for an independent structure or {@link #clone(boolean)} for a deep copy when Kryo is available</li>
  *   <li>Cell values are stored as object references; primitive values are boxed</li>
- * </ul>
- *
- * <p><b>Integration Points:</b></p>
- * <ul>
- *   <li><b>{@link Dataset}:</b> Convert a Sheet to a Dataset for advanced data processing</li>
- *   <li><b>{@link Stream}:</b> Functional programming operations on sheet data</li>
- *   <li><b>Arrays:</b> Export to 2D arrays for mathematical operations</li>
- *   <li><b>Collections Framework:</b> Maps and lists for row/column access</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use meaningful row and column key types for better code readability</li>
- *   <li>Freeze sheets when sharing between components to prevent accidental modifications</li>
- *   <li>Use appropriate value types for better memory efficiency and type safety</li>
- *   <li>Consider using streaming operations for large datasets to manage memory</li>
- *   <li>Use bulk operations instead of cell-by-cell modifications for better performance</li>
  * </ul>
  *
  * <p><b>Naming Conventions:</b></p>
@@ -320,27 +263,492 @@ import com.landawn.abacus.util.stream.Stream;
 public final class Sheet<R, C, V> implements Cloneable {
 
     /**
-     * The shared Kryo parser used by {@link #clone(boolean)} for deep copying, or {@code null} if Kryo is unavailable:
-     * either the Kryo library is not on the classpath, or it is present but failed to initialize.
+     * One key instance per position serves both traversal and lookup. In particular an array key
+     * returned by a cell must be the same array accepted by get(), even after deserialization.
+     * Keep the index and order together so each structural operation updates only its affected range.
      */
-    static final KryoParser kryoParser = RowDataset.newCloneParser();
+    private static final class Axis<K> extends AbstractSet<K> {
+        private final ArrayList<K> order;
+        // Positions use cached Integers until movement requires a mutable index.
+        private final Map<K, Number> indexes;
 
-    private static <K> Set<K> newKeySet(final Collection<? extends K> keys) {
-        return keys == null ? new LinkedHashSet<>() : new LinkedHashSet<>(keys);
+        // When present, each entry is the same MutableInt held by the key map.
+        private ArrayList<MutableInt> orderedPositions;
+        private int modCount;
+
+        // A collection copier such as Kryo constructs the empty set and repopulates it via add().
+        @SuppressWarnings("unused")
+        Axis() {
+            order = new ArrayList<>();
+            indexes = new HashMap<>();
+        }
+
+        private Axis(final int expected) {
+            order = new ArrayList<>(expected);
+            indexes = N.newHashMap(expected);
+        }
+
+        Axis(final Collection<? extends K> keys, final boolean rows) {
+            // Even a lazy Set can begin with a null key. Only our own validated axes
+            // can safely use their full size before the first key has been inspected.
+            this(keys == null ? 0 : keys instanceof Axis<?> ? keys.size() : Math.min(keys.size(), 65536));
+
+            addAllValidated(keys, rows);
+        }
+
+        void addAllValidated(final Collection<? extends K> keys, final boolean rows) {
+            if (keys != null) {
+                order.ensureCapacity(keys instanceof Axis<?> ? keys.size() : Math.min(keys.size(), 65536));
+                for (final K key : keys) {
+                    N.checkArgument(key != null, rows ? "Row key cannot be null" : "Column key cannot be null");
+                    if (!add(key)) {
+                        throw new IllegalArgumentException(rows ? "Duplicate row keys are not allowed" : "Duplicate column keys are not allowed");
+                    }
+                }
+            }
+        }
+
+        private record Selection<K>(Axis<K> axis, boolean hasDuplicate, boolean sizeMismatch) {
+        }
+
+        private Selection<K> select(final Collection<K> requested, final boolean rows) {
+            final int reported = requested.size();
+            final Axis<K> selected = new Axis<>(Math.min(Math.max(reported, 0), 65536));
+            final Iterator<K> keys = requested.iterator();
+            boolean hasDuplicate = false;
+            long count = 0;
+            while (keys.hasNext()) {
+                final K key = keys.next();
+                final Number position = indexes.get(key);
+                if (position == null) {
+                    throw missingSelection(key, keys, reported, this, rows);
+                }
+
+                // Track duplicates and actual iterated count explicitly instead of relying on
+                // selected.size() != requested.size(), which fails when size() disagrees with iterator().
+                // Missing keys on either axis still take precedence over duplicate/count diagnostics.
+                count++;
+                if (!selected.add(keyAt(position.intValue()))) {
+                    hasDuplicate = true;
+                }
+            }
+            return new Selection<>(selected, hasDuplicate, count != reported);
+        }
+
+        private int indexOf(final Object key) {
+            final Number position = indexes.get(key);
+            return position == null ? -1 : position.intValue();
+        }
+
+        // Only immutable scalar keys can bypass lookup during display. A user key
+        // may have changed its hash since insertion, or throw during validation.
+        private boolean hasScalarKeys() {
+            for (int i = 0, size = order.size(); i < size; i++) {
+                if (!N.isBuiltinScalar(order.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private int indexFor(final K key, final boolean rows) {
+            final int index = indexOf(key);
+            if (index < 0) {
+                throw new IllegalArgumentException((rows ? "No row found by key: " : "No column found by key: ") + keyToString(key));
+            }
+            return index;
+        }
+
+        // Validate even on an empty grid. A short selection needs no axis-sized scratch storage.
+        private int[] sortIndexes(final Collection<K> keys, final boolean rows) {
+            if (keys == null || (keys.isEmpty() && !isEmpty())) {
+                throw new IllegalArgumentException("The specified '" + (rows ? "rowKeysToSort" : "columnKeysToSort") + "' can't be null or empty");
+            }
+
+            final int requested = keys.size();
+            final int[] result = new int[Math.min(requested, size())];
+            // A handful of selected keys need not allocate one bit for every key in a very large axis.
+            final BitSet seen = result.length > 32 || (result.length > 8 && size() <= 1024) ? new BitSet(size()) : null;
+            int count = 0;
+            for (final K key : keys) {
+                final int index = indexFor(key, rows);
+                if (seen == null ? containsIndex(result, count, index) : seen.get(index)) {
+                    throw new IllegalArgumentException((rows ? "Duplicate row key: " : "Duplicate column key: ") + keyToString(key));
+                }
+                if (seen != null) {
+                    seen.set(index);
+                }
+                checkValueCount(count < result.length);
+                result[count++] = index;
+            }
+            checkValueCount(count == requested);
+            return result;
+        }
+
+        private static boolean containsIndex(final int[] indexes, final int count, final int index) {
+            for (int i = 0; i < count; i++) {
+                if (indexes[i] == index) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public int size() {
+            return order.size();
+        }
+
+        @Override
+        public boolean contains(final Object key) {
+            return indexes.containsKey(key);
+        }
+
+        @Override
+        public Iterator<K> iterator() {
+            // ArrayList.set() would miss swaps and renames, while ArrayList.trimToSize()
+            // would invalidate a reader even though it changes no keys on a frozen sheet.
+            return new Iterator<>() {
+                private final int expectedModCount = modCount;
+                private int cursor;
+
+                @Override
+                public boolean hasNext() {
+                    return cursor < order.size();
+                }
+
+                @Override
+                public K next() {
+                    if (modCount != expectedModCount) {
+                        throw new ConcurrentModificationException();
+                    }
+                    if (!hasNext()) {
+                        throw new NoSuchElementException();
+                    }
+                    return order.get(cursor++);
+                }
+            };
+        }
+
+        @Override
+        public Spliterator<K> spliterator() {
+            return Spliterators.spliterator(this, Spliterator.DISTINCT | Spliterator.ORDERED);
+        }
+
+        @Override
+        public Object[] toArray() {
+            return order.toArray();
+        }
+
+        @Override
+        public <T> T[] toArray(final T[] target) {
+            return order.toArray(target);
+        }
+
+        @Override
+        public boolean add(final K key) {
+            final int index = size();
+            // Keep the normal Integer cache for small, append-only sheets. Beyond
+            // that range a MutableInt costs the same and can later be moved in place.
+            if (index < 128 && orderedPositions == null) {
+                if (indexes.putIfAbsent(key, index) != null) {
+                    return false;
+                }
+            } else {
+                final MutableInt position = MutableInt.of(index);
+                if (indexes.putIfAbsent(key, position) != null) {
+                    return false;
+                }
+                if (orderedPositions != null) {
+                    orderedPositions.add(position);
+                }
+            }
+            order.add(key);
+            modCount++;
+            return true;
+        }
+
+        K keyAt(final int index) {
+            return order.get(index);
+        }
+
+        void insert(final int index, final K key) {
+            if (index == size()) {
+                if (!add(key)) {
+                    throw new IllegalArgumentException("Duplicate key: " + keyToString(key));
+                }
+                return;
+            }
+
+            final ArrayList<MutableInt> shifted = positionsForShift(index, size(), 1);
+            final MutableInt position = MutableInt.of(index);
+            if (indexes.putIfAbsent(key, position) != null) {
+                throw new IllegalArgumentException("Duplicate key: " + keyToString(key));
+            }
+
+            order.add(index, key);
+            shifted.add(shifted == orderedPositions ? index : 0, position);
+            reindex(shifted, index, size());
+        }
+
+        void removeAt(final int index) {
+            if (index == size() - 1) {
+                indexes.remove(keyAt(index));
+                order.remove(index);
+                if (orderedPositions != null) {
+                    orderedPositions.remove(index);
+                }
+                modCount++;
+                return;
+            }
+
+            final ArrayList<MutableInt> shifted = positionsForShift(index, size(), 0);
+            indexes.remove(keyAt(index));
+            order.remove(index);
+            shifted.remove(shifted == orderedPositions ? index : 0);
+            reindex(shifted, index, size());
+        }
+
+        void move(final int from, final int to) {
+            if (Math.abs(from - to) == 1) {
+                swap(from, to);
+                return;
+            }
+
+            final int start = Math.min(from, to);
+            final int end = Math.max(from, to) + 1;
+            final ArrayList<MutableInt> shifted = positionsForShift(start, end, 0);
+            final int offset = shifted == orderedPositions ? 0 : start;
+            moveElement(order, from, to);
+            moveElement(shifted, from - offset, to - offset);
+            reindex(shifted, start, end);
+        }
+
+        private MutableInt positionAt(final int index) {
+            if (orderedPositions != null) {
+                return orderedPositions.get(index);
+            }
+
+            final K key = keyAt(index);
+            if (indexes.get(key) instanceof MutableInt current) {
+                return current;
+            }
+
+            final MutableInt position = MutableInt.of(index);
+            indexes.put(key, position);
+            return position;
+        }
+
+        // Resolve every position before committing changes. A failed lookup then
+        // leaves the order and all cell values intact. For a short shift on a long
+        // axis, collect only the affected positions. Otherwise return the full index
+        // so each move sees the actual tail length and needs no temporary sublist.
+        private ArrayList<MutableInt> positionsForShift(final int start, final int end, final int extra) {
+            if (orderedPositions == null && end - start <= size() / 4) {
+                final ArrayList<MutableInt> positions = new ArrayList<>(end - start + extra);
+                for (int i = start; i < end; i++) {
+                    positions.add(positionAt(i));
+                }
+                return positions;
+            }
+
+            prepareForMoves(extra);
+            return orderedPositions;
+        }
+
+        private void prepareForMoves(final int extra) {
+            if (orderedPositions == null) {
+                final ArrayList<MutableInt> positions = new ArrayList<>(size() + extra);
+                N.fill(positions, 0, size(), null);
+                for (final Map.Entry<K, Number> entry : indexes.entrySet()) {
+                    final Number index = entry.getValue();
+                    final MutableInt position;
+                    if (index instanceof MutableInt current) {
+                        position = current;
+                    } else {
+                        position = MutableInt.of(index.intValue());
+                        entry.setValue(position);
+                    }
+                    positions.set(position.intValue(), position);
+                }
+                orderedPositions = positions;
+            }
+        }
+
+        private void reindex(final ArrayList<MutableInt> shifted, final int start, final int end) {
+            modCount++;
+            final int offset = shifted == orderedPositions ? 0 : start;
+            for (int i = start; i < end; i++) {
+                shifted.get(i - offset).setValue(i);
+            }
+        }
+
+        void swap(final int a, final int b) {
+            final MutableInt first = positionAt(a);
+            final MutableInt second = positionAt(b);
+            if (orderedPositions != null) {
+                Collections.swap(orderedPositions, a, b);
+            }
+            first.setValue(b);
+            second.setValue(a);
+            Collections.swap(order, a, b);
+            modCount++;
+        }
+
+        void rename(final int index, final K replacement) {
+            final K previous = keyAt(index);
+            final Number position = indexes.remove(previous);
+            try {
+                indexes.put(replacement, position);
+            } catch (final Throwable failure) {
+                indexes.put(previous, position);
+                throw failure;
+            }
+            order.set(index, replacement);
+            modCount++;
+        }
+
+        void trimToSize() {
+            order.trimToSize();
+            if (orderedPositions != null) {
+                orderedPositions.trimToSize();
+            }
+        }
+
+        Number[] positions() {
+            if (orderedPositions != null) {
+                return orderedPositions.toArray(new Number[size()]);
+            }
+            final Number[] result = new Number[size()];
+            for (final Number position : indexes.values()) {
+                result[position.intValue()] = position;
+            }
+            return result;
+        }
+
+        void reorderCycle(final Number[] positions, final int start) {
+            rotateCycle(order, positions, start);
+            rotateCycle(orderedPositions, positions, start);
+            modCount++;
+
+            // Read each source index before committing the new one. A visited
+            // position can then be cleared directly in the permutation.
+            int index = start;
+            do {
+                final int source = positions[index].intValue();
+                orderedPositions.get(index).setValue(index);
+                positions[index] = null;
+                index = source;
+            } while (index != start);
+        }
     }
 
-    private final Set<R> _rowKeySet; //NOSONAR
+    // Bulk shifts are faster than individual writes until they copy a long untouched tail twice.
+    private static <E> void moveElement(final List<E> list, final int from, final int to) {
+        final int distance = Math.abs(to - from);
+        final int tail = list.size() - 1 - Math.max(from, to);
+        if (distance > 32 && tail < 16L * distance) {
+            list.add(to, list.remove(from));
+            return;
+        }
 
-    private final Set<C> _columnKeySet; //NOSONAR
+        final E value = list.get(from);
+        final int step = from < to ? 1 : -1;
+        for (int i = from; i != to; i += step) {
+            list.set(i, list.get(i + step));
+        }
+        list.set(to, value);
+    }
 
-    // Indexes and exposed key sets must share standard Java key equality, including array identity.
-    private volatile BiMap<R, Integer> _rowKeyIndexMap; //NOSONAR
+    private final Axis<R> _rowKeySet; //NOSONAR
 
-    private volatile BiMap<C, Integer> _columnKeyIndexMap; //NOSONAR
+    private final Axis<C> _columnKeySet; //NOSONAR
 
-    private List<List<V>> _columnList; //NOSONAR
+    // These fields match the original Kryo field order and types. Only the key sets are authoritative.
+    // Earlier readers already rebuild null indexes. Reusing old, separately deserialized index keys
+    // would make a key returned by rowKeySet() unusable when equality is based on identity.
+    static final class KryoFields<R, C, V> {
+        Set<R> _rowKeySet;
+        Set<C> _columnKeySet;
+        @SuppressWarnings("unused")
+        private BiMap<R, Integer> _rowKeyIndexMap;
+        @SuppressWarnings("unused")
+        private BiMap<C, Integer> _columnKeyIndexMap;
+        List<List<V>> _columnList;
+        private boolean _isInitialized;
+        private boolean _isFrozen;
 
-    private boolean _isInitialized = false; //NOSONAR
+        KryoFields() {
+            // Kryo fills these fields directly.
+        }
+
+        KryoFields(final Sheet<R, C, V> sheet, final boolean references) {
+            _rowKeySet = new LinkedHashSet<>(sheet._rowKeySet);
+            _columnKeySet = new LinkedHashSet<>(sheet._columnKeySet);
+            boolean hasNull = false;
+            boolean hasNonNull = false;
+            if (sheet._columnList != null) {
+                for (int i = 0, len = sheet._columnList.size(); i < len; i++) {
+                    if (sheet._columnList.get(i) == null) {
+                        hasNull = true;
+                    } else {
+                        hasNonNull = true;
+                    }
+                    if (hasNull && hasNonNull) {
+                        break;
+                    }
+                }
+            }
+
+            if (!hasNonNull) {
+                // Collapse a non-null _columnList whose slots are all null (or empty) to the
+                // uninitialized wire layout so sparse sheets avoid materializing an r x c null grid.
+                _columnList = null;
+                _isInitialized = false;
+            } else {
+                _isInitialized = true;
+                if (hasNull) {
+                    // Previous readers expect one mutable list per column. Reuse a single
+                    // blank column only when Kryo writes each occurrence independently.
+                    _columnList = new ArrayList<>(sheet._columnList);
+                    List<V> empty = null;
+                    for (int i = 0; i < _columnList.size(); i++) {
+                        if (_columnList.get(i) == null) {
+                            if (empty == null || references) {
+                                empty = nullList(sheet.rowCount());
+                            }
+                            _columnList.set(i, empty);
+                        }
+                    }
+                } else {
+                    _columnList = sheet._columnList;
+                }
+            }
+            _isFrozen = sheet._isFrozen;
+        }
+
+        Sheet<R, C, V> restoreInto(final Sheet<R, C, V> result) {
+            result._rowKeySet.addAllValidated(_rowKeySet, true);
+            result._columnKeySet.addAllValidated(_columnKeySet, false);
+            if (_isInitialized) {
+                for (int i = 0; i < _columnList.size(); i++) {
+                    final List<V> column = _columnList.get(i);
+                    if (!N.allNull(column)) {
+                        result.columnsForWrite().set(i, column);
+                    }
+                }
+            }
+            result._isFrozen = _isFrozen;
+            return result;
+        }
+    }
+
+    // No list means all cells are null. A null slot means the same for one column.
+    // A materialized column always has one value per row outside structural edits.
+    private ArrayList<List<V>> _columnList; //NOSONAR
+
+    // Only writes that can install a column can make a previously skipped position visible.
+    private transient int columnStorageVersion;
 
     private boolean _isFrozen = false; //NOSONAR
 
@@ -395,23 +803,22 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #columns(Collection, Collection, Object[][])
      */
     public Sheet(final Collection<R> rowKeySet, final Collection<C> columnKeySet) throws IllegalArgumentException {
-        N.checkArgument(!N.anyNull(rowKeySet), "Row key cannot be null");
-        final Set<R> validatedRowKeys = newKeySet(rowKeySet);
-        N.checkArgument(rowKeySet == null || validatedRowKeys.size() == rowKeySet.size(), "Duplicate row keys are not allowed");
-        N.checkArgument(!N.anyNull(columnKeySet), "Column key cannot be null");
-        final Set<C> validatedColumnKeys = newKeySet(columnKeySet);
-        N.checkArgument(columnKeySet == null || validatedColumnKeys.size() == columnKeySet.size(), "Duplicate column keys are not allowed");
+        _rowKeySet = new Axis<>(rowKeySet, true);
+        _columnKeySet = new Axis<>(columnKeySet, false);
+    }
 
-        _rowKeySet = validatedRowKeys;
-        _columnKeySet = validatedColumnKeys;
-
-        // Build the key -> index maps here rather than on first keyed access. They used to be built lazily by
-        // getRowIndex()/getColumnIndex()/initIndexMap(), which run on READ paths (rowValues, columnValues, the
-        // cell streams) and assign the field before filling it - so two threads reading a frozen Sheet that had
-        // never been written to could see a half-built map and fail with "No row found by key" for a key that
-        // exists, contradicting the class contract that concurrent reads are safe. Every keyed operation needs
-        // the maps anyway, and building them is O(rows + columns).
-        initIndexMap();
+    private Sheet(final Sheet<R, C, V> source, final Collection<R> rows, final Collection<C> columns) {
+        final Axis.Selection<R> selectedRows = source._rowKeySet.select(rows, true);
+        final Axis.Selection<C> selectedColumns = source._columnKeySet.select(columns, false);
+        if (selectedRows.hasDuplicate()) {
+            throw new IllegalArgumentException("Duplicate row keys are not allowed");
+        }
+        if (selectedColumns.hasDuplicate()) {
+            throw new IllegalArgumentException("Duplicate column keys are not allowed");
+        }
+        checkValueCount(!selectedRows.sizeMismatch() && !selectedColumns.sizeMismatch());
+        _rowKeySet = selectedRows.axis();
+        _columnKeySet = selectedColumns.axis();
     }
 
     /**
@@ -464,24 +871,24 @@ public final class Sheet<R, C, V> implements Cloneable {
                 N.checkArgument(e.length == columnLength, "The length of row is not equal to size of column key set");
             }
 
-            _columnList = new ArrayList<>(columnLength);
-
             for (int i = 0; i < columnLength; i++) {
-                final List<V> column = new ArrayList<>(rowLength);
-
-                for (int j = 0; j < rowLength; j++) {
-                    column.add(rows[j][i]);
+                int first = 0;
+                while (first < rowLength && rows[first][i] == null) {
+                    first++;
                 }
-
-                _columnList.add(column);
+                if (first < rowLength) {
+                    final List<V> column = new ArrayList<>(rowLength);
+                    N.fill(column, 0, first, null);
+                    for (int j = first; j < rowLength; j++) {
+                        column.add(rows[j][i]);
+                    }
+                    columnsForWrite().set(i, column);
+                }
             }
-
-            _isInitialized = true;
         }
     }
 
-    @SuppressWarnings("rawtypes")
-    private static final Sheet EMPTY_SHEET = new Sheet<>(N.emptyList(), N.emptyList(), new Object[0][0]);
+    private static final Sheet<?, ?, ?> EMPTY_SHEET = new Sheet<>();
 
     static {
         EMPTY_SHEET.freeze();
@@ -508,7 +915,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #freeze()
      */
     public static <R, C, V> Sheet<R, C, V> empty() {
-        return EMPTY_SHEET;
+        return (Sheet<R, C, V>) EMPTY_SHEET;
     }
 
     /**
@@ -595,30 +1002,28 @@ public final class Sheet<R, C, V> implements Cloneable {
         if (N.notEmpty(rows)) {
             N.checkArgument(rows.size() == rowLength, "The size of row collection is not equal to size of row key set"); //NOSONAR
 
-            for (final Collection<? extends V> e : rows) {
-                N.checkArgument(e != null, "Row cannot be null");
-                N.checkArgument(e.size() == columnLength, "The size of row is not equal to size of column key set");
-            }
-
-            instance._columnList = new ArrayList<>(columnLength);
-
-            for (int i = 0; i < columnLength; i++) {
-                instance._columnList.add(new ArrayList<>(rowLength));
-            }
-
+            int rowIndex = 0;
             for (final Collection<? extends V> row : rows) {
-                final Iterator<? extends V> iter = row.iterator();
-
-                for (int i = 0; i < columnLength; i++) {
-                    instance._columnList.get(i).add(iter.next());
+                checkValueCount(rowIndex < rowLength);
+                N.checkArgument(row != null, "Row cannot be null");
+                N.checkArgument(row.size() == columnLength, "The size of row is not equal to size of column key set");
+                final List<? extends V> copies = InternalUtil.copiesList(row);
+                if (copies == null || !N.allNull(copies)) {
+                    final Iterator<? extends V> iter = row.iterator();
+                    for (int i = 0; i < columnLength; i++) {
+                        final V value = nextValue(iter);
+                        if (value != null) {
+                            instance.setValue(rowIndex, i, value);
+                        }
+                    }
+                    checkValueCount(!iter.hasNext());
                 }
+                rowIndex++;
             }
-
-            instance._isInitialized = true;
+            checkValueCount(rowIndex == rowLength);
         }
 
         return instance;
-
     }
 
     /**
@@ -670,19 +1075,14 @@ public final class Sheet<R, C, V> implements Cloneable {
                 N.checkArgument(e.length == rowLength, "The length of column is not equal to size of row key set");
             }
 
-            instance._columnList = new ArrayList<>(columnLength);
-
-            for (final V[] column : columns) {
-                final List<V> col = new ArrayList<>(rowLength);
-
-                for (int j = 0; j < rowLength; j++) {
-                    col.add(column[j]);
+            for (int i = 0; i < columnLength; i++) {
+                final V[] values = columns[i];
+                if (!N.allNull(values)) {
+                    final List<V> column = new ArrayList<>(rowLength);
+                    N.copyArrayElements(values, 0, rowLength, column);
+                    instance.columnsForWrite().set(i, column);
                 }
-
-                instance._columnList.add(col);
             }
-
-            instance._isInitialized = true;
         }
 
         return instance;
@@ -732,21 +1132,56 @@ public final class Sheet<R, C, V> implements Cloneable {
         if (N.notEmpty(columns)) {
             N.checkArgument(columns.size() == columnLength, "The size of column collection is not equal to size of column key set");
 
-            for (final Collection<? extends V> e : columns) {
-                N.checkArgument(e != null, "Column cannot be null");
-                N.checkArgument(e.size() == rowLength, "The size of column is not equal to size of row key set");
-            }
-
-            instance._columnList = new ArrayList<>(columnLength);
-
+            int columnIndex = 0;
             for (final Collection<? extends V> column : columns) {
-                instance._columnList.add(new ArrayList<>(column));
+                checkValueCount(columnIndex < columnLength);
+                N.checkArgument(column != null, "Column cannot be null");
+                N.checkArgument(column.size() == rowLength, "The size of column is not equal to size of row key set");
+                final List<V> values = copyColumn(column, rowLength);
+                if (values != null) {
+                    instance.columnsForWrite().set(columnIndex, values);
+                }
+                columnIndex++;
             }
-
-            instance._isInitialized = true;
+            checkValueCount(columnIndex == columnLength);
         }
 
         return instance;
+    }
+
+    // A collection can report the correct size yet yield a different number of
+    // values. Reject both truncation and silent padding of a row or column.
+    private static void checkValueCount(final boolean matches) {
+        if (!matches) {
+            throw new IllegalArgumentException("The number of values does not match the sheet dimension");
+        }
+    }
+
+    private static <T> T nextValue(final Iterator<? extends T> values) {
+        checkValueCount(values.hasNext());
+        return values.next();
+    }
+
+    // Take a snapshot before publishing anything. A view can read from the very column being replaced.
+    private static <V> List<V> copyColumn(final Collection<? extends V> values, final int size) {
+        final List<? extends V> copies = InternalUtil.copiesList(values);
+        if (copies != null) {
+            if (copies.isEmpty() || copies.getFirst() == null) {
+                return null;
+            }
+            final List<V> column = new ArrayList<>(size);
+            N.fill(column, 0, size, copies.getFirst());
+            return column;
+        }
+        // Ordinary lists have a reliable size. A blank column needs no storage,
+        // including the temporary array that ArrayList(Collection) would allocate.
+        if (InternalUtil.isIndexReadable(values) || values.getClass() == LinkedList.class) {
+            return N.allNull(values) ? null : new ArrayList<>(values);
+        }
+
+        final List<V> copy = new ArrayList<>(values);
+        checkValueCount(copy.size() == size);
+        return N.allNull(copy) ? null : copy;
     }
 
     /**
@@ -845,17 +1280,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #get(Object, Object)
      */
     public boolean isNull(final R rowKey, final C columnKey) throws IllegalArgumentException {
-        if (_isInitialized) {
-            final int rowIndex = getRowIndex(rowKey);
-            final int columnIndex = getColumnIndex(columnKey);
-
-            return _columnList.get(columnIndex).get(rowIndex) == null;
-        } else {
-            checkRowKey(rowKey);
-            checkColumnKey(columnKey);
-
-            return true;
-        }
+        return get(rowKey, columnKey) == null;
     }
 
     /**
@@ -883,14 +1308,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #getAt(int, int)
      */
     public boolean isNullAt(final int rowIndex, final int columnIndex) throws IndexOutOfBoundsException {
-        checkRowIndex(rowIndex);
-        checkColumnIndex(columnIndex);
-
-        if (_isInitialized) {
-            return _columnList.get(columnIndex).get(rowIndex) == null;
-        } else {
-            return true;
-        }
+        return getAt(rowIndex, columnIndex) == null;
     }
 
     /**
@@ -949,17 +1367,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     @MayReturnNull
     public V get(final R rowKey, final C columnKey) throws IllegalArgumentException {
-        if (_isInitialized) {
-            final int rowIndex = getRowIndex(rowKey);
-            final int columnIndex = getColumnIndex(columnKey);
-
-            return _columnList.get(columnIndex).get(rowIndex);
-        } else {
-            checkRowKey(rowKey);
-            checkColumnKey(columnKey);
-
-            return null;
-        }
+        return getValue(getRowIndex(rowKey), getColumnIndex(columnKey));
     }
 
     /**
@@ -993,11 +1401,7 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkRowIndex(rowIndex);
         checkColumnIndex(columnIndex);
 
-        if (_isInitialized) {
-            return _columnList.get(columnIndex).get(rowIndex);
-        } else {
-            return null;
-        }
+        return getValue(rowIndex, columnIndex);
     }
 
     /**
@@ -1062,26 +1466,14 @@ public final class Sheet<R, C, V> implements Cloneable {
     public V set(final R rowKey, final C columnKey, final V value) throws IllegalStateException, IllegalArgumentException {
         checkFrozen();
 
-        final int rowIndex = getRowIndex(rowKey);
-        final int columnIndex = getColumnIndex(columnKey);
-
-        if (!_isInitialized && value == null) {
-            return null;
-        }
-
-        init();
-
-        // setValue, not set(int, int, V): the coordinates came from the key maps, so they are already
-        // in range, and checkFrozen()/init() have already run. Delegating to the public overload would
-        // repeat all four checks on every call.
-        return setValue(rowIndex, columnIndex, value);
+        return setValue(getRowIndex(rowKey), getColumnIndex(columnKey), value);
     }
 
     /**
      * Stores {@code value} at an already-validated position and returns the value it replaced.
      *
-     * <p>Callers must have run {@link #checkFrozen()}, validated both coordinates and called {@link #init()}
-     * beforehand; this method performs no checks of its own.</p>
+     * <p>Callers must have checked the frozen state and validated both coordinates.
+     * Only a non-null write needs to allocate an absent column.</p>
      *
      * @param rowIndex a valid zero-based row index
      * @param columnIndex a valid zero-based column index
@@ -1089,7 +1481,35 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @return the previous value at that position
      */
     private V setValue(final int rowIndex, final int columnIndex, final V value) {
-        return _columnList.get(columnIndex).set(rowIndex, value);
+        List<V> column = columnAt(columnIndex);
+        if (column == null) {
+            if (value == null) {
+                return null;
+            }
+            column = allocateColumn(columnIndex);
+        }
+        return column.set(rowIndex, value);
+    }
+
+    private List<V> allocateColumn(final int columnIndex) {
+        final List<V> column = nullList(rowCount());
+        columnsForWrite().set(columnIndex, column);
+        return column;
+    }
+
+    // A missing column starts with a null in every row. Run the callback even for
+    // those cells, but allocate the column only if it produces a non-null value.
+    private void populateColumn(final int columnIndex, final IntBiFunction<? extends V> values) {
+        List<V> column = null;
+        for (int rowIndex = 0, len = rowCount(); rowIndex < len; rowIndex++) {
+            final V value = values.apply(rowIndex, columnIndex);
+            if (value != null) {
+                if (column == null) {
+                    column = allocateColumn(columnIndex);
+                }
+                column.set(rowIndex, value);
+            }
+        }
     }
 
     /**
@@ -1124,12 +1544,6 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
         checkRowIndex(rowIndex);
         checkColumnIndex(columnIndex);
-
-        if (!_isInitialized && value == null) {
-            return null;
-        }
-
-        init();
 
         return setValue(rowIndex, columnIndex, value);
     }
@@ -1216,60 +1630,78 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #merge(Sheet, BiFunction)
      */
     public void putAll(final Sheet<? extends R, ? extends C, ? extends V> source) throws IllegalStateException, IllegalArgumentException {
+        checkPutAllSource(source);
+        if (source == this) {
+            return;
+        }
+
+        if (source.rowCount() == 0 || source.columnCount() == 0) {
+            return;
+        }
+
+        if (_columnList == null && source._columnList == null) {
+            return;
+        }
+
+        final int sourceRowCount = source.rowCount();
+        final int[] rowIndexes;
+        if (_rowKeySet.order.equals(source._rowKeySet.order)) {
+            rowIndexes = null;
+        } else {
+            rowIndexes = new int[sourceRowCount];
+            int idx = 0;
+            for (final R key : source._rowKeySet) {
+                rowIndexes[idx++] = getRowIndex(key);
+            }
+        }
+
+        int i = 0;
+        for (final C key : source._columnKeySet) {
+            final int columnIndex = getColumnIndex(key);
+            final List<? extends V> incoming = source.columnAt(i++);
+            final List<V> existing = columnAt(columnIndex);
+            // A previously populated column may now have no values. Copying even a
+            // single empty row must not materialize a full-length destination column.
+            if (N.allNull(incoming)) {
+                // A blank source column still clears matching rows in the destination.
+                if (existing != null) {
+                    if (sourceRowCount == rowCount()) {
+                        _columnList.set(columnIndex, null);
+                    } else {
+                        for (final int row : rowIndexes) {
+                            existing.set(row, null);
+                        }
+                    }
+                }
+            } else if (rowIndexes == null) {
+                if (existing == null) {
+                    columnsForWrite().set(columnIndex, new ArrayList<>(incoming));
+                } else {
+                    for (int row = 0; row < sourceRowCount; row++) {
+                        existing.set(row, incoming.get(row));
+                    }
+                }
+            } else {
+                final List<V> target = existing == null ? allocateColumn(columnIndex) : existing;
+                for (int row = 0; row < sourceRowCount; row++) {
+                    target.set(rowIndexes[row], incoming.get(row));
+                }
+            }
+        }
+    }
+
+    private void checkPutAllSource(final Sheet<? extends R, ? extends C, ? extends V> source) {
         checkFrozen();
         N.checkArgNotNull(source, cs.source);
 
         if (!_rowKeySet.containsAll(source._rowKeySet)) {
-            throw new IllegalArgumentException(keySetMismatchMessage(Strings.EMPTY, N.difference(source._rowKeySet, _rowKeySet),
+            throw new IllegalArgumentException(keySetMismatchMessage(Strings.EMPTY, missingKeys(source._rowKeySet, _rowKeySet),
                     " are not all included in this sheet with row key set: ", _rowKeySet));
         }
 
         if (!_columnKeySet.containsAll(source._columnKeySet)) {
-            throw new IllegalArgumentException(keySetMismatchMessage(Strings.EMPTY, N.difference(source._columnKeySet, _columnKeySet),
+            throw new IllegalArgumentException(keySetMismatchMessage(Strings.EMPTY, missingKeys(source._columnKeySet, _columnKeySet),
                     " are not all included in this sheet with column key set: ", _columnKeySet));
-        }
-
-        final Sheet<R, C, ? extends V> tmp = (Sheet<R, C, ? extends V>) source;
-
-        if (tmp.rowCount() == 0 || tmp.columnCount() == 0) {
-            return;
-        }
-
-        if (!_isInitialized && !tmp._isInitialized) {
-            return;
-        }
-
-        // Resolve each axis once and copy between the column lists directly, without the per-cell checks of the
-        // public accessors. Both key sets were validated above and every coordinate below comes from a key map,
-        // so the public set(int, int, V) would re-run checkFrozen, two bounds checks and init() for every single
-        // cell, and tmp.get(r, c) would repeat two key lookups already done here.
-        init();
-
-        final int[] sourceColumnIndexes = new int[tmp.columnCount()];
-        int idx = 0;
-
-        for (final C c : tmp._columnKeySet) {
-            sourceColumnIndexes[idx++] = getColumnIndex(c);
-        }
-
-        final int sourceRowCount = tmp.rowCount();
-        final int[] rowIndexes = new int[sourceRowCount];
-        idx = 0;
-
-        for (final R r : tmp._rowKeySet) {
-            rowIndexes[idx++] = getRowIndex(r);
-        }
-
-        // No callback runs here, so copy column by column: storage is column-wise, and a row-by-row walk
-        // touched a different column list for every cell. Each source column is looked up once as well; read after
-        // init(), so a self-copy of a sheet that had no storage yet reads its newly allocated (all-null) columns.
-        for (int i = 0, len = sourceColumnIndexes.length; i < len; i++) {
-            final List<V> column = _columnList.get(sourceColumnIndexes[i]);
-            final List<? extends V> sourceColumn = tmp._isInitialized ? tmp._columnList.get(i) : null;
-
-            for (int sourceRowIndex = 0; sourceRowIndex < sourceRowCount; sourceRowIndex++) {
-                column.set(rowIndexes[sourceRowIndex], sourceColumn == null ? null : sourceColumn.get(sourceRowIndex));
-            }
         }
     }
 
@@ -1323,46 +1755,30 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     public void putAll(final Sheet<? extends R, ? extends C, ? extends V> source, final BiFunction<? super V, ? super V, ? extends V> mergeFunction)
             throws IllegalStateException, IllegalArgumentException {
-        checkFrozen();
-        N.checkArgNotNull(source, cs.source);
-
-        if (!_rowKeySet.containsAll(source._rowKeySet)) {
-            throw new IllegalArgumentException(keySetMismatchMessage(Strings.EMPTY, N.difference(source._rowKeySet, _rowKeySet),
-                    " are not all included in this sheet with row key set: ", _rowKeySet));
-        }
-
-        if (!_columnKeySet.containsAll(source._columnKeySet)) {
-            throw new IllegalArgumentException(keySetMismatchMessage(Strings.EMPTY, N.difference(source._columnKeySet, _columnKeySet),
-                    " are not all included in this sheet with column key set: ", _columnKeySet));
-        }
-
+        checkPutAllSource(source);
         N.checkArgNotNull(mergeFunction, cs.mergeFunction);
-        final Sheet<R, C, ? extends V> tmp = (Sheet<R, C, ? extends V>) source;
 
-        if (tmp.rowCount() == 0 || tmp.columnCount() == 0) {
+        if (source.rowCount() == 0 || source.columnCount() == 0) {
             return;
         }
 
-        // See putAll(Sheet): resolve each axis once, then read and write through the unchecked
-        // getValue/setValue instead of paying the public accessors' repeated validation per cell.
-        init();
-
-        final int[] sourceColumnIndexes = new int[tmp.columnCount()];
+        // Merging visits every selected cell in row order, including absent columns.
+        final int[] sourceColumnIndexes = new int[source.columnCount()];
         int idx = 0;
 
-        for (final C c : tmp._columnKeySet) {
+        for (final C c : source._columnKeySet) {
             sourceColumnIndexes[idx++] = getColumnIndex(c);
         }
 
         int sourceRowIndex = 0;
 
-        for (final R r : tmp._rowKeySet) {
+        for (final R r : source._rowKeySet) {
             final int rowIndex = getRowIndex(r);
 
             for (int i = 0, len = sourceColumnIndexes.length; i < len; i++) {
                 final int columnIndex = sourceColumnIndexes[i];
 
-                setValue(rowIndex, columnIndex, mergeFunction.apply(getValue(rowIndex, columnIndex), tmp.getValue(sourceRowIndex, i)));
+                setValue(rowIndex, columnIndex, mergeFunction.apply(getValue(rowIndex, columnIndex), source.getValue(sourceRowIndex, i)));
             }
 
             sourceRowIndex++;
@@ -1399,19 +1815,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     @MayReturnNull
     public V remove(final R rowKey, final C columnKey) throws IllegalStateException, IllegalArgumentException {
-        checkFrozen();
-
-        if (_isInitialized) {
-            final int rowIndex = getRowIndex(rowKey);
-            final int columnIndex = getColumnIndex(columnKey);
-
-            return _columnList.get(columnIndex).set(rowIndex, null);
-        } else {
-            checkRowKey(rowKey);
-            checkColumnKey(columnKey);
-
-            return null;
-        }
+        return set(rowKey, columnKey, null);
     }
 
     /**
@@ -1444,15 +1848,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     @MayReturnNull
     public V removeAt(final int rowIndex, final int columnIndex) throws IllegalStateException, IndexOutOfBoundsException {
-        checkFrozen();
-        checkRowIndex(rowIndex);
-        checkColumnIndex(columnIndex);
-
-        if (_isInitialized) {
-            return _columnList.get(columnIndex).set(rowIndex, null);
-        } else {
-            return null;
-        }
+        return setAt(rowIndex, columnIndex, null);
     }
 
     /**
@@ -1486,11 +1882,7 @@ public final class Sheet<R, C, V> implements Cloneable {
     @Beta
     @MayReturnNull
     public V remove(final Point point) throws IllegalStateException, IllegalArgumentException, IndexOutOfBoundsException {
-        // Reject frozen mutations before validating point; removeAt performs the same guard for direct callers.
-        checkFrozen();
-        N.checkArgNotNull(point, cs.point);
-
-        return removeAt(point.rowIndex, point.columnIndex);
+        return set(point, null);
     }
 
     /**
@@ -1552,24 +1944,20 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #get(Object, Object)
      */
     public boolean containsValueAt(final R rowKey, final C columnKey, final Object value) {
-        if (_isInitialized) {
-            if (_rowKeyIndexMap == null || _columnKeyIndexMap == null) {
-                initIndexMap();
-            }
+        if (_columnList != null) {
+            final int rowIndex = _rowKeySet.indexOf(rowKey);
 
-            final Integer rowIndex = _rowKeyIndexMap.get(rowKey);
-
-            if (rowIndex == null) {
+            if (rowIndex < 0) {
                 return false;
             }
 
-            final Integer columnIndex = _columnKeyIndexMap.get(columnKey);
+            final int columnIndex = _columnKeySet.indexOf(columnKey);
 
-            if (columnIndex == null) {
+            if (columnIndex < 0) {
                 return false;
             }
 
-            return N.equals(_columnList.get(columnIndex).get(rowIndex), value);
+            return N.equals(getValue(rowIndex, columnIndex), value);
         } else {
             return value == null && containsCell(rowKey, columnKey);
         }
@@ -1612,10 +2000,10 @@ public final class Sheet<R, C, V> implements Cloneable {
             return false;
         }
 
-        if (_isInitialized) {
+        if (_columnList != null) {
             for (final List<V> column : _columnList) {
                 //noinspection SuspiciousMethodCalls
-                if (column.contains(value)) {
+                if (column == null ? value == null : column.contains(value)) {
                     return true;
                 }
             }
@@ -1696,25 +2084,13 @@ public final class Sheet<R, C, V> implements Cloneable {
                 throw new IndexOutOfBoundsException("Index " + columnIndex + " out of bounds for length " + columnLength);
             }
 
-            // Resolve the key before the initialization check, so that a row removed from this Sheet is
-            // reported the same way whether or not storage has been allocated yet. Reading it only inside
-            // the initialized branch made an uninitialized Sheet return null for a key that is gone.
-            final int rowIndex = getRowIndex(rowKey);
-
-            if (!_isInitialized) {
-                return null;
-            }
-
-            return _columnList.get(columnIndex).get(rowIndex);
+            // Resolving the key also detects a removed row on a sheet with no cell storage.
+            return getValue(getRowIndex(rowKey), columnIndex);
         }
 
         @Override
         public int size() {
-            // Resolve the key here too. Without it a view whose row is gone still answered size() (and
-            // through it isEmpty()/iterator()/stream()) while every element read threw, and on a Sheet with
-            // no columns it silently compared equal to the empty list. The price is that size() is no longer
-            // O(1) and no longer total: it costs one index-map lookup and it throws once the row is gone, so
-            // hoist it out of hot indexed loops - and see iterator() below, which exists only for that.
+            // Even a zero-length view must report a removed key. Iterators avoid repeating this lookup in hasNext().
             getRowIndex(rowKey);
 
             return columnCount();
@@ -1730,21 +2106,13 @@ public final class Sheet<R, C, V> implements Cloneable {
             final int rowIndex = getRowIndex(rowKey);
             final int columnLength = columnCount();
 
-            if (!_isInitialized) {
+            if (_columnList == null) {
                 return o == null && columnLength > 0 ? 0 : -1;
             }
 
-            if (o == null) {
-                for (int i = 0; i < columnLength; i++) {
-                    if (_columnList.get(i).get(rowIndex) == null) {
-                        return i;
-                    }
-                }
-            } else {
-                for (int i = 0; i < columnLength; i++) {
-                    if (o.equals(_columnList.get(i).get(rowIndex))) {
-                        return i;
-                    }
+            for (int i = 0; i < columnLength; i++) {
+                if (Objects.equals(o, getValue(rowIndex, i))) {
+                    return i;
                 }
             }
 
@@ -1756,21 +2124,13 @@ public final class Sheet<R, C, V> implements Cloneable {
             final int rowIndex = getRowIndex(rowKey);
             final int columnLength = columnCount();
 
-            if (!_isInitialized) {
+            if (_columnList == null) {
                 return o == null && columnLength > 0 ? columnLength - 1 : -1;
             }
 
-            if (o == null) {
-                for (int i = columnLength - 1; i >= 0; i--) {
-                    if (_columnList.get(i).get(rowIndex) == null) {
-                        return i;
-                    }
-                }
-            } else {
-                for (int i = columnLength - 1; i >= 0; i--) {
-                    if (o.equals(_columnList.get(i).get(rowIndex))) {
-                        return i;
-                    }
+            for (int i = columnLength - 1; i >= 0; i--) {
+                if (Objects.equals(o, getValue(rowIndex, i))) {
+                    return i;
                 }
             }
 
@@ -1783,9 +2143,9 @@ public final class Sheet<R, C, V> implements Cloneable {
             final int columnLength = columnCount();
             final Object[] result = new Object[columnLength];
 
-            if (_isInitialized) {
+            if (_columnList != null) {
                 for (int i = 0; i < columnLength; i++) {
-                    result[i] = _columnList.get(i).get(rowIndex);
+                    result[i] = getValue(rowIndex, i);
                 }
             }
 
@@ -1799,9 +2159,9 @@ public final class Sheet<R, C, V> implements Cloneable {
             final int columnLength = columnCount();
             final T[] result = a.length >= columnLength ? a : (T[]) java.lang.reflect.Array.newInstance(a.getClass().getComponentType(), columnLength);
 
-            if (_isInitialized) {
+            if (_columnList != null) {
                 for (int i = 0; i < columnLength; i++) {
-                    result[i] = (T) _columnList.get(i).get(rowIndex);
+                    result[i] = (T) getValue(rowIndex, i);
                 }
             } else if (a == result) {
                 Arrays.fill(result, 0, columnLength, null);
@@ -1816,11 +2176,9 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         @Override
         public Iterator<V> iterator() {
-            // Overridden purely for cost. AbstractList's own iterator asks size() on every hasNext(), and
-            // ImmutableCollection.iterator() wraps it in ObjIterator.of(..), whose next() calls hasNext()
-            // again: with the key resolved in size() that is three index-map lookups per element. Resolve
-            // it once here instead - a dead view then fails even sooner, at iterator() creation - and let
-            // next() pay only the one lookup get(int) already makes.
+            // AbstractList checks size() on each probe, which also resolves the key.
+            // Check the key once here, then use the other axis for the live bound.
+            // A read still resolves the key so it follows moves and detects removal.
             getRowIndex(rowKey);
 
             return new Iterator<>() {
@@ -1889,29 +2247,33 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int rowIndex = getRowIndex(rowKey);
         final int columnLength = columnCount();
 
-        if (N.isEmpty(row)) {
-            if (!_isInitialized) {
-                return;
-            }
+        final boolean empty = N.isEmpty(row);
+        if (!empty && row.size() != columnLength) {
+            throw new IllegalArgumentException("The size of specified row: " + row.size() + " does not match the size of column key set: " + columnLength);
+        }
 
-            for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-                _columnList.get(columnIndex).set(rowIndex, null);
+        final List<? extends V> copies = InternalUtil.copiesList(row);
+        if (empty || copies != null) {
+            final V value = empty ? null : copies.getFirst();
+            if (value != null || _columnList != null) {
+                for (int i = 0; i < columnLength; i++) {
+                    setValue(rowIndex, i, value);
+                }
             }
-
             return;
         }
 
-        if (row.size() != columnLength) {
-            throw new IllegalArgumentException("The size of specified row: " + row.size() + " does not match the size of column key set: " + columnLength); //NOSONAR
+        final Object[] values = snapshotValues(row, columnLength);
+        for (int i = 0; i < columnLength; i++) {
+            setValue(rowIndex, i, (V) values[i]);
         }
+    }
 
-        final Iterator<? extends V> iter = row.iterator();
-
-        init();
-
-        for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-            _columnList.get(columnIndex).set(rowIndex, iter.next());
-        }
+    private static Object[] snapshotValues(final Collection<?> values, final int expectedSize) {
+        // A live view can cross the destination. Read the entire input before changing that intersection.
+        final Object[] snapshot = values.toArray();
+        checkValueCount(snapshot.length == expectedSize);
+        return snapshot;
     }
 
     /**
@@ -1948,41 +2310,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #setRow(Object, Collection)
      */
     public void addRow(final R rowKey, final Collection<? extends V> row) throws IllegalStateException, IllegalArgumentException {
-        checkFrozen();
-
-        // Validate before any mutation so a rejected key cannot leave the axes and indexes inconsistent.
-        N.checkArgNotNull(rowKey, cs.rowKey);
-
-        if (_rowKeySet.contains(rowKey)) {
-            throw new IllegalArgumentException("Row '" + keyToString(rowKey) + "' already exists"); //NOSONAR
-        }
-
-        final int rowLength = rowCount();
-        final int columnLength = columnCount();
-        final boolean isEmptyRow = N.isEmpty(row);
-        final Iterator<? extends V> iter;
-
-        if (isEmptyRow) {
-            iter = null;
-        } else {
-            if (row.size() != columnLength) {
-                throw new IllegalArgumentException("The size of specified row: " + row.size() + " does not match the size of column key set: " + columnLength);
-            }
-
-            iter = row.iterator();
-        }
-
-        if (!_isInitialized && isEmptyRow) {
-            initIndexMap();
-            _rowKeySet.add(rowKey);
-            _rowKeyIndexMap.put(rowKey, rowLength);
-            return;
-        }
-
-        init();
-        insertRowValues(rowLength, columnLength, iter);
-        _rowKeySet.add(rowKey);
-        _rowKeyIndexMap.put(rowKey, rowLength);
+        addRow(rowCount(), rowKey, row);
     }
 
     /**
@@ -2033,59 +2361,61 @@ public final class Sheet<R, C, V> implements Cloneable {
             throw new IllegalArgumentException("Row '" + keyToString(rowKey) + "' already exists");
         }
 
-        if (rowIndex == rowLength) {
-            addRow(rowKey, row);
+        // An append cannot shift a value still needed by the caller's iterator.
+        // For a middle insertion, a live column view can cross the destination.
+        final boolean empty = N.isEmpty(row);
+        if (!empty && row.size() != columnLength) {
+            throw new IllegalArgumentException("The size of specified row: " + row.size() + " does not match the size of column key set: " + columnLength);
+        }
+
+        final List<? extends V> copies = InternalUtil.copiesList(row);
+        final boolean blankRow = empty || (copies != null && copies.getFirst() == null);
+        if (blankRow && _columnList == null) {
+            _rowKeySet.insert(rowIndex, rowKey);
             return;
         }
 
-        final boolean isEmptyRow = N.isEmpty(row);
-        final Iterator<? extends V> iter;
-
-        if (isEmptyRow) {
-            iter = null;
-        } else {
-            if (row.size() != columnLength) {
-                throw new IllegalArgumentException("The size of specified row: " + row.size() + " does not match the size of column key set: " + columnLength);
-            }
-
-            iter = row.iterator();
-        }
-
-        final boolean preserveUninitialized = !_isInitialized && isEmptyRow;
-
-        if (preserveUninitialized) {
-            initIndexMap();
-        } else {
-            init();
-        }
-
-        final List<R> tmp = new ArrayList<>(rowLength + 1);
-        tmp.addAll(_rowKeySet);
-        tmp.add(rowIndex, rowKey);
-
-        if (!preserveUninitialized) {
-            insertRowValues(rowIndex, columnLength, iter);
-        }
-
-        _rowKeySet.clear();
-        _rowKeySet.addAll(tmp);
-
-        for (int i = rowLength; i >= rowIndex; i--) {
-            _rowKeyIndexMap.put(tmp.get(i), i);
-        }
-    }
-
-    private void insertRowValues(final int rowIndex, final int columnLength, final Iterator<? extends V> values) {
+        final Iterator<?> values = blankRow ? null
+                : (rowIndex == rowLength || copies != null) ? row.iterator() : ObjIterator.of(snapshotValues(row, columnLength));
+        final boolean blank = _columnList == null;
         int inserted = 0;
         try {
             for (; inserted < columnLength; inserted++) {
-                _columnList.get(inserted).add(rowIndex, values == null ? null : values.next());
+                insertCell(rowIndex, inserted, values == null ? null : (V) nextValue(values));
             }
-        } finally {
-            if (inserted < columnLength) {
-                // A lazy input can fail after some columns have grown. Restore their lengths before publishing the new row key.
-                for (int i = 0; i < inserted; i++) {
-                    _columnList.get(i).remove(rowIndex);
+
+            checkValueCount(values == null || !values.hasNext());
+            _rowKeySet.insert(rowIndex, rowKey);
+        } catch (final Throwable failure) {
+            // A late read or a failed key lookup must not publish a partial row.
+            if (blank) {
+                _columnList = null;
+            } else {
+                undoRowInsertion(rowIndex, inserted);
+            }
+            throw failure;
+        }
+    }
+
+    private void insertCell(final int rowIndex, final int columnIndex, final V value) {
+        final List<V> column = columnAt(columnIndex);
+        if (column != null) {
+            column.add(rowIndex, value);
+        } else if (value != null) {
+            // The new key has not been published yet, so rowCount() is the old length.
+            final List<V> created = nullList(rowCount() + 1);
+            created.set(rowIndex, value);
+            columnsForWrite().set(columnIndex, created);
+        }
+    }
+
+    private void undoRowInsertion(final int rowIndex, final int inserted) {
+        for (int i = 0; i < inserted; i++) {
+            final List<V> column = columnAt(i);
+            if (column != null) {
+                column.remove(rowIndex);
+                if (N.allNull(column)) {
+                    _columnList.set(i, null);
                 }
             }
         }
@@ -2130,12 +2460,8 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int rowIndex = this.getRowIndex(rowKey);
         N.checkArgNotNull(function, cs.function);
 
-        if (columnCount() > 0) {
-            this.init();
-
-            for (final List<V> column : _columnList) {
-                column.set(rowIndex, function.apply(column.get(rowIndex)));
-            }
+        for (int i = 0, len = columnCount(); i < len; i++) {
+            setValue(rowIndex, i, function.apply(getValue(rowIndex, i)));
         }
     }
 
@@ -2170,24 +2496,12 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         final int removedRowIndex = this.getRowIndex(rowKey);
 
-        _rowKeySet.remove(rowKey);
+        _rowKeySet.removeAt(removedRowIndex);
 
-        {
-            final int columnLength = columnCount();
-            final int newRowSize = rowCount();
-            _rowKeyIndexMap.remove(rowKey);
-
-            if (removedRowIndex == newRowSize) {
-                // removed the last row.
-            } else {
-                for (int i = removedRowIndex; i < newRowSize; i++) {
-                    _rowKeyIndexMap.put(_rowKeyIndexMap.getByValue(i + 1), i);
-                }
-            }
-
-            if (_isInitialized) {
-                for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-                    _columnList.get(columnIndex).remove(removedRowIndex); //NOSONAR
+        if (_columnList != null) {
+            for (final List<V> column : _columnList) {
+                if (column != null) {
+                    column.remove(removedRowIndex);
                 }
             }
         }
@@ -2234,34 +2548,16 @@ public final class Sheet<R, C, V> implements Cloneable {
         this.checkRowIndex(newRowIndex);
 
         if (rowIndex == newRowIndex) {
-            // A move to the row's current position changes nothing, but the code below rebuilds _rowKeySet
-            // and discards _rowKeyIndexMap. Discarding that map is not merely wasted work: every live
-            // row/cell Stream resolves its keys through it, so a no-op move used to make them throw NPE.
             return;
         }
 
-        final List<R> tmp = new ArrayList<>(rowCount());
-        tmp.addAll(_rowKeySet);
-        tmp.add(newRowIndex, tmp.remove(rowIndex));
+        _rowKeySet.move(rowIndex, newRowIndex);
 
-        _rowKeySet.clear();
-        _rowKeySet.addAll(tmp);
-
-        // Repair the affected entries in place rather than discarding the whole map. A move only changes the
-        // indexes between the old and the new position, so re-binding that window is enough. Nulling the map
-        // instead made a moveRow + keyed-access loop rebuild it on every iteration (quadratic), and left any
-        // already-created Stream - which resolves its keys through this map - dereferencing null, so the
-        // documented-undefined "consume a Stream after a structural change" case failed with a bare NPE
-        // instead of the stale-but-readable behaviour swapRows(Object, Object) leaves behind.
-        if (_rowKeyIndexMap != null && _rowKeyIndexMap.size() != 0) {
-            for (int i = N.min(rowIndex, newRowIndex), to = N.max(rowIndex, newRowIndex); i <= to; i++) {
-                _rowKeyIndexMap.forcePut(tmp.get(i), i);
-            }
-        }
-
-        if (_isInitialized && _columnList.size() > 0) {
+        if (_columnList != null) {
             for (final List<V> column : _columnList) {
-                column.add(newRowIndex, column.remove(rowIndex));
+                if (column != null) {
+                    moveElement(column, rowIndex, newRowIndex);
+                }
             }
         }
     }
@@ -2304,30 +2600,16 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int rowIndexB = this.getRowIndex(rowKeyB);
 
         if (rowIndexA == rowIndexB) {
-            // Self-swap. The code below would produce the same contents, but it still rebuilds _rowKeySet
-            // and re-forcePuts both keys - pure waste. Both keys are already validated above.
             return;
         }
 
-        final List<R> tmp = new ArrayList<>(rowCount());
-        tmp.addAll(_rowKeySet);
-        final R tmpRowKeyA = tmp.get(rowIndexA);
-        tmp.set(rowIndexA, tmp.get(rowIndexB));
-        tmp.set(rowIndexB, tmpRowKeyA);
+        _rowKeySet.swap(rowIndexA, rowIndexB);
 
-        _rowKeySet.clear();
-        _rowKeySet.addAll(tmp);
-
-        _rowKeyIndexMap.forcePut(tmp.get(rowIndexA), rowIndexA);
-        _rowKeyIndexMap.forcePut(tmp.get(rowIndexB), rowIndexB);
-
-        if (_isInitialized && _columnList.size() > 0) {
-            V tmpVal = null;
-
+        if (_columnList != null) {
             for (final List<V> column : _columnList) {
-                tmpVal = column.get(rowIndexA);
-                column.set(rowIndexA, column.get(rowIndexB));
-                column.set(rowIndexB, tmpVal);
+                if (column != null) {
+                    Collections.swap(column, rowIndexA, rowIndexB);
+                }
             }
         }
     }
@@ -2365,8 +2647,6 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
         final int rowIndex = this.getRowIndex(rowKey);
 
-        // Validate before any mutation: BiMap.put would reject the null AFTER the key set was
-        // already modified, leaving the renamed row's data unreachable.
         N.checkArgNotNull(newRowKey, cs.newRowKey);
 
         // Renaming a row to its own key (by the key set's equality) is a no-op, as RowDataset.renameColumn(a, a) is;
@@ -2379,13 +2659,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             throw new IllegalArgumentException("Invalid new row key: " + keyToString(newRowKey) + ". It's already in the row key set.");
         }
 
-        final List<R> tmp = new ArrayList<>(_rowKeySet);
-        tmp.set(rowIndex, newRowKey);
-
-        _rowKeySet.clear();
-        _rowKeySet.addAll(tmp);
-
-        _rowKeyIndexMap.put(newRowKey, _rowKeyIndexMap.remove(rowKey));
+        _rowKeySet.rename(rowIndex, newRowKey);
     }
 
     /**
@@ -2448,28 +2722,18 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #rowValues(Object)
      */
     public Map<C, V> rowAsMap(final R rowKey) throws IllegalArgumentException {
-        final int columnLength = columnCount();
+        return rowMapAt(getRowIndex(rowKey));
+    }
 
-        if (_isInitialized) {
-            final int rowIndex = getRowIndex(rowKey);
-            final Map<C, V> rowMap = N.newLinkedHashMap(columnLength);
-            int columnIndex = 0;
+    private Map<C, V> rowMapAt(final int rowIndex) {
+        final int length = columnCount();
+        final Map<C, V> result = N.newLinkedHashMap(length);
 
-            for (final C columnKey : _columnKeySet) {
-                rowMap.put(columnKey, _columnList.get(columnIndex++).get(rowIndex));
-            }
-
-            return rowMap;
-        } else {
-            checkRowKey(rowKey);
-            final Map<C, V> rowMap = N.newLinkedHashMap(columnLength);
-
-            for (final C columnKey : _columnKeySet) {
-                rowMap.put(columnKey, null);
-            }
-
-            return rowMap;
+        for (int i = 0; i < length; i++) {
+            result.put(_columnKeySet.keyAt(i), getValue(rowIndex, i));
         }
+
+        return result;
     }
 
     /**
@@ -2503,27 +2767,10 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     public Map<R, Map<C, V>> rowsMap() {
         final int rowLength = rowCount();
-        final int columnLength = columnCount();
         final Map<R, Map<C, V>> result = N.newLinkedHashMap(rowLength);
-        int rowIndex = 0;
 
-        for (final R rowKey : _rowKeySet) {
-            final Map<C, V> rowMap = N.newLinkedHashMap(columnLength);
-
-            if (_isInitialized) {
-                int columnIndex = 0;
-
-                for (final C columnKey : _columnKeySet) {
-                    rowMap.put(columnKey, _columnList.get(columnIndex++).get(rowIndex));
-                }
-            } else {
-                for (final C columnKey : _columnKeySet) {
-                    rowMap.put(columnKey, null);
-                }
-            }
-
-            result.put(rowKey, rowMap);
-            rowIndex++;
+        for (int i = 0; i < rowLength; i++) {
+            result.put(_rowKeySet.keyAt(i), rowMapAt(i));
         }
 
         return result;
@@ -2569,10 +2816,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #columnAsMap(Object)
      */
     public ImmutableList<V> columnValues(final C columnKey) throws IllegalArgumentException {
-        // Validate eagerly so an unknown key fails at the call site rather than at first access. Everything
-        // else is resolved per access - see rowValues(Object) for why. Note this deliberately does not call
-        // init(): init() would mutate the Sheet (flipping _isInitialized and allocating every column), which
-        // a read accessor must not do, least of all on a frozen - and possibly shared - Sheet.
+        // Validate now and re-resolve on each access, even when the column has no storage.
         getColumnIndex(columnKey);
 
         return ImmutableList.create(new ColumnValuesView(columnKey), true, false);
@@ -2599,14 +2843,7 @@ public final class Sheet<R, C, V> implements Cloneable {
                 throw new IndexOutOfBoundsException("Index " + rowIndex + " out of bounds for length " + rowLength);
             }
 
-            // Resolve the key before the initialization check - see rowValues(Object).
-            final int columnIndex = getColumnIndex(columnKey);
-
-            if (!_isInitialized) {
-                return null;
-            }
-
-            return _columnList.get(columnIndex).get(rowIndex);
+            return getValue(rowIndex, getColumnIndex(columnKey));
         }
 
         @Override
@@ -2619,78 +2856,36 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         @Override
         public boolean contains(final Object o) {
-            final int columnIndex = getColumnIndex(columnKey);
-
-            if (!_isInitialized) {
-                return o == null && rowCount() > 0;
-            }
-
-            //noinspection SuspiciousMethodCalls
-            return _columnList.get(columnIndex).contains(o);
+            return indexOf(o) >= 0;
         }
 
         @Override
         public int indexOf(final Object o) {
-            final int columnIndex = getColumnIndex(columnKey);
-
-            if (!_isInitialized) {
-                return o == null && rowCount() > 0 ? 0 : -1;
-            }
-
-            //noinspection SuspiciousMethodCalls
-            return _columnList.get(columnIndex).indexOf(o);
+            final List<V> column = columnAt(getColumnIndex(columnKey));
+            return column == null ? (o == null && rowCount() > 0 ? 0 : -1) : column.indexOf(o);
         }
 
         @Override
         public int lastIndexOf(final Object o) {
-            final int columnIndex = getColumnIndex(columnKey);
-
-            if (!_isInitialized) {
-                final int rowLength = rowCount();
-                return o == null && rowLength > 0 ? rowLength - 1 : -1;
-            }
-
-            //noinspection SuspiciousMethodCalls
-            return _columnList.get(columnIndex).lastIndexOf(o);
+            final List<V> column = columnAt(getColumnIndex(columnKey));
+            return column == null ? (o == null ? rowCount() - 1 : -1) : column.lastIndexOf(o);
         }
 
         @Override
         public Object[] toArray() {
-            final int columnIndex = getColumnIndex(columnKey);
-
-            if (!_isInitialized) {
-                return new Object[rowCount()];
-            }
-
-            return _columnList.get(columnIndex).toArray();
+            final List<V> column = columnAt(getColumnIndex(columnKey));
+            return column == null ? new Object[rowCount()] : column.toArray();
         }
 
         @Override
         public <T> T[] toArray(final T[] a) {
-            final int columnIndex = getColumnIndex(columnKey);
-            Objects.requireNonNull(a);
-
-            if (!_isInitialized) {
-                final int rowLength = rowCount();
-                final T[] result = a.length >= rowLength ? a : (T[]) java.lang.reflect.Array.newInstance(a.getClass().getComponentType(), rowLength);
-
-                if (a == result) {
-                    Arrays.fill(result, 0, rowLength, null);
-                }
-
-                if (result.length > rowLength) {
-                    result[rowLength] = null;
-                }
-
-                return result;
-            }
-
-            return _columnList.get(columnIndex).toArray(a);
+            final List<V> column = columnAt(getColumnIndex(columnKey));
+            return column == null ? Collections.nCopies(rowCount(), null).toArray(a) : column.toArray(a);
         }
 
         @Override
         public Iterator<V> iterator() {
-            // Overridden purely for cost - see rowValues(Object).
+            // Validate the key once on creation, then resolve it per read as in rowValues().
             getColumnIndex(columnKey);
 
             return new Iterator<>() {
@@ -2759,28 +2954,14 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int columnIndex = getColumnIndex(columnKey);
         final int rowLength = rowCount();
 
-        if (N.isEmpty(column)) {
-            if (!_isInitialized) {
-                return;
-            }
-
-            N.fill(_columnList.get(columnIndex), 0, rowLength, null);
-            return;
+        final boolean empty = N.isEmpty(column);
+        if (!empty && column.size() != rowLength) {
+            throw new IllegalArgumentException("The size of specified column: " + column.size() + " does not match the size of row key set: " + rowLength);
         }
 
-        if (column.size() != rowLength) {
-            throw new IllegalArgumentException("The size of specified column: " + column.size() + " does not match the size of row key set: " + rowLength); //NOSONAR
-        }
-
-        final Iterator<? extends V> iter = column.iterator();
-
-        init();
-
-        final List<V> existing = _columnList.get(columnIndex);
-
-        // Mutate in place rather than replace, so that previously returned column views remain consistent.
-        for (int i = 0; i < rowLength; i++) {
-            existing.set(i, iter.next());
+        final List<V> replacement = empty ? null : copyColumn(column, rowLength);
+        if (replacement != null || _columnList != null) {
+            columnsForWrite().set(columnIndex, replacement);
         }
     }
 
@@ -2817,31 +2998,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #setColumn(Object, Collection)
      */
     public void addColumn(final C columnKey, final Collection<? extends V> column) throws IllegalStateException, IllegalArgumentException {
-        checkFrozen();
-
-        // Validate before any mutation so a rejected key cannot leave the axes and indexes inconsistent.
-        N.checkArgNotNull(columnKey, cs.columnKey);
-
-        if (_columnKeySet.contains(columnKey)) {
-            throw new IllegalArgumentException("Column '" + keyToString(columnKey) + "' already exists");
-        }
-
-        final int rowLength = rowCount();
-        final int columnLength = columnCount();
-        final List<V> newColumn;
-
-        if (N.isEmpty(column)) {
-            newColumn = null;
-        } else {
-            if (column.size() != rowLength) {
-                throw new IllegalArgumentException("The size of specified column: " + column.size() + " does not match the size of row key set: " + rowLength);
-            }
-
-            // Copy into an owned mutable list for internal column storage before changing keys/indexes.
-            newColumn = new ArrayList<>(column);
-        }
-
-        appendColumn(columnKey, newColumn, rowLength, columnLength);
+        addColumn(columnCount(), columnKey, column);
     }
 
     /**
@@ -2900,66 +3057,15 @@ public final class Sheet<R, C, V> implements Cloneable {
                 throw new IllegalArgumentException("The size of specified column: " + column.size() + " does not match the size of row key set: " + rowLength);
             }
 
-            // Copy into an owned mutable list for internal column storage before changing keys/indexes.
-            newColumn = new ArrayList<>(column);
+            newColumn = copyColumn(column, rowLength);
         }
 
-        if (columnIndex == columnLength) {
-            appendColumn(columnKey, newColumn, rowLength, columnLength);
-            return;
-        }
-
-        final boolean preserveUninitialized = !_isInitialized && N.isEmpty(newColumn);
-
-        if (preserveUninitialized) {
-            initIndexMap();
-        } else {
-            init();
-        }
-
-        final List<C> tmp = new ArrayList<>(columnLength + 1);
-        tmp.addAll(_columnKeySet);
-        tmp.add(columnIndex, columnKey);
-
-        _columnKeySet.clear();
-        _columnKeySet.addAll(tmp);
-
-        for (int i = columnLength; i >= columnIndex; i--) {
-            _columnKeyIndexMap.put(tmp.get(i), i);
-        }
-
-        if (preserveUninitialized) {
-            return;
-        }
-
-        if (N.isEmpty(newColumn)) {
-            final List<V> emptyColumn = new ArrayList<>(rowLength);
-            N.fill(emptyColumn, 0, rowLength, null);
-            _columnList.add(columnIndex, emptyColumn);
-        } else {
+        _columnKeySet.insert(columnIndex, columnKey);
+        if (_columnList != null) {
             _columnList.add(columnIndex, newColumn);
-        }
-    }
-
-    private void appendColumn(final C columnKey, final List<V> newColumn, final int rowLength, final int columnLength) {
-        if (!_isInitialized && N.isEmpty(newColumn)) {
-            initIndexMap();
-            _columnKeySet.add(columnKey);
-            _columnKeyIndexMap.put(columnKey, columnLength);
-            return;
-        }
-
-        init();
-
-        _columnKeySet.add(columnKey);
-        _columnKeyIndexMap.put(columnKey, columnLength);
-
-        if (N.isEmpty(newColumn)) {
-            final List<V> emptyColumn = new ArrayList<>(rowLength);
-            N.fill(emptyColumn, 0, rowLength, null);
-            _columnList.add(emptyColumn);
-        } else {
-            _columnList.add(newColumn);
+        } else if (newColumn != null) {
+            // Allocate the directory at its final length only after the key is accepted.
+            columnsForWrite().set(columnIndex, newColumn);
         }
     }
 
@@ -3002,14 +3108,21 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int columnIndex = this.getColumnIndex(columnKey);
         N.checkArgNotNull(function, cs.function);
 
-        if (rowCount() > 0) {
-            this.init();
+        updateColumnAt(columnIndex, function);
+    }
 
-            final int rowLength = rowCount();
-            final List<V> column = _columnList.get(columnIndex);
-
-            for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                column.set(rowIndex, function.apply(column.get(rowIndex)));
+    private void updateColumnAt(final int columnIndex, final Function<? super V, ? extends V> function) {
+        final List<V> column = columnAt(columnIndex);
+        if (column == null) {
+            for (int i = 0, len = rowCount(); i < len; i++) {
+                final V value = function.apply(null);
+                if (value != null) {
+                    setValue(i, columnIndex, value);
+                }
+            }
+        } else {
+            for (int i = 0, len = rowCount(); i < len; i++) {
+                column.set(i, function.apply(column.get(i)));
             }
         }
     }
@@ -3045,23 +3158,10 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         final int removedColumnIndex = this.getColumnIndex(columnKey);
 
-        _columnKeySet.remove(columnKey);
+        _columnKeySet.removeAt(removedColumnIndex);
 
-        {
-            final int newColumnLength = columnCount();
-            _columnKeyIndexMap.remove(columnKey);
-
-            if (removedColumnIndex == newColumnLength) {
-                // removed the last column
-            } else {
-                for (int i = removedColumnIndex; i < newColumnLength; i++) {
-                    _columnKeyIndexMap.put(_columnKeyIndexMap.getByValue(i + 1), i);
-                }
-            }
-
-            if (_isInitialized) {
-                _columnList.remove(removedColumnIndex);
-            }
+        if (_columnList != null) {
+            _columnList.remove(removedColumnIndex);
         }
     }
 
@@ -3104,26 +3204,13 @@ public final class Sheet<R, C, V> implements Cloneable {
         this.checkColumnIndex(newColumnIndex);
 
         if (columnIndex == newColumnIndex) {
-            // No-op; see moveRow(Object, int) for why returning here matters to live Streams.
             return;
         }
 
-        final List<C> tmp = new ArrayList<>(columnCount());
-        tmp.addAll(_columnKeySet);
-        tmp.add(newColumnIndex, tmp.remove(columnIndex));
+        _columnKeySet.move(columnIndex, newColumnIndex);
 
-        _columnKeySet.clear();
-        _columnKeySet.addAll(tmp);
-
-        // Repair the affected entries in place - see moveRow(Object, int).
-        if (_columnKeyIndexMap != null && _columnKeyIndexMap.size() != 0) {
-            for (int i = N.min(columnIndex, newColumnIndex), to = N.max(columnIndex, newColumnIndex); i <= to; i++) {
-                _columnKeyIndexMap.forcePut(tmp.get(i), i);
-            }
-        }
-
-        if (_isInitialized && _columnList.size() > 0) {
-            _columnList.add(newColumnIndex, _columnList.remove(columnIndex));
+        if (_columnList != null) {
+            moveElement(_columnList, columnIndex, newColumnIndex);
         }
     }
 
@@ -3165,27 +3252,13 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int columnIndexB = getColumnIndex(columnKeyB);
 
         if (columnIndexA == columnIndexB) {
-            // Self-swap; see swapRows(Object, Object).
             return;
         }
 
-        final List<C> tmp = new ArrayList<>(columnCount());
-        tmp.addAll(_columnKeySet);
-        final C tmpColumnKeyA = tmp.get(columnIndexA);
-        tmp.set(columnIndexA, tmp.get(columnIndexB));
-        tmp.set(columnIndexB, tmpColumnKeyA);
+        _columnKeySet.swap(columnIndexA, columnIndexB);
 
-        _columnKeySet.clear();
-        _columnKeySet.addAll(tmp);
-
-        _columnKeyIndexMap.forcePut(tmp.get(columnIndexA), columnIndexA);
-        _columnKeyIndexMap.forcePut(tmp.get(columnIndexB), columnIndexB);
-
-        if (_isInitialized && _columnList.size() > 0) {
-            final List<V> tmpColumnA = _columnList.get(columnIndexA);
-
-            _columnList.set(columnIndexA, _columnList.get(columnIndexB));
-            _columnList.set(columnIndexB, tmpColumnA);
+        if (_columnList != null) {
+            Collections.swap(_columnList, columnIndexA, columnIndexB);
         }
     }
 
@@ -3222,8 +3295,6 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
 
         final int columnIndex = this.getColumnIndex(columnKey);
-        // Validate before any mutation: BiMap.put would reject the null AFTER the key set was
-        // already modified, leaving the renamed column's data unreachable.
         N.checkArgNotNull(newColumnKey, cs.newColumnKey);
 
         // See renameRow: renaming a column to its own key is a no-op.
@@ -3235,13 +3306,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             throw new IllegalArgumentException("Invalid new column key: " + keyToString(newColumnKey) + ". It's already in the column key set.");
         }
 
-        final List<C> tmp = new ArrayList<>(_columnKeySet);
-        tmp.set(columnIndex, newColumnKey);
-
-        _columnKeySet.clear();
-        _columnKeySet.addAll(tmp);
-
-        _columnKeyIndexMap.put(newColumnKey, _columnKeyIndexMap.remove(columnKey));
+        _columnKeySet.rename(columnIndex, newColumnKey);
     }
 
     /**
@@ -3304,29 +3369,19 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #columnValues(Object)
      */
     public Map<R, V> columnAsMap(final C columnKey) throws IllegalArgumentException {
-        final int rowLength = rowCount();
+        return columnMapAt(getColumnIndex(columnKey));
+    }
 
-        if (_isInitialized) {
-            final int columnIndex = getColumnIndex(columnKey);
-            final Map<R, V> columnMap = N.newLinkedHashMap(rowLength);
-            final List<V> column = _columnList.get(columnIndex);
-            int rowIndex = 0;
+    private Map<R, V> columnMapAt(final int columnIndex) {
+        final int length = rowCount();
+        final Map<R, V> result = N.newLinkedHashMap(length);
+        final List<V> column = columnAt(columnIndex);
 
-            for (final R rowKey : _rowKeySet) {
-                columnMap.put(rowKey, column.get(rowIndex++));
-            }
-
-            return columnMap;
-        } else {
-            checkColumnKey(columnKey);
-            final Map<R, V> columnMap = N.newLinkedHashMap(rowLength);
-
-            for (final R rowKey : _rowKeySet) {
-                columnMap.put(rowKey, null);
-            }
-
-            return columnMap;
+        for (int i = 0; i < length; i++) {
+            result.put(_rowKeySet.keyAt(i), column == null ? null : column.get(i));
         }
+
+        return result;
     }
 
     /**
@@ -3359,29 +3414,11 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #columnAsMap(Object)
      */
     public Map<C, Map<R, V>> columnsMap() {
-        final int rowLength = rowCount();
         final int columnLength = columnCount();
         final Map<C, Map<R, V>> result = N.newLinkedHashMap(columnLength);
-        int columnIndex = 0;
 
-        for (final C columnKey : _columnKeySet) {
-            final Map<R, V> columnMap = N.newLinkedHashMap(rowLength);
-
-            if (_isInitialized) {
-                final List<V> column = _columnList.get(columnIndex);
-                int rowIndex = 0;
-
-                for (final R rowKey : _rowKeySet) {
-                    columnMap.put(rowKey, column.get(rowIndex++));
-                }
-            } else {
-                for (final R rowKey : _rowKeySet) {
-                    columnMap.put(rowKey, null);
-                }
-            }
-
-            result.put(columnKey, columnMap);
-            columnIndex++;
+        for (int i = 0; i < columnLength; i++) {
+            result.put(_columnKeySet.keyAt(i), columnMapAt(i));
         }
 
         return result;
@@ -3471,16 +3508,8 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
         N.checkArgNotNull(function, cs.function);
 
-        if (rowCount() > 0 && columnCount() > 0) {
-            this.init();
-
-            final int rowLength = rowCount();
-
-            for (final List<V> column : _columnList) {
-                for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                    column.set(rowIndex, function.apply(column.get(rowIndex)));
-                }
-            }
+        for (int i = 0, len = columnCount(); i < len; i++) {
+            updateColumnAt(i, function);
         }
     }
 
@@ -3516,18 +3545,15 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
         N.checkArgNotNull(function, cs.function);
 
-        if (rowCount() > 0 && columnCount() > 0) {
-            this.init();
-
-            final int rowLength = rowCount();
-            int columnIndex = 0;
-
-            for (final List<V> column : _columnList) {
-                for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                    column.set(rowIndex, function.apply(rowIndex, columnIndex));
-                }
-
-                columnIndex++;
+        final int rowLength = rowCount();
+        for (int columnIndex = 0, len = columnCount(); columnIndex < len; columnIndex++) {
+            final List<V> column = columnAt(columnIndex);
+            if (column == null) {
+                populateColumn(columnIndex, function);
+                continue;
+            }
+            for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                column.set(rowIndex, function.apply(rowIndex, columnIndex));
             }
         }
     }
@@ -3568,21 +3594,21 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
         N.checkArgNotNull(function, cs.function);
 
-        if (rowCount() > 0 && columnCount() > 0) {
-            this.init();
-
-            final int rowLength = rowCount();
-            // Resolve the keys once per axis. Calling _rowKeyIndexMap.getByValue(rowIndex) inside the inner
-            // loop cost one BiMap inverse lookup per cell - rows x columns of them for a whole-sheet update.
-            final Object[] rowKeys = _rowKeySet.toArray();
-            final Iterator<C> columnKeyIter = _columnKeySet.iterator();
-
-            for (final List<V> column : _columnList) {
-                final C columnKey = columnKeyIter.next();
-
+        final int rowLength = rowCount();
+        for (int columnIndex = 0, len = columnCount(); columnIndex < len; columnIndex++) {
+            final C columnKey = _columnKeySet.keyAt(columnIndex);
+            final List<V> column = columnAt(columnIndex);
+            if (column == null) {
                 for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                    column.set(rowIndex, function.apply((R) rowKeys[rowIndex], columnKey, column.get(rowIndex)));
+                    final V value = function.apply(_rowKeySet.keyAt(rowIndex), columnKey, null);
+                    if (value != null) {
+                        setValue(rowIndex, columnIndex, value);
+                    }
                 }
+                continue;
+            }
+            for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                column.set(rowIndex, function.apply(_rowKeySet.keyAt(rowIndex), columnKey, column.get(rowIndex)));
             }
         }
     }
@@ -3625,26 +3651,19 @@ public final class Sheet<R, C, V> implements Cloneable {
         N.checkArgNotNull(predicate, cs.predicate);
 
         final int rowLength = rowCount();
-        final int columnLength = columnCount();
-
-        if (rowLength > 0 && columnLength > 0) {
-            if (_isInitialized) {
-                for (final List<V> column : _columnList) {
-                    for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                        if (predicate.test(column.get(rowIndex))) {
-                            column.set(rowIndex, newValue);
-                        }
+        for (int columnIndex = 0, len = columnCount(); columnIndex < len; columnIndex++) {
+            final List<V> column = columnAt(columnIndex);
+            if (column == null) {
+                for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                    if (predicate.test(null) && newValue != null) {
+                        setValue(rowIndex, columnIndex, newValue);
                     }
                 }
-            } else {
-                for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-                    for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                        // Avoid materializing _columnList until a non-null cell is written (or the predicate initializes it).
-                        if (predicate.test(getValue(rowIndex, columnIndex)) && (newValue != null || _isInitialized)) {
-                            this.init();
-                            _columnList.get(columnIndex).set(rowIndex, newValue);
-                        }
-                    }
+                continue;
+            }
+            for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                if (predicate.test(column.get(rowIndex))) {
+                    column.set(rowIndex, newValue);
                 }
             }
         }
@@ -3687,29 +3706,19 @@ public final class Sheet<R, C, V> implements Cloneable {
         N.checkArgNotNull(predicate, cs.predicate);
 
         final int rowLength = rowCount();
-        final int columnLength = columnCount();
-
-        if (rowLength > 0 && columnLength > 0) {
-            if (_isInitialized) {
-                int columnIndex = 0;
-
-                for (final List<V> column : _columnList) {
-                    for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                        if (predicate.test(rowIndex, columnIndex)) {
-                            column.set(rowIndex, newValue);
-                        }
+        for (int columnIndex = 0, len = columnCount(); columnIndex < len; columnIndex++) {
+            final List<V> column = columnAt(columnIndex);
+            if (column == null) {
+                for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                    if (predicate.test(rowIndex, columnIndex) && newValue != null) {
+                        setValue(rowIndex, columnIndex, newValue);
                     }
-
-                    columnIndex++;
                 }
-            } else {
-                for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-                    for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                        if (predicate.test(rowIndex, columnIndex) && (newValue != null || _isInitialized)) {
-                            this.init();
-                            _columnList.get(columnIndex).set(rowIndex, newValue);
-                        }
-                    }
+                continue;
+            }
+            for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                if (predicate.test(rowIndex, columnIndex)) {
+                    column.set(rowIndex, newValue);
                 }
             }
         }
@@ -3750,33 +3759,20 @@ public final class Sheet<R, C, V> implements Cloneable {
         N.checkArgNotNull(predicate, cs.predicate);
 
         final int rowLength = rowCount();
-        final int columnLength = columnCount();
-
-        if (rowLength > 0 && columnLength > 0) {
-            // Resolve the keys once per axis - see updateAll(TriFunction).
-            final Object[] rowKeys = _rowKeySet.toArray();
-            final Iterator<C> columnKeyIter = _columnKeySet.iterator();
-
-            if (_isInitialized) {
-                for (final List<V> column : _columnList) {
-                    final C columnKey = columnKeyIter.next();
-
-                    for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                        if (predicate.test((R) rowKeys[rowIndex], columnKey, column.get(rowIndex))) {
-                            column.set(rowIndex, newValue);
-                        }
+        for (int columnIndex = 0, len = columnCount(); columnIndex < len; columnIndex++) {
+            final C columnKey = _columnKeySet.keyAt(columnIndex);
+            final List<V> column = columnAt(columnIndex);
+            if (column == null) {
+                for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                    if (predicate.test(_rowKeySet.keyAt(rowIndex), columnKey, null) && newValue != null) {
+                        setValue(rowIndex, columnIndex, newValue);
                     }
                 }
-            } else {
-                for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-                    final C columnKey = columnKeyIter.next();
-
-                    for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                        if (predicate.test((R) rowKeys[rowIndex], columnKey, getValue(rowIndex, columnIndex)) && (newValue != null || _isInitialized)) {
-                            this.init();
-                            _columnList.get(columnIndex).set(rowIndex, newValue);
-                        }
-                    }
+                continue;
+            }
+            for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
+                if (predicate.test(_rowKeySet.keyAt(rowIndex), columnKey, column.get(rowIndex))) {
+                    column.set(rowIndex, newValue);
                 }
             }
         }
@@ -3843,32 +3839,7 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
         N.checkArgNotNull(comparator, cs.comparator);
 
-        final int rowLength = rowCount();
-        final Indexed<R>[] arrayOfPair = new Indexed[rowLength];
-        final Iterator<R> iter = _rowKeySet.iterator();
-
-        for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-            arrayOfPair[rowIndex] = Indexed.of(iter.next(), rowIndex);
-        }
-
-        final Comparator<Indexed<R>> pairCmp = createComparatorForIndexedObject(comparator);
-
-        N.sort(arrayOfPair, pairCmp);
-
-        if (_isInitialized) {
-            permuteRows(arrayOfPair, rowLength);
-        }
-
-        final boolean indexedMapInitialized = _rowKeyIndexMap != null && _rowKeyIndexMap.size() != 0;
-        _rowKeySet.clear();
-
-        for (int i = 0; i < rowLength; i++) {
-            _rowKeySet.add(arrayOfPair[i].value());
-
-            if (indexedMapInitialized) {
-                _rowKeyIndexMap.forcePut(arrayOfPair[i].value(), i);
-            }
-        }
+        sortAxis(_rowKeySet, (a, b) -> comparator.compare(_rowKeySet.keyAt(a), _rowKeySet.keyAt(b)));
     }
 
     /**
@@ -3919,40 +3890,9 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int columnIndex = getColumnIndex(columnKey);
 
         N.checkArgNotNull(comparator, cs.comparator);
-        if (!_isInitialized) {
-            return;
-        }
-
-        final int rowLength = rowCount();
-        final Indexed<V>[] arrayOfPair = new Indexed[rowLength];
-        final List<V> column = _columnList.get(columnIndex);
-
-        for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-            arrayOfPair[rowIndex] = Indexed.of(column.get(rowIndex), rowIndex);
-        }
-
-        if (N.allMatch(arrayOfPair, it -> it.value() == null)) { // All null values in the specified column.
-            return;
-        }
-
-        final Comparator<Indexed<V>> pairCmp = createComparatorForIndexedObject(comparator);
-
-        N.sort(arrayOfPair, pairCmp);
-
-        permuteRows(arrayOfPair, rowLength);
-
-        final boolean indexedMapInitialized = _rowKeyIndexMap != null && _rowKeyIndexMap.size() != 0;
-        final Object[] rowKeys = _rowKeySet.toArray(new Object[rowLength]);
-        R rowKey = null;
-        _rowKeySet.clear();
-
-        for (int i = 0; i < rowLength; i++) {
-            rowKey = (R) rowKeys[arrayOfPair[i].index()];
-            _rowKeySet.add(rowKey);
-
-            if (indexedMapInitialized) {
-                _rowKeyIndexMap.forcePut(rowKey, i);
-            }
+        final List<V> column = columnAt(columnIndex);
+        if (!N.allNull(column)) {
+            sortAxis(_rowKeySet, (a, b) -> comparator.compare(column.get(a), column.get(b)));
         }
     }
 
@@ -3965,7 +3905,8 @@ public final class Sheet<R, C, V> implements Cloneable {
      *
      * <p>If every value in every selected column is {@code null} the row order is left unchanged and
      * {@code comparator} is never invoked. Otherwise, the comparator receives non-null arrays of selected
-     * values and must support any null elements it compares within those arrays.</p>
+     * values and must support any null elements it compares. Treat both arrays as read-only.
+     * Sparse selections can reuse the two arrays for later comparisons. Copy them to keep their contents.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4003,71 +3944,64 @@ public final class Sheet<R, C, V> implements Cloneable {
             throws IllegalStateException, IllegalArgumentException, ClassCastException {
         checkFrozen();
 
-        if (columnKeysToSort == null || (columnKeysToSort.isEmpty() && N.notEmpty(_columnKeySet))) {
-            throw new IllegalArgumentException("The specified 'columnKeysToSort' can't be null or empty");
-        }
-
-        // Resolve (and validate) the keys even when uninitialized: the documented IllegalArgumentException
-        // for a missing key must not depend on whether data has been written yet.
-        final int sortColumnSize = columnKeysToSort.size();
-        final int[] columnIndexes = new int[sortColumnSize];
-        // Reject a column key listed more than once. Previously duplicates were accepted and the same column was
-        // simply compared twice; the selection is now validated up front with IllegalArgumentException.
-        final boolean[] seen = new boolean[columnCount()];
-        int idx = 0;
-
-        for (final C columnKey : columnKeysToSort) {
-            final int colIdx = getColumnIndex(columnKey);
-            if (seen[colIdx]) {
-                throw new IllegalArgumentException("Duplicate column key: " + keyToString(columnKey));
-            }
-            seen[colIdx] = true;
-            columnIndexes[idx++] = colIdx;
-        }
-
+        final int[] columns = _columnKeySet.sortIndexes(columnKeysToSort, false);
         N.checkArgNotNull(comparator, cs.comparator);
-        if (!_isInitialized || columnKeysToSort.isEmpty()) {
+        if (_columnList == null || columns.length == 0 || rowCount() < 2) {
             return;
         }
 
-        final int rowLength = rowCount();
-        final Indexed<Object[]>[] arrayOfPair = new Indexed[rowLength];
-
-        for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-            arrayOfPair[rowIndex] = Indexed.of(new Object[sortColumnSize], rowIndex);
-        }
-
-        for (int i = 0; i < sortColumnSize; i++) {
-            final List<V> column = _columnList.get(columnIndexes[i]);
-
-            for (int rowIndex = 0; rowIndex < rowLength; rowIndex++) {
-                arrayOfPair[rowIndex].value()[i] = column.get(rowIndex);
+        int populated = 0;
+        for (int i = 0; i < columns.length; i++) {
+            if (N.allNull(_columnList.get(columns[i]))) {
+                columns[i] = -1;
+            } else {
+                populated++;
             }
         }
-
-        if (N.allMatch(arrayOfPair, it -> N.allNull(it.value()))) { // All null values in the specified columns.
+        if (populated == 0) {
             return;
         }
 
-        final Comparator<Indexed<Object[]>> pairCmp = createComparatorForIndexedObjectArray(comparator);
+        // A wide selection can describe billions of cells on a small heap. Bound
+        // dense scratch space by twice the storage needed for populated columns.
+        if (populated <= columns.length / 2) {
+            sortBySparseColumns(columns, populated, comparator);
+            return;
+        }
 
-        N.sort(arrayOfPair, pairCmp);
-
-        permuteRows(arrayOfPair, rowLength);
-
-        final boolean indexedMapInitialized = _rowKeyIndexMap != null && _rowKeyIndexMap.size() != 0;
-        final Object[] rowKeys = _rowKeySet.toArray(new Object[rowLength]);
-        R rowKey = null;
-        _rowKeySet.clear();
-
-        for (int i = 0; i < rowLength; i++) {
-            rowKey = (R) rowKeys[arrayOfPair[i].index()];
-            _rowKeySet.add(rowKey);
-
-            if (indexedMapInitialized) {
-                _rowKeyIndexMap.forcePut(rowKey, i);
+        final Object[][] values = new Object[rowCount()][columns.length];
+        for (int i = 0; i < columns.length; i++) {
+            if (columns[i] >= 0) {
+                final List<V> column = _columnList.get(columns[i]);
+                for (int row = 0; row < values.length; row++) {
+                    values[row][i] = column.get(row);
+                }
             }
         }
+        sortAxis(_rowKeySet, (a, b) -> comparator.compare(values[a], values[b]));
+    }
+
+    private void sortBySparseColumns(final int[] columns, final int populated, final Comparator<? super Object[]> comparator) {
+        // Remember positions in the requested order. Entries for absent columns
+        // stay null in both buffers across all comparisons.
+        final int[] positions = new int[populated];
+        int count = 0;
+        for (int i = 0; i < columns.length; i++) {
+            if (columns[i] >= 0) {
+                positions[count++] = i;
+            }
+        }
+
+        final Object[] left = new Object[columns.length];
+        final Object[] right = new Object[columns.length];
+        sortAxis(_rowKeySet, (a, b) -> {
+            for (final int i : positions) {
+                final List<V> column = _columnList.get(columns[i]);
+                left[i] = column.get(a);
+                right[i] = column.get(b);
+            }
+            return comparator.compare(left, right);
+        });
     }
 
     /**
@@ -4133,32 +4067,7 @@ public final class Sheet<R, C, V> implements Cloneable {
         checkFrozen();
         N.checkArgNotNull(comparator, cs.comparator);
 
-        final int columnLength = _columnKeySet.size();
-        final Indexed<C>[] arrayOfPair = new Indexed[columnLength];
-        final Iterator<C> iter = _columnKeySet.iterator();
-
-        for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-            arrayOfPair[columnIndex] = Indexed.of(iter.next(), columnIndex);
-        }
-
-        final Comparator<Indexed<C>> pairCmp = createComparatorForIndexedObject(comparator);
-
-        N.sort(arrayOfPair, pairCmp);
-
-        if (_isInitialized) {
-            permuteColumns(arrayOfPair, columnLength);
-        }
-
-        final boolean indexedMapInitialized = _columnKeyIndexMap != null && _columnKeyIndexMap.size() != 0;
-        _columnKeySet.clear();
-
-        for (int i = 0; i < columnLength; i++) {
-            _columnKeySet.add(arrayOfPair[i].value());
-
-            if (indexedMapInitialized) {
-                _columnKeyIndexMap.forcePut(arrayOfPair[i].value(), i);
-            }
-        }
+        sortAxis(_columnKeySet, (a, b) -> comparator.compare(_columnKeySet.keyAt(a), _columnKeySet.keyAt(b)));
     }
 
     /**
@@ -4207,39 +4116,12 @@ public final class Sheet<R, C, V> implements Cloneable {
         final int rowIndex = getRowIndex(rowKey);
 
         N.checkArgNotNull(comparator, cs.comparator);
-        if (!_isInitialized) {
+        if (_columnList == null) {
             return;
         }
 
-        final int columnLength = columnCount();
-        final Indexed<V>[] arrayOfPair = new Indexed[columnLength];
-
-        for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-            arrayOfPair[columnIndex] = Indexed.of(_columnList.get(columnIndex).get(rowIndex), columnIndex);
-        }
-
-        if (N.allMatch(arrayOfPair, it -> it.value() == null)) { // All null values in the specified row.
-            return;
-        }
-
-        final Comparator<Indexed<V>> pairCmp = createComparatorForIndexedObject(comparator);
-
-        N.sort(arrayOfPair, pairCmp);
-
-        permuteColumns(arrayOfPair, columnLength);
-
-        final boolean indexedMapInitialized = _columnKeyIndexMap != null && _columnKeyIndexMap.size() != 0;
-        final Object[] columnKeys = _columnKeySet.toArray(new Object[columnLength]);
-        C columnKey = null;
-        _columnKeySet.clear();
-
-        for (int i = 0; i < columnLength; i++) {
-            columnKey = (C) columnKeys[arrayOfPair[i].index()];
-            _columnKeySet.add(columnKey);
-
-            if (indexedMapInitialized) {
-                _columnKeyIndexMap.forcePut(columnKey, i);
-            }
+        if (!isNullRow(rowIndex)) {
+            sortAxis(_columnKeySet, (a, b) -> comparator.compare(getValue(rowIndex, a), getValue(rowIndex, b)));
         }
     }
 
@@ -4252,7 +4134,8 @@ public final class Sheet<R, C, V> implements Cloneable {
      *
      * <p>If every value in every selected row is {@code null} the column order is left unchanged and
      * {@code comparator} is never invoked. Otherwise, the comparator receives non-null arrays of selected
-     * values and must support any null elements it compares within those arrays.</p>
+     * values and must support any null elements it compares. Treat the arrays as read-only.
+     * Columns with no values in the selected rows can share the same all-null array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4290,179 +4173,122 @@ public final class Sheet<R, C, V> implements Cloneable {
             throws IllegalStateException, IllegalArgumentException, ClassCastException {
         checkFrozen();
 
-        if (rowKeysToSort == null || (rowKeysToSort.isEmpty() && N.notEmpty(_rowKeySet))) {
-            throw new IllegalArgumentException("The specified 'rowKeysToSort' can't be null or empty");
-        }
-
-        // Resolve (and validate) the keys even when uninitialized: the documented IllegalArgumentException
-        // for a missing key must not depend on whether data has been written yet.
-        final int sortRowSize = rowKeysToSort.size();
-        final int[] rowIndexes = new int[sortRowSize];
-        // Reject a row key listed more than once. Previously duplicates were accepted and the same row was
-        // simply compared twice; the selection is now validated up front with IllegalArgumentException.
-        final boolean[] seen = new boolean[rowCount()];
-        int idx = 0;
-
-        for (final R rowKey : rowKeysToSort) {
-            final int rowIdx = getRowIndex(rowKey);
-            if (seen[rowIdx]) {
-                throw new IllegalArgumentException("Duplicate row key: " + keyToString(rowKey));
-            }
-            seen[rowIdx] = true;
-            rowIndexes[idx++] = rowIdx;
-        }
-
+        final int[] rows = _rowKeySet.sortIndexes(rowKeysToSort, true);
         N.checkArgNotNull(comparator, cs.comparator);
-        if (!_isInitialized || rowKeysToSort.isEmpty()) {
+        if (_columnList == null || rows.length == 0 || columnCount() < 2) {
             return;
         }
 
-        final int columnLength = columnCount();
-        final Indexed<Object[]>[] arrayOfPair = new Indexed[columnLength];
-
-        for (int columnIndex = 0; columnIndex < columnLength; columnIndex++) {
-            final List<V> column = _columnList.get(columnIndex);
-            final Object[] values = new Object[sortRowSize];
-
-            for (int i = 0; i < sortRowSize; i++) {
-                values[i] = column.get(rowIndexes[i]);
-            }
-
-            arrayOfPair[columnIndex] = Indexed.of(values, columnIndex);
-        }
-
-        if (N.allMatch(arrayOfPair, it -> N.allNull(it.value()))) { // All null values in the specified rows.
-            return;
-        }
-
-        final Comparator<Indexed<Object[]>> pairCmp = createComparatorForIndexedObjectArray(comparator);
-
-        N.sort(arrayOfPair, pairCmp);
-
-        permuteColumns(arrayOfPair, columnLength);
-
-        final boolean indexedMapInitialized = _columnKeyIndexMap != null && _columnKeyIndexMap.size() != 0;
-        final Object[] columnKeys = _columnKeySet.toArray(new Object[columnLength]);
-        C columnKey = null;
-        _columnKeySet.clear();
-
-        for (int i = 0; i < columnLength; i++) {
-            columnKey = (C) columnKeys[arrayOfPair[i].index()];
-            _columnKeySet.add(columnKey);
-
-            if (indexedMapInitialized) {
-                _columnKeyIndexMap.forcePut(columnKey, i);
-            }
-        }
-    }
-
-    /**
-     * Lifts a value comparator to one over {@link Indexed} pairs. {@code comparator} is never {@code null}: every
-     * caller rejects a {@code null} comparator with {@code N.checkArgNotNull(comparator, cs.comparator)} first.
-     */
-    private <T> Comparator<Indexed<T>> createComparatorForIndexedObject(final Comparator<? super T> comparator) {
-        return (a, b) -> comparator.compare(a.value(), b.value());
-    }
-
-    /**
-     * Lifts an {@code Object[]} comparator to one over {@link Indexed} pairs. As above, {@code comparator} is never
-     * {@code null} at this point.
-     */
-    private Comparator<Indexed<Object[]>> createComparatorForIndexedObjectArray(final Comparator<? super Object[]> comparator) {
-        return (a, b) -> comparator.compare(a.value(), b.value());
-    }
-
-    /**
-     * Reorders the rows held in {@code _columnList} in place so that the row ending up at position {@code i}
-     * is the one that currently sits at {@code sortedPairs[i].index()}.
-     *
-     * <p>The permutation is applied one cycle at a time: a cycle is rotated using a single saved row, so
-     * each cell is written at most once and no copy of the sheet is allocated. {@code placed} records the
-     * positions already written, which is what stops the outer loop from walking a cycle a second time when
-     * it later reaches one of that cycle's other members.</p>
-     *
-     * <p>Callers must have established that this Sheet is initialized and that {@code sortedPairs} holds a
-     * permutation of {@code [0, rowLength)} - which a stable sort of {@code Indexed} pairs guarantees.</p>
-     *
-     * @param sortedPairs the sorted index pairs describing the target row order
-     * @param rowLength the number of rows, i.e. {@code sortedPairs.length}
-     */
-    private void permuteRows(final Indexed<?>[] sortedPairs, final int rowLength) {
-        final int columnCount = _columnList.size();
-
-        if (columnCount == 0) {
-            return;
-        }
-
-        final boolean[] placed = new boolean[rowLength];
-        final Object[] tempRow = new Object[columnCount];
-
-        for (int i = 0; i < rowLength; i++) {
-            if (placed[i] || sortedPairs[i].index() == i) {
-                continue;
-            }
-
-            for (int j = 0; j < columnCount; j++) {
-                tempRow[j] = _columnList.get(j).get(i);
-            }
-
-            int previous = i;
-            int next = sortedPairs[i].index();
-
-            do {
-                for (int j = 0; j < columnCount; j++) {
-                    final List<V> column = _columnList.get(j);
-                    column.set(previous, column.get(next));
+        final Object[][] values = new Object[columnCount()][];
+        Object[] empty = null;
+        boolean hasValues = false;
+        for (int i = 0; i < values.length; i++) {
+            final List<V> column = _columnList.get(i);
+            final int first = firstNonNullSelection(column, rows);
+            if (first == rows.length) {
+                // Even a stored column may be blank in the selected rows.
+                if (empty == null) {
+                    empty = new Object[rows.length];
                 }
-
-                placed[next] = true;
-
-                previous = next;
-                next = sortedPairs[next].index();
-            } while (next != i);
-
-            for (int j = 0; j < columnCount; j++) {
-                _columnList.get(j).set(previous, (V) tempRow[j]);
+                values[i] = empty;
+            } else {
+                final Object[] key = new Object[rows.length];
+                for (int j = first; j < rows.length; j++) {
+                    key[j] = column.get(rows[j]);
+                }
+                hasValues = true;
+                values[i] = key;
             }
-
-            placed[i] = true;
+        }
+        if (hasValues) {
+            sortAxis(_columnKeySet, (a, b) -> comparator.compare(values[a], values[b]));
         }
     }
 
-    /**
-     * Reorders {@code _columnList} in place so that the column ending up at position {@code i} is the one
-     * that currently sits at {@code sortedPairs[i].index()}. Same cycle-rotation scheme as
-     * {@link #permuteRows(Indexed[], int)}, but it moves whole column lists by reference instead of cells.
-     *
-     * @param sortedPairs the sorted index pairs describing the target column order
-     * @param columnLength the number of columns, i.e. {@code sortedPairs.length}
-     */
-    private void permuteColumns(final Indexed<?>[] sortedPairs, final int columnLength) {
-        final boolean[] placed = new boolean[columnLength];
+    private static int firstNonNullSelection(final List<?> column, final int[] rows) {
+        if (column != null) {
+            for (int i = 0; i < rows.length; i++) {
+                if (column.get(rows[i]) != null) {
+                    return i;
+                }
+            }
+        }
+        return rows.length;
+    }
 
-        for (int i = 0; i < columnLength; i++) {
-            if (placed[i] || sortedPairs[i].index() == i) {
+    private boolean isNullRow(final int rowIndex) {
+        for (final List<V> column : _columnList) {
+            if (column != null && column.get(rowIndex) != null) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // A reversal has one cycle per pair of rows. Scan the column directory
+    // only once even when most of its slots have no storage.
+    private List<List<V>> storedColumns() {
+        if (!_columnList.contains(null)) {
+            return _columnList;
+        }
+        final List<List<V>> result = new ArrayList<>();
+        for (final List<V> column : _columnList) {
+            if (column != null) {
+                result.add(column);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Sort the original positions first so a comparator failure leaves both keys and values
+     * untouched. Each cycle then moves whole columns by reference or rotates the same row
+     * positions within each column. A single saved element suffices even on a very wide sheet.
+     */
+    private void sortAxis(final Axis<?> axis, final IntBinaryOperator comparator) {
+        if (axis.size() < 2) {
+            return;
+        }
+
+        final Number[] positions = axis.positions();
+        N.sort(positions, (a, b) -> comparator.applyAsInt(a.intValue(), b.intValue()));
+        List<List<V>> columns = null;
+
+        for (int i = 0; i < positions.length; i++) {
+            if (positions[i] == null || positions[i].intValue() == i) {
                 continue;
             }
 
-            final List<V> tempColumn = _columnList.get(i);
+            axis.prepareForMoves(0);
+            if (_columnList != null) {
+                if (axis == _rowKeySet) {
+                    if (columns == null) {
+                        columns = storedColumns();
+                    }
+                    for (int j = 0; j < columns.size(); j++) {
+                        rotateCycle(columns.get(j), positions, i);
+                    }
+                } else {
+                    rotateCycle(_columnList, positions, i);
+                }
+            }
 
-            int previous = i;
-            int next = sortedPairs[i].index();
-
-            do {
-                _columnList.set(previous, _columnList.get(next));
-
-                placed[next] = true;
-
-                previous = next;
-                next = sortedPairs[next].index();
-            } while (next != i);
-
-            _columnList.set(previous, tempColumn);
-
-            placed[i] = true;
+            axis.reorderCycle(positions, i);
         }
+    }
+
+    private static <T> void rotateCycle(final List<T> values, final Number[] positions, final int start) {
+        final T saved = values.get(start);
+        int target = start;
+
+        while (positions[target].intValue() != start) {
+            final int source = positions[target].intValue();
+            values.set(target, values.get(source));
+            target = source;
+        }
+
+        values.set(target, saved);
     }
 
     /**
@@ -4493,14 +4319,13 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Sheet<R, C, V> copy() {
         final Sheet<R, C, V> copy = new Sheet<>(_rowKeySet, _columnKeySet);
 
-        if (_isInitialized) {
-            copy._columnList = new ArrayList<>(_columnList.size());
-
-            for (final List<V> column : _columnList) {
-                copy._columnList.add(new ArrayList<>(column));
+        if (_columnList != null) {
+            for (int i = 0; i < _columnList.size(); i++) {
+                final List<V> column = _columnList.get(i);
+                if (!N.allNull(column)) {
+                    copy.columnsForWrite().set(i, new ArrayList<>(column));
+                }
             }
-
-            copy._isInitialized = true;
         }
 
         return copy;
@@ -4509,9 +4334,9 @@ public final class Sheet<R, C, V> implements Cloneable {
     /**
      * Creates a shallow copy of this Sheet containing only the specified row and column keys.
      * <p>
-     * The returned Sheet has the same values as this Sheet for the cells at the intersection of the
-     * specified row keys and column keys. Its key collections and cell assignments are independent, but
-     * mutable key and value objects are shared. The copy is always mutable, regardless of whether this Sheet is frozen.
+     * The copy uses the supplied keys to select rows and columns. It shares the original Sheet's
+     * key objects and cell values, even if a supplied key is a different, equal object.
+     * The key collections and cell assignments are independent. The copy is always mutable.
      * Selected raw array keys retain their identity, so the original key objects also address the copy, unlike {@link #clone()}.
      * The copy's rows and columns are in the iteration order of {@code rowKeySet} and {@code columnKeySet}, not in
      * this Sheet's order; since {@link #equals(Object)} is order-sensitive, a reordered full selection is not equal
@@ -4552,21 +4377,14 @@ public final class Sheet<R, C, V> implements Cloneable {
             throw new IllegalArgumentException("The specified 'columnKeySet' can't be null or empty");
         }
 
-        if (!_rowKeySet.containsAll(rowKeySet)) {
-            throw new IllegalArgumentException(
-                    keySetMismatchMessage("Row keys: ", missingKeys(rowKeySet, _rowKeySet), " are not included in this sheet row keys: ", _rowKeySet));
+        // Keep detailed missing-key diagnostics for ordinary inputs, even with repeated keys.
+        if (rowKeySet.size() > Math.max(1024, rowCount()) || columnKeySet.size() > Math.max(1024, columnCount())) {
+            throw new IllegalArgumentException("A selection with more keys than the sheet contains duplicate or unknown keys");
         }
 
-        if (!_columnKeySet.containsAll(columnKeySet)) {
-            throw new IllegalArgumentException(keySetMismatchMessage("Column keys: ", missingKeys(columnKeySet, _columnKeySet),
-                    " are not included in this sheet Column keys: ", _columnKeySet));
-        }
+        final Sheet<R, C, V> copy = new Sheet<>(this, rowKeySet, columnKeySet);
 
-        final Sheet<R, C, V> copy = new Sheet<>(rowKeySet, columnKeySet);
-
-        if (_isInitialized) {
-            copy._columnList = new ArrayList<>(copy.columnCount());
-
+        if (_columnList != null) {
             final int[] rowKeyIndices = new int[copy.rowCount()];
             int idx = 0;
 
@@ -4574,18 +4392,18 @@ public final class Sheet<R, C, V> implements Cloneable {
                 rowKeyIndices[idx++] = this.getRowIndex(rowKey);
             }
 
-            for (final C columnKey : copy._columnKeySet) {
-                final List<V> column = _columnList.get(this.getColumnIndex(columnKey));
-                final List<V> newColumn = new ArrayList<>(rowKeyIndices.length);
-
-                for (final int rowIndex : rowKeyIndices) {
-                    newColumn.add(column.get(rowIndex));
+            for (int i = 0; i < copy.columnCount(); i++) {
+                final List<V> column = _columnList.get(getColumnIndex(copy._columnKeySet.keyAt(i)));
+                final int start = firstNonNullSelection(column, rowKeyIndices);
+                if (start < rowKeyIndices.length) {
+                    final List<V> values = new ArrayList<>(rowKeyIndices.length);
+                    N.fill(values, 0, start, null);
+                    for (int j = start; j < rowKeyIndices.length; j++) {
+                        values.add(column.get(rowKeyIndices[j]));
+                    }
+                    copy.columnsForWrite().set(i, values);
                 }
-
-                copy._columnList.add(newColumn);
             }
-
-            copy._isInitialized = true;
         }
 
         return copy;
@@ -4650,19 +4468,9 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #copy()
      */
     public Sheet<R, C, V> clone(final boolean freeze) throws UnsupportedOperationException {
-        if (kryoParser == null) {
-            // kryoParser is null whenever ParserFactory.isKryoParserAvailable() is false, which is also the case when the Kryo jar IS on
-            // the classpath but KryoParser failed to initialize (e.g. on JDK 17+ without the --add-opens its built-in registrations need).
-            throw new UnsupportedOperationException("Kryo is required for deep cloning but is unavailable: it is either missing from the classpath"
-                    + " or failed to initialize (for example, reflective access denied by the module system). Use copy() for a shallow copy instead.");
-        }
-
-        // Copy the complete graph so cycles and shared references between keys and cells survive.
-        // Reference tracking must also preserve each array key's identity between the key sets and index maps.
-        final Sheet<R, C, V> copy = kryoParser.deepCopy(this);
-
+        // Copy keys, cells and nested datasets as a single graph to preserve cycles and array key identity.
+        final Sheet<R, C, V> copy = RowDataset.CloneSupport.parser().deepCopy(this);
         copy._isFrozen = freeze;
-
         return copy;
     }
 
@@ -4734,136 +4542,146 @@ public final class Sheet<R, C, V> implements Cloneable {
         N.checkArgNotNull(b, cs.b);
         N.checkArgNotNull(mergeFunction, cs.mergeFunction);
 
-        final Sheet<R, C, U> sheetB = (Sheet<R, C, U>) b;
+        final Sheet<R, C, X> result = new Sheet<>(_rowKeySet, _columnKeySet);
+        if (b != this) {
+            result._rowKeySet.addAll(b._rowKeySet);
+            result._columnKeySet.addAll(b._columnKeySet);
+        }
 
-        final Set<R> newRowKeySet = newKeySet(this._rowKeySet);
-        newRowKeySet.addAll(sheetB._rowKeySet);
-
-        final Set<C> newColumnKeySet = newKeySet(this._columnKeySet);
-        newColumnKeySet.addAll(sheetB._columnKeySet);
-
-        final Sheet<R, C, X> result = new Sheet<>(newRowKeySet, newColumnKeySet);
-        final int rowLen = newRowKeySet.size();
-        final int columnLen = newColumnKeySet.size();
+        final int rowLen = result.rowCount();
+        final int columnLen = result.columnCount();
 
         if (rowLen == 0 || columnLen == 0) {
             return result;
         }
 
-        this.initIndexMap();
-        sheetB.initIndexMap();
-
-        final int[] rowIndexes1 = new int[rowLen], rowIndexes2 = new int[rowLen];
-        final int[] columnIndexes1 = new int[columnLen], columnIndexes2 = new int[columnLen];
-
-        int idx = 0;
-        for (final R rowKey : newRowKeySet) {
-            final Integer idx1 = this._rowKeyIndexMap.get(rowKey);
-            final Integer idx2 = sheetB._rowKeyIndexMap.get(rowKey);
-            rowIndexes1[idx] = idx1 == null ? -1 : idx1;
-            rowIndexes2[idx] = idx2 == null ? -1 : idx2;
-            idx++;
+        // The union retains this sheet's order at the front of each axis. Only b needs a lookup.
+        final int leftRows = rowCount();
+        final int leftColumns = columnCount();
+        final int[] rightColumns = new int[columnLen];
+        for (int i = 0; i < columnLen; i++) {
+            rightColumns[i] = b._columnKeySet.indexOf(result._columnKeySet.keyAt(i));
         }
 
-        idx = 0;
-        for (final C columnKey : newColumnKeySet) {
-            final Integer idx1 = this._columnKeyIndexMap.get(columnKey);
-            final Integer idx2 = sheetB._columnKeyIndexMap.get(columnKey);
-            columnIndexes1[idx] = idx1 == null ? -1 : idx1;
-            columnIndexes2[idx] = idx2 == null ? -1 : idx2;
-            idx++;
-        }
-
-        // Pre-allocate each column list and append row by row so mergeFunction runs in exact row-major order
-        // without pre-filling rows x columns nulls via result.init() or repeating per-cell bounds/frozen checks.
-        final List<List<X>> resultColumns = new ArrayList<>(columnLen);
-        for (int columnIndex = 0; columnIndex < columnLen; columnIndex++) {
-            resultColumns.add(new ArrayList<>(rowLen));
-        }
-
+        // The merge function runs in row order even when both inputs have no stored column.
         for (int rowIndex = 0; rowIndex < rowLen; rowIndex++) {
-            final int r1 = rowIndexes1[rowIndex];
-            final int r2 = rowIndexes2[rowIndex];
+            final int rightRow = b._rowKeySet.indexOf(result._rowKeySet.keyAt(rowIndex));
 
             for (int columnIndex = 0; columnIndex < columnLen; columnIndex++) {
-                final int c1 = columnIndexes1[columnIndex];
-                final int c2 = columnIndexes2[columnIndex];
-                final V e1 = r1 > -1 && c1 > -1 ? this.getValue(r1, c1) : null;
-                final U e2 = r2 > -1 && c2 > -1 ? sheetB.getValue(r2, c2) : null;
-                resultColumns.get(columnIndex).add(mergeFunction.apply(e1, e2));
+                final int rightColumn = rightColumns[columnIndex];
+                final V e1 = rowIndex < leftRows && columnIndex < leftColumns ? getValue(rowIndex, columnIndex) : null;
+                final U e2 = rightRow >= 0 && rightColumn >= 0 ? b.getValue(rightRow, rightColumn) : null;
+                result.setValue(rowIndex, columnIndex, mergeFunction.apply(e1, e2));
             }
         }
-
-        result._columnList = resultColumns;
-        result._isInitialized = true;
 
         return result;
     }
 
-    /**
-     * Returns a lazy stream over the values of an already-validated column, in row order.
-     *
-     * @param columnIndex a valid zero-based column index
-     * @return the column's values, read when the stream is consumed
-     */
     private Stream<V> columnValueStream(final int columnIndex) {
-        final int rowLength = rowCount();
+        return positions(0, rowCount(), rowIndex -> getValue(rowIndex, columnIndex));
+    }
 
-        if (rowLength == 0) {
-            return Stream.empty();
+    private Stream<V> rowValueStream(final int rowIndex) {
+        return positions(0, columnCount(), columnIndex -> getValue(rowIndex, columnIndex));
+    }
+
+    private Cell<R, C, V> cellAt(final int rowIndex, final int columnIndex) {
+        return Cell.of(_rowKeySet.keyAt(rowIndex), _columnKeySet.keyAt(columnIndex), getValue(rowIndex, columnIndex));
+    }
+
+    private static <T> Stream<T> positions(final int start, final int end, final IntFunction<T> reader) {
+        return start == end ? Stream.empty() : Stream.of(new TableIterator.Indexed<>(start, end, reader, true));
+    }
+
+    // Step the two coordinates directly on each read. Only a seek needs division.
+    // A value traversal reads its column before consuming the coordinate, preserving
+    // the cursor on a failed column lookup. Cells and points use a coordinate factory.
+    private static final class GridIterator<T> extends TableIterator<T> {
+        private final int end;
+        private final int width;
+        private final boolean rowMajor;
+        private int major;
+        private int minor;
+        private Sheet<?, ?, T> values;
+        private IntBiFunction<T> factory;
+
+        GridIterator(final int start, final int end, final int width, final boolean rowMajor, final Sheet<?, ?, T> values, final IntBiFunction<T> factory) {
+            this.end = end;
+            this.width = width;
+            this.rowMajor = rowMajor;
+            major = start;
+            this.values = values;
+            this.factory = factory;
         }
 
-        // Index-based iteration avoids ArrayList.Itr's modCount check against trimToSize() on frozen Sheets,
-        // still observes post-creation writes on uninitialized Sheets, and supports O(1) advance()/count().
-        return Stream.of(new ObjIteratorEx<>() {
-            private int cursor = 0;
+        @Override
+        public boolean hasNext() {
+            return major < end;
+        }
 
-            @Override
-            public boolean hasNext() {
-                return cursor < rowLength;
+        @Override
+        public T next() {
+            if (major >= end) {
+                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
             }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public V next() throws NoSuchElementException {
-                if (cursor >= rowLength) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+            final int row = rowMajor ? major : minor;
+            final int column = rowMajor ? minor : major;
+            final IntBiFunction<T> create = factory;
+            final List<T> cells = values == null ? null : values.columnAt(column);
+            if (++minor == width) {
+                minor = 0;
+                if (++major == end) {
+                    finish();
                 }
-
-                return getValue(cursor++, columnIndex);
             }
 
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < rowLength - cursor ? cursor + (int) n : rowLength;
+            if (create != null) {
+                return create.apply(row, column);
             }
+            return cells == null ? null : cells.get(row);
+        }
 
-            @Override
-            public long count() {
-                final long ret = rowLength - cursor; //NOSONAR
-                cursor = rowLength;
-                return ret;
+        @Override
+        long remaining() {
+            return (long) (end - major) * width - minor;
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n <= 0) {
+                return;
             }
-        });
+            if (n >= remaining()) {
+                finish();
+            } else {
+                // Check the bound first so a Long.MAX_VALUE skip cannot overflow.
+                final long position = minor + n;
+                major += (int) (position / width);
+                minor = (int) (position % width);
+            }
+        }
+
+        private void finish() {
+            major = end;
+            minor = 0;
+            values = null;
+            factory = null;
+        }
     }
 
     /**
-     * Reads an already-validated position without bounds checks, returning {@code null} when this Sheet has
-     * no storage allocated yet. Callers must pass coordinates that are known to be in range.
+     * Reads a position whose coordinates have already been validated. A column without
+     * storage represents a null value at every row.
      *
      * @param rowIndex a valid zero-based row index
      * @param columnIndex a valid zero-based column index
-     * @return the value at that position, or {@code null} if this Sheet is not initialized
+     * @return the value at that position, possibly {@code null}
      */
     private V getValue(final int rowIndex, final int columnIndex) {
-        return _isInitialized ? _columnList.get(columnIndex).get(rowIndex) : null;
+        final List<V> column = columnAt(columnIndex);
+        return column == null ? null : column.get(rowIndex);
     }
 
     /**
@@ -4871,6 +4689,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * <p>
      * Returns a new Sheet where rows become columns and columns become rows.
      * Row keys become column keys and vice versa. The data is reorganized accordingly.
+     * Each entirely null row becomes a column without allocated cell storage.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4905,23 +4724,40 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Sheet<C, R, V> transposed() {
         final Sheet<C, R, V> copy = new Sheet<>(_columnKeySet, _rowKeySet);
 
-        if (_isInitialized) {
-            final int rowLength = copy.rowCount();
-            final int columnLength = copy.columnCount();
+        if (_columnList == null) {
+            return copy;
+        }
 
-            copy._columnList = new ArrayList<>(columnLength);
-
-            for (int i = 0; i < columnLength; i++) {
-                final List<V> column = new ArrayList<>(rowLength);
-
-                for (int j = 0; j < rowLength; j++) {
-                    column.add(_columnList.get(j).get(i));
+        if (_columnList.contains(null)) {
+            // Avoid scanning the whole grid for a handful of populated columns.
+            for (int i = 0; i < _columnList.size(); i++) {
+                final List<V> column = _columnList.get(i);
+                if (column != null) {
+                    for (int j = 0; j < column.size(); j++) {
+                        final V value = column.get(j);
+                        if (value != null) {
+                            copy.setValue(i, j, value);
+                        }
+                    }
                 }
-
-                copy._columnList.add(column);
             }
-
-            copy._isInitialized = true;
+        } else {
+            // All columns may have values in just a few rows. Do not build a list for every blank row.
+            final int width = _columnList.size();
+            for (int row = 0, len = rowCount(); row < len; row++) {
+                int first = 0;
+                while (first < width && _columnList.get(first).get(row) == null) {
+                    first++;
+                }
+                if (first < width) {
+                    final List<V> values = new ArrayList<>(width);
+                    N.fill(values, 0, first, null);
+                    for (int column = first; column < width; column++) {
+                        values.add(_columnList.get(column).get(row));
+                    }
+                    copy.columnsForWrite().set(row, values);
+                }
+            }
         }
 
         return copy;
@@ -4989,7 +4825,8 @@ public final class Sheet<R, C, V> implements Cloneable {
      * Clears all values in the Sheet, setting them to {@code null}.
      * <p>
      * Removes all values from cells while preserving the Sheet structure (row and column keys).
-     * The Sheet dimensions remain unchanged.
+     * The dimensions remain unchanged. Cell storage is released, and existing keyed views
+     * and value streams reflect subsequent writes.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -5010,20 +4847,14 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     public void clear() throws IllegalStateException {
         checkFrozen();
-
-        if (_isInitialized && _columnList.size() > 0) {
-            for (final List<V> column : _columnList) {
-                // column.clear();
-                N.fill(column, 0, column.size(), null);
-            }
-        }
+        _columnList = null;
     }
 
     /**
      * Optimizes memory usage by trimming internal storage capacity.
      * <p>
-     * Reduces the capacity of internal column lists to match their current size,
-     * potentially freeing unused memory. This is useful after bulk removal of rows or columns.
+     * Reduces the capacity of the lists holding keys and cell values to match their current sizes.
+     * Also scans allocated columns and releases any that contain only null values.
      * </p>
      * <p>
      * This operation changes neither the content nor the structure of the Sheet, only its internal storage
@@ -5052,15 +4883,30 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #isFrozen()
      */
     public void trimToSize() {
-        if (_isInitialized) {
-            if (_columnList instanceof ArrayList) {
-                ((ArrayList<?>) _columnList).trimToSize();
+        _rowKeySet.trimToSize();
+        _columnKeySet.trimToSize();
+
+        if (_columnList != null) {
+            boolean hasValues = false;
+            for (int i = 0; i < _columnList.size(); i++) {
+                final List<V> column = _columnList.get(i);
+                if (column == null) {
+                    continue;
+                }
+                if (N.allNull(column)) {
+                    _columnList.set(i, null);
+                } else {
+                    hasValues = true;
+                    if (column instanceof ArrayList<?> values) {
+                        values.trimToSize();
+                    }
+                }
             }
 
-            for (final List<V> column : _columnList) {
-                if (column instanceof ArrayList) {
-                    ((ArrayList<?>) column).trimToSize();
-                }
+            if (hasValues) {
+                _columnList.trimToSize();
+            } else {
+                _columnList = null;
             }
         }
     }
@@ -5087,21 +4933,20 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #isEmpty()
      */
     public long nonNullValueCount() {
-        if (_isInitialized) {
-            long count = 0;
-
-            for (final List<V> col : _columnList) {
-                for (final V e : col) {
-                    if (e != null) {
+        long count = 0;
+        if (_columnList != null) {
+            for (final List<V> column : _columnList) {
+                if (column == null) {
+                    continue;
+                }
+                for (final V value : column) {
+                    if (value != null) {
                         count++;
                     }
                 }
             }
-
-            return count;
-        } else {
-            return 0;
         }
+        return count;
     }
 
     /**
@@ -5266,22 +5111,44 @@ public final class Sheet<R, C, V> implements Cloneable {
             throws IllegalArgumentException, E {
         N.checkArgNotNull(action, cs.action);
 
-        if (_isInitialized) {
-            int rowIndex = 0;
+        if (_columnList == null) {
+            return;
+        }
 
-            for (final R rowKey : _rowKeySet) {
-                int columnIndex = 0;
-
-                for (final C columnKey : _columnKeySet) {
-                    final V value = _columnList.get(columnIndex++).get(rowIndex);
-
-                    if (value != null) {
-                        action.accept(rowKey, columnKey, value);
+        // On a sparse sheet reuse the column positions across rows. The action can
+        // fill a missing column, even a later one in this row. After such a write,
+        // visit the rest of the row directly and rebuild the mask once at the next row.
+        final int width = columnCount();
+        final BitSet stored = width >= Long.SIZE && rowCount() > 1 && _columnList.contains(null) ? new BitSet(width) : null;
+        int version = columnStorageVersion - 1;
+        int row = 0;
+        for (final R rowKey : _rowKeySet) {
+            if (stored != null && version != columnStorageVersion) {
+                stored.clear();
+                for (int column = 0; column < width; column++) {
+                    if (_columnList.get(column) != null) {
+                        stored.set(column);
                     }
                 }
-
-                rowIndex++;
+                version = columnStorageVersion;
             }
+
+            for (int column = 0; column < width; column++) {
+                if (stored != null && version == columnStorageVersion) {
+                    column = stored.nextSetBit(column);
+                    if (column < 0) {
+                        break;
+                    }
+                }
+                final V value = getValue(row, column);
+                if (value != null) {
+                    action.accept(rowKey, _columnKeySet.keyAt(column), value);
+                    if (_columnList == null) {
+                        return;
+                    }
+                }
+            }
+            row++;
         }
     }
 
@@ -5320,16 +5187,16 @@ public final class Sheet<R, C, V> implements Cloneable {
             throws IllegalArgumentException, E {
         N.checkArgNotNull(action, cs.action);
 
-        if (_isInitialized) {
-            int columnIndex = 0;
-
-            for (final C columnKey : _columnKeySet) {
-                final List<V> column = _columnList.get(columnIndex++);
+        if (_columnList != null) {
+            for (int i = 0, len = columnCount(); i < len; i++) {
+                if (columnAt(i) == null) {
+                    continue;
+                }
+                final C columnKey = _columnKeySet.keyAt(i);
                 int rowIndex = 0;
-
                 for (final R rowKey : _rowKeySet) {
-                    final V value = column.get(rowIndex++);
-
+                    // An action can replace or clear a whole column during traversal.
+                    final V value = getValue(rowIndex++, i);
                     if (value != null) {
                         action.accept(rowKey, columnKey, value);
                     }
@@ -5402,92 +5269,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        initIndexMap();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final long toIndex = (long) toRowIndex * columnLength;
-            private long cursor = (long) fromRowIndex * columnLength;
-            private long cellCursor = cursor;
-            private int cellRowIndex = fromRowIndex;
-            private int cellColumnIndex = 0;
-            private int cachedRowIndex = -1;
-            private R cachedRowKey;
-            private Object[] cachedColumnKeys;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Sheet.Cell<R, C, V> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (cellCursor != cursor) {
-                    cellRowIndex = (int) (cursor / columnLength);
-                    cellColumnIndex = (int) (cursor % columnLength);
-                }
-
-                final int rowIndex = cellRowIndex;
-                final int columnIndex = cellColumnIndex;
-
-                if (cachedRowIndex != rowIndex) {
-                    cachedRowIndex = rowIndex;
-                    cachedRowKey = _rowKeyIndexMap.getByValue(rowIndex);
-                }
-
-                final C columnKey;
-
-                // Lazily cache repeating column keys once a middle row is reached (skipping allocation for short-circuited/1-2 row scans).
-                if (cachedColumnKeys != null) {
-                    Object key = cachedColumnKeys[columnIndex];
-
-                    if (key == null) {
-                        key = _columnKeyIndexMap.getByValue(columnIndex);
-                        cachedColumnKeys[columnIndex] = key;
-                    }
-
-                    columnKey = (C) key;
-                } else if (rowIndex > fromRowIndex && rowIndex < toRowIndex - 1) {
-                    cachedColumnKeys = new Object[columnLength];
-                    columnKey = _columnKeyIndexMap.getByValue(columnIndex);
-                    cachedColumnKeys[columnIndex] = columnKey;
-                } else {
-                    columnKey = _columnKeyIndexMap.getByValue(columnIndex);
-                }
-
-                cellCursor = ++cursor;
-
-                if (++cellColumnIndex == columnLength) {
-                    cellColumnIndex = 0;
-                    cellRowIndex++;
-                }
-
-                return Cell.of(cachedRowKey, columnKey, _isInitialized ? _columnList.get(columnIndex).get(rowIndex) : null);
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return Stream.of(new GridIterator<>(fromRowIndex, toRowIndex, columnLength, true, null, this::cellAt));
     }
 
     /**
@@ -5554,95 +5336,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        initIndexMap();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final long toIndex = (long) toColumnIndex * rowLength;
-            private long cursor = (long) fromColumnIndex * rowLength;
-            private long cellCursor = cursor;
-            private int cellRowIndex = 0;
-            private int cellColumnIndex = fromColumnIndex;
-            private int cachedColumnIndex = -1;
-            private C cachedColumnKey;
-            private List<V> cachedColumn;
-            private Object[] cachedRowKeys;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Sheet.Cell<R, C, V> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (cellCursor != cursor) {
-                    cellRowIndex = (int) (cursor % rowLength);
-                    cellColumnIndex = (int) (cursor / rowLength);
-                }
-
-                final int rowIndex = cellRowIndex;
-                final int columnIndex = cellColumnIndex;
-
-                if (cachedColumnIndex != columnIndex) {
-                    cachedColumnIndex = columnIndex;
-                    cachedColumnKey = _columnKeyIndexMap.getByValue(columnIndex);
-                    cachedColumn = _isInitialized ? _columnList.get(columnIndex) : null;
-                } else if (cachedColumn == null && _isInitialized) {
-                    cachedColumn = _columnList.get(columnIndex);
-                }
-
-                final R rowKey;
-
-                if (cachedRowKeys != null) {
-                    Object key = cachedRowKeys[rowIndex];
-
-                    if (key == null) {
-                        key = _rowKeyIndexMap.getByValue(rowIndex);
-                        cachedRowKeys[rowIndex] = key;
-                    }
-
-                    rowKey = (R) key;
-                } else if (columnIndex > fromColumnIndex && columnIndex < toColumnIndex - 1) {
-                    cachedRowKeys = new Object[rowLength];
-                    rowKey = _rowKeyIndexMap.getByValue(rowIndex);
-                    cachedRowKeys[rowIndex] = rowKey;
-                } else {
-                    rowKey = _rowKeyIndexMap.getByValue(rowIndex);
-                }
-
-                cellCursor = ++cursor;
-
-                if (++cellRowIndex == rowLength) {
-                    cellRowIndex = 0;
-                    cellColumnIndex++;
-                }
-
-                return Cell.of(rowKey, cachedColumnKey, cachedColumn != null ? cachedColumn.get(rowIndex) : null);
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return Stream.of(new GridIterator<>(fromColumnIndex, toColumnIndex, rowLength, false, null, this::cellAt));
     }
 
     /**
@@ -5713,115 +5407,8 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Stream<Stream<Cell<R, C, V>>> rowCells(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
         checkRowFromToIndex(fromRowIndex, toRowIndex, rowCount());
 
-        // A zero-column Sheet can still have rows. Return an empty cell stream for each
-        // selected row instead of dropping the row dimension altogether.
-        if (fromRowIndex == toRowIndex) {
-            return Stream.empty();
-        }
-
-        initIndexMap();
-
-        final int columnLength = columnCount();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private int rowIndex = fromRowIndex;
-            private Object[] cachedColumnKeys;
-
-            @Override
-            public boolean hasNext() {
-                return rowIndex < toRowIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Stream<Cell<R, C, V>> next() throws NoSuchElementException {
-                if (rowIndex >= toRowIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final int curRowIndex = rowIndex++;
-
-                if (cachedColumnKeys == null && columnLength > 0 && curRowIndex > fromRowIndex && curRowIndex < toRowIndex - 1) {
-                    cachedColumnKeys = new Object[columnLength];
-                }
-
-                final Object[] colKeys = cachedColumnKeys;
-
-                return Stream.of(new ObjIteratorEx<>() {
-                    private final R rowKey = _rowKeyIndexMap.getByValue(curRowIndex);
-                    private int columnIndex = 0;
-
-                    @Override
-                    public boolean hasNext() {
-                        return columnIndex < columnLength;
-                    }
-
-                    /**
-                     * {@inheritDoc}
-                     * @throws NoSuchElementException if this iterator has no remaining element
-                     */
-                    @Override
-                    public Cell<R, C, V> next() throws NoSuchElementException {
-                        if (columnIndex >= columnLength) {
-                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        final int curColumnIndex = columnIndex++;
-                        final C columnKey;
-
-                        if (colKeys != null) {
-                            Object key = colKeys[curColumnIndex];
-
-                            if (key == null) {
-                                key = _columnKeyIndexMap.getByValue(curColumnIndex);
-                                colKeys[curColumnIndex] = key;
-                            }
-
-                            columnKey = (C) key;
-                        } else {
-                            columnKey = _columnKeyIndexMap.getByValue(curColumnIndex);
-                        }
-
-                        return Cell.of(rowKey, columnKey, _isInitialized ? _columnList.get(curColumnIndex).get(curRowIndex) : null);
-                    }
-
-                    @Override
-                    public void advance(final long n) {
-                        if (n <= 0) {
-                            return;
-                        }
-
-                        columnIndex = n < columnLength - columnIndex ? columnIndex + (int) n : columnLength;
-                    }
-
-                    @Override
-                    public long count() {
-                        final long ret = columnLength - columnIndex; //NOSONAR
-                        columnIndex = columnLength; // count() consumes the remaining elements
-                        return ret;
-                    }
-                });
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                rowIndex = n < toRowIndex - rowIndex ? rowIndex + (int) n : toRowIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toRowIndex - rowIndex; //NOSONAR
-                rowIndex = toRowIndex; // count() consumes the remaining elements
-                return ret;
-            }
-        });
+        final int columns = columnCount();
+        return positions(fromRowIndex, toRowIndex, row -> positions(0, columns, column -> cellAt(row, column)));
     }
 
     /**
@@ -5892,107 +5479,8 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Stream<Stream<Cell<R, C, V>>> columnCells(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
         checkColumnFromToIndex(fromColumnIndex, toColumnIndex, columnCount());
 
-        // A zero-row Sheet can still have columns. Return an empty cell stream for each
-        // selected column instead of dropping the column dimension altogether.
-        if (fromColumnIndex == toColumnIndex) {
-            return Stream.empty();
-        }
-
-        initIndexMap();
-
-        final int rowLength = rowCount();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private int columnIndex = fromColumnIndex;
-            private Object[] cachedRowKeys;
-
-            @Override
-            public boolean hasNext() {
-                return columnIndex < toColumnIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Stream<Cell<R, C, V>> next() throws NoSuchElementException {
-                if (columnIndex >= toColumnIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final int curColumnIndex = columnIndex++;
-                final C columnKey = _columnKeyIndexMap.getByValue(curColumnIndex);
-
-                if (cachedRowKeys == null && rowLength > 0 && curColumnIndex > fromColumnIndex && curColumnIndex < toColumnIndex - 1) {
-                    cachedRowKeys = new Object[rowLength];
-                }
-
-                final Object[] rowKeys = cachedRowKeys;
-
-                if (_isInitialized) {
-                    final List<V> column = _columnList.get(curColumnIndex);
-
-                    //noinspection resource
-                    return IntStream.range(0, rowLength).mapToObj(rowIndex -> {
-                        final R rowKey;
-
-                        if (rowKeys != null) {
-                            Object key = rowKeys[rowIndex];
-
-                            if (key == null) {
-                                key = _rowKeyIndexMap.getByValue(rowIndex);
-                                rowKeys[rowIndex] = key;
-                            }
-
-                            rowKey = (R) key;
-                        } else {
-                            rowKey = _rowKeyIndexMap.getByValue(rowIndex);
-                        }
-
-                        return Cell.of(rowKey, columnKey, column.get(rowIndex));
-                    });
-                } else {
-                    //noinspection resource
-                    return IntStream.range(0, rowLength).mapToObj(rowIndex -> {
-                        final R rowKey;
-
-                        if (rowKeys != null) {
-                            Object key = rowKeys[rowIndex];
-
-                            if (key == null) {
-                                key = _rowKeyIndexMap.getByValue(rowIndex);
-                                rowKeys[rowIndex] = key;
-                            }
-
-                            rowKey = (R) key;
-                        } else {
-                            rowKey = _rowKeyIndexMap.getByValue(rowIndex);
-                        }
-
-                        return Cell.of(rowKey, columnKey, getValue(rowIndex, curColumnIndex));
-                    });
-                }
-
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                columnIndex = n < toColumnIndex - columnIndex ? columnIndex + (int) n : toColumnIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toColumnIndex - columnIndex; //NOSONAR
-                columnIndex = toColumnIndex; // count() consumes the remaining elements
-                return ret;
-            }
-
-        });
+        final int rows = rowCount();
+        return positions(fromColumnIndex, toColumnIndex, column -> positions(0, rows, row -> cellAt(row, column)));
     }
 
     /**
@@ -6062,60 +5550,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final long toIndex = (long) toRowIndex * columnLength;
-            private long cursor = (long) fromRowIndex * columnLength;
-            private long cellCursor = cursor;
-            private int cellRowIndex = fromRowIndex;
-            private int cellColumnIndex = 0;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Point next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (cellCursor != cursor) {
-                    cellRowIndex = (int) (cursor / columnLength);
-                    cellColumnIndex = (int) (cursor % columnLength);
-                }
-
-                final Point point = Point.of(cellRowIndex, cellColumnIndex);
-                cellCursor = ++cursor;
-
-                if (++cellColumnIndex == columnLength) {
-                    cellColumnIndex = 0;
-                    cellRowIndex++;
-                }
-
-                return point;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return Stream.of(new GridIterator<>(fromRowIndex, toRowIndex, columnLength, true, null, Point::of));
     }
 
     /**
@@ -6185,60 +5620,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final long toIndex = (long) toColumnIndex * rowLength;
-            private long cursor = (long) fromColumnIndex * rowLength;
-            private long cellCursor = cursor;
-            private int cellRowIndex = 0;
-            private int cellColumnIndex = fromColumnIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Point next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (cellCursor != cursor) {
-                    cellRowIndex = (int) (cursor % rowLength);
-                    cellColumnIndex = (int) (cursor / rowLength);
-                }
-
-                final Point point = Point.of(cellRowIndex, cellColumnIndex);
-                cellCursor = ++cursor;
-
-                if (++cellRowIndex == rowLength) {
-                    cellRowIndex = 0;
-                    cellColumnIndex++;
-                }
-
-                return point;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return Stream.of(new GridIterator<>(fromColumnIndex, toColumnIndex, rowLength, false, null, Point::of));
     }
 
     /**
@@ -6312,9 +5694,7 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         final int columnLength = columnCount();
 
-        //noinspection resource
-        return IntStream.range(fromRowIndex, toRowIndex)
-                .mapToObj(rowIndex -> IntStream.range(0, columnLength).mapToObj(columnIndex -> Point.of(rowIndex, columnIndex)));
+        return positions(fromRowIndex, toRowIndex, row -> positions(0, columnLength, column -> Point.of(row, column)));
     }
 
     /**
@@ -6388,9 +5768,7 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         final int rowLength = rowCount();
 
-        //noinspection resource
-        return IntStream.range(fromColumnIndex, toColumnIndex)
-                .mapToObj(columnIndex -> IntStream.range(0, rowLength).mapToObj(rowIndex -> Point.of(rowIndex, columnIndex)));
+        return positions(fromColumnIndex, toColumnIndex, column -> positions(0, rowLength, row -> Point.of(row, column)));
     }
 
     /**
@@ -6462,77 +5840,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int columnLength = columnCount();
-            private final long toIndex = (long) toRowIndex * columnLength;
-            private long cursor = (long) fromRowIndex * columnLength;
-            // (cellRowIndex, cellColumnIndex) is the cell at position cellCursor. next() steps it along with cursor
-            // instead of dividing cursor by columnLength for every element - a 64-bit division and remainder that cost
-            // more than the two list reads they addressed. It is re-derived only when cursor has moved without it:
-            // after advance(long), or after elements were returned while this Sheet had no storage.
-            private long cellCursor = cursor;
-            private int cellRowIndex = fromRowIndex;
-            private int cellColumnIndex = 0;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public V next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (_isInitialized) {
-                    if (cellCursor != cursor) {
-                        moveCellToCursor();
-                    }
-
-                    // As before, the column is read before the cursor moves on and the cell after it.
-                    final List<V> column = _columnList.get(cellColumnIndex);
-                    final int rowIndex = cellRowIndex;
-
-                    cellCursor = ++cursor;
-
-                    if (++cellColumnIndex == columnLength) {
-                        cellColumnIndex = 0;
-                        cellRowIndex++;
-                    }
-
-                    return column.get(rowIndex);
-                } else {
-                    cursor++;
-                    return null;
-                }
-            }
-
-            private void moveCellToCursor() {
-                cellRowIndex = (int) (cursor / columnLength);
-                cellColumnIndex = (int) (cursor % columnLength);
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return Stream.of(new GridIterator<>(fromRowIndex, toRowIndex, columnCount(), true, this, null));
     }
 
     /**
@@ -6604,75 +5912,7 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int rowLength = rowCount();
-            private final long toIndex = (long) toColumnIndex * rowLength;
-            private long cursor = (long) fromColumnIndex * rowLength;
-            // (cellRowIndex, cellColumnIndex) is the cell at position cellCursor, stepped along with cursor instead of
-            // being divided out of it for every element - see rowMajorStream(int, int).
-            private long cellCursor = cursor;
-            private int cellRowIndex = 0;
-            private int cellColumnIndex = fromColumnIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public V next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (_isInitialized) {
-                    if (cellCursor != cursor) {
-                        moveCellToCursor();
-                    }
-
-                    // As before, the column is read before the cursor moves on and the cell after it.
-                    final List<V> column = _columnList.get(cellColumnIndex);
-                    final int rowIndex = cellRowIndex;
-
-                    cellCursor = ++cursor;
-
-                    if (++cellRowIndex == rowLength) {
-                        cellRowIndex = 0;
-                        cellColumnIndex++;
-                    }
-
-                    return column.get(rowIndex);
-                } else {
-                    cursor++;
-                    return null;
-                }
-            }
-
-            private void moveCellToCursor() {
-                cellRowIndex = (int) (cursor % rowLength);
-                cellColumnIndex = (int) (cursor / rowLength);
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return Stream.of(new GridIterator<>(fromColumnIndex, toColumnIndex, rowCount(), false, this, null));
     }
 
     /**
@@ -6743,93 +5983,7 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Stream<Stream<V>> rowStreams(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
         checkRowFromToIndex(fromRowIndex, toRowIndex, rowCount());
 
-        // A zero-column Sheet can still have rows. Return an empty value stream for each
-        // selected row instead of dropping the row dimension altogether.
-        if (fromRowIndex == toRowIndex) {
-            return Stream.empty();
-        }
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toRowIndex;
-            private int cursor = fromRowIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Stream<V> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return Stream.of(new ObjIteratorEx<>() {
-                    private final int rowIndex = cursor++;
-                    private final int toIndex2 = columnCount();
-                    private int cursor2 = 0;
-
-                    @Override
-                    public boolean hasNext() {
-                        return cursor2 < toIndex2;
-                    }
-
-                    /**
-                     * {@inheritDoc}
-                     * @throws NoSuchElementException if this iterator has no remaining element
-                     */
-                    @Override
-                    public V next() throws NoSuchElementException {
-                        if (cursor2 >= toIndex2) {
-                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (_isInitialized) {
-                            return _columnList.get(cursor2++).get(rowIndex);
-                        } else {
-                            cursor2++;
-                            return null;
-                        }
-                    }
-
-                    @Override
-                    public void advance(final long n) {
-                        if (n <= 0) {
-                            return;
-                        }
-
-                        cursor2 = n < toIndex2 - cursor2 ? cursor2 + (int) n : toIndex2;
-                    }
-
-                    @Override
-                    public long count() {
-                        final long ret = toIndex2 - cursor2; //NOSONAR
-                        cursor2 = toIndex2;
-                        return ret;
-                    }
-                });
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return positions(fromRowIndex, toRowIndex, this::rowValueStream);
     }
 
     /**
@@ -6900,50 +6054,7 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Stream<Stream<V>> columnStreams(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
         checkColumnFromToIndex(fromColumnIndex, toColumnIndex, columnCount());
 
-        // A zero-row Sheet can still have columns. Return an empty value stream for each
-        // selected column instead of dropping the column dimension altogether.
-        if (fromColumnIndex == toColumnIndex) {
-            return Stream.empty();
-        }
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toColumnIndex;
-            private int cursor = fromColumnIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Stream<V> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return columnValueStream(cursor++);
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return positions(fromColumnIndex, toColumnIndex, this::columnValueStream);
     }
 
     /**
@@ -7017,98 +6128,7 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Stream<Pair<R, Stream<V>>> rows(final int fromRowIndex, final int toRowIndex) throws IndexOutOfBoundsException {
         checkRowFromToIndex(fromRowIndex, toRowIndex, rowCount());
 
-        // Rows remain addressable even when each row contains zero values.
-        if (fromRowIndex == toRowIndex) {
-            return Stream.empty();
-        }
-
-        initIndexMap();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toRowIndex;
-            private int cursor = fromRowIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Pair<R, Stream<V>> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final R rowKey = _rowKeyIndexMap.getByValue(cursor);
-
-                final Stream<V> row = Stream.of(new ObjIteratorEx<>() {
-                    private final int rowIndex = cursor++;
-                    private final int toIndex2 = columnCount();
-                    private int cursor2 = 0;
-
-                    @Override
-                    public boolean hasNext() {
-                        return cursor2 < toIndex2;
-                    }
-
-                    /**
-                     * {@inheritDoc}
-                     * @throws NoSuchElementException if this iterator has no remaining element
-                     */
-                    @Override
-                    public V next() throws NoSuchElementException {
-                        if (cursor2 >= toIndex2) {
-                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (_isInitialized) {
-                            return _columnList.get(cursor2++).get(rowIndex);
-                        } else {
-                            cursor2++;
-                            return null;
-                        }
-                    }
-
-                    @Override
-                    public void advance(final long n) {
-                        if (n <= 0) {
-                            return;
-                        }
-
-                        cursor2 = n < toIndex2 - cursor2 ? cursor2 + (int) n : toIndex2;
-                    }
-
-                    @Override
-                    public long count() {
-                        final long ret = toIndex2 - cursor2; //NOSONAR
-                        cursor2 = toIndex2;
-                        return ret;
-                    }
-                });
-
-                return Pair.of(rowKey, row);
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return positions(fromRowIndex, toRowIndex, row -> Pair.of(_rowKeySet.keyAt(row), rowValueStream(row)));
     }
 
     /**
@@ -7135,7 +6155,9 @@ public final class Sheet<R, C, V> implements Cloneable {
      * }</pre>
      *
      * <p>Note: the {@code DisposableObjArray} passed to {@code rowMapper} is reused across
-     * invocations and must not be retained beyond the scope of the mapper call.</p>
+     * invocations. Use {@link DisposableObjArray#copy()} to keep the values. Trying to consume
+     * another position from the same iterator inside the mapper throws {@link IllegalStateException}.
+     * If the mapper throws, the current position has already been consumed.</p>
      *
      * @param <T> the type of the mapped value for each row.
      * @param rowMapper a function that takes an integer and a DisposableObjArray as input and produces an object of type T.
@@ -7177,7 +6199,9 @@ public final class Sheet<R, C, V> implements Cloneable {
      * }</pre>
      *
      * <p>Note: the {@code DisposableObjArray} passed to {@code rowMapper} is reused across
-     * invocations and must not be retained beyond the scope of the mapper call.</p>
+     * invocations. Use {@link DisposableObjArray#copy()} to keep the values. Trying to consume
+     * another position from the same iterator inside the mapper throws {@link IllegalStateException}.
+     * If the mapper throws, the current position has already been consumed.</p>
      *
      * @param <T> the type of the mapped value for each row.
      * @param fromRowIndex the starting row index (inclusive)
@@ -7200,57 +6224,15 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        initIndexMap();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int columnLength = columnCount();
-            private final Object[] rowData = new Object[columnLength];
-            private final DisposableObjArray rowArray = DisposableObjArray.wrap(rowData);
-            private final int toIndex = toRowIndex;
-            private int cursor = fromRowIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
+        final Object[] values = new Object[columnCount()];
+        final DisposableObjArray row = DisposableObjArray.wrap(values);
+        return Stream.of(new TableIterator.Indexed<>(fromRowIndex, toRowIndex, index -> {
+            final R key = _rowKeySet.keyAt(index);
+            for (int i = 0; i < values.length; i++) {
+                values[i] = getValue(index, i);
             }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Pair<R, T> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final R rowKey = _rowKeyIndexMap.getByValue(cursor);
-
-                if (_isInitialized) {
-                    for (int i = 0; i < columnLength; i++) {
-                        rowData[i] = _columnList.get(i).get(cursor);
-                    }
-                }
-
-                return Pair.of(rowKey, rowMapper.apply(cursor++, rowArray));
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+            return Pair.of(key, rowMapper.apply(index, row));
+        }, false));
     }
 
     /**
@@ -7324,53 +6306,7 @@ public final class Sheet<R, C, V> implements Cloneable {
     public Stream<Pair<C, Stream<V>>> columns(final int fromColumnIndex, final int toColumnIndex) throws IndexOutOfBoundsException {
         checkColumnFromToIndex(fromColumnIndex, toColumnIndex, columnCount());
 
-        // Columns remain addressable even when each column contains zero values.
-        if (fromColumnIndex == toColumnIndex) {
-            return Stream.empty();
-        }
-
-        initIndexMap();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int toIndex = toColumnIndex;
-            private int cursor = fromColumnIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Pair<C, Stream<V>> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final C columnKey = _columnKeyIndexMap.getByValue(cursor);
-
-                return Pair.of(columnKey, columnValueStream(cursor++));
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+        return positions(fromColumnIndex, toColumnIndex, column -> Pair.of(_columnKeySet.keyAt(column), columnValueStream(column)));
     }
 
     /**
@@ -7397,7 +6333,9 @@ public final class Sheet<R, C, V> implements Cloneable {
      * }</pre>
      *
      * <p>Note: the {@code DisposableObjArray} passed to {@code columnMapper} is reused across
-     * invocations and must not be retained beyond the scope of the mapper call.</p>
+     * invocations. Use {@link DisposableObjArray#copy()} to keep the values. Trying to consume
+     * another position from the same iterator inside the mapper throws {@link IllegalStateException}.
+     * If the mapper throws, the current position has already been consumed.</p>
      *
      * @param <T> the type of the mapped value for each column.
      * @param columnMapper a function that takes an integer and a DisposableObjArray as input and produces an object of type T.
@@ -7439,7 +6377,9 @@ public final class Sheet<R, C, V> implements Cloneable {
      * }</pre>
      *
      * <p>Note: the {@code DisposableObjArray} passed to {@code columnMapper} is reused across
-     * invocations and must not be retained beyond the scope of the mapper call.</p>
+     * invocations. Use {@link DisposableObjArray#copy()} to keep the values. Trying to consume
+     * another position from the same iterator inside the mapper throws {@link IllegalStateException}.
+     * If the mapper throws, the current position has already been consumed.</p>
      *
      * @param <T> the type of the mapped value for each column.
      * @param fromColumnIndex the starting column index (inclusive)
@@ -7462,65 +6402,24 @@ public final class Sheet<R, C, V> implements Cloneable {
             return Stream.empty();
         }
 
-        initIndexMap();
-
-        return Stream.of(new ObjIteratorEx<>() {
-            private final int rowLength = rowCount();
-            private final Object[] columnData = new Object[rowLength];
-            private final DisposableObjArray columnArray = DisposableObjArray.wrap(columnData);
-            private final int toIndex = toColumnIndex;
-            private int cursor = fromColumnIndex;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < toIndex;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Pair<C, T> next() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+        final Object[] values = new Object[rowCount()];
+        final DisposableObjArray column = DisposableObjArray.wrap(values);
+        return Stream.of(new TableIterator.Indexed<>(fromColumnIndex, toColumnIndex, index -> {
+            final C key = _columnKeySet.keyAt(index);
+            final List<V> data = columnAt(index);
+            if (data == null) {
+                Arrays.fill(values, null);
+            } else if (data.getClass() == ArrayList.class && data.size() == values.length) {
+                data.toArray(values);
+            } else {
+                // A live source can grow or shrink. Copy by index to avoid a stale
+                // buffer when List.toArray would replace it or leave a tail.
+                for (int i = 0; i < values.length; i++) {
+                    values[i] = data.get(i);
                 }
-
-                final C columnKey = _columnKeyIndexMap.getByValue(cursor);
-
-                if (_isInitialized) {
-                    // Copy cell by cell rather than through List.toArray(T[]): toArray allocates and returns
-                    // a *new* array when the column has grown beyond columnData, and leaves a stale tail plus
-                    // a null sentinel when it has shrunk. Either way its return value must not be discarded.
-                    // Ignoring it meant that a row added or removed while this Stream was live silently
-                    // handed the mapper the previous column's values under the current column's key, instead
-                    // of failing the way the rows(int, int, IntObjFunction) twin does.
-                    final List<V> column = _columnList.get(cursor);
-
-                    for (int i = 0; i < rowLength; i++) {
-                        columnData[i] = column.get(i);
-                    }
-                }
-
-                return Pair.of(columnKey, columnMapper.apply(cursor++, columnArray));
             }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-            }
-
-            @Override
-            public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                return ret;
-            }
-        });
+            return Pair.of(key, columnMapper.apply(index, column));
+        }, false));
     }
 
     /**
@@ -7528,7 +6427,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * <p>
      * Each row in the Sheet becomes a row in the Dataset, with the column keys serving as the column names.
      * The data preserves its row structure, making this ideal for row-oriented data processing. The Dataset's
-     * columns are named using {@link N#toString(Object)} on the Sheet's column keys. The resulting names
+     * columns are named using {@link N#toString(Object) N.toString} on the Sheet's column keys. The resulting names
      * must be non-empty and unique. A Sheet with rows but no columns is rejected with IllegalArgumentException because Dataset cannot preserve that row count.
      * </p>
      *
@@ -7561,16 +6460,9 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         final List<List<Object>> datasetColumnList = new ArrayList<>(columnLength);
 
-        if (_isInitialized) {
-            for (final List<V> column : _columnList) {
-                datasetColumnList.add(new ArrayList<>(column));
-            }
-        } else {
-            for (int i = 0; i < columnLength; i++) {
-                final List<Object> column = new ArrayList<>(rowLength);
-                N.fill(column, 0, rowLength, null);
-                datasetColumnList.add(column);
-            }
+        for (int i = 0; i < columnLength; i++) {
+            final List<V> column = columnAt(i);
+            datasetColumnList.add(column == null ? nullList(rowLength) : new ArrayList<>(column));
         }
 
         return new RowDataset(datasetColumnNameList, datasetColumnList, null, true);
@@ -7581,7 +6473,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * <p>
      * Each column in the Sheet becomes a row in the Dataset, with the row keys serving as the column names.
      * This effectively transposes the data, making Sheet columns into Dataset rows. The Dataset's
-     * columns are named using {@link N#toString(Object)} on the Sheet's row keys. The resulting names
+     * columns are named using {@link N#toString(Object) N.toString} on the Sheet's row keys. The resulting names
      * must be non-empty and unique. A Sheet with columns but no rows is rejected with IllegalArgumentException because the transposed Dataset cannot preserve that row count.
      * </p>
      *
@@ -7615,22 +6507,17 @@ public final class Sheet<R, C, V> implements Cloneable {
 
         final List<List<Object>> datasetColumnList = new ArrayList<>(rowLength);
 
-        if (_isInitialized) {
-            for (int i = 0; i < rowLength; i++) {
-                final List<Object> column = new ArrayList<>(columnLength);
-
-                for (int j = 0; j < columnLength; j++) {
-                    column.add(_columnList.get(j).get(i));
-                }
-
-                datasetColumnList.add(column);
+        for (int i = 0; i < rowLength; i++) {
+            if (_columnList == null) {
+                datasetColumnList.add(nullList(columnLength));
+                continue;
             }
-        } else {
-            for (int i = 0; i < rowLength; i++) {
-                final List<Object> column = new ArrayList<>(columnLength);
-                N.fill(column, 0, columnLength, null);
-                datasetColumnList.add(column);
+
+            final List<Object> column = new ArrayList<>(columnLength);
+            for (int j = 0; j < columnLength; j++) {
+                column.add(getValue(i, j));
             }
+            datasetColumnList.add(column);
         }
 
         return new RowDataset(datasetColumnNameList, datasetColumnList, null, true);
@@ -7701,21 +6588,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #toTransposedArray()
      */
     public Object[][] toArray() {
-        final int rowLength = rowCount();
-        final int columnLength = columnCount();
-        final Object[][] copy = new Object[rowLength][columnLength];
-
-        if (_isInitialized) {
-            for (int i = 0; i < columnLength; i++) {
-                final List<V> column = _columnList.get(i);
-
-                for (int j = 0; j < rowLength; j++) {
-                    copy[j][i] = column.get(j);
-                }
-            }
-        }
-
-        return copy;
+        return copyRows(new Object[rowCount()][columnCount()]);
     }
 
     /**
@@ -7755,20 +6628,20 @@ public final class Sheet<R, C, V> implements Cloneable {
             throw new ClassCastException("Primitive componentType is not supported for generic Object[][] return: " + componentType.getName());
         }
 
-        final int rowLength = rowCount();
-        final int columnLength = columnCount();
-        final T[][] copy = Array.newInstance(componentType, rowLength, columnLength);
+        return copyRows(Array.newInstance(componentType, rowCount(), columnCount()));
+    }
 
-        if (_isInitialized) {
-            for (int i = 0; i < columnLength; i++) {
+    private <T> T[][] copyRows(final T[][] copy) {
+        if (_columnList != null) {
+            for (int i = 0; i < _columnList.size(); i++) {
                 final List<V> column = _columnList.get(i);
-
-                for (int j = 0; j < rowLength; j++) {
-                    copy[j][i] = (T) column.get(j);
+                if (column != null) {
+                    for (int j = 0; j < copy.length; j++) {
+                        copy[j][i] = (T) column.get(j);
+                    }
                 }
             }
         }
-
         return copy;
     }
 
@@ -7797,17 +6670,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @see #toArray()
      */
     public Object[][] toTransposedArray() {
-        final int rowLength = rowCount();
-        final int columnLength = columnCount();
-        final Object[][] copy = new Object[columnLength][rowLength];
-
-        if (_isInitialized) {
-            for (int i = 0; i < columnLength; i++) {
-                _columnList.get(i).toArray(copy[i]);
-            }
-        }
-
-        return copy;
+        return copyColumns(new Object[columnCount()][rowCount()]);
     }
 
     /**
@@ -7848,16 +6711,18 @@ public final class Sheet<R, C, V> implements Cloneable {
             throw new ClassCastException("Primitive componentType is not supported for generic Object[][] return: " + componentType.getName());
         }
 
-        final int rowLength = rowCount();
-        final int columnLength = columnCount();
-        final T[][] copy = Array.newInstance(componentType, columnLength, rowLength);
+        return copyColumns(Array.newInstance(componentType, columnCount(), rowCount()));
+    }
 
-        if (_isInitialized) {
-            for (int i = 0; i < columnLength; i++) {
-                _columnList.get(i).toArray(copy[i]);
+    private <T> T[][] copyColumns(final T[][] copy) {
+        if (_columnList != null) {
+            for (int i = 0; i < copy.length; i++) {
+                final List<V> column = _columnList.get(i);
+                if (column != null) {
+                    column.toArray(copy[i]);
+                }
             }
         }
-
         return copy;
     }
 
@@ -8114,7 +6979,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      *
      * @param rowKeySet the row keys to include in the output; {@code null} is treated as empty
      * @param columnKeySet the column keys to include in the output; {@code null} is treated as empty
-     * @throws IllegalArgumentException if any specified row or column keys do not exist in this Sheet.
+     * @throws IllegalArgumentException if a key is missing or the selection exceeds the maximum display array length
      * @throws UncheckedIOException if appending the formatted table or flushing its output fails
      * @see #println()
      * @see #println(Collection, Collection, Appendable)
@@ -8187,8 +7052,8 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @param rowKeySet the collection of row keys to include in the output; {@code null} is treated as empty
      * @param columnKeySet the collection of column keys to include in the output; {@code null} is treated as empty
      * @param output the destination for the formatted output; must not be {@code null}
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if any specified row or column keys do
-     *         not exist in this Sheet.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, a key is missing or the selection
+     *         exceeds the maximum display array length
      * @throws UncheckedIOException if appending the formatted table or flushing its output fails
      * @see #println()
      * @see #println(Appendable)
@@ -8203,9 +7068,9 @@ public final class Sheet<R, C, V> implements Cloneable {
      * Prints a subset of the Sheet to the specified Appendable output with a prefix on each line.
      * <p>
      * Outputs a formatted ASCII table containing only the rows and columns specified by the key sets
-     * with the specified prefix prepended to every line. Both key collections tolerate {@code null} and
-     * empty: a {@code null} collection is treated as empty, and when both are empty a placeholder empty
-     * table is written.
+     * with the specified prefix prepended to every line. The keys are displayed in encounter order,
+     * including duplicates. Each {@code null} selection is treated as empty. When both selections are
+     * empty, the output consists of a single empty cell.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -8230,8 +7095,8 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @param columnKeySet the collection of column keys to include in the output; {@code null} is treated as empty
      * @param prefix the string to prepend to each line of output; may be {@code null} or empty for no prefix
      * @param output the destination for the formatted output; must not be {@code null}
-     * @throws IllegalArgumentException if {@code output} is {@code null}, or if any specified row or column keys do
-     *         not exist in this Sheet.
+     * @throws IllegalArgumentException if {@code output} is {@code null}, a key is missing or the selection
+     *         exceeds the maximum display array length (including the column for row labels)
      * @throws UncheckedIOException if appending the formatted table or flushing its output fails
      * @see #println()
      * @see #println(String)
@@ -8239,237 +7104,79 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     public void println(final Collection<R> rowKeySet, final Collection<C> columnKeySet, final String prefix, final Appendable output)
             throws IllegalArgumentException, UncheckedIOException {
-        // Normalize null to empty: the body's guards treat null as empty everywhere except the
-        // size() calls and iteration loops, which would NPE when exactly one side is null.
-        if (rowKeySet == null || columnKeySet == null) {
-            println(rowKeySet == null ? N.emptyList() : rowKeySet, columnKeySet == null ? N.emptyList() : columnKeySet, prefix, output);
-            return;
-        }
-
-        if (N.notEmpty(rowKeySet) && !_rowKeySet.containsAll(rowKeySet)) {
-            throw new IllegalArgumentException(
-                    keySetMismatchMessage("Row keys: ", missingKeys(rowKeySet, _rowKeySet), " are not included in this sheet row keys: ", _rowKeySet));
-        }
-
-        if (N.notEmpty(columnKeySet) && !_columnKeySet.containsAll(columnKeySet)) {
-            throw new IllegalArgumentException(keySetMismatchMessage("Column keys: ", missingKeys(columnKeySet, _columnKeySet),
-                    " are not included in this sheet Column keys: ", _columnKeySet));
-        }
-
         N.checkArgNotNull(output, cs.output);
 
-        final boolean isBothEmpty = N.isEmpty(rowKeySet) && N.isEmpty(columnKeySet);
-        final int rowLen;
-        final int columnLen;
-        final List<String> columnNameList;
-        final List<List<String>> strColumnList;
-        final int[] maxColumnLens;
+        final Collection<R> rows = rowKeySet == null ? N.emptyList() : rowKeySet;
+        final Collection<C> columns = columnKeySet == null ? N.emptyList() : columnKeySet;
+        final int rowLen = rows.size();
+        final int selectedColumns = columns.size();
 
-        // Materialize key/cell text and display widths before writing any prefix or borrowing a pooled writer.
-        if (isBothEmpty) {
-            rowLen = 0;
-            columnLen = 0;
-            columnNameList = null;
-            strColumnList = null;
-            maxColumnLens = null;
-        } else {
-            rowLen = rowKeySet.size();
-            columnLen = N.max(2, columnKeySet.size() + 1);
+        checkValueCount(rowLen >= 0 && selectedColumns >= 0);
 
-            final int[] rowIndices = new int[rowLen];
-            int idx = 0;
+        // Display selections can repeat a key, so their sizes are independent of the sheet's dimensions.
+        if (rowLen > N.MAX_ARRAY_SIZE || selectedColumns >= N.MAX_ARRAY_SIZE) {
+            throw new IllegalArgumentException("Too many rows or columns to display");
+        }
 
-            for (final R rowKey : rowKeySet) {
-                rowIndices[idx++] = getRowIndex(rowKey);
+        // Validate every row and column key in one pass per collection before formatting any labels or
+        // cells (so toString() errors or side effects cannot run before missing-key checks), and verify
+        // that each iterator count matches its collection's reported size.
+        // A blank sheet needs neither position list. Use the same decision when rendering the cells.
+        final boolean hasValues = _columnList != null && rowLen > 0 && selectedColumns > 0;
+        final boolean allRows = rows == _rowKeySet && rowLen == _rowKeySet.size() && _rowKeySet.hasScalarKeys();
+        final IntList rowIndices = hasValues && !allRows ? new IntList(Math.min(rowLen, 65536)) : null;
+        final List<R> validatedRows = allRows ? new ArrayList<>(_rowKeySet.order) : displayKeys(rows, rowLen, _rowKeySet, true, rowIndices);
+        final boolean allColumns = columns == _columnKeySet && selectedColumns == _columnKeySet.size() && _columnKeySet.hasScalarKeys();
+        final IntList columnIndices = hasValues && !allColumns ? new IntList(Math.min(selectedColumns, 65536)) : null;
+        final List<C> validatedColumns = allColumns ? new ArrayList<>(_columnKeySet.order)
+                : displayKeys(columns, selectedColumns, _columnKeySet, false, columnIndices);
+
+        final InternalUtil.TablePrinter table = new InternalUtil.TablePrinter(rowLen, selectedColumns, true);
+        if (rowLen != 0 || selectedColumns != 0) {
+            final InternalUtil.TablePrinter.Column labels = table.addColumn(" ");
+            for (int row = 0; row < rowLen; row++) {
+                labels.add(validatedRows.get(row));
             }
 
-            final int[] columnIndices = new int[columnLen];
-            idx = 0;
-            columnIndices[idx++] = -1; // rowKey Column
-
-            if (N.isEmpty(columnKeySet)) {
-                columnIndices[idx] = -1;
-            } else {
-                for (final C columnKey : columnKeySet) {
-                    columnIndices[idx++] = getColumnIndex(columnKey);
-                }
+            if (selectedColumns == 0) {
+                table.addConstantColumn(" ", " ");
             }
 
-            columnNameList = new ArrayList<>(columnLen);
-            columnNameList.add(" "); // add for row key column
-
-            if (N.isEmpty(columnKeySet)) {
-                columnNameList.add(" "); // add for row key column
-            } else {
-                for (final C ck : columnKeySet) {
-                    columnNameList.add(N.toString(ck));
-                }
-            }
-
-            strColumnList = new ArrayList<>(columnLen);
-            maxColumnLens = new int[columnLen];
-
-            for (int i = 0; i < columnLen; i++) {
-                final List<String> strColumn = new ArrayList<>(rowLen);
-                int maxLen = Strings.displayWidth(columnNameList.get(i));
-                String str = null;
-
-                if (i == 0) {
-                    for (final R rk : rowKeySet) {
-                        str = N.toString(rk);
-                        maxLen = N.max(maxLen, Strings.displayWidth(str));
-                        strColumn.add(str);
-                    }
-                } else if (columnIndices[i] < 0) {
-                    maxLen = N.max(maxLen, 1);
-                    N.fill(strColumn, 0, rowLen, " ");
-                } else if (!_isInitialized) {
-                    // Reserve the width of "null" only when a "null" is actually printed. With no rows the
-                    // fill below is a no-op, so widening here made a Sheet emptied by removeRow and one
-                    // built empty - which are equals() - render at different widths.
-                    if (rowLen > 0) {
-                        maxLen = N.max(maxLen, 4);
-                    }
-
-                    N.fill(strColumn, 0, rowLen, "null");
+            for (int col = 0; col < selectedColumns; col++) {
+                final String header = N.toString(validatedColumns.get(col));
+                final List<V> column = hasValues ? columnAt(columnIndices == null ? col : columnIndices.get(col)) : null;
+                if (column == null) {
+                    table.addConstantColumn(header, "null");
                 } else {
-                    final List<V> column = _columnList.get(columnIndices[i]);
-
-                    for (final int rowIndex : rowIndices) {
-                        str = N.toString(column.get(rowIndex));
-                        maxLen = N.max(maxLen, Strings.displayWidth(str));
-                        strColumn.add(str);
+                    final InternalUtil.TablePrinter.Column values = table.addColumn(header);
+                    for (int row = 0; row < rowLen; row++) {
+                        values.add(column.get(rowIndices == null ? row : rowIndices.get(row)));
                     }
                 }
-
-                maxColumnLens[i] = maxLen;
-                strColumnList.add(strColumn);
             }
         }
 
-        final boolean isBufferedWriter = output instanceof Writer writer && IOUtil.isBufferedWriter(writer);
-        final Writer bw = isBufferedWriter ? (Writer) output : (output instanceof Writer writer ? Objectory.createBufferedWriter((writer)) : null);
-        final Appendable appendable = bw != null ? bw : output;
-        final String lineSeparator = Strings.isEmpty(prefix) ? IOUtil.LINE_SEPARATOR_UNIX : (IOUtil.LINE_SEPARATOR_UNIX + prefix);
-        boolean completed = false;
+        table.print(prefix, output);
+    }
 
-        try {
-            if (N.notEmpty(prefix)) {
-                appendable.append(prefix);
+    private static <K> List<K> displayKeys(final Collection<K> selected, final int reported, final Axis<K> axis, final boolean rows, final IntList indices) {
+        final List<K> validated = reported == 0 ? N.emptyList() : new ArrayList<>(Math.min(reported, 65536));
+        final Iterator<K> keys = selected.iterator();
+        while (keys.hasNext()) {
+            final K key = keys.next();
+            final int index = axis.indexOf(key);
+            if (index < 0) {
+                throw missingSelection(key, keys, reported, axis, rows);
             }
 
-            if (isBothEmpty) {
-                appendable.append("+---+");
-                appendable.append(lineSeparator);
-                appendable.append("|   |");
-                appendable.append(lineSeparator);
-                appendable.append("+---+");
-            } else {
-                final char hch = '-';
-                final char hchDelta = 2;
-                for (int i = 0; i < columnLen; i++) {
-                    if (i == 0) {
-                        appendable.append(Strings.repeat(' ', maxColumnLens[i] + hchDelta + 1));
-                    } else {
-                        appendable.append('+');
-
-                        appendable.append(Strings.repeat(hch, maxColumnLens[i] + hchDelta));
-                    }
-                }
-
-                appendable.append('+');
-                appendable.append(lineSeparator);
-
-                for (int i = 0; i < columnLen; i++) {
-                    if (i == 0) {
-                        appendable.append("  ");
-                    } else {
-                        appendable.append(" | ");
-                    }
-
-                    appendable.append(Strings.padEndToDisplayWidth(columnNameList.get(i), maxColumnLens[i]));
-                }
-
-                appendable.append(" |");
-                appendable.append(lineSeparator);
-
-                for (int i = 0; i < columnLen; i++) {
-                    appendable.append('+');
-
-                    if (i == 1 && N.isEmpty(columnKeySet)) {
-                        appendable.append(Strings.repeat(' ', maxColumnLens[i] + hchDelta));
-                    } else {
-                        appendable.append(Strings.repeat(hch, maxColumnLens[i] + hchDelta));
-                    }
-                }
-
-                appendable.append('+');
-
-                for (int j = 0; j < rowLen; j++) {
-                    appendable.append(lineSeparator);
-
-                    for (int i = 0; i < columnLen; i++) {
-                        if (i == 0) {
-                            appendable.append("| ");
-                        } else {
-                            appendable.append(" | ");
-                        }
-
-                        appendable.append(Strings.padEndToDisplayWidth(strColumnList.get(i).get(j), maxColumnLens[i]));
-                    }
-
-                    appendable.append(" |");
-                }
-
-                if (rowLen == 0) {
-                    appendable.append(lineSeparator);
-
-                    // Same cell framing as a data row - see RowDataset.println(...). Padding the gap between
-                    // columns with plain spaces instead of writing " | " rendered a zero-row Sheet as a
-                    // single cell spanning every column.
-                    for (int i = 0; i < columnLen; i++) {
-                        if (i == 0) {
-                            appendable.append("| ");
-                        } else {
-                            appendable.append(" | ");
-                        }
-
-                        appendable.append(Strings.padEndToDisplayWidth("", maxColumnLens[i]));
-                    }
-
-                    appendable.append(" |");
-                }
-
-                appendable.append(lineSeparator);
-
-                for (int i = 0; i < columnLen; i++) {
-                    appendable.append('+');
-
-                    appendable.append(Strings.repeat(hch, maxColumnLens[i] + hchDelta));
-                }
-
-                appendable.append('+');
-            }
-
-            appendable.append(IOUtil.LINE_SEPARATOR_UNIX);
-
-            if (bw != null) {
-                bw.flush();
-            }
-
-            completed = true;
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            if (bw != null && !isBufferedWriter) {
-                if (!completed && bw instanceof com.landawn.abacus.util.BufferedWriter pooledBw) {
-                    // Discard buffered data so Objectory.recycle does not re-flush a broken Writer and mask the primary exception.
-                    pooledBw._reset();
-                }
-
-                Objectory.recycle((BufferedWriter) bw);
+            checkValueCount(validated.size() < reported);
+            validated.add(key);
+            if (indices != null) {
+                indices.add(index);
             }
         }
+        checkValueCount(validated.size() == reported);
+        return validated;
     }
 
     /**
@@ -8486,19 +7193,24 @@ public final class Sheet<R, C, V> implements Cloneable {
     public int hashCode() {
         final int prime = 31;
         int result = 1;
-        result = prime * result + orderedKeyHashCode(_rowKeySet);
-        result = prime * result + orderedKeyHashCode(_columnKeySet);
-        // Note: when uninitialized, all cells are conceptually null. An initialized but all-null
-        // _columnList must hash the same as an uninitialized sheet to keep equals/hashCode consistent.
-        // Both the "is any cell non-null?" test and List.hashCode() walk every cell, so they are fused into
-        // one pass here: the cell hash is accumulated speculatively and discarded if nothing turned out to
-        // be non-null. The accumulation reproduces List.hashCode()'s algorithm exactly, so the result is
-        // identical to `_columnList.hashCode()`.
+        result = prime * result + _rowKeySet.order.hashCode();
+        result = prime * result + _columnKeySet.order.hashCode();
+
+        // Preserve the original nested List hash, including its special case for an
+        // entirely empty grid. All absent columns have the same logical length.
+        int emptyHash = 0;
         int cellsHash = 1;
         boolean anyNonNull = false;
 
-        if (_isInitialized) {
+        if (_columnList != null) {
             for (final List<V> column : _columnList) {
+                if (column == null) {
+                    if (emptyHash == 0) {
+                        emptyHash = Collections.nCopies(rowCount(), null).hashCode();
+                    }
+                    cellsHash = prime * cellsHash + emptyHash;
+                    continue;
+                }
                 int columnHash = 1;
 
                 for (final V e : column) {
@@ -8511,62 +7223,6 @@ public final class Sheet<R, C, V> implements Cloneable {
         }
 
         return prime * result + (anyNonNull ? cellsHash : 0);
-    }
-
-    /**
-     * Order-sensitive hash of a key collection, using the same hash codes as keyed lookup.
-     * The key sets have order-insensitive hash codes, so this
-     * cannot delegate to them; it computes the list hash in place rather than copying into an {@code ArrayList}
-     * first, because it runs on every {@link #hashCode()} call.
-     */
-    private static int orderedKeyHashCode(final Collection<?> keys) {
-        if (keys == null) {
-            return 0;
-        }
-
-        int result = 1;
-
-        for (final Object key : keys) {
-            result = 31 * result + Objects.hashCode(key);
-        }
-
-        return result;
-    }
-
-    /** Order-sensitive equality of two key collections, without copying either one. */
-    private static boolean orderedKeysEqual(final Collection<?> keys1, final Collection<?> keys2) {
-        if (keys1 == keys2) {
-            return true;
-        }
-
-        if (keys1 == null || keys2 == null || keys1.size() != keys2.size()) {
-            return false;
-        }
-
-        final Iterator<?> iter1 = keys1.iterator();
-        final Iterator<?> iter2 = keys2.iterator();
-
-        while (iter1.hasNext()) {
-            if (!Objects.equals(iter1.next(), iter2.next())) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private boolean hasAnyNonNullValue() {
-        if (!_isInitialized) {
-            return false;
-        }
-        for (final List<V> column : _columnList) {
-            for (final V e : column) {
-                if (e != null) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     /**
@@ -8613,38 +7269,41 @@ public final class Sheet<R, C, V> implements Cloneable {
             return true;
         }
 
-        if (obj == null || !(obj instanceof Sheet)) {
+        if (!(obj instanceof Sheet<?, ?, ?> other)) {
             return false;
         }
 
-        final Sheet<R, C, V> other = (Sheet<R, C, V>) obj;
-
-        if (!orderedKeysEqual(_rowKeySet, other._rowKeySet) || !orderedKeysEqual(_columnKeySet, other._columnKeySet)) {
+        if (!_rowKeySet.order.equals(other._rowKeySet.order) || !_columnKeySet.order.equals(other._columnKeySet.order)) {
             return false;
         }
 
-        // Treat an uninitialized sheet as equivalent to an initialized one with all-null cells.
-        if (_isInitialized && other._isInitialized) {
-            return N.equals(other._columnList, _columnList);
-        }
-
-        if (!_isInitialized && !other._isInitialized) {
+        if (_columnList == null && other._columnList == null) {
             return true;
         }
 
-        // Exactly one is initialized: equal only if the initialized side has no non-null values.
-        return _isInitialized ? !hasAnyNonNullValue() : !other.hasAnyNonNullValue();
+        for (int i = 0, len = columnCount(); i < len; i++) {
+            final List<V> a = columnAt(i);
+            final List<?> b = other.columnAt(i);
+            if (a == null || b == null) {
+                if (!N.allNull(a) || !N.allNull(b)) {
+                    return false;
+                }
+            } else if (!a.equals(b)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
      * Returns a string representation of this Sheet.
      * <p>
      * The string contains the row keys, column keys, and all column data in a structured format. Keys and
-     * values are rendered with {@link N#toString(Object)}, so array keys and values show their contents. Every
+     * values are rendered with {@link N#toString(Object) N.toString}, so array keys and values show their contents. Every
      * column is listed, with {@code null} for each unset cell, so a Sheet that has no storage yet prints the same as
      * an equal all-{@code null} Sheet. (Equal Sheets can still print differently when a key or value's
      * {@code toString} depends on more than its equality, e.g. two equal {@code LinkedHashSet}s in different orders.)
-     * This is primarily useful for debugging and logging purposes.
+     * A reference back to this Sheet during rendering is shown as {@code (this Sheet)}.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -8664,145 +7323,68 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     @Override
     public String toString() {
-        final StringBuilder sb = Objectory.createStringBuilder();
-
-        try {
-            // Keys go through N.toString so a raw-array key renders by content, as println renders it, instead of
-            // as "[I@1b6d3586". A Sheet without storage still lists every column (as all-null values): it is
-            // equal to an initialized all-null Sheet, so the two must not print differently.
-            sb.append("{rowKeySet=");
-            appendKeysForToString(sb, _rowKeySet);
-            sb.append(", columnKeySet=");
-            appendKeysForToString(sb, _columnKeySet);
-            sb.append(", columns={");
-
-            final int rowCount = rowCount();
-            int columnIndex = 0;
-
-            for (final C columnKey : _columnKeySet) {
-                if (columnIndex > 0) {
-                    sb.append(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
-                }
-
-                sb.append(N.toString(columnKey)).append('=');
-
-                if (_isInitialized) {
-                    sb.append(N.toString(_columnList.get(columnIndex)));
-                } else {
-                    sb.append('[');
-
-                    for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
-                        if (rowIndex > 0) {
-                            sb.append(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
-                        }
-
-                        sb.append(Strings.NULL);
-                    }
-
-                    sb.append(']');
-                }
-
-                columnIndex++;
-            }
-
-            sb.append("}}");
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
-        }
+        return InternalUtil.tableToString(this, "(this Sheet)", Sheet::appendTable);
     }
 
-    private static void appendKeysForToString(final StringBuilder sb, final Collection<?> keys) {
-        sb.append('[');
+    private void appendTable(final StringBuilder sb) {
+        // Keys go through N.toString so a raw-array key renders by content, as println renders it, instead of
+        // as "[I@1b6d3586". A Sheet without storage still lists every column (as all-null values): it is
+        // equal to an initialized all-null Sheet, so the two must not print differently.
+        sb.append("{rowKeySet=");
+        InternalUtil.appendTableValues(sb, _rowKeySet);
+        sb.append(", columnKeySet=");
+        InternalUtil.appendTableValues(sb, _columnKeySet);
+        sb.append(", columns={");
 
-        int i = 0;
+        final int rowCount = rowCount();
+        int columnIndex = 0;
 
-        for (final Object key : keys) {
-            if (i++ > 0) {
+        for (final C columnKey : _columnKeySet) {
+            if (columnIndex > 0) {
                 sb.append(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
             }
 
-            sb.append(N.toString(key));
-        }
+            sb.append(N.toString(columnKey)).append('=');
 
-        sb.append(']');
-    }
+            final List<V> column = columnAt(columnIndex);
+            if (column != null) {
+                InternalUtil.appendTableValues(sb, column);
+            } else {
+                sb.append('[');
 
-    private void init() {
-        // The constructors build the row/column index maps, so this is a no-op for every instance that went
-        // through one. It stays as the safety net for an instance materialised without a constructor
-        // (deserialization) - see getRowIndex(Object).
-        initIndexMap();
-
-        if (!_isInitialized) {
-            final int rowLength = rowCount();
-            final int columnLength = columnCount();
-            _columnList = new ArrayList<>(columnLength);
-
-            for (int i = 0; i < columnLength; i++) {
-                final List<V> column = new ArrayList<>(rowLength);
-                N.fill(column, 0, rowLength, null);
-                _columnList.add(column);
-            }
-
-            _isInitialized = true;
-        }
-    }
-
-    private void initIndexMap() {
-        if (_rowKeyIndexMap == null) {
-            synchronized (this) {
-                if (_rowKeyIndexMap == null) {
-                    // Populate locally before publishing so concurrent readers of a deserialized Sheet never see a half-built map.
-                    final BiMap<R, Integer> rowKeyIndexMap = N.newBiMap(rowCount());
-                    int index = 0;
-                    for (final R rowKey : _rowKeySet) {
-                        rowKeyIndexMap.put(rowKey, index++);
+                for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+                    if (rowIndex > 0) {
+                        sb.append(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
                     }
-                    _rowKeyIndexMap = rowKeyIndexMap;
+
+                    sb.append(Strings.NULL);
                 }
+
+                sb.append(']');
             }
+
+            columnIndex++;
         }
 
-        if (_columnKeyIndexMap == null) {
-            synchronized (this) {
-                if (_columnKeyIndexMap == null) {
-                    final BiMap<C, Integer> columnKeyIndexMap = N.newBiMap(columnCount());
-                    int index = 0;
-                    for (final C columnKey : _columnKeySet) {
-                        columnKeyIndexMap.put(columnKey, index++);
-                    }
-                    _columnKeyIndexMap = columnKeyIndexMap;
-                }
-            }
-        }
+        sb.append("}}");
     }
 
-    /**
-     * Checks if the provided rowKey is a valid key for a row in the Sheet.
-     * The rowKey is valid if it exists in the Sheet's row keys.
-     *
-     * @param rowKey the key of the row to be checked
-     * @throws IllegalArgumentException if the rowKey does not exist in the Sheet.
-     */
-    private void checkRowKey(final R rowKey) throws IllegalArgumentException {
-        if (!_rowKeySet.contains(rowKey)) {
-            throw new IllegalArgumentException("No row found by key: " + keyToString(rowKey));
-        }
+    private List<V> columnAt(final int columnIndex) {
+        return _columnList == null ? null : _columnList.get(columnIndex);
     }
 
-    /**
-     * Checks if the provided columnKey is a valid key for a column in the Sheet.
-     * The columnKey is valid if it exists in the Sheet's column keys.
-     *
-     * @param columnKey the key of the column to be checked
-     * @throws IllegalArgumentException if the columnKey does not exist in the Sheet.
-     */
-    private void checkColumnKey(final C columnKey) throws IllegalArgumentException {
-        if (!_columnKeySet.contains(columnKey)) {
-            throw new IllegalArgumentException("No column found by key: " + keyToString(columnKey));
+    private ArrayList<List<V>> columnsForWrite() {
+        if (_columnList == null) {
+            _columnList = nullList(columnCount());
         }
+        columnStorageVersion++;
+        return _columnList;
+    }
+
+    private static <T> ArrayList<T> nullList(final int size) {
+        final ArrayList<T> values = new ArrayList<>(size);
+        N.fill(values, 0, size, null);
+        return values;
     }
 
     /**
@@ -8875,17 +7457,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @throws IllegalArgumentException if the row key does not exist in this Sheet.
      */
     private int getRowIndex(final R rowKey) throws IllegalArgumentException {
-        if (_rowKeyIndexMap == null) { // only an instance materialised without running a constructor (deserialization) can get here
-            this.initIndexMap();
-        }
-
-        final Integer index = _rowKeyIndexMap.get(rowKey);
-
-        if (index == null) {
-            throw new IllegalArgumentException("No row found by key: " + keyToString(rowKey));
-        }
-
-        return index;
+        return _rowKeySet.indexFor(rowKey, true);
     }
 
     /**
@@ -8897,17 +7469,7 @@ public final class Sheet<R, C, V> implements Cloneable {
      * @throws IllegalArgumentException if the column key does not exist in this Sheet.
      */
     private int getColumnIndex(final C columnKey) throws IllegalArgumentException {
-        if (_columnKeyIndexMap == null) { // see getRowIndex(Object)
-            this.initIndexMap();
-        }
-
-        final Integer index = _columnKeyIndexMap.get(columnKey);
-
-        if (index == null) {
-            throw new IllegalArgumentException("No column found by key: " + keyToString(columnKey));
-        }
-
-        return index;
+        return _columnKeySet.indexFor(columnKey, false);
     }
 
     private static final int MAX_KEY_ELEMENTS_IN_MESSAGE = 32;
@@ -8977,6 +7539,26 @@ public final class Sheet<R, C, V> implements Cloneable {
         }
 
         return str + suffix + (arrayKey && explainArrayIdentity ? ARRAY_KEY_IDENTITY_NOTE : Strings.EMPTY);
+    }
+
+    private static <K> IllegalArgumentException missingSelection(final K first, final Iterator<K> rest, final int requested, final Set<K> actual,
+            final boolean rows) {
+        // Continue the original traversal for ordinary selections. A compact list may
+        // have billions of repetitions, so report just the first missing key for large inputs.
+        final Set<K> missing = new LinkedHashSet<>();
+        missing.add(first);
+        if (requested <= 1024) {
+            while (rest.hasNext()) {
+                final K key = rest.next();
+                if (!actual.contains(key)) {
+                    missing.add(key);
+                }
+            }
+        }
+
+        final String message = rows ? keySetMismatchMessage("Row keys: ", missing, " are not included in this sheet row keys: ", actual)
+                : keySetMismatchMessage("Column keys: ", missing, " are not included in this sheet Column keys: ", actual);
+        return new IllegalArgumentException(message);
     }
 
     private static <K> Set<K> missingKeys(final Collection<? extends K> requested, final Set<?> actual) {
@@ -9103,24 +7685,21 @@ public final class Sheet<R, C, V> implements Cloneable {
      */
     public record Point(int rowIndex, int columnIndex) {
 
-        // Note on the size: the cache is populated eagerly in the static initializer below, so its whole cost
-        // is paid the first time anything touches Point - including a bare read of Point.ZERO. At 128 that is
-        // 16,384 Point instances plus the backing arrays, measured at ~420 KB on JDK 25. Shrinking it is a
-        // pure trade of that footprint against allocation avoidance for small coordinates and needs a
-        // benchmark to settle; SheetTest.testPointOf_cached currently pins the 128 boundary.
         private static final int MAX_CACHE_SIZE = 128;
-        private static final Point[][] CACHE = new Point[MAX_CACHE_SIZE][MAX_CACHE_SIZE];
+        private static final AtomicReferenceArray<Point[]> CACHE = new AtomicReferenceArray<>(MAX_CACHE_SIZE);
 
-        static {
-            for (int i = 0; i < MAX_CACHE_SIZE; i++) {
-                for (int j = 0; j < MAX_CACHE_SIZE; j++) {
-                    CACHE[i][j] = new Point(i, j);
-                }
+        /** The point at the origin. */
+        public static final Point ZERO = of(0, 0);
+
+        // Build only the rows that are requested. Publish a complete row at once so racing callers share the same points.
+        private static Point[] createRow(final int rowIndex) {
+            final Point[] row = new Point[MAX_CACHE_SIZE];
+            for (int i = 0; i < row.length; i++) {
+                row[i] = new Point(rowIndex, i);
             }
+            final Point[] existing = CACHE.compareAndExchange(rowIndex, null, row);
+            return existing == null ? row : existing;
         }
-
-        /** The point at the origin, with both {@code rowIndex} and {@code columnIndex} equal to {@code 0}. */
-        public static final Point ZERO = CACHE[0][0];
 
         /**
          * Returns a Point with the specified row index and column index.
@@ -9144,7 +7723,8 @@ public final class Sheet<R, C, V> implements Cloneable {
          */
         public static Point of(final int rowIndex, final int columnIndex) {
             if (rowIndex >= 0 && rowIndex < MAX_CACHE_SIZE && columnIndex >= 0 && columnIndex < MAX_CACHE_SIZE) {
-                return CACHE[rowIndex][columnIndex];
+                final Point[] row = CACHE.get(rowIndex);
+                return (row == null ? createRow(rowIndex) : row)[columnIndex];
             }
 
             return new Point(rowIndex, columnIndex);

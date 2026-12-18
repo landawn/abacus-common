@@ -37,7 +37,7 @@ import com.google.common.hash.HashCode;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * long timestamp = System.currentTimeMillis();
- * byte[] sessionToken = "token".getBytes();
+ * byte[] sessionToken = "token".getBytes(StandardCharsets.UTF_8);
  * HashCode hash = Hashing.sha256()
  *     .newHasher()
  *     .put("username", StandardCharsets.UTF_8)
@@ -144,7 +144,7 @@ public interface Hasher {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ByteBuffer buffer = ByteBuffer.wrap("data".getBytes());
+     * ByteBuffer buffer = ByteBuffer.wrap("data".getBytes(StandardCharsets.UTF_8));
      * hasher.put(buffer);   // position is now at the buffer's limit
      * }</pre>
      *
@@ -307,12 +307,9 @@ public interface Hasher {
      * without performing any character encoding. Each character is processed by hashing
      * its low byte followed by its high byte (little-endian order).
      *
-     * <p>This method is faster than {@link #put(CharSequence, Charset)} and produces
-     * consistent results across Java versions, but the output will differ from most
-     * other programming languages when hashing the same string.
-     *
-     * <p><b>Warning:</b> For cross-language compatibility, use {@link #put(CharSequence, Charset)}
-     * with a specific encoding (usually UTF-8) instead.
+     * <p>Each Java {@code char} contributes exactly two bytes, including unpaired
+     * surrogates. To match a particular byte encoding across languages, use
+     * {@link #put(CharSequence, Charset)} with the agreed charset.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -333,10 +330,6 @@ public interface Hasher {
      * <p>This method is useful for cross-language compatibility as it produces the same
      * hash values as other languages when using the same character encoding. UTF-8 is
      * the most commonly used encoding for this purpose.
-     *
-     * <p><b>Warning:</b> This method is slower than {@link #put(CharSequence)} due to
-     * the encoding step. Use the unencoded version for better performance when
-     * cross-language compatibility is not required.
      *
      * <p><b>Warning:</b> Characters the charset cannot encode (including unpaired surrogates) are
      * replaced by the charset's replacement byte (typically {@code '?'}) before hashing, so such inputs

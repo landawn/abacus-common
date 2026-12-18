@@ -69,6 +69,24 @@ public class CapturedHeadersTest extends TestBase {
     }
 
     @Test
+    public void generatedProgramsPreserveBodiesLargerThanAClassFileConstant() throws Exception {
+        // Each CJK character occupies three bytes in the class file. The emoji crosses a chunk boundary.
+        final String body = "\u4e2d".repeat(21_843) + "\ud83d\ude00" + "\"\\\n".repeat(1_000);
+
+        try (MockWebServer server = new MockWebServer()) {
+            server.start();
+            final String curl = "curl " + server.url("/large") + " -H 'Content-Type: text/plain; charset=UTF-8' --data-raw '" + body + "'";
+            int sequence = 0;
+
+            for (final String code : List.of(WebUtil.curlToHttpRequestCode(curl), WebUtil.curlToOkHttpRequestCode(curl))) {
+                server.enqueue(new MockResponse().setBody("ok"));
+                executeGenerated("LargeBodyProgram" + sequence++, code);
+                assertEquals(body, server.takeRequest().getBody().readUtf8());
+            }
+        }
+    }
+
+    @Test
     public void testCombinationAllowlistAndConditionalWildcards() {
         for (final String name : new String[] { "Accept", "Accept-Charset", "Accept-Encoding", "Accept-Language", "Access-Control-Request-Headers",
                 "Cache-Control", "Content-Language", "Expect", "Forwarded", "If-Match", "If-None-Match", "Pragma", "TE", "Via", "X-Forwarded-For" }) {

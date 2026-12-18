@@ -15,14 +15,24 @@
 package com.landawn.abacus.parser;
 
 import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.SortedSet;
+import java.util.TreeMap;
 
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.util.IdentityHashSet;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.cs;
 
@@ -31,7 +41,14 @@ import com.landawn.abacus.util.cs;
  * shared by both serialization and deserialization configurations.
  *
  * <p>This class provides functionality for managing ignored properties during
- * parsing operations. Properties can be ignored globally or on a per-class basis.</p>
+ * parsing operations. A class-specific set replaces the global set, even when it is empty.
+ * The native JSON and XML parsers support both forms. Other formats have their own options.</p>
+ *
+ * <p>Serialization and deserialization configurations compare option maps by their literal entries.
+ * A {@link SortedMap} or {@link SortedSet} with a non-null comparator must also have an equal comparator.
+ * {@link IdentityHashMap} and {@link IdentityHashSet} options compare by reference within their own kind.
+ * Wrappers that hide these lookup policies compare by their exposed contents. Configurations and their
+ * supplied collections must remain unchanged while used as hash keys.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -68,7 +85,7 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * KryoSerConfig config = new KryoSerConfig();
+     * JsonSerConfig config = new JsonSerConfig();
      * Map<Class<?>, Set<String>> none = config.getIgnoredPropNames();  // returns null (none configured)
      *
      * config.setIgnoredPropNames(Set.of("password", "version"));
@@ -76,7 +93,7 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
      * Set<String> global = map.get(Object.class);  // returns ["password", "version"] (global ignores)
      * }</pre>
      *
-     * @return the map of ignored properties by class, or {@code null} if none are configured
+     * @return the live map of ignored properties by class, or {@code null} if none are configured
      */
     @MayReturnNull
     public Map<Class<?>, Set<String>> getIgnoredPropNames() {
@@ -179,7 +196,7 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         if (ignoredBeanPropNameMap == null) {
-            ignoredBeanPropNameMap = new HashMap<>();
+            ignoredBeanPropNameMap = HashMap.newHashMap(3);
         }
 
         ignoredBeanPropNameMap.put(targetClass, ignoredPropNames);
@@ -190,9 +207,8 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
     /**
      * Sets the complete map of ignored property names by class.
      *
-     * <p>This replaces any existing ignored property configuration with the
-     * provided map. Use {@code Object.class} as a key for globally ignored
-     * properties.</p>
+     * <p>The configuration retains the supplied map by reference. Use {@code Object.class} as
+     * the global key, or pass a null map to clear both global and class-specific settings.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -247,7 +263,7 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
             final C copy = (C) super.clone();
 
             if (ignoredBeanPropNameMap != null) {
-                copy.ignoredBeanPropNameMap = new HashMap<>(ignoredBeanPropNameMap);
+                copy.ignoredBeanPropNameMap = copyStorage(ignoredBeanPropNameMap);
             }
 
             return copy;
@@ -259,7 +275,8 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
     // These maps are used only for options without a public live-map getter. A parser can
     // snapshot them for each nested value without copying every unrelated option entry.
     static <K, V> Map<K, V> newConfigMap() {
-        return new ConfigMap<>(new HashMap<>());
+        // A few property overrides fit in four buckets. Larger configurations grow on demand.
+        return new ConfigMap<>(HashMap.newHashMap(3));
     }
 
     @SuppressWarnings("unchecked")
@@ -270,7 +287,168 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
 
         // setValueTypes(Map) keeps an external alias: mutations cannot be intercepted,
         // so each snapshot must still copy that map before adopting its private storage.
-        return new ConfigMap<>(new HashMap<>(source));
+        return new ConfigMap<>(copyStorage(source));
+    }
+
+    private static <K, V> Map<K, V> copyStorage(final Map<K, V> source) {
+        // Nested parsing snapshots the configuration. Replacing a case-insensitive comparator
+        // or identity lookup with ordinary key equality can silently change the selected type.
+        if (source instanceof SortedMap<K, V> sorted) {
+            return new TreeMap<>(sorted);
+        }
+        if (source instanceof IdentityHashMap<?, ?>) {
+            return new IdentityHashMap<>(source);
+        }
+        // Preserve identity-based lookup hidden inside an opaque wrapper over an IdentityHashMap,
+        // including single-entry maps where size comparison alone cannot detect identity semantics.
+        final Map<K, V> copy = new HashMap<>(source);
+        return copy.size() == source.size() && !usesIdentityStringLookup(source) ? copy : new IdentityHashMap<>(source);
+    }
+
+    private static boolean usesIdentityStringLookup(final Map<?, ?> map) {
+        if (map.isEmpty() || isPlainMap(map.getClass())) {
+            return false;
+        }
+        for (final Object key : map.keySet()) {
+            if (key instanceof String s) {
+                // Probe via containsKey (never get, which mutates access-ordered LinkedHashMaps):
+                // equality-based maps find a fresh equal String copy; identity-based maps do not.
+                return !map.containsKey(new String(s));
+            }
+        }
+        return false;
+    }
+
+    private static boolean usesIdentityStringLookup(final Set<?> set) {
+        if (set.isEmpty() || isPlainSet(set.getClass())) {
+            return false;
+        }
+        for (final Object element : set) {
+            if (element instanceof String s) {
+                return !set.contains(new String(s));
+            }
+        }
+        return false;
+    }
+
+    private static final Class<?> SMALL_JDK_SET = Set.of(1).getClass();
+    private static final Class<?> GENERAL_JDK_SET = Set.of().getClass();
+    private static final Class<?> SINGLETON_JDK_MAP = Map.of(1, 1).getClass();
+    private static final Class<?> GENERAL_JDK_MAP = Map.of().getClass();
+
+    private static boolean isPlainSet(final Class<?> cls) {
+        return cls == HashSet.class || cls == LinkedHashSet.class || cls == SMALL_JDK_SET || cls == GENERAL_JDK_SET;
+    }
+
+    private static boolean isPlainMap(final Class<?> cls) {
+        return cls == HashMap.class || cls == SINGLETON_JDK_MAP || cls == GENERAL_JDK_MAP;
+    }
+
+    final int ignoredNamesHash() {
+        final Map<Class<?>, Set<String>> map = getIgnoredPropNames();
+
+        if (map == null) {
+            return 0;
+        }
+
+        if (!isPlainMap(map.getClass())) {
+            return optionKey(map).hashCode();
+        }
+
+        // The ordinary map hash is the sum of the entry hashes. Inspect nested sets
+        // as we go so a configuration with ordinary lookups needs no extra pass or copy.
+        int hash = 0;
+
+        for (final Map.Entry<Class<?>, Set<String>> entry : map.entrySet()) {
+            hash += N.hashCode(entry.getKey()) ^ N.hashCode(optionValue(entry.getValue()));
+        }
+
+        return hash;
+    }
+
+    final boolean sameIgnoredNames(final ParserConfig<?> other) {
+        final Map<Class<?>, Set<String>> left = getIgnoredPropNames();
+        final Map<Class<?>, Set<String>> right = other.getIgnoredPropNames();
+
+        if (left == right) {
+            return true;
+        }
+
+        if (left == null || right == null || left.size() != right.size()) {
+            return false;
+        }
+
+        if (!isPlainMap(left.getClass()) || !isPlainMap(right.getClass())) {
+            return optionKey(left).equals(optionKey(right));
+        }
+
+        for (final Map.Entry<Class<?>, Set<String>> entry : left.entrySet()) {
+            final Set<String> names = right.get(entry.getKey());
+
+            if ((names == null && !right.containsKey(entry.getKey())) || !N.equals(optionValue(entry.getValue()), optionValue(names))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    static Object valueTypesKey(final Map<?, ?> options) {
+        final Map<?, ?> map = options instanceof ConfigMap<?, ?> owned ? owned.values : options;
+        return map == null || isPlainMap(map.getClass()) ? map : optionKey(map);
+    }
+
+    // Map.equals can be asymmetric across lookup policies. Even two case-insensitive maps
+    // can compare equal for different literal spellings while returning different hashes.
+    // Use the same representation for equality and hashing, including in copy-on-write snapshots.
+    private static Object optionKey(final Map<?, ?> map) {
+        if (map instanceof IdentityHashMap<?, ?>) {
+            return new IdentityOptions(map);
+        }
+
+        if (map instanceof SortedMap<?, ?> sorted && sorted.comparator() != null) {
+            final List<Map.Entry<?, ?>> entries = new ArrayList<>(map.size());
+
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                entries.add(new AbstractMap.SimpleImmutableEntry<>(entry.getKey(), optionValue(entry.getValue())));
+            }
+
+            return new SortedOptions(sorted.comparator(), entries);
+        }
+
+        // An arbitrary wrapper can hide identity or comparator lookup. Snapshot its
+        // literal entries without calling get(), which can reorder an access-ordered map.
+        final Map<Object, Object> entries = HashMap.newHashMap(map.size());
+
+        for (final Map.Entry<?, ?> entry : map.entrySet()) {
+            entries.put(entry.getKey(), optionValue(entry.getValue()));
+        }
+
+        // Keep identity semantics if distinct entries have equal keys or a wrapped IdentityHashMap rejects an equal String copy.
+        return entries.size() == map.size() && !usesIdentityStringLookup(map) ? entries : new IdentityOptions(new IdentityHashMap<>(map));
+    }
+
+    private static Object optionValue(final Object value) {
+        if (!(value instanceof Set<?> names) || isPlainSet(names.getClass())) {
+            return value;
+        }
+
+        if (names instanceof IdentityHashSet<?>) {
+            return new IdentityOptions(names);
+        }
+
+        if (names instanceof SortedSet<?> sorted && sorted.comparator() != null) {
+            return new SortedOptions(sorted.comparator(), new ArrayList<>(names));
+        }
+
+        final Set<?> elements = new HashSet<>(names);
+        return elements.size() == names.size() && !usesIdentityStringLookup(names) ? elements : new IdentityOptions(new IdentityHashSet<>(names));
+    }
+
+    private record IdentityOptions(Object entries) {
+    }
+
+    private record SortedOptions(Comparator<?> comparator, List<?> entries) {
     }
 
     private static final class ConfigMap<K, V> extends AbstractMap<K, V> {
@@ -297,7 +475,7 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
 
         private void prepareWrite() {
             if (shared) {
-                values = new HashMap<>(values);
+                values = copyStorage(values);
                 shared = false;
             }
         }
@@ -357,8 +535,20 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
 
         @Override
         public void clear() {
-            values = new HashMap<>();
-            shared = false;
+            if (shared) {
+                // Allocate an empty backing map with the same lookup policy in O(1) instead of
+                // copying all shared entries via prepareWrite() only to discard them immediately.
+                if (values instanceof SortedMap<K, V> sorted) {
+                    values = new TreeMap<>(sorted.comparator());
+                } else if (values instanceof IdentityHashMap<?, ?>) {
+                    values = new IdentityHashMap<>();
+                } else {
+                    values = new HashMap<>();
+                }
+                shared = false;
+            } else {
+                values.clear();
+            }
         }
 
         @Override

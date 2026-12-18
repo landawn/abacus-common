@@ -20,25 +20,24 @@ import java.util.Map;
 import java.util.function.BiConsumer;
 
 import com.landawn.abacus.annotation.MayReturnNull;
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.cs;
 
 /**
  * Configuration class for JSON deserialization operations.
  *
- * <p>This class extends {@link DeserializationConfig} and provides JSON-specific configuration options
- * for controlling how JSON is parsed into Java objects. It allows fine-grained control over
- * deserialization behavior including handling of null/empty values, Map implementation types,
- * and custom property handlers.</p>
+ * <p>Alongside the settings in {@link DeserializationConfig}, this class controls null and empty values,
+ * the implementation used for maps and custom handlers for collection properties.</p>
  *
- * <p>Key features:</p>
- * <ul>
- *   <li>Control over {@code null} and empty value handling during deserialization</li>
- *   <li>Specification of concrete Map implementation types</li>
- *   <li>Custom property handlers for collection processing</li>
- *   <li>Fluent API for easy configuration</li>
- * </ul>
+ * <p>A property, collection element, array element or map value declared as {@link CharSequence} uses
+ * {@link String} when no more specific handler applies. For example, reading {@code [1,true]} as
+ * {@code List<CharSequence>} yields {@code ["1", "true"]}. Use {@code String.class} for a scalar
+ * text target at the root.</p>
+ *
+ * <p>When a map value matches the {@code MapEntity} or {@code EntityId} type configured by
+ * {@link #setMapValueType(Class)}, that setting applies to the entity once. Per-name hints
+ * remain in effect. For an explicitly declared entity, a configured scalar type such as
+ * {@code Long} still applies to its properties.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -152,7 +151,11 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
     }
 
     /**
-     * Sets whether to deserialize {@code null} values to empty CharSequence/Array/Collection/Map.
+     * Sets whether to replace {@code null} with an empty value for text, arrays, collections and maps.
+     *
+     * <p>For example, a null {@code CharSequence} property becomes {@code ""} and a null
+     * {@code List<String>} property becomes an empty list. An untyped {@code Object} value has no
+     * declared empty form. The default is {@code false}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -365,16 +368,9 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
      */
     @Override
     public int hashCode() {
-        int h = 17;
-        h = 31 * h + N.hashCode(getIgnoredPropNames());
-        h = 31 * h + N.hashCode(ignoreUnmatchedProperty);
+        int h = super.hashCode();
         h = 31 * h + N.hashCode(ignoreNullOrEmpty);
         h = 31 * h + N.hashCode(readNullToEmpty);
-        h = 31 * h + N.hashCode(elementType);
-        h = 31 * h + N.hashCode(mapKeyType);
-        h = 31 * h + N.hashCode(mapValueType);
-        h = 31 * h + N.hashCode(valueTypeMap);
-        h = 31 * h + N.hashCode(beanTypeForValueTypes());
         h = 31 * h + N.hashCode(mapInstanceType);
         return 31 * h + N.hashCode(propHandlerMap);
     }
@@ -395,28 +391,19 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
      * @param obj the object to compare with
      * @return {@code true} if the objects are equal, {@code false} otherwise
      */
-    @SuppressFBWarnings
     @Override
     public boolean equals(final Object obj) {
         if (this == obj) {
             return true;
         }
 
-        // Require exact same class to keep equals symmetric, the same rule DeserializationConfig#equals
-        // applies: a subclass narrowing equality with its own `instanceof <OwnType>` test would otherwise be
-        // equal to a plain JsonDeserConfig in one direction only. Mirrors JsonSerConfig/XmlSerConfig.
-        if (obj != null && obj.getClass() == getClass()) {
-            final JsonDeserConfig other = (JsonDeserConfig) obj;
-
-            return ignoreUnmatchedProperty == other.ignoreUnmatchedProperty //NOSONAR
-                    && ignoreNullOrEmpty == other.ignoreNullOrEmpty && readNullToEmpty == other.readNullToEmpty
-                    && N.equals(mapInstanceType, other.mapInstanceType) && N.equals(elementType, other.elementType) && N.equals(mapKeyType, other.mapKeyType)
-                    && N.equals(mapValueType, other.mapValueType) && N.equals(beanTypeForValueTypes(), other.beanTypeForValueTypes())
-                    && N.equals(getIgnoredPropNames(), other.getIgnoredPropNames()) && N.equals(valueTypeMap, other.valueTypeMap)
-                    && N.equals(propHandlerMap, other.propHandlerMap);
+        if (!super.equals(obj)) {
+            return false;
         }
 
-        return false;
+        final JsonDeserConfig other = (JsonDeserConfig) obj;
+        return ignoreNullOrEmpty == other.ignoreNullOrEmpty && readNullToEmpty == other.readNullToEmpty && mapInstanceType == other.mapInstanceType
+                && N.equals(propHandlerMap, other.propHandlerMap);
     }
 
     /**

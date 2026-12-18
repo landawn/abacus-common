@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,15 +12,27 @@ import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
 import java.io.StringReader;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableArray;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -118,6 +131,56 @@ public class CsvUtilStreamTest extends CsvUtilTestSupport {
         try (Stream<String> stream = CsvUtil.stream(new StringReader("id,name\n1,John"), List.of("id", "name"), 0, Long.MAX_VALUE, Fn.alwaysTrue(),
                 String.class, false)) {
             assertThrows(IllegalArgumentException.class, stream::toList);
+        }
+    }
+
+    public static final class PositiveCapacityMap extends LinkedHashMap<String, String> {
+        private static final long serialVersionUID = 1L;
+        private final int capacity;
+
+        public PositiveCapacityMap(final int capacity) {
+            super(capacity);
+            if (capacity < 1) {
+                throw new IllegalArgumentException("Expected a positive capacity");
+            }
+            this.capacity = capacity;
+        }
+    }
+
+    @Test
+    public void emptyMapSelectionUsesTheSamePositiveCapacityAsTheProbe() {
+        final String csv = "a,b\n1,2\n3,4\n";
+        final List<PositiveCapacityMap> empty = CsvUtil.stream(new StringReader(csv), List.of(), PositiveCapacityMap.class, true).toList();
+        assertEquals(List.of(Map.of(), Map.of()), empty);
+        assertNotSame(empty.getFirst(), empty.getLast());
+        assertEquals(1, empty.getFirst().capacity);
+        assertEquals(1, empty.getLast().capacity);
+
+        final List<PositiveCapacityMap> full = CsvUtil.stream(new StringReader(csv), PositiveCapacityMap.class, true).toList();
+        assertEquals(List.of(Map.of("a", "1", "b", "2"), Map.of("a", "3", "b", "4")), full);
+        assertEquals(2, full.getFirst().capacity);
+    }
+
+    @Test
+    public void immutableRowTargetsKeepTheRequestedTypeOrderingAndMutability() {
+        final String csv = "z,a,b\nc,a,c\nd,e,b\n";
+        for (final Class<?> target : List.of(ImmutableSet.class, ImmutableSortedSet.class, ImmutableNavigableSet.class)) {
+            final List<?> rows = CsvUtil.stream(new StringReader(csv), target, true).toList();
+            final Set<?> first = (Set<?>) target.cast(rows.getFirst());
+            assertEquals(Set.of("a", "c"), first);
+            assertEquals(Set.of("b", "d", "e"), target.cast(rows.getLast()));
+            if (target != ImmutableSet.class) {
+                assertEquals(List.of("a", "c"), new ArrayList<>(first));
+            }
+            assertThrows(UnsupportedOperationException.class, first::clear);
+        }
+        for (final Class<?> target : List.of(ImmutableSortedMap.class, ImmutableNavigableMap.class)) {
+            final List<?> rows = CsvUtil.stream(new StringReader(csv), target, true).toList();
+            final Map<?, ?> first = (Map<?, ?>) target.cast(rows.getFirst());
+            assertEquals(Map.of("z", "c", "a", "a", "b", "c"), first);
+            assertEquals(List.of("a", "b", "z"), new ArrayList<>(first.keySet()));
+            assertEquals(Map.of("z", "d", "a", "e", "b", "b"), target.cast(rows.getLast()));
+            assertThrows(UnsupportedOperationException.class, first::clear);
         }
     }
 
@@ -317,6 +380,7 @@ public class CsvUtilStreamTest extends CsvUtilTestSupport {
     private static final class CountingReader extends Reader {
         private final StringReader in;
         private int reads;
+        private int closes;
         private long chars;
         private boolean closed;
 
@@ -338,9 +402,320 @@ public class CsvUtilStreamTest extends CsvUtilTestSupport {
 
         @Override
         public void close() {
+            closes++;
             closed = true;
             in.close();
         }
+    }
+
+    @Test
+    void closingOneRecordStreamLeavesTheBorrowedReaderAndItsBufferAvailable() throws IOException {
+        final CountingReader source = new CountingReader("one\ntwo\n");
+        final CsvUtil.CsvRecordReader records = new CsvUtil.CsvRecordReader(source);
+        final String[] output = new String[1];
+        final var first = records.stream(CsvUtil.CSV_LINE_PARSER, 0, output);
+        final var rows = first.iterator();
+        assertTrue(rows.hasNext());
+        first.close();
+        assertFalse(rows.hasNext());
+        assertEquals("one", output[0]);
+        assertEquals("two", records.nextRecordText(CsvUtil.CSV_LINE_PARSER));
+        assertFalse(source.closed);
+    }
+
+    @Test
+    void readerFailureStaysPrimaryEvenIfClosingThrowsTheSameException() {
+        final RuntimeException marker = new IllegalStateException("read and close");
+        final Reader source = new StringReader("") {
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                throw marker;
+            }
+
+            @Override
+            public void close() {
+                throw marker;
+            }
+        };
+        final var stream = CsvUtil.stream(source, String.class, true);
+        assertSame(marker, assertThrows(RuntimeException.class, stream::toList));
+        assertEquals(0, marker.getSuppressed().length);
+    }
+
+    @Test
+    void aBufferedReaderCanCloseItsOwningStreamDuringHeaderOrRowRefill() throws Exception {
+        for (final boolean header : new boolean[] { true, false }) {
+            for (int wrapper = 0; wrapper < 4; wrapper++) {
+                final AtomicReference<Stream<?>> current = new AtomicReference<>();
+                final class ClosingReader extends Reader {
+                    int calls;
+                    int closes;
+
+                    @Override
+                    public int read(final char[] data, final int off, final int len) {
+                        if (++calls == (header ? 1 : 2)) {
+                            current.get().close();
+                        }
+                        data[off] = 'v';
+                        data[off + 1] = '\n';
+                        return 2;
+                    }
+
+                    @Override
+                    public void close() {
+                        closes++;
+                    }
+                }
+
+                final ClosingReader input = new ClosingReader();
+                final Reader reader = switch (wrapper) {
+                    case 0 -> input;
+                    case 1 -> new java.io.BufferedReader(input);
+                    case 2 -> new BufferedReader(input);
+                    default -> new BufferedReader(new java.io.BufferedReader(input));
+                };
+                try (var stream = CsvUtil.stream(reader, String.class, true)) {
+                    current.set(stream);
+                    final var rows = stream.iterator();
+                    assertFalse(rows.hasNext());
+                    assertThrows(NoSuchElementException.class, rows::next);
+                    assertDetached(rows, new IdentityHashMap<>());
+                }
+                assertEquals(header ? 1 : 2, input.calls);
+                assertEquals(1, input.closes);
+            }
+        }
+    }
+
+    @Test
+    void deferredBufferedCloseKeepsTheCsvReadFailurePrimary() {
+        final AtomicReference<Stream<?>> current = new AtomicReference<>();
+        final IOException reading = new IOException("reading");
+        final IOException closing = new IOException("closing");
+        final Reader source = new Reader() {
+            @Override
+            public int read(final char[] data, final int off, final int len) throws IOException {
+                current.get().close();
+                throw reading;
+            }
+
+            @Override
+            public void close() throws IOException {
+                throw closing;
+            }
+        };
+        try (var stream = CsvUtil.stream(new java.io.BufferedReader(source), String.class, true)) {
+            current.set(stream);
+            final var rows = stream.iterator();
+            assertSame(reading, assertThrows(UncheckedIOException.class, rows::hasNext).getCause());
+            assertEquals(List.of(closing), List.of(reading.getSuppressed()));
+            assertFalse(rows.hasNext());
+        }
+    }
+
+    @Test
+    void aReaderMayCloseTheStreamBetweenBlocksWithoutTriggeringAnotherRead() {
+        for (final int headerLength : new int[] { 0, 2 }) {
+            for (final int lastRead : new int[] { 0, 1 }) {
+                final AtomicReference<Stream<?>> current = new AtomicReference<>();
+                final Reader source = new StringReader("v\nvalue\n") {
+                    private int reads;
+
+                    @Override
+                    public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                        if (headerLength != 0 && reads++ == 0) {
+                            return super.read(buffer, offset, headerLength);
+                        }
+                        assertNotNull(current.get(), "A closed cursor tried to read another block");
+                        current.getAndSet(null).close();
+                        return super.read(buffer, offset, lastRead);
+                    }
+                };
+                current.set(CsvUtil.stream(source, String.class, false));
+                final var rows = current.get().iterator();
+                assertFalse(rows.hasNext());
+                assertThrows(NoSuchElementException.class, rows::next);
+            }
+        }
+    }
+
+    @Test
+    void closingStopsTraversalAndReleasesTheSourceAndPrefetchedRow() throws IllegalAccessException {
+        for (final boolean own : new boolean[] { false, true }) {
+            for (int kind = 0; kind < (own ? 2 : 3); kind++) {
+                for (int stage = 0; stage <= 2; stage++) {
+                    final CountingReader source = new CountingReader((kind == 2 ? "" : "v\n") + "x".repeat(70_000) + "\nnext\n");
+                    final Stream<?> stream = switch (kind) {
+                        case 0 -> CsvUtil.stream(source, String.class, own);
+                        case 1 -> CsvUtil.stream(source, (columns, row) -> row.get(0), own);
+                        default -> new CsvUtil.CsvRecordReader(source).stream(CsvUtil.CSV_LINE_PARSER, 0, new String[1]);
+                    };
+                    final var rows = stream.iterator();
+                    if (stage > 0) {
+                        assertTrue(rows.hasNext());
+                    }
+                    if (stage == 2) {
+                        rows.next();
+                    }
+                    final int reads = source.reads;
+                    stream.close();
+                    stream.close();
+                    assertDetached(rows, new IdentityHashMap<>());
+                    assertFalse(rows.hasNext());
+                    assertThrows(NoSuchElementException.class, rows::next);
+                    assertEquals(reads, source.reads);
+                    assertEquals(own ? 1 : 0, source.closes);
+                }
+            }
+
+            final CountingReader source = new CountingReader("\"unfinished");
+            assertTrue(CsvUtil.stream(source, String.class, own).limit(0).toList().isEmpty());
+            assertEquals(0, source.reads);
+            assertEquals(own ? 1 : 0, source.closes);
+        }
+    }
+
+    // Inspect library-owned references directly so this test is independent of GC timing.
+    private static void assertDetached(final Object value, final IdentityHashMap<Object, Boolean> visited) throws IllegalAccessException {
+        if (value == null || visited.put(value, Boolean.TRUE) != null) {
+            return;
+        }
+        assertFalse(value instanceof Reader || value instanceof CsvUtil.CsvRecordReader || value instanceof char[] || value instanceof String[]
+                || value instanceof DisposableArray || value instanceof Throwable, value.getClass().getName());
+        if (value.getClass().getName().startsWith("com.landawn.abacus.")) {
+            for (final Field field : value.getClass().getDeclaredFields()) {
+                if (!Modifier.isStatic(field.getModifiers()) && !field.getType().isPrimitive()) {
+                    field.setAccessible(true);
+                    assertDetached(field.get(value), visited);
+                }
+            }
+        }
+    }
+
+    @Test
+    void closeDuringRowCallbacksDiscardsThePendingRow() {
+        for (final boolean accept : new boolean[] { false, true }) {
+            final AtomicReference<Stream<?>> current = new AtomicReference<>();
+            final CountingReader source = new CountingReader("v\none\ntwo\n");
+            current.set(CsvUtil.stream(source, null, 0, Long.MAX_VALUE, row -> {
+                assertEquals("one", row[0]);
+                current.get().close();
+                return accept;
+            }, String.class, false));
+            final var rows = current.get().iterator();
+            assertFalse(rows.hasNext());
+            assertThrows(NoSuchElementException.class, rows::next);
+            assertFalse(source.closed);
+        }
+
+        final AtomicReference<Stream<?>> current = new AtomicReference<>();
+        final CountingReader source = new CountingReader("v\none\ntwo\n");
+        current.set(CsvUtil.stream(source, (columns, row) -> {
+            current.get().close();
+            return row.get(0);
+        }, true));
+        final var rows = current.get().iterator();
+        assertThrows(NoSuchElementException.class, rows::next);
+        assertFalse(rows.hasNext());
+        assertEquals(1, source.closes);
+    }
+
+    @Test
+    void rowCallbacksCannotAdvanceTheSameIteratorAndOverwriteTheSharedArray() {
+        final AtomicReference<Iterator<?>> current = new AtomicReference<>();
+        try (var stream = CsvUtil.stream(new StringReader("v\none\ntwo\n"), null, 0, Long.MAX_VALUE, row -> {
+            assertThrows(IllegalStateException.class, current.get()::hasNext);
+            return true;
+        }, (columns, row) -> {
+            assertThrows(IllegalStateException.class, current.get()::next);
+            return row.get(0);
+        }, true)) {
+            final var rows = stream.iterator();
+            current.set(rows);
+            assertEquals("one", rows.next());
+            assertEquals("two", rows.next());
+            assertFalse(rows.hasNext());
+        }
+    }
+
+    @Test
+    void failedReadBeforeASkippedRecordLeavesTheOffsetUnchanged() {
+        final Reader input = new StringReader("v\nskip\nresult\n") {
+            private int call;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                return switch (call++) {
+                    case 0 -> super.read(buffer, offset, 2);
+                    case 1 -> throw new IOException("before the first row");
+                    default -> super.read(buffer, offset, length);
+                };
+            }
+        };
+        try (var stream = CsvUtil.stream(input, null, 1, 1, Fn.alwaysTrue(), String.class, true)) {
+            final var rows = stream.iterator();
+            assertThrows(UncheckedIOException.class, rows::hasNext);
+            assertEquals("result", rows.next());
+            assertFalse(rows.hasNext());
+        }
+    }
+
+    @Test
+    void closingDuringInitializationReleasesAnOwnedReaderWithoutWaitingForHeaderParsing() throws Exception {
+        for (final boolean own : new boolean[] { false, true }) {
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final Reader source = new StringReader("v\none\n") {
+                @Override
+                public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                    entered.countDown();
+                    try {
+                        assertTrue(release.await(10, TimeUnit.SECONDS));
+                    } catch (final InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                    return super.read(buffer, offset, length);
+                }
+
+                @Override
+                public void close() {
+                    release.countDown();
+                }
+            };
+            final var stream = CsvUtil.stream(source, String.class, own);
+            final var rows = stream.iterator();
+            final FutureTask<Boolean> pending = new FutureTask<>(rows::hasNext);
+            Thread.ofVirtual().start(pending);
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                stream.close();
+                assertEquals(own ? 0 : 1, release.getCount());
+            } finally {
+                release.countDown();
+            }
+            assertFalse(pending.get(10, TimeUnit.SECONDS));
+            assertFalse(rows.hasNext());
+            assertDetached(rows, new IdentityHashMap<>());
+        }
+    }
+
+    @Test
+    void closeFailureLeavesTheIteratorDetached() throws IllegalAccessException {
+        final RuntimeException failure = new IllegalStateException("close");
+        final Reader source = new StringReader("v\none\n") {
+            @Override
+            public void close() {
+                throw failure;
+            }
+        };
+        final var stream = CsvUtil.stream(source, String.class, true);
+        final var rows = stream.iterator();
+        assertTrue(rows.hasNext());
+        assertSame(failure, assertThrows(RuntimeException.class, stream::close));
+        stream.close();
+        assertDetached(rows, new IdentityHashMap<>());
+        assertFalse(rows.hasNext());
+        assertThrows(NoSuchElementException.class, rows::next);
     }
 
     private static String csvWithManyRows() {
@@ -353,7 +728,7 @@ public class CsvUtilStreamTest extends CsvUtilTestSupport {
         return sb.toString();
     }
 
-    // G035-02: the stream(Reader, ...) engines wrap their work in Stream.defer. When the deferred supplier failed (here: a
+    // G035-02: stream(Reader, ...) originally used Stream.defer. When the deferred supplier failed (here: a
     // missing selected column), closing the stream - which the terminal operation does - ran the supplier again: it read
     // another block from the caller's reader, parsed a data fragment as the header and attached that second failure
     // ("... not found in CSV header: [3608]") as a suppressed exception.
@@ -370,11 +745,15 @@ public class CsvUtilStreamTest extends CsvUtilTestSupport {
                 final CountingReader reader = new CountingReader(csv);
                 final Stream<?> stream = useRowMapper ? CsvUtil.stream(reader, List.of("zzz"), rowMapper, closeReader)
                         : CsvUtil.stream(reader, List.of("zzz"), Clazz.<String, Object> ofMap(), closeReader);
-                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> stream.iterator().hasNext(), what);
+                final var rows = stream.iterator();
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, rows::hasNext, what);
+                assertSame(failure, assertThrows(IllegalArgumentException.class, rows::next), what);
                 assertTrue(failure.getMessage().contains("[zzz]") && failure.getMessage().contains("[a, b]"), failure.getMessage());
                 final int readsAtFailure = reader.reads;
                 final long charsAtFailure = reader.chars;
                 stream.close();
+                assertFalse(rows.hasNext());
+                assertThrows(NoSuchElementException.class, rows::next);
                 assertEquals(readsAtFailure, reader.reads, what);
                 assertEquals(charsAtFailure, reader.chars, what);
                 assertEquals(closeReader, reader.closed, what);

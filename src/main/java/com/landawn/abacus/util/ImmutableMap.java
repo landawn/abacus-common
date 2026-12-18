@@ -15,6 +15,7 @@
 package com.landawn.abacus.util;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -22,7 +23,7 @@ import com.landawn.abacus.annotation.Beta;
 
 /**
  * An immutable implementation of the {@link Map} interface.
- * Once created, the contents of an {@code ImmutableMap} cannot be modified.
+ * Its mappings cannot be modified through the {@code ImmutableMap} API.
  * All mutating operations ({@code put}, {@code remove}, {@code clear}, etc.) throw {@link UnsupportedOperationException}.
  *
  * <p>Instances created via {@link #wrap(Map)} are read-only live views: changes made directly to the
@@ -93,6 +94,10 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
     @SuppressWarnings("rawtypes")
     private static final ImmutableMap EMPTY = new ImmutableMap(Collections.unmodifiableMap(new LinkedHashMap<>(0)), true, true);
 
+    // The superclass keeps an unmodifiable facade. Keep the borrowed map's identity private so a
+    // builder can recognize a view over its own storage without walking or copying the entries.
+    private final Map<? extends K, ? extends V> borrowedBacking;
+
     /**
      * Constructs an immutable view over the supplied backing map.
      *
@@ -100,7 +105,7 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
      * @throws NullPointerException if {@code map} is {@code null}
      */
     ImmutableMap(final Map<? extends K, ? extends V> map) throws NullPointerException {
-        super(map);
+        this(map, false, false);
     }
 
     /**
@@ -109,10 +114,11 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
      * @param map the backing map
      * @param isUnmodifiable {@code true} if {@code map} is already an unmodifiable view
      * @param ownsBacking {@code true} only if no other modifiable reference to {@code map} survives this call
-     * @throws NullPointerException if {@code map} is {@code null} and {@code isUnmodifiable} is false
+     * @throws NullPointerException if {@code map} is {@code null}
      */
     ImmutableMap(final Map<? extends K, ? extends V> map, final boolean isUnmodifiable, final boolean ownsBacking) throws NullPointerException {
         super(map, isUnmodifiable, ownsBacking);
+        borrowedBacking = ownsBacking ? null : map;
     }
 
     /**
@@ -546,7 +552,8 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
      * The copy is a {@link LinkedHashMap}, so its keys are compared with {@code equals}/{@code hashCode}. A
      * source that uses some other rule - a {@link java.util.SortedMap} with a {@link java.util.Comparator},
      * or an {@link java.util.IdentityHashMap} - therefore yields a copy that can answer
-     * {@link #containsKey(Object)} and {@link #get(Object)} differently from the source. Use
+     * {@link #containsKey(Object)} and {@link #get(Object)} differently from the source. If several source
+     * keys compare equal in the copy, the first such key keeps its position and the last value wins. Use
      * {@link ImmutableSortedMap#copyOf(Map)} to keep a comparator.</p>
      *
      * <p>The copy is skipped only when {@code map} is a <i>plain</i> {@code ImmutableMap} that already owns
@@ -587,9 +594,23 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
             return (ImmutableMap<K, V>) map;
         } else if (N.isEmpty(map)) {
             return empty();
-        } else {
-            return new ImmutableMap<>(N.newLinkedHashMap(map), false, true);
+        } else if (map.getClass() == ImmutableMap.class) {
+            // The builder or caller still owns this map. Copy just the key and value references
+            // from entries of an ordinary JDK backing, avoiding a read-only wrapper per entry.
+            final Map<? extends K, ? extends V> source = ((ImmutableMap<? extends K, ? extends V>) map).borrowedBacking;
+
+            if (source != null && (source.getClass() == HashMap.class || source.getClass() == LinkedHashMap.class)) {
+                final Map<K, V> copy = LinkedHashMap.newLinkedHashMap(source.size());
+
+                for (final Map.Entry<? extends K, ? extends V> entry : source.entrySet()) {
+                    copy.put(entry.getKey(), entry.getValue());
+                }
+
+                return new ImmutableMap<>(copy, false, true);
+            }
         }
+
+        return new ImmutableMap<>(N.newLinkedHashMap(map), false, true);
     }
 
     /**
@@ -707,14 +728,11 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
      * @param <K> the type of keys in the map being built.
      * @param <V> the type of values in the map being built.
      */
-    public static final class Builder<K, V> {
+    public static final class Builder<K, V> extends ImmutableCollection.BuilderSupport {
         private final Map<K, V> map;
 
         /** Whether {@link #map} is the builder's own storage, unreachable to any caller. */
         private final boolean ownsStorage;
-
-        /** Set by {@link #build()}; further entry additions are rejected from then on. */
-        private boolean built;
 
         Builder() {
             map = new LinkedHashMap<>();
@@ -724,15 +742,6 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
         Builder(final Map<K, V> backedMap) {
             map = backedMap;
             ownsStorage = false;
-        }
-
-        /**
-         * @throws IllegalStateException if this builder has already been consumed by {@code build()}
-         */
-        private void assertNotBuilt() throws IllegalStateException {
-            if (built) {
-                throw new IllegalStateException("This builder has already been consumed by build() and cannot be modified");
-            }
         }
 
         /**
@@ -750,12 +759,16 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
          * @param key the key with which the specified value is to be associated.
          * @param value the value to be associated with the specified key.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<K, V> put(final K key, final V value) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            map.put(key, value);
+            try {
+                map.put(key, value);
+            } finally {
+                endMutation();
+            }
 
             return this;
         }
@@ -764,8 +777,9 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
          * Copies all of the mappings from the specified map to the map being built.
          * The effect of this call is equivalent to calling put(k, v) on this builder
          * for each mapping from key k to value v in the specified map.
-         * The behavior is undefined if the specified map is modified while this operation is in progress.
-         * If the map is {@code null} or empty, no entries are added.
+         * A {@code null} or empty source, the builder's own backing map, or an {@link ImmutableMap}
+         * directly wrapping that backing map has no effect. Other sources must remain unchanged
+         * during the copy.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -776,13 +790,18 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
          *
          * @param m the map whose mappings are to be added, may be {@code null} or empty.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<K, V> putAll(final Map<? extends K, ? extends V> m) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (N.notEmpty(m)) {
-                map.putAll(m);
+            try {
+                // An access-ordered LinkedHashMap reorders keys on put, invalidating its own iterator.
+                if (m != map && !(m instanceof ImmutableMap<?, ?> view && view.borrowedBacking == map) && N.notEmpty(m)) {
+                    map.putAll(m);
+                }
+            } finally {
+                endMutation();
             }
 
             return this;
@@ -809,9 +828,10 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
          * }</pre>
          *
          * @return a new ImmutableMap containing all added entries.
+         * @throws IllegalStateException if called while this builder is being modified.
          */
         public ImmutableMap<K, V> build() {
-            built = true;
+            markBuilt();
 
             return new ImmutableMap<>(map, false, ownsStorage);
         }

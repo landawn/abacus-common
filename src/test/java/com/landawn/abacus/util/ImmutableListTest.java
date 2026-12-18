@@ -27,6 +27,117 @@ public class ImmutableListTest extends TestBase {
     }
 
     @Test
+    public void copyOfJdkRepeatedElementsKeepsCompactStorage() {
+        final Object entry = new Object();
+        final List<Object> copies = Collections.nCopies(100_000, entry);
+        final ImmutableList<Object> copy = ImmutableList.copyOf(copies);
+        Assertions.assertTrue(N.isCopiesList(copy));
+        Assertions.assertSame(copy, ImmutableList.copyOf(copy));
+        assertEquals(copies.size(), copy.size());
+        Assertions.assertSame(entry, copy.getLast());
+        Assertions.assertSame(entry, copy.reversed().getLast());
+        assertEquals(List.of(entry, entry), copy.subList(copies.size() - 2, copies.size()));
+        assertThrows(UnsupportedOperationException.class, () -> copy.listIterator().add(entry));
+
+        final ImmutableList<String> nulls = ImmutableList.copyOf(Collections.nCopies(2, null));
+        final String[] array = { "a", "b", "c", "d" };
+        Assertions.assertSame(array, nulls.toArray(array));
+        Assertions.assertArrayEquals(new String[] { null, null, null, "d" }, array);
+        array[0] = "unrelated";
+        Assertions.assertNull(nulls.getFirst());
+        Assertions.assertSame(ImmutableList.empty(), ImmutableList.copyOf(Collections.nCopies(0, entry)));
+    }
+
+    @Test
+    public void wrappedCopiesStayCompactAcrossReversalAndSubLists() {
+        final Object value = new Object();
+        final ImmutableList<Object> view = ImmutableList.wrap(Collections.nCopies(Integer.MAX_VALUE, value));
+        final ImmutableList<Object> reversed = view.reversed();
+
+        for (final ImmutableList<Object> list : List.of(view, reversed, reversed.subList(2, Integer.MAX_VALUE))) {
+            Assertions.assertTrue(N.isCopiesList(list));
+            final ImmutableList<Object> copy = ImmutableList.copyOf(list);
+            Assertions.assertTrue(N.isCopiesList(copy));
+            Assertions.assertSame(copy, ImmutableList.copyOf(copy));
+            Assertions.assertSame(value, copy.getFirst());
+            Assertions.assertSame(value, copy.getLast());
+            assertEquals(list.size(), copy.size());
+            assertThrows(UnsupportedOperationException.class, () -> copy.listIterator().add(value));
+        }
+    }
+
+    @Test
+    public void repeatedListIteratorsKeepCompactStorageAndAllowRewindingAfterBulkReads() {
+        final Object value = new Object();
+        final ImmutableList<Object> copies = ImmutableList.wrap(Collections.nCopies(10_000, value));
+
+        for (final ImmutableList<Object> list : List.of(copies, copies.reversed(), copies.reversed().subList(1, copies.size()))) {
+            Assertions.assertTrue(N.isCopiesList(list.iterator().toImmutableList()));
+            final ImmutableListIterator<Object> iterator = list.listIterator(7);
+            assertEquals(7, iterator.nextIndex());
+            Assertions.assertSame(value, iterator.previous());
+            final ImmutableList<Object> tail = iterator.toImmutableList();
+            Assertions.assertTrue(N.isCopiesList(tail));
+            assertEquals(list.size() - 6, tail.size());
+            Assertions.assertSame(value, tail.getLast());
+            assertFalse(iterator.hasNext());
+            assertEquals(list.size(), iterator.nextIndex());
+            Assertions.assertSame(value, iterator.previous());
+            assertEquals(1, iterator.count());
+            assertThrows(IndexOutOfBoundsException.class, () -> list.listIterator(-1));
+            assertThrows(IndexOutOfBoundsException.class, () -> list.listIterator(list.size() + 1));
+        }
+
+        final ImmutableList<String> nulls = ImmutableList.<String> copyOf(Collections.nCopies(Integer.MAX_VALUE, null)).reversed();
+        final ImmutableListIterator<String> iterator = nulls.listIterator();
+        Assertions.assertEquals(Integer.MAX_VALUE - 1L, iterator.skip(1).count());
+        assertEquals(Integer.MAX_VALUE, iterator.nextIndex());
+        Assertions.assertNull(iterator.previous());
+    }
+
+    @Test
+    public void reversedRepeatedListsReuseTheBackingEqualityAndHashAlgorithms() {
+        class Value {
+            int hashes;
+            int comparisons;
+
+            @Override
+            public int hashCode() {
+                hashes++;
+                return 31;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                comparisons++;
+                return obj instanceof Value;
+            }
+        }
+
+        final Value value = new Value();
+        final ImmutableList<Value> forward = ImmutableList.copyOf(Collections.nCopies(10_000, value));
+        final ImmutableList<Value> reverse = forward.reversed();
+        final ImmutableList<Value> other = ImmutableList.wrap(Collections.nCopies(10_000, new Value()));
+        assertEquals(forward.hashCode(), reverse.hashCode());
+        assertEquals(2, value.hashes);
+        assertEquals(reverse, other);
+        assertEquals(forward, other.reversed());
+        assertEquals(2, value.comparisons);
+        assertFalse(reverse.equals(other.subList(1, other.size())));
+    }
+
+    @Test
+    public void copyOfWrappedRepeatedCollectionKeepsItsFullSize() {
+        final Object value = new Object();
+        final ImmutableCollection<Object> source = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, value));
+        final ImmutableList<Object> copy = ImmutableList.copyOf(source);
+        assertEquals(Integer.MAX_VALUE, copy.size());
+        Assertions.assertSame(value, copy.getLast());
+        Assertions.assertSame(copy, ImmutableList.copyOf(copy));
+        Assertions.assertTrue(Iterables.permutations(source).contains(Collections.nCopies(Integer.MAX_VALUE, value)));
+    }
+
+    @Test
     public void testEmpty() {
         ImmutableList<String> emptyList = ImmutableList.empty();
         Assertions.assertTrue(emptyList.isEmpty());

@@ -398,6 +398,34 @@ public class CommonUtilEqualsTest extends CommonUtilTestSupport {
     }
 
     @Test
+    public void comparingJdkSubclassesDoesNotRunBeanDiscoveryCallbacks() {
+        final TaggedDate first = new TaggedDate(10);
+        final TaggedDate second = new TaggedDate(10);
+        assertDeepEqualAndHash(first, second);
+        assertFalse(CommonUtil.equalsEverything(first, new TaggedDate(20)));
+        assertEquals(0, TaggedDate.probes);
+    }
+
+    private static final class TaggedDate extends java.util.Date {
+        private static final long serialVersionUID = 1L;
+        private static int probes;
+
+        TaggedDate(final long millis) {
+            super(millis);
+        }
+
+        // Bean discovery constructs a probe to check a getter-only JAXB property.
+        public TaggedDate() {
+            probes++;
+        }
+
+        @jakarta.xml.bind.annotation.XmlElement
+        public List<String> getTags() {
+            return List.of("date");
+        }
+    }
+
+    @Test
     public void testEqualsEverything() {
         assertTrue(CommonUtil.equalsEverything(null, null));
         assertFalse(CommonUtil.equalsEverything(null, "a"));

@@ -17,6 +17,55 @@ import com.landawn.abacus.TestBase;
 public class ThreadMonitorTest extends TestBase {
 
     @Test
+    public void monitorDoesNotCopyThreadLocalState() throws Exception {
+        final AtomicBoolean inherited = new AtomicBoolean();
+        final InheritableThreadLocal<Object> context = new InheritableThreadLocal<>() {
+            @Override
+            protected Object childValue(Object parentValue) {
+                inherited.set(true);
+                return parentValue;
+            }
+        };
+        context.set(new Object());
+        Thread monitor = null;
+        try {
+            monitor = ThreadMonitor.start(Long.MAX_VALUE);
+            assertFalse(inherited.get());
+        } finally {
+            context.remove();
+            ThreadMonitor.stop(monitor);
+            if (monitor != null) {
+                monitor.join(5_000);
+                assertFalse(monitor.isAlive());
+            }
+        }
+    }
+
+    @Test
+    public void monitorReleasesTheTargetOnBothCancellationAndTimeout() throws Exception {
+        for (final boolean cancel : new boolean[] { true, false }) {
+            final Thread target = new Thread();
+            final Thread monitor = ThreadMonitor.start(target, cancel ? Long.MAX_VALUE : 1);
+            try {
+                if (cancel) {
+                    monitor.interrupt();
+                }
+                monitor.join(5_000);
+                assertFalse(monitor.isAlive());
+
+                // Keep the handle reachable and inspect its task instead of waiting for GC.
+                final var task = monitor.getClass().getDeclaredField("task");
+                task.setAccessible(true);
+                final var thread = ThreadMonitor.class.getDeclaredField("thread");
+                thread.setAccessible(true);
+                assertNull(thread.get(task.get(monitor)));
+            } finally {
+                ThreadMonitor.stop(monitor);
+            }
+        }
+    }
+
+    @Test
     public void testStartRejectsNullAndSkipsNonPositiveTimeouts() {
         assertThrows(IllegalArgumentException.class, () -> ThreadMonitor.start(null, 1));
         assertNull(ThreadMonitor.start(Thread.currentThread(), 0));

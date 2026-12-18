@@ -53,12 +53,8 @@ public final class TypeAttrParser {
     // Type-attribute syntax has its own backslash escape grammar, independent of the CSV default dialect.
     private static final CsvParser ARGUMENT_PARSER = new CsvParser(',', '"', '\\');
 
-    // parse() re-enters itself once per generic nesting level, once per array suffix, and twice per
-    // parameterized qualified-member segment, so hostile input would otherwise raise a StackOverflowError
-    // (around 6000 levels on a default stack, around 400 on a 256k one) instead of the documented
-    // IllegalArgumentException. The cap therefore counts re-entries, not textual levels: a repeated
-    // A<...>[] or Owner<...>.Member costs two per level and trips at 32. No real declaration comes close
-    // to either figure - the deepest generic nesting in this project is 2.
+    // Bound recursion before traversing nested arguments. A generic array or a parameterized
+    // owner consumes two levels, while adjacent dimensions of the same array cost only one.
     private static final int MAX_NESTING_DEPTH = 64;
 
     private final String className;
@@ -98,9 +94,8 @@ public final class TypeAttrParser {
     }
 
     /**
-     * Returns a copy of the parsed generic type parameters as an array of strings.
-     * Each parameter is trimmed of whitespace. Returns an empty array if no
-     * type parameters were present.
+     * Returns a copy of the parsed generic type parameters. Each parameter is trimmed using
+     * {@link String#trim()}. Returns an empty array if no type parameters were present.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -240,20 +235,29 @@ public final class TypeAttrParser {
             return new TypeAttrParser(component.className + "[]".repeat(arrayDimensions), component.typeParameters, component.parameters);
         }
 
-        final String normalizedMemberType = normalizeQualifiedMemberType(attribute, depth, root);
+        final int firstParenthesisIndex = attribute.indexOf(_PARENTHESIS_L);
+        final int classSyntaxEndIndex = firstParenthesisIndex < 0 ? attribute.length() : firstParenthesisIndex;
+        int beginIndex = attribute.indexOf('<', 0, classSyntaxEndIndex);
+        final int genericEnd;
+        final List<String> typeParameterList;
 
-        if (normalizedMemberType != null) {
-            return parse(normalizedMemberType, depth + 1, root);
+        if (beginIndex >= 0) {
+            typeParameterList = new ArrayList<>(2);
+            genericEnd = findClauseEnd(attribute, beginIndex, typeParameterList);
+            final String normalizedMemberType = normalizeQualifiedMemberType(attribute, beginIndex, genericEnd, depth, root);
+
+            if (normalizedMemberType != null) {
+                return parse(normalizedMemberType, depth + 1, root);
+            }
+        } else {
+            typeParameterList = null;
+            genericEnd = -1;
         }
 
         String className = null;
         String[] typeParameters = null;
         String[] parameters = null;
-
-        final int firstParenthesisIndex = attribute.indexOf(_PARENTHESIS_L);
-        final int classSyntaxEndIndex = firstParenthesisIndex < 0 ? attribute.length() : firstParenthesisIndex;
-        int beginIndex = firstIndexBefore(attribute, '<', classSyntaxEndIndex);
-        final int firstClosingGenericIndex = firstIndexBefore(attribute, '>', classSyntaxEndIndex);
+        final int firstClosingGenericIndex = attribute.indexOf('>', 0, classSyntaxEndIndex);
 
         if (firstClosingGenericIndex >= 0 && (beginIndex < 0 || firstClosingGenericIndex < beginIndex)) {
             throw new IllegalArgumentException("Malformed type attribute: unexpected closing '>' in: " + attribute);
@@ -265,68 +269,8 @@ public final class TypeAttrParser {
             throw new IllegalArgumentException("Malformed type attribute: unexpected closing ')' in: " + attribute);
         }
 
-        if (beginIndex >= 0) {
-            final int endIndex = findClosingGeneric(attribute, beginIndex);
-
+        if (typeParameterList != null) {
             className = attribute.substring(0, beginIndex).trim();
-            final List<String> typeParameterList = new ArrayList<>();
-
-            int bracketNum = 0;
-            int parenthesisDepth = 0;
-            boolean inQuotes = false;
-            int previousIndex = beginIndex + 1;
-
-            for (int idx = previousIndex; idx < endIndex; idx++) {
-                final char ch = attribute.charAt(idx);
-
-                if (inQuotes) {
-                    if (ch == SK._BACKSLASH && idx + 1 < endIndex
-                            && (attribute.charAt(idx + 1) == SK._DOUBLE_QUOTE || attribute.charAt(idx + 1) == SK._BACKSLASH)) {
-                        idx++;
-                    } else if (ch == SK._DOUBLE_QUOTE) {
-                        if (idx + 1 < endIndex && attribute.charAt(idx + 1) == SK._DOUBLE_QUOTE) {
-                            idx++;
-                        } else {
-                            inQuotes = false;
-                        }
-                    }
-
-                    continue;
-                }
-
-                if (ch == SK._DOUBLE_QUOTE) {
-                    inQuotes = true;
-                } else if (ch == _PARENTHESIS_L) {
-                    parenthesisDepth++;
-                } else if (ch == _PARENTHESIS_R) {
-                    if (parenthesisDepth == 0) {
-                        throw new IllegalArgumentException("Malformed type attribute: unexpected closing ')' in: " + attribute);
-                    }
-
-                    parenthesisDepth--;
-                } else if (parenthesisDepth > 0) {
-                    // Constructor arguments belonging to a nested type are opaque here. In
-                    // particular, their commas must not split the outer generic parameter list.
-                    continue;
-                } else if (ch == '<') {
-                    bracketNum++;
-                } else if (ch == '>') {
-                    if (bracketNum > 0) {
-                        bracketNum--;
-                    } else {
-                        throw new IllegalArgumentException("Malformed type attribute: unexpected closing '>' in: " + attribute);
-                    }
-                } else if (bracketNum == 0 && ch == ',') {
-                    typeParameterList.add(Strings.trim(attribute.substring(previousIndex, idx)));
-                    previousIndex = idx + 1;
-                }
-            }
-
-            if (bracketNum != 0 || parenthesisDepth != 0 || inQuotes) {
-                throw new IllegalArgumentException("Malformed type attribute: unbalanced nested parameter syntax in: " + attribute);
-            }
-
-            typeParameterList.add(Strings.trim(attribute.substring(previousIndex, endIndex)));
 
             if (Strings.isEmpty(className)) {
                 throw new IllegalArgumentException("Malformed type attribute: missing class name in: " + attribute);
@@ -343,12 +287,10 @@ public final class TypeAttrParser {
             }
 
             typeParameters = typeParameterList.toArray(N.EMPTY_STRING_ARRAY);
-
-            beginIndex = endIndex;
         }
 
-        int endIndex = beginIndex;
-        beginIndex = attribute.indexOf(_PARENTHESIS_L, N.max(0, beginIndex));
+        int endIndex = genericEnd;
+        beginIndex = genericEnd < 0 ? firstParenthesisIndex : attribute.indexOf(_PARENTHESIS_L, genericEnd + 1);
 
         if (beginIndex >= 0) {
             if (className != null && endIndex >= 0 && hasNonTrimmedText(attribute, endIndex + 1, beginIndex)) {
@@ -359,7 +301,7 @@ public final class TypeAttrParser {
                 className = attribute.substring(0, beginIndex).trim();
             }
 
-            endIndex = findClosingParenthesis(attribute, beginIndex);
+            endIndex = findClauseEnd(attribute, beginIndex, null);
 
             final String str = attribute.substring(beginIndex + 1, endIndex).strip();
 
@@ -411,11 +353,6 @@ public final class TypeAttrParser {
         return end == className.length() ? className : className.substring(0, end).trim();
     }
 
-    private static int firstIndexBefore(final String str, final char ch, final int endIndex) {
-        final int idx = str.indexOf(ch);
-        return idx >= 0 && idx < endIndex ? idx : -1;
-    }
-
     private static boolean hasNonTrimmedText(final String str, final int fromIndex, final int toIndex) {
         for (int i = fromIndex; i < toIndex; i++) {
             if (str.charAt(i) > ' ') {
@@ -430,21 +367,19 @@ public final class TypeAttrParser {
      * Removes generic clauses from owner segments while retaining the final member's own generic
      * clause. For example, {@code Owner<String>.Member<Integer>} becomes
      * {@code Owner.Member<Integer>}. The original owner arguments are still validated before they
-     * are removed; callers that need them retain them in the original reflection type or type name.
+     * are removed. The original reflection type or type name retains those arguments.
      *
+     * @param attribute the current type declaration
+     * @param firstGenericStart index of the first opening angle bracket
+     * @param firstGenericEnd index of its matching closing angle bracket
+     * @param depth current nesting depth for validating owner clauses
+     * @param root the original declaration used in diagnostics
+     * @return the normalized declaration, or {@code null} if no member follows the first generic clause
      * @throws IllegalArgumentException if an owner or member class name is missing, a generic clause has unmatched
      *         delimiters, an owner type has malformed syntax, trailing text is invalid, or owner validation exceeds the nesting limit
      */
-    private static String normalizeQualifiedMemberType(final String attribute, final int depth, final String root) throws IllegalArgumentException {
-        final int firstParenthesisIndex = attribute.indexOf(_PARENTHESIS_L);
-        final int classSyntaxEndIndex = firstParenthesisIndex < 0 ? attribute.length() : firstParenthesisIndex;
-        final int firstGenericStart = firstIndexBefore(attribute, '<', classSyntaxEndIndex);
-
-        if (firstGenericStart < 0) {
-            return null;
-        }
-
-        final int firstGenericEnd = findClosingGeneric(attribute, firstGenericStart);
+    private static String normalizeQualifiedMemberType(final String attribute, final int firstGenericStart, final int firstGenericEnd, final int depth,
+            final String root) throws IllegalArgumentException {
         int cursor = skipWhitespace(attribute, firstGenericEnd + 1);
 
         if (cursor >= attribute.length() || (attribute.charAt(cursor) != '.' && attribute.charAt(cursor) != '$')) {
@@ -486,7 +421,7 @@ public final class TypeAttrParser {
             cursor = skipWhitespace(attribute, cursor);
 
             if (cursor < attribute.length() && attribute.charAt(cursor) == '<') {
-                final int genericEnd = findClosingGeneric(attribute, cursor);
+                final int genericEnd = findClauseEnd(attribute, cursor, null);
                 final String genericClause = attribute.substring(cursor, genericEnd + 1);
                 cursor = skipWhitespace(attribute, genericEnd + 1);
 
@@ -506,7 +441,7 @@ public final class TypeAttrParser {
             }
 
             if (attribute.charAt(cursor) == _PARENTHESIS_L) {
-                return normalized.append(attribute.substring(cursor)).toString();
+                return normalized.append(attribute, cursor, attribute.length()).toString();
             }
 
             if (attribute.charAt(cursor) != '.' && attribute.charAt(cursor) != '$') {
@@ -526,16 +461,20 @@ public final class TypeAttrParser {
     }
 
     /**
-     * Finds the closing angle bracket paired with {@code beginIndex}. Angle brackets inside a
-     * nested type's parenthesized, double-quoted CSV constructor arguments are treated as data.
-     * Backslash-escaped and doubled double quotes follow the explicitly configured argument parser's rules.
+     * Finds the matching delimiter of a generic or constructor clause. If requested, collects the
+     * generic arguments during that same pass. Commas and angle brackets in constructor arguments
+     * are data here, even when the argument itself is unquoted.
      *
-     * @throws IllegalArgumentException if the generic clause beginning at {@code beginIndex} contains an unmatched
-     *         closing parenthesis or has no matching closing angle bracket
+     * @param attribute the current type declaration
+     * @param beginIndex index of the opening angle bracket or parenthesis
+     * @param typeParameters destination for top-level generic arguments, or {@code null} to skip collection
+     * @return the index of the matching closing delimiter
+     * @throws IllegalArgumentException if the clause has an unmatched delimiter or unclosed quote
      */
-    private static int findClosingGeneric(final String attribute, final int beginIndex) throws IllegalArgumentException {
+    private static int findClauseEnd(final String attribute, final int beginIndex, final List<String> typeParameters) throws IllegalArgumentException {
         int depth = 0;
         int parenthesisDepth = 0;
+        int argumentStart = beginIndex + 1;
         boolean inQuotes = false;
 
         for (int i = beginIndex, len = attribute.length(); i < len; i++) {
@@ -564,69 +503,27 @@ public final class TypeAttrParser {
                     throw new IllegalArgumentException("Malformed type attribute: unexpected closing ')' in: " + attribute);
                 }
 
-                parenthesisDepth--;
+                if (--parenthesisDepth == 0 && depth == 0) {
+                    return i;
+                }
             } else if (parenthesisDepth > 0) {
                 continue;
             } else if (ch == '<') {
                 depth++;
-            } else if (ch == '>') {
-                if (--depth == 0) {
-                    return i;
+            } else if (ch == '>' || ch == ',') {
+                if (depth == 1 && typeParameters != null) {
+                    typeParameters.add(attribute.substring(argumentStart, i).trim());
+                    argumentStart = i + 1;
                 }
 
-                if (depth < 0) {
-                    break;
+                if (ch == '>' && --depth == 0) {
+                    return i;
                 }
             }
         }
 
-        throw new IllegalArgumentException("Malformed type attribute: missing closing '>' in: " + attribute);
-    }
-
-    /**
-     * Finds the closing parenthesis paired with {@code beginIndex}. Parentheses inside double-quoted
-     * CSV constructor arguments are treated as data, while balanced nested parentheses are allowed.
-     * Backslash-escaped and doubled double quotes follow the explicitly configured argument parser's rules.
-     *
-     * @throws IllegalArgumentException if the constructor clause beginning at {@code beginIndex} has no matching closing parenthesis
-     */
-    private static int findClosingParenthesis(final String attribute, final int beginIndex) throws IllegalArgumentException {
-        int depth = 0;
-        boolean inQuotes = false;
-
-        for (int i = beginIndex, len = attribute.length(); i < len; i++) {
-            final char ch = attribute.charAt(i);
-
-            if (inQuotes) {
-                if (ch == SK._BACKSLASH && i + 1 < len && (attribute.charAt(i + 1) == SK._DOUBLE_QUOTE || attribute.charAt(i + 1) == SK._BACKSLASH)) {
-                    i++;
-                } else if (ch == SK._DOUBLE_QUOTE) {
-                    if (i + 1 < len && attribute.charAt(i + 1) == SK._DOUBLE_QUOTE) {
-                        i++;
-                    } else {
-                        inQuotes = false;
-                    }
-                }
-
-                continue;
-            }
-
-            if (ch == SK._DOUBLE_QUOTE) {
-                inQuotes = true;
-            } else if (ch == _PARENTHESIS_L) {
-                depth++;
-            } else if (ch == _PARENTHESIS_R) {
-                if (--depth == 0) {
-                    return i;
-                }
-
-                if (depth < 0) {
-                    break;
-                }
-            }
-        }
-
-        throw new IllegalArgumentException("Malformed type attribute: missing closing ')' in: " + attribute);
+        final char closing = attribute.charAt(beginIndex) == '<' ? '>' : _PARENTHESIS_R;
+        throw new IllegalArgumentException("Malformed type attribute: missing closing '" + closing + "' in: " + attribute);
     }
 
     /**
@@ -710,7 +607,7 @@ public final class TypeAttrParser {
         final TypeAttrParser attrResult = TypeAttrParser.parse(attribute);
         final String className = attrResult.getClassName();
         final String[] attrTypeParameters = attrResult.typeParameters;
-        final String[] attrParameters = attrResult.getParameters();
+        final String[] attrParameters = attrResult.parameters;
 
         if (targetClass == null) {
             targetClass = ClassUtil.forName(className);
@@ -755,19 +652,9 @@ public final class TypeAttrParser {
 
             if (constructor == null && attrParameters.length > 0) {
                 parameterLength = attrTypeParameters.length + 1 + explicitArgCount;
-                parameterTypes = new Class<?>[parameterLength];
-                parameters = new Object[parameterLength];
-
-                for (int i = 0; i < arguments.length; i += 2) {
-                    parameterTypes[i / 2] = (Class<?>) arguments[i];
-                    parameters[i / 2] = arguments[i + 1];
-                }
-
-                for (int i = 0; i < attrTypeParameters.length; i++) {
-                    parameterTypes[i + explicitArgCount] = String.class;
-                    parameters[i + explicitArgCount] = attrTypeParameters[i];
-                }
-
+                // The fallback has the same explicit arguments and generic type names.
+                parameterTypes = Arrays.copyOf(parameterTypes, parameterLength);
+                parameters = Arrays.copyOf(parameters, parameterLength);
                 parameterTypes[parameterLength - 1] = String[].class;
                 parameters[parameterLength - 1] = attrParameters;
 

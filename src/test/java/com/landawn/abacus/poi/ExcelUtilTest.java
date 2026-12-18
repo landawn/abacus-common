@@ -72,6 +72,21 @@ public class ExcelUtilTest extends TestBase {
 
     private final List<File> tempFiles = new ArrayList<>();
 
+    @Test
+    void equalDateAndDateTimeFormatsShareOneStyle() throws IOException {
+        final SheetCreateOptions options = SheetCreateOptions.builder().dateFormat("yyyy-mm-dd").dateTimeFormat("yyyy-mm-dd").build();
+        for (final String suffix : List.of(".xls", ".xlsx")) {
+            final File output = createTempFile(suffix);
+            ExcelUtil.writeRowsToSheet("Dates", List.of("start", "end"), List.of(List.of(LocalDateTime.of(2026, 1, 2, 3, 4), LocalDate.of(2026, 1, 3))),
+                    options, output);
+            try (Workbook workbook = WorkbookFactory.create(output, null, true)) {
+                final Row row = workbook.getSheetAt(0).getRow(1);
+                assertEquals("yyyy-mm-dd", row.getCell(0).getCellStyle().getDataFormatString());
+                assertEquals(row.getCell(0).getCellStyle().getIndex(), row.getCell(1).getCellStyle().getIndex());
+            }
+        }
+    }
+
     @AfterEach
     public void cleanup() {
         for (File file : tempFiles) {

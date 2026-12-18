@@ -137,7 +137,7 @@ public final class IndexedKeyed<K, T> extends Keyed<K, T> {
     /**
      * Returns a string representation in the form {@code "{index=<index>, key=<key>, val=<val>}"}.
      *
-     * <p>Both {@code key} and {@code val} are formatted via {@link N#toString(Object)} (for example,
+     * <p>Both {@code key} and {@code val} are formatted via {@link N#toString(Object) N.toString} (for example,
      * {@code {index=0, key=user123, val=John}}).</p>
      *
      * @return a string representation of this object

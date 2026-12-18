@@ -2,10 +2,12 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 
@@ -53,6 +55,39 @@ public class IndexLastTest extends IndexTestSupport {
         assertEquals(OptionalInt.of(3), Index.last(new LinkedList<>(list), "banana"));
         assertEquals(OptionalInt.empty(), Index.last((List<String>) null, "a"));
         assertEquals(OptionalInt.empty(), Index.last(Collections.emptyList(), "a"));
+    }
+
+    @Test
+    public void testLastCountsWholeRunsInSaturatedMultisets() {
+        // Fail promptly if a search starts expanding this run into billions of occurrences.
+        final Object repeated = new Object() {
+            private int comparisons;
+
+            @Override
+            public boolean equals(final Object other) {
+                if (++comparisons > 8) {
+                    throw new AssertionError("Repeated value compared for each occurrence");
+                }
+                return this == other;
+            }
+
+            @Override
+            public int hashCode() {
+                return System.identityHashCode(this);
+            }
+        };
+
+        final Multiset<Object> values = new Multiset<>(LinkedHashMap.class);
+        values.add(repeated, Integer.MAX_VALUE);
+        values.add("target");
+        assertEquals(OptionalInt.of(Integer.MAX_VALUE), Index.last(values, "target"));
+        assertEquals(OptionalInt.of(Integer.MAX_VALUE - 1), Index.last(values, repeated, Integer.MAX_VALUE));
+        assertEquals(OptionalInt.empty(), Index.last(values, "target", Integer.MAX_VALUE - 1));
+
+        values.add("target");
+        assertThrows(ArithmeticException.class, () -> Index.last(values, "target"));
+        assertEquals(OptionalInt.of(Integer.MAX_VALUE), Index.last(values, "target", Integer.MAX_VALUE));
+        assertEquals(OptionalInt.empty(), Index.last(values, "missing"));
     }
 
     @Test

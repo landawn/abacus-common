@@ -42,7 +42,6 @@ import java.util.function.IntFunction;
 import java.util.function.Predicate;
 
 import com.landawn.abacus.annotation.MayReturnNull;
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonDeserConfig;
@@ -72,11 +71,15 @@ import com.landawn.abacus.util.stream.Stream;
  * the built-ins, explicit legacy dialects, splitter and JSON callbacks) continue to receive one physical
  * line at a time. Field parsing otherwise follows {@link CsvParser}'s documented dialect.</p>
  *
- * <p><b>Resource ownership:</b> overloads accepting a {@link Reader} or {@link Writer} do not close
- * that caller-owned object. Reader-backed stream overloads expose an explicit close flag; file-backed
- * streams own their reader and close it when the stream is closed. Input is read in blocks, so an operation
- * that stops before the end of the input (an {@code offset}/{@code count} limit, an exception, or a stream
- * that is not fully consumed) may have read the caller's reader past the last record it returned.</p>
+ * <p>A reader or writer supplied by the caller stays open unless the caller asks a stream to close
+ * its reader. A file-backed stream always owns its reader. Closing a stream stops its iterator,
+ * discards any prefetched row and closes an owned reader. Reading is buffered, so stopping early
+ * can leave the caller's reader positioned past the last record returned.</p>
+ *
+ * <p>If a reader closes its owning stream from inside {@code read}, the cursor stops
+ * immediately. The stream waits until that call unwinds to close the reader, so it cannot
+ * release a buffer still in use. If both operations fail, the read failure carries the
+ * close failure as a suppressed exception.</p>
  *
  * <p><b>Column-selection convention:</b> a {@code null} {@code selectColumnNames}/{@code selectCsvHeaders} means &quot;not specified&quot; and selects ALL columns; an empty collection is an explicit selection of NO columns (a zero-column result). See the library null/empty selection convention.</p>
  *
@@ -96,7 +99,8 @@ import com.landawn.abacus.util.stream.Stream;
  * header column, in header order, as unconverted text - column selection and type conversion are applied only
  * to the rows the filter accepts. With the header {@code id,name,age} and the selection {@code ["name", "age"]},
  * {@code row[2]} is {@code age} and {@code row[0]} is the unselected {@code id}. {@code offset} is applied before
- * the filter and {@code count} limits the rows it accepts.</p>
+ * the filter and {@code count} limits the rows it accepts. Row filters, mappers and extractors receive reused buffers.
+ * Copy any row data needed after the callback returns, including the output array of an extractor.</p>
  *
  * <p><b>Byte-order mark:</b> a UTF-8 BOM at the start of the input is stripped from the header line before it is
  * parsed, so the first column is named {@code "id"} rather than {@code "<U+FEFF>id"}. A UTF-8 CSV file
@@ -120,7 +124,9 @@ import com.landawn.abacus.util.stream.Stream;
  * copies; and because the destination is replaced rather than rewritten, an existing destination's
  * permissions, hard links and (on POSIX) ownership are not carried over, and a destination that is a
  * symbolic link is replaced by a regular file. The {@code Writer} overloads are unaffected: they write
- * straight to the caller's sink, which this class neither owns nor closes.</p>
+ * straight to the caller's sink, which this class neither owns nor closes. At each flush, a directly supplied
+ * {@link java.io.PrintWriter} is checked for errors. A set error flag, including one set before
+ * the conversion began, causes an {@link UncheckedIOException}.</p>
  *
  * @see Dataset
  * @see CsvParser
@@ -150,8 +156,7 @@ public final class CsvUtil {
     static final int BATCH_SIZE_FOR_FLUSH = 1000;
 
     /**
-     * Default CSV header parser function that uses the internal CsvParser.
-     * This parser handles quoted fields and escape characters according to CSV standards.
+     * Parses one CSV header record according to the default {@link CsvParser} dialect.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -163,8 +168,7 @@ public final class CsvUtil {
     public static final Function<String, String[]> CSV_HEADER_PARSER = csvParser::parseLineToArray;
 
     /**
-     * Default CSV line parser that parses a line into an existing array.
-     * This parser handles quoted fields and escape characters according to CSV standards.
+     * Parses one CSV data record into an existing array according to the default {@link CsvParser} dialect.
      * A row with more fields than the array has slots throws {@link ArrayIndexOutOfBoundsException} (the loaders
      * in this class report it as {@link ParsingException}); slots beyond the field count keep whatever the array
      * already held, so clear a reused array first (the loaders in this class do so before every record).
@@ -193,14 +197,9 @@ public final class CsvUtil {
      */
     public static final Function<String, String[]> CSV_HEADER_PARSER_BY_SPLITTER = it -> {
         final String[] strs = lineSplitter.splitToArray(it);
-        int subStrLen = 0;
 
-        for (int i = 0, len = strs.length; i < len; i++) {
-            subStrLen = N.len(strs[i]);
-
-            if (subStrLen > 1 && strs[i].charAt(0) == '"' && strs[i].charAt(subStrLen - 1) == '"') {
-                strs[i] = strs[i].substring(1, subStrLen - 1);
-            }
+        for (int i = 0; i < strs.length; i++) {
+            strs[i] = unquoteSplitField(strs[i]);
         }
 
         return strs;
@@ -238,16 +237,14 @@ public final class CsvUtil {
         final ObjIterator<String> iter = lineSplitter.iterate(it);
 
         for (int i = 0, len = output.length; i < len && iter.hasNext(); i++) {
-            final String subStr = iter.next();
-            final int subStrLen = N.len(subStr);
-
-            if (subStrLen > 1 && subStr.charAt(0) == '"' && subStr.charAt(subStrLen - 1) == '"') {
-                output[i] = subStr.substring(1, subStrLen - 1);
-            } else {
-                output[i] = subStr;
-            }
+            output[i] = unquoteSplitField(iter.next());
         }
     };
+
+    private static String unquoteSplitField(final String field) {
+        final int len = N.len(field);
+        return len >= 2 && field.charAt(0) == '"' && field.charAt(len - 1) == '"' ? field.substring(1, len - 1) : field;
+    }
 
     /**
      * CSV header parser that expects JSON array format.
@@ -275,10 +272,6 @@ public final class CsvUtil {
      *
      */
     public static final BiConsumer<String, String[]> CSV_LINE_PARSER_IN_JSON = (line, output) -> jsonParser.parseInto(line, jdc, output);
-
-    private static final Function<String, String[]> defaultCsvHeaderParser = CSV_HEADER_PARSER;
-
-    private static final BiConsumer<String, String[]> defaultCsvLineParser = CSV_LINE_PARSER;
 
     private static final ThreadLocal<Function<String, String[]>> csvHeaderParser_TL = new ThreadLocal<>();
     private static final ThreadLocal<BiConsumer<String, String[]>> csvLineParser_TL = new ThreadLocal<>();
@@ -309,7 +302,7 @@ public final class CsvUtil {
     public static void setHeaderParser(final Function<String, String[]> parser) throws IllegalArgumentException {
         N.checkArgNotNull(parser, cs.parser);
 
-        if (parser == defaultCsvHeaderParser) {
+        if (parser == CSV_HEADER_PARSER) {
             csvHeaderParser_TL.remove();
         } else {
             csvHeaderParser_TL.set(parser);
@@ -341,7 +334,7 @@ public final class CsvUtil {
     public static void setLineParser(final BiConsumer<String, String[]> parser) throws IllegalArgumentException {
         N.checkArgNotNull(parser, cs.parser);
 
-        if (parser == defaultCsvLineParser) {
+        if (parser == CSV_LINE_PARSER) {
             csvLineParser_TL.remove();
         } else {
             csvLineParser_TL.set(parser);
@@ -411,7 +404,7 @@ public final class CsvUtil {
      */
     public static Function<String, String[]> getCurrentHeaderParser() {
         final Function<String, String[]> parser = csvHeaderParser_TL.get();
-        return parser != null ? parser : defaultCsvHeaderParser;
+        return parser != null ? parser : CSV_HEADER_PARSER;
     }
 
     /**
@@ -432,7 +425,7 @@ public final class CsvUtil {
      */
     public static BiConsumer<String, String[]> getCurrentLineParser() {
         final BiConsumer<String, String[]> parser = csvLineParser_TL.get();
-        return parser != null ? parser : defaultCsvLineParser;
+        return parser != null ? parser : CSV_LINE_PARSER;
     }
 
     /**
@@ -452,7 +445,7 @@ public final class CsvUtil {
         try {
             lineParser.accept(line, output);
         } catch (final IndexOutOfBoundsException e) {
-            throw new ParsingException("CSV data row has more fields than the expected " + output.length + " column(s): " + line, e);
+            throw new ParsingException("CSV data row has more fields than the expected " + output.length + " column(s): " + CsvParser.recordPreview(line), e);
         }
     }
 
@@ -460,12 +453,9 @@ public final class CsvUtil {
      * Decides whether a column selection can be ignored because it already names the whole header, letting the
      * callers skip the per-column selection bookkeeping - and the name validation that goes with it.
      *
-     * <p>The comparison is on <i>distinct</i> names. A header with a repeated name has fewer distinct names than
-     * columns, so a same-sized selection can contain every title and still name a column the header does not
-     * have - {@code ["a", "zzz"]} against the header {@code a,a}. A {@code containsAll} test took the shortcut
-     * for that selection and skipped the name validation; the load still failed, but on the <i>duplicated
-     * header</i> further in ("Duplicated column names found in: [a, a]") rather than on the name the caller got
-     * wrong. Comparing distinct sets reports {@code zzz} instead.</p>
+     * <p>When the header contains repeated names, the selection must match their multiplicities.
+     * For example, {@code ["a", "zzz"]} cannot select the whole header {@code a,a}. The caller
+     * must still validate and report the missing column {@code zzz}.</p>
      *
      * @param selectColumnNames the requested columns; {@code null} means "not specified", i.e. every column
      * @param titles the parsed CSV header
@@ -494,17 +484,42 @@ public final class CsvUtil {
         return N.newMultiset(selectColumnNames).equals(N.newMultiset(Arrays.asList(titles)));
     }
 
-    /**
-     * Returns the per-column mask for {@link CsvRecordReader#parseRecordInto(BiConsumer, String[], boolean[])}: the selected
-     * columns when {@code rowFilter} is the always-true filter, since then nothing reads an unselected field and it need not
-     * be built; otherwise {@code null} (build every field: a row filter sees the whole raw row).
-     *
-     * @param rowFilter the caller's row filter
-     * @param isColumnSelected the selected columns, or {@code null} if every column is used
-     * @return {@code isColumnSelected} or {@code null}
-     */
-    private static boolean[] neededColumns(final Predicate<? super String[]> rowFilter, final boolean[] isColumnSelected) {
-        return isColumnSelected != null && (N.equals(rowFilter, Fn.alwaysTrue()) || N.equals(rowFilter, Fnn.alwaysTrue())) ? isColumnSelected : null;
+    // A null projection means every column in header order. An empty array selects
+    // no columns. Only a partial selection needs an index for each output field.
+    private static int[] selectColumnIndexes(final Collection<String> names, final String[] titles) {
+        if (selectsWholeHeader(names, titles)) {
+            return null;
+        }
+
+        final Set<String> missing = N.newHashSet(names);
+        final int[] indexes = new int[missing.size()];
+
+        for (int i = 0, idx = 0; i < titles.length; i++) {
+            if (missing.remove(titles[i])) {
+                indexes[idx++] = i;
+            }
+        }
+
+        if (!missing.isEmpty()) {
+            throw columnsNotFoundInHeader(missing, titles);
+        }
+
+        return indexes;
+    }
+
+    // Only the built-in parser can skip building unselected fields. A row filter
+    // still receives the whole raw record, including columns it might inspect.
+    private static boolean[] columnMask(final BiConsumer<String, String[]> parser, final int[] indexes, final int columnCount) {
+        if (parser != CSV_LINE_PARSER || indexes == null || indexes.length == columnCount) {
+            return null;
+        }
+
+        final boolean[] mask = new boolean[columnCount];
+        for (final int index : indexes) {
+            mask[index] = true;
+        }
+
+        return mask;
     }
 
     /**
@@ -625,8 +640,7 @@ public final class CsvUtil {
      * }</pre>
      *
      * @param writer the BufferedCsvWriter to write to
-     * @param type the Type of the value, may be {@code null} (the type is then inferred from the value's runtime class,
-     *        or {@link String} if the value is also {@code null})
+     * @param type the type of a non-null value, or {@code null} to infer it from the runtime class
      * @param value the value to write, may be {@code null} (written as the four-character literal {@code null})
      * @throws IllegalArgumentException if {@code writer} is {@code null}.
      * @throws IOException if writing the field to the underlying writer fails.
@@ -816,8 +830,13 @@ public final class CsvUtil {
         private void setRecordFromBuilder(final StringBuilder chars) {
             final int length = chars.length();
 
-            if (spannedRecord == null || spannedRecord.length < length) {
+            if (spannedRecord == null) {
                 spannedRecord = new char[length];
+            } else if (spannedRecord.length < length) {
+                // Slightly wider rows should not force an allocation at each refill. Keep any
+                // spare capacity within the reuse limit and size oversized records exactly.
+                final int capacity = Math.min(MAX_RETAINED_RECORD_CAPACITY, spannedRecord.length + (spannedRecord.length >> 1));
+                spannedRecord = new char[Math.max(length, capacity)];
             }
 
             chars.getChars(0, length, spannedRecord, 0);
@@ -860,6 +879,11 @@ public final class CsvUtil {
             return new String(recordChars, recordFrom, recordTo - recordFrom);
         }
 
+        private String currentRecordPreview() {
+            final int length = recordTo - recordFrom;
+            return length <= CsvParser.MAX_PREVIEW_LENGTH ? currentRecordText() : new String(recordChars, recordFrom, CsvParser.MAX_PREVIEW_LENGTH) + "...";
+        }
+
         /** Returns the reusable quoted-field builder, cleared. */
         private StringBuilder clearedFieldBuilder() {
             if (fieldBuilder == null) {
@@ -877,21 +901,31 @@ public final class CsvUtil {
          * @return {@code false} at end of input
          * @throws IOException if reading from the source fails.
          */
-        private boolean refillBuffer() throws IOException {
+        private boolean refillBuffer(final CsvStreamIterator<?> cursor) throws IOException {
             if (limit == buffer.length && buffer.length < BUFFER_SIZE) {
                 buffer = new char[Math.min(buffer.length * 2, BUFFER_SIZE)];
             }
 
-            int n;
+            int n = readBlock(cursor, buffer.length);
 
-            do {
-                n = reader.read(buffer, 0, buffer.length);
-            } while (n == 0);
+            // A nonconforming Reader can return zero forever. Use the bulk overload even for the
+            // single-character retry since Reader.read() can mistake a zero-length read for a NUL.
+            if (n == 0 && (cursor == null || !cursor.closed())) {
+                n = readBlock(cursor, 1);
+                // Re-check closed(): a reader may close its owning stream during the retry while returning 0.
+                if (n == 0 && (cursor == null || !cursor.closed())) {
+                    throw new IOException("CSV reader made no progress");
+                }
+            }
 
             position = 0;
             limit = Math.max(n, 0);
 
             return n > 0;
+        }
+
+        private int readBlock(final CsvStreamIterator<?> cursor, final int length) throws IOException {
+            return cursor == null ? IOUtil.checkedReadCount(reader.read(buffer, 0, length), length) : cursor.readBlock(reader, buffer, length);
         }
 
         /** Returns the reusable record builder, cleared. */
@@ -932,7 +966,11 @@ public final class CsvUtil {
                 throws IllegalArgumentException, NullPointerException, IOException, ParsingException, RuntimeException {
             N.checkArgNotNull(headerParser, cs.headerParser);
 
-            if (!frameNextRecord(headerParser == CSV_HEADER_PARSER, true)) {
+            return readHeader(headerParser, null);
+        }
+
+        private String[] readHeader(final Function<String, String[]> headerParser, final CsvStreamIterator<?> cursor) throws IOException {
+            if (!frameNextRecord(headerParser == CSV_HEADER_PARSER, true, cursor)) {
                 return null;
             }
 
@@ -966,7 +1004,12 @@ public final class CsvUtil {
          * @throws IOException if reading characters from the input reader fails.
          * @throws ParsingException if {@code logicalCsv} is true and the input ends inside a quoted field.
          */
-        private boolean frameNextRecord(final boolean logicalCsv, final boolean header) throws IOException, ParsingException {
+        private boolean frameNextRecord(final boolean logicalCsv, final boolean header, final CsvStreamIterator<?> cursor)
+                throws IOException, ParsingException {
+            if (cursor != null && cursor.closed()) {
+                return false;
+            }
+
             // Invalidate before refilling: EOF or an exception must not leave the previous record available for parsing.
             hasCurrentRecord = false;
             this.releaseOversizedBuffers();
@@ -978,12 +1021,31 @@ public final class CsvUtil {
             boolean leadingWhitespace = true;
 
             while (true) {
-                if (this.position >= this.limit && !this.refillBuffer()) {
-                    this.skipLF = false;
-                    break;
+                if (this.position >= this.limit) {
+                    final boolean more;
+                    try {
+                        more = this.refillBuffer(cursor);
+                    } catch (final Throwable failure) {
+                        // A failed refill leaves no current record. Release the accumulated
+                        // text now, since this reader may never be advanced again.
+                        this.releaseOversizedBuffers();
+                        throw failure;
+                    }
+
+                    // A reader can close its stream during read(). Discard a partial record
+                    // without parsing it or trying to read another block from the caller.
+                    if (cursor != null && cursor.closed()) {
+                        this.releaseOversizedBuffers();
+                        return false;
+                    }
+
+                    if (!more) {
+                        this.skipLF = false;
+                        break;
+                    }
                 }
 
-                final char[] buffer = this.buffer; // refillBuffer() may have replaced it
+                final char[] buffer = this.buffer; // A refill may have replaced the buffer.
                 int pos = this.position;
                 final int limit = this.limit;
 
@@ -1062,8 +1124,7 @@ public final class CsvUtil {
                 // An unclosed quote absorbs the rest of the stream, so `record` can be the entire source. Echo only a
                 // bounded prefix of it: concatenating a multi-hundred-MB record would need another full copy of the
                 // file in the heap before the exception could even be constructed.
-                final int maxEchoedLength = 256;
-                final String echoed = record.length() > maxEchoedLength ? record.substring(0, maxEchoedLength) + "..." : record.toString();
+                final String echoed = CsvParser.recordPreview(record);
                 this.releaseOversizedBuffers();
 
                 throw new ParsingException("Un-terminated quoted field at end of CSV input: " + echoed);
@@ -1093,7 +1154,7 @@ public final class CsvUtil {
          */
         public boolean nextRecord(final BiConsumer<String, String[]> lineParser) throws IOException, ParsingException {
             N.checkArgNotNull(lineParser, cs.lineParser);
-            return frameNextRecord(lineParser == CSV_LINE_PARSER, false);
+            return frameNextRecord(lineParser == CSV_LINE_PARSER, false, null);
         }
 
         /**
@@ -1187,7 +1248,7 @@ public final class CsvUtil {
 
                 // An unneeded field is still scanned to its end (an unclosed quote or an extra field must fail exactly as
                 // before); only the String is not built. Past the mask's end the overflow check below throws anyway.
-                final boolean skipValue = neededColumns != null && index < neededColumns.length && !neededColumns[index];
+                final boolean skipValue = index >= row.length || (neededColumns != null && !neededColumns[index]);
                 final String value;
 
                 if (i < to && chars[i] == '"') {
@@ -1197,7 +1258,7 @@ public final class CsvUtil {
                     while (true) {
                         if (i >= to) {
                             this.releaseOversizedField();
-                            throw new ParsingException("Un-terminated quoted field at end of CSV line: " + this.currentRecordText());
+                            throw new ParsingException("Un-terminated quoted field at end of CSV line: " + currentRecordPreview());
                         }
 
                         if (chars[i] == '"') {
@@ -1253,7 +1314,7 @@ public final class CsvUtil {
                             builder.append(chars, runStart, closingQuote - runStart);
                         }
 
-                        value = skipValue ? null : builder.toString();
+                        value = builder.toString();
                         this.releaseOversizedField();
                     }
                 } else {
@@ -1279,7 +1340,7 @@ public final class CsvUtil {
                 if (index >= row.length) {
                     // The message and cause parseRow gives the same failure of CSV_LINE_PARSER. The cause is built here
                     // rather than caught, so its message does not depend on the JIT (a hot implicit exception loses it).
-                    throw new ParsingException("CSV data row has more fields than the expected " + row.length + " column(s): " + this.currentRecordText(),
+                    throw new ParsingException("CSV data row has more fields than the expected " + row.length + " column(s): " + currentRecordPreview(),
                             new ArrayIndexOutOfBoundsException("Index " + index + " out of bounds for length " + row.length));
                 }
 
@@ -1301,7 +1362,9 @@ public final class CsvUtil {
          * unterminated quoted fields or data records with more fields than {@code output} has slots raise
          * {@link ParsingException}, and other unchecked exceptions from a custom {@code lineParser} propagate unchanged.</p>
          * <p>Starts with the next unread record, excluding any current record. Closing the stream does not close
-         * the source. Copy each array before retaining it, for example with {@code map(it -> it.clone())}.
+         * the source. It stops that stream's iterator, including any prefetched row. Copy each array
+         * before retaining it, for example with {@code map(it -> it.clone())}.
+         * A custom parser that attempts to advance this same iterator gets an {@link IllegalStateException}.
          * Consume this stream sequentially: its elements share a mutable array. Do not interleave consumption
          * with other operations on this reader.</p>
          *
@@ -1312,38 +1375,12 @@ public final class CsvUtil {
          * @throws IllegalArgumentException if the parser or destination is null, or the offset is negative
          */
         public Stream<String[]> stream(final BiConsumer<String, String[]> lineParser, final long offset, final String[] output) {
-            return stream(lineParser, offset, output, null);
-        }
-
-        /**
-         * {@link #stream(BiConsumer, long, String[])} parsing each record with
-         * {@link #parseRecordInto(BiConsumer, String[], boolean[])}: unneeded fields stay {@code null}.
-         */
-        private Stream<String[]> stream(final BiConsumer<String, String[]> lineParser, final long offset, final String[] output,
-                final boolean[] neededColumns) {
             N.checkArgNotNull(lineParser, cs.lineParser);
             N.checkArgNotNull(output, cs.output);
             N.checkArgNotNegative(offset, cs.offset);
-            final long[] recordsToSkip = { offset };
 
-            return Stream.generate(() -> {
-                try {
-                    for (; recordsToSkip[0] > 0; recordsToSkip[0]--) {
-                        if (!nextRecord(lineParser)) {
-                            return null;
-                        }
-                    }
-
-                    if (!nextRecord(lineParser)) {
-                        return null;
-                    }
-
-                    parseRecordInto(lineParser, output, neededColumns);
-                    return output;
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            }).takeWhile(it -> it != null);
+            return streamRows(null,
+                    cursor -> createParsedRowIterator(cursor, this, lineParser, offset, Long.MAX_VALUE, output, null, Fn.alwaysTrue(), Function.identity()));
         }
 
     }
@@ -1531,11 +1568,9 @@ public final class CsvUtil {
      * @return a Dataset containing the selected columns
      *
      * @throws IllegalArgumentException if {@code source} is null, or a selected column is missing from the header, or the selected output header
-     *
      *         contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception.
      * @see #load(Reader)
@@ -1567,11 +1602,9 @@ public final class CsvUtil {
      * @return a Dataset containing the loaded CSV data
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or a selected column is missing
-     *
      *         from the header, or the selected output header contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception.
      * @see #load(Reader)
@@ -1610,14 +1643,11 @@ public final class CsvUtil {
      * @return a Dataset containing the filtered CSV data
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or {@code rowFilter} is null, or a
-     *
      *         selected column is missing from the header, or the selected output header contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or the row filter throws an unchecked
-     *
      *         exception.
      * @see #load(Reader)
      * @see #load(Reader, Collection)
@@ -1625,15 +1655,23 @@ public final class CsvUtil {
      * @see #load(File, Collection, long, long, Predicate)
      * @see #load(Reader, Collection, long, long, Predicate, Class)
      */
-    @SuppressFBWarnings("RV_DONT_JUST_NULL_CHECK_READLINE")
-    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, long offset, long count,
+    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, final long offset, final long count,
             final Predicate<? super String[]> rowFilter) throws IllegalArgumentException, UncheckedIOException, ParsingException, RuntimeException {
         N.checkArgNotNull(source, cs.source);
         N.checkArgument(offset >= 0 && count >= 0, "'offset'=%s and 'count'=%s cannot be negative", offset, count);
-        N.checkArgNotNull(rowFilter, cs.rowFilter); //NOSONAR
+        N.checkArgNotNull(rowFilter, cs.rowFilter);
 
+        return loadRows(source, selectColumnNames, offset, count, rowFilter, null, null, null);
+    }
+
+    // All loaders validate the same header, skip before filtering, and count only accepted records.
+    // At most one conversion strategy is supplied. Resolve column metadata once, outside the row loop.
+    private static Dataset loadRows(final Reader source, final Collection<String> selectColumnNames, long offset, final long count,
+            final Predicate<? super String[]> rowFilter, final Class<?> beanClassForColumnType, final Map<String, ? extends Type<?>> columnTypeMap,
+            final TriConsumer<? super List<String>, ? super NoCachingNoUpdating.DisposableArray<String>, Object[]> rowExtractor) {
         final Function<String, String[]> headerParser = getCurrentHeaderParser();
         final BiConsumer<String, String[]> lineParser = getCurrentLineParser();
+        final BeanInfo beanInfo = beanClassForColumnType == null ? null : ParserUtil.getBeanInfo(beanClassForColumnType);
         final CsvRecordReader records = new CsvRecordReader(source);
 
         try {
@@ -1644,74 +1682,82 @@ public final class CsvUtil {
             }
 
             final int columnCount = titles.length;
-            final boolean noSelectColumnNamesSpecified = selectsWholeHeader(selectColumnNames, titles);
-            final Set<String> selectPropNameSet = noSelectColumnNamesSpecified ? null : N.newHashSet(selectColumnNames);
-            final int selectColumnCount = noSelectColumnNamesSpecified ? columnCount : selectPropNameSet.size();
+            final int[] selectedColumnIndexes = selectColumnIndexes(selectColumnNames, titles);
+            final boolean selectAll = selectedColumnIndexes == null;
+            final int selectColumnCount = selectAll ? columnCount : selectedColumnIndexes.length;
             final List<String> columnNameList = new ArrayList<>(selectColumnCount);
-            final boolean[] isColumnSelected = noSelectColumnNamesSpecified ? null : new boolean[columnCount];
-            final int[] selectedColumnIndexes = noSelectColumnNamesSpecified ? null : new int[selectColumnCount];
 
-            if (noSelectColumnNamesSpecified) {
-                columnNameList.addAll(Arrays.asList(titles));
-            } else {
-                for (int i = 0, idx = 0; i < columnCount; i++) {
-                    if (selectPropNameSet.remove(titles[i])) {
-                        columnNameList.add(titles[i]);
-                        isColumnSelected[i] = true;
-                        selectedColumnIndexes[idx++] = i;
-                    }
-                }
-
-                if (N.notEmpty(selectPropNameSet)) {
-                    throw columnsNotFoundInHeader(selectPropNameSet, titles);
-                }
+            for (int i = 0; i < selectColumnCount; i++) {
+                columnNameList.add(titles[selectAll ? i : selectedColumnIndexes[i]]);
             }
 
             validateDatasetColumnNames(columnNameList);
 
-            while (offset-- > 0 && records.nextRecord(lineParser)) { // NOSONAR
-                // continue
-            }
-
-            @SuppressWarnings("unchecked")
-            final List<Object>[] columns = new List[selectColumnCount];
-            final List<List<Object>> columnList = new ArrayList<>(selectColumnCount);
+            final PropInfo[] properties = beanInfo == null ? null : new PropInfo[selectColumnCount];
+            final Type<?>[] columnTypes = columnTypeMap == null ? null : new Type<?>[selectColumnCount];
+            final List<List<Object>> columns = new ArrayList<>(selectColumnCount);
 
             for (int i = 0; i < selectColumnCount; i++) {
-                final List<Object> col = new ArrayList<>();
-                columns[i] = col;
-                columnList.add(col);
+                if (properties != null) {
+                    properties[i] = beanInfo.getPropInfo(columnNameList.get(i));
+                } else if (columnTypes != null) {
+                    final Type<?> type = columnTypeMap.get(columnNameList.get(i));
+                    columnTypes[i] = type == null ? strType : type;
+                }
+
+                columns.add(new ArrayList<>());
+            }
+
+            while (offset-- > 0 && records.nextRecord(lineParser)) {
+                // Skipped rows must still be framed, including quoted line breaks.
             }
 
             if (count > 0) {
-                long resultCount = 0;
                 final String[] row = new String[columnCount];
-                final boolean[] neededColumns = neededColumns(rowFilter, isColumnSelected);
+                final boolean[] neededColumns = rowFilter == Fn.alwaysTrue() ? columnMask(lineParser, selectedColumnIndexes, columnCount) : null;
+                final List<String> names = rowExtractor == null ? null : ImmutableList.copyOf(columnNameList);
+                final String[] selected = rowExtractor == null || selectAll ? row : new String[selectColumnCount];
+                final NoCachingNoUpdating.DisposableArray<String> fields = rowExtractor == null ? null : NoCachingNoUpdating.DisposableArray.wrap(selected);
+                final Object[] output = rowExtractor == null ? null : new Object[selectColumnCount];
+                long resultCount = 0;
 
-                while (records.nextRecord(lineParser)) {
+                while (resultCount < count && records.nextRecord(lineParser)) {
                     records.parseRecordInto(lineParser, row, neededColumns);
-
                     if (!rowFilter.test(row)) {
                         continue;
                     }
 
-                    if (noSelectColumnNamesSpecified) {
-                        for (int i = 0; i < columnCount; i++) {
-                            columns[i].add(row[i]);
+                    if (rowExtractor != null) {
+                        if (selected != row) {
+                            for (int i = 0; i < selectColumnCount; i++) {
+                                selected[i] = row[selectedColumnIndexes[i]];
+                            }
+                        }
+
+                        Arrays.fill(output, null);
+                        rowExtractor.accept(names, fields, output);
+
+                        for (int i = 0; i < selectColumnCount; i++) {
+                            columns.get(i).add(output[i]);
                         }
                     } else {
                         for (int i = 0; i < selectColumnCount; i++) {
-                            columns[i].add(row[selectedColumnIndexes[i]]);
+                            final String value = row[selectAll ? i : selectedColumnIndexes[i]];
+                            if (columnTypes != null) {
+                                columns.get(i).add(columnTypes[i].valueOf(value));
+                            } else if (properties != null && properties[i] != null) {
+                                columns.get(i).add(properties[i].readPropValue(value));
+                            } else {
+                                columns.get(i).add(value);
+                            }
                         }
                     }
 
-                    if (++resultCount >= count) {
-                        break;
-                    }
+                    resultCount++;
                 }
             }
 
-            return new RowDataset(columnNameList, columnList, null, true);
+            return new RowDataset(columnNameList, columns, null, true);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -1908,14 +1954,11 @@ public final class CsvUtil {
      * @return a Dataset with typed columns
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code beanClassForColumnType} is null, has no bean properties, or has
-     *
      *         conflicting or invalid property metadata, or the selected output header contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or a selected column value cannot be
-     *
      *         converted by its configured type.
      * @see #load(Reader)
      * @see #load(Reader, Collection, Class)
@@ -1949,16 +1992,12 @@ public final class CsvUtil {
      * @return a Dataset with typed columns
      *
      * @throws IllegalArgumentException if {@code source} is null, or a selected column is missing from the header, or {@code beanClassForColumnType}
-     *
      *         is null, has no bean properties, or has conflicting or invalid property metadata, or the selected output header contains a null,
-     *
      *         empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or a selected column value cannot be
-     *
      *         converted by its configured type.
      * @see #load(Reader, Class)
      * @see #load(Reader, Collection, long, long, Class)
@@ -1990,16 +2029,12 @@ public final class CsvUtil {
      * @return a Dataset with typed columns
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or a selected column is missing
-     *
      *         from the header, or {@code beanClassForColumnType} is null, has no bean properties, or has conflicting or invalid property metadata,
-     *
      *         or the selected output header contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or a selected column value cannot be
-     *
      *         converted by its configured type.
      * @see #load(Reader, Class)
      * @see #load(Reader, Collection, Class)
@@ -2039,24 +2074,19 @@ public final class CsvUtil {
      * @return a Dataset with typed and filtered data
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or {@code rowFilter} is null, or a
-     *
      *         selected column is missing from the header, or {@code beanClassForColumnType} is null, has no bean properties, or has conflicting or
-     *
      *         invalid property metadata, or the selected output header contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or the row filter throws an unchecked
-     *
      *         exception, or a selected column value cannot be converted by its configured type.
      * @see #load(Reader, Class)
      * @see #load(Reader, Collection, Class)
      * @see #load(Reader, Collection, long, long, Class)
      * @see #load(File, Collection, long, long, Predicate, Class)
      */
-    @SuppressFBWarnings("RV_DONT_JUST_NULL_CHECK_READLINE")
-    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, long offset, long count,
+    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, final long offset, final long count,
             final Predicate<? super String[]> rowFilter, final Class<?> beanClassForColumnType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, RuntimeException {
         N.checkArgNotNull(source, cs.source);
@@ -2064,99 +2094,7 @@ public final class CsvUtil {
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(beanClassForColumnType, cs.beanClassForColumnType);
 
-        final Function<String, String[]> headerParser = getCurrentHeaderParser();
-        final BiConsumer<String, String[]> lineParser = getCurrentLineParser();
-        final BeanInfo beanInfo = ParserUtil.getBeanInfo(beanClassForColumnType);
-        final CsvRecordReader records = new CsvRecordReader(source);
-
-        try {
-            final String[] titles = records.readHeader(headerParser);
-
-            if (titles == null) {
-                return N.newEmptyDataset();
-            }
-
-            final int columnCount = titles.length;
-            final boolean noSelectColumnNamesSpecified = selectsWholeHeader(selectColumnNames, titles);
-            final Set<String> selectPropNameSet = noSelectColumnNamesSpecified ? null : N.newHashSet(selectColumnNames);
-            final int selectColumnCount = noSelectColumnNamesSpecified ? columnCount : selectPropNameSet.size();
-            final List<String> columnNameList = new ArrayList<>(selectColumnCount);
-            final boolean[] isColumnSelected = noSelectColumnNamesSpecified ? null : new boolean[columnCount];
-            final int[] selectedColumnIndexes = noSelectColumnNamesSpecified ? null : new int[selectColumnCount];
-
-            if (noSelectColumnNamesSpecified) {
-                columnNameList.addAll(Arrays.asList(titles));
-            } else {
-                for (int i = 0, idx = 0; i < columnCount; i++) {
-                    if (selectPropNameSet.remove(titles[i])) {
-                        columnNameList.add(titles[i]);
-                        isColumnSelected[i] = true;
-                        selectedColumnIndexes[idx++] = i;
-                    }
-                }
-
-                if (N.notEmpty(selectPropNameSet)) {
-                    throw columnsNotFoundInHeader(selectPropNameSet, titles);
-                }
-            }
-
-            validateDatasetColumnNames(columnNameList);
-
-            final PropInfo[] selectedPropInfos = new PropInfo[selectColumnCount];
-
-            for (int i = 0; i < selectColumnCount; i++) {
-                selectedPropInfos[i] = beanInfo.getPropInfo(columnNameList.get(i));
-            }
-
-            while (offset-- > 0 && records.nextRecord(lineParser)) { // NOSONAR
-                // continue
-            }
-
-            @SuppressWarnings("unchecked")
-            final List<Object>[] columns = new List[selectColumnCount];
-            final List<List<Object>> columnList = new ArrayList<>(selectColumnCount);
-
-            for (int i = 0; i < selectColumnCount; i++) {
-                final List<Object> col = new ArrayList<>();
-                columns[i] = col;
-                columnList.add(col);
-            }
-
-            if (count > 0) {
-                long resultCount = 0;
-                final String[] row = new String[columnCount];
-                final boolean[] neededColumns = neededColumns(rowFilter, isColumnSelected);
-
-                while (records.nextRecord(lineParser)) {
-                    records.parseRecordInto(lineParser, row, neededColumns);
-
-                    if (!rowFilter.test(row)) {
-                        continue;
-                    }
-
-                    if (noSelectColumnNamesSpecified) {
-                        for (int i = 0; i < selectColumnCount; i++) {
-                            final PropInfo propInfo = selectedPropInfos[i];
-                            columns[i].add(propInfo == null ? row[i] : propInfo.readPropValue(row[i]));
-                        }
-                    } else {
-                        for (int i = 0; i < selectColumnCount; i++) {
-                            final PropInfo propInfo = selectedPropInfos[i];
-                            final String val = row[selectedColumnIndexes[i]];
-                            columns[i].add(propInfo == null ? val : propInfo.readPropValue(val));
-                        }
-                    }
-
-                    if (++resultCount >= count) {
-                        break;
-                    }
-                }
-            }
-
-            return new RowDataset(columnNameList, columnList, null, true);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return loadRows(source, selectColumnNames, offset, count, rowFilter, beanClassForColumnType, null, null);
     }
 
     /**
@@ -2308,14 +2246,11 @@ public final class CsvUtil {
      * @return a Dataset with explicitly typed columns
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code columnTypeMap} is null or empty, or the selected output header contains
-     *
      *         a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or a selected column value cannot be
-     *
      *         converted by its configured type.
      * @see #load(Reader, Collection, long, long, Predicate, Map)
      */
@@ -2352,16 +2287,12 @@ public final class CsvUtil {
      * @return a Dataset with typed columns
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or a selected column is missing
-     *
      *         from the header, or {@code columnTypeMap} is null or empty, or the selected output header contains a null, empty, or duplicate column
-     *
      *         name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or a selected column value cannot be
-     *
      *         converted by its configured type.
      * @see #load(Reader, Collection, long, long, Predicate, Map)
      */
@@ -2401,20 +2332,15 @@ public final class CsvUtil {
      * @return a Dataset with typed and filtered data
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or {@code rowFilter} is null, or a
-     *
      *         selected column is missing from the header, or {@code columnTypeMap} is null or empty, or the selected output header contains a null,
-     *
      *         empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or the row filter throws an unchecked
-     *
      *         exception, or a selected column value cannot be converted by its configured type.
      */
-    @SuppressFBWarnings("RV_DONT_JUST_NULL_CHECK_READLINE")
-    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, long offset, long count,
+    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, final long offset, final long count,
             final Predicate<? super String[]> rowFilter, final Map<String, ? extends Type<?>> columnTypeMap)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, RuntimeException {
         N.checkArgNotNull(source, cs.source);
@@ -2425,94 +2351,7 @@ public final class CsvUtil {
             throw new IllegalArgumentException("columnTypeMap cannot be null or empty");
         }
 
-        final Function<String, String[]> headerParser = getCurrentHeaderParser();
-        final BiConsumer<String, String[]> lineParser = getCurrentLineParser();
-        final CsvRecordReader records = new CsvRecordReader(source);
-
-        try {
-            final String[] titles = records.readHeader(headerParser);
-
-            if (titles == null) {
-                return N.newEmptyDataset();
-            }
-
-            final int columnCount = titles.length;
-            final boolean noSelectColumnNamesSpecified = selectsWholeHeader(selectColumnNames, titles);
-            final Set<String> selectPropNameSet = noSelectColumnNamesSpecified ? null : N.newHashSet(selectColumnNames);
-            final int selectColumnCount = noSelectColumnNamesSpecified ? columnCount : selectPropNameSet.size();
-
-            final List<String> columnNameList = new ArrayList<>(selectColumnCount);
-            final boolean[] isColumnSelected = noSelectColumnNamesSpecified ? null : new boolean[columnCount];
-            final int[] selectedColumnIndexes = noSelectColumnNamesSpecified ? null : new int[selectColumnCount];
-
-            if (noSelectColumnNamesSpecified) {
-                columnNameList.addAll(Arrays.asList(titles));
-            } else {
-                for (int i = 0, idx = 0; i < columnCount; i++) {
-                    if (selectPropNameSet.remove(titles[i])) {
-                        columnNameList.add(titles[i]);
-                        isColumnSelected[i] = true;
-                        selectedColumnIndexes[idx++] = i;
-                    }
-                }
-
-                if (N.notEmpty(selectPropNameSet)) {
-                    throw columnsNotFoundInHeader(selectPropNameSet, titles);
-                }
-            }
-
-            validateDatasetColumnNames(columnNameList);
-
-            final Map<String, Type<?>> columnTypeMapToUse = (Map<String, Type<?>>) columnTypeMap;
-            final Type<?>[] selectedColumnTypes = new Type<?>[selectColumnCount];
-            @SuppressWarnings("unchecked")
-            final List<Object>[] columns = new List[selectColumnCount];
-            final List<List<Object>> columnList = new ArrayList<>(selectColumnCount);
-
-            for (int i = 0; i < selectColumnCount; i++) {
-                final Type<?> columnType = columnTypeMapToUse.get(columnNameList.get(i));
-                selectedColumnTypes[i] = columnType == null ? strType : columnType;
-                final List<Object> col = new ArrayList<>();
-                columns[i] = col;
-                columnList.add(col);
-            }
-
-            while (offset-- > 0 && records.nextRecord(lineParser)) { // NOSONAR
-                // continue
-            }
-
-            if (count > 0) {
-                long resultCount = 0;
-                final String[] row = new String[columnCount];
-                final boolean[] neededColumns = neededColumns(rowFilter, isColumnSelected);
-
-                while (records.nextRecord(lineParser)) {
-                    records.parseRecordInto(lineParser, row, neededColumns);
-
-                    if (!rowFilter.test(row)) {
-                        continue;
-                    }
-
-                    if (noSelectColumnNamesSpecified) {
-                        for (int i = 0; i < selectColumnCount; i++) {
-                            columns[i].add(selectedColumnTypes[i].valueOf(row[i]));
-                        }
-                    } else {
-                        for (int i = 0; i < selectColumnCount; i++) {
-                            columns[i].add(selectedColumnTypes[i].valueOf(row[selectedColumnIndexes[i]]));
-                        }
-                    }
-
-                    if (++resultCount >= count) {
-                        break;
-                    }
-                }
-            }
-
-            return new RowDataset(columnNameList, columnList, null, true);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return loadRows(source, selectColumnNames, offset, count, rowFilter, null, columnTypeMap, null);
     }
 
     /**
@@ -2712,14 +2551,11 @@ public final class CsvUtil {
      * @return a Dataset containing the loaded CSV data
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code rowExtractor} is null, or the selected output header contains a null,
-     *
      *         empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or {@code rowExtractor} throws an unchecked
-     *
      *         exception.
      * @see #load(Reader, Collection, TriConsumer)
      */
@@ -2755,14 +2591,11 @@ public final class CsvUtil {
      * @return a Dataset containing the loaded CSV data with selected columns
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code rowExtractor} is null, or a selected column is missing from the header,
-     *
      *         or the selected output header contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or {@code rowExtractor} throws an unchecked
-     *
      *         exception.
      * @see #load(Reader, TriConsumer)
      * @see #load(Reader, Collection, long, long, Predicate, TriConsumer)
@@ -2801,14 +2634,11 @@ public final class CsvUtil {
      * @return a Dataset containing the loaded CSV data
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or {@code rowExtractor} is null,
-     *
      *         or the selected output header contains a null, empty, or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or {@code rowExtractor} throws an unchecked
-     *
      *         exception.
      * @see #load(Reader, TriConsumer)
      * @see #load(Reader, Collection, long, long, Predicate, TriConsumer)
@@ -2862,20 +2692,15 @@ public final class CsvUtil {
      * @return a Dataset containing the loaded CSV data
      *
      * @throws IllegalArgumentException if {@code source} is null, or {@code offset} or {@code count} is negative, or {@code rowFilter} is null, or
-     *
      *         {@code rowExtractor} is null, or a selected column is missing from the header, or the selected output header contains a null, empty,
-     *
      *         or duplicate column name.
      * @throws UncheckedIOException if reading the supplied source throws an {@link IOException}.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
-     *
      *         the header.
      * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or the row filter throws an unchecked
-     *
      *         exception, or {@code rowExtractor} throws an unchecked exception.
      */
-    @SuppressFBWarnings("RV_DONT_JUST_NULL_CHECK_READLINE")
-    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, long offset, long count,
+    public static Dataset load(final Reader source, final Collection<String> selectColumnNames, final long offset, final long count,
             final Predicate<? super String[]> rowFilter,
             final TriConsumer<? super List<String>, ? super NoCachingNoUpdating.DisposableArray<String>, Object[]> rowExtractor)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, RuntimeException {
@@ -2884,99 +2709,7 @@ public final class CsvUtil {
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowExtractor, cs.rowExtractor);
 
-        final Function<String, String[]> headerParser = getCurrentHeaderParser();
-        final BiConsumer<String, String[]> lineParser = getCurrentLineParser();
-        final CsvRecordReader records = new CsvRecordReader(source);
-
-        try {
-            final String[] titles = records.readHeader(headerParser);
-
-            if (titles == null) {
-                return N.newEmptyDataset();
-            }
-
-            final int columnCount = titles.length;
-            final boolean noSelectColumnNamesSpecified = selectsWholeHeader(selectColumnNames, titles);
-            final Set<String> selectPropNameSet = noSelectColumnNamesSpecified ? null : N.newHashSet(selectColumnNames);
-            final int selectColumnCount = noSelectColumnNamesSpecified ? columnCount : selectPropNameSet.size();
-            final List<String> columnNameList = new ArrayList<>(selectColumnCount);
-            final boolean[] isColumnSelected = noSelectColumnNamesSpecified ? null : new boolean[columnCount];
-            final int[] selectedColumnIndexes = noSelectColumnNamesSpecified ? null : new int[selectColumnCount];
-
-            if (noSelectColumnNamesSpecified) {
-                columnNameList.addAll(Arrays.asList(titles));
-            } else {
-                for (int i = 0, idx = 0; i < columnCount; i++) {
-                    if (selectPropNameSet.remove(titles[i])) {
-                        isColumnSelected[i] = true;
-                        selectedColumnIndexes[idx++] = i;
-                        columnNameList.add(titles[i]);
-                    }
-                }
-
-                if (N.notEmpty(selectPropNameSet)) {
-                    throw columnsNotFoundInHeader(selectPropNameSet, titles);
-                }
-            }
-
-            validateDatasetColumnNames(columnNameList);
-
-            while (offset-- > 0 && records.nextRecord(lineParser)) { // NOSONAR
-                // continue
-            }
-
-            @SuppressWarnings("unchecked")
-            final List<Object>[] columns = new List[selectColumnCount];
-            final List<List<Object>> columnList = new ArrayList<>(selectColumnCount);
-
-            for (int i = 0; i < selectColumnCount; i++) {
-                final List<Object> col = new ArrayList<>();
-                columns[i] = col;
-                columnList.add(col);
-            }
-
-            final List<String> immutableColumnNameList = ImmutableList.wrap(columnNameList);
-            final String[] rowData = new String[columnCount];
-            final String[] selectRowData = noSelectColumnNamesSpecified ? rowData : new String[selectColumnCount];
-            final NoCachingNoUpdating.DisposableArray<String> disposableRowData = NoCachingNoUpdating.DisposableArray.wrap(selectRowData);
-            final Object[] output = new Object[selectColumnCount];
-
-            if (count > 0) {
-                long resultCount = 0;
-                final boolean[] neededColumns = neededColumns(rowFilter, isColumnSelected);
-
-                while (records.nextRecord(lineParser)) {
-                    records.parseRecordInto(lineParser, rowData, neededColumns);
-
-                    if (!rowFilter.test(rowData)) {
-                        continue;
-                    }
-
-                    if (!noSelectColumnNamesSpecified) {
-                        for (int i = 0; i < selectColumnCount; i++) {
-                            selectRowData[i] = rowData[selectedColumnIndexes[i]];
-                        }
-                    }
-
-                    N.fill(output, null);
-
-                    rowExtractor.accept(immutableColumnNameList, disposableRowData, output);
-
-                    for (int i = 0; i < selectColumnCount; i++) {
-                        columns[i].add(output[i]);
-                    }
-
-                    if (++resultCount >= count) {
-                        break;
-                    }
-                }
-            }
-
-            // Columns are private; keep a separate header snapshot from any callback-visible header view.
-            return new RowDataset(new ArrayList<>(columnNameList), columnList, null, true);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return loadRows(source, selectColumnNames, offset, count, rowFilter, null, null, rowExtractor);
     }
 
     /**
@@ -3115,18 +2848,18 @@ public final class CsvUtil {
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        FileReader reader = null;
+        return streamFile(source, reader -> stream(reader, selectColumnNames, offset, count, rowFilter, targetType, true));
+    }
+
+    private static <T> Stream<T> streamFile(final File source, final Function<Reader, Stream<T>> createStream) {
+        final FileReader reader = IOUtil.newFileReader(source);
 
         try {
-            reader = IOUtil.newFileReader(source);
-
-            return stream(reader, selectColumnNames, offset, count, rowFilter, targetType, true);
-        } catch (final Exception e) {
-            if (reader != null) {
-                IOUtil.closeQuietly(reader);
-            }
-
-            throw ExceptionUtil.toRuntimeException(e, true);
+            return createStream.apply(reader);
+        } catch (final RuntimeException | Error failure) {
+            // The stream could not take ownership, so the opening call must close the reader.
+            IOUtil.closeSuppressing(reader, failure);
+            throw failure;
         }
     }
 
@@ -3215,18 +2948,14 @@ public final class CsvUtil {
     }
 
     /**
-     * Streams CSV data from a Reader source with complete control over all streaming parameters.
-     * This is the most comprehensive Reader-based streaming method providing lazy evaluation with
-     * full configuration options including pagination, filtering, and column selection.
+     * Streams selected CSV columns as beans, maps, collections or arrays. Selecting one column
+     * also supports scalar targets. The offset skips data rows before filtering. The count
+     * limits the number of matching rows returned.
      *
-     * <p>This method supports:
-     * <ul>
-     *   <li>Column selection - include only specified columns</li>
-     *   <li>Pagination - skip initial rows and limit total rows processed</li>
-     *   <li>Row filtering - include only rows matching the predicate</li>
-     *   <li>Type conversion - convert to beans, maps, collections, arrays, or single-value types (when one column is selected)</li>
-     *   <li>Reader lifecycle management - optionally close reader with stream</li>
-     * </ul>
+     * <p>Custom collection and map targets use the factories selected by {@link IntFunctions#ofCollection(Class)}
+     * and {@link IntFunctions#ofMap(Class)}. The factory receives the number of selected columns
+     * as a capacity hint, with a minimum of one even for an empty selection. The stream can create
+     * a container to validate the target type before reading the first data row.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3246,7 +2975,10 @@ public final class CsvUtil {
      * }</pre>
      *
      * <p>The header and line parsers active in the calling thread are captured when this method is
-     * invoked. Header parsing and row reading remain lazy.</p>
+     * invoked. Header parsing and row reading remain lazy. Closing the stream stops its iterator
+     * and discards a prefetched row, even if the reader stays open. A callback must not advance
+     * the same iterator while inspecting the current row. A recursive read throws
+     * {@link IllegalStateException}. A failing row mapper consumes its record.</p>
      *
      * <p> CSV reading and header/selected-column validation occur when the returned stream is consumed. At that time, malformed CSV raises {@link
      *         ParsingException}, missing selected columns raise {@link IllegalArgumentException}, and reader failures raise {@link UncheckedIOException}.
@@ -3281,15 +3013,13 @@ public final class CsvUtil {
         final Function<String, String[]> headerParser = getCurrentHeaderParser();
         final BiConsumer<String, String[]> lineParser = getCurrentLineParser();
 
-        // ObjIteratorEx.defer (unlike Stream.defer) leaves the supplier uninvoked when the returned stream is closed
-        // before traversal, so closing an unconsumed CSV stream never reads or validates the source.
-        final Stream<T> stream = Stream.of(ObjIteratorEx.defer(() -> {
+        return streamRows(closeReaderWhenStreamIsClosed ? source : null, cursor -> {
             final CsvRecordReader records = new CsvRecordReader(source);
 
             try {
-                final String[] titles = records.readHeader(headerParser);
+                final String[] titles = records.readHeader(headerParser, cursor);
 
-                if (titles == null) {
+                if (titles == null || cursor.closed()) {
                     return ObjIterator.empty();
                 }
 
@@ -3297,87 +3027,57 @@ public final class CsvUtil {
                 // classes the type system handles as single values (GregorianCalendar, a class with a registered
                 // Type), which then failed the bean-property check instead of being converted as one value.
                 final Type<T> type = Type.of(targetType);
-                final boolean isBean = type.isBean();
-                final BeanInfo beanInfo = isBean ? ParserUtil.getBeanInfo(targetType) : null;
+                final BeanInfo beanInfo = type.isBean() ? ParserUtil.getBeanInfo(targetType) : null;
 
                 final int columnCount = titles.length;
-                final boolean noSelectColumnNamesSpecified = selectsWholeHeader(selectColumnNames, titles);
-                final Set<String> selectPropNameSet = noSelectColumnNamesSpecified ? null : N.newHashSet(selectColumnNames);
-                final int selectColumnCount = noSelectColumnNamesSpecified ? columnCount : selectPropNameSet.size();
-                final boolean[] isColumnSelected = new boolean[columnCount];
                 final int[] selectedColumnIndexes;
                 final PropInfo[] selectedPropInfos;
 
-                if (isBean) {
-                    final int[] tempIndexes = new int[selectColumnCount];
-                    final PropInfo[] tempPropInfos = new PropInfo[selectColumnCount];
-                    int matchedCount = 0;
+                if (beanInfo != null) {
+                    final boolean all = selectsWholeHeader(selectColumnNames, titles);
+                    final Set<String> missing = all ? null : N.newHashSet(selectColumnNames);
+                    final int countToMatch = all ? columnCount : missing.size();
+                    final int[] indexes = new int[countToMatch];
+                    final PropInfo[] properties = new PropInfo[countToMatch];
+                    int matched = 0;
 
-                    if (noSelectColumnNamesSpecified) {
-                        for (int i = 0; i < columnCount; i++) {
-                            final PropInfo propInfo = titles[i] == null ? null : beanInfo.getPropInfo(titles[i]);
+                    for (int i = 0; i < columnCount; i++) {
+                        if (!all && !missing.remove(titles[i])) {
+                            continue;
+                        }
 
-                            // An explicit selection that happens to name every header column still names each
-                            // column explicitly, so it gets the same property check as a partial selection;
-                            // only a null (unspecified) selection skips columns the bean has no property for.
-                            if (propInfo == null && selectColumnNames != null) {
+                        // An explicit selection validates every property, even if it names
+                        // the entire header. An unspecified selection skips unmapped fields.
+                        final PropInfo propInfo = titles[i] == null ? null : beanInfo.getPropInfo(titles[i]);
+
+                        if (propInfo == null) {
+                            if (selectColumnNames != null) {
                                 throw new IllegalArgumentException("Property '" + titles[i] + "' is not found in " + targetType);
                             }
-
-                            if (propInfo != null) {
-                                isColumnSelected[i] = true;
-                                tempIndexes[matchedCount] = i;
-                                tempPropInfos[matchedCount] = propInfo;
-                                matchedCount++;
-                            }
-                        }
-                    } else {
-                        for (int i = 0; i < columnCount; i++) {
-                            if (selectPropNameSet.remove(titles[i])) {
-                                final PropInfo propInfo = titles[i] == null ? null : beanInfo.getPropInfo(titles[i]);
-
-                                if (propInfo == null) {
-                                    throw new IllegalArgumentException("Property '" + titles[i] + "' is not found in " + targetType);
-                                }
-
-                                isColumnSelected[i] = true;
-                                tempIndexes[matchedCount] = i;
-                                tempPropInfos[matchedCount] = propInfo;
-                                matchedCount++;
-                            }
-                        }
-
-                        if (N.notEmpty(selectPropNameSet)) {
-                            throw columnsNotFoundInHeader(selectPropNameSet, titles);
+                        } else {
+                            indexes[matched] = i;
+                            properties[matched++] = propInfo;
                         }
                     }
 
-                    selectedColumnIndexes = matchedCount == tempIndexes.length ? tempIndexes : Arrays.copyOf(tempIndexes, matchedCount);
-                    selectedPropInfos = matchedCount == tempPropInfos.length ? tempPropInfos : Arrays.copyOf(tempPropInfos, matchedCount);
+                    if (N.notEmpty(missing)) {
+                        throw columnsNotFoundInHeader(missing, titles);
+                    }
+
+                    selectedColumnIndexes = matched == indexes.length ? indexes : Arrays.copyOf(indexes, matched);
+                    selectedPropInfos = matched == properties.length ? properties : Arrays.copyOf(properties, matched);
                 } else {
+                    selectedColumnIndexes = selectColumnIndexes(selectColumnNames, titles);
                     selectedPropInfos = null;
-                    selectedColumnIndexes = new int[selectColumnCount];
-
-                    if (noSelectColumnNamesSpecified) {
-                        for (int i = 0; i < columnCount; i++) {
-                            isColumnSelected[i] = true;
-                            selectedColumnIndexes[i] = i;
-                        }
-                    } else {
-                        for (int i = 0, idx = 0; i < columnCount; i++) {
-                            if (selectPropNameSet.remove(titles[i])) {
-                                isColumnSelected[i] = true;
-                                selectedColumnIndexes[idx++] = i;
-                            }
-                        }
-
-                        if (N.notEmpty(selectPropNameSet)) {
-                            throw columnsNotFoundInHeader(selectPropNameSet, titles);
-                        }
-                    }
                 }
 
+                final boolean selectAll = selectedColumnIndexes == null;
+                final int selectColumnCount = selectAll ? columnCount : selectedColumnIndexes.length;
+
                 final Function<String[], T> mapper;
+                // An empty selection still needs a valid hint for queues and custom containers.
+                // Use the same capacity for the assignability probe and every actual row.
+                final int containerCapacity = Math.max(1, selectColumnCount);
 
                 if (type.isObjectArray()) {
                     final Class<?> componentClass = targetType.getComponentType();
@@ -3387,7 +3087,7 @@ public final class CsvUtil {
                         final Object[] result = N.newArray(componentClass, selectColumnCount);
 
                         for (int i = 0; i < selectColumnCount; i++) {
-                            result[i] = componentType.valueOf(values[selectedColumnIndexes[i]]);
+                            result[i] = componentType.valueOf(values[selectAll ? i : selectedColumnIndexes[i]]);
                         }
 
                         return (T) result;
@@ -3399,16 +3099,13 @@ public final class CsvUtil {
                     // rows in an ArrayList, which resolveCollectionWrapper wraps as an ImmutableList, as for ImmutableList.
                     final IntFunction<? extends Collection> collectionCreator = targetType == ImmutableCollection.class ? IntFunctions.ofList()
                             : IntFunctions.ofCollection((Class<Collection>) targetType);
-                    final Function<Collection<Object>, T> collectionWrapper = resolveCollectionWrapper(targetType, collectionCreator, selectColumnCount);
-                    // review 2026-11-26: same capacity as the probe in resolveCollectionWrapper. An empty selection asked
-                    // for capacity 0, which PriorityQueue and LinkedBlockingQueue reject with IllegalArgumentException.
-                    final int collectionCapacity = Math.max(1, selectColumnCount);
+                    final Function<Collection<Object>, T> collectionWrapper = resolveCollectionWrapper(targetType, collectionCreator, containerCapacity);
 
                     mapper = values -> {
-                        final Collection<Object> result = collectionCreator.apply(collectionCapacity);
+                        final Collection<Object> result = collectionCreator.apply(containerCapacity);
 
                         for (int i = 0; i < selectColumnCount; i++) {
-                            result.add(values[selectedColumnIndexes[i]]);
+                            result.add(values[selectAll ? i : selectedColumnIndexes[i]]);
                         }
 
                         return collectionWrapper.apply(result);
@@ -3418,27 +3115,25 @@ public final class CsvUtil {
                     @SuppressWarnings("rawtypes")
                     final IntFunction<? extends Map> mapCreator = targetType == ImmutableBiMap.class ? IntFunctions.ofBiMap()
                             : IntFunctions.ofMap((Class<Map>) targetType);
-                    final Function<Map<String, Object>, T> mapWrapper = resolveMapWrapper(targetType, mapCreator, selectColumnCount);
+                    final Function<Map<String, Object>, T> mapWrapper = resolveMapWrapper(targetType, mapCreator, containerCapacity);
 
                     mapper = values -> {
-                        final Map<String, Object> result = mapCreator.apply(selectColumnCount);
+                        final Map<String, Object> result = mapCreator.apply(containerCapacity);
 
                         for (int i = 0; i < selectColumnCount; i++) {
-                            final int colIdx = selectedColumnIndexes[i];
+                            final int colIdx = selectAll ? i : selectedColumnIndexes[i];
                             result.put(titles[colIdx], values[colIdx]);
                         }
 
                         return mapWrapper.apply(result);
                     };
 
-                } else if (type.isBean()) {
-                    final int matchedPropCount = selectedPropInfos.length;
-
+                } else if (beanInfo != null) {
                     mapper = values -> {
                         @SuppressWarnings("DataFlowIssue")
                         final Object result = beanInfo.createBeanResult();
 
-                        for (int i = 0; i < matchedPropCount; i++) {
+                        for (int i = 0; i < selectColumnCount; i++) {
                             final PropInfo propInfo = selectedPropInfos[i];
                             propInfo.setPropValue(result, propInfo.readPropValue(values[selectedColumnIndexes[i]]));
                         }
@@ -3447,7 +3142,7 @@ public final class CsvUtil {
                     };
 
                 } else if (selectColumnCount == 1) {
-                    final int finalTargetColumnIndex = selectedColumnIndexes[0];
+                    final int finalTargetColumnIndex = selectAll ? 0 : selectedColumnIndexes[0];
 
                     mapper = values -> type.valueOf(values[finalTargetColumnIndex]);
                 } else {
@@ -3460,22 +3155,16 @@ public final class CsvUtil {
                 }
 
                 final String[] rowData = new String[columnCount];
-                final boolean acceptsEveryRow = rowFilter == null || N.equals(rowFilter, Fn.alwaysTrue()) || N.equals(rowFilter, Fnn.alwaysTrue());
-                // Without a row filter the mapper reads only the selected columns, so the other fields are not built.
-                final boolean[] neededColumns = acceptsEveryRow ? (!isBean && noSelectColumnNamesSpecified ? null : isColumnSelected) : null;
-
-                return createParsedRowIterator(records, lineParser, offset, count, rowData, neededColumns, acceptsEveryRow, rowFilter, mapper);
+                return createParsedRowIterator(cursor, records, lineParser, offset, count, rowData, selectedColumnIndexes, rowFilter, mapper);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
-        }));
-
-        return closeReaderWhenStreamIsClosed ? stream.onClose(() -> IOUtil.close(source)) : stream;
+        });
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private static <T> Function<Collection<Object>, T> resolveCollectionWrapper(final Class<? extends T> targetType,
-            final IntFunction<? extends Collection> creator, final int selectColumnCount) {
+            final IntFunction<? extends Collection> creator, final int containerCapacity) {
         if (targetType == ImmutableCollection.class || targetType == ImmutableList.class) {
             return c -> (T) ImmutableList.wrap((List<?>) c);
         } else if (targetType == ImmutableSet.class) {
@@ -3488,7 +3177,7 @@ public final class CsvUtil {
 
         // Eagerly probe assignability so unsupported Collection targets (e.g. AbstractQueue) fail
         // with IllegalArgumentException even when count == 0 or the CSV has no data rows.
-        final Collection<?> probe = creator.apply(Math.max(1, selectColumnCount));
+        final Collection<?> probe = creator.apply(containerCapacity);
 
         if (!targetType.isInstance(probe)) {
             throw new IllegalArgumentException("Target type " + targetType + " is not supported");
@@ -3499,7 +3188,7 @@ public final class CsvUtil {
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private static <T> Function<Map<String, Object>, T> resolveMapWrapper(final Class<? extends T> targetType, final IntFunction<? extends Map> creator,
-            final int selectColumnCount) {
+            final int containerCapacity) {
         if (targetType == ImmutableMap.class) {
             return m -> (T) ImmutableMap.wrap(m);
         } else if (targetType == ImmutableBiMap.class) {
@@ -3510,7 +3199,7 @@ public final class CsvUtil {
             return m -> (T) ImmutableNavigableMap.wrap((NavigableMap<?, ?>) m);
         }
 
-        final Map<?, ?> probe = creator.apply(Math.max(1, selectColumnCount));
+        final Map<?, ?> probe = creator.apply(containerCapacity);
 
         if (!targetType.isInstance(probe)) {
             throw new IllegalArgumentException("Target type " + targetType + " is not supported");
@@ -3519,44 +3208,134 @@ public final class CsvUtil {
         return m -> (T) m;
     }
 
-    private static <T> ObjIterator<T> createParsedRowIterator(final CsvRecordReader records, final BiConsumer<String, String[]> lineParser, final long offset,
-            final long count, final String[] rowData, final boolean[] neededColumns, final boolean acceptsEveryRow, final Predicate<? super String[]> rowFilter,
-            final Function<String[], T> mapper) {
-        if (count <= 0) {
-            return ObjIterator.empty();
+    // The stream owns this cursor even when the caller owns the reader. A closed stream
+    // must release an unstarted supplier as well as any prefetched row and record buffer.
+    private static final class CsvStreamIterator<T> extends ObjIteratorEx<T> {
+        private volatile ImmutableIterator.DeferredSource<ObjIterator<T>> rows;
+        private Reader ownedReader;
+        private volatile Thread reading;
+        private boolean closeAfterRead;
+
+        CsvStreamIterator(final Reader ownedReader, final Function<CsvStreamIterator<T>, ObjIterator<T>> factory) {
+            this.ownedReader = ownedReader;
+            rows = new ImmutableIterator.DeferredSource<>(() -> factory.apply(this));
         }
+
+        private boolean closed() {
+            return rows == null;
+        }
+
+        private int readBlock(final Reader source, final char[] target, final int length) throws IOException {
+            Throwable failure = null;
+            reading = Thread.currentThread();
+            try {
+                final int count = source instanceof BufferedReader pooled ? pooled.readShared(target, length) : source.read(target, 0, length);
+                return IOUtil.checkedReadCount(count, length);
+            } catch (final Throwable e) {
+                failure = e;
+                throw e;
+            } finally {
+                reading = null;
+                if (closeAfterRead) {
+                    closeAfterRead = false;
+                    if (failure == null) {
+                        IOUtil.close(source);
+                    } else {
+                        IOUtil.closeSuppressing(source, failure);
+                    }
+                }
+            }
+        }
+
+        private ObjIterator<T> rows() {
+            final ImmutableIterator.DeferredSource<ObjIterator<T>> current = rows;
+            return current == null ? ObjIterator.empty() : current.get(this);
+        }
+
+        @Override
+        public boolean hasNext() {
+            return rows().hasNext();
+        }
+
+        @Override
+        public T next() {
+            return rows().next();
+        }
+
+        @Override
+        public long count() {
+            return rows().count();
+        }
+
+        @Override
+        public void closeResource() {
+            // A reader or a callback may close the stream from inside traversal. Detach first
+            // and close outside the lock, leaving any active read to finish on its local cursor.
+            final Reader source;
+            synchronized (this) {
+                rows = null;
+                source = ownedReader;
+                ownedReader = null;
+            }
+
+            if (source != null) {
+                // A nested BufferedReader may still be filling the array its close() clears.
+                // A different thread must be able to close the reader to unblock the read.
+                if (reading == Thread.currentThread()) {
+                    closeAfterRead = true;
+                } else {
+                    IOUtil.close(source);
+                }
+            }
+        }
+    }
+
+    private static <T> Stream<T> streamRows(final Reader ownedReader, final Function<CsvStreamIterator<T>, ObjIterator<T>> factory) {
+        final CsvStreamIterator<T> cursor = new CsvStreamIterator<>(ownedReader, factory);
+        return Stream.of(cursor).onClose(cursor::closeResource);
+    }
+
+    private static <T> ObjIterator<T> createParsedRowIterator(final CsvStreamIterator<?> cursor, final CsvRecordReader records,
+            final BiConsumer<String, String[]> lineParser, final long offset, final long count, final String[] rowData, final int[] selected,
+            final Predicate<? super String[]> rowFilter, final Function<String[], T> mapper) {
+        // Only the library singleton permits skipping the filter and leaving unselected fields unparsed.
+        final boolean acceptsEveryRow = rowFilter == Fn.alwaysTrue();
+        final boolean[] neededColumns = acceptsEveryRow ? columnMask(lineParser, selected, rowData.length) : null;
 
         return new ObjIterator<>() {
             private long remainingToSkip = offset;
             private long remainingCount = count;
             private boolean hasNext;
+            private boolean reading;
 
             @Override
             public boolean hasNext() {
-                if (hasNext) {
-                    return true;
+                // A parser, filter or mapper cannot advance the same cursor while it is
+                // inspecting the shared row array. The next record would overwrite it.
+                if (reading) {
+                    throw new IllegalStateException("A CSV stream read is already in progress");
+                } else if (hasNext) {
+                    return !cursor.closed();
                 }
 
                 if (remainingCount <= 0) {
                     return false;
                 }
 
+                reading = true;
                 try {
-                    while (remainingToSkip > 0) {
-                        remainingToSkip--;
-
-                        if (!records.nextRecord(lineParser)) {
-                            remainingCount = 0;
-                            return false;
+                    while (records.frameNextRecord(lineParser == CSV_LINE_PARSER, false, cursor)) {
+                        if (remainingToSkip > 0) {
+                            // A failed read did not skip a record. Leave the offset intact for a retry.
+                            remainingToSkip--;
+                            continue;
                         }
-                    }
 
-                    while (records.nextRecord(lineParser)) {
                         records.parseRecordInto(lineParser, rowData, neededColumns);
 
-                        if (acceptsEveryRow || rowFilter.test(rowData)) {
-                            hasNext = true;
-                            return true;
+                        if (acceptsEveryRow || (!cursor.closed() && rowFilter.test(rowData))) {
+                            hasNext = !cursor.closed();
+                            return hasNext;
                         }
                     }
 
@@ -3564,18 +3343,31 @@ public final class CsvUtil {
                     return false;
                 } catch (final IOException e) {
                     throw new UncheckedIOException(e);
+                } finally {
+                    reading = false;
                 }
             }
 
             @Override
             public T next() {
-                if (!hasNext && !hasNext()) {
+                if (cursor.closed() || (!hasNext && !hasNext())) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 hasNext = false;
                 remainingCount--;
-                return mapper.apply(rowData);
+                reading = true;
+                try {
+                    final T result = mapper.apply(rowData);
+
+                    if (cursor.closed()) {
+                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    return result;
+                } finally {
+                    reading = false;
+                }
             }
         };
     }
@@ -3737,19 +3529,7 @@ public final class CsvUtil {
         N.checkArgNotNull(rowFilter, cs.rowFilter);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        FileReader reader = null;
-
-        try {
-            reader = IOUtil.newFileReader(source);
-
-            return stream(reader, selectColumnNames, offset, count, rowFilter, rowMapper, true);
-        } catch (final Exception e) {
-            if (reader != null) {
-                IOUtil.closeQuietly(reader);
-            }
-
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return streamFile(source, reader -> stream(reader, selectColumnNames, offset, count, rowFilter, rowMapper, true));
     }
 
     /**
@@ -3885,7 +3665,10 @@ public final class CsvUtil {
      * }</pre>
      *
      * <p>The header and line parsers active in the calling thread are captured when this method is
-     * invoked. Header parsing and row reading remain lazy.</p>
+     * invoked. Header parsing and row reading remain lazy. Closing the stream stops its iterator
+     * and discards a prefetched row, even if the reader stays open. A callback must not advance
+     * the same iterator while inspecting the current row. A recursive read throws
+     * {@link IllegalStateException}. A failing row mapper consumes its record.</p>
      *
      * <p> CSV reading and header/selected-column validation occur when the returned stream is consumed. At that time, malformed CSV raises {@link
      *         ParsingException}, missing selected columns raise {@link IllegalArgumentException}, and reader failures raise {@link UncheckedIOException}.
@@ -3920,50 +3703,40 @@ public final class CsvUtil {
         final Function<String, String[]> headerParser = getCurrentHeaderParser();
         final BiConsumer<String, String[]> lineParser = getCurrentLineParser();
 
-        final Stream<T> stream = Stream.of(ObjIteratorEx.defer(() -> {
+        return streamRows(closeReaderWhenStreamIsClosed ? source : null, cursor -> {
             final CsvRecordReader records = new CsvRecordReader(source);
 
             try {
-                final String[] titles = records.readHeader(headerParser);
+                final String[] titles = records.readHeader(headerParser, cursor);
 
-                if (titles == null) {
+                if (titles == null || cursor.closed()) {
                     return ObjIterator.empty();
                 }
 
                 final int columnCount = titles.length;
-                final boolean noSelectColumnNamesSpecified = selectsWholeHeader(selectColumnNames, titles);
-                final Set<String> selectPropNameSet = noSelectColumnNamesSpecified ? null : N.newHashSet(selectColumnNames);
-                final int selectColumnCount = noSelectColumnNamesSpecified ? columnCount : selectPropNameSet.size();
-                final String[] selectColumnNameArray = noSelectColumnNamesSpecified ? titles : new String[selectColumnCount];
-                final boolean[] isColumnSelected = noSelectColumnNamesSpecified ? null : new boolean[columnCount];
-                final int[] selectedColumnIndexes = noSelectColumnNamesSpecified ? null : new int[selectColumnCount];
-
-                if (!noSelectColumnNamesSpecified) {
-                    for (int i = 0, j = 0; i < columnCount; i++) {
-                        if (selectPropNameSet.remove(titles[i])) {
-                            isColumnSelected[i] = true;
-                            selectedColumnIndexes[j] = i;
-                            selectColumnNameArray[j++] = titles[i];
-                        }
-                    }
-
-                    if (N.notEmpty(selectPropNameSet)) {
-                        throw columnsNotFoundInHeader(selectPropNameSet, titles);
-                    }
-                }
-
-                final List<String> selectColumnNameList = ImmutableList.copyOf(selectColumnNameArray);
-
+                final int[] selectedColumnIndexes = selectColumnIndexes(selectColumnNames, titles);
                 if (count == 0) {
                     return ObjIterator.empty();
                 }
 
+                final boolean selectAll = selectedColumnIndexes == null;
+                final int selectColumnCount = selectAll ? columnCount : selectedColumnIndexes.length;
+                final String[] selectedTitles = selectAll ? titles : new String[selectColumnCount];
+
+                if (!selectAll) {
+                    for (int i = 0; i < selectColumnCount; i++) {
+                        selectedTitles[i] = titles[selectedColumnIndexes[i]];
+                    }
+                }
+
+                final List<String> selectColumnNameList = ImmutableList.copyOf(selectedTitles);
+
                 final String[] rowData = new String[columnCount];
-                final String[] selectRowData = noSelectColumnNamesSpecified ? rowData : new String[selectColumnCount];
+                final String[] selectRowData = selectAll ? rowData : new String[selectColumnCount];
                 final NoCachingNoUpdating.DisposableArray<String> disposableRowData = NoCachingNoUpdating.DisposableArray.wrap(selectRowData);
 
                 final Function<String[], T> mapper = row -> {
-                    if (!noSelectColumnNamesSpecified) {
+                    if (!selectAll) {
                         for (int i = 0; i < selectColumnCount; i++) {
                             selectRowData[i] = row[selectedColumnIndexes[i]];
                         }
@@ -3972,17 +3745,11 @@ public final class CsvUtil {
                     return rowMapper.apply(selectColumnNameList, disposableRowData);
                 };
 
-                final boolean acceptsEveryRow = rowFilter == null || N.equals(rowFilter, Fn.alwaysTrue()) || N.equals(rowFilter, Fnn.alwaysTrue());
-                // Without a row filter the mapper copies only the selected columns, so the other fields are not built.
-                final boolean[] neededColumns = acceptsEveryRow ? isColumnSelected : null;
-
-                return createParsedRowIterator(records, lineParser, offset, count, rowData, neededColumns, acceptsEveryRow, rowFilter, mapper);
+                return createParsedRowIterator(cursor, records, lineParser, offset, count, rowData, selectedColumnIndexes, rowFilter, mapper);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
-        }));
-
-        return closeReaderWhenStreamIsClosed ? stream.onClose(() -> IOUtil.close(source)) : stream;
+        });
     }
 
     /**
@@ -4227,7 +3994,8 @@ public final class CsvUtil {
      * @throws IllegalArgumentException if {@code csvReader} or {@code jsonWriter} is null, or a selected column is missing from the CSV header, or
      *         {@code beanClassForColumnTypeInference} is not a bean class (checked before any input is read or output written, so even an
      *         empty input is rejected), or it has no bean properties or has conflicting or invalid property metadata.
-     * @throws UncheckedIOException if reading the supplied input, writing the output, or flushing the output buffer throws an {@link IOException}.
+     * @throws UncheckedIOException if reading the supplied input, writing the output, or flushing the output buffer throws an {@link IOException},
+     *         or a supplied {@link java.io.PrintWriter} reports an error when flushed.
      * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields than
      *         the header.
      * @throws RuntimeException if a configured CSV parser throws another unchecked exception, or a selected value cannot be converted or serialized
@@ -4260,14 +4028,10 @@ public final class CsvUtil {
         // header line was read, so an empty input wrote "[]" and returned 0 for a non-bean class; now that throws.
         final BeanInfo beanInfo = beanClassForColumnTypeInference == null ? null : ParserUtil.getBeanInfo(beanClassForColumnTypeInference);
 
-        // Note: We must NOT close the caller-provided csvReader / jsonWriter here. CsvRecordReader buffers
-        // reads directly from csvReader without closing it; jsonWriter is wrapped in a pooled writer recycled in finally.
-        BufferedJsonWriter bw = null;
-        boolean completed = false;
+        final CsvRecordReader records = new CsvRecordReader(csvReader);
+        final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter(InternalUtil.checkedOutput(jsonWriter));
 
         try {
-            final CsvRecordReader records = new CsvRecordReader(csvReader);
-            bw = Objectory.createBufferedJsonWriter(jsonWriter);
 
             final Function<String, String[]> headerParser = getCurrentHeaderParser();
             final BiConsumer<String, String[]> lineParser = getCurrentLineParser();
@@ -4277,62 +4041,24 @@ public final class CsvUtil {
             if (titles == null) {
                 bw.write("[]");
                 bw.flush();
-                completed = true;
                 return 0;
             }
 
-            // Note: a locally-typed Type<Object> handle is needed here (rather than reusing the
-            // class-level Type<String> strType field directly) so it can populate the Type<Object>[]
-            // selectedColumnTypes array below; the variable is named objStrType to avoid shadowing the field.
             final Type<Object> objStrType = Type.of(String.class);
-
             final int columnCount = titles.length;
-            final boolean noSelectColumnNamesSpecified = selectsWholeHeader(selectColumnNames, titles);
-            final Set<String> selectPropNameSet = noSelectColumnNamesSpecified ? null : N.newHashSet(selectColumnNames);
-            final boolean[] isColumnSelected = noSelectColumnNamesSpecified ? null : new boolean[columnCount];
-            final int selectedCount;
-            final int[] selectedColumnIndexes;
-
-            if (noSelectColumnNamesSpecified) {
-                selectedCount = columnCount;
-                selectedColumnIndexes = new int[columnCount];
-
-                for (int i = 0; i < columnCount; i++) {
-                    selectedColumnIndexes[i] = i;
-                }
-            } else {
-                int matched = 0;
-
-                for (int i = 0; i < columnCount; i++) {
-                    if (selectPropNameSet.remove(titles[i])) {
-                        isColumnSelected[i] = true;
-                        matched++;
-                    }
-                }
-
-                if (N.notEmpty(selectPropNameSet)) {
-                    throw columnsNotFoundInHeader(selectPropNameSet, titles);
-                }
-
-                selectedCount = matched;
-                selectedColumnIndexes = new int[selectedCount];
-
-                for (int i = 0, idx = 0; i < columnCount; i++) {
-                    if (isColumnSelected[i]) {
-                        selectedColumnIndexes[idx++] = i;
-                    }
-                }
-            }
+            final int[] selectedColumnIndexes = selectColumnIndexes(selectColumnNames, titles);
+            final boolean selectAll = selectedColumnIndexes == null;
+            final int selectedCount = selectAll ? columnCount : selectedColumnIndexes.length;
 
             final char[][] selectedKeyPrefixes = new char[selectedCount][];
             @SuppressWarnings("unchecked")
-            final Type<Object>[] selectedColumnTypes = new Type[selectedCount];
-            final boolean[] selectedColumnStructured = new boolean[selectedCount];
+            final Type<Object>[] selectedColumnTypes = beanInfo == null ? null : new Type[selectedCount];
+            final boolean[] selectedColumnStructured = beanInfo == null ? null : new boolean[selectedCount];
             final BufferedJsonWriter keyWriter = Objectory.createBufferedJsonWriter();
 
             try {
                 for (int idx = 0; idx < selectedCount; idx++) {
-                    final String title = titles[selectedColumnIndexes[idx]];
+                    final String title = titles[selectAll ? idx : selectedColumnIndexes[idx]];
                     keyWriter.count = 0;
 
                     if (idx > 0) {
@@ -4345,11 +4071,9 @@ public final class CsvUtil {
                     // escaping serializer.
                     keyWriter.writeCharacter(title);
                     keyWriter.write("\":");
-                    selectedKeyPrefixes[idx] = keyWriter.toString().toCharArray();
+                    selectedKeyPrefixes[idx] = Arrays.copyOf(keyWriter.value, keyWriter.count);
 
-                    if (beanInfo == null) {
-                        selectedColumnTypes[idx] = objStrType;
-                    } else {
+                    if (beanInfo != null) {
                         final PropInfo propInfo = title == null ? null : beanInfo.getPropInfo(title);
                         final Type<Object> colType = (propInfo == null || propInfo.type.equals(objStrType)) ? objStrType : propInfo.type;
                         selectedColumnTypes[idx] = colType;
@@ -4366,17 +4090,13 @@ public final class CsvUtil {
 
             long cnt = 0;
             final String[] rowData = new String[columnCount];
-            // Only the selected fields are written, so the others are not built.
-            final boolean[] neededColumns = isColumnSelected;
+            final boolean[] neededColumns = columnMask(lineParser, selectedColumnIndexes, columnCount);
 
-            boolean firstRow = true;
             bw.write("[\n");
 
             while (count-- > 0 && records.nextRecord(lineParser)) {
-                if (!firstRow) {
+                if (cnt > 0) {
                     bw.write(",\n");
-                } else {
-                    firstRow = false;
                 }
 
                 records.parseRecordInto(lineParser, rowData, neededColumns);
@@ -4384,23 +4104,17 @@ public final class CsvUtil {
                 bw.write('{');
 
                 for (int idx = 0; idx < selectedCount; idx++) {
-                    final int colIdx = selectedColumnIndexes[idx];
-                    final Type<Object> colType = selectedColumnTypes[idx];
+                    final int colIdx = selectAll ? idx : selectedColumnIndexes[idx];
+                    final Type<Object> colType = selectedColumnTypes == null ? objStrType : selectedColumnTypes[idx];
 
                     bw.write(selectedKeyPrefixes[idx]);
 
                     if (colType == objStrType) {
                         colType.serializeTo(bw, rowData[colIdx], config);
                     } else if (selectedColumnStructured[idx]) {
-                        final Object val = colType.valueOf(rowData[colIdx]);
-
-                        if (val == null) {
-                            bw.write(Strings.NULL_CHAR_ARRAY);
-                        } else {
-                            // Structured types (Bean, Map, Dataset, etc.) inherit AbstractType.serializeTo which
-                            // quotes stringOf(val) as a JSON string; serialize them as embedded JSON structures.
-                            bw.write(jsonParser.serialize(val, config));
-                        }
+                        // This is a JSON member value. Write its structure into the current
+                        // buffer without materializing a second string or flushing each field.
+                        ParserUtil.writeJsonValue(bw, colType.valueOf(rowData[colIdx]), config);
                     } else {
                         colType.serializeTo(bw, colType.valueOf(rowData[colIdx]), config);
                     }
@@ -4416,23 +4130,12 @@ public final class CsvUtil {
             bw.write("\n]");
 
             bw.flush();
-            completed = true;
 
             return cnt;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
-            // Bug fix: Objectory.recycle(bw) flushes the buffer before pooling the writer. It used to run unconditionally,
-            // so after a failed conversion the buffered part of the failed row was still written to the caller's writer
-            // and, if that flush failed too, its exception replaced the original one (e.g. a NumberFormatException was
-            // lost). Now the buffered data is dropped when the conversion did not complete, as in XmlUtil.writeCharacters;
-            // output already flushed (every BATCH_SIZE_FOR_FLUSH rows, or once the buffer filled) is not taken back.
-            // The recycle call itself stays in finally so that the pooled writer/buffers are released on failure too.
-            if (!completed && bw != null) {
-                bw._reset();
-            }
-
-            Objectory.recycle(bw);
+            Objectory.recycleWithoutFlush(bw);
         }
     }
 
@@ -4590,7 +4293,8 @@ public final class CsvUtil {
      * @return the number of rows converted (excluding the header row); with an explicitly
      *         empty column selection, rows are counted but nothing is written
      * @throws IllegalArgumentException if {@code jsonReader} or {@code csvWriter} is null.
-     * @throws UncheckedIOException if reading the supplied input, writing the output, or flushing the output buffer throws an {@link IOException}.
+     * @throws UncheckedIOException if reading the supplied input, writing the output, or flushing the output buffer throws an {@link IOException},
+     *         or a supplied {@link java.io.PrintWriter} reports an error when flushed.
      * @throws ParsingException if the JSON syntax or an array element is invalid for a map row.
      * @throws UnsupportedOperationException if the JSON parser encounters an object or another non-array root token.
      * @throws NullPointerException if a consumed array element is null and its properties are needed to produce CSV headers or fields.
@@ -4616,54 +4320,25 @@ public final class CsvUtil {
         N.checkArgNotNull(jsonReader, "jsonReader");
         N.checkArgNotNull(csvWriter, "csvWriter");
 
-        // Note: Do NOT close the caller-provided csvWriter here. BufferedCsvWriter#close() (inherited
-        // from BufferedWriter) propagates close() to the underlying Writer. Use Objectory.recycle()
-        // to release the pooled buffer without closing the user's writer.
-        final BufferedCsvWriter bw = Objectory.createBufferedCsvWriter(csvWriter);
-        boolean completed = false;
+        final BufferedCsvWriter bw = Objectory.createBufferedCsvWriter(InternalUtil.checkedOutput(csvWriter));
 
         try (final Stream<Map<String, Object>> stream = jsonParser.stream(jsonReader, false, strObjMapType)
                 .skip(offset < 0 ? 0 : offset)
                 .limit(count <= 0 ? 0 : count)) {
-            // No copy of selectCsvHeaders: it is only read, and must not change during this call.
-            Collection<String> headers = selectCsvHeaders;
-
-            final char separator = SK._COMMA;
-            Map<String, Object> row = null;
-            long cnt = 0;
-
             @SuppressWarnings("deprecation")
             final Iterator<Map<String, Object>> iter = stream.iterator();
-
-            if (selectCsvHeaders != null && selectCsvHeaders.isEmpty()) {
-                while (iter.hasNext()) {
-                    iter.next();
-                    cnt++;
-                }
-
-                completed = true;
-                return cnt;
-            }
-
             final boolean hasRow = iter.hasNext();
 
-            if (hasRow) {
-                cnt++;
-                row = iter.next();
-
-                if (selectCsvHeaders == null) {
-                    headers = row.keySet();
-                }
-            } else if (selectCsvHeaders == null) {
-                // Nothing to convert and no schema to write: the header can only be inferred from a record.
-                completed = true;
-                return cnt;
+            if (!hasRow && selectCsvHeaders == null) {
+                return 0;
             }
 
-            // The caller supplied the headers explicitly, so they are known even when the source holds no
-            // records; emitting them keeps an empty conversion a valid, loadable CSV instead of a zero-byte
-            // file whose columns are gone.
-            final String[] headerArray = headers.toArray(new String[0]);
+            final char separator = SK._COMMA;
+            Map<String, Object> row = hasRow ? iter.next() : null;
+            long cnt = hasRow ? 1 : 0;
+
+            // Explicit headers still describe the schema when no records remain.
+            final String[] headerArray = (selectCsvHeaders == null ? row.keySet() : selectCsvHeaders).toArray(new String[0]);
             final int headSize = headerArray.length;
 
             if (headSize == 0) {
@@ -4672,7 +4347,6 @@ public final class CsvUtil {
                     cnt++;
                 }
 
-                completed = true;
                 return cnt;
             }
 
@@ -4685,19 +4359,7 @@ public final class CsvUtil {
             }
 
             if (hasRow) {
-                bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                for (int i = 0; i < headSize; i++) {
-                    if (i > 0) {
-                        bw.write(separator);
-                    }
-
-                    writeField(bw, null, row.get(headerArray[i]));
-                }
-
-                while (iter.hasNext()) {
-                    row = iter.next();
-
+                while (true) {
                     bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
                     for (int i = 0; i < headSize; i++) {
@@ -4708,30 +4370,26 @@ public final class CsvUtil {
                         writeField(bw, null, row.get(headerArray[i]));
                     }
 
-                    if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
+                    if (cnt % BATCH_SIZE_FOR_FLUSH == 0) {
                         bw.flush();
                     }
+
+                    if (!iter.hasNext()) {
+                        break;
+                    }
+
+                    row = iter.next();
+                    cnt++;
                 }
             }
 
             bw.flush();
-            completed = true;
 
             return cnt;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
-            // Bug fix: Objectory.recycle(bw) flushes the buffer before pooling the writer. It used to run unconditionally,
-            // so after a failed conversion the buffered part of the failed row was still written to the caller's writer
-            // and, if that flush failed too, its exception replaced the original one (e.g. a NumberFormatException was
-            // lost). Now the buffered data is dropped when the conversion did not complete, as in XmlUtil.writeCharacters;
-            // output already flushed (every BATCH_SIZE_FOR_FLUSH rows, or once the buffer filled) is not taken back.
-            // The recycle call itself stays in finally so that the pooled writer/buffers are released on failure too.
-            if (!completed) {
-                bw._reset();
-            }
-
-            Objectory.recycle(bw);
+            Objectory.recycleWithoutFlush(bw);
         }
     }
 
@@ -5244,15 +4902,15 @@ public final class CsvUtil {
 
                 return action.call();
             } finally {
-                if (headerParser != null) {
+                if (currentHeaderParser != null) {
                     CsvUtil.setHeaderParser(currentHeaderParser);
                 }
 
-                if (lineParser != null) {
+                if (currentLineParser != null) {
                     CsvUtil.setLineParser(currentLineParser);
                 }
 
-                if (escapeCharToBackSlashForWrite != null) {
+                if (currentBackSlashEscapeCharForWrite != null) {
                     if (Boolean.TRUE.equals(currentBackSlashEscapeCharForWrite)) {
                         CsvUtil.setEscapeCharToBackSlashForWrite();
                     } else {
@@ -5456,16 +5114,12 @@ public final class CsvUtil {
          * @return a Dataset containing the loaded CSV data
          *
          * @throws IllegalArgumentException if no source is configured, or the configured type map is empty or the inference class has no usable bean
-         *
          *         metadata, or a selected column is missing from the header, or the selected output header contains a null, empty, or duplicate
-         *
          *         column name; or opening a configured source file fails and identifies it as a directory.
          * @throws UncheckedIOException if opening or reading the source, or closing an owned file reader, throws an {@link IOException}.
          * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields
-         *
          *         than the header.
          * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or the row filter throws an unchecked
-         *
          *         exception, or a selected column value cannot be converted by its configured type.
          * @see #load(TriConsumer)
          */
@@ -5534,16 +5188,12 @@ public final class CsvUtil {
          * @return a Dataset containing the loaded CSV data
          *
          * @throws IllegalArgumentException if no source is configured, or {@code rowExtractor} is null or type inference/type-map settings are also
-         *
          *         configured, or a selected column is missing from the header, or the selected output header contains a null, empty, or duplicate
-         *
          *         column name; or opening a configured source file fails and identifies it as a directory.
          * @throws UncheckedIOException if opening or reading the source, or closing an owned file reader, throws an {@link IOException}.
          * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields
-         *
          *         than the header.
          * @throws RuntimeException if a configured header or row parser throws another unchecked exception, or the row filter throws an unchecked
-         *
          *         exception, or {@code rowExtractor} throws an unchecked exception.
          * @see #load()
          */
@@ -5616,8 +5266,6 @@ public final class CsvUtil {
          */
         public <T> Stream<T> stream(final BiFunction<? super List<String>, ? super NoCachingNoUpdating.DisposableArray<String>, ? extends T> rowMapper)
                 throws IllegalArgumentException, UncheckedIOException {
-            N.checkArgNotNull(rowMapper, cs.rowMapper);
-
             return stream(rowMapper, false);
         }
 
@@ -5746,13 +5394,10 @@ public final class CsvUtil {
          *         or any output written, so even an empty source is rejected), or it has no bean properties or has conflicting or invalid property
          *         metadata; or opening a configured source file fails and identifies it as a directory.
          * @throws UncheckedIOException if reading the input or writing, flushing, opening, closing, or replacing a file used by the conversion
-         *
          *         throws an {@link IOException}.
          * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields
-         *
          *         than the header.
          * @throws RuntimeException if a configured CSV parser throws another unchecked exception, or a selected value cannot be converted or
-         *
          *         serialized using its inferred type.
          */
         public long csvToJson(File outputJsonFile) throws IllegalArgumentException, UncheckedIOException, ParsingException, RuntimeException {
@@ -5824,13 +5469,10 @@ public final class CsvUtil {
          *         or any output written, so even an empty source is rejected), or it has no bean properties or has conflicting or invalid property
          *         metadata; or opening a configured source file fails and identifies it as a directory.
          * @throws UncheckedIOException if reading the input, writing or flushing the output, or opening or closing a configured source file throws
-         *
-         *         an {@link IOException}.
+         *         an {@link IOException}, or a supplied {@link java.io.PrintWriter} reports an error when flushed.
          * @throws ParsingException if a configured parser rejects a record, a quoted CSV field is unterminated, or a data record has more fields
-         *
          *         than the header.
          * @throws RuntimeException if a configured CSV parser throws another unchecked exception, or a selected value cannot be converted or
-         *
          *         serialized using its inferred type.
          */
         public long csvToJson(Writer outputJsonWriter) throws IllegalArgumentException, UncheckedIOException, ParsingException, RuntimeException {
@@ -5894,10 +5536,8 @@ public final class CsvUtil {
          * @return the number of rows converted
          *
          * @throws IllegalArgumentException if no source is configured, or {@code outputCsvFile} is null; or opening a configured source file fails
-         *
          *         and identifies it as a directory.
          * @throws UncheckedIOException if reading the input or writing, flushing, opening, closing, or replacing a file used by the conversion
-         *
          *         throws an {@link IOException}.
          * @throws ParsingException if the JSON syntax or an array element is invalid for a map row.
          * @throws UnsupportedOperationException if the JSON parser encounters an object or another non-array root token.
@@ -5966,11 +5606,9 @@ public final class CsvUtil {
          * @return the number of rows converted
          *
          * @throws IllegalArgumentException if no source is configured, or {@code outputCsvWriter} is null; or opening a configured source file fails
-         *
          *         and identifies it as a directory.
          * @throws UncheckedIOException if reading the input, writing or flushing the output, or opening or closing a configured source file throws
-         *
-         *         an {@link IOException}.
+         *         an {@link IOException}, or a supplied {@link java.io.PrintWriter} reports an error when flushed.
          * @throws ParsingException if the JSON syntax or an array element is invalid for a map row.
          * @throws UnsupportedOperationException if the JSON parser encounters an object or another non-array root token.
          * @throws NullPointerException if a consumed array element is null and its properties are needed to produce CSV headers or fields.

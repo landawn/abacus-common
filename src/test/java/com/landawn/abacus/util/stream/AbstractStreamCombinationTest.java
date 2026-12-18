@@ -15,6 +15,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
@@ -88,6 +89,39 @@ public class AbstractStreamCombinationTest extends AbstractStreamTestSupport {
     }
 
     @Test
+    public void productsRejectRecursiveInitializationWithoutLosingTheCurrentInput() {
+        final AtomicReference<ObjIteratorEx<List<Integer>>> cursor = new AtomicReference<>();
+        final AtomicInteger probes = new AtomicInteger();
+        final Collection<Integer> axis = new ArrayList<>(List.of(3, 4)) {
+            @Override
+            public Object[] toArray() {
+                if (probes.incrementAndGet() == 1) {
+                    assertThrows(IllegalStateException.class, cursor.get()::hasNext);
+                }
+                return super.toArray();
+            }
+        };
+
+        try (Stream<List<Integer>> product = Stream.of(1, 2).cartesianProduct(List.of(axis))) {
+            cursor.set(product.iteratorEx());
+            assertEquals(List.of(1, 3), cursor.get().next());
+            assertEquals(1, probes.get());
+            assertEquals(3, cursor.get().count());
+        }
+
+        try (Stream<List<Integer>> repeated = Stream.of(1, 2).map(value -> {
+            if (value == 1) {
+                assertThrows(IllegalStateException.class, cursor.get()::count);
+            }
+            return value;
+        }).combinations(2, true)) {
+            cursor.set(repeated.iteratorEx());
+            assertEquals(List.of(1, 1), cursor.get().next());
+            assertEquals(3, cursor.get().count());
+        }
+    }
+
+    @Test
     public void test_cartesianProduct() {
         List<List<Integer>> result = Stream.of(1, 2).cartesianProduct(List.of(List.of(3, 4))).toList();
         assertEquals(List.of(List.of(1, 3), List.of(1, 4), List.of(2, 3), List.of(2, 4)), result);
@@ -102,6 +136,54 @@ public class AbstractStreamCombinationTest extends AbstractStreamTestSupport {
     }
 
     // combinations
+
+    @Test
+    public void longCombinationCarriesPreserveLexicographicOrderWithinASlice() {
+        final Integer[] source = { -1, 1, 2, 3, 4, 5, 6, -1 };
+        final List<List<Integer>> combinations = Stream.of(source, 1, 7).combinations(5).toList();
+
+        assertEquals(6, combinations.size());
+        for (int index = 0; index < combinations.size(); index++) {
+            final List<Integer> expected = new ArrayList<>(List.of(1, 2, 3, 4, 5, 6));
+            expected.remove(5 - index);
+            assertEquals(expected, combinations.get(index));
+        }
+    }
+
+    @Test
+    public void repeatedCombinationsCountExtremePowersWithoutAllocatingEachAxis() {
+        assertEquals(0, Stream.empty().combinations(Integer.MAX_VALUE, true).count());
+        assertEquals(1, Stream.of(7).combinations(Integer.MAX_VALUE, true).count());
+        assertThrows(IllegalArgumentException.class, () -> Stream.of(1, 2).combinations(Integer.MAX_VALUE, true).count());
+        assertEquals(1L << 30, Stream.of(1, 2).combinations(30, true).count());
+        assertEquals(List.of(List.of()), Stream.empty().combinations(0, true).toList());
+        try (Stream<List<Integer>> repeated = Stream.of(1, 2).combinations(30, true)) {
+            final ObjIteratorEx<List<Integer>> cursor = repeated.iteratorEx();
+            assertTrue(cursor.supportsFailureAtomicAdvance());
+            assertEquals(-1, cursor.remainingForCount());
+            cursor.advance((1L << 30) - 1);
+            assertEquals(1, cursor.remainingForCount());
+            assertEquals(Collections.nCopies(30, 2), cursor.next());
+            assertEquals(0, cursor.remainingForCount());
+        }
+    }
+
+    @Test
+    public void repeatedCombinationsProduceIndependentMutableTuplesIncludingNulls() {
+        final List<List<Integer>> result = Stream.of(1, null, 3).combinations(3, true).toList();
+        final List<Integer> source = Arrays.asList(1, null, 3);
+
+        assertEquals(27, result.size());
+        for (int i = 0; i < 27; i++) {
+            assertEquals(Arrays.asList(source.get(i / 9), source.get(i / 3 % 3), source.get(i % 3)), result.get(i));
+            result.get(i).clear();
+        }
+
+        final List<Integer> single = Stream.of(5).combinations(4, true).first().get();
+        assertEquals(List.of(5, 5, 5, 5), single);
+        single.set(2, 6);
+        assertEquals(List.of(5, 5, 6, 5), single);
+    }
 
     @Test
     public void test_combinations() {

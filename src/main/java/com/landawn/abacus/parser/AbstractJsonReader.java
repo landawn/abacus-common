@@ -48,7 +48,7 @@ abstract class AbstractJsonReader implements JsonReader { //NOSONAR
      * Largest digit count that the fast integer path can accumulate into a {@code long} without
      * risking overflow; longer numbers fall back to the exact parser.
      */
-    static final int MAX_PARSABLE_NUM_LEN = Long.toString(Long.MAX_VALUE, 10).length() - 1;
+    static final int MAX_PARSABLE_NUM_LEN = 18;
 
     /** Powers of ten indexed by exponent, used to scale a decimal mantissa without string conversion. */
     static final long[] POWERS_OF_TEN = { 1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L, 100_000_000L, 1_000_000_000L, 10_000_000_000L,
@@ -59,10 +59,10 @@ abstract class AbstractJsonReader implements JsonReader { //NOSONAR
     static final String NULL = Strings.NULL;
 
     /** Interned {@code "false"} literal, returned by identity so callers can compare with {@code ==}. */
-    static final String FALSE = Boolean.FALSE.toString().intern();
+    static final String FALSE = "false";
 
     /** Interned {@code "true"} literal, returned by identity so callers can compare with {@code ==}. */
-    static final String TRUE = Boolean.TRUE.toString().intern();
+    static final String TRUE = "true";
 
     /**
      * Lookup table mapping an ASCII character (0-127) to its token identifier. Structural characters
@@ -88,16 +88,9 @@ abstract class AbstractJsonReader implements JsonReader { //NOSONAR
         charEvents['T'] = 'T';
         charEvents['-'] = '-';
         charEvents['+'] = '+';
-        charEvents['0'] = '0';
-        charEvents['1'] = '1';
-        charEvents['2'] = '2';
-        charEvents['3'] = '3';
-        charEvents['4'] = '4';
-        charEvents['5'] = '5';
-        charEvents['6'] = '6';
-        charEvents['7'] = '7';
-        charEvents['8'] = '8';
-        charEvents['9'] = '9';
+        for (int i = '0'; i <= '9'; i++) {
+            charEvents[i] = i;
+        }
     }
 
     /**

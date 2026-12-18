@@ -90,11 +90,8 @@ public interface CharFunction<R> extends Throwables.CharFunction<R, RuntimeExcep
     }
 
     /**
-     * Returns a function that always returns its input argument unchanged as a {@link Character} object.
-     *
-     * <p>This is the identity function for char values, performing boxing from primitive {@code char}
-     * to {@link Character}. It is useful when a {@code CharFunction<Character>} is required but no
-     * transformation is needed.
+     * Returns the shared {@link #BOX} function, which boxes its {@code char} argument without changing its value.
+     * Use {@link CharUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -102,10 +99,10 @@ public interface CharFunction<R> extends Throwables.CharFunction<R, RuntimeExcep
      * Character result = identity.apply('A');   // Returns 'A' (boxed)
      * }</pre>
      *
-     * @return a function that always returns its input argument as a Character
+     * @return the shared boxing function
      */
     static CharFunction<Character> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

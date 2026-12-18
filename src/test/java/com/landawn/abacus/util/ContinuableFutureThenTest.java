@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -531,54 +531,57 @@ public class ContinuableFutureThenTest extends ContinuableFutureTestSupport {
 
     @Test
     public void testThenUse_basic() throws Exception {
-        Executor customExecutor = Executors.newSingleThreadExecutor();
-        AtomicReference<Thread> threadRef = new AtomicReference<>();
+        try (ExecutorService customExecutor = Executors.newSingleThreadExecutor()) {
+            AtomicReference<Thread> threadRef = new AtomicReference<>();
 
-        ContinuableFuture<String> future = ContinuableFuture.completed("test").thenUse(customExecutor).thenCallAsync(() -> {
-            threadRef.set(Thread.currentThread());
-            return "executed";
-        });
+            ContinuableFuture<String> future = ContinuableFuture.completed("test").thenUse(customExecutor).thenCallAsync(() -> {
+                threadRef.set(Thread.currentThread());
+                return "executed";
+            });
 
-        assertEquals("executed", future.get());
-        assertNotNull(threadRef.get());
+            assertEquals("executed", future.get());
+            assertNotNull(threadRef.get());
+        }
     }
 
     @Test
     public void testThenUse_chainedOperations() throws Exception {
-        Executor customExecutor = Executors.newFixedThreadPool(2);
+        try (ExecutorService customExecutor = Executors.newFixedThreadPool(2)) {
+            ContinuableFuture<Integer> future = ContinuableFuture.call(() -> 1).thenUse(customExecutor).thenCallAsync(v -> v + 1).thenCallAsync(v -> v * 2);
 
-        ContinuableFuture<Integer> future = ContinuableFuture.call(() -> 1).thenUse(customExecutor).thenCallAsync(v -> v + 1).thenCallAsync(v -> v * 2);
-
-        assertEquals(4, future.get());
+            assertEquals(4, future.get());
+        }
     }
 
     @Test
     public void testThenUse_preservesValue() throws Exception {
-        Executor customExecutor = Executors.newSingleThreadExecutor();
-        ContinuableFuture<String> future = ContinuableFuture.completed("preserved");
-        ContinuableFuture<String> withExecutor = future.thenUse(customExecutor);
+        try (ExecutorService customExecutor = Executors.newSingleThreadExecutor()) {
+            ContinuableFuture<String> future = ContinuableFuture.completed("preserved");
+            ContinuableFuture<String> withExecutor = future.thenUse(customExecutor);
 
-        assertEquals("preserved", withExecutor.get());
+            assertEquals("preserved", withExecutor.get());
+        }
     }
 
     @Test
     public void testThenUse_switchExecutors() throws Exception {
-        Executor executor1 = Executors.newSingleThreadExecutor();
-        Executor executor2 = Executors.newFixedThreadPool(2);
-        AtomicReference<Thread> thread1 = new AtomicReference<>();
-        AtomicReference<Thread> thread2 = new AtomicReference<>();
+        try (ExecutorService executor1 = Executors.newSingleThreadExecutor();
+             ExecutorService executor2 = Executors.newFixedThreadPool(2)) {
+            AtomicReference<Thread> thread1 = new AtomicReference<>();
+            AtomicReference<Thread> thread2 = new AtomicReference<>();
 
-        ContinuableFuture<String> future = ContinuableFuture.call(() -> {
-            thread1.set(Thread.currentThread());
-            return "step1";
-        }, executor1).thenUse(executor2).thenCallAsync(() -> {
-            thread2.set(Thread.currentThread());
-            return "step2";
-        });
+            ContinuableFuture<String> future = ContinuableFuture.call(() -> {
+                thread1.set(Thread.currentThread());
+                return "step1";
+            }, executor1).thenUse(executor2).thenCallAsync(() -> {
+                thread2.set(Thread.currentThread());
+                return "step2";
+            });
 
-        assertEquals("step2", future.get());
-        assertNotNull(thread1.get());
-        assertNotNull(thread2.get());
+            assertEquals("step2", future.get());
+            assertNotNull(thread1.get());
+            assertNotNull(thread2.get());
+        }
     }
 
     @Test

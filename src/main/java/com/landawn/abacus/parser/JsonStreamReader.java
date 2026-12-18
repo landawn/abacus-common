@@ -16,13 +16,10 @@ package com.landawn.abacus.parser;
 
 import java.io.IOException;
 import java.io.Reader;
-import java.math.BigDecimal;
 
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.SK;
 
 /**
  * A stream-based JSON reader that reads from a {@link Reader} source.
@@ -32,6 +29,9 @@ import com.landawn.abacus.util.SK;
  * <p>This is an internal class and is not thread-safe; instances must not be shared across threads.</p>
  */
 class JsonStreamReader extends JsonStringReader {
+
+    private final boolean allowInitialStall;
+    private boolean endOfInput;
 
     /**
      * Constructs a new {@code JsonStreamReader} with the specified reader and buffers.
@@ -43,7 +43,14 @@ class JsonStreamReader extends JsonStringReader {
      *         empty.
      */
     JsonStreamReader(final Reader reader, final char[] rbuf, final char[] cbuf) throws IllegalArgumentException {
+        this(reader, rbuf, cbuf, true);
+    }
+
+    // The low-level tokenizer permits an initially stalled reader to appear empty. A public parser
+    // must reject a second zero-length read so that a stalled document cannot be lost silently.
+    JsonStreamReader(final Reader reader, final char[] rbuf, final char[] cbuf, final boolean allowInitialStall) {
         super(checkReadBuffer(rbuf), 0, 0, checkTokenBuffer(cbuf), checkReader(reader));
+        this.allowInitialStall = allowInitialStall;
     }
 
     /**
@@ -59,6 +66,7 @@ class JsonStreamReader extends JsonStringReader {
      */
     JsonStreamReader(final Reader reader, final char[] rbuf, final int beginIndex, final int toIndex, final char[] cbuf) throws IllegalArgumentException {
         super(checkReadBuffer(rbuf), beginIndex, toIndex, checkTokenBuffer(cbuf), checkReader(reader));
+        allowInitialStall = true;
     }
 
     /**
@@ -101,7 +109,7 @@ class JsonStreamReader extends JsonStringReader {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (Reader reader = new FileReader("data.json")) {
+     * try (Reader reader = new FileReader("data.json", StandardCharsets.UTF_8)) {
      *     JsonReader jsonReader = JsonStreamReader.parse(reader, new char[8192], new char[8192]);
      *     while (jsonReader.nextToken() != JsonReader.EOF) {
      *         if (jsonReader.hasText()) {
@@ -113,8 +121,8 @@ class JsonStreamReader extends JsonStringReader {
      *
      * @param reader the character stream containing JSON content to parse
      * @param rbuf the read buffer for streaming input (recommended size: 8192 or larger)
-     * @param cbuf the character buffer for token processing (recommended size: 8192 or larger;
-     *        an empty buffer is supported and grows on demand)
+     * @param cbuf scratch space for token processing. If it is empty or aliases {@code rbuf},
+     *        the reader allocates separate token storage on demand
      * @return a {@code JsonReader} instance configured for streaming JSON parsing
      * @throws IllegalArgumentException if {@code reader} or either buffer is {@code null}, or if {@code rbuf} is
      *         empty.
@@ -125,449 +133,45 @@ class JsonStreamReader extends JsonStringReader {
     }
 
     /**
-     * Reads and returns the next token identifier from the JSON input.
-     * This method advances the reader position and identifies the next
-     * structural token or value in the JSON stream.
+     * Reads one chunk without waiting for a short read to fill the buffer. A zero-length read
+     * gets one retry so that an unexpected stall cannot silently truncate a partial document.
      *
-     * <p>The method handles:</p>
-     * <ul>
-     *   <li>Quoted strings (double and single quotes)</li>
-     *   <li>Numbers (integers and decimals)</li>
-     *   <li>Boolean values (true/false)</li>
-     *   <li>Null values</li>
-     *   <li>Structural tokens (braces, brackets, colons, commas)</li>
-     * </ul>
+     * @param source the reader to consume
+     * @param buffer the destination with at least one writable character
+     * @param offset the first writable index
+     * @param allowInitialStall whether the tokenizer may treat two initial zero counts as empty input
+     * @return the number of characters read, zero for an accepted initial stall, or -1 at end of input
+     * @throws IOException if reading fails or the reader reports more characters than requested
+     * @throws ParsingException if two consecutive reads stall and {@code allowInitialStall} is false
+     */
+    static int readChunk(final Reader source, final char[] buffer, final int offset, final boolean allowInitialStall) throws IOException {
+        final int length = buffer.length - offset;
+        int count = source.read(buffer, offset, length);
+
+        if (count == 0) {
+            count = source.read(buffer, offset, length);
+
+            if (count == 0 && !allowInitialStall) {
+                throw new ParsingException("The Reader returned 0 characters twice without reaching the end of input");
+            }
+        }
+
+        if (count > length) {
+            throw new IOException("Reader reported " + count + " characters for a request of " + length);
+        }
+        return count;
+    }
+
+    /**
+     * Preserves any pending token text before refilling the input buffer.
      *
-     * @param nextTokenValueType the expected type of the next token value
-     * @return the token identifier, or -1 if no next token is found
-     * @throws UncheckedIOException if reading from the underlying character stream fails
-     * @throws ParsingException if a quoted string is unterminated, an escape sequence is malformed, or unquoted token text contains unexpected whitespace
+     * @return whether a character is available in the buffer
+     * @throws ParsingException if the token buffer cannot grow or the source stalls after delivering data
+     * @throws UncheckedIOException if reading the source fails
      */
     @Override
-    public int nextToken(final Type<?> nextTokenValueType) throws UncheckedIOException, ParsingException {
-        lastEvent = nextEvent;
-
-        text = null;
-        numValue = null;
-        nextChar = 0;
-        whitespaceAfterText = false;
-        startIndexForText = strBeginIndex;
-
-        // The previous token is complete. Reset its range before refilling so a token ending exactly
-        // at a buffer boundary does not cause a needless copy into, or enlargement of, the scratch buffer.
-        if (strBeginIndex >= strEndIndex) {
-            refill();
-        }
-
-        if (nextEvent == START_DOUBLE_QUOTE || nextEvent == START_SINGLE_QUOTE) {
-            final char quoteChar = nextEvent == START_DOUBLE_QUOTE ? SK._DOUBLE_QUOTE : SK._SINGLE_QUOTE;
-
-            for (int ch = 0; strBeginIndex < strEndIndex;) {
-                ch = strValue[strBeginIndex++];
-
-                if (ch == quoteChar) {
-                    endIndexForText = strBeginIndex - 1;
-                    nextEvent = quoteChar == SK._DOUBLE_QUOTE ? END_DOUBLE_QUOTE : END_SINGLE_QUOTE;
-
-                    return nextEvent;
-                }
-
-                if (nextChar > 0) {
-                    if (nextChar >= cbufLen) {
-                        enlargeCharBuffer();
-                    }
-
-                    cbuf[nextChar++] = (ch == SK._BACKSLASH) ? readEscapeCharacter() : (char) ch;
-                } else {
-                    if (ch == SK._BACKSLASH) {
-                        saveToBuffer();
-
-                        // strStart++;
-                        cbuf[nextChar++] = readEscapeCharacter();
-                    }
-                }
-
-                if (strBeginIndex >= strEndIndex) {
-                    refill();
-                }
-            }
-
-            // Reached end of input (after refill) while still inside a quoted string.
-            throw new ParsingException("Unterminated string");
-        } else {
-            for (int ch = 0; strBeginIndex < strEndIndex;) {
-                ch = strValue[strBeginIndex++];
-
-                if (ch < 128 && (nextEvent = charEvents[ch]) > 0) {
-                    if (nextEvent < 32) { //
-                        endIndexForText = strBeginIndex - 1;
-
-                        return nextEvent;
-                    }
-
-                    saveChar(ch);
-
-                    if (nextChar == 0 && strBeginIndex - startIndexForText == 1) {
-                        boolean isNumber = false;
-
-                        if (nextEvent == 'f') { // false
-                            if (matchLiteralChar('a') && matchLiteralChar('l') && matchLiteralChar('s') && matchLiteralChar('e')) {
-                                text = FALSE;
-                            }
-                        } else if (nextEvent == 't') { // true
-                            if (matchLiteralChar('r') && matchLiteralChar('u') && matchLiteralChar('e')) {
-                                text = TRUE;
-                            }
-                        } else if (nextEvent == 'n') { // null
-                            if (matchLiteralChar('u') && matchLiteralChar('l') && matchLiteralChar('l')) { //NOSONAR
-                                text = NULL;
-                            }
-                        } else if ((nextEvent >= '0' && nextEvent <= '9') || nextEvent == '-' || nextEvent == '+') { // number.
-                            isNumber = true;
-                            readNumber(ch, nextTokenValueType);
-                            //    } else if (nextEvent == 'F') { // "False", "FALSE" // possible? TODO
-                            //    } else if (nextEvent == 'T') { // "True", "TRUE" // possible? TODO
-                            //    } else if (nextEvent == 'N') { // "Null", "NULL" // possible? TODO
-                        }
-
-                        if (isNumber) {
-                            // done in readNumber...
-                        } else {
-                            if (strBeginIndex >= strEndIndex) {
-                                refill();
-                            }
-
-                            while (strBeginIndex < strEndIndex) {
-                                ch = strValue[strBeginIndex++];
-
-                                if (ch < 128) {
-                                    nextEvent = charEvents[ch];
-
-                                    if (nextEvent > 0 && nextEvent < 32) {
-                                        endIndexForText = strBeginIndex - 1;
-                                        return nextEvent;
-                                    }
-                                }
-
-                                if (saveChar(ch) > 32) {
-                                    text = null;
-                                }
-
-                                if (strBeginIndex >= strEndIndex) {
-                                    refill();
-                                }
-                            }
-
-                            endIndexForText = strBeginIndex;
-                            nextEvent = -1;
-                        }
-
-                        return nextEvent;
-                    }
-                } else {
-                    saveChar(ch);
-                }
-
-                if (strBeginIndex >= strEndIndex) {
-                    refill();
-                }
-            }
-        }
-
-        endIndexForText = strBeginIndex;
-        nextEvent = -1;
-
-        return nextEvent;
-    }
-
-    /**
-     * @throws UncheckedIOException if reading more input while scanning the number fails
-     * @throws ParsingException if token text has an invalid escape or unexpected whitespace, or its character buffer cannot grow
-     */
-    @Override
-    protected void readNumber(final int firstChar, final Type<?> nextTokenValueType) throws UncheckedIOException, ParsingException {
-        if (strBeginIndex >= strEndIndex) {
-            refill();
-        }
-
-        final boolean negative = firstChar == '-';
-        long ret = firstChar == '-' || firstChar == '+' ? 0 : (firstChar - '0');
-        boolean hasDigit = firstChar >= '0' && firstChar <= '9';
-
-        int pointPosition = -1;
-        int digitCount = ret == 0 ? 0 : 1;
-        int ch = 0;
-        int typeFlag = 0;
-
-        while ((ch = nextChar()) >= 0) {
-            if (ch >= '0' && ch <= '9') {
-                hasDigit = true;
-                if (digitCount < MAX_PARSABLE_NUM_LEN || (digitCount == MAX_PARSABLE_NUM_LEN && ret <= (Long.MAX_VALUE - (ch - '0')) / 10)) {
-                    ret = ret * 10 + (ch - '0');
-
-                    if (ret > 0 || pointPosition > 0) {
-                        digitCount++;
-                    }
-                } else {
-                    digitCount += 2; // So digitCount will > MAX_PARSABLE_NUM_LEN + 1 to skip the result.
-                }
-            } else if (ch == '.' && pointPosition < 0) {
-                if (digitCount == 0) {
-                    digitCount = 1;
-                }
-
-                pointPosition = digitCount;
-            } else {
-                do {
-                    if (ch < 128) {
-                        nextEvent = charEvents[ch];
-
-                        if (nextEvent > 0 && nextEvent < 32) {
-                            break;
-                        }
-                    } else {
-                        nextEvent = 0;
-                    }
-
-                    ch = saveChar(ch);
-
-                    // See JsonStringReader.readNumber: charEvents has no entry for L/D, so the
-                    // nextEvent>0 guard previously made the type-flag branch dead for `123L` etc.
-                    if (typeFlag == 0 && (ch == 'l' || ch == 'L' || ch == 'f' || ch == 'F' || ch == 'd' || ch == 'D')) {
-                        typeFlag = ch;
-                    } else if (ch > 32) { // ignore <= 32 whitespace chars.
-                        digitCount = -1; // TODO can't parse here. leave it Numbers.createNumber(...).
-                    }
-                } while ((ch = nextChar()) >= 0);
-
-                break;
-            }
-            // why need this? For example, "1233993E323" or "8888..." (a very long big integer with 100_000 digits, longer than buffer size),
-            // what will happen to prefix "1233993" before "E"? They won't be saved if nextChar > 0
-            if (nextChar > 0) {
-                // saveChar(ch);
-
-                // for better performance
-                if (nextChar >= cbufLen) {
-                    enlargeCharBuffer();
-                }
-
-                cbuf[nextChar++] = (char) ch;
-            }
-        }
-
-        if (nextEvent > 0 && nextEvent < 32) {
-            endIndexForText = strBeginIndex - 1;
-        } else {
-            endIndexForText = strBeginIndex;
-            nextEvent = -1;
-        }
-
-        // The decimal fast path divides (double) ret by a power of ten, which is only correctly
-        // rounded when ret converts to double exactly (<= 2^53): 17+-digit mantissas (e.g.
-        // Double.toString output) would mis-parse by 1 ulp, and "-0"/"-0.0" cannot survive the long
-        // negation - both must fall back to the exact parser. hasDigit distinguishes real integral
-        // zeros ("0", "0L", "0f", "0d", which keep digitCount == 0) from bare "-"/"+" tokens.
-        final boolean exactDecimalFastPath = ret <= (1L << 53);
-
-        if (hasDigit && digitCount >= 0 && digitCount <= MAX_PARSABLE_NUM_LEN + 1 && pointPosition != digitCount && !(negative && ret == 0)
-                && (pointPosition <= 0 || exactDecimalFastPath)) {
-            if (negative) {
-                ret = -ret;
-            }
-
-            if ((nextTokenValueType != null && nextTokenValueType.isNumber()) || typeFlag > 0) {
-                if (pointPosition > 0) {
-                    if ((nextTokenValueType != null && nextTokenValueType.isFloat()) || typeFlag == 'f' || typeFlag == 'F') {
-                        // Round the exact decimal once, avoiding a double-to-float midpoint rounding error.
-                        numValue = BigDecimal.valueOf(ret, digitCount - pointPosition).floatValue();
-                    } else { // ignore 'l' or 'L' if it's specified.
-                        numValue = ((double) ret) / POWERS_OF_TEN[digitCount - pointPosition];
-                    }
-                } else if ((nextTokenValueType != null && nextTokenValueType.isFloat()) || typeFlag == 'f' || typeFlag == 'F') {
-                    numValue = (float) ret;
-                } else if ((nextTokenValueType != null && nextTokenValueType.isDouble()) || typeFlag == 'd' || typeFlag == 'D') {
-                    numValue = (double) ret;
-                } else {
-                    // Match JsonStringReader: keep number-hinted integral tokens cached as Long so readValue(Type)
-                    // behaves identically across both readers (built-in int/Integer slots narrow in readValue).
-                    numValue = ret;
-                }
-            } else {
-                if (pointPosition > 0) {
-                    numValue = ((double) ret) / POWERS_OF_TEN[digitCount - pointPosition];
-                } else if (ret >= Integer.MIN_VALUE && ret <= Integer.MAX_VALUE) {
-                    numValue = (int) ret;
-                } else {
-                    numValue = ret;
-                }
-            }
-        }
-        //    else { // for debug
-        //        logger.warn("#######: " + getText());
-        //        System.out.println("#######: " + getText());
-        //    }
-    }
-
-    /**
-     * @throws UncheckedIOException if reading more input while resolving an escape fails
-     * @throws ParsingException if an escape is malformed, non-whitespace follows whitespace within an unquoted value, or the token buffer cannot grow
-     */
-    @Override
-    protected int saveChar(final int ch) throws UncheckedIOException, ParsingException {
-        if (ch < 0) {
-            return ch;
-        }
-
-        return super.saveChar(ch);
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Tops the read buffer up first, so a literal split across two reads is still matched (the already
-     * consumed prefix is copied into {@code cbuf} by {@link #refill()}). {@code nextChar()} cannot be used
-     * here because it consumes the character before it can be classified.</p>
-     * @throws UncheckedIOException if reading more input to match the literal or resolve an escape fails
-     * @throws ParsingException if the consumed character starts an invalid escape, follows whitespace within an unquoted value, or requires a token
-     *         buffer that cannot grow
-     */
-    @Override
-    protected boolean matchLiteralChar(final char expected) throws UncheckedIOException, ParsingException {
-        if (strBeginIndex >= strEndIndex) {
-            refill();
-        }
-
-        return super.matchLiteralChar(expected);
-    }
-
-    /**
-     * Reads the next character from the input source, refilling the buffer if necessary.
-     *
-     * @return the next character, or {@code -1} if the end of the input is reached
-     * @throws ParsingException if the pending token text must be copied into the token buffer before refilling and that buffer cannot
-     *         grow
-     * @throws UncheckedIOException if refilling the input buffer from the underlying reader fails
-     */
-    protected int nextChar() throws ParsingException, UncheckedIOException {
-        if (strBeginIndex >= strEndIndex) {
-            refill();
-        }
-
-        if (strBeginIndex >= strEndIndex) {
-            return -1;
-        }
-
-        return strValue[strBeginIndex++];
-    }
-
-    /**
-     * @throws UncheckedIOException if refilling the input buffer from the underlying reader fails
-     * @throws ParsingException if an escape sequence is incomplete or a Unicode escape does not contain four hexadecimal digits
-     */
-    @Override
-    protected char readEscapeCharacter() throws UncheckedIOException, ParsingException {
-        if (strBeginIndex >= strEndIndex) {
-            refillWithinEscape();
-            if (strBeginIndex >= strEndIndex) {
-                throw new ParsingException("Incomplete escape sequence at end of input");
-            }
-        }
-
-        final int escaped = strValue[strBeginIndex++];
-
-        switch (escaped) {
-            case 'u':
-
-                // Equivalent to Integer.parseInt(stringPool.get(buffer, pos,
-                // 4), 16);
-                char result = 0;
-
-                for (int i = 0, c = 0; i < 4; i++) {
-                    if (strBeginIndex >= strEndIndex) {
-                        refillWithinEscape();
-                        if (strBeginIndex >= strEndIndex) {
-                            throw new ParsingException("Incomplete unicode escape sequence: expected 4 hex digits");
-                        }
-                    }
-
-                    c = strValue[strBeginIndex++];
-
-                    result <<= 4;
-
-                    if ((c >= '0') && (c <= '9')) {
-                        result += (char) (c - '0');
-                    } else if ((c >= 'a') && (c <= 'f')) {
-                        result += (char) (c - 'a' + 10);
-                    } else if ((c >= 'A') && (c <= 'F')) {
-                        result += (char) (c - 'A' + 10);
-                    } else {
-                        throw new ParsingException("Number format exception: invalid hex digit '" + (char) c + "' in unicode escape sequence");
-                    }
-                }
-
-                return result;
-
-            case 't':
-                return '\t';
-
-            case 'b':
-                return '\b';
-
-            case 'n':
-                return '\n';
-
-            case 'r':
-                return '\r';
-
-            case 'f':
-                return '\f';
-
-            // // fall-through
-            // case '\'':
-            // case '"':
-            // case '\\':
-            default:
-                return (char) escaped;
-        }
-    }
-
-    /**
-     * Refills the read buffer while an escape sequence is being decoded.
-     *
-     * <p>Every caller of {@link #readEscapeCharacter()} has already moved the text that precedes the backslash
-     * into {@code cbuf} (via {@code saveToBuffer()}) or is in buffered mode. When an unquoted token starts with
-     * the escape, that text is empty and {@code nextChar} is still {@code 0}, so a plain {@link #refill()} would
-     * treat the partially consumed escape (for example the raw characters <code>&#92;u00</code>) as pending
-     * zero-copy token text and copy it into {@code cbuf} in front of the decoded character: the unquoted token
-     * <code>&#92;u0041</code> split by a buffer boundary read as <code>&#92;u00A</code> instead of {@code A}, or
-     * overran {@code cbuf}. The consumed escape characters are therefore dropped from the pending range before
-     * refilling. (A quoted string is not affected: its caller advances {@code nextChar} before decoding.)</p>
-     *
-     * @throws ParsingException if the pending token text must be copied into the token buffer and that buffer cannot grow
-     * @throws UncheckedIOException if refilling the input buffer from the underlying reader fails
-     */
-    private void refillWithinEscape() throws ParsingException, UncheckedIOException {
-        if (nextChar == 0) {
-            startIndexForText = strBeginIndex;
-        }
-
-        refill();
-    }
-
-    /**
-     * Refills the internal read buffer from the underlying reader.
-     *
-     * <p>Any pending zero-copy text (the range {@code [startIndexForText, strBeginIndex)}) is
-     * copied into {@code cbuf} first, so a token split across two reads is still contiguous.
-     * When there is no pending text and the read returns nothing (end of input), the text range
-     * is left as it is: it stays empty, so {@link #hasText()} is {@code false} at EOF.</p>
-     *
-     * @throws ParsingException if the pending token text must be copied into the token buffer and that buffer cannot grow
-     * @throws UncheckedIOException if refilling the input buffer from the underlying reader fails
-     */
-    protected void refill() throws ParsingException, UncheckedIOException {
-        if (strBeginIndex >= strEndIndex) {
+    protected boolean refill() throws ParsingException, UncheckedIOException {
+        if (!endOfInput && strBeginIndex >= strEndIndex) {
             if (nextChar == 0) {
                 endIndexForText = strBeginIndex;
 
@@ -582,16 +186,11 @@ class JsonStreamReader extends JsonStringReader {
             }
 
             try {
-                // A positive short read is immediately usable. Filling the whole buffer here can
-                // block a lazy stream even though a complete value has already arrived.
-                int n = reader.read(strValue, 0, strValue.length);
+                final int n = readChunk(reader, strValue, 0, strEndIndex == 0 && allowInitialStall);
 
-                if (n == 0) {
-                    // Match the previous helper's bounded retry for a non-progressing Reader.
-                    n = reader.read(strValue, 0, strValue.length);
-                }
-
-                if (n > 0) {
+                if (n <= 0) {
+                    endOfInput = true;
+                } else {
                     strBeginIndex = 0;
                     strEndIndex = n;
 
@@ -607,5 +206,7 @@ class JsonStreamReader extends JsonStringReader {
                 throw new UncheckedIOException(e);
             }
         }
+
+        return strBeginIndex < strEndIndex;
     }
 }

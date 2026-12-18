@@ -23,54 +23,60 @@ import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.Immutable;
+import com.landawn.abacus.util.MutableLong;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.cs;
 
 /**
- * Generic type handler for {@link Number} subclasses, providing common functionality
- * for numeric type handling including serialization, deserialization, and type conversions.
- * <p>
- * This handler is suitable for any {@link Number} subclass (including {@link java.math.BigDecimal}
- * and {@link java.math.BigInteger} as well as user-defined numeric types) that does not have a
- * dedicated {@link Type} implementation. It uses reflection to discover, in order:
+ * Default handler for a {@link Number} subclass without a dedicated handler.
+ * To parse nonempty text, it selects the first available creator in the following order.
  * <ol>
- *   <li>a public static factory method on the type class (such as {@code valueOf(String)}) that
- *       returns an instance of the type;</li>
- *   <li>a public static method returning the type whose parameter matches the inferred numeric field type
- *       (with primitive/wrapper equivalence) - only when the class itself declares a non-static numeric field of a
- *       concrete type (not {@code Number});</li>
- *   <li>a public single-argument constructor accepting a {@code String}, then a numeric value;</li>
- *   <li>a unique public static numeric factory using a different representation, only when no earlier creator exists.
- *       Multiple such factories are ambiguous and are not selected.</li>
+ *   <li>A public static factory accepting a string, including inherited factories. Names are
+ *       tried in the order {@code valueOf}, {@code of}, {@code create}, {@code parse}.</li>
+ *   <li>A public static factory declared on the class with a parameter compatible with the
+ *       class's own numeric field, treating primitives and their wrappers alike. Fields named
+ *       {@code value} or {@code val} have priority. A field of type {@code Number} cannot
+ *       select this factory.</li>
+ *   <li>A public constructor accepting a string, then one accepting a numeric value.</li>
+ *   <li>A single public static numeric factory declared on the class using a different
+ *       representation. Multiple such factories are ambiguous.</li>
  * </ol>
- * Copy factories and constructors whose parameter is the handled class itself are excluded: they
- * require an existing instance and cannot construct one from text. If none of the supported creators
- * is found, {@link #valueOf(String)} throws
- * {@link UnsupportedOperationException} when called with a non-empty input.
- * The selected creator's parameter type parses the text; numeric arguments are not obtained by narrowing a
- * value parsed using the backing field type.
- * A factory or constructor whose parameter is {@link Number} itself is never selected, at any of these steps,
- * because its default type handler cannot construct a value from text; such a creator must not hide a usable one.
- * Likewise a selected creator whose parameter is another {@code Number} class that cannot create a value from text
- * (it has no creator, or its creator needs this class, as with mutually constructible classes {@code A(B)} and
- * {@code B(A)}) gives way to a public constructor taking a standard numeric type (a primitive or wrapper,
- * {@code BigInteger} or {@code BigDecimal}) when the class declares one; without one, a creator whose parameter class
- * was still being resolved resolves that parameter's handler when first called.
- * Constructors of a non-static nested, local or anonymous class whose compiled parameters include an enclosing
- * instance or captured variables are not used.
+ * Copy creators, parameters of type {@link Number} itself and constructors with compiler-added
+ * arguments for captured variables or enclosing instances are excluded. Each numeric argument
+ * is parsed by its own type handler.
+ *
+ * <p>If the selected argument has no text parser or introduces a cycle, the handler looks for
+ * a constructor taking a standard numeric type (a primitive, wrapper, {@link BigInteger}
+ * or {@link BigDecimal}), followed by a string constructor. Pending resolutions stay local
+ * to the current lookup. If no usable creator exists, {@link #valueOf(String)} throws
+ * {@link UnsupportedOperationException} for nonempty input.</p>
  *
  * @param <T> the specific {@code Number} subclass this type handler manages
  */
 @SuppressWarnings("java:S2160")
 public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
+
+    /**
+     * The powers of ten from 1e0 to 1e22, every one of them exactly representable as a {@code double}.
+     */
+    private static final double[] EXACT_DOUBLE_POWERS_OF_TEN = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+            1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+
+    /**
+     * The powers of ten from 1e0 to 1e10, every one of them exactly representable as a {@code float}.
+     */
+    private static final float[] EXACT_FLOAT_POWERS_OF_TEN = { 1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f };
 
     private static final Function<String, ?> UNSUPPORTED_NUMBER_CREATOR = str -> {
         throw new UnsupportedOperationException("No public static method or constructor found in java.lang.Number to create a value from String");
@@ -78,13 +84,12 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
 
     private final Class<T> typeClass;
     private final Function<String, T> creator;
-    // Whether a factory method or constructor was selected (review 2026-11-26): false means valueOf(String) of a
-    // non-empty text throws UnsupportedOperationException. Read for a plain NumberType parameter only (the built-in
-    // subclasses parse text themselves).
-    private final boolean hasCreator;
-    // The Number classes, still being resolved when this handler was built, whose handlers its creator resolves
-    // when called (review 2026-11-26): a class among them must not use this handler as its own creator parameter.
-    private final Set<Class<?>> creatorDependencies;
+    // A selected creator is unusable if any argument in its chain has no text creator. Only
+    // plain NumberType parameters use this flag. Built-in subclasses parse text themselves.
+    private final boolean hasTextCreator;
+
+    // Each creator has a single argument. Its resolution can lead back to one active lookup.
+    private final Class<?> pendingCreator;
 
     /**
      * Constructs a {@link NumberType} with the specified type name and
@@ -119,7 +124,7 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
      * @param typeClass the class of the number type
      * @throws IllegalArgumentException if {@code typeClass} or {@code typeName} is {@code null}.
      */
-    @SuppressFBWarnings({ "REC_CATCH_EXCEPTION", "DE_MIGHT_IGNORE" })
+    @SuppressWarnings("unchecked")
     protected NumberType(final String typeName, final Class<?> typeClass) throws IllegalArgumentException {
         super(typeName);
         N.checkArgNotNull(typeClass, cs.typeClass);
@@ -128,140 +133,19 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
 
         if (typeClass == Number.class) {
             creator = (Function<String, T>) UNSUPPORTED_NUMBER_CREATOR;
-            hasCreator = false;
-            creatorDependencies = Set.of();
+            hasTextCreator = false;
+            pendingCreator = null;
             return;
         }
 
-        final Field[] fields = typeClass.getDeclaredFields();
-
-        final Class<Number> valueType = N.findFirst(fields, it -> Number.class.isAssignableFrom(ClassUtil.wrap(it.getType())) //
-                && !Modifier.isStatic(it.getModifiers()) //
-                && valueFieldNames.contains(it.getName()))
-                .or(() -> N.findFirst(fields, it -> Number.class.isAssignableFrom(ClassUtil.wrap(it.getType())) //
-                        && !Modifier.isStatic(it.getModifiers())))
-                .map(it -> (Class<Number>) it.getType())
-                .orElse(Number.class);
-
-        Method factoryMethod = null;
-
-        for (final String methodName : factoryMethodNames) {
-            try {
-                factoryMethod = typeClass.getMethod(methodName, String.class);
-
-                if (Modifier.isPublic(factoryMethod.getModifiers()) && Modifier.isStatic(factoryMethod.getModifiers())
-                        && typeClass.isAssignableFrom(factoryMethod.getReturnType())) {
-                    break;
-                } else {
-                    factoryMethod = null;
-                }
-            } catch (final Exception e) {
-                // ignore
-            }
-        }
-
-        // Step 2 needs a concrete numeric field type to match. Without one (no numeric instance field declared on the class,
-        // or one declared as Number) valueType is Number and every numeric factory would match - including one in different
-        // units (ofCents(long)) - ahead of the constructors and order-dependently; such factories are left to the
-        // unique-factory last resort below instead.
-        if (factoryMethod == null && valueType != Number.class) {
-            try {
-                final Method[] methods = typeClass.getDeclaredMethods();
-
-                // A Number parameter can never be parsed from text (its handler throws UnsupportedOperationException),
-                // so it is excluded here and below: otherwise it can hide a usable creator (below in the any-numeric
-                // constructor fallback).
-                factoryMethod = N.findFirst(methods, it -> Modifier.isPublic(it.getModifiers()) //
-                        && Modifier.isStatic(it.getModifiers()) //
-                        && typeClass.isAssignableFrom(it.getReturnType()) //
-                        && it.getParameterCount() == 1 //
-                        && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
-                        && it.getParameterTypes()[0] != Number.class //
-                        && ClassUtil.wrap(valueType).isAssignableFrom(ClassUtil.wrap(it.getParameterTypes()[0]))).orElse(null);
-
-            } catch (final Exception e) {
-                // ignore
-            }
-        }
-
-        Constructor<?> constructor = null;
-        // Fix (review 2026-11-26): the constructors of a capturing local class (or of any non-static nested class) take
-        // compiler-added parameters: a 0-arg source constructor compiled to (String val$x) is no String creator.
+        // A captured variable can look exactly like a public single-argument constructor.
         final boolean canUseConstructor = !Modifier.isAbstract(typeClass.getModifiers()) && !SingleValueType.hasCompilerAddedConstructorParameters(typeClass);
-
-        if (factoryMethod == null && canUseConstructor) {
-            try {
-                constructor = typeClass.getConstructor(String.class);
-                if (!Modifier.isPublic(constructor.getModifiers())) {
-                    constructor = null;
-                }
-            } catch (final Exception e) {
-                // ignore
-            }
-
-            if (constructor == null) {
-                try {
-                    final Constructor<?>[] constructors = typeClass.getDeclaredConstructors();
-
-                    if (valueType != Number.class) {
-                        constructor = N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                                && it.getParameterCount() == 1 //
-                                && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
-                                && it.getParameterTypes()[0] != Number.class //
-                                && valueType.isAssignableFrom(it.getParameterTypes()[0]))
-                                // Primitive/wrapper equivalence, as in step 2: a Double field with (float) and (double)
-                                // constructors must pick (double) whatever the declaration order, not the first numeric one.
-                                .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                                        && it.getParameterCount() == 1 //
-                                        && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
-                                        && it.getParameterTypes()[0] != Number.class //
-                                        && ClassUtil.wrap(valueType) == ClassUtil.wrap(it.getParameterTypes()[0])))
-                                .orElse(null);
-                    }
-
-                    if (constructor == null) {
-                        // Prefer standard primitive/wrapper/BigInteger/BigDecimal constructors over arbitrary Number
-                        // subclasses (which may themselves not be constructible from String).
-                        constructor = N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                                && it.getParameterCount() == 1 //
-                                && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
-                                && isStandardNumericType(it.getParameterTypes()[0]))
-                                .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                                        && it.getParameterCount() == 1 //
-                                        && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
-                                        && it.getParameterTypes()[0] != Number.class //
-                                        && Number.class.isAssignableFrom(ClassUtil.wrap(it.getParameterTypes()[0]))))
-                                .orElse(null);
-                    }
-                } catch (final Exception e) {
-                    // ignore
-                }
-            }
-        }
-
-        if (factoryMethod == null && constructor == null) {
-            // A differently represented factory is a last resort: it may encode different units from
-            // the text constructors (for example cents rather than dollars).
-            for (final Method method : typeClass.getDeclaredMethods()) {
-                if (Modifier.isPublic(method.getModifiers()) && Modifier.isStatic(method.getModifiers()) && typeClass.isAssignableFrom(method.getReturnType())
-                        && method.getParameterCount() == 1 && !typeClass.isAssignableFrom(method.getParameterTypes()[0])
-                        && method.getParameterTypes()[0] != Number.class && Number.class.isAssignableFrom(ClassUtil.wrap(method.getParameterTypes()[0]))) {
-                    if (factoryMethod != null) {
-                        factoryMethod = null;
-                        break;
-                    }
-
-                    factoryMethod = method;
-                }
-            }
-        }
-
-        Method fm = factoryMethod;
-        Constructor<?> cons = constructor;
-        final Class<?> paramClass = fm != null ? fm.getParameterTypes()[0] : (cons != null ? cons.getParameterTypes()[0] : null);
+        Executable selected = findCreator(typeClass, canUseConstructor);
+        final Class<?> paramClass = selected == null ? null : selected.getParameterTypes()[0];
         Type<?> resolvedParamType = null;
         boolean deferredParam = false;
-        Set<Class<?>> dependencies = Set.of();
+        boolean unusableArgument = false;
+        Class<?> dependency = null;
 
         // Track in-progress NumberType resolution to break cycles between mutually constructible Number subclasses.
         if (paramClass != null && paramClass != String.class) {
@@ -276,13 +160,8 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
             final boolean added = resolving.add(typeClass);
 
             try {
-                // Fix (review 2026-11-26): a creator whose parameter class was still being resolved on this thread (a cycle
-                // such as A(B) / B(A)) was replaced by an UnsupportedOperationException creator, and that cycle-poisoned
-                // handler was cached although usable (int) constructors existed. Now an unusable parameter (in a cycle,
-                // without a creator, or itself depending on this class) falls back to a standard numeric constructor; a
-                // cyclic one without that fallback resolves its parameter type when first called instead, so no
-                // cycle-dependent result is cached.
-                // (this class itself already being resolved further up: only a built-in numeric parameter is safe to resolve)
+                // A -> B -> A cannot publish a handler that depends on an unfinished argument.
+                // Re-entering this class is safe only for a standard numeric parameter.
                 final boolean cyclic = resolving.contains(paramClass) || (!added && !isStandardNumericType(paramClass));
                 boolean loopsBack = false;
                 boolean usable = !cyclic;
@@ -292,37 +171,36 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
 
                     if (resolvedParamType.getClass() == NumberType.class) {
                         final NumberType<?> paramNumberType = (NumberType<?>) resolvedParamType;
-                        loopsBack = paramNumberType.creatorDependencies.contains(typeClass);
-                        usable = paramNumberType.hasCreator && !loopsBack;
-                        dependencies = paramNumberType.creatorDependencies;
+                        dependency = paramNumberType.pendingCreator;
+                        loopsBack = dependency == typeClass;
+                        // The only usable overload in a longer cycle may be in the middle,
+                        // before the dependency reaches its starting class again.
+                        usable = paramNumberType.hasTextCreator && dependency == null;
                     }
                 }
 
                 if (!usable) {
-                    final Executable unusable = fm != null ? fm : cons;
-                    final Constructor<?> fallback = !canUseConstructor ? null
-                            : N.findFirst(typeClass.getDeclaredConstructors(), it -> !it.equals(unusable) && Modifier.isPublic(it.getModifiers()) //
-                                    && it.getParameterCount() == 1 //
-                                    && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
-                                    && isStandardNumericType(it.getParameterTypes()[0])).orElse(null);
+                    final Constructor<?> fallback = canUseConstructor ? findConstructor(typeClass, Number.class, selected) : null;
 
                     if (fallback != null) {
-                        fm = null;
-                        cons = fallback;
-                        resolvedParamType = Type.of(fallback.getParameterTypes()[0]);
-                        dependencies = Set.of();
+                        selected = fallback;
+                        final Class<?> parameter = fallback.getParameterTypes()[0];
+                        resolvedParamType = parameter == String.class ? null : Type.of(parameter);
+                        dependency = null;
                     } else if (cyclic) {
                         resolvedParamType = null;
                         deferredParam = true;
-                        dependencies = Set.of(paramClass);
+                        dependency = paramClass;
                     } else if (loopsBack) {
                         // the parameter's own creator needs this class: using it would recurse without end
-                        fm = null;
-                        cons = null;
+                        selected = null;
                         resolvedParamType = null;
-                        dependencies = Set.of();
+                        dependency = null;
+                    } else if (dependency == null) {
+                        // Retain the original argument parser so a direct call still reports the
+                        // unsupported leaf. An outer creator with a usable overload can avoid it.
+                        unusableArgument = true;
                     }
-                    // else: the parameter type has no creator; it reports that when called, as before
                 }
             } finally {
                 if (added) {
@@ -335,31 +213,178 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
             }
         }
 
-        final Method method = fm;
-        final Constructor<?> ctor = cons;
         final Type<?> parameterType = resolvedParamType;
         final Function<String, Object> argumentParser = parameterType != null ? parameterType::valueOf
                 : deferredParam ? str -> Type.of(paramClass).valueOf(str) : str -> str;
 
-        // The detected members are public, but a non-public declaring class (e.g. a private nested class) still
-        // denies reflective access from this library, so open them (as SingleValueType does for its detected members).
-        ClassUtil.setAccessibleQuietly(method, true);
-        ClassUtil.setAccessibleQuietly(ctor, true);
+        // Public members of a non-public declaring class still require reflective access.
+        ClassUtil.setAccessibleQuietly(selected, true);
+        hasTextCreator = !unusableArgument && selected != null;
+        pendingCreator = dependency;
 
-        hasCreator = method != null || ctor != null;
-        creatorDependencies = dependencies;
-        creator = method != null ? str -> (T) ClassUtil.invokeMethod(method, argumentParser.apply(str)) //
-                : (ctor != null ? str -> (T) ClassUtil.invokeConstructor(ctor, argumentParser.apply(str)) //
-                        : str -> {
-                            throw new UnsupportedOperationException(
-                                    "No public static method or constructor found in " + typeClass.getName() + " to create a value from String");
-                        });
+        if (selected instanceof Method method) {
+            creator = str -> (T) ClassUtil.invokeMethod(method, argumentParser.apply(str));
+        } else if (selected instanceof Constructor<?> constructor) {
+            creator = str -> (T) ClassUtil.invokeConstructor(constructor, argumentParser.apply(str));
+        } else {
+            creator = str -> {
+                throw new UnsupportedOperationException(
+                        "No public static method or constructor found in " + typeClass.getName() + " to create a value from String");
+            };
+        }
+    }
+
+    private static Executable findCreator(final Class<?> type, final boolean canUseConstructor) {
+        if (ClassUtil.isPrimitiveWrapper(type) && Number.class.isAssignableFrom(type)) {
+            // Each boxed numeric type has this factory. Avoid copying its full method table.
+            return ClassUtil.getDeclaredMethod(type, "valueOf", String.class);
+        }
+
+        final Method[] methods = type.getDeclaredMethods();
+        final Method stringFactory = findStringFactory(type, methods);
+        if (stringFactory != null) {
+            return stringFactory;
+        }
+
+        final Class<?> valueType = numericFieldType(type);
+        Method numericFactory = null;
+        boolean ambiguous = false;
+
+        for (final Method method : methods) {
+            if (!isFactory(type, method)) {
+                continue;
+            }
+
+            final Class<?> parameter = method.getParameterTypes()[0];
+            if (!isNumericParameter(type, parameter)) {
+                continue;
+            }
+
+            if (valueType != Number.class && ClassUtil.wrap(valueType).isAssignableFrom(ClassUtil.wrap(parameter))) {
+                return method;
+            }
+
+            ambiguous |= numericFactory != null;
+            numericFactory = method;
+        }
+
+        if (canUseConstructor) {
+            final Constructor<?> constructor = findConstructor(type, valueType, null);
+            if (constructor != null) {
+                return constructor;
+            }
+        }
+
+        // A differently represented factory can imply other units, such as cents.
+        // Only use it if no constructor was found and the choice is unambiguous.
+        return ambiguous ? null : numericFactory;
+    }
+
+    private static boolean isFactory(final Class<?> type, final Method method) {
+        return Modifier.isPublic(method.getModifiers()) && Modifier.isStatic(method.getModifiers()) && method.getParameterCount() == 1
+                && type.isAssignableFrom(method.getReturnType());
+    }
+
+    private static Method findStringFactory(final Class<?> type, final Method[] declaredMethods) {
+        Method selected = null;
+        int bestRank = factoryMethodNames.size();
+
+        // A named factory may be inherited. Resolve closer declarations first but
+        // keep name priority across classes, e.g. inherited valueOf before local parse.
+        for (Class<?> owner = type; owner != null && owner != Number.class && owner != Object.class; owner = owner.getSuperclass()) {
+            for (final Method method : owner == type ? declaredMethods : owner.getDeclaredMethods()) {
+                if (!isFactory(type, method) || method.getParameterTypes()[0] != String.class) {
+                    continue;
+                }
+
+                final int rank = factoryMethodNames.indexOf(method.getName());
+                if (rank == 0) {
+                    return method;
+                }
+                if (rank > 0 && rank < bestRank) {
+                    bestRank = rank;
+                    selected = method;
+                }
+            }
+        }
+
+        return selected;
+    }
+
+    private static Class<?> numericFieldType(final Class<?> type) {
+        Class<?> first = null;
+        for (final Field field : type.getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) && Number.class.isAssignableFrom(ClassUtil.wrap(field.getType()))) {
+                if (valueFieldNames.contains(field.getName())) {
+                    return field.getType();
+                }
+                if (first == null) {
+                    first = field.getType();
+                }
+            }
+        }
+        return first == null ? Number.class : first;
+    }
+
+    private static boolean isNumericParameter(final Class<?> type, final Class<?> parameter) {
+        // A copy requires an existing instance, and Number itself has no text parser.
+        return parameter != Number.class && !type.isAssignableFrom(parameter) && Number.class.isAssignableFrom(ClassUtil.wrap(parameter));
+    }
+
+    private static Constructor<?> findConstructor(final Class<?> type, final Class<?> valueType, final Executable unusable) {
+        Constructor<?> text = null;
+        Constructor<?> exact = null;
+        Constructor<?> boxed = null;
+        Constructor<?> standard = null;
+        Constructor<?> numeric = null;
+
+        for (final Constructor<?> constructor : type.getDeclaredConstructors()) {
+            if (!Modifier.isPublic(constructor.getModifiers()) || constructor.getParameterCount() != 1 || constructor.equals(unusable)) {
+                continue;
+            }
+
+            final Class<?> parameter = constructor.getParameterTypes()[0];
+            if (parameter == String.class) {
+                if (unusable == null) {
+                    return constructor;
+                }
+                text = constructor;
+                continue;
+            }
+            if (!isNumericParameter(type, parameter)) {
+                continue;
+            }
+
+            if (exact == null && valueType != Number.class && valueType.isAssignableFrom(parameter)) {
+                exact = constructor;
+            } else if (boxed == null && ClassUtil.wrap(valueType) == ClassUtil.wrap(parameter)) {
+                boxed = constructor;
+            } else if (standard == null && isStandardNumericType(parameter)) {
+                standard = constructor;
+            } else if (numeric == null) {
+                numeric = constructor;
+            }
+        }
+
+        if (unusable != null) {
+            // During cycle recovery, keep the standard numeric fallback first.
+            // A String constructor hidden by an unusable factory is safe too.
+            return standard != null ? standard : text;
+        }
+        if (exact != null || boxed != null) {
+            return exact != null ? exact : boxed;
+        }
+        return standard != null ? standard : numeric;
     }
 
     private static final ThreadLocal<Set<Class<?>>> RESOLVING_NUMBER_CLASSES = new ThreadLocal<>();
 
+    final boolean hasPendingCreator() {
+        return pendingCreator != null;
+    }
+
     private static boolean isStandardNumericType(final Class<?> cls) {
-        final Class<?> wrapped = cls.isPrimitive() ? ClassUtil.wrap(cls) : cls;
+        final Class<?> wrapped = ClassUtil.wrapPrimitive(cls);
         return wrapped == Byte.class || wrapped == Short.class || wrapped == Integer.class || wrapped == Long.class || wrapped == Float.class
                 || wrapped == Double.class || wrapped == BigInteger.class || wrapped == BigDecimal.class;
     }
@@ -376,13 +401,9 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
 
     @Override
     public boolean isImmutable() {
-        final Class<?> cls = ClassUtil.wrap(javaType());
-
-        // NumberType is also the fallback for arbitrary user-defined Number subclasses. Unknown
-        // classes must be treated conservatively: being a Number (or even final) does not make the
-        // value immutable. Custom immutable numeric values can opt in through the marker interface.
-        return cls == Byte.class || cls == Short.class || cls == Integer.class || cls == Long.class || cls == Float.class || cls == Double.class
-                || cls == java.math.BigInteger.class || cls == java.math.BigDecimal.class || Immutable.class.isAssignableFrom(cls);
+        // Custom Number subclasses can be mutable even when final.
+        final Class<?> cls = javaType();
+        return isStandardNumericType(cls) || Immutable.class.isAssignableFrom(cls);
     }
 
     @Override
@@ -470,62 +491,156 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
         return (x == null) ? null : x.toString();
     }
 
+    // Look up the full grammar only on the slower path for invalid text, a type suffix or
+    // a valid value equal to the caller's rejection marker. A trailing F or D may be a hex digit.
+    static long parseIntegralFallback(final String text, final ToLongFunction<String> parse) {
+        final int last = text.length() - 1;
+
+        if (hasDecimalFloatingSuffix(text)) {
+            return parse.applyAsLong(text.substring(0, last));
+        }
+
+        try {
+            return parse.applyAsLong(text);
+        } catch (final NumberFormatException e) {
+            if (last > 0 && isNumericTypeSuffix(text.charAt(last)) && !isNumericTypeSuffix(text.charAt(last - 1))) {
+                return parse.applyAsLong(text.substring(0, last));
+            }
+
+            throw e;
+        }
+    }
+
+    // All accepted tokens have at most 18 digits. Defer exponents, suffixes, whitespace
+    // and longer tokens to each handler's full grammar, including its error diagnostics.
+    static double shortFloatingPoint(final String text, final boolean singlePrecision) {
+        return shortFloatingPoint(text, null, 0, text.length(), singlePrecision);
+    }
+
+    static double shortFloatingPoint(final char[] chars, final int offset, final int length, final boolean singlePrecision) {
+        if (chars == null || length <= 0 || offset < 0 || offset > chars.length - length) {
+            return Double.NaN;
+        }
+
+        return shortFloatingPoint(null, chars, offset, length, singlePrecision);
+    }
+
+    private static double shortFloatingPoint(final String text, final char[] chars, int start, final int length, final boolean singlePrecision) {
+        if (length == 0 || length > 18) {
+            return Double.NaN;
+        }
+
+        final int end = start + length;
+        final char first = text == null ? chars[start] : text.charAt(start);
+        if (first == '-' || first == '+') {
+            start++;
+        }
+
+        long significand = 0;
+        int point = -1;
+
+        for (int i = start; i < end; i++) {
+            final char ch = text == null ? chars[i] : text.charAt(i);
+
+            if (ch >= '0' && ch <= '9') {
+                significand = significand * 10 + (ch - '0');
+            } else if (ch == '.' && point < 0) {
+                point = i;
+            } else {
+                return Double.NaN;
+            }
+        }
+
+        if (start == end || (point >= 0 && start + 1 == end)) {
+            return Double.NaN;
+        }
+
+        final double magnitude = decimalMagnitude(significand, point < 0 ? 0 : point + 1 - end, singlePrecision);
+        return first == '-' ? -magnitude : magnitude; // Preserve negative zero.
+    }
+
+    // With both operands exactly representable at the target precision, one operation
+    // rounds exactly as the JDK decimal parser does. Evaluate the float expression before
+    // widening the result to avoid double rounding. NaN signals a required fallback.
+    static double decimalMagnitude(final long significand, final long scale, final boolean singlePrecision) {
+        if (singlePrecision) {
+            if (significand > (1L << 24) || scale < -10 || scale > 10) {
+                return Double.NaN;
+            }
+
+            return scale < 0 ? significand / EXACT_FLOAT_POWERS_OF_TEN[(int) -scale] : significand * EXACT_FLOAT_POWERS_OF_TEN[(int) scale];
+        }
+
+        if (significand > (1L << 53) || scale < -22 || scale > 22) {
+            return Double.NaN;
+        }
+
+        return scale < 0 ? significand / EXACT_DOUBLE_POWERS_OF_TEN[(int) -scale] : significand * EXACT_DOUBLE_POWERS_OF_TEN[(int) scale];
+    }
+
+    // Each concrete writer owns its zero representation, including precision and quoting.
+    // Reject a missing destination before reading mutable numbers or invoking user configuration.
+    static boolean writeNullNumberIfNeeded(final CharacterWriter writer, final boolean absent, final JsonXmlSerConfig<?> config) throws IOException {
+        Objects.requireNonNull(writer);
+
+        if (absent && (config == null || !config.isWriteNullNumberAsZero())) {
+            writer.write(NULL_CHAR_ARRAY);
+            return true;
+        }
+
+        return false;
+    }
+
     /**
      * Appends the string representation of a number to an {@link Appendable}.
      * Writes {@code "null"} when {@code x} is {@code null}; otherwise appends the result
      * of {@link #stringOf(Number)}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and also honors null-number substitution from the serialization config.
      *
      * @param appendable the target to write to
      * @param x the number value to append, may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        Objects.requireNonNull(appendable);
+        appendable.append(x == null ? NULL_STRING : stringOf(x));
     }
 
     /**
-     * Writes the character representation of a number to a {@link CharacterWriter} by delegating
-     * to {@link #appendTo(Appendable, Number)}.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. If {@code x} is {@code null} and the config requests
-     * {@code writeNullNumberAsZero}, it writes {@code 0}; otherwise a {@code null} value is written as {@code null}.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes a number using its text representation. A null number writes {@code null}, or {@code 0}
+     * when {@link JsonXmlSerConfig#isWriteNullNumberAsZero()} is enabled.
+     *
+     * <p>For a slot declared as {@link Number}, the default handler preserves the configured
+     * {@link JsonXmlSerConfig#isWriteLongAsString() string format} of {@link Long}, {@link AtomicLong}
+     * and {@link MutableLong}, the {@link JsonXmlSerConfig#isWriteBigDecimalAsPlain() plain format}
+     * of {@link BigDecimal}, and the string quotation of {@link Fraction}. For example, the fraction
+     * {@code 1/2} appears in a JSON array as {@code ["1/2"]}. Declare the target as {@code Fraction}
+     * to read that string back as a fraction.</p>
+     *
+     * <p>With a null configuration this method uses {@link #appendTo(Appendable, Number)}.</p>
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the number value to write, may be {@code null}
-     * @param config the serialization configuration controlling null-number substitution; may be {@code null}
+     * @param config the serialization configuration, or {@code null} for plain text
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
         if (x == null && config != null && config.isWriteNullNumberAsZero()) {
             writer.write('0');
+        } else if (x != null && config != null && typeClass == Number.class && getClass() == NumberType.class && hasSpecializedOutput(x.getClass())) {
+            // A Number slot otherwise loses the concrete writer's formatting. Restrict this dispatch
+            // to built-ins because an application writer can itself delegate to Type.of(Number.class).
+            Type.<Number> of(x.getClass()).serializeTo(writer, x, config);
         } else {
             appendTo(writer, x);
         }
+    }
+
+    private static boolean hasSpecializedOutput(final Class<?> cls) {
+        return cls == Long.class || cls == AtomicLong.class || cls == MutableLong.class || cls == BigDecimal.class || cls == Fraction.class;
     }
 }

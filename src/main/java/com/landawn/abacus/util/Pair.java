@@ -19,7 +19,6 @@ package com.landawn.abacus.util;
 import java.util.Map;
 import java.util.Objects;
 
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.u.Optional;
 
@@ -67,8 +66,7 @@ import com.landawn.abacus.util.u.Optional;
  *     </tr>
  *     <tr>
  *       <td>Field access</td>
- *       <td>Named getters/setters: {@link #left()}, {@link #right()},
- *           {@link #getKey()}, {@link #getValue()}</td>
+ *       <td>Read with {@link #left()} and {@link #right()}. Write with {@link #setLeft(Object)} and {@link #setRight(Object)}.</td>
  *       <td>Direct field access: {@code t._1}, {@code t._2}</td>
  *     </tr>
  *     <tr>
@@ -79,16 +77,16 @@ import com.landawn.abacus.util.u.Optional;
  *     </tr>
  *     <tr>
  *       <td>Functional/tuple API</td>
- *       <td>Minimal: {@code map}, {@code filter}, {@code accept}, {@code forEach} (overloads accept
- *           either the two elements or the pair as a whole)</td>
- *       <td>Rich: {@code accept(BiConsumer)}, {@code map(BiFunction)}, {@code filter(BiPredicate)},
+ *       <td>{@code map}, {@code filter} and {@code accept} take either both elements or the pair.
+ *           {@code forEach} visits each element in order.</td>
+ *       <td>{@code accept(BiConsumer)}, {@code map(BiFunction)}, {@code filter(BiPredicate)},
  *           {@code reversed()}, {@code toArray()}, plus integration with the
  *           {@link Tuple} hierarchy</td>
  *     </tr>
  *     <tr>
  *       <td>Hash/equals stability</td>
- *       <td>Hash code changes when elements are mutated — <b>do not use as a {@code HashMap} key
- *           or {@code HashSet} element while mutating</b></td>
+ *       <td>The hash code can change when an element changes. Keep the elements stable
+ *           while using this object as a map key or a set member.</td>
  *       <td>Stable only while the equality/hash state of both referenced elements remains unchanged</td>
  *     </tr>
  *     <tr>
@@ -101,8 +99,8 @@ import com.landawn.abacus.util.u.Optional;
  *   </tbody>
  * </table>
  *
- * <p>Conversion: use {@link #toTuple()} to obtain an immutable snapshot as a {@code Tuple2},
- * and {@link Tuple2#toPair()} to obtain a fresh mutable {@code Pair}.</p>
+ * <p>{@link #toTuple()} copies both references into a structurally immutable {@code Tuple2}.
+ * {@link Tuple2#toPair()} creates a fresh mutable {@code Pair}.</p>
  *
  * @param <L> the type of the left element.
  * @param <R> the type of the right element.
@@ -114,7 +112,6 @@ import com.landawn.abacus.util.u.Optional;
  * @see com.landawn.abacus.util.Tuple
  * @see com.landawn.abacus.util.Tuple.Tuple2
  */
-@SuppressFBWarnings("PA_PUBLIC_PRIMITIVE_ATTRIBUTE")
 public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     private L left; //NOSONAR
 
@@ -203,7 +200,7 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
         return new Pair<>(entry.getKey(), entry.getValue());
     }
 
-    private static final Pair<?, ?>[] EMPTY_ARRAY = new Pair[0];
+    private static final Pair<?, ?>[] EMPTY_ARRAY = new Pair<?, ?>[0];
 
     /**
      * Returns a type-safe empty array of Pair instances.
@@ -451,12 +448,10 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     /**
      * Conditionally sets the left element to the specified value.
      *
-     * <p>The given predicate is evaluated against the <em>current</em> left and right
-     * values of this pair. If the predicate returns {@code true}, the left element
-     * is updated to {@code newLeft}; otherwise this pair remains unchanged.</p>
-     *
-     * <p>The predicate is evaluated at most once. If it throws an exception,
-     * the left element is not modified and the exception is propagated.</p>
+     * <p>Evaluates the predicate once with the current left and right values.
+     * If it returns {@code true}, this method assigns {@code newLeft}. If it returns
+     * {@code false} or throws, the assignment is skipped. Changes the predicate
+     * makes directly are retained, and any exception propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -492,12 +487,10 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     /**
      * Conditionally sets the right element to the specified value.
      *
-     * <p>The given predicate is evaluated against the <em>current</em> left and right
-     * values of this pair. If the predicate returns {@code true}, the right element
-     * is updated to {@code newRight}; otherwise this pair remains unchanged.</p>
-     *
-     * <p>The predicate is evaluated at most once. If it throws an exception,
-     * the right element is not modified and the exception is propagated.</p>
+     * <p>Evaluates the predicate once with the current left and right values.
+     * If it returns {@code true}, this method assigns {@code newRight}. If it returns
+     * {@code false} or throws, the assignment is skipped. Changes the predicate
+     * makes directly are retained, and any exception propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -533,16 +526,11 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     /**
      * Conditionally sets both the left and right elements to the specified values.
      *
-     * <p>The given predicate is evaluated against the <em>current</em> left and right
-     * values of this pair. If the predicate returns {@code true}, both elements are
-     * updated to {@code newLeft} and {@code newRight} respectively. If the predicate
-     * returns {@code false}, this pair remains unchanged.</p>
+     * <p>Evaluates the predicate once with the current values. This method assigns all
+     * the new values only if the predicate returns {@code true}. Changes the predicate
+     * makes directly are retained, even if it throws. Any exception propagates.</p>
      *
-     * <p>From a single thread's perspective, the update of left and right is all-or-nothing:
-     * either both values are changed, or neither is. The predicate is evaluated at
-     * most once. If it throws an exception, neither element is modified and the
-     * exception is propagated. Note: this class is not thread-safe; the two field
-     * assignments are not atomic with respect to other threads.</p>
+     * <p>The assignments are sequential. Concurrent access requires external synchronization.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -572,8 +560,7 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
         N.checkArgNotNull(predicate, cs.predicate);
 
         if (predicate.test(left, right)) {
-            setLeft(newLeft);
-            setRight(newRight);
+            set(newLeft, newRight);
             return true;
         }
 
@@ -625,14 +612,11 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     }
 
     /**
-     * Converts this pair to an array of the specified type, storing the left element
-     * at index 0 and the right element at index 1. If the provided array has a length
-     * of at least 2, it is used directly; otherwise, a new array of the same type
-     * with length 2 is created.
-     *
-     * <p><b>Note:</b> Unlike {@link java.util.Collection#toArray(Object[])}, this method does
-     * <em>not</em> null-terminate the returned array when the supplied array has length &gt; 2;
-     * any elements at indices &gt;= 2 are left untouched.</p>
+     * Writes the pair elements in order, left then right. If {@code a} has at least
+     * 2 positions, the method reuses it and leaves any remaining positions unchanged.
+     * If a value cannot be stored, preceding positions have already been written.
+     * A smaller array is left untouched and the method allocates a new array of the same
+     * runtime type with length 2.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -658,10 +642,7 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
      * @throws ArrayStoreException if an element is incompatible with the runtime component type of {@code a}
      */
     public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-        if (a.length < 2) {
-            a = N.newArray(a.getClass().getComponentType(), 2);
-        }
-
+        a = Tuple.arrayForElements(a, 2);
         final Object[] result = a;
         result[0] = left;
         result[1] = right;
@@ -670,9 +651,8 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     }
 
     /**
-     * Performs the given action on each element of this pair.
-     * The consumer is called first with the left element, then with the right element.
-     * The consumer must be able to handle the types of both elements.
+     * Visits the left element and then the right element. If the first call changes the
+     * right element, the second call receives its new value. An exception stops the traversal.
      *
      * <p>Because the two elements may have unrelated types, the consumer must accept {@code Object}.
      * To process the pair with element-typed parameters, use {@link #accept(Throwables.BiConsumer)}
@@ -724,10 +704,9 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
      * // Prints "Age = 25"
      * }</pre>
      *
-     * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-     * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-     * and a multi-argument form fits this overload and {@link #accept(Throwables.Consumer)} equally, so the call is
-     * ambiguous and does not compile. Disambiguate with a cast, e.g.
+     * <p>An overloaded method reference can be ambiguous with
+     * {@link #accept(Throwables.Consumer)}. Use a two-argument lambda
+     * or cast the reference to the desired interface, for example
      * {@code (Throwables.BiConsumer<L, R, RuntimeException>) Foo::bar}.</p>
      *
      * @param <E> the type of exception that the action may throw.
@@ -789,10 +768,9 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
      * // fullName equals "John Doe"
      * }</pre>
      *
-     * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-     * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-     * and a multi-argument form fits this overload and {@link #map(Throwables.Function)} equally, so the call is
-     * ambiguous and does not compile. Disambiguate with a cast, e.g.
+     * <p>An overloaded method reference can be ambiguous with
+     * {@link #map(Throwables.Function)}. Use a two-argument lambda
+     * or cast the reference to the desired interface, for example
      * {@code (Throwables.BiFunction<L, R, U, RuntimeException>) Foo::bar}.</p>
      *
      * @param <U> the type of the result.
@@ -857,10 +835,9 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
      * // filtered2.isPresent() is false because 5 is not > 10
      * }</pre>
      *
-     * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-     * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-     * and a multi-argument form fits this overload and {@link #filter(Throwables.Predicate)} equally, so the call is
-     * ambiguous and does not compile. Disambiguate with a cast, e.g.
+     * <p>An overloaded method reference can be ambiguous with
+     * {@link #filter(Throwables.Predicate)}. Use a two-argument lambda
+     * or cast the reference to the desired interface, for example
      * {@code (Throwables.BiPredicate<L, R, RuntimeException>) Foo::bar}.</p>
      *
      * @param <E> the type of exception that the predicate may throw.
@@ -913,9 +890,9 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     }
 
     /**
-     * Converts this pair to a Tuple2 (2-element tuple).
-     * Tuples are similar to pairs but may provide different functionality
-     * or be required by certain APIs.
+     * Returns a new {@link Tuple2} containing the current left and right references.
+     * Reassigning a field in this pair leaves the tuple unchanged. Mutating a shared
+     * element is visible through both containers.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -931,12 +908,9 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     }
 
     /**
-     * Converts this pair to an immutable Map.Entry.
-     * The resulting entry cannot be modified - attempts to call setValue()
-     * on the returned entry will throw an UnsupportedOperationException.
-     *
-     * <p>This is useful when you need to pass the pair to APIs that expect
-     * Map.Entry objects but want to ensure the values cannot be modified.</p>
+     * Returns an immutable {@link Map.Entry} holding the current element references.
+     * {@link Map.Entry#setValue(Object)} on that entry throws {@link UnsupportedOperationException}.
+     * The key and value objects themselves can still be mutable.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1032,7 +1006,7 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
      * The hash code is computed as the XOR of the hash codes of the left and right elements.
      *
      * <p>Equal pairs (as determined by {@link #equals(Object)}) are guaranteed to have the same hash
-     * code. <b>A {@code Pair} is mutable, however, so its hash code changes when an element is
+     * code. <b>A {@code Pair} is mutable, however, so its hash code can change when an element is
      * replaced: do not mutate a pair while it is a key in a {@code HashMap} or an element of a
      * {@code HashSet}.</b> Use {@link #toTuple()} or {@link #toImmutableEntry()} for a snapshot whose
      * element references cannot be reassigned. The referenced elements must also retain stable equality
@@ -1090,10 +1064,9 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
      * pair4.equals(pair5);   // returns true
      * }</pre>
      *
-     * <p><b>Note:</b> Equality is defined against the {@link Map.Entry} interface, not against {@code Pair}
-     * specifically. Any {@code Map.Entry} with an equal key and value is considered equal,
-     * so {@code Pair.of(k, v).equals(Map.entry(k, v))} is {@code true}. A {@code Tuple2} (which
-     * is not a {@code Map.Entry}) is never equal to a {@code Pair}, even with the same elements.</p>
+     * <p>For non-null {@code k} and {@code v}, {@code Pair.of(k, v).equals(Map.entry(k, v))}
+     * is {@code true}. A {@code Tuple2} with those elements is a different type and does
+     * not implement {@code Map.Entry}.</p>
      *
      * @param obj the object to be compared for equality with this pair.
      * @return {@code true} if the specified object is equal to this pair, {@code false} otherwise.
@@ -1112,15 +1085,8 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
     }
 
     /**
-     * Returns a string representation of this pair.
-     * The string representation consists of the left and right elements
-     * enclosed in parentheses and separated by a comma and space.
-     *
-     * <p>The format is: {@code (left, right)}</p>
-     *
-     * <p>This parenthesized, comma-separated format is similar to Apache Commons Lang's
-     * {@code Pair.toString()}, but not character-identical: this implementation includes a space
-     * after the comma ({@code (left, right)}) whereas Commons Lang uses none ({@code (left,right)}).</p>
+     * Formats the elements as {@code (left, right)} using {@link N#toString(Object) N.toString}.
+     * A direct self-reference is displayed as {@code (this Pair)}. Indirect cycles are not detected.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1135,6 +1101,6 @@ public final class Pair<L, R> implements Map.Entry<L, R>, Mutable {
      */
     @Override
     public String toString() {
-        return "(" + N.toString(left) + ", " + N.toString(right) + ")"; // parenthesized, comma+space form (similar to Apache Commons Lang Pair, which uses no space)
+        return "(" + (left == this ? "(this Pair)" : N.toString(left)) + ", " + (right == this ? "(this Pair)" : N.toString(right)) + ")";
     }
 }

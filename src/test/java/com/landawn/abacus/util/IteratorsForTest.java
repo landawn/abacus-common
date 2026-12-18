@@ -1154,7 +1154,7 @@ public class IteratorsForTest extends IteratorsTestSupport {
         assertTrue(processed.contains(199));
     }
 
-    /** See {@link #testParallelForEachPropagatesCheckedExceptionUnwrapped()} - same rule, consumer-only overload. */
+    /** See {@link #testForEach_checkedExceptionPropagatesUnwrappedWhateverProcessThreadsIs()} - same rule, consumer-only overload. */
     @Test
     public void testForEachWithIterateOptions_parallelPropagatesCheckedExceptionUnwrapped() {
         final List<Iterator<Integer>> iters = Arrays.asList(Arrays.asList(1).iterator());

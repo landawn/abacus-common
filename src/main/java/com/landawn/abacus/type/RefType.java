@@ -20,7 +20,6 @@ import java.sql.PreparedStatement;
 import java.sql.Ref;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
@@ -37,7 +36,7 @@ import com.landawn.abacus.util.cs;
  *
  * <p>This type handler reads Ref values from ResultSets and binds them to PreparedStatements or CallableStatements.
  * {@link #stringOf(Ref)} dereferences the value with {@link Ref#getObject()} and formats the result with
- * {@link N#stringOf(Object)}, wrapping SQL failures in {@link UncheckedSQLException}; a JDBC value nested inside the
+ * {@link N#stringOf(Object) N.stringOf}, wrapping SQL failures in {@link UncheckedSQLException}; a JDBC value nested inside the
  * referenced object, such as a Struct attribute of a referenced Struct, is rejected with {@link ParsingException}
  * (see {@link #stringOf(Ref)}). The formatted value cannot recreate the database reference through
  * {@link #valueOf(String)}.</p>
@@ -64,8 +63,10 @@ import com.landawn.abacus.util.cs;
  * try (ResultSet rs = stmt.executeQuery("SELECT person_ref FROM employees WHERE id = 1")) {
  *     if (rs.next()) {
  *         Ref personRef = type.get(rs, 1);
- *         String baseTypeName = personRef.getBaseTypeName();
- *         Object referencedObject = personRef.getObject();
+ *         if (personRef != null) {
+ *             System.out.println(personRef.getBaseTypeName());
+ *             System.out.println(type.stringOf(personRef));
+ *         }
  *
  *         // Use the Ref while it is in scope
  *         try (PreparedStatement updateStmt = conn.prepareStatement("UPDATE employees SET person_ref = ? WHERE id = ?")) {
@@ -75,13 +76,7 @@ import com.landawn.abacus.util.cs;
  *         }
  *     }
  * }
- *
- * // Format the referenced object for display; this may access the database.
- * String str = type.stringOf(ref);
- * // Reconstructing the Ref from text is NOT supported.
- * // Ref ref = type.valueOf("string");   // Throws UnsupportedOperationException
  * }</pre>
- *
  */
 public class RefType extends AbstractType<Ref> {
 
@@ -151,7 +146,7 @@ public class RefType extends AbstractType<Ref> {
     }
 
     /**
-     * Reads the referenced object with {@link Ref#getObject()} and formats it with {@link N#stringOf(Object)}.
+     * Reads the referenced object with {@link Ref#getObject()} and formats it with {@link N#stringOf(Object) N.stringOf}.
      * The runtime type handler of the referenced object determines the text format; a referenced
      * {@link java.sql.Struct}, {@link java.sql.Array}, {@code Ref}, {@link java.sql.SQLXML} or {@link java.sql.RowId} is
      * formatted by its own handler. Values nested inside the referenced object are not formatted when they are JDBC
@@ -171,7 +166,8 @@ public class RefType extends AbstractType<Ref> {
      * @param x the Ref to dereference; may be {@code null}
      * @return the formatted referenced object, or {@code null} if {@code x} or the referenced object is null
      * @throws UncheckedSQLException if reading the referenced object fails; the original SQLException is retained as the cause
-     * @throws ParsingException if a nested value cannot be formatted: a value inside the referenced object that is a
+     * @throws ParsingException if dereferencing encounters a cycle, exceeds the container nesting limit,
+     *         or a nested value cannot be formatted: a value inside the referenced object that is a
      *         Struct, Array, Ref, SQLXML, RowId or Blob, or any other value the JSON serializer does not support
      * @throws UnsupportedOperationException if the referenced object itself is a {@link java.sql.Blob}, which its own
      *         handler cannot format
@@ -182,10 +178,14 @@ public class RefType extends AbstractType<Ref> {
             return null;
         }
 
+        // A Ref can point to another Ref. N.stringOf then re-enters this handler outside the JSON parser.
+        AbstractTupleType.enterMutableContainer(x, null);
         try {
             return N.stringOf(x.getObject());
-        } catch (SQLException e) {
+        } catch (final SQLException e) {
             throw new UncheckedSQLException(e);
+        } finally {
+            AbstractTupleType.exitMutableContainer(x);
         }
     }
 
@@ -214,27 +214,17 @@ public class RefType extends AbstractType<Ref> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is an instance of the {@link Ref} class handled by this type;
-     * otherwise the conversion is not supported.
-     * Unlike the inherited default, this method never serializes the value: {@code AbstractType.valueOf(Object)}
-     * renders {@code obj} with the handler registered for its own runtime class and feeds that text to
-     * {@link #valueOf(String)}, which always throws - so the caller's locator would be read for nothing.
+     * Accepts a compatible {@link Ref} without dereferencing it.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same {@link Ref} instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if {@code obj} is
-     *         {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public Ref valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("Ref cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "Ref");
     }
 
     /**
@@ -256,11 +246,12 @@ public class RefType extends AbstractType<Ref> {
      * @param columnIndex the 1-based index of the column to retrieve
      * @return the Ref value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}
      * @throws SQLException if a database access error occurs or the column index is invalid
      */
     @Override
     public Ref get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getRef(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getRef(columnIndex));
     }
 
     /**
@@ -282,11 +273,12 @@ public class RefType extends AbstractType<Ref> {
      * @param columnName the label of the column to retrieve (column name or alias)
      * @return the Ref value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}
      * @throws SQLException if a database access error occurs or the column label is not found
      */
     @Override
     public Ref get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getRef(columnName);
+        return Utils.jdbcValue(clazz, rs.getRef(columnName));
     }
 
     /**
@@ -339,8 +331,6 @@ public class RefType extends AbstractType<Ref> {
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Ref x) throws NullPointerException, SQLException {
-        // stmt.setRef(parameterName, x);
-
         statement.setObject(parameterName, x);
     }
 
@@ -355,18 +345,12 @@ public class RefType extends AbstractType<Ref> {
      * @throws NullPointerException if {@code appendable} is {@code null}
      * @throws IOException if writing to {@code appendable} fails
      * @throws UncheckedSQLException if reading the referenced object via {@link Ref#getObject()} fails
-     * @throws ParsingException if a nested value inside the referenced object cannot be formatted
+     * @throws ParsingException if dereferencing encounters a cycle, exceeds the container nesting limit, or a nested value inside the referenced object cannot be formatted
      * @throws UnsupportedOperationException if the referenced object itself cannot be formatted (for example a {@link java.sql.Blob})
      */
     @Override
     public void appendTo(final Appendable appendable, final Ref x) throws NullPointerException, IOException {
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -385,31 +369,11 @@ public class RefType extends AbstractType<Ref> {
      * @throws NullPointerException if {@code writer} is {@code null}
      * @throws IOException if writing to {@code writer} fails
      * @throws UncheckedSQLException if reading the referenced object via {@link Ref#getObject()} fails
-     * @throws ParsingException if a nested value inside the referenced object cannot be formatted
+     * @throws ParsingException if dereferencing encounters a cycle, exceeds the container nesting limit, or a nested value inside the referenced object cannot be formatted
      * @throws UnsupportedOperationException if the referenced object itself cannot be formatted (for example a {@link java.sql.Blob})
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Ref x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
-                }
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

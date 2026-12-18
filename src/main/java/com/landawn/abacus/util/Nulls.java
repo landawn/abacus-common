@@ -17,6 +17,7 @@
 package com.landawn.abacus.util;
 
 import java.util.Iterator;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.ListIterator;
 
@@ -24,36 +25,18 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
- * A small utility facade for selecting {@code null}-tolerant values that returns the chosen element
- * <em>directly</em> instead of wrapping it in an {@link com.landawn.abacus.util.u.Optional}.
+ * Selects a value from individual arguments, arrays, iterables or iterators. All methods return
+ * {@code null} for a missing or empty source.
  *
- * <p>This class groups two related families of helpers:</p>
- * <ul>
- *   <li><b>Non-{@code null} selection</b> &mdash; {@link #firstNonNull firstNonNull} /
- *       {@link #lastNonNull lastNonNull} scan two or three arguments, an array, an {@link Iterable}, or an
- *       {@link Iterator} and return the first (respectively last) element that is not {@code null}. They
- *       return {@code null} when every candidate is {@code null}, or when the source is {@code null} or
- *       empty.</li>
- *   <li><b>Positional first/last element</b> &mdash; {@link #firstElement firstElement} /
- *       {@link #lastElement lastElement} return the element at position&nbsp;0 (respectively the last
- *       position) of an array, {@link Iterable}, or {@link Iterator}, or {@code null} when the source
- *       is {@code null} or empty. Unlike {@code firstNonNull}/{@code lastNonNull}, they do <em>not</em>
- *       skip {@code null}: a present first/last element that happens to be {@code null} is returned as
- *       {@code null}, which is then indistinguishable from the "empty source" case.</li>
- * </ul>
+ * <p>{@link #firstNonNull(Iterator)} and {@link #lastNonNull(Iterator)} skip {@code null} elements.
+ * Their counterparts in {@link N} return a {@link com.landawn.abacus.util.u.Optional} that explicitly
+ * represents absence. Positional methods such as {@link #lastElement(Iterator)} preserve a selected
+ * {@code null}. Use {@link N#lastElement(Iterator)} to distinguish that value from an empty source.</p>
  *
- * <p><b>Relationship to {@link N}:</b> the {@link N} facade exposes same-named {@code firstNonNull} /
- * {@code lastNonNull} methods that return an {@link com.landawn.abacus.util.u.Optional Optional&lt;T&gt;},
- * which represents "no {@code non-null} element was found" explicitly as an empty optional. The methods
- * here use {@code null} as that absence sentinel for a terser, wrapper-free direct return; prefer them when
- * {@code null} simply means "absent" in your domain and an {@code Optional} would only add noise. Each
- * method links to its {@code N} counterpart via {@code @see}.</p>
- *
- * <p><b>Null-safety, exceptions, and thread-safety:</b> every method is {@code null}-safe &mdash; a
- * {@code null} array, {@link Iterable}, or {@link Iterator} yields {@code null} rather than throwing &mdash;
- * and each may return {@code null} (marked {@link MayReturnNull}). Iterable/iterator inputs are traversed
- * at most once, so single-use sources (such as a stream's iterator) are handled correctly. All methods are
- * {@link Beta @Beta}. The class holds no state, is therefore thread-safe, and cannot be instantiated.</p>
+ * <p>A single traversal suffices, including for single-use sources. Selecting a non-null value from
+ * {@link java.util.Collections#nCopies(int, Object)} takes constant time. A {@link Multiset} is
+ * searched by distinct entry. Both optimizations also apply to plain
+ * {@link ImmutableCollection#wrap(java.util.Collection)} views.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -73,13 +56,9 @@ public final class Nulls {
         // utility class
     }
 
-    // Moved from Iterables. These methods intentionally return the selected value directly.
     /**
      * Returns the first {@code non-null} element from the provided two elements.
      * If both are {@code null}, it returns {@code null}.
-     *
-     * <p>Note: the same-named {@link N#firstNonNull(Object, Object)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -92,7 +71,7 @@ public final class Nulls {
      * @param a the first element to evaluate.
      * @param b the second element to evaluate.
      * @return the first {@code non-null} element, or {@code null} if both are {@code null}.
-     * @see N#firstNonNull(Object, Object)
+     * @see N#firstNonNull(Object, Object) N.firstNonNull(Object, Object)
      */
     @MayReturnNull
     @Beta
@@ -103,9 +82,6 @@ public final class Nulls {
     /**
      * Returns the first {@code non-null} element from the provided three elements.
      * If all are {@code null}, it returns {@code null}.
-     *
-     * <p>Note: the same-named {@link N#firstNonNull(Object, Object, Object)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -120,7 +96,7 @@ public final class Nulls {
      * @param b the second element to evaluate.
      * @param c the third element to evaluate.
      * @return the first {@code non-null} element, or {@code null} if all are {@code null}.
-     * @see N#firstNonNull(Object, Object, Object)
+     * @see N#firstNonNull(Object, Object, Object) N.firstNonNull(Object, Object, Object)
      */
     @MayReturnNull
     @Beta
@@ -132,9 +108,6 @@ public final class Nulls {
      * Returns the first {@code non-null} element from the provided array of elements.
      * If the array is {@code null} or empty, or all elements are {@code null}, it returns {@code null}.
      *
-     * <p>Note: the same-named {@link N#firstNonNull(Object[])} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String result = Nulls.firstNonNull("a", "b", "c", "d");          // returns "a"
@@ -143,20 +116,20 @@ public final class Nulls {
      * String result4 = Nulls.firstNonNull(new String[0]);              // returns null
      * }</pre>
      *
-     * <p>Note: a call with exactly two or three arguments binds to the fixed-arity
-     * {@link #firstNonNull(Object, Object)} / {@link #firstNonNull(Object, Object, Object)} overloads
-     * rather than to this one; pass four or more arguments, or an explicit array, to select this method.</p>
+     * <p>Calls with two or three arguments select the fixed-arity
+     * {@link #firstNonNull(Object, Object)} / {@link #firstNonNull(Object, Object, Object)} overloads.
+     * To invoke this overload, pass four or more arguments or an explicit array.</p>
      *
      * @param <T> the type of the elements.
      * @param a the array of elements to evaluate.
      * @return the first {@code non-null} element, or {@code null} if the array is {@code null}, empty, or contains only {@code null} elements.
-     * @see N#firstNonNull(Object[])
+     * @see N#firstNonNull(Object[]) N.firstNonNull(Object[])
      */
     @MayReturnNull
     @Beta
     @SafeVarargs
     public static <T> T firstNonNull(final T... a) {
-        if (N.isEmpty(a)) {
+        if (a == null) {
             return null;
         }
 
@@ -173,9 +146,6 @@ public final class Nulls {
      * Returns the first {@code non-null} element from the provided iterable.
      * If the iterable is {@code null} or empty, or all elements are {@code null}, it returns {@code null}.
      *
-     * <p>Note: the same-named {@link N#firstNonNull(Iterable)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<String> list = Arrays.asList(null, null, "first", "second");
@@ -190,8 +160,8 @@ public final class Nulls {
      * @param <T> the type of the elements.
      * @param c the iterable of elements to evaluate.
      * @return the first {@code non-null} element, or {@code null} if the iterable is {@code null}, empty, or contains only {@code null} elements.
-     * @see N#firstNonNull(Iterable)
-     * @see N#firstNonNullOrDefault(Iterable, Object)
+     * @see N#firstNonNull(Iterable) N.firstNonNull(Iterable)
+     * @see N#firstNonNullOrDefault(Iterable, Object) N.firstNonNullOrDefault(Iterable, Object)
      */
     @MayReturnNull
     @Beta
@@ -200,12 +170,11 @@ public final class Nulls {
         // loop below would then call it a second time, breaking single-use iterables (stream::iterator).
         if (c == null) {
             return null;
+        } else if (c instanceof List<? extends T> list && CommonUtil.isCopiesList(list)) {
+            return list.isEmpty() ? null : list.getFirst();
         }
 
-        // Index fast path (no iterator allocation), limited to the lists InternalUtil.isIndexReadable allows, for
-        // which reading by index is indistinguishable from iterating. Every other Iterable - including other
-        // RandomAccess lists such as CopyOnWriteArrayList, and ArrayList subclasses, which may override
-        // iterator() - is read through its iterator.
+        // Preserve the iterator semantics of lists such as CopyOnWriteArrayList and user subclasses.
         if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
             for (int i = 0, size = list.size(); i < size; i++) {
                 final T e = list.get(i);
@@ -218,21 +187,27 @@ public final class Nulls {
             return null;
         }
 
-        for (final T e : c) {
-            if (e != null) {
-                return e;
-            }
+        return firstNonNull(selectionIterator(c));
+    }
+
+    // Repetition cannot affect first/last selection. Plain immutable views preserve the run order.
+    static <T> Iterator<T> selectionIterator(final Iterable<T> c) {
+        final Iterable<T> source = CommonUtil.occurrenceSource(c);
+        if (source instanceof Multiset<T> counts) {
+            return counts.distinctIterator();
+        } else if (source instanceof List<T> list && CommonUtil.isCopiesList(list)) {
+            return list.isEmpty() ? ObjIterator.empty() : ObjIterator.just(list.getFirst());
         }
 
-        return null;
+        return source.iterator();
     }
 
     /**
      * Returns the first {@code non-null} element from the provided iterator.
      * If the iterator is {@code null} or empty, or all elements are {@code null}, it returns {@code null}.
      *
-     * <p>Note: the same-named {@link N#firstNonNull(Iterator)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
+     * <p>Consumes the iterator through the first non-null value, leaving subsequent elements unread.
+     * Exhausts the iterator if all elements are null.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -243,8 +218,8 @@ public final class Nulls {
      * @param <T> the type of the elements.
      * @param iterator the iterator of elements to evaluate.
      * @return the first {@code non-null} element, or {@code null} if the iterator is {@code null}, empty, or yields only {@code null} elements.
-     * @see N#firstNonNull(Iterator)
-     * @see N#firstNonNullOrDefault(Iterator, Object)
+     * @see N#firstNonNull(Iterator) N.firstNonNull(Iterator)
+     * @see N#firstNonNullOrDefault(Iterator, Object) N.firstNonNullOrDefault(Iterator, Object)
      */
     @MayReturnNull
     @Beta
@@ -253,11 +228,16 @@ public final class Nulls {
             return null;
         }
 
-        T e = null;
-
         while (iterator.hasNext()) {
-            if ((e = iterator.next()) != null) {
+            final long copies = iterator instanceof ImmutableIterator<?> cursor ? cursor.repeatedPrefixSize() : -1;
+            final T e = iterator.next();
+            if (e != null) {
                 return e;
+            }
+
+            // Only skip the rest of this run after proving it contains nulls.
+            if (copies > 1) {
+                Iterators.advance(iterator, copies - 1);
             }
         }
 
@@ -267,9 +247,6 @@ public final class Nulls {
     /**
      * Returns the last {@code non-null} element from the provided two elements.
      * If both are {@code null}, it returns {@code null}.
-     *
-     * <p>Note: the same-named {@link N#lastNonNull(Object, Object)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -282,7 +259,7 @@ public final class Nulls {
      * @param a the first element to evaluate.
      * @param b the second element to evaluate.
      * @return the last {@code non-null} element, or {@code null} if both are {@code null}.
-     * @see N#lastNonNull(Object, Object)
+     * @see N#lastNonNull(Object, Object) N.lastNonNull(Object, Object)
      */
     @MayReturnNull
     @Beta
@@ -293,9 +270,6 @@ public final class Nulls {
     /**
      * Returns the last {@code non-null} element from the provided three elements.
      * If all are {@code null}, it returns {@code null}.
-     *
-     * <p>Note: the same-named {@link N#lastNonNull(Object, Object, Object)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -310,7 +284,7 @@ public final class Nulls {
      * @param b the second element to evaluate.
      * @param c the third element to evaluate.
      * @return the last {@code non-null} element, or {@code null} if all are {@code null}.
-     * @see N#lastNonNull(Object, Object, Object)
+     * @see N#lastNonNull(Object, Object, Object) N.lastNonNull(Object, Object, Object)
      */
     @MayReturnNull
     @Beta
@@ -322,9 +296,6 @@ public final class Nulls {
      * Returns the last {@code non-null} element from the provided array of elements.
      * If the array is {@code null} or empty, or all elements are {@code null}, it returns {@code null}.
      *
-     * <p>Note: the same-named {@link N#lastNonNull(Object[])} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String result = Nulls.lastNonNull("a", "b", "c", "d");          // returns "d"
@@ -333,26 +304,27 @@ public final class Nulls {
      * String result4 = Nulls.lastNonNull(new String[0]);              // returns null
      * }</pre>
      *
-     * <p>Note: a call with exactly two or three arguments binds to the fixed-arity
-     * {@link #lastNonNull(Object, Object)} / {@link #lastNonNull(Object, Object, Object)} overloads
-     * rather than to this one; pass four or more arguments, or an explicit array, to select this method.</p>
+     * <p>Calls with two or three arguments select the fixed-arity
+     * {@link #lastNonNull(Object, Object)} / {@link #lastNonNull(Object, Object, Object)} overloads.
+     * To invoke this overload, pass four or more arguments or an explicit array.</p>
      *
      * @param <T> the type of the elements.
      * @param a the array of elements to evaluate.
      * @return the last {@code non-null} element, or {@code null} if the array is {@code null}, empty, or contains only {@code null} elements.
-     * @see N#lastNonNull(Object[])
+     * @see N#lastNonNull(Object[]) N.lastNonNull(Object[])
      */
     @MayReturnNull
     @Beta
     @SafeVarargs
     public static <T> T lastNonNull(final T... a) {
-        if (N.isEmpty(a)) {
+        if (a == null) {
             return null;
         }
 
         for (int i = a.length - 1; i >= 0; i--) {
-            if (a[i] != null) {
-                return a[i];
+            final T e = a[i];
+            if (e != null) {
+                return e;
             }
         }
 
@@ -362,9 +334,6 @@ public final class Nulls {
     /**
      * Returns the last {@code non-null} element from the provided iterable.
      * If the iterable is {@code null} or empty, or all elements are {@code null}, it returns {@code null}.
-     *
-     * <p>Note: the same-named {@link N#lastNonNull(Iterable)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -377,82 +346,20 @@ public final class Nulls {
      * @param <T> the type of the elements.
      * @param c the iterable of elements to evaluate.
      * @return the last {@code non-null} element, or {@code null} if the iterable is {@code null}, empty, or contains only {@code null} elements.
-     * @see N#lastNonNull(Iterable)
-     * @see N#lastNonNullOrDefault(Iterable, Object)
+     * @see N#lastNonNull(Iterable) N.lastNonNull(Iterable)
+     * @see N#lastNonNullOrDefault(Iterable, Object) N.lastNonNullOrDefault(Iterable, Object)
      */
     @MayReturnNull
     @Beta
     public static <T> T lastNonNull(final Iterable<? extends T> c) {
-        // Null check only: N.isEmpty would call c.iterator() for non-Collection iterables, and the
-        // fallback below would then call it a second time, breaking single-use iterables.
-        if (c == null) {
-            return null;
-        }
-
-        // Bug fix: the get(i) loop is used only for the lists InternalUtil.isIndexReadable allows. It used to be
-        // taken for every RandomAccess list, so a CopyOnWriteArrayList (or a wrapper around one) shrunk by another
-        // thread threw IndexOutOfBoundsException from get(i).
-        if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
-            for (int i = list.size() - 1; i >= 0; i--) {
-                final T e = list.get(i);
-
-                if (e != null) {
-                    return e;
-                }
-            }
-
-            return null;
-        }
-
-        final Iterator<T> descendingIterator = N.getDescendingIteratorIfPossible(c);
-
-        if (descendingIterator != null) {
-            T next = null;
-
-            while (descendingIterator.hasNext()) {
-                if ((next = descendingIterator.next()) != null) {
-                    return next;
-                }
-            }
-
-            return null;
-        }
-
-        // Non-Deque Lists (including CopyOnWriteArrayList and unmodifiable/subList views over LinkedList) are skipped
-        // by getDescendingIteratorIfPossible so they can be walked from their tail via listIterator(size) here.
-        if (c instanceof List<? extends T> list) {
-            ListIterator<? extends T> iter = null;
-
-            try {
-                iter = list.listIterator(list.size());
-            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
-                // IndexOutOfBoundsException: the list shrank between size() and listIterator(int).
-                // UnsupportedOperationException: a hand-written List without listIterator(int).
-                // Either way: use the forward scan below.
-            }
-
-            if (iter != null) {
-                while (iter.hasPrevious()) {
-                    final T e = iter.previous();
-
-                    if (e != null) {
-                        return e;
-                    }
-                }
-
-                return null;
-            }
-        }
-
-        return lastNonNull(c.iterator());
+        return lastOrDefault(c, null, true);
     }
 
     /**
      * Returns the last {@code non-null} element from the provided iterator.
      * If the iterator is {@code null} or empty, or all elements are {@code null}, it returns {@code null}.
      *
-     * <p>Note: the same-named {@link N#lastNonNull(Iterator)} returns an {@code Optional<T>} instead;
-     * this method returns the element itself and yields {@code null} when no {@code non-null} element exists.</p>
+     * <p>Consumes the iterator fully, including any trailing nulls.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -463,37 +370,19 @@ public final class Nulls {
      * @param <T> the type of the elements.
      * @param iterator the iterator of elements to evaluate.
      * @return the last {@code non-null} element, or {@code null} if the iterator is {@code null}, empty, or yields only {@code null} elements.
-     * @see N#lastNonNull(Iterator)
-     * @see N#lastNonNullOrDefault(Iterator, Object)
+     * @see N#lastNonNull(Iterator) N.lastNonNull(Iterator)
+     * @see N#lastNonNullOrDefault(Iterator, Object) N.lastNonNullOrDefault(Iterator, Object)
      */
     @MayReturnNull
     @Beta
     public static <T> T lastNonNull(final Iterator<? extends T> iterator) {
-        if (iterator == null) {
-            return null;
-        }
-
-        T e = null;
-        T lastNonNull = null;
-
-        while (iterator.hasNext()) {
-            if ((e = iterator.next()) != null) {
-                lastNonNull = e;
-            }
-        }
-
-        return lastNonNull;
+        return lastOrDefault(iterator, null, true);
     }
 
     /**
      * Returns the first element of the provided array.
      *
-     * <p>If the array is {@code null} or empty, this method returns {@code null}. A present first
-     * element may itself be {@code null}, in which case {@code null} is returned and is
-     * indistinguishable from the empty-array case.</p>
-     *
-     * <p>Unlike {@link #firstNonNull(Object[])}, this method does <em>not</em> skip leading
-     * {@code null} elements; it always returns the element at index&nbsp;0.</p>
+     * A leading {@code null} and an empty or missing array all yield {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -507,28 +396,18 @@ public final class Nulls {
      * @param a the array to read.
      * @return the first element, which may itself be {@code null}, or {@code null} if the array is {@code null} or empty.
      * @see #firstNonNull(Object[])
-     * @see N#firstOrNullIfEmpty(Object[])
+     * @see N#firstOrNullIfEmpty(Object[]) N.firstOrNullIfEmpty(Object[])
      */
     @MayReturnNull
     @Beta
     public static <T> T firstElement(final T[] a) {
-        if (N.isEmpty(a)) {
-            return null;
-        }
-
-        return a[0];
+        return a == null || a.length == 0 ? null : a[0];
     }
 
     /**
      * Returns the first element of the provided iterable.
      *
-     * <p>If the iterable is {@code null} or empty, this method returns {@code null}. A present
-     * first element may itself be {@code null}, in which case {@code null} is returned and is
-     * indistinguishable from the empty-iterable case.</p>
-     *
-     * <p>Unlike {@link #firstNonNull(Iterable)}, this method does <em>not</em> skip leading
-     * {@code null} elements; it always returns the element the iteration yields first. The iterable
-     * is traversed at most once.</p>
+     * A leading {@code null} and an empty or missing iterable all yield {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -541,7 +420,7 @@ public final class Nulls {
      * @param c the iterable to read.
      * @return the first element, which may itself be {@code null}, or {@code null} if the iterable is {@code null} or empty.
      * @see #firstNonNull(Iterable)
-     * @see N#firstOrNullIfEmpty(Iterable)
+     * @see N#firstOrNullIfEmpty(Iterable) N.firstOrNullIfEmpty(Iterable)
      */
     @MayReturnNull
     @Beta
@@ -554,20 +433,13 @@ public final class Nulls {
             return list.isEmpty() ? null : list.get(0);
         }
 
-        final Iterator<? extends T> iter = c.iterator();
-        return iter.hasNext() ? iter.next() : null;
+        return firstElement(c.iterator());
     }
 
     /**
      * Returns the first element of the provided iterator.
      *
-     * <p>If the iterator is {@code null} or empty, this method returns {@code null}. A present
-     * first element may itself be {@code null}, in which case {@code null} is returned and is
-     * indistinguishable from the empty-iterator case.</p>
-     *
-     * <p>Unlike {@link #firstNonNull(Iterator)}, this method does <em>not</em> skip leading
-     * {@code null} elements; it consumes and returns only the first element (advancing the iterator
-     * by at most one).</p>
+     * Consumes at most one element. A leading {@code null} and an empty or missing iterator all yield {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -580,7 +452,7 @@ public final class Nulls {
      * @param iterator the iterator to read.
      * @return the first element, which may itself be {@code null}, or {@code null} if the iterator is {@code null} or empty.
      * @see #firstNonNull(Iterator)
-     * @see N#firstOrNullIfEmpty(Iterator)
+     * @see N#firstOrNullIfEmpty(Iterator) N.firstOrNullIfEmpty(Iterator)
      */
     @MayReturnNull
     @Beta
@@ -591,12 +463,7 @@ public final class Nulls {
     /**
      * Returns the last element of the provided array.
      *
-     * <p>If the array is {@code null} or empty, this method returns {@code null}. A present last
-     * element may itself be {@code null}, in which case {@code null} is returned and is
-     * indistinguishable from the empty-array case.</p>
-     *
-     * <p>Unlike {@link #lastNonNull(Object[])}, this method does <em>not</em> skip trailing
-     * {@code null} elements; it always returns the element at the last index.</p>
+     * A trailing {@code null} and an empty or missing array all yield {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -610,27 +477,20 @@ public final class Nulls {
      * @param a the array to read.
      * @return the last element, which may itself be {@code null}, or {@code null} if the array is {@code null} or empty.
      * @see #lastNonNull(Object[])
-     * @see N#lastOrNullIfEmpty(Object[])
+     * @see N#lastOrNullIfEmpty(Object[]) N.lastOrNullIfEmpty(Object[])
      */
     @MayReturnNull
     @Beta
     public static <T> T lastElement(final T[] a) {
-        return N.isEmpty(a) ? null : a[a.length - 1];
+        return a == null || a.length == 0 ? null : a[a.length - 1];
     }
 
     /**
      * Returns the last element of the provided iterable.
      *
-     * <p>If the iterable is {@code null} or empty, this method returns {@code null}. A present last
-     * element may itself be {@code null}, in which case {@code null} is returned and is
-     * indistinguishable from the empty-iterable case.</p>
-     *
-     * <p>Unlike {@link #lastNonNull(Iterable)}, this method does <em>not</em> skip trailing
-     * {@code null} elements. A {@code List} (via index access or {@code listIterator(size)}), an iterable
-     * that exposes a public {@code descendingIterator()} (a {@code Deque} or a {@code NavigableSet}, for
-     * example), or any other {@code SequencedCollection} (a {@code LinkedHashSet} or a
-     * {@code LinkedHashMap} view, read through {@code reversed()}), is read from its tail; any other
-     * iterable is traversed once to its end.</p>
+     * A trailing {@code null} and an empty or missing iterable all yield {@code null}.
+     * Uses the tail of a list, a descending iterator or a reversed view when available.
+     * Otherwise traverses the iterable once in encounter order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -643,52 +503,80 @@ public final class Nulls {
      * @param c the iterable to read.
      * @return the last element, which may itself be {@code null}, or {@code null} if the iterable is {@code null} or empty.
      * @see #lastNonNull(Iterable)
-     * @see N#lastOrNullIfEmpty(Iterable)
+     * @see N#lastOrNullIfEmpty(Iterable) N.lastOrNullIfEmpty(Iterable)
      */
     @MayReturnNull
     @Beta
     public static <T> T lastElement(final Iterable<? extends T> c) {
+        return lastOrDefault(c, null, false);
+    }
+
+    @MayReturnNull
+    static <T> T lastOrDefault(final Iterable<? extends T> c, final T defaultValue, final boolean skipNulls) {
         if (c == null) {
-            return null;
+            return defaultValue;
         }
 
-        if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
-            final int size = list.size();
-            return size == 0 ? null : list.get(size - 1);
-        }
-
-        final Iterator<T> descendingIterator = N.getDescendingIteratorIfPossible(c);
-
-        if (descendingIterator != null) {
-            return descendingIterator.hasNext() ? descendingIterator.next() : null;
-        }
-
-        if (c instanceof List<? extends T> list) {
-            ListIterator<? extends T> iter = null;
-
-            try {
-                iter = list.listIterator(list.size());
-            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
-                // Fall back to forward iteration if the list shrank concurrently or lacks listIterator(int).
+        final Iterable<? extends T> source = CommonUtil.occurrenceSource(c);
+        if (source instanceof List<? extends T> list) {
+            if (CommonUtil.isCopiesList(list)) {
+                final T e = list.isEmpty() ? defaultValue : list.getFirst();
+                return skipNulls && e == null ? defaultValue : e;
             }
+
+            if (!skipNulls && list.getClass() == LinkedList.class) {
+                return list.isEmpty() ? defaultValue : list.getLast();
+            }
+
+            if (InternalUtil.isIndexReadable(list)) {
+                for (int i = list.size() - 1; i >= 0; i--) {
+                    final T e = list.get(i);
+                    if (!skipNulls || e != null) {
+                        return e;
+                    }
+                }
+
+                return defaultValue;
+            }
+        }
+
+        final Iterator<T> descending = CommonUtil.getDescendingIteratorIfPossible(source);
+        if (descending != null) {
+            if (!skipNulls) {
+                return descending.hasNext() ? descending.next() : defaultValue;
+            }
+
+            final T e = firstNonNull(descending);
+            return e == null ? defaultValue : e;
+        }
+
+        return lastByTraversal(source, defaultValue, skipNulls);
+    }
+
+    @MayReturnNull
+    private static <T> T lastByTraversal(final Iterable<? extends T> source, final T defaultValue, final boolean skipNulls) {
+        if (source instanceof List<? extends T> list) {
+            final ListIterator<? extends T> iter = CommonUtil.reverseCursor(list, list.size(), true);
 
             if (iter != null) {
-                return iter.hasPrevious() ? iter.previous() : null;
+                while (iter.hasPrevious()) {
+                    final T e = iter.previous();
+                    if (!skipNulls || e != null) {
+                        return e;
+                    }
+                }
+
+                return defaultValue;
             }
         }
 
-        return lastElement(c.iterator());
+        return lastOrDefault(selectionIterator(source), defaultValue, skipNulls);
     }
 
     /**
      * Returns the last element of the provided iterator.
      *
-     * <p>If the iterator is {@code null} or empty, this method returns {@code null}. A present last
-     * element may itself be {@code null}, in which case {@code null} is returned and is
-     * indistinguishable from the empty-iterator case.</p>
-     *
-     * <p>Unlike {@link #lastNonNull(Iterator)}, this method does <em>not</em> skip trailing
-     * {@code null} elements. It consumes the iterator fully.</p>
+     * Consumes the iterator fully. A trailing {@code null} and an empty or missing iterator all yield {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -701,19 +589,65 @@ public final class Nulls {
      * @param iterator the iterator to read.
      * @return the last element, which may itself be {@code null}, or {@code null} if the iterator is {@code null} or empty.
      * @see #lastNonNull(Iterator)
-     * @see N#lastOrNullIfEmpty(Iterator)
+     * @see N#lastOrNullIfEmpty(Iterator) N.lastOrNullIfEmpty(Iterator)
      */
     @MayReturnNull
     @Beta
     public static <T> T lastElement(final Iterator<? extends T> iterator) {
-        if (iterator == null || !iterator.hasNext()) {
-            return null;
+        return lastOrDefault(iterator, null, false);
+    }
+
+    @MayReturnNull
+    static <T> T lastOrDefault(final Iterator<? extends T> iterator, final T defaultValue, final boolean skipNulls) {
+        if (iterator == null) {
+            return defaultValue;
         }
 
-        T result;
+        if (iterator instanceof ImmutableIterator<? extends T> cursor) {
+            return lastFromBatches(cursor, defaultValue, skipNulls);
+        }
 
+        T result = defaultValue;
+        while (iterator.hasNext()) {
+            final T e = iterator.next();
+            if (!skipNulls || e != null) {
+                result = e;
+            }
+        }
+
+        return result;
+    }
+
+    @MayReturnNull
+    private static <T> T lastFromBatches(final ImmutableIterator<? extends T> iterator, final T defaultValue, final boolean skipNulls) {
+        if (!iterator.hasNext()) {
+            return defaultValue;
+        }
+
+        final boolean batched = Iterators.hasTailBatches(iterator);
+        if (batched && !skipNulls) {
+            final long fixed = iterator.fixedBatchSize();
+            if (fixed > 1) {
+                iterator.advanceBatch(fixed - 1);
+                return iterator.next();
+            }
+        }
+
+        T result = defaultValue;
         do {
-            result = iterator.next();
+            // A positional lookup can discard everything before the tail of a known cycle.
+            // A non-null lookup must also consider earlier values when that tail is null.
+            if (batched) {
+                final long count = skipNulls ? iterator.repeatedPrefixSize() : Iterators.tailPrefix(iterator, 1, 0);
+                if (count > 1) {
+                    Iterators.advance(iterator, count - 1);
+                }
+            }
+
+            final T e = iterator.next();
+            if (!skipNulls || e != null) {
+                result = e;
+            }
         } while (iterator.hasNext());
 
         return result;

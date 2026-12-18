@@ -1,5 +1,6 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,12 +12,60 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
 public class CommonUtilIsTest extends CommonUtilTestSupport {
+
+    @Test
+    public void testIsSortedChecksMultisetRunBoundariesBeyondSaturatedSize() {
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add("b", Integer.MAX_VALUE - 1);
+        values.add("c");
+        values.add("a");
+        final int[] comparisons = { 0 };
+        final Comparator<String> byName = (left, right) -> {
+            if (++comparisons[0] > 8) {
+                throw new AssertionError("Repeated comparisons expanded the first run");
+            }
+            return left.compareTo(right);
+        };
+
+        assertFalse(CommonUtil.isSorted(values, byName));
+        assertTrue(CommonUtil.isSorted(values, 0, Integer.MAX_VALUE, byName));
+        assertFalse(CommonUtil.isSorted(values, Integer.MAX_VALUE - 2, Integer.MAX_VALUE, byName.reversed()));
+
+        final Collection<String> wrapped = ImmutableCollection.wrap(values);
+        comparisons[0] = 0;
+        assertFalse(CommonUtil.isSorted(wrapped, byName));
+        assertTrue(CommonUtil.isSorted(wrapped, 0, Integer.MAX_VALUE, byName));
+        assertFalse(CommonUtil.isSorted(wrapped, Integer.MAX_VALUE - 2, Integer.MAX_VALUE, byName.reversed()));
+
+        final Multiset<String> nulls = new Multiset<>();
+        nulls.add(null, 3);
+        assertTrue(CommonUtil.isSorted(nulls, 1, 2, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> CommonUtil.isSorted(nulls, 1, 3, Comparator.naturalOrder()));
+    }
+
+    @Test
+    public void repeatedSortChecksPreserveComparatorCallsAndNullRejection() {
+        final Collection<Integer> repeated = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, 1));
+        assertTrue(N.isSorted(repeated));
+        assertTrue(N.isSorted(repeated, 1, Integer.MAX_VALUE, Comparator.reverseOrder()));
+        final int[] comparisons = { 0 };
+        assertTrue(N.isSorted(repeated, Integer.MAX_VALUE - 4, Integer.MAX_VALUE, (a, b) -> {
+            comparisons[0]++;
+            return Integer.compare(a, b);
+        }));
+        assertEquals(3, comparisons[0]);
+        final List<String> nulls = Collections.nCopies(3, null);
+        assertTrue(N.isSorted(nulls));
+        assertThrows(NullPointerException.class, () -> N.isSorted(nulls, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> N.isSorted(nulls, 1, 3, Comparator.reverseOrder()));
+    }
 
     @Test
     public void testIsBetween() {

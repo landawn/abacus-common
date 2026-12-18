@@ -20,6 +20,42 @@ import com.landawn.abacus.util.Tuple.Tuple3;
 public class TripleTest extends TestBase {
 
     @Test
+    public void conditionalAssignmentKeepsChangesMadeByTheCallback() {
+        final Triple<String, Integer, Boolean> triple = Triple.of("old", 1, true);
+        assertFalse(triple.setMiddleIf((left, middle, right) -> {
+            triple.setMiddle(2);
+            return false;
+        }, 3));
+        assertEquals(2, triple.middle());
+
+        final IllegalStateException failure = new IllegalStateException();
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> triple.setIf((left, middle, right) -> {
+            triple.setRight(false);
+            throw failure;
+        }, "replacement", 3, true)));
+        assertEquals(Triple.of("old", 2, false), triple);
+    }
+
+    @Test
+    public void forEachReadsEachElementWhenItsTurnArrives() {
+        final Triple<String, Integer, Boolean> triple = Triple.of("left", 1, true);
+        final List<Object> seen = new ArrayList<>();
+        triple.forEach(value -> {
+            seen.add(value);
+            triple.setMiddle(2);
+            triple.setRight(false);
+        });
+        assertEquals(List.of("left", 2, false), seen);
+    }
+
+    @Test
+    public void directSelfReferencesArePrintable() {
+        final Triple<Object, Object, Object> value = new Triple<>();
+        value.set(value, value, value);
+        org.junit.jupiter.api.Assertions.assertEquals("((this Triple), (this Triple), (this Triple))", value.toString());
+    }
+
+    @Test
     public void testOfAndAccessors() {
         Triple<String, Integer, Boolean> triple = Triple.of("Hello", 42, true);
         assertEquals("Hello", triple.left());
@@ -326,7 +362,11 @@ public class TripleTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> triple.filter((Throwables.Predicate<Triple<String, Integer, Boolean>, RuntimeException>) null));
 
         assertThrows(NullPointerException.class, () -> triple.toArray((Object[]) null));
-        assertThrows(ArrayStoreException.class, () -> triple.toArray(new String[3]));
+        final String[] target = { "old", "keep", "tail" };
+        assertThrows(ArrayStoreException.class, () -> triple.toArray(target));
+        assertEquals("Hello", target[0]);
+        assertEquals("keep", target[1]);
+        assertEquals("tail", target[2]);
 
         Triple<String, String, String> strTriple = Triple.of("A", "B", "C");
         String[] oversized = { "old0", "old1", "old2", "untouched" };

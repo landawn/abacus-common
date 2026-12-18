@@ -15,15 +15,20 @@
 package com.landawn.abacus.util;
 
 import java.lang.ref.WeakReference;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
-import java.util.Set;
+import java.util.Objects;
+import java.util.RandomAccess;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -39,9 +44,8 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -53,10 +57,9 @@ import com.landawn.abacus.util.Tuple.Tuple6;
 import com.landawn.abacus.util.Tuple.Tuple7;
 
 /**
- * A comprehensive utility class providing powerful methods for composing, combining, and managing multiple
- * {@link Future} objects in concurrent programming scenarios. This class offers sophisticated functionality
- * for coordinating already-started asynchronous operations, including result aggregation and
- * completion-order processing. Iterators returned by this class are intended for a single consumer.
+ * Coordinates already-started computations. Collection overloads take a snapshot in encounter order.
+ * {@code allOf} returns results in that order, {@code anyOf} returns the first observed success, and
+ * {@code iterate} exposes individual outcomes to a single consumer.
  * Iteration follows the order in which completion observers publish results, not necessarily the
  * original completion times: inputs already complete when registered and relay scheduling can
  * affect that order.
@@ -64,26 +67,7 @@ import com.landawn.abacus.util.Tuple.Tuple7;
  * are cancelled without cancelling the caller's input futures. Already-attached CompletableFuture callbacks
  * may remain registered until their inputs complete, but release the abandoned result queue and stop publishing.
  *
- * <p>The {@code Futures} utility addresses common challenges in concurrent programming by providing intuitive
- * methods for handling multiple asynchronous operations simultaneously. It bridges the gap between individual
- * Future objects and complex multi-future workflows, offering both simple combination operations and advanced
- * composition patterns that maintain type safety and provide comprehensive error handling.</p>
- *
- * <p><b>Key Features and Capabilities:</b></p>
- * <ul>
- *   <li><b>Future Composition:</b> Combine multiple futures using custom zip functions for flexible result processing</li>
- *   <li><b>Tuple Integration:</b> Seamless conversion of multiple futures into strongly-typed Tuple objects</li>
- *   <li><b>Result Coordination:</b> {@code allOf()} methods for collecting results in input order</li>
- *   <li><b>Successful Races:</b> {@code anyOf()} methods for processing the first success the aggregate observes</li>
- *   <li><b>Completion Iteration:</b> Iterator-based access to futures as they complete (in completion-observation order)</li>
- *   <li><b>Timeout Management:</b> every aggregate's {@code get(timeout, unit)} honours its budget (a two-function
- *       {@code compose} delegates it to the timeout function you supply), and {@code iterate()} accepts a total time
- *       budget for all results</li>
- *   <li><b>Error Handling:</b> Exception propagation, with failure aggregation for {@code anyOf()}</li>
- *   <li><b>Type Safety:</b> Strong generic typing maintained throughout all composition operations</li>
- * </ul>
- *
- * <p><b>{@code compose} vs {@code combine} (do not confuse):</b></p>
+ * <p><b>Choosing a callback</b></p>
  * <ul>
  *   <li><b>{@code compose(...)}:</b> the zip/action function receives the {@link Future} handles themselves
  *       (call {@code get()} inside when you need values). Use this for conditional retrieval, short-circuiting,
@@ -91,225 +75,67 @@ import com.landawn.abacus.util.Tuple.Tuple7;
  *   <li><b>{@code combine(...)}:</b> the action receives the <b>unwrapped result values</b> after the inputs
  *       complete (or packs them into a {@code Tuple}). Prefer this for ordinary map/aggregate of completed results.</li>
  * </ul>
- * <p>Many lambda shapes compile for both; picking the wrong family silently changes whether you work with futures or values.</p>
- *
- * <p><b>Design Philosophy:</b></p>
- * <ul>
- *   <li><b>Simplicity Over Complexity:</b> Intuitive API that handles complex concurrency patterns transparently</li>
- *   <li><b>Type Safety First:</b> Strong generic typing prevents runtime errors and improves code clarity</li>
- *   <li><b>Performance Optimized:</b> Efficient algorithms minimizing overhead in multi-future operations</li>
- *   <li><b>Error Resilience:</b> Robust exception handling with proper propagation and aggregation</li>
- *   <li><b>Input Snapshots:</b> Collection-based methods capture membership and iteration order when called</li>
- * </ul>
- *
- * <p><b>Primary Use Cases:</b></p>
- * <ul>
- *   <li><b>Microservice Integration:</b> Orchestrating multiple API calls in distributed systems</li>
- *   <li><b>Database Operations:</b> Coordinating parallel database queries and transactions</li>
- *   <li><b>File Processing:</b> Managing concurrent file I/O operations with result aggregation</li>
- *   <li><b>Web Service Composition:</b> Combining results from multiple web service endpoints</li>
- *   <li><b>Batch Processing:</b> Coordinating parallel processing of large datasets</li>
- *   <li><b>Real-time Analytics:</b> Processing streaming data from multiple concurrent sources</li>
- * </ul>
- *
- * <p><b>Method Categories:</b></p>
- * <ul>
- *   <li><b>Composition Methods:</b> {@code compose()} - Custom zip functions that operate on the {@code Future}
- *       objects themselves (calling {@code get()} within the zip function), with optional separate handling for
- *       {@code get(timeout, unit)}</li>
- *   <li><b>Combination Methods:</b> {@code combine()} - Combine the <i>completed results</i> of several futures,
- *       either into a {@code Tuple2}..{@code Tuple7} or via a supplied function</li>
- *   <li><b>Coordination Methods:</b> {@code allOf()}, {@code anyOf()} - Coordinate futures without starting their work</li>
- *   <li><b>Iteration Methods:</b> {@code iterate()} - Process futures as they complete with optional timeouts</li>
- *   <li><b>Tuple Methods:</b> Direct combination into Tuple2 through Tuple7 for structured results</li>
- * </ul>
  *
  * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
- * // Coordinate independently started operations and retrieve all results
- * Future<User> userFuture = userService.fetchUser(userId);
- * Future<List<Order>> ordersFuture = orderService.fetchOrders(userId);
- * Future<Profile> profileFuture = profileService.fetchProfile(userId);
+ * Future<String> name = CompletableFuture.completedFuture("Alice");
+ * Future<Integer> count = CompletableFuture.completedFuture(3);
  *
- * ContinuableFuture<List<Object>> allResults = Futures.allOf(userFuture, ordersFuture, profileFuture);
- * List<Object> results = allResults.get();   // returns [User, List<Order>, Profile]
+ * // Collect values in input order or keep the distinct result types in a tuple.
+ * List<Object> values = Futures.<Object>allOf(name, count).get();   // ["Alice", 3]
+ * Tuple2<String, Integer> pair = Futures.combine(name, count).get();
  *
- * // Structured result combination using Tuples
- * ContinuableFuture<Tuple3<User, List<Order>, Profile>> structuredResult =
- *     Futures.combine(userFuture, ordersFuture, profileFuture, Tuple::of);
- * Tuple3<User, List<Order>, Profile> data = structuredResult.get();
+ * // Ignore an earlier failure if another source succeeds.
+ * Future<String> missing = CompletableFuture.failedFuture(new IllegalStateException("offline"));
+ * String available = Futures.anyOf(missing, name).get();   // "Alice"
  *
- * // Redundant sources - use the first success the aggregate observes
- * Future<String> primaryAPI = callPrimaryService();
- * Future<String> backupAPI = callBackupService();
- * ContinuableFuture<String> firstResponse = Futures.anyOf(primaryAPI, backupAPI);
- *
- * // Process results as they complete
- * List<Future<ProcessingResult>> processingFutures = createProcessingTasks();
- * ObjIterator<ProcessingResult> completionIterator = Futures.iterate(processingFutures);
- * while (completionIterator.hasNext()) {
- *     ProcessingResult result = completionIterator.next();
- *     handleCompletedResult(result);
+ * // Process each result as it becomes available.
+ * ObjIterator<Integer> results = Futures.iterate(count, CompletableFuture.completedFuture(5));
+ * while (results.hasNext()) {
+ *     System.out.println(results.next());
  * }
  * }</pre>
- *
- * <p><b>Advanced Composition Examples:</b></p>
- * <pre>{@code
- * // Complex data aggregation workflow
- * public class DataAggregationService {
- *     public ContinuableFuture<AnalyticsReport> generateReport(String reportId) {
- *         Future<MetricsData> metricsFuture = metricsService.fetchMetrics(reportId);
- *         Future<UserData> userDataFuture = userService.fetchUserData(reportId);
- *         Future<EventData> eventDataFuture = eventService.fetchEvents(reportId);
- *
- *         return Futures.combine(metricsFuture, userDataFuture, eventDataFuture,
- *             (metrics, userData, events) -> {
- *                 return analyticsEngine.createReport(metrics, userData, events);
- *             });
- *     }
- * }
- *
- * // Timeout-aware batch processing
- * public class BatchProcessor {
- *     public List<ProcessingResult> processBatch(List<Task> tasks, long timeoutSeconds) {
- *         List<Future<ProcessingResult>> futures = tasks.stream()
- *             .map(task -> executor.submit(() -> processTask(task)))
- *             .collect(Collectors.toList());
- *
- *         List<ProcessingResult> results = new ArrayList<>();
- *         ObjIterator<ProcessingResult> iterator = Futures.iterate(futures,
- *             timeoutSeconds, TimeUnit.SECONDS);
- *
- *         while (iterator.hasNext()) {
- *             try {
- *                 results.add(iterator.next());
- *             } catch (RuntimeException e) {
- *                 logger.warn("Task failed", e);
- *                 results.add(ProcessingResult.failed(e.getMessage()));
- *             }
- *         }
- *
- *         return results;
- *     }
- * }
- *
- * // Custom transformation with error handling
- * public ContinuableFuture<CustomerDashboard> buildDashboard(String customerId) {
- *     Future<Customer> customerFuture = fetchCustomer(customerId);
- *     Future<List<Transaction>> transactionsFuture = fetchTransactions(customerId);
- *     Future<AccountSummary> summaryFuture = fetchAccountSummary(customerId);
- *
- *     return Futures.combine(Arrays.asList(customerFuture, transactionsFuture, summaryFuture),
- *         results -> {
- *             Customer customer = (Customer) results.get(0);
- *             List<Transaction> transactions = (List<Transaction>) results.get(1);
- *             AccountSummary summary = (AccountSummary) results.get(2);
- *
- *             return new CustomerDashboard(customer, transactions, summary);
- *         });
- * }
- * }</pre>
- *
- * <p><b>Tuple Integration Patterns:</b></p>
- * <ul>
- *   <li><b>Tuple2:</b> Combine two futures into a pair for simple dual-result operations</li>
- *   <li><b>Tuple3:</b> Three-way combination for triple-result scenarios (common in database operations)</li>
- *   <li><b>Tuple4-7:</b> Higher-arity combinations for complex multi-service orchestration</li>
- *   <li><b>Type Safety:</b> Maintain compile-time type checking across all tuple operations</li>
- * </ul>
- *
- * <p><b>Completion Iteration Features:</b></p>
- * <ul>
- *   <li><b>Completion-Observation Processing:</b> Handle results as soon as individual futures complete</li>
- *   <li><b>Timeout Support:</b> Prevent indefinite blocking with configurable timeout values</li>
- *   <li><b>Exception Isolation:</b> Continue processing remaining futures even if some fail</li>
- *   <li><b>Incremental Consumption:</b> outcomes are queued as they are observed and held until consumed</li>
- *   <li><b>Custom Transformation:</b> Apply functions to results during iteration</li>
- * </ul>
- *
- * <p><b>Error Handling and Exception Management:</b></p>
- * <ul>
- *   <li><b>Exception Propagation:</b> Automatic propagation of exceptions from constituent futures</li>
- *   <li><b>Aggregated Failures:</b> {@code anyOf()} reports the first failure with the others attached as suppressed</li>
- *   <li><b>Timeout Exceptions:</b> Clear timeout handling with TimeoutException propagation</li>
- *   <li><b>Cancellation Support:</b> Proper handling of cancelled futures in combination operations</li>
- * </ul>
  *
  * <p><b>Performance Characteristics:</b></p>
  * <ul>
- *   <li><b>Construction:</b> O(n) in the number of inputs for every aggregate (the inputs are copied into a private list)</li>
- *   <li><b>Memory Usage:</b> O(n) for captured input lists and completion-relay structures</li>
+ *   <li><b>Construction:</b> Capturing the input handles normally takes O(n) time and space.
+ *       A {@link Collections#nCopies(int, Object)} list needs only one handle and its repetition count.</li>
+ *   <li><b>Memory Usage:</b> Results and completion observers can still take O(n) space.
+ *       {@code anyOf} and {@code iterate} share one observer for a plain {@code CompletableFuture} or
+ *       {@code FutureTask} repeated by {@code nCopies}. Iteration still delivers one result per position.
+ *       Lazy mappings may produce a different result on each read and are observed separately.</li>
  *   <li><b>Thread Safety:</b> Aggregate state is isolated per call; completion observers may use shared thread-safe relay executors</li>
- *   <li><b>Completion Detection:</b> {@code isDone()}/{@code isCancelled()} scan the inputs linearly; {@code anyOf()} and
- *       {@code iterate()} observe completion through a {@code CompletableFuture} callback where the input is one, by reading a
- *       completed plain task inline, and otherwise through one <i>relay thread</i> per input that blocks in that input's
- *       {@code get()} - so a large fan-out of pending non-{@code CompletableFuture} inputs costs that many daemon threads
- *       while it is observed</li>
+ *   <li><b>Completion Detection:</b> {@code isDone()}/{@code isCancelled()} scan the inputs linearly.
+ *       {@code anyOf()} and {@code iterate()} register callbacks on {@code CompletableFuture} inputs, including
+ *       pending exact instances wrapped directly by {@link ContinuableFuture#wrap(Future)}. They read completed
+ *       plain tasks inline. Each remaining input needs one daemon relay thread blocked in {@code get()},
+ *       so a large fan-out of such inputs can occupy many threads.</li>
  *   <li><b>Iterator Behavior:</b> Results are consumed lazily, while all input futures are registered when the iterator is created</li>
- * </ul>
- *
- * <p><b>Thread Safety and Concurrency:</b></p>
- * <ul>
- *   <li><b>Static Methods:</b> Factory calls may submit observation tasks to shared thread-safe relay executors</li>
- *   <li><b>Input Contracts:</b> Operations delegate to input futures, whose own thread-safety guarantees still apply</li>
- *   <li><b>Iterators:</b> Returned iterators have mutable cursor state and should be consumed by one thread</li>
- *   <li><b>Aggregate State:</b> Each aggregate and iterator maintains its own completion state</li>
- *   <li><b>Executor Independence:</b> Works with any Executor implementation for flexible threading</li>
- * </ul>
- *
- * <p><b>Integration with Future Types:</b></p>
- * <ul>
- *   <li><b>CompletableFuture:</b> Full compatibility with Java 8+ CompletableFuture instances</li>
- *   <li><b>ContinuableFuture:</b> Native support for enhanced ContinuableFuture functionality</li>
- *   <li><b>ForkJoinTask:</b> Compatible with ForkJoinPool-based asynchronous operations</li>
- *   <li><b>ExecutorService Futures:</b> Works with any Future implementation from Executor submissions</li>
- *   <li><b>Custom Futures:</b> Accepts any object implementing the Future interface</li>
- * </ul>
- *
- * <p><b>Best Practices and Recommendations:</b></p>
- * <ul>
- *   <li>Use {@code allOf()} when you need all results before proceeding with computation</li>
- *   <li>Use {@code anyOf()} when the first observed successful completion is sufficient</li>
- *   <li>Use {@code iterate()} for processing results as they become available (stream-like processing)</li>
- *   <li>Prefer Tuple combinations for small, fixed numbers of futures (2-7 futures)</li>
- *   <li>Use collection-based methods for dynamic numbers of futures</li>
- *   <li>Always specify timeouts for iterate() methods to prevent indefinite blocking</li>
- *   <li>Handle exceptions appropriately - some futures may fail while others succeed</li>
- *   <li>Consider memory implications when dealing with large numbers of futures</li>
- *   <li>Prefer {@code CompletableFuture} inputs for large fan-outs through {@code anyOf()}/{@code iterate()}: every
- *       pending input of another kind occupies a relay thread while it is observed</li>
- * </ul>
- *
- * <p><b>Common Anti-Patterns to Avoid:</b></p>
- * <ul>
- *   <li>Calling {@code get()} on individual futures instead of using combination methods</li>
- *   <li>Creating deeply nested future chains instead of using parallel composition</li>
- *   <li>Ignoring timeout settings in long-running operations</li>
- *   <li>Not handling partial failure scenarios in multi-future operations</li>
- *   <li>Using inefficient sequential processing when parallel execution is possible</li>
- *   <li>Creating memory leaks by holding references to completed futures unnecessarily</li>
  * </ul>
  *
  * <p><b>Timeout and Cancellation Behavior:</b></p>
  * <ul>
- *   <li><b>Timed get:</b> every aggregate's {@code get(timeout, unit)} honours its budget; a single-zip {@code compose}
- *       hands its zip function deadline-bounded views of the inputs, a two-function {@code compose} leaves the budget to
- *       its timeout function</li>
- *   <li><b>Partial Timeouts:</b> Iterator methods support timeouts with partial result processing</li>
- *   <li><b>Cancellation Handling:</b> Cancelled futures are handled gracefully in combination operations</li>
+ *   <li><b>Timed get:</b> a single-function {@code compose} passes deadline-bounded views to its callback.
+ *       A two-function {@code compose} delegates timeout handling to its timed callback. Deadlines limit
+ *       waits on the inputs but cannot preempt arbitrary callback code.</li>
  *   <li><b>Relay release:</b> relay threads are released when an outcome is published, when the last waiting caller
  *       leaves ({@code anyOf}) or when iteration ends, times out or is interrupted ({@code iterate}). Releasing a
  *       relay cancels only the relay's own wrapper task, never the input it was observing. Cancelling an {@code anyOf}
  *       aggregate attempts to cancel every input (see below); its relays are then released as those inputs complete</li>
  * </ul>
  *
- * <p><b>Composite cancellation:</b> {@code cancel} attempts every input and returns {@code true} only
- * if every input accepts cancellation; {@code false} does not mean that no inputs were cancelled.
+ * <p><b>Composite cancellation:</b> {@code cancel} attempts every distinct input task and returns {@code true}
+ * only if all of them accept cancellation. A {@code false} result can still mean some inputs were cancelled.
+ * A plain {@link ContinuableFuture#wrap(Future)} and the transparent {@code map} and {@code thenUse} views share
+ * their source's cancellation. {@code compose} requests cancellation for every listed handle, counting the
+ * first answer for each task. Other composites request cancellation once per task.
  * If cancellation throws a runtime exception, later inputs are still attempted and distinct later exceptions are suppressed
  * on the first. {@code allOf} (and {@code combine}) reports cancellation once all inputs are done and
  * at least one was cancelled, and its {@code get} then throws {@link CancellationException} even when an input
  * <i>failure</i> is met first in input order (that failure is attached to the cancellation as suppressed);
- * {@code anyOf} requires every input to be cancelled. {@code compose}
+ * {@code anyOf} requires every input to be cancelled. When a custom future throws from a status
+ * check, these aggregates treat the corresponding status as unconfirmed when deciding cancellation.
+ * This preserves observed failures even if a cancellation check fails. {@code compose}
  * reports cancellation only after its own successful {@code cancel} call, since its function may ignore
  * cancelled inputs. Cancelling a composite also affects inputs shared with other consumers.</p>
  *
@@ -322,72 +148,6 @@ import com.landawn.abacus.util.Tuple.Tuple7;
  * consumer thread's interrupt flag and ends iteration with one final failure. A result handler receives
  * that {@link InterruptedException}; an iterator without a handler wraps it in a runtime exception.
  * Pending relay tasks are released without cancelling the input futures.</p>
- *
- * <p><b>Usage Examples: Microservice Orchestration</b></p>
- * <pre>{@code
- * public class OrderProcessingOrchestrator {
- *     private final UserService userService;
- *     private final InventoryService inventoryService;
- *     private final PaymentService paymentService;
- *     private final ShippingService shippingService;
- *
- *     public ContinuableFuture<OrderResult> processOrder(OrderRequest request) {
- *         // Step 1: Parallel validation
- *         Future<User> userValidation = userService.validateUser(request.getUserId());
- *         Future<Boolean> inventoryCheck = inventoryService.checkAvailability(request.getItems());
- *         Future<PaymentMethod> paymentValidation = paymentService.validatePayment(request.getPaymentInfo());
- *
- *         // Step 2: Wait for all validations to complete
- *         ContinuableFuture<Tuple3<User, Boolean, PaymentMethod>> validations =
- *             Futures.combine(userValidation, inventoryCheck, paymentValidation, Tuple::of);
- *
- *         // Step 3: Process order if all validations pass.
- *         // ContinuableFuture exposes thenCallAsync(Function) for chaining a follow-up async stage.
- *         return validations.thenCallAsync(result -> {
- *             if (!result._2) {
- *                 throw new OrderProcessingException("Insufficient inventory");
- *             }
- *
- *             // Parallel processing
- *             Future<Payment> paymentProcessing = paymentService.processPayment(result._3, request.getAmount());
- *             Future<Shipment> shippingArrangement = shippingService.arrangeShipping(request.getShippingAddress());
- *
- *             return Futures.combine(paymentProcessing, shippingArrangement,
- *                 (payment, shipment) -> new OrderResult(request.getOrderId(), payment.getId(), shipment.getTrackingNumber()))
- *                 .get(); // unwrap nested ContinuableFuture
- *         });
- *     }
- *
- *     public List<OrderStatus> checkMultipleOrders(List<String> orderIds, int timeoutSeconds) {
- *         List<Future<OrderStatus>> statusFutures = orderIds.stream()
- *             .map(id -> executor.submit(() -> checkOrderStatus(id)))
- *             .collect(Collectors.toList());
- *
- *         List<OrderStatus> results = new ArrayList<>();
- *         ObjIterator<OrderStatus> iterator = Futures.iterate(statusFutures, timeoutSeconds, TimeUnit.SECONDS);
- *
- *         while (iterator.hasNext()) {
- *             try {
- *                 results.add(iterator.next());
- *             } catch (Exception e) {
- *                 results.add(OrderStatus.unknown("Status check failed: " + e.getMessage()));
- *             }
- *         }
- *
- *         return results;
- *     }
- * }
- * }</pre>
- *
- * <p><b>Comparison with Alternative Approaches:</b></p>
- * <ul>
- *   <li><b>vs. CompletableFuture.allOf():</b> typed {@code List<T>} results vs. {@code CompletableFuture<Void>} requiring separate per-future result retrieval</li>
- *   <li><b>vs. CompletableFuture.anyOf():</b> the first <i>success</i> observed, with every failure aggregated as suppressed,
- *       vs. the JDK's first completion of any kind - a failure included</li>
- *   <li><b>vs. Manual Future.get() calls:</b> A single aggregate handle for already-started computations</li>
- *   <li><b>vs. ExecutorCompletionService:</b> Simplified API vs. lower-level completion service management</li>
- *   <li><b>vs. Custom Thread Management:</b> Built-in error handling vs. manual exception aggregation</li>
- * </ul>
  *
  * @see ContinuableFuture
  * @see CompletableFuture
@@ -402,30 +162,23 @@ import com.landawn.abacus.util.Tuple.Tuple7;
  */
 public final class Futures {
 
-    private static final AtomicLong RELAY_THREAD_INDEX = new AtomicLong();
-
     /**
-     * Dedicated pool for the relay tasks created by {@code iterate02(...)} and {@code anyOf2(...)}.
+     * Dedicated pool for the relay tasks created by {@code iterate(...)} and {@code anyOf(...)}.
      * Those tasks block in {@code Future.get()} and publish to an iterator queue or a shared aggregate
      * outcome, so they must never share a pool with the tasks that consume their results.
      *
-     * <p>{@code N.ASYNC_EXECUTOR} is backed by an unbounded queue, and a {@link ThreadPoolExecutor}
+     * <p>The default async executor is backed by an unbounded queue, and a {@link ThreadPoolExecutor}
      * only creates threads beyond its core size once its queue is full - so that pool never grows past
      * its core size. Running the relays there deadlocked permanently as soon as core-many consumers
      * (for example {@code ContinuableFuture#runAsyncAfterEither} continuations, which run on that same
      * pool and then block waiting for these relays) were in flight: every thread was parked waiting for
      * a relay that could never be scheduled. This pool uses direct hand-off, so submitting a relay
      * always starts or reuses a thread immediately and can never queue behind its own consumer.
-     * Threads are daemon (they must not keep the JVM alive) and idle out after 60 seconds.</p>
+     * Threads are daemon and idle out after 60 seconds. A relay can outlive its submitter and serve
+     * unrelated future inputs, so workers never copy the first submitter's inheritable thread locals.</p>
      */
-    private static final Executor RELAY_EXECUTOR = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(), r -> {
-        final Thread t = new Thread(r, "abacus-futures-relay-" + RELAY_THREAD_INDEX.incrementAndGet());
-        t.setDaemon(true);
-        if (t.getPriority() != Thread.NORM_PRIORITY) {
-            t.setPriority(Thread.NORM_PRIORITY);
-        }
-        return t;
-    });
+    private static final Executor RELAY_EXECUTOR = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60L, TimeUnit.SECONDS, new SynchronousQueue<>(),
+            Thread.ofPlatform().name("abacus-futures-relay-", 1).daemon(true).priority(Thread.NORM_PRIORITY).inheritInheritableThreadLocals(false).factory());
 
     private Futures() {
         // Utility class - prevent instantiation
@@ -441,8 +194,8 @@ public final class Futures {
      *             else (including {@code null}) is ignored
      */
     static void cancelPendingRelays(final Iterator<?> iterator) {
-        if (iterator instanceof ResultIterator) {
-            ((ResultIterator<?>) iterator).cancelPending();
+        if (iterator instanceof ResultIterator<?> results) {
+            results.cancelPending();
         }
     }
 
@@ -501,6 +254,8 @@ public final class Futures {
      *     (f1, f2) -> {
      *         try {
      *             return f1.get() + " " + f2.get();
+     *         } catch (InterruptedException e) {
+     *             throw e;
      *         } catch (Exception e) {
      *             return "Fallback value";
      *         }
@@ -520,17 +275,19 @@ public final class Futures {
      *     });
      * }</pre>
      *
-     * <p>Each call to a get method runs the zip function on the calling thread; its result is not cached.
-     * For {@code get(timeout, unit)} the same function runs, but every input handle it receives is a
-     * <i>deadline-bounded view</i> (a distinct object per handle and per call - never identical or equal to the
-     * original, so do not compare handles by identity inside the zip): the zip still decides which inputs it
-     * reads, and a read of an input that is still pending when the budget runs out throws
-     * {@link TimeoutException} - out of the view's {@code get()} as well, although {@code Future.get()} cannot
-     * declare it, so a zip can only handle it through the view's {@code get(timeout, unit)} or a
-     * {@code catch (Exception e)}; unless the zip catches it, the timed get propagates it directly. A zip that
-     * skips an input never waits for it, so a conditional or short-circuiting zip behaves the same under a timed
-     * and an untimed get, and a timed get can never block past its timeout while the inputs are pending. Use the
-     * overload with a separate timeout function when the timed strategy should differ from the untimed one.</p>
+     * <p>Each get runs the zip function on the calling thread and recomputes the result.
+     * For {@code get(timeout, unit)}, the zip receives views that share a single deadline.
+     * Each non-null input position gets its own view with identity-based equality, even when
+     * several positions refer to the same future. A later timed get creates fresh
+     * views. Each null input is passed through unchanged.</p>
+     *
+     * <p>The zip decides which inputs to read. Reading a still-pending input after the budget
+     * expires throws {@link TimeoutException}, even from a view's no-argument {@code get()}.
+     * Since {@link Future#get()} does not declare that exception, the zip can handle it by
+     * using the view's timed get or by catching {@code Exception}. Otherwise the composed
+     * future propagates the timeout directly. Unread inputs never delay the zip. The deadline
+     * limits waits on the inputs and does not interrupt the zip's own work. Use the overload
+     * with a separate timeout function to select a different strategy for timed calls.</p>
      *
      * <p>The returned future's get methods propagate InterruptedException, ExecutionException and
      * CancellationException directly. Other exceptions from the zip function are wrapped in
@@ -637,7 +394,7 @@ public final class Futures {
      * Future<Boolean> shouldProcess = checkProcessingFlag();
      * Future<ExpensiveData> expensiveOperation = performExpensiveOperation();
      *
-     * ContinuableFuture<Outcome> result = Futures.compose(shouldProcess, expensiveOperation,
+     * ContinuableFuture<Outcome> outcome = Futures.compose(shouldProcess, expensiveOperation,
      *     (flag, data) -> flag.get() ? processData(data.get()) : Outcome.SKIPPED,
      *     tuple -> {
      *         // Under timeout, skip expensive operation if flag is false
@@ -691,7 +448,7 @@ public final class Futures {
 
         final List<Future<?>> cfs = Arrays.asList(cf1, cf2);
 
-        return compose(cfs, c -> zipFunctionForGet.apply((Future<T1>) c.get(0), (Future<T2>) c.get(1)),
+        return composeSnapshot(cfs, c -> zipFunctionForGet.apply((Future<T1>) c.get(0), (Future<T2>) c.get(1)),
                 t -> zipFunctionTimeoutGet.apply(Tuple.of((Future<T1>) t._1.get(0), (Future<T2>) t._1.get(1), t._2, t._3)));
     }
 
@@ -755,17 +512,19 @@ public final class Futures {
      *     });
      * }</pre>
      *
-     * <p>Each call to a get method runs the zip function on the calling thread; its result is not cached.
-     * For {@code get(timeout, unit)} the same function runs, but every input handle it receives is a
-     * <i>deadline-bounded view</i> (a distinct object per handle and per call - never identical or equal to the
-     * original, so do not compare handles by identity inside the zip): the zip still decides which inputs it
-     * reads, and a read of an input that is still pending when the budget runs out throws
-     * {@link TimeoutException} - out of the view's {@code get()} as well, although {@code Future.get()} cannot
-     * declare it, so a zip can only handle it through the view's {@code get(timeout, unit)} or a
-     * {@code catch (Exception e)}; unless the zip catches it, the timed get propagates it directly. A zip that
-     * skips an input never waits for it, so a conditional or short-circuiting zip behaves the same under a timed
-     * and an untimed get, and a timed get can never block past its timeout while the inputs are pending. Use the
-     * overload with a separate timeout function when the timed strategy should differ from the untimed one.</p>
+     * <p>Each get runs the zip function on the calling thread and recomputes the result.
+     * For {@code get(timeout, unit)}, the zip receives views that share a single deadline.
+     * Each non-null input position gets its own view with identity-based equality, even when
+     * several positions refer to the same future. A later timed get creates fresh
+     * views. Each null input is passed through unchanged.</p>
+     *
+     * <p>The zip decides which inputs to read. Reading a still-pending input after the budget
+     * expires throws {@link TimeoutException}, even from a view's no-argument {@code get()}.
+     * Since {@link Future#get()} does not declare that exception, the zip can handle it by
+     * using the view's timed get or by catching {@code Exception}. Otherwise the composed
+     * future propagates the timeout directly. Unread inputs never delay the zip. The deadline
+     * limits waits on the inputs and does not interrupt the zip's own work. Use the overload
+     * with a separate timeout function to select a different strategy for timed calls.</p>
      *
      * <p>The returned future's get methods propagate InterruptedException, ExecutionException and
      * CancellationException directly. Other exceptions from the zip function are wrapped in
@@ -837,7 +596,7 @@ public final class Futures {
      *     tuple -> {
      *         // Under time pressure, just use cache
      *         try {
-     *             return processCacheOnly(tuple._2.get(50, TimeUnit.MILLISECONDS));
+     *             return processCacheOnly(tuple._2.get(tuple._4, tuple._5));
      *         } catch (TimeoutException e) {
      *             return Outcome.DEFAULT;
      *         }
@@ -889,9 +648,9 @@ public final class Futures {
      *         // Quick check with timeout
      *         boolean useNew = tuple._1.get(tuple._4 / 4, tuple._5);
      *         if (useNew) {
-     *             return APIResponse.from(tuple._2.get(tuple._4 * 3 / 4, tuple._5));
+     *             return APIResponse.from(tuple._2.get(tuple._4 - tuple._4 / 4, tuple._5));
      *         } else {
-     *             return APIResponse.from(tuple._3.get(tuple._4 * 3 / 4, tuple._5));
+     *             return APIResponse.from(tuple._3.get(tuple._4 - tuple._4 / 4, tuple._5));
      *         }
      *     });
      * }</pre>
@@ -941,45 +700,34 @@ public final class Futures {
 
         final List<Future<?>> cfs = Arrays.asList(cf1, cf2, cf3);
 
-        return compose(cfs, c -> zipFunctionForGet.apply((Future<T1>) c.get(0), (Future<T2>) c.get(1), (Future<T3>) c.get(2)),
+        return composeSnapshot(cfs, c -> zipFunctionForGet.apply((Future<T1>) c.get(0), (Future<T2>) c.get(1), (Future<T3>) c.get(2)),
                 t -> zipFunctionTimeoutGet.apply(Tuple.of((Future<T1>) t._1.get(0), (Future<T2>) t._1.get(1), (Future<T3>) t._1.get(2), t._2, t._3)));
     }
 
     /**
-     * Composes a collection of futures into a single ContinuableFuture using a custom function.
-     * This method provides maximum flexibility for combining any number of futures. The function
-     * receives the entire collection and can implement any logic for combining their results, making
-     * it ideal for dynamic numbers of futures or custom aggregation logic.
+     * Composes a nonempty collection of futures into a {@code ContinuableFuture}.
+     * Each call to {@code get()} or {@code get(timeout, unit)} runs the given function on
+     * the calling thread. It chooses which inputs to read and how to combine their results.
      *
      * <p>Membership is captured in an immutable list in encounter order. Both callbacks and lifecycle
-     * methods use that snapshot, including duplicate and null handles: unlike {@code allOf}/{@code anyOf}, which
-     * reject a {@code null} input when they are created, {@code compose} hands the handles to the zip function
-     * itself, so a {@code null} handle reaches the function unchanged (only {@code isDone()}/{@code cancel()},
-     * which must dereference every handle, throw {@link NullPointerException} on one). {@code cancel()} cancels every
-     * listed handle, a repeated one again, and answers from each handle's first cancellation, so a handle listed
-     * twice does not make it answer {@code false}. Later changes to the source collection have no effect. Callbacks needing mutable working storage
-     * must copy the list.</p>
-     *
-     * <p>This overload uses the same function for both regular get() and timeout-based get() operations.</p>
-     *
-     * <p><b>Key Characteristics:</b></p>
-     * <ul>
-     *   <li><b>Dynamic Size:</b> Works with any number of futures, determined at runtime</li>
-     *   <li><b>Stable Membership:</b> Captures an immutable list in encounter order</li>
-     *   <li><b>Custom Aggregation:</b> Full control over how futures are combined and results processed</li>
-     *   <li><b>Lazy Execution:</b> Zip function executes only when result is requested</li>
-     * </ul>
+     * methods use that snapshot, including duplicate and null handles. A {@code null} handle reaches the
+     * function unchanged. {@code isDone()} throws {@link NullPointerException} if it reaches such a handle.
+     * {@code cancel(boolean)} records a {@link NullPointerException} for each null handle and still attempts
+     * to cancel every other entry. The first cancellation failure is thrown with later failures suppressed.
+     * Every occurrence receives a cancellation request. When several handles share one task as described in
+     * the class documentation, only the first answer counts toward the result. Later changes to the source
+     * collection have no effect. Callbacks needing mutable working storage must copy the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Basic sum aggregation
-     * List<Future<Integer>> futures = Arrays.asList(
+     * List<Future<Integer>> numbers = Arrays.asList(
      *     CompletableFuture.completedFuture(1),
      *     CompletableFuture.completedFuture(2),
      *     CompletableFuture.completedFuture(3)
      * );
      *
-     * ContinuableFuture<Integer> sum = Futures.compose(futures, list -> {
+     * ContinuableFuture<Integer> totalFuture = Futures.compose(numbers, list -> {
      *     int total = 0;
      *     for (Future<? extends Integer> f : list) {
      *         total += f.get();
@@ -987,7 +735,7 @@ public final class Futures {
      *     return total;
      * });
      *
-     * System.out.println(sum.get());   // prints 6
+     * System.out.println(totalFuture.get());   // prints 6
      *
      * // Complex data aggregation with error handling
      * List<Future<DataPoint>> dataFutures = sensors.stream()
@@ -1002,6 +750,8 @@ public final class Futures {
      *         for (Future<? extends DataPoint> f : futures) {
      *             try {
      *                 successfulData.add(f.get());
+     *             } catch (InterruptedException e) {
+     *                 throw e;
      *             } catch (Exception e) {
      *                 errors.add(e);
      *             }
@@ -1041,17 +791,20 @@ public final class Futures {
      *     });
      * }</pre>
      *
-     * <p>Each call to a get method runs the zip function on the calling thread; its result is not cached.
-     * For {@code get(timeout, unit)} the same function runs, but every input handle it receives is a
-     * <i>deadline-bounded view</i> (a distinct object per handle and per call - never identical or equal to the
-     * original, so do not compare handles by identity inside the zip): the zip still decides which inputs it
-     * reads, and a read of an input that is still pending when the budget runs out throws
-     * {@link TimeoutException} - out of the view's {@code get()} as well, although {@code Future.get()} cannot
-     * declare it, so a zip can only handle it through the view's {@code get(timeout, unit)} or a
-     * {@code catch (Exception e)}; unless the zip catches it, the timed get propagates it directly. A zip that
-     * skips an input never waits for it, so a conditional or short-circuiting zip behaves the same under a timed
-     * and an untimed get, and a timed get can never block past its timeout while the inputs are pending. Use the
-     * overload with a separate timeout function when the timed strategy should differ from the untimed one.</p>
+     * <p>Each get runs the zip function on the calling thread and recomputes the result.
+     * For {@code get(timeout, unit)}, the zip receives views that share a single deadline.
+     * Each non-null input position gets its own view with identity-based equality, even when
+     * several positions refer to the same future. Reading the same list index again returns
+     * the same view during that call. A later timed get creates fresh views.
+     * Each null input is passed through unchanged.</p>
+     *
+     * <p>The zip decides which inputs to read. Reading a still-pending input after the budget
+     * expires throws {@link TimeoutException}, even from a view's no-argument {@code get()}.
+     * Since {@link Future#get()} does not declare that exception, the zip can handle it by
+     * using the view's timed get or by catching {@code Exception}. Otherwise the composed
+     * future propagates the timeout directly. Unread inputs never delay the zip. The deadline
+     * limits waits on the inputs and does not interrupt the zip's own work. Use the overload
+     * with a separate timeout function to select a different strategy for timed calls.</p>
      *
      * <p>The returned future's get methods propagate InterruptedException, ExecutionException and
      * CancellationException directly. Other exceptions from the zip function are wrapped in
@@ -1079,6 +832,12 @@ public final class Futures {
         // validated by the two-function overload.
         return compose(futures, zipFunctionForGet, t -> {
             final Deadline deadline = new Deadline(t._2, t._3);
+
+            if (N.isCopiesList(t._1) && t._1.size() > BoundedCopies.PAGE_SIZE) {
+                final Future<? extends T> input = t._1.getFirst();
+                return zipFunctionForGet.apply(input == null ? t._1 : Collections.unmodifiableList(new BoundedCopies<>(input, t._1.size(), deadline)));
+            }
+
             final List<Future<? extends T>> bounded = new ArrayList<>(t._1.size());
 
             for (final Future<? extends T> future : t._1) {
@@ -1090,25 +849,11 @@ public final class Futures {
     }
 
     /**
-     * Composes a collection of futures with separate functions for regular and timeout operations.
-     * This is the most flexible composition method, supporting any number of futures with custom
-     * timeout handling. The timeout function receives a Tuple3 containing the immutable encounter-order
-     * list snapshot, timeout value,
-     * and time unit, enabling sophisticated time-aware aggregation strategies.
-     *
-     * <p>This method is ideal for scenarios where you need to aggregate results from many sources
-     * but want different behavior when operating under time constraints. It supports patterns like
-     * partial aggregation, best-effort collection, or graceful degradation when coordinating
-     * large numbers of asynchronous operations.</p>
-     *
-     * <p><b>Key Characteristics:</b></p>
-     * <ul>
-     *   <li><b>Maximum Flexibility:</b> Supports any number of futures with custom coordination logic</li>
-     *   <li><b>Dual Strategies:</b> Different aggregation approaches for unlimited and time-limited scenarios</li>
-     *   <li><b>Partial Results:</b> Can return partial aggregations when some futures haven't completed</li>
-     *   <li><b>Stable Membership:</b> Captures an immutable list in encounter order</li>
-     *   <li><b>Best-Effort Processing:</b> Supports gathering available results within time constraints</li>
-     * </ul>
+     * Composes a nonempty collection of futures with separate functions for {@code get()}
+     * and {@code get(timeout, unit)}. Both functions receive the same unmodifiable,
+     * encounter-order list of input futures, including duplicate and {@code null} handles.
+     * The timed function also receives the requested timeout and unit. It can use these
+     * to share a time budget across inputs or return a partial result.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1131,8 +876,8 @@ public final class Futures {
      *             if (f.isDone()) {
      *                 try {
      *                     available.add(f.get());
-     *                 } catch (Exception e) {
-     *                     // Skip failed futures
+     *                 } catch (ExecutionException | CancellationException e) {
+     *                     // Skip failed or cancelled futures
      *                 }
      *             }
      *         }
@@ -1157,15 +902,12 @@ public final class Futures {
      *     // Time-budgeted collection
      *     tuple -> {
      *         List<Future<? extends QueryResult>> futures = tuple._1;
-     *         long timeout = tuple._2;
-     *         TimeUnit unit = tuple._3;
-     *
-     *         long timePerQuery = timeout / futures.size();
+     *         long timePerQuery = tuple._3.toNanos(tuple._2) / futures.size();
      *         List<QueryResult> collected = new ArrayList<>();
      *
      *         for (Future<? extends QueryResult> f : futures) {
      *             try {
-     *                 collected.add(f.get(timePerQuery, unit));
+     *                 collected.add(f.get(timePerQuery, TimeUnit.NANOSECONDS));
      *             } catch (TimeoutException e) {
      *                 // Skip slow servers
      *             }
@@ -1189,17 +931,17 @@ public final class Futures {
      *     },
      *     tuple -> {
      *         // Under timeout, check caches sequentially with time limit
-     *         long remainingTime = tuple._3.toMillis(tuple._2);
-     *         long startTime = System.currentTimeMillis();
+     *         long budget = Math.max(0, tuple._3.toNanos(tuple._2));
+     *         long startTime = System.nanoTime();
      *
      *         for (Future<? extends CacheEntry> f : tuple._1) {
-     *             long elapsed = System.currentTimeMillis() - startTime;
-     *             long timeLeft = remainingTime - elapsed;
+     *             long elapsed = System.nanoTime() - startTime;
+     *             long timeLeft = budget - elapsed;
      *
      *             if (timeLeft <= 0) break;
      *
      *             try {
-     *                 CacheEntry e = f.get(timeLeft, TimeUnit.MILLISECONDS);
+     *                 CacheEntry e = f.get(timeLeft, TimeUnit.NANOSECONDS);
      *                 if (e != null) return e;
      *             } catch (TimeoutException e) {
      *                 continue;
@@ -1255,24 +997,28 @@ public final class Futures {
         // changing the computation's membership. Unlike allOf/anyOf, compose hands the handles to the zip function
         // itself, so a null handle stays the zip's business (test-locked contract; a null is only a problem for
         // isDone()/cancel(), which have to dereference every handle).
-        final List<Future<? extends T>> futureList = Collections.unmodifiableList(snapshot(futures, false));
-        final AtomicBoolean cancelled = new AtomicBoolean();
+        return composeSnapshot(snapshot(futures, false), zipFunctionForGetToUse, zipFunctionTimeoutGetToUse);
+    }
 
+    // Fixed arities already own a private list and only pass its elements to user code.
+    private static <T, R> ContinuableFuture<R> composeSnapshot(final List<Future<? extends T>> futureList,
+            final Throwables.Function<? super List<Future<? extends T>>, ? extends R, Exception> zipFunctionForGetToUse,
+            final Throwables.Function<? super Tuple3<List<Future<? extends T>>, Long, TimeUnit>, ? extends R, Exception> zipFunctionTimeoutGetToUse) {
         return ContinuableFuture.wrap(new Future<>() {
+            private volatile boolean cancelled;
+
             /**
              * {@inheritDoc}
              * @throws RuntimeException if cancellation of an input future throws a runtime exception; subsequent cancellation failures are suppressed on the first.
              */
             @Override
             public boolean cancel(final boolean mayInterruptIfRunning) throws RuntimeException {
-                // Review 2026-11-26 (B13): every listed handle is still cancelled, a repeated one again (the snapshot
-                // contract), but a repeated handle's second answer no longer counts: it is false (already cancelled), so
-                // compose(f, f, zip).cancel() returned false and left the composite uncancelled although f was cancelled -
-                // and get() then still ran the zip function.
+                // Keep the snapshot's repeated cancel calls without letting a second false answer
+                // for the same task leave this composite runnable after successful cancellation.
                 final boolean res = cancelAll(futureList, mayInterruptIfRunning, false);
 
                 if (res) {
-                    cancelled.set(true);
+                    cancelled = true;
                 }
 
                 return res;
@@ -1282,16 +1028,16 @@ public final class Futures {
             public boolean isCancelled() {
                 // A compose function may ignore cancelled inputs and still return successfully, so
                 // cancellation is a property of this composite's successful cancel(...) call.
-                return cancelled.get();
+                return cancelled;
             }
 
             @Override
             public boolean isDone() {
-                if (cancelled.get()) {
+                if (cancelled) {
                     return true;
                 }
 
-                for (final Future<?> future : futureList) {
+                for (final Future<?> future : N.setElements(futureList)) {
                     if (!future.isDone()) {
                         return false;
                     }
@@ -1308,7 +1054,7 @@ public final class Futures {
              */
             @Override
             public R get() throws CancellationException, InterruptedException, ExecutionException {
-                if (cancelled.get()) {
+                if (cancelled) {
                     throw new CancellationException();
                 }
 
@@ -1321,7 +1067,7 @@ public final class Futures {
                     // The zip function IS this future's computation, so a failure inside it has to reach the caller
                     // as ExecutionException - an Error included, exactly as FutureTask reports one (a raw Error here
                     // would make this composite the only Future whose get() lets it escape).
-                    throw new ExecutionException(e);
+                    throw new ExecutionException("Result combination failed", e);
                 }
             }
 
@@ -1338,7 +1084,7 @@ public final class Futures {
                     throws NullPointerException, CancellationException, InterruptedException, TimeoutException, ExecutionException {
                 N.requireNonNull(unit, cs.unit);
 
-                if (cancelled.get()) {
+                if (cancelled) {
                     throw new CancellationException();
                 }
 
@@ -1350,14 +1096,14 @@ public final class Futures {
                     throw e;
                 } catch (final Throwable e) {
                     // See get(): a zip-function failure is a computation failure of this future.
-                    throw new ExecutionException(e);
+                    throw new ExecutionException("Result combination failed", e);
                 }
             }
         });
     }
 
     /**
-     * Copies the input futures into a private list, in encounter order, and checks that the copy is not empty (a
+     * Captures a stable list of input futures in encounter order and checks that the snapshot is not empty (a
      * collection whose {@code size()} disagrees with its iterator must not turn into an empty aggregate - every
      * aggregate counts and registers the same snapshot). With {@code rejectNulls}, a {@code null} handle is an
      * argument error here, before any input is observed, rather than a {@code NullPointerException} thrown later
@@ -1367,12 +1113,38 @@ public final class Futures {
      * @param <T> the result type of the futures
      * @param futures the inputs; must not be {@code null}
      * @param rejectNulls whether a {@code null} element is rejected
-     * @return a new, non-empty list holding the same futures in encounter order
+     * @return a non-empty snapshot in encounter order, unmodifiable when exposed to a compose callback
      * @throws IllegalArgumentException if the snapshot is empty
      * @throws NullPointerException if {@code rejectNulls} and any element is {@code null}
      */
+    @SuppressWarnings("unchecked")
     private static <T> List<Future<? extends T>> snapshot(final Collection<? extends Future<? extends T>> futures, final boolean rejectNulls)
             throws IllegalArgumentException, NullPointerException {
+        final List<? extends Future<? extends T>> list = InternalUtil.copiesList(futures);
+        if (list != null) {
+            final Future<? extends T> handle = list.getFirst();
+            return Collections.nCopies(list.size(), rejectNulls ? N.requireNonNull(handle, cs.future) : handle);
+        }
+
+        // Full List.of lists are already snapshots. isIndexReadable has already excluded immutable sublists
+        // (they can retain unrelated parent data); the ArrayList test only skips the class check for the
+        // common case and never changes the result. Keep a fresh list for the compose callback.
+        if (rejectNulls && InternalUtil.isIndexReadable(futures)) {
+            final List<Future<? extends T>> handles = (List<Future<? extends T>>) futures;
+            if (handles.getClass() != ArrayList.class && InternalUtil.isJdkImmutableList(handles)) {
+                for (int i = 0, count = handles.size(); i < count; i++) {
+                    N.requireNonNull(handles.get(i), cs.future);
+                }
+                return handles;
+            }
+
+            if (handles.size() == 1) {
+                return List.of(N.requireNonNull(handles.getFirst(), cs.future));
+            } else if (handles.size() == 2) {
+                return List.of(N.requireNonNull(handles.get(0), cs.future), N.requireNonNull(handles.get(1), cs.future));
+            }
+        }
+
         final List<Future<? extends T>> futureList = new ArrayList<>(futures);
 
         if (rejectNulls) {
@@ -1383,7 +1155,11 @@ public final class Futures {
 
         N.checkArgNotEmpty(futureList, cs.futures);
 
-        return futureList;
+        return rejectNulls ? futureList : Collections.unmodifiableList(futureList);
+    }
+
+    private static <T> List<Future<? extends T>> observationTargets(final List<Future<? extends T>> inputs) {
+        return N.isCopiesList(inputs) && ContinuableFuture.readsStoredOutcome(inputs.getFirst()) ? List.of(inputs.getFirst()) : inputs;
     }
 
     static long remainingNanos(final long startNanos, final long budgetNanos) {
@@ -1412,6 +1188,85 @@ public final class Futures {
          */
         long remainingNanos() {
             return Futures.remainingNanos(startNanos, budgetNanos);
+        }
+    }
+
+    // The zip can compare handles by identity and read them concurrently. Repeated positions therefore
+    // need distinct, stable views. Allocate them on demand in small pages so reading only the last of
+    // Integer.MAX_VALUE copies doesn't allocate an array for every preceding position.
+    private static final class BoundedCopies<T> extends AbstractList<Future<? extends T>> implements RandomAccess {
+        static final int PAGE_SIZE = 32;
+
+        private final Future<? extends T> input;
+        private final int size;
+        private final Deadline deadline;
+        private HashMap<Integer, Page> pages;
+        // All pages are immutable once published. Sequential reads need only a
+        // volatile read. Sparse reads create one view per page until we see reuse.
+        private volatile Page recent;
+
+        BoundedCopies(final Future<? extends T> input, final int size, final Deadline deadline) {
+            this.input = input;
+            this.size = size;
+            this.deadline = deadline;
+        }
+
+        @Override
+        public int size() {
+            return size;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public Future<? extends T> get(final int index) {
+            Objects.checkIndex(index, size);
+            final Page page = recent;
+            final Future<?> view = page != null && page.number() == index / PAGE_SIZE ? page.at(index) : null;
+            return (Future<? extends T>) (view != null ? view : load(index));
+        }
+
+        private synchronized Future<?> load(final int index) {
+            final int number = index / PAGE_SIZE;
+            final Page previous = recent;
+            Page page = previous;
+            if (previous != null && previous.number() != number) {
+                if (pages == null) {
+                    pages = new HashMap<>();
+                    pages.put(previous.number(), previous);
+                }
+                page = pages.get(number);
+            }
+
+            if (page == null || page.at(index) == null) {
+                // On a second position in a page, keep the original view and fill the
+                // remaining slots. Continue filling pages eagerly during dense reads.
+                if (page != null || previous != null && previous.views() != null) {
+                    final int start = number * PAGE_SIZE;
+                    final Future<?>[] views = new Future<?>[Math.min(PAGE_SIZE, size - start)];
+                    for (int i = 0; i < views.length; i++) {
+                        views[i] = page != null && start + i == page.index() ? page.first() : DeadlineBoundedFuture.over(input, deadline);
+                    }
+                    page = new Page(index, null, views);
+                } else {
+                    page = new Page(index, DeadlineBoundedFuture.over(input, deadline), null);
+                }
+                if (pages != null) {
+                    pages.put(number, page);
+                }
+            }
+
+            recent = page;
+            return page.at(index);
+        }
+
+        private record Page(int index, Future<?> first, Future<?>[] views) {
+            int number() {
+                return index / PAGE_SIZE;
+            }
+
+            Future<?> at(final int position) {
+                return views != null ? views[position % PAGE_SIZE] : position == index ? first : null;
+            }
         }
     }
 
@@ -1466,25 +1321,42 @@ public final class Futures {
         }
 
         /**
-         * {@inheritDoc}
-         * @implNote Throws {@link TimeoutException} if the input is still pending when the timed get's budget runs out - thrown as
-         *         itself although {@code Future.get()} cannot declare it, because the composite's timed get
-         *         propagates exactly this exception
+         * Waits for the input using the time left on the composite's deadline.
+         *
+         * @return the input's result
+         * @throws InterruptedException if the calling thread is interrupted while waiting
+         * @throws ExecutionException if the input failed
+         * @throws CancellationException if the input was cancelled
+         * @implNote If the deadline expires first, the enclosing timed operation must receive
+         *           the original {@link TimeoutException} even though {@link Future#get()} cannot declare it.
          */
         @Override
         public V get() throws InterruptedException, ExecutionException {
             try {
-                return delegate.get(deadline.remainingNanos(), TimeUnit.NANOSECONDS);
+                return ContinuableFuture.readResult(delegate, deadline.remainingNanos(), TimeUnit.NANOSECONDS);
             } catch (final TimeoutException e) {
-                throw sneakyThrow(e);
+                // Future.get() cannot declare the timeout that the timed composite must propagate.
+                throw ExceptionUtil.sneakyThrow(e);
             }
         }
 
+        /**
+         * Waits until the earlier of the caller's timeout and the shared deadline.
+         *
+         * @param timeout the maximum wait, with nonpositive values requesting an immediate check
+         * @param unit the unit of the timeout
+         * @return the input's result
+         * @throws InterruptedException if the calling thread is interrupted while waiting
+         * @throws ExecutionException if the input failed
+         * @throws CancellationException if the input was cancelled
+         * @throws TimeoutException if the input is still pending when either time limit expires
+         * @throws NullPointerException if {@code unit} is null
+         */
         @Override
         public V get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
             N.requireNonNull(unit, cs.unit);
 
-            return delegate.get(Math.min(Math.max(0L, unit.toNanos(timeout)), deadline.remainingNanos()), TimeUnit.NANOSECONDS);
+            return ContinuableFuture.readResult(delegate, Math.min(Math.max(0L, unit.toNanos(timeout)), deadline.remainingNanos()), TimeUnit.NANOSECONDS);
         }
 
         @Override
@@ -1503,17 +1375,12 @@ public final class Futures {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Future<User> userFuture = fetchUser(userId);
-     * Future<List<Order>> ordersFuture = fetchOrders(userId);
+     * Future<String> name = CompletableFuture.completedFuture("Ava");
+     * Future<List<Integer>> orders = CompletableFuture.completedFuture(List.of(17, 29));
+     * ContinuableFuture<Tuple2<String, List<Integer>>> combined = Futures.combine(name, orders);
      *
-     * ContinuableFuture<Tuple2<User, List<Order>>> combined =
-     *     Futures.combine(userFuture, ordersFuture);
-     *
-     * combined.thenRunAsync(tuple -> {
-     *     User user = tuple._1;
-     *     List<Order> orders = tuple._2;
-     *     displayUserProfile(user, orders);
-     * });
+     * Tuple2<String, List<Integer>> pair = combined.get();
+     * String summary = pair._1 + " has " + pair._2.size() + " orders";   // "Ava has 2 orders"
      * }</pre>
      *
      * @param <T1> the result type of the first future.
@@ -1531,7 +1398,7 @@ public final class Futures {
      * @see #combine(Future, Future, Future, Future, Future, Future, Future)
      */
     public static <T1, T2> ContinuableFuture<Tuple2<T1, T2>> combine(final Future<? extends T1> cf1, final Future<? extends T2> cf2) {
-        return allOf(Arrays.asList(cf1, cf2)).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1)));
+        return allOfOwned(cf1, cf2).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1)));
     }
 
     /**
@@ -1570,7 +1437,7 @@ public final class Futures {
      */
     public static <T1, T2, T3> ContinuableFuture<Tuple3<T1, T2, T3>> combine(final Future<? extends T1> cf1, final Future<? extends T2> cf2,
             final Future<? extends T3> cf3) {
-        return allOf(Arrays.asList(cf1, cf2, cf3)).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2)));
+        return allOfOwned(cf1, cf2, cf3).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2)));
     }
 
     /**
@@ -1612,7 +1479,7 @@ public final class Futures {
      */
     public static <T1, T2, T3, T4> ContinuableFuture<Tuple4<T1, T2, T3, T4>> combine(final Future<? extends T1> cf1, final Future<? extends T2> cf2,
             final Future<? extends T3> cf3, final Future<? extends T4> cf4) {
-        return allOf(Arrays.asList(cf1, cf2, cf3, cf4)).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2), (T4) t.get(3)));
+        return allOfOwned(cf1, cf2, cf3, cf4).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2), (T4) t.get(3)));
     }
 
     /**
@@ -1658,7 +1525,7 @@ public final class Futures {
      */
     public static <T1, T2, T3, T4, T5> ContinuableFuture<Tuple5<T1, T2, T3, T4, T5>> combine(final Future<? extends T1> cf1, final Future<? extends T2> cf2,
             final Future<? extends T3> cf3, final Future<? extends T4> cf4, final Future<? extends T5> cf5) {
-        return allOf(Arrays.asList(cf1, cf2, cf3, cf4, cf5)).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2), (T4) t.get(3), (T5) t.get(4)));
+        return allOfOwned(cf1, cf2, cf3, cf4, cf5).map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2), (T4) t.get(3), (T5) t.get(4)));
     }
 
     /**
@@ -1707,7 +1574,7 @@ public final class Futures {
     public static <T1, T2, T3, T4, T5, T6> ContinuableFuture<Tuple6<T1, T2, T3, T4, T5, T6>> combine(final Future<? extends T1> cf1,
             final Future<? extends T2> cf2, final Future<? extends T3> cf3, final Future<? extends T4> cf4, final Future<? extends T5> cf5,
             final Future<? extends T6> cf6) {
-        return allOf(Arrays.asList(cf1, cf2, cf3, cf4, cf5, cf6))
+        return allOfOwned(cf1, cf2, cf3, cf4, cf5, cf6)
                 .map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2), (T4) t.get(3), (T5) t.get(4), (T6) t.get(5)));
     }
 
@@ -1764,7 +1631,7 @@ public final class Futures {
     public static <T1, T2, T3, T4, T5, T6, T7> ContinuableFuture<Tuple7<T1, T2, T3, T4, T5, T6, T7>> combine(final Future<? extends T1> cf1,
             final Future<? extends T2> cf2, final Future<? extends T3> cf3, final Future<? extends T4> cf4, final Future<? extends T5> cf5,
             final Future<? extends T6> cf6, final Future<? extends T7> cf7) {
-        return allOf(Arrays.asList(cf1, cf2, cf3, cf4, cf5, cf6, cf7))
+        return allOfOwned(cf1, cf2, cf3, cf4, cf5, cf6, cf7)
                 .map(t -> Tuple.of((T1) t.get(0), (T2) t.get(1), (T3) t.get(2), (T4) t.get(3), (T5) t.get(4), (T6) t.get(5), (T7) t.get(6)));
     }
 
@@ -1816,7 +1683,7 @@ public final class Futures {
             final Throwables.BiFunction<? super T1, ? super T2, ? extends R, ? extends Exception> action) throws IllegalArgumentException {
         N.checkArgNotNull(action, cs.action);
 
-        return allOf(Arrays.asList(cf1, cf2)).map(t -> action.apply((T1) t.get(0), (T2) t.get(1)));
+        return allOfOwned(cf1, cf2).map(t -> action.apply((T1) t.get(0), (T2) t.get(1)));
     }
 
     /**
@@ -1864,7 +1731,7 @@ public final class Futures {
             final Throwables.TriFunction<? super T1, ? super T2, ? super T3, ? extends R, ? extends Exception> action) throws IllegalArgumentException {
         N.checkArgNotNull(action, cs.action);
 
-        return allOf(Arrays.asList(cf1, cf2, cf3)).map(t -> action.apply((T1) t.get(0), (T2) t.get(1), (T3) t.get(2)));
+        return allOfOwned(cf1, cf2, cf3).map(t -> action.apply((T1) t.get(0), (T2) t.get(1), (T3) t.get(2)));
     }
 
     /**
@@ -1954,7 +1821,7 @@ public final class Futures {
     public static <T> ContinuableFuture<List<T>> allOf(final Future<? extends T>... futures) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotEmpty(futures, cs.futures);
 
-        return allOf2(Arrays.asList(futures));
+        return allOfSnapshot(checkedHandles(futures, false));
     }
 
     /**
@@ -1975,21 +1842,11 @@ public final class Futures {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Set<Future<ValidationResult>> validations = new HashSet<>();
-     * validations.add(validateEmail(email));
-     * validations.add(validatePhone(phone));
-     * validations.add(validateAddress(address));
-     *
-     * ContinuableFuture<List<ValidationResult>> allValidations =
-     *     Futures.allOf(validations);
-     *
-     * allValidations.thenRunAsync(results -> {
-     *     boolean allValid = results.stream()
-     *         .allMatch(ValidationResult::isValid);
-     *     if (allValid) {
-     *         proceedWithRegistration();
-     *     }
-     * });
+     * List<Future<Boolean>> checks = List.of(
+     *         CompletableFuture.completedFuture(true),
+     *         CompletableFuture.completedFuture(false));
+     * List<Boolean> results = Futures.allOf(checks).get();   // [true, false]
+     * boolean allValid = results.stream().allMatch(Boolean::booleanValue);   // false
      * }</pre>
      *
      * @param <T> the result type of the futures.
@@ -2005,17 +1862,34 @@ public final class Futures {
      */
     public static <T> ContinuableFuture<List<T>> allOf(final Collection<? extends Future<? extends T>> futures)
             throws IllegalArgumentException, NullPointerException {
-        return allOf2(futures);
+        N.checkArgNotEmpty(futures, cs.futures);
+        return allOfSnapshot(snapshot(futures, true));
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code futures} is {@code null} or empty.
-     */
-    private static <T> ContinuableFuture<List<T>> allOf2(final Collection<? extends Future<? extends T>> futures)
-            throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotEmpty(futures, cs.futures);
+    @SafeVarargs
+    private static <T> ContinuableFuture<List<T>> allOfOwned(final Future<? extends T>... futures) {
+        return allOfSnapshot(checkedHandles(futures, true));
+    }
 
-        final List<Future<? extends T>> futureList = snapshot(futures, true);
+    // A list of one or two handles can capture the references without retaining an array.
+    // Larger inputs require a private array. Only the fixed-arity overloads transfer ownership.
+    private static <T> List<Future<? extends T>> checkedHandles(final Future<? extends T>[] input, final boolean owned) {
+        if (input.length == 1) {
+            return List.of(N.requireNonNull(input[0], cs.future));
+        } else if (input.length == 2) {
+            return List.of(N.requireNonNull(input[0], cs.future), N.requireNonNull(input[1], cs.future));
+        }
+
+        final Future<? extends T>[] futures = owned ? input : input.clone();
+        for (final Future<?> future : futures) {
+            N.requireNonNull(future, cs.future);
+        }
+        return Arrays.asList(futures);
+    }
+
+    private static <T> ContinuableFuture<List<T>> allOfSnapshot(final List<Future<? extends T>> futureList) {
+        // Avoid allocating the whole result before a possible timeout, failure or cancellation.
+        final int initialCapacity = N.isCopiesList(futureList) ? Math.min(futureList.size(), 1024) : futureList.size();
 
         return ContinuableFuture.wrap(new Future<>() {
             /**
@@ -2033,13 +1907,15 @@ public final class Futures {
                 // constituent is done and at least one was cancelled (composite cannot succeed).
                 boolean sawCancelled = false;
 
-                for (final Future<?> future : futureList) {
-                    if (!future.isDone()) {
-                        return false;
+                for (final Future<?> future : N.setElements(futureList)) {
+                    try {
+                        if (!future.isDone()) {
+                            return false;
+                        }
+                    } catch (final Throwable ignored) {
+                        return false; // Cannot establish that the aggregate is done. Preserve any observed failure.
                     }
-                    if (future.isCancelled()) {
-                        sawCancelled = true;
-                    }
+                    sawCancelled = sawCancelled || reportsCancellation(future);
                 }
 
                 return sawCancelled;
@@ -2047,7 +1923,7 @@ public final class Futures {
 
             @Override
             public boolean isDone() {
-                for (final Future<?> future : futureList) {
+                for (final Future<?> future : N.setElements(futureList)) {
                     if (!future.isDone()) {
                         return false;
                     }
@@ -2065,11 +1941,14 @@ public final class Futures {
              */
             @Override
             public List<T> get() throws CancellationException, InterruptedException, ExecutionException {
-                final List<T> result = new ArrayList<>(futureList.size());
+                if (canRepeatStoredResult()) {
+                    return N.fillRepeatList(futureList.getFirst().resultNow(), futureList.size());
+                }
+                final List<T> result = new ArrayList<>(initialCapacity);
 
                 for (final Future<? extends T> future : futureList) {
                     try {
-                        result.add(future.get());
+                        result.add(ContinuableFuture.readResult(future));
                     } catch (final ExecutionException e) {
                         throw failureOrCancellation(e);
                     }
@@ -2092,20 +1971,30 @@ public final class Futures {
                     throws NullPointerException, CancellationException, InterruptedException, TimeoutException, ExecutionException {
                 N.requireNonNull(unit, cs.unit);
 
+                if (canRepeatStoredResult()) {
+                    return N.fillRepeatList(futureList.getFirst().resultNow(), futureList.size());
+                }
                 final long timeoutInNanos = unit.toNanos(timeout);
                 final long startTimeInNanos = System.nanoTime();
 
-                final List<T> result = new ArrayList<>(futureList.size());
+                final List<T> result = new ArrayList<>(initialCapacity);
 
                 for (final Future<? extends T> future : futureList) {
                     try {
-                        result.add(future.get(remainingNanos(startTimeInNanos, timeoutInNanos), TimeUnit.NANOSECONDS));
+                        result.add(ContinuableFuture.readResult(future, remainingNanos(startTimeInNanos, timeoutInNanos), TimeUnit.NANOSECONDS));
                     } catch (final ExecutionException e) {
                         throw failureOrCancellation(e);
                     }
                 }
 
                 return result;
+            }
+
+            // Only a repeated input can exceed the initial capacity. A custom or lazy
+            // getter must still run for every position, even if the task is complete.
+            private boolean canRepeatStoredResult() {
+                return futureList.size() > initialCapacity && futureList.size() <= N.MAX_ARRAY_SIZE
+                        && ContinuableFuture.hasStoredSuccess(futureList.getFirst());
             }
 
             /**
@@ -2121,7 +2010,8 @@ public final class Futures {
             private ExecutionException failureOrCancellation(final ExecutionException failure) throws CancellationException {
                 if (isCancelled()) {
                     final CancellationException cancellation = new CancellationException("An input future was cancelled");
-                    cancellation.addSuppressed(failure.getCause() == null ? failure : failure.getCause());
+                    final Throwable cause = wrapperCause(failure);
+                    cancellation.addSuppressed(cause == null ? failure : cause);
                     throw cancellation;
                 }
 
@@ -2143,24 +2033,29 @@ public final class Futures {
      * {@link ExecutionException} whose cause is the first failure, with the remaining failures attached to
      * that cause as suppressed exceptions. If <i>every</i> input future was cancelled, {@code get()} instead
      * throws {@link CancellationException}, matching {@code isCancelled()}.
+     * A {@link CompletableFuture} completed exceptionally with an {@link ExecutionException} retains
+     * that exception as the task failure, whether observed through a callback or a poll.
      * A timed {@code get(timeout, unit)} treats an input future's {@link TimeoutException} as an ordinary
      * computation failure and continues waiting for a successful sibling within the aggregate deadline.
      * Only expiration of that deadline is reported directly as {@code TimeoutException} - except on the
      * non-positive-timeout poll described below, where a done input whose {@code get(0, unit)} still times out is
      * simply skipped as pending.
      *
-     * <p><b>How inputs are observed.</b> Nothing is observed until the first blocking {@code get}. Blocking getters
-     * then share completion observations: a {@code CompletableFuture} input gets one completion listener; a
-     * completed plain task (an exact {@link FutureTask} or a plain {@code ContinuableFuture} over one, over a done exact
-     * {@link CompletableFuture} or over {@code ContinuableFuture.completed(..)}) is read inline; every other input - a
-     * lazily mapped or delayed
-     * {@code ContinuableFuture}, a custom {@code Future} - is observed by a <i>relay thread</i> that blocks in its
+     * <p><b>How inputs are observed.</b> The first blocking {@code get} registers observers.
+     * Blocking getters share their observations. Each {@code CompletableFuture} input and each pending exact
+     * {@code CompletableFuture} wrapped directly by {@link ContinuableFuture#wrap(Future)} gets one listener.
+     * Completed plain tasks (exact {@link FutureTask} instances or plain {@code ContinuableFuture} wrappers over
+     * them, completed exact {@link CompletableFuture} instances or {@code ContinuableFuture.completed(..)}) are
+     * read inline. Each other input, including a lazily mapped or delayed {@code ContinuableFuture} or a custom
+     * {@code Future}, is observed by a <i>relay thread</i> that blocks in its
      * {@code get()} while any caller waits, and is released after publication or when the last waiting caller
      * leaves. Later calls can retry those relays without cancelling the input futures. Listener registration or
-     * relay submission failures propagate to the caller and can also be retried. Because a completed
-     * {@code CompletableFuture} publishes during registration while a relayed input publishes when its thread
-     * runs, the winner among several <i>already-complete</i> inputs depends on their kinds; the non-positive-timeout
-     * poll below, in contrast, prefers input order.
+     * relay submission failures propagate to the caller and can also be retried. A result already published
+     * before registration failed remains available. A late callback from the failed registration is ignored.</p>
+     *
+     * <p>A completed {@code CompletableFuture} publishes during registration. A relayed input publishes when
+     * its thread runs. The winner among several already-complete inputs therefore depends on their kinds.
+     * The non-positive-timeout poll prefers input order.
      * {@code isDone()} returns immediately when all inputs report done; otherwise it polls for a
      * successful result (restoring the calling thread's interrupt status and returning {@code false} if that poll
      * catches {@link InterruptedException}). That poll, like a nonpositive-timeout {@code get}, may invoke a lazy mapper.
@@ -2199,7 +2094,7 @@ public final class Futures {
     public static <T> ContinuableFuture<T> anyOf(final Future<? extends T>... futures) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotEmpty(futures, cs.futures);
 
-        return anyOf2(Arrays.asList(futures));
+        return anyOfSnapshot(checkedHandles(futures, false));
     }
 
     /**
@@ -2215,15 +2110,18 @@ public final class Futures {
      * {@link ExecutionException} whose cause is the first failure, with the remaining failures attached to
      * that cause as suppressed exceptions. If <i>every</i> input future was cancelled, {@code get()} instead
      * throws {@link CancellationException}, matching {@code isCancelled()}.
+     * A {@link CompletableFuture} completed exceptionally with an {@link ExecutionException} retains
+     * that exception as the task failure, whether observed through a callback or a poll.
      * A timed {@code get(timeout, unit)} treats an input future's {@link TimeoutException} as an ordinary
      * computation failure and continues waiting for a successful sibling within the aggregate deadline.
      * Only expiration of that deadline is reported directly as {@code TimeoutException} - except on the
      * non-positive-timeout poll, where a done input whose {@code get(0, unit)} still times out is simply skipped
      * as pending.
      *
-     * <p>Inputs are observed exactly as described for {@link #anyOf(Future...)}: one listener per
-     * {@code CompletableFuture}, an inline read for a completed plain task, and one relay thread for every other
-     * input while a caller waits; registration and relay failures propagate and can be retried; among
+     * <p>As described for {@link #anyOf(Future...)}, blocking callers share listeners for
+     * {@code CompletableFuture} inputs and plain wrappers over pending exact instances. Completed plain tasks
+     * are read inline. Each other input uses one relay thread while a caller waits. Registration and relay
+     * failures propagate and can be retried. Among
      * already-complete inputs the winner depends on their kinds, while the non-positive-timeout poll prefers input
      * order. {@code isDone()} returns immediately when all inputs report done; otherwise it polls for a
      * successful result (restoring the calling thread's interrupt status and returning {@code false} if that poll
@@ -2264,94 +2162,141 @@ public final class Futures {
      */
     public static <T> ContinuableFuture<T> anyOf(final Collection<? extends Future<? extends T>> futures)
             throws IllegalArgumentException, NullPointerException {
-        return anyOf2(futures);
+        N.checkArgNotEmpty(futures, cs.futures);
+        return anyOfSnapshot(observationTargets(snapshot(futures, true)));
     }
 
     /**
-     * Cancels the given handles and answers whether every distinct handle accepted the cancellation.
-     * With {@code deduplicate} a repeated handle is cancelled once; without it every listed handle is cancelled, a
-     * repeated one again, but only its first answer counts: a second {@code cancel} of an already cancelled future
-     * answers {@code false}, which must not make the aggregate report a failed cancellation (review 2026-11-26).
+     * Counts the first cancellation result for each distinct task. A duplicate is still called
+     * when composing an explicit list of handles, including each occurrence of a null handle.
      */
     private static <T> boolean cancelAll(final List<Future<? extends T>> futureList, final boolean mayInterruptIfRunning, final boolean deduplicate)
             throws RuntimeException {
+        final boolean repeated = N.isCopiesList(futureList);
+        if (deduplicate && repeated) {
+            return futureList.getFirst().cancel(mayInterruptIfRunning);
+        }
+
         boolean res = true;
-        RuntimeException exception = null;
+        RuntimeException failure = null;
+        List<RuntimeException> laterFailures = null;
         final int size = futureList.size();
-        final java.util.IdentityHashMap<Future<?>, Boolean> seen = size > 8 ? new java.util.IdentityHashMap<>(size) : null;
+        final IdentityHashMap<Future<?>, Boolean> seen = !repeated && size > 8 ? new IdentityHashMap<>(size) : null;
 
-        for (int i = 0; i < size; i++) {
-            final Future<? extends T> future = futureList.get(i);
-            boolean duplicate = false;
+        try {
+            for (int i = 0; i < size; i++) {
+                final Future<? extends T> future = futureList.get(i);
 
-            if (future != null) {
-                if (seen != null) {
-                    duplicate = seen.put(future, Boolean.TRUE) != null;
-                } else {
-                    for (int j = 0; j < i; j++) {
-                        if (futureList.get(j) == future) {
-                            duplicate = true;
-                            break;
+                try {
+                    if (future == null) {
+                        throw new NullPointerException("futures[" + i + "]");
+                    }
+
+                    final Future<?> key = ContinuableFuture.cancellationKey(future);
+                    boolean duplicate = false;
+
+                    if (repeated) {
+                        duplicate = i != 0;
+                    } else if (seen != null) {
+                        duplicate = seen.put(key, Boolean.TRUE) != null;
+                    } else {
+                        for (int j = 0; j < i; j++) {
+                            if (ContinuableFuture.cancellationKey(futureList.get(j)) == key) {
+                                duplicate = true;
+                                break;
+                            }
                         }
                     }
-                }
 
-                if (duplicate && deduplicate) {
-                    continue;
+                    if (!duplicate) {
+                        res &= future.cancel(mayInterruptIfRunning);
+                    } else if (!deduplicate) {
+                        future.cancel(mayInterruptIfRunning);
+                    }
+                } catch (final RuntimeException e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else if (failure != e) {
+                        if (laterFailures == null) {
+                            laterFailures = new ArrayList<>();
+                        }
+
+                        laterFailures.add(e);
+                    }
                 }
             }
-
-            try {
-                final boolean cancelledNow = future.cancel(mayInterruptIfRunning);
-
-                if (!duplicate) {
-                    res = res & cancelledNow; //NOSONAR
-                }
-            } catch (final RuntimeException e) {
-                if (exception == null) {
-                    exception = e;
-                } else {
-                    addSuppressedIfDistinct(exception, e);
-                }
+        } finally {
+            if (laterFailures != null) {
+                // Copy the primary's suppressed list once, even when thousands of cancellations fail.
+                // A later Error can interrupt the traversal. Preserve the failures already observed.
+                attachSuppressed(failure, laterFailures.toArray(new Throwable[0]), false);
             }
         }
 
-        if (exception != null) {
-            throw exception;
+        if (failure != null) {
+            throw failure;
         }
 
         return res;
     }
 
-    // A pending input must not keep an abandoned or completed aggregate alive.
-    private static <T> void registerWeakCompletion(final CompletableFuture<? extends T> input, final BiConsumer<T, Throwable> listener) {
-        final WeakReference<BiConsumer<T, Throwable>> reference = new WeakReference<>(listener);
-        input.whenComplete((value, error) -> {
-            final BiConsumer<T, Throwable> callback = reference.get();
-            if (callback != null) {
-                callback.accept(value, error);
-            }
-        });
+    private static boolean reportsCancellation(final Future<?> input) {
+        try {
+            return input.isCancelled();
+        } catch (final Throwable ignored) {
+            // A broken probe must not replace an input failure or strand a listener before it publishes the outcome.
+            return false;
+        }
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code futures} is {@code null} or empty.
-     */
-    private static <T> ContinuableFuture<T> anyOf2(final Collection<? extends Future<? extends T>> futures)
-            throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotEmpty(futures, cs.futures);
+    private static <T> CompletableFuture<? extends T> completionSource(final Future<? extends T> input) {
+        if (input instanceof CompletableFuture<? extends T> completable) {
+            return completable;
+        }
 
-        final List<Future<? extends T>> futureList = snapshot(futures, true);
+        return input instanceof ContinuableFuture<? extends T> cf ? cf.pendingCompletionSource() : null;
+    }
 
+    private static <T> void observeCompletion(final CompletableFuture<? extends T> source, final BiFunction<T, Throwable, Void> listener) {
+        if (source.getClass() != CompletableFuture.class) {
+            // Custom sources may implement their own registration and retry behavior.
+            source.whenComplete(listener::apply);
+            return;
+        }
+
+        // On JDK 21 whenComplete can invoke a failure's toString() after delivering it, throwing
+        // on the completing thread. Complete the observer normally. Leave even cause lookup
+        // to the listener so a late callback can be discarded without touching the failure.
+        source.handle(listener);
+    }
+
+    // A pending input must not keep an abandoned or completed aggregate alive.
+    private static <T> void registerWeakCompletion(final CompletableFuture<? extends T> source, final BiConsumer<T, Throwable> listener) {
+        final WeakReference<BiConsumer<T, Throwable>> reference = new WeakReference<>(listener);
+        try {
+            observeCompletion(source, (value, error) -> {
+                final BiConsumer<T, Throwable> callback = reference.get();
+                if (callback != null) {
+                    callback.accept(value, error);
+                }
+                return null;
+            });
+        } catch (final Throwable failure) {
+            // A custom source can retain the callback even after rejecting it.
+            reference.clear();
+            throw failure;
+        }
+    }
+
+    private static <T> ContinuableFuture<T> anyOfSnapshot(final List<Future<? extends T>> futureList) {
         return ContinuableFuture.wrap(new Future<>() {
             // Complete normally with a Result so cancellation and failure retain their exact exception shape.
             private final CompletableFuture<Result<T, Exception>> terminal = new CompletableFuture<>();
-            // Under this monitor, each slot is null (unregistered), its input/listener or relay (pending),
-            // or this aggregate (settled). All getters share these observations and the terminal future.
-            private final Future<?>[] observers = new Future<?>[futureList.size()];
-            private final List<Exception> failures = new ArrayList<>();
-            // Keep callbacks alive while this aggregate is owned, without letting pending inputs own the aggregate.
-            private final List<BiConsumer<T, Throwable>> completionListeners = new ArrayList<>();
+            // A pending slot holds its listener or relay until settlement (this) or release (null).
+            // Compare the registration itself: a callback already in flight when registration
+            // failed must not complete a later retry for the same input.
+            private Object[] observers = N.EMPTY_OBJECT_ARRAY;
+            private List<Throwable> failures = List.of();
             private int remaining = futureList.size();
             private int waiters;
             private boolean registered;
@@ -2374,25 +2319,30 @@ public final class Futures {
             private synchronized void finish(final Result<T, Exception> result) {
                 if (!terminal.isDone()) {
                     terminal.complete(result);
-                    completionListeners.clear();
-                    releaseRelays();
+                    releaseObservers();
 
                     if (waiters == 0) {
-                        failures.clear();
+                        failures = List.of();
                     }
                 }
             }
 
-            private synchronized void fail(final List<Exception> observedFailures) {
+            private synchronized void fail(final List<Throwable> observedFailures) {
                 if (!terminal.isDone()) {
-                    finish(Result.failure(anyOfFailure(observedFailures, isCancelled())));
+                    // A computation can itself throw CancellationException. Only consult input status when
+                    // every recorded outcome could be cancellation, including on the zero-timeout poll.
+                    final boolean allCancelled = N.allMatch(observedFailures, CancellationException.class::isInstance) && isCancelled();
+                    finish(Result.failure(anyOfFailure(observedFailures, allCancelled)));
                 }
             }
 
-            private void record(final int index, final Future<?> observer, final T value, final Throwable error) {
-                // Resolve the failure before taking the monitor: convertException reads getCause(), which a custom
-                // Throwable may override (or lock on), and nothing else should stall behind it.
-                final Exception failure = error == null ? null : convertException(error);
+            private void record(final int index, final Object observer, final T value, final Throwable error, final boolean fromCompletion) {
+                if (terminal.isDone()) {
+                    return;
+                }
+
+                // Resolve once before taking the monitor. A custom Throwable may override or lock in getCause().
+                final Throwable failure = error == null ? null : observedFailure(error, fromCompletion);
 
                 synchronized (this) {
                     if (terminal.isDone() || observers[index] != observer) {
@@ -2403,6 +2353,9 @@ public final class Futures {
                     if (failure == null) {
                         finish(Result.success(value));
                     } else {
+                        if (failures.isEmpty()) {
+                            failures = new ArrayList<>(Math.min(futureList.size(), 8));
+                        }
                         failures.add(failure);
                         if (remaining == 0) {
                             fail(failures);
@@ -2412,13 +2365,17 @@ public final class Futures {
             }
 
             /** Called under this monitor; only relay wrappers are cancelled, never the input futures. */
-            private void releaseRelays() {
+            private void releaseObservers() {
+                final boolean done = terminal.isDone();
                 for (int i = 0; i < observers.length; i++) {
                     if (observers[i] instanceof FutureTask<?> relay) {
                         observers[i] = null;
                         registered = false;
                         relay.cancel(true);
                     }
+                }
+                if (done) {
+                    observers = N.EMPTY_OBJECT_ARRAY;
                 }
             }
 
@@ -2430,56 +2387,68 @@ public final class Futures {
                 if (registered) {
                     return;
                 }
+                // A poll can settle the aggregate without registration. Keep a local reference
+                // because a synchronous callback may complete it and release the slots here.
+                if (observers.length == 0) {
+                    final Future<? extends T> first = futureList.getFirst();
+                    if (ContinuableFuture.hasStoredSuccess(first)) {
+                        finish(Result.success(first.resultNow()));
+                        return;
+                    }
+                    observers = new Object[futureList.size()];
+                }
+                final Object[] slots = observers;
                 for (int i = 0; i < futureList.size() && !terminal.isDone(); i++) {
-                    if (observers[i] != null) {
+                    if (slots[i] != null) {
                         continue;
                     }
                     final int index = i;
                     final Future<? extends T> input = futureList.get(i);
                     try {
-                        if (input instanceof CompletableFuture<? extends T> completable) {
-                            observers[i] = input;
-                            final BiConsumer<T, Throwable> listener = (value, error) -> record(index, input, value, error);
-                            completionListeners.add(listener);
-                            try {
-                                registerWeakCompletion(completable, listener);
-                            } catch (final RuntimeException | Error e) {
-                                // Registration is retryable; failed attempts must not retain another listener each time.
-                                completionListeners.remove(listener);
-                                throw e;
-                            }
+                        final CompletableFuture<? extends T> source = completionSource(input);
+                        if (source != null) {
+                            final BiConsumer<T, Throwable> listener = new BiConsumer<>() {
+                                @Override
+                                public void accept(final T value, final Throwable error) {
+                                    record(index, this, value, error, true);
+                                }
+                            };
+                            slots[i] = listener;
+                            registerWeakCompletion(source, listener);
                         } else if (hasInstantOutcome(input)) {
                             // A completed plain task (see hasInstantOutcome) just reads its stored outcome; FutureTask subclasses and
                             // ContinuableFuture mappings/delays may still execute user code and need a relay.
-                            observers[i] = this;
+                            slots[i] = this;
                             try {
-                                record(i, this, input.get(), null);
-                            } catch (final Exception | Error e) {
-                                record(i, this, null, e);
+                                record(i, this, ContinuableFuture.readResult(input), null, false);
+                            } catch (final Throwable e) {
+                                record(i, this, null, e, false);
                             }
                         } else {
-                            final FutureTask<T> relay = new FutureTask<>(input::get) {
+                            final FutureTask<T> relay = new FutureTask<>(() -> ContinuableFuture.readResult(input)) {
                                 @Override
                                 protected void done() {
                                     try {
-                                        // The relay is complete when done() runs. Qualify get() to distinguish its stored
-                                        // result from the enclosing anyOf future's result, which record() may complete.
-                                        record(index, this, super.get(), null);
-                                    } catch (final ExecutionException e) {
-                                        record(index, this, null, e.getCause()); // Remove this relay's own wrapper.
-                                    } catch (final Exception | Error e) {
-                                        record(index, this, null, e);
+                                        // The relay is complete. Read its original failure directly, without a
+                                        // diagnostic call to toString() or an extra ExecutionException wrapper.
+                                        if (state() == State.FAILED) {
+                                            record(index, this, null, exceptionNow(), false);
+                                        } else {
+                                            record(index, this, super.get(), null, false);
+                                        }
+                                    } catch (final Throwable e) {
+                                        record(index, this, null, e, false);
                                     }
                                 }
                             };
-                            observers[i] = relay; // Claim before execute: completion can be immediate.
+                            slots[i] = relay; // Claim before execute: completion can be immediate.
                             RELAY_EXECUTOR.execute(relay);
                         }
-                    } catch (final RuntimeException | Error e) {
+                    } catch (final Throwable e) {
                         // Failed listener registration/submission must be retryable. Keep an outcome if a
                         // callback already delivered it; otherwise nobody is watching this input yet.
-                        if (observers[i] != this) {
-                            observers[i] = null;
+                        if (slots[i] != this) {
+                            slots[i] = null;
                         }
                         throw e;
                     }
@@ -2496,7 +2465,7 @@ public final class Futures {
              */
             private T await(final boolean timed, final long timeoutNanos)
                     throws RejectedExecutionException, InterruptedException, TimeoutException, CancellationException, ExecutionException {
-                final long start = System.nanoTime();
+                final long start = timed ? System.nanoTime() : 0L;
                 synchronized (this) {
                     waiters++;
                 }
@@ -2518,7 +2487,7 @@ public final class Futures {
                     if (e instanceof InterruptedException) {
                         Thread.currentThread().interrupt();
                     }
-                    final List<Exception> snapshot;
+                    final List<Throwable> snapshot;
                     synchronized (this) {
                         snapshot = failures.isEmpty() ? List.of() : new ArrayList<>(failures);
                     }
@@ -2527,10 +2496,10 @@ public final class Futures {
                 } finally {
                     synchronized (this) {
                         if (--waiters == 0) {
-                            releaseRelays();
+                            releaseObservers();
 
                             if (terminal.isDone()) {
-                                failures.clear();
+                                failures = List.of();
                             }
                         }
                     }
@@ -2553,8 +2522,8 @@ public final class Futures {
                     return terminal.getNow(null).getException() instanceof CancellationException;
                 }
 
-                for (final Future<?> future : futureList) {
-                    if (!future.isCancelled()) {
+                for (final Future<?> future : N.setElements(futureList)) {
+                    if (!reportsCancellation(future)) {
                         return false;
                     }
                 }
@@ -2565,6 +2534,9 @@ public final class Futures {
             public boolean isDone() {
                 if (terminal.isDone()) {
                     return true;
+                }
+                if (N.isCopiesList(futureList)) {
+                    return futureList.getFirst().isDone();
                 }
                 boolean allDone = true;
                 for (final Future<?> future : futureList) {
@@ -2628,14 +2600,14 @@ public final class Futures {
 
                 // Poll inputs directly: newly submitted relays need not have run yet. A timed get(0)
                 // avoids an unbounded read, though a lazy mapper can itself ignore the input deadline.
-                final List<Exception> observedFailures = new ArrayList<>();
+                final List<Throwable> observedFailures = new ArrayList<>();
                 if (pollInputs(observedFailures)) {
                     return terminalValue();
                 }
                 // Same contract as the blocking path: the caller's own timeout carries the input failures observed so
                 // far - those recorded by earlier blocking getters and those this poll just met.
                 final TimeoutException expired = new TimeoutException();
-                final List<Exception> snapshot;
+                final List<Throwable> snapshot;
                 synchronized (this) {
                     snapshot = failures.isEmpty() ? List.of() : new ArrayList<>(failures);
                 }
@@ -2655,19 +2627,19 @@ public final class Futures {
              * @throws InterruptedException if polling an input throws it; the interrupt status is restored and the failures
              *         observed so far are attached to it as suppressed exceptions
              */
-            private boolean pollInputs(List<Exception> observedFailures) throws InterruptedException {
+            private boolean pollInputs(List<Throwable> observedFailures) throws InterruptedException {
                 for (final Future<? extends T> future : futureList) {
                     if (future.isDone()) {
                         final T value;
                         try {
-                            value = future.get(0, TimeUnit.NANOSECONDS);
+                            value = ContinuableFuture.readResult(future, 0, TimeUnit.NANOSECONDS);
                         } catch (final TimeoutException pending) {
                             continue;
                         } catch (final InterruptedException e) {
                             Thread.currentThread().interrupt(); // as in await(): the status is restored before propagating
                             // The caller's interruption carries both earlier relay observations and this poll's
                             // failures, just like its timeout. The shared helper avoids duplicates and self-suppression.
-                            final List<Exception> snapshot;
+                            final List<Throwable> snapshot;
                             synchronized (this) {
                                 snapshot = failures.isEmpty() ? List.of() : new ArrayList<>(failures);
                             }
@@ -2676,11 +2648,11 @@ public final class Futures {
                                 addSuppressedFailures(e, observedFailures);
                             }
                             throw e;
-                        } catch (final Exception | Error e) {
+                        } catch (final Throwable e) {
                             if (observedFailures == null) {
                                 observedFailures = new ArrayList<>();
                             }
-                            observedFailures.add(convertException(e));
+                            observedFailures.add(observedFailure(e, false));
                             continue;
                         }
                         finish(Result.success(value));
@@ -2695,6 +2667,23 @@ public final class Futures {
         });
     }
 
+    // Listeners receive the stored failure directly. CompletableFuture.get() unwraps
+    // one CompletionException and adds an ExecutionException around the task failure.
+    static Throwable completionCause(final Throwable failure) {
+        final Throwable cause = failure instanceof CompletionException ? wrapperCause(failure) : null;
+        return cause == null ? failure : cause;
+    }
+
+    private static Throwable observedFailure(final Throwable failure, final boolean fromCompletion) {
+        // Preserve the task's own exception. A second getCause() can even produce a different answer.
+        if (fromCompletion) {
+            return completionCause(failure);
+        }
+
+        final Throwable cause = wrapperCause(failure);
+        return cause == null ? failure : cause;
+    }
+
     /**
      * Builds the one published failure, preserving cancellation and the original (possibly Error) cause.
      *
@@ -2703,13 +2692,14 @@ public final class Futures {
      * @return the first failure if it is a {@link CancellationException} and all inputs are cancelled;
      *         otherwise an {@link ExecutionException} carrying the aggregated failure.
      */
-    private static Exception anyOfFailure(final List<Exception> failures, final boolean allCancelled) {
+    private static Exception anyOfFailure(final List<Throwable> failures, final boolean allCancelled) {
         if (failures.isEmpty()) {
             return new ExecutionException(new IllegalStateException("No result was produced by any of the given futures")); //NOSONAR
         }
-        final Throwable first = unwrapErrorCarrier(failures.get(0));
+        final Throwable first = failures.get(0);
         addSuppressedFailures(first, failures.subList(1, failures.size()));
-        return allCancelled && first instanceof CancellationException cancelled ? cancelled : new ExecutionException(first);
+        // An explicit message avoids invoking arbitrary failure.toString() on the completion thread.
+        return allCancelled && first instanceof CancellationException cancelled ? cancelled : new ExecutionException("No input completed successfully", first);
     }
 
     /**
@@ -2720,11 +2710,10 @@ public final class Futures {
      *
      * <p>The iterator will continue until all futures have been processed. Each call to next()
      * blocks until at least one more future completes. Inputs are observed the way {@link #anyOf(Future...)}
-     * observes them, from the moment this method is called: a {@code CompletableFuture} through a completion
-     * listener, a completed plain task (an exact {@link FutureTask} or a plain {@code ContinuableFuture} over one, over
-     * a done exact {@code CompletableFuture} or over {@code ContinuableFuture.completed(..)}) inline on the calling
-     * thread, and every other input through a
-     * relay thread that blocks in its {@code get()} - so a done lazily mapped or delayed {@code ContinuableFuture}
+     * observes them, from the moment this method is called. A {@code CompletableFuture} and a plain wrapper
+     * over a pending exact {@code CompletableFuture} get a listener. Completed plain tasks are read inline on
+     * the calling thread. Each other input uses a relay thread that blocks in its {@code get()}, so a done
+     * lazily mapped or delayed {@code ContinuableFuture}
      * never stalls this factory. Already-complete inputs of different kinds are therefore not guaranteed to be
      * yielded in input order; completed plain tasks are, among themselves.</p>
      *
@@ -2754,15 +2743,14 @@ public final class Futures {
      *         wrapping an {@link InterruptedException} before iteration ends.
      * @throws IllegalArgumentException if {@code futures} is {@code null} or empty.
      * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
+     * @throws RejectedExecutionException if the relay executor rejects a task for an input requiring a relay.
      */
     @SafeVarargs
     public static <T> ObjIterator<T> iterate(final Future<? extends T>... futures)
             throws IllegalArgumentException, NullPointerException, RejectedExecutionException {
         N.checkArgNotEmpty(futures, cs.futures);
 
-        return iterate02(Arrays.asList(futures));
+        return iterateSnapshot(checkedHandles(futures, false), 0L, 0L, Futures::valueOrThrow, false);
     }
 
     /**
@@ -2800,14 +2788,13 @@ public final class Futures {
      *         wrapping an {@link InterruptedException} before iteration ends.
      * @throws IllegalArgumentException if {@code futures} is {@code null} or empty.
      * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
+     * @throws RejectedExecutionException if the relay executor rejects a task for an input requiring a relay.
      * @see #iterate(Collection, long, TimeUnit)
      * @see #iterate(Collection, Function)
      */
     public static <T> ObjIterator<T> iterate(final Collection<? extends Future<? extends T>> futures)
             throws IllegalArgumentException, NullPointerException, RejectedExecutionException {
-        return iterate02(futures);
+        return iterate02(futures, 0L, null, Futures::valueOrThrow, false);
     }
 
     /**
@@ -2858,64 +2845,19 @@ public final class Futures {
      *         wrapping an {@link InterruptedException} before iteration ends.
      * @throws IllegalArgumentException if {@code futures} is {@code null} or empty, {@code totalTimeoutForAll} is not positive, or {@code unit} is {@code null}.
      * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
+     * @throws RejectedExecutionException if the relay executor rejects a task for an input requiring a relay.
      * @see #iterate(Collection)
      * @see #iterate(Collection, long, TimeUnit, Function)
      */
     public static <T> ObjIterator<T> iterate(final Collection<? extends Future<? extends T>> futures, final long totalTimeoutForAll, final TimeUnit unit)
             throws IllegalArgumentException, NullPointerException, RejectedExecutionException {
-        return iterate02(futures, totalTimeoutForAll, unit, true);
+        return iterate02(futures, totalTimeoutForAll, unit, Futures::valueOrThrow, true);
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code futures} is {@code null} or empty.
-     * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
-     */
-    private static <T> ObjIterator<T> iterate02(final Collection<? extends Future<? extends T>> futures)
-            throws IllegalArgumentException, NullPointerException, RejectedExecutionException {
-        return iterate02(futures, 0L, null, false);
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code futures} is {@code null} or empty, or if {@code hasTimeout} is {@code true} and either {@code totalTimeoutForAll} is not positive or {@code unit} is {@code null}.
-     * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
-     */
-    private static <T> ObjIterator<T> iterate02(final Collection<? extends Future<? extends T>> futures, final long totalTimeoutForAll, final TimeUnit unit,
-            final boolean hasTimeout) throws IllegalArgumentException, NullPointerException, RejectedExecutionException {
-        final Iterator<Result<T, Exception>> iter = iterate02(futures, totalTimeoutForAll, unit, Fn.identity(), hasTimeout);
-
-        // Stays a ResultIterator so Futures#cancelPendingRelays(Iterator) still reaches the relay tasks
-        // through this unwrapping view.
-        return new ResultIterator<>() {
-            @Override
-            public boolean hasNext() {
-                return iter.hasNext();
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if no more results are available.
-             * @throws RuntimeException if the next input computation failed, was cancelled, or could not be obtained because the wait timed out or was interrupted.
-             */
-            @Override
-            public T next() throws NoSuchElementException, RuntimeException {
-                final Result<T, Exception> result = iter.next();
-
-                // Leave callInterrupt=false: worker-thread InterruptedException failures should not interrupt the consumer
-                // (genuine consumer interruption in hasNext() already restored the interrupt flag).
-                return result.orElseThrow(ExceptionUtil::toRuntimeException);
-            }
-
-            @Override
-            void cancelPending() {
-                cancelPendingRelays(iter);
-            }
-        };
+    // The result iterator restores a genuine consumer interrupt. A worker's
+    // InterruptedException must not interrupt the thread consuming its outcome.
+    private static <T> T valueOrThrow(final Result<T, Exception> result) {
+        return result.orElseThrow(ExceptionUtil::toRuntimeException);
     }
 
     /**
@@ -2923,6 +2865,8 @@ public final class Futures {
      * The resultHandler function receives Result objects that encapsulate either success values
      * or exceptions, allowing custom handling of both cases. This is useful for logging,
      * error recovery, or transforming results.
+     * A task that completes a {@link CompletableFuture} with an {@link ExecutionException} supplies
+     * that exception to the handler, including when the future is wrapped by {@link ContinuableFuture}.
      *
      * <p>The Result object provides methods like {@code isSuccess()}, {@code isFailure()},
      * {@code orElseThrow()}, {@code orElseIfFailure(defaultValue)}, and {@code getException()}
@@ -2958,8 +2902,7 @@ public final class Futures {
      *         {@link InterruptedException} is passed to {@code resultHandler} before iteration ends.
      * @throws IllegalArgumentException if {@code futures} is {@code null} or empty, or {@code resultHandler} is {@code null}.
      * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
+     * @throws RejectedExecutionException if the relay executor rejects a task for an input requiring a relay.
      * @see #iterate(Collection)
      * @see #iterate(Collection, long, TimeUnit, Function)
      */
@@ -3024,8 +2967,7 @@ public final class Futures {
      *         {@link InterruptedException} is passed to {@code resultHandler} before iteration ends.
      * @throws IllegalArgumentException if {@code futures} is {@code null} or empty, {@code totalTimeoutForAll} is not positive, or {@code unit} is {@code null}, or {@code resultHandler} is {@code null}.
      * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
+     * @throws RejectedExecutionException if the relay executor rejects a task for an input requiring a relay.
      * @see #iterate(Collection, Function)
      * @see #iterate(Collection, long, TimeUnit)
      */
@@ -3040,8 +2982,7 @@ public final class Futures {
     /**
      * @throws IllegalArgumentException if {@code futures} is {@code null} or empty, or if {@code hasTimeout} is {@code true} and either {@code totalTimeoutForAll} is not positive or {@code unit} is {@code null}.
      * @throws NullPointerException if the input contains a {@code null} future; checked before any completion observer is registered.
-     * @throws RejectedExecutionException if the relay executor rejects a task submitted to observe an input that is not a
-     *         {@code CompletableFuture} and not a completed plain task.
+     * @throws RejectedExecutionException if the relay executor rejects a task for an input requiring a relay.
      */
     private static <T, R> ObjIterator<R> iterate02(final Collection<? extends Future<? extends T>> futures, final long totalTimeoutForAll, final TimeUnit unit,
             final Function<? super Result<T, Exception>, ? extends R> resultHandler, final boolean hasTimeout)
@@ -3054,13 +2995,21 @@ public final class Futures {
 
         final long startTimeInNanos = hasTimeout ? System.nanoTime() : 0L;
         final long totalTimeoutForAllInNanos = hasTimeout ? unit.toNanos(totalTimeoutForAll) : 0L;
-        final BlockingQueue<Result<T, Exception>> completedResults = new LinkedBlockingQueue<>();
         // The complete snapshot is validated before any callback is attached or blocking relay task started:
         // otherwise a later null input would leave observers running without an iterator to release them.
-        final List<Future<? extends T>> futureList = snapshot(futures, true);
+        return iterateSnapshot(snapshot(futures, true), startTimeInNanos, totalTimeoutForAllInNanos, resultHandler, hasTimeout);
+    }
 
-        final int futureCount = futureList.size();
-        final IterationCompletion<T> complete = new IterationCompletion<>(completedResults, hasTimeout, startTimeInNanos, totalTimeoutForAllInNanos);
+    private static <T, R> ObjIterator<R> iterateSnapshot(final List<Future<? extends T>> inputs, final long startTimeInNanos,
+            final long totalTimeoutForAllInNanos, final Function<? super Result<T, Exception>, ? extends R> resultHandler, final boolean hasTimeout) {
+        final List<Future<? extends T>> futureList = observationTargets(inputs);
+        final int futureCount = inputs.size();
+        final boolean repeated = futureCount != futureList.size();
+        // At most one outcome is consumed per observer. Bound the initial reservation
+        // even for a compact list advertising a very large number of pending tasks.
+        final BlockingQueue<Result<T, Exception>> initialQueue = futureList.size() <= 64 ? new ArrayBlockingQueue<>(futureList.size())
+                : new LinkedBlockingQueue<>();
+        final IterationCompletion<T> complete = new IterationCompletion<>(initialQueue, hasTimeout, startTimeInNanos, totalTimeoutForAllInNanos);
         // Pending inputs must not keep an abandoned iterator's queued outcomes alive.
         // The iterator owns the strong reference while its results can still be consumed.
         final WeakReference<IterationCompletion<T>> completionRef = new WeakReference<>(complete);
@@ -3069,54 +3018,64 @@ public final class Futures {
         // the global timeout fires or the consumer is interrupted. Without this, blocked
         // future.get() calls keep occupying relay threads long after the caller has stopped
         // consuming results.
-        final List<Future<?>> submitted = new ArrayList<>(futureCount);
+        final List<Future<?>> submitted = new ArrayList<>();
 
-        // Two passes on purpose. Pass 1 starts a relay for every input whose get() may still block or run user
-        // code, so they all wait in parallel; pass 2 then reads the completed plain tasks on this thread. Only a
+        // Two passes on purpose. Pass 1 registers listeners and starts relays for other inputs whose get() may
+        // block or run user code. Pass 2 then reads the completed plain tasks on this thread. Only a
         // completed plain task (an exact FutureTask, or a plain ContinuableFuture over one / over a done exact
         // CompletableFuture / over completed())
         // is read inline: a done lazily-mapped or delayed ContinuableFuture - every Futures.combine result, for
         // one - reports the upstream's isDone() but still applies its mapper (or waits out its delay) inside get(),
         // and reading that inline used to stall this factory past the timed budget and withhold the already
         // queued siblings behind it. Same rule as anyOf's fast path, so the budget and cancelPending() cover it.
-        List<Future<? extends T>> alreadyDone = null;
+        // Most batches of completed tasks need only a length. A later inline
+        // result after a listener or relay needs its original position.
+        int inlinePrefix = 0;
+        BitSet laterInline = null;
+        BiFunction<T, Throwable, Void> publisher = null;
 
         try {
-            for (final Future<? extends T> future : futureList) {
-                if (future instanceof CompletableFuture<? extends T> completableFuture) {
-                    completableFuture.whenComplete((value, error) -> {
-                        final IterationCompletion<T> completion = completionRef.get();
-                        if (completion != null) {
-                            completion.accept(error == null ? Result.of(value, null) : Result.of(null, convertException(error)));
-                        }
-                    });
+            for (int i = 0; i < futureList.size(); i++) {
+                final Future<? extends T> future = futureList.get(i);
+                final CompletableFuture<? extends T> source = completionSource(future);
+                if (source != null) {
+                    // Exact CompletableFuture inputs can share a stateless publisher. A custom
+                    // registration still receives a distinct callback for each position.
+                    if (publisher == null) {
+                        publisher = (value, error) -> {
+                            publish(completionRef, value, error, true);
+                            return null;
+                        };
+                    }
+                    observeCompletion(source, publisher);
                 } else if (hasInstantOutcome(future)) {
                     // No relay thread needed: the outcome is available now and get() will not block.
-                    if (alreadyDone == null) {
-                        alreadyDone = new ArrayList<>(futureCount);
+                    if (i == inlinePrefix) {
+                        inlinePrefix++;
+                    } else {
+                        if (laterInline == null) {
+                            laterInline = new BitSet();
+                        }
+                        laterInline.set(i);
                     }
-
-                    alreadyDone.add(future);
                 } else {
                     final FutureTask<Void> submittedTask = new FutureTask<>(() -> {
-                        Result<T, Exception> outcome;
+                        // Acquire the weak publisher only after the potentially blocking get().
+                        final T value;
                         try {
-                            outcome = Result.of(future.get(), null);
-                        } catch (final Exception | Error e) { // A broken/custom Future may throw an Error directly; never leave the consumer waiting forever.
-                            outcome = Result.of(null, convertException(e));
+                            value = ContinuableFuture.readResult(future);
+                        } catch (final Throwable failure) {
+                            publish(completionRef, null, failure, false);
+                            return;
                         }
-                        // Do not acquire a strong reference before the potentially blocking get().
-                        final IterationCompletion<T> completion = completionRef.get();
-                        if (completion != null) {
-                            completion.accept(outcome);
-                        }
+                        publish(completionRef, value, null, false);
                     }, null);
 
                     submitted.add(submittedTask);
                     RELAY_EXECUTOR.execute(submittedTask);
                 }
             }
-        } catch (final RuntimeException | Error failure) {
+        } catch (final Throwable failure) {
             // Detach callback state before interrupting relays, which can themselves publish failures.
             // No iterator is returned to consume queued results or release the owned wrapper tasks.
             complete.abandon();
@@ -3128,15 +3087,21 @@ public final class Futures {
             throw failure;
         }
 
-        if (alreadyDone != null) {
-            for (final Future<? extends T> future : alreadyDone) {
-                try {
-                    complete.accept(Result.of(future.get(), null));
-                } catch (final Exception | Error e) {
-                    // Only completed plain tasks reach this pass, and their get() reads a stored outcome without
-                    // ever waiting - so an InterruptedException cannot come from here.
-                    complete.accept(Result.of(null, convertException(e)));
-                }
+        // When every task is read inline there are no producers and the original
+        // queue has not escaped. Reserve one slot per outcome for these batches only.
+        if (inlinePrefix == futureList.size() && inlinePrefix > 64 && inlinePrefix <= 4096) {
+            complete.results = new ArrayBlockingQueue<>(inlinePrefix);
+        }
+
+        for (int i = 0; i < futureList.size(); i++) {
+            if (i >= inlinePrefix && (laterInline == null || (i = laterInline.nextSetBit(i)) < 0)) {
+                break;
+            }
+            final Future<? extends T> future = futureList.get(i);
+            try {
+                complete.accept(Result.of(ContinuableFuture.readResult(future), null));
+            } catch (final Throwable e) {
+                complete.accept(Result.of(null, convertException(e)));
             }
         }
 
@@ -3160,10 +3125,12 @@ public final class Futures {
                     // Every input has published its result, so no blocking relay remains to release.
                     // A relay may still be finishing its FutureTask bookkeeping; let it finish normally.
                     // Interruption and timeout cancel relays because those paths abandon pending results.
+                    submitted.clear();
                     noMore = true;
                     return false;
                 }
 
+                final BlockingQueue<Result<T, Exception>> completedResults = complete.results;
                 try {
                     if (!hasTimeout) {
                         nextResult = completedResults.take();
@@ -3173,9 +3140,7 @@ public final class Futures {
                     }
                 } catch (final InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    complete.abandon(); // nobody reads the queue after this; stop callbacks and relays from filling it
                     cancelPending();
-                    noMore = true;
                     resultReady = true;
                     nextResult = Result.of(null, e);
                     return true;
@@ -3198,13 +3163,17 @@ public final class Futures {
 
                 if (nextResult == null) {
                     cancelPending();
-                    noMore = true;
                     resultReady = true;
                     nextResult = Result.of(null, new TimeoutException());
                     return true;
                 }
 
-                remainingCount--;
+                if (--remainingCount == 0 || repeated) {
+                    // The last observation has been taken. No queue elements remain.
+                    synchronized (complete) {
+                        complete.results = null;
+                    }
+                }
                 resultReady = true;
                 return true;
             }
@@ -3221,8 +3190,14 @@ public final class Futures {
                 }
 
                 final Result<T, Exception> result = nextResult;
-                nextResult = null;
-                resultReady = false;
+                if (repeated && remainingCount > 0 && !noMore) {
+                    // Reuse the observed outcome, but invoke the handler for each position.
+                    // A timeout or interruption ends the entire iteration after one failure.
+                    remainingCount--;
+                } else {
+                    nextResult = null;
+                    resultReady = false;
+                }
                 return resultHandler.apply(result);
             }
 
@@ -3239,8 +3214,27 @@ public final class Futures {
                         f.cancel(true);
                     }
                 }
+                submitted.clear();
             }
         };
+    }
+
+    private static <T> void publish(final WeakReference<IterationCompletion<T>> reference, final T value, final Throwable error, final boolean fromCompletion) {
+        final IterationCompletion<T> completion = reference.get();
+        if (completion == null) {
+            return;
+        }
+
+        if (error == null) {
+            completion.accept(Result.success(value));
+        } else if (completion.acceptingResults()) {
+            if (fromCompletion) {
+                final Throwable failure = completionCause(error);
+                completion.accept(Result.failure(failure instanceof Exception ex ? ex : new ExecutionException("Future failed", failure)));
+            } else {
+                completion.accept(Result.failure(convertException(error)));
+            }
+        }
     }
 
     /**
@@ -3251,7 +3245,7 @@ public final class Futures {
      * @param <T> the result type of the input futures
      */
     private static final class IterationCompletion<T> implements Consumer<Result<T, Exception>> {
-        private BlockingQueue<Result<T, Exception>> results;
+        private volatile BlockingQueue<Result<T, Exception>> results;
         private final boolean hasTimeout;
         private final long startTimeInNanos;
         private final long timeoutInNanos;
@@ -3264,10 +3258,15 @@ public final class Futures {
             this.timeoutInNanos = timeoutInNanos;
         }
 
+        // Check before invoking any user-defined getCause(), then again under the publication lock.
+        private boolean acceptingResults() {
+            return results != null && (!hasTimeout || System.nanoTime() - startTimeInNanos <= timeoutInNanos);
+        }
+
         @Override
         public synchronized void accept(final Result<T, Exception> outcome) {
             // Keep results observed in budget available even when the iterator is consumed after its deadline.
-            if (results != null && (!hasTimeout || System.nanoTime() - startTimeInNanos <= timeoutInNanos)) {
+            if (acceptingResults()) {
                 results.offer(outcome);
             }
         }
@@ -3282,7 +3281,7 @@ public final class Futures {
 
     /**
      * Unwraps an {@link ExecutionException} or {@link CompletionException} to its underlying cause
-     * when the cause is itself an {@link Exception}. Used internally by {@code anyOf} and iteration to
+     * when the cause is itself an {@link Exception}. Used by iteration and continuations to
      * avoid presenting callers with double-wrapped exceptions.
      *
      * <p>Conversion rules:</p>
@@ -3302,75 +3301,58 @@ public final class Futures {
      * @see ExecutionException
      */
     static Exception convertException(final Throwable e) {
-        if ((e instanceof ExecutionException || e instanceof CompletionException) && e.getCause() instanceof Exception ex) {
+        if (wrapperCause(e) instanceof Exception ex) {
             return ex;
         }
 
-        return e instanceof Exception ex ? ex : new ExecutionException(e);
+        return e instanceof Exception ex ? ex : new ExecutionException("Future failed", e);
     }
 
     /**
-     * Adds a secondary failure once by identity, including across concurrent composites, without allowing
-     * {@link Throwable#addSuppressed(Throwable)} to mask a reused primary through self-suppression.
+     * Reads the cause of an asynchronous exception wrapper without masking the observed failure.
      *
-     * @param primary the failure that will be reported to the caller
-     * @param secondary the additional failure to attach; ignored when it is the very same instance as
-     *        {@code primary}, because {@code addSuppressed} rejects self-suppression
+     * @param failure the exception to inspect
+     * @return the cause, or {@code null} for other failures and missing or inaccessible causes
      */
-    private static void addSuppressedIfDistinct(final Throwable primary, final Throwable secondary) {
-        if (primary == secondary) {
-            return;
-        }
-        // Share ContinuableFuture.SUPPRESSION_LOCK and transitive cycle/cancellation checks so combining the
-        // same failed futures in opposite orders (or across ContinuableFuture and Futures) cannot close a cycle.
-        synchronized (ContinuableFuture.SUPPRESSION_LOCK) {
-            for (final Throwable existing : primary.getSuppressed()) {
-                if (existing == secondary || (secondary instanceof CancellationException && existing instanceof CancellationException)) {
-                    return;
-                }
-            }
-            if (ContinuableFuture.reachesThroughSuppressed(secondary, primary)) {
-                return;
-            }
-            primary.addSuppressed(secondary);
-        }
+    static Throwable wrapperCause(final Throwable failure) {
+        // A custom wrapper can throw or consume an interrupt on the completing thread.
+        return failure instanceof ExecutionException || failure instanceof CompletionException ? ExceptionUtil.diagnosticCause(failure, null) : null;
     }
 
     /**
-     * Deduplicates a whole batch in linear time, atomically across aggregates sharing a failure.
-     *
-     * @param primary the failure on which distinct secondary causes are suppressed; must not be {@code null}.
-     * @param failures the secondary failures to unwrap and attach in order; must not be {@code null}.
+     * Attaches previously resolved input failures in order. A cancelled task can return
+     * a fresh CancellationException on every get, so one representative is sufficient.
      */
     private static void addSuppressedFailures(final Throwable primary, final List<? extends Throwable> failures) {
-        if (failures.isEmpty()) {
-            return;
+        if (!failures.isEmpty()) {
+            attachSuppressed(primary, failures.toArray(new Throwable[0]), primary instanceof CancellationException);
         }
-        final Throwable[] causes = failures.toArray(new Throwable[0]);
-        for (int i = 0; i < causes.length; i++) {
-            // Resolve causes before locking: getCause() may acquire another exception's monitor.
-            causes[i] = unwrapErrorCarrier(causes[i]);
-        }
+    }
+
+    /**
+     * Adds distinct failures atomically with other aggregates and ContinuableFuture. Direct
+     * exceptions thrown by cancel() are kept intact, including one secondary cancellation
+     * even if the first failure is itself a cancellation.
+     */
+    private static void attachSuppressed(final Throwable primary, final Throwable[] causes, boolean hasCancellation) {
         synchronized (ContinuableFuture.SUPPRESSION_LOCK) {
             final Throwable[] existing = primary.getSuppressed();
-            final Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>(existing.length + causes.length + 1));
-            boolean hasCancellation = primary instanceof CancellationException;
+            final IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>(existing.length + causes.length + 1);
+
+            seen.put(primary, Boolean.TRUE);
+
             for (final Throwable item : existing) {
-                seen.add(item);
+                seen.put(item, Boolean.TRUE);
                 hasCancellation |= item instanceof CancellationException;
             }
-            seen.add(primary);
+
             for (final Throwable cause : causes) {
-                if (cause instanceof CancellationException) {
-                    if (hasCancellation) {
-                        continue;
-                    }
-                    if (!ContinuableFuture.reachesThroughSuppressed(cause, primary)) {
-                        hasCancellation = true;
-                        seen.add(cause);
-                        primary.addSuppressed(cause);
-                    }
-                } else if (seen.add(cause) && !ContinuableFuture.reachesThroughSuppressed(cause, primary)) {
+                if (hasCancellation && cause instanceof CancellationException) {
+                    continue;
+                }
+
+                if (seen.put(cause, Boolean.TRUE) == null && !ContinuableFuture.reachesThroughSuppressed(cause, primary)) {
+                    hasCancellation |= cause instanceof CancellationException;
                     primary.addSuppressed(cause);
                 }
             }
@@ -3386,18 +3368,16 @@ public final class Futures {
      *         or {@code failure} itself otherwise.
      */
     static Throwable unwrapErrorCarrier(final Throwable failure) {
-        return (failure instanceof ExecutionException || failure instanceof CompletionException) && failure.getCause() != null
-                && !(failure.getCause() instanceof Exception) ? failure.getCause() : failure;
+        final Throwable cause = wrapperCause(failure);
+        return cause != null && !(cause instanceof Exception) ? cause : failure;
     }
 
     /**
-     * Tells whether a done input's {@code get()} does nothing but read a stored outcome, so that an aggregate may
-     * read it on the calling thread instead of dedicating a relay thread to it: an exact {@link FutureTask} (a
-     * subclass may override {@code get()} with user code), or a plain {@link ContinuableFuture} over one, over a done
-     * exact {@link CompletableFuture} or over {@code ContinuableFuture.completed(..)} (see
-     * {@link ContinuableFuture#hasInstantOutcome()}). Every other done
-     * input - a lazily mapped or delayed {@code ContinuableFuture}, a custom {@code Future} - is relayed, because
-     * its {@code get()} may still run user code or block. One rule for {@code anyOf} and {@code iterate}.
+     * Tells whether a completed input can be read on the caller's thread by {@code anyOf}
+     * or {@code iterate}. A plain {@link FutureTask}, a library terminal task and the delegates
+     * recognized by {@link ContinuableFuture#hasInstantOutcome()} only read stored outcomes.
+     * Other inputs, including mapped and delayed futures, can run user code or block in
+     * {@code get()} and therefore need a relay thread.
      *
      * @param input the input future; must not be {@code null}
      * @return {@code true} if {@code input} is done and its outcome can be read inline
@@ -3407,22 +3387,7 @@ public final class Futures {
         // which also calls isDone() first, wrapper subclasses included): a registration failure raised by a custom
         // isDone() must surface (and be retryable) exactly as it did when every non-CompletableFuture input was
         // classified by isDone() alone.
-        return input instanceof ContinuableFuture<?> cf ? cf.hasInstantOutcome() : input.isDone() && input.getClass() == FutureTask.class;
+        return input instanceof ContinuableFuture<?> cf ? cf.hasInstantOutcome() : input.isDone() && ContinuableFuture.hasStandardTaskAccess(input);
     }
 
-    /**
-     * Rethrows {@code t} as itself without the compiler seeing a checked exception: {@code Future.get()} cannot
-     * declare {@link TimeoutException}, yet a {@link DeadlineBoundedFuture} read that outlives its budget must
-     * surface exactly that exception so the composite's timed get can propagate it unwrapped. The declared
-     * {@code RuntimeException} return exists only so that call sites can write {@code throw sneakyThrow(t);}.
-     *
-     * @param <X> the type the caller pretends {@code t} has; erased, so nothing is checked at run time.
-     * @param t the throwable to rethrow; must not be {@code null}.
-     * @return never returns.
-     * @throws X always - {@code t} itself.
-     */
-    @SuppressWarnings("unchecked")
-    private static <X extends Throwable> RuntimeException sneakyThrow(final Throwable t) throws X {
-        throw (X) t;
-    }
 }

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,23 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.type.Type;
 
 public class JsonUtilTest extends TestBase {
+
+    @Test
+    public void unwrapPreservesRequestedJsonSubtypes() {
+        class CustomObject extends JSONObject {
+        }
+        class CustomArray extends JSONArray {
+        }
+
+        final CustomObject object = new CustomObject();
+        final CustomArray array = new CustomArray();
+        array.put(object);
+
+        assertSame(object, JsonUtil.unwrap(object, CustomObject.class));
+        assertSame(array, JsonUtil.unwrap(array, CustomArray.class));
+        assertSame(object, JsonUtil.toList(array, CustomObject.class).get(0));
+        assertNull(JsonUtil.toList(new JSONArray().put(JSONObject.NULL), int.class).get(0));
+    }
 
     public static class SimpleBean {
         private String name;

@@ -18,7 +18,8 @@ import java.io.IOException;
 import java.util.Objects;
 
 /**
- * Type handler for {@link StringBuilder} objects, providing conversion between StringBuilder and its string representation.
+ * Converts between text and mutable {@link StringBuilder} instances.
+ * Converting a character sequence produces an independent copy.
  */
 public class StringBuilderType extends AbstractCharSequenceType<StringBuilder> {
 
@@ -36,15 +37,9 @@ public class StringBuilderType extends AbstractCharSequenceType<StringBuilder> {
     }
 
     /**
-     * Returns the Class object representing the StringBuilder type.
+     * Returns the Java class handled by this type.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<StringBuilder> type = TypeFactory.getType(StringBuilder.class);
-     * Class<StringBuilder> clazz = type.javaType();   // Returns StringBuilder.class
-     * }</pre>
-     *
-     * @return the Class object for StringBuilder.class
+     * @return {@code StringBuilder.class}
      */
     @Override
     public Class<StringBuilder> javaType() {
@@ -52,21 +47,7 @@ public class StringBuilderType extends AbstractCharSequenceType<StringBuilder> {
     }
 
     /**
-     * Converts a StringBuilder object to its string representation.
-     * This method returns the string content of the StringBuilder.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<StringBuilder> type = TypeFactory.getType(StringBuilder.class);
-     * StringBuilder sb = new StringBuilder("Hello World");
-     * String str = type.stringOf(sb);   // Returns "Hello World"
-     * }</pre>
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Captures the current contents as a string.
      *
      * @param x the StringBuilder object to convert
      * @return the string representation of the StringBuilder's content, or {@code null} if x is null
@@ -79,18 +60,7 @@ public class StringBuilderType extends AbstractCharSequenceType<StringBuilder> {
     }
 
     /**
-     * Creates a StringBuilder object from its string representation.
-     * This method creates a new StringBuilder containing the provided string.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<StringBuilder> type = TypeFactory.getType(StringBuilder.class);
-     * StringBuilder sb = type.valueOf("Hello World");   // Creates StringBuilder with "Hello World"
-     * }</pre>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type ({@code null} yields {@code null}, while {@code ""} yields an empty {@code StringBuilder}).
-     * Strings produced by {@link Object#toString()} on arbitrary types are not guaranteed to be parseable in this way.</p>
+     * Creates a mutable copy of the supplied string, preserving empty text.
      *
      * @param str the string to convert to a StringBuilder
      * @return a new StringBuilder containing the string content, or {@code null} if str is null
@@ -102,6 +72,11 @@ public class StringBuilderType extends AbstractCharSequenceType<StringBuilder> {
         return str == null ? null : new StringBuilder(str);
     }
 
+    /**
+     * Copies a character range directly into a new {@code StringBuilder}.
+     *
+     * @return a new sequence containing the requested characters, or {@code null} for a null array
+     */
     @Override
     public StringBuilder valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException {
         if (cbuf == null) {
@@ -112,6 +87,11 @@ public class StringBuilderType extends AbstractCharSequenceType<StringBuilder> {
         return new StringBuilder(length).append(cbuf, offset, length);
     }
 
+    /**
+     * Copies a character sequence directly. Other values use their runtime string representation.
+     *
+     * @return a new sequence, or {@code null} for a null input or null representation
+     */
     @Override
     public StringBuilder valueOf(final Object obj) {
         if (obj == null) {
@@ -123,6 +103,7 @@ public class StringBuilderType extends AbstractCharSequenceType<StringBuilder> {
         return super.valueOf(obj);
     }
 
+    /** Appends the sequence directly, or the literal {@code null} for a null reference. */
     @Override
     public void appendTo(final Appendable appendable, final StringBuilder x) throws NullPointerException, IOException {
         appendable.append(x == null ? NULL_STRING : x);

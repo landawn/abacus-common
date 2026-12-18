@@ -18,6 +18,23 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class DurationTest extends TestBase {
+    @Test
+    public void fromJdkDurationTruncatesBeforeCheckingOverflow() {
+        final java.time.Duration max = java.time.Duration.ofMillis(Long.MAX_VALUE);
+        final java.time.Duration min = java.time.Duration.ofMillis(Long.MIN_VALUE);
+        assertEquals(Long.MAX_VALUE, Duration.from(max.plusNanos(999_999)).toMillis());
+        assertEquals(Long.MIN_VALUE, Duration.from(min.minusNanos(999_999)).toMillis());
+        assertEquals(0, Duration.from(java.time.Duration.ofNanos(-999_999)).toMillis());
+        assertThrows(IllegalArgumentException.class, () -> Duration.from(null));
+        assertThrows(ArithmeticException.class, () -> Duration.from(min.minusMillis(1)));
+
+        final java.time.Duration tooLong = max.plusMillis(1);
+        final ArithmeticException first = assertThrows(ArithmeticException.class, () -> Duration.from(tooLong));
+        assertTrue(first.getCause() instanceof ArithmeticException);
+        first.addSuppressed(new IllegalStateException());
+        assertEquals(1, first.getSuppressed().length);
+        assertEquals(0, assertThrows(ArithmeticException.class, () -> Duration.from(tooLong)).getSuppressed().length);
+    }
 
     @Test
     public void testOf() {

@@ -2,13 +2,17 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -20,6 +24,78 @@ import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.OptionalInt;
 
 public class CommonUtilFindTest extends CommonUtilTestSupport {
+
+    @Test
+    public void reversePredicatesObserveEveryOccurrenceInTheSnapshot() {
+        final List<String> seen = new ArrayList<>();
+        final Iterator<String> source = Iterators.concat(ObjIterator.just("first"), Iterators.repeat("middle", 64), ObjIterator.just("last"));
+        final Iterable<String> input = () -> source;
+        assertEquals("middle", N.findLast(input, value -> {
+            assertFalse(source.hasNext());
+            seen.add(value);
+            return seen.size() == 4;
+        }).get());
+        assertEquals(List.of("last", "middle", "middle", "middle"), seen);
+
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", 3);
+        counts.add(null, 3);
+        counts.add("b", 3);
+        seen.clear();
+        assertEquals(OptionalInt.of(4), N.findLastIndex(counts, value -> {
+            counts.clear();
+            seen.add(value);
+            return seen.size() == 5;
+        }));
+        assertEquals(Arrays.asList("b", "b", "b", null, null), seen);
+    }
+
+    @Test
+    public void wrappedRunsSupportReverseSearchWithoutAnOccurrenceArray() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("first", Integer.MAX_VALUE);
+        counts.add("last");
+        counts.add(null, Integer.MAX_VALUE);
+        final ImmutableCollection<String> values = ImmutableCollection.wrap(counts);
+
+        assertEquals(Nullable.of(null), N.findLast(values, value -> true));
+        assertEquals("last", N.findLastNonNull(values, value -> true).get());
+        assertThrows(ArithmeticException.class, () -> N.findLastIndex(values, value -> {
+            assertNull(value);
+            return true;
+        }));
+
+        assertEquals(Integer.MAX_VALUE, counts.removeAllOccurrencesOf((Object) null));
+        assertEquals(OptionalInt.of(Integer.MAX_VALUE), N.findLastIndex(values, "last", (value, target) -> {
+            assertEquals(target, value);
+            return true;
+        }));
+        final List<String> visited = new ArrayList<>();
+        assertEquals(Pair.of(Nullable.of("first"), Nullable.of("last")), Iterables.findFirstAndLast(values, value -> {
+            assertTrue(visited.size() < 2);
+            visited.add(value);
+            return true;
+        }));
+        assertEquals(List.of("first", "last"), visited);
+        assertEquals(Pair.of(OptionalInt.of(0), OptionalInt.of(Integer.MAX_VALUE)), Iterables.findFirstAndLastIndex(values, value -> true));
+    }
+
+    @Test
+    public void repeatedListLastIndexProbesFromTheEndAtTheExactIntLimit() {
+        final List<String> copies = Collections.nCopies(Integer.MAX_VALUE, "same");
+        for (final Collection<String> input : List.of(copies, ImmutableList.wrap(copies).reversed(), ImmutableCollection.wrap(copies))) {
+            final int[] calls = { 0 };
+            final OptionalInt index = N.findLastIndex(input, value -> {
+                assertTrue(++calls[0] <= 3);
+                return calls[0] == 3;
+            });
+            assertEquals(OptionalInt.of(Integer.MAX_VALUE - 3), index);
+        }
+
+        final ImmutableCollection<Integer> nulls = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, null));
+        assertFalse(N.findFirstNonNull(nulls, value -> true).isPresent());
+        assertFalse(N.findLastNonNull(nulls, value -> true).isPresent());
+    }
 
     @Test
     public void testFindFirst() {
@@ -69,6 +145,53 @@ public class CommonUtilFindTest extends CommonUtilTestSupport {
         assertTrue(lastTwo.isPresent());
         assertEquals(2, lastTwo.get());
         assertFalse(CommonUtil.findLast(new ArrayList<String>(), s -> true).isPresent());
+    }
+
+    @Test
+    public void testFindLastVisitsEachMultisetRunInReverseIteratorOrder() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", 20);
+        counts.add(null, 3);
+        counts.add("b", 5);
+        final List<String> expected = new ArrayList<>();
+        counts.iterator().forEachRemaining(expected::add);
+        assertEquals(Collections.nCopies(20, "a"), expected.subList(0, 20));
+        assertEquals(Collections.nCopies(3, null), expected.subList(20, 23));
+        assertEquals(Collections.nCopies(5, "b"), expected.subList(23, 28));
+        Collections.reverse(expected);
+
+        final List<String> visited = new ArrayList<>();
+        assertFalse(CommonUtil.findLast(counts, value -> {
+            visited.add(value);
+            return false;
+        }).isPresent());
+        assertEquals(expected, visited);
+
+        visited.clear();
+        assertEquals(OptionalInt.of(25), CommonUtil.findLastIndex(counts, 3, (value, step) -> {
+            visited.add(value);
+            return visited.size() == step;
+        }));
+        assertEquals(List.of("b", "b", "b"), visited);
+    }
+
+    @Test
+    public void testFindLastDoesNotExpandMultisetOccurrencesBeyondArrayLimits() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("first", Integer.MAX_VALUE);
+        counts.add("last");
+        counts.add(null, Integer.MAX_VALUE);
+
+        assertEquals(Nullable.of(null), CommonUtil.findLast(counts, value -> true));
+        assertEquals("last", CommonUtil.findLastNonNull(counts, value -> value.startsWith("l")).get());
+        assertThrows(ArithmeticException.class, () -> CommonUtil.findLastIndex(counts, value -> {
+            assertNull(value, "The search should start at the last occurrence");
+            return true;
+        }));
+
+        counts.removeAllOccurrencesOf((String) null);
+        assertEquals(OptionalInt.of(Integer.MAX_VALUE), CommonUtil.findLastIndex(counts, "last", String::equals));
+        assertEquals(OptionalInt.of(Integer.MAX_VALUE - 1), CommonUtil.findLastIndex(counts, "first"::equals));
     }
 
     @Test

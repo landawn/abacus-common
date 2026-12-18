@@ -8,10 +8,12 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -32,6 +34,9 @@ class TypeFactoryRegistrationRaceReview20261003Test extends TestBase {
     }
 
     interface NameStrict extends Marker {
+    }
+
+    interface CanonicalLookup extends Marker {
     }
 
     interface ClassFunction extends Marker {
@@ -119,6 +124,44 @@ class TypeFactoryRegistrationRaceReview20261003Test extends TestBase {
         assertSame(custom, TypeFactory.getType(target));
         assertSame(custom, TypeFactory.getType(target.getCanonicalName()));
         assertSame(custom, Type.ofList(target).elementType());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void concurrentLookupCachingTheSameHandlerKeepsBothMappings() throws Exception {
+        final Class<?> target = CanonicalLookup.class;
+        final String canonical = target.getCanonicalName();
+        final Type<Object> custom = plainHandler(target, canonical);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread registrar = Thread.ofPlatform().daemon().unstarted(() -> {
+            try {
+                TypeFactory.registerType(cast(target), custom);
+            } catch (Throwable e) {
+                failure.set(e);
+            }
+        });
+
+        // Reserve the class slot to force the lookup to publish first, between the
+        // registrar's two puts. There is no user callback in this short window.
+        final var field = TypeFactory.class.getDeclaredField("javaType2TypeCache");
+        field.setAccessible(true);
+        final Map<java.lang.reflect.Type, Type<?>> cache = (Map<java.lang.reflect.Type, Type<?>>) field.get(null);
+        cache.compute(target, (key, old) -> {
+            assertNull(old);
+            registrar.start();
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (TypeFactory.getTypeIfPresent(canonical) == null && registrar.isAlive() && System.nanoTime() - deadline < 0) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            }
+            assertSame(custom, TypeFactory.getTypeIfPresent(canonical));
+            return TypeFactory.getType(canonical);
+        });
+        registrar.join(10_000);
+        assertFalse(registrar.isAlive());
+        assertNull(failure.get());
+        assertSame(custom, TypeFactory.getTypeIfPresent(canonical));
+        assertSame(custom, TypeFactory.getType(target));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.registerType(cast(target), custom));
     }
 
     @Test

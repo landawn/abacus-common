@@ -18,6 +18,7 @@ import static com.landawn.abacus.util.stream.StreamBase.ERROR_MSG_FOR_NO_SUCH_EX
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -28,21 +29,34 @@ import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.util.Holder;
-import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.InternalUtil;
+import com.landawn.abacus.util.Iterators;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.ObjListIterator;
 import com.landawn.abacus.util.cs;
 
 /**
- * An extended iterator over objects with additional functionality.
- * This class extends {@link ObjIterator} and implements {@link IteratorEx} to provide
- * advanced iteration capabilities such as skipping elements, counting remaining elements,
- * and converting to arrays/lists.
+ * An internal stream iterator over objects. Like {@link ObjIterator},
+ * it has a mutable cursor. {@link #advance(long)} moves that cursor immediately,
+ * and {@link #count()} consumes all remaining elements.
  *
- * <p>This is an internal API marked with {@link Internal} annotation and is subject to change.
- * It provides factory methods for creating iterators from arrays, collections, and other sources,
- * as well as support for deferred initialization.
+ * <p>Traversal is not thread-safe unless an implementation says otherwise.
+ * If you own the iterator, call {@link #closeResource()} when finished.
+ * If you obtained it from a stream, close the owning stream instead.</p>
+ *
+ * <p>This {@link Internal} API is subject to change.</p>
+ *
+ * <p><b>Usage Examples:</b></p>
+ * <pre>{@code
+ * ObjIteratorEx<String> iter = ObjIteratorEx.of("a", "b", "c");
+ * try {
+ *     iter.advance(1);
+ *     iter.next();   // "b"
+ * } finally {
+ *     iter.closeResource();
+ * }
+ * }</pre>
  *
  * @param <T> the type of elements returned by this iterator
  * @see ObjIterator
@@ -53,21 +67,477 @@ import com.landawn.abacus.util.cs;
 public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements IteratorEx<T> {
 
     /**
-     * Constructs a new ObjIteratorEx.
-     * This constructor is protected to allow subclassing.
+     * Constructs an {@code ObjIteratorEx} for use by subclasses.
      */
     protected ObjIteratorEx() {
     }
 
-    /** Counts a terminal stream whose iterator will be closed even if its source throws. */
-    long countForTerminal() {
+    /**
+     * Counts a terminal stream whose iterator will be closed even if its source throws.
+     * A retryable iterator may discard buffered data on this path.
+     *
+     * @return the number of remaining elements
+     */
+    protected long countForTerminal() {
         return count();
     }
 
-    /** Counts the remaining elements after a skipped prefix. A cycle can apply the skip before its total would overflow. */
-    long countForTerminal(final long skipped) {
+    /** Counts the remaining elements after a skipped prefix. */
+    final long countForTerminal(final long skipped) {
+        return countForTerminal(skipped, Long.MAX_VALUE);
+    }
+
+    /**
+     * Consumes the source after deducting a prefix and caps the result for a downstream {@code takeLast}.
+     * A cap of {@link Long#MAX_VALUE} requests an exact count and preserves the normal overflow checks.
+     * A smaller cap limits only the reported value. The source is still consumed to completion.
+     *
+     * @param skipped nonnegative number of initial elements excluded from the count
+     * @param cap nonnegative upper bound on the result
+     * @return the remaining count, capped after subtracting the prefix
+     */
+    protected long countForTerminal(final long skipped, final long cap) {
+        // A downstream stage has already computed its answer and only needs
+        // this cursor exhausted. Do not walk a known, callback-free run again.
+        if (cap == 0 && supportsFailureAtomicAdvance()) {
+            final long available = remainingForCount();
+            if (available >= 0 && available < Long.MAX_VALUE) {
+                if (available > 0) {
+                    advance(available);
+                }
+                return 0;
+            }
+        }
+
+        // A boxed long range or primitive cycle may have more than Long.MAX_VALUE elements.
+        // Apply the prefix before asking for the exact count when only the remainder can fit.
+        if ((skipped > 0 || cap < Long.MAX_VALUE) && coversPrefixForCount(Long.MAX_VALUE)) {
+            advance(skipped);
+            if (cap < Long.MAX_VALUE && coversPrefixForCount(Long.MAX_VALUE)) {
+                do {
+                    advance(Long.MAX_VALUE);
+                } while (coversPrefixForCount(Long.MAX_VALUE));
+                countForTerminal();
+                return cap;
+            }
+            return Math.min(cap, countForTerminal());
+        }
+
         final long total = countForTerminal();
-        return total <= skipped ? 0 : total - skipped;
+        return total <= skipped ? 0 : Math.min(cap, total - skipped);
+    }
+
+    // Forward only to an already selected or deferred input. The terminal count
+    // still has to notify any mapFirst or skipLast between this cursor and a cycle.
+    ObjIteratorEx<?> cycleCountInput() {
+        return this;
+    }
+
+    // Return -1 when the caller still needs a cancellable walk of the first round.
+    @SuppressWarnings("unused")
+    long tryCountWithoutCaching(final long skipped, final long cap, final BigInteger wideSkip) {
+        return -1;
+    }
+
+    // Only a finite cycle with a compact or already buffered period can combine
+    // oversized skips without losing ordinary callbacks and cancellation checks.
+    boolean canCountWideCycle() {
+        return false;
+    }
+
+    // A cycle can subtract the full prefix before checking whether the remaining count fits.
+    // A non-null wideSkip replaces skipped when several skips together exceed Long.MAX_VALUE.
+    // Return -1 when the caller must apply the skips separately.
+    final long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip) {
+        return tryCountCycleRemainder(skipped, cap, wideSkip, null);
+    }
+
+    @SuppressWarnings("unused")
+    long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip, final StreamBase.CycleWindow window) {
+        return -1;
+    }
+
+    // The partial count may still be negative while a skipped prefix spans consecutive inputs.
+    static long addCount(final long partial, final long extra, final long cap) {
+        if (cap == Long.MAX_VALUE) {
+            return Math.addExact(partial, extra);
+        }
+        return partial < 0 ? Math.min(cap, partial + extra) : partial + Math.min(cap - partial, extra);
+    }
+
+    /**
+     * Whether a terminal count can assume the next {@code length} elements exist.
+     * A false result also permits an unknown size. Only exact lower bounds are safe here.
+     */
+    boolean coversPrefixForCount(final long length) {
+        return remainingForCount() >= length;
+    }
+
+    /**
+     * Whether a stage that must preserve upstream callbacks can delegate its terminal count.
+     * A custom iterator's count() may skip callbacks even if its next() would invoke them.
+     *
+     * @return {@code true} when terminal counting preserves required callbacks
+     */
+    protected boolean preservesCallbacksOnCount() {
+        return this instanceof BufferedIterator || coversPrefixForCount(0);
+    }
+
+    /**
+     * Whether a terminal count is guaranteed to fit in a long, even if its exact size is unknown.
+     * A false result leaves the bound unknown. This never authorizes skipping callbacks.
+     *
+     * @return {@code true} when the total cannot exceed {@link Long#MAX_VALUE}
+     */
+    protected boolean countFitsInLong() {
+        return false;
+    }
+
+    /**
+     * Returns the remaining size capped at Long.MAX_VALUE, {@link StreamBase#UNBOUNDED_SIZE} for
+     * an infinite source, or -1 if counting requires a walk. Only a known size allows advance(n)
+     * to replace n reads without bypassing callbacks. Resolving it can consume a pending skip.
+     * Once {@code hasNext()} returns true, a successful size query must preserve that next
+     * element unless the traversal is cancelled. A flatMap count may read it without another probe.
+     */
+    long remainingForCount() {
+        return -1;
+    }
+
+    // Adapters may expose the position of an input that is ready for a wide seek.
+    AbstractStream.WidePosition wideSeekPosition() {
+        return this instanceof AbstractStream.WidePosition position ? position : null;
+    }
+
+    // Exact size of an already selected run that can be advanced without reading
+    // its values. A saturated long is only a lower bound until resolved here.
+    final BigInteger seekableSize() {
+        if (!supportsFailureAtomicAdvance()) {
+            final AbstractStream.WidePosition position = wideSeekPosition();
+            return position == null ? null : position.wideSize();
+        }
+        final long available = remainingForCount();
+        if (available < Long.MAX_VALUE || countFitsInLong()) {
+            return available < 0 ? null : BigInteger.valueOf(available);
+        }
+        if (this instanceof StreamBase.DirectSelection) {
+            return StreamBase.directSize(this);
+        }
+        final AbstractStream.WidePosition position = IteratorStream.widePosition(this);
+        return position == null ? null : position.wideSize();
+    }
+
+    // A group or a tail can know its count without supporting random access.
+    // Only countForTerminal may consume the input using this information.
+    BigInteger knownSizeForCount() {
+        return seekableSize();
+    }
+
+    // Only a count operation may ask for this exact size. A finite cycle can cache
+    // its first round here, preserving a retryable cursor if the final count overflows.
+    // Null means the ordinary long count is sufficient or the size is unknown.
+    BigInteger wideRemainingForCount() {
+        return null;
+    }
+
+    // Expose the input of a plain walk so a terminal tail count can observe a close between reads.
+    // Dedicated counts, including custom overrides and compact finite cycles, retain their own semantics.
+    Iterator<?> inputForTailCount() {
+        return null;
+    }
+
+    // Expose only a direct hasNext() delegate for concat's alias check.
+    Iterator<?> inputForProbe() {
+        return null;
+    }
+
+    /**
+     * Consumes a callback-free input after a successful probe. The caller has already
+     * used any available positioning operation to leave the final value pending.
+     *
+     * @return the last remaining element, which may be null
+     */
+    T readLastAfterProbe() {
+        T value;
+        do {
+            value = next();
+        } while (hasNext());
+        return value;
+    }
+
+    // Only these cursors can share an end probe across adjacent intersperse stages.
+    boolean canReadWithoutCallback() {
+        return this instanceof StreamBase.DirectSelection || isPlainListCursor();
+    }
+
+    boolean isPlainListCursor() {
+        return false;
+    }
+
+    // Consume only a plain JDK list cursor. A user iterator can change state, fail
+    // partway through a step, or override count() without performing its reads.
+    long drainPlainList() {
+        return -1;
+    }
+
+    // A concatenation has confirmed its next value. Only callback-free inputs may append more than one.
+    void appendNextBatch(final ArrayList<? super T> result) {
+        result.add(next());
+    }
+
+    // Check only after hasNext() selects an element. A reorder can open a source,
+    // run close handlers and change the visible suffix on that first probe.
+    int listCapacityAfterProbe() {
+        return this instanceof StreamBase.SeriesOrder<?> ? StreamBase.checkedSeriesSize(this, "list") : -1;
+    }
+
+    private static int boxedListCapacity(final Iterator<?> input) {
+        if (input instanceof ObjIteratorEx<?> boxed) {
+            return boxed.listCapacityAfterProbe();
+        }
+        return input instanceof IteratorEx<?> typed ? StreamBase.primitiveCopyCapacity(typed, "list") : -1;
+    }
+
+    private static <E> List<E> copyRemaining(final Iterator<? extends E> input) {
+        // Retain the early rejection of a known oversized source. A deferred or
+        // stepped primitive input may only reveal its size at the ordinary first probe.
+        Stream.checkedListSize(wrappedSize(input));
+        if (!input.hasNext()) {
+            return new ArrayList<>();
+        }
+
+        final int size = boxedListCapacity(input);
+        final List<E> result = size > 0 ? new ArrayList<>(size) : new ArrayList<>();
+        do {
+            result.add(input.next());
+        } while (input.hasNext());
+        return result;
+    }
+
+    // Discard at most limit buffered or known results. A seek may reproduce a lookahead
+    // inside that run, but must not open another input or run user callbacks.
+    long skipBufferedResults(@SuppressWarnings("unused") final long limit) {
+        return 0;
+    }
+
+    // Called after a successful probe. Only discard values known to precede the last
+    // one, which still has to pass through every pending mapLast or onLast callback.
+    long skipBeforeLast(final long limit) {
+        final long available = remainingForCount();
+        if ((available <= 1 && available != StreamBase.UNBOUNDED_SIZE) || !supportsFailureAtomicAdvance()) {
+            return 0;
+        }
+        final long distance = available == StreamBase.UNBOUNDED_SIZE ? limit : Math.min(limit, available - 1);
+        advance(distance);
+        return distance;
+    }
+
+    // Look through stages that no longer have pending work. Only an interior seek
+    // or a count that drains through the original stage can bypass a last-value hook.
+    ObjIteratorEx<?> seekSource(@SuppressWarnings("unused") final boolean reserveLast) {
+        return cycleCountInput();
+    }
+
+    // The first read can resolve a mapFirst callback or a pending lookahead.
+    // Recheck immediately, then in batches so ordinary iterators keep a simple read loop.
+    final long advanceBuffered(long remaining, final long[] left, final boolean stopAfterSeek) {
+        int batch = 1;
+        try {
+            while (remaining > 0 && hasNext()) {
+                final long skipped = skipBufferedResults(remaining);
+                if (skipped > 0) {
+                    remaining -= skipped;
+                    if (stopAfterSeek) {
+                        break; // Check for a wide cycle before touching its next element.
+                    }
+                    continue;
+                }
+
+                next();
+                remaining--;
+                for (int reads = 1; reads < batch && remaining > 0; reads++) {
+                    // A false probe inside the batch is final for this advance.
+                    if (!hasNext()) {
+                        return remaining;
+                    }
+                    next();
+                    remaining--;
+                }
+                batch = Math.min(StreamBase.SCAN_CLOSED_CHECK_INTERVAL, batch * 2);
+            }
+            return remaining;
+        } catch (final Throwable failure) {
+            if (left != null) {
+                left[0] = remaining;
+            }
+            throw failure;
+        }
+    }
+
+    static long skipBufferedInput(final Iterator<?> input, final long limit) {
+        if (input instanceof IteratorEx<?> ex) {
+            // A concatenation cannot advance atomically across its inputs. Once its
+            // current cycle can replay, stay within that run and leave the next
+            // input unopened even if the requested skip ends exactly at the boundary.
+            if ((ex instanceof StreamBase.UnboundedCycle || ex instanceof AbstractStream.FiniteCycleIterator<?> || ex instanceof StreamBase.PartialCycle)
+                    && supportsFailureAtomicAdvance(ex)) {
+                final long available = wrappedSize(ex);
+                final long distance = available == StreamBase.UNBOUNDED_SIZE ? limit : Math.min(limit, available);
+                if (distance > 0) {
+                    ex.advance(distance);
+                    return distance;
+                }
+                return 0;
+            }
+            final long skipped = tryAdvanceSeries(ex, limit);
+            if (skipped >= 0) {
+                return skipped;
+            }
+        }
+        return input instanceof ObjIteratorEx<?> obj ? obj.skipBufferedResults(limit) : InternalUtil.skipBuffered(input, limit);
+    }
+
+    // A known run can be dropped without consuming the next entry. Keep ordinary reads
+    // between checks so custom callbacks and failures still occur at their original positions.
+    private static long advancePlain(final Iterator<?> input, final long n, final long[] left) {
+        if (InternalUtil.fixedIteratorSize(input) >= 0) {
+            return n - Iterators.advance(input, n);
+        }
+
+        long rest = n;
+        try {
+            while (rest > 0 && input.hasNext()) {
+                input.next();
+                rest--;
+                if ((rest & 1023) == 0 && rest > 0) {
+                    rest -= InternalUtil.skipBuffered(input, rest);
+                }
+            }
+        } catch (final Throwable failure) {
+            if (left != null) {
+                left[0] = rest;
+            }
+            throw failure;
+        }
+        return rest;
+    }
+
+    /**
+     * Consumes at most the requested prefix of a fresh cycle for a terminal count.
+     * An unsupported operation must leave the iterator untouched.
+     *
+     * @param skipped nonnegative number of initial elements excluded from the count
+     * @param limit maximum number of elements to consume after the skip
+     * @return the counted prefix length, or {@code -1} if unsupported
+     */
+    @SuppressWarnings("unused")
+    protected long tryCountCyclePrefix(final long skipped, final long limit) {
+        return -1;
+    }
+
+    /**
+     * Reports whether this iterator bridges or owns a cursor whose cycle-prefix optimization must
+     * observe external retention via {@link #markRetained()}.
+     *
+     * @return {@code true} if {@link #markRetained()} propagates retention to an underlying cursor
+     */
+    protected boolean supportsRetainedCursor() {
+        return false;
+    }
+
+    /**
+     * Marks this iterator and any reachable underlying cycle cursor as retained by a caller or
+     * alias, so bounded prefix counting preserves its cursor position rather than retiring it.
+     */
+    protected void markRetained() {
+        // Default no-op; cycle cursors and cross-package bridges such as Seq.StreamSource override.
+    }
+
+    // Forward through the original cursor so pending skips and limits still adjust the count.
+    // An unrestricted count on a partially read cycle may start an uncancellable replay fill.
+    private static long tryCountPrimitiveCycle(final Iterator<?> input, final long skipped, final long cap, final BigInteger wideSkip) {
+        if (wideSkip != null || skipped == 0 && cap == Long.MAX_VALUE) {
+            return -1;
+        }
+
+        Iterator<?> selected = StreamBase.primitiveSource(input, true);
+        if (selected instanceof StreamBase.LazyCursor) {
+            // Resolve suppliers through the outer adapter's guarded probe, without asking for a first element.
+            wrappedCoversPrefix(input, 0);
+            selected = StreamBase.primitiveSource(input, true);
+        }
+
+        return selected instanceof StreamBase.PartialCycle cycle && cycle.canCountFreshPeriod() ? tryCountCycle(input, skipped, cap) : -1;
+    }
+
+    // Boxing a primitive stream must preserve its one-shot terminal cycle count. A negative
+    // result leaves the original traversal untouched, including custom iterator implementations.
+    static long tryCountCycle(final Iterator<?> input, final long skipped, final long cap) {
+        return tryCountCycle(input, skipped, cap, false);
+    }
+
+    static long tryCountCycle(final Iterator<?> input, final long skipped, final long cap, final boolean prefix) {
+        return switch (input) {
+            case ObjIteratorEx<?> it -> prefix ? it.tryCountCyclePrefix(skipped, cap) : -1;
+            case ByteIteratorEx it -> it.tryCountCycle(skipped, cap, prefix);
+            case CharIteratorEx it -> it.tryCountCycle(skipped, cap, prefix);
+            case ShortIteratorEx it -> it.tryCountCycle(skipped, cap, prefix);
+            case IntIteratorEx it -> it.tryCountCycle(skipped, cap, prefix);
+            case LongIteratorEx it -> it.tryCountCycle(skipped, cap, prefix);
+            case FloatIteratorEx it -> it.tryCountCycle(skipped, cap, prefix);
+            case DoubleIteratorEx it -> it.tryCountCycle(skipped, cap, prefix);
+            // A cap for takeLast still consumes every input. A limit prefix must leave the tail untouched.
+            default -> prefix || (skipped == 0 && cap == Long.MAX_VALUE) ? -1 : InternalUtil.tryCountAfterSkipping(input, skipped, cap);
+        };
+    }
+
+    /**
+     * Advances a range or repetition exposed as an ordinary iterator. Only callback-free
+     * built-in series qualify. A saturated size still determines the exact bounded prefix.
+     *
+     * @param iterator the underlying stream cursor
+     * @param limit maximum number of values to consume
+     * @return the number consumed, or {@code -1} if unsupported
+     */
+    @Internal
+    public static long tryAdvanceSeries(final IteratorEx<?> iterator, final long limit) {
+        if (!(iterator instanceof StreamBase.DirectSelection)) {
+            return -1;
+        }
+
+        final long step = Math.min(Math.max(0, limit), wrappedSize(iterator));
+        if (step > 0) {
+            iterator.advance(step);
+        }
+        return step;
+    }
+
+    static long wrappedSize(final Iterator<?> input) {
+        return switch (input) {
+            case ObjIteratorEx<?> it -> it.remainingForCount();
+            case ByteIteratorEx it -> it.remainingForCount();
+            case CharIteratorEx it -> it.remainingForCount();
+            case ShortIteratorEx it -> it.remainingForCount();
+            case IntIteratorEx it -> it.remainingForCount();
+            case LongIteratorEx it -> it.remainingForCount();
+            case FloatIteratorEx it -> it.remainingForCount();
+            case DoubleIteratorEx it -> it.remainingForCount();
+            default -> InternalUtil.fixedIteratorSize(input);
+        };
+    }
+
+    static boolean wrappedCoversPrefix(final Iterator<?> input, final long length) {
+        return switch (input) {
+            case ObjIteratorEx<?> it -> it.coversPrefixForCount(length);
+            case ByteIteratorEx it -> it.coversPrefixForCount(length);
+            case CharIteratorEx it -> it.coversPrefixForCount(length);
+            case ShortIteratorEx it -> it.coversPrefixForCount(length);
+            case IntIteratorEx it -> it.coversPrefixForCount(length);
+            case LongIteratorEx it -> it.coversPrefixForCount(length);
+            case FloatIteratorEx it -> it.coversPrefixForCount(length);
+            case DoubleIteratorEx it -> it.coversPrefixForCount(length);
+            default -> InternalUtil.fixedIteratorSize(input) >= length;
+        };
     }
 
     /**
@@ -77,7 +547,110 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
      * Unmarked iterators are advanced element by element when exact skip progress is required.
      */
     boolean supportsFailureAtomicAdvance() {
+        return canSeekWithoutTraversal();
+    }
+
+    /**
+     * Opts a directly seekable source into bulk {@link #advance(long)} for stream skips.
+     * A seek must have the same effect as reading and discarding up to the requested number of elements.
+     * It must not omit observable callbacks, and if it fails it must leave the logical position unchanged.
+     * This is a capability check only and must not move the cursor.
+     *
+     * @return {@code true} if a nonnegative distance can be skipped without walking the elements,
+     *         or {@code false} to track progress one element at a time
+     */
+    protected boolean canSeekWithoutTraversal() {
         return false;
+    }
+
+    /**
+     * Whether a bulk advance walks the input one element at a time. A long walk can be split into
+     * batches to observe closure. An adapter can have its own advance method even for a plain input.
+     */
+    final boolean advancesByWalking() {
+        return traversalForSplit(false) == SplitTraversal.WALK;
+    }
+
+    enum SplitTraversal {
+        WALK, BULK, CYCLE
+    }
+
+    // A compact source behind skipLast can be drained before the first hasNext()
+    // would allocate and fill a potentially very large lookahead queue.
+    boolean tryDrainSplitTail() {
+        return false;
+    }
+
+    // A split can discard the rest of a walk in batches, checking for cancellation in between.
+    // Return this for a walk, null to keep a specialized bulk operation, or the wrapped cursor
+    // when that cursor decides. Resolve iteratively so chains of adapters do not grow the stack.
+    ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+        return (!counting || inputForTailCount() != null) && skipKind(this) == SKIP_BY_NEXT ? this : null;
+    }
+
+    final SplitTraversal traversalForSplit(final boolean counting) {
+        ObjIteratorEx<?> current = this;
+        ObjIteratorEx<?> checkpoint = this;
+        long steps = 0;
+        while (current != null) {
+            final ObjIteratorEx<?> next = current.splitWalkSource(counting);
+            if (next == current) {
+                return SplitTraversal.WALK;
+            }
+            // A boxed primitive period can sit behind widening, a resolved skip or
+            // a selected lazy cursor. Draining by Long.MAX_VALUE chunks can still
+            // require billions of calls when a whole long range is repeated.
+            if (next == null
+                    && (current instanceof AbstractStream.WidePosition || current.canCountWideCycle() || isWidePrimitive(current.wideSeekPosition()))) {
+                return SplitTraversal.CYCLE;
+            }
+            if (next == checkpoint) {
+                return SplitTraversal.BULK; // Leave a recursive deferred source to its usual recursion guard.
+            }
+            steps++;
+            if ((steps & (steps - 1)) == 0) {
+                checkpoint = next;
+            }
+            current = next;
+        }
+        return SplitTraversal.BULK;
+    }
+
+    private static boolean isWidePrimitive(final AbstractStream.WidePosition position) {
+        return position instanceof StreamBase.PartialCycle || position instanceof StreamBase.PrimitiveStep;
+    }
+
+    final ObjIteratorEx<?> wrappedWalkSource(Iterator<?> input, final boolean counting) {
+        final Iterator<?> view = input;
+        input = StreamBase.primitiveSource(input, true);
+        if (input instanceof ObjIteratorEx<?> obj) {
+            return obj;
+        }
+        if (input instanceof StreamBase.LazyCursor) {
+            // An unresolved supplier may still choose an endless walk.
+            return this;
+        }
+        if (input == null || InternalUtil.fixedIteratorSize(input) >= 0) {
+            return null;
+        }
+        if (input instanceof StreamBase.PrimitiveStep step) {
+            // The original input can still be a walk, including an exposed, partly read period
+            // whose owner is independent of this split or tail. Keep local cancellation checks.
+            final long known = step.selectedSize();
+            if (known == StreamBase.UNBOUNDED_SIZE) {
+                return StreamBase.primitiveSource(view, false) instanceof StreamBase.LimitCursor ? null : this;
+            }
+            return known >= 0 || counting && step.freshOutputSize() != null ? null : this;
+        }
+        // An unknown first period can itself be an endless walk. Keep cancellation
+        // checks in an enclosing split until the cycle has a seekable cache.
+        if (input instanceof StreamBase.RetainedCycleCursor) {
+            return supportsFailureAtomicAdvance(input) || counting && input instanceof StreamBase.PartialCycle && wrappedSize(input) >= 0 ? null : this;
+        }
+        if (input instanceof IteratorEx<?>) {
+            return skipKind(input) == SKIP_BY_NEXT && (!counting || DEFAULT_COUNTS.get(input.getClass())) ? this : null;
+        }
+        return counting && (input instanceof ObjIterator<?> || input instanceof ObjListIterator<?> || InternalUtil.isPlainListIterator(input)) ? null : this;
     }
 
     static boolean supportsFailureAtomicAdvance(final Iterator<?> iterator) {
@@ -101,11 +674,15 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         return false;
     }
 
+    // Negative so it cannot be confused with the number of elements left after a failed skip.
+    static final long END_OF_SOURCE = -1;
+
     /**
      * Internal: skips up to {@code n} elements, as {@link #advance(long)} does, for a caller that resumes the skip after a
-     * failure ({@code Stream.step}, for the gap between two selected elements). A normal return means that the skip is
-     * complete (or that the source ended), and {@code left[0]} is then meaningless (it need not be written). If this
-     * method throws, {@code left[0]} holds how many of the {@code n} elements are still to be skipped: the number of
+     * failure ({@code Stream.step}, for the gap between two selected elements). The caller starts with a non-negative
+     * {@code left[0]}. A walk that observes {@code hasNext() == false} sets {@code left[0]} to {@link #END_OF_SOURCE}
+     * so the caller can stop without probing a possibly closed source. A completed skip may leave the slot untouched.
+     * If this method throws, {@code left[0]} holds how many of the {@code n} elements are still to be skipped, the number of
      * elements not consumed (an element whose read failed counts as not consumed, as in {@code Seq.step}).
      *
      * <p>Callers use this method only on an iterator whose {@link #skipKind(Iterator)} is {@link #SKIP_BY_NEXT} or
@@ -123,11 +700,11 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
      * rest is skipped by one {@code advance}, as {@code skip(n)} does.
      *
      * @param n the number of elements to skip; nothing is skipped if it is zero or negative
-     * @param left a one-element array that receives, if this method throws, the number of elements still to be skipped
+     * @param left a one-element array reporting exhaustion or the number of elements left after a failure
      */
     // deep review 2026-11-30 (round 7, step): the walk lives here, so that its call sites are shared only by the iterator
     // classes that keep this default (map, filter, peek ...), as those of the inherited IteratorEx.advance() loop are.
-    // Counted in a local, in runs up to the next re-check point, and written to left[0] only on a failure: a field
+    // Counted in a local, in runs up to the next re-check point, and written to left[0] only on failure or exhaustion: a field
     // written per element measured ~4x slower for step(64) over a plain iterator (round 5), and even one write of
     // left[0] per gap (read back by step) ~25% slower for step(2) over an in-memory source in a JVM running only that.
     // The kind of the iterator is not tested here: a per-gap class test measured 5-7x slower for map(..).step(2) in a
@@ -143,21 +720,22 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             return;
         }
 
-        if (supportsFailureAtomicAdvance()) {
-            try {
+        try {
+            if (supportsFailureAtomicAdvance()) {
                 advance(n);
-            } catch (final Throwable e) {
-                left[0] = n; // a failed failure-atomic advance consumed nothing
-                throw e;
+                return;
             }
-
-            return;
+        } catch (final Throwable e) {
+            left[0] = n; // Neither a failed capability check nor a failed atomic advance consumes elements.
+            throw e;
         }
 
         if (n == 1) {
             try {
                 if (hasNext()) {
                     next();
+                } else {
+                    left[0] = END_OF_SOURCE;
                 }
             } catch (final Throwable e) {
                 left[0] = 1;
@@ -175,7 +753,8 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             while (rest > recheckAt) {
                 try {
                     if (!hasNext()) {
-                        return; // the source ended inside the skip
+                        left[0] = END_OF_SOURCE;
+                        return;
                     }
 
                     next();
@@ -202,21 +781,16 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     }
 
     /**
-     * Internal: skips up to {@code n} elements exactly as {@link #advance(long)} does, and tells whether this iterator
-     * reported its end inside the skip, for a caller that must not ask an iterator again once it has reported its end
-     * there ({@code forEachPair}/{@code forEachTriple}, for the gap between two windows).
+     * Skips up to {@code n} elements as {@link #advance(long)} does and reports any observed end of input.
+     * Windowed operations use this information to avoid probing an exhausted source again after a gap.
      *
-     * <p>This default is {@code advance(n)}, which does not tell: it returns {@code false}, and the caller asks
-     * {@link #hasNext()} as before. The wrapper of {@link #of(Iterator)} over a plain iterator, whose {@code advance(n)}
-     * is a {@code hasNext()}/{@code next()} loop, tells; so do the stages that pass a skip on to their upstream
-     * ({@code mapFirst}, {@code limit}, {@code skip}, {@code skipRange}, {@code appendIfEmpty}, {@code ifEmpty}, the tail
-     * of {@code splitAt(Predicate)}, {@code defer}): they tell what their upstream tells (round 15). An iterator whose
-     * {@code advance(n)} is the inherited {@code next()} loop ({@link #SKIP_BY_NEXT}) is skipped by
-     * {@link #walkReportingEnd(long)} instead: see {@link #skipReportingEnd(ObjIteratorEx, long, int)}.
+     * <p>The default delegates to {@code advance(n)} and returns {@code false} because the delegate cannot
+     * report whether it reached the end. Wrappers that walk a plain iterator or forward a skip to another
+     * reporting iterator can return {@code true} when they observe exhaustion.
      *
-     * @param n the number of elements to skip; nothing is skipped if it is zero or negative
-     * @return {@code true} if this iterator reported its end inside the skip; {@code false} if the skip is complete or
-     *         if that is not known
+     * @param n the number of elements to skip. A nonpositive value leaves the iterator unchanged.
+     * @return {@code true} if the iterator reported exhaustion during the skip, or {@code false} if the skip
+     *         completed or exhaustion is unknown
      */
     // deep review 2026-11-30 (round 14, H5); round 16: protected, so that an iterator of abacus-core outside this package
     // (the bridge of Seq.stream()) can tell it too. Not for use outside abacus-core.
@@ -267,10 +841,26 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         return upstreamKind == SKIP_BY_NEXT ? upstream.walkReportingEnd(n) : upstream.advanceReportingEnd(n);
     }
 
+    // Positional splits can retry a failed prefix. A cycle and a windowed source can
+    // expose more progress here than in their ordinary, non-resumable step gaps.
+    boolean advanceForSplit(final long n, final long[] left, final int kind) {
+        left[0] = n;
+
+        if (this instanceof AbstractStream.CycleIterator<?> cycle) {
+            cycle.advanceWithProgress(n, left);
+        } else if (kind == SKIP_BY_OWN_ADVANCE) {
+            return advanceReportingEnd(n);
+        } else {
+            advanceResumably(n, left);
+        }
+
+        return left[0] == END_OF_SOURCE;
+    }
+
     /**
      * {@link #skipKind(Iterator)}: no class of the iterator below its {@code IteratorEx} base class ({@code ObjIteratorEx}
-     * or one of the primitive {@code IntIteratorEx} ... {@code ByteIteratorEx}, if it has one) declares
-     * {@code advance(long)}, so its {@code advance(n)} is the inherited {@code next()} loop; the default
+     * or one of the primitive {@code IntIteratorEx} ... {@code ByteIteratorEx}, if it has one) and no more
+     * specific interface overrides {@code advance(long)}. Its {@code advance(n)} is the inherited {@code next()} loop. The default
      * {@code advanceResumably(long, long[])} of its base class reads the same elements.
      */
     static final int SKIP_BY_NEXT = 1;
@@ -284,9 +874,8 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
 
     /**
      * {@link #skipKind(Iterator)}: the iterator has an {@code advance(n)} of its own and no resumable one - in this package
-     * (split, sliding, splitAt, cycled, combinations, the array-backed mapFirst/mapLast, indexed, boxed, a range, the
-     * primitive conversions such as {@code asLongStream()} ...) or outside it (Dataset, Sheet, {@code Seq.stream()}, a
-     * user's class). It is skipped by its own {@code advance(n)}, as before.
+     * (split, sliding, splitAt, cycled, combinations, the array-backed mapFirst/mapLast, a range, etc.)
+     * or outside it (Dataset, Sheet, {@code Seq.stream()}, a user's class). It is skipped by its own {@code advance(n)}.
      */
     static final int SKIP_BY_OWN_ADVANCE = 3;
 
@@ -297,6 +886,28 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     private static final Class<?>[] ITERATOR_EX_BASES = { ObjIteratorEx.class, IntIteratorEx.class, LongIteratorEx.class, DoubleIteratorEx.class,
             FloatIteratorEx.class, ShortIteratorEx.class, CharIteratorEx.class, ByteIteratorEx.class };
 
+    // A boxed primitive iterator can inherit the ordinary walk for advance but supply a custom count.
+    private static final ClassValue<Boolean> DEFAULT_COUNTS = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> type) {
+            try {
+                final Class<?> owner = type.getMethod("count").getDeclaringClass();
+                return owner == IteratorEx.class || isIteratorExBase(owner);
+            } catch (final LinkageError | SecurityException | NoSuchMethodException e) {
+                return false;
+            }
+        }
+    };
+
+    private static boolean isIteratorExBase(final Class<?> cls) {
+        for (final Class<?> base : ITERATOR_EX_BASES) {
+            if (cls == base) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // deep review 2026-11-30 (round 7, step): see skipKind(Iterator). Computed once per class, by reflection.
     // deep review 2026-11-30 (round 8, T-2): one rule for the object and the primitive iterators (see ITERATOR_EX_BASES).
     private static final ClassValue<Integer> SKIP_KINDS = new ClassValue<>() {
@@ -304,14 +915,14 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         protected Integer computeValue(final Class<?> type) {
             try {
                 return classify(type);
-            } catch (final LinkageError | SecurityException e) {
+            } catch (final LinkageError | SecurityException | NoSuchMethodException e) {
                 // getDeclaredMethods() resolves the types in the signatures of every method of the class: a class that
                 // cannot be inspected keeps its own advance(n), i.e. the behaviour before round 7.
                 return SKIP_BY_OWN_ADVANCE;
             }
         }
 
-        private Integer classify(final Class<?> type) {
+        private Integer classify(final Class<?> type) throws NoSuchMethodException {
             final String packageName = ObjIteratorEx.class.getPackageName();
 
             for (Class<?> cls = type; cls != null && !isIteratorExBase(cls) && cls != Object.class; cls = cls.getSuperclass()) {
@@ -340,17 +951,17 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                 }
             }
 
-            return SKIP_BY_NEXT;
-        }
+            // A subinterface of IteratorEx can override the default advance without leaving a declaration
+            // in the class hierarchy. Calling next() instead would run callbacks its bulk skip bypasses.
+            if (IteratorEx.class.isAssignableFrom(type)) {
+                final Class<?> provider = type.getMethod("advance", long.class).getDeclaringClass();
 
-        private boolean isIteratorExBase(final Class<?> cls) {
-            for (final Class<?> base : ITERATOR_EX_BASES) {
-                if (cls == base) {
-                    return true;
+                if (provider.isInterface() && provider != IteratorEx.class) {
+                    return SKIP_BY_OWN_ADVANCE;
                 }
             }
 
-            return false;
+            return SKIP_BY_NEXT;
         }
 
         private boolean extendsIteratorExBase(final Class<?> cls) {
@@ -367,22 +978,38 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     /**
      * Returns how an iterator is skipped by a caller that resumes an interrupted skip ({@code step} of the object and the
      * primitive streams, and the stages that pass a skip on to their upstream): {@link #SKIP_BY_NEXT},
-     * {@link #SKIP_RESUMABLY} or {@link #SKIP_BY_OWN_ADVANCE}. Decided by the class of the iterator (cached per class), by
-     * one rule for the object and the primitive iterators; failure-atomicity stays the runtime capability
-     * {@link #supportsFailureAtomicAdvance()}. Too slow for a per-gap path: a caller asks once and keeps the result.
+     * {@link #SKIP_RESUMABLY} or {@link #SKIP_BY_OWN_ADVANCE}. The classification is cached by iterator class.
+     * A widening conversion also consults the source to preserve a custom bulk advance. The caller can reuse
+     * this result for every gap. Failure atomicity is a separate runtime capability, reported by
+     * {@link #supportsFailureAtomicAdvance()}.
      *
      * @param iterator the iterator to classify
      * @return the kind of skip
      */
     // deep review 2026-11-30 (round 7, step)
     static int skipKind(final Iterator<?> iterator) {
+        // A widening stage only changes the value returned by next(). A custom non-resumable
+        // advance must still receive the whole gap in one call, even across multiple conversions.
+        if (iterator instanceof Widening widened) {
+            return skipKind(widened.input()) == SKIP_BY_OWN_ADVANCE ? SKIP_BY_OWN_ADVANCE : SKIP_RESUMABLY;
+        }
+
         return SKIP_KINDS.get(iterator.getClass());
     }
 
+    interface Widening extends StreamBase.SelectedInput {
+        IteratorEx<?> input();
+
+        @Override
+        default Iterator<?> selectedInput() {
+            return input();
+        }
+    }
+
     /**
-     * Skips {@code n} elements of an iterator of kind {@link #SKIP_BY_OWN_ADVANCE} as {@code Stream.step} did before
-     * round 7: one call of its own {@code advance(n)}; if that throws, all {@code n} elements are left when the iterator
-     * reported a failure-atomic advance, none otherwise (an interrupted skip counts as done).
+     * Skips {@code n} elements with one call to the iterator's own {@code advance(n)}. If that call fails,
+     * a failure-atomic iterator has all {@code n} elements left and an opaque advance counts as complete.
+     * A wrapped object cycle can report its precise first-round progress to a resumable adapter.
      *
      * @param iterator the iterator to skip
      * @param n the number of elements to skip
@@ -390,9 +1017,15 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
      */
     // deep review 2026-11-30 (round 7, step)
     static void advanceAsBefore(final IteratorEx<?> iterator, final long n, final long[] left) {
-        final boolean failureAtomic = supportsFailureAtomicAdvance(iterator);
+        if (iterator instanceof AbstractStream.CycleIterator<?> cycle) {
+            cycle.advanceWithProgress(n, left);
+            return;
+        }
+
+        boolean failureAtomic = true; // A failed capability check occurs before any advance.
 
         try {
+            failureAtomic = supportsFailureAtomicAdvance(iterator);
             iterator.advance(n);
         } catch (final Throwable e) {
             left[0] = failureAtomic ? n : 0;
@@ -400,18 +1033,94 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         }
     }
 
+    // An object stream can wrap any of the primitive iterators. Keep the skip progress and end signal
+    // across that boundary. Use only for these base classes and their subclasses that have a resumable
+    // implementation or inherit the default walk. A custom advance alone needs the separate bulk path.
+    static void forwardResumableAdvance(final IteratorEx<?> iterator, final long n, final long[] left) {
+        switch (iterator) {
+            case ObjIteratorEx<?> it -> it.advanceResumably(n, left);
+            case ByteIteratorEx it -> it.advanceResumably(n, left);
+            case CharIteratorEx it -> it.advanceResumably(n, left);
+            case ShortIteratorEx it -> it.advanceResumably(n, left);
+            case IntIteratorEx it -> it.advanceResumably(n, left);
+            case LongIteratorEx it -> it.advanceResumably(n, left);
+            case FloatIteratorEx it -> it.advanceResumably(n, left);
+            case DoubleIteratorEx it -> it.advanceResumably(n, left);
+            default -> throw new AssertionError(iterator.getClass());
+        }
+    }
+
+    // A primitive adapter can discover exhaustion while skipping a gap. Preserve that observation
+    // when control returns to an object stage. The caller reuses one slot across successive gaps.
+    private static boolean skipWrapped(final IteratorEx<?> input, final long n, final int kind, final long[] left) {
+        if (input instanceof ObjIteratorEx<?> obj) {
+            return skipReportingEnd(obj, n, kind);
+        }
+        if (kind == SKIP_BY_OWN_ADVANCE) {
+            input.advance(n);
+            return false;
+        }
+        if (kind == SKIP_BY_NEXT) {
+            long remaining = n;
+            while (remaining > 0 && input.hasNext()) {
+                input.next();
+                remaining--;
+            }
+            return remaining > 0;
+        }
+
+        left[0] = 0;
+        forwardResumableAdvance(input, n, left);
+        return left[0] == END_OF_SOURCE;
+    }
+
+    // Primitive adapters must skip in boxed form. Unboxing a skipped null would throw
+    // after the source had already advanced, leaving the retry one element out of step.
+    static void advanceBoxedResumably(final Iterator<?> iterator, final long n, final long[] left) {
+        if (n <= 0) {
+            return;
+        }
+
+        if (iterator instanceof IteratorEx<?> extended) {
+            if (skipKind(extended) == SKIP_BY_OWN_ADVANCE) {
+                advanceAsBefore(extended, n, left);
+                return;
+            } else if (extended instanceof ObjIteratorEx<?> obj) {
+                obj.advanceResumably(n, left);
+                return;
+            }
+        }
+
+        long remaining = n;
+
+        try {
+            while (remaining > 0 && iterator.hasNext()) {
+                iterator.next();
+                remaining--;
+            }
+
+            if (remaining > 0) {
+                left[0] = END_OF_SOURCE;
+            }
+        } catch (final Throwable e) {
+            left[0] = remaining;
+            throw e;
+        }
+    }
+
     /**
-     * Returns an empty ObjIteratorEx with no elements.
-     * This iterator's hasNext() will always return {@code false} and next() will throw NoSuchElementException.
+     * Returns the shared empty iterator.
+     * {@link #hasNext()} always returns {@code false}, and {@link #next()} always
+     * throws {@link NoSuchElementException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjIteratorEx<String> iter = ObjIteratorEx.empty();
-     * assertFalse(iter.hasNext());
+     * iter.hasNext();   // false
      * }</pre>
      *
-     * @param <T> the type of elements
-     * @return an empty ObjIteratorEx instance
+     * @param <T> the element type
+     * @return the empty {@code ObjIteratorEx}
      */
     @SuppressWarnings({ "java:S1845", "SameReturnValue" })
     public static <T> ObjIteratorEx<T> empty() {
@@ -419,18 +1128,22 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     }
 
     /**
-     * Creates an ObjIteratorEx from the given array.
-     * Returns an empty iterator if the array is {@code null} or empty.
+     * Returns an iterator over the array in index order.
+     * The iterator reads directly from the array, so changes to unread elements are visible.
+     *
+     * <p>Passing {@code (String) null} supplies one {@code null} element.
+     * Passing {@code (String[]) null} gives an empty iterator.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjIteratorEx<String> iter = ObjIteratorEx.of("a", "b", "c");
-     * assertEquals("a", iter.next());
+     * String[] values = {"a", "b", "c"};
+     * ObjIteratorEx<String> iter = ObjIteratorEx.of(values);
+     * iter.count();   // 3
      * }</pre>
      *
-     * @param <T> the type of elements
-     * @param a the array to iterate over (can be {@code null} or empty)
-     * @return an ObjIteratorEx for the given array, or empty iterator if array is null/empty
+     * @param <T> the element type
+     * @param a the source array, which may be {@code null}
+     * @return an iterator over the array, or an empty iterator if {@code a} is {@code null} or empty
      */
     @SafeVarargs
     public static <T> ObjIteratorEx<T> of(final T... a) {
@@ -438,23 +1151,24 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     }
 
     /**
-     * Creates an ObjIteratorEx from a portion of the given array.
-     * The iterator will include elements from fromIndex (inclusive) to toIndex (exclusive).
+     * Returns an iterator over the array from {@code fromIndex} inclusive to {@code toIndex} exclusive.
+     * The iterator reads directly from the array, so changes to unread elements are visible.
+     * A {@code null} array has length zero for range checks.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * String[] arr = {"a", "b", "c", "d", "e"};
-     * ObjIteratorEx<String> iter = ObjIteratorEx.of(arr, 1, 4);
-     * assertEquals("b", iter.next());   // starts at index 1
+     * String[] values = {"a", "b", "c"};
+     * ObjIteratorEx<String> iter = ObjIteratorEx.of(values, 1, 3);
+     * iter.next();   // "b"
      * }</pre>
      *
-     * @param <T> the type of elements
-     * @param a the array to iterate over
+     * @param <T> the element type
+     * @param a the source array, which may be {@code null}
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return an ObjIteratorEx for the specified array range
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > a.length},
-     *         or {@code fromIndex > toIndex}; a {@code null} array is treated as having length zero
+     * @return an iterator over the range, or an empty iterator if the range is empty
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex},
+     *         or {@code toIndex} exceeds the array length
      */
     public static <T> ObjIteratorEx<T> of(final T[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
@@ -499,13 +1213,23 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             }
 
             @Override
+            long remainingForCount() {
+                return hasNext() ? endIndex - cursor : 0;
+            }
+
+            @Override
+            boolean canReadWithoutCallback() {
+                return true;
+            }
+
+            @Override
             boolean supportsFailureAtomicAdvance() {
                 return true;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || cursor >= endIndex) {
+                if (n <= 0) {
                     return;
                 }
 
@@ -587,6 +1311,13 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             }
 
             @Override
+            void appendNextBatch(final ArrayList<? super T> result) {
+                ArrayStream.appendRange(result, arr, cursor, endIndex);
+                cursor = endIndex;
+                arr = null;
+            }
+
+            @Override
             public List<T> toList() {
                 if (cursor >= endIndex) {
                     arr = null;
@@ -604,11 +1335,19 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     }
 
     /**
-     * Creates an ObjIteratorEx from a Collection.
-     * Returns an empty iterator if the collection is {@code null} or empty. Otherwise the collection's iterator is
-     * obtained by this call; the collection's {@code size()} is not called until a bulk operation
-     * ({@link #toArray()}, {@link #toList()}, ...) or {@link BufferedIterator#max()} needs a size hint, because it is not a
-     * constant-time operation for every collection. The collection must not change before the returned iterator is used.
+     * Returns an iterator over the supplied {@link Collection}. The collection must
+     * remain unchanged until traversal begins. For a nonempty collection, the source
+     * iterator is obtained immediately except for the repeated lists described below.
+     *
+     * <p>For a list from {@link java.util.Collections#nCopies(int, Object)} or an immutable
+     * view sharing its storage, the iterator records the repeated reference and count.
+     * Direct array and list conversions throw {@link IllegalStateException} if more than
+     * {@code Integer.MAX_VALUE - 8} elements remain.</p>
+     *
+     * <p>For an exact {@link ArrayList} or a list returned by {@link Arrays#asList(Object[])},
+     * {@link #count()} can consume the remainder in constant time. Apart from the
+     * {@link Collection#isEmpty()} check, the factory defers querying the collection size
+     * until an operation such as {@link #toArray()} or {@link #toList()} needs it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -617,9 +1356,10 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
      * long count = iter.count();   // count is 3
      * }</pre>
      *
-     * @param <T> the type of elements
-     * @param c the collection to iterate over (can be {@code null})
-     * @return an ObjIteratorEx over the collection, or an empty iterator if {@code c} is {@code null} or empty
+     * @param <T> the element type
+     * @param c the source collection, which may be {@code null}
+     * @return an iterator over the elements, or an empty iterator if {@code c} is {@code null} or empty
+     * @see #of(Iterable)
      */
     public static <T> ObjIteratorEx<T> of(final Collection<? extends T> c) {
         // An empty collection allocates neither its iterator nor the wrapper below (review 2026-11-27); the collection must
@@ -628,15 +1368,34 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             return empty();
         }
 
+        return ofNonEmpty(c);
+    }
+
+    // Stream factories already checked the size or emptiness. Some collection views scan their source to do so.
+    static <T> ObjIteratorEx<T> ofNonEmpty(final Collection<? extends T> c) {
+        final List<? extends T> copies = InternalUtil.copiesList(c);
+        if (copies != null) {
+            return new Stream.RepeatIterator<>(copies.get(0), copies.size(), true);
+        }
+
+        return ofCollectionIterator(c);
+    }
+
+    // Primitive factories handle nCopies before opening the general, possibly callback-driven iterator.
+    static <T> ObjIteratorEx<T> ofCollectionIterator(final Collection<? extends T> c) {
         final Iterator<? extends T> iter = c.iterator();
 
         if (iter == ObjIterator.empty() || iter == ObjListIterator.empty() || iter == BufferedIterator.EMPTY) {
             return empty();
         }
 
-        final boolean exactSizeHint = c instanceof ArrayList || c instanceof ImmutableCollection;
+        return new CollectionBufferedIterator<>(c, iter);
+    }
 
-        return new CollectionBufferedIterator<>(c, iter, exactSizeHint);
+    // Joins can keep the bulk copy of exact JDK array-backed lists. Custom iterators
+    // need a cancellation check during materialization, even if the list reports a size.
+    static boolean canCopyListForJoin(final ObjIteratorEx<?> source) {
+        return source instanceof CollectionBufferedIterator<?> input && input.arrayCopyable;
     }
 
     private static final class CollectionBufferedIterator<T> extends BufferedIterator<T> {
@@ -644,6 +1403,7 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         private static final Class<?> ARRAYS_AS_LIST_CLASS = Arrays.asList().getClass();
 
         private Iterator<? extends T> iter;
+        private long[] endProbe;
         // The collection's iterator when it holds a resource (IteratorEx or AutoCloseable). `iter` is released as soon as it
         // is exhausted, so closeResource() closes this reference instead: an exhausted resource iterator is still closed,
         // as in r156 (review 2026-11-27).
@@ -657,7 +1417,6 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         private Collection<? extends T> source;
         private int sizeHint = UNRESOLVED;
         private int consumed; // the number of elements taken from `iter` so far (saturating)
-        private final boolean exactSizeHint;
         // deep review 2026-12-04 G19: while no element has been taken from the source, toArray()/toArray(A[]) of a
         // java.util.ArrayList or an Arrays.asList(..) list, and toList() of an ArrayList, copy it with its own toArray()
         // (one array copy; new ArrayList<>(arrayList) keeps that array) instead of draining its iterator element by element
@@ -668,12 +1427,11 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         private final boolean arrayCopyable;
         private final boolean listCopyable;
 
-        CollectionBufferedIterator(final Collection<? extends T> source, final Iterator<? extends T> iter, final boolean exactSizeHint) {
+        CollectionBufferedIterator(final Collection<? extends T> source, final Iterator<? extends T> iter) {
             super(0); // max() is overridden: it reports the lazily taken size hint
             this.source = source;
             this.iter = iter;
             this.closeable = iter instanceof IteratorEx<?> || iter instanceof AutoCloseable ? iter : null;
-            this.exactSizeHint = exactSizeHint;
             this.listCopyable = source.getClass() == ArrayList.class;
             this.arrayCopyable = listCopyable || source.getClass() == ARRAYS_AS_LIST_CLASS;
         }
@@ -719,7 +1477,8 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         }
 
         private void addConsumed(final long n) {
-            consumed = (int) Math.min(Integer.MAX_VALUE, consumed + n);
+            // A compact iterator can still have Long.MAX_VALUE values after a partial read.
+            consumed += (int) Math.min(Integer.MAX_VALUE - consumed, n);
         }
 
         private void release() {
@@ -762,13 +1521,57 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         }
 
         @Override
-        boolean supportsFailureAtomicAdvance() {
-            final Iterator<? extends T> it = iter;
-            return it == null || ObjIteratorEx.supportsFailureAtomicAdvance(it);
+        ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+            return counting && arrayCopyable ? null : wrappedWalkSource(iter, counting);
         }
 
         @Override
-        public void advance(long n) {
+        boolean isPlainListCursor() {
+            return iter == null || InternalUtil.isPlainListIterator(iter);
+        }
+
+        @Override
+        T readLastAfterProbe() {
+            if (!arrayCopyable) {
+                return super.readLastAfterProbe();
+            }
+
+            // Only exact ArrayList and Arrays.asList instances have a private iterator
+            // and trusted indexed reads. Take the normal first step to detect a structural
+            // change, even when a retained cursor has already consumed part of the list.
+            iter.next();
+            final List<? extends T> list = (List<? extends T>) source;
+            final T last = list.getLast();
+            consumed = list.size();
+            release();
+            return last;
+        }
+
+        @Override
+        long drainPlainList() {
+            return canReadWithoutCallback() ? count() : -1;
+        }
+
+        @Override
+        long remainingForCount() {
+            return iter == null ? 0 : InternalUtil.fixedIteratorSize(iter);
+        }
+
+        @Override
+        long skipBufferedResults(final long limit) {
+            final long skipped = skipBufferedInput(iter, limit);
+            addConsumed(skipped);
+            return skipped;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            final Iterator<? extends T> it = iter;
+            return it == null || InternalUtil.fixedIteratorSize(it) >= 0 || ObjIteratorEx.supportsFailureAtomicAdvance(it);
+        }
+
+        @Override
+        public void advance(final long n) {
             if (n <= 0) {
                 return;
             }
@@ -783,42 +1586,12 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                 iterEx.advance(n);
                 addConsumed(skipped);
             } else {
-                while (n > 0 && it.hasNext()) {
-                    it.next();
-                    if (consumed != Integer.MAX_VALUE) {
-                        consumed++;
-                    }
-                    n--;
-                }
-
-                if (n > 0) {
-                    release();
-                }
+                advanceCollection(it, n, null);
             }
         }
 
-        // deep review 2026-11-30 (round 7, step): as advance(n) over the collection's plain iterator (never failure-atomic),
-        // with the skipped elements counted, in this class's own loop (see the of(Iterator) wrapper). An IteratorEx of
-        // the collection (rare: its kind is looked up per call) is read by next() if that is what its advance(n) does,
-        // and otherwise skipped by advance(n), as before.
-        @Override
-        void advanceResumably(final long n, final long[] left) {
-            final Iterator<? extends T> it = iter;
-
-            if (it == null) {
-                return;
-            } else if (it instanceof final IteratorEx<?> iterEx) {
-                if (skipKind(iterEx) == SKIP_BY_NEXT) {
-                    super.advanceResumably(n, left);
-                } else {
-                    advanceAsBefore(this, n, left);
-                }
-
-                return;
-            }
-
-            long rest = n;
-
+        private void advanceCollection(final Iterator<?> it, final long n, final long[] left) {
+            long rest = n - skipBufferedResults(n);
             try {
                 while (rest > 0 && it.hasNext()) {
                     it.next();
@@ -826,15 +1599,79 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                         consumed++;
                     }
                     rest--;
+                    if ((rest & 1023) == 0 && rest > 0) {
+                        rest -= skipBufferedResults(rest);
+                    }
                 }
-            } catch (final Throwable e) {
-                left[0] = rest;
-                throw e;
+            } catch (final Throwable failure) {
+                if (left != null) {
+                    left[0] = rest;
+                }
+                throw failure;
             }
 
             if (rest > 0) {
-                release(); // the source ended inside the skip
+                if (left != null) {
+                    left[0] = END_OF_SOURCE;
+                }
+                release();
             }
+        }
+
+        @Override
+        protected boolean advanceReportingEnd(final long n) {
+            if (n <= 0) {
+                return false;
+            }
+            if (!(iter instanceof IteratorEx<?> input)) {
+                advance(n);
+                return iter == null;
+            }
+
+            final long skipped = Math.min(n, remainingHint());
+            if (endProbe == null) {
+                endProbe = new long[1];
+            }
+            if (skipWrapped(input, n, skipKind(input), endProbe)) {
+                release();
+                return true;
+            }
+            addConsumed(skipped);
+            return false;
+        }
+
+        @Override
+        void advanceResumably(final long n, final long[] left) {
+            final Iterator<? extends T> it = iter;
+
+            if (it == null || n <= 0) {
+                return;
+            } else if (it instanceof final IteratorEx<?> iterEx) {
+                final int kind = skipKind(iterEx);
+                if (kind == SKIP_BY_NEXT) {
+                    super.advanceResumably(n, left);
+                } else if (kind == SKIP_RESUMABLY) {
+                    left[0] = n; // A failed size lookup has not consumed any elements.
+                    final long skipped = Math.min(n, remainingHint());
+                    try {
+                        forwardResumableAdvance(iterEx, n, left);
+                    } catch (final Throwable e) {
+                        addConsumed(Math.min(skipped, n - left[0]));
+                        throw e;
+                    }
+
+                    addConsumed(skipped);
+                    if (left[0] == END_OF_SOURCE) {
+                        release();
+                    }
+                } else {
+                    advanceAsBefore(this, n, left);
+                }
+
+                return;
+            }
+
+            advanceCollection(it, n, left);
         }
 
         @Override
@@ -845,7 +1682,16 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             }
 
             final long result;
-            if (it instanceof final IteratorEx<?> iterEx) {
+            if (arrayCopyable) {
+                // Only the two exact JDK list classes have a trusted size and a private, callback-free cursor.
+                // Take the same first step as a drain to preserve ArrayList's fail-fast behavior.
+                if (it.hasNext()) {
+                    it.next();
+                    result = source.size() - consumed;
+                } else {
+                    result = 0;
+                }
+            } else if (it instanceof final IteratorEx<?> iterEx) {
                 result = iterEx.count();
             } else if (it instanceof final ObjIterator<?> objIter) {
                 result = objIter.count();
@@ -949,7 +1795,9 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
 
         private List<T> drainToList(final Iterator<? extends T> it) {
             final int remainingHint = remainingHint();
-            final int initialCapacity = exactSizeHint ? remainingHint : Math.min(remainingHint, 1024);
+            // Only trust the exact array-backed list classes. Subclasses and immutable
+            // views can delegate size() to a source that overestimates the remainder.
+            final int initialCapacity = arrayCopyable ? remainingHint : Math.min(remainingHint, 1024);
             final List<T> list = new ArrayList<>(initialCapacity);
 
             while (it.hasNext()) {
@@ -972,8 +1820,10 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     }
 
     /**
-     * Wraps an Iterator as an ObjIteratorEx.
-     * If the iterator is already an ObjIteratorEx, it is returned as-is.
+     * Returns a stream iterator that shares the supplied iterator's cursor.
+     * An existing {@code ObjIteratorEx} is returned unchanged. Otherwise the adapter
+     * forwards resource cleanup to the source if it implements {@link IteratorEx}
+     * or {@link AutoCloseable}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -981,24 +1831,32 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
      * ObjIteratorEx<String> iterEx = ObjIteratorEx.of(iter);
      * }</pre>
      *
-     * @param <T> the type of elements
-     * @param iterator the Iterator to wrap (can be {@code null})
-     * @return the same instance if {@code iterator} is already an ObjIteratorEx, an ObjIteratorEx wrapping the given iterator, or an empty iterator if {@code iterator} is null
+     * @param <T> the element type
+     * @param iterator the iterator to adapt, which may be {@code null}
+     * @return an {@code ObjIteratorEx} over the same source, or an empty iterator if {@code iterator} is {@code null}
      */
     public static <T> ObjIteratorEx<T> of(final Iterator<? extends T> iterator) {
         if (iterator == null || iterator == ObjIterator.empty() || iterator == ObjListIterator.empty()) {
             return empty();
         } else if (iterator instanceof ObjIteratorEx) {
             return ((ObjIteratorEx<T>) iterator);
+        } else if (iterator instanceof StreamBase.PrimitiveSeries<?> series) {
+            return new Stream.BoxedSeries<>((StreamBase.PrimitiveSeries<? extends T>) series);
+        } else if (iterator instanceof StreamBase.PrimitiveOrder ordered) {
+            // Both views share a position and a no-op closeResource(). Reusing the
+            // original cursor also keeps its wide counts and checked array copies.
+            return (ObjIteratorEx<T>) ordered.order();
         }
 
         final IteratorEx<? extends T> iterEx = iterator instanceof IteratorEx ? (IteratorEx<? extends T>) iterator : null;
         // deep review 2026-11-30 (round 7, step): see advanceResumably below (looked up here, once, and only for an IteratorEx)
-        final boolean iterExSkipsByNext = iterEx != null && skipKind(iterEx) == SKIP_BY_NEXT;
+        final int iterExKind = iterEx == null ? 0 : skipKind(iterEx);
         final ObjIterator<? extends T> objIter = iterator instanceof ObjIterator ? (ObjIterator<? extends T>) iterator : null;
         final ObjListIterator<? extends T> objListIter = iterator instanceof ObjListIterator ? (ObjListIterator<? extends T>) iterator : null;
 
         return new ObjIteratorEx<>() {
+            private long[] endProbe;
+
             @Override
             public boolean hasNext() {
                 return iterator.hasNext();
@@ -1010,8 +1868,109 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             }
 
             @Override
+            Iterator<?> inputForTailCount() {
+                // These exact JDK cursors cannot call the owner. Keep their ordinary count loop simple.
+                return iterEx == null && objIter == null && objListIter == null && !InternalUtil.isPlainListIterator(iterator) ? iterator : null;
+            }
+
+            @Override
+            boolean isPlainListCursor() {
+                return InternalUtil.isPlainListIterator(iterator);
+            }
+
+            @Override
+            Iterator<?> inputForProbe() {
+                return iterator;
+            }
+
+            @Override
+            long drainPlainList() {
+                return canReadWithoutCallback() ? Iterators.count(iterator) : -1;
+            }
+
+            @Override
+            ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+                return wrappedWalkSource(iterator, counting);
+            }
+
+            @Override
+            int listCapacityAfterProbe() {
+                return boxedListCapacity(iterator);
+            }
+
+            @Override
+            long remainingForCount() {
+                return wrappedSize(iterator);
+            }
+
+            @Override
+            long skipBufferedResults(final long limit) {
+                return skipBufferedInput(iterator, limit);
+            }
+
+            @Override
+            AbstractStream.WidePosition wideSeekPosition() {
+                return StreamBase.primitiveWidePosition(iterator);
+            }
+
+            @Override
+            BigInteger wideRemainingForCount() {
+                return StreamBase.primitiveWideCount(iterator);
+            }
+
+            // Boxing alone keeps the primitive cursor private. An iterator handed out
+            // from the boxed view must preserve the same replay position as the original.
+            @Override
+            protected boolean supportsRetainedCursor() {
+                return iterator instanceof StreamBase.RetainedCycleCursor || iterator instanceof StreamBase.BoundCursor || iterator instanceof Widening;
+            }
+
+            @Override
+            protected void markRetained() {
+                // A boxed skip or limit can hide the cycle several links upstream.
+                IteratorStream.markCycleRetained(iterator);
+            }
+
+            @Override
+            long tryCountWithoutCaching(final long skipped, final long cap, final BigInteger wideSkip) {
+                return tryCountPrimitiveCycle(iterator, skipped, cap, wideSkip);
+            }
+
+            @Override
+            boolean canCountWideCycle() {
+                return iterator instanceof StreamBase.PartialCycle && wrappedSize(iterator) >= 0;
+            }
+
+            @Override
+            long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip, final StreamBase.CycleWindow window) {
+                return iterator instanceof StreamBase.PartialCycle cycle ? cycle.tryCountCycleRemainder(skipped, cap, wideSkip, window) : -1;
+            }
+
+            @Override
+            protected long tryCountCyclePrefix(final long skipped, final long limit) {
+                return tryCountCycle(iterator, skipped, limit, true);
+            }
+
+            @Override
+            protected long countForTerminal() {
+                final long result = tryCountCycle(iterator, 0, Long.MAX_VALUE);
+                return result < 0 ? count() : result;
+            }
+
+            @Override
+            protected long countForTerminal(final long skipped, final long cap) {
+                final long result = tryCountCycle(iterator, skipped, cap);
+                return result < 0 ? super.countForTerminal(skipped, cap) : result;
+            }
+
+            @Override
+            boolean coversPrefixForCount(final long length) {
+                return wrappedCoversPrefix(iterator, length);
+            }
+
+            @Override
             boolean supportsFailureAtomicAdvance() {
-                return ObjIteratorEx.supportsFailureAtomicAdvance(iterator);
+                return iterEx == null ? InternalUtil.fixedIteratorSize(iterator) >= 0 : ObjIteratorEx.supportsFailureAtomicAdvance(iterator);
             }
 
             @Override
@@ -1036,6 +1995,13 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             // loop in advanceReportingEnd(n), forEachPair(3000, ..) over Stream.of(iterator) measured 1.65x slower than
             // r169; with this one about as fast (0.97x), and skip(n)/step(n)/split(..).step(n) are unchanged.
             private long skipPlain(final long n) {
+                if (objIter != null && n >= 1024) {
+                    return advancePlain(iterator, n, null);
+                }
+                if (InternalUtil.fixedIteratorSize(iterator) >= 0) {
+                    return n - Iterators.advance(iterator, n);
+                }
+
                 long rest = n;
 
                 while (rest > 0 && hasNext()) {
@@ -1046,22 +2012,40 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                 return rest;
             }
 
-            // deep review 2026-11-30 (round 7, step): a plain iterator is never failure-atomic, so the skipped elements are
+            // deep review 2026-11-30 (round 7, step): outside a known batch, the skipped elements are
             // counted in this wrapper's own loop, with no re-check: its hasNext()/next() calls are bound statically (this
             // anonymous class has no subclass), so the loop sees only the wrapped iterator classes, as advance(n) does
             // (the shared default walk costs two megamorphic calls per element; a loop over iterator.hasNext()/next()
             // directly measured 2-3x slower than this one for step(64) in a JVM running many stream shapes). A wrapped
-            // IteratorEx whose advance(n) is the next() loop takes the default (the same reads); one with an advance(n)
-            // of its own (an array-backed primitive iterator, a user's class) is skipped by it, as before.
+            // IteratorEx whose advance(n) is the next() loop takes the default. Preserve a specialized skip when available.
             @Override
             void advanceResumably(final long n, final long[] left) {
+                if (n <= 0) {
+                    return;
+                }
+
                 if (iterEx != null) {
-                    if (iterExSkipsByNext) {
+                    if (iterExKind == SKIP_BY_NEXT) {
                         super.advanceResumably(n, left);
+                    } else if (iterExKind == SKIP_RESUMABLY) {
+                        forwardResumableAdvance(iterEx, n, left);
                     } else {
                         advanceAsBefore(this, n, left);
                     }
 
+                    return;
+                }
+
+                if (objIter != null && n >= 1024) {
+                    if (advancePlain(iterator, n, left) > 0) {
+                        left[0] = END_OF_SOURCE;
+                    }
+                    return;
+                }
+                if (InternalUtil.fixedIteratorSize(iterator) >= 0) {
+                    if (Iterators.advance(iterator, n) < n) {
+                        left[0] = END_OF_SOURCE;
+                    }
                     return;
                 }
 
@@ -1072,22 +2056,29 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                         next();
                         rest--;
                     }
+
+                    if (rest > 0) {
+                        left[0] = END_OF_SOURCE;
+                    }
                 } catch (final Throwable e) {
                     left[0] = rest;
                     throw e;
                 }
             }
 
-            // deep review 2026-11-30 (round 14, H5): exactly advance(n) (the same loop over a plain iterator, the wrapped
-            // IteratorEx's own advance(n) otherwise), telling whether the plain iterator reported its end inside it.
             @Override
             protected boolean advanceReportingEnd(final long n) {
-                if (iterEx != null) {
-                    advance(n);
+                if (n <= 0) {
                     return false;
                 }
+                if (iterEx == null || iterExKind == SKIP_BY_NEXT) {
+                    return skipPlain(n) > 0;
+                }
 
-                return n > 0 && skipPlain(n) > 0;
+                if (endProbe == null) {
+                    endProbe = new long[1];
+                }
+                return skipWrapped(iterEx, n, iterExKind, endProbe);
             }
 
             @Override
@@ -1133,6 +2124,11 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                     return (List<T>) objListIter.toList();
                 }
 
+                if (iterEx != null) {
+                    return copyRemaining(iterator);
+                }
+
+                Stream.checkedListSize(wrappedSize(iterator));
                 return super.toList();
             }
 
@@ -1144,8 +2140,8 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     }
 
     /**
-     * Creates an ObjIteratorEx from an Iterable.
-     * Returns an empty iterator if the iterable is {@code null}.
+     * Returns an iterator over the supplied {@link Iterable}.
+     * The source iterator is obtained immediately.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1154,77 +2150,64 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
      * iter.toList();
      * }</pre>
      *
-     * @param <T> the type of elements
-     * @param iterable the Iterable to iterate over (can be {@code null})
-     * @return an ObjIteratorEx over the iterable, or an empty iterator if {@code iterable} is {@code null}
+     * @param <T> the element type
+     * @param iterable the source iterable, which may be {@code null}
+     * @return an iterator over the elements, or an empty iterator if {@code iterable} is {@code null}
+     * @see #of(Collection)
      */
     public static <T> ObjIteratorEx<T> of(final Iterable<? extends T> iterable) {
         return iterable == null ? ObjIteratorEx.empty() : of(iterable.iterator());
     }
 
     /**
-     * Creates a deferred ObjIteratorEx that initializes the underlying iterator lazily.
-     * The iterator is created only when traversal or capability inspection is first requested
-     * (for example by {@link #hasNext()}, {@link #next()}, {@link #toList()}, {@link #toArray()},
-     * a positive {@link #advance(long)}, or {@link #count()}); calling {@code advance(0)} or
-     * {@link #closeResource()} before initialization does not invoke the supplier.
-     * This is useful for expensive initialization operations that should only occur when actually needed.
+     * Defers creation of the source iterator until the first traversal or capability check.
+     * The supplier is invoked at most once. Neither {@link #advance(long)} with a nonpositive
+     * argument nor {@link #closeResource()} before initialization invokes it.
+     * A {@code null} result fails initialization with {@link IllegalStateException}.
+     * {@link ObjIterator#defer(Supplier)} treats a {@code null} result as an empty iterator.
+     *
+     * <p>Resource cleanup applies to supplied iterators that implement {@link IteratorEx}
+     * or {@link AutoCloseable}. If a Java stream supplies an ordinary iterator, retain
+     * and close the original stream.</p>
+     *
+     * <p>If {@link #closeResource()} runs during initialization, the initializing call
+     * closes the supplied iterator as soon as the supplier returns. The deferred iterator
+     * then reports no elements. A close failure propagates from the initializing call.
+     * The deferred iterator closes its source at most once.</p>
+     *
+     * <p>Returning this iterator or accessing it during initialization throws
+     * {@link IllegalStateException}. Later traversals rethrow the original initialization
+     * failure, including a checked exception or error. If the supplier catches a recursive
+     * access failure and then throws, the later failure is suppressed on the first one.
+     * A {@link VirtualMachineError} or {@link ThreadDeath} takes precedence instead,
+     * with the recursive access failure suppressed on it.</p>
+     *
+     * <p>If the supplier catches a recursive access failure and returns a different iterator,
+     * that iterator is rejected and closed once if it implements {@link IteratorEx} or
+     * {@link AutoCloseable}. The failure is visible before cleanup, which runs outside the
+     * initialization lock. Cleanup failures are suppressed on the cached failure, except that
+     * {@code ThreadDeath} and {@code VirtualMachineError} propagate from the initializing call
+     * with the cached failure suppressed on them. Later calls still see the cached failure.</p>
+     *
+     * <p>Adjacent deferred iterators are resolved iteratively. A cycle through these iterators
+     * or their fallback iterators throws {@link IllegalStateException}. Other adapters can
+     * hide cycles, so a supplier must not return a pipeline derived from its own result.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // The file is read only when iteration starts. Files.readAllLines closes the file itself.
-     * ObjIteratorEx<String> iter = ObjIteratorEx.defer(() -> {
-     *     try {
-     *         return Files.readAllLines(Paths.get("data.txt")).iterator();
-     *     } catch (IOException e) {
-     *         throw new UncheckedIOException(e);
-     *     }
-     * });
-     * // File is not opened yet, no I/O has occurred
-     *
-     * // Later, when iteration begins:
-     * boolean shouldRead = true;
-     * if (shouldRead) {
-     *     iter.hasNext();   // reads the file and creates the iterator here
-     *     while (iter.hasNext()) {
-     *         System.out.println(iter.next());
-     *     }
+     * ObjIteratorEx<String> iter = ObjIteratorEx.defer(() -> List.of("a", "b").iterator());
+     * try {
+     *     iter.advance(0);   // leaves the supplier untouched
+     *     iter.next();       // invokes the supplier and returns "a"
+     * } finally {
+     *     iter.closeResource();
      * }
-     * // If shouldRead is false, the file is never read.
      * }</pre>
      *
-     * <p>Note: {@code closeResource()} closes the supplied iterator only when that iterator implements
-     * {@link IteratorEx} or {@link AutoCloseable}. A plain {@code java.util.stream.Stream.iterator()} is neither;
-     * retain and close the stream itself instead of passing such an iterator to this method.</p>
-     *
-     * <p>Calling {@link #closeResource()} before any traversal request is a no-op and does not invoke the supplier.</p>
-     *
-     * <p>A {@link #closeResource()} that arrives while the supplier is running (for example from inside the supplier)
-     * is handed to the initializing call: once the supplier returns, the iterator it returned is closed and this deferred
-     * iterator reports no elements. A failure of that close propagates from the traversal call that ran the supplier.
-     * The supplied iterator is closed at most once by this deferred iterator.</p>
-     *
-     * <p>On first traversal, the returned iterator throws {@link IllegalStateException} if the
-     * supplier returns {@code null} or this deferred iterator itself, or accesses this iterator while it
-     * is being initialized. An exception or error from initialization (including a checked exception the supplier
-     * throws without declaring it) is cached and rethrown as it is on each subsequent traversal attempt; a recursive-access failure is kept even if the
-     * supplier catches it. If the supplier catches it and then fails otherwise, the recursive-access failure is thrown
-     * with that later failure suppressed on it, except that a {@link VirtualMachineError} or {@link ThreadDeath} is cached
-     * and thrown itself, with the recursive-access failure suppressed on it. These failures do not occur when this
-     * factory creates the deferred iterator.</p>
-     *
-     * <p>If the supplier catches a recursive-access failure and returns a different iterator, that rejected iterator is
-     * released and closed once if it implements {@link IteratorEx} or {@link AutoCloseable}. The cached failure is published
-     * before cleanup, and cleanup runs outside the initialization lock, so cleanup callbacks can access the failed deferred
-     * iterator. Other callers may observe the cached failure while cleanup is still running. A cleanup failure is suppressed
-     * on the cached initialization failure, except that {@link ThreadDeath} and {@link VirtualMachineError} propagate from
-     * the initializing call with the initialization failure suppressed on them. Subsequent traversal attempts still throw
-     * the original cached initialization failure.</p>
-     *
-     * @param <T> the type of elements
-     * @param iteratorSupplier the supplier that provides the iterator
-     * @return a deferred ObjIteratorEx
-     * @throws IllegalArgumentException if {@code iteratorSupplier} is {@code null}.
+     * @param <T> the element type
+     * @param iteratorSupplier the supplier of the source iterator
+     * @return a lazily initialized {@code ObjIteratorEx}
+     * @throws IllegalArgumentException if {@code iteratorSupplier} is {@code null}
      */
     public static <T> ObjIteratorEx<T> defer(final Supplier<? extends Iterator<? extends T>> iteratorSupplier) throws IllegalArgumentException {
         return deferEx(iteratorSupplier);
@@ -1248,7 +2231,6 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
 
         return new DeferredIterator<>() {
             private Iterator<? extends T> iter = null;
-            private IteratorEx<? extends T> iterEx = null;
             private volatile boolean isInitialized = false;
             // deep review 2026-11-30 (round 5, S-12): true only while this iterator is initialized without a failure and
             // not stopped, so that hasNext() - the per-element path - needs this one volatile read for all three
@@ -1264,30 +2246,167 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             // deep review 2026-11-30 (round 7, step): for advanceResumably - 0 until it first runs, then the skipKind of the
             // supplied IteratorEx.
             private int suppliedKind = 0;
+            private long[] endProbe;
+
+            @Override
+            public Iterator<? extends T> selectedInput() {
+                return isInitialized ? iter : null;
+            }
+
+            @Override
+            public Iterator<? extends T> open(final boolean next, final long n, final long[] left) {
+                if (!ready) {
+                    // A value reported before stop() may still be fetched by next().
+                    // Other operations stop before opening or rethrowing a cached failure.
+                    if (!next && stopped) {
+                        return null;
+                    }
+                    if (left != null) {
+                        left[0] = n; // A failing initialization has consumed none of the requested prefix.
+                    }
+                    init();
+                }
+                return iter;
+            }
+
+            private Iterator<? extends T> input(final boolean next, final long n, final long[] left) {
+                final Iterator<? extends T> current = open(next, n, left);
+                return current instanceof DeferredIterator<?> ? DeferredInput.resolve(current, next, n, left) : current;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!ready) {
-                    // deep review 2026-11-30 (round 5, S-12): no further element once the creator has stopped this
-                    // iterator (Stream.defer does when the deferred stream is closed), as Seq.defer. The check comes
-                    // before init(), so that an iterator first asked after the stop does not invoke the supplier and a
-                    // cached supplier failure is not rethrown any more: the close wins. next() deliberately does not
-                    // check it: an element that hasNext() reported before the stop is still returned.
-                    if (stopped) {
-                        return false;
-                    }
-
-                    init(); // initializes, or rethrows the cached failure
-                }
-
-                return iter.hasNext();
+                final Iterator<? extends T> current = input(false, 0, null);
+                return current != null && current.hasNext();
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                init();
+                return input(true, 0, null).next();
+            }
 
-                return iter.next();
+            @Override
+            ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+                return wrappedWalkSource(input(false, 0, null), counting);
+            }
+
+            @Override
+            int listCapacityAfterProbe() {
+                return boxedListCapacity(input(false, 0, null));
+            }
+
+            @Override
+            long remainingForCount() {
+                final Iterator<? extends T> current = input(false, 0, null);
+                return current == null ? 0 : wrappedSize(current);
+            }
+
+            @Override
+            long skipBufferedResults(final long limit) {
+                if (!ready) {
+                    return 0; // A request for buffered values must never open a deferred source.
+                }
+                final Iterator<? extends T> current = iter;
+                return current instanceof DeferredIterator<?> ? 0 : skipBufferedInput(current, limit);
+            }
+
+            @Override
+            boolean coversPrefixForCount(final long length) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                return current == null ? length == 0 : wrappedCoversPrefix(current, length);
+            }
+
+            @Override
+            protected boolean preservesCallbacksOnCount() {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
+                    return true;
+                }
+                return current instanceof ObjIteratorEx<?> obj ? obj.preservesCallbacksOnCount() : wrappedCoversPrefix(current, 0);
+            }
+
+            @Override
+            ObjIteratorEx<?> cycleCountInput() {
+                final Iterator<? extends T> current = input(false, 0, null);
+                return current == null ? ObjIteratorEx.empty() : current instanceof ObjIteratorEx<?> obj ? obj : this;
+            }
+
+            @Override
+            AbstractStream.WidePosition wideSeekPosition() {
+                final Iterator<?> current = input(false, 0, null);
+                return current instanceof ObjIteratorEx<?> obj ? obj.wideSeekPosition() : StreamBase.primitiveWidePosition(current);
+            }
+
+            @Override
+            BigInteger wideRemainingForCount() {
+                final Iterator<?> current = input(false, 0, null);
+                return current instanceof ObjIteratorEx<?> obj ? obj.wideRemainingForCount() : StreamBase.primitiveWideCount(current);
+            }
+
+            @Override
+            long tryCountWithoutCaching(final long skipped, final long cap, final BigInteger wideSkip) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current instanceof ObjIteratorEx<?> obj) {
+                    return obj.tryCountWithoutCaching(skipped, cap, wideSkip);
+                }
+                return current == null ? 0 : tryCountPrimitiveCycle(current, skipped, cap, wideSkip);
+            }
+
+            @Override
+            boolean canCountWideCycle() {
+                final Iterator<? extends T> current = input(false, 0, null);
+                return current instanceof ObjIteratorEx<?> obj ? obj.canCountWideCycle()
+                        : current instanceof StreamBase.PartialCycle && wrappedSize(current) >= 0;
+            }
+
+            @Override
+            long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip, final StreamBase.CycleWindow window) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current instanceof ObjIteratorEx<?> obj) {
+                    return obj.tryCountCycleRemainder(skipped, cap, wideSkip, window);
+                }
+                return current instanceof StreamBase.PartialCycle cycle ? cycle.tryCountCycleRemainder(skipped, cap, wideSkip, window) : -1;
+            }
+
+            @Override
+            protected boolean countFitsInLong() {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
+                    return true;
+                }
+                return current instanceof ObjIteratorEx<?> obj && obj.countFitsInLong();
+            }
+
+            @Override
+            protected long tryCountCyclePrefix(final long skipped, final long limit) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                return current == null ? 0 : tryCountCycle(current, skipped, limit, true);
+            }
+
+            @Override
+            protected long countForTerminal() {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
+                    return 0;
+                }
+                if (current instanceof ObjIteratorEx<?> obj) {
+                    return obj.countForTerminal();
+                }
+                final long result = tryCountCycle(current, 0, Long.MAX_VALUE);
+                return result < 0 ? count() : result;
+            }
+
+            @Override
+            protected long countForTerminal(final long skipped, final long cap) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
+                    return 0;
+                }
+                if (current instanceof ObjIteratorEx<?> obj) {
+                    return obj.countForTerminal(skipped, cap);
+                }
+                final long result = tryCountCycle(current, skipped, cap);
+                return result < 0 ? super.countForTerminal(skipped, cap) : result;
             }
 
             @Override
@@ -1295,63 +2414,46 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                 // deep review 2026-12-04 G19 (CROSS from G20): a stopped iterator skips nothing (see advance(n)), so its skip
                 // cannot fail. Checked before init(), as in hasNext(): a stage that asks before it skips (skip(n), step(n)
                 // ...) invoked the supplier after the stop, or rethrew its cached failure, where hasNext() reports the end.
-                if (isStopped()) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
                     return true;
                 }
 
-                init();
-                return ObjIteratorEx.supportsFailureAtomicAdvance(iterEx);
+                return current instanceof IteratorEx<?> ? ObjIteratorEx.supportsFailureAtomicAdvance(current) : InternalUtil.fixedIteratorSize(current) >= 0;
             }
 
             @Override
-            public void advance(long n) {
-                if (n <= 0 || isStopped()) { // see hasNext(); the same for the bulk reads below
+            public void advance(final long n) {
+                final Iterator<? extends T> current = n <= 0 ? null : input(false, 0, null);
+                if (current == null) {
                     return;
                 }
 
-                init();
-
-                if (iterEx != null) {
+                if (current instanceof IteratorEx<?> iterEx) {
                     iterEx.advance(n);
                 } else {
-                    while (n > 0 && iter.hasNext()) {
-                        iter.next();
-                        n--;
-                    }
+                    advancePlain(current, n, null);
                 }
             }
 
-            // deep review 2026-11-30 (round 15): as advance(n), telling whether the supplied iterator reported its end inside
-            // the skip: a supplied ObjIteratorEx tells what its own skip tells (see skipReportingEnd), a plain iterator is
-            // read by the same loop, counted; any other IteratorEx is skipped by its own advance(n), which does not tell.
             @Override
             protected boolean advanceReportingEnd(final long n) {
-                if (n <= 0 || isStopped()) {
+                final Iterator<? extends T> current = n <= 0 ? null : input(false, 0, null);
+                if (current == null) {
                     return false;
                 }
 
-                init();
-
-                if (iterEx == null) {
-                    final Iterator<? extends T> it = iter;
-                    long rest = n;
-
-                    while (rest > 0 && it.hasNext()) {
-                        it.next();
-                        rest--;
-                    }
-
-                    return rest > 0;
-                } else if (iterEx instanceof final ObjIteratorEx<?> objIterEx) {
-                    if (suppliedKind == 0) {
-                        suppliedKind = skipKind(iterEx); // as advanceResumably looks it up for an ObjIteratorEx
-                    }
-
-                    return skipReportingEnd(objIterEx, n, suppliedKind);
+                if (!(current instanceof IteratorEx<?> iterEx)) {
+                    return advancePlain(current, n, null) > 0;
                 }
 
-                iterEx.advance(n);
-                return false;
+                if (suppliedKind == 0) {
+                    suppliedKind = skipKind(iterEx);
+                }
+                if (endProbe == null) {
+                    endProbe = new long[1];
+                }
+                return skipWrapped(iterEx, n, suppliedKind, endProbe);
             }
 
             // deep review 2026-11-30 (round 7, step): as advance(n), which hands the skip to the supplied iterator: the
@@ -1360,71 +2462,46 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             // as before (see advanceResumably).
             @Override
             void advanceResumably(final long n, final long[] left) {
-                if (n <= 0 || isStopped()) { // see advance(n)
+                final Iterator<? extends T> current = n <= 0 ? null : input(false, n, left);
+                if (current == null) {
                     return;
                 }
 
-                if (!ready) {
-                    left[0] = n; // a failing (or failed) initialization skipped nothing; once ready, init() cannot fail
-                }
-
-                init();
-
-                final Iterator<? extends T> it = iter;
-
-                if (iterEx != null) {
+                if (current instanceof IteratorEx<?> iterEx) {
                     if (suppliedKind == 0) {
                         suppliedKind = skipKind(iterEx); // looked up once
-
-                        if (suppliedKind == SKIP_RESUMABLY && !(iterEx instanceof ObjIteratorEx)) {
-                            // deep review 2026-11-30 (round 8, T-2): a primitive IteratorEx with a resumable skip of its own
-                            // (since round 8) is skipped by its own advance(n), as before: its resumable skip cannot be
-                            // called from here, and the default walk below would read what its advance(n) may skip.
-                            suppliedKind = SKIP_BY_OWN_ADVANCE;
-                        }
                     }
 
                     if (suppliedKind == SKIP_BY_OWN_ADVANCE) {
                         advanceAsBefore(iterEx, n, left);
-                    } else if (it instanceof final ObjIteratorEx<?> objIterEx) {
-                        objIterEx.advanceResumably(n, left);
+                    } else if (suppliedKind == SKIP_RESUMABLY) {
+                        forwardResumableAdvance(iterEx, n, left);
                     } else {
                         super.advanceResumably(n, left);
                     }
-                } else {
-                    long rest = n;
-
-                    try {
-                        while (rest > 0 && it.hasNext()) {
-                            it.next();
-                            rest--;
-                        }
-                    } catch (final Throwable e) {
-                        left[0] = rest;
-                        throw e;
-                    }
+                } else if (advancePlain(current, n, left) > 0) {
+                    left[0] = END_OF_SOURCE;
                 }
             }
 
             @Override
             public long count() {
-                if (isStopped()) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
                     return 0;
                 }
 
-                init();
-
-                if (iterEx != null) {
+                if (current instanceof IteratorEx<?> iterEx) {
                     return iterEx.count();
-                } else if (iter instanceof ObjIterator<?> objIter) {
+                } else if (current instanceof ObjIterator<?> objIter) {
                     return objIter.count();
-                } else if (iter instanceof final ObjListIterator<?> objListIter) {
+                } else if (current instanceof final ObjListIterator<?> objListIter) {
                     return objListIter.count();
                 } else {
                     long ret = 0;
 
-                    while (iter.hasNext()) {
-                        iter.next();
+                    while (current.hasNext()) {
+                        current.next();
                         ret++;
                     }
 
@@ -1434,107 +2511,82 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
 
             @Override
             public Object[] toArray() {
-                if (isStopped()) {
-                    return new Object[0];
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
+                    return N.EMPTY_OBJECT_ARRAY;
                 }
 
-                init();
-
-                if (iter instanceof ObjIterator<?> objIter) {
+                if (current instanceof ObjIterator<?> objIter) {
                     return objIter.toArray();
-                } else if (iter instanceof final ObjListIterator<?> objListIter) {
+                } else if (current instanceof final ObjListIterator<?> objListIter) {
                     return objListIter.toArray();
                 }
 
-                return drain().toArray();
+                return copyRemaining(current).toArray();
             }
 
             @Override
             public <A> A[] toArray(final A[] a) {
                 N.requireNonNull(a, cs.a);
 
-                if (isStopped()) {
-                    return new ArrayList<T>(0).toArray(a);
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
+                    return ObjIteratorEx.empty().toArray(a);
                 }
 
-                init();
-
-                if (iter instanceof ObjIterator<?> objIter) {
+                if (current instanceof ObjIterator<?> objIter) {
                     return objIter.toArray(a);
-                } else if (iter instanceof final ObjListIterator<?> objListIter) {
+                } else if (current instanceof final ObjListIterator<?> objListIter) {
                     return objListIter.toArray(a);
                 }
 
-                return drain().toArray(a);
+                return copyRemaining(current).toArray(a);
             }
 
             @Override
             public List<T> toList() {
-                if (isStopped()) {
+                final Iterator<? extends T> current = input(false, 0, null);
+                if (current == null) {
                     return new ArrayList<>();
                 }
 
-                init();
-
-                if (iter instanceof ObjIterator<? extends T> objIter) {
+                if (current instanceof ObjIterator<? extends T> objIter) {
                     return (List<T>) objIter.toList();
-                } else if (iter instanceof final ObjListIterator<? extends T> objListIter) {
+                } else if (current instanceof final ObjListIterator<? extends T> objListIter) {
                     return (List<T>) objListIter.toList();
                 }
 
-                return drain();
+                return copyRemaining(current);
             }
 
             @Override
-            void stop() {
+            public void stop() {
                 synchronized (supplierHolder) {
                     stopped = true;
                     ready = false;
+                    StreamBase.LazyCursor.STOPS.incrementAndGet();
                 }
-            }
-
-            private boolean isStopped() {
-                return !ready && stopped;
-            }
-
-            // deep review 2026-11-30 G19: one copy of the loop that toArray(), toArray(A[]) and toList() each repeated.
-            private List<T> drain() {
-                final List<T> list = new ArrayList<>();
-
-                while (iter.hasNext()) {
-                    list.add(iter.next());
-                }
-
-                return list;
             }
 
             @Override
             public void closeResource() {
-                // Don't force init() here. Closing a deferred iterator that was never iterated
-                // should be a no-op; otherwise we'd open a resource (file/cursor/connection)
-                // just to immediately close it, defeating the lazy-on-first-use contract.
-                // Synchronize on supplierHolder (never held across supplier.get()) so a closeResource() racing
-                // with an in-flight init() hands off closing to init() instead of leaking the opened resource.
-                final Iterator<? extends T> toClose;
-                final IteratorEx<? extends T> toCloseEx;
+                ObjIteratorEx.closeResource(DeferredInput.claim(this));
+            }
 
+            @Override
+            public Iterator<? extends T> takeForClose() {
+                // Initialization owns a resource that arrives after this close. Otherwise
+                // claim each cursor once before invoking the underlying close outside the lock.
                 synchronized (supplierHolder) {
                     if (isInitializing) {
                         closedWhileInitializing = true;
-                        return;
+                        return null;
                     }
                     if (!isInitialized || resourceClosed || iter == null) {
-                        return;
+                        return null;
                     }
                     resourceClosed = true;
-                    toClose = iter;
-                    toCloseEx = iterEx;
-                }
-
-                if (toCloseEx != null) {
-                    toCloseEx.closeResource();
-                } else if (toClose instanceof AutoCloseable) {
-                    ObjIteratorEx.closeResource(toClose);
+                    return iter;
                 }
             }
 
@@ -1552,6 +2604,7 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             private void init() throws IllegalStateException, RuntimeException, Error {
                 Iterator<? extends T> rejected = null;
                 Iterator<? extends T> closeAfterInit = null;
+                Iterator<? extends T> opened = null;
 
                 if (!isInitialized) {
                     synchronized (this) {
@@ -1580,8 +2633,13 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                                 if (iter == this) {
                                     throw new IllegalStateException("Iterator supplier returned the deferred iterator itself");
                                 }
-
-                                iterEx = iter instanceof IteratorEx ? (IteratorEx<T>) iter : null;
+                                if (StreamBase.SelectedInput.circular(this, iter)) {
+                                    iter = null; // The caller still owns the circular input.
+                                    throw new IllegalStateException("Recursive deferred iterator chain");
+                                }
+                                if (retained) {
+                                    IteratorStream.markCycleRetained(iter);
+                                }
                             } catch (final Throwable e) { // review 2026-11-26: also cache a sneaky checked exception; catching only RuntimeException|Error left iter == null with no cached failure, so a 2nd call threw NPE
                                 if (initializationFailure == null) {
                                     initializationFailure = e;
@@ -1592,14 +2650,14 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                                     // the earlier failure suppressed on it.
                                     if (e instanceof VirtualMachineError || e instanceof ThreadDeath) {
                                         try {
-                                            e.addSuppressed(initializationFailure);
+                                            StreamBase.addSuppressedIfDistinct(e, initializationFailure);
                                         } catch (final Throwable ignored) { //NOSONAR
                                             // Recording context must not replace the fatal error, even if it runs out of memory.
                                         }
 
                                         initializationFailure = e;
-                                    } else if (!Arrays.asList(initializationFailure.getSuppressed()).contains(e)) {
-                                        initializationFailure.addSuppressed(e);
+                                    } else {
+                                        StreamBase.addSuppressedIfDistinct(initializationFailure, e);
                                     }
                                 }
                             } finally {
@@ -1611,14 +2669,14 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                                         // the rejected resource; reentrant or concurrent calls must not close it again.
                                         rejected = iter;
                                         iter = null;
-                                        iterEx = null;
                                     } else if (closedWhileInitializing) {
                                         resourceClosed = true;
                                         closeAfterInit = iter;
                                         // BufferedIterator.EMPTY, not a field of this class: a static EMPTY here initialized from
                                         // BufferedIterator.EMPTY would read null when BufferedIterator is initialized first.
                                         iter = BufferedIterator.EMPTY;
-                                        iterEx = BufferedIterator.EMPTY;
+                                    } else {
+                                        opened = iter;
                                     }
 
                                     isInitializing = false;
@@ -1628,6 +2686,11 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                             }
                         }
                     }
+                }
+
+                // Re-check retained after volatile isInitialized publication to pair with markCycleRetained's selectedInput() read.
+                if (retained && opened != null) {
+                    IteratorStream.markCycleRetained(opened);
                 }
 
                 if (closeAfterInit != null) {
@@ -1643,16 +2706,14 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
                         // A rejected iterator exists only after the recursive-access IllegalStateException,
                         // so this fatal error is never the cached failure itself.
                         try {
-                            closeFailure.addSuppressed(initializationFailure);
+                            StreamBase.addSuppressedIfDistinct(closeFailure, initializationFailure);
                         } catch (final Throwable ignored) { //NOSONAR
                             // Recording context must not replace the fatal error, even if it runs out of memory.
                         }
 
                         throw closeFailure;
                     } catch (final Throwable closeFailure) {
-                        if (closeFailure != initializationFailure) {
-                            initializationFailure.addSuppressed(closeFailure);
-                        }
+                        StreamBase.addSuppressedIfDistinct(initializationFailure, closeFailure);
                     }
                 }
 
@@ -1687,14 +2748,337 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
     }
 
     /**
-     * Releases any resources attached to this iterator (see {@link IteratorEx#closeResource()}: the iterator is
-     * not necessarily exhausted by it, but should not be used afterwards).
-     * The default implementation is a no-op. Subclasses that hold
-     * resources should override this method.
+     * Releases resources held by this iterator. The default implementation does nothing.
+     * Subclasses that own resources should override this method. Discard the iterator
+     * after cleanup, even if it still permits reads.
+     *
+     * @see IteratorEx#closeResource()
      */
     @Override
     public void closeResource() {
         // Do nothing.
+    }
+
+    // Construct wrappers only for values that are returned. Primitive implementations supply
+    // unboxed reads so indexing and dropping elements never has to box the source value.
+    abstract static class IndexedIterator<I extends IteratorEx<?>, R> extends ObjIteratorEx<R> implements AbstractStream.PrefixPosition {
+        final I input;
+        private long index;
+        private boolean ended;
+
+        IndexedIterator(final I input) {
+            this.input = input;
+        }
+
+        abstract R read();
+
+        // A nested read or skip can claim the final position while the source is producing
+        // this value. Assign its index only when the read has succeeded.
+        final long commitIndex() {
+            if (index < 0) {
+                throw new ArithmeticException("Index exceeds Long.MAX_VALUE");
+            }
+            return index++;
+        }
+
+        abstract void discard();
+
+        @Override
+        public final boolean hasNext() {
+            if (!ended && !input.hasNext()) {
+                ended = true;
+            }
+
+            return !ended;
+        }
+
+        @Override
+        public final R next() {
+            if (ended) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            if (index < 0) {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+                throw new ArithmeticException("Index exceeds Long.MAX_VALUE");
+            }
+
+            return read();
+        }
+
+        @Override
+        final long remainingForCount() {
+            return ended ? 0 : wrappedSize(input);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return !ended && wrappedCoversPrefix(input, length);
+        }
+
+        @Override
+        protected final boolean preservesCallbacksOnCount() {
+            return ended || (input instanceof ObjIteratorEx<?> obj ? obj.preservesCallbacksOnCount() : wrappedCoversPrefix(input, 0));
+        }
+
+        @Override
+        final Iterator<?> inputForTailCount() {
+            if (ended || preservesCallbacksOnCount()) {
+                return null;
+            }
+            if (input instanceof ObjIteratorEx<?> obj) {
+                final Iterator<?> raw = obj.inputForTailCount();
+                return raw != null ? raw : input;
+            }
+            return input;
+        }
+
+        @Override
+        protected final boolean countFitsInLong() {
+            return ended || (input instanceof ObjIteratorEx<?> it && it.countFitsInLong());
+        }
+
+        @Override
+        protected final long tryCountCyclePrefix(final long skipped, final long limit) {
+            if (ended || limit == 0) {
+                return 0;
+            }
+            // A prefix that could ask for an unrepresentable index still needs the ordinary checks.
+            if (index < 0 || skipped > Long.MAX_VALUE - index || limit - 1 > Long.MAX_VALUE - index - skipped) {
+                return -1;
+            }
+
+            final long result = tryCountCycle(input, skipped, limit, true);
+            if (result >= 0) {
+                // Advance index by all consumed elements; signed overflow (total == Long.MAX_VALUE + 1)
+                // intentionally wraps to Long.MIN_VALUE as the negative overflow sentinel.
+                index = (index + skipped) + result;
+            }
+            return result;
+        }
+
+        @Override
+        final int listCapacityAfterProbe() {
+            return boxedListCapacity(input);
+        }
+
+        @Override
+        public final List<R> toList() {
+            return copyRemaining(this);
+        }
+
+        @Override
+        protected final long countForTerminal() {
+            return countForTerminal(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        protected final long countForTerminal(final long skipped, final long cap) {
+            if (ended) {
+                return 0;
+            }
+            if (input instanceof ObjIteratorEx<?> it && it.preservesCallbacksOnCount()) {
+                return it.countForTerminal(skipped, cap);
+            }
+
+            final long result = tryCountCycle(input, skipped, cap);
+            if (result >= 0) {
+                return result;
+            }
+
+            // The bounded default calls countForTerminal() to count the remaining source.
+            return skipped == 0 && cap == Long.MAX_VALUE ? count() : super.countForTerminal(skipped, cap);
+        }
+
+        @Override
+        public final long count() {
+            // A manual cursor can be resumed after an error. A failed count() on an unknown
+            // source cannot report partial progress, so record every successful read here.
+            long total = 0;
+            while (remainingForCount() < 0) {
+                for (int i = 0; i < StreamBase.SCAN_CLOSED_CHECK_INTERVAL; i++) {
+                    if (!hasNext()) {
+                        return total;
+                    }
+                    discard();
+                    if (index >= 0) {
+                        index++;
+                    }
+                    total = Math.incrementExact(total);
+                }
+            }
+
+            if (!ended) {
+                final long remaining = input.count();
+                ended = true;
+                total = Math.addExact(total, remaining);
+            }
+            return total;
+        }
+
+        @Override
+        final boolean supportsFailureAtomicAdvance() {
+            return ended || ObjIteratorEx.supportsFailureAtomicAdvance(input);
+        }
+
+        // A buffered skip can replace a sequence of reads only through the last
+        // representable index. Commit exactly the positions consumed by the input.
+        @Override
+        final long skipBufferedResults(final long limit) {
+            if (ended || index < 0 || limit <= 0) {
+                return 0;
+            }
+            final long skipped = skipBufferedInput(input, Math.min(limit, readablePrefix()));
+            index += skipped;
+            return skipped;
+        }
+
+        private long readablePrefix() {
+            return index == 0 ? Long.MAX_VALUE : Long.MAX_VALUE - index + 1;
+        }
+
+        // A read must fail before consuming the first unrepresentable index. An inner
+        // indexed cursor may reach that boundary sooner, even if this index starts at zero.
+        @Override
+        public final BigInteger wideSize(final boolean reserveLast) {
+            if (ended) {
+                return BigInteger.ZERO;
+            }
+            if (!reserveLast || index < 0) {
+                return null;
+            }
+
+            final long capacity = readablePrefix();
+            if (input instanceof ObjIteratorEx<?> source) {
+                final BigInteger size = AbstractStream.positionSize(source, true);
+                if (size != null) {
+                    return size.min(BigInteger.valueOf(capacity));
+                }
+                return IteratorStream.canSeekUnbounded(source) ? BigInteger.valueOf(capacity) : null;
+            }
+            if (!supportsFailureAtomicAdvance()) {
+                return null;
+            }
+            final long available = remainingForCount();
+            if (available == StreamBase.UNBOUNDED_SIZE) {
+                return BigInteger.valueOf(capacity);
+            }
+            return available < 0 ? null : BigInteger.valueOf(Math.min(capacity, available));
+        }
+
+        @Override
+        public final void advanceKnown(final BigInteger count, final boolean reserveLast) {
+            final long distance = count.longValueExact();
+            if (reserveLast && input instanceof ObjIteratorEx<?> source) {
+                AbstractStream.advancePosition(source, count, true);
+                index += distance;
+            } else {
+                advance(distance);
+            }
+        }
+
+        @Override
+        public final void advance(final long n) {
+            advance(n, null);
+        }
+
+        @Override
+        protected final boolean advanceReportingEnd(final long n) {
+            return advance(n, null);
+        }
+
+        @Override
+        final void advanceResumably(final long n, final long[] left) {
+            advance(n, left);
+        }
+
+        private boolean advance(long n, final long[] left) {
+            try {
+                while (n > 0) {
+                    if (ended) {
+                        break;
+                    }
+                    if (supportsFailureAtomicAdvance()) {
+                        input.advance(n);
+                        // All valid positions and distances are nonnegative. Once the sum
+                        // becomes negative, preserve that overflow marker on every later skip.
+                        if (index >= 0) {
+                            index += n;
+                        }
+                        return false;
+                    }
+
+                    // A cycle can become bulk-skippable after its first round.
+                    final long checkpoint = (n - 1) & ~(StreamBase.SCAN_CLOSED_CHECK_INTERVAL - 1L);
+                    while (n > checkpoint && hasNext()) {
+                        discard();
+                        if (index >= 0) {
+                            index++;
+                        }
+                        n--;
+                    }
+                }
+                if (n > 0 && left != null) {
+                    left[0] = END_OF_SOURCE;
+                }
+                return n > 0;
+            } catch (final Throwable failure) {
+                if (left != null) {
+                    left[0] = n;
+                }
+                throw failure;
+            }
+        }
+    }
+
+    // Resolve adjacent deferred inputs iteratively. An intermediate stream can be stopped
+    // independently, so the result of a read must not permanently bypass any wrapper.
+    interface DeferredInput<I extends Iterator<?>> extends StreamBase.LazyCursor {
+        // Only next() can use an already reported value after a stop. A resumable skip
+        // passes its remaining length so a failed open can report zero progress.
+        I open(boolean next, long n, long[] left);
+
+        @Override
+        default Iterator<?> openForRead(final boolean next) {
+            return open(next, 0, null);
+        }
+
+        I takeForClose();
+
+        void stop();
+
+        @SuppressWarnings("unchecked")
+        static <I extends Iterator<?>> I resolve(final I first, final boolean next, final long n, final long[] left) {
+            Iterator<?> current = first;
+            Iterator<?> checkpoint = first;
+            int steps = 0;
+
+            do {
+                current = ((DeferredInput<?>) current).open(next, n, left);
+                if (current == checkpoint) {
+                    throw new IllegalStateException("Recursive deferred iterator chain");
+                }
+                // Checkpoint at powers of two without invoking any supplier twice.
+                steps++;
+                if ((steps & (steps - 1)) == 0) {
+                    checkpoint = current;
+                }
+            } while (current != null && current.getClass() == first.getClass());
+
+            // The same concrete adapter preserves the element type at each step.
+            return (I) current;
+        }
+
+        @SuppressWarnings("unchecked")
+        static <I extends Iterator<?>> I claim(final DeferredInput<I> first) {
+            Iterator<?> current = first.takeForClose();
+            // A repeated claim returns null, including when the chain has a cycle.
+            while (current instanceof DeferredInput<?> deferred && current.getClass() == first.getClass()) {
+                current = deferred.takeForClose();
+            }
+            return (I) current;
+        }
     }
 
     /**
@@ -1704,7 +3088,14 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
      * @param <T> the type of elements returned by this iterator
      */
     // deep review 2026-11-30 (round 5, S-12)
-    abstract static class DeferredIterator<T> extends ObjIteratorEx<T> {
+    abstract static class DeferredIterator<T> extends ObjIteratorEx<T> implements DeferredInput<Iterator<? extends T>>, StreamBase.RetainedCycleCursor {
+        volatile boolean retained;
+
+        @Override
+        public void markRetained() {
+            retained = true;
+        }
+
         /**
          * Makes this iterator report no further elements from now on - {@link #hasNext()} returns {@code false}, and
          * the bulk reads ({@code advance}, {@code count}, {@code toArray}, {@code toList}) find nothing - whatever the
@@ -1714,7 +3105,8 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
          * affected: an element that {@code hasNext()} reported before the stop is still returned. The stop may come
          * from another thread than the one that traverses this iterator.
          */
-        abstract void stop();
+        @Override
+        public abstract void stop();
     }
 
     /**
@@ -1737,6 +3129,11 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
         @SuppressWarnings({ "java:S1845", "rawtypes" })
         public static final BufferedIterator EMPTY = new BufferedIterator<>(0) {
             @Override
+            boolean canReadWithoutCallback() {
+                return true;
+            }
+
+            @Override
             public boolean hasNext() {
                 return false;
             }
@@ -1744,6 +3141,11 @@ public abstract class ObjIteratorEx<T> extends ObjIterator<T> implements Iterato
             @Override
             public Object next() throws NoSuchElementException {
                 throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            @Override
+            long remainingForCount() {
+                return 0;
             }
 
             @Override

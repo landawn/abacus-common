@@ -33,6 +33,51 @@ import com.landawn.abacus.util.function.BiFunction;
 public class ContinuableFutureTest extends ContinuableFutureTestSupport {
 
     @Test
+    public void deepLazyViewsPreserveOrderAndReapplyOnEveryGet() throws Exception {
+        final AtomicInteger invocations = new AtomicInteger();
+        ContinuableFuture<Integer> stage = ContinuableFuture.completed("10").map(Integer::parseInt);
+
+        for (int i = 0; i < 20_000; i++) {
+            stage = stage.thenUse(Runnable::run).map(value -> {
+                invocations.incrementAndGet();
+                return value + 1;
+            });
+        }
+
+        final ContinuableFuture<String> result = stage.map(value -> "[" + value + "]").thenUse(Runnable::run);
+        assertTrue(result.isDone());
+        assertFalse(result.isCancelled());
+        assertEquals(0, invocations.get());
+        assertEquals("[20010]", result.get());
+        assertEquals("[20010]", result.get(0, TimeUnit.MILLISECONDS));
+        assertEquals(40_000, invocations.get());
+
+        final IOException failure = new IOException();
+        final ContinuableFuture<Object> failed = result.map(value -> {
+            throw failure;
+        }).map(value -> {
+            throw new AssertionError("mapping must stop at the first failure");
+        });
+        assertSame(failure, assertThrows(ExecutionException.class, failed::get).getCause());
+    }
+
+    @Test
+    public void deepLazyViewsForwardCancellationToTheirOriginalSource() {
+        final CompletableFuture<Integer> source = new CompletableFuture<>();
+        ContinuableFuture<Integer> stage = ContinuableFuture.wrap(source);
+
+        for (int i = 0; i < 20_000; i++) {
+            stage = stage.map(value -> value + 1).thenUse(Runnable::run);
+        }
+
+        assertFalse(stage.isDone());
+        assertTrue(stage.cancelAll(false));
+        assertTrue(source.isCancelled());
+        assertTrue(stage.isAllCancelled());
+        assertThrows(CancellationException.class, stage::get);
+    }
+
+    @Test
     public void testBothFuturesFail() {
         ContinuableFuture<String> future1 = ContinuableFuture.call(() -> {
             throw new RuntimeException("fail1");
@@ -594,7 +639,7 @@ public class ContinuableFutureTest extends ContinuableFutureTestSupport {
     @Test
     public void testIsDone_completed() throws Exception {
         ContinuableFuture<String> future = ContinuableFuture.call(() -> "done");
-        Thread.sleep(50);
+        assertEquals("done", future.get(5, TimeUnit.SECONDS));
         assertTrue(future.isDone());
     }
 

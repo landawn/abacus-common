@@ -62,6 +62,7 @@ public class Unicode17DataTest extends TestBase {
         assertEquals("\u01C5", Unicode17Data.TitleCaseData.titleCaseMapping(0x01C6));
 
         // Non-ASCII simple mappings including supplementary plane boundaries
+        assertNull(Unicode17Data.TitleCaseData.titleCaseMapping(0x00B4));
         assertEquals("\u039C", Unicode17Data.TitleCaseData.titleCaseMapping(0x00B5));
         assertEquals(Character.toString(0x10400), Unicode17Data.TitleCaseData.titleCaseMapping(0x10428));
         assertEquals(Character.toString(0x1E921), Unicode17Data.TitleCaseData.titleCaseMapping(0x1E943));

@@ -18,9 +18,9 @@ import com.landawn.abacus.util.ByteList;
 import com.landawn.abacus.util.Joiner;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.function.ByteBiFunction;
 import com.landawn.abacus.util.function.ByteNFunction;
-import com.landawn.abacus.util.u.OptionalByte;
 
 /** ByteStream combination contracts. */
 public class ByteStreamCombinationTest extends ByteStreamTestSupport {

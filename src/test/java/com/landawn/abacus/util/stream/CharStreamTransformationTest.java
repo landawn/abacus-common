@@ -18,12 +18,12 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.exception.TooManyElementsException;
 import com.landawn.abacus.util.CharList;
 import com.landawn.abacus.util.IndexedChar;
+import com.landawn.abacus.util.u.OptionalChar;
 import com.landawn.abacus.util.function.CharBiPredicate;
 import com.landawn.abacus.util.function.CharBinaryOperator;
 import com.landawn.abacus.util.function.CharConsumer;
 import com.landawn.abacus.util.function.CharPredicate;
 import com.landawn.abacus.util.function.CharTriPredicate;
-import com.landawn.abacus.util.u.OptionalChar;
 
 /** CharStream transformation contracts. */
 public class CharStreamTransformationTest extends CharStreamTestSupport {

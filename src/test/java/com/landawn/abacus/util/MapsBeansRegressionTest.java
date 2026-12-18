@@ -215,7 +215,7 @@ public class MapsBeansRegressionTest extends TestBase {
         }
     }
 
-    /** A static "setter" would be invoked with the bean discarded. Pinning the pre-existing answer, not changing it. */
+    /** A static setter receives no instance, even when its name matches an instance getter. */
     public static class StaticSetterBean {
         private String foo;
         private int ok;
@@ -224,8 +224,10 @@ public class MapsBeansRegressionTest extends TestBase {
             return foo;
         }
 
+        private static String received;
+
         public static void setFoo(final String foo) { // NOSONAR - static on purpose
-            // no-op
+            received = foo;
         }
 
         public int getOk() {
@@ -247,19 +249,19 @@ public class MapsBeansRegressionTest extends TestBase {
         assertEquals("setfoo", setter.getName());
     }
 
-    /**
-     * Pins pre-existing behaviour that the B1 fix deliberately did <b>not</b> change: a {@code static} setter
-     * declared in the getter's own class is still paired with it. The new hierarchy-wide sweep skips statics,
-     * but the declared-method fallback does not, so the answer is the same before and after. Whether a static
-     * setter should be a property at all is a separate API decision.
-     */
     @Test
-    public void testB1_staticSetterBehaviourIsUnchanged() {
-        assertTrue(Beans.getPropNameList(StaticSetterBean.class).contains("foo"));
+    public void testB1_staticSetterRequiresExplicitMethod() throws NoSuchMethodException {
+        assertFalse(Beans.getPropNameList(StaticSetterBean.class).contains("foo"));
+        assertNull(Beans.getPropSetter(StaticSetterBean.class, "foo"));
 
-        final Method setter = Beans.getPropSetter(StaticSetterBean.class, "foo");
-        assertNotNull(setter);
-        assertTrue(java.lang.reflect.Modifier.isStatic(setter.getModifiers()));
+        final StaticSetterBean bean = new StaticSetterBean();
+        try {
+            Beans.setPropValue(bean, StaticSetterBean.class.getMethod("setFoo", String.class), "explicit");
+            assertEquals("explicit", StaticSetterBean.received);
+            assertNull(bean.getFoo());
+        } finally {
+            StaticSetterBean.received = null;
+        }
     }
 
     /** The declared-method fallback must survive: {@code getMethods()} does not report a non-public setter. */

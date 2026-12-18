@@ -1,7 +1,7 @@
 package com.landawn.abacus.util.stream;
 
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -88,7 +88,7 @@ class CollectionFlatmapRetentionTest extends TestBase {
             final Object first = iterator.next();
             assertEquals(1, first instanceof Character value ? value.charValue() : ((Number) first).intValue());
             // Inspect the retained inner directly so the failure does not depend on GC timing.
-            final Field current = iterator.getClass().getDeclaredField("cur");
+            final Field current = currentIteratorField(iterator);
             current.setAccessible(true);
             assertNotNull(current.get(iterator));
             assertSame(failure, assertThrows(IllegalStateException.class, iterator::hasNext));
@@ -98,6 +98,18 @@ class CollectionFlatmapRetentionTest extends TestBase {
             assertFalse(iterator.hasNext());
             assertThrows(NoSuchElementException.class, iterator::next);
         }
+    }
+
+    private static Field currentIteratorField(final Iterator<?> iterator) throws NoSuchFieldException {
+        for (Class<?> type = iterator.getClass(); type != Object.class; type = type.getSuperclass()) {
+            for (final Field field : type.getDeclaredFields()) {
+                if (field.getName().equals("cur")) {
+                    return field;
+                }
+            }
+        }
+
+        throw new NoSuchFieldException("cur");
     }
 
     private static final class TrackedList<T> extends ArrayList<T> {
@@ -123,11 +135,13 @@ class CollectionFlatmapRetentionTest extends TestBase {
             assertFalse(iterator.hasNext());
             // Inspect only the iterator's own state. Caller-owned mapper captures are unrelated to
             // the extra collection and exhausted-iterator references this regression covers.
-            for (final Field field : iterator.getClass().getDeclaredFields()) {
-                if (!field.isSynthetic() && !Modifier.isStatic(field.getModifiers())) {
-                    field.setAccessible(true);
-                    assertNotSame(mapped, field.get(iterator), field.toString());
-                    assertNotSame(mapped.lastIterator, field.get(iterator), field.toString());
+            for (Class<?> type = iterator.getClass(); type != Object.class; type = type.getSuperclass()) {
+                for (final Field field : type.getDeclaredFields()) {
+                    if (!field.isSynthetic() && !Modifier.isStatic(field.getModifiers())) {
+                        field.setAccessible(true);
+                        assertNotSame(mapped, field.get(iterator), field.toString());
+                        assertNotSame(mapped.lastIterator, field.get(iterator), field.toString());
+                    }
                 }
             }
         }

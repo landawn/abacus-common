@@ -17,13 +17,12 @@ import java.io.IOException;
 import java.io.InputStream;
 
 /**
- * An InputStream that decompresses data in the Brotli compression format.
- * This class wraps the org.brotli.dec.BrotliInputStream to provide seamless
- * decompression of Brotli-compressed data streams.
+ * Decompresses Brotli streams. This stream is not thread-safe.
  *
- * <p>Brotli is a generic-purpose lossless compression algorithm that compresses
- * data using a combination of a modern variant of the LZ77 algorithm, Huffman
- * coding and 2nd order context modeling.</p>
+ * <p>If the source returns zero bytes for a nonempty request, the decoder retries once.
+ * A second zero results in an {@link IOException}. If the source calls back into this decoder,
+ * a nonempty read, positive skip or close throws {@link IllegalStateException}. A zero-length
+ * read or skip still returns zero.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -41,7 +40,11 @@ import java.io.InputStream;
  */
 public final class BrotliInputStream extends InputStream {
 
-    private final org.brotli.dec.BrotliInputStream in;
+    private final DecoderInput encoded;
+
+    // The decoder retains its input, decoding state and the last destination array. Drop it on close
+    // even if the user keeps this stream around to drain bytes already decoded into buf.
+    private volatile org.brotli.dec.BrotliInputStream in;
 
     // Byte-at-a-time reads are buffered HERE rather than by the decoder, because only one of the two entry
     // points may buffer: the decoder's own read() fills a private buffer, and its read(byte[], int, int)
@@ -49,19 +52,60 @@ public final class BrotliInputStream extends InputStream {
     // same call has to decode more and the stream is already finished - silently losing the bytes it just
     // copied. Owning the buffer here keeps read() cheap while guaranteeing that a partially drained buffer
     // is never reported as end-of-stream.
-    // It is allocated by the first read(): the array read and skip paths never touch it, so a consumer that only
+    // It is allocated by the first read(): the array read and skip paths never allocate it, so a consumer that only
     // reads arrays (an InputStreamReader, readAllBytes) does not pay for a buffer it never uses.
-    private byte[] buf;
+    // Publish the buffer and its filled length to close(). Only the reader moves the offset.
+    private volatile byte[] buf;
 
     private final int readBufferSize;
 
     private int bufOff;
 
-    private int bufLen;
+    private volatile int bufLen;
 
     // Deferred IOException caught after already-buffered bytes were copied or skipped, so those bytes are reported
     // before the failure is surfaced on the subsequent read/skip once buf is drained.
-    private IOException pendingIOException;
+    private volatile IOException pendingIOException;
+
+    private void advanceBuffer(final int count) {
+        bufOff += count;
+
+        // Publish exhaustion once per buffer, not once per byte. Either close() sees zero
+        // or this reader sees a detached decoder and releases the last drained buffer.
+        if (bufOff == bufLen) {
+            bufLen = 0;
+            if (in == null) {
+                buf = null;
+            }
+        }
+    }
+
+    // Publish before checking the decoder. If close races with a failing read, either
+    // close clears the failure or this recheck observes that close detached the decoder.
+    private void deferFailure(final IOException failure) {
+        pendingIOException = failure;
+        if (in == null) {
+            pendingIOException = null;
+        }
+    }
+
+    // Capture a single local snapshot of `in` so a concurrent close() cannot null out the field
+    // between the open check and the decoder call.
+    private org.brotli.dec.BrotliInputStream decoder() throws IOException {
+        final org.brotli.dec.BrotliInputStream decoder = in;
+        if (decoder == null) {
+            throw new IllegalStateException("Stream is closed");
+        }
+
+        encoded.checkNotReading();
+        final IOException e = pendingIOException;
+        if (e != null) {
+            pendingIOException = null;
+            throw e;
+        }
+
+        return decoder;
+    }
 
     /**
      * Creates a new BrotliInputStream that decompresses data from the specified source stream.
@@ -108,7 +152,8 @@ public final class BrotliInputStream extends InputStream {
 
         // The decoder's own buffer is only ever read by its own read(), which this class never calls, so it
         // is kept at the minimum and the buffering happens in buf instead (see the field comment above).
-        in = new org.brotli.dec.BrotliInputStream(source, 1);
+        encoded = new DecoderInput(source);
+        in = new org.brotli.dec.BrotliInputStream(encoded, 1);
         readBufferSize = byteReadBufferSize;
     }
 
@@ -126,31 +171,68 @@ public final class BrotliInputStream extends InputStream {
      *
      * @return the next byte of decompressed data (in the range {@code 0} to {@code 255}),
      *         or {@code -1} if the end of the stream is reached
-     * @throws IllegalStateException if this stream has been closed and more data must be decoded
+     * @throws IllegalStateException if more data must be decoded after close, or the source recursively reads this stream
      * @throws IOException if compressed input cannot be read or contains invalid Brotli data
      */
     @Override
     public int read() throws IllegalStateException, IOException {
-        if (bufOff >= bufLen) {
-            if (pendingIOException != null) {
-                final IOException e = pendingIOException;
-                pendingIOException = null;
-                throw e;
+        byte[] buffer = buf;
+        if (bufOff >= bufLen || buffer == null) {
+            final org.brotli.dec.BrotliInputStream decoder = decoder();
+
+            if (buffer == null) {
+                if (in == null) {
+                    throw new IllegalStateException("Stream is closed");
+                }
+                buffer = new byte[readBufferSize];
+                buf = buffer;
+                // Dekker recheck with close(): a concurrent close must not leave a newly allocated
+                // buffer attached to a closed stream.
+                if (in == null) {
+                    buf = null;
+                    throw new IllegalStateException("Stream is closed");
+                }
             }
 
-            if (buf == null) {
-                buf = new byte[readBufferSize];
-            }
-
-            bufLen = in.read(buf, 0, buf.length);
             bufOff = 0;
+            final int n;
+            try {
+                n = decoder.read(buffer, 0, buffer.length);
+            } catch (final Throwable t) {
+                if (in == null) {
+                    buf = null;
+                    if (t instanceof IllegalStateException || t instanceof NullPointerException) {
+                        // Concurrent close() can null out org.brotli.dec's internal state.input mid-read.
+                        throw new IllegalStateException("Stream is closed");
+                    }
+                }
+                throw t;
+            }
 
-            if (bufLen <= 0) {
+            if (n <= 0) {
+                if (in == null) {
+                    buf = null;
+                }
                 return -1;
             }
+
+            // Publish bufLen before checking `in` (Dekker with close()): either we observe in == null
+            // and discard the buffer, or close() observes a nonzero length and keeps buf intact for draining.
+            bufLen = n;
+            if (in == null) {
+                bufLen = 0;
+                buf = null;
+                throw new IllegalStateException("Stream is closed");
+            }
+
+            final int result = buffer[0] & 0xFF;
+            advanceBuffer(1);
+            return result;
         }
 
-        return buf[bufOff++] & 0xFF;
+        final int result = buffer[bufOff] & 0xFF;
+        advanceBuffer(1);
+        return result;
     }
 
     /**
@@ -165,10 +247,10 @@ public final class BrotliInputStream extends InputStream {
      * }</pre>
      *
      * @param b the buffer into which the data is read
-     * @return the total number of bytes read into the buffer, or -1 if there is no more data
+     * @return the number of bytes read, zero for an empty buffer, or {@code -1} at the end of the stream
      * @throws NullPointerException if {@code b} is {@code null}
-     * @throws IllegalStateException if this stream has been closed and no buffered byte remains to satisfy the
-     *         request; when some remain, they are transferred and the (possibly short) count is returned instead
+     * @throws IllegalStateException for a nonempty read from a source callback or from a closed stream with no buffered bytes.
+     *         Buffered bytes can still be read after close.
      * @throws IOException if compressed input cannot be read or contains invalid Brotli data
      */
     @Override
@@ -188,11 +270,11 @@ public final class BrotliInputStream extends InputStream {
      * @param b the buffer into which the data is read
      * @param off the start offset in array b at which the data is written
      * @param length the maximum number of bytes to read
-     * @return the total number of bytes read into the buffer, or -1 if there is no more data
+     * @return the number of bytes read, zero for a zero-length request, or {@code -1} at the end of the stream
      * @throws NullPointerException if {@code b} is {@code null}
      * @throws IndexOutOfBoundsException if off is negative, length is negative, or length is greater than b.length - off
-     * @throws IllegalStateException if this stream has been closed and no buffered byte remains to satisfy the
-     *         request; when some remain, they are transferred and the (possibly short) count is returned instead
+     * @throws IllegalStateException for a nonempty read from a source callback or from a closed stream with no buffered bytes.
+     *         Buffered bytes can still be read after close.
      * @throws IOException if compressed input cannot be read or contains invalid Brotli data
      */
     @Override
@@ -218,11 +300,12 @@ public final class BrotliInputStream extends InputStream {
         }
 
         int copied = 0;
+        final byte[] buffer = buf;
 
-        if (bufOff < bufLen) {
+        if (buffer != null && bufOff < bufLen) {
             copied = Math.min(bufLen - bufOff, length);
-            System.arraycopy(buf, bufOff, b, off, copied);
-            bufOff += copied;
+            System.arraycopy(buffer, bufOff, b, off, copied);
+            advanceBuffer(copied);
 
             if (copied == length) {
                 return copied;
@@ -232,28 +315,37 @@ public final class BrotliInputStream extends InputStream {
         final int n;
 
         if (copied > 0) {
-            try {
-                n = in.read(b, off + copied, length - copied);
-            } catch (final IllegalStateException e) {
-                // The decoder rejects decoding after close with an IllegalStateException. Bytes already written into
-                // the caller's array must be reported rather than lost: propagating would leave the caller unable to
-                // learn how much of `b` is valid. The state is unchanged, so the next call - which finds the buffer
-                // empty and goes straight to the decoder - raises the same exception.
+            final org.brotli.dec.BrotliInputStream decoder = in;
+            if (decoder == null) {
                 return copied;
+            }
+
+            try {
+                n = decoder.read(b, off + copied, length - copied);
             } catch (final IOException e) {
                 // org.brotli.dec.BrotliInputStream wraps source/decoder failures in IOException. Defer it so the
                 // already-copied bytes are returned first, then rethrow it on the next read/skip call.
-                pendingIOException = e;
+                deferFailure(e);
                 return copied;
-            }
-        } else {
-            if (pendingIOException != null) {
-                final IOException e = pendingIOException;
-                pendingIOException = null;
+            } catch (final IllegalStateException | NullPointerException e) {
+                // A concurrent close() can close the underlying decoder (or null its internal state.input)
+                // after our snapshot of `in`; report the bytes already copied into `b` rather than discarding them.
+                if (in == null) {
+                    return copied;
+                }
                 throw e;
             }
+        } else {
+            final org.brotli.dec.BrotliInputStream decoder = decoder();
 
-            n = in.read(b, off, length);
+            try {
+                n = decoder.read(b, off, length);
+            } catch (final IllegalStateException | NullPointerException e) {
+                if (in == null) {
+                    throw new IllegalStateException("Stream is closed");
+                }
+                throw e;
+            }
         }
 
         // -1 only when no byte at all was transferred; bytes already copied out of buf must be reported.
@@ -261,8 +353,9 @@ public final class BrotliInputStream extends InputStream {
     }
 
     /**
-     * Skips over and discards n bytes of decompressed data from this input stream.
-     * The skip method may skip fewer bytes than requested.
+     * Skips up to {@code n} decompressed bytes. If decoding fails after a partial skip,
+     * this call counts all successfully completed reads and the next nonempty read or
+     * skip that needs the decoder throws the deferred {@link IOException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -273,104 +366,89 @@ public final class BrotliInputStream extends InputStream {
      * @param n the number of bytes to be skipped
      * @return the actual number of bytes skipped
      * @throws IllegalArgumentException if n is negative.
-     * @throws IllegalStateException if this stream has been closed and no buffered byte remains to skip; when some
-     *         remain, they are skipped and the (possibly short) count is returned instead
-     * @throws IOException if compressed input cannot be read or decoded while skipping
+     * @throws IllegalStateException for a positive skip from a source callback or from a closed stream with no buffered bytes.
+     *         Buffered bytes can still be skipped after close.
+     * @throws IOException if a pending failure is reported or decoding fails before any bytes are skipped
      */
     @Override
     public long skip(final long n) throws IllegalArgumentException, IllegalStateException, IOException {
         N.checkArgNotNegative(n, cs.n);
 
-        // Bytes still sitting in buf have already been consumed from the source, so they must be counted as
-        // skipped here; delegating the whole request would discard them without reporting them.
-        final long fromBuffer = Math.min(Math.max(bufLen - bufOff, 0), n);
-        bufOff += (int) fromBuffer;
-
-        if (fromBuffer == n) {
-            return n;
+        if (n == 0) {
+            return 0;
         }
 
+        // Bytes still sitting in buf have already been consumed from the source, so they must be counted as
+        // skipped here; delegating the whole request would discard them without reporting them.
+        final long fromBuffer = buf != null ? Math.min(Math.max(bufLen - bufOff, 0), n) : 0;
         if (fromBuffer > 0) {
-            try {
-                return fromBuffer + in.skip(n - fromBuffer);
-            } catch (final IllegalStateException e) {
-                // Same invariant as read(byte[], int, int): bufOff has already been advanced past these bytes, so
-                // they are consumed. Unlike a read there is no caller array to inspect afterwards, so failing to
-                // report them would discard them without a trace. The next call raises the same exception.
-                return fromBuffer;
-            } catch (final IOException e) {
-                pendingIOException = e;
+            advanceBuffer((int) fromBuffer);
+            if (fromBuffer == n) {
                 return fromBuffer;
             }
         }
 
-        if (pendingIOException != null) {
-            final IOException e = pendingIOException;
-            pendingIOException = null;
-            throw e;
+        // Capture a single local snapshot of `in` so a concurrent close() cannot cause a NullPointerException
+        // or drop already-skipped buffered bytes between checking `in` and calling the decoder.
+        final org.brotli.dec.BrotliInputStream decoder;
+        if (fromBuffer > 0) {
+            decoder = in;
+            if (decoder == null) {
+                return fromBuffer;
+            }
+        } else {
+            decoder = decoder();
         }
 
-        return in.skip(n);
+        long skipped = fromBuffer;
+        try {
+            while (skipped < n) {
+                if (skipped > 0 && in == null) {
+                    break;
+                }
+                final int count = encoded.discard(decoder, n - skipped);
+                if (count <= 0) {
+                    break;
+                }
+                skipped += count;
+            }
+        } catch (final IOException e) {
+            if (skipped == 0) {
+                throw e;
+            }
+            // A later failure must not hide the progress of earlier decoder reads.
+            deferFailure(e);
+        } catch (final IllegalStateException | NullPointerException e) {
+            if (in != null) {
+                throw e;
+            }
+            if (skipped == 0) {
+                throw new IllegalStateException("Stream is closed");
+            }
+            // Concurrent close() closed the underlying decoder after our snapshot; preserve skipped progress.
+        }
+
+        return skipped;
     }
 
     /**
-     * Returns an estimate of the number of bytes that can be read (or skipped over)
-     * from this input stream without blocking by the next invocation of a method
-     * for this input stream. The Brotli decoder does not override {@code available()}, so this method
-     * always returns {@code 0}, even when decoded bytes are already buffered and could be read
-     * immediately. A {@code 0} result therefore does not mean the end of the stream has been reached.
+     * Returns the number of decoded bytes buffered by this stream, without consulting the
+     * compressed source. A zero estimate does not indicate end of stream.
      *
-     * @return an estimate of the number of bytes that can be read without blocking
-     * @throws IOException retained by the {@link InputStream} contract; the current decoder implementation returns zero without performing I/O
+     * @return the number of buffered bytes, or zero after close
+     * @throws IOException retained for {@link InputStream} compatibility. This implementation performs no I/O.
      */
     @Override
     public int available() throws IOException {
-        return in.available();
+        return in == null ? 0 : Math.max(0, bufLen - bufOff);
     }
 
     /**
-     * Marks the current position in this input stream.
-     * This stream does not support mark/reset: the Brotli decoder does not override
-     * {@code mark}, so this call is always a no-op and {@link #markSupported()} always
-     * returns {@code false}, whatever the source stream supports. {@link #reset()} always
-     * throws {@link IOException}.
-     *
-     * @param readLimit the maximum limit of bytes that can be read before the mark position becomes invalid (ignored)
-     */
-    @Override
-    public synchronized void mark(final int readLimit) {
-        in.mark(readLimit);
-    }
-
-    /**
-     * Always throws {@link IOException}: this stream does not support mark/reset (see {@link #mark(int)}).
-     *
-     * @throws IOException always; mark/reset is not supported by the Brotli decoder
-     */
-    @Override
-    public synchronized void reset() throws IOException {
-        in.reset();
-    }
-
-    /**
-     * Tests if this input stream supports the mark and reset methods.
-     *
-     * @return always {@code false}; the Brotli decoder does not support mark/reset.
-     */
-    @Override
-    public boolean markSupported() {
-        return in.markSupported();
-    }
-
-    /**
-     * Closes this input stream and releases any system resources associated with the stream.
-     * After close, the bytes this stream had already decoded and buffered are still served: {@link #read()}
-     * returns them one at a time, and {@link #skip(long)} and an array read report however many of them they
-     * could transfer, even when that is fewer than requested. Only a call that can transfer nothing at all
-     * throws {@link IllegalStateException} - an unchecked exception, not an {@link IOException} - because the
-     * decoder rejects any further decoding after close. No buffered byte is ever consumed without being
-     * reported. A zero-length read still returns zero. Callers must not rely on reading after close; closing
-     * twice is harmless, and reset() continues to throw IOException because mark/reset is unsupported.
+     * Closes the decoder and its source. Subsequent calls to {@code close()} have no effect.
+     * Bytes already buffered remain readable. Array reads and {@link #skip(long)} can return a
+     * short count when they reach the end of that buffer. Once it is empty, a request for more
+     * bytes throws {@link IllegalStateException} without allocating a new buffer.
+     * Zero-length reads and skips still return zero. Mark and reset remain unsupported.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -382,11 +460,22 @@ public final class BrotliInputStream extends InputStream {
      * }
      * }</pre>
      *
+     * @throws IllegalStateException if the compressed source attempts to close this decoder while supplying input
      * @throws IOException if closing the decoder or its underlying input stream fails
      */
     @Override
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
+        final org.brotli.dec.BrotliInputStream decoder = in;
+        if (decoder == null) {
+            return;
+        }
+
+        encoded.checkNotReading();
+        in = null;
         pendingIOException = null;
-        in.close();
+        if (bufLen == 0) {
+            buf = null;
+        }
+        decoder.close();
     }
 }

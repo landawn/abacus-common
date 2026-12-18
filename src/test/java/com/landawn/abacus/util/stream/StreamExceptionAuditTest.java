@@ -4,7 +4,10 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.StringWriter;
 import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.AbstractCollection;
@@ -29,6 +32,68 @@ import com.landawn.abacus.util.Throwables;
 class StreamExceptionAuditTest extends TestBase {
     @TempDir
     Path tempDir;
+
+    @Test
+    void csvHeaderSnapshotFailurePreservesExistingFileAndClosesSource() throws Exception {
+        final Path output = tempDir.resolve("existing.csv");
+        Files.writeString(output, "saved");
+        final IllegalStateException failure = new IllegalStateException("reading headers");
+        final Collection<String> headers = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                throw failure;
+            }
+        };
+
+        final AtomicInteger read = new AtomicInteger();
+        final AtomicInteger closed = new AtomicInteger();
+        final Stream<Map<String, Integer>> source = Stream.just(Map.of("value", 1)).onEach(row -> read.incrementAndGet()).onClose(closed::incrementAndGet);
+        assertEquals(failure, assertThrows(IllegalStateException.class, () -> source.persistToCsv(headers, output.toFile())));
+        assertEquals("saved", Files.readString(output));
+        assertEquals(0, read.get());
+        assertEquals(1, closed.get());
+    }
+
+    @Test
+    void csvDestinationsProbeUserHeadersOnlyOnce() throws Exception {
+        final AtomicInteger checks = new AtomicInteger();
+        final Collection<String> headers = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                checks.incrementAndGet();
+                return false;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return List.of("value").iterator();
+            }
+        };
+
+        final Path file = tempDir.resolve("value.csv");
+        final Map<String, Integer> row = Map.of("value", 1);
+        final StringWriter writer = new StringWriter();
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+
+        assertEquals(1, Stream.just(row).persistToCsv(headers, file.toFile()));
+        assertEquals(1, checks.getAndSet(0));
+        assertEquals(1, Stream.just(row).persistToCsv(headers, bytes));
+        assertEquals(1, checks.getAndSet(0));
+        assertEquals(1, Stream.just(row).persistToCsv(headers, writer));
+        assertEquals(1, checks.get());
+        assertEquals(writer.toString(), Files.readString(file));
+        assertEquals(writer.toString(), bytes.toString(StandardCharsets.UTF_8));
+    }
 
     @Test
     void invalidCsvHeadersDoNotTruncateTheOutputOrTraverseTheSource() throws Exception {

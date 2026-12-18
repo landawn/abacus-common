@@ -1,12 +1,7 @@
 package com.landawn.abacus.util;
 
 import static com.landawn.abacus.util.Strings.findFirstDouble;
-import static com.landawn.abacus.util.Strings.join;
-import static com.landawn.abacus.util.Strings.replaceFirstDouble;
-import static com.landawn.abacus.util.Strings.substringAfterAny;
-import static com.landawn.abacus.util.Strings.substringBeforeAny;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -2604,6 +2599,9 @@ public class StringsSearchTest extends StringsTestSupport {
         assertEquals(404, Strings.minIndexOfAll(longStr, 5, "bcd", "e".repeat(401), "cd"));
         assertEquals(3, Strings.minIndexOfAll(longStr, 'd', 'z', 'x'));
         assertEquals(1, Strings.minIndexOfAll(longStr, 'd', 'z', 'b'));
+        assertEquals(404, Strings.minIndexOfAll(longStr, 5, 'z', 'd', 'd', 'c', 'b'));
+        assertEquals(-1, Strings.minIndexOfAll(longStr, Integer.MAX_VALUE, 'e', 'b'));
+        assertEquals(-1, Strings.minIndexOfAll(longStr, Integer.MIN_VALUE, (char[]) null));
     }
 
     @Test

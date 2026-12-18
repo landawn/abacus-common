@@ -444,8 +444,9 @@ public class DeepReview20261130SeqAfterCloseTest extends TestBase {
     public void testB4_takeLast_failedReadThenResume_asStream() {
         // the scenarios of IteratorStreamTest.testTakeLast_failedReadWhenFullThenResume (G099-01)
         final int[][] cases = { { 4, 0, 2 }, { 4, 2, 2 }, { 4, 1, 2 }, { 4, 0, 5 }, { 8, 2, 3 }, { 8, 0, 3 } };
-        final List<List<Integer>> expected = Arrays.asList(Arrays.asList(3), Arrays.asList(4, 5), Arrays.asList(3, 4), Arrays.asList(1, 2, 3),
-                Arrays.asList(7, 8, 9), Arrays.asList(6, 7));
+        // An unsuccessful read leaves the entire tail intact, even when the next probe reports EOF.
+        final List<List<Integer>> expected = Arrays.asList(Arrays.asList(2, 3), Arrays.asList(4, 5), Arrays.asList(3, 4), Arrays.asList(1, 2, 3),
+                Arrays.asList(7, 8, 9), Arrays.asList(5, 6, 7));
 
         for (int k = 0; k < cases.length; k++) {
             final int[] c = cases[k];

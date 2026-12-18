@@ -90,8 +90,8 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
 
     /**
      * Constructs a new identity hash set containing the elements in the specified collection.
-     * The identity hash set is created with a capacity sufficient to hold the elements
-     * in the specified collection.
+     * For a {@link Multiset}, each stored reference is visited once regardless of its count.
+     * A large collection with repeated references can occupy far less space than its size suggests.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -103,12 +103,22 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      *          collection results in an empty set
      */
     public IdentityHashSet(final Collection<? extends T> c) {
-        if (N.isEmpty(c)) {
+        if (c == null) {
             map = new IdentityHashMap<>();
-        } else {
-            map = N.newIdentityHashMap(c.size());
-            addAll(c); // NOSONAR
+            return;
         }
+
+        final Collection<? extends T> elements = N.setElements(c);
+        final int size = elements.size();
+        if (size == 0) {
+            map = new IdentityHashMap<>();
+            return;
+        }
+
+        // IdentityHashMap allocates its entire table eagerly. Estimate diversity for duplicate-heavy
+        // sources without invoking user-defined equals or hashCode on the elements.
+        map = new IdentityHashMap<>(elements instanceof IdentityHashSet ? size : N.distinctCapacity(elements, size));
+        addElements(elements);
     }
 
     /**
@@ -176,7 +186,7 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
             return true;
         }
 
-        for (final Object e : c) {
+        for (final Object e : N.setElements(c)) {
             //noinspection SuspiciousMethodCalls
             if (!map.containsKey(e)) {
                 return false;
@@ -203,17 +213,16 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      */
     @Override
     public boolean addAll(final Collection<? extends T> c) {
-        boolean modified = false;
+        return c != this && N.notEmpty(c) && addElements(N.setElements(c));
+    }
 
-        if (N.notEmpty(c)) {
-            for (final T e : c) {
-                if (add(e)) {
-                    modified = true;
-                }
-            }
+    private boolean addElements(final Collection<? extends T> elements) {
+        final int oldSize = map.size();
+        for (final T e : elements) {
+            map.put(e, VAL);
         }
 
-        return modified;
+        return map.size() != oldSize;
     }
 
     /**
@@ -251,7 +260,7 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
 
         boolean modified = false;
 
-        for (final Object e : c) {
+        for (final Object e : N.setElements(c)) {
             if (remove(e)) {
                 modified = true;
 
@@ -294,15 +303,16 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
             return true;
         }
 
-        if (c instanceof IdentityHashSet<?> other && other.size() > map.size()) {
+        if (c instanceof IdentityHashSet<?> other && other.size() >= map.size()) {
             // other uses reference equality, so in-place retention avoids allocating a temporary set
             return map.keySet().retainAll(other);
         }
 
         final int thisSize = map.size();
-        final IdentityHashSet<T> kept = new IdentityHashSet<>(N.min(c.size(), thisSize));
+        final Collection<?> elements = N.setElements(c);
+        final IdentityHashSet<T> kept = new IdentityHashSet<>(N.distinctCapacity(elements, Math.min(elements.size(), thisSize)));
 
-        for (final Object e : c) {
+        for (final Object e : elements) {
             if (contains(e)) {
                 @SuppressWarnings("unchecked")
                 final T elem = (T) e;
@@ -313,13 +323,10 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
             }
         }
 
-        if (kept.size() < thisSize) {
-            clear();
-            addAll(kept);
-            return true;
-        }
-
-        return false;
+        // Matching all references already returned from the loop.
+        clear();
+        addElements(kept);
+        return true;
     }
 
     /**
@@ -382,7 +389,14 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
     }
 
     // Keep the map's native table splitting, but let Stream.distinct() compare elements using equals.
-    private record IdentitySpliterator<T>(Spliterator<T> delegate) implements Spliterator<T> {
+    record IdentitySpliterator<T>(Spliterator<T> delegate) implements Spliterator<T> {
+        private static final Class<?> KEY_SPLITERATOR = new IdentityHashMap<>().keySet().spliterator().getClass();
+
+        // Checked and synchronized JDK maps expose their delegate's key spliterator.
+        static boolean isIdentityKeys(final Spliterator<?> keys) {
+            return keys.getClass() == KEY_SPLITERATOR;
+        }
+
         @Override
         public boolean tryAdvance(final Consumer<? super T> action) {
             return delegate.tryAdvance(action);

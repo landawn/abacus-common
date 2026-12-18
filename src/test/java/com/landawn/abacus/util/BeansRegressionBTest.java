@@ -1,5 +1,6 @@
 package com.landawn.abacus.util;
 
+import static com.landawn.abacus.util.BeansRegressionATest.withRestoredNamePools;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -752,40 +753,6 @@ public class BeansRegressionBTest extends TestBase {
     }
 
     // ================================================================== helpers
-
-    /**
-     * Runs {@code body}, then removes everything it added to the shared static name pools.
-     *
-     * <p>The cache-pressure tests above push thousands of distinct names through lookups that intern through
-     * {@link NameUtil#getCachedName(String)}, whose pool is capped and shared with the rest of the suite.
-     * Leaving it full makes {@code NameUtilTest}'s {@code isCachedName}/{@code assertSame} assertions fail
-     * later in the same JVM.</p>
-     */
-    private static void withRestoredNamePools(final Throwables.Runnable<Exception> body) throws Exception {
-        final List<Map<String, ?>> shared = List.of(namePool(Beans.class, "camelCasePropNamePool"), namePool(Beans.class, "snakeCasePropNamePool"),
-                namePool(Beans.class, "screamingSnakeCasePropNamePool"), namePool(Beans.class, "formalizedPropNamePool"),
-                namePool(NameUtil.class, "cachedNamePool"));
-        final List<Set<String>> before = new ArrayList<>();
-
-        for (final Map<String, ?> pool : shared) {
-            before.add(new java.util.HashSet<>(pool.keySet()));
-        }
-
-        try {
-            body.run();
-        } finally {
-            for (int i = 0; i < shared.size(); i++) {
-                shared.get(i).keySet().retainAll(before.get(i));
-            }
-        }
-    }
-
-    @SuppressWarnings("unchecked")
-    private static Map<String, ?> namePool(final Class<?> owner, final String fieldName) throws Exception {
-        final Field f = owner.getDeclaredField(fieldName);
-        f.setAccessible(true);
-        return (Map<String, ?>) f.get(null);
-    }
 
     @Test
     public void testHelpers_aliasGeneratorReallyProducesResolvableNames() {

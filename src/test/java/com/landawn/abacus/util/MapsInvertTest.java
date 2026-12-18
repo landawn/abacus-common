@@ -13,16 +13,13 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Hashtable;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
-import java.util.function.Function;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -87,6 +84,25 @@ public class MapsInvertTest extends MapsTestSupport {
         assertTrue(inverted.get(2).contains("even"));
         assertTrue(inverted.get(2).contains("prime"));
         assertEquals(2, inverted.get(2).size());
+    }
+
+    @Test
+    void compactInversionRetainsMultiplicityAndChecksOversizedOutputs() {
+        final Multiset<Integer> values = N.newMultiset(LinkedHashMap::new);
+        values.add(1, 3);
+        values.add(2);
+        final Map<String, Collection<Integer>> map = new LinkedHashMap<>();
+        map.put("a", ImmutableCollection.wrap(values));
+        map.put("b", ImmutableCollection.wrap(Collections.nCopies(2, 1)));
+        assertEquals(Map.of(1, List.of("a", "a", "a", "b", "b"), 2, List.of("a")), Maps.flatInvert(map));
+
+        values.setCount(1, Integer.MAX_VALUE);
+        assertThrows(ArithmeticException.class, () -> Maps.flatInvert(map));
+        assertThrows(ArithmeticException.class, () -> Maps.transpose(map));
+        map.remove("a");
+        map.put("b", ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, null)));
+        assertThrows(ArithmeticException.class, () -> Maps.flatInvert(map));
+        assertThrows(ArithmeticException.class, () -> Maps.transpose(map));
     }
 
     @Test
@@ -355,6 +371,30 @@ public class MapsInvertTest extends MapsTestSupport {
         final BiMap<String, Integer> biMap = new BiMap<>();
         biMap.put("a", 1);
         assertTrue(Maps.invert(biMap) instanceof BiMap);
+    }
+
+    @Test
+    public void largeInversionMergesInOrderAndRetainsTheLastKey() {
+        final Map<Integer, Integer> map = new LinkedHashMap<>();
+        for (int i = 0; i < 32_768; i++) {
+            map.put(i, i);
+        }
+        map.put(32_768, 0);
+        map.put(32_769, 0);
+
+        final Map<Integer, Integer> last = Maps.invert(map);
+        assertEquals(32_768, last.size());
+        assertEquals(32_769, last.get(0));
+        assertEquals(0, last.keySet().iterator().next());
+
+        final List<List<Integer>> calls = new ArrayList<>();
+        final Map<Integer, Integer> merged = Maps.invert(map, (left, right) -> {
+            calls.add(List.of(left, right));
+            return null;
+        });
+        assertEquals(List.of(List.of(0, 32_768)), calls);
+        assertEquals(last, merged);
+        assertEquals(0, new ArrayList<>(merged.keySet()).getLast());
     }
 
     @Test

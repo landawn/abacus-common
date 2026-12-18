@@ -43,20 +43,9 @@ public interface QuadPredicate<A, B, C, D> extends Throwables.QuadPredicate<A, B
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * QuadPredicate<Integer, Integer, Integer, Integer> allPositive =
-     *     (a, b, c, d) -> a > 0 && b > 0 && c > 0 && d > 0;
-     *
-     * QuadPredicate<String, String, String, String> allEqual =
-     *     (a, b, c, d) -> a.equals(b) && b.equals(c) && c.equals(d);
-     *
-     * QuadPredicate<User, Product, Integer, Double> canPurchase =
-     *     (user, product, quantity, discount) ->
-     *         user.getBalance() >= product.getPrice() * quantity * (1 - discount) &&
-     *         product.getStock() >= quantity &&
-     *         user.isVerified() &&
-     *         discount <= user.getMaxDiscount();
-     *
-     * boolean result1 = allPositive.test(1, 2, 3, 4);       // Returns true
-     * boolean result2 = allEqual.test("A", "A", "A", "B");  // Returns false
+     *         (a, b, c, d) -> a > 0 && b > 0 && c > 0 && d > 0;
+     * allPositive.test(1, 2, 3, 4);   // true
+     * allPositive.test(1, 0, 3, 4);   // false
      * }</pre>
      *
      * @param a the first input argument
@@ -99,16 +88,11 @@ public interface QuadPredicate<A, B, C, D> extends Throwables.QuadPredicate<A, B
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * QuadPredicate<User, Product, Integer, Double> hasBalance =
-     *     (user, product, quantity, discount) ->
-     *         user.getBalance() >= product.getPrice() * quantity * (1 - discount);
-     *
-     * QuadPredicate<User, Product, Integer, Double> hasStock =
-     *     (user, product, quantity, discount) ->
-     *         product.getStock() >= quantity;
-     *
-     * QuadPredicate<User, Product, Integer, Double> canPurchase =
-     *     hasBalance.and(hasStock);
+     * QuadPredicate<Integer, Integer, Integer, Integer> validSize =
+     *         (x, y, width, height) -> width > 0 && height > 0;
+     * QuadPredicate<Integer, Integer, Integer, Integer> inside =
+     *         (x, y, width, height) -> x >= 0 && x < width && y >= 0 && y < height;
+     * validSize.and(inside).test(2, 1, 3, 2);   // true
      * }</pre>
      *
      * @param other a predicate that will be logically-ANDed with this predicate.
@@ -134,15 +118,11 @@ public interface QuadPredicate<A, B, C, D> extends Throwables.QuadPredicate<A, B
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * QuadPredicate<User, Product, Integer, Double> isPremiumUser =
-     *     (user, product, quantity, discount) -> user.isPremium();
-     *
-     * QuadPredicate<User, Product, Integer, Double> hasLoyaltyPoints =
-     *     (user, product, quantity, discount) ->
-     *         user.getLoyaltyPoints() >= 1000;
-     *
-     * QuadPredicate<User, Product, Integer, Double> getsFreeShipping =
-     *     isPremiumUser.or(hasLoyaltyPoints);
+     * QuadPredicate<Integer, Integer, Integer, Integer> outsideX =
+     *         (x, y, width, height) -> x < 0 || x >= width;
+     * QuadPredicate<Integer, Integer, Integer, Integer> outsideY =
+     *         (x, y, width, height) -> y < 0 || y >= height;
+     * outsideX.or(outsideY).test(2, 2, 3, 2);   // true
      * }</pre>
      *
      * @param other a predicate that will be logically-ORed with this predicate.

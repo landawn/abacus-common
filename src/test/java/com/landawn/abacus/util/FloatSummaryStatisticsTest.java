@@ -58,6 +58,29 @@ public class FloatSummaryStatisticsTest extends TestBase {
     }
 
     @Test
+    public void testConstructorRequiresSumToAgreeWithInfiniteExtrema() {
+        final float negative = Float.NEGATIVE_INFINITY;
+        final float positive = Float.POSITIVE_INFINITY;
+
+        for (final double impossible : new double[] { 0, positive, negative }) {
+            assertThrows(IllegalArgumentException.class, () -> new FloatSummaryStatistics(2, negative, positive, impossible));
+        }
+
+        for (final float infinity : new float[] { negative, positive }) {
+            final float min = Math.min(infinity, 1f);
+            final float max = Math.max(infinity, 1f);
+            assertThrows(IllegalArgumentException.class, () -> new FloatSummaryStatistics(2, min, max, 1));
+            assertThrows(IllegalArgumentException.class, () -> new FloatSummaryStatistics(2, min, max, -infinity));
+            assertThrows(IllegalArgumentException.class, () -> new FloatSummaryStatistics(2, -Float.MAX_VALUE, Float.MAX_VALUE, infinity));
+
+            final FloatSummaryStatistics restored = new FloatSummaryStatistics(2, min, max, infinity);
+            assertEquals((double) infinity, restored.getAverage());
+            restored.accept(-infinity);
+            assertTrue(Double.isNaN(restored.getSum()));
+        }
+    }
+
+    @Test
     public void testConstructorAcceptsNaNSumFromOppositeInfinities() {
         // accept() itself produces min=-Infinity, max=+Infinity, sum=NaN, so the constructor must be
         // able to reconstruct that state; rejecting it made the accumulated value unrepresentable.

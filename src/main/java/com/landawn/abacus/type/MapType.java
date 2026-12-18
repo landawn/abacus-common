@@ -17,20 +17,18 @@ package com.landawn.abacus.type;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.Writer;
-import java.lang.reflect.Modifier;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
-import com.landawn.abacus.parser.JsonDeserConfig;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.Immutable;
 import com.landawn.abacus.util.ImmutableBiMap;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -39,8 +37,10 @@ import com.landawn.abacus.util.Strings;
  * This class handles serialization and deserialization of {@code Map} instances,
  * converting them to and from their JSON object representation.
  *
- * <p>Special support is provided for Spring's {@code MultiValueMap}, where the value type
- * is treated as {@code List<V>} instead of {@code V}.
+ * <p>Spring's {@code MultiValueMap<K, V>} uses {@code K} and {@code V} in type names and exposes
+ * {@code List<V>} as the map value. A subclass may fix or reorder these arguments.
+ * Use a {@code TypeReference} to specify Java type arguments for such a subclass.
+ * An explicit type name uses the inherited slots in {@code <K, V>} order.</p>
  *
  * @param <K> the key type
  * @param <V> the value type
@@ -49,32 +49,10 @@ import com.landawn.abacus.util.Strings;
 @SuppressWarnings("java:S2160")
 public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
 
-    private static final Class<?> SPRING_MULTI_VALUE_MAP_CLASS;
-
-    @SuppressWarnings("rawtypes")
-    private static final Class<? extends Map> SPRING_LINKED_MULTI_VALUE_MAP_CLASS;
-
     private static final Class<?> GUAVA_IMMUTABLE_MAP_CLASS;
 
     static {
-        Class<?> multiValueMapClass = null;
-        @SuppressWarnings("rawtypes")
-        Class<? extends Map> linkedMultiValueMapClass = null;
         Class<?> guavaImmutableMapClass = null;
-
-        try {
-            multiValueMapClass = Class.forName("org.springframework.util.MultiValueMap");
-        } catch (final ClassNotFoundException | LinkageError e) {
-            // Spring is optional on the classpath.
-        }
-
-        if (multiValueMapClass != null) {
-            try {
-                linkedMultiValueMapClass = Class.forName("org.springframework.util.LinkedMultiValueMap").asSubclass(Map.class);
-            } catch (final ClassNotFoundException | LinkageError e) {
-                // ignore
-            }
-        }
 
         try {
             guavaImmutableMapClass = Class.forName("com.google.common.collect.ImmutableMap");
@@ -82,8 +60,6 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
             // Guava is optional on the classpath.
         }
 
-        SPRING_MULTI_VALUE_MAP_CLASS = multiValueMapClass;
-        SPRING_LINKED_MULTI_VALUE_MAP_CLASS = linkedMultiValueMapClass;
         GUAVA_IMMUTABLE_MAP_CLASS = guavaImmutableMapClass;
     }
 
@@ -91,19 +67,14 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
 
     private final Class<T> typeClass;
 
-    @SuppressWarnings("rawtypes")
-    private final Class<? extends Map> mapImplClass;
-
     private final List<Type<?>> parameterTypes;
-
-    private final Type<?> mapValueType;
-
-    private final JsonDeserConfig jdc;
 
     /** Whether {@link #typeClass} is a Spring {@code MultiValueMap}, whose second parameter type is stored as {@code List<V>}. */
     private final boolean springMultiValueMap;
 
     private final boolean isImmutable;
+
+    final boolean inheritedParameters;
 
     /**
      * Package-private constructor for {@code MapType}.
@@ -115,40 +86,31 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
      * @param valueTypeName the name of the value type parameter
      * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("rawtypes")
     MapType(final Class<T> typeClass, final String keyTypeName, final String valueTypeName) throws IllegalArgumentException {
-        super(getTypeName(typeClass, keyTypeName, valueTypeName, false));
+        this(typeClass, TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName), valueTypeName, false);
+    }
 
-        declaringName = getTypeName(typeClass.isInterface() ? typeClass : Map.class, keyTypeName, valueTypeName, true);
+    // Preserve the inherited handlers themselves. Their display names include resolved
+    // parameters, which would make a bare class look like an explicit conversion target.
+    MapType(final Class<T> typeClass, final Type<?> keyType, final Type<?> valueType, final String requestedValueTypeName, final boolean inherited) {
+        super(resolvedName(typeClass, keyType, valueType, false));
+
+        declaringName = resolvedName(typeClass.isInterface() ? typeClass : Map.class, keyType, valueType, true);
 
         this.typeClass = typeClass;
+        inheritedParameters = inherited;
+        springMultiValueMap = InternalUtil.mapParameterSource(typeClass) != Map.class;
 
-        final boolean isSpringMultiValueMap = SPRING_MULTI_VALUE_MAP_CLASS != null && SPRING_MULTI_VALUE_MAP_CLASS.isAssignableFrom(typeClass);
-
-        Class<? extends Map> deserializationClass = typeClass;
-
-        if (isSpringMultiValueMap) {
-            // A MultiValueMap<K, V> is a Map<K, List<V>>, so the map's value type -- which is what
-            // Type.parameterTypes() describes and what JsonParserImpl reads for map-typed bean
-            // properties -- is List<V>, not V.
-            parameterTypes = List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType("List<" + valueTypeName + ">"));
-            mapValueType = parameterTypes.get(1);
-
-            if ((typeClass.isInterface() || Modifier.isAbstract(typeClass.getModifiers())) && SPRING_LINKED_MULTI_VALUE_MAP_CLASS != null
-                    && typeClass.isAssignableFrom(SPRING_LINKED_MULTI_VALUE_MAP_CLASS)) {
-                deserializationClass = SPRING_LINKED_MULTI_VALUE_MAP_CLASS;
-            }
+        if (springMultiValueMap) {
+            // Spring declares V but exposes List<V> in the Map view.
+            final Type<?> values = CollectionType.readType(List.class, valueType, requestedValueTypeName);
+            parameterTypes = List.of(keyType, values);
         } else {
-            parameterTypes = List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName));
-            mapValueType = parameterTypes.get(1);
+            parameterTypes = List.of(keyType, valueType);
         }
 
-        mapImplClass = deserializationClass;
-        springMultiValueMap = isSpringMultiValueMap;
         isImmutable = Immutable.class.isAssignableFrom(this.typeClass)
                 || (GUAVA_IMMUTABLE_MAP_CLASS != null && GUAVA_IMMUTABLE_MAP_CLASS.isAssignableFrom(this.typeClass));
-
-        jdc = JsonDeserConfig.create().setMapKeyType(parameterTypes.get(0)).setMapValueType(mapValueType);
     }
 
     /**
@@ -257,12 +219,9 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
     /**
      * Converts a {@link java.util.Map} object to its JSON string representation.
      * An empty map is represented as {@code "{}"}.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Declared key and value handlers, such as {@code BooleanChar} and {@code Base64Encoded},
+     * apply to matching values, including those in nested maps and lists. Open {@code Object}
+     * slots, incompatible raw values and more specific bean subclasses use their runtime handlers.
      *
      * <p>A {@code null} key is written as the quoted string {@code "null"} (JSON object keys must be strings). Reading
      * that text back yields the String key {@code "null"} when the key type is {@code String}, and follows the selected key handler's conversion of {@code "null"} for other key types (which may fail).
@@ -284,22 +243,19 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
             return "{}";
         }
 
-        return Utils.jsonParser.serialize(x, Utils.jsc);
+        return ParserUtil.serializeContainer(Utils.Json.PARSER, x, this, Utils.Json.CONFIG);
     }
 
     /**
      * Parses a JSON string to create a {@link java.util.Map} object of the appropriate implementation type.
-     * The Spring {@code MultiValueMap} interface is materialized as a {@code LinkedMultiValueMap}.
+     * The Spring {@code MultiValueMap} interface defaults to {@code LinkedMultiValueMap} when available.
+     * A supplier registered for the interface takes precedence.
      * Handles the following cases:
      * <ul>
      *   <li>{@code null} or blank string — returns {@code null}</li>
      *   <li>{@code "{}"} — returns an empty {@code Map} of the appropriate implementation type</li>
      *   <li>Any other valid JSON object string — deserializes into a populated {@code Map}</li>
      * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to parse, may be {@code null} or blank
      * @return the parsed {@code Map} object, or {@code null} if the input is {@code null} or blank
@@ -318,125 +274,127 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
     public T valueOf(final String str) throws ParsingException, IllegalArgumentException, NumberFormatException, RuntimeException {
         if (Strings.isBlank(str)) {
             return null; // NOSONAR
-        } else if ("{}".equals(str) && !EnumMap.class.isAssignableFrom(mapImplClass) && !ImmutableBiMap.class.isAssignableFrom(mapImplClass)
-                && !mapImplClass.isAnonymousClass()) {
+        } else if ("{}".equals(str) && !EnumMap.class.isAssignableFrom(typeClass) && !ImmutableBiMap.class.isAssignableFrom(typeClass)
+                && !typeClass.isAnonymousClass()) {
             // Delegate EnumMap (N.newMap falls back to HashMap), ImmutableBiMap (N.newMap throws while jsonParser
             // returns ImmutableBiMap.empty()), and anonymous classes (rejected by N.newMap) to jsonParser.
             // Also check isInstance because N.newMap returns a mutable fallback for ImmutableMap/ImmutableSortedMap.
-            final Map<?, ?> result = N.newMap(mapImplClass);
-            return mapImplClass.isInstance(result) ? (T) result : (T) Utils.jsonParser.deserialize(str, jdc, mapImplClass);
-        } else {
-            return (T) Utils.jsonParser.deserialize(str, jdc, mapImplClass);
+            final Map<?, ?> result = N.newMap(typeClass);
+            if (typeClass.isInstance(result)) {
+                return (T) result;
+            }
         }
+
+        // A raw class can supply inherited slots, including List<Object> for a
+        // MultiValueMap. Such defaults would win over configured handler hints.
+        return Utils.Json.PARSER.deserialize(str, this);
     }
 
     /**
-     * Appends the {@code toString()}-style string representation of a {@link java.util.Map} to an {@link Appendable},
-     * in the form {@code {key1:value1, key2:value2}}, with each key and value rendered by its own type's {@code appendTo}.
-     * If the map is {@code null}, the literal string {@code "null"} is appended.
-     * <p>
-     * Each key and each value is appended by its declared handler. When a declared handler is {@code Object} the
-     * handler of that entry half's runtime class is used instead, exactly as {@code AbstractTupleType.appendElement} -
-     * the slot writer the Pair/Triple/Tuple, {@code Map.Entry} and optional handlers use - resolves a slot:
-     * {@code ObjectType} has no {@code appendTo} of its own, so it would otherwise fall back to {@code stringOf}, i.e.
-     * the JSON form. A map, collection or bean key or value therefore keeps the {@code toString()}-style form
-     * ({@code {k:{a:1}}}, not {@code {k:{"a": 1}}}), matching what the same value appends as when it is not in a map.
-     * A {@code null} key or value is appended as the literal {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Appends the map as display text, for example {@code {k:{a:1}}}.
+     * A null map, key or value appears as the literal {@code null}.
+     *
+     * <p>Each key or value uses its declared handler. A non-null key or value declared as
+     * {@code Object} uses the handler for its runtime class. This keeps nested maps,
+     * collections and arrays in their plain text form.
+     * For a serialized representation, see {@link #stringOf(Map)}.</p>
+     *
+     * <p>When appending a non-null map to an unbuffered {@link java.io.Writer},
+     * this method flushes its temporary buffer before returning. The caller retains
+     * ownership of the destination.</p>
      *
      * @param appendable the target to write to
      * @param x the {@code Map} to append, may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * @throws IllegalArgumentException if the append path contains a cycle or more than 256 tracked containers
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException, RuntimeException {
+        appendMap(appendable, x, parameterTypes.get(0), parameterTypes.get(1));
+    }
+
+    static <K, V> void appendMap(final Appendable appendable, final Map<K, V> x, final Type<?> keyType, final Type<?> valueType) throws IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else if (appendable instanceof Writer writer) {
-            final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
-            final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+            return;
+        }
+
+        AbstractTupleType.enterAppendContainer(x);
+        try {
+            appendEntries(appendable, x, keyType, valueType);
+        } finally {
+            AbstractTupleType.exitAppendContainer(x);
+        }
+    }
+
+    private static <K, V> void appendEntries(final Appendable appendable, final Map<K, V> x, final Type<?> keyType, final Type<?> valueType)
+            throws IOException {
+        if (appendable instanceof Writer writer) {
+            final BufferedWriter bw = Utils.appendWriter(writer);
             Throwable failure = null;
 
             try {
-                final Type keyType = parameterTypes.get(0);
-                final Type valueType = mapValueType;
-
                 bw.write(SK._BRACE_L);
 
-                int i = 0;
+                boolean hasPrevious = false;
                 for (final Map.Entry<K, V> entry : x.entrySet()) {
-                    if (i++ > 0) {
+                    if (hasPrevious) {
                         bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
                     }
+                    hasPrevious = true;
 
-                    if (entry.getKey() == null) {
+                    final K key = entry.getKey();
+                    if (key == null) {
                         bw.write(NULL_CHAR_ARRAY);
                     } else {
-                        AbstractTupleType.appendElement(bw, keyType, entry.getKey());
+                        AbstractTupleType.appendElement(bw, keyType, key);
                     }
 
                     bw.write(SK._COLON);
 
-                    if (entry.getValue() == null) {
+                    final V value = entry.getValue();
+                    if (value == null) {
                         bw.write(NULL_CHAR_ARRAY);
                     } else {
-                        AbstractTupleType.appendElement(bw, valueType, entry.getValue());
+                        AbstractTupleType.appendElement(bw, valueType, value);
                     }
                 }
 
                 bw.write(SK._BRACE_R);
-
-                if (!isBufferedWriter) {
-                    bw.flush();
-                }
             } catch (final IOException | RuntimeException | Error e) {
                 failure = e;
                 throw e;
             } finally {
-                if (!isBufferedWriter) {
-                    Utils.recycle((BufferedWriter) bw, failure);
+                if (bw != writer) {
+                    Utils.recycle(bw, failure);
                 }
             }
         } else {
-            final Type keyType = parameterTypes.get(0);
-            final Type valueType = mapValueType;
-
             appendable.append(SK._BRACE_L);
 
-            int i = 0;
+            boolean hasPrevious = false;
             for (final Map.Entry<K, V> entry : x.entrySet()) {
-                if (i++ > 0) {
+                if (hasPrevious) {
                     appendable.append(ELEMENT_SEPARATOR);
                 }
+                hasPrevious = true;
 
-                if (entry.getKey() == null) {
+                final K key = entry.getKey();
+                if (key == null) {
                     appendable.append(NULL_STRING);
                 } else {
-                    AbstractTupleType.appendElement(appendable, keyType, entry.getKey());
+                    AbstractTupleType.appendElement(appendable, keyType, key);
                 }
 
                 appendable.append(SK._COLON);
 
-                if (entry.getValue() == null) {
+                final V value = entry.getValue();
+                if (value == null) {
                     appendable.append(NULL_STRING);
                 } else {
-                    AbstractTupleType.appendElement(appendable, valueType, entry.getValue());
+                    AbstractTupleType.appendElement(appendable, valueType, value);
                 }
             }
 
@@ -456,12 +414,15 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
      */
     protected static String getTypeName(final Class<?> typeClass, final String keyTypeName, final String valueTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(keyTypeName).declaringName() + SK.COMMA_SPACE
-                    + TypeFactory.getType(valueTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(keyTypeName).name() + SK.COMMA_SPACE
-                    + TypeFactory.getType(valueTypeName).name() + SK.GREATER_THAN;
-        }
+        return resolvedName(typeClass, TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName), isDeclaringName);
+    }
+
+    static String resolvedName(final Class<?> type, final Type<?> key, final Type<?> value, final boolean declaring) {
+        return resolvedName(declaring ? ClassUtil.getSimpleClassName(type) : ClassUtil.getCanonicalClassName(type), key, value, declaring);
+    }
+
+    static String resolvedName(final String prefix, final Type<?> key, final Type<?> value, final boolean declaring) {
+        return declaring ? prefix + SK.LESS_THAN + key.declaringName() + SK.COMMA_SPACE + value.declaringName() + SK.GREATER_THAN
+                : prefix + SK.LESS_THAN + key.name() + SK.COMMA_SPACE + value.name() + SK.GREATER_THAN;
     }
 }

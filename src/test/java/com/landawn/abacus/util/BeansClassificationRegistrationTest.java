@@ -29,6 +29,25 @@ import com.landawn.abacus.parser.ParserUtil;
 @Tag("unit")
 class BeansClassificationRegistrationTest {
     @Test
+    void aConstructorMayInvalidateTheModelWhileBeanInfoTestsMutability() throws Exception {
+        try (RegistrationState ignored = new RegistrationState(RegisteringConstructor.class, "registeredNonPropGetSetMethodPool")) {
+            final ParserUtil.BeanInfo inFlight = Beans.getBeanInfo(RegisteringConstructor.class);
+            assertEquals(List.of("first", "second"), inFlight.propNameList);
+            assertEquals("first", inFlight.getPropInfo("first").field.getName());
+            assertEquals(List.of("second"), Beans.getBeanInfo(RegisteringConstructor.class).propNameList);
+        }
+    }
+
+    public static final class RegisteringConstructor {
+        public int first;
+        public int second;
+
+        public RegisteringConstructor() {
+            Beans.registerNonPropertyAccessor(RegisteringConstructor.class, "first");
+        }
+    }
+
+    @Test
     void excludingLastPropertyCannotRepublishOldClassification() throws Exception {
         try (RegistrationState ignored = new RegistrationState(ExcludedProperty.class, "registeredNonPropGetSetMethodPool")) {
             assertEquals(List.of("value"), Beans.getPropNameList(ExcludedProperty.class));

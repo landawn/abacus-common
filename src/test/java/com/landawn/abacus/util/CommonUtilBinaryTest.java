@@ -4,14 +4,67 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.RandomAccess;
 
 import org.junit.jupiter.api.Test;
 
 public class CommonUtilBinaryTest extends CommonUtilTestSupport {
+
+    @Test
+    public void binarySearchRangesUseAbsoluteInsertionPointsInEitherOrder() {
+        final Integer[] data = { 99, 9, 7, 6, 4, 1, 77 };
+        final Comparator<Integer> order = Comparator.reverseOrder();
+        final List<List<Integer>> lists = List.of(Arrays.asList(data), new ArrayList<>(Arrays.asList(data)), new LinkedList<>(Arrays.asList(data)));
+
+        for (int start = 1; start <= 6; start++) {
+            for (int end = start; end <= 6; end++) {
+                for (int target = 0; target <= 10; target++) {
+                    final int expected = Arrays.binarySearch(data, start, end, target, order);
+                    assertEquals(expected, N.binarySearch(data, start, end, target, order));
+                    for (final List<Integer> list : lists) {
+                        assertEquals(expected, N.binarySearch(list, start, end, target, order));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void binarySearchReadsTheRangeDirectlyNearTheLargestIntIndex() {
+        class VirtualList extends AbstractList<Integer> implements RandomAccess {
+            int slices;
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Integer get(final int index) {
+                return index;
+            }
+
+            @Override
+            public List<Integer> subList(final int from, final int to) {
+                slices++;
+                return super.subList(from, to);
+            }
+        }
+
+        final VirtualList list = new VirtualList();
+        final int end = list.size();
+        assertEquals(end - 1, N.binarySearch(list, end - 17, end, end - 1));
+        assertEquals(Integer.MIN_VALUE, N.binarySearch(list, end - 17, end, end));
+        assertEquals(Integer.MIN_VALUE, N.binarySearch(list, end, end, 0));
+        assertEquals(-end + 16, N.binarySearch(list, end - 17, end, 0));
+        assertEquals(0, list.slices);
+    }
 
     @Test
     public void testBinarySearch_arrays() {

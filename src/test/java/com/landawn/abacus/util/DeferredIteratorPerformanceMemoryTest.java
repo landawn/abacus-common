@@ -7,6 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -16,6 +23,67 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class DeferredIteratorPerformanceMemoryTest extends TestBase {
+
+    @Test
+    public void recursiveSupplierFailureDoesNotInvokeExceptionEquality() {
+        final RuntimeException later = new RuntimeException() {
+            @Override
+            public boolean equals(final Object obj) {
+                throw new AssertionError("Suppression must compare exception identities");
+            }
+
+            @Override
+            public int hashCode() {
+                return System.identityHashCode(this);
+            }
+        };
+        final AtomicReference<IntIterator> self = new AtomicReference<>();
+        self.set(IntIterator.defer(() -> {
+            final IllegalStateException recursive = assertThrows(IllegalStateException.class, self.get()::nextInt);
+            recursive.addSuppressed(new IllegalArgumentException());
+            throw later;
+        }));
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, self.get()::hasNext);
+        assertSame(later, failure.getSuppressed()[1]);
+        assertSame(failure, assertThrows(IllegalStateException.class, self.get()::count));
+    }
+
+    @Test
+    public void concurrentFirstProbesPublishOneSourceOrOneFailure() throws Exception {
+        for (final boolean fail : new boolean[] { false, true }) {
+            final RuntimeException failure = new IllegalArgumentException();
+            final AtomicInteger calls = new AtomicInteger();
+            final CountDownLatch ready = new CountDownLatch(8);
+            final IntIterator deferred = IntIterator.defer(() -> {
+                calls.incrementAndGet();
+                if (fail) {
+                    throw failure;
+                }
+                return IntIterator.of(42);
+            });
+
+            try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+                final List<Future<Void>> results = new ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    results.add(pool.submit(() -> {
+                        ready.countDown();
+                        assertTrue(ready.await(10, TimeUnit.SECONDS));
+                        if (fail) {
+                            assertSame(failure, assertThrows(IllegalArgumentException.class, deferred::hasNext));
+                        } else {
+                            assertTrue(deferred.hasNext());
+                        }
+                        return null;
+                    }));
+                }
+                for (final Future<Void> result : results) {
+                    result.get(10, TimeUnit.SECONDS);
+                }
+            }
+            assertEquals(1, calls.get());
+        }
+    }
 
     @Test
     public void testBooleanDeferReleasesRejectedSource() throws Exception {
@@ -83,9 +151,16 @@ public class DeferredIteratorPerformanceMemoryTest extends TestBase {
             assertTrue(source.hasNext(), "A rejected source must not be traversed");
 
             // Inspect the retained reference directly so this memory regression does not depend on GC timing.
-            final Field sourceField = deferred.getClass().getDeclaredField("iter");
-            sourceField.setAccessible(true);
-            assertNull(sourceField.get(deferred), "A permanently failed iterator must release the rejected source and its backing data");
+            final Field state = Arrays.stream(deferred.getClass().getDeclaredFields())
+                    .filter(field -> field.getType() == ImmutableIterator.DeferredSource.class)
+                    .findFirst()
+                    .orElseThrow();
+            state.setAccessible(true);
+            for (final String field : List.of("iter", "supplier")) {
+                final Field retained = state.getType().getDeclaredField(field);
+                retained.setAccessible(true);
+                assertNull(retained.get(state.get(deferred)), "A permanently failed iterator must release its " + field);
+            }
         }
     }
 

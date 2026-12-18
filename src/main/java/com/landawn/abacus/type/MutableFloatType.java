@@ -55,12 +55,6 @@ public class MutableFloatType extends NumberType<MutableFloat> {
     /**
      * Converts a {@link MutableFloat} object to its decimal string representation.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code MutableFloat} object to convert, may be {@code null}
      * @return the decimal string representation of the float value, or {@code null} if the input is {@code null}
      * @see #valueOf(String)
@@ -74,10 +68,6 @@ public class MutableFloatType extends NumberType<MutableFloat> {
     /**
      * Parses a string to create a {@link MutableFloat} object.
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to parse, may be {@code null} or empty
      * @return a {@code MutableFloat} containing the parsed float value,
      *         or {@code null} if the input is {@code null} or empty
@@ -87,32 +77,44 @@ public class MutableFloatType extends NumberType<MutableFloat> {
      */
     @Override
     public MutableFloat valueOf(final String str) throws NumberFormatException {
-        return Strings.isEmpty(str) ? null : MutableFloat.of(Numbers.toFloat(str));
+        if (Strings.isEmpty(str)) {
+            return null;
+        }
+
+        final double value = shortFloatingPoint(str, true);
+        return MutableFloat.of(Double.isNaN(value) ? Numbers.toFloat(str) : (float) value);
+    }
+
+    /**
+     * Parses a slice with the grammar and empty-value policy of {@link #valueOf(String)}.
+     *
+     * @throws NumberFormatException if the nonempty slice is malformed
+     */
+    @Override
+    public MutableFloat valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, NumberFormatException {
+        final double value = getClass() == MutableFloatType.class ? shortFloatingPoint(cbuf, offset, length, true) : Double.NaN;
+        return Double.isNaN(value) ? super.valueOf(cbuf, offset, length) : MutableFloat.of((float) value);
     }
 
     /**
      * Converts an object to a new {@link MutableFloat}.
      *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
+     *
      * @param obj the object to convert; may be {@code null}
      * @return a new {@code MutableFloat} containing the converted value, or {@code null} if {@code obj} is {@code null},
      *         an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
      * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code float}
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public MutableFloat valueOf(final Object obj) throws NumberFormatException {
-        if (obj == null) {
-            return null;
-        } else if (obj instanceof MutableFloat mf) {
-            return MutableFloat.of(mf.value());
-        }
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        final Object val = Utils.unwrapValue(obj);
-
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return null;
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof MutableFloat mf) {
             return MutableFloat.of(mf.value());
@@ -206,31 +208,18 @@ public class MutableFloatType extends NumberType<MutableFloat> {
     /**
      * Appends the decimal string representation of a {@link MutableFloat} to an {@link Appendable}.
      * Writes {@code "null"} when {@code x} is {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the target to write to
      * @param x the {@code MutableFloat} to append, may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final MutableFloat x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(N.stringOf(x.value()));
+            AbstractFloatType.appendFloat(appendable, x.value());
         }
     }
 
@@ -238,13 +227,6 @@ public class MutableFloatType extends NumberType<MutableFloat> {
      * Writes the float value of a {@link MutableFloat} to a {@link CharacterWriter}.
      * Writes {@code null} when {@code x} is {@code null}, or zero when
      * {@link JsonXmlSerConfig#isWriteNullNumberAsZero()} is enabled.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code MutableFloat} to write, may be {@code null}
@@ -254,14 +236,8 @@ public class MutableFloatType extends NumberType<MutableFloat> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final MutableFloat x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            if (config != null && config.isWriteNullNumberAsZero()) {
-                writer.write(0.0f);
-            } else {
-                writer.write(NULL_CHAR_ARRAY);
-            }
-        } else {
-            writer.write(x.value());
+        if (!writeNullNumberIfNeeded(writer, x == null, config)) {
+            writer.write(x == null ? 0.0f : x.value());
         }
     }
 }

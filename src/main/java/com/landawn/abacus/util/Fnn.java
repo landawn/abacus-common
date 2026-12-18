@@ -19,10 +19,9 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -30,7 +29,6 @@ import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.Stateful;
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.Tuple.Tuple1;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
@@ -49,40 +47,8 @@ import com.landawn.abacus.util.function.TriPredicate;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * A comprehensive utility class providing static factory methods for creating and manipulating
- * {@link Throwables} functional interfaces that can throw checked exceptions. This final class
- * serves as the primary toolkit for exception-throwing functional programming constructs, offering
- * utilities for memoization, conversion, synchronization, rate limiting, and common
- * functional operations with robust error handling capabilities.
- *
- * <p>Fnn extends the functionality of standard Java functional interfaces by providing versions
- * that can throw checked exceptions, along with sophisticated utilities to convert between standard
- * and throwable variants. The class bridges the gap between traditional exception handling and
- * modern functional programming paradigms, enabling elegant composition of exception-prone operations
- * within functional pipelines and stream processing.</p>
- *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Exception-Safe Functional Interfaces:</b> Complete set of throwable versions of standard functional interfaces</li>
- *   <li><b>Memoization Support:</b> Result caching, supplier expiration, and thread-safe access</li>
- *   <li><b>Conversion Utilities:</b> Seamless conversion between standard Java and Throwables interfaces</li>
- *   <li><b>Synchronization Wrappers:</b> Serialized predicate, consumer, and function adapters</li>
- *   <li><b>Rate Limiting:</b> Built-in rate limiting for consumer operations</li>
- *   <li><b>Null Safety:</b> Comprehensive {@code null} checking predicates and functions</li>
- *   <li><b>Map Entry Operations:</b> Specialized functions for key-value pair manipulation</li>
- *   <li><b>Tuple Creation:</b> Factory methods for creating pairs and tuples from function results</li>
- * </ul>
- *
- * <p><b>Common Use Cases:</b></p>
- * <ul>
- *   <li><b>Exception Handling:</b> Wrapping checked exceptions in functional programming contexts</li>
- *   <li><b>Stream Processing:</b> Using exception-throwing functions in stream operations</li>
- *   <li><b>Resource Management:</b> Consumers for closing resources with propagated or suppressed failures</li>
- *   <li><b>API Integration:</b> Calling external APIs that throw checked exceptions from functional pipelines</li>
- *   <li><b>Data Validation:</b> Complex validation logic with exception reporting</li>
- *   <li><b>Performance Optimization:</b> Memoized expensive operations with configurable caching strategies</li>
- *   <li><b>Concurrent Programming:</b> Thread-safe functional operations with synchronization</li>
- * </ul>
+ * Factories and adapters for {@link Throwables} interfaces. Use them with {@link Seq} to
+ * propagate checked exceptions through predicates, consumers, suppliers and functions.
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -198,30 +164,6 @@ import com.landawn.abacus.util.stream.Stream;
  *   </tr>
  * </table>
  *
- * <p><b>Memoization Features:</b></p>
- * <ul>
- *   <li><b>Simple Memoization:</b> Cache single result with lazy initialization</li>
- *   <li><b>Expiration Support:</b> Time-based cache invalidation with configurable duration</li>
- *   <li><b>Key-Based Caching:</b> Function result caching based on input parameters</li>
- *   <li><b>Thread Safety:</b> Concurrent access protection for memoized operations</li>
- * </ul>
- *
- * <p><b>Exception Handling Strategy:</b></p>
- * <ul>
- *   <li><b>Checked Exception Propagation:</b> All Throwables interfaces can throw checked exceptions</li>
- *   <li><b>Type Safety:</b> Generic exception types provide compile-time safety</li>
- *   <li><b>Interface Adaptation:</b> Utilities convert between standard and throwable interfaces</li>
- *   <li><b>Error Context:</b> Preserve original exception information through functional chains</li>
- * </ul>
- *
- * <p><b>Performance Characteristics:</b></p>
- * <ul>
- *   <li>Memoization: O(1) lookup after initial computation, configurable cache overhead</li>
- *   <li>Synchronization: Minimal overhead using efficient locking strategies</li>
- *   <li>Conversion operations: O(1) wrapper creation with a small delegation cost when a wrapper is required</li>
- *   <li>Rate limiting: O(1) permit acquisition, excluding any blocking wait</li>
- * </ul>
- *
  * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li>Static methods have no shared mutable state</li>
@@ -229,63 +171,6 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Memoized functions use concurrent data structures for safe caching</li>
  *   <li>Synchronized wrappers provide explicit thread-safety for functional operations</li>
  *   <li>{@link Stateful} indicates retained state; consult each method for its concurrency policy</li>
- * </ul>
- *
- * <p><b>Integration with Standard APIs:</b></p>
- * <ul>
- *   <li><b>Seq API:</b> Throwables functional interfaces work directly with {@link Seq}; JDK streams require adaptation</li>
- *   <li><b>Collections:</b> Safe operations on collections with exception-throwing predicates</li>
- *   <li><b>Standard Functions:</b> Adapters convert between JDK and throwable functional interfaces</li>
- * </ul>
- *
- * <p><b>Rate Limiting Implementation:</b></p>
- * <ul>
- *   <li><b>Default Policy:</b> {@link #rateLimiter(double)} uses the smooth-bursty policy created by {@link RateLimiter#create(double)}</li>
- *   <li><b>Permit Use:</b> Each invocation acquires one permit and ignores the accepted value</li>
- *   <li><b>Backpressure:</b> {@link RateLimiter#acquire()} blocks until a permit is available</li>
- *   <li><b>Thread Safety:</b> Concurrent rate limiting across multiple threads</li>
- * </ul>
- *
- * <p><b>Null Safety Utilities:</b></p>
- * <ul>
- *   <li><b>Comprehensive Checking:</b> Null, empty, and blank string detection</li>
- *   <li><b>Collection Support:</b> Empty collection and array checking</li>
- *   <li><b>Type Safety:</b> Generic {@code null} checking with type preservation</li>
- *   <li><b>Predicate Chaining:</b> Composable null-safe predicates for complex conditions</li>
- * </ul>
- *
- * <p><b>Map Entry Operations:</b></p>
- * <ul>
- *   <li><b>Key/Value Extraction:</b> Direct extraction of map entry components</li>
- *   <li><b>Entry Transformation:</b> Convert between different map entry types</li>
- *   <li><b>Inverse Operations:</b> Swap keys and values in map entries</li>
- *   <li><b>Null Handling:</b> Entry keys and values may be {@code null}; the entry object itself must be non-null unless a method says otherwise</li>
- * </ul>
- *
- * <p><b>Functional Interface Conversions:</b>
- * The class provides comprehensive conversion utilities:</p>
- * <ul>
- *   <li><b>Consumer ↔ Function:</b> Convert consumers to functions returning {@code null} or specific values</li>
- *   <li><b>Runnable ↔ Callable:</b> Convert between runnable and callable interfaces</li>
- *   <li><b>Standard ↔ Throwables:</b> Adapt between standard Java and throwable interfaces</li>
- *   <li><b>Arity Conversion:</b> Convert between different parameter counts (unary, binary, ternary)</li>
- * </ul>
- *
- * <p><b>Error Handling:</b></p>
- * <ul>
- *   <li>Required parameters are validated as documented by each factory method</li>
- *   <li>Preserves original exception types and stack traces through functional chains</li>
- *   <li>Provides clear error messages for invalid usage patterns</li>
- *   <li>Handles edge cases gracefully with documented behavior</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use appropriate memoization strategies based on access patterns and memory constraints</li>
- *   <li>Prefer specific exception types over generic Exception for better error handling</li>
- *   <li>Use synchronization wrappers only when necessary to avoid unnecessary overhead</li>
- *   <li>Cache frequently used functional interfaces to reduce object allocation</li>
- *   <li>Choose appropriate rate limiting strategies based on throughput requirements</li>
  * </ul>
  *
  * <p><b>Memory Management:</b></p>
@@ -339,13 +224,6 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code Fnn.doNothing().accept(x)} - {@code E} is inferred from the bound alone, so widening it makes that
  * expression throw {@code Throwable} and every existing caller that declares {@code throws Exception} stops
  * compiling. {@link Throwables.Iterator} records the same divergence for the same reason.</p>
- *
- * <p><b>Comparison with Related Classes:</b></p>
- * <ul>
- *   <li><b>vs {@link Fn}:</b> Fnn handles checked exceptions while Fn works with standard interfaces</li>
- *   <li><b>vs {@link Throwables}:</b> Fnn provides factory methods while Throwables defines interface types</li>
- *   <li><b>vs Standard Functional:</b> Enhanced with exception handling, memoization, and synchronization</li>
- * </ul>
  *
  * <p><b>Related classes in this package</b> - non-throwing sibling factories of {@link Fn}
  * (not nested in {@code Fnn}): {@link Predicates}, {@link BiPredicates}, {@link TriPredicates},
@@ -471,70 +349,72 @@ public final class Fnn {
         N.checkArgPositive(duration, cs.duration);
         N.checkArgNotNull(unit, cs.unit);
 
-        return new Throwables.Supplier<>() {
-            private final Throwables.Supplier<? extends T, E> delegate = supplier;
-            private final long durationNanos = unit.toNanos(duration);
-            // A private monitor rather than `this`: the returned supplier is handed to the caller, and a caller
-            // doing `synchronized (memoizedSupplier) { ... }` does not acquire the monitor used for a
-            // refresh. Same reason memoize(Function) uses its own resultMapLock.
-            private final Object lock = new Object();
-            private volatile T value;
-            // The special value 0 means "not yet initialized".
-            private volatile long expirationNanos = 0;
-            private boolean computing = false;
-            private IllegalStateException recursiveFailure = null;
-
+        return new ExpiringSupplier<>(unit.toNanos(duration)) {
             @Override
-            public T get() throws E {
-                // Another variant of Double-Checked Locking.
-                //
-                // We use two volatile reads. We could reduce this to one by
-                // putting our fields into a holder class, but (at least on x86)
-                // the extra memory consumption and indirection are more
-                // expensive than the extra volatile reads.
-                long nanos = expirationNanos;
-                if (nanos == 0 || System.nanoTime() - nanos >= 0) {
-                    synchronized (lock) {
-                        if (nanos == expirationNanos) { // recheck for lost race
-                            if (computing) {
-                                if (recursiveFailure == null) {
-                                    recursiveFailure = new IllegalStateException("Recursive computation of memoized value");
-                                }
+            T refresh() throws E {
+                return supplier.get();
+            }
+        };
+    }
 
+    // Shared with Fn. A specialization supplies the checked or unchecked delegate only on misses.
+    static abstract class ExpiringSupplier<T, E extends Throwable> implements Throwables.Supplier<T, E> {
+        private final long durationNanos;
+        private final Object lock = new Object();
+        private volatile T value;
+        private volatile long expirationNanos; // Zero marks an uninitialized value.
+        private boolean computing;
+        private IllegalStateException recursiveFailure;
+
+        ExpiringSupplier(final long durationNanos) {
+            this.durationNanos = durationNanos;
+        }
+
+        abstract T refresh() throws E;
+
+        @Override
+        public final T get() throws E {
+            long nanos = expirationNanos;
+            if (nanos == 0 || System.nanoTime() - nanos >= 0) {
+                synchronized (lock) {
+                    if (nanos == expirationNanos) { // recheck for lost race
+                        if (computing) {
+                            if (recursiveFailure == null) {
+                                recursiveFailure = new IllegalStateException("Recursive computation of memoized value");
+                            }
+
+                            throw recursiveFailure;
+                        }
+
+                        computing = true;
+                        // Capture refresh start after acquiring lock so threads waiting behind a failed refresh get the full TTL.
+                        final long refreshStartNanos = System.nanoTime();
+
+                        try {
+                            final T t = refresh();
+
+                            // A delegate may catch the recursive-access exception. Do not cache
+                            // a value from a refresh attempt that already recursed.
+                            if (recursiveFailure != null) {
                                 throw recursiveFailure;
                             }
 
-                            computing = true;
-                            // Capture refresh start after acquiring lock so threads waiting behind a failed refresh get the full TTL.
-                            final long refreshStartNanos = System.nanoTime();
-
-                            try {
-                                final T t = delegate.get();
-
-                                // A delegate may catch the recursive-access exception. Do not cache
-                                // a value from a refresh attempt that already recursed.
-                                if (recursiveFailure != null) {
-                                    throw recursiveFailure;
-                                }
-
-                                value = t;
-                                nanos = refreshStartNanos + durationNanos;
-                                // In the very unlikely event that nanos is 0, set it to 1;
-                                // no one will notice 1 ns of tardiness.
-                                expirationNanos = (nanos == 0) ? 1 : nanos;
-                                return t;
-                            } finally {
-                                computing = false;
-                                recursiveFailure = null;
-                            }
+                            value = t;
+                            nanos = refreshStartNanos + durationNanos;
+                            // In the very unlikely event that nanos is 0, set it to 1;
+                            // no one will notice 1 ns of tardiness.
+                            expirationNanos = (nanos == 0) ? 1 : nanos;
+                            return t;
+                        } finally {
+                            computing = false;
+                            recursiveFailure = null;
                         }
                     }
                 }
-
-                // This is safe because we checked `expirationNanos`.
-                return value;
             }
-        };
+
+            return value;
+        }
     }
 
     /**
@@ -637,147 +517,155 @@ public final class Fnn {
             throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
-        return new Throwables.Function<>() {
-            private final R none = (R) Fn.NONE;
-            private final Map<T, R> resultMap = new ConcurrentHashMap<>();
-            // One lock for every key, mirroring Fn.memoize(Function): ConcurrentHashMap.computeIfAbsent rejects a
-            // recursive computation of a *distinct* key that hashes into the same bin ("Recursive update"), so a
-            // reentrant lock is what lets a legitimately recursive function compute other keys while still
-            // publishing each key exactly once. The price is that cache misses do not run concurrently.
-            private final Object resultMapLock = new Object();
-            private volatile R resultForNull = none; //NOSONAR
-            // Guarded by resultMapLock (all misses are serialized on it, so no ThreadLocals are needed).
-            // Depth-1 misses use activeKey directly with zero auxiliary allocations; nested distinct-key
-            // recursion promotes lazily to nestedKeysInProgress.
-            private boolean hasActiveKey = false;
-            private T activeKey = null;
-            private int activeKeyHash = 0;
-            private Set<T> nestedKeysInProgress = null;
-            // Poisoned inputs of the computations currently running under resultMapLock, keyed by input:
-            // a recursion on one input must not fail an unrelated input computed by the same delegate.
-            private Map<T, IllegalStateException> recursiveFailures = null;
-
-            @SuppressFBWarnings("NP_LOAD_OF_KNOWN_NULL_VALUE")
+        return new MemoizedFunction<>() {
             @Override
-            public R apply(final T t) throws E {
-                R result = null;
-
-                if (t == null) {
-                    result = resultForNull;
-
-                    if (result == none) {
-                        synchronized (resultMapLock) {
-                            if (resultForNull == none) {
-                                resultForNull = compute(null);
-                            }
-
-                            result = resultForNull;
-                        }
-                    }
-                } else {
-                    result = resultMap.get(t);
-
-                    if (result == null) {
-                        synchronized (resultMapLock) {
-                            result = resultMap.get(t);
-                            if (result == null) {
-                                result = compute(t);
-                                resultMap.put(t, result == null ? none : result);
-                            }
-                        }
-                    }
-                }
-
-                return result == none ? null : result;
-            }
-
-            /**
-             * @throws IllegalStateException if computing {@code key} recursively requests the same memoized value
-             * @throws E if the memoized function throws while computing {@code key}
-             */
-            private R compute(final T key) throws IllegalStateException, E {
-                if (isActiveKey(key) || (nestedKeysInProgress != null && nestedKeysInProgress.contains(key))) {
-                    throw recordRecursiveFailure(key);
-                }
-
-                final boolean isRootKey = !hasActiveKey;
-
-                if (isRootKey) {
-                    // Cache hashCode once on root entry to match HashSet.add/contains semantics in isActiveKey.
-                    activeKeyHash = key == null ? 0 : key.hashCode();
-                    activeKey = key;
-                    hasActiveKey = true;
-                } else {
-                    if (nestedKeysInProgress == null) {
-                        nestedKeysInProgress = new HashSet<>();
-                    }
-
-                    nestedKeysInProgress.add(key);
-                }
-
-                try {
-                    final R computed = function.apply(key);
-                    final IllegalStateException failure = recursiveFailures == null ? null : recursiveFailures.get(key);
-
-                    if (failure != null) {
-                        throw failure;
-                    }
-
-                    return computed;
-                } finally {
-                    if (isRootKey) {
-                        hasActiveKey = false;
-                        activeKey = null;
-                        activeKeyHash = 0;
-                    } else {
-                        nestedKeysInProgress.remove(key);
-
-                        if (nestedKeysInProgress.isEmpty()) {
-                            nestedKeysInProgress = null;
-                        }
-                    }
-
-                    if (recursiveFailures != null) {
-                        recursiveFailures.remove(key);
-
-                        if (recursiveFailures.isEmpty()) {
-                            recursiveFailures = null;
-                        }
-                    }
-                }
-            }
-
-            /**
-             * Matches {@code HashSet.contains(key)} against the single-element set {@code {activeKey}}
-             * (same cached hash check and {@code key.equals(activeKey)} direction as {@code Fn.memoize(Function)}),
-             * keeping recursion detection consistent with {@code recursiveFailures} lookups even for keys with
-             * asymmetric {@code equals} or inconsistent {@code hashCode}.
-             */
-            private boolean isActiveKey(final T key) {
-                if (!hasActiveKey) {
-                    return false;
-                }
-
-                final int keyHash = key == null ? 0 : key.hashCode();
-
-                return keyHash == activeKeyHash && (activeKey == key || (key != null && key.equals(activeKey)));
-            }
-
-            private IllegalStateException recordRecursiveFailure(final T key) {
-                if (recursiveFailures == null) {
-                    recursiveFailures = new HashMap<>();
-                }
-
-                IllegalStateException failure = recursiveFailures.get(key);
-
-                if (failure == null) {
-                    failure = new IllegalStateException("Recursive computation of memoized value");
-                    recursiveFailures.put(key, failure);
-                }
-
-                return failure;
+            R evaluate(final T key) throws E {
+                return function.apply(key);
             }
         };
+    }
+
+    static abstract class MemoizedFunction<T, R, E extends Throwable> implements Throwables.Function<T, R, E> {
+        // A private marker cannot collide with a delegate returning the package-visible Fn.NONE.
+        private static final Object NONE = new Object();
+        private final Map<T, Object> resultMap = new ConcurrentHashMap<>();
+        // One lock for every key, mirroring Fn.memoize(Function): ConcurrentHashMap.computeIfAbsent rejects a
+        // recursive computation of a *distinct* key that hashes into the same bin ("Recursive update"), so a
+        // reentrant lock is what lets a legitimately recursive function compute other keys while still
+        // publishing each key exactly once. The price is that cache misses do not run concurrently.
+        private final Object resultMapLock = new Object();
+        private volatile Object resultForNull = NONE; //NOSONAR
+        // Guarded by resultMapLock (all misses are serialized on it, so no ThreadLocals are needed).
+        // Depth-1 misses use activeKey directly with zero auxiliary allocations; nested distinct-key
+        // recursion promotes lazily to nestedKeysInProgress.
+        private boolean hasActiveKey = false;
+        private T activeKey = null;
+        private int activeKeyHash = 0;
+        // Keep the matched key itself. Date.equals(Timestamp) can succeed while the reverse
+        // lookup fails. Mark recursive failures by identity against the active computation.
+        private Map<T, T> nestedKeysInProgress;
+        private Map<T, IllegalStateException> recursiveFailures = null;
+
+        abstract R evaluate(T key) throws E;
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public final R apply(final T t) throws E {
+            Object result;
+
+            if (t == null) {
+                result = resultForNull;
+
+                if (result == NONE) {
+                    synchronized (resultMapLock) {
+                        if (resultForNull == NONE) {
+                            resultForNull = compute(null);
+                        }
+
+                        result = resultForNull;
+                    }
+                }
+            } else {
+                result = resultMap.get(t);
+
+                if (result == null) {
+                    synchronized (resultMapLock) {
+                        result = resultMap.get(t);
+                        if (result == null) {
+                            result = compute(t);
+                            resultMap.put(t, result == null ? NONE : result);
+                        }
+                    }
+                }
+            }
+
+            return result == NONE ? null : (R) result;
+        }
+
+        /**
+         * @throws IllegalStateException if computing {@code key} recursively requests the same memoized value
+         * @throws E if the memoized function throws while computing {@code key}
+         */
+        private R compute(final T key) throws IllegalStateException, E {
+            if (isActiveKey(key)) {
+                throw recordRecursiveFailure(activeKey);
+            }
+
+            final boolean isRootKey = !hasActiveKey;
+
+            if (isRootKey) {
+                // Match the cached hash used by the map for nested computations.
+                activeKeyHash = key == null ? 0 : key.hashCode();
+                activeKey = key;
+                hasActiveKey = true;
+            } else {
+                if (nestedKeysInProgress == null) {
+                    nestedKeysInProgress = new HashMap<>();
+                } else if (key == null && nestedKeysInProgress.containsKey(null)) {
+                    // putIfAbsent cannot distinguish a stored null key mapped to itself from a miss.
+                    throw recordRecursiveFailure(null);
+                }
+
+                final T nestedKey = nestedKeysInProgress.putIfAbsent(key, key);
+                if (nestedKey != null) {
+                    throw recordRecursiveFailure(nestedKey);
+                }
+            }
+
+            try {
+                final R computed = evaluate(key);
+                final IllegalStateException failure = recursiveFailures == null ? null : recursiveFailures.get(key);
+
+                if (failure != null) {
+                    throw failure;
+                }
+
+                return computed;
+            } finally {
+                if (isRootKey) {
+                    hasActiveKey = false;
+                    activeKey = null;
+                    activeKeyHash = 0;
+                    // Sibling computations can reuse the same tables until the outer call finishes.
+                    nestedKeysInProgress = null;
+                    recursiveFailures = null;
+                } else {
+                    nestedKeysInProgress.remove(key);
+                    if (recursiveFailures != null) {
+                        recursiveFailures.remove(key);
+                    }
+                }
+            }
+        }
+
+        /**
+         * Matches the hash check and lookup direction of the nested key map:
+         * the incoming key is compared to the stored key, never the other way around.
+         */
+        private boolean isActiveKey(final T key) {
+            if (!hasActiveKey) {
+                return false;
+            }
+
+            final int keyHash = key == null ? 0 : key.hashCode();
+
+            return keyHash == activeKeyHash && (activeKey == key || (key != null && key.equals(activeKey)));
+        }
+
+        private IllegalStateException recordRecursiveFailure(final T key) {
+            if (recursiveFailures == null) {
+                recursiveFailures = new IdentityHashMap<>(2);
+            }
+
+            IllegalStateException failure = recursiveFailures.get(key);
+
+            if (failure == null) {
+                failure = new IllegalStateException("Recursive computation of memoized value");
+                recursiveFailures.put(key, failure);
+            }
+
+            return failure;
+        }
     }
 
     /**
@@ -790,13 +678,11 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Use as default mapper
+     * boolean trim = false;
      * Throwables.Function<String, String, IOException> mapper =
-     *     shouldTransform ? Fnn.ff(customTransform) : Fnn.identity();
-     *
-     * // In Seq operations (Fnn is meant for Seq; use Fn with Stream)
-     * Seq<String, IOException> seq = Seq.of("a", "b");
-     * seq.map(Fnn.identity());   // No-op transformation
+     *     trim ? String::trim : Fnn.identity();
+     * Seq<String, IOException> seq = Seq.of(" a ", "b");
+     * List<String> values = seq.map(mapper).toList();   // [" a ", "b"]
      * }</pre>
      *
      * @param <T> the type of the input and output of the function
@@ -816,13 +702,11 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Conditional filtering
+     * boolean skipBlanks = false;
      * Throwables.Predicate<String, IOException> filter =
-     *     enableFiltering ? Fnn.pp(customFilter) : Fnn.alwaysTrue();
-     *
-     * // Accept all elements of a Seq (Fnn is meant for Seq; use Fn with Stream)
-     * Seq<String, IOException> seq = Seq.of("a", "b");
-     * seq.filter(Fnn.alwaysTrue());
+     *     skipBlanks ? s -> !s.isBlank() : Fnn.alwaysTrue();
+     * Seq<String, IOException> seq = Seq.of("a", "", "b");
+     * List<String> values = seq.filter(filter).toList();   // ["a", "", "b"]
      * }</pre>
      *
      * @param <T> the type of the input to the predicate
@@ -841,13 +725,11 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Conditional filtering
+     * boolean includeMatches = false;
      * Throwables.Predicate<String, IOException> filter =
-     *     enableFiltering ? Fnn.pp(customFilter) : Fnn.alwaysFalse();
-     *
-     * // Reject all elements of a Seq (Fnn is meant for Seq; use Fn with Stream)
+     *     includeMatches ? s -> s.startsWith("a") : Fnn.alwaysFalse();
      * Seq<String, IOException> seq = Seq.of("a", "b");
-     * seq.filter(Fnn.alwaysFalse());   // Results in an empty Seq
+     * List<String> values = seq.filter(filter).toList();   // []
      * }</pre>
      *
      * @param <T> the type of the input to the predicate
@@ -860,7 +742,7 @@ public final class Fnn {
     }
 
     /**
-     * Returns a Function that converts its input to a String representation using {@link N#toString(Object)}.
+     * Returns a Function that converts its input to a String representation using {@link N#toString(Object) N.toString}.
      * This function handles {@code null} inputs safely, returning the string {@code "null"} for {@code null} input.
      * The adapter adds no checked exceptions; failures from the input's string conversion propagate unchanged.
      *
@@ -876,8 +758,8 @@ public final class Fnn {
      *
      * @param <T> the type of the input to the function
      * @param <E> the declared checked-exception type; the adapter itself adds none
-     * @return a function that converts its input to a String using {@link N#toString(Object)}, propagating conversion failures
-     * @see N#toString(Object)
+     * @return a function that converts its input to a String using {@link N#toString(Object) N.toString}, propagating conversion failures
+     * @see N#toString(Object) N.toString(Object)
      */
     public static <T, E extends Exception> Throwables.Function<T, String, E> toStr() {
         return Fn.TO_STRING;
@@ -1186,13 +1068,11 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Conditional processing
+     * boolean verbose = false;
      * Throwables.Consumer<String, IOException> processor =
-     *     enableProcessing ? Fnn.cc(actualProcessor) : Fnn.doNothing();
-     *
-     * // No-op in Seq operations (Fnn is meant for Seq; use Fn with Stream)
+     *     verbose ? System.out::println : Fnn.doNothing();
      * Seq<String, IOException> seq = Seq.of("a", "b");
-     * seq.forEach(Fnn.doNothing());
+     * seq.forEach(processor);   // Prints nothing
      * }</pre>
      *
      * <p>Note the asymmetry with {@link Fn}: {@code Fn.doNothing()} is deprecated in favour of
@@ -2004,7 +1884,6 @@ public final class Fnn {
         return entry -> function.apply(entry.getValue());
     }
 
-    /** The Constant RETURN_FIRST. */
     private static final Throwables.BinaryOperator<Object, Throwable> RETURN_FIRST = (t, u) -> t;
 
     /**
@@ -2027,7 +1906,6 @@ public final class Fnn {
         return (Throwables.BinaryOperator) RETURN_FIRST;
     }
 
-    /** The Constant RETURN_SECOND. */
     private static final Throwables.BinaryOperator<Object, Throwable> RETURN_SECOND = (t, u) -> u;
 
     /**
@@ -2050,7 +1928,6 @@ public final class Fnn {
         return (Throwables.BinaryOperator) RETURN_SECOND;
     }
 
-    /** The Constant MIN. */
     @SuppressWarnings("rawtypes")
     private static final Throwables.BinaryOperator<Comparable, Throwable> MIN = (t, u) -> Comparators.NULL_LAST_COMPARATOR.compare(t, u) <= 0 ? t : u;
 
@@ -2128,7 +2005,6 @@ public final class Fnn {
         return (t, u) -> Comparators.NULL_LAST_COMPARATOR.compare(keyExtractor.apply(t), keyExtractor.apply(u)) <= 0 ? t : u;
     }
 
-    /** The Constant MIN_BY_KEY. */
     @SuppressWarnings("rawtypes")
     private static final Throwables.BinaryOperator<Map.Entry<Comparable, Object>, Throwable> MIN_BY_KEY = (t,
             u) -> Comparators.NULL_LAST_COMPARATOR.compare(t.getKey(), u.getKey()) <= 0 ? t : u;
@@ -2159,7 +2035,6 @@ public final class Fnn {
         return (Throwables.BinaryOperator) MIN_BY_KEY;
     }
 
-    /** The Constant MIN_BY_VALUE. */
     @SuppressWarnings("rawtypes")
     private static final Throwables.BinaryOperator<Map.Entry<Object, Comparable>, Throwable> MIN_BY_VALUE = (t,
             u) -> Comparators.NULL_LAST_COMPARATOR.compare(t.getValue(), u.getValue()) <= 0 ? t : u;
@@ -2190,7 +2065,6 @@ public final class Fnn {
         return (Throwables.BinaryOperator) MIN_BY_VALUE;
     }
 
-    /** The Constant MAX. */
     @SuppressWarnings("rawtypes")
     private static final Throwables.BinaryOperator<Comparable, Throwable> MAX = (t, u) -> N.compare(t, u) >= 0 ? t : u;
 
@@ -2268,7 +2142,6 @@ public final class Fnn {
         return (t, u) -> N.compare(keyExtractor.apply(t), keyExtractor.apply(u)) >= 0 ? t : u;
     }
 
-    /** The Constant MAX_BY_KEY. */
     @SuppressWarnings("rawtypes")
     private static final Throwables.BinaryOperator<Map.Entry<Comparable, Object>, Throwable> MAX_BY_KEY = (t, u) -> N.compare(t.getKey(), u.getKey()) >= 0 ? t
             : u;
@@ -2298,7 +2171,6 @@ public final class Fnn {
         return (Throwables.BinaryOperator) MAX_BY_KEY;
     }
 
-    /** The Constant MAX_BY_VALUE. */
     @SuppressWarnings("rawtypes")
     private static final Throwables.BinaryOperator<Map.Entry<Object, Comparable>, Throwable> MAX_BY_VALUE = (t,
             u) -> N.compare(t.getValue(), u.getValue()) >= 0 ? t : u;
@@ -2431,16 +2303,19 @@ public final class Fnn {
     public static <T, E extends Throwable> Throwables.Predicate<T, E> atMost(final int count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        return new Throwables.Predicate<>() {
-            private final AtomicInteger counter = new AtomicInteger(count);
+        final AtomicInteger remaining = new AtomicInteger(count);
+        return t -> tryAcquire(remaining);
+    }
 
-            @Override
-            public boolean test(final T t) {
-                // The counter never grows, so once it reads 0 the answer is final: a plain volatile read
-                // avoids a CAS (and, in parallel use, cache-line contention) on every exhausted call.
-                return counter.get() > 0 && counter.getAndUpdate(i -> i > 0 ? i - 1 : 0) > 0;
+    // The counter only decreases. Once exhausted, even contending callers can stop without another write.
+    static boolean tryAcquire(final AtomicInteger remaining) {
+        for (int n = remaining.get(); n > 0; n = remaining.get()) {
+            if (remaining.compareAndSet(n, n - 1)) {
+                return true;
             }
-        };
+        }
+
+        return false;
     }
 
     /**
@@ -4192,13 +4067,7 @@ public final class Fnn {
     @Beta
     public static <T, E extends Throwable> Throwables.Function<T, Void, E> c2f(final Throwables.Consumer<? super T, E> consumer)
             throws IllegalArgumentException {
-        N.checkArgNotNull(consumer, cs.consumer);
-
-        return t -> {
-            consumer.accept(t);
-
-            return null;
-        };
+        return c2f(consumer, null);
     }
 
     /**
@@ -4256,13 +4125,7 @@ public final class Fnn {
     @Beta
     public static <T, U, E extends Throwable> Throwables.BiFunction<T, U, Void, E> c2f(final Throwables.BiConsumer<? super T, ? super U, E> biConsumer)
             throws IllegalArgumentException {
-        N.checkArgNotNull(biConsumer, cs.biConsumer);
-
-        return (t, u) -> {
-            biConsumer.accept(t, u);
-
-            return null;
-        };
+        return c2f(biConsumer, null);
     }
 
     /**
@@ -4323,13 +4186,7 @@ public final class Fnn {
     @Beta
     public static <A, B, C, E extends Throwable> Throwables.TriFunction<A, B, C, Void, E> c2f(
             final Throwables.TriConsumer<? super A, ? super B, ? super C, E> triConsumer) throws IllegalArgumentException {
-        N.checkArgNotNull(triConsumer, cs.triConsumer);
-
-        return (a, b, c) -> {
-            triConsumer.accept(a, b, c);
-
-            return null;
-        };
+        return c2f(triConsumer, null);
     }
 
     /**
@@ -4510,12 +4367,7 @@ public final class Fnn {
      * @see <a href="#conversion-method-naming">Conversion Method Naming table</a>
      */
     public static <E extends Throwable> Throwables.Callable<Void, E> r2c(final Throwables.Runnable<E> runnable) throws IllegalArgumentException {
-        N.checkArgNotNull(runnable, cs.runnable);
-
-        return () -> {
-            runnable.run();
-            return null;
-        };
+        return r2c(runnable, null);
     }
 
     /**

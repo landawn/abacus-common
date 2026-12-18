@@ -77,12 +77,6 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
     /**
      * Converts a {@link MutableBoolean} object to its string representation ({@code "true"} or {@code "false"}).
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code MutableBoolean} object to convert, may be {@code null}
      * @return {@code "true"} or {@code "false"}, or {@code null} if the input is {@code null}
      * @see #valueOf(String)
@@ -94,37 +88,44 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
     }
 
     /**
-     * Parses a string to create a {@link MutableBoolean} object, consistent with the other boolean type handlers:
-     * {@code "1"}, {@code "y"}, {@code "Y"} and {@code "true"} (any case) are parsed as {@code true}; {@code "0"},
-     * {@code "-1"}, {@code "n"}, {@code "N"} and {@code "false"} (any case) as {@code false}; any other text
-     * ({@code "2"}, {@code "1.0"}, {@code "yes"}) is rejected.
+     * Parses a boolean using {@link AbstractBooleanType#valueOf(String)} token and padding rules.
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
-     * @param str the string to parse, may be {@code null}, empty or blank; surrounding padding is removed first
-     *            ({@linkplain Character#isWhitespace(char) Unicode whitespace} such as {@code U+3000}, or any
-     *            character {@code <= ' '}), so {@code " Y"} and {@code " true "} are accepted
-     * @return a {@code MutableBoolean} containing the parsed value,
-     *         or {@code null} if the input is {@code null}, empty, or blank (whitespace only) - the boolean handlers
-     *         treat a blank string as absent, unlike the numeric handlers which reject it
+     * @param str the input text, possibly {@code null}
+     * @return a new {@link MutableBoolean}, or {@code null} for null or blank text
      * @throws IllegalArgumentException if {@code str} is not blank and, without its padding, is none of the accepted texts
      * @see #valueOf(Object)
      * @see #stringOf(MutableBoolean)
      */
     @Override
     public MutableBoolean valueOf(final String str) throws IllegalArgumentException {
-        // parseBoolean strips padding with the same definition Strings.isBlank uses (plus every character <= ' '),
-        // which is a strict superset of what String.trim() removes, so trimming first would be redundant.
         return Strings.isBlank(str) ? null : MutableBoolean.of(parseBoolean(str));
     }
 
     /**
-     * Converts an object to {@code MutableBoolean}. A {@link Number} is read as the {@code Boolean} handler reads it: an
-     * {@code Integer}, {@code Short} or {@code Byte} {@code 1} is {@code true}, {@code 0} and {@code -1} are
-     * {@code false}, and any other value ({@code 2}), or a {@code Number} of any other class ({@code 1L}, {@code 1.0}),
-     * is rejected. Any other object is converted through its string form, read by {@link #valueOf(String)}.
+     * Parses a region using the same token and padding rules as {@link #valueOf(String)}.
+     *
+     * @param cbuf the source characters, possibly {@code null}
+     * @param offset the start of the region
+     * @param length the number of characters
+     * @return the parsed value, or {@code null} for null or blank input
+     * @throws IndexOutOfBoundsException if the region lies outside a non-null array
+     * @throws IllegalArgumentException if the nonblank text is not a boolean token
+     */
+    @Override
+    public MutableBoolean valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
+        if (getClass() != MutableBooleanType.class || length == 0) {
+            // Preserve custom text conversions and the inherited zero-length bounds check.
+            return super.valueOf(cbuf, offset, length);
+        }
+
+        final Boolean value = parseBooleanSlice(cbuf, offset, length);
+        return value == null ? null : MutableBoolean.of(value);
+    }
+
+    /**
+     * Converts a scalar or a nested optional, nullable or holder value.
+     * Numeric inputs follow the rules in {@link AbstractBooleanType#valueOf(Object)}
+     * after unwrapping. Other values use their string representation.
      *
      * @param obj the object to convert; may be {@code null}
      * @return the converted value, or {@code null} if {@code obj} is {@code null}, an empty optional/nullable, a wrapper
@@ -132,6 +133,7 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
      * @throws IllegalArgumentException if {@code obj} (or its unwrapped value) is an {@code Integer}, {@code Short} or
      *         {@code Byte} other than {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, or an
      *         object whose string form is not blank and is none of the texts {@link #valueOf(String)} accepts
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public MutableBoolean valueOf(final Object obj) throws IllegalArgumentException {
@@ -139,13 +141,11 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
             return null;
         }
 
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return null;
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof Boolean b) {
             return MutableBoolean.of(b);
@@ -241,24 +241,11 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
     /**
      * Appends the string representation of a {@link MutableBoolean} to an {@link Appendable}.
      * Writes {@code "true"}, {@code "false"}, or {@code "null"} (when {@code x} is {@code null}).
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the target to write to
      * @param x the {@code MutableBoolean} to append, may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final MutableBoolean x) throws NullPointerException, IOException {
@@ -270,13 +257,6 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
      * Writes {@code "true"}, {@code "false"}, or {@code "null"}.
      * When configured with {@link JsonXmlSerConfig#isWriteNullBooleanAsFalse()}, a {@code null}
      * wrapper is written as {@code false}; otherwise it is written as {@code null}.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code MutableBoolean} to write, may be {@code null}
@@ -286,10 +266,6 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final MutableBoolean x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            writer.write(config != null && config.isWriteNullBooleanAsFalse() ? FALSE_CHAR_ARRAY : NULL_CHAR_ARRAY);
-        } else {
-            writer.write(x.value() ? TRUE_CHAR_ARRAY : FALSE_CHAR_ARRAY);
-        }
+        AbstractBooleanType.writeBoolean(writer, x == null ? null : x.value(), config);
     }
 }

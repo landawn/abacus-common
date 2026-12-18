@@ -23,9 +23,8 @@ import java.util.List;
 import com.landawn.abacus.exception.ParsingException;
 
 /**
- * A very simple CSV parser that parses a single CSV line into fields.
- * It supports quoted values, escaped characters, and customizable delimiters.
- * This parser is released under a commercial-friendly license.
+ * Parses one CSV record into fields using configurable separator, quote and escape characters.
+ * The parser keeps the state for each record local to the parsing call.
  *
  * <p>Key features:</p>
  * <ul>
@@ -125,6 +124,14 @@ public class CsvParser {
      * Used to indicate that a character parameter should be ignored.
      */
     public static final char NULL_CHARACTER = '\0';
+
+    static final int MAX_PREVIEW_LENGTH = 256;
+
+    // A malformed quoted record may include the rest of the input. Avoid making
+    // another full copy of it just to construct the diagnostic.
+    static String recordPreview(final CharSequence record) {
+        return record.length() > MAX_PREVIEW_LENGTH ? record.subSequence(0, MAX_PREVIEW_LENGTH) + "..." : record.toString();
+    }
 
     /**
      * This is the character that the CsvParser will treat as the separator.
@@ -317,7 +324,7 @@ public class CsvParser {
      * @param escape the defined escape character
      * @return {@code true} if any two non-{@link #NULL_CHARACTER} characters are the same, {@code false} otherwise
      */
-    private boolean anyCharactersAreTheSame(final char separator, final char quoteChar, final char escape) {
+    private static boolean anyCharactersAreTheSame(final char separator, final char quoteChar, final char escape) {
         return isSameCharacter(separator, quoteChar) || isSameCharacter(separator, escape) || isSameCharacter(quoteChar, escape);
     }
 
@@ -328,7 +335,7 @@ public class CsvParser {
      * @param c2 the second character
      * @return {@code true} if both characters are the same and are not the defined {@code NULL_CHARACTER}
      */
-    private boolean isSameCharacter(final char c1, final char c2) {
+    private static boolean isSameCharacter(final char c1, final char c2) {
         return c1 != NULL_CHARACTER && c1 == c2;
     }
 
@@ -547,7 +554,6 @@ public class CsvParser {
         }
 
         // Parse fully first so a ParsingException leaves output unchanged, then append.
-        // Complete parsing before modifying the caller's collection, including when a later field is malformed.
         output.addAll(parseLine(nextLine));
     }
 
@@ -572,153 +578,156 @@ public class CsvParser {
         }
 
         final int len = nextLine.length();
-        final boolean isOutputNull = output == null;
-        final List<String> tokensOnThisLine = isOutputNull ? new ArrayList<>() : null;
+        final List<String> tokensOnThisLine = output == null ? new ArrayList<>() : null;
 
-        boolean inQuotes = false;
-        boolean quoted = false;
-        int idx = 0;
-
-        final StringBuilder sb = Objectory.createStringBuilder();
+        final boolean hasQuotes = quoteChar != NULL_CHARACTER && nextLine.indexOf(quoteChar) >= 0;
+        StringBuilder buffer = null;
 
         try {
-            int i = 0;
+            int field = 0;
+            int start = 0;
 
-            // An active whitespace quote must be processed as syntax before whitespace skipping.
-            // Skip leading whitespace of the first field (mirrors the post-separator skip below), but
-            // never skip the separator itself (a whitespace separator marks an empty first field). Without
-            // this, leading whitespace before a quoted first field lands in sb and makes the opening quote
-            // be mis-classified as embedded (see the unquoted-field quote check below), corrupting or failing the parse.
-            while (ignoreLeadingWhitespace && i < len && nextLine.charAt(i) != separator && (ignoreQuotations || nextLine.charAt(i) != quoteChar)
-                    && Character.isWhitespace(nextLine.charAt(i))) {
-                i++;
-            }
+            while (true) {
+                start = skipPadding(nextLine, start);
+                final int delimiter;
+                // In the default dialect a quote following unquoted data is itself data.
+                // With ignoreQuotations enabled, delimiter quotes are still consumed.
+                if (!hasQuotes || (!strictQuotes && !ignoreQuotations && (start == len || nextLine.charAt(start) != quoteChar))) {
+                    final int next = nextLine.indexOf(separator, start);
+                    delimiter = next < 0 ? len : next;
+                    int end = delimiter;
 
-            for (; i < len; i++) {
-                final char c = nextLine.charAt(i);
-
-                if (escape != NULL_CHARACTER && c == escape) {
-                    if (isNextCharacterEscapable(nextLine, inQuotes(inQuotes), i)) {
-                        sb.append(nextLine.charAt(++i));
-                    } else if (!strictQuotes || inQuotes(inQuotes)) {
-                        // Escape character is not followed by a quote or escape, so append it — unless
-                        // strictQuotes is on and we are outside quotes (same guard as ordinary characters).
-                        sb.append(c);
+                    if (ignoreLeadingWhitespace && !strictQuotes) {
+                        while (end > start && Character.isWhitespace(nextLine.charAt(end - 1))) {
+                            end--;
+                        }
                     }
-                } else if (quoteChar != NULL_CHARACTER && c == quoteChar) {
-                    if (ignoreQuotations) {
-                        // In this mode quote characters do not create quoted regions. Keep a quote only
-                        // when field data precedes it and the next character is neither a separator nor
-                        // the end of the line; a quote in either of those positions is a delimiter here
-                        // and is consumed. This is deliberately narrower than the unquoted-field rule
-                        // below, which also keeps a quote that ends a field (at a separator or at
-                        // end of line).
-                        if (!strictQuotes && !sb.isEmpty() && i > 0 && nextLine.charAt(i - 1) != separator && i < len - 1
-                                && nextLine.charAt(i + 1) != separator) {
-                            sb.append(c);
-                        }
-                    } else if (isNextCharacterEscapedQuote(nextLine, inQuotes, i)) {
-                        sb.append(nextLine.charAt(++i));
-                    } else if (inQuotes) {
-                        // A non-escaped quote always closes a quoted region. The old neighbor-based
-                        // heuristic misclassified a closing quote followed by unquoted suffix text
-                        // (for example, "clean"dirty) as an embedded quote and left the field open.
-                        quoted = true;
-                        inQuotes = false;
 
-                        if (ignoreLeadingWhitespace) {
-                            int j = i + 1;
+                    storeField(tokensOnThisLine, output, field, strictQuotes ? Strings.EMPTY : nextLine.substring(start, end));
+                } else {
+                    // An unescaped quoted field is a single slice even when it contains
+                    // separators. A doubled quote, suffix or custom escape needs the full parser.
+                    final boolean startsQuoted = !ignoreQuotations && start < len && nextLine.charAt(start) == quoteChar;
+                    final int close = startsQuoted ? nextLine.indexOf(quoteChar, start + 1) : -1;
+                    if (startsQuoted && close < 0) {
+                        throw unterminatedField(nextLine);
+                    }
 
-                            while (j < len && nextLine.charAt(j) != separator && (ignoreQuotations || nextLine.charAt(j) != quoteChar)
-                                    && Character.isWhitespace(nextLine.charAt(j))) {
-                                j++;
-                            }
+                    final int after = close < 0 ? -1 : skipPadding(nextLine, close + 1);
 
-                            if (j >= len || nextLine.charAt(j) == separator) {
-                                i = j - 1; // consume whitespace between the closing quote and separator/end
-                            }
-                        }
-                    } else if (!strictQuotes && !sb.isEmpty() && i > 0 && nextLine.charAt(i - 1) != separator) {
-                        // Quotes in an unquoted field are data, not the start of a quoted region:
-                        // a,bc"d"ef,g -> [a, bc"d"ef, g]. This also keeps a terminal quote literal.
-                        sb.append(c);
+                    if (close >= 0 && (after == len || nextLine.charAt(after) == separator)
+                            && (escape == NULL_CHARACTER || nextLine.indexOf(escape, start + 1, close) < 0)) {
+                        storeField(tokensOnThisLine, output, field, nextLine.substring(start + 1, close));
+                        delimiter = after;
                     } else {
-                        quoted = true;
-                        inQuotes = true;
-                    }
-                } else if (c == separator && !inQuotes(inQuotes)) {
-                    if (!quoted && ignoreLeadingWhitespace) {
-                        if (isOutputNull) {
-                            tokensOnThisLine.add(stripToString(sb));
+                        if (buffer == null) {
+                            buffer = Objectory.createStringBuilder();
                         } else {
-                            output[idx++] = stripToString(sb);
-                        }
-                    } else {
-                        if (isOutputNull) {
-                            tokensOnThisLine.add(sb.toString());
-                        } else {
-                            output[idx++] = sb.toString();
-                        }
-                    }
-
-                    // Skip whitespace between the separator and the next field, but never skip the
-                    // separator itself: when the separator is a whitespace character (e.g. tab),
-                    // consuming it here would silently swallow empty fields ("a\t\tb" -> ["a","b"]).
-                    while (ignoreLeadingWhitespace && i < len - 1 && nextLine.charAt(i + 1) != separator
-                            && (ignoreQuotations || nextLine.charAt(i + 1) != quoteChar) && Character.isWhitespace(nextLine.charAt(i + 1))) {
-                        i++;
-                    }
-
-                    sb.setLength(0);
-                    quoted = false;
-                    inQuotes = false;
-                } else {
-                    if (!strictQuotes || inQuotes(inQuotes)) {
-                        // Copy the whole run of ordinary characters at once: every character up to the next
-                        // escape, quote or (unquoted) separator takes this same branch with the same state.
-                        final boolean separatorIsData = inQuotes(inQuotes);
-                        int j = i + 1;
-
-                        while (j < len) {
-                            final char d = nextLine.charAt(j);
-
-                            if ((escape != NULL_CHARACTER && d == escape) || (quoteChar != NULL_CHARACTER && d == quoteChar)
-                                    || (d == separator && !separatorIsData)) {
-                                break;
-                            }
-
-                            j++;
+                            buffer.setLength(0);
                         }
 
-                        sb.append(nextLine, i, j);
-                        i = j - 1;
+                        delimiter = parseMixedField(nextLine, start, buffer, tokensOnThisLine, output, field);
                     }
                 }
-            }
 
-            // line is done - check status
-            if (inQuotes(inQuotes)) {
-                throw new ParsingException("Un-terminated quoted field at end of CSV line: " + nextLine);
-            }
+                if (delimiter == len) {
+                    return tokensOnThisLine;
+                }
 
-            if (!quoted && ignoreLeadingWhitespace) {
-                if (isOutputNull) {
-                    tokensOnThisLine.add(stripToString(sb));
-                } else {
-                    output[idx++] = stripToString(sb);
-                }
-            } else {
-                if (isOutputNull) {
-                    tokensOnThisLine.add(sb.toString());
-                } else {
-                    output[idx++] = sb.toString();
-                }
+                field++;
+                start = delimiter + 1;
             }
         } finally {
-            Objectory.recycle(sb);
+            if (buffer != null) {
+                Objectory.recycle(buffer);
+            }
+        }
+    }
+
+    // A whitespace separator still marks an empty field. A whitespace quote is
+    // syntax too, unless quote handling was explicitly disabled.
+    private int skipPadding(final String line, int index) {
+        if (ignoreLeadingWhitespace) {
+            while (index < line.length()) {
+                final char ch = line.charAt(index);
+                if (ch == separator || (!ignoreQuotations && ch == quoteChar) || !Character.isWhitespace(ch)) {
+                    break;
+                }
+                index++;
+            }
         }
 
-        return tokensOnThisLine;
+        return index;
+    }
+
+    // Parse one field that can contain several quoted regions, literal quotes or escapes.
+    // Only publish completed fields so a failed array write preserves the earlier slots.
+    private int parseMixedField(final String line, final int start, final StringBuilder buffer, final List<String> fields, final String[] output,
+            final int field) {
+        final int len = line.length();
+        boolean inQuotes = false;
+        boolean quoted = false;
+        int i = start;
+
+        for (; i < len; i++) {
+            final char c = line.charAt(i);
+
+            if (escape != NULL_CHARACTER && c == escape) {
+                if (inQuotes && i + 1 < len && (line.charAt(i + 1) == quoteChar || line.charAt(i + 1) == escape)) {
+                    buffer.append(line.charAt(++i));
+                } else if (!strictQuotes || inQuotes) {
+                    buffer.append(c);
+                }
+            } else if (c == quoteChar) {
+                if (ignoreQuotations) {
+                    // Keep a quote only after field data and before a non-separator character.
+                    if (!strictQuotes && !buffer.isEmpty() && i + 1 < len && line.charAt(i + 1) != separator) {
+                        buffer.append(c);
+                    }
+                } else if (inQuotes && i + 1 < len && line.charAt(i + 1) == quoteChar) {
+                    buffer.append(line.charAt(++i));
+                } else if (inQuotes) {
+                    // A suffix such as the unquoted text in "clean"dirty does not keep the field open.
+                    inQuotes = false;
+                    final int next = skipPadding(line, i + 1);
+
+                    if (next == len || line.charAt(next) == separator) {
+                        i = next;
+                        break;
+                    }
+                } else if (!strictQuotes && !buffer.isEmpty()) {
+                    buffer.append(c);
+                } else {
+                    quoted = true;
+                    inQuotes = true;
+                }
+            } else if (c == separator && !inQuotes) {
+                break;
+            } else if (!strictQuotes || inQuotes) {
+                int end = i + 1;
+                while (end < len) {
+                    final char ch = line.charAt(end);
+                    if ((escape != NULL_CHARACTER && ch == escape) || ch == quoteChar || (ch == separator && !inQuotes)) {
+                        break;
+                    }
+                    end++;
+                }
+
+                buffer.append(line, i, end);
+                i = end - 1;
+            }
+        }
+
+        if (inQuotes) {
+            throw unterminatedField(line);
+        }
+
+        storeField(fields, output, field, !quoted && ignoreLeadingWhitespace ? stripToString(buffer) : buffer.toString());
+        return i;
+    }
+
+    private static ParsingException unterminatedField(final String line) {
+        return new ParsingException("Un-terminated quoted field at end of CSV line: " + recordPreview(line));
     }
 
     /**
@@ -747,60 +756,11 @@ public class CsvParser {
         return start == 0 && end == len ? sb.toString() : sb.substring(start, end);
     }
 
-    /**
-     * Determines if we can process as if we were in quotes.
-     *
-     * @param inQuotes whether the parser is currently inside quotes
-     * @return {@code true} if we should process as if we are inside quotes, {@code false} otherwise
-     */
-    private boolean inQuotes(final boolean inQuotes) {
-        return inQuotes && !ignoreQuotations;
-    }
-
-    /**
-     * Checks to see if the character after the index is a quotation character.
-     *
-     * <p>Precondition: the current character is a quote or an escape.</p>
-     *
-     * @param nextLine the current line
-     * @param inQuotes {@code true} if the current context is quoted
-     * @param i the current index in the line
-     * @return {@code true} if the current context is quoted and the following character is a quote, {@code false} otherwise
-     */
-    private boolean isNextCharacterEscapedQuote(final String nextLine, final boolean inQuotes, final int i) {
-        return inQuotes // we are in quotes; therefore, there can be escaped quotes in here.
-                && i < nextLine.length() - 1 // there is indeed another character to check.
-                && nextLine.charAt(i + 1) == quoteChar; // the next character is a quote.
-    }
-
-    /**
-     * Checks to see if the character after the current index in a String is an
-     * escapable character.
-     * Meaning, when inside quotes, the next character is either a quotation character
-     * or the escape character.
-     *
-     * <p>Precondition: the current character is an escape.</p>
-     *
-     * @param nextLine the current line
-     * @param inQuotes {@code true} if the current context is quoted
-     * @param i the current index in the line
-     * @return {@code true} if the current context is quoted and the following character is escapable, {@code false} otherwise
-     */
-    private boolean isNextCharacterEscapable(final String nextLine, final boolean inQuotes, final int i) {
-        return inQuotes // we are in quotes; therefore, there can be escaped quotes in here.
-                && i < nextLine.length() - 1 // there is indeed another character to check.
-                && isCharacterEscapable(nextLine.charAt(i + 1));
-    }
-
-    /**
-     * Checks to see if the character passed in could be escapable.
-     * Escapable characters for opencsv are the quotation character or the
-     * escape character.
-     *
-     * @param c the source character
-     * @return {@code true} if the character could be escapable, {@code false} otherwise
-     */
-    private boolean isCharacterEscapable(final char c) {
-        return c == quoteChar || c == escape;
+    private static void storeField(final List<String> fields, final String[] output, final int index, final String value) {
+        if (output == null) {
+            fields.add(value);
+        } else {
+            output[index] = value;
+        }
     }
 }

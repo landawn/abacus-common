@@ -92,12 +92,6 @@ public class EntityIdType extends AbstractType<EntityId> {
      * Serializes an {@link EntityId} to its JSON string representation, preserving all
      * component key-value pairs.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * <p>An {@code EntityId} whose entity name is empty (for example {@code EntityId.builder().build()} or
      * {@code EntityId.of("id", 1)}) is written with an empty key, as {@code {"": {...}}}, and
      * {@link #valueOf(String)} reads that form back into an id with an empty entity name.</p>
@@ -110,16 +104,12 @@ public class EntityIdType extends AbstractType<EntityId> {
      */
     @Override
     public String stringOf(final EntityId x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x, Utils.jsc);
+        return (x == null) ? null : Utils.Json.PARSER.serialize(x, Utils.Json.CONFIG);
     }
 
     /**
      * Deserializes a JSON string back into an {@link EntityId} object.
      * The JSON must represent a valid {@link EntityId} with all required component fields.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to parse; may be {@code null}, empty, or blank
      * @return the deserialized {@link EntityId}, or {@code null} if {@code str} is {@code null}, empty, or blank, or if
@@ -134,6 +124,6 @@ public class EntityIdType extends AbstractType<EntityId> {
      */
     @Override
     public EntityId valueOf(final String str) throws ParsingException, RuntimeException {
-        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, this);
+        return Strings.isBlank(str) ? null : Utils.Json.PARSER.deserialize(str, this);
     }
 }

@@ -275,13 +275,78 @@ public class ReaderTypeTest extends TestBase {
     }
 
     @Test
+    public void partialReadsStopAtTheFirstEndOfInputOrTwoConsecutiveStalls() throws IOException {
+        final int[][] sequences = { { 'a', -1, 'b' }, { 'a', 0, 0, 'b' }, { 0, 'a', 0, -1, 'b' } };
+        for (final int[] sequence : sequences) {
+            for (final Appendable destination : new Appendable[] { new StringBuilder(), new StringBuffer(), new StringWriter() }) {
+                final Reader reader = segmentedReader(sequence);
+                readerType.appendTo(destination, reader);
+                assertEquals("a", destination.toString());
+                assertEquals("b", readerType.stringOf(reader));
+            }
+
+            final Reader reader = segmentedReader(sequence);
+            final BufferedJsonWriter destination = Objectory.createBufferedJsonWriter();
+            try {
+                readerType.serializeTo(destination, reader, JsonSerConfig.create());
+                assertEquals("\"a\"", destination.toString());
+                assertEquals("b", readerType.stringOf(reader));
+            } finally {
+                Objectory.recycle(destination);
+            }
+        }
+    }
+
+    @Test
+    public void isolatedStallsAndASurrogateAtTheEndOfInputPreserveTheFinalCharacters() throws IOException {
+        final Reader source = segmentedReader('a', 0, '\uD83D', -1, '\uDE00');
+        final BufferedJsonWriter expected = Objectory.createBufferedJsonWriter();
+        final BufferedJsonWriter actual = Objectory.createBufferedJsonWriter();
+        try {
+            final JsonSerConfig config = JsonSerConfig.create();
+            Type.of(String.class).serializeTo(expected, "a\uD83D", config);
+            readerType.serializeTo(actual, source, config);
+            assertEquals(expected.toString(), actual.toString());
+            assertEquals("\uDE00", readerType.stringOf(source));
+        } finally {
+            Objectory.recycle(expected);
+            Objectory.recycle(actual);
+        }
+    }
+
+    private static Reader segmentedReader(final int... sequence) {
+        return new Reader() {
+            int index;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                if (length == 0) {
+                    return 0;
+                }
+                final int next = index == sequence.length ? -1 : sequence[index++];
+                if (next <= 0) {
+                    return next;
+                }
+
+                buffer[offset] = (char) next;
+                return 1;
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("The supplied reader is caller-owned");
+            }
+        };
+    }
+
+    @Test
     public void testSerializeToPreservesSurrogatesAcrossReadChunks() throws IOException {
         final char[] buffer = Objectory.createCharArrayBuffer();
         final int chunkSize = buffer.length;
         Objectory.recycle(buffer);
 
         // Place a surrogate at the last slot of the real read buffer; short Reader reads alone are
-        // insufficient because IOUtil.read fills the requested range before returning.
+        // insufficient because the serializer fills the requested range before returning.
         final String prefix = "x".repeat(chunkSize - 1);
         final String[] contents = { prefix + "\uD83D\uDE00y", prefix + "\uD83D", prefix + "\uD83Dx", prefix + "\uDE00", prefix + "\uD83D\uD83D\uDE00",
                 "a" + "\uD83D\uDE00".repeat(chunkSize) };

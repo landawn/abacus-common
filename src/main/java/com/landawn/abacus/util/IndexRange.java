@@ -475,8 +475,9 @@ public record IndexRange(int start, int end) implements Immutable {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * new IndexRange(2, 5).length();                                      // returns 3
-     * "abcde".substring(2, 5).length() == new IndexRange(2, 5).length();  // returns true
+     * IndexRange range = new IndexRange(2, 5);
+     * int length = range.length();   // 3
+     * boolean matches = "abcde".substring(2, 5).length() == length;   // true
      * }</pre>
      *
      * @return the number of indices in this range
@@ -503,9 +504,9 @@ public record IndexRange(int start, int end) implements Immutable {
     public void forEach(final IntConsumer action) throws IllegalArgumentException {
         N.checkArgNotNull(action, cs.action);
 
-        // Iterate with long so end == Integer.MAX_VALUE does not wrap i++ to MIN_VALUE.
-        for (long i = start; i < end; i++) {
-            action.accept((int) i);
+        // The exclusive bound stops the loop before i can increment past Integer.MAX_VALUE.
+        for (int i = start; i < end; i++) {
+            action.accept(i);
         }
     }
 

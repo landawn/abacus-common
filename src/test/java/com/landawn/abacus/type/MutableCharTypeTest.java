@@ -167,6 +167,22 @@ public class MutableCharTypeTest extends TestBase {
     }
 
     @Test
+    public void testSerializeToUsesSameCharacterForEscapeAndContent() throws IOException {
+        final MutableChar value = MutableChar.of('\'');
+        final JsonXmlSerConfig<?> config = Mockito.mock(JsonXmlSerConfig.class);
+        Mockito.when(config.getCharQuotation()).thenReturn('\'');
+        Mockito.doAnswer(invocation -> {
+            value.setValue('q');
+            return null;
+        }).when(characterWriter).write('\\');
+
+        mutableCharType.serializeTo(characterWriter, value, config);
+
+        assertEquals('q', value.value());
+        Mockito.verify(characterWriter).writeCharacter('\'');
+    }
+
+    @Test
     public void testSerializeToEscapesSingleQuoteWhenQuotedBySingleQuote() throws IOException {
         JsonXmlSerConfig<?> config = Mockito.mock(JsonXmlSerConfig.class);
         Mockito.when(config.getCharQuotation()).thenReturn('\'');

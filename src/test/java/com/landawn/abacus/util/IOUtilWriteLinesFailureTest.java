@@ -7,12 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.io.StringReader;
+import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +40,55 @@ public class IOUtilWriteLinesFailureTest extends TestBase {
 
     @TempDir
     Path tempFolder;
+
+    @Test
+    public void linesDoNotProbeTheFirstElementTwice() throws IOException {
+        final Iterable<String> lines = () -> new Iterator<>() {
+            private boolean advanced;
+            private int probes;
+
+            @Override
+            public boolean hasNext() {
+                if (++probes > 1) {
+                    throw new IllegalStateException("source failure");
+                }
+                return true;
+            }
+
+            @Override
+            public String next() {
+                if (advanced) {
+                    throw new NoSuchElementException();
+                }
+                advanced = true;
+                return "first";
+            }
+        };
+        for (boolean iterable : new boolean[] { true, false }) {
+            final StringWriter out = new StringWriter();
+            assertThrows(IllegalStateException.class, () -> {
+                if (iterable) {
+                    IOUtil.writeLines(lines, out);
+                } else {
+                    IOUtil.writeLines(lines.iterator(), out);
+                }
+            });
+            assertEquals("first\n", out.toString());
+        }
+    }
+
+    @Test
+    public void nullLiteralStorageIsPrivate() throws IOException {
+        final StringWriter out = new StringWriter() {
+            @Override
+            public void write(final char[] buffer, final int offset, final int count) {
+                assertTrue(buffer != Strings.NULL_CHAR_ARRAY);
+                super.write(buffer, offset, count);
+            }
+        };
+        IOUtil.writeLine(null, out);
+        assertEquals("null\n", out.toString());
+    }
 
     /** A {@code Writer} whose {@code write}/{@code flush} fail once {@code failAfter} characters are in. */
     private static final class FailingWriter extends Writer {

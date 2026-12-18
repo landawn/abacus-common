@@ -598,6 +598,26 @@ public class DatesOverlapBoundaryTest extends TestBase {
     }
 
     @Test
+    public void centuryFractionAndZoneComeFromTheSameLegacyParse() {
+        final TimeZone fallback = TimeZone.getTimeZone("Australia/Brisbane");
+        // Stay inside SimpleDateFormat's rolling century window, away from its boundary.
+        final int year = java.time.Year.now(java.time.ZoneOffset.UTC).getValue() - 50;
+        final String text = String.format(Locale.US, "%02d-07-15 10:30:45.1 PST", year % 100);
+        final String pattern = "yy-MM-dd HH:mm:ss.S z";
+
+        // java.time reads the fraction as a tenth of a second and can pick another century.
+        // The legacy parser read one millisecond and standard time despite the summer date.
+        final Calendar result = Dates.parseToCalendar(text, pattern, fallback);
+        assertEquals(Instant.parse(year + "-07-15T18:30:45.001Z").toEpochMilli(), result.getTimeInMillis());
+        assertEquals(10, result.get(Calendar.HOUR_OF_DAY));
+        assertEquals(-8 * 3_600_000, result.getTimeZone().getOffset(result.getTimeInMillis()));
+        final XMLGregorianCalendar xml = Dates.parseToXMLGregorianCalendar(text, pattern, fallback);
+        assertEquals(year, xml.getYear());
+        assertEquals(1, xml.getMillisecond());
+        assertEquals(-480, xml.getTimezone());
+    }
+
+    @Test
     public void spellingsSimpleDateFormatAcceptsAreReReadForTheZoneToo() {
         final TimeZone brisbane = TimeZone.getTimeZone("Australia/Brisbane");
         final long expected = Instant.parse("2025-01-15T18:30:45Z").toEpochMilli();

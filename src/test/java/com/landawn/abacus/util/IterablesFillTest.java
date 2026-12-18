@@ -5,12 +5,15 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -19,6 +22,49 @@ import com.landawn.abacus.util.function.Supplier;
 public class IterablesFillTest extends IterablesTestSupport {
 
     // fill
+
+    @Test
+    void firstFillFailureDoesNotInvalidateViewsWhenNoPaddingIsNeeded() {
+        final List<Integer> target = new ArrayList<>(List.of(1));
+        final List<Integer> original = target.subList(0, 1);
+        final IllegalStateException failure = new IllegalStateException("first supplied value");
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> Iterables.fill(target, 1, 1000, () -> {
+            throw failure;
+        })));
+        assertEquals(List.of(1), original);
+    }
+
+    @Test
+    void hugeFillPreservesEarlyFailureAndVisiblePrefix() {
+        final List<Integer> target = new ArrayList<>();
+        final AtomicInteger calls = new AtomicInteger();
+        final IllegalStateException failure = new IllegalStateException("second supplied value");
+        final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> Iterables.fill(target, 1, Integer.MAX_VALUE, () -> {
+            if (calls.incrementAndGet() == 2) {
+                throw failure;
+            }
+            return 9;
+        }));
+        assertSame(failure, thrown);
+        assertEquals(2, calls.get());
+        assertEquals(Arrays.asList(null, 9), target);
+    }
+
+    @Test
+    void copyOnWriteFillPadsOnlyTheGapBeforeCallingTheSupplier() {
+        final CopyOnWriteArrayList<Integer> values = new CopyOnWriteArrayList<>(List.of(1));
+        final AtomicInteger calls = new AtomicInteger();
+        Iterables.fill(values, 5, 8, () -> {
+            assertEquals(5 + calls.get(), values.size());
+            assertNull(values.get(4));
+            return calls.incrementAndGet();
+        });
+        assertEquals(Arrays.asList(1, null, null, null, null, 1, 2, 3), values);
+        Iterables.fill(values, 10, 10, calls::incrementAndGet);
+        assertEquals(3, calls.get());
+        assertEquals(10, values.size());
+        assertNull(values.getLast());
+    }
 
     @Test
     public void testFill_ListWithSupplier_EmptyAndGap() {

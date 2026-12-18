@@ -158,7 +158,7 @@ public abstract class SerializationConfig<C extends SerializationConfig<C>> exte
     @Override
     public int hashCode() {
         int h = 17;
-        h = 31 * h + N.hashCode(getIgnoredPropNames());
+        h = 31 * h + ignoredNamesHash();
         h = 31 * h + N.hashCode(exclusion);
         return 31 * h + N.hashCode(skipTransientField);
     }
@@ -179,18 +179,14 @@ public abstract class SerializationConfig<C extends SerializationConfig<C>> exte
             return true;
         }
 
-        // Require exact same class to keep equals symmetric. A user subclass that inherits this method without
-        // overriding equals (as well as AvroSerConfig and KryoSerConfig, which narrow with
-        // `instanceof <OwnType> && super.equals`, while JsonSerConfig and XmlSerConfig enforce the same
-        // exact-class rule directly) relies on this exact-class check. Mirrors DeserializationConfig#equals.
+        // Subclasses compare their own settings after this exact-class check to keep equality symmetric.
         if (obj == null || obj.getClass() != getClass()) {
             return false;
         }
 
-        final SerializationConfig<C> other = (SerializationConfig<C>) obj;
+        final SerializationConfig<?> other = (SerializationConfig<?>) obj;
 
-        return N.equals(getIgnoredPropNames(), other.getIgnoredPropNames()) && N.equals(exclusion, other.exclusion)
-                && N.equals(skipTransientField, other.skipTransientField);
+        return sameIgnoredNames(other) && N.equals(exclusion, other.exclusion) && N.equals(skipTransientField, other.skipTransientField);
     }
 
     /**

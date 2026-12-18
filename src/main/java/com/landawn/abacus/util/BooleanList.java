@@ -21,7 +21,6 @@ import java.io.InvalidObjectException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serial;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -40,234 +39,34 @@ import com.landawn.abacus.util.function.BooleanUnaryOperator;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * A high-performance, resizable array implementation for primitive boolean values that provides
- * specialized operations optimized for boolean data types. This class extends {@link PrimitiveList}
- * to offer memory-efficient storage and operations that avoid the boxing overhead associated with
- * {@code List<Boolean>}, making it ideal for applications requiring intensive boolean array
- * manipulation with optimal performance characteristics.
+ * A resizable array of primitive {@code boolean} values. Indexed reads and writes
+ * take constant time. Appending takes amortized constant time, and inserting or
+ * removing an element shifts the following elements.
  *
- * <p>BooleanList is specifically designed for scenarios involving large collections of boolean
- * values such as bit vectors, boolean flags, binary data processing, and logical operations.
- * The implementation uses a compact boolean array as the underlying storage mechanism, providing
- * direct primitive access without wrapper object allocation.</p>
+ * <p>{@link #of(boolean...)} and the array constructors share storage with the input
+ * until the list replaces its backing array. Use {@link #copyOf(boolean[])} for
+ * independent storage. {@link #toArray()} and serialization include only the first
+ * {@link #size()} elements, excluding unused capacity.</p>
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Primitive Storage:</b> Direct boolean storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link java.util.Collection Collection} may box values</li>
- *   <li><b>Memory Efficiency:</b> Compact boolean array storage with minimal memory overhead</li>
- *   <li><b>High Performance:</b> Optimized algorithms for boolean-specific operations</li>
- *   <li><b>Rich Boolean API:</b> Primitive search, replacement, filtering, and occurrence-count operations</li>
- *   <li><b>Occurrence Operations:</b> Intersection, difference, and symmetric difference with multiset semantics</li>
- *   <li><b>Statistical Operations:</b> Count occurrences of true/false values</li>
- *   <li><b>Random Access:</b> O(1) element access and modification by index</li>
- *   <li><b>Dynamic Sizing:</b> Automatic capacity management with intelligent growth</li>
- * </ul>
+ * <p>{@link #sort()} places {@code false} values first. Use {@link #frequency(boolean)} to
+ * count either value directly. {@link #stream()} produces boxed booleans.</p>
  *
- * <p><b>Common Use Cases:</b>
- * <ul>
- *   <li><b>Bit Vectors:</b> Representing sets of flags or binary states</li>
- *   <li><b>Boolean Logic:</b> Logical operations on collections of boolean values</li>
- *   <li><b>Binary Data Processing:</b> Handling streams of true/false values</li>
- *   <li><b>Feature Flags:</b> Managing application feature toggles and configurations</li>
- *   <li><b>Game Development:</b> Player states, collision detection, and game logic</li>
- *   <li><b>Data Analysis:</b> Boolean attributes in datasets and statistical analysis</li>
- *   <li><b>Filtering Operations:</b> Results of predicate evaluations on large datasets</li>
- *   <li><b>State Machines:</b> Boolean state tracking in finite state machines</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Creating and initializing boolean lists
- * BooleanList flags = BooleanList.of(true, false, true, false);
- * BooleanList empty = new BooleanList();
- * BooleanList withCapacity = new BooleanList(100);
- *
- * // Basic operations
- * flags.add(true);               // Append boolean value
- * boolean first = flags.get(0);  // Access by index: true
- * flags.set(1, true);            // Modify existing value
- *
- * // Boolean-specific operations
- * int trueCount = flags.frequency(true);    // Count true values
- * int falseCount = flags.frequency(false);  // Count false values
- * boolean hasTrue = flags.contains(true);   // Check for true values
- *
- * // Multiset-style occurrence operations
- * BooleanList set1 = BooleanList.of(true, false, true);
- * BooleanList set2 = BooleanList.of(false, true, true);
- * BooleanList common = set1.intersection(set2);       // multiset intersection (NOT element-wise AND)
- * BooleanList diff = set1.symmetricDifference(set2);  // multiset symmetric difference (NOT element-wise XOR)
- *
- * // Bulk operations
- * boolean[] array = {true, true, false, true};
- * flags.addAll(array);            // Add array elements
- * flags.replaceAll(true, false);  // Replace all true with false
- *
- * // Conversion operations
- * boolean[] primitiveArray = flags.toArray();  // To primitive array
- * List<Boolean> boxedList = flags.boxed();     // To boxed collection
+ * BooleanList flags = BooleanList.of(true, false, true, true);
+ * int enabled = flags.frequency(true);                  // 3
+ * BooleanList selected = flags.intersection(BooleanList.of(false, true));  // [true, false]
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
- * <ul>
- *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
- *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
- *   <li><b>Deletion:</b> O(1) for last element, O(n) for arbitrary position</li>
- *   <li><b>Search:</b> O(n) for contains/indexOf operations</li>
- *   <li><b>Occurrence Operations:</b> O(n) for intersection, difference, and symmetric difference</li>
- *   <li><b>Bulk Operations:</b> O(n) for addAll, removeAll, replaceAll</li>
- * </ul>
+ * <p>{@link #containsAll(BooleanList)} ignores duplicate counts.
+ * {@link #intersection(BooleanList)}, {@link #difference(BooleanList)} and
+ * {@link #symmetricDifference(BooleanList)} match occurrences one for one.</p>
  *
- * <p><b>Memory Efficiency:</b>
- * <ul>
- *   <li><b>Storage:</b> 1 bit per boolean value in theory, 1 byte per boolean in practice</li>
- *   <li><b>Overhead:</b> Minimal object header and length field overhead</li>
- *   <li><b>vs List&lt;Boolean&gt;:</b> Avoids per-element references and boxing operations</li>
- *   <li><b>Capacity Management:</b> 1.75x growth factor balances memory and performance</li>
- * </ul>
- *
- * <p><b>Boolean-Specific Operations:</b>
- * <ul>
- *   <li><b>Value Counting:</b> {@code frequency(boolean)} for true/false frequency</li>
- *   <li><b>Value Replacement:</b> {@code replaceAll(boolean, boolean)} for bulk updates</li>
- *   <li><b>Occurrence Operations:</b> Set operations work on matched occurrences, not element-wise boolean logic</li>
- *   <li><b>Filtering:</b> {@code removeIf(BooleanPredicate)} for conditional removal</li>
- * </ul>
- *
- * <p><b>Multiset-Style Set Operations</b> (these pair up occurrences; they are NOT element-wise boolean logic):
- * <ul>
- *   <li><b>{@code intersection()}:</b> occurrences present in both lists</li>
- *   <li><b>{@code symmetricDifference()}:</b> occurrences present in either list but not matched in the other</li>
- *   <li><b>{@code difference()}:</b> occurrences in the first list not matched in the second</li>
- * </ul>
- *
- * <p><b>Factory Methods:</b>
- * <ul>
- *   <li><b>{@code of(boolean...)}:</b> Create from varargs array</li>
- *   <li><b>{@code copyOf(boolean[])}:</b> Create defensive copy of array</li>
- *   <li><b>{@code repeat(boolean, int)}:</b> Create with repeated values</li>
- *   <li><b>{@code random(int)}:</b> Create with random boolean values</li>
- * </ul>
- *
- * <p><b>Conversion Methods:</b>
- * <ul>
- *   <li><b>{@code toArray()}:</b> Convert to primitive boolean array</li>
- *   <li><b>{@code boxed()}:</b> Convert to {@code List<Boolean>}</li>
- *   <li><b>{@code toCollection()}:</b> Convert to any Collection type</li>
- *   <li><b>{@code stream()}:</b> Convert to Stream for functional processing</li>
- * </ul>
- *
- * <p><b>Iteration and Streaming:</b>
- * <ul>
- *   <li><b>Iterator:</b> {@code BooleanIterator} for primitive iteration</li>
- *   <li><b>Streaming:</b> {@code stream()} for functional-style operations</li>
- *   <li><b>ForEach:</b> {@code forEach(BooleanConsumer)} for direct iteration</li>
- *   <li><b>Range Operations:</b> Iterate over specified index ranges</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b>
- * <ul>
- *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
- *   <li><b>External Synchronization:</b> Required for concurrent access</li>
- *   <li><b>Iterators:</b> Not fail-fast; concurrent modification yields undefined results</li>
- *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation, including through a shared backing array</li>
- * </ul>
- *
- * <p><b>Capacity Management:</b>
- * <ul>
- *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage; first growth allocates at least 10 elements</li>
- *   <li><b>Growth Strategy:</b> 1.75x expansion when capacity exceeded</li>
- *   <li><b>Manual Control:</b> specify the initial capacity via the {@code BooleanList(int)} constructor</li>
- *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
- * </ul>
- *
- * <p><b>Error Handling:</b>
- * <ul>
- *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
- *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
- *   <li><b>IllegalArgumentException:</b> For invalid method parameters</li>
- *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
- * </ul>
- *
- * <p><b>Serialization Support:</b>
- * <ul>
- *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
- *   <li><b>Version Compatibility:</b> Stable serialVersionUID</li>
- *   <li><b>Serialized Form:</b> A custom {@code writeObject} writes only the elements in
- *       {@code [0, size())}, so spare capacity is never emitted; {@code readObject} rejects a stream whose
- *       {@code size} does not fit its {@code elementData}</li>
- *   <li><b>Cross-Platform:</b> Platform-independent serialized format</li>
- * </ul>
- *
- * <p><b>Integration with Collections Framework:</b>
- * <ul>
- *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
- *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
- *   <li><b>Utility Integration:</b> Works with Collections utility methods via boxed()</li>
- *   <li><b>Stream API:</b> Integration via {@link #stream()}, which returns a boxed {@link Stream}{@code <Boolean>}</li>
- * </ul>
- *
- * <p><b>Comparison with Alternatives:</b>
- * <ul>
- *   <li><b>vs List&lt;Boolean&gt;:</b> Avoids boxing and per-element references</li>
- *   <li><b>vs boolean[]:</b> Dynamic sizing, rich API, set operations</li>
- *   <li><b>vs BitSet:</b> {@link java.util.BitSet} is more compact for large bit vectors; {@code BooleanList} focuses on list-style ordering and primitive-list APIs</li>
- *   <li><b>vs Collection&lt;Boolean&gt;:</b> Type safety, performance, boolean-specific operations</li>
- * </ul>
- *
- * <p><b>Best Practices:</b>
- * <ul>
- *   <li>Use {@code BooleanList} when working primarily with boolean primitives</li>
- *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
- *   <li>Use set operations for multiset-style occurrence logic; use explicit index-wise loops for element-wise boolean algebra</li>
- *   <li>Convert to boxed collections only when required for API compatibility</li>
- *   <li>Consider {@code BitSet} for very large boolean collections with sparse data</li>
- * </ul>
- *
- * <p><b>Performance Tips:</b>
- * <ul>
- *   <li>Pre-size lists with known capacity using the {@code BooleanList(int)} constructor</li>
- *   <li>Use bulk operations ({@code addAll}, {@code removeAll}) instead of loops</li>
- *   <li>Use {@code contains()} for existence checks; it delegates to {@code indexOf()}, so it costs no more</li>
- *   <li>Use {@code frequency()} instead of manual counting loops</li>
- * </ul>
- *
- * <p><b>Common Patterns:</b>
- * <ul>
- *   <li><b>Feature Flags:</b> {@code BooleanList features = BooleanList.repeat(false, flagCount);}</li>
- *   <li><b>Filtering Results:</b> {@code BooleanList matches = BooleanList.of(true, false, true); matches.removeIf(value -> !value);}</li>
- *   <li><b>Boolean Logic:</b> {@code result = set1.intersection(set2).contains(true);}</li>
- *   <li><b>State Tracking:</b> {@code states.set(index, newState); boolean current = states.get(index);}</li>
- * </ul>
- *
- * <p><b>Related Classes:</b>
- * <ul>
- *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
- *   <li><b>{@link java.util.BitSet}:</b> Alternative for bit manipulation operations</li>
- *   <li><b>{@link BooleanIterator}:</b> Specialized iterator for boolean primitives</li>
- *   <li><b>{@link java.util.List}:</b> Standard collection interface</li>
- * </ul>
- *
- * <p><b>Usage Examples: Boolean Logic Operations</b>
- * <pre>{@code
- * // Multiset-style operations on boolean values
- * BooleanList a = BooleanList.of(true, false, true, false);
- * BooleanList b = BooleanList.of(false, true, true, false);
- *
- * // Multiset-style intersection: pairs each element of a with one matching element of b
- * BooleanList and = a.intersection(b);   // returns [true, false, true, false]
- *
- * // Collect the distinct values occurring in either list (not positional OR)
- * BooleanList distinctValues = a.copy();
- * distinctValues.addAll(b);
- * distinctValues = distinctValues.distinct();   // returns [true, false]
- *
- * // Multiset-style symmetric difference: elements left over after pairing
- * BooleanList xor = a.symmetricDifference(b);   // returns [] (a and b have the same multiset of values)
- * }</pre>
+ * <p>This class is unsynchronized. Do not modify the list or a shared array while an
+ * iterator or stream is reading it. Iterators do not detect concurrent modifications.</p>
  *
  * @see PrimitiveList
  * @see BooleanIterator
+ * @see Stream
  * @see com.landawn.abacus.util.N
  * @see com.landawn.abacus.util.Array
  * @see com.landawn.abacus.util.Iterables
@@ -293,27 +92,21 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     private int size = 0;
 
     /**
-     * Constructs an empty BooleanList with an initial capacity of zero.
-     * The internal array will be allocated with a default capacity when the first element is added.
+     * Constructs an empty list with zero initial capacity. The backing array grows as needed.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = new BooleanList();
      * list.size();     // returns 0
      * list.isEmpty();  // returns true
      * }</pre>
-     *
      */
     public BooleanList() {
     }
 
     /**
-     * Constructs an empty BooleanList with the specified initial capacity.
+     * Constructs an empty list with the specified initial capacity.
+     * Reserving space in advance can reduce the number of array allocations.
      *
-     * <p>This constructor is useful when the approximate size of the list is known in advance,
-     * as it can help avoid multiple array reallocations during element additions.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = new BooleanList(100);
      * list.size();     // returns 0 (capacity does not affect size)
@@ -322,9 +115,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * new BooleanList(-1);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param initialCapacity the initial capacity of the list. Must be non-negative.
-     * @throws IllegalArgumentException if the specified initial capacity is negative.
-     * @throws OutOfMemoryError if the requested array size exceeds the maximum array size
+     * @param initialCapacity the number of elements the list can hold before it needs to grow
+     * @throws IllegalArgumentException if {@code initialCapacity} is negative
+     * @throws OutOfMemoryError if the backing array cannot be allocated
      */
     public BooleanList(final int initialCapacity) throws IllegalArgumentException, OutOfMemoryError {
         N.checkArgNotNegative(initialCapacity, cs.initialCapacity);
@@ -333,14 +126,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Constructs a BooleanList using the specified array as the element array for this list without copying.
-     * The list will use the provided array as its internal storage without copying,
-     * making this operation O(1) in time complexity.
+     * Constructs a list backed by {@code a} without copying it. The initial size is {@code a.length}.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(boolean[])} for an independent copy.
      *
-     * <p><b>Note:</b> The array is used directly without copying. Changes to its elements are shared
-     * until an operation, such as growth or trimming, replaces the list's backing array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * boolean[] arr = {true, false, true};
      * BooleanList list = new BooleanList(arr);
@@ -348,21 +137,19 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * list.get(0);  // returns true
      * }</pre>
      *
-     * @param a the array to be used as the element array for this list; must not be {@code null}
-     * @throws IllegalArgumentException if the specified array is {@code null}
+     * @param a the backing array
+     * @throws IllegalArgumentException if {@code a} is {@code null}
      */
     public BooleanList(final boolean[] a) throws IllegalArgumentException {
         this(N.checkArgNotNull(a, cs.a), a.length);
     }
 
     /**
-     * Constructs a BooleanList using the specified array as the element array for this list without copying.
-     * Only the first {@code size} elements of the array will be considered as part of the list.
+     * Constructs a list backed by {@code a} without copying it. Only the first {@code size}
+     * elements belong to the list. The remaining positions are available for future additions.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(boolean[])} for an independent copy.
      *
-     * <p><b>Note:</b> The array is used directly without copying. Changes to its elements are shared
-     * until an operation, such as growth or trimming, replaces the list's backing array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * boolean[] arr = {true, false, true, false};
      * BooleanList list = new BooleanList(arr, 2);
@@ -372,11 +159,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * new BooleanList(arr, 5);   // throws IndexOutOfBoundsException (size > array length)
      * }</pre>
      *
-     * @param a the array to be used as the element array for this list; must not be {@code null}
-     * @param size the number of elements in the list. Must be between 0 and the array length (inclusive).
-     * @throws IllegalArgumentException if the specified array is {@code null}
-     *         or if {@code size} is negative
-     * @throws IndexOutOfBoundsException if {@code size} is greater than the array length
+     * @param a the backing array
+     * @param size the initial number of elements
+     * @throws IllegalArgumentException if {@code a} is {@code null} or {@code size} is negative
+     * @throws IndexOutOfBoundsException if {@code size > a.length}
      */
     public BooleanList(final boolean[] a, final int size) throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(a, cs.a);
@@ -387,11 +173,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Creates a new BooleanList containing the specified elements. The specified array is used directly
-     * as the backing array without copying, so subsequent modifications to the array will affect the list.
-     * If the input array is {@code null}, an empty list is returned.
+     * Returns a list backed by the supplied array without copying it.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(boolean[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.size();  // returns 3
@@ -401,19 +186,20 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * BooleanList nullList = BooleanList.of((boolean[]) null);  // returns [] (null treated as empty)
      * }</pre>
      *
-     * @param a the array of elements to be included in the new list. Can be {@code null}.
-     * @return a new BooleanList containing the elements from the specified array, or an empty list if the array is {@code null}
+     * @param a the elements, or {@code null} for an empty list
+     * @return a new list containing the supplied elements in order
+     * @see #of(boolean[], int)
      */
     public static BooleanList of(final boolean... a) {
         return new BooleanList(N.nullToEmpty(a));
     }
 
     /**
-     * Creates a new BooleanList containing the first {@code size} elements of the specified array.
-     * The array is used directly as the backing array without copying for efficiency.
-     * If the input array is {@code null}, it is treated as an empty array.
+     * Returns a list backed by the supplied array, with the first {@code size} elements in the list.
+     * A {@code null} array has length zero for this operation.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(boolean[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * boolean[] arr = {true, false, true, false};
      * BooleanList list = BooleanList.of(arr, 3);
@@ -423,28 +209,21 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * BooleanList.of(arr, 5);   // throws IndexOutOfBoundsException (size > array length)
      * }</pre>
      *
-     * @param a the array of boolean values to be used as the backing array. Can be {@code null}.
-     * @param size the number of elements from the array to include in the list.
-     *             Must be between 0 and the array length (inclusive).
-     * @return a new BooleanList containing the first {@code size} elements of the specified array
+     * @param a the backing array, or {@code null} for an empty array
+     * @param size the initial number of elements
+     * @return a new list containing the first {@code size} elements
      * @throws IllegalArgumentException if {@code size} is negative
-     * @throws IndexOutOfBoundsException if {@code size} is greater than the array length
+     * @throws IndexOutOfBoundsException if {@code size} exceeds the length of the array
+     * @see #of(boolean...)
      */
     public static BooleanList of(final boolean[] a, final int size) throws IllegalArgumentException, IndexOutOfBoundsException {
-        N.checkFromIndexSize(0, size, N.len(a));
-
         return new BooleanList(N.nullToEmpty(a), size);
     }
 
     /**
-     * Creates a new BooleanList that is a copy of the specified array.
+     * Returns an independent copy of the array elements in their original order.
+     * Use {@link #of(boolean...)} to share storage with the array.
      *
-     * <p>Unlike {@link #of(boolean...)}, this method always creates a defensive copy of the input array,
-     * ensuring that modifications to the returned list do not affect the original array.</p>
-     *
-     * <p>If the input array is {@code null}, an empty list is returned.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * boolean[] arr = {true, false, true};
      * BooleanList list = BooleanList.copyOf(arr);
@@ -455,21 +234,18 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * BooleanList.copyOf(null);   // returns []
      * }</pre>
      *
-     * @param a the array to be copied. Can be {@code null}.
-     * @return a new BooleanList containing a copy of the elements from the specified array,
-     *         or an empty list if the array is {@code null}
+     * @param a the array to copy, or {@code null} for an empty list
+     * @return a new list containing the copied elements
+     * @see #copyOf(boolean[], int, int)
      */
     public static BooleanList copyOf(final boolean[] a) {
         return of(N.clone(a));
     }
 
     /**
-     * Creates a new BooleanList that is a copy of the specified range within the given array.
+     * Returns an independent copy of the elements in {@code a} from {@code fromIndex}
+     * (inclusive) to {@code toIndex} (exclusive). This overload requires a non-null array.
      *
-     * <p>This method creates a defensive copy of the elements in the range [fromIndex, toIndex),
-     * ensuring that modifications to the returned list do not affect the original array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * boolean[] arr = {true, false, true, false, true};
      * BooleanList list = BooleanList.copyOf(arr, 1, 4);
@@ -479,12 +255,13 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * BooleanList.copyOf(arr, 0, 10);   // throws IndexOutOfBoundsException (toIndex > array length)
      * }</pre>
      *
-     * @param a the array from which a range is to be copied; must not be {@code null}
-     * @param fromIndex the initial index of the range to be copied, inclusive.
-     * @param toIndex the final index of the range to be copied, exclusive.
-     * @return a new BooleanList containing a copy of the elements in the specified range
+     * @param a the array to copy from
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return a new list containing the selected elements in order
      * @throws IllegalArgumentException if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > a.length}
+     * @see #copyOf(boolean[])
      */
     public static BooleanList copyOf(final boolean[] a, final int fromIndex, final int toIndex) throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(a, cs.a);
@@ -493,40 +270,33 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Creates a new BooleanList with the specified element repeated a given number of times.
+     * Returns a new list containing {@code length} copies of {@code element}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.repeat(true, 5);   // returns [true, true, true, true, true]
      * }</pre>
      *
-     * @param element the boolean value to be repeated
-     * @param length the number of times to repeat the element. Must be non-negative.
-     * @return a new BooleanList containing the repeated elements
-     * @throws IllegalArgumentException if {@code length} is negative.
+     * @param element the value to repeat
+     * @param length the number of copies
+     * @return a list of the requested length, empty if {@code length} is zero
+     * @throws IllegalArgumentException if {@code length} is negative
      */
     public static BooleanList repeat(final boolean element, final int length) throws IllegalArgumentException {
         return of(Array.repeat(element, length));
     }
 
     /**
-     * Creates a new BooleanList with random boolean values.
+     * Returns a list of random {@code boolean} values with equal probability for {@code true} and {@code false}.
      *
-     * <p>Each element in the list has an equal probability of being {@code true} or {@code false}.
-     * The random values come from {@link java.util.concurrent.ThreadLocalRandom} (see below).</p>
+     * <p>Random values come from {@link ThreadLocalRandom#current()}. For applications
+     * that require unpredictable values, use {@link java.security.SecureRandom}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList randomList = BooleanList.random(10);   // returns list with 10 random boolean values
      * }</pre>
      *
-     * <p>Randomness comes from {@link java.util.concurrent.ThreadLocalRandom#current()}, the calling thread's
-     * generator, so concurrent callers do not contend. The values are <b>not</b> cryptographically secure;
-     * callers that need unpredictable values should use {@link java.security.SecureRandom} directly (for
-     * example, fill an array from it and wrap the array with {@code of(..)}).</p>
-     *
-     * @param length the number of random boolean values to generate. Must be non-negative.
-     * @return a new BooleanList containing random boolean values
+     * @param length the number of values to generate
+     * @return a new list of {@code length} random values
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static BooleanList random(final int length) throws NegativeArraySizeException {
@@ -551,19 +321,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns the internal array backing this list without creating a copy.
+     * {@inheritDoc}
      *
-     * <p><b>WARNING:</b> This method returns a direct reference to the internal array.
-     * Changes to elements are shared until the list replaces its backing array, for example during growth or trimming.
-     * The returned array may be larger than the list size; only elements from index 0
-     * to {@code size()-1} are valid list elements.</p>
-     *
-     * <p>This method is marked as {@code @Beta} and should be used with caution.</p>
-     *
-     * @return the internal boolean array backing this list
-     * @deprecated This method exposes the internal array representation and breaks encapsulation.
-     *             Use {@code toArray()} instead to get a safe copy of the elements. Direct access to
-     *             the internal array can lead to unintended modifications and inconsistent state.
+     * @deprecated Use {@link #toArray()} for an independent copy of the elements.
      */
     @Beta
     @Deprecated
@@ -573,9 +333,8 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns the element at the specified position in this list.
+     * Returns the element at {@code index}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.get(0);  // returns true
@@ -584,9 +343,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * list.get(3);   // throws IndexOutOfBoundsException
      * }</pre>
      *
-     * @param index the index of the element to return
-     * @return the element at the specified position in this list
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index >= size()})
+     * @param index the index of the element to read
+     * @return the element at the specified index
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      */
     public boolean get(final int index) throws IndexOutOfBoundsException { // NOSONAR
         rangeCheck(index);
@@ -595,9 +354,8 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Replaces the element at the specified position in this list with the specified element.
+     * Replaces the element at {@code index} and returns its previous value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * boolean old = list.set(1, true);  // returns false (the previous value); list is now [true, true, true]
@@ -607,9 +365,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * }</pre>
      *
      * @param index the index of the element to replace
-     * @param e the element to be stored at the specified position
-     * @return the element previously at the specified position
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index >= size()})
+     * @param e the new value
+     * @return the previous value at the specified index
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      */
     public boolean set(final int index, final boolean e) throws IndexOutOfBoundsException {
         rangeCheck(index);
@@ -622,24 +380,21 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Appends the specified element to the end of this list.
+     * Appends an element to this list in amortized constant time.
+     * If the backing array is full, the list copies its elements into a larger array.
      *
-     * <p>This method runs in amortized constant time. If the internal array needs to be
-     * resized to accommodate the new element, all existing elements will be copied to
-     * a new, larger array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false);
      * list.add(true);   // list is now [true, false, true]
      * list.add(false);  // list is now [true, false, true, false]
      *
      * BooleanList empty = new BooleanList();
-     * empty.add(true);   // list is now [true]
+     * empty.add(true);   // empty = [true]
      * }</pre>
      *
-     * @param e the element to be appended to this list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to append
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(int, boolean)
      */
     public void add(final boolean e) throws OutOfMemoryError {
         ensureCapacity(size + 1);
@@ -648,14 +403,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Inserts the specified element at the specified position in this list.
-     * Shifts the element currently at that position (if any) and any subsequent
-     * elements to the right (adds one to their indices).
+     * Inserts an element at {@code index}, shifting subsequent elements one position to the right.
+     * An index of {@code size()} appends the element.
      *
-     * <p>This method runs in linear time in the worst case (when inserting at the beginning
-     * of the list), as it may need to shift all existing elements.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.add(1, false);  // list is now [true, false, false, true]
@@ -665,10 +415,11 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * list.add(100, true);   // throws IndexOutOfBoundsException (index > size)
      * }</pre>
      *
-     * @param index the index at which the specified element is to be inserted
-     * @param e the element to be inserted
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index > size()})
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param index the insertion index, from zero through {@code size()}
+     * @param e the element to insert
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index > size()}
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(boolean)
      */
     public void add(final int index, final boolean e) throws IndexOutOfBoundsException, OutOfMemoryError {
         rangeCheckForAdd(index);
@@ -687,55 +438,25 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Appends all elements from the specified BooleanList to the end of this list,
-     * in the order that they appear in the specified list.
+     * {@inheritDoc}
      *
-     * <p>This method runs in linear time with respect to the size of the specified list.</p>
-     *
-     * @param c the BooleanList containing elements to be added to this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if the
-     *         specified list was not empty); {@code false} otherwise
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * list.addAll(BooleanList.of(true, false));  // list is now [false, true, true, false]
+     * }</pre>
      */
     @Override
     public boolean addAll(final BooleanList c) throws OutOfMemoryError {
-        if (N.isEmpty(c)) {
-            return false;
-        }
-
-        final int numNew = c.size();
-
-        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        ensureCapacity((int) newSizeLong);
-
-        N.copy(c.elementData, 0, elementData, size, numNew);
-
-        size += numNew;
-
-        return true;
+        return addAll(size, c);
     }
 
     /**
-     * Inserts all elements from the specified BooleanList into this list, starting at
-     * the specified position. Shifts the element currently at that position (if any)
-     * and any subsequent elements to the right (increases their indices).
+     * {@inheritDoc}
      *
-     * <p>The behavior is undefined if the specified list is modified during the operation.</p>
-     *
-     * @param index the index at which to insert the first element from the specified list
-     * @param c the BooleanList containing elements to be added to this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if the
-     *         specified list was not empty); {@code false} otherwise
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index > size()})
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * list.addAll(1, BooleanList.of(true, false));  // list is now [false, true, false, true]
+     * }</pre>
      */
     @Override
     public boolean addAll(final int index, final BooleanList c) throws IndexOutOfBoundsException, OutOfMemoryError {
@@ -745,72 +466,30 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return false;
         }
 
-        final int numNew = c.size();
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int numMoved = size - index;
-
-        if (elementData.length < newSize) {
-            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
-
-            if (index > 0) {
-                N.copy(elementData, 0, newData, 0, index);
-            }
-
-            N.copy(c.elementData, 0, newData, index, numNew);
-
-            if (numMoved > 0) {
-                N.copy(elementData, index, newData, index + numNew, numMoved);
-            }
-
-            elementData = newData;
-        } else {
-            if (numMoved > 0) {
-                N.copy(elementData, index, elementData, index + numNew, numMoved);
-            }
-
-            N.copy(c.elementData, 0, elementData, index, numNew);
-        }
-
-        size = newSize;
-
+        replaceRangeInternal(index, index, c.elementData, c.size);
         return true;
     }
 
     /**
-     * Appends all elements from the specified array to the end of this list,
-     * in the order that they appear in the array.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code addAll(size(), a)}.</p>
-     *
-     * @param a the array containing elements to be added to this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if the
-     *         array was not empty); {@code false} otherwise
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * list.addAll(new boolean[] {true, false});  // list is now [false, true, true, false]
+     * }</pre>
      */
     @Override
     public boolean addAll(final boolean[] a) throws OutOfMemoryError {
-        return addAll(size(), a);
+        return addAll(size, a);
     }
 
     /**
-     * Inserts all elements from the specified array into this list, starting at
-     * the specified position. Shifts the element currently at that position (if any)
-     * and any subsequent elements to the right (increases their indices).
+     * {@inheritDoc}
      *
-     * @param index the index at which to insert the first element from the specified array
-     * @param a the array containing elements to be added to this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if the
-     *         array was not empty); {@code false} otherwise
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index > size()})
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * list.addAll(1, new boolean[] {true, false});  // list is now [false, true, false, true]
+     * }</pre>
      */
     @Override
     public boolean addAll(final int index, final boolean[] a) throws IndexOutOfBoundsException, OutOfMemoryError {
@@ -820,69 +499,23 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return false;
         }
 
-        final int numNew = a.length;
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int numMoved = size - index;
-
-        if (elementData.length < newSize) {
-            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
-
-            if (index > 0) {
-                N.copy(elementData, 0, newData, 0, index);
-            }
-
-            N.copy(a, 0, newData, index, numNew);
-
-            if (numMoved > 0) {
-                N.copy(elementData, index, newData, index + numNew, numMoved);
-            }
-
-            elementData = newData;
-        } else {
-            if (numMoved > 0) {
-                N.copy(elementData, index, elementData, index + numNew, numMoved);
-            }
-
-            N.copy(a, 0, elementData, index, numNew);
-        }
-
-        size = newSize;
-
+        replaceRangeInternal(index, index, a, a.length);
         return true;
     }
 
     /**
-     * @throws IndexOutOfBoundsException if {@code index < 0} or {@code index > size()}
-     */
-    private void rangeCheckForAdd(final int index) throws IndexOutOfBoundsException {
-        if (index > size || index < 0) {
-            throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
-        }
-    }
-
-    /**
-     * Removes the first occurrence of the specified element from this list, if it is present.
-     * If the list does not contain the element, it is unchanged.
+     * Removes the first occurrence of {@code e}, if present. Use {@link #removeAt(int)}
+     * to remove an element by index.
      *
-     * <p>This method runs in linear time, as it may need to search through the entire list.</p>
-     * <p><b>Note:</b> This method removes by value. To remove by index, use {@link #removeAt(int)}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList flags = BooleanList.of(true, false, true, false);
-     * boolean removed = flags.remove(true);       // returns true, list is now [false, true, false]
-     * boolean removedAgain = flags.remove(true);  // returns true, list is now [false, false]
+     * boolean removed = flags.remove(true);       // returns true, flags = [false, true, false]
+     * boolean removedAgain = flags.remove(true);  // returns true, flags = [false, false]
      * }</pre>
      *
-     * @param e the element to be removed from this list, if present
-     * @return {@code true} if this list contained the specified element (and it was removed);
-     *         {@code false} otherwise
+     * @param e the value to remove
+     * @return {@code true} if an occurrence was removed, {@code false} otherwise
+     * @see #removeAllOccurrences(boolean)
      */
     public boolean remove(final boolean e) {
         for (int i = 0; i < size; i++) {
@@ -898,20 +531,16 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes all occurrences of the specified element from this list.
-     * The list is compacted after removal, maintaining the relative order of remaining elements.
+     * Removes every occurrence of {@code e}, preserving the order of the remaining elements.
      *
-     * <p>This method runs in linear time and performs at most one pass through the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false, true);
      * list.removeAllOccurrences(true);   // list is now [false, false]
      * }</pre>
      *
-     * @param e the element to be removed from this list
-     * @return {@code true} if this list was modified (i.e., at least one element was removed);
-     *         {@code false} otherwise
+     * @param e the value to remove
+     * @return {@code true} if any occurrences were removed, {@code false} otherwise
+     * @see #remove(boolean)
      */
     public boolean removeAllOccurrences(final boolean e) {
         int w = indexOf(e);
@@ -950,15 +579,15 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes from this list all of its elements that are contained in the specified BooleanList.
+     * {@inheritDoc}
      *
-     * <p>This method runs in O(n + m) time, where n is the size of this list and m is the size of
-     * the specified list, and allocates no temporary collection.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * list.removeAll(BooleanList.of(false));  // list is now [true]
+     * }</pre>
      *
-     * @param c the BooleanList containing elements to be removed from this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list was modified as a result of the call;
-     *         {@code false} otherwise
+     * @see #difference(BooleanList)
+     * @see #retainAll(BooleanList)
      */
     @Override
     public boolean removeAll(final BooleanList c) {
@@ -970,14 +599,15 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes from this list all of its elements that are contained in the specified array.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code removeAll(BooleanList.of(a))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * list.removeAll(new boolean[] {false});  // list is now [true]
+     * }</pre>
      *
-     * @param a the array containing elements to be removed from this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list was modified as a result of the call;
-     *         {@code false} otherwise
+     * @see #difference(boolean[])
+     * @see #retainAll(boolean[])
      */
     @Override
     public boolean removeAll(final boolean[] a) {
@@ -989,30 +619,26 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes all elements from this list that satisfy the given predicate.
+     * Removes all elements that satisfy {@code p}, preserving the order of the remaining elements.
+     * The predicate runs once per element in list order before any elements are moved.
+     * If it throws, this method leaves the list unchanged.
      *
-     * <p>Elements are tested in order, and those for which the predicate returns {@code true}
-     * are removed. The relative order of retained elements is preserved.</p>
+     * <p>The predicate must not modify the list. This method allocates a temporary bitmap
+     * only when more than 64 elements follow the first match.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * list.removeIf(b -> b);   // removes all true values, list is now [false, false]
      * }</pre>
      *
-     * <p>The list is left unchanged if {@code p} throws: no element is moved until every
-     * {@code p.test(..)} call has returned. Nothing is allocated when no element matches.</p>
-     *
-     * @param p the predicate which returns {@code true} for elements to be removed.
-     * @return {@code true} if any elements were removed; {@code false} otherwise
-     * @throws IllegalArgumentException if {@code p} is {@code null}.
+     * @param p the predicate that selects elements to remove
+     * @return {@code true} if any elements were removed, {@code false} otherwise
+     * @throws IllegalArgumentException if {@code p} is {@code null}
+     * @see #replaceIf(BooleanPredicate, boolean)
      */
     public boolean removeIf(final BooleanPredicate p) throws IllegalArgumentException {
         N.checkArgNotNull(p, cs.p);
 
-        // Split into locate-then-compact so the list is left untouched if the predicate throws:
-        // no element is moved until every p.test(..) call has returned. Nothing is allocated
-        // unless at least one element matches, and the marker set costs one bit per element.
         int first = 0;
 
         while (first < size && !p.test(elementData[first])) {
@@ -1023,21 +649,38 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return false;
         }
 
-        // bit k of removed[] corresponds to element (first + k); bit 0 is the match just found
-        final long[] removed = new long[((size - first) >> 6) + 1];
-        removed[0] |= 1L;
-
-        for (int i = first + 1; i < size; i++) {
-            if (p.test(elementData[i])) {
-                removed[(i - first) >> 6] |= 1L << (i - first);
-            }
-        }
-
+        // The first match is already known. Only the suffix needs to be marked before compaction.
+        final int start = first + 1;
+        final int remaining = size - start;
         int w = first;
 
-        for (int i = first + 1; i < size; i++) {
-            if ((removed[(i - first) >> 6] & (1L << (i - first))) == 0) {
-                elementData[w++] = elementData[i];
+        if (remaining <= Long.SIZE) {
+            long kept = 0;
+
+            for (int i = 0; i < remaining; i++) {
+                if (!p.test(elementData[start + i])) {
+                    kept |= 1L << i;
+                }
+            }
+
+            // Visit set bits in encounter order. The write cursor stays behind every unread element.
+            while (kept != 0) {
+                elementData[w++] = elementData[start + Long.numberOfTrailingZeros(kept)];
+                kept &= kept - 1;
+            }
+        } else {
+            final long[] removed = new long[((remaining - 1) >>> 6) + 1];
+
+            for (int i = 0; i < remaining; i++) {
+                if (p.test(elementData[start + i])) {
+                    removed[i >>> 6] |= 1L << i;
+                }
+            }
+
+            for (int i = 0; i < remaining; i++) {
+                if ((removed[i >>> 6] & (1L << i)) == 0) {
+                    elementData[w++] = elementData[start + i];
+                }
             }
         }
 
@@ -1048,19 +691,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes duplicate elements from this list, keeping only distinct values.
+     * {@inheritDoc}
      *
-     * <p>For boolean lists, this method will result in a list containing at most two elements:
-     * one {@code true} and one {@code false}, preserving their first occurrence order.</p>
+     * <p>At most two elements remain.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list = BooleanList.of(true, false, true, false, true);
-     * list.removeDuplicates();   // list is now [true, false]
+     * BooleanList list = BooleanList.of(true, false, true, false);
+     * list.removeDuplicates();  // list is now [true, false]
      * }</pre>
-     *
-     * @return {@code true} if the list was modified (i.e., duplicates were removed);
-     *         {@code false} if the list already contained only distinct values
      */
     @Override
     public boolean removeDuplicates() {
@@ -1092,20 +730,15 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Retains only the elements in this list that are contained in the specified BooleanList.
-     * In other words, removes from this list all of its elements that are not contained
-     * in the specified list.
+     * {@inheritDoc}
      *
-     * <p>This method runs in O(n + m) time, where n is the size of this list and m is the size of
-     * the specified list, and allocates no temporary collection.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * list.retainAll(BooleanList.of(false));  // list is now [false, false]
+     * }</pre>
      *
-     * <p><b>Note:</b> If {@code c} is {@code null} or empty, all elements of this list are removed
-     * (the list is cleared), because no elements can be retained.</p>
-     *
-     * @param c the BooleanList containing elements to be retained in this list.
-     *          If {@code null} or empty, all elements of this list are removed
-     * @return {@code true} if this list was modified as a result of the call;
-     *         {@code false} otherwise
+     * @see #intersection(BooleanList)
+     * @see #removeAll(BooleanList)
      */
     @Override
     public boolean retainAll(final BooleanList c) {
@@ -1119,19 +752,15 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Retains only the elements in this list that are contained in the specified array.
-     * In other words, removes from this list all of its elements that are not contained
-     * in the specified array.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code retainAll(BooleanList.of(a))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * list.retainAll(new boolean[] {false});  // list is now [false, false]
+     * }</pre>
      *
-     * <p><b>Note:</b> If {@code a} is {@code null} or empty, all elements of this list are removed
-     * (the list is cleared), because no elements can be retained.</p>
-     *
-     * @param a the array containing elements to be retained in this list.
-     *          If {@code null} or empty, all elements of this list are removed
-     * @return {@code true} if this list was modified as a result of the call;
-     *         {@code false} otherwise
+     * @see #intersection(boolean[])
+     * @see #removeAll(boolean[])
      */
     @Override
     public boolean retainAll(final boolean[] a) {
@@ -1144,11 +773,18 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         return retainAll(BooleanList.of(a));
     }
 
+    // Check whether the shorter list is a prefix of the longer one. Two views of
+    // the same array always qualify because both start at index zero.
+    private boolean prefixMatches(final BooleanList other) {
+        final int length = Math.min(size, other.size);
+        return elementData == other.elementData || Arrays.equals(elementData, 0, length, other.elementData, 0, length);
+    }
+
     /**
-     * Performs a batch removal operation based on the specified collection and complement flag.
+     * Filters this list in place using membership in {@code c}, preserving the order of the retained elements.
      *
-     * @param c the collection of elements to check against
-     * @param complement if {@code true}, retain elements in c; if {@code false}, remove elements in c
+     * @param c the list of values to test for membership
+     * @param complement {@code true} to keep matches, {@code false} to remove matches
      * @return the number of elements removed
      */
     private int batchRemove(final BooleanList c, final boolean complement) {
@@ -1156,7 +792,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return 0;
         }
 
-        if (this == c) {
+        // Avoid prefixMatches(c) here: an Arrays.equals scan would degrade O(1)-expected mixed
+        // boolean checks to O(n). Shared backing arrays always match on [0, size) from index 0.
+        if (size <= c.size && elementData == c.elementData) {
             if (complement) {
                 return 0;
             }
@@ -1186,12 +824,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes and returns the element at the specified index.
+     * Removes and returns the element at {@code index}, shifting subsequent elements
+     * one position to the left. Use {@link #remove(boolean)} to remove an element by value.
      *
-     * <p>This is the preferred index-based removal method.
-     * Unlike {@link #remove(boolean)}, this method removes by index, not by value.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * boolean removed = list.removeAt(1);  // returns false; list is now [true, true, false]
@@ -1200,12 +835,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * list.removeAt(5);                     // throws IndexOutOfBoundsException
      * }</pre>
      *
-     * <p><b>Note:</b> this single-index form returns the removed {@code boolean} value; the multi-index
-     * {@link #removeAllAt(int...)} form removes several elements in place and returns {@code void}.</p>
-     *
      * @param index the index of the element to remove
      * @return the removed element
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index >= size()})
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      * @see #removeAllAt(int...)
      */
     public boolean removeAt(final int index) throws IndexOutOfBoundsException {
@@ -1219,27 +851,13 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes the elements at the specified positions from this list.
-     * The indices array does not need to be sorted and may contain duplicates;
-     * the relative order of the remaining elements is preserved.
+     * {@inheritDoc}
      *
-     * <p>This method is more efficient than removing elements one by one when multiple
-     * elements need to be removed.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list = BooleanList.of(true, false, true, false, true);
-     * list.removeAllAt(1, 3);   // removes elements at indices 1 and 3
-     * // list is now [true, true, true]
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.removeAllAt(3, 1, 1);  // list is now [false, false]
      * }</pre>
      *
-     * <p><b>Note:</b> this multi-index form removes several elements in place and returns {@code void}; the
-     * single-index {@link #removeAt(int)} form returns the removed {@code boolean} value.</p>
-     *
-     * @param indices the indices of elements to be removed. Duplicate indices are allowed
-     *                and will be handled appropriately.
-     *                If {@code null} or empty, this list remains unchanged
-     * @throws IndexOutOfBoundsException if any index is out of range ({@code index < 0 || index >= size()})
      * @see #removeAt(int)
      */
     @Override
@@ -1254,22 +872,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes a range of elements from this list.
-     * The removal range is from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
+     * {@inheritDoc}
      *
-     * <p>Shifts any subsequent elements to the left (reduces their indices by
-     * {@code toIndex - fromIndex}).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list = BooleanList.of(true, false, true, false, true);
-     * list.removeRange(1, 4);   // removes elements at indices 1, 2, and 3
-     * // list is now [true, true]
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.removeRange(1, 3);  // list is now [false, true]
      * }</pre>
-     *
-     * @param fromIndex the index of the first element to be removed (inclusive)
-     * @param toIndex the index after the last element to be removed (exclusive)
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
      */
     @Override
     public void removeRange(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -1292,24 +900,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Moves a range of elements within this list to a new position.
-     * The elements from fromIndex (inclusive) to toIndex (exclusive) are moved
-     * so that the element originally at fromIndex will be at newPositionAfterMove.
-     * Other elements are shifted as necessary to accommodate the move.
+     * {@inheritDoc}
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list = BooleanList.of(true, false, true, false, true);
-     * list.moveRange(1, 3, 2);   // moves elements at indices 1-2 to start at index 2
-     * // list is now [true, false, false, true, true]
+     * BooleanList list = BooleanList.of(false, false, true, true);
+     * list.moveRange(0, 2, 2);  // list is now [true, true, false, false]
      * }</pre>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to be moved
-     * @param toIndex the ending index (exclusive) of the range to be moved
-     * @param newPositionAfterMove the zero-based index where the first element of the range will be placed after the move;
-     *      must be between 0 and size() - lengthOfRange, inclusive.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}, or if
-     *         {@code newPositionAfterMove < 0} or {@code newPositionAfterMove > size() - (toIndex - fromIndex)}
      */
     @Override
     public void moveRange(final int fromIndex, final int toIndex, final int newPositionAfterMove) throws IndexOutOfBoundsException {
@@ -1319,155 +915,80 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Replaces a range of elements in this list with the elements from the specified BooleanList.
-     * The range to be replaced is from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
+     * {@inheritDoc}
      *
-     * <p>If the replacement list has a different size than the range being replaced,
-     * the list will be resized accordingly, and subsequent elements will be shifted.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list = BooleanList.of(true, false, true, false, true);
-     * BooleanList replacement = BooleanList.of(false, false);
-     * list.replaceRange(1, 4, replacement);
-     * // list is now [true, false, false, true]
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.replaceRange(1, 3, BooleanList.of(false));  // list is now [false, false, true]
      * }</pre>
-     *
-     * @param fromIndex the index of the first element to be replaced (inclusive)
-     * @param toIndex the index after the last element to be replaced (exclusive)
-     * @param replacement the BooleanList whose elements will replace the specified range. Can be
-     *                    {@code null} or empty, in which case the range is simply removed
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws OutOfMemoryError if the resulting size would exceed the maximum supported array size
      */
     @Override
     public void replaceRange(final int fromIndex, final int toIndex, final BooleanList replacement) throws IndexOutOfBoundsException, OutOfMemoryError {
-        N.checkFromToIndex(fromIndex, toIndex, size());
-
         if (N.isEmpty(replacement)) {
             removeRange(fromIndex, toIndex);
             return;
         }
 
-        final int size = this.size;//NOSONAR
-        // Use long arithmetic to prevent integer overflow
-        final long newSizeLong = (long) size - (long) (toIndex - fromIndex) + replacement.size();
-
-        if (newSizeLong < 0 || newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int repLen = replacement.size();
-
-        if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
-            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
-
-            if (fromIndex > 0) {
-                N.copy(elementData, 0, newData, 0, fromIndex);
-            }
-
-            N.copy(replacement.elementData, 0, newData, fromIndex, repLen);
-
-            if (toIndex < size) {
-                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
-            }
-
-            elementData = newData;
-        } else {
-            if (toIndex - fromIndex != repLen && toIndex != size) {
-                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
-            }
-
-            N.copy(replacement.elementData, 0, elementData, fromIndex, repLen);
-
-            if (newSize < size) {
-                N.fill(elementData, newSize, size, false);
-            }
-        }
-
-        this.size = newSize;
+        checkFromToIndex(fromIndex, toIndex);
+        replaceRangeInternal(fromIndex, toIndex, replacement.elementData, replacement.size);
     }
 
     /**
-     * Replaces a range of elements in this list with the elements from the specified array.
-     * The range to be replaced is from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code replaceRange(fromIndex, toIndex, BooleanList.of(replacement))}.</p>
-     *
-     * @param fromIndex the index of the first element to be replaced (inclusive)
-     * @param toIndex the index after the last element to be replaced (exclusive)
-     * @param replacement the array whose elements will replace the specified range. Can be
-     *                    {@code null} or empty, in which case the range is simply removed
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws OutOfMemoryError if the resulting size would exceed the maximum supported array size
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.replaceRange(1, 3, new boolean[] {false});  // list is now [false, false, true]
+     * }</pre>
      */
     @Override
     public void replaceRange(final int fromIndex, final int toIndex, final boolean[] replacement) throws IndexOutOfBoundsException, OutOfMemoryError {
-        N.checkFromToIndex(fromIndex, toIndex, size());
-
         if (N.isEmpty(replacement)) {
             removeRange(fromIndex, toIndex);
             return;
         }
 
-        final int size = this.size;//NOSONAR
-        // Use long arithmetic to prevent integer overflow
-        final long newSizeLong = (long) size - (long) (toIndex - fromIndex) + replacement.length;
+        checkFromToIndex(fromIndex, toIndex);
+        replaceRangeInternal(fromIndex, toIndex, replacement, replacement.length);
+    }
 
-        if (newSizeLong < 0 || newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+    private void replaceRangeInternal(final int fromIndex, final int toIndex, final boolean[] replacement, final int replacementSize) {
+        final int newSize = checkedCapacity((long) size - (toIndex - fromIndex) + replacementSize);
+        final boolean[] dest = newSize > elementData.length ? new boolean[calNewCapacity(newSize, elementData.length)] : elementData;
+
+        if (dest != elementData && fromIndex > 0) {
+            System.arraycopy(elementData, 0, dest, 0, fromIndex);
         }
 
-        final int newSize = (int) newSizeLong;
-        final int repLen = replacement.length;
-
-        if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
-            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
-
-            if (fromIndex > 0) {
-                N.copy(elementData, 0, newData, 0, fromIndex);
-            }
-
-            N.copy(replacement, 0, newData, fromIndex, repLen);
-
-            if (toIndex < size) {
-                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
-            }
-
-            elementData = newData;
-        } else {
-            if (toIndex - fromIndex != repLen && toIndex != size) {
-                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
-            }
-
-            N.copy(replacement, 0, elementData, fromIndex, repLen);
-
-            if (newSize < size) {
-                N.fill(elementData, newSize, size, false);
-            }
+        // Move the suffix first. Its destination starts beyond the replacement's source prefix
+        // even for a self-insertion or another list sharing this array.
+        if (toIndex < size && (dest != elementData || newSize != size)) {
+            System.arraycopy(elementData, toIndex, dest, fromIndex + replacementSize, size - toIndex);
         }
 
-        this.size = newSize;
+        System.arraycopy(replacement, 0, dest, fromIndex, replacementSize);
+
+        if (newSize < size) {
+            N.fill(dest, newSize, size, false);
+        }
+
+        elementData = dest;
+        size = newSize;
     }
 
     /**
-     * Replaces all occurrences of the specified value with the new value in this list.
+     * Replaces every occurrence of {@code oldVal} with {@code newVal}.
      *
-     * <p>This method runs in linear time, making a single pass through the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * int count = list.replaceAll(true, false);   // returns 2
      * // list is now [false, false, false, false]
      * }</pre>
      *
-     * @param oldVal the value to be replaced
-     * @param newVal the value to replace {@code oldVal}
-     * @return the number of elements that were replaced
+     * @param oldVal the value to find
+     * @param newVal the replacement value
+     * @return the number of matches, even if the old and new values compare equal
+     * @see #replaceIf(BooleanPredicate, boolean)
      */
     public int replaceAll(final boolean oldVal, final boolean newVal) {
         if (size() == 0) {
@@ -1492,19 +1013,17 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Replaces each element of this list with the result of applying the operator to that element.
+     * Replaces each element with the result of applying {@code operator} to it in list order.
+     * If the operator throws, earlier replacements remain in the list.
      *
-     * <p>This method runs in linear time, applying the operator to each element exactly once.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * list.replaceAll(b -> !b);   // negates all values
      * // list is now [false, true, false, true]
      * }</pre>
      *
-     * @param operator the operator to apply to each element.
-     * @throws IllegalArgumentException if {@code operator} is {@code null}.
+     * @param operator the function applied to each element
+     * @throws IllegalArgumentException if {@code operator} is {@code null}
      */
     public void replaceAll(final BooleanUnaryOperator operator) throws IllegalArgumentException {
         N.checkArgNotNull(operator, cs.operator);
@@ -1515,22 +1034,23 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Replaces all elements that satisfy the given predicate with the specified new value.
+     * Replaces each element that satisfies {@code predicate} with {@code newValue}.
+     * Elements are tested and replaced in list order. If the predicate throws, earlier
+     * replacements remain in the list.
      *
-     * <p>This method runs in linear time, testing each element against the predicate
-     * and replacing those that match.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * boolean modified = list.replaceIf(b -> b, false);   // replace all true with false
      * // list is now [false, false, false, false], modified is true
      * }</pre>
      *
-     * @param predicate the predicate to test each element.
-     * @param newValue the value to replace matching elements with
-     * @return {@code true} if at least one element was replaced; {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate that selects elements to replace
+     * @param newValue the replacement value
+     * @return {@code true} if any element matched, even if its value was already {@code newValue},
+     *         {@code false} otherwise
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @see #removeIf(BooleanPredicate)
+     * @see #replaceAll(boolean, boolean)
      */
     public boolean replaceIf(final BooleanPredicate predicate, final boolean newValue) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -1549,42 +1069,39 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Replaces all elements in this list with the specified value.
+     * Replaces every element in this list with {@code value} without changing the size.
      *
-     * <p>This method is equivalent to {@code fill(0, size(), value)}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.fill(false);  // list is now [false, false, false]
      * list.fill(true);   // list is now [true, true, true]
      *
      * BooleanList empty = new BooleanList();
-     * empty.fill(true);   // list is still [] (no elements to fill)
+     * empty.fill(true);   // empty is still [] (no elements to fill)
      * }</pre>
      *
-     * @param value the value to be stored in all elements of the list
+     * @param value the value to store
+     * @see #fill(int, int, boolean)
      */
     public void fill(final boolean value) {
         fill(0, size(), value);
     }
 
     /**
-     * Replaces each element in the specified range of this list with the specified value.
-     * The range to be filled extends from {@code fromIndex} (inclusive) to
-     * {@code toIndex} (exclusive).
+     * Replaces every element in {@code [fromIndex, toIndex)} with {@code value}.
+     * Elements outside the range are unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, true, true, true, true);
      * list.fill(1, 4, false);
      * // list is now [true, false, false, false, true]
      * }</pre>
      *
-     * @param fromIndex the index of the first element (inclusive) to be filled with the specified value
-     * @param toIndex the index after the last element (exclusive) to be filled with the specified value
-     * @param value the value to be stored in the specified range of elements
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @param value the value to store
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #fill(boolean)
      */
     public void fill(final int fromIndex, final int toIndex, final boolean value) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -1593,13 +1110,8 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns {@code true} if this list contains the specified element.
-     * More formally, returns {@code true} if and only if this list contains
-     * at least one element {@code e} such that {@code e == valueToFind}.
+     * Returns {@code true} if this list contains {@code valueToFind}.
      *
-     * <p>This method performs a linear search through the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, true, true);
      * list.contains(true);   // returns true
@@ -1609,69 +1121,66 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.contains(true);   // returns false
      * }</pre>
      *
-     * @param valueToFind the element whose presence in this list is to be tested
-     * @return {@code true} if this list contains the specified element, {@code false} otherwise
+     * @param valueToFind the value to search for
+     * @return {@code true} if the value occurs at least once, {@code false} otherwise
+     * @see #indexOf(boolean)
      */
     public boolean contains(final boolean valueToFind) {
         return indexOf(valueToFind) >= 0;
     }
 
     /**
-     * Returns {@code true} if this list contains any of the elements in the specified BooleanList.
+     * {@inheritDoc}
      *
-     * <p>This method runs in O(n + m) time in the worst case, where n is the size of this list
-     * and m is the size of the specified list.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, false);
+     * list.containsAny(BooleanList.of(true, false));  // true
+     * }</pre>
      *
-     * @param c the BooleanList to be checked for containment in this list.
-     *          If {@code null} or empty, {@code false} is returned
-     * @return {@code true} if this list contains any of the elements in the specified list;
-     *         {@code false} otherwise
+     * @see #disjoint(BooleanList)
      */
     @Override
     public boolean containsAny(final BooleanList c) {
-        if (isEmpty() || N.isEmpty(c)) {
-            return false;
-        }
-
         return !disjoint(c);
     }
 
     /**
-     * Returns {@code true} if this list contains any of the elements in the specified array.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code containsAny(BooleanList.of(a))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, false);
+     * list.containsAny(new boolean[] {true, false});  // true
+     * }</pre>
      *
-     * @param a the array to be checked for containment in this list.
-     *          If {@code null} or empty, {@code false} is returned
-     * @return {@code true} if this list contains any of the elements in the specified array;
-     *         {@code false} otherwise
+     * @see #disjoint(boolean[])
      */
     @Override
     public boolean containsAny(final boolean[] a) {
-        if (isEmpty() || N.isEmpty(a)) {
-            return false;
-        }
-
         return !disjoint(a);
     }
 
     /**
-     * Returns {@code true} if this list contains all of the elements in the specified BooleanList.
+     * {@inheritDoc}
      *
-     * <p>This method runs in O(n + m) time in the worst case, where n is the size of this list
-     * and m is the size of the specified list, and allocates no temporary collection.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * list.containsAll(BooleanList.of(false, false));  // true
+     * }</pre>
      *
-     * @param c the BooleanList to be checked for containment in this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list contains all of the elements in the specified list;
-     *         {@code false} otherwise
+     * @see #containsAny(BooleanList)
      */
     @Override
     public boolean containsAll(final BooleanList c) {
-        if (N.isEmpty(c) || c == this) {
+        // Avoid prefixMatches(c) here: an Arrays.equals scan would degrade O(1)-expected mixed
+        // boolean membership checks to O(n).
+        if (N.isEmpty(c) || (size >= c.size && elementData == c.elementData)) {
             return true;
         } else if (isEmpty()) {
             return false;
+        } else if (size <= c.size) {
+            // A mixed receiver contains every possible value, even for a much larger argument.
+            final boolean first = elementData[0];
+            return indexOf(!first, 1) >= 0 || c.indexOf(!first) < 0;
         }
 
         final boolean first = c.elementData[0];
@@ -1679,14 +1188,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns {@code true} if this list contains all of the elements in the specified array.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code containsAll(BooleanList.of(a))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * list.containsAll(new boolean[] {false, false});  // true
+     * }</pre>
      *
-     * @param a the array to be checked for containment in this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list contains all of the elements in the specified array;
-     *         {@code false} otherwise
+     * @see #containsAny(boolean[])
      */
     @Override
     public boolean containsAll(final boolean[] a) {
@@ -1700,15 +1209,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns {@code true} if this list and the specified BooleanList have no elements in common.
+     * {@inheritDoc}
      *
-     * <p>Two lists are disjoint if they share no common elements. Empty lists are disjoint
-     * with all lists, including other empty lists.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, false);
+     * list.disjoint(BooleanList.of(true));  // true
+     * }</pre>
      *
-     * @param c the BooleanList to be checked for disjointness with this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list and the specified list have no elements in common;
-     *         {@code false} otherwise
+     * @see #containsAny(BooleanList)
      */
     @Override
     public boolean disjoint(final BooleanList c) {
@@ -1723,18 +1231,23 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return false;
         }
 
-        return indexOf(bFirst, 1) < 0 && c.indexOf(aFirst, 1) < 0;
+        // The first values differ. A change in either list proves an overlap.
+        if (size <= c.size) {
+            return indexOf(bFirst, 1) < 0 && c.indexOf(aFirst, 1) < 0;
+        }
+
+        return c.indexOf(aFirst, 1) < 0 && indexOf(bFirst, 1) < 0;
     }
 
     /**
-     * Returns {@code true} if this list and the specified array have no elements in common.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code disjoint(BooleanList.of(b))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, false);
+     * list.disjoint(new boolean[] {true});  // true
+     * }</pre>
      *
-     * @param b the array to be checked for disjointness with this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list and the specified array have no elements in common;
-     *         {@code false} otherwise
+     * @see #containsAny(boolean[])
      */
     @Override
     public boolean disjoint(final boolean[] b) {
@@ -1746,32 +1259,24 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a new BooleanList containing all elements that appear in both this list and
-     * the specified BooleanList, respecting the frequency of elements.
+     * {@inheritDoc}
      *
-     * <p>The intersection preserves the order of elements from this list. If an element
-     * appears multiple times in both lists, it will appear in the result the minimum
-     * number of times it appears in either list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list1 = BooleanList.of(true, false, true, false);
-     * BooleanList list2 = BooleanList.of(true, true, false);
-     * BooleanList result = list1.intersection(list2);
-     * // result is [true, false, true]
+     * BooleanList list = BooleanList.of(false, true, false);
+     * BooleanList result = list.intersection(BooleanList.of(true, false));  // [false, true]
      * }</pre>
      *
-     * @param b the BooleanList to intersect with this list
-     * @return a new BooleanList containing the intersection of this list and the specified list.
-     *         Returns an empty list if the specified list is {@code null} or empty, or if this list is empty
      * @see #intersection(boolean[])
+     * @see #difference(BooleanList)
+     * @see #symmetricDifference(BooleanList)
+     * @see N#intersection(boolean[], boolean[])
      */
     @Override
     public BooleanList intersection(final BooleanList b) {
         if (isEmpty() || N.isEmpty(b)) {
             return new BooleanList();
-        } else if (b == this) {
-            return copy();
+        } else if (prefixMatches(b)) {
+            return copy(0, Math.min(size, b.size));
         }
 
         final int aTrue = frequency(true);
@@ -1779,86 +1284,81 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         final int bTrue = b.frequency(true);
         final int bFalse = b.size - bTrue;
 
-        int keepFalse = Math.min(aFalse, bFalse);
-        int keepTrue = Math.min(aTrue, bTrue);
-        final int resLen = keepFalse + keepTrue;
+        return selectOccurrences(Math.min(aFalse, bFalse), Math.min(aTrue, bTrue), true);
+    }
 
-        if (resLen == 0) {
+    BooleanList selectOccurrences(final int falseCount, final int trueCount, final boolean earliest) {
+        final int len = falseCount + trueCount;
+
+        if (len == 0) {
             return new BooleanList();
-        } else if (resLen == size) {
+        } else if (len == size) {
             return copy();
-        } else if (keepFalse == 0) {
-            return repeat(true, keepTrue);
-        } else if (keepTrue == 0) {
-            return of(new boolean[keepFalse]);
         }
 
-        final boolean[] res = new boolean[resLen];
-        int w = 0;
+        // Intersection and right-side survivors keep the first matches. Subtraction cancels
+        // the first matches, leaving the last occurrences in their original order.
+        final int step = earliest ? 1 : -1;
+        int remainingFalse = falseCount;
+        int remainingTrue = trueCount;
 
-        for (int i = 0; w < resLen; i++) {
+        for (int i = earliest ? 0 : size - 1; remainingFalse > 0 && remainingTrue > 0; i += step) {
             if (elementData[i]) {
-                if (keepTrue > 0) {
-                    keepTrue--;
-                    res[w++] = true;
-                }
-            } else if (keepFalse > 0) {
-                keepFalse--;
-                w++;
+                remainingTrue--;
+            } else {
+                remainingFalse--;
             }
         }
 
-        return of(res);
+        // Until one count runs out, every value is retained. The rest is a single run.
+        final boolean[] result = new boolean[len];
+        final int copied = len - remainingFalse - remainingTrue;
+
+        if (copied > 0) {
+            System.arraycopy(elementData, earliest ? 0 : size - copied, result, earliest ? 0 : len - copied, copied);
+        }
+
+        if (remainingTrue > 0) {
+            Arrays.fill(result, earliest ? copied : 0, earliest ? len : remainingTrue, true);
+        }
+
+        return of(result);
     }
 
     /**
-     * Returns a new BooleanList containing all elements that appear in both this list and
-     * the specified array, respecting the frequency of elements.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code intersection(BooleanList.of(b))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * BooleanList result = list.intersection(new boolean[] {true, false});  // [false, true]
+     * }</pre>
      *
-     * @param b the array to intersect with this list
-     * @return a new BooleanList containing the intersection of this list and the specified array.
-     *         Returns an empty list if the array is {@code null} or empty, or if this list is empty
      * @see #intersection(BooleanList)
+     * @see #difference(boolean[])
+     * @see #symmetricDifference(boolean[])
+     * @see N#intersection(boolean[], boolean[])
      */
     @Override
     public BooleanList intersection(final boolean[] b) {
-        if (isEmpty()) {
-            return new BooleanList();
-        }
-
-        if (N.isEmpty(b)) {
-            return new BooleanList();
-        }
-
-        return intersection(of(b));
+        return isEmpty() || N.isEmpty(b) ? new BooleanList() : intersection(of(b));
     }
 
     /**
-     * Returns a new BooleanList containing the elements that are in this list but not in
-     * the specified BooleanList, considering the frequency of elements.
+     * {@inheritDoc}
      *
-     * <p>If an element appears n times in this list and m times in the specified list,
-     * it will appear max(0, n-m) times in the result. The order of elements from this
-     * list is preserved.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list1 = BooleanList.of(true, true, false, true);
-     * BooleanList list2 = BooleanList.of(true, false);
-     * BooleanList result = list1.difference(list2);   // result is [true, true]
+     * BooleanList list = BooleanList.of(false, true, false);
+     * BooleanList result = list.difference(BooleanList.of(false));  // [true, false]
      * }</pre>
      *
-     * @param b the BooleanList whose elements will be subtracted from this list
-     * @return a new BooleanList containing the elements in this list but not in the specified list.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty
+     * @see #difference(boolean[])
+     * @see #intersection(BooleanList)
      * @see #symmetricDifference(BooleanList)
      * @see N#difference(boolean[], boolean[])
      */
     @Override
     public BooleanList difference(final BooleanList b) {
-        if (isEmpty() || b == this) {
+        if (isEmpty()) {
             return new BooleanList();
         }
 
@@ -1866,55 +1366,29 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return copy();
         }
 
+        if (prefixMatches(b)) {
+            return size <= b.size ? new BooleanList() : copy(b.size, size);
+        }
+
         final int aTrue = frequency(true);
         final int aFalse = size - aTrue;
-        int skipTrue = b.frequency(true);
-        int skipFalse = b.size - skipTrue;
+        final int bTrue = b.frequency(true);
+        final int bFalse = b.size - bTrue;
 
-        final int remFalse = Math.max(0, aFalse - skipFalse);
-        final int remTrue = Math.max(0, aTrue - skipTrue);
-        final int resLen = remFalse + remTrue;
-
-        if (resLen == 0) {
-            return new BooleanList();
-        } else if (resLen == size) {
-            return copy();
-        } else if (remFalse == 0) {
-            return repeat(true, remTrue);
-        } else if (remTrue == 0) {
-            return of(new boolean[remFalse]);
-        }
-
-        final boolean[] res = new boolean[resLen];
-        int w = 0;
-
-        for (int i = 0; i < size; i++) {
-            if (elementData[i]) {
-                if (skipTrue > 0) {
-                    skipTrue--;
-                } else {
-                    res[w++] = true;
-                }
-            } else if (skipFalse > 0) {
-                skipFalse--;
-            } else {
-                w++;
-            }
-        }
-
-        return of(res);
+        return selectOccurrences(Math.max(0, aFalse - bFalse), Math.max(0, aTrue - bTrue), false);
     }
 
     /**
-     * Returns a new BooleanList containing the elements that are in this list but not in
-     * the specified array, considering the frequency of elements.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code difference(BooleanList.of(b))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * BooleanList result = list.difference(new boolean[] {false});  // [true, false]
+     * }</pre>
      *
-     * @param b the array whose elements will be subtracted from this list
-     * @return a new BooleanList containing the elements in this list but not in the specified array.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty
      * @see #difference(BooleanList)
+     * @see #intersection(boolean[])
+     * @see #symmetricDifference(boolean[])
      * @see N#difference(boolean[], boolean[])
      */
     @Override
@@ -1931,36 +1405,18 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a new BooleanList containing the symmetric difference between this list and
-     * the specified BooleanList. The symmetric difference consists of elements that are
-     * in either list but not in both, considering the frequency of elements.
+     * {@inheritDoc}
      *
-     * <p>The result contains all elements that appear in exactly one of the two lists,
-     * or elements that appear a different number of times in each list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list1 = BooleanList.of(true, true, false);
-     * BooleanList list2 = BooleanList.of(true, false, false);
-     * BooleanList result = list1.symmetricDifference(list2);
-     * // result is [true, false] (one extra true from list1, one extra false from list2)
+     * BooleanList list = BooleanList.of(false);
+     * BooleanList result = list.symmetricDifference(BooleanList.of(false, true, false));  // [false, true]
      * }</pre>
      *
-     * <p><b>Ordering of the second operand's contributions.</b> Occurrences of equal values are
-     * interchangeable, so when a value survives {@code n} times, those {@code n} occurrences are taken from
-     * that value's <i>earliest</i> positions in the second operand and emitted in index order. This appended
-     * portion is a subsequence of the second operand by value, but the complete result is not necessarily equal to
-     * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code BooleanList.of(true).symmetricDifference(BooleanList.of(true, false, true))}
-     * returns {@code [true, false]}, whereas concatenating the two differences would give {@code [false, true]};
-     * both contain the same elements.</p>
-     *
-     * @param b the BooleanList to compute symmetric difference with
-     * @return a new BooleanList containing the symmetric difference of the two lists.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
-     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
+     * @throws OutOfMemoryError {@inheritDoc}
      * @see #symmetricDifference(boolean[])
+     * @see #intersection(BooleanList)
+     * @see #difference(BooleanList)
+     * @see N#symmetricDifference(boolean[], boolean[])
      */
     @Override
     public BooleanList symmetricDifference(final BooleanList b) {
@@ -1968,8 +1424,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
-        } else if (b == this) {
-            return new BooleanList();
+        }
+
+        // Only a longer left operand can contribute its tail directly. Right-side
+        // survivors are taken from their earliest positions, including duplicates.
+        if (size >= b.size && prefixMatches(b)) {
+            return size == b.size ? new BooleanList() : copy(b.size, size);
         }
 
         final int aTrue = frequency(true);
@@ -1977,97 +1437,45 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         final int bTrue = b.frequency(true);
         final int bFalse = b.size - bTrue;
         final int resLen = checkSymmetricDifferenceLength(aFalse, aTrue, bFalse, bTrue);
+        final int extraFalse = aFalse - bFalse;
+        final int extraTrue = aTrue - bTrue;
 
-        if (resLen == 0) {
-            return new BooleanList();
+        if (extraFalse >= 0 && extraTrue >= 0) {
+            return selectOccurrences(extraFalse, extraTrue, false);
+        } else if (extraFalse <= 0 && extraTrue <= 0) {
+            return b.selectOccurrences(-extraFalse, -extraTrue, true);
         }
 
-        final boolean[] res = new boolean[resLen];
-        int w = 0;
-        final int remAFalse = Math.max(0, aFalse - bFalse);
-        final int remATrue = Math.max(0, aTrue - bTrue);
-        int remBFalse = Math.max(0, bFalse - aFalse);
-        int remBTrue = Math.max(0, bTrue - aTrue);
+        // When both operands contribute, each contributes only one of the two values.
+        final boolean[] result = new boolean[resLen];
 
-        if (remAFalse > 0 && remATrue > 0) {
-            int cancelBFalse = bFalse;
-            int cancelBTrue = bTrue;
-
-            for (int i = 0; i < size; i++) {
-                if (elementData[i]) {
-                    if (cancelBTrue > 0) {
-                        cancelBTrue--;
-                    } else {
-                        res[w++] = true;
-                    }
-                } else if (cancelBFalse > 0) {
-                    cancelBFalse--;
-                } else {
-                    w++;
-                }
-            }
-        } else if (remATrue > 0) {
-            N.fill(res, 0, remATrue, true);
-            w = remATrue;
+        if (extraTrue > 0) {
+            Arrays.fill(result, 0, extraTrue, true);
         } else {
-            w = remAFalse;
+            Arrays.fill(result, extraFalse, resLen, true);
         }
 
-        if (remBFalse > 0 && remBTrue > 0) {
-            final boolean[] bData = b.elementData;
-            final int bSize = b.size;
-
-            for (int i = 0; i < bSize && (remBFalse > 0 || remBTrue > 0); i++) {
-                if (bData[i]) {
-                    if (remBTrue > 0) {
-                        remBTrue--;
-                        res[w++] = true;
-                    }
-                } else if (remBFalse > 0) {
-                    remBFalse--;
-                    w++;
-                }
-            }
-        } else if (remBTrue > 0) {
-            N.fill(res, w, resLen, true);
-        }
-
-        return of(res);
+        return of(result);
     }
 
     // Widen to long before adding: each term can be up to MAX_ARRAY_SIZE, so 32-bit int addition could wrap negative.
     static int checkSymmetricDifferenceLength(final int aFalse, final int aTrue, final int bFalse, final int bTrue) {
-        final long resLen = Math.abs((long) aFalse - bFalse) + Math.abs((long) aTrue - bTrue);
-
-        if (resLen > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + resLen + " > " + MAX_ARRAY_SIZE);
-        }
-
-        return (int) resLen;
+        return checkedCapacity(Math.abs((long) aFalse - bFalse) + Math.abs((long) aTrue - bTrue));
     }
 
     /**
-     * Returns a new BooleanList containing the symmetric difference between this list and
-     * the specified array. The symmetric difference consists of elements that are
-     * in either the list or array but not in both, considering the frequency of elements.
+     * {@inheritDoc}
      *
-     * <p>This method is equivalent to {@code symmetricDifference(BooleanList.of(b))}.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false);
+     * BooleanList result = list.symmetricDifference(new boolean[] {false, true, false});  // [false, true]
+     * }</pre>
      *
-     * <p><b>Ordering of the second operand's contributions.</b> Occurrences of equal values are
-     * interchangeable, so when a value survives {@code n} times, those {@code n} occurrences are taken from
-     * that value's <i>earliest</i> positions in the second operand and emitted in index order. This appended
-     * portion is a subsequence of the second operand by value, but the complete result is not necessarily equal to
-     * {@code difference(b)}
-     * followed by {@code BooleanList.of(b).difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code BooleanList.of(true).symmetricDifference(new boolean[] {true, false, true})}
-     * returns {@code [true, false]}, whereas concatenating the two differences would give {@code [false, true]};
-     * both contain the same elements.</p>
-     *
-     * @param b the array to compute symmetric difference with
-     * @return a new BooleanList containing the symmetric difference.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
-     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
+     * @throws OutOfMemoryError {@inheritDoc}
      * @see #symmetricDifference(BooleanList)
+     * @see #intersection(boolean[])
+     * @see #difference(boolean[])
+     * @see N#symmetricDifference(boolean[], boolean[])
      */
     @Override
     public BooleanList symmetricDifference(final boolean[] b) {
@@ -2081,42 +1489,24 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns the number of times the specified value appears in this list.
+     * Counts the occurrences of {@code valueToFind} in this list.
      *
-     * <p>This method runs in linear time, examining each element once.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false, true);
      * int count = list.frequency(true);   // returns 3
      * }</pre>
      *
-     * @param valueToFind the value whose frequency is to be determined
-     * @return the number of times the specified value appears in this list
+     * @param valueToFind the value to search for
+     * @return the number of occurrences, or zero if the value is absent
      */
     public int frequency(final boolean valueToFind) {
-        if (size == 0) {
-            return 0;
-        }
-
-        int occurrences = 0;
-
-        for (int i = 0; i < size; i++) {
-            if (elementData[i] == valueToFind) {
-                occurrences++;
-            }
-        }
-
-        return occurrences;
+        final int trueCount = N.countTrue(elementData, 0, size);
+        return valueToFind ? trueCount : size - trueCount;
     }
 
     /**
-     * Returns the index of the first occurrence of the specified element in this list,
-     * or {@code -1} if this list does not contain the element.
+     * Returns the index of the first occurrence of {@code valueToFind} in this list.
      *
-     * <p>This method runs in linear time.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * list.indexOf(false);  // returns 1
@@ -2126,22 +1516,18 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * allTrue.indexOf(false);   // returns -1 (not found)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @return the index of the first occurrence of the specified element in this list,
-     *         or {@code -1} if this list does not contain the element
+     * @param valueToFind the value to search for
+     * @return the first matching index, or {@code -1} if the value is absent
+     * @see #indexOf(boolean, int)
      */
     public int indexOf(final boolean valueToFind) {
         return indexOf(valueToFind, 0);
     }
 
     /**
-     * Returns the index of the first occurrence of the specified element in this list,
-     * searching forwards from the specified index, or {@code -1} if the element is not found.
+     * Searches forward for {@code valueToFind} starting at {@code fromIndex} (inclusive).
+     * A negative index starts the search at zero. An index at or beyond {@code size()} gives {@code -1}.
      *
-     * <p>This method runs in linear time relative to the distance between {@code fromIndex}
-     * and the end of the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * list.indexOf(true, 1);   // returns 2 (first true at or after index 1)
@@ -2151,12 +1537,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * list.indexOf(true, 10);  // returns -1 (fromIndex >= size)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @param fromIndex the index to start searching from (inclusive). If negative, search
-     *                  starts from index 0. If greater than or equal to the list size,
-     *                  returns {@code -1}.
-     * @return the index of the first occurrence of the specified element at or after
-     *         {@code fromIndex}, or {@code -1} if the element is not found
+     * @param valueToFind the value to search for
+     * @param fromIndex the starting index (inclusive)
+     * @return the first matching index at or after {@code fromIndex}, or {@code -1} if no match exists
+     * @see #indexOf(boolean)
      */
     public int indexOf(final boolean valueToFind, final int fromIndex) {
         if (fromIndex >= size) {
@@ -2173,12 +1557,8 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns the index of the last occurrence of the specified element in this list,
-     * or {@code -1} if this list does not contain the element.
+     * Returns the index of the last occurrence of {@code valueToFind} in this list.
      *
-     * <p>This method runs in linear time, searching backwards from the end of the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * list.lastIndexOf(true);   // returns 2
@@ -2188,22 +1568,19 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * allTrue.lastIndexOf(false);   // returns -1 (not found)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @return the index of the last occurrence of the specified element in this list,
-     *         or {@code -1} if this list does not contain the element
+     * @param valueToFind the value to search for
+     * @return the last matching index, or {@code -1} if the value is absent
+     * @see #lastIndexOf(boolean, int)
      */
     public int lastIndexOf(final boolean valueToFind) {
         return lastIndexOf(valueToFind, size - 1);
     }
 
     /**
-     * Returns the index of the last occurrence of the specified element in this list,
-     * searching backwards from the specified index, or {@code -1} if the element is not found.
+     * Searches backward for {@code valueToFind} starting at {@code startIndexFromBack} (inclusive).
+     * The starting index is measured from the beginning of the list. An index at or beyond
+     * {@code size()} starts at the last element. A negative index gives {@code -1}.
      *
-     * <p>The search begins at {@code startIndexFromBack} (inclusive) and proceeds backwards
-     * towards index 0.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false);
      * list.lastIndexOf(true, 1);   // returns 0 (last true at or before index 1)
@@ -2213,12 +1590,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * list.lastIndexOf(true, -1);  // returns -1 (negative startIndexFromBack)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @param startIndexFromBack the index to start searching backwards from (inclusive).
-     *                          If greater than or equal to the list size, search starts
-     *                          from the last element. If negative, returns {@code -1}.
-     * @return the index of the last occurrence of the specified element at or before
-     *         {@code startIndexFromBack}, or {@code -1} if the element is not found
+     * @param valueToFind the value to search for
+     * @param startIndexFromBack the starting index (inclusive)
+     * @return the last matching index at or before {@code startIndexFromBack}, or {@code -1} if no match exists
+     * @see #lastIndexOf(boolean)
      */
     public int lastIndexOf(final boolean valueToFind, final int startIndexFromBack) {
         if (startIndexFromBack < 0 || size == 0) {
@@ -2235,10 +1610,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Performs the given action for each element in this list in sequential order.
-     * The action is performed on each element from index 0 to size-1.
+     * Performs {@code action} on each element in list order until all elements have been
+     * processed or the action throws. The action must not modify this list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * int[] trueCount = {0};
@@ -2248,67 +1622,56 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.forEach(b -> trueCount[0]++);   // action not invoked; trueCount[0] unchanged
      * }</pre>
      *
-     * @param action the action to be performed for each element.
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @param action the action to perform on each element
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @see #forEach(int, int, BooleanConsumer)
      */
     public void forEach(final BooleanConsumer action) throws IllegalArgumentException {
-        N.checkArgNotNull(action, cs.action);
-
         forEach(0, size, action);
     }
 
     /**
-     * Performs the given action for each element in the specified range of this list.
-     * The action is performed on elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
+     * Performs {@code action} starting at {@code fromIndex} and stopping before {@code toIndex}.
+     * Traversal proceeds forward if the start is smaller and backward if it is larger.
+     * Equal endpoints select no elements. The action must not modify this list.
      *
-     * <p>If {@code fromIndex} is greater than {@code toIndex}, the elements are processed in reverse order,
-     * from {@code fromIndex} (inclusive) down to {@code toIndex} (exclusive). If {@code toIndex} is -1,
-     * the reverse iteration continues down to and including index 0 (the beginning of the list).</p>
+     * <p>For backward traversal, {@code fromIndex == size()} starts at the last element.
+     * Use {@code toIndex == -1} to include index zero. On an empty list,
+     * {@code forEach(0, -1, action)} performs no calls.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * BooleanList list = BooleanList.of(true, false, true, false, true);
-     * StringBuilder sb = new StringBuilder();
-     * list.forEach(1, 4, b -> sb.append(b ? '1' : '0'));   // sb is "010" (indices 1,2,3 forward)
-     *
-     * StringBuilder rev = new StringBuilder();
-     * list.forEach(3, 0, b -> rev.append(b ? '1' : '0'));   // rev is "010" (indices 3,2,1 reverse)
-     *
-     * list.forEach(0, 10, b -> {});                         // throws IndexOutOfBoundsException (toIndex > size)
+     * BooleanList list = BooleanList.of(false, false, true, false);
+     * BooleanList forward = new BooleanList();
+     * list.forEach(1, 3, forward::add);  // forward is [false, true]
+     * BooleanList backward = new BooleanList();
+     * list.forEach(list.size(), -1, backward::add);  // backward is [false, true, false, false]
      * }</pre>
      *
-     * <p>For a descending range, {@code fromIndex == size()} starts at the last logical element,
-     * even when the backing array has spare capacity.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to process
-     * @param toIndex the ending index (exclusive) of the range to process, or {@code -1} to process
-     *                from {@code fromIndex} down to and including index 0
-     * @param action the action to be performed for each element.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex < -1}, or {@code max(fromIndex, toIndex) > size()}; {@code toIndex == -1} selects reverse traversal through index zero.
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @param fromIndex the inclusive starting index, from zero through {@code size()}
+     * @param toIndex the exclusive end, from {@code -1} through {@code size()}
+     * @param action the action to perform on each element
+     * @throws IndexOutOfBoundsException if either endpoint is outside its allowed range
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @see #copy(int, int, int)
      */
     public void forEach(final int fromIndex, final int toIndex, final BooleanConsumer action) throws IndexOutOfBoundsException, IllegalArgumentException {
-        N.checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex), size);
+        final int start = checkedTraversalStart(fromIndex, toIndex);
         N.checkArgNotNull(action, cs.action);
 
-        if (size > 0) {
-            if (fromIndex <= toIndex) {
-                for (int i = fromIndex; i < toIndex; i++) {
-                    action.accept(elementData[i]);
-                }
-            } else {
-                for (int i = N.min(size - 1, fromIndex); i > toIndex; i--) {
-                    action.accept(elementData[i]);
-                }
+        if (start <= toIndex) {
+            for (int i = start; i < toIndex; i++) {
+                action.accept(elementData[i]);
+            }
+        } else {
+            for (int i = start; i > toIndex; i--) {
+                action.accept(elementData[i]);
             }
         }
     }
 
     /**
-     * Returns an {@code OptionalBoolean} containing the first element of this list,
-     * or an empty {@code OptionalBoolean} if this list is empty.
+     * Returns the first element as an {@link OptionalBoolean} without removing it.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.first().isPresent();  // returns true
@@ -2318,18 +1681,17 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.first().isPresent();   // returns false
      * }</pre>
      *
-     * @return an {@code OptionalBoolean} containing the first element, or empty if the list is empty
+     * @return the first element, or an empty optional if this list is empty
      * @see #getFirst()
+     * @see #last()
      */
     public OptionalBoolean first() {
         return size() == 0 ? OptionalBoolean.empty() : OptionalBoolean.of(elementData[0]);
     }
 
     /**
-     * Returns an {@code OptionalBoolean} containing the last element of this list,
-     * or an empty {@code OptionalBoolean} if this list is empty.
+     * Returns the last element as an {@link OptionalBoolean} without removing it.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.last().isPresent();  // returns true
@@ -2339,42 +1701,36 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.last().isPresent();   // returns false
      * }</pre>
      *
-     * @return an {@code OptionalBoolean} containing the last element, or empty if the list is empty
+     * @return the last element, or an empty optional if this list is empty
      * @see #getLast()
+     * @see #first()
      */
     public OptionalBoolean last() {
         return size() == 0 ? OptionalBoolean.empty() : OptionalBoolean.of(elementData[size() - 1]);
     }
 
     /**
-     * Returns a new {@code BooleanList} containing the distinct elements from the specified range
-     * of this list. For boolean values, this means the result will contain at most two elements
-     * (true and false), preserving the order of their first occurrence in the original range.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index (inclusive) of the range to process
-     * @param toIndex the ending index (exclusive) of the range to process
-     * @return a new {@code BooleanList} containing the distinct elements from the specified range
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * BooleanList result = list.distinct(1, 4);  // [true, false]
+     * }</pre>
      */
     @Override
     public BooleanList distinct(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        if (toIndex - fromIndex > 1) {
-            return of(N.distinct(elementData, fromIndex, toIndex));
-        } else {
-            return of(N.copyOfRange(elementData, fromIndex, toIndex));
-        }
+        return of(N.distinct(elementData, fromIndex, toIndex));
     }
 
     /**
-     * Checks whether this list contains duplicate elements. For a boolean list,
-     * duplicates exist if the list contains at least two elements with the same value
-     * (either two or more {@code true} values, or two or more {@code false} values).
+     * {@inheritDoc}
      *
-     * @return {@code true} if this list contains duplicate elements, {@code false} otherwise.
-     *         An empty list or a list with one element returns {@code false}.
-     *         A list with exactly two different boolean values (one {@code true} and one {@code false}) returns {@code false}.
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * list.containsDuplicates();  // true
+     * }</pre>
      */
     @Override
     public boolean containsDuplicates() {
@@ -2388,12 +1744,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Checks whether the elements in this list are sorted in ascending order.
-     * For boolean values, ascending order means {@code false} values come before {@code true} values.
-     * An empty list or a list with a single element is considered sorted.
+     * {@inheritDoc}
      *
-     * @return {@code true} if all elements are sorted in ascending order (false before true),
-     *         {@code false} otherwise
+     * <p>The value {@code false} precedes {@code true}.</p>
+     *
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, true);
+     * list.isSorted();  // true
+     * }</pre>
      */
     @Override
     public boolean isSorted() {
@@ -2401,63 +1759,42 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Sorts this list in ascending order. For boolean values, this means all {@code false} values
-     * will be placed before all {@code true} values. The relative order of equal elements is not preserved.
+     * {@inheritDoc}
      *
-     * <p>This operation modifies the list in-place and has O(n) time complexity.</p>
+     * <p>The value {@code false} precedes {@code true}.</p>
+     *
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(true, false, false);
+     * list.sort();  // list is now [false, false, true]
+     * }</pre>
      */
     @Override
     public void sort() {
-        if (size <= 1) {
-            return;
-        }
-
-        int falseCount = 0;
-
-        for (int i = 0; i < size; i++) {
-            if (!elementData[i]) {
-                falseCount++;
-            }
-        }
-
-        if (falseCount > 0 && falseCount < size) {
-            N.fill(elementData, 0, falseCount, false);
-            N.fill(elementData, falseCount, size, true);
-        }
+        N.sort(elementData, 0, size);
     }
 
     /**
-     * Sorts this list in descending order. For boolean values, this means all {@code true} values
-     * will be placed before all {@code false} values. This is equivalent to calling {@link #sort()}
-     * followed by {@link #reverse()}.
+     * {@inheritDoc}
      *
-     * <p>This operation modifies the list in-place and has O(n) time complexity.</p>
+     * <p>The value {@code true} precedes {@code false}.</p>
+     *
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false);
+     * list.reverseSort();  // list is now [true, false, false]
+     * }</pre>
      */
     @Override
     public void reverseSort() {
-        if (size <= 1) {
-            return;
-        }
-
-        int trueCount = 0;
-
-        for (int i = 0; i < size; i++) {
-            if (elementData[i]) {
-                trueCount++;
-            }
-        }
-
-        if (trueCount > 0 && trueCount < size) {
-            N.fill(elementData, 0, trueCount, true);
-            N.fill(elementData, trueCount, size, false);
-        }
+        N.reverseSort(elementData, 0, size);
     }
 
     /**
-     * Reverses the order of all elements in this list. The first element becomes the last,
-     * the second becomes second to last, and so on.
+     * {@inheritDoc}
      *
-     * <p>This operation modifies the list in-place and has O(n/2) time complexity.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.reverse();  // list is now [true, false, true, false]
+     * }</pre>
      */
     @Override
     public void reverse() {
@@ -2467,12 +1804,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Reverses the order of elements in the specified range of this list.
-     * Elements outside the specified range are not affected.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index (inclusive) of the range to reverse
-     * @param toIndex the ending index (exclusive) of the range to reverse
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.reverse(1, 3);  // list is now [false, false, true, true]
+     * }</pre>
      */
     @Override
     public void reverse(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -2484,16 +1821,13 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Rotates all elements in this list by the specified distance.
-     * After calling rotate(distance), the element at index i will be moved to
-     * index {@code Math.floorMod((long) i + distance, size())} when the list is non-empty.
+     * {@inheritDoc}
      *
-     * <p>Positive values of distance rotate elements towards higher indices (right rotation),
-     * while negative values rotate towards lower indices (left rotation).
-     * The list is modified in place.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.rotate(1);  // list is now [true, false, true, false]
+     * }</pre>
      *
-     * @param distance the distance to rotate the list. Positive values rotate right,
-     *                 negative values rotate left
      * @see N#rotate(boolean[], int)
      */
     @Override
@@ -2504,15 +1838,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Randomly shuffles the elements in this list using the default random number generator.
-     * Each possible permutation occurs with approximately equal probability.
+     * {@inheritDoc}
      *
-     * <p>This operation modifies the list in-place and has O(n) time complexity.</p>
-     *
-     * <p>The source is {@link java.util.concurrent.ThreadLocalRandom} (as for the {@code random(..)}
-     * factories), which is <b>not</b> cryptographically secure; call {@link #shuffle(Random)} with a
-     * {@link java.security.SecureRandom} when the permutation must be unpredictable.</p>
-     *
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.shuffle();
+     * }</pre>
      */
     @Override
     public void shuffle() {
@@ -2522,12 +1853,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Randomly shuffles the elements in this list using the specified random number generator.
-     * Each possible permutation occurs with approximately equal probability, assuming that
-     * the source of randomness is fair.
+     * {@inheritDoc}
      *
-     * @param random the random number generator to use for shuffling; must not be {@code null}
-     * @throws IllegalArgumentException if {@code random} is {@code null}.
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.shuffle(new Random(42));
+     * }</pre>
      */
     @Override
     public void shuffle(final Random random) throws IllegalArgumentException {
@@ -2539,13 +1870,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Swaps the elements at the specified positions in this list. If the specified positions
-     * are the same, invoking this method leaves the list unchanged.
+     * {@inheritDoc}
      *
-     * @param i the index of the first element to swap
-     * @param j the index of the second element to swap
-     * @throws IndexOutOfBoundsException if either {@code i} or {@code j} is out of range
-     *         ({@code i < 0 || i >= size() || j < 0 || j >= size()})
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * list.swap(0, 3);  // list is now [true, true, false, false]
+     * }</pre>
      */
     @Override
     public void swap(final int i, final int j) throws IndexOutOfBoundsException {
@@ -2560,11 +1890,13 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a new {@code BooleanList} containing all elements of this list.
-     * The returned list is independent of this list, so changes to the returned
-     * list will not affect this list and vice versa.
+     * {@inheritDoc}
      *
-     * @return a new {@code BooleanList} containing all elements of this list
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * BooleanList result = list.copy();  // [false, true]
+     * result.set(0, true);  // list remains [false, true]
+     * }</pre>
      */
     @Override
     public BooleanList copy() {
@@ -2572,13 +1904,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a new {@code BooleanList} containing the elements in the specified range
-     * of this list. The returned list is independent of this list.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index (inclusive) of the range to copy
-     * @param toIndex the ending index (exclusive) of the range to copy
-     * @return a new {@code BooleanList} containing the elements in the specified range
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * BooleanList result = list.copy(1, 3);  // [true, false]
+     * }</pre>
      */
     @Override
     public BooleanList copy(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -2588,87 +1919,23 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a new {@code BooleanList} containing elements from the specified range of this list,
-     * sampled at regular intervals defined by the step parameter.
+     * {@inheritDoc}
      *
-     * <p>If {@code fromIndex < toIndex} and {@code step > 0}, elements are sampled from low to high indices.
-     * If {@code fromIndex > toIndex} and {@code step < 0}, elements are sampled from high to low indices.
-     * The first element sampled is at {@code fromIndex}, then {@code fromIndex + step}, and so on.</p>
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * BooleanList alternate = list.copy(0, list.size(), 2);     // [false, false]
+     * BooleanList reversed = list.copy(list.size(), -1, -1);  // [true, false, true, false]
+     * }</pre>
      *
-     * <p>If the sign of {@code step} contradicts the direction of the range — a positive step with
-     * {@code fromIndex > toIndex}, or a negative step with {@code fromIndex < toIndex} — the result is an
-     * empty list rather than an exception. Only {@code step == 0} is rejected.</p>
-     *
-     * <p>For a descending range, {@code fromIndex == size()} starts at the last logical element,
-     * even when the backing array has spare capacity.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to copy
-     * @param toIndex the ending index (exclusive) of the range to copy. May be -1 when fromIndex &gt; toIndex
-     * @param step the sampling interval; must not be zero. Positive for forward sampling,
-     *             negative for backward sampling
-     * @return a new {@code BooleanList} containing the sampled elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex < -1}, or {@code max(fromIndex, toIndex) > size()}; {@code toIndex == -1} is permitted for reverse traversal.
-     * @throws IllegalArgumentException if {@code step} is zero.
      * @see N#copyOfRange(boolean[], int, int, int)
      */
     @Override
     public BooleanList copy(final int fromIndex, final int toIndex, final int step) throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex));
-
-        if (size == 0) {
-            return new BooleanList(N.copyOfRange(elementData, 0, 0, step));
-        }
-
-        // Clamp a descending start against the logical size (like forEach): fromIndex == size is accepted here, but
-        // N.copyOfRange would read it as a phantom slot of a longer backing array, or reject it when the array is full.
-        return new BooleanList(N.copyOfRange(elementData, fromIndex > toIndex ? N.min(size - 1, fromIndex) : fromIndex, toIndex, step));
+        return new BooleanList(N.copyOfRange(elementData, checkedTraversalStart(fromIndex, toIndex), toIndex, step));
     }
 
     /**
-     * Splits this list into consecutive chunks of the specified size and returns them as a
-     * list of {@code BooleanList} objects. The final chunk may be smaller than the specified
-     * size if the range doesn't divide evenly.
-     *
-     * <p>For example, splitting a list of 10 elements with chunk size 3 will produce
-     * chunks of sizes [3, 3, 3, 1].</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to split
-     * @param toIndex the ending index (exclusive) of the range to split
-     * @param chunkSize the desired size of each chunk. Must be greater than 0.
-     * @return a list of {@code BooleanList} objects, each containing a chunk of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws IllegalArgumentException if {@code chunkSize <= 0}.
-     */
-    @Override
-    public List<BooleanList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex, toIndex);
-        N.checkArgPositive(chunkSize, cs.chunkSize);
-
-        final int len = toIndex - fromIndex;
-
-        if (len == 0) {
-            return new ArrayList<>();
-        }
-
-        final List<BooleanList> result = new ArrayList<>((len - 1) / chunkSize + 1);
-
-        for (int i = fromIndex; i < toIndex;) {
-            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
-            result.add(of(N.copyOfRange(elementData, i, end)));
-            i = end;
-        }
-
-        return result;
-    }
-
-    /**
-     * Trims the capacity of this list to be the list's current size. This operation
-     * minimizes the memory footprint of the list by removing any unused capacity.
-     *
-     * <p>If the capacity is already equal to the size, this method does nothing.
-     * This method can be used to minimize the storage of a {@code BooleanList} instance.</p>
-     *
-     * @return this list instance
+     * {@inheritDoc}
      */
     @Beta
     @Override
@@ -2681,8 +1948,7 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes all elements from this list. The list will be empty after this call returns.
-     * The capacity of the list is not changed.
+     * {@inheritDoc}
      */
     @Override
     public void clear() {
@@ -2694,9 +1960,7 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns {@code true} if this list contains no elements.
-     *
-     * @return {@code true} if this list contains no elements, {@code false} otherwise
+     * {@inheritDoc}
      */
     @Override
     public boolean isEmpty() {
@@ -2704,9 +1968,7 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns the number of elements in this list.
-     *
-     * @return the number of elements in this list
+     * {@inheritDoc}
      */
     @Override
     public int size() {
@@ -2714,163 +1976,78 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a {@code List<Boolean>} containing all elements of this list.
-     * Each primitive boolean value is boxed into a {@code Boolean} object.
+     * {@inheritDoc}
      *
-     * <p>The returned list is independent of this list, so changes to the returned
-     * list will not affect this list and vice versa.</p>
-     *
-     * @return a new {@code List<Boolean>} containing all elements of this list as boxed values
-     */
-    @Override
-    public List<Boolean> boxed() {
-        return boxed(0, size);
-    }
-
-    /**
-     * Returns a {@code List<Boolean>} containing the elements in the specified range
-     * of this list. Each primitive boolean value is boxed into a {@code Boolean} object.
-     *
-     * <p>The returned list is independent of this list, so changes to the returned
-     * list will not affect this list and vice versa.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to box
-     * @param toIndex the ending index (exclusive) of the range to box
-     * @return a new {@code List<Boolean>} containing the specified range of elements as boxed values
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true, false, true);
+     * List<Boolean> values = list.boxed(1, 3);  // [true, false]
+     * }</pre>
      */
     @Override
     public List<Boolean> boxed(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        final List<Boolean> res = new ArrayList<>(toIndex - fromIndex);
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            res.add(elementData[i]);
-        }
-
-        return res;
+        return N.toList(elementData, fromIndex, toIndex);
     }
 
     /**
-     * Returns a new array containing all elements of this list in proper sequence.
+     * {@inheritDoc}
      *
-     * @return a new boolean array containing all elements of this list
+     * <pre>{@code
+     * BooleanList list = BooleanList.of(false, true);
+     * boolean[] values = list.toArray();
+     * values[0] = true;  // list remains [false, true]
+     * }</pre>
      */
     @Override
     public boolean[] toArray() {
         return N.copyOfRange(elementData, 0, size);
     }
 
+    /**
+     * {@inheritDoc}
+     */
     @Override
     public Set<Boolean> toSet(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        final Set<Boolean> set = N.newHashSet(Math.min(toIndex - fromIndex, 2));
-
-        if (fromIndex < toIndex) {
-            final boolean first = elementData[fromIndex];
-            set.add(first);
-
-            for (int i = fromIndex + 1; i < toIndex; i++) {
-                if (elementData[i] != first) {
-                    set.add(!first);
-                    break;
-                }
-            }
-        }
-
-        return set;
+        return N.toSet(elementData, fromIndex, toIndex);
     }
 
     /**
-     * Returns a Collection containing the elements from the specified range converted to their boxed type.
-     * The type of Collection returned is determined by the provided supplier function.
-     * The returned collection is independent of this list.
+     * {@inheritDoc}
      *
-     * @param <C> the type of Collection to return
-     * @param fromIndex the starting index (inclusive) of the range to convert
-     * @param toIndex the ending index (exclusive) of the range to convert
-     * @param supplier a function that creates a new Collection instance with the specified
-     *                 initial capacity. The function receives the number of elements as input.
-     * @return a Collection containing the boxed boolean values from the specified range
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
-     * @throws UnsupportedOperationException if the selected range is non-empty and the supplied collection does not support adding elements
+     * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <C extends Collection<Boolean>> C toCollection(final int fromIndex, final int toIndex, final IntFunction<? extends C> supplier)
             throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, UnsupportedOperationException {
         checkFromToIndex(fromIndex, toIndex);
-        N.checkArgNotNull(supplier, cs.supplier);
-
-        final C c = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            c.add(elementData[i]);
-        }
-
-        return c;
+        return N.toCollection(elementData, fromIndex, toIndex, supplier);
     }
 
     /**
-     * Returns a Multiset containing all elements from the specified range converted to their boxed type.
-     * The type of Multiset returned is determined by the provided supplier function.
-     * A Multiset is a collection that allows duplicate elements and provides occurrence counting.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index (inclusive) of the range to convert
-     * @param toIndex the ending index (exclusive) of the range to convert
-     * @param supplier a function that creates a new Multiset instance with the specified
-     *                 initial capacity. The function receives the number of elements as input.
-     * @return a Multiset containing the boxed boolean values from the specified range with their counts
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}, or adding the selected elements would exceed {@link Integer#MAX_VALUE} occurrences for an element in the supplied multiset
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
+     * <p>The default factory counts both values in one pass and stores at most two entries.</p>
+     *
+     * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Multiset<Boolean> toMultiset(final int fromIndex, final int toIndex, final IntFunction<Multiset<Boolean>> supplier)
             throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException {
-        checkFromToIndex(fromIndex, toIndex);
-        N.checkArgNotNull(supplier, cs.supplier);
-
-        final Multiset<Boolean> multiset = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
-
-        if (fromIndex < toIndex) {
-            int trueCount = 0;
-
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (elementData[i]) {
-                    trueCount++;
-                }
-            }
-
-            final int falseCount = (toIndex - fromIndex) - trueCount;
-
-            // Emit in first-seen order so ordered backing maps (e.g. LinkedHashMap) match element-by-element insertion.
-            if (elementData[fromIndex]) {
-                multiset.add(Boolean.TRUE, trueCount);
-
-                if (falseCount > 0) {
-                    multiset.add(Boolean.FALSE, falseCount);
-                }
-            } else {
-                multiset.add(Boolean.FALSE, falseCount);
-
-                if (trueCount > 0) {
-                    multiset.add(Boolean.TRUE, trueCount);
-                }
-            }
-        }
-
-        return multiset;
+        return super.toMultiset(fromIndex, toIndex, supplier);
     }
 
     /**
-     * Returns an iterator over the elements in this list in proper sequence.
-     * The iterator does not support the {@code remove} operation.
+     * {@inheritDoc}
      *
-     * @return a {@code BooleanIterator} over the elements in this list
+     * <pre>{@code
+     * BooleanIterator it = BooleanList.of(false, true).iterator();
+     * boolean first = it.nextBoolean();  // false
+     * }</pre>
+     *
+     * @return a {@link BooleanIterator} that reads the elements in list order
      */
     @Override
     public BooleanIterator iterator() {
@@ -2882,10 +2059,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a {@code Stream} with this list as its source.
-     * The stream will process all elements of this list in order.
+     * Returns a sequential stream over this list in list order.
+     * The stream boxes each {@code boolean} as a {@link Boolean}.
      *
-     * <p><b>Usage Examples:</b></p>
+     * <p>The stream captures the backing array and the range at creation. Later writes to
+     * that array can affect unread elements. Appending elements does not extend the range,
+     * and replacing the array leaves the stream reading the original array. Do not modify
+     * the list or the array during traversal.</p>
+     *
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * long trueCount = list.stream().filter(b -> b).count();   // returns 2
@@ -2894,23 +2075,22 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.stream().count();   // returns 0
      * }</pre>
      *
-     * <p>The stream captures the backing array reference and the range endpoints when it is created,
-     * but the array contents stay live: a {@code set}, {@code sort} or element shift inside the captured
-     * range can be observed by a stream that has not consumed those positions yet. Growing the list
-     * afterwards does not extend the stream, and any operation that reallocates the backing array leaves
-     * the stream reading the old one. Do not modify the list while a stream over it is in flight.</p>
-     *
-     * @return a sequential {@code Stream} over the elements in this list
+     * @return a sequential {@link Stream} of the list elements
+     * @see #stream(int, int)
      */
     public Stream<Boolean> stream() {
         return Stream.of(elementData, 0, size());
     }
 
     /**
-     * Returns a {@code Stream} with the specified range of this list as its source.
-     * The stream will process elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
+     * Returns a sequential stream over the range {@code [fromIndex, toIndex)} in list order.
+     * The stream boxes each {@code boolean} as a {@link Boolean}.
      *
-     * <p><b>Usage Examples:</b></p>
+     * <p>The stream captures the backing array and the range at creation. Later writes to
+     * that array can affect unread elements. Appending elements does not extend the range,
+     * and replacing the array leaves the stream reading the original array. Do not modify
+     * the list or the array during traversal.</p>
+     *
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true, false, true);
      * long trueCount = list.stream(1, 4).filter(b -> b).count();  // returns 1 (index 2 is the only true in [1,4))
@@ -2919,16 +2099,11 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * list.stream(0, 10);                                          // throws IndexOutOfBoundsException (toIndex > size)
      * }</pre>
      *
-     * <p>The stream captures the backing array reference and the range endpoints when it is created,
-     * but the array contents stay live: a {@code set}, {@code sort} or element shift inside the captured
-     * range can be observed by a stream that has not consumed those positions yet. Growing the list
-     * afterwards does not extend the stream, and any operation that reallocates the backing array leaves
-     * the stream reading the old one. Do not modify the list while a stream over it is in flight.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to stream
-     * @param toIndex the ending index (exclusive) of the range to stream
-     * @return a sequential {@code Stream} over the specified range of elements
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return a sequential {@link Stream} of the selected elements
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #stream()
      */
     public Stream<Boolean> stream(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2937,11 +2112,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns the first element in this list.
+     * Returns the first element without removing it. Use {@link #first()} to receive
+     * an empty optional when this list is empty.
      *
-     * <p>This method provides direct access to the first element without creating an Optional.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.getFirst();   // returns true
@@ -2950,10 +2123,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.getFirst();   // throws NoSuchElementException
      * }</pre>
      *
-     * @return the first boolean value in the list
-     * @throws NoSuchElementException if the list is empty
-     * @see #first()
+     * @return the first element
+     * @throws NoSuchElementException if this list is empty
      * @see #getLast()
+     * @see #removeFirst()
      */
     public boolean getFirst() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -2962,11 +2135,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns the last element in this list.
+     * Returns the last element without removing it. Use {@link #last()} to receive
+     * an empty optional when this list is empty.
      *
-     * <p>This method provides direct access to the last element without creating an Optional.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * list.getLast();   // returns true
@@ -2978,10 +2149,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.getLast();   // throws NoSuchElementException
      * }</pre>
      *
-     * @return the last boolean value in the list
-     * @throws NoSuchElementException if the list is empty
-     * @see #last()
+     * @return the last element
+     * @throws NoSuchElementException if this list is empty
      * @see #getFirst()
+     * @see #removeLast()
      */
     public boolean getLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -2990,55 +2161,50 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Inserts the specified element at the beginning of this list. All existing elements
-     * are shifted to the right (their indices are incremented by one).
+     * Inserts an element at the beginning of this list, shifting all existing elements
+     * one position to the right. This takes linear time.
      *
-     * <p>This operation has O(n) time complexity due to the need to shift existing elements.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false);
      * list.addFirst(true);   // list is now [true, true, false]
      *
      * BooleanList empty = new BooleanList();
-     * empty.addFirst(false);   // list is now [false]
+     * empty.addFirst(false);   // empty = [false]
      * }</pre>
      *
-     * @param e the boolean value to insert at the beginning of the list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to insert
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(int, boolean)
+     * @see #addLast(boolean)
      */
     public void addFirst(final boolean e) throws OutOfMemoryError {
         add(0, e);
     }
 
     /**
-     * Appends the specified element to the end of this list.
+     * Appends an element to this list in amortized constant time.
      *
-     * <p>This operation has amortized O(1) time complexity.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false);
      * list.addLast(true);   // list is now [true, false, true]
      *
      * BooleanList empty = new BooleanList();
-     * empty.addLast(false);   // list is now [false]
+     * empty.addLast(false);   // empty = [false]
      * }</pre>
      *
-     * @param e the boolean value to append to the list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to append
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(boolean)
+     * @see #addFirst(boolean)
      */
     public void addLast(final boolean e) throws OutOfMemoryError {
         add(e);
     }
 
     /**
-     * Removes and returns the first element from this list. All remaining elements
-     * are shifted to the left (their indices are decremented by one).
+     * Removes and returns the first element, shifting all remaining elements
+     * one position to the left. This takes linear time.
      *
-     * <p>This operation has O(n) time complexity due to the need to shift remaining elements.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * boolean first = list.removeFirst();   // returns true; list is now [false, true]
@@ -3047,8 +2213,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.removeFirst();   // throws NoSuchElementException
      * }</pre>
      *
-     * @return the first boolean value that was removed from the list
-     * @throws NoSuchElementException if the list is empty
+     * @return the removed element
+     * @throws NoSuchElementException if this list is empty
+     * @see #removeLast()
+     * @see #getFirst()
      */
     public boolean removeFirst() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3057,11 +2225,8 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Removes and returns the last element from this list.
+     * Removes and returns the last element in constant time.
      *
-     * <p>This operation has O(1) time complexity.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList list = BooleanList.of(true, false, true);
      * boolean last = list.removeLast();   // returns true; list is now [true, false]
@@ -3070,8 +2235,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * empty.removeLast();   // throws NoSuchElementException
      * }</pre>
      *
-     * @return the last boolean value that was removed from the list
-     * @throws NoSuchElementException if the list is empty
+     * @return the removed element
+     * @throws NoSuchElementException if this list is empty
+     * @see #removeFirst()
+     * @see #getLast()
      */
     public boolean removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3082,18 +2249,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a hash code value for this list. The hash code is calculated based on
-     * the elements in the list and their order, equivalent to the following:
+     * Returns a hash code based on the elements and their order, excluding unused capacity.
+     * The result is equivalent to {@code Arrays.hashCode(toArray())}.
+     * Avoid modifying this list while it is a key in a hash map or an element of a hash set.
      *
-     * <pre>{@code
-     * int hashCode = 1;
-     * for (int i = 0; i < list.size(); i++) {
-     *     boolean e = list.get(i);
-     *     hashCode = 31 * hashCode + (e ? 1231 : 1237);
-     * }
-     * }</pre>
-     *
-     * @return the hash code value for this list
+     * @return the hash code of this list
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -3101,13 +2262,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Compares the specified object with this list for equality. Returns {@code true}
-     * if and only if the specified object is also a {@code BooleanList}, both lists
-     * have the same size, and all corresponding pairs of elements in the two lists
-     * are equal.
+     * Returns {@code true} if {@code obj} is a {@code BooleanList} with the same size and equal
+     * elements at every corresponding index.
      *
-     * @param obj the object to be compared for equality with this list
-     * @return {@code true} if the specified object is equal to this list, {@code false} otherwise
+     * @param obj the object to compare with this list
+     * @return {@code true} if the lists are equal, {@code false} otherwise
+     * @see #hashCode()
      */
     @SuppressFBWarnings
     @Override
@@ -3124,13 +2284,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Returns a string representation of this list. The string representation consists
-     * of the list's elements in order, enclosed in square brackets ("[]"). Adjacent
-     * elements are separated by the characters ", " (comma and space).
+     * Returns the elements in list order, enclosed in square brackets and separated
+     * by a comma and a space. An empty list is represented by {@code []}.
      *
-     * <p><b>Usage Examples:</b> A list containing {@code true}, {@code false}, {@code true} would return "{@code [true, false, true]}".</p>
+     * <pre>{@code
+     * BooleanList.of(false, true, false).toString();  // "[false, true, false]"
+     * }</pre>
      *
-     * @return a string representation of this list
+     * @return the string representation of this list
      */
     @Override
     public String toString() {
@@ -3138,34 +2299,29 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * @throws OutOfMemoryError if {@code minCapacity} is negative or exceeds the maximum supported array size, or the enlarged array cannot be allocated
+     * Ensures that the backing array can hold at least {@code minCapacity} elements.
+     *
+     * @param minCapacity the required capacity
+     * @throws OutOfMemoryError if {@code minCapacity} is negative, exceeds the maximum supported
+     *         array size, or requires an array that cannot be allocated
      */
     private void ensureCapacity(final int minCapacity) throws OutOfMemoryError {
-        if (minCapacity < 0 || minCapacity > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError(
-                    "Required capacity is too large: " + (minCapacity < 0 ? "it overflowed the int range" : minCapacity + " > " + MAX_ARRAY_SIZE));
-        }
+        checkedCapacity(minCapacity);
 
-        if (N.isEmpty(elementData)) {
+        if (elementData.length == 0) {
             elementData = new boolean[Math.max(DEFAULT_CAPACITY, minCapacity)];
-        } else if (minCapacity - elementData.length > 0) {
-            final int newCapacity = calNewCapacity(minCapacity, elementData.length);
-
-            elementData = Arrays.copyOf(elementData, newCapacity);
+        } else if (minCapacity > elementData.length) {
+            elementData = Arrays.copyOf(elementData, calNewCapacity(minCapacity, elementData.length));
         }
     }
 
     /**
-     * Writes this list to the given stream using only the elements in {@code [0, size())}.
-     *
-     * <p>The default serialized form would emit the whole backing array. That is wasteful for a list
-     * whose capacity exceeds its size, and — because {@link #BooleanList(boolean[], int)} and
-     * {@code of(boolean[], int)} adopt the caller's array without copying — it would also write out
-     * whatever the caller left beyond {@code size()}. This method writes the same two fields under the
-     * same names, so streams stay readable in both directions across this change.</p>
+     * Writes the elements in {@code [0, size())} to the stream. Excluding unused capacity
+     * keeps values beyond the logical end of a shared array out of the serialized form.
+     * The field names and types are unchanged so older streams remain readable.
      *
      * @param os the stream to write to
-     * @throws IOException if writing the list fields or backing-array contents to {@code os} fails
+     * @throws IOException if writing the list fields fails
      */
     @Serial
     private void writeObject(final ObjectOutputStream os) throws IOException {
@@ -3178,15 +2334,12 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     }
 
     /**
-     * Restores this list from the given stream, rejecting a stream whose {@code size} does not fit its
-     * {@code elementData}.
-     *
-     * <p>Without this check a corrupted or hand-crafted stream would deserialize successfully and then
-     * fail much later with an {@link IndexOutOfBoundsException} from an unrelated method.</p>
+     * Restores the list after verifying that the stored size fits the backing array.
      *
      * @param is the stream to read from
-     * @throws IOException if reading the serialized fields fails, or the stored array is null, has the wrong primitive type, or is inconsistent with the stored size
-     * @throws ClassNotFoundException if a class needed to restore a serialized field cannot be resolved
+     * @throws IOException if reading the fields fails, the stored array is {@code null} or has the wrong type,
+     *         or the stored size is negative or exceeds the array length
+     * @throws ClassNotFoundException if a class needed to restore a field cannot be resolved
      */
     @Serial
     private void readObject(final ObjectInputStream is) throws IOException, ClassNotFoundException {
@@ -3201,16 +2354,6 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
 
         elementData = array.length == 0 ? N.EMPTY_BOOLEAN_ARRAY : array;
         size = sz;
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Caps the expected multiset size at the 2 distinct values representable by this primitive type.</p>
-     */
-    @Override
-    protected <T> IntFunction<Multiset<T>> createMultisetSupplier() {
-        return size -> N.newMultiset(Math.min(size, 2));
     }
 
 }

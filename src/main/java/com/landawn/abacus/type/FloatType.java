@@ -90,15 +90,7 @@ public final class FloatType extends AbstractFloatType {
     @MayReturnNull
     @Override
     public Float get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException {
-        final Object result = rs.getObject(columnIndex);
-
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Float) {
-            return (Float) result;
-        } else {
-            return Numbers.toFloat(result);
-        }
+        return fromColumn(rs.getObject(columnIndex));
     }
 
     /**
@@ -117,14 +109,14 @@ public final class FloatType extends AbstractFloatType {
     @MayReturnNull
     @Override
     public Float get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException {
-        final Object result = rs.getObject(columnName);
+        return fromColumn(rs.getObject(columnName));
+    }
 
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Float) {
-            return (Float) result;
-        } else {
-            return Numbers.toFloat(result);
+    private static Float fromColumn(final Object value) {
+        if (value == null || value instanceof Float) {
+            return (Float) value;
         }
+
+        return Numbers.toFloat(value);
     }
 }

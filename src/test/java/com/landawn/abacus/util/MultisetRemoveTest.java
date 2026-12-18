@@ -21,6 +21,24 @@ import com.landawn.abacus.util.function.ObjIntPredicate;
 public class MultisetRemoveTest extends MultisetTestSupport {
 
     @Test
+    public void repeatedListRemovalsAreCountedWithoutMaterializingTheList() {
+        final List<String> many = Collections.nCopies(Integer.MAX_VALUE, "x");
+        final Multiset<String> counts = Multiset.of("other");
+        counts.add("x", Integer.MAX_VALUE);
+
+        assertFalse(counts.removeOccurrences(many, 0));
+        assertTrue(counts.removeOccurrences(Collections.nCopies(10, "x"), 4));
+        assertEquals(Integer.MAX_VALUE - 40, counts.getCount("x"));
+        assertTrue(counts.removeOccurrences(many, 3));
+        assertFalse(counts.removeOccurrences(many, Integer.MAX_VALUE));
+        assertFalse(counts.removeAllOccurrencesOf(many));
+
+        counts.add("x", Integer.MAX_VALUE);
+        assertTrue(counts.removeAllOccurrencesOf(many));
+        assertEquals(Multiset.of("other"), counts);
+    }
+
+    @Test
     public void testClear() {
         multiset.add("a", 3);
         multiset.add("b", 2);

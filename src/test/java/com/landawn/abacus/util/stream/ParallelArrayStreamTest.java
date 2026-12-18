@@ -4,9 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,9 +26,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -55,7 +55,6 @@ import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.If.OrElse;
-import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.MergeResult;
@@ -2992,50 +2991,25 @@ public class ParallelArrayStreamTest extends TestBase {
         }
     }
 
-    /**
-     * With an {@code Executor} supplied, {@code maxThreadNum} must not be re-capped at
-     * {@code min(64, cpu_cores * 8)} - {@code parallel(int, Executor)} documents that explicitly.
-     * {@code parallelZip} used to re-cap it by calling {@code checkMaxThreadNum(n, DEFAULT_ASYNC_EXECUTOR)},
-     * so {@code parallel(100, pool).zipWith(..)} reached only 64 distinct threads.
-     */
     @Test
     @DisplayName("zipWith() should not re-cap maxThreadNum when an Executor is supplied")
-    public void testZipWith_doesNotReCapThreadNumWhenExecutorSupplied() throws Exception {
+    public void testZipWith_doesNotReCapThreadNumWhenExecutorSupplied() {
         final int requested = 100;
-        final ExecutorService pool = Executors.newFixedThreadPool(300, r -> {
-            final Thread t = new Thread(r, "zipCapTest-pool");
-            t.setDaemon(true);
-            return t;
-        });
+        final AtomicInteger submissions = new AtomicInteger();
 
-        try {
-            final List<Integer> left = new ArrayList<>();
-            final List<Integer> right = new ArrayList<>();
+        // Count worker requests directly. The number of threads that win the race for
+        // the input depends on scheduling, even when all requested workers are submitted.
+        final Executor recording = task -> {
+            submissions.incrementAndGet();
+            task.run();
+        };
+        final Integer[] values = new Integer[4_000];
+        Arrays.setAll(values, i -> i);
+        final List<Integer> result = Stream.of(values).parallel(requested, recording).zipWith(Stream.of(values), Integer::sum).toList();
 
-            for (int i = 0; i < 4000; i++) {
-                left.add(i);
-                right.add(i);
-            }
-
-            final Set<Long> threadIds = ConcurrentHashMap.newKeySet();
-
-            Stream.of(left.toArray(new Integer[0])).parallel(requested, pool).zipWith(Stream.of(right), (a, b) -> {
-                threadIds.add(Thread.currentThread().threadId());
-
-                try {
-                    Thread.sleep(1);
-                } catch (final InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-
-                return a + b;
-            }).toList();
-
-            // was capped at min(64, cpu_cores * 8) = 64 before the fix
-            assertTrue(threadIds.size() > 64, "expected more than 64 zip threads, got " + threadIds.size());
-        } finally {
-            pool.shutdownNow();
-        }
+        assertEquals(requested, submissions.get());
+        assertEquals(values.length, result.size());
+        assertEquals((long) values.length * (values.length - 1), result.stream().mapToLong(Integer::longValue).sum());
     }
 
     @Test

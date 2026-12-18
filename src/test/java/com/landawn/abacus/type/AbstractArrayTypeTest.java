@@ -1,5 +1,6 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.type.Type.SerializationType;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.EscapeUtil;
 
 public class AbstractArrayTypeTest extends TestBase {
     private Type<Object[]> type;
@@ -81,6 +83,58 @@ public class AbstractArrayTypeTest extends TestBase {
         Collection<Object> result = type.arrayToCollection(array, ArrayList.class);
         assertNotNull(result);
         assertTrue(result.isEmpty());
+    }
+
+    @Test
+    public void splitRecognizesOnlyCompleteQuotedElementsWithinTheContentRange() {
+        assertArrayEquals(new String[] { "'a,b'", "\"c\\\",d\"", "'e\\\\'", "f" }, AbstractArrayType.split("\u3000[ 'a,b'\t, \"c\\\",d\" , 'e\\\\', f \n]\t"));
+        assertArrayEquals(new String[] { "'a", "b'x", "c" }, AbstractArrayType.split("'a,b'x,c"));
+        assertArrayEquals(new String[] { "x", "'y\\'", "z" }, AbstractArrayType.split("[x,'y\\',z]"));
+        assertArrayEquals(new String[0], AbstractArrayType.split(" [ \u3000 ] "));
+        assertEquals("Missing array element at index 2",
+                assertThrows(IllegalArgumentException.class, () -> AbstractArrayType.split("[ 'a,b', c, \u3000 ]")).getMessage());
+
+        // A long whitespace prefix used to be rescanned for every non-delimiting quote.
+        final String quotes = "'".repeat(32_768);
+        assertArrayEquals(new String[] { "x", quotes, "y" }, AbstractArrayType.split("[x," + " ".repeat(32_768) + quotes + ",y]"));
+    }
+
+    @Test
+    public void missingSlotsTakePrecedenceOverScalarConversions() {
+        for (final Class<?> component : List.of(boolean.class, Boolean.class, char.class, Character.class, byte.class, Byte.class, short.class, Short.class,
+                int.class, Integer.class, long.class, Long.class, float.class, Float.class, double.class, Double.class)) {
+            final Type<?> array = Type.of(component.arrayType());
+            final String malformed = "\u3000[bad, 'a,b', \u2003, 1]";
+            assertEquals("Missing array element at index 2", assertThrows(IllegalArgumentException.class, () -> array.valueOf(malformed)).getMessage(),
+                    array.name());
+            assertEquals("Missing array element at index 1", assertThrows(IllegalArgumentException.class, () -> array.valueOf("['\\u00gg', ]")).getMessage(),
+                    array.name());
+        }
+    }
+
+    @Test
+    public void mixedBooleanAndCharacterArraysUseTheirOwnNullAndQuotingRules() {
+        final String flags = "\u3000[ 'true', 1, n, \"FALse\", null, '', ' Y ', '\\u0030', '\u2003' ] ";
+        assertArrayEquals(new Boolean[] { true, true, false, false, null, null, true, false, null }, Type.of(Boolean[].class).valueOf(flags));
+        assertArrayEquals(new boolean[] { true, true, false, false, false, false, true, false, false }, Type.of(boolean[].class).valueOf(flags));
+
+        final String chars = "[x, ',', null, '', ' ', '\\u0030', \"\\\"\", '65', '\\\\']";
+        assertArrayEquals(new Character[] { 'x', ',', null, null, ' ', '0', '"', 'A', '\\' }, Type.of(Character[].class).valueOf(chars));
+        assertArrayEquals(new char[] { 'x', ',', 0, 0, ' ', '0', '"', 'A', '\\' }, Type.of(char[].class).valueOf(chars));
+    }
+
+    @Test
+    public void characterArraysAcceptCanonicalAndExtendedEscapesTogether() {
+        final String text = "['\\n', '\\\\', '\\/', '\\u00e9', '\\uD800', '\\101', '\\uu0042', '\\u+0043']";
+        assertArrayEquals(new char[] { '\n', '\\', '/', '\u00e9', (char) 0xD800, 'A', 'B', 'C' }, Type.of(char[].class).valueOf(text));
+        assertArrayEquals(new Character[] { '\n', '\\', '/', '\u00e9', (char) 0xD800, 'A', 'B', 'C' }, Type.of(Character[].class).valueOf(text));
+
+        for (final String invalid : List.of("\\u12", "\\u00gg")) {
+            final String input = "['a', '" + invalid + "']";
+            final String message = assertThrows(IllegalArgumentException.class, () -> EscapeUtil.unescapeEcmaScript(invalid)).getMessage();
+            assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Type.of(char[].class).valueOf(input)).getMessage());
+            assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Type.of(Character[].class).valueOf(input)).getMessage());
+        }
     }
 
     // 2026-10-05: the shared compact-JSON element normalization behind the array codecs' valueOf(String).

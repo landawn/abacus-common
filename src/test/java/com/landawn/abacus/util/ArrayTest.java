@@ -135,6 +135,19 @@ public class ArrayTest extends ArrayTestSupport {
         assertThrows(IllegalArgumentException.class, () -> Array.random(10, 0, 1));
     }
 
+    @Test
+    public void testRandom_singleValueRange() {
+        for (final int value : new int[] { Integer.MIN_VALUE, -1, 0, 1, Integer.MAX_VALUE - 1 }) {
+            final int[] expected = { value, value, value };
+            assertArrayEquals(expected, Array.random(value, value + 1, 3));
+            assertArrayEquals(expected, IntList.random(value, value + 1, 3).toArray());
+            assertNotSame(Array.random(value, value + 1, 0), Array.random(value, value + 1, 0));
+        }
+        assertThrows(IllegalArgumentException.class, () -> Array.random(0, 1, -1));
+        assertThrows(NegativeArraySizeException.class, () -> IntList.random(0, 1, -1));
+        assertThrows(IllegalArgumentException.class, () -> IntList.random(1, 1, -1));
+    }
+
     // G018-01: pins random(int) across the bulk-chunk boundaries - length, freshness and full 32-bit coverage.
     @Test
     public void testRandom_chunkBoundariesAndBitCoverage() {
@@ -274,7 +287,10 @@ public class ArrayTest extends ArrayTestSupport {
                 "com.landawn.abacus.util.stream.StreamBase", "com.landawn.abacus.util.stream.Stream", "com.landawn.abacus.util.stream.ByteStream",
                 "com.landawn.abacus.util.stream.CharStream", "com.landawn.abacus.util.stream.ShortStream", "com.landawn.abacus.util.stream.IntStream",
                 "com.landawn.abacus.util.stream.LongStream", "com.landawn.abacus.util.stream.FloatStream", "com.landawn.abacus.util.stream.DoubleStream",
-                "com.landawn.abacus.util.function.Util" };
+                "com.landawn.abacus.util.function.BooleanSupplier", "com.landawn.abacus.util.function.ByteSupplier",
+                "com.landawn.abacus.util.function.CharSupplier", "com.landawn.abacus.util.function.ShortSupplier",
+                "com.landawn.abacus.util.function.IntSupplier", "com.landawn.abacus.util.function.LongSupplier",
+                "com.landawn.abacus.util.function.FloatSupplier", "com.landawn.abacus.util.function.DoubleSupplier" };
 
         for (final String className : classNames) {
             for (final java.lang.reflect.Field field : Class.forName(className).getDeclaredFields()) {

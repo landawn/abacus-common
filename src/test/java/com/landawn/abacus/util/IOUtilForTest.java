@@ -2,12 +2,14 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
@@ -25,6 +27,127 @@ import com.landawn.abacus.exception.UncheckedIOException;
 public class IOUtilForTest extends IOUtilTestSupport {
 
     // forEachLine
+
+    @Test
+    public void emptySliceCompletesWithoutOpeningADecoderOrSkippingInput() throws IOException {
+        final java.nio.charset.Charset unused = new java.nio.charset.Charset("x-unused", null) {
+            @Override
+            public boolean contains(final java.nio.charset.Charset other) {
+                return other == this;
+            }
+
+            @Override
+            public java.nio.charset.CharsetDecoder newDecoder() {
+                throw new AssertionError("A zero count requires no decoder");
+            }
+
+            @Override
+            public java.nio.charset.CharsetEncoder newEncoder() {
+                throw new AssertionError();
+            }
+        };
+
+        final IOUtil.LineIterationOptions options = IOUtil.LineIterationOptions.builder().offset(100).count(0).charset(unused).processThreads(2).build();
+        final ByteArrayInputStream bytes = new ByteArrayInputStream(new byte[] { 1 });
+        final StringReader reader = new StringReader("a");
+        final AtomicInteger completions = new AtomicInteger();
+        final List<String> lines = new ArrayList<>();
+
+        IOUtil.forEachLine(bytes, options, lines::add, completions::incrementAndGet);
+        IOUtil.forEachLine(reader, options, lines::add, completions::incrementAndGet);
+        IOUtil.forEachLine(tempFile, options, lines::add, completions::incrementAndGet);
+        assertEquals(1, bytes.read());
+        assertEquals('a', reader.read());
+        assertEquals(3, completions.get());
+        assertTrue(lines.isEmpty());
+
+        final File missing = tempFolder.resolve("missing.txt").toFile();
+        assertThrows(UncheckedIOException.class, () -> IOUtil.forEachLine(missing, options, lines::add, completions::incrementAndGet));
+        assertThrows(IllegalArgumentException.class,
+                () -> IOUtil.forEachLine(Arrays.asList(tempFile, null), options, lines::add, completions::incrementAndGet));
+        assertEquals(3, completions.get());
+    }
+
+    @Test
+    public void singleFileIsValidatedOnce() throws IOException {
+        final AtomicInteger checks = new AtomicInteger();
+        final File file = new File(tempFile.getPath()) {
+            @Override
+            public boolean canRead() {
+                checks.incrementAndGet();
+                return super.canRead();
+            }
+        };
+
+        Files.writeString(file.toPath(), "first\nsecond\n");
+        final List<String> lines = new ArrayList<>();
+        IOUtil.forEachLine(file, lines::add);
+        assertEquals(List.of("first", "second"), lines);
+        assertEquals(1, checks.get());
+    }
+
+    @Test
+    public void directoryEntriesAreValidatedBeforeAnyLineAction() throws IOException {
+        Files.writeString(tempFile.toPath(), "first\n");
+        final File unreadable = new File(tempFile.getPath()) {
+            @Override
+            public boolean canRead() {
+                return false;
+            }
+        };
+        final File directory = new File(tempFolder.toString()) {
+            @Override
+            public File[] listFiles() {
+                return new File[] { tempFile, unreadable };
+            }
+        };
+
+        final List<String> lines = new ArrayList<>();
+        assertThrows(UncheckedIOException.class, () -> IOUtil.forEachLine(directory, lines::add));
+        assertThrows(UncheckedIOException.class, () -> IOUtil.forEachLine(List.of(directory), lines::add));
+        assertTrue(lines.isEmpty());
+    }
+
+    @Test
+    public void bufferedLineInputRemainsUsableAfterEachFailure() throws IOException {
+        final IOException readFailure = new IOException("read");
+        final IOException callbackFailure = new IOException("callback");
+        final AtomicInteger closes = new AtomicInteger();
+        final java.io.BufferedReader reader = new java.io.BufferedReader(new StringReader("a\nb\nc\nd\n")) {
+            private int reads;
+
+            @Override
+            public String readLine() throws IOException {
+                if (++reads == 2) {
+                    throw readFailure;
+                }
+                return super.readLine();
+            }
+
+            @Override
+            public void close() throws IOException {
+                closes.incrementAndGet();
+                super.close();
+            }
+        };
+
+        try (reader) {
+            final List<String> seen = new ArrayList<>();
+            final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> IOUtil.forEachLine(reader, seen::add));
+            assertSame(readFailure, failure.getCause());
+            assertSame(callbackFailure, assertThrows(IOException.class, () -> IOUtil.forEachLine(reader, line -> {
+                seen.add(line);
+                throw callbackFailure;
+            })));
+            assertSame(callbackFailure, assertThrows(IOException.class, () -> IOUtil.forEachLine(reader, 0, 1, seen::add, () -> {
+                throw callbackFailure;
+            })));
+            assertEquals(List.of("a", "b", "c"), seen);
+            assertEquals("d", reader.readLine());
+            assertEquals(0, closes.get());
+        }
+        assertEquals(1, closes.get());
+    }
 
     @Test
     public void testForEachLine_Collection_Basic() throws Exception {

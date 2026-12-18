@@ -56,7 +56,7 @@ public class BeansCopyTest extends BeansTestSupport {
         assertEquals("n", Beans.copy(src, (Collection<String>) null).getName());
         assertEquals("n", Beans.copy(src, BiPredicates.alwaysTrue()).getName());
 
-        if (Utils.kryoParser != null) {
+        if (Utils.Kryo.PARSER != null) {
             assertEquals("SECRET", Beans.copy(src).peekSecret());
             assertEquals("SECRET", Beans.copy(src, (Collection<String>) null).peekSecret());
             assertEquals("SECRET", Beans.copy(src, BiPredicates.alwaysTrue()).peekSecret());

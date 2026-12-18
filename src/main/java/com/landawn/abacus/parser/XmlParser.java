@@ -31,7 +31,7 @@ import com.landawn.abacus.type.Type;
  * including support for DOM nodes and node class mappings.
  *
  * <p>Deserializing into an anonymous collection or map class throws {@link IllegalArgumentException} (see
- * {@link com.landawn.abacus.util.N#newInstance(Class)}); use a named class. Factories registered with Suppliers or
+ * {@link com.landawn.abacus.util.N#newInstance(Class) N.newInstance}); use a named class. Factories registered with Suppliers or
  * IntFunctions for such a concrete class are not used here. Serializing such a container is unaffected.</p>
  *
  * <p>The XmlParser supports:</p>
@@ -45,6 +45,11 @@ import com.landawn.abacus.type.Type;
  *
  * <p>Whitespace inside scalar values is preserved, including whitespace-only text and CDATA
  * fragments. Indentation between nested elements is ignored by the structural readers.</p>
+ *
+ * <p>Native StAX and JAXB readers leave caller-supplied streams and readers open on success
+ * or failure. StAX may read ahead past the root element. Native DOM and SAX readers consume
+ * the document to its end and may close the source. A positive-length bulk read returning
+ * zero is retried once. A second consecutive stall is reported as an I/O failure.</p>
  *
  * <p>A collection root with no items or only blank text, such as {@code <list/>}, is an empty collection
  * of the requested type on every reader. A root element of any type marked {@code isNull="true"} - a bean, map,
@@ -69,16 +74,48 @@ import com.landawn.abacus.type.Type;
  * string; its conversion exception is propagated.
  * An explicit {@code isNull="true"} marker bypasses scalar conversion.</p>
  *
- * <p>That rule covers array and collection element wrappers only. An empty <i>named</i> bean-property leaf
- * element is still read differently by the two backends of the standard XML parser
- * ({@link ParserFactory#createXmlParser()}): for {@code <name/>} (or {@code <name></name>}) its DOM
- * reader converts the element's empty text content through {@code valueOf("")}. Its StAX reader also uses
- * {@code valueOf("")} for String, open Object and enum properties, and uses {@code defaultValue()} for other types.
- * Both standard backends and every backend of the Abacus XML parser
- * ({@link ParserFactory#createAbacusXmlParser()}) yield {@code ""} for an empty String property. For a property with a
- * {@code numberFormat}, the standard DOM reader and all Abacus readers pass the empty text to that format, which rejects it with a
- * {@link ParsingException}, while the standard StAX reader stores the type's default. Write {@code isNull="true"} when a {@code null}
- * property is intended, and a non-empty value otherwise.</p>
+ * <p>For a String property or map value, {@code <name/>} and {@code <name></name>} both represent
+ * {@code ""}. The native readers preserve that empty string inside an {@code Optional}, {@code Nullable}
+ * or {@code Holder}, including when the payload type is {@code Object} and no more specific type is given.
+ * For example, an empty {@code <name/>} reads as {@code Optional.of("")} for an {@code Optional<String>}
+ * bean property. Use {@code isNull="true"} to indicate an absent value.</p>
+ *
+ * <p>For map values declared as {@code Optional}, {@code Nullable} or {@code Holder}, the
+ * standard StAX reader converts an explicit {@code isNull="true"}
+ * marker on the value to the type's default, such as {@code Optional.empty()} or a holder of
+ * {@code null}. The standard DOM reader and all Abacus XML readers store {@code null} for that
+ * marker. This distinction applies to XML elements. A map written as JSON text follows the
+ * JSON reader's conversion rules.</p>
+ *
+ * <p>The standard DOM reader and all Abacus readers convert empty property text with the property's format
+ * or {@code valueOf("")}. The standard StAX reader converts empty text for character sequences, open
+ * {@code Object} values, enums and wrapped primitive payloads. It uses {@code defaultValue()} for other
+ * types. For example, an empty numeric property with a {@code numberFormat} takes its default on the
+ * standard StAX reader and raises {@link ParsingException} on the other readers.</p>
+ *
+ * <p>For bean properties and individual XML elements, the native writers use a null marker for a
+ * {@link com.landawn.abacus.util.Holder} whose payload is absent. A declared holder property reads
+ * the marker as a holder of {@code null}. A collection, array or map slot follows the same null
+ * rules as an explicitly null item, so the holder itself may be absent. The text {@code "null"}
+ * remains a string in a {@code Holder<String>}. When circular references are enabled, a holder
+ * pointing to an enclosing object uses the same null marker as a direct reference. The Abacus XML
+ * writer also uses the marker for absent key payloads and rejects multiple keys requiring it.</p>
+ *
+ * <p>For map keys, the Abacus XML writer uses {@link com.landawn.abacus.util.DateTimeFormat#LONG}
+ * epoch milliseconds padded to at least five characters by default. To avoid merging keys, a submillisecond
+ * {@code Timestamp} uses UTC text with six or nine fractional digits and a {@code +00:00} offset
+ * (years 0001 through 9999). A submillisecond {@code Instant} and every {@code OffsetDateTime} and
+ * {@code ZonedDateTime} use their ISO text to preserve precision, offset and zone. A complete
+ * {@code XMLGregorianCalendar} date-time in years 0001 through 9999 with a numeric zone and a submillisecond
+ * fraction uses its XML text, except for leap seconds. Fractions longer than nine digits are
+ * shortened when removing trailing zeros brings them within nanosecond precision. Keys with
+ * finer precision retain the entire fraction and require a reader supporting that extension.
+ * Earlier readers reject more than nine fractional digits. Partial XML dates, leap seconds and
+ * years outside this range still use epoch milliseconds and can lose precision.
+ * Other date formats and ordinary
+ * map values retain their configured precision. Supply the key type when reading or enable
+ * {@link XmlSerConfig#setWriteTypeInfo(boolean)} when writing. Without either, scalar keys are read as
+ * strings and equal spellings of different types can collapse into one entry.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -337,7 +374,7 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      * nodeTypes.put("employee", Type.of(Employee.class));
      * nodeTypes.put("department", Type.of(Department.class));
      *
-     * try (Reader reader = new FileReader("data.xml")) {
+     * try (Reader reader = new FileReader("data.xml", StandardCharsets.UTF_8)) {
      *     Object result = parser.deserialize(reader, config, nodeTypes);
      * }
      * }</pre>

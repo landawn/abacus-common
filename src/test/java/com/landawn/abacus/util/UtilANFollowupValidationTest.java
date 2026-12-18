@@ -31,6 +31,7 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -155,6 +156,43 @@ class UtilANFollowupValidationTest extends TestBase {
         } catch (final InvocationTargetException e) {
             throw e.getCause();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void repeatedPropertyChecksKeepGetterOrderWithoutExpandingTheNameList(final boolean ordering) {
+        final ComparisonBean first = new ComparisonBean(1);
+        final ComparisonBean equal = new ComparisonBean(1);
+        final List<String> few = Collections.nCopies(3, "value");
+        if (ordering) {
+            assertEquals(0, N.compareByProps(first, equal, few));
+        } else {
+            assertTrue(N.equalsByProps(first, equal, few));
+        }
+        assertEquals(3, first.reads);
+        assertEquals(3, equal.reads);
+
+        final List<String> many = Collections.nCopies(Integer.MAX_VALUE, "value");
+        compareBeans(ordering, first, new ValueOnlyBean(), many);
+        compareBeans(ordering, first, new ComparisonBean(2), ImmutableList.wrap(many).reversed());
+        assertThrows(IllegalArgumentException.class,
+                () -> compareBeans(ordering, first, new ValueOnlyBean(), Collections.nCopies(Integer.MAX_VALUE, "failure")));
+        assertEquals(5, first.reads);
+
+        final List<String> lazy = new java.util.AbstractList<>() {
+            @Override
+            public String get(final int index) {
+                return index == 0 ? "value" : "missing";
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> compareBeans(ordering, first, equal, lazy));
+        assertEquals(5, first.reads);
+        assertEquals(3, equal.reads);
     }
 
     @ParameterizedTest

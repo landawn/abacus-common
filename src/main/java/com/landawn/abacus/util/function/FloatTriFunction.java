@@ -40,7 +40,7 @@ public interface FloatTriFunction<R> extends Throwables.FloatTriFunction<R, Runt
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatTriFunction<String> formatter = (a, b, c) ->
-     *     String.format("%.2f, %.2f, %.2f", a, b, c);
+     *     String.format(Locale.ROOT, "%.2f, %.2f, %.2f", a, b, c);
      * String result = formatter.apply(1.5f, 2.5f, 3.5f); // Returns "1.50, 2.50, 3.50"
      *
      * FloatTriFunction<Float> sum = (a, b, c) -> a + b + c;
@@ -64,7 +64,7 @@ public interface FloatTriFunction<R> extends Throwables.FloatTriFunction<R, Runt
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatTriFunction<Float> sum = (a, b, c) -> a + b + c;
-     * FloatTriFunction<String> sumAsString = sum.andThen(f -> String.format("%.2f", f));
+     * FloatTriFunction<String> sumAsString = sum.andThen(f -> String.format(Locale.ROOT, "%.2f", f));
      * String result = sumAsString.apply(1.0f, 2.0f, 3.0f);   // "6.00"
      * }</pre>
      *

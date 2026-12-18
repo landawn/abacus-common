@@ -1,7 +1,6 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -40,7 +39,7 @@ class ReflectionAccessReview20261009Test extends TestBase {
     }
 
     @Test
-    void fieldsTheGeneratedAccessorCannotReachUseReflectionDirectly() {
+    void cachesNonPublicFieldsAndPublicFieldsWithInaccessibleTypes() {
         final HiddenFieldHolder hidden = new HiddenFieldHolder();
         assertEquals("v", Reflection.on(hidden).get("value"));
         Reflection.on(hidden).set("value", "w");
@@ -55,12 +54,11 @@ class ReflectionAccessReview20261009Test extends TestBase {
         Reflection.on(target).set("hiddenTyped", argument);
         assertSame(argument, target.hiddenTyped);
 
-        // None of these reached the generated accessor, so none was recorded as a linkage failure (which would also
-        // log the once-per-JVM "failed to link" warning meant for a broken ReflectASM deployment).
-        assertFalse(Reflection.asmUnreachableFields.get(HiddenFieldHolder.class).contains("value"));
-        assertFalse(Reflection.asmUnreachableFields.get(PublicFieldHolder.class).contains("packageValue"));
-        assertFalse(Reflection.asmUnreachableFields.get(PublicFieldHolder.class).contains("finalValue"));
-        assertFalse(Reflection.asmUnreachableFields.get(PublicFieldHolder.class).contains("hiddenTyped"));
+        assertSame(HiddenFieldHolder.class, Reflection.clsFieldPool.get(HiddenFieldHolder.class).get("value").getDeclaringClass());
+        final var fields = Reflection.clsFieldPool.get(PublicFieldHolder.class);
+        assertSame(PublicFieldHolder.class, fields.get("packageValue").getDeclaringClass());
+        assertSame(PublicFieldHolder.class, fields.get("finalValue").getDeclaringClass());
+        assertSame(HiddenArgument.class, fields.get("hiddenTyped").getType());
     }
 
     public static class AccessProbe {

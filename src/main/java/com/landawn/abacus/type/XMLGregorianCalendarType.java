@@ -16,14 +16,18 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.Calendar;
+import java.util.GregorianCalendar;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
+import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -126,8 +130,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * <ul>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>{@link XMLGregorianCalendar}: returns a defensive {@link XMLGregorianCalendar#clone() clone} preserving all fields, precision, and timezone</li>
-     *   <li>{@link Number}: its {@link Number#longValue()} is taken as milliseconds since the Unix epoch in the default
-     *       time zone, so a fractional value is truncated toward zero and a value outside the {@code long} range wraps</li>
+     *   <li>{@link Number} supplies epoch milliseconds, interpreted in the default zone. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Date} (including {@link Timestamp}): converted via {@link Dates#createXMLGregorianCalendar(java.util.Date)}, preserving millisecond/nanosecond precision</li>
      *   <li>{@link java.util.Calendar}: converted via {@link Dates#createXMLGregorianCalendar(java.util.Calendar)}</li>
      *   <li>Any other type: converted to its string representation and parsed via {@link #valueOf(String)}</li>
@@ -136,7 +139,8 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @param obj the object to convert; may be {@code null}
      * @return an {@link XMLGregorianCalendar} representing the input value, or {@code null} if {@code obj} is {@code null}
      *         or converts to an empty or literal {@code "null"} (case-insensitive) string
-     * @throws IllegalArgumentException if the input cannot be converted to a valid {@code XMLGregorianCalendar}
+     * @throws IllegalArgumentException if the number is non-finite or outside the {@code long} range,
+     *         or the input cannot be converted to a valid {@code XMLGregorianCalendar}
      */
     @MayReturnNull
     @Override
@@ -146,7 +150,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
         } else if (obj instanceof XMLGregorianCalendar xgc) {
             return (XMLGregorianCalendar) xgc.clone();
         } else if (obj instanceof Number num) {
-            return Dates.createXMLGregorianCalendar(num.longValue());
+            return Dates.createXMLGregorianCalendar(epochMillis(num));
         } else if (obj instanceof java.util.Date date) {
             return Dates.createXMLGregorianCalendar(date);
         } else if (obj instanceof java.util.Calendar cal) {
@@ -242,22 +246,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
     @MayReturnNull
     @Override
     public XMLGregorianCalendar valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Dates.createXMLGregorianCalendar(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseDateTime(cbuf, offset, length, Dates::createXMLGregorianCalendar);
     }
 
     /**
@@ -284,6 +273,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      *
      * @param x the XMLGregorianCalendar instance to convert to string
      * @return the string representation of the XMLGregorianCalendar, or {@code null} if the input is null
+     * @throws IllegalStateException if the fields of {@code x} do not form a valid XML Schema date/time type
      * @see #valueOf(String)
      * @see #valueOf(Object)
      */
@@ -315,7 +305,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
     @Override
     public XMLGregorianCalendar get(final ResultSet rs, final int columnIndex) throws IllegalArgumentException, NullPointerException, SQLException {
         final Timestamp ts = rs.getTimestamp(columnIndex);
-        return ts == null ? null : toXMLGregorianCalendar(ts);
+        return ts == null ? null : Dates.createXMLGregorianCalendar(ts);
     }
 
     /**
@@ -341,7 +331,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
     @Override
     public XMLGregorianCalendar get(final ResultSet rs, final String columnName) throws IllegalArgumentException, NullPointerException, SQLException {
         final Timestamp ts = rs.getTimestamp(columnName);
-        return ts == null ? null : toXMLGregorianCalendar(ts);
+        return ts == null ? null : Dates.createXMLGregorianCalendar(ts);
     }
 
     /**
@@ -365,6 +355,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @param x the XMLGregorianCalendar value to set, or {@code null} for SQL NULL
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter index is invalid
+     * @throws IllegalArgumentException if the instant is outside the JDBC timestamp range
      */
     @Override
     public void set(final PreparedStatement statement, final int columnIndex, final XMLGregorianCalendar x) throws NullPointerException, SQLException {
@@ -392,20 +383,11 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @param x the XMLGregorianCalendar value to set, or {@code null} for SQL NULL
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter name is invalid
+     * @throws IllegalArgumentException if the instant is outside the JDBC timestamp range
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final XMLGregorianCalendar x) throws NullPointerException, SQLException {
         statement.setTimestamp(parameterName, (x == null) ? null : toTimestamp(x));
-    }
-
-    /**
-     * Converts a JDBC timestamp using the default-zone calendar fields, retaining nanosecond precision.
-     *
-     * @param timestamp the non-null JDBC value
-     * @return a new XML calendar retaining nanosecond precision
-     */
-    private static XMLGregorianCalendar toXMLGregorianCalendar(final Timestamp timestamp) {
-        return Dates.createXMLGregorianCalendar(timestamp);
     }
 
     /**
@@ -416,7 +398,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @return a new JDBC timestamp for the resolved instant
      */
     private static Timestamp toTimestamp(final XMLGregorianCalendar calendar) {
-        final Timestamp result = Dates.createTimestamp(calendar.toGregorianCalendar());
+        final Timestamp result = Utils.toTimestamp(toEpochMillis(calendar));
         final BigDecimal fraction = calendar.getFractionalSecond();
 
         if (fraction != null) {
@@ -425,6 +407,42 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
         }
 
         return result;
+    }
+
+    /**
+     * Resolves an XML calendar using {@link XMLGregorianCalendar#toGregorianCalendar()} and checks
+     * that its arbitrary-precision year survived the conversion. The XML parser and JDBC writer
+     * share this check so that an out-of-range year cannot wrap to an unrelated date.
+     *
+     * @param calendar the XML calendar to resolve
+     * @return epoch milliseconds, discarding sub-millisecond precision
+     * @throws NullPointerException if {@code calendar} is {@code null}
+     * @throws IllegalArgumentException if the resolved year falls outside the epoch-millisecond range
+     */
+    @Internal
+    public static long toEpochMillis(final XMLGregorianCalendar calendar) {
+        final GregorianCalendar resolved = calendar.toGregorianCalendar();
+        final long millis = resolved.getTimeInMillis();
+        // XML years have arbitrary precision. GregorianCalendar narrows them to int and can also
+        // wrap the epoch calculation. Verify the resolved year in the same zone near the limits.
+        if (calendar.getEon() != null || calendar.getYear() > 290_000_000
+                || (calendar.getYear() < -290_000_000 && calendar.getYear() != javax.xml.datatype.DatatypeConstants.FIELD_UNDEFINED)) {
+            final BigInteger expected = calendar.getEonAndYear();
+            final long year = resolved.get(Calendar.YEAR);
+            final long signedYear = resolved.get(Calendar.ERA) == GregorianCalendar.BC ? -year : year;
+            final BigInteger actual = BigInteger.valueOf(signedYear);
+            // Valid XML Schema dateTime allows leap second 60 (and end-of-day 24:00:00), which
+            // GregorianCalendar normalizes from Dec 31 into Jan 1 of year expected + 1.
+            final boolean yearRollover = calendar.getMonth() == 12 && calendar.getDay() == 31
+                    && ((calendar.getHour() == 23 && calendar.getMinute() == 59 && calendar.getSecond() == 60)
+                            || (calendar.getHour() == 24 && calendar.getMinute() == 0 && calendar.getSecond() == 0))
+                    && resolved.get(Calendar.MONTH) == Calendar.JANUARY && resolved.get(Calendar.DAY_OF_MONTH) == 1
+                    && actual.equals(expected.add(BigInteger.ONE));
+            if (!actual.equals(expected) && !yearRollover) {
+                throw new IllegalArgumentException("XML calendar year is outside the epoch-millisecond range: " + expected);
+            }
+        }
+        return millis;
     }
 
     /**
@@ -440,11 +458,6 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * type.appendTo(sb, xmlGregorianCalendar);   // Appends formatted date/time
      * }</pre>
      *
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the Appendable to write to
      * @param x the XMLGregorianCalendar value to append
@@ -475,7 +488,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * This method handles different date/time formats based on the provided configuration:
      * </p>
      * <ul>
-     *   <li>{@code config} is {@code null} or its date-time format is {@code null}: uses the default date format</li>
+     *   <li>A null configuration or format writes the XML Schema lexical value from {@link #stringOf(XMLGregorianCalendar)}.</li>
      *   <li>{@link DateTimeFormat#LONG LONG}: writes the epoch milliseconds</li>
      *   <li>{@link DateTimeFormat#ISO_8601_DATE_TIME ISO_8601_DATE_TIME}: writes in ISO 8601 date-time format</li>
      *   <li>{@link DateTimeFormat#ISO_8601_TIMESTAMP ISO_8601_TIMESTAMP}: writes in ISO 8601 timestamp format</li>
@@ -491,21 +504,12 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
      * JsonSerConfig config = JsonSerConfig.create();
      * try {
-     *     type.serializeTo(writer, xmlGregorianCalendar, config);   // Writes formatted date/time
+     *     type.serializeTo(writer, xmlGregorianCalendar, config);   // Writes epoch milliseconds by default
      * } finally {
      *     Objectory.recycle(writer);
      * }
      * }</pre>
      *
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the CharacterWriter to write to
      * @param x the XMLGregorianCalendar value to write
@@ -513,82 +517,39 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @throws NullPointerException if {@code writer} is null when writing the null literal, a quotation mark or the LONG representation
      * @throws IOException if directly writing the null literal, a quotation mark or the LONG representation fails
      * @throws IllegalArgumentException if {@code writer} is null when formatting a non-null value without quotation, or an explicit ISO format
-     *         cannot represent the value's year
+     *         cannot represent the value's year, or the LONG format overflows epoch milliseconds
      * @throws IllegalStateException if the default format is selected and the fields of {@code x} do not form a valid XML Schema date/time type
      * @throws UncheckedIOException if writing the formatted text of a non-null value fails
      */
-    @SuppressWarnings("null")
     @Override
     public void serializeTo(final CharacterWriter writer, final XMLGregorianCalendar x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, IllegalArgumentException, IllegalStateException, UncheckedIOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
+            return;
+        }
+
+        final DateTimeFormat format = config == null ? null : config.getDateTimeFormat();
+        if (format == DateTimeFormat.LONG) {
+            writer.write(toEpochMillis(x));
+            return;
+        }
+
+        final String pattern = Utils.datePattern(format);
+        final char quote = config == null ? 0 : config.getStringQuotation();
+        if (quote == 0) {
+            Dates.formatTo(x, pattern, null, writer);
         } else {
-            final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
-
-            if (isQuote) {
-                // Fix (review 2026-11-26): format before writing the opening quotation, as InstantType.serializeTo does,
-                // so an IllegalArgumentException (ISO year outside 0001-9999) or IllegalStateException (invalid field set)
-                // no longer leaves a dangling quotation mark in the writer.
-                final DateTimeFormat dateTimeFormat = config.getDateTimeFormat();
-                final String text;
-
-                if (dateTimeFormat == null) {
-                    text = Dates.format(x, null, null);
-                } else {
-                    switch (dateTimeFormat) {
-                        case ISO_8601_DATE_TIME:
-                            text = Dates.format(x, Dates.ISO_8601_DATE_TIME_FORMAT, null);
-
-                            break;
-
-                        case ISO_8601_TIMESTAMP:
-                            text = Dates.format(x, Dates.ISO_8601_TIMESTAMP_FORMAT, null);
-
-                            break;
-
-                        default:
-                            throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
-                    }
-                }
-
-                writer.write(config.getStringQuotation());
-
-                try {
-                    writer.write(text);
-                } catch (final IOException e) {
-                    // the text used to be appended through Dates.formatTo, which reports write failures this way
-                    throw new UncheckedIOException(e);
-                }
-
-                writer.write(config.getStringQuotation());
-
-                return;
+            // Format first so an invalid value leaves no unmatched opening quotation.
+            final String text = Dates.format(x, pattern, null);
+            writer.write(quote);
+            try {
+                writer.write(text);
+            } catch (final IOException e) {
+                // XML calendar text retains the Dates.formatTo failure contract.
+                throw new UncheckedIOException(e);
             }
-
-            if ((config == null) || (config.getDateTimeFormat() == null)) {
-                Dates.formatTo(x, null, null, writer);
-            } else {
-                switch (config.getDateTimeFormat()) {
-                    case LONG:
-                        writer.write(x.toGregorianCalendar().getTimeInMillis());
-
-                        break;
-
-                    case ISO_8601_DATE_TIME:
-                        Dates.formatTo(x, Dates.ISO_8601_DATE_TIME_FORMAT, null, writer);
-
-                        break;
-
-                    case ISO_8601_TIMESTAMP:
-                        Dates.formatTo(x, Dates.ISO_8601_TIMESTAMP_FORMAT, null, writer);
-
-                        break;
-
-                    default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
-                }
-            }
+            writer.write(quote);
         }
     }
 }

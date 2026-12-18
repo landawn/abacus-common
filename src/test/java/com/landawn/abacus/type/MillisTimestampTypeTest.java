@@ -84,6 +84,25 @@ public class MillisTimestampTypeTest extends TestBase {
     }
 
     @Test
+    public void rejectsMillisThatCannotBeReadBackBeforeBinding() throws SQLException {
+        final long firstWhole = Long.MIN_VALUE / 1000 * 1000;
+        final Timestamp wrapped = new Timestamp(Long.MAX_VALUE);
+        // Adding the fractional millisecond part to this second overflows Timestamp.getTime().
+        wrapped.setNanos(808_000_000);
+
+        for (final Timestamp invalid : new Timestamp[] { new Timestamp(Long.MIN_VALUE), new Timestamp(firstWhole - 1), wrapped }) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> millisTimestampType.set(mockPreparedStatement, 1, invalid));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> millisTimestampType.set(mockCallableStatement, "timestampParam", invalid));
+        }
+
+        Mockito.verifyNoInteractions(mockPreparedStatement, mockCallableStatement);
+        millisTimestampType.set(mockPreparedStatement, 1, new Timestamp(firstWhole));
+        millisTimestampType.set(mockCallableStatement, "timestampParam", new Timestamp(Long.MAX_VALUE));
+        Mockito.verify(mockPreparedStatement).setLong(1, firstWhole);
+        Mockito.verify(mockCallableStatement).setLong("timestampParam", Long.MAX_VALUE);
+    }
+
+    @Test
     public void testSetPreparedStatementWithNull() throws SQLException {
         millisTimestampType.set(mockPreparedStatement, 1, null);
         Mockito.verify(mockPreparedStatement).setNull(1, Types.BIGINT);

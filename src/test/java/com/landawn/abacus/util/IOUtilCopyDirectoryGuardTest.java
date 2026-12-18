@@ -23,6 +23,8 @@ import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -64,6 +66,33 @@ public class IOUtilCopyDirectoryGuardTest extends TestBase {
 
     @TempDir
     Path tempFolder;
+
+    @Test
+    public void copyRefusesEntryCreatedDuringSourceOpen() throws Exception {
+        final File source = file(root(), "input", "source");
+        final Path destination = tempFolder.resolve("output");
+        final File competingSource = new File(source.getPath()) {
+            @Override
+            public String getPath() {
+                // Source open happens between the preliminary destination check and destination open.
+                if (!Files.exists(destination)) {
+                    try {
+                        Files.writeString(destination, "competing writer");
+                    } catch (final IOException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                return super.getPath();
+            }
+        };
+
+        final Method copy = IOUtil.class.getDeclaredMethod("doCopyFile", File.class, File.class, boolean.class);
+        copy.setAccessible(true);
+        final InvocationTargetException failure = assertThrows(InvocationTargetException.class,
+                () -> copy.invoke(null, competingSource, destination.toFile(), false));
+        assertTrue(failure.getCause() instanceof FileAlreadyExistsException);
+        assertEquals("competing writer", Files.readString(destination));
+    }
 
     private File root() {
         return tempFolder.toFile();

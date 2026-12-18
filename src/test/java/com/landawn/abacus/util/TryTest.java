@@ -58,6 +58,139 @@ public class TryTest extends TestBase {
     }
 
     @Test
+    public void taskCauseCanAlsoBeTheLocalCloseFailure() {
+        final IOException cause = new IOException("task");
+        final InvocationTargetException shared = new InvocationTargetException(cause) {
+            private int reads;
+
+            @Override
+            public Throwable getCause() {
+                assertEquals(1, ++reads);
+                return cause;
+            }
+        };
+        final AutoCloseable resource = () -> {
+            throw shared;
+        };
+        final RuntimeException failure = assertThrows(RuntimeException.class, () -> Try.with(resource).run(value -> {
+            throw new ExecutionException(shared);
+        }));
+        assertSame(cause, failure.getCause());
+        assertSame(shared, failure.getSuppressed()[0]);
+    }
+
+    @Test
+    public void onlyTheConversionPrefixIsCachedButInterruptsAreFoundAtAnyDepth() {
+        final class Layer extends InvocationTargetException {
+            Layer(final Throwable cause) {
+                super(cause);
+            }
+
+            @Override
+            public Throwable fillInStackTrace() {
+                return this;
+            }
+        }
+
+        Exception failure = new InterruptedException("leaf");
+        for (int i = 0; i < 16_384; i++) {
+            failure = new Layer(failure);
+        }
+
+        final Exception top = failure;
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        final com.sun.management.ThreadMXBean allocations = bean instanceof com.sun.management.ThreadMXBean extended
+                && extended.isThreadAllocatedMemorySupported() && extended.isThreadAllocatedMemoryEnabled() ? extended : null;
+
+        try {
+            for (int i = 0; i < 2; i++) {
+                final long start = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes();
+                final RuntimeException result = assertThrows(RuntimeException.class, () -> Try.run(() -> {
+                    throw top;
+                }));
+                final long bytes = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes() - start;
+
+                assertTrue(Thread.interrupted());
+                Throwable expected = top;
+                for (int j = 0; j < ExceptionUtil.MAX_DEPTH_FOR_LOOP_CAUSE; j++) {
+                    expected = expected.getCause();
+                }
+                assertSame(expected, result.getCause());
+
+                if (i > 0 && allocations != null) {
+                    assertTrue(bytes < 128 * 1024L, () -> "A linear cause chain required " + bytes + " bytes of bookkeeping");
+                }
+            }
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void branchTraversalPreservesTheSingleReadCauseOfTheConversionPath() {
+        final IOException expected = new IOException("operation");
+        final InvocationTargetException inner = new InvocationTargetException(expected) {
+            private int reads;
+
+            @Override
+            public Throwable getCause() {
+                assertEquals(1, ++reads);
+                return expected;
+            }
+        };
+        final InvocationTargetException outer = new InvocationTargetException(inner);
+        for (int i = 0; i < 2 * ExceptionUtil.MAX_DEPTH_FOR_LOOP_CAUSE; i++) {
+            outer.addSuppressed(new InvocationTargetException(new IOException("cleanup")));
+        }
+
+        final RuntimeException failure = assertThrows(RuntimeException.class, () -> Try.run(() -> {
+            throw outer;
+        }));
+        assertSame(expected, failure.getCause());
+        assertEquals(outer.getSuppressed().length, failure.getSuppressed().length);
+    }
+
+    @Test
+    public void interruptionScanDoesNotRevisitTheLinearPrefix() {
+        final IOException nested = new IOException();
+        nested.addSuppressed(new InterruptedException());
+        final AtomicInteger reads = new AtomicInteger();
+        final IOException outer = new IOException() {
+            @Override
+            public Throwable getCause() {
+                assertEquals(1, reads.incrementAndGet());
+                return nested;
+            }
+        };
+
+        try {
+            Try.restoreInterruptedStatusIfNeeded(outer);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void finalActionDoesNotDisplaceAnUndeclaredRecoveryFailure() {
+        final IOException recovery = new IOException("recovery");
+        final IllegalStateException cleanup = new IllegalStateException("cleanup");
+        final Try<TestCloseable> operation = Try.with(new TestCloseable(), () -> {
+            throw cleanup;
+        });
+
+        assertSame(recovery, assertThrows(IOException.class, () -> operation.run(resource -> {
+            throw new IOException("operation");
+        }, error -> TryTest.<RuntimeException> throwUnchecked(recovery))));
+        assertSame(cleanup, recovery.getSuppressed()[0]);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> void throwUnchecked(final Throwable error) throws X {
+        throw (X) error;
+    }
+
+    @Test
     public void testWith() {
         TestCloseable c = new TestCloseable();
         Try.with(c).run(r -> assertFalse(r.isClosed()));
@@ -362,8 +495,8 @@ public class TryTest extends TestBase {
             }));
             assertFalse(Thread.currentThread().isInterrupted());
 
-            // The resource overloads convert through ExceptionUtil.toRuntimeException(..), which unwraps the
-            // wrapper: the decision must already have been taken on the original exception.
+            // Resource operations must determine which thread was interrupted before
+            // conversion unwraps the ExecutionException.
             assertThrows(RuntimeException.class, () -> Try.with(new TestCloseable()).run(c -> {
                 throw new ExecutionException(new InterruptedException("task"));
             }));
@@ -374,7 +507,7 @@ public class TryTest extends TestBase {
             }));
             assertFalse(Thread.currentThread().isInterrupted());
 
-            // The rejected branch of the predicate overloads throws through executeWithFinalAction too.
+            // Rejecting a fallback must preserve the same distinction.
             assertThrows(RuntimeException.class, () -> Try.with(new TestCloseable()).call(c -> {
                 throw new ExecutionException(new InterruptedException("task"));
             }, (Predicate<Exception>) e -> false, "fallback"));

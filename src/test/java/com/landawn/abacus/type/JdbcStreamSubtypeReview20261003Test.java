@@ -157,6 +157,44 @@ class JdbcStreamSubtypeReview20261003Test extends TestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = { true, false })
+    void repeatedReadFailureOnCloseKeepsItsIdentity(final boolean byIndex) {
+        final IllegalStateException failure = new IllegalStateException("driver");
+        final TrackedInput input = new TrackedInput() {
+            @Override
+            public int read() {
+                throw failure;
+            }
+
+            @Override
+            public void close() {
+                closes++;
+                throw failure;
+            }
+        };
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> get(Type.of(ByteArrayInputStream.class), input, byIndex)));
+        assertEquals(1, input.closes);
+        assertEquals(0, failure.getSuppressed().length);
+
+        final AssertionError error = new AssertionError("driver");
+        final TrackedReader reader = new TrackedReader() {
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) {
+                throw error;
+            }
+
+            @Override
+            public void close() {
+                closes++;
+                throw error;
+            }
+        };
+        assertSame(error, assertThrows(AssertionError.class, () -> get(Type.of(CharArrayReader.class), reader, byIndex)));
+        assertEquals(1, reader.closes);
+        assertEquals(0, error.getSuppressed().length);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
     void unsupportedMismatchClosesWithoutConsuming(final boolean byIndex) {
         final IOException closeFailure = new IOException("close");
         final TrackedInput binary = new TrackedInput();

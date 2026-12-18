@@ -23,6 +23,41 @@ import com.landawn.abacus.util.Tuple.Tuple2;
 public class PairTest extends TestBase {
 
     @Test
+    public void conditionalAssignmentKeepsChangesMadeByTheCallback() {
+        final Pair<String, Integer> pair = Pair.of("old", 1);
+        assertFalse(pair.setLeftIf((left, right) -> {
+            pair.setLeft("callback");
+            return false;
+        }, "replacement"));
+        assertEquals("callback", pair.left());
+
+        final IllegalStateException failure = new IllegalStateException();
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> pair.setIf((left, right) -> {
+            pair.setRight(2);
+            throw failure;
+        }, "replacement", 3)));
+        assertEquals(Pair.of("callback", 2), pair);
+    }
+
+    @Test
+    public void forEachReadsEachElementWhenItsTurnArrives() {
+        final Pair<String, Integer> pair = Pair.of("left", 1);
+        final List<Object> seen = new ArrayList<>();
+        pair.forEach(value -> {
+            seen.add(value);
+            pair.setRight(2);
+        });
+        assertEquals(List.of("left", 2), seen);
+    }
+
+    @Test
+    public void directSelfReferencesArePrintable() {
+        final Pair<Object, Object> value = new Pair<>();
+        value.set(value, value);
+        org.junit.jupiter.api.Assertions.assertEquals("((this Pair), (this Pair))", value.toString());
+    }
+
+    @Test
     public void testOfAndAccessors() {
         Pair<String, Integer> pair = Pair.of("Hello", 42);
         assertEquals("Hello", pair.left());
@@ -278,7 +313,10 @@ public class PairTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> pair.filter((Throwables.Predicate<Pair<String, Integer>, RuntimeException>) null));
 
         assertThrows(NullPointerException.class, () -> pair.toArray((Object[]) null));
-        assertThrows(ArrayStoreException.class, () -> pair.toArray(new String[2]));
+        final String[] target = { "old", "keep" };
+        assertThrows(ArrayStoreException.class, () -> pair.toArray(target));
+        assertEquals("Hello", target[0]);
+        assertEquals("keep", target[1]);
 
         Pair<String, String> strPair = Pair.of("A", "B");
         String[] oversized = { "old0", "old1", "untouched" };

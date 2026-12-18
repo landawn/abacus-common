@@ -16,6 +16,7 @@ package com.landawn.abacus.type;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Base64;
 
 import com.landawn.abacus.annotation.MayReturnNull;
@@ -31,7 +32,9 @@ import com.landawn.abacus.util.cs;
  *
  * <p>The buffer's content is defined as the bytes from index {@code 0} up to (but not including)
  * the current {@link java.nio.ByteBuffer#position() position}. The position, limit, and mark are
- * preserved across calls to {@link #stringOf(ByteBuffer)} and {@link #byteArrayOf(ByteBuffer)}.</p>
+ * preserved across calls to {@link #stringOf(ByteBuffer)} and {@link #byteArrayOf(ByteBuffer)}.
+ * This handler also compares and hashes the written bytes. The JDK buffer's own equality and
+ * ordering operations instead use the remaining bytes.</p>
  *
  * <p>JDBC {@code get}/{@code set} operations are inherited from {@link AbstractType} and therefore
  * transfer the Base64 string via {@link java.sql.ResultSet#getString} /
@@ -103,16 +106,103 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
     }
 
     /**
+     * Compares the written prefixes in signed byte order, using the same lexicographic ordering as
+     * {@link ByteBuffer#compareTo(ByteBuffer)} on those prefixes. A shorter matching prefix sorts first.
+     *
+     * @param x the first buffer, possibly {@code null}
+     * @param y the second buffer, possibly {@code null}
+     * @return a negative integer, zero, or a positive integer according to the ordering, with nulls first
+     */
+    @Override
+    public int compare(final ByteBuffer x, final ByteBuffer y) {
+        if (x == y) {
+            return 0;
+        }
+        if (x == null || y == null) {
+            return x == null ? -1 : 1;
+        }
+
+        // A decoded buffer is positioned at its limit. Comparing remaining bytes would make
+        // every pair of decoded values equal, even when their serializations differ.
+        if (x.hasArray() && y.hasArray()) {
+            // Arrays.compare uses the same signed byte ordering. A slice can start anywhere in its array.
+            final int xStart = x.arrayOffset();
+            final int yStart = y.arrayOffset();
+            return Arrays.compare(x.array(), xStart, xStart + x.position(), y.array(), yStart, yStart + y.position());
+        }
+
+        return x.slice(0, x.position()).compareTo(y.slice(0, y.position()));
+    }
+
+    /**
+     * Tests whether the buffers have identical bytes from index zero to their respective positions.
+     *
+     * @param x the first buffer, possibly {@code null}
+     * @param y the second buffer, possibly {@code null}
+     * @return {@code true} if both buffers are null or have equal written prefixes of the same length
+     */
+    @Override
+    public boolean equals(final ByteBuffer x, final ByteBuffer y) {
+        return x == y || (x != null && y != null && x.position() == y.position() && compare(x, y) == 0);
+    }
+
+    /**
+     * Compares the written bytes using {@link #equals(ByteBuffer, ByteBuffer)}.
+     *
+     * @param x the first buffer, possibly {@code null}
+     * @param y the second buffer, possibly {@code null}
+     * @return whether the written prefixes are equal or both arguments are null
+     */
+    @Override
+    public boolean deepEquals(final ByteBuffer x, final ByteBuffer y) {
+        return equals(x, y);
+    }
+
+    /**
+     * Hashes the written prefix used by {@link #equals(ByteBuffer, ByteBuffer)}.
+     *
+     * @param x the buffer, possibly {@code null}
+     * @return the hash of the bytes before the position, or zero for null
+     */
+    @Override
+    public int hashCode(final ByteBuffer x) {
+        if (x == null) {
+            return 0;
+        }
+
+        // Preserve ByteBuffer's reverse-order, signed-byte hash without creating a slice.
+        int hash = 1;
+        if (x.hasArray()) {
+            final byte[] bytes = x.array();
+            final int start = x.arrayOffset();
+            for (int i = start + x.position() - 1; i >= start; i--) {
+                hash = 31 * hash + bytes[i];
+            }
+        } else {
+            for (int i = x.position() - 1; i >= 0; i--) {
+                hash = 31 * hash + x.get(i);
+            }
+        }
+
+        return hash;
+    }
+
+    /**
+     * Hashes the written bytes using {@link #hashCode(ByteBuffer)}.
+     *
+     * @param x the buffer, possibly {@code null}
+     * @return the hash of the written prefix, or zero for null
+     */
+    @Override
+    public int deepHashCode(final ByteBuffer x) {
+        return hashCode(x);
+    }
+
+    /**
      * Converts a {@link java.nio.ByteBuffer} to its Base64-encoded string representation.
      * The encoded bytes are taken from position {@code 0} to the buffer's current
      * {@link java.nio.ByteBuffer#position() position}; the buffer's position, limit, and mark are
      * not modified.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
      *
      * @param x the {@code ByteBuffer} to encode; may be {@code null}
      * @return the Base64-encoded string of the buffer's written content,
@@ -130,10 +220,14 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
 
         if (len == 0) {
             return Strings.EMPTY;
-        } else if (x.hasArray() && x.arrayOffset() == 0 && len == x.array().length) {
+        } else if (!x.hasArray()) {
+            // The JDK encoder also copies inaccessible backing arrays. A bulk read avoids
+            // creating both the input slice and an output ByteBuffer around that copy.
+            return Base64.getEncoder().encodeToString(byteArrayOf(x));
+        } else if (x.arrayOffset() == 0 && len == x.array().length) {
             return Base64.getEncoder().encodeToString(x.array());
         } else {
-            final ByteBuffer encoded = Base64.getEncoder().encode(x.duplicate().position(0).limit(len));
+            final ByteBuffer encoded = Base64.getEncoder().encode(x.slice(0, len));
             return new String(encoded.array(), encoded.arrayOffset(), encoded.remaining(), StandardCharsets.ISO_8859_1);
         }
     }
@@ -143,10 +237,6 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
      * The resulting buffer has its position set to the length of the decoded array
      * (i.e. positioned at the end of the written data, consistent with the convention used by
      * {@link #byteArrayOf(ByteBuffer)} and {@link #valueOf(byte[])}).
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * <p>The returned buffer is an instance of the class this handler was created for: a heap buffer for
      * {@link java.nio.ByteBuffer} itself, a direct buffer for a handler whose class only direct buffers
@@ -191,10 +281,8 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
      * @throws UnsupportedOperationException if the handled buffer class is neither a heap nor a direct buffer class
      */
     private ByteBuffer wrap(final byte[] bytes) throws UnsupportedOperationException {
-        final ByteBuffer heapBuffer = ByteBufferType.valueOf(bytes);
-
-        if (typeClass.isInstance(heapBuffer)) {
-            return heapBuffer;
+        if (typeClass.isAssignableFrom(HEAP_BUFFER_CLASS)) {
+            return ByteBufferType.valueOf(bytes);
         }
 
         if (!typeClass.isAssignableFrom(DirectBufferClass.TYPE)) {
@@ -249,8 +337,7 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
                 return ByteBufferType.valueOf(byteArrayOf(buf));
             } else if (typeClass.isAssignableFrom(DirectBufferClass.TYPE)) {
                 final ByteBuffer directBuffer = ByteBuffer.allocateDirect(len);
-                directBuffer.put(buf.duplicate().position(0).limit(len));
-                return directBuffer;
+                return directBuffer.put(0, buf, 0, len).position(len);
             }
 
             throw new UnsupportedOperationException("Content construction is not supported for byte buffer class: " + typeClass.getName());

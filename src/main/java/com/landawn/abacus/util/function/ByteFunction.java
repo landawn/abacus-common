@@ -92,11 +92,8 @@ public interface ByteFunction<R> extends Throwables.ByteFunction<R, RuntimeExcep
     }
 
     /**
-     * Returns a function that always returns its input argument unchanged as a {@link Byte} object.
-     *
-     * <p>This is the identity function for byte values, performing boxing from primitive {@code byte}
-     * to {@link Byte}. It is useful when a {@code ByteFunction<Byte>} is required but no
-     * transformation is needed.
+     * Returns the shared {@link #BOX} function, which boxes its {@code byte} argument without changing its value.
+     * Use {@link ByteUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -104,10 +101,10 @@ public interface ByteFunction<R> extends Throwables.ByteFunction<R, RuntimeExcep
      * Byte result = identity.apply((byte) 42);   // Returns 42 (boxed)
      * }</pre>
      *
-     * @return a function that always returns its input argument as a Byte
+     * @return the shared boxing function
      */
     static ByteFunction<Byte> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

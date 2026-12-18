@@ -19,7 +19,6 @@ import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -27,6 +26,7 @@ import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -70,12 +70,6 @@ public abstract class AbstractLongType extends NumberType<Number> {
      * the string representation of the {@code long} value.
      * </p>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code Number} value to convert
      * @return the string representation of the {@code long} value, or {@code null} if input is {@code null}
      * @see #valueOf(String)
@@ -98,12 +92,13 @@ public abstract class AbstractLongType extends NumberType<Number> {
      * </p>
      * <ul>
      *   <li>{@code null} — returns the default value</li>
+     *   <li>{@code Byte}, {@code Short}, {@code Integer} and {@code Long} — converted directly</li>
      *   <li>{@link java.util.Date} — returns the time in milliseconds</li>
      *   <li>{@link java.util.Calendar} — returns the time in milliseconds</li>
      *   <li>{@link java.time.Instant} — returns the epoch milliseconds</li>
      *   <li>{@link java.time.ZonedDateTime} — returns the epoch milliseconds</li>
      *   <li>{@link java.time.OffsetDateTime} — returns the epoch milliseconds</li>
-     *   <li>{@link java.time.LocalDateTime} — converted to {@link java.sql.Timestamp} then to milliseconds</li>
+     *   <li>{@link java.time.LocalDateTime} — interpreted in the default time zone using {@link java.sql.Timestamp#valueOf(LocalDateTime)}</li>
      *   <li>Other objects — converted to string and parsed as a {@code long}</li>
      * </ul>
      *
@@ -120,27 +115,39 @@ public abstract class AbstractLongType extends NumberType<Number> {
             return (Long) defaultValue();
         }
 
-        if (obj instanceof Long l) {
-            return l;
-        } else if (obj instanceof Integer || obj instanceof Short || obj instanceof Byte) {
-            return ((Number) obj).longValue();
-        } else if (obj instanceof String str) {
+        if (obj instanceof String str) {
             return valueOf(str);
-        } else if (obj instanceof Date) {
-            return ((Date) obj).getTime();
-        } else if (obj instanceof Calendar) {
-            return ((Calendar) obj).getTimeInMillis();
-        } else if (obj instanceof Instant) {
-            return ((Instant) obj).toEpochMilli();
-        } else if (obj instanceof ZonedDateTime) {
-            return ((ZonedDateTime) obj).toInstant().toEpochMilli();
-        } else if (obj instanceof OffsetDateTime) {
-            return ((OffsetDateTime) obj).toInstant().toEpochMilli();
-        } else if (obj instanceof LocalDateTime) {
-            return Timestamp.valueOf((LocalDateTime) obj).getTime();
         }
 
-        return valueOf(Type.<Object> of(obj.getClass()).stringOf(obj));
+        final Long converted = tryConvertToLong(obj);
+        return converted != null ? converted : valueOf(N.stringOf(obj));
+    }
+
+    /**
+     * Converts lossless integral {@link Number}s and standard date/time instances to {@code Long}
+     * following the same rules as {@link AbstractLongType#valueOf(Object)}, or returns {@code null}
+     * if {@code unwrapped} must be converted through its text representation.
+     */
+    static Long tryConvertToLong(final Object unwrapped) {
+        if (unwrapped instanceof Long l) {
+            return l;
+        } else if (unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return ((Number) unwrapped).longValue();
+        } else if (unwrapped instanceof Date date) {
+            return date.getTime();
+        } else if (unwrapped instanceof Calendar cal) {
+            return cal.getTimeInMillis();
+        } else if (unwrapped instanceof Instant instant) {
+            return instant.toEpochMilli();
+        } else if (unwrapped instanceof ZonedDateTime zdt) {
+            return zdt.toInstant().toEpochMilli();
+        } else if (unwrapped instanceof OffsetDateTime odt) {
+            return odt.toInstant().toEpochMilli();
+        } else if (unwrapped instanceof LocalDateTime ldt) {
+            return Utils.toEpochMilli(ldt);
+        }
+
+        return null;
     }
 
     /**
@@ -159,10 +166,6 @@ public abstract class AbstractLongType extends NumberType<Number> {
      *   <li>Valid numeric strings are parsed to {@code Long} values.</li>
      * </ul>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert, may be {@code null}
      * @return the {@code Long} value, or the default value if {@code str} is empty or {@code null}
      * @throws NumberFormatException if the string cannot be parsed as a {@code long}
@@ -176,47 +179,8 @@ public abstract class AbstractLongType extends NumberType<Number> {
             return (Long) defaultValue();
         }
 
-        // Numbers.parseLongOrElse accepts exactly the text Numbers.toLong accepts, without constructing an exception
-        // or any other object for the rest. MIN_VALUE also marks rejected text, which parseRejected parses the
-        // original way, so the suffix recovery and every failure diagnostic stay off this common path.
         final long value = Numbers.parseLongOrElse(str, Long.MIN_VALUE);
-
-        return value != Long.MIN_VALUE ? value : parseRejected(str);
-    }
-
-    /**
-     * Parses text that {@link Numbers#parseLongOrElse(String, long)} did not accept as a {@code long} (or that is the text of {@code Long.MIN_VALUE}, the rejection marker), with the
-     * single-suffix recovery and the failures documented on {@link #valueOf(String)}.
-     *
-     * @param str the non-empty text to parse
-     * @return the parsed value
-     * @throws NumberFormatException if the text is not a valid integer literal, with or without its single suffix
-     * @throws ArithmeticException if the text is a well-formed integer outside the {@code long} range
-     */
-    private static long parseRejected(final String str) throws NumberFormatException, ArithmeticException {
-        // Decimal text with an F/f/D/d suffix is accepted below only once the suffix is removed. Parse that form
-        // directly instead of first constructing the exception Numbers.toLong reports for it.
-        if (hasDecimalFloatingSuffix(str)) {
-            final long value = Numbers.parseLongOrElse(str.substring(0, str.length() - 1), Long.MIN_VALUE);
-
-            if (value != Long.MIN_VALUE) {
-                return value;
-            }
-        }
-
-        try {
-            return Numbers.toLong(str);
-        } catch (final NumberFormatException e) {
-            if (str.length() > 1) {
-                final char ch = str.charAt(str.length() - 1);
-
-                if (isNumericTypeSuffix(ch) && !isNumericTypeSuffix(str.charAt(str.length() - 2))) {
-                    return Numbers.toLong(str.substring(0, str.length() - 1));
-                }
-            }
-
-            throw e;
-        }
+        return value != Long.MIN_VALUE ? value : parseIntegralFallback(str, Numbers::toLong);
     }
 
     /**
@@ -339,31 +303,30 @@ public abstract class AbstractLongType extends NumberType<Number> {
     /**
      * Appends the string representation of a {@code long} value to an {@code Appendable}.
      * Writes {@code "null"} if the value is {@code null}, otherwise writes the numeric value.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes the configured JSON/XML
-     * numeric form. Only {@code writeLongAsString} with a non-zero quotation character writes quoted output.
      *
      * @param appendable the {@code Appendable} to write to
      * @param x the {@code Number} value to append as {@code long}, may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Number x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(N.stringOf(x.longValue()));
+            appendLong(Objects.requireNonNull(appendable), x.longValue());
+        }
+    }
+
+    static void appendLong(final Appendable appendable, final long value) throws IOException {
+        if (appendable instanceof StringBuilder sb) {
+            sb.append(value);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(value);
+        } else if (appendable instanceof CharacterWriter writer) {
+            writer.write(value);
+        } else {
+            appendable.append(N.stringOf(value));
         }
     }
 
@@ -375,14 +338,6 @@ public abstract class AbstractLongType extends NumberType<Number> {
      * <strong>and</strong> {@code getStringQuotation()} is non-zero, the long value is wrapped in the
      * configured quotation character; otherwise the long is written unquoted.
      * </p>
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the numeric literal form to the
-     * {@code CharacterWriter}, except that {@code writeLongAsString} with a non-zero quotation character writes the
-     * long value as a quoted JSON/XML string.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML using the configured
-     * long-number representation, whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style
-     * rendering.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code Number} value to write as {@code long}, may be {@code null}
@@ -391,21 +346,34 @@ public abstract class AbstractLongType extends NumberType<Number> {
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
-    public void serializeTo(final CharacterWriter writer, Number x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        x = x == null && config != null && config.isWriteNullNumberAsZero() ? Numbers.LONG_ZERO : x;
+    public void serializeTo(final CharacterWriter writer, final Number x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        // A destination or configuration callback can mutate the Number, even on the opening quotation.
+        Objects.requireNonNull(writer);
+        writeLong(writer, x == null, x == null ? 0L : x.longValue(), config);
+    }
 
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
+    static void writeLong(final CharacterWriter writer, final boolean absent, final long value, final JsonXmlSerConfig<?> config) throws IOException {
+        if (!writeNullNumberIfNeeded(writer, absent, config)) {
+            writeLong(writer, value, longQuotation(config), false);
+        }
+    }
+
+    static char longQuotation(final JsonXmlSerConfig<?> config) {
+        // Read the quotation once. A custom getter can return a different character on the next call.
+        return config != null && config.isWriteLongAsString() ? config.getStringQuotation() : 0;
+    }
+
+    static void writeLong(final CharacterWriter writer, final long value, final char quotation, final boolean escapeQuotation) throws IOException {
+        if (quotation == 0) {
+            writer.write(value);
+        } else if (escapeQuotation) {
+            writer.writeCharacter(quotation);
+            writer.write(value);
+            writer.writeCharacter(quotation);
         } else {
-            if (config != null && config.isWriteLongAsString() && config.getStringQuotation() != 0) {
-                final char ch = config.getStringQuotation();
-
-                writer.write(ch);
-                writer.write(x.longValue());
-                writer.write(ch);
-            } else {
-                writer.write(x.longValue());
-            }
+            writer.write(quotation);
+            writer.write(value);
+            writer.write(quotation);
         }
     }
 }

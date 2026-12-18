@@ -33,7 +33,7 @@ public interface ToDoubleBiFunction<T, U> extends Throwables.ToDoubleBiFunction<
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ToDoubleBiFunction<String, Integer> lengthMultiplier = (str, num) -> str.length() * num;
+     * ToDoubleBiFunction<String, Integer> lengthMultiplier = (str, num) -> (double) str.length() * num;
      * double result1 = lengthMultiplier.applyAsDouble("Hello", 2);   // returns 10.0
      *
      * ToDoubleBiFunction<Integer, Integer> divider = (a, b) -> (double) a / b;

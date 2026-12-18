@@ -110,12 +110,6 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
      * // Returns: null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the OptionalShort object to convert
      * @return the string representation of the short value, or {@code null} if empty or null
      * @see #valueOf(String)
@@ -146,10 +140,6 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
      * // Returns: OptionalShort.empty()
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert
      * @return an OptionalShort containing the parsed short value, or empty if the input is empty or null
      * @throws NumberFormatException if the string is not a valid integer token
@@ -163,13 +153,30 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
     }
 
     /**
+     * Parses a slice with the grammar and empty-value policy of {@link #valueOf(String)}.
+     *
+     * @throws NumberFormatException if the nonempty slice is malformed
+     * @throws ArithmeticException if the integer is outside the target range
+     */
+    @Override
+    public OptionalShort valueOf(final char[] cbuf, final int offset, final int length)
+            throws IndexOutOfBoundsException, NumberFormatException, ArithmeticException {
+        final long value = getClass() == OptionalShortType.class ? plainInteger(cbuf, offset, length) : Long.MIN_VALUE;
+        return value >= Short.MIN_VALUE && value <= Short.MAX_VALUE ? OptionalShort.of((short) value) : super.valueOf(cbuf, offset, length);
+    }
+
+    /**
      * Converts an object to an {@link OptionalShort}.
+     *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
      *
      * @param obj the object to convert; may be {@code null}
      * @return an {@code OptionalShort} containing the converted value, or {@link OptionalShort#empty()} if {@code obj} is
      *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
      * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
      * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code short} range
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public OptionalShort valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
@@ -179,13 +186,11 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
             return opt;
         }
 
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return OptionalShort.empty();
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof Short || unwrapped instanceof Byte) {
             return OptionalShort.of(((Number) unwrapped).shortValue());
@@ -220,9 +225,8 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
      * @param columnIndex the column index (1-based) to retrieve the value from
      * @return an OptionalShort containing the short value, or empty if the column value is SQL NULL. A non-{@code Number}
      *         column value is coerced with {@link Numbers#toShort(Object)}, so an empty string yields a <i>present</i>
-     *         zero, unlike {@link #valueOf(String)} which answers empty for {@code ""}. ({@code ShortType.get} is not a
-     *         reference for this case: it reads {@link java.sql.ResultSet#getShort(int)} rather than
-     *         {@code getObject}, so a text column is coerced there by the JDBC driver.)
+     *         zero, as in {@link ShortType#get(ResultSet, int)}. In contrast, {@link #valueOf(String)} returns
+     *         an empty optional for {@code ""}.
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
      * @throws NumberFormatException if a non-{@code Number} column value is not a valid number token (a blank string included)
@@ -259,9 +263,8 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
      * @param columnName the label for the column specified with the SQL AS clause
      * @return an OptionalShort containing the short value, or empty if the column value is SQL NULL. A non-{@code Number}
      *         column value is coerced with {@link Numbers#toShort(Object)}, so an empty string yields a <i>present</i>
-     *         zero, unlike {@link #valueOf(String)} which answers empty for {@code ""}. ({@code ShortType.get} is not a
-     *         reference for this case: it reads {@link java.sql.ResultSet#getShort(String)} rather than
-     *         {@code getObject}, so a text column is coerced there by the JDBC driver.)
+     *         zero, as in {@link ShortType#get(ResultSet, String)}. In contrast, {@link #valueOf(String)} returns
+     *         an empty optional for {@code ""}.
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
      * @throws NumberFormatException if a non-{@code Number} column value is not a valid number token (a blank string included)
@@ -342,51 +345,26 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
     }
 
     /**
-     * Appends the string representation of an {@link OptionalShort} to an Appendable.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
+     * Appends the contained decimal value, or {@code null} for a null or empty optional.
      *
      * @param appendable the Appendable to write to
      * @param x the OptionalShort value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final OptionalShort x) throws NullPointerException, IOException {
         if (x == null || x.isEmpty()) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(N.stringOf(x.get()));
+            AbstractIntegerType.appendInt(appendable, x.get());
         }
     }
 
     /**
-     * Writes the character representation of an {@link OptionalShort} to a CharacterWriter.
-     * This method is typically used for JSON/XML serialization.
-     * <p>
-     * A {@code null} or empty optional is written as {@code null} unless {@code config.isWriteNullNumberAsZero()} is
-     * set, in which case {@code 0} is written - the same substitution {@code ShortType} and {@code MutableShortType}
-     * apply to a {@code null} value. A substituted zero reads back as a <i>present</i>
-     * {@code OptionalShort.of((short) 0)}, which is what the flag asks for. The XML serializers represent an empty
-     * optional property with the {@code isNull="true"} attribute form rather than with the text written here.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the numeric value of a present optional. A null or empty optional produces {@code null} by default.
+     * With {@code writeNullNumberAsZero}, it produces {@code 0}, which reads back as a present optional.
+     * XML serializers mark an empty optional property with the {@code isNull="true"} attribute.
      *
      * @param writer the CharacterWriter to write to
      * @param x the OptionalShort value to write
@@ -396,14 +374,9 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final OptionalShort x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null || x.isEmpty()) {
-            if (config != null && config.isWriteNullNumberAsZero()) {
-                writer.write((short) 0);
-            } else {
-                writer.write(NULL_CHAR_ARRAY);
-            }
-        } else {
-            writer.write(x.get());
+        final boolean absent = x == null || x.isEmpty();
+        if (!NumberType.writeNullNumberIfNeeded(writer, absent, config)) {
+            writer.write(absent ? (short) 0 : x.get());
         }
     }
 }

@@ -39,7 +39,7 @@ public interface DoubleTriConsumer extends Throwables.DoubleTriConsumer<RuntimeE
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleTriConsumer pointPrinter = (x, y, z) ->
-     *     System.out.printf("Point: (%.2f, %.2f, %.2f)%n", x, y, z);
+     *     System.out.printf(Locale.ROOT, "Point: (%.2f, %.2f, %.2f)%n", x, y, z);
      * pointPrinter.accept(1.0, 2.5, 3.7);   // Prints: Point: (1.00, 2.50, 3.70)
      * }</pre>
      *
@@ -64,7 +64,7 @@ public interface DoubleTriConsumer extends Throwables.DoubleTriConsumer<RuntimeE
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleTriConsumer printValues = (a, b, c) -> System.out.printf("Values: %.2f, %.2f, %.2f%n", a, b, c);
+     * DoubleTriConsumer printValues = (a, b, c) -> System.out.printf(Locale.ROOT, "Values: %.2f, %.2f, %.2f%n", a, b, c);
      * DoubleTriConsumer sumValues = (a, b, c) -> System.out.println("Sum: " + (a + b + c));
      *
      * // This will first print the values, then print their sum

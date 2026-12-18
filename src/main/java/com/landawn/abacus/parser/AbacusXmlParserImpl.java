@@ -14,15 +14,14 @@
 
 package com.landawn.abacus.parser;
 
-import java.io.BufferedReader;
-import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.io.Reader;
-import java.io.Writer;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
+import java.math.BigDecimal;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
@@ -37,7 +36,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
-import javax.xml.parsers.DocumentBuilder;
+import javax.xml.datatype.DatatypeConstants;
+import javax.xml.datatype.XMLGregorianCalendar;
 import javax.xml.parsers.SAXParser;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamException;
@@ -53,16 +53,25 @@ import org.xml.sax.helpers.DefaultHandler;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.ParsingException;
-import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.type.HolderType;
+import com.landawn.abacus.type.InstantType;
+import com.landawn.abacus.type.MillisTimestampType;
+import com.landawn.abacus.type.OffsetDateTimeType;
+import com.landawn.abacus.type.TimestampType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.Type.SerializationType;
+import com.landawn.abacus.type.TypeFactory;
+import com.landawn.abacus.type.XMLGregorianCalendarType;
+import com.landawn.abacus.type.ZonedDateTimeType;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.BooleanList;
 import com.landawn.abacus.util.BufferedXmlWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ConcurrentCacheMap;
+import com.landawn.abacus.util.DateTimeFormat;
+import com.landawn.abacus.util.Dates;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.IdentityHashSet;
@@ -73,15 +82,14 @@ import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.XmlUtil;
 import com.landawn.abacus.util.cs;
-import com.landawn.abacus.util.u;
 
 /**
  * Abacus-specific implementation of XML parser supporting SAX, DOM, and StAX parsing modes.
  *
- * <p>This implementation extends {@link AbstractXmlParser} and provides optimized XML serialization
- * and deserialization capabilities tailored for the abacus-common framework. It supports multiple XML
- * parsing strategies including SAX (Simple API for XML), DOM (Document Object Model), and StAX
- * (Streaming API for XML).</p>
+ * <p>This implementation extends {@link AbstractNativeXmlParser} for Abacus XML. All three readers
+ * use a value type configured under the root element's name (or its {@code name} attribute) only
+ * for an {@code Object} target. A more specific root type retains its declared schema even when a
+ * property or map key has the same name as the root.</p>
  *
  * <p>Key features:</p>
  * <ul>
@@ -99,6 +107,10 @@ import com.landawn.abacus.util.u;
  * <p>Array and collection item type attributes preserve compatible runtime types. Explicit
  * declared/configured item types retain precedence over incompatible attributes, and declared
  * generic arguments are retained when metadata selects a concrete container implementation.</p>
+ * <p>With {@link DateTimeFormat#LONG}, the built-in date, calendar (including {@link XMLGregorianCalendar}) and instant handlers write
+ * epoch milliseconds in element text using at least five characters, including a minus sign.
+ * This distinguishes short timestamps from ambiguous year-only text. Submillisecond keys can use
+ * exact text as described in {@link XmlParser}.</p>
  * <p>The same rule applies to root and nested maps and collections: runtime metadata selects construction while the declared
  * key, value and element types supply the parsing schema, including declared Optional/Nullable wrappers. Compatible
  * metadata may refine individual {@code Object} arguments without replacing specific declared arguments. Compatible
@@ -130,12 +142,8 @@ import com.landawn.abacus.util.u;
  * {@code failOnEmptyBean}. That setting controls empty beans and generic property-less objects only.
  * Use {@code Dataset.toXml()} or the JSON parser for those structured types.</p>
  *
- * <p>Parser type characteristics:</p>
- * <ul>
- *   <li><b>SAX</b>: Event-driven, memory efficient, suitable for large documents, read-only</li>
- *   <li><b>DOM</b>: Tree-based, allows random access and modification, memory intensive</li>
- *   <li><b>StAX</b>: Pull-based streaming, balanced performance, recommended for most use cases</li>
- * </ul>
+ * <p>The backend choice affects reads only. SAX consumes events, DOM reads a tree and StAX
+ * pulls events from a stream. All three use the same writer.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -165,16 +173,7 @@ import com.landawn.abacus.util.u;
  * @see XmlSerConfig
  * @see XmlDeserConfig
  */
-final class AbacusXmlParserImpl extends AbstractXmlParser {
-
-    /**
-     * Maximum number of structured values (beans, maps, collections, arrays, ...) that may be nested on one
-     * serialization path. The bound is a cycle heuristic for the default {@code circularReferenceSupported=false}
-     * mode, which tracks no object identities: a graph deeper than this is rejected with a
-     * {@link ParsingException} instead of unwinding in {@link StackOverflowError}. Kept equal to
-     * {@code XmlParserImpl.MAX_SERIALIZATION_DEPTH} so the two XML parsers reject the same graphs.
-     */
-    static final int MAX_SERIALIZATION_DEPTH = 256;
+final class AbacusXmlParserImpl extends AbstractNativeXmlParser {
 
     /** Per-thread serialization nesting depth counter (used as a single-element mutable int). */
     private static final ThreadLocal<int[]> SERIALIZATION_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
@@ -185,7 +184,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         protected Map<String, WeakReference<Class<?>>> computeValue(final Class<?> type) {
             // Keep the value JDK-only: a map subclass would retain this loader through long-lived target classes.
             // Reads are unlocked; insertion below bounds input-driven names and weak values allow class unloading.
-            return new ConcurrentHashMap<>(64);
+            return new ConcurrentHashMap<>(4);
         }
     };
 
@@ -196,23 +195,13 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     // Bounded to MAX_FALLBACK_PACKAGES on insertion so long-running dynamic-classloader JVMs cannot accumulate unbounded keys.
     private static final Map<String, Map<String, WeakReference<Class<?>>>> fallbackPackageNodeClassPool = new ConcurrentCacheMap<>(64);
 
-    // Bounded cache of all same-simple-name candidate classes per (root search package -> node name), populated only
-    // when the single-entry cache's first hit is rejected by a parser's allowlist or slot assignability check.
+    // A scan collects all matching classes. Keep only positive lists, weakly, so rejecting the first
+    // candidate can reuse the scan without spreading an anchor's misses to other classes in the package.
     private static final Map<String, Map<String, List<WeakReference<Class<?>>>>> discoveryCandidatesByPackagePool = new ConcurrentCacheMap<>(64);
 
-    private static final Map<String, NodeType> nodeTypePool = new ConcurrentCacheMap<>(64);
-
-    static {
-        nodeTypePool.put(XmlConstants.ARRAY, NodeType.ARRAY);
-        nodeTypePool.put(XmlConstants.LIST, NodeType.COLLECTION);
-        nodeTypePool.put(XmlConstants.SET, NodeType.COLLECTION);
-        nodeTypePool.put(XmlConstants.COLLECTION, NodeType.COLLECTION);
-        nodeTypePool.put(XmlConstants.MAP, NodeType.MAP);
-        nodeTypePool.put(XmlConstants.E, NodeType.ELEMENT);
-        nodeTypePool.put(XmlConstants.ENTRY, NodeType.ENTRY);
-        nodeTypePool.put(XmlConstants.KEY, NodeType.KEY);
-        nodeTypePool.put(XmlConstants.VALUE, NodeType.VALUE);
-    }
+    private static final Map<String, NodeType> NODE_TYPES = Map.of(XmlConstants.ARRAY, NodeType.ARRAY, XmlConstants.LIST, NodeType.COLLECTION, XmlConstants.SET,
+            NodeType.COLLECTION, XmlConstants.COLLECTION, NodeType.COLLECTION, XmlConstants.MAP, NodeType.MAP, XmlConstants.E, NodeType.ELEMENT,
+            XmlConstants.ENTRY, NodeType.ENTRY, XmlConstants.KEY, NodeType.KEY, XmlConstants.VALUE, NodeType.VALUE);
 
     // Reusable SAX handlers; each handler is reset before it returns to this pool.
     private static final Queue<XmlSAXHandler<?>> xmlSAXHandlerPool = new ArrayBlockingQueue<>(POOL_SIZE);
@@ -221,27 +210,26 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     // This is a pooling threshold, not a limit on the depth of accepted SAX input.
     private static final int MAX_POOLED_SAX_DEPTH = 256;
 
-    private final XmlParserType parserType;
-
     /**
      * Constructs a new AbacusXmlParserImpl with the specified parser type and default configurations.
      *
-     * @param parserType the XML parser type to use (SAX, DOM, or StAX)
+     * @param parserType the XML parser type to use (SAX, DOM, or StAX); must not be {@code null}
+     * @throws IllegalArgumentException if {@code parserType} is {@code null}
      */
     AbacusXmlParserImpl(final XmlParserType parserType) {
-        this.parserType = parserType;
+        this(parserType, null, null);
     }
 
     /**
      * Constructs a new AbacusXmlParserImpl with the specified parser type and custom configurations.
      *
-     * @param parserType the XML parser type to use (SAX, DOM, or StAX)
+     * @param parserType the XML parser type to use (SAX, DOM, or StAX); must not be {@code null}
      * @param xsc the XML serialization configuration; may be {@code null} for defaults
      * @param xdc the XML deserialization configuration; may be {@code null} for defaults
+     * @throws IllegalArgumentException if {@code parserType} is {@code null}
      */
     AbacusXmlParserImpl(final XmlParserType parserType, final XmlSerConfig xsc, final XmlDeserConfig xdc) {
-        super(xsc, xdc);
-        this.parserType = parserType;
+        super(parserType, xsc, xdc);
     }
 
     /**
@@ -249,287 +237,22 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * and an explicit allowlist of application classes permitted in XML {@code type} attributes and
      * node-name bean discovery.
      *
-     * @param parserType the XML parser type to use (SAX, DOM, or StAX)
+     * @param parserType the XML parser type to use (SAX, DOM, or StAX); must not be {@code null}
      * @param xsc the XML serialization configuration; may be {@code null} for defaults
      * @param xdc the XML deserialization configuration; may be {@code null} for defaults
      * @param allowedTypeClasses application classes permitted during deserialization; must not be {@code null} or contain {@code null}
-     * @throws IllegalArgumentException if {@code allowedTypeClasses} is {@code null}
+     * @throws IllegalArgumentException if {@code parserType} or {@code allowedTypeClasses} is {@code null}, or an approved XML type name is ambiguous
      * @throws NullPointerException if {@code allowedTypeClasses} contains a {@code null} element
      */
     AbacusXmlParserImpl(final XmlParserType parserType, final XmlSerConfig xsc, final XmlDeserConfig xdc, final java.util.Set<Class<?>> allowedTypeClasses)
             throws IllegalArgumentException, NullPointerException {
-        super(xsc, xdc, allowedTypeClasses);
-        this.parserType = parserType;
+        super(parserType, xsc, xdc, allowedTypeClasses);
     }
 
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This abacus-specific implementation writes the XML output via a buffered character writer.
-     * Serialization always uses the same writer-based output regardless of the configured
-     * {@link XmlParserType}; the parser type only affects which parsing strategy is used during
-     * deserialization (SAX, DOM, or StAX).</p>
-     *
-     * <p>A root value whose type is directly serializable (String, Character, Date, primitive arrays and
-     * other scalar types) is written as its plain text form ({@code Type.stringOf}) with XML escaping but
-     * no enclosing element; that text is not an XML document and cannot be passed back to
-     * {@code deserialize}. Wrap such a value in a bean, map, collection or object array to obtain an
-     * element form.</p>
-     *
-     * <p>String and character values are checked for code units XML 1.0 cannot carry (U+0000..U+0008,
-     * U+000B, U+000C, U+000E..U+001F, isolated surrogates, U+FFFE, U+FFFF): a {@code char}/{@code Character}
-     * property holding {@code '\0'} (the field default) is rejected, as is every other unrepresentable
-     * value, with a {@link ParsingException}. Exclusion.DEFAULT may omit default-valued properties.
-     * An empty {@code Optional}/{@code OptionalInt}/{@code Nullable}/{@code java.util.Optional} property is
-     * written like a {@code null} property ({@code isNull="true"} form, or omitted under
-     * {@code Exclusion.NULL}); a present one is written as its element's text, and tuple-like values
-     * ({@code Tuple}, {@code Pair}, {@code Triple}, {@code Indexed}, {@code Timed}, {@code Map.Entry}) as their JSON text, so
-     * both read back through the property type's {@code valueOf}. {@code Nullable.of(null)} is rejected
-     * because this XML format cannot preserve its distinction from {@code Nullable.empty()}, including inside
-     * embedded JSON payloads; an
-     * omitted property (the {@code Exclusion.NULL} default) leaves the field at whatever the bean
-     * initializes it to. Wrappers and tuple-like values are unwrapped the same way in a map key, a map
-     * value, an array element and a collection element; under {@code writeTypeInfo} those elements carry no
-     * {@code type} attribute naming the wrapper or tuple (a present wrapper's element names its value's runtime
-     * type, a tuple-like value's element carries none), since the element holds the unwrapped or JSON form and
-     * the wrapper's own name is not a type attribute the readers accept.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * User user = new User("John", "Doe");
-     * String xml = parser.serialize(user);
-     *
-     * // With configuration
-     * XmlSerConfig config = new XmlSerConfig()
-     *     .setPrettyFormat(true)
-     *     .setWriteTypeInfo(true);
-     * String prettyXml = parser.serialize(user, config);
-     * }</pre>
-     *
-     * @param obj the object to serialize; may be {@code null}
-     * @param config the serialization configuration (may be {@code null} for default behavior)
-     * @return the XML string representation; returns empty string if {@code obj} is {@code null}
-     * @throws ParsingException if the object type is not supported for serialization (a bean without
-     *         serializable properties throws only when {@code failOnEmptyBean} is {@code true}), if a
-     *         present {@code Nullable} holds {@code null}, if a
-     *         String/character value contains a code unit that cannot be represented in XML 1.0, if a bean
-     *         property's custom name is not usable in the position {@code tagByPropertyName} writes it, or if more
-     *         than {@link #MAX_SERIALIZATION_DEPTH} values are nested on one path (a circular reference)
-     * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader while generating its XML
-     *         representation
-     */
     @Override
-    public String serialize(final Object obj, final XmlSerConfig config) throws ParsingException, UncheckedIOException {
-        if (obj == null) {
-            return Strings.EMPTY;
-        }
-
-        final XmlSerConfig configToUse = check(config);
-        final BufferedXmlWriter bw = Objectory.createBufferedXmlWriter();
-        final IdentityHashSet<Object> serializedObjects = !configToUse.isCircularReferenceSupported() ? null : new IdentityHashSet<>();
-
-        try {
-            write(obj, null, configToUse, null, serializedObjects, bw, false);
-
-            return bw.toString();
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            Objectory.recycle(bw);
-        }
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation writes XML output to a file. Serialization always uses the same writer-based
-     * XML output regardless of the configured {@link XmlParserType} (the parser type only affects
-     * deserialization). The file is created if it doesn't exist, and the contents are flushed and properly
-     * closed after serialization.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * User user = new User("Jane", "Smith");
-     * File outputFile = new File("user.xml");
-     *
-     * XmlSerConfig config = new XmlSerConfig()
-     *     .setPrettyFormat(true)
-     *     .setWriteTypeInfo(false);
-     * parser.serialize(user, config, outputFile);
-     * }</pre>
-     *
-     * @param obj the object to serialize; may be {@code null}
-     * @param config the serialization configuration (may be {@code null} for default behavior)
-     * @param output the file to write the XML content to; must not be {@code null}
-     * @throws IllegalArgumentException if {@code output} is {@code null} or a directory.
-     * @throws ParsingException if the object type is not supported for serialization (a bean without
-     *         serializable properties throws only when {@code failOnEmptyBean} is {@code true}), if a
-     *         present {@code Nullable} holds {@code null}, if a String/character value contains a code unit
-     *         that cannot be represented in XML 1.0, if a bean property's custom name is not usable in the
-     *         position {@code tagByPropertyName} writes it, or if more than {@link #MAX_SERIALIZATION_DEPTH}
-     *         values are nested on one path (a circular reference)
-     * @throws UncheckedIOException if creating, opening, writing, flushing or closing {@code output}, or reading a resource-backed value
-     *         while producing XML, fails
-     */
-    @Override
-    public void serialize(final Object obj, final XmlSerConfig config, final File output)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(output, cs.output);
-
-        try {
-            createNewFileIfNotExists(output);
-
-            try (final Writer writer = IOUtil.newFileWriter(output)) {
-                serialize(obj, config, writer);
-
-                writer.flush();
-            }
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation writes XML output to an output stream. Serialization always uses the same
-     * writer-based XML output regardless of the configured {@link XmlParserType} (the parser type only
-     * affects deserialization). The stream is flushed after serialization but is not closed, allowing
-     * the caller to manage the stream lifecycle.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * User user = new User("Bob", "Johnson");
-     *
-     * try (OutputStream out = new FileOutputStream("user.xml")) {
-     *     XmlSerConfig config = new XmlSerConfig()
-     *         .setPrettyFormat(true);
-     *     parser.serialize(user, config, out);
-     * }
-     * }</pre>
-     *
-     * @param obj the object to serialize; may be {@code null}
-     * @param config the serialization configuration (may be {@code null} for default behavior)
-     * @param output the output stream to write the XML content to; must not be {@code null}
-     * @throws IllegalArgumentException if {@code output} is {@code null}.
-     * @throws ParsingException if the object type is not supported for serialization (a bean without
-     *         serializable properties throws only when {@code failOnEmptyBean} is {@code true}), if a
-     *         present {@code Nullable} holds {@code null}, if a String/character value contains a code unit
-     *         that cannot be represented in XML 1.0, if a bean property's custom name is not usable in the
-     *         position {@code tagByPropertyName} writes it, or if more than {@link #MAX_SERIALIZATION_DEPTH}
-     *         values are nested on one path (a circular reference)
-     * @throws UncheckedIOException if writing or flushing XML to {@code output}, or reading a resource-backed value during
-     *         serialization, fails
-     */
-    @Override
-    public void serialize(final Object obj, final XmlSerConfig config, final OutputStream output)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(output, cs.output);
-
-        final XmlSerConfig configToUse = check(config);
-        final BufferedXmlWriter bw = Objectory.createBufferedXmlWriter(output);
-        final IdentityHashSet<Object> serializedObjects = !configToUse.isCircularReferenceSupported() ? null : new IdentityHashSet<>();
-        Throwable primaryFailure = null;
-
-        try {
-            write(obj, null, configToUse, null, serializedObjects, bw, true);
-        } catch (final IOException e) {
-            final UncheckedIOException unchecked = new UncheckedIOException(e);
-            primaryFailure = unchecked;
-            throw unchecked;
-        } catch (final Throwable t) {
-            primaryFailure = t;
-            throw t;
-        } finally {
-            try {
-                // Keep Objectory.recycle(bw) in finally without letting a secondary flush failure mask primaryFailure.
-                Objectory.recycle(bw);
-            } catch (final Throwable recycleFailure) {
-                if (primaryFailure != null) {
-                    if (recycleFailure != primaryFailure) {
-                        primaryFailure.addSuppressed(recycleFailure);
-                    }
-                } else {
-                    throw recycleFailure;
-                }
-            }
-        }
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation writes XML output to a writer. Serialization always uses the same writer-based
-     * XML output regardless of the configured {@link XmlParserType} (the parser type only affects
-     * deserialization). The writer is flushed after serialization but is not closed, allowing the caller
-     * to manage the writer lifecycle. If the provided writer is already a {@link BufferedXmlWriter}, it
-     * is used directly for optimal performance.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * User user = new User("Alice", "Williams");
-     *
-     * StringWriter sw = new StringWriter();
-     * XmlSerConfig config = new XmlSerConfig()
-     *     .setPrettyFormat(true)
-     *     .setWriteTypeInfo(true);
-     * parser.serialize(user, config, sw);
-     * String xml = sw.toString();
-     * }</pre>
-     *
-     * @param obj the object to serialize; may be {@code null}
-     * @param config the serialization configuration (may be {@code null} for default behavior)
-     * @param output the writer to write the XML content to; must not be {@code null}
-     * @throws IllegalArgumentException if {@code output} is {@code null}.
-     * @throws ParsingException if the object type is not supported for serialization (a bean without
-     *         serializable properties throws only when {@code failOnEmptyBean} is {@code true}), if a
-     *         present {@code Nullable} holds {@code null}, if a String/character value contains a code unit
-     *         that cannot be represented in XML 1.0, if a bean property's custom name is not usable in the
-     *         position {@code tagByPropertyName} writes it, or if more than {@link #MAX_SERIALIZATION_DEPTH}
-     *         values are nested on one path (a circular reference)
-     * @throws UncheckedIOException if writing or flushing XML to {@code output}, or reading a resource-backed value during
-     *         serialization, fails
-     */
-    @Override
-    public void serialize(final Object obj, final XmlSerConfig config, final Writer output)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(output, cs.output);
-
-        final XmlSerConfig configToUse = check(config);
-        final boolean isBufferedWriter = output instanceof BufferedXmlWriter;
-        final BufferedXmlWriter bw = isBufferedWriter ? (BufferedXmlWriter) output : Objectory.createBufferedXmlWriter(output);
-        final IdentityHashSet<Object> serializedObjects = !configToUse.isCircularReferenceSupported() ? null : new IdentityHashSet<>();
-        Throwable primaryFailure = null;
-
-        try {
-            write(obj, null, configToUse, null, serializedObjects, bw, true);
-        } catch (final IOException e) {
-            final UncheckedIOException unchecked = new UncheckedIOException(e);
-            primaryFailure = unchecked;
-            throw unchecked;
-        } catch (final Throwable t) {
-            primaryFailure = t;
-            throw t;
-        } finally {
-            if (!isBufferedWriter) {
-                try {
-                    // Keep Objectory.recycle(bw) in finally without letting a secondary flush failure mask primaryFailure.
-                    Objectory.recycle(bw);
-                } catch (final Throwable recycleFailure) {
-                    if (primaryFailure != null) {
-                        if (recycleFailure != primaryFailure) {
-                            primaryFailure.addSuppressed(recycleFailure);
-                        }
-                    } else {
-                        throw recycleFailure;
-                    }
-                }
-            }
-        }
+    void write(final Object obj, final XmlSerConfig config, final String indentation, final IdentityHashSet<Object> serializedObjects,
+            final BufferedXmlWriter bw, final boolean flush) throws ParsingException, IOException {
+        write(obj, null, config, indentation, serializedObjects, bw, flush);
     }
 
     /**
@@ -553,10 +276,15 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      */
     void write(final Object obj, final PropInfo propInfo, final XmlSerConfig config, final String indentation, final IdentityHashSet<Object> serializedObjects,
             final BufferedXmlWriter bw, final boolean flush) throws ParsingException, IOException {
+        writeNative(obj, propInfo, config, indentation, serializedObjects, bw, flush, declaredSlots(propInfo), propInfo == null);
+    }
+
+    private void writeNative(final Object obj, final PropInfo propInfo, final XmlSerConfig config, final String indentation,
+            final IdentityHashSet<Object> serializedObjects, final BufferedXmlWriter bw, final boolean flush, final Type<?> schema, final boolean root)
+            throws IOException {
         final XmlSerConfig configToUse = check(config);
 
         if (obj == null) {
-            IOUtil.write(Strings.EMPTY, bw);
             if (flush) {
                 bw.flush();
             }
@@ -565,6 +293,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
         final Class<?> cls = obj.getClass();
         final Type<Object> type = Type.of(cls);
+        final Type<?> declared = root ? rootSlots(type, configToUse) : schema;
 
         if (serializedObjects != null && hasCircularReference(obj, type, serializedObjects, configToUse)) {
             return;
@@ -594,14 +323,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
         try {
             if (propInfo != null && propInfo.isJsonRawValue) {
-                writeEmbeddedRawJson(bw, obj, configToUse);
+                writeCurrentAsJson(bw, null, obj, configToUse, true, serializedObjects);
             } else {
                 switch (serializationType) {
                     case SERIALIZABLE:
-                        if (type.isObjectArray()) {
-                            writeArray(obj, configToUse, indentation, serializedObjects, type, bw);
-                        } else if (type.isCollection()) {
-                            writeCollection((Collection<?>) obj, configToUse, indentation, serializedObjects, type, bw);
+                        if (type.isObjectArray() || type.isCollection()) {
+                            writeSequence(obj, configToUse, indentation, serializedObjects, type, bw, declared);
                         } else {
                             if (propInfo != null && propInfo.hasFormat) {
                                 propInfo.writePropValue(bw, obj, configToUse);
@@ -613,33 +340,29 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                                 final Object unwrapped = unwrapOptional(obj);
 
                                 if (unwrapped != null) {
-                                    writeUnwrappedValue(bw, null, unwrapped, configToUse, "Property", propInfo.name);
+                                    writeUnwrappedValue(bw, null, unwrapped, configToUse, "Property", propInfo.name, serializedObjects);
                                 }
                             } else {
                                 // The property name is passed separately so the failure message is only built on failure.
-                                writeXmlScalar(bw, type, obj, configToUse, "Property", propInfo.name);
+                                writeElementScalar(bw, type, obj, configToUse, "Property", propInfo.name, serializedObjects);
                             }
                         }
 
                         break;
 
                     case ENTITY:
-                        writeBean(obj, configToUse, indentation, serializedObjects, type, bw);
+                        writeBean(obj, configToUse, indentation, serializedObjects, type, bw, declared);
 
                         break;
 
                     case MAP:
-                        writeMap((Map<?, ?>) obj, configToUse, indentation, serializedObjects, type, bw);
+                        writeMap((Map<?, ?>) obj, configToUse, indentation, serializedObjects, type, bw, declared);
 
                         break;
 
                     case ARRAY:
-                        writeArray(obj, configToUse, indentation, serializedObjects, type, bw);
-
-                        break;
-
                     case COLLECTION:
-                        writeCollection((Collection<?>) obj, configToUse, indentation, serializedObjects, type, bw);
+                        writeSequence(obj, configToUse, indentation, serializedObjects, type, bw, declared);
 
                         break;
 
@@ -669,285 +392,84 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         }
     }
 
-    /**
-     * Writes a bean object to XML, emitting the enclosing element and serializing each
-     * serializable property.
-     *
-     * @param obj the bean to write
-     * @param config the serialization configuration
-     * @param indentation the current indentation string for pretty printing, or {@code null}
-     * @param serializedObjects set of already serialized objects for circular reference detection, or {@code null}
-     * @param type the type information for the bean
-     * @param bw the buffered XML writer
-     * @throws ParsingException if no serializable property is found in the bean class and {@code config.isFailOnEmptyBean()} is {@code true}; with
-     *         the flag off such a bean is written as an empty element
-     * @throws IOException if writing or flushing the serialized content to {@code bw} fails
-     */
-    void writeBean(final Object obj, final XmlSerConfig config, final String indentation, final IdentityHashSet<Object> serializedObjects,
-            final Type<Object> type, final BufferedXmlWriter bw) throws ParsingException, IOException {
-        //    if (hasCircularReference(obj, serializedObjects, bw)) {
-        //        return;
-        //    }
+    @Override
+    void writeNestedProperty(final Object value, final PropInfo prop, final XmlSerConfig config, final String propIndentation, final String nextIndentation,
+            final IdentityHashSet<Object> serializedObjects, final BufferedXmlWriter bw) throws ParsingException, IOException {
+        write(value, prop, config, nextIndentation, serializedObjects, bw, false);
 
-        final Class<?> cls = type.javaType();
-        final BeanInfo beanInfo = ParserUtil.getBeanInfo(type.reflectType());
-
-        // Gate on the flag only, exactly like JsonParserImpl.writeBean: the code below already emits the
-        // start and end tags, so with the flag off an all-ignored bean is written as an empty element.
-        if (N.isEmpty(beanInfo.jsonXmlSerializablePropInfos) && config.isFailOnEmptyBean()) {
-            throw new ParsingException("No serializable property is found in class: " + ClassUtil.getCanonicalClassName(cls));
-        }
-
-        final boolean tagByPropertyName = config.isTagByPropertyName();
-        final boolean writeTypeInfo = config.isWriteTypeInfo();
-        final boolean isPrettyFormat = config.isPrettyFormat();
-        final NamingPolicy jsonXmlNamingPolicy = config.getPropNamingPolicy() == null ? beanInfo.jsonXmlNamingPolicy : config.getPropNamingPolicy();
-        final int nameTagIdx = jsonXmlNamingPolicy.ordinal();
-
-        if (tagByPropertyName) {
-            beanInfo.xmlNameTags[nameTagIdx].checkXmlName(true, "Class name");
-        }
-
-        if (isPrettyFormat && indentation != null) {
+        // Whitespace after a runtime scalar becomes part of its value when read back.
+        if (propIndentation != null && !isBareScalar(value)) {
             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-            bw.write(indentation);
+            bw.write(propIndentation);
+        }
+    }
+
+    // Milliseconds can merge distinct map keys. Only override built-in handlers in LONG
+    // mode. Other formats and ordinary values retain their configured precision.
+    private static boolean writeExactTemporalKey(final BufferedXmlWriter bw, final Object key, final Type<?> type, final Type<?> declared,
+            final XmlSerConfig config) throws IOException {
+        final Class<?> keyClass = key.getClass();
+        if (keyClass != Timestamp.class && keyClass != Instant.class && keyClass != OffsetDateTime.class && keyClass != ZonedDateTime.class
+                && !(key instanceof XMLGregorianCalendar)) {
+            return false;
+        }
+        if (config.getDateTimeFormat() != DateTimeFormat.LONG) {
+            return false;
         }
 
-        if (tagByPropertyName) {
-            if (writeTypeInfo) {
-                bw.write(beanInfo.xmlNameTags[nameTagIdx].namedStartWithType);
-            } else {
-                bw.write(beanInfo.xmlNameTags[nameTagIdx].namedStart);
+        // Resolve the effective payload handler so Holder-wrapped keys honor declared custom/interface
+        // temporal handlers (matching writeWrappedContent -> slotWriter/scalarPayloadType).
+        final Type<?> writer = slotWriter(type, declared);
+        final Type<?> payloadType = writer == type ? (type.getClass() == HolderType.class ? scalarPayloadType(type) : TypeFactory.effectiveHandler(type))
+                : scalarPayloadType(writer);
+        final Type<?> resolved = payloadType == null || payloadType.isObject() || !payloadType.javaType().isInstance(key) ? Type.of(keyClass) : payloadType;
+        final Class<?> handler = resolved.getClass();
+        if ((handler == TimestampType.class || handler == MillisTimestampType.class) && ((Timestamp) key).getNanos() % 1_000_000 != 0) {
+            bw.writeCharacter(Dates.formatDateKey((Timestamp) key));
+        } else if (handler == OffsetDateTimeType.class || handler == ZonedDateTimeType.class
+                || (handler == InstantType.class && ((Instant) key).getNano() % 1_000_000 != 0)) {
+            bw.writeCharacter(key.toString());
+        } else if (handler == XMLGregorianCalendarType.class) {
+            final String text = preciseCalendarKey((XMLGregorianCalendar) key);
+            if (text == null) {
+                return false;
             }
+            bw.writeCharacter(text);
         } else {
-            if (writeTypeInfo) {
-                bw.write(beanInfo.xmlNameTags[nameTagIdx].epStartWithType);
-            } else {
-                bw.write(beanInfo.xmlNameTags[nameTagIdx].epStart);
-            }
+            return false;
         }
-
-        final String propIndentation = isPrettyFormat ? ((indentation == null ? Strings.EMPTY : indentation) + config.getIndentation()) : null;
-
-        writeProperties(obj, config, propIndentation, serializedObjects, type, beanInfo, bw);
-
-        if (isPrettyFormat) {
-            bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-            if (indentation != null) {
-                bw.write(indentation);
-            }
-        }
-
-        if (tagByPropertyName) {
-            bw.write(beanInfo.xmlNameTags[nameTagIdx].namedEnd);
-        } else {
-            bw.write(beanInfo.xmlNameTags[nameTagIdx].epEnd);
-        }
+        return true;
     }
 
-    /**
-     * Writes the serializable properties of a bean object to XML.
-     *
-     * <p>With {@code circularReferenceSupported}, a property value that is still being written further up (a circular
-     * reference) is written as the {@code isNull="true"} element of a {@code null} property, so it reads back as
-     * {@code null}; unlike a {@code null} property it is not dropped by {@link Exclusion#NULL}.</p>
-     *
-     * @param obj the bean whose properties are to be written
-     * @param config the serialization configuration
-     * @param propIndentation the indentation string applied to each property, or {@code null}
-     * @param serializedObjects set of already serialized objects for circular reference detection, or {@code null}
-     * @param type the type information for the bean
-     * @param beanInfo the metadata of the bean class, already looked up by the caller (one lookup per bean, not two)
-     * @param bw the buffered XML writer
-     * @throws ParsingException if a property that is written has a custom name that {@code tagByPropertyName} would put in element-name position
-     *         and that is not a valid XML element name, or that holds text XML 1.0 cannot carry (which no amount of attribute escaping can rescue),
-     *         or if a property value holds such text
-     * @throws IOException if writing or flushing the serialized content to {@code bw} fails
-     */
-    void writeProperties(final Object obj, final XmlSerConfig config, final String propIndentation, final IdentityHashSet<Object> serializedObjects,
-            final Type<Object> type, final BeanInfo beanInfo, final BufferedXmlWriter bw) throws ParsingException, IOException {
-        //    if (hasCircularReference(obj, serializedObjects, bw)) {
-        //        return;
-        //    }
-
-        final Class<?> cls = type.javaType();
-
-        final Exclusion exclusion = getExclusion(config, beanInfo);
-
-        final boolean ignoreNullProperty = (exclusion == Exclusion.NULL) || (exclusion == Exclusion.DEFAULT);
-        final boolean ignoreDefaultProperty = (exclusion == Exclusion.DEFAULT);
-
-        final Collection<String> ignoredClassPropNames = config.getIgnoredPropNames(cls);
-        final boolean tagByPropertyName = config.isTagByPropertyName();
-        final boolean writeTypeInfo = config.isWriteTypeInfo();
-        final boolean isPrettyFormat = config.isPrettyFormat();
-
-        // Built on the first structured (nested) property only: a bean of scalars never needs it.
-        String nextIndentation = null;
-        final PropInfo[] propInfoList = config.isSkipTransientField() ? beanInfo.nonTransientSeriPropInfos : beanInfo.jsonXmlSerializablePropInfos;
-        final NamingPolicy jsonXmlNamingPolicy = config.getPropNamingPolicy() == null ? beanInfo.jsonXmlNamingPolicy : config.getPropNamingPolicy();
-        final int nameTagIdx = jsonXmlNamingPolicy.ordinal();
-        PropInfo propInfo = null;
-        String propName = null;
-        Object propValue = null;
-
-        for (final PropInfo element : propInfoList) {
-            propInfo = element;
-            propName = propInfo.name;
-
-            if (propInfo.jsonXmlExpose == JsonXmlField.Direction.DESERIALIZE_ONLY
-                    || ((ignoredClassPropNames != null) && ignoredClassPropNames.contains(propName))) {
-                continue;
-            }
-
-            propValue = propInfo.getPropValue(obj);
-
-            // An empty Optional/Nullable is written like a null property (its serializeTo would emit the JSON
-            // literal "null", which the XML reader cannot map back); a present one is written as its element.
-            final boolean unwrapped = propValue != null && propInfo.jsonXmlType.isOptionalOrNullable();
-
-            if (unwrapped) {
-                propValue = unwrapOptional(propValue);
-
-                // Unwrap nested wrappers completely, as writeMap/writeArray/writeCollection do: Optional.of(Optional.empty())
-                // is written like a null property, not as an empty element.
-                while (propValue != null && Type.of(propValue.getClass()).isOptionalOrNullable()) {
-                    propValue = unwrapOptional(propValue);
-                }
-            } else if (propValue != null && !propInfo.isJsonRawValue && !propInfo.hasFormat && XmlParserImpl.mayHoldUndeclaredOptional(propInfo.jsonXmlType)
-                    && XmlParserImpl.isEmptyOptional(propValue)) {
-                propValue = null;
-            }
-
-            // The element carries the UNWRAPPED value (or the isNull marker), never the wrapper itself, so the
-            // wrapper's own name must not be written as the type attribute: it describes the wrong shape and the
-            // readers reject it ("XML type attribute is not allowed: JdkOptionalInt"). The declared property type
-            // is what re-wraps the value on the way back.
-            // The same holds for a Pair/Triple/Tuple/Timed/Indexed property: it is written as its text form, whose
-            // shape the declared property type already describes, and its simple name is not an accepted discriminator.
-            final boolean writeTypeInfoForProp = writeTypeInfo && !propInfo.jsonXmlType.isOptionalOrNullable() && !isTupleLike(propInfo.jsonXmlType);
-
-            if ((ignoreNullProperty && propValue == null) || (ignoreDefaultProperty && propValue != null && (propInfo.jsonXmlType != null)
-                    && propInfo.jsonXmlType.isPrimitive() && propValue.equals(propInfo.jsonXmlType.defaultValue()))) {
-                continue;
-            }
-
-            // Same check, same gating and same position as XmlParserImpl.writeProperties: a custom name
-            // (@JsonXmlField/@JSONField/@JsonProperty) is handed through verbatim, and with tagByPropertyName it
-            // lands in element-name position, where XML has no escaping mechanism - @JsonXmlField(name = "a&b")
-            // wrote <a&b>v</a&b>, which no XML reader accepts. The ep* style is escaped, but escaping cannot
-            // rescue a character XML 1.0 has no representation for: a name holding U+0001 wrote
-            // name="a&#x1;b", which this parser's own reader rejects. Checked after the ignore/exclusion
-            // filters, so a property that is not written cannot make serialization fail.
-            propInfo.xmlNameTags[nameTagIdx].checkXmlName(tagByPropertyName, "Property name");
-
-            // A circular reference (circularReferenceSupported: the value is still being written further up) is written
-            // as the null property element, as writeArray/writeCollection write a circular element and the JSON parser
-            // writes null: write() emits nothing for it, and the empty element read back as "" instead of null. Tested
-            // after the exclusion filter, which sees the non-null value, so the property is still written (as in JSON).
-            final boolean isCircular = propValue != null && !propInfo.isJsonRawValue
-                    && XmlParserImpl.isCircularPropertyValue(propValue, unwrapped, propInfo.jsonXmlType, serializedObjects, config);
-
-            if (isPrettyFormat) {
-                bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                bw.write(propIndentation);
-            }
-
-            if (propValue == null || isCircular) {
-                if (tagByPropertyName) {
-                    if (writeTypeInfoForProp) {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].namedNullWithType);
-                    } else {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].namedNull);
-                    }
-                } else {
-                    if (writeTypeInfoForProp) {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].epNullWithType);
-                    } else {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].epNull);
-                    }
-                }
-            } else {
-                if (tagByPropertyName) {
-                    if (writeTypeInfoForProp) {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].namedStartWithType);
-                    } else {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].namedStart);
-                    }
-                } else {
-                    if (writeTypeInfoForProp) {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].epStartWithType);
-                    } else {
-                        bw.write(propInfo.xmlNameTags[nameTagIdx].epStart);
-                    }
-                }
-
-                if (propInfo.isJsonRawValue) {
-                    writeEmbeddedRawJson(bw, propValue, config);
-                } else if (unwrapped) {
-                    writeUnwrappedValue(bw, propInfo.jsonXmlType.elementType(), propValue, config, "Property", propName);
-                } else if (propInfo.jsonXmlType.isSerializable()) {
-                    if (propInfo.jsonXmlType.isObjectArray() || propInfo.jsonXmlType.isCollection()) {
-                        // jsonParser.serialize(bw, propValue);
-
-                        writeEmbeddedJson(bw, propValue, config);
-                    } else if (isTupleLike(propInfo.jsonXmlType)) {
-                        writeUnwrappedValue(bw, propInfo.jsonXmlType, propValue, config, "Property", propName);
-                    } else {
-                        if (propInfo.hasFormat) {
-                            propInfo.writePropValue(bw, propValue, config);
-                        } else {
-                            // The property name is passed separately so the failure message is only built on failure.
-                            writeXmlScalar(bw, propInfo.jsonXmlType, propValue, config, "Property", propName);
-                        }
-                    }
-                } else {
-                    // Not a repeated object (written as the null property element above), so write() emits the value.
-                    if (isPrettyFormat && nextIndentation == null) {
-                        nextIndentation = (propIndentation == null ? Strings.EMPTY : propIndentation) + config.getIndentation();
-                    }
-
-                    write(propValue, propInfo, config, nextIndentation, serializedObjects, bw, false);
-
-                    // A declared type that is not serializable (an Object property) may hold a scalar at runtime, which
-                    // write() emits as bare element text: a trailing line break here would become part of that value
-                    // (<any>abc\n    </any> read back as "abc\n    "). Only a structured value gets the closing indentation.
-                    if (isPrettyFormat && !isBareScalar(propValue)) {
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                        bw.write(propIndentation);
-                    }
-                }
-
-                if (tagByPropertyName) {
-                    bw.write(propInfo.xmlNameTags[nameTagIdx].namedEnd);
-                } else {
-                    bw.write(propInfo.xmlNameTags[nameTagIdx].epEnd);
-                }
-            }
+    // Preserve epoch conversion for millisecond-aligned keys and incomplete XML Schema date-times.
+    private static String preciseCalendarKey(final XMLGregorianCalendar key) {
+        final BigDecimal fraction = key.getFractionalSecond();
+        if (fraction == null || fraction.scale() <= 3 || key.getEon() != null || key.getYear() < 1 || key.getYear() > 9999
+                || key.getTimezone() == DatatypeConstants.FIELD_UNDEFINED || key.getMonth() <= 0 || key.getDay() <= 0 || key.getHour() < 0
+                || key.getMinute() < 0 || key.getSecond() < 0 || key.getSecond() >= 60) {
+            return null;
         }
-    }
 
-    // Whether write(value, ...) writes nothing because value is a repeated object (see hasCircularReference). A repeated
-    // property, map value or array/collection element is written as its null element instead; a repeated map key's
-    // element stays empty, without the closing line break and indentation a pretty-printed nested value gets.
-    private static boolean isRepeatedObject(final Object value, final IdentityHashSet<Object> serializedObjects) {
-        return serializedObjects != null && serializedObjects.contains(value);
-    }
-
-    // Whether write(value, ...) writes the value as element text rather than as a nested element.
-    private static boolean isBareScalar(final Object value) {
-        final Type<Object> type = Type.of(value.getClass());
-
-        return type.serializationType() == SerializationType.SERIALIZABLE && !type.isObjectArray() && !type.isCollection();
+        final BigDecimal significant = fraction.stripTrailingZeros();
+        if (significant.scale() <= 3) {
+            return null;
+        }
+        if (fraction.scale() > 9 && significant.scale() <= 9) {
+            // Earlier readers count padding against their nine-digit limit. Never mutate the key in the caller's map.
+            final XMLGregorianCalendar copy = (XMLGregorianCalendar) key.clone();
+            copy.setFractionalSecond(significant);
+            return Dates.format(copy);
+        }
+        return Dates.format(key);
     }
 
     /**
      * Writes a map to XML, emitting an enclosing map element and, for each entry, an
      * {@code <entry>} element containing a {@code <key>} element followed by a {@code <value>} element.
      *
-     * <p>With {@code circularReferenceSupported}, a value that is still being written further up (a circular reference)
-     * is written as the {@code <value isNull="true" />} element of a {@code null} value, so it reads back as {@code null}.</p>
+     * <p>With {@code circularReferenceSupported}, both keys and values referring to an ancestor use
+     * the {@code isNull="true"} marker. This keeps circular keys distinct from empty string keys.
+     * Two keys requiring a null marker cannot be distinguished on read and are rejected.</p>
      *
      * @param m the map to write
      * @param config the serialization configuration
@@ -955,19 +477,19 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @param serializedObjects set of already serialized objects for circular reference detection, or {@code null}
      * @param type the type information for the map
      * @param bw the buffered XML writer
-     * @throws ParsingException if a key or value contains a code unit that cannot be represented in XML 1.0, or a nested value cannot be serialized
+     * @param declared the declared map handler for class-based formats, or {@code null} for runtime dispatch
+     * @throws ParsingException if multiple keys require a null marker, a key or value contains a code unit that cannot
+     *         be represented in XML 1.0, or a nested value cannot be serialized
      *         (see {@link #write(Object, PropInfo, XmlSerConfig, String, IdentityHashSet, BufferedXmlWriter, boolean)})
      * @throws IOException if writing or flushing the serialized content to {@code bw} fails
      */
     void writeMap(final Map<?, ?> m, final XmlSerConfig config, final String indentation, final IdentityHashSet<Object> serializedObjects,
-            final Type<Object> type, final BufferedXmlWriter bw) throws ParsingException, IOException {
-        //    if (hasCircularReference(m, serializedObjects, bw)) {
-        //        return;
-        //    }
-
-        final Collection<String> ignoredClassPropNames = config.getIgnoredPropNames(Map.class);
-        // final boolean ignoreNullProperty = (config.getExclusion() == Exclusion.NULL) || (config.getExclusion() == Exclusion.DEFAULT);
+            final Type<Object> type, final BufferedXmlWriter bw, final Type<?> declared) throws ParsingException, IOException {
         final boolean writeTypeInfo = config.isWriteTypeInfo();
+        final Type<?> slots = refinedContentSlots(declared, type, writeTypeInfo);
+        final Type<?> declaredKey = mapContentSlot(slots, type, 0);
+        final Type<?> declaredValue = mapContentSlot(slots, type, 1);
+        final Collection<String> ignoredClassPropNames = config.getIgnoredPropNames(Map.class);
         final boolean isPrettyFormat = config.isPrettyFormat();
 
         if (isPrettyFormat && indentation != null) {
@@ -975,57 +497,65 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             bw.write(indentation);
         }
 
-        if (writeTypeInfo) {
+        if (writeTypeInfo && writesNativeType(type, declared)) {
             bw.write(XmlConstants.START_MAP_ELE_WITH_TYPE);
-            bw.write(type.xmlName());
+            writeSlotType(bw, type);
             bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
         } else {
             bw.write(XmlConstants.MAP_ELE_START);
         }
 
-        final String entryIndentation = isPrettyFormat ? ((indentation == null ? Strings.EMPTY : indentation) + config.getIndentation()) : null;
-        final String keyValueIndentation = isPrettyFormat ? (entryIndentation + config.getIndentation()) : null;
-        final String nextIndentation = isPrettyFormat ? (keyValueIndentation + config.getIndentation()) : null;
+        final String unit = isPrettyFormat ? config.getIndentation() : null;
+        final String entryIndentation = isPrettyFormat ? (indentation == null ? unit : indentation + unit) : null;
+        final String keyValueIndentation = isPrettyFormat ? entryIndentation + unit : null;
+        final String nextIndentation = isPrettyFormat ? keyValueIndentation + unit : null;
 
         final Type<Object> stringType = Type.of(String.class);
-        Type<Object> keyType = null;
-        Type<Object> valueType = null;
-        Object key = null;
-        Object value = null;
+        boolean wroteNullKey = false;
 
-        for (final Map.Entry<Object, Object> entry : ((Map<Object, Object>) m).entrySet()) {
-            key = entry.getKey();
-            keyType = key == null ? null : (key.getClass() == String.class ? stringType : Type.of(key.getClass()));
+        for (final Map.Entry<?, ?> entry : m.entrySet()) {
+            Object key = entry.getKey();
+            Type<?> keySlot = declaredKey;
+            // A String can occupy a slot with an interface or named text format.
+            // The reader uses that format when no concrete type overrides it.
+            Type<Object> keyType = key instanceof String && (keySlot == null || keySlot == stringType) ? stringType : slotType(key, keySlot, writeTypeInfo);
 
             while (keyType != null && keyType.isOptionalOrNullable()) {
                 // Same unwrapping the value gets below: an empty wrapper key is written as the null key form, a
-                // present one as its element (runtime type). Without it a wrapper key reaches writeXmlScalar as
+                // present one as its element. Without it a wrapper key reaches writeXmlScalar as
                 // the wrapper itself, writing the literal "null" and, under writeTypeInfo, a type attribute the
                 // readers reject. Unwrapped before the ignored-name test so that test sees the same key.
                 key = unwrapOptional(key);
-                keyType = key == null ? null : (key.getClass() == String.class ? stringType : Type.of(key.getClass()));
+                // The Abacus readers convert the payload via the declared Optional,
+                // even if a runtime type attribute names its concrete subclass.
+                keySlot = optionalPayload(keySlot);
+                keyType = slotType(key, keySlot, false);
             }
 
-            // Filtered on the name the entry is actually written (and read back) under: a null key becomes
-            // the element <null>, so it is ignored by the name "null". Passing the bare null key instead
-            // called contains(null), which throws NPE on a Set.of(..) - the very shape
-            // ParserConfig.setIgnoredPropNames' own examples use. Matches XmlParserImpl.writeMap.
-            if (ignoredClassPropNames != null && ignoredClassPropNames.contains(key == null ? NULL_STRING : key.toString())) {
-                continue;
+            // A null marker (including a circular map key) is filtered under "null" before touching
+            // key.toString(), which would StackOverflowError on multi-hop cyclic keys or miss "null".
+            // Keep the original key's spelling for non-empty non-circular holders, matching deserialization.
+            final Object keyPayload = holderPayload(key, keyType, serializedObjects, "Map key", null);
+            final boolean nullKey = keyPayload == null || isCircularValue(keyPayload, keyType, serializedObjects, config);
+            if (ignoredClassPropNames != null) {
+                final String keyName = nullKey ? NULL_STRING : key.toString();
+                if (keyName != null && ignoredClassPropNames.contains(keyName)) {
+                    continue;
+                }
             }
+            key = keyPayload;
 
-            value = entry.getValue();
-            valueType = value == null ? null : Type.of(value.getClass());
+            Object value = entry.getValue();
+            Type<?> valueSlot = declaredValue;
+            Type<Object> valueType = slotType(value, valueSlot, writeTypeInfo);
 
             while (valueType != null && valueType.isOptionalOrNullable()) {
                 // An empty wrapper is written as the null value form; a present one as its element (runtime type).
                 value = unwrapOptional(value);
-                valueType = value == null ? null : Type.of(value.getClass());
+                valueSlot = optionalPayload(valueSlot);
+                valueType = slotType(value, valueSlot, false);
             }
-
-            //    if (ignoreNullProperty && value == null) {
-            //        continue;
-            //    }
+            value = holderPayload(value, valueType, serializedObjects, "Map value", null);
 
             if (isPrettyFormat) {
                 bw.write(IOUtil.LINE_SEPARATOR_UNIX);
@@ -1039,10 +569,15 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 bw.write(keyValueIndentation);
             }
 
-            if (key == null) {
+            // An empty <key></key> means the empty string, which may already be a different entry.
+            if (nullKey) {
+                if (wroteNullKey) {
+                    throw new ParsingException("Multiple map keys require the same XML null marker");
+                }
+                wroteNullKey = true;
                 bw.write(XmlConstants.KEY_NULL_ELE);
             } else {
-                if (key.getClass() == String.class) {
+                if (keyType == stringType) {
                     if (writeTypeInfo) {
                         bw.write(XmlConstants.START_KEY_ELE_WITH_STRING_TYPE);
                     } else {
@@ -1054,33 +589,16 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     // A tuple-like key is written as its JSON text (see writeUnwrappedValue), so its own
                     // xmlName describes the wrong shape and is not an accepted type-attribute name: the readers
                     // reject the parser's own output. Same suppression as the bean-property path above.
-                    if (writeTypeInfo && !isTupleLike(keyType)) {
+                    if (writeTypeInfo && !isTupleLike(keyType) && writesNativeType(keyType, keySlot)) {
                         bw.write(XmlConstants.START_KEY_ELE_WITH_TYPE);
-                        bw.write(keyType.xmlName());
+                        writeSlotType(bw, keyType);
                         bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
                     } else {
                         bw.write(XmlConstants.KEY_ELE_START);
                     }
 
-                    if (keyType.isSerializable()) {
-                        if (keyType.isObjectArray() || keyType.isCollection()) {
-                            // jsonParser.serialize(bw, key);
-
-                            writeEmbeddedJson(bw, key, config);
-                        } else if (isTupleLike(keyType)) {
-                            writeUnwrappedValue(bw, keyType, key, config, "Map key");
-                        } else {
-                            writeXmlScalar(bw, keyType, key, config, "Map key");
-                        }
-                    } else {
-                        final boolean isRepeatedKey = isRepeatedObject(key, serializedObjects);
-
-                        write(key, null, config, nextIndentation, serializedObjects, bw, false);
-
-                        if (isPrettyFormat && !isRepeatedKey) {
-                            bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                            bw.write(keyValueIndentation);
-                        }
+                    if (!writeExactTemporalKey(bw, key, keyType, keySlot, config)) {
+                        writeWrappedContent(key, keyType, config, keyValueIndentation, nextIndentation, serializedObjects, bw, "Map key", keySlot);
                     }
                 }
 
@@ -1092,43 +610,21 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 bw.write(keyValueIndentation);
             }
 
-            if (value == null || (!valueType.isSerializable() && isRepeatedObject(value, serializedObjects))) {
-                // A circular value (still being written further up) is written as the null value element, as
-                // writeArray/writeCollection write a circular element: write() emits nothing for it, and the empty
-                // <value></value> read back as "" instead of null.
+            if (value == null || isCircularValue(value, valueType, serializedObjects, config)) {
                 bw.write(XmlConstants.VALUE_NULL_ELE);
             } else {
                 // A tuple-like value is written as its JSON text (see writeUnwrappedValue), so its own
                 // xmlName describes the wrong shape and is not an accepted type-attribute name: the readers
                 // reject the parser's own output. Same suppression as the bean-property path above.
-                if (writeTypeInfo && !isTupleLike(valueType)) {
+                if (writeTypeInfo && !isTupleLike(valueType) && writesNativeType(valueType, valueSlot)) {
                     bw.write(XmlConstants.START_VALUE_ELE_WITH_TYPE);
-                    bw.write(valueType.xmlName());
+                    writeSlotType(bw, valueType);
                     bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
                 } else {
                     bw.write(XmlConstants.VALUE_ELE_START);
                 }
 
-                if (valueType.isSerializable()) {
-                    if (valueType.isObjectArray() || valueType.isCollection()) {
-                        // jsonParser.serialize(bw, value);
-
-                        writeEmbeddedJson(bw, value, config);
-                    } else if (isTupleLike(valueType)) {
-                        writeUnwrappedValue(bw, valueType, value, config, "Map value");
-                    } else {
-                        writeXmlScalar(bw, valueType, value, config, "Map value");
-                    }
-                } else {
-                    // Not a repeated object (written as the null value element above), so write() emits the value.
-                    write(value, null, config, nextIndentation, serializedObjects, bw, false);
-
-                    if (isPrettyFormat) {
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                        bw.write(keyValueIndentation);
-                    }
-                }
-
+                writeWrappedContent(value, valueType, config, keyValueIndentation, nextIndentation, serializedObjects, bw, "Map value", valueSlot);
                 bw.write(XmlConstants.VALUE_ELE_END);
             }
 
@@ -1162,107 +658,14 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @param serializedObjects set of already serialized objects for circular reference detection, or {@code null}
      * @param type the type information for the array
      * @param bw the buffered XML writer
+     * @param declared the declared sequence handler for class-based formats, or {@code null} for runtime dispatch
      * @throws ParsingException if an element contains a code unit that cannot be represented in XML 1.0, or a nested value cannot be serialized
      *         (see {@link #write(Object, PropInfo, XmlSerConfig, String, IdentityHashSet, BufferedXmlWriter, boolean)})
      * @throws IOException if writing or flushing the serialized content to {@code bw} fails
      */
     void writeArray(final Object obj, final XmlSerConfig config, final String indentation, final IdentityHashSet<Object> serializedObjects,
-            final Type<Object> type, final BufferedXmlWriter bw) throws ParsingException, IOException {
-        //    if (hasCircularReference(obj, serializedObjects, bw)) {
-        //        return;
-        //    }
-
-        final boolean writeTypeInfo = config.isWriteTypeInfo();
-        final boolean isPrettyFormat = config.isPrettyFormat();
-
-        if (isPrettyFormat && indentation != null) {
-            bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-            bw.write(indentation);
-        }
-
-        if (writeTypeInfo) {
-            bw.write(XmlConstants.START_ARRAY_ELE_WITH_TYPE);
-            bw.write(type.xmlName());
-            bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
-        } else {
-            bw.write(XmlConstants.ARRAY_ELE_START);
-        }
-
-        final String eleIndentation = isPrettyFormat ? ((indentation == null ? Strings.EMPTY : indentation) + config.getIndentation()) : null;
-        final String nextIndentation = isPrettyFormat ? (eleIndentation + config.getIndentation()) : null;
-        final int len = Array.getLength(obj);
-        // An object array (the only array kind write() routes here) is indexed directly: the reflective
-        // Array.get is a native call per element. A primitive array keeps the reflective, boxing access.
-        final Object[] objectArray = obj instanceof Object[] ? (Object[]) obj : null;
-        Type<Object> eleType = null;
-
-        for (int i = 0; i < len; i++) {
-            Object e = objectArray != null ? objectArray[i] : Array.get(obj, i);
-            eleType = e == null ? null : Type.of(e.getClass());
-
-            while (eleType != null && eleType.isOptionalOrNullable()) {
-                // An empty wrapper is written as the null element form; a present one as its element (runtime type).
-                e = unwrapOptional(e);
-                eleType = e == null ? null : Type.of(e.getClass());
-            }
-
-            if (isPrettyFormat) {
-                bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                bw.write(eleIndentation);
-            }
-
-            if (e == null) {
-                bw.write(XmlConstants.E_NULL_ELE);
-            } else if (!eleType.isSerializable() && isRepeatedObject(e, serializedObjects)) {
-                // A circular reference (the value is being written further up): write the null element, as
-                // XmlParserImpl.writeElement does, so the array keeps its length and the element reads back as null
-                // (an empty <e></e> read back as "").
-                bw.write(XmlConstants.E_NULL_ELE);
-            } else {
-                // A tuple-like value is written as its JSON text (see writeUnwrappedValue), so its own
-                // xmlName describes the wrong shape and is not an accepted type-attribute name: the readers
-                // reject the parser's own output. Same suppression as the bean-property path above.
-                if (writeTypeInfo && !isTupleLike(eleType)) {
-                    bw.write(XmlConstants.START_E_ELE_WITH_TYPE);
-                    bw.write(eleType.xmlName());
-                    bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
-                } else {
-                    bw.write(XmlConstants.E_ELE_START);
-                }
-
-                if (eleType.isSerializable()) {
-                    if (eleType.isObjectArray() || eleType.isCollection()) {
-                        // jsonParser.serialize(bw, e);
-
-                        writeEmbeddedJson(bw, e, config);
-                    } else if (isTupleLike(eleType)) {
-                        writeUnwrappedValue(bw, eleType, e, config, "Array element");
-                    } else {
-                        writeXmlScalar(bw, eleType, e, config, "Array element");
-                    }
-                } else {
-                    // Not a repeated object (handled above), so write() emits the element's content.
-                    write(e, null, config, nextIndentation, serializedObjects, bw, false);
-
-                    if (isPrettyFormat) {
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                        bw.write(eleIndentation);
-                    }
-                }
-
-                bw.write(XmlConstants.E_ELE_END);
-            }
-        }
-
-        if (isPrettyFormat) {
-            bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-            if (indentation != null) {
-                bw.write(indentation);
-            }
-        }
-
-        bw.write(XmlConstants.ARRAY_ELE_END);
+            final Type<Object> type, final BufferedXmlWriter bw, final Type<?> declared) throws ParsingException, IOException {
+        writeSequence(obj, config, indentation, serializedObjects, type, bw, declared);
     }
 
     /**
@@ -1275,640 +678,103 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @param serializedObjects set of already serialized objects for circular reference detection, or {@code null}
      * @param type the type information for the collection
      * @param bw the buffered XML writer
+     * @param declared the declared sequence handler for class-based formats, or {@code null} for runtime dispatch
      * @throws ParsingException if an element contains a code unit that cannot be represented in XML 1.0, or a nested value cannot be serialized
      *         (see {@link #write(Object, PropInfo, XmlSerConfig, String, IdentityHashSet, BufferedXmlWriter, boolean)})
      * @throws IOException if writing or flushing the serialized content to {@code bw} fails
      */
     void writeCollection(final Collection<?> c, final XmlSerConfig config, final String indentation, final IdentityHashSet<Object> serializedObjects,
-            final Type<Object> type, final BufferedXmlWriter bw) throws ParsingException, IOException {
-        //    if (hasCircularReference(c, serializedObjects, bw)) {
-        //        return;
-        //    }
+            final Type<Object> type, final BufferedXmlWriter bw, final Type<?> declared) throws ParsingException, IOException {
+        writeSequence(c, config, indentation, serializedObjects, type, bw, declared);
+    }
 
+    private void writeSequence(final Object sequence, final XmlSerConfig config, final String indentation, final IdentityHashSet<Object> serializedObjects,
+            final Type<Object> type, final BufferedXmlWriter bw, final Type<?> declared) throws ParsingException, IOException {
         final boolean writeTypeInfo = config.isWriteTypeInfo();
-        final boolean isPrettyFormat = config.isPrettyFormat();
-
-        if (isPrettyFormat && indentation != null) {
+        final Type<?> declaredElement = elementSlot(refinedContentSlots(declared, type, writeTypeInfo));
+        final boolean pretty = config.isPrettyFormat();
+        if (pretty && indentation != null) {
             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
             bw.write(indentation);
         }
 
-        if (type.isList()) {
-            if (writeTypeInfo) {
-                bw.write(XmlConstants.START_LIST_ELE_WITH_TYPE);
-                bw.write(type.xmlName());
-                bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
-            } else {
-                bw.write(XmlConstants.LIST_ELE_START);
+        final String end = writeSequenceStart(bw, type, sequence.getClass().isArray(), writeTypeInfo && writesNativeType(type, declared));
+        final String unit = pretty ? config.getIndentation() : null;
+        final String eleIndentation = pretty ? (indentation == null ? unit : indentation + unit) : null;
+        final String nextIndentation = pretty ? eleIndentation + unit : null;
+
+        if (sequence instanceof Object[] array) {
+            for (final Object element : array) {
+                writeElement(element, config, eleIndentation, nextIndentation, serializedObjects, bw, "Array element", declaredElement);
             }
-        } else if (type.isSet()) {
-            if (writeTypeInfo) {
-                bw.write(XmlConstants.START_SET_ELE_WITH_TYPE);
-                bw.write(type.xmlName());
-                bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
-            } else {
-                bw.write(XmlConstants.SET_ELE_START);
+        } else if (sequence instanceof Collection<?> collection) {
+            for (final Object element : collection) {
+                writeElement(element, config, eleIndentation, nextIndentation, serializedObjects, bw, "Collection element", declaredElement);
             }
         } else {
-            if (writeTypeInfo) {
-                bw.write(XmlConstants.START_COLLECTION_ELE_WITH_TYPE);
-                bw.write(type.xmlName());
-                bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
-            } else {
-                bw.write(XmlConstants.COLLECTION_ELE_START);
+            // Direct primitive-array writes need reflective boxing. Ordinary object arrays use direct indexing.
+            final int length = Array.getLength(sequence);
+            for (int i = 0; i < length; i++) {
+                writeElement(Array.get(sequence, i), config, eleIndentation, nextIndentation, serializedObjects, bw, "Array element", declaredElement);
             }
         }
 
-        final String eleIndentation = isPrettyFormat ? ((indentation == null ? Strings.EMPTY : indentation) + config.getIndentation()) : null;
-        final String nextIndentation = isPrettyFormat ? (eleIndentation + config.getIndentation()) : null;
-
-        Type<Object> eleType = null;
-
-        for (Object e : c) {
-            eleType = e == null ? null : Type.of(e.getClass());
-
-            while (eleType != null && eleType.isOptionalOrNullable()) {
-                // An empty wrapper is written as the null element form; a present one as its element (runtime type).
-                e = unwrapOptional(e);
-                eleType = e == null ? null : Type.of(e.getClass());
-            }
-
-            if (isPrettyFormat) {
-                bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                bw.write(eleIndentation);
-            }
-
-            if (e == null) {
-                bw.write(XmlConstants.E_NULL_ELE);
-            } else if (!eleType.isSerializable() && isRepeatedObject(e, serializedObjects)) {
-                // A circular reference (the value is being written further up): write the null element, as
-                // XmlParserImpl.writeElement does, so the collection keeps its size and the element reads back as null
-                // (an empty <e></e> read back as "").
-                bw.write(XmlConstants.E_NULL_ELE);
-            } else {
-                // A tuple-like value is written as its JSON text (see writeUnwrappedValue), so its own
-                // xmlName describes the wrong shape and is not an accepted type-attribute name: the readers
-                // reject the parser's own output. Same suppression as the bean-property path above.
-                if (writeTypeInfo && !isTupleLike(eleType)) {
-                    bw.write(XmlConstants.START_E_ELE_WITH_TYPE);
-                    bw.write(eleType.xmlName());
-                    bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
-                } else {
-                    bw.write(XmlConstants.E_ELE_START);
-                }
-
-                if (eleType.isSerializable()) {
-                    if (eleType.isObjectArray() || eleType.isCollection()) {
-                        // jsonParser.serialize(bw, e);
-
-                        writeEmbeddedJson(bw, e, config);
-                    } else if (isTupleLike(eleType)) {
-                        writeUnwrappedValue(bw, eleType, e, config, "Collection element");
-                    } else {
-                        writeXmlScalar(bw, eleType, e, config, "Collection element");
-                    }
-                } else {
-                    // Not a repeated object (handled above), so write() emits the element's content.
-                    write(e, null, config, nextIndentation, serializedObjects, bw, false);
-
-                    if (isPrettyFormat) {
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                        bw.write(eleIndentation);
-                    }
-                }
-
-                bw.write(XmlConstants.E_ELE_END);
-            }
-        }
-
-        if (isPrettyFormat) {
+        if (pretty) {
             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
             if (indentation != null) {
                 bw.write(indentation);
             }
         }
+        bw.write(end);
+    }
 
-        if (type.isList()) {
-            bw.write(XmlConstants.LIST_ELE_END);
-        } else if (type.isSet()) {
-            bw.write(XmlConstants.SET_ELE_END);
+    private void writeElement(Object value, final XmlSerConfig config, final String indentation, final String nextIndentation,
+            final IdentityHashSet<Object> serializedObjects, final BufferedXmlWriter bw, final String what, Type<?> declared) throws IOException {
+        final boolean writeTypeInfo = config.isWriteTypeInfo();
+        Type<?> type = slotType(value, declared, writeTypeInfo);
+        while (type != null && type.isOptionalOrNullable()) {
+            value = unwrapOptional(value);
+            declared = optionalPayload(declared);
+            type = slotType(value, declared, false);
+        }
+        value = holderPayload(value, type, serializedObjects, what, null);
+
+        if (indentation != null) {
+            bw.write(IOUtil.LINE_SEPARATOR_UNIX);
+            bw.write(indentation);
+        }
+
+        if (value == null || isCircularValue(value, type, serializedObjects, config)) {
+            bw.write(XmlConstants.E_NULL_ELE);
+            return;
+        }
+
+        if (writeTypeInfo && !isTupleLike(type) && writesNativeType(type, declared)) {
+            bw.write(XmlConstants.START_E_ELE_WITH_TYPE);
+            writeSlotType(bw, type);
+            bw.write(XmlConstants.CLOSE_ATTR_AND_ELE);
         } else {
-            bw.write(XmlConstants.COLLECTION_ELE_END);
-        }
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This abacus-specific implementation uses the configured parser type (SAX, DOM, or StAX) for XML
-     * deserialization. Each parser type offers different performance characteristics:</p>
-     * <ul>
-     *   <li><b>SAX</b>: Event-driven, extremely memory-efficient for large documents</li>
-     *   <li><b>DOM</b>: Tree-based, loads entire document into memory for random access</li>
-     *   <li><b>StAX</b>: Pull-based streaming, balanced performance (recommended for most cases)</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // Using StAX (recommended)
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * String xml = "<user><name>John</name><age>30</age></user>";
-     * Type<User> userType = Type.of(User.class);
-     * User user = parser.deserialize(xml, null, userType);
-     *
-     * // Using SAX for large documents
-     * XmlParser saxParser = new AbacusXmlParserImpl(XmlParserType.SAX);
-     * XmlDeserConfig config = new XmlDeserConfig()
-     *     .setIgnoreUnmatchedProperty(true);
-     * User user2 = saxParser.deserialize(largeXml, config, userType);
-     * }</pre>
-     *
-     * <p>The whole string must be one XML document: content after the root element other than
-     * whitespace, comments and processing instructions (a second root element, text, a CDATA section)
-     * is rejected with a {@link ParsingException} by all three parser types.</p>
-     *
-     * @param <T> the type of the target object
-     * @param source the XML string to deserialize; may be {@code null} or empty
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetType the Type descriptor of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}; returns default value if source is empty
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed,
-     *         including content after the root element
-     * @throws UncheckedIOException if the DOM or SAX backend or a delegated value reader reports an {@code IOException} while consuming
-     *         the XML text
-     */
-    @Override
-    public <T> T deserialize(String source, XmlDeserConfig config, Type<? extends T> targetType)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        if (Strings.isEmpty(source)) {
-            return targetType.defaultValue();
+            bw.write(XmlConstants.E_ELE_START);
         }
 
-        final BufferedReader br = Objectory.createBufferedReader(source);
+        writeWrappedContent(value, type, config, indentation, nextIndentation, serializedObjects, bw, what, declared);
+        bw.write(XmlConstants.E_ELE_END);
+    }
 
-        try {
-            return read(br, config, null, targetType, true);
-        } finally {
-            Objectory.recycle(br);
+    private void writeWrappedContent(final Object value, final Type<?> type, final XmlSerConfig config, final String indentation, final String nextIndentation,
+            final IdentityHashSet<Object> serializedObjects, final BufferedXmlWriter bw, final String what, final Type<?> declared) throws IOException {
+        if (type.isSerializable() && declared != null && (declared.isCollection() || declared.isObjectArray()) && declared.javaType().isInstance(value)) {
+            writeEmbeddedJson(bw, compactSequenceType(declared, type, config), value, config, false, serializedObjects);
+        } else if (type.isSerializable()) {
+            final Type<?> writer = slotWriter(type, declared);
+            writeUnwrappedValue(bw, writer == type ? type : scalarPayloadType(writer), value, config, what, null, serializedObjects);
+        } else {
+            writeNative(value, null, config, nextIndentation, serializedObjects, bw, false, declared, false);
+            if (indentation != null) {
+                bw.write(IOUtil.LINE_SEPARATOR_UNIX);
+                bw.write(indentation);
+            }
         }
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This is a convenience method that delegates to {@link #deserialize(String, XmlDeserConfig, Type)}
-     * after wrapping the target class in a Type descriptor.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * String xml = "<user><name>Jane</name><email>jane@example.com</email></user>";
-     * User user = parser.deserialize(xml, null, User.class);
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the XML string to deserialize; may be {@code null} or empty
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetClass the class of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}; returns default value if source is empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed
-     * @throws UncheckedIOException if the DOM or SAX backend or a delegated value reader reports an {@code IOException} while consuming
-     *         the XML text
-     */
-    @Override
-    public <T> T deserialize(final String source, final XmlDeserConfig config, final Class<? extends T> targetClass)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return deserialize(source, config, Type.of(targetClass));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation reads XML from a file using the configured parser type (SAX, DOM, or StAX).
-     * The file is automatically opened, read, and closed. The whole file must be one XML document:
-     * content after the root element other than whitespace, comments and processing instructions is
-     * rejected with a {@link ParsingException} by all three parser types.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * File xmlFile = new File("user.xml");
-     * User user = parser.deserialize(xmlFile, null, Type.of(User.class));
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the file containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetType the Type descriptor of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}, or {@code source} is a directory
-     * @throws UncheckedIOException if opening {@code source} fails, or the DOM, SAX, or StAX backend reports an {@code IOException} while
-     *         reading the XML file
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed,
-     *         including content after the root element
-     */
-    @Override
-    public <T> T deserialize(File source, XmlDeserConfig config, Type<? extends T> targetType)
-            throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgument(!source.isDirectory(), "source must not be a directory: %s", source);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        // The XML readers buffer their input themselves: a BufferedInputStream here only adds a copy (review 2026-11-28).
-        try (InputStream is = IOUtil.newFileInputStream(source)) {
-            return read(is, config, null, targetType, true);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This is a convenience method that delegates to {@link #deserialize(File, XmlDeserConfig, Type)}
-     * after wrapping the target class in a Type descriptor. Uses the configured parser type (SAX, DOM, or StAX)
-     * for XML deserialization.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     *
-     * File xmlFile = new File("data.xml");
-     * User user = parser.deserialize(xmlFile, null, User.class);
-     *
-     * // With configuration
-     * XmlDeserConfig config = new XmlDeserConfig()
-     *     .setIgnoreUnmatchedProperty(true);
-     * User user2 = parser.deserialize(xmlFile, config, User.class);
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the file containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetClass the class of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetClass} is {@code null}, or {@code source} is a directory
-     * @throws UncheckedIOException if opening {@code source} fails, or the DOM, SAX, or StAX backend reports an {@code IOException} while
-     *         reading the XML file
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed
-     */
-    @Override
-    public <T> T deserialize(final File source, final XmlDeserConfig config, final Class<? extends T> targetClass)
-            throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return deserialize(source, config, Type.of(targetClass));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation reads XML from an input stream using the configured parser type. With the
-     * StAX strategy the stream is left open, and parsing stops at the end of the root element without
-     * validating trailing content. The XML reader may buffer bytes beyond that element, so callers must
-     * bound each document before parsing a framed stream. The SAX and DOM strategies hand the stream to the
-     * JAXP parser, which reads it to the end, rejects content after the root element, and closes the
-     * stream when the document ends.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * try (InputStream in = new FileInputStream("user.xml")) {
-     *     User user = parser.deserialize(in, null, Type.of(User.class));
-     * }
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the input stream containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetType the Type descriptor of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @Override
-    public <T> T deserialize(InputStream source, XmlDeserConfig config, Type<? extends T> targetType)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        return read(source, config, null, targetType, false);
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This is a convenience method that delegates to {@link #deserialize(InputStream, XmlDeserConfig, Type)}
-     * after wrapping the target class in a Type descriptor. Uses the configured parser type (SAX, DOM, or StAX)
-     * for XML deserialization.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     *
-     * try (InputStream in = new FileInputStream("data.xml")) {
-     *     User user = parser.deserialize(in, null, User.class);
-     * }
-     *
-     * // With configuration
-     * try (InputStream in = java.net.URI.create("http://api.example.com/data.xml").toURL().openStream()) {
-     *     XmlDeserConfig config = new XmlDeserConfig()
-     *         .setIgnoreUnmatchedProperty(true);
-     *     User user = parser.deserialize(in, config, User.class);
-     * }
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the input stream containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetClass the class of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetClass} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @Override
-    public <T> T deserialize(final InputStream source, final XmlDeserConfig config, final Class<? extends T> targetClass)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return deserialize(source, config, Type.of(targetClass));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation reads XML from a Reader using the configured parser type. With the StAX
-     * strategy the reader is left open, and parsing stops at the end of the root element without
-     * validating trailing content. The XML reader may buffer characters beyond that element, so callers
-     * must bound each document before parsing a framed source. The SAX and
-     * DOM strategies hand the reader to the JAXP parser, which reads it to the end, rejects content after
-     * the root element, and closes the reader when the document ends.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     * try (Reader reader = new FileReader("user.xml")) {
-     *     User user = parser.deserialize(reader, null, Type.of(User.class));
-     * }
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the reader containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetType the Type descriptor of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @Override
-    public <T> T deserialize(Reader source, XmlDeserConfig config, Type<? extends T> targetType)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        // BufferedReader? will the target parser create the BufferedReader internally?
-        return read(source, config, null, targetType, false);
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This is a convenience method that delegates to {@link #deserialize(Reader, XmlDeserConfig, Type)}
-     * after wrapping the target class in a Type descriptor. Uses the configured parser type (SAX, DOM, or StAX)
-     * for XML deserialization.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     *
-     * try (Reader reader = new FileReader("data.xml")) {
-     *     User user = parser.deserialize(reader, null, User.class);
-     * }
-     *
-     * // From StringReader
-     * String xml = "<user><name>Alice</name><age>30</age></user>";
-     * Reader stringReader = new StringReader(xml);
-     * User user = parser.deserialize(stringReader, null, User.class);
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the reader containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetClass the class of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetClass} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type or is malformed
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @Override
-    public <T> T deserialize(final Reader source, final XmlDeserConfig config, final Class<? extends T> targetClass)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return deserialize(source, config, Type.of(targetClass));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation uses DOM parsing to deserialize from a pre-parsed node. This is useful when
-     * working with XML that has already been loaded into a DOM tree.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.DOM);
-     * Document doc = XmlUtil.createDOMParser().parse(new File("user.xml"));
-     * User user = parser.deserialize(doc.getDocumentElement(), null, Type.of(User.class));
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the DOM node containing XML data; must not be {@code null}. A {@link org.w3c.dom.Document}
-     *        is read as its document element
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetType the Type descriptor of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type
-     */
-    @Override
-    public <T> T deserialize(Node source, XmlDeserConfig config, Type<? extends T> targetType) throws IllegalArgumentException, ParsingException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        return readByDOMParser(source, config, targetType);
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This is a convenience method that delegates to {@link #deserialize(Node, XmlDeserConfig, Type)}
-     * after wrapping the target class in a Type descriptor. This implementation uses DOM parsing for deserialization
-     * from a pre-parsed node.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.DOM);
-     *
-     * Document doc = XmlUtil.createDOMParser().parse(new File("user.xml"));
-     *
-     * User user = parser.deserialize(doc.getDocumentElement(), null, User.class);
-     *
-     * // Deserialize from a specific child node
-     * Node addressNode = doc.getElementsByTagName("address").item(0);
-     * Address address = parser.deserialize(addressNode, null, Address.class);
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the DOM node containing XML data; must not be {@code null}. A {@link org.w3c.dom.Document}
-     *        is read as its document element
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param targetClass the class of the object to create; must not be {@code null}
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} or {@code targetClass} is {@code null}
-     * @throws ParsingException if the XML structure doesn't match the target type
-     */
-    @Override
-    public <T> T deserialize(final Node source, final XmlDeserConfig config, final Class<? extends T> targetClass)
-            throws IllegalArgumentException, ParsingException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return deserialize(source, config, Type.of(targetClass));
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation reads XML from a file using the configured parser type and node class mappings
-     * for dynamic type resolution. This enables polymorphic deserialization where different XML elements map
-     * to different Java types.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     *
-     * Map<String, Type<?>> nodeTypes = new HashMap<>();
-     * nodeTypes.put("customer", Type.of(Customer.class));
-     * nodeTypes.put("supplier", Type.of(Supplier.class));
-     *
-     * File xmlFile = new File("entities.xml");
-     * Object entity = parser.deserialize(xmlFile, null, nodeTypes);
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the file containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param nodeTypes mapping of XML element names to their corresponding types (if {@code null} or empty, a {@link ParsingException} is thrown)
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} is {@code null} or is a directory
-     * @throws UncheckedIOException if opening {@code source} fails, or the DOM, SAX, or StAX backend reports an {@code IOException} while
-     *         reading the XML file
-     * @throws ParsingException if no matching type is found in nodeTypes, the XML is malformed, or the root element
-     *         cannot be read as the mapped type
-     */
-    @Override
-    public <T> T deserialize(final File source, final XmlDeserConfig config, final Map<String, Type<?>> nodeTypes)
-            throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        N.checkArgNotNull(source, cs.source);
-        N.checkArgument(!source.isDirectory(), "source must not be a directory: %s", source);
-
-        // The XML readers buffer their input themselves: a BufferedInputStream here only adds a copy (review 2026-11-28).
-        try (InputStream is = IOUtil.newFileInputStream(source)) {
-            return read(is, config, nodeTypes, null, true);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation reads XML from an input stream using the configured parser type and node class
-     * mappings for dynamic type resolution. With the StAX strategy the stream is left open and reading
-     * stops at the end of the root element; the SAX and DOM strategies read the stream to the end and
-     * close it (see {@link #deserialize(InputStream, XmlDeserConfig, Type)}).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.SAX);
-     *
-     * Map<String, Type<?>> nodeTypes = new HashMap<>();
-     * nodeTypes.put("order", Type.of(Order.class));
-     * nodeTypes.put("invoice", Type.of(Invoice.class));
-     *
-     * try (InputStream in = new FileInputStream("document.xml")) {
-     *     Object document = parser.deserialize(in, null, nodeTypes);
-     * }
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the input stream containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param nodeTypes mapping of XML element names to their corresponding types (if {@code null} or empty, a {@link ParsingException} is thrown)
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if no matching type is found in nodeTypes, the XML is malformed, or the root element
-     *         cannot be read as the mapped type
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @Override
-    public <T> T deserialize(final InputStream source, final XmlDeserConfig config, final Map<String, Type<?>> nodeTypes)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-
-        return read(source, config, nodeTypes, null, false);
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>This implementation reads XML from a Reader using the configured parser type and node class mappings
-     * for dynamic type resolution. With the StAX strategy the reader is left open and reading stops at the
-     * end of the root element; the SAX and DOM strategies read the reader to the end and close it (see
-     * {@link #deserialize(Reader, XmlDeserConfig, Type)}).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * XmlParser parser = new AbacusXmlParserImpl(XmlParserType.StAX);
-     *
-     * Map<String, Type<?>> nodeTypes = new HashMap<>();
-     * nodeTypes.put("employee", Type.of(Employee.class));
-     * nodeTypes.put("contractor", Type.of(Contractor.class));
-     *
-     * try (Reader reader = new FileReader("workers.xml")) {
-     *     Object worker = parser.deserialize(reader, null, nodeTypes);
-     * }
-     * }</pre>
-     *
-     * @param <T> the type of the target object
-     * @param source the reader containing XML data; must not be {@code null}
-     * @param config the deserialization configuration (may be {@code null} for default behavior)
-     * @param nodeTypes mapping of XML element names to their corresponding types (if {@code null} or empty, a {@link ParsingException} is thrown)
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if no matching type is found in nodeTypes, the XML is malformed, or the root element
-     *         cannot be read as the mapped type
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @Override
-    public <T> T deserialize(final Reader source, final XmlDeserConfig config, final Map<String, Type<?>> nodeTypes)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-
-        return read(source, config, nodeTypes, null, false);
     }
 
     /**
@@ -1958,287 +824,27 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         final Type<?> targetType = N.notEmpty(nodeTypes) ? nodeTypes.get(nodeName) : null;
 
         if (targetType == null) {
-            throw new ParsingException("No target class is specified for xml node: " + nodeName);
+            throw new ParsingException("No target class is specified for xml node: " + nodeName
+                    + (nodeName.equals(sourceElement.getNodeName()) ? "" : " (element <" + sourceElement.getNodeName() + ">)"));
         }
 
         return (T) readByDOMParser(sourceElement, config, targetType);
     }
 
-    /**
-     * Reads and deserializes XML from the given input stream using the parser type this instance was created with
-     * (SAX, DOM, or StAX).
-     *
-     * <p>When {@code targetType} is {@code null}, the type is resolved from {@code nodeTypes} by looking up
-     * the root element's {@code name} attribute, falling back to its local name.</p>
-     *
-     * @param <T> the type of the target object
-     * @param source the input stream to read the XML from
-     * @param config the deserialization configuration; may be {@code null} for defaults
-     * @param nodeTypes a mapping from root node name to target type, used when {@code targetType} is {@code null}
-     * @param targetType the type to deserialize into, or {@code null} to resolve it from {@code nodeTypes}
-     * @param boundedSource whether the stream is known to end with the document (a file or byte array), in
-     *        which case the StAX reader also verifies that nothing but whitespace, comments and processing
-     *        instructions follows the root element; {@code false} for a caller-supplied stream that may stay open
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if the XML is malformed, no target type can be resolved for the root node, the root element
-     *         cannot be read as the target type, or the configured parser type is not supported
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @SuppressWarnings("unchecked")
-    <T> T read(final InputStream source, final XmlDeserConfig config, final Map<String, Type<?>> nodeTypes, Type<? extends T> targetType,
-            final boolean boundedSource) throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        final XmlDeserConfig configToUse = check(config);
-
-        switch (parserType) {
-            case SAX:
-
-                final SAXParser saxParser = XmlUtil.createSAXParser();
-                final XmlSAXHandler<T> dh = getXmlSAXHandler(configToUse, nodeTypes, targetType);
-                T result = null;
-
-                try {
-                    saxParser.parse(source, dh);
-                    result = checkRootValue(dh.resultHolder.value(), dh.inputType);
-                } catch (final SAXException e) {
-                    throw new ParsingException(e);
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                } finally {
-                    recycle(dh);
-                    XmlUtil.recycleSAXParser(saxParser);
-                }
-
-                return result;
-
-            case StAX:
-                XMLStreamReader xmlReader = null;
-                try {
-                    xmlReader = createXMLStreamReader(source);
-
-                    moveToRootElement(xmlReader);
-
-                    if (targetType == null) {
-                        // Resolved before the lookup so the failure below can name the key that was looked up, as
-                        // the DOM branch does: for <bean name="order"> that is "order", not the element name "bean".
-                        String nodeName = getAttribute(xmlReader, XmlConstants.NAME);
-
-                        if (Strings.isEmpty(nodeName)) {
-                            nodeName = xmlReader.getLocalName();
-                        }
-
-                        if (N.notEmpty(nodeTypes)) {
-                            targetType = (Type<T>) nodeTypes.get(nodeName);
-                        }
-
-                        if (targetType == null) {
-                            throw new ParsingException("No target type is specified for xml node: " + nodeName
-                                    + (nodeName.equals(xmlReader.getLocalName()) ? "" : " (element <" + xmlReader.getLocalName() + ">)"));
-                        }
-                    }
-
-                    final T staxResult = readByStreamParser(xmlReader, configToUse, targetType);
-
-                    if (boundedSource) {
-                        // A second root or trailing text is an error for a whole document; an open stream is
-                        // deliberately not drained (see the deserialize(InputStream, ...) javadoc).
-                        drainEpilog(xmlReader);
-                    }
-
-                    return staxResult;
-                } catch (final XMLStreamException e) {
-                    throw toParsingOrIoException(e);
-                } finally {
-                    if (xmlReader != null) {
-                        try {
-                            xmlReader.close();
-                        } catch (final XMLStreamException e) {
-                            // ignore
-                        }
-                    }
-                }
-
-            case DOM: //NOSONAR
-                final DocumentBuilder docBuilder = XmlUtil.createContentParser();
-
-                try {
-                    final Document doc = docBuilder.parse(source);
-                    final Node node = doc.getDocumentElement();
-
-                    if (node == null) {
-                        throw new ParsingException("No document element found in XML source");
-                    }
-
-                    if (targetType == null) {
-                        // Resolved before the lookup so the failure below can name the key that was looked up: for
-                        // <ns:order> that is "order", while getNodeName() reports the qualified "ns:order".
-                        String nodeName = XmlUtil.getAttribute(node, XmlConstants.NAME);
-
-                        if (Strings.isEmpty(nodeName)) {
-                            nodeName = localName(node);
-                        }
-
-                        if (N.notEmpty(nodeTypes)) {
-                            targetType = (Type<T>) nodeTypes.get(nodeName);
-                        }
-
-                        if (targetType == null) {
-                            throw new ParsingException("No target class is specified for xml node: " + nodeName
-                                    + (nodeName.equals(node.getNodeName()) ? "" : " (element <" + node.getNodeName() + ">)"));
-                        }
-                    }
-
-                    return readByDOMParser(node, configToUse, targetType);
-                } catch (final SAXException e) {
-                    throw new ParsingException(e);
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                } finally {
-                    XmlUtil.recycleContentParser(docBuilder);
-                }
-
-            default:
-                throw new ParsingException("Unsupported parser: " + parserType);
-        }
-    }
-
-    /**
-     * Reads and deserializes XML from the given reader using the parser type this instance was created with
-     * (SAX, DOM, or StAX).
-     *
-     * <p>When {@code targetType} is {@code null}, the type is resolved from {@code nodeTypes} by looking up
-     * the root element's {@code name} attribute, falling back to its local name.</p>
-     *
-     * @param <T> the type of the target object
-     * @param source the reader to read the XML from
-     * @param config the deserialization configuration; may be {@code null} for defaults
-     * @param nodeTypes a mapping from root node name to target type, used when {@code targetType} is {@code null}
-     * @param targetType the type to deserialize into, or {@code null} to resolve it from {@code nodeTypes}
-     * @param boundedSource whether the reader is known to end with the document (a String), in which case
-     *        the StAX reader also verifies that nothing but whitespace, comments and processing instructions
-     *        follows the root element; {@code false} for a caller-supplied reader that may stay open
-     * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if the XML is malformed, no target type can be resolved for the root node, the root element
-     *         cannot be read as the target type, or the configured parser type is not supported
-     * @throws UncheckedIOException if the DOM, SAX, or StAX backend reports an {@code IOException} while reading XML from {@code source}
-     */
-    @SuppressWarnings("unchecked")
-    <T> T read(final Reader source, final XmlDeserConfig config, final Map<String, Type<?>> nodeTypes, Type<? extends T> targetType,
-            final boolean boundedSource) throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        final XmlDeserConfig configToUse = check(config);
-
-        switch (parserType) {
-            case SAX:
-
-                final SAXParser saxParser = XmlUtil.createSAXParser();
-                final XmlSAXHandler<T> dh = getXmlSAXHandler(configToUse, nodeTypes, targetType);
-                T result = null;
-
-                try {
-                    saxParser.parse(new InputSource(source), dh);
-                    result = checkRootValue(dh.resultHolder.value(), dh.inputType);
-                } catch (final SAXException e) {
-                    throw new ParsingException(e);
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                } finally {
-                    recycle(dh);
-                    XmlUtil.recycleSAXParser(saxParser);
-                }
-
-                return result;
-
-            case StAX:
-                XMLStreamReader xmlReader = null;
-                try {
-                    xmlReader = createXMLStreamReader(source);
-
-                    moveToRootElement(xmlReader);
-
-                    if (targetType == null) {
-                        // Resolved before the lookup so the failure below can name the key that was looked up, as
-                        // the DOM branch does: for <bean name="order"> that is "order", not the element name "bean".
-                        String nodeName = xmlReader.getAttributeCount() > 0 ? getAttribute(xmlReader, XmlConstants.NAME) : null;
-
-                        if (Strings.isEmpty(nodeName)) {
-                            nodeName = xmlReader.getLocalName();
-                        }
-
-                        if (N.notEmpty(nodeTypes)) {
-                            targetType = (Type<T>) nodeTypes.get(nodeName);
-                        }
-
-                        if (targetType == null) {
-                            throw new ParsingException("No target type is specified for xml node: " + nodeName
-                                    + (nodeName.equals(xmlReader.getLocalName()) ? "" : " (element <" + xmlReader.getLocalName() + ">)"));
-                        }
-                    }
-
-                    final T staxResult = readByStreamParser(xmlReader, configToUse, targetType);
-
-                    if (boundedSource) {
-                        // A second root or trailing text is an error for a whole document; an open reader is
-                        // deliberately not drained (see the deserialize(Reader, ...) javadoc).
-                        drainEpilog(xmlReader);
-                    }
-
-                    return staxResult;
-                } catch (final XMLStreamException e) {
-                    throw toParsingOrIoException(e);
-                } finally {
-                    if (xmlReader != null) {
-                        try {
-                            xmlReader.close();
-                        } catch (final XMLStreamException e) {
-                            // ignore
-                        }
-                    }
-                }
-
-            case DOM: //NOSONAR
-                final DocumentBuilder docBuilder = XmlUtil.createContentParser();
-
-                try {
-                    final Document doc = docBuilder.parse(new InputSource(source));
-                    final Node node = doc.getDocumentElement();
-
-                    if (node == null) {
-                        throw new ParsingException("No document element found in XML source");
-                    }
-
-                    if (targetType == null) {
-                        // Resolved before the lookup so the failure below can name the key that was looked up: for
-                        // <ns:order> that is "order", while getNodeName() reports the qualified "ns:order".
-                        String nodeName = XmlUtil.getAttribute(node, XmlConstants.NAME);
-
-                        if (Strings.isEmpty(nodeName)) {
-                            nodeName = localName(node);
-                        }
-
-                        if (N.notEmpty(nodeTypes)) {
-                            targetType = (Type<T>) nodeTypes.get(nodeName);
-                        }
-
-                        if (targetType == null) {
-                            throw new ParsingException("No target class is specified for xml node: " + nodeName
-                                    + (nodeName.equals(node.getNodeName()) ? "" : " (element <" + node.getNodeName() + ">)"));
-                        }
-                    }
-
-                    return readByDOMParser(node, configToUse, targetType);
-                } catch (final SAXException e) {
-                    throw new ParsingException(e);
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                } finally {
-                    XmlUtil.recycleContentParser(docBuilder);
-                }
-
-            default:
-                throw new ParsingException("Unsupported parser: " + parserType);
+    @Override
+    <T> T readBySAXParser(final InputSource input, final XmlDeserConfig config, final Map<String, Type<?>> nodeTypes, final Type<? extends T> targetType)
+            throws SAXException, IOException {
+        final SAXParser parser = XmlUtil.createSAXParser();
+        try {
+            final XmlSAXHandler<T> handler = getXmlSAXHandler(config, nodeTypes, targetType);
+            try {
+                parser.parse(input, handler);
+                return checkRootValue(handler.resultHolder.value(), handler.inputType);
+            } finally {
+                recycle(handler);
+            }
+        } finally {
+            XmlUtil.recycleSAXParser(parser);
         }
     }
 
@@ -2254,9 +860,20 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @throws ParsingException if the XML does not match the target type
      * @throws XMLStreamException if the underlying stream reader fails
      */
-    <T> T readByStreamParser(final XMLStreamReader xmlReader, final XmlDeserConfig config, final Type<T> inputType)
+    @Override
+    <T> T readByStreamParser(final XMLStreamReader xmlReader, final XmlDeserConfig config, final Type<? extends T> inputType)
             throws ParsingException, XMLStreamException {
         return checkRootValue(readByStreamParser(xmlReader, config, null, null, false, false, false, true, inputType, inputType), inputType);
+    }
+
+    // A key named "map", "list", etc. may have a scalar value type override. Use configuredStructuredType
+    // so non-scalar overrides apply to Object roots while scalar overrides never clobber container root metadata.
+    private static Type<?> rootTargetType(final XmlDeserConfig config, final String nodeName, final Type<?> requested) {
+        if (requested != null && requested.javaType() == Object.class) {
+            final Type<?> configured = configuredStructuredType(config, nodeName, requested);
+            return configured != null ? configured : requested;
+        }
+        return requested;
     }
 
     /**
@@ -2277,7 +894,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     private static <T> T checkRootValue(final Object value, final Type<?> targetType) throws ParsingException {
         final Class<?> targetClass = targetType == null ? null : targetType.javaType();
 
-        if (value != null && targetClass != null && !(targetClass.isPrimitive() ? ClassUtil.wrap(targetClass) : targetClass).isInstance(value)) {
+        if (value != null && targetClass != null && !ClassUtil.wrapPrimitive(targetClass).isInstance(value)) {
             throw new ParsingException("The XML root element was read as " + ClassUtil.getCanonicalClassName(value.getClass())
                     + ", which is not the requested type: " + targetType.name());
         }
@@ -2352,9 +969,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @throws XMLStreamException if the underlying stream reader fails
      */
     @SuppressFBWarnings("RCN_REDUNDANT_NULLCHECK_OF_NULL_VALUE")
-    <T> T readByStreamParser(final XMLStreamReader xmlReader, final XmlDeserConfig config, Type<?> propType, PropInfo propInfo, boolean checkedAttr,
-            boolean isTagByPropertyName, boolean ignoreTypeInfo, final boolean isFirstCall, Type<?> targetType, final Type<?> inputType)
-            throws ParsingException, XMLStreamException {
+    <T> T readByStreamParser(final XMLStreamReader xmlReader, final XmlDeserConfig config, final Type<?> propType, final PropInfo propInfo,
+            final boolean checkedAttr, final boolean isTagByPropertyName, final boolean ignoreTypeInfo, final boolean isFirstCall, final Type<?> targetType,
+            final Type<?> inputType) throws ParsingException, XMLStreamException {
 
         final int[] depth = enterXmlNesting();
         try {
@@ -2388,12 +1005,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      */
     @SuppressFBWarnings("RCN_REDUNDANT_NULLCHECK_OF_NULL_VALUE")
     @SuppressWarnings({ "null", "unused", "deprecation", "DataFlowIssue" })
-    private <T> T readByStreamParserBody(final XMLStreamReader xmlReader, final XmlDeserConfig config, Type<?> propType, PropInfo propInfo, boolean checkedAttr,
-            boolean isTagByPropertyName, boolean ignoreTypeInfo, final boolean isFirstCall, Type<?> targetType, final Type<?> inputType,
-            final Type<?> wrapperMetadata) throws ParsingException, XMLStreamException {
+    private <T> T readByStreamParserBody(final XMLStreamReader xmlReader, final XmlDeserConfig config, final Type<?> propType, final PropInfo propInfo,
+            final boolean checkedAttr, boolean isTagByPropertyName, boolean ignoreTypeInfo, final boolean isFirstCall, Type<?> targetType,
+            final Type<?> inputType, final Type<?> wrapperMetadata) throws ParsingException, XMLStreamException {
 
         final boolean hasPropTypes = config.hasValueTypes();
-        String nodeName = null;
+        final String nodeName;
 
         if (checkedAttr && (isTagByPropertyName || xmlReader.getAttributeCount() == 0)) {
             nodeName = xmlReader.getLocalName();
@@ -2402,9 +1019,19 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             nodeName = Strings.isNotEmpty(nameAttr) ? nameAttr : xmlReader.getLocalName();
         }
 
-        targetType = hasPropTypes ? config.getValueType(nodeName, targetType) : targetType;
+        if (hasPropTypes) {
+            if (isFirstCall) {
+                targetType = rootTargetType(config, nodeName, targetType);
+            } else {
+                final Type<?> configured = configuredStructuredType(config, nodeName, targetType);
+                if (configured != null) {
+                    targetType = configured;
+                }
+            }
+        }
 
         final Type<?> declaredTargetType = !isFirstCall && propType != null && propType.isCollection() ? propType : targetType;
+        final Type<?> configuredElement = config.getElementType();
         Class<?> targetClass = targetType == null ? null : targetType.javaType();
 
         // Approval is independent of whether ancestor metadata makes this attribute affect type selection.
@@ -2430,7 +1057,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             // Array metadata must not close an originally open array slot (or nested open Object[] inside a root
             // List<Object[]>/Map<String, Object[]>): configuration types the elements while the declared runtime is kept.
             final Type<?> slotDeclaration = isFirstCall ? declaredTargetType : propType;
-            final Type<?> openSlotType = refineSlot(slotDeclaration, targetType, config.getElementType()).destination();
+            final Type<?> openSlotType = refineSlot(slotDeclaration, targetType, configuredElement).destination();
             if (openSlotType != targetType) {
                 targetType = openSlotType;
                 targetClass = targetType.javaType();
@@ -2449,7 +1076,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             targetType = containerReadType(targetType, targetClass);
         }
 
-        NodeType nodeType = null;
+        final NodeType nodeType;
 
         if (nodeName == null) {
             if (targetType.isMap()) {
@@ -2464,30 +1091,14 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 nodeType = NodeType.PROPERTY;
             }
         } else {
-            nodeType = getNodeType(nodeName, null);
-
-            if (isWrapperNodeType(nodeType) && declaredTargetType != null && declaredTargetType.isBean()) {
-                // A declared bean slot reads an element named <e>, <entry>, <key> or <value> as the bean: such a wrapper is
-                // never a value itself, and the writer names a bean element after its class, so the parser's own output
-                // for a bean class named E, Entry, Key or Value could not be read back.
-                nodeType = NodeType.ENTITY;
-            }
+            nodeType = valueNodeType(getNodeType(nodeName, null), nodeName, declaredTargetType);
         }
 
         if ((nodeType == NodeType.ENTITY || nodeType == NodeType.MAP || nodeType == NodeType.ARRAY || nodeType == NodeType.COLLECTION)
                 && Boolean.parseBoolean(getAttribute(xmlReader, XmlConstants.IS_NULL))) {
-            skipNullElement(xmlReader);
+            skipXmlElement(xmlReader);
             return null;
         }
-
-        String propName = null;
-        Object propValue = null;
-        Type<?> propAttributeType = null;
-        // Whether a value type is configured for the current property: configuration, not metadata, then types its text.
-        boolean propConfigured = false;
-        String text = null;
-        StringBuilder sb = null;
-        boolean advanceEvent = true;
 
         switch (nodeType) {
             case ENTITY: {
@@ -2527,13 +1138,11 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 // unwrapped nested bean (<friend><name>b</name></friend>) read back as an empty instance.
                 final boolean unknownWrapper = !isFirstCall && propType != null && propType.isBean() && !(hasPropTypes && config.getValueType(nodeName) != null)
                         && !isKnownBeanWrapper(nodeName, propType, targetClass);
-                final Type<?> slotType = propType;
                 final String slotName = propInfo == null ? null : propInfo.name;
 
                 if (!checkedAttr) {
                     isTagByPropertyName = Strings.isEmpty(getAttribute(xmlReader, XmlConstants.NAME));
                     ignoreTypeInfo = Strings.isEmpty(getAttribute(xmlReader, XmlConstants.TYPE));
-                    checkedAttr = true;
                 }
 
                 final boolean ignoreUnmatchedProperty = config.isIgnoreUnmatchedProperty();
@@ -2541,270 +1150,39 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 final BeanInfo beanInfo = ParserUtil.getBeanInfo(targetType.reflectType());
                 final Object result = beanInfo.createBeanResult();
 
-                // The property schema before metadata refinement, remembered per property: an originally open
-                // Object slot stays open to global element configuration (metadata must not close it).
-                Type<?> declaredSlotType = null;
-
-                for (int event = xmlReader.next(); xmlReader
-                        .hasNext(); event = advanceEvent ? xmlReader.next() : xmlReader.getEventType(), advanceEvent = true) {
-                    switch (event) {
-                        case XMLStreamConstants.START_ELEMENT: {
-                            // N.println(xmlReader.getLocalName());
-
-                            if (propName == null) {
-                                final boolean isNullValue = Boolean.parseBoolean(getAttribute(xmlReader, XmlConstants.IS_NULL));
-
-                                propName = isTagByPropertyName ? xmlReader.getLocalName() : getAttribute(xmlReader, XmlConstants.NAME);
-
-                                if (propName == null) {
-                                    throw new ParsingException("Missing '" + XmlConstants.NAME + "' attribute on XML element: " + xmlReader.getLocalName());
-                                }
-
-                                propInfo = beanInfo.getPropInfo(propName);
-
-                                // Test the resolved property name too: getPropInfo also matches case and snake-case variants
-                                // (<firstname>, <first_name>), which would otherwise bind an ignored property.
-                                if (propName != null && ignoredClassPropNames != null
-                                        && (ignoredClassPropNames.contains(propName) || (propInfo != null && ignoredClassPropNames.contains(propInfo.name)))) {
-                                    propInfo = null;
-                                    continue;
-                                }
-
-                                if (propInfo == null) {
-                                    if (ignoreUnmatchedProperty) {
-                                        continue;
-                                    } else {
-                                        throw new ParsingException("Unknown property element: " + propName + " for class: " + targetClass); //NOSONAR
-                                    }
-                                }
-
-                                // Declared/configured property types never waive attribute approval.
-                                final Type<?> attributeType = resolvePresentTypeAttribute(getAttribute(xmlReader, XmlConstants.TYPE), propInfo.jsonXmlType);
-                                propAttributeType = attributeType;
-                                propType = hasPropTypes ? config.getValueType(propName) : null;
-                                propConfigured = propType != null;
-                                declaredSlotType = propType != null ? propType : propInfo.jsonXmlType;
-
-                                if (propType == null) {
-                                    // A serializable property ignores its type attribute, except an array or collection of an
-                                    // abstract scalar (Number[]), whose metadata names the component the elements are read with.
-                                    // Review 2026-11-28: the JSON/XML type's class, as the DOM and SAX readers (propInfo.clazz is the
-                                    // @Type Java class, which differs when @Type and @JsonXmlField(type) disagree).
-                                    propType = ignoresTypeAttribute(propInfo.jsonXmlType) || attributeType == null ? propInfo.jsonXmlType
-                                            : resolveItemType(propInfo.jsonXmlType, getConcreteClass(attributeType.javaType(), propInfo.jsonXmlType.javaType()),
-                                                    attributeType);
-                                }
-
-                                // An originally open Object property keeps global element configuration ahead of
-                                // the component the metadata supplied (a declared component still wins), the global map
-                                // types fill a declared map slot's open arguments ahead of the metadata's, and array
-                                // metadata must not close an originally open array slot either: configuration types the
-                                // elements while the property's declared runtime (Object[]) is constructed. refineSlot
-                                // decides all three together. A scalar, bean or Object property is skipped: refineSlot hands
-                                // such a schema back unchanged (isRefinableSlot).
-                                if (isRefinableSlot(propType)) {
-                                    propType = refineSlot(declaredSlotType, propType, config).destination();
-                                }
-
-                                if (isNullValue) {
-                                    // A property's marker applies to the whole wrapper, including a structured child. Skipping it
-                                    // here is why the text and end-element paths below never see a null-marked known property;
-                                    // structured values carrying their own marker return before the node-type switch.
-                                    skipNullElement(xmlReader);
-                                    if (propInfo.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY) {
-                                        propInfo.setPropValue(result, null);
-                                    }
-                                    propName = null;
-                                    propValue = null;
-                                    propInfo = null;
-                                }
-
-                            } else {
-                                if (propInfo == null || (ignoredClassPropNames != null && ignoredClassPropNames.contains(propName))) {
-                                    for (int startCount = 1, e = xmlReader.next();; e = xmlReader.next()) {
-                                        startCount += (e == XMLStreamConstants.START_ELEMENT) ? 1 : (e == XMLStreamConstants.END_ELEMENT ? -1 : 0);
-
-                                        if (startCount < 0 || !xmlReader.hasNext()) {
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    // The refined payload must not close an originally open slot: bake global
-                                    // element configuration in here, where the declaration is still remembered,
-                                    // so the nested reader sees the effective component.
-                                    final Type<?> wrappedType = refineObjectWrapper(propType, propAttributeType);
-                                    final Type<?> valueType = isRefinableSlot(wrappedType) ? refineSlot(declaredSlotType, wrappedType, config).refined()
-                                            : wrappedType;
-                                    // Array metadata must not close an originally open array payload either: the
-                                    // nested reader keeps the declared runtime (Object[]) with configured elements.
-                                    final Type<?> nestedType = openArrayDestination(declaredSlotType, optionalElementTypeOrSelf(valueType),
-                                            config.getElementType());
-                                    final int[] depth = enterXmlNesting();
-                                    try {
-                                        propValue = readByStreamParserBody(xmlReader, config, nestedType, propInfo, checkedAttr, isTagByPropertyName,
-                                                ignoreTypeInfo, false, nestedType, inputType, propAttributeType);
-                                    } finally {
-                                        exitXmlNesting(depth);
-                                    }
-                                    if (nestedType != valueType) {
-                                        propValue = wrapOptional(valueType, propValue);
-                                    }
-
-                                    // The nested value must be followed by the property's end element. The former
-                                    // skip-to-end loop swallowed every sibling (an unwrapped bean's remaining fields,
-                                    // a second wrapper) without a word; trailing text is ignored as SAX/DOM do.
-                                    if (nextElementEvent(xmlReader) == XMLStreamConstants.START_ELEMENT) {
-                                        throw new ParsingException(
-                                                "Unexpected element <" + xmlReader.getLocalName() + "> after the value of property '" + propName + "'");
-                                    }
-                                }
-
-                                if (xmlReader.getEventType() == XMLStreamConstants.END_ELEMENT
-                                        && (isTagByPropertyName ? xmlReader.getLocalName().equals(propName)
-                                                : xmlReader.getLocalName().equals(XmlConstants.PROPERTY))) {
-                                    //noinspection StatementWithEmptyBody
-                                    if (propInfo == null || propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY
-                                            || (ignoredClassPropNames != null && ignoredClassPropNames.contains(propName))) {
-                                        // ignore.
-                                    } else {
-                                        propInfo.setPropValue(result, propValue);
-                                    }
-
-                                    propName = null;
-                                    propValue = null;
-                                    propInfo = null;
-                                } else {
-                                    throw new ParsingException("Unknown parser error at element: " + xmlReader.getLocalName());
-                                }
-                            }
-
-                            break;
+                for (int event = xmlReader.next(); xmlReader.hasNext(); event = xmlReader.next()) {
+                    if (event == XMLStreamConstants.END_ELEMENT) {
+                        return beanInfo.finishBeanResult(result);
+                    }
+                    if (event != XMLStreamConstants.START_ELEMENT) {
+                        // Text directly inside an unknown wrapper indicates an unwrapped bean property.
+                        if (unknownWrapper && isTextEvent(event) && !xmlReader.isWhiteSpace()) {
+                            throw unexpectedBeanWrapper(nodeName, propType, slotName);
                         }
+                        continue;
+                    }
 
-                        case XMLStreamConstants.SPACE:
-                        case XMLStreamConstants.CDATA:
-                        case XMLStreamConstants.CHARACTERS: {
-                            if (propName == null) {
-                                if (unknownWrapper && !xmlReader.isWhiteSpace()) {
-                                    // Text directly inside an element that is not a wrapper for the bean: the
-                                    // unwrapped-bean shape, not mixed content.
-                                    throw unexpectedBeanWrapper(nodeName, slotType, slotName);
-                                }
+                    final String name = isTagByPropertyName ? xmlReader.getLocalName() : getAttribute(xmlReader, XmlConstants.NAME);
+                    if (name == null) {
+                        throw new ParsingException("Missing '" + XmlConstants.NAME + "' attribute on XML element: " + xmlReader.getLocalName());
+                    }
 
-                                // Mixed content outside a bean property is ignored, as it is by the DOM path.
-                                // Do not call next() here: doing so would consume the following START_ELEMENT,
-                                // and the for-loop update would then skip that property entirely.
-                                break;
-                            }
+                    final PropInfo member = beanInfo.getPropInfo(name);
+                    // Match aliases as well as the literal tag. An ignored subtree is opaque even when it contains
+                    // mixed text, nested tags with the same name, or metadata that would otherwise select a codec.
+                    final boolean ignored = ignoredClassPropNames != null
+                            && (ignoredClassPropNames.contains(name) || member != null && ignoredClassPropNames.contains(member.name));
+                    if (ignored || member == null && ignoreUnmatchedProperty) {
+                        skipXmlElement(xmlReader);
+                        continue;
+                    }
+                    if (member == null) {
+                        throw new ParsingException("Unknown property element: " + name + " for class: " + targetClass);
+                    }
 
-                            text = xmlReader.getText();
-
-                            if (propInfo == null) {
-                                // An unknown property's text is dropped, so its fragments are not joined: a large value
-                                // used to grow sb, whose capacity was then kept for the rest of the bean.
-                                if (text != null) {
-                                    //noinspection StatementWithEmptyBody
-                                    while (isTextEvent(event = xmlReader.next())) {
-                                        // skip the remaining fragments
-                                    }
-                                }
-                            } else if (text != null && isTextEvent(event = xmlReader.next())) {
-                                do {
-                                    if (sb == null) {
-                                        sb = new StringBuilder(text.length() * 2);
-                                        sb.append(text);
-                                    } else {
-                                        // Bug fix: sb may be non-null but also non-empty when reused across
-                                        // iterations (sb.setLength(0) clears it, but isEmpty() being false
-                                        // would silently drop the initial `text` fragment). Always append
-                                        // the first `text` chunk when sb is empty (regardless of how it got
-                                        // to empty — fresh allocation or cleared via setLength(0)).
-                                        if (sb.isEmpty()) {
-                                            sb.append(text);
-                                        }
-                                    }
-
-                                    sb.append(xmlReader.getTextCharacters(), xmlReader.getTextStart(), xmlReader.getTextLength());
-                                } while (isTextEvent(event = xmlReader.next()));
-
-                                // Always drain the buffer: when the later fragments are empty (an empty CDATA section) the
-                                // joined text is no longer than the first fragment, and a buffer left holding it was
-                                // prepended to the next multi-fragment text read in this element.
-                                text = sb.toString();
-                                sb.setLength(0);
-                            }
-
-                            // Indentation before a nested value is structural, and an unknown or ignored property is skipped
-                            // whole, text included, as the DOM and SAX readers skip it: replay the START_ELEMENT (the
-                            // START_ELEMENT branch reads or skips up to the property's end). Whitespace ending at the property
-                            // end is scalar content and must be kept. Without the replay the loop stepped into the nested
-                            // element and ended the bean at its end, silently dropping every following property.
-                            if (event == XMLStreamConstants.START_ELEMENT) {
-                                if (propInfo != null && !text.isBlank()) {
-                                    if (propInfo.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY) {
-                                        // Non-blank text before a nested value of a known property is mixed content, rejected as in
-                                        // an item, key or value wrapper (readWrappedValue).
-                                        throw new ParsingException("Mixed scalar and nested XML values are not supported");
-                                    }
-
-                                    // A SERIALIZE_ONLY property is ignored when reading: skip its mixed content whole, as an ignored
-                                    // property is skipped (with propInfo cleared, the START_ELEMENT branch skips to the property's
-                                    // end). Its plain text is still decoded, as before.
-                                    propInfo = null;
-                                }
-
-                                advanceEvent = false;
-                                break;
-                            }
-
-                            propValue = propInfo == null ? null
-                                    : readStreamPropertyText(propInfo, propType, declaredSlotType, propAttributeType, propConfigured, ignoreTypeInfo, text,
-                                            config);
-
-                            if (event == XMLStreamConstants.END_ELEMENT) {
-                                if (propInfo != null && propInfo.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY
-                                        && (ignoredClassPropNames == null || !ignoredClassPropNames.contains(propName))) {
-                                    // Text was decoded already: null can be the codec's legitimate result (including
-                                    // the literal "null"). Only a genuinely empty element uses the empty-token fallback.
-                                    propInfo.setPropValue(result, propValue);
-                                }
-
-                                propName = null;
-                                propValue = null;
-                                propInfo = null;
-                            }
-
-                            break;
-                        }
-
-                        case XMLStreamConstants.END_ELEMENT: {
-                            if (propName == null) {
-                                return beanInfo.finishBeanResult(result);
-                            } else {
-                                //noinspection StatementWithEmptyBody
-                                if (propInfo == null || propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY
-                                        || (ignoredClassPropNames != null && ignoredClassPropNames.contains(propName))) {
-                                    // ignore;
-                                } else {
-                                    // An element without content is read as empty text, with the same type selection as text: the
-                                    // DOM and SAX readers read it so (propType.valueOf ignored the property's format, read a primitive
-                                    // or ignored type attribute on an Object property, and skipped the Optional payload refinement).
-                                    propInfo.setPropValue(result,
-                                            propValue != null ? propValue
-                                                    : readStreamPropertyText(propInfo, propType, declaredSlotType, propAttributeType, propConfigured,
-                                                            ignoreTypeInfo, Strings.EMPTY, config));
-                                }
-
-                                propName = null;
-                                propValue = null;
-                                propInfo = null;
-                            }
-
-                            break;
-                        }
-
-                        default:
-                            // continue;
+                    final Object value = readStreamProperty(xmlReader, config, name, member, hasPropTypes, isTagByPropertyName, ignoreTypeInfo, inputType);
+                    if (member.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY) {
+                        member.setPropValue(result, value);
                     }
                 }
 
@@ -2823,35 +1201,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 }
 
                 final Collection<String> ignoredClassPropNames = config.getIgnoredPropNames(Map.class);
-                Type<?> keyType = defaultKeyType;
-
-                if (propType != null && propType.isMap() && propType.parameterTypes().size() == 2 && !propType.parameterTypes().get(0).isObject()) {
-                    keyType = refinedMapArgument(propType.parameterTypes().get(0), targetType, 0, config.getElementType());
-                } else if (propType == null && propInfo != null && propInfo.jsonXmlType.isMap() && propInfo.jsonXmlType.parameterTypes().size() == 2
-                        && !propInfo.jsonXmlType.parameterTypes().get(0).isObject()) {
-                    keyType = refinedMapArgument(propInfo.jsonXmlType.parameterTypes().get(0), targetType, 0, config.getElementType());
-                } else {
-                    if (config.getMapKeyType() != null && !config.getMapKeyType().isObject() && !keepsRequestedContainer(declaredTargetType, 0)) {
-                        keyType = config.getMapKeyType();
-                    } else if (targetType.isMap() && !targetType.parameterTypes().get(0).isObject()) {
-                        keyType = targetType.parameterTypes().get(0);
-                    }
-                }
-
-                Type<?> valueType = defaultValueType;
-
-                if (propType != null && propType.isMap() && propType.parameterTypes().size() == 2 && !propType.parameterTypes().get(1).isObject()) {
-                    valueType = refinedMapArgument(propType.parameterTypes().get(1), targetType, 1, config.getElementType());
-                } else if (propType == null && propInfo != null && propInfo.jsonXmlType.isMap() && propInfo.jsonXmlType.parameterTypes().size() == 2
-                        && !propInfo.jsonXmlType.parameterTypes().get(1).isObject()) {
-                    valueType = refinedMapArgument(propInfo.jsonXmlType.parameterTypes().get(1), targetType, 1, config.getElementType());
-                } else {
-                    if (config.getMapValueType() != null && !config.getMapValueType().isObject() && !keepsRequestedContainer(declaredTargetType, 1)) {
-                        valueType = config.getMapValueType();
-                    } else if (targetType.isMap() && !targetType.parameterTypes().get(1).isObject()) {
-                        valueType = targetType.parameterTypes().get(1);
-                    }
-                }
+                final Type<?> property = propType != null || propInfo == null ? propType : propInfo.jsonXmlType;
+                final Type<?> keyType = mapArgument(property, declaredTargetType, targetType, configuredElement, config, 0);
+                final Type<?> valueType = mapArgument(property, declaredTargetType, targetType, configuredElement, config, 1);
 
                 // Immutable* targets are filled through a mutable stand-in and wrapped on return, and an EnumMap needs its
                 // key enum, as in JsonParserImpl.readMap: N.newMap would hand back a plain HashMap/TreeMap for all of them.
@@ -2859,14 +1211,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         scalarOverrides(config));
 
                 final boolean reuseCompactContainer = canReuseCompactContainer(targetClass);
-                Map<Object, Object> mResult = reuseCompactContainer ? null
-                        : (EnumMap.class.isAssignableFrom(targetClass) ? newEnumMap(targetClass, keyType, XmlDeserConfig.class)
-                                : creatorAndConverter != null ? (Map<Object, Object>) creatorAndConverter._1.apply(targetClass) : newReaderMap(targetClass));
+                Map<Object, Object> mResult = reuseCompactContainer ? null : createMap(targetClass, keyType, creatorAndConverter);
                 boolean hasMapEntries = false;
-                Object key = null;
-                Type<?> entryKeyType = null;
-                Type<?> entryValueType = null;
-                boolean isStringKey = false;
                 StringBuilder mapText = null;
 
                 for (int event = xmlReader.next(); xmlReader.hasNext(); event = xmlReader.next()) {
@@ -2905,61 +1251,34 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                             }
 
                             final Type<?> keyAttributeType = resolvePresentTypeAttribute(getAttribute(xmlReader, XmlConstants.TYPE), keyType);
-                            entryKeyType = keyAttributeType;
 
                             // Keep the declared schema separate from runtime construction, as for collection items.
                             // An attribute class that does not fit the declared key type (a primitive name fits its wrapper) is dropped,
                             // as the DOM and SAX readers drop it: taken as is, <key type="String">1</key> put a String key into a Map<Integer, V>.
-                            entryKeyType = resolveItemType(keyType,
-                                    getConcreteClass(keyAttributeType == null ? null : ClassUtil.wrap(keyAttributeType.javaType()), keyType.javaType()),
-                                    keyAttributeType);
-                            isStringKey = entryKeyType.javaType().equals(String.class);
-                            key = readWrappedValue(xmlReader, config, entryKeyType, keyType, keyAttributeType, checkedAttr, isTagByPropertyName, ignoreTypeInfo,
-                                    inputType);
+                            final Type<?> entryKeyType = resolveItemType(keyType, keyAttributeType);
+                            final Object key = readWrappedValue(xmlReader, config, entryKeyType, keyType, keyAttributeType, checkedAttr, isTagByPropertyName,
+                                    ignoreTypeInfo, inputType, true);
 
-                            // NULL_STRING, not a bare null: contains(null) throws NPE on a Set.of(..) - see writeMap.
-                            if (ignoredClassPropNames != null && ignoredClassPropNames.contains(key == null ? NULL_STRING : key.toString())) {
-                                // The reader is on </key>. The value is skipped without being resolved or converted, but the entry
-                                // must still be well formed, as the DOM reader requires: exactly one <value> follows the key.
-                                if (nextElementEvent(xmlReader) != XMLStreamConstants.START_ELEMENT || !XmlConstants.VALUE.equals(xmlReader.getLocalName())) {
-                                    throw new ParsingException(MALFORMED_MAP_ENTRY);
-                                }
-
-                                for (int depth = 1; depth > 0 && xmlReader.hasNext();) {
-                                    final int skippedEvent = xmlReader.next();
-                                    if (skippedEvent == XMLStreamConstants.START_ELEMENT) {
-                                        depth++;
-                                    } else if (skippedEvent == XMLStreamConstants.END_ELEMENT) {
-                                        depth--;
-                                    }
-                                }
-
-                                // on </value>: the entry must end here
-                                if (nextElementEvent(xmlReader) != XMLStreamConstants.END_ELEMENT) {
-                                    throw new ParsingException(MALFORMED_MAP_ENTRY);
-                                }
-
-                                key = null;
-                                propValue = null;
-                                break;
-                            }
-
-                            // move to a value element; it must be named <value> for the same reason
+                            // Even an ignored entry must have exactly one value. Skip it before type resolution or conversion.
                             if (nextElementEvent(xmlReader) != XMLStreamConstants.START_ELEMENT || !XmlConstants.VALUE.equals(xmlReader.getLocalName())) {
                                 throw new ParsingException(MALFORMED_MAP_ENTRY);
                             }
+                            if (ignoredClassPropNames != null && ignoredClassPropNames.contains(key == null ? NULL_STRING : key.toString())) {
+                                skipXmlElement(xmlReader);
+                                if (nextElementEvent(xmlReader) != XMLStreamConstants.END_ELEMENT) {
+                                    throw new ParsingException(MALFORMED_MAP_ENTRY);
+                                }
+                                break;
+                            }
 
                             final Type<?> valueAttributeType = resolvePresentTypeAttribute(getAttribute(xmlReader, XmlConstants.TYPE), valueType);
-                            entryValueType = valueAttributeType;
 
                             // a map value written with type info carries its RAW runtime type
                             // (`type="java.util.EnumMap<Object, Object>"`, `type="ImmutableList<Object>"`). Taking it as-is dropped
                             // the key enum of a declared EnumMap<K, V> value ("EnumMap requires an enum key type") and the element
                             // type of a declared ImmutableList<E> value. Keep the declared type arguments, as the DOM reader does,
                             // and drop an attribute class that does not fit the declared value type (a Long in a Map<String, Integer>).
-                            entryValueType = resolveItemType(valueType,
-                                    getConcreteClass(valueAttributeType == null ? null : ClassUtil.wrap(valueAttributeType.javaType()), valueType.javaType()),
-                                    valueAttributeType);
+                            Type<?> entryValueType = resolveItemType(valueType, valueAttributeType);
 
                             Type<?> declaredEntryValueType = valueType;
                             // Named value configuration applies to any key by its text, as on the standard readers and in JSON.
@@ -2985,36 +1304,26 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                                 }
                             }
 
-                            propValue = readWrappedValue(xmlReader, config, entryValueType, declaredEntryValueType, valueAttributeType, checkedAttr,
-                                    isTagByPropertyName, ignoreTypeInfo, inputType);
+                            final Object value = readWrappedValue(xmlReader, config, entryValueType, declaredEntryValueType, valueAttributeType, checkedAttr,
+                                    isTagByPropertyName, ignoreTypeInfo, inputType, false);
 
                             // end of entry: a second value element (or anything else) is malformed
                             if (nextElementEvent(xmlReader) != XMLStreamConstants.END_ELEMENT) {
                                 throw new ParsingException(MALFORMED_MAP_ENTRY);
                             }
 
-                            //noinspection StatementWithEmptyBody
-                            if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key.toString())) {
-                                // ignore.
-                            } else {
-                                if (mResult == null) {
-                                    mResult = EnumMap.class.isAssignableFrom(targetClass) ? newEnumMap(targetClass, keyType, XmlDeserConfig.class)
-                                            : creatorAndConverter != null ? (Map<Object, Object>) creatorAndConverter._1.apply(targetClass)
-                                                    : newReaderMap(targetClass);
-                                }
-                                mResult.put(key, propValue);
-                                final Class<?> resultClass = mResult.getClass();
-                                if (resultClass == HashMap.class || resultClass == LinkedHashMap.class || resultClass == TreeMap.class
-                                        || resultClass == EnumMap.class) {
-                                    // Successful insertion into these exact built-in maps prevents compact-text fallback.
-                                    // Do not call custom isEmpty() implementations more often or change their insertion hooks.
-                                    hasMapEntries = true;
-                                    mapText = null;
-                                }
+                            if (mResult == null) {
+                                mResult = createMap(targetClass, keyType, creatorAndConverter);
                             }
-
-                            key = null;
-                            propValue = null;
+                            mResult.put(key, value);
+                            final Class<?> resultClass = mResult.getClass();
+                            if (resultClass == HashMap.class || resultClass == LinkedHashMap.class || resultClass == TreeMap.class
+                                    || resultClass == EnumMap.class) {
+                                // Successful insertion into these exact built-in maps prevents compact-text fallback.
+                                // Do not call custom isEmpty() implementations more often or change their insertion hooks.
+                                hasMapEntries = true;
+                                mapText = null;
+                            }
 
                             break;
                         }
@@ -3032,9 +1341,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                                 }
                             }
                             if (mResult == null) {
-                                mResult = EnumMap.class.isAssignableFrom(targetClass) ? newEnumMap(targetClass, keyType, XmlDeserConfig.class)
-                                        : creatorAndConverter != null ? (Map<Object, Object>) creatorAndConverter._1.apply(targetClass)
-                                                : newReaderMap(targetClass);
+                                mResult = createMap(targetClass, keyType, creatorAndConverter);
                             }
                             return (T) (creatorAndConverter == null ? mResult : creatorAndConverter._2.apply(mResult));
                         }
@@ -3060,15 +1367,13 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         targetType = strArrayType;
                         untypedArray = true;
                     }
-
-                    targetClass = targetType.javaType();
                 }
 
-                Type<?> eleType = null;
+                Type<?> eleType;
 
                 if (propType != null && (propType.isArray() || propType.isCollection()) && propType.elementType() != null
                         && !propType.elementType().isObject()) {
-                    eleType = refinedItemType(propType.elementType(), targetType, config.getElementType());
+                    eleType = refinedItemType(propType.elementType(), targetType, configuredElement);
                     untypedArray = false;
                 } else if (propType == null && propInfo != null && propInfo.clazz.isArray() && !Object.class.equals(propInfo.clazz.getComponentType())) {
                     eleType = Type.of(propInfo.clazz.getComponentType());
@@ -3078,8 +1383,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     eleType = targetType.elementType();
                 } else {
                     // The configured component types the open elements once, never a configured item's own elements.
-                    if (elementConfigurationApplies(config, null)) {
-                        eleType = config.getElementType();
+                    if (configuredElement != null && !configuredElement.isObject()) {
+                        eleType = configuredElement;
                         configuredUntypedArray = untypedArray;
                         untypedArray = false;
                     } else {
@@ -3092,7 +1397,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 // (arrayItemType), as on the standard readers. The refined schema arrives as targetType, or is rebuilt
                 // from the metadata when the head above already restored the declared array: the value wrapper's, or
                 // the <array> element's own (the writer puts the type on both; a trimmed document may keep only one).
-                // At the root the requested array is the declared slot (propType carries the configured element type there).
+                // At the root the requested array is the declared slot.
                 final Type<?> declaredSlot = isFirstCall ? declaredTargetType : propType;
                 final boolean declaredArray = declaredSlot != null && declaredSlot.isArray() && !untypedArray;
                 final Type<?> arrayMetadata = wrapperMetadata != null ? wrapperMetadata
@@ -3100,104 +1405,41 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 final Type<?> refinedArray = declaredArray && targetType == declaredSlot && arrayMetadata != null
                         ? refineDeclaredSchema(declaredSlot, arrayMetadata)
                         : targetType;
-                final Type<?> itemOverride = declaredArray ? arrayItemType(declaredSlot, refinedArray, config.getElementType()) : null;
+                final Type<?> itemOverride = declaredArray ? arrayItemType(declaredSlot, refinedArray, configuredElement) : null;
                 if (itemOverride != null) {
                     eleType = itemOverride;
                 }
-                final Type<?> arrayDestination = declaredArray ? openArrayDestination(declaredSlot, refinedArray, config.getElementType()) : targetType;
+                final Type<?> arrayDestination = declaredArray ? openArrayDestination(declaredSlot, refinedArray, configuredElement) : targetType;
 
-                final List<Object> list = Objectory.createList();
-
-                try {
-                    for (int event = xmlReader.next(); xmlReader.hasNext(); event = xmlReader.next()) {
-                        switch (event) {
-                            case XMLStreamConstants.START_ELEMENT: {
-                                // An untyped array's String placeholder types its text items; a structured item is open, so
-                                // a bean-shaped element without a class is read as a map there too (the array's class is
-                                // inferred from the items afterwards).
-                                list.add(readWrappedItem(xmlReader, itemConfig(config, declaredSlot, eleType), untypedArray ? defaultValueType : eleType,
-                                        checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType));
-
-                                break;
-                            }
-
-                            // simple array with sample format <array>[1, 2, 3...]</array>
-                            case XMLStreamConstants.SPACE:
-                            case XMLStreamConstants.CDATA:
-                            case XMLStreamConstants.CHARACTERS: {
-                                if (xmlReader.isWhiteSpace()) {
-                                    break;
-                                }
-
-                                text = xmlReader.getText();
-
-                                if (text != null && isTextEvent(event = xmlReader.next())) {
-                                    do {
-                                        if (sb == null) {
-                                            sb = new StringBuilder(text.length() * 2);
-                                            sb.append(text);
-                                        } else {
-                                            if (sb.isEmpty()) {
-                                                sb.append(text);
-                                            }
-                                        }
-
-                                        sb.append(xmlReader.getTextCharacters(), xmlReader.getTextStart(), xmlReader.getTextLength());
-                                    } while (isTextEvent(event = xmlReader.next()));
-
-                                    // Always drain the buffer (see the bean branch): an empty trailing fragment must not leave it filled.
-                                    text = sb.toString();
-                                    sb.setLength(0);
-                                }
-
-                                // The text is the JSON form only when it is the whole content; text next to <e>
-                                // children is mixed content and is ignored, as the SAX and DOM readers do.
-                                if (event == XMLStreamConstants.END_ELEMENT) {
-                                    if (list.isEmpty() && Strings.isNotBlank(text)) {
-                                        // The shared array reader: the configured component reaches the open elements nested in
-                                        // the items (Object[][] with a configured Long), as on the standard readers.
-                                        propValue = readArrayText(text, arrayDestination,
-                                                declaredArray ? arrayComponentOverride(declaredSlot, refinedArray, config.getElementType())
-                                                        : textComponent(eleType, arrayDestination),
-                                                config);
-
-                                        if (propValue == null) {
-                                            throw new ParsingException("Cannot parse array content: " + text);
-                                        }
-
-                                        return (T) propValue;
-                                    }
-
-                                    return collectionToArray(list, configuredUntypedArray ? configuredArrayType(list, eleType)
-                                            : untypedArray ? inferArrayType(list) : arrayDestination);
-                                } else if (event == XMLStreamConstants.START_ELEMENT) {
-                                    // The for-loop update would step past this element; read it here.
-                                    // An untyped array's String placeholder only describes text items. Keep structured
-                                    // items open here too, so ignored mixed text cannot change the following item's type.
-                                    list.add(readWrappedItem(xmlReader, itemConfig(config, declaredSlot, eleType), untypedArray ? defaultValueType : eleType,
-                                            checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType));
-                                }
-
-                                break;
-                            }
-
-                            case XMLStreamConstants.END_ELEMENT: {
-                                return collectionToArray(list,
-                                        configuredUntypedArray ? configuredArrayType(list, eleType) : untypedArray ? inferArrayType(list) : arrayDestination);
-                            }
-
-                            default:
-                                // continue;
-                        }
+                // Only a text-only element is the compact JSON form. Skip mixed text after the first child without
+                // allocating strings for indentation or creating a temporary list for compact input.
+                final String text = readLeadingText(xmlReader, true);
+                if (xmlReader.getEventType() == XMLStreamConstants.END_ELEMENT && Strings.isNotBlank(text)) {
+                    final Type<?> component = declaredArray ? arrayComponentOverride(declaredSlot, refinedArray, configuredElement)
+                            : textComponent(eleType, arrayDestination);
+                    final Object parsed = readArrayText(text, arrayDestination, component, config);
+                    if (parsed == null) {
+                        throw new ParsingException("Cannot parse array content: " + text);
                     }
-
-                } finally {
-                    if (list != null) {
-                        Objectory.recycle(list);
-                    }
+                    return (T) parsed;
                 }
 
-                throw new ParsingException("Unknown parser error");
+                // An untyped array uses String[] for compact text. Its structured items stay open until the class
+                // can be inferred. A configured container component needs just one child configuration per array.
+                final Type<?> itemSlot = untypedArray ? defaultValueType : eleType;
+                final XmlDeserConfig elementConfig = itemConfig(config, declaredSlot, eleType);
+                final List<Object> list = Objectory.createList();
+                try {
+                    while (xmlReader.getEventType() == XMLStreamConstants.START_ELEMENT) {
+                        list.add(readWrappedItem(xmlReader, elementConfig, itemSlot, checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType));
+                        nextElementEvent(xmlReader);
+                    }
+                    checkEndElement(xmlReader.getEventType());
+                    return collectionToArray(list,
+                            configuredUntypedArray ? configuredArrayType(list, eleType) : untypedArray ? inferArrayType(list) : arrayDestination);
+                } finally {
+                    Objectory.recycle(list);
+                }
             }
 
             case COLLECTION: {
@@ -3217,14 +1459,14 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         && !propType.parameterTypes().get(0).isObject()) {
                     // The container's metadata may name a specialized item (a LinkedMultiValueMap in a declared
                     // List<Map<String, Object>>): child elements construct it as compact text does.
-                    eleType = refinedItemType(propType.parameterTypes().get(0), targetType, config.getElementType());
+                    eleType = refinedItemType(propType.parameterTypes().get(0), targetType, configuredElement);
                 } else if (propType == null && propInfo != null && propInfo.clazz.isArray() && !Object.class.equals(propInfo.clazz.getComponentType())) {
                     eleType = Type.of(propInfo.clazz.getComponentType());
                 } else {
                     // The configured component types the open elements once (never a configured item's own elements), and a
                     // requested container element (List<Object[]> at the root) keeps its shape with the configuration inside it.
-                    if (elementConfigurationApplies(config, declaredTargetType)) {
-                        eleType = config.getElementType();
+                    if (applicableElementType(configuredElement, declaredTargetType) != null) {
+                        eleType = configuredElement;
                     } else if (targetType.elementType() != null && !targetType.elementType().isObject()) {
                         eleType = targetType.elementType();
                     }
@@ -3235,97 +1477,39 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter = collectionCreatorAndConverter(targetClass, true);
                 final boolean reuseCompactContainer = canReuseCompactContainer(targetClass);
 
-                Collection<Object> result = reuseCompactContainer ? null
-                        : (creatorAndConverter != null ? (Collection<Object>) creatorAndConverter._1.apply(targetClass) : newReaderCollection(targetClass));
-                final XmlDeserConfig elementConfig = itemConfig(config, isFirstCall ? declaredTargetType : propType, eleType);
-
-                for (int event = xmlReader.next(); xmlReader.hasNext(); event = xmlReader.next()) {
-                    switch (event) {
-                        case XMLStreamConstants.START_ELEMENT: {
-                            if (result == null) {
-                                result = creatorAndConverter != null ? (Collection<Object>) creatorAndConverter._1.apply(targetClass)
-                                        : newReaderCollection(targetClass);
-                            }
-                            result.add(readWrappedItem(xmlReader, elementConfig, eleType, checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType));
-
-                            break;
+                // Construct custom collections eagerly to preserve factory and bulk-add hooks. Built-in compact
+                // collections use the JSON reader's result directly.
+                Collection<Object> result = reuseCompactContainer ? null : newStreamCollection(creatorAndConverter, targetClass);
+                String text = readLeadingText(xmlReader, true);
+                if (xmlReader.getEventType() == XMLStreamConstants.START_ELEMENT) {
+                    if (result == null) {
+                        result = newStreamCollection(creatorAndConverter, targetClass);
+                    }
+                    final XmlDeserConfig elementConfig = itemConfig(config, isFirstCall ? declaredTargetType : propType, eleType);
+                    do {
+                        result.add(readWrappedItem(xmlReader, elementConfig, eleType, checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType));
+                        if (reuseCompactContainer) {
+                            text = null;
+                            nextElementEvent(xmlReader);
+                        } else {
+                            // A custom add may discard the item. Retain the compact fallback and the single
+                            // isEmpty query on a trailing text token in that case.
+                            text = readLeadingText(xmlReader, true);
                         }
+                    } while (xmlReader.getEventType() == XMLStreamConstants.START_ELEMENT);
+                }
+                checkEndElement(xmlReader.getEventType());
 
-                        // simple list with sample format <list>[1, 2, 3...]</list>
-                        case XMLStreamConstants.SPACE:
-                        case XMLStreamConstants.CDATA:
-                        case XMLStreamConstants.CHARACTERS: {
-                            if (xmlReader.isWhiteSpace()) {
-                                break;
-                            }
-
-                            text = xmlReader.getText();
-
-                            if (text != null && isTextEvent(event = xmlReader.next())) {
-                                do {
-                                    if (sb == null) {
-                                        sb = new StringBuilder(text.length() * 2);
-                                        sb.append(text);
-                                    } else {
-                                        if (sb.isEmpty()) {
-                                            sb.append(text);
-                                        }
-                                    }
-
-                                    sb.append(xmlReader.getTextCharacters(), xmlReader.getTextStart(), xmlReader.getTextLength());
-                                } while (isTextEvent(event = xmlReader.next()));
-
-                                // Always drain the buffer: when the later fragments are empty (an empty CDATA section) the
-                                // joined text is no longer than the first fragment, and a buffer left holding it was
-                                // prepended to the next multi-fragment text read in this element.
-                                text = sb.toString();
-                                sb.setLength(0);
-                            }
-
-                            // The text is the JSON form only when it is the whole content; text next to <e>
-                            // children is mixed content and is ignored, as the SAX and DOM readers do.
-                            if (event == XMLStreamConstants.END_ELEMENT) {
-                                if (result == null || result.isEmpty()) {
-                                    // Root element configuration also overrides generic arguments for the compact JSON form.
-                                    propValue = parseJsonCollectionText(text, eleType, targetType, targetClass, isFirstCall ? null : declaredTargetType,
-                                            config);
-                                }
-
-                                if (propValue != null) {
-                                    return (T) propValue;
-                                } else {
-                                    if (result == null) {
-                                        result = creatorAndConverter != null ? (Collection<Object>) creatorAndConverter._1.apply(targetClass)
-                                                : newReaderCollection(targetClass);
-                                    }
-                                    return (T) (creatorAndConverter == null ? result : creatorAndConverter._2.apply(result));
-                                }
-                            } else if (event == XMLStreamConstants.START_ELEMENT) {
-                                // The for-loop update would step past this element; read it here.
-                                if (result == null) {
-                                    result = creatorAndConverter != null ? (Collection<Object>) creatorAndConverter._1.apply(targetClass)
-                                            : newReaderCollection(targetClass);
-                                }
-                                result.add(readWrappedItem(xmlReader, elementConfig, eleType, checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType));
-                            }
-
-                            break;
-                        }
-
-                        case XMLStreamConstants.END_ELEMENT: {
-                            if (result == null) {
-                                result = creatorAndConverter != null ? (Collection<Object>) creatorAndConverter._1.apply(targetClass)
-                                        : newReaderCollection(targetClass);
-                            }
-                            return (T) (creatorAndConverter == null ? result : creatorAndConverter._2.apply(result));
-                        }
-
-                        default:
-                            // continue;
+                if (text != null && (result == null || result.isEmpty())) {
+                    final Object parsed = parseJsonCollectionText(text, eleType, targetType, targetClass, isFirstCall ? null : declaredTargetType, config);
+                    if (parsed != null) {
+                        return (T) parsed;
                     }
                 }
-
-                throw new ParsingException("Unknown parser error");
+                if (result == null) {
+                    result = newStreamCollection(creatorAndConverter, targetClass);
+                }
+                return (T) (creatorAndConverter == null ? result : creatorAndConverter._2.apply(result));
             }
 
             default:
@@ -3333,47 +1517,77 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         }
     }
 
-    private static final String MALFORMED_MAP_ENTRY = "An XML map entry must contain exactly one key element and one value element";
-
-    /**
-     * Parses the JSON text form of an array or collection element ({@code <array>[1, 2]</array>},
-     * {@code <list>[1, 2]</list>}), shared by the three readers.
-     *
-     * @param text the element text
-     * @param eleType the element type
-     * @param targetType the array or collection type to produce
-     * @param config the effective deserialization configuration, whose per-key value types reach the JSON maps inside
-     * @return the parsed value, or {@code null} for blank text
-     * @throws ParsingException if {@code text} is not valid JSON for {@code targetType}
-     */
-    private static Object parseJsonCollectionText(final String text, final Type<?> eleType, final Type<?> targetType, final XmlDeserConfig config)
-            throws ParsingException {
-        if (Strings.isBlank(text)) {
+    // Consume the complete property so fragments separated by a comment or processing instruction are decoded
+    // together. On return, the next event always belongs to the enclosing bean.
+    private Object readStreamProperty(final XMLStreamReader reader, final XmlDeserConfig config, final String name, final PropInfo member,
+            final boolean hasPropTypes, final boolean named, final boolean ignoreTypeInfo, final Type<?> inputType) throws XMLStreamException {
+        final boolean serializeOnly = member.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY;
+        final Type<?> attribute = resolvePresentTypeAttribute(getAttribute(reader, XmlConstants.TYPE), member.jsonXmlType);
+        final Type<?> configured = hasPropTypes ? config.getValueType(name) : null;
+        final Type<?> declared = configured != null ? configured : member.jsonXmlType;
+        // A property's JSON/XML type can differ from its Java type. Keep the original declaration beside the
+        // metadata-refined schema so metadata cannot close an open Object slot or narrow a declared array.
+        Type<?> property = declared;
+        if (configured == null && attribute != null && !ignoresTypeAttribute(declared)) {
+            property = resolveItemType(declared, getConcreteClass(attribute.javaType(), declared.javaType()), attribute);
+        }
+        if (isRefinableSlot(property)) {
+            property = refineSlot(declared, property, config).destination();
+        }
+        if (Boolean.parseBoolean(getAttribute(reader, XmlConstants.IS_NULL))) {
+            skipXmlElement(reader);
             return null;
         }
 
-        if (eleType.isObject()) {
-            // Open elements: the compact JSON reader, so the per-key value types reach the maps inside.
-            return readCompactJson(Strings.strip(text), config, targetType);
+        final String text = readLeadingText(reader, false);
+        if (reader.getEventType() == XMLStreamConstants.END_ELEMENT) {
+            // A codec may legitimately return null. Only an element without text uses the empty token.
+            if (text == null && serializeOnly) {
+                return null;
+            }
+            return readStreamPropertyText(member, property, declared, attribute, configured != null, ignoreTypeInfo, text == null ? Strings.EMPTY : text,
+                    config);
         }
 
-        if ((eleType.isString() && targetType.elementType() != null && targetType.elementType().isString())
-                || (eleType.javaType().isPrimitive() && targetType.isArray() && eleType.equals(targetType.elementType()))) {
-            // A declared primitive array component keeps its Type.valueOf text codec (see readArrayText):
-            // char[] reads '1' as a character, boolean[] reads 1 as true.
-            return targetType.valueOf(text);
+        if (text != null && !text.isBlank()) {
+            if (!serializeOnly) {
+                throw new ParsingException("Mixed scalar and nested XML values are not supported");
+            }
+            // A read-disabled property still decodes plain text, but ignores mixed content in its entirety.
+            do {
+                skipXmlElement(reader);
+            } while (nextElementEvent(reader) == XMLStreamConstants.START_ELEMENT);
+            checkEndElement(reader.getEventType());
+            return null;
         }
 
-        if (targetType.isArray()) {
-            // The shared array reader: a refined reference component is read as a list of that component and stored in
-            // the declared array, a configured component reaches the open elements nested in the items (see readArrayText).
-            return readArrayText(text, targetType, textComponent(eleType, targetType), config);
+        final Type<?> wrapped = refineObjectWrapper(property, attribute);
+        final Type<?> valueType = isRefinableSlot(wrapped) ? refineSlot(declared, wrapped, config).refined() : wrapped;
+        final Type<?> nestedType = openArrayDestination(declared, optionalPayload(valueType), config.getElementType());
+        final Object value;
+        final int[] depth = enterXmlNesting();
+        try {
+            value = readByStreamParserBody(reader, config, nestedType, member, true, named, ignoreTypeInfo, false, nestedType, inputType, attribute);
+        } finally {
+            exitXmlNesting(depth);
         }
 
-        // String configuration over an open Object component must stringify bare JSON tokens ("1", "true"), as
-        // readArrayText does; valueOf would keep JSON-native Integer/Boolean values. The shared reader types the open
-        // components nested in the element (List<Object[]> with a configured Long) as it does for child elements.
-        return readCollectionText(text, targetType, targetType.javaType(), eleType, config);
+        // Trailing text is ignored like the DOM and SAX paths. A second child would otherwise be lost.
+        if (nextElementEvent(reader) == XMLStreamConstants.START_ELEMENT) {
+            throw new ParsingException("Unexpected element <" + reader.getLocalName() + "> after the value of property '" + name + "'");
+        }
+        if (reader.getEventType() != XMLStreamConstants.END_ELEMENT || !reader.getLocalName().equals(named ? name : XmlConstants.PROPERTY)) {
+            throw new ParsingException("Unknown parser error at element: " + reader.getLocalName());
+        }
+        return nestedType == valueType ? value : wrapOptional(valueType, value);
+    }
+
+    private static final String MALFORMED_MAP_ENTRY = "An XML map entry must contain exactly one key element and one value element";
+
+    @SuppressWarnings("unchecked")
+    private static Collection<Object> newStreamCollection(final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter,
+            final Class<?> targetClass) {
+        return creatorAndConverter == null ? newReaderCollection(targetClass) : (Collection<Object>) creatorAndConverter._1.apply(targetClass);
     }
 
     /**
@@ -3401,9 +1615,18 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      */
     private static Object parseJsonCollectionText(final String text, final Type<?> eleType, final Type<?> targetType, final Class<?> targetClass,
             final Type<?> declaredType, final XmlDeserConfig config) {
+        if (Strings.isBlank(text)) {
+            return null;
+        }
         final Type<?> textElementType = collectionTextElementType(declaredType, targetType, eleType);
-        if ((targetClass == targetType.javaType() && textElementType.equals(targetType.elementType())) || Strings.isBlank(text)) {
-            return parseJsonCollectionText(text, textElementType, targetType, config);
+        if (targetClass == targetType.javaType() && textElementType.equals(targetType.elementType())) {
+            if (textElementType.isObject()) {
+                // Open elements use per-key overrides on maps inside the compact JSON.
+                return readCompactJson(Strings.strip(text), config, targetType);
+            }
+            if (textElementType.isString()) {
+                return targetType.valueOf(text);
+            }
         }
         // Root configuration can override the target component; nested slots keep explicit constraints. The shared reader
         // types the open components nested in the element (List<Object[]> with a configured Long).
@@ -3424,15 +1647,15 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @param creatorAndConverter the stand-in creator and converter for the target class, or {@code null}
      * @param targetClass the requested map class
      * @param keyType the resolved key type, which names the enum of an {@code EnumMap}
-     * @param node the map element, whose attributes may name the implementation
+     * @param attributeClass the resolved implementation from the node's metadata, or {@code null}
      * @return a new, empty map
      * @throws ParsingException if the map class cannot be instantiated
      */
     @SuppressWarnings("unchecked")
-    private Map<Object, Object> newDomMap(final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter, final Class<?> targetClass,
-            final Type<?> keyType, final Node node) throws ParsingException {
+    private static Map<Object, Object> newDomMap(final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter,
+            final Class<?> targetClass, final Type<?> keyType, final Class<?> attributeClass) throws ParsingException {
         return EnumMap.class.isAssignableFrom(targetClass) ? newEnumMap(targetClass, keyType, XmlDeserConfig.class)
-                : creatorAndConverter != null ? (Map<Object, Object>) creatorAndConverter._1.apply(targetClass) : newPropInstance(targetClass, node);
+                : creatorAndConverter != null ? (Map<Object, Object>) creatorAndConverter._1.apply(targetClass) : newPropInstance(targetClass, attributeClass);
     }
 
     /**
@@ -3442,24 +1665,14 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      *
      * @param creatorAndConverter the stand-in creator and converter for the target class, or {@code null}
      * @param targetClass the requested collection class
-     * @param node the collection element, whose attributes may name the implementation
+     * @param attributeClass the resolved implementation from the node's metadata, or {@code null}
      * @return a new, empty collection
      * @throws ParsingException if the collection class cannot be instantiated
      */
     @SuppressWarnings("unchecked")
-    private Collection<Object> newDomCollection(final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter,
-            final Class<?> targetClass, final Node node) throws ParsingException {
-        return creatorAndConverter != null ? (Collection<Object>) creatorAndConverter._1.apply(targetClass) : newPropInstance(targetClass, node);
-    }
-
-    /**
-     * Returns the namespace-local name of a node, falling back to the qualified node name for nodes
-     * created by a builder that is not namespace-aware.
-     */
-    private static String localName(final Node node) {
-        final String name = node.getLocalName();
-
-        return name == null ? node.getNodeName() : name;
+    private static Collection<Object> newDomCollection(final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter,
+            final Class<?> targetClass, final Class<?> attributeClass) throws ParsingException {
+        return creatorAndConverter != null ? (Collection<Object>) creatorAndConverter._1.apply(targetClass) : newPropInstance(targetClass, attributeClass);
     }
 
     /**
@@ -3511,7 +1724,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         final Class<?> declaredClass = declaredType.javaType();
 
         return new ParsingException(
-                "Expected element <" + String.valueOf(ParserUtil.getBeanInfo(declaredClass).xmlNameTags[NamingPolicy.CAMEL_CASE.ordinal()].name) + "> for a "
+                "Expected element <" + String.valueOf(ParserUtil.getBeanInfo(declaredClass).xmlNameTags()[NamingPolicy.CAMEL_CASE.ordinal()].name) + "> for a "
                         + ClassUtil.getSimpleClassName(declaredClass) + " value" + (propName == null ? "" : " of property '" + propName + "'") + " but found <"
                         + nodeName + "> holding text");
     }
@@ -3541,7 +1754,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
         }
 
-        return cls == null || cls == String.class ? strArrayType : Type.of(N.newArray(cls, 0).getClass());
+        return cls == null || cls == String.class ? strArrayType : Type.of(cls.arrayType());
     }
 
     /**
@@ -3557,7 +1770,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     private static Type<?> configuredArrayType(final Collection<?> c, final Type<?> configuredType) {
         final Type<?> inferred = inferArrayType(c);
 
-        return inferred == strArrayType || configuredType == strType ? inferred : Type.of(N.newArray(configuredType.javaType(), 0).getClass());
+        return inferred == strArrayType || configuredType == strType ? inferred : Type.of(configuredType.javaType().arrayType());
     }
 
     private static boolean isBeanWrapperName(final String nodeName, final Class<?> beanClass) {
@@ -3571,7 +1784,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             return true;
         }
 
-        for (final ParserUtil.XmlNameTag tag : beanInfo.xmlNameTags) {
+        for (final ParserUtil.XmlNameTag tag : beanInfo.xmlNameTags()) {
             if (nodeName.length() == tag.name.length && nodeName.equalsIgnoreCase(String.valueOf(tag.name))) {
                 return true;
             }
@@ -3580,24 +1793,23 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         return false;
     }
 
-    private static Type<?> refinedMapArgument(final Type<?> declaredArg, final Type<?> targetType, final int index, final Type<?> configuredElementType) {
-        if (targetType == null || !targetType.isMap() || targetType.parameterTypes().size() != 2) {
-            return declaredArg;
+    private static Type<?> mapArgument(final Type<?> property, final Type<?> requested, final Type<?> target, final Type<?> configuredElement,
+            final XmlDeserConfig config, final int index) {
+        final Type<?> declared = mapSlot(property, index);
+        if (declared == null || declared.isObject()) {
+            return configuredMapArgument(requested, target, config, index);
         }
-        final Type<?> refinedArg = targetType.parameterTypes().get(index);
-        if (refinedArg == null || refinedArg == declaredArg) {
-            return declaredArg;
-        }
-        if (configuredElementType != null && !configuredElementType.isObject() && (declaredArg.isArray() || declaredArg.isCollection())
-                && openComponentDepth(declaredArg) >= 0) {
-            return declaredArg;
-        }
-        return refineDeclaredSchema(declaredArg, refinedArg, true);
-    }
 
-    // XML type attributes may name a primitive for a boxed collection item or map entry.
-    private static Class<?> wrapPrimitiveScalar(final Class<?> cls) {
-        return cls != null && cls.isPrimitive() ? ClassUtil.wrap(cls) : cls;
+        final Type<?> refined = mapSlot(target, index);
+        if (refined == null || refined == declared) {
+            return declared;
+        }
+        // An open nested container keeps its shape. The configured component types its own items.
+        if (configuredElement != null && !configuredElement.isObject() && (declared.isArray() || declared.isCollection())
+                && openComponentDepth(declared) >= 0) {
+            return declared;
+        }
+        return refineDeclaredSchema(declared, refined, true);
     }
 
     /**
@@ -3619,13 +1831,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             final boolean isTagByPropertyName, final boolean ignoreTypeInfo, final Type<?> inputType) throws XMLStreamException, ParsingException {
         // Approval is required even for null items and incompatible metadata, before any declared-type fallback.
         final Type<?> attributeType = resolvePresentTypeAttribute(getAttribute(xmlReader, XmlConstants.TYPE), declaredType);
-        final Class<?> concreteClass = getConcreteClass(attributeType == null ? null : wrapPrimitiveScalar(attributeType.javaType()), declaredType.javaType());
-        final Type<?> itemType = resolveItemType(declaredType, concreteClass, attributeType);
-        return readWrappedValue(xmlReader, config, itemType, declaredType, attributeType, checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType);
+        final Type<?> itemType = resolveItemType(declaredType, attributeType);
+        return readWrappedValue(xmlReader, config, itemType, declaredType, attributeType, checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType, false);
     }
 
     /**
-     * Selects an item type from a DOM node's already approved metadata: the item, key and value readers read and
+     * Selects an item type from a node's already approved metadata: the item, key and value readers read and
      * approve a node's {@code type} attribute once and pass the result here and to the text / nested value readers
      * (each of which used to resolve the same attribute again).
      *
@@ -3635,7 +1846,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      */
     private static Type<?> resolveItemType(final Type<?> declaredType, final Type<?> attributeType) {
         return resolveItemType(declaredType,
-                getConcreteClass(attributeType == null ? null : wrapPrimitiveScalar(attributeType.javaType()), declaredType.javaType()), attributeType);
+                getConcreteClass(attributeType == null ? null : ClassUtil.wrapPrimitive(attributeType.javaType()), declaredType.javaType()), attributeType);
     }
 
     /**
@@ -3728,6 +1939,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      *
      * @param propInfo the bean property
      * @param propType the property's schema after configuration and metadata
+     * @param declaredSlotType the property's declared or configured type before metadata refinement
      * @param attributeType the property element's approved metadata, or {@code null}
      * @param propConfigured whether a value type is configured for the property ({@code propType} is then that type)
      * @param ignoreTypeInfo whether type information is ignored for the document
@@ -3782,95 +1994,72 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @param isTagByPropertyName whether tags represent property names
      * @param ignoreTypeInfo whether ordinary enclosing type metadata is ignored
      * @param inputType the enclosing input type
+     * @param mapKey whether to preserve XML calendar fractions finer than nanoseconds for this key
      * @return the decoded value
      * @throws XMLStreamException if advancing the XML reader fails
      * @throws ParsingException if a value wrapper mixes scalar and nested values, has an unexpected closing element, or ends prematurely
      */
     private Object readWrappedValue(final XMLStreamReader xmlReader, final XmlDeserConfig config, Type<?> valueType, final Type<?> declaredValueType,
-            final Type<?> attributeType, final boolean checkedAttr, final boolean isTagByPropertyName, final boolean ignoreTypeInfo, final Type<?> inputType)
-            throws XMLStreamException, ParsingException {
+            final Type<?> attributeType, final boolean checkedAttr, final boolean isTagByPropertyName, final boolean ignoreTypeInfo, final Type<?> inputType,
+            final boolean mapKey) throws XMLStreamException, ParsingException {
         valueType = refineObjectWrapper(valueType, attributeType);
-        // An originally open Object slot keeps global element configuration ahead of the component the metadata
-        // supplied (the declared slot's own component, when any, still wins over configuration).
-        valueType = withSlotComponent(declaredValueType, valueType, config.getElementType());
-        // The global map types fill a declared map slot's open arguments ahead of the metadata's.
-        valueType = withSlotMapTypes(declaredValueType, valueType, config);
-        // The array destination is decided where the array is read (readValueText for text, the ARRAY case for child
-        // elements), so the refined schema still types the items: a declared Map[] slot with LinkedMultiValueMap[]
-        // metadata is constructed as Map[] while its items are that map.
+        // Keep a declared array's runtime class while the refined schema types its items. Scalar slots
+        // need neither a collection component nor map arguments.
+        if (isRefinableSlot(valueType)) {
+            valueType = withSlotMapTypes(declaredValueType, withSlotComponent(declaredValueType, valueType, config.getElementType()), config);
+        }
         if (Boolean.parseBoolean(getAttribute(xmlReader, XmlConstants.IS_NULL))) {
-            skipNullElement(xmlReader);
+            skipXmlElement(xmlReader);
             return null;
         }
-        // A wrapper usually holds a single text event: keep that fragment as is and only join once a second one arrives.
-        String text = null;
-        StringBuilder sb = null;
-        while (xmlReader.hasNext()) {
-            final int event = xmlReader.next();
-            if (isTextEvent(event)) {
-                if (text == null) {
-                    text = String.valueOf(xmlReader.getText());
-                } else {
-                    if (sb == null) {
-                        sb = new StringBuilder(text);
-                    }
-                    sb.append(xmlReader.getTextCharacters(), xmlReader.getTextStart(), xmlReader.getTextLength());
-                }
-            } else if (event == XMLStreamConstants.START_ELEMENT) {
-                if (text != null && !(sb == null ? text : sb.toString()).isBlank()) {
-                    throw new ParsingException("Mixed scalar and nested XML values are not supported");
-                }
-                // See wrapOptional: a nested value of an Optional/Nullable slot is read with the wrapper's element type.
-                final Type<?> nestedType = optionalElementTypeOrSelf(valueType);
-                // Refinement must not turn an originally open element slot into an explicit constraint that defeats configuration.
-                final Type<?> declaredNestedType = optionalElementTypeOrSelf(declaredValueType);
-                final Type<?> childType = declaredNestedType.isCollection() || declaredNestedType.isMap() || declaredNestedType.isArray() ? declaredNestedType
-                        : nestedType;
-                // A String slot cannot hold a nested element: the wrapper's container metadata types it as in an open slot, as the
-                // SAX and DOM readers type it (<value type="List<Integer>"><list>.. in a Map<String, String> read String items
-                // here). Bean metadata does not open the slot on any reader, and the slot itself (childType) still decides bean
-                // discovery.
-                final Type<?> nestedTarget = nestedType.isString() && attributeType != null
-                        && (attributeType.isMap() || attributeType.isCollection() || attributeType.isArray()) ? objType : nestedType;
-                final Object value;
-                final int[] depth = enterXmlNesting();
-                try {
-                    value = readByStreamParserBody(xmlReader, config, childType, null, checkedAttr, isTagByPropertyName, ignoreTypeInfo, false, nestedTarget,
-                            inputType, attributeType);
-                } finally {
-                    exitXmlNesting(depth);
-                }
-                if (nextStructuralEvent(xmlReader) != XMLStreamConstants.END_ELEMENT) {
-                    throw new ParsingException("Expected the end of an XML value wrapper");
-                }
-                return nestedType == valueType ? value : wrapOptional(valueType, value);
-            } else if (event == XMLStreamConstants.END_ELEMENT) {
-                return readValueText(valueType, declaredValueType, attributeType, sb != null ? sb.toString() : text == null ? Strings.EMPTY : text, config);
-            }
+
+        final String text = readLeadingText(xmlReader, false);
+        if (xmlReader.getEventType() == XMLStreamConstants.END_ELEMENT) {
+            final String content = text == null ? Strings.EMPTY : text;
+            return mapKey ? readKeyText(valueType, declaredValueType, attributeType, content, config)
+                    : readValueText(valueType, declaredValueType, attributeType, content, config);
         }
-        throw new ParsingException("Unexpected end of XML value wrapper");
+        if (text != null && !text.isBlank()) {
+            throw new ParsingException("Mixed scalar and nested XML values are not supported");
+        }
+
+        // See wrapOptional: a nested value of an Optional/Nullable slot is read with the wrapper's element type.
+        final Type<?> nestedType = optionalPayload(valueType);
+        // Refinement must not turn an originally open element slot into an explicit constraint that defeats configuration.
+        final Type<?> declaredNestedType = optionalPayload(declaredValueType);
+        final Type<?> childType = declaredNestedType.isCollection() || declaredNestedType.isMap() || declaredNestedType.isArray() ? declaredNestedType
+                : nestedType;
+        // A String slot cannot hold a nested element: the wrapper's container metadata types it as in an open slot, as the
+        // SAX and DOM readers type it (<value type="List<Integer>"><list>.. in a Map<String, String> read String items
+        // here). Bean metadata does not open the slot on any reader, and the slot itself (childType) still decides bean
+        // discovery.
+        final Type<?> nestedTarget = nestedType.isString() && attributeType != null
+                && (attributeType.isMap() || attributeType.isCollection() || attributeType.isArray()) ? objType : nestedType;
+        final Object value;
+        final int[] depth = enterXmlNesting();
+        try {
+            value = readByStreamParserBody(xmlReader, config, childType, null, checkedAttr, isTagByPropertyName, ignoreTypeInfo, false, nestedTarget, inputType,
+                    attributeType);
+        } finally {
+            exitXmlNesting(depth);
+        }
+        if (nextStructuralEvent(xmlReader) != XMLStreamConstants.END_ELEMENT) {
+            throw new ParsingException("Expected the end of an XML value wrapper");
+        }
+        return nestedType == valueType ? value : wrapOptional(valueType, value);
     }
 
-    /**
-     * Consumes a null-marked element through its matching end. Stopping at the first child's end
-     * leaves the parent reader one level too deep and can silently discard subsequent siblings.
-     * The caller approves the marked element's own metadata before skipping its unused contents.
-     *
-     * @param reader the reader positioned on the null element's start
-     * @throws XMLStreamException if the XML cannot be read
-     * @throws ParsingException if the element ends prematurely
-     */
-    private static void skipNullElement(final XMLStreamReader reader) throws XMLStreamException, ParsingException {
-        int depth = 1;
-        while (reader.hasNext()) {
-            final int event = reader.next();
-            if (event == XMLStreamConstants.START_ELEMENT) {
-                depth++;
-            } else if (event == XMLStreamConstants.END_ELEMENT && --depth == 0) {
-                return;
+    private static Object readKeyText(final Type<?> type, final Type<?> declared, final Type<?> metadata, final String text, final XmlDeserConfig config) {
+        if (text != null && text.length() > 30) {
+            final Type<?> handler = calendarKeyHandler(type);
+            if (handler != null) {
+                final Object key = extendedCalendarKey(type, handler, text);
+                if (key != null) {
+                    return key;
+                }
             }
         }
-        throw new ParsingException("Unexpected end of null XML element");
+        return readValueText(type, declared, metadata, text, config);
     }
 
     /**
@@ -3889,8 +2078,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      */
     private static Object readValueText(final Type<?> valueType, final Type<?> declaredSlot, final Type<?> metadata, final String text,
             final XmlDeserConfig config) {
-        final Type<?> configuredElementType = config.getElementType();
-        final Type<?> payload = optionalElementTypeOrSelf(valueType);
+        final Type<?> payload = optionalPayload(valueType);
         // DOM/SAX text slots may reach this reader before nested-element type selection runs.
         // Even without a local attribute, the payload can carry refined metadata from its parent.
         final Type<?> schema = payload.isMap() || payload.isCollection() || payload.isArray() || payload.isObject() ? refineDeclaredSchema(payload, metadata)
@@ -3901,6 +2089,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             // of an array value keeps its declared runtime class: an originally open slot lets global element
             // configuration type the elements (an Object[] of Long, never a Long[]), and array metadata must not close
             // that open slot's destination either. refineSlot decides both.
+            final Type<?> configuredElementType = schema.isArray() ? config.getElementType() : null;
             final SlotSchema slotSchema = refineSlot(declaredSlot, schema, config);
             final Type<?> effective = slotSchema.refined();
             final Object value = schema.isArray()
@@ -3909,60 +2098,6 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             return payload == valueType ? value : wrapOptional(valueType, value);
         }
         return valueOfAdoptedText(valueType, metadata, text);
-    }
-
-    // The element type of a declared java.util.Optional / u.Optional / u.Nullable type, or the type itself.
-    private static Type<?> optionalElementTypeOrSelf(final Type<?> type) {
-        return type != null && type.isOptionalOrNullable() && type.elementType() != null ? type.elementType() : type;
-    }
-
-    // The writers put a present Optional/Nullable map key, map value or item as the value it holds, so a structured value (bean,
-    // map, collection, array) arrives as a nested element. Read with the wrapper type itself it became an ArrayList (or a bare
-    // bean) in the wrapper-typed slot; it is read with the element type instead and wrapped again here, without the lossy text
-    // round trip of the wrapper type's valueOf(Object).
-    private static Object wrapOptional(final Type<?> wrapperType, final Object value) {
-        final Class<?> wrapperClass = wrapperType.javaType();
-
-        if (wrapperClass == java.util.Optional.class) {
-            return java.util.Optional.ofNullable(value);
-        } else if (wrapperClass == u.Optional.class) {
-            return u.Optional.ofNullable(value);
-        } else if (wrapperClass == u.Nullable.class) {
-            return value == null ? u.Nullable.empty() : u.Nullable.of(value);
-        }
-
-        return wrapperType.valueOf(value);
-    }
-
-    /**
-     * Checks whether the given StAX event represents a text event. {@code CHARACTERS}, {@code CDATA} and
-     * {@code SPACE} carry text content; because the StAX reader is not configured to coalesce,
-     * {@code <![CDATA[...]]>} sections arrive as separate {@code CDATA} events and must be treated
-     * the same as ordinary character data.
-     *
-     * @param event the StAX event type
-     * @return {@code true} if the event is {@code CHARACTERS}, {@code CDATA} or {@code SPACE}
-     */
-    private static boolean isTextEvent(final int event) {
-        return event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA || event == XMLStreamConstants.SPACE;
-    }
-
-    /**
-     * Returns the element a caller-supplied node stands for: the document element of a {@link Document} - which
-     * is what {@code DocumentBuilder.parse} hands back, and the node most callers pass - and the node itself
-     * otherwise. Reading a {@code Document} as such matched no element and returned {@code null}.
-     *
-     * @param node the node handed to a {@code deserialize(Node, ..)} method
-     * @return the element to read, or {@code node} itself when it is not a document with a document element
-     */
-    private static Node toElementNode(final Node node) {
-        if (node instanceof final Document doc) {
-            final Node docElement = doc.getDocumentElement();
-
-            return docElement == null ? node : docElement;
-        }
-
-        return node;
     }
 
     /**
@@ -3975,15 +2110,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * @return the deserialized object of type {@code T}
      * @throws ParsingException if the XML does not match the target type
      */
-    <T> T readByDOMParser(final Node node, final XmlDeserConfig config, Type<? extends T> targetType) throws ParsingException {
-        final XmlDeserConfig configToUse = check(config);
-
-        return checkRootValue(readByDOMParser(toElementNode(node), configToUse, configToUse.getElementType(), false, false, false, true, targetType),
-                targetType);
-    }
-
-    private static String getDomAttribute(final Node node, final String name) {
-        return node != null && node.hasAttributes() ? XmlUtil.getAttribute(node, name) : null;
+    @Override
+    <T> T readByDOMParser(final Node node, final XmlDeserConfig config, final Type<? extends T> targetType) throws ParsingException {
+        return checkRootValue(readByDOMParser(toElementNode(node), check(config), null, false, false, false, true, targetType), targetType);
     }
 
     /**
@@ -4038,30 +2167,31 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             return null;
         }
 
-        // Check before the null-root shortcut and reuse the result when type refinement is enabled.
-        final Type<?> nodeAttributeType = resolvePresentTypeAttribute(XmlUtil.getAttribute(node, XmlConstants.TYPE),
-                isFirstCall || propType == null ? inputType : propType);
-        if (isFirstCall && Boolean.parseBoolean(XmlUtil.getAttribute(node, XmlConstants.IS_NULL))) {
-            return null;
-        }
-        final Class<?> attributeClass = nodeAttributeType == null ? null : nodeAttributeType.javaType();
         final boolean hasPropTypes = config.hasValueTypes();
 
         String nodeName = checkedAttr ? (isTagByPropertyName ? localName(node) : XmlUtil.getAttribute(node, XmlConstants.NAME))
                 : XmlUtil.getAttribute(node, XmlConstants.NAME);
         nodeName = Strings.isEmpty(nodeName) ? localName(node) : nodeName;
 
-        Type<?> targetType = null;
+        Type<?> targetType = isFirstCall && hasPropTypes ? rootTargetType(config, nodeName, inputType) : inputType;
+        // Check before the null-root shortcut and reuse the result when type refinement is enabled.
+        final Type<?> nodeAttributeType = resolvePresentTypeAttribute(XmlUtil.getAttribute(node, XmlConstants.TYPE),
+                isFirstCall || propType == null ? targetType : propType);
+        if (isFirstCall && Boolean.parseBoolean(XmlUtil.getAttribute(node, XmlConstants.IS_NULL))) {
+            return null;
+        }
+        final Class<?> attributeClass = nodeAttributeType == null ? null : nodeAttributeType.javaType();
         Class<?> targetClass = null;
         // Set when an open Object slot (root or nested) adopted container metadata as its schema below.
         boolean objectSlotAdopted = false;
 
         if (isFirstCall) {
-            targetType = inputType;
             targetClass = targetType.javaType();
+            propType = null; // The root has no enclosing property. Its configured component applies to its children.
         } else {
             if (propType == null || propType.isString() || propType.isObject()) {
-                targetType = hasPropTypes ? config.getValueType(nodeName, null) : null;
+                // Match StAX: ignore scalar setValueType overrides on the five structural container tags.
+                targetType = hasPropTypes ? configuredStructuredType(config, nodeName, propType) : null;
             } else {
                 targetType = propType;
             }
@@ -4083,12 +2213,6 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
 
             if (targetType == null || targetType.isString() || targetType.isObject()) {
-                // if (isOneNode(node)) {
-                // targetClass = Map.class;
-                // } else {
-                // targetClass = List.class;
-                // }
-                //
                 targetType = listType;
             }
 
@@ -4096,6 +2220,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         }
 
         final Type<?> declaredTargetType = objectSlotAdopted ? objType : targetType;
+        final Type<?> configuredElement = config.getElementType();
         if (!(checkedAttr && ignoreTypeInfo) || hasAbstractComponent(declaredTargetType)) {
             if (wrapperMetadata != null) {
                 targetClass = getConcreteClass(wrapperMetadata.javaType(), targetClass);
@@ -4110,7 +2235,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
             // Array metadata must not close an originally open array slot (or nested open Object[] inside a root
             // List<Object[]>/Map<String, Object[]>): configuration types the elements while the declared runtime is kept.
-            final Type<?> openSlotType = refineSlot(declaredTargetType, targetType, config.getElementType()).destination();
+            final Type<?> openSlotType = refineSlot(declaredTargetType, targetType, configuredElement).destination();
             if (openSlotType != targetType) {
                 targetType = openSlotType;
                 targetClass = targetType.javaType();
@@ -4129,33 +2254,15 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             targetType = containerReadType(targetType, targetClass);
         }
 
-        // A declared bean slot reads an element named <e>, <entry>, <key> or <value> as the bean, as on the StAX reader:
-        // the element is named after a bean class E, Entry, Key or Value there, not a wrapper.
-        NodeType nodeType = getNodeType(nodeName, null);
-
-        if (isWrapperNodeType(nodeType) && declaredTargetType != null && declaredTargetType.isBean()) {
-            nodeType = NodeType.ENTITY;
-        }
+        final NodeType nodeType = valueNodeType(getNodeType(nodeName, null), nodeName, declaredTargetType);
 
         if ((nodeType == NodeType.ENTITY || nodeType == NodeType.MAP || nodeType == NodeType.ARRAY || nodeType == NodeType.COLLECTION)
                 && Boolean.parseBoolean(XmlUtil.getAttribute(node, XmlConstants.IS_NULL))) {
             return null;
         }
 
-        PropInfo propInfo = null;
-        Node propNode = null;
-        String propName = null;
-        Object propValue = null;
-
         switch (nodeType) {
             case ENTITY: {
-                if (isFirstCall) {
-                    // At the root propType is the configured element type, not this node's declared type (as for
-                    // MAP/COLLECTION below): a bean element type made a bean root read as that bean for a List/Object
-                    // target, where the StAX/SAX readers reject it.
-                    propType = null;
-                }
-
                 if (!targetType.isBean()) {
                     if ((propType != null) && propType.isBean()) {
                         targetType = propType;
@@ -4215,18 +2322,18 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 // Sibling links rather than getChildNodes().item(i): on the JDK DOM an item(i) pass over a child list that the
                 // caller (or a second read) also passes releases its NodeList cache twice, leaving the caller's document with a
                 // cyclic cache pool on which every later interleaved child-list traversal is quadratic (see XmlUtil.isTextElement).
-                for (propNode = node.getFirstChild(); propNode != null; propNode = propNode.getNextSibling()) {
+                for (Node propNode = node.getFirstChild(); propNode != null; propNode = propNode.getNextSibling()) {
                     if (propNode.getNodeType() != Node.ELEMENT_NODE) {
                         continue;
                     }
 
-                    propName = isTagByPropertyName ? localName(propNode) : XmlUtil.getAttribute(propNode, XmlConstants.NAME); //NOSONAR
+                    final String propName = isTagByPropertyName ? localName(propNode) : XmlUtil.getAttribute(propNode, XmlConstants.NAME); //NOSONAR
 
                     if (propName == null) {
                         throw new ParsingException("Missing '" + XmlConstants.NAME + "' attribute on XML element: " + propNode.getNodeName());
                     }
 
-                    propInfo = beanInfo.getPropInfo(propName);
+                    final PropInfo propInfo = beanInfo.getPropInfo(propName);
 
                     // Test the resolved property name too: getPropInfo also matches case and snake-case variants.
                     if (ignoredClassPropNames != null
@@ -4268,6 +2375,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         propType = openArrayDestination(propInfo.jsonXmlType, propType, config.getElementType());
                     }
 
+                    final Object propValue;
                     if (XmlUtil.isTextElement(propNode)) {
                         propValue = readValueText(propNode, propType, propInfo, propName, config, propAttributeType);
                     } else {
@@ -4284,12 +2392,6 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
 
             case MAP: {
-                if (isFirstCall) {
-                    // At the root propType is the configured element type, not this map's declared type (see COLLECTION below):
-                    // a Map<K, V> element type replaced the key/value types of the root map itself.
-                    propType = null;
-                }
-
                 if ((targetType == null) || !targetType.isMap()) {
                     if ((propType != null) && propType.isMap()) {
                         targetType = propType;
@@ -4301,35 +2403,15 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 }
 
                 final Collection<String> ignoredClassPropNames = config.getIgnoredPropNames(Map.class);
-                Type<?> keyType = defaultKeyType;
-
-                if (propType != null && propType.isMap() && !propType.parameterTypes().get(0).isObject()) {
-                    keyType = refinedMapArgument(propType.parameterTypes().get(0), targetType, 0, config.getElementType());
-                } else {
-                    if (config.getMapKeyType() != null && !config.getMapKeyType().isObject() && !keepsRequestedContainer(declaredTargetType, 0)) {
-                        keyType = config.getMapKeyType();
-                    } else if (targetType.isMap() && !targetType.parameterTypes().get(0).isObject()) {
-                        keyType = targetType.parameterTypes().get(0);
-                    }
-                }
-
-                Type<?> valueType = defaultValueType;
-
-                if (propType != null && propType.isMap() && !propType.parameterTypes().get(1).isObject()) {
-                    valueType = refinedMapArgument(propType.parameterTypes().get(1), targetType, 1, config.getElementType());
-                } else {
-                    if (config.getMapValueType() != null && !config.getMapValueType().isObject() && !keepsRequestedContainer(declaredTargetType, 1)) {
-                        valueType = config.getMapValueType();
-                    } else if (targetType.isMap() && !targetType.parameterTypes().get(1).isObject()) {
-                        valueType = targetType.parameterTypes().get(1);
-                    }
-                }
+                final Type<?> keyType = mapArgument(propType, declaredTargetType, targetType, configuredElement, config, 0);
+                final Type<?> valueType = mapArgument(propType, declaredTargetType, targetType, configuredElement, config, 1);
 
                 // Same creation as the StAX reader above: Immutable* via a mutable stand-in, EnumMap keyed by its enum.
                 final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter = mapCreatorAndConverter(targetClass, valueType,
                         scalarOverrides(config));
 
-                Map<Object, Object> mResult = canReuseCompactContainer(targetClass) ? null : newDomMap(creatorAndConverter, targetClass, keyType, node);
+                Map<Object, Object> mResult = canReuseCompactContainer(targetClass) ? null
+                        : newDomMap(creatorAndConverter, targetClass, keyType, attributeClass);
 
                 if (XmlUtil.isTextElement(node)) {
                     final String compactText = XmlUtil.getTextContent(node);
@@ -4343,20 +2425,11 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 }
 
                 if (mResult == null) {
-                    mResult = newDomMap(creatorAndConverter, targetClass, keyType, node);
+                    mResult = newDomMap(creatorAndConverter, targetClass, keyType, attributeClass);
                 }
 
-                Node entryNode = null;
-                Node propKeyNode = null;
-                Node propValueNode = null;
-                Class<?> propKeyClass = null;
-                Class<?> propValueClass = null;
-                Type<?> propKeyType = null;
-                Type<?> propValueType = null;
-                Object propKey = null;
-
                 // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in the ENTITY branch.
-                for (entryNode = node.getFirstChild(); entryNode != null; entryNode = entryNode.getNextSibling()) {
+                for (Node entryNode = node.getFirstChild(); entryNode != null; entryNode = entryNode.getNextSibling()) {
                     if (entryNode.getNodeType() != Node.ELEMENT_NODE) {
                         continue;
                     }
@@ -4369,8 +2442,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     // Match SAX/StAX: an entry's type does not select its value type, but still requires approval.
                     resolvePresentTypeAttribute(XmlUtil.getAttribute(entryNode, XmlConstants.TYPE));
 
-                    propKeyNode = null;
-                    propValueNode = null;
+                    Node propKeyNode = null;
+                    Node propValueNode = null;
 
                     for (Node childNode = entryNode.getFirstChild(); childNode != null; childNode = childNode.getNextSibling()) {
                         if (childNode.getNodeType() != Node.ELEMENT_NODE) {
@@ -4382,12 +2455,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         } else if (propValueNode == null) {
                             propValueNode = childNode;
                         } else {
-                            throw new ParsingException("An XML map entry must contain exactly one key element and one value element");
+                            throw new ParsingException(MALFORMED_MAP_ENTRY);
                         }
                     }
 
                     if (propKeyNode == null || propValueNode == null) {
-                        throw new ParsingException("An XML map entry must contain exactly one key element and one value element");
+                        throw new ParsingException(MALFORMED_MAP_ENTRY);
                     }
 
                     // the two child elements must actually be <key> then <value>: taken positionally,
@@ -4400,7 +2473,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     // and the text / nested readers below (each used to resolve it again). Approval is required even when
                     // type info is ignored: every path below resolved the attribute before reading the key.
                     final Type<?> keyMetadata = resolvePresentTypeAttribute(XmlUtil.getAttribute(propKeyNode, XmlConstants.TYPE), keyType);
-                    propKeyClass = getConcreteClass(keyMetadata == null ? null : wrapPrimitiveScalar(keyMetadata.javaType()), keyType.javaType());
+                    Class<?> propKeyClass = getConcreteClass(keyMetadata == null ? null : ClassUtil.wrapPrimitive(keyMetadata.javaType()), keyType.javaType());
 
                     // A text key of an open slot is read as a String; a nested key keeps the Object key type as an open slot, as a
                     // nested value does. A key whose attribute names a concrete class (a bean) is read with that class, as a value
@@ -4411,23 +2484,26 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         propKeyClass = String.class;
                     }
 
-                    propKeyType = keepDeclaredType(keyType, propKeyClass);
+                    Type<?> propKeyType = keepDeclaredType(keyType, propKeyClass);
 
                     if (propKeyClass == String.class && keyType.javaType() == Object.class) {
                         // getConcreteClass fell back to Object because the attribute names an uninstantiable
                         // container (List.of(..)/Set.of(..)/Map.of(..)): an open Object KEY still adopts its
                         // arguments as an open mutable schema, as the value side does, before the String fallback.
-                        final Type<?> adoptedKey = withSlotComponent(keyType, resolveItemType(keyType, keyMetadata), config.getElementType());
+                        final Type<?> adoptedKey = withSlotComponent(keyType, resolveItemType(keyType, keyMetadata), configuredElement);
                         if (adoptedKey.isMap() || adoptedKey.isCollection() || adoptedKey.isArray()) {
                             propKeyType = adoptedKey;
-                            propKeyClass = adoptedKey.javaType();
                         }
                     }
 
-                    //noinspection DataFlowIssue
+                    final Object propKey;
                     if (XmlUtil.isTextElement(propKeyNode)) {
-                        //noinspection ConstantValue
-                        propKey = readValueText(propKeyNode, propKeyType, propInfo, XmlConstants.KEY, config, keyMetadata);
+                        if (Boolean.parseBoolean(getDomAttribute(propKeyNode, XmlConstants.IS_NULL))) {
+                            propKey = null;
+                        } else {
+                            propKey = readKeyText(refineObjectWrapper(propKeyType, keyMetadata), propKeyType, keyMetadata, XmlUtil.getTextContent(propKeyNode),
+                                    config);
+                        }
                     } else {
                         // An open key that adopted container metadata (an uninstantiable container as its open mutable schema) is
                         // read with that schema, as an open value is and as the StAX and SAX readers read it: a nested element
@@ -4444,7 +2520,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
                     // Named value configuration applies to any key by its text, as on the standard readers and in JSON.
                     // A scalar per-key type on a declared list value names its element type (elementOverride).
-                    propValueType = hasPropTypes && propKey != null ? elementOverride(targetClass, valueType, config.getValueType(N.toString(propKey))) : null;
+                    Type<?> propValueType = hasPropTypes && propKey != null ? elementOverride(targetClass, valueType, config.getValueType(N.toString(propKey)))
+                            : null;
                     // The configured type is the entry's declaration: a configured String[] is constructed, not the map's Integer[].
                     final Type<?> configuredValueType = propValueType;
                     // An explicit Object override reads the value as an open slot of its own: the map's value schema no
@@ -4456,8 +2533,10 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     final Type<?> valueMetadata = resolvePresentTypeAttribute(XmlUtil.getAttribute(propValueNode, XmlConstants.TYPE),
                             propValueType != null ? propValueType : valueType);
 
+                    Class<?> propValueClass;
                     if (propValueType == null) {
-                        propValueClass = getConcreteClass(valueMetadata == null ? null : wrapPrimitiveScalar(valueMetadata.javaType()), valueType.javaType());
+                        propValueClass = getConcreteClass(valueMetadata == null ? null : ClassUtil.wrapPrimitive(valueMetadata.javaType()),
+                                valueType.javaType());
                     } else {
                         propValueClass = propValueType.javaType();
                     }
@@ -4476,25 +2555,23 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                             : keepDeclaredType(valueType, propValueClass);
                     // Array metadata must not close an originally open array slot: configuration types the elements
                     // while the slot's own declared runtime (Object[]) is constructed.
-                    propValueType = openArrayDestination(configuredValueType != null ? configuredValueType : valueType, propValueType, config.getElementType());
+                    propValueType = openArrayDestination(configuredValueType != null ? configuredValueType : valueType, propValueType, configuredElement);
 
                     if (objectValue) {
                         // getConcreteClass fell back to Object because the attribute names an uninstantiable
                         // container (List.of(..)/Set.of(..)/Map.of(..)): the open Object slot still adopts its
                         // arguments as an open mutable schema, with global element configuration ahead of them.
                         final Type<?> openSlot = explicitObjectOverride ? objType : valueType;
-                        final Type<?> adopted = withSlotComponent(openSlot, resolveItemType(openSlot, valueMetadata), config.getElementType());
+                        final Type<?> adopted = withSlotComponent(openSlot, resolveItemType(openSlot, valueMetadata), configuredElement);
                         if (adopted.isMap() || adopted.isCollection() || adopted.isArray()) {
                             propValueType = adopted;
-                            propValueClass = adopted.javaType();
                             objectValue = false;
                         }
                     }
 
-                    //noinspection DataFlowIssue
+                    final Object propValue;
                     if (XmlUtil.isTextElement(propValueNode)) {
-                        //noinspection ConstantValue
-                        propValue = readValueText(propValueNode, propValueType, propInfo, XmlConstants.VALUE, config, valueMetadata);
+                        propValue = readValueText(propValueNode, propValueType, null, XmlConstants.VALUE, config, valueMetadata);
                     } else {
                         Type<?> nestedSlot = objectValue ? objType : propValueType;
 
@@ -4516,11 +2593,6 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
 
             case ARRAY: { //NOSONAR
-                if (isFirstCall) {
-                    // At the root propType is the configured element type, not this array's declared type (see COLLECTION below).
-                    propType = null;
-                }
-
                 boolean untypedArray = false;
                 // An untyped <array> whose items the configured element type types gets an array of the configured class
                 // (Integer[] for configured Integer items, as the SAX reader builds it): the String[] placeholder cannot hold them.
@@ -4533,24 +2605,22 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         targetType = strArrayType;
                         untypedArray = true;
                     }
-
-                    targetClass = targetType.javaType();
                 }
 
-                Type<?> eleType = null;
+                Type<?> eleType;
 
                 if (propType != null && (propType.isArray() || propType.isCollection()) && propType.elementType() != null
                         && !propType.elementType().isObject()) {
                     // The array's metadata may name a specialized item: child elements construct it as compact text does.
-                    eleType = refinedItemType(propType.elementType(), targetType, config.getElementType());
+                    eleType = refinedItemType(propType.elementType(), targetType, configuredElement);
                     untypedArray = false;
                 } else if (!untypedArray && targetType.elementType() != null && !targetType.elementType().isObject()) {
                     // A declared array component is reified: it beats global element configuration, as on the StAX reader.
                     eleType = targetType.elementType();
                 } else {
                     // The configured component types the open elements once, never a configured item's own elements.
-                    if (elementConfigurationApplies(config, null)) {
-                        eleType = config.getElementType();
+                    if (configuredElement != null && !configuredElement.isObject()) {
+                        eleType = configuredElement;
                         configuredUntypedArray = untypedArray;
                         untypedArray = false;
                     } else {
@@ -4558,14 +2628,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     }
                 }
 
-                propName = XmlConstants.E; //NOSONAR
-
                 // Runtime metadata never narrows a declared array class: a declared Map[] or Number[] slot is constructed
                 // as declared (openArrayDestination) while its items take the refined or configured component
                 // (arrayItemType), as on the standard readers. The refined schema arrives as targetType, or is rebuilt
                 // from the metadata when the head above already restored the declared array: the value wrapper's, or
                 // the <array> element's own (the writer puts the type on both; a trimmed document may keep only one).
-                // At the root the requested array is the declared slot (propType carries the configured element type there).
+                // At the root the requested array is the declared slot.
                 final Type<?> declaredSlot = isFirstCall ? declaredTargetType : propType;
                 final boolean declaredArray = declaredSlot != null && declaredSlot.isArray() && !untypedArray;
                 final Type<?> arrayMetadata = wrapperMetadata != null ? wrapperMetadata
@@ -4573,11 +2641,11 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 final Type<?> refinedArray = declaredArray && targetType == declaredSlot && arrayMetadata != null
                         ? refineDeclaredSchema(declaredSlot, arrayMetadata)
                         : targetType;
-                final Type<?> itemOverride = declaredArray ? arrayItemType(declaredSlot, refinedArray, config.getElementType()) : null;
+                final Type<?> itemOverride = declaredArray ? arrayItemType(declaredSlot, refinedArray, configuredElement) : null;
                 if (itemOverride != null) {
                     eleType = itemOverride;
                 }
-                final Type<?> arrayDestination = declaredArray ? openArrayDestination(declaredSlot, refinedArray, config.getElementType()) : targetType;
+                final Type<?> arrayDestination = declaredArray ? openArrayDestination(declaredSlot, refinedArray, configuredElement) : targetType;
 
                 if (XmlUtil.isTextElement(node)) {
                     final String st = XmlUtil.getTextContent(node);
@@ -4592,7 +2660,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         // The shared array reader: the configured component reaches the open elements nested in the items
                         // (Object[][] with a configured Long), as on the standard readers.
                         final Object parsed = readArrayText(st, arrayDestination,
-                                declaredArray ? arrayComponentOverride(declaredSlot, refinedArray, config.getElementType())
+                                declaredArray ? arrayComponentOverride(declaredSlot, refinedArray, configuredElement)
                                         : textComponent(eleType, arrayDestination),
                                 config);
 
@@ -4606,36 +2674,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     final List<Object> c = Objectory.createList();
 
                     try {
-                        Node eleNode = null;
-                        final Type<?> itemSlot = untypedArray ? defaultValueType : eleType;
-                        final XmlDeserConfig elementConfig = itemConfig(config, declaredSlot, eleType);
-                        final Type<?> declaredNested = optionalElementTypeOrSelf(itemSlot);
-                        final boolean preserveDeclaredNested = declaredNested.isCollection() || declaredNested.isMap() || declaredNested.isArray();
-
-                        // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in the ENTITY branch.
-                        for (eleNode = node.getFirstChild(); eleNode != null; eleNode = eleNode.getNextSibling()) {
-                            if (eleNode.getNodeType() != Node.ELEMENT_NODE) {
-                                continue;
-                            }
-
-                            // A text item of an Object or interface item type is read as a String; a nested element keeps the item
-                            // type (the array's component type, or the item's own type attribute), as on the StAX and SAX readers -
-                            // a bean's type attribute is used when it fits that type.
-                            // An untyped array's String placeholder types its text items only: a structured item is open, as on
-                            // the StAX reader.
-                            // The item's type attribute is read and approved once and reused by the text / nested readers.
-                            final Type<?> itemMetadata = resolvePresentTypeAttribute(XmlUtil.getAttribute(eleNode, XmlConstants.TYPE), itemSlot);
-                            final Type<?> itemType = openArrayDestination(itemSlot, resolveItemType(itemSlot, itemMetadata), elementConfig.getElementType());
-                            propType = itemType.isObject() ? strType : itemType;
-
-                            if (XmlUtil.isTextElement(eleNode)) {
-                                //noinspection ConstantValue
-                                c.add(readValueText(eleNode, propType, itemSlot, propInfo, propName, elementConfig, itemMetadata));
-                            } else {
-                                c.add(readNestedValue(eleNode, elementConfig, preserveDeclaredNested ? itemSlot : itemType, checkedAttr, isTagByPropertyName,
-                                        ignoreTypeInfo, inputType, itemMetadata));
-                            }
-                        }
+                        readDomItems(node, c, untypedArray ? defaultValueType : eleType, itemConfig(config, declaredSlot, eleType), checkedAttr,
+                                isTagByPropertyName, ignoreTypeInfo, inputType);
 
                         return collectionToArray(c,
                                 configuredUntypedArray ? configuredArrayType(c, eleType) : untypedArray ? inferArrayType(c) : arrayDestination);
@@ -4646,13 +2686,6 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
 
             case COLLECTION: {
-                if (isFirstCall) {
-                    // At the root propType is the configured ELEMENT type (see readByDOMParser(Node, XmlDeserConfig, Type)), not
-                    // this container's own declared type: using its element type read a List<Integer> element type one level
-                    // too deep ([[1, 2]] came back as [[[1], [2]]]). The StAX and SAX readers start the root without it.
-                    propType = null;
-                }
-
                 if ((targetType == null) || !targetType.isCollection()) {
                     if ((propType != null) && propType.isCollection()) {
                         targetType = propType;
@@ -4668,12 +2701,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 if (propType != null && (propType.isCollection() || propType.isArray()) && !propType.elementType().isObject()) {
                     // The container's metadata may name a specialized item (a LinkedMultiValueMap in a declared
                     // List<Map<String, Object>>): child elements construct it as compact text does.
-                    eleType = refinedItemType(propType.elementType(), targetType, config.getElementType());
+                    eleType = refinedItemType(propType.elementType(), targetType, configuredElement);
                 } else {
                     // The configured component types the open elements once (never a configured item's own elements), and a
                     // requested container element (List<Object[]> at the root) keeps its shape with the configuration inside it.
-                    if (elementConfigurationApplies(config, declaredTargetType)) {
-                        eleType = config.getElementType();
+                    if (applicableElementType(configuredElement, declaredTargetType) != null) {
+                        eleType = configuredElement;
                     } else {
                         // An Object or interface element type (List<SomeInterface>) is an Object slot, as on the StAX and SAX
                         // readers: an item's type attribute names its class.
@@ -4681,15 +2714,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     }
                 }
 
-                propName = XmlConstants.E; //NOSONAR
-
-                // The collection's declared slot, for itemConfig below: propType is reused for each item's own type.
                 final Type<?> declaredSlot = isFirstCall ? declaredTargetType : propType;
 
                 // Same creation as the StAX reader above: Immutable* targets via a mutable stand-in, wrapped on return.
                 final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter = collectionCreatorAndConverter(targetClass, true);
                 final boolean reuseCompactContainer = canReuseCompactContainer(targetClass);
-                Collection<Object> result = reuseCompactContainer ? null : newDomCollection(creatorAndConverter, targetClass, node);
+                Collection<Object> result = reuseCompactContainer ? null : newDomCollection(creatorAndConverter, targetClass, attributeClass);
 
                 if (XmlUtil.isTextElement(node)) {
                     // JSON text form <list>[1, 2, 3]</list>, as the StAX reader accepts it; blank text is an empty collection.
@@ -4704,42 +2734,16 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     }
 
                     if (result == null) {
-                        result = newDomCollection(creatorAndConverter, targetClass, node);
+                        result = newDomCollection(creatorAndConverter, targetClass, attributeClass);
                     }
                     return (T) (creatorAndConverter == null ? result : creatorAndConverter._2.apply(result));
                 }
 
                 if (result == null) {
-                    result = newDomCollection(creatorAndConverter, targetClass, node);
+                    result = newDomCollection(creatorAndConverter, targetClass, attributeClass);
                 }
 
-                Node eleNode = null;
-                final XmlDeserConfig elementConfig = itemConfig(config, declaredSlot, eleType);
-                final Type<?> declaredNested = optionalElementTypeOrSelf(eleType);
-                final boolean preserveDeclaredNested = declaredNested.isCollection() || declaredNested.isMap() || declaredNested.isArray();
-
-                // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in the ENTITY branch.
-                for (eleNode = node.getFirstChild(); eleNode != null; eleNode = eleNode.getNextSibling()) {
-                    if (eleNode.getNodeType() != Node.ELEMENT_NODE) {
-                        continue;
-                    }
-
-                    // A text item of an Object or interface item type is read as a String; a nested element keeps the item type
-                    // (the element type, or the item's own type attribute), as on the StAX and SAX readers - a bean's type
-                    // attribute is used when it fits that type.
-                    // The item's type attribute is read and approved once and reused by the text / nested readers.
-                    final Type<?> itemMetadata = resolvePresentTypeAttribute(XmlUtil.getAttribute(eleNode, XmlConstants.TYPE), eleType);
-                    final Type<?> itemType = openArrayDestination(eleType, resolveItemType(eleType, itemMetadata), elementConfig.getElementType());
-                    propType = itemType.isObject() ? strType : itemType;
-
-                    if (XmlUtil.isTextElement(eleNode)) {
-                        //noinspection ConstantValue
-                        result.add(readValueText(eleNode, propType, eleType, propInfo, propName, elementConfig, itemMetadata));
-                    } else {
-                        result.add(readNestedValue(eleNode, elementConfig, preserveDeclaredNested ? eleType : itemType, checkedAttr, isTagByPropertyName,
-                                ignoreTypeInfo, inputType, itemMetadata));
-                    }
-                }
+                readDomItems(node, result, eleType, itemConfig(config, declaredSlot, eleType), checkedAttr, isTagByPropertyName, ignoreTypeInfo, inputType);
 
                 return (T) (creatorAndConverter == null ? result : creatorAndConverter._2.apply(result));
             }
@@ -4747,6 +2751,28 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             default:
                 throw new ParsingException("Unsupported class type: " + ClassUtil.getCanonicalClassName(targetClass)
                         + ". Only object array, collection, map and bean types are supported");
+        }
+    }
+
+    // Array and collection wrappers both use one approved type attribute per item. A plain Object item reads
+    // text as String, while a structured item retains the slot's original container schema for its children.
+    private void readDomItems(final Node node, final Collection<Object> result, final Type<?> slot, final XmlDeserConfig config, final boolean checkedAttr,
+            final boolean named, final boolean ignoreTypeInfo, final Type<?> inputType) {
+        final Type<?> declared = optionalPayload(slot);
+        final boolean keepContainer = declared.isCollection() || declared.isMap() || declared.isArray();
+        final Type<?> component = config.getElementType();
+        for (Node item = node.getFirstChild(); item != null; item = item.getNextSibling()) {
+            if (item.getNodeType() != Node.ELEMENT_NODE) {
+                continue;
+            }
+
+            final Type<?> metadata = resolvePresentTypeAttribute(getDomAttribute(item, XmlConstants.TYPE), slot);
+            final Type<?> type = openArrayDestination(slot, resolveItemType(slot, metadata), component);
+            if (XmlUtil.isTextElement(item)) {
+                result.add(readValueText(item, type.isObject() ? strType : type, slot, null, XmlConstants.E, config, metadata));
+            } else {
+                result.add(readNestedValue(item, config, keepContainer ? slot : type, checkedAttr, named, ignoreTypeInfo, inputType, metadata));
+            }
         }
     }
 
@@ -4771,10 +2797,10 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         if (Boolean.parseBoolean(getDomAttribute(wrapperNode, XmlConstants.IS_NULL))) {
             return null;
         }
-        final Type<?> declaredNestedType = optionalElementTypeOrSelf(valueType);
+        final Type<?> declaredNestedType = optionalPayload(valueType);
         // Preserve the open wrapper payload while applying configuration, before metadata looks like a declaration.
         valueType = withSlotMapTypes(valueType, withSlotComponent(valueType, refineObjectWrapper(valueType, metadata), config.getElementType()), config);
-        final Type<?> nestedType = optionalElementTypeOrSelf(valueType);
+        final Type<?> nestedType = optionalPayload(valueType);
         final Object value;
         final int[] depth = enterXmlNesting();
         try {
@@ -4813,7 +2839,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     private Object readValueText(final Node node, Type<?> valueType, final Type<?> declaredSlot, final PropInfo propInfo, final String propName,
             final XmlDeserConfig config, final Type<?> metadata) throws ParsingException {
         valueType = refineObjectWrapper(valueType, metadata);
-        final Type<?> payload = optionalElementTypeOrSelf(valueType);
+        final Type<?> payload = optionalPayload(valueType);
         // Arrays included: an attribute-less Object[] text slot must reach the slot-component rule in readValueText,
         // not fall to valueOf with its raw Object component (which read the JSON numbers as Strings).
         if ((metadata != null || payload.isMap() || payload.isCollection() || payload.isArray())
@@ -4824,12 +2850,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     }
 
     /**
-     * The map the SAX handler reads a bean-shaped element into when no bean class exists for it in an open slot. Its
-     * own class tells it from a {@code <map>} element while it is open; the enclosing element receives a plain
-     * {@link LinkedHashMap}.
+     * Marks a bean-shaped element on the SAX stack, distinct from an ordinary {@code <map>} with key/value
+     * wrappers. Keeping this marker outside the result lets us pass the plain map to its parent without
+     * rebuilding all of its entries when the element closes.
      */
-    private static final class BeanShapedMap extends LinkedHashMap<String, Object> {
-        private static final long serialVersionUID = 1L;
+    private static final class BeanShapedMap {
+        private final Map<String, Object> properties = new LinkedHashMap<>();
     }
 
     /**
@@ -4878,6 +2904,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         }
 
         final boolean hasPropTypes = config.hasValueTypes();
+        final Collection<String> ignored = config.getIgnoredPropNames(Map.class);
         final String elementName = xmlReader.getLocalName();
         final Map<String, Object> map = new LinkedHashMap<>();
 
@@ -4893,6 +2920,10 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 if (name == null) {
                     throw new ParsingException("Missing '" + XmlConstants.NAME + "' attribute on XML element: " + xmlReader.getLocalName());
                 }
+                if (ignored != null && ignored.contains(name)) {
+                    skipXmlElement(xmlReader);
+                    continue;
+                }
 
                 // Approved even when type information is ignored, as for a bean's property.
                 final Type<?> attributeType = resolvePresentTypeAttribute(getAttribute(xmlReader, XmlConstants.TYPE));
@@ -4903,7 +2934,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         : (effectiveMeta != null ? refineDeclaredSchema(defaultValueType, effectiveMeta) : defaultValueType);
 
                 map.put(name, readWrappedValue(xmlReader, config, valueType, declaredSlot, effectiveMeta, checkedAttr, isTagByPropertyName, ignoreTypeInfo,
-                        inputType));
+                        inputType, false));
             } else if (event == XMLStreamConstants.END_ELEMENT) {
                 return map;
             }
@@ -4940,6 +2971,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         }
 
         final boolean hasPropTypes = config.hasValueTypes();
+        final Collection<String> ignored = config.getIgnoredPropNames(Map.class);
         final Map<String, Object> map = new LinkedHashMap<>();
 
         // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in readByDOMParserBody.
@@ -4952,6 +2984,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
             if (name == null) {
                 throw new ParsingException("Missing '" + XmlConstants.NAME + "' attribute on XML element: " + propNode.getNodeName());
+            }
+            if (ignored != null && ignored.contains(name)) {
+                continue;
             }
 
             final Type<?> attributeType = resolvePresentTypeAttribute(getDomAttribute(propNode, XmlConstants.TYPE));
@@ -5041,18 +3076,18 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             return NodeType.ELEMENT;
         }
 
-        final NodeType nodeType = nodeTypePool.get(nodeName);
-
-        if (nodeType == null) {
-            return NodeType.ENTITY;
-        }
-
-        return nodeType;
+        return NODE_TYPES.getOrDefault(nodeName, NodeType.ENTITY);
     }
 
-    // Whether nodeType is the type reserved for <e>, <entry>, <key> or <value>: structural elements that are never a value.
-    private static boolean isWrapperNodeType(final NodeType nodeType) {
-        return nodeType == NodeType.ELEMENT || nodeType == NodeType.ENTRY || nodeType == NodeType.KEY || nodeType == NodeType.VALUE;
+    // The writer names bean elements after their classes. A declared bean called Map (or List, Set, Collection,
+    // Array) therefore has the same tag as a real container. Only a matching bean may displace a container tag.
+    // Structural wrappers such as <e> and <key> never represent a value on their own.
+    private static NodeType valueNodeType(final NodeType nodeType, final String name, final Type<?> declared) {
+        if (nodeType == NodeType.ENTITY || declared == null || !declared.isBean()) {
+            return nodeType;
+        }
+        return nodeType == NodeType.ELEMENT || nodeType == NodeType.ENTRY || nodeType == NodeType.KEY || nodeType == NodeType.VALUE
+                || isBeanWrapperName(name, declared.javaType()) ? NodeType.ENTITY : nodeType;
     }
 
     /**
@@ -5060,7 +3095,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      *
      * <p>The search is anchored on {@code targetClass} with any array dimensions removed ({@code User[]} and
      * {@code User[][]} anchor on {@code User}). The package scanned is the root package of the anchor - its first
-     * three name segments, or the whole name when it has fewer - including sub-packages.</p>
+     * three name segments, or the whole name when it has fewer - including sub-packages.
+     * Candidates matching the original name precede those matching only its normalized form. Within each
+     * group, prefer exact case, then a shallower package, then the lexicographically first binary name.</p>
      *
      * <p>When the anchor is in {@code java.lang}/{@code java.util} (or a sub-package of either) or has no package
      * (primitives, classes in the unnamed package), the root package is instead taken from the outermost call-stack
@@ -5106,14 +3143,12 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             anchorClass = anchorClass.getComponentType();
         }
 
-        final Package anchorPkg = anchorClass.getPackage();
-        final String anchorPkgName = anchorPkg == null ? null : anchorPkg.getName();
-        final boolean useAnchorCache = anchorPkgName != null && !anchorPkgName.startsWith("java.lang") && !anchorPkgName.startsWith("java.util");
+        final String anchorPkgName = anchorClass.getPackageName();
 
-        Map<String, WeakReference<Class<?>>> nodeNameClassMap = null;
-        String packName = null;
+        Map<String, WeakReference<Class<?>>> nodeNameClassMap;
+        final String packName;
 
-        if (useAnchorCache) {
+        if (usesAnchorPackage(anchorPkgName)) {
             nodeNameClassMap = nodeNameClassMapPool.get(anchorClass);
             final WeakReference<Class<?>> cachedClass = nodeNameClassMap.get(nodeName);
             final Class<?> hit = cachedClass == null ? null : cachedClass.get();
@@ -5122,50 +3157,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
             packName = rootSearchPackage(anchorPkgName);
         } else {
-            // Perf fix: the caller package was re-derived with a full stack capture (plus a class lookup) for every
-            // element read into an Object/Map/List slot. It is now derived once per top-level parse and memoized in a
-            // holder scoped to that parse: the SAX handler's, or the thread's while a StAX/DOM read is in progress.
-            // The memo is never shared between parses or threads, so a class resolved for one caller package still
-            // cannot be returned to a different caller (the cache-poisoning bug the per-package pool below fixed).
-            final String[] holder = callerRootPackageHolder != null ? callerRootPackageHolder
-                    : (XML_NESTING_DEPTH.get()[0] > 0 ? CALLER_ROOT_PACKAGE.get() : null);
-
-            packName = holder == null ? null : holder[0];
-
+            packName = resolveDiscoveryPackage(anchorClass, callerRootPackageHolder);
             if (packName == null) {
-                final StackTraceElement[] stackTrace = Thread.currentThread().getStackTrace();
-                final String xmlUtilPackageName = AbacusXmlParserImpl.class.getPackage().getName();
-                boolean parserFrameBelow = false;
-
-                for (int i = stackTrace.length - 1; i >= 0; i--) {
-                    final String className = stackTrace[i].getClassName();
-
-                    if (className.startsWith(xmlUtilPackageName)) {
-                        parserFrameBelow = true;
-                    } else if (!(className.startsWith("java.lang") || className.startsWith("java.util"))) {
-                        try {
-                            final Package callerPkg = ClassUtil.forName(className).getPackage();
-                            if (callerPkg != null && Strings.isNotEmpty(callerPkg.getName())) {
-                                packName = rootSearchPackage(callerPkg.getName());
-                                break;
-                            }
-                        } catch (final RuntimeException e) {
-                            // Synthetic/hidden/unloadable frame: continue walking toward parser frames.
-                        }
-                    }
-                }
-
-                if (Strings.isEmpty(packName)) {
-                    return null;
-                }
-
-                // Memoize only when the deciding frame sits below every parser frame: it then stays on the stack, with
-                // the same frames beneath it, until the parse that owns the holder returns, so each later walk would
-                // find it again. A deciding frame above a parser frame (the XML implementation's frames under the SAX
-                // backend when the caller itself is in this package) can differ between lookups and is walked each time.
-                if (holder != null && !parserFrameBelow) {
-                    holder[0] = packName;
-                }
+                return null;
             }
 
             // Unlocked read first; the lock is only needed to create the per-package map.
@@ -5178,7 +3172,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         while (fallbackPackageNodeClassPool.size() >= MAX_FALLBACK_PACKAGES) {
                             fallbackPackageNodeClassPool.remove(fallbackPackageNodeClassPool.keySet().iterator().next());
                         }
-                        nodeNameClassMap = new ConcurrentHashMap<>(64);
+                        nodeNameClassMap = new ConcurrentHashMap<>(4);
                         fallbackPackageNodeClassPool.put(packName, nodeNameClassMap);
                     }
                 }
@@ -5190,18 +3184,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
         }
 
-        Class<?> nodeClass = findMatchingBeanClass(packName, nodeName);
-
-        if (nodeClass == null) {
-            final String normalized = Beans.normalizePropName(nodeName);
-            if (!nodeName.equalsIgnoreCase(normalized)) {
-                nodeClass = findMatchingBeanClass(packName, normalized);
-            }
-        }
-
-        if (nodeClass == null) {
-            nodeClass = ClassUtil.SENTINEL_CLASS;
-        }
+        // Resolve both spellings and break ties in one scan, even when the first candidate is acceptable.
+        final List<Class<?>> matches = matchingBeanClasses(packName, nodeName, false);
+        final Class<?> nodeClass = matches.isEmpty() ? ClassUtil.SENTINEL_CLASS : matches.getFirst();
 
         // Resolve outside the lock. All writes share this lock so eviction and insertion keep a strict
         // bound under concurrent misses, without making cache hits wait or clearing the entire cache.
@@ -5214,6 +3199,11 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         }
 
         return (Class<T>) (nodeClass == ClassUtil.SENTINEL_CLASS ? null : nodeClass);
+    }
+
+    private static boolean usesAnchorPackage(final String packageName) {
+        // Class.getPackageName() returns the empty string for unnamed classes and java.lang for primitives.
+        return !packageName.isEmpty() && !packageName.startsWith("java.lang") && !packageName.startsWith("java.util");
     }
 
     private static String rootSearchPackage(final String packName) {
@@ -5256,7 +3246,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             return null;
         }
 
-        final List<Class<?>> candidates = getCachedMatchingBeanClasses(packName, nodeName);
+        final List<Class<?>> candidates = matchingBeanClasses(packName, nodeName, true);
         for (final Class<?> candidate : candidates) {
             if (filter == null || filter.test(candidate)) {
                 return candidate;
@@ -5265,22 +3255,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         return null;
     }
 
-    private static List<Class<?>> getCachedMatchingBeanClasses(final String packName, final String nodeName) {
+    private static List<Class<?>> matchingBeanClasses(final String packName, final String nodeName, final boolean reuseCandidates) {
         Map<String, List<WeakReference<Class<?>>>> pkgMap = discoveryCandidatesByPackagePool.get(packName);
-        if (pkgMap == null) {
-            synchronized (discoveryCandidatesByPackagePool) {
-                pkgMap = discoveryCandidatesByPackagePool.get(packName);
-                if (pkgMap == null) {
-                    while (discoveryCandidatesByPackagePool.size() >= MAX_FALLBACK_PACKAGES) {
-                        discoveryCandidatesByPackagePool.remove(discoveryCandidatesByPackagePool.keySet().iterator().next());
-                    }
-                    pkgMap = new ConcurrentHashMap<>(16);
-                    discoveryCandidatesByPackagePool.put(packName, pkgMap);
-                }
-            }
-        }
-
-        final List<WeakReference<Class<?>>> cachedRefs = pkgMap.get(nodeName);
+        final List<WeakReference<Class<?>>> cachedRefs = reuseCandidates && pkgMap != null ? pkgMap.get(nodeName) : null;
         if (cachedRefs != null) {
             final List<Class<?>> live = new ArrayList<>(cachedRefs.size());
             boolean allLive = true;
@@ -5297,8 +3274,24 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             }
         }
 
-        final String normalized = Beans.normalizePropName(nodeName);
+        final String normalized = Beans.normalizePropNameUncached(nodeName);
         final List<Class<?>> matches = findAllMatchingBeanClasses(packName, nodeName, nodeName.equalsIgnoreCase(normalized) ? null : normalized);
+        if (matches.isEmpty()) {
+            return matches;
+        }
+
+        if (pkgMap == null) {
+            synchronized (discoveryCandidatesByPackagePool) {
+                pkgMap = discoveryCandidatesByPackagePool.get(packName);
+                if (pkgMap == null) {
+                    while (discoveryCandidatesByPackagePool.size() >= MAX_FALLBACK_PACKAGES) {
+                        discoveryCandidatesByPackagePool.remove(discoveryCandidatesByPackagePool.keySet().iterator().next());
+                    }
+                    pkgMap = new ConcurrentHashMap<>(16);
+                    discoveryCandidatesByPackagePool.put(packName, pkgMap);
+                }
+            }
+        }
 
         final List<WeakReference<Class<?>>> refs = new ArrayList<>(matches.size());
         for (final Class<?> cls : matches) {
@@ -5354,7 +3347,11 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     }
 
     private static List<Class<?>> findAllMatchingBeanClasses(final String packName, final String exactName, final String normalizedName) {
-        final List<Class<?>> classList = findClassesInPackageOrEmpty(packName);
+        final List<Class<?>> classList = findClassesInPackageOrEmpty(packName, exactName, normalizedName);
+        if (classList.size() <= 1) {
+            return classList;
+        }
+
         List<Class<?>> exactMatches = null;
         List<Class<?>> normalizedMatches = null;
         for (final Class<?> e : classList) {
@@ -5383,14 +3380,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
     }
 
     private static String resolveDiscoveryPackage(final Class<?> targetClass, final String[] callerRootPackageHolder) {
-        Class<?> anchorClass = targetClass;
-        while (anchorClass.isArray()) {
-            anchorClass = anchorClass.getComponentType();
-        }
-
-        final Package anchorPkg = anchorClass.getPackage();
-        final String anchorPkgName = anchorPkg == null ? null : anchorPkg.getName();
-        if (anchorPkgName != null && !anchorPkgName.startsWith("java.lang") && !anchorPkgName.startsWith("java.util")) {
+        final String anchorPkgName = targetClass.getPackageName();
+        if (usesAnchorPackage(anchorPkgName)) {
             return rootSearchPackage(anchorPkgName);
         }
 
@@ -5400,28 +3391,27 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
         }
 
         final StackTraceElement[] stackTrace = Thread.currentThread().getStackTrace();
-        final String xmlUtilPackageName = AbacusXmlParserImpl.class.getPackage().getName();
+        final String parserPackage = AbacusXmlParserImpl.class.getPackageName();
+        boolean parserFrameBelow = false;
         for (int i = stackTrace.length - 1; i >= 0; i--) {
             final String className = stackTrace[i].getClassName();
-            if (!className.startsWith(xmlUtilPackageName) && !(className.startsWith("java.lang") || className.startsWith("java.util"))) {
+            if (className.startsWith(parserPackage)) {
+                parserFrameBelow = true;
+            } else if (!className.startsWith("java.lang") && !className.startsWith("java.util")) {
                 try {
-                    final Package callerPkg = ClassUtil.forName(className).getPackage();
-                    if (callerPkg != null && Strings.isNotEmpty(callerPkg.getName())) {
-                        return rootSearchPackage(callerPkg.getName());
+                    final String callerPackage = ClassUtil.forName(className).getPackageName();
+                    if (!callerPackage.isEmpty()) {
+                        final String root = rootSearchPackage(callerPackage);
+                        // Only a caller below every parser frame stays on the stack for the whole parse.
+                        // Higher frames can change between lookups, in particular during SAX callbacks.
+                        if (holder != null && !parserFrameBelow) {
+                            holder[0] = root;
+                        }
+                        return root;
                     }
                 } catch (final RuntimeException e) {
-                    // Synthetic/hidden/unloadable frame: continue walking.
+                    // Continue past synthetic, hidden and unloadable classes.
                 }
-            }
-        }
-        return null;
-    }
-
-    private static Class<?> findMatchingBeanClass(final String packName, final String targetSimpleName) {
-        final List<Class<?>> classList = findClassesInPackageOrEmpty(packName);
-        for (final Class<?> e : classList) {
-            if (ClassUtil.getSimpleClassName(e).equalsIgnoreCase(targetSimpleName)) {
-                return e;
             }
         }
         return null;
@@ -5434,16 +3424,21 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
      * When the anchor class is a JDK class the scan root is guessed from the call stack, so it can land on a
      * package that is not on the classpath as a scannable resource - under the SAX backend the frames below the
      * parser belong to the XML implementation itself, so a caller inside this package resolves {@code com.sun.org}.
-     * {@link ClassUtil#findClassesInPackage(String, boolean, boolean)} reports that with an
+     * {@link ClassUtil#findClassesInPackage(String, boolean, boolean, java.util.function.Predicate)} reports that with an
      * {@link IllegalArgumentException}, which would otherwise escape a public {@code deserialize} call in place of
      * the descriptive {@link ParsingException} raised for an unresolvable node name.
      *
      * @param packName the package to scan
-     * @return the classes found in {@code packName}, or an empty list if it cannot be scanned
+     * @param exactName the original node name
+     * @param normalizedName the normalized name, or {@code null} if equivalent
+     * @return the matching classes in {@code packName}, or an empty list if it cannot be scanned
      */
-    private static List<Class<?>> findClassesInPackageOrEmpty(final String packName) {
+    private static List<Class<?>> findClassesInPackageOrEmpty(final String packName, final String exactName, final String normalizedName) {
         try {
-            return ClassUtil.findClassesInPackage(packName, true, true);
+            return ClassUtil.findClassesInPackage(packName, true, true, cls -> {
+                final String simpleName = ClassUtil.getSimpleClassName(cls);
+                return simpleName.equalsIgnoreCase(exactName) || (normalizedName != null && simpleName.equalsIgnoreCase(normalizedName));
+            });
         } catch (final IllegalArgumentException e) {
             return N.emptyList();
         }
@@ -5759,7 +3754,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     throw new ParsingException("No input class found for node: " + nodeName);
                 }
 
-                targetType = inputType;
+                targetType = hasPropTypes ? rootTargetType(config, beanOrPropName, inputType) : inputType;
             } else {
                 final int parentIndex = nodeTypeQueue.size() - 1;
                 final NodeType parentNodeType = parentIndex < 0 ? null : nodeTypeQueue.get(parentIndex);
@@ -5776,7 +3771,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 }
 
                 if (propType == null || propType.isString() || propType.isObject()) {
-                    targetType = hasPropTypes ? config.getValueType(nodeName, null) : null;
+                    // Match StAX/DOM: ignore scalar setValueType overrides on the five structural container tags.
+                    targetType = hasPropTypes ? configuredStructuredType(config, nodeName, propType) : null;
                 } else {
                     targetType = propType;
                 }
@@ -5784,21 +3780,24 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
             final Type<?> declaredTargetType = targetType;
 
-            if (isWrapperNodeType(nodeType) && declaredTargetType != null && declaredTargetType.isBean()
-                    && (previousNodeType == null || previousNodeType == NodeType.PROPERTY || previousNodeType == NodeType.ELEMENT
-                            || previousNodeType == NodeType.KEY || previousNodeType == NodeType.VALUE)) {
-                // A declared bean slot (the root or a wrapper's child) reads an element named <e>, <entry>, <key> or <value>
-                // as the bean, as on the StAX and DOM readers: it is named after a bean class E, Entry, Key or Value there.
-                nodeType = NodeType.ENTITY;
+            if (previousNodeType == null || previousNodeType == NodeType.PROPERTY || previousNodeType == NodeType.ELEMENT || previousNodeType == NodeType.KEY
+                    || previousNodeType == NodeType.VALUE) {
+                nodeType = valueNodeType(nodeType, nodeName, declaredTargetType);
             }
 
             // The metadata-refined schema, kept beside the declared array that openArrayDestination may restore below.
             Type<?> refinedTargetType = targetType;
-            if (nodeType == NodeType.MAP || nodeType == NodeType.COLLECTION || nodeType == NodeType.ARRAY) {
+            Class<?> containerAttribute = null;
+            final boolean container = nodeType == NodeType.MAP || nodeType == NodeType.COLLECTION || nodeType == NodeType.ARRAY;
+            final Type<?> configuredElement = container ? config.getElementType() : null;
+            if (container) {
                 // Resolve the child's complete metadata before Object falls back to the node-kind default. A wrapper
                 // can supply the implementation too, but neither location may overwrite the declared parsing schema.
                 final Type<?> metadata = xmlParser.resolvePresentTypeAttribute(attrs == null ? null : attrs.getValue(XmlConstants.TYPE),
                         targetType != null ? targetType : inputType);
+                // Resolve once with the declared type. Looking up the text again while
+                // constructing a custom container would lose the declaration's loader.
+                containerAttribute = metadata == null ? null : metadata.javaType();
                 typeAttributeChecked = true;
                 targetType = targetType == null ? objType : targetType;
                 targetClass = targetType.javaType();
@@ -5807,7 +3806,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         targetClass = getConcreteClass(wrapperMetadata.javaType(), targetClass);
                         targetType = resolveItemType(targetType, targetClass, wrapperMetadata);
                     }
-                    targetClass = getConcreteClass(metadata == null ? null : metadata.javaType(), targetClass);
+                    targetClass = getConcreteClass(containerAttribute, targetClass);
                     targetType = resolveItemType(targetType, targetClass, metadata);
                     if (targetClass == Object.class && (targetType.isMap() || targetType.isCollection() || targetType.isArray())) {
                         // An open Object slot adopted the metadata's container schema (an uninstantiable container
@@ -5821,7 +3820,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 // The construction class follows the restored type, as the containerReadType resync would otherwise
                 // rebuild the metadata's array class.
                 refinedTargetType = targetType;
-                final Type<?> openSlotType = refineSlot(declaredTargetType, targetType, config.getElementType()).destination();
+                final Type<?> openSlotType = refineSlot(declaredTargetType, targetType, configuredElement).destination();
                 if (openSlotType != targetType) {
                     targetType = openSlotType;
                     targetClass = targetType.javaType();
@@ -5931,7 +3930,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         beanOrPropNameQueue.add(beanOrPropName);
                     }
 
-                    targetType = hasPropTypes ? config.getValueType(beanOrPropName, targetType) : targetType;
+                    if (!isFirstCall && hasPropTypes) {
+                        targetType = config.getValueType(beanOrPropName, targetType);
+                    }
 
                     Type<?> attributeBeanType = null;
 
@@ -5958,9 +3959,14 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                                     // returned that bean where a List or Map was requested.
                                     // The search starts at the slot's declared class when it is more specific than Object (an
                                     // interface component type of an array root), as the StAX reader's does.
-                                    anchorClass = isFirstCall ? null
-                                            : (propType != null && propType.javaType() != Object.class ? propType.javaType()
-                                                    : config.getElementType() != null ? config.getElementType().javaType() : inputType.javaType());
+                                    if (isFirstCall) {
+                                        anchorClass = null;
+                                    } else if (propType != null && propType.javaType() != Object.class) {
+                                        anchorClass = propType.javaType();
+                                    } else {
+                                        final Type<?> component = config.getElementType();
+                                        anchorClass = component != null ? component.javaType() : inputType.javaType();
+                                    }
                                 } else {
                                     anchorClass = inputType.javaType();
                                 }
@@ -5995,8 +4001,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                             && !(hasPropTypes && config.getValueType(beanOrPropName) != null) && !isKnownBeanWrapper(beanOrPropName, propType, targetClass);
 
                     if (beanShapedElement) {
-                        // The element's properties become the entries of the sink; no BeanInfo is queued for it, which is
-                        // how the PROPERTY start and end and popupNodeValue tell it from a bean.
+                        // With no BeanInfo on the stack the property handler adds entries directly to this map.
                         final BeanShapedMap sink = new BeanShapedMap();
                         beanInfo = null;
                         beanClass = null;
@@ -6005,7 +4010,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         nodeValueQueue.add(sink);
 
                         if (isFirstCall) {
-                            resultHolder.setValue((T) sink);
+                            resultHolder.setValue((T) sink.properties);
                             isFirstCall = false;
                         }
 
@@ -6059,35 +4064,9 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         targetClass = targetType.javaType();
                     }
 
-                    if (propType != null && propType.isMap() && propType.parameterTypes().size() == 2 && !propType.parameterTypes().get(0).isObject()) {
-                        keyType = refinedMapArgument(propType.parameterTypes().get(0), targetType, 0, config.getElementType());
-                    } else if (propType == null && propInfo != null && propInfo.jsonXmlType.isMap() && propInfo.jsonXmlType.parameterTypes().size() == 2
-                            && !propInfo.jsonXmlType.parameterTypes().get(0).isObject()) {
-                        keyType = refinedMapArgument(propInfo.jsonXmlType.parameterTypes().get(0), targetType, 0, config.getElementType());
-                    } else {
-                        if (config.getMapKeyType() != null && !config.getMapKeyType().isObject() && !keepsRequestedContainer(declaredTargetType, 0)) {
-                            keyType = config.getMapKeyType();
-                        } else if (targetType.isMap() && !targetType.parameterTypes().get(0).isObject()) {
-                            keyType = targetType.parameterTypes().get(0);
-                        } else {
-                            keyType = defaultKeyType;
-                        }
-                    }
-
-                    if (propType != null && propType.isMap() && propType.parameterTypes().size() == 2 && !propType.parameterTypes().get(1).isObject()) {
-                        valueType = refinedMapArgument(propType.parameterTypes().get(1), targetType, 1, config.getElementType());
-                    } else if (propType == null && propInfo != null && propInfo.jsonXmlType.isMap() && propInfo.jsonXmlType.parameterTypes().size() == 2
-                            && !propInfo.jsonXmlType.parameterTypes().get(1).isObject()) {
-                        valueType = refinedMapArgument(propInfo.jsonXmlType.parameterTypes().get(1), targetType, 1, config.getElementType());
-                    } else {
-                        if (config.getMapValueType() != null && !config.getMapValueType().isObject() && !keepsRequestedContainer(declaredTargetType, 1)) {
-                            valueType = config.getMapValueType();
-                        } else if (targetType.isMap() && !targetType.parameterTypes().get(1).isObject()) {
-                            valueType = targetType.parameterTypes().get(1);
-                        } else {
-                            valueType = defaultValueType;
-                        }
-                    }
+                    final Type<?> property = propType != null || propInfo == null ? propType : propInfo.jsonXmlType;
+                    keyType = mapArgument(property, declaredTargetType, targetType, configuredElement, config, 0);
+                    valueType = mapArgument(property, declaredTargetType, targetType, configuredElement, config, 1);
 
                     keyTypeQueue.add(keyType);
                     valueTypeQueue.add(valueType);
@@ -6105,7 +4084,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         map = (Map<Object, Object>) mapCreatorAndConverter._1.apply(targetClass);
                         containerConverters.put(map, mapCreatorAndConverter._2);
                     } else {
-                        map = xmlParser.newPropInstance(targetClass, attrs);
+                        map = newPropInstance(targetClass, containerAttribute);
                     }
 
                     nodeValueQueue.add(map);
@@ -6140,7 +4119,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
                     if (propType != null && (propType.isArray() || propType.isCollection()) && propType.elementType() != null
                             && !propType.elementType().isObject()) {
-                        eleType = refinedItemType(propType.elementType(), targetType, config.getElementType());
+                        eleType = refinedItemType(propType.elementType(), targetType, configuredElement);
                         untypedArray = false;
                     } else if (propType == null && propInfo != null && propInfo.clazz.isArray() && !Object.class.equals(propInfo.clazz.getComponentType())) {
                         eleType = Type.of(propInfo.clazz.getComponentType());
@@ -6150,8 +4129,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         eleType = targetType.elementType();
                     } else {
                         // The configured component types the open elements once, never a configured item's own elements.
-                        if (elementConfigurationApplies(config, null)) {
-                            eleType = config.getElementType();
+                        if (configuredElement != null && !configuredElement.isObject()) {
+                            eleType = configuredElement;
                             configuredUntypedArray = untypedArray;
                             untypedArray = false;
                         } else {
@@ -6164,7 +4143,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     if (declaredTargetType != null && declaredTargetType.isArray() && !untypedArray) {
                         // Metadata never narrows a declared array class (the placeholder below is the declared array); its
                         // refined component, or the configured component of an open slot, still types the items.
-                        final Type<?> itemOverride = arrayItemType(declaredTargetType, refinedTargetType, config.getElementType());
+                        final Type<?> itemOverride = arrayItemType(declaredTargetType, refinedTargetType, configuredElement);
                         if (itemOverride != null) {
                             eleType = itemOverride;
                         }
@@ -6175,7 +4154,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     containerItemConfigQueue.add(arrayItemConfig == config ? null : arrayItemConfig);
                     // The component the array's JSON text converts its elements with (see readArrayText), popped at the end.
                     arrayTextComponentQueue.add(declaredTargetType != null && declaredTargetType.isArray() && !untypedArray
-                            ? arrayComponentOverride(declaredTargetType, refinedTargetType, config.getElementType())
+                            ? arrayComponentOverride(declaredTargetType, refinedTargetType, configuredElement)
                             : textComponent(eleType, targetType));
 
                     // The shared placeholders mark an <array> without a declared type, so endElement can infer or apply
@@ -6189,7 +4168,6 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     nodeValueQueue.add(coll);
 
                     if (isFirstCall) {
-                        // resultHolder.setObject((T) array);
                         isFirstCall = false;
                     }
 
@@ -6217,15 +4195,15 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                             && !propType.parameterTypes().get(0).isObject()) {
                         // The container's metadata may name a specialized item (a LinkedMultiValueMap in a declared
                         // List<Map<String, Object>>): child elements construct it as compact text does.
-                        eleType = refinedItemType(propType.parameterTypes().get(0), targetType, config.getElementType());
+                        eleType = refinedItemType(propType.parameterTypes().get(0), targetType, configuredElement);
                     } else if (propType == null && propInfo != null && propInfo.jsonXmlType.parameterTypes().size() == 1
                             && !propInfo.jsonXmlType.parameterTypes().get(0).isObject()) {
-                        eleType = refinedItemType(propInfo.jsonXmlType.parameterTypes().get(0), targetType, config.getElementType());
+                        eleType = refinedItemType(propInfo.jsonXmlType.parameterTypes().get(0), targetType, configuredElement);
                     } else {
                         // The configured component types the open elements once (never a configured item's own elements), and a
                         // requested container element (List<Object[]> at the root) keeps its shape with the configuration inside it.
-                        if (elementConfigurationApplies(config, declaredTargetType)) {
-                            eleType = config.getElementType();
+                        if (applicableElementType(configuredElement, declaredTargetType) != null) {
+                            eleType = configuredElement;
                         } else if (targetType.elementType() != null && !targetType.elementType().isObject()) {
                             eleType = targetType.elementType();
                         } else {
@@ -6245,7 +4223,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         coll = (Collection<Object>) collCreatorAndConverter._1.apply(targetClass);
                         containerConverters.put(coll, collCreatorAndConverter._2);
                     } else {
-                        coll = xmlParser.newPropInstance(targetClass, attrs);
+                        coll = newPropInstance(targetClass, containerAttribute);
                     }
 
                     nodeValueQueue.add(coll);
@@ -6281,6 +4259,10 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         // A property of a bean-shaped element read as a map (see BeanShapedMap): an open entry, typed by
                         // configuration or by its own approved type attribute.
                         propInfo = null;
+                        if (mapIgnoredPropNames != null && mapIgnoredPropNames.contains(beanOrPropName)) {
+                            inIgnorePropRefCount = 1;
+                            break;
+                        }
                         final Type<?> attributeType = typeAttributeOf(attrs);
                         final Type<?> effectiveMeta = checkedTypeInfo && ignoreTypeInfo ? null : attributeType;
                         final Type<?> configured = hasPropTypes ? config.getValueType(beanOrPropName) : null;
@@ -6368,7 +4350,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     // One resolution of the item's type attribute serves its concrete class, its item type and the approval
                     // check at the end of startElement (resolving the attribute at each use parsed it two or three times).
                     final Type<?> itemAttr = typeAttributeOf(attrs, elementSlot);
-                    final Class<?> itemAttrClass = itemAttr == null ? null : wrapPrimitiveScalar(itemAttr.javaType());
+                    final Class<?> itemAttrClass = itemAttr == null ? null : ClassUtil.wrapPrimitive(itemAttr.javaType());
                     propType = openArrayDestination(elementSlot,
                             resolveItemType(elementSlot, getConcreteClass(itemAttrClass, elementSlot.javaType()), itemAttr), config.getElementType());
 
@@ -6387,7 +4369,8 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
                     // keep the declared key type (the enum key of an EnumMap) when the attribute names its class.
                     final Class<?> keyAttrClass = typeAttributeClassOf(attrs, keyType);
-                    propType = keepDeclaredType(keyType, getConcreteClass(wrapPrimitiveScalar(keyAttrClass), keyType.javaType()));
+                    propType = keepDeclaredType(keyType,
+                            getConcreteClass(keyAttrClass == null ? null : ClassUtil.wrapPrimitive(keyAttrClass), keyType.javaType()));
 
                     if ((propType == null) || propType.javaType() == Object.class) {
                         propType = defaultKeyType;
@@ -6402,28 +4385,23 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                     // a map value written with type info carries its RAW runtime type
                     // (`type="java.util.EnumMap<Object, Object>"`, `type="ImmutableList<Object>"`); Type.of(concrete class) dropped
                     // the key enum of a declared EnumMap<K, V> value and the element type of a declared ImmutableList<E> value.
-                    final Class<?> mapClass = map instanceof ListValuedMapGuard guard ? guard.unwrap().getClass() : map.getClass();
-                    Type<?> configuredValueType = null;
-                    if (hasPropTypes) {
-                        final Object key = keyQueue.get(keyQueue.size() - 1);
-                        if (key != null) {
-                            // Named value configuration applies to any key by its text, as on the other readers and in
-                            // JSON, and a scalar type on a declared list value names its element type (elementOverride).
-                            propType = elementOverride(mapClass, valueType, config.getValueType(N.toString(key)));
-                            configuredValueType = propType;
-                            explicitObjectOverride = propType != null && propType.javaType() == Object.class;
+                    final Object key = hasPropTypes ? keyQueue.get(keyQueue.size() - 1) : null;
+                    final Type<?> configuredValueType;
+                    if (key == null) {
+                        configuredValueType = null;
+                    } else {
+                        // A scalar override on a declared list value names its element type.
+                        final Class<?> mapClass = map instanceof ListValuedMapGuard guard ? guard.unwrap().getClass() : map.getClass();
+                        configuredValueType = elementOverride(mapClass, valueType, config.getValueType(N.toString(key)));
+                    }
 
-                            if (propType == null) {
-                                final Class<?> valAttrClass = typeAttributeClassOf(attrs, valueType);
-                                propType = keepDeclaredType(valueType, getConcreteClass(wrapPrimitiveScalar(valAttrClass), valueType.javaType()));
-                            }
-                        } else {
-                            final Class<?> valAttrClass = typeAttributeClassOf(attrs, valueType);
-                            propType = keepDeclaredType(valueType, getConcreteClass(wrapPrimitiveScalar(valAttrClass), valueType.javaType()));
-                        }
+                    if (configuredValueType != null) {
+                        propType = configuredValueType;
+                        explicitObjectOverride = propType.javaType() == Object.class;
                     } else {
                         final Class<?> valAttrClass = typeAttributeClassOf(attrs, valueType);
-                        propType = keepDeclaredType(valueType, getConcreteClass(wrapPrimitiveScalar(valAttrClass), valueType.javaType()));
+                        propType = keepDeclaredType(valueType,
+                                getConcreteClass(valAttrClass == null ? null : ClassUtil.wrapPrimitive(valAttrClass), valueType.javaType()));
                     }
 
                     // Array metadata must not close an originally open array slot: configuration types the elements
@@ -6467,7 +4445,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
             // other paths still need this final approval check (reusing the type they resolved above, if any).
             if (inIgnorePropRefCount == 0 && !typeAttributeChecked) {
                 final Type<?> attributeType = typeAttributeOf(attrs, propType != null ? propType : (propInfo != null ? propInfo.jsonXmlType : null));
-                final Type<?> payloadType = optionalElementTypeOrSelf(propType);
+                final Type<?> payloadType = optionalPayload(propType);
                 // Container children refine metadata themselves. Keep their original open slots until configuration
                 // precedence is decided; text-only wrappers refine in readValueText instead.
                 if (payloadType == null || !(payloadType.isCollection() || payloadType.isMap() || payloadType.isArray())) {
@@ -6560,7 +4538,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         }
                     }
 
-                    if (nodeValueQueue.get(nodeValueQueue.size() - 1) instanceof BeanShapedMap sink && sink.isEmpty() && Strings.isNotBlank(sb)) {
+                    if (nodeValueQueue.get(nodeValueQueue.size() - 1) instanceof BeanShapedMap sink && sink.properties.isEmpty() && Strings.isNotBlank(sb)) {
                         // Text instead of properties: the element is no bean-shaped element, so its unknown name is reported as before.
                         throw noBeanClassFound(nodeName, inputType);
                     }
@@ -6694,8 +4672,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
 
                     if (beanInfo == null) {
                         // A property of a bean-shaped element read as a map (see BeanShapedMap).
-                        @SuppressWarnings("unchecked")
-                        final Map<String, Object> sink = (Map<String, Object>) nodeValueQueue.get(nodeValueQueue.size() - 1);
+                        final Map<String, Object> sink = ((BeanShapedMap) nodeValueQueue.get(nodeValueQueue.size() - 1)).properties;
 
                         if (!valueChildSeen) {
                             sink.put(beanOrPropName, isNull ? null : readValueText(propType, declaredSlotType, valueMetadata, sb.toString(), config));
@@ -6776,7 +4753,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         if (isNull) {
                             keyQueue.add(null);
                         } else {
-                            keyQueue.add(readValueText(propType, declaredSlotType, valueMetadata, sb.toString(), config));
+                            keyQueue.add(readKeyText(propType, declaredSlotType, valueMetadata, sb.toString(), config));
                         }
                     } else {
                         keyQueue.add(optionalWrapper == null ? eleValue : wrapOptional(optionalWrapper, eleValue));
@@ -6955,12 +4932,7 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                 // bean so the enclosing bean/collection/map consumes the finished value, not the intermediate.
                 eleValue = bean;
             } else if (eleValue instanceof BeanShapedMap sink) {
-                // A bean-shaped element read as a map: the enclosing element receives a plain map.
-                eleValue = new LinkedHashMap<>(sink);
-
-                if (resultHolder.value() == sink) {
-                    resultHolder.setValue((T) eleValue);
-                }
+                eleValue = sink.properties;
             } else if (eleValue instanceof Map) {
                 keyTypeQueue.remove(keyTypeQueue.size() - 1);
                 valueTypeQueue.remove(valueTypeQueue.size() - 1);
@@ -6992,10 +4964,6 @@ final class AbacusXmlParserImpl extends AbstractXmlParser {
                         coll = ((Collection<Object>) next);
 
                         eleType = eleTypeQueue.get(eleTypeQueue.size() - 1);
-                        // Should not happen
-                        // } else if (next.getClass().isArray()) {
-                        //
-                        // eleType = eleTypeQueue.get(eleTypeQueue.size() - 1);
                     } else if (next instanceof Map) {
                         map = ((Map<Object, Object>) next);
 

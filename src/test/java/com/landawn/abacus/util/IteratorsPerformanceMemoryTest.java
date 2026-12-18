@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -12,19 +11,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Nested;
@@ -495,11 +488,9 @@ public class IteratorsPerformanceMemoryTest extends TestBase {
 
         // G023-01: once hasNext() has returned false, concat over primitive arrays no longer references the last array -
         // also for the single-source call (RED before the change).
-        @Test
-        public void testConcatPrimitiveArrays_releasesLastArrayAfterExhaustion() {
-            final List<java.lang.ref.WeakReference<Object>> refs = new ArrayList<>();
-            final List<Iterator<?>> iterators = new ArrayList<>();
-            Object[] arrays = { new boolean[] { true, false }, new char[] { 'a', 'b' }, new byte[] { 1, 2 }, new short[] { 3, 4 }, new int[] { 5, 6 },
+        // Keep the enhanced-for loop's hidden array reference off the stack during the GC check.
+        private static void addArraySources(final List<java.lang.ref.WeakReference<Object>> refs, final List<Iterator<?>> iterators) {
+            final Object[] arrays = { new boolean[] { true, false }, new char[] { 'a', 'b' }, new byte[] { 1, 2 }, new short[] { 3, 4 }, new int[] { 5, 6 },
                     new long[] { 7, 8 }, new float[] { 9f, 10f }, new double[] { 11d, 12d } };
 
             for (final Object array : arrays) {
@@ -514,8 +505,13 @@ public class IteratorsPerformanceMemoryTest extends TestBase {
             iterators.add(Iterators.concat((long[]) arrays[5]));
             iterators.add(Iterators.concat((float[]) arrays[6]));
             iterators.add(Iterators.concat((double[]) arrays[7]));
-            arrays = null;
+        }
 
+        @Test
+        public void testConcatPrimitiveArrays_releasesLastArrayAfterExhaustion() {
+            final List<java.lang.ref.WeakReference<Object>> refs = new ArrayList<>();
+            final List<Iterator<?>> iterators = new ArrayList<>();
+            addArraySources(refs, iterators);
             final List<String> values = new ArrayList<>();
 
             for (final Iterator<?> it : iterators) {

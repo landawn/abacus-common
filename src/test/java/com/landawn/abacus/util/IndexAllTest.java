@@ -9,8 +9,10 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Assertions;
@@ -21,6 +23,124 @@ import com.landawn.abacus.util.u.OptionalInt;
 public class IndexAllTest extends IndexTestSupport {
 
     // allOf
+
+    @Test
+    public void testRepeatedValueLookupsRemainCompactAcrossReadOnlyViews() {
+        final class Key {
+            int calls;
+
+            @Override
+            public boolean equals(final Object other) {
+                calls++;
+                return this == other;
+            }
+
+            @Override
+            public int hashCode() {
+                return 1;
+            }
+        }
+
+        final Key key = new Key();
+        final List<Key> copies = Collections.nCopies(1000, key);
+        final Multiset<Key> counts = new Multiset<>();
+        counts.add(key, copies.size());
+        final BitSet expected = new BitSet();
+        expected.set(17, copies.size());
+
+        for (final Collection<Key> source : List.of(copies, ImmutableList.wrap(copies).reversed(), ImmutableCollection.wrap(copies),
+                ImmutableCollection.wrap(counts))) {
+            key.calls = 0;
+            assertFalse(Index.of(source, new Key()).isPresent());
+            assertFalse(Index.last(source, new Key()).isPresent());
+            assertFalse(Index.last(source, new Key(), 901).isPresent());
+            assertTrue(Index.allOf(source, new Key(), 17).isEmpty());
+            assertEquals(4, key.calls);
+            assertEquals(expected, Index.allOf(source, key, 17));
+            assertTrue(Index.allOf(source, key, copies.size()).isEmpty());
+        }
+
+        final int[] calls = { 0 };
+        assertTrue(Index.allOf(ImmutableCollection.wrap(copies), ignored -> ++calls[0] < 0, 998).isEmpty());
+        assertEquals(2, calls[0]);
+    }
+
+    @Test
+    public void testWrappedMultisetSearchUsesLongOccurrencePositions() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        final ImmutableCollection<String> values = ImmutableCollection.wrap(counts);
+        counts.add("a", Integer.MAX_VALUE);
+        counts.add("b", 2);
+        counts.add("c");
+
+        assertEquals(Integer.MAX_VALUE, Index.of(values, "b").orElseThrow());
+        assertEquals(Integer.MAX_VALUE, Index.last(values, "b", Integer.MAX_VALUE).orElseThrow());
+        assertThrows(ArithmeticException.class, () -> Index.of(values, "c"));
+        assertThrows(ArithmeticException.class, () -> Index.last(values, "b"));
+        assertThrows(ArithmeticException.class, () -> Index.allOf(values, "b"));
+        assertTrue(Index.allOf(values, "absent").isEmpty());
+    }
+
+    @Test
+    public void testAllOfChecksLaterEqualRunsBeforeAllocating() {
+        record Key(int order, int group) {
+            @Override
+            public boolean equals(final Object other) {
+                return other instanceof Key key && key.group == group;
+            }
+
+            @Override
+            public int hashCode() {
+                return group;
+            }
+        }
+
+        final Multiset<Key> counts = new Multiset<>(() -> new TreeMap<>(java.util.Comparator.comparingInt(Key::order)));
+        final Key target = new Key(0, 1);
+        counts.add(new Key(1, 1), 2);
+        counts.add(new Key(2, 1), 1);
+        counts.add(new Key(3, 2), 2);
+        counts.add(new Key(4, 1), 2);
+        final BitSet expected = new BitSet();
+        expected.set(1, 3);
+        expected.set(5, 7);
+        assertEquals(expected, Index.allOf(counts, target, 1));
+
+        counts.add(new Key(5, 1), Integer.MAX_VALUE - 10);
+        counts.add(new Key(6, 1), 6);
+        assertThrows(ArithmeticException.class, () -> Index.allOf(counts, target));
+    }
+
+    @Test
+    public void testMultisetAllOfChecksTheEntireRunBeforeAllocating() {
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add("a", Integer.MAX_VALUE - 4);
+        values.add("b", 8);
+        assertThrows(ArithmeticException.class, () -> Index.allOf(values, "b", Integer.MAX_VALUE - 4));
+        assertTrue(Index.allOf(values, "c").isEmpty());
+
+        final int[] calls = { 0 };
+        assertTrue(Index.allOf(values, s -> {
+            calls[0]++;
+            return false;
+        }, Integer.MAX_VALUE).isEmpty());
+        assertEquals(4, calls[0]);
+    }
+
+    @Test
+    public void testMultisetAllOfUsesElementEqualityAndClipsRuns() {
+        final Multiset<String> values = new Multiset<>(() -> new TreeMap<>(String.CASE_INSENSITIVE_ORDER));
+        values.add("a", 2);
+        values.add("A", 2);
+        values.add("b", 2);
+
+        assertTrue(Index.allOf(values, "A").isEmpty());
+        final BitSet expected = new BitSet();
+        expected.set(1, 4);
+        assertEquals(expected, Index.allOf(values, "a", 1));
+        expected.set(0);
+        assertEquals(expected, Index.allOf(values, "a", -1));
+    }
 
     @Test
     public void testAllOf() {

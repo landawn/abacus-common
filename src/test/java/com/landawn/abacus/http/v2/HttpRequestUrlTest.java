@@ -1,19 +1,24 @@
 package com.landawn.abacus.http.v2;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.net.URI;
 import java.net.URL;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class HttpRequestUrlTest extends HttpRequestTestSupport {
 
     // url
 
     @Test
     public void testUrl() {
+        assertEquals(TEST_URL, testUrl);
+        assertEquals(URI.create(TEST_URL), testUri);
         HttpRequest request = HttpRequest.url(TEST_URL);
         assertNotNull(request);
         assertNotNull(HttpRequest.url(testUrl));

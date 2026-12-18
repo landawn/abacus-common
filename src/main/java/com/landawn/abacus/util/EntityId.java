@@ -190,10 +190,10 @@ public interface EntityId {
 
     /**
      * Creates an EntityId from a map of property names to values.
-     * The entity name is taken from the parent portion of the <i>first</i> property name in the map's iteration
-     * order - an empty entity name when that name has no dot, or has only a leading dot (no dot after index 0). Only names canonical against
-     * that entity name are shortened to their simple form; a dotted name belonging to a different parent is kept
-     * verbatim. Pass an ordered map, or use {@link #create(String, Map)}, when the entity name matters.
+     * The first entry supplies the entity name. It is the prefix before the last dot, or the empty
+     * string for a simple name or a leading dot. Only names with a matching immediate parent
+     * are shortened. If entries resolve to the same property, the last value wins.
+     * Use an ordered map or {@link #create(String, Map)} when the entity name matters.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -243,7 +243,7 @@ public interface EntityId {
 
     /**
      * Creates an EntityId by extracting ID properties from an entity object.
-     * The implementation will use reflection to find properties marked as IDs.
+     * Uses the ID annotations or the conventional {@code id} property described by {@link Seid#create(Object)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -260,8 +260,6 @@ public interface EntityId {
      * @throws RuntimeException if entity metadata or an ID property cannot be read; reflection and getter failures are propagated as unchecked exceptions
      */
     static EntityId create(final Object entity) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(entity, cs.entity);
-
         return Seid.create(entity);
     }
 
@@ -280,7 +278,7 @@ public interface EntityId {
      * }</pre>
      *
      * @param entity the entity object to extract properties from; must not be {@code null}
-     * @param idPropNames the collection of property names to use as ID
+     * @param idPropNames property names or recognized aliases. Each value is stored under its Java property name
      * @return a new EntityId instance
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code idPropNames} is {@code null} or
      *         empty, if the entity's class is not a bean class (see {@link Beans#isBeanClass(Class)}),
@@ -288,8 +286,6 @@ public interface EntityId {
      * @throws RuntimeException if entity metadata or an ID property cannot be read; reflection and getter failures are propagated as unchecked exceptions
      */
     static EntityId create(final Object entity, final Collection<String> idPropNames) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(entity, cs.entity);
-
         return Seid.create(entity, idPropNames);
     }
 
@@ -513,7 +509,7 @@ public interface EntityId {
      *
      */
     class EntityIdBuilder {
-        private Seid entityId = null;
+        private Seid entityId;
 
         EntityIdBuilder() {
         }

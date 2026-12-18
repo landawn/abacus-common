@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayList;
@@ -29,6 +30,11 @@ import java.util.function.Supplier;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ImmutableCollection;
 import com.landawn.abacus.util.ListMultimap;
@@ -69,6 +75,7 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
     private final boolean useList;
 
     private final Supplier<? extends Collection<E>> valueSupplier;
+    private final Type<?> mapViewType;
 
     /**
      * Package-private constructor for {@code MultimapType}.
@@ -87,35 +94,42 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      */
     MultimapType(final Class<?> typeClass, final String keyTypeName, final String valueElementTypeName, final String valueTypeName)
             throws IllegalArgumentException {
-        super(getTypeName(typeClass, keyTypeName, valueElementTypeName, valueTypeName, false));
+        this(typeClass, TypeFactory.getType(keyTypeName), optionalType(valueElementTypeName), optionalType(valueTypeName), false);
+    }
 
-        parameterTypes = Strings.isEmpty(valueElementTypeName) ? List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName))
-                : (Strings.isEmpty(valueTypeName) ? List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType(valueElementTypeName))
-                        : List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType(valueElementTypeName), TypeFactory.getType(valueTypeName)));
+    private static Type<?> optionalType(final String name) {
+        return Strings.isEmpty(name) ? null : TypeFactory.getType(name);
+    }
 
+    MultimapType(final Class<?> typeClass, final Type<?> key, final Type<?> element, final Type<?> values, final boolean resolved) {
+        super(getTypeName(typeClass, key, element, values, false));
+
+        if (element == null && values == null) {
+            throw new IllegalArgumentException("Missing multimap value type");
+        }
+        parameterTypes = element == null ? List.of(key, values) : values == null ? List.of(key, element) : List.of(key, element, values);
         this.typeClass = typeClass;
-
-        declaringName = getTypeName(typeClass, keyTypeName, valueElementTypeName, valueTypeName, true);
+        declaringName = getTypeName(typeClass, key, element, values, true);
 
         // The multimaps built by valueOf are linked, but they can only keep the order they are given:
         // the intermediate map (and, for a SetMultimap, the intermediate value set) must be linked too,
         // otherwise the JSON document order is scrambled before it is copied.
         jdc = JsonDeserConfig.create().setMapKeyType(parameterTypes.get(0)).setMapInstanceType(LinkedHashMap.class);
 
-        if (Strings.isEmpty(valueElementTypeName)) {
+        if (element == null) {
             final Type<?> valColType = parameterTypes.get(1);
 
             if (!valColType.isCollection() || (valColType.isImmutable() && valColType.javaType() != ImmutableCollection.class)) {
-                throw new IllegalArgumentException("The value type of Multimap must be a collection type: " + valueTypeName);
+                throw new IllegalArgumentException("The value type of Multimap must be a collection type: " + values.name());
             }
 
             jdc.setMapValueType(valColType);
             jdc.setElementType(valColType.elementType());
-        } else if (Strings.isEmpty(valueTypeName)) {
+        } else if (values == null) {
             if (ListMultimap.class.isAssignableFrom(typeClass)) {
-                jdc.setMapValueType(TypeFactory.getType("List<" + parameterTypes.get(1).name() + ">"));
+                jdc.setMapValueType(CollectionType.readType(List.class, element, resolved ? null : element.name()));
             } else if (SetMultimap.class.isAssignableFrom(typeClass)) {
-                jdc.setMapValueType(TypeFactory.getType("LinkedHashSet<" + parameterTypes.get(1).name() + ">"));
+                jdc.setMapValueType(CollectionType.readType(LinkedHashSet.class, element, resolved ? null : element.name()));
             } else {
                 throw new IllegalArgumentException("Unsupported Multimap type: " + typeClass);
             }
@@ -125,7 +139,7 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
             final Type<?> valColType = parameterTypes.get(2);
 
             if (!valColType.isCollection() || (valColType.isImmutable() && valColType.javaType() != ImmutableCollection.class)) {
-                throw new IllegalArgumentException("The value type of Multimap must be a collection type: " + valueTypeName);
+                throw new IllegalArgumentException("The value type of Multimap must be a collection type: " + values.name());
             }
 
             jdc.setMapValueType(valColType);
@@ -140,6 +154,7 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
         // ordering/queue behaviour of later puts, so the declared class's own factory creates the values of every key; a
         // declared class without a factory (ImmutableCollection, which the reader builds through a converter) keeps them.
         this.valueSupplier = valueClass.isAssignableFrom(useSet ? LinkedHashSet.class : ArrayList.class) ? null : getDeclaredValueSupplier(valueClass);
+        mapViewType = mapViewType(jdc);
     }
 
     /**
@@ -197,11 +212,11 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      * Indicates whether instances of this type support serialization.
      * {@link Multimap} objects are serialized to and deserialized from JSON through this type handler.
      *
-     * <p>Because this type is reported as serializable and does not override {@code serializeTo}, a multimap that is
-     * nested in a bean property, a map value or a collection element is written as a quoted JSON <i>string</i> holding
-     * the value of {@link #stringOf(Multimap)} (e.g. {@code {"lm": "{\"a\": [1]}"}}), not as a JSON object; in XML the
-     * same text is written as the element's escaped character content. The JSON and XML parsers read that form back.
-     * Only a multimap serialized as the root value is emitted as a plain JSON object.</p>
+     * <p>By default, a multimap in a bean, map or collection is a quoted JSON string containing
+     * {@link #stringOf(Multimap)} (e.g. {@code {"lm": "{\"a\": [1]}"}}). XML embeds that text as escaped character content.
+     * The JSON and XML parsers read those forms back. At the root of a JSON document or in a
+     * {@link com.landawn.abacus.annotation.JsonXmlField#isJsonRawValue() raw JSON property},
+     * the multimap is written as a JSON object.</p>
      *
      * @return {@code true}
      */
@@ -214,14 +229,12 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      * Converts a {@link Multimap} object to its JSON string representation.
      * The {@code Multimap} is exposed through a lightweight read-only {@link java.util.Map} view
      * where each key maps to its collection of values,
-     * and that map view is serialized as JSON. When the multimap is nested inside a bean, map or collection,
+     * and that map view is serialized as JSON. Explicit key and element handlers such as
+     * {@code BooleanChar} and {@code Base64Encoded} also apply to this view. Resolved
+     * declarations preserve the classes of nested keys and elements across class loaders.
+     * As in {@link MapType}, a null key is written as {@code "null"} and keys with identical text
+     * cannot be distinguished when read back. When the multimap is nested inside a bean, map or collection,
      * this string is what the JSON/XML serializers embed (as a quoted, escaped string value; see {@link #isSerializable()}).
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
      *
      * @param x the {@code Multimap} object to convert, may be {@code null}
      * @return the JSON string representation of the {@code Multimap}
@@ -233,13 +246,77 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      */
     @Override
     public String stringOf(final T x) throws RuntimeException {
+        return textForWriter(x, null, null);
+    }
+
+    @Override
+    String textForWriter(final T x, final CharacterWriter writer, final JsonXmlSerConfig<?> config) {
         if (x == null) {
             return null;
         } else if (x.isEmpty()) {
             return "{}";
         }
 
-        return Utils.jsonParser.serialize(asReadOnlyMapView(x), Utils.jsc);
+        return serializeMapView(x, asReadOnlyMapView(x), mapViewType, writer, config);
+    }
+
+    @Override
+    void writeRawJson(final BufferedJsonWriter writer, final T x, final JsonSerConfig config) throws IOException {
+        writeRawMap(writer, x, x.isEmpty() ? null : asReadOnlyMapView(x), mapViewType, config);
+    }
+
+    // The map is only a view. A recursive visit can create another view of the same source.
+    static void writeRawMap(final BufferedJsonWriter writer, final Object source, final Map<?, ?> view, final Type<?> mapViewType, final JsonSerConfig config)
+            throws IOException {
+        if (view == null) {
+            writer.write("{}");
+        } else if (!AbstractTupleType.enterMutableContainer(source, config)) {
+            writer.write(NULL_CHAR_ARRAY);
+        } else {
+            try {
+                ParserUtil.serializeContainer(Utils.Json.PARSER, view, mapViewType, config, writer);
+            } finally {
+                AbstractTupleType.exitMutableContainer(source);
+            }
+        }
+    }
+
+    // A multimap exposes collections, including live Guava views that need not implement the
+    // concrete type used to read the values. A multiset exposes integer counts instead.
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    static Type<?> mapViewType(final JsonDeserConfig config) {
+        final Type<?> key = config.getMapKeyType();
+        final Type<?> value = config.getMapValueType();
+        final Type<?> element = value.isCollection() ? config.getElementType() : value;
+
+        if (!TypeFactory.containsNamedValueHandler(key) && (element == null || !TypeFactory.containsNamedValueHandler(element))) {
+            return null;
+        }
+
+        // Keep the actual handlers, even inside a List or Holder whose reflectType() is only
+        // its raw class. Re-parsing the view's name can select a different loader's element.
+        final Type<?> values = value.isCollection() ? new CollectionType(Collection.class, element == null ? Type.of(Object.class) : element) : value;
+        return new MapType(Map.class, key, values, null, false);
+    }
+
+    static String serializeMapView(final Object source, final Map<?, ?> view, final Type<?> mapViewType, final CharacterWriter writer,
+            final JsonXmlSerConfig<?> config) {
+        // A nested view is quoted, so its JSON needs a separate buffer. Retain the
+        // enclosing writer's path and also track the original source across new views.
+        final JsonSerConfig settings = rawJsonConfig(config);
+        final BufferedJsonWriter parent = writer instanceof BufferedJsonWriter json && settings.isCircularReferenceSupported() ? json : null;
+        if (!AbstractTupleType.enterMutableContainer(source, settings)) {
+            return null;
+        }
+        try {
+            if (parent != null) {
+                return ParserUtil.serializeEmbeddedContainer(Utils.Json.PARSER, view, mapViewType, settings, parent);
+            }
+            return mapViewType == null ? Utils.Json.PARSER.serialize(view, settings)
+                    : ParserUtil.serializeContainer(Utils.Json.PARSER, view, mapViewType, settings);
+        } finally {
+            AbstractTupleType.exitMutableContainer(source);
+        }
     }
 
     /**
@@ -312,10 +389,6 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      * dropped: a multimap never holds a key without values. A duplicate key keeps the position of its first occurrence
      * and the values of its last one.</p>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the JSON string to parse; may be {@code null} or blank
      * @return the parsed {@code Multimap} object, or {@code null} if the input is {@code null} or blank
      * @throws ParsingException if {@code str} is not a well-formed JSON object text
@@ -335,7 +408,7 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
         }
 
         // jdc targets a LinkedHashMap (see the constructor), so the entries below are in document order.
-        final Map<K, Collection<E>> map = Utils.jsonParser.deserialize(str, jdc, Map.class);
+        final Map<K, Collection<E>> map = Utils.Json.PARSER.deserialize(str, jdc, Map.class);
 
         if (map == null) {
             return null; // NOSONAR
@@ -387,15 +460,16 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      */
     protected static String getTypeName(final Class<?> typeClass, final String keyTypeName, final String valueElementTypeName, final String valueTypeName,
             final boolean isDeclaringName) throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(keyTypeName).declaringName()
-                    + (Strings.isEmpty(valueElementTypeName) ? "" : (SK.COMMA_SPACE + TypeFactory.getType(valueElementTypeName).declaringName()))
-                    + (Strings.isEmpty(valueTypeName) ? "" : (SK.COMMA_SPACE + TypeFactory.getType(valueTypeName).declaringName())) + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(keyTypeName).name()
-                    + (Strings.isEmpty(valueElementTypeName) ? "" : (SK.COMMA_SPACE + TypeFactory.getType(valueElementTypeName).name()))
-                    + (Strings.isEmpty(valueTypeName) ? "" : (SK.COMMA_SPACE + TypeFactory.getType(valueTypeName).name())) + SK.GREATER_THAN;
+        return getTypeName(typeClass, TypeFactory.getType(keyTypeName), optionalType(valueElementTypeName), optionalType(valueTypeName), isDeclaringName);
+    }
 
+    private static String getTypeName(final Class<?> typeClass, final Type<?> key, final Type<?> element, final Type<?> values, final boolean declaring) {
+        if (declaring) {
+            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + key.declaringName()
+                    + (element == null ? "" : SK.COMMA_SPACE + element.declaringName()) + (values == null ? "" : SK.COMMA_SPACE + values.declaringName())
+                    + SK.GREATER_THAN;
         }
+        return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + key.name() + (element == null ? "" : SK.COMMA_SPACE + element.name())
+                + (values == null ? "" : SK.COMMA_SPACE + values.name()) + SK.GREATER_THAN;
     }
 }

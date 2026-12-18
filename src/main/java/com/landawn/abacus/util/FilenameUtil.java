@@ -101,26 +101,13 @@ public final class FilenameUtil {
      */
     private static final char SYSTEM_SEPARATOR = File.separatorChar;
 
-    /**
-     * The separator character that is the opposite of the system separator.
-     */
-    private static final char OTHER_SEPARATOR;
-
-    static {
-        if (IOUtil.IS_OS_WINDOWS) {
-            OTHER_SEPARATOR = UNIX_SEPARATOR;
-        } else {
-            OTHER_SEPARATOR = WINDOWS_SEPARATOR;
-        }
-    }
-
     private FilenameUtil() {
         // Utility class - prevent instantiation
     }
 
     //-----------------------------------------------------------------------
 
-    private static boolean isSeparator(final char ch) {
+    static boolean isSeparator(final char ch) {
         return ch == UNIX_SEPARATOR || ch == WINDOWS_SEPARATOR;
     }
 
@@ -279,15 +266,39 @@ public final class FilenameUtil {
         if (prefix < 0) {
             return null;
         }
+        if (prefix > size) {
+            return filename + separator; // A bare home-directory name such as "~user".
+        }
 
-        final char[] array = new char[size + 2]; // +1 for possible extra slash, +2 for arraycopy
-        filename.getChars(0, filename.length(), array, 0);
+        final char otherSeparator = separator == UNIX_SEPARATOR ? WINDOWS_SEPARATOR : UNIX_SEPARATOR;
+        final int firstOther = filename.indexOf(otherSeparator);
+        int compactFrom = prefix;
+        if (firstOther == NOT_FOUND) {
+            // A clean path needs no temporary array. A later ".." can still remove an
+            // earlier segment because the compaction pass copies the whole prefix.
+            while (compactFrom < size) {
+                final int next = filename.indexOf(separator, compactFrom);
+                final int length = (next == NOT_FOUND ? size : next) - compactFrom;
+                if (length == 0 || length <= 2 && filename.charAt(compactFrom) == '.' && (length == 1 || filename.charAt(compactFrom + 1) == '.')) {
+                    break;
+                }
+                if (next == NOT_FOUND) {
+                    return filename;
+                }
+                compactFrom = next + 1;
+            }
+            if (compactFrom == size) {
+                return keepSeparator || size == prefix ? filename : filename.substring(0, size - 1);
+            }
+        }
 
-        // fix separators throughout
-        final char otherSeparator = separator == SYSTEM_SEPARATOR ? OTHER_SEPARATOR : SYSTEM_SEPARATOR;
-        for (int i = 0; i < size; i++) {
-            if (array[i] == otherSeparator) {
-                array[i] = separator;
+        final char[] array = new char[size + 1]; // Room for a final separator.
+        filename.getChars(0, size, array, 0);
+        if (firstOther != NOT_FOUND) {
+            for (int i = firstOther; i < size; i++) {
+                if (array[i] == otherSeparator) {
+                    array[i] = separator;
+                }
             }
         }
 
@@ -300,8 +311,8 @@ public final class FilenameUtil {
 
         // Compact complete segments in place. Each character is copied once; a backward
         // scan for a parent segment only visits characters being removed, so total work is linear.
-        int write = prefix;
-        for (int read = prefix; read < size;) {
+        int write = compactFrom;
+        for (int read = compactFrom; read < size;) {
             int end = read;
             while (end < size && array[end] != separator) {
                 end++;
@@ -324,7 +335,9 @@ public final class FilenameUtil {
                 }
                 write++;
             } else if (length != 0) {
-                System.arraycopy(array, read, array, write, length);
+                if (read != write) {
+                    System.arraycopy(array, read, array, write, length);
+                }
                 write += length;
                 array[write++] = separator;
             }
@@ -435,8 +448,7 @@ public final class FilenameUtil {
             throw new IllegalArgumentException("Directory must not be null");
         }
 
-        if ((canonicalChild == null) || IOCase.SYSTEM.checkEquals(canonicalParent, canonicalChild)
-                || !IOCase.SYSTEM.checkStartsWith(canonicalChild, canonicalParent)) {
+        if (canonicalChild == null || canonicalChild.length() <= canonicalParent.length() || !IOCase.SYSTEM.checkStartsWith(canonicalChild, canonicalParent)) {
             return false;
         }
 
@@ -450,9 +462,6 @@ public final class FilenameUtil {
             return true;
         }
 
-        if (canonicalChild.length() <= canonicalParent.length()) {
-            return false;
-        }
         final char boundary = canonicalChild.charAt(canonicalParent.length());
         return boundary == '/' || boundary == File.separatorChar;
     }
@@ -473,10 +482,7 @@ public final class FilenameUtil {
      */
     @MayReturnNull
     public static String separatorsToUnix(final String path) {
-        if (path == null || path.indexOf(WINDOWS_SEPARATOR) == NOT_FOUND) {
-            return path;
-        }
-        return path.replace(WINDOWS_SEPARATOR, UNIX_SEPARATOR);
+        return path == null ? null : path.replace(WINDOWS_SEPARATOR, UNIX_SEPARATOR);
     }
 
     /**
@@ -493,10 +499,7 @@ public final class FilenameUtil {
      */
     @MayReturnNull
     public static String separatorsToWindows(final String path) {
-        if (path == null || path.indexOf(UNIX_SEPARATOR) == NOT_FOUND) {
-            return path;
-        }
-        return path.replace(UNIX_SEPARATOR, WINDOWS_SEPARATOR);
+        return path == null ? null : path.replace(UNIX_SEPARATOR, WINDOWS_SEPARATOR);
     }
 
     /**
@@ -518,14 +521,7 @@ public final class FilenameUtil {
      */
     @MayReturnNull
     public static String separatorsToSystem(final String path) {
-        if (path == null) {
-            return null;
-        }
-        if (IOUtil.IS_OS_WINDOWS) {
-            return separatorsToWindows(path);
-        } else {
-            return separatorsToUnix(path);
-        }
+        return SYSTEM_SEPARATOR == WINDOWS_SEPARATOR ? separatorsToWindows(path) : separatorsToUnix(path);
     }
 
     //-----------------------------------------------------------------------
@@ -564,10 +560,9 @@ public final class FilenameUtil {
      * @param filename the filename to find the prefix in, {@code null} returns -1
      * @return the length of the prefix, -1 if {@code null} or invalid. A filename is invalid if it begins with
      *         {@code ':'}, if its drive designator is not an ASCII letter ({@code 'A'}–{@code 'Z'} or {@code 'a'}–{@code 'z'},
-     *         for example {@code "1:\a"}), or if it is a UNC
-     *         path whose hostname component is {@code "."} or {@code ".."} - those are path-traversal segments
-     *         rather than hosts, so {@code "//../foo"} and {@code "\\.\foo"} return -1. Other hostname components
-     *         are not otherwise validated.
+     *         for example {@code "1:\a"}), or if a UNC host is empty, lacks its terminating separator,
+     *         or is a dot segment ({@code "."} or {@code ".."}). For example, {@code "//../foo"} and
+     *         {@code "\\.\foo"} return -1. Other hostname components are not otherwise validated.
      *         A leading separator followed by {@code ':'} (for example {@code "/:a"} or {@code "\:a"}) is not
      *         a drive designator at all: it is an ordinary absolute path of prefix length 1, and both
      *         separator spellings answer alike. This deliberately diverges from Apache Commons IO, which answers 1
@@ -587,61 +582,48 @@ public final class FilenameUtil {
         if (ch0 == ':') {
             return NOT_FOUND;
         }
+        if (ch0 == '~') {
+            final int end = firstSeparator(filename, 1);
+            return end == NOT_FOUND ? len + 1 : end + 1;
+        }
         if (len == 1) {
-            if (ch0 == '~') {
-                return 2; // return a length greater than the input
-            }
             return isSeparator(ch0) ? 1 : 0;
-        } else {
-            if (ch0 == '~') {
-                int posUnix = filename.indexOf(UNIX_SEPARATOR, 1);
-                int posWin = filename.indexOf(WINDOWS_SEPARATOR, 1);
-                if (posUnix == NOT_FOUND && posWin == NOT_FOUND) {
-                    return len + 1; // return a length greater than the input
-                }
-                posUnix = posUnix == NOT_FOUND ? posWin : posUnix;
-                posWin = posWin == NOT_FOUND ? posUnix : posWin;
-                return Math.min(posUnix, posWin) + 1;
+        }
+
+        final char ch1 = filename.charAt(1);
+        if (ch1 == ':') {
+            // Check ASCII drive letters directly; Character.toUpperCase('\u017F') folds 'ſ' to 'S'.
+            if ((ch0 >= 'a' && ch0 <= 'z') || (ch0 >= 'A' && ch0 <= 'Z')) {
+                return len > 2 && isSeparator(filename.charAt(2)) ? 3 : 2;
             }
-            final char ch1 = filename.charAt(1);
-            if (ch1 == ':') {
-                // Check ASCII drive letters directly; Character.toUpperCase('\u017F') folds 'ſ' to 'S'.
-                if ((ch0 >= 'a' && ch0 <= 'z') || (ch0 >= 'A' && ch0 <= 'Z')) {
-                    if (len == 2 || !isSeparator(filename.charAt(2))) {
-                        return 2;
-                    }
-                    return 3;
-                } else if (isSeparator(ch0)) {
-                    // doNormalize() takes the prefix length from the RAW text, before it rewrites one
-                    // separator into the other, so both spellings must answer alike here.
-                    return 1;
-                }
+            // Prefixes are read before separator conversion. Treat both spellings identically.
+            return isSeparator(ch0) ? 1 : NOT_FOUND;
+        }
+        if (isSeparator(ch0) && isSeparator(ch1)) {
+            final int pos = firstSeparator(filename, 2);
+            if (pos <= 2) {
                 return NOT_FOUND;
+            }
 
-            } else if (isSeparator(ch0) && isSeparator(ch1)) {
-                int posUnix = filename.indexOf(UNIX_SEPARATOR, 2);
-                int posWin = filename.indexOf(WINDOWS_SEPARATOR, 2);
-                if ((posUnix == NOT_FOUND && posWin == NOT_FOUND) || posUnix == 2 || posWin == 2) {
-                    return NOT_FOUND;
-                }
-                posUnix = posUnix == NOT_FOUND ? posWin : posUnix;
-                posWin = posWin == NOT_FOUND ? posUnix : posWin;
+            // A UNC "hostname" of "." or ".." is a path-traversal vector, not a host
+            // (CVE-2021-29425 in the upstream Commons IO copy): treat the filename as invalid
+            // so normalize("//../foo") returns null per its documented contract.
+            if ((pos == 3 && filename.charAt(2) == '.') || (pos == 4 && filename.startsWith("..", 2))) {
+                return NOT_FOUND;
+            }
 
-                final int pos = Math.min(posUnix, posWin);
-                final String hostnamePart = filename.substring(2, pos);
+            return pos + 1;
+        }
+        return isSeparator(ch0) ? 1 : 0;
+    }
 
-                // A UNC "hostname" of "." or ".." is a path-traversal vector, not a host
-                // (CVE-2021-29425 in the upstream Commons IO copy): treat the filename as invalid
-                // so normalize("//../foo") returns null per its documented contract.
-                if (".".equals(hostnamePart) || "..".equals(hostnamePart)) {
-                    return NOT_FOUND;
-                }
-
-                return pos + 1;
-            } else {
-                return isSeparator(ch0) ? 1 : 0;
+    private static int firstSeparator(final String filename, final int from) {
+        for (int i = from; i < filename.length(); i++) {
+            if (isSeparator(filename.charAt(i))) {
+                return i;
             }
         }
+        return NOT_FOUND;
     }
 
     /**
@@ -664,9 +646,12 @@ public final class FilenameUtil {
         if (filename == null) {
             return NOT_FOUND;
         }
-        final int lastUnixPos = filename.lastIndexOf(UNIX_SEPARATOR);
-        final int lastWindowsPos = filename.lastIndexOf(WINDOWS_SEPARATOR);
-        return Math.max(lastUnixPos, lastWindowsPos);
+        for (int i = filename.length() - 1; i >= 0; i--) {
+            if (isSeparator(filename.charAt(i))) {
+                return i;
+            }
+        }
+        return NOT_FOUND;
     }
 
     /**
@@ -693,9 +678,16 @@ public final class FilenameUtil {
 
         failIfNullBytePresent(filename);
 
-        final int extensionPos = filename.lastIndexOf(EXTENSION_SEPARATOR);
-        final int lastSeparator = indexOfLastSeparator(filename);
-        return lastSeparator > extensionPos ? NOT_FOUND : extensionPos;
+        for (int i = filename.length() - 1; i >= 0; i--) {
+            final char ch = filename.charAt(i);
+            if (ch == EXTENSION_SEPARATOR) {
+                return i;
+            }
+            if (isSeparator(ch)) {
+                break;
+            }
+        }
+        return NOT_FOUND;
     }
 
     //-----------------------------------------------------------------------
@@ -961,7 +953,11 @@ public final class FilenameUtil {
      */
     @MayReturnNull
     public static String getBaseName(final String filename) throws IllegalArgumentException {
-        return removeExtension(getName(filename));
+        if (filename == null) {
+            return null;
+        }
+        final int dot = indexOfExtension(filename);
+        return filename.substring(indexOfLastSeparator(filename) + 1, dot == NOT_FOUND ? filename.length() : dot);
     }
 
     /**
@@ -1224,7 +1220,8 @@ public final class FilenameUtil {
      * Checks whether the extension of the filename is that specified.
      *
      * <p>This method obtains the extension as the text after the last dot.
-     * The extension check is case-sensitive on all platforms.</p>
+     * The extension check is case-sensitive on all platforms. A trailing dot counts as
+     * an extension separator, so {@code "name."} does not match a null or empty extension.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1244,11 +1241,15 @@ public final class FilenameUtil {
             return false;
         }
 
+        return matchesExtension(filename, indexOfExtension(filename), extension);
+    }
+
+    private static boolean matchesExtension(final String filename, final int extIdx, final String extension) {
+        // A trailing dot counts as an extension separator. Only a missing separator matches null or empty.
         if (extension == null || extension.isEmpty()) {
-            return indexOfExtension(filename) == NOT_FOUND;
+            return extIdx == NOT_FOUND;
         }
-        final String fileExt = getExtension(filename);
-        return fileExt.equals(extension);
+        return extIdx != NOT_FOUND && filename.length() - extIdx - 1 == extension.length() && filename.endsWith(extension);
     }
 
     /**
@@ -1277,15 +1278,8 @@ public final class FilenameUtil {
         if (extensions == null || extensions.length == 0) {
             return extIdx == NOT_FOUND;
         }
-        final String fileExt = extIdx == NOT_FOUND ? Strings.EMPTY : filename.substring(extIdx + 1);
         for (final String extension : extensions) {
-            // Treat null/empty elements consistently with isExtension(String, String): they match only
-            // filenames with no extension separator (so "file." does not match "" and "file" matches null).
-            if (extension == null || extension.isEmpty()) {
-                if (extIdx == NOT_FOUND) {
-                    return true;
-                }
-            } else if (extIdx != NOT_FOUND && fileExt.equals(extension)) {
+            if (matchesExtension(filename, extIdx, extension)) {
                 return true;
             }
         }
@@ -1318,13 +1312,9 @@ public final class FilenameUtil {
         if (extensions == null || extensions.isEmpty()) {
             return extIdx == NOT_FOUND;
         }
-        final String fileExt = extIdx == NOT_FOUND ? Strings.EMPTY : filename.substring(extIdx + 1);
-        for (final String extension : extensions) {
-            if (extension == null || extension.isEmpty()) {
-                if (extIdx == NOT_FOUND) {
-                    return true;
-                }
-            } else if (extIdx != NOT_FOUND && fileExt.equals(extension)) {
+        // Multiplicity cannot affect a match. Compact collections can represent billions of copies.
+        for (final String extension : CommonUtil.setElements(extensions)) {
+            if (matchesExtension(filename, extIdx, extension)) {
                 return true;
             }
         }
@@ -1394,6 +1384,10 @@ public final class FilenameUtil {
      * <li>All other characters match themselves</li>
      * </ul>
      *
+     * <p>The suffix after the last {@code *} is matched once at the end of the filename.
+     * Each literal character or {@code ?} in that suffix occupies one UTF-16 code unit.
+     * Matching uses constant extra space.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FilenameUtil.wildcardMatch("file.txt", "*.txt", IOCase.SENSITIVE);    // returns true
@@ -1417,8 +1411,14 @@ public final class FilenameUtil {
         if (caseSensitivity == null) {
             caseSensitivity = IOCase.SENSITIVE;
         }
-        if (wildcardMatcher.indexOf('?') == NOT_FOUND && wildcardMatcher.indexOf('*') == NOT_FOUND) {
-            return caseSensitivity.checkEquals(filename, wildcardMatcher);
+        final int lastStar = wildcardMatcher.lastIndexOf('*');
+        if (lastStar == NOT_FOUND) {
+            if (filename.length() != wildcardMatcher.length()) {
+                return false;
+            }
+            if (wildcardMatcher.indexOf('?') == NOT_FOUND) {
+                return caseSensitivity.checkEquals(filename, wildcardMatcher);
+            }
         }
 
         // Match directly on pattern indices without tokenizing into a String[] on every call.
@@ -1444,8 +1444,19 @@ public final class FilenameUtil {
                     if (patIdx == patLen) {
                         return true;
                     }
-                    starPatIdx = patIdx;
-                    starTextIdx = textIdx;
+                    if (patIdx > lastStar) {
+                        // All remaining tokens have fixed width. Anchor them at the end instead of
+                        // retrying a long, nearly matching suffix at every possible text position.
+                        final int suffixStart = textLen - (patLen - patIdx);
+                        if (suffixStart < textIdx) {
+                            return false;
+                        }
+                        textIdx = suffixStart;
+                        starPatIdx = NOT_FOUND;
+                    } else {
+                        starPatIdx = patIdx;
+                        starTextIdx = textIdx;
+                    }
                     continue;
                 }
 
@@ -1458,8 +1469,8 @@ public final class FilenameUtil {
                 // Keep matching whole literal segments with regionMatches (do not compare one char at a time): it
                 // case-folds supplementary letters (surrogate pairs, e.g. U+10400 / U+10428), which per-char
                 // toUpperCase/toLowerCase cannot. The fit check below ends the match at once when the literal is longer
-                // than the rest of the text; a literal that fits but does not match is still retried from each text
-                // position after the last '*' (O(text length * literal length) in the worst case).
+                // than the rest of the text. A mismatched literal between two '*' wildcards can still be
+                // retried at each possible position (O(text length * literal length) in the worst case).
                 // Cache the literal segment end for patIdx so backtracking retries after '*' do not
                 // rescan the entire literal segment on every mismatched text position (which would be O(n^2)).
                 final int litEnd;

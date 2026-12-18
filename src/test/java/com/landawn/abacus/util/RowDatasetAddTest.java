@@ -27,6 +27,28 @@ import com.landawn.abacus.util.function.TriFunction;
 
 public class RowDatasetAddTest extends RowDatasetTestSupport {
 
+    @Test
+    public void addRowUsesCollectionIterationOrderForCountedValues() {
+        final Dataset rows = N.newEmptyDataset(List.of("a", "b", "c"));
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add("repeated", 2);
+        values.add(null);
+        rows.addRow(values);
+        rows.addRows(0, List.of(List.of(1, 2, 3), values, Map.of("a", 4, "b", 5, "c", 6)));
+
+        assertEquals(List.of(1, 2, 3), rows.getRow(0));
+        assertEquals(Arrays.asList("repeated", "repeated", null), rows.getRow(1));
+        assertEquals(List.of(4, 5, 6), rows.getRow(2));
+        assertEquals(rows.getRow(1), rows.getRow(3));
+
+        final Multiset<Integer> oversized = Multiset.of();
+        oversized.add(1, Integer.MAX_VALUE);
+        assertThrows(IllegalArgumentException.class, () -> rows.addRows(List.of(values, oversized)));
+        assertThrows(IllegalArgumentException.class, () -> rows.addRow(Multiset.of(1, 1)));
+        assertEquals(4, rows.size());
+        assertEquals(List.of(1, "repeated", 4, "repeated"), rows.getColumn("a"));
+    }
+
     // addColumn
 
     @Test

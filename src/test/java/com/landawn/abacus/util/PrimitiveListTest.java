@@ -8,8 +8,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 import org.junit.jupiter.api.Test;
 
@@ -23,6 +25,160 @@ import com.landawn.abacus.TestBase;
 public class PrimitiveListTest extends TestBase {
 
     @Test
+    void multisetConversionPreservesAccessOrderForCustomBooleanDestinations() {
+        final BooleanList flags = BooleanList.of(true, false, true);
+        assertAccessOrder(flags, List.of(false, true));
+    }
+
+    @Test
+    void multisetConversionPreservesAccessOrderForCustomByteDestinations() {
+        final byte[] bytes = new byte[65];
+        bytes[1] = 1;
+        bytes[2] = 2;
+        assertAccessOrder(ByteList.of(bytes), List.of((byte) 1, (byte) 2, (byte) 0));
+    }
+
+    private static <T> void assertAccessOrder(final PrimitiveList<T, ?, ?> values, final List<T> expected) {
+        final Multiset<T> counts = values.toMultiset(size -> new Multiset<>(() -> new LinkedHashMap<>(size, 0.75f, true)));
+        assertEquals(expected, List.copyOf(counts.elementSet()));
+        assertEquals(values.toMultiset(), counts);
+    }
+
+    @Test
+    void traversalAndCopyAgreeOnDescendingBoundsAndUnusedCapacity() {
+        for (final IntList list : List.of(new IntList(5), IntList.of(new int[] { 1, 2, 3, 4, 99 }, 4))) {
+            for (int from = 0; from <= list.size(); from++) {
+                for (int to = -1; to <= list.size(); to++) {
+                    final IntList visited = new IntList();
+                    list.forEach(from, to, visited::add);
+                    assertEquals(list.copy(from, to, from <= to ? 1 : -1), visited);
+                }
+            }
+
+            assertThrows(IndexOutOfBoundsException.class, () -> list.forEach(-1, -1, i -> {
+            }));
+            assertThrows(IndexOutOfBoundsException.class, () -> list.forEach(list.size() + 1, -1, i -> {
+            }));
+            assertThrows(IndexOutOfBoundsException.class, () -> list.forEach(0, -2, i -> {
+            }));
+        }
+    }
+
+    @Test
+    void combinedLengthsAreCheckedBeforeNarrowingToInt() {
+        assertEquals(0, PrimitiveList.checkedCapacity(0));
+        assertEquals(PrimitiveList.MAX_ARRAY_SIZE, PrimitiveList.checkedCapacity(PrimitiveList.MAX_ARRAY_SIZE));
+        assertThrows(OutOfMemoryError.class, () -> PrimitiveList.checkedCapacity(-1));
+        assertThrows(OutOfMemoryError.class, () -> PrimitiveList.checkedCapacity(PrimitiveList.MAX_ARRAY_SIZE + 1L));
+        assertThrows(OutOfMemoryError.class, () -> PrimitiveList.checkedCapacity(2L * Integer.MAX_VALUE));
+    }
+
+    @Test
+    void copiesAndChunksUseLogicalBoundsForEveryPrimitiveType() {
+        verifySlices(new BooleanList(new boolean[] { true, false, false, true, true }, 4));
+        verifySlices(new ByteList(new byte[] { 1, 2, 3, 4, 5 }, 4));
+        verifySlices(new CharList("abcde".toCharArray(), 4));
+        verifySlices(new ShortList(new short[] { 1, 2, 3, 4, 5 }, 4));
+        verifySlices(new IntList(new int[] { 1, 2, 3, 4, 5 }, 4));
+        verifySlices(new LongList(new long[] { 1, 2, 3, 4, 5 }, 4));
+        verifySlices(new FloatList(new float[] { -0f, 0f, Float.NaN, 4, 5 }, 4));
+        verifySlices(new DoubleList(new double[] { -0d, 0d, Double.NaN, 4, 5 }, 4));
+    }
+
+    private static <T, A, L extends PrimitiveList<T, A, L>> void verifySlices(final L list) {
+        final List<T> values = list.boxed();
+        assertEquals(values.reversed(), list.copy(list.size(), -1, -1).boxed());
+        assertEquals(List.of(values.getLast()), list.copy(list.size(), -1, Integer.MIN_VALUE).boxed());
+        assertTrue(list.copy(0, list.size(), -1).isEmpty());
+        assertTrue(list.copy(list.size(), -1, 1).isEmpty());
+        assertTrue(list.copy(4, 3, -1).isEmpty());
+        assertThrows(IndexOutOfBoundsException.class, () -> list.copy(5, -1, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.copy(-1, -1, -1));
+        assertThrows(IllegalArgumentException.class, () -> list.copy(0, 0, 0));
+
+        final List<L> one = list.split(1, list.size(), Integer.MAX_VALUE);
+        assertEquals(1, one.size());
+        assertEquals(values.subList(1, 4), one.getFirst().boxed());
+        assertTrue(list.split(1, 1, 1).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> list.split(0, 0, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.split(1, 5, 1));
+
+        final List<L> chunks = list.split(1, list.size(), 2);
+        assertEquals(2, chunks.size());
+        assertEquals(values.subList(1, 3), chunks.getFirst().boxed());
+        assertEquals(values.subList(3, 4), chunks.getLast().boxed());
+        chunks.getFirst().reverse();
+        chunks.getLast().clear();
+        assertEquals(values, list.boxed());
+    }
+
+    @Test
+    void multisetSuppliersMustReturnAnEmptyDestinationBeforeAnyWrites() {
+        verifyMultisetSupplier(BooleanList.of(false, true), true);
+        verifyMultisetSupplier(ByteList.of((byte) 0, (byte) 1), (byte) 1);
+        verifyMultisetSupplier(CharList.of('0', '1'), '1');
+        verifyMultisetSupplier(ShortList.of((short) 0, (short) 1), (short) 1);
+        verifyMultisetSupplier(IntList.of(0, 1), 1);
+        verifyMultisetSupplier(LongList.of(0L, 1L), 1L);
+        verifyMultisetSupplier(FloatList.of(-0f, Float.NaN), Float.NaN);
+        verifyMultisetSupplier(DoubleList.of(-0d, Double.NaN), Double.NaN);
+    }
+
+    private static <B> void verifyMultisetSupplier(final PrimitiveList<B, ?, ?> list, final B element) {
+        final Multiset<B> existing = Multiset.of(element);
+        assertThrows(IllegalArgumentException.class, () -> list.toMultiset(ignored -> existing));
+        assertThrows(IllegalArgumentException.class, () -> list.toMultiset(0, 0, ignored -> existing));
+        assertEquals(Multiset.of(element), existing);
+
+        final Multiset<B> empty = new Multiset<>();
+        assertSame(empty, list.toMultiset(1, 2, ignored -> empty));
+        assertEquals(existing, empty);
+    }
+
+    @Test
+    void bulkEditsPreserveAliasedInputsAndUseOnlyLogicalElements() {
+        verifyBulkEdits(new boolean[] { true, false, true, true, false, true, true, true, true, true }, BooleanList::new);
+        verifyBulkEdits(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, ByteList::new);
+        verifyBulkEdits("abcdefghij".toCharArray(), CharList::new);
+        verifyBulkEdits(new short[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, ShortList::new);
+        verifyBulkEdits(new int[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, IntList::new);
+        verifyBulkEdits(new long[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, LongList::new);
+        verifyBulkEdits(new float[] { -0f, Float.NaN, 0f, 4, 5, 6, 7, 8, 9, 10 }, FloatList::new);
+        verifyBulkEdits(new double[] { -0d, Double.NaN, 0d, 4, 5, 6, 7, 8, 9, 10 }, DoubleList::new);
+    }
+
+    private static <B, A, L extends PrimitiveList<B, A, L>> void verifyBulkEdits(final A data, final BiFunction<A, Integer, L> wrap) {
+        final L list = wrap.apply(data, 5);
+        final L prefix = wrap.apply(data, 2);
+        final List<B> expected = list.boxed();
+        final List<B> firstPair = prefix.boxed();
+
+        assertTrue(list.addAll(1, prefix));
+        expected.addAll(1, firstPair);
+        assertEquals(expected, wrap.apply(data, 7).boxed());
+
+        list.replaceRange(2, 6, prefix);
+        expected.subList(2, 6).clear();
+        expected.addAll(2, prefix.boxed());
+        assertEquals(expected, list.boxed());
+
+        assertTrue(list.addAll(2, list));
+        expected.addAll(2, List.copyOf(expected));
+        assertEquals(expected, wrap.apply(data, 10).boxed());
+
+        list.replaceRange(1, 3, data);
+        final List<B> beforeGrowth = List.copyOf(expected);
+        expected.subList(1, 3).clear();
+        expected.addAll(1, beforeGrowth);
+        assertEquals(expected, list.boxed());
+        assertEquals(beforeGrowth, wrap.apply(data, 10).boxed());
+
+        assertThrows(IndexOutOfBoundsException.class, () -> list.addAll(-1, wrap.apply(data, 0)));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.replaceRange(1, list.size() + 1, data));
+        assertEquals(expected, list.boxed());
+    }
+
+    @Test
     public void testSymmetricDifferencePreservesReceiverPrefixAndOtherOccurrenceOrder() {
         final IntList receiver = IntList.of(1, 9);
         final IntList other = IntList.of(1, 2, 1);
@@ -30,6 +186,31 @@ public class PrimitiveListTest extends TestBase {
         assertLogical(receiver.symmetricDifference(other.toArray()), 9, 1, 2);
         assertLogical(receiver, 1, 9);
         assertLogical(other, 1, 2, 1);
+    }
+
+    @Test
+    void bulkCompactionHandlesDenseSparseAndAliasedIndices() {
+        final java.util.Random random = new java.util.Random(1234);
+        for (final int count : new int[] { 2, 63, 64, 65, 200, 2000 }) {
+            final int[] input = java.util.stream.IntStream.range(0, 127).toArray();
+            final int[] indices = random.ints(count, 0, input.length).toArray();
+            final int[] saved = indices.clone();
+            final int[] expected = Arrays.stream(input).filter(i -> Arrays.stream(saved).noneMatch(j -> i == j)).toArray();
+            final int remaining = PrimitiveList.compactAfterRemovingIndices(input, input.length, indices);
+            assertArrayEquals(expected, Arrays.copyOf(input, remaining));
+            assertArrayEquals(saved, indices);
+        }
+
+        final int[] alias = java.util.stream.IntStream.range(0, 100).map(i -> i / 2).toArray();
+        assertEquals(50, PrimitiveList.compactAfterRemovingIndices(alias, 100, alias));
+        assertArrayEquals(java.util.stream.IntStream.range(50, 100).map(i -> i / 2).toArray(), Arrays.copyOf(alias, 50));
+
+        final int[] untouched = { 7, 8, 9 };
+        final int[] invalid = new int[70];
+        invalid[0] = 1;
+        invalid[69] = 3;
+        assertThrows(IndexOutOfBoundsException.class, () -> PrimitiveList.compactAfterRemovingIndices(untouched, 3, invalid));
+        assertArrayEquals(new int[] { 7, 8, 9 }, untouched);
     }
 
     @Test

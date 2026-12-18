@@ -42,23 +42,10 @@ public interface Runnable extends java.lang.Runnable, Throwables.Runnable<Runtim
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Runnable printTask = () -> System.out.println("Hello, World!");
-     * Runnable complexTask = () -> {
-     *     System.out.println("Starting task...");
-     *     performComplexOperation();
-     *     System.out.println("Task completed!");
-     * };
-     *
-     * // Execute directly
-     * printTask.run();
-     *
-     * // Execute in a thread
-     * new Thread(complexTask).start();
-     *
-     * // Execute with an executor
-     * ExecutorService executor = Executors.newSingleThreadExecutor();
-     * executor.execute(printTask);
-     * executor.shutdown();
+     * var calls = new java.util.concurrent.atomic.AtomicInteger();
+     * Runnable task = calls::incrementAndGet;
+     * task.run();
+     * calls.get();   // 1
      * }</pre>
      *
      * @see java.lang.Thread#run()
@@ -71,15 +58,13 @@ public interface Runnable extends java.lang.Runnable, Throwables.Runnable<Runtim
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Runnable task = () -> System.out.println("Executing task");
+     * com.landawn.abacus.util.function.Runnable task = () -> System.out.println("Running");
      * Callable<Void> callable = task.toCallable();
      *
-     * ExecutorService executor = Executors.newSingleThreadExecutor();
-     * Future<Void> future = executor.submit(callable);
-     *
-     * // Wait for completion
-     * future.get();   // Returns null when task completes
-     * executor.shutdown();
+     * try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+     *     Future<Void> future = executor.submit(callable);
+     *     future.get();   // returns null after task completion
+     * }
      * }</pre>
      *
      * @return a {@code Callable<Void>} that executes this runnable and returns {@code null}
@@ -100,7 +85,7 @@ public interface Runnable extends java.lang.Runnable, Throwables.Runnable<Runtim
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Runnable task = () -> System.out.println("Task executed");
+     * com.landawn.abacus.util.function.Runnable task = () -> System.out.println("Running");
      * Throwables.Runnable<RuntimeException> throwableTask = task.toThrowable();
      * throwableTask.run();
      * }</pre>

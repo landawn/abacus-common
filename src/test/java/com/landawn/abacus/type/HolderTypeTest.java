@@ -26,10 +26,32 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.Pair;
 
 public class HolderTypeTest extends TestBase {
+
+    @Test
+    public void deepContainerFailureClearsBothActivePaths() throws IOException {
+        final Type<Pair<Object, Object>> type = Type.of("Pair<Object, Object>");
+        final Pair<Object, Object> leaf = Pair.of(1, 2);
+        Object nested = leaf;
+        for (int i = 0; i < 255; i++) {
+            nested = Holder.of(nested);
+        }
+        final Pair<Object, Object> root = Pair.of(nested, 3);
+
+        assertThrows(ParsingException.class, () -> type.stringOf(root));
+        assertThrows(IllegalArgumentException.class, () -> type.appendTo(new StringBuilder(), root));
+
+        // Reuse the object rejected at the depth boundary as well as its ancestor on the same thread.
+        root.setLeft(leaf);
+        assertEquals("[[1, 2], 3]", type.stringOf(root));
+        final StringBuilder text = new StringBuilder();
+        type.appendTo(text, root);
+        assertEquals("[[1, 2], 3]", text.toString());
+    }
 
     // R05 review (2026-09-08): OptionalType, JdkOptionalType and NullableType were given the Object-slot runtime
     // dispatch in appendTo; HolderType - the fourth single-slot wrapper, whose serializeTo was rewritten onto

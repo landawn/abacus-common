@@ -45,6 +45,71 @@ import com.landawn.abacus.util.IOUtil;
 
 public class HttpUtilTest extends TestBase {
 
+    @Test
+    public void recognizedCodingPriorityIsIndependentOfOrderAndMediaParameters() {
+        final String[] codings = { "GZIP", "br", "Snappy", "lz4", "kryo" };
+        for (int i = 0; i < codings.length; i++) {
+            for (int j = i; j < codings.length; j++) {
+                final String combined = "unknown, " + codings[j] + ", " + codings[i] + ", identity";
+                final ContentFormat expected = HttpUtil.getContentFormat("application/json", codings[i].toLowerCase(java.util.Locale.ROOT));
+                assertEquals(expected, HttpUtil.getContentFormat(" TEXT/Problem+JsOn ; charset=UTF-8", combined), combined);
+                assertEquals(expected, HttpUtil.getContentFormat("text/X-jsON; param=application/xml", combined), combined);
+            }
+        }
+        assertEquals(ContentFormat.XML_GZIP, HttpUtil.getContentFormat("application/foo+xml", "lz4, X-GZIP, br"));
+        assertEquals(ContentFormat.NONE, HttpUtil.getContentFormat("text/plain; comment=application/json", "identity"));
+        assertEquals(ContentFormat.NONE, HttpUtil.getContentFormat("text/foo+x-json", "identity"));
+    }
+
+    @Test
+    public void compatibilityDatesCheckWeekdayAndPreserveTheZone() {
+        final Date expected = HttpUtil.HttpDate.parse("Sun, 06 Nov 1994 08:49:37 GMT");
+        assertNotNull(expected);
+        for (final String date : List.of("Monday,06-Nov-94 08:49:37 GMT", "Wed 06-Nov-1994 08-49-37 GMT", "Thu, 06-11-1994 08:49:37 GMT",
+                "Tue Nov 6 1994 08:49:37 GMT", "Fri Nov 6 08:49:37 1994", "Mon, 06 Nov 1994 10:49:37 +0200")) {
+            assertEquals(expected, HttpUtil.HttpDate.parse(date), date);
+        }
+        assertNull(HttpUtil.HttpDate.parse("Bogus, 06-Nov-94 08:49:37 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Fri, 31-02-1994 08:49:37 GMT"));
+    }
+
+    @Test
+    public void sharedHttpWorkersDoNotRetainTheFirstCallersContext() throws Exception {
+        final InheritableThreadLocal<Object> context = new InheritableThreadLocal<>();
+        final CompletableFuture<Object> observed = new CompletableFuture<>();
+        context.set(new Object());
+        try {
+            // Use the pool's real factory, including when all of the shared workers already exist.
+            final ThreadPoolExecutor pool = (ThreadPoolExecutor) HttpUtil.DEFAULT_EXECUTOR;
+            pool.getThreadFactory().newThread(() -> observed.complete(context.get())).start();
+            assertNull(observed.get(10, TimeUnit.SECONDS));
+        } finally {
+            context.remove();
+        }
+    }
+
+    @Test
+    public void testAllContentFormatsRoundTripTheirDeclaredHeaders() {
+        for (final ContentFormat format : ContentFormat.values()) {
+            assertSame(format, HttpUtil.getContentFormat(format.contentType(), format.contentEncoding()));
+        }
+
+        assertSame(ContentFormat.KRYO, HttpUtil.getContentFormat("application/kryo", null));
+        assertSame(ContentFormat.KRYO, HttpUtil.getContentFormat("application/kryo", "kryo"));
+    }
+
+    @Test
+    public void testHttpDatesDoNotUseMutablePublicZone() {
+        final int offset = HttpUtil.HttpDate.UTC.getRawOffset();
+        try {
+            HttpUtil.HttpDate.UTC.setRawOffset(3_600_000);
+            assertEquals("Thu, 01 Jan 1970 00:00:00 GMT", HttpUtil.HttpDate.format(new Date(0)));
+            assertEquals(new Date(0), HttpUtil.HttpDate.parse("Thu Jan 1 00:00:00 1970"));
+        } finally {
+            HttpUtil.HttpDate.UTC.setRawOffset(offset);
+        }
+    }
+
     // Mock HttpURLConnection for testing
     private static class MockHttpURLConnection extends HttpURLConnection {
         private Map<String, List<String>> headerFields = new HashMap<>();
@@ -606,6 +671,22 @@ public class HttpUtilTest extends TestBase {
         connection.setHeaderFields(headerFields);
 
         assertEquals(ContentFormat.JSON_GZIP, HttpUtil.getContentFormat(connection));
+    }
+
+    @Test
+    public void contentFormatUsesOneConnectionHeaderSnapshot() throws IOException {
+        final HttpURLConnection connection = new MockHttpURLConnection() {
+            private int calls;
+
+            @Override
+            public Map<String, List<String>> getHeaderFields() {
+                return calls++ == 0 ? Map.of("Content-Type", List.of("application/xml"), "Content-Encoding", List.of("gzip"))
+                        : Map.of("Content-Type", List.of("application/json"), "Content-Encoding", List.of("lz4"));
+            }
+        };
+
+        assertEquals(ContentFormat.XML_GZIP, HttpUtil.getContentFormat(connection));
+        assertEquals(ContentFormat.JSON_LZ4, HttpUtil.getContentFormat(connection));
     }
 
     @Test

@@ -14,9 +14,7 @@
 
 package com.landawn.abacus.type;
 
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.Writer;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,13 +22,10 @@ import java.util.Map;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
-import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableNavigableMap;
 import com.landawn.abacus.util.ImmutableSortedMap;
-import com.landawn.abacus.util.Objectory;
-import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -75,15 +70,17 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
      * @param valueTypeName the name of the value type parameter
      * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("rawtypes")
     ImmutableMapType(final Class<?> typeClass, final String keyTypeName, final String valueTypeName) throws IllegalArgumentException {
-        super(getTypeName(typeClass, keyTypeName, valueTypeName, false));
+        this(typeClass, TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName));
+    }
 
-        declaringName = getTypeName(typeClass, keyTypeName, valueTypeName, true);
+    @SuppressWarnings("rawtypes")
+    ImmutableMapType(final Class<?> typeClass, final Type<?> key, final Type<?> value) {
+        super(MapType.resolvedName(typeClass, key, value, false));
 
+        declaringName = MapType.resolvedName(typeClass, key, value, true);
         this.typeClass = (Class) typeClass;
-
-        parameterTypes = List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName));
+        parameterTypes = List.of(key, value);
 
         jdc = JsonDeserConfig.create().setMapKeyType(parameterTypes.get(0)).setMapValueType(parameterTypes.get(1));
     }
@@ -181,11 +178,9 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
      * Serializes an {@link ImmutableMap} to its JSON string representation.
      * An empty map is represented as {@code "{}"}.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * <p>Declared key and value handlers, such as {@code BooleanChar} and {@code Base64Encoded},
+     * apply to matching values, including those in nested maps and lists. Open {@code Object}
+     * slots, incompatible raw values and more specific bean subclasses use their runtime handlers.</p>
      *
      * <p>A {@code null} key is written as the quoted string {@code "null"} (JSON object keys must be strings). Reading
      * that text back yields the String key {@code "null"} when the key type is {@code String}, and follows the selected key handler's conversion of {@code "null"} for other key types (which may fail).
@@ -207,7 +202,7 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
             return "{}";
         }
 
-        return Utils.jsonParser.serialize(x, Utils.jsc);
+        return ParserUtil.serializeContainer(Utils.Json.PARSER, x, this, Utils.Json.CONFIG);
     }
 
     /**
@@ -217,10 +212,6 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
      *   <li>{@code "{}"}: returns an empty {@link ImmutableMap}</li>
      *   <li>Valid JSON object string: deserialized into an {@link ImmutableMap}</li>
      * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to parse; may be {@code null} or blank
      * @return the parsed {@link ImmutableMap}, or {@code null} if {@code str} is {@code null} or blank
@@ -250,131 +241,43 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
             // resolving compareTo-equivalent duplicate keys in document order; plain ImmutableMap deserializes via
             // LinkedHashMap to preserve JSON entry encounter order (matching ImmutableMap.of/copyOf/builder).
             if (ImmutableNavigableMap.class.isAssignableFrom(typeClass)) {
-                final ImmutableNavigableMap<K, V> res = Utils.jsonParser.deserialize(str, jdc, ImmutableNavigableMap.class);
+                final ImmutableNavigableMap<K, V> res = Utils.Json.PARSER.deserialize(str, jdc, ImmutableNavigableMap.class);
                 return res != null && res.isEmpty() ? (T) ImmutableNavigableMap.empty() : (T) res;
             } else if (ImmutableSortedMap.class.isAssignableFrom(typeClass)) {
-                final ImmutableSortedMap<K, V> res = Utils.jsonParser.deserialize(str, jdc, ImmutableSortedMap.class);
+                final ImmutableSortedMap<K, V> res = Utils.Json.PARSER.deserialize(str, jdc, ImmutableSortedMap.class);
                 return res != null && res.isEmpty() ? (T) ImmutableSortedMap.empty() : (T) res;
             } else {
                 @SuppressWarnings("unchecked")
-                final Map<K, V> map = Utils.jsonParser.deserialize(str, jdc, LinkedHashMap.class);
+                final Map<K, V> map = Utils.Json.PARSER.deserialize(str, jdc, LinkedHashMap.class);
                 return map == null ? null : (map.isEmpty() ? (T) ImmutableMap.empty() : (T) ImmutableMap.wrap(map));
             }
         }
     }
 
     /**
-     * Appends the {@code toString()}-style string representation of an {@link ImmutableMap} to an {@link Appendable},
-     * in the form {@code {key1:value1, key2:value2}}, with each key and value rendered by its own type's {@code appendTo}.
-     * If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * Each key and each value is appended by its declared handler. When a declared handler is {@code Object} the
-     * handler of that entry half's runtime class is used instead, exactly as {@code AbstractTupleType.appendElement} -
-     * the slot writer the Pair/Triple/Tuple, {@code Map.Entry} and optional handlers use - resolves a slot:
-     * {@code ObjectType} has no {@code appendTo} of its own, so it would otherwise fall back to {@code stringOf}, i.e.
-     * the JSON form. A map, collection or bean key or value therefore keeps the {@code toString()}-style form
-     * ({@code {k:{a:1}}}, not {@code {k:{"a": 1}}}), matching what the same value appends as when it is not in a map.
-     * A {@code null} key or value is appended as the literal {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Appends the immutable map as display text, for example {@code {k:{a:1}}}.
+     * A null map, key or value appears as the literal {@code null}.
+     *
+     * <p>Each key or value uses its declared handler. A non-null key or value declared as
+     * {@code Object} uses the handler for its runtime class. This keeps nested maps,
+     * collections and arrays in their plain text form.
+     * For a serialized representation, see {@link #stringOf(ImmutableMap)}.</p>
+     *
+     * <p>When appending a non-null immutable map to an unbuffered {@link java.io.Writer},
+     * this method flushes its temporary buffer before returning. The caller retains
+     * ownership of the destination.</p>
      *
      * @param appendable the {@link Appendable} to write to
      * @param x          the {@link ImmutableMap} to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * @throws IllegalArgumentException if the append path contains a cycle or more than 256 tracked containers
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException, RuntimeException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else if (appendable instanceof Writer writer) {
-            final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
-            final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
-            Throwable failure = null;
-
-            try {
-                final Type keyType = parameterTypes.get(0);
-                final Type valueType = parameterTypes.get(1);
-
-                bw.write(SK._BRACE_L);
-
-                int i = 0;
-                for (final Map.Entry<K, V> entry : x.entrySet()) {
-                    if (i++ > 0) {
-                        bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                    }
-
-                    if (entry.getKey() == null) {
-                        bw.write(NULL_CHAR_ARRAY);
-                    } else {
-                        AbstractTupleType.appendElement(bw, keyType, entry.getKey());
-                    }
-
-                    bw.write(SK._COLON);
-
-                    if (entry.getValue() == null) {
-                        bw.write(NULL_CHAR_ARRAY);
-                    } else {
-                        AbstractTupleType.appendElement(bw, valueType, entry.getValue());
-                    }
-                }
-
-                bw.write(SK._BRACE_R);
-
-                if (!isBufferedWriter) {
-                    bw.flush();
-                }
-            } catch (final IOException | RuntimeException | Error e) {
-                failure = e;
-                throw e;
-            } finally {
-                if (!isBufferedWriter) {
-                    Utils.recycle((BufferedWriter) bw, failure);
-                }
-            }
-        } else {
-            final Type keyType = parameterTypes.get(0);
-            final Type valueType = parameterTypes.get(1);
-
-            appendable.append(SK._BRACE_L);
-
-            int i = 0;
-            for (final Map.Entry<K, V> entry : x.entrySet()) {
-                if (i++ > 0) {
-                    appendable.append(ELEMENT_SEPARATOR);
-                }
-
-                if (entry.getKey() == null) {
-                    appendable.append(NULL_STRING);
-                } else {
-                    AbstractTupleType.appendElement(appendable, keyType, entry.getKey());
-                }
-
-                appendable.append(SK._COLON);
-
-                if (entry.getValue() == null) {
-                    appendable.append(NULL_STRING);
-                } else {
-                    AbstractTupleType.appendElement(appendable, valueType, entry.getValue());
-                }
-            }
-
-            appendable.append(SK._BRACE_R);
-        }
+        // An immutable view can still contain a reference to itself through the backing map.
+        MapType.appendMap(appendable, x, parameterTypes.get(0), parameterTypes.get(1));
     }
 
     /**
@@ -391,12 +294,6 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
      */
     protected static String getTypeName(final Class<?> typeClass, final String keyTypeName, final String valueTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(keyTypeName).declaringName() + SK.COMMA_SPACE
-                    + TypeFactory.getType(valueTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(keyTypeName).name() + SK.COMMA_SPACE
-                    + TypeFactory.getType(valueTypeName).name() + SK.GREATER_THAN;
-        }
+        return MapType.resolvedName(typeClass, TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName), isDeclaringName);
     }
 }

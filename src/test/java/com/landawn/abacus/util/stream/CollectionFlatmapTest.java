@@ -29,6 +29,52 @@ import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.ShortIterator;
 
 class CollectionFlatmapTest extends TestBase {
+
+    @Test
+    void countProbesEachInnerElementOnceAndStillReadsIt() {
+        final AtomicInteger probes = new AtomicInteger();
+        final AtomicInteger reads = new AtomicInteger();
+
+        assertEquals(2, Stream.of(1).flatmap(i -> trackedGroup(i, probes, reads)).count());
+        assertEquals(2, ByteStream.of((byte) 1).flatmap(i -> trackedGroup(i, probes, reads)).count());
+        assertEquals(2, CharStream.of('a').flatmap(i -> trackedGroup(i, probes, reads)).count());
+        assertEquals(2, ShortStream.of((short) 1).flatmap(i -> trackedGroup(i, probes, reads)).count());
+        assertEquals(2, IntStream.of(1).flatmap(i -> trackedGroup(i, probes, reads)).count());
+        assertEquals(2, LongStream.of(1L).flatmap(i -> trackedGroup(i, probes, reads)).count());
+        assertEquals(2, FloatStream.of(1f).flatmap(i -> trackedGroup(i, probes, reads)).count());
+        assertEquals(2, DoubleStream.of(1d).flatmap(i -> trackedGroup(i, probes, reads)).count());
+
+        assertEquals(8 * 2, reads.get());
+        assertEquals(8 * 3, probes.get()); // Two successful probes and one at the end of each group.
+    }
+
+    private static <T> Collection<T> trackedGroup(final T value, final AtomicInteger probes, final AtomicInteger reads) {
+        return new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Iterator<T> iterator() {
+                final Iterator<T> values = Arrays.asList(value, null).iterator();
+                return new Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        probes.incrementAndGet();
+                        return values.hasNext();
+                    }
+
+                    @Override
+                    public T next() {
+                        reads.incrementAndGet();
+                        return values.next();
+                    }
+                };
+            }
+        };
+    }
+
     @Test
     void innerIteratorFailureCanBeRetriedWithoutSkippingPendingValues() {
         for (final boolean iteratorSource : new boolean[] { false, true }) {

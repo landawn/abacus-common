@@ -45,11 +45,9 @@ public interface IntBiFunction<R> extends Throwables.IntBiFunction<R, RuntimeExc
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IntBiFunction<String> formatter = (a, b) -> a + " x " + b;
-     * String result = formatter.apply(10, 20);   // Returns "10 x 20"
-     *
+     * record Point(int x, int y) {}
      * IntBiFunction<Point> pointCreator = Point::new;
-     * Point point = pointCreator.apply(5, 10);   // Creates Point(5, 10)
+     * Point point = pointCreator.apply(5, 10);   // Point[x=5, y=10]
      * }</pre>
      *
      * @param a the first {@code int} argument

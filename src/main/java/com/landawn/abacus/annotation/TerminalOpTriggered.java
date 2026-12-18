@@ -21,15 +21,16 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Marks intermediate operations that perform terminal-style materialization of their upstream
+ * Marks intermediate operations that may require terminal-style materialization of their upstream
  * before the returned stream can produce elements. The materialization may happen while the
  * method is called or be deferred until the returned stream is first traversed, depending on the
  * implementation. The upstream stream may be closed as a result.
  *
  * <p>Within abacus this is applied across {@code com.landawn.abacus.util.Seq} and the
  * {@code *Stream} families on operations such as {@code sorted}, {@code reversed},
- * {@code shuffled}, {@code groupBy}, and similar &mdash; places where the entire upstream must be
- * materialized before this stage can emit elements downstream.</p>
+ * {@code shuffled}, {@code groupBy}, and similar stages. Implementations can skip the work
+ * when the result is already known. For example, sorting a stream already ordered by the
+ * requested comparator can return the same stream without buffering its elements.</p>
  *
  * <p>In normal pipeline processing, intermediate operations are lazy and do not consume the
  * source until a terminal operation is invoked. Methods marked with {@code @TerminalOpTriggered}
@@ -39,7 +40,7 @@ import java.lang.annotation.Target;
  * streaming through this boundary. This annotation alone does not specify whether materialization
  * starts at method invocation or on first traversal of the returned stream.</p>
  *
- * <p><b>What happens internally:</b></p>
+ * <p><b>When materialization is needed</b></p>
  * <ul>
  *   <li>The original (upstream) stream is fully consumed before downstream elements are emitted and may then be closed.</li>
  *   <li>Elements are buffered, reordered, grouped, or otherwise post-processed in memory.</li>
@@ -49,7 +50,7 @@ import java.lang.annotation.Target;
  *
  * <p><b>Common scenarios that trigger terminal operations:</b></p>
  * <ul>
- *   <li><b>Sorting operations:</b> Must collect all elements before sorting.</li>
+ *   <li><b>Sorting operations:</b> Collect unordered input before sorting.</li>
  *   <li><b>Reverse operations:</b> Must collect all elements before reversing.</li>
  *   <li><b>Grouping operations:</b> Require full stream consumption for grouping.</li>
  *   <li><b>Statistical operations:</b> Need complete data set for calculations.</li>
@@ -58,14 +59,14 @@ import java.lang.annotation.Target;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * public class StreamProcessor<T> {
+ * public record StreamProcessor<T>(java.util.stream.Stream<T> source) {
  *     @TerminalOpTriggered
  *     public StreamProcessor<T> sorted(Comparator<T> comparator) {
- *         // This internally triggers terminal operation (collect)
- *         List<T> sortedList = this.collect(Collectors.toList());
- *         sortedList.sort(comparator);
- *         // Returns new stream from sorted data
- *         return new StreamProcessor<>(sortedList.stream());
+ *         try (source) {
+ *             List<T> sortedList = new ArrayList<>(source.toList());
+ *             sortedList.sort(comparator);
+ *             return new StreamProcessor<>(sortedList.stream());
+ *         }
  *     }
  * }
  * }</pre>

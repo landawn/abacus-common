@@ -33,9 +33,11 @@ import java.io.StringReader;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -50,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -914,6 +917,62 @@ public class IOUtilWindowsJunctionTest extends TestBase {
         assertFalse(Files.exists(new File(dest, "jd").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS));
     }
 
+    @Test
+    public void directoryCopiesAndArchivesIncludeWindowsReparseFilesButExcludeUnresolvedAndSpecialEntries() throws IOException {
+        // Model the NOFOLLOW attributes of a non-link reparse point without requiring OneDrive or NTFS deduplication.
+        final BasicFileAttributes attrs = Mockito.mock(BasicFileAttributes.class);
+        Mockito.when(attrs.isOther()).thenReturn(true);
+        final Path file = Files.writeString(tempDir.resolve("data.txt"), "data");
+
+        assertTrue(IOUtil.isCopyableFile(file, attrs, true));
+        assertFalse(IOUtil.isCopyableFile(tempDir.resolve("unresolved"), attrs, true));
+        assertFalse(IOUtil.isCopyableFile(file, attrs, false));
+
+        // Directory reparse points must still pass through the junction and cycle checks.
+        Mockito.when(attrs.isDirectory()).thenReturn(true);
+        assertFalse(IOUtil.isCopyableFile(file, attrs, true));
+    }
+
+    @Test
+    public void zipWritesTheContentsOfWindowsReparseFilesAcrossBothPasses() throws IOException {
+        Assumptions.assumeTrue(IOUtil.IS_OS_WINDOWS);
+        final Path root = dir("cloud").toPath().toRealPath();
+        final byte[] content = { 1, 2, 0, 4 };
+        final Path file = Files.write(root.resolve("data.bin"), content);
+        final File archive = tempDir.resolve("cloud.zip").toFile();
+        final BasicFileAttributes directory = Files.readAttributes(root, BasicFileAttributes.class);
+        final BasicFileAttributes attrs = Mockito.mock(BasicFileAttributes.class);
+        Mockito.when(attrs.isOther()).thenReturn(true);
+        Mockito.when(attrs.creationTime()).thenReturn(directory.creationTime());
+        Mockito.when(attrs.lastModifiedTime()).thenReturn(Files.getLastModifiedTime(file));
+        final AtomicInteger walks = new AtomicInteger();
+
+        // Only simulate the directory listing. The data file, archive and read-back are real.
+        try (var ignored = Mockito.mockStatic(Files.class, call -> {
+            if ("walkFileTree".equals(call.getMethod().getName()) && call.getArguments().length == 2 && root.equals(call.getArgument(0))) {
+                walks.incrementAndGet();
+                final FileVisitor<Path> visitor = call.getArgument(1);
+                visitor.preVisitDirectory(root, directory);
+                visitor.visitFile(file, attrs);
+                visitor.visitFile(root.resolve("unresolved"), attrs);
+                return root;
+            }
+            return call.callRealMethod();
+        })) {
+            IOUtil.zip(List.of(root.toFile()), archive);
+        }
+        assertEquals(2, walks.get());
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(archive)) {
+            assertTrue(zip.getEntry("cloud/").isDirectory());
+            assertNull(zip.getEntry("cloud/unresolved"));
+            final var entry = zip.getEntry("cloud/data.bin");
+            assertNotNull(entry);
+            try (InputStream input = zip.getInputStream(entry)) {
+                assertArrayEquals(content, input.readAllBytes());
+            }
+        }
+    }
+
     private static File fifoOrSkip(final File fifo) {
         Assumptions.assumeFalse(IOUtil.IS_OS_WINDOWS, "named pipes are created with mkfifo on POSIX only");
 
@@ -1407,6 +1466,27 @@ public class IOUtilWindowsJunctionTest extends TestBase {
     private static int deepestNameCount(final File root) throws IOException {
         try (java.util.stream.Stream<Path> walk = Files.walk(root.toPath())) {
             return walk.mapToInt(Path::getNameCount).max().orElse(0);
+        }
+    }
+
+    @Test
+    public void filterReplacingAnEntryWithAJunctionRechecksTheCopyPath() throws IOException {
+        final File source = dir("changing-source");
+        final File child = new File(source, "child");
+        Files.createDirectory(child.toPath());
+
+        try {
+            final File copied = IOUtil.copyToDirectory(source, dir("changing-output"), false, (parent, entry) -> {
+                if (entry.equals(child)) {
+                    Files.delete(child.toPath());
+                    junctionOrSkip(child, source);
+                }
+                return true;
+            });
+
+            assertFalse(new File(copied, "child").exists());
+        } finally {
+            Files.deleteIfExists(child.toPath());
         }
     }
 

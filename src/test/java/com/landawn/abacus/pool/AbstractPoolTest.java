@@ -10,6 +10,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -433,6 +437,27 @@ public class AbstractPoolTest extends TestBase {
     public void testStatsOnClosedPoolThrowsIllegalStateException() {
         pool.close();
         assertThrows(IllegalStateException.class, () -> pool.stats());
+    }
+
+    @Test
+    public void directSubclassRestoresItsLockAndConditions() throws Exception {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        pool.setSize(3);
+        try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+            output.writeObject(pool);
+        }
+
+        try (ObjectInputStream input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+             TestAbstractPool restored = (TestAbstractPool) input.readObject()) {
+            assertEquals(3, restored.stats().size());
+            restored.lock.lock();
+            try {
+                restored.notEmpty.signalAll();
+                restored.notFull.signalAll();
+            } finally {
+                restored.lock.unlock();
+            }
+        }
     }
 
     // The shutdown hook is created when it is registered, not in every AbstractPool constructor.

@@ -60,12 +60,8 @@ public final class Utf8 {
      * length as UTF-8 encoding without allocating the encoded byte array. Unlike
      * {@code String.getBytes(UTF_8)}, it rejects unpaired surrogates instead of replacing them.
      *
-     * <p>The implementation is optimized with fast paths for:</p>
-     * <ul>
-     *   <li>Pure ASCII strings (single pass, no expansion)</li>
-     *   <li>Characters less than 0x800 (2-byte UTF-8)</li>
-     *   <li>General Unicode including surrogate pairs</li>
-     * </ul>
+     * <p>An ASCII {@link String} needs one byte per character. Other character sequences
+     * are read in a single forward pass, including both halves of each surrogate pair.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -76,12 +72,11 @@ public final class Utf8 {
      * int length2 = Utf8.encodedLength(unicode);   // returns 12 (6 + 3 + 3)
      *
      * String emoji = "Hello 👋";
-     * int length3 = Utf8.encodedLength(emoji);   // accounts for surrogate pairs
+     * int length3 = Utf8.encodedLength(emoji);   // returns 10 (6 + 4)
      * }</pre>
      *
-     * <p><b>Implementation note:</b> Unlike the lone-surrogate-tolerant {@code char}-search methods in {@link Strings}, this method
-     *           must reject unpaired surrogates because a lone surrogate has no valid UTF-8 encoding (it is not a
-     *           Unicode scalar value); do not "relax" this to match {@code Strings} — there is no byte length to return.</p>
+     * <p>An unpaired surrogate has no UTF-8 representation. The exception reports
+     * its UTF-16 index in the original sequence.</p>
      *
      * @param sequence the character sequence to measure
      * @return the number of bytes needed to encode the sequence in UTF-8
@@ -91,25 +86,29 @@ public final class Utf8 {
     public static int encodedLength(final CharSequence sequence) throws IllegalArgumentException {
         N.checkArgNotNull(sequence, cs.sequence);
 
-        // Warning to maintainers: this implementation is highly optimized.
         final int utf16Length = sequence.length();
         int utf8Length = utf16Length;
         int i = 0;
 
-        // This loop optimizes for pure ASCII.
-        while (i < utf16Length && sequence.charAt(i) < 0x80) {
-            i++;
+        // The ASCII and two-byte scans can revisit the character where a fast path ends.
+        // Use them only for strings. A caller's CharSequence may perform work on each read.
+        if (sequence instanceof String text) {
+            while (i < utf16Length && text.charAt(i) < 0x80) {
+                i++;
+            }
+
+            for (; i < utf16Length; i++) {
+                final char c = text.charAt(i);
+                if (c >= 0x800) {
+                    break;
+                }
+
+                utf8Length += (0x7f - c) >>> 31;
+            }
         }
 
-        // This loop optimizes for chars less than 0x800.
-        for (; i < utf16Length; i++) {
-            final char c = sequence.charAt(i);
-            if (c < 0x800) {
-                utf8Length += ((0x7f - c) >>> 31); // branch free!
-            } else {
-                utf8Length += encodedLengthGeneral(sequence, i);
-                break;
-            }
+        if (i < utf16Length) {
+            utf8Length += encodedLengthGeneral(sequence, i, utf16Length);
         }
 
         if (utf8Length < utf16Length) {
@@ -127,23 +126,23 @@ public final class Utf8 {
      *
      * @param sequence the character sequence being measured
      * @param start the index in {@code sequence} from which to begin counting
+     * @param utf16Length the length already obtained by the caller
      * @return the extra byte count (on top of the char count) needed for the characters
      *         from {@code start} onwards
      * @throws IllegalArgumentException if an unpaired surrogate is encountered.
      */
-    private static int encodedLengthGeneral(final CharSequence sequence, final int start) throws IllegalArgumentException {
-        final int utf16Length = sequence.length();
+    private static int encodedLengthGeneral(final CharSequence sequence, final int start, final int utf16Length) throws IllegalArgumentException {
         int utf8Length = 0;
         for (int i = start; i < utf16Length; i++) {
             final char c = sequence.charAt(i);
             if (c < 0x800) {
-                utf8Length += (0x7f - c) >>> 31; // branch free!
+                utf8Length += (0x7f - c) >>> 31; // One extra byte for U+0080 through U+07FF.
             } else {
                 utf8Length += 2;
                 if (MIN_SURROGATE <= c && c <= MAX_SURROGATE) {
                     // Check that we have a well-formed surrogate pair without re-reading charAt(i) or length().
                     if (c > MAX_HIGH_SURROGATE || i + 1 == utf16Length || !Character.isLowSurrogate(sequence.charAt(i + 1))) {
-                        throw new IllegalArgumentException(unpairedSurrogateMsg(i));
+                        throw new IllegalArgumentException("Unpaired surrogate at index " + i);
                     }
                     i++;
                 }
@@ -186,7 +185,7 @@ public final class Utf8 {
     public static boolean isWellFormed(final byte[] bytes) throws IllegalArgumentException {
         N.checkArgNotNull(bytes, cs.bytes);
 
-        return isWellFormed(bytes, 0, bytes.length);
+        return isWellFormedRange(bytes, 0, bytes.length);
     }
 
     /**
@@ -216,10 +215,12 @@ public final class Utf8 {
      */
     public static boolean isWellFormed(final byte[] bytes, final int off, final int length) throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(bytes, cs.bytes);
-
         N.checkFromIndexSize(off, length, bytes.length);
 
-        final int end = off + length;
+        return isWellFormedRange(bytes, off, off + length);
+    }
+
+    private static boolean isWellFormedRange(final byte[] bytes, final int off, final int end) {
         // Look for the first non-ASCII character.
         for (int i = off; i < end; i++) {
             if (bytes[i] < 0) {
@@ -295,17 +296,6 @@ public final class Utf8 {
                 }
             }
         }
-    }
-
-    /**
-     * Constructs the error message used when an unpaired surrogate character is detected
-     * at the given index in the character sequence.
-     *
-     * @param i the index in the character sequence where the unpaired surrogate was found
-     * @return a human-readable error message identifying the location of the unpaired surrogate
-     */
-    private static String unpairedSurrogateMsg(final int i) {
-        return "Unpaired surrogate at index " + i;
     }
 
     private Utf8() {

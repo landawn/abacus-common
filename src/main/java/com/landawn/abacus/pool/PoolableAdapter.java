@@ -183,9 +183,7 @@ public final class PoolableAdapter<T> extends AbstractPoolable {
      */
     @Override
     public void destroy(final Caller caller) {
-        // should not set the srcObject to null because it may be retrieved by
-        // other thread and evicted out pool later.
-        // srcObject = null;
+        // The caller retains ownership of the adapted object.
     }
 
     /**
@@ -208,7 +206,7 @@ public final class PoolableAdapter<T> extends AbstractPoolable {
      */
     @Override
     public boolean equals(final Object obj) {
-        return this == obj || (obj instanceof PoolableAdapter && N.equals(((PoolableAdapter<?>) obj).srcObject, srcObject));
+        return this == obj || (obj instanceof PoolableAdapter<?> other && N.equals(other.srcObject, srcObject));
     }
 
     /**

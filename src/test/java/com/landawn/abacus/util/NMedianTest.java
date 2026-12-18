@@ -6,14 +6,62 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Random;
 
 import org.junit.jupiter.api.Test;
 
 public class NMedianTest extends NTestSupport {
+
+    @Test
+    public void wrappedRepetitionsKeepRankAndTopSelectionCompact() {
+        final Collection<Integer> values = ImmutableCollection.wrap(Collections.nCopies(4096, 7));
+        final int[] comparisons = { 0 };
+        final Comparator<Integer> comparator = (left, right) -> {
+            comparisons[0]++;
+            return left.compareTo(right);
+        };
+
+        assertEquals(7, N.lowerMedian(values, comparator));
+        assertEquals(7, N.lowerMedian(values, 2, 4096, comparator));
+        assertEquals(7, N.kthLargest(values, 2048, comparator));
+        assertEquals(7, N.kthLargest(values, 2, 4096, 19, comparator));
+        assertEquals(7, Iterables.lowerMedian(values, comparator).get());
+        assertEquals(7, Iterables.kthLargest(values, 3, comparator).get());
+        assertEquals(List.of(7, 7), N.top(values, 2, comparator));
+        assertEquals(List.of(7, 7), N.top(values, 2, 4096, 2, comparator, true));
+        assertEquals(8, comparisons[0]);
+
+        final Collection<Integer> nulls = ImmutableCollection.wrap(Collections.nCopies(10, null));
+        assertThrows(NullPointerException.class, () -> N.lowerMedian(nulls, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> N.kthLargest(nulls, 2, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> N.top(nulls, 3, Comparator.naturalOrder()));
+        final List<Integer> selected = N.top(nulls, 10, Comparator.naturalOrder());
+        selected.clear();
+        assertEquals(10, nulls.size());
+    }
+
+    @Test
+    public void wrappedMultisetsDistinguishSaturatedSizeFromAnExplicitRange() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", Integer.MAX_VALUE);
+        counts.add("z", Integer.MAX_VALUE);
+        counts.add("m");
+        final Collection<String> values = ImmutableCollection.wrap(counts);
+
+        assertEquals("m", N.lowerMedian(values));
+        assertEquals("a", N.lowerMedian(values, 0, Integer.MAX_VALUE));
+        assertEquals("z", N.kthLargest(values, Integer.MAX_VALUE));
+        assertEquals("a", N.kthLargest(values, 0, Integer.MAX_VALUE, 1));
+        assertEquals(List.of("z", "z"), N.top(values, 2));
+        assertEquals(List.of("a", "a"), N.top(values, 0, Integer.MAX_VALUE, 2, true));
+        assertEquals("m", Iterables.lowerMedian(values).get());
+        assertEquals("z", Iterables.kthLargest(values, 1).get());
+    }
 
     @Test
     public void testKthLargestComparableTreatsNullAsSmallest() {

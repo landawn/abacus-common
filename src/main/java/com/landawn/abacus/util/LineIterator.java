@@ -28,122 +28,92 @@ import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * An Iterator over the lines in a {@code Reader}.
+ * An iterator over the lines of a {@link Reader}. Each call to {@link #next()} returns
+ * one line without its line terminator. Traversal is stateful and is not thread-safe.
+ * Calling {@link #remove()} throws {@link UnsupportedOperationException}.
  *
- * <p>{@code LineIterator} holds a reference to an open {@code Reader}.
- * When you have finished with the iterator, you should close the reader
- * to free internal resources. This can be done by closing the reader directly,
- * by calling {@link #close()} on the iterator, by closing the {@link #stream()} built from it,
- * or by passing the iterator to {@link IOUtil#closeQuietly(AutoCloseable)}.
- * The iterator is stateful and is not safe for concurrent traversal without external synchronization.</p>
+ * <p>Use try-with-resources to close the iterator or its {@link #stream()}.
+ * Reading to the end, including via {@link #count()} or {@link #toList()}, leaves
+ * the reader open. A failed read closes the reader and ends traversal.</p>
  *
- * <p><b>Reading every line does not close anything.</b> Reaching end-of-stream only marks the iterator
- * finished; the {@code Reader} stays open until one of the actions above is taken. Draining the iterator
- * with {@code toList()}, {@code count()} or a {@code while (hasNext())} loop therefore still leaves the
- * file handle open.</p>
- *
- * <p><b>Transformations do not carry the resource.</b> The inherited operations - {@link #filter},
- * {@link #map}, {@link #skip}, {@link #limit}, {@link #skipNulls}, {@link #distinct} and friends - return
- * a plain {@link ObjIterator}, which is <i>not</i> {@link AutoCloseable}. So a chain such as
- * {@code LineIterator.of(file).filter(..).toList()} leaves no way to release the reader, because the
- * {@code LineIterator} itself is never held by the caller. Either keep the {@code LineIterator} in a
- * try-with-resources and transform inside it, or start from {@link #stream()}, which does own this
- * iterator and closes it:</p>
- * <pre>{@code
- * // leaks the file handle - nothing here is closeable
- * List<String> bad = LineIterator.of(file).filter(l -> l.contains("x")).toList();
- *
- * // either hold the iterator ...
- * try (LineIterator it = LineIterator.of(file, StandardCharsets.UTF_8)) {
- *     List<String> good = it.filter(l -> l.contains("x")).toList();
- * }
- *
- * // ... or let the stream own it
- * try (Stream<String> lines = LineIterator.of(file, StandardCharsets.UTF_8).stream()) {
- *     List<String> alsoGood = lines.filter(l -> l.contains("x")).toList();
- * }
- * }</pre>
- *
- * <p>The recommended usage pattern is:</p>
- * <pre>{@code
- * try(LineIterator it = LineIterator.of(file, StandardCharsets.UTF_8)) {
- *   while (it.hasNext()) {
- *     String line = it.next();
- *     // do something with line
- *   }
- * }
- * }</pre>
+ * <p>Inherited views such as {@link #filter}, {@link #map}, {@link #skip}, and {@link #limit}
+ * share the cursor but do not own the reader. Keep the original iterator in scope
+ * while using those views, or call {@code stream()} on the original iterator first.</p>
  *
  * <p>This class was copied from Apache Commons IO and may be modified.</p>
  *
- * @see java.io.BufferedReader
+ * <p><b>Usage Examples:</b></p>
+ * <pre>{@code
+ * File file = new File("data.txt");
+ * try (LineIterator lines = LineIterator.of(file)) {
+ *     List<String> matches = lines.filter(line -> line.contains("keyword")).toList();
+ * }
+ *
+ * try (Stream<String> lines = LineIterator.of(file).stream()) {
+ *     lines.limit(5).forEach(System.out::println);
+ * }
+ * }</pre>
+ *
+ * @see ObjIterator
+ * @see BufferedReader
+ * @see #close()
  */
 public final class LineIterator extends ObjIterator<String> implements AutoCloseable {
     // N.B. This class deliberately does not implement Iterable, see https://issues.apache.org/jira/browse/IO-181
 
-    private final BufferedReader br;
+    private Reader owned;
+    private BufferedReader br;
     private String cachedLine;
-    /** A flag indicating if the iterator has been fully read. */
-    private boolean finished = false;
-
-    private boolean isClosed = false;
+    // EOF ends traversal while leaving the reader open. Only close or a failed read detaches it.
+    private boolean finished;
+    private Thread reading;
 
     /**
-     * Constructs an iterator of the lines for a {@code Reader}.
-     *
-     * <p>The reader will be wrapped in a {@link BufferedReader} if it's not already one.
-     * This constructor does not close the reader automatically; it is the caller's
-     * responsibility to close the reader or call {@link #close()} on this iterator
-     * to release resources.</p>
+     * Constructs an iterator over the lines of the supplied {@link Reader}.
+     * The iterator buffers the reader unless it is already a {@link BufferedReader}.
+     * Use try-with-resources to close the iterator and the underlying reader.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Reader reader = new FileReader("data.txt");
-     * try (LineIterator it = new LineIterator(reader)) {
-     *     while (it.hasNext()) {
-     *         System.out.println(it.next());
-     *     }
+     * Reader reader = new StringReader("first\nsecond");
+     * try (LineIterator lines = new LineIterator(reader)) {
+     *     lines.forEachRemaining(System.out::println);
      * }
      * }</pre>
      *
-     * @param reader the {@code Reader} to read from, must not be null
-     * @throws IllegalArgumentException if the reader is null.
+     * @param reader the reader to read
+     * @throws IllegalArgumentException if {@code reader} is {@code null}
+     * @see #of(Reader)
      */
     public LineIterator(final Reader reader) throws IllegalArgumentException {
-        N.checkArgNotNull(reader, cs.reader);
+        this(reader, true);
+    }
 
-        if (reader instanceof BufferedReader) {
-            br = (BufferedReader) reader;
-        } else {
-            br = new BufferedReader(reader);
-        }
+    // IOUtil.forEachLine borrows the reader. Reuse a caller's buffer directly and release
+    // the reference on failure without closing the reader or allocating a forwarding wrapper.
+    LineIterator(final Reader reader, final boolean closeReader) throws IllegalArgumentException {
+        N.checkArgNotNull(reader, cs.reader);
+        owned = closeReader ? reader : null;
+        br = reader instanceof BufferedReader buffered ? buffered : new BufferedReader(reader);
     }
 
     /**
-     * Returns an Iterator for the lines in a {@code File} using the library default UTF-8 encoding.
-     *
-     * <p>This method opens an {@code InputStream} for the file and wraps it in a {@code Reader}
-     * using UTF-8. When you have finished with the iterator,
-     * you should close it to free internal resources. This can be done by calling the
-     * {@link #close()} method or by using try-with-resources.</p>
+     * Returns an iterator over the lines of the supplied {@link File} using UTF-8.
+     * The file is opened immediately. If initialization fails, the opened reader is closed.
+     * Use try-with-resources to close the iterator and the underlying file.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (LineIterator it = LineIterator.of(new File("data.txt"))) {
-     *     while (it.hasNext()) {
-     *         String line = it.next();
-     *         // do something with line
-     *     }
+     * File file = new File("data.txt");
+     * try (LineIterator lines = LineIterator.of(file)) {
+     *     lines.forEachRemaining(System.out::println);
      * }
      * }</pre>
      *
-     * <p>If an exception occurs during the creation of the iterator, the underlying stream
-     * is automatically closed.</p>
-     *
-     * @param file the file to open for input, must not be {@code null}
-     * @return an Iterator of the lines in the file, never {@code null}
-     * @throws IllegalArgumentException if {@code file} is {@code null} or denotes a directory.
-     * @throws UncheckedIOException in case of an I/O error (e.g., file not found or cannot be read)
+     * @param file the file to read
+     * @return an iterator over the lines of the file
+     * @throws IllegalArgumentException if {@code file} is {@code null} or {@code file} denotes a directory
+     * @throws UncheckedIOException if the file cannot be opened
      * @see #of(File, Charset)
      */
     public static LineIterator of(final File file) throws IllegalArgumentException, UncheckedIOException {
@@ -151,73 +121,54 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     }
 
     /**
-     * Returns an Iterator for the lines in a {@code File} using the specified character encoding.
-     *
-     * <p>This method opens an {@code InputStream} for the file and wraps it in a {@code Reader}
-     * using the specified character encoding. When you have finished with the iterator,
-     * you should close it to free internal resources. This can be done by calling the
-     * {@link #close()} method or by using try-with-resources.</p>
+     * Returns an iterator over the lines of the supplied {@link File} using the specified charset.
+     * The file is opened immediately. If initialization fails, the opened reader is closed.
+     * Use try-with-resources to close the iterator and the underlying file.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (LineIterator it = LineIterator.of(new File("data.txt"), StandardCharsets.UTF_8)) {
-     *     it.forEachRemaining(line -> processLine(line));
+     * File file = new File("data.txt");
+     * try (LineIterator lines = LineIterator.of(file, StandardCharsets.UTF_8)) {
+     *     lines.forEachRemaining(System.out::println);
      * }
      * }</pre>
      *
-     * <p>If an exception occurs during the creation of the iterator, the underlying stream
-     * is automatically closed to prevent resource leaks.</p>
-     *
-     * @param file the file to open for input; must not be {@code null}
-     * @param encoding the character encoding to use; must not be {@code null}
-     * @return an Iterator of the lines in the file, never {@code null}
-     * @throws IllegalArgumentException if {@code file} or {@code encoding} is {@code null}, or {@code file} denotes a directory.
-     * @throws UncheckedIOException in case of an I/O error (e.g., file not found or cannot be read)
+     * @param file the file to read
+     * @param encoding the charset used to decode the input
+     * @return an iterator over the lines of the file
+     * @throws IllegalArgumentException if {@code file} or {@code encoding} is {@code null} or {@code file} denotes a directory
+     * @throws UncheckedIOException if the file cannot be opened
      * @see #of(File)
      */
     public static LineIterator of(final File file, final Charset encoding) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(file, cs.file);
         N.checkArgNotNull(encoding, cs.encoding);
 
-        Reader reader = null;
-        boolean noException = false;
-
+        final Reader reader = IOUtil.newFileReader(file, encoding);
         try {
-            reader = IOUtil.newFileReader(file, encoding);
-
-            final LineIterator iter = of(reader);
-
-            noException = true;
-
-            return iter;
-        } finally {
-            if (!noException && reader != null) {
-                IOUtil.closeQuietly(reader);
-            }
+            return of(reader);
+        } catch (final Throwable failure) {
+            IOUtil.closeSuppressing(reader, failure);
+            throw failure;
         }
     }
 
     /**
-     * Returns an Iterator for the lines in an {@code InputStream}, using the library default
-     * UTF-8 encoding.
-     *
-     * <p>{@code LineIterator} holds a reference to the open {@code InputStream} specified here.
-     * When you have finished with the iterator, you should close it to free internal resources.
-     * This can be done by calling {@link #close()} or by using try-with-resources.
-     * Note that closing the iterator will also close the underlying input stream.</p>
+     * Returns an iterator over the lines of the supplied {@link InputStream} using UTF-8.
+     * The iterator reads from the current position of the input stream.
+     * Use try-with-resources to close the iterator and the underlying input stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (LineIterator lines = LineIterator.of(inputStream)) {
-     *     while (lines.hasNext()) {
-     *         processLine(lines.next());
-     *     }
+     * InputStream input = new ByteArrayInputStream("first\nsecond".getBytes(StandardCharsets.UTF_8));
+     * try (LineIterator lines = LineIterator.of(input)) {
+     *     lines.forEachRemaining(System.out::println);
      * }
      * }</pre>
      *
-     * @param input the {@code InputStream} to read from, must not be null
-     * @return an Iterator of the lines in the input stream, never null
-     * @throws IllegalArgumentException if {@code input} is {@code null}.
+     * @param input the input stream to read
+     * @return an iterator over the lines of the input stream
+     * @throws IllegalArgumentException if {@code input} is {@code null}
      * @see #of(InputStream, Charset)
      */
     public static LineIterator of(final InputStream input) throws IllegalArgumentException {
@@ -225,25 +176,22 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     }
 
     /**
-     * Returns an Iterator for the lines in an {@code InputStream}, using the specified
-     * character encoding.
-     *
-     * <p>{@code LineIterator} holds a reference to the open {@code InputStream} specified here.
-     * When you have finished with the iterator, you should close it to free internal resources.
-     * This can be done by calling {@link #close()} or by using try-with-resources.
-     * Note that closing the iterator will also close the underlying input stream.</p>
+     * Returns an iterator over the lines of the supplied {@link InputStream} using the specified charset.
+     * The iterator reads from the current position of the input stream.
+     * Use try-with-resources to close the iterator and the underlying input stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (LineIterator it = LineIterator.of(inputStream, StandardCharsets.UTF_8)) {
-     *     it.stream().forEach(line -> processLine(line));
+     * InputStream input = new ByteArrayInputStream("first\nsecond".getBytes(StandardCharsets.UTF_8));
+     * try (LineIterator lines = LineIterator.of(input, StandardCharsets.UTF_8)) {
+     *     lines.forEachRemaining(System.out::println);
      * }
      * }</pre>
      *
-     * @param input the {@code InputStream} to read from; must not be {@code null}
-     * @param encoding the character encoding to use; must not be {@code null}
-     * @return an Iterator of the lines in the input stream, never {@code null}
-     * @throws IllegalArgumentException if {@code input} or {@code encoding} is {@code null}.
+     * @param input the input stream to read
+     * @param encoding the charset used to decode the input
+     * @return an iterator over the lines of the input stream
+     * @throws IllegalArgumentException if {@code input} or {@code encoding} is {@code null}
      * @see #of(InputStream)
      */
     public static LineIterator of(final InputStream input, final Charset encoding) throws IllegalArgumentException {
@@ -254,24 +202,21 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     }
 
     /**
-     * Returns an Iterator for the lines in a {@code Reader}.
-     *
-     * <p>{@code LineIterator} holds a reference to the open {@code Reader} specified here.
-     * When you have finished with the iterator, you should close it to free internal resources.
-     * This can be done by calling {@link #close()} or by using try-with-resources.
-     * Note that closing the iterator will also close the underlying reader.</p>
+     * Returns an iterator over the lines of the supplied {@link Reader}.
+     * The iterator buffers the reader unless it is already a {@link BufferedReader}.
+     * Use try-with-resources to close the iterator and the underlying reader.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * Reader reader = new StringReader("first\nsecond");
      * try (LineIterator lines = LineIterator.of(reader)) {
-     *     lines.stream().filter(line -> line.contains("keyword"))
-     *                   .forEach(System.out::println);
+     *     lines.forEachRemaining(System.out::println);
      * }
      * }</pre>
      *
-     * @param reader the {@code Reader} to read from, must not be null
-     * @return an Iterator of the lines in the reader, never null
-     * @throws IllegalArgumentException if the reader is null.
+     * @param reader the reader to read
+     * @return an iterator over the lines of the reader
+     * @throws IllegalArgumentException if {@code reader} is {@code null}
      * @see #LineIterator(Reader)
      */
     public static LineIterator of(final Reader reader) throws IllegalArgumentException {
@@ -281,85 +226,92 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     //-----------------------------------------------------------------------
 
     /**
-     * Indicates whether the {@code Reader} has more lines available to read.
+     * Returns whether another line is available. The first successful check buffers
+     * one line. Repeated checks leave that line available for {@link #next()}.
+     * Once this method returns {@code false}, the iterator stays exhausted.
      *
-     * <p>This method checks if there are more lines in the underlying reader by attempting
-     * to read the next line and caching it. If an {@code IOException} occurs during this
-     * operation, {@link #close()} will be automatically called on this instance to release
-     * resources, and the exception will be wrapped in an {@link UncheckedIOException}.
-     * Any failure escaping cleanup is suppressed on that wrapper.</p>
-     *
-     * <p>Once this method returns {@code false}, subsequent calls will continue to return
-     * {@code false}, and calls to {@link #next()} will throw {@link NoSuchElementException}.</p>
+     * <p>A failed read closes the reader and ends traversal. An {@link IOException}
+     * is wrapped in an {@link UncheckedIOException}. Unchecked failures propagate
+     * unchanged. A failure during cleanup is suppressed on the reported exception.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (LineIterator it = LineIterator.of(file)) {
-     *     while (it.hasNext()) {
-     *         String line = it.next();
-     *         // process line
-     *     }
+     * try (LineIterator lines = LineIterator.of(new StringReader("one\ntwo"))) {
+     *     lines.hasNext();   // true
+     *     lines.hasNext();   // true
+     *     lines.next();      // "one"
      * }
      * }</pre>
      *
-     * @return {@code true} if the reader has more lines, {@code false} if end of stream is reached
-     * @throws UncheckedIOException if reading the next line from the underlying reader fails
+     * @return {@code true} if a line is available, or {@code false} at end of input or after closing
+     * @throws UncheckedIOException if an I/O error occurs while reading the next line
+     * @throws IllegalStateException if the reader recursively tries to advance this iterator
      */
     @Override
     public boolean hasNext() throws UncheckedIOException {
         if (cachedLine != null) {
             return true;
-        } else if (finished) {
-            return false;
-        } else {
-            try {
-                cachedLine = br.readLine();
+        }
 
-                if (cachedLine == null) {
-                    finished = true;
-                    return false;
-                } else {
-                    return true;
-                }
-            } catch (final IOException ioe) {
-                final UncheckedIOException failure = new UncheckedIOException(ioe);
-                try {
-                    close();
-                } catch (final Throwable cleanupFailure) {
-                    // Keep the read failure primary even if cleanup itself fails.
-                    failure.addSuppressed(cleanupFailure);
-                }
-                throw failure;
+        if (finished) {
+            return false;
+        }
+
+        // A reader can call back before the line is cached. A nested prefetch would
+        // consume a second line and its cache entry would be overwritten on return.
+        if (reading != null) {
+            throw new IllegalStateException("Recursive traversal while reading a line");
+        }
+
+        reading = Thread.currentThread();
+        try {
+            final String line = br.readLine();
+
+            // A custom readLine() can close this iterator before returning a line.
+            if (finished) {
+                IOUtil.closeQuietly(detach());
+                return false;
             }
+            if (line == null) {
+                finished = true;
+                return false;
+            }
+
+            cachedLine = line;
+            return true;
+        } catch (final IOException ioe) {
+            // Detach before constructing the wrapper. A custom IOException.toString() can
+            // re-enter this iterator, and a failed read must never resume traversal.
+            final Reader reader = detach();
+            final UncheckedIOException failure = new UncheckedIOException(ioe);
+            IOUtil.closeSuppressing(reader, failure);
+            throw failure;
+        } catch (final Throwable failure) {
+            IOUtil.closeSuppressing(detach(), failure);
+            throw failure;
+        } finally {
+            reading = null;
         }
     }
 
     /**
-     * Returns the next line in the wrapped {@code Reader}.
-     *
-     * <p>This method retrieves the next line from the underlying reader. It returns the line
-     * that was previously cached by {@link #hasNext()}, or attempts to read a new line if
-     * {@code hasNext()} hasn't been called. The returned line does not include any
-     * line-termination characters (such as {@code \n} or {@code \r\n}).</p>
-     *
-     * <p>Calling {@link #hasNext()} first is not required, since this method invokes it
-     * internally; however, if no more lines are available a {@link NoSuchElementException}
-     * is thrown, so either guard the call with {@link #hasNext()} or be prepared to handle
-     * that exception.</p>
+     * Returns the next line without its line terminator and advances the cursor.
+     * This method uses the line cached by {@link #hasNext()} or reads the next line
+     * if none is cached. An empty line is returned as an empty string.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (LineIterator it = LineIterator.of(file)) {
-     *     while (it.hasNext()) {
-     *         String line = it.next();
-     *         System.out.println(line);
-     *     }
+     * try (LineIterator lines = LineIterator.of(new StringReader("one\n\ntwo"))) {
+     *     lines.next();   // "one"
+     *     lines.next();   // ""
+     *     lines.next();   // "two"
      * }
      * }</pre>
      *
-     * @return the next line from the input, never {@code null} (empty lines are returned as empty strings)
-     * @throws UncheckedIOException if reading the next line from the underlying reader fails
-     * @throws NoSuchElementException if there is no line to return (end of stream reached)
+     * @return the next line, never {@code null}
+     * @throws NoSuchElementException if no lines remain or the iterator is closed
+     * @throws UncheckedIOException if an I/O error occurs while reading the next line
+     * @throws IllegalStateException if the reader recursively tries to advance this iterator
      */
     @Override
     public String next() throws UncheckedIOException, NoSuchElementException {
@@ -372,33 +324,21 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     }
 
     /**
-     * Returns a {@link Stream} over the remaining lines that <b>owns this iterator</b>: closing the
-     * stream (or letting a terminal operation close it) also calls {@link #close()} on this iterator,
-     * releasing the underlying {@code Reader} and any file handle behind it.
+     * Returns a {@link Stream} over the remaining lines. The stream shares this
+     * iterator's cursor and closes the iterator and its reader when the stream closes.
      *
-     * <p>This overrides {@link ObjIterator#stream()}, whose stream would leave the reader open. Either of
-     * the following therefore releases the file; nesting both is harmless because {@code close()} is
-     * idempotent.</p>
-     *
-     * <p><b>API Note:</b> a terminal stream operation closes the stream, and therefore closes this
-     * iterator as well - even a short-circuiting one such as {@code stream().limit(5).count()}. Do not
-     * keep reading from this iterator directly after handing it to {@code stream()}; if you need to
-     * consume only part of the file and then continue with the iterator, iterate it directly instead.</p>
+     * <p>A terminal stream operation closes the stream, including when it stops early.
+     * To read a few lines and continue using this iterator, call {@link #next()} directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // the stream owns the iterator
-     * try (Stream<String> lines = LineIterator.of(file, StandardCharsets.UTF_8).stream()) {
+     * File file = new File("data.txt");
+     * try (Stream<String> lines = LineIterator.of(file).stream()) {
      *     lines.filter(line -> line.contains("keyword")).forEach(System.out::println);
-     * }
-     *
-     * // or keep owning the iterator yourself
-     * try (LineIterator it = LineIterator.of(file, StandardCharsets.UTF_8)) {
-     *     it.stream().forEach(System.out::println);
      * }
      * }</pre>
      *
-     * @return a {@code Stream} of the remaining lines, whose {@code close()} closes this iterator
+     * @return a stream that closes this iterator on close
      * @see #close()
      */
     @Override
@@ -410,48 +350,40 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     }
 
     /**
-     * Closes the underlying {@code Reader} and releases all associated resources.
+     * Closes the reader and discards any cached line. Subsequent calls have no effect.
+     * After closing, {@link #hasNext()} returns {@code false} and {@link #next()} throws
+     * {@link NoSuchElementException}.
      *
-     * <p>This method closes the {@link BufferedReader} that wraps the underlying reader,
-     * which in turn closes the original reader and any associated input streams or files.
-     * After calling this method, the iterator becomes unusable - {@link #hasNext()} will
-     * return {@code false} and {@link #next()} will throw {@link NoSuchElementException}.</p>
-     *
-     * <p>This method is useful if you only want to process the first few lines of a larger
-     * file and want to release resources early. If you do not close the iterator explicitly,
-     * the {@code Reader} remains open, potentially causing resource leaks.</p>
-     *
-     * <p>This method can safely be called multiple times; subsequent calls have no effect.</p>
-     *
-     * <p>Although {@code close()} is {@code synchronized}, {@link #hasNext()} and {@link #next()}
-     * are not, and the internal state is not {@code volatile}. This class is therefore
-     * <b>not</b> thread-safe: {@code close()} is intended to be called from the same thread
-     * that performs the iteration (for example in a {@code finally} block or via
-     * try-with-resources), not concurrently from another thread while iteration is in progress.</p>
+     * <p>Close the iterator on the thread reading it. If a reader callback closes the iterator
+     * during a read, the reader is closed when that read finishes and the line is discarded.
+     * Explicit close logs and ignores any {@link Exception} thrown by the reader's close method.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LineIterator it = LineIterator.of(largeFile);
+     * LineIterator lines = LineIterator.of(new StringReader("one\ntwo"));
      * try {
-     *     // Process only first 100 lines
-     *     for (int i = 0; i < 100 && it.hasNext(); i++) {
-     *         processLine(it.next());
-     *     }
+     *     System.out.println(lines.next());
      * } finally {
-     *     it.close();   // Important to close to release resources
+     *     lines.close();
      * }
      * }</pre>
-     *
      */
     @Override
-    public synchronized void close() {
-        if (isClosed) {
+    public void close() {
+        if (InternalUtil.deferBufferedClose(owned, reading)) {
+            finished = true;
             return;
         }
+        IOUtil.closeQuietly(detach());
+    }
 
-        isClosed = true;
+    // Always release buffered state. Only the owner receives the reader to close outside the monitor.
+    private synchronized Reader detach() {
+        final Reader reader = owned;
+        owned = null;
+        br = null;
         finished = true;
         cachedLine = null;
-        IOUtil.closeQuietly(br);
+        return reader;
     }
 }

@@ -31,7 +31,7 @@ import com.landawn.abacus.util.cs;
  * @see java.util.function.Predicate
  */
 @FunctionalInterface
-public interface ObjDoublePredicate<T> extends Throwables.ObjDoublePredicate<T, RuntimeException> { // NOSONAR //NOSONAR
+public interface ObjDoublePredicate<T> extends Throwables.ObjDoublePredicate<T, RuntimeException> { //NOSONAR
     /**
      * Evaluates this predicate on the given arguments.
      *
@@ -54,10 +54,11 @@ public interface ObjDoublePredicate<T> extends Throwables.ObjDoublePredicate<T, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjDoublePredicate<Product> isPriceAbove = (product, threshold) ->
-     *     product.getPrice() > threshold;
-     * ObjDoublePredicate<Product> isPriceNotAbove = isPriceAbove.negate();
-     * // isPriceNotAbove tests !(price > threshold), which is also true if either value is NaN.
+     * record Product(double price) {}
+     * ObjDoublePredicate<Product> above = (product, limit) -> product.price() > limit;
+     * ObjDoublePredicate<Product> notAbove = above.negate();
+     * notAbove.test(new Product(8.0), 10.0);          // true
+     * notAbove.test(new Product(Double.NaN), 10.0);   // true because NaN > 10.0 is false
      * }</pre>
      *
      * @return a predicate that represents the logical negation of this predicate
@@ -78,13 +79,10 @@ public interface ObjDoublePredicate<T> extends Throwables.ObjDoublePredicate<T, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjDoublePredicate<Product> isPriceInRange = (product, max) ->
-     *     product.getPrice() >= 0 && product.getPrice() <= max;
-     * ObjDoublePredicate<Product> isAvailable = (product, ignored) ->
-     *     product.isInStock();
-     *
-     * ObjDoublePredicate<Product> isAffordableAndAvailable =
-     *     isPriceInRange.and(isAvailable);
+     * record Product(double price, boolean inStock) {}
+     * ObjDoublePredicate<Product> affordable = (product, max) -> product.price() >= 0 && product.price() <= max;
+     * ObjDoublePredicate<Product> available = (product, ignored) -> product.inStock();
+     * affordable.and(available).test(new Product(8.0, true), 10.0);   // true
      * }</pre>
      *
      * @param other a predicate that will be logically-ANDed with this predicate.
@@ -110,13 +108,10 @@ public interface ObjDoublePredicate<T> extends Throwables.ObjDoublePredicate<T, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjDoublePredicate<Product> isCheap = (product, threshold) ->
-     *     product.getPrice() < threshold;
-     * ObjDoublePredicate<Product> isOnSale = (product, ignored) ->
-     *     product.hasDiscount();
-     *
-     * ObjDoublePredicate<Product> isGoodDeal =
-     *     isCheap.or(isOnSale);
+     * record Product(double price, boolean onSale) {}
+     * ObjDoublePredicate<Product> cheap = (product, limit) -> product.price() < limit;
+     * ObjDoublePredicate<Product> discounted = (product, ignored) -> product.onSale();
+     * cheap.or(discounted).test(new Product(12.0, true), 10.0);   // true
      * }</pre>
      *
      * @param other a predicate that will be logically-ORed with this predicate.

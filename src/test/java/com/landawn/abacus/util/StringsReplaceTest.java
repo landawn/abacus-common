@@ -1,11 +1,7 @@
 package com.landawn.abacus.util;
 
-import static com.landawn.abacus.util.Strings.findFirstDouble;
 import static com.landawn.abacus.util.Strings.join;
 import static com.landawn.abacus.util.Strings.replaceFirstDouble;
-import static com.landawn.abacus.util.Strings.substringAfter;
-import static com.landawn.abacus.util.Strings.substringBefore;
-import static com.landawn.abacus.util.Strings.substringBetween;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;

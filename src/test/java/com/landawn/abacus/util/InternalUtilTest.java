@@ -1,23 +1,35 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.Writer;
 import java.lang.ProcessBuilder.Redirect;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 
 /**
  * Tests for {@link InternalUtil} — its members are deprecated/internal, but the helpers are
@@ -25,6 +37,255 @@ import com.landawn.abacus.TestBase;
  */
 @SuppressWarnings("deprecation")
 public class InternalUtilTest extends TestBase {
+
+    @Test
+    public void countAppliesTheSkipAndLimitBeforeCheckingForOverflow() {
+        final long max = Long.MAX_VALUE;
+        final BigInteger aboveMax = BigInteger.ONE.shiftLeft(63);
+        assertEquals(0, InternalUtil.countAfterSkipping(BigInteger.TEN, max, max));
+        assertEquals(4, InternalUtil.countAfterSkipping(BigInteger.TEN, 1, 4));
+        assertEquals(max, InternalUtil.countAfterSkipping(aboveMax, 1, max));
+        assertEquals(1, InternalUtil.countAfterSkipping(aboveMax, max, max));
+        assertEquals(5, InternalUtil.countAfterSkipping(aboveMax.shiftLeft(1), max, 5));
+        assertThrows(ArithmeticException.class, () -> InternalUtil.countAfterSkipping(aboveMax.shiftLeft(1), max, max));
+    }
+
+    @Test
+    public void checkedPrintDestinationsRespectOwnershipAndReportCloseErrors() throws IOException {
+        final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream() {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("failed to close bytes");
+            }
+        };
+        final java.io.StringWriter chars = new java.io.StringWriter() {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("failed to close text");
+            }
+        };
+        assertSame(bytes, InternalUtil.checkedOutput(bytes, true));
+        assertSame(chars, InternalUtil.checkedOutput(chars, false));
+
+        final PrintStream stream = new PrintStream(bytes, false, StandardCharsets.UTF_8);
+        final PrintWriter writer = new PrintWriter(chars);
+        try (OutputStream borrowedStream = InternalUtil.checkedOutput(stream);
+             Writer borrowedWriter = InternalUtil.checkedOutput(writer)) {
+            borrowedStream.write('a');
+            borrowedWriter.write('a');
+            borrowedStream.flush();
+            borrowedWriter.flush();
+        }
+
+        final OutputStream ownedStream = InternalUtil.checkedOutput(stream, true);
+        final Writer ownedWriter = InternalUtil.checkedOutput(writer, true);
+        ownedStream.write('b');
+        ownedWriter.write('b');
+        assertEquals("ab", bytes.toString(StandardCharsets.UTF_8));
+        assertEquals("ab", chars.toString());
+        assertThrows(UncheckedIOException.class, ownedStream::close);
+        assertThrows(UncheckedIOException.class, ownedWriter::close);
+    }
+
+    @Test
+    public void concatSourcesSnapshotWithoutOpeningOrExpandingTheInputs() {
+        final List<String> inputs = new ArrayList<>(List.of("a", "a", "b"));
+        final InternalUtil.ConcatSources<String> snapshot = new InternalUtil.ConcatSources<>(inputs);
+        inputs.clear();
+        assertEquals(List.of("a", "a", "b"), snapshot);
+        assertFalse(snapshot.hasRepetitions());
+        assertThrows(UnsupportedOperationException.class, () -> snapshot.set(0, "c"));
+        assertEquals("a", snapshot.take());
+        assertNull(snapshot.get(0));
+        assertEquals("a", snapshot.take());
+        assertEquals("b", snapshot.take());
+        assertFalse(snapshot.hasInput());
+        assertThrows(java.util.NoSuchElementException.class, snapshot::take);
+
+        final InternalUtil.ConcatSources<String> repeated = new InternalUtil.ConcatSources<>(
+                ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, "b")));
+        assertEquals(1, repeated.size());
+        assertTrue(repeated.hasRepetitions());
+        assertEquals(Integer.MAX_VALUE, repeated.outstanding(0));
+        assertEquals("b", repeated.take());
+        assertEquals(Integer.MAX_VALUE - 1, repeated.outstanding(0));
+        assertTrue(repeated.hasInput());
+
+        assertFalse(new InternalUtil.ConcatSources<>(Collections.nCopies(0, "empty")).hasInput());
+        assertFalse(new InternalUtil.ConcatSources<>(Collections.nCopies(Integer.MAX_VALUE, null)).hasInput());
+        assertThrows(NullPointerException.class, () -> new InternalUtil.ConcatSources<>(null));
+        // A subclass may change traversal and must be snapshotted through its public collection contract.
+        assertEquals(2, new InternalUtil.ConcatSources<>(new ImmutableCollection<>(Collections.nCopies(2, "a")) {
+        }).size());
+    }
+
+    @Test
+    public void releasingPartOfARepeatedInputDoesNotChangeTheNextRun() {
+        final Multiset<String> inputs = new Multiset<>(java.util.LinkedHashMap.class);
+        inputs.add("a", Integer.MAX_VALUE);
+        inputs.add("b", 2);
+        final InternalUtil.ConcatSources<String> snapshot = new InternalUtil.ConcatSources<>(inputs);
+        final int active = snapshot.claimSlot();
+        assertEquals("a", snapshot.releaseAll(active));
+        assertNull(snapshot.releaseAll(active));
+        assertEquals(0, snapshot.outstanding(active));
+        assertNull(snapshot.take());
+        assertEquals("b", snapshot.take());
+        assertEquals("b", snapshot.take());
+        assertFalse(snapshot.hasInput());
+        assertNull(snapshot.releaseAll(1));
+        assertThrows(IndexOutOfBoundsException.class, () -> snapshot.releaseAll(2));
+    }
+
+    @Test
+    public void runSnapshotRetainsSeparateIdentityKeysAndCountsWhenTheMapShrinks() {
+        final String first = new String("same");
+        final String second = new String("same");
+        final Multiset<String> occurrences = new Multiset<>(java.util.IdentityHashMap.class);
+        occurrences.add(first, 1);
+        occurrences.add(second, Integer.MAX_VALUE);
+        final InternalUtil.RunSnapshot<String> runs = InternalUtil.RunSnapshot.compact(ImmutableCollection.wrap(occurrences));
+        occurrences.clear();
+        assertEquals(2, runs.size());
+        for (int i = 0; i < runs.size(); i++) {
+            assertEquals(runs.get(i) == first ? 1 : Integer.MAX_VALUE, runs.count(i));
+        }
+
+        class ShrinkingMap extends java.util.LinkedHashMap<String, MutableInt> {
+            boolean armed;
+
+            @Override
+            public java.util.Set<java.util.Map.Entry<String, MutableInt>> entrySet() {
+                if (armed) {
+                    armed = false;
+                    remove("removed");
+                }
+                return super.entrySet();
+            }
+        }
+        final ShrinkingMap backing = new ShrinkingMap();
+        final Multiset<String> mutable = new Multiset<>(backing);
+        mutable.add(first, 3);
+        mutable.add("removed");
+        backing.armed = true;
+        final InternalUtil.ConcatSources<String> snapshot = new InternalUtil.ConcatSources<>(mutable);
+        assertEquals(1, snapshot.size());
+        assertEquals(3, snapshot.outstanding(0));
+        assertSame(first, snapshot.take());
+        assertSame(first, snapshot.take());
+        assertSame(first, snapshot.take());
+        assertFalse(snapshot.hasInput());
+    }
+
+    @Test
+    public void concatSourcesHoldEachRunUntilAllNestedClaimsAreReleased() {
+        final Multiset<String> inputs = new Multiset<>(java.util.LinkedHashMap.class);
+        inputs.add("a", 3);
+        inputs.add(null, 2);
+        inputs.add("b");
+        final InternalUtil.ConcatSources<String> snapshot = new InternalUtil.ConcatSources<>(ImmutableCollection.wrap(inputs));
+        inputs.clear();
+
+        assertEquals(3, snapshot.size());
+        assertTrue(snapshot.hasRepetitions());
+        final int outer = snapshot.claimSlot();
+        assertEquals(0, outer);
+        assertEquals(3, snapshot.outstanding(outer));
+        assertEquals("a", snapshot.take());
+        assertEquals(2, snapshot.outstanding(outer));
+        assertEquals("a", snapshot.take());
+        assertEquals(1, snapshot.outstanding(outer));
+        assertEquals(0, snapshot.outstanding(1));
+        assertNull(snapshot.take());
+        assertEquals("b", snapshot.take());
+        assertFalse(snapshot.hasInput());
+        assertEquals("a", snapshot.get(outer));
+        snapshot.release(outer);
+        assertEquals(0, snapshot.outstanding(outer));
+        assertNull(snapshot.get(outer));
+        assertThrows(java.util.NoSuchElementException.class, snapshot::claimSlot);
+    }
+
+    @Test
+    public void symmetricDifferenceBuffersRunsThroughPlainImmutableViews() {
+        final String value = new String("kept");
+        final Multiset<String> multiset = new Multiset<>();
+        multiset.add(value, 4096);
+
+        for (final ImmutableCollection<String> right : List.of(ImmutableCollection.wrap(Collections.nCopies(4096, value)),
+                ImmutableCollection.wrap(multiset))) {
+            final InternalUtil.SymmetricDifferenceIterator<String, RuntimeException> cursor = new InternalUtil.SymmetricDifferenceIterator<>(
+                    Throwables.Iterator.of(new String("kept")), right, new Multiset<>(right), () -> false);
+            assertTrue(cursor.hasNext());
+            assertEquals(4094, cursor.skipBuffered(4094));
+            assertSame(value, cursor.next());
+            assertEquals(0, cursor.count());
+        }
+    }
+
+    @Test
+    public void topCandidatesMatchPriorityQueueComparisonOrderAndObjectIdentity() {
+        record Item(int id, int rank) {
+        }
+        record Box(Item value) {
+        }
+
+        final Comparator<Item> order = Comparator.nullsFirst((a, b) -> a.rank() == b.rank() ? 0 : a.rank() < b.rank() ? Integer.MIN_VALUE : Integer.MAX_VALUE);
+        for (final int limit : new int[] { 1, 3, 7, 16, 31, Integer.MAX_VALUE }) {
+            final List<Item> expectedCalls = new ArrayList<>();
+            final List<Item> actualCalls = new ArrayList<>();
+            final Comparator<Item> expectedOrder = (a, b) -> {
+                expectedCalls.add(a);
+                expectedCalls.add(b);
+                return order.compare(a, b);
+            };
+            final PriorityQueue<Box> expected = new PriorityQueue<>((a, b) -> expectedOrder.compare(a.value(), b.value()));
+            final Comparator<Item> actualOrder = (a, b) -> {
+                actualCalls.add(a);
+                actualCalls.add(b);
+                return order.compare(a, b);
+            };
+            final InternalUtil.TopCandidates<Item> selected = new InternalUtil.TopCandidates<>(limit, actualOrder);
+
+            for (int i = 0; i < 128; i++) {
+                final Item value = i % 23 == 0 ? null : new Item(i, (i * 17 + i / 5) % 29);
+                if (expected.size() < limit) {
+                    expected.offer(new Box(value));
+                } else if (expectedOrder.compare(value, expected.peek().value()) > 0) {
+                    expected.poll();
+                    expected.offer(new Box(value));
+                }
+                if (selected.size() < limit || actualOrder.compare(value, selected.get(0)) > 0) {
+                    selected.addSelected(value);
+                }
+            }
+
+            assertEquals(expectedCalls, actualCalls);
+            assertEquals(expected.size(), selected.size());
+            int i = 0;
+            for (final Box box : expected) {
+                assertSame(box.value(), selected.get(i++));
+            }
+
+            final Object[] transferred = selected.takeArray();
+            assertEquals(expected.size(), transferred.length);
+            assertEquals(0, selected.size());
+            assertThrows(IndexOutOfBoundsException.class, () -> selected.get(0));
+            final Item fresh = new Item(-1, -1);
+            selected.addSelected(fresh);
+            assertSame(fresh, selected.get(0));
+            i = 0;
+            for (final Box box : expected) {
+                assertSame(box.value(), transferred[i++]);
+            }
+        }
+    }
+
+    @Test
+    public void closeWaitRequiresAnOwnerThatCanFinishIt() {
+        assertThrows(IllegalArgumentException.class, () -> InternalUtil.newCloseWait(null, false));
+        assertThrows(IllegalArgumentException.class, () -> InternalUtil.newCloseWait(null, true));
+    }
 
     @Test
     public void testErrorMessages() {

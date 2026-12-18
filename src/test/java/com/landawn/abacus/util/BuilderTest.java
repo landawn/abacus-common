@@ -54,6 +54,24 @@ import com.landawn.abacus.util.function.TriFunction;
 public class BuilderTest extends BuilderTestSupport {
 
     @Test
+    public void testMapBuilderPreservesValueInstalledDuringSupplier() {
+        final Map<String, Integer> map = new HashMap<>();
+        Builder.of(map).putIfAbsentBySupplier("key", () -> {
+            map.put("key", 1);
+            return 2;
+        });
+        assertEquals(Map.of("key", 1), map);
+    }
+
+    @Test
+    public void testMapBuilderSelfCopyPreservesAccessOrder() {
+        final Map<String, Integer> map = new LinkedHashMap<>(4, 0.75f, true);
+        final var builder = Builder.of(map).put("first", 1).put("second", 2);
+        assertSame(builder, builder.putAll(map));
+        assertEquals(List.of("first", "second"), List.copyOf(map.keySet()));
+    }
+
+    @Test
     public void testAcceptApplyStream() {
         List<String> list = new ArrayList<>();
         Builder<List<String>> builder = Builder.of(list);
@@ -372,6 +390,22 @@ public class BuilderTest extends BuilderTestSupport {
         keys.add("a", 1_000_000_000);
         Builder.of(map).removeAll(keys);
         assertEquals(Map.of("b", 2), map);
+    }
+
+    @Test
+    public void mapBuilderSnapshotsCompactKeysWithoutExpandingOccurrences() {
+        final Map<String, Integer> map = new LinkedHashMap<>();
+        final var builder = Builder.of(map).put("a", 1).put("b", 2).put(null, 3);
+
+        assertSame(builder, builder.removeAll(Collections.nCopies(Integer.MAX_VALUE, "a")));
+        builder.removeAll(ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, null)));
+        assertEquals(Map.of("b", 2), map);
+
+        final Multiset<String> keys = new Multiset<>();
+        keys.add("b", Integer.MAX_VALUE);
+        keys.add("absent");
+        builder.removeAll(ImmutableCollection.wrap(keys));
+        assertTrue(map.isEmpty());
     }
 
     @Test

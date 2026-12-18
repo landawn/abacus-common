@@ -8,6 +8,7 @@ import java.net.InetSocketAddress;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
@@ -15,6 +16,47 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class AddrUtilTest extends TestBase {
+
+    @Test
+    void invalidFirstAddressDoesNotAllocateOrFormatTheEntireInput() {
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Collections.nCopies(Integer.MAX_VALUE, "missing-port")));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Collections.nCopies(Integer.MAX_VALUE, null)));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressListFromUrls(Collections.nCopies(Integer.MAX_VALUE, null)));
+
+        final List<String> servers = new ArrayList<>(List.of("[::1]", "unrelated:1234")) {
+            @Override
+            public String toString() {
+                throw new AssertionError("Address validation must not format the caller's collection");
+            }
+        };
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(servers));
+        assertTrue(error.getMessage().contains("[::1]"));
+        assertTrue(error.getMessage().contains("no port"));
+    }
+
+    @Test
+    public void testLargeSeparatorRuns() {
+        final String separators = ", \t\n".repeat(25000);
+        final String servers = "127.0.0.1:80" + separators + "[::1]:90";
+        assertEquals(List.of("127.0.0.1:80", "[::1]:90"), AddrUtil.getServerList(servers));
+        assertEquals(2, AddrUtil.getAddressList(servers).size());
+    }
+
+    @Test
+    public void testInvalidUrlDoesNotDiscloseCredentialsOrQuery() throws Exception {
+        for (final URL url : List.of(new URL("file:/private-value"), new URL("http://user:private-value@localhost:66000/?key=private-value"))) {
+            final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressFromUrl(url));
+            assertTrue(!error.getMessage().contains("private-value"));
+        }
+    }
+
+    @Test
+    public void testIpv4TailBoundaries() {
+        assertEquals(1234, AddrUtil.getAddressList("[1:2:3:4:5:6:192.0.2.255]:1234").get(0).getPort());
+        for (final String host : List.of("1:2:3:4:5:6:7:192.0.2.1", "1:2:3:4:5:6::192.0.2.1", "::abcd:192.0.2.256", "::abcd:192.00.2.1")) {
+            assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("[" + host + "]:1234"));
+        }
+    }
 
     @Test
     public void testGetServerList() {

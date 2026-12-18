@@ -60,10 +60,10 @@ public interface FloatBiFunction<R> extends Throwables.FloatBiFunction<R, Runtim
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Function that calculates the hypotenuse
-     * FloatBiFunction<Float> hypotenuse = (a, b) -> (float) Math.sqrt(a * a + b * b);
+     * FloatBiFunction<Float> hypotenuse = (a, b) -> (float) Math.hypot(a, b);
      *
      * // Function that formats the result
-     * Function<Float, String> formatter = h -> String.format("Hypotenuse: %.2f", h);
+     * Function<Float, String> formatter = h -> String.format(Locale.ROOT, "Hypotenuse: %.2f", h);
      *
      * // Composed function that calculates hypotenuse and formats it
      * FloatBiFunction<String> hypotenuseWithFormat = hypotenuse.andThen(formatter);

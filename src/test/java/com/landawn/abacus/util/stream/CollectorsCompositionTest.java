@@ -9,15 +9,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
-import java.util.stream.Collector.Characteristics;
 import java.util.stream.Collector;
+import java.util.stream.Collector.Characteristics;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -30,8 +29,8 @@ import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
-import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 
 /** Collectors composition contracts. */
 public class CollectorsCompositionTest extends CollectorsTestSupport {

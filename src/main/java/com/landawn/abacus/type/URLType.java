@@ -28,29 +28,13 @@ import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.Strings;
 
 /**
- * Type handler for {@link java.net.URL} instances.
- * <p>
- * This class provides conversion between URL objects and their string representations,
- * as well as database operations for storing and retrieving URL values via JDBC.
- * Unlike {@link URIType}, this handler works with URLs which require a valid protocol.
- * </p>
+ * Converts absolute URI text to {@link URL} values with a supported protocol.
+ * JDBC reads and writes use the driver's {@code getURL} and {@code setURL} methods.
  *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Get the URL type handler
- * Type<URL> type = TypeFactory.getType(URL.class);
- *
- * // Convert string to URL
+ * Type<URL> type = Type.of(URL.class);
  * URL url = type.valueOf("https://example.com/path");
- *
- * // Convert URL to string (external form)
- * String str = type.stringOf(url);
- *
- * // Use with PreparedStatement
- * type.set(preparedStatement, 1, url);
- *
- * // Retrieve from ResultSet
- * URL result = type.get(resultSet, "url_column");
+ * String text = type.stringOf(url);   // "https://example.com/path"
  * }</pre>
  *
  * @see java.net.URL
@@ -73,19 +57,9 @@ public class URLType extends AbstractType<URL> {
     }
 
     /**
-     * Returns the Class object representing the URL class.
-     * <p>
-     * This method returns {@code URL.class}, which is the Class object for the
-     * {@link java.net.URL} class that this URLType handles.
-     * </p>
+     * Returns the Java class handled by this type.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URL> type = TypeFactory.getType(URL.class);
-     * Class<URL> clazz = type.javaType();   // Returns URL.class
-     * }</pre>
-     *
-     * @return the Class object for URL.class
+     * @return {@code URL.class}
      */
     @Override
     public Class<URL> javaType() {
@@ -93,23 +67,9 @@ public class URLType extends AbstractType<URL> {
     }
 
     /**
-     * Converts a {@link URL} instance to its external string form (suitable for reconstructing a URL).
-     * <p>
-     * If the input URL is {@code null}, this method returns {@code null}.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URL> type = TypeFactory.getType(URL.class);
-     * URL url = type.valueOf("https://example.com/path");
-     * String str = type.stringOf(url);   // Returns "https://example.com/path"
-     * }</pre>
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Returns the URL's {@linkplain URL#toExternalForm() external form}. Some URL
+     * instances contain characters such as spaces that {@link #valueOf(String)}
+     * rejects when it parses an absolute URI.
      *
      * @param x the URL instance to convert to string
      * @return the external string representation of the URL, or {@code null} if the input is null
@@ -118,25 +78,12 @@ public class URLType extends AbstractType<URL> {
      */
     @Override
     public String stringOf(final URL x) {
-        return (x == null) ? null : x.toExternalForm();
+        return x == null ? null : x.toExternalForm();
     }
 
     /**
-     * Parses a string representation to create a URL instance.
-     * <p>
-     * This method creates a URL instance from the provided string by first creating a URI
-     * and then converting it to a URL. If the string is {@code null} or empty, this method returns {@code null}.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URL> type = TypeFactory.getType(URL.class);
-     * URL url = type.valueOf("https://example.com/path");   // Creates a URL
-     * }</pre>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * Parses an absolute URI with {@link URI#create(String)} and converts it
+     * to a URL with {@link URI#toURL()}.
      *
      * @param str the string to convert to a URL
      * @return a URL instance created from the string, or {@code null} if the string is {@code null} or empty
@@ -179,21 +126,7 @@ public class URLType extends AbstractType<URL> {
     }
 
     /**
-     * Retrieves a URL value from a ResultSet at the specified column index.
-     * <p>
-     * This method uses the ResultSet's {@code getURL} method to directly retrieve
-     * the URL value from the database.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URL> type = TypeFactory.getType(URL.class);
-     * try (ResultSet rs = statement.executeQuery("SELECT website FROM companies")) {
-     *     if (rs.next()) {
-     *         URL website = type.get(rs, 1);   // Get URL from first column
-     *     }
-     * }
-     * }</pre>
+     * Reads the column using {@link ResultSet#getURL(int)}.
      *
      * @param rs the ResultSet to read from
      * @param columnIndex the column index (1-based) of the URL value
@@ -207,21 +140,7 @@ public class URLType extends AbstractType<URL> {
     }
 
     /**
-     * Retrieves a URL value from a ResultSet using the specified column label.
-     * <p>
-     * This method uses the ResultSet's {@code getURL} method to directly retrieve
-     * the URL value from the database using the column name.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URL> type = TypeFactory.getType(URL.class);
-     * try (ResultSet rs = statement.executeQuery("SELECT website FROM companies")) {
-     *     if (rs.next()) {
-     *         URL website = type.get(rs, "website");   // Get URL by column name
-     *     }
-     * }
-     * }</pre>
+     * Reads the column using {@link ResultSet#getURL(String)}.
      *
      * @param rs the ResultSet to read from
      * @param columnName the label of the column containing the URL value
@@ -235,18 +154,7 @@ public class URLType extends AbstractType<URL> {
     }
 
     /**
-     * Sets a URL value in a PreparedStatement at the specified parameter index.
-     * <p>
-     * This method uses the PreparedStatement's {@code setURL} method to directly set
-     * the URL value. If the URL is {@code null}, a NULL value is set in the database.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URL> type = TypeFactory.getType(URL.class);
-     * PreparedStatement stmt = conn.prepareStatement("INSERT INTO companies (website) VALUES (?)");
-     * type.set(stmt, 1, type.valueOf("https://example.com"));   // Set URL at parameter index 1
-     * }</pre>
+     * Binds the URL using {@link PreparedStatement#setURL(int, URL)}.
      *
      * @param statement the PreparedStatement to set the value in
      * @param columnIndex the parameter index (1-based) where to set the URL value
@@ -260,18 +168,7 @@ public class URLType extends AbstractType<URL> {
     }
 
     /**
-     * Sets a URL value in a CallableStatement using the specified parameter name.
-     * <p>
-     * This method uses the CallableStatement's {@code setURL} method to directly set
-     * the URL value. If the URL is {@code null}, a NULL value is set in the database.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<URL> type = TypeFactory.getType(URL.class);
-     * CallableStatement stmt = conn.prepareCall("{call update_company(?)}");
-     * type.set(stmt, "website", type.valueOf("https://example.com"));   // Set URL by parameter name
-     * }</pre>
+     * Binds the URL using {@link CallableStatement#setURL(String, URL)}.
      *
      * @param statement the CallableStatement to set the value in
      * @param parameterName the name of the parameter where to set the URL value

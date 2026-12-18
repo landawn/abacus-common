@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,276 @@ import com.landawn.abacus.util.Difference.BeanDifference;
 import com.landawn.abacus.util.Difference.MapDifference;
 
 public class DifferenceTest extends DifferenceTestSupport {
+
+    @Test
+    public void compactDifferencesCheckAllThreeSizesBeforeExpansion() {
+        final List<String> repetitions = Collections.nCopies(Integer.MAX_VALUE, "a");
+        final Collection<String> wrapped = ImmutableCollection.wrap(repetitions);
+        assertThrows(ArithmeticException.class, () -> Difference.of(List.of(), wrapped));
+        assertThrows(ArithmeticException.class, () -> Difference.of(repetitions, List.of()));
+        assertThrows(ArithmeticException.class, () -> Difference.of(List.of("a"), wrapped));
+        assertThrows(ArithmeticException.class, () -> Difference.of(wrapped, List.of("a")));
+        assertThrows(ArithmeticException.class, () -> Difference.of(wrapped, repetitions));
+
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", Integer.MAX_VALUE - 10);
+        counts.add("b", 20);
+        final Collection<String> values = ImmutableCollection.wrap(counts);
+        assertThrows(IllegalStateException.class, () -> Difference.of(values, List.of()));
+        assertThrows(ArithmeticException.class, () -> Difference.of(values, values));
+        assertThrows(ArithmeticException.class, () -> Difference.of(values, List.of("b")));
+        assertThrows(ArithmeticException.class, () -> Difference.of(List.of("b"), values));
+
+        // The first two results would both fit. Only the last result overflows.
+        final Multiset<String> right = new Multiset<>(LinkedHashMap.class);
+        right.add("a", Integer.MAX_VALUE - 10);
+        right.add("c", Integer.MAX_VALUE);
+        assertThrows(ArithmeticException.class, () -> Difference.of(counts, right));
+    }
+
+    @Test
+    public void repeatedMatchesKeepLeftReferencesAndTheEarliestSurplusOnTheRight() {
+        final String leftKey = new String("key");
+        final String firstRight = new String("key");
+        final String lastRight = new String("key");
+        final Multiset<String> left = new Multiset<>(LinkedHashMap.class);
+        left.add(null, 2);
+        left.add(leftKey, 3);
+        left.add("other", 2);
+        final var result = Difference.of(ImmutableCollection.wrap(left), Arrays.asList(firstRight, "x", leftKey, null, leftKey, lastRight));
+        assertEquals(Arrays.asList(null, "key", "key", "key"), result.common());
+        assertSame(leftKey, result.common().getLast());
+        assertEquals(Arrays.asList(null, "other", "other"), result.onlyOnLeft());
+        assertEquals(List.of("key", "x"), result.onlyOnRight());
+        assertSame(firstRight, result.onlyOnRight().getFirst());
+
+        final var reversed = Difference.of(List.of(firstRight), ImmutableCollection.wrap(left));
+        assertEquals(Arrays.asList(null, null, "key", "key", "other", "other"), reversed.onlyOnRight());
+        assertSame(firstRight, reversed.common().getFirst());
+        assertSame(leftKey, reversed.onlyOnRight().get(2));
+        assertEquals(7, left.size());
+    }
+
+    @Test
+    public void oneSidedComparisonsReuseIndexedEncounterOrderAndValidateIds() {
+        class Counted<T> extends java.util.AbstractCollection<T> {
+            private final List<T> values;
+            private int traversals;
+            private int sizes;
+
+            Counted(final List<T> values) {
+                this.values = values;
+            }
+
+            @Override
+            public java.util.Iterator<T> iterator() {
+                traversals++;
+                return values.iterator();
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return values.isEmpty();
+            }
+
+            @Override
+            public int size() {
+                sizes++;
+                return values.size();
+            }
+        }
+
+        final var maps = new Counted<>(List.of(Map.of("id", 3), Map.of("id", 1)));
+        assertEquals(maps.values, MapDifference.of(maps, List.of(), m -> m.get("id")).onlyOnLeft());
+        assertEquals(1, maps.traversals);
+        assertThrows(IllegalStateException.class, () -> MapDifference.of(List.of(), maps, m -> 1));
+
+        final var bean = new NullPropBean("A", null, 1);
+        final var beans = new Counted<>(Arrays.asList(bean, null, new NullPropBean("B", null, 2)));
+        assertEquals(beans.values, BeanDifference.of(List.of(), beans, b -> b == null ? null : b.name).onlyOnRight());
+        // One pass checks the element types, the other extracts the IDs.
+        assertEquals(2, beans.traversals);
+        assertThrows(IllegalStateException.class, () -> BeanDifference.of(beans, List.of(), b -> 1));
+
+        final var keys = new Counted<>(List.of("name", "name", "score"));
+        assertEquals(Map.of("name", "A", "score", 1), BeanDifference.of(bean, bean, keys).common());
+        assertEquals(1, keys.sizes);
+        assertEquals(Map.of("name", "A"), MapDifference.of(Map.of("name", "A"), Map.of("name", "A"), keys).common());
+        assertEquals(2, keys.sizes);
+    }
+
+    @Test
+    public void equalPrimitiveInputsRetainIndependentCopiesAndLeftNanBits() {
+        final IntList numbers = IntList.of(5, 1, 2, 1);
+        final var same = Difference.of(numbers, numbers);
+        same.common().set(0, 7);
+        same.onlyOnLeft().add(42);
+        assertEquals(5, numbers.get(0));
+        assertTrue(same.onlyOnRight().isEmpty());
+        assertEquals(BooleanList.of(false), Difference.of(new boolean[] { false }, new boolean[] { false }).common());
+        assertEquals(CharList.of('x'), Difference.of(new char[] { 'x' }, new char[] { 'x' }).common());
+        assertEquals(ByteList.of((byte) 3), Difference.of(new byte[] { 3 }, new byte[] { 3 }).common());
+        assertEquals(ShortList.of((short) 7), Difference.of(new short[] { 7 }, new short[] { 7 }).common());
+        assertEquals(LongList.of(3L, 3L), Difference.of(new long[] { 3, 3 }, new long[] { 3, 3 }).common());
+        final float f = Float.intBitsToFloat(0x7fc00001);
+        final double d = Double.longBitsToDouble(0x7ff8000000000001L);
+        assertEquals(Float.floatToRawIntBits(f), Float.floatToRawIntBits(Difference.of(new float[] { f }, new float[] { Float.NaN }).common().get(0)));
+        assertEquals(Double.doubleToRawLongBits(d), Double.doubleToRawLongBits(Difference.of(new double[] { d }, new double[] { Double.NaN }).common().get(0)));
+        assertFalse(Difference.of(new float[] { 0f }, new float[] { -0f }).areEqual());
+        assertFalse(Difference.of(new double[] { 0d }, new double[] { -0d }).areEqual());
+    }
+
+    @Test
+    public void comparisonAcrossViewsDoesNotReorderAccessOrderedMap() {
+        final LinkedHashMap<String, Integer> values = new LinkedHashMap<>(8, 0.75f, true);
+        values.put("a", 1);
+        values.put(null, 2);
+        values.put("b", null);
+        values.put("c", 4);
+        final List<String> initial = new ArrayList<>(values.keySet());
+        final List<Map<String, Integer>> views = List.of(values, Collections.unmodifiableMap(values), ImmutableMap.wrap(values),
+                Collections.checkedMap(values, String.class, Integer.class), Collections.synchronizedMap(values), values.reversed(),
+                Collections.unmodifiableMap(values.reversed()));
+
+        for (final var first : views) {
+            for (final var second : views) {
+                final List<String> expected = new ArrayList<>(first.keySet());
+                expected.remove("c");
+                final List<String> visited = new ArrayList<>();
+                final var diff = MapDifference.ofByEntries(first, second, Arrays.asList(null, "a", "b"), (key, left, right) -> {
+                    visited.add(key);
+                    assertEquals(left, right);
+                    return !"b".equals(key);
+                });
+
+                assertEquals(expected, visited);
+                assertEquals(2, diff.common().size());
+                assertEquals(1, diff.common().get("a"));
+                assertEquals(2, diff.common().get(null));
+                assertEquals(Map.of("b", Pair.of(null, null)), diff.differentValues());
+                assertTrue(diff.onlyOnLeft().isEmpty());
+                assertTrue(diff.onlyOnRight().isEmpty());
+                assertEquals(initial, new ArrayList<>(values.keySet()));
+            }
+        }
+    }
+
+    @Test
+    public void comparisonsAcrossIndependentViewsKeepRightValueIdentity() {
+        final Map<String, String> first = Collections.unmodifiableMap(Map.of("a", new String("value")));
+        final Map<String, String> second = Collections.unmodifiableMap(Map.of("a", new String("value")));
+        final var diff = MapDifference.ofByEntries(first, second, (key, left, right) -> left == right);
+
+        assertFalse(diff.areEqual());
+        assertEquals(Map.of("a", Pair.of("value", "value")), diff.differentValues());
+    }
+
+    @Test
+    public void shortByteDifferencesKeepTheEarliestRightOccurrences() {
+        for (int length = 3; length <= 9; length++) {
+            final byte[] right = new byte[length];
+            right[0] = right[2] = Byte.MIN_VALUE;
+            right[1] = Byte.MAX_VALUE;
+            final var diff = Difference.of(new byte[] { 7, Byte.MIN_VALUE, 7 }, right);
+            assertEquals(ByteList.of(Byte.MIN_VALUE), diff.common());
+            assertEquals(ByteList.of((byte) 7, (byte) 7), diff.onlyOnLeft());
+            final byte[] extra = new byte[length - 1];
+            extra[0] = Byte.MIN_VALUE;
+            extra[1] = Byte.MAX_VALUE;
+            assertEquals(ByteList.of(extra), diff.onlyOnRight());
+        }
+    }
+
+    @Test
+    public void repeatedSelectionsDoNotReserveSpaceForEveryOccurrence() {
+        final List<String> names = Collections.nCopies(524_288, "name");
+        final NullPropBean bean = new NullPropBean("A", null, 1);
+        final Map<String, String> map = Map.of("name", "A");
+        final List<java.util.function.BooleanSupplier> comparisons = List.of(() -> BeanDifference.of(bean, bean, names).areEqual(),
+                () -> BeanDifference.of(List.of(bean), List.of(bean), names, item -> "1").areEqual(), () -> MapDifference.of(map, map, names).areEqual(),
+                () -> MapDifference.of(List.of(map), List.of(map), names, item -> "1").areEqual());
+        for (final var comparison : comparisons) {
+            assertTrue(comparison.getAsBoolean());
+            if (java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean mx && mx.isThreadAllocatedMemorySupported()
+                    && mx.isThreadAllocatedMemoryEnabled()) {
+                final long before = mx.getCurrentThreadAllocatedBytes();
+                assertTrue(comparison.getAsBoolean());
+                final long allocated = mx.getCurrentThreadAllocatedBytes() - before;
+                // Sizing by the full list length would reserve at least 4 MiB for a single key.
+                assertTrue(allocated < 1_000_000, "Allocated " + allocated + " bytes for a single selected key");
+            }
+        }
+    }
+
+    @Test
+    public void compactSelectionsVisitOneKeyButIdExtractionChecksEveryOccurrence() {
+        final NullPropBean bean = new NullPropBean("A", null, 1);
+        final Map<String, String> map = Map.of("name", "A");
+        final List<String> names = Collections.nCopies(Integer.MAX_VALUE, "name");
+        final List<String> visited = new ArrayList<>();
+        assertTrue(BeanDifference.ofByProps(bean, bean, names, (key, left, right) -> visited.add(key)).areEqual());
+        assertTrue(MapDifference.ofByEntries(map, map, names, (key, left, right) -> visited.add(key)).areEqual());
+        assertTrue(BeanDifference.of(List.of(bean), List.of(bean), names, value -> 1).areEqual());
+        assertEquals(List.of("name", "name"), visited);
+
+        final List<NullPropBean> beans = Collections.nCopies(Integer.MAX_VALUE, bean);
+        final List<Map<String, String>> maps = Collections.nCopies(Integer.MAX_VALUE, map);
+        for (final boolean empty : List.of(false, true)) {
+            final List<NullPropBean> otherBeans = empty ? List.of() : List.of(bean);
+            final List<Map<String, String>> otherMaps = empty ? List.of() : List.of(map);
+            assertThrows(IllegalStateException.class, () -> BeanDifference.of(beans, otherBeans, value -> 1));
+            assertThrows(IllegalStateException.class, () -> MapDifference.of(maps, otherMaps, value -> 1));
+        }
+
+        final int[] calls = { 0 };
+        final IllegalArgumentException failure = new IllegalArgumentException("third id");
+        final Function<Object, Integer> id = value -> {
+            if (++calls[0] == 3) {
+                throw failure;
+            }
+            return calls[0];
+        };
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> BeanDifference.of(beans, List.of(), id)));
+        calls[0] = 0;
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> MapDifference.of(maps, List.of(), id)));
+    }
+
+    @Test
+    public void selfComparisonDoesNotReorderAccessOrderedMap() {
+        final LinkedHashMap<String, Integer> values = new LinkedHashMap<>(4, 0.75f, true);
+        values.put("a", 1);
+        values.put("b", null);
+        values.put("c", 3);
+
+        assertTrue(MapDifference.of(values, values).areEqual());
+        final var selected = MapDifference.ofByEntries(values, values, List.of("a", "b"), (key, left, right) -> false);
+        assertEquals(List.of("a", "b"), List.copyOf(selected.differentValues().keySet()));
+        assertEquals(Pair.of(null, null), selected.differentValues().get("b"));
+        assertEquals(List.of("a", "b", "c"), List.copyOf(values.keySet()));
+    }
+
+    @Test
+    public void primitiveCounterReservesAnEmptySlotAtMaximumCapacity() {
+        final int maximum = 1 << 30;
+        assertEquals(maximum, Difference.nextCounterCapacity(maximum / 2, maximum / 4));
+        assertEquals(maximum, Difference.nextCounterCapacity(maximum, maximum / 2));
+        assertThrows(IllegalArgumentException.class, () -> Difference.nextCounterCapacity(maximum, maximum));
+    }
+
+    @Test
+    public void repeatedSelectionsUseDistinctNamesInEncounterOrder() {
+        final Multiset<String> names = new Multiset<>(LinkedHashMap.class);
+        names.add("email", 30_000);
+        names.add("name", 10_000);
+        final NullPropBean bean = new NullPropBean("A", null, 1);
+        final List<String> visited = new ArrayList<>();
+        final var result = BeanDifference.ofByProps(bean, bean, names, (name, left, right) -> visited.add(name));
+        assertEquals(List.of("email", "name"), visited);
+        assertEquals(visited, List.copyOf(result.common().keySet()));
+        assertEquals(visited, List.copyOf(BeanDifference.of(bean, null, names).onlyOnLeft().keySet()));
+        assertTrue(BeanDifference.of(List.of(bean), List.of(bean), names, item -> "1").areEqual());
+        assertTrue(MapDifference.of(Map.of("name", "A", "age", 42), Map.of("name", "A"), names).areEqual());
+    }
 
     @Test
     public void testBeanDifference_FuzzyPropertyNames() {

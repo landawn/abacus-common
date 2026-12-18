@@ -68,7 +68,7 @@ public interface IntBiPredicate extends Throwables.IntBiPredicate<RuntimeExcepti
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IntBiPredicate sumGreaterThan10 = (a, b) -> a + b > 10;
+     * IntBiPredicate sumGreaterThan10 = (a, b) -> (long) a + b > 10;
      * boolean result = sumGreaterThan10.test(5, 6);   // Returns true
      * }</pre>
      *
@@ -106,7 +106,7 @@ public interface IntBiPredicate extends Throwables.IntBiPredicate<RuntimeExcepti
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntBiPredicate bothPositive = (a, b) -> a > 0 && b > 0;
-     * IntBiPredicate sumUnder100 = (a, b) -> a + b < 100;
+     * IntBiPredicate sumUnder100 = (a, b) -> (long) a + b < 100;
      * IntBiPredicate combined = bothPositive.and(sumUnder100);
      * boolean result = combined.test(10, 20);   // Returns true
      * }</pre>

@@ -20,7 +20,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.LinkedHashMap;
@@ -43,7 +42,6 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.LinkedBlockingQueue;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ListMultimap;
@@ -54,7 +52,7 @@ import com.landawn.abacus.util.TypeReference;
 import com.landawn.abacus.util.cs;
 
 /**
- * The core type abstraction interface representing types in the abacus-common type system.
+ * Describes a Java type and the conversions supported by its Abacus handler.
  * This interface provides comprehensive type information and operations for converting between
  * different representations (String, Object, database types, etc.) and performing
  * type-specific operations like serialization, comparison, and equality checking.
@@ -73,7 +71,8 @@ import com.landawn.abacus.util.cs;
  * <ul>
  *   <li>Type handlers are expected to be immutable and thread-safe; custom implementations must uphold this contract.
  *       {@link #isImmutable()} describes values of the represented Java type, not the handler itself</li>
- *   <li>Type operations preserve type safety through generic parameters</li>
+ *   <li>For a string or reflection lookup, callers must ensure the requested generic type matches
+ *       the descriptor. Prefer {@link #of(TypeReference)} for parameterized types.</li>
  *   <li>{@code null} and empty input is generally tolerated (yielding {@code null} or the type's default value),
  *       while malformed input typically throws an appropriate exception</li>
  *   <li>Use {@link TypeFactory} for obtaining Type instances</li>
@@ -107,7 +106,7 @@ import com.landawn.abacus.util.cs;
  * // Collection/Array conversions
  * Type<int[]> arrayType = Type.of(int[].class);
  * int[] array = arrayType.collectionToArray(Arrays.asList(1, 2, 3));               // Collection to array
- * Collection<Integer> list = arrayType.arrayToCollection(array, ArrayList.class);  // Array to collection
+ * Collection<Integer> list = arrayType.arrayToCollection(array, java.util.ArrayList.class);
  *
  * // Type checking and metadata
  * Type<Integer> intType = Type.of(Integer.class);
@@ -212,6 +211,9 @@ public interface Type<T> {
     /**
      * Returns the Type instance for the given Class.
      * This is the most common way to obtain a Type for non-generic classes.
+     * The handler accepts values of {@code targetClass} even if the assignment infers a
+     * broader {@code T}. For example, a handler obtained from {@code Integer.class}
+     * still requires {@code Integer} values when stored in a {@code Type<Number>} variable.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -239,6 +241,9 @@ public interface Type<T> {
     /**
      * Returns the Type instance by parsing the given type name string.
      * Supports both simple and generic type names (e.g., "String", "List&lt;String&gt;").
+     * A name is shared across loaders. For separately loaded models, pass the actual
+     * {@linkplain #of(Class) class} or {@linkplain #of(java.lang.reflect.Type) reflection type}
+     * so that a different class with the same name cannot be selected.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -287,7 +292,7 @@ public interface Type<T> {
      */
     @SafeVarargs
     static <T> List<Type<T>> ofAll(final Class<? extends T>... classes) throws IllegalArgumentException {
-        return ofAll(Array.asList(classes));
+        return N.map(classes, Type::of);
     }
 
     /**
@@ -311,17 +316,42 @@ public interface Type<T> {
      * @return list of corresponding Type instances (never {@code null}; empty when {@code classes} is empty)
      * @throws IllegalArgumentException if any element of {@code classes} is {@code null}, or if the handler selected
      *         for one of them rejects its metadata.
+     * @throws ArithmeticException if the collection reports more elements than the result list can hold
      */
-    static <T> List<Type<T>> ofAll(final Collection<Class<? extends T>> classes) throws IllegalArgumentException {
-        final List<Type<T>> types = new ArrayList<>(N.size(classes));
+    static <T> List<Type<T>> ofAll(final Collection<? extends Class<? extends T>> classes) throws IllegalArgumentException {
+        // N.map checks the maximum array length and defers large reservations for compact collections.
+        return N.map(classes, Type::of);
+    }
 
-        if (N.notEmpty(classes)) {
-            for (final Class<?> cls : classes) {
-                types.add((Type<T>) of(cls));
+    private static <T> Type<T> containerType(final Class<?> raw, final Class<?> element) {
+        // The short name path also supports registered parameterized aliases. Pre-check isolation
+        // and class-name collisions before lookup so colliding handlers are never published to
+        // typePool, and re-check afterwards in case a concurrent registration won the name.
+        if (!ReflectiveTypes.isIsolated(element) && !ValueTypeResolver.ContainerLayout.hasNameCollision(element)) {
+            final Type<T> result = TypeFactory.trySharedType(raw.getSimpleName() + "<" + ClassUtil.getCanonicalClassName(element) + ">", null, null,
+                    () -> ValueTypeResolver.ContainerLayout.hasNameCollision(element));
+            if (result != null) {
+                return result;
             }
         }
+        return TypeFactory.getType(ReflectiveTypes.parameterized(raw, new java.lang.reflect.Type[] { element }));
+    }
 
-        return types;
+    private static <T> Type<T> mapType(final Class<?> outer, final Class<?> raw, final Class<?> key, final Class<?> value) {
+        if (!ReflectiveTypes.isIsolated(key) && !ReflectiveTypes.isIsolated(value) && !ValueTypeResolver.ContainerLayout.hasNameCollision(key)
+                && !ValueTypeResolver.ContainerLayout.hasNameCollision(value)) {
+            final String keyName = ClassUtil.getCanonicalClassName(key);
+            final String valueName = ClassUtil.getCanonicalClassName(value);
+            final String name = outer == null ? raw.getSimpleName() + "<" + keyName + ", " + valueName + ">"
+                    : outer.getSimpleName() + "<" + raw.getSimpleName() + "<" + keyName + ", " + valueName + ">>";
+            final Type<T> result = TypeFactory.trySharedType(name, null, null,
+                    () -> ValueTypeResolver.ContainerLayout.hasNameCollision(key) || ValueTypeResolver.ContainerLayout.hasNameCollision(value));
+            if (result != null) {
+                return result;
+            }
+        }
+        final java.lang.reflect.Type map = ReflectiveTypes.parameterized(raw, new java.lang.reflect.Type[] { key, value });
+        return TypeFactory.getType(outer == null ? map : ReflectiveTypes.parameterized(outer, new java.lang.reflect.Type[] { map }));
     }
 
     /**
@@ -347,7 +377,7 @@ public interface Type<T> {
     static <T> Type<List<T>> ofList(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("List<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(List.class, elementClass);
     }
 
     /**
@@ -370,7 +400,7 @@ public interface Type<T> {
     static <T> Type<LinkedList<T>> ofLinkedList(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("LinkedList<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(LinkedList.class, elementClass);
     }
 
     /**
@@ -397,7 +427,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("List<Map<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">>");
+        return mapType(List.class, Map.class, keyClass, valueClass);
     }
 
     /**
@@ -425,8 +455,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory
-                .getType("List<LinkedHashMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">>");
+        return mapType(List.class, LinkedHashMap.class, keyClass, valueClass);
     }
 
     /**
@@ -450,7 +479,7 @@ public interface Type<T> {
     static <T> Type<Set<T>> ofSet(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("Set<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(Set.class, elementClass);
     }
 
     /**
@@ -472,7 +501,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("Set<Map<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">>");
+        return mapType(Set.class, Map.class, keyClass, valueClass);
     }
 
     /**
@@ -495,8 +524,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory
-                .getType("Set<LinkedHashMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">>");
+        return mapType(Set.class, LinkedHashMap.class, keyClass, valueClass);
     }
 
     /**
@@ -515,7 +543,7 @@ public interface Type<T> {
     static <T> Type<LinkedHashSet<T>> ofLinkedHashSet(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("LinkedHashSet<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(LinkedHashSet.class, elementClass);
     }
 
     /**
@@ -534,7 +562,7 @@ public interface Type<T> {
     static <T> Type<SortedSet<T>> ofSortedSet(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("SortedSet<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(SortedSet.class, elementClass);
     }
 
     /**
@@ -553,7 +581,7 @@ public interface Type<T> {
     static <T> Type<NavigableSet<T>> ofNavigableSet(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("NavigableSet<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(NavigableSet.class, elementClass);
     }
 
     /**
@@ -572,7 +600,7 @@ public interface Type<T> {
     static <T> Type<TreeSet<T>> ofTreeSet(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("TreeSet<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(TreeSet.class, elementClass);
     }
 
     /**
@@ -591,7 +619,7 @@ public interface Type<T> {
     static <T> Type<Queue<T>> ofQueue(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("Queue<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(Queue.class, elementClass);
     }
 
     /**
@@ -610,7 +638,7 @@ public interface Type<T> {
     static <T> Type<Deque<T>> ofDeque(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("Deque<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(Deque.class, elementClass);
     }
 
     /**
@@ -629,7 +657,7 @@ public interface Type<T> {
     static <T> Type<ArrayDeque<T>> ofArrayDeque(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("ArrayDeque<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(ArrayDeque.class, elementClass);
     }
 
     /**
@@ -648,7 +676,7 @@ public interface Type<T> {
     static <T> Type<LinkedBlockingQueue<T>> ofLinkedBlockingQueue(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("LinkedBlockingQueue<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(LinkedBlockingQueue.class, elementClass);
     }
 
     /**
@@ -667,7 +695,7 @@ public interface Type<T> {
     static <T> Type<ConcurrentLinkedQueue<T>> ofConcurrentLinkedQueue(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("ConcurrentLinkedQueue<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(ConcurrentLinkedQueue.class, elementClass);
     }
 
     /**
@@ -686,7 +714,7 @@ public interface Type<T> {
     static <T> Type<PriorityQueue<T>> ofPriorityQueue(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("PriorityQueue<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(PriorityQueue.class, elementClass);
     }
 
     /**
@@ -740,7 +768,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("Map<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">");
+        return mapType(null, Map.class, keyClass, valueClass);
     }
 
     /**
@@ -763,7 +791,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("LinkedHashMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">");
+        return mapType(null, LinkedHashMap.class, keyClass, valueClass);
     }
 
     /**
@@ -785,7 +813,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("SortedMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">");
+        return mapType(null, SortedMap.class, keyClass, valueClass);
     }
 
     /**
@@ -808,7 +836,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("NavigableMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">");
+        return mapType(null, NavigableMap.class, keyClass, valueClass);
     }
 
     /**
@@ -830,7 +858,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("TreeMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">");
+        return mapType(null, TreeMap.class, keyClass, valueClass);
     }
 
     /**
@@ -853,7 +881,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("ConcurrentMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">");
+        return mapType(null, ConcurrentMap.class, keyClass, valueClass);
     }
 
     /**
@@ -876,7 +904,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(valueClass, cs.valueClass);
 
-        return TypeFactory.getType("ConcurrentHashMap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(valueClass) + ">");
+        return mapType(null, ConcurrentHashMap.class, keyClass, valueClass);
     }
 
     /**
@@ -895,7 +923,7 @@ public interface Type<T> {
     static <T> Type<Multiset<T>> ofMultiset(final Class<? extends T> elementClass) throws IllegalArgumentException {
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("Multiset<" + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return containerType(Multiset.class, elementClass);
     }
 
     /**
@@ -918,7 +946,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("ListMultimap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return mapType(null, ListMultimap.class, keyClass, elementClass);
     }
 
     /**
@@ -941,7 +969,7 @@ public interface Type<T> {
         N.checkArgNotNull(keyClass, cs.keyClass);
         N.checkArgNotNull(elementClass, cs.elementClass);
 
-        return TypeFactory.getType("SetMultimap<" + ClassUtil.getCanonicalClassName(keyClass) + ", " + ClassUtil.getCanonicalClassName(elementClass) + ">");
+        return mapType(null, SetMultimap.class, keyClass, elementClass);
     }
 
     /**
@@ -955,8 +983,10 @@ public interface Type<T> {
      * those packages is shortened whenever its simple name resolves to some class (the list class of {@code Arrays.asList} is
      * {@code "ArrayList<Object>"}). Type parameters are normalized the same way through the parameter
      * types' own names, e.g. {@code "List<String>"}, {@code "Map<String, com.example.Person>"},
-     * {@code "ArrayList<String>"}. This is the name serializers write as type information and the
-     * identity used by {@link Object#equals(Object) equals}. Note that {@link TypeFactory} caches by the
+     * {@code "ArrayList<String>"}. Serializers write this name as type information. The default
+     * {@link AbstractType#equals(Object) equality check} also compares the declaring name and Java class,
+     * so two separately loaded classes with the same name have distinct handlers.
+     * Note that {@link TypeFactory} caches by the
      * <i>requested</i> name string, so different spellings of one type ({@code "List<String>"} and
      * {@code "java.util.List<java.lang.String>"}) may yield distinct instances that are {@code equals}.
      * </p>
@@ -1033,7 +1063,7 @@ public interface Type<T> {
      * @return {@code true} if this is a primitive type, {@code false} otherwise
      */
     default boolean isPrimitive() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1042,7 +1072,7 @@ public interface Type<T> {
      * @return {@code true} if this is a primitive wrapper type, {@code false} otherwise
      */
     default boolean isPrimitiveWrapper() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1051,7 +1081,7 @@ public interface Type<T> {
      * @return {@code true} if this is a primitive list type, {@code false} otherwise
      */
     default boolean isPrimitiveList() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1060,7 +1090,7 @@ public interface Type<T> {
      * @return {@code true} if this is a boolean type, {@code false} otherwise
      */
     default boolean isBoolean() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1069,7 +1099,7 @@ public interface Type<T> {
      * @return {@code true} if this is a character type, {@code false} otherwise
      */
     default boolean isCharacter() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1078,7 +1108,7 @@ public interface Type<T> {
      * @return {@code true} if this is a number type, {@code false} otherwise
      */
     default boolean isNumber() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1087,7 +1117,7 @@ public interface Type<T> {
      * @return {@code true} if this is a byte type, {@code false} otherwise
      */
     default boolean isByte() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1096,7 +1126,7 @@ public interface Type<T> {
      * @return {@code true} if this is a short type, {@code false} otherwise
      */
     default boolean isShort() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1105,7 +1135,7 @@ public interface Type<T> {
      * @return {@code true} if this is an integer type, {@code false} otherwise
      */
     default boolean isInteger() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1114,7 +1144,7 @@ public interface Type<T> {
      * @return {@code true} if this is a long type, {@code false} otherwise
      */
     default boolean isLong() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1123,7 +1153,7 @@ public interface Type<T> {
      * @return {@code true} if this is a float type, {@code false} otherwise
      */
     default boolean isFloat() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1132,7 +1162,7 @@ public interface Type<T> {
      * @return {@code true} if this is a double type, {@code false} otherwise
      */
     default boolean isDouble() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1141,7 +1171,7 @@ public interface Type<T> {
      * @return {@code true} if this is a String type, {@code false} otherwise
      */
     default boolean isString() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1150,7 +1180,7 @@ public interface Type<T> {
      * @return {@code true} if this is a CharSequence type, {@code false} otherwise
      */
     default boolean isCharSequence() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1159,7 +1189,7 @@ public interface Type<T> {
      * @return {@code true} if this is a date type, {@code false} otherwise
      */
     default boolean isDate() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1168,7 +1198,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Calendar type, {@code false} otherwise
      */
     default boolean isCalendar() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1177,7 +1207,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Joda DateTime type, {@code false} otherwise
      */
     default boolean isJodaDateTime() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1188,7 +1218,7 @@ public interface Type<T> {
      * @return {@code true} if this is a {@code Temporal} type, {@code false} otherwise
      */
     default boolean isTemporal() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1197,7 +1227,7 @@ public interface Type<T> {
      * @return {@code true} if this is a primitive array type, {@code false} otherwise
      */
     default boolean isPrimitiveArray() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1206,7 +1236,7 @@ public interface Type<T> {
      * @return {@code true} if this is a byte array type, {@code false} otherwise
      */
     default boolean isPrimitiveByteArray() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1215,7 +1245,7 @@ public interface Type<T> {
      * @return {@code true} if this is an object array type, {@code false} otherwise
      */
     default boolean isObjectArray() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1224,7 +1254,7 @@ public interface Type<T> {
      * @return {@code true} if this is an array type, {@code false} otherwise
      */
     default boolean isArray() {
-        return isPrimitiveArray() || isObjectArray(); // Default implementation, can be overridden by specific types
+        return isPrimitiveArray() || isObjectArray();
     }
 
     /**
@@ -1233,7 +1263,7 @@ public interface Type<T> {
      * @return {@code true} if this is a List type, {@code false} otherwise
      */
     default boolean isList() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1242,7 +1272,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Set type, {@code false} otherwise
      */
     default boolean isSet() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1251,7 +1281,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Collection type, {@code false} otherwise
      */
     default boolean isCollection() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1260,7 +1290,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Map type, {@code false} otherwise
      */
     default boolean isMap() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1269,7 +1299,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Bean type, {@code false} otherwise
      */
     default boolean isBean() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1278,7 +1308,7 @@ public interface Type<T> {
      * @return {@code true} if this is a MapEntity type, {@code false} otherwise
      */
     default boolean isMapEntity() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1287,7 +1317,7 @@ public interface Type<T> {
      * @return {@code true} if this is an EntityId type, {@code false} otherwise
      */
     default boolean isEntityId() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1296,7 +1326,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Dataset type, {@code false} otherwise
      */
     default boolean isDataset() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1305,7 +1335,7 @@ public interface Type<T> {
      * @return {@code true} if this is an InputStream type, {@code false} otherwise
      */
     default boolean isInputStream() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1314,7 +1344,7 @@ public interface Type<T> {
      * @return {@code true} if this is a Reader type, {@code false} otherwise
      */
     default boolean isReader() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1323,7 +1353,7 @@ public interface Type<T> {
      * @return {@code true} if this is a ByteBuffer type, {@code false} otherwise
      */
     default boolean isByteBuffer() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1332,7 +1362,7 @@ public interface Type<T> {
      * @return {@code true} if this is a parameterized type, {@code false} otherwise
      */
     default boolean isParameterizedType() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1345,7 +1375,7 @@ public interface Type<T> {
      * @return {@code true} if this handler classifies its values as immutable, {@code false} otherwise
      */
     default boolean isImmutable() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1353,11 +1383,8 @@ public interface Type<T> {
      * {@link #compare(Object, Object)} is supported).
      *
      * <p>The default derives the answer from {@link #javaType()}: it returns {@code true} when the
-     * type's Java class implements {@link Comparable}. This means a scalar type whose values are
-     * naturally comparable (e.g. {@code String}, {@code BigDecimal}, an enum) is reported comparable
-     * without an explicit override — closing the former "forgot-to-override" trap where
-     * {@link #compare(Object, Object)} would throw {@link UnsupportedOperationException} for a
-     * genuinely comparable type. Specific types may still override to force a particular answer.
+     * type's Java class implements {@link Comparable}. Examples include {@code String},
+     * {@code BigDecimal} and enum classes. Specific handlers may override this result.</p>
      *
      * @return {@code true} if this type is comparable, {@code false} otherwise
      */
@@ -1382,7 +1409,7 @@ public interface Type<T> {
      * @return {@code true} if serializers can use the direct value handler, {@code false} otherwise
      */
     default boolean isSerializable() {
-        return true; // Default implementation, can be overridden by specific types
+        return true;
     }
 
     /**
@@ -1391,7 +1418,7 @@ public interface Type<T> {
      * @return {@code true} if this is an optional or {@code nullable} type, {@code false} otherwise
      */
     default boolean isOptionalOrNullable() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1404,7 +1431,7 @@ public interface Type<T> {
      * @return {@code true} if values should be quoted in CSV output; {@code false} otherwise
      */
     default boolean isCsvQuoteRequired() {
-        return true; // Default implementation, can be overridden by specific types
+        return true;
     }
 
     /**
@@ -1413,7 +1440,7 @@ public interface Type<T> {
      * @return {@code true} if this is the Object type, {@code false} otherwise
      */
     default boolean isObject() {
-        return false; // Default implementation, can be overridden by specific types
+        return false;
     }
 
     /**
@@ -1500,14 +1527,13 @@ public interface Type<T> {
     int compare(T x, T y) throws UnsupportedOperationException;
 
     /**
-     * Converts a value of this type to its string representation.
-     * This is the standard way to serialize values as strings.
+     * Converts a value to the handler's string format, such as JSON for a map or array.
+     * Many handlers accept this text in {@link #valueOf(String)}. An exact round trip
+     * depends on the handler. It may normalize precision, omit state, provide only
+     * display text or reject string conversion.
      *
-     * <p>Unlike {@link Object#toString()}, implementations generally return a type-defined formatted representation
-     * (for example, JSON for collections, maps, arrays and beans). Many serializable types can parse this output with
-     * {@link #valueOf(String)}, but this interface does not promise a lossless round-trip for every type: a handler may
-     * normalize precision or other state, provide a display-only representation, or reject string conversion entirely.
-     * Consult the concrete type's contract and {@link #isSerializable()}.</p>
+     * <p>{@link #isSerializable()} describes how a serializer routes values. A handler
+     * for structured values may still support explicit string conversion.</p>
      *
      * @param x the value to convert; may be {@code null}
      * @return the type-defined string representation; many implementations return {@code null} when {@code x} is {@code null}
@@ -1517,13 +1543,9 @@ public interface Type<T> {
     String stringOf(T x);
 
     /**
-     * Parses a string to create a value of this type.
-     * This is the standard way to deserialize values from strings.
-     *
-     * <p>For handlers that support string deserialization, this method parses the type-defined representation. It often
-     * accepts the output of {@link #stringOf(Object)}, but exact round-trip behavior is implementation-specific and may
-     * be lossy for representations that normalize precision or omit state. Strings produced by {@link Object#toString()}
-     * are not generally guaranteed to be accepted.</p>
+     * Parses the handler's text format. Many handlers accept the result of
+     * {@link #stringOf(Object)}. See the specific handler for supported inputs,
+     * treatment of empty text and any loss of precision or state.
      *
      * @param str the string to parse; may be {@code null} or empty
      * @return the parsed value, or {@code null} (or the type's default) when {@code str} is {@code null} or empty
@@ -1639,19 +1661,17 @@ public interface Type<T> {
     void set(CallableStatement statement, String parameterName, T x, int sqlTypeOrLength) throws NullPointerException, SQLException;
 
     /**
-     * Appends a plain, human-readable string representation of a value to an {@code Appendable}
-     * (the literal {@code "null"} string for a {@code null} value).
-     * <p>
-     * Conceptually this is the form produced by {@code toString()}, as opposed to {@link #stringOf(Object)}, which
-     * returns a formatted, serializable representation (typically a JSON string) that {@link #valueOf(String)} can
-     * convert back into an equivalent value. For structured values (collections, maps, arrays) the appended text is the
-     * unquoted, {@code toString()}-style form and therefore differs from the {@code stringOf} (serialized) form.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas
-     * {@link #serializeTo(CharacterWriter, Object, JsonXmlSerConfig)} produces the JSON/XML-serialized form (with
-     * string quotation and character escaping applied per the supplied {@link JsonXmlSerConfig}) and is used by the
-     * JSON/XML serializers.
+     * Appends a human-readable representation to the destination. Most handlers append the literal
+     * {@code null} for a null reference. Specialized handlers can supply a different representation.
+     *
+     * <p>For example, a map can append {@code {name:Ada}}. The same map's {@link #stringOf(Object)}
+     * can return the JSON text {@code {"name": "Ada"}} for use with {@link #valueOf(String)}.
+     * For configured quoting and escaping, use {@link #serializeTo(CharacterWriter, Object, JsonXmlSerConfig)}.</p>
+     *
+     * <p>Some built-in container handlers borrow a buffer for a non-null value written to
+     * a {@link java.io.Writer}. Flushing that buffer checks a direct {@link java.io.PrintWriter}
+     * with {@link java.io.PrintWriter#checkError()}, which can report an earlier failure.
+     * A caller-supplied {@link java.io.BufferedWriter} remains under the caller's control.</p>
      *
      * @param appendable the target to append to
      * @param x the value to append
@@ -1662,15 +1682,23 @@ public interface Type<T> {
     void appendTo(Appendable appendable, T x) throws NullPointerException, IOException;
 
     /**
-     * Writes the serialized form of a value to a {@code CharacterWriter}, applying string quotation and character
-     * escaping according to the supplied configuration (a {@code null} config means no surrounding quotation).
-     * <p>
-     * This method is specifically designed for JSON/XML serialization; it is the streaming counterpart of
-     * {@link #stringOf(Object)} and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@link #appendTo(Appendable, Object)} produces a plain, human-readable {@code toString()}-style rendering
-     * without JSON/XML quoting or escaping.
+     * Writes a value using this type's serialization rules. The configuration controls options
+     * such as quoting, date formatting and null substitutions. With a null configuration most
+     * scalar handlers omit surrounding quotation marks. For plain display text use
+     * {@link #appendTo(Appendable, Object)}.
+     *
+     * <p>For tuple components, wrapped values and map-entry values, the built-in handlers
+     * consult the declared type. A non-null part declared as {@code Object} uses the
+     * handler for its runtime class. A null part uses the declared handler's null policy.</p>
+     *
+     * <p>For a bean, map or other structured part without a direct {@link #isSerializable() value writer},
+     * these handlers embed compact JSON. With a {@link com.landawn.abacus.parser.JsonSerConfig},
+     * the embedded value keeps its own braces or brackets even when the parser omits them at the root.
+     * A {@link com.landawn.abacus.util.BufferedJsonWriter} receives JSON syntax directly. Other writers
+     * escape it as character data. With an {@link com.landawn.abacus.parser.XmlSerConfig}, the writer
+     * escapes embedded JSON made with the default settings for XML and rejects present-null {@code Nullable} values.
+     * Other configurations, including null, use escaped {@link #stringOf(Object)} text for these parts.
+     * Handlers classified as {@link SerializationType#UNKNOWN} keep their own serialization rules.</p>
      *
      * @param writer the CharacterWriter to write to
      * @param x the value to write
@@ -1725,9 +1753,9 @@ public interface Type<T> {
      * Calculates the deep hash code for a value of this type.
      * <p>
      * "Deep" applies to arrays: the hash code of an array is computed from its elements, recursively for nested
-     * arrays. Any other value - a collection or map included, even one holding arrays - is hashed by its own
-     * {@code hashCode()}, so {@code Type.of("List<int[]>").deepHashCode(list)} is the list's own hash code and
-     * two lists with equal array contents do not share it.
+     * arrays. Collections and maps use their own hash code, so arrays stored in a list contribute their
+     * identity hash codes. Specialized handlers can define their own semantics. For example,
+     * {@link ByteBufferType} hashes the bytes before the buffer's position.
      * </p>
      *
      * @param x the value
@@ -1748,10 +1776,10 @@ public interface Type<T> {
     /**
      * Checks deep equality between two values of this type.
      * <p>
-     * "Deep" applies to arrays: two arrays are compared element by element, recursively for nested arrays. Any
-     * other value - a collection or map included, even one holding arrays - is compared with its own
-     * {@code equals}, so {@code Type.of("List<int[]>").deepEquals(a, b)} is {@code false} for two lists holding
-     * distinct arrays of equal content.
+     * Two arrays are compared element by element, recursively for nested arrays. Collections and maps use
+     * their own equality rules, so two lists holding distinct arrays of equal content compare unequal.
+     * Specialized handlers can define their own semantics. For example, {@link ByteBufferType} compares
+     * the bytes before the buffers' positions.
      * </p>
      *
      * @param x the first value

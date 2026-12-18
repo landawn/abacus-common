@@ -19,8 +19,8 @@ import com.landawn.abacus.util.Joiner;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.ShortIterator;
 import com.landawn.abacus.util.ShortList;
-import com.landawn.abacus.util.function.ShortNFunction;
 import com.landawn.abacus.util.u.OptionalShort;
+import com.landawn.abacus.util.function.ShortNFunction;
 
 /** ShortStream combination contracts. */
 public class ShortStreamCombinationTest extends ShortStreamTestSupport {

@@ -90,15 +90,7 @@ public final class DoubleType extends AbstractDoubleType {
     @MayReturnNull
     @Override
     public Double get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException {
-        final Object result = rs.getObject(columnIndex);
-
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Double) {
-            return (Double) result;
-        } else {
-            return Numbers.toDouble(result);
-        }
+        return fromColumn(rs.getObject(columnIndex));
     }
 
     /**
@@ -117,14 +109,14 @@ public final class DoubleType extends AbstractDoubleType {
     @MayReturnNull
     @Override
     public Double get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException {
-        final Object result = rs.getObject(columnName);
+        return fromColumn(rs.getObject(columnName));
+    }
 
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Double) {
-            return (Double) result;
-        } else {
-            return Numbers.toDouble(result);
+    private static Double fromColumn(final Object value) {
+        if (value == null || value instanceof Double) {
+            return (Double) value;
         }
+
+        return Numbers.toDouble(value);
     }
 }

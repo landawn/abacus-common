@@ -35,9 +35,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import jakarta.xml.bind.annotation.XmlAttribute;
-import jakarta.xml.bind.annotation.XmlElement;
-import jakarta.xml.bind.annotation.XmlRootElement;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.junit.jupiter.api.AfterEach;
@@ -48,6 +45,9 @@ import com.landawn.abacus.AbstractParserTest;
 import com.landawn.abacus.util.function.IntPredicate;
 import com.landawn.abacus.util.function.Predicate;
 
+import jakarta.xml.bind.annotation.XmlAttribute;
+import jakarta.xml.bind.annotation.XmlElement;
+import jakarta.xml.bind.annotation.XmlRootElement;
 import testfixtures.entity.extendDirty.basic.Account;
 import testfixtures.entity.extendDirty.basic.AccountContact;
 import testfixtures.entity.extendDirty.basic.ExtendDirtyBasicPNL;
@@ -1086,6 +1086,43 @@ public abstract class NTestSupport extends AbstractParserTest {
         String getDepartment() {
             return department;
         }
+    }
+
+    // Bound scalar reads so a lost bulk skip fails quickly, even for a Long.MAX_VALUE source.
+    protected static <T> ObjIterator<T> guardedRun(final T value, final long count) {
+        return new ObjIterator<>() {
+            private int reads;
+            private long remaining = count;
+
+            @Override
+            public boolean hasNext() {
+                return remaining != 0;
+            }
+
+            @Override
+            public T next() {
+                assertTrue(++reads <= 4 && hasNext(), "read every element in a known repeated run");
+                remaining--;
+                return value;
+            }
+
+            @Override
+            boolean hasRepeatedValue() {
+                return true;
+            }
+
+            @Override
+            long fixedBatchSize() {
+                return remaining;
+            }
+
+            @Override
+            long advanceBatch(final long limit) {
+                final long skipped = Math.min(limit, remaining);
+                remaining -= skipped;
+                return skipped;
+            }
+        };
     }
 
     protected static class CustomIterable<T> implements Iterable<T> {

@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -196,6 +198,44 @@ public class IOUtilSplitTest extends IOUtilTestSupport {
     }
 
     // splitByLine
+
+    @Test
+    public void staleLengthsCannotSilentlyDropSourceBytes() throws IOException {
+        final File source = Files.write(tempFolder.resolve("growing.bin"), new byte[] { 1, 2, 3 }).toFile();
+        final File part = Files.writeString(tempFolder.resolve("growing.bin_0001"), "original").toFile();
+
+        for (final long length : new long[] { 0, 2, 8 }) {
+            final File stale = new File(source.getPath()) {
+                @Override
+                public long length() {
+                    return length;
+                }
+            };
+
+            assertThrows(IOException.class, () -> IOUtil.split(stale, 2));
+            assertEquals("original", Files.readString(part.toPath()));
+            assertThrows(IOException.class, () -> IOUtil.splitBySize(stale, 2));
+            assertEquals("original", Files.readString(part.toPath()));
+        }
+    }
+
+    @Test
+    public void lineSplitsPreserveEmptyLinesAndCharactersAcrossBufferBoundaries() throws IOException {
+        final String large = "x".repeat(Objectory.BUFFER_SIZE - 1) + "\uD83D\uDE00" + "\u6771".repeat(Objectory.BUFFER_SIZE * 3);
+        final String first = "a".repeat(Objectory.BUFFER_SIZE - 1);
+
+        for (final Charset charset : List.of(StandardCharsets.UTF_8, StandardCharsets.UTF_16, StandardCharsets.UTF_16LE)) {
+            final File dir = Files.createDirectory(tempFolder.resolve(charset.name())).toFile();
+            final File input = new File(dir, "input.txt");
+            Files.writeString(input.toPath(), first + "\r\n\n" + large + "\r\r\nlast", charset);
+
+            IOUtil.splitByLine(input, 3, dir, charset);
+            // Compare the exact encoding, including each part's BOM. Some JDK 21 builds misread non-Latin UTF-16 via Files.readString.
+            assertArrayEquals((first + "\n\n").getBytes(charset), Files.readAllBytes(new File(dir, "input_0001.txt").toPath()), charset.name());
+            assertArrayEquals((large + "\n\n").getBytes(charset), Files.readAllBytes(new File(dir, "input_0002.txt").toPath()), charset.name());
+            assertArrayEquals("last\n".getBytes(charset), Files.readAllBytes(new File(dir, "input_0003.txt").toPath()), charset.name());
+        }
+    }
 
     @Test
     public void testSplitByLine_DefaultDestDir() throws Exception {

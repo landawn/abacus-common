@@ -10,11 +10,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -22,6 +25,62 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class HttpHeadersTest extends TestBase {
+
+    @Test
+    void setAllFromAccessOrderedBackingView() {
+        final LinkedHashMap<String, Object> source = new LinkedHashMap<>(4, 0.75f, true);
+        source.put("A", "one");
+        source.put("B", "two");
+        final HttpHeaders headers = HttpHeaders.wrap(source);
+        headers.setAll(Collections.unmodifiableMap(source));
+        assertEquals(Arrays.asList("A", "B"), new ArrayList<>(headers.headerNames()));
+        assertEquals("one", headers.get("a"));
+        assertEquals("two", headers.get("b"));
+    }
+
+    @Test
+    void setAllThroughAccessOrderedTargetViews() {
+        final LinkedHashMap<String, Object> source = new LinkedHashMap<>(4, 0.75f, true);
+        source.put("A", "one");
+        source.put("B", null);
+        source.put("C", "three");
+        final Map<String, Object> original = new LinkedHashMap<>(source);
+
+        for (final Map<String, Object> target : List.of(source.reversed(), Collections.synchronizedMap(source),
+                Collections.checkedMap(source, String.class, Object.class))) {
+            HttpHeaders.wrap(target).setAll(source);
+            assertEquals(List.of("A", "B", "C"), new ArrayList<>(source.keySet()));
+            assertEquals(original, new LinkedHashMap<>(source));
+        }
+
+        // Both sides can be views. The source's encounter order determines the final access order.
+        HttpHeaders.wrap(Collections.synchronizedMap(source)).setAll(source.reversed());
+        assertEquals(List.of("C", "B", "A"), new ArrayList<>(source.keySet()));
+        assertEquals(original, new LinkedHashMap<>(source));
+    }
+
+    @Test
+    void setAllValidatesNamesFirstAndKeepsAcceptedValuesIfALaterValueIsRejected() {
+        final Map<String, String> target = Collections.checkedMap(new LinkedHashMap<>(), String.class, String.class);
+        final HttpHeaders headers = HttpHeaders.wrap(target);
+        final Map<String, Object> supplied = new LinkedHashMap<>();
+        supplied.put("A", "first");
+        supplied.put("a", "replacement");
+        supplied.put("B", 1);
+        supplied.put(null, "bad name");
+
+        assertThrows(IllegalArgumentException.class, () -> headers.setAll(supplied));
+        assertTrue(target.isEmpty());
+
+        supplied.remove(null);
+        assertThrows(ClassCastException.class, () -> headers.setAll(supplied));
+        assertEquals(Map.of("A", "replacement"), target);
+
+        supplied.put("B", null);
+        final Map<String, Object> noNulls = new ConcurrentHashMap<>();
+        assertThrows(NullPointerException.class, () -> HttpHeaders.wrap(noNulls).setAll(supplied));
+        assertEquals(Map.of("A", "replacement"), noNulls);
+    }
 
     // --- create ---
 

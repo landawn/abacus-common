@@ -30,7 +30,7 @@ import com.landawn.abacus.util.stream.Stream;
  * input before it reads any (a failing {@code hasNext()} was already harmless), and its calls on the normal path are
  * unchanged.</li>
  * <li>H2: {@code BiIterator.zip} and {@code TriIterator.zip} with default values (Iterator and Iterable forms)
- * consume earlier input values when a later input fails, across all reading methods and derived views.</li>
+ * retain earlier input values when a later input fails, across all reading methods and derived views.</li>
  * </ul>
  */
 public class DeepReview20261130ZipPushBackTest extends TestBase {
@@ -488,52 +488,52 @@ public class DeepReview20261130ZipPushBackTest extends TestBase {
     // ---------------------------------------------------------------------------------------------------------------
 
     @Test
-    public void testH2_biIterator_everyReadingMethodConsumesEarlierValues() {
+    public void testH2_biIterator_everyReadingMethodRetainsEarlierValues() {
         for (final Map.Entry<String, Zip2> form : biIteratorForms().entrySet()) {
             // b.next() fails once at b0, after a0 was read
-            assertEquals(Arrays.asList("X", "a1b0", "Ab1"), form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 2, 0, false)),
+            assertEquals(Arrays.asList("X", "a0b0", "a1b1"), form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 2, 0, false)),
                     form.getKey());
 
             // b.hasNext() fails once at b1, after a1 was read
-            assertEquals(Arrays.asList("a0b0", "X", "Ab1"), form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 2, 1, true)),
+            assertEquals(Arrays.asList("a0b0", "X", "a1b1"), form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 2, 1, true)),
                     form.getKey());
 
             // twice in a row
-            assertEquals(Arrays.asList("X", "X", "Ab0", "Ab1"),
+            assertEquals(Arrays.asList("X", "X", "a0b0", "a1b1"),
                     form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 2, 0, false, 2, false)), form.getKey());
 
-            // b consumes its only element before throwing. Only a1 remains.
-            assertEquals(Arrays.asList("X", "a1B"), form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 1, 0, false, 1, true)),
+            // b consumes its only element before throwing. Both retained a0 and unread a1 get the default.
+            assertEquals(Arrays.asList("X", "a0B", "a1B"), form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 1, 0, false, 1, true)),
                     form.getKey());
         }
     }
 
     @Test
-    public void testH2_triIterator_everyReadingMethodConsumesEarlierValues() {
+    public void testH2_triIterator_everyReadingMethodRetainsEarlierValues() {
         for (final Map.Entry<String, Zip3> form : triIteratorForms().entrySet()) {
             // c.next() fails once at c0, after a0 and b0 were read
-            assertEquals(Arrays.asList("X", "a1b1c0", "ABc1"),
+            assertEquals(Arrays.asList("X", "a0b0c0", "a1b1c1"),
                     form.getValue().drain(FailingSource.plain("a", 2), FailingSource.plain("b", 2), new FailingSource("c", 2, 0, false)), form.getKey());
 
             // b.next() fails once at b0, after a0 was read
-            assertEquals(Arrays.asList("X", "a1b0c0", "Ab1c1"),
+            assertEquals(Arrays.asList("X", "a0b0c0", "a1b1c1"),
                     form.getValue().drain(FailingSource.plain("a", 2), new FailingSource("b", 2, 0, false), FailingSource.plain("c", 2)), form.getKey());
 
-            // a is exhausted: b's element is consumed when c fails
-            assertEquals(Arrays.asList("a0b0c0", "X", "ABc1"),
+            // a is exhausted: b keeps its element when c fails
+            assertEquals(Arrays.asList("a0b0c0", "X", "Ab1c1"),
                     form.getValue().drain(FailingSource.plain("a", 1), FailingSource.plain("b", 2), new FailingSource("c", 2, 1, false)), form.getKey());
 
             // c fails twice in a row
-            assertEquals(Arrays.asList("X", "X", "ABc0"),
+            assertEquals(Arrays.asList("X", "X", "a0b0c0", "a1b1C"),
                     form.getValue().drain(FailingSource.plain("a", 2), FailingSource.plain("b", 2), new FailingSource("c", 1, 0, false, 2, false)),
                     form.getKey());
         }
     }
 
     @Test
-    public void testH2_allFailurePositions_sameAsIteratorsZip() {
-        assertTwoInputCases(biIteratorForms(), (a, b) -> drain(Iterators.zip(a, b, "A", "B", (x, y) -> x + y)));
-        assertThreeInputCases(triIteratorForms(), (a, b, c) -> drain(Iterators.zip(a, b, c, "A", "B", "C", (x, y, z) -> x + y + z)));
+    public void testH2_allFailurePositions_sameAsStreamZip() {
+        assertTwoInputCases(biIteratorForms(), (a, b) -> drain(Stream.zip(a, b, "A", "B", (x, y) -> x + y).iterator()));
+        assertThreeInputCases(triIteratorForms(), (a, b, c) -> drain(Stream.zip(a, b, c, "A", "B", "C", (x, y, z) -> x + y + z).iterator()));
     }
 
     @Test
@@ -546,14 +546,14 @@ public class DeepReview20261130ZipPushBackTest extends TestBase {
 
         a = FailingSource.plain("a", 2);
         b = new FailingSource("b", 2, 0, false);
-        assertEquals(Arrays.asList("X", "a1b0", "Ab1"), drain(BiIterator.zip(a, b, "A", "B").map((x, y) -> x + y)));
+        assertEquals(Arrays.asList("X", "a0b0", "a1b1"), drain(BiIterator.zip(a, b, "A", "B").map((x, y) -> x + y)));
         assertEquals("hnhnh", a.calls.toString());
         assertEquals("hn!hnhnh", b.calls.toString());
 
         a = FailingSource.plain("a", 1);
         b = FailingSource.plain("b", 1);
         final FailingSource c = new FailingSource("c", 1, 0, false);
-        assertEquals(Arrays.asList("X", "ABc0"), drain(TriIterator.zip(a, b, c, "A", "B", "C").map((x, y, z) -> x + y + z)));
+        assertEquals(Arrays.asList("X", "a0b0c0"), drain(TriIterator.zip(a, b, c, "A", "B", "C").map((x, y, z) -> x + y + z)));
         assertEquals("hnh", a.calls.toString());
         assertEquals("hnh", b.calls.toString());
         assertEquals("hn!hnh", c.calls.toString());
@@ -563,18 +563,22 @@ public class DeepReview20261130ZipPushBackTest extends TestBase {
     public void testH2_hasNextAndSkipAfterInputFailure() {
         final BiIterator<String, String> bi = BiIterator.zip(FailingSource.plain("a", 1), new FailingSource("b", 1, 0, false, 1, true), "A", "B");
         assertThrows(IllegalStateException.class, bi::next);
+        assertTrue(bi.hasNext());
+        assertEquals(Pair.of("a0", "B"), bi.next());
         assertFalse(bi.hasNext());
         assertThrows(NoSuchElementException.class, bi::next);
 
         final TriIterator<String, String, String> tri = TriIterator.zip(FailingSource.plain("a", 1), FailingSource.plain("b", 1),
                 new FailingSource("c", 1, 0, false, 1, true), "A", "B", "C");
         assertThrows(IllegalStateException.class, tri::next);
+        assertTrue(tri.hasNext());
+        assertEquals(Triple.of("a0", "b0", "C"), tri.next());
         assertFalse(tri.hasNext());
         assertThrows(NoSuchElementException.class, tri::next);
 
-        // The failed skip consumes a0. Retrying skips (a1, b0).
+        // The failed skip retains a0. Retrying skips (a0, b0).
         final BiIterator<String, String> skipped = BiIterator.zip(FailingSource.plain("a", 3), new FailingSource("b", 3, 0, false), "A", "B").skip(1);
         assertThrows(IllegalStateException.class, skipped::hasNext);
-        assertEquals(Arrays.asList("a2b1", "Ab2"), pairs(drain(skipped)));
+        assertEquals(Arrays.asList("a1b1", "a2b2"), pairs(drain(skipped)));
     }
 }

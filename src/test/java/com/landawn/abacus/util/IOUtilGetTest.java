@@ -32,6 +32,28 @@ public class IOUtilGetTest extends IOUtilTestSupport {
     }
 
     @Test
+    public void fileExtensionAndStemIgnoreTrailingSeparatorsOnEveryPlatform() {
+        for (final String suffix : new String[] { "/", "\\", "\\\\", "/\\", "\\/\\", "/\\/\\/" }) {
+            final String path = "dir.with.dots/archive.tar.gz" + suffix;
+            final File file = new File(path);
+            assertEquals("gz", IOUtil.getFileExtension(file), path);
+            assertEquals("archive.tar", IOUtil.getNameWithoutExtension(file), path);
+            assertEquals("gz", IOUtil.getFileExtension(path), path);
+            assertEquals("dir.with.dots/archive.tar", IOUtil.getNameWithoutExtension(path), path);
+
+            final File plain = new File("dir.with.dots/README" + suffix);
+            assertEquals("", IOUtil.getFileExtension(plain));
+            assertEquals("README", IOUtil.getNameWithoutExtension(plain));
+        }
+
+        assertEquals("", IOUtil.getNameWithoutExtension(new File("\\")));
+        assertEquals("", IOUtil.getFileExtension(new File("\\")));
+        final File invalid = new File("dir/a\u0000b.c/\\");
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.getFileExtension(invalid));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.getNameWithoutExtension(invalid));
+    }
+
+    @Test
     public void testGetFileExtension_Null() {
         assertNull(IOUtil.getFileExtension((File) null));
         assertNull(IOUtil.getFileExtension((String) null));

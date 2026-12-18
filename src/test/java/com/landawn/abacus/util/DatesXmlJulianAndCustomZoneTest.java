@@ -21,6 +21,7 @@ import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.xml.datatype.DatatypeConstants;
+import javax.xml.datatype.DatatypeFactory;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.junit.jupiter.api.AfterEach;
@@ -70,6 +71,39 @@ public class DatesXmlJulianAndCustomZoneTest extends TestBase {
     private static final long MODERN = 1736937045123L; // 2025-01-15T10:30:45.123Z
 
     private TimeZone originalTimeZone;
+
+    @Test
+    public void fragmentReadsTheDateOnlyOnceEvenWhenZoneConversionFallsBack() {
+        for (final TimeZone zone : new TimeZone[] { UTC, customDstZone() }) {
+            TimeZone.setDefault(zone);
+            final AtomicInteger reads = new AtomicInteger();
+            final Date date = new Date(MODERN) {
+                @Override
+                public long getTime() {
+                    reads.incrementAndGet();
+                    return super.getTime();
+                }
+            };
+            assertEquals(123, Dates.getFragmentInMilliseconds(date, CalendarField.SECOND));
+            assertEquals(1, reads.get());
+        }
+    }
+
+    @Test
+    public void fragmentPropagatesDateFailureWithoutRetrying() {
+        final AtomicInteger reads = new AtomicInteger();
+        final Date date = new Date(MODERN) {
+            @Override
+            public long getTime() {
+                if (reads.incrementAndGet() == 1) {
+                    throw new IllegalArgumentException("unavailable");
+                }
+                return super.getTime();
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Dates.getFragmentInHours(date, CalendarField.YEAR));
+        assertEquals(1, reads.get());
+    }
 
     @BeforeEach
     public void rememberDefaults() {
@@ -184,6 +218,48 @@ public class DatesXmlJulianAndCustomZoneTest extends TestBase {
 
         assertEquals("-0001-12-31T00:00:00.000Z", created.toXMLFormat());
         assertEquals(lastDayOf1Bce, created.toGregorianCalendar().getTimeInMillis());
+    }
+
+    @Test
+    public void xmlYearCannotWrapIntoUnrelatedDateDuringConversion() {
+        final DatatypeFactory factory = DatatypeFactory.newDefaultInstance();
+        final StringBuilder output = new StringBuilder();
+
+        for (final String year : new String[] { "4294969296", "-4294969296", "300000000", "-300000000" }) {
+            final String text = year + "-01-01T00:00:00Z";
+            final XMLGregorianCalendar calendar = factory.newXMLGregorianCalendar(text);
+
+            assertEquals(text, Dates.format(calendar));
+            assertThrows(IllegalArgumentException.class, () -> Dates.format(calendar, "G yyyy-MM-dd"));
+            assertThrows(IllegalArgumentException.class, () -> Dates.format(calendar, null, UTC));
+            assertThrows(IllegalArgumentException.class, () -> Dates.formatTo(calendar, "G yyyy-MM-dd", output));
+            assertThrows(IllegalArgumentException.class, () -> Dates.formatTo(calendar, null, UTC, output));
+            assertEquals(0, output.length());
+        }
+    }
+
+    @Test
+    public void fractionalJdbcTimestampBeforeEpochPreservesNanosAndFloorsLegacyMillis() {
+        final String input = "1969-12-31 23:59:59.999999999";
+        final Instant instant = Instant.ofEpochSecond(-1, 999_999_999);
+
+        assertEquals(instant, Dates.parseToTimestamp(input, null, UTC).toInstant());
+        assertEquals(-1L, Dates.parseToJUDate(input, null, UTC).getTime());
+        assertEquals(-1L, Dates.parseToCalendar(input, null, UTC).getTimeInMillis());
+        assertEquals("1969-12-31T23:59:59.999999999Z", Dates.parseToXMLGregorianCalendar(input, null, UTC).toXMLFormat());
+        assertEquals("1969-12-31T23:59:59.990Z", Dates.parseToXMLGregorianCalendar("1969-12-31 23:59:59.99", null, UTC).toXMLFormat());
+    }
+
+    @Test
+    public void xmlCalendarRejectsBceLeapDayWhenRenumberedYearIsInvalid() {
+        final long leapDay = Instant.parse("0000-02-29T00:00:00Z").toEpochMilli();
+
+        assertThrows(IllegalArgumentException.class, () -> Dates.createXMLGregorianCalendar(leapDay, UTC));
+        assertThrows(IllegalArgumentException.class, () -> Dates.createXMLGregorianCalendar(Dates.createCalendar(leapDay, UTC)));
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToXMLGregorianCalendar("BC 0001-02-29", "G yyyy-MM-dd", UTC));
+
+        assertEquals("-0001-02-28T23:59:59.999Z", Dates.createXMLGregorianCalendar(leapDay - 1, UTC).toXMLFormat());
+        assertEquals("-0001-03-01T00:00:00.000Z", Dates.createXMLGregorianCalendar(leapDay + 86_400_000L, UTC).toXMLFormat());
     }
 
     @Test

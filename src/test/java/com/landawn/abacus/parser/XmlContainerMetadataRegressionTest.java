@@ -1,14 +1,18 @@
 package com.landawn.abacus.parser;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Modifier;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -28,16 +32,144 @@ import java.util.TreeSet;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.MapEntity;
 
 @Tag("unit")
 public class XmlContainerMetadataRegressionTest extends TestBase {
+    @Test
+    void metadataUsesTheActualDeclarationBeforeAndAfterApplicationLookup() throws Exception {
+        final URL root = IndependentModel.class.getProtectionDomain().getCodeSource().getLocation();
+        try (var loader = new URLClassLoader(new URL[] { root }, ClassLoader.getPlatformClassLoader())) {
+            final Class<?> order = loader.loadClass(IndependentModel.Order.class.getName());
+            final Class<?> item = loader.loadClass(IndependentModel.Item.class.getName());
+            final String value = "{\"name\":\"tea\",\"label\":\"GREEN\"}";
+            final Object original = Type.of(order)
+                    .valueOf("{\"array\":[" + value + "],\"items\":[" + value + "],\"rows\":[" + value + "],\"byKey\":{\"a\":" + value + "}}");
+            final Set<Class<?>> models = new HashSet<>();
+            for (final Class<?> type : IndependentModel.class.getDeclaredClasses()) {
+                models.add(loader.loadClass(type.getName()));
+            }
+
+            // All readers must see the unprimed registry first. The second pass
+            // puts a different model with the same spelling in the global registry.
+            final XmlSerConfig settings = new XmlSerConfig().setWriteTypeInfo(true);
+            for (final boolean applicationFirst : List.of(false, true)) {
+                if (applicationFirst) {
+                    for (final Class<?> type : IndependentModel.class.getDeclaredClasses()) {
+                        Type.of(type);
+                    }
+                }
+                for (final Arguments pair : backends().toList()) {
+                    final boolean abacus = (boolean) pair.get()[0];
+                    final XmlParserType backend = (XmlParserType) pair.get()[1];
+                    final XmlParser parser = abacus ? new AbacusXmlParserImpl(backend) : new XmlParserImpl(backend);
+                    final String xml = parser.serialize(original, settings);
+                    assertTrue(xml.contains(order.getCanonicalName()), xml);
+                    assertTrue(xml.contains(item.getCanonicalName()), xml);
+                    checkOrder(order, item, parser.deserialize(xml, order));
+                    if (applicationFirst) {
+                        final XmlParser explicit = abacus ? new AbacusXmlParserImpl(backend, null, null, models)
+                                : new XmlParserImpl(backend, null, null, models);
+                        checkOrder(order, item, explicit.deserialize(xml, order));
+                        checkSubtype(loader, explicit, settings);
+                    }
+                }
+            }
+        }
+    }
+
+    public static final class ConfiguredSlots {
+        public java.util.Optional<List<Object>> items;
+        public java.util.Optional<Map<String, Object>> entries;
+        public Map<String, List<Object>> groups;
+        @JsonXmlField(type = "Map<BooleanChar, Object>")
+        public Map<Boolean, Object> labels;
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void compactAndNestedKeysUseTheConfiguredClass(final boolean abacus, final XmlParserType backend) throws Exception {
+        final XmlParser parser = abacus ? new AbacusXmlParserImpl(backend) : new XmlParserImpl(backend);
+        final URL root = IndependentModel.class.getProtectionDomain().getCodeSource().getLocation();
+        try (var loader = new URLClassLoader(new URL[] { root }, ClassLoader.getPlatformClassLoader())) {
+            final Class<?> item = loader.loadClass(IndependentModel.Item.class.getName());
+            final String value = "{\"name\":\"tea\"}";
+            final String entry = "{\"x\":" + value + "}";
+            final String group = "{\"x\":[" + value + "]}";
+            final String bean = "<bean><items>[" + value + "]</items><entries>" + entry + "</entries><groups>" + group + "</groups><labels>{\"Y\":" + value
+                    + "}</labels></bean>";
+
+            for (final Class<?> expected : List.of(item, IndependentModel.Item.class, item)) {
+                final XmlDeserConfig config = new XmlDeserConfig().setElementType(expected).setMapValueType(expected);
+                final Map<?, ?> map = parser.deserialize("<map>" + entry + "</map>", config, Map.class);
+                final ConfiguredSlots copy = parser.deserialize(bean, config, ConfiguredSlots.class);
+                for (final Object actual : List.of(map.get("x"), copy.items.orElseThrow().getFirst(), copy.entries.orElseThrow().get("x"),
+                        copy.groups.get("x").getFirst(), copy.labels.get(true))) {
+                    assertSame(expected, actual.getClass());
+                    assertEquals("tea", expected.getField("name").get(actual));
+                }
+            }
+        }
+    }
+
+    @Test
+    void combiningMetadataAndDeclarationsKeepsBothDefiningLoaders() throws Exception {
+        final URL root = IndependentModel.class.getProtectionDomain().getCodeSource().getLocation();
+        try (var first = new URLClassLoader(new URL[] { root }, ClassLoader.getPlatformClassLoader());
+             var second = new URLClassLoader(new URL[] { root }, ClassLoader.getPlatformClassLoader())) {
+            final Class<?> key = first.loadClass(IndependentModel.Item.class.getName());
+            final Class<?> value = second.loadClass(key.getName());
+            // A single name lookup cannot represent the two different classes in Map<Item, Item>.
+            final Type<?> merged = AbstractXmlParser.refineDeclaredSchema(Type.ofMap(Object.class, value), Type.ofMap(key, Object.class));
+            assertSame(key, merged.parameterTypes().getFirst().javaType());
+            assertSame(value, merged.parameterTypes().getLast().javaType());
+
+            final Type<?> array = AbstractXmlParser.refineDeclaredSchema(Type.of(Object[].class), Type.of(value.arrayType()));
+            assertSame(value.arrayType(), array.javaType());
+            assertSame(value, array.elementType().javaType());
+
+            final Type<?> nested = AbstractXmlParser.refineDeclaredSchema(Type.of("java.util.Optional<List<Object>>"), Type.ofList(key));
+            assertSame(key, nested.elementType().elementType().javaType());
+        }
+    }
+
+    private static void checkOrder(final Class<?> order, final Class<?> item, final Object copy) throws ReflectiveOperationException {
+        assertSame(order, copy.getClass());
+        for (final Object element : List.of(((Object[]) order.getField("array").get(copy))[0], ((List<?>) order.getField("items").get(copy)).getFirst(),
+                ((List<?>) order.getField("rows").get(copy)).getFirst(), ((Map<?, ?>) order.getField("byKey").get(copy)).get("a"))) {
+            assertSame(item, element.getClass());
+            assertEquals("tea", item.getField("name").get(element));
+            assertEquals("GREEN", ((Enum<?>) item.getField("label").get(element)).name());
+        }
+    }
+
+    private static void checkSubtype(final ClassLoader loader, final XmlParser parser, final XmlSerConfig settings) throws ReflectiveOperationException {
+        final Class<?> gift = loader.loadClass(IndependentModel.Gift.class.getName());
+        final Class<?> custom = loader.loadClass(IndependentModel.Custom.class.getName());
+        final Object original = gift.getConstructor().newInstance();
+        final Object value = Type.of(custom).valueOf("{\"detail\":\"leaf\"}");
+        gift.getField("item").set(original, value);
+        gift.getField("open").set(original, value);
+        final String xml = parser.serialize(original, settings);
+        assertTrue(xml.contains(custom.getCanonicalName()), xml);
+        final Object copy = parser.deserialize(xml, gift);
+        for (final String field : List.of("item", "open")) {
+            final Object actual = gift.getField(field).get(copy);
+            assertSame(custom, actual.getClass(), xml);
+            assertEquals("leaf", custom.getField("detail").get(actual), xml);
+        }
+    }
+
     static Stream<Arguments> backends() {
         return XmlWrappedObjectRegressionTest.backends();
     }
@@ -84,6 +216,367 @@ public class XmlContainerMetadataRegressionTest extends TestBase {
     private static XmlParser parser(final boolean abacus, final XmlParserType backend) {
         return abacus ? new AbacusXmlParserImpl(backend, null, null, Set.of(IntegerList.class, IdentityIntegerSet.class))
                 : new XmlParserImpl(backend, null, null, Set.of(IntegerList.class, IdentityIntegerSet.class));
+    }
+
+    public static final class HeldValues {
+        public Holder<String> text;
+        public Holder<String> literal;
+        public Holder<Integer> number;
+        public Holder<List<Integer>> items;
+        public Holder<Map<String, Integer>> mapping;
+        @JsonXmlField(type = "Holder<Base64Encoded>")
+        public Holder<byte[]> bytes;
+        @JsonXmlField(type = "Holder<BooleanChar>")
+        public Holder<Boolean> flag;
+        @JsonXmlField(type = "Holder<List<Base64Encoded>>")
+        public Holder<List<byte[]>> encoded;
+        @JsonXmlField(type = "Holder<Map<BooleanChar, Base64Encoded>>")
+        public Holder<Map<Boolean, byte[]>> flags;
+        @JsonXmlField(type = "Holder<BooleanChar[]>")
+        public Holder<Boolean[]> array;
+        public Holder<java.util.Optional<Integer>> optional;
+        public Object open;
+        @JsonXmlField(type = "List<Base64Encoded>")
+        public Object openAlias;
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void heldNullsUseTheXmlMarkerAndLiteralNullRemainsText(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = abacus ? new AbacusXmlParserImpl(backend, null, null, Set.of(HeldValues.class))
+                : new XmlParserImpl(backend, null, null, Set.of(HeldValues.class));
+        final HeldValues input = new HeldValues();
+        input.text = Holder.of(null);
+        input.literal = Holder.of("null");
+        input.number = Holder.of(null);
+        input.items = Holder.of(null);
+        input.mapping = Holder.of(null);
+        input.bytes = Holder.of(null);
+        input.flag = Holder.of(null);
+        input.encoded = Holder.of(null);
+        input.flags = Holder.of(null);
+        input.array = Holder.of(null);
+        input.optional = Holder.of(java.util.Optional.empty());
+        input.open = Holder.of(null);
+        final List<byte[]> encoded = List.of(new byte[] { 1, 2 });
+
+        for (final boolean types : List.of(false, true)) {
+            for (final boolean names : List.of(false, true)) {
+                input.openAlias = types ? Holder.of(encoded) : java.util.Optional.of(encoded);
+                final XmlSerConfig writer = XmlSerConfig.create()
+                        .setTagByPropertyName(names)
+                        .setWriteTypeInfo(types)
+                        .setWriteNullBooleanAsFalse(types)
+                        .setWriteNullNumberAsZero(types)
+                        .setExclusion(names ? Exclusion.NULL : Exclusion.NONE);
+                final String xml = parser.serialize(input, writer);
+                assertTrue(xml.contains("isNull=\"true\""), xml);
+                final HeldValues output = parser.deserialize(xml, HeldValues.class);
+
+                assertEquals(Holder.of("null"), output.literal, xml);
+                assertNull(output.open, xml);
+                assertTrue(xml.contains("AQI="), xml);
+                assertArrayEquals(encoded.get(0), (byte[]) ((List<?>) output.openAlias).get(0), xml);
+                for (final Holder<?> held : java.util.Arrays.asList(output.text, output.number, output.items, output.mapping, output.bytes, output.flag,
+                        output.encoded, output.flags, output.array, output.optional)) {
+                    assertNotNull(held, xml);
+                    assertNull(held.value(), xml);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void heldNullSlotsReadLikeExplicitMarkersWithoutDroppingNeighbours(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = parser(abacus, backend);
+        final Type<Map<String, Holder<Integer>>> mapType = Type.of("Map<String, Holder<Integer>>");
+        final Type<List<Holder<Integer>>> listType = Type.of("List<Holder<Integer>>");
+        final Type<Holder<Integer>[]> arrayType = Type.of("Holder<Integer>[]");
+        final Map<String, Holder<Integer>> values = new LinkedHashMap<>();
+        values.put("absent", Holder.of(null));
+        values.put("after", Holder.of(7));
+
+        for (final boolean types : List.of(false, true)) {
+            final XmlSerConfig writer = XmlSerConfig.create().setWriteTypeInfo(types);
+            final String xml = parser.serialize(values, writer);
+            final Map<String, Holder<Integer>> result = parser.deserialize(xml, mapType);
+            assertTrue(result.containsKey("absent"), xml);
+            // The standard StAX map reader uses the type default for a null marker. The other readers preserve null.
+            assertEquals(!abacus && backend == XmlParserType.StAX ? Holder.of(null) : null, result.get("absent"), xml);
+            assertEquals(Holder.of(7), result.get("after"), xml);
+
+            final List<Holder<Integer>> list = parser.deserialize(parser.serialize(new ArrayList<>(values.values()), writer), listType);
+            assertEquals(java.util.Arrays.asList(null, Holder.of(7)), list);
+            final Holder<Integer>[] array = parser.deserialize(parser.serialize(values.values().toArray(Holder<?>[]::new), writer), arrayType);
+            assertArrayEquals(new Holder<?>[] { null, Holder.of(7) }, array);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void heldParentsKeepTheirSlotAndAreNotSerializedAgain(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = parser(abacus, backend);
+        final Map<String, Object> map = new LinkedHashMap<>();
+        map.put("self", Holder.of(map));
+        map.put("tail", 7);
+        final List<Object> mixed = new ArrayList<>();
+        mixed.add(Holder.of(null));
+        mixed.add(Holder.of(mixed));
+        mixed.add(Map.of("tail", 7)); // Force per-element XML on the standard writer.
+        final XmlSerConfig writer = XmlSerConfig.create().setCircularReferenceSupported(true).setWriteTypeInfo(false);
+
+        final String mapXml = parser.serialize(map, writer);
+        final Map<String, Integer> result = parser.deserialize(mapXml, Type.of("Map<String, Integer>"));
+        assertTrue(result.containsKey("self"), mapXml);
+        assertNull(result.get("self"), mapXml);
+        assertEquals(7, result.get("tail"), mapXml);
+
+        final String listXml = parser.serialize(mixed, writer);
+        final List<Map<String, Integer>> list = parser.deserialize(listXml, Type.of("List<Map<String, Integer>>"));
+        assertEquals(java.util.Arrays.asList(null, null, Map.of("tail", 7)), list, listXml);
+        assertThrows(ParsingException.class, () -> parser.serialize(map, XmlSerConfig.create().setCircularReferenceSupported(false)));
+        final Holder<Object> cycle = Holder.of(null);
+        cycle.setValue(cycle);
+        assertThrows(ParsingException.class, () -> parser.serialize(Map.of("v", cycle), writer));
+        assertThrows(ParsingException.class, () -> parser.serialize(Map.of("v", Holder.of(com.landawn.abacus.util.u.Nullable.of(null))), writer));
+    }
+
+    @ParameterizedTest
+    @MethodSource("xmlBackends")
+    void mapEntityHoldsAnActualNullInsteadOfTheWordNull(final XmlParserType backend) {
+        final XmlParser parser = parser(false, backend);
+        final MapEntity source = new MapEntity("Sample").set("n", Holder.of(null)).set("tail", "after");
+        final String text = parser.serialize(source);
+        assertTrue(text.contains("<n isNull=\"true\""), text);
+        final MapEntity result = parser.deserialize(text, MapEntity.class);
+        assertNull(result.get("n"), text);
+        assertEquals("after", result.get("tail"), text);
+    }
+
+    @org.junit.jupiter.api.Test
+    void abacusMapKeysDistinguishAbsentPayloadsFromTextAndRejectCollisions() {
+        final Type<Map<Holder<String>, Integer>> target = Type.of("Map<Holder<String>, Integer>");
+        final Map<Holder<String>, Integer> values = new LinkedHashMap<>();
+        values.put(Holder.of(null), 1);
+        values.put(Holder.of("null"), 2);
+        final LinkedHashMap<Object, Integer> collisions = new LinkedHashMap<>();
+        collisions.put(null, 1);
+        collisions.put(Holder.of(null), 2);
+
+        for (final XmlParserType backend : XmlParserType.values()) {
+            final XmlParser parser = parser(true, backend);
+            for (final boolean types : List.of(false, true)) {
+                final XmlSerConfig writer = XmlSerConfig.create().setWriteTypeInfo(types);
+                final String text = parser.serialize(values, writer);
+                final Map<Holder<String>, Integer> result = parser.deserialize(text, target);
+                assertEquals(2, result.size(), text);
+                assertEquals(1, result.get(null), text);
+                assertEquals(2, result.get(Holder.of("null")), text);
+                assertThrows(ParsingException.class, () -> parser.serialize(collisions, writer));
+                assertThrows(ParsingException.class, () -> parser.serialize(collisions.reversed(), writer));
+
+                writer.setIgnoredPropNames(Map.class, Set.of("null"));
+                assertEquals(Map.of(Holder.of("null"), 2), parser.deserialize(parser.serialize(values, writer), target));
+                writer.setIgnoredPropNames(Map.class, Set.of("Holder[null]"));
+                assertEquals(Collections.singletonMap(null, 1), parser.deserialize(parser.serialize(values, writer), target));
+            }
+        }
+    }
+
+    public static class ContainerProperties {
+        public Object map;
+        public Object e;
+        public Map<String, Long> nested;
+        public List<int[]> arrays;
+    }
+
+    public static class AliasedProperties<T> {
+        @JsonXmlField(type = "Map<BooleanChar, Base64Encoded>")
+        public Map<Boolean, T> entries;
+        @JsonXmlField(type = "List<Map<BooleanChar, Base64Encoded>>")
+        public List<Map<Boolean, T>> siblings;
+        @JsonXmlField(type = "List<Base64Encoded>")
+        public List<T> values;
+    }
+
+    public static final class AliasedRoot extends AliasedProperties<byte[]> {
+        @JsonXmlField(type = "BooleanChar")
+        public boolean enabled;
+        @com.landawn.abacus.annotation.Type("Map<BooleanInt, Object>")
+        public Map<Boolean, Object> links;
+        @JsonXmlField(type = "java.util.Optional<Map<BooleanChar, Base64Encoded>>")
+        public java.util.Optional<Map<Boolean, byte[]>> wrapped;
+        @JsonXmlField(type = "Holder<Map<BooleanChar, Base64Encoded>>")
+        public Holder<Map<Boolean, byte[]>> held;
+        @JsonXmlField(type = "Map<BooleanChar, Base64Encoded>[]")
+        public Map<Boolean, byte[]>[] array;
+        public Map<String, Integer> ordinary;
+    }
+
+    private static final class FlagMap<T> extends LinkedHashMap<Boolean, T> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static AliasedRoot aliasedRoot() {
+        final AliasedRoot bean = new AliasedRoot();
+        final byte[] bytes = { 1, 2 };
+        bean.entries = new FlagMap<>();
+        bean.entries.put(true, bytes);
+        bean.siblings = List.of(bean.entries, bean.entries);
+        bean.values = List.of(bytes);
+        bean.enabled = true;
+        bean.links = Map.of(true, bean);
+        bean.wrapped = java.util.Optional.of(bean.entries);
+        bean.held = Holder.of(bean.entries);
+        bean.array = new Map[] { bean.entries, bean.entries };
+        bean.ordinary = new LinkedHashMap<>(Map.of("ordinaryKey", 7));
+        return bean;
+    }
+
+    private static void assertAliasedRoot(final AliasedRoot bean, final String text) {
+        final byte[] bytes = { 1, 2 };
+        assertArrayEquals(bytes, bean.entries.get(true), text);
+        assertEquals(2, bean.siblings.size(), text);
+        for (final Map<Boolean, byte[]> sibling : bean.siblings) {
+            assertArrayEquals(bytes, sibling.get(true), text);
+        }
+        assertArrayEquals(bytes, bean.values.get(0), text);
+        assertTrue(bean.enabled, text);
+        assertTrue(bean.links.containsKey(true), text);
+        assertNull(bean.links.get(true), text);
+        assertArrayEquals(bytes, bean.wrapped.orElseThrow().get(true), text);
+        assertArrayEquals(bytes, bean.held.value().get(true), text);
+        assertArrayEquals(bytes, bean.array[0].get(true), text);
+        assertArrayEquals(bytes, bean.array[1].get(true), text);
+        assertEquals(Map.of("ordinaryKey", 7), bean.ordinary, text);
+    }
+
+    @org.junit.jupiter.api.Test
+    void jsonPreservesDeclaredAliasesWithinSubclassesAndRepeatedSiblings() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final String json = parser.serialize(aliasedRoot(), JsonSerConfig.create().setCircularReferenceSupported(true));
+        assertTrue(json.contains("\"Y\""), json);
+        assertTrue(json.contains("\"1\""), json);
+        assertTrue(json.contains("AQI="), json);
+        assertAliasedRoot(parser.deserialize(json, AliasedRoot.class), json);
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void xmlAliasesStayInTheDeclaredSchemaAndShareTheEnclosingCyclePath(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = abacus ? new AbacusXmlParserImpl(backend, null, null, Set.of(AliasedRoot.class))
+                : new XmlParserImpl(backend, null, null, Set.of(AliasedRoot.class));
+        final AliasedRoot bean = aliasedRoot();
+
+        for (final boolean writeTypes : new boolean[] { false, true }) {
+            for (final boolean pretty : new boolean[] { false, true }) {
+                for (final boolean named : new boolean[] { false, true }) {
+                    final XmlSerConfig writer = XmlSerConfig.create()
+                            .setWriteTypeInfo(writeTypes)
+                            .setTagByPropertyName(named)
+                            .setPrettyFormat(pretty)
+                            .setCircularReferenceSupported(true);
+                    final String xml = parser.serialize(bean, writer);
+                    assertTrue(xml.contains("AQI="), xml);
+                    assertFalse(xml.contains("Base64Encoded") || xml.contains("BooleanChar") || xml.contains("BooleanInt"), xml);
+                    assertTrue(xml.contains("<map"), xml); // The ordinary unannotated map retains the native XML representation.
+                    assertAliasedRoot(parser.deserialize(xml, AliasedRoot.class), xml);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void structuralNamesStillApplyToActualKeysAndProperties(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = abacus ? new AbacusXmlParserImpl(backend, null, null, Set.of(ContainerProperties.class))
+                : new XmlParserImpl(backend, null, null, Set.of(ContainerProperties.class));
+        final XmlDeserConfig config = XmlDeserConfig.create().setValueType("map", String.class).setValueType("e", Integer.class);
+        final Map<String, Long> source = Map.of("n", 1L, "map", 2L, "e", 3L);
+        final Map<String, Object> expected = Map.of("n", 1L, "map", "2", "e", 3);
+        final ContainerProperties bean = new ContainerProperties();
+        bean.map = 4L;
+        bean.e = 5L;
+        bean.nested = source;
+
+        for (final boolean writeTypes : new boolean[] { false, true }) {
+            final XmlSerConfig writer = XmlSerConfig.create().setWriteTypeInfo(writeTypes).setTagByPropertyName(!writeTypes);
+            final String xml = parser.serialize(bean, writer);
+            final ContainerProperties actual = parser.deserialize(xml, config, ContainerProperties.class);
+            assertEquals("4", actual.map, xml);
+            assertEquals(5, actual.e, xml);
+            assertEquals(expected, actual.nested, xml);
+
+            final String list = parser.serialize(List.of(source), writer);
+            assertEquals(List.of(expected), parser.deserialize(list, config, Type.of("List<Map<String, Long>>")), list);
+
+            final List<?> open = parser.deserialize(list, config, Type.of("List<Object>"));
+            final Map<?, ?> openMap = assertInstanceOf(Map.class, open.get(0), list);
+            assertEquals("2", openMap.get("map"), list);
+            assertEquals(3, openMap.get("e"), list);
+
+            final String map = parser.serialize(Map.of("v", java.util.Optional.of(source)), writer);
+            assertEquals(Map.of("v", java.util.Optional.of(expected)),
+                    parser.deserialize(map, config, Type.of("Map<String, java.util.Optional<Map<String, Long>>>")), map);
+        }
+
+        final String compact = "<list>[{\"n\":1,\"map\":2,\"e\":3}]</list>";
+        assertEquals(List.of(expected), parser.deserialize(compact, config, Type.of("List<Map<String, Long>>")));
+        assertEquals(List.of(7L), parser.deserialize("<list><e>7</e></list>", config, Type.of("List<Long>")));
+    }
+
+    @ParameterizedTest
+    @MethodSource("backends")
+    void namedContainerTypesOnlySupplyMissingSchemas(final boolean abacus, final XmlParserType backend) {
+        final XmlParser parser = parser(abacus, backend);
+        final XmlDeserConfig config = XmlDeserConfig.create()
+                .setValueType("map", Type.of("TreeMap<String, Integer>"))
+                .setValueType("list", Type.of("Set<Integer>"))
+                .setValueType("set", Type.of("List<Integer>"))
+                .setValueType("collection", String.class)
+                .setValueType("array", String.class);
+
+        final String maps = parser.serialize(List.of(Map.of("n", 1L)));
+        final List<?> typed = parser.deserialize(maps, config, Type.of("List<HashMap<String, Long>>"));
+        assertEquals(Map.of("n", 1L), assertInstanceOf(HashMap.class, typed.get(0)), maps);
+        final List<?> open = parser.deserialize(maps, config, Type.of("List<Object>"));
+        assertEquals(Map.of("n", 1), assertInstanceOf(TreeMap.class, open.get(0)), maps);
+
+        final String lists = parser.serialize(List.of(List.of(2L, 2L, 1L)));
+        assertEquals(List.of(List.of(2L, 2L, 1L)), parser.deserialize(lists, config, Type.of("List<ArrayList<Long>>")), lists);
+        final String sets = parser.serialize(List.of(Set.of(1L, 2L)));
+        assertEquals(List.of(Set.of(1L, 2L)), parser.deserialize(sets, config, Type.of("List<Set<Long>>")), sets);
+        final String collection = abacus ? "<list><e><collection>[1]</collection></e></list>" : "<list><collection>[1]</collection></list>";
+        assertEquals(List.of(List.of(1L)), parser.deserialize(collection, config, Type.of("List<List<Long>>")), collection);
+        final String array = abacus ? "<list><e><array>[1]</array></e></list>" : "<list><array>[1]</array></list>";
+        final List<Long[]> arrays = parser.deserialize(array, config, Type.of("List<Long[]>"));
+        assertArrayEquals(new Long[] { 1L }, arrays.get(0), array);
+    }
+
+    @ParameterizedTest
+    @MethodSource("xmlBackends")
+    void scalarWrappersPreservePrimitiveArrays(final XmlParserType backend) {
+        final XmlParser parser = parser(false, backend);
+        for (final Object array : List.of(new boolean[] { true, false }, new byte[] { 1, 2 }, new short[] { 1, 2 }, new int[] { 1, 2 }, new long[] { 1, 2 },
+                new float[] { 1, 2 }, new double[] { 1, 2 }, new char[] { 'a', 'b' }, new Integer[] { 1, 2 })) {
+            final String type = array.getClass().getSimpleName();
+            final String content = array instanceof char[] ? "[\"a\",\"b\"]" : array instanceof boolean[] ? "[true,false]" : "[1,2]";
+            final String list = "<list><e type=\"" + type + "\">" + content + "</e></list>";
+            final List<?> values = parser.deserialize(list, Type.of("List<" + type + ">"));
+            assertEquals(array.getClass(), values.get(0).getClass(), list);
+            assertArrayEquals(new Object[] { array }, values.toArray(), list);
+            final String wrapper = "<list><e>" + content + "</e></list>";
+            final List<java.util.Optional<?>> wrapped = parser.deserialize(wrapper, Type.of("List<java.util.Optional<" + type + ">>"));
+            assertArrayEquals(new Object[] { array }, new Object[] { wrapped.get(0).orElseThrow() }, type);
+        }
+
+        final ContainerProperties bean = parser.deserialize("<bean><arrays><e>[1,2]</e><e>[]</e></arrays></bean>", ContainerProperties.class);
+        assertArrayEquals(new int[] { 1, 2 }, bean.arrays.get(0));
+        assertArrayEquals(new int[0], bean.arrays.get(1));
+        final int[][] matrix = parser.deserialize("<array><e>[3,4]</e></array>", int[][].class);
+        assertArrayEquals(new int[][] { { 3, 4 } }, matrix);
     }
 
     // Runtime implementation metadata must remain a hint when the reader cannot construct that implementation.
@@ -437,8 +930,8 @@ public class XmlContainerMetadataRegressionTest extends TestBase {
         assertEquals(Map.of("a", "b"), assertInstanceOf(LinkedHashMap.class, parser.deserialize(mapXml, Object.class), mapXml), mapXml);
     }
 
-    // The shared helpers every reader uses for metadata: getConcreteClass drops the class and newPropInstance treats it
-    // as a failed construction. Public JDK, Abacus and application containers keep their metadata class.
+    // Non-public JDK implementations use the declared fallback. A missing fallback still reports why
+    // the named class was not constructed. Public JDK, Abacus and application containers keep their class.
     @org.junit.jupiter.api.Test
     void sharedConstructionHelpersNeverConstructNonPublicJdkContainers() {
         for (final Object value : List.of(Collections.emptyList(), Collections.emptySet(), Collections.emptyMap(), Collections.emptyNavigableSet(),
@@ -449,7 +942,8 @@ public class XmlContainerMetadataRegressionTest extends TestBase {
             assertSame(Object.class, AbstractParser.getConcreteClass(cls, Object.class), cls.getName());
             final Object created = AbstractParser.newPropInstance(declared, cls);
             assertTrue(Modifier.isPublic(created.getClass().getModifiers()), created.getClass().getName());
-            assertThrows(ParsingException.class, () -> AbstractParser.newPropInstance(null, cls), cls.getName());
+            final ParsingException missing = assertThrows(ParsingException.class, () -> AbstractParser.newPropInstance(null, cls), cls.getName());
+            assertTrue(assertInstanceOf(IllegalArgumentException.class, missing.getCause()).getMessage().contains(cls.getName()));
         }
 
         for (final Class<?> cls : List.of(ArrayList.class, LinkedList.class, HashSet.class, LinkedHashSet.class, TreeSet.class, java.util.ArrayDeque.class,
@@ -459,6 +953,32 @@ public class XmlContainerMetadataRegressionTest extends TestBase {
             assertSame(cls, AbstractParser.getConcreteClass(cls, declared), cls.getName());
             assertSame(cls, AbstractParser.newPropInstance(declared, cls).getClass(), cls.getName());
         }
+    }
+
+    @org.junit.jupiter.api.Test
+    void routineJdkMetadataFallbackDoesNotAllocateAnExceptionPerItem() {
+        final var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        org.junit.jupiter.api.Assumptions.assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final var allocations = (com.sun.management.ThreadMXBean) bean;
+        org.junit.jupiter.api.Assumptions.assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+
+        final Class<?> metadata = List.of(1).getClass();
+        final Object[] results = new Object[128];
+        for (int i = 0; i < results.length; i++) {
+            results[i] = AbstractParser.newPropInstance(List.class, metadata);
+        }
+
+        final long before = allocations.getCurrentThreadAllocatedBytes();
+        for (int i = 0; i < results.length; i++) {
+            results[i] = AbstractParser.newPropInstance(List.class, metadata);
+        }
+        final long bytesPerList = (allocations.getCurrentThreadAllocatedBytes() - before) / results.length;
+
+        for (final Object result : results) {
+            assertInstanceOf(ArrayList.class, result);
+        }
+        // Leave room for the list and VM variation. Even with logging off, the old exception cost over 800 bytes.
+        assertTrue(bytesPerList < 256, () -> "Allocated " + bytesPerList + " bytes per metadata fallback");
     }
 
     private static class PrivateApplicationList extends ArrayList<Object> {
@@ -487,4 +1007,40 @@ public class XmlContainerMetadataRegressionTest extends TestBase {
     }
 
     // ---- deep review 2026-10-27 G140 end ----
+}
+
+// Pure JDK model so a second defining loader can share the library without loading the test framework.
+final class IndependentModel {
+    public enum Label {
+        GREEN
+    }
+
+    public static class Item {
+        public String name;
+        public Label label;
+    }
+
+    public static final class Custom extends Item {
+        public String detail;
+    }
+
+    public static final class Gift {
+        public Item item;
+        public Object open;
+    }
+
+    public static final class Rows extends ArrayList<Item> {
+        private static final long serialVersionUID = 1;
+    }
+
+    public static final class ByKey extends LinkedHashMap<String, Item> {
+        private static final long serialVersionUID = 1;
+    }
+
+    public static final class Order {
+        public Item[] array;
+        public List<Item> items;
+        public Rows rows;
+        public ByKey byKey;
+    }
 }

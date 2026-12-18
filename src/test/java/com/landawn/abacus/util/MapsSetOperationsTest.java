@@ -31,6 +31,35 @@ public class MapsSetOperationsTest extends MapsTestSupport {
         return lru;
     }
 
+    @Test
+    void comparisonReusesSizeAndEmptinessChecks() {
+        final class CountedMap extends HashMap<String, Integer> {
+            int probes;
+
+            @Override
+            public int size() {
+                probes++;
+                return super.size();
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return size() == 0;
+            }
+        }
+
+        final CountedMap second = new CountedMap();
+        second.put("shared", 1);
+        second.put("right", 2);
+        final Map<String, Integer> first = Map.of("shared", 1, "left", 3);
+        assertEquals(Map.of("shared", 1), Maps.intersection(first, second));
+        assertEquals(1, second.probes);
+        assertEquals(1, Maps.difference(first, second).size());
+        assertEquals(2, second.probes);
+        assertEquals(2, Maps.symmetricDifference(first, second).size());
+        assertEquals(3, second.probes);
+    }
+
     // difference
 
     @Test

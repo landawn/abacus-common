@@ -22,16 +22,9 @@ import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Strings;
 
 /**
- * The abstract base class for {@code CharSequence} types in the type system.
- * <p>
- * This class provides common functionality for handling {@code CharSequence} implementations
- * such as {@link String}, {@link StringBuilder}, {@link StringBuffer}, and other custom
- * {@code CharSequence} types.
- * {@code CharSequence} types are treated as primary types that can be directly serialized and
- * deserialized; comparability and immutability vary by subtype (types are comparable only when
- * their underlying {@code CharSequence} class implements {@link Comparable}, {@code String}-backed
- * types are immutable, while the {@code StringBuilder}/{@code StringBuffer} handlers report mutable).
- * </p>
+ * Base handler for character sequences. Comparability follows the Java class.
+ * String handlers report immutable values, while {@link StringBuilder} and
+ * {@link StringBuffer} handlers report mutable values.
  *
  * @param <T> the specific {@code CharSequence} type (e.g., {@code String}, {@code StringBuilder}, {@code StringBuffer})
  * @see AbstractStringType
@@ -83,21 +76,7 @@ public abstract class AbstractCharSequenceType<T extends CharSequence> extends A
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         Objects.requireNonNull(writer);
-
-        final String str = x == null ? (config != null && config.isWriteNullStringAsEmpty() ? Strings.EMPTY : null) : stringOf(x);
-
-        if (str == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final char ch = config == null ? 0 : config.getStringQuotation();
-
-            if (ch == 0) {
-                Utils.writeStringContent(writer, str, ch);
-            } else {
-                writer.write(ch);
-                Utils.writeStringContent(writer, str, ch);
-                writer.write(ch);
-            }
-        }
+        final String text = x == null ? (config != null && config.isWriteNullStringAsEmpty() ? Strings.EMPTY : null) : stringOf(x);
+        writeText(writer, text, config);
     }
 }

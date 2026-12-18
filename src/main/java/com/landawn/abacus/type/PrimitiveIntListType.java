@@ -16,6 +16,7 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -132,8 +133,6 @@ public final class PrimitiveIntListType extends AbstractPrimitiveListType<IntLis
      * // nullStr equals null
      * }</pre>
      *
-     * <p>The representation is intended to be parsed by {@link #valueOf(String)}.</p>
-     *
      * @param x the list to convert; may be {@code null}
      * @return the array-type string representation, or {@code null} if {@code x} is {@code null}
      * @implNote With the built-in array handler, this method formats the backing array directly up to {@code x.size()},
@@ -154,9 +153,8 @@ public final class PrimitiveIntListType extends AbstractPrimitiveListType<IntLis
     }
 
     /**
-     * Parses a string representation and creates an IntList.
-     * The string should contain comma-separated integer values enclosed in square brackets.
-     * For example, "[1, 2, 3]" will be parsed to an IntList containing {1, 2, 3}.
+     * Parses the input with the list's {@link #arrayType() array handler} and wraps the resulting array in an {@link IntList}.
+     * The built-in {@link PrimitiveIntArrayType#valueOf(String) int array parser} accepts comma-separated elements with optional square brackets.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -171,11 +169,7 @@ public final class PrimitiveIntListType extends AbstractPrimitiveListType<IntLis
      * // nullList equals null
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
-     * @param str the string to parse, expected format is "[value1, value2, ...]"
+     * @param str the list text to parse
      * @return the parsed IntList, or {@code null} if the input string is {@code null}, empty or blank
      * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
      *         contains a malformed Unicode escape.
@@ -252,6 +246,8 @@ public final class PrimitiveIntListType extends AbstractPrimitiveListType<IntLis
     @SuppressWarnings("deprecation")
     @Override
     public void appendTo(final Appendable appendable, final IntList x) throws NullPointerException, IOException {
+        Objects.requireNonNull(appendable);
+
         if (x == null) {
             appendable.append(NULL_STRING);
         } else if (arrayType instanceof PrimitiveIntArrayType) {
@@ -301,6 +297,8 @@ public final class PrimitiveIntListType extends AbstractPrimitiveListType<IntLis
     @SuppressWarnings("deprecation")
     @Override
     public void serializeTo(final CharacterWriter writer, final IntList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else if (arrayType instanceof PrimitiveIntArrayType) {

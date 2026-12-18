@@ -2,6 +2,7 @@ package com.landawn.abacus.guava;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,6 +11,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemException;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.NotDirectoryException;
@@ -121,7 +123,16 @@ public class FilesTest extends FilesTestSupport {
         Files.deleteRecursively(single, RecursiveDeleteOption.ALLOW_INSECURE);
         assertFalse(java.nio.file.Files.exists(single));
 
-        assertThrows(NoSuchFileException.class, () -> Files.deleteRecursively(path("del-missing"), RecursiveDeleteOption.ALLOW_INSECURE));
+        final Path missing = path("del-missing");
+        final FileSystemException failure = assertThrows(FileSystemException.class,
+                () -> Files.deleteRecursively(missing, RecursiveDeleteOption.ALLOW_INSECURE));
+        assertEquals(missing.toString(), failure.getFile());
+        if (!(failure instanceof NoSuchFileException)) {
+            // A secure directory stream can report just the leaf name. Guava then wraps the failure for the full path.
+            assertEquals(1, failure.getSuppressed().length);
+            final NoSuchFileException leaf = assertInstanceOf(NoSuchFileException.class, failure.getSuppressed()[0]);
+            assertEquals(missing.getFileName().toString(), leaf.getFile());
+        }
     }
 
     @Test
@@ -193,10 +204,23 @@ public class FilesTest extends FilesTestSupport {
         assertTrue(Files.equal(pa, pb));
         assertFalse(Files.equal(pa, pc));
 
-        File dir = path("eq-dir").toFile();
-        assertTrue(dir.mkdir());
-        assertThrows(FileNotFoundException.class, () -> Files.equal(a, dir));
         assertThrows(NoSuchFileException.class, () -> Files.equal(pa, path("missing-eq.txt")));
+    }
+
+    @Test
+    public void testEqualUsesNonzeroFileLengthsBeforeOpeningInputs() throws IOException {
+        final File dir = java.nio.file.Files.createDirectory(path("eq-dir")).toFile();
+        final File empty = java.nio.file.Files.createFile(path("empty.txt")).toFile();
+        // A zero length forces a content comparison even on systems where a directory has a nonzero length.
+        assertThrows(FileNotFoundException.class, () -> Files.equal(empty, dir));
+
+        final File file = file("nonempty.txt");
+        Files.writeString(file, "abc");
+        if (dir.length() != 0 && dir.length() != file.length()) {
+            assertFalse(Files.equal(file, dir));
+        } else {
+            assertThrows(FileNotFoundException.class, () -> Files.equal(file, dir));
+        }
     }
 
     @Test

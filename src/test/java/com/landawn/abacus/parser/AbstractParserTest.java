@@ -474,6 +474,29 @@ public abstract class AbstractParserTest extends AbstractTest {
         assertTrue(e.getMessage().contains("java.util.HashMap"), e.getMessage());
 
         assertThrows(ParsingException.class, () -> AbstractParser.collectionToArray(Arrays.asList(1, 2L), Type.of(Integer[].class)));
+
+        final Type<?> entries = Type.of(java.util.AbstractMap.SimpleEntry[].class);
+        final ParsingException mismatch = assertThrows(ParsingException.class,
+                () -> AbstractParser.collectionToArray(List.of(new java.util.AbstractMap.SimpleEntry<>("k", 1), Map.entry("x", 2)), entries));
+        assertTrue(mismatch.getMessage().contains("index 1"));
+        assertTrue(mismatch.getMessage().contains("SimpleEntry"));
+        assertTrue(mismatch.getCause() instanceof ArrayStoreException);
+    }
+
+    @Test
+    public void primitiveArrayElementsReportTheFirstIncompatibleRow() {
+        final Type<int[][]> matrix = Type.of(int[][].class);
+        final int[] first = { 1 };
+        final Integer[] boxed = { 2 };
+        final int[][] rows = AbstractParser.collectionToArray(Arrays.asList(first, null), matrix);
+        assertSame(first, rows[0]);
+        assertNull(rows[1]);
+
+        final ParsingException mismatch = assertThrows(ParsingException.class,
+                () -> AbstractParser.collectionToArray(Arrays.asList(first, null, boxed), matrix));
+        assertTrue(mismatch.getMessage().contains("index 2"), mismatch.getMessage());
+        assertTrue(mismatch.getCause() instanceof ArrayStoreException);
+        assertThrows(ParsingException.class, () -> AbstractParser.collectionToArray(List.of((Object) boxed), matrix));
     }
 
     // =====================================================================

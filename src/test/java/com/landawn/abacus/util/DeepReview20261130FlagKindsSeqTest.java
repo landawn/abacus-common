@@ -35,7 +35,8 @@ import com.landawn.abacus.TestBase;
  * only inside a loop that reads the source without emitting: distinct() skipping duplicates, and a split chunk or group
  * that is being read.
  * <ul>
- * <li>Results, the elements read and the callbacks run are unchanged when nothing is closed (also on the base).</li>
+ * <li>Results, element reads and callbacks are unchanged when nothing is closed. The default {@code split(1)}
+ * uses one fewer source probe per chunk.</li>
  * <li>A close() made on the traversing thread is seen at once by distinct() and between chunks/groups (also on the
  * base); a chunk/group of at most 1024 elements that is being read when the sequence is closed is completed, as
  * before.</li>
@@ -163,8 +164,13 @@ public class DeepReview20261130FlagKindsSeqTest extends TestBase {
         return ret;
     }
 
-    /** The source hasNext() calls of a traverse() of split(chunkSize) over len elements (the same before and after E9). */
-    private static int splitHasNextCalls(final int len, final int chunkSize) {
+    /** Source hasNext() calls made by the traversal above, including its final exhaustion check. */
+    private static int splitHasNextCalls(final int len, final int chunkSize, final boolean defaultList) {
+        if (defaultList && chunkSize == 1) {
+            // The caller and next() each probe once. The singleton list needs no further fill probe.
+            return 2 * len + 1;
+        }
+
         final int full = len / chunkSize;
         final int partial = len % chunkSize;
         // per chunk: the hasNext() of the caller and the one of next(), then one per element read, and one more that
@@ -185,12 +191,13 @@ public class DeepReview20261130FlagKindsSeqTest extends TestBase {
                 int form = 0;
 
                 for (final Function<Seq<Integer, RuntimeException>, Seq<?, RuntimeException>> stage : splitByCount(n)) {
-                    final String name = "split(" + n + ") form " + form++ + " over " + len;
+                    final String name = "split(" + n + ") form " + form + " over " + len;
                     final Src src = new Src(len);
 
                     assertEquals(chunks(len, n), traverse(stage.apply(seq(src))), name);
                     assertEquals(len, src.nextCalls, name);
-                    assertEquals(splitHasNextCalls(len, n), src.hasNextCalls, name);
+                    assertEquals(splitHasNextCalls(len, n, form == 0), src.hasNextCalls, name);
+                    form++;
                 }
             }
         }

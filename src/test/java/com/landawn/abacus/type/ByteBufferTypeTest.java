@@ -8,6 +8,8 @@ import java.nio.ByteBuffer;
 import java.sql.CallableStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.Base64;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -18,6 +20,92 @@ import com.landawn.abacus.util.N;
 public class ByteBufferTypeTest extends TestBase {
 
     private final ByteBufferType type = new ByteBufferType();
+
+    @Test
+    public void comparisonUsesWrittenBytesAndPreservesBufferState() {
+        final ByteBuffer first = type.valueOf("AQI=");
+        final ByteBuffer second = type.valueOf("AQM=");
+        Assertions.assertFalse(type.equals(first, second));
+        Assertions.assertFalse(type.deepEquals(first, second));
+        Assertions.assertTrue(type.compare(first, second) < 0);
+        Assertions.assertNotEquals(type.hashCode(first), type.hashCode(second));
+
+        final ByteBuffer direct = ByteBuffer.allocateDirect(8).put((byte) 1).mark().put((byte) 2).asReadOnlyBuffer();
+        Assertions.assertTrue(type.deepEquals(first, direct));
+        assertEquals(0, type.compare(direct, first));
+        assertEquals(type.hashCode(first), type.deepHashCode(direct));
+        assertEquals(2, direct.position());
+        assertEquals(8, direct.limit());
+        assertEquals(1, direct.reset().position());
+        Assertions.assertTrue(type.compare(null, direct) < 0);
+        Assertions.assertTrue(type.equals(null, null));
+    }
+
+    @Test
+    public void comparisonRespectsSliceOffsetsSignedBytesAndPrefixLengths() {
+        final ByteBuffer slice = ByteBuffer.wrap(new byte[] { 42, -1, 2, 99 }).slice(1, 3).position(2);
+        final ByteBuffer same = ByteBuffer.wrap(new byte[] { -1, 2, 0 }).position(2);
+        final ByteBuffer shorter = same.duplicate().position(1);
+        final ByteBuffer positive = ByteBuffer.wrap(new byte[] { 1, 2 }).position(2);
+
+        Assertions.assertTrue(type.equals(slice, same));
+        assertEquals(type.stringOf(slice), type.stringOf(same));
+        assertEquals(type.hashCode(slice), type.hashCode(same));
+        Assertions.assertTrue(type.compare(slice, positive) < 0);
+        Assertions.assertTrue(type.compare(shorter, slice) < 0);
+        Assertions.assertFalse(type.deepEquals(shorter, slice));
+        Assertions.assertTrue(type.compare(slice, null) > 0);
+        assertEquals(0, type.compare(null, null));
+        assertEquals(0, type.deepHashCode(null));
+    }
+
+    @Test
+    public void comparisonMatchesWrittenPrefixViewsForAllOffsetsAndPositions() {
+        final ByteBuffer first = ByteBuffer.wrap(new byte[] { 19, 0, -128, 127, -1, 4, 99 }).slice(1, 5);
+        final ByteBuffer second = ByteBuffer.wrap(new byte[] { 11, 12, 0, -128, 127, 1, 4 }).slice(2, 5);
+        final ByteBuffer direct = ByteBuffer.allocateDirect(first.capacity()).put(first.duplicate()).flip();
+        final ByteBuffer[] buffers = { first, second, first.asReadOnlyBuffer(), second.asReadOnlyBuffer(), direct };
+
+        for (final ByteBuffer a : buffers) {
+            for (final ByteBuffer b : buffers) {
+                for (int i = 0; i <= a.limit(); i++) {
+                    for (int j = 0; j <= b.limit(); j++) {
+                        final ByteBuffer x = a.duplicate().mark().position(i);
+                        final ByteBuffer y = b.duplicate().mark().position(j);
+                        final int expected = x.slice(0, i).compareTo(y.slice(0, j));
+                        assertEquals(Integer.signum(expected), Integer.signum(type.compare(x, y)));
+                        assertEquals(expected == 0, type.equals(x, y));
+                        assertEquals(i, x.position());
+                        assertEquals(j, y.position());
+                        assertEquals(0, x.reset().position());
+                        assertEquals(0, y.reset().position());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void encodingAndHashUseOnlyTheWrittenPrefixOfEachView() {
+        final byte[] bytes = new byte[8_200];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) (i * 101);
+        }
+        final ByteBuffer heap = ByteBuffer.wrap(bytes).slice(3, bytes.length - 5);
+        final ByteBuffer direct = ByteBuffer.allocateDirect(bytes.length).put(bytes).slice(3, bytes.length - 5);
+        for (final ByteBuffer buffer : new ByteBuffer[] { heap, heap.asReadOnlyBuffer(), direct, direct.asReadOnlyBuffer() }) {
+            final int limit = buffer.limit();
+            for (final int n : new int[] { 0, 1, 2, 3, 257, 8_193, limit }) {
+                buffer.position(n / 2).mark().position(n);
+                final byte[] expected = Arrays.copyOfRange(bytes, 3, n + 3);
+                assertEquals(Base64.getEncoder().encodeToString(expected), type.stringOf(buffer));
+                assertEquals(ByteBuffer.wrap(expected).hashCode(), type.hashCode(buffer));
+                assertEquals(n, buffer.position());
+                assertEquals(limit, buffer.limit());
+                assertEquals(n / 2, buffer.reset().position());
+            }
+        }
+    }
 
     @Test
     public void testNullArgumentContracts() {

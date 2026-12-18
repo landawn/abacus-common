@@ -75,10 +75,8 @@ public final class LoggerFactory {
 
     private static volatile boolean initialized = false;
 
-    // Guards against re-entrant getLogger(...) calls triggered from inside a logging handler/appender
-    // while the first-use initialization banner is being emitted on the current thread. Loggers created
-    // during banner emission are staged in pendingLoggers and committed to namedLoggers only if the
-    // backend's banner succeeds (or discarded if the candidate fails and falls back).
+    // Stage lookups made by the provider itself during construction or the first-use banner.
+    // The outer candidate commits these only after success, including on later cache misses.
     // initializingLogType tracks the active candidate backend index so re-entrant lookups during a
     // fallback banner use that active candidate rather than the stale pre-fallback logType.
     private static boolean initializing = false;
@@ -188,10 +186,6 @@ public final class LoggerFactory {
 
             // Keep optional candidates separate until their construction and initialization banners succeed;
             // a failed candidate must leave logger null so discovery can try the next backend.
-            // Guard BOTH backend construction and banner emission with 'initializing' and 'initializingLogType'
-            // when !initialized && !initializing so a re-entrant getLogger(...) triggered by a provider/appender
-            // during construction or banner logging stages into pendingLoggers instead of prematurely caching
-            // a SubstituteLogger or suppressing fallback banners on failure.
             switch (initializing ? initializingLogType : logType) {
                 case 0:
                     if (IS_ANDROID_PLATFORM) {
@@ -239,8 +233,10 @@ public final class LoggerFactory {
             }
 
             if (initializing) {
-                pendingLoggers.put(name, logger);
-                return logger;
+                // Another nested lookup may have returned a logger for this same name while
+                // the backend constructed ours. Keep that instance at every nesting level.
+                final Logger staged = pendingLoggers.putIfAbsent(name, logger);
+                return staged == null ? logger : staged;
             }
 
             namedLoggers.put(name, logger);
@@ -250,12 +246,8 @@ public final class LoggerFactory {
 
     private static Logger createOrInitializeBackend(final int candidateLogType, final String name, final String banner, final boolean swallowNonFatal)
             throws Throwable {
-        if (initialized || initializing) {
-            final Logger candidate = instantiateBackend(candidateLogType, name);
-            if (initialized) {
-                logType = candidateLogType;
-            }
-            return candidate;
+        if (initializing) {
+            return instantiateBackend(candidateLogType, name);
         }
 
         initializing = true;
@@ -264,9 +256,16 @@ public final class LoggerFactory {
 
         try {
             final Logger instantiated = instantiateBackend(candidateLogType, name);
-            // review 2026-11-26: a backend that asks for the same name while it is being built has already staged
-            // a Logger for it (and handed it to that re-entrant caller); keep that one so both callers - and the
-            // committed cache - share one instance. put(..) replaced it, so the re-entrant caller kept an orphan.
+
+            if (initialized) {
+                // No banner or staging allocation on a normal warm miss. A provider may
+                // still have requested this name before its own constructor returned.
+                logType = candidateLogType;
+                succeeded = true;
+                return pendingLoggers.getOrDefault(name, instantiated);
+            }
+
+            // Stage the candidate before announcing it so appenders see the same instance.
             final Logger staged = pendingLoggers.putIfAbsent(name, instantiated);
             final Logger candidate = staged == null ? instantiated : staged;
 
@@ -294,11 +293,13 @@ public final class LoggerFactory {
             initializing = false;
             initializingLogType = 0;
 
-            if (succeeded) {
-                namedLoggers.putAll(pendingLoggers);
-            }
+            if (!pendingLoggers.isEmpty()) {
+                if (succeeded) {
+                    namedLoggers.putAll(pendingLoggers);
+                }
 
-            pendingLoggers.clear();
+                pendingLoggers.clear();
+            }
         }
     }
 

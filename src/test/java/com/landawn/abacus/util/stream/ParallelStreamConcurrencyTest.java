@@ -1,8 +1,10 @@
 package com.landawn.abacus.util.stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -15,15 +17,22 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.IntIterator;
+import com.landawn.abacus.util.LongIterator;
+import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.stream.BaseStream.ParallelSettings;
 import com.landawn.abacus.util.stream.BaseStream.SplitStrategy;
 
@@ -38,6 +47,502 @@ import com.landawn.abacus.util.stream.BaseStream.SplitStrategy;
  * </ul>
  */
 public class ParallelStreamConcurrencyTest extends TestBase {
+
+    @Test
+    public void parallelWorkersAreCreatedOnlyWhenTheStageIsRead() {
+        for (final boolean read : new boolean[] { false, true }) {
+            final AtomicInteger created = new AtomicInteger();
+            final MutableBoolean stopped = MutableBoolean.of(false);
+            final Stream<Integer> source = Stream.of(1, 2).parallel(2, Runnable::run);
+            try (Stream<Integer> stage = Stream.parallelWorkers(source, 2, stopped, i -> {
+                created.incrementAndGet();
+                return List.of(i).iterator();
+            })) {
+                assertEquals(0, created.get());
+                if (read) {
+                    assertEquals(List.of(0, 1), stage.toList());
+                }
+            }
+            assertTrue(stopped.isTrue());
+            assertEquals(read ? 2 : 0, created.get());
+            assertThrows(IllegalStateException.class, source::count);
+        }
+    }
+
+    @Test
+    public void primitiveWorkersAreCreatedOnlyWhenTheStageIsRead() {
+        for (final boolean read : new boolean[] { false, true }) {
+            final AtomicInteger created = new AtomicInteger();
+            final AtomicInteger closed = new AtomicInteger();
+            final MutableBoolean stopped = MutableBoolean.of(false);
+            final IntStream source = IntStream.of(1, 2).onClose(closed::incrementAndGet).parallel(2, Runnable::run);
+            try (IntStream stage = new ParallelPrimitiveBuffer.Workers(source, 2, stopped, i -> {
+                created.incrementAndGet();
+                return LongIterator.of(i);
+            }).asIntStream()) {
+                assertTrue(stage.isParallel());
+                assertEquals(0, created.get());
+                if (read) {
+                    assertEquals(List.of(0, 1), stage.boxed().toList());
+                }
+            }
+            assertTrue(stopped.isTrue());
+            assertEquals(read ? 2 : 0, created.get());
+            assertEquals(1, closed.get());
+            assertThrows(IllegalStateException.class, source::count);
+        }
+    }
+
+    @Test
+    public void flatMapWorkersStartOnDemandAndRemainOwnedAfterTheBufferClaimsThem() {
+        for (final boolean read : new boolean[] { false, true }) {
+            final List<String> events = new ArrayList<>();
+            final Stream<Integer> source = Stream.of(1, 2).onClose(() -> events.add("source")).parallel(2, Runnable::run);
+            final var objects = new ParallelIteratorStream.FlatMapStage<Integer>(source);
+            try (Stream<Integer> stage = objects.fromWorkers(2, i -> {
+                events.add("create " + i);
+                return new ParallelIteratorStream.FlatMapWorker<>(objects, false) {
+                    @Override
+                    Stream<Integer> mapNext() {
+                        return Stream.of(i, i).onClose(() -> events.add("child " + i));
+                    }
+                };
+            })) {
+                assertTrue(events.isEmpty());
+                if (read) {
+                    assertEquals(0, stage.iteratorEx().next());
+                }
+            }
+            assertTrue(objects.stopped.isTrue());
+            assertEquals(read ? List.of("create 0", "create 1", "child 0", "source") : List.of("source"), events);
+
+            events.clear();
+            final IntStream numbers = IntStream.of(1, 2).onClose(() -> events.add("source")).parallel(2, Runnable::run);
+            final var primitives = ParallelPrimitiveBuffer.FlatMapStage.ofInt(numbers);
+            try (IntStream stage = primitives.fromWorkers(2, i -> {
+                events.add("create " + i);
+                return new ParallelPrimitiveBuffer.FlatMapWorker<>(primitives, false) {
+                    @Override
+                    IntStream mapNext() {
+                        return IntStream.of(i, i).onClose(() -> events.add("child " + i));
+                    }
+                };
+            })) {
+                assertTrue(events.isEmpty());
+                if (read) {
+                    assertEquals(0, stage.iteratorEx().nextInt());
+                }
+            }
+            assertTrue(primitives.onGoing.isFalse());
+            assertEquals(read ? List.of("create 0", "create 1", "child 0", "source") : List.of("source"), events);
+        }
+    }
+
+    @Test
+    public void exhaustedSharedInputsDoNotSubmitEmptyTerminalTasks() {
+        for (final boolean iterator : new boolean[] { false, true }) {
+            final AtomicInteger closed = new AtomicInteger();
+            final Supplier<Stream<Integer>> objects = () -> {
+                final Stream<Integer> input = iterator ? Stream.of(List.of(1, 2, 3, 4).iterator()) : Stream.of(1, 2, 3, 4);
+                return input.onClose(closed::incrementAndGet).parallel(singleSharedReader());
+            };
+            final Supplier<IntStream> numbers = () -> {
+                final IntStream input = iterator ? IntStream.of(IntIterator.of(1, 2, 3, 4)) : IntStream.of(1, 2, 3, 4);
+                return input.onClose(closed::incrementAndGet).parallel(singleSharedReader());
+            };
+
+            final List<Integer> visited = new ArrayList<>();
+            objects.get().forEach(visited::add);
+            numbers.get().forEach(visited::add);
+            assertEquals(List.of(1, 2, 3, 4, 1, 2, 3, 4), visited);
+            assertFalse(objects.get().anyMatch(v -> v > 4));
+            assertFalse(numbers.get().anyMatch(v -> v > 4));
+            assertTrue(objects.get().allMatch(v -> v > 0));
+            assertTrue(numbers.get().allMatch(v -> v > 0));
+            assertTrue(objects.get().noneMatch(v -> v < 0));
+            assertTrue(numbers.get().noneMatch(v -> v < 0));
+            assertFalse(objects.get().findAny(v -> v > 4).isPresent());
+            assertFalse(numbers.get().findAny(v -> v > 4).isPresent());
+            assertFalse(objects.get().findFirst(v -> v > 4).isPresent());
+            assertFalse(numbers.get().findFirst(v -> v > 4).isPresent());
+            assertFalse(objects.get().findLast(v -> v > 4).isPresent());
+            assertFalse(numbers.get().findLast(v -> v > 4).isPresent());
+            assertTrue(objects.get().hasMatchCountBetween(0, 4, v -> true));
+            assertEquals(10, objects.get().reduce(Integer::sum).get());
+            assertEquals(10, numbers.get().reduce(Integer::sum).get());
+            assertEquals(10, objects.get().reduce(0, Integer::sum, Integer::sum));
+            assertEquals(10, numbers.get().reduce(0, Integer::sum));
+
+            visited.clear();
+            objects.get().forEachPair(1, (a, b) -> visited.add(a));
+            objects.get().forEachTriple(1, (a, b, c) -> visited.add(a));
+            assertEquals(List.of(1, 2, 3, 1, 2), visited);
+            assertEquals(21, closed.get());
+        }
+    }
+
+    private static ParallelSettings singleSharedReader() {
+        final AtomicInteger submissions = new AtomicInteger();
+        return new ParallelSettings(4, SplitStrategy.ITERATOR, command -> {
+            // The first task drains the shared cursor inline. A second task would have no work.
+            if (submissions.incrementAndGet() > 1) {
+                throw new RejectedExecutionException("submitted after exhaustion");
+            }
+            command.run();
+        });
+    }
+
+    @Test
+    public void flatMapWorkerCompletingRegistrationAfterCloseIsReleasedImmediately() {
+        final StreamBase.WorkerGroup group = new StreamBase.WorkerGroup(2);
+        final AtomicInteger closed = new AtomicInteger();
+        final Supplier<ObjIteratorEx<Integer>> worker = () -> new ObjIteratorEx<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public Integer next() {
+                throw new AssertionError("An unopened worker must never be read");
+            }
+
+            @Override
+            public void closeResource() {
+                closed.incrementAndGet();
+            }
+        };
+        group.register(worker.get());
+        assertEquals(0, closed.get());
+        group.run();
+        assertEquals(1, closed.get());
+        group.register(worker.get());
+        assertEquals(2, closed.get());
+        group.run();
+        assertEquals(2, closed.get());
+    }
+
+    @Test
+    public void failedPrimitiveWorkerFactoryDiscardsInlineInputsAndCannotRestart() {
+        final MutableBoolean stopped = MutableBoolean.of(false);
+        final IntStream source = IntStream.of(1, 2).parallel(2, Runnable::run);
+        final RuntimeException failure = new RuntimeException("factory");
+        try (IntStream stage = new ParallelPrimitiveBuffer.Workers(source, 2, stopped, i -> {
+            if (i == 0) {
+                return LongIterator.of(1);
+            }
+            throw failure;
+        }).asIntStream()) {
+            final IntIteratorEx input = stage.iteratorEx();
+            assertSame(failure, assertThrows(RuntimeException.class, input::hasNext));
+            assertTrue(stopped.isTrue());
+            assertEquals(0, input.count());
+        }
+        assertThrows(IllegalStateException.class, source::count);
+    }
+
+    @Test
+    public void rejectedWorkerStartupStopsEmptyScansBeforeManualClose() {
+        final Integer[] values = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        for (final String operation : List.of("filter", "dropWhile", "flatmap", "flatMapArray")) {
+            checkRejectedStartup(operation, (iterator, settings, visit) -> {
+                final Stream<Integer> input = iterator ? Stream.of(Arrays.asList(values).iterator()) : Stream.of(values);
+                final Stream<Integer> parallel = input.parallel(settings);
+                return switch (operation) {
+                    case "filter" -> parallel.filter(v -> visited(visit, false));
+                    case "dropWhile" -> parallel.dropWhile(v -> visited(visit, true));
+                    case "flatmap" -> parallel.flatmap(v -> visited(visit, List.of()));
+                    default -> parallel.flatMapArray(v -> visited(visit, new Integer[0]));
+                };
+            });
+        }
+    }
+
+    @Test
+    public void rejectedPrimitiveWorkerStartupStopsEmptyScansBeforeManualClose() {
+        for (final String operation : List.of("filter", "dropWhile", "flatmap", "flatMapArray")) {
+            checkRejectedStartup(operation, (iterator, settings, visit) -> {
+                final int[] values = new int[12];
+                final IntStream input = iterator ? IntStream.of(IntIterator.of(values)) : IntStream.of(values);
+                final IntStream parallel = input.parallel(settings);
+                return switch (operation) {
+                    case "filter" -> parallel.filter(v -> visited(visit, false));
+                    case "dropWhile" -> parallel.dropWhile(v -> visited(visit, true));
+                    case "flatmap" -> parallel.flatmap(v -> visited(visit, List.of()));
+                    default -> parallel.flatMapArray(v -> visited(visit, new int[0]));
+                };
+            });
+        }
+    }
+
+    @Test
+    public void rejectedObjectWorkerStartupStopsPrimitiveInputsBeforeManualClose() {
+        for (final String operation : List.of("flatmapToObj", "flatMapArrayToObj")) {
+            checkRejectedStartup(operation, (iterator, settings, visit) -> {
+                final int[] values = new int[12];
+                final IntStream input = iterator ? IntStream.of(IntIterator.of(values)) : IntStream.of(values);
+                final IntStream parallel = input.parallel(settings);
+                return operation.equals("flatmapToObj") ? parallel.flatmapToObj(v -> visited(visit, List.of()))
+                        : parallel.flatMapArrayToObj(v -> visited(visit, new Integer[0]));
+            });
+        }
+    }
+
+    @FunctionalInterface
+    interface ArrayMapperStage {
+        Stream<String> open(AtomicInteger reads, Executor executor, Supplier<String[]> mapper);
+    }
+
+    static void checkArrayMapperFailure(final ArrayMapperStage factory) {
+        final AtomicInteger reads = new AtomicInteger();
+        final AtomicInteger calls = new AtomicInteger();
+        final CountDownLatch release = new CountDownLatch(1);
+        final IllegalStateException failure = new IllegalStateException("boom");
+
+        // Pin two workers inside the mapper while the third throws. A flag set just before
+        // throwing cannot tell us when the library has actually observed the exception.
+        final ExecutorService pool = Executors.newFixedThreadPool(3);
+        try (Stream<String> stage = factory.open(reads, pool, () -> {
+            final int call = calls.incrementAndGet();
+            if (call == 12) {
+                throw failure;
+            }
+            if (call == 10 || call == 11) {
+                awaitWorker(release);
+            }
+            return new String[0];
+        });
+             pool) {
+            try {
+                assertSame(failure, assertThrows(IllegalStateException.class, () -> stage.iteratorEx().hasNext()));
+            } finally {
+                release.countDown();
+            }
+            // The pool joins before the stage closes, so closing the stream cannot mask a broken stop signal.
+        }
+        assertEquals(12, reads.get());
+        assertEquals(12, calls.get());
+    }
+
+    @FunctionalInterface
+    private interface StageFactory {
+        BaseStream<?, ?, ?, ?, ?, ?, ?, ?> open(boolean iterator, ParallelSettings settings, Runnable visit);
+    }
+
+    private static <T> T visited(final Runnable visit, final T result) {
+        visit.run();
+        return result;
+    }
+
+    private static void checkRejectedStartup(final String operation, final StageFactory factory) {
+        try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+            for (final String source : List.of("slices", "indices", "iterator")) {
+                final CountDownLatch entered = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                final CountDownLatch finished = new CountDownLatch(1);
+                final AtomicInteger submitted = new AtomicInteger();
+                final AtomicInteger calls = new AtomicInteger();
+                final RejectedExecutionException rejection = new RejectedExecutionException(operation);
+                final Executor rejecting = command -> {
+                    if (submitted.incrementAndGet() > 1) {
+                        awaitWorker(entered);
+                        throw rejection;
+                    }
+
+                    pool.execute(() -> {
+                        try {
+                            command.run();
+                        } finally {
+                            finished.countDown();
+                        }
+                    });
+                };
+                final Runnable visit = () -> {
+                    if (calls.incrementAndGet() == 1) {
+                        entered.countDown();
+                        awaitWorker(release);
+                    }
+                };
+
+                final SplitStrategy strategy = "slices".equals(source) ? SplitStrategy.ARRAY : SplitStrategy.ITERATOR;
+                try (var stage = factory.open("iterator".equals(source), new ParallelSettings(2, strategy, rejecting), visit)) {
+                    try {
+                        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> stage.iterator().hasNext()));
+                    } finally {
+                        release.countDown();
+                    }
+
+                    // A failed start must signal the accepted worker even if the caller still holds the iterator open.
+                    awaitWorker(finished);
+                    assertEquals(1, calls.get(), source + " " + operation);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void primitiveArrayFallbackGuardsMappedArraysAgainstRecursiveReads() {
+        final AtomicReference<ObjIteratorEx<Integer>> owner = new AtomicReference<>();
+        for (final int workers : new int[] { 1, 4 }) {
+            final int[] values = workers == 1 ? new int[] { 1, 2 } : new int[] { 1 };
+            final IntStream source = IntStream.of(values).parallel(workers, Runnable::run);
+            try (Stream<Integer> stage = source.flatMapArrayToObj(v -> {
+                assertThrows(IllegalStateException.class, owner.get()::hasNext);
+                assertThrows(IllegalStateException.class, owner.get()::next);
+                assertThrows(IllegalStateException.class, owner.get()::count);
+                return new Integer[] { v, -v };
+            })) {
+                assertTrue(stage.isParallel());
+                final ObjIteratorEx<Integer> input = stage.iteratorEx();
+                owner.set(input);
+                assertEquals(1, input.next());
+                assertEquals(values.length * 2L - 1, input.count());
+                assertEquals(0, input.count());
+            }
+            assertThrows(IllegalStateException.class, source::count);
+        }
+    }
+
+    @Test
+    public void closingFromSourceStopsPrimitiveAndObjectWorkersBeforeTheNextCallback() {
+        checkClosingInput(input -> input.primitives().filter(v -> input.visit(true)));
+        checkClosingInput(input -> input.primitives().takeWhile(v -> input.visit(true)));
+        checkClosingInput(input -> input.primitives().dropWhile(v -> input.visit(false)));
+        checkClosingInput(input -> input.primitives().map(v -> input.visit(v)));
+        checkClosingInput(input -> input.primitives().mapToObj(v -> input.visit(v)));
+        checkClosingInput(input -> input.primitives().flatMap(v -> input.visit(null)));
+        checkClosingInput(input -> input.primitives().flatMapToObj(v -> input.visit(null)));
+        checkClosingInput(input -> input.primitives().flatmap(v -> input.visit(null)));
+        checkClosingInput(input -> input.primitives().flatMapArray(v -> input.visit(null)));
+        checkClosingInput(input -> input.objects().filter(v -> input.visit(true)));
+        checkClosingInput(input -> input.objects().takeWhile(v -> input.visit(true)));
+        checkClosingInput(input -> input.objects().dropWhile(v -> input.visit(false)));
+        checkClosingInput(input -> input.objects().mapToInt(v -> input.visit(v)));
+        checkClosingInput(input -> input.objects().mapLastOrElse(v -> input.visit(v), v -> input.visit(v)));
+        checkClosingInput(input -> input.objects().flatMap(v -> input.visit(null)));
+        checkClosingInput(input -> input.objects().flatMapToInt(v -> input.visit(null)));
+        checkClosingInput(input -> input.objects().slidingMap(1, false, (a, b, c) -> input.visit(a)));
+    }
+
+    @Test
+    public void closingFromChildProbePreventsReadingTheClosedChild() {
+        checkClosingInput(input -> IntStream.of(1, 2).parallel(2, Runnable::run).flatMap(v -> IntStream.of(input)));
+        checkClosingInput(input -> IntStream.of(1, 2).parallel(2, Runnable::run).flatMapToObj(v -> Stream.<Integer> of(input)));
+        checkClosingInput(input -> Stream.of(List.of(1, 2).iterator()).parallel(2, Runnable::run).flatMap(v -> Stream.<Integer> of(input)));
+        checkClosingInput(input -> Stream.of(List.of(1, 2).iterator()).parallel(2, Runnable::run).flatMapToInt(v -> IntStream.of(input)));
+    }
+
+    @Test
+    public void closingDuringParallelZipDiscardsTheIncompleteRow() {
+        checkClosingInput(input -> input.primitives().zipWith(IntStream.of(2, 3).peek(input::visit), (a, b) -> input.visit(a + b)));
+        checkClosingInput(input -> input.objects().zipWith(Stream.of(2, 3).peek(input::visit), (a, b) -> input.visit(a + b)));
+        checkClosingInput(input -> input.primitives().zipWith(IntStream.of(2, 3).peek(input::visit), 10, 20, (a, b) -> input.visit(a + b)));
+        checkClosingInput(input -> input.objects().zipWith(Stream.of(2, 3).peek(input::visit), 10, 20, (a, b) -> input.visit(a + b)));
+
+        checkClosingInput(input -> IntStream.of(1, 2)
+                .parallel(2, Runnable::run)
+                .zipWith(IntStream.of(input), IntStream.of(3, 4).peek(input::visit), (a, b, c) -> input.visit(a + b + c)));
+        checkClosingInput(input -> Stream.of(1, 2)
+                .parallel(2, Runnable::run)
+                .zipWith(Stream.<Integer> of(input), Stream.of(3, 4).peek(input::visit), (a, b, c) -> input.visit(a + b + c)));
+        checkClosingInput(input -> IntStream.of(1, 2)
+                .parallel(2, Runnable::run)
+                .zipWith(IntStream.of(2, 3), IntStream.of(input), 10, 20, 30, (a, b, c) -> input.visit(a + b + c)));
+        checkClosingInput(input -> Stream.of(1, 2)
+                .parallel(2, Runnable::run)
+                .zipWith(Stream.of(2, 3), Stream.<Integer> of(input), 10, 20, 30, (a, b, c) -> input.visit(a + b + c)));
+    }
+
+    private static void checkClosingInput(final Function<ClosingInput, BaseStream<?, ?, ?, ?, ?, ?, ?, ?>> factory) {
+        for (final boolean closeOnProbe : new boolean[] { true, false }) {
+            final ClosingInput input = new ClosingInput(closeOnProbe);
+            try (var result = factory.apply(input)) {
+                input.owner = result;
+                assertFalse(result.iterator().hasNext());
+                assertEquals(1, input.probes);
+                assertEquals(closeOnProbe ? 0 : 1, input.reads);
+                assertEquals(0, input.calls);
+            }
+        }
+    }
+
+    private static final class ClosingInput extends IntIterator {
+        private final boolean closeOnProbe;
+        private BaseStream<?, ?, ?, ?, ?, ?, ?, ?> owner;
+        private int probes;
+        private int reads;
+        private int calls;
+
+        ClosingInput(final boolean closeOnProbe) {
+            this.closeOnProbe = closeOnProbe;
+        }
+
+        IntStream primitives() {
+            return IntStream.of(this).parallel(2, Runnable::run);
+        }
+
+        Stream<Integer> objects() {
+            return Stream.<Integer> of(this).parallel(2, Runnable::run);
+        }
+
+        <T> T visit(final T value) {
+            calls++;
+            return value;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (++probes == 1 && closeOnProbe) {
+                owner.close();
+            }
+            return reads < 4;
+        }
+
+        @Override
+        public int nextInt() {
+            if (++reads == 1 && !closeOnProbe) {
+                owner.close();
+            }
+            return reads;
+        }
+    }
+
+    @Test
+    public void parallelWorkersKeepNullElementsAndSkipOnlyEmptyBatches() {
+        final int[] values = { 0, 1, 2, 3, 4, 5 };
+        for (final String source : List.of("slices", "indices", "iterator")) {
+            final SplitStrategy strategy = "slices".equals(source) ? SplitStrategy.ARRAY : SplitStrategy.ITERATOR;
+            final ParallelSettings settings = new ParallelSettings(2, strategy, Runnable::run);
+            final boolean iterator = "iterator".equals(source);
+            final Supplier<IntStream> input = () -> (iterator ? IntStream.of(IntIterator.of(values)) : IntStream.of(values)).parallel(settings);
+
+            assertEquals(Arrays.asList(null, 1, null, 3, null, 5), input.get().mapToObj(v -> v % 2 == 0 ? null : v).toList());
+            assertEquals(Arrays.asList(2, null, 5, null), input.get().flatmapToObj(v -> switch (v % 3) {
+                case 0 -> null;
+                case 1 -> List.<Integer> of();
+                default -> Arrays.asList(v, null);
+            }).toList());
+            assertEquals(List.of(2, 0, 5, 0), input.get().flatmap(v -> switch (v % 3) {
+                case 0 -> null;
+                case 1 -> List.of();
+                default -> Arrays.asList(v, null);
+            }).boxed().toList());
+            assertEquals(List.of(2, -2, 5, -5), input.get().flatMapArray(v -> switch (v % 3) {
+                case 0 -> null;
+                case 1 -> new int[0];
+                default -> new int[] { v, -v };
+            }).boxed().toList());
+        }
+    }
+
+    private static void awaitWorker(final CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS), "Timed out waiting for the parallel worker");
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
 
     /**
      * The {@code sequential} cache field on {@link ParallelArrayStream} must be

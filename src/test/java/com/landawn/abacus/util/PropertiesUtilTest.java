@@ -21,14 +21,25 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -127,6 +138,307 @@ public class PropertiesUtilTest extends TestBase {
     @AfterEach
     public void tearDown() {
         PropertiesUtil.stopAllAutoRefresh();
+    }
+
+    @Test
+    public void readingSimplePropertiesNeedsNoSchedulerXmlSerializerOrLoggingBackend() throws Exception {
+        // Exercise a cold load even when another test has already registered a watched file.
+        final URL[] classes = { PropertiesUtil.class.getProtectionDomain().getCodeSource().getLocation(),
+                Properties.class.getProtectionDomain().getCodeSource().getLocation() };
+        try (var loader = new URLClassLoader(classes, ClassLoader.getPlatformClassLoader()) {
+            boolean hasLoaded(final Class<?> type) {
+                return findLoadedClass(type.getName()) != null;
+            }
+        }) {
+            final Class<?> api = Class.forName(PropertiesUtil.class.getName(), true, loader);
+            assertEquals(Map.of("v", "one"), api.getMethod("load", Reader.class).invoke(null, new StringReader("v=one")));
+            final InputStream bytes = new ByteArrayInputStream("v=two".getBytes(StandardCharsets.US_ASCII));
+            assertEquals(Map.of("v", "two"), api.getMethod("load", InputStream.class).invoke(null, bytes));
+            assertEquals(0, api.getMethod("stopAllAutoRefresh").invoke(null));
+            assertFalse(loader.hasLoaded(MoreExecutors.class));
+            assertFalse(loader.hasLoaded(com.landawn.abacus.parser.XmlSerConfig.class));
+            assertFalse(loader.hasLoaded(com.landawn.abacus.logging.LoggerFactory.class));
+        }
+    }
+
+    @Test
+    public void loadRetriesOneStallBeforeAndBetweenProperties() {
+        final String input = "a=1\nb=2\n";
+        final Map<String, String> expected = Map.of("a", "1", "b", "2");
+        for (final int position : new int[] { 0, 4 }) {
+            assertEquals(expected, PropertiesUtil.load(stallingReader(input, position, 1)));
+            assertEquals(expected, PropertiesUtil.load(stallingStream(input, position, 1)));
+        }
+    }
+
+    @Test
+    public void loadRejectsRepeatedStallsWithoutReturningPartialProperties() {
+        final String input = "a=1\nb=2\n";
+        assertThrows(UncheckedIOException.class, () -> PropertiesUtil.load(stallingReader(input, 4, 2)));
+        assertThrows(UncheckedIOException.class, () -> PropertiesUtil.load(stallingStream(input, 4, 2)));
+    }
+
+    @Test
+    public void xmlLoadHandlesStallsWithoutClosingTheOriginalSource() {
+        final String text = "value".repeat(128);
+        final String xml = "<root><key>" + text + "</key></root>";
+        assertEquals(text, PropertiesUtil.loadFromXml(stallingReader(xml, 0, 1)).get("key"));
+        assertEquals(text, PropertiesUtil.loadFromXml(stallingStream(xml, 0, 1)).get("key"));
+        assertThrows(UncheckedIOException.class, () -> PropertiesUtil.loadFromXml(stallingReader(xml, 0, 2)));
+        assertThrows(UncheckedIOException.class, () -> PropertiesUtil.loadFromXml(stallingStream(xml, 0, 2)));
+    }
+
+    private static Reader stallingReader(final String text, final int position, final int stalls) {
+        return new StringReader(text) {
+            private int consumed;
+            private int remaining = stalls;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                if (consumed >= position && remaining-- > 0) {
+                    return 0;
+                }
+                final int count = super.read(buffer, offset, consumed < position ? Math.min(position - consumed, length) : length);
+                consumed += Math.max(0, count);
+                return count;
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("Closed caller's reader");
+            }
+        };
+    }
+
+    private static InputStream stallingStream(final String text, final int position, final int stalls) {
+        return new ByteArrayInputStream(text.getBytes(StandardCharsets.US_ASCII)) {
+            private int remaining = stalls;
+
+            @Override
+            public int read(final byte[] buffer, final int offset, final int length) {
+                if (pos >= position && remaining-- > 0) {
+                    return 0;
+                }
+                return super.read(buffer, offset, pos < position ? Math.min(position - pos, length) : length);
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("Closed caller's stream");
+            }
+        };
+    }
+
+    public static class WatchedProperties extends Properties<String, Object> {
+        static volatile Consumer<String> onSet;
+
+        public String getMode() {
+            return (String) get("mode");
+        }
+
+        public void setMode(final String mode) {
+            final Consumer<String> action = onSet;
+            if (action != null) {
+                action.accept(mode);
+            }
+            put("mode", mode);
+        }
+    }
+
+    private static void pauseSetter(final CountDownLatch entered, final CountDownLatch resume) {
+        entered.countDown();
+        try {
+            assertTrue(resume.await(20, TimeUnit.SECONDS), "setter was never released");
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    public void initialXmlLoadCoalescesTheSameResourceWithoutBlockingOtherFiles() throws Exception {
+        final File xml = tempDir.resolve("slow-load.xml").toFile();
+        Files.writeString(xml.toPath(), "<root><mode>paused</mode></root>");
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        final AtomicInteger calls = new AtomicInteger();
+        WatchedProperties.onSet = mode -> {
+            calls.incrementAndGet();
+            pauseSetter(entered, resume);
+        };
+
+        try (var workers = Executors.newFixedThreadPool(3)) {
+            final var initial = workers.submit(() -> PropertiesUtil.loadFromXml(xml, true, WatchedProperties.class));
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                final var duplicate = workers.submit(() -> PropertiesUtil.loadFromXml(xml, true, WatchedProperties.class));
+                final var other = workers.submit(() -> PropertiesUtil.load(testPropertiesFile, true));
+                assertEquals("value1", other.get(5, TimeUnit.SECONDS).get("key1"));
+                resume.countDown();
+                assertSame(initial.get(10, TimeUnit.SECONDS), duplicate.get(10, TimeUnit.SECONDS));
+                assertEquals(1, calls.get());
+                assertEquals(2, PropertiesUtil.stopAllAutoRefresh());
+            } finally {
+                resume.countDown();
+            }
+        } finally {
+            WatchedProperties.onSet = null;
+        }
+    }
+
+    @Test
+    public void stoppingDuringReloadDiscardsTheOldResultEvenAfterRegisteringThePathAgain() throws Exception {
+        final File xml = tempDir.resolve("slow-reload.xml").toFile();
+        Files.writeString(xml.toPath(), "<root><mode>initial</mode></root>");
+        final WatchedProperties original = PropertiesUtil.loadFromXml(xml, true, WatchedProperties.class);
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        WatchedProperties.onSet = mode -> {
+            if ("paused".equals(mode)) {
+                pauseSetter(entered, resume);
+            }
+        };
+
+        try (var worker = Executors.newSingleThreadExecutor()) {
+            try {
+                Files.writeString(xml.toPath(), "<root><mode>paused</mode></root>");
+                assertTrue(xml.setLastModified(System.currentTimeMillis() + 5000));
+                assertTrue(entered.await(15, TimeUnit.SECONDS));
+                assertTrue(worker.submit(() -> PropertiesUtil.stopAutoRefresh(xml)).get(5, TimeUnit.SECONDS));
+
+                Files.writeString(xml.toPath(), "<root><mode>replacement</mode></root>");
+                final WatchedProperties replacement = PropertiesUtil.loadFromXml(xml, true, WatchedProperties.class);
+                assertNotSame(original, replacement);
+                assertEquals("replacement", replacement.getMode());
+                resume.countDown();
+
+                // Observing the next poll proves the single scheduler finished the old reload.
+                Files.writeString(xml.toPath(), "<root><mode>latest</mode></root>");
+                assertTrue(xml.setLastModified(System.currentTimeMillis() + 10_000));
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                while (!"latest".equals(replacement.getMode()) && System.nanoTime() - deadline < 0) {
+                    Thread.sleep(20);
+                }
+                assertEquals("latest", replacement.getMode());
+                assertEquals("initial", original.getMode());
+            } finally {
+                resume.countDown();
+            }
+        } finally {
+            WatchedProperties.onSet = null;
+        }
+    }
+
+    public static class RejectingProperties extends Properties<String, Object> {
+        static volatile Runnable onRejection;
+
+        @Override
+        public Object put(final String key, final Object value) {
+            if ("reject".equals(value)) {
+                final Runnable callback = onRejection;
+                if (callback != null) {
+                    callback.run();
+                }
+                throw new AssertionError("Rejected property");
+            }
+            return super.put(key, value);
+        }
+    }
+
+    @Test
+    public void failedReloadsBackOffWithoutReplacingTheLastGoodValuesOrBlockingOtherRegistrations() throws Exception {
+        final File xml = tempDir.resolve("retry.xml").toFile();
+        Files.writeString(xml.toPath(), "<root><mode>first</mode></root>");
+        final RejectingProperties watched = PropertiesUtil.loadFromXml(xml, true, RejectingProperties.class);
+        final Properties<String, String> other = PropertiesUtil.load(testPropertiesFile, true);
+        final long[] attempts = new long[3];
+        final CountDownLatch failed = new CountDownLatch(attempts.length);
+        RejectingProperties.onRejection = () -> {
+            final int index = attempts.length - (int) failed.getCount();
+            if (index < attempts.length) {
+                attempts[index] = System.currentTimeMillis();
+                failed.countDown();
+            }
+        };
+
+        try {
+            final long changed = System.currentTimeMillis() + 10_000;
+            Files.writeString(testPropertiesFile.toPath(), "key1=other\n");
+            assertTrue(testPropertiesFile.setLastModified(changed));
+            // Publish the new contents with one timestamp even if execution pauses during setup.
+            final Path update = Files.writeString(tempDir.resolve("update.xml"), "<root><mode>reject</mode></root>");
+            assertTrue(update.toFile().setLastModified(changed));
+            Files.move(update, xml.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+
+            assertTrue(failed.await(25, TimeUnit.SECONDS));
+            // The second consecutive failure doubles the one-second retry delay.
+            assertTrue(attempts[2] - attempts[1] >= 2_000, java.util.Arrays.toString(attempts));
+            assertEquals("first", watched.get("mode"));
+            assertSame(watched, PropertiesUtil.loadFromXml(xml, true, RejectingProperties.class));
+            assertEquals("other", other.get("key1"));
+
+            Files.writeString(xml.toPath(), "<root><mode>corrected</mode></root>");
+            assertTrue(xml.setLastModified(changed + 10_000));
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (!"corrected".equals(watched.get("mode")) && System.nanoTime() - deadline < 0) {
+                Thread.sleep(20);
+            }
+            assertEquals("corrected", watched.get("mode"));
+            assertTrue(PropertiesUtil.stopAutoRefresh(xml));
+            assertEquals(1, PropertiesUtil.stopAllAutoRefresh());
+        } finally {
+            RejectingProperties.onRejection = null;
+        }
+    }
+
+    @Test
+    public void failedOrRecursiveInitialLoadLeavesNoPendingRegistration() throws Exception {
+        final File xml = tempDir.resolve("retry-load.xml").toFile();
+        Files.writeString(xml.toPath(), "<root><mode>initial</mode></root>");
+        final AtomicInteger calls = new AtomicInteger();
+        WatchedProperties.onSet = mode -> {
+            if (calls.getAndIncrement() == 0) {
+                PropertiesUtil.loadFromXml(xml, true, WatchedProperties.class);
+            }
+        };
+
+        try {
+            assertThrows(RuntimeException.class, () -> PropertiesUtil.loadFromXml(xml, true, WatchedProperties.class));
+            assertEquals(0, PropertiesUtil.stopAllAutoRefresh());
+        } finally {
+            WatchedProperties.onSet = null;
+        }
+        assertEquals("initial", PropertiesUtil.loadFromXml(xml, true, WatchedProperties.class).getMode());
+    }
+
+    @Test
+    public void circularSettersAcrossThreadsFailWithoutBlockingFutureLoads() throws Exception {
+        final File a = tempDir.resolve("a.xml").toFile();
+        final File b = tempDir.resolve("b.xml").toFile();
+        Files.writeString(a.toPath(), "<root><mode>A</mode></root>");
+        Files.writeString(b.toPath(), "<root><mode>B</mode></root>");
+        final CountDownLatch bothEntered = new CountDownLatch(2);
+        WatchedProperties.onSet = mode -> {
+            pauseSetter(bothEntered, bothEntered);
+            PropertiesUtil.loadFromXml("A".equals(mode) ? b : a, true, WatchedProperties.class);
+        };
+
+        // Daemon workers and bounded waits keep a regression from hanging the test process.
+        final var workers = Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon(true).factory());
+        try {
+            final var first = workers.submit(() -> PropertiesUtil.loadFromXml(a, true, WatchedProperties.class));
+            final var second = workers.submit(() -> PropertiesUtil.loadFromXml(b, true, WatchedProperties.class));
+            assertTrue(bothEntered.await(10, TimeUnit.SECONDS));
+            assertThrows(ExecutionException.class, () -> first.get(5, TimeUnit.SECONDS));
+            assertThrows(ExecutionException.class, () -> second.get(5, TimeUnit.SECONDS));
+            assertEquals(0, PropertiesUtil.stopAllAutoRefresh());
+        } finally {
+            WatchedProperties.onSet = null;
+            workers.shutdownNow();
+        }
+
+        assertEquals("A", PropertiesUtil.loadFromXml(a, true, WatchedProperties.class).getMode());
+        assertEquals("B", PropertiesUtil.loadFromXml(b, true, WatchedProperties.class).getMode());
     }
 
     @Test
@@ -317,6 +629,70 @@ public class PropertiesUtilTest extends TestBase {
     }
 
     // ==================== findFileInDir(String, File, boolean) ====================
+
+    @Test
+    public void searchChecksDirectEntriesBeforeDescendingAndDoesNotReturnTheRoot() throws IOException {
+        final Path nested = Files.createDirectories(tempDir.resolve("a").resolve("child"));
+        final File deeper = Files.createFile(nested.resolve("settings.xml")).toFile();
+        final File direct = Files.createFile(tempDir.resolve("settings.xml")).toFile();
+
+        assertEquals(direct.getCanonicalFile(), PropertiesUtil.findFileInDir("SETTINGS.xml", tempDir.toFile(), false));
+        assertEquals(deeper.getCanonicalFile(), PropertiesUtil.findFileInDir("A/CHILD/settings.xml", tempDir.toFile(), false));
+        assertNull(PropertiesUtil.findFileInDir("settings.xml", direct, false));
+        assertNull(PropertiesUtil.findFileInDir("child", nested.toFile(), true));
+    }
+
+    @Test
+    public void searchListsReadableDirectoriesWhenRealPathResolutionIsDenied() throws IOException {
+        final Path folder = Files.createDirectory(tempDir.resolve("nested"));
+        final File target = Files.createFile(folder.resolve("settings.xml")).toFile();
+
+        // Windows can allow a directory listing even when resolving a parent via toRealPath is denied.
+        final File root = new File(tempDir.toString()) {
+            @Override
+            public Path toPath() {
+                return (Path) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { Path.class }, (proxy, method, args) -> {
+                    if ("toRealPath".equals(method.getName())) {
+                        throw new java.nio.file.AccessDeniedException(getPath());
+                    }
+                    return method.invoke(tempDir, args);
+                });
+            }
+        };
+
+        assertEquals(target.getCanonicalFile(), PropertiesUtil.findFileInDir("nested/settings.xml", root, false));
+        assertNull(PropertiesUtil.findFileInDir("absent.xml", root, false));
+    }
+
+    @Test
+    public void searchCanMatchVersionControlDirectoriesWithoutVisitingTheirContents() throws IOException {
+        for (final String name : List.of(".git", ".svn", ".cvs")) {
+            final Path folder = Files.createDirectory(tempDir.resolve(name));
+            Files.createFile(folder.resolve("hidden.xml"));
+            assertEquals(folder.toFile().getCanonicalFile(), PropertiesUtil.findFileInDir(name, tempDir.toFile(), true));
+        }
+
+        assertNull(PropertiesUtil.findFileInDir("hidden.xml", tempDir.toFile(), false));
+    }
+
+    @Test
+    public void searchFollowsDirectoryAliasesOnceAndSkipsDanglingLinks() throws IOException {
+        final Path root = Files.createDirectory(tempDir.resolve("root"));
+        final Path outside = Files.createDirectory(tempDir.resolve("outside"));
+        final Path target = Files.createFile(outside.resolve("present.txt"));
+
+        try {
+            Files.createSymbolicLink(root.resolve("alias"), outside);
+            Files.createSymbolicLink(outside.resolve("loop"), root);
+            Files.createSymbolicLink(root.resolve("dangling.txt"), tempDir.resolve("absent"));
+        } catch (final IOException | UnsupportedOperationException e) {
+            org.junit.jupiter.api.Assumptions.abort("Symbolic links unavailable: " + e);
+        }
+
+        assertTrue(Files.isSameFile(target, PropertiesUtil.findFileInDir("present.txt", root.toFile(), false).toPath()));
+        assertNull(PropertiesUtil.findFileInDir("dangling.txt", root.toFile(), false));
+        assertNull(PropertiesUtil.findFileInDir("absent.txt", root.toFile(), false));
+    }
 
     @Test
     public void testFindFileInDir() throws IOException {
@@ -1329,6 +1705,164 @@ public class PropertiesUtilTest extends TestBase {
     // ==================== storeToXml(Properties, String, boolean, File) ====================
 
     @Test
+    public void collisionsAreRejectedBeforeEitherFormatTouchesTheDestination() throws IOException {
+        final Properties<Object, Object> text = new Properties<>().set(1, "first").set("1", "second");
+        final Properties<Object, Object> nested = new Properties<>().set("retry-count", "1").set("retryCount", "2");
+        final Properties<Object, Object> xml = new Properties<>().set("nested", nested);
+        final File file = tempDir.resolve("preserve.txt").toFile();
+        Files.writeString(file.toPath(), "original");
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        final StringWriter chars = new StringWriter();
+
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(text, null, file));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(text, null, bytes));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(text, null, chars));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(xml, "root", true, file));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(xml, "root", false, bytes));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(xml, "root", true, chars));
+        assertEquals("original", Files.readString(file.toPath()));
+        assertEquals(0, bytes.size());
+        assertEquals("", chars.toString());
+
+        // Only emitted names participate. Each sibling group has its own namespace.
+        nested.put("retry-count", null);
+        xml.put("retryCount", "root value");
+        PropertiesUtil.storeToXml(xml, "root", true, chars);
+        final Properties<?, ?> loaded = PropertiesUtil.loadFromXml(new StringReader(chars.toString()));
+        assertEquals("root value", loaded.get("retryCount"));
+        assertEquals("2", ((Properties<?, ?>) loaded.get("nested")).get("retryCount"));
+    }
+
+    @Test
+    public void xmlAlsoChecksRenderedKeysWithNonstandardMaps() {
+        final Properties<Object, Object> identity = new Properties<>(new java.util.IdentityHashMap<>());
+        identity.put(new String("key"), "a");
+        identity.put(new String("key"), "b");
+        final StringWriter writer = new StringWriter();
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(identity, "root", true, writer));
+
+        // A non-string key can render exactly like an earlier, unchanged string key.
+        final Properties<Object, Object> mixed = new Properties<>().set("key", 1).set(new StringBuilder("key"), 2);
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(mixed, "root", false, writer));
+        assertEquals("", writer.toString());
+    }
+
+    @Test
+    public void xmlUsesTheValidatedKeyAndAllowsSharedNestedObjects() {
+        final AtomicInteger reads = new AtomicInteger();
+        final Object key = new Object() {
+            @Override
+            public String toString() {
+                return reads.incrementAndGet() == 1 ? "name" : "other";
+            }
+        };
+        final Properties<Object, Object> shared = new Properties<>().set(key, "one");
+        final Properties<Object, Object> source = new Properties<>().set("first", shared).set("second", shared);
+        final StringWriter text = new StringWriter();
+        PropertiesUtil.storeToXml(source, "root", true, text);
+        final Properties<?, ?> restored = PropertiesUtil.loadFromXml(new StringReader(text.toString()));
+        assertEquals(1, reads.get());
+        assertEquals(Map.of("name", "one"), restored.get("first"));
+        assertEquals(restored.get("first"), restored.get("second"));
+    }
+
+    @Test
+    public void directXmlWritersDeclareTheirActualEncodingAndStayOpen() throws IOException {
+        final Properties<String, String> source = new Properties<String, String>().set("title", "caf\u00e9");
+        for (final var charset : List.of(StandardCharsets.ISO_8859_1, StandardCharsets.UTF_8, StandardCharsets.UTF_16, StandardCharsets.UTF_16BE,
+                StandardCharsets.UTF_16LE)) {
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (final var writer = new java.io.OutputStreamWriter(bytes, charset)) {
+                PropertiesUtil.storeToXml(source, "root", true, writer);
+                assertEquals(source, PropertiesUtil.loadFromXml(new ByteArrayInputStream(bytes.toByteArray())), charset.name());
+                writer.write(" ");
+            }
+        }
+    }
+
+    @Test
+    public void xmlWritersPreserveTextBeyondTheDestinationCharset() throws IOException {
+        final String value = "caf\u00e9 <&> \u20ac \uD83C\uDF31 \u4E2D";
+        final Properties<String, Object> source = new Properties<>();
+        source.set("title", value).set("details", new Properties<String, String>().set("longText", value.repeat(4_000)));
+        for (final var charset : List.of(StandardCharsets.US_ASCII, StandardCharsets.ISO_8859_1)) {
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            // A strict encoder catches an accidental write of an unrepresentable character before the default replacement can mask it.
+            try (final var writer = new java.io.OutputStreamWriter(bytes, charset.newEncoder())) {
+                PropertiesUtil.storeToXml(source, "root", true, writer);
+                assertEquals(source, PropertiesUtil.loadFromXml(new ByteArrayInputStream(bytes.toByteArray())), charset.name());
+                writer.write(" ");
+            }
+        }
+    }
+
+    @Test
+    public void xmlWritersPreserveAsciiInLegacyEncodings() throws IOException {
+        final Properties<String, String> source = new Properties<String, String>().set("value", "100% <&> [x] \\ ^~");
+        for (final String name : List.of("IBM420", "IBM864", "x-IBM1097", "x-IBM943")) {
+            if (!Charset.isSupported(name)) {
+                continue;
+            }
+            final Charset charset = Charset.forName(name);
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (final var writer = new java.io.OutputStreamWriter(bytes, charset.newEncoder())) {
+                PropertiesUtil.storeToXml(source, "root", true, writer);
+            }
+            // Decode with the supplied charset so the XML reader need not recognize an optional encoding by name.
+            final String xml = bytes.toString(charset);
+            assertTrue(xml.startsWith("<?xml version=\"1.0\" encoding=\"" + charset.name() + "\"?>"), name);
+            assertEquals(source, PropertiesUtil.loadFromXml(new StringReader(xml)), name);
+        }
+    }
+
+    @Test
+    public void xmlWritersRejectUnrepresentableElementNamesBeforeWriting() throws IOException {
+        final Properties<String, Object> source = new Properties<>();
+        source.set("name", "text");
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (final var writer = new java.io.OutputStreamWriter(bytes, StandardCharsets.US_ASCII)) {
+            assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(source, "caf\u00e9", false, writer));
+            source.set("nested", new Properties<String, String>().set("\u4E2D", "text"));
+            assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(source, "root", true, writer));
+            writer.flush();
+            assertEquals(0, bytes.size());
+        }
+    }
+
+    @Test
+    public void xmlWritersPreserveCharactersWithAmbiguousByteMappings() throws IOException {
+        // Both yen and backslash encode as 0x5c in Shift_JIS. canEncode alone misses that distinction.
+        final Properties<String, String> source = new Properties<String, String>().set("\u672c", "\u00a5 \\ \u4e2d");
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (final var writer = new java.io.OutputStreamWriter(bytes, "Shift_JIS")) {
+            PropertiesUtil.storeToXml(source, "root", true, writer);
+            assertEquals(source, PropertiesUtil.loadFromXml(new ByteArrayInputStream(bytes.toByteArray())));
+        }
+    }
+
+    @Test
+    public void deepXmlWritingAndCycleChecksAvoidRecursion() {
+        final int depth = 10_000;
+        final Properties<String, Object> root = new Properties<>();
+        Properties<String, Object> leaf = root;
+        for (int i = 0; i < depth; i++) {
+            final Properties<String, Object> child = new Properties<>();
+            leaf.put("p", child);
+            leaf = child;
+        }
+        leaf.put("v", "ok");
+
+        final StringWriter output = new StringWriter();
+        PropertiesUtil.storeToXml(root, "r", false, output);
+        assertTrue(output.toString().endsWith("<r>" + "<p>".repeat(depth) + "<v>ok</v>" + "</p>".repeat(depth) + "</r>"));
+
+        leaf.put("v", root);
+        final StringWriter empty = new StringWriter();
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(root, "r", true, empty));
+        assertEquals("", empty.toString());
+    }
+
+    @Test
     public void testStoreToXml_File() throws IOException {
         Properties<String, Object> props = new Properties<>();
         props.put("key1", "value1");
@@ -2105,9 +2639,7 @@ public class PropertiesUtilTest extends TestBase {
 
     @Test
     public void testXmlToJava_compactDeepDuplicates_rejected() {
-        // Bug fix: duplicated sibling names nested below a single-child chain in compact XML escaped
-        // hasDuplicatedPropName (old getLength() > 1 recursion guard), so xmlToJava generated code
-        // referencing undeclared xxxList fields instead of rejecting the document like loadFromXml does.
+        // A single-child chain can contain duplicated names deeper in the document.
         String xml = "<?xml version=\"1.0\"?><root><wrapper><a><item>1</item><item>2</item></a></wrapper></root>";
 
         String srcPath = tempDir.resolve("src-deep-dup").toFile().getAbsolutePath();
@@ -2226,6 +2758,36 @@ public class PropertiesUtilTest extends TestBase {
     }
 
     @Test
+    public void generatedClassNamesCannotHideRequiredPackages() throws IOException {
+        final String xml = "<root><key>value</key></root>";
+        for (final String name : List.of("java", "com")) {
+            final Path existing = tempDir.resolve(name + ".java");
+            Files.writeString(existing, "earlier source");
+            assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.xmlToJava(xml, tempDir.toString(), "", name, false));
+            assertEquals("earlier source", Files.readString(existing));
+        }
+    }
+
+    @Test
+    public void generatedIdentifiersMustMatchTheirJavaSpelling() {
+        final String xml = "<root><key>value</key></root>";
+        final String hidden = "A\u200BB";
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.xmlToJava(xml, tempDir.toString(), null, hidden, false));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.xmlToJava(xml, tempDir.toString(), "sample." + hidden, "Config", false));
+        assertFalse(Files.exists(tempDir.resolve(hidden + ".java")));
+        assertFalse(Files.exists(tempDir.resolve("sample")));
+    }
+
+    @Test
+    public void generatedTypesCanReuseANestedNameInSeparateBranches() throws IOException {
+        final String xml = "<root><left><detail><v/></detail></left><right><detail><v/></detail></right></root>";
+        PropertiesUtil.xmlToJava(xml, tempDir.toString(), null, "Branches", true);
+        final String source = Files.readString(tempDir.resolve("Branches.java"));
+        assertEquals(2, source.lines().filter(line -> line.contains("public static class Detail ")).count());
+        assertTrue(source.indexOf("public static class Left ") < source.indexOf("public static class Right "));
+    }
+
+    @Test
     public void testXmlToJavaValidationDoesNotOverwriteExistingSource() throws IOException {
         final Path packageDir = Files.createDirectories(tempDir.resolve("preserved-source/com/preserved"));
         final Path existing = packageDir.resolve("Config.java");
@@ -2240,9 +2802,262 @@ public class PropertiesUtilTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.xmlToJava("<config/>", tempDir.toString(), "com.valid", "../Config", false));
     }
 
+    @Test
+    public void typedXmlWhitespaceCharactersUseTheirDecimalCodesWithoutChangingStringsOrDigits() {
+        final Properties<String, Object> values = new Properties<>();
+        for (int cp = Character.MIN_VALUE; cp <= Character.MAX_VALUE; cp++) {
+            if (Character.isWhitespace(cp) && BufferedXmlWriter.isXml10Character(cp)) {
+                values.put("c" + cp, (char) cp);
+            }
+        }
+        for (char ch = '0'; ch <= '9'; ch++) {
+            values.put("digit" + ch, ch);
+        }
+        values.put("letter", 'a');
+        values.put("space", '\u00A0');
+        values.put("text", "  spaced  ");
+
+        final StringWriter xml = new StringWriter();
+        PropertiesUtil.storeToXml(values, "root", true, xml);
+        final String text = xml.toString();
+        assertTrue(text.contains("<c9 type=\"char\">09</c9>"));
+        assertTrue(text.contains("<c13 type=\"char\">13</c13>"));
+        assertTrue(text.contains("<c32 type=\"char\">32</c32>"));
+        assertTrue(text.contains("<digit9 type=\"char\">9</digit9>"));
+        assertTrue(text.contains("<text type=\"String\">  spaced  </text>"));
+        final Properties<String, Object> read = PropertiesUtil.loadFromXml(new StringReader(text));
+        final StringWriter untyped = new StringWriter();
+        PropertiesUtil.storeToXml(values, "root", false, untyped);
+        assertTrue(untyped.toString().contains("<c13>&#xd;</c13>"));
+        assertEquals("spaced", read.get("text"));
+        values.put("text", "spaced");
+        assertEquals(values, read);
+    }
+
+    @Test
+    public void rawWriterStillHandlesXml11CharacterReferencesAndPreservesCarriageReturns() throws IOException {
+        try (BufferedXmlWriter output = new BufferedXmlWriter()) {
+            output.write("<?xml version=\"1.1\"?><root><text>");
+            output.writeCharacter("a\u0001\rb");
+            output.write("</text></root>");
+            final String text = output.toString();
+            assertTrue(text.contains("a&#x1;&#xd;b"));
+            assertEquals("a\u0001\rb", PropertiesUtil.loadFromXml(new StringReader(text)).get("text"));
+        }
+    }
+
+    @Test
+    public void xmlRechecksMutableTextAfterLaterPropertyKeysAreFormatted() {
+        final StringBuilder value = new StringBuilder("ok");
+        final Object key = new Object() {
+            @Override
+            public String toString() {
+                value.setCharAt(0, '\u0001');
+                return "second";
+            }
+        };
+        final Properties<Object, Object> properties = new Properties<>().set("first", value).set(key, "second");
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(properties, "root", false, new StringWriter()));
+    }
+
+    @Test
+    public void storeToXmlRejectsInvalidXml10ValuesBeforeOpeningTheFile() throws Exception {
+        final File target = tempDir.resolve("keep.xml").toFile();
+        Files.writeString(target.toPath(), "previous");
+        final Properties<String, Object> nested = new Properties<>();
+        final Properties<String, Object> values = new Properties<String, Object>().set("ok", "first").set("nested", nested);
+
+        for (final Object invalid : List.of("a\u0000b", "\u0001", "\uFFFE", "\uFFFF", "x\uD800", "\uDC00", '\u0002', '\uDFFF', new StringBuilder("x\uD800y"),
+                new StringBuffer("\u000B"))) {
+            nested.put("text", invalid);
+            for (final boolean typed : List.of(false, true)) {
+                final StringWriter chars = new StringWriter();
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                        () -> PropertiesUtil.storeToXml(values, "root", typed, chars));
+                assertTrue(failure.getMessage().contains("text"));
+                assertEquals("", chars.toString());
+
+                final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(values, "root", typed, bytes));
+                assertEquals(0, bytes.size());
+                assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(values, "root", typed, target));
+                assertEquals("previous", Files.readString(target.toPath()));
+            }
+        }
+
+        nested.put("text", MutableChar.of('\u0001'));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(values, "root", false, target));
+        assertEquals("previous", Files.readString(target.toPath()));
+    }
+
+    @Test
+    public void storeToXmlKeepsXml10WhitespaceSupplementaryPairsAndEmbeddedJsonEscapes() throws IOException {
+        final String text = "a\t\n\r\uD83D\uDE00\uD800\uDC00\uDBFF\uDFFF<&>b";
+        final Properties<String, Object> values = new Properties<>();
+        final String plain = "word \u03BB";
+        values.put("plain", plain);
+        values.put("same", plain);
+        values.put("text", text);
+        values.put("again", text);
+        values.put("after", "another");
+        values.put("quotes", "'\"\u007F");
+        values.put("builder", new StringBuilder(text));
+        values.put("buffer", new StringBuffer(text));
+        values.put("mark", '\u03BB');
+        values.put("chars", new char[] { 'x', '\u0001', '\uD800' });
+
+        for (final java.nio.charset.Charset charset : List.of(StandardCharsets.UTF_8, StandardCharsets.US_ASCII)) {
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (var writer = new java.io.OutputStreamWriter(bytes, charset)) {
+                PropertiesUtil.storeToXml(values, "root", true, writer);
+            }
+            final String xml = bytes.toString(charset);
+            assertTrue(xml.startsWith("<?xml version=\"1.0\""), xml);
+            assertTrue(xml.contains("a&#x9;&#xa;&#xd;"), xml);
+            final Properties<String, Object> read = PropertiesUtil.loadFromXml(new ByteArrayInputStream(bytes.toByteArray()));
+            assertEquals(plain, read.get("plain"));
+            assertEquals(plain, read.get("same"));
+            assertEquals(text, read.get("text"));
+            assertEquals(text, read.get("again"));
+            assertEquals("another", read.get("after"));
+            assertEquals(values.get("quotes"), read.get("quotes"));
+            assertTrue(xml.contains("&apos;&quot;&#x7f;"));
+            assertEquals(text, Assertions.assertInstanceOf(StringBuilder.class, read.get("builder")).toString());
+            assertEquals(text, Assertions.assertInstanceOf(StringBuffer.class, read.get("buffer")).toString());
+            assertEquals('\u03BB', read.get("mark"));
+            Assertions.assertArrayEquals((char[]) values.get("chars"), (char[]) read.get("chars"));
+        }
+    }
+
+    @Test
+    public void storeToXmlSupportsInstantsBeyondTheUtcCalendarRange() {
+        final Properties<String, Object> values = new Properties<>();
+        values.put("earliest", Instant.MIN);
+        values.put("latest", Instant.MAX);
+        values.put("whole", Instant.ofEpochSecond(Instant.MAX.getEpochSecond()));
+
+        final StringWriter typed = new StringWriter();
+        PropertiesUtil.storeToXml(values, "config", true, typed);
+        assertEquals(values, PropertiesUtil.loadFromXml(new StringReader(typed.toString())));
+
+        final StringWriter untyped = new StringWriter();
+        PropertiesUtil.storeToXml(values, "config", false, untyped);
+        final Properties<String, Object> text = PropertiesUtil.loadFromXml(new StringReader(untyped.toString()));
+        assertEquals(Instant.MIN.toString(), text.get("earliest"));
+        assertEquals(values.get("whole").toString(), text.get("latest"));
+        assertEquals(text.get("whole"), text.get("latest"));
+    }
+
+    @Test
+    public void storeToXmlWithTypesKeepsSubsecondPrecisionAndZoneRegions() {
+        final Instant earlier = Instant.parse("1969-12-31T23:59:59.999999999Z");
+        final ZonedDateTime later = ZonedDateTime.parse("2024-11-03T01:30:00.000123-05:00[America/New_York]");
+        final Properties<String, Object> values = new Properties<>();
+        values.put("whole", Timestamp.from(Instant.EPOCH));
+        values.put("date", new java.util.Date(-1));
+        values.put("sqlDate", new java.sql.Date(123));
+        values.put("time", new java.sql.Time(-1));
+        values.put("ts", Timestamp.from(earlier));
+        values.put("small", Timestamp.from(Instant.ofEpochSecond(1, 123)));
+        values.put("instant", earlier);
+        values.put("offset", later.toOffsetDateTime());
+        values.put("first", later.withEarlierOffsetAtOverlap().withNano(0));
+        values.put("second", later);
+        final java.util.GregorianCalendar calendar = java.util.GregorianCalendar.from(later.withNano(456_000_000));
+        values.put("calendar", calendar);
+
+        final StringWriter xml = new StringWriter();
+        PropertiesUtil.storeToXml(values, "config", true, xml);
+        final String text = xml.toString();
+        assertTrue(text.contains("<whole type=\"Timestamp\">1970-01-01T00:00:00Z</whole>"), text);
+        final Properties<String, Object> loaded = PropertiesUtil.loadFromXml(new StringReader(text));
+        for (final String key : values.keySet()) {
+            final Object read = loaded.get(key);
+            assertEquals(values.get(key).getClass(), read.getClass(), key);
+            if ("calendar".equals(key)) {
+                assertEquals(calendar.getTimeInMillis(), ((java.util.Calendar) read).getTimeInMillis());
+            } else {
+                assertEquals(values.get(key), read, key);
+            }
+        }
+
+        // The untyped format continues to expose the original whole-second text.
+        final StringWriter plain = new StringWriter();
+        PropertiesUtil.storeToXml(values, "config", false, plain);
+        assertTrue(plain.toString().contains("<ts>1969-12-31T23:59:59Z</ts>"));
+        assertTrue(plain.toString().contains("<second>2024-11-03T01:30:00-05:00</second>"));
+    }
+
     //
     // ============================ review fixes 2026-09-06 ============================
     //
+
+    public static class SettingsBase extends Properties<String, Object> {
+        boolean inheritedCalled;
+
+        public void removeInherited() {
+            inheritedCalled = true;
+            super.remove("inherited");
+        }
+    }
+
+    public static class Settings extends SettingsBase {
+        int localCalls;
+
+        public void removeLocal() {
+            localCalls++;
+            super.remove("local");
+        }
+
+        public void removeApiKey() {
+            super.remove("apiKey");
+        }
+
+        public void removeSseta() {
+            super.remove("sseta");
+        }
+
+        public static void removeOld() {
+            throw new AssertionError("A static method is unrelated to the instance");
+        }
+    }
+
+    public static class PresetSettings extends Properties<String, Object> {
+        final Settings settings = new Settings();
+        final ArrayList<Integer> ids = new ArrayList<>(List.of(3));
+        final java.util.LinkedHashMap<String, Integer> codes = new java.util.LinkedHashMap<>(Map.of("old", 1));
+
+        public PresetSettings() {
+            settings.set("inherited", 1).set("local", 2).set("apikey", 3).set("old", 4).set("ApiKey", 5).set("\u00DFeta", 6).set("Local", 7);
+            put("settings", settings);
+            put("ids", ids);
+            put("codes", codes);
+        }
+    }
+
+    @Test
+    public void nestedDefaultsUseOnlyExactInstanceRemoversAndKeepTheNewValue() {
+        // A case-insensitive lookup for stale "apikey" used to call removeApiKey(),
+        // deleting the newly loaded value and leaving the stale key in its place.
+        // Titlecasing maps stale "ApiKey" and "\u00DFeta" to the same accessor names as "apiKey" and "sseta".
+        final String xml = "<r><settings><apiKey>new</apiKey><sseta>keep</sseta></settings></r>";
+        final PresetSettings read = PropertiesUtil.loadFromXml(new StringReader(xml), PresetSettings.class);
+        assertSame(read.settings, read.get("settings"));
+        assertEquals(Map.of("apiKey", "new", "sseta", "keep"), read.settings);
+        assertEquals(1, read.settings.localCalls);
+        assertTrue(read.settings.inheritedCalled);
+    }
+
+    @Test
+    public void loadingConcreteContainersReusesPresetCollectionsWithTheSameImplementation() {
+        final String xml = "<r><ids type=\"ArrayList&lt;Integer&gt;\">[4,5]</ids>"
+                + "<codes type=\"LinkedHashMap&lt;String,Integer&gt;\">{\"current\":2}</codes></r>";
+        final PresetSettings read = PropertiesUtil.loadFromXml(new StringReader(xml), PresetSettings.class);
+        assertSame(read.ids, read.get("ids"));
+        assertEquals(List.of(4, 5), read.ids);
+        assertSame(read.codes, read.get("codes"));
+        assertEquals(Map.of("current", 2), read.codes);
+    }
 
     /** Pre-populates the nested name with a Properties, which is the only way into the reuse path. */
     public static class PreNestedProperties extends Properties<String, Object> {
@@ -2320,9 +3135,7 @@ public class PropertiesUtilTest extends TestBase {
 
     @Test
     public void reviewFixes20260906_prePopulatedNestedValueIsReusedOrReplaced() {
-        // loadFromXml(Node, ..., output, ...) is reached with a non-null output only from a target class whose
-        // constructor pre-populates a nested name - so the reuse path is live, not dead code. With a
-        // Properties already there it keeps that instance and drops the keys the XML no longer has.
+        // Reuse a nested object created by the constructor and remove keys absent from the XML.
         final PreNestedProperties reused = PropertiesUtil.loadFromXml(new StringReader("<r><a><b>1</b></a></r>"), PreNestedProperties.class);
         Assertions.assertSame(reused.preset, reused.get("a"));
         assertEquals("1", reused.preset.get("b"));
@@ -2528,13 +3341,7 @@ public class PropertiesUtilTest extends TestBase {
         // Control: a genuinely different name is still not found.
         assertNull(PropertiesUtil.findFileInDir("configs", root, true));
 
-        // The documented methods themselves: findDir(x) -> findFile(x, true, null) and the public
-        // findFileInDir(String, File, boolean) both funnel into the same private
-        // findFileInDir(folderPrefix, name, dir, isDir, foundDir), whose comparison is
-        // file.getName().equalsIgnoreCase(name), so an upper-cased name must resolve to the same kind of
-        // entry a lower-cased one does. The search lists a directory and compares names in Java rather
-        // than asking the filesystem to look a name up, which is why this holds on a case-sensitive
-        // filesystem too.
+        // All recursive searches compare entry names in Java, independent of filesystem case sensitivity.
         assertNotNull(PropertiesUtil.findDir("com"));
         final File dirIgnoringCase = PropertiesUtil.findDir("COM");
         assertNotNull(dirIgnoringCase, "findDir must match a directory name ignoring case");
@@ -3011,6 +3818,23 @@ public class PropertiesUtilTest extends TestBase {
         final StringWriter cleanWriter = new StringWriter();
         PropertiesUtil.storeToXml(cleanProps, "root", false, cleanWriter);
         assertEquals("<?xml version=\"1.0\" encoding=\"UTF-8\"?><root><ok>1</ok></root>", cleanWriter.toString());
+    }
+
+    @Test
+    public void refreshDelayHonorsShortCapOnFirstAttemptAndNewVersion() {
+        final PropertiesUtil.Resource resource = new PropertiesUtil.Resource(Properties.class, tempDir.toFile(), PropertiesUtil.ResourceType.PROPERTIES);
+        assertEquals(100L, resource.recordRefreshFailure(1, 100));
+        assertEquals(100L, resource.recordRefreshFailure(1, 100));
+        assertEquals(100L, resource.recordRefreshFailure(2, 100));
+    }
+
+    @Test
+    public void emptyTypeAttributeOnTextElementIsNotAnAbsentType() {
+        final String input = "<root><name type=''>text</name></root>";
+        assertThrows(ParsingException.class, () -> PropertiesUtil.loadFromXml(new StringReader(input)));
+        assertThrows(ParsingException.class, () -> PropertiesUtil.loadFromXml(new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8))));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.xmlToJava(input, tempDir.toString(), null, "Config", false));
+        assertEquals("text", PropertiesUtil.loadFromXml(new StringReader("<root><name>text</name></root>")).get("name"));
     }
 
     @Test

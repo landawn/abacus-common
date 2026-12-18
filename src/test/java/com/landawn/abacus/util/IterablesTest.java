@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.AbstractCollection;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -20,6 +21,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -28,10 +30,14 @@ import java.util.NavigableSet;
 import java.util.NoSuchElementException;
 import java.util.RandomAccess;
 import java.util.Set;
+import java.util.Spliterator;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 
@@ -43,6 +49,172 @@ import com.landawn.abacus.util.u.OptionalLong;
 
 public class IterablesTest extends IterablesTestSupport {
 
+    @Test
+    public void minMaxChecksIteratorAvailabilityOncePerPosition() {
+        final class Source implements Iterable<Integer> {
+            int probes;
+
+            @Override
+            public Iterator<Integer> iterator() {
+                final Iterator<Integer> input = Arrays.asList(null, 8, 1, 9).iterator();
+                return new Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        probes++;
+                        return input.hasNext();
+                    }
+
+                    @Override
+                    public Integer next() {
+                        return input.next();
+                    }
+                };
+            }
+        }
+
+        final Source source = new Source();
+        assertEquals(Pair.of(1, 9), N.minMax(source));
+        assertEquals(5, source.probes);
+        source.probes = 0;
+        assertEquals(Pair.of(1, 9), Iterables.minMax(source.iterator()).get());
+        assertEquals(5, source.probes);
+        source.probes = 0;
+        final Comparator<Integer> comparator = Comparator.nullsFirst(Comparator.naturalOrder());
+        assertEquals(Pair.of(null, 9), N.minMax(source.iterator(), comparator));
+        assertEquals(5, source.probes);
+        source.probes = 0;
+        assertEquals(Pair.of(null, 9), Iterables.minMax(source, comparator).get());
+        assertEquals(5, source.probes);
+    }
+
+    @Test
+    public void minMaxUsesTheSameCandidatesForWrappedAndDirectMultisets() {
+        final Multiset<Integer> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add(8, 4096);
+        counts.add(2, 4096);
+        counts.add(9, 4096);
+        final AtomicInteger calls = new AtomicInteger();
+        final Comparator<Integer> comparator = (left, right) -> {
+            calls.incrementAndGet();
+            return left.compareTo(right);
+        };
+        final Pair<Integer, Integer> expected = N.minMax(counts, comparator);
+        final int expectedCalls = calls.getAndSet(0);
+        assertEquals(Pair.of(2, 9), expected);
+        assertEquals(expected, Iterables.minMax(ImmutableCollection.wrap(counts), comparator).get());
+        assertEquals(expectedCalls, calls.get());
+    }
+
+    @Test
+    public void wrappedMultisetExtremaShareComparisonsAndKeysAcrossOccurrences() {
+        final Multiset<Integer> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add(8, 4096);
+        counts.add(2, 4096);
+        final Collection<Integer> wrapped = ImmutableCollection.wrap(counts);
+        final AtomicInteger calls = new AtomicInteger();
+        final Comparator<Integer> comparator = (left, right) -> {
+            calls.incrementAndGet();
+            return left.compareTo(right);
+        };
+
+        assertEquals(2, Iterables.min(wrapped, comparator).get());
+        assertEquals(8, Iterables.max(wrapped, comparator).get());
+        assertTrue(calls.get() <= 6);
+
+        calls.set(0);
+        final Function<Integer, Integer> key = value -> {
+            calls.incrementAndGet();
+            return -value;
+        };
+        assertEquals(8, Iterables.minBy(wrapped, key).get());
+        assertEquals(2, Iterables.maxBy(wrapped, key).get());
+        assertEquals(4, calls.get());
+    }
+
+    @Test
+    public void reverseIteratorUsesItsSnapshotForIndicesAndTracksOwnChanges() {
+        final CopyOnWriteArrayList<Integer> backing = new CopyOnWriteArrayList<>(List.of(1, 2, 3));
+        final List<Integer> reversed = Iterables.asReversed(backing);
+        final ListIterator<Integer> snapshot = reversed.listIterator(1);
+        backing.clear();
+
+        assertEquals(1, snapshot.nextIndex());
+        assertEquals(0, snapshot.previousIndex());
+        assertEquals(2, snapshot.next());
+        backing.addAll(List.of(4, 5, 6, 7));
+        assertEquals(2, snapshot.nextIndex());
+        assertEquals(1, snapshot.previousIndex());
+        assertEquals(2, snapshot.previous());
+        assertEquals(List.of(7, 6, 5, 4), reversed);
+
+        final ListIterator<Integer> mutable = Iterables.asReversed(new LinkedList<>(List.of(1, 2, 3))).listIterator(1);
+        mutable.add(9);
+        assertEquals(2, mutable.nextIndex());
+        assertEquals(9, mutable.previous());
+        mutable.remove();
+        assertEquals(1, mutable.nextIndex());
+        assertEquals(2, mutable.next());
+        mutable.remove();
+        assertEquals(1, mutable.nextIndex());
+        assertEquals(1, mutable.next());
+        assertEquals(2, mutable.nextIndex());
+    }
+
+    @Test
+    public void reverseCopyOnWriteSpliteratorKeepsOneSnapshotAfterFirstTraversal() {
+        final CopyOnWriteArrayList<Integer> backing = new CopyOnWriteArrayList<>(List.of(1, 2, 3));
+        final Spliterator<Integer> cursor = Iterables.asReversed(backing).spliterator();
+        final List<Integer> results = new ArrayList<>();
+        assertTrue(cursor.tryAdvance(results::add));
+        backing.clear();
+        cursor.forEachRemaining(results::add);
+        assertEquals(List.of(3, 2, 1), results);
+    }
+
+    @Test
+    public void setViewTraversalDoesNotHoldEitherBackingMonitorDuringCallbacks() {
+        final Set<Integer> left = Collections.synchronizedSet(new LinkedHashSet<>(List.of(1, 2)));
+        final Set<Integer> right = Collections.synchronizedSet(new LinkedHashSet<>(List.of(2, 3)));
+        for (final Set<Integer> view : List.of(Iterables.union(left, right), Iterables.intersection(left, right), Iterables.difference(left, right),
+                Iterables.symmetricDifference(left, right))) {
+            final List<Integer> results = new ArrayList<>();
+            final Consumer<Integer> check = value -> {
+                assertFalse(Thread.holdsLock(left));
+                assertFalse(Thread.holdsLock(right));
+                results.add(value);
+            };
+            view.forEach(check);
+            assertEquals(new ArrayList<>(view), results);
+            results.clear();
+            view.spliterator().forEachRemaining(check);
+            assertEquals(new ArrayList<>(view), results);
+        }
+    }
+
+    @Test
+    public void reverseIndexSearchProbesRepeatedValuesOnlyOnce() {
+        final AtomicInteger comparisons = new AtomicInteger();
+        final Object missing = new Object() {
+            @Override
+            public boolean equals(final Object other) {
+                comparisons.incrementAndGet();
+                return this == other;
+            }
+
+            @Override
+            public int hashCode() {
+                return 0;
+            }
+        };
+
+        final List<Integer> reversed = Iterables.asReversed(Collections.nCopies(128, 7));
+        assertEquals(-1, reversed.indexOf(missing));
+        assertEquals(-1, reversed.lastIndexOf(missing));
+        assertEquals(2, comparisons.get());
+        assertEquals(0, reversed.indexOf(7));
+        assertEquals(127, reversed.lastIndexOf(7));
+    }
+
     // asReversed
 
     @Test
@@ -50,8 +222,11 @@ public class IterablesTest extends IterablesTestSupport {
         List<Integer> original = new ArrayList<>(Arrays.asList(1, 2, 3));
         List<Integer> reversed = Iterables.asReversed(original);
         // Double-reversing should return original
-        List<Integer> doubleReversed = Iterables.asReversed(reversed);
-        assertEquals(original, doubleReversed);
+        assertSame(original, Iterables.asReversed(reversed));
+        assertSame(original, reversed.reversed());
+
+        final List<Integer> sequential = new LinkedList<>(original);
+        assertSame(sequential, Iterables.asReversed(sequential).reversed());
     }
 
     @Test
@@ -205,6 +380,70 @@ public class IterablesTest extends IterablesTestSupport {
     }
 
     @Test
+    public void failedReverseTraversalCannotExposeAnElementInsertedByTheIterator() {
+        final IllegalArgumentException failure = new IllegalArgumentException("transient read failure");
+        final class FailingList extends AbstractList<Integer> {
+            final List<Integer> values = new ArrayList<>(List.of(1, 2, 3));
+            boolean fail;
+
+            @Override
+            public Integer get(final int index) {
+                if (fail) {
+                    fail = false;
+                    throw failure;
+                }
+                return values.get(index);
+            }
+
+            @Override
+            public int size() {
+                return values.size();
+            }
+
+            @Override
+            public void add(final int index, final Integer value) {
+                values.add(index, value);
+            }
+
+            @Override
+            public Integer set(final int index, final Integer value) {
+                return values.set(index, value);
+            }
+
+            @Override
+            public Integer remove(final int index) {
+                return values.remove(index);
+            }
+        }
+
+        for (final boolean previous : new boolean[] { false, true }) {
+            final FailingList forward = new FailingList();
+            final ListIterator<Integer> iterator = Iterables.asReversed(forward).listIterator(1);
+            iterator.add(8);
+            forward.fail = true;
+
+            assertSame(failure, assertThrows(IllegalArgumentException.class, previous ? iterator::previous : iterator::next));
+            assertThrows(IllegalStateException.class, () -> iterator.set(9));
+            assertThrows(IllegalStateException.class, iterator::remove);
+            assertEquals(List.of(1, 2, 8, 3), forward.values);
+
+            assertEquals(previous ? 8 : 2, previous ? iterator.previous() : iterator.next());
+            iterator.set(9);
+            iterator.remove();
+            assertEquals(previous ? List.of(1, 2, 3) : List.of(1, 8, 3), forward.values);
+        }
+
+        final FailingList forward = new FailingList();
+        final ListIterator<Integer> iterator = Iterables.asReversed(forward).listIterator();
+        final String invalidState = assertThrows(IllegalStateException.class, iterator::remove).getMessage();
+        assertEquals(3, iterator.next());
+        forward.fail = true;
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> iterator.add(8)));
+        assertEquals(invalidState, assertThrows(IllegalStateException.class, iterator::remove).getMessage());
+        assertEquals(List.of(1, 2, 8, 3), forward.values);
+    }
+
+    @Test
     public void testAsReversed_NonRandomAccess() {
         // LinkedList is not RandomAccess
         java.util.LinkedList<Integer> linked = new java.util.LinkedList<>(Arrays.asList(1, 2, 3));
@@ -256,6 +495,10 @@ public class IterablesTest extends IterablesTestSupport {
         // subList should be a view
         sub.set(0, 40);
         assertEquals(Integer.valueOf(40), original.get(3));
+
+        sub.clear();
+        assertEquals(List.of(1, 2, 5), original);
+        assertEquals(List.of(5, 2, 1), reversed);
     }
 
     @Test
@@ -348,6 +591,71 @@ public class IterablesTest extends IterablesTestSupport {
     }
 
     // copyInto
+
+    @Test
+    void copyIntoCopyOnWriteKeepsSnapshotsAndUntouchedViews() {
+        final String first = new String("same");
+        final String second = new String("same");
+        final CopyOnWriteArrayList<String> values = new CopyOnWriteArrayList<>(Arrays.asList(first, first, null, "end"));
+        final List<String> original = values.subList(0, 2);
+        Iterables.copyInto(values, 0, values, 0, 4);
+        Iterables.copyInto(List.of(first, first), values);
+        assertSame(first, original.get(1));
+
+        final Iterator<String> snapshot = values.iterator();
+        Iterables.copyInto(new LinkedList<>(Arrays.asList(first, second, null)), values);
+        assertSame(first, values.get(0));
+        assertSame(second, values.get(1));
+        assertNull(values.get(2));
+        assertEquals("end", values.get(3));
+        assertSame(first, snapshot.next());
+        assertSame(first, snapshot.next());
+
+        Iterables.copyInto(values, 0, values, 1, 3);
+        assertEquals(Arrays.asList(first, first, second, null), values);
+        assertSame(first, values.get(1));
+        assertSame(second, values.get(2));
+        Iterables.copyInto(values, 1, values, 0, 3);
+        assertSame(second, values.get(1));
+        assertNull(values.get(2));
+
+        final List<String> copies = ImmutableList.wrap(Collections.nCopies(Integer.MAX_VALUE, "fill")).reversed();
+        Iterables.copyInto(copies, Integer.MAX_VALUE - 2, values, 2, 2);
+        assertEquals(List.of(first, second, "fill", "fill"), values);
+    }
+
+    @Test
+    void copyIntoCopyOnWritePreservesViewAliasingAndCustomReadFailures() {
+        final CopyOnWriteArrayList<Integer> destination = new CopyOnWriteArrayList<>(List.of(1, 2, 3, 4));
+        Iterables.copyInto(Collections.unmodifiableList(destination), 0, destination, 1, 3);
+        assertEquals(List.of(1, 1, 1, 1), destination);
+
+        final IllegalStateException failure = new IllegalStateException("second read");
+        final List<Integer> source = new ArrayList<>(List.of(9, 8, 7)) {
+            @Override
+            public Integer get(final int index) {
+                if (index == 1) {
+                    assertEquals(9, destination.getFirst());
+                    throw failure;
+                }
+                return super.get(index);
+            }
+        };
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> Iterables.copyInto(source, destination)));
+        assertEquals(List.of(9, 1, 1, 1), destination);
+
+        final AtomicInteger writes = new AtomicInteger();
+        final List<Integer> custom = new CopyOnWriteArrayList<>(destination) {
+            @Override
+            public Integer set(final int index, final Integer value) {
+                writes.incrementAndGet();
+                return super.set(index, value);
+            }
+        };
+        Iterables.copyInto(List.of(9, 1, 1), custom);
+        assertEquals(3, writes.get());
+    }
 
     @Test
     public void testCopyInto_Dedicated() {
@@ -1459,6 +1767,102 @@ public class IterablesTest extends IterablesTestSupport {
     }
 
     @Test
+    public void permutationMembershipMatchesDirectedListSearchForMixedDates() {
+        final java.util.Date date = new java.util.Date(1234);
+        final java.util.Date stamp = new java.sql.Timestamp(1234);
+        final java.sql.Timestamp nanos = new java.sql.Timestamp(1234);
+        nanos.setNanos(234_000_001);
+        final List<java.util.Date> values = List.of(date, stamp, nanos);
+        final Comparator<java.util.Date> byMillis = Comparator.comparingLong(java.util.Date::getTime);
+
+        for (final java.util.Date left : values) {
+            assertPermutationMembership(Iterables.permutations(List.of(left)), values);
+            assertPermutationMembership(Iterables.orderedPermutations(List.of(left)), values);
+            for (final java.util.Date right : values) {
+                final List<java.util.Date> input = List.of(left, right);
+                assertPermutationMembership(Iterables.permutations(input), values);
+                // Comparing by milliseconds gives a total order even across Date and Timestamp.
+                assertPermutationMembership(Iterables.orderedPermutations(input, byMillis), values);
+            }
+        }
+
+        final List<java.util.Date> both = List.of(date, stamp);
+        assertPermutationMembership(Iterables.orderedPermutations(both), values);
+        assertPermutationMembership(Iterables.orderedPermutations(both.reversed()), values);
+    }
+
+    private static void assertPermutationMembership(final Collection<List<java.util.Date>> permutations, final List<java.util.Date> values) {
+        final List<List<java.util.Date>> emitted = new ArrayList<>(permutations);
+        assertEquals(emitted.size(), permutations.size());
+        final int width = emitted.getFirst().size();
+
+        for (final java.util.Date left : values) {
+            for (final java.util.Date right : values) {
+                final List<java.util.Date> candidate = width == 1 ? List.of(left) : List.of(left, right);
+                assertEquals(emitted.contains(candidate), permutations.contains(candidate));
+                assertEquals(emitted.contains(candidate), permutations.contains(new LinkedList<>(candidate)));
+                if (width == 1) {
+                    break;
+                }
+            }
+            final List<java.util.Date> copies = Collections.nCopies(width, left);
+            assertEquals(emitted.contains(copies), permutations.contains(copies));
+        }
+    }
+
+    @Test
+    public void repeatedOrderedPermutationsCanBeCountedWithoutConstructingThePermutation() {
+        final Multiset<String> input = new Multiset<>();
+        input.add("x", Integer.MAX_VALUE);
+        final Collection<List<String>> ordered = Iterables.orderedPermutations(ImmutableCollection.wrap(input));
+        final Collection<List<String>> plain = Iterables.permutations(input);
+        input.clear();
+        assertEquals(1, ordered.size());
+        assertEquals(1, ordered.stream().count());
+        assertEquals(Integer.MAX_VALUE, plain.size());
+        assertTrue(ordered.contains(Collections.nCopies(Integer.MAX_VALUE, "x")));
+        assertFalse(ordered.contains(Collections.nCopies(Integer.MAX_VALUE, "y")));
+        assertTrue(plain.contains(Collections.nCopies(Integer.MAX_VALUE, "x")));
+        assertEquals("orderedPermutations(nCopies(2147483647, x))", ordered.toString());
+        assertThrows(ArithmeticException.class, ordered.iterator()::next);
+        assertThrows(ArithmeticException.class, plain.iterator()::next);
+        assertEquals("orderedPermutations([x, x])", Iterables.orderedPermutations(Collections.nCopies(2, "x")).toString());
+    }
+
+    @Test
+    public void permutationMembershipCanProbeCompactInputsWithoutExpandingThem() {
+        final List<String> input = Collections.nCopies(Integer.MAX_VALUE, "x");
+        final Collection<List<String>> result = Iterables.permutations(input);
+        assertTrue(result.contains(ImmutableList.wrap(input).reversed()));
+        assertFalse(result.contains(Collections.nCopies(Integer.MAX_VALUE, "y")));
+        assertFalse(result.contains(Collections.nCopies(Integer.MAX_VALUE - 1, "x")));
+        assertEquals("permutations(nCopies(2147483647, x))", result.toString());
+        assertEquals("permutations([x, x])", Iterables.permutations(Collections.nCopies(2, "x")).toString());
+    }
+
+    @Test
+    public void permutationCapacityEstimateDoesNotPrehashUserElements() {
+        final class Probe {
+            int calls;
+
+            @Override
+            public int hashCode() {
+                calls++;
+                return 42;
+            }
+        }
+        final Probe probe = new Probe();
+        final List<Object> input = new ArrayList<>(Collections.nCopies(8_193, 1));
+        input.set(63, probe);
+
+        // The candidate misses immediately. The only required call inserts the probe into the count map.
+        final Collection<List<Object>> permutations = Iterables.permutations(input);
+        input.set(0, -1);
+        assertFalse(permutations.contains(input));
+        assertEquals(1, probe.calls);
+    }
+
+    @Test
     public void testPermutations_contains_agreesWithEnumeration() {
         final List<Integer> input = Arrays.asList(1, 2, 2, 3);
         final Collection<List<Integer>> perms = Iterables.permutations(input);
@@ -2022,8 +2426,23 @@ public class IterablesTest extends IterablesTestSupport {
     }
 
     @Test
+    public void setViewLookaheadAcceptsEveryObject() {
+        final Set<Object> values = new LinkedHashSet<>(Arrays.asList(ClassUtil.newNullSentinel(), null, "last"));
+        final Set<Object> empty = new HashSet<>();
+        for (final Set<Object> view : List.of(Iterables.union(empty, values), Iterables.intersection(values, values), Iterables.difference(values, empty),
+                Iterables.symmetricDifference(empty, values), Iterables.symmetricDifference(values, empty))) {
+            final Iterator<Object> iterator = view.iterator();
+            for (final Object expected : values) {
+                assertTrue(iterator.hasNext());
+                assertTrue(iterator.hasNext());
+                assertSame(expected, iterator.next());
+            }
+            assertFalse(iterator.hasNext());
+        }
+    }
+
+    @Test
     public void testSetViewsWithNullElements() {
-        // null elements must flow through the NULL_SENTINEL-based view iterators
         final Set<Integer> set1 = new java.util.LinkedHashSet<>(Arrays.asList(1, null, 2));
         final Set<Integer> set2 = new java.util.LinkedHashSet<>(Arrays.asList(null, 2, 3));
 
@@ -2883,7 +3302,7 @@ public class IterablesTest extends IterablesTestSupport {
         assertEquals("b", diffIter.next());
         assertFalse(diffIter.hasNext());
 
-        // isPermutations must return false if second collection yields more elements than its reported size().
+        // Permutation membership must return false if second collection yields more elements than its reported size().
         final List<String> lyingSize = new java.util.AbstractList<>() {
             @Override
             public String get(final int index) {
@@ -2901,6 +3320,55 @@ public class IterablesTest extends IterablesTestSupport {
             }
         };
         assertFalse(Iterables.permutations(List.of("a")).contains(lyingSize));
+    }
+
+    @Test
+    public void arrayListFirstAndLastIndexStopsAtEachMatchAndTestsEachPositionAtMostOnce() {
+        final ArrayList<Integer> input = new ArrayList<>(List.of(0, 1, 2, 3, 4, 5));
+        final List<Integer> visited = new ArrayList<>();
+
+        assertEquals(Pair.of(OptionalInt.of(1), OptionalInt.of(4)), Iterables.findFirstAndLastIndex(input, i -> {
+            visited.add(i);
+            return i == 1 || i == 4;
+        }));
+        assertEquals(List.of(0, 1, 5, 4), visited);
+
+        visited.clear();
+        assertEquals(Pair.of(OptionalInt.of(2), OptionalInt.of(2)), Iterables.findFirstAndLastIndex(input, i -> {
+            visited.add(i);
+            return i == 2;
+        }));
+        assertEquals(List.of(0, 1, 2, 5, 4, 3), visited);
+        assertEquals(Pair.of(OptionalInt.empty(), OptionalInt.empty()), Iterables.findFirstAndLastIndex(input, i -> false));
+    }
+
+    @Test
+    public void standardImmutableSetsGiveTheirViewsDistinctElements() {
+        for (final Set<Integer> first : List.of(Collections.<Integer> emptySet(), Collections.singleton(1), Set.<Integer> of(), Set.of(1), Set.of(1, 2),
+                Set.of(1, 2, 3))) {
+            final Set<Integer> second = Collections.singleton(2);
+            for (final Set<Integer> view : List.of(Iterables.union(first, second), Iterables.intersection(first, second), Iterables.difference(first, second),
+                    Iterables.symmetricDifference(first, second))) {
+                assertTrue(view.spliterator().hasCharacteristics(Spliterator.DISTINCT));
+            }
+        }
+    }
+
+    @Test
+    public void setViewBulkTraversalCannotReopenItsOwnSpliterator() {
+        final Set<Integer> first = new LinkedHashSet<>(List.of(1, 2));
+        final Set<Integer> second = new LinkedHashSet<>(List.of(2, 3));
+        for (final Set<Integer> view : List.of(Iterables.union(first, second), Iterables.intersection(first, second), Iterables.difference(first, second),
+                Iterables.symmetricDifference(first, second))) {
+            final Spliterator<Integer> items = view.spliterator();
+            final List<Integer> visited = new ArrayList<>();
+            items.forEachRemaining(value -> {
+                visited.add(value);
+                assertFalse(items.tryAdvance(visited::add));
+            });
+            assertEquals(new ArrayList<>(view), visited);
+            assertFalse(items.tryAdvance(visited::add));
+        }
     }
 
     @Test

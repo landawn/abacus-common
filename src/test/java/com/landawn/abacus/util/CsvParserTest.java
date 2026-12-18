@@ -20,6 +20,59 @@ import com.landawn.abacus.exception.ParsingException;
 public class CsvParserTest extends TestBase {
 
     @Test
+    public void unquotedRowsHaveTheSameSemanticsAsFieldsBeforeAQuotedColumn() {
+        final String row = "\t\u2003x\\y  \t\t z \t";
+        for (final boolean strict : new boolean[] { false, true }) {
+            for (final boolean trim : new boolean[] { false, true }) {
+                final CsvParser parser = new CsvParser('\t', '"', '\\', strict, trim);
+                final List<String> expected = parser.parseLine(row + "\t\"extra\"").subList(0, 5);
+                assertEquals(expected, parser.parseLine(row));
+                final String[] destination = new String[5];
+                parser.parseLineInto(row, destination);
+                assertEquals(expected, Arrays.asList(destination));
+                assertEquals(List.of(""), parser.parseLine(""));
+            }
+        }
+        assertEquals(List.of("\"a", "b\"", ""), new CsvParser(',', CsvParser.NULL_CHARACTER).parseLine("\"a,b\","));
+    }
+
+    @Test
+    public void unterminatedLargeFieldHasABoundedErrorPreview() {
+        final String line = "first,\"" + "x".repeat(100_000);
+        final String[] output = new String[2];
+        final ParsingException failure = assertThrows(ParsingException.class, () -> new CsvParser().parseLineInto(line, output));
+        assertEquals("first", output[0]);
+        assertNull(output[1]);
+        assertTrue(failure.getMessage().endsWith(line.substring(0, 256) + "..."));
+        assertTrue(failure.getMessage().length() < 400);
+    }
+
+    @Test
+    public void plainFieldsInAMixedRowDoNotNeedATemporaryCopy() {
+        final CsvParser parser = new CsvParser();
+        final String quoted = "abc,def".repeat(65536);
+        final String plain = "xyz".repeat(131072);
+        final String row = "\"a\"\"b\", \"" + quoted + "\" , " + plain + " ,\"k\"trailer";
+        final String[] output = new String[4];
+        parser.parseLineInto(row, output);
+        assertEquals(List.of("a\"b", quoted, plain, "ktrailer"), Arrays.asList(output));
+
+        if (java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean allocations
+                && allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled()) {
+            // Measure a copy on this JVM so the threshold also applies with compact strings disabled.
+            final long beforeCopy = allocations.getCurrentThreadAllocatedBytes();
+            final String copy = row.substring(1);
+            final long copiedBytes = allocations.getCurrentThreadAllocatedBytes() - beforeCopy;
+            assertTrue(row.endsWith(copy));
+
+            final long start = allocations.getCurrentThreadAllocatedBytes();
+            parser.parseLineInto(row, output);
+            final long bytes = allocations.getCurrentThreadAllocatedBytes() - start;
+            assertTrue(bytes < copiedBytes + 128 * 1024L, () -> "Parsing " + row.length() + " characters allocated " + bytes + " bytes");
+        }
+    }
+
+    @Test
     public void testConstructor() {
         CsvParser def = new CsvParser();
         assertEquals(',', def.getSeparator());

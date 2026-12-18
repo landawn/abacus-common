@@ -21,19 +21,21 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Indicates that the annotated method or type must run sequentially and is NOT safe to use on a
- * parallelized abacus pipeline. The {@code com.landawn.abacus.util.Seq} and {@code *Stream}
- * APIs use this marker on operations whose implementation is supported only in sequential
- * pipeline mode. Reasons can include encounter-order processing or state that cannot be safely
- * partitioned. The marker describes pipeline support; it does not, by itself, declare whether a
- * method or object is thread-safe. It is the converse of {@link ParallelSupported}.
+ * Marks a type or operation that processes elements sequentially. For example,
+ * {@link com.landawn.abacus.util.Seq} offers only sequential pipelines. An Abacus
+ * {@link com.landawn.abacus.util.stream.Stream} can run an annotated stage
+ * sequentially even when the stream is in parallel mode. Consult the operation's
+ * contract for the execution mode of subsequent stages.
+ *
+ * <p>This marker describes how elements are processed. Thread safety of the
+ * operation or object is a separate part of its contract. See also {@link ParallelSupported}.</p>
  *
  * <p>This annotation is used to mark:</p>
  * <ul>
  *   <li>Stream operations that cannot be parallelized.</li>
  *   <li>Stateful operations that require sequential processing.</li>
  *   <li>Algorithms that depend on processing order.</li>
- *   <li>Pipeline operations whose implementation is not defined for parallel mode.</li>
+ *   <li>Pipeline stages that switch to sequential traversal on a parallel stream.</li>
  * </ul>
  *
  * <p><b>Common reasons for sequential-only operations:</b></p>

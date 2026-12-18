@@ -12,27 +12,19 @@ import java.sql.SQLException;
 import java.sql.Types;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.u.OptionalChar;
 
 /**
- * Type handler for {@link OptionalChar} objects from the {@code com.landawn.abacus.util.u} package,
- * providing serialization, deserialization, and database interaction capabilities for optional character values.
- * Note: this handles the abacus-specific {@code OptionalChar}, which has no direct JDK equivalent.
- * Character values are stored in the database as VARCHAR (single-character string), not as integer code points.
+ * Reads and writes {@link OptionalChar} values. JDBC stores a present character
+ * as a single-character {@code VARCHAR} and an absent value as SQL null.
  */
 public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
 
     /** The type name constant for OptionalChar type identification, equal to {@code "OptionalChar"}. */
     public static final String OPTIONAL_CHAR = OptionalChar.class.getSimpleName();
-
-    // Initialization-on-demand holder avoids any circular <clinit> dependency with TypeFactory.
-    private static final class CharacterTypeHolder {
-        static final Type<Character> INSTANCE = TypeFactory.getType(Character.class);
-    }
 
     /**
      * Constructs a new OptionalCharType instance.
@@ -71,12 +63,7 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
     }
 
     /**
-     * Indicates whether values of this type require quoting in CSV format.
-     * Unlike the numeric and boolean optional siblings (which return {@code false}), an optional
-     * character value may itself be a CSV delimiter or quote character (such as {@code ','} or
-     * {@code '"'}), so it must be quoted to round-trip safely. This returns the same value as the
-     * inherited interface default; it is overridden explicitly so the abacus {@code Optional*Type}
-     * family uniformly and intentionally declares this predicate.
+     * Requests CSV quotation because a character can itself be the delimiter or quote.
      *
      * @return {@code true}, always, because a character value may collide with CSV delimiters/quotes
      */
@@ -115,12 +102,6 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
      * // Returns: null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the OptionalChar object to convert
      * @return a single-character string, or {@code null} if empty or null
      * @see #valueOf(String)
@@ -132,8 +113,8 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
     }
 
     /**
-     * Converts a string representation to an {@link OptionalChar} object.
-     * The string should contain exactly one character or be convertible to a character.
+     * Reads a single UTF-16 code unit directly. Longer text uses the integer code-unit
+     * syntax described in {@link AbstractCharacterType#valueOf(String)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -152,10 +133,6 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
      * // Returns: OptionalChar.empty()
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert
      * @return an OptionalChar containing the parsed character value, or empty if the input is empty or null
      * @throws NumberFormatException if the string has more than one character and cannot be parsed as an integer
@@ -166,6 +143,27 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
     @Override
     public OptionalChar valueOf(final String str) throws NumberFormatException, IllegalArgumentException {
         return Strings.isEmpty(str) ? OptionalChar.empty() : OptionalChar.of(parseChar(str));
+    }
+
+    /**
+     * Parses a region using the same rules as {@link #valueOf(String)}.
+     *
+     * @param cbuf the source characters, possibly {@code null}
+     * @param offset the starting index
+     * @param length the number of characters
+     * @return the parsed value, or {@code OptionalChar.empty()} for null or empty input
+     * @throws IndexOutOfBoundsException if the requested region lies outside a non-null array
+     * @throws NumberFormatException if a longer token cannot be parsed as an integer
+     * @throws IllegalArgumentException if the integer is outside the {@code char} range
+     */
+    @Override
+    public OptionalChar valueOf(final char[] cbuf, final int offset, final int length)
+            throws IndexOutOfBoundsException, NumberFormatException, IllegalArgumentException {
+        if (getClass() != OptionalCharType.class || cbuf == null || length == 0) {
+            // Preserve custom text conversions and the inherited zero-length bounds check.
+            return super.valueOf(cbuf, offset, length);
+        }
+        return OptionalChar.of(parseCharSlice(cbuf, offset, length));
     }
 
     /**
@@ -180,11 +178,15 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
      * is integral too, so {@code 66.0} yields {@code OptionalChar.of('B')}. Only the {@code String} {@code "5"} yields the
      * digit {@code '5'}. A non-integral number such as {@code 66.5} is rejected with {@code NumberFormatException}.</p>
      *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
+     *
      * @param obj the object to convert; may be {@code null}
      * @return an {@link OptionalChar} containing the converted character, or {@link OptionalChar#empty()} if
      *         {@code obj} is {@code null} or converts to {@code null}
      * @throws NumberFormatException if {@code obj} cannot be converted to a character
      * @throws IllegalArgumentException if {@code obj} is an integral number outside the {@code char} range
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public OptionalChar valueOf(final Object obj) throws NumberFormatException, IllegalArgumentException {
@@ -196,19 +198,17 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
 
         // Unwrap optional/holder wrappers before Character conversion so wrapped Numbers (e.g. Optional.of(5),
         // OptionalInt.of(5), OptionalDouble.of(66.0)) follow the UTF-16 code-unit rule instead of stringifying.
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return OptionalChar.empty();
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof String str) {
             return valueOf(str);
         }
 
-        final Character ch = CharacterTypeHolder.INSTANCE.valueOf(unwrapped);
+        final Character ch = Type.of(Character.class).valueOf(unwrapped);
 
         return ch == null ? OptionalChar.empty() : OptionalChar.of(ch);
     }
@@ -244,11 +244,7 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
     public OptionalChar get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
         final String result = rs.getString(columnIndex);
 
-        if (result == null || result.isEmpty()) {
-            return OptionalChar.empty();
-        } else {
-            return OptionalChar.of(result.charAt(0));
-        }
+        return Strings.isEmpty(result) ? OptionalChar.empty() : OptionalChar.of(result.charAt(0));
     }
 
     /**
@@ -282,11 +278,7 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
     public OptionalChar get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
         final String result = rs.getString(columnName);
 
-        if (result == null || result.isEmpty()) {
-            return OptionalChar.empty();
-        } else {
-            return OptionalChar.of(result.charAt(0));
-        }
+        return Strings.isEmpty(result) ? OptionalChar.empty() : OptionalChar.of(result.charAt(0));
     }
 
     /**
@@ -318,7 +310,7 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
         if (x == null || x.isEmpty()) {
             statement.setNull(columnIndex, Types.VARCHAR);
         } else {
-            statement.setString(columnIndex, String.valueOf(x.get()));
+            statement.setString(columnIndex, N.stringOf(x.get()));
         }
     }
 
@@ -351,31 +343,17 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
         if (x == null || x.isEmpty()) {
             statement.setNull(parameterName, Types.VARCHAR);
         } else {
-            statement.setString(parameterName, String.valueOf(x.get()));
+            statement.setString(parameterName, N.stringOf(x.get()));
         }
     }
 
     /**
      * Appends the string representation of an {@link OptionalChar} to an Appendable.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying character quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the Appendable to write to
      * @param x the OptionalChar value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final OptionalChar x) throws NullPointerException, IOException {
@@ -393,15 +371,6 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
      * character is wrapped in that quotation; when the wrapped character is a single quote,
      * the configured quotation is also a single quote, and the target is a JSON writer,
      * an escaping backslash is emitted before it. This method is typically used for JSON/XML serialization.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying character quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the CharacterWriter to write to
      * @param x the OptionalChar value to write
@@ -414,22 +383,7 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
         if (x == null || x.isEmpty()) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final char ch = config == null ? 0 : config.getCharQuotation();
-
-            if (ch == 0) {
-                writer.writeCharacter(x.get());
-            } else {
-                writer.write(ch);
-
-                // The backslash is a JSON escape for a single quote inside single quotes. It used to be written to
-                // every CharacterWriter, leaving a stray '\' in XML/CSV text, so it is limited to JSON writers.
-                if (x.get() == '\'' && ch == '\'' && writer instanceof BufferedJsonWriter) {
-                    writer.write('\\');
-                }
-
-                writer.writeCharacter(x.get());
-                writer.write(ch);
-            }
+            AbstractCharacterType.writeCharacter(writer, x.get(), config);
         }
     }
 }

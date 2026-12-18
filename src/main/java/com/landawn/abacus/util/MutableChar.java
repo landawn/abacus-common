@@ -20,33 +20,30 @@ import java.io.Serial;
 import java.io.Serializable;
 
 /**
- * A mutable wrapper for a {@code char} value, providing methods to modify the wrapped value.
+ * A mutable wrapper for a {@code char} value. A method or lambda can update
+ * the value through a shared reference, and the caller can read it with {@link #value()}.
  *
- * <p>This class is useful in scenarios where you need to pass a char by reference,
- * modify characters in lambda expressions, or store changing char values in collections
- * without creating new Character objects.</p>
+ * <p>The value is one UTF-16 code unit. Arithmetic wraps between {@link Character#MIN_VALUE}
+ * and {@link Character#MAX_VALUE}. Stepping through code units can split a surrogate pair.
+ * Pass {@link #value()} to {@code String.format("%c", ...)}.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableChar instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p><strong>Thread safety.</strong> This class is not thread-safe. If multiple threads
+ * access the same instance and any thread modifies it, synchronize all access externally.
+ * Operations such as {@link #getAndSet(char)} and {@link #getAndIncrement()} are not atomic.</p>
  *
- * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
- * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
- * an element of a hash set; changing the value can make the entry unreachable in its current
- * bucket.</p>
+ * <p><strong>Keys and set elements.</strong> Equality, hashing, and ordering depend on the
+ * current value. Changing it while the wrapper is a map key or a set element can make
+ * the entry unreachable. Remove the wrapper before changing its value.</p>
  *
- * <p>Note that MutableChar does not extend Character, so it is not treated by
- * {@code String.format} as a Character parameter.</p>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * MutableChar letter = MutableChar.of('A');
- * letter.increment();                // value is now 'B'
- * letter.incrementAndGet();          // returns 'C', value is now 'C'
- * char old = letter.getAndSet('Z');  // returns 'C' (old value), value is now 'Z'
+ * letter.increment();
+ * char current = letter.incrementAndGet();  // 'C'
+ * char previous = letter.getAndSet('Z');    // 'C'
+ * letter.value();  // 'Z'
  * }</pre>
  *
- * <p>Note: This class is adapted from Apache Commons Lang.</p>
+ * <p>This class is adapted from Apache Commons Lang.</p>
  *
  * @see Character
  * @see Serializable
@@ -54,67 +51,69 @@ import java.io.Serializable;
  * @see Mutable
  */
 public final class MutableChar implements Mutable, Serializable, Comparable<MutableChar> {
+    /** Identifies compatible versions of this class during deserialization. */
     @Serial
     private static final long serialVersionUID = 6807507696378901820L;
 
     /**
-     * The mutable char value.
+     * The current {@code char} value.
      */
     private char value;
 
     /**
-     * Constructs a new MutableChar with the default value of zero (the null character
-     * <code>&#92;u0000</code>).
+     * Creates a wrapper initialized to the null character ({@code U+0000}).
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of((char) 0);
+     * MutableChar letter = new MutableChar();
+     * letter.value();  // '\0'
      * }</pre>
      *
+     * @see #of(char)
      */
     MutableChar() {
     }
 
     /**
-     * Constructs a new MutableChar with the specified initial value.
+     * Creates a wrapper with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('X');
+     * MutableChar letter = new MutableChar('C');
+     * letter.value();  // 'C'
      * }</pre>
      *
-     * @param value the initial value to store
+     * @param value the initial value
+     * @see #of(char)
      */
     MutableChar(final char value) {
         this.value = value;
     }
 
     /**
-     * Creates a new MutableChar instance with the specified value.
-     * This is a factory method that provides a fluent way to create instances.
+     * Creates a new {@code MutableChar} with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar letter = MutableChar.of('Z');
+     * MutableChar letter = MutableChar.of('C');
+     * letter.value();  // 'C'
      * }</pre>
      *
-     * @param value the initial char value
-     * @return a new MutableChar instance containing the specified value
+     * @param value the initial value
+     * @return a new wrapper containing {@code value}
+     * @see #value()
      */
     public static MutableChar of(final char value) {
         return new MutableChar(value);
     }
 
     /**
-     * Returns the current char value.
+     * Returns the current {@code char} value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char val = ch.value();   // returns 'A'
+     * MutableChar letter = MutableChar.of('C');
+     * char current = letter.value();  // 'C'
      * }</pre>
      *
-     * @return the current char value
+     * @return the current {@code char} value
+     * @see #setValue(char)
      */
     public char value() {
         return value;
@@ -123,22 +122,17 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     //-----------------------------------------------------------------------
 
     /**
-     * Gets the value as a primitive char.
+     * Returns the current {@code char} value. This method is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char val = ch.getValue();          // returns 'A', value is unchanged
-     *
-     * ch.setValue('Z');
-     * val = ch.getValue();               // returns 'Z', value is unchanged
-     *
-     * MutableChar max = MutableChar.of(Character.MAX_VALUE);
-     * val = max.getValue();              // returns Character.MAX_VALUE (0xFFFF), value is unchanged
+     * MutableChar letter = MutableChar.of('C');
+     * letter.getValue();  // 'C'
+     * letter.setValue('Q');
+     * letter.getValue();  // 'Q'
      * }</pre>
      *
-     * @return the current char value
-     * @deprecated replaced by {@link #value()}.
+     * @return the current {@code char} value
+     * @deprecated Use {@link #value()} instead.
      */
     @Deprecated
     public char getValue() {
@@ -146,37 +140,37 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     }
 
     /**
-     * Sets the value to the specified char.
+     * Replaces the current value with {@code newValue}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * ch.setValue('B');   // value is now 'B'
+     * MutableChar letter = MutableChar.of('C');
+     * letter.setValue('Q');
+     * letter.value();  // 'Q'
      * }</pre>
      *
-     * @param newValue the value to set
+     * @param newValue the value to store
+     * @see #value()
+     * @see #getAndSet(char)
+     * @see #setAndGet(char)
      */
     public void setValue(final char newValue) {
         this.value = newValue;
     }
 
     /**
-     * Returns the current value and then sets the new value.
+     * Stores {@code newValue} and returns the previous value.
+     * The read and write are separate operations. Use external synchronization for an atomic update.
      *
-     * <p><strong>Note:</strong> this is not atomic; it simply returns the previous value
-     * and assigns the new one within a single method call. External synchronization is
-     * required for concurrent use.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char old = ch.getAndSet('B');    // returns 'A', value is now 'B'
-     * System.out.println(old);         // prints 'A'
-     * System.out.println(ch.value());  // prints 'B'
+     * MutableChar letter = MutableChar.of('C');
+     * char previous = letter.getAndSet('Q');  // 'C'
+     * letter.value();  // 'Q'
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the value before it was updated
+     * @param newValue the value to store
+     * @return the value before the assignment
+     * @see #setAndGet(char)
+     * @see #setValue(char)
      */
     public char getAndSet(final char newValue) {
         final char result = this.value;
@@ -185,18 +179,18 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     }
 
     /**
-     * Sets the value and then returns it.
-     * This is useful when you want to update and immediately use the new value.
+     * Stores {@code newValue} and returns the assigned value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char newVal = ch.setAndGet('B');  // returns 'B', value is now 'B'
-     * System.out.println(newVal);       // prints 'B'
+     * MutableChar letter = MutableChar.of('C');
+     * char current = letter.setAndGet('Q');  // 'Q'
+     * letter.value();  // 'Q'
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the new value after it has been set
+     * @param newValue the value to store
+     * @return the assigned value, {@code newValue}
+     * @see #getAndSet(char)
+     * @see #setValue(char)
      */
     public char setAndGet(final char newValue) {
         this.value = newValue;
@@ -204,26 +198,25 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     }
 
     /**
-     * Sets the value to {@code newValue} if the predicate evaluates to {@code true} when testing the current value.
-     * If the predicate returns {@code false}, the value remains unchanged.
+     * Tests the current value once and stores {@code newValue} if the predicate returns {@code true}.
+     * If the predicate returns {@code false} or throws, this method makes no assignment.
+     * The test and assignment are separate operations.
      *
-     * <p>This method is useful for conditional updates based on the current state.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * // Update only if current value is less than 'M'
-     * boolean updated = ch.setIf(c -> c < 'M', 'Z');   // returns true, value is now 'Z'
-     * // This update will fail because 'Z' is not < 'M'
-     * updated = ch.setIf(c -> c < 'M', 'A');           // returns false, value remains 'Z'
+     * MutableChar letter = MutableChar.of('C');
+     * letter.setIf(c -> c < 'M', 'Q');  // true
+     * letter.setIf(c -> c < 'M', 'C');  // false
+     * letter.setIf(v -> true, 'Q');  // true
+     * letter.value();  // 'Q'
      * }</pre>
      *
      * @param <E> the type of exception the predicate may throw
-     * @param predicate the predicate to test the current value
-     * @param newValue the new value to set if the condition is met
-     * @return {@code true} if the value was updated, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate to apply to the current value
+     * @param newValue the value to store if the predicate returns {@code true}
+     * @return the predicate result, even when {@code newValue} equals the current value
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
+     * @see #setValue(char)
      */
     public <E extends Exception> boolean setIf(final Throwables.CharPredicate<E> predicate, final char newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -239,37 +232,42 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     //-----------------------------------------------------------------------
 
     /**
-     * Increments the value by one, moving to the next character in Unicode order.
-     * This is equivalent to the {@code ++} operator for primitives.
+     * Increments the current value by one.
+     * The value wraps from {@link Character#MAX_VALUE} to {@link Character#MIN_VALUE}.
      *
-     * <p>Note: This operation wraps around if incrementing causes overflow
-     * (e.g., incrementing <code>&#92;uFFFF</code> yields <code>&#92;u0000</code>).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * ch.increment();  // value is now 'B'
-     * ch.increment();  // value is now 'C'
+     * MutableChar letter = MutableChar.of('C');
+     * letter.increment();
+     * letter.value();  // 'D'
+     *
+     * letter.setValue(Character.MAX_VALUE);
+     * letter.increment();
+     * letter.value();  // Character.MIN_VALUE
      * }</pre>
      *
+     * @see #getAndIncrement()
+     * @see #incrementAndGet()
      */
     public void increment() {
         value++;
     }
 
     /**
-     * Decrements the value by one, moving to the previous character in Unicode order.
-     * This is equivalent to the {@code --} operator for primitives.
+     * Decrements the current value by one.
+     * The value wraps from {@link Character#MIN_VALUE} to {@link Character#MAX_VALUE}.
      *
-     * <p>Note: This operation wraps around if decrementing causes underflow
-     * (e.g., decrementing <code>&#92;u0000</code> yields <code>&#92;uFFFF</code>).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('B');
-     * ch.decrement();   // value is now 'A'
+     * MutableChar letter = MutableChar.of('C');
+     * letter.decrement();
+     * letter.value();  // 'B'
+     *
+     * letter.setValue(Character.MIN_VALUE);
+     * letter.decrement();
+     * letter.value();  // Character.MAX_VALUE
      * }</pre>
      *
+     * @see #getAndDecrement()
+     * @see #decrementAndGet()
      */
     public void decrement() {
         value--;
@@ -278,20 +276,18 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     //-----------------------------------------------------------------------
 
     /**
-     * Adds the specified delta to the current value, moving forward in Unicode order.
+     * Adds {@code delta} to the current value.
+     * The result wraps modulo 65,536 in UTF-16 code unit order.
      *
-     * <p>Note: This operation wraps around if adding causes overflow.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * ch.add((char) 2);   // value is now 'C'
+     * MutableChar letter = MutableChar.of('C');
+     * letter.add((char) 2);
+     * letter.value();  // 'E'
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @deprecated arithmetic on a {@code char} value rarely carries meaning and is easily confused with
-     *             numeric addition; prefer working with a numeric {@code Mutable*} (e.g. {@link MutableInt})
-     *             if you need arithmetic, or {@link #increment()} for stepping through Unicode order.
+     * @param delta the number of code units to add
+     * @deprecated Use {@link MutableInt} for numeric arithmetic or {@link #increment()}
+     *             to advance by one UTF-16 code unit.
      */
     @Deprecated
     public void add(final char delta) {
@@ -299,20 +295,18 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     }
 
     /**
-     * Subtracts the specified delta from the current value, moving backward in Unicode order.
+     * Subtracts {@code delta} from the current value.
+     * The result wraps modulo 65,536 in UTF-16 code unit order.
      *
-     * <p>Note: This operation wraps around if subtracting causes underflow.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('C');
-     * ch.subtract((char) 2);   // value is now 'A'
+     * MutableChar letter = MutableChar.of('C');
+     * letter.subtract((char) 2);
+     * letter.value();  // 'A'
      * }</pre>
      *
-     * @param delta the value to subtract from the current value
-     * @deprecated arithmetic on a {@code char} value rarely carries meaning and is easily confused with
-     *             numeric subtraction; prefer working with a numeric {@code Mutable*} (e.g. {@link MutableInt})
-     *             if you need arithmetic, or {@link #decrement()} for stepping through Unicode order.
+     * @param delta the number of code units to subtract
+     * @deprecated Use {@link MutableInt} for numeric arithmetic or {@link #decrement()}
+     *             to move back by one UTF-16 code unit.
      */
     @Deprecated
     public void subtract(final char delta) {
@@ -322,91 +316,91 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     //-----------------------------------------------------------------------
 
     /**
-     * Returns the current value and then increments it by one.
-     * This mimics the post-increment operator ({@code value++}) for primitives.
+     * Increments the current value by one and returns the previous value.
+     * The value wraps from {@link Character#MAX_VALUE} to {@link Character#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char old = ch.getAndIncrement();  // returns 'A', value is now 'B'
-     * System.out.println(old);          // prints 'A'
-     * System.out.println(ch.value());   // prints 'B'
+     * MutableChar letter = MutableChar.of('C');
+     * char previous = letter.getAndIncrement();  // 'C'
+     * letter.value();  // 'D'
      * }</pre>
      *
      * @return the value before incrementing
+     * @see #incrementAndGet()
+     * @see #increment()
      */
     public char getAndIncrement() {
         return value++;
     }
 
     /**
-     * Returns the current value and then decrements it by one.
-     * This mimics the post-decrement operator ({@code value--}) for primitives.
+     * Decrements the current value by one and returns the previous value.
+     * The value wraps from {@link Character#MIN_VALUE} to {@link Character#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('B');
-     * char old = ch.getAndDecrement();  // returns 'B', value is now 'A'
-     * System.out.println(old);          // prints 'B'
-     * System.out.println(ch.value());   // prints 'A'
+     * MutableChar letter = MutableChar.of('C');
+     * char previous = letter.getAndDecrement();  // 'C'
+     * letter.value();  // 'B'
      * }</pre>
      *
      * @return the value before decrementing
+     * @see #decrementAndGet()
+     * @see #decrement()
      */
     public char getAndDecrement() {
         return value--;
     }
 
     /**
-     * Increments the value by one and then returns it.
-     * This mimics the pre-increment operator ({@code ++value}) for primitives.
+     * Increments the current value by one and returns the new value.
+     * The value wraps from {@link Character#MAX_VALUE} to {@link Character#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char newVal = ch.incrementAndGet();  // returns 'B', value is now 'B'
-     * System.out.println(newVal);          // prints 'B'
+     * MutableChar letter = MutableChar.of('C');
+     * char current = letter.incrementAndGet();  // 'D'
+     * letter.value();  // 'D'
      * }</pre>
      *
      * @return the value after incrementing
+     * @see #getAndIncrement()
+     * @see #increment()
      */
     public char incrementAndGet() {
         return ++value;
     }
 
     /**
-     * Decrements the value by one and then returns it.
-     * This mimics the pre-decrement operator ({@code --value}) for primitives.
+     * Decrements the current value by one and returns the new value.
+     * The value wraps from {@link Character#MIN_VALUE} to {@link Character#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('B');
-     * char newVal = ch.decrementAndGet();  // returns 'A', value is now 'A'
-     * System.out.println(newVal);          // prints 'A'
+     * MutableChar letter = MutableChar.of('C');
+     * char current = letter.decrementAndGet();  // 'B'
+     * letter.value();  // 'B'
      * }</pre>
      *
      * @return the value after decrementing
+     * @see #getAndDecrement()
+     * @see #decrement()
      */
     public char decrementAndGet() {
         return --value;
     }
 
     /**
-     * Returns the current value and then adds the specified delta to it.
+     * Adds {@code delta} to the current value and returns the previous value.
+     * The result wraps modulo 65,536 in UTF-16 code unit order.
      *
-     * <p>Note: This operation wraps around if adding causes overflow.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char old = ch.getAndAdd((char) 2);   // returns 'A', value is now 'C'
+     * MutableChar letter = MutableChar.of('C');
+     * char previous = letter.getAndAdd((char) 2);  // 'C'
+     * letter.value();  // 'E'
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value before adding
-     * @deprecated arithmetic on a {@code char} value rarely carries meaning and is easily confused with
-     *             numeric addition; prefer working with a numeric {@code Mutable*} (e.g. {@link MutableInt})
-     *             if you need arithmetic, or {@link #getAndIncrement()} for stepping through Unicode order.
+     * @param delta the number of code units to add
+     * @return the value before the addition
+     * @deprecated Use {@link MutableInt} for numeric arithmetic or {@link #getAndIncrement()}
+     *             to advance by one UTF-16 code unit.
      */
     @Deprecated
     public char getAndAdd(final char delta) {
@@ -416,21 +410,19 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     }
 
     /**
-     * Adds the specified delta to the current value and then returns it.
+     * Adds {@code delta} to the current value and returns the new value.
+     * The result wraps modulo 65,536 in UTF-16 code unit order.
      *
-     * <p>Note: This operation wraps around if adding causes overflow.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('A');
-     * char newVal = ch.addAndGet((char) 2);   // returns 'C', value is now 'C'
+     * MutableChar letter = MutableChar.of('C');
+     * char current = letter.addAndGet((char) 2);  // 'E'
+     * letter.value();  // 'E'
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value after adding
-     * @deprecated arithmetic on a {@code char} value rarely carries meaning and is easily confused with
-     *             numeric addition; prefer working with a numeric {@code Mutable*} (e.g. {@link MutableInt})
-     *             if you need arithmetic, or {@link #incrementAndGet()} for stepping through Unicode order.
+     * @param delta the number of code units to add
+     * @return the value after the addition
+     * @deprecated Use {@link MutableInt} for numeric arithmetic or {@link #incrementAndGet()}
+     *             to advance by one UTF-16 code unit.
      */
     @Deprecated
     public char addAndGet(final char delta) {
@@ -440,28 +432,21 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this MutableChar to another MutableChar in ascending order.
-     * The comparison is based on the underlying char values in natural ascending order.
+     * Compares the current values of the two wrappers using {@link Character#compare(char, char)}.
+     * Characters are ordered by the unsigned values of their UTF-16 code units.
      *
-     * <p>Returns a negative integer if this value is less than the other,
-     * zero if they are equal, or a positive integer if this value is greater.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar a = MutableChar.of('A');
-     * MutableChar b = MutableChar.of('B');
-     * int result = a.compareTo(b);   // returns negative value (A < B)
-     *
-     * MutableChar c = MutableChar.of('A');
-     * result = a.compareTo(c);   // returns 0 (A == A)
-     *
-     * result = b.compareTo(a);   // returns positive value (B > A)
+     * MutableChar a = MutableChar.of('C');
+     * MutableChar b = MutableChar.of('Q');
+     * boolean less = a.compareTo(b) < 0;  // true
+     * a.compareTo(MutableChar.of('C'));  // 0
      * }</pre>
      *
-     * @param other the other MutableChar to compare to
-     * @return a negative integer, zero, or a positive integer as this value
-     *         is less than, equal to, or greater than the specified value
+     * @param other the wrapper to compare with this one
+     * @return a negative integer, zero, or a positive integer if this value is less than,
+     *         equal to, or greater than the other value, respectively
      * @throws NullPointerException if {@code other} is {@code null}
+     * @see #equals(Object)
      */
     @Override
     public int compareTo(final MutableChar other) throws NullPointerException {
@@ -471,26 +456,19 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this object to the specified object for equality.
-     * The result is {@code true} if and only if the argument is not {@code null},
-     * is a {@code MutableChar} object, and contains the same {@code char} value as this object.
+     * Returns {@code true} if {@code obj} is a {@code MutableChar} with the same current value.
      *
-     * <p>Note: This does not consider a MutableChar equal to a Character object with the same value.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar a = MutableChar.of('X');
-     * MutableChar b = MutableChar.of('X');
-     * MutableChar c = MutableChar.of('Y');
-     *
-     * boolean equal = a.equals(b);               // returns true
-     * equal = a.equals(c);                       // returns false
-     * equal = a.equals(null);                    // returns false
-     * equal = a.equals(Character.valueOf('X'));  // returns false (different types)
+     * MutableChar letter = MutableChar.of('C');
+     * letter.equals(MutableChar.of('C'));  // true
+     * letter.equals(MutableChar.of('Q'));  // false
+     * letter.equals(Character.valueOf('C'));  // false
      * }</pre>
      *
-     * @param obj the object to compare with, may be {@code null}
-     * @return {@code true} if the objects represent the same char value; {@code false} otherwise
+     * @param obj the object to compare with this wrapper
+     * @return {@code true} if the wrappers are equal, {@code false} otherwise
+     * @see #hashCode()
+     * @see #compareTo(MutableChar)
      */
     @Override
     public boolean equals(final Object obj) {
@@ -498,26 +476,19 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     }
 
     /**
-     * Returns a hash code for this MutableChar.
-     * The hash code is computed using {@link Character#hashCode(char)} (equal to the numeric
-     * {@code int} value of the wrapped {@code char}), so two MutableChar instances with the same
-     * value have the same hash code.
+     * Returns the hash code of the current value using {@link Character#hashCode(char)}.
+     * The hash is the numeric value of the UTF-16 code unit.
      *
-     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
-     * key in a hash-based collection, because changing the value can make the entry unreachable in
-     * its current bucket (see {@link Mutable}).</p>
+     * <p>Changing the value can change the hash code. Remove this wrapper from any
+     * hash-based map or set that uses it as a key or element before changing it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar a = MutableChar.of('A');
-     * MutableChar b = MutableChar.of('A');
-     *
-     * int hash1 = a.hashCode();  // returns 65 (Unicode value of 'A')
-     * int hash2 = b.hashCode();  // returns 65
-     * assert hash1 == hash2;     // passes — hash codes are equal
+     * MutableChar letter = MutableChar.of('C');
+     * letter.hashCode();  // 67
      * }</pre>
      *
-     * @return a hash code value for this object, equal to the char value
+     * @return the hash code of the current value
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -527,19 +498,16 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
     //-----------------------------------------------------------------------
 
     /**
-     * Returns the String representation of this MutableChar's value.
-     * The returned string contains a single character - the value of this MutableChar.
+     * Returns the string representation of the current value.
+     * The result contains exactly one UTF-16 code unit.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableChar ch = MutableChar.of('X');
-     * String str = ch.toString();   // returns "X"
-     *
-     * MutableChar newline = MutableChar.of('\n');
-     * String str2 = newline.toString();   // returns a string containing a newline character
+     * MutableChar letter = MutableChar.of('C');
+     * String text = letter.toString();  // "C"
      * }</pre>
      *
-     * @return the String representation of the current char value
+     * @return the current value as a string
+     * @see N#stringOf(char)
      */
     @Override
     public String toString() {

@@ -17,25 +17,13 @@ package com.landawn.abacus.util.stream;
 import java.util.Iterator;
 
 /**
- * An extended iterator interface that adds bulk-skip, count, and resource-management capabilities
- * on top of the standard {@link Iterator}. It adds three default methods:
- * <ul>
- *   <li>{@link #advance(long)} — skip a number of elements in bulk;</li>
- *   <li>{@link #count()} — consume and count the remaining elements;</li>
- *   <li>{@link #closeResource()} — release any resources attached to the iterator.</li>
- * </ul>
+ * An iterator with optional resource cleanup and bulk operations. Both {@link #advance(long)}
+ * and {@link #count()} consume elements. An implementation may skip them without invoking
+ * {@link #next()} for each element.
  *
- * <p>The {@link #closeResource()} method has a no-op default; implementations that hold resources
- * (file handles, database connections, network streams, etc.) should override it. It is purely a
- * resource-release handler associated with this iterator: calling it does not necessarily exhaust or
- * invalidate the iterator, so {@link #hasNext()}, {@link #next()}, and the other methods may continue to behave
- * as before.  However, the fact that those methods may still work does not mean it is correct to keep using
- * the iterator: once {@code closeResource()} has been called, this iterator should be considered
- * spent and discarded.
- *
- * <p>Note that this interface does <i>not</i> extend {@link AutoCloseable}, so
- * {@link #closeResource()} is not invoked automatically by a try-with-resources statement; the
- * caller is responsible for invoking it once the iterator is no longer needed.
+ * <p>When you own the iterator, call {@link #closeResource()} in a {@code finally} block.
+ * When you obtained it from a stream, close the owning stream instead so all registered handlers
+ * run. See {@link BaseStream#iterator()} for an example.</p>
  *
  * @param <T> the type of elements returned by this iterator
  * @see Iterator
@@ -101,32 +89,22 @@ public interface IteratorEx<T> extends Iterator<T> {
 
     /**
      * Releases any resources attached to this iterator.
-     * The default implementation does nothing. Implementing classes should override this method
-     * if they hold resources that need to be released (e.g., file handles, database connections,
-     * or network streams).
+     * The default implementation does nothing. Implementations that own resources such as files or
+     * database connections should override it. Discard the iterator after cleanup even if the
+     * implementation still permits reads.
      *
-     * <p>This method is purely a resource-release handler associated with this iterator; it is not a
-     * terminal operation on the iteration itself. Invoking it does not necessarily exhaust or
-     * invalidate the iterator, so {@link #hasNext()}, {@link #next()}, {@link #advance(long)}, {@link #count()}, and
-     * the other methods may continue to behave as before after this method has been called.
-     * However, the fact that those methods may still work does not mean it is correct to keep using
-     * the iterator: once {@code closeResource()} has been called, this iterator should be considered
-     * spent and discarded.
-     *
-     * <p>Because {@code IteratorEx} does not extend {@link AutoCloseable}, this method is <i>not</i>
-     * invoked automatically by a try-with-resources statement; the caller must invoke it explicitly
-     * (typically from a {@code finally} block) once the iterator is no longer needed.
+     * <p>This interface does not extend {@link AutoCloseable}. A try-with-resources statement
+     * therefore cannot invoke this method automatically.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Example: Explicit cleanup in a finally block
-     * IteratorEx<String> iter = createFileIterator("data.txt");
+     * IteratorEx<String> iter = ObjIteratorEx.of("a", "b", "c");
      * try {
      *     while (iter.hasNext()) {
-     *         process(iter.next());
+     *         System.out.println(iter.next());
      *     }
      * } finally {
-     *     iter.closeResource();   // releases the underlying file handle
+     *     iter.closeResource();   // releases any owned resources
      * }
      * }</pre>
      *

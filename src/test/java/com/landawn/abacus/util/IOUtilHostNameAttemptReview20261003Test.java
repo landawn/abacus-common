@@ -16,6 +16,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -31,6 +32,26 @@ import com.landawn.abacus.TestBase;
 
 @Tag("unit")
 class IOUtilHostNameAttemptReview20261003Test extends TestBase {
+    @Test
+    void resolverWorkersDoNotRetainTheFirstCaller() throws Exception {
+        // Use the actual resolver without starting a DNS query or changing the process-wide cache.
+        final var factory = IOUtil.class.getDeclaredMethod("newHostNameResolver");
+        factory.setAccessible(true);
+        final InheritableThreadLocal<String> request = new InheritableThreadLocal<>();
+        request.set("first caller");
+        try (ThreadPoolExecutor resolver = (ThreadPoolExecutor) factory.invoke(null)) {
+            assertTrue(resolver.allowsCoreThreadTimeOut());
+            final Thread worker = resolver.submit(() -> {
+                assertNull(request.get());
+                return Thread.currentThread();
+            }).get(5, TimeUnit.SECONDS);
+            assertTrue(worker.isDaemon());
+            assertEquals("abacus-hostname-resolver", worker.getName());
+        } finally {
+            request.remove();
+        }
+    }
+
     static Stream<Arguments> delayedOutcomes() {
         return Stream.of(Arguments.of(false, false), Arguments.of(false, true), Arguments.of(true, false), Arguments.of(true, true));
     }

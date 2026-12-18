@@ -225,7 +225,11 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
     public void mergeDoesNotOverflowTheStackOnManySources() throws InterruptedException {
         // Pre-fix this threw StackOverflowError from ~10,000 sources: each loop iteration wrapped the
         // previous merge iterator, so hasNext()/next() recursed once per source.
-        onSmallStack(() -> mergeManySingletonSources(5_000));
+        onSmallStack(() -> {
+            // The former recursive path still overflowed near its 1,000-source boundary.
+            mergeManySingletonSources(1_000);
+            mergeManySingletonSources(5_000);
+        });
     }
 
     private static void mergeManySingletonSources(final int n) {
@@ -273,10 +277,8 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
 
     @Test
     public void mergeAgreesWithIteratorsMergeIterablesElementForElementAndCallForCall() {
-        // The hybrid claims the two folds are interchangeable. Iterators.mergeIterables always runs the
-        // iterative fold, so agreeing with it - on the elements AND on the exact nextSelector call
-        // sequence - is exactly the property that makes the internal switch unobservable. A selector that
-        // ignores its arguments is used because a total order would hide any difference in fold shape.
+        // Compare eager and lazy traversal, including selector calls. A selector that ignores
+        // its arguments exposes any difference in fold shape that a total order would hide.
         for (int n = 3; n <= 12; n++) {
             final List<Iterable<Integer>> sources = new ArrayList<>(n);
 
@@ -306,10 +308,7 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
 
     @Test
     public void mergeAgreesAcrossTheNestedAndIterativePaths() {
-        // The fix keeps the fast nested fold for small source counts and switches to an iterative one above
-        // an internal threshold. Straddling that threshold must be unobservable. 999..1_002 brackets the
-        // current threshold; if it ever moves, this still compares source counts one apart, which is the
-        // property that matters.
+        // Keep coverage on both sides of the previous threshold for switching merge implementations.
         for (final int n : new int[] { 999, 1_000, 1_001, 1_002 }) {
             final List<Iterable<Integer>> sources = new ArrayList<>(n);
 
@@ -337,9 +336,7 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
 
     @Test
     public void mergeKeepsTheSelectorSequenceWhenPaddedPastTheThreshold() {
-        // The same four-source shape as the oracle test, padded with empty members so the *collected* source
-        // count stays 4 while the outer collection crosses the threshold - proving the switch is driven by
-        // real sources and that skipped members cost nothing.
+        // Empty members must leave the four-source selector sequence unchanged.
         final List<Iterable<Integer>> padded = new ArrayList<>(fourSources());
 
         for (int i = 0; i < 2_000; i++) {

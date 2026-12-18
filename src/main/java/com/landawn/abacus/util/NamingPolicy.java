@@ -197,31 +197,12 @@ public enum NamingPolicy {
     }
 
     /**
-     * Converts {@code str} according to this policy. Delegates to the corresponding {@link Strings}
-     * method except for {@link #NO_CHANGE}, which returns the input unchanged.
+     * Converts an identifier to this policy's spelling. {@link #NO_CHANGE} returns
+     * the original reference. Other policies recognize word boundaries as described
+     * in {@link NamingPolicy}.
      *
-     * <p>Every converting policy splits on {@code '_'}, {@code '-'}, whitespace, and case transitions
-     * (an uppercase or titlecase letter that is preceded or followed by a lowercase letter). The
-     * remainder of each word is then cased for the target style. {@code CAMEL_CASE.convert("helloWorldAPI")}
-     * is {@code "helloWorldApi"}; {@code UPPER_CAMEL_CASE.convert("XMLParser")} is {@code "XmlParser"}.</p>
-     *
-     * <p>{@link #SNAKE_CASE} and {@link #SCREAMING_SNAKE_CASE} insert {@code '_'} at case boundaries
-     * and collapse any adjacent internal run of {@code '_'}, {@code '-'}, and/or whitespace to a
-     * single underscore; leading and trailing runs are dropped.
-     * {@link #KEBAB_CASE} inserts {@code '-'} at case boundaries and collapses the same separator
-     * set to a single hyphen.</p>
-     *
-     * <p>These conversions are not inverses. Camel-case policies remove and collapse separators, so
-     * {@code CAMEL_CASE.convert("_helloWorld")} is {@code "helloWorld"} and
-     * {@code CAMEL_CASE.convert("a__b")} is {@code "aB"}, while
-     * {@code SNAKE_CASE.convert("a__b")} is {@code "a_b"}.</p>
-     *
-     * <p>The camel-case policies are also not idempotent: {@code UPPER_CAMEL_CASE.convert("a__b")} is
-     * {@code "AB"}, but converting that result again yields {@code "Ab"} — the separator that
-     * created the word boundary is gone, so {@code "AB"} reads as a single all-caps word. Apply a
-     * camel-case policy to an original identifier once; do not re-apply it to its own output.
-     * {@link #SNAKE_CASE}, {@link #SCREAMING_SNAKE_CASE} and {@link #KEBAB_CASE} are idempotent for ASCII input
-     * (see the {@link Strings} converters for the Unicode exceptions), and {@link #NO_CHANGE} always is.</p>
+     * <p>Apply a camel-case policy to the original name. Removing separators can erase
+     * word boundaries, so applying it again may produce a different spelling.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

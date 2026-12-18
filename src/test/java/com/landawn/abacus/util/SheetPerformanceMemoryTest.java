@@ -5,11 +5,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Tag;
@@ -20,6 +25,42 @@ import com.landawn.abacus.TestBase;
 /** Performance and memory regression contracts for Sheet. */
 @Tag("slow-test")
 public class SheetPerformanceMemoryTest extends TestBase {
+
+    @Test
+    void blankRowsAndSelectionsDoNotAllocateAWholeGrid() {
+        final var bean = ManagementFactory.getThreadMXBean();
+        assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final var allocations = (com.sun.management.ThreadMXBean) bean;
+        assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+
+        final int width = 768;
+        final List<Integer> keys = IntStream.range(0, width).boxed().toList();
+        final var blanks = Collections.nCopies(width, ImmutableCollection.wrap(Collections.nCopies(width, (Integer) null)));
+        final Sheet<Integer, Integer, Integer> sheet = Sheet.columns(keys, keys, blanks);
+        sheet.setRow(0, Collections.nCopies(width, 1));
+        sheet.set(1, width - 1, 9);
+        final List<Integer> selected = keys.subList(1, width);
+        final Comparator<Object[]> byFirst = Comparator.comparing(a -> (Integer) a[0], Comparator.nullsLast(Comparator.naturalOrder()));
+        sheet.sortColumnsByRowValues(selected, byFirst);
+        sheet.transposed();
+
+        // Each operation needs storage for the axes and at most two rows of values.
+        // A full grid of even four-byte references alone would exceed 2 MiB.
+        final long before = allocations.getCurrentThreadAllocatedBytes();
+        final var empty = Sheet.columns(keys, keys, blanks);
+        final long afterColumns = allocations.getCurrentThreadAllocatedBytes();
+        final var copy = sheet.transposed();
+        final long afterTranspose = allocations.getCurrentThreadAllocatedBytes();
+        sheet.sortColumnsByRowValues(selected, byFirst);
+        final long afterSort = allocations.getCurrentThreadAllocatedBytes();
+
+        assertEquals(0, empty.nonNullValueCount());
+        assertEquals(width + 1, copy.nonNullValueCount());
+        assertEquals(9, sheet.getAt(1, 0));
+        assertTrue(afterColumns - before < 1_000_000, "Column creation allocated " + (afterColumns - before));
+        assertTrue(afterTranspose - afterColumns < 1_000_000, "Transpose allocated " + (afterTranspose - afterColumns));
+        assertTrue(afterSort - afterTranspose < 1_000_000, "Sort allocated " + (afterSort - afterTranspose));
+    }
 
     // ---- perf review 2026-10-08 G065 end ----
     // ---- perf review 2026-10-08 G066 begin ----

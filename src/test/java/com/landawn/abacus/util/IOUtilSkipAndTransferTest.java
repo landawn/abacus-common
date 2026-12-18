@@ -31,6 +31,7 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.io.Reader;
 import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
@@ -78,7 +79,7 @@ public class IOUtilSkipAndTransferTest extends TestBase {
     }
 
     // ------------------------------------------------------------------------------------------------
-    // B1: skip(InputStream, long) must never call the stream's own skip(..)
+    // B1: skip(InputStream, long) must never call a custom stream's own skip(..)
     // ------------------------------------------------------------------------------------------------
 
     /**
@@ -262,9 +263,226 @@ public class IOUtilSkipAndTransferTest extends TestBase {
         assertEquals(500, IOUtil.skip(new StringReader(new String(data, StandardCharsets.ISO_8859_1)), 500));
     }
 
+    @Test
+    public void testSkipUsesTheLogicalPositionOfAFileStreamThatReadsAhead() throws IOException {
+        final File file = write("prefetched.txt", "abcdef");
+        try (FileInputStream in = new FileInputStream(file) {
+            private int pending = -1;
+
+            @Override
+            public int read() throws IOException {
+                final int value = pending >= 0 ? pending : super.read();
+                pending = super.read();
+                return value;
+            }
+
+            @Override
+            public int read(final byte[] buffer) throws IOException {
+                return read(buffer, 0, buffer.length);
+            }
+
+            @Override
+            public int read(final byte[] buffer, final int offset, final int length) throws IOException {
+                if (pending < 0 || length == 0) {
+                    return super.read(buffer, offset, length);
+                }
+                buffer[offset] = (byte) pending;
+                pending = -1;
+                return 1;
+            }
+        }) {
+            assertEquals('a', in.read());
+            assertEquals(2, in.getChannel().position());
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.skip(in, -1));
+            assertEquals(0, IOUtil.skip(in, 0));
+            IOUtil.skipFully(in, 1);
+            assertEquals('c', in.read());
+            assertArrayEquals(new byte[] { 'e', 'f' }, IOUtil.readBytes(in, 1, 2));
+            assertEquals(0, IOUtil.skip(in, Long.MAX_VALUE));
+        }
+    }
+
+    @Test
+    public void testSkipFullyReadsThroughReaderSubclassesThatDeclineToSkip() throws IOException {
+        final String text = "abcdef";
+        for (final Reader reader : List.of(new StringReader(text) {
+            @Override
+            public long skip(final long count) {
+                return 0;
+            }
+        }, new java.io.CharArrayReader(text.toCharArray()) {
+            @Override
+            public long skip(final long count) {
+                return 0;
+            }
+        }, new java.io.BufferedReader(new StringReader(text)) {
+            @Override
+            public long skip(final long count) {
+                return 0;
+            }
+        }, new StringReader(text), new java.io.CharArrayReader(text.toCharArray()), new java.io.BufferedReader(new StringReader(text)),
+                new com.landawn.abacus.util.BufferedReader(text))) {
+            try (reader) {
+                assertThrows(IllegalArgumentException.class, () -> IOUtil.skip(reader, -1));
+                assertEquals(0, IOUtil.skip(reader, 0));
+                assertEquals('a', reader.read());
+                IOUtil.skipFully(reader, 2);
+                assertEquals('d', reader.read());
+                assertEquals(2, IOUtil.skip(reader, Long.MAX_VALUE));
+                assertEquals(0, IOUtil.skip(reader, 1));
+                assertThrows(java.io.EOFException.class, () -> IOUtil.skipFully(reader, 1));
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------------------------------
     // B2: transfer(..) must not report a short transfer as success
     // ------------------------------------------------------------------------------------------------
+
+    @Test
+    public void transferChecksThePositionAfterAStalledFirstRead() throws IOException {
+        final byte[] data = alphabet(10003);
+        final File src = write("xfer-stalled-pipe.bin", data);
+        final File dst = write("xfer-stalled-pipe-out.bin", new byte[0]);
+
+        try (FileInputStream in = new FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            final FileChannel pipe = new StallingTransferChannel(in.getChannel()) {
+                private boolean stalled;
+
+                @Override
+                public long size() {
+                    return 3; // Only the currently available bytes.
+                }
+
+                @Override
+                public long position() {
+                    return 0;
+                }
+
+                @Override
+                public int read(final ByteBuffer target) throws IOException {
+                    if (!stalled && target.hasRemaining()) {
+                        stalled = true;
+                        return 0;
+                    }
+
+                    return super.read(target);
+                }
+            };
+
+            assertEquals(data.length, IOUtil.transfer(pipe, new StallingTransferChannel(out.getChannel())));
+            assertEquals(data.length, out.getChannel().position());
+        }
+
+        assertArrayEquals(data, Files.readAllBytes(dst.toPath()));
+    }
+
+    @Test
+    public void transferKeepsTheFirstBlockIfThePositionProbeBecomesUnavailable() throws IOException {
+        final byte[] data = alphabet(17);
+        final File src = write("xfer-probe.bin", data);
+        final File dst = write("xfer-probe-out.bin", new byte[0]);
+
+        try (FileInputStream in = new FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            final FileChannel pipe = new StallingTransferChannel(in.getChannel()) {
+                @Override
+                public long size() {
+                    return 2;
+                }
+
+                @Override
+                public long position() throws IOException {
+                    if (super.position() > 0) {
+                        throw new IOException("Illegal seek");
+                    }
+
+                    return 0;
+                }
+            };
+
+            assertEquals(data.length, IOUtil.transfer(pipe, out.getChannel()));
+        }
+
+        assertArrayEquals(data, Files.readAllBytes(dst.toPath()));
+    }
+
+    @Test
+    public void transferRejectsInconsistentChannelProgress() throws IOException {
+        final File src = write("xfer-count.bin", alphabet(17000));
+        final File dst = write("xfer-count-out.bin", new byte[0]);
+
+        try (FileInputStream in = new FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            final FileChannel invalidRead = new StallingTransferChannel(in.getChannel()) {
+                private boolean reported;
+
+                @Override
+                public int read(final ByteBuffer target) {
+                    if (!target.hasRemaining()) {
+                        return 0;
+                    }
+
+                    if (reported) {
+                        return -1;
+                    }
+
+                    reported = true;
+                    return 1; // No byte was placed in the buffer.
+                }
+            };
+
+            assertThrows(IOException.class, () -> IOUtil.transfer(invalidRead, out.getChannel()));
+            final FileChannel invalidWrite = new StallingTransferChannel(out.getChannel()) {
+                private int writes;
+
+                @Override
+                public int write(final ByteBuffer source, final long position) {
+                    if (!source.hasRemaining()) {
+                        return 0;
+                    }
+
+                    assertEquals(1, ++writes, "The first write claimed a byte without consuming it");
+                    return 1;
+                }
+            };
+
+            assertThrows(IOException.class, () -> IOUtil.transfer(in.getChannel().position(0), invalidWrite));
+            final FileChannel invalidTransfer = new StallingTransferChannel(out.getChannel()) {
+                @Override
+                public long transferFrom(final java.nio.channels.ReadableByteChannel source, final long position, final long count) {
+                    return count + 1;
+                }
+            };
+
+            assertThrows(IOException.class, () -> IOUtil.transfer(in.getChannel().position(0), invalidTransfer));
+        }
+    }
+
+    @Test
+    public void transferFromUnsizedChannelDoesNotRetryAfterDataWasConsumed() throws IOException {
+        final File src = write("xfer-unsized.bin", alphabet(8));
+        final File dst = write("xfer-refused.bin", new byte[0]);
+
+        try (FileInputStream in = new FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(dst)) {
+            final FileChannel unsized = new StallingTransferChannel(in.getChannel()) {
+                @Override
+                public long size() {
+                    return 0;
+                }
+            };
+            final FileChannel refusing = new StallingTransferChannel(out.getChannel()) {
+                @Override
+                public int write(final ByteBuffer buffer) throws IOException {
+                    throw new IOException("write failed");
+                }
+            };
+            assertEquals("write failed", assertThrows(IOException.class, () -> IOUtil.transfer(unsized, refusing)).getMessage());
+            assertEquals(8L, in.getChannel().position());
+        }
+    }
 
     @Test
     public void testTransferMovesEveryByteAndLeavesTheDestinationPositioned() throws IOException {

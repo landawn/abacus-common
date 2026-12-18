@@ -1,7 +1,5 @@
 package com.landawn.abacus.util;
 
-import static com.landawn.abacus.util.Strings.base64EncodeString;
-import static com.landawn.abacus.util.Strings.join;
 import static com.landawn.abacus.util.Strings.replaceFirstDouble;
 import static com.landawn.abacus.util.Strings.reverse;
 import static com.landawn.abacus.util.Strings.reverseDelimited;
@@ -28,10 +26,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Method;
-import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -41,14 +37,11 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
-import java.util.function.IntUnaryOperator;
-import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.Strings.StrUtil;
-import com.landawn.abacus.util.u.Optional;
 
 /** Strings caseconversion contracts, including regression cases. */
 public class StringsCaseConversionTest extends StringsTestSupport {
@@ -1236,7 +1229,7 @@ public class StringsCaseConversionTest extends StringsTestSupport {
     public void testConvertWords_WithExcludedWords_FullCoverage() {
         // with excluded words
         List<String> excluded = Arrays.asList("of", "the");
-        assertEquals("TOWER_of_LONDON_the_CITY", Strings.mapWords("tower_of_london_the_city", "_", excluded, String::toUpperCase));
+        assertEquals("TOWER_of_LONDON_the_CITY", Strings.mapWords("tower_of_london_the_city", "_", excluded, word -> word.toUpperCase(Locale.ROOT)));
 
         // null/empty string
         assertNull(Strings.mapWords(null, "_", excluded, String::toUpperCase));

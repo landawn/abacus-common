@@ -58,6 +58,107 @@ public class CommonUtilFirstTest extends CommonUtilTestSupport {
         Assertions.assertFalse(CommonUtil.firstElement((Iterator<String>) null).isPresent());
     }
 
+    @Test
+    public void prefixesAndSuffixesRespectTheRequestedCountAfterTheSourceGrows() {
+        final java.util.AbstractCollection<Integer> changing = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return Arrays.asList(1, null, 3).iterator();
+            }
+        };
+
+        assertEquals(Arrays.asList(1, null), N.firstElements(changing, 2));
+        assertEquals(Arrays.asList(null, 3), N.lastElements(changing, 2));
+    }
+
+    @Test
+    public void saturatedSizeHintsDoNotForceATemporaryArray() {
+        final java.util.AbstractCollection<String> shrunk = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Object[] toArray() {
+                throw new AssertionError("unbounded materialization");
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return List.of("a", "b").iterator();
+            }
+        };
+
+        assertEquals(List.of("a", "b"), N.firstElements(shrunk, Integer.MAX_VALUE));
+        assertEquals(List.of("a", "b"), N.lastElements(shrunk, Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void largePrefixesIncludeOnlyTheRequestedOccurrencesAndStayMutable() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("start", 1023);
+        counts.add(null, 3);
+        counts.add("end", 2);
+
+        final List<String> expected = new ArrayList<>(Collections.nCopies(1023, "start"));
+        expected.addAll(Arrays.asList(null, null, null, "end", "end"));
+        final List<String> prefix = N.firstElements(ImmutableCollection.wrap(counts), 1025);
+        assertEquals(expected.subList(0, 1025), prefix);
+        prefix.clear();
+        final List<String> all = N.firstElements(counts, Integer.MAX_VALUE);
+        assertEquals(expected, all);
+        all.set(1024, "changed");
+        assertEquals(expected, N.firstElements(counts, expected.size()));
+    }
+
+    @Test
+    public void aListPrefixUsesTheIteratorSnapshotIfTheSourceShrinks() {
+        final List<Integer> source = new java.util.concurrent.CopyOnWriteArrayList<>(Arrays.asList(1, null, 3)) {
+            @Override
+            public Iterator<Integer> iterator() {
+                final Iterator<Integer> snapshot = super.iterator();
+                clear();
+                return snapshot;
+            }
+        };
+
+        assertEquals(Arrays.asList(1, null), N.firstElements(source, 2));
+        assertTrue(source.isEmpty());
+    }
+
+    @Test
+    public void compactPrefixesConsumeExactlyTheRequestedPositions() {
+        final ObjIterator<String> values = Iterators.repeat("x", Long.MAX_VALUE);
+        final Iterator<String> source = Iterators.concat(Iterators.repeat(null, 2), values.limit(500));
+        final List<String> prefix = N.firstElements(source, 4);
+        assertEquals(Arrays.asList(null, null, "x", "x"), prefix);
+        prefix.clear();
+        assertEquals(Long.MAX_VALUE - 2, values.count());
+
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add(null, 2);
+        counts.add("end", Integer.MAX_VALUE);
+        final ImmutableCollection<String> wrapped = ImmutableCollection.wrap(counts);
+        assertEquals(Arrays.asList(null, null, "end"), N.firstElements(wrapped, 3));
+        assertEquals("end", N.getElement(wrapped, (long) Integer.MAX_VALUE + 1));
+        assertThrows(IllegalStateException.class, () -> N.firstElements(wrapped, Integer.MAX_VALUE));
+
+        final List<String> repeated = Collections.nCopies(Integer.MAX_VALUE, "one");
+        assertEquals(List.of("one", "one"), N.firstElements(ImmutableCollection.wrap(repeated), 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.getElement(ImmutableCollection.wrap(repeated), Integer.MAX_VALUE));
+        assertThrows(ArithmeticException.class, () -> N.firstElements(repeated, Integer.MAX_VALUE));
+
+        final ObjIterator<String> oversized = Iterators.repeat("one", Long.MAX_VALUE);
+        assertThrows(ArithmeticException.class, () -> N.firstElements(oversized, Integer.MAX_VALUE));
+        assertEquals(Long.MAX_VALUE, oversized.count());
+    }
+
     // firstElements
 
     @Test

@@ -2,6 +2,8 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -9,8 +11,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -140,6 +146,112 @@ public class DeepReview20261130SkipStepWindowSeqTest extends TestBase {
         assertEquals(0, it2.next());
         stepped.close();
         assertFalse(it2.hasNext()); // r174: 5000
+    }
+
+    @Test
+    public void closingFromASkippedValueStopsBeforeTheNextSelection() {
+        for (final int step : new int[] { 2, 3, 1024, 1025, 1026 }) {
+            final AtomicReference<Seq<Integer, RuntimeException>> owner = new AtomicReference<>();
+            final AtomicInteger reads = new AtomicInteger();
+            final Seq<Integer, RuntimeException> source = Seq.<Integer, RuntimeException> of(range(3 * step).iterator()).peek(value -> {
+                if (reads.incrementAndGet() == step) {
+                    owner.get().close();
+                }
+            });
+            try (Seq<Integer, RuntimeException> stepped = source.step(step)) {
+                owner.set(stepped);
+                final var it = stepped.iteratorEx();
+                assertEquals(0, it.next());
+                assertFalse(it.hasNext());
+                assertThrows(NoSuchElementException.class, it::next);
+                assertEquals(step, reads.get());
+            }
+        }
+    }
+
+    @Test
+    public void closingUpstreamFromASkippedValueStopsBeforeTheNextSelection() {
+        for (final boolean probeFirst : new boolean[] { true, false }) {
+            final AtomicReference<Seq<Integer, RuntimeException>> upstream = new AtomicReference<>();
+            final List<Integer> reads = new ArrayList<>();
+            final Seq<Integer, RuntimeException> source = Seq.<Integer, RuntimeException> of(List.of(0, 1, 2).iterator()).peek(value -> {
+                reads.add(value);
+                if (value == 1) {
+                    // Closing the source directly bypasses the stepped sequence's close handlers.
+                    upstream.get().close();
+                }
+            });
+            upstream.set(source);
+
+            try (Seq<Integer, RuntimeException> stepped = source.step(2)) {
+                final var it = stepped.iteratorEx();
+                assertEquals(0, it.next());
+                if (probeFirst) {
+                    assertFalse(it.hasNext());
+                }
+                assertThrows(NoSuchElementException.class, it::next);
+                assertFalse(it.hasNext());
+                assertEquals(List.of(0, 1), reads);
+            }
+        }
+    }
+
+    @Test
+    public void repeatedShortGapsObserveCloseFromAnotherThread() throws Exception {
+        final CountDownLatch started = new CountDownLatch(1);
+        final AtomicLong reads = new AtomicLong();
+        try (Seq<Integer, RuntimeException> stepped = endless(reads).step(2)) {
+            final var it = stepped.iteratorEx();
+            final FutureTask<Void> reader = new FutureTask<>(() -> {
+                it.next();
+                started.countDown();
+                while (!Thread.currentThread().isInterrupted() && it.hasNext()) {
+                    it.next();
+                }
+                return null;
+            });
+            Thread.ofPlatform().daemon().start(reader);
+            try {
+                assertTrue(started.await(10, TimeUnit.SECONDS));
+                stepped.close();
+                final long afterClose = reads.get();
+                reader.get(10, TimeUnit.SECONDS);
+                // A probe in progress can finish one selection and read the next single-element gap.
+                assertTrue(reads.get() - afterClose <= 2);
+            } finally {
+                reader.cancel(true);
+            }
+        }
+    }
+
+    @Test
+    public void aFailedReadInAShortGapResumesOnlyTheUnfinishedSkip() {
+        final Iterator<Integer> input = new Iterator<>() {
+            int next;
+            boolean failed;
+
+            @Override
+            public boolean hasNext() {
+                return next < 7;
+            }
+
+            @Override
+            public Integer next() {
+                if (next == 2 && !failed) {
+                    failed = true;
+                    throw new IllegalStateException("retry");
+                }
+                return next++;
+            }
+        };
+        try (Seq<Integer, RuntimeException> stepped = Seq.<Integer, RuntimeException> of(input).step(3)) {
+            final var it = stepped.iteratorEx();
+            assertEquals(0, it.next());
+            assertThrows(IllegalStateException.class, it::hasNext);
+            assertEquals(3, it.next());
+            assertEquals(6, it.next());
+            assertFalse(it.hasNext());
+        }
     }
 
     @Test

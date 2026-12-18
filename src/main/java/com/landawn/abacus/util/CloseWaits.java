@@ -18,27 +18,20 @@ import java.util.IdentityHashMap;
 import java.util.Map;
 
 /**
- * The closers that wait for a close owned by another thread, recorded in one place for {@link Seq#close()} and for the
- * close of every stream of {@code com.landawn.abacus.util.stream} ({@code StreamBase.close()}, which reaches this class
- * through the {@code @Internal} bridge methods of {@link InternalUtil}). Each of the two classes claims and runs its own
- * closes; a closer comes here only when it finds a close that another thread owns (the contended path), so an
- * uncontended close never touches this class.
+ * Tracks dependencies between threads that close a {@link Seq} or a stream. A sequence and a stream can
+ * close one another from their handlers. Recording both waits here lets the second closer detect the cycle.
+ * Streams reach this class through the {@code @Internal} methods of {@link InternalUtil}.
  *
- * <p>deep review 2026-11-30 (round 13, F1): {@code Seq} and {@code StreamBase} used to keep a wait-for graph each.
- * Neither saw the waits recorded in the other, so a cycle through both kinds of pipeline (a close handler of a sequence
- * closes a stream whose close handler, run by another thread, closes the sequence) blocked both threads for ever: each
- * thread owned the close of its own pipeline and waited for the other's. With one graph, the closer whose wait would
- * complete such a cycle sees it and returns instead, as it already did when the cycle ran through one kind only.</p>
- *
- * <p>Everything here is guarded by the monitor of {@link #WAITING_FOR}, which is also the monitor on which the waiting
- * closers wait. A JDBC row's waiters ({@code StreamBase.JdbcRowClose}) record their waits here too but wait on the
- * row's own monitor.</p>
+ * <p>The monitor of {@link #WAITING_FOR} guards the graph and is used to wait for pipeline closes.
+ * Other dependencies share this graph but wait on their own mechanisms. An {@code onEachSave} row,
+ * line write or final flush uses the monitor of {@code StreamBase.JdbcRowClose}. A subscriber uses
+ * its task's future, including the attached stream's close handlers.</p>
  */
 final class CloseWaits {
 
     /**
-     * The closers that wait for another thread's close or in-flight JDBC row, each with what it waits for: the wait-for
-     * graph in which {@link #registerWait(Thread, Wait)} looks for a cycle. Its monitor guards this map, every
+     * Maps each waiting closer to the operation it depends on. {@link #registerWait(Thread, Wait)}
+     * looks for cycles in this graph. Its monitor guards this map, every
      * {@link Wait#finished} and the contended-close state of {@code Seq}.
      */
     static final Map<Thread, Wait> WAITING_FOR = new IdentityHashMap<>();
@@ -48,17 +41,16 @@ final class CloseWaits {
     }
 
     /**
-     * A close (of a sequence or a stream) whose handlers are being run by {@code owner}, or an in-flight JDBC row that
-     * {@code owner} is processing, while other threads wait for it.
+     * An operation run by {@code owner} while other threads wait for it.
      */
     static final class Wait {
         final Thread owner;
-        final boolean jdbcRow;
+        final boolean beforeCleanup;
         boolean finished; // guarded by WAITING_FOR
 
-        Wait(final Thread owner, final boolean jdbcRow) {
+        Wait(final Thread owner, final boolean beforeCleanup) {
             this.owner = owner;
-            this.jdbcRow = jdbcRow;
+            this.beforeCleanup = beforeCleanup;
         }
     }
 
@@ -67,10 +59,9 @@ final class CloseWaits {
      * the owners of the closes in between - for something that {@code me} owns: nobody may wait for a thread that waits
      * for it. Called under {@link #WAITING_FOR}.
      *
-     * <p>In a cycle that contains an in-flight JDBC row, the wait that is given up is the one of a row owner that waits
-     * for a close (of a stream or a sequence), regardless of which wait was registered first, so that the row finishes
-     * before the downstream cleanup runs: if {@code me} is not that row owner, the row owner is released from its wait
-     * (removed from {@link #WAITING_FOR}) and {@code me} waits.</p>
+     * <p>When a cycle includes a write, flush or subscriber task and a pipeline close, release the worker
+     * waiting for a close. That worker can then finish before the pipeline releases its resources.
+     * If another thread is the worker, remove its wait from {@link #WAITING_FOR} and let {@code me} wait.</p>
      *
      * @param me the current thread
      * @param target what {@code me} is about to wait for
@@ -79,28 +70,25 @@ final class CloseWaits {
     static boolean registerWait(final Thread me, final Wait target) {
         // Every registered wait passed this check, so the graph has no cycle and the walk ends: at an owner that does
         // not wait, at a wait whose target has finished (its waiters are about to leave), or at `me`.
-        // Prefer a row owner waiting for a close. Releasing an intermediate wrapper instead would let its downstream
-        // handlers run before the setter returns and its batch is flushed.
-        Thread rowOwnerWaitingForClose = null;
+        Thread workerWaitingForClose = null;
         Thread waiter = me;
-        boolean previousWasRow = false;
+        boolean waitingForWorker = false;
 
         for (Wait edge = target; edge != null && !edge.finished; edge = WAITING_FOR.get(waiter)) {
-            if (previousWasRow && !edge.jdbcRow) {
-                rowOwnerWaitingForClose = waiter;
+            if (waitingForWorker && !edge.beforeCleanup) {
+                workerWaitingForClose = waiter;
             }
 
-            previousWasRow = edge.jdbcRow;
+            waitingForWorker = edge.beforeCleanup;
             waiter = edge.owner;
 
             if (waiter == me) {
-                // The incoming edge to me is the last one examined. A homogeneous cycle can always give way here (a
-                // row-only cycle defers cleanup to row completion).
-                if ((previousWasRow && !target.jdbcRow) || rowOwnerWaitingForClose == null) {
+                // The last edge points back to me. If all edges have the same kind, the newest wait gives way.
+                if ((waitingForWorker && !target.beforeCleanup) || workerWaitingForClose == null) {
                     return false;
                 }
 
-                WAITING_FOR.remove(rowOwnerWaitingForClose);
+                WAITING_FOR.remove(workerWaitingForClose);
                 WAITING_FOR.notifyAll();
                 break;
             }
@@ -114,8 +102,8 @@ final class CloseWaits {
     /**
      * Waits until {@code target} has finished, unless waiting would complete a cycle of closers that wait for each other
      * (then it returns at once and the owners finish their handlers), or until another closer releases {@code me} from
-     * the wait to let an in-flight JDBC row finish (see {@link #registerWait(Thread, Wait)}). The wait is not
-     * interruptible; an interrupt is kept for the caller. Called under {@link #WAITING_FOR}.
+     * the wait to let a worker finish (see {@link #registerWait(Thread, Wait)}). Interrupts are deferred and restored
+     * for the caller. Called under {@link #WAITING_FOR}.
      *
      * @param me the current thread
      * @param target the close to wait for
@@ -147,7 +135,7 @@ final class CloseWaits {
     /**
      * Marks {@code target} finished and wakes up the closers that wait for it. Called under {@link #WAITING_FOR}.
      *
-     * @param target the close or JDBC row that has finished
+     * @param target the operation that has finished
      */
     static void finish(final Wait target) {
         target.finished = true;

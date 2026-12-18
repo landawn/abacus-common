@@ -23,9 +23,9 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.LongList;
+import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.function.BooleanSupplier;
 import com.landawn.abacus.util.function.LongSupplier;
-import com.landawn.abacus.util.u.OptionalLong;
 
 /** LongStream creation contracts. */
 public class LongStreamCreationTest extends LongStreamTestSupport {

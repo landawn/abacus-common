@@ -30,8 +30,8 @@ import java.util.function.BiConsumer;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Collector.Characteristics;
 import java.util.stream.Collector;
+import java.util.stream.Collector.Characteristics;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -49,9 +49,9 @@ import com.landawn.abacus.util.Tuple.Tuple4;
 import com.landawn.abacus.util.Tuple.Tuple5;
 import com.landawn.abacus.util.Tuple.Tuple6;
 import com.landawn.abacus.util.Tuple.Tuple7;
-import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalDouble;
+import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 
 /** Collectors general contracts. */
 public class CollectorsTest extends CollectorsTestSupport {
@@ -1374,6 +1374,14 @@ public class CollectorsTest extends CollectorsTestSupport {
     public void testToArrayWithLargeEnoughSuppliedArray() {
         final String[] r = Stream.of("x", "y").collect(Collectors.toArray(() -> new String[3]));
         assertArrayEquals(new String[] { "x", "y", null }, r);
+
+        final String[] target = { "a", "b", "c", "d" };
+        Assertions.assertSame(target, Stream.of("x", "y").collect(Collectors.toArray(size -> {
+            assertEquals(2, size);
+            return target;
+        })));
+        assertArrayEquals(new String[] { "x", "y", null, "d" }, target);
+        assertArrayEquals(new String[] { "x", "y" }, Stream.of("x", "y").collect(Collectors.toArray(size -> new String[1])));
     }
 
     @Test

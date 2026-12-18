@@ -30,6 +30,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.apache.avro.Schema;
@@ -45,6 +46,7 @@ import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.DatumReader;
 import org.apache.avro.io.DatumWriter;
+import org.apache.avro.io.Encoder;
 import org.apache.avro.specific.SpecificDatumReader;
 import org.apache.avro.specific.SpecificDatumWriter;
 import org.apache.avro.specific.SpecificRecord;
@@ -59,6 +61,7 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ByteArrayOutputStream;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Strings;
@@ -116,19 +119,24 @@ import com.landawn.abacus.util.cs;
  * keys; {@link AvroSerConfig#setIgnoreUnknownFields(boolean) setIgnoreUnknownFields(true)} explicitly enables
  * projection that discards those unknown fields and excess positional elements, including in nested records. A map key names its field by
  * its {@code toString()} text, as Avro's own map writer writes map keys, so an Avro {@code Utf8} key or an enum constant
- * can name a field; when several keys have the same text, the value of the last one iterated is written. An enum map
- * key is thus matched by {@code toString()} while an enum value written to an {@code enum} field is converted by
+ * can name a field. For both records and map datums, distinct key texts are preserved even when the Java keys compare
+ * equal. When several keys have the same text, the value of the last one iterated is written. Avro rejects a null key
+ * in a map datum. An enum key is matched by {@code toString()} while an enum value in an {@code enum} field is converted by
  * {@code name()}, so the two differ for an enum that overrides {@code toString()}: the key {@code ChronoUnit.DAYS}
  * names a field {@code Days}, not {@code DAYS}, whereas the value {@code ChronoUnit.DAYS} is written as the symbol
  * {@code DAYS}.</p>
  *
  * <p>For serialization with a supplied schema, a collection under a record schema writes zero or
  * more record datums; an array schema writes exactly one array datum, including for an empty collection.
- * Nested beans/maps/collections/arrays are converted using their field, value and element schemas. Nullable
+ * Nested beans/maps/collections/arrays are converted using their field, value and element schemas.
+ * When a {@link GenericRecord} uses a different schema, the writer looks up the requested fields
+ * by name so reordering fields preserves their values. This also applies to nested records. Nullable
  * unions with one non-null branch use that branch; other unions use Avro's datum-based resolution.
  * An explicit array schema is honored for SpecificRecord collections; otherwise their record schema
  * is inferred as before. Without an explicit array schema, inferred SpecificRecord collections must
- * contain one record class and no null elements.</p>
+ * contain one record class and no null elements. A recursive schema may describe a tree.
+ * Cycles encountered while converting a Java bean, map or positional collection to a record
+ * cause an {@link IllegalArgumentException}. Shared subtrees are written at each occurrence.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -209,12 +217,17 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * @throws IllegalArgumentException if a required schema is missing, the source type is unsupported, an
      *         inferred {@code SpecificRecord} collection contains nulls or more than one record class, or an
      *         enum value is not one of the schema's symbols, or a {@code byte[]} length differs from its {@code fixed} field's size,
-     *         or a bean property or map key is not a field of its record schema and unknown fields are not ignored.
+     *         or a bean property or map key is not a field of its record schema and unknown fields are not ignored,
+     *         or a circular reference is encountered while converting a recursive record.
      * @throws ArithmeticException if a {@code Number} does not fit an {@code int}/{@code long} field
      * @throws NumberFormatException if a floating-point or decimal {@code Number} is written to an {@code int}/{@code long} field
      */
     @Override
     public String serialize(final Object obj, final AvroSerConfig config) throws IllegalArgumentException, ArithmeticException, NumberFormatException {
+        if (obj == null) {
+            return Strings.EMPTY;
+        }
+
         final ByteArrayOutputStream os = Objectory.createByteArrayOutputStream();
 
         try {
@@ -252,7 +265,8 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * @throws IllegalArgumentException if a required schema is missing, the source type is unsupported, an
      *         inferred {@code SpecificRecord} collection contains nulls or more than one record class, or an
      *         enum value is not one of the schema's symbols, or a {@code byte[]} length differs from its {@code fixed} field's size,
-     *         or a bean property or map key is not a field of its record schema and unknown fields are not ignored;
+     *         or a bean property or map key is not a field of its record schema and unknown fields are not ignored,
+     *         or a circular reference is encountered while converting a recursive record;
      *         or {@code output} is {@code null} or a directory.
      * @throws UncheckedIOException if creating or opening the output file, writing the Avro container, or flushing the output fails.
      * @throws ArithmeticException if a {@code Number} does not fit an {@code int}/{@code long} field
@@ -261,16 +275,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
     @Override
     public void serialize(final Object obj, final AvroSerConfig config, final File output)
             throws IllegalArgumentException, UncheckedIOException, ArithmeticException, NumberFormatException {
-        validateSerialization(obj, config);
+        final WritePlan plan = validateSerialization(obj, config);
         N.checkArgNotNull(output, cs.output);
 
         try {
             createNewFileIfNotExists(output);
 
             try (OutputStream os = IOUtil.newFileOutputStream(output)) {
-                serializeValidated(obj, config, os);
-
-                os.flush();
+                serializeValidated(obj, os, plan);
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
@@ -318,7 +330,8 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * @throws IllegalArgumentException if a required schema is missing, the source type is unsupported, an
      *         inferred {@code SpecificRecord} collection contains nulls or more than one record class, or an
      *         enum value is not one of the schema's symbols, or a {@code byte[]} length differs from its {@code fixed} field's size,
-     *         or a bean property or map key is not a field of its record schema and unknown fields are not ignored;
+     *         or a bean property or map key is not a field of its record schema and unknown fields are not ignored,
+     *         or a circular reference is encountered while converting a recursive record;
      *         or {@code obj} is non-null and {@code output} is {@code null}.
      * @throws UncheckedIOException if writing the Avro container header or records, or flushing the output fails.
      * @throws ArithmeticException if a {@code Number} does not fit an {@code int}/{@code long} field
@@ -328,13 +341,11 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
     @Override
     public void serialize(final Object obj, final AvroSerConfig config, final OutputStream output)
             throws IllegalArgumentException, UncheckedIOException, ArithmeticException, NumberFormatException {
-        validateSerialization(obj, config);
-
-        serializeValidated(obj, config, output);
+        serializeValidated(obj, InternalUtil.checkedOutput(output), validateSerialization(obj, config));
     }
 
     @SuppressFBWarnings
-    private void serializeValidated(final Object obj, final AvroSerConfig config, final OutputStream output)
+    private void serializeValidated(final Object obj, final OutputStream output, final WritePlan plan)
             throws IllegalArgumentException, UncheckedIOException, ArithmeticException, NumberFormatException {
         if (obj == null) {
             if (output != null) {
@@ -350,47 +361,65 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         N.checkArgNotNull(output, cs.output);
 
         final OutputStream targetOutput = nonClosingOutputStream(output);
-        final Type<Object> type = Type.of(obj.getClass());
+        final Schema schema = plan.schema;
+        final SpecificRecord specificRecord = plan.specificRecord;
 
-        if (obj instanceof SpecificRecord specificRecord) {
-            final SpecificDatumWriter<SpecificRecord> datumWriter = new SpecificDatumWriter<>((Class<SpecificRecord>) specificRecord.getClass());
-
-            try (final DataFileWriter<SpecificRecord> dataFileWriter = new DataFileWriter<>(datumWriter).create(specificRecord.getSchema(), targetOutput)) {
-                dataFileWriter.append(specificRecord);
-            } catch (final IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        } else if (type.isCollection() && !hasArraySchema(config) && !((Collection<Object>) obj).isEmpty()
-                && ((Collection<Object>) obj).iterator().next() instanceof SpecificRecord) {
-            final Collection<SpecificRecord> c = (Collection<SpecificRecord>) obj;
-            final SpecificRecord specificRecord = c.iterator().next();
+        if (specificRecord != null) {
             final DatumWriter<SpecificRecord> datumWriter = new SpecificDatumWriter<>((Class<SpecificRecord>) specificRecord.getClass());
 
-            try (final DataFileWriter<SpecificRecord> dataFileWriter = new DataFileWriter<>(datumWriter).create(specificRecord.getSchema(), targetOutput)) {
-                for (final SpecificRecord e : c) {
-                    dataFileWriter.append(e);
+            try (final DataFileWriter<SpecificRecord> dataFileWriter = new DataFileWriter<>(datumWriter).create(schema, targetOutput)) {
+                if (obj == specificRecord) {
+                    dataFileWriter.append(specificRecord);
+                } else {
+                    for (final SpecificRecord e : (Collection<SpecificRecord>) obj) {
+                        dataFileWriter.append(e);
+                    }
                 }
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
         } else {
-            final Schema schema = config.getSchema();
-            final DatumWriter<Object> datumWriter = new GenericDatumWriter<>(schema);
+            final DatumWriter<Object> datumWriter = new FieldNameDatumWriter(schema);
 
             try (final DataFileWriter<Object> dataFileWriter = new DataFileWriter<>(datumWriter).create(schema, targetOutput)) {
                 // The file schema fixes the datum shape even when there are no elements to inspect.
                 // A record batch must apply the unknown-field policy to every record, not just its first element.
                 if (obj instanceof Collection<?> collection && schema.getType() == Schema.Type.RECORD) {
                     for (final Object element : collection) {
-                        dataFileWriter.append(toAvroDatum(element, schema, config.isIgnoreUnknownFields()));
+                        dataFileWriter.append(toAvroDatum(element, schema, plan.ignoreUnknownFields, null));
                     }
                 } else {
-                    dataFileWriter.append(toAvroDatum(obj, schema, config.isIgnoreUnknownFields()));
+                    dataFileWriter.append(toAvroDatum(obj, schema, plan.ignoreUnknownFields, null));
                 }
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
         }
+    }
+
+    // GenericDatumWriter reads each field by the writer schema's position. A supplied record can have the
+    // same names at different positions, even inside another record whose own schema matches exactly.
+    private static final class FieldNameDatumWriter extends GenericDatumWriter<Object> {
+        FieldNameDatumWriter(final Schema schema) {
+            super(schema);
+        }
+
+        @Override
+        protected void writeRecord(final Schema schema, final Object datum, final Encoder out) throws IOException {
+            if (datum instanceof GenericRecord record && !schema.equals(record.getSchema())) {
+                final Record aligned = new Record(schema);
+                for (final Field field : schema.getFields()) {
+                    aligned.put(field.pos(), record.get(field.name()));
+                }
+                super.writeRecord(schema, aligned, out);
+            } else {
+                super.writeRecord(schema, datum, out);
+            }
+        }
+    }
+
+    // Use exactly the schema validated before opening a file for every datum in the batch.
+    private record WritePlan(Schema schema, SpecificRecord specificRecord, boolean ignoreUnknownFields) {
     }
 
     /**
@@ -399,17 +428,22 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      *
      * @param obj the source object, or {@code null}
      * @param config the serialization configuration, or {@code null}
+     * @return the schema and writer settings, or {@code null} for empty output
      * @throws IllegalArgumentException if a required schema is missing, the source type is unsupported, or an
      *         inferred {@code SpecificRecord} collection is heterogeneous.
      */
-    private static void validateSerialization(final Object obj, final AvroSerConfig config) throws IllegalArgumentException {
-        if (obj == null || obj instanceof SpecificRecord) {
-            return;
+    private static WritePlan validateSerialization(final Object obj, final AvroSerConfig config) throws IllegalArgumentException {
+        if (obj == null) {
+            return null;
+        }
+        if (obj instanceof SpecificRecord record) {
+            return new WritePlan(record.getSchema(), record, false);
         }
 
         final Type<Object> type = Type.of(obj.getClass());
+        final Schema schema = config == null ? null : config.getSchema();
 
-        if (type.isCollection() && !hasArraySchema(config) && !((Collection<?>) obj).isEmpty()
+        if (type.isCollection() && (schema == null || schema.getType() != Schema.Type.ARRAY) && !((Collection<?>) obj).isEmpty()
                 && ((Collection<?>) obj).iterator().next() instanceof SpecificRecord first) {
             for (final Object element : (Collection<?>) obj) {
                 if (!(element instanceof SpecificRecord) || element.getClass() != first.getClass()) {
@@ -417,25 +451,35 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                 }
             }
 
-            return;
+            return new WritePlan(first.getSchema(), first, false);
         }
 
-        if (config == null || config.getSchema() == null) {
+        if (schema == null) {
             throw new IllegalArgumentException("Schema is not specified");
         }
 
         if (!(obj instanceof GenericRecord) && !type.isBean() && !type.isMap() && !type.isCollection()) {
             throw new IllegalArgumentException("Unsupported type: " + type.name());
         }
-    }
 
-    private static boolean hasArraySchema(final AvroSerConfig config) {
-        return config != null && config.getSchema() != null && config.getSchema().getType() == Schema.Type.ARRAY;
+        return new WritePlan(schema, null, config.isIgnoreUnknownFields());
     }
 
     private static final Type<Integer> INT_TYPE = Type.of(int.class);
 
     private static final Type<Long> LONG_TYPE = Type.of(long.class);
+
+    // Recursive Avro schemas can only refer back to named types. Track records along the active
+    // path, pairing source identity with schema identity so finite projections remain valid.
+    private record RecordPath(Object value, Schema schema, RecordPath parent) {
+        RecordPath {
+            for (RecordPath node = parent; node != null; node = node.parent) {
+                if (node.value == value && node.schema == schema) {
+                    throw new IllegalArgumentException("Circular reference in Avro record " + schema.getFullName());
+                }
+            }
+        }
+    }
 
     /**
      * Converts nested Java containers (including Java arrays for an {@code array} schema) according to their datum schema, range-checks {@code Number} values for
@@ -447,14 +491,16 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * @param value the Java value, or {@code null}
      * @param schema the schema for this value
      * @param ignoreUnknownFields whether bean/map fields outside a record schema may be discarded, at every nesting level
+     * @param path records being converted, or {@code null} at the root
      * @return a datum with schema-shaped containers, or {@code null} for a null value
      * @throws ArithmeticException if a {@code Number} does not fit an {@code int}/{@code long} schema
      * @throws NumberFormatException if a numeric value's string representation cannot be parsed as an integer for its
      *         Avro {@code int} or {@code long} schema
-     * @throws IllegalArgumentException if an enum value is not one of the schema's symbols, or a {@code byte[]} length differs from its
-     *         {@code fixed} schema's size
+     * @throws IllegalArgumentException if an enum value is not one of the schema's symbols, a {@code byte[]} length differs from its
+     *         {@code fixed} schema's size, or converting a nested record encounters an unsupported type, an unknown field when not ignored,
+     *         or a circular reference
      */
-    private Object toAvroDatum(final Object value, final Schema schema, final boolean ignoreUnknownFields)
+    private Object toAvroDatum(final Object value, final Schema schema, final boolean ignoreUnknownFields, final RecordPath path)
             throws ArithmeticException, NumberFormatException, IllegalArgumentException {
         if (value == null) {
             return null;
@@ -492,12 +538,12 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                 // while the read side already maps a symbol back to a Java enum through Type.valueOf.
                 return value instanceof GenericEnumSymbol ? value : toEnumSymbol(value, schema);
             case RECORD:
-                return value instanceof GenericRecord || value instanceof SpecificRecord ? value : toGenericRecord(value, schema, ignoreUnknownFields);
+                return value instanceof GenericRecord || value instanceof SpecificRecord ? value : toGenericRecord(value, schema, ignoreUnknownFields, path);
             case ARRAY:
                 if (value instanceof Collection<?> collection) {
                     final Collection<Object> result = new ArrayList<>(collection.size());
                     for (final Object element : collection) {
-                        result.add(toAvroDatum(element, schema.getElementType(), ignoreUnknownFields));
+                        result.add(toAvroDatum(element, schema.getElementType(), ignoreUnknownFields, path));
                     }
                     return result;
                 }
@@ -507,7 +553,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                 if (value instanceof Object[] objArray) {
                     final Collection<Object> result = new ArrayList<>(objArray.length);
                     for (final Object element : objArray) {
-                        result.add(toAvroDatum(element, schema.getElementType(), ignoreUnknownFields));
+                        result.add(toAvroDatum(element, schema.getElementType(), ignoreUnknownFields, path));
                     }
                     return result;
                 }
@@ -517,16 +563,18 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     final int length = Array.getLength(value);
                     final Collection<Object> result = new ArrayList<>(length);
                     for (int i = 0; i < length; i++) {
-                        result.add(toAvroDatum(Array.get(value, i), schema.getElementType(), ignoreUnknownFields));
+                        result.add(toAvroDatum(Array.get(value, i), schema.getElementType(), ignoreUnknownFields, path));
                     }
                     return result;
                 }
                 return value;
             case MAP:
                 if (value instanceof Map<?, ?> map) {
-                    final Map<Object, Object> result = LinkedHashMap.newLinkedHashMap(map.size());
+                    // Key by the text Avro writes. Copying the Java keys into an ordinary hash map can merge
+                    // distinct entries from an identity or sorted map before Avro ever sees their names.
+                    final Map<String, Object> result = LinkedHashMap.newLinkedHashMap(map.size());
                     for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                        result.put(entry.getKey(), toAvroDatum(entry.getValue(), schema.getValueType(), ignoreUnknownFields));
+                        result.put(keyText(entry.getKey()), toAvroDatum(entry.getValue(), schema.getValueType(), ignoreUnknownFields, path));
                     }
                     return result;
                 }
@@ -543,10 +591,15 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                 // A nullable record may be represented by a Java Map before conversion. With more
                 // than one non-null branch, preserve Avro's resolution rather than guessing a record.
                 return toAvroDatum(value, nonNullCount == 1 ? nonNullBranch : schema.getTypes().get(GenericData.get().resolveUnion(schema, value)),
-                        ignoreUnknownFields);
+                        ignoreUnknownFields, path);
             default:
                 return value;
         }
+    }
+
+    // Keep null distinct from the literal "null": Avro rejects it for maps and record projection may ignore it.
+    private static String keyText(final Object key) {
+        return key == null ? null : key.toString();
     }
 
     /**
@@ -589,22 +642,23 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * Converts a Java object to an Avro GenericRecord.
      * Supports beans, named map fields, and positional collection fields, recursively converting
      * each supplied field with its schema. Bean properties and map keys that are not fields of the
-     * schema are rejected, even when null-valued, unless explicit projection is enabled. Existing GenericRecord instances are retained.
+     * schema are rejected, even when null-valued, unless explicit projection is enabled.
      *
-     * @param obj the object to convert (may be a bean, map, collection, or GenericRecord)
+     * @param obj the object to convert (a bean, map or collection)
      * @param schema the Avro schema defining the structure
      * @param ignoreUnknownFields whether unknown bean/map fields may be discarded, including nested and null-valued fields
+     * @param parent records being converted, or {@code null} at the root
      * @return GenericRecord representation of the object
-     * @throws IllegalArgumentException if the object type is not supported.
+     * @throws IllegalArgumentException if the object type is not supported, a circular reference is encountered while converting
+     *         a recursive record, a bean property or map key is not a field of the schema (or a positional collection has excess
+     *         elements) and unknown fields are not ignored, or a nested field value fails schema validation
      * @throws ArithmeticException if a numeric field value does not fit its Avro int or long schema
      * @throws NumberFormatException if a numeric value's string representation cannot be parsed as an integer for its
      *         Avro {@code int} or {@code long} schema
      */
-    private GenericRecord toGenericRecord(final Object obj, final Schema schema, final boolean ignoreUnknownFields)
+    private GenericRecord toGenericRecord(final Object obj, final Schema schema, final boolean ignoreUnknownFields, final RecordPath parent)
             throws IllegalArgumentException, ArithmeticException, NumberFormatException {
-        if (obj instanceof GenericRecord genericrecord) {
-            return genericrecord;
-        }
+        final RecordPath path = new RecordPath(obj, schema, parent);
 
         final Class<?> cls = obj.getClass();
         final Type<Object> type = Type.of(cls);
@@ -628,7 +682,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     throw new IllegalArgumentException("Unknown source field '" + name + "' for Avro record " + schema.getFullName());
                 }
                 if (field != null) {
-                    localRecord.put(field.pos(), toAvroDatum(values[i], field.schema(), ignoreUnknownFields));
+                    localRecord.put(field.pos(), toAvroDatum(values[i], field.schema(), ignoreUnknownFields, path));
                 }
             }
 
@@ -640,14 +694,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
             for (final Map.Entry<?, ?> entry : m.entrySet()) {
                 // A key names its field by its text, as Avro's own map writer names map keys: a key that is not a
                 // String (a Utf8 read back from Avro, an enum constant, an Integer) failed with a ClassCastException.
-                final String name = entry.getKey() == null ? null : entry.getKey().toString();
+                final String name = keyText(entry.getKey());
                 final Field field = schema.getField(name);
 
                 if (field == null && !ignoreUnknownFields) {
                     throw new IllegalArgumentException("Unknown source field '" + name + "' for Avro record " + schema.getFullName());
                 }
                 if (field != null) {
-                    localRecord.put(field.pos(), toAvroDatum(entry.getValue(), field.schema(), ignoreUnknownFields));
+                    localRecord.put(field.pos(), toAvroDatum(entry.getValue(), field.schema(), ignoreUnknownFields, path));
                 }
             }
 
@@ -667,7 +721,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     break;
                 }
                 // Positional fields can themselves contain named records, so they must retain the projection policy.
-                localRecord.put(index, toAvroDatum(e, fields.get(index).schema(), ignoreUnknownFields));
+                localRecord.put(index, toAvroDatum(e, fields.get(index).schema(), ignoreUnknownFields, path));
                 index++;
             }
 
@@ -920,9 +974,8 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         final AvroNonClosingInputStream targetInput = nonClosingInputStream(source);
         final Class<? extends T> targetClass = targetType.javaType();
         final boolean ignoreUnmatchedProperty = config == null || config.isIgnoreUnmatchedProperty();
-        final Type<Object> eleType = config == null || config.getElementType() == null
-                ? (targetType.isCollection() && targetType.elementType().javaType() != Object.class ? (Type<Object>) targetType.elementType() : null)
-                : config.getElementType();
+        final Type<?> configuredElement = config == null ? null : config.getElementType();
+        final Type<?> eleType = configuredElement == null && targetType.isCollection() ? targetType.elementType() : configuredElement;
 
         if (SpecificRecord.class.isAssignableFrom(targetClass)) {
             trustSpecificRecordClass(targetClass);
@@ -943,8 +996,8 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
             }
 
             return bean;
-        } else if (targetType.isCollection() && (eleType != null && SpecificRecord.class.isAssignableFrom(eleType.javaType()))) {
-            final Class<Object> eleClass = eleType.javaType();
+        } else if (targetType.isCollection() && eleType != null && SpecificRecord.class.isAssignableFrom(eleType.javaType())) {
+            final Class<Object> eleClass = (Class<Object>) eleType.javaType();
             trustSpecificRecordClass(eleClass);
             final SpecificDatumReader<Object> datumReader = new SpecificDatumReader<>(eleClass);
             trustSpecificSchemaTypes(datumReader.getExpected(), eleClass);
@@ -976,11 +1029,11 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                 throw toAvroIoOrRuntimeException(e);
             }
         } else {
-            if (config == null || config.getSchema() == null) {
+            final Schema schema = config == null ? null : config.getSchema();
+            if (schema == null) {
                 throw new IllegalArgumentException("Schema is not specified");
             }
 
-            final Schema schema = config.getSchema();
             final DatumReader<Object> datumReader = new GenericDatumReader<>(schema);
 
             try (DataFileStream<Object> dataFileReader = new DataFileStream<>(targetInput, datumReader)) {
@@ -1003,7 +1056,9 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
 
                     final Object datum = nextAvroDatum(dataFileReader, targetInput);
 
-                    if (datum instanceof GenericRecord genericRecord) {
+                    if (datum == null) {
+                        return null;
+                    } else if (datum instanceof GenericRecord genericRecord) {
                         return fromGenericRecord(genericRecord, targetType, ignoreUnmatchedProperty);
                     } else if (targetType.isMap() && datum instanceof Map) {
                         // A root map schema (which serialize writes for a Map) yields a map datum, not a record:
@@ -1293,6 +1348,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * {@code DataFileStream} closes its source at end of file although the parser contract leaves the
      * stream to the caller) while tracking the trailing 16 bytes read so truncated Avro blocks (where
      * {@code DataFileStream.hasNext()} swallows {@code EOFException} on wrapped streams) are detected.
+     * Each container read stops at the first EOF, including a partial block.
      *
      * @param input the caller's stream
      * @return a stream over {@code input} that ignores {@code close()}
@@ -1419,6 +1475,9 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
 
         @Override
         public int read() throws IOException {
+            if (eofSeen) {
+                return -1;
+            }
             final int b = in.read();
             if (b >= 0) {
                 observeByte((byte) b);
@@ -1430,33 +1489,48 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
 
         @Override
         public int read(final byte[] b, final int off, final int len) throws IOException {
-            final int n = in.read(b, off, len);
-            if (n > 0) {
-                if (headerState != STATE_DONE && headerState != STATE_INVALID) {
-                    for (int i = 0; i < n; i++) {
-                        observeByte(b[off + i]);
-                    }
-                } else {
-                    if (n >= 16) {
-                        System.arraycopy(b, off + n - 16, tail, 0, 16);
-                        tailPos = 0;
-                    } else {
-                        for (int i = 0; i < n; i++) {
-                            tail[tailPos] = b[off + i];
-                            tailPos = (tailPos + 1) & 15;
-                        }
-                    }
-                    totalRead += n;
-                }
-            } else if (n < 0) {
+            // Avro can probe again when the last block is incomplete. Reading through an
+            // earlier EOF could use the next input to finish this block's sync marker.
+            if (eofSeen || len == 0) {
+                Objects.checkFromIndexSize(off, len, b.length);
+                return len == 0 ? 0 : -1;
+            }
+
+            // A single-byte fallback on stalled reads still goes through the header and tail tracking below.
+            final int n = InternalUtil.readWithProgress(in, b, off, len);
+            if (n < 0) {
                 eofSeen = true;
+                return -1;
+            }
+
+            final int end = off + n;
+            int pos = off;
+            while (pos < end && headerState != STATE_DONE && headerState != STATE_INVALID) {
+                observeByte(b[pos++]);
+            }
+
+            // A single read often spans the entire header and most of the first
+            // block. After the sync marker only the trailing bytes are needed.
+            if (end - pos >= tail.length) {
+                System.arraycopy(b, end - tail.length, tail, 0, tail.length);
+                tailPos = 0;
+                totalRead += end - pos;
+            } else {
+                while (pos < end) {
+                    observeByte(b[pos++]);
+                }
             }
             return n;
         }
 
         @Override
+        public int available() throws IOException {
+            return eofSeen ? 0 : in.available();
+        }
+
+        @Override
         public long skip(final long n) throws IOException {
-            if (n <= 0) {
+            if (eofSeen || n <= 0) {
                 return 0;
             }
             // Route skip through read(...) so header/tail/EOF tracking is never bypassed.
@@ -1682,7 +1756,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         if (value instanceof ByteBuffer buffer && targetType.javaType() == byte[].class) {
             // An Avro bytes datum: Type.valueOf(Object) goes through the buffer's toString() and silently answered null.
             final byte[] bytes = new byte[buffer.remaining()];
-            buffer.duplicate().get(bytes);
+            buffer.get(buffer.position(), bytes);
             return bytes;
         }
         if (value instanceof GenericFixed fixed && targetType.javaType() == byte[].class) {

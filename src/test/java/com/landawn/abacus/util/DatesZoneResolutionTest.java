@@ -340,6 +340,34 @@ public class DatesZoneResolutionTest extends DatesResolutionTestSupport {
         assertEquals(365, Dates.lengthOfYear(e));
     }
 
+    @Test
+    public void timestampCopiesKeepBothFieldsAfterAValidNanosWriteCrossesTheMillisBoundary() {
+        for (final long millis : new long[] { Long.MIN_VALUE, Long.MAX_VALUE }) {
+            for (final int nanos : new int[] { 1, 191_999_999, 192_000_000, 807_999_999, 808_000_001, 999_999_999 }) {
+                final Timestamp source = new Timestamp(millis);
+                source.setNanos(nanos);
+                final Timestamp copy = Dates.createTimestamp(source);
+
+                assertEquals(source.getTime(), copy.getTime());
+                assertEquals(nanos, copy.getNanos());
+                assertEquals(source, copy);
+                copy.setNanos(0);
+                assertEquals(nanos, source.getNanos());
+            }
+        }
+
+        final Timestamp subtype = new Timestamp(Long.MIN_VALUE) {
+            @Override
+            public Object clone() {
+                throw new AssertionError("subclasses still convert to a plain Timestamp");
+            }
+        };
+        subtype.setNanos(subtype.getNanos() + 123_456);
+        final Timestamp converted = Dates.createTimestamp(subtype);
+        assertEquals(Timestamp.class, converted.getClass());
+        assertEquals(subtype, converted);
+    }
+
     // C-121 (cycle 3): a Timestamp copy, comparison or rendering at the epoch floor does not wrap
     @Test
     public void c121_timestampCopyAndInstantAtTheEpochFloorDoNotWrap() {

@@ -13,15 +13,252 @@ import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.Writer;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Collections;
 
 import org.junit.jupiter.api.Test;
 
 public class IOUtilWriteTest extends IOUtilTestSupport {
+
+    @Test
+    public void largeTextEncodingPreservesBoundarySurrogatesAndSingleSessionMarkers() throws IOException {
+        // Split a valid pair across the first pooled block and end on an unpaired high surrogate.
+        final String text = "x".repeat(Objectory.BUFFER_SIZE - 1) + "\ud83d\ude00\u20ac".repeat(Objectory.BUFFER_SIZE) + "\ud800";
+        final char[] framed = ('x' + text + 'y').toCharArray();
+
+        for (final Charset cs : new Charset[] { UTF_8, StandardCharsets.UTF_16, StandardCharsets.ISO_8859_1 }) {
+            final byte[] expected = text.getBytes(cs);
+            final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            IOUtil.write(text, cs, bytes, false);
+            assertArrayEquals(expected, bytes.toByteArray());
+            bytes.reset();
+            IOUtil.write(framed, 1, text.length(), cs, bytes, true);
+            assertArrayEquals(expected, bytes.toByteArray());
+
+            IOUtil.write(text, cs, tempFile);
+            assertArrayEquals(expected, Files.readAllBytes(tempFile.toPath()));
+            IOUtil.write(framed, 1, text.length(), cs, tempFile);
+            assertArrayEquals(expected, Files.readAllBytes(tempFile.toPath()));
+
+            bytes.write(expected);
+            IOUtil.append(framed, 1, text.length(), cs, tempFile);
+            assertArrayEquals(bytes.toByteArray(), Files.readAllBytes(tempFile.toPath()));
+            bytes.write(expected);
+            IOUtil.append(text, cs, tempFile);
+            assertArrayEquals(bytes.toByteArray(), Files.readAllBytes(tempFile.toPath()));
+
+            final byte[] line = (text + '\n').getBytes(cs);
+            bytes.reset();
+            bytes.write(line);
+            bytes.write(line);
+            IOUtil.writeLine(text, cs, tempFile);
+            IOUtil.appendLine(text, cs, tempFile);
+            assertArrayEquals(bytes.toByteArray(), Files.readAllBytes(tempFile.toPath()));
+        }
+    }
+
+    @Test
+    public void largeTextEncodingLeavesTheDestinationOpenAndDoesNotRetryFailedWrites() throws IOException {
+        final class Destination extends OutputStream {
+            int writes;
+            int flushes;
+            boolean closed;
+            boolean fail;
+
+            @Override
+            public void write(final int value) {
+                throw new AssertionError("Unexpected single-byte write");
+            }
+
+            @Override
+            public void write(final byte[] bytes, final int offset, final int length) throws IOException {
+                writes++;
+                if (fail) {
+                    throw new IOException("partial write");
+                }
+            }
+
+            @Override
+            public void flush() {
+                flushes++;
+            }
+
+            @Override
+            public void close() {
+                closed = true;
+            }
+        }
+
+        final String text = "\u20ac".repeat(600_000);
+        final char[] chars = text.toCharArray();
+        final Destination destination = new Destination();
+        IOUtil.write(text, destination, false);
+        IOUtil.write(chars, destination, false);
+        assertEquals(0, destination.flushes);
+        assertFalse(destination.closed);
+
+        final com.sun.management.ThreadMXBean allocations = java.lang.management.ManagementFactory
+                .getThreadMXBean() instanceof com.sun.management.ThreadMXBean bean && bean.isThreadAllocatedMemorySupported()
+                && bean.isThreadAllocatedMemoryEnabled() ? bean : null;
+        final long before = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes();
+        IOUtil.write(text, destination, true);
+        IOUtil.write(chars, destination, true);
+        final long used = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes() - before;
+
+        assertEquals(2, destination.flushes);
+        assertFalse(destination.closed);
+        assertTrue(used < 1_000_000, () -> "Allocated " + used + " bytes for streaming text to a discarding destination");
+
+        destination.fail = true;
+        final int priorWrites = destination.writes;
+        assertThrows(IOException.class, () -> IOUtil.write(text, destination, true));
+        assertThrows(IOException.class, () -> IOUtil.write(chars, destination, true));
+        assertEquals(priorWrites + 2, destination.writes);
+
+        if (Charset.isSupported("ISO-2022-JP")) {
+            // Closing the encoder after the first failed write would try to switch back to ASCII.
+            final Charset charset = Charset.forName("ISO-2022-JP");
+            final String japanese = "\u65e5".repeat(Objectory.BUFFER_SIZE + 1);
+            final int beforeFailure = destination.writes;
+            assertThrows(IOException.class, () -> IOUtil.write(japanese, charset, destination, true));
+            assertEquals(beforeFailure + 1, destination.writes);
+            assertThrows(IOException.class, () -> IOUtil.write(japanese.toCharArray(), 0, japanese.length(), charset, destination, true));
+            assertEquals(beforeFailure + 2, destination.writes);
+        }
+
+        assertEquals(2, destination.flushes);
+        assertFalse(destination.closed);
+    }
+
+    @Test
+    public void appendAndSplitValidateTheEncodingOncePerOperation() throws IOException {
+        final class CountingCharset extends Charset {
+            int checks;
+
+            CountingCharset() {
+                super("x-count-encoding", null);
+            }
+
+            @Override
+            public boolean canEncode() {
+                checks++;
+                return true;
+            }
+
+            @Override
+            public boolean contains(final Charset cs) {
+                return UTF_8.contains(cs);
+            }
+
+            @Override
+            public java.nio.charset.CharsetEncoder newEncoder() {
+                return UTF_8.newEncoder();
+            }
+
+            @Override
+            public java.nio.charset.CharsetDecoder newDecoder() {
+                return UTF_8.newDecoder();
+            }
+        }
+
+        final CountingCharset cs = new CountingCharset();
+        final java.util.List<String> lines = java.util.List.of("one", "two", "three");
+        IOUtil.appendLines(lines, cs, emptyFile);
+        assertEquals(1, cs.checks);
+        IOUtil.appendLines(lines.iterator(), cs, emptyFile);
+        assertEquals(2, cs.checks);
+        IOUtil.splitByLine(emptyFile, 3, tempFolder.resolve("parts").toFile(), cs);
+        assertEquals(3, cs.checks);
+        assertEquals("one\ntwo\nthree\n".repeat(2), Files.readString(emptyFile.toPath()));
+    }
+
+    @Test
+    public void requestedFlushReportsPrintWriterFailuresOnlyOnce() throws IOException {
+        final class FailingWriter extends Writer {
+            int flushes;
+            boolean closed;
+
+            @Override
+            public void write(final char[] chars, final int offset, final int length) throws IOException {
+                throw new IOException("write failed");
+            }
+
+            @Override
+            public void flush() {
+                flushes++;
+            }
+
+            @Override
+            public void close() {
+                closed = true;
+            }
+        }
+
+        final FailingWriter target = new FailingWriter();
+        try (PrintWriter output = new PrintWriter(target)) {
+            IOUtil.writeLines(java.util.List.of("x", "y"), output, false);
+            IOUtil.writeLine("a", output, false);
+            IOUtil.write(new StringReader("a"), output, false);
+            assertEquals(0, target.flushes);
+
+            assertThrows(IOException.class, () -> IOUtil.writeLines(java.util.List.of("x", "y"), output, true));
+            assertThrows(IOException.class, () -> IOUtil.writeLines(Collections.emptyList(), output, true));
+            assertThrows(IOException.class, () -> IOUtil.writeLine("a", output, true));
+            assertThrows(IOException.class, () -> IOUtil.write("a", output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(new char[0], output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(new StringReader("a"), output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(new StringReader(""), 1, 1, output, true));
+            assertEquals(7, target.flushes);
+            assertFalse(target.closed);
+        }
+    }
+
+    @Test
+    public void requestedFlushReportsPrintStreamFailuresOnlyOnce() throws IOException {
+        final class FailingStream extends OutputStream {
+            int flushes;
+            boolean closed;
+
+            @Override
+            public void write(final int value) {
+            }
+
+            @Override
+            public void flush() throws IOException {
+                flushes++;
+                throw new IOException("flush failed");
+            }
+
+            @Override
+            public void close() {
+                closed = true;
+            }
+        }
+
+        final FailingStream target = new FailingStream();
+        try (PrintStream output = new PrintStream(target)) {
+            IOUtil.write("x", output, false);
+            IOUtil.write(new ByteArrayInputStream(new byte[0]), output, false);
+            assertEquals(0, target.flushes);
+
+            assertThrows(IOException.class, () -> IOUtil.write("x", output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(new byte[0], output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(new char[0], output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(tempFile, output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(new ByteArrayInputStream(new byte[0]), 1, 1, output, true));
+            assertThrows(IOException.class, () -> IOUtil.write(new ByteArrayInputStream(new byte[0]), 0, 0, output, true));
+            assertEquals(6, target.flushes);
+            assertFalse(target.closed);
+        }
+    }
 
     // write
 

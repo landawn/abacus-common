@@ -32,6 +32,249 @@ import org.junit.jupiter.api.Test;
 
 public class MultimapReplaceTest extends MultimapTestSupport {
 
+    @Test
+    void failedInsertionAfterASuccessfulHashProbeKeepsTheStoredReference() {
+        final class Member {
+            final String name;
+            private int probes;
+
+            Member(final String name) {
+                this.name = name;
+            }
+
+            @Override
+            public int hashCode() {
+                if (++probes == 2) {
+                    throw new IllegalArgumentException("insertion rejected");
+                }
+                return name.hashCode();
+            }
+
+            @Override
+            public boolean equals(final Object other) {
+                return other instanceof Member member && name.equals(member.name);
+            }
+        }
+
+        for (final String replacement : List.of("new", "stored")) {
+            final Member stored = new Member("stored");
+            final Member lookup = new Member("stored");
+            final Member candidate = new Member(replacement);
+            // Only the replacement refuses insertion after its initial duplicate check.
+            stored.probes = lookup.probes = 2;
+            final SetMultimap<String, Member> values = N.newLinkedSetMultimap();
+            values.put("key", stored);
+            values.put("key", new Member("second"));
+
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> values.replaceEntry("key", lookup, candidate));
+            assertTrue(failure.getCause() instanceof IllegalArgumentException);
+            final List<Member> actual = new ArrayList<>(values.get("key"));
+            assertEquals(2, actual.size());
+            assertSame(stored, actual.get(actual.indexOf(lookup)));
+            if ("new".equals(replacement)) {
+                assertSame(stored, actual.getFirst());
+            }
+        }
+    }
+
+    @Test
+    public void countOverflowRestoresTheStoredRepresentativeAndItsCount() {
+        final Multimap<String, String, Multiset<String>> map = N.newMultimap(LinkedHashMap::new, () -> N.newMultiset(LinkedHashMap::new));
+        final String stored = new String("old");
+        map.put("k", stored);
+        final Multiset<String> values = map.get("k");
+        values.add("full", Integer.MAX_VALUE);
+
+        for (int expectedCount = 1; expectedCount <= 2; expectedCount++) {
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> map.replaceEntry("k", new String("old"), "full"));
+            assertTrue(failure.getCause() instanceof IllegalArgumentException);
+            assertSame(values, map.get("k"));
+            assertEquals(expectedCount, values.getCount(stored));
+            assertEquals(Integer.MAX_VALUE, values.getCount("full"));
+            assertSame(stored, values.elementSet().stream().filter("old"::equals).findFirst().orElseThrow());
+            values.add(stored);
+        }
+    }
+
+    @Test
+    public void failedBulkReplacementReportsBothRestorationAndCleanupFailures() {
+        final IllegalArgumentException refusal = new IllegalArgumentException("refused");
+        final UnsupportedOperationException restore = new UnsupportedOperationException("cannot restore");
+        final UnsupportedOperationException remove = new UnsupportedOperationException("cannot remove");
+        final List<Integer> values = new ArrayList<>(List.of(1)) {
+            @Override
+            public boolean addAll(final Collection<? extends Integer> c) {
+                throw c.contains(1) ? restore : refusal;
+            }
+        };
+        final HashMap<String, List<Integer>> backing = new HashMap<>() {
+            @Override
+            public List<Integer> remove(final Object key) {
+                throw remove;
+            }
+        };
+        backing.put("k", values);
+        final ListMultimap<String, Integer> map = ListMultimap.wrap(backing);
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> map.replaceValues("k", List.of(2)));
+        assertSame(refusal, failure.getCause());
+        assertEquals(List.of(restore, remove), Arrays.asList(failure.getSuppressed()));
+        assertSame(values, map.get("k"));
+        assertTrue(values.isEmpty());
+    }
+
+    @Test
+    public void rejectedSingleValueAndRefusedRollbackRemoveEmptyKey() {
+        final LinkedHashSet<Integer> values = new LinkedHashSet<>() {
+            @Override
+            public boolean add(final Integer value) {
+                return false;
+            }
+        };
+        values.addLast(1);
+        final java.util.Map<String, Set<Integer>> backing = new LinkedHashMap<>();
+        backing.put("k", values);
+        final SetMultimap<String, Integer> map = SetMultimap.wrap(backing);
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> map.replaceEntry("k", 1, 2));
+        assertEquals(1, failure.getSuppressed().length);
+        assertTrue(failure.getSuppressed()[0] instanceof IllegalStateException);
+        assertFalse(map.containsKey("k"));
+    }
+
+    @Test
+    public void failedReplacementRestoresTheStoredMemberEvenIfTheLookupUsesDifferentSpelling() {
+        for (final Supplier<Set<String>> supplier : List.<Supplier<Set<String>>> of(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER),
+                MultimapReplaceTest::caseInsensitiveSet)) {
+            final SetMultimap<String, String> values = SetMultimap.wrap(new HashMap<>(), supplier);
+            final String stored = new String("Red");
+            values.put("key", stored);
+            values.put("key", "blue");
+
+            // Null is not accepted by the comparator, even after a successful case-insensitive removal.
+            final IllegalStateException ex = assertThrows(IllegalStateException.class, () -> values.replaceEntry("key", "RED", null));
+            assertTrue(ex.getCause() instanceof NullPointerException);
+            assertSame(stored, new ArrayList<>(values.get("key")).get(1));
+
+            assertThrows(IllegalStateException.class, () -> values.replaceEntriesIf(key -> true, "RED", "BLUE"));
+            assertSame(stored, new ArrayList<>(values.get("key")).get(1));
+        }
+    }
+
+    @Test
+    public void failedHashLookupMustPreserveBothOrderAndStoredIdentity() {
+        final SetMultimap<String, Object> values = N.newLinkedSetMultimap();
+        final String stored = new String("old");
+        values.put("key", stored);
+        values.put("key", "second");
+
+        final RuntimeException rejection = new IllegalArgumentException("unsupported hash");
+        final Object invalid = new Object() {
+            @Override
+            public int hashCode() {
+                throw rejection;
+            }
+        };
+
+        assertFalse(values.replaceEntry("key", "absent", invalid));
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> values.replaceEntry("key", new String(stored), invalid));
+        assertSame(rejection, failure.getCause());
+        assertEquals(List.of("old", "second"), new ArrayList<>(values.get("key")));
+        assertSame(stored, values.get("key").iterator().next());
+    }
+
+    @Test
+    public void replacementFailureCannotLoseValuesWhileFormattingTheKey() {
+        final Object key = new Object() {
+            @Override
+            public String toString() {
+                throw new IllegalArgumentException("key cannot be printed");
+            }
+        };
+
+        final SetMultimap<Object, Integer> values = SetMultimap.wrap(new HashMap<>(), TreeSet::new);
+        values.put(key, 1);
+        final Set<Integer> live = values.get(key);
+
+        final IllegalStateException single = assertThrows(IllegalStateException.class, () -> values.replaceEntry(key, 1, null));
+        assertTrue(single.getCause() instanceof NullPointerException);
+        assertSame(live, values.get(key));
+        assertEquals(Set.of(1), live);
+
+        final IllegalStateException many = assertThrows(IllegalStateException.class, () -> values.replaceValues(key, Arrays.asList(3, null)));
+        assertTrue(many.getCause() instanceof NullPointerException);
+        assertSame(live, values.get(key));
+        assertEquals(Set.of(1), live);
+    }
+
+    @Test
+    public void failedQueueReplacementRestoresTheOriginalReference() {
+        final Multimap<String, String, java.util.ArrayDeque<String>> values = CommonUtil.newMultimap(HashMap::new, java.util.ArrayDeque::new);
+        final String stored = new String("original");
+        values.put("key", stored);
+
+        assertThrows(IllegalStateException.class, () -> values.replaceEntry("key", new String(stored), null));
+        assertSame(stored, values.get("key").getFirst());
+    }
+
+    @Test
+    public void multisetReplacementsRetainExactCountsAndIdentityGroups() {
+        final Multimap<String, String, Multiset<String>> values = CommonUtil.newMultimap(LinkedHashMap::new,
+                () -> new Multiset<>(java.util.IdentityHashMap.class));
+        final String first = new String("a");
+        final String second = new String("a");
+        values.put("original", first);
+        values.put("other", "b");
+        final Multiset<String> source = values.get("original");
+        source.add(second, Integer.MAX_VALUE);
+
+        assertTrue(values.replaceValuesIf(key -> true, source));
+        assertSame(source, values.get("original"));
+        assertEquals(1, values.get("other").getCount(first));
+        assertEquals(Integer.MAX_VALUE, values.get("other").getCount(second));
+
+        // A failure after a partial refill must restore the live collection without expanding any counts.
+        final Multimap<String, String, Multiset<String>> ordinary = CommonUtil.newMultimap(HashMap::new, Multiset::new);
+        ordinary.put("key", "old");
+        final Multiset<String> live = ordinary.get("key");
+        live.add("huge", Integer.MAX_VALUE);
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> ordinary.replaceValues("key", source));
+        assertTrue(failure.getCause() instanceof IllegalArgumentException);
+        assertSame(live, ordinary.get("key"));
+        assertEquals(1, live.getCount("old"));
+        assertEquals(Integer.MAX_VALUE, live.getCount("huge"));
+        assertEquals(2, live.countOfDistinctElements());
+        ordinary.compute("key", (key, current) -> Multiset.of("new", "new"));
+        assertEquals(Multiset.of("new", "new"), live);
+    }
+
+    @Test
+    public void replacementRethrowsAnErrorAndSuppressesSeparateRecoveryFailures() {
+        final AssertionError original = new AssertionError("add");
+        final IllegalStateException rollback = new IllegalStateException("restore");
+        final Set<String> rejecting = new LinkedHashSet<>() {
+            private boolean failed;
+
+            @Override
+            public boolean add(final String member) {
+                if (member.equals("bad")) {
+                    failed = true;
+                    throw original;
+                }
+                if (failed) {
+                    throw rollback;
+                }
+                return super.add(member);
+            }
+        };
+        rejecting.add("old");
+        final HashMap<String, Set<String>> backing = new HashMap<>();
+        backing.put("a", rejecting);
+        final SetMultimap<String, String> values = SetMultimap.wrap(backing);
+
+        assertSame(original, assertThrows(AssertionError.class, () -> values.replaceEntry("a", "old", "bad")));
+        assertEquals(List.of(rollback), Arrays.asList(original.getSuppressed()));
+        assertFalse(values.containsKey("a"));
+    }
+
     private enum Color {
         RED, GREEN, BLUE
     }
@@ -830,6 +1073,31 @@ public class MultimapReplaceTest extends MultimapTestSupport {
 
         assertTrue(ex.getCause() instanceof NullPointerException);
         assertEquals(new TreeSet<>(Arrays.asList(1, 2)), mm.get("k"));
+    }
+
+    @Test
+    public void replacingAnUnchangedLiveListKeepsItsIteratorUsable() {
+        final ListMultimap<String, Integer> values = N.newListMultimap();
+        values.putValues("key", List.of(1, 2, 3));
+        final List<Integer> live = values.get("key");
+        final java.util.Iterator<Integer> iterator = live.iterator();
+        assertEquals(1, iterator.next());
+
+        assertTrue(values.replaceValues("key", live));
+        assertSame(live, values.get("key"));
+        assertEquals(2, iterator.next());
+
+        assertTrue(values.replaceValues("key", Collections.unmodifiableList(live.subList(1, 3))));
+        assertSame(live, values.get("key"));
+        assertEquals(List.of(2, 3), live);
+    }
+
+    @Test
+    public void aSortedSetCanReplaceItsOnlyMemberWithAnIncomparableValue() {
+        final SetMultimap<String, Object> values = SetMultimap.wrap(new HashMap<>(), TreeSet::new);
+        values.put("key", 1);
+        assertTrue(values.replaceEntry("key", 1, "new"));
+        assertEquals(List.of("new"), new ArrayList<>(values.get("key")));
     }
 
     @Test

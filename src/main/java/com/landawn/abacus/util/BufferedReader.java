@@ -17,6 +17,7 @@ package com.landawn.abacus.util;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
+import java.io.Writer;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
@@ -30,8 +31,14 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  * this implementation allows switching between string-based and stream-based
  * reading modes.</p>
  *
+ * <p>When a bulk or line read looks ahead to end of input, it first returns the
+ * characters already read. The next nonempty read reports that end once before
+ * asking a source such as a console for more input.</p>
+ *
  * <p><b>Important:</b> This class is not thread-safe. If multiple threads access
- * an instance concurrently, external synchronization is required.</p>
+ * an instance concurrently, external synchronization is required. A delegate may close
+ * this reader from its own read or readiness callback. Trying to read, skip, reinitialize or
+ * check readiness recursively from that callback throws {@link IllegalStateException}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -81,6 +88,9 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      */
     boolean skipLF = false;
 
+    // A nonempty result cannot also report the EOF found during lookahead.
+    private boolean pendingEnd;
+
     /**
      * The string being read in string mode, or {@code null} when reading from {@link #in}.
      * This field is what distinguishes the two modes.
@@ -98,9 +108,15 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
     Reader in;
 
     /**
-     * Indicates whether this reader has been closed.
+     * A stream producer checks this between fills while another thread may close its cursor.
      */
-    boolean isClosed;
+    private volatile boolean isClosed;
+    private boolean accessingSource;
+    private boolean sharedRead;
+
+    boolean canRecycle() {
+        return !isClosed && !accessingSource && !sharedRead;
+    }
 
     /**
      * Creates a BufferedReader that reads from the specified string.
@@ -160,7 +176,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      */
     BufferedReader(final Reader reader) throws NullPointerException {
         super(DUMMY_READER, 1);
-        reinit(java.util.Objects.requireNonNull(reader, cs.reader));
+        reinit(reader);
     }
 
     /**
@@ -184,6 +200,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * @return the character read, as an integer in the range 0 to 65535,
      *         or -1 if the end of the stream has been reached
      * @throws IOException if this reader is closed, or reading characters from the underlying reader fails
+     * @throws IllegalStateException if called recursively from a source callback
      */
     @Override
     public int read() throws IOException {
@@ -238,14 +255,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
              *  way, buffered streams will cascade harmlessly.
             */
             if ((length >= Objectory.BUFFER_SIZE) && !skipLF) {
-                int n = in.read(cbuf, off, length);
-
-                if (n == 0) {
-                    // Match fill(): retry a single zero-length read once and treat a second consecutive zero as EOF.
-                    n = in.read(cbuf, off, length);
-                }
-
-                return n == 0 ? -1 : n;
+                return readSource(cbuf, off, length);
             }
 
             fill();
@@ -298,6 +308,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * @return the number of characters read, or -1 if the end of the stream
      *         has been reached. Returns 0 if {@code length} is 0
      * @throws IOException if this reader is closed, or reading characters from the underlying reader fails
+     * @throws IllegalStateException if called recursively from a source callback
      * @throws NullPointerException if {@code cbuf} is {@code null}
      * @throws IndexOutOfBoundsException if {@code off} is negative, {@code length} is
      *         negative, or {@code length} is greater than {@code cbuf.length - off}
@@ -320,10 +331,11 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
                 return n;
             }
 
-            while ((n < length) && in.ready()) {
+            while ((n < length) && sourceReady()) {
                 final int n1 = read1(cbuf, off + n, length - n);
 
                 if (n1 <= 0) {
+                    pendingEnd = !isClosed;
                     break;
                 }
 
@@ -354,8 +366,51 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      *         any line-termination characters, or {@code null} if the end of the
      *         stream has been reached without reading any characters
      * @throws IOException if this reader is closed, or reading characters from the underlying reader fails
+     * @throws IllegalStateException if called recursively from a source callback
      */
     String readLine(final boolean ignoreLF) throws IOException {
+        return readLine(ignoreLF, true, null);
+    }
+
+    boolean skipLine() throws IOException {
+        return readLine(false, false, null) != null;
+    }
+
+    // Before opening another split part, consume any pending LF from a CRLF
+    // pair. Restore only the character belonging to the next line.
+    boolean hasNextLine() throws IOException {
+        if (read() < 0) {
+            return false;
+        }
+
+        nextChar--;
+        return true;
+    }
+
+    boolean copyLineTo(final Writer output) throws IOException {
+        return readLine(false, false, output) != null;
+    }
+
+    private void writeLineSegment(final Writer output, final int start, final int length) throws IOException {
+        // The destination is using the reader's storage. A callback that closes
+        // or tries to recycle us must not release it until write() returns.
+        accessingSource = true;
+        try {
+            if (str == null) {
+                output.write(_cbuf, start, length);
+            } else {
+                output.write(str, start, length);
+            }
+        } finally {
+            finishSourceAccess();
+        }
+
+        ensureOpen();
+    }
+
+    // Skipping and copying share readLine's terminator and EOF handling. Without
+    // a requested String result, return a non-null marker for each consumed line.
+    private String readLine(final boolean ignoreLF, final boolean collect, final Writer output) throws IOException {
         ensureOpen();
 
         if (str != null) {
@@ -387,7 +442,11 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
                 i++;
             }
 
-            final String line = str.substring(start, i);
+            if (output != null && i > start) {
+                writeLineSegment(output, start, i - start);
+            }
+
+            final String line = collect ? str.substring(start, i) : Strings.EMPTY;
             nextChar = i;
 
             if (nextChar < strLength) {
@@ -402,6 +461,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
         }
 
         StringBuilder sb = null;
+        boolean streamedContent = false;
         int startChar;
 
         boolean omitLF = ignoreLF || skipLF;
@@ -413,13 +473,12 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
                 }
 
                 if (nextChar >= nChars) { /* EOF */
-                    String str = null; //NOSONAR
-
-                    if ((sb != null) && (!sb.isEmpty())) {
-                        str = sb.toString();
+                    if ((sb == null && !streamedContent) || isClosed) {
+                        return null;
                     }
 
-                    return str;
+                    pendingEnd = true;
+                    return collect ? sb.toString() : Strings.EMPTY;
                 }
 
                 boolean eol = false;
@@ -451,23 +510,23 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
                 startChar = nextChar;
                 nextChar = i;
 
+                if (output != null && i > startChar) {
+                    writeLineSegment(output, startChar, i - startChar);
+                }
+
                 if (eol) {
-                    String str = null; //NOSONAR
-
-                    if (sb == null) {
-                        str = new String(_cbuf, startChar, i - startChar);
-                    } else {
-                        sb.append(_cbuf, startChar, i - startChar);
-                        str = sb.toString();
-                    }
-
                     nextChar++;
-
-                    if (c == '\r') {
-                        skipLF = true;
+                    skipLF = c == '\r';
+                    if (!collect) {
+                        return Strings.EMPTY;
                     }
 
-                    return str;
+                    return sb == null ? new String(_cbuf, startChar, i - startChar) : sb.append(_cbuf, startChar, i - startChar).toString();
+                }
+
+                if (!collect) {
+                    streamedContent = true;
+                    continue;
                 }
 
                 if (sb == null) {
@@ -502,11 +561,48 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      *         any line-termination characters, or {@code null} if the end of the
      *         stream has been reached
      * @throws IOException if this reader is closed, or reading characters from the underlying reader fails
+     * @throws IllegalStateException if called recursively from a source callback
      */
     @MayReturnNull
     @Override
     public String readLine() throws IOException {
         return readLine(false);
+    }
+
+    // A short-circuiting consumer can close a line or CSV stream from another thread.
+    // Reserve the buffer for the whole read, including the local scan or copy.
+    // Calling the source under the monitor could stop close() from unblocking it.
+    private synchronized void beginSharedRead() throws IOException {
+        ensureOpen();
+        sharedRead = true;
+    }
+
+    private void finishSharedRead() {
+        synchronized (this) {
+            sharedRead = false;
+            if (!isClosed) {
+                return;
+            }
+        }
+        _reset();
+    }
+
+    String readSharedLine() throws IOException {
+        beginSharedRead();
+        try {
+            return readLine();
+        } finally {
+            finishSharedRead();
+        }
+    }
+
+    int readShared(final char[] target, final int length) throws IOException {
+        beginSharedRead();
+        try {
+            return read(target, 0, length);
+        } finally {
+            finishSharedRead();
+        }
     }
 
     /**
@@ -526,6 +622,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * @param n the number of characters to skip
      * @return the number of characters actually skipped
      * @throws IOException if this reader is closed, or reading the underlying reader while skipping characters fails
+     * @throws IllegalStateException if called recursively from a source callback
      * @throws IllegalArgumentException if {@code n} is negative
      */
     @Override
@@ -587,7 +684,8 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      *
      * <p>When reading from a {@link String}, this method always returns {@code true}.
      * When reading from an underlying {@link Reader}, a stream is ready if the buffer
-     * contains data or if the underlying reader is ready.</p>
+     * contains data, an end-of-input indication is pending, or the underlying
+     * reader is ready to supply the next character.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -600,37 +698,39 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * @return {@code true} if the next {@link #read()} is guaranteed not to block for input,
      *         {@code false} otherwise; always {@code true} when reading from a string
      * @throws IOException if this reader is closed, or checking or reading the underlying reader while skipping a line feed fails
+     * @throws IllegalStateException if called recursively from a source callback
      */
     @Override
     public boolean ready() throws IOException {
         ensureOpen();
 
-        if (str == null) {
-            /*
-             * If newline needs to be skipped and the next char to be read is a newline character, then skip it
-             * right away.
-             */
-            if (skipLF) {
-                /*
-                 * Note that in.ready() will return {@code true} if and only if the next read on the stream will not block.
-                 */
-                if ((nextChar >= nChars) && in.ready()) {
-                    fill();
+        if (str != null || pendingEnd) {
+            return true;
+        }
+
+        if (skipLF) {
+            // A buffered CR may be followed by an LF. Resolve that lookahead
+            // before promising that the next character can be read immediately.
+            if (nextChar >= nChars) {
+                if (!sourceReady()) {
+                    return false;
                 }
 
-                if (nextChar < nChars) {
-                    if (_cbuf[nextChar] == '\n') {
-                        nextChar++;
-                    }
-
-                    skipLF = false;
+                fill();
+                if (nextChar >= nChars) {
+                    pendingEnd = !isClosed;
+                    return pendingEnd;
                 }
             }
 
-            return (nextChar < nChars) || in.ready();
-        } else {
-            return true;
+            if (_cbuf[nextChar] == '\n') {
+                nextChar++;
+            }
+
+            skipLF = false;
         }
+
+        return nextChar < nChars || sourceReady();
     }
 
     /**
@@ -649,7 +749,8 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * Always throws because mark/reset is not supported by this reader.
      *
      * @param readAheadLimit ignored
-     * @throws IOException always
+     * @throws IOException if this reader is closed or because mark/reset is not supported
+     * @throws IllegalStateException if called recursively from a source callback
      */
     @Override
     public void mark(final int readAheadLimit) throws IOException {
@@ -660,7 +761,8 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
     /**
      * Always throws because mark/reset is not supported by this reader.
      *
-     * @throws IOException always
+     * @throws IOException if this reader is closed or because mark/reset is not supported
+     * @throws IllegalStateException if called recursively from a source callback
      */
     @Override
     public void reset() throws IOException {
@@ -690,17 +792,31 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      */
     @Override
     public void close() throws IOException {
-        if (isClosed) {
-            return;
+        final Reader source;
+        final boolean active;
+        synchronized (this) {
+            if (isClosed) {
+                return;
+            }
+
+            // Claim close before calling the source. A callback may call close() again.
+            isClosed = true;
+            source = in;
+            active = sharedRead || accessingSource;
+            if (!active) {
+                accessingSource = true;
+            }
         }
 
         try {
-            if (in != null) {
-                in.close();
+            if (source != null) {
+                source.close();
             }
         } finally {
-            _reset();
-            isClosed = true;
+            // A read that still owns the pooled array releases it itself when the source returns.
+            if (!active) {
+                finishSourceAccess();
+            }
         }
     }
 
@@ -724,10 +840,12 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      *
      * @param st the new string to read from; must not be {@code null}
      * @throws NullPointerException if {@code st} is {@code null}
+     * @throws IllegalStateException if called recursively from a source callback
      */
     void reinit(final String st) throws NullPointerException {
         N.requireNonNull(st, "st");
 
+        checkSourceIdle();
         isClosed = false;
         Objectory.recycle(_cbuf);
         _cbuf = null;
@@ -737,6 +855,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
         nextChar = 0;
         nChars = 0;
         skipLF = false;
+        pendingEnd = false;
         lock = str;
     }
 
@@ -758,6 +877,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      *
      * @param is the new input stream to read from; must not be {@code null}
      * @throws IllegalArgumentException if {@code is} is {@code null}
+     * @throws IllegalStateException if called recursively from a source callback
      */
     void reinit(final InputStream is) throws IllegalArgumentException {
         reinit(IOUtil.newInputStreamReader(is));
@@ -781,10 +901,14 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      *
      * @param reader the new reader to read from; must not be {@code null}
      * @throws NullPointerException if {@code reader} is {@code null}
+     * @throws IllegalArgumentException if the reader would become its own source
+     * @throws IllegalStateException if called recursively from a source callback
      */
-    void reinit(final Reader reader) throws NullPointerException {
+    void reinit(final Reader reader) throws NullPointerException, IllegalArgumentException {
         N.requireNonNull(reader, cs.reader);
+        N.checkArgument(reader != this, "A reader cannot read from itself");
 
+        checkSourceIdle();
         isClosed = false;
         str = null;
         strLength = 0;
@@ -792,6 +916,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
         nextChar = 0;
         nChars = 0;
         skipLF = false;
+        pendingEnd = false;
         lock = reader;
     }
 
@@ -800,22 +925,23 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * clears string, reader and source-lock references, zeroes position counters, and marks
      * this reader closed until reinitialized via one of the {@code reinit} methods.
      * This method is called during {@link #close()} and pooling to release held resources.
+     *
+     * @throws IllegalStateException if the source is still using the buffer
      */
     void _reset() { //NOSONAR
-        //noinspection SynchronizeOnNonFinalField
-        synchronized (lock) {
-            Objectory.recycle(_cbuf);
-            _cbuf = null;
-            nextChar = 0;
-            nChars = 0;
-            skipLF = false;
-
-            str = null;
-            strLength = 0;
-            in = null;
-            isClosed = true;
-        }
-        // Release the source monitor only after leaving it; a pooled reader must not retain its old source.
+        checkSourceIdle();
+        // The last reader or the closer owns cleanup exclusively. Never acquire the
+        // source monitor here. Its owner may be waiting for the shared read to finish.
+        Objectory.recycle(_cbuf);
+        _cbuf = null;
+        nextChar = 0;
+        nChars = 0;
+        skipLF = false;
+        pendingEnd = false;
+        str = null;
+        strLength = 0;
+        in = null;
+        isClosed = true;
         lock = DUMMY_READER;
     }
 
@@ -826,6 +952,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * A read that returns 0 is retried once; a second consecutive 0 leaves the buffer empty (end of input).
      *
      * @throws IOException if this reader is closed, or reading characters from the underlying reader fails
+     * @throws IllegalStateException if called recursively from a source callback
      */
     void fill() throws IOException { // NOSONAR
         ensureOpen();
@@ -843,17 +970,59 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
         nextChar = 0;
         nChars = len;
 
-        int n = in.read(_cbuf, len, _cbuf.length - len);
+        final int n = readSource(_cbuf, len, _cbuf.length - len);
+        if (n > 0 && !isClosed) {
+            nChars += n;
+        }
+    }
 
-        if (n == 0) {
-            // A non-blocking style reader may return 0 once before its data. Taken as end of input it dropped
-            // everything after it (readAllLines answered [] where readAllToString had the text), so it is retried
-            // once; a second consecutive zero is end of input, so an always-zero source cannot make this spin.
-            n = in.read(_cbuf, len, _cbuf.length - len);
+    private int readSource(final char[] buffer, final int offset, final int length) throws IOException {
+        if (pendingEnd) {
+            pendingEnd = false;
+            return -1;
         }
 
-        if (n > 0) {
-            nChars += n;
+        accessingSource = true;
+        try {
+            int n = in.read(buffer, offset, length);
+            // A source may return zero once. Bound retries, and never read again after a callback closed us.
+            if (n == 0 && !isClosed) {
+                n = in.read(buffer, offset, length);
+            }
+            if (n <= 0) {
+                skipLF = false;
+                return -1;
+            }
+
+            return IOUtil.checkedReadCount(n, length);
+        } finally {
+            finishSourceAccess();
+        }
+    }
+
+    private boolean sourceReady() throws IOException {
+        if (isClosed) {
+            return false;
+        }
+
+        accessingSource = true;
+        try {
+            return in.ready() && !isClosed;
+        } finally {
+            finishSourceAccess();
+        }
+    }
+
+    private void finishSourceAccess() {
+        accessingSource = false;
+        if (isClosed && !sharedRead) {
+            _reset();
+        }
+    }
+
+    private void checkSourceIdle() {
+        if (accessingSource) {
+            throw new IllegalStateException("Recursive access to the buffered reader");
         }
     }
 
@@ -861,11 +1030,13 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * Ensures the reader is open before an I/O operation.
      *
      * @throws IOException if the reader has been closed
+     * @throws IllegalStateException if called recursively from a source callback
      */
     void ensureOpen() throws IOException {
         if (isClosed) {
             throw new IOException("Stream closed");
         }
+        checkSourceIdle();
     }
 
     /**

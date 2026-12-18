@@ -14,7 +14,7 @@
 
 package com.landawn.abacus.util;
 
-import java.util.Arrays;
+import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongPredicate;
@@ -25,45 +25,42 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.util.stream.LongStream;
 
 /**
- * A specialized iterator for primitive long values. This class provides an efficient way to iterate over
- * long values without the overhead of boxing/unboxing that comes with using Iterator&lt;Long&gt;.
+ * An iterator over primitive {@code long} values. Use {@link #nextLong()} to read
+ * a value without boxing. {@link #next()} returns the corresponding boxed value.
  *
- * <p>Factory-created iterators reject {@link #remove()} with {@link UnsupportedOperationException};
- * subclasses may override that method. The traversal position itself is mutable and is consumed as values are read, so
- * instances are neither reusable nor safe for concurrent consumption. Transformation methods such as
- * {@code skip()}, {@code limit()} and {@code filter()} return wrappers over this same source iterator;
- * consuming a wrapper also advances the source.</p>
+ * <p>The cursor is mutable. Traversal is not thread-safe unless an implementation says otherwise.
+ * Lazy views such as {@link #skip(long)}, {@link #limit(long)}, and {@link #filter(LongPredicate)}
+ * share this iterator's cursor. Traversing a view also advances its source.</p>
+ *
+ * <p>The factory methods in this class return iterators whose {@link #remove()} method throws
+ * {@link UnsupportedOperationException}. Subclasses can override {@code remove()}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * LongIterator iter = LongIterator.of(1L, 2L, 3L, 4L, 5L);
+ * LongIterator iter = LongIterator.of(1L, 2L, 3L);
  * while (iter.hasNext()) {
- *     System.out.println(iter.nextLong());
+ *     long value = iter.nextLong();
+ *     System.out.println(value);
  * }
  * }</pre>
  *
  * @see ObjIterator
  * @see BiIterator
  * @see TriIterator
- * @see com.landawn.abacus.util.Iterators
- * @see com.landawn.abacus.util.Enumerations
+ * @see Iterators
+ * @see Enumerations
  */
 @SuppressWarnings("java:S6548")
 public abstract class LongIterator extends ImmutableIterator<Long> {
 
     /**
-     * Constructs a new {@code LongIterator}.
-     * Intended for use by subclasses only.
+     * Constructs a {@code LongIterator} for use by subclasses.
      */
     protected LongIterator() {
     }
 
     /**
-     * A singleton empty {@code LongIterator} instance that contains no elements.
-     * This iterator's {@code hasNext()} always returns {@code false}, and {@code nextLong()}
-     * always throws {@link NoSuchElementException}.
-     *
-     * @see #empty()
+     * The shared empty iterator returned by {@link #empty()}.
      */
     public static final LongIterator EMPTY = new LongIterator() {
         @Override
@@ -92,20 +89,18 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     };
 
     /**
-     * Returns an empty {@code LongIterator} with no elements.
-     *
-     * <p>The returned iterator's {@code hasNext()} will always return {@code false},
-     * and calling {@code nextLong()} will always throw a {@code NoSuchElementException}.</p>
-     *
-     * <p>This method always returns the same singleton instance for efficiency.</p>
+     * Returns the shared empty iterator.
+     * {@link #hasNext()} always returns {@code false}, and {@link #nextLong()} always
+     * throws {@link NoSuchElementException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LongIterator iter = LongIterator.empty();
-     * System.out.println(iter.hasNext());   // returns false
+     * iter.hasNext();   // false
      * }</pre>
      *
-     * @return an empty {@code LongIterator}
+     * @return the empty {@code LongIterator}
+     * @see #EMPTY
      */
     @SuppressWarnings("SameReturnValue")
     public static LongIterator empty() {//NOSONAR
@@ -113,48 +108,41 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Creates a {@code LongIterator} from the specified long array.
-     *
-     * <p>If the array is {@code null} or empty, returns an empty iterator.
-     * The iterator will iterate over all elements in the array from start to end. A non-empty
-     * iterator reads values directly from the supplied array; changes made to an element before
-     * that element is consumed are visible to the iteration.</p>
+     * Returns an iterator over the array in index order.
+     * The iterator reads directly from the array, so changes to unread elements are visible.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongIterator iter = LongIterator.of(10L, 20L, 30L);
-     * // Will iterate over: 10, 20, 30
+     * long[] values = {1L, 2L, 3L};
+     * LongIterator iter = LongIterator.of(values);
+     * iter.count();   // 3
      * }</pre>
      *
-     * @param a the long array (may be {@code null})
-     * @return a new {@code LongIterator} over the array elements, or an empty iterator if the array is {@code null} or empty
+     * @param a the source array, which may be {@code null}
+     * @return an iterator over the array, or an empty iterator if {@code a} is {@code null} or empty
      */
     public static LongIterator of(final long... a) {
         return N.isEmpty(a) ? EMPTY : of(a, 0, a.length);
     }
 
     /**
-     * Creates a {@code LongIterator} from a subsequence of the specified long array.
-     *
-     * <p>The iterator will iterate over elements from {@code fromIndex} (inclusive) to
-     * {@code toIndex} (exclusive). If {@code fromIndex} equals {@code toIndex}, an empty
-     * iterator is returned. A {@code null} array is treated as length 0 for range validation,
-     * so only {@code fromIndex == toIndex == 0} is valid. A non-empty iterator reads values
-     * directly from the supplied array; changes made to an element before that element is
-     * consumed are visible to the iteration.</p>
+     * Returns an iterator over the array from {@code fromIndex} inclusive to {@code toIndex} exclusive.
+     * The iterator reads directly from the array, so changes to unread elements are visible.
+     * A {@code null} array has length zero for range checks.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * long[] array = {1L, 2L, 3L, 4L, 5L};
-     * LongIterator iter = LongIterator.of(array, 1, 4);
-     * // Will iterate over: 2, 3, 4
+     * long[] values = {1L, 2L, 3L};
+     * LongIterator iter = LongIterator.of(values, 1, 3);
+     * iter.nextLong();   // 2L
      * }</pre>
      *
-     * @param a the long array (may be {@code null})
+     * @param a the source array, which may be {@code null}
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return a new {@code LongIterator} over the specified range, or an empty iterator if the validated range is empty
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > (a == null ? 0 : a.length)}, or {@code fromIndex > toIndex}
+     * @return an iterator over the range, or an empty iterator if the range is empty
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex},
+     *         or {@code toIndex} exceeds the array length
      */
     public static LongIterator of(final long[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
@@ -198,79 +186,20 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
             }
 
             @Override
-            public LongIterator skip(final long n) throws IllegalArgumentException {
-                N.checkArgNotNegative(n, cs.n);
+            long fixedBatchSize() {
+                return endIndex - cursor;
+            }
 
-                if (n == 0) {
-                    return this;
+            @Override
+            long advanceBatch(final long limit) {
+                final int skipped = (int) Math.min(limit, endIndex - cursor);
+                cursor += skipped;
+
+                if (cursor == endIndex) {
+                    arr = null;
                 }
 
-                final ArrayIterator parent = this;
-
-                return new LongIterator() {
-                    private long remaining = n;
-
-                    private void skipRemaining() {
-                        if (remaining > 0) {
-                            final int avail = parent.endIndex - parent.cursor;
-
-                            if (avail > 0) {
-                                final int toSkip = (int) Math.min(remaining, avail);
-                                parent.cursor += toSkip;
-                                remaining -= toSkip;
-
-                                if (parent.cursor >= parent.endIndex) {
-                                    parent.arr = null;
-                                }
-                            }
-                        }
-                    }
-
-                    @Override
-                    public boolean hasNext() {
-                        skipRemaining();
-                        return parent.hasNext();
-                    }
-
-                    @Override
-                    public long nextLong() throws NoSuchElementException {
-                        skipRemaining();
-                        return parent.nextLong();
-                    }
-
-                    @Override
-                    public long[] toArray() {
-                        skipRemaining();
-                        return parent.toArray();
-                    }
-
-                    @Override
-                    public LongList toList() {
-                        skipRemaining();
-                        return parent.toList();
-                    }
-
-                    @Override
-                    public long count() {
-                        skipRemaining();
-                        return parent.count();
-                    }
-
-                    @Override
-                    public <E extends Exception> void foreachRemaining(final Throwables.LongConsumer<E> action) throws IllegalArgumentException, E {
-                        N.checkArgNotNull(action, cs.action);
-                        skipRemaining();
-                        parent.foreachRemaining(action);
-                    }
-
-                    @Override
-                    public <E extends Exception> void foreachIndexed(final Throwables.IntLongConsumer<E> action)
-                            throws IllegalArgumentException, IllegalStateException, E {
-                        N.checkArgNotNull(action, cs.action);
-                        skipRemaining();
-                        parent.foreachIndexed(action);
-                    }
-                };
+                return skipped;
             }
 
             @Override
@@ -310,195 +239,116 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Creates a {@code LongIterator} that is initialized lazily using the provided {@link Supplier}.
-     * The actual iterator is not created until the first traversal operation (such as {@code hasNext()},
-     * {@code nextLong()}, {@code toArray()}, {@code toList()}, or {@code count()}).
-     * This is useful for deferring expensive iterator creation until it is actually needed.
+     * Defers creation of the source iterator until the first traversal, such as
+     * {@link #hasNext()}, {@link #nextLong()}, or {@link #count()}. The supplier is called at most once.
+     * If the supplier returns {@code null}, traversal throws {@link IllegalStateException}.
+     *
+     * <p>Recursive access during initialization fails with {@link IllegalStateException},
+     * even if the supplier catches the exception. Later traversals rethrow the original
+     * initialization failure, including a checked exception or error. Only initialization
+     * is thread-safe.</p>
+     *
+     * <p>Chains of deferred iterators are resolved iteratively. A cycle through these
+     * iterators throws {@link IllegalStateException}. Cycles through arbitrary
+     * user iterators are unsupported.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LongIterator iter = LongIterator.defer(() -> LongIterator.of(1L, 2L, 3L));
-     * // The supplier is not invoked until iter.hasNext() or iter.nextLong() is called
+     * iter.hasNext();   // invokes the supplier and returns true
+     * iter.nextLong();   // 1
      * }</pre>
      *
-     * <p>The returned iterator initializes its source on its first traversal operation. Its access methods
-     * throw {@link IllegalStateException} if the supplier returns {@code null} or recursively accesses this
-     * iterator during initialization. The supplier is invoked at most once. Initialization exceptions and
-     * errors, including a checked exception the supplier throws without declaring it, are cached and rethrown as
-     * they are on every later access, even if the supplier catches a recursive-access failure.</p>
-     *
-     * <p>The supplier must return a valid source distinct from this deferred iterator and must not create
-     * a cycle through other delegating iterators. Returning this iterator directly throws a cached
-     * {@link IllegalStateException}; indirect delegation cycles are not detected.</p>
-     *
-     * @param iteratorSupplier a {@link Supplier} that provides the {@code LongIterator} when needed
-     * @return a lazily initialized {@code LongIterator} that delegates to the iterator provided by the supplier
-     * @throws IllegalArgumentException if {@code iteratorSupplier} is {@code null}.
+     * @param iteratorSupplier the supplier of the source iterator
+     * @return a lazily initialized {@code LongIterator}
+     * @throws IllegalArgumentException if {@code iteratorSupplier} is {@code null}
      */
     public static LongIterator defer(final Supplier<? extends LongIterator> iteratorSupplier) throws IllegalArgumentException {
         N.checkArgNotNull(iteratorSupplier, cs.iteratorSupplier);
 
-        // Capture only this clearable holder, not the factory itself in a synthetic final field.
-        final Holder<Supplier<? extends LongIterator>> supplierHolder = Holder.of(iteratorSupplier);
+        return new DeferredIterator(iteratorSupplier);
+    }
 
-        return new LongIterator() {
-            private LongIterator iter = null;
-            private volatile boolean isInitialized = false;
-            private boolean isInitializing = false;
-            private Throwable initializationFailure = null;
+    private static final class DeferredIterator extends LongIterator implements Forwarding {
+        private final DeferredSource<LongIterator> deferred;
 
-            @Override
-            public boolean hasNext() {
-                init();
+        DeferredIterator(final Supplier<? extends LongIterator> supplier) {
+            deferred = new DeferredSource<>(supplier);
+        }
 
-                return iter.hasNext();
-            }
+        @Override
+        DeferredSource<?> deferredSource() {
+            return deferred;
+        }
 
-            @Override
-            public long nextLong() {
-                init();
+        @Override
+        public LongIterator input() {
+            return deferred.peek();
+        }
 
-                return iter.nextLong();
-            }
+        @Override
+        public LongIterator prepareInput() {
+            return deferred.resolve(this);
+        }
 
-            @Override
-            public long[] toArray() {
-                init();
+        @Override
+        public boolean hasNext() {
+            return deferred.resolve(this).hasNext();
+        }
 
-                return iter.toArray();
-            }
+        @Override
+        public long nextLong() {
+            return deferred.resolve(this).nextLong();
+        }
 
-            @Override
-            public LongList toList() {
-                init();
+        @Override
+        public long[] toArray() {
+            return deferred.resolve(this).toArray();
+        }
 
-                return iter.toList();
-            }
+        @Override
+        public LongList toList() {
+            return deferred.resolve(this).toList();
+        }
 
-            @Override
-            public long count() {
-                init();
+        @Override
+        public long count() {
+            return deferred.resolve(this).count();
+        }
 
-                return iter.count();
-            }
+        @Override
+        long advanceBatch(final long limit) {
+            return Iterators.advanceBatch(deferred.resolve(this), limit);
+        }
 
-            @Override
-            public <E extends Exception> void foreachRemaining(final Throwables.LongConsumer<E> action) throws IllegalArgumentException, E {
-                N.checkArgNotNull(action, cs.action);
-                init();
-                iter.foreachRemaining(action);
-            }
+        @Override
+        public <E extends Exception> void foreachRemaining(final Throwables.LongConsumer<E> action) throws IllegalArgumentException, E {
+            N.checkArgNotNull(action, cs.action);
+            deferred.resolve(this).foreachRemaining(action);
+        }
 
-            @Override
-            public <E extends Exception> void foreachIndexed(final Throwables.IntLongConsumer<E> action)
-                    throws IllegalArgumentException, IllegalStateException, E {
-                N.checkArgNotNull(action, cs.action);
-                init();
-                iter.foreachIndexed(action);
-            }
-
-            /**
-             * @throws IllegalStateException if initialization of the deferred iterator returns {@code null} or recursively accesses this iterator
-             */
-            @SuppressWarnings("removal") // ThreadDeath: a fatal error, as VirtualMachineError
-            private void init() throws IllegalStateException {
-                if (!isInitialized) {
-                    synchronized (this) {
-                        if (!isInitialized) {
-                            if (isInitializing) {
-                                if (initializationFailure == null) {
-                                    initializationFailure = new IllegalStateException("Recursive initialization of deferred iterator");
-                                }
-
-                                throw (IllegalStateException) initializationFailure;
-                            }
-
-                            isInitializing = true;
-
-                            try {
-                                iter = supplierHolder.value().get();
-
-                                if (iter == this) {
-                                    throw new IllegalStateException("Iterator supplier returned the deferred iterator itself");
-                                }
-
-                                if (iter == null) {
-                                    throw new IllegalStateException("Iterator supplier returned null");
-                                }
-                            } catch (final Throwable e) { // review 2026-11-26: also cache a sneaky checked exception; catching only RuntimeException|Error left iter == null with no cached failure, so a 2nd call threw NPE
-                                if (initializationFailure == null) {
-                                    initializationFailure = e;
-                                } else if (e != initializationFailure) {
-                                    // The supplier caught the recursive-access failure and then failed otherwise (review
-                                    // 2026-11-27): the first failure stays the cached one, with the later one suppressed on
-                                    // it - except a fatal error, which is never buried: it is cached and thrown instead, with
-                                    // the earlier failure suppressed on it.
-                                    if (e instanceof VirtualMachineError || e instanceof ThreadDeath) {
-                                        try {
-                                            e.addSuppressed(initializationFailure);
-                                        } catch (final Throwable ignored) { //NOSONAR
-                                            // Recording context must not replace the fatal error, even if it runs out of memory.
-                                        }
-
-                                        initializationFailure = e;
-                                    } else if (!Arrays.asList(initializationFailure.getSuppressed()).contains(e)) {
-                                        initializationFailure.addSuppressed(e);
-                                    }
-                                }
-                            } finally {
-                                // A supplier can catch recursive-access failure and return a source.
-                                // Failed initialization never uses that source, so release its backing data.
-                                if (initializationFailure != null) {
-                                    iter = null;
-                                }
-
-                                supplierHolder.setValue(null);
-                                isInitializing = false;
-                                isInitialized = true;
-                            }
-                        }
-                    }
-                }
-
-                if (initializationFailure != null) {
-                    // review 2026-11-26: rethrow the cached failure as it is, including a sneaky checked exception.
-                    throw LongIterator.<RuntimeException> rethrowDeferredFailure(initializationFailure);
-                }
-            }
-        };
+        @Override
+        public <E extends Exception> void foreachIndexed(final Throwables.IntLongConsumer<E> action) throws IllegalArgumentException, IllegalStateException, E {
+            N.checkArgNotNull(action, cs.action);
+            deferred.resolve(this).foreachIndexed(action);
+        }
     }
 
     /**
-     * Rethrows a failure cached by a {@link #defer(Supplier)} iterator as it is: the same {@code RuntimeException},
-     * {@code Error} or checked exception (one the supplier threw without declaring it) instance.
-     *
-     * <p>The declared {@code RuntimeException} return only lets call sites write {@code throw rethrowDeferredFailure(t);};
-     * this method never returns normally.</p>
-     *
-     * @param <X> the type the caller pretends {@code failure} has; erased, so nothing is checked at run time
-     * @param failure the cached failure; must not be {@code null}
-     * @return never returns
-     * @throws X always - {@code failure} itself
-     */
-    @SuppressWarnings("unchecked")
-    private static <X extends Throwable> RuntimeException rethrowDeferredFailure(final Throwable failure) throws X {
-        // review 2026-11-26: same as StreamBase.rethrowCachedFailure (package-private in util.stream, so not reachable here).
-        throw (X) failure;
-    }
-
-    /**
-     * Creates an infinite {@code LongIterator} that generates values using the provided {@link LongSupplier}.
-     * The iterator's {@code hasNext()} always returns {@code true} and values are generated on demand.
+     * Returns an infinite iterator that calls {@code supplier} for each element.
+     * {@link #hasNext()} always returns {@code true}. Use {@link #limit(long)} before
+     * an operation such as {@link #toList()} that consumes all remaining elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongIterator randomLongs = LongIterator.generate(() -> ThreadLocalRandom.current().nextLong());
-     * // Generates random long values infinitely
+     * LongIterator iter = LongIterator.generate(() -> 1L);
+     * iter.limit(3).toList();   // [1, 1, 1]
      * }</pre>
      *
-     * @param supplier the {@link LongSupplier} used to generate values
-     * @return an infinite {@code LongIterator} that generates values using the supplier
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @param supplier the supplier of each element
+     * @return an infinite {@code LongIterator}
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}
+     * @see #generate(BooleanSupplier, LongSupplier)
      */
     public static LongIterator generate(final LongSupplier supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
@@ -517,24 +367,20 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Creates a {@code LongIterator} that generates values using the provided {@link LongSupplier}
-     * while the {@link BooleanSupplier} returns {@code true}.
-     * This allows for creating finite iterators with dynamic termination conditions.
+     * Returns an iterator that generates elements while {@code hasNext} returns {@code true}.
+     * The iterator caches a positive result until {@link #nextLong()} produces an element.
+     * A negative result permanently exhausts the iterator.
      *
-     * <p>The {@code hasNext} supplier is called at most once per element; its result is cached
-     * until {@code nextLong()} produces an element. Once {@code hasNext} has returned {@code false} the
-     * iterator is permanently exhausted: the condition is never re-evaluated, so the iterator does not
-     * resume even if the state it inspects changes later.</p>
+     * <p>If {@code supplier} throws, the next read retries it without repeating the
+     * availability test. Retry only if the supplier can safely run again. If it advanced
+     * its own source before failing, a loop that ignores the failure may never terminate.
+     * The corresponding {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer) BiIterator}
+     * and {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer) TriIterator}
+     * generators repeat the test after a failed output callback.</p>
      *
-     * <p><b>When {@code supplier} throws:</b> the answer of {@code hasNext} is cached until {@code nextLong()} has
-     * produced an element, so the next call asks {@code supplier} again for the same slot without consulting
-     * {@code hasNext} again. That suits a stateful {@code hasNext} combined with a supplier that fails transiently.
-     * It also means that a supplier which advances a source of its own and then throws leaves {@code hasNext()}
-     * reporting {@code true} although that source may be exhausted, and a caller that swallows the exception and
-     * loops on {@code hasNext()} may never terminate: the failure of such a supplier should not be retried. This
-     * differs from {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)} and
-     * {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)}, where a failing
-     * call consumes the slot and {@code hasNext} is asked again.</p>
+     * <p>Reading the iterator from its availability test throws {@link IllegalStateException}.
+     * The element supplier may call {@link #hasNext()} but a recursive read of the element
+     * throws {@code IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -546,10 +392,10 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
      * // Will generate: 0, 1, 2, 3, 4
      * }</pre>
      *
-     * @param hasNext a {@link BooleanSupplier} that determines if more elements are available
-     * @param supplier the {@link LongSupplier} used to generate values
-     * @return a {@code LongIterator} that generates values while {@code hasNext} returns {@code true}
-     * @throws IllegalArgumentException if any of {@code hasNext}, {@code supplier} is {@code null}.
+     * @param hasNext the condition for generating another element
+     * @param supplier the supplier of each element
+     * @return an iterator that generates elements on demand
+     * @throws IllegalArgumentException if {@code hasNext} or {@code supplier} is {@code null}
      */
     public static LongIterator generate(final BooleanSupplier hasNext, final LongSupplier supplier) throws IllegalArgumentException {
         N.checkArgNotNull(hasNext, cs.hasNext);
@@ -559,8 +405,8 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
         final class ConditionalGeneratorIterator extends LongIterator {
             private BooleanSupplier hasNextSupplier;
             private LongSupplier valueSupplier;
-            private boolean hasNextCached = false;
-            private boolean hasNextValue = false;
+            private boolean ready;
+            private boolean active;
 
             ConditionalGeneratorIterator(final BooleanSupplier hasNextSupplier, final LongSupplier valueSupplier) {
                 this.hasNextSupplier = hasNextSupplier;
@@ -569,34 +415,48 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
 
             @Override
             public boolean hasNext() {
-                if (!hasNextCached) {
-                    hasNextValue = hasNextSupplier.getAsBoolean();
-                    hasNextCached = true;
+                if (ready || hasNextSupplier == null) {
+                    return ready;
+                }
 
-                    if (!hasNextValue) {
+                checkSelection(active);
+                return probe();
+            }
+
+            private boolean probe() {
+                active = true;
+                try {
+                    ready = hasNextSupplier.getAsBoolean();
+                    if (!ready) {
                         hasNextSupplier = null;
                         valueSupplier = null;
                     }
+                    return ready;
+                } finally {
+                    active = false;
                 }
-                return hasNextValue;
             }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
             @Override
             public long nextLong() throws NoSuchElementException {
-                if (!hasNext()) {
+                if (!ready && !hasNext()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                // Clear the cached flag only after the supplier produces a value, so a transient failure
-                // from supplier.getAsLong() does not force a stateful hasNext predicate to run twice.
-                // (It used to be cleared first, which discarded the approved slot when the supplier threw.)
-                final long val = valueSupplier.getAsLong();
-                hasNextCached = false;
-                return val;
+                checkSelection(active);
+                return produce();
+            }
+
+            private long produce() {
+                // Preserve the approval if the value supplier fails and the caller retries.
+                active = true;
+                try {
+                    final long value = valueSupplier.getAsLong();
+                    ready = false;
+                    return value;
+                } finally {
+                    active = false;
+                }
             }
         }
 
@@ -604,20 +464,18 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Returns the next element as a boxed {@link Long}. This method is provided for compatibility
-     * with the {@link java.util.Iterator} interface but should be avoided in favor of
-     * {@link #nextLong()} for better performance.
+     * Returns the next {@code long} value boxed as a {@link Long}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LongIterator iter = LongIterator.of(1L, 2L);
-     * Long boxed = iter.next();          // returns 1L (boxed) — avoid this
-     * long primitive = iter.nextLong();  // returns 2L — prefer this
+     * Long boxed = iter.next();          // returns 1L (boxed)
+     * long primitive = iter.nextLong();  // returns 2L
      * }</pre>
      *
-     * @return the next long value as a boxed {@link Long}
-     * @throws NoSuchElementException if the iteration has no more elements
-     * @deprecated use {@link #nextLong()} instead to avoid boxing overhead
+     * @return the next boxed value
+     * @throws NoSuchElementException if no elements remain
+     * @deprecated Use {@link #nextLong()} to avoid boxing.
      */
     @Deprecated
     @Override
@@ -626,7 +484,7 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Returns the next long value in the iteration.
+     * Returns the next {@code long} value and advances the cursor.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -635,25 +493,43 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
      * long second = iter.nextLong();  // returns 2
      * }</pre>
      *
-     * @return the next long value
-     * @throws NoSuchElementException if the iteration has no more elements
+     * @return the next {@code long} value
+     * @throws NoSuchElementException if no elements remain
      */
     public abstract long nextLong() throws NoSuchElementException;
 
+    @Override
+    long advanceBatch(final long limit) {
+        if (!hasNext()) {
+            return 0;
+        }
+
+        nextLong();
+        return 1;
+    }
+
     /**
-     * Returns a new {@code LongIterator} that skips the first {@code n} elements.
-     * If {@code n} is greater than the number of remaining elements, all elements are skipped.
+     * Returns a lazy view that skips up to {@code n} remaining elements.
+     * The skip starts on the first traversal of the view, including a call to {@link #hasNext()}.
+     * If fewer than {@code n} elements remain, the skip consumes them all.
+     *
+     * <p>If a source read fails, the next traversal resumes the unfinished skip. Completed
+     * skips and any side effects of the failed read are preserved. Traversing the view
+     * recursively during the skip throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongIterator iter = LongIterator.of(1L, 2L, 3L, 4L, 5L).skip(2);
-     * // Will iterate over: 3, 4, 5
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * LongIterator skipped = iter.skip(1);
+     * skipped.nextLong();   // 2
+     * iter.nextLong();   // 3
      * }</pre>
      *
-     * @param n the number of elements to skip; must be non-negative
-     * @return this iterator unchanged if {@code n == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code LongIterator}
-     *         with the first {@code n} elements skipped
-     * @throws IllegalArgumentException if {@code n} is negative.
+     * @param n the number of elements to skip
+     * @return this iterator if {@code n == 0} or this iterator is {@link #EMPTY}, otherwise a view
+     *         that skips the requested elements
+     * @throws IllegalArgumentException if {@code n} is negative
+     * @see #limit(long)
      */
     public LongIterator skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
@@ -662,159 +538,228 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
             return this;
         }
 
-        final LongIterator iter = this;
+        return new SkippedIterator(this, n);
+    }
 
-        return new LongIterator() {
-            private long remaining = n;
+    private static final class SkippedIterator extends LongIterator implements Skip {
+        private LongIterator iter;
+        private long offset;
 
-            private boolean skipRemaining() {
-                while (remaining > 0) {
-                    if (!iter.hasNext()) {
-                        // Latch the skip once the source runs out (as r148 did): a source that reports more
-                        // elements later is not skipped again. Progress made before a throwing next() is kept.
-                        remaining = 0;
-                        return false;
-                    }
+        SkippedIterator(final LongIterator iter, final long offset) {
+            this.iter = iter;
+            this.offset = offset;
+        }
 
-                    iter.nextLong();
-                    remaining--;
-                }
+        @Override
+        public LongIterator input() {
+            return iter;
+        }
 
-                return true;
+        @Override
+        public long offset() {
+            return offset;
+        }
+
+        @Override
+        public void updateOffset(final long offset) {
+            this.offset = offset;
+            iter = Skip.afterOffset(iter, offset);
+        }
+
+        @Override
+        long advanceBatch(final long limit) {
+            return skipRemaining() ? Iterators.advanceBatch(iter, limit) : 0;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return skipRemaining() && iter.hasNext();
+        }
+
+        /**
+         * {@inheritDoc}
+         * @throws NoSuchElementException if this iterator has no remaining element
+         */
+        @Override
+        public long nextLong() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
             }
 
-            @Override
-            public boolean hasNext() {
-                return skipRemaining() && iter.hasNext();
+            return iter.nextLong();
+        }
+
+        @Override
+        public long[] toArray() {
+            if (!skipRemaining()) {
+                return N.EMPTY_LONG_ARRAY;
             }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public long nextLong() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+            return iter.toArray();
+        }
 
-                return iter.nextLong();
+        @Override
+        public LongList toList() {
+            if (!skipRemaining()) {
+                return new LongList();
             }
 
-            @Override
-            public long[] toArray() {
-                if (!skipRemaining()) {
-                    return N.EMPTY_LONG_ARRAY;
-                }
+            return iter.toList();
+        }
 
-                return iter.toArray();
+        @Override
+        public long count() {
+            if (!skipRemaining()) {
+                return 0;
             }
 
-            @Override
-            public LongList toList() {
-                if (!skipRemaining()) {
-                    return new LongList();
-                }
+            return iter.count();
+        }
 
-                return iter.toList();
+        @Override
+        public <E extends Exception> void foreachRemaining(final Throwables.LongConsumer<E> action) throws IllegalArgumentException, E {
+            N.checkArgNotNull(action, cs.action);
+
+            if (skipRemaining()) {
+                iter.foreachRemaining(action);
             }
+        }
 
-            @Override
-            public long count() {
-                if (!skipRemaining()) {
-                    return 0;
-                }
+        @Override
+        public <E extends Exception> void foreachIndexed(final Throwables.IntLongConsumer<E> action) throws IllegalArgumentException, IllegalStateException, E {
+            N.checkArgNotNull(action, cs.action);
 
-                return iter.count();
+            if (skipRemaining()) {
+                iter.foreachIndexed(action);
             }
-
-            @Override
-            public <E extends Exception> void foreachRemaining(final Throwables.LongConsumer<E> action) throws IllegalArgumentException, E {
-                N.checkArgNotNull(action, cs.action);
-
-                if (skipRemaining()) {
-                    iter.foreachRemaining(action);
-                }
-            }
-
-            @Override
-            public <E extends Exception> void foreachIndexed(final Throwables.IntLongConsumer<E> action)
-                    throws IllegalArgumentException, IllegalStateException, E {
-                N.checkArgNotNull(action, cs.action);
-
-                if (skipRemaining()) {
-                    iter.foreachIndexed(action);
-                }
-            }
-        };
+        }
     }
 
     /**
-     * Returns a new {@code LongIterator} that will iterate over at most {@code count} elements.
-     * If {@code count} is 0, an empty iterator is returned. If {@code count} is greater than the
-     * number of remaining elements, all remaining elements are included.
+     * Returns a lazy view of at most the next {@code count} elements.
+     * If fewer elements remain, the view yields all of them.
+     * A limit of zero returns an empty iterator without reading the source.
+     *
+     * <p>Each read reserves a position before calling the source. A bulk read may reserve
+     * a whole batch. Unused positions become available again even if the read fails.
+     * A delivered element counts toward the limit even if a downstream action or mapper
+     * throws. Derived views share the remaining allowance.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongIterator iter = LongIterator.of(1L, 2L, 3L, 4L, 5L).limit(3);
-     * // Will iterate over: 1, 2, 3
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * iter.limit(2).toList();   // [1, 2]
+     * iter.nextLong();   // 3
      * }</pre>
      *
-     * @param count the maximum number of elements to iterate over; must be non-negative
-     * @return {@link #EMPTY} if {@code count == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code LongIterator}
-     *         limited to at most {@code count} elements
-     * @throws IllegalArgumentException if {@code count} is negative.
+     * @param count the maximum number of elements to return
+     * @return a view of at most {@code count} elements, or an empty iterator if {@code count == 0}
+     * @throws IllegalArgumentException if {@code count} is negative
+     * @see #skip(long)
      */
     public LongIterator limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0 || this == EMPTY) {
-            return LongIterator.EMPTY;
+        return count == 0 || this == EMPTY ? EMPTY : new LimitedIterator(this, count);
+    }
+
+    private static final class LimitedIterator extends LongIterator implements Limit<LongIterator> {
+        private LongIterator iter;
+        private long offset;
+        private long remaining;
+
+        LimitedIterator(final LongIterator iter, final long remaining) {
+            this.iter = iter;
+            offset = Skip.initialOffset(iter);
+            this.remaining = remaining;
         }
 
-        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
-        final class LimitIterator extends LongIterator {
-            private LongIterator iter;
-            private long cnt;
+        @Override
+        public LongIterator input() {
+            return iter;
+        }
 
-            LimitIterator(final LongIterator iter, final long cnt) {
-                this.iter = iter;
-                this.cnt = cnt;
+        @Override
+        public long offset() {
+            return offset;
+        }
+
+        @Override
+        public void updateOffset(final long offset) {
+            this.offset = offset;
+            iter = Skip.afterOffset(iter, offset);
+        }
+
+        @Override
+        public LimitedIterator parentLimit() {
+            return iter instanceof LimitedIterator parent ? parent : null;
+        }
+
+        @Override
+        public long remaining() {
+            return remaining;
+        }
+
+        @Override
+        public void adjust(final long count, final int reservations) {
+            offset -= reservations;
+            remaining -= count;
+
+            if (remaining == 0 && offset == READY) {
+                iter = null;
             }
+        }
 
-            @Override
-            public boolean hasNext() {
-                return cnt > 0 && iter.hasNext();
-            }
+        @Override
+        long advanceBatch(final long limit) {
+            return advanceLimited(limit);
+        }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public long nextLong() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+        @Override
+        public long count() {
+            return countLimited();
+        }
 
-                final long result = iter.nextLong();
-                if (--cnt == 0) {
-                    iter = null;
-                }
+        @Override
+        public boolean hasNext() {
+            return hasNextLimited();
+        }
+
+        @Override
+        public long nextLong() {
+            final LongIterator source = requireRead(true);
+            boolean delivered = false;
+            try {
+                final long result = source.nextLong();
+                delivered = true;
                 return result;
+            } finally {
+                finishRead(delivered ? 1 : 0);
             }
         }
 
-        return new LimitIterator(this, count);
+        @Override
+        public LongList toList() {
+            // Check remaining == 0 and reserve up to 'remaining' slots while resolving any deferred factory, consistent with countLimited().
+            if (currentInput(remaining) == null) {
+                return new LongList();
+            }
+
+            return super.toList();
+        }
     }
 
     /**
-     * Returns a new {@code LongIterator} that only includes elements satisfying the given predicate.
-     * Elements that do not match the predicate are skipped.
+     * Returns a lazy view of the remaining elements that satisfy {@code predicate}.
+     * Calling {@link #hasNext()} on the view can advance the source and buffer the next match.
+     * If the predicate throws, the element being tested has already been consumed.
      *
-     * <p>Exhaustion is latched: once {@code hasNext()} of the returned iterator has returned {@code false},
-     * it stays exhausted and this iterator is not polled again, even if this iterator would later yield
-     * more elements (for example a wrapped queue-backed iterator that is refilled after it ran dry).</p>
+     * <p>Once the view reports no more elements, it stays exhausted even if the source
+     * later has more elements.</p>
+     *
+     * <p>Chained filters test each candidate in order. Each view buffers its own match,
+     * and the traversal stack stays bounded even for long chains. Reading the view
+     * recursively during selection throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -823,9 +768,9 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
      * // Will iterate over: 2, 4
      * }</pre>
      *
-     * @param predicate the predicate used to test each element
-     * @return {@link #EMPTY} if this iterator is {@link #EMPTY}, otherwise a new {@code LongIterator} containing only elements that satisfy the predicate
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the condition to test for each element
+     * @return a view of the matching elements
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      */
     public LongIterator filter(final LongPredicate predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -834,78 +779,120 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
             return EMPTY;
         }
 
-        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
-        final class FilterIterator extends LongIterator {
-            private LongIterator iter;
-            private LongPredicate pred;
-            private boolean hasNext = false;
-            private boolean exhausted = false;
-            private long next = 0;
-
-            FilterIterator(final LongIterator iter, final LongPredicate pred) {
-                this.iter = iter;
-                this.pred = pred;
-            }
-
-            @Override
-            public boolean hasNext() {
-                if (!hasNext && !exhausted) {
-                    while (iter.hasNext()) {
-                        next = iter.nextLong();
-
-                        if (pred.test(next)) {
-                            hasNext = true;
-                            break;
-                        }
-                    }
-
-                    // Latch exhaustion and release upstream references once the source runs dry.
-                    if (!hasNext) {
-                        exhausted = true;
-                        iter = null;
-                        pred = null;
-                    }
-                }
-
-                return hasNext;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public long nextLong() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNext = false;
-
-                return next;
-            }
-        }
-
         return new FilterIterator(this, predicate);
     }
 
+    // Static nested class avoids a synthetic this$0 reference to the enclosing iterator,
+    // allowing cleared iter/pred fields to release upstream iterators for GC on exhaustion.
+    private static final class FilterIterator extends LongIterator implements FilterStage {
+        private final byte depth;
+        private LongIterator iter;
+        private LongPredicate pred;
+        private byte state;
+        private long next;
+
+        FilterIterator(final LongIterator iter, final LongPredicate pred) {
+            depth = FilterStage.depthAfter(iter);
+            this.iter = iter;
+            this.pred = pred;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (state == BUFFERED || iter == null) {
+                return state == BUFFERED;
+            }
+
+            if (depth > MAX_DIRECT_DEPTH) {
+                return seekFiltered(this);
+            }
+
+            beginSelection();
+            return select(false);
+        }
+
+        @Override
+        public boolean select(final boolean single) {
+            try {
+                while (single || iter.hasNext()) {
+                    final long value = iter.nextLong();
+                    if (pred.test(value)) {
+                        next = value;
+                        state = BUFFERED;
+                        return true;
+                    }
+
+                    if (single) {
+                        state = UNBUFFERED;
+                        return false;
+                    }
+                }
+
+                iter = null;
+                pred = null;
+                state = UNBUFFERED;
+                return false;
+            } catch (final Throwable failure) {
+                state = UNBUFFERED;
+                throw failure;
+            }
+        }
+
+        @Override
+        public byte depth() {
+            return depth;
+        }
+
+        @Override
+        public Iterator<?> beginSelection() {
+            if (state == BUFFERED) {
+                return this;
+            }
+
+            checkSelection(state == SELECTING);
+            state = SELECTING;
+            return iter;
+        }
+
+        @Override
+        public void cancelSelection(final boolean exhausted) {
+            if (exhausted) {
+                iter = null;
+                pred = null;
+            }
+            state = UNBUFFERED;
+        }
+
+        /**
+         * {@inheritDoc}
+         * @throws NoSuchElementException if this iterator has no remaining element
+         */
+        @Override
+        public long nextLong() throws NoSuchElementException {
+            if (state != BUFFERED && !hasNext()) {
+                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            state = UNBUFFERED;
+
+            return next;
+        }
+    }
+
     /**
-     * Converts the remaining elements to a {@code long} array.
-     *
-     * <p>This method consumes the iterator. After calling this method, the iterator
-     * will be empty ({@code hasNext()} returns {@code false}). If the iterator is already
-     * empty, returns an empty array.</p>
+     * Consumes the remaining elements and returns them in iteration order
+     * as a {@code long[]}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * long[] array = LongIterator.of(1L, 2L, 3L, 4L, 5L).toArray();
-     * // array = [1, 2, 3, 4, 5]
-     *
-     * // Empty iterator returns empty array
-     * long[] empty = LongIterator.empty().toArray();   // empty.length == 0
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * iter.nextLong();   // 1
+     * long[] rest = iter.toArray();   // [2, 3]
      * }</pre>
      *
-     * @return a {@code long} array containing all remaining elements; an empty array if there are none
+     * @return an array of the remaining elements, or an empty array if none remain
+     * @throws ArithmeticException if the known result size exceeds the maximum supported array length
+     * @see #toList()
      */
     @SuppressWarnings("deprecation")
     public long[] toArray() {
@@ -913,48 +900,48 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Converts the remaining elements to a {@link LongList}.
-     *
-     * <p>This method consumes the iterator. After calling this method, the iterator
-     * will be empty ({@code hasNext()} returns {@code false}). If the iterator is already
-     * empty, returns an empty {@link LongList}.</p>
+     * Consumes the remaining elements and collects them into a mutable {@link LongList}
+     * in iteration order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongList list = LongIterator.of(1L, 2L, 3L, 4L, 5L).toList();
-     * // list contains [1, 2, 3, 4, 5]
-     *
-     * // Empty iterator returns empty list
-     * LongList empty = LongIterator.empty().toList();   // empty.size() == 0
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * LongList values = iter.toList();   // [1, 2, 3]
+     * iter.hasNext();   // false
      * }</pre>
      *
-     * @return a {@link LongList} containing all remaining elements; an empty list if there are none
+     * @return a mutable list of the remaining elements, or an empty list if none remain
+     * @throws ArithmeticException if the known result size exceeds the maximum supported array length
+     * @see #toArray()
      */
     public LongList toList() {
-        final LongList list = new LongList();
-
-        while (hasNext()) {
-            list.add(nextLong());
+        if (!hasNext()) {
+            return new LongList();
         }
+
+        final long remaining = remainingForCopy();
+        final LongList list = remaining < 0 ? new LongList() : new LongList(N.checkedResultSize(remaining));
+
+        do {
+            list.add(nextLong());
+        } while (hasNext());
 
         return list;
     }
 
     /**
-     * Returns the number of remaining elements in this iterator.
-     * This method consumes all remaining elements without boxing overhead.
-     *
-     * <p><b>Warning:</b> This method consumes the iterator. After calling this method,
-     * the iterator will be exhausted and {@link #hasNext()} will return {@code false}.</p>
+     * Counts and consumes the remaining elements without boxing them.
+     * On normal completion, the cursor is at the end of the iteration.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LongIterator iter = LongIterator.of(1L, 2L, 3L);
-     * iter.nextLong();                 // skips first element
-     * long remaining = iter.count();   // 2
+     * iter.nextLong();   // 1
+     * iter.count();     // 2
+     * iter.hasNext();   // false
      * }</pre>
      *
-     * @return the number of remaining elements; {@code 0} if the iterator is already exhausted
+     * @return the number of remaining elements, or {@code 0} if none remain
      */
     @Beta
     @Override
@@ -970,13 +957,11 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Converts this iterator to a {@link LongStream}.
-     * The stream is sequential and consumes elements from this iterator as needed.
+     * Returns a {@link LongStream} over the remaining elements.
      *
-     * <p>The stream shares this iterator's traversal position and consumes elements as needed.
-     * Operations that consume all remaining elements exhaust this iterator; short-circuiting
-     * operations may leave elements unconsumed. Do not access this iterator independently
-     * while the stream is consuming it.</p>
+     * <p>The stream shares this iterator's cursor and reads elements as needed.
+     * A short-circuiting operation may leave elements unconsumed. Avoid using this
+     * iterator independently while traversing the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -984,22 +969,25 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
      * // sum is 6
      * }</pre>
      *
-     * @return a {@link LongStream} backed by this iterator
+     * @return a stream backed by this iterator
      */
     public LongStream stream() {
         return LongStream.of(this);
     }
 
     /**
-     * Returns an iterator that pairs each remaining element with its zero-based index.
+     * Returns a lazy view that pairs each remaining element with a zero-based index.
+     * Equivalent to {@link #indexed(long) indexed(0)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjIterator<IndexedLong> iter = LongIterator.of(10L, 20L, 30L).indexed();
-     * // Produces: [0]=10, [1]=20, [2]=30
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * ObjIterator<IndexedLong> indexed = iter.indexed();
+     * indexed.next().index();   // 0
      * }</pre>
      *
-     * @return an {@link ObjIterator} of {@link IndexedLong} objects with indices starting at 0
+     * @return an {@link ObjIterator} of {@link IndexedLong} values starting at index zero
+     * @see #indexed(long)
      */
     @Beta
     public ObjIterator<IndexedLong> indexed() {
@@ -1007,20 +995,24 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Returns an iterator that pairs each remaining element with its index,
-     * with indices starting from the specified {@code startIndex}.
+     * Returns a lazy view that pairs each remaining element with its index.
+     * The first index is {@code startIndex}. Each subsequent index increases by one.
+     *
+     * <p>Skipping and counting advance the index without creating discarded pairs.
+     * Traversal throws {@link ArithmeticException} if another element would require
+     * an index greater than {@link Long#MAX_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjIterator<IndexedLong> iter = LongIterator.of(10L, 20L, 30L).indexed(5);
-     * // Produces: [5]=10, [6]=20, [7]=30
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * ObjIterator<IndexedLong> indexed = iter.indexed(10);
+     * indexed.next().index();   // 10
      * }</pre>
      *
-     * <p>The returned iterator throws {@link ArithmeticException} when traversal would assign an index greater than {@link Long#MAX_VALUE}.</p>
-     *
-     * @param startIndex the starting index value; must be non-negative
-     * @return an {@link ObjIterator} of {@link IndexedLong} objects with indices starting at {@code startIndex}
-     * @throws IllegalArgumentException if {@code startIndex} is negative.
+     * @param startIndex the index of the first remaining element
+     * @return an {@link ObjIterator} of {@link IndexedLong} values starting at {@code startIndex}
+     * @throws IllegalArgumentException if {@code startIndex} is negative
+     * @see #indexed()
      */
     @Beta
     public ObjIterator<IndexedLong> indexed(final long startIndex) throws IllegalArgumentException {
@@ -1030,60 +1022,27 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
             return ObjIterator.empty();
         }
 
-        final LongIterator iter = this;
-
-        return new ObjIterator<>() {
-            private long idx = startIndex;
-            private boolean indexOverflow;
-
+        return new Iterators.IndexedIterator<>(this, startIndex) {
             @Override
-            public boolean hasNext() {
-                return iter.hasNext();
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if the source iterator has no remaining element
-             * @throws ArithmeticException if an element remains after index {@link Long#MAX_VALUE} has already been assigned
-             */
-            @Override
-            public IndexedLong next() throws NoSuchElementException, ArithmeticException {
-                if (indexOverflow) {
-                    if (!iter.hasNext()) {
-                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    throw new ArithmeticException("long overflow");
-                }
-
-                final long value = iter.nextLong();
-                final long currentIndex = idx;
-
-                if (idx == Long.MAX_VALUE) {
-                    indexOverflow = true;
-                } else {
-                    idx++;
-                }
-
-                return IndexedLong.of(value, currentIndex);
+            IndexedLong readIndexed() {
+                return IndexedLong.of(source.nextLong(), claimIndex());
             }
         };
     }
 
     /**
-     * Performs the given action for each remaining element, boxing each {@code long} to a {@link Long}.
-     * This method is provided for compatibility with the {@link java.util.Iterator} interface but
-     * should be avoided in favor of {@link #foreachRemaining(Throwables.LongConsumer)} for better performance.
+     * Applies {@code action} to each remaining element, boxing each {@code long} value
+     * as a {@link Long}. Traversal stops when the iterator is exhausted or the action throws.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LongIterator iter = LongIterator.of(1L, 2L, 3L);
-     * iter.forEachRemaining(value -> System.out.println(value));   // Boxes each long — avoid this
+     * iter.forEachRemaining(System.out::println);   // boxes each value
      * }</pre>
      *
-     * @param action the action to be performed for each element
-     * @throws NullPointerException if {@code action} is {@code null}, as specified by {@link java.util.Iterator#forEachRemaining(java.util.function.Consumer)}.
-     * @deprecated use {@link #foreachRemaining(Throwables.LongConsumer)} instead to avoid boxing overhead
+     * @param action the action to perform on each remaining element
+     * @throws NullPointerException if {@code action} is {@code null}
+     * @deprecated Use {@link #foreachRemaining(Throwables.LongConsumer)} to avoid boxing.
      */
     @Deprecated
     @Override
@@ -1094,19 +1053,21 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Performs the given action for each remaining element without boxing overhead.
-     * The action is performed in the order of iteration.
+     * Applies {@code action} to each remaining element without boxing it.
+     * Traversal stops when the iterator is exhausted or the action throws. If the action
+     * throws, the element passed to it has already been consumed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongIterator.of(1L, 2L, 3L).foreachRemaining(System.out::println);
-     * // Prints: 1, 2, 3
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * iter.foreachRemaining(System.out::println);
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the action to be performed for each element
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on each remaining element
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws E if the action throws an exception
+     * @see #foreachIndexed(Throwables.IntLongConsumer)
      */
     public <E extends Exception> void foreachRemaining(final Throwables.LongConsumer<E> action) throws IllegalArgumentException, E {
         N.checkArgNotNull(action, cs.action);//NOSONAR
@@ -1117,28 +1078,24 @@ public abstract class LongIterator extends ImmutableIterator<Long> {
     }
 
     /**
-     * Performs the given action for each remaining element, providing both the element's index
-     * and value. The index starts from 0 and increments for each element.
-     *
-     * <p>This method consumes the iterator. After calling this method, the iterator
-     * will be empty ({@code hasNext()} returns {@code false}).</p>
+     * Applies {@code action} to the index and value of each remaining element.
+     * The first remaining element has index zero, even if earlier elements have been consumed.
+     * Traversal stops when the iterator is exhausted or the action throws.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongIterator.of(10L, 20L, 30L).foreachIndexed((index, value) ->
-     *     System.out.println("Index: " + index + ", Value: " + value));
-     * // Prints:
-     * // Index: 0, Value: 10
-     * // Index: 1, Value: 20
-     * // Index: 2, Value: 30
+     * LongIterator iter = LongIterator.of(1L, 2L, 3L);
+     * iter.nextLong();   // 1
+     * iter.foreachIndexed((index, value) -> System.out.println(index + "=" + value));
+     * // Prints 0=2 and 1=3 on separate lines.
      * }</pre>
      *
-     * @param <E> the type of exception that the action may throw
-     * @param action the action to be performed for each element, accepting index and value
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
-     * @throws IllegalStateException if elements remain after the zero-based index has reached
-     *         {@link Integer#MAX_VALUE}, i.e. the index would overflow
-     * @throws E if {@code action} throws while processing a remaining element and its index
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on each index and value
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws IllegalStateException if a remaining element would require an index greater than {@link Integer#MAX_VALUE}
+     * @throws E if the action throws an exception
+     * @see #foreachRemaining(Throwables.LongConsumer)
      */
     public <E extends Exception> void foreachIndexed(final Throwables.IntLongConsumer<E> action) throws IllegalArgumentException, IllegalStateException, E {
         N.checkArgNotNull(action, cs.action);

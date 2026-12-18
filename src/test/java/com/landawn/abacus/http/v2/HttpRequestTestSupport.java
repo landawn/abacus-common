@@ -18,26 +18,54 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
 
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.http.HttpMethod;
 import com.sun.net.httpserver.HttpServer;
 
 public abstract class HttpRequestTestSupport extends TestBase {
 
-    protected static final HttpServer SHARED_TEST_SERVER = startSharedTestServer();
-    protected static final String SHARED_TEST_SERVER_URL = localUrl(SHARED_TEST_SERVER);
-    protected static final String TEST_URL = SHARED_TEST_SERVER_URL + "get";
-    protected static final String POST_URL = SHARED_TEST_SERVER_URL + "post";
-    protected static final String PUT_URL = SHARED_TEST_SERVER_URL + "put";
-    protected static final String PATCH_URL = SHARED_TEST_SERVER_URL + "patch";
-    protected static final String DELETE_URL = SHARED_TEST_SERVER_URL + "delete";
+    private static HttpServer sharedServer;
+    private static int activeClasses;
 
-    protected final String testUrl = TEST_URL;
-    protected final URI testUri = URI.create(testUrl);
-    protected final HttpClient mockHttpClient = HttpClient.newHttpClient();
+    protected static String TEST_URL;
+    protected static String POST_URL;
+    protected static String PUT_URL;
+    protected static String PATCH_URL;
+    protected static String DELETE_URL;
 
-    static {
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> SHARED_TEST_SERVER.stop(0), "http-v2-shared-test-server-stop"));
+    protected static String testUrl;
+    protected static URI testUri;
+
+    // HttpServer has a non-daemon dispatcher, so waiting for a shutdown hook can keep a launcher alive.
+    // Parallel subclasses may still be using the server when another class finishes.
+    @BeforeAll
+    static synchronized void acquireSharedServer() throws IOException {
+        if (sharedServer == null) {
+            sharedServer = startSharedTestServer();
+            final String base = localUrl(sharedServer);
+            TEST_URL = base + "get";
+            POST_URL = base + "post";
+            PUT_URL = base + "put";
+            PATCH_URL = base + "patch";
+            DELETE_URL = base + "delete";
+            // PER_CLASS test instances are constructed before @BeforeAll. Bind both aliases
+            // to the current server here so a restarted server cannot leave a stale address.
+            testUrl = TEST_URL;
+            testUri = URI.create(TEST_URL);
+        }
+
+        activeClasses++;
+    }
+
+    @AfterAll
+    static synchronized void releaseSharedServer() {
+        if (sharedServer != null && --activeClasses == 0) {
+            sharedServer.stop(0);
+            sharedServer = null;
+        }
     }
 
     public static class TestBean {
@@ -72,6 +100,8 @@ public abstract class HttpRequestTestSupport extends TestBase {
     protected static HttpRequest newOwnedAsyncInputStreamRequest(final HttpClient ownedClient, final InputStream delegate) {
         final HttpResponse<InputStream> response = mock(HttpResponse.class);
         when(response.body()).thenReturn(delegate);
+        when(response.statusCode()).thenReturn(200);
+        when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of(), (name, value) -> true));
         when(ownedClient.sendAsync(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class)))
                 .thenReturn((CompletableFuture) CompletableFuture.completedFuture(response));
 
@@ -94,38 +124,34 @@ public abstract class HttpRequestTestSupport extends TestBase {
         return server;
     }
 
-    protected static HttpServer startSharedTestServer() {
-        try {
-            final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    private static HttpServer startSharedTestServer() throws IOException {
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
 
-            server.createContext("/", exchange -> {
-                final String requestMethod = exchange.getRequestMethod();
-                exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
-                exchange.getResponseHeaders().set("X-Request-Method", requestMethod);
+        server.createContext("/", exchange -> {
+            final String requestMethod = exchange.getRequestMethod();
+            exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
+            exchange.getResponseHeaders().set("X-Request-Method", requestMethod);
 
-                try (InputStream requestBody = exchange.getRequestBody()) {
-                    requestBody.transferTo(OutputStream.nullOutputStream());
-                }
+            try (InputStream requestBody = exchange.getRequestBody()) {
+                requestBody.transferTo(OutputStream.nullOutputStream());
+            }
 
-                if (HttpMethod.HEAD.name().equals(requestMethod)) {
-                    exchange.sendResponseHeaders(200, -1);
-                    exchange.close();
-                    return;
-                }
+            if (HttpMethod.HEAD.name().equals(requestMethod)) {
+                exchange.sendResponseHeaders(200, -1);
+                exchange.close();
+                return;
+            }
 
-                final byte[] responseBody = (requestMethod + " response").getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(200, responseBody.length);
+            final byte[] responseBody = (requestMethod + " response").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, responseBody.length);
 
-                try (OutputStream outputStream = exchange.getResponseBody()) {
-                    outputStream.write(responseBody);
-                }
-            });
+            try (OutputStream outputStream = exchange.getResponseBody()) {
+                outputStream.write(responseBody);
+            }
+        });
 
-            server.start();
-            return server;
-        } catch (final IOException e) {
-            throw new ExceptionInInitializerError(e);
-        }
+        server.start();
+        return server;
     }
 
     protected static HttpServer startLocalServer(final String body) throws Exception {

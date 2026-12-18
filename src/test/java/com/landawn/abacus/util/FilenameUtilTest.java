@@ -22,6 +22,33 @@ import com.landawn.abacus.TestBase;
 public class FilenameUtilTest extends TestBase {
 
     @Test
+    public void normalizationReusesCleanPathsAndCanRemoveAnEarlierSegment() {
+        for (final String path : new String[] { "/", "C:/", "C:archive.bin", "//host/share/dir", "~user/.settings", ".git/file.txt" }) {
+            assertSame(path, FilenameUtil.normalize(path, true));
+            assertSame(path, FilenameUtil.normalizeNoEndSeparator(path, true));
+            final String windows = path.replace('/', '\\');
+            assertSame(windows, FilenameUtil.normalize(windows, false));
+            assertSame(windows, FilenameUtil.normalizeNoEndSeparator(windows, false));
+        }
+
+        assertEquals("C:archive.bin", FilenameUtil.normalize("C:dir/../archive.bin", true));
+        assertEquals("//host/share/x", FilenameUtil.normalize("//host/share/dir//../x", true));
+        assertEquals("~user/", FilenameUtil.normalizeNoEndSeparator("~user", true));
+        assertEquals("a/.settings", FilenameUtil.normalizeNoEndSeparator("a/.settings/", true));
+        assertEquals("a/.settings/", FilenameUtil.normalize("a/.settings/.", true));
+        assertNull(FilenameUtil.normalize("C:dir/../..", true));
+    }
+
+    @Test
+    public void extensionChecksHandleCompactCopiesAndDottedDirectories() {
+        assertEquals("file", FilenameUtil.getBaseName("root.v2/dir\\file"));
+        assertEquals("file.old", FilenameUtil.getBaseName("root.v2/dir\\file.old."));
+        assertEquals("", FilenameUtil.getBaseName("root.v2/.env"));
+        assertFalse(FilenameUtil.isExtension("file.csv", Collections.nCopies(1_000_000, "txt")));
+        assertTrue(FilenameUtil.isExtension("file.csv", Collections.nCopies(1_000_000, "csv")));
+    }
+
+    @Test
     public void testEmptyStringHandling() {
         String empty = "";
         assertEquals("", FilenameUtil.normalize(empty));
@@ -442,6 +469,9 @@ public class FilenameUtilTest extends TestBase {
 
     @Test
     public void testIsExtensionNoMatch() {
+        assertFalse(FilenameUtil.isExtension("file.atxt", "txt"));
+        assertFalse(FilenameUtil.isExtension("file.tar.gz", new String[] { "tar.gz", "z" }));
+        assertTrue(FilenameUtil.isExtension("file.tar.gz", Arrays.asList("tar.gz", "gz")));
         assertFalse(FilenameUtil.isExtension("a.txt", new String[] { "doc", "pdf" }));
         assertTrue(FilenameUtil.isExtension("a.txt", new String[] { "doc", "txt" }));
     }
@@ -504,6 +534,22 @@ public class FilenameUtilTest extends TestBase {
         assertArrayEquals(new String[] { "file", "?", ".txt" }, FilenameUtil.splitOnTokens("file?.txt"));
         assertArrayEquals(new String[] { "a", "*", "b" }, FilenameUtil.splitOnTokens("a**b"));
         assertArrayEquals(new String[] { "a", "*", "?", "*", "b" }, FilenameUtil.splitOnTokens("a*?*b"));
+    }
+
+    @Test
+    public void testWildcardFinalStarAnchorsFixedWidthSuffix() {
+        final String repeated = "a".repeat(4096);
+        final String filename = "prefix" + repeated + repeated + "XY.txt";
+        assertTrue(FilenameUtil.wildcardMatch(filename, "p*fi?***" + repeated + "??.txt"));
+        assertFalse(FilenameUtil.wildcardMatch(filename, "p*fi?***" + repeated + "b?.txt"));
+        assertFalse(FilenameUtil.wildcardMatch("abc", "ab*bc"));
+        assertTrue(FilenameUtil.wildcardMatch("abc", "ab*?"));
+        assertFalse(FilenameUtil.wildcardMatch("abc", "ab*??"));
+
+        // Deseret letters fold as code points, while '?' still consumes a single UTF-16 unit.
+        final String suffix = "\uD801\uDC00.txt";
+        assertTrue(FilenameUtil.wildcardMatch("x\uD801\uDC28.TXT", "***?" + suffix, IOCase.INSENSITIVE));
+        assertFalse(FilenameUtil.wildcardMatch("x\uD801\uDC28.TXT", "***??" + suffix, IOCase.INSENSITIVE));
     }
 
     @Test

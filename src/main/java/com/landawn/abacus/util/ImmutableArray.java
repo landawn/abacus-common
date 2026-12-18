@@ -591,8 +591,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      */
     @Beta
     public <E extends Exception> void foreach(final Throwables.Consumer<? super T, E> consumer) throws IllegalArgumentException, E {
-        N.checkArgNotNull(consumer, cs.consumer); // NOSONAR
-        // NOSONAR
+        N.checkArgNotNull(consumer, cs.consumer);
 
         for (int i = 0; i < length; i++) {
             consumer.accept(elements[i]);
@@ -623,8 +622,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      */
     @Beta
     public <E extends Exception> void foreachIndexed(final Throwables.IntObjConsumer<? super T, E> consumer) throws IllegalArgumentException, E {
-        N.checkArgNotNull(consumer, cs.consumer); // NOSONAR
-        // NOSONAR
+        N.checkArgNotNull(consumer, cs.consumer);
 
         for (int i = 0; i < length; i++) {
             consumer.accept(i, elements[i]);
@@ -663,7 +661,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      */
     @Override
     public boolean equals(final Object obj) {
-        return this == obj || (obj instanceof ImmutableArray && N.equals(elements, ((ImmutableArray<T>) obj).elements));
+        return this == obj || (obj instanceof ImmutableArray<?> other && N.equals(elements, other.elements));
     }
 
     /**

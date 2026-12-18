@@ -45,13 +45,6 @@ import java.lang.annotation.Target;
  *       join-table → related-entity.</li>
  * </ul>
  *
- * <p><b>Relationship types supported:</b></p>
- * <ul>
- *   <li>One-to-One: Single related entity</li>
- *   <li>One-to-Many: Collection of related entities</li>
- *   <li>Many-to-Many: Collection through intermediate join table</li>
- * </ul>
- *
  * <p><b>Usage Examples:</b></p>
  *
  * <p><b>One-to-One Join Example:</b></p>
@@ -163,6 +156,4 @@ public @interface JoinedBy {
      * @return an array of join condition strings defining the relationship
      */
     String[] value() default {};
-
-    // OnDeleteAction onDelete() default OnDeleteAction.NO_ACTION; // TODO it's very complicated to support it.
 }

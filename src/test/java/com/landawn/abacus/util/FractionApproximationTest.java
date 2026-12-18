@@ -21,6 +21,20 @@ public class FractionApproximationTest extends TestBase {
     }
 
     @Test
+    public void exactBinaryDenominatorsOnBothSidesOfTheLongBoundary() {
+        // An odd significand prevents cancellation of powers of two. Some inputs force
+        // products wider than 64 bits when comparing the two admissible neighbors.
+        for (int bits = 62; bits <= 67; bits++) {
+            double value = Math.scalb(Math.nextUp(1.75), 52 - bits);
+            assertEquals(oracle(value), Fraction.of(value), "denominator=2^" + bits);
+            assertEquals(oracle(-value), Fraction.of(-value), "denominator=2^" + bits);
+        }
+        for (double value : new double[] { Math.nextDown(0.0001), 0.0001, Math.nextUp(0.0001), 0.00010001, 0.00013579 }) {
+            assertEquals(oracle(value), Fraction.of(value), "value=" + value);
+        }
+    }
+
+    @Test
     public void binaryMidpointsRangeAndDecimalEntryPoint() {
         assertEquals(Fraction.of(1, 10000), Fraction.of(0.00005));
         assertEquals(Fraction.of(0, 1), Fraction.of(Math.nextDown(0.00005)));

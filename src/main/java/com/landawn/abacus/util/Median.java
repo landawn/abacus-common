@@ -15,6 +15,7 @@
  */
 package com.landawn.abacus.util;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -32,9 +33,9 @@ import com.landawn.abacus.util.u.OptionalShort;
 
 /**
  * Finds the median element (or the two middle elements) of an array, a collection, or a range of either, without
- * modifying the input. Ranges of four or more elements use a defensive copy with O(n) auxiliary space.
- * The int, long, float and double overloads select in expected O(n) time, with an O(n log n) worst-case sorting
- * fallback; the other overloads sort the copy. Shorter ranges use specialized paths (see <b>Algorithm</b> below).
+ * modifying the input. Selection uses at most O(n) auxiliary space for a defensive copy.
+ * The int, long, float and double overloads use selection with a bounded amount of partitioning work and an
+ * O(n log n) sorting fallback. Large object arrays and some lists can use the same strategy.
  *
  * <p><b>What is returned.</b> A {@link Pair}. For an odd number of elements, {@code left} is the single median and
  * {@code right} is empty. For an even number, {@code left} is the lower median and {@code right} the upper - which may
@@ -61,18 +62,36 @@ import com.landawn.abacus.util.u.OptionalShort;
  * {@code 0.0} sorts above {@code -0.0}. No arithmetic is performed on the input, so nothing overflows and no precision
  * is lost.</p>
  *
- * <p><b>Algorithm.</b> The int, long, float and double overloads select the upper middle on their copy and, for
- * even lengths, find the lower middle by scanning the lower partition. Selection has a bounded work budget and
- * falls back to sorting; floating-point arrays containing NaN or negative zero are fully sorted to preserve
- * their exact ordering and NaN payload selection. Other overloads sort their copy and read the middle position(s).
- * Shorter ranges (one to three elements) have specialized paths that select directly by comparison without allocating
- * a working array or heap. Collection overloads always copy first, so the result never depends on a {@code size()}
- * the iterator disagrees with. The collection copy is then used for selection; array overloads may read an element
- * more than once. Result pairs and present optional components still require objects.</p>
+ * <p><b>Algorithm.</b> For {@code int}, {@code long}, {@code float} and {@code double}, a single selection
+ * locates the upper middle element. For even lengths, the lower middle element is either adjacent
+ * or the maximum of the last partition discarded on the left. Selection switches to sorting if its
+ * work budget runs out. When a selected rank contains a NaN, large ranges are sorted on a copy to
+ * keep the NaN bit pattern chosen by {@link java.util.Arrays#sort(double[])} or its float counterpart.
+ * The algorithm accounts for both zero signs when determining their ranks.</p>
  *
- * <p><b>Tie handling.</b> When several elements compare equal at a median position, <i>which</i> of those equal
- * elements is returned is unspecified. Object array and collection overloads return the element a stable sort would
- * place there across all sizes.</p>
+ * <p>Large byte, short and char ranges use a fixed table of 256 counts. For large object arrays
+ * and plain array-backed lists, the algorithm first checks whether the middle elements already have
+ * the required ranks. Otherwise it selects a rank on a copy and consults the original order to resolve
+ * ties, or uses a stable sort when a long run is likely. Other object inputs are generally sorted on
+ * a copy. Ranges of one to three elements use direct comparisons.</p>
+ *
+ * <p>For lists returned by {@link java.util.Collections#nCopies(int, Object)} and their
+ * {@link ImmutableList} and {@link ImmutableCollection#wrap(Collection) ImmutableCollection} views,
+ * every rank refers to the same object. Finding the medians takes constant time and space.</p>
+ *
+ * <p><b>Multisets.</b> Whole-collection overloads include every occurrence even when {@link Multiset#size()}
+ * has reached {@link Integer#MAX_VALUE}. For heavily repeated inputs, the algorithm clips each entry to the
+ * requested range in encounter order, stably sorts the surviving entries and locates the middle occurrences by
+ * their counts. The working space is then proportional to the number of distinct entries in the range.
+ * This also applies to a multiset wrapped with {@link ImmutableCollection#wrap(Collection)}.</p>
+ *
+ * <p>Whole-collection overloads also include all occurrences in other collections when
+ * {@link Collection#size()} has saturated. When the range is too large for one array, the
+ * algorithm stores consecutive runs of the same reference and stably sorts the runs.
+ * The auxiliary space is proportional to the number of runs.</p>
+ *
+ * <p><b>Tie handling.</b> Object array and collection overloads return the elements a stable sort would
+ * place at the middle positions. For primitives, the choice among values that compare equal is unspecified.</p>
  *
  * <p>All methods are static and hold no shared state, so they are safe to call concurrently - provided the caller does
  * not mutate the input meanwhile and any shared comparator is itself thread-safe.</p>
@@ -116,6 +135,8 @@ import com.landawn.abacus.util.u.OptionalShort;
  */
 public final class Median {
 
+    private static final int MIN_INDEXED_RANK_SIZE = 1024;
+
     /**
      * Private constructor to prevent instantiation of this utility class.
      * This class is designed to be used only through its static methods.
@@ -128,8 +149,8 @@ public final class Median {
      * Finds the median value(s) from an array of characters using natural ordering.
      *
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. Arrays of four or more elements are copied and the
-     * copy is sorted in O(n log n) time; shorter arrays are selected directly. The input is not modified.</p>
+     * Large arrays use a fixed table of occurrence counts. Smaller arrays are sorted on a copy
+     * or compared directly. The input is not modified.</p>
      *
      * <p>For arrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -163,9 +184,9 @@ public final class Median {
      * Finds the median value(s) from a subarray of characters defined by the specified range using natural ordering.
      *
      * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. This method operates on a contiguous subarray defined
-     * by the range [fromIndex, toIndex). Ranges of four or more elements are copied and the copy is sorted;
-     * shorter ranges are selected directly. The input is not modified.</p>
+     * Only values in {@code [fromIndex, toIndex)} contribute. Large ranges use a fixed table
+     * of occurrence counts. Smaller ranges are sorted on a copy or compared directly.
+     * The input is not modified.</p>
      *
      * <p>For subarrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -215,12 +236,8 @@ public final class Median {
         } else if (len == 3) {
             return Pair.of(N.median(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2]), OptionalChar.empty());
         } else {
-            // Copy and sort rather than retain a bounded min-heap of len/2+1 *boxed* values: sorting a
-            // primitive copy allocates less, runs faster, and orders by the same total ordering.
-            final char[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            N.sort(copy);
-
-            return len % 2 == 0 ? Pair.of(copy[len / 2 - 1], OptionalChar.of(copy[len / 2])) : Pair.of(copy[len / 2], OptionalChar.empty());
+            final N.RankPair pair = N.medianPair(source, fromIndex, toIndex);
+            return Pair.of((char) pair.lower(), (len & 1) == 0 ? OptionalChar.of((char) pair.upper()) : OptionalChar.empty());
         }
     }
 
@@ -228,8 +245,8 @@ public final class Median {
      * Finds the median value(s) from an array of bytes using natural ordering.
      *
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. Arrays of four or more elements are copied and the
-     * copy is sorted in O(n log n) time; shorter arrays are selected directly. The input is not modified.</p>
+     * Large arrays use a fixed table of occurrence counts. Smaller arrays are sorted on a copy
+     * or compared directly. The input is not modified.</p>
      *
      * <p>For arrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -263,9 +280,9 @@ public final class Median {
      * Finds the median value(s) from a subarray of bytes defined by the specified range using natural ordering.
      *
      * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. This method operates on a contiguous subarray defined
-     * by the range [fromIndex, toIndex). Ranges of four or more elements are copied and the copy is sorted;
-     * shorter ranges are selected directly. The input is not modified.</p>
+     * Only values in {@code [fromIndex, toIndex)} contribute. Large ranges use a fixed table
+     * of occurrence counts. Smaller ranges are sorted on a copy or compared directly.
+     * The input is not modified.</p>
      *
      * <p>For subarrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -315,12 +332,8 @@ public final class Median {
         } else if (len == 3) {
             return Pair.of(N.median(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2]), OptionalByte.empty());
         } else {
-            // Copy and sort rather than retain a bounded min-heap of len/2+1 *boxed* values: sorting a
-            // primitive copy allocates less, runs faster, and orders by the same total ordering.
-            final byte[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            N.sort(copy);
-
-            return len % 2 == 0 ? Pair.of(copy[len / 2 - 1], OptionalByte.of(copy[len / 2])) : Pair.of(copy[len / 2], OptionalByte.empty());
+            final N.RankPair pair = N.medianPair(source, fromIndex, toIndex);
+            return Pair.of((byte) pair.lower(), (len & 1) == 0 ? OptionalByte.of((byte) pair.upper()) : OptionalByte.empty());
         }
     }
 
@@ -328,8 +341,8 @@ public final class Median {
      * Finds the median value(s) from an array of short integers using natural ordering.
      *
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. Arrays of four or more elements are copied and the
-     * copy is sorted in O(n log n) time; shorter arrays are selected directly. The input is not modified.</p>
+     * Large arrays use a fixed table of occurrence counts. Smaller arrays are sorted on a copy
+     * or compared directly. The input is not modified.</p>
      *
      * <p>For arrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -363,9 +376,9 @@ public final class Median {
      * Finds the median value(s) from a subarray of short integers defined by the specified range using natural ordering.
      *
      * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. This method operates on a contiguous subarray defined
-     * by the range [fromIndex, toIndex). Ranges of four or more elements are copied and the copy is sorted;
-     * shorter ranges are selected directly. The input is not modified.</p>
+     * Only values in {@code [fromIndex, toIndex)} contribute. Large ranges use a fixed table
+     * of occurrence counts. Smaller ranges are sorted on a copy or compared directly.
+     * The input is not modified.</p>
      *
      * <p>For subarrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -415,12 +428,8 @@ public final class Median {
         } else if (len == 3) {
             return Pair.of(N.median(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2]), OptionalShort.empty());
         } else {
-            // Copy and sort rather than retain a bounded min-heap of len/2+1 *boxed* values: sorting a
-            // primitive copy allocates less, runs faster, and orders by the same total ordering.
-            final short[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            N.sort(copy);
-
-            return len % 2 == 0 ? Pair.of(copy[len / 2 - 1], OptionalShort.of(copy[len / 2])) : Pair.of(copy[len / 2], OptionalShort.empty());
+            final N.RankPair pair = N.medianPair(source, fromIndex, toIndex);
+            return Pair.of((short) pair.lower(), (len & 1) == 0 ? OptionalShort.of((short) pair.upper()) : OptionalShort.empty());
         }
     }
 
@@ -428,8 +437,8 @@ public final class Median {
      * Finds the median value(s) from an array of integers using natural ordering.
      *
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. Arrays of four or more elements are copied and the
-     * copy is selected in expected O(n) time (O(n log n) worst case); shorter arrays are selected directly. The input is not modified.</p>
+     * The input array does not need to be pre-sorted. Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered arrays can be read directly. Other arrays are copied for selection. The input is not modified.</p>
      *
      * <p>For arrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -465,8 +474,8 @@ public final class Median {
      *
      * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order.
      * The input array does not need to be pre-sorted. This method operates on a contiguous subarray defined
-     * by the range [fromIndex, toIndex). Ranges of four or more elements are copied and selected in expected O(n) time (O(n log n) worst case);
-     * shorter ranges are selected directly. The input is not modified.</p>
+     * by the range [fromIndex, toIndex). Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered ranges can be read directly. Other ranges are copied for selection. The input is not modified.</p>
      *
      * <p>For subarrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -515,24 +524,46 @@ public final class Median {
                     : Pair.of(source[fromIndex + 1], OptionalInt.of(source[fromIndex]));
         } else if (len == 3) {
             return Pair.of(N.median(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2]), OptionalInt.empty());
+        } else if (len == 4) {
+            int a0 = source[fromIndex];
+            int a1 = source[fromIndex + 1];
+            int a2 = source[fromIndex + 2];
+            int a3 = source[fromIndex + 3];
+
+            if (a0 > a1) {
+                final int t = a0;
+                a0 = a1;
+                a1 = t;
+            }
+
+            if (a2 > a3) {
+                final int t = a2;
+                a2 = a3;
+                a3 = t;
+            }
+
+            final int lower = a0 > a2 ? a0 : a2;
+            final int upper = a1 < a3 ? a1 : a3;
+
+            return lower <= upper ? Pair.of(lower, OptionalInt.of(upper)) : Pair.of(upper, OptionalInt.of(lower));
+        } else if (len == 5) {
+            return Pair.of(N.medianOfFive(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2], source[fromIndex + 3], source[fromIndex + 4]),
+                    OptionalInt.empty());
         } else {
+            final int middle = len >>> 1;
+            final int order = N.rangeOrder(source, fromIndex, toIndex);
+
+            if (order > 0) {
+                return (len & 1) != 0 ? Pair.of(source[fromIndex + middle], OptionalInt.empty())
+                        : Pair.of(source[fromIndex + middle - 1], OptionalInt.of(source[fromIndex + middle]));
+            } else if (order < 0) {
+                return (len & 1) != 0 ? Pair.of(source[toIndex - 1 - middle], OptionalInt.empty())
+                        : Pair.of(source[toIndex - middle], OptionalInt.of(source[toIndex - 1 - middle]));
+            }
+
             final int[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            final int middle = len / 2;
-            N.selectInPlace(copy, middle);
-
-            if (len % 2 != 0) {
-                return Pair.of(copy[middle], OptionalInt.empty());
-            }
-
-            // The lower partition holds the middle smallest values, so the lower median is its maximum.
-            int lower = copy[0];
-            for (int i = 1; i < middle; i++) {
-                if (copy[i] >= lower) {
-                    lower = copy[i];
-                }
-            }
-
-            return Pair.of(lower, OptionalInt.of(copy[middle]));
+            final int lower = N.selectMedianInPlace(copy);
+            return Pair.of(lower, (len & 1) == 0 ? OptionalInt.of(copy[middle]) : OptionalInt.empty());
         }
     }
 
@@ -540,8 +571,8 @@ public final class Median {
      * Finds the median value(s) from an array of long integers using natural ordering.
      *
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. Arrays of four or more elements are copied and the
-     * copy is selected in expected O(n) time (O(n log n) worst case); shorter arrays are selected directly. The input is not modified.</p>
+     * The input array does not need to be pre-sorted. Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered arrays can be read directly. Other arrays are copied for selection. The input is not modified.</p>
      *
      * <p>For arrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -577,8 +608,8 @@ public final class Median {
      *
      * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order.
      * The input array does not need to be pre-sorted. This method operates on a contiguous subarray defined
-     * by the range [fromIndex, toIndex). Ranges of four or more elements are copied and selected in expected O(n) time (O(n log n) worst case);
-     * shorter ranges are selected directly. The input is not modified.</p>
+     * by the range [fromIndex, toIndex). Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered ranges can be read directly. Other ranges are copied for selection. The input is not modified.</p>
      *
      * <p>For subarrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -627,24 +658,46 @@ public final class Median {
                     : Pair.of(source[fromIndex + 1], OptionalLong.of(source[fromIndex]));
         } else if (len == 3) {
             return Pair.of(N.median(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2]), OptionalLong.empty());
+        } else if (len == 4) {
+            long a0 = source[fromIndex];
+            long a1 = source[fromIndex + 1];
+            long a2 = source[fromIndex + 2];
+            long a3 = source[fromIndex + 3];
+
+            if (a0 > a1) {
+                final long t = a0;
+                a0 = a1;
+                a1 = t;
+            }
+
+            if (a2 > a3) {
+                final long t = a2;
+                a2 = a3;
+                a3 = t;
+            }
+
+            final long lower = a0 > a2 ? a0 : a2;
+            final long upper = a1 < a3 ? a1 : a3;
+
+            return lower <= upper ? Pair.of(lower, OptionalLong.of(upper)) : Pair.of(upper, OptionalLong.of(lower));
+        } else if (len == 5) {
+            return Pair.of(N.medianOfFive(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2], source[fromIndex + 3], source[fromIndex + 4]),
+                    OptionalLong.empty());
         } else {
+            final int middle = len >>> 1;
+            final int order = N.rangeOrder(source, fromIndex, toIndex);
+
+            if (order > 0) {
+                return (len & 1) != 0 ? Pair.of(source[fromIndex + middle], OptionalLong.empty())
+                        : Pair.of(source[fromIndex + middle - 1], OptionalLong.of(source[fromIndex + middle]));
+            } else if (order < 0) {
+                return (len & 1) != 0 ? Pair.of(source[toIndex - 1 - middle], OptionalLong.empty())
+                        : Pair.of(source[toIndex - middle], OptionalLong.of(source[toIndex - 1 - middle]));
+            }
+
             final long[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            final int middle = len / 2;
-            N.selectInPlace(copy, middle);
-
-            if (len % 2 != 0) {
-                return Pair.of(copy[middle], OptionalLong.empty());
-            }
-
-            // The lower partition holds the middle smallest values, so the lower median is its maximum.
-            long lower = copy[0];
-            for (int i = 1; i < middle; i++) {
-                if (copy[i] >= lower) {
-                    lower = copy[i];
-                }
-            }
-
-            return Pair.of(lower, OptionalLong.of(copy[middle]));
+            final long lower = N.selectMedianInPlace(copy);
+            return Pair.of(lower, (len & 1) == 0 ? OptionalLong.of(copy[middle]) : OptionalLong.empty());
         }
     }
 
@@ -652,8 +705,8 @@ public final class Median {
      * Finds the median value(s) from an array of float values using natural ordering.
      *
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. Arrays of four or more elements are copied and the
-     * copy is selected in expected O(n) time (O(n log n) worst case); shorter arrays are selected directly. The input is not modified.
+     * The input array does not need to be pre-sorted. Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered arrays can be read directly. Other arrays are copied for selection. The input is not modified.
      * Elements are compared using {@link Float#compare(float, float)}, which imposes a total ordering in which
      * {@code NaN} is considered greater than all other values and {@code 0.0f} is considered greater than {@code -0.0f}.</p>
      *
@@ -690,8 +743,8 @@ public final class Median {
      *
      * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order.
      * The input array does not need to be pre-sorted. This method operates on a contiguous subarray defined
-     * by the range [fromIndex, toIndex). Ranges of four or more elements are copied and selected in expected O(n) time (O(n log n) worst case);
-     * shorter ranges are selected directly. The input is not modified.
+     * by the range [fromIndex, toIndex). Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered ranges can be read directly. Other ranges are copied for selection. The input is not modified.
      * Elements are compared using {@link Float#compare(float, float)}, which imposes a total ordering in which
      * {@code NaN} is considered greater than all other values and {@code 0.0f} is considered greater than {@code -0.0f}.</p>
      *
@@ -743,24 +796,56 @@ public final class Median {
         } else if (len == 3) {
             return Pair.of(N.median(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2]), OptionalFloat.empty());
         } else {
-            final float[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            final int middle = len / 2;
-            N.selectInPlace(copy, middle);
+            if (len == 4) {
+                float a0 = source[fromIndex];
+                float a1 = source[fromIndex + 1];
+                float a2 = source[fromIndex + 2];
+                float a3 = source[fromIndex + 3];
 
-            if (len % 2 != 0) {
-                return Pair.of(copy[middle], OptionalFloat.empty());
-            }
+                if (!(N.isSpecialFloat(a0) || N.isSpecialFloat(a1) || N.isSpecialFloat(a2) || N.isSpecialFloat(a3))) {
+                    if (a0 > a1) {
+                        final float t = a0;
+                        a0 = a1;
+                        a1 = t;
+                    }
 
-            // The lower partition contains the middle smallest values. Keep the last maximum
-            // so the full-sort fallback also preserves floating-point NaN payload selection.
-            float lower = copy[0];
-            for (int i = 1; i < middle; i++) {
-                if (Float.compare(copy[i], lower) >= 0) {
-                    lower = copy[i];
+                    if (a2 > a3) {
+                        final float t = a2;
+                        a2 = a3;
+                        a3 = t;
+                    }
+
+                    final float lower = a0 > a2 ? a0 : a2;
+                    final float upper = a1 < a3 ? a1 : a3;
+
+                    return lower <= upper ? Pair.of(lower, OptionalFloat.of(upper)) : Pair.of(upper, OptionalFloat.of(lower));
+                }
+            } else if (len == 5) {
+                final float a0 = source[fromIndex];
+                final float a1 = source[fromIndex + 1];
+                final float a2 = source[fromIndex + 2];
+                final float a3 = source[fromIndex + 3];
+                final float a4 = source[fromIndex + 4];
+
+                if (!(N.isSpecialFloat(a0) || N.isSpecialFloat(a1) || N.isSpecialFloat(a2) || N.isSpecialFloat(a3) || N.isSpecialFloat(a4))) {
+                    return Pair.of(N.medianOfFive(a0, a1, a2, a3, a4), OptionalFloat.empty());
                 }
             }
 
-            return Pair.of(lower, OptionalFloat.of(copy[middle]));
+            final int middle = len >>> 1;
+            final int order = N.rangeOrderForRank(source, fromIndex, toIndex, middle);
+
+            if (order == 1) {
+                return (len & 1) != 0 ? Pair.of(source[fromIndex + middle], OptionalFloat.empty())
+                        : Pair.of(source[fromIndex + middle - 1], OptionalFloat.of(source[fromIndex + middle]));
+            } else if (order == -1) {
+                return (len & 1) != 0 ? Pair.of(source[toIndex - 1 - middle], OptionalFloat.empty())
+                        : Pair.of(source[toIndex - middle], OptionalFloat.of(source[toIndex - 1 - middle]));
+            }
+
+            final float[] copy = N.copyOfRange(source, fromIndex, toIndex);
+            final float lower = N.selectMedianInPlace(copy, order == 2);
+            return Pair.of(lower, (len & 1) == 0 ? OptionalFloat.of(copy[middle]) : OptionalFloat.empty());
         }
     }
 
@@ -768,8 +853,8 @@ public final class Median {
      * Finds the median value(s) from an array of double values using natural ordering.
      *
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order.
-     * The input array does not need to be pre-sorted. Arrays of four or more elements are copied and the
-     * copy is selected in expected O(n) time (O(n log n) worst case); shorter arrays are selected directly. The input is not modified.
+     * The input array does not need to be pre-sorted. Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered arrays can be read directly. Other arrays are copied for selection. The input is not modified.
      * Elements are compared using {@link Double#compare(double, double)}, which imposes a total ordering in which
      * {@code NaN} is considered greater than all other values (including positive infinity) and {@code 0.0d} is
      * considered greater than {@code -0.0d}.</p>
@@ -808,8 +893,8 @@ public final class Median {
      *
      * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order.
      * The input array does not need to be pre-sorted. This method operates on a contiguous subarray defined
-     * by the range [fromIndex, toIndex). Ranges of four or more elements are copied and selected in expected O(n) time (O(n log n) worst case);
-     * shorter ranges are selected directly. The input is not modified.
+     * by the range [fromIndex, toIndex). Selection takes expected O(n) time and O(n log n) time in the worst case.
+     * Small or ordered ranges can be read directly. Other ranges are copied for selection. The input is not modified.
      * Elements are compared using {@link Double#compare(double, double)}, which imposes a total ordering in which
      * {@code NaN} is considered greater than all other values (including positive infinity) and {@code 0.0d} is
      * considered greater than {@code -0.0d}.</p>
@@ -862,24 +947,56 @@ public final class Median {
         } else if (len == 3) {
             return Pair.of(N.median(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2]), OptionalDouble.empty());
         } else {
-            final double[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            final int middle = len / 2;
-            N.selectInPlace(copy, middle);
+            if (len == 4) {
+                double a0 = source[fromIndex];
+                double a1 = source[fromIndex + 1];
+                double a2 = source[fromIndex + 2];
+                double a3 = source[fromIndex + 3];
 
-            if (len % 2 != 0) {
-                return Pair.of(copy[middle], OptionalDouble.empty());
-            }
+                if (!(N.isSpecialDouble(a0) || N.isSpecialDouble(a1) || N.isSpecialDouble(a2) || N.isSpecialDouble(a3))) {
+                    if (a0 > a1) {
+                        final double t = a0;
+                        a0 = a1;
+                        a1 = t;
+                    }
 
-            // The lower partition contains the middle smallest values. Keep the last maximum
-            // so the full-sort fallback also preserves floating-point NaN payload selection.
-            double lower = copy[0];
-            for (int i = 1; i < middle; i++) {
-                if (Double.compare(copy[i], lower) >= 0) {
-                    lower = copy[i];
+                    if (a2 > a3) {
+                        final double t = a2;
+                        a2 = a3;
+                        a3 = t;
+                    }
+
+                    final double lower = a0 > a2 ? a0 : a2;
+                    final double upper = a1 < a3 ? a1 : a3;
+
+                    return lower <= upper ? Pair.of(lower, OptionalDouble.of(upper)) : Pair.of(upper, OptionalDouble.of(lower));
+                }
+            } else if (len == 5) {
+                final double a0 = source[fromIndex];
+                final double a1 = source[fromIndex + 1];
+                final double a2 = source[fromIndex + 2];
+                final double a3 = source[fromIndex + 3];
+                final double a4 = source[fromIndex + 4];
+
+                if (!(N.isSpecialDouble(a0) || N.isSpecialDouble(a1) || N.isSpecialDouble(a2) || N.isSpecialDouble(a3) || N.isSpecialDouble(a4))) {
+                    return Pair.of(N.medianOfFive(a0, a1, a2, a3, a4), OptionalDouble.empty());
                 }
             }
 
-            return Pair.of(lower, OptionalDouble.of(copy[middle]));
+            final int middle = len >>> 1;
+            final int order = N.rangeOrderForRank(source, fromIndex, toIndex, middle);
+
+            if (order == 1) {
+                return (len & 1) != 0 ? Pair.of(source[fromIndex + middle], OptionalDouble.empty())
+                        : Pair.of(source[fromIndex + middle - 1], OptionalDouble.of(source[fromIndex + middle]));
+            } else if (order == -1) {
+                return (len & 1) != 0 ? Pair.of(source[toIndex - 1 - middle], OptionalDouble.empty())
+                        : Pair.of(source[toIndex - middle], OptionalDouble.of(source[toIndex - 1 - middle]));
+            }
+
+            final double[] copy = N.copyOfRange(source, fromIndex, toIndex);
+            final double lower = N.selectMedianInPlace(copy, order == 2);
+            return Pair.of(lower, (len & 1) == 0 ? OptionalDouble.of(copy[middle]) : OptionalDouble.empty());
         }
     }
 
@@ -889,8 +1006,8 @@ public final class Median {
      * <p>The median represents the middle value(s) when the array elements are arranged in sorted order
      * according to their natural comparison method ({@code compareTo}), with {@code null} elements ordered
      * before all non-null elements. The input array does not need to be pre-sorted.
-     * Arrays of four or more elements are copied and the copy is sorted; shorter inputs are selected
-     * directly by comparison. The input array is not modified.</p>
+     * When elements compare equal, their original order determines which ones are returned.
+     * The input array is left unchanged.</p>
      *
      * <p>For arrays with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -972,11 +1089,8 @@ public final class Median {
     /**
      * Finds the median value(s) from an array of objects using a custom comparator for ordering.
      *
-     * <p>The median represents the middle value(s) when the array elements are arranged in sorted order
-     * according to the provided comparator. The input array does not need to be pre-sorted. This method
-     * uses the supplied comparator, allowing median calculation on objects that may not implement Comparable
-     * or when a different ordering is desired. Arrays of four or more elements are copied and sorted;
-     * shorter inputs use the selection paths described in the class documentation.</p>
+     * <p>The result contains the same objects as the middle positions of a stable sort with the supplied
+     * comparator. The elements need not implement {@link Comparable}. The input array is left unchanged.</p>
      *
      * <p><strong>Note:</strong> {@code comparator} must not be {@code null}; an {@code IllegalArgumentException} is thrown if it is.
      * A custom comparator that does not handle nulls may throw {@code NullPointerException} when the input
@@ -1012,18 +1126,15 @@ public final class Median {
     public static <T> Pair<T, Nullable<T>> of(final T[] source, final Comparator<? super T> comparator)
             throws IllegalArgumentException, ClassCastException, NullPointerException {
         N.checkArgNotEmpty(source, "The specified array 'source' cannot be null or empty");
-        N.checkArgNotNull(comparator, cs.comparator);
-
         return of(source, 0, source.length, comparator);
     }
 
     /**
      * Finds the median value(s) from a subarray of objects defined by the specified range using a custom comparator for ordering.
      *
-     * <p>The median represents the middle value(s) when the subarray elements are arranged in sorted order
-     * according to the provided comparator. The input array does not need to be pre-sorted. This method
-     * operates on the contiguous range [fromIndex, toIndex), leaving the input array unmodified. Ranges of
-     * one to three elements are compared directly; larger ranges are copied and the copy is sorted.</p>
+     * <p>Only the range {@code [fromIndex, toIndex)} participates in the comparison. The result contains
+     * the same objects as the middle positions of a stable sort of that range with the supplied comparator.
+     * The input array is left unchanged.</p>
      *
      * <p><strong>Note:</strong> {@code comparator} must not be {@code null}; an {@code IllegalArgumentException} is thrown if it is.
      * A custom comparator that does not handle nulls may throw {@code NullPointerException} when the input
@@ -1084,13 +1195,10 @@ public final class Median {
                     : Pair.of(source[fromIndex + 1], Nullable.of(source[fromIndex]));
         } else if (len == 3) {
             return Pair.of(median3(source[fromIndex], source[fromIndex + 1], source[fromIndex + 2], comparator), Nullable.empty());
+        } else if (len >= MIN_INDEXED_RANK_SIZE) {
+            return medianByRank(Arrays.asList(source), fromIndex, toIndex, comparator);
         } else {
-            // Sort a copy to preserve the source and allow null-tolerant comparators. The stable sort
-            // also preserves encounter order among values that the comparator considers equal.
-            final T[] copy = N.copyOfRange(source, fromIndex, toIndex);
-            N.sort(copy, comparator);
-
-            return len % 2 == 0 ? Pair.of(copy[len / 2 - 1], Nullable.of(copy[len / 2])) : Pair.of(copy[len / 2], Nullable.empty());
+            return medianOfCopy(N.copyOfRange(source, fromIndex, toIndex), len, comparator);
         }
     }
 
@@ -1100,8 +1208,8 @@ public final class Median {
      * <p>The median represents the middle value(s) when the collection elements are arranged in sorted order
      * according to their natural comparison method ({@code compareTo}), with {@code null} elements ordered
      * before all non-null elements. The input collection does not need to be sorted.
-     * The collection is copied before selection. Copies of four or more elements are sorted; shorter copies
-     * are selected directly by comparison. The input collection is not modified.</p>
+     * Every occurrence contributes, even if {@link Collection#size()} has saturated.
+     * The input collection is not modified.</p>
      *
      * <p>For collections with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -1121,6 +1229,7 @@ public final class Median {
      * @return a {@code Pair} containing the median value(s). For odd-size collections, the {@code left}
      *         contains the median and {@code right} is empty. For even-size collections, the {@code left}
      *         contains the smaller median and {@code right} contains the larger median.
+     * @throws ArithmeticException if the collection contains more than {@link Long#MAX_VALUE} occurrences.
      * @throws IllegalArgumentException if the specified collection is {@code null} or empty.
      * @throws ClassCastException if the selected elements cannot be compared with each other by the chosen ordering
      * @see #of(Collection, Comparator)
@@ -1129,7 +1238,7 @@ public final class Median {
      * @see Iterables#lowerMedian(Collection)
      */
     public static <T extends Comparable<? super T>> Pair<T, Nullable<T>> of(final Collection<? extends T> source)
-            throws IllegalArgumentException, ClassCastException {
+            throws ArithmeticException, IllegalArgumentException, ClassCastException {
         return of(source, Comparators.naturalOrder());
     }
 
@@ -1137,12 +1246,8 @@ public final class Median {
      * Finds the median value(s) from a collection of objects using a custom comparator for ordering.
      *
      * <p>The median represents the middle value(s) when the collection elements are arranged in sorted order
-     * according to the provided comparator. The input collection does not need to be sorted. This method
-     * copies the collection and uses the supplied comparator for selection, providing flexibility for objects
-     * that may not implement Comparable or when a different ordering than natural order is desired.</p>
-     *
-     * <p>Copies of four or more elements are sorted; shorter copies use the selection paths described
-     * in the class documentation. The input collection is not modified.</p>
+     * according to the provided comparator. Equal elements retain their encounter order.
+     * Every occurrence contributes, even if {@link Collection#size()} has saturated. The input collection is not modified.</p>
      *
      * <p><strong>Note:</strong> {@code comparator} must not be {@code null}; an {@code IllegalArgumentException} is thrown if it is.
      * A custom comparator that does not handle nulls may throw {@code NullPointerException} when the input
@@ -1167,6 +1272,7 @@ public final class Median {
      * @return a {@code Pair} containing the median value(s). For odd-size collections, the {@code left}
      *         contains the median and {@code right} is empty. For even-size collections, the {@code left}
      *         contains the smaller median and {@code right} contains the larger median.
+     * @throws ArithmeticException if the collection contains more than {@link Long#MAX_VALUE} occurrences.
      * @throws IllegalArgumentException if the specified collection is {@code null} or empty, or if {@code comparator} is
      *         {@code null}.
      * @throws ClassCastException if the selected elements cannot be compared with each other by the chosen ordering
@@ -1177,32 +1283,37 @@ public final class Median {
      * @see Iterables#lowerMedian(Collection, Comparator)
      */
     public static <T> Pair<T, Nullable<T>> of(final Collection<? extends T> source, final Comparator<? super T> comparator)
-            throws IllegalArgumentException, ClassCastException, NullPointerException {
+            throws ArithmeticException, IllegalArgumentException, ClassCastException, NullPointerException {
         if (N.isEmpty(source)) {
             throw new IllegalArgumentException("Source collection is null or empty");
         }
 
         N.checkArgNotNull(comparator, cs.comparator);
 
-        @SuppressWarnings("unchecked")
-        final T[] copy = (T[]) source.toArray();
-        final int len = copy.length;
-
-        if (len == 0) {
-            // Reached only when the collection reported a non-zero size above but yielded no elements while
-            // being copied - a concurrently shrinking collection, or one whose size() disagrees with its iterator.
-            throw new IllegalArgumentException("Source collection yielded no elements while being copied");
-        } else if (len == 1) {
-            return Pair.of(copy[0], Nullable.empty());
-        } else if (len == 2) {
-            return comparator.compare(copy[0], copy[1]) <= 0 ? Pair.of(copy[0], Nullable.of(copy[1])) : Pair.of(copy[1], Nullable.of(copy[0]));
-        } else if (len == 3) {
-            return Pair.of(median3(copy[0], copy[1], copy[2], comparator), Nullable.empty());
-        } else {
-            N.sort(copy, comparator);
-
-            return len % 2 == 0 ? Pair.of(copy[len / 2 - 1], Nullable.of(copy[len / 2])) : Pair.of(copy[len / 2], Nullable.empty());
+        // A plain immutable view preserves every occurrence but hides the compact representation.
+        final Collection<? extends T> elements = N.occurrenceSource(source);
+        if (N.isCopiesList(elements)) {
+            return medianOfCopies(elements, elements.size(), comparator);
         }
+
+        if (elements instanceof Multiset<? extends T> counts) {
+            // Collection.size() saturates. The upper median can be beyond Integer.MAX_VALUE.
+            final long total = counts.sumOfOccurrences();
+
+            if (N.useMultisetCounts(counts, total)) {
+                return medianOfRuns(counts, 0, total, comparator);
+            }
+        } else if (source.size() > N.MAX_ARRAY_SIZE) {
+            final N.RankedRange<T> range = N.largeMedianRuns(source, 0, Long.MAX_VALUE, comparator);
+            return medianOfRuns(range.runs(), range.length());
+        }
+
+        if (source instanceof List<? extends T> list && InternalUtil.isIndexReadable(list)) {
+            return medianOfList(list, 0, list.size(), comparator);
+        }
+
+        final Object[] copy = source.toArray();
+        return medianOfCopy(copy, copy.length, comparator);
     }
 
     /**
@@ -1211,11 +1322,8 @@ public final class Median {
      * <p>The median represents the middle value(s) when the subcollection elements are arranged in sorted order
      * according to their natural comparison method ({@code compareTo}), with {@code null} elements ordered
      * before all non-null elements. The input collection does not need to be sorted.
-     * This method extracts a slice of the collection defined by the range [fromIndex, toIndex) and delegates
-     * to the comparator-based version using a null-first natural order comparator.</p>
-     *
-     * <p>The method validates the range bounds and copies only the elements within {@code [fromIndex, toIndex)}
-     * for median selection, so elements outside the target range are not stored.</p>
+     * The range selects occurrences in encounter order before sorting. In a {@link Multiset}, a range
+     * may start or end inside a group of equal occurrences.</p>
      *
      * <p>For subcollections with an odd number of elements, returns the single median value in the {@code left}
      * component of the pair, with the {@code right} component empty.</p>
@@ -1259,12 +1367,9 @@ public final class Median {
      * Finds the median value(s) from a subcollection of objects defined by the specified range using a custom comparator for ordering.
      *
      * <p>The median represents the middle value(s) when the subcollection elements are arranged in sorted order
-     * according to the provided comparator. The input collection does not need to be sorted. This method
-     * extracts a slice of the collection defined by the range [fromIndex, toIndex) and then applies the
-     * median-finding algorithm to the resulting subcollection.</p>
-     *
-     * <p>The method validates the input parameters and range bounds, then copies only the elements within
-     * {@code [fromIndex, toIndex)} for median selection; elements outside the target range are not stored.</p>
+     * according to the provided comparator. The range selects occurrences in encounter order before
+     * sorting. Equal elements retain that order. For a {@link Multiset}, only occurrences inside
+     * {@code [fromIndex, toIndex)} contribute to the ranks.</p>
      *
      * <p><strong>Note:</strong> {@code comparator} must not be {@code null}; an {@code IllegalArgumentException} is thrown if it is.
      * A custom comparator that does not handle nulls may throw {@code NullPointerException} when the input
@@ -1317,14 +1422,28 @@ public final class Median {
         N.checkArgNotNull(comparator, cs.comparator);
 
         final int expectedLen = toIndex - fromIndex;
+        final Collection<? extends T> elements = N.occurrenceSource(source);
+
+        if (N.isCopiesList(elements)) {
+            return medianOfCopies(elements, expectedLen, comparator);
+        }
+
+        // For a short slice, skip whole runs and copy just the requested occurrences.
+        if (expectedLen > 32 && elements instanceof Multiset<? extends T> counts && N.useMultisetCounts(counts, size)) {
+            return medianOfRuns(counts, fromIndex, toIndex, comparator);
+        } else if (expectedLen > N.MAX_ARRAY_SIZE) {
+            final N.RankedRange<T> range = N.largeMedianRuns(source, fromIndex, expectedLen, comparator);
+            return medianOfRuns(range.runs(), range.length());
+        }
+
+        if (source instanceof List<? extends T> list && InternalUtil.isIndexReadable(list)) {
+            return medianOfList(list, fromIndex, toIndex, comparator);
+        }
+
         final Object[] copy = new Object[expectedLen];
         int actualLen = 0;
 
-        if (source instanceof List<? extends T> list && InternalUtil.isIndexReadable(source)) {
-            for (int i = fromIndex; i < toIndex; i++) {
-                copy[actualLen++] = list.get(i);
-            }
-        } else if (source instanceof List<? extends T> list) {
+        if (source instanceof List<? extends T> list) {
             // Owner decision 2026-11-28 (do not change): r162 behaviour. A list that shrinks below fromIndex during the call is
             // unsupported caller misuse (input-stability contract); its IndexOutOfBoundsException is not translated (rolled back).
             final ListIterator<? extends T> iter = list.listIterator(fromIndex);
@@ -1333,22 +1452,201 @@ public final class Median {
                 copy[actualLen++] = iter.next();
             }
         } else {
-            final Iterator<? extends T> iter = source.iterator();
+            final Iterator<? extends T> iter = elements.iterator();
 
-            for (int i = 0; i < fromIndex && iter.hasNext(); i++) {
-                iter.next();
-            }
+            Iterators.advance(iter, fromIndex);
 
             while (actualLen < expectedLen && iter.hasNext()) {
                 copy[actualLen++] = iter.next();
             }
         }
 
+        return medianOfCopy(copy, actualLen, comparator);
+    }
+
+    // Only for plain array-backed lists. Read all small-range values before invoking the comparator.
+    private static <T> Pair<T, Nullable<T>> medianOfList(final List<? extends T> source, final int from, final int to, final Comparator<? super T> comparator) {
+        final int length = to - from;
+        if (length == 1) {
+            return Pair.of(source.get(from), Nullable.empty());
+        } else if (length == 2) {
+            final T first = source.get(from);
+            final T second = source.get(from + 1);
+            return comparator.compare(first, second) <= 0 ? Pair.of(first, Nullable.of(second)) : Pair.of(second, Nullable.of(first));
+        } else if (length == 3) {
+            return Pair.of(median3(source.get(from), source.get(from + 1), source.get(from + 2), comparator), Nullable.empty());
+        } else if (length >= MIN_INDEXED_RANK_SIZE) {
+            return medianByRank(source, from, to, comparator);
+        } else if (from == 0 && to == source.size()) {
+            return medianOfCopy(source.toArray(), length, comparator);
+        }
+
+        final Object[] copy = new Object[length];
+        for (int i = 0; i < length; i++) {
+            copy[i] = source.get(from + i);
+        }
+
+        return medianOfCopy(copy, length, comparator);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> Pair<T, Nullable<T>> medianByRank(final List<? extends T> source, final int from, final int to, final Comparator<? super T> comparator) {
+        final int length = to - from;
+        final int middle = (length - 1) >>> 1;
+        final boolean even = (length & 1) == 0;
+
+        // If the elements on each side already belong to that side, the middle
+        // objects are exactly the ones a stable sort would pick. For descending
+        // inputs require strict comparisons to avoid reversing any boundary ties.
+        final int left = from + middle;
+        final int right = even ? left + 1 : left;
+        final T first = source.get(left);
+        final T second = source.get(right);
+        final boolean descending = even ? comparator.compare(first, second) > 0 : comparator.compare(source.get(from), first) > 0;
+        if (middleRanksMatch(source, from, to, first, second, comparator, descending)) {
+            return Pair.of(descending ? second : first, even ? Nullable.of(descending ? first : second) : Nullable.empty());
+        }
+
+        final T[] copy = (T[]) (from == 0 && to == source.size() ? source.toArray() : source.subList(from, to).toArray());
+
+        // A few interior comparisons can suggest long ascending runs. TimSort handles
+        // those well. This only chooses an algorithm, never determines a rank.
+        if (increasingSample(copy, comparator)) {
+            return medianOfCopy(copy, length, comparator);
+        }
+
+        N.selectInPlace(copy, middle, comparator);
+        return stableMedianFromPartition(source, from, to, copy, middle, even, comparator);
+    }
+
+    private static <T> boolean middleRanksMatch(final List<? extends T> source, final int from, final int to, final T first, final T second,
+            final Comparator<? super T> comparator, final boolean descending) {
+        final int middle = from + ((to - from - 1) >>> 1);
+
+        if (descending) {
+            for (int i = from, j = to - 1; i < middle; i++, j--) {
+                if (comparator.compare(source.get(i), first) <= 0 || comparator.compare(second, source.get(j)) <= 0) {
+                    return false;
+                }
+            }
+        } else {
+            for (int i = from, j = to - 1; i < middle; i++, j--) {
+                if (comparator.compare(source.get(i), first) > 0 || comparator.compare(second, source.get(j)) > 0) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static <T> boolean increasingSample(final T[] copy, final Comparator<? super T> comparator) {
+        final int stride = copy.length >>> 4;
+
+        for (int i = 1; i < 16; i++) {
+            if (comparator.compare(copy[(i - 1) * stride], copy[i * stride]) >= 0) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static <T> Pair<T, Nullable<T>> stableMedianFromPartition(final List<? extends T> source, final int from, final int to, final T[] copy,
+            final int middle, final boolean even, final Comparator<? super T> comparator) {
+        final T pivot = copy[middle];
+
+        // Partitioning is unstable. The number of equal elements to the left tells
+        // us which occurrence a stable sort places at the lower median.
+        int skip = 0;
+
+        for (int j = 0; j < middle; j++) {
+            if (comparator.compare(copy[j], pivot) == 0) {
+                skip++;
+            }
+        }
+
+        T lower = null;
+        T upper = null;
+        boolean hasUpper = false;
+
+        for (int j = from; j < to; j++) {
+            final T value = source.get(j);
+            final int comparison = comparator.compare(value, pivot);
+
+            if (comparison == 0) {
+                if (skip < 0) {
+                    return Pair.of(lower, Nullable.of(value));
+                }
+
+                if (skip-- == 0) {
+                    if (!even) {
+                        return Pair.of(value, Nullable.empty());
+                    }
+
+                    lower = value;
+                }
+            } else if (even && comparison > 0 && (!hasUpper || comparator.compare(value, upper) < 0)) {
+                // If the tied group ends at the lower median, take the first
+                // occurrence of the next larger value, including a possible null.
+                upper = value;
+                hasUpper = true;
+            }
+        }
+
+        if (skip >= 0 || !hasUpper) {
+            throw new IllegalArgumentException("Comparator changed the ordering of the selected elements");
+        }
+
+        return Pair.of(lower, Nullable.of(upper));
+    }
+
+    private static <T> Pair<T, Nullable<T>> medianOfCopies(final Collection<? extends T> source, final int length, final Comparator<? super T> comparator) {
+        final T value = N.repeatedRank(source, length, comparator);
+        return Pair.of(value, (length & 1) == 0 ? Nullable.of(value) : Nullable.empty());
+    }
+
+    private static <T> Pair<T, Nullable<T>> medianOfRuns(final Multiset<? extends T> counts, final long from, final long to,
+            final Comparator<? super T> comparator) {
+        return medianOfRuns(N.<T> rankedRuns(counts, from, to, comparator, false), to - from);
+    }
+
+    private static <T> Pair<T, Nullable<T>> medianOfRuns(final List<N.RankedRun<T>> runs, final long length) {
+        long lower = (length - 1) / 2;
+
+        for (int i = 0; i < runs.size(); i++) {
+            final N.RankedRun<T> run = runs.get(i);
+
+            if (lower < run.count()) {
+                if ((length & 1) != 0) {
+                    return Pair.of(run.element(), Nullable.empty());
+                }
+
+                // The two middle occurrences straddle runs only at the last slot of this run.
+                // Guard against a shrinking source whose runs end right at the lower median.
+                if (lower + 1 < run.count()) {
+                    return Pair.of(run.element(), Nullable.of(run.element()));
+                }
+
+                if (i + 1 >= runs.size()) {
+                    break;
+                }
+
+                return Pair.of(run.element(), Nullable.of(runs.get(i + 1).element()));
+            }
+
+            lower -= run.count();
+        }
+
+        throw new IllegalArgumentException("Source collection yielded too few occurrences for the selected range");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> Pair<T, Nullable<T>> medianOfCopy(final Object[] copy, final int actualLen, final Comparator<? super T> comparator) {
         if (actualLen == 0) {
             throw new IllegalArgumentException("Source collection yielded no elements while being copied");
         }
 
-        @SuppressWarnings("unchecked")
         final T[] elements = (T[]) copy;
 
         if (actualLen == 1) {

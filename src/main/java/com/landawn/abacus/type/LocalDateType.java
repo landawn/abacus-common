@@ -40,6 +40,10 @@ import com.landawn.abacus.util.N;
  * Database columns are read and written using JDBC's native {@code LocalDate} support with a
  * {@link java.sql.Date} fallback for older drivers.</p>
  *
+ * <p>When converting epoch milliseconds, this handler uses the system default zone
+ * captured when {@link AbstractTemporalType} was initialized. Later changes to the
+ * JVM default leave that zone unchanged.</p>
+ *
  * <p>The serialization {@link com.landawn.abacus.util.DateTimeFormat} of a {@code JsonXmlSerConfig} does not apply
  * to this type: a {@code LocalDate} carries no instant, so {@code serializeTo} always writes the ISO-8601 text
  * (quoted per the config), whatever {@code LONG}/{@code ISO_8601_*} setting is in effect; a field-level
@@ -88,12 +92,6 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      * String str = type.stringOf(date);   // "2021-01-01"
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the LocalDate object to convert; may be {@code null}
      * @return the ISO-8601 date string (e.g., {@code "2021-01-01"}), or {@code null} if the input is {@code null}
      * @see #valueOf(String)
@@ -109,7 +107,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      * Supported conversions:
      * <ul>
      *   <li>{@link LocalDate}: returned unchanged</li>
-     *   <li>{@link Number}: treated as milliseconds since the epoch and read in the default zone</li>
+     *   <li>{@link Number} supplies epoch milliseconds, interpreted in the default zone. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Date} (including its SQL subclasses): its epoch-millisecond value, read in the default zone</li>
      *   <li>{@link java.util.Calendar}: read in the zone attached to the calendar, so the result carries the calendar's
      *       own displayed date (a calendar with no zone falls back to the default zone)</li>
@@ -118,7 +116,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      *       displayed in the value's own offset or zone, like a {@code Calendar}; the instant is not re-read in the default
      *       zone</li>
      *   <li>{@code null}: returns {@code null}</li>
-     *   <li>any other type: converted to its string representation with {@link N#stringOf(Object)}, then parsed via
+     *   <li>any other type: converted to its string representation with {@link N#stringOf(Object) N.stringOf}, then parsed via
      *       {@link #valueOf(String)} (the text of a {@code LocalDateTime} or {@code LocalTime} is rejected)</li>
      * </ul>
      *
@@ -134,7 +132,8 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      *
      * @param obj The object to convert to LocalDate
      * @return The LocalDate representation of the object, or {@code null} if the input is null
-     * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
+     * @throws IllegalArgumentException if the number is non-finite or outside the {@code long} range,
+     *         or the input is a non-lenient calendar containing invalid field values.
      * @throws java.time.DateTimeException if the input is an {@code Instant} outside the {@code LocalDate} range
      *         (for example {@link Instant#MAX}), or a {@code Calendar} whose {@code TimeZone} has an unrepresentable zone ID.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid ISO-8601
@@ -146,10 +145,10 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
             return null;
         } else if (obj instanceof LocalDate localDate) {
             return localDate;
-        } else if (obj instanceof Number) {
-            return LocalDate.ofInstant(Instant.ofEpochMilli(((Number) obj).longValue()), DEFAULT_ZONE_ID);
-        } else if (obj instanceof java.util.Date) {
-            return LocalDate.ofInstant(Instant.ofEpochMilli(((java.util.Date) obj).getTime()), DEFAULT_ZONE_ID);
+        } else if (obj instanceof Number num) {
+            return LocalDate.ofInstant(Instant.ofEpochMilli(epochMillis(num)), DEFAULT_ZONE_ID);
+        } else if (obj instanceof java.util.Date date) {
+            return LocalDate.ofInstant(Instant.ofEpochMilli(date.getTime()), DEFAULT_ZONE_ID);
         } else if (obj instanceof java.util.Calendar cal) {
             // Keep the zone the caller attached to the Calendar: a Calendar's displayed fields are stated in its own
             // zone, and a LocalDate is nothing but displayed fields, so rebuilding in the JVM default zone would
@@ -173,14 +172,13 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
 
     /**
      * Parses a string to create a LocalDate object.
-     * The method supports multiple formats:
      * <ul>
      *   <li>{@code null}, empty string, or the literal {@code "null"} (case-insensitive) returns {@code null}</li>
      *   <li>{@code "sysTime"} or {@code "SYS_TIME"} (case-insensitive) returns the current {@code LocalDate}</li>
-     *   <li>Numeric strings of more than four characters (an optional sign followed by ASCII decimal digits only; no {@code 0x} hex, no {@code L} suffix) are treated as
-     *       milliseconds since the epoch, interpreted in the system default zone (shorter numeric strings such as
-     *       {@code "1234"} are handed to the ISO parser and rejected)</li>
-     *   <li>ISO-8601 formatted strings are parsed directly via {@link LocalDate#parse(CharSequence)}</li>
+     *   <li>A decimal {@code long} with more than four characters, counting an optional leading sign,
+     *       represents epoch milliseconds in the captured {@link #DEFAULT_ZONE_ID}. Only ASCII digits are accepted.
+     *       For example, {@code "-2024"} is a millisecond count and {@code "2024"} is rejected.</li>
+     *   <li>Four-digit ISO years are parsed directly. Other dates use {@link LocalDate#parse(CharSequence)}.</li>
      * </ul>
      *
      * <p>Every string produced by {@link LocalDate#toString()} can be parsed back into an equivalent value
@@ -195,14 +193,10 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      * LocalDate date3 = type.valueOf("1609459200000");
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form produced by
-     * {@code stringOf} back into a value of this type. Because {@code stringOf} delegates to
-     * {@link LocalDate#toString()}, the value returned by {@code toString()} round-trips as well.</p>
-     *
      * @param str the string to parse
      * @return the parsed {@code LocalDate} object, or {@code null} if the input is {@code null}, empty, or the literal {@code "null"}
-     * @throws DateTimeParseException if the string is neither a millisecond number of more than
-     *         four characters (within the {@code long} range) nor an ISO-8601 {@code LocalDate} representation
+     * @throws DateTimeParseException if a nonempty value other than a null or system-time token
+     *         cannot be parsed as epoch milliseconds or an ISO-8601 {@code LocalDate}
      * @see #valueOf(Object)
      * @see #stringOf(LocalDate)
      */
@@ -217,16 +211,9 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
             return LocalDate.now();
         }
 
-        if (isPossibleMillis(str)) {
-            try {
-                // Long.parseLong, not Numbers.toLong: epoch text is decimal digits only, like the java.util.Date /
-                // Calendar handlers ("0x1F4A0" must not become 128160 ms). Overflow is reported as NFE here; the
-                // ArithmeticException arm keeps the shape of the sibling handlers, whose char[] fast path reports it
-                // that way. Either exception falls through to the ISO parser's documented DateTimeParseException.
-                return LocalDate.ofInstant(Instant.ofEpochMilli(Long.parseLong(str)), DEFAULT_ZONE_ID);
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
+        final Instant epoch = tryEpochMillis(str);
+        if (epoch != null) {
+            return LocalDate.ofInstant(epoch, DEFAULT_ZONE_ID);
         }
 
         // The yyyy-MM-dd text stringOf writes is read directly (same value, a fraction of the cost); any other text,
@@ -280,14 +267,6 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
         return LocalDate.of(year, month, day);
     }
 
-    private static int parseTwoDigits(final String text, final int index) {
-        final int high = text.charAt(index) - '0';
-        final int low = text.charAt(index + 1) - '0';
-
-        return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
-    }
-
-    // Package-private (review 2026-11-26 nit I3c): LocalDateTimeType's char[] fast path reads its date part with it.
     @MayReturnNull
     static LocalDate parseIsoLocalDate(final char[] cbuf, final int offset) {
         if (cbuf[offset + 4] != '-' || cbuf[offset + 7] != '-') {
@@ -314,13 +293,6 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
         }
 
         return LocalDate.of(year, month, day);
-    }
-
-    private static int parseTwoDigits(final char[] cbuf, final int index) {
-        final int high = cbuf[index] - '0';
-        final int low = cbuf[index + 1] - '0';
-
-        return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
     }
 
     /**
@@ -361,15 +333,9 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
             }
         }
 
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return LocalDate.ofInstant(Instant.ofEpochMilli(parseLong(cbuf, offset, length)), DEFAULT_ZONE_ID);
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
+        final Instant epoch = tryEpochMillis(cbuf, offset, length);
 
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return epoch == null ? valueOf(String.valueOf(cbuf, offset, length)) : LocalDate.ofInstant(epoch, DEFAULT_ZONE_ID);
     }
 
     /**
@@ -398,9 +364,10 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
         try {
             return rs.getObject(columnIndex, LocalDate.class);
         } catch (final SQLException e) {
-            final Date ts = rs.getDate(columnIndex);
-
-            return ts == null ? null : ts.toLocalDate();
+            return jdbcFallback(e, () -> {
+                final Date value = rs.getDate(columnIndex);
+                return value == null ? null : value.toLocalDate();
+            });
         }
     }
 
@@ -430,9 +397,10 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
         try {
             return rs.getObject(columnName, LocalDate.class);
         } catch (final SQLException e) {
-            final Date ts = rs.getDate(columnName);
-
-            return ts == null ? null : ts.toLocalDate();
+            return jdbcFallback(e, () -> {
+                final Date value = rs.getDate(columnName);
+                return value == null ? null : value.toLocalDate();
+            });
         }
     }
 
@@ -454,6 +422,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      * @param statement The PreparedStatement to set the parameter on
      * @param columnIndex The parameter index (1-based) to set
      * @param x The LocalDate value to set, or {@code null} to set SQL NULL
+     * @throws ArithmeticException if the fallback cannot represent the date in epoch milliseconds.
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fallback fails.
      */
@@ -462,7 +431,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
         try {
             statement.setObject(columnIndex, x);
         } catch (final SQLException e) {
-            statement.setDate(columnIndex, x == null ? null : Date.valueOf(x));
+            bindFallback(e, () -> statement.setDate(columnIndex, x == null ? null : Utils.toSqlDate(x)));
         }
     }
 
@@ -484,6 +453,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      * @param statement The CallableStatement to set the parameter on
      * @param parameterName The name of the parameter to set
      * @param x The LocalDate value to set, or {@code null} to set SQL NULL
+     * @throws ArithmeticException if the fallback cannot represent the date in epoch milliseconds.
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fallback fails.
      */
@@ -492,7 +462,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
         try {
             statement.setObject(parameterName, x);
         } catch (final SQLException e) {
-            statement.setDate(parameterName, x == null ? null : Date.valueOf(x));
+            bindFallback(e, () -> statement.setDate(parameterName, x == null ? null : Utils.toSqlDate(x)));
         }
     }
 }

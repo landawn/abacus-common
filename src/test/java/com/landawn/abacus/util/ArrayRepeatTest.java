@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,7 +11,50 @@ import org.junit.jupiter.api.Test;
 
 public class ArrayRepeatTest extends ArrayTestSupport {
 
-    // repeat
+    @Test
+    public void testIncompatibleComponentIsRejectedBeforeAllocation() {
+        final Number value = 1.5;
+        assertThrows(ArrayStoreException.class, () -> Array.repeat(value, Integer.MAX_VALUE, Integer.class));
+        assertEquals(Integer[].class, Array.repeat(value, 0, Integer.class).getClass());
+        final Number[] values = { value };
+        assertThrows(ArrayStoreException.class, () -> Array.repeat(values, Integer.MAX_VALUE, Integer.class));
+        assertEquals(0, Array.repeat(values, 0, Integer.class).length);
+        assertArrayEquals(new Integer[] { 1, null, 1, null }, Array.repeat(new Number[] { 1, null }, 2, Integer.class));
+    }
+
+    @Test
+    public void testRepeat_singletonArrays() {
+        assertArrayEquals(new boolean[] { true, true }, Array.repeat(new boolean[] { true }, 2));
+        assertArrayEquals(new char[] { 'z', 'z' }, Array.repeat(new char[] { 'z' }, 2));
+        assertArrayEquals(new byte[] { -2, -2 }, Array.repeat(new byte[] { -2 }, 2));
+        assertArrayEquals(new short[] { 0, 0 }, Array.repeat(new short[] { 0 }, 2));
+        assertArrayEquals(new int[] { 7, 7 }, Array.repeat(new int[] { 7 }, 2));
+        assertArrayEquals(new long[] { -8, -8 }, Array.repeat(new long[] { -8 }, 2));
+        assertArrayEquals(new double[] { -0d, -0d }, Array.repeat(new double[] { -0d }, 2));
+        assertArrayEquals(new String[] { null, null }, Array.repeat(new String[] { null }, 2));
+
+        final int[] input = { 1 };
+        assertNotSame(input, Array.repeat(input, 1));
+        final int bits = 0x7fc01234;
+        for (final float value : Array.repeat(new float[] { Float.intBitsToFloat(bits) }, 513)) {
+            assertEquals(bits, Float.floatToRawIntBits(value));
+        }
+
+        final Number[] references = { Integer.valueOf(300) };
+        final Number[] repeated = Array.repeat(references, 513, Integer.class);
+        assertEquals(Integer[].class, repeated.getClass());
+        assertEquals(513, repeated.length);
+        for (final Number value : repeated) {
+            assertSame(references[0], value);
+        }
+    }
+
+    @Test
+    public void testRepeatNonNull_dimensionLimit() {
+        final Object deepest = java.lang.reflect.Array.newInstance(Integer.class, new int[255]);
+        assertThrows(IllegalArgumentException.class, () -> Array.repeatNonNull(deepest, 0));
+        assertThrows(IllegalArgumentException.class, () -> Array.repeatNonNull(deepest, 1));
+    }
 
     @Test
     public void testRepeat_boolean() {

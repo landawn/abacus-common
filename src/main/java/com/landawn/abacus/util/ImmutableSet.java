@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.util;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -24,11 +25,12 @@ import com.landawn.abacus.annotation.Beta;
 
 /**
  * An immutable implementation of the {@link Set} interface.
- * Once created, the contents of an {@code ImmutableSet} cannot be modified.
+ * Elements cannot be added or removed through the {@code ImmutableSet} API.
  * All mutating operations ({@code add}, {@code remove}, {@code clear}, etc.) throw {@link UnsupportedOperationException}.
  *
- * <p>Note: instances created via {@link #wrap(Set)} delegate to the supplied backing set; the immutability
- * guarantee then depends on that backing set not being modified externally.</p>
+ * <p>Instances created via {@link #wrap(Set)} reflect external changes to the backing set.
+ * Copies are shallow. As with other sets, keep element equality and hash codes stable while
+ * an element belongs to a set.</p>
  *
  * <p>This class provides several static factory methods for creating instances:</p>
  * <ul>
@@ -39,12 +41,9 @@ import com.landawn.abacus.annotation.Beta;
  *   <li>{@link #builder()} - provides a builder for constructing sets incrementally</li>
  * </ul>
  *
- * <p>The implementation preserves the encounter order of the source: {@link #copyOf(Collection)} and
- * {@link #copyOf(Object[])} keep each distinct element at the position of its first occurrence.</p>
- *
- * <p><b>Note:</b> the {@code of(...)} factory methods and the no-arg {@link #builder()} both preserve
- * the order in which the elements are supplied (they are backed by a {@code LinkedHashSet}). To use a
- * different backing set type, pass it explicitly to {@link #builder(Set)}.</p>
+ * <p>The {@code of(...)} and {@code copyOf(...)} methods preserve the order of first
+ * occurrence, as does the no-argument {@link #builder()}. A builder created with
+ * {@link #builder(Set)} uses the supplied set's iteration order.</p>
  *
  * <p>Null elements are supported if the underlying set implementation supports them.</p>
  *
@@ -75,10 +74,9 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
 
     // Collections.emptySet()'s spliterator is Spliterators.emptySpliterator(), which reports only
     // SIZED|SUBSIZED and so drops the DISTINCT that Set.spliterator() promises and the ORDERED that every
-    // other ImmutableSet built by of(...)/copyOf(...)/builder() reports (they all back onto a LinkedHashSet);
-    // an operator that intersects characteristics (Stream.concat) then yields an unordered stream. Same fix
-    // as ImmutableList.EMPTY and ImmutableMap.EMPTY; do NOT "simplify" this to Set.of(): its contains(null)
-    // throws NullPointerException, which this empty set must not.
+    // other ImmutableSet built by of(...)/copyOf(...)/builder() reports. Stream.concat intersects these
+    // characteristics, so losing ORDERED here also affects nonempty results. Set.of() rejects contains(null).
+    // Neither alternative meets both contracts.
     @SuppressWarnings("rawtypes")
     private static final ImmutableSet EMPTY = new ImmutableSet(Collections.unmodifiableSet(new LinkedHashSet<>(0)), true, true);
 
@@ -107,7 +105,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @param isUnmodifiable {@code true} if the provided set is already unmodifiable and does not need wrapping.
      * @param ownsBacking {@code true} only if no other modifiable reference to {@code set} survives this call;
      *        see {@link ImmutableCollection#ownsBacking}.
-     * @throws NullPointerException if {@code set} is {@code null} and {@code isUnmodifiable} is false
+     * @throws NullPointerException if {@code set} is {@code null}
      */
     ImmutableSet(final Set<? extends E> set, final boolean isUnmodifiable, final boolean ownsBacking) throws NullPointerException {
         super(isUnmodifiable ? set : Collections.unmodifiableSet(set), ownsBacking);
@@ -143,15 +141,12 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * }</pre>
      *
      * @param <E> the type of the element.
-     * @param e1 the single element to be contained in the ImmutableSet.
+     * @param e1 the single element to be contained in the ImmutableSet, which may be {@code null}.
      * @return an ImmutableSet containing only the specified element.
      */
     public static <E> ImmutableSet<E> of(final E e1) {
-        final Set<E> set = LinkedHashSet.newLinkedHashSet(1);
-
-        set.add(e1);
-
-        return new ImmutableSet<>(set, false, true);
+        // A singleton preserves null support and encounter order without a hash table.
+        return new ImmutableSet<>(Collections.singleton(e1), true, true);
     }
 
     /**
@@ -488,16 +483,16 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
             return empty();
         } else if (elements.length == 1) {
             return of(elements[0]);
+        } else if (elements.length > N.SET_COPY_THRESHOLD) {
+            return copyOf(Arrays.asList(elements));
         } else {
-            // Fill the LinkedHashSet straight from the array; routing through copyOf(Collection) would build
-            // an intermediate ArrayList first and then copy that into the set.
-            final Set<E> set = LinkedHashSet.newLinkedHashSet(elements.length);
+            final LinkedHashSet<E> set = LinkedHashSet.newLinkedHashSet(elements.length);
 
             for (final E e : elements) {
                 set.add(e);
             }
 
-            return new ImmutableSet<>(set, false, true);
+            return fromCopy(set);
         }
     }
 
@@ -511,24 +506,18 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * presented through a wrapper such as {@code Collections.unmodifiableSet(aLinkedHashSet)}, whose
      * concrete class reveals nothing about its ordering.</p>
      *
-     * <p><b>Note:</b> only the elements and their order are copied, never the source's element-comparison
-     * rule. The copy is a {@link LinkedHashSet}, so its elements are compared with
-     * {@code equals}/{@code hashCode}. A source that uses some other rule - a {@link java.util.SortedSet}
+     * <p>Only the elements and their order are copied. The result uses ordinary
+     * {@code equals}/{@code hashCode} semantics. A source that uses some other rule - a {@link java.util.SortedSet}
      * with a {@link java.util.Comparator}, or a set built over
      * {@code Collections.newSetFromMap(new IdentityHashMap<>())} - therefore yields a copy that can answer
      * {@link #contains(Object)} differently from the source, and that silently drops elements the source
      * considered distinct (two {@code equals}-equal elements held apart by an identity-based source collapse
      * into one). Use {@link ImmutableSortedSet#copyOf(Collection)} to keep a comparator.</p>
      *
-     * <p>The copy is skipped only when {@code c} is a <i>plain</i> {@code ImmutableSet} that already owns its
-     * backing storage - that is, one produced by this class's own {@code of(...)}, {@code copyOf(...)} or
-     * {@link #empty()}, by a consumed no-argument {@link #builder()}, or by {@code toImmutableSet()} on an
-     * {@link ObjIterator}. An {@code ImmutableSet} produced by
-     * {@link #wrap(Set)} or {@link #builder(Set)} is a live view over storage its creator may still modify,
-     * so it is copied like any other collection; and a
-     * subtype that compares elements by some other rule - {@link ImmutableSortedSet} or
-     * {@link ImmutableNavigableSet} with a {@link java.util.Comparator} - is likewise copied, so that the
-     * element-comparison rule stated above is dropped whatever the source's ownership.</p>
+     * <p>A plain {@code ImmutableSet} that owns its backing storage can be reused. Examples include
+     * {@code of(...)}, {@code copyOf(...)}, {@link #empty()} and the result of the no-argument
+     * {@link #builder()}. A live view over caller-owned storage is always copied, as are subtypes
+     * such as {@link ImmutableSortedSet} and {@link ImmutableNavigableSet}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -552,17 +541,46 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
     public static <E> ImmutableSet<E> copyOf(final Collection<? extends E> c) {
         if (c != null && c.getClass() == ImmutableSet.class && ((ImmutableSet<E>) c).ownsBacking) {
             return (ImmutableSet<E>) c;
-        } else if (N.isEmpty(c)) {
+        } else if (c == null) {
             return empty();
-        } else {
-            // Size the copy for c's own element count: the LinkedHashSet(Collection) constructor never
-            // allocates fewer than 16 hash buckets, several times what a small immutable copy needs.
-            final Set<E> set = LinkedHashSet.newLinkedHashSet(c.size());
-
-            set.addAll(c);
-
-            return new ImmutableSet<>(set, false, true);
         }
+
+        final Collection<? extends E> elements = N.setElements(c);
+        final int size = elements.size();
+
+        if (size > N.SET_COPY_THRESHOLD) {
+            return fromCopy(N.copyWithDistinctCapacity(elements, size, LinkedHashSet::newLinkedHashSet));
+        }
+
+        final Iterator<? extends E> iter = elements.iterator();
+
+        if (!iter.hasNext()) {
+            return empty();
+        }
+
+        final E first = iter.next();
+
+        if (!iter.hasNext()) {
+            return of(first);
+        }
+
+        final LinkedHashSet<E> set = LinkedHashSet.newLinkedHashSet(size);
+        set.add(first);
+
+        do {
+            set.add(iter.next());
+        } while (iter.hasNext());
+
+        return fromCopy(set);
+    }
+
+    private static <E> ImmutableSet<E> fromCopy(final LinkedHashSet<E> set) {
+        // A large-hint or concurrently cleared source can yield zero elements after allocating a set.
+        if (set.isEmpty()) {
+            return empty();
+        }
+
+        return set.size() == 1 ? of(set.getFirst()) : new ImmutableSet<>(set, false, true);
     }
 
     /**
@@ -699,27 +717,15 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      *
      * @param <E> the type of elements in the set being built.
      */
-    public static final class Builder<E> {
+    public static final class Builder<E> extends ImmutableCollection.BuilderSupport {
         private final Set<E> set;
 
         /** Whether {@link #set} is the builder's own storage, unreachable to any caller. */
         private final boolean ownsStorage;
 
-        /** Set by {@link #build()}; further element additions are rejected from then on. */
-        private boolean built;
-
         Builder(final Set<E> holder, final boolean ownsStorage) {
             set = holder;
             this.ownsStorage = ownsStorage;
-        }
-
-        /**
-         * @throws IllegalStateException if this builder has already been consumed by {@code build()}
-         */
-        private void assertNotBuilt() throws IllegalStateException {
-            if (built) {
-                throw new IllegalStateException("This builder has already been consumed by build() and cannot be modified");
-            }
         }
 
         /**
@@ -737,12 +743,16 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
          *
          * @param element the element to add, may be {@code null}.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<E> add(final E element) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            set.add(element);
+            try {
+                set.add(element);
+            } finally {
+                endMutation();
+            }
 
             return this;
         }
@@ -761,16 +771,20 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
          *
          * @param elements the elements to add, may be {@code null} or empty.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         @SafeVarargs
         public final Builder<E> add(final E... elements) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (N.notEmpty(elements)) {
-                for (final E e : elements) {
-                    set.add(e);
+            try {
+                if (N.notEmpty(elements)) {
+                    for (final E e : elements) {
+                        set.add(e);
+                    }
                 }
+            } finally {
+                endMutation();
             }
 
             return this;
@@ -791,13 +805,18 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
          *
          * @param c the collection containing elements to add, may be {@code null} or empty.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<E> addAll(final Collection<? extends E> c) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (N.notEmpty(c)) {
-                set.addAll(c);
+            try {
+                if (N.notEmpty(c)) {
+                    // Caller-provided storage may observe each attempted insertion.
+                    set.addAll(ownsStorage ? N.setElements(c) : N.membershipElements(c));
+                }
+            } finally {
+                endMutation();
             }
 
             return this;
@@ -818,15 +837,36 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
          *
          * @param iterator the iterator over elements to add, may be {@code null}.
          * @return this builder instance for method chaining.
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          */
         public Builder<E> addAll(final Iterator<? extends E> iterator) throws IllegalStateException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (iterator != null) {
-                while (iterator.hasNext()) {
-                    set.add(iterator.next());
+            try {
+                final ImmutableIterator<?> runs = ownsStorage && iterator instanceof ImmutableIterator<?> cursor ? cursor : null;
+                // Asking a view for a run walks its whole chain. Ask the cheap leaf first, which must
+                // have a run for the view to have one; with no possible run use the plain loop.
+                final ImmutableIterator<?> probe = runs == null ? null : ImmutableList.runSource(runs);
+
+                if (probe == null) {
+                    if (iterator != null) {
+                        while (iterator.hasNext()) {
+                            set.add(iterator.next());
+                        }
+                    }
+                } else {
+                    while (iterator.hasNext()) {
+                        final long copies = probe != runs && probe.repeatedPrefixSize() <= 1 ? -1 : runs.repeatedPrefixSize();
+                        final E value = iterator.next();
+                        // Insertion can rebalance existing keys and run user code. Only skip
+                        // repetitions after an ordinary scalar duplicate left the set unchanged.
+                        if (!set.add(value) && copies > 1 && N.isBuiltinScalar(value)) {
+                            Iterators.advance(iterator, copies - 1);
+                        }
+                    }
                 }
+            } finally {
+                endMutation();
             }
 
             return this;
@@ -854,9 +894,10 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
          * }</pre>
          *
          * @return a new ImmutableSet containing all distinct elements added to the builder.
+         * @throws IllegalStateException if called while this builder is being modified.
          */
         public ImmutableSet<E> build() {
-            built = true;
+            markBuilt();
 
             return new ImmutableSet<>(set, false, ownsStorage);
         }

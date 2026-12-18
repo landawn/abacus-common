@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -18,6 +19,15 @@ public class AbstractPrimitiveArrayTypeTest extends TestBase {
     @BeforeEach
     public void setUp() {
         intArrayType = createType("int[]");
+    }
+
+    @Test
+    public void expandedArrayLengthCapsBeforeIntegerOverflow() {
+        assertEquals(1, AbstractPrimitiveArrayType.expandedArrayLength(0));
+        assertEquals(7, AbstractPrimitiveArrayType.expandedArrayLength(4));
+        assertEquals(Integer.MAX_VALUE, AbstractPrimitiveArrayType.expandedArrayLength(1_500_000_000));
+        assertEquals(Integer.MAX_VALUE, AbstractPrimitiveArrayType.expandedArrayLength(Integer.MAX_VALUE - 1));
+        assertThrows(OutOfMemoryError.class, () -> AbstractPrimitiveArrayType.expandedArrayLength(Integer.MAX_VALUE));
     }
 
     @Test

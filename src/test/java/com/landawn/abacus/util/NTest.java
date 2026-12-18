@@ -19,6 +19,8 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.lang.management.ManagementFactory;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.AbstractCollection;
@@ -53,19 +55,19 @@ import org.junit.jupiter.api.io.TempDir;
 
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
-import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.XmlDeserConfig;
 import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.u.Nullable;
+import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.u.OptionalDouble;
 import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.function.IntPredicate;
 import com.landawn.abacus.util.function.Predicate;
 import com.landawn.abacus.util.stream.Stream;
-import com.landawn.abacus.util.u.Nullable;
-import com.landawn.abacus.util.u.Optional;
-import com.landawn.abacus.util.u.OptionalDouble;
 
 import testfixtures.entity.extendDirty.basic.Account;
 
@@ -1045,6 +1047,67 @@ public class NTest extends NTestSupport {
             assertTrue(N.contains(a, Float.NEGATIVE_INFINITY));
             assertTrue(N.contains(a, Float.NaN));
         }
+    }
+
+    @Test
+    public void testDatasetKeySelectionValidatesOrdinaryErrorsBeforeReadingRows() {
+        final Dataset a = Dataset.rows(List.of("id"), new Object[][] { { 1 } });
+        assertEquals("Duplicated column names in keyColumnNames: [x, x]",
+                assertThrows(IllegalArgumentException.class, () -> N.intersection(a, a, List.of("x", "x"))).getMessage());
+        assertEquals("A Dataset=[id] does not contain all keyColumnNames=[x]",
+                assertThrows(IllegalArgumentException.class, () -> N.difference(a, a, List.of("x"))).getMessage());
+        assertEquals("The first specified Dataset is null",
+                assertThrows(IllegalArgumentException.class, () -> N.symmetricDifference(null, a, List.of("x", "x"))).getMessage());
+
+        final Set<String> names = new IdentityHashSet<>(List.of(new String("id"), new String("id")));
+        assertEquals(2, names.size());
+        assertFalse(N.containsDuplicates(names)); // Standalone duplicate detection retains the set's policy.
+        assertThrows(IllegalArgumentException.class, () -> N.intersection(a, a, names));
+    }
+
+    @Test
+    public void testDatasetKeySelectionPairsColumnsByNameAcrossDifferentIterationOrders() {
+        final Dataset left = Dataset.rows(List.of("a", "b"), new Object[][] { { 1, 2 }, { 2, 1 } });
+        final Dataset right = Dataset.rows(List.of("b", "a"), new Object[][] { { 2, 1 } });
+        final Collection<String> keys = new AbstractCollection<>() {
+            private boolean reverse;
+
+            @Override
+            public Iterator<String> iterator() {
+                reverse = !reverse;
+                return (reverse ? List.of("a", "b") : List.of("b", "a")).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+
+        assertEquals(List.of(1), N.intersection(left, right, keys).copyColumn("a"));
+        assertEquals(List.of(2), N.difference(left, right, keys).copyColumn("a"));
+    }
+
+    @Test
+    public void testDatasetKeySelectionRejectsLargeInputsBeforeFormattingTheError() {
+        final Dataset table = Dataset.rows(List.of("id"), new Object[][] { { 1 } });
+        final Collection<String> keys = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                throw new AssertionError("traversed the oversized selection");
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+
+        assertEquals("Cannot select 2147483647 distinct columns from 1",
+                assertThrows(IllegalArgumentException.class, () -> N.intersection(table, table, keys)).getMessage());
+        final List<String> copies = Collections.nCopies(Integer.MAX_VALUE, "id");
+        assertThrows(IllegalArgumentException.class, () -> N.difference(table, table, copies));
+        assertThrows(IllegalArgumentException.class, () -> N.symmetricDifference(table, table, ImmutableCollection.wrap(copies)));
     }
 
     // G113-04 (OPEN, code unchanged): multi-key Dataset intersection/difference consume one occurrence of b per matching row of a.
@@ -2121,6 +2184,63 @@ public class NTest extends NTestSupport {
         assertEquals(new java.util.LinkedHashSet<>(constants), new java.util.LinkedHashSet<>(percentiles.keySet()));
         // 10% is followed directly by 15%: there is no constant for every integer percent between 1% and 99%.
         assertEquals(constants.indexOf(Percentage._10) + 1, constants.indexOf(Percentage._15));
+    }
+
+    @Test
+    public void testIndexedPercentilesReuseEachSortedSlotIncludingNullsAndTies() {
+        for (final int length : new int[] { 1, 2, 3, 7, 10, 50, 100, 1_010, 2_500 }) {
+            final int[] sorted = new int[length];
+            for (int i = 0; i < length; i++) {
+                sorted[i] = i;
+            }
+            final var expected = N.percentilesOfSorted(sorted);
+            final List<Long> calls = new ArrayList<>();
+            final var actual = InternalUtil.percentilesAt(length, position -> {
+                calls.add(position);
+                return (int) position;
+            });
+            assertEquals(expected, actual);
+            assertEquals(expected.values().stream().distinct().map(Integer::longValue).toList(), calls);
+            assertEquals(expected, InternalUtil.percentilesAt(BigInteger.valueOf(length), BigInteger::intValueExact));
+        }
+
+        final String[] sorted = { null, new String("tie"), new String("tie") };
+        final var expected = N.percentilesOfSorted(sorted);
+        final var actual = InternalUtil.percentilesAt(3, position -> sorted[(int) position]);
+        assertEquals(expected.keySet(), actual.keySet());
+        expected.forEach((p, value) -> assertSame(value, actual.get(p)));
+        final var generated = InternalUtil.percentilesAt(BigInteger.TWO, position -> new Object());
+        assertSame(generated.get(Percentage._0_0001), generated.get(Percentage._45));
+        assertNotSame(generated.get(Percentage._45), generated.get(Percentage._50));
+        assertSame(generated.get(Percentage._50), generated.get(Percentage._99_9999));
+    }
+
+    @Test
+    public void testIndexedPercentilesUseExactPositionsAtBothIntegerLimits() {
+        final long threshold = Long.MAX_VALUE / 1_000_000L;
+        for (final BigInteger length : List.of(BigInteger.valueOf(Integer.MAX_VALUE), BigInteger.ONE.shiftLeft(32), BigInteger.valueOf(threshold),
+                BigInteger.valueOf(threshold + 1), BigInteger.valueOf(Long.MAX_VALUE), BigInteger.ONE.shiftLeft(63), BigInteger.ONE.shiftLeft(64))) {
+            final var positions = InternalUtil.percentilesAt(length, index -> index);
+            assertEquals(Percentage.values().length, positions.size());
+            for (final Percentage p : Percentage.values()) {
+                final BigInteger exact = new BigDecimal(length).multiply(BigDecimal.valueOf(p.doubleValue())).toBigInteger();
+                assertEquals(exact, positions.get(p));
+            }
+            if (length.bitLength() < Long.SIZE) {
+                assertEquals(positions, InternalUtil.percentilesAt(length.longValueExact(), BigInteger::valueOf));
+            }
+        }
+    }
+
+    @Test
+    public void testIndexedPercentilesRequirePositiveLengthAndAnIndexer() {
+        for (final long size : new long[] { -1, 0 }) {
+            assertThrows(IllegalArgumentException.class, () -> InternalUtil.percentilesAt(size, index -> fail()));
+            assertThrows(IllegalArgumentException.class, () -> InternalUtil.percentilesAt(BigInteger.valueOf(size), index -> fail()));
+        }
+        assertThrows(IllegalArgumentException.class, () -> InternalUtil.percentilesAt(null, index -> fail()));
+        assertThrows(IllegalArgumentException.class, () -> InternalUtil.percentilesAt(1L, null));
+        assertThrows(IllegalArgumentException.class, () -> InternalUtil.percentilesAt(BigInteger.ONE, null));
     }
 
     @Test
@@ -4932,9 +5052,9 @@ public class NTest extends NTestSupport {
 
             if (sumOverflows(a)) {
                 overflowing++;
-                assertEquals(Double.doubleToRawLongBits(expected), Double.doubleToRawLongBits(primitive), Arrays.toString(a));
             }
 
+            assertEquals(Double.doubleToRawLongBits(expected), Double.doubleToRawLongBits(primitive), Arrays.toString(a));
             assertEquals(Double.doubleToRawLongBits(primitive), Double.doubleToRawLongBits(boxed), Arrays.toString(a));
         }
 
@@ -5746,27 +5866,39 @@ public class NTest extends NTestSupport {
     }
 
     @Test
-    public void testHashKey() {
-        final Object nullKey = N.hashKey(null);
-        assertNotNull(nullKey);
-        assertSame(nullKey, N.hashKey(null));
-
+    public void distinctKeysPreserveNullsMarkersAndArrayIdentity() throws Exception {
+        final Object marker = ClassUtil.newNullSentinel();
         final Object value = new Object();
-        assertSame(value, N.hashKey(value));
-
         final int[] empty = new int[0];
-        assertSame(empty, N.hashKey(empty));
-        assertNotSame(empty, N.hashKey(new int[0]));
-
         final Object[] nested = { "a", new int[] { 1, 2 }, null };
         final Wrapper<Object[]> wrapped = Wrapper.of(new Object[] { "a", new int[] { 1, 2 }, null });
-        assertSame(nested, N.hashKey(nested));
-        assertSame(wrapped, N.hashKey(wrapped));
-        final Set<Object> keys = new HashSet<>();
-        assertTrue(keys.add(N.hashKey(nested)));
-        assertTrue(keys.add(wrapped));
-        assertFalse(keys.add(N.hashKey(nested)));
-        assertTrue(keys.add(N.hashKey(new Object[] { "a", new int[] { 1, 2 }, null })));
+        final List<Object> expected = Arrays.asList(null, marker, ClassUtil.newNullSentinel(), value, empty, new int[0], nested, wrapped,
+                new Object[] { "a", new int[] { 1, 2 }, null });
+        final List<Object> repeated = new ArrayList<>(expected);
+        repeated.addAll(expected);
+
+        assertFalse(N.containsDuplicates(expected));
+        assertFalse(N.containsDuplicates(expected.toArray()));
+        assertFalse(Seq.of(expected).containsDuplicates());
+        assertTrue(N.containsDuplicates(repeated));
+        assertTrue(Seq.of(repeated).containsDuplicates());
+
+        final List<Object> distinct = N.distinct(repeated);
+        assertEquals(expected, distinct);
+        for (int i = 0; i < expected.size(); i++) {
+            assertSame(expected.get(i), distinct.get(i));
+        }
+        assertEquals(expected, N.distinct(repeated.toArray()));
+        assertEquals(expected, N.distinct(repeated.iterator()));
+        assertEquals(expected, N.distinct(repeated, 0, repeated.size()));
+        assertEquals(expected, N.distinctBy(repeated, key -> key));
+        assertEquals(expected, N.distinctBy(repeated.toArray(), key -> key));
+        assertEquals(expected, N.distinctBy(repeated.iterator(), key -> key));
+        assertEquals(expected, N.distinctBy(repeated, 0, repeated.size(), key -> key));
+        assertEquals(expected, Seq.of(repeated).distinct().toList());
+        assertEquals(expected, Seq.of(repeated).distinctBy(key -> key).toList());
+        assertTrue(N.removeDuplicates(repeated));
+        assertEquals(expected, repeated);
     }
 
     @Test

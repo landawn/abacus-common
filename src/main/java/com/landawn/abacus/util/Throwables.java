@@ -16,154 +16,47 @@ package com.landawn.abacus.util;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.Reader;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.UndeclaredThrowableException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ExecutionException;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.util.u.Nullable;
 
 /**
- * A comprehensive utility class providing exception-handling functional interfaces and utilities
- * for working with checked exceptions in functional programming contexts. This final class serves
- * as the central hub for all exception-throwing functional operations, offering a complete set of
- * throwable variants of standard Java functional interfaces, along with utilities for safe execution
- * and exception management in functional code.
+ * Functional interfaces whose methods can throw a declared exception. For example, a
+ * {@code Throwables.Function<Path, String, IOException>} can refer directly to
+ * {@code Files::readString}. Calling it directly preserves the checked exception type.
  *
- * <p>Throwables bridges the fundamental gap between Java's checked exception system and modern
- * functional programming paradigms. It provides exception-safe versions of all standard functional
- * interfaces. The {@code unchecked()} adapters provided by selected core interfaces make those
- * operations usable where an unchecked functional interface is required; checked failures are
- * converted to runtime exceptions at that boundary.</p>
- *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Complete Functional Interface Coverage:</b> Exception-throwing variants of all standard Java functional interfaces</li>
- *   <li><b>Primitive Type Support:</b> Specialized interfaces for all primitive types (boolean, char, byte, short, int, long, float, double)</li>
- *   <li><b>Multi-Arity Operations:</b> Support for unary, binary, ternary, and n-ary functional operations</li>
- *   <li><b>Type-Safe Exception Handling:</b> Generic exception types provide compile-time safety and documentation</li>
- *   <li><b>Lazy Initialization:</b> Support through {@link N#lazyInitChecked(Throwables.Supplier)}</li>
- *   <li><b>Utility Execution Methods:</b> Safe execution wrappers for exception-throwing operations</li>
- *   <li><b>Standard API Adapters:</b> {@code unchecked()} adapters on selected core interfaces</li>
- *   <li><b>Performance Optimization:</b> Primitive specializations avoid boxing/unboxing overhead</li>
- * </ul>
- *
- * <p><b>Core Problem Solved:</b>
- * Java's functional interfaces (Function, Consumer, Predicate, etc.) cannot throw checked exceptions,
- * forcing developers to either:</p>
- * <ul>
- *   <li>Wrap checked exceptions in RuntimeException (losing type safety)</li>
- *   <li>Use verbose try-catch blocks within lambda expressions</li>
- *   <li>Avoid functional programming patterns when checked exceptions are involved</li>
- * </ul>
- * <p>Throwables solves this by providing exception-throwing variants that maintain type safety
- * and let exception-throwing code be written as lambdas and method references.</p>
- *
- * <p><b>Common Use Cases:</b></p>
- * <ul>
- *   <li><b>File I/O Operations:</b> Processing files in streams with IOException handling</li>
- *   <li><b>Database Operations:</b> JDBC operations in functional pipelines with SQLException handling</li>
- *   <li><b>Network Operations:</b> HTTP requests and API calls with various checked exceptions</li>
- *   <li><b>Serialization:</b> Object serialization/deserialization with ClassNotFoundException handling</li>
- *   <li><b>Reflection:</b> Dynamic method invocation with reflection exceptions</li>
- *   <li><b>External API Integration:</b> Third-party library calls that throw checked exceptions</li>
- *   <li><b>Resource Management:</b> Safe resource operations with exception propagation</li>
- * </ul>
+ * <p>Use {@link EE} or {@link EEE} to declare two or three exception types, or
+ * {@link Iterator} for a source whose traversal can fail. Selected interfaces provide
+ * {@code unchecked()} adapters for callers such as Java streams.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // File processing with IOException handling
- * List<String> fileContents = filePaths.stream()
- *     .map(((Throwables.Function<Path, String, IOException>) Files::readString).unchecked())
- *     .collect(Collectors.toList());
+ * Path file = Path.of("config.txt");
+ * Throwables.Function<Path, String, IOException> reader = Files::readString;
  *
- * // Database operations with SQLException handling
- * List<User> users = userIds.stream()
- *     .map(((Throwables.Function<Integer, User, SQLException>) this::findUserById).unchecked())
- *     .collect(Collectors.toList());
+ * // Direct calls retain the declared IOException.
+ * String content = reader.apply(file);
  *
- * // Safe execution with exception handling
- * Throwables.run(() -> {
- *     // Code that may throw checked exceptions
- *     Files.delete(tempFile);
- *     connection.close();
- * });
+ * // The adapter can be passed to a standard Java stream.
+ * List<String> contents = List.of(file).stream()
+ *     .map(reader.unchecked())
+ *     .toList();
  *
- * // Safe call with fallback for exception-throwing operations
- * String content = Throwables.call(() -> Files.readString(filePath), "");
- *
- * // Lazy initialization with exception handling
- * Throwables.Supplier<DatabaseConnection, SQLException> connectionSupplier =
- *     N.lazyInitChecked(() -> createDatabaseConnection());
- *
- * // Processing with exception-aware operations
- * List<Integer> indices = IntStream.range(0, 100).boxed().collect(Collectors.toList());
- * indices.forEach(i -> Throwables.run(() -> processIndex(i)));
+ * // Supply a fallback or defer reading until the first call to get().
+ * String fallback = Throwables.call(() -> reader.apply(file), "");
+ * Throwables.Supplier<String, IOException> lazy = N.lazyInitChecked(() -> reader.apply(file));
  * }</pre>
- *
- * <p><b>Functional Interface Categories:</b></p>
- * <ul>
- *   <li><b>Core Interfaces:</b> {@code Supplier<T, E>}, {@code Consumer<T, E>}, {@code Function<T, R, E>}, {@code Predicate<T, E>}</li>
- *   <li><b>Binary Operations:</b> {@code BiFunction<T, U, R, E>}, {@code BiConsumer<T, U, E>}, {@code BiPredicate<T, U, E>}</li>
- *   <li><b>Operators:</b> {@code UnaryOperator<T, E>}, {@code BinaryOperator<T, E>}, {@code TernaryOperator<T, E>}</li>
- *   <li><b>Primitive Suppliers:</b> {@code BooleanSupplier<E>}, {@code IntSupplier<E>}, {@code LongSupplier<E>}, etc.</li>
- *   <li><b>Primitive Consumers:</b> {@code BooleanConsumer<E>}, {@code IntConsumer<E>}, {@code LongConsumer<E>}, etc.</li>
- *   <li><b>Primitive Functions:</b> {@code ToIntFunction<T, E>}, {@code IntFunction<R, E>}, {@code IntToLongFunction<E>}, etc.</li>
- *   <li><b>Primitive Predicates:</b> {@code IntPredicate<E>}, {@code LongPredicate<E>}, {@code DoublePredicate<E>}, etc.</li>
- *   <li><b>Mixed Type Operations:</b> {@code ObjIntConsumer<T, E>}, {@code IntObjFunction<T, R, E>}, etc.</li>
- * </ul>
- *
- * <p><b>Exception Type Safety:</b></p>
- * <ul>
- *   <li><b>Generic Exception Types:</b> All interfaces are parameterized with exception type {@code <E extends Throwable>}</li>
- *   <li><b>Compile-Time Safety:</b> Exception types are checked at compilation time</li>
- *   <li><b>Documentation:</b> Exception types serve as documentation of possible failure modes</li>
- *   <li><b>Multiple Exceptions:</b> Use a common superclass as the exception type, or the {@link EE}/{@link EEE} interfaces for separate exception types</li>
- * </ul>
- *
- * <p><b>Primitive Type Support:</b>
- * Complete coverage for all primitive types with optimized performance:</p>
- * <ul>
- *   <li><b>Boolean:</b> {@code BooleanSupplier}, {@code BooleanConsumer}, {@code BooleanPredicate}, etc.</li>
- *   <li><b>Character:</b> {@code CharSupplier}, {@code CharConsumer}, {@code CharFunction}, etc.</li>
- *   <li><b>Numeric Types:</b> byte, short, int, long, float, double with full interface coverage</li>
- *   <li><b>Performance Benefit:</b> Avoid boxing/unboxing overhead compared to object variants</li>
- * </ul>
- *
- * <p><b>Multi-Arity Operations:</b></p>
- * <ul>
- *   <li><b>Unary:</b> Single parameter operations (standard Function, Consumer, Predicate)</li>
- *   <li><b>Binary:</b> Two parameter operations (BiFunction, BiConsumer, BiPredicate)</li>
- *   <li><b>Ternary:</b> Three parameter operations (TriFunction, TriConsumer, TriPredicate)</li>
- *   <li><b>N-Ary:</b> Variable parameter operations (NFunction for flexible parameter counts)</li>
- * </ul>
- *
- * <p><b>Lazy Initialization Support:</b></p>
- * <ul>
- *   <li><b>{@link N#lazyInitChecked(Throwables.Supplier)}:</b> Thread-safe lazy initialization with exception handling</li>
- *   <li><b>Single Computation:</b> Ensures supplier is called exactly once on success</li>
- *   <li><b>Result Caching:</b> Caches the successfully computed result for all subsequent accesses</li>
- *   <li><b>Memory Efficiency:</b> Minimal overhead until first access</li>
- * </ul>
- *
- * <p><b>Utility Execution Methods:</b></p>
- * <ul>
- *   <li><b>{@code run()}:</b> Execute exception-throwing Runnable with RuntimeException wrapping</li>
- *   <li><b>{@code call()}:</b> Execute exception-throwing Callable with RuntimeException wrapping</li>
- *   <li><b>Safe Execution:</b> Automatic exception handling and wrapping for functional contexts</li>
- *   <li><b>Error Propagation:</b> Preserve original exception information in wrapped exceptions</li>
- * </ul>
- *
- * <p><b>Performance Characteristics:</b></p>
- * <ul>
- *   <li>Interface creation: O(1) - minimal object creation overhead</li>
- *   <li>Primitive operations: No boxing/unboxing overhead compared to object variants</li>
- *   <li>Exception handling: Minimal overhead when no exceptions are thrown</li>
- *   <li>Lazy initialization: O(1) access after first computation, thread-safe</li>
- * </ul>
  *
  * <p><b>Thread Safety:</b></p>
  * <ul>
@@ -173,17 +66,8 @@ import com.landawn.abacus.util.u.Nullable;
  *   <li><b>Utility Methods:</b> The static methods keep no per-call state, but do not synchronize caller-provided callbacks</li>
  * </ul>
  *
- * <p><b>Integration with Standard APIs:</b></p>
+ * <p><b>Composition and adapters</b></p>
  * <ul>
- *   <li><b>Stream API:</b> Selected core interfaces can be adapted with {@code unchecked()}</li>
- *   <li><b>Other standard APIs:</b> Use the appropriate unchecked adapter where a JDK functional interface is required</li>
- *   <li><b>Direct invocation:</b> Calling a throwable interface directly preserves its declared exception type</li>
- * </ul>
- *
- * <p><b>Exception Handling Philosophy:</b></p>
- * <ul>
- *   <li><b>Preserve Type Information:</b> Generic exception types maintain compile-time safety</li>
- *   <li><b>Fail Fast:</b> Exceptions are propagated immediately rather than being silently ignored</li>
  *   <li><b>Limited composition:</b> The interfaces here are mostly bare functional contracts. The only composition
  *       helpers are {@link Predicate#negate()} and the {@code andThen} methods of {@link NFunction} and its primitive
  *       {@code *NFunction} variants; there is no {@code Function.andThen/compose}, {@code Predicate.and/or} or
@@ -220,7 +104,9 @@ import com.landawn.abacus.util.u.Nullable;
  * {@code unchecked()} adapters and the static {@code run}/{@code call} helpers alike - first peels an
  * {@link java.util.concurrent.ExecutionException}, {@link java.lang.reflect.InvocationTargetException} or
  * {@link java.lang.reflect.UndeclaredThrowableException} down to its cause and converts <i>that</i>, so the
- * wrapper instance does not appear in the thrown exception at all. An {@code ExecutionException(IOException)}
+ * wrapper instance normally does not appear in the thrown exception. Unwrapping stops after
+ * {@value ExceptionUtil#MAX_DEPTH_FOR_LOOP_CAUSE} wrappers, with the remaining wrapper handled as described by
+ * {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}. An {@code ExecutionException(IOException)}
  * therefore surfaces as {@code UncheckedIOException(IOException)}, and an
  * {@code ExecutionException(IllegalStateException)} surfaces as that {@code IllegalStateException} itself
  * rather than being wrapped. A wrapper whose cause is {@code null} has nothing to peel and is converted on its
@@ -229,59 +115,8 @@ import com.landawn.abacus.util.u.Nullable;
  * only to the rethrown exception: an {@code actionOnError} or {@code predicate} argument is always handed the
  * original, un-peeled throwable.</p>
  *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use specific exception types rather than generic Exception for better error handling</li>
- *   <li>Prefer primitive specializations when working with primitive data for better performance</li>
- *   <li>Use {@link N#lazyInitChecked(Throwables.Supplier)} for expensive computations that may throw exceptions</li>
- *   <li>Combine with {@link Fnn} utility methods for enhanced functional programming capabilities</li>
- *   <li>Consider exception handling strategy at the application boundary rather than within streams</li>
- * </ul>
- *
- * <p><b>Error Handling:</b></p>
- * <ul>
- *   <li>Methods requiring callbacks validate them eagerly and throw {@link IllegalArgumentException} for {@code null}</li>
- *   <li>Preserves original exception types and stack traces through functional chains</li>
- *   <li>Provides automatic RuntimeException wrapping for checked exceptions in utility methods</li>
- *   <li>Maintains exception causality for debugging and error analysis</li>
- * </ul>
- *
- * <p><b>Memory Management:</b></p>
- * <ul>
- *   <li>Functional interfaces are lightweight with minimal memory footprint</li>
- *   <li>A lazy initializer holds a strong reference to its computed value for its own lifetime; it does not support
- *       weak or soft values, so use an external cache with weak/soft values when a large value must remain
- *       collectable</li>
- *   <li>Primitive specializations reduce memory pressure compared to boxed variants</li>
- *   <li>The shared empty iterator holds no user data; its only field is the inherited close flag, whose flip is
- *       a no-op because it has no resource to release</li>
- * </ul>
- *
- * <p><b>Nested Utility Classes:</b></p>
- * <ul>
- *   <li><b>{@link Iterator}:</b> An iterator whose {@code hasNext()}/{@code next()} may throw a checked exception</li>
- *   <li><b>{@link EE}:</b> Utility class for handling multiple exception types simultaneously</li>
- *   <li><b>{@link EEE}:</b> Utility class for handling three different exception types in operations</li>
- * </ul>
- *
- * <p><b>Comparison with Standard Functional Interfaces:</b></p>
- * <ul>
- *   <li><b>Exception Handling:</b> Can throw checked exceptions unlike standard interfaces</li>
- *   <li><b>Type Safety:</b> Compile-time exception type checking and documentation</li>
- *   <li><b>Completeness:</b> Full coverage including primitive types and multi-arity operations</li>
- *   <li><b>Interoperability:</b> Standard-side {@code com.landawn.abacus.util.function} interfaces convert to throwable
- *       ones with {@code toThrowable()}; the reverse {@code unchecked()} adapter exists only on the core object
- *       interfaces listed under "Exception Handling Philosophy"</li>
- * </ul>
- *
- * <p><b>Integration with Fnn:</b>
- * This class works seamlessly with {@link Fnn} which provides factory methods and utilities
- * for creating and manipulating throwable functional interfaces:</p>
- * <ul>
- *   <li>Fnn provides factory methods for creating Throwables functional interfaces</li>
- *   <li>Throwables provides the interface definitions and utility execution methods</li>
- *   <li>Together they form a complete functional programming toolkit with exception handling</li>
- * </ul>
+ * <p>{@link N#lazyInitChecked(Throwables.Supplier)} retries failed computations and keeps a
+ * strong reference to the first successful result, including a {@code null} result.</p>
  *
  * @see Seq
  * @see Fnn
@@ -324,14 +159,11 @@ public final class Throwables {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Execute code that throws IOException
-     * Throwables.run(() -> {
-     *     Files.delete(tempFile);
-     *     Files.createDirectory(newDir);
-     * });
-     *
-     * // Use in stream operations
-     * filePaths.forEach(path -> Throwables.run(() -> Files.delete(path)));
+     * List<Path> paths = List.of(Path.of("first.txt"), Path.of("second.txt"));
+     * paths.forEach(path -> Throwables.run(() -> {
+     *     String content = Files.readString(path);
+     *     System.out.println(content);
+     * }));
      * }</pre>
      *
      * @param command the runnable command to execute that may throw a checked exception
@@ -372,16 +204,11 @@ public final class Throwables {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Log errors instead of throwing
-     * Throwables.run(
-     *     () -> riskyOperation(),
-     *     ex -> logger.error("Operation failed", ex)
-     * );
-     *
-     * // Collect errors for batch processing
+     * // Continue processing other files after an error.
+     * List<Path> files = List.of(Path.of("first.txt"), Path.of("second.txt"));
      * List<Throwable> errors = new ArrayList<>();
      * files.forEach(file -> Throwables.run(
-     *     () -> processFile(file),
+     *     () -> System.out.println(Files.readString(file)),
      *     errors::add
      * ));
      * }</pre>
@@ -424,16 +251,13 @@ public final class Throwables {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Read file content
+     * Path path = Path.of("first.txt");
      * String content = Throwables.call(() -> Files.readString(path));
      *
-     * // Use in stream map operation
+     * List<Path> paths = List.of(path, Path.of("second.txt"));
      * List<String> contents = paths.stream()
      *     .map(p -> Throwables.call(() -> Files.readString(p)))
-     *     .collect(Collectors.toList());
-     *
-     * // Parse with exceptions
-     * Config config = Throwables.call(() -> objectMapper.readValue(json, Config.class));
+     *     .toList();
      * }</pre>
      *
      * @param <R> the type of the result returned by the callable
@@ -489,16 +313,16 @@ public final class Throwables {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Return empty list on error
+     * Path path = Path.of("config.txt");
      * List<String> lines = Throwables.call(
      *     () -> Files.readAllLines(path),
      *     ex -> Collections.emptyList()
      * );
      *
-     * // Transform exception to error response
-     * Response response = Throwables.call(
-     *     () -> apiClient.fetchData(),
-     *     ex -> Response.error(ex.getMessage())
+     * // Include details of the failure in the result.
+     * String message = Throwables.call(
+     *     () -> Files.readString(path),
+     *     ex -> "Unable to read " + path + " (" + ex.getMessage() + ")"
      * );
      * }</pre>
      *
@@ -564,7 +388,7 @@ public final class Throwables {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String result = Throwables.call(
-     *     () -> riskyOperation(),
+     *     () -> Files.readString(Path.of("config.txt")),
      *     () -> "default value"
      * );
      * }</pre>
@@ -624,6 +448,7 @@ public final class Throwables {
      *
      * <p><b>Overload selection examples</b> (each command fails, as when {@code path} does not exist):</p>
      * <pre>{@code
+     * Path path = Path.of("missing.txt");
      * java.util.function.Supplier<? extends String> s = () -> "fallback";
      * Object a = Throwables.call(() -> { throw new IOException(); }, s);  // "fallback": s is invoked
      * Object b = Throwables.call(() -> Files.readString(path), s);        // s itself: the default value
@@ -640,11 +465,13 @@ public final class Throwables {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Parse with default
+     * String userInput = "unknown";
      * int value = Throwables.call(() -> Integer.parseInt(userInput), 0);
      *
      * // Load configuration with fallback
+     * Path path = Path.of("config.properties");
      * String setting = Throwables.call(
-     *     () -> loadFromFile("config.properties"),
+     *     () -> Files.readString(path),
      *     "default-config"
      * );
      *
@@ -700,18 +527,11 @@ public final class Throwables {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Handle only IOException
+     * Path path = Path.of("config.txt");
      * String content = Throwables.call(
      *     () -> Files.readString(path),
      *     ex -> ex instanceof IOException,
      *     () -> "default content"
-     * );
-     *
-     * // Fall back to the cache on specific errors
-     * Data result = Throwables.call(
-     *     () -> fetchFromRemote(),
-     *     ex -> ex.getMessage() != null && ex.getMessage().contains("timeout"),
-     *     () -> fetchFromCache()
      * );
      * }</pre>
      *
@@ -719,7 +539,8 @@ public final class Throwables {
      * @param command the callable command to execute that may throw a checked exception
      * @param predicate the predicate that tests whether to handle the exception or rethrow it; it receives the
      *        exception exactly as thrown, including any {@code ExecutionException}/{@code InvocationTargetException}/
-     *        {@code UndeclaredThrowableException} wrapper - only the rethrow path peels those off
+     *        {@code UndeclaredThrowableException} wrapper. Conversion on rejection reuses the causes
+     *        observed while checking for interruption.
      * @param supplier the supplier that provides an alternative result if the predicate returns true
      * @return the result returned by the callable command if successful, or the result from the supplier if an exception occurs and the predicate returns true
      * @throws IllegalArgumentException if any of {@code command}, {@code predicate}, {@code supplier} is {@code null}.
@@ -737,13 +558,8 @@ public final class Throwables {
         try {
             return command.call();
         } catch (final Throwable e) {
-            restoreInterruptedStatusIfNeeded(e);
-
-            if (predicate.test(e)) {
-                return supplier.get();
-            } else {
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            checkFallback(e, predicate);
+            return supplier.get();
         }
     }
 
@@ -782,6 +598,7 @@ public final class Throwables {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Return -1 only for NumberFormatException
+     * String input = "unknown";
      * int value = Throwables.call(
      *     () -> Integer.parseInt(input),
      *     ex -> ex instanceof NumberFormatException,
@@ -789,6 +606,7 @@ public final class Throwables {
      * );
      *
      * // Return null only when the file does not exist
+     * Path path = Path.of("config.txt");
      * String content = Throwables.call(
      *     () -> Files.readString(path),
      *     ex -> ex instanceof NoSuchFileException,
@@ -800,7 +618,8 @@ public final class Throwables {
      * @param command the callable command to execute that may throw a checked exception
      * @param predicate the predicate that tests whether to handle the exception or rethrow it; it receives the
      *        exception exactly as thrown, including any {@code ExecutionException}/{@code InvocationTargetException}/
-     *        {@code UndeclaredThrowableException} wrapper - only the rethrow path peels those off
+     *        {@code UndeclaredThrowableException} wrapper. Conversion on rejection reuses the causes
+     *        observed while checking for interruption.
      * @param defaultValue the default value to return if the predicate returns true
      * @return the result returned by the callable command if successful, or the default value if an exception occurs and the predicate returns true
      * @throws IllegalArgumentException if any of {@code command}, {@code predicate} is {@code null}.
@@ -816,13 +635,8 @@ public final class Throwables {
         try {
             return command.call();
         } catch (final Throwable e) {
-            restoreInterruptedStatusIfNeeded(e);
-
-            if (predicate.test(e)) {
-                return defaultValue;
-            } else {
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            checkFallback(e, predicate);
+            return defaultValue;
         }
     }
 
@@ -830,45 +644,73 @@ public final class Throwables {
      * Restores the current thread's interrupted status when {@code e} is an interruption signal: an
      * {@link InterruptedException} itself, or one wrapped in an
      * {@link java.lang.reflect.InvocationTargetException} or {@link java.lang.reflect.UndeclaredThrowableException}
-     * (looked through up to {@code MAX_INTERRUPT_UNWRAP_DEPTH} = 100 nested wrappers, the same bound as
+     * (looked through up to {@value ExceptionUtil#MAX_DEPTH_FOR_LOOP_CAUSE} nested wrappers, the same bound as
      * {@code ExceptionUtil.toRuntimeException}; a deeper chain leaves the status unchanged).
      * An {@code InterruptedException} found under an {@link java.util.concurrent.ExecutionException} was raised on
      * another thread and does not interrupt this one.
      *
      * @param e the failure caught from a user-supplied operation
      */
-    private static void restoreInterruptedStatusIfNeeded(Throwable e) {
-        // Mirror ExceptionUtil.toRuntimeException(e, true), which the rethrow paths use, so that a handled or
-        // fallback-absorbed failure keeps the interrupt exactly when a rethrown one would: InvocationTargetException
-        // and UndeclaredThrowableException are raised on the calling thread and keep the interrupt's meaning, while an
-        // ExecutionException reports another thread's failure. The depth bound guards against cyclic cause chains
-        // (ExceptionUtil also gives up without interrupting when its equivalent bound is exhausted).
-        for (int depth = 0; depth <= MAX_INTERRUPT_UNWRAP_DEPTH; depth++) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-
-            if (e instanceof java.util.concurrent.ExecutionException || e == null) {
-                return;
-            }
-
-            if (!(e instanceof java.lang.reflect.InvocationTargetException || e instanceof java.lang.reflect.UndeclaredThrowableException)) {
-                return;
-            }
-
-            e = e.getCause();
-        }
+    private static void restoreInterruptedStatusIfNeeded(final Throwable e) {
+        checkFallback(e, null);
     }
 
-    /** Same depth budget as {@code ExceptionUtil}'s wrapper-unwrapping loop. */
-    private static final int MAX_INTERRUPT_UNWRAP_DEPTH = 100;
+    private static void checkFallback(final Throwable failure, final java.util.function.Predicate<? super Throwable> predicate) {
+        Throwable current = failure;
+        IdentityHashMap<Throwable, Throwable> causes = null;
+
+        for (int depth = 0; depth <= ExceptionUtil.MAX_DEPTH_FOR_LOOP_CAUSE; depth++) {
+            if (current instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+
+            // Do not inspect an ExecutionException before the predicate. It reports another thread.
+            if (!(current instanceof InvocationTargetException || current instanceof UndeclaredThrowableException)
+                    || (causes != null && causes.containsKey(current))) {
+                break;
+            }
+
+            final Throwable cause = current.getCause();
+            // A wrapper can override getCause(). Keep the path so rejection cannot replace the
+            // observed failure or interrupt the caller based on a second answer. The common single
+            // wrapper around an ordinary cause can convert that cause directly without a map.
+            if (causes == null && (cause == null || cause instanceof InvocationTargetException || cause instanceof UndeclaredThrowableException
+                    || cause instanceof ExecutionException)) {
+                causes = new IdentityHashMap<>(2);
+            }
+            if (causes != null) {
+                causes.put(current, cause);
+            }
+
+            current = cause;
+        }
+
+        if (predicate != null && !predicate.test(failure)) {
+            throw ExceptionUtil.convert(causes == null ? current : failure, true, false, ExceptionUtil.WrapperSuppression.IGNORE, causes);
+        }
+    }
 
     /**
      * Shared instance used by all empty iterators; it holds no user data and its inherited close flag releases nothing.
      */
     @SuppressWarnings("rawtypes")
     private static final Throwables.Iterator EMPTY = new Throwables.Iterator() {
+        @Override
+        long remainingForCount() {
+            return 0L;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return true;
+        }
+
+        @Override
+        boolean countFitsInLong() {
+            return true;
+        }
+
         @Override
         public boolean hasNext() {
             return false;
@@ -903,12 +745,15 @@ public final class Throwables {
      * An iterator that can throw checked exceptions during iteration.
      * This iterator provides hasNext(), next(), and other iteration methods that can throw exceptions of type E.
      * It declares its own {@link #closeResource()} method and deliberately does not implement
-     * {@code AutoCloseable}, so it cannot be used in try-with-resources; close it explicitly
-     * (for example in a {@code finally} block) when it holds resources. Like every iterator, it is
-     * stateful and consumption changes its cursor; it is neither immutable nor generally thread-safe.
+     * {@code AutoCloseable}, so it cannot be used in try-with-resources. See {@link #ofLines(Reader)}
+     * for closing explicitly. When {@code E} extends {@link Exception}, {@link Seq#of(Throwables.Iterator)}
+     * can take ownership and close it automatically. Each iterator is stateful, and advancing it changes
+     * its cursor. Iterators generally require external synchronization for concurrent use.
      * Exhaustion and terminal operations do not close the iterator automatically. Callers must close
      * resource-backed iterators. Closing an iterator returned by
      * {@link #filter(Throwables.Predicate)} or {@link #map(Throwables.Function)} closes its source.
+     * Chains of map, filter, defer and concat use bounded call depth for traversal and close,
+     * including when these wrappers alternate.
      * What a closed iterator does next depends on the factory: iterators returned by {@link #defer(java.util.function.Supplier)},
      * {@link #concat(Throwables.Iterator...)}, {@link #concat(Collection)}, {@link #filter(Throwables.Predicate)},
      * {@link #map(Throwables.Function)} and
@@ -940,6 +785,84 @@ public final class Throwables {
          * @throws E if determining the capability requires initialization that fails
          */
         boolean supportsFailureAtomicAdvance() throws E {
+            return false;
+        }
+
+        /**
+         * Describes how a positive advance would be performed. A split can track
+         * each successful read of an ordinary walk and resume it after failure.
+         * Transparent adapters return their delegate so the caller can follow
+         * deep chains iteratively, retaining any custom bulk implementation.
+         *
+         * @return this iterator for a walk, its delegate for a forwarded skip or {@code null} for a bulk operation
+         * @throws E if resolving a lazy delegate fails
+         */
+        Iterator<?, ? extends E> advanceWalkSource() throws E {
+            return advancesByNext(this) ? this : null;
+        }
+
+        /**
+         * Number of elements that can be counted by advancing without skipping any observable work.
+         * A negative result requires normal traversal. Large and unbounded sources may saturate at
+         * {@link Long#MAX_VALUE}. Only bounded terminals can use this as an exact size.
+         *
+         * @return the remaining size up to {@code Long.MAX_VALUE}, or {@code -1} if unknown
+         * @throws E if preparing a pending source fails
+         */
+        long remainingForCount() throws E {
+            return -1;
+        }
+
+        // Discard at most limit already buffered results, without probing the source or running callbacks.
+        @SuppressWarnings("unused")
+        long skipBuffered(final long limit) {
+            return 0;
+        }
+
+        /**
+         * Counts a bounded prefix of a cycle for a terminal operation.
+         *
+         * @param skipped initial elements excluded from the count
+         * @param limit maximum number of elements to count after the skip
+         * @return the prefix count, or {@code -1} if unsupported, leaving the source untouched
+         * @throws E if an implementation fails while traversing the cycle
+         */
+        @SuppressWarnings("unused")
+        long tryCountCyclePrefix(final long skipped, final long limit) throws E {
+            return -1;
+        }
+
+        // Marks this iterator as shared/retained by an alias so bounded prefix counting preserves
+        // its cursor position instead of retiring it. Returns the next upstream iterator to walk
+        // iteratively without opening lazy suppliers, or null if none.
+        Throwables.Iterator<?, ?> markSharedAndNext() {
+            return null;
+        }
+
+        static void markSharedChain(Throwables.Iterator<?, ?> cursor) {
+            Throwables.Iterator<?, ?> checkpoint = cursor;
+            long steps = 0;
+            while (cursor != null) {
+                final Throwables.Iterator<?, ?> next = cursor.markSharedAndNext();
+                if (next == cursor || next == checkpoint) {
+                    break;
+                }
+                steps++;
+                if ((steps & (steps - 1)) == 0) {
+                    checkpoint = next;
+                }
+                cursor = next;
+            }
+        }
+
+        /**
+         * Whether a terminal count is guaranteed to fit in a long, even when its exact size is unknown.
+         * A false result leaves the bound unknown. This never authorizes skipping callbacks.
+         *
+         * @return whether at most {@code Long.MAX_VALUE} elements remain
+         * @throws E if preparing a deferred source fails
+         */
+        boolean countFitsInLong() throws E {
             return false;
         }
 
@@ -1068,15 +991,33 @@ public final class Throwables {
          * @return an iterator containing only the specified element
          */
         public static <T, E extends Throwable> Throwables.Iterator<T, E> just(final T value) {
-            return new SingletonIterator<>(value);
+            return new RepeatedIterator<>(value, 1);
         }
 
-        private static final class SingletonIterator<T, E extends Throwable> extends Throwables.Iterator<T, E> {
+        // Shared with Seq so adapting a copies list preserves its compact representation and live cursor.
+        static final class RepeatedIterator<T, E extends Throwable> extends Throwables.Iterator<T, E> {
             private T val;
-            private boolean done = false;
+            private int remaining;
 
-            private SingletonIterator(final T val) {
+            private RepeatedIterator(final T val, final int remaining) {
                 this.val = val;
+                this.remaining = remaining;
+            }
+
+            T value() {
+                return val;
+            }
+
+            @Override
+            long skipBuffered(final long limit) {
+                final long consumed = Math.max(0, Math.min(limit, remaining));
+                advance(consumed);
+                return consumed;
+            }
+
+            @Override
+            long remainingForCount() {
+                return remaining;
             }
 
             @Override
@@ -1086,7 +1027,7 @@ public final class Throwables {
 
             @Override
             public boolean hasNext() {
-                return !done;
+                return remaining > 0;
             }
 
             /**
@@ -1095,36 +1036,61 @@ public final class Throwables {
              */
             @Override
             public T next() throws NoSuchElementException {
-                if (done) {
+                if (remaining == 0) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 final T ret = val;
-                val = null;
-                done = true;
+                if (--remaining == 0) {
+                    val = null;
+                }
 
                 return ret;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || done) {
-                    return;
+                if (n >= remaining) {
+                    remaining = 0;
+                    val = null;
+                } else if (n > 0) {
+                    remaining -= (int) n;
                 }
-
-                val = null;
-                done = true;
             }
 
             @Override
             public long count() {
-                if (done) {
-                    return 0;
-                }
-
+                final int result = remaining;
                 val = null;
-                done = true;
-                return 1;
+                remaining = 0;
+                return result;
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] output) {
+                N.checkArgNotNull(output, cs.a);
+                final T value = val;
+                // Match the ordinary iterator: a failed store consumes the input, a null destination does not.
+                final int size = (int) count();
+                final A[] result = output.length >= size ? output : N.newArray(output.getClass().getComponentType(), size);
+                if (value != null || result == output) {
+                    Arrays.fill(result, 0, size, value);
+                }
+                if (size < result.length) {
+                    result[size] = null;
+                }
+                return result;
+            }
+
+            @Override
+            public List<T> toList() {
+                final T value = val;
+                final int size = (int) count();
+                final List<T> result = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) {
+                    result.add(value);
+                }
+                return result;
             }
         }
 
@@ -1198,6 +1164,11 @@ public final class Throwables {
                 this.arr = arr;
                 this.cursor = fromIndex;
                 this.toIndex = toIndex;
+            }
+
+            @Override
+            long remainingForCount() {
+                return toIndex - cursor;
             }
 
             @Override
@@ -1314,6 +1285,8 @@ public final class Throwables {
 
         /**
          * Returns an iterator over the elements in the specified Iterable.
+         * For a {@link java.util.Collections#nCopies(int, Object)} list, {@link #advance(long)}
+         * and {@link #count()} take constant time.
          *
          * <p>The returned iterator holds no resource, so {@link #closeResource()} is a no-op on it: it does
          * <i>not</i> end the iteration, and the remaining elements can still be read after it is called.</p>
@@ -1331,23 +1304,10 @@ public final class Throwables {
          * @return an iterator over the elements in the iterable, or an empty iterator if the iterable is null
          */
         public static <T, E extends Throwable> Iterator<T, E> of(final Iterable<? extends T> iterable) {
-            if (iterable == null) {
-                return empty();
+            if (N.occurrenceSource(iterable) instanceof List<? extends T> list && N.isCopiesList(list)) {
+                return list.isEmpty() ? empty() : new RepeatedIterator<>(list.getFirst(), list.size());
             }
-
-            final java.util.Iterator<? extends T> iter = iterable.iterator();
-
-            return new Throwables.Iterator<>() {
-                @Override
-                public boolean hasNext() {
-                    return iter.hasNext();
-                }
-
-                @Override
-                public T next() throws E {
-                    return iter.next();
-                }
-            };
+            return iterable == null ? empty() : adapt(iterable.iterator());
         }
 
         /**
@@ -1369,10 +1329,10 @@ public final class Throwables {
          * @return a Throwables.Iterator wrapping the specified iterator, or an empty iterator if {@code iterator} is null
          */
         public static <T, E extends Exception> Throwables.Iterator<T, E> of(final java.util.Iterator<? extends T> iterator) {
-            if (iterator == null) {
-                return EMPTY;
-            }
+            return iterator == null ? empty() : adapt(iterator);
+        }
 
+        private static <T, E extends Throwable> Iterator<T, E> adapt(final java.util.Iterator<? extends T> iterator) {
             return new Throwables.Iterator<>() {
                 @Override
                 public boolean hasNext() throws E {
@@ -1394,17 +1354,23 @@ public final class Throwables {
          * <p>The iterator is initialized on the first call to {@code hasNext()}, {@code next()}, a positive
          * {@code advance(long)}, or {@code count()}. A non-positive advance remains a no-op and does not initialize it.
          * The underlying iterator is only closed if it has been initialized when {@code closeResource()} is called.
+         * After {@code hasNext()} returns {@code false}, subsequent reads do not probe the source again. The caller still
+         * needs to call {@code closeResource()} to release an initialized source.
          * If creation fails with an unchecked exception, that exception is propagated and creation is retried on the next access
          * while the wrapper remains open.
          * Recursive initialization throws {@link IllegalStateException} and also leaves creation retryable.
-         * If the supplier catches that failure and still returns an iterator, the returned iterator is closed before the
+         * If the supplier catches that failure and returns an independent iterator, that iterator is closed before the
          * failure is thrown. A failure while closing it is suppressed on the {@code IllegalStateException}, except that
          * {@link ThreadDeath} and {@link VirtualMachineError} propagate instead, with the {@code IllegalStateException}
          * suppressed on them.
          * If the supplier closes the wrapper during creation, its returned iterator is immediately closed
          * and the wrapper remains exhausted.
          * The returned iterator throws {@link IllegalStateException} on access if {@code iteratorSupplier}
-         * returns {@code null} or the wrapper itself; this factory does not invoke the supplier.
+         * returns {@code null} or the wrapper itself. This factory does not invoke the supplier.
+         * Chains of deferred, mapped and filtered iterators use bounded call depth. A supplier that
+         * would complete a cycle through these wrappers fails with {@link IllegalStateException}.
+         * Only that supplier is retried. A concatenation can still yield its earlier elements
+         * before traversal reaches a cyclic input.
          * Closing before initialization releases the supplier without invoking it, so a closed wrapper can never
          * acquire a resource. After {@code closeResource()} the wrapper reports itself exhausted, exactly as
          * {@link #concat(Throwables.Iterator...)}, {@link #concat(Collection)}, {@link #filter(Throwables.Predicate)}
@@ -1426,15 +1392,9 @@ public final class Throwables {
          * <pre>{@code
          * Throwables.Iterator<String, IOException> iter = Throwables.Iterator.defer(() ->
          *         Throwables.Iterator.ofLines(Throwables.call(() -> new FileReader("large-file.txt"))));
-         * try {
-         *     // The file is not opened until this first access.
-         *     while (iter.hasNext()) {
-         *         System.out.println(iter.next());
-         *     }
-         * } finally {
-         *     // See ofLines(Reader) for closing without discarding the exception that ended the loop.
-         *     iter.closeResource();
-         * }
+         * // The file opens on first access. Throwables.call converts opening errors to runtime exceptions.
+         * // The terminal operation closes the iterator even if reading fails.
+         * Seq.of(iter).forEach(System.out::println);
          * }</pre>
          *
          * @param <T> the type of the elements in the Iterator.
@@ -1455,37 +1415,184 @@ public final class Throwables {
 
         // Keep lifecycle wrappers static: anonymous classes can retain synthetic source/callback captures
         // even after their explicitly clearable fields have been nulled during close.
-        private static final class DeferredIterator<T, E extends Exception> extends Throwables.Iterator<T, E> {
+        private abstract static class SourceWrapper<T, E extends Throwable> extends Throwables.Iterator<T, E> {
+            abstract Throwables.Iterator<?, ?> detach();
+
+            @Override
+            protected final void closeResourceInternal() {
+                final Throwables.Iterator<?, ?> source = detachChain(detach());
+                if (source != null) {
+                    source.closeResource();
+                }
+            }
+
+            // Detach before invoking any user cleanup, which can inspect or close an alias.
+            // Leave the first non-wrapper to the caller so a concat can continue its own stack.
+            static Throwables.Iterator<?, ?> detachChain(Throwables.Iterator<?, ?> source) {
+                while (source instanceof SourceWrapper<?, ?> layer) {
+                    if (!source.claimClose()) {
+                        return null;
+                    }
+                    source = layer.detach();
+                }
+                return source;
+            }
+        }
+
+        // Follow installed links only. A concat can still produce a valid prefix before a
+        // cyclic suffix, so follow its current input only when a probe actually reenters it.
+        private static boolean sourceCycle(final Throwables.Iterator<?, ?> target, Throwables.Iterator<?, ?> input) {
+            if (input != target && input instanceof DeferredIterator<?, ?> deferred && deferred.iter == null) {
+                return false;
+            }
+            Throwables.Iterator<?, ?> checkpoint = input;
+            long interval = 1;
+            long distance = 0;
+
+            while (input != null) {
+                if (input == target) {
+                    return true;
+                }
+                if (input instanceof DeferredIterator<?, ?> deferred && !deferred.done) {
+                    input = deferred.resolved == null ? deferred.iter : deferred.resolved;
+                } else if (input instanceof TransformIterator<?, ?, ?> transform) {
+                    input = transform.iter;
+                } else if (target instanceof ConcatIterator<?, ?> && input instanceof ConcatIterator<?, ?> concat && !concat.ready) {
+                    input = concat.cur;
+                } else {
+                    return false;
+                }
+
+                // A different active concat in the path can itself be cyclic. Brent's
+                // doubling checkpoint detects it without allocating a visited set.
+                if (input == checkpoint) {
+                    return true;
+                }
+                if (++distance == interval) {
+                    checkpoint = input;
+                    interval *= 2;
+                    distance = 0;
+                }
+            }
+            return false;
+        }
+
+        private static final class DeferredIterator<T, E extends Exception> extends SourceWrapper<T, E> {
             private Throwables.Iterator<? extends T, ? extends E> iter = null;
             private java.util.function.Supplier<? extends Throwables.Iterator<? extends T, ? extends E>> supplier;
-            private boolean isInitialized = false;
-            private boolean isClosed = false;
+            private boolean done = false;
             private boolean isInitializing = false;
+            private volatile boolean shared = false;
             private IllegalStateException recursiveFailure;
-            private int iterKind = 0;
+            private byte iterKind;
+            private DeferredIterator<? extends T, ? extends E> resolved;
 
             private DeferredIterator(final java.util.function.Supplier<? extends Throwables.Iterator<? extends T, ? extends E>> supplier) {
                 this.supplier = supplier;
             }
 
+            // Retain direct ownership links so closing any middle alias still closes its input.
+            // A successful lookup also caches the deepest owner, which sees every such close.
+            private DeferredIterator<? extends T, ? extends E> inputOwner() {
+                if (!(iter instanceof DeferredIterator<?, ?>)) {
+                    return this;
+                }
+                if (resolved == null) {
+                    return resolveChain();
+                }
+                return resolved.done ? null : resolved;
+            }
+
+            private DeferredIterator<? extends T, ? extends E> resolveChain() {
+                DeferredIterator<? extends T, ? extends E> node = this;
+                while (node.iter instanceof DeferredIterator<? extends T, ? extends E> inner) {
+                    if (!inner.init()) {
+                        // A supplier can close an already active parent while opening its source.
+                        if (node.done) {
+                            done = true;
+                        }
+                        return null;
+                    }
+                    if (inner.resolved != null) {
+                        node = inner.resolved;
+                        if (node.done) {
+                            return null;
+                        }
+                        break;
+                    }
+                    node = inner;
+                }
+
+                // Cache only after every acquisition succeeded. Querying each intermediate
+                // alias must not rescan the same tail. The end is a subtype of every owner
+                // on this chain, by the bounds on the supplier of each link.
+                for (DeferredIterator<?, ?> layer = this; layer != node && layer.resolved == null; layer = (DeferredIterator<?, ?>) layer.iter) {
+                    layer.cacheOwner(node);
+                }
+                return node;
+            }
+
+            @SuppressWarnings("unchecked")
+            private void cacheOwner(final DeferredIterator<?, ?> owner) {
+                resolved = (DeferredIterator<? extends T, ? extends E>) owner;
+            }
+
+            private DeferredIterator<? extends T, ? extends E> resolve() {
+                return init() ? inputOwner() : null;
+            }
+
+            private void exhaust(final DeferredIterator<?, ?> owner) {
+                done = true;
+                if (owner != null) {
+                    owner.done = true;
+                }
+            }
+
+            @Override
+            Iterator<?, ? extends E> advanceWalkSource() {
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                return node == null ? null : node.iter;
+            }
+
             @Override
             boolean supportsFailureAtomicAdvance() throws E {
-                return init() && iter.supportsFailureAtomicAdvance();
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                return node != null && node.iter.supportsFailureAtomicAdvance();
+            }
+
+            @Override
+            long remainingForCount() throws E {
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                return node == null ? 0 : node.iter.remainingForCount();
+            }
+
+            @Override
+            long tryCountCyclePrefix(final long skipped, final long limit) throws E {
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                return node == null ? 0 : node.iter.tryCountCyclePrefix(skipped, limit);
+            }
+
+            @Override
+            Throwables.Iterator<?, ?> markSharedAndNext() {
+                shared = true;
+                return iter;
+            }
+
+            @Override
+            boolean countFitsInLong() throws E {
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                return node == null || node.iter.countFitsInLong();
             }
 
             @Override
             public boolean hasNext() throws E {
-                if (!init()) {
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                // Reentrant close also sets done. A failed probe leaves the iterator retryable.
+                if (node == null || !node.iter.hasNext() || node.done) {
+                    exhaust(node);
                     return false;
                 }
-
-                // The source's hasNext() may close this wrapper re-entrantly, which nulls `iter`. Call it through a
-                // local and re-check the flag afterwards, so a wrapper closed mid-call reports exhaustion instead of
-                // returning true and then throwing NoSuchElementException from next().
-                final Throwables.Iterator<? extends T, ? extends E> src = iter;
-                final boolean hasNext = src.hasNext();
-
-                return hasNext && !isClosed;
+                return true;
             }
 
             /**
@@ -1495,20 +1602,16 @@ public final class Throwables {
              */
             @Override
             public T next() throws NoSuchElementException, E {
-                if (!init()) {
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                if (node == null) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
-
-                return iter.next();
+                return node.iter.next();
             }
 
             @Override
             public void advance(final long n) throws E {
-                if (n <= 0 || !init()) {
-                    return;
-                }
-
-                iter.advance(n);
+                advanceReportingEnd(n);
             }
 
             @Override
@@ -1517,95 +1620,102 @@ public final class Throwables {
                     return false;
                 }
 
-                // Propagate the underlying iterator's end-of-iterator signal across gap skips (e.g., Seq.forEachPair)
-                // instead of falling back to the base advance(n); return false default.
-                final Throwables.Iterator<? extends T, ? extends E> src = iter;
-
-                if (iterKind == 0) {
-                    iterKind = advancesByNext(src) ? 1 : 2;
+                // Propagate the underlying iterator's end signal across gap skips (e.g., Seq.forEachPair).
+                final DeferredIterator<? extends T, ? extends E> node = inputOwner();
+                if (node == null) {
+                    return done;
+                }
+                final Throwables.Iterator<? extends T, ? extends E> src = node.iter;
+                if (node.iterKind == 0) {
+                    node.iterKind = (byte) (advancesByNext(src) ? 1 : 2);
                 }
 
-                return (iterKind == 1 ? src.walkReportingEnd(n) : src.advanceReportingEnd(n)) || isClosed;
+                if ((node.iterKind == 1 ? src.walkReportingEnd(n) : src.advanceReportingEnd(n)) || node.done) {
+                    exhaust(node);
+                    return true;
+                }
+                return false;
             }
 
             @Override
             public long count() throws E {
-                // Delegated (not counted through hasNext()/next()) to keep the source's bulk count. The price, as
-                // documented: a close made by the source during this call does not stop the delegated count.
-                return init() ? iter.count() : 0;
+                // Keep the source's bulk count. A close during that delegated call does not stop it.
+                final DeferredIterator<? extends T, ? extends E> node = resolve();
+                final long count = node == null ? 0 : node.iter.count();
+                exhaust(node);
+                return count;
             }
 
             @Override
-            protected void closeResourceInternal() {
-                isClosed = true;
+            Throwables.Iterator<?, ?> detach() {
+                done = true;
                 supplier = null;
+                resolved = null;
+                final Throwables.Iterator<?, ?> source = iter;
+                iter = null;
+                return source;
+            }
 
-                if (iter != null) {
-                    try {
-                        iter.closeResource();
-                    } finally {
-                        iter = null;
-                    }
-                }
+            private boolean init() {
+                return !done && (iter != null || acquire());
             }
 
             @SuppressWarnings("removal")
-            private boolean init() {
-                if (isClosed) {
-                    return false;
+            private boolean acquire() {
+                if (isInitializing) {
+                    if (recursiveFailure == null) {
+                        recursiveFailure = new IllegalStateException("Recursive initialization of deferred iterator");
+                    }
+                    throw recursiveFailure;
                 }
 
-                if (!isInitialized) {
-                    if (isInitializing) {
-                        if (recursiveFailure == null) {
-                            recursiveFailure = new IllegalStateException("Recursive initialization of deferred iterator");
+                isInitializing = true;
+                try {
+                    final Throwables.Iterator<? extends T, ? extends E> supplied = supplier.get();
+                    if (supplied == null) {
+                        throw recursiveFailure == null ? new IllegalStateException("Iterator supplier returned null") : recursiveFailure;
+                    }
+                    // A self-return does not reenter initialization, but would recurse forever during delegation.
+                    if (supplied == this) {
+                        throw recursiveFailure == null ? new IllegalStateException("Iterator supplier returned the deferred iterator itself")
+                                : recursiveFailure;
+                    }
+                    if (!done && supplied instanceof SourceWrapper<?, ?> && sourceCycle(this, supplied)) {
+                        // Closing a view of this owner would prevent retry, including when the
+                        // supplier caught a recursive-access failure and then returned that view.
+                        throw recursiveFailure == null ? new IllegalStateException("Cycle in deferred iterator sources") : recursiveFailure;
+                    }
+                    if (recursiveFailure != null) {
+                        // Even if the supplier swallowed the recursive failure, its abandoned resource must be closed.
+                        try {
+                            supplied.closeResource();
+                        } catch (final ThreadDeath | VirtualMachineError closeFailure) {
+                            // Same rule as ObjIteratorEx.defer: a fatal close failure propagates and carries the recursive failure.
+                            try {
+                                ExceptionUtil.transferSuppressed(closeFailure, List.of(recursiveFailure));
+                            } catch (final Throwable ignored) { //NOSONAR
+                                // Recording context must not replace the fatal error, even if it runs out of memory.
+                            }
+
+                            throw closeFailure;
+                        } catch (final Throwable failure) {
+                            ExceptionUtil.transferSuppressed(recursiveFailure, List.of(failure));
                         }
                         throw recursiveFailure;
                     }
-
-                    isInitializing = true;
-                    try {
-                        final Throwables.Iterator<? extends T, ? extends E> supplied = supplier.get();
-                        if (supplied == null) {
-                            throw recursiveFailure == null ? new IllegalStateException("Iterator supplier returned null") : recursiveFailure;
-                        }
-                        // A self-return does not reenter initialization, but would recurse forever during delegation.
-                        if (supplied == this) {
-                            throw recursiveFailure == null ? new IllegalStateException("Iterator supplier returned the deferred iterator itself")
-                                    : recursiveFailure;
-                        }
-                        if (recursiveFailure != null) {
-                            // Even if the supplier swallowed the recursive failure, its abandoned resource must be closed.
-                            try {
-                                supplied.closeResource();
-                            } catch (final ThreadDeath | VirtualMachineError closeFailure) {
-                                // Same rule as ObjIteratorEx.defer: a fatal close failure propagates and carries the recursive failure.
-                                try {
-                                    closeFailure.addSuppressed(recursiveFailure);
-                                } catch (final Throwable ignored) { //NOSONAR
-                                    // Recording context must not replace the fatal error, even if it runs out of memory.
-                                }
-
-                                throw closeFailure;
-                            } catch (final Throwable failure) {
-                                if (failure != recursiveFailure) {
-                                    recursiveFailure.addSuppressed(failure);
-                                }
-                            }
-                            throw recursiveFailure;
-                        }
-                        if (isClosed) {
-                            // The supplier can close the wrapper before returning a newly acquired resource.
-                            supplied.closeResource();
-                            return false;
-                        }
-                        iter = supplied;
-                        supplier = null;
-                        isInitialized = true;
-                    } finally {
-                        isInitializing = false;
-                        recursiveFailure = null;
+                    if (done) {
+                        // The supplier can close the wrapper before returning a newly acquired resource.
+                        supplied.closeResource();
+                        return false;
                     }
+                    iter = supplied;
+                    supplier = null;
+                    if (shared) {
+                        markSharedChain(supplied);
+                    }
+                } finally {
+                    isInitializing = false;
+                    recursiveFailure = null;
                 }
                 return true;
             }
@@ -1620,6 +1730,10 @@ public final class Throwables {
          * Source references are released after close, and the returned iterator is then exhausted. This also holds
          * when a source closes the returned iterator from inside its own {@code hasNext()}: the returned iterator
          * reports {@code false} instead of moving on to the next source.
+         *
+         * <p>When a source's {@code hasNext()} reads through this or a nested concatenation,
+         * the outer check resumes at the position left by that read. A successful check is cached
+         * until the matching read. Advancing a source directly bypasses this cache.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1644,18 +1758,24 @@ public final class Throwables {
                 return EMPTY;
             }
 
-            return new ConcatIterator<>(N.toList(a));
+            return new ConcatIterator<>(Arrays.asList(a));
         }
 
         /**
          * Concatenates a collection of iterators into a single iterator that iterates over all elements
-         * from all the iterators in sequence.
+         * from all the iterators in sequence. The collection is snapshotted when this method is called.
+         * A {@link java.util.Collections#nCopies(int, Object)} list or {@link Multiset} stores each run
+         * of repeated references once. Each occurrence refers to the same cursor.
          * Closing the returned iterator closes every supplied iterator, including iterators that have
          * not yet been reached. If multiple close operations fail, the first failure is rethrown after
          * all iterators have been closed and distinct later failures are attached as suppressed exceptions.
          * Source references are released after close, and the returned iterator is then exhausted. This also holds
          * when a source closes the returned iterator from inside its own {@code hasNext()}: the returned iterator
          * reports {@code false} instead of moving on to the next source.
+         *
+         * <p>When a source's {@code hasNext()} reads through this or a nested concatenation,
+         * the outer check resumes at the position left by that read. A successful check is cached
+         * until the matching read. Advancing a source directly bypasses this cache.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1678,60 +1798,147 @@ public final class Throwables {
                 return Iterator.empty();
             }
 
-            return new ConcatIterator<>(new ArrayList<>(c));
+            return new ConcatIterator<>(c);
         }
 
-        private static final class ConcatIterator<T, E extends Exception> extends Throwables.Iterator<T, E> {
-            private List<Throwables.Iterator<? extends T, ? extends E>> sources;
-            // An index rather than sources.iterator(): closing this wrapper clears the list, and a source callback
-            // may do that re-entrantly while hasNext() is walking it (an ArrayList iterator would then throw CME).
-            private int cursor;
+        private static final class ConcatIterator<T, E extends Throwable> extends Throwables.Iterator<T, E> {
+            private InternalUtil.ConcatSources<Throwables.Iterator<? extends T, ? extends E>> sources;
+            private final byte depth;
+            private int closeIndex;
             private Throwables.Iterator<? extends T, ? extends E> cur;
-            // Remembers a positive hasNext() so that next() does not ask the source again: a source whose
-            // hasNext() closes this wrapper could otherwise turn hasNext() == true into a NoSuchElementException.
             private boolean ready;
+            private int probes;
             private boolean closed;
+            // Only the outer traversal needs a path. Keeping it between calls avoids walking the entire
+            // prefix again for every value of a long series of concat(previous, next) operations.
+            private ArrayDeque<ConcatIterator<? extends T, ? extends E>> path;
 
-            private ConcatIterator(final List<Throwables.Iterator<? extends T, ? extends E>> sources) {
-                this.sources = sources;
+            private ConcatIterator(final Collection<? extends Throwables.Iterator<? extends T, ? extends E>> inputs) {
+                sources = new InternalUtil.ConcatSources<>(inputs);
+                depth = branchDepth(sources);
+            }
+
+            // Adjacent concats share one iterative path. Only an intervening wrapper adds
+            // another call. Consider every branch so switching sources cannot invalidate the bound.
+            private static byte branchDepth(final List<? extends Throwables.Iterator<?, ?>> sources) {
+                byte bound = 1;
+                for (int i = 0; i < sources.size() && bound <= TransformIterator.MAX_DIRECT_DEPTH; i++) {
+                    final Throwables.Iterator<?, ?> source = sources.get(i);
+                    if (source instanceof DeferredIterator<?, ?>) {
+                        return TransformIterator.MAX_DIRECT_DEPTH + 1;
+                    }
+                    if (source instanceof TransformIterator<?, ?, ?> layer) {
+                        bound = (byte) Math.max(bound, TransformIterator.depthAfter(layer.depth));
+                    } else if (source instanceof ConcatIterator<?, ?> nested) {
+                        bound = (byte) Math.max(bound, nested.depth);
+                    }
+                }
+                return bound;
+            }
+
+            private boolean selectSource() {
+                while (cur == null && sources.hasInput()) {
+                    cur = sources.get(sources.claimSlot());
+                    // Only these built-ins remember exhaustion. A custom iterator can have observable
+                    // hasNext() calls on later occurrences, so retain its full probe count.
+                    if (sources.hasRepetitions() && (cur == EMPTY || cur instanceof SourceWrapper<?, ?> || cur instanceof ConcatIterator<?, ?>
+                            || cur instanceof ArrayIterator<?, ?> || cur instanceof RepeatedIterator<?, ?>)) {
+                        sources.skipRestOfRun();
+                    }
+                }
+                return cur != null;
+            }
+
+            private ConcatIterator<? extends T, ? extends E> active() {
+                return path == null || path.isEmpty() ? this : path.peek();
+            }
+
+            private boolean probeSource() throws E {
+                beginProbe();
+                try {
+                    return endProbe(cur instanceof DeferredIterator<?, ?> ? TransformIterator.seek(cur) : cur.hasNext());
+                } catch (final Throwable failure) {
+                    cancelProbe();
+                    throw failure;
+                }
+            }
+
+            private void beginProbe() {
+                // A nested read can advance the same leaf without changing its identity.
+                // Completing a probe or closing this node invalidates any enclosing probe.
+                if (probes != 0 && sourceCycle(this, cur)) {
+                    throw new IllegalStateException("Cycle in deferred iterator sources");
+                }
+                probes++;
+            }
+
+            private void cancelProbe() {
+                // A source can catch a failed nested check and still give a valid answer.
+                if (probes != 0) {
+                    probes--;
+                }
+            }
+
+            private boolean endProbe(final boolean available) {
+                if (probes == 0) {
+                    return false;
+                }
+                probes = 0;
+
+                if (available) {
+                    ready = true;
+                } else {
+                    cur = null;
+                }
+                return available;
             }
 
             @Override
             public boolean hasNext() throws E {
-                if (ready) {
-                    return true;
-                }
+                return nextNode() != null;
+            }
 
-                final List<Throwables.Iterator<? extends T, ? extends E>> srcs = sources;
+            private ConcatIterator<? extends T, ? extends E> nextNode() throws E {
+                ConcatIterator<? extends T, ? extends E> node;
+                do {
+                    // Even an unsuccessful nested read can have replaced the path.
+                    node = nextSource();
+                } while (node != null && !node.ready && !node.probeSource());
+                return node;
+            }
 
-                // A source's hasNext() may close this wrapper (the only early-exit hook this iterator has). As in
-                // defer, filter and map, a wrapper closed mid-traversal then just reports exhaustion, so `closed` is
-                // re-checked after every source callback instead of reading the fields that closeResourceInternal()
-                // has reset.
+            private ConcatIterator<? extends T, ? extends E> nextSource() {
+                ConcatIterator<? extends T, ? extends E> node = active();
                 while (!closed) {
-                    final Throwables.Iterator<? extends T, ? extends E> c = cur;
-
-                    if (c != null) {
-                        final boolean hasMore = c.hasNext();
-
-                        if (closed) {
-                            return false;
-                        }
-
-                        if (hasMore) {
-                            ready = true;
-                            return true;
-                        }
+                    if (node.ready) {
+                        return node;
                     }
 
-                    if (cursor >= srcs.size()) {
-                        return false;
-                    }
+                    if (node.closed || !node.selectSource()) {
+                        if (node == this) {
+                            path = null;
+                            return null;
+                        }
 
-                    cur = srcs.get(cursor++);
+                        path.pop();
+                        final ConcatIterator<? extends T, ? extends E> parent = active();
+                        if (parent.cur == node) {
+                            parent.cur = null;
+                        }
+                        node = parent;
+                    } else if (node.cur instanceof ConcatIterator<? extends T, ? extends E> nested) {
+                        if (path == null) {
+                            path = new ArrayDeque<>();
+                        }
+                        // The cursor and any successful probe live on the nodes themselves.
+                        nested.path = null;
+                        path.push(nested);
+                        node = nested;
+                    } else {
+                        return node;
+                    }
                 }
-
-                return false;
+                return null;
             }
 
             /**
@@ -1741,43 +1948,78 @@ public final class Throwables {
              */
             @Override
             public T next() throws E, NoSuchElementException {
-                // hasNext() returns true only while open and with cur positioned on a source that has an element;
-                // closeResourceInternal() clears `ready`, so a close in between is reported as exhaustion.
-                if (!hasNext()) {
+                final Throwables.Iterator<? extends T, ? extends E> source = takeSource();
+                return source instanceof DeferredIterator<?, ?> ? MappingIterator.read(source) : source.next();
+            }
+
+            private Throwables.Iterator<? extends T, ? extends E> takeSource() throws E {
+                final ConcatIterator<? extends T, ? extends E> node = nextNode();
+                if (node == null) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                node.ready = false;
+                return node.cur;
+            }
+
+            private void beginClose() {
+                closed = true;
+                probes = 0;
                 ready = false;
-                return cur.next();
+                cur = null;
+                path = null;
             }
 
             @Override
             protected void closeResourceInternal() {
-                closed = true;
-                ready = false;
+                beginClose();
+                ArrayDeque<ConcatIterator<?, ?>> parents = null;
+                ConcatIterator<?, ?> node = this;
                 Throwable failure = null;
-                final List<Throwables.Iterator<? extends T, ? extends E>> srcs = sources;
-                cur = null;
-                sources = null;
+                List<Throwable> additionalFailures = null;
 
-                if (srcs != null) {
-                    for (final Throwables.Iterator<? extends T, ? extends E> source : srcs) {
-                        if (source != null) {
-                            try {
-                                source.closeResource();
-                            } catch (final Throwable e) {
-                                if (failure == null) {
-                                    failure = e;
-                                } else if (failure != e) {
-                                    // Throwable rejects self-suppression. Separate resources can still
-                                    // deliberately throw the same exception instance while closing.
-                                    failure.addSuppressed(e);
+                while (true) {
+                    if (node.closeIndex == node.sources.size()) {
+                        node.sources = null;
+                        if (parents == null || parents.isEmpty()) {
+                            break;
+                        }
+                        node = parents.pop();
+                        continue;
+                    }
+
+                    final Throwables.Iterator<?, ?> source = SourceWrapper.detachChain(node.sources.releaseAll(node.closeIndex++));
+                    if (source instanceof ConcatIterator<?, ?> nested) {
+                        // Claim a nested iterator before entering it, just as closeResource() would.
+                        // This also makes duplicate references and reentrant closes harmless.
+                        if (source.claimClose()) {
+                            if (parents == null) {
+                                parents = new ArrayDeque<>();
+                            }
+                            parents.push(node);
+                            node = nested;
+                            node.beginClose();
+                        }
+                    } else if (source != null) {
+                        try {
+                            source.closeResource();
+                        } catch (final Throwable e) {
+                            if (failure == null) {
+                                failure = e;
+                            } else if (failure != e) {
+                                if (additionalFailures == null) {
+                                    additionalFailures = new ArrayList<>(2);
                                 }
+                                additionalFailures.add(e);
                             }
                         }
                     }
+                }
 
-                    srcs.clear();
+                // Separate resources can throw the same instance or one already attached to
+                // the first failure. Merge once in encounter order, comparing by identity.
+                if (additionalFailures != null) {
+                    ExceptionUtil.transferSuppressed(failure, additionalFailures);
                 }
 
                 // Rethrow RuntimeException/Error directly so UndeclaredThrowableException and attached
@@ -1787,82 +2029,27 @@ public final class Throwables {
                 } else if (failure instanceof Error error) {
                     throw error;
                 } else if (failure != null) {
-                    final RuntimeException converted;
-
-                    try {
-                        converted = ExceptionUtil.toRuntimeException(failure, true, true);
-                    } catch (final Error error) {
-                        // A checked wrapper around an Error (e.g. ExecutionException(AssertionError)) is rethrown as that
-                        // Error: it replaces the failure, so carry the other close failures over to it as well.
-                        copySuppressed(failure, error);
-                        throw error;
-                    }
-
-                    // Copy the close failures only when the conversion UNWRAPPED the failure (converted is one of its
-                    // causes, so the failure and its suppressed list would be dropped). When the conversion WRAPPED it
-                    // (the failure is in converted's cause chain), they are already reachable through getCause().
-                    if (converted != failure && !isInCauseChain(converted, failure)) {
-                        copySuppressed(failure, converted);
-                    }
-
-                    throw converted;
+                    throw ExceptionUtil.convert(failure, true, true, ExceptionUtil.WrapperSuppression.ALWAYS);
                 }
-            }
-
-            private static void copySuppressed(final Throwable from, final Throwable to) {
-                for (final Throwable suppressed : from.getSuppressed()) {
-                    if (suppressed != to) {
-                        to.addSuppressed(suppressed);
-                    }
-                }
-            }
-
-            private static boolean isInCauseChain(final Throwable outer, final Throwable target) {
-                Throwable slow = outer;
-                Throwable fast = outer;
-
-                while (fast != null) {
-                    fast = fast.getCause();
-
-                    if (fast == target) {
-                        return true;
-                    }
-
-                    if (fast == null) {
-                        return false;
-                    }
-
-                    fast = fast.getCause();
-
-                    if (fast == target) {
-                        return true;
-                    }
-
-                    slow = slow.getCause();
-
-                    if (fast == slow) {
-                        return false;
-                    }
-                }
-
-                return false;
             }
         }
 
         /**
          * Returns an iterator that reads lines from the specified Reader.
-         * The iterator wraps the reader in a BufferedReader if it isn't one already.
+         * The iterator wraps the reader in a {@link BufferedReader} if necessary.
          * Closing the iterator leaves it exhausted, including when a reader callback closes it while a line
          * is being read. A line returned by that callback after closing is discarded.
+         * When the callback closes the iterator on the reading thread, the reader closes after
+         * the current read returns or throws. If both operations fail, the close failure is
+         * suppressed on the read failure.
          *
-         * <p><b>Resource Management:</b> When {@code closeResource()} is called, it will close the underlying
-         * BufferedReader (and thus the original Reader). Because this iterator does not implement
-         * {@code AutoCloseable}, close it explicitly to ensure proper resource cleanup. Because this
-         * iterator's {@code closeResource()} method does not declare checked exceptions, a reader close
-         * failure is propagated as a runtime exception rather than silently discarded. Do <i>not</i> close it
-         * in a bare {@code finally} block: a throw from that {@code finally} would replace the exception that
-         * ended the iteration. Use the shape below instead — the same one {@code try}-with-resources compiles
-         * to — which suppresses a close failure into the primary exception.</p>
+         * <p>If the reader calls {@code hasNext()} or {@code next()} on the same open iterator while
+         * reading a line, the nested call throws {@link IllegalStateException}.</p>
+         *
+         * <p>This iterator owns its reader. Call {@link #closeResource()} explicitly even after reaching
+         * the end of the input. An {@link IOException} during close is converted to a runtime exception.
+         * A close failure thrown from a {@code finally} block can replace an earlier read failure.
+         * The example below preserves both failures in the same order as try-with-resources.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1894,77 +2081,7 @@ public final class Throwables {
                 return empty();
             }
 
-            return new ReaderLineIterator(reader instanceof BufferedReader ? (BufferedReader) reader : new BufferedReader(reader));
-        }
-
-        private static final class ReaderLineIterator extends Throwables.Iterator<String, IOException> {
-            private BufferedReader br;
-            private String cachedLine;
-            /** A flag indicating if the iterator has been fully read. */
-            private boolean finished = false;
-
-            private ReaderLineIterator(final BufferedReader br) {
-                this.br = br;
-            }
-
-            @Override
-            public boolean hasNext() throws IOException {
-                if (cachedLine != null) {
-                    return true;
-                } else if (finished) {
-                    return false;
-                } else {
-                    final BufferedReader reader = br;
-                    final String line = reader.readLine();
-
-                    // A reader can close this iterator re-entrantly. Do not restore a cached line after close.
-                    if (finished) {
-                        return false;
-                    }
-
-                    cachedLine = line;
-
-                    if (cachedLine == null) {
-                        finished = true;
-                        return false;
-                    } else {
-                        return true;
-                    }
-                }
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws IOException if reading the next line from the supplied reader fails
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public String next() throws IOException, NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final String res = cachedLine;
-                cachedLine = null;
-                return res;
-            }
-
-            @Override
-            protected void closeResourceInternal() {
-                // Publish exhaustion and release reader reference before calling user code, including a re-entrant reader.close().
-                cachedLine = null;
-                finished = true;
-                final BufferedReader reader = br;
-                br = null;
-
-                if (reader != null) {
-                    try {
-                        reader.close();
-                    } catch (final IOException e) {
-                        throw ExceptionUtil.toRuntimeException(e, true);
-                    }
-                }
-            }
+            return new InternalUtil.LineIterator(reader);
         }
 
         /**
@@ -2026,14 +2143,8 @@ public final class Throwables {
          * @param n the number of elements to skip; no-op if zero or negative
          * @throws E if {@code n} is positive and checking for or retrieving an element to skip throws
          */
-        public void advance(long n) throws E {
-            if (n <= 0) {
-                return;
-            }
-
-            while (n-- > 0 && hasNext()) {
-                next();
-            }
+        public void advance(final long n) throws E {
+            walkReportingEnd(n);
         }
 
         /**
@@ -2076,12 +2187,18 @@ public final class Throwables {
          * @throws RuntimeException if releasing an underlying resource fails (checked exceptions are converted to RuntimeException)
          */
         public final void closeResource() throws RuntimeException {
+            if (claimClose()) {
+                closeResourceInternal();
+            }
+        }
+
+        private boolean claimClose() {
             if (isClosed) {
-                return;
+                return false;
             }
 
             isClosed = true;
-            closeResourceInternal();
+            return true;
         }
 
         /**
@@ -2096,12 +2213,17 @@ public final class Throwables {
 
         /**
          * Returns a new iterator that contains only elements matching the specified predicate.
-         * Elements that do not satisfy the predicate will be skipped.
+         * Elements that do not satisfy the predicate will be skipped. Once the source reports exhaustion,
+         * the predicate is released and the source is no longer polled.
          * Closing the returned iterator closes this source iterator, releases its buffered element and
          * callback references, and leaves the returned iterator exhausted. This also holds when the predicate or
          * the source closes the returned iterator while it is searching for the next match: the search stops, the
          * element being tested is dropped (even if the predicate accepts it) and {@code hasNext()} returns
          * {@code false}.
+         *
+         * <p>Reading the returned iterator recursively while a source or predicate is selecting
+         * its next match throws {@link IllegalStateException}. Earlier views can still be read
+         * once their own selection has completed.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2122,45 +2244,215 @@ public final class Throwables {
             return new FilteringIterator<>(this, predicate);
         }
 
-        private static final class FilteringIterator<T, E extends Throwable> extends Throwables.Iterator<T, E> {
-            private Throwables.Iterator<T, E> iter;
+        // Each view retains its own buffer and callback. Bound call depth without fusing
+        // adjacent views, which callers can still advance or close independently.
+        private abstract static class TransformIterator<T, U, E extends Throwable> extends SourceWrapper<U, E> {
+            static final byte MAX_DIRECT_DEPTH = ImmutableIterator.FilterStage.MAX_DIRECT_DEPTH;
+            byte depth;
+            Throwables.Iterator<T, E> iter;
+
+            TransformIterator(final Throwables.Iterator<T, E> iter) {
+                this.iter = iter;
+                depth = iter instanceof TransformIterator<?, ?, ?> previous ? depthAfter(previous.depth) : initialDepth(iter);
+            }
+
+            // A deferred supplier can reveal more transforms. A concat already accounts for
+            // all its branches, including those that haven't yet been traversed.
+            static byte initialDepth(final Throwables.Iterator<?, ?> iter) {
+                if (iter instanceof ConcatIterator<?, ?> concat) {
+                    return depthAfter(concat.depth);
+                }
+                return iter instanceof DeferredIterator<?, ?> ? (byte) (MAX_DIRECT_DEPTH + 1) : 1;
+            }
+
+            static byte depthAfter(final byte previous) {
+                return (byte) Math.min(MAX_DIRECT_DEPTH + 1, previous + 1);
+            }
+
+            abstract void release();
+
+            @Override
+            final Throwables.Iterator<?, ?> detach() {
+                final Throwables.Iterator<?, ?> source = iter;
+                iter = null;
+                release();
+                return source;
+            }
+
+            // Keep the high-water mark so Objectory can discard oversized buffers and
+            // reuse small ones. Popping all elements would cause an empty list to be trimmed.
+            private static <E extends Throwable> void push(final List<Throwables.Iterator<?, E>> stack, final int index, final Throwables.Iterator<?, E> view) {
+                if (index == stack.size()) {
+                    stack.add(view);
+                } else {
+                    stack.set(index, view);
+                }
+            }
+
+            // Probe through a mixed chain without giving each wrapper its own call frame. A
+            // concatenation needs two return addresses: the traversal with the path, and the
+            // current leaf whose answer may be invalidated by a nested read.
+            @SuppressWarnings({ "unchecked", "deprecation" })
+            static <E extends Throwable> boolean seek(final Throwables.Iterator<?, E> start) throws E {
+                final List<Throwables.Iterator<?, E>> pending = Objectory.createList();
+                int size = 0;
+                Throwables.Iterator<?, E> input = start;
+                boolean inferDepth = start instanceof TransformIterator<?, ?, ?>;
+                try {
+                    retry: while (true) {
+                        boolean available;
+                        if (input instanceof DeferredIterator<?, ?> deferred) {
+                            final DeferredIterator<?, ?> owner = deferred.resolve();
+                            if (owner != null) {
+                                push(pending, size++, input);
+                                // Suppliers and concat branches can narrow the exception type.
+                                input = (Throwables.Iterator<?, E>) owner.iter;
+                                continue;
+                            }
+                            deferred.done = true;
+                            available = false;
+                        } else if (input instanceof ConcatIterator<?, ?> concat) {
+                            inferDepth = false;
+                            final ConcatIterator<?, ?> node = concat.nextSource();
+                            if (node != null && !node.ready) {
+                                node.beginProbe();
+                                push(pending, size++, input);
+                                push(pending, size++, (Throwables.Iterator<?, E>) node);
+                                input = (Throwables.Iterator<?, E>) node.cur;
+                                continue;
+                            }
+                            available = node != null;
+                        } else if (input instanceof TransformIterator<?, ?, E> layer && layer.depth > MAX_DIRECT_DEPTH) {
+                            if (input instanceof FilteringIterator<?, E> filter) {
+                                if (!filter.nextReady && filter.predicateRef != null) {
+                                    ImmutableIterator.checkSelection(filter.selecting);
+                                    filter.selecting = true;
+                                    push(pending, size++, input);
+                                    input = filter.iter;
+                                    continue;
+                                }
+                                available = filter.nextReady;
+                            } else if (((MappingIterator<?, ?, E>) layer).mapperRef != null) {
+                                push(pending, size++, input);
+                                input = layer.iter;
+                                continue;
+                            } else {
+                                available = false;
+                            }
+                        } else {
+                            // After suppliers resolve, a short fixed chain can use direct calls.
+                            if (inferDepth) {
+                                final int levels = size + (input instanceof TransformIterator<?, ?, ?> layer ? layer.depth : 0);
+                                if (levels <= MAX_DIRECT_DEPTH) {
+                                    ((TransformIterator<?, ?, ?>) start).depth = (byte) levels;
+                                }
+                                inferDepth = false;
+                            }
+                            available = input.hasNext();
+                        }
+
+                        while (size > 0) {
+                            final Throwables.Iterator<?, E> view = pending.get(size - 1);
+                            if (view instanceof FilteringIterator<?, E> filter) {
+                                if (!available) {
+                                    filter.release();
+                                } else if (!filter.selectNext()) {
+                                    if (filter.predicateRef != null) {
+                                        // The predicate can itself prefetch an earlier view.
+                                        input = filter.iter;
+                                        continue retry;
+                                    }
+                                    available = false;
+                                }
+                                filter.selecting = false;
+                            } else if (view instanceof MappingIterator<?, ?, E> mapper) {
+                                if (!available) {
+                                    mapper.release();
+                                }
+                                available = mapper.mapperRef != null;
+                            } else if (view instanceof DeferredIterator<?, ?> deferred) {
+                                if (!available || deferred.done || (deferred.resolved != null && deferred.resolved.done)) {
+                                    deferred.exhaust(deferred.resolved);
+                                    available = false;
+                                }
+                            } else {
+                                size -= 2;
+                                input = pending.get(size);
+                                if (!((ConcatIterator<?, ?>) view).endProbe(available)) {
+                                    continue retry;
+                                }
+                                continue;
+                            }
+                            size--;
+                        }
+                        return available;
+                    }
+                } finally {
+                    // Only outstanding probes belong to this call. A nested failure can be caught
+                    // by a source that still intends to return a valid answer to the caller.
+                    while (size > 0) {
+                        final Throwables.Iterator<?, E> view = pending.get(--size);
+                        if (view instanceof FilteringIterator<?, E> filter) {
+                            filter.selecting = false;
+                        } else if (view instanceof ConcatIterator<?, ?> node) {
+                            node.cancelProbe();
+                            size--;
+                        }
+                    }
+                    Objectory.recycle(pending);
+                }
+            }
+        }
+
+        private static final class FilteringIterator<T, E extends Throwable> extends TransformIterator<T, T, E> {
             private Throwables.Predicate<? super T, ? extends E> predicateRef;
             private T next;
             private boolean nextReady;
-            private boolean closed;
+            private boolean selecting;
 
             private FilteringIterator(final Throwables.Iterator<T, E> iter, final Throwables.Predicate<? super T, ? extends E> predicate) {
-                this.iter = iter;
+                super(iter);
                 predicateRef = predicate;
             }
 
             @Override
             public boolean hasNext() throws E {
-                if (!nextReady && !closed) {
-                    // The predicate or the source may close this wrapper re-entrantly (the only early-exit hook
-                    // this iterator has); closeResourceInternal() then nulls the fields and resets nextReady. Work
-                    // on locals and re-check `closed` after every callback, so a wrapper closed mid-traversal just
-                    // reports exhaustion (defer, concat and map re-check their flag the same way) - never an NPE,
-                    // and never hasNext() == true followed by a NoSuchElementException from next().
-                    final Throwables.Iterator<T, E> src = iter;
-                    final Throwables.Predicate<? super T, ? extends E> p = predicateRef;
-
-                    while (src.hasNext() && !closed) {
-                        final T candidate = src.next();
-
-                        if (!closed && p.test(candidate) && !closed) {
-                            next = candidate;
-                            nextReady = true;
-                            break;
-                        }
-
-                        if (closed) {
-                            break;
-                        }
-                    }
+                if (nextReady || predicateRef == null) {
+                    return nextReady;
+                }
+                if (depth > MAX_DIRECT_DEPTH) {
+                    return seek(this);
                 }
 
-                return nextReady;
+                ImmutableIterator.checkSelection(selecting);
+                selecting = true;
+                try {
+                    do {
+                        if (!iter.hasNext()) {
+                            predicateRef = null;
+                            return false;
+                        }
+                        if (selectNext()) {
+                            return true;
+                        }
+                    } while (predicateRef != null);
+                    return false;
+                } finally {
+                    selecting = false;
+                }
+            }
+
+            private boolean selectNext() throws E {
+                // Closing from hasNext(), next() or the predicate must discard this candidate.
+                if (predicateRef != null) {
+                    final T candidate = iter.next();
+                    if (predicateRef != null && predicateRef.test(candidate) && predicateRef != null) {
+                        next = candidate;
+                        nextReady = true;
+                        return true;
+                    }
+                }
+                return false;
             }
 
             /**
@@ -2170,7 +2462,7 @@ public final class Throwables {
              */
             @Override
             public T next() throws E, NoSuchElementException {
-                if (!hasNext()) {
+                if (!nextReady && !hasNext()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2181,23 +2473,16 @@ public final class Throwables {
             }
 
             @Override
-            protected void closeResourceInternal() {
-                // Publish exhaustion and release references before calling source cleanup (which may re-enter).
-                closed = true;
+            void release() {
                 next = null;
                 nextReady = false;
                 predicateRef = null;
-                final Throwables.Iterator<T, E> src = iter;
-                iter = null;
-
-                if (src != null) {
-                    src.closeResource();
-                }
             }
         }
 
         /**
          * Returns a new iterator that applies the specified mapping function to each element.
+         * After {@code hasNext()} returns {@code false}, the mapper is released and the source is no longer polled.
          * Closing the returned iterator closes this source iterator, releases its callback and source
          * references, and leaves the returned iterator exhausted. If the mapper closes the returned iterator, the
          * value it returns is still returned by that {@code next()} call; the iterator is exhausted afterwards. If this
@@ -2226,29 +2511,31 @@ public final class Throwables {
             return new MappingIterator<>(this, mapper);
         }
 
-        private static final class MappingIterator<T, U, E extends Throwable> extends Throwables.Iterator<U, E> {
-            private Throwables.Iterator<T, E> iter;
+        private static final class MappingIterator<T, U, E extends Throwable> extends TransformIterator<T, U, E> {
+            private final byte mapDepth;
             private Throwables.Function<? super T, ? extends U, ? extends E> mapperRef;
-            private boolean closed;
 
             private MappingIterator(final Throwables.Iterator<T, E> iter, final Throwables.Function<? super T, ? extends U, ? extends E> mapper) {
-                this.iter = iter;
+                super(iter);
+                mapDepth = iter instanceof MappingIterator<?, ?, ?> previous ? depthAfter(previous.mapDepth) : initialDepth(iter);
                 mapperRef = mapper;
             }
 
             @Override
             public boolean hasNext() throws E {
-                if (closed) {
+                if (mapperRef == null) {
                     return false;
                 }
+                if (depth > MAX_DIRECT_DEPTH) {
+                    return seek(this);
+                }
 
-                // The source's hasNext() may close this wrapper re-entrantly (exactly as in filter/concat); re-check
-                // the flag afterwards so that true is never reported for a wrapper that this very call closed. (A close
-                // that happens later, during the source's next(), still makes next() throw NoSuchElementException.)
-                final Throwables.Iterator<T, E> src = iter;
-                final boolean hasNext = src.hasNext();
+                // Keep the source available for closeResource(), but release the mapper immediately at EOF.
+                if (!iter.hasNext()) {
+                    mapperRef = null;
+                }
 
-                return hasNext && !closed;
+                return mapperRef != null;
             }
 
             /**
@@ -2258,30 +2545,109 @@ public final class Throwables {
              */
             @Override
             public U next() throws NoSuchElementException, E {
-                if (closed) {
+                if (mapperRef == null) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T next = iter.next();
+                return depth > MAX_DIRECT_DEPTH && mapDepth > MAX_DIRECT_DEPTH ? read(this) : apply(iter.next());
+            }
 
-                // Re-check `closed` in case the source's next() closed this wrapper re-entrantly (which also nulls mapperRef).
-                if (closed) {
+            private U apply(final T value) throws E {
+                // The source can close this wrapper from inside next().
+                if (mapperRef == null) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+                return mapperRef.apply(value);
+            }
 
-                return mapperRef.apply(next);
+            // A direct next() must not add a probe. A preceding filter either has a buffered
+            // value or searches for its own first match, independently of these mappers.
+            @SuppressWarnings({ "unchecked", "deprecation" })
+            private static <U, E extends Throwable> U read(final Throwables.Iterator<? extends U, E> source) throws E {
+                // Save one entry per block of maps. A concat ends the block because an
+                // alias can change its active branch before the mappers run.
+                List<MappingIterator<?, ?, E>> waiting = null;
+                MappingIterator<?, ?, E> block = null;
+                int count = 0;
+                boolean crossedConcat = false;
+                try {
+                    Throwables.Iterator<?, E> input = source;
+                    while (true) {
+                        if (input instanceof DeferredIterator<?, ?> deferred) {
+                            final DeferredIterator<?, ?> owner = deferred.resolve();
+                            if (owner == null) {
+                                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                            }
+                            input = (Throwables.Iterator<?, E>) owner.iter;
+                            continue;
+                        }
+                        if (input instanceof ConcatIterator<?, E> concat) {
+                            input = (Throwables.Iterator<?, E>) concat.takeSource();
+                            crossedConcat = true;
+                            continue;
+                        }
+                        if (!(input instanceof MappingIterator<?, ?, E> mapper) || mapper.mapDepth <= MAX_DIRECT_DEPTH) {
+                            break;
+                        }
+                        if (mapper.mapperRef == null) {
+                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                        }
+                        if (count == MAX_DIRECT_DEPTH || crossedConcat && count > 0) {
+                            if (waiting == null) {
+                                waiting = Objectory.createList();
+                            }
+                            waiting.add(block);
+                            count = 0;
+                        }
+                        if (count == 0) {
+                            block = mapper;
+                        }
+                        crossedConcat = false;
+                        count++;
+                        input = mapper.iter;
+                    }
+
+                    Object value = input.next();
+                    if (block != null) {
+                        value = block.applyBlock(value, count);
+                    }
+                    if (waiting != null) {
+                        for (int i = waiting.size() - 1; i >= 0; i--) {
+                            value = waiting.get(i).applyBlock(value, MAX_DIRECT_DEPTH);
+                        }
+                    }
+                    return (U) value;
+                } finally {
+                    if (waiting != null) {
+                        Objectory.recycle(waiting);
+                    }
+                }
+            }
+
+            @SuppressWarnings("unchecked")
+            private U applyBlock(final Object value, final int count) throws E {
+                if (mapperRef == null) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+                if (count == 1) {
+                    return apply((T) value);
+                }
+                Throwables.Iterator<?, ?> previous = iter;
+                if (previous instanceof DeferredIterator<?, ?> deferred) {
+                    previous = deferred.resolved == null ? deferred.iter : deferred.resolved.iter;
+                }
+                if (previous instanceof ConcatIterator<?, ?>) {
+                    return apply((T) value);
+                }
+                if (previous == null) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+                return apply((T) ((MappingIterator<?, ?, E>) previous).applyBlock(value, count - 1));
             }
 
             @Override
-            protected void closeResourceInternal() {
-                closed = true;
+            void release() {
                 mapperRef = null;
-                final Throwables.Iterator<T, E> src = iter;
-                iter = null;
-
-                if (src != null) {
-                    src.closeResource();
-                }
             }
         }
 
@@ -2410,8 +2776,9 @@ public final class Throwables {
         }
 
         /**
-         * Returns a List containing all remaining elements in this iterator.
-         * This method will consume all remaining elements.
+         * Consumes the remaining elements and returns them in traversal order in a new, modifiable list.
+         * Overrides must provide an independent, modifiable list even when the iterator is exhausted.
+         * {@link Seq#toList()} may return this list directly.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2419,7 +2786,7 @@ public final class Throwables {
          * List<String> list = iter.toList(); // returns ["a", "b", "c"]
          * }</pre>
          *
-         * @return a List containing all remaining elements
+         * @return a new, modifiable list containing all remaining elements
          * @throws E if checking for or retrieving a remaining element throws
          */
         public List<T> toList() throws E {
@@ -4298,6 +4665,7 @@ public final class Throwables {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
+         * List<String> paths = new ArrayList<>(List.of("a.txt", "b.txt"));
          * Throwables.UnaryOperator<String, IOException> canonical = s -> new File(s).getCanonicalPath();
          * paths.replaceAll(canonical.unchecked());
          * }</pre>
@@ -4338,8 +4706,15 @@ public final class Throwables {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Throwables.BinaryOperator<BigDecimal, IOException> add = (a, b) -> audit(a.add(b));
-         * Optional<BigDecimal> total = amounts.stream().reduce(add.unchecked());
+         * List<BigDecimal> amounts = List.of(BigDecimal.ONE, BigDecimal.TEN);
+         * Throwables.BinaryOperator<BigDecimal, IOException> add = (a, b) -> {
+         *     BigDecimal sum = a.add(b);
+         *     if (sum.signum() < 0) {
+         *         throw new IOException("Negative balance");
+         *     }
+         *     return sum;
+         * };
+         * java.util.Optional<BigDecimal> total = amounts.stream().reduce(add.unchecked());
          * }</pre>
          *
          * @return a {@code com.landawn.abacus.util.function.BinaryOperator} that executes this operator and converts any thrown exception or error to a RuntimeException
@@ -7026,10 +7401,11 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.Runnable<IOException, SQLException> task = () -> {
-             *     Files.readString(path);
-             *     connection.commit();
+             * Throwables.EE.Runnable<IOException, URISyntaxException> task = () -> {
+             *     String text = Files.readString(Path.of("endpoint.txt"));
+             *     System.out.println(new URI(text.trim()));
              * };
+             * task.run();
              * }</pre>
              *
              * @throws E if the first type of error occurs during execution
@@ -7053,11 +7429,11 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.Callable<String, IOException, SQLException> task = () -> {
-             *     String data = Files.readString(path);
-             *     connection.commit();
-             *     return data;
+             * Throwables.EE.Callable<URI, IOException, URISyntaxException> task = () -> {
+             *     String text = Files.readString(Path.of("endpoint.txt"));
+             *     return new URI(text.trim());
              * };
+             * URI endpoint = task.call();
              * }</pre>
              *
              * @return the computed result
@@ -7082,9 +7458,11 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.Supplier<String, IOException, SQLException> supplier = () -> {
-             *     return queryDatabase();
+             * Throwables.EE.Supplier<URI, IOException, URISyntaxException> supplier = () -> {
+             *     String text = Files.readString(Path.of("endpoint.txt"));
+             *     return new URI(text.trim());
              * };
+             * URI endpoint = supplier.get();
              * }</pre>
              *
              * @return a result
@@ -7109,8 +7487,8 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.Predicate<String, IOException, SQLException> pred = s -> {
-             *     return !Files.readString(Path.of(s)).isEmpty();
+             * Throwables.EE.Predicate<Path, IOException, URISyntaxException> absolute = file -> {
+             *     return new URI(Files.readString(file).trim()).isAbsolute();
              * };
              * }</pre>
              *
@@ -7138,8 +7516,9 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.BiPredicate<String, String, IOException, SQLException> pred = (s1, s2) -> {
-             *     return Files.readString(Path.of(s1)).equals(Files.readString(Path.of(s2)));
+             * Throwables.EE.BiPredicate<Path, String, IOException, URISyntaxException> matchesScheme = (file, scheme) -> {
+             *     URI endpoint = new URI(Files.readString(file).trim());
+             *     return scheme.equalsIgnoreCase(endpoint.getScheme());
              * };
              * }</pre>
              *
@@ -7169,9 +7548,9 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.TriPredicate<String, String, String, IOException, SQLException> pred = (a, b, c) -> {
-             *     String content = Files.readString(Path.of(a));
-             *     return content.contains(Files.readString(Path.of(b))) && content.endsWith(c);
+             * Throwables.EE.TriPredicate<Path, String, String, IOException, URISyntaxException> matchesServer = (file, scheme, host) -> {
+             *     URI endpoint = new URI(Files.readString(file).trim());
+             *     return scheme.equalsIgnoreCase(endpoint.getScheme()) && host.equalsIgnoreCase(endpoint.getHost());
              * };
              * }</pre>
              *
@@ -7201,8 +7580,8 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.Function<String, String, IOException, SQLException> func = path -> {
-             *     return Files.readString(Path.of(path));
+             * Throwables.EE.Function<Path, URI, IOException, URISyntaxException> load = file -> {
+             *     return new URI(Files.readString(file).trim());
              * };
              * }</pre>
              *
@@ -7231,8 +7610,9 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.BiFunction<String, String, String, IOException, SQLException> func = (a, b) -> {
-             *     return Files.readString(Path.of(a)) + Files.readString(Path.of(b));
+             * Throwables.EE.BiFunction<Path, String, URI, IOException, URISyntaxException> resolve = (file, relative) -> {
+             *     URI base = new URI(Files.readString(file).trim());
+             *     return base.resolve(new URI(relative));
              * };
              * }</pre>
              *
@@ -7263,8 +7643,9 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.TriFunction<String, String, String, String, IOException, SQLException> func = (a, b, c) -> {
-             *     return Files.readString(Path.of(a)) + Files.readString(Path.of(b)) + c;
+             * Throwables.EE.TriFunction<Path, String, String, URI, IOException, URISyntaxException> resolve = (file, folder, name) -> {
+             *     URI base = new URI(Files.readString(file).trim());
+             *     return base.resolve(new URI(folder)).resolve(new URI(name));
              * };
              * }</pre>
              *
@@ -7293,8 +7674,8 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.Consumer<String, IOException, SQLException> consumer = path -> {
-             *     Files.readString(Path.of(path));
+             * Throwables.EE.Consumer<Path, IOException, URISyntaxException> show = file -> {
+             *     System.out.println(new URI(Files.readString(file).trim()));
              * };
              * }</pre>
              *
@@ -7321,8 +7702,9 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.BiConsumer<String, String, IOException, SQLException> consumer = (a, b) -> {
-             *     Files.writeString(Path.of(a), b);
+             * Throwables.EE.BiConsumer<Path, PrintStream, IOException, URISyntaxException> print = (file, out) -> {
+             *     URI endpoint = new URI(Files.readString(file).trim());
+             *     out.println(endpoint.toASCIIString());
              * };
              * }</pre>
              *
@@ -7351,8 +7733,9 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EE.TriConsumer<String, String, String, IOException, SQLException> consumer = (a, b, c) -> {
-             *     Files.writeString(Path.of(a), b + c);
+             * Throwables.EE.TriConsumer<Path, String, PrintStream, IOException, URISyntaxException> print = (file, label, out) -> {
+             *     URI endpoint = new URI(Files.readString(file).trim());
+             *     out.println(label + " = " + endpoint.toASCIIString());
              * };
              * }</pre>
              *
@@ -7391,10 +7774,12 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.Runnable<IOException, SQLException, InterruptedException> task = () -> {
-             *     Files.readString(path);
-             *     connection.commit();
+             * BlockingQueue<Path> files = new LinkedBlockingQueue<>(List.of(Path.of("endpoint.txt")));
+             * Throwables.EEE.Runnable<IOException, URISyntaxException, InterruptedException> task = () -> {
+             *     String text = Files.readString(files.take());
+             *     System.out.println(new URI(text.trim()));
              * };
+             * task.run();
              * }</pre>
              *
              * @throws E if the first type of error occurs during execution
@@ -7420,11 +7805,12 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.Callable<String, IOException, SQLException, InterruptedException> task = () -> {
-             *     String data = Files.readString(path);
-             *     connection.commit();
-             *     return data;
+             * BlockingQueue<Path> files = new LinkedBlockingQueue<>(List.of(Path.of("endpoint.txt")));
+             * Throwables.EEE.Callable<URI, IOException, URISyntaxException, InterruptedException> task = () -> {
+             *     String text = Files.readString(files.take());
+             *     return new URI(text.trim());
              * };
+             * URI endpoint = task.call();
              * }</pre>
              *
              * @return the computed result
@@ -7451,9 +7837,12 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.Supplier<String, IOException, SQLException, InterruptedException> supplier = () -> {
-             *     return queryDatabase();
+             * BlockingQueue<Path> files = new LinkedBlockingQueue<>(List.of(Path.of("endpoint.txt")));
+             * Throwables.EEE.Supplier<URI, IOException, URISyntaxException, InterruptedException> supplier = () -> {
+             *     String text = Files.readString(files.take());
+             *     return new URI(text.trim());
              * };
+             * URI endpoint = supplier.get();
              * }</pre>
              *
              * @return a result
@@ -7480,8 +7869,8 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.Predicate<String, IOException, SQLException, InterruptedException> pred = s -> {
-             *     return !Files.readString(Path.of(s)).isEmpty();
+             * Throwables.EEE.Predicate<BlockingQueue<Path>, IOException, URISyntaxException, InterruptedException> absolute = files -> {
+             *     return new URI(Files.readString(files.take()).trim()).isAbsolute();
              * };
              * }</pre>
              *
@@ -7511,8 +7900,10 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.BiPredicate<String, String, IOException, SQLException, InterruptedException> pred = (s1, s2) -> {
-             *     return Files.readString(Path.of(s1)).equals(Files.readString(Path.of(s2)));
+             * Throwables.EEE.BiPredicate<BlockingQueue<Path>, String,
+             *         IOException, URISyntaxException, InterruptedException> matchesScheme = (files, scheme) -> {
+             *     URI endpoint = new URI(Files.readString(files.take()).trim());
+             *     return scheme.equalsIgnoreCase(endpoint.getScheme());
              * };
              * }</pre>
              *
@@ -7544,9 +7935,10 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.TriPredicate<String, String, String, IOException, SQLException, InterruptedException> pred = (a, b, c) -> {
-             *     String content = Files.readString(Path.of(a));
-             *     return content.contains(Files.readString(Path.of(b))) && content.endsWith(c);
+             * Throwables.EEE.TriPredicate<BlockingQueue<Path>, String, String,
+             *         IOException, URISyntaxException, InterruptedException> matchesServer = (files, scheme, host) -> {
+             *     URI endpoint = new URI(Files.readString(files.take()).trim());
+             *     return scheme.equalsIgnoreCase(endpoint.getScheme()) && host.equalsIgnoreCase(endpoint.getHost());
              * };
              * }</pre>
              *
@@ -7578,8 +7970,8 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.Function<String, String, IOException, SQLException, InterruptedException> func = path -> {
-             *     return Files.readString(Path.of(path));
+             * Throwables.EEE.Function<BlockingQueue<Path>, URI, IOException, URISyntaxException, InterruptedException> load = files -> {
+             *     return new URI(Files.readString(files.take()).trim());
              * };
              * }</pre>
              *
@@ -7610,8 +8002,10 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.BiFunction<String, String, String, IOException, SQLException, InterruptedException> func = (a, b) -> {
-             *     return Files.readString(Path.of(a)) + Files.readString(Path.of(b));
+             * Throwables.EEE.BiFunction<BlockingQueue<Path>, String, URI,
+             *         IOException, URISyntaxException, InterruptedException> resolve = (files, relative) -> {
+             *     URI base = new URI(Files.readString(files.take()).trim());
+             *     return base.resolve(new URI(relative));
              * };
              * }</pre>
              *
@@ -7644,8 +8038,10 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.TriFunction<String, String, String, String, IOException, SQLException, InterruptedException> func = (a, b, c) -> {
-             *     return Files.readString(Path.of(a)) + Files.readString(Path.of(b)) + c;
+             * Throwables.EEE.TriFunction<BlockingQueue<Path>, String, String, URI,
+             *         IOException, URISyntaxException, InterruptedException> resolve = (files, folder, name) -> {
+             *     URI base = new URI(Files.readString(files.take()).trim());
+             *     return base.resolve(new URI(folder)).resolve(new URI(name));
              * };
              * }</pre>
              *
@@ -7676,8 +8072,8 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.Consumer<String, IOException, SQLException, InterruptedException> consumer = path -> {
-             *     Files.readString(Path.of(path));
+             * Throwables.EEE.Consumer<BlockingQueue<Path>, IOException, URISyntaxException, InterruptedException> show = files -> {
+             *     System.out.println(new URI(Files.readString(files.take()).trim()));
              * };
              * }</pre>
              *
@@ -7706,8 +8102,10 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.BiConsumer<String, String, IOException, SQLException, InterruptedException> consumer = (a, b) -> {
-             *     Files.writeString(Path.of(a), b);
+             * Throwables.EEE.BiConsumer<BlockingQueue<Path>, PrintStream,
+             *         IOException, URISyntaxException, InterruptedException> print = (files, out) -> {
+             *     URI endpoint = new URI(Files.readString(files.take()).trim());
+             *     out.println(endpoint.toASCIIString());
              * };
              * }</pre>
              *
@@ -7738,8 +8136,10 @@ public final class Throwables {
              *
              * <p><b>Usage Examples:</b></p>
              * <pre>{@code
-             * Throwables.EEE.TriConsumer<String, String, String, IOException, SQLException, InterruptedException> consumer = (a, b, c) -> {
-             *     Files.writeString(Path.of(a), b + c);
+             * Throwables.EEE.TriConsumer<BlockingQueue<Path>, String, PrintStream,
+             *         IOException, URISyntaxException, InterruptedException> print = (files, label, out) -> {
+             *     URI endpoint = new URI(Files.readString(files.take()).trim());
+             *     out.println(label + " = " + endpoint.toASCIIString());
              * };
              * }</pre>
              *
@@ -7804,13 +8204,12 @@ public final class Throwables {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * // LazyInitializer is internal; callers obtain one through N.lazyInitChecked
-         * Throwables.Supplier<Database, SQLException> dbInit = N.lazyInitChecked(() ->
-         *     createExpensiveDatabase()
+         * // LazyInitializer is internal. Callers obtain one through N.lazyInitChecked.
+         * Throwables.Supplier<String, IOException> load = N.lazyInitChecked(() ->
+         *     Files.readString(Path.of("config.txt"))
          * );
-         * // Database is not created until first call to dbInit.get()
-         * Database db = dbInit.get();      // initializes once and returns the instance
-         * Database sameDb = dbInit.get();  // returns the cached instance
+         * String config = load.get();   // reads the file on the first call
+         * String cached = load.get();   // returns the cached value
          * }</pre>
          *
          * @param <T> the type of the value to be lazily initialized
@@ -7820,10 +8219,8 @@ public final class Throwables {
          * @throws IllegalArgumentException if {@code supplier} is {@code null}.
          */
         public static <T, E extends Throwable> LazyInitializer<T, E> of(final Throwables.Supplier<T, E> supplier) throws IllegalArgumentException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            if (supplier instanceof LazyInitializer) {
-                return (LazyInitializer<T, E>) supplier;
+            if (supplier instanceof LazyInitializer<T, E> lazy) {
+                return lazy;
             }
 
             return new LazyInitializer<>(supplier);

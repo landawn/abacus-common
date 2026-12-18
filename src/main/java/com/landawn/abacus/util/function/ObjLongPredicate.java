@@ -31,7 +31,7 @@ import com.landawn.abacus.util.cs;
  * @see java.util.function.LongPredicate
  */
 @FunctionalInterface
-public interface ObjLongPredicate<T> extends Throwables.ObjLongPredicate<T, RuntimeException> { // NOSONAR //NOSONAR
+public interface ObjLongPredicate<T> extends Throwables.ObjLongPredicate<T, RuntimeException> { //NOSONAR
     /**
      * Evaluates this predicate on the given arguments.
      *
@@ -59,10 +59,8 @@ public interface ObjLongPredicate<T> extends Throwables.ObjLongPredicate<T, Runt
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjLongPredicate<Event> isAfter = (event, timestamp) ->
-     *     event.getTimestamp() > timestamp;
-     * ObjLongPredicate<Event> isNotAfter = isAfter.negate();
-     * // isNotAfter tests if event timestamp <= timestamp
+     * ObjLongPredicate<Instant> after = (event, timestamp) -> event.toEpochMilli() > timestamp;
+     * after.negate().test(Instant.ofEpochMilli(10), 10L);   // true
      * }</pre>
      *
      * @return a predicate that represents the logical negation of this predicate
@@ -83,13 +81,10 @@ public interface ObjLongPredicate<T> extends Throwables.ObjLongPredicate<T, Runt
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjLongPredicate<User> hasId = (user, id) ->
-     *     user.getId() == id;
-     * ObjLongPredicate<User> isActive = (user, ignored) ->
-     *     user.isActive();
-     *
-     * ObjLongPredicate<User> isActiveWithId =
-     *     hasId.and(isActive);
+     * record User(long id, boolean active) {}
+     * ObjLongPredicate<User> hasId = (user, id) -> user.id() == id;
+     * ObjLongPredicate<User> active = (user, ignored) -> user.active();
+     * hasId.and(active).test(new User(42L, false), 42L);   // false
      * }</pre>
      *
      * @param other a predicate that will be logically-ANDed with this predicate.
@@ -115,13 +110,10 @@ public interface ObjLongPredicate<T> extends Throwables.ObjLongPredicate<T, Runt
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjLongPredicate<Session> isExpired = (session, currentTime) ->
-     *     session.getExpiryTime() < currentTime;
-     * ObjLongPredicate<Session> isInvalid = (session, ignored) ->
-     *     !session.isValid();
-     *
-     * ObjLongPredicate<Session> shouldRemove =
-     *     isExpired.or(isInvalid);
+     * record Session(long expiry, boolean valid) {}
+     * ObjLongPredicate<Session> expired = (session, time) -> session.expiry() < time;
+     * ObjLongPredicate<Session> invalid = (session, ignored) -> !session.valid();
+     * expired.or(invalid).test(new Session(100L, true), 110L);   // true
      * }</pre>
      *
      * @param other a predicate that will be logically-ORed with this predicate.

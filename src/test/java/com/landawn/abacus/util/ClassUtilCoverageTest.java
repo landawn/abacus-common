@@ -40,6 +40,11 @@ public class ClassUtilCoverageTest extends TestBase {
         assertEquals("/end%2", decode.invoke(null, "/end%2"));
         assertEquals("/caf\u00e9", decode.invoke(null, "/caf%C3%A9"));
         assertEquals("/mix a%GGx", decode.invoke(null, "/mix%20a%GGx"));
+        assertEquals("/a+b +%2F", decode.invoke(null, "/a+b%20%2B%252F"));
+        assertEquals("/\ud83d\udcda\ufffd%zz/", decode.invoke(null, "/%f0%9F%93%9A%E9%zz%2f"));
+        final String literal = "/\u00e9+\ud83d\udcda".repeat(128);
+        assertEquals(literal + "%%+ " + literal, decode.invoke(null, literal + "%%%2B%20" + literal));
+        assertEquals("a b%%+ c d", URLEncodedUtil.decodeLenient("path=a+b%%%2B%20c+d").get("path"));
         assertEquals("/%", decode.invoke(null, "/%"));
         assertEquals("", decode.invoke(null, ""));
 

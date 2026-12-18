@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -27,6 +28,225 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.stream.Stream;
 
 public class ObjListIteratorTest extends TestBase {
+
+    @Test
+    void repeatedListChecksTheExpandedSizeWithoutMovingTheCursor() {
+        final ObjListIterator<String> values = ObjListIterator.of(Collections.nCopies(Integer.MAX_VALUE, "x"));
+
+        assertThrows(NullPointerException.class, () -> values.toArray(null));
+        assertThrows(ArithmeticException.class, values::toArray);
+        assertThrows(ArithmeticException.class, () -> values.toArray(new String[1]));
+        assertThrows(ArithmeticException.class, values::toList);
+        assertThrows(ArithmeticException.class, values.limit(Long.MAX_VALUE)::toList);
+        assertThrows(ArithmeticException.class, values.limit(Long.MAX_VALUE)::toArray);
+        assertEquals(0, values.nextIndex());
+
+        final ImmutableList<String> compact = values.toImmutableList();
+        assertEquals(Integer.MAX_VALUE, compact.size());
+        assertTrue(N.isCopiesList(compact));
+        assertEquals("x", compact.getLast());
+        assertEquals("x", values.previous());
+        assertEquals("x", values.previous());
+        assertArrayEquals(new String[] { "x", "x" }, values.toArray(new String[0]));
+        assertEquals(Integer.MAX_VALUE, values.nextIndex());
+    }
+
+    @Test
+    void deeplyWrappedCursorsKeepBothDirectionsAndTheReadOnlyBoundary() {
+        final List<String> list = new ArrayList<>(List.of("a", "b", "c"));
+        final ListIterator<String> delegate = list.listIterator(1);
+        ObjListIterator<String> view = ObjListIterator.of(delegate);
+        final ObjListIterator<String> first = view;
+        for (int i = 0; i < 30_000; i++) {
+            view = ObjListIterator.of(view);
+        }
+        final ObjListIterator<String> last = view;
+
+        assertNotSame(first, last);
+        assertTrue(last.hasNext());
+        assertTrue(last.hasPrevious());
+        assertEquals(1, last.nextIndex());
+        assertEquals(0, last.previousIndex());
+        assertEquals("b", last.next());
+        assertEquals("b", first.previous());
+        assertEquals("a", last.previous());
+        assertThrows(NoSuchElementException.class, last::previous);
+        assertThrows(UnsupportedOperationException.class, last::remove);
+        assertThrows(UnsupportedOperationException.class, () -> last.add("x"));
+        assertThrows(UnsupportedOperationException.class, () -> last.set("x"));
+        assertEquals(List.of("a", "b", "c"), list);
+        assertEquals(3, last.count());
+        assertEquals(3, delegate.nextIndex());
+        assertEquals("c", delegate.previous());
+        assertEquals("c", last.next());
+    }
+
+    @Test
+    void mixedReadOnlyAdaptersDoNotHideNestedBounds() {
+        final ObjListIterator<String> source = ObjListIterator.of(Collections.nCopies(Integer.MAX_VALUE, "x"));
+        final ObjListIterator<String> parent = source.limit(Integer.MAX_VALUE - 1);
+        ObjListIterator<String> view = parent;
+        for (int i = 0; i < 12_000; i++) {
+            view = ObjListIterator.of(ImmutableListIterator.of(view)).skip(1);
+            view = ObjListIterator.of(ImmutableListIterator.of(view)).limit(Long.MAX_VALUE);
+        }
+
+        assertEquals(0, source.nextIndex());
+        assertEquals(12_000, view.nextIndex());
+        assertEquals("x", view.previous());
+        assertEquals(11_999, parent.nextIndex());
+        assertEquals(Integer.MAX_VALUE - 12_000L, ImmutableListIterator.of(view).count());
+        assertFalse(parent.hasNext());
+        assertEquals("x", parent.previous());
+        assertEquals(1, view.count());
+        assertEquals(1, source.count());
+    }
+
+    @Test
+    void wrappingBetweenListBoundsPreservesIntermediateQuotas() {
+        final ObjListIterator<String> source = ObjListIterator.of(Collections.nCopies(Integer.MAX_VALUE, "x"));
+        final ObjListIterator<String> parent = source.limit(Integer.MAX_VALUE - 1);
+        ObjListIterator<String> tail = parent;
+        for (int i = 0; i < 10_000; i++) {
+            tail = ObjListIterator.of(tail).skip(1);
+            tail = ObjListIterator.of(tail).limit(Long.MAX_VALUE);
+        }
+        assertEquals(0, source.nextIndex());
+        final ObjListIterator<String> view = ObjListIterator.of(tail);
+        assertEquals(10_000, view.nextIndex());
+        assertEquals("x", view.previous());
+        assertEquals(9_999, parent.nextIndex());
+        final ImmutableList<String> rest = view.toImmutableList();
+        assertTrue(N.isCopiesList(rest));
+        assertEquals(Integer.MAX_VALUE - 10_000, rest.size());
+        assertFalse(parent.hasNext());
+        assertEquals("x", parent.previous());
+        assertEquals(1, view.count());
+        assertEquals(1, source.count());
+    }
+
+    @Test
+    public void immutableArrayCopyKeepsTheBidirectionalCursorAndOwnsTheResult() {
+        final Integer[] array = { 1, 2, 3, 4 };
+        final ObjListIterator<Integer> iter = ObjListIterator.of(array, 1, 3);
+        final ImmutableList<Integer> copy = iter.toImmutableList();
+        array[2] = 9;
+
+        assertEquals(List.of(2, 3), copy);
+        assertSame(copy, ImmutableList.copyOf(copy));
+        assertSame(ImmutableList.empty(), iter.toImmutableList());
+        assertEquals(9, iter.previous());
+        assertEquals(1, iter.nextIndex());
+    }
+
+    @Test
+    void readOnlyWrappersPreserveRepeatedRunsAcrossRewinds() {
+        final ObjListIterator<String> source = ObjListIterator.of(Collections.nCopies(Integer.MAX_VALUE, "a"));
+        final ObjListIterator<String> wrapped = ObjListIterator.of(ObjListIterator.of(source));
+        assertEquals("a", source.next());
+        assertTrue(wrapped.hasNext());
+        assertEquals(Integer.MAX_VALUE - 1, wrapped.repeatedPrefixSize());
+        assertTrue(Iterators.equalsInOrder(wrapped, Iterators.repeat("a", Integer.MAX_VALUE - 1)));
+        assertEquals(Integer.MAX_VALUE, source.nextIndex());
+        assertEquals("a", wrapped.previous());
+        assertEquals(1, wrapped.repeatedPrefixSize());
+        assertEquals("a", source.next());
+        assertFalse(wrapped.hasNext());
+    }
+
+    @Test
+    public void compactCopiesKeepTheSharedBidirectionalCursor() {
+        final Object value = new Object();
+        final List<Object> copies = Collections.nCopies(Integer.MAX_VALUE, value);
+
+        for (final List<Object> list : List.of(copies, ImmutableList.wrap(copies).reversed())) {
+            final ObjListIterator<Object> source = ObjListIterator.of(list);
+            final ObjListIterator<Object> end = source.skip(Integer.MAX_VALUE - 2L).limit(1);
+
+            assertEquals(0, source.nextIndex());
+            assertEquals(Integer.MAX_VALUE - 2, end.nextIndex());
+            assertEquals(1, end.count());
+            assertEquals(Integer.MAX_VALUE - 1, source.nextIndex());
+            assertSame(value, end.previous());
+            assertSame(value, end.next());
+            assertFalse(end.hasNext());
+            assertSame(value, source.next());
+            assertEquals(Integer.MAX_VALUE, source.nextIndex());
+            assertFalse(source.hasNext());
+            assertSame(value, source.previous());
+            assertArrayEquals(new Object[] { value }, source.toArray());
+            assertSame(value, source.previous());
+        }
+    }
+
+    @Test
+    public void copiesAndSingletonsKeepTheirPositionAfterArrayTypeFailure() {
+        for (final ObjListIterator<Integer> iter : List.of(ObjListIterator.just(4), ObjListIterator.of(Collections.nCopies(3, 4)))) {
+            assertThrows(ArrayStoreException.class, () -> iter.toArray(new String[0]));
+            assertThrows(ArrayStoreException.class, () -> iter.toArray(new String[4]));
+            assertEquals(0, iter.nextIndex());
+            assertEquals(4, iter.next());
+            assertEquals(4, iter.previous());
+            final Integer[] data = iter.toArray(new Integer[0]);
+            assertTrue(data.length > 0);
+            assertEquals(data.length, iter.nextIndex());
+            assertEquals(4, iter.previous());
+            final List<Integer> tail = iter.toList();
+            assertEquals(List.of(4), tail);
+            tail.set(0, 8);
+            assertEquals(4, iter.previous());
+        }
+
+        final String[] result = { "a", "b", "c", "d" };
+        assertSame(result, ObjListIterator.of(Collections.<String> nCopies(2, null)).toArray(result));
+        assertArrayEquals(new String[] { null, null, null, "d" }, result);
+    }
+
+    @Test
+    public void deepSkipsPreserveBackwardTraversalAndIndices() {
+        final Integer[] values = new Integer[15_001];
+        values[14_999] = 8;
+        values[15_000] = 9;
+
+        for (final ObjListIterator<Integer> source : List.of(ObjListIterator.of(values), ObjListIterator.of(Arrays.asList(values)))) {
+            ObjListIterator<Integer> tail = source;
+            for (int i = 0; i < 15_000; i++) {
+                tail = tail.skip(1);
+            }
+
+            assertEquals(0, source.nextIndex());
+            assertEquals(15_000, tail.nextIndex());
+            assertEquals(8, tail.previous());
+            assertEquals(14_999, source.nextIndex());
+            assertEquals(List.of(8, 9), tail.toList());
+            assertEquals(9, tail.previous());
+            assertEquals(9, source.next());
+            assertFalse(tail.skip(Long.MAX_VALUE).skip(1).hasNext());
+            assertEquals(9, tail.previous());
+        }
+    }
+
+    @Test
+    public void nestedLimitAndSkipRetainTheBackwardBoundaryAndIndices() {
+        final ObjListIterator<Integer> source = ObjListIterator.of(1, 2, 3, 4, 5, 6);
+        final ObjListIterator<Integer> parent = source.limit(4);
+        ObjListIterator<Integer> child = parent.skip(2).limit(1);
+        for (int i = 0; i < 15_000; i++) {
+            child = child.limit(Long.MAX_VALUE);
+        }
+
+        assertEquals(0, source.nextIndex());
+        assertEquals(1, child.previousIndex());
+        assertEquals(2, child.previous());
+        assertEquals(2, child.count());
+        assertFalse(child.hasNext());
+        assertTrue(child.hasPrevious());
+        assertEquals(4, parent.next());
+        assertEquals(4, child.previous());
+        assertEquals(4, child.next());
+        assertFalse(parent.hasNext());
+        assertEquals(List.of(5, 6), source.toList());
+    }
 
     @Test
     public void testEmpty() {

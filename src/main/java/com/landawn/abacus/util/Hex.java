@@ -84,6 +84,12 @@ public final class Hex {
         // Utility class - prevent instantiation
     }
 
+    // Escape sequences and hexadecimal strings both require ASCII digits. Character.digit also
+    // accepts digits from other scripts, including fullwidth characters.
+    static int asciiDigit(final char ch) {
+        return ch < HEX_DIGITS.length ? HEX_DIGITS[ch] : -1;
+    }
+
     /**
      * Converts an array of bytes into an array of lowercase hexadecimal characters.
      *
@@ -264,8 +270,8 @@ public final class Hex {
         for (int i = 0, j = 0; j < len; i++, j += 2) {
             final char c1 = data.charAt(j);
             final char c2 = data.charAt(j + 1);
-            final int hi = c1 < 128 ? HEX_DIGITS[c1] : -1;
-            final int lo = c2 < 128 ? HEX_DIGITS[c2] : -1;
+            final int hi = asciiDigit(c1);
+            final int lo = asciiDigit(c2);
 
             if ((hi | lo) < 0) {
                 throw invalidHexChar(hi < 0 ? c1 : c2, hi < 0 ? j : j + 1);
@@ -326,8 +332,8 @@ public final class Hex {
         for (int i = 0, j = 0; j < len; i++, j += 2) {
             final char c1 = data[j];
             final char c2 = data[j + 1];
-            final int hi = c1 < 128 ? HEX_DIGITS[c1] : -1;
-            final int lo = c2 < 128 ? HEX_DIGITS[c2] : -1;
+            final int hi = asciiDigit(c1);
+            final int lo = asciiDigit(c2);
 
             if ((hi | lo) < 0) {
                 throw invalidHexChar(hi < 0 ? c1 : c2, hi < 0 ? j : j + 1);

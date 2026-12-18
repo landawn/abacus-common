@@ -5,11 +5,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
@@ -17,6 +20,59 @@ import org.junit.jupiter.api.Test;
 public class CommonUtilCompareTest extends CommonUtilTestSupport {
 
     // compare
+
+    @Test
+    public void compactComparisonsRespectRangeAndPrefixBoundaries() {
+        final List<String> all = Collections.nCopies(Integer.MAX_VALUE, "a");
+        final ImmutableCollection<String> view = ImmutableCollection.wrap(all);
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add("a", Integer.MAX_VALUE - 2);
+        values.add("b", 2);
+
+        assertEquals(0, N.compare(all, view));
+        assertEquals(0, N.compare(all, 0, ImmutableList.wrap(all).reversed(), 1, Integer.MAX_VALUE - 1));
+        assertEquals(0, N.compare(all, 1, values, 0, Integer.MAX_VALUE - 2));
+        assertTrue(N.compare(view, 1, values, 0, Integer.MAX_VALUE - 1) < 0);
+        assertTrue(N.compare(values, all, Comparator.reverseOrder()) < 0);
+        final Comparator<Collection<String>> comparator = Comparators.comparingCollection();
+        assertTrue(comparator.compare(values, all) > 0);
+
+        final ObjIterator<Integer> longer = Iterators.repeat(1, Long.MAX_VALUE);
+        assertTrue(N.compare(longer, Iterators.repeat(1, Long.MAX_VALUE - 1)) > 0);
+        assertEquals(1, longer.count());
+        assertEquals(0, N.compare(Iterators.repeat((Integer) null, Long.MAX_VALUE), Iterators.repeat((Integer) null, Long.MAX_VALUE)));
+    }
+
+    @Test
+    public void compactComparisonsPreserveSharedCursorsAndUserCode() {
+        final ObjIterator<String> shared = Iterators.repeat("x", 7);
+        assertEquals(0, N.compare(shared, shared));
+        // Each pair needs two elements from the same odd-length input. The final
+        // read from the bounded view must still see that the root is exhausted.
+        assertThrows(NoSuchElementException.class, () -> N.compare(shared, shared.limit(7)));
+
+        final int[] calls = { 0 };
+        final Comparator<String> nulls = (a, b) -> {
+            calls[0]++;
+            return N.compare(a, b);
+        };
+        assertEquals(0, N.compare(Collections.<String> nCopies(10, null), 2, Collections.<String> nCopies(10, null), 1, 8, nulls));
+        assertEquals(8, calls[0]);
+
+        class Counted implements Comparable<Counted> {
+            @Override
+            public int compareTo(final Counted ignored) {
+                calls[0]++;
+                return 0;
+            }
+        }
+        final Counted first = new Counted();
+        final Counted second = new Counted();
+        assertEquals(0, N.compare(Iterators.repeat(first, 7), Iterators.repeat(second, 7), Comparator.naturalOrder()));
+        assertEquals(15, calls[0]);
+        assertEquals(0, N.compare(Collections.nCopies(9, first), Collections.nCopies(9, second)));
+        assertEquals(24, calls[0]);
+    }
 
     @Test
     public void testCompare_arrayRange() {

@@ -298,10 +298,8 @@ public final class IntFunctions {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Instead of explicitly typing:
-     * IntFunction<String[]> arrayCreator = size -> new String[size];
-     * // You can use:
      * var arrayCreator = IntFunctions.of(size -> new String[size]);
+     * String[] names = arrayCreator.apply(4);   // An array of length 4
      * }</pre>
      *
      * @param <T> the type of the result produced by the function
@@ -309,7 +307,7 @@ public final class IntFunctions {
      * @return the same {@code IntFunction} instance passed as the argument
      * @throws IllegalArgumentException if {@code function} is {@code null}.
      */
-    public static <T> IntFunction<T> of(IntFunction<T> function) throws IllegalArgumentException {
+    public static <T> IntFunction<T> of(final IntFunction<T> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
         return function;
@@ -338,7 +336,7 @@ public final class IntFunctions {
     /**
      * Returns an {@code IntFunction} that creates {@code char[]} arrays of the specified length.
      *
-     * <p>The returned function creates new {@code char[]} arrays with all elements initialized to the {@code null} character.
+     * <p>The returned function creates new {@code char[]} arrays with all elements initialized to the NUL character ({@code 0}).
      * The same shared function instance is returned on every call.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1411,13 +1409,15 @@ public final class IntFunctions {
      * Returns an {@code IntFunction} that creates {@link Collection} instances compatible with the specified
      * target type with the given initial capacity.
      *
-     * <p>This method supports all standard {@code Collection} implementations and uses reflection to
+     * <p>This method supports common {@code Collection} implementations and uses reflection to
      * find an appropriate constructor or factory for custom types. The returned function is cached
      * per target type for performance. Discovering a custom constructor does not invoke it; if a
-     * constructor later fails for a requested capacity, the returned function throws an
-     * {@link IllegalArgumentException} with the constructor failure as its cause - except that an
-     * {@code IllegalArgumentException} from {@link N#newInstance(Class)} (the path of a class whose {@code (int)}
-     * constructor is absent or not used), including one thrown by the constructor itself, is rethrown unchanged.</p>
+     * constructor throws an {@link Error}, that error propagates. Other failures of the {@code (int)}
+     * constructor become the cause of an {@link IllegalArgumentException}. When that constructor is absent or
+     * unused, the factory follows {@link N#newInstance(Class) N.newInstance} and converts failures with
+     * {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}, propagating unwrapped errors.
+     * It rethrows a resulting {@code IllegalArgumentException} unchanged and wraps any other runtime
+     * exception as the cause of an {@code IllegalArgumentException}.</p>
      *
      * <p>Supported target types and the creator each one selects:</p>
      * <ul>
@@ -1474,7 +1474,8 @@ public final class IntFunctions {
      * <p>For an anonymous class, unless a creator is registered for it or it has a built-in mapping listed above (such as an
      * {@code ImmutableSet} subclass), the returned function's {@code apply(int)} throws {@link IllegalArgumentException}
      * without constructing anything; use a named class instead. A registered creator must return an instance of
-     * {@code targetType} itself, and readers do not use it (see {@link N#newInstance(Class)}).</p>
+     * {@code targetType} itself. {@link N#newInstance(Class) N.newInstance} does not use this creator for concrete classes.
+     * {@link CsvUtil} uses the selected creator for custom row containers.</p>
      *
      * <p>Cached factories have the target class lifetime. Holding a returned factory or explicitly capturing other
      * classes in a registered callback can retain those classes for as long as that factory remains reachable.</p>
@@ -1541,58 +1542,7 @@ public final class IntFunctions {
             } else if (Modifier.isAbstract(targetType.getModifiers())) {
                 throw new IllegalArgumentException("Not able to create instance for collection: " + targetType);
             } else {
-                try {
-                    // The int constructor of a class that cannot declare one, or of a local class whose captured variables are appended
-                    // to its constructors' parameters, is not known to be a capacity (see mayTakeCapturedInt).
-                    final Constructor<?> constructor = mayTakeCapturedInt(targetType) ? null : ClassUtil.getDeclaredConstructor(targetType, int.class);
-
-                    if (constructor != null) {
-                        ret = size -> {
-                            try {
-                                return (Collection<T>) N.invoke(constructor, size);
-                            } catch (final InvocationTargetException e) {
-                                final Throwable cause = e.getCause();
-                                if (cause instanceof Error err) {
-                                    throw err;
-                                }
-                                throw new IllegalArgumentException("Not able to create instance for collection: " + targetType, cause != null ? cause : e);
-                            } catch (final Exception e) {
-                                throw new IllegalArgumentException("Not able to create instance for collection: " + targetType, e);
-                            }
-                        };
-                    }
-                } catch (final Exception e) {
-                    // ignore
-                }
-
-                try {
-                    // Discover without running constructors. Named member classes can use an enclosing-instance
-                    // constructor. Anonymous classes get this function too and N.newInstance rejects them in apply(int),
-                    // as in Suppliers.get() (newInstance's comment says why). Their int constructor is skipped above: its
-                    // int may be a captured value, and using it would bypass that rejection.
-                    if (ret == null && Suppliers.canInstantiateWithoutProbe(targetType)) {
-                        ret = size -> {
-                            try {
-                                return (Collection<T>) N.newInstance(targetType);
-                            } catch (final IllegalArgumentException e) {
-                                // Keep newInstance's reason (an anonymous container, a missing constructor) as the message.
-                                throw e;
-                            } catch (final Exception e) {
-                                if ((e.getClass() == RuntimeException.class || e instanceof com.landawn.abacus.exception.UncheckedException)
-                                        && e.getCause() instanceof Error err) {
-                                    throw err;
-                                }
-                                throw new IllegalArgumentException("Not able to create instance for collection: " + targetType, e);
-                            }
-                        };
-                    }
-                } catch (final Exception e) {
-                    // ignore
-                }
-
-                if (ret == null) {
-                    throw new IllegalArgumentException("Not able to create instance for collection: " + targetType);
-                }
+                ret = reflectiveCreator(targetType, "collection");
             }
 
             // Publish once so concurrent discovery and registration share the same winning factory.
@@ -1602,6 +1552,46 @@ public final class IntFunctions {
         }
 
         return ret;
+    }
+
+    private static <T> IntFunction<T> reflectiveCreator(final Class<T> targetType, final String kind) {
+        // Discover the construction path once, without invoking user code or mistaking a captured int for a capacity.
+        final Constructor<T> constructor;
+        try {
+            constructor = mayTakeCapturedInt(targetType) ? null : ClassUtil.getDeclaredConstructor(targetType, int.class);
+            if (constructor == null && !Suppliers.canInstantiateWithoutProbe(targetType)) {
+                throw new IllegalArgumentException("Not able to create instance for " + kind + ": " + targetType);
+            }
+        } catch (final SecurityException e) {
+            throw new IllegalArgumentException("Not able to inspect constructors for " + kind + ": " + targetType, e);
+        }
+
+        if (constructor != null) {
+            return size -> {
+                try {
+                    return N.invoke(constructor, size);
+                } catch (final InvocationTargetException e) {
+                    final Throwable cause = e.getCause();
+                    if (cause instanceof Error err) {
+                        throw err;
+                    }
+                    throw new IllegalArgumentException("Not able to create instance for " + kind + ": " + targetType, cause != null ? cause : e);
+                } catch (final Exception e) {
+                    throw new IllegalArgumentException("Not able to create instance for " + kind + ": " + targetType, e);
+                }
+            };
+        }
+
+        return size -> {
+            try {
+                return CommonUtil.newInstance(targetType, true);
+            } catch (final IllegalArgumentException e) {
+                // Preserve newInstance's explanation, including its rejection of anonymous containers.
+                throw e;
+            } catch (final Exception e) {
+                throw new IllegalArgumentException("Not able to create instance for " + kind + ": " + targetType, e);
+            }
+        };
     }
 
     /**
@@ -1654,18 +1644,22 @@ public final class IntFunctions {
      * {@code ImmutableNavigableMap} (and their subtypes), which use a {@code TreeMap} creator so that the
      * ordering they guarantee is not dropped.
      *
-     * <p>This method supports all standard {@code Map} implementations and uses reflection to find
+     * <p>This method supports common {@code Map} implementations and uses reflection to find
      * an appropriate constructor or factory for custom types. The returned function is cached per
      * target type for performance. Discovering a custom constructor does not invoke it; if a
-     * constructor later fails for a requested capacity, the returned function throws an
-     * {@link IllegalArgumentException} with the constructor failure as its cause - except that an
-     * {@code IllegalArgumentException} from {@link N#newInstance(Class)} (the path of a class whose {@code (int)}
-     * constructor is absent or not used), including one thrown by the constructor itself, is rethrown unchanged.</p>
+     * constructor throws an {@link Error}, that error propagates. Other failures of the {@code (int)}
+     * constructor become the cause of an {@link IllegalArgumentException}. When that constructor is absent or
+     * unused, the factory follows {@link N#newInstance(Class) N.newInstance} and converts failures with
+     * {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}, propagating unwrapped errors.
+     * It rethrows a resulting {@code IllegalArgumentException} unchanged and wraps any other runtime
+     * exception as the cause of an {@code IllegalArgumentException}.</p>
      *
      * <p>Supported target types and the creator each one selects:</p>
      * <ul>
      *   <li>{@code Map}, {@code HashMap}, {@code AbstractMap}, {@code EnumMap} - a {@code HashMap} creator</li>
      *   <li>{@code LinkedHashMap} - a {@code LinkedHashMap} creator</li>
+     *   <li>Spring's {@code MultiValueMap} interface - the {@code LinkedMultiValueMap} creator when available.
+     *       This fallback leaves the interface available for registration, even after a lookup.</li>
      *   <li>{@code ConcurrentNavigableMap}, {@code ConcurrentSkipListMap} - a {@code ConcurrentSkipListMap} creator</li>
      *   <li>{@code SortedMap}, {@code NavigableMap}, {@code TreeMap} - a {@code TreeMap} creator; any other concrete sorted-map subtype is created as its own runtime type</li>
      *   <li>{@code IdentityHashMap} - an {@code IdentityHashMap} creator</li>
@@ -1712,7 +1706,8 @@ public final class IntFunctions {
      * <p>For an anonymous class, unless a creator is registered for it or it has a built-in mapping listed above (such as an
      * {@code ImmutableMap} subclass), the returned function's {@code apply(int)} throws {@link IllegalArgumentException}
      * without constructing anything; use a named class instead. A registered creator must return an instance of
-     * {@code targetType} itself, and readers do not use it (see {@link N#newInstance(Class)}).</p>
+     * {@code targetType} itself. {@link N#newInstance(Class) N.newInstance} does not use this creator for concrete classes.
+     * {@link CsvUtil} uses the selected creator for custom row containers.</p>
      *
      * <p>Cached factories have the target class lifetime. Holding a returned factory or explicitly capturing other
      * classes in a registered callback can retain those classes for as long as that factory remains reachable.</p>
@@ -1761,60 +1756,14 @@ public final class IntFunctions {
             } else if (ImmutableMap.class.isAssignableFrom(targetType)) {
                 ret = ofMap();
             } else if (Modifier.isAbstract(targetType.getModifiers())) {
+                final Class<? extends Map> implementation = InternalUtil.springMapImplementation(targetType);
+                if (implementation != null) {
+                    // Keep the interface slot open for an explicit registration.
+                    return ofMap(implementation);
+                }
                 throw new IllegalArgumentException("Not able to create instance for abstract Map: " + targetType);
             } else {
-                try {
-                    // The int constructor of a class that cannot declare one, or of a local class whose captured variables are appended
-                    // to its constructors' parameters, is not known to be a capacity (see mayTakeCapturedInt).
-                    final Constructor<?> constructor = mayTakeCapturedInt(targetType) ? null : ClassUtil.getDeclaredConstructor(targetType, int.class);
-
-                    if (constructor != null) {
-                        ret = size -> {
-                            try {
-                                return (Map<K, V>) N.invoke(constructor, size);
-                            } catch (final InvocationTargetException e) {
-                                final Throwable cause = e.getCause();
-                                if (cause instanceof Error err) {
-                                    throw err;
-                                }
-                                throw new IllegalArgumentException("Not able to create instance for Map: " + targetType, cause != null ? cause : e);
-                            } catch (final Exception e) {
-                                throw new IllegalArgumentException("Not able to create instance for Map: " + targetType, e);
-                            }
-                        };
-                    }
-                } catch (final Exception e) {
-                    // ignore
-                }
-
-                try {
-                    // Discover without running constructors. Named member classes can use an enclosing-instance
-                    // constructor. Anonymous classes get this function too and N.newInstance rejects them in apply(int),
-                    // as in Suppliers.get() (newInstance's comment says why). Their int constructor is skipped above: its
-                    // int may be a captured value, and using it would bypass that rejection.
-                    if (ret == null && Suppliers.canInstantiateWithoutProbe(targetType)) {
-                        ret = size -> {
-                            try {
-                                return (Map<K, V>) N.newInstance(targetType);
-                            } catch (final IllegalArgumentException e) {
-                                // Keep newInstance's reason (an anonymous container, a missing constructor) as the message.
-                                throw e;
-                            } catch (final Exception e) {
-                                if ((e.getClass() == RuntimeException.class || e instanceof com.landawn.abacus.exception.UncheckedException)
-                                        && e.getCause() instanceof Error err) {
-                                    throw err;
-                                }
-                                throw new IllegalArgumentException("Not able to create instance for Map: " + targetType, e);
-                            }
-                        };
-                    }
-                } catch (final Exception e) {
-                    // ignore
-                }
-
-                if (ret == null) {
-                    throw new IllegalArgumentException("Not able to create instance for Map: " + targetType);
-                }
+                ret = reflectiveCreator(targetType, "Map");
             }
 
             // Publish once so concurrent discovery and registration share the same winning factory.
@@ -1911,7 +1860,7 @@ public final class IntFunctions {
      * @param targetClass the {@code Class} object representing the {@code Map} type to register, must not be {@code null}
      * @param creator the {@code IntFunction} that creates instances of the target class with the specified capacity, must not be {@code null}
      * @return {@code true} if the registration was successful, {@code false} if a creator was already cached or registered
-     *         for this class (a previous {@link #ofMap(Class)} call for {@code targetClass} caches the creator it
+     *         for this class (except for Spring's {@code MultiValueMap} fallback, a previous {@link #ofMap(Class)} call caches the creator it
      *         discovers, so a later registration is rejected)
      * @throws IllegalArgumentException if {@code targetClass} or {@code creator} is {@code null}, if {@code targetClass}
      *         is not a {@code Map} class, or if {@code targetClass} is a built-in class.

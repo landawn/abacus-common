@@ -14,7 +14,7 @@
 
 package com.landawn.abacus.util.stream;
 
-import java.math.BigInteger;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
@@ -24,8 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
-import java.util.PriorityQueue;
-import java.util.Queue;
 import java.util.Set;
 import java.util.Spliterators;
 import java.util.function.BiConsumer;
@@ -44,21 +42,15 @@ import java.util.function.Supplier;
 import java.util.stream.Collector;
 import java.util.stream.StreamSupport;
 
-import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.AsyncExecutor;
-import com.landawn.abacus.util.ByteIterator;
-import com.landawn.abacus.util.CharIterator;
-import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.DoubleList;
-import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.IntList;
-import com.landawn.abacus.util.LongIterator;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.LongList;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Numbers;
-import com.landawn.abacus.util.ShortIterator;
 import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.cs;
@@ -83,23 +75,8 @@ import com.landawn.abacus.util.function.IntToShortFunction;
  */
 class IteratorIntStream extends AbstractIntStream {
 
-    // review 2026-11-26: top()'s init() reads its plain closed flag once per this many source pulls on its batched paths.
-    private static final int TOP_CLOSED_CHECK_INTERVAL = 1024;
-    // deep review 2026-11-30 G22: a scan loop that runs without emitting (flatmap, flatmapToObj, distinct, top) reads its
-    // volatile closeRequested flag once per SCAN_CLOSE_CHECK_MASK + 1 consecutive source pulls. The plain closed flag it
-    // reads on every pull may be read only once for the whole loop by the JIT once the source and the callback are
-    // inlined, so a close() from another thread (the consumer of a downstream buffered(), say) was never seen by a
-    // producer scanning an endless source. Counting in a local keeps the per-element path free of volatile reads.
-    // flatMapArray is left with its plain flag: every form of this check slowed its scan loop measurably.
-    private static final int SCAN_CLOSE_CHECK_MASK = TOP_CLOSED_CHECK_INTERVAL - 1;
     /** The backing iterator supplying this stream's elements; it is consumed lazily as the stream is traversed. */
     final IntIteratorEx elements;
-
-    //    OptionalInt head;
-    //    IntStream tail;
-
-    //    IntStream head2;
-    //    OptionalInt tail2;
 
     /**
      * Constructs an IteratorIntStream from an IntIterator.
@@ -183,171 +160,217 @@ class IteratorIntStream extends AbstractIntStream {
 
     @Override
     public IntStream filter(final IntPredicate predicate) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(predicate, cs.predicate);
-
-        return newStream(new IntIteratorEx() { //NOSONAR
-            private boolean hasNext = false;
-            private int next = 0;
-
-            @Override
-            public boolean hasNext() {
-                if (!hasNext && elements.hasNext()) {
-                    next = elements.nextInt();
-
-                    if (predicate.test(next)) {
-                        hasNext = true;
-                    } else {
-                        return scan();
-                    }
-                }
-
-                return hasNext;
-            }
-
-            // The rest of a run of rejected elements. Deep review 2026-11-30 (round 19): stop once the stream is closed
-            // - a reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else stops
-            // it. The first element is tested in hasNext() itself, without the counter, so that a filter that passes
-            // most elements pays nothing for it.
-            private boolean scan() {
-                int fruitless = 1;
-
-                while (elements.hasNext()) {
-                    next = elements.nextInt();
-
-                    if (predicate.test(next)) {
-                        hasNext = true;
-                        return true;
-                    }
-
-                    if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && IteratorIntStream.this.isClosed()) {
-                        return false;
-                    }
-                }
-
-                return false;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNext = false;
-
-                return next;
-            }
-
-            // deep review 2026-11-30 G22 (hint S18): bulk count() with a loop of its own instead of the inherited loop over
-            // this iterator's hasNext()/nextInt(), whose call sites are shared by every int iterator. Same source reads
-            // and predicate calls in the same order; when the predicate throws, only the failing element has been
-            // consumed beyond the ones already counted. No toList() override here: measured for this stage it gained
-            // nothing over the inherited loop (and lost 1.3-1.6x when that loop had seen no other iterator type).
-            @Override
-            public long count() {
-                long result = 0;
-
-                if (hasNext) {
-                    hasNext = false;
-                    result++;
-                }
-
-                while (elements.hasNext()) {
-                    if (predicate.test(elements.nextInt())) {
-                        result++;
-                    }
-                }
-
-                return result;
-            }
-        }, isSorted());
+        return filterByPredicate(predicate, false);
     }
 
     @Override
     public IntStream takeWhile(final IntPredicate predicate) throws IllegalStateException, IllegalArgumentException {
+        return filterByPredicate(predicate, true);
+    }
+
+    private IntStream filterByPredicate(final IntPredicate predicate, final boolean stopOnMismatch) {
         assertNotClosed();
 
         checkArgNotNull(predicate, cs.predicate);
 
-        return newStream(new IntIteratorEx() { //NOSONAR
-            private boolean hasMore = true;
-            private boolean hasNext = false;
-            private int next = 0;
+        final class Selection extends IntIteratorEx {
+            private IntPredicate predicate;
+            private final boolean stopOnMismatch;
+            private byte state;
+            private int next;
+
+            Selection(final IntPredicate test, final boolean stop) {
+                predicate = test;
+                stopOnMismatch = stop;
+                if (elements instanceof Selection previous && previous.state >= GROUP_READY && previous.state <= UNBUFFERED
+                        && directlyFollows(previous.owner())) {
+                    state = (byte) Math.max(GROUP_READY, previous.state - 1);
+                }
+            }
+
+            private IteratorIntStream owner() {
+                return IteratorIntStream.this;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext && hasMore && elements.hasNext()) {
-                    next = elements.nextInt();
-
-                    if (predicate.test(next)) {
-                        hasNext = true;
-                    } else {
-                        hasMore = false;
+                if (state != UNBUFFERED) {
+                    if (state > UNBUFFERED) {
+                        checkSelection(state == SELECTING);
+                        return state == BUFFERED;
+                    }
+                    if (state <= GROUP_READY) {
+                        return state == GROUP_BUFFERED || selectGroup();
                     }
                 }
 
-                return hasNext;
+                state = SELECTING;
+                try {
+                    int skipped = 0;
+                    while (elements.hasNext()) {
+                        final int candidate = elements.nextInt();
+                        if (predicate.test(candidate)) {
+                            next = candidate;
+                            state = BUFFERED;
+                            return true;
+                        }
+
+                        // A failed test ends takeWhile. Only filter scans for a later match.
+                        if (stopOnMismatch || ((++skipped & SCAN_CLOSED_CHECK_MASK) == 0 && IteratorIntStream.this.isClosed())) {
+                            break;
+                        }
+                    }
+
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = UNBUFFERED;
+                    throw failure;
+                }
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-
+                state = state == BUFFERED ? UNBUFFERED : GROUP_READY;
                 return next;
             }
 
-            // deep review 2026-11-30 G22 (hint S18): bulk count()/toList() (and toArray(), which is built on toList()) with
-            // a loop of their own, as count() in filter(..) above: the same source reads and predicate calls in the same
-            // order, and the element that fails the predicate is consumed as before.
+            // Keep the stop/continue decision outside tight counting loops. Each failed test
+            // consumes just that candidate, as it does during ordinary iteration.
             @Override
             public long count() {
-                long result = 0;
-
-                if (hasNext) {
-                    hasNext = false;
-                    result++;
+                if (state <= GROUP_READY) {
+                    return super.count();
                 }
 
-                while (hasMore && elements.hasNext()) {
-                    if (predicate.test(elements.nextInt())) {
-                        result++;
+                if (state == EXHAUSTED) {
+                    return 0;
+                }
+                checkSelection(state == SELECTING);
+                long result = state == BUFFERED ? 1 : 0;
+                state = SELECTING;
+                try {
+                    if (stopOnMismatch) {
+                        while (elements.hasNext() && predicate.test(elements.nextInt())) {
+                            result++;
+                        }
                     } else {
-                        hasMore = false;
+                        // Keep count cancellable during an endless sequence of rejected values.
+                        int skipped = 0;
+                        while (elements.hasNext()) {
+                            if (predicate.test(elements.nextInt())) {
+                                result++;
+                                skipped = 0;
+                            } else if ((++skipped & SCAN_CLOSED_CHECK_MASK) == 0 && IteratorIntStream.this.isClosed()) {
+                                break;
+                            }
+                        }
                     }
-                }
 
-                return result;
+                    state = EXHAUSTED;
+                    return result;
+                } catch (final Throwable failure) {
+                    state = UNBUFFERED;
+                    throw failure;
+                }
             }
 
             @Override
             public IntList toList() {
-                final IntList result = new IntList();
+                if (state <= GROUP_READY) {
+                    return super.toList();
+                }
 
-                if (hasNext) {
-                    hasNext = false;
+                checkSelection(state == SELECTING);
+                final IntList result = new IntList();
+                if (state == EXHAUSTED) {
+                    return result;
+                }
+
+                if (state == BUFFERED) {
                     result.add(next);
                 }
 
-                while (hasMore && elements.hasNext()) {
-                    final int e = elements.nextInt();
-
-                    if (predicate.test(e)) {
-                        result.add(e);
-                    } else {
-                        hasMore = false;
+                state = SELECTING;
+                try {
+                    int skipped = 0;
+                    while (elements.hasNext()) {
+                        final int candidate = elements.nextInt();
+                        if (predicate.test(candidate)) {
+                            result.add(candidate);
+                            skipped = 0;
+                        } else if (stopOnMismatch || ((++skipped & SCAN_CLOSED_CHECK_MASK) == 0 && IteratorIntStream.this.isClosed())) {
+                            break;
+                        }
                     }
-                }
 
-                return result;
+                    state = EXHAUSTED;
+                    return result;
+                } catch (final Throwable failure) {
+                    state = UNBUFFERED;
+                    throw failure;
+                }
             }
 
-        }, isSorted());
+            // Store the block in the last test slot so short pipelines need no extra field.
+            // The earlier tests are still called in source order and keep their own close checks.
+            final class Group extends PredicateBlock<Selection> implements IntPredicate {
+                private final IntPredicate last = predicate;
+
+                Group() {
+                    super(Selection.this, stage -> stage.state < UNBUFFERED ? (Selection) stage.owner().elements : null);
+                }
+
+                @Override
+                public boolean test(final int candidate) {
+                    return last.test(candidate);
+                }
+            }
+
+            private boolean selectGroup() {
+                if (!(predicate instanceof Group)) {
+                    predicate = new Group();
+                }
+
+                state = SELECTING;
+                final Group block = (Group) predicate;
+                final IntIteratorEx input = block.get(0).owner().elements;
+                try {
+                    scan: while (input.hasNext()) {
+                        final int candidate = input.nextInt();
+                        for (int i = 0; i < block.size(); i++) {
+                            final Selection stage = block.get(i);
+                            if (stage.predicate.test(candidate)) {
+                                block.accepted(i);
+                            } else if (stage.stopOnMismatch || (block.checkClose(i) && stage.owner().isClosed())) {
+                                break scan;
+                            } else {
+                                continue scan;
+                            }
+                        }
+
+                        next = candidate;
+                        state = GROUP_BUFFERED;
+                        return true;
+                    }
+
+                    // Discard the temporary arrays even when the exhausted iterator is retained.
+                    predicate = block.last;
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = GROUP_READY;
+                    block.reset();
+                    throw failure;
+                }
+            }
+        }
+
+        return newStream(new Selection(predicate, stopOnMismatch), isSorted());
     }
 
     @Override
@@ -356,42 +379,65 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(predicate, cs.predicate);
 
-        return newStream(new IntIteratorEx() { //NOSONAR
+        final class DropWhileIterator extends IntIteratorEx {
             private boolean hasNext = false;
             private int next = 0;
-            private boolean dropped = false;
+            private IntPredicate prefix;
+            private boolean selecting;
+            private boolean exhausted;
+
+            // A constructor parameter avoids a permanent synthetic capture of the predicate.
+            DropWhileIterator(final IntPredicate prefix) {
+                this.prefix = prefix;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!dropped) {
-                    int fruitless = 0;
+                if (exhausted) {
+                    return false;
+                }
 
-                    while (elements.hasNext()) {
-                        next = elements.nextInt();
+                if (prefix != null) {
+                    checkSelection(selecting);
+                    selecting = true;
+                    try {
+                        int fruitless = 0;
 
-                        if (!predicate.test(next)) {
-                            hasNext = true;
-                            break;
+                        while (elements.hasNext()) {
+                            next = elements.nextInt();
+
+                            if (!prefix.test(next)) {
+                                hasNext = true;
+                                break;
+                            }
+
+                            // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
+                            // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+                            // stops it.
+                            if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && IteratorIntStream.this.isClosed()) {
+                                break;
+                            }
                         }
 
-                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
-                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
-                        // stops it.
-                        if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && IteratorIntStream.this.isClosed()) {
-                            return false;
-                        }
+                        prefix = null;
+                    } finally {
+                        selecting = false;
                     }
-
-                    dropped = true;
+                    exhausted = !hasNext;
                     return hasNext;
                 }
 
-                return hasNext || elements.hasNext();
+                if (hasNext || elements.hasNext()) {
+                    return true;
+                }
+
+                exhausted = true;
+                return false;
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!dropped && !hasNext()) {
+                if (exhausted || (prefix != null && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -403,7 +449,81 @@ class IteratorIntStream extends AbstractIntStream {
                 return elements.nextInt();
             }
 
-        }, isSorted());
+        }
+
+        return newStream(new DropWhileIterator(predicate), isSorted());
+    }
+
+    // The previous link keeps every intermediate cursor usable. The prefix skips a
+    // whole block of map and onEach stages. Combining two equal blocks with the
+    // new stage keeps both the number of blocks and their call depth logarithmic.
+    private abstract static class Transform extends IntIteratorEx implements MappingCursor {
+        private final IntIteratorEx previous;
+        private final IntIteratorEx prefix;
+
+        Transform(final IntIteratorEx previous) {
+            this.previous = previous;
+
+            if (previous instanceof Transform right && right.prefix instanceof Transform left && sameHeight(left, right)) {
+                prefix = left.prefix;
+            } else {
+                prefix = previous;
+            }
+        }
+
+        @Override
+        public final IntIteratorEx selectedInput() {
+            return prefix;
+        }
+
+        private static boolean sameHeight(Transform left, Transform right) {
+            while (left.previous != left.prefix && right.previous != right.prefix) {
+                left = (Transform) left.previous;
+                right = (Transform) right.previous;
+            }
+
+            return left.previous == left.prefix && right.previous == right.prefix;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            IntIteratorEx input = prefix;
+            while (input instanceof Transform earlier) {
+                input = earlier.prefix;
+            }
+
+            return isLazyInput(input) ? MappingCursor.hasNextThroughMaps(input) : input.hasNext();
+        }
+
+        @Override
+        public final int nextInt() {
+            return applyBlock(isLazyInput(prefix) ? readSelected(prefix) : prefix.nextInt());
+        }
+
+        private static int readSelected(final IntIteratorEx prefix) {
+            final Iterator<?> input = LazyCursor.unwrap(prefix, true);
+            if (!(input instanceof Transform) || !MappingCursor.hasLazyInput(input)) {
+                return ((IntIteratorEx) input).nextInt();
+            }
+            final ArrayDeque<MappingCursor> pending = new ArrayDeque<>();
+            int value = ((IntIteratorEx) MappingCursor.through(input, Transform.class, pending)).nextInt();
+            while (!pending.isEmpty()) {
+                value = ((Transform) pending.pop()).applyBlock(value);
+            }
+            return value;
+        }
+
+        private int applyBlock(final int value) {
+            if (previous != prefix) {
+                final Transform right = (Transform) previous;
+                final Transform left = (Transform) right.prefix;
+                return apply(right.applyBlock(left.applyBlock(value)));
+            }
+
+            return apply(value);
+        }
+
+        abstract int apply(int value);
     }
 
     @Override
@@ -412,17 +532,11 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return newStream(new IntIteratorEx() { //NOSONAR
+        return newStream(new Transform(elements) {
             @Override
-            public boolean hasNext() {
-                return elements.hasNext();
+            int apply(final int value) {
+                return mapper.applyAsInt(value);
             }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                return mapper.applyAsInt(elements.nextInt());
-            }
-
         }, false);
     }
 
@@ -572,101 +686,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final IntIteratorEx iter = new IntIteratorEx() {
-            private IntIterator cur = null;
-            private boolean hasMappedStream;
-            private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
-            // deep review 2026-11-27 G21: set by closeResource() so an iterator obtained before close() stops instead of
-            // emitting the rest of the current (already closed) mapped stream, as flatMapArray/flatmap do. Checked in hasNext()
-            // only: an element hasNext() reported before close() is still returned by next*() (StreamFlatMapCleanupReview20261009Test).
-            // A plain field (no per-element volatile read): a close() from another thread is seen on a best-effort basis, and
-            // cur stays producer-owned (only hasNext() clears it), as SequentialMappedStreamHolder requires.
-            private boolean closed = false;
-
+        final IntIteratorEx iter = new FlatMappedIntIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            IntStream nextChild() {
                 do {
-                    closeMappedStream();
-
-                    if (mappedStream.isClosed()) {
-                        break;
+                    if (!elements.hasNext() || closed) {
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final IntStream s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): as IteratorStream.flatMap (round 5, S-1) and Seq.flatMap. The upstream
-                        // itself would be drained and closed by its own flatMap stage (the result silently lost the elements read so far),
-                        // and the returned stream itself - the stream whose iterator is this one - would make cur this iterator, so
-                        // cur.hasNext() recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage
-                        // must not close the stream it is part of.
-                        if (s == IteratorIntStream.this || (s instanceof final IteratorIntStream mapped && mapped.elements == this)) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!mappedStream.adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                mappedStream.releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final int element = elements.nextInt();
+                    if (closed) {
+                        return null;
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    final IntStream s = mapper.apply(element);
+                    if (s instanceof final IteratorIntStream mapped && (mapped.elements == elements || mapped.elements == this)) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
+                    }
 
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-                return cur.nextInt();
-            }
-
-            @Override
-            public void closeResource() throws IllegalStateException {
-                closed = true;
-                mappedStream.close();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    mappedStream.release();
-                }
+                return null;
             }
         };
 
@@ -680,96 +723,18 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final IntIteratorEx iter = new IntIteratorEx() { //NOSONAR
-            private Iterator<Integer> cur = null;
-            private boolean closed = false;
-            // deep review 2026-11-30 G22: volatile copy of closed, read by the scan loop of hasNext() only and only once
-            // per SCAN_CLOSE_CHECK_MASK + 1 pulls. closeResource() writes it last, so a reader that sees it also sees closed.
-            private volatile boolean closeRequested = false;
-
+        final IntIteratorEx iter = new CollectionMappedIntIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
+            boolean mapNextGroup() {
                 int scanned = 0;
-
-                // cur is read once per check: closeResource() may clear it at any time.
-                for (Iterator<Integer> curIt = cur; curIt == null || !curIt.hasNext(); curIt = cur) {
-                    // Release the exhausted collection even if querying the outer source fails.
-                    cur = null;
-
-                    // deep review 2026-11-30 G22 (hint S14): closed is re-checked after elements.hasNext() too (as distinct()
-                    // does): an upstream callback may close this stream there, and no element is read after that.
-                    if (closed || ((++scanned & SCAN_CLOSE_CHECK_MASK) == 0 && closeRequested) || !elements.hasNext() || closed) {
-                        return false;
-                    }
-
-                    final int nextElement = elements.nextInt();
-
-                    if (closed) {
-                        return false;
-                    }
-
-                    final Collection<Integer> c = mapper.apply(nextElement);
-
-                    if (closed) {
-                        return false;
-                    }
-
-                    final boolean nonEmpty = N.notEmpty(c);
-
-                    // deep review 2026-11-30 G22 (hint S14): the mapped collection's isEmpty() and iterator() are user code
-                    // too and may close this stream: its iterator is then neither obtained nor polled, and a closeResource()
-                    // that already cleared cur is not undone by the assignment below.
-                    if (closed) {
-                        return false;
-                    }
-
-                    if (nonEmpty) {
-                        cur = c.iterator();
-
-                        if (closed) {
-                            cur = null;
-                            return false;
-                        }
+                while (!stopScan(++scanned) && elements.hasNext() && !closed) {
+                    final int value = elements.nextInt();
+                    if (!closed && open(mapper.apply(value))) {
+                        return true;
                     }
                 }
 
-                // Review 2026-11-28: as Array*Stream.flatmap - the mapped iterator's hasNext() may itself close this stream.
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                return true;
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                Iterator<Integer> c = cur;
-
-                if (closed || ((c == null || !c.hasNext()) && !hasNext())) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                c = cur;
-
-                if (closed || c == null) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final Integer v = c.next();
-                return v == null ? 0 : v;
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                cur = null;
-                closeRequested = true;
+                return false;
             }
         };
 
@@ -782,86 +747,82 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final IntIteratorEx iter = new IntIteratorEx() { //NOSONAR
-            private int[] cur = null;
-            private int len = 0;
-            private int idx = 0;
-            // Plain field so sequential traversal pays no volatile read per element; nextInt() captures cur locally before bounds checks.
-            private boolean closed = false;
+        final class ArrayIterator extends IntIteratorEx {
+            private MappedArrayCursor<IntIteratorEx, IntFunction<int[]>, int[]> active;
+
+            ArrayIterator(final IntIteratorEx source, final IntFunction<int[]> fn) {
+                active = new MappedArrayCursor<>(source, fn);
+            }
 
             @Override
             public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    idx = 0;
-                    len = 0;
+                final var cursor = active;
+                return cursor != null && (cursor.hasNext() || refill(cursor));
+            }
+
+            private boolean refill(final MappedArrayCursor<IntIteratorEx, IntFunction<int[]>, int[]> cursor) {
+                checkSelection(cursor.refilling);
+                cursor.refilling = true;
+                try {
+                    int budget = SCAN_CLOSED_CHECK_INTERVAL;
+
+                    while (cursor.input.hasNext() && active != null) {
+                        final int value = cursor.input.nextInt();
+                        if (active == null) {
+                            return false;
+                        }
+
+                        final int[] mapped = cursor.mapper.apply(value);
+                        if (active == null) {
+                            return false;
+                        }
+                        if (cursor.install(mapped, N.len(mapped))) {
+                            return true;
+                        }
+
+                        if (--budget == 0) {
+                            if (cursor.closeRequested) {
+                                return false;
+                            }
+                            budget = SCAN_CLOSED_CHECK_INTERVAL;
+                        }
+                    }
+
+                    active = null;
                     return false;
+                } finally {
+                    cursor.refilling = false;
                 }
-
-                while (idx >= len) {
-                    cur = null;
-                    idx = 0;
-                    len = 0;
-
-                    // deep review 2026-11-30 G22 (hint S14): closed is re-checked after elements.hasNext() too (as distinct()
-                    // does): an upstream callback may close this stream there, and no element is read after that.
-                    if (closed || !elements.hasNext() || closed) {
-                        return false;
-                    }
-
-                    final int nextElement = elements.nextInt();
-
-                    if (closed) {
-                        return false;
-                    }
-
-                    final int[] mapped = mapper.apply(nextElement);
-
-                    if (closed) {
-                        return false;
-                    }
-
-                    cur = mapped;
-                    len = N.len(mapped);
-                    idx = 0;
-                }
-
-                return true;
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (closed || (idx >= len && !hasNext())) {
+                final var cursor = active;
+                if (cursor == null || (!cursor.hasNext() && !refill(cursor))) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final int[] a = cur;
-                final int i = idx;
+                final int index = cursor.index;
+                return cursor.takeArray()[index];
+            }
 
-                if (closed || a == null || i >= a.length) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                idx = i + 1;
-                final int ret = a[i];
-
-                if (i + 1 >= a.length) {
-                    cur = null;
-                    len = 0;
-                    idx = 0;
-                }
-
-                return ret;
+            @Override
+            public long count() {
+                final var cursor = active;
+                return cursor == null ? 0 : cursor.countRemaining(this);
             }
 
             @Override
             public void closeResource() {
-                closed = true;
-                cur = null;
-                len = 0;
-                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+                final var cursor = active;
+                active = null;
+                if (cursor != null) {
+                    cursor.closeRequested = true;
+                }
             }
-        };
+        }
+
+        final IntIteratorEx iter = new ArrayIterator(elements, mapper);
 
         return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
@@ -872,95 +833,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final CharIteratorEx iter = new CharIteratorEx() {
-            private CharIterator cur = null;
-            private boolean hasMappedStream;
-            private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
-            // deep review 2026-11-27 G21: stops this iterator after close(), as in flatMap(IntFunction) above.
-            private boolean closed = false;
-
+        final CharIteratorEx iter = new FlatMappedCharIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            CharStream nextChild() {
                 do {
-                    closeMappedStream();
-
-                    if (mappedStream.isClosed()) {
-                        break;
+                    if (!elements.hasNext() || closed) {
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final CharStream s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
-                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
-                        // stream of another type cannot be the upstream.
-                        if (s instanceof final IteratorCharStream mapped && mapped.elements == this) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!mappedStream.adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                mappedStream.releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final int element = elements.nextInt();
+                    if (closed) {
+                        return null;
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    final CharStream s = mapper.apply(element);
+                    if (s instanceof final IteratorCharStream mapped && mapped.elements == this) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
+                    }
 
-            @Override
-            public char nextChar() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-                return cur.nextChar();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                mappedStream.close();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    mappedStream.release();
-                }
+                return null;
             }
         };
 
@@ -974,95 +870,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final ByteIteratorEx iter = new ByteIteratorEx() {
-            private ByteIterator cur = null;
-            private boolean hasMappedStream;
-            private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
-            // deep review 2026-11-27 G21: stops this iterator after close(), as in flatMap(IntFunction) above.
-            private boolean closed = false;
-
+        final ByteIteratorEx iter = new FlatMappedByteIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            ByteStream nextChild() {
                 do {
-                    closeMappedStream();
-
-                    if (mappedStream.isClosed()) {
-                        break;
+                    if (!elements.hasNext() || closed) {
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final ByteStream s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
-                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
-                        // stream of another type cannot be the upstream.
-                        if (s instanceof final IteratorByteStream mapped && mapped.elements == this) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!mappedStream.adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                mappedStream.releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final int element = elements.nextInt();
+                    if (closed) {
+                        return null;
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    final ByteStream s = mapper.apply(element);
+                    if (s instanceof final IteratorByteStream mapped && mapped.elements == this) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
+                    }
 
-            @Override
-            public byte nextByte() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-                return cur.nextByte();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                mappedStream.close();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    mappedStream.release();
-                }
+                return null;
             }
         };
 
@@ -1076,95 +907,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final ShortIteratorEx iter = new ShortIteratorEx() {
-            private ShortIterator cur = null;
-            private boolean hasMappedStream;
-            private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
-            // deep review 2026-11-27 G21: stops this iterator after close(), as in flatMap(IntFunction) above.
-            private boolean closed = false;
-
+        final ShortIteratorEx iter = new FlatMappedShortIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            ShortStream nextChild() {
                 do {
-                    closeMappedStream();
-
-                    if (mappedStream.isClosed()) {
-                        break;
+                    if (!elements.hasNext() || closed) {
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final ShortStream s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
-                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
-                        // stream of another type cannot be the upstream.
-                        if (s instanceof final IteratorShortStream mapped && mapped.elements == this) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!mappedStream.adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                mappedStream.releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final int element = elements.nextInt();
+                    if (closed) {
+                        return null;
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    final ShortStream s = mapper.apply(element);
+                    if (s instanceof final IteratorShortStream mapped && mapped.elements == this) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
+                    }
 
-            @Override
-            public short nextShort() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-                return cur.nextShort();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                mappedStream.close();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    mappedStream.release();
-                }
+                return null;
             }
         };
 
@@ -1178,95 +944,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final LongIteratorEx iter = new LongIteratorEx() {
-            private LongIterator cur = null;
-            private boolean hasMappedStream;
-            private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
-            // deep review 2026-11-27 G21: stops this iterator after close(), as in flatMap(IntFunction) above.
-            private boolean closed = false;
-
+        final LongIteratorEx iter = new FlatMappedLongIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            LongStream nextChild() {
                 do {
-                    closeMappedStream();
-
-                    if (mappedStream.isClosed()) {
-                        break;
+                    if (!elements.hasNext() || closed) {
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final LongStream s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
-                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
-                        // stream of another type cannot be the upstream.
-                        if (s instanceof final IteratorLongStream mapped && mapped.elements == this) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!mappedStream.adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                mappedStream.releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final int element = elements.nextInt();
+                    if (closed) {
+                        return null;
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    final LongStream s = mapper.apply(element);
+                    if (s instanceof final IteratorLongStream mapped && mapped.elements == this) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
+                    }
 
-            @Override
-            public long nextLong() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-                return cur.nextLong();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                mappedStream.close();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    mappedStream.release();
-                }
+                return null;
             }
         };
 
@@ -1280,95 +981,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final FloatIteratorEx iter = new FloatIteratorEx() {
-            private FloatIterator cur = null;
-            private boolean hasMappedStream;
-            private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
-            // deep review 2026-11-27 G21: stops this iterator after close(), as in flatMap(IntFunction) above.
-            private boolean closed = false;
-
+        final FloatIteratorEx iter = new FlatMappedFloatIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            FloatStream nextChild() {
                 do {
-                    closeMappedStream();
-
-                    if (mappedStream.isClosed()) {
-                        break;
+                    if (!elements.hasNext() || closed) {
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final FloatStream s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
-                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
-                        // stream of another type cannot be the upstream.
-                        if (s instanceof final IteratorFloatStream mapped && mapped.elements == this) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!mappedStream.adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                mappedStream.releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final int element = elements.nextInt();
+                    if (closed) {
+                        return null;
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    final FloatStream s = mapper.apply(element);
+                    if (s instanceof final IteratorFloatStream mapped && mapped.elements == this) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
+                    }
 
-            @Override
-            public float nextFloat() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-                return cur.nextFloat();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                mappedStream.close();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    mappedStream.release();
-                }
+                return null;
             }
         };
 
@@ -1382,95 +1018,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final DoubleIteratorEx iter = new DoubleIteratorEx() {
-            private DoubleIterator cur = null;
-            private boolean hasMappedStream;
-            private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
-            // deep review 2026-11-27 G21: stops this iterator after close(), as in flatMap(IntFunction) above.
-            private boolean closed = false;
-
+        final DoubleIteratorEx iter = new FlatMappedDoubleIterator() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            DoubleStream nextChild() {
                 do {
-                    closeMappedStream();
-
-                    if (mappedStream.isClosed()) {
-                        break;
+                    if (!elements.hasNext() || closed) {
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final DoubleStream s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
-                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
-                        // stream of another type cannot be the upstream.
-                        if (s instanceof final IteratorDoubleStream mapped && mapped.elements == this) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!mappedStream.adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                mappedStream.releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final int element = elements.nextInt();
+                    if (closed) {
+                        return null;
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    final DoubleStream s = mapper.apply(element);
+                    if (s instanceof final IteratorDoubleStream mapped && mapped.elements == this) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
+                    }
 
-            @Override
-            public double nextDouble() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-                return cur.nextDouble();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                mappedStream.close();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    mappedStream.release();
-                }
+                return null;
             }
         };
 
@@ -1484,90 +1055,30 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final ObjIteratorEx<T> iter = new SequentialFlatMapObjIterator<>() {
-            private Iterator<? extends T> cur = null;
-            private boolean hasMappedStream;
-
+        final ObjIteratorEx<T> iter = new FlatMappedObjIterator<>() {
             @Override
-            public boolean hasNext() {
-                // deep review 2026-11-27 G21: stop after close() instead of emitting the rest of the current (already closed)
-                // mapped stream, as flatmapToObj/flatMapArrayToObj do. closeResource() is final in SequentialFlatMapObjIterator,
-                // so its own closed flag is read here, in hasNext() only (an element already reported is still returned by next());
-                // cur stays producer-owned (only this method clears it).
-                if (isClosed()) {
-                    cur = null;
-                    return false;
-                }
-
-                if (cur == null || !cur.hasNext()) {
-                    return advanceMapped();
-                }
-
-                return cur != null;
-            }
-
-            private boolean advanceMapped() {
+            Stream<? extends T> nextChild() {
                 do {
-                    closeMappedStream();
+                    if (!elements.hasNext() || isClosed()) {
+                        return null;
+                    }
 
+                    final int element = elements.nextInt();
                     if (isClosed()) {
-                        break;
+                        return null;
                     }
 
-                    if (elements.hasNext()) {
-                        final Stream<? extends T> s = mapper.apply(elements.nextInt());
-
-                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
-                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
-                        // stream of another type cannot be the upstream.
-                        if (s instanceof final IteratorStream<?> mapped && mapped.elements == this) {
-                            throw new IllegalStateException("Cannot flatMap a stream into itself");
-                        }
-
-                        if (!adoptOrClose(s)) {
-                            cur = null;
-                            break;
-                        }
-
-                        if (s == null) {
-                            hasMappedStream = false;
-                            cur = null;
-                        } else {
-                            hasMappedStream = true;
-
-                            try {
-                                cur = s.iteratorEx();
-                            } catch (final Throwable e) {
-                                hasMappedStream = false;
-                                releaseOnFailure(e);
-                                throw e;
-                            }
-                        }
-                    } else {
-                        cur = null;
-                        break;
+                    final Stream<? extends T> s = mapper.apply(element);
+                    if (s instanceof final IteratorStream<?> mapped && mapped.elements == this) {
+                        throw new IllegalStateException("Cannot flatMap a stream into itself");
                     }
-                } while (cur == null || !cur.hasNext());
 
-                return cur != null;
-            }
+                    if (s != null) {
+                        return s;
+                    }
+                } while (!isClosed());
 
-            @Override
-            public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return cur.next();
-            }
-
-            private void closeMappedStream() {
-                cur = null;
-
-                if (hasMappedStream) {
-                    hasMappedStream = false;
-                    release();
-                }
+                return null;
             }
         };
 
@@ -1581,93 +1092,18 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
-            private Iterator<? extends T> cur = null;
-            private boolean closed = false;
-            // deep review 2026-11-30 G22: volatile copy of closed for the scan loop of hasNext() only, as in flatmap above.
-            private volatile boolean closeRequested = false;
-
+        final ObjIteratorEx<T> iter = new CollectionMappedObjIterator<>() {
             @Override
-            public boolean hasNext() {
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
+            boolean mapNextGroup() {
                 int scanned = 0;
-
-                // cur is read once per check: closeResource() may clear it at any time.
-                for (Iterator<? extends T> curIt = cur; curIt == null || !curIt.hasNext(); curIt = cur) {
-                    // Release the exhausted collection even if querying the outer source fails.
-                    cur = null;
-
-                    // deep review 2026-11-30 G22 (hint S14): closed is re-checked after elements.hasNext() too (as distinct()
-                    // does): an upstream callback may close this stream there, and no element is read after that.
-                    if (closed || ((++scanned & SCAN_CLOSE_CHECK_MASK) == 0 && closeRequested) || !elements.hasNext() || closed) {
-                        return false;
-                    }
-
-                    final int nextElement = elements.nextInt();
-
-                    if (closed) {
-                        return false;
-                    }
-
-                    final Collection<? extends T> c = mapper.apply(nextElement);
-
-                    if (closed) {
-                        return false;
-                    }
-
-                    final boolean nonEmpty = N.notEmpty(c);
-
-                    // deep review 2026-11-30 G22 (hint S14): isEmpty()/iterator() of the mapped collection may close this
-                    // stream, as in flatmap(IntFunction) above.
-                    if (closed) {
-                        return false;
-                    }
-
-                    if (nonEmpty) {
-                        cur = c.iterator();
-
-                        if (closed) {
-                            cur = null;
-                            return false;
-                        }
+                while (!stopScan(++scanned) && elements.hasNext() && !closed) {
+                    final int value = elements.nextInt();
+                    if (!closed && open(mapper.apply(value))) {
+                        return true;
                     }
                 }
 
-                // Review 2026-11-28: as Array*Stream.flatmap - the mapped iterator's hasNext() may itself close this stream.
-                if (closed) {
-                    cur = null;
-                    return false;
-                }
-
-                return true;
-            }
-
-            @Override
-            public T next() throws NoSuchElementException {
-                Iterator<? extends T> c = cur;
-
-                if (closed || ((c == null || !c.hasNext()) && !hasNext())) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                c = cur;
-
-                if (closed || c == null) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return c.next();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                cur = null;
-                closeRequested = true;
+                return false;
             }
         };
 
@@ -1678,13 +1114,15 @@ class IteratorIntStream extends AbstractIntStream {
     public IntStream distinct() throws IllegalStateException {
         assertNotClosed();
 
-        if (isSorted()) {
+        // A descending or reordered range has no duplicates either.
+        if (isSorted() || elements instanceof PrimitiveSeries<?> || elements instanceof PrimitiveOrder) {
             final IntIteratorEx iter = new IntIteratorEx() { //NOSONAR
                 private boolean closed = false;
                 // deep review 2026-11-30 G22: volatile copy of closed for the scan loop of hasNext() only (a long run of
                 // equal elements is skipped without emitting), as in flatmap above.
                 private volatile boolean closeRequested = false;
                 private boolean hasNext = false;
+                private boolean selecting;
                 // Latched once the source reports no more elements, like the unsorted branch below: a source that
                 // yields more elements later is not read again.
                 private boolean exhausted = false;
@@ -1699,11 +1137,26 @@ class IteratorIntStream extends AbstractIntStream {
                         return false;
                     }
 
-                    if (!hasNext && !exhausted) {
+                    if (hasNext || exhausted) {
+                        return hasNext;
+                    }
+
+                    // Keep the first value lazy. Only a later request may drain a
+                    // direct repetition, which cannot run an upstream callback.
+                    if (!isFirst && (elements.repeatedSource() != null || isRepeatedOrder(elements))) {
+                        elements.count();
+                        exhausted = true;
+                        return false;
+                    }
+
+                    // An input callback must not replace a candidate still being selected.
+                    checkSelection(selecting);
+                    selecting = true;
+                    try {
                         int scanned = 0;
 
                         while (!closed && elements.hasNext()) {
-                            if (closed || ((++scanned & SCAN_CLOSE_CHECK_MASK) == 0 && closeRequested)) {
+                            if (closed || ((++scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested)) {
                                 return false;
                             }
 
@@ -1726,6 +1179,8 @@ class IteratorIntStream extends AbstractIntStream {
                         if (!hasNext && !closed) {
                             exhausted = true;
                         }
+                    } finally {
+                        selecting = false;
                     }
 
                     return hasNext;
@@ -1766,6 +1221,7 @@ class IteratorIntStream extends AbstractIntStream {
                 // skipped without emitting), as in flatmap above.
                 private volatile boolean closeRequested = false;
                 private boolean hasNext = false;
+                private boolean selecting;
                 private int next = 0;
 
                 @Override
@@ -1776,12 +1232,19 @@ class IteratorIntStream extends AbstractIntStream {
                         return false;
                     }
 
-                    if (!hasNext && !exhausted) {
+                    if (hasNext || exhausted) {
+                        return hasNext;
+                    }
+
+                    // An input callback must not replace a candidate still being selected.
+                    checkSelection(selecting);
+                    selecting = true;
+                    try {
                         IntDistinctSet s = seen;
 
-                        // The volatile flag is read between batches of pulls only, outside the inner loop (see SCAN_CLOSE_CHECK_MASK).
+                        // The volatile flag is read between batches of pulls only, outside the inner loop (see SCAN_CLOSED_CHECK_MASK).
                         for (;;) {
-                            int budget = SCAN_CLOSE_CHECK_MASK + 1;
+                            int budget = SCAN_CLOSED_CHECK_MASK + 1;
 
                             while (budget > 0 && elements.hasNext()) {
                                 budget--;
@@ -1830,6 +1293,8 @@ class IteratorIntStream extends AbstractIntStream {
                             exhausted = true;
                             seen = null;
                         }
+                    } finally {
+                        selecting = false;
                     }
 
                     return hasNext;
@@ -1868,33 +1333,136 @@ class IteratorIntStream extends AbstractIntStream {
             return newStream(IntIteratorEx.empty(), isSorted());
         }
 
-        return newStream(new IntIteratorEx() { //NOSONAR
-            private long cnt = 0;
+        final class LimitIterator extends IntIteratorEx implements LimitCursor {
+            private final IteratorIntStream owner;
+            private final IntIteratorEx elements;
+            private long remaining;
+
+            LimitIterator(final IteratorIntStream owner, final long requested) {
+                this.owner = owner;
+                if (owner.elements instanceof LimitIterator previous && owner.directlyFollows(previous.owner)) {
+                    elements = previous.elements;
+                    remaining = Math.min(previous.remaining, requested);
+                } else {
+                    elements = owner.elements;
+                    remaining = beforeLimit(owner, elements, requested);
+                }
+            }
+
+            @Override
+            public IteratorIntStream parent() {
+                return owner;
+            }
+
+            @Override
+            public IntIteratorEx input() {
+                return elements;
+            }
+
+            @Override
+            public long pending() {
+                return remaining;
+            }
 
             @Override
             public boolean hasNext() {
-                return cnt < maxSize && elements.hasNext();
+                if (remaining == 0 || !elements.hasNext()) {
+                    return false;
+                }
+                return remaining > 0; // Checking the source can run a child close handler that reads this cursor.
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (cnt >= maxSize) {
+                if (remaining == 0) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final int next = elements.nextInt();
-                cnt++;
-                return next;
+                // Reserve before calling the source. Nested reads keep their positions if this read fails.
+                remaining--;
+                try {
+                    return elements.nextInt();
+                } catch (final Throwable failure) {
+                    remaining++;
+                    throw failure;
+                }
+            }
+
+            @Override
+            long remainingForCount() {
+                return remaining == 0 ? 0 : boundedRemaining(elements.remainingForCount(), remaining);
+            }
+
+            @Override
+            long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+                if (remaining == 0) {
+                    return 0;
+                }
+
+                // Combine another limit without overflowing skipped + cap or reading past either boundary.
+                final long bound = prefix ? Math.min(remaining, skipped + Math.min(cap, Long.MAX_VALUE - skipped)) : remaining;
+                final long total = elements.tryCountCycle(0, bound, true);
+                if (total < 0) {
+                    return -1;
+                }
+                // A downstream limit may consume only a prefix of this retained view.
+                remaining = total < bound ? 0 : remaining - total;
+                return total <= skipped ? 0 : Math.min(cap, total - skipped);
+            }
+
+            @Override
+            public long count() {
+                final long start = remaining;
+
+                while (remaining > 0) {
+                    final long available = remainingForCount();
+
+                    if (available >= 0 && (available == 0 || elements.supportsFailureAtomicAdvance())) {
+                        // An overlong limit probes past the final selection. A stepped source
+                        // must then consume its trailing gap, just as ordinary iteration does.
+                        if (available < remaining && primitiveSource(elements, true) instanceof PrimitiveStep) {
+                            final long total = start - remaining + available;
+                            advance(remaining);
+                            return total;
+                        }
+
+                        advance(available);
+                        break;
+                    }
+
+                    // The entire remainder fits. A fresh period can count without a replay
+                    // cache even when no retryable prefix seek is available.
+                    if (available > 0 && available < remaining) {
+                        final long rest = elements.count();
+                        final long total = start - remaining + rest;
+                        remaining = 0;
+                        return total;
+                    }
+
+                    remaining -= skipBufferedInput(remaining);
+
+                    // A cycle becomes sized after caching its first round. Probe again in batches,
+                    // without reading ahead on a shorter limit or skipping user callbacks.
+                    for (int i = 0; i < SCAN_CLOSED_CHECK_INTERVAL; i++) {
+                        if (!hasNext()) {
+                            return start - remaining;
+                        }
+
+                        nextInt();
+                    }
+                }
+
+                return start - remaining;
             }
 
             @Override
             boolean supportsFailureAtomicAdvance() {
-                return cnt >= maxSize || elements.supportsFailureAtomicAdvance();
+                return remaining == 0 || elements.supportsFailureAtomicAdvance();
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || cnt >= maxSize) {
+                if (n <= 0 || remaining == 0) {
                     return;
                 }
 
@@ -1903,9 +1471,18 @@ class IteratorIntStream extends AbstractIntStream {
                     return;
                 }
 
-                elements.advance(N.min(n, maxSize - cnt));
+                final long reserved = Math.min(n, remaining);
+                if (reserved == 0) {
+                    return;
+                }
 
-                cnt = n >= maxSize - cnt ? maxSize : cnt + n;
+                remaining -= reserved;
+                try {
+                    elements.advance(reserved);
+                } catch (final Throwable failure) {
+                    remaining += reserved;
+                    throw failure;
+                }
             }
 
             // deep review 2026-11-30 (round 8, T-2): exactly advance(n), counted, as IteratorStream.limit (round 7, step):
@@ -1914,25 +1491,26 @@ class IteratorIntStream extends AbstractIntStream {
             // statically), as super.advance(n) reads it. The loop has the shape of IntIteratorEx.advanceResumably's.
             @Override
             void advanceResumably(final long n, final long[] left) {
-                if (n <= 0 || cnt >= maxSize) {
+                if (n <= 0 || remaining == 0) {
                     return;
                 }
 
-                if (elements.supportsFailureAtomicAdvance()) {
-                    try {
+                try {
+                    if (elements.supportsFailureAtomicAdvance()) {
                         advance(n);
-                    } catch (final Throwable e) {
-                        left[0] = n;
-                        throw e;
+                        return;
                     }
-
-                    return;
+                } catch (final Throwable e) {
+                    left[0] = n; // The capability check can itself fail before consuming anything.
+                    throw e;
                 }
 
                 if (n == 1) {
                     try {
                         if (hasNext()) {
                             nextInt();
+                        } else {
+                            left[0] = ObjIteratorEx.END_OF_SOURCE;
                         }
                     } catch (final Throwable e) {
                         left[0] = 1;
@@ -1947,6 +1525,7 @@ class IteratorIntStream extends AbstractIntStream {
                 while (rest > 0) {
                     try {
                         if (!hasNext()) {
+                            left[0] = ObjIteratorEx.END_OF_SOURCE;
                             return;
                         }
 
@@ -1959,7 +1538,9 @@ class IteratorIntStream extends AbstractIntStream {
                     rest--;
                 }
             }
-        }, isSorted());
+        }
+
+        return newStream(new LimitIterator(this, maxSize), isSorted());
     }
 
     @Override
@@ -1967,16 +1548,77 @@ class IteratorIntStream extends AbstractIntStream {
         assertNotClosed();
         checkArgNotNegative(n, cs.n);
 
-        //    if (n == 0) {
-        //        return newStream(elements, isSorted());
-        //    }
-
         if (n == 0) {
             return this;
         }
 
-        return newStream(new IntIteratorEx() { //NOSONAR
-            private long remainingToSkip = n;
+        final class SkipIterator extends IntIteratorEx implements SkipCursor {
+            private IntIteratorEx elements;
+            private SkipIterator previousPart;
+            private long remainingToSkip;
+            private boolean skipping;
+
+            SkipIterator(final long requested) {
+                final IteratorIntStream owner = IteratorIntStream.this;
+                // Leave overflowing prefixes separate so even a cycle larger than long can be skipped exactly.
+                if (owner.elements instanceof SkipIterator previous && previous.remainingToSkip > 0 && previous.remainingToSkip <= Long.MAX_VALUE - requested
+                        && owner.directlyFollows(previous.parent())) {
+                    elements = previous.elements;
+                    remainingToSkip = previous.remainingToSkip + requested;
+                } else {
+                    elements = owner.elements;
+                    remainingToSkip = requested;
+                }
+            }
+
+            @Override
+            public IteratorIntStream parent() {
+                return IteratorIntStream.this;
+            }
+
+            @Override
+            public IntIteratorEx input() {
+                return elements;
+            }
+
+            @Override
+            public long pending() {
+                return skipping ? -1 : remainingToSkip;
+            }
+
+            @Override
+            public boolean exhausted() {
+                return remainingToSkip < 0;
+            }
+
+            @Override
+            public void markSkipping(final boolean active) {
+                checkSelection(active && skipping);
+                skipping = active;
+            }
+
+            @Override
+            public SkipCursor previousPart() {
+                return previousPart;
+            }
+
+            @Override
+            public void prepend(final SkipCursor first) {
+                previousPart = (SkipIterator) first;
+                elements = previousPart.elements;
+                remainingToSkip += previousPart.remainingToSkip;
+            }
+
+            @Override
+            public void retryAfter(final long before) {
+                // Keep the remaining cumulative distances relative to the new input position.
+                final long consumed = before - remainingToSkip;
+                if (consumed > 0) {
+                    for (SkipIterator part = previousPart; part != null && part.remainingToSkip > 0; part = part.previousPart) {
+                        part.remainingToSkip = Math.max(0, part.remainingToSkip - consumed);
+                    }
+                }
+            }
 
             // deep review 2026-11-30 (round 21): remainingToSkip is -1 once the skip has ended without reaching its
             // count, because the source ended inside it or this stream was closed while it was being read (a reader
@@ -1985,38 +1627,60 @@ class IteratorIntStream extends AbstractIntStream {
             // source is not asked again, as in Stream.skip (round 16). A bulk advance of a failure-atomic source does
             // not tell where it stopped: the source is asked as before after it.
             private void skipElements() {
-                if (remainingToSkip > 0) {
-                    if (elements.supportsFailureAtomicAdvance()) {
-                        elements.advance(remainingToSkip);
+                if (remainingToSkip <= 0) {
+                    return;
+                }
+
+                // A callback that probes this iterator mid-skip would consume the same prefix twice.
+                markSkipping(true);
+                try {
+                    final boolean bulk = elements.supportsFailureAtomicAdvance();
+                    if (previousPart != null) {
+                        skipParts(this, remainingToSkip, bulk);
                     } else {
-                        while (remainingToSkip > 0 && elements.hasNext()) {
-                            elements.nextInt();
-                            remainingToSkip--;
+                        skipPart(parent(), remainingToSkip, bulk);
+                    }
+                } finally {
+                    skipping = false;
+                }
+            }
 
-                            // Re-check every 1024 elements: a source can become failure-atomic part-way (cycled() once its first
-                            // round is cached), and the rest is then skipped by one advance() instead of element by element.
-                            // Round 21: and whether this stream has been closed.
-                            if ((remainingToSkip & 1023) == 0 && remainingToSkip > 0) {
-                                if (elements.supportsFailureAtomicAdvance()) {
-                                    elements.advance(remainingToSkip);
-                                    remainingToSkip = 0;
-                                    break;
-                                }
+            @Override
+            public boolean skipPart(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> source, final long length, final boolean bulk) {
+                final long suffix = remainingToSkip - length;
+                if (bulk) {
+                    elements.advance(length);
+                } else {
+                    while (remainingToSkip > suffix && elements.hasNext()) {
+                        elements.nextInt();
+                        remainingToSkip--;
 
-                                if (IteratorIntStream.this.isClosed()) {
-                                    remainingToSkip = -1;
-                                    return;
-                                }
+                        // A cached cycle can become seekable during this prefix. Keep each
+                        // original 1024-element boundary when checking that or cancellation.
+                        final long rest = remainingToSkip - suffix;
+                        if ((rest & 1023) == 0 && rest > 0) {
+                            if (elements.supportsFailureAtomicAdvance()) {
+                                elements.advance(rest);
+                                remainingToSkip = suffix;
+                                break;
                             }
-                        }
 
-                        if (remainingToSkip > 0) {
-                            remainingToSkip = -1; // the source has ended inside the skip
-                            return;
+                            if (source.isClosed()) {
+                                remainingToSkip = -1;
+                                return false;
+                            }
+
+                            remainingToSkip -= skipBufferedInput(rest);
                         }
                     }
-                    remainingToSkip = 0;
+
+                    if (remainingToSkip > suffix) {
+                        remainingToSkip = -1; // The source ended inside this prefix.
+                        return false;
+                    }
                 }
+                remainingToSkip = suffix;
+                return true;
             }
 
             @Override
@@ -2053,8 +1717,45 @@ class IteratorIntStream extends AbstractIntStream {
             }
 
             @Override
+            long remainingForCount() {
+                skipElements();
+                return remainingToSkip < 0 ? 0 : elements.remainingForCount();
+            }
+
+            @Override
+            boolean coversPrefixForCount(final long length) {
+                if (length == 0) {
+                    return remainingToSkip < 0
+                            || (remainingToSkip > 0 ? probe(elements, input -> input.coversPrefixForCount(0)) : elements.coversPrefixForCount(0));
+                }
+                skipElements();
+                return remainingToSkip == 0 && elements.coversPrefixForCount(length);
+            }
+
+            @Override
+            long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+                if (remainingToSkip < 0) {
+                    return 0;
+                }
+                // Counting the prefix can run source callbacks before the skip commits.
+                checkSelection(skipping);
+                skipping = remainingToSkip > 0;
+                try {
+                    final long result = remainingToSkip <= Long.MAX_VALUE - skipped ? elements.tryCountCycle(remainingToSkip + skipped, cap, prefix)
+                            : tryCountWideCycle(elements, skipped, remainingToSkip, cap, prefix ? new CycleWindow(parent()) : null);
+                    if (result >= 0) {
+                        // A prefix spends the skip but leaves the suffix available through an alias.
+                        remainingToSkip = prefix ? 0 : -1;
+                    }
+                    return result;
+                } finally {
+                    skipping = false;
+                }
+            }
+
+            @Override
             boolean supportsFailureAtomicAdvance() {
-                return elements.supportsFailureAtomicAdvance();
+                return remainingToSkip > 0 ? probe(elements, input -> input.supportsFailureAtomicAdvance()) : elements.supportsFailureAtomicAdvance();
             }
 
             @Override
@@ -2116,7 +1817,9 @@ class IteratorIntStream extends AbstractIntStream {
 
                 return remainingToSkip < 0 ? new IntList() : elements.toList();
             }
-        }, isSorted());
+        }
+
+        return newStream(new SkipIterator(n), isSorted());
     }
 
     @Override
@@ -2145,10 +1848,11 @@ class IteratorIntStream extends AbstractIntStream {
             // Plain field so sequential traversal pays no volatile read per element; accessors capture aar locally before bounds checks.
             private boolean closed = false;
             // deep review 2026-11-30 G22: volatile copy of closed for the pull loops of init() only, read once per
-            // TOP_CLOSED_CHECK_INTERVAL pulls (as in flatmap above): init() reads the whole source without emitting,
+            // SCAN_CLOSED_CHECK_INTERVAL pulls (as in flatmap above): init() reads the whole source without emitting,
             // possibly on another thread than the one that closes.
             private volatile boolean closeRequested = false;
             private boolean initialized = false;
+            private boolean initializing;
             private int[] aar = N.EMPTY_INT_ARRAY;
             private int cursor = 0;
             private int to = 0;
@@ -2157,7 +1861,7 @@ class IteratorIntStream extends AbstractIntStream {
             private int windowCursor;
             private int[] primitiveHeap;
             private int primitiveHeapSize;
-            private Queue<Integer> heap;
+            private InternalUtil.TopCandidates<Integer> heap;
 
             @Override
             public boolean hasNext() {
@@ -2241,8 +1945,7 @@ class IteratorIntStream extends AbstractIntStream {
                     return;
                 }
 
-                final long remaining = to - cursor;
-                cursor = n >= remaining ? to : (int) (cursor + Math.min(n, Integer.MAX_VALUE - cursor));
+                cursor = n < to - cursor ? cursor + (int) n : to;
 
                 if (cursor >= to) {
                     cursor = 0;
@@ -2286,18 +1989,52 @@ class IteratorIntStream extends AbstractIntStream {
                 return IntList.of(toArray());
             }
 
+            // The source and comparator can both close this view. Keep the input read separate from
+            // the heap update so neither a failed read nor a failed comparison changes earlier candidates.
+            private boolean offerTopByComparator(final InternalUtil.TopCandidates<Integer> candidates, final int maxPulls) {
+                for (int k = 0; k < maxPulls && !closed; k++) {
+                    if (!elements.hasNext() || closed) {
+                        return false;
+                    }
+
+                    final Integer value = elements.nextInt();
+                    if (closed) {
+                        return false;
+                    }
+                    if (candidates.size() < n || (comparator.compare(value, candidates.get(0)) > 0 && !closed)) {
+                        candidates.addSelected(value);
+                    }
+                }
+
+                return !closed;
+            }
+
             @SuppressWarnings("deprecation")
             private void init() {
-                if (!initialized) {
+                // A source or comparison callback can probe this cursor before its candidate buffer is ready.
+                checkSelection(initializing);
+                initializing = true;
+                try {
                     int len = 0;
 
                     // Keep the window/heap across retries so a failed source read does not drop already-accepted candidates.
-                    // Every pull loop stops once closed is set (e.g. from an upstream onEach/peek/map callback during init()):
-                    // the window and comparator loops check closed once per TOP_CLOSED_CHECK_INTERVAL pulls, while the natural
-                    // primitive-heap loop checks closed per element.
-                    if (sortedTail) {
-                        while (!closeRequested && !closed && elements.hasNext()) {
-                            fillWindow(TOP_CLOSED_CHECK_INTERVAL);
+                    // Check the volatile close request once per batch. Source callbacks can close this
+                    // view synchronously, so the pull loops also check the plain flag around each read.
+                    final boolean natural = isSameComparator(comparator, INT_COMPARATOR);
+                    if ((sortedTail || natural) && !closeRequested && !closed && elements instanceof PrimitiveOrder typed) {
+                        // Loading closes the input. A handler can close this view during that call.
+                        typed.order().load();
+                    }
+
+                    if (sortedTail || (natural && (elements.repeatedSource() != null || isRepeatedOrder(elements)))) {
+                        if (window == null && !closeRequested && !closed) {
+                            skipToTail(elements, n);
+                        }
+
+                        while (!closeRequested && !closed) {
+                            if (!fillWindow(SCAN_CLOSED_CHECK_INTERVAL)) {
+                                break;
+                            }
                         }
 
                         final IntList w = window;
@@ -2322,20 +2059,39 @@ class IteratorIntStream extends AbstractIntStream {
                             len = size;
                         }
                     } else {
-                        final Comparator<? super Integer> cmp = comparator;
-
-                        if (cmp == INT_COMPARATOR || cmp == NATURAL_COMPARATOR || (Comparator<?>) cmp == Comparator.naturalOrder()) {
+                        if (natural) {
+                            final boolean onlyPrefix = !closed && !closeRequested && selectTopPrefix(elements, n);
                             // Boxing-free primitive min-heap using the exact PriorityQueue siftUp / poll+offer transitions so
                             // element order matches the comparator heap path identically.
                             int[] h = primitiveHeap;
                             int size = primitiveHeapSize;
+                            if (!onlyPrefix && elements instanceof IntIteratorEx.Ordered ordered && !closeRequested && !closed
+                                    && ordered.order().loadedRemainingForCount() >= SCAN_CLOSED_CHECK_INTERVAL
+                                    && ordered.order().values() instanceof IntStream.RangeIterator range) {
+                                final SeriesOrder<Integer> order = ordered.order();
+                                final int[] ranks = order.topRanks(n, false, () -> closeRequested);
+                                if (ranks != null) {
+                                    h = new int[n];
+                                    while (size < n && ((size & SCAN_CLOSED_CHECK_MASK) != 0 || !closeRequested)) {
+                                        h[size] = range.rawAt(order.topIndex(ranks[size], n, false));
+                                        size++;
+                                    }
+                                    if (!closeRequested) {
+                                        order.drain();
+                                    }
+                                }
+                            }
+
                             final int last = n - 1;
                             int pulled = 0;
 
                             while (!closed && elements.hasNext()) {
+                                if (closed) {
+                                    break;
+                                }
                                 final int value = elements.nextInt();
 
-                                if (closed || ((++pulled & SCAN_CLOSE_CHECK_MASK) == 0 && closeRequested)) {
+                                if (closed || ((++pulled & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested)) {
                                     break;
                                 }
 
@@ -2344,19 +2100,15 @@ class IteratorIntStream extends AbstractIntStream {
                                         h = new int[Math.min(n, 16)];
                                         primitiveHeap = h;
                                     } else if (size == h.length) {
-                                        // Grow by doubling, but never ask for more than the largest array the VM allows (review 2026-11-27).
-                                        final int newLength = (int) Math.min(Math.min(n, (long) h.length << 1), Integer.MAX_VALUE - 8);
-
-                                        if (newLength <= h.length) {
-                                            throw new OutOfMemoryError("Required array size too large");
-                                        }
-
-                                        h = Arrays.copyOf(h, newLength);
+                                        h = Arrays.copyOf(h, nextSelectionCapacity(h.length, n));
                                         primitiveHeap = h;
                                     }
 
                                     siftUp(h, size, value);
                                     primitiveHeapSize = ++size;
+                                    if (size == n && onlyPrefix && skipToTail(elements, 0) >= 0) {
+                                        break;
+                                    }
                                 } else if (value > h[0]) {
                                     if (last > 0) {
                                         siftDown(h, 0, last, h[last]);
@@ -2373,19 +2125,25 @@ class IteratorIntStream extends AbstractIntStream {
                                 len = size;
                             }
                         } else {
-                            Queue<Integer> q = heap;
+                            InternalUtil.TopCandidates<Integer> q = heap;
 
                             if (q == null) {
-                                q = new PriorityQueue<>(Math.min(n, 16), cmp);
+                                q = new InternalUtil.TopCandidates<>(n, comparator);
                                 heap = q;
                             }
 
-                            while (!closeRequested && !closed && elements.hasNext()) {
-                                offerTopByComparator(elements, q, n, cmp, TOP_CLOSED_CHECK_INTERVAL);
+                            while (!closeRequested && !closed) {
+                                if (!offerTopByComparator(q, SCAN_CLOSED_CHECK_INTERVAL)) {
+                                    break;
+                                }
                             }
 
-                            aar = closed ? N.EMPTY_INT_ARRAY : Array.unbox(q.toArray(N.EMPTY_INT_OBJ_ARRAY));
-                            len = aar.length;
+                            len = closed ? 0 : q.size();
+                            final int[] selected = len == 0 ? N.EMPTY_INT_ARRAY : new int[len];
+                            for (int i = 0; i < len; i++) {
+                                selected[i] = q.get(i);
+                            }
+                            aar = selected;
                         }
                     }
 
@@ -2412,15 +2170,24 @@ class IteratorIntStream extends AbstractIntStream {
                         // every accessor re-checks closed after init().
                         IteratorIntStream.this.close();
                     }
+                } finally {
+                    initializing = false;
                 }
             }
 
-            // Pulls at most maxPulls elements per call so init() can check closed between batches without per-element reads.
-            private void fillWindow(final int maxPulls) {
+            // The volatile close request is checked between batches.
+            private boolean fillWindow(final int maxPulls) {
                 IntList w = window;
 
-                for (int k = 0; k < maxPulls && elements.hasNext(); k++) {
+                for (int k = 0; k < maxPulls; k++) {
+                    if (!elements.hasNext() || closed) {
+                        return false;
+                    }
+
                     final int next = elements.nextInt();
+                    if (closed) {
+                        return false;
+                    }
 
                     if (w == null) {
                         w = new IntList(Math.min(n, 16));
@@ -2437,17 +2204,23 @@ class IteratorIntStream extends AbstractIntStream {
                         }
                     }
                 }
+
+                return true; // Only a full batch needs another source probe.
             }
 
             @Override
             public void closeResource() {
                 closed = true;
+                final InternalUtil.TopCandidates<Integer> candidates = heap;
+                if (candidates != null) {
+                    candidates.stop();
+                    heap = null;
+                }
                 aar = N.EMPTY_INT_ARRAY;
                 to = 0;
                 window = null;
                 primitiveHeap = null;
                 primitiveHeapSize = 0;
-                heap = null;
                 closeRequested = true;
             }
         };
@@ -2494,42 +2267,17 @@ class IteratorIntStream extends AbstractIntStream {
         heap[k] = key;
     }
 
-    // Kept out of init() so JIT profile pollution from the natural-order loop does not slow custom comparators,
-    // and bounded to maxPulls elements per call so init() can check its closed flag between batches.
-    private static void offerTopByComparator(final IntIteratorEx iterator, final Queue<Integer> heap, final int n, final Comparator<? super Integer> comparator,
-            final int maxPulls) {
-        Integer next = null;
-        for (int k = 0; k < maxPulls && iterator.hasNext(); k++) {
-            next = iterator.nextInt();
-
-            if (heap.size() >= n) {
-                if (comparator.compare(next, heap.peek()) > 0) {
-                    heap.poll();
-                    heap.offer(next);
-                }
-            } else {
-                heap.offer(next);
-            }
-        }
-    }
-
     @Override
     public IntStream onEach(final IntConsumer action) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
 
         checkArgNotNull(action, cs.action);
 
-        return newStream(new IntIteratorEx() { //NOSONAR
+        return newStream(new Transform(elements) {
             @Override
-            public boolean hasNext() {
-                return elements.hasNext();
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                final int next = elements.nextInt();
-                action.accept(next);
-                return next;
+            int apply(final int value) {
+                action.accept(value);
+                return value;
             }
         }, isSorted());
     }
@@ -2541,8 +2289,19 @@ class IteratorIntStream extends AbstractIntStream {
         checkArgNotNull(action, cs.action);
 
         try {
-            while (elements.hasNext()) {
-                action.accept(elements.nextInt());
+            // A typed loop lets the JVM inline flatMap reads even when the general loop sees many iterator types.
+            if (elements instanceof final FlatMappedIntIterator mapped) {
+                while (mapped.hasNext()) {
+                    action.accept(mapped.nextInt());
+                }
+            } else if (elements instanceof final CollectionMappedIntIterator grouped) {
+                while (grouped.hasNext()) {
+                    action.accept(grouped.nextInt());
+                }
+            } else {
+                while (elements.hasNext()) {
+                    action.accept(elements.nextInt());
+                }
             }
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -2596,6 +2355,10 @@ class IteratorIntStream extends AbstractIntStream {
     public Set<Integer> toSet() throws IllegalStateException {
         assertNotClosed();
 
+        if (elements.repeatedSource() != null || isRepeatedOrder(elements)) {
+            return collectRepeatedSet(elements);
+        }
+
         if (isSorted()) {
             try {
                 final Set<Integer> result = Suppliers.<Integer> ofSet().get();
@@ -2634,10 +2397,13 @@ class IteratorIntStream extends AbstractIntStream {
         checkArgNotNull(supplier, cs.supplier);
 
         try {
-            final C result = N.requireNonNull(supplier.get(), "supplier returned null");
+            final C result = prepareCollection(supplier.get(), elements);
 
-            while (elements.hasNext()) {
-                result.add(elements.nextInt());
+            if (elements.hasNext()) {
+                preparePrimitiveCollection(result, elements);
+                do {
+                    result.add(elements.nextInt());
+                } while (elements.hasNext());
             }
 
             return result;
@@ -2653,30 +2419,11 @@ class IteratorIntStream extends AbstractIntStream {
     public Multiset<Integer> toMultiset() throws IllegalStateException {
         assertNotClosed();
 
-        return toMultiset(Suppliers.ofMultiset());
-    }
-
-    @Override
-    public Multiset<Integer> toMultiset(final Supplier<? extends Multiset<Integer>> supplier)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException {
-        assertNotClosed();
-
-        checkArgNotNull(supplier, cs.supplier);
-
-        try {
-            final Multiset<Integer> result = N.requireNonNull(supplier.get(), "supplier returned null");
-
-            while (elements.hasNext()) {
-                result.add(elements.nextInt());
-            }
-
-            return result;
-        } catch (final Throwable e) {
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            close();
+        if (elements.repeatedSource() != null || isRepeatedOrder(elements)) {
+            return collectRepeatedMultiset(elements);
         }
+
+        return toMultiset(Suppliers.ofMultiset());
     }
 
     @Override
@@ -2719,7 +2466,7 @@ class IteratorIntStream extends AbstractIntStream {
         checkArgNotNull(mapFactory, cs.mapFactory);
 
         try {
-            final M result = N.requireNonNull(mapFactory.get(), "mapFactory returned null");
+            final M result = Collectors.checkStreamGroupMap(mapFactory.get());
 
             final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
             final BiConsumer<Object, ? super Integer> downstreamAccumulator = (BiConsumer<Object, ? super Integer>) downstream.accumulator();
@@ -2843,6 +2590,8 @@ class IteratorIntStream extends AbstractIntStream {
                 return OptionalInt.empty();
             } else if (isSorted()) {
                 return OptionalInt.of(elements.nextInt());
+            } else if (elements instanceof RankSelection source) {
+                source.retainMinimum();
             }
 
             int candidate = elements.nextInt();
@@ -2869,17 +2618,17 @@ class IteratorIntStream extends AbstractIntStream {
     public OptionalInt max() throws IllegalStateException {
         assertNotClosed();
 
+        if (isSorted()) {
+            return last();
+        }
+
         try {
+            if (elements instanceof RankSelection source) {
+                source.retainLargest(1);
+            }
+
             if (!elements.hasNext()) {
                 return OptionalInt.empty();
-            } else if (isSorted()) {
-                int next = 0;
-
-                while (elements.hasNext()) {
-                    next = elements.nextInt();
-                }
-
-                return OptionalInt.of(next);
             }
 
             int candidate = elements.nextInt();
@@ -2907,13 +2656,29 @@ class IteratorIntStream extends AbstractIntStream {
         assertNotClosed();
         checkArgPositive(k, cs.k);
 
-        // k == 1 is answered here, so the code below never sees k == 1 (its former k == 1 branch was dead).
         if (k == 1) {
             return max();
         }
 
         try {
+            if (elements instanceof RankSelection source) {
+                source.retainLargest(k);
+                return elements.hasNext() ? OptionalInt.of(elements.nextInt()) : OptionalInt.empty();
+            }
+
             if (isSorted()) {
+                final long retained = skipToTail(elements, k);
+                if (retained >= 0) {
+                    if (retained < k) {
+                        elements.advance(retained);
+                        return OptionalInt.empty();
+                    }
+
+                    final int selected = elements.nextInt();
+                    elements.advance(k - 1L);
+                    return OptionalInt.of(selected);
+                }
+
                 // For sorted ascending, kthLargest = (k-1)th from the end.
                 // Use a ring buffer of size k while draining the iterator.
                 int[] window = null;
@@ -2926,13 +2691,7 @@ class IteratorIntStream extends AbstractIntStream {
                     }
                     if (size < k) {
                         if (size == window.length) {
-                            final int newLength = (int) Math.min(Math.min(k, (long) window.length << 1), Integer.MAX_VALUE - 8);
-
-                            if (newLength <= window.length) {
-                                throw new OutOfMemoryError("Required array size too large");
-                            }
-
-                            window = Arrays.copyOf(window, newLength);
+                            window = Arrays.copyOf(window, nextSelectionCapacity(window.length, k));
                         }
 
                         window[size++] = v;
@@ -2959,17 +2718,11 @@ class IteratorIntStream extends AbstractIntStream {
             int size = 0;
             final int half = k >>> 1;
 
-            while (elements.hasNext()) {
+            do {
                 final int v = elements.nextInt();
                 if (size < k) {
                     if (size == heap.length) {
-                        final int newLength = (int) Math.min(Math.min(k, (long) heap.length << 1), Integer.MAX_VALUE - 8);
-
-                        if (newLength <= heap.length) {
-                            throw new OutOfMemoryError("Required array size too large");
-                        }
-
-                        heap = Arrays.copyOf(heap, newLength);
+                        heap = Arrays.copyOf(heap, nextSelectionCapacity(heap.length, k));
                     }
                     int i = size++;
                     while (i > 0) {
@@ -3000,7 +2753,7 @@ class IteratorIntStream extends AbstractIntStream {
                     }
                     heap[i] = v;
                 }
-            }
+            } while (elements.hasNext());
 
             return size < k ? OptionalInt.empty() : OptionalInt.of(heap[0]);
         } catch (final Throwable e) {
@@ -3016,6 +2769,17 @@ class IteratorIntStream extends AbstractIntStream {
         assertNotClosed();
 
         try {
+            if (elements instanceof RepeatedIntegral repeated) {
+                return repeated.sumToInt();
+            }
+
+            if (elements instanceof RangeIterator range) {
+                return Numbers.toIntExact(range.drainSum());
+            }
+            if (elements instanceof PrimitiveOrder ordered && elements.hasNext()) {
+                return new OrderedIntegral(ordered).drainIntSum();
+            }
+
             long sum = 0;
             long carry = 0; // number of times 'sum' wrapped, in units of 2^64 (signed)
 
@@ -3072,6 +2836,18 @@ class IteratorIntStream extends AbstractIntStream {
                 return OptionalDouble.empty();
             }
 
+            if (elements instanceof RepeatedIntegral repeated) {
+                return OptionalDouble.of(repeated.mean(false));
+            }
+
+            if (elements instanceof RangeIterator range) {
+                final long size = range.remainingForCount();
+                return OptionalDouble.of((double) range.drainSum() / size);
+            }
+            if (elements instanceof PrimitiveOrder ordered) {
+                return OptionalDouble.of(OrderedIntegral.drainMean(ordered, false));
+            }
+
             long sum = 0;
             long carry = 0; // number of times 'sum' wrapped, in units of 2^64 (signed)
             long count = 0;
@@ -3091,15 +2867,7 @@ class IteratorIntStream extends AbstractIntStream {
                 count++;
             } while (elements.hasNext());
 
-            // Owner decision 2026-11-27 (do not change): keep this rounding - the exact BigInteger total rounded to double, then
-            // divided. Routing this overflow path through StreamBase.exactMean (as IteratorLongStream.average() does) was
-            // applied in review and rolled back on 2026-11-28; it changes the last bit of some overflowed results.
-            // This method is kept identical in IteratorIntStream, IteratorShortStream, IteratorCharStream and IteratorByteStream.
-            if (carry == 0) {
-                return OptionalDouble.of(((double) sum) / count);
-            }
-
-            return OptionalDouble.of(BigInteger.valueOf(carry).shiftLeft(64).add(BigInteger.valueOf(sum)).doubleValue() / count);
+            return OptionalDouble.of(narrowMean(carry, sum, count));
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -3113,7 +2881,7 @@ class IteratorIntStream extends AbstractIntStream {
         assertNotClosed();
 
         try {
-            return elements.count();
+            return elements.countForTerminal();
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -3127,10 +2895,31 @@ class IteratorIntStream extends AbstractIntStream {
         assertNotClosed();
 
         try {
+            if (elements instanceof RepeatedIntegral repeated) {
+                final long size = repeated.count();
+                if (size == 0) {
+                    return new IntSummaryStatistics();
+                }
+
+                final int value = (int) repeated.repeatedValue();
+                // Match the JDK statistics accumulator, whose sum wraps on overflow.
+                return new IntSummaryStatistics(size, value, value, value * size);
+            }
+            if (elements instanceof IntStream.RangeIterator range) {
+                return range.drainStatistics();
+            }
+            if (elements instanceof PrimitiveOrder ordered && elements.hasNext()) {
+                final OrderedIntegral range = new OrderedIntegral(ordered);
+                return new IntSummaryStatistics(range.size, (int) range.min, (int) range.max, range.drainStatisticsSum(false));
+            }
+
             final IntSummaryStatistics result = new IntSummaryStatistics();
 
             while (elements.hasNext()) {
                 result.accept(elements.nextInt());
+                if (result.getCount() < 0) {
+                    throw new ArithmeticException("The number of elements exceeds Long.MAX_VALUE");
+                }
             }
 
             return result;
@@ -3265,30 +3054,10 @@ class IteratorIntStream extends AbstractIntStream {
     public LongStream asLongStream() throws IllegalStateException {
         assertNotClosed();
 
-        return newStream(new LongIteratorEx() { //NOSONAR
-            @Override
-            public boolean hasNext() {
-                return elements.hasNext();
-            }
-
+        return newStream(new LongIteratorEx.Widened<>(elements) {
             @Override
             public long nextLong() throws NoSuchElementException {
-                return elements.nextInt();
-            }
-
-            @Override
-            public long count() {
-                return elements.count();
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return elements.supportsFailureAtomicAdvance();
-            }
-
-            @Override
-            public void advance(final long n) {
-                elements.advance(n);
+                return source.nextInt();
             }
 
             // deep review 2026-11-30 G22 (hint S15): widen the source's own bulk toArray() into one exactly sized long[]
@@ -3296,7 +3065,7 @@ class IteratorIntStream extends AbstractIntStream {
             // order of upstream side effects is unchanged.
             @Override
             public long[] toArray() {
-                final int[] a = elements.toArray();
+                final int[] a = source.toArray();
                 final int len = a.length;
 
                 if (len == 0) {
@@ -3323,30 +3092,10 @@ class IteratorIntStream extends AbstractIntStream {
     public FloatStream asFloatStream() throws IllegalStateException {
         assertNotClosed();
 
-        return newStream(new FloatIteratorEx() { //NOSONAR
-            @Override
-            public boolean hasNext() {
-                return elements.hasNext();
-            }
-
+        return newStream(new FloatIteratorEx.Widened<>(elements) {
             @Override
             public float nextFloat() throws NoSuchElementException {
-                return elements.nextInt();
-            }
-
-            @Override
-            public long count() {
-                return elements.count();
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return elements.supportsFailureAtomicAdvance();
-            }
-
-            @Override
-            public void advance(final long n) {
-                elements.advance(n);
+                return source.nextInt();
             }
 
             // deep review 2026-11-30 G22 (hint S15): convert the source's own bulk toList() into one exactly sized float[]
@@ -3360,7 +3109,7 @@ class IteratorIntStream extends AbstractIntStream {
             @SuppressWarnings("deprecation")
             @Override
             public float[] toArray() {
-                final IntList list = elements.toList();
+                final IntList list = source.toList();
                 final int len = list.size();
 
                 if (len == 0) {
@@ -3383,30 +3132,10 @@ class IteratorIntStream extends AbstractIntStream {
     public DoubleStream asDoubleStream() throws IllegalStateException {
         assertNotClosed();
 
-        return newStream(new DoubleIteratorEx() { //NOSONAR
-            @Override
-            public boolean hasNext() {
-                return elements.hasNext();
-            }
-
+        return newStream(new DoubleIteratorEx.Widened<>(elements) {
             @Override
             public double nextDouble() throws NoSuchElementException {
-                return elements.nextInt();
-            }
-
-            @Override
-            public long count() {
-                return elements.count();
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return elements.supportsFailureAtomicAdvance();
-            }
-
-            @Override
-            public void advance(final long n) {
-                elements.advance(n);
+                return source.nextInt();
             }
 
             // deep review 2026-11-30 G22 (hint S15): widen the source's own bulk toArray() into one exactly sized double[]
@@ -3414,7 +3143,7 @@ class IteratorIntStream extends AbstractIntStream {
             // order of upstream side effects is unchanged.
             @Override
             public double[] toArray() {
-                final int[] a = elements.toArray();
+                final int[] a = source.toArray();
                 final int len = a.length;
 
                 if (len == 0) {
@@ -3468,7 +3197,7 @@ class IteratorIntStream extends AbstractIntStream {
     IntIteratorEx iteratorEx() throws IllegalStateException {
         assertNotClosed();
 
-        return elements;
+        return shareIterator(elements);
     }
 
     @Override
@@ -3477,228 +3206,7 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(supplier, cs.supplier);
 
-        final MappedStreamHolder holder = new MappedStreamHolder();
-
-        final IntIteratorEx appendIter = new IntIteratorEx() { //NOSONAR
-            private IntIteratorEx iter;
-            private Throwable initFailure;
-            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
-            // thread is seen on a best-effort basis. Only init() asks the holder, which guards adopting the supplied stream.
-            private boolean closed = false;
-
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    iter = IntIteratorEx.empty();
-                    return false;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return !closed && iter.hasNext();
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (closed) {
-                    iter = IntIteratorEx.empty();
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                if (closed) {
-                    iter = IntIteratorEx.empty();
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return iter.nextInt();
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                if (closed) {
-                    return true;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed || iter.supportsFailureAtomicAdvance();
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0 || closed) {
-                    return;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                if (!closed) {
-                    iter.advance(n);
-                }
-            }
-
-            // deep review 2026-11-30 (round 8, T-2): as advance(n), as IteratorStream.appendIfEmpty (round 7, step): the
-            // skip of the iterator read (the upstream, or the supplied stream's) - its resumable skip, or its own
-            // advance(n) as before if it has one and no resumable one (see ObjIteratorEx.skipKind). iterKind: 0 until
-            // looked up; iter does not change once it is set (but to the empty iterator after a close, see above).
-            private int iterKind = 0;
-
-            @Override
-            void advanceResumably(final long n, final long[] left) {
-                if (n <= 0 || closed) {
-                    return;
-                }
-
-                if (iter == null) {
-                    left[0] = n; // a failing initialization skipped nothing
-                    init();
-                }
-
-                if (closed) {
-                    return;
-                }
-
-                final IntIteratorEx it = iter;
-
-                if (iterKind == 0) {
-                    iterKind = ObjIteratorEx.skipKind(it);
-                }
-
-                if (iterKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
-                    ObjIteratorEx.advanceAsBefore(it, n, left);
-                } else {
-                    it.advanceResumably(n, left);
-                }
-            }
-
-            @Override
-            public long count() {
-                if (closed) {
-                    iter = IntIteratorEx.empty();
-                    return 0;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed ? 0 : iter.count();
-            }
-
-            @Override
-            public int[] toArray() {
-                if (closed) {
-                    iter = IntIteratorEx.empty();
-                    return N.EMPTY_INT_ARRAY;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed ? N.EMPTY_INT_ARRAY : iter.toArray();
-            }
-
-            @Override
-            public IntList toList() {
-                if (closed) {
-                    iter = IntIteratorEx.empty();
-                    return new IntList();
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed ? new IntList() : iter.toList();
-            }
-
-            private void init() {
-                if (iter == null) {
-                    if (initFailure != null) {
-                        throw rethrowCachedFailure(initFailure);
-                    }
-
-                    // Check closed state before probing upstream so closing an unconsumed stream never polls closed resources.
-                    if (holder.isClosed()) {
-                        iter = IntIteratorEx.empty();
-                        return;
-                    }
-
-                    final boolean nonEmpty = elements.hasNext();
-
-                    // deep review 2026-11-30 G22 (hint S13, as Seq.appendIfEmpty): an upstream callback may have re-entered
-                    // this iterator during that probe and initialized it already. Keep that result, so the supplier is still
-                    // invoked at most once and the fallback it supplied is not replaced (and left unclosed) by a second one.
-                    if (iter != null) {
-                        return;
-                    } else if (initFailure != null) {
-                        throw rethrowCachedFailure(initFailure);
-                    }
-
-                    // The probe may also have closed this stream (as ifEmpty() checks): the supplier is not asked for a
-                    // fallback that could only be closed again at once.
-                    if (holder.isClosed()) {
-                        iter = IntIteratorEx.empty();
-                    } else if (nonEmpty) {
-                        iter = elements;
-                    } else {
-                        // Pre-assign so a supplier that re-enters this iterator sees it empty; the supplier is invoked at most once.
-                        iter = IntIteratorEx.empty();
-                        @SuppressWarnings("resource")
-                        IntStream s = null;
-                        final IntIteratorEx suppliedIter;
-                        try {
-                            s = supplier.get();
-
-                            if (s == null || holder.isClosed()) {
-                                suppliedIter = IntIteratorEx.empty(); // a null result appends nothing, like defer
-                            } else {
-                                suppliedIter = s.iteratorEx();
-
-                                if (suppliedIter == this) {
-                                    s = null;
-                                    throw new IllegalStateException("Stream supplier returned the appendIfEmpty stream itself");
-                                }
-                            }
-                        } catch (final Throwable e) {
-                            // Cache the failure and rethrow it on every later call, as defer does: keeping the pre-assigned empty
-                            // iterator would make a failed append indistinguishable from a successfully empty stream.
-                            iter = null;
-                            initFailure = e;
-                            closeOpenedSource(s, e);
-                            throw e;
-                        }
-
-                        if (holder.adoptOrClose(s)) {
-                            iter = suppliedIter;
-                        }
-                    }
-                }
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-            }
-        };
-
-        // Child first, as the other appendIfEmpty implementations and flatMap: the supplied stream is closed before the
-        // upstream onClose handlers (review 2026-11-27).
-        return newStream(appendIter, false, mergeCloseHandlers(() -> {
-            appendIter.closeResource();
-            holder.close();
-        }, closeHandlers(), true));
+        return withFallback(elements, supplier);
     }
 
     @Override
@@ -3707,173 +3215,7 @@ class IteratorIntStream extends AbstractIntStream {
 
         checkArgNotNull(action, cs.action);
 
-        final IntIteratorEx resultIter = new IntIteratorEx() { //NOSONAR
-            private IntIteratorEx iter;
-            private boolean closed = false;
-            private volatile boolean closeRequested = false;
-
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return !closed && iter.hasNext();
-            }
-
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return iter.nextInt();
-            }
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                if (closed) {
-                    return true;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed || iter.supportsFailureAtomicAdvance();
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0 || closed) {
-                    return;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                if (!closed) {
-                    iter.advance(n);
-                }
-            }
-
-            // deep review 2026-11-30 (round 8, T-2): as advance(n), as IteratorStream.ifEmpty (round 7, step): the
-            // upstream's own skip - its resumable skip, or its own advance(n) as before if it has one and no resumable one
-            // (see ObjIteratorEx.skipKind). iterKind: 0 until looked up.
-            private int iterKind = 0;
-
-            @Override
-            void advanceResumably(final long n, final long[] left) {
-                if (n <= 0 || closed) {
-                    return;
-                }
-
-                if (iter == null) {
-                    left[0] = n; // a failing first look at the upstream skipped nothing
-                    init();
-                }
-
-                if (closed) {
-                    return;
-                }
-
-                final IntIteratorEx it = iter;
-
-                if (iterKind == 0) {
-                    iterKind = ObjIteratorEx.skipKind(it);
-                }
-
-                if (iterKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
-                    ObjIteratorEx.advanceAsBefore(it, n, left);
-                } else {
-                    it.advanceResumably(n, left);
-                }
-            }
-
-            @Override
-            public long count() {
-                if (closed) {
-                    return 0;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed ? 0 : iter.count();
-            }
-
-            @Override
-            public int[] toArray() {
-                if (closed) {
-                    return N.EMPTY_INT_ARRAY;
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed ? N.EMPTY_INT_ARRAY : iter.toArray();
-            }
-
-            @Override
-            public IntList toList() {
-                if (closed) {
-                    return new IntList();
-                }
-
-                if (iter == null) {
-                    init();
-                }
-
-                return closed ? new IntList() : iter.toList();
-            }
-
-            private void init() {
-                if (iter == null) {
-                    if (closed || closeRequested) {
-                        closed = true;
-                        iter = IntIteratorEx.empty();
-                        return;
-                    }
-
-                    final boolean empty = !elements.hasNext();
-
-                    if (closed || closeRequested) {
-                        closed = true;
-                        iter = IntIteratorEx.empty();
-                        return;
-                    }
-
-                    iter = empty ? IntIteratorEx.empty() : elements;
-
-                    if (empty) {
-                        action.run();
-                    }
-                }
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                closeRequested = true;
-            }
-        };
-
-        return newStream(resultIter, isSorted(), mergeCloseHandlers(resultIter::closeResource, closeHandlers(), true)); //NOSONAR
+        return withEmptyAction(elements, action);
     }
 
     @Override

@@ -75,8 +75,8 @@ public interface BooleanFunction<R> extends Throwables.BooleanFunction<R, Runtim
     }
 
     /**
-     * Returns a function that always returns its input argument.
-     * This is equivalent to the identity function for {@code boolean} values.
+     * Returns the shared {@link #BOX} function, which boxes its {@code boolean} argument without changing its value.
+     * Use {@link BooleanUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -84,10 +84,10 @@ public interface BooleanFunction<R> extends Throwables.BooleanFunction<R, Runtim
      * Boolean result = id.apply(true);   // Returns true
      * }</pre>
      *
-     * @return a function that always returns its input argument
+     * @return the shared boxing function
      */
     static BooleanFunction<Boolean> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

@@ -61,7 +61,7 @@ public interface DoubleFunction<R> extends Throwables.DoubleFunction<R, RuntimeE
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleFunction<String> formatter = d -> String.format("%.2f", d);
+     * DoubleFunction<String> formatter = d -> String.format(Locale.ROOT, "%.2f", d);
      * String result = formatter.apply(3.14159);   // Returns "3.14"
      *
      * DoubleFunction<Integer> rounder = d -> (int) Math.round(d);
@@ -101,11 +101,8 @@ public interface DoubleFunction<R> extends Throwables.DoubleFunction<R, RuntimeE
     }
 
     /**
-     * Returns a function that always returns its input argument unchanged as a {@link Double} object.
-     *
-     * <p>This is the identity function for double values, performing boxing from primitive {@code double}
-     * to {@link Double}. It is useful when a {@code DoubleFunction<Double>} is required but no
-     * transformation is needed.
+     * Returns the shared {@link #BOX} function, which boxes its {@code double} argument without changing its value.
+     * Use {@link DoubleUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -113,10 +110,10 @@ public interface DoubleFunction<R> extends Throwables.DoubleFunction<R, RuntimeE
      * Double result = identity.apply(42.5);   // Returns 42.5 (boxed)
      * }</pre>
      *
-     * @return a function that always returns its double input argument as a {@link Double}
+     * @return the shared boxing function
      */
     static DoubleFunction<Double> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

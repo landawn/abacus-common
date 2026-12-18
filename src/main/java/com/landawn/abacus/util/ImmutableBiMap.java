@@ -680,12 +680,8 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
             return (ImmutableBiMap<K, V>) map;
         } else if (N.isEmpty(map)) {
             return empty();
-        } else if (map instanceof ImmutableBiMap) {
-            // Copy through the source's own BiMap so that its key/value map suppliers - and therefore its
-            // ordering and its key/value comparison rules - are reproduced. Rebuilding through BiMap.copyOf
-            // would route an identity- or comparator-keyed source through a plain HashMap instead.
-            return new ImmutableBiMap<>(((ImmutableBiMap<K, V>) map).biMap.copy(), true);
         } else {
+            // BiMap.copyOf preserves the backing suppliers of both BiMap and ImmutableBiMap sources.
             return new ImmutableBiMap<>(BiMap.copyOf(map), true);
         }
     }
@@ -966,14 +962,11 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
      * @param <K> the type of keys in the map being built
      * @param <V> the type of values in the map being built
      */
-    public static final class Builder<K, V> {
+    public static final class Builder<K, V> extends ImmutableCollection.BuilderSupport {
         private final BiMap<K, V> map;
 
         /** Whether {@link #map} is the builder's own storage, unreachable to any caller. */
         private final boolean ownsStorage;
-
-        /** Set by {@link #build()}; further entry additions are rejected from then on. */
-        private boolean built;
 
         /**
          * Creates a builder that accumulates entries into a newly allocated insertion-ordered {@link BiMap}.
@@ -999,15 +992,6 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
         }
 
         /**
-         * @throws IllegalStateException if this builder has already been consumed by {@code build()}
-         */
-        private void assertNotBuilt() throws IllegalStateException {
-            if (built) {
-                throw new IllegalStateException("This builder has already been consumed by build() and cannot be modified");
-            }
-        }
-
-        /**
          * Associates the specified value with the specified key in the map being
          * built. If the map previously contained a mapping for the key, the old
          * value is replaced. The same {@code BiMap} constraints apply as usual
@@ -1022,14 +1006,18 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
          * @param key   the key with which the specified value is to be associated
          * @param value the value to be associated with the specified key
          * @return this builder instance, for method chaining
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}, or if {@code value} is
          *         already bound to a different key in the map being built.
          */
         public Builder<K, V> put(final K key, final V value) throws IllegalStateException, IllegalArgumentException {
-            assertNotBuilt();
+            beginMutation();
 
-            map.put(key, value);
+            try {
+                map.put(key, value);
+            } finally {
+                endMutation();
+            }
 
             return this;
         }
@@ -1050,16 +1038,20 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
          *
          * @param m the map whose mappings are to be added; may be {@code null} or empty
          * @return this builder instance, for method chaining
-         * @throws IllegalStateException if {@link #build()} has already been called on this builder.
+         * @throws IllegalStateException if this builder is already being modified or has been consumed by {@link #build()}.
          * @throws IllegalArgumentException if any key or value in {@code m} is {@code null}, or if a value is
          *         already bound to a different key in the map being built. Entries added before the failing one
          *         remain in the map being built.
          */
         public Builder<K, V> putAll(final Map<? extends K, ? extends V> m) throws IllegalStateException, IllegalArgumentException {
-            assertNotBuilt();
+            beginMutation();
 
-            if (N.notEmpty(m)) {
-                map.putAll(m);
+            try {
+                if (N.notEmpty(m)) {
+                    map.putAll(m);
+                }
+            } finally {
+                endMutation();
             }
 
             return this;
@@ -1085,9 +1077,10 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
          * }</pre>
          *
          * @return a new {@code ImmutableBiMap} containing all entries added to this builder
+         * @throws IllegalStateException if called while this builder is being modified.
          */
         public ImmutableBiMap<K, V> build() {
-            built = true;
+            markBuilt();
 
             return new ImmutableBiMap<>(map, ownsStorage);
         }

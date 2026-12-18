@@ -1,12 +1,12 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 
 import java.io.IOException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Calendar;
@@ -21,9 +21,40 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.DateTimeFormat;
+import com.landawn.abacus.util.Objectory;
 
 class TemporalOutputExceptionContractTest extends TestBase {
+    @Test
+    void legacyTimestampsUseOneQuotationForTheWholeValue() throws Exception {
+        final Calendar calendar = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+        calendar.setTimeInMillis(123);
+        verifyOneQuotation(new JUDateType(), new Date(123));
+        verifyOneQuotation(new CalendarType(), calendar);
+        verifyOneQuotation(new XMLGregorianCalendarType(), DatatypeFactory.newInstance().newXMLGregorianCalendar("1970-01-01T00:00:00.123Z"));
+    }
+
+    private static <T> void verifyOneQuotation(final Type<T> type, final T value) throws IOException {
+        final JsonSerConfig config = new JsonSerConfig() {
+            private int reads;
+
+            @Override
+            public char getStringQuotation() {
+                // A configurable getter can change between tokens. Delimiters on one token must match.
+                return (reads++ & 1) == 0 ? '"' : '\'';
+            }
+        }.setDateTimeFormat(DateTimeFormat.ISO_8601_TIMESTAMP);
+
+        final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(writer, value, config);
+            assertEquals("\"1970-01-01T00:00:00.123Z\"", writer.toString(), type.name());
+        } finally {
+            Objectory.recycle(writer);
+        }
+    }
+
     @Test
     void dateAndCalendarPreserveCheckedAndWrappedOutputFailures() {
         verifyOutputPaths(new JUDateType(), new Date(0));
@@ -50,14 +81,12 @@ class TemporalOutputExceptionContractTest extends TestBase {
         final InstantType instantType = new InstantType();
         assertThrowsExactly(NullPointerException.class, () -> instantType.get((ResultSet) null, 1));
         assertThrowsExactly(NullPointerException.class, () -> instantType.set((PreparedStatement) null, 1, Instant.EPOCH));
-        Class<? extends RuntimeException> expectedExtremeValueFailure = NullPointerException.class;
-        try {
-            Timestamp.from(Instant.MAX);
-        } catch (IllegalArgumentException e) {
-            // Preserve the running JDK's conversion failure before the null statement is accessed.
-            expectedExtremeValueFailure = IllegalArgumentException.class;
-        }
-        assertThrowsExactly(expectedExtremeValueFailure, () -> instantType.set((PreparedStatement) null, 1, Instant.MAX));
+
+        // Timestamp.from can silently overflow on older JDKs. InstantType checks the
+        // epoch-millisecond range before it accesses the statement on every supported JDK.
+        assertThrowsExactly(IllegalArgumentException.class, () -> instantType.set((PreparedStatement) null, 1, Instant.MAX));
+        assertThrowsExactly(IllegalArgumentException.class, () -> instantType.set((PreparedStatement) null, 1, Instant.MIN));
+
         final JdkDurationType durationType = new JdkDurationType();
         assertThrowsExactly(NullPointerException.class, () -> durationType.set((PreparedStatement) null, 1, Duration.ZERO));
         assertThrowsExactly(ArithmeticException.class, () -> durationType.set((PreparedStatement) null, 1, Duration.ofNanos(1)));

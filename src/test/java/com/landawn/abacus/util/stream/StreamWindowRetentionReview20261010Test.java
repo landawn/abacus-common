@@ -69,6 +69,22 @@ class StreamWindowRetentionReview20261010Test extends TestBase {
     }
 
     @Test
+    void expiredOverlapIsReleasedAtEndOfInputBeforeTheWindowIsClosed() throws Exception {
+        try (Stream<List<Event>> input = windows(Stream.repeat(new Event(7), 4096), "sliding", Collectors.toList(), false)) {
+            final ObjIteratorEx<List<Event>> iterator = input.iteratorEx();
+            assertEquals(4096, iterator.next().size());
+            final ObjIteratorEx<?> raw = rawWindow(iterator);
+            final Field queueField = raw.getClass().getDeclaredField("queue");
+            queueField.setAccessible(true);
+            final Deque<?> overlap = (Deque<?>) queueField.get(raw);
+            assertEquals(4096, overlap.size());
+            assertEquals(4096, iterator.next().size());
+            assertFalse(iterator.hasNext());
+            assertTrue(overlap.isEmpty());
+        }
+    }
+
+    @Test
     void delayedResultsDetachEvenWhenCancellationThrows() throws Exception {
         final IllegalStateException failure = new IllegalStateException("cancel");
         final AtomicInteger closes = new AtomicInteger();
@@ -231,17 +247,30 @@ class StreamWindowRetentionReview20261010Test extends TestBase {
         }
     }
 
+    // Window variants share their source and cancellation state in an iterator base class.
+    private static List<Field> iteratorFields(final Object iterator) {
+        final List<Field> fields = new ArrayList<>();
+        for (Class<?> type = iterator.getClass(); ObjIteratorEx.class.isAssignableFrom(type); type = type.getSuperclass()) {
+            Collections.addAll(fields, type.getDeclaredFields());
+        }
+        return fields;
+    }
+
     private static Object field(final Object owner, final String name) throws Exception {
-        final Field field = owner.getClass().getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(owner);
+        for (final Field field : iteratorFields(owner)) {
+            if (field.getName().equals(name)) {
+                field.setAccessible(true);
+                return field.get(owner);
+            }
+        }
+        throw new NoSuchFieldException(name);
     }
 
     private static List<Object> retainedState(final ObjIteratorEx<?> root) throws Exception {
         final List<Object> result = new ArrayList<>();
         for (final Object value : iteratorGraph(root)) {
             if (value instanceof ObjIteratorEx<?> iterator) {
-                for (final Field field : iterator.getClass().getDeclaredFields()) {
+                for (final Field field : iteratorFields(iterator)) {
                     if (Set.of("pending", "queue", "queueIter", "windowResultCacheForLateData", "timedNext", "timedFirst", "timedLast", "next")
                             .contains(field.getName())) {
                         field.setAccessible(true);
@@ -259,7 +288,7 @@ class StreamWindowRetentionReview20261010Test extends TestBase {
     private static ObjIteratorEx<?> rawWindow(final ObjIteratorEx<?> root) throws Exception {
         for (final Object value : iteratorGraph(root)) {
             if (value instanceof ObjIteratorEx<?> iterator) {
-                for (final Field field : iterator.getClass().getDeclaredFields()) {
+                for (final Field field : iteratorFields(iterator)) {
                     if (field.getName().equals("iter")) {
                         return iterator;
                     }
@@ -279,7 +308,7 @@ class StreamWindowRetentionReview20261010Test extends TestBase {
             if (!visited.add(current) || !(current instanceof ObjIteratorEx<?>)) {
                 continue;
             }
-            for (final Field field : current.getClass().getDeclaredFields()) {
+            for (final Field field : iteratorFields(current)) {
                 if (!Modifier.isStatic(field.getModifiers()) && !field.getType().isPrimitive()) {
                     field.setAccessible(true);
                     final Object value = field.get(current);

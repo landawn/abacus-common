@@ -244,6 +244,74 @@ public class IOUtilBufferedReaderPathTest extends TestBase {
     }
 
     @Test
+    public void directorySizeAndListingDoNotRecurseOnDeepTrees() {
+        final File leaf = fake("", 37, null);
+        File tree = leaf;
+        // Use synthetic paths so depth is independent of filesystem limits.
+        for (int i = 0; i < 20_000; i++) {
+            tree = fake("", 0, new File[] { tree });
+        }
+
+        assertEquals(37, IOUtil.sizeOfDirectory(tree));
+        assertEquals(BigInteger.valueOf(37), IOUtil.sizeOfAsBigInteger(tree));
+        assertEquals(List.of(leaf), IOUtil.listFiles(tree, true, true));
+        assertEquals(List.of(leaf), IOUtil.listFiles(tree, true, (parent, entry) -> entry.isFile()));
+        assertEquals(19_999, IOUtil.listDirectories(tree, true).size());
+        assertEquals(List.of(leaf), IOUtil.walk(tree, true, true).toList());
+    }
+
+    @Test
+    public void aWalkLeavesTheDirectoryListingAvailableToItsOwner() {
+        final File first = fake("first", 3, null);
+        final File second = fake("second", 4, null);
+        final File[] entries = { first, second };
+        final File directory = fake("directory", 0, entries);
+
+        assertEquals(List.of(first, second), IOUtil.walk(directory).toList());
+        assertArrayEquals(new File[] { first, second }, entries);
+        assertEquals(List.of(first, second), IOUtil.listFiles(directory));
+        assertEquals(7, IOUtil.sizeOfDirectory(directory));
+    }
+
+    @Test
+    public void aFailedWalkCanRetryTheSameEntryAndCloseDiscardsTheLookahead() {
+        final File first = new File("first") {
+            private static final long serialVersionUID = 1L;
+            private boolean failed;
+
+            @Override
+            public boolean isDirectory() {
+                if (!failed) {
+                    failed = true;
+                    throw new IllegalStateException("transient");
+                }
+
+                return false;
+            }
+        };
+        final File second = fake("second", 4, null);
+        final File directory = fake("directory", 0, new File[] { first, second });
+        final java.util.Iterator<File> entries;
+
+        try (var stream = IOUtil.walk(directory, true, true)) {
+            entries = stream.iterator();
+            assertThrows(IllegalStateException.class, entries::hasNext);
+            assertEquals(first, entries.next());
+            assertTrue(entries.hasNext());
+        }
+
+        assertFalse(entries.hasNext());
+    }
+
+    @Test
+    public void exactDirectorySizeCarriesEachOverflowWithoutStoppingEarly() {
+        final File huge = fake("", Long.MAX_VALUE, null);
+        final File root = fake("", 0, new File[] { huge, huge, huge, fake("", 9, null), huge });
+        assertTrue(IOUtil.sizeOfDirectory(root) < 0);
+        assertEquals(BigInteger.valueOf(Long.MAX_VALUE).shiftLeft(2).add(BigInteger.valueOf(9)), IOUtil.sizeOfDirectoryAsBigInteger(root));
+    }
+
+    @Test
     public void testSizeOf_ReportsTheOverflowSentinelWhenASubdirectoryOverflowed() {
         final File huge1 = fake("huge1", Long.MAX_VALUE, null);
         final File huge2 = fake("huge2", Long.MAX_VALUE, null);
@@ -496,6 +564,75 @@ public class IOUtilBufferedReaderPathTest extends TestBase {
     // ------------------------------------------------------------------------------------------------
     // 5: map(READ_WRITE / PRIVATE) creates missing parent directories
     // ------------------------------------------------------------------------------------------------
+
+    @Test
+    public void readOnlyMappingAcceptsAFileWithoutAnNioPath() throws IOException {
+        final File actual = write("map/file-api.bin", new byte[] { 1, 2, 3 });
+        final File file = new File(actual.getPath()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Path toPath() {
+                throw new java.nio.file.InvalidPathException(getPath(), "Unavailable through NIO");
+            }
+        };
+
+        final MappedByteBuffer result = IOUtil.map(file);
+        try {
+            assertEquals(3, result.capacity());
+            assertEquals(3, result.get(2));
+            assertTrue(result.isReadOnly());
+        } finally {
+            unmap(result);
+        }
+    }
+
+    @Test
+    public void wholeFileMappingUsesTheOpenFilesLength() throws IOException {
+        final File actual = write("map/current.bin", new byte[] { 1, 2, 3 });
+
+        for (final MapMode mode : new MapMode[] { MapMode.READ_WRITE, MapMode.PRIVATE, MapMode.READ_ONLY }) {
+            for (final long staleLength : new long[] { 32, 1 }) {
+                final File stale = new File(actual.getPath()) {
+                    private static final long serialVersionUID = 1L;
+
+                    @Override
+                    public long length() {
+                        return staleLength;
+                    }
+                };
+
+                final MappedByteBuffer result = IOUtil.map(stale, mode);
+                try {
+                    assertEquals(3, result.capacity());
+                    assertEquals(3, result.get(2));
+                } finally {
+                    unmap(result);
+                }
+                assertEquals(3, actual.length());
+            }
+        }
+    }
+
+    @Test
+    public void wholeFileMappingDoesNotRecreateAFileLostBeforeOpen() {
+        final File missing = new File(tempDir, "gone/missing.bin") {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean exists() {
+                // Simulate disappearance after a separate existence check.
+                return true;
+            }
+        };
+
+        for (final MapMode mode : new MapMode[] { MapMode.READ_WRITE, MapMode.PRIVATE, MapMode.READ_ONLY }) {
+            final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> IOUtil.map(missing, mode));
+            assertInstanceOf(FileNotFoundException.class, failure.getCause());
+            assertFalse(Files.exists(missing.toPath()));
+            assertFalse(missing.getParentFile().exists());
+        }
+    }
 
     @Test
     public void testMap_ReadWriteCreatesTheFileAndItsMissingParentDirectories() {

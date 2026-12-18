@@ -82,6 +82,27 @@ public class ExcelUtilAutoFilterTest extends TestBase {
 
     @ParameterizedTest
     @EnumSource(ExcelFormat.class)
+    public void explicitRangeIsReadOncePerSheet(final ExcelFormat format) throws Exception {
+        final var options = new SheetCreateOptions() {
+            @Override
+            public CellRangeAddress getAutoFilter() {
+                final CellRangeAddress current = super.getAutoFilter();
+                setAutoFilter(null);
+                return current;
+            }
+        };
+        final var setter = ExcelUtil.createSheetSetter(options, 2);
+        final var output = new ByteArrayOutputStream();
+        options.setAutoFilter(new CellRangeAddress(0, 1, 1, 1));
+        ExcelUtil.writeRowsToSheet("Data", List.of("A", "B"), List.of(List.of(1, 2)), setter, output, format);
+        assertPersistedRange(output.toByteArray(), "$B$1:$B$2");
+        output.reset();
+        ExcelUtil.writeRowsToSheet("Data", List.of("A", "B"), List.of(List.of(1, 2)), setter, output, format);
+        assertPersistedRange(output.toByteArray(), null);
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExcelFormat.class)
     public void sparseLastSupportedRowIsIncluded(final ExcelFormat format) throws Exception {
         try (Workbook workbook = format == ExcelFormat.XLS ? new HSSFWorkbook() : new XSSFWorkbook()) {
             final Sheet sheet = workbook.createSheet("Data");

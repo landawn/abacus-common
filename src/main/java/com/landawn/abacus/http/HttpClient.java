@@ -21,7 +21,6 @@ import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.PushbackInputStream;
 import java.io.Reader;
 import java.io.Writer;
 import java.net.HttpURLConnection;
@@ -36,6 +35,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLSocketFactory;
@@ -44,7 +44,6 @@ import com.landawn.abacus.exception.HttpResponseException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.http.HttpHeaders.Names;
 import com.landawn.abacus.util.AsyncExecutor;
-import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.IOUtil;
@@ -61,7 +60,12 @@ import com.landawn.abacus.util.cs;
  *
  * <p><b>Thread safety:</b> instances are immutable after construction (URL, timeouts, default
  * {@link HttpSettings}) and every request opens its own connection, so a single client can be
- * shared across threads without external synchronization.</p>
+ * shared across threads without external synchronization. Asynchronous calls copy per-request
+ * settings at submission. Keep the request data and individual header values unchanged until
+ * completion because the copy is shallow.</p>
+ *
+ * <p>When a factory receives a {@link URL}, requests retain its protocol handler even if
+ * query parameters are added to the original URL.</p>
  *
  * <p><b>Supported methods:</b> GET, POST, PUT, DELETE, HEAD, OPTIONS and TRACE.
  * {@link HttpURLConnection} cannot issue {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT} at all, so
@@ -109,9 +113,9 @@ import com.landawn.abacus.util.cs;
  * which case the response is returned as-is for the caller to inspect (a request marked one-way via
  * {@link HttpSettings#setOneWayRequest(boolean)} still returns {@code null}, {@code HttpResponse}
  * and {@code head()} included, because its body is never read). Other I/O failures are
- * wrapped in {@link UncheckedIOException}. If an error body cannot be opened or decoded, the
- * status exception carries an empty body. The {@code async*} variants never throw these
- * synchronously; the same failures are delivered through the returned {@link ContinuableFuture}.</p>
+ * wrapped in {@link UncheckedIOException}. Failure to obtain the reason phrase or read the error body
+ * leaves its value absent or empty. The status exception retains these failures as suppressed exceptions.
+ * The {@code async*} variants deliver the same failures through the returned {@link ContinuableFuture}.</p>
  *
  * <p><b>Concurrency limit:</b> {@code maxConnection} caps the number of <i>concurrent in-flight
  * requests</i> for this client (or for the group of clients sharing an
@@ -201,47 +205,21 @@ public final class HttpClient implements AutoCloseable {
     private final AtomicInteger _activeConnectionCounter; //NOSONAR
 
     /**
-     * Creates a new {@code HttpClient} with a string URL and delegates to the core constructor.
-     *
-     * @param url the request URL as a string
-     * @param maxConnection the maximum number of concurrently tracked connections
-     * @param connectTimeoutInMillis the connection timeout in milliseconds
-     * @param readTimeoutInMillis the read timeout in milliseconds
-     * @param settings the default HTTP settings for requests made by this client
-     * @param sharedActiveConnectionCounter the shared counter used to enforce connection limits
-     * @param executor the executor used for asynchronous operations, or {@code null} to use the default
-     * @throws IllegalArgumentException if the URL is absent, relative, malformed URI syntax, or has a recognized non-HTTP(S) protocol, a numeric
-     *         argument is negative, or the shared counter is null
-     * @throws UncheckedIOException if converting the URL text to a URL fails, including when its protocol has no installed handler
-     */
-    private HttpClient(final String url, final int maxConnection, final long connectTimeoutInMillis, final long readTimeoutInMillis,
-            final HttpSettings settings, final AtomicInteger sharedActiveConnectionCounter, final Executor executor)
-            throws IllegalArgumentException, UncheckedIOException {
-        this(null, url, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, settings, sharedActiveConnectionCounter, executor);
-    }
-
-    /**
      * Creates a new {@code HttpClient} with normalized configuration and validated URL protocol.
      *
-     * @param netUrl the pre-parsed URL, or {@code null} to derive from {@code url}
-     * @param url the request URL as a string
+     * @param netUrl the URL validated by {@link #checkConfiguration}
+     * @param url the original request URL text, or {@code null} for URL-based factories
      * @param maxConnection the maximum number of concurrent in-flight requests
      * @param connectTimeoutInMillis the connection timeout in milliseconds
      * @param readTimeoutInMillis the read timeout in milliseconds
      * @param settings the default HTTP settings for requests made by this client
      * @param sharedActiveConnectionCounter the shared counter used to enforce the in-flight limit
      * @param executor the executor used for asynchronous operations, or {@code null} to use the default
-     * @throws IllegalArgumentException if the URL is invalid, is not valid URI syntax, uses a
-     *         recognized non-HTTP(S) protocol, a timeout/limit is negative, or {@code sharedActiveConnectionCounter} is {@code null}.
-     * @throws UncheckedIOException if converting the URL text to a URL fails, including when its protocol has no installed handler
      */
     private HttpClient(final URL netUrl, final String url, final int maxConnection, final long connectTimeoutInMillis, final long readTimeoutInMillis,
-            final HttpSettings settings, final AtomicInteger sharedActiveConnectionCounter, final Executor executor)
-            throws IllegalArgumentException, UncheckedIOException {
-        final URL validatedNetUrl = checkConfiguration(netUrl, url, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, sharedActiveConnectionCounter);
-
-        _netURL = validatedNetUrl;
-        _url = Strings.isEmpty(url) ? validatedNetUrl.toString() : url;
+            final HttpSettings settings, final AtomicInteger sharedActiveConnectionCounter, final Executor executor) {
+        _netURL = netUrl;
+        _url = url == null ? netUrl.toString() : url;
         _maxConnection = (maxConnection == 0) ? DEFAULT_MAX_CONNECTION : maxConnection;
         _connectTimeoutInMillis = (connectTimeoutInMillis == 0) ? DEFAULT_CONNECTION_TIMEOUT : connectTimeoutInMillis;
         _readTimeoutInMillis = (readTimeoutInMillis == 0) ? DEFAULT_READ_TIMEOUT : readTimeoutInMillis;
@@ -250,6 +228,11 @@ public final class HttpClient implements AutoCloseable {
         _asyncExecutor = executor == null ? HttpUtil.DEFAULT_ASYNC_EXECUTOR : new AsyncExecutor(executor);
 
         _activeConnectionCounter = sharedActiveConnectionCounter;
+    }
+
+    private HttpSettings snapshot(final HttpSettings settings) {
+        // Default settings are private to the client. Their identity also controls header merging.
+        return settings == null || settings == _settings ? settings : settings.copy();
     }
 
     /**
@@ -271,18 +254,16 @@ public final class HttpClient implements AutoCloseable {
         N.checkArgument(netUrl != null || Strings.isNotEmpty(url), "url cannot be null or empty");
 
         final URL validatedNetUrl = netUrl == null ? createNetUrl(url) : netUrl;
-        checkSupportedProtocol(validatedNetUrl);
-
-        final String validatedUrl = Strings.isEmpty(url) ? validatedNetUrl.toString() : url;
-
         if (netUrl != null) {
+            checkSupportedProtocol(netUrl);
+
             // A URL accepted by java.net.URL is not necessarily valid URI syntax (a space in the
             // path, for example). Appending query parameters re-parses the URL through URI, so
             // accepting such a URL used to defer the failure to the first request that carried query
             // parameters. Reject it up front instead; the URL is never silently re-encoded, which
             // could change what it addresses. The string form needs no check here: createNetUrl(..)
             // has already parsed exactly this string through URI.
-            checkValidUriSyntax(validatedUrl);
+            checkValidUriSyntax(netUrl.toString());
         }
 
         if ((maxConnection < 0) || (connectTimeoutInMillis < 0) || (readTimeoutInMillis < 0)) {
@@ -521,7 +502,8 @@ public final class HttpClient implements AutoCloseable {
      */
     public static HttpClient create(final String url, final int maxConnection, final long connectTimeoutInMillis, final long readTimeoutInMillis,
             final HttpSettings settings, final AtomicInteger sharedActiveConnectionCounter) throws IllegalArgumentException, UncheckedIOException {
-        return new HttpClient(url, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, settings, sharedActiveConnectionCounter, null);
+        final URL validatedNetUrl = checkConfiguration(null, url, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, sharedActiveConnectionCounter);
+        return new HttpClient(validatedNetUrl, url, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, settings, sharedActiveConnectionCounter, null);
     }
 
     /**
@@ -780,7 +762,8 @@ public final class HttpClient implements AutoCloseable {
      */
     public static HttpClient create(final URL url, final int maxConnection, final long connectTimeoutInMillis, final long readTimeoutInMillis,
             final HttpSettings settings, final AtomicInteger sharedActiveConnectionCounter) throws IllegalArgumentException {
-        return new HttpClient(url, null, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, settings, sharedActiveConnectionCounter, null);
+        final URL validatedNetUrl = checkConfiguration(url, null, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, sharedActiveConnectionCounter);
+        return new HttpClient(validatedNetUrl, null, maxConnection, connectTimeoutInMillis, readTimeoutInMillis, settings, sharedActiveConnectionCounter, null);
     }
 
     /**
@@ -1930,7 +1913,7 @@ public final class HttpClient implements AutoCloseable {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
         // Keep this first (openConnection checks again later): PATCH/CONNECT must fail with UnsupportedOperationException
         // before the content-format/encoding validation below can throw a misleading IllegalArgumentException instead.
-        checkSupportedMethod(httpMethod);
+        HttpRequest.checkSupportedMethod(httpMethod);
 
         // The payload is routed by HTTP method, not by argument type: body methods take it as a
         // request body, every other method appends it to the URL as query parameters. Previously
@@ -1954,115 +1937,31 @@ public final class HttpClient implements AutoCloseable {
         final HttpURLConnection connection = openConnection(httpMethod, queryParameters, settings, doOutput, true);
         final long sentRequestAtMillis = System.currentTimeMillis();
         InputStream is = null;
-        OutputStream os = null;
+        boolean aborted = false;
 
-        try { //NOSONAR
+        try {
             if (doOutput && connection.getDoOutput()) {
-                final boolean isRawText = request instanceof String || request instanceof Reader;
-                final boolean isRawBinary = request instanceof File || request instanceof byte[] || request instanceof InputStream;
-
-                // The Content-Type on the wire must describe the bytes that are actually written.
-                // With nothing declaring one, HttpURLConnection supplies its legacy
-                // "application/x-www-form-urlencoded" default while the body is serialized as JSON.
-                final String requestContentType = Strings.isEmpty(settingsContentType)
-                        ? defaultRequestContentType(requestContentFormat, isRawText, isRawBinary, requestCharset)
-                        : settingsContentType;
-
-                final boolean streamRequestBody = resolveFlag(settings == null ? null : settings.streamRequestBodyOrNull(), _settings.streamRequestBodyOrNull(),
-                        HttpSettings.DEFAULT_STREAM_REQUEST_BODY);
-                final boolean compressed = requestContentFormat != ContentFormat.KRYO && Strings.isNotEmpty(HttpUtil.getContentEncoding(requestContentFormat));
-
-                // Only materialize a String body as byte[] when fixed-length streaming can actually use its byte length;
-                // buffered and compressed paths stream directly through a pooled BufferedWriter.
-                final byte[] stringBytes = streamRequestBody && !compressed && request instanceof String str ? str.getBytes(requestCharset) : null;
-
-                if (streamRequestBody) {
-                    // Set the mode before getOutputStream connects. Compressed sizes and serialized/streamed
-                    // bodies are unknown without buffering or consuming them a second time.
-                    final long length = compressed ? -1
-                            : request instanceof File file ? file.length()
-                                    : request instanceof byte[] bytes ? bytes.length : stringBytes != null ? stringBytes.length : -1;
-
-                    if (length >= 0) {
-                        connection.setFixedLengthStreamingMode(length);
-                    } else {
-                        connection.setChunkedStreamingMode(8192);
-                    }
-                }
-
-                // A File body is opened before getOutputStream(): in streaming mode that call already sends the request
-                // headers, and with the Content-Length of a missing file (0) the request would be complete before the open fails.
-                try (InputStream fileInputStream = request instanceof File fileRequest ? IOUtil.newFileInputStream(fileRequest) : null) {
-                    os = HttpUtil.getOutputStream(connection, requestContentFormat, requestContentType, requestContentEncoding);
-
-                    if (fileInputStream != null) {
-                        IOUtil.write(fileInputStream, os);
-                    } else if (request instanceof InputStream inputStream) {
-                        IOUtil.write(inputStream, os);
-                    } else if (request instanceof Reader reader) {
-                        writeEncodedRequestBody(bw -> IOUtil.write(reader, bw), requestCharset, os);
-                    } else {
-                        if (stringBytes != null) {
-                            IOUtil.write(stringBytes, os);
-                        } else if (request instanceof String str) {
-                            writeEncodedRequestBody(bw -> bw.write(str), requestCharset, os);
-                        } else if (request instanceof byte[] bytes) {
-                            IOUtil.write(bytes, os);
-                        } else {
-                            // For compression-only formats (GZIP/LZ4/SNAPPY) paired with a Content-Type that has no
-                            // compressed ContentFormat enum (e.g. FORM_URL_ENCODED or KRYO), derive the media serializer
-                            // from requestContentType so the serialized bytes match the wire Content-Type header.
-                            ContentFormat serializationFormat = requestContentFormat;
-                            if (requestContentFormat != ContentFormat.KRYO && Strings.isEmpty(HttpUtil.getContentType(requestContentFormat))) {
-                                final ContentFormat mediaFormat = HttpUtil.getContentFormat(requestContentType, null);
-                                if (mediaFormat != ContentFormat.NONE) {
-                                    serializationFormat = mediaFormat;
-                                }
-                            }
-
-                            if (serializationFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
-                                HttpUtil.kryoParser.serialize(request, os);
-                            } else if (serializationFormat == ContentFormat.FORM_URL_ENCODED) {
-                                writeEncodedRequestBody(bw -> URLEncodedUtil.encode(request, requestCharset, bw), requestCharset, os);
-                            } else {
-                                final ContentFormat parserFormat = serializationFormat;
-                                writeEncodedRequestBody(bw -> HttpUtil.getParser(parserFormat).serialize(request, bw), requestCharset, os);
-                            }
-                        }
-                    }
-
-                    HttpUtil.flush(os);
-                    // Finish and close the request/compression stream before getResponseCode() closes the underlying
-                    // JDK stream and waits on the network: this releases codec buffers immediately and prevents
-                    // encoders such as Snappy from flushing into a closed stream in the outer finally block.
-                    os.close();
-                    os = null;
-                } catch (final IOException | RuntimeException | Error e) {
-                    if (streamRequestBody || os != null) {
-                        // In streaming mode, disconnect before closing so a truncated body is not terminated as complete;
-                        // in default buffered mode, getOutputStream() has already connected/dequeued a TCP/TLS socket
-                        // that closing PosterOutputStream alone will not release, so disconnect to prevent a socket leak.
-                        abortRequestBody(connection, os);
-                        os = null;
-                    }
-
-                    throw e;
+                try {
+                    writeRequest(connection, request, settings, requestCharset, requestContentFormat, settingsContentType, requestContentEncoding);
+                } catch (final IOException | RuntimeException | Error failure) {
+                    // writeRequest already aborted the connection on any request-phase failure; avoid double disconnect.
+                    aborted = true;
+                    throw failure;
                 }
             }
 
             final int statusCode = connection.getResponseCode();
             final Map<String, List<String>> respHeaders = connection.getHeaderFields();
-            final Charset respCharset = HttpUtil.getResponseCharset(respHeaders, requestCharset);
-            final ContentFormat respContentFormat = HttpUtil.getResponseContentFormat(respHeaders, requestContentFormat);
+            final String respContentType = HttpUtil.getContentType(respHeaders);
             final String respContentEncoding = HttpUtil.getContentEncoding(respHeaders);
+            final Charset respCharset = HttpUtil.getCharset(respContentType, requestCharset);
+            final ContentFormat respContentFormat = HttpUtil.getResponseContentFormat(respContentType, respContentEncoding, requestContentFormat);
             // Media types without a compressed ContentFormat enum (FORM_URL_ENCODED, KRYO) return NONE
             // when paired with gzip/br/snappy/lz4; resolve decompression and payload format separately.
-            final ContentFormat respDecompressionFormat = respContentFormat == ContentFormat.NONE && Strings.isNotEmpty(respContentEncoding)
-                    ? HttpUtil.getContentFormat(null, respContentEncoding)
-                    : respContentFormat;
+            final ContentFormat respDecompressionFormat;
             final ContentFormat respMediaFormat;
             if (respContentFormat == ContentFormat.NONE && Strings.isNotEmpty(respContentEncoding)) {
-                final String respContentType = HttpUtil.getContentType(respHeaders);
+                respDecompressionFormat = HttpUtil.getContentFormat(null, respContentEncoding);
                 // Fix (review 2026-11-26): a KRYO request has no settings Content-Type (KRYO.contentType() is ""), so a
                 // compressed reply without Content-Type fell back to the JSON parser; use the request's Kryo media type
                 // as HttpUtil.getResponseContentFormat and OkHttpRequest do.
@@ -2071,27 +1970,12 @@ public final class HttpClient implements AutoCloseable {
                         : settingsContentType;
                 respMediaFormat = HttpUtil.getContentFormat(Strings.isEmpty(respContentType) ? fallbackContentType : respContentType, null);
             } else {
+                respDecompressionFormat = respContentFormat;
                 respMediaFormat = respContentFormat;
             }
 
-            if (!HttpUtil.isSuccessfulResponseCode(statusCode) && (resultClass == null || !resultClass.equals(HttpResponse.class))) {
-                String errorBody = Strings.EMPTY;
-                try {
-                    if (HttpUtil.hasResponseBody(httpMethod.name(), statusCode)) {
-                        is = connection.getErrorStream();
-                        if (is == null) {
-                            is = connection.getInputStream();
-                        }
-                        // Keep the raw stream in 'is' until wrapping succeeds, so the outer finally
-                        // still closes it if a malformed compression header prevents construction.
-                        is = HttpUtil.wrapInputStream(is, respDecompressionFormat);
-                        errorBody = readBoundedErrorBody(is, respCharset);
-                    }
-                } catch (final IOException | RuntimeException e) {
-                    // Once a non-success status is known, body acquisition/decoding failures must
-                    // not replace its diagnostics. Successful and raw-response reads stay strict.
-                }
-                throw new HttpResponseException(connection.getURL().toString(), statusCode, connection.getResponseMessage(), respHeaders, errorBody);
+            if (!HttpUtil.isSuccessfulResponseCode(statusCode) && resultClass != HttpResponse.class) {
+                throw readErrorResponse(connection, httpMethod, statusCode, respHeaders, respDecompressionFormat, respCharset);
             }
 
             // HEAD and these status codes have no response body, even when representation headers
@@ -2143,93 +2027,166 @@ public final class HttpClient implements AutoCloseable {
                 }
 
                 return null;
+            } else if (resultClass == HttpResponse.class) {
+                return (T) HttpResponse.withOwnedBody(connection.getURL().toString(), sentRequestAtMillis, System.currentTimeMillis(), statusCode,
+                        connection.getResponseMessage(), respHeaders, IOUtil.readAllBytes(is), respMediaFormat, respCharset);
             } else {
-                if (resultClass.equals(HttpResponse.class)) {
-                    return (T) HttpResponse.withOwnedBody(connection.getURL().toString(), sentRequestAtMillis, System.currentTimeMillis(), statusCode,
-                            connection.getResponseMessage(), respHeaders, IOUtil.readAllBytes(is), respMediaFormat, respCharset);
+                return HttpResponse.readBody(is, respMediaFormat, respCharset, resultClass);
+            }
+        } catch (final IOException | RuntimeException | Error failure) {
+            if (is != null) {
+                HttpUtil.closeOnFailure(is, failure);
+                is = null;
+            } else if (!aborted && !(failure instanceof HttpResponseException)) {
+                // Any failure before a response stream is obtained (e.g., connection.getDoOutput() or
+                // status/header reads) must disconnect the connection. Failures inside writeRequest were
+                // already aborted, and normal HTTP errors release their own stream for keep-alive.
+                HttpUtil.abortRequestBody(connection, null, failure);
+            }
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            } else if (failure instanceof Error error) {
+                throw error;
+            }
+            throw new UncheckedIOException((IOException) failure);
+        } finally {
+            try {
+                IOUtil.closeQuietly(is);
+            } finally {
+                _activeConnectionCounter.decrementAndGet();
+            }
+        }
+    }
+
+    private static HttpResponseException readErrorResponse(final HttpURLConnection connection, final HttpMethod method, final int statusCode,
+            final Map<String, List<String>> headers, final ContentFormat format, final Charset charset) {
+        String message = null;
+        Throwable messageFailure = null;
+        try {
+            message = connection.getResponseMessage();
+        } catch (final IOException | RuntimeException e) {
+            // A reason phrase is optional. Its absence must not replace a known HTTP status.
+            messageFailure = e;
+        }
+
+        final HttpResponseException failure = HttpUtil.readErrorResponse(connection.getURL().toString(), statusCode, message, headers,
+                HttpUtil.hasResponseBody(method.name(), statusCode) ? () -> {
+                    final InputStream error = connection.getErrorStream();
+                    // On JDK HttpURLConnection, a bodyless 4xx/5xx legitimately returns null from getErrorStream()
+                    // while getInputStream() always throws FileNotFoundException/IOException; only fall back to
+                    // getInputStream() for statuses < 400 (such as unfollowed 3xx responses).
+                    return error != null || statusCode >= 400 ? error : connection.getInputStream();
+                } : null, format, charset);
+        if (messageFailure != null) {
+            failure.addSuppressed(messageFailure);
+        }
+        return failure;
+    }
+
+    private void writeRequest(final HttpURLConnection connection, final Object request, final HttpSettings settings, final Charset requestCharset,
+            final ContentFormat requestContentFormat, final String settingsContentType, final String requestContentEncoding) throws IOException {
+        writeRequest(connection, request, settings, requestCharset, requestContentFormat, settingsContentType, requestContentEncoding,
+                IOUtil::newFileInputStream);
+    }
+
+    // Package-private for testing file-stream failure paths (e.g., fileInputStream.close() throwing).
+    void writeRequest(final HttpURLConnection connection, final Object request, final HttpSettings settings, final Charset requestCharset,
+            final ContentFormat requestContentFormat, final String settingsContentType, final String requestContentEncoding,
+            final Function<File, InputStream> fileInputStreamOpener) throws IOException {
+        OutputStream os = null;
+
+        try {
+            final boolean isRawText = request instanceof String || request instanceof Reader;
+            final boolean isRawBinary = request instanceof File || request instanceof byte[] || request instanceof InputStream;
+
+            // The Content-Type on the wire must describe the bytes that are actually written.
+            // With nothing declaring one, HttpURLConnection supplies its legacy
+            // "application/x-www-form-urlencoded" default while the body is serialized as JSON.
+            final String requestContentType = Strings.isEmpty(settingsContentType)
+                    ? defaultRequestContentType(requestContentFormat, isRawText, isRawBinary, requestCharset)
+                    : settingsContentType;
+
+            final boolean streamRequestBody = resolveFlag(settings == null ? null : settings.streamRequestBodyOrNull(), _settings.streamRequestBodyOrNull(),
+                    HttpSettings.DEFAULT_STREAM_REQUEST_BODY);
+            final boolean compressed = requestContentFormat != ContentFormat.KRYO && Strings.isNotEmpty(HttpUtil.getContentEncoding(requestContentFormat));
+
+            // Only materialize a String body as byte[] when fixed-length streaming can actually use its byte length;
+            // buffered and compressed paths stream directly through a pooled BufferedWriter.
+            final byte[] stringBytes = streamRequestBody && !compressed && request instanceof String str ? str.getBytes(requestCharset) : null;
+
+            if (streamRequestBody) {
+                // Set the mode before getOutputStream connects. Compressed sizes and serialized/streamed
+                // bodies are unknown without buffering or consuming them a second time.
+                final long length = compressed ? -1
+                        : request instanceof File file ? file.length()
+                                : request instanceof byte[] bytes ? bytes.length : stringBytes != null ? stringBytes.length : -1;
+
+                if (length >= 0) {
+                    connection.setFixedLengthStreamingMode(length);
                 } else {
-                    if (resultClass.equals(String.class)) {
-                        return (T) IOUtil.readAllToString(is, respCharset);
-                    } else if (byte[].class.equals(resultClass)) {
-                        return (T) IOUtil.readAllBytes(is);
-                    } else {
-                        if (respMediaFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
-                            // Peek one byte so an empty stream (e.g. 204/HEAD or empty 200) returns the type's
-                            // default value instead of failing inside Kryo's stream deserializer, matching HttpResponse.body(...).
-                            final PushbackInputStream pb = new PushbackInputStream(is, 1);
-                            final int firstByte = pb.read();
+                    connection.setChunkedStreamingMode(8192);
+                }
+            }
 
-                            if (firstByte < 0) {
-                                return N.defaultValueOf(resultClass);
-                            }
+            // A File body is opened before getOutputStream(): in streaming mode that call already sends the request
+            // headers, and with the Content-Length of a missing file (0) the request would be complete before the open fails.
+            // Close the file stream before flushing/closing os so a file close failure aborts before completing the request.
+            try (InputStream fileInputStream = request instanceof File fileRequest ? fileInputStreamOpener.apply(fileRequest) : null) {
+                HttpUtil.setOutputRequestProperties(connection, requestContentFormat, requestContentType, requestContentEncoding);
+                // Keep the raw stream in os until wrapping succeeds so a wrapOutputStream failure
+                // disconnects the connection and closes the raw stream in the catch below.
+                os = connection.getOutputStream();
+                os = HttpUtil.wrapOutputStream(os, requestContentFormat);
 
-                            pb.unread(firstByte);
-                            return HttpUtil.kryoParser.deserialize(pb, resultClass);
-                        } else if (respMediaFormat == ContentFormat.FORM_URL_ENCODED) {
-                            return URLEncodedUtil.decode(IOUtil.readAllToString(is, respCharset), respCharset, resultClass);
-                        } else if (HttpResponse.isUntypedFormat(respMediaFormat) && !Beans.isBeanClass(resultClass) && !Map.class.isAssignableFrom(resultClass)
-                                && !HttpResponse.isArrayOrCollection(resultClass)) {
-                            return HttpResponse.decodeUntypedBody(IOUtil.readAllToString(is, respCharset), respMediaFormat, resultClass);
-                        } else {
-                            final var parser = HttpUtil.getParser(respMediaFormat);
-                            // Peek one byte so an empty stream (e.g. 204/HEAD or empty 200) delegates to deserialize("", resultClass)
-                            // rather than Reader-based XML/JSON deserializers, which fail on empty streams instead of returning defaults.
-                            final PushbackInputStream pb = new PushbackInputStream(is, 1);
-                            final int firstByte = pb.read();
-
-                            if (firstByte < 0) {
-                                return parser.deserialize(Strings.EMPTY, resultClass);
-                            }
-
-                            pb.unread(firstByte);
-                            final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(pb, respCharset));
-
-                            try {
-                                return parser.deserialize(br, resultClass);
-                            } finally {
-                                Objectory.recycle(br);
-                            }
+                if (fileInputStream != null) {
+                    IOUtil.write(fileInputStream, os);
+                } else if (request instanceof InputStream inputStream) {
+                    IOUtil.write(inputStream, os);
+                } else if (request instanceof Reader reader) {
+                    writeEncodedRequestBody(bw -> IOUtil.write(reader, bw), requestCharset, os);
+                } else if (stringBytes != null) {
+                    IOUtil.write(stringBytes, os);
+                } else if (request instanceof String str) {
+                    writeEncodedRequestBody(bw -> bw.write(str), requestCharset, os);
+                } else if (request instanceof byte[] bytes) {
+                    IOUtil.write(bytes, os);
+                } else {
+                    // For compression-only formats (GZIP/LZ4/SNAPPY) paired with a Content-Type that has no
+                    // compressed ContentFormat enum (e.g. FORM_URL_ENCODED or KRYO), derive the media serializer
+                    // from requestContentType so the serialized bytes match the wire Content-Type header.
+                    ContentFormat serializationFormat = requestContentFormat;
+                    if (requestContentFormat != ContentFormat.KRYO && Strings.isEmpty(HttpUtil.getContentType(requestContentFormat))) {
+                        final ContentFormat mediaFormat = HttpUtil.getContentFormat(requestContentType, null);
+                        if (mediaFormat != ContentFormat.NONE) {
+                            serializationFormat = mediaFormat;
                         }
+                    }
+
+                    if (serializationFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
+                        HttpUtil.kryoParser.serialize(request, os);
+                    } else if (serializationFormat == ContentFormat.FORM_URL_ENCODED) {
+                        writeEncodedRequestBody(bw -> URLEncodedUtil.encode(request, requestCharset, bw), requestCharset, os);
+                    } else {
+                        final ContentFormat parserFormat = serializationFormat;
+                        writeEncodedRequestBody(bw -> HttpUtil.getParser(parserFormat).serialize(request, bw), requestCharset, os);
                     }
                 }
             }
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            close(os, is, connection);
-        }
-    }
 
-    /**
-     * Reads at most {@link HttpUtil#MAX_ERROR_BODY_SIZE} bytes of an error response body.
-     *
-     * @param is the (already decompressed) error body stream
-     * @param charset the charset to decode the captured bytes with
-     * @return the decoded prefix of the error body; never {@code null}, empty if it cannot be read.
-     *         The cut is made on a byte boundary, so a multi-byte character straddling the limit is
-     *         decoded as a replacement character
-     */
-    private static String readBoundedErrorBody(final InputStream is, final Charset charset) {
-        try {
-            return new String(is.readNBytes(HttpUtil.MAX_ERROR_BODY_SIZE), charset);
-        } catch (final IOException | RuntimeException e) {
-            // The status code is what matters here; a failure to read the error body must never
-            // replace the HttpResponseException that is about to be thrown.
-            return Strings.EMPTY;
-        }
-    }
-
-    // Disconnecting closes the socket so a streamed body cannot terminate as complete and a buffered
-    // connection's live socket does not leak; closing os afterwards releases encoder buffers.
-    private static void abortRequestBody(final HttpURLConnection connection, final OutputStream os) {
-        connection.disconnect();
-
-        if (os != null) {
-            try {
-                os.close();
-            } catch (final Exception e) {
-                // ignore
-            }
+            HttpUtil.flush(os);
+            // Finish and close the request/compression stream before getResponseCode() closes the underlying
+            // JDK stream and waits on the network: this releases codec buffers immediately and prevents
+            // encoders such as Snappy from flushing into a closed stream in the outer finally block.
+            // Clear os before closing so a close failure aborts/disconnects without double-closing os.
+            final OutputStream toClose = os;
+            os = null;
+            toClose.close();
+        } catch (final IOException | RuntimeException | Error e) {
+            // Abort on every request-phase failure (pre-getOutputStream setup, missing file, encoder failure,
+            // write/flush/close, or fileInputStream.close()) so neither a live socket nor resources held by
+            // a custom URLStreamHandler can leak.
+            HttpUtil.abortRequestBody(connection, os, e);
+            throw e;
         }
     }
 
@@ -2507,25 +2464,6 @@ public final class HttpClient implements AutoCloseable {
     }
 
     /**
-     * Rejects the HTTP methods {@link HttpURLConnection} cannot issue at all. Without this guard they reach
-     * {@link HttpURLConnection#setRequestMethod(String)}, whose {@code java.net.ProtocolException} is wrapped
-     * into an {@link UncheckedIOException} and reads like an I/O failure rather than the documented
-     * limitation it is. {@link HttpRequest} applies the same guard - with the same message - to PATCH at its
-     * own entry points, so both routes report the same exception; CONNECT is caught only here, which is why
-     * this check sits on the shared choke point every request funnels through rather than in the builders.
-     *
-     * @param httpMethod the HTTP method to evaluate
-     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}
-     */
-    private static void checkSupportedMethod(final HttpMethod httpMethod) throws UnsupportedOperationException {
-        if (httpMethod == HttpMethod.PATCH || httpMethod == HttpMethod.CONNECT) {
-            throw new UnsupportedOperationException(
-                    "HttpMethod." + httpMethod.name() + " is not supported by the underlying java.net.HttpURLConnection; see HttpMethod#PATCH for workarounds");
-        }
-    }
-
-    /**
      * Opens a new HTTP connection with the specified method and settings.
      * This method is primarily for advanced use cases where direct control over the connection is needed.
      * The returned connection is caller-managed and does not count against this client's in-flight
@@ -2611,7 +2549,7 @@ public final class HttpClient implements AutoCloseable {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
         // Validated before the in-flight slot is taken, so a method this client can never issue or a
         // malformed query parameter costs neither a slot nor a socket.
-        checkSupportedMethod(httpMethod);
+        HttpRequest.checkSupportedMethod(httpMethod);
 
         URL netURL = _netURL;
 
@@ -2621,7 +2559,11 @@ public final class HttpClient implements AutoCloseable {
                 // library default, which is UTF-8 as well, not the JVM platform charset.
                 final String encodedUrl = URLEncodedUtil.encode(_url, queryParameters, HttpUtil.DEFAULT_CHARSET);
                 if (!encodedUrl.equals(_url)) {
-                    netURL = URI.create(encodedUrl).toURL();
+                    // URI.toURL() selects the global handler and loses a custom handler on the base URL.
+                    // Validate the URI first, then resolve against the original URL to inherit its handler.
+                    @SuppressWarnings("deprecation")
+                    final URL resolved = new URL(_netURL, URI.create(encodedUrl).toString());
+                    netURL = resolved;
                 }
             } catch (final MalformedURLException e) {
                 throw new UncheckedIOException(e);
@@ -2642,7 +2584,6 @@ public final class HttpClient implements AutoCloseable {
         }
 
         HttpURLConnection connection = null;
-        boolean success = false;
 
         try {
 
@@ -2699,14 +2640,24 @@ public final class HttpClient implements AutoCloseable {
 
             connection.setRequestMethod(httpMethod.name());
 
-            success = true;
             return connection;
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            if (trackConnectionLimit && !success) {
+        } catch (final IOException | RuntimeException | Error e) {
+            // Setup may fail after a custom URL handler acquires resources. No caller receives this connection.
+            if (connection != null) {
+                HttpUtil.abortRequestBody(connection, null, e);
+            }
+
+            if (trackConnectionLimit) {
                 _activeConnectionCounter.decrementAndGet();
             }
+
+            if (e instanceof RuntimeException runtime) {
+                throw runtime;
+            } else if (e instanceof Error error) {
+                throw error;
+            }
+
+            throw new UncheckedIOException((IOException) e);
         }
     }
 
@@ -2760,10 +2711,7 @@ public final class HttpClient implements AutoCloseable {
         if (headers != null) {
             for (final Map.Entry<String, Object> entry : headers.map.entrySet()) {
                 final String headerName = entry.getKey();
-                // lazy set content-encoding
-                // because if content-encoding(lz4/snappy/kryo...) is set but no parameter/result write to OutputStream,
-                // error may happen when read the input stream in sever side.
-
+                // A bodyless request must not advertise a coding for bytes that will never be sent.
                 if (Names.CONTENT_ENCODING.equalsIgnoreCase(headerName) && !connection.getDoOutput()) {
                     continue;
                 }
@@ -2771,26 +2719,6 @@ public final class HttpClient implements AutoCloseable {
                 connection.setRequestProperty(headerName, HttpHeaders.valueOf(headerName, entry.getValue()));
             }
         }
-    }
-
-    /**
-     * Closes request/response streams and releases this request's slot in the in-flight counter.
-     *
-     * @param os the request output stream to close
-     * @param is the response input stream to close
-     * @param connection the connection associated with the completed request
-     */
-    void close(final OutputStream os, final InputStream is, final HttpURLConnection connection) { //NOSONAR
-        try {
-            IOUtil.closeQuietly(os);
-            IOUtil.closeQuietly(is);
-        } finally {
-            if (connection != null) {
-                _activeConnectionCounter.decrementAndGet();
-            }
-        }
-
-        // connection.disconnect();
     }
 
     /**
@@ -3471,7 +3399,8 @@ public final class HttpClient implements AutoCloseable {
      */
     public <T> ContinuableFuture<T> asyncExecute(final HttpMethod httpMethod, final Object request, final HttpSettings settings, final Class<T> resultClass)
             throws RejectedExecutionException {
-        final Callable<T> cmd = () -> execute(httpMethod, request, settings, resultClass);
+        final HttpSettings submitted = snapshot(settings);
+        final Callable<T> cmd = () -> execute(httpMethod, request, submitted, resultClass);
 
         return _asyncExecutor.execute(cmd);
     }
@@ -3501,8 +3430,9 @@ public final class HttpClient implements AutoCloseable {
      */
     public ContinuableFuture<Void> asyncExecute(final HttpMethod httpMethod, final Object request, final HttpSettings settings, final File output)
             throws RejectedExecutionException {
+        final HttpSettings submitted = snapshot(settings);
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, request, settings, output);
+            execute(httpMethod, request, submitted, output);
 
             return null;
         };
@@ -3535,8 +3465,9 @@ public final class HttpClient implements AutoCloseable {
      */
     public ContinuableFuture<Void> asyncExecute(final HttpMethod httpMethod, final Object request, final HttpSettings settings, final OutputStream output)
             throws RejectedExecutionException {
+        final HttpSettings submitted = snapshot(settings);
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, request, settings, output);
+            execute(httpMethod, request, submitted, output);
 
             return null;
         };
@@ -3568,8 +3499,9 @@ public final class HttpClient implements AutoCloseable {
      */
     public ContinuableFuture<Void> asyncExecute(final HttpMethod httpMethod, final Object request, final HttpSettings settings, final Writer output)
             throws RejectedExecutionException {
+        final HttpSettings submitted = snapshot(settings);
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, request, settings, output);
+            execute(httpMethod, request, submitted, output);
 
             return null;
         };

@@ -128,9 +128,10 @@ public class DeepReview20261127G24Test extends TestBase {
         assertEquals(expected, LongStream.of(a).average().get(), 0d);
         assertEquals(expected, LongStream.of(LongIterator.of(a)).average().get(), 0d);
 
-        // Without a partial overflow (other order) both convert the long total first and still agree with each other.
+        // Reordering the same values avoids the partial overflow and must leave the mean unchanged.
         final long[] b = { a[0], a[2], a[1] };
-        assertEquals(LongStream.of(b).average().get(), LongStream.of(LongIterator.of(b)).average().get(), 0d);
+        assertEquals(expected, LongStream.of(b).average().get(), 0d);
+        assertEquals(expected, LongStream.of(LongIterator.of(b)).average().get(), 0d);
     }
 
     @Test
@@ -162,10 +163,10 @@ public class DeepReview20261127G24Test extends TestBase {
 
             if (partialSumOverflows(a)) {
                 overflowCases++;
-                assertEquals(referenceMean(a), LongStream.of(LongIterator.of(a)).average().get(), 0d, () -> Arrays.toString(a));
             }
 
             final double fromArray = LongStream.of(a).average().get();
+            assertEquals(referenceMean(a), fromArray, 0d, () -> Arrays.toString(a));
             assertEquals(fromArray, LongStream.of(LongIterator.of(a)).average().get(), 0d, () -> Arrays.toString(a));
             assertEquals(fromArray, LongStream.of(a).map(v -> v).average().get(), 0d, () -> Arrays.toString(a));
         }

@@ -31,7 +31,7 @@ import com.landawn.abacus.util.cs;
  * {@code >}, {@code >=} operators, i.e. IEEE&nbsp;754 ordering: {@code NaN} satisfies none of them and
  * {@code -0.0f} is treated as equal to {@code 0.0f}. The equality-based predicates ({@link #IS_ZERO},
  * {@link #NOT_ZERO}, {@link #equal(float)}, {@link #notEqual(float)}) and {@link #between(float, float)}
- * instead use {@link N#equals(float, float)} / {@link N#compare(float, float)} (total ordering), which
+ * instead use {@link N#equals(float, float) N.equals(float, float)} / {@link N#compare(float, float) N.compare(float, float)} (total ordering), which
  * treats {@code NaN} as equal to itself and distinguishes {@code -0.0f} from {@code 0.0f}. This split is
  * intentional: relational tests follow intuitive numeric ordering, while equality tests follow the library's
  * {@code equals}/{@code compare} contract. As a consequence, {@code between(min, max)} is not strictly
@@ -67,12 +67,12 @@ public interface FloatPredicate extends Throwables.FloatPredicate<RuntimeExcepti
     FloatPredicate ALWAYS_FALSE = value -> false;
     /**
      * A predicate that tests if the float value is equal to zero.
-     * Uses {@link N#equals(float, float)} for total-ordering equality (see class documentation).
+     * Uses {@link N#equals(float, float) N.equals(float, float)} for total-ordering equality (see class documentation).
      */
     FloatPredicate IS_ZERO = value -> N.equals(value, 0);
     /**
      * A predicate that tests if the float value is not equal to zero.
-     * Uses {@link N#compare(float, float)} for total-ordering comparison (see class documentation).
+     * Uses {@link N#compare(float, float) N.compare(float, float)} for total-ordering comparison (see class documentation).
      */
     FloatPredicate NOT_ZERO = value -> N.compare(value, 0) != 0;
     /**
@@ -204,7 +204,7 @@ public interface FloatPredicate extends Throwables.FloatPredicate<RuntimeExcepti
 
     /**
      * Returns a predicate that tests if the float value is equal to the target value.
-     * Uses {@link N#equals(float, float)} for total-ordering equality (see class documentation).
+     * Uses {@link N#equals(float, float) N.equals(float, float)} for total-ordering equality (see class documentation).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -221,7 +221,7 @@ public interface FloatPredicate extends Throwables.FloatPredicate<RuntimeExcepti
 
     /**
      * Returns a predicate that tests if the float value is not equal to the target value.
-     * Uses {@link N#compare(float, float)} for total-ordering comparison (see class documentation).
+     * Uses {@link N#compare(float, float) N.compare(float, float)} for total-ordering comparison (see class documentation).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -303,7 +303,7 @@ public interface FloatPredicate extends Throwables.FloatPredicate<RuntimeExcepti
     /**
      * Returns a predicate that tests if the float value is strictly between the specified bounds.
      * The test is exclusive, meaning the value must be greater than {@code minValue} and
-     * less than {@code maxValue}. Uses {@link N#compare(float, float)} for total-ordering
+     * less than {@code maxValue}. Uses {@link N#compare(float, float) N.compare(float, float)} for total-ordering
      * comparison (see class documentation).
      *
      * <p><b>Usage Examples:</b></p>

@@ -8,7 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.AbstractCollection;
 import java.util.ArrayDeque;
@@ -23,12 +25,14 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -40,6 +44,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.BooleanList;
 import com.landawn.abacus.util.CharList;
@@ -63,6 +68,97 @@ import com.landawn.abacus.util.stream.StreamBase.LocalArrayDeque;
 import com.landawn.abacus.util.stream.StreamBase.LocalRunnable;
 
 public class StreamBaseTest extends TestBase {
+
+    @Test
+    public void iteratorDiagnosticsUseTheSharedStreamLoggerAndPreserveCloseOwnership() {
+        final AtomicInteger closes = new AtomicInteger();
+        try (Stream<Integer> stream = Stream.of(1).onClose(closes::incrementAndGet)) {
+            assertEquals(1, stream.iterator().next());
+            assertEquals(0, closes.get());
+            assertSame(LoggerFactory.getLogger(StreamBase.class), StreamBase.logger());
+        }
+        assertEquals(1, closes.get());
+    }
+
+    @Test
+    public void borrowedQueueCanObserveItsOwnValuesLaterInTheSameSource() {
+        final AtomicReference<Object> previousOffer = new AtomicReference<>();
+        final ArrayBlockingQueue<Object> queue = new ArrayBlockingQueue<>(8) {
+            @Override
+            public boolean offer(final Object item) {
+                previousOffer.set(item);
+                return super.offer(item);
+            }
+        };
+        final List<Object> input = new ArrayList<>();
+        final List<Object> output = Stream.of(1, 2, 3, 4).map(i -> {
+            final Object value = previousOffer.get();
+            input.add(value);
+            return value;
+        }).buffered(queue).toList();
+
+        assertNull(output.get(0));
+        assertEquals(4, output.size());
+        for (int i = 1; i < output.size(); i++) {
+            Assertions.assertNotNull(input.get(i));
+            assertSame(input.get(i), output.get(i));
+        }
+    }
+
+    @Test
+    public void borrowedQueueMarkersAreOrdinaryDataInLaterStreams() {
+        final AtomicReference<Object> observed = new AtomicReference<>();
+        final ArrayBlockingQueue<Object> queue = new ArrayBlockingQueue<>(8) {
+            @Override
+            public boolean offer(final Object item) {
+                observed.compareAndSet(null, item);
+                return super.offer(item);
+            }
+        };
+        assertEquals(Collections.singletonList(null), Stream.of(new Object[] { null }).buffered(queue).toList());
+        final Object value = observed.get();
+        Assertions.assertNotNull(value);
+
+        final Object[] input = { null, value, null, value };
+        final List<Object> expected = Arrays.asList(null, value);
+        assertEquals(expected, Stream.of(input).distinct().toList());
+        assertEquals(expected, Stream.of(Arrays.asList(input).iterator()).distinct().toList());
+        assertEquals(expected, Stream.of(input).distinctBy(x -> x).toList());
+        assertEquals(expected, Stream.of(Arrays.asList(input).iterator()).distinctBy(x -> x).toList());
+        assertEquals(2, Stream.of(input).parallel(2).distinctBy(x -> x).count());
+        assertEquals(2, Stream.of(Arrays.asList(input).iterator()).parallel(2).distinctBy(x -> x).count());
+        assertEquals(Arrays.asList(input), Stream.of(input).buffered(queue).toList());
+        assertEquals(Arrays.asList(input), Stream.of(input).filter(x -> true).toList());
+        assertEquals(Arrays.asList(input), Stream.of(Arrays.asList(input).iterator()).buffered(4).toList());
+    }
+
+    @Test
+    public void sharedWorkersDoNotInheritRequestState() throws Exception {
+        final ThreadPoolExecutor pool = (ThreadPoolExecutor) StreamBase.DEFAULT_ASYNC_EXECUTOR.getExecutor();
+        final AtomicInteger copies = new AtomicInteger();
+        final InheritableThreadLocal<String> context = new InheritableThreadLocal<>() {
+            @Override
+            protected String childValue(final String value) {
+                copies.incrementAndGet();
+                return value;
+            }
+        };
+        final AtomicReference<String> observed = new AtomicReference<>();
+        context.set("first request");
+        try {
+            // Exercise the actual factory even when the shared pool already has idle workers.
+            final Thread worker = pool.getThreadFactory().newThread(() -> observed.set(context.get()));
+            assertTrue(worker.isDaemon());
+            assertTrue(worker.getName().startsWith("abacus-stream-"));
+            worker.start();
+            worker.join(5_000);
+            assertFalse(worker.isAlive());
+            assertEquals(0, copies.get());
+            assertNull(observed.get());
+        } finally {
+            context.remove();
+        }
+    }
 
     @Test
     public void testSkipAndLimitHonorsLongMaxValueForUnboundedSource() {
@@ -763,6 +859,30 @@ public class StreamBaseTest extends TestBase {
         Object[] array = StreamBase.toArray(list);
         Assertions.assertArrayEquals(new Object[] { "alpha", "beta" }, array);
         Assertions.assertEquals(2, array.length);
+        // Even reading .length inserts a String[] cast if the helper promises a generic array.
+        assertEquals(2, StreamBase.toArray(list).length);
+    }
+
+    @Test
+    void snapshotUsesTheActualLengthWhenTheSizeHintIsStale() {
+        final List<String> values = Arrays.asList("a", null, "b");
+        for (final int hint : new int[] { 0, 1, 6 }) {
+            final AbstractCollection<String> source = new AbstractCollection<>() {
+                @Override
+                public Iterator<String> iterator() {
+                    return values.iterator();
+                }
+
+                @Override
+                public int size() {
+                    return hint;
+                }
+            };
+            final Object[] snapshot = StreamBase.toArray(source);
+            Assertions.assertArrayEquals(values.toArray(), snapshot);
+            snapshot[0] = "changed";
+            assertEquals("a", values.get(0));
+        }
     }
 
     @Test
@@ -787,10 +907,9 @@ public class StreamBaseTest extends TestBase {
 
     @Test
     public void testToArray_Collection() {
-        // toArray(Collection) - uses ArrayList reflection path or fallback; actual runtime type is Object[]
         List<Integer> list = new ArrayList<>(Arrays.asList(1, 2, 3, 4, 5));
         Object[] result = StreamBase.toArray(list);
-        Assertions.assertNotNull(result);
+        assertEquals(Object[].class, result.getClass());
         Assertions.assertEquals(5, result.length);
     }
 
@@ -1247,6 +1366,40 @@ public class StreamBaseTest extends TestBase {
     }
 
     @Test
+    public void aDerivedCloseRunsInheritedAndLateHandlersOnceInOrder() {
+        final List<String> calls = new ArrayList<>();
+        final RuntimeException inherited = new RuntimeException("inherited");
+        final RuntimeException late = new RuntimeException("late");
+        final RuntimeException local = new RuntimeException("local");
+        final Stream<Integer> source = Stream.of(1).onClose(() -> {
+            calls.add("inherited");
+            throw inherited;
+        });
+        final Stream<Integer> parent = source.map(v -> v + 1);
+        final Stream<Integer> child = parent.filter(v -> true);
+        final Stream<Integer> sibling = parent.map(v -> v + 2);
+        source.onClose(() -> {
+            calls.add("source");
+            throw late;
+        });
+        parent.onClose(() -> calls.add("parent"));
+        child.onClose(() -> {
+            calls.add("child");
+            throw local;
+        });
+
+        assertSame(inherited, assertThrows(RuntimeException.class, child::close));
+        assertEquals(List.of(late, local), List.of(inherited.getSuppressed()));
+        assertTrue(source.isClosed());
+        assertTrue(parent.isClosed());
+        assertFalse(sibling.isClosed());
+        sibling.close();
+        parent.close();
+        source.close();
+        assertEquals(List.of("inherited", "source", "parent", "child"), calls);
+    }
+
+    @Test
     public void testClosingExplicitIteratorDerivedStreamsClosesEveryParentSpecialization() {
         final Stream<Integer> objectParent = createStream(1, 2, 3);
         objectParent.flatMap(Stream::of).close();
@@ -1380,6 +1533,54 @@ public class StreamBaseTest extends TestBase {
         });
 
         Assertions.assertThrows(RuntimeException.class, () -> StreamBase.closeIterators(iteratorsWithError));
+    }
+
+    @Test
+    public void concatenatedStreamsSuppressEachDistinctFailureOnce() {
+        for (int n : new int[] { 2, 3, 10 }) {
+            final IllegalStateException first = new IllegalStateException();
+            final IllegalArgumentException repeated = new IllegalArgumentException();
+            first.addSuppressed(repeated);
+            final List<Stream<Integer>> inputs = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                final RuntimeException failure = i == 0 ? first : repeated;
+                inputs.add(Stream.just(i).onClose(() -> {
+                    throw failure;
+                }));
+            }
+            final Stream<Integer> stream = n == 2 ? Stream.concat(inputs.get(0), inputs.get(1)) : Stream.concat(inputs);
+            assertSame(first, assertThrows(IllegalStateException.class, stream::close));
+            assertEquals(List.of(repeated), List.of(first.getSuppressed()));
+        }
+    }
+
+    @Test
+    public void closingManyIteratorsCombinesFailuresByIdentity() {
+        final IllegalStateException first = new IllegalStateException();
+        final IllegalArgumentException repeated = new IllegalArgumentException();
+        final IllegalArgumentException last = new IllegalArgumentException();
+        final List<IteratorEx<?>> inputs = new ArrayList<>();
+        for (final RuntimeException failure : List.of(first, repeated, repeated, first, last)) {
+            inputs.add(new IteratorEx<Integer>() {
+                @Override
+                public boolean hasNext() {
+                    return false;
+                }
+
+                @Override
+                public Integer next() {
+                    throw new NoSuchElementException();
+                }
+
+                @Override
+                public void closeResource() {
+                    throw failure;
+                }
+            });
+        }
+
+        assertSame(first, assertThrows(IllegalStateException.class, () -> StreamBase.closeIterators(inputs)));
+        assertEquals(List.of(repeated, last), List.of(first.getSuppressed()));
     }
 
     @Test
@@ -1784,25 +1985,25 @@ public class StreamBaseTest extends TestBase {
     public void testIterateAll() {
         List<Stream<Integer>> streams = Arrays.asList(Stream.of(1, 2, 3), Stream.of(4, 5, 6), Stream.of(7, 8, 9));
 
-        List<ObjIteratorEx<Integer>> iterators = StreamBase.iterateAll(streams);
-        Assertions.assertEquals(3, iterators.size());
+        final ObjIteratorEx<Integer>[] iterators = StreamBase.iterateAll(streams);
+        Assertions.assertEquals(3, iterators.length);
 
         for (int i = 0; i < 3; i++) {
-            Assertions.assertTrue(iterators.get(i).hasNext());
-            Assertions.assertEquals(i * 3 + 1, iterators.get(i).next());
+            Assertions.assertTrue(iterators[i].hasNext());
+            Assertions.assertEquals(i * 3 + 1, iterators[i].next());
         }
 
-        List<ObjIteratorEx<Integer>> emptyIterators = StreamBase.iterateAll(null);
-        Assertions.assertEquals(0, emptyIterators.size());
+        final ObjIteratorEx<Integer>[] emptyIterators = StreamBase.iterateAll(null);
+        Assertions.assertEquals(0, emptyIterators.length);
 
-        List<ObjIteratorEx<Integer>> emptyIterators2 = StreamBase.iterateAll(new ArrayList<>());
-        Assertions.assertEquals(0, emptyIterators2.size());
+        final ObjIteratorEx<Integer>[] emptyIterators2 = StreamBase.iterateAll(new ArrayList<>());
+        Assertions.assertEquals(0, emptyIterators2.length);
 
         List<Stream<Integer>> streamsWithNull = Arrays.asList(Stream.of(1, 2, 3), null, Stream.of(7, 8, 9));
 
-        List<ObjIteratorEx<Integer>> iteratorsWithNull = StreamBase.iterateAll(streamsWithNull);
-        Assertions.assertEquals(3, iteratorsWithNull.size());
-        Assertions.assertFalse(iteratorsWithNull.get(1).hasNext());
+        final ObjIteratorEx<Integer>[] iteratorsWithNull = StreamBase.iterateAll(streamsWithNull);
+        Assertions.assertEquals(3, iteratorsWithNull.length);
+        Assertions.assertFalse(iteratorsWithNull[1].hasNext());
     }
 
     @Test
@@ -1909,6 +2110,82 @@ public class StreamBaseTest extends TestBase {
             }
             Assertions.assertEquals(2, unopenedClosed.get());
         }
+    }
+
+    @Test
+    public void closingMaxWaitReleasesUnusedDefaultsAndCallbacks() throws ReflectiveOperationException {
+        final Object fallback = new Object();
+        final Supplier<Object> callback = Object::new;
+        assertReleasedOnClose(fallback, Stream.of(List.of(new Object()).iterator()).maxWait(Duration.ofSeconds(1), fallback));
+        assertReleasedOnClose(callback, Stream.of(List.of(new Object()).iterator()).maxWait(Duration.ofSeconds(1), callback));
+    }
+
+    @Test
+    public void closingBeforeDeferredTransferReleasesTheOriginalSource() throws ReflectiveOperationException {
+        final Stream<String> objects = Stream.just("object");
+        final IntStream ints = IntStream.of(1);
+        final LongStream longs = LongStream.of(2);
+        final DoubleStream doubles = DoubleStream.of(3);
+        final EntryStream<String, Integer> entries = EntryStream.of("entry", 4);
+
+        assertReleasedOnClose(objects, objects.transformViaJdkStream(s -> s, true));
+        assertReleasedOnClose(ints, ints.transformViaJdkStream(s -> s, true));
+        assertReleasedOnClose(longs, longs.transformViaJdkStream(s -> s, true));
+        assertReleasedOnClose(doubles, doubles.transformViaJdkStream(s -> s, true));
+        assertReleasedOnClose(entries, entries.transformViaStream(s -> s, true));
+    }
+
+    private static void assertReleasedOnClose(final Object source, final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> result) throws ReflectiveOperationException {
+        final Iterator<?> cursor = result.iterator();
+        try (result) {
+            assertTrue(capturesSource(cursor, source));
+        }
+        assertFalse(capturesSource(cursor, source), "A closed stage must release its unused inputs");
+        assertFalse(cursor.hasNext());
+    }
+
+    // Inspect iterator and factory references directly instead of depending on GC timing.
+    private static boolean capturesSource(final Object value, final Object source) throws ReflectiveOperationException {
+        if (value == source) {
+            return true;
+        }
+        if (value instanceof Holder<?> holder) {
+            return capturesSource(holder.value(), source);
+        }
+        if (value instanceof Supplier<?> || value instanceof IteratorEx<?>) {
+            for (final Field field : value.getClass().getDeclaredFields()) {
+                if (!Modifier.isStatic(field.getModifiers())) {
+                    field.setAccessible(true);
+                    if (capturesSource(field.get(value), source)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    @Test
+    public void closeDuringDeferredTransferClosesLateOutputAndKeepsTransferFailure() {
+        final AtomicInteger outputCloses = new AtomicInteger();
+        final AtomicReference<Stream<Integer>> result = new AtomicReference<>();
+        result.set(Stream.just(1).transformViaJdkStream(input -> {
+            result.get().close();
+            return java.util.stream.Stream.of(2).onClose(outputCloses::incrementAndGet);
+        }, true));
+
+        final Iterator<Integer> iterator = result.get().iteratorEx();
+        assertFalse(iterator.hasNext());
+        assertEquals(1, outputCloses.get());
+        result.get().close();
+        assertEquals(1, outputCloses.get());
+
+        final IllegalStateException failure = new IllegalStateException("transfer");
+        result.set(Stream.just(1).transformViaJdkStream(input -> {
+            result.get().close();
+            throw failure;
+        }, true));
+        assertSame(failure, assertThrows(IllegalStateException.class, result.get().iteratorEx()::hasNext));
     }
 
     @Test
@@ -2394,19 +2671,21 @@ public class StreamBaseTest extends TestBase {
 
     @Test
     public void testCompleteAndShutdownTempExecutor() {
-        List<ContinuableFuture<Void>> futures = new ArrayList<>();
-        Holder<Throwable> errorHolder = Holder.of(null);
-        AsyncExecutor asyncExecutor = new AsyncExecutor(Executors.newFixedThreadPool(2));
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            List<ContinuableFuture<Void>> futures = new ArrayList<>();
+            Holder<Throwable> errorHolder = Holder.of(null);
+            AsyncExecutor asyncExecutor = new AsyncExecutor(pool);
 
-        futures.add(asyncExecutor.execute(() -> {
-        }));
-        futures.add(asyncExecutor.execute(() -> {
-        }));
+            futures.add(asyncExecutor.execute(() -> {
+            }));
+            futures.add(asyncExecutor.execute(() -> {
+            }));
 
-        Assertions.assertDoesNotThrow(() -> StreamBase.complete(futures, errorHolder));
+            Assertions.assertDoesNotThrow(() -> StreamBase.complete(futures, errorHolder));
 
-        errorHolder.setValue(new RuntimeException("Test error"));
-        Assertions.assertThrows(RuntimeException.class, () -> StreamBase.complete(futures, errorHolder));
+            errorHolder.setValue(new RuntimeException("Test error"));
+            Assertions.assertThrows(RuntimeException.class, () -> StreamBase.complete(futures, errorHolder));
+        }
     }
 
     @Test
@@ -2528,19 +2807,16 @@ public class StreamBaseTest extends TestBase {
 
     @Test
     public void testCompleteAndCollectResult_MergesResultsAndClosesStream() {
-        AsyncExecutor executor = new AsyncExecutor(Executors.newFixedThreadPool(2));
-        List<ContinuableFuture<List<Integer>>> futures = new ArrayList<>();
-        futures.add(executor.execute(() -> new ArrayList<>(Arrays.asList(1, 2))));
-        futures.add(executor.execute(() -> new ArrayList<>(Arrays.asList(3, 4))));
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            AsyncExecutor executor = new AsyncExecutor(pool);
+            List<ContinuableFuture<List<Integer>>> futures = new ArrayList<>();
+            futures.add(executor.execute(() -> new ArrayList<>(Arrays.asList(1, 2))));
+            futures.add(executor.execute(() -> new ArrayList<>(Arrays.asList(3, 4))));
 
-        Stream<Integer> stream = createStream(9, 8, 7);
-
-        try {
+            Stream<Integer> stream = createStream(9, 8, 7);
             List<Integer> result = StreamBase.completeAndCollectResult(futures, Holder.of(null), ArrayList::new, List::addAll, stream, executor, executor);
             Assertions.assertEquals(Arrays.asList(1, 2, 3, 4), result);
             Assertions.assertThrows(IllegalStateException.class, stream::count);
-        } finally {
-            executor.shutdown();
         }
     }
 
@@ -2643,24 +2919,24 @@ public class StreamBaseTest extends TestBase {
     }
 
     @Test
-    public void testHashKey() {
-        String str = "test";
-        Assertions.assertSame(str, StreamBase.hashKey(str));
-
-        Integer num = 42;
-        Assertions.assertSame(num, StreamBase.hashKey(num));
-
-        int[] arr = { 1, 2, 3 };
-        Assertions.assertSame(arr, StreamBase.hashKey(arr));
+    public void distinctKeysUseOrdinaryEqualityAndArrayIdentity() {
+        final int[] array = { 1, 2, 3 };
+        final int[] copy = array.clone();
         final Integer[] boxed = { 1, 2, 3 };
-        Assertions.assertSame(boxed, StreamBase.hashKey(boxed));
+        final Object[] items = { "test", 42, array, boxed, new String("test"), 42, copy, array, boxed };
+        final List<Object> expected = Arrays.asList("test", 42, array, boxed, copy);
+        assertEquals(expected, Stream.of(items).distinct().toList());
+        assertEquals(expected, Stream.of(Arrays.asList(items).iterator()).distinctBy(item -> item).toList());
+        assertTrue(Stream.of(items).containsDuplicates());
+        assertFalse(Stream.of(expected).containsDuplicates());
     }
 
     @Test
-    public void testHashKey_NullValue() {
-        final Object nullKey = StreamBase.hashKey(null);
-        Assertions.assertNotNull(nullKey);
-        Assertions.assertSame(nullKey, StreamBase.hashKey(null));
+    public void distinctKeysAllowOneNull() {
+        assertEquals(Arrays.asList(1, null, 2), Stream.of(1, null, 2, null).distinct().toList());
+        assertTrue(Stream.of(1, null, 2, null).containsDuplicates());
+        assertFalse(Stream.of(1, null, 2).containsDuplicates());
+        assertEquals(1, Stream.of(1, 2, 3).parallel(2).distinctBy(value -> null).count());
     }
 
     @Test
@@ -2706,16 +2982,14 @@ public class StreamBaseTest extends TestBase {
     }
 
     @Test
-    public void testExecuteMethods() {
-        AsyncExecutor executor = new AsyncExecutor(Executors.newFixedThreadPool(2));
-        List<ContinuableFuture<Void>> futures = new ArrayList<>();
-
-        try {
-            AtomicBoolean ran1 = new AtomicBoolean(false);
-            AsyncExecutor result1 = StreamBase.execute(executor, 2, 0, () -> ran1.set(true));
+    public void testExecuteMethods() throws Exception {
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            AsyncExecutor executor = new AsyncExecutor(pool);
+            List<ContinuableFuture<Void>> futures = new ArrayList<>();
+            CountDownLatch ran1 = new CountDownLatch(1);
+            AsyncExecutor result1 = StreamBase.execute(executor, 2, 0, ran1::countDown);
             Assertions.assertNotNull(result1);
-            Thread.sleep(100);
-            Assertions.assertTrue(ran1.get());
+            Assertions.assertTrue(ran1.await(5, TimeUnit.SECONDS));
 
             AsyncExecutor result2 = StreamBase.execute(executor, 2, 0, () -> "test");
             Assertions.assertNotNull(result2);
@@ -2725,11 +2999,6 @@ public class StreamBaseTest extends TestBase {
             Assertions.assertEquals(1, futures.size());
             futures.get(0).get();
             Assertions.assertTrue(ran3.get());
-
-        } catch (Exception e) {
-            Assertions.fail("Unexpected exception: " + e);
-        } finally {
-            executor.shutdown();
         }
     }
 
@@ -2773,7 +3042,6 @@ public class StreamBaseTest extends TestBase {
 
     @Test
     public void testStaticFields() {
-        Assertions.assertNotNull(StreamBase.NONE);
         Assertions.assertNotNull(StreamBase.NULL_CHAR_ARRAY);
         Assertions.assertArrayEquals("null".toCharArray(), StreamBase.NULL_CHAR_ARRAY);
         Assertions.assertNotNull(StreamBase.ELEMENT_SEPARATOR_CHAR_ARRAY);
@@ -3467,8 +3735,7 @@ public class StreamBaseTest extends TestBase {
 
     // G117-01: the supplier-based close handler runs at most once, like every handler created by LocalRunnable.wrap.
     // deep review 2026-11-30 (round 6, primitive defer): StreamBase.newCloseHandler(Supplier) was removed with its last
-    // callers, the primitive defer factories. Every defer factory now runs DeferredSupplier.closeSupplied() from a
-    // run-once handler of its own; that handler closes the supplied stream once and never invokes the supplier.
+    // callers, the primitive defer factories. Their shared handler stops the iterator and closes the supplied stream once.
     @Test
     public void testNewCloseHandlerSupplier_runsAtMostOnce() {
         final AtomicInteger calls = new AtomicInteger();
@@ -3477,7 +3744,7 @@ public class StreamBaseTest extends TestBase {
             calls.incrementAndGet();
             return Stream.of(1).onClose(closes::incrementAndGet);
         });
-        final LocalRunnable handler = StreamBase.newCloseHandler((Runnable) deferred::closeSupplied);
+        final LocalRunnable handler = deferred.closeHandler(ObjIteratorEx.deferEx(() -> deferred.get().iteratorEx()));
 
         Assertions.assertNotNull(deferred.get());
         handler.run();
@@ -3493,7 +3760,7 @@ public class StreamBaseTest extends TestBase {
         final StreamBase.DeferredSupplier<Stream<Integer>> neverCalled = StreamBase.deferredSupplier(() -> {
             throw new IllegalStateException("supplier failure " + failingCalls.incrementAndGet());
         });
-        final LocalRunnable neverCalledHandler = StreamBase.newCloseHandler((Runnable) neverCalled::closeSupplied);
+        final LocalRunnable neverCalledHandler = neverCalled.closeHandler(ObjIteratorEx.deferEx(() -> neverCalled.get().iteratorEx()));
 
         Assertions.assertDoesNotThrow(neverCalledHandler::run);
         neverCalledHandler.run();
@@ -4098,8 +4365,7 @@ public class StreamBaseTest extends TestBase {
         assertSame(StreamBase.EMPTY_CLOSE_HANDLER, StreamBase.newCloseHandler((StreamBase) null));
 
         // deep review 2026-11-30 (round 6, primitive defer): newCloseHandler(Supplier) was removed with its last callers,
-        // the primitive defer factories. What every defer factory uses now - DeferredSupplier.closeSupplied() in a
-        // run-once handler - does not invoke a supplier that was never called.
+        // the primitive defer factories. Direct cleanup also leaves an unused supplier unopened.
         final Supplier<Stream<Integer>> neverCalled = () -> {
             throw new AssertionError("must not be called");
         };
@@ -4121,6 +4387,66 @@ public class StreamBaseTest extends TestBase {
         assertFalse(StreamBase.isSameComparator(custom, StreamBase.NATURAL_COMPARATOR));
         assertFalse(StreamBase.isSameComparator(custom, custom2));
         assertTrue(StreamBase.isSameComparator(custom, custom));
+    }
+
+    @Test
+    public void zipCleanupDoesNotTraverseAnUnorderedSourceTwice() {
+        final List<String> closed = new ArrayList<>();
+        final Stream<Integer> first = Stream.of(1).onClose(() -> closed.add("first"));
+        final Stream<Integer> unavailable = Stream.of(2);
+        unavailable.close();
+        final Stream<Integer> last = Stream.of(3).onClose(() -> closed.add("last"));
+        final Collection<Stream<Integer>> sources = new AbstractCollection<>() {
+            private boolean traversed;
+
+            @Override
+            public Iterator<Stream<Integer>> iterator() {
+                assertFalse(traversed);
+                traversed = true;
+                return List.of(first, unavailable, last).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 3;
+            }
+        };
+
+        try (first;
+             last) {
+            assertThrows(IllegalStateException.class, () -> StreamBase.iterateAll(sources));
+            assertEquals(List.of("first"), closed);
+            assertEquals(3, last.first().get());
+        }
+    }
+
+    @Test
+    public void checkedOpeningFailureClosesOnlyTheOpenedPrefix() {
+        final List<String> closed = new ArrayList<>();
+        final IOException failure = new IOException("open");
+        final IOException cleanup = new IOException("close");
+        final AutoCloseable a = () -> {
+            closed.add("a");
+            throw cleanup;
+        };
+        final AutoCloseable b = () -> closed.add("b");
+        final AutoCloseable c = () -> closed.add("c");
+        final Supplier<String> fail = () -> {
+            throw StreamBase.rethrowCachedFailure(failure);
+        };
+
+        assertSame(failure, assertThrows(IOException.class, () -> StreamBase.closingOpenedSources(a, b, c, () -> "a", () -> "b", fail, (x, y, z) -> x)));
+        assertEquals(List.of("a", "b"), closed);
+        assertSame(cleanup, failure.getSuppressed()[0]);
+
+        closed.clear();
+        assertSame(failure, assertThrows(IOException.class, () -> StreamBase.closingOpenedSources(a, b, () -> "a", fail, (x, y) -> x)));
+        assertEquals(List.of("a"), closed);
+
+        closed.clear();
+        assertSame(failure,
+                assertThrows(IOException.class, () -> StreamBase.iterateAll(List.of(a, b, c), new String[3], source -> source == b ? fail.get() : "ok")));
+        assertEquals(List.of("a"), closed);
     }
 
     @Test

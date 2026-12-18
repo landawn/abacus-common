@@ -14,111 +14,84 @@
 
 package com.landawn.abacus.util;
 
+import java.util.LinkedHashMap;
+
+import org.xml.sax.ErrorHandler;
+import org.xml.sax.SAXException;
+import org.xml.sax.SAXParseException;
+import org.xml.sax.helpers.DefaultHandler;
+
+import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.JsonParser;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.XmlParser;
 import com.landawn.abacus.parser.XmlSerConfig;
-import com.landawn.abacus.type.Type;
 
 /**
- * Internal utility class that provides commonly used static instances of parsers, serialization configurations,
- * and type objects for the abacus-core framework. This class serves as a centralized registry for frequently
- * accessed objects to improve performance and reduce object creation overhead.
- *
- * <p>This class is package-private and intended for internal use only within the util package.
- * Optional parsers (XML, Kryo) are conditionally created via {@link ParserFactory} availability
- * checks, so a missing dependency on the classpath leaves the corresponding field as {@code null}
- * rather than throwing a {@link NoClassDefFoundError} at class-loading time.</p>
- *
- * <p>Key components provided:</p>
- * <ul>
- *   <li><strong>Parsers:</strong> Pre-configured instances of JSON, XML, and Kryo parsers</li>
- *   <li><strong>Serialization Configs:</strong> Common configurations for JSON and XML serialization</li>
- *   <li><strong>Type Objects:</strong> Cached {@link Type} instances for primitive types</li>
- * </ul>
- *
- * <p>The parser instances are conditionally initialized based on availability:</p>
- * <ul>
- *   <li>JSON parser is always available</li>
- *   <li>XML parsers ({@code abacusXmlParser}, {@code xmlParser}) are non-{@code null} only if the
- *       corresponding XML libraries are present on the classpath</li>
- *   <li>{@code kryoParser} is non-{@code null} only if the Kryo library is present on the classpath</li>
- * </ul>
- *
- * @see ParserFactory
- * @see JsonSerConfig
- * @see XmlSerConfig
+ * Parsers shared by {@link N} and {@link Beans}. Each holder initializes on first use, so JSON
+ * operations neither construct XML parsers nor probe for the optional Kryo dependency.
+ * Treat shared configurations as read-only and copy them before making per-call changes.
  */
 final class Utils {
+    static final class Json {
+        static final JsonParser PARSER = ParserFactory.createJsonParser();
+        static final JsonDeserConfig ORDERED_READ_CONFIG = JsonDeserConfig.create().setMapInstanceType(LinkedHashMap.class);
+        static final JsonSerConfig CONFIG = JsonSerConfig.create().setQuotePropName(true).setQuoteMapKey(true);
+        static final JsonSerConfig PRETTY_CONFIG = JsonSerConfig.create().setQuotePropName(true).setQuoteMapKey(true).setPrettyFormat(true);
 
-    /** Shared JSON parser instance; always non-{@code null}. */
-    // Eagerly initialized; ParserFactory.createJsonParser() must always be available.
-    static final JsonParser jsonParser = ParserFactory.createJsonParser();
-
-    /**
-     * Shared Abacus XML parser instance; {@code null} if the Abacus XML parser library
-     * is not present on the classpath.
-     */
-    static final XmlParser abacusXmlParser = ParserFactory.isAbacusXmlParserAvailable() ? ParserFactory.createAbacusXmlParser() : null;
-
-    /**
-     * Shared general XML parser instance; {@code null} if the XML parser library
-     * is not present on the classpath.
-     */
-    static final XmlParser xmlParser = ParserFactory.isXmlParserAvailable() ? ParserFactory.createXmlParser() : null;
-
-    /**
-     * Shared Kryo parser instance; {@code null} if the Kryo library
-     * is not present on the classpath.
-     */
-    static final KryoParser kryoParser = ParserFactory.isKryoParserAvailable() ? ParserFactory.createKryoParser() : null;
-
-    /** Default JSON serialization configuration: quoted property names and quoted map keys. */
-    static final JsonSerConfig jsc = JsonSerConfig.create().setQuotePropName(true).setQuoteMapKey(true);
-
-    /** JSON serialization configuration with pretty-printing enabled, quoted property names, and quoted map keys. */
-    static final JsonSerConfig jscPrettyFormat = JsonSerConfig.create().setQuotePropName(true).setQuoteMapKey(true).setPrettyFormat(true);
-
-    /** Default XML serialization configuration. */
-    static final XmlSerConfig xsc = XmlSerConfig.create();
-
-    /** XML serialization configuration with pretty-printing enabled. */
-    static final XmlSerConfig xscPrettyFormat = XmlSerConfig.create().setPrettyFormat(true);
-
-    /** XML serialization configuration used for object cloning; includes type information in the output. */
-    static final XmlSerConfig xscForClone = XmlSerConfig.create().setWriteTypeInfo(true);
-
-    /** Cached {@link Type} descriptor for the primitive {@code boolean} type. */
-    static final Type<Boolean> booleanType = Type.of(boolean.class);
-
-    /** Cached {@link Type} descriptor for the primitive {@code char} type. */
-    static final Type<Character> charType = Type.of(char.class);
-
-    /** Cached {@link Type} descriptor for the primitive {@code byte} type. */
-    static final Type<Byte> byteType = Type.of(byte.class);
-
-    /** Cached {@link Type} descriptor for the primitive {@code short} type. */
-    static final Type<Short> shortType = Type.of(short.class);
-
-    /** Cached {@link Type} descriptor for the primitive {@code int} type. */
-    static final Type<Integer> intType = Type.of(int.class);
-
-    /** Cached {@link Type} descriptor for the primitive {@code long} type. */
-    static final Type<Long> longType = Type.of(long.class);
-
-    /** Cached {@link Type} descriptor for the primitive {@code float} type. */
-    static final Type<Float> floatType = Type.of(float.class);
-
-    /** Cached {@link Type} descriptor for the primitive {@code double} type. */
-    static final Type<Double> doubleType = Type.of(double.class);
-
-    /**
-     * Private constructor to prevent instantiation of this utility class.
-     */
-    private Utils() {
-        // Utility class - prevent instantiation
+        private Json() {
+        }
     }
 
+    static final class Xml {
+        static final XmlParser PARSER = ParserFactory.createXmlParser();
+
+        private Xml() {
+        }
+    }
+
+    // Formatting an existing XML document uses the DOM. Loading these defaults must not start the object mapper.
+    static final class XmlFormat {
+        static final XmlSerConfig CONFIG = XmlSerConfig.create();
+        static final XmlSerConfig PRETTY_CONFIG = XmlSerConfig.create().setPrettyFormat(true);
+
+        // The default DOM handler can write errors to stderr. Report parse failures only through the caller.
+        static final ErrorHandler ERRORS = new DefaultHandler() {
+            @Override
+            public void error(final SAXParseException e) throws SAXException {
+                throw e;
+            }
+
+            @Override
+            public void fatalError(final SAXParseException e) throws SAXException {
+                throw e;
+            }
+        };
+
+        private XmlFormat() {
+        }
+    }
+
+    // The copy format includes type information. Its parser and configuration are independent
+    // of ordinary XML output, and a successful Kryo copy needs neither.
+    static final class AbacusXml {
+        static final XmlParser PARSER = ParserFactory.createAbacusXmlParser();
+        static final XmlSerConfig CLONE_CONFIG = XmlSerConfig.create().setWriteTypeInfo(true);
+
+        private AbacusXml() {
+        }
+    }
+
+    static final class Kryo {
+        // Unlike an explicit XML request, a copy can fall back when this parser is unavailable.
+        static final KryoParser PARSER = ParserFactory.isKryoParserAvailable() ? ParserFactory.createKryoParser() : null;
+
+        private Kryo() {
+        }
+    }
+
+    private Utils() {
+    }
 }

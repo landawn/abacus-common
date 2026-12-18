@@ -25,6 +25,27 @@ import com.landawn.abacus.util.stream.EntryStream;
 
 public class MultimapQueryTest extends MultimapTestSupport {
 
+    @Test
+    public void flattenedCountsIncludeEveryOccurrenceInASaturatedMultiset() {
+        final Multimap<String, Integer, Multiset<Integer>> values = CommonUtil.newMultimap(HashMap::new, Multiset::new);
+        values.put("one", 1);
+        final Collection<Integer> flat = values.allValues();
+        final java.util.stream.Stream<Integer> before = flat.stream();
+
+        values.get("one").add(2, Integer.MAX_VALUE);
+
+        assertEquals(Integer.MAX_VALUE, flat.size());
+        assertEquals(1L + Integer.MAX_VALUE, before.count());
+        assertEquals(1L + Integer.MAX_VALUE, flat.parallelStream().count());
+        assertThrows(ArithmeticException.class, values::totalValueCount);
+        assertThrows(IllegalArgumentException.class, values::toMultiset);
+        assertEquals(1L + Integer.MAX_VALUE, values.copy().get("one").sumOfOccurrences());
+
+        values.removeEntry("one", 1);
+        assertEquals(Integer.MAX_VALUE, values.totalValueCount());
+        assertEquals(Integer.MAX_VALUE, values.toMultiset().getCount("one"));
+    }
+
     // allValues
 
     @Test

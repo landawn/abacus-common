@@ -876,6 +876,7 @@ public class IOUtilReview20260925cTest extends TestBase {
         final File f = newFile("c658/data.bin", data);
         final AtomicInteger channelProbes = new AtomicInteger();
 
+        // Exercise the channel loop directly. Public skip reads through FileInputStream subclasses.
         // available() lies, so the seek is refused (as on a Windows pipe) and the skip reads - ~7 chunks of 8 KB.
         try (FileInputStream in = new FileInputStream(f) {
             @Override
@@ -889,14 +890,14 @@ public class IOUtilReview20260925cTest extends TestBase {
                 return super.getChannel();
             }
         }) {
-            assertEquals(50_000, IOUtil.skip(in, 50_000));
+            assertEquals(50_000, IOUtil.skipBytes(in, 50_000, true));
             // C-692 (R2-05): one re-probe after the first chunk (a transient refusal must not doom the whole skip),
             // then none - not one per chunk
             assertEquals(2, channelProbes.get(), "two seek probes for the whole call");
             assertEquals(data[50_000] & 0xFF, in.read());
 
             // A skip past the end reads to EOF and reports the true count.
-            assertEquals(100_000 - 50_001, IOUtil.skip(in, 1_000_000));
+            assertEquals(100_000 - 50_001, IOUtil.skipBytes(in, 1_000_000, true));
             assertEquals(-1, in.read());
         }
 
@@ -1836,7 +1837,7 @@ public class IOUtilReview20260925cTest extends TestBase {
                 return n;
             }
         }) {
-            assertEquals(900_000, IOUtil.skip(in, 900_000));
+            assertEquals(900_000, IOUtil.skipBytes(in, 900_000, true));
             assertEquals(2, channelProbes.get(), "one re-probe after the first chunk");
             assertTrue(bytesRead.get() > 0 && bytesRead.get() <= 64 * 1024, "only one chunk was read and discarded: " + bytesRead.get());
             assertEquals(data[900_000] & 0xFF, in.read());
@@ -2059,6 +2060,8 @@ public class IOUtilReview20260925cTest extends TestBase {
     public void testC668_destinationLengthMismatchIsReportedAsSuch() throws Exception {
         final File src = newFile("c668w/src.bin", randomBytes(10_000, 6680));
         final File real = new File(base(), "c668w/out/dest.bin");
+        // All public copy paths prepare the directory before the exclusive file open.
+        Files.createDirectories(real.toPath().getParent());
 
         // A destination whose reported length disagrees with the bytes copied: reached without truncating anything
         // (the only real-world trigger is a concurrent writer on the destination), through IOUtil's own private method.

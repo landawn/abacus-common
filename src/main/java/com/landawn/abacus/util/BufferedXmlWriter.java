@@ -17,6 +17,8 @@ package com.landawn.abacus.util;
 import java.io.OutputStream;
 import java.io.Writer;
 
+import com.landawn.abacus.annotation.Internal;
+
 /**
  * A specialized writer for efficient XML output with character escaping through the
  * {@code writeCharacter(...)} methods.
@@ -88,30 +90,69 @@ public final class BufferedXmlWriter extends CharacterWriter {
     static final char[][] REPLACEMENT_CHARS;
 
     static {
-        final int length = 128;
-        REPLACEMENT_CHARS = new char[length][];
+        REPLACEMENT_CHARS = new char[128][];
 
-        // for (int i = 0; i < 128; i++) {
-        // REPLACEMENT_CHARS[i] = getHexString(i);
-        // }
-        for (int i = 0; i < length; i++) {
-            if ((i < 32) || (i == 127)) {
-                REPLACEMENT_CHARS[i] = getHexString(i).toCharArray();
-            }
+        for (int i = 0; i < Ascii.SP; i++) {
+            REPLACEMENT_CHARS[i] = getHexString(i).toCharArray();
         }
+        REPLACEMENT_CHARS[Ascii.DEL] = getHexString(Ascii.DEL).toCharArray();
 
         REPLACEMENT_CHARS['"'] = "&quot;".toCharArray();
         REPLACEMENT_CHARS['\''] = "&apos;".toCharArray();
         REPLACEMENT_CHARS['<'] = "&lt;".toCharArray();
         REPLACEMENT_CHARS['>'] = "&gt;".toCharArray();
         REPLACEMENT_CHARS['&'] = "&amp;".toCharArray();
+    }
 
-        // REPLACEMENT_CHARS['\\'] = getHexString('\\');
-        // REPLACEMENT_CHARS['\n'] = getHexString('\n');
-        // REPLACEMENT_CHARS['\r'] = getHexString('\r');
-        // REPLACEMENT_CHARS['\t'] = getHexString('\t');
-        // REPLACEMENT_CHARS['\b'] = getHexString('\b');
-        // REPLACEMENT_CHARS['\f'] = getHexString('\f');
+    /**
+     * Tests whether a Unicode code point can occur in XML 1.0 character data.
+     * A numeric character reference cannot make a forbidden code point legal.
+     * The writer's escaping methods remain independent of the XML version.
+     *
+     * @param cp the code point to check
+     * @return {@code true} for a permitted code point, including tab, LF, CR and supplementary characters
+     */
+    @Internal
+    public static boolean isXml10Character(final int cp) {
+        // Most text is in the first interval.
+        return cp >= 0x20 && cp <= 0xD7FF || cp == 9 || cp == 10 || cp == 13 || cp >= 0xE000 && cp <= 0xFFFD || cp >= 0x10000 && cp <= 0x10FFFF;
+    }
+
+    /**
+     * Finds the first UTF-16 code unit that cannot be represented in XML 1.0.
+     * A valid surrogate pair encodes a permitted supplementary character.
+     *
+     * @param text the character data before escaping, or {@code null}
+     * @return the first invalid code unit, or {@code -1} if the text is valid or {@code null}
+     */
+    @Internal
+    public static int firstInvalidXml10Character(final CharSequence text) {
+        if (text != null) {
+            for (int i = 0, len = text.length(); i < len; i++) {
+                final char ch = text.charAt(i);
+                if (isXml10Character(ch)) {
+                    continue;
+                }
+                if (!Character.isHighSurrogate(ch) || i + 1 == len || !Character.isLowSurrogate(text.charAt(i + 1))) {
+                    return ch;
+                }
+                i++;
+            }
+        }
+
+        return -1;
+    }
+
+    // A true result certifies both XML 1.0 validity and direct output without any
+    // substitutions. Check surrogate pairs and less common code units on the full path.
+    static boolean isSimpleXml10Text(final String value) {
+        for (int i = 0, len = value.length(); i < len; i++) {
+            final char ch = value.charAt(i);
+            if (ch < REPLACEMENT_CHARS.length ? REPLACEMENT_CHARS[ch] != null : ch >= 0xD800) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

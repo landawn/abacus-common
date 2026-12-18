@@ -128,6 +128,39 @@ public class BigIntegerTypeTest extends TestBase {
     }
 
     @Test
+    public void jdbcUsesTheSameDecimalFormAsTheTypeHandler() throws SQLException {
+        final BigInteger value = new BigInteger("12345") {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String toString() {
+                return "decorated " + super.toString();
+            }
+        };
+        final PreparedStatement byIndex = mock(PreparedStatement.class);
+        final CallableStatement byName = mock(CallableStatement.class);
+
+        assertEquals("12345", type.stringOf(value));
+        type.set(byIndex, 2, value);
+        type.set(byName, "amount", value);
+        verify(byIndex).setString(2, "12345");
+        verify(byName).setString("amount", "12345");
+    }
+
+    @Test
+    public void shortSlicesFollowBigIntegerDecimalSyntax() {
+        for (final String token : new String[] { "+0", "-0", "007", "-999999999999999999", "9999999999999999999", "٠١٢٣", "  +123456789 ", "-０１２" }) {
+            final char[] padded = ("a" + token + "b").toCharArray();
+            assertEquals(new BigInteger(token.trim()), type.valueOf(padded, 1, token.length()), token);
+        }
+
+        for (final String token : new String[] { " ", "-", "+", "12L", "1D", "0xf", "#ff", "000000000000000000x" }) {
+            final char[] padded = ("a" + token + "b").toCharArray();
+            assertThrows(NumberFormatException.class, () -> type.valueOf(padded, 1, token.length()), token);
+        }
+    }
+
+    @Test
     public void test_name() {
         assertEquals("BigInteger", type.name());
     }

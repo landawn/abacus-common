@@ -23,6 +23,7 @@ import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.SimpleTimeZone;
 import java.util.TimeZone;
 
 import org.junit.jupiter.api.AfterEach;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedReflectiveOperationException;
 
 public class DatesBugFixesTest extends TestBase {
 
@@ -932,6 +934,140 @@ public class DatesBugFixesTest extends TestBase {
 
         final IllegalStateException e = assertThrows(IllegalStateException.class, () -> Dates.addDays(calendar, 1));
         assertTrue(e.getMessage().contains("refused"), e.getMessage());
+    }
+
+    @Test
+    public void unresolvedDayPeriodsCannotDefaultToMidnight() {
+        final TimeZone utc = TimeZone.getTimeZone("UTC");
+        final LocalDateTime afternoon = LocalDateTime.of(2025, 3, 1, 15, 45);
+        final Instant midnight = Instant.parse("2025-03-01T00:00:00Z");
+
+        for (final String pattern : List.of("uuuu-MM-dd B", "uuuu-MM-dd[ BBBB]", "uuuu-MM-dd ''BBBBB", "uuuu-MM-dd[ B[ HH:mm]]")) {
+            final Dates.DTF formatter = Dates.DTF.of(pattern);
+            final String text = pattern.contains("HH") ? Dates.DTF.of("uuuu-MM-dd B").format(afternoon) : formatter.format(afternoon);
+
+            assertEquals(afternoon.toLocalDate(), formatter.parseToLocalDate(text));
+            assertThrows(IllegalArgumentException.class, () -> formatter.parseToInstant(text, utc));
+            assertThrows(IllegalArgumentException.class, () -> formatter.parseToTime(text, utc));
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToInstant(text, pattern, utc));
+        }
+
+        final Dates.DTF optional = Dates.DTF.of("uuuu-MM-dd[ B[ HH:mm]]");
+        assertEquals(midnight, optional.parseToInstant("2025-03-01", utc));
+        assertEquals(afternoon.toInstant(ZoneOffset.UTC), optional.parseToInstant(optional.format(afternoon), utc));
+        assertEquals(midnight, Dates.DTF.of("uuuu-MM-dd 'B'").parseToInstant("2025-03-01 B", utc));
+        assertEquals(midnight, Dates.DTF.of("uuuu-MM-dd '''B'''[ B]").parseToInstant("2025-03-01 'B'", utc));
+    }
+
+    @Test
+    public void reflectiveFailuresInsideDateAndCalendarConstructorsDoNotTriggerFallback() {
+        final ReflectiveFailureDate date = new ReflectiveFailureDate();
+        final ReflectiveFailureCalendar calendar = new ReflectiveFailureCalendar();
+        final NoArgFailureCalendar noArg = new NoArgFailureCalendar(TimeZone.getTimeZone("UTC"));
+        final SetterFailureCalendar setter = new SetterFailureCalendar(TimeZone.getTimeZone("UTC"));
+
+        for (int i = 0; i < 2; i++) { // Repeat to exercise the cached constructors.
+            assertSame(ReflectiveFailureDate.FAILURE, assertThrows(UncheckedReflectiveOperationException.class, () -> Dates.addHours(date, 1)).getCause());
+            assertSame(CALENDAR_FAILURE, assertThrows(UncheckedReflectiveOperationException.class, () -> Dates.addHours(calendar, 1)));
+            assertSame(CALENDAR_FAILURE, assertThrows(UncheckedReflectiveOperationException.class, () -> Dates.addHours(noArg, 1)));
+            assertSame(CALENDAR_FAILURE, assertThrows(UncheckedReflectiveOperationException.class, () -> Dates.addHours(setter, 1)));
+        }
+    }
+
+    @Test
+    public void inaccessibleDateConstructorStillUsesClone() {
+        final PrivateConstructorDate date = new PrivateConstructorDate();
+        assertEquals(5, Dates.addMilliseconds(date, 5).getTime());
+        assertEquals(0, date.getTime());
+    }
+
+    @Test
+    public void millisecondBoundariesDoNotRequireACivilTimeZone() {
+        final TimeZone zone = new SimpleTimeZone(1234, "SubSecond");
+        final Calendar cal = Dates.createCalendar(124L, zone);
+        TimeZone.setDefault(zone);
+        final Date date = new Date(124L);
+
+        assertEquals(124L, Dates.round(date, Calendar.MILLISECOND).getTime());
+        assertEquals(124L, Dates.truncate(cal, Calendar.MILLISECOND).getTimeInMillis());
+        assertEquals(124L, Dates.ceiling(date, CalendarField.MILLISECOND).getTime());
+        assertTrue(Dates.truncatedEquals(cal, cal, CalendarField.MILLISECOND));
+        assertEquals(0, Dates.truncatedCompareTo(date, date, Calendar.MILLISECOND));
+        assertThrows(IllegalArgumentException.class, () -> Dates.round(date, Calendar.SECOND));
+        assertThrows(IllegalArgumentException.class, () -> Dates.truncate(cal, CalendarField.SECOND));
+    }
+
+    private static final UncheckedReflectiveOperationException CALENDAR_FAILURE = new UncheckedReflectiveOperationException(new IllegalAccessException());
+
+    private static final class ReflectiveFailureDate extends Date {
+        private static final long serialVersionUID = 1L;
+        private static final IllegalAccessException FAILURE = new IllegalAccessException("inside date constructor");
+
+        ReflectiveFailureDate() {
+            super(0L);
+        }
+
+        ReflectiveFailureDate(final long millis) throws IllegalAccessException {
+            throw FAILURE;
+        }
+    }
+
+    private static final class ReflectiveFailureCalendar extends GregorianCalendar {
+        private static final long serialVersionUID = 1L;
+
+        ReflectiveFailureCalendar() {
+            super();
+        }
+
+        ReflectiveFailureCalendar(final long millis) {
+            throw CALENDAR_FAILURE;
+        }
+    }
+
+    private static final class NoArgFailureCalendar extends GregorianCalendar {
+        private static final long serialVersionUID = 1L;
+
+        NoArgFailureCalendar(final TimeZone zone) {
+            super(zone);
+        }
+
+        NoArgFailureCalendar() {
+            throw CALENDAR_FAILURE;
+        }
+    }
+
+    private static final class SetterFailureCalendar extends GregorianCalendar {
+        private static final long serialVersionUID = 1L;
+        private boolean fail;
+
+        SetterFailureCalendar(final TimeZone zone) {
+            super(zone);
+        }
+
+        SetterFailureCalendar() {
+            fail = true;
+        }
+
+        @Override
+        public void setTimeInMillis(final long millis) {
+            if (fail) {
+                throw CALENDAR_FAILURE;
+            }
+
+            super.setTimeInMillis(millis);
+        }
+    }
+
+    private static final class PrivateConstructorDate extends Date {
+        private static final long serialVersionUID = 1L;
+
+        PrivateConstructorDate() {
+            super(0L);
+        }
+
+        private PrivateConstructorDate(final long millis) {
+            throw new AssertionError("private constructor should remain inaccessible");
+        }
     }
 
     public static class RefusingCalendar extends GregorianCalendar {

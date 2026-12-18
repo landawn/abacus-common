@@ -64,7 +64,7 @@ public interface DoubleTriFunction<R> extends Throwables.DoubleTriFunction<R, Ru
      * DoubleTriFunction<Double> volume = (l, w, h) -> l * w * h;
      *
      * // Function that formats the result
-     * Function<Double, String> formatter = v -> String.format("Volume: %.2f cubic units", v);
+     * Function<Double, String> formatter = v -> String.format(Locale.ROOT, "Volume: %.2f cubic units", v);
      *
      * // Composed function that calculates volume and formats it
      * DoubleTriFunction<String> volumeWithFormat = volume.andThen(formatter);

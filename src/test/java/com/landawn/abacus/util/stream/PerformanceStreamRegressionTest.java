@@ -146,7 +146,10 @@ public class PerformanceStreamRegressionTest extends TestBase {
             assertEquals(i % 100, iterator.nextInt());
         }
         assertNull(field(iterator, "list"));
-        assertEquals(100, ((int[]) field(iterator, "a")).length);
+        final Object cache = field(iterator, "cache");
+        assertEquals(100, ((int[]) field(cache, "values")).length);
+        iterator.advance(199);
+        assertNull(field(cache, "values"));
         stream.close();
 
         final Stream<Integer> objects = Stream.of(Arrays.asList(1, null, 3)).cycled(2);

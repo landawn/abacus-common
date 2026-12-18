@@ -21,27 +21,24 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Designates the static factory method that should be invoked when an object is reconstructed from
- * a single serialized value (JSON, XML, or persistence). This is the abacus counterpart of
- * Jackson's {@code @JsonCreator}.
+ * Identifies the static factory that reconstructs an object from a single serialized value.
  *
- * <p>It pairs with {@link JsonXmlValue}: a class that exposes one "wrapped" value via
- * {@code @JsonXmlValue} (on a field or no-arg method) also needs a way to be rebuilt from that
- * value during deserialization. The framework's {@code com.landawn.abacus.type.SingleValueType}
- * scans the declared methods for a single-arg {@code static} factory method annotated with
- * {@code @JsonXmlCreator} and uses it to materialize instances from their wrapped value. If the
- * matching {@code @JsonXmlCreator} method cannot be found, or it is not {@code static}, or its
- * parameter type does not match the {@code @JsonXmlValue} type, the type is rejected at
- * registration time.</p>
+ * <p>Pair the factory with the field or no-argument method marked with {@link JsonXmlValue}.
+ * During deserialization, the type handler decodes the wrapped value and passes it to the
+ * factory. For example, a class that wraps a string can validate that string before
+ * constructing an instance.</p>
  *
- * <p><b>Placement rules:</b></p>
- * <ul>
- *   <li>On a {@link ElementType#METHOD}: the method is used as a factory by
- *       {@code SingleValueType}; it must be {@code static}, take exactly one parameter
- *       (assignable from the {@code @JsonXmlValue} type), and return an instance of the enclosing
- *       class. This is the only form recognized by {@code abacus-core}.</li>
- *   <li>At most one creator should be marked per class.</li>
- * </ul>
+ * <p>Declare exactly one creator method on the class. It must be {@code static}, take exactly
+ * one parameter compatible with the wrapped value, and return the enclosing type or a subtype.
+ * Generic arguments count when checking compatibility. A factory accepting
+ * {@code Collection<String>} can receive a wrapped {@code List<String>}. Unbound variables
+ * and wildcards are decoded through their upper bounds, so a wrapped {@code List<?>} cannot
+ * supply a {@code List<Integer>} parameter. A return type of {@code Box<? extends Number>}
+ * likewise cannot guarantee a requested {@code Box<Integer>}.</p>
+ *
+ * <p>When Jackson annotations are available, the type handler also recognizes enabled Jackson
+ * {@code @JsonCreator} methods and {@code @JsonValue} members. It rejects missing, duplicate
+ * or incompatible members when it inspects the class.</p>
  *
  * <p><b>Usage Examples:</b></p>
  *

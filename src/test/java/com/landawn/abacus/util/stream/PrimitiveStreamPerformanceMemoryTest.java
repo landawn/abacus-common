@@ -381,7 +381,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
             }
         }
 
-        // G084-01: the source iterator sees exactly the same hasNext()/next calls (one hasNext per mapped element, one per exhausted check).
+        // G084-01: one source probe per mapped element and one to discover exhaustion.
         @Test
         public void testFlatMapArrayToObj_sourceIteratorCallCounts() {
             for (final String kind : kinds) {
@@ -399,10 +399,15 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                     n++;
                 }
 
-                assertFalse(iter.hasNext(), kind);
-                assertFalse(iter.hasNext(), kind);
                 assertEquals(13, n, kind);
-                assertEquals(SIZE + 3, counts[0], kind);
+                assertEquals(SIZE + 1, counts[0], kind);
+                assertEquals(SIZE, counts[1], kind);
+
+                // A resource-backed source may have closed on the first false result.
+                assertFalse(iter.hasNext(), kind);
+                assertFalse(iter.hasNext(), kind);
+                assertThrows(java.util.NoSuchElementException.class, iter::next, kind);
+                assertEquals(SIZE + 1, counts[0], kind);
                 assertEquals(SIZE, counts[1], kind);
 
                 counts = new int[2];
@@ -1943,13 +1948,13 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
         }
 
         private List<String> expected(final String first, final String second, final String third) {
-            return Arrays.asList("closeA", "reentered", "closeB", "got=[" + first + ", " + second + ", " + third + "]", "closeC", "closeOuter");
+            return Arrays.asList("closeA", "reentered", "closeB", "closeC", "got=[" + first + ", " + second + ", " + third + "]", "closeOuter");
         }
 
         /**
          * The close handler of the first input re-enters the iterator of the concatenation (hasNext() moves it on to the second
          * input). No element is lost: the second input is still delivered, and it is closed as soon as it is exhausted; every
-         * input is closed exactly once.
+         * input, including the last one, is closed exactly once as soon as exhaustion is observed.
          */
         @Test
         public void testConcat_closeHandlerReenteringIteratorStillClosesEveryInput() {

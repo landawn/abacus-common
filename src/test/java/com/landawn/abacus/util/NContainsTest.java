@@ -1,20 +1,96 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
 public class NContainsTest extends NTestSupport {
+
+    private static ObjIterator<Integer> runOfOnes() {
+        return guardedRun(1, Long.MAX_VALUE);
+    }
+
+    @Test
+    public void membershipSearchConsumesOnlyThroughTheFirstMatchAfterARepeatedPrefix() {
+        assertFalse(N.contains(runOfOnes(), 3));
+        assertFalse(N.containsAll(runOfOnes(), List.of(1, 2)));
+        assertFalse(N.containsAny(runOfOnes(), Set.of(2)));
+        assertTrue(N.containsNone(runOfOnes(), Set.of(2, 3)));
+
+        final Iterable<Integer> oneShot = NContainsTest::runOfOnes;
+        assertFalse(N.contains(oneShot, 3));
+        assertFalse(N.containsAll(oneShot, List.of(1, 2)));
+        assertTrue(N.containsNone(oneShot, Set.of(2, 3)));
+        assertTrue(N.containsNone(Iterators.repeat(null, Long.MAX_VALUE), Set.of("missing")));
+
+        for (int mode = 0; mode < 3; mode++) {
+            final ObjIterator<Integer> input = Iterators.concat(Iterators.repeat(1, Long.MAX_VALUE), Iterators.repeat(2, 3), List.of(3).iterator());
+            assertTrue(switch (mode) {
+                case 0 -> N.contains(input, 2);
+                case 1 -> N.containsAny(input, Set.of(2, 3));
+                default -> N.containsAll(input, List.of(1, 2, 1));
+            });
+            assertEquals(List.of(2, 2, 3), input.toList());
+        }
+    }
+
+    @Test
+    public void membershipSearchRetainsObservableContainsAndEqualityCalls() {
+        final AtomicInteger probes = new AtomicInteger();
+        final Set<Integer> changing = new HashSet<>(Set.of(2)) {
+            @Override
+            public boolean contains(final Object value) {
+                return probes.incrementAndGet() == 3;
+            }
+        };
+        final ObjIterator<Integer> repeated = Iterators.repeat(1, 5);
+        assertTrue(N.containsAny(repeated, changing));
+        assertEquals(2, repeated.count());
+        assertEquals(3, probes.get());
+
+        final AtomicInteger comparisons = new AtomicInteger();
+        final Object value = new Object() {
+            @Override
+            public boolean equals(final Object other) {
+                return other instanceof Integer && comparisons.incrementAndGet() == 3;
+            }
+
+            @Override
+            public int hashCode() {
+                return 1;
+            }
+        };
+        final ObjIterator<Object> values = Iterators.repeat(value, 5);
+        assertTrue(N.contains(values, 1));
+        assertEquals(2, values.count());
+        comparisons.set(0);
+        final ObjIterator<Object> other = Iterators.repeat(value, 5);
+        assertTrue(N.containsAll(other, List.of(1)));
+        assertEquals(2, other.count());
+
+        // Some JDK two-element sets ask their second key to compare itself to the probe.
+        final Set<Object> keys = Set.of("a", value);
+        comparisons.set(0);
+        final boolean expected = Collections.nCopies(200, 1).stream().anyMatch(keys::contains);
+        final int expectedCalls = comparisons.get();
+        comparisons.set(0);
+        assertEquals(expected, N.containsAny(Iterators.repeat(1, 200), keys));
+        assertEquals(expectedCalls, comparisons.get());
+    }
 
     // contains
 
@@ -94,7 +170,7 @@ public class NContainsTest extends NTestSupport {
         Collection<String> main = Arrays.asList("a", "b", "c", "d");
         assertTrue(N.containsAll(main, Arrays.asList("a", "c")));
         assertTrue(N.containsAll(main, "a", "c"));
-        assertTrue(N.containsAll(main, new String[] {}));
+        assertTrue(N.containsAll(main, (Object[]) new String[0]));
         assertTrue(N.containsAll(main, (Collection<?>) null));
         assertTrue(N.containsAll(main, (Object[]) null));
         assertFalse(N.containsAll(main, Arrays.asList("a", "e")));
@@ -132,6 +208,25 @@ public class NContainsTest extends NTestSupport {
     }
 
     // containsAny
+
+    @Test
+    public void customListMembershipDoesNotChangeAtTheHashingThreshold() {
+        final List<String> insensitive = new ArrayList<>(Collections.nCopies(32, "alpha")) {
+            @Override
+            public boolean contains(final Object value) {
+                return value instanceof String text && super.contains(text.toLowerCase(java.util.Locale.ROOT));
+            }
+        };
+
+        for (final int count : new int[] { 16, 17 }) {
+            final List<String> probes = Collections.nCopies(count, "ALPHA");
+            assertFalse(N.disjoint(insensitive, probes));
+            assertTrue(N.containsAny(insensitive, probes));
+            assertTrue(N.containsAny(probes, insensitive));
+            assertFalse(N.containsNone(insensitive, probes));
+            assertTrue(N.containsAny(insensitive, probes.toArray()));
+        }
+    }
 
     @Test
     public void testContainsAny() {
@@ -225,6 +320,25 @@ public class NContainsTest extends NTestSupport {
         assertTrue(N.containsDuplicates(three, 1, 4, true));
         assertTrue(N.containsDuplicates(three, 1, 3, false));
         assertFalse(N.containsDuplicates(three, 0, 2, false));
+    }
+
+    @Test
+    public void shortDuplicateChecksUseTheDirectionOfHashSetInsertion() {
+        final Date stamp = new java.sql.Timestamp(17);
+        final Date date = new Date(17);
+        assertTrue(date.equals(stamp));
+        assertFalse(stamp.equals(date));
+
+        for (final boolean sorted : new boolean[] { false, true }) {
+            assertTrue(N.containsDuplicates(new Date[] { stamp, date }, sorted));
+            assertFalse(N.containsDuplicates(new Date[] { date, stamp }, sorted));
+            assertTrue(N.containsDuplicates(new Date[] { null, stamp, date }, sorted));
+            assertFalse(N.containsDuplicates(new Date[] { null, date, stamp }, sorted));
+            assertTrue(N.containsDuplicates(new Date[] { null, stamp, null, date, null }, 1, 4, sorted));
+            assertFalse(N.containsDuplicates(new Date[] { null, date, null, stamp, null }, 1, 4, sorted));
+            assertTrue(N.containsDuplicates(List.of(stamp, date), sorted));
+            assertFalse(N.containsDuplicates(List.of(date, stamp), sorted));
+        }
     }
 
     @Test

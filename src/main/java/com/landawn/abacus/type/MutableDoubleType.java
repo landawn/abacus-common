@@ -55,12 +55,6 @@ public class MutableDoubleType extends NumberType<MutableDouble> {
     /**
      * Converts a {@link MutableDouble} object to its decimal string representation.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code MutableDouble} object to convert, may be {@code null}
      * @return the decimal string representation of the double value, or {@code null} if the input is {@code null}
      * @see #valueOf(String)
@@ -74,10 +68,6 @@ public class MutableDoubleType extends NumberType<MutableDouble> {
     /**
      * Parses a string to create a {@link MutableDouble} object.
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to parse, may be {@code null} or empty
      * @return a {@code MutableDouble} containing the parsed double value,
      *         or {@code null} if the input is {@code null} or empty
@@ -87,32 +77,44 @@ public class MutableDoubleType extends NumberType<MutableDouble> {
      */
     @Override
     public MutableDouble valueOf(final String str) throws NumberFormatException {
-        return Strings.isEmpty(str) ? null : MutableDouble.of(Numbers.toDouble(str));
+        if (Strings.isEmpty(str)) {
+            return null;
+        }
+
+        final double value = shortFloatingPoint(str, false);
+        return MutableDouble.of(Double.isNaN(value) ? Numbers.toDouble(str) : value);
+    }
+
+    /**
+     * Parses a slice with the grammar and empty-value policy of {@link #valueOf(String)}.
+     *
+     * @throws NumberFormatException if the nonempty slice is malformed
+     */
+    @Override
+    public MutableDouble valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, NumberFormatException {
+        final double value = getClass() == MutableDoubleType.class ? shortFloatingPoint(cbuf, offset, length, false) : Double.NaN;
+        return Double.isNaN(value) ? super.valueOf(cbuf, offset, length) : MutableDouble.of(value);
     }
 
     /**
      * Converts an object to a new {@link MutableDouble}.
      *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
+     *
      * @param obj the object to convert; may be {@code null}
      * @return a new {@code MutableDouble} containing the converted value, or {@code null} if {@code obj} is {@code null},
      *         an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
      * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code double}
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public MutableDouble valueOf(final Object obj) throws NumberFormatException {
-        if (obj == null) {
-            return null;
-        } else if (obj instanceof MutableDouble md) {
-            return MutableDouble.of(md.value());
-        }
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        final Object val = Utils.unwrapValue(obj);
-
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return null;
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof MutableDouble md) {
             return MutableDouble.of(md.value());
@@ -206,31 +208,18 @@ public class MutableDoubleType extends NumberType<MutableDouble> {
     /**
      * Appends the decimal string representation of a {@link MutableDouble} to an {@link Appendable}.
      * Writes {@code "null"} when {@code x} is {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the target to write to
      * @param x the {@code MutableDouble} to append, may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final MutableDouble x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(N.stringOf(x.value()));
+            AbstractDoubleType.appendDouble(appendable, x.value());
         }
     }
 
@@ -238,13 +227,6 @@ public class MutableDoubleType extends NumberType<MutableDouble> {
      * Writes the double value of a {@link MutableDouble} to a {@link CharacterWriter}.
      * Writes {@code null} when {@code x} is {@code null}, or zero when
      * {@link JsonXmlSerConfig#isWriteNullNumberAsZero()} is enabled.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code MutableDouble} to write, may be {@code null}
@@ -254,14 +236,8 @@ public class MutableDoubleType extends NumberType<MutableDouble> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final MutableDouble x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            if (config != null && config.isWriteNullNumberAsZero()) {
-                writer.write(0.0d);
-            } else {
-                writer.write(NULL_CHAR_ARRAY);
-            }
-        } else {
-            writer.write(x.value());
+        if (!writeNullNumberIfNeeded(writer, x == null, config)) {
+            writer.write(x == null ? 0.0d : x.value());
         }
     }
 }

@@ -64,9 +64,8 @@ public final class PrimitiveCharType extends AbstractCharacterType {
      *
      * @return the Class object for the primitive char type
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
-    public Class javaType() {
+    public Class<Character> javaType() {
         return char.class;
     }
 

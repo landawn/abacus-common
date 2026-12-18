@@ -143,6 +143,57 @@ public class PoolMemoryAccountingTest extends TestBase {
     }
 
     @Test
+    public void removalThroughAnEqualKeyReleasesTheChargeEvenIfASecondLookupFails() {
+        class Key {
+            final int id;
+
+            Key(final int id) {
+                this.id = id;
+            }
+
+            @Override
+            public int hashCode() {
+                return id;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                return obj instanceof Key other && other.id == id;
+            }
+        }
+
+        for (int index = 0; index < 3; index++) {
+            try (GenericKeyedObjectPool<Key, Value> pool = new GenericKeyedObjectPool<>(3, 0, EvictionPolicy.FIFO, false, 0.5f, 60,
+                    (key, value) -> value.measure())) {
+                final Value[] values = { new Value("first", 10), new Value("middle", 20), new Value("last", 30) };
+                for (int i = 0; i < values.length; i++) {
+                    assertTrue(pool.put(new Key(i), values[i]));
+                }
+
+                final Key alias = new Key(index) {
+                    @Override
+                    public int hashCode() {
+                        if (pool.size() < values.length) {
+                            throw new IllegalStateException("Cannot hash after detachment");
+                        }
+                        return super.hashCode();
+                    }
+                };
+
+                final Value removed = pool.remove(alias);
+                assertSame(values[index], removed);
+                assertEquals(60 - removed.bytes, pool.stats().dataSize());
+                assertTrue(pool.put(new Key(3), removed), "the detached charge must be available for reuse");
+                assertEquals(60, pool.stats().dataSize());
+                for (int i = 0; i < values.length; i++) {
+                    assertSame(values[i], pool.remove(new Key(i == index ? 3 : i)));
+                }
+                assertEquals(0, pool.stats().dataSize());
+            }
+        }
+    }
+
+    @Test
     public void duplicateIdentityHasSeparateLifoAndFifoCharges() {
         try (GenericObjectPool<Value> pool = objects(EvictionPolicy.FIFO, 100)) {
             final Value value = new Value("same", 10);

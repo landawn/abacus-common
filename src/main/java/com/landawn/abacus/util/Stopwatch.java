@@ -25,19 +25,9 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 /**
- * <p>Note: It's copied from Google Guava under Apache License 2.0 and may be modified.</p>
+ * Measures elapsed time in nanoseconds using {@link System#nanoTime()} or a custom {@link Ticker}.
  *
- * <p>An object that measures elapsed time in nanoseconds. It is useful to measure elapsed time using
- * this class instead of direct calls to {@link System#nanoTime} for a few reasons:</p>
- *
- * <ul>
- *   <li>An alternate time source can be substituted, for testing or performance reasons.</li>
- *   <li>As documented by {@code nanoTime}, the value returned has no absolute meaning, and can only
- *       be interpreted as relative to another timestamp returned by {@code nanoTime} at a different
- *       time. {@code Stopwatch} is a more effective abstraction because it exposes only these
- *       relative values, not the absolute ones.</li>
- * </ul>
- *
+ * <p>Adapted from Google Guava under the Apache License 2.0.</p>
  * <p><b>Basic usage:</b></p>
  * <pre>{@code
  * Stopwatch stopwatch = Stopwatch.createStarted();
@@ -49,22 +39,25 @@ import java.util.concurrent.TimeUnit;
  * log.info("time: " + stopwatch);   // logs formatted string like "12.30 ms"
  * }</pre>
  *
- * <p>Stopwatch methods are not idempotent; it is an error to start or stop a stopwatch that is
- * already in the desired state.</p>
+ * <p>Calling {@link #start()} while running or {@link #stop()} while stopped
+ * throws {@link IllegalStateException}. Each start resumes the prior total
+ * until {@link #reset()} clears it.</p>
  *
- * <p>When testing code that uses this class, use {@link #createUnstarted(Ticker)} or {@link
- * #createStarted(Ticker)} to supply a fake or mock ticker. This allows you to simulate any valid
- * behavior of the stopwatch.</p>
+ * <p>For deterministic tests, pass a controllable ticker to {@link #createUnstarted(Ticker)}
+ * or {@link #createStarted(Ticker)}. During {@link Ticker#read()}, that ticker can
+ * inspect {@link #isRunning()} or the saved time of a stopped watch. A callback
+ * that changes this watch or needs another reading from it throws
+ * {@link IllegalStateException}.</p>
  *
- * <p><b>Note:</b> This class is not thread-safe.</p>
+ * <p>This class is not thread-safe. Each timed interval must fit in a signed
+ * {@code long} number of nanoseconds, even if the ticker wraps around. Accumulating
+ * several such intervals can also overflow. If a ticker throws or the total
+ * overflows, the operation leaves the watch in its previous state.</p>
  *
- * <p><b>⚠️ {@code elapsed()} returns {@link java.time.Duration}, not
- * {@link com.landawn.abacus.util.Duration}.</b> Both types are named {@code Duration} and this class
- * lives in the same package as the Abacus one, so a caller with {@code import
- * com.landawn.abacus.util.*;} will not compile {@code Duration d = stopwatch.elapsed();}. Either
- * import {@code java.time.Duration} explicitly, or convert with
- * {@code com.landawn.abacus.util.Duration.ofMillis(stopwatch.elapsed(TimeUnit.MILLISECONDS))} &mdash;
- * which discards the sub-millisecond part that this stopwatch measures.</p>
+ * <p>{@link #elapsed()} returns {@link java.time.Duration}. To obtain the
+ * millisecond-based {@link com.landawn.abacus.util.Duration}, use
+ * {@code com.landawn.abacus.util.Duration.ofMillis(stopwatch.elapsed(TimeUnit.MILLISECONDS))}.
+ * This conversion discards fractions of a millisecond.</p>
  *
  * <p><b>Warning for Android users:</b> a stopwatch with default behavior may not continue to keep
  * time while the device is asleep. Instead, create one like this:</p>
@@ -85,6 +78,7 @@ public final class Stopwatch {
     private final Ticker ticker;
 
     private boolean isRunning;
+    private boolean readingTicker;
 
     private long elapsedNanos;
 
@@ -278,18 +272,14 @@ public final class Stopwatch {
      * }</pre>
      *
      * @return this {@code Stopwatch} instance for method chaining
-     * @throws IllegalStateException if the stopwatch is already running
+     * @throws IllegalStateException if the stopwatch is already running or reading its ticker
      * @see #stop()
      * @see #isRunning()
      */
     public Stopwatch start() throws IllegalStateException {
         N.checkState(!isRunning, "This stopwatch is already running.");
-        final long tick = ticker.read();
-
-        // Commit the state change only after the external time source succeeds. A custom ticker
-        // is allowed to throw an unchecked exception; in that case this stopwatch stays stopped.
+        startTick = readTick();
         isRunning = true;
-        startTick = tick;
         return this;
     }
 
@@ -315,7 +305,7 @@ public final class Stopwatch {
      * }</pre>
      *
      * @return this {@code Stopwatch} instance for method chaining
-     * @throws IllegalStateException if the stopwatch is already stopped
+     * @throws IllegalStateException if the stopwatch is already stopped or reading its ticker
      * @throws ArithmeticException if adding this interval would overflow the signed
      * {@code long} nanosecond representation; in that case the stopwatch remains running
      * @see #start()
@@ -323,12 +313,7 @@ public final class Stopwatch {
      */
     public Stopwatch stop() throws IllegalStateException, ArithmeticException {
         N.checkState(isRunning, "This stopwatch is already stopped.");
-        final long tick = ticker.read();
-        final long newElapsedNanos = Math.addExact(elapsedNanos, tick - startTick);
-
-        // As in start(), commit only after both the external time source and arithmetic succeed.
-        // This preserves the running state if a custom ticker fails or the total overflows.
-        elapsedNanos = newElapsedNanos;
+        elapsedNanos = currentElapsedNanos();
         isRunning = false;
         return this;
     }
@@ -356,24 +341,42 @@ public final class Stopwatch {
      * }</pre>
      *
      * @return this {@code Stopwatch} instance for method chaining
+     * @throws IllegalStateException if called from this stopwatch's ticker during a read
      * @see #start()
      */
-    public Stopwatch reset() {
+    public Stopwatch reset() throws IllegalStateException {
+        checkNotReading();
         elapsedNanos = 0;
         isRunning = false;
         return this;
     }
 
-    private long elapsedNanos() {
-        return isRunning ? Math.addExact(elapsedNanos, ticker.read() - startTick) : elapsedNanos;
+    private void checkNotReading() {
+        N.checkState(!readingTicker, "Recursive operation on a stopwatch while reading its ticker.");
+    }
+
+    private long readTick() {
+        // A nested stop could otherwise add the active interval twice. Keep the
+        // guard local to this watch so several watches can share the same ticker.
+        checkNotReading();
+        readingTicker = true;
+        try {
+            return ticker.read();
+        } finally {
+            readingTicker = false;
+        }
+    }
+
+    private long currentElapsedNanos() {
+        // Subtraction permits ticker wraparound. Only the accumulated total needs checked addition.
+        return isRunning ? Math.addExact(elapsedNanos, readTick() - startTick) : elapsedNanos;
     }
 
     /**
      * Returns the current elapsed time shown on this stopwatch, expressed in the desired time unit,
-     * with any fraction rounded down. This method can be called whether the stopwatch is running or stopped.
+     * with any fraction truncated toward zero. This method can be called whether the stopwatch is running or stopped.
      *
-     * <p><b>Note:</b> the overhead of measurement can be more than a microsecond, so it is generally
-     * not useful to specify {@link TimeUnit#NANOSECONDS} precision here.</p>
+     * <p>Converting to a finer unit does not improve the resolution of the underlying ticker.</p>
      *
      * <p>It is generally not a good idea to use an ambiguous, unitless {@code long} to represent
      * elapsed time. Therefore, we recommend using {@link #elapsed()} instead, which returns a
@@ -385,7 +388,7 @@ public final class Stopwatch {
      * doSomething();
      * sw.elapsed(TimeUnit.MILLISECONDS);  // returns elapsed in milliseconds
      * sw.elapsed(TimeUnit.NANOSECONDS);   // returns elapsed in nanoseconds
-     * sw.elapsed(TimeUnit.SECONDS);       // returns elapsed in seconds (rounded down)
+     * sw.elapsed(TimeUnit.SECONDS);       // returns elapsed in seconds (truncated toward zero)
      *
      * Stopwatch.createUnstarted().elapsed(TimeUnit.MILLISECONDS);   // returns 0 (never started)
      *
@@ -393,16 +396,17 @@ public final class Stopwatch {
      * }</pre>
      *
      * @param desiredUnit the unit of time to express the elapsed time in; must not be {@code null}
-     * @return the elapsed time in the specified unit, rounded down
+     * @return the elapsed time in the specified unit, truncated toward zero
      * @throws IllegalArgumentException if {@code desiredUnit} is {@code null}
+     * @throws IllegalStateException if a running stopwatch is already reading its ticker
      * @throws ArithmeticException if the accumulated running time cannot be represented as a
      *         signed {@code long} number of nanoseconds
      * @see #elapsed()
      */
-    public long elapsed(final TimeUnit desiredUnit) throws IllegalArgumentException, ArithmeticException {
+    public long elapsed(final TimeUnit desiredUnit) throws IllegalArgumentException, IllegalStateException, ArithmeticException {
         N.checkArgNotNull(desiredUnit, cs.desiredUnit);
 
-        return desiredUnit.convert(elapsedNanos(), NANOSECONDS);
+        return desiredUnit.convert(currentElapsedNanos(), NANOSECONDS);
     }
 
     /**
@@ -431,11 +435,12 @@ public final class Stopwatch {
      * }</pre>
      *
      * @return a {@code java.time.Duration} representing the elapsed time
+     * @throws IllegalStateException if a running stopwatch is already reading its ticker
      * @throws ArithmeticException if the accumulated running time cannot be represented as a
      *         signed {@code long} number of nanoseconds
      */
-    public java.time.Duration elapsed() throws ArithmeticException {
-        return java.time.Duration.ofNanos(elapsedNanos());
+    public java.time.Duration elapsed() throws IllegalStateException, ArithmeticException {
+        return java.time.Duration.ofNanos(currentElapsedNanos());
     }
 
     /**
@@ -468,17 +473,20 @@ public final class Stopwatch {
      * }</pre>
      *
      * @return a string representation of the elapsed time with appropriate unit
+     * @throws IllegalStateException if a running stopwatch is already reading its ticker
      * @throws ArithmeticException if the accumulated running time cannot be represented as a
      *         signed {@code long} number of nanoseconds
      */
     @Override
-    public String toString() throws ArithmeticException {
-        final long nanos = elapsedNanos();
+    public String toString() throws IllegalStateException, ArithmeticException {
+        final long nanos = currentElapsedNanos();
+        if (nanos == 0) {
+            return "0.000 ns";
+        }
 
         final TimeUnit unit = chooseUnit(nanos);
         final double value = (double) nanos / NANOSECONDS.convert(1, unit);
 
-        // Too bad this functionality is not exposed as a regular method call
         return formatCompact4Digits(value) + " " + abbreviate(unit);
     }
 
@@ -498,6 +506,26 @@ public final class Stopwatch {
      * @return the formatted string with up to 4 significant figures
      */
     static String formatCompact4Digits(final double value) {
+        // Unit selection normally puts the magnitude in [1, 1000). Round four digits
+        // directly there, leaving exponential notation and decimal ties to Formatter.
+        final double magnitude = Math.abs(value);
+        if (magnitude >= 1 && magnitude < 1000) {
+            final int scale = magnitude < 10 ? 1000 : magnitude < 100 ? 100 : 10;
+            final double scaled = magnitude * scale;
+            final int whole = (int) scaled;
+            final double fraction = scaled - whole;
+            // Both decimal-to-double conversion and scaling can move an exact tie.
+            if (Math.abs(fraction - 0.5) > 4 * Math.ulp(scaled)) {
+                final String sign = value < 0 ? "-" : "";
+                final int rounded = whole + (fraction < 0.5 ? 0 : 1);
+                if (rounded == 10_000) {
+                    return sign + (scale == 1000 ? "10.00" : scale == 100 ? "100.0" : "1000");
+                }
+                final int digits = rounded % scale;
+                final String padding = scale == 1000 && digits < 10 ? "00" : scale > 10 && digits * 10 < scale ? "0" : "";
+                return sign + (rounded / scale) + "." + padding + digits;
+            }
+        }
         return String.format(Locale.ROOT, "%.4g", value);
     }
 
@@ -521,24 +549,24 @@ public final class Stopwatch {
      * @return the most appropriate {@code TimeUnit} for displaying the given duration
      */
     private static TimeUnit chooseUnit(final long nanos) {
-        // "!= 0" rather than "> 0": convert(..) truncates toward zero and keeps the sign, so with the previous "> 0"
-        // tests every negative elapsed value (a ticker that went backwards) fell through to NANOSECONDS regardless of magnitude.
-        if (DAYS.convert(nanos, NANOSECONDS) != 0) {
+        // Use a nonpositive magnitude so Long.MIN_VALUE is representable too.
+        final long negative = nanos > 0 ? -nanos : nanos;
+        if (negative <= -DAYS.toNanos(1)) {
             return DAYS;
         }
-        if (HOURS.convert(nanos, NANOSECONDS) != 0) {
+        if (negative <= -HOURS.toNanos(1)) {
             return HOURS;
         }
-        if (MINUTES.convert(nanos, NANOSECONDS) != 0) {
+        if (negative <= -MINUTES.toNanos(1)) {
             return MINUTES;
         }
-        if (SECONDS.convert(nanos, NANOSECONDS) != 0) {
+        if (negative <= -SECONDS.toNanos(1)) {
             return SECONDS;
         }
-        if (MILLISECONDS.convert(nanos, NANOSECONDS) != 0) {
+        if (negative <= -MILLISECONDS.toNanos(1)) {
             return MILLISECONDS;
         }
-        if (MICROSECONDS.convert(nanos, NANOSECONDS) != 0) {
+        if (negative <= -MICROSECONDS.toNanos(1)) {
             return MICROSECONDS;
         }
         return NANOSECONDS;

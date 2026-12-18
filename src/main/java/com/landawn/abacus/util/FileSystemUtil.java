@@ -143,15 +143,10 @@ final class FileSystemUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Windows
-     * long freeKb = FileSystemUtil.freeSpaceKb("C:");
-     *
-     * // Unix/Linux
-     * long freeKb = FileSystemUtil.freeSpaceKb("/home");
-     *
-     * // Check if enough space (e.g., 100MB)
-     * if (FileSystemUtil.freeSpaceKb("/tmp") < 100 * 1024) {
-     *     System.err.println("Not enough space!");
+     * String path = new java.io.File(".").getAbsolutePath();
+     * long freeKb = FileSystemUtil.freeSpaceKb(path);
+     * if (freeKb < 100 * 1024) {
+     *     System.err.println("Less than 100 MiB free");
      * }
      * }</pre>
      *
@@ -330,18 +325,11 @@ final class FileSystemUtil {
         // Drain the directory listing but retain only the final nonblank free-space summary.
         final List<String> lines = performCommand(cmdAttrs, 1, timeout, java.util.Map.of("ABACUS_FREE_SPACE_PATH", path), true);
 
-        // now iterate over the lines we just read and find the LAST
-        // non-empty line (the free space bytes should be in the last element
-        // of the ArrayList anyway, but this will ensure it works even if it's
-        // not, still assuming it is on the last non-blank line)
-        for (int i = lines.size() - 1; i >= 0; i--) {
-            final String line = lines.get(i);
-            if (!line.isEmpty()) {
-                return parseDir(line, path);
-            }
+        final String summary = lines.get(0);
+        if (summary.isEmpty()) {
+            throw new IOException("Command line 'dir /-c' did not return any info for path '" + path + "'");
         }
-        // all lines are blank
-        throw new IOException("Command line 'dir /-c' did not return any info " + "for path '" + path + "'"); //NOSONAR
+        return parseDir(summary, path);
     }
 
     /**
@@ -354,40 +342,23 @@ final class FileSystemUtil {
      * @throws IOException if the output contains no digits, or the extracted byte count is not a non-negative long
      */
     long parseDir(final String line, final String path) throws NullPointerException, IOException {
-        // read from the end of the line to find the last numeric
-        // character on the line, then continue until we find the first
-        // non-numeric character, and everything between that and the last
-        // numeric character inclusive is our free space bytes count
-        int bytesStart = 0;
-        int bytesEnd = 0;
-        int j = line.length() - 1;
-        innerLoop1: while (j >= 0) { //NOSONAR
-            final char c = line.charAt(j);
-            if (Character.isDigit(c)) {
-                // found the last numeric character, this is the end of
-                // the free space bytes count
-                bytesEnd = j + 1;
-                //noinspection UnnecessaryLabelOnBreakStatement
-                break innerLoop1;
-            }
-            j--;
+        int bytesEnd = line.length();
+        while (bytesEnd > 0 && !Character.isDigit(line.charAt(bytesEnd - 1))) {
+            bytesEnd--;
         }
-        innerLoop2: while (j >= 0) { //NOSONAR
-            final char c = line.charAt(j);
+
+        int bytesStart = bytesEnd;
+        while (bytesStart > 0) {
+            final char c = line.charAt(bytesStart - 1);
             if (!Character.isDigit(c) && c != ',' && c != '.') {
-                // found the next non-numeric character, this is the
-                // beginning of the free space bytes count
-                bytesStart = j + 1;
-                //noinspection UnnecessaryLabelOnBreakStatement
-                break innerLoop2;
+                break;
             }
-            j--;
+            bytesStart--;
         }
-        // bytesEnd stays 0 only when innerLoop1 found no digit at all; j < 0 alone is not a valid
-        // discriminator because innerLoop2 also drives j below 0 when the digits reach index 0
-        // (a bare numeric line), which is a valid parse with bytesStart == 0.
-        if (bytesEnd == 0) {
-            throw new IOException("Command line 'dir /-c' did not return valid info " + "for path '" + path + "'");
+
+        // The backward scan stops at the sign. Reject it instead of reporting a negative count as free space.
+        if (bytesEnd == 0 || (bytesStart > 0 && line.charAt(bytesStart - 1) == '-')) {
+            throw new IOException("Command line 'dir /-c' did not return valid info for path '" + path + "'");
         }
 
         // remove commas and dots in the bytes count
@@ -434,36 +405,54 @@ final class FileSystemUtil {
         final String operand = new File(path).getAbsolutePath();
         final String[] cmdAttrs = flags != null ? new String[] { DF, flags, operand } : new String[] { DF, operand };
 
-        // perform the command, asking for up to 3 lines (header, interesting, overflow)
-        final List<String> lines = performCommand(cmdAttrs, 3, timeout);
+        // A long filesystem name can occupy a line of its own.
+        return parseUnix(performCommand(cmdAttrs, 3, timeout), path);
+    }
+
+    /**
+     * Extracts the available block count from a df header and one or two data lines.
+     *
+     * @param lines the command output
+     * @param path the path used in error messages
+     * @return the number of available blocks in the units selected by the command
+     * @throws IOException if the result is missing or is not a non-negative long
+     */
+    long parseUnix(final List<String> lines, final String path) throws IOException {
         if (lines.size() < 2) {
-            // unknown problem, throw exception
-            throw new IOException("Command line '" + DF + "' did not return info as expected " + "for path '" + path + "'- response was " + lines); //NOSONAR
+            throw new IOException("Command line '" + DF + "' did not return info as expected for path '" + path + "'- response was " + lines);
         }
-        final String line2 = lines.get(1); // the line we're interested in
 
-        // Now, we tokenize the string. The fourth element is what we want.
-        StringTokenizer tok = new StringTokenizer(line2, " ");
-        if (tok.countTokens() < 4) {
-            // could be long Filesystem, thus data on third line
-            if (tok.countTokens() == 1 && lines.size() >= 3) {
-                final String line3 = lines.get(2); // the line may be interested in
-                tok = new StringTokenizer(line3, " ");
-            } else {
-                throw new IOException("Command line '" + DF + "' did not return data as expected " + "for path '" + path + "'- check path is valid"); //NOSONAR
+        // Both device and mount names can contain spaces. Find the first capacity column
+        // after the block counts, before any extra inode percentage on BSD and macOS.
+        String fallback = null;
+        for (int i = 1; i < lines.size(); i++) {
+            final StringTokenizer fields = new StringTokenizer(lines.get(i));
+            if (i == 1 && fields.hasMoreTokens()) {
+                fields.nextToken(); // First word of the filesystem name.
             }
-        } else {
-            tok.nextToken(); // Ignore Filesystem
+
+            String previous = null;
+            int countsBeforePrevious = 0;
+            while (fields.hasMoreTokens()) {
+                final String field = fields.nextToken();
+                if (countsBeforePrevious >= 2 && (field.endsWith("%") || field.equals("-"))) {
+                    return parseBytes(previous, path);
+                }
+
+                countsBeforePrevious = Strings.isAsciiInteger(previous) ? countsBeforePrevious + 1 : 0;
+                if (countsBeforePrevious == 2 && fallback == null) {
+                    // Some variants omit the capacity column entirely.
+                    fallback = field;
+                }
+                previous = field;
+            }
         }
 
-        if (tok.countTokens() < 3) {
-            throw new IOException("Command line '" + DF + "' did not return data as expected for path '" + path + "' - check path is valid"); //NOSONAR
+        if (fallback == null) {
+            throw new IOException("Command line '" + DF + "' did not return data as expected for path '" + path + "' - check path is valid");
         }
 
-        tok.nextToken(); // Ignore 1K-blocks
-        tok.nextToken(); // Ignore Used
-        final String freeSpace = tok.nextToken();
-        return parseBytes(freeSpace, path);
+        return parseBytes(fallback, path);
     }
 
     //-----------------------------------------------------------------------

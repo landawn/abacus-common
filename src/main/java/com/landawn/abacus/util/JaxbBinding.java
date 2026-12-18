@@ -30,6 +30,9 @@ import java.util.Set;
 
 import javax.xml.namespace.QName;
 import javax.xml.parsers.SAXParser;
+import javax.xml.stream.XMLStreamConstants;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.XMLStreamReader;
 import javax.xml.transform.sax.SAXSource;
 
 import org.xml.sax.Attributes;
@@ -44,6 +47,7 @@ import org.xml.sax.helpers.DefaultHandler;
 import com.landawn.abacus.annotation.Internal;
 
 import jakarta.xml.bind.JAXBContext;
+import jakarta.xml.bind.JAXBElement;
 import jakarta.xml.bind.JAXBException;
 import jakarta.xml.bind.Marshaller;
 import jakarta.xml.bind.UnmarshalException;
@@ -75,20 +79,8 @@ public final class JaxbBinding {
     };
 
     private final Class<?> type;
-    private final List<Class<?>[]> alternatives = new ArrayList<>(3);
-    // Names are provider/context-specific. The cached QNames do not retain the context or its class loader.
-    // Keyed by context IDENTITY through weak keys, not by equals/hashCode as a WeakHashMap would be: a provider or
-    // decorator may define equals so that two distinct contexts compare equal although they bind different roots,
-    // and one context's root names must never decide which documents another context accepts.
-    // Guarded by itself (together with staleContexts); the common path reads lastRoots without locking.
-    private final Map<ContextKey, Roots> contextRoots = new HashMap<>();
-    // Receives the keys of collected contexts; drained under the contextRoots lock before each lookup.
-    private final ReferenceQueue<JAXBContext> staleContexts = new ReferenceQueue<>();
-    // Lock-free fast path for repeated documents bound by the same context. The weak reference keeps the
-    // context (and its loaders) collectable.
-    private volatile CachedRoots lastRoots;
-
-    private final XmlUtil.LoaderJaxbCache<Boolean> contexts = new XmlUtil.LoaderJaxbCache<>();
+    private final Registry registry;
+    private static final Class<?>[] NO_TYPES = new Class<?>[0];
 
     /**
      * Root element names of one bound context.
@@ -107,33 +99,17 @@ public final class JaxbBinding {
     private record CachedRoots(WeakReference<JAXBContext> context, Roots roots) {
     }
 
-    /**
-     * Weak map key that compares contexts by identity. The identity hash is captured up front so that a key whose
-     * context has been collected keeps its bucket and can still be removed (it then only equals itself).
-     */
-    private static final class ContextKey extends WeakReference<JAXBContext> {
-        private final int identityHashCode;
+    // Ordinary models use XmlUtil's class cache directly. Only registry-aware models need
+    // a second context cache and per-provider root names. Context identity matters even when
+    // two provider contexts compare equal because they can bind different sets of roots.
+    private static final class Registry {
+        final ContextPlan plan;
+        final Map<XmlUtil.IdentityWeakReference<JAXBContext>, Roots> roots = HashMap.newHashMap(1);
+        final ReferenceQueue<JAXBContext> staleContexts = new ReferenceQueue<>();
+        volatile CachedRoots lastRoots;
 
-        ContextKey(final JAXBContext context, final ReferenceQueue<JAXBContext> queue) {
-            super(context, queue);
-            identityHashCode = System.identityHashCode(context);
-        }
-
-        @Override
-        public int hashCode() {
-            return identityHashCode;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            if (this == obj) {
-                return true;
-            }
-            if (!(obj instanceof ContextKey)) {
-                return false;
-            }
-            final JAXBContext context = get();
-            return context != null && context == ((ContextKey) obj).get();
+        Registry(final List<Class<?>[]> alternatives) {
+            plan = new ContextPlan(alternatives);
         }
     }
 
@@ -163,7 +139,7 @@ public final class JaxbBinding {
             for (final Class<?>[] actual : runtimePlans) {
                 addPlan(plans, seen, new LinkedHashSet<>(Arrays.asList(actual)));
             }
-            return new ContextPlan(plans, new XmlUtil.LoaderJaxbCache<>());
+            return new ContextPlan(plans);
         }
     };
 
@@ -177,8 +153,16 @@ public final class JaxbBinding {
     }
 
     private record ContextPlan(List<Class<?>[]> alternatives, XmlUtil.LoaderJaxbCache<Boolean> contexts) {
+        ContextPlan(final List<Class<?>[]> alternatives) {
+            this(alternatives, new XmlUtil.LoaderJaxbCache<>());
+        }
+
+        XmlUtil.JaxbContextSlot slot() {
+            return contexts.slot(Thread.currentThread().getContextClassLoader(), Boolean.TRUE);
+        }
+
         JAXBContext get() throws JAXBException {
-            return contexts.slot(Thread.currentThread().getContextClassLoader(), Boolean.TRUE).get(alternatives);
+            return slot().get(alternatives);
         }
     }
 
@@ -194,7 +178,7 @@ public final class JaxbBinding {
     }
 
     private List<Class<?>[]> bindingAlternatives() {
-        return alternatives.isEmpty() ? List.<Class<?>[]> of(new Class<?>[] { type }) : alternatives;
+        return registry == null ? List.<Class<?>[]> of(new Class<?>[] { type }) : registry.plan.alternatives();
     }
 
     private JaxbBinding(final Class<?> type) {
@@ -204,29 +188,21 @@ public final class JaxbBinding {
         // JDK) when it names a class that is absent at run time. Such a model or registry is treated as if it
         // declared no registry, so the model is bound the way it would be without one, and any failure to bind it
         // is reported by the JAXB provider when the context is created, never by this discovery.
-        final Set<Class<?>> explicit = new LinkedHashSet<>();
+        Set<Class<?>> bound = new LinkedHashSet<>(4);
+        bound.add(type);
         for (final Class<?> other : seeAlso(type)) {
             try {
-                if (other != type && other.isAnnotationPresent(XmlRegistry.class)) {
-                    explicit.add(other);
+                if (!bound.contains(other) && other.isAnnotationPresent(XmlRegistry.class)) {
+                    // Publish the expanded set only after the entire optional registry has been read.
+                    final Set<Class<?>> withRegistry = new LinkedHashSet<>(bound);
+                    addRegistryTypes(other, withRegistry);
+                    bound = withRegistry;
                 }
             } catch (final TypeNotPresentException | ArrayStoreException | LinkageError ignored) {
-                // Not a usable registry.
+                // Optional registry skipped.
             }
         }
-
-        final Set<Class<?>> bound = new LinkedHashSet<>();
-        bound.add(type);
-        for (final Class<?> registry : explicit) {
-            // Collect into a copy: a registry whose references cannot be read contributes nothing at all.
-            final Set<Class<?>> withRegistry = new LinkedHashSet<>(bound);
-            try {
-                addRegistryTypes(registry, withRegistry);
-                bound.addAll(withRegistry);
-            } catch (final TypeNotPresentException | ArrayStoreException | LinkageError ignored) {
-                // Optional registry skipped; see above.
-            }
-        }
+        final List<Class<?>[]> alternatives = new ArrayList<>(3);
         final String pkg = type.getPackageName();
         final ClassLoader modelLoader = type.getClassLoader();
         if (modelLoader != null && modelLoader != ClassLoader.getPlatformClassLoader() && !pkg.isEmpty() && !pkg.startsWith("jakarta.") && !type.isArray()) {
@@ -248,6 +224,9 @@ public final class JaxbBinding {
         }
         if (!alternatives.isEmpty()) {
             alternatives.add(new Class<?>[] { type });
+            registry = new Registry(alternatives);
+        } else {
+            registry = null;
         }
     }
 
@@ -255,6 +234,7 @@ public final class JaxbBinding {
      * Returns the cached discovery result for a model.
      * @param type the JAXB model class
      * @return the element binding for this model class
+     * @throws NullPointerException if {@code type} is null
      */
     public static JaxbBinding of(final Class<?> type) {
         return BINDINGS.get(type);
@@ -270,9 +250,9 @@ public final class JaxbBinding {
     private static Class<?>[] seeAlso(final Class<?> cls) {
         try {
             final XmlSeeAlso also = cls.getAnnotation(XmlSeeAlso.class);
-            return also == null ? new Class<?>[0] : also.value();
+            return also == null ? NO_TYPES : also.value();
         } catch (final TypeNotPresentException | ArrayStoreException | LinkageError e) {
-            return new Class<?>[0];
+            return NO_TYPES;
         }
     }
 
@@ -336,17 +316,18 @@ public final class JaxbBinding {
     }
 
     private Roots rootsFor(final JAXBContext context, final Class<?>[] bound) {
-        final CachedRoots last = lastRoots;
-        if (last != null && last.context().get() == context) {
+        final CachedRoots last = registry.lastRoots;
+        if (last != null && last.context().refersTo(context)) {
             return last.roots();
         }
         Roots roots;
-        synchronized (contextRoots) {
+        synchronized (registry) {
             Reference<? extends JAXBContext> stale;
-            while ((stale = staleContexts.poll()) != null) {
-                contextRoots.remove(stale);
+            while ((stale = registry.staleContexts.poll()) != null) {
+                registry.roots.remove(stale);
             }
-            roots = contextRoots.get(new ContextKey(context, null));
+            final var key = new XmlUtil.IdentityWeakReference<>(context, registry.staleContexts);
+            roots = registry.roots.get(key);
             if (roots == null) {
                 roots = readProviderRoots(context);
                 if (roots == null) {
@@ -363,10 +344,10 @@ public final class JaxbBinding {
                         recordRoot(roots, name, entry.getValue());
                     }
                 }
-                contextRoots.put(new ContextKey(context, staleContexts), roots);
+                registry.roots.put(key, roots);
             }
+            registry.lastRoots = new CachedRoots(key, roots);
         }
-        lastRoots = new CachedRoots(new WeakReference<>(context), roots);
         return roots;
     }
 
@@ -493,7 +474,7 @@ public final class JaxbBinding {
     }
 
     private boolean isCompatible(final Class<?> declared) {
-        return ClassUtil.wrap(type).isAssignableFrom(ClassUtil.wrap(declared)) || declared.isAssignableFrom(type);
+        return ClassUtil.wrapPrimitive(type).isAssignableFrom(ClassUtil.wrapPrimitive(declared)) || declared.isAssignableFrom(type);
     }
 
     private void recordRoot(final Roots roots, final QName name, final Class<?> declared) {
@@ -512,8 +493,22 @@ public final class JaxbBinding {
         return schema == null ? "" : schema.namespace();
     }
 
-    private JAXBContext registryContext() throws JAXBException {
-        return contexts.slot(Thread.currentThread().getContextClassLoader(), Boolean.TRUE).get(alternatives);
+    /**
+     * Creates the marshaller for a non-null value. Context and marshaller creation failures surface as the
+     * {@link RuntimeException} that {@link XmlUtil#createMarshaller(Class)} throws, with or without a bound registry.
+     *
+     * @param obj the value to marshal
+     * @return a marshaller bound to the value's model, its registries and, for a {@link JAXBElement}, its declared type
+     * @throws NullPointerException if {@code obj} is null
+     * @throws RuntimeException if the JAXB context or marshaller cannot be created
+     */
+    public static Marshaller createMarshallerFor(final Object obj) throws RuntimeException {
+        if (obj instanceof JAXBElement<?> element) {
+            final Class<?> declared = element.getDeclaredType();
+            final Object value = element.getValue();
+            return of(declared).createMarshaller(value == null ? declared : value.getClass());
+        }
+        return of(obj.getClass()).createMarshaller();
     }
 
     /**
@@ -523,11 +518,11 @@ public final class JaxbBinding {
      * @throws RuntimeException if the context or marshaller cannot be created, converted as {@link XmlUtil#createMarshaller(Class)} does
      */
     public Marshaller createMarshaller() throws RuntimeException {
-        if (alternatives.isEmpty()) {
+        if (registry == null) {
             return XmlUtil.createMarshaller(type);
         }
         try {
-            return registryContext().createMarshaller();
+            return registry.plan.get().createMarshaller();
         } catch (final JAXBException e) {
             throw creationFailure(e);
         }
@@ -537,7 +532,8 @@ public final class JaxbBinding {
      * Creates a marshaller for an element declared as this model whose value has another runtime class.
      *
      * @param valueType the runtime class of the element value, or the declared class for a nil element
-     * @return a new marshaller that knows both the declared and runtime element types
+     * @return a new marshaller for both models where supported, falling back to the runtime model
+     * @throws NullPointerException if {@code valueType} is null
      * @throws RuntimeException if the context or marshaller cannot be created, converted as {@link XmlUtil#createMarshaller(Class)} does
      */
     public Marshaller createMarshaller(final Class<?> valueType) throws RuntimeException {
@@ -557,6 +553,8 @@ public final class JaxbBinding {
      * binding. Otherwise a root that the annotation scan cannot see (for example one reached only through a bean property) is read
      * with the expanded context, as a registry-aware context did for every root before roots were selected.
      * The reader's original content and error handlers are restored when the operation finishes.
+     * Both restorations are attempted. Failures are suppressed on a parse failure, or on the first
+     * restoration failure if parsing succeeded.
      *
      * <p>Parser and handler failures are reported as the JAXB runtime reports them for a model without registries: an
      * {@link UnmarshalException} that wraps the {@link SAXException} or {@link IOException}.</p>
@@ -570,31 +568,57 @@ public final class JaxbBinding {
         // Select the context before passing the first element to JAXB. A post-unmarshal type check alone
         // lets constructors and callbacks run on unrelated roots introduced by a package ObjectFactory.
         final XMLReader reader = source.getXMLReader();
-        if (reader == null) {
-            final SAXParser parser = XmlUtil.createSAXParser();
-            try {
-                return unmarshal(new SAXSource(parser.getXMLReader(), source.getInputSource()));
-            } catch (final SAXException e) {
-                throw toUnmarshalException(e);
-            } finally {
-                XmlUtil.recycleSAXParser(parser);
-            }
+        if (reader != null) {
+            // A SAXSource subclass may supply a different reader on the next lookup. JAXB must
+            // use the same reader whose handlers we save and restore.
+            final SAXSource stable = source.getClass() == SAXSource.class ? source : new SAXSource(reader, source.getInputSource());
+            return unmarshalAndRestore(stable, reader);
         }
+
+        final SAXParser parser = XmlUtil.createSAXParser();
+        try {
+            final XMLReader configured = parser.getXMLReader();
+            if (configured == null) {
+                throw new UnmarshalException("The SAX parser supplied no XMLReader");
+            }
+            return unmarshalAndRestore(new SAXSource(configured, source.getInputSource()), configured);
+        } catch (final SAXException e) {
+            throw toUnmarshalException(e);
+        } finally {
+            XmlUtil.recycleSAXParser(parser);
+        }
+    }
+
+    private Object unmarshalAndRestore(final SAXSource source, final XMLReader reader) throws JAXBException {
         final ContentHandler previousContentHandler = reader.getContentHandler();
         final ErrorHandler previousErrorHandler = reader.getErrorHandler();
+        Throwable failure = null;
+
         try {
-            if (alternatives.isEmpty()) {
+            return unmarshal(source, reader);
+        } catch (final Throwable e) {
+            // Other JVM languages can propagate undeclared checked failures from SAX callbacks.
+            failure = e;
+            throw e;
+        } finally {
+            restoreHandlers(reader, previousContentHandler, previousErrorHandler, failure);
+        }
+    }
+
+    private Object unmarshal(final SAXSource source, final XMLReader reader) throws JAXBException {
+        try {
+            if (registry == null) {
                 // Even the ordinary unmarshaller replaces handlers on a caller-supplied reader.
                 return XmlUtil.createUnmarshaller(type).unmarshal(source);
             }
-            final XmlUtil.JaxbContextSlot slot = contexts.slot(Thread.currentThread().getContextClassLoader(), Boolean.TRUE);
+            final XmlUtil.JaxbContextSlot slot = registry.plan.slot();
             final JAXBContext context;
             try {
-                context = slot.get(alternatives);
+                context = slot.get(registry.plan.alternatives());
             } catch (final JAXBException e) {
                 throw creationFailure(e);
             }
-            final Class<?>[] bound = alternatives.get(slot.bindingIndex());
+            final Class<?>[] bound = registry.plan.alternatives().get(slot.bindingIndex());
             final RootHandler root = new RootHandler(reader, context, bound);
             reader.setContentHandler(root);
             reader.setErrorHandler(root);
@@ -607,9 +631,31 @@ public final class JaxbBinding {
             throw toUnmarshalException(e);
         } catch (final IOException e) {
             throw new UnmarshalException(e);
+        }
+    }
+
+    private static void restoreHandlers(final XMLReader reader, final ContentHandler content, final ErrorHandler error, Throwable failure) {
+        // Both setters belong to the caller's reader. A failing first setter must not leave the
+        // parser's other handler installed, nor hide the exception that stopped the parse.
+        try {
+            reader.setContentHandler(content);
+        } catch (final Throwable e) {
+            if (failure == null) {
+                failure = e;
+                throw e;
+            }
+
+            ExceptionUtil.transferSuppressed(failure, List.of(e));
         } finally {
-            reader.setContentHandler(previousContentHandler);
-            reader.setErrorHandler(previousErrorHandler);
+            try {
+                reader.setErrorHandler(error);
+            } catch (final Throwable e) {
+                if (failure == null) {
+                    throw e;
+                }
+
+                ExceptionUtil.transferSuppressed(failure, List.of(e));
+            }
         }
     }
 
@@ -632,11 +678,59 @@ public final class JaxbBinding {
         return new UnmarshalException(nested != null ? nested : e);
     }
 
+    // Keep XmlUtil's StAX reader and lifecycle while using the same root selection as
+    // the SAX parser. Binding all of ObjectFactory unconditionally could instantiate a
+    // different model before the caller gets a chance to check the requested type.
+    Object unmarshalValue(final XMLStreamReader source) throws JAXBException {
+        final Object result;
+        if (registry == null) {
+            result = XmlUtil.createUnmarshaller(type).unmarshal(source);
+        } else {
+            final XmlUtil.JaxbContextSlot slot = registry.plan.slot();
+            final JAXBContext context = slot.get(registry.plan.alternatives());
+            final Class<?>[] bound = registry.plan.alternatives().get(slot.bindingIndex());
+            try {
+                if (source.getEventType() == XMLStreamConstants.START_DOCUMENT) {
+                    source.nextTag();
+                }
+                result = rootUnmarshaller(source.getName(), context, bound).unmarshal(source);
+            } catch (final XMLStreamException e) {
+                throw new UnmarshalException(e);
+            } catch (final SAXException e) {
+                // XmlUtil reports a mismatched root as a type error, including for nil elements.
+                final ClassCastException mismatch = new ClassCastException(e.getMessage());
+                mismatch.initCause(e);
+                throw mismatch;
+            }
+        }
+        return result instanceof JAXBElement<?> element && !JAXBElement.class.isAssignableFrom(type) ? element.getValue() : result;
+    }
+
+    private Unmarshaller rootUnmarshaller(final QName root, final JAXBContext context, final Class<?>[] bound) throws SAXException {
+        if (bound.length != 1 || bound[0] != type) {
+            final Roots roots = rootsFor(context, bound);
+            if (!roots.compatible().contains(root)) {
+                if (roots.registered().contains(root)) {
+                    throw new SAXException("Incompatible JAXB root " + root + " for " + type.getName());
+                }
+                // Only the full provider model can rule out roots reached through bean properties.
+                if (roots.complete()) {
+                    return XmlUtil.createUnmarshaller(type);
+                }
+            }
+        }
+        try {
+            return context.createUnmarshaller();
+        } catch (final JAXBException e) {
+            throw creationFailure(e);
+        }
+    }
+
     private final class RootHandler extends DefaultHandler {
         private final XMLReader reader;
         private final JAXBContext context;
         private final Class<?>[] bound;
-        private final List<String> prefixes = new ArrayList<>();
+        private List<String> prefixes;
         private Locator locator;
         private UnmarshallerHandler handler;
 
@@ -653,6 +747,9 @@ public final class JaxbBinding {
 
         @Override
         public void startPrefixMapping(final String prefix, final String uri) {
+            if (prefixes == null) {
+                prefixes = new ArrayList<>(4);
+            }
             prefixes.add(prefix);
             prefixes.add(uri);
         }
@@ -664,42 +761,16 @@ public final class JaxbBinding {
 
         @Override
         public void startElement(final String uri, final String local, final String name, final Attributes attributes) throws SAXException {
-            final QName root = new QName(uri, local);
-            final boolean useContext;
-            if (bound.length == 1 && bound[0] == type) {
-                // The optional factory failed to bind. Only the winning context defines legal roots.
-                useContext = true;
-            } else {
-                final Roots roots = rootsFor(context, bound);
-                if (roots.compatible().contains(root)) {
-                    useContext = true;
-                } else if (roots.registered().contains(root)) {
-                    throw new SAXException("Incompatible JAXB root " + root + " for " + type.getName());
-                } else {
-                    // The provider's full model proves that the expanded context cannot bind this root either.
-                    // An annotation scan cannot see roots reached only through bean properties.
-                    useContext = !roots.complete();
-                }
-            }
-            // Create only the unmarshaller that is used.
-            final Unmarshaller unmarshaller;
-            if (useContext) {
-                try {
-                    unmarshaller = context.createUnmarshaller();
-                } catch (final JAXBException e) {
-                    throw creationFailure(e);
-                }
-            } else {
-                unmarshaller = XmlUtil.createUnmarshaller(type);
-            }
-            handler = unmarshaller.getUnmarshallerHandler();
+            handler = rootUnmarshaller(new QName(uri, local), context, bound).getUnmarshallerHandler();
             reader.setContentHandler(handler);
             if (locator != null) {
                 handler.setDocumentLocator(locator);
             }
             handler.startDocument();
-            for (int i = 0; i < prefixes.size(); i += 2) {
-                handler.startPrefixMapping(prefixes.get(i), prefixes.get(i + 1));
+            if (prefixes != null) {
+                for (int i = 0; i < prefixes.size(); i += 2) {
+                    handler.startPrefixMapping(prefixes.get(i), prefixes.get(i + 1));
+                }
             }
             handler.startElement(uri, local, name, attributes);
         }

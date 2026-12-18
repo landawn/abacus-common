@@ -172,10 +172,7 @@ public class SnappyInputStreamTest extends TestBase {
     }
 
     @Test
-    public void testNeitherMarkNorMarkSupportedChecksForAClosedStreamButResetDoes() throws IOException {
-        // Doc pin: neither mark(int) nor markSupported() can report an IOException, so those two are the
-        // methods that skip ensureOpen(). After close() mark is a silent no-op and markSupported() still
-        // answers, while reset() and the read-side methods throw.
+    public void markIsUnsupportedAndReadsRejectClosedStream() throws IOException {
         final SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(compress("hi".getBytes())));
         in.close();
 
@@ -186,6 +183,9 @@ public class SnappyInputStreamTest extends TestBase {
         assertThrows(IOException.class, in::read);
         assertThrows(IOException.class, in::available);
         assertThrows(IOException.class, () -> in.skip(1));
+        assertThrows(IOException.class, () -> in.read((byte[]) null));
+        assertThrows(IOException.class, () -> in.read(new byte[0]));
+        assertThrows(IOException.class, () -> in.skip(-1));
     }
 
     @Test
@@ -206,27 +206,18 @@ public class SnappyInputStreamTest extends TestBase {
         }
     }
 
-    private static byte[] compress2(final byte[] raw) throws IOException {
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        try (SnappyOutputStream out = new SnappyOutputStream(baos)) {
-            out.write(raw);
-        }
-        return baos.toByteArray();
-    }
-
     @Test
     public void testReadIntoNullBufferThrowsNpe() throws Exception {
-        try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(compress2("abc".getBytes())))) {
+        try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(compress("abc".getBytes())))) {
             final NullPointerException ex = assertThrows(NullPointerException.class, () -> in.read(null, -1, 5));
             assertEquals("b", ex.getMessage());
         }
     }
 
     @Test
-    public void testResetDelegatesToUnderlyingStream() throws Exception {
-        try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(compress2("abc".getBytes())))) {
+    public void testResetIsUnsupported() throws IOException {
+        try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(compress("abc".getBytes())))) {
             assertEquals('a', in.read());
-            // The underlying xerial stream does not support mark/reset.
             assertThrows(IOException.class, in::reset);
         }
     }

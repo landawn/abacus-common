@@ -68,10 +68,10 @@ public interface LongBiConsumer extends Throwables.LongBiConsumer<RuntimeExcepti
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongBiConsumer logger = (a, b) -> System.out.println("Processing: " + a + ", " + b);
-     * LongBiConsumer processor = (a, b) -> processValues(a, b);
-     * LongBiConsumer combined = processor.andThen(logger);
-     * combined.accept(100L, 200L);   // First processes, then logs
+     * List<Long> values = new ArrayList<>();
+     * LongBiConsumer add = (a, b) -> values.add(a + b);
+     * LongBiConsumer subtract = (a, b) -> values.add(a - b);
+     * add.andThen(subtract).accept(100L, 200L);   // values contains [300, -100]
      * }</pre>
      *
      * @param after the operation to perform after this operation.

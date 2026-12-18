@@ -36,13 +36,14 @@ import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.JsonNameTag;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.parser.ParserUtil.XmlNameTag;
+import com.landawn.abacus.parser.entity.ImmutableBuilderEntity;
 import com.landawn.abacus.parser.entity.ImmutableBuilderEntity2;
 import com.landawn.abacus.parser.entity.ImmutableBuilderEntity3;
-import com.landawn.abacus.parser.entity.ImmutableBuilderEntity;
 import com.landawn.abacus.parser.entity.ImmutableEntity4;
 import com.landawn.abacus.parser.entity.ImmutableEntity5;
 import com.landawn.abacus.parser.entity.ImmutableEntity6;
@@ -62,6 +63,114 @@ import lombok.experimental.Accessors;
 import testfixtures.entity.extendDirty.basic.Account;
 
 public class ParserUtilTest extends AbstractTest {
+
+    public static class PathBean {
+        public PathValue child;
+        public java.util.Set<PathValue> children;
+    }
+
+    public static class PathValue {
+        public java.util.Optional<String> label;
+        public int number;
+    }
+
+    public static class RawNumbers<String extends Number> {
+        public String number;
+        public List<String> values;
+    }
+
+    @Test
+    public void readJsonValueReadsOneTypedArrayElementWithinBounds() {
+        final String text = "prefix['x\\ny',2]suffix";
+        final Type<?> listType = Type.of("List<CharSequence>");
+        assertEquals(List.of("x\ny", "2"), ParserUtil.readJsonValue(text, 6, text.length() - 6, listType));
+        assertEquals(Map.of("a", 1), ParserUtil.readJsonValue("{a:1}", 0, 5, Type.of("Map<String,Integer>")));
+        assertEquals(3, ParserUtil.readJsonValue("3.25", 0, 4, Type.of(Integer.class)));
+        assertNull(ParserUtil.readJsonValue("null", 0, 4, Type.of(String.class)));
+
+        for (final String invalid : List.of("", " ", "[]1", "'x''y'", "3[]", "1,2", "{}", ":")) {
+            assertThrows(ParsingException.class, () -> ParserUtil.readJsonValue(invalid, 0, invalid.length(), listType), invalid);
+        }
+        assertThrows(IndexOutOfBoundsException.class, () -> ParserUtil.readJsonValue(text, 4, 2, listType));
+        assertThrows(IndexOutOfBoundsException.class, () -> ParserUtil.readJsonValue(text, 0, text.length() + 1, listType));
+        assertThrows(NullPointerException.class, () -> ParserUtil.readJsonValue(text, 0, 1, null));
+    }
+
+    @Test
+    public void streamingJsonElementsKeepArrayBracketsAndNestedValueRules() throws Exception {
+        final JsonSerConfig config = JsonSerConfig.create().setBracketRootValue(false).setWriteLongAsString(true).setCircularReferenceSupported(true);
+        final List<Object> cyclic = new java.util.ArrayList<>();
+        cyclic.add(cyclic);
+        final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+        try {
+            ParserUtil.writeJsonValue(writer, List.of(1L, "a\"b"), config);
+            writer.write(',');
+            ParserUtil.writeJsonValue(writer, cyclic, config);
+            writer.write(',');
+            ParserUtil.writeJsonValue(writer, 2L, config);
+            writer.write(',');
+            ParserUtil.writeJsonValue(writer, null, config);
+            assertEquals("[\"1\", \"a\\\"b\"],[null],\"2\",null", writer.toString());
+        } finally {
+            Objectory.recycle(writer);
+        }
+    }
+
+    @Test
+    public void testRawPropertyVariableShadowsAnExistingTypeName() {
+        final BeanInfo info = ParserUtil.getBeanInfo(RawNumbers.class);
+        assertSame(Number.class, info.getPropInfo("number").type.javaType());
+        assertSame(Number.class, info.getPropInfo("values").type.elementType().javaType());
+        final RawNumbers<?> bean = N.fromJson("{\"number\":1,\"values\":[2,3]}", RawNumbers.class);
+        assertEquals(1, bean.number.intValue());
+        assertEquals(List.of(2, 3), bean.values);
+    }
+
+    @Test
+    public void nestedReadsDistinguishNullLeafFromMissingIntermediate() {
+        final BeanInfo info = ParserUtil.getBeanInfo(PathBean.class);
+        final PathBean bean = new PathBean();
+        assertEquals(java.util.Optional.empty(), info.getPropValue(bean, "child.label"));
+        bean.child = new PathValue();
+        assertNull(info.getPropValue(bean, "child.label"));
+        bean.children = java.util.Set.of(bean.child);
+        assertNull(info.getPropValue(bean, "children.label"));
+    }
+
+    @Test
+    public void orderedSetReinsertFailureStillRestoresLaterElements() {
+        final PathBean bean = new PathBean();
+        final PathValue head = new PathValue();
+        final PathValue rejected = new PathValue();
+        final PathValue last = new PathValue();
+        final IllegalStateException failure = new IllegalStateException("rejected");
+        bean.children = new java.util.AbstractSet<>() {
+            private final java.util.Set<PathValue> values = new java.util.LinkedHashSet<>(List.of(head, rejected, last));
+
+            @Override
+            public java.util.Iterator<PathValue> iterator() {
+                return values.iterator();
+            }
+
+            @Override
+            public int size() {
+                return values.size();
+            }
+
+            @Override
+            public boolean add(final PathValue value) {
+                if (value == rejected) {
+                    throw failure;
+                }
+                return values.add(value);
+            }
+        };
+
+        final BeanInfo info = ParserUtil.getBeanInfo(PathBean.class);
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> info.setPropValue(bean, "children.number", 3)));
+        assertEquals(3, head.number);
+        assertEquals(List.of(head, last), List.copyOf(bean.children));
+    }
 
     public static class LongFormatLdtBean {
         @JsonXmlField(dateFormat = "long", timeZone = "GMT+08:00")
@@ -2025,6 +2134,22 @@ public class ParserUtilTest extends AbstractTest {
     }
 
     @Test
+    public void testBeanInfoReadPropInfo_checksBoundsBeforeChoosingLookupPath() {
+        final BeanInfo info = ParserUtil.getBeanInfo(TestBean.class);
+        final char[] buffer = "name".toCharArray();
+
+        assertNull(info.readPropInfo(null, 0, 0));
+        assertNull(info.readPropInfo(buffer, buffer.length, buffer.length));
+        assertThrows(NullPointerException.class, () -> info.readPropInfo(null, 0, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> info.readPropInfo(buffer, -1, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> info.readPropInfo(buffer, 5, 5));
+        assertThrows(IndexOutOfBoundsException.class, () -> info.readPropInfo(buffer, 3, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> info.readPropInfo(buffer, -1, 3));
+        assertThrows(IndexOutOfBoundsException.class, () -> info.readPropInfo(buffer, 1, 5));
+        assertThrows(IndexOutOfBoundsException.class, () -> info.readPropInfo(buffer, Integer.MAX_VALUE, Integer.MIN_VALUE));
+    }
+
+    @Test
     public void testBeanInfoReadPropInfo_idField() {
         BeanInfo beanInfo = ParserUtil.getBeanInfo(TestBean.class);
         char[] idChars = "id".toCharArray();
@@ -3899,8 +4024,22 @@ public class ParserUtilTest extends AbstractTest {
     @Test
     public void testDateFormatOnUnsupportedType_throws() {
         final PropInfo pi = ParserUtil.getBeanInfo(LongDateBean.class).getPropInfo("notADate");
-        assertThrows(UnsupportedOperationException.class, () -> pi.readPropValue("2020"));
-        assertThrows(UnsupportedOperationException.class, () -> write(pi, 2020));
+        final UnsupportedOperationException readFailure = assertThrows(UnsupportedOperationException.class, () -> pi.readPropValue("2020"));
+        final UnsupportedOperationException writeFailure = assertThrows(UnsupportedOperationException.class, () -> write(pi, 2020));
+        assertEquals(readFailure.getMessage(), writeFailure.getMessage());
+        assertTrue(readFailure.getMessage().contains("LongDateBean.notADate"));
+        assertTrue(readFailure.getMessage().contains("yyyy"));
+        assertTrue(readFailure.getMessage().contains("int"));
+    }
+
+    @Test
+    public void dateFormatOnStringLeavesTextIntactAndEscapesItOnce() {
+        final G118FieldLevelFormatBean value = new G118FieldLevelFormatBean();
+        value.setText("0123\"\\\n<&> \uD83D\uDE80");
+        final PropInfo prop = ParserUtil.getBeanInfo(G118FieldLevelFormatBean.class).getPropInfo("text");
+        assertSame(value.getText(), prop.readPropValue(value.getText()));
+        assertEquals(value.getText(), N.fromJson(N.toJson(value), G118FieldLevelFormatBean.class).getText());
+        assertEquals(value.getText(), N.fromXml(N.toXml(value), G118FieldLevelFormatBean.class).getText());
     }
 
     @Test
@@ -4329,12 +4468,15 @@ public class ParserUtilTest extends AbstractTest {
     public void testContainsUnresolvedObjectTypeVisitsSharedElementTypeOnce() throws Exception {
         final int depth = 20;
         final List<com.landawn.abacus.type.Type> nodes = new java.util.ArrayList<>();
-        com.landawn.abacus.type.Type child = org.mockito.Mockito.mock(com.landawn.abacus.type.Type.class);
+        // Inline mocks instrument Type's default methods in every real handler for the rest of the JVM.
+        // An interface proxy keeps the call counters local to this test and leaves parser allocations unchanged.
+        final var proxy = org.mockito.Mockito.withSettings().mockMaker(org.mockito.MockMakers.PROXY);
+        com.landawn.abacus.type.Type child = org.mockito.Mockito.mock(com.landawn.abacus.type.Type.class, proxy);
         org.mockito.Mockito.when(child.parameterTypes()).thenReturn(List.of());
         nodes.add(child);
 
         for (int i = 0; i < depth; i++) {
-            final com.landawn.abacus.type.Type parent = org.mockito.Mockito.mock(com.landawn.abacus.type.Type.class);
+            final com.landawn.abacus.type.Type parent = org.mockito.Mockito.mock(com.landawn.abacus.type.Type.class, proxy);
             org.mockito.Mockito.when(parent.elementType()).thenReturn(child);
             org.mockito.Mockito.when(parent.parameterTypes()).thenReturn(List.of(child));
             nodes.add(parent);

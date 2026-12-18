@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -28,6 +29,131 @@ import com.landawn.abacus.util.function.Predicate;
 import com.landawn.abacus.util.function.ShortUnaryOperator;
 
 public class NReplaceTest extends NTestSupport {
+
+    @Test
+    public void matchingReplacementsDoNotDependOnSubclassBulkOrder() {
+        final List<Integer> array = new ArrayList<>() {
+            @Override
+            public void replaceAll(final UnaryOperator<Integer> operator) {
+                replaceBackwards(this, operator);
+            }
+        };
+        final List<Integer> copyOnWrite = new CopyOnWriteArrayList<>() {
+            @Override
+            public void replaceAll(final UnaryOperator<Integer> operator) {
+                replaceBackwards(this, operator);
+            }
+        };
+
+        for (final List<Integer> values : List.of(array, copyOnWrite, copyOnWrite.reversed())) {
+            values.clear();
+            values.addAll(Arrays.asList(1, 2, 3, null, 2));
+            final List<Integer> visited = new ArrayList<>();
+            assertEquals(2, N.replaceIf(values, value -> {
+                visited.add(value);
+                return Objects.equals(2, value);
+            }, 4));
+            assertEquals(Arrays.asList(1, 2, 3, null, 2), visited);
+            assertEquals(Arrays.asList(1, 4, 3, null, 4), values);
+            assertEquals(1, N.replaceAll(values, null, 7));
+            assertEquals(1, N.replaceAll(values, 1, 8));
+            assertEquals(List.of(8, 4, 3, 7, 4), values);
+        }
+    }
+
+    private static void replaceBackwards(final List<Integer> list, final UnaryOperator<Integer> operator) {
+        for (int i = list.size() - 1; i >= 0; i--) {
+            list.set(i, operator.apply(list.get(i)));
+        }
+    }
+
+    @Test
+    public void replacementsCheckTheRuntimeArrayTypeOnlyOnAMatch() {
+        final Number[] values = new Integer[] { 1, 2 };
+        assertEquals(0, N.replaceIf(values, value -> false, 2.5));
+        assertEquals(0, N.replaceAll(values, 3, 2.5));
+        assertThrows(ArrayStoreException.class, () -> N.replaceIf(values, value -> true, 2.5));
+        assertThrows(ArrayStoreException.class, () -> N.replaceAll(values, 2, 2.5));
+        assertArrayEquals(new Integer[] { 1, 2 }, values);
+    }
+
+    @Test
+    public void moveAndReplaceRangesKeepCopyOnWriteViewsUsable() {
+        for (int type = 0; type < 4; type++) {
+            final List<Integer> root = new CopyOnWriteArrayList<>(List.of(0, 1, 2, 3, 4, 5, 6, 7));
+            final List<Integer> range = root.subList(1, 7);
+            final List<Integer> view = switch (type) {
+                case 0 -> range;
+                case 1 -> range.reversed();
+                case 2 -> Collections.synchronizedList(range);
+                default -> Collections.checkedList(range.reversed(), Integer.class);
+            };
+            final List<Integer> expected = new ArrayList<>(view);
+            Collections.rotate(expected.subList(0, 4), -2);
+            assertTrue(N.moveRange(view, 2, 4, 0));
+            assertEquals(expected, view);
+            expected.set(2, 8);
+            expected.set(3, 9);
+            assertTrue(N.replaceRange(view, 2, 4, List.of(8, 9)));
+            assertEquals(expected, view);
+            assertEquals(0, root.getFirst());
+            assertEquals(7, root.getLast());
+        }
+    }
+
+    @Test
+    public void matchingReplacementsVisitReversedListsInViewOrder() {
+        final List<Integer> source = List.of(1, 2, 3, 4);
+        for (final List<Integer> view : List.of(new ArrayList<>(source).reversed(), new LinkedList<>(source).reversed(),
+                new CopyOnWriteArrayList<>(source).reversed(), Arrays.asList(1, 2, 3, 4).reversed(),
+                Collections.synchronizedList(new ArrayList<>(source).reversed()))) {
+            final List<Integer> tested = new ArrayList<>();
+            assertEquals(1, N.replaceIf(view, value -> {
+                tested.add(value);
+                return value == 3;
+            }, 9));
+            assertEquals(List.of(4, 3, 2, 1), tested);
+            assertEquals(List.of(4, 9, 2, 1), view);
+            assertEquals(1, N.replaceAll(view, 1, 8));
+            assertEquals(List.of(4, 9, 2, 8), view);
+            assertEquals(1, N.replaceAll(view.subList(1, 3), 2, 7));
+            assertEquals(List.of(4, 9, 7, 8), view);
+        }
+    }
+
+    @Test
+    public void copyOnWriteReplacementsPublishReversedSublistOnlyAfterAllTestsPass() {
+        final CopyOnWriteArrayList<Integer> values = new CopyOnWriteArrayList<>(List.of(1, 2, 3, 4, 5));
+        final List<Integer> reversed = values.reversed().subList(1, 4);
+
+        assertThrows(IllegalStateException.class, () -> N.replaceIf(reversed, value -> {
+            if (value == 2) {
+                throw new IllegalStateException("last match");
+            }
+
+            return true;
+        }, 9));
+        assertEquals(List.of(1, 2, 3, 4, 5), values);
+        assertEquals(3, N.replaceIf(reversed, value -> true, 9));
+        assertEquals(List.of(9, 9, 9), reversed);
+        assertEquals(List.of(1, 9, 9, 9, 5), values);
+        assertEquals(2, N.replaceAll(values.subList(2, 5), 9, 6));
+        assertEquals(List.of(1, 9, 6, 6, 5), values);
+    }
+
+    @Test
+    public void matchingReplacementsRespectRepeatedReferencesAndReadOnlyViews() {
+        final List<String> view = new ArrayList<>(Arrays.asList("same", null, "same", "same")).reversed();
+        final int[] position = { 0 };
+        assertEquals(1, N.replaceIf(view, value -> ++position[0] == 2, "replacement"));
+        assertEquals(Arrays.asList("same", "replacement", null, "same"), view);
+        assertEquals(1, N.replaceAll(view, null, "filled"));
+        assertEquals(List.of("same", "replacement", "filled", "same"), view);
+
+        final List<String> readOnly = Collections.unmodifiableList(view);
+        assertEquals(0, N.replaceAll(readOnly, "absent", "unused"));
+        assertThrows(UnsupportedOperationException.class, () -> N.replaceIf(readOnly, "filled"::equals, "unused"));
+    }
 
     @Test
     public void testReplaceIf() {
@@ -302,6 +428,107 @@ public class NReplaceTest extends NTestSupport {
         assertArrayEquals(new int[] {}, N.replaceRange((int[]) null, 0, 0, (int[]) null));
         assertArrayEquals(new String[] { "z" }, N.replaceRange((String[]) null, 0, 0, new String[] { "z" }));
         assertThrows(IndexOutOfBoundsException.class, () -> N.replaceRange((int[]) null, 0, 1, new int[] { 7 }));
+    }
+
+    @Test
+    public void testReplaceRange_rejectsListOverflowBeforeTakingSnapshots() {
+        final List<Integer> huge = new AbstractList<>() {
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Integer get(final int index) {
+                throw new AssertionError("Unexpected element access");
+            }
+
+            @Override
+            public Object[] toArray() {
+                throw new AssertionError("Overflow must be checked before copying");
+            }
+        };
+        final List<Integer> target = new ArrayList<>(List.of(1, 2));
+        assertThrows(ArithmeticException.class, () -> N.replaceRange(target, 0, 1, huge));
+        assertThrows(ArithmeticException.class, () -> N.replaceRange(huge, 0, 0, target));
+
+        // The exact count can overflow even when replacing every element of the target.
+        final Multiset<Integer> counts = Multiset.of(1);
+        counts.add(2, Integer.MAX_VALUE);
+        assertThrows(ArithmeticException.class, () -> N.replaceRange(target, 0, target.size(), counts));
+        assertEquals(List.of(1, 2), target);
+        assertThrows(ArithmeticException.class, () -> N.replaceRange(target, 0, target.size(), Collections.nCopies(Integer.MAX_VALUE, 7)));
+        assertThrows(ArithmeticException.class, () -> N.replaceRange(target, 0, target.size(), huge));
+        assertEquals(List.of(1, 2), target);
+    }
+
+    @Test
+    public void testReplaceRange_replacesAllWithoutCopyingDiscardedElements() {
+        final List<Integer> target = new ArrayList<>(List.of(1, 2, 3)) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Object[] toArray() {
+                throw new AssertionError("The complete replacement already contains every result element");
+            }
+        };
+        assertTrue(N.replaceRange(target, 0, target.size(), List.of(7)));
+        assertEquals(List.of(7), target);
+
+        final List<Integer> fixed = Collections.nCopies(Integer.MAX_VALUE, 1);
+        assertThrows(UnsupportedOperationException.class, () -> N.replaceRange(fixed, 0, fixed.size(), List.of(2)));
+    }
+
+    @Test
+    public void testReplaceRange_canShrinkAHugeLazyListWithoutReadingDiscardedElements() {
+        class LazyList extends AbstractList<Integer> {
+            private final List<Integer> values = new ArrayList<>();
+            private boolean lazy = true;
+            private Integer last = 5;
+
+            @Override
+            public int size() {
+                return lazy ? Integer.MAX_VALUE : values.size();
+            }
+
+            @Override
+            public Integer get(final int index) {
+                if (!lazy) {
+                    return values.get(index);
+                }
+                if (index == 0) {
+                    return 1;
+                }
+                assertEquals(Integer.MAX_VALUE - 1, index);
+                return last;
+            }
+
+            @Override
+            public Integer set(final int index, final Integer value) {
+                final Integer previous = get(index);
+                last = value;
+                return previous;
+            }
+
+            @Override
+            public void add(final int index, final Integer value) {
+                if (lazy) {
+                    throw new IllegalStateException("At capacity");
+                }
+                values.add(index, value);
+            }
+
+            @Override
+            public void clear() {
+                lazy = false;
+                values.clear();
+            }
+        }
+
+        final List<Integer> target = new LazyList();
+        assertTrue(N.replaceRange(target, Integer.MAX_VALUE - 1, Integer.MAX_VALUE, List.of(7)));
+        assertTrue(N.replaceRange(target, 1, Integer.MAX_VALUE - 1, List.of(2, 3)));
+        assertEquals(List.of(1, 2, 3, 7), target);
     }
 
     @Test

@@ -17,8 +17,6 @@ package com.landawn.abacus.parser;
 import java.io.BufferedWriter;
 import java.io.CharConversionException;
 import java.io.File;
-import java.io.FilterInputStream;
-import java.io.FilterReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -38,6 +36,7 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.JaxbBinding;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
@@ -47,7 +46,6 @@ import com.landawn.abacus.util.cs;
 
 import jakarta.xml.bind.JAXBElement;
 import jakarta.xml.bind.JAXBException;
-import jakarta.xml.bind.Marshaller;
 
 /**
  * XML parser implementation using JAXB (Jakarta XML Binding) for serialization and deserialization.
@@ -135,9 +133,10 @@ final class JaxbParser extends AbstractXmlParser {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Person person = new Person("Alice", 25);
-     * String xml = parser.serialize(person);
-     * // Result: <?xml version="1.0" encoding="UTF-8" standalone="yes"?><person><name>Alice</name><age>25</age></person>
+     * XmlParser parser = ParserFactory.createJaxbParser();
+     * JAXBElement<String> greeting = new JAXBElement<>(new javax.xml.namespace.QName("greeting"), String.class, "Hello");
+     * String xml = parser.serialize(greeting, XmlSerConfig.create());
+     * // The XML contains <greeting>Hello</greeting>.
      * }</pre>
      *
      * @param obj the object to serialize (may be {@code null}; an empty result is written in that case)
@@ -158,7 +157,7 @@ final class JaxbParser extends AbstractXmlParser {
         final BufferedWriter bw = Objectory.createBufferedWriter();
 
         try {
-            write(obj, config, bw);
+            marshal(obj, bw);
 
             return bw.toString();
         } finally {
@@ -200,28 +199,24 @@ final class JaxbParser extends AbstractXmlParser {
 
             // JAXB's UTF-8 writer hands the stream 1 KB chunks, so an unbuffered file stream costs one
             // write call per kilobyte; the buffered stream flushes the same bytes 8 KB at a time.
-            serializeToOwnedStream(obj, config, IOUtil.newBufferedOutputStream(output));
+            serializeToOwnedStream(obj, IOUtil.newBufferedOutputStream(output));
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
     /**
-     * Serializes into a stream this parser owns and closes afterwards. Closing a buffered stream writes what it still
-     * holds, so a close that follows a failed serialization can fail again (a disk that was full for the marshal is
-     * still full): that second failure is attached to the first as a suppressed exception instead of replacing it,
-     * which is what closing in a {@code finally} block did. A close failure after a successful serialization is the
-     * failure reported. {@link #serialize(Object, XmlSerConfig, File)} must stay the only caller: the tests exercise
-     * this method directly, because the class is final and a file stream cannot be made to fail portably.
+     * Closes an owned stream even when JAXB fails. An additional close failure is suppressed on the
+     * original exception. The file overload has already checked the configuration before opening the
+     * destination, so a second read of mutable options cannot reject the write after truncation.
      *
      * @param obj the object to serialize
-     * @param config the serialization configuration, may be {@code null}
-     * @param os the stream to write to; it is closed before this method returns or throws
+     * @param os the stream to write to and close
      * @throws IOException if closing {@code os} fails after a successful serialization
      */
-    void serializeToOwnedStream(final Object obj, final XmlSerConfig config, final OutputStream os) throws IOException {
+    void serializeToOwnedStream(final Object obj, final OutputStream os) throws IOException {
         try (os) {
-            serialize(obj, config, os);
+            marshal(obj, os);
         }
     }
 
@@ -252,7 +247,9 @@ final class JaxbParser extends AbstractXmlParser {
     @Override
     public void serialize(final Object obj, final XmlSerConfig config, final OutputStream output)
             throws ParsingException, IllegalArgumentException, RuntimeException, UncheckedIOException {
-        write(obj, config, output);
+        checkSerializationConfig(config);
+        N.checkArgNotNull(output, cs.output);
+        marshal(obj, InternalUtil.checkedOutput(output));
     }
 
     /**
@@ -286,11 +283,11 @@ final class JaxbParser extends AbstractXmlParser {
         N.checkArgNotNull(output, cs.output);
 
         final boolean isBufferedWriter = IOUtil.isBufferedWriter(output);
-        final Writer bw = isBufferedWriter ? output : Objectory.createBufferedWriter(output);
+        final Writer bw = isBufferedWriter ? output : Objectory.createBufferedWriter(InternalUtil.checkedOutput(output));
         Throwable primaryFailure = null;
 
         try {
-            write(obj, config, bw);
+            marshal(obj, bw);
         } catch (final Throwable e) {
             primaryFailure = e;
             throw e;
@@ -315,42 +312,11 @@ final class JaxbParser extends AbstractXmlParser {
         }
     }
 
-    /**
-     * Internal method to write an object as XML to a writer.
-     *
-     * <p>This method handles the actual JAXB marshalling process. It creates a
-     * JAXB marshaller for the object's class and uses it to convert the object
-     * to XML.</p>
-     *
-     * @param obj the object to serialize
-     * @param config the XML serialization configuration (optional)
-     * @param output the writer to write to
-     * @throws ParsingException if ignoredPropNames is specified in config or if JAXB marshalling fails
-     * @throws IllegalArgumentException if {@code output} is null
-     * @throws RuntimeException if the JAXB context or marshaller for a non-null object cannot be created
-     * @throws UncheckedIOException if writing XML to {@code output} or flushing it fails, including an I/O cause reported by the JAXB
-     *         marshaller
-     */
-    void write(final Object obj, final XmlSerConfig config, final Writer output)
-            throws ParsingException, IllegalArgumentException, RuntimeException, UncheckedIOException {
-        checkSerializationConfig(config);
-        N.checkArgNotNull(output, cs.output);
-
-        if (obj == null) {
-            try {
-                IOUtil.write(Strings.EMPTY, output);
-                output.flush();
-            } catch (final IOException e) {
-                throw new UncheckedIOException(e);
-            }
-
-            return;
-        }
-
-        final Marshaller marshaller = createJaxbMarshaller(obj);
-
+    private static void marshal(final Object obj, final Writer output) {
         try {
-            marshaller.marshal(obj, output);
+            if (obj != null) {
+                JaxbBinding.createMarshallerFor(obj).marshal(obj, output);
+            }
 
             output.flush();
         } catch (final IOException e) {
@@ -360,29 +326,11 @@ final class JaxbParser extends AbstractXmlParser {
         }
     }
 
-    /**
-     * Writes an object directly to a byte stream. Passing the stream to JAXB is important:
-     * adapting it through a platform-default {@link Writer} can produce bytes in one encoding
-     * while the XML declaration names another.
-     *
-     * @param obj the object to serialize
-     * @param config the XML serialization configuration (optional)
-     * @param output the stream to write to; it is flushed but not closed
-     * @throws ParsingException if {@code ignoredPropNames} is specified or JAXB marshalling fails
-     * @throws IllegalArgumentException if {@code output} is null
-     * @throws RuntimeException if the JAXB context or marshaller for a non-null object cannot be created
-     * @throws UncheckedIOException if writing to or flushing the stream fails, including a failure JAXB
-     *         reports as a {@code MarshalException}
-     */
-    void write(final Object obj, final XmlSerConfig config, final OutputStream output)
-            throws ParsingException, IllegalArgumentException, RuntimeException, UncheckedIOException {
-        checkSerializationConfig(config);
-        N.checkArgNotNull(output, cs.output);
-
+    // Give JAXB the byte stream directly so the encoding always matches the XML declaration.
+    private static void marshal(final Object obj, final OutputStream output) {
         try {
             if (obj != null) {
-                final Marshaller marshaller = createJaxbMarshaller(obj);
-                marshaller.marshal(obj, output);
+                JaxbBinding.createMarshallerFor(obj).marshal(obj, output);
             }
 
             output.flush();
@@ -415,7 +363,7 @@ final class JaxbParser extends AbstractXmlParser {
 
     /**
      * Deserializes an XML string to an object of the specified type using JAXB unmarshalling.
-     * Delegates to {@link #deserialize(String, XmlDeserConfig, Class)} via {@code targetType.javaType()}.
+     * JAXB binds the class returned by {@code targetType.javaType()}.
      *
      * @param <T> the type of the target object
      * @param source the XML string to deserialize; if {@code null} or empty, returns the default value for the target type
@@ -434,7 +382,7 @@ final class JaxbParser extends AbstractXmlParser {
         checkDeserializationConfig(config);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return deserialize(source, config, targetType.javaType());
+        return read(source, targetType.javaType());
     }
 
     /**
@@ -456,6 +404,10 @@ final class JaxbParser extends AbstractXmlParser {
     public <T> T deserialize(final String source, final XmlDeserConfig config, final Class<? extends T> targetClass)
             throws ParsingException, IllegalArgumentException, RuntimeException, UncheckedIOException {
         checkDeserializationConfig(config);
+        return read(source, targetClass);
+    }
+
+    private static <T> T read(final String source, final Class<? extends T> targetClass) {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         if (Strings.isEmpty(source)) {
@@ -467,7 +419,7 @@ final class JaxbParser extends AbstractXmlParser {
 
     /**
      * Deserializes XML content from a file to an object of the specified type using JAXB unmarshalling.
-     * Delegates to {@link #deserialize(File, XmlDeserConfig, Class)} via {@code targetType.javaType()}.
+     * JAXB binds the class returned by {@code targetType.javaType()}.
      *
      * @param <T> the type of the target object
      * @param source the file containing XML data to deserialize (must not be {@code null} and must exist)
@@ -487,7 +439,7 @@ final class JaxbParser extends AbstractXmlParser {
         checkDeserializationConfig(config);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return deserialize(source, config, targetType.javaType());
+        return read(source, targetType.javaType());
     }
 
     /**
@@ -510,12 +462,16 @@ final class JaxbParser extends AbstractXmlParser {
         N.checkArgNotNull(source, cs.source);
         N.checkArgument(!source.isDirectory(), "source must not be a directory: %s", source);
         checkDeserializationConfig(config);
+        return read(source, targetClass);
+    }
+
+    private static <T> T read(final File source, final Class<? extends T> targetClass) {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         // Xerces reads the XML declaration one byte at a time before it switches to 8 KB chunks; on a raw
         // file stream every one of those bytes is a read call, on the buffered stream they come from one fill.
         try (InputStream is = IOUtil.newBufferedInputStream(source)) {
-            return deserialize(is, config, targetClass);
+            return unmarshal(new InputSource(InternalUtil.checkedInput(is, false)), targetClass);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -523,7 +479,7 @@ final class JaxbParser extends AbstractXmlParser {
 
     /**
      * Deserializes XML content from an input stream to an object of the specified type using JAXB unmarshalling.
-     * Delegates to {@link #deserialize(InputStream, XmlDeserConfig, Class)} via {@code targetType.javaType()}.
+     * JAXB binds the class returned by {@code targetType.javaType()}.
      *
      * @param <T> the type of the target object
      * @param source the input stream containing XML data (must not be {@code null}); it is consumed to the end
@@ -543,7 +499,7 @@ final class JaxbParser extends AbstractXmlParser {
         checkDeserializationConfig(config);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return deserialize(source, config, targetType.javaType());
+        return read(source, targetType.javaType());
     }
 
     /**
@@ -566,14 +522,12 @@ final class JaxbParser extends AbstractXmlParser {
             throws IllegalArgumentException, ParsingException, RuntimeException, UncheckedIOException {
         N.checkArgNotNull(source, cs.source);
         checkDeserializationConfig(config);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return read(source, config, targetClass);
+        return read(source, targetClass);
     }
 
     /**
      * Deserializes XML content from a reader to an object of the specified type using JAXB unmarshalling.
-     * Delegates to {@link #deserialize(Reader, XmlDeserConfig, Class)} via {@code targetType.javaType()}.
+     * JAXB binds the class returned by {@code targetType.javaType()}.
      *
      * @param <T> the type of the target object
      * @param source the reader containing XML data (must not be {@code null}); it is consumed to the end of
@@ -593,7 +547,7 @@ final class JaxbParser extends AbstractXmlParser {
         checkDeserializationConfig(config);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return deserialize(source, config, targetType.javaType());
+        return read(source, targetType.javaType());
     }
 
     /**
@@ -616,9 +570,7 @@ final class JaxbParser extends AbstractXmlParser {
             throws IllegalArgumentException, ParsingException, RuntimeException, UncheckedIOException {
         N.checkArgNotNull(source, cs.source);
         checkDeserializationConfig(config);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return read(source, config, targetClass);
+        return read(source, targetClass);
     }
 
     /**
@@ -651,30 +603,7 @@ final class JaxbParser extends AbstractXmlParser {
         throw new UnsupportedOperationException();
     }
 
-    /**
-     * Internal method to read XML from an input stream and unmarshal it to an object.
-     *
-     * <p>This method handles the actual JAXB unmarshalling process. It creates a
-     * JAXB unmarshaller for the target class and uses it to convert XML to
-     * a Java object.</p>
-     *
-     * <p>Note: The <i>ignoredPropNames</i> configuration option is not supported by JAXB
-     * and will throw a {@link ParsingException} if specified.</p>
-     *
-     * @param <T> the type of the object to deserialize to
-     * @param source the input stream containing XML data; consumed to the end of the document, not closed
-     * @param config the XML deserialization configuration (optional)
-     * @param targetClass the class of the object to create
-     * @return the deserialized object
-     * @throws IllegalArgumentException if {@code source} is null, or {@code targetClass} is null
-     * @throws ParsingException if ignored property names are configured, or JAXB cannot unmarshal the XML into the target class
-     * @throws RuntimeException if the JAXB context or unmarshaller for the target class, or the hardened SAX parser, cannot be created
-     * @throws UncheckedIOException if JAXB or a delegated value reader reports an I/O failure while consuming the XML
-     */
-    <T> T read(final InputStream source, final XmlDeserConfig config, final Class<? extends T> targetClass)
-            throws IllegalArgumentException, ParsingException, RuntimeException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        checkDeserializationConfig(config);
+    private static <T> T read(final InputStream source, final Class<? extends T> targetClass) {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         // Wrap in a SAXSource backed by the hardened SAXParser so JAXB doesn't fall back to
@@ -682,89 +611,14 @@ final class JaxbParser extends AbstractXmlParser {
         // local files, do SSRF, or trigger entity-expansion denial of service.
         // Xerces closes the InputSource's stream at end of document (and on a parse failure);
         // the documented contract leaves the caller's stream open, so hand it a non-closing view.
-        return unmarshal(new InputSource(nonClosingInputStream(source)), targetClass);
+        return unmarshal(new InputSource(InternalUtil.checkedInput(source, false)), targetClass);
     }
 
-    /**
-     * Internal method to read XML from a reader and unmarshal it to an object.
-     *
-     * <p>This method handles the actual JAXB unmarshalling process. It creates a
-     * JAXB unmarshaller for the target class and uses it to convert XML to
-     * a Java object.</p>
-     *
-     * <p>Note: The <i>ignoredPropNames</i> configuration option is not supported by JAXB
-     * and will throw a {@link ParsingException} if specified.</p>
-     *
-     * @param <T> the type of the object to deserialize to
-     * @param source the reader containing XML data; consumed to the end of the document, not closed
-     * @param config the XML deserialization configuration (optional)
-     * @param targetClass the class of the object to create
-     * @return the deserialized object
-     * @throws IllegalArgumentException if {@code source} is null, or {@code targetClass} is null
-     * @throws ParsingException if ignored property names are configured, or JAXB cannot unmarshal the XML into the target class
-     * @throws RuntimeException if the JAXB context or unmarshaller for the target class, or the hardened SAX parser, cannot be created
-     * @throws UncheckedIOException if JAXB or a delegated value reader reports an I/O failure while consuming the XML
-     */
-    <T> T read(final Reader source, final XmlDeserConfig config, final Class<? extends T> targetClass)
-            throws IllegalArgumentException, ParsingException, RuntimeException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-        checkDeserializationConfig(config);
+    private static <T> T read(final Reader source, final Class<? extends T> targetClass) {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         // See InputStream overload above for the XXE and the non-closing rationale.
-        return unmarshal(new InputSource(nonClosingReader(source)), targetClass);
-    }
-
-    /**
-     * Returns a view of {@code input} whose {@code close()} does nothing, so the SAX parser behind JAXB,
-     * which closes its source at end of document, leaves the caller's stream open as documented.
-     *
-     * <p>Deliberately a private copy rather than a call into {@code AvroParser}: Avro and JAXB are
-     * independent optional dependencies, so reaching into the Avro parser would make this method fail with
-     * {@code NoClassDefFoundError} on a classpath that has JAXB but no Avro.</p>
-     *
-     * @param input the caller's stream
-     * @return a stream over {@code input} that ignores {@code close()}
-     */
-    private static InputStream nonClosingInputStream(final InputStream input) {
-        return new FilterInputStream(input) {
-            @Override
-            public void close() {
-                // no-op: caller owns the source stream lifecycle
-            }
-        };
-    }
-
-    /**
-     * Returns a view of {@code reader} whose {@code close()} does nothing; the Reader twin of
-     * {@link #nonClosingInputStream(InputStream)}.
-     *
-     * @param reader the caller's reader
-     * @return a reader over {@code reader} that ignores {@code close()}
-     */
-    private static Reader nonClosingReader(final Reader reader) {
-        return new FilterReader(reader) {
-            @Override
-            public void close() {
-                // no-op: caller owns the source reader lifecycle
-            }
-        };
-    }
-
-    /**
-     * Creates the marshaller for a non-null value. Context and marshaller creation failures surface as the
-     * {@link RuntimeException} that {@link XmlUtil#createMarshaller(Class)} throws, with or without a bound registry.
-     *
-     * @param obj the value to marshal
-     * @return a marshaller bound to the value's model, its registries and, for a {@link JAXBElement}, its declared type
-     * @throws RuntimeException if the JAXB context or marshaller cannot be created
-     */
-    private static Marshaller createJaxbMarshaller(final Object obj) throws RuntimeException {
-        if (obj instanceof JAXBElement<?> element) {
-            final Class<?> declared = element.getDeclaredType();
-            return JaxbBinding.of(declared).createMarshaller(element.getValue() == null ? declared : element.getValue().getClass());
-        }
-        return JaxbBinding.of(obj.getClass()).createMarshaller();
+        return unmarshal(new InputSource(InternalUtil.checkedInput(source, false)), targetClass);
     }
 
     /**
@@ -801,7 +655,7 @@ final class JaxbParser extends AbstractXmlParser {
             if (result instanceof JAXBElement<?> el && !JAXBElement.class.isAssignableFrom(targetClass)) {
                 result = el.getValue();
             }
-            if (result != null && !ClassUtil.wrap(targetClass).isInstance(result)) {
+            if (result != null && !ClassUtil.wrapPrimitive(targetClass).isInstance(result)) {
                 throw new ParsingException("Cannot unmarshal XML root element of type " + result.getClass().getName() + " into " + targetClass.getName());
             }
             return (T) result;
@@ -840,9 +694,7 @@ final class JaxbParser extends AbstractXmlParser {
      * @throws ParsingException if ignored property names are configured
      */
     private void checkDeserializationConfig(final XmlDeserConfig config) throws ParsingException {
-        final XmlDeserConfig configToUse = check(config);
-
-        if (hasIgnoredPropNames(configToUse)) {
+        if (hasIgnoredPropNames(check(config))) {
             throw new ParsingException("'ignoredPropNames' is not supported");
         }
     }

@@ -47,9 +47,8 @@ import java.util.List;
  */
 public final class AddrUtil {
 
-    private static final String URL_SEPARATOR = "(?:\\s|,)+"; //NOSONAR
-
-    private static final Splitter URL_SPLITTER = Splitter.pattern(URL_SEPARATOR).omitEmptyStrings().trimResults();
+    // A repeated alternation uses a Java regex stack frame per separator on long runs.
+    private static final Splitter URL_SPLITTER = Splitter.pattern("[\\s,]++").omitEmptyStrings().trimResults();
 
     private AddrUtil() {
         // Utility class - prevent instantiation
@@ -59,8 +58,8 @@ public final class AddrUtil {
      * Splits a string containing whitespace or comma separated host or IP addresses
      * and port numbers into a List of server strings without parsing or validating them.
      *
-     * <p>Separators are one or more whitespace characters or commas. Returned strings are trimmed
-     * of leading and trailing whitespace, and empty tokens are omitted from the result.</p>
+     * <p>Separators are commas and ASCII whitespace as matched by {@code \s} in a Java regular expression.
+     * Leading and trailing whitespace is trimmed, and empty tokens are omitted.</p>
      *
      * <p>The input string can be in any of the following formats:</p>
      * <ul>
@@ -147,16 +146,11 @@ public final class AddrUtil {
             throw new IllegalArgumentException("Null or empty host list");
         }
 
-        final List<String> addressStrings = URL_SPLITTER.split(servers);
+        // Parse as we split so an invalid endpoint stops traversal without retaining every token.
+        final List<InetSocketAddress> addrs = URL_SPLITTER.split(servers, AddrUtil::parseHostPort);
 
-        if (N.isEmpty(addressStrings)) {
+        if (addrs.isEmpty()) {
             throw new IllegalArgumentException("Invalid addresses: " + servers);
-        }
-
-        final List<InetSocketAddress> addrs = new ArrayList<>(addressStrings.size());
-
-        for (final String addressString : addressStrings) {
-            addrs.add(parseHostPort(addressString, servers));
         }
 
         return addrs;
@@ -214,14 +208,15 @@ public final class AddrUtil {
             throw new IllegalArgumentException("servers cannot be empty");
         }
 
-        final List<InetSocketAddress> addrs = new ArrayList<>(servers.size());
+        // A compact collection may report billions of entries even when its first entry is invalid.
+        final List<InetSocketAddress> addrs = new ArrayList<>(Math.min(servers.size(), 1024));
 
         for (final String url : servers) {
             if (url == null) {
-                throw new IllegalArgumentException("Invalid server 'null' in list: " + servers);
+                throw new IllegalArgumentException("Invalid server 'null' at index " + addrs.size());
             }
 
-            addrs.add(parseHostPort(url, servers));
+            addrs.add(parseHostPort(url));
         }
 
         return addrs;
@@ -255,7 +250,8 @@ public final class AddrUtil {
     public static InetSocketAddress getAddressFromUrl(final URL url) throws IllegalArgumentException {
         N.checkArgNotNull(url, cs.url);
 
-        N.checkArgument(!N.isEmpty(url.getHost()), "URL must have a host: %s", url);
+        // Omit the URL from the message to avoid disclosing embedded credentials or sensitive query parameters.
+        N.checkArgument(!N.isEmpty(url.getHost()), "URL must have a host");
         return new InetSocketAddress(url.getHost(), getPort(url));
     }
 
@@ -294,7 +290,7 @@ public final class AddrUtil {
             return new ArrayList<>();
         }
 
-        final List<InetSocketAddress> addrs = new ArrayList<>(urls.size());
+        final List<InetSocketAddress> addrs = new ArrayList<>(Math.min(urls.size(), 1024));
 
         for (final URL url : urls) {
             addrs.add(getAddressFromUrl(url));
@@ -325,8 +321,7 @@ public final class AddrUtil {
      * @throws IllegalArgumentException if the address has no host or port, has malformed or ambiguous IPv6 brackets
      *         or syntax, or has a nonnumeric port or a port outside {@code [0, 65535]}
      */
-    private static InetSocketAddress parseHostPort(final String rawAddressString, final Object listForError)
-            throws NullPointerException, IllegalArgumentException {
+    private static InetSocketAddress parseHostPort(final String rawAddressString) throws NullPointerException, IllegalArgumentException {
         // Trim here rather than only in the String overload's splitter: getAddressList(Collection) does
         // no splitting, so without this " host:80 " parsed from a String succeeded while the same text
         // in a Collection failed with "Invalid port number '80 '".
@@ -334,7 +329,7 @@ public final class AddrUtil {
         final int lastColonIndex = addressString.lastIndexOf(':');
 
         if (lastColonIndex == -1) {
-            throw new IllegalArgumentException("Invalid server '" + addressString + "' in list: " + listForError);
+            throw new IllegalArgumentException("Invalid server '" + addressString + "'. Expected host:port");
         }
 
         String hostPart = addressString.substring(0, lastColonIndex);
@@ -344,44 +339,39 @@ public final class AddrUtil {
             // The whole token is a bracketed literal, so the last ':' is inside the brackets and the
             // split above produced nonsense. Report the real fault (no port) rather than the misleading
             // "no matching closing ']'" this used to produce for input such as "[::1]".
-            throw new IllegalArgumentException(
-                    "Invalid server '" + addressString + "' in list: " + listForError + ". Bracketed IPv6 host has no port; use [host]:port");
+            throw new IllegalArgumentException("Invalid server '" + addressString + "'. Bracketed IPv6 host has no port. Use [host]:port");
         }
 
         if (hostPart.startsWith("[")) {
             if (!hostPart.endsWith("]")) {
-                throw new IllegalArgumentException(
-                        "Invalid server '" + addressString + "' in list: " + listForError + ". IPv6 host has opening '[' but no matching closing ']'");
+                throw new IllegalArgumentException("Invalid server '" + addressString + "'. IPv6 host has opening '[' but no matching closing ']'");
             }
             hostPart = hostPart.substring(1, hostPart.length() - 1);
             // Bug fix: brackets are for IPv6 literals only. A bracketed non-IPv6 host such as "[localhost]:80" used to
             // be accepted (unwrapped and resolved); it is now rejected. "[]" still falls to the empty-host check below.
             if (!hostPart.isEmpty() && !isIPv6Literal(hostPart)) {
-                throw new IllegalArgumentException(
-                        "Invalid server '" + addressString + "' in list: " + listForError + ". Bracketed host '" + hostPart + "' is not a valid IPv6 address");
+                throw new IllegalArgumentException("Invalid server '" + addressString + "'. Bracketed host '" + hostPart + "' is not a valid IPv6 address");
             }
         } else if (hostPart.endsWith("]")) {
-            throw new IllegalArgumentException(
-                    "Invalid server '" + addressString + "' in list: " + listForError + ". IPv6 host has closing ']' but no matching opening '['");
+            throw new IllegalArgumentException("Invalid server '" + addressString + "'. IPv6 host has closing ']' but no matching opening '['");
         } else if (hostPart.indexOf('[') >= 0 || hostPart.indexOf(']') >= 0) {
             // Bug fix: a stray '[' or ']' inside an unbracketed host (e.g. "ho[st:80") used to be passed on as a host
             // name; it is now rejected.
-            throw new IllegalArgumentException(
-                    "Invalid server '" + addressString + "' in list: " + listForError + ". Host '" + hostPart + "' contains unexpected '[' or ']'");
+            throw new IllegalArgumentException("Invalid server '" + addressString + "'. Host '" + hostPart + "' contains unexpected '[' or ']'");
         } else if (hostPart.indexOf(':') >= 0) {
             if (isIPv6Literal(addressString)) {
-                throw new IllegalArgumentException("Invalid server '" + addressString + "' in list: " + listForError
-                        + ". Unbracketed IPv6 address is ambiguous without an explicit port; use [host]:port");
+                throw new IllegalArgumentException(
+                        "Invalid server '" + addressString + "'. Unbracketed IPv6 address is ambiguous without an explicit port. Use [host]:port");
             }
 
             if (!isIPv6Literal(hostPart)) {
-                throw new IllegalArgumentException("Invalid server '" + addressString + "' in list: " + listForError + ". Host '" + hostPart
-                        + "' contains ':' but is not a valid IPv6 address; use [host]:port");
+                throw new IllegalArgumentException(
+                        "Invalid server '" + addressString + "'. Host '" + hostPart + "' contains ':' but is not a valid IPv6 address. Use [host]:port");
             }
         }
 
         if (hostPart.isEmpty() || portNum.isEmpty()) {
-            throw new IllegalArgumentException("Invalid server '" + addressString + "' in list: " + listForError);
+            throw new IllegalArgumentException("Invalid server '" + addressString + "'. Expected host:port");
         }
 
         // Bug fix: any Character.isWhitespace character or ',' inside the host used to be passed on as an
@@ -514,24 +504,20 @@ public final class AddrUtil {
         int groups = 0;
         int start = 0;
 
-        while (true) {
+        while (groups < 8) {
             final int end = run.indexOf(':', start);
             final boolean isLast = end < 0;
-            final String part = isLast ? run.substring(start) : run.substring(start, end);
+            final int limit = isLast ? run.length() : end;
 
-            if (isLast && ipv4TailAllowed && part.indexOf('.') >= 0) {
-                if (!isIPv4Literal(part)) {
-                    return -1;
-                }
-
-                groups += 2;
+            if (isLast && ipv4TailAllowed && run.indexOf('.', start) >= 0) {
+                return groups <= 6 && isIPv4Literal(run, start) ? groups + 2 : -1;
             } else {
-                if (part.isEmpty() || part.length() > 4) {
+                if (start == limit || limit - start > 4) {
                     return -1;
                 }
 
-                for (int i = 0, len = part.length(); i < len; i++) {
-                    final char ch = part.charAt(i);
+                for (int i = start; i < limit; i++) {
+                    final char ch = run.charAt(i);
 
                     // Explicit ASCII test: Character.digit(ch, 16) also accepts non-ASCII digits such as U+0660.
                     if ((ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F')) {
@@ -548,34 +534,35 @@ public final class AddrUtil {
 
             start = end + 1;
         }
+        return -1;
     }
 
     /**
-     * Returns {@code true} when {@code token} is a dotted-quad IPv4 literal: four decimal octets of one to three
+     * Returns {@code true} when the suffix of {@code token} is a dotted-quad IPv4 literal: four decimal octets of one to three
      * digits, no leading zero and none above 255 - the RFC 4291 dotted-quad tail of an IPv6 literal, decided
      * textually without resolving anything.
      *
      * @param token the candidate text
-     * @return {@code true} if {@code token} is an IPv4 address literal
+     * @param from beginning of the embedded IPv4 tail
+     * @return {@code true} if the suffix is an IPv4 address literal
      */
-    private static boolean isIPv4Literal(final String token) {
+    private static boolean isIPv4Literal(final String token, final int from) {
         int octets = 0;
-        int start = 0;
+        int start = from;
 
         while (true) {
             final int end = token.indexOf('.', start);
             final boolean isLast = end < 0;
-            final String part = isLast ? token.substring(start) : token.substring(start, end);
-            final int len = part.length();
+            final int len = (isLast ? token.length() : end) - start;
 
-            if (len < 1 || len > 3 || (len > 1 && part.charAt(0) == '0')) {
+            if (len < 1 || len > 3 || (len > 1 && token.charAt(start) == '0')) {
                 return false;
             }
 
             int value = 0;
 
             for (int i = 0; i < len; i++) {
-                final char ch = part.charAt(i);
+                final char ch = token.charAt(start + i);
 
                 if (ch < '0' || ch > '9') {
                     return false;
@@ -619,7 +606,8 @@ public final class AddrUtil {
         }
 
         if (port < 0 || port > 65535) {
-            throw new IllegalArgumentException("URL has no usable port: " + url);
+            // Omit the URL from the message to avoid disclosing embedded credentials or sensitive query parameters.
+            throw new IllegalArgumentException("URL has no usable port");
         }
 
         return port;

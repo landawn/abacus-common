@@ -10,9 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -114,6 +116,43 @@ public class BeansSetTest extends BeansTestSupport {
         Beans.setPropValueByGetter(bean, MapBean.class.getMethod("getValues"), bean.getValues());
         assertEquals(Map.of("one", 1, "two", 2), bean.getValues());
         assertNotNull(bean.getValues());
+    }
+
+    public record CountedItems(Collection<String> items) {
+    }
+
+    @Test
+    public void testSetPropValueByGetterDoesNotExpandMultisetForCountedOrSetTargets() throws Exception {
+        final Method items = CountedItems.class.getMethod("items");
+        final Multiset<String> source = new Multiset<>(LinkedHashMap.class);
+        source.add("a", Integer.MAX_VALUE);
+        source.add("b", 2);
+
+        final Multiset<String> target = Multiset.of("old");
+        Beans.setPropValueByGetter(new CountedItems(target), items, source);
+        assertEquals(source, target);
+
+        final LinkedHashSet<String> unique = new LinkedHashSet<>(List.of("old"));
+        Beans.setPropValueByGetter(new CountedItems(unique), items, source);
+        assertEquals(List.of("a", "b"), new ArrayList<>(unique));
+
+        source.setCount("a", 1);
+        final List<String> list = new ArrayList<>();
+        Beans.setPropValueByGetter(new CountedItems(list), items, source);
+        assertEquals(List.of("a", "b", "b"), list);
+    }
+
+    @Test
+    public void testSetPropValueByGetterPreservesIdentityCounts() throws Exception {
+        final String first = new String("a");
+        final String second = new String("a");
+        final Multiset<String> source = new Multiset<>(IdentityHashMap.class);
+        source.add(first, 2);
+        source.add(second, 3);
+        final Multiset<String> target = new Multiset<>(IdentityHashMap.class);
+        Beans.setPropValueByGetter(new CountedItems(target), CountedItems.class.getMethod("items"), source);
+        assertEquals(2, target.getCount(first));
+        assertEquals(3, target.getCount(second));
     }
 
     public static class ThrowingSetterBean {

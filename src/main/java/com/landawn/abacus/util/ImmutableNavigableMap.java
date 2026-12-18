@@ -600,8 +600,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
         if (map instanceof ImmutableNavigableMap && ((ImmutableNavigableMap<K, V>) map).ownsBacking) {
             return (ImmutableNavigableMap<K, V>) map;
         } else if (map instanceof SortedMap sortedMap) {
-            // An empty natural-order source shares the empty instance, as ImmutableNavigableSet.copyOf does; a comparator
-            // is still retained by a fresh copy (review 2026-11-26 nit I5e).
+            // A custom comparator remains observable even when the source is empty.
             return sortedMap.isEmpty() && sortedMap.comparator() == null ? empty() : new ImmutableNavigableMap<>(new TreeMap<>(sortedMap), true);
         } else if (N.isEmpty(map)) {
             return empty();
@@ -666,10 +665,6 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
     @Deprecated
     public static <K, V> ImmutableSortedMap<K, V> wrap(final SortedMap<? extends K, ? extends V> sortedMap) throws UnsupportedOperationException {
         throw new UnsupportedOperationException();
-    }
-
-    private static <K, V> ImmutableEntry<K, V> toImmutableEntry(final Entry<K, V> entry) {
-        return entry == null ? null : (entry instanceof ImmutableEntry<K, V> ie ? ie : ImmutableEntry.copyOf(entry));
     }
 
     /**
@@ -862,72 +857,6 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
     @Override
     public K higherKey(final K key) throws NullPointerException, ClassCastException {
         return navigableMap.higherKey(key);
-    }
-
-    /**
-     * Returns a key-value mapping associated with the least key in this map, or {@code null} if the map is empty.
-     * The returned entry is immutable and does not support the {@code setValue} operation.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * ImmutableNavigableMap<Integer, String> map = ImmutableNavigableMap.of(
-     *     3, "three", 1, "one", 2, "two"
-     * );
-     * System.out.println(map.firstEntry());   // prints 1=one
-     * }</pre>
-     *
-     * @return an entry with the least key, or {@code null} if this map is empty
-     */
-    @Override
-    public ImmutableEntry<K, V> firstEntry() {
-        return toImmutableEntry(navigableMap.firstEntry());
-    }
-
-    /**
-     * Returns a key-value mapping associated with the greatest key in this map, or {@code null} if the map is empty.
-     * The returned entry is immutable and does not support the {@code setValue} operation.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * ImmutableNavigableMap<Integer, String> map = ImmutableNavigableMap.of(
-     *     3, "three", 1, "one", 2, "two"
-     * );
-     * System.out.println(map.lastEntry());   // prints 3=three
-     * }</pre>
-     *
-     * @return an entry with the greatest key, or {@code null} if this map is empty
-     */
-    @Override
-    public ImmutableEntry<K, V> lastEntry() {
-        return toImmutableEntry(navigableMap.lastEntry());
-    }
-
-    /**
-     * This operation is not supported by ImmutableNavigableMap.
-     * Attempting to call this method will always throw an UnsupportedOperationException.
-     *
-     * @return never returns normally
-     * @throws UnsupportedOperationException always
-     * @deprecated ImmutableNavigableMap does not support modification operations
-     */
-    @Deprecated
-    @Override
-    public Map.Entry<K, V> pollFirstEntry() throws UnsupportedOperationException {
-        throw new UnsupportedOperationException();
-    }
-
-    /**
-     * This operation is not supported by ImmutableNavigableMap.
-     * Attempting to call this method will always throw an UnsupportedOperationException.
-     *
-     * @return never returns normally
-     * @throws UnsupportedOperationException always
-     * @deprecated ImmutableNavigableMap does not support modification operations
-     */
-    @Deprecated
-    @Override
-    public Map.Entry<K, V> pollLastEntry() throws UnsupportedOperationException {
-        throw new UnsupportedOperationException();
     }
 
     /**

@@ -29,7 +29,7 @@ import java.lang.annotation.Target;
  * <p><b>Key features:</b></p>
  * <ul>
  *   <li>Explicit table name mapping</li>
- *   <li>Table aliases for query optimization</li>
+ *   <li>Table aliases for qualifying columns in joins</li>
  *   <li>Selective field inclusion/exclusion metadata for mapping consumers</li>
  *   <li>Support for legacy database schemas</li>
  * </ul>
@@ -83,7 +83,9 @@ public @interface Table {
 
     /**
      * The name of the database table this class maps to.
-     * If not specified (empty string), the simple class name is used as the table name.
+     * A non-empty name must have no leading or trailing whitespace. If both this element
+     * and {@link #value()} are empty, {@link com.landawn.abacus.parser.ParserUtil.BeanInfo#tableName}
+     * is empty and the persistence integration can apply its naming convention.
      *
      * <p><b>Naming considerations:</b></p>
      * <ul>
@@ -98,7 +100,7 @@ public @interface Table {
      * public class User { }
      * }</pre>
      *
-     * @return the table name, or an empty string to use the simple class name as default
+     * @return the table name, or an empty string if unspecified
      */
     String name() default "";
 

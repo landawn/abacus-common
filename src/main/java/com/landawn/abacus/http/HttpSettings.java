@@ -21,7 +21,6 @@ import java.util.Map;
 import javax.net.ssl.SSLSocketFactory;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
-import com.landawn.abacus.util.Charsets;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.cs;
@@ -841,7 +840,8 @@ public final class HttpSettings {
      */
     @SuppressWarnings("UnusedReturnValue")
     public HttpSettings basicAuth(final String username, final String password) {
-        return header(HttpHeaders.Names.AUTHORIZATION, "Basic " + Strings.base64Encode((username + ":" + password).getBytes(Charsets.UTF_8)));
+        headers().setBasicAuthentication(username, password);
+        return this;
     }
 
     /**
@@ -1090,19 +1090,8 @@ public final class HttpSettings {
      * @return a new HttpSettings instance with the same configuration
      */
     public HttpSettings copy() {
-        final HttpSettings copy = new HttpSettings().setConnectTimeout(connectTimeout)
-                .setReadTimeout(readTimeout)
-                .setSSLSocketFactory(sslSocketFactory)
-                .setProxy(proxy)
-                .setContentFormat(contentFormat);
-
-        // Assigned directly rather than through the setters: the setters would turn an unset flag
-        // into an explicitly-set default and defeat the layering described on useCachesOrNull().
-        copy.useCaches = useCaches;
-        copy.doInput = doInput;
-        copy.doOutput = doOutput;
-        copy.isOneWayRequest = isOneWayRequest;
-        copy.streamRequestBody = streamRequestBody;
+        final HttpSettings copy = new HttpSettings();
+        copy.copyOptionsFrom(this);
 
         final HttpHeaders sourceHeaders = headers;
 
@@ -1118,12 +1107,17 @@ public final class HttpSettings {
     }
 
     /**
-     * Copies the tri-state connection flags from {@code source} into this instance, preserving
-     * the "never set" state so that {@link HttpClient}'s per-request layering keeps working.
+     * Copies all non-header settings, preserving unset flags and the raw content format
+     * so per-request settings can still override or inherit the client's defaults.
      *
-     * @param source the settings to copy the flags from; must not be {@code null}
+     * @param source the settings to copy
      */
-    void copyConnectionFlagsFrom(final HttpSettings source) {
+    void copyOptionsFrom(final HttpSettings source) {
+        connectTimeout = source.connectTimeout;
+        readTimeout = source.readTimeout;
+        sslSocketFactory = source.sslSocketFactory;
+        proxy = source.proxy;
+        contentFormat = source.contentFormat;
         useCaches = source.useCaches;
         doInput = source.doInput;
         doOutput = source.doOutput;

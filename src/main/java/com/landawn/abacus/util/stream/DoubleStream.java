@@ -15,14 +15,12 @@
 package com.landawn.abacus.util.stream;
 
 import java.nio.DoubleBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.DoubleSummaryStatistics;
 import java.util.Iterator;
 import java.util.List;
-import java.util.ListIterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
@@ -54,11 +52,13 @@ import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.TerminalOp;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.BiConsumers;
-import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.DoubleList;
 import com.landawn.abacus.util.Fn.FD;
 import com.landawn.abacus.util.IndexedDouble;
+import com.landawn.abacus.util.InternalUtil;
+import com.landawn.abacus.util.InternalUtil.ConcatSources;
+import com.landawn.abacus.util.KahanSummation;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Pair;
@@ -78,14 +78,35 @@ import com.landawn.abacus.util.function.ToDoubleFunction;
 import com.landawn.abacus.util.function.TriFunction;
 
 /**
- * A specialized stream implementation for processing sequences of primitive {@code double} values with functional-style operations.
- * This abstract class extends {@link StreamBase} and provides comprehensive double-specific operations including
- * filtering, mapping, reduction, and collection operations optimized for double data types.
+ * A stream of primitive {@code double} values.
+ * Sequential and parallel operations such as {@code filter}, {@code map}, and {@code reduce}
+ * pass values directly to primitive callbacks without boxing.
  *
- * <p>DoubleStream represents a sequence of double elements supporting sequential and parallel aggregate operations.
- * It provides a more efficient alternative to generic {@link Stream} when working specifically with double values,
- * avoiding boxing/unboxing overhead and offering double-specific utility methods for numerical computations.
+ * <h2>Using a stream</h2>
+ * <p>Create, configure, and consume a pipeline on one thread. Each stream supports a single
+ * traversal. Continue with the stream returned by each intermediate operation. To branch or
+ * repeat a computation, create a fresh stream. Unless a method documents a snapshot, keep
+ * the source and other inputs unchanged until traversal finishes or the stream closes.</p>
  *
+ * <p>Most intermediate operations are lazy. A terminal operation consumes the pipeline and
+ * closes it on success or failure. For manual traversal with {@link #iterator()}, use
+ * try-with-resources to close the stream. Repeated calls to {@link #close()} are safe.
+ * A closed stream rejects further processing with {@link IllegalStateException}.</p>
+ *
+ * <p>Parallel stages use workers internally. This does not make a stream thread-safe.
+ * Another thread can request cancellation with {@code close()}, subject to the restrictions
+ * on subscriber handoff described in {@link Stream}.</p>
+ *
+ * <h2>Parallel execution and order</h2>
+ * <p>Parallel stages such as {@code map}, {@code filter}, and {@code flatMap} can emit results
+ * in completion order. Stay sequential when encounter order matters. Switching back to
+ * {@code sequential()} does not restore an order lost upstream.</p>
+ *
+ * <p>Use associative, commutative operations for parallel reductions. When several
+ * elements map to the same key, {@code toMap} can merge their values in any order and
+ * {@code groupTo} can pass them to the downstream collector in any order.</p>
+ *
+ * <h2>Working with {@code double} values</h2>
  * <p><b>Floating-point special values:</b> Elements may include {@link Double#NaN},
  * {@link Double#POSITIVE_INFINITY}, {@link Double#NEGATIVE_INFINITY}, and negative zero ({@code -0.0}).
  * Aggregate operations such as {@link #sum()}, {@link #average()}, {@link #min()}, and {@link #max()} propagate
@@ -130,48 +151,7 @@ import com.landawn.abacus.util.function.TriFunction;
  * keeps every element), because {@code Arrays.asList(1, 2)} is a {@code List<Integer>} and an {@code Integer}
  * never equals a {@code Double}; pass {@code Arrays.asList(1.0, 2.0)} instead.
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Type Safety:</b> Strongly typed for double operations, preventing ClassCastException</li>
- *   <li><b>Performance:</b> Optimized for double primitives, avoiding boxing overhead</li>
- *   <li><b>Numerical Operations:</b> Specialized methods for mathematical computations and statistical analysis</li>
- *   <li><b>Parallel Support:</b> Efficient parallel processing capabilities for large numerical datasets</li>
- *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
- * </ul>
- *
- * <p><b>⚠️ IMPORTANT - one thread, one pipeline:</b></p>
- * <ol>
- *   <li><b>A stream must not be used by more than one thread.</b> {@code DoubleStream} is not thread-safe: create it,
- *       call its operations and consume it on a single thread. A parallel {@code DoubleStream} ({@code parallel(..)})
- *       runs its stages on worker threads. That concurrency is internal to the stream; it does not make the stream
- *       itself safe to be called from several threads. The one exception is {@code close()}, which may be called from
- *       another thread to stop a traversal under way.</li>
- *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
- *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
- *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
- *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
- *       undefined; create a new stream for each pipeline.</li>
- * </ol>
- *
- * <p><b>⚠️ IMPORTANT - Stream Lifecycle:</b>
- * <ul>
- *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
- *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
- *   <li>Streams are automatically closed after terminal operations complete</li>
- *   <li>Use try-with-resources for streams created from I/O sources</li>
- *   <li>Underlying sources and input collections or arrays passed to stream operations should not be modified during stream construction or traversal; otherwise, unexpected behavior or results may occur</li>
- * </ul>
- *
- * <p><b>Common Use Cases:</b>
- * <ul>
- *   <li><b>Mathematical Computations:</b> Numerical analysis, statistical calculations, aggregations</li>
- *   <li><b>Data Processing:</b> Processing large datasets of floating-point numbers</li>
- *   <li><b>Scientific Computing:</b> Mathematical simulations, data analysis</li>
- *   <li><b>Financial Calculations:</b> Processing monetary values, financial computations</li>
- *   <li><b>Performance Analysis:</b> Processing measurement data, metrics analysis</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
+ * <h2>Usage examples</h2>
  * <pre>{@code
  * // Basic double stream operations
  * DoubleStream.of(1.5, 2.7, 3.1, 4.9, 5.2)
@@ -180,7 +160,7 @@ import com.landawn.abacus.util.function.TriFunction;
  *     .sum();                // returns 26.400000000000002 (binary floating-point, not exactly 26.4)
  *
  * // Statistical operations
- * DoubleSummaryStatistics stats = DoubleStream.of(temperatureReadings)
+ * DoubleSummaryStatistics stats = DoubleStream.of(-3.0, 18.5, 21.0)
  *     .filter(temp -> temp > 0)  // filters valid temperatures
  *     .summaryStatistics();      // gets min, max, avg, count
  *
@@ -194,7 +174,7 @@ import com.landawn.abacus.util.function.TriFunction;
  *     .orElse(0.0);          // returns default if empty
  *
  * // Integration with other stream types
- * IntStream counts = DoubleStream.of(prices)
+ * IntStream counts = DoubleStream.of(2.5, 2.7, 4.0)
  *     .mapToInt(price -> (int) Math.ceil(price))  // maps to ceiling integers
  *     .distinct();                                // removes duplicates
  *
@@ -213,14 +193,6 @@ import com.landawn.abacus.util.function.TriFunction;
  *   <li>{@code sum()}, {@code average()}, {@code min()}, {@code max()} - Mathematical aggregations</li>
  *   <li>{@code mapToInt()}, {@code mapToLong()}, {@code mapToFloat()} - Convert to other primitive streams</li>
  *   <li>{@code boxed()} - Convert to Stream&lt;Double&gt;</li>
- * </ul>
- *
- * <p><b>Performance Considerations:</b>
- * <ul>
- *   <li>Use DoubleStream instead of {@code Stream<Double>} to avoid boxing overhead</li>
- *   <li>The benefit of parallel processing depends on input size, operation cost, and available processors; benchmark representative workloads</li>
- *   <li>Sequential processing is more efficient for small datasets and simple operations</li>
- *   <li>Most intermediate operations defer processing until traversal; consult each operation for eager evaluation or buffering</li>
  * </ul>
  *
  * <p><b>abacus {@code DoubleStream} vs. {@link java.util.stream.DoubleStream JDK DoubleStream} &mdash; how they differ:</b>
@@ -289,11 +261,14 @@ import com.landawn.abacus.util.function.TriFunction;
  *     </tr>
  *     <tr>
  *       <td>{@code count()}</td>
- *       <td><b><i>abacus</i></b>: traverses the pipeline, so an upstream {@code peek}/{@code filter} still runs. The one exception is a stream created by {@code from(java.util.stream.*)} with no abacus operation after it other than {@code skip}: that delegates {@code count()} (after the skip) straight to the wrapped JDK stream, which may skip its own {@code peek} &middot; &#9888;&#65039; <b><i>JDK</i></b> (9+): may return the count without traversal when the element count is already known</td>
+ *       <td><b><i>abacus</i></b> evaluates upstream abacus {@code peek} and {@code filter} stages.
+ *           A known source size may avoid other traversal. In particular, {@code from(java.util.stream.*)}
+ *           can delegate directly to the JDK, including after a skip, so JDK stages follow JDK rules.
+ *           &middot; &#9888;&#65039; <b><i>JDK</i></b> may return the count without traversal when the size is known.</td>
  *     </tr>
  *     <tr>
  *       <td>{@code peek}/{@code onEach}</td>
- *       <td><b><i>abacus</i></b>: always invokes the action for every element pulled &middot; &#9888;&#65039; <b><i>JDK</i></b>: the action "may not be invoked" for elements it optimizes away (e.g. under a short-circuiting {@code count()})</td>
+ *       <td><b><i>abacus</i></b>: always invokes the action for every element pulled &middot; &#9888;&#65039; <b><i>JDK</i></b>: the action "may not be invoked" for elements it optimizes away (e.g. when {@code count()} uses the known size)</td>
  *     </tr>
  *     <tr>
  *       <td>{@code iterator()}</td>
@@ -314,11 +289,15 @@ import com.landawn.abacus.util.function.TriFunction;
  * and {@link #toJdkStream()} returns one, while {@link #boxed()} bridges to the object stream and
  * {@code mapToInt}/{@code mapToLong}/{@code mapToFloat} narrow to other primitive streams.
  *
- * @see StreamBase
+ * @see BaseStream
+ * @see Stream
+ * @see EntryStream
+ * @see ByteStream
+ * @see CharStream
+ * @see ShortStream
  * @see IntStream
  * @see LongStream
  * @see FloatStream
- * @see Stream
  * @see DoubleIterator
  * @see DoubleList
  * @see DoubleSummaryStatistics
@@ -341,11 +320,7 @@ public abstract class DoubleStream
     }
 
     /**
-     * Returns a stream consisting of the elements of this stream that match the given predicate.
-     * This is an intermediate operation that filters elements based on the provided condition.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The predicate should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the elements that match {@code predicate}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -367,10 +342,11 @@ public abstract class DoubleStream
      * DoubleStream.empty().filter(x -> true).toArray();   // returns []
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine if it should be included
-     * @return a new stream consisting of the elements that match the given predicate
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of the matching elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#filter(Predicate)
@@ -381,36 +357,11 @@ public abstract class DoubleStream
     public abstract DoubleStream filter(final DoublePredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the longest prefix of elements from this stream
-     * that satisfy the given predicate. As soon as an element fails the predicate test,
-     * no further elements are processed for inclusion. This is an intermediate operation.
+     * Returns the longest matching prefix of a sequential stream.
+     * The first element for which {@code predicate} returns {@code false} is excluded.
      *
-     * <p>The returned stream stops once it encounters an element for which the predicate returns {@code false}.
-     * For sorted data, this acts as a logical "take while condition is true" operation.
-     *
-     * <p><b>Notes on parallel streams:</b><br>
-     * ⚠️ In a parallel stream, elements after the first unmatched element (the first element for which
-     * the predicate returns {@code false}) may still be processed and included in the result if they
-     * individually satisfy the predicate.<br>
-     * There is no guarantee of encounter-order prefix semantics in parallel streams.
-     *
-     * <p>Parallel-stream behavior of these related operations:</p>
-     * <pre>
-     * ┌─────────────────┬─────────────────────────┬────────────────────────────────────────────────────────────────┐
-     * │     Method      │        Boundary         │                            Warning                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ takeWhile       │ first unmatched         │ elements after it may still be processed and included if they  │
-     * │                 │ (predicate false)       │ individually satisfy the predicate                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ dropWhile (+    │ first unmatched         │ prefix boundary is preserved: only the leading run is          │
-     * │ onDrop)         │ (predicate false)       │ dropped (predicate checks are serialized). Downstream          │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ skipUntil       │ first matched           │ prefix boundary is preserved: only the leading run is          │
-     * │                 │ (predicate true)        │ skipped (it is dropWhile(not predicate)). Downstream           │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * └─────────────────┴─────────────────────────┴────────────────────────────────────────────────────────────────┘
-     * </pre>
+     * <p>In parallel, workers can test and emit matching elements beyond the first
+     * nonmatching element. Use a sequential pipeline when the exact prefix matters.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -425,10 +376,11 @@ public abstract class DoubleStream
      * DoubleStream.of(5.0, 6.0, 7.0).takeWhile(x -> x < 3.0).toArray();   // returns []
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine when to stop taking elements
-     * @return a new stream consisting of elements from this stream until an element is encountered that doesn't match the predicate
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of matching elements subject to the parallel ordering rules above
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#takeWhile(Predicate)
@@ -439,34 +391,12 @@ public abstract class DoubleStream
     public abstract DoubleStream takeWhile(final DoublePredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements from the start while the given predicate evaluates to
-     * {@code true}. Once an element fails the predicate test, all subsequent elements
-     * are included without further filtering. This is an intermediate operation.
+     * Skips the leading elements while {@code predicate} returns {@code true}.
+     * The first nonmatching element and all subsequent elements are retained
+     * without further predicate checks.
      *
-     * <p>The resulting stream begins with the first element for which the predicate
-     * returns {@code false}, effectively performing a "drop while condition is true"
-     * operation that preserves encounter order in sequential streams.
-     *
-     * <p><b>Notes on parallel streams:</b> The initial matching prefix is determined in the order this
-     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized (made one
-     * at a time, in the order the elements are taken), so exactly the leading run of that arrival order is dropped. That is
-     * source encounter order only when no parallel stage precedes this one. An upstream parallel stage
-     * merges its workers' output in completion order, so the prefix dropped here can differ from the
-     * source-order prefix, and elements that follow the source-order boundary can be dropped with it.
-     * Once the predicate first returns {@code false}, that element and all later elements are retained
-     * without further predicate checks. Parallel downstream processing may reorder the retained elements.
-     *
-     * <p>Parallel-stream behavior of these related operations:</p>
-     * <ul>
-     *   <li>{@code takeWhile}: elements after the first predicate failure may still be included
-     *       if they individually satisfy the predicate.</li>
-     *   <li>{@code dropWhile}, including the {@code onDrop} overload: drops only the initial
-     *       matching prefix; the first nonmatching element and all later elements are retained.</li>
-     *   <li>{@code skipUntil}: skips only the initial nonmatching prefix; the first matching
-     *       element and all later elements are retained.</li>
-     * </ul>
-     * <p>Parallel processing does not guarantee the encounter order of the retained elements.</p>
+     * <p>Parallel workers take and test each element under the same lock. This preserves
+     * the prefix boundary, although retained elements may be emitted out of order.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -484,11 +414,11 @@ public abstract class DoubleStream
      * DoubleStream.of(5.0, 6.0, 7.0).dropWhile(x -> x < 3.0).toArray();   // returns [5.0, 6.0, 7.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate that tests each element to determine when to stop dropping elements
-     * @return a new stream consisting of the remaining elements of this stream after dropping elements
-     *         while the given predicate returns {@code true}
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a stream of the elements following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#dropWhile(Predicate)
@@ -499,11 +429,7 @@ public abstract class DoubleStream
     public abstract DoubleStream dropWhile(final DoublePredicate predicate) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a DoubleStream consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that transforms each double element using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code double} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -525,12 +451,11 @@ public abstract class DoubleStream
      * DoubleStream.empty().map(x -> x * 2).toArray();   // returns []
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from double to double
-     * @return a new DoubleStream consisting of the results of applying the mapper function to the elements of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code double} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#map(Function)
@@ -540,11 +465,7 @@ public abstract class DoubleStream
     public abstract DoubleStream map(DoubleUnaryOperator mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an {@code IntStream} consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that converts each double element to an int using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code int} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -558,12 +479,11 @@ public abstract class DoubleStream
      *       .sum();   // returns 46
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from double to int
-     * @return a new IntStream consisting of the results of applying the mapper function to the elements of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code int} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #mapToLong(DoubleToLongFunction)
@@ -575,11 +495,7 @@ public abstract class DoubleStream
     public abstract IntStream mapToInt(DoubleToIntFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a {@code LongStream} consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that converts each double element to a long using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code long} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -593,12 +509,11 @@ public abstract class DoubleStream
      *       .toArray();   // returns millisecond timestamps
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from double to long
-     * @return a new LongStream consisting of the results of applying the mapper function to the elements of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code long} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #mapToInt(DoubleToIntFunction)
@@ -610,11 +525,7 @@ public abstract class DoubleStream
     public abstract LongStream mapToLong(DoubleToLongFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a {@code FloatStream} consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that converts each double element to a float using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the {@code float} values produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -628,12 +539,11 @@ public abstract class DoubleStream
      *       .forEach(System.out::println);
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from double to float
-     * @return a new FloatStream consisting of the results of applying the mapper function to the elements of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped {@code float} values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #mapToInt(DoubleToIntFunction)
@@ -645,11 +555,7 @@ public abstract class DoubleStream
     public abstract FloatStream mapToFloat(DoubleToFloatFunction mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued {@code Stream} consisting of the results of applying the given function to the elements of this stream.
-     * This is an intermediate operation that converts each double element to an object using the provided mapper function.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Returns a stream of the elements produced by applying {@code mapper} to each element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -657,19 +563,18 @@ public abstract class DoubleStream
      *       .mapToObj(String::valueOf)
      *       .collect(Collectors.toList());   // returns ["1.5", "2.7", "3.2"]
      *
-     * // Convert to custom objects
+     * record Product(String name, double price) {}
      * DoubleStream.of(10.99, 20.49, 15.00)
      *       .mapToObj(price -> new Product("Item", price))
      *       .forEach(System.out::println);
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element from double to T
-     * @return a new Stream consisting of the results of applying the mapper function to the elements of this stream
+     * @param mapper a stateless, non-interfering function to apply to each element
+     * @return a stream of the mapped elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #mapToInt(DoubleToIntFunction)
@@ -682,13 +587,9 @@ public abstract class DoubleStream
     public abstract <T> Stream<T> mapToObj(DoubleFunction<? extends T> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents of
-     * a mapped stream produced by applying the provided mapping function to each element.
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code double} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -702,14 +603,13 @@ public abstract class DoubleStream
      *       .toArray();   // returns [1.0, 2.0, 1.0, 2.0, 3.0]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a DoubleStream
-     * @return a new DoubleStream consisting of the flattened contents of all mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code double} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
+     *         returned stream, when {@code mapper} returns this stream, the result itself, or a view sharing either iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapArray(DoubleFunction)
      * @see #flatMapToInt(DoubleFunction)
@@ -720,11 +620,9 @@ public abstract class DoubleStream
     @IntermediateOp
     public abstract DoubleStream flatMap(DoubleFunction<? extends DoubleStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
-    // public abstract DoubleStream flatmap(DoubleFunction<DoubleIterator> mapper);
-
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of a mapped {@link java.util.Collection Collection} produced by applying the provided mapping function to each element.
+     * Applies {@code mapper} to each element and flattens the resulting collections
+     * into a single stream of {@code double} values. A {@code null} result contributes no elements.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -734,16 +632,9 @@ public abstract class DoubleStream
      *   <li>{@link #flatMapArray(DoubleFunction) flatMapArray} - transforms each element into a {@code double[]}.</li>
      * </ul>
      *
-     * <p>Each element is transformed into a collection, and all resulting collections are flattened
-     * into a single {@code DoubleStream}. If the mapper returns {@code null} or an empty collection
-     * for a given element, that element contributes no values to the resulting stream.
-     *
      * <p><b>Null elements within a collection</b> returned by the mapper are <em>not</em> propagated as
      * exceptions. Each {@code null} {@link Double} entry is replaced with the primitive default value
      * {@code 0d} so that this operation never throws {@link NullPointerException} when unboxing.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -757,12 +648,11 @@ public abstract class DoubleStream
      *             .toArray();   // [0.0, 7.5]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element from double to {@code Collection<Double>}
-     * @return a new {@code DoubleStream} consisting of the flattened contents of the collections produced by the mapper
+     * @param mapper a stateless, non-interfering function that maps each element to a collection
+     * @return a stream of the {@code double} values from the mapped collections
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(DoubleFunction)
@@ -775,12 +665,8 @@ public abstract class DoubleStream
     public abstract DoubleStream flatmap(DoubleFunction<? extends Collection<Double>> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of a mapped array produced by applying the provided mapping function to each element.
-     * A {@code null} mapped array is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting arrays
+     * into a single stream of {@code double} values. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -794,12 +680,11 @@ public abstract class DoubleStream
      *       .toArray();   // returns [2.0, 20.0, 200.0, 3.0, 30.0, 300.0]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a double array
-     * @return a new DoubleStream consisting of the flattened contents of all mapped arrays
+     * @param mapper a stateless, non-interfering function that maps each element to an array
+     * @return a stream of the {@code double} values from the mapped arrays
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(DoubleFunction)
@@ -812,12 +697,9 @@ public abstract class DoubleStream
     public abstract DoubleStream flatMapArray(DoubleFunction<double[]> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns a stream consisting of the results of replacing each element of this stream with the contents
-     * of a mapped JDK DoubleStream produced by applying the provided mapping function to each element.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
-     * This method is useful when integrating with standard Java Stream API.
+     * Applies {@code mapper} to each element and flattens the resulting JDK streams
+     * into a single stream of {@code double} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -831,15 +713,11 @@ public abstract class DoubleStream
      *       .toArray();   // returns [5.0, 4.0, 3.0, 10.0, 9.0, 8.0]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped JDK stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a JDK DoubleStream
-     * @return a new DoubleStream consisting of the flattened contents of all mapped JDK streams
+     * @param mapper a stateless, non-interfering function that maps each element to a JDK stream
+     * @return a stream of the {@code double} values from the mapped JDK streams
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(DoubleFunction)
@@ -870,12 +748,13 @@ public abstract class DoubleStream
      *       .toDoubleList();   // returns []
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param mapper a non-interfering, stateless function to apply to each element
      * @return a new {@link DoubleStream} consisting of the flattened contents of the mapped JDK streams
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @Beta
     @ParallelSupported
@@ -890,11 +769,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Returns an {@code IntStream} consisting of the results of replacing each element of this stream with the contents
-     * of a mapped stream produced by applying the provided mapping function to each element.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code int} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -908,17 +785,13 @@ public abstract class DoubleStream
      *       .toArray();   // returns [0, 1, 0, 1, 2]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to an IntStream
-     * @return a new IntStream consisting of the flattened contents of all mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code int} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToLong(DoubleFunction)
      * @see #flatMapToFloat(DoubleFunction)
@@ -929,11 +802,9 @@ public abstract class DoubleStream
     public abstract IntStream flatMapToInt(DoubleFunction<? extends IntStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a {@code LongStream} consisting of the results of replacing each element of this stream with the contents
-     * of a mapped stream produced by applying the provided mapping function to each element.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code long} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -947,17 +818,13 @@ public abstract class DoubleStream
      *       .toArray();   // returns [0L, 1L, 0L, 1L, 2L]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a LongStream
-     * @return a new LongStream consisting of the flattened contents of all mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code long} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(DoubleFunction)
      * @see #flatMapToFloat(DoubleFunction)
@@ -968,11 +835,9 @@ public abstract class DoubleStream
     public abstract LongStream flatMapToLong(DoubleFunction<? extends LongStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a {@code FloatStream} consisting of the results of replacing each element of this stream with the contents
-     * of a mapped stream produced by applying the provided mapping function to each element.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of {@code float} values. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -986,17 +851,13 @@ public abstract class DoubleStream
      *       .toArray();   // returns [10.0f, 5.0f, 20.0f, 10.0f]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
-     *
-     * @param mapper a non-interfering, stateless function that transforms each element to a FloatStream
-     * @return a new FloatStream consisting of the flattened contents of all mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the {@code float} values from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(DoubleFunction)
      * @see #flatMapToLong(DoubleFunction)
@@ -1007,11 +868,9 @@ public abstract class DoubleStream
     public abstract FloatStream flatMapToFloat(DoubleFunction<? extends FloatStream> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued {@code Stream} consisting of the results of replacing each element of this stream
-     * with the contents of a mapped stream produced by applying the provided mapping function to each element.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting streams
+     * into a single stream of elements. A {@code null} result contributes no elements.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1019,7 +878,7 @@ public abstract class DoubleStream
      *       .flatMapToObj(d -> Stream.of(String.valueOf(d), String.valueOf(d * 2)))
      *       .collect(Collectors.toList());   // returns ["1.5", "3.0", "2.7", "5.4"]
      *
-     * // Generate multiple objects for each double
+     * record Product(String name, double price) {}
      * DoubleStream.of(10.0, 20.0)
      *       .flatMapToObj(price -> Stream.of(
      *           new Product("Item", price),
@@ -1027,18 +886,14 @@ public abstract class DoubleStream
      *       .forEach(System.out::println);
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
-     *
-     * <p>Each non-null mapped stream is closed after its contents are consumed or when the resulting
-     * stream is closed. A null mapped stream is treated as empty.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element to a Stream
-     * @return a new Stream consisting of the flattened contents of all mapped streams
+     * @param mapper a stateless, non-interfering function that maps each element to a stream
+     * @return a stream of the elements from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
-     *         returned stream, when {@code mapper} returns the returned stream itself.
+     *         returned stream, when {@code mapper} returns the returned stream itself or a view sharing its iterator.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(DoubleFunction)
      * @see #flatMapToLong(DoubleFunction)
@@ -1050,12 +905,8 @@ public abstract class DoubleStream
     public abstract <T> Stream<T> flatMapToObj(DoubleFunction<? extends Stream<? extends T>> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns an object-valued {@code Stream} consisting of the results of replacing each element of this stream
-     * with the contents of a mapped collection produced by applying the provided mapping function to each element.
-     * A {@code null} mapped collection is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting collections
+     * into a single stream of elements. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1071,13 +922,12 @@ public abstract class DoubleStream
      *       .forEach(System.out::println);
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element to a Collection
-     * @return a new Stream consisting of the flattened contents of all mapped collections
+     * @param mapper a stateless, non-interfering function that maps each element to a collection
+     * @return a stream of the elements from the mapped collections
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToObj(DoubleFunction)
@@ -1089,12 +939,8 @@ public abstract class DoubleStream
     public abstract <T> Stream<T> flatmapToObj(DoubleFunction<? extends Collection<? extends T>> mapper) throws IllegalStateException, IllegalArgumentException; //NOSONAR
 
     /**
-     * Returns an object-valued {@code Stream} consisting of the results of replacing each element of this stream
-     * with the contents of a mapped array produced by applying the provided mapping function to each element.
-     * A {@code null} mapped array is treated as empty.
-     *
-     * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
-     * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
+     * Applies {@code mapper} to each element and flattens the resulting arrays
+     * into a single stream of elements. A {@code null} result contributes no elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1110,13 +956,12 @@ public abstract class DoubleStream
      *       .forEach(System.out::println);
      * }</pre>
      *
-     * <p>This is an intermediate operation.
-     *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <T> the element type of the new stream
-     * @param mapper a non-interfering, stateless function that transforms each element to a {@code T[]}
-     * @return a new Stream consisting of the flattened contents of all mapped arrays
+     * @param mapper a stateless, non-interfering function that maps each element to an array
+     * @return a stream of the elements from the mapped arrays
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToObj(DoubleFunction)
@@ -1129,8 +974,9 @@ public abstract class DoubleStream
     public abstract <T> Stream<T> flatMapArrayToObj(DoubleFunction<T[]> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given multi-mapping function to the elements of this stream.
-     * The mapper function accepts a DoubleConsumer which can be invoked multiple times to accept multiple values.
+     * Returns a stream of the elements emitted by {@code mapper}.
+     * For each input element, the mapper can pass zero or more output elements
+     * to the supplied consumer.
      *
      * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
@@ -1155,15 +1001,17 @@ public abstract class DoubleStream
      *       .toArray();   // returns [1.5, 2.5, 25.0, 3.5, 35.0]
      * }</pre>
      *
-     * <p>This is an intermediate operation.
+     * <p>During sequential traversal, a source callback or mapper that recursively probes or reads
+     * the same open result iterator receives an {@link IllegalStateException}. The callback can
+     * still close the result.</p>
      *
      * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
      * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers the values emitted for one input element before exposing them downstream.
      *
-     * @param mapper a non-interfering, stateless function that generates zero or more output values for each input value
-     * @return a new DoubleStream consisting of the results of applying the mapper function
+     * @param mapper a stateless, non-interfering function that emits zero or more elements per input
+     * @return a stream of the emitted elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(DoubleFunction)
@@ -1174,12 +1022,10 @@ public abstract class DoubleStream
     public abstract DoubleStream mapMulti(DoubleMapMultiConsumer mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the non-empty results of applying the given function to the elements of this stream.
-     * If the mapper function returns an empty {@code OptionalDouble} for an element, that element is not included in the result stream.
+     * Applies {@code mapper} to each element and returns a stream of the
+     * values present in the resulting optionals. Empty optionals contribute no elements.
      *
      * <p>Note: copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License 2.0 and may be modified.</p>
-     *
-     * <p>This is an intermediate operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1197,11 +1043,11 @@ public abstract class DoubleStream
      * <p>The mapper must return an empty optional - never {@code null} - for an element that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the element is reached.</p>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param mapper a non-interfering, stateless function that transforms each element to an OptionalDouble. It must return an
-     *               empty optional, never {@code null}, for an element with no result
-     * @return a new stream containing only the values from non-empty OptionalDoubles
+     * @param mapper a stateless, non-interfering function that maps each element to a non-null optional
+     * @return a stream of the values present in the mapped optionals
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
@@ -1211,12 +1057,10 @@ public abstract class DoubleStream
     public abstract DoubleStream mapPartial(DoubleFunction<OptionalDouble> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the non-empty results of applying the given function to the elements of this stream.
-     * If the mapper function returns an empty {@code java.util.OptionalDouble} for an element, that element is not included in the result stream.
+     * Applies {@code mapper} to each element and returns a stream of the
+     * values present in the resulting JDK optionals. Empty optionals contribute no elements.
      *
      * <p>Note: copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License 2.0 and may be modified.</p>
-     *
-     * <p>This is an intermediate operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1234,11 +1078,11 @@ public abstract class DoubleStream
      * <p>The mapper must return an empty optional - never {@code null} - for an element that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the element is reached.</p>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param mapper a non-interfering, stateless function that transforms each element to a JDK {@code java.util.OptionalDouble}. It must return an
-     *               empty optional, never {@code null}, for an element with no result
-     * @return a new stream containing only the values from non-empty {@code java.util.OptionalDouble}s
+     * @param mapper a stateless, non-interfering function that maps each element to a non-null optional
+     * @return a stream of the values present in the mapped optionals
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
@@ -1248,10 +1092,11 @@ public abstract class DoubleStream
     public abstract DoubleStream mapPartialJdk(DoubleFunction<java.util.OptionalDouble> mapper) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given mapper function to the first and last element of the ranges in this stream,
-     * where elements in a range are determined by the sameRange predicate.
-     * The first argument tested by sameRange is the first element of the current range, and the second argument is the next element to check.
-     * If {@code true} is returned, the next element belongs to the same range as the first element.
+     * Maps each consecutive range to one result using its first and last elements.
+     * The first element starts a range. For each candidate, {@code sameRange} compares
+     * the first element of the current range with the candidate. A failed test starts
+     * a new range at that candidate. For a one-element range, {@code mapper} receives
+     * the same element twice.
      *
      * <p>
      * For example, if this stream contains elements [1, 2, 3, 10, 11, 20, 21] and the sameRange predicate returns true
@@ -1272,15 +1117,14 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}. The range mapper runs after the group is complete.</p>
      *
-     * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
-     *              If {@code true} is returned, the next element belongs to the same range as the first element.
-     * @param mapper a function that maps a range (defined by its first and last element) to an output element
-     * @return a new stream consisting of the results of applying the mapper function to each range of elements
+     * @param sameRange a predicate that tests the first element of a range and the next candidate
+     * @param mapper a function that maps the first and last elements of a range to a result
+     * @return a stream containing one result per range
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code sameRange}, {@code mapper} is {@code null}
      * @see Stream#rangeMap(BiPredicate, BiFunction)
@@ -1291,10 +1135,11 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the results of applying the given mapper function to the first and last element of the ranges in this stream,
-     * where elements in a range are determined by the sameRange predicate.
-     * The first argument tested by sameRange is the first element of the current range, and the second argument is the next element to check.
-     * If {@code true} is returned, the next element belongs to the same range as the first element.
+     * Maps each consecutive range to one result using its first and last elements.
+     * The first element starts a range. For each candidate, {@code sameRange} compares
+     * the first element of the current range with the candidate. A failed test starts
+     * a new range at that candidate. For a one-element range, {@code mapper} receives
+     * the same element twice.
      *
      * <p>
      * For example, if this stream contains elements [1, 2, 3, 10, 11, 20, 21] and the sameRange predicate returns true
@@ -1318,16 +1163,15 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}. The range mapper runs after the group is complete.</p>
      *
      * @param <T> the element type of the new stream
-     * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
-     *              If {@code true} is returned, the next element belongs to the same range as the first element.
-     * @param mapper a function that maps a range (defined by its first and last element) to an output object of type T
-     * @return a new stream consisting of the results of applying the mapper function to each range of elements
+     * @param sameRange a predicate that tests the first element of a range and the next candidate
+     * @param mapper a function that maps the first and last elements of a range to a result
+     * @return a stream containing one result per range
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code sameRange}, {@code mapper} is {@code null}
      * @see Stream#rangeMap(BiPredicate, BiFunction)
@@ -1338,8 +1182,9 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream into groups based on a predicate.
-     * Elements for which the predicate returns {@code true} when applied to adjacent elements are grouped together into lists.
+     * Groups consecutive elements into lists.
+     * The predicate {@code collapsible} tests each pair of adjacent input elements.
+     * A failed test starts a new group at the second element of the pair.
      *
      * <p>
      * For example, if this stream contains elements [1, 2, 5, 6, 7, 10] and the predicate
@@ -1363,13 +1208,13 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers each consecutive group in a list before emitting it.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last(not the first) element of the current group, and the second parameter is the next element to check.
-     * @return a stream of lists, each containing a sequence of consecutive elements that are collapsible with each other
+     * @param collapsible a predicate that tests whether adjacent elements belong to the same group
+     * @return a stream containing one list per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code collapsible} is {@code null}
      * @see Stream#collapse(BiPredicate)
@@ -1379,8 +1224,9 @@ public abstract class DoubleStream
     public abstract Stream<DoubleList> collapse(final DoubleBiPredicate collapsible) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream by applying a merge function when elements are collapsible.
-     * When adjacent elements satisfy the collapsible predicate, they are merged using the provided merge function.
+     * Groups consecutive elements and reduces each group to a single value.
+     * The predicate {@code collapsible} tests each pair of adjacent input elements.
+     * A failed test starts a new group at the second element of the pair.
      *
      * <p>
      * For example, if this stream contains elements [1, 2, 5, 6, 7, 10] and the predicate
@@ -1407,14 +1253,14 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last(not the first) element of the current group, and the second parameter is the next element to check.
-     * @param mergeFunction a function to merge two collapsible elements into one
-     * @return a stream of merged elements
+     * @param collapsible a predicate that tests whether adjacent elements belong to the same group
+     * @param mergeFunction a function that combines the current result with the next element of the group
+     * @return a stream containing one result per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
      * @see Stream#collapse(BiPredicate, BinaryOperator)
@@ -1425,9 +1271,10 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Collapses consecutive elements in the stream by applying a merge function when elements are collapsible.
-     * Elements for which the predicate returns {@code true} when applied with the first and last elements of the current group and the next element are merged together.
-     * The collapsible predicate takes three elements: the first and last elements of the group, and the next element in the stream.
+     * Groups consecutive elements and reduces each group to a single value.
+     * For each candidate, {@code collapsible} tests the first and last elements of the
+     * current group together with the candidate.
+     * A failed test starts a new group at the candidate.
      *
      * <p>
      * For example, if this stream contains elements [1.0, 2.0, 3.0, 10.0, 11.0, 20.0] and the predicate
@@ -1449,14 +1296,14 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * <p>During manual iteration, lookahead is cached only after a successful source read. A failed later read does not
-     * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
-     * the grouping predicate throws.</p>
+     * <p>During manual iteration, a failed source read does not replay earlier group members.
+     * A successfully read candidate remains cached if the grouping predicate throws.
+     * Recursively probing or reading this result iterator from the source or while building
+     * a group throws {@link IllegalStateException}.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
-     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
-     * @param mergeFunction a function to merge two collapsible elements into one
-     * @return a stream of merged elements
+     * @param collapsible a predicate that tests the first and last group elements and the next candidate
+     * @param mergeFunction a function that combines the current result with the next element of the group
+     * @return a stream containing one result per group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
      * @see Stream#collapse(com.landawn.abacus.util.function.TriPredicate, BinaryOperator)
@@ -1467,9 +1314,9 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining the elements in encounter order.
+     * The first element becomes the first result without invoking {@code accumulator}.
+     * An empty stream produces no results.
      *
      * <p>For example, given a stream of numbers [1, 2, 3, 4], and an accumulator that performs addition,
      * the output would be a stream of numbers [1, 3, 6, 10].
@@ -1499,8 +1346,11 @@ public abstract class DoubleStream
      *
      * <p>The first successfully read source element initializes the result without invoking the accumulator.</p>
      *
-     * @param accumulator a {@code DoubleBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code DoubleStream} consisting of the results of the scan operation on the elements of the original stream.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(BinaryOperator)
@@ -1510,9 +1360,9 @@ public abstract class DoubleStream
     public abstract DoubleStream scan(final DoubleBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining each element with the preceding result,
+     * starting with {@code init}. The initial value is not emitted. An empty stream produces
+     * no results.
      *
      * <p>For example, given a stream of numbers [1, 2, 3, 4], an initial value of 10, and an accumulator that performs addition,
      * the output would be a stream of numbers [11, 13, 16, 20].
@@ -1540,10 +1390,12 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param init the initial value. It's only used once by the accumulator to calculate the first element in the returned stream.
-     *        It will be ignored if this stream is empty and won't be the first element of the returned stream.
-     * @param accumulator a {@code DoubleBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code DoubleStream} consisting of the results of the scan operation on the elements of the original stream.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param init the initial value of the accumulator
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(Object, BiFunction)
@@ -1553,9 +1405,9 @@ public abstract class DoubleStream
     public abstract DoubleStream scan(final double init, final DoubleBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a scan (also known as prefix sum, cumulative sum, running total, or integral) operation on the elements of the stream.
-     * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
-     * successively combining each element in order from the start to produce a stream of accumulated results.
+     * Returns the running results of combining each element with the preceding result,
+     * starting with {@code init}. If {@code initIncluded} is {@code true}, the stream emits
+     * {@code init} before reading any elements, even if the input is empty.
      *
      * <p>This is an intermediate operation.
      * This operation is sequential only, even when called on a parallel stream.
@@ -1580,10 +1432,13 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param init the initial value used as the starting accumulated value. When {@code initIncluded} is {@code true}, it is also emitted as the first element of the returned stream.
-     * @param initIncluded a boolean value that determines if the initial value should be included as the first element in the returned stream.
-     * @param accumulator a {@code DoubleBinaryOperator} that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
-     * @return a new {@code DoubleStream} consisting of the results of the scan operation on the elements of the original stream.
+     * <p>A recursive read of this result iterator from the source or accumulator throws {@link IllegalStateException}.
+     * If the accumulator fails, the input stays consumed and the previous result is retained.</p>
+     *
+     * @param init the initial value of the accumulator
+     * @param initIncluded whether to emit {@code init} before the first accumulated result
+     * @param accumulator a function that combines the preceding result with the next element
+     * @return a stream of the running results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#scan(Object, boolean, BiFunction)
@@ -1594,9 +1449,7 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a stream consisting of the specified elements followed by the elements of this stream.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream with the values in {@code a} before the elements of this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1612,7 +1465,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param a the elements to prepend to this stream
+     * @param a the values to prepend, or {@code null} for no values
      * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
@@ -1621,9 +1474,7 @@ public abstract class DoubleStream
     public abstract DoubleStream prepend(final double... a) throws IllegalStateException;
 
     /**
-     * Returns a stream consisting of the elements of this stream with the specified elements appended.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream with the values in {@code a} after the elements of this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1639,7 +1490,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param a the elements to append to this stream
+     * @param a the values to append, or {@code null} for no values
      * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
@@ -1648,9 +1499,7 @@ public abstract class DoubleStream
     public abstract DoubleStream append(final double... a) throws IllegalStateException;
 
     /**
-     * Returns a stream consisting of this stream's elements when it is non-empty, or the specified elements when it is empty.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream of the elements of this stream, or the values in {@code a} if this stream is empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1665,7 +1514,7 @@ public abstract class DoubleStream
      *       .toArray();   // returns [0.0, 0.0]
      *
      * // Provide fallback data
-     * DoubleStream.of(dataArray)
+     * DoubleStream.of(-2.5, 0.0)
      *       .filter(d -> d > 0)
      *       .appendIfEmpty(-1.0) // -1.0 if no positive values
      *       .forEach(System.out::println);
@@ -1673,7 +1522,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param a the elements to append if this stream is empty
+     * @param a the values to use if this stream is empty, or {@code null} for no values
      * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements;
      *         this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
@@ -1683,18 +1532,17 @@ public abstract class DoubleStream
     public abstract DoubleStream appendIfEmpty(final double... a) throws IllegalStateException;
 
     /**
-     * Returns a DoubleStream consisting of the top n elements of this stream, according to the natural order of the elements.
-     * If this stream contains fewer elements than {@code n}, all elements are returned.
-     * There is no guarantee on the order of the returned elements.
+     * Selects up to {@code n} of the greatest elements in natural order.
+     * If the stream contains fewer than {@code n} elements, all are selected.
+     * The order of the selected elements is unspecified.
      *
-     * <p>This method only runs sequentially, even in a parallel stream.
+     * <p>Selection runs sequentially, even for a parallel stream. For positive {@code n}, the first
+     * traversal consumes and closes an iterator-backed source before returning any value.
+     * With the built-in natural order, a direct repetition can skip positions that cannot
+     * affect the result, even after a reversal or rotation.</p>
      *
-     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
-     * traversed and is closed at that point, before the returned stream returns its first element, as by
-     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
-     * closing the returned stream closes this stream.
-     *
-     * <p>This is an intermediate operation.
+     * <p>If a source read fails, the source remains open. Retrying resumes selection,
+     * and closing the result closes the source.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1704,15 +1552,18 @@ public abstract class DoubleStream
      *       .toArray();   // returns [9.0, 8.0, 5.0] (order not guaranteed)
      *
      * // Get top values from measurements
-     * DoubleStream.of(temperatureReadings)
+     * DoubleStream.of(12.1, 25.0, 23.3, 22.0, 19.2, 24.0)
      *       .top(5)
      *       .average();   // returns average of top 5 temperatures
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements.
      *
-     * @param n the number of elements to select
-     * @return a new stream consisting of the top {@code n} elements of this stream
+     * <p>A source or comparison callback that recursively traverses the same result iterator while it is
+     * selecting candidates receives an {@link IllegalStateException}.</p>
+     *
+     * @param n the maximum number of elements to select, which must be nonnegative
+     * @return a stream of the selected elements in unspecified order
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative.
      */
@@ -1721,18 +1572,17 @@ public abstract class DoubleStream
     public abstract DoubleStream top(int n) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a DoubleStream consisting of the top n elements of this stream compared by the provided Comparator.
-     * If this stream contains fewer elements than {@code n}, all elements are returned.
-     * There is no guarantee on the order of the returned elements.
+     * Selects up to {@code n} of the greatest elements according to {@code comparator}.
+     * If the stream contains fewer than {@code n} elements, all are selected.
+     * The order of the selected elements is unspecified.
      *
-     * <p>This method only runs sequentially, even in a parallel stream.
+     * <p>Selection runs sequentially, even for a parallel stream. For positive {@code n}, the first
+     * traversal consumes and closes an iterator-backed source before returning any value.
+     * With the built-in natural order, a direct repetition can skip positions that cannot
+     * affect the result, even after a reversal or rotation.</p>
      *
-     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
-     * traversed and is closed at that point, before the returned stream returns its first element, as by
-     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
-     * closing the returned stream closes this stream.
-     *
-     * <p>This is an intermediate operation.
+     * <p>If a source read fails, the source remains open. Retrying resumes selection,
+     * and closing the result closes the source.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1752,9 +1602,15 @@ public abstract class DoubleStream
      * except that an unsorted array-backed stream may select the result in a copy of all its elements (for
      * {@code Comparators.naturalOrder()} and {@code n > 64}).
      *
-     * @param n the number of elements to select
-     * @param comparator a non-interfering, stateless comparator to compare elements of this stream; must not be {@code null}
-     * @return a new stream consisting of the top {@code n} elements of this stream
+     * <p>During manual iteration over an iterator-backed source, a failed comparison leaves earlier
+     * candidates intact. A retry resumes after the element whose comparison failed.</p>
+     *
+     * <p>A source or comparison callback that recursively traverses the same result iterator while it is
+     * selecting candidates receives an {@link IllegalStateException}.</p>
+     *
+     * @param n the maximum number of elements to select, which must be nonnegative
+     * @param comparator the comparator that determines which elements are greatest
+     * @return a stream of the selected elements in unspecified order
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative, or if {@code comparator} is {@code null}.
      */
@@ -1763,9 +1619,7 @@ public abstract class DoubleStream
     public abstract DoubleStream top(final int n, Comparator<? super Double> comparator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a {@code DoubleList} containing all the elements of this stream.
-     *
-     * <p>This is a terminal operation.
+     * Collects the elements of this stream into a {@link DoubleList} without boxing.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1782,22 +1636,22 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
-     * @return a {@code DoubleList} containing all the elements of this stream
-     * @throws IllegalStateException if the stream is already closed
+     * @return a list containing the elements of this stream
+     * @throws IllegalStateException if the stream is already closed or the result is known to contain more than
+     *         {@code Integer.MAX_VALUE - 8} elements
      */
     @SequentialOnly
     @TerminalOp
     public abstract DoubleList toDoubleList() throws IllegalStateException;
 
     /**
-     * Returns a {@code Map} where the keys and values are the results of applying the provided
-     * mapping functions to the input elements.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p>If the mapped keys contain duplicates (according to {@link Object#equals(Object)}),
      * an {@code IllegalStateException} is thrown when the collection operation is performed.
      * If the mapped keys may have duplicates, use {@link #toMap(Throwables.DoubleFunction, Throwables.DoubleFunction, BinaryOperator)} instead.
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1819,8 +1673,8 @@ public abstract class DoubleStream
      * @param <E2> the type of exception thrown by the value mapping function
      * @param keyMapper a non-interfering, stateless function to apply to each element to derive the key
      * @param valueMapper a non-interfering, stateless function to apply to each element to derive the value
-     * @return a {@code Map} whose keys and values are the results of applying the mapping functions to the input elements
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper} is {@code null}
      * @throws E if the key mapping function throws an exception
      * @throws E2 if the value mapping function throws an exception
@@ -1832,14 +1686,13 @@ public abstract class DoubleStream
             Throwables.DoubleFunction<? extends V, E2> valueMapper) throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
-     * Returns a {@code Map} where the keys and values are the results of applying the provided
-     * mapping functions to the input elements.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value. The {@code mapFactory} creates the result map.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p>If the mapped keys contain duplicates (according to the result map's key-equivalence rules),
      * an {@code IllegalStateException} is thrown when the collection operation is performed.
      * If the mapped keys may have duplicates, use {@link #toMap(Throwables.DoubleFunction, Throwables.DoubleFunction, BinaryOperator, Supplier)} instead.
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1870,8 +1723,8 @@ public abstract class DoubleStream
      * @param keyMapper a non-interfering, stateless function to apply to each element to derive the key
      * @param valueMapper a non-interfering, stateless function to apply to each element to derive the value
      * @param mapFactory a supplier providing a new empty {@code Map} into which the results will be inserted
-     * @return a {@code Map} whose keys and values are the results of applying the mapping functions to the input elements
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mapFactory} is {@code null}
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the key mapping function throws an exception
@@ -1885,17 +1738,16 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
 
     /**
-     * Returns a {@code Map} where the keys and values are the results of applying the provided
-     * mapping functions to the input elements.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p>If the mapped keys contain duplicates (according to {@link Object#equals(Object)}),
      * the values are merged using the provided merging function.
      *
-     * <p>This is a terminal operation.
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Group by category (rounded value) and sum duplicates
+     * // Group by integer part and sum duplicates
      * Map<Integer, Double> sumByCategory = DoubleStream.of(1.5, 1.7, 2.3, 2.8, 3.1)
      *       .toMap(d -> (int) d, d -> d, Double::sum);
      * // Result: {1=3.2, 2=5.1, 3=3.1}
@@ -1920,7 +1772,7 @@ public abstract class DoubleStream
      * @param keyMapper a non-interfering, stateless function to apply to each element to derive the key
      * @param valueMapper a non-interfering, stateless function to apply to each element to derive the value
      * @param mergeFunction a merge function, used to resolve collisions between values associated with the same key
-     * @return a {@code Map} whose keys and values are the results of applying the mapping functions to the input elements
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction} is {@code null}
      * @throws E if the key mapping function throws an exception
@@ -1934,13 +1786,12 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
-     * Returns a {@code Map} where the keys and values are the results of applying the provided
-     * mapping functions to the input elements.
+     * Collects the elements into a map using {@code keyMapper} and {@code valueMapper}
+     * to compute each key and value. The {@code mapFactory} creates the result map.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p>If the mapped keys contain duplicates (according to the result map's key-equivalence rules),
      * the values are merged using the provided merging function.
-     *
-     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1974,7 +1825,7 @@ public abstract class DoubleStream
      * @param valueMapper a non-interfering, stateless function to apply to each element to derive the value
      * @param mergeFunction a merge function, used to resolve collisions between values associated with the same key
      * @param mapFactory a supplier providing a new empty {@code Map} into which the results will be inserted
-     * @return a {@code Map} whose keys and values are the results of applying the mapping functions to the input elements
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction}, {@code mapFactory} is {@code null}
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
@@ -1989,10 +1840,8 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
 
     /**
-     * Groups the elements of this stream according to a classification function and collects the results
-     * using the specified downstream collector.
-     *
-     * <p>This is a terminal operation.
+     * Groups the elements by the keys returned by {@code keyMapper}.
+     * The {@code downstream} collector reduces each group to a single result.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2021,7 +1870,7 @@ public abstract class DoubleStream
      * @param <E> the type of exception thrown by the classification function
      * @param keyMapper a non-interfering, stateless function to be used for classifying elements; {@code null} keys are permitted
      * @param downstream a {@code Collector} implementing the downstream reduction
-     * @return a {@code Map} containing the results of the group-by operation
+     * @return a map from each key to the result of the downstream reduction
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
      * @throws E if the classification function throws an exception
@@ -2033,10 +1882,8 @@ public abstract class DoubleStream
             final Collector<? super Double, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Groups the elements of this stream according to a classification function and collects the results
-     * using the specified downstream collector into the specified map factory.
-     *
-     * <p>This is a terminal operation.
+     * Groups the elements by the keys returned by {@code keyMapper}.
+     * The {@code downstream} collector reduces each group to a single result. The {@code mapFactory} creates the result map.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2061,6 +1908,10 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported};
      * maintains a downstream accumulation result for each key; additional buffering depends on the collector.
      *
+     * <p>During reduction, the supplied map can temporarily hold intermediate values whose type differs
+     * from the final result type. If the downstream collector changes the type, use a map that permits
+     * those values. A runtime type check on values can otherwise cause a {@link ClassCastException}.</p>
+     *
      * @param <K> the type of keys
      * @param <D> the result type of the downstream reduction
      * @param <M> the type of the resulting {@code Map}
@@ -2068,10 +1919,12 @@ public abstract class DoubleStream
      * @param keyMapper a non-interfering, stateless function to be used for classifying elements; a {@code null} key is allowed
      *        when the map created by {@code mapFactory} permits it
      * @param downstream a {@code Collector} implementing the downstream reduction
-     * @param mapFactory a supplier providing a new empty {@code Map} into which the results will be inserted
-     * @return a {@code Map} containing the results of the group-by operation
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        Each unseen key retains its {@code null} placeholder, which is passed to any non-identity finisher.
+     * @return a map from each key to the result of the downstream reduction
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null}
+     * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value
      * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the classification function throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
@@ -2083,10 +1936,8 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
 
     /**
-     * Performs a reduction on the elements of this stream, using the provided identity value and
-     * accumulator function, and returns the reduced value.
-     * The accumulator function takes two parameters: the current accumulated value (starting from
-     * {@code identity}) and the current stream element.
+     * Combines the elements of this stream using {@code accumulator}.
+     * The reduction starts with {@code identity}, which is also the result for an empty stream.
      *
      * <p>If the stream is empty, {@code identity} is returned. The {@code identity} value must be
      * an identity for the accumulator function, i.e., for all {@code t},
@@ -2119,7 +1970,7 @@ public abstract class DoubleStream
      *
      * @param identity the identity value for the accumulator function, and the value returned when the stream is empty
      * @param accumulator an associative (and, for parallel streams, commutative) function for combining the current accumulated value and the current stream element
-     * @return the result of the reduction
+     * @return the reduced value, or {@code identity} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#reduce(Object, BinaryOperator)
@@ -2129,8 +1980,8 @@ public abstract class DoubleStream
     public abstract double reduce(double identity, DoubleBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a reduction on the elements of this stream, using the provided accumulator function, and returns the reduced value.
-     * The accumulator function takes two parameters: the current reduced value and the current stream element.
+     * Combines the elements of this stream using {@code accumulator}.
+     * The first element supplies the initial value. An empty stream produces an empty optional.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2154,7 +2005,7 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param accumulator the function for combining the current reduced value and the current stream element
-     * @return an OptionalDouble describing the result of the reduction. If the stream is empty, an empty {@code OptionalDouble} is returned.
+     * @return the reduced value, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#reduce(BinaryOperator)
@@ -2164,7 +2015,10 @@ public abstract class DoubleStream
     public abstract OptionalDouble reduce(DoubleBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using the provided supplier, accumulator, and combiner.
+     * Collects the elements into a mutable result container.
+     * The {@code supplier} creates a fresh container and {@code accumulator} adds each element.
+     * In parallel, workers can create separate containers. The {@code combiner} merges the
+     * second container into the first. It must be associative and compatible with the accumulator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2196,11 +2050,10 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> The type of the result
-     * @param supplier a function that creates a new result container. For a parallel execution, this function may be called multiple times and must return a fresh value each time.
-     * @param accumulator an associative, non-interfering, stateless function for incorporating an additional element into a result
-     * @param combiner an associative, non-interfering, stateless function for combining two values, which must be compatible with the accumulator function.
-     *                It is unnecessary to specify {@code combiner} if {@code R} is a {@code Map/Collection/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
-     * @return the result of the reduction
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an element to a container
+     * @param combiner an associative function that merges the second result container into the first
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code accumulator}, {@code combiner} is {@code null}
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked for every container it creates,
@@ -2215,7 +2068,8 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, NullPointerException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using the provided supplier and accumulator.
+     * Collects the elements into a mutable result container.
+     * The {@code supplier} creates a fresh container and {@code accumulator} adds each element.
      *
      * <p>Only call this method when the returned type {@code R} is one of these types: {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
      * Otherwise, please call {@link #collect(Supplier, ObjDoubleConsumer, BiConsumer)}.
@@ -2246,9 +2100,9 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> The type of the result. It must be {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
-     * @param supplier a function that creates a new result container. For a parallel execution, this function may be called multiple times and must return a fresh value each time.
-     * @param accumulator an associative, non-interfering, stateless function for incorporating an additional element into a result.
-     * @return the result of the reduction
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an element to a container
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code accumulator} is {@code null}
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked for every container it creates,
@@ -2272,14 +2126,11 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, NullPointerException;
 
     /**
-     * Performs an action for each element of this stream.
-     * This is a convenience method that delegates to {@link #forEach(Throwables.DoubleConsumer)}.
+     * Applies {@code action} to each element. This is a convenience method for
+     * {@link #forEach(Throwables.DoubleConsumer)}.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2290,9 +2141,9 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param action a non-interfering action to perform on the elements
+     * @param action the action to perform on each element
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      * @see #forEach(Throwables.DoubleConsumer)
      */
     @ParallelSupported
@@ -2306,13 +2157,10 @@ public abstract class DoubleStream
     }
 
     /**
-     * Performs an action for each element of this stream.
+     * Applies {@code action} to each element.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2323,8 +2171,8 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the action
-     * @param action a non-interfering action to perform on the elements
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on each element
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws E if the action throws an exception
@@ -2334,13 +2182,14 @@ public abstract class DoubleStream
     public abstract <E extends Exception> void forEach(final Throwables.DoubleConsumer<E> action) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Performs an action for each element of this stream, providing access to both the element and its index.
+     * Applies {@code action} to the index and value of each element.
+     * On a sequential stream, the zero-based index is the position in the current pipeline.
+     * On a parallel stream, workers share an invocation counter. Use {@link #indexed()}
+     * before processing if each element must retain its pipeline position.
+     * An index above {@link Integer#MAX_VALUE} causes an {@link ArithmeticException}.
      *
-     * <p>This is a terminal operation that closes the stream after execution.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2355,15 +2204,11 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the action
-     * @param action a non-interfering action to perform on the elements, accepting the index and the element
-     *        &#9888;&#65039; On a parallel stream that index is an invocation counter shared by the
-     *        workers, not the element's position; only sequential execution pairs an element with its
-     *        true index. If the stream contains more than {@code Integer.MAX_VALUE + 1} elements, an
-     *        {@link ArithmeticException} is thrown.
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the index and value of each element
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
-     * @throws ArithmeticException if the element index overflows an {@code int}
+     * @throws ArithmeticException if the index exceeds {@code Integer.MAX_VALUE}
      * @throws E if the action throws an exception
      */
     @ParallelSupported
@@ -2372,11 +2217,11 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
-     * Returns whether any elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code false} is returned and the predicate is not evaluated.
+     * Returns whether at least one element matches {@code predicate}.
+     * An empty stream returns {@code false} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first matching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2399,9 +2244,9 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate that tests each element
-     * @return {@code true} if any elements of the stream match the provided predicate, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if at least one element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2412,11 +2257,11 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns whether all elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code true} is returned and the predicate is not evaluated.
+     * Returns whether every element matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first nonmatching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2443,9 +2288,9 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate that tests each element
-     * @return {@code true} if either all elements of the stream match the provided predicate or the stream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if every element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2456,11 +2301,11 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns whether no elements of this stream match the provided predicate.
-     * May not evaluate the predicate on all elements if not necessary for determining the result.
-     * If the stream is empty then {@code true} is returned and the predicate is not evaluated.
+     * Returns whether no element matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>This is a short-circuiting terminal operation.
+     * <p>This terminal operation short-circuits on the first matching element.
+     * Parallel workers may already be testing other elements when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2487,9 +2332,9 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate that tests each element
-     * @return {@code true} if either no elements of the stream match the provided predicate or the stream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return {@code true} if no element matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2500,14 +2345,12 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns the first element of this stream wrapped in an {@code OptionalDouble}, or an empty
-     * {@code OptionalDouble} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first element without processing the rest of the stream, which is then closed.
+     * Returns the first element, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
-     * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. The {@code findFirst} name is kept to align with
-     * the standard {@link java.util.stream.DoubleStream#findFirst()} API.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * element of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2517,7 +2360,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
-     * @return an {@code OptionalDouble} containing the first element of the stream, or an empty {@code OptionalDouble} if the stream is empty
+     * @return the first element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @see #first()
      * @see #findAny()
@@ -2534,14 +2377,12 @@ public abstract class DoubleStream
     }
 
     /**
-     * Returns the first element of this stream wrapped in an {@code OptionalDouble}, or an empty
-     * {@code OptionalDouble} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first element without processing the rest of the stream, which is then closed.
+     * Returns the first element, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
-     * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. Use {@link #findAny(Throwables.DoublePredicate)} for an
-     * unordered parallel search. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * element of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2551,7 +2392,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
-     * @return an {@code OptionalDouble} containing the first element of the stream, or an empty {@code OptionalDouble} if the stream is empty
+     * @return the first element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @see #first()
      * @see #findFirst()
@@ -2568,14 +2409,12 @@ public abstract class DoubleStream
     }
 
     /**
-     * Returns the first element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalDouble}, or an empty {@code OptionalDouble} if no element matches. This is a
-     * short-circuiting terminal operation: it stops at the first match, and the stream is then closed.
+     * Returns the first matching element, or an empty optional if no element matches.
      *
-     * <p>When several elements match, the one at the smallest encounter-order index in the current
-     * pipeline wins. Parallel intermediate operations may already have reordered the original source.
-     * If that ordering guarantee is not needed,
-     * {@link #findAny(Throwables.DoublePredicate)} may find a match faster in parallel.</p>
+     * <p>The first match is the one with the lowest index in the current pipeline.
+     * Parallel workers may test later elements before the result is known. Use
+     * {@code findAny(predicate)} when any match will do.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2585,9 +2424,9 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalDouble} containing the first element that matches the predicate, or an empty {@code OptionalDouble} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return the first matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2601,15 +2440,10 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns any element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalDouble}, or an empty {@code OptionalDouble} if no element matches. This is a
-     * short-circuiting terminal operation: it stops as soon as a match is found, and the stream is then closed.
+     * Returns a matching element, or an empty optional if no element matches.
      *
-     * <p>In sequential streams this behaves exactly like {@link #findFirst(Throwables.DoublePredicate)}. In
-     * parallel streams there is no ordering guarantee: the matching element found first by any worker thread
-     * is returned, so the result may differ between runs — which is what can make it faster than
-     * {@link #findFirst(Throwables.DoublePredicate)} in parallel. (Note the contrast with the no-arg
-     * {@link #findAny()}, which is an alias of {@link #first()}.)</p>
+     * <p>A sequential search returns the first match. A parallel search can return any
+     * match, so repeated searches over the same source may give different results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2620,9 +2454,9 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalDouble} containing a matching element, or an empty {@code OptionalDouble} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return a matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2636,14 +2470,12 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns the last element of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code OptionalDouble}, or an empty {@code OptionalDouble} if no element matches. This is a terminal
-     * operation, and the stream is then closed.
+     * Returns the last matching element, or an empty optional if no element matches.
      *
-     * <p>Finding the last match generally requires traversing the source. Array-backed streams may
-     * instead search backwards and stop at the first matching element. When several elements match,
-     * the one at the largest encounter-order index in the current pipeline wins. Parallel
-     * intermediate operations may already have reordered the original source.</p>
+     * <p>The last match is the one with the highest index in the current pipeline.
+     * Iterator-backed streams generally traverse the remaining elements. An array-backed
+     * stream can search backwards and stop at the first match it encounters.
+     * Parallel stages upstream may already have reordered the elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2653,9 +2485,9 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each element of the stream
-     * @return an {@code OptionalDouble} containing the last element that matches the predicate, or an empty {@code OptionalDouble} if no element matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each element
+     * @return the last matching element, or an empty optional if no element matches
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
@@ -2670,10 +2502,7 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
-     * Returns an {@code OptionalDouble} describing the minimum element of this stream,
-     * or an empty optional if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the minimum element, or an empty optional if the stream is empty.
      *
      * <p>If any element is {@code NaN}, the result is {@code NaN} wrapped in a present
      * {@code OptionalDouble}, because {@link Math#min(double, double)} propagates {@code NaN}.
@@ -2697,7 +2526,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code OptionalDouble} containing the minimum element of this stream, or an empty optional if the stream is empty
+     * @return the minimum element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2705,10 +2534,7 @@ public abstract class DoubleStream
     public abstract OptionalDouble min() throws IllegalStateException;
 
     /**
-     * Returns an {@code OptionalDouble} describing the maximum element of this stream,
-     * or an empty optional if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the maximum element, or an empty optional if the stream is empty.
      *
      * <p>If any element is {@code NaN}, the result is {@code NaN} wrapped in a present
      * {@code OptionalDouble}, because {@link Math#max(double, double)} propagates {@code NaN}.
@@ -2732,7 +2558,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code OptionalDouble} containing the maximum element of this stream, or an empty optional if the stream is empty
+     * @return the maximum element, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2740,10 +2566,9 @@ public abstract class DoubleStream
     public abstract OptionalDouble max() throws IllegalStateException;
 
     /**
-     * Returns the <i>k-th</i> largest element in the stream, using natural ordering consistent
-     * with {@link Double#compare(double, double)} (which considers {@code NaN} greater than any
-     * other value, including positive infinity).
-     * If the stream is empty or the count of elements is less than {@code k}, an empty {@code OptionalDouble} is returned.
+     * Returns the {@code k}th largest element, or an empty optional if the stream contains
+     * fewer than {@code k} elements. The largest element has rank one.
+     * Ordering follows {@link Double#compare(double, double)}. In particular, {@code NaN} ranks above positive infinity.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2766,8 +2591,8 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; may buffer up to {@code k} elements,
      * except that an unsorted array-backed stream may select the result in a copy of all its elements.
      *
-     * @param k the position (1-based) of the largest element to retrieve; must be positive
-     * @return an {@code OptionalDouble} containing the k-th largest element, or an empty {@code OptionalDouble} if the stream is empty or contains fewer than {@code k} elements
+     * @param k the one-based rank in descending order
+     * @return the {@code k}th largest element, or an empty optional if there are fewer than {@code k} elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code k} is not positive.
      */
@@ -2776,9 +2601,7 @@ public abstract class DoubleStream
     public abstract OptionalDouble kthLargest(int k) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns the sum of elements in this stream.
-     *
-     * <p>This is a terminal operation.
+     * Returns the sum of the elements as a {@code double}, or {@code 0} if the stream is empty.
      *
      * <p>If any element is {@code NaN}, the result is {@code NaN}. If the stream is empty,
      * {@code 0.0} is returned. The sum is computed using compensated (Kahan-Babuska) summation for improved
@@ -2810,7 +2633,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return the sum of elements in this stream, or {@code 0.0} if the stream is empty
+     * @return the sum of the elements, or zero if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2818,10 +2641,7 @@ public abstract class DoubleStream
     public abstract double sum() throws IllegalStateException;
 
     /**
-     * Returns an OptionalDouble describing the arithmetic mean of elements of this stream,
-     * or an empty optional if this stream is empty.
-     *
-     * <p>This is a terminal operation.
+     * Returns the arithmetic mean of the elements, or an empty optional if the stream is empty.
      *
      * <p>If any element is {@code NaN}, the result is {@code NaN} wrapped in a present
      * {@code OptionalDouble}. If the stream is empty, an empty {@code OptionalDouble} is returned.
@@ -2854,8 +2674,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an OptionalDouble containing the average of elements of this stream,
-     *         or an empty optional if the stream is empty
+     * @return the arithmetic mean of the elements, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2863,10 +2682,7 @@ public abstract class DoubleStream
     public abstract OptionalDouble average() throws IllegalStateException;
 
     /**
-     * Returns a {@code DoubleSummaryStatistics} describing various summary data about the elements of this stream.
-     * The statistics include count, sum, min, max, and average.
-     *
-     * <p>This is a terminal operation.
+     * Returns the count, sum, minimum, maximum, and average of the elements in this stream.
      *
      * <p>The result is a JDK {@link DoubleSummaryStatistics}: its sum is compensated, but with the JDK's own
      * algorithm and without the overflow-safe and non-finite handling of {@link #sum()}, and its
@@ -2894,7 +2710,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a {@code DoubleSummaryStatistics} describing various summary data about the elements of this stream
+     * @return the summary statistics for the elements
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -2902,11 +2718,10 @@ public abstract class DoubleStream
     public abstract DoubleSummaryStatistics summaryStatistics() throws IllegalStateException;
 
     /**
-     * Returns a pair consisting of DoubleSummaryStatistics for the elements of this stream,
-     * and an Optional containing a map of percentiles if the stream is not empty.
-     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted (using parallel sort when this stream is parallel) if not already sorted.
+     * Returns the summary statistics and an optional map of percentiles for this stream.
+     * For an empty stream, the statistics have a count of zero and the optional is empty.
      *
-     * <p>This is a terminal operation.
+     * <p>To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted (using parallel sort when this stream is parallel) if not already sorted.</p>
      *
      * <p><b>Caution:</b> because every element is buffered into memory (and sorted) to compute the percentiles, this
      * operation is unsuitable for very large or unbounded streams and may exhaust available memory.
@@ -2930,7 +2745,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
-     * @return a {@code Pair} containing the {@code DoubleSummaryStatistics} and an optional map of percentile values
+     * @return a pair of summary statistics and an optional map from each {@link Percentage} to its value
      * @throws IllegalStateException if the stream is already closed
      */
     @ParallelSupported
@@ -2938,8 +2753,9 @@ public abstract class DoubleStream
     public abstract Pair<DoubleSummaryStatistics, Optional<Map<Percentage, Double>>> summaryStatisticsAndPercentiles() throws IllegalStateException;
 
     /**
-     * Merges this stream with another stream according to the provided {@code nextSelector} function.
-     * The {@code nextSelector} determines which element to take next from the two streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>The merge step runs sequentially, while preserving parallel mode if this stream is parallel.
      *
@@ -2961,8 +2777,7 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential merge} (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param b the other stream to merge with this stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param nextSelector a function to determine which element should be selected as the next element.
-     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return the new merged stream
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
@@ -2974,12 +2789,8 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with the given stream using the provided zip function.
-     * The zip function takes elements from this stream and the given stream until either the current stream or the given stream runs out of elements.
-     * The resulting stream will have the length of the shorter of the current stream and the given stream.
-     * This is an intermediate operation.
-     *
-     * <p>This operation can be parallelized if the stream supports parallel processing.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2989,11 +2800,12 @@ public abstract class DoubleStream
      *             .toArray();   // returns [11.0, 22.0, 33.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the DoubleStream to be combined with the current DoubleStream. Must be {@code non-null}. Will be closed along with this stream.
-     * @param zipFunction a DoubleBinaryOperator that determines the combination of elements in the combined DoubleStream.
-     * @return a new DoubleStream that is the result of combining the current DoubleStream with the given DoubleStream
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}
      * @see #zipWith(DoubleStream, double, double, DoubleBinaryOperator)
@@ -3003,8 +2815,8 @@ public abstract class DoubleStream
     public abstract DoubleStream zipWith(DoubleStream b, DoubleBinaryOperator zipFunction) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with two other streams using the provided zip function.
-     * This is an intermediate operation that combines elements from three streams.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p>The resulting stream will have the length of the shortest of the three streams.
      * If any stream is longer, its remaining elements are ignored.
@@ -3017,12 +2829,13 @@ public abstract class DoubleStream
      *             .toArray();   // returns [111.0, 222.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the second DoubleStream to be combined with the current DoubleStream. Will be closed along with this DoubleStream.
      * @param c the third DoubleStream to be combined with the current DoubleStream. Will be closed along with this DoubleStream.
-     * @param zipFunction a DoubleTernaryOperator that determines the combination of elements in the combined DoubleStream.
-     * @return a new DoubleStream that is the result of combining the current DoubleStream with the given DoubleStreams
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream, {@code b}, or {@code c} is already closed
      * @throws IllegalArgumentException if {@code b}, {@code c}, or {@code zipFunction} is {@code null}
      * @see #zipWith(DoubleStream, DoubleStream, double, double, double, DoubleTernaryOperator)
@@ -3034,11 +2847,9 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with the given stream using the provided zip function, with default values for missing elements.
-     * This is an intermediate operation that combines elements from two streams pairwise.
-     *
-     * <p>The resulting stream will have the length of the longer of the two streams.
-     * Default values are used when one stream runs out of elements before the other.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3047,13 +2858,14 @@ public abstract class DoubleStream
      *             .toArray();   // returns [11.0, 2.0, 3.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the DoubleStream to be combined with the current DoubleStream. Will be closed along with this DoubleStream.
-     * @param valueForNoneA the default value to use for the current DoubleStream when it runs out of elements
-     * @param valueForNoneB the default value to use for the given DoubleStream when it runs out of elements
-     * @param zipFunction a DoubleBinaryOperator that determines the combination of elements in the combined DoubleStream.
-     * @return a new DoubleStream that is the result of combining the current DoubleStream with the given DoubleStream
+     * @param valueForNoneA the default value after this stream is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}
      */
@@ -3063,8 +2875,9 @@ public abstract class DoubleStream
             throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Zips this stream with two other streams using the provided zip function, with default values for missing elements.
-     * This is an intermediate operation that combines elements from three streams.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p>The resulting stream will have the length of the longest of the three streams.
      * Default values are used when any stream runs out of elements before the others.
@@ -3078,15 +2891,16 @@ public abstract class DoubleStream
      *             .toArray();   // returns [111.0, 2.0, 3.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param b the second DoubleStream to be combined with the current DoubleStream. Will be closed along with this DoubleStream.
      * @param c the third DoubleStream to be combined with the current DoubleStream. Will be closed along with this DoubleStream.
-     * @param valueForNoneA the default value to use for the current DoubleStream when it runs out of elements
-     * @param valueForNoneB the default value to use for the second DoubleStream when it runs out of elements
-     * @param valueForNoneC the default value to use for the third DoubleStream when it runs out of elements
-     * @param zipFunction a DoubleTernaryOperator that determines the combination of elements in the combined DoubleStream.
-     * @return a new DoubleStream that is the result of combining the current DoubleStream with the given DoubleStreams
+     * @param valueForNoneA the default value after this stream is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
      * @throws IllegalStateException if this stream, {@code b}, or {@code c} is already closed
      * @throws IllegalArgumentException if {@code b}, {@code c}, or {@code zipFunction} is {@code null}
      */
@@ -3096,9 +2910,7 @@ public abstract class DoubleStream
             DoubleTernaryOperator zipFunction) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Returns a Stream consisting of the elements of this stream, each boxed to a Double.
-     *
-     * <p>This is an intermediate operation.
+     * Returns a stream in which each {@code double} value is boxed as a {@link Double}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3119,7 +2931,7 @@ public abstract class DoubleStream
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a Stream consisting of the elements of this stream, each boxed to a Double
+     * @return a stream of the boxed values
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -3127,9 +2939,13 @@ public abstract class DoubleStream
     public abstract Stream<Double> boxed() throws IllegalStateException;
 
     /**
-     * Converts this stream to a JDK {@code DoubleStream}.
+     * Returns a {@link java.util.stream.DoubleStream} over the elements of this stream.
+     * The JDK stream has the same execution mode and uses the current pipeline order,
+     * which upstream parallel stages may already have changed.
      *
-     * <p>This is an intermediate operation.
+     * <p>JDK terminal operations leave the stream open. Use try-with-resources to
+     * close the returned JDK stream. Closing it also closes this stream and runs
+     * its close handlers exactly once.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3149,18 +2965,10 @@ public abstract class DoubleStream
      *       .summaryStatistics();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * The conversion preserves the execution mode and does not materialize the input.
      *
-     * <p>Closing the returned JDK stream closes this stream (even when it has no close handlers) and invokes its close
-     * handlers exactly once.</p>
-     *
-     * <p>JDK terminal operations never close a stream, so the abacus "closed after a terminal operation" guarantee
-     * does not carry over: when this stream holds resources (files, readers, close handlers), close the returned
-     * JDK stream explicitly, e.g. with try-with-resources.</p>
-     *
-     * <p>The returned JDK stream preserves this stream's parallel or sequential execution mode.</p>
-     *
-     * @return a JDK {@code DoubleStream} consisting of the elements of this stream
+     * @return a JDK stream over the elements of this stream
      * @throws IllegalStateException if the stream is already closed
      */
     @ParallelSupported
@@ -3168,10 +2976,8 @@ public abstract class DoubleStream
     public abstract java.util.stream.DoubleStream toJdkStream() throws IllegalStateException;
 
     /**
-     * Transforms this stream using the provided transfer function that operates on the JDK stream representation.
-     * This method provides a bridge to use JDK stream operations on this library's DoubleStream.
-     * The function receives this stream as a JDK DoubleStream and returns a transformed JDK DoubleStream,
-     * which is then converted back to this library's DoubleStream type.
+     * Applies {@code transfer} to a JDK stream view of this stream and wraps the resulting
+     * JDK stream as a {@link DoubleStream}. The transformation runs immediately.
      *
      * <p>This is useful when you need to leverage specific JDK DoubleStream operations that are not
      * directly available in this stream implementation, or when integrating with third-party libraries
@@ -3185,6 +2991,9 @@ public abstract class DoubleStream
      * executor). Closing the result also closes this stream.
      * If the transfer function throws, this stream is closed before the exception propagates.
      * If it returns {@code null}, this stream is closed and {@code NullPointerException} is thrown.
+     *
+     * <p>The JDK input view is closed with the result or on failure to construct it. This runs
+     * handlers registered on that view even if the function returns an unrelated pipeline.</p>
      *
      * <p>The JDK pipeline returned by {@code transfer} is never traversed in parallel, not even when it is parallel: the
      * result is built with {@link #from(java.util.stream.DoubleStream)}, which switches a parallel JDK pipeline to sequential,
@@ -3202,10 +3011,10 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation. The transfer function is invoked immediately;
      * buffering and traversal behavior depend on the returned JDK pipeline.
      *
-     * @param transfer the function to transform the JDK stream.
-     * @return the transformed stream as a DoubleStream
+     * @param transfer a function that transforms the JDK stream view and returns a non-null JDK stream
+     * @return a stream over the transformed elements
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws IllegalArgumentException if {@code transfer} is {@code null}
      * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      * @see #transformViaJdkStream(Function, boolean)
      * @see #toJdkStream()
@@ -3215,23 +3024,17 @@ public abstract class DoubleStream
     @IntermediateOp
     public DoubleStream transformViaJdkStream(final Function<? super java.util.stream.DoubleStream, ? extends java.util.stream.DoubleStream> transfer)
             throws IllegalStateException, IllegalArgumentException, NullPointerException {
-        assertNotClosed();
-
-        checkArgNotNull(transfer, cs.transfer);
-
         return transformViaJdkStream(transfer, false);
     }
 
     /**
-     * Transforms this stream using the provided transfer function that operates on the JDK stream representation.
-     * This method provides a bridge to use JDK stream operations on this library's DoubleStream.
-     * The function receives this stream as a JDK DoubleStream and returns a transformed JDK DoubleStream,
-     * which is then converted back to this library's DoubleStream type.
+     * Applies {@code transfer} to a JDK stream view of this stream and wraps the resulting
+     * JDK stream as a {@link DoubleStream}. If {@code deferred} is {@code true}, the transformation runs
+     * when traversal needs the input. Closing the result before then closes this stream
+     * without calling {@code transfer}. Otherwise the transformation runs immediately.
      *
      * <p>This is useful when you need to leverage specific JDK DoubleStream operations that are not
      * directly available in this stream implementation.
-     *
-     * <p>This is an intermediate operation.
      *
      * <p><b>Deferred vs Immediate Execution:</b>
      * <ul>
@@ -3250,6 +3053,9 @@ public abstract class DoubleStream
      *
      * <p>In both modes the JDK pipeline returned by {@code transfer} is traversed sequentially, one element at a time, never
      * in the JDK common pool (see {@link #transformViaJdkStream(Function)}).
+     *
+     * <p>The JDK input view is closed with the result or on failure to construct it. This runs
+     * handlers registered on that view even if the function returns an unrelated pipeline.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3276,12 +3082,11 @@ public abstract class DoubleStream
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation. The transfer function is invoked on first traversal (never by a close before it) when
      * {@code deferred} is {@code true}, and immediately otherwise; buffering and traversal behavior depend on the returned JDK pipeline.
      *
-     * @param transfer the function to transform the JDK stream.
-     * @param deferred if {@code true}, the transformation is deferred until the returned stream is first traversed (closing it before that closes this stream without invoking {@code transfer});
-     *                 if {@code false}, the transformation is applied immediately
-     * @return the transformed stream as a DoubleStream
+     * @param transfer a function that transforms the JDK stream view and returns a non-null JDK stream
+     * @param deferred whether to defer the transformation until traversal needs the input
+     * @return a stream over the transformed elements
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws IllegalArgumentException if {@code transfer} is {@code null}
      * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      * @see #transformViaJdkStream(Function)
      * @see #toJdkStream()
@@ -3297,77 +3102,17 @@ public abstract class DoubleStream
         checkArgNotNull(transfer, cs.transfer);
 
         if (deferred) {
-            final Object lock = new Object();
-            final DoubleStream[] initialized = new DoubleStream[1];
-            final boolean[] closed = { false };
+            final DeferredTransfer<DoubleStream, DoubleIteratorEx> deferredTransfer = new DeferredTransfer<>(this,
+                    () -> transferJdkInput(toJdkStream(), transfer, DoubleStream::from, "transfer returned null"), DoubleStream::iteratorEx,
+                    DoubleIteratorEx.empty());
+            final DoubleIteratorEx iter = DoubleIteratorEx.deferEx(deferredTransfer);
 
-            // As Stream.transformViaJdkStream (review 2026-11-27): closing the result before it is traversed closes this stream
-            // without invoking transfer, which would also fail if this stream had been closed first.
-            @SuppressWarnings("resource") // the stream taken from initialized[0] is closed here
-            final Runnable closeInitialized = () -> {
-                final DoubleStream s;
-
-                synchronized (lock) {
-                    closed[0] = true;
-                    s = initialized[0];
-                    initialized[0] = null;
-                }
-
-                if (s != null) {
-                    s.close();
-                }
-            };
-
-            @SuppressWarnings("resource") // the transferred stream is published to initialized[0] (closed by closeInitialized) or closed here
-            final DoubleIteratorEx iter = DoubleIteratorEx.deferEx(() -> {
-                synchronized (lock) {
-                    if (closed[0]) {
-                        return DoubleIteratorEx.empty();
-                    }
-                }
-
-                java.util.stream.DoubleStream jdkResult = null;
-                DoubleStream s = null;
-                final DoubleIteratorEx resultIter;
-
-                try {
-                    // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException (this stream is
-                    // closed below, as on any failure of transfer), as Stream.transform. It used to be an empty stream.
-                    jdkResult = N.requireNonNull(transfer.apply(toJdkStream()), "transfer returned null");
-                    s = DoubleStream.from(jdkResult);
-                    resultIter = s.iteratorEx();
-                } catch (final Throwable e) { // NOSONAR
-                    closeOpenedSource(s != null ? s : jdkResult, e);
-                    closeAfterFailure(e);
-                    throw e;
-                }
-
-                final boolean closeNow;
-
-                synchronized (lock) {
-                    if (closed[0]) {
-                        closeNow = true;
-                    } else {
-                        initialized[0] = s;
-                        closeNow = false;
-                    }
-                }
-
-                if (closeNow) {
-                    s.close();
-                    return DoubleIteratorEx.empty();
-                }
-
-                return resultIter;
-            });
-
-            return new IteratorDoubleStream(iter, false, mergeCloseHandlers(closeInitialized, closeHandlersForNewStream(), true));
+            return new IteratorDoubleStream(iter, false, mergeCloseHandlers(deferredTransfer, closeHandlersForNewStream(), true));
         } else {
             // The transfer runs eagerly here, so a failure must close this stream (and its source) before propagating,
             // like transform/sps/psp; linkCloseToThisAfter does that and then links close on success.
             return linkCloseToThisAfter(() -> {
-                // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException; see the deferred branch.
-                final DoubleStream result = DoubleStream.from(N.requireNonNull(transfer.apply(toJdkStream()), "transfer returned null"));
+                final DoubleStream result = transferJdkInput(toJdkStream(), transfer, DoubleStream::from, "transfer returned null");
 
                 // from(jdk) switches to parallel() with the DEFAULT settings when the JDK stream is parallel. Carry this
                 // stream's maxThreadNum/splitStrategy/executor/cancel flag over instead, as every other conversion does,
@@ -3380,10 +3125,14 @@ public abstract class DoubleStream
 
     /**
      * Returns an iterator over the elements of this stream.
+     * The iterator does not close the stream, even when it reaches the end.
+     * Use try-with-resources to close the stream after traversal.
      *
-     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
-     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
-     * close handlers. Prefer an eager terminal operation such as {@link #toArray()} when lazy pulling is not needed.
+     * <p>Stop using the iterator when the stream closes. An iterator may still return
+     * values after closure, but its underlying resources may already have been released.
+     * See {@link BaseStream#iterator()} for details.</p>
+     *
+     * <p>If this stream has close handlers, requesting an iterator logs a warning.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3397,20 +3146,13 @@ public abstract class DoubleStream
      * } // closes the stream
      * }</pre>
      *
-     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
-     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
-     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
-     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
-     *
      * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @return an iterator over the elements of this stream
      * @throws IllegalStateException if the stream is already closed
-     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
-     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
-     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
-     *             such as {@link #toArray()} when lazy pull semantics are not required. It is intentionally kept
-     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @deprecated This method remains supported with no plans for removal. Manual traversal
+     *             requires explicit closure. Prefer an auto-closing terminal operation such as
+     *             {@link #toArray()} when manual traversal is unnecessary.
      * @see BaseStream#iterator()
      * @see #toArray()
      */
@@ -3420,9 +3162,7 @@ public abstract class DoubleStream
     public DoubleIterator iterator() throws IllegalStateException {
         assertNotClosed();
 
-        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
-            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
-        }
+        warnIfCloseHandlers();
 
         return iteratorEx();
     }
@@ -3432,10 +3172,18 @@ public abstract class DoubleStream
      */
     abstract DoubleIteratorEx iteratorEx() throws IllegalStateException;
 
-    // private static final DoubleStream EMPTY_STREAM = new ArrayDoubleStream(N.EMPTY_DOUBLE_ARRAY, true, null);
+    // Internal traversal must not mark a private cycle as retained. Preserve acquisition
+    // hooks on custom streams and leave any previously exposed cursor marked.
+    final DoubleIteratorEx iteratorForPipeline() {
+        if (getClass() == IteratorDoubleStream.class || this instanceof ParallelIteratorDoubleStream) {
+            assertNotClosed();
+            return ((IteratorDoubleStream) this).elements;
+        }
+        return iteratorEx();
+    }
 
     /**
-     * Returns an empty DoubleStream.
+     * Returns an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3443,53 +3191,53 @@ public abstract class DoubleStream
      * empty.count();   // returns 0
      *
      * // Use as default when no data available
-     * DoubleStream stream = hasData ? DoubleStream.of(data) : DoubleStream.empty();
+     * double[] data = {};
+     * DoubleStream stream = data.length > 0 ? DoubleStream.of(data) : DoubleStream.empty();
      * }</pre>
      *
-     * @return an empty DoubleStream
+     * @return an empty stream
      */
     public static DoubleStream empty() {
         return new ArrayDoubleStream(N.EMPTY_DOUBLE_ARRAY, true, null);
     }
 
     /**
-     * Returns a DoubleStream that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed.
+     * Returns a sequential stream that calls {@code supplier} only when traversal needs input.
+     * A {@code null} result is treated as an empty stream.
      *
-     * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
-     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
-     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toArray()}), the
-     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
-     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
-     * elements, whether or not it had been traversed. A {@code null} result is treated as an empty stream.
+     * <p>The supplier runs at most once. The stream remembers the supplied stream or
+     * the failure, so retrying a failed initialization rethrows the same exception.
+     * Stages already attached to a parallel input keep their execution mode.</p>
      *
-     * <p>The returned stream is sequential even when the supplied stream is parallel (unlike
-     * {@link #from(java.util.stream.DoubleStream)}, the execution mode cannot be known before the supplier runs);
-     * call {@code parallel()} on the returned stream to process its elements in parallel.
+     * <p>Closing the returned stream closes the supplied stream if one was obtained.
+     * Closing alone never invokes the supplier. An iterator obtained before closure
+     * then reports no more elements.</p>
      *
-     * <p><b>Implementation Note:</b> a supplier that returns the deferred stream itself fails with {@code IllegalStateException}
-     * instead of {@code StackOverflowError}; a stream derived from the deferred stream (for example {@code self.map(f)}) is
-     * not detected (see {@link Stream#defer(Supplier)}).
+     * <p>Recursive initialization and cycles of deferred or fallback streams throw
+     * {@link IllegalStateException} during traversal. Do not return a pipeline derived
+     * from the deferred stream itself. Ordinary mapping stages allow cycle detection,
+     * but other adapters can hide a cycle.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Defer expensive computation until needed
+     * AtomicInteger loads = new AtomicInteger();
      * DoubleStream deferred = DoubleStream.defer(() -> {
-     *     // This code runs when the stream is consumed, not when it is only closed
-     *     double[] expensiveData = loadDataFromDatabase();
-     *     return DoubleStream.of(expensiveData);
+     *     loads.incrementAndGet();
+     *     return DoubleStream.of(1.5, 2.5);
      * });
+     * loads.get();        // returns 0
+     * deferred.sum();     // returns 4.0
+     * loads.get();        // returns 1
      *
-     * // Conditional stream creation
+     * boolean useCachedData = true;
      * DoubleStream conditionalStream = DoubleStream.defer(() ->
-     *     useCache ? DoubleStream.of(cachedData) : DoubleStream.of(freshData)
+     *     useCachedData ? DoubleStream.of(1.5) : DoubleStream.empty()
      * );
      * }</pre>
      *
-     * @param supplier the supplier that provides the DoubleStream
-     * @return a new DoubleStream supplied by the given supplier
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @param supplier the supplier of the input stream
+     * @return a sequential stream that obtains its input on demand
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}
      * @see Stream#defer(Supplier)
      */
     public static DoubleStream defer(final Supplier<? extends DoubleStream> supplier) throws IllegalArgumentException {
@@ -3511,10 +3259,7 @@ public abstract class DoubleStream
         // close() went on delivering the elements of the closed supplied stream (or, first asked after the close, failed
         // with IllegalStateException); it now reports no further elements. Run-once: a derived stage reaches the handler
         // both through its inherited handlers and through the deferred stream's own close().
-        final DoubleStream result = DoubleStream.of(iter).onClose(newCloseHandler((Runnable) () -> {
-            iter.stop();
-            deferred.closeSupplied();
-        }));
+        final DoubleStream result = DoubleStream.of(iter).onClose(deferred.closeHandler(iter));
 
         deferred.setDeferredStream(result);
 
@@ -3522,14 +3267,19 @@ public abstract class DoubleStream
     }
 
     /**
-     * Creates a DoubleStream from a java.util.stream.DoubleStream.
-     * The resulting stream will have the same characteristics (sequential/parallel) as the input stream.
-     * The input stream will be closed when the returned stream is closed.
+     * Wraps a {@link java.util.stream.DoubleStream} in a stream with the same execution mode.
+     * A {@code null} input produces an empty stream. Closing the returned stream also
+     * closes the JDK stream.
      *
-     * <p>A parallel java.util.stream.DoubleStream is switched to sequential when this method is called (the caller's
-     * JDK stream is modified at call time, even if the returned DoubleStream is never consumed). The stages already
-     * attached to the JDK pipeline therefore run on the thread that consumes the returned DoubleStream, not in the
-     * JDK common pool; only the stages added to the returned DoubleStream afterwards are executed in parallel.
+     * <p>This method immediately switches a parallel JDK input to sequential mode,
+     * even if the result is never consumed. The existing JDK stages run on the thread
+     * that requests the next element. Stages added to the returned stream can still
+     * run in parallel.</p>
+     *
+     * <p>The adapter owns the input. If wrapping fails, the input is closed and a close failure is suppressed
+     * on the original exception. Closing the adapter releases its reference to the JDK pipeline and stops
+     * further iteration. A direct count can delegate to the JDK, including after a skip, so the JDK may
+     * omit its own {@code peek} callbacks when the size is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3543,8 +3293,8 @@ public abstract class DoubleStream
      * );
      * }</pre>
      *
-     * @param stream the java.util.stream.DoubleStream to convert
-     * @return a new DoubleStream containing the same elements, or empty stream if input is null
+     * @param stream the JDK stream to wrap, which may be {@code null}
+     * @return a stream over the elements of the JDK stream
      */
     public static DoubleStream from(final java.util.stream.DoubleStream stream) {
         if (stream == null) {
@@ -3552,142 +3302,71 @@ public abstract class DoubleStream
         }
 
         try {
+            // Pull the JDK pipeline sequentially. Only stages added to the adapter use our parallel settings.
             final boolean isParallel = stream.isParallel();
-            // Force the backing JDK pipeline to sequential so .sequential(), count(), and toArray() never evaluate
-            // upstream stages on ForkJoinPool.commonPool(); ParallelIteratorDoubleStream handles parallel dispatch.
-            final java.util.stream.DoubleStream initialSeqStream = isParallel ? stream.sequential() : stream;
-
+            final JdkInput<java.util.stream.DoubleStream, PrimitiveIterator.OfDouble> input = new JdkInput<>(isParallel ? stream.sequential() : stream,
+                    java.util.stream.DoubleStream::skip, java.util.stream.DoubleStream::iterator);
             final DoubleIteratorEx iterEx = new DoubleIteratorEx() {
-                private java.util.stream.DoubleStream seqStream = initialSeqStream;
-                private long pendingSkip = 0;
-                private PrimitiveIterator.OfDouble iter = null;
-                private boolean exhausted = false;
-
-                private java.util.stream.DoubleStream consumeStreamForTerminal() {
-                    // The field is kept (as before pendingSkip existed): a retry after a failing terminal call, e.g. on a JDK
-                    // stream already operated upon, fails again with IllegalStateException instead of NullPointerException.
-                    if (pendingSkip > 0) {
-                        seqStream = seqStream.skip(pendingSkip);
-                        pendingSkip = 0;
-                    }
-
-                    return seqStream;
-                }
-
                 @Override
                 public boolean hasNext() {
-                    if (exhausted) {
-                        return false;
-                    }
-
-                    if (iter == null) {
-                        iter = consumeStreamForTerminal().iterator();
-                    }
-
-                    if (iter.hasNext()) {
-                        return true;
-                    }
-
-                    exhausted = true;
-                    iter = null;
-                    return false;
+                    return input.hasNext();
                 }
 
                 @Override
                 public double nextDouble() throws NoSuchElementException {
-                    if (exhausted) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    if (iter == null) {
-                        iter = consumeStreamForTerminal().iterator();
-                    }
-
-                    return iter.nextDouble();
+                    return input.requireIterator().nextDouble();
                 }
 
                 @Override
                 public long count() {
-                    if (exhausted) {
-                        return 0;
+                    final var source = input.direct();
+                    if (source == null) {
+                        return input.hasIterator() ? super.count() : 0;
                     }
 
-                    if (iter == null) {
-                        // deep review 2026-11-30 G30: exhausted only once the JDK call returns, as in Stream.from: a retry
-                        // after it failed fails again (the JDK stream is consumed) instead of reporting 0.
-                        final long ret = consumeStreamForTerminal().count();
-                        exhausted = true;
-                        return ret;
-                    }
-
-                    final long ret = super.count();
-                    exhausted = true;
-                    iter = null;
-                    return ret;
+                    final long result = source.count();
+                    input.finish();
+                    return result;
                 }
 
                 @Override
                 boolean supportsFailureAtomicAdvance() {
-                    // Before iter is materialized, advance(n) only adds to pendingSkip and consumes nothing.
-                    return iter == null;
+                    return !input.hasIterator();
                 }
 
                 @Override
                 public void advance(final long n) {
-                    if (n <= 0 || exhausted) {
-                        return;
-                    }
-
-                    if (iter == null) {
-                        if (Long.MAX_VALUE - pendingSkip < n) {
-                            seqStream = seqStream.skip(pendingSkip);
-                            pendingSkip = n;
-                        } else {
-                            pendingSkip += n;
-                        }
-                    } else {
+                    if (n > 0 && !input.deferSkip(n)) {
                         super.advance(n);
                     }
                 }
 
                 @Override
                 public double[] toArray() {
-                    if (exhausted) {
-                        return N.EMPTY_DOUBLE_ARRAY;
+                    final var source = input.direct();
+                    if (source == null) {
+                        return input.hasIterator() ? super.toArray() : N.EMPTY_DOUBLE_ARRAY;
                     }
 
-                    if (iter == null) {
-                        // deep review 2026-11-30 G30: as count() above - a failed JDK toArray() is not reported as an
-                        // empty result by a retry (toList() takes this path too).
-                        final double[] ret = consumeStreamForTerminal().toArray();
-                        exhausted = true;
-                        return ret;
-                    }
-
-                    final double[] ret = super.toArray();
-                    exhausted = true;
-                    iter = null;
-                    return ret;
+                    final double[] result = source.toArray();
+                    input.finish();
+                    return result;
                 }
 
                 @Override
                 public DoubleList toList() {
-                    if (exhausted) {
-                        return new DoubleList();
+                    final var source = input.direct();
+                    if (source == null) {
+                        return input.hasIterator() ? super.toList() : new DoubleList();
                     }
 
-                    if (iter == null) {
-                        return DoubleList.of(toArray());
-                    }
-
-                    final DoubleList ret = super.toList();
-                    exhausted = true;
-                    iter = null;
-                    return ret;
+                    final DoubleList result = DoubleList.of(source.toArray());
+                    input.finish();
+                    return result;
                 }
             };
 
-            final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(initialSeqStream::close, null);
+            final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(input, null);
 
             return isParallel
                     ? new ParallelIteratorDoubleStream(iterEx, false, checkMaxThreadNum(DEFAULT_MAX_THREAD_NUM, DEFAULT_ASYNC_EXECUTOR), DEFAULT_SPLIT_STRATEGY,
@@ -3700,8 +3379,7 @@ public abstract class DoubleStream
     }
 
     /**
-     * Creates a DoubleStream containing the specified {@code nullable} Double element.
-     * If the element is {@code null}, an empty stream is returned.
+     * Returns a stream containing the unboxed value of {@code e}, or an empty stream if {@code e} is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3712,20 +3390,21 @@ public abstract class DoubleStream
      * DoubleStream.ofNullable(null).count();   // returns 0
      *
      * // Use when value might be null
-     * Double value = getValue();   // returns null possibly
+     * Double value = Map.of("a", 1.0).get("b");
      * DoubleStream.ofNullable(value)
      *       .forEach(System.out::println);   // prints only if value is non-null
      * }</pre>
      *
-     * @param e the {@code nullable} Double element
-     * @return a DoubleStream containing the element if {@code non-null}, otherwise an empty stream
+     * @param e the element to include, or {@code null} for an empty stream
+     * @return a stream containing zero or one element
      */
     public static DoubleStream ofNullable(final Double e) {
         return e == null ? empty() : of(e);
     }
 
     /**
-     * Creates a DoubleStream from the specified double array.
+     * Returns a stream over the array in index order.
+     * A {@code null} or empty array produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3743,15 +3422,16 @@ public abstract class DoubleStream
      *     .count();   // returns 0
      * }</pre>
      *
-     * @param a the double array
-     * @return a DoubleStream containing the elements of the array, or empty stream if array is {@code null} or empty
+     * @param a the source array, which may be {@code null}
+     * @return a stream of the values in the array
      */
     public static DoubleStream of(final double... a) {
         return N.isEmpty(a) ? empty() : new ArrayDoubleStream(a);
     }
 
     /**
-     * Creates a DoubleStream from a portion of the specified double array.
+     * Returns a stream over the specified array range, from {@code fromIndex} (inclusive)
+     * to {@code toIndex} (exclusive). A {@code null} array has length zero.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3770,20 +3450,20 @@ public abstract class DoubleStream
      *     .count();   // returns 0
      * }</pre>
      *
-     * @param a the double array
-     * @param fromIndex the starting index (inclusive)
-     * @param toIndex the ending index (exclusive)
-     * @return a DoubleStream containing the specified range of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex} is negative, {@code toIndex} is greater than
-     *         the array length, or {@code fromIndex} is greater than {@code toIndex}
+     * @param a the source array, which may be {@code null}
+     * @param fromIndex the inclusive start index
+     * @param toIndex the exclusive end index
+     * @return a stream of the values in the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the array length, or {@code fromIndex > toIndex}
      */
     public static DoubleStream of(final double[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : new ArrayDoubleStream(a, fromIndex, toIndex);
     }
 
     /**
-     * Creates a DoubleStream from the specified Double array.
-     * Null elements will be converted to 0.0.
+     * Returns a stream over the array in index order.
+     * A {@code null} or empty array produces an empty stream.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3803,16 +3483,17 @@ public abstract class DoubleStream
      *     .sum();   // returns 30.8
      * }</pre>
      *
-     * @param a the Double array
-     * @return a DoubleStream containing the unboxed elements of the array, or an empty stream if the array is {@code null} or empty
+     * @param a the source array, which may be {@code null}
+     * @return a stream of the unboxed values in the array
      */
     public static DoubleStream of(final Double[] a) {
         return N.isEmpty(a) ? empty() : Stream.of(a).mapToDouble(FD.unbox());
     }
 
     /**
-     * Creates a DoubleStream from a portion of the specified Double array.
-     * Null elements will be converted to 0.0.
+     * Returns a stream over the specified array range, from {@code fromIndex} (inclusive)
+     * to {@code toIndex} (exclusive). A {@code null} array has length zero.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3828,20 +3509,20 @@ public abstract class DoubleStream
      *     .toArray();   // returns [0.0, 3.0, 0.0]
      * }</pre>
      *
-     * @param a the Double array
-     * @param fromIndex the starting index (inclusive)
-     * @param toIndex the ending index (exclusive)
-     * @return a DoubleStream containing the unboxed elements from the specified range
-     * @throws IndexOutOfBoundsException if {@code fromIndex} is negative, {@code toIndex} is greater than
-     *         the array length, or {@code fromIndex} is greater than {@code toIndex}
+     * @param a the source array, which may be {@code null}
+     * @param fromIndex the inclusive start index
+     * @param toIndex the exclusive end index
+     * @return a stream of the unboxed values in the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the array length, or {@code fromIndex > toIndex}
      */
     public static DoubleStream of(final Double[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : Stream.of(a, fromIndex, toIndex).mapToDouble(FD.unbox());
     }
 
     /**
-     * Creates a DoubleStream from the specified Collection of Double.
-     * Null elements will be converted to 0.0.
+     * Returns a stream over the collection in iteration order.
+     * A {@code null} or empty collection produces an empty stream.
+     * Each {@code null} element contributes {@code 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3862,15 +3543,30 @@ public abstract class DoubleStream
      *     .max();   // returns OptionalDouble[3.0]
      * }</pre>
      *
-     * @param c the Collection of Double
-     * @return a DoubleStream containing the unboxed elements of the collection, or an empty stream if the collection is {@code null} or empty
+     * @param c the source collection, which may be {@code null}
+     * @return a stream of the unboxed values in the collection
      */
     public static DoubleStream of(final Collection<? extends Double> c) {
-        return N.isEmpty(c) ? empty() : Stream.of(c).mapToDouble(FD.unbox());
+        if (N.isEmpty(c)) {
+            return empty();
+        }
+
+        final List<?> copies = InternalUtil.copiesList(c);
+        if (copies != null) {
+            final Object value = copies.getFirst();
+            if (value == null || value instanceof Double) {
+                return repeat(value == null ? 0 : (Double) value, copies.size());
+            }
+        }
+
+        return Stream.of(ObjIteratorEx.ofCollectionIterator(c)).mapToDouble(FD.unbox());
     }
 
     /**
-     * Creates a DoubleStream from the specified DoubleIterator.
+     * Returns a stream over the remaining elements of {@code iterator}.
+     * A {@code null} iterator produces an empty stream. Traversal advances the supplied
+     * iterator, so do not use it independently while the stream is open. A short-circuiting
+     * operation may leave elements unread. Closing the stream does not drain the iterator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3884,24 +3580,29 @@ public abstract class DoubleStream
      *     private double value = 1.0;
      *     private int count = 0;
      *     public boolean hasNext() { return count < 5; }
-     *     public double nextDouble() { count++; return value *= 2; }
+     *     public double nextDouble() {
+     *         if (!hasNext()) {
+     *             throw new NoSuchElementException();
+     *         }
+     *         count++;
+     *         value *= 2;
+     *         return value;
+     *     }
      * };
      * DoubleStream.of(customIterator)
      *     .toArray();   // returns [2.0, 4.0, 8.0, 16.0, 32.0]
      * }</pre>
      *
-     * @param iterator the {@link DoubleIterator} to source elements from (may be {@code null})
-     * @return a DoubleStream over the elements from {@code iterator}, or an empty stream if {@code iterator} is {@code null}
+     * @param iterator the source iterator, which may be {@code null}
+     * @return a stream over the remaining elements
      */
     public static DoubleStream of(final DoubleIterator iterator) {
         return iterator == null ? empty() : new IteratorDoubleStream(iterator);
     }
 
     /**
-     * Creates a DoubleStream from the specified {@link DoubleBuffer}, reading elements
-     * from the buffer's current {@link DoubleBuffer#position() position} (inclusive) to
-     * its {@link DoubleBuffer#limit() limit} (exclusive). Returns an empty stream if
-     * {@code buf} is {@code null}.
+     * Returns a stream over the remaining values of {@code buf}, from its current
+     * position (inclusive) to its limit (exclusive). A {@code null} buffer produces an empty stream.
      *
      * <p>The window {@code [position, limit)} is fixed when this method is called. The elements are read from the
      * buffer when the stream is traversed (directly from its backing array when {@link DoubleBuffer#hasArray()} is
@@ -3909,7 +3610,8 @@ public abstract class DoubleStream
      * method is called), so the stream is a live view of that window: a write to the buffer is seen by elements not
      * yet read. This method never changes the buffer's position or limit, and changing them afterwards (for example
      * with {@code limit(n)}, {@code flip()} or {@code clear()}) does not affect the stream, so the buffer remains
-     * usable right away.
+     * usable right away. For a buffer without an accessible backing array, exhaustion or stream closure
+     * releases the stream's reference to the duplicate.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3932,9 +3634,8 @@ public abstract class DoubleStream
      *     .count();   // returns 3
      * }</pre>
      *
-     * @param buf the DoubleBuffer (may be {@code null})
-     * @return a DoubleStream over elements in {@code buf} from {@code position} (inclusive)
-     *         to {@code limit} (exclusive), or an empty stream if {@code buf} is {@code null}
+     * @param buf the source buffer, which may be {@code null}
+     * @return a stream over the remaining values in the buffer
      */
     public static DoubleStream of(final DoubleBuffer buf) {
         if (buf == null) {
@@ -3957,44 +3658,24 @@ public abstract class DoubleStream
         // Read through a duplicate taken now: it shares the content (so the stream stays a live view) but has its own
         // position and limit, so a later limit(n)/flip()/clear() on the caller's buffer cannot shrink the window under
         // the stream - get(int) checks the CURRENT limit and would throw mid-traversal. The array path above is immune.
-        final DoubleBuffer view = buf.duplicate();
+        final BufferWindow<DoubleBuffer> window = new BufferWindow<>(buf.duplicate());
 
-        // Keep one run-once no-op close handler (not EMPTY_CLOSE_HANDLER, which counts as none) so iterator()'s close
-        // warning and onClose()/close() behaviour stay consistent with the original range().map*(view::get) shape.
-        final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(() -> {
-            // the internal range stream's close(): nothing to release
-        }, null);
-
-        // Local class avoids capturing view/buf in synthetic final fields so the buffer is released on exhaustion.
-        final class BufferIterator extends DoubleIteratorEx {
-            private DoubleBuffer buffer;
-            private int cursor;
-            private final int toIndex;
-
-            BufferIterator(final DoubleBuffer buffer) {
-                this.buffer = buffer;
-                this.cursor = buffer.position();
-                this.toIndex = buffer.limit();
-            }
-
+        return new IteratorDoubleStream(new DoubleIteratorEx() {
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return window.view() != null;
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (cursor >= toIndex) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                final double result = window.current().get(window.position());
+                window.consumed();
+                return result;
+            }
 
-                final double ret = buffer.get(cursor++);
-
-                if (cursor == toIndex) {
-                    buffer = null;
-                }
-
-                return ret;
+            @Override
+            long remainingForCount() {
+                return window.remaining();
             }
 
             @Override
@@ -4004,35 +3685,24 @@ public abstract class DoubleStream
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || cursor >= toIndex) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-
-                if (cursor == toIndex) {
-                    buffer = null;
-                }
+                window.advance(n);
             }
 
             @Override
             public long count() {
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                buffer = null;
-                return ret;
+                return window.count();
             }
 
             @Override
             public double[] toArray() {
-                if (cursor >= toIndex) {
-                    return N.EMPTY_DOUBLE_ARRAY; // what the inherited toList().trimToSize().internalArray() returned
+                final DoubleBuffer current = window.view();
+                if (current == null) {
+                    return N.EMPTY_DOUBLE_ARRAY;
                 }
 
-                final double[] result = new double[toIndex - cursor];
-                buffer.get(cursor, result);
-                cursor = toIndex;
-                buffer = null;
+                final double[] result = new double[current.limit() - window.position()];
+                current.get(window.position(), result);
+                window.run();
                 return result;
             }
 
@@ -4040,13 +3710,17 @@ public abstract class DoubleStream
             public DoubleList toList() {
                 return DoubleList.of(toArray());
             }
-        }
 
-        return new IteratorDoubleStream(new BufferIterator(view), closeHandlers);
+            @Override
+            public void closeResource() {
+                window.run();
+            }
+        }, mergeCloseHandlers(window, null));
     }
 
     /**
-     * Creates a DoubleStream from the specified OptionalDouble.
+     * Returns a stream containing the value of {@code optional} if present.
+     * A {@code null} or empty optional produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4067,16 +3741,16 @@ public abstract class DoubleStream
      *     .findFirst();   // returns OptionalDouble[20.0]
      * }</pre>
      *
-     * @param optional the {@link OptionalDouble} (may be {@code null})
-     * @return a single-element DoubleStream containing {@code optional.get()} if it is present,
-     *         or an empty stream if {@code optional} is {@code null} or empty
+     * @param optional the optional to read, which may be {@code null}
+     * @return a stream containing zero or one element
      */
     public static DoubleStream of(final OptionalDouble optional) {
         return optional == null || optional.isEmpty() ? DoubleStream.empty() : DoubleStream.of(optional.get());
     }
 
     /**
-     * Creates a DoubleStream from the specified java.util.OptionalDouble.
+     * Returns a stream containing the value of {@code optional} if present.
+     * A {@code null} or empty optional produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4096,8 +3770,8 @@ public abstract class DoubleStream
      *     .findFirst();   // returns OptionalDouble[3.0]
      * }</pre>
      *
-     * @param optional the {@link java.util.OptionalDouble} (may be {@code null})
-     * @return a DoubleStream containing the value if present, otherwise an empty stream
+     * @param optional the optional to read, which may be {@code null}
+     * @return a stream containing zero or one element
      */
     public static DoubleStream of(final java.util.OptionalDouble optional) {
         return optional == null || optional.isEmpty() ? DoubleStream.empty() : DoubleStream.of(optional.getAsDouble());
@@ -4106,8 +3780,8 @@ public abstract class DoubleStream
     private static final Function<double[][], DoubleStream> flattMapper = DoubleStream::flatten;
 
     /**
-     * Flattens a two-dimensional double array into a single DoubleStream.
-     * Elements are read row by row (horizontally).
+     * Returns a stream of the array elements in row order.
+     * A {@code null} array produces an empty stream. Null rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4130,16 +3804,17 @@ public abstract class DoubleStream
      *     .sum();   // returns 21.0
      * }</pre>
      *
-     * @param a the two-dimensional double array; {@code null} rows are skipped
-     * @return a DoubleStream containing all elements from the array
+     * @param a the two-dimensional array to flatten
+     * @return a stream of the flattened elements
      */
     public static DoubleStream flatten(final double[][] a) {
-        return N.isEmpty(a) ? empty() : concat(a);
+        return concat(a);
     }
 
     /**
-     * Flattens a two-dimensional double array into a single DoubleStream.
-     * Elements can be read either horizontally (row by row) or vertically (column by column).
+     * Returns a stream of the array elements in row order or column order.
+     * Skips missing positions in shorter rows.
+     * A {@code null} array produces an empty stream. Null rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4167,229 +3842,81 @@ public abstract class DoubleStream
      *     .toArray();   // returns [1.0, 4.0, 6.0, 2.0, 5.0, 3.0]
      * }</pre>
      *
-     * @param a the two-dimensional double array; {@code null} rows are skipped
-     * @param vertically if {@code true}, reads elements column by column; if {@code false}, reads row by row
-     * @return a DoubleStream containing all elements from the array
+     * <p>Horizontal traversal obtains each row when needed. Vertical traversal fixes the element count
+     * at this call and binds a single row immediately. Keep row lengths stable during vertical traversal.
+     * Shortening a row may cause a {@link java.util.ConcurrentModificationException}.
+     * A direct vertical skip over a rectangular array takes constant time.
+     *
+     * @param a the two-dimensional array to flatten
+     * @param vertically {@code true} to read column by column, {@code false} to read row by row
+     * @return a stream of the flattened elements
      */
     public static DoubleStream flatten(final double[][] a, final boolean vertically) {
-        if (N.isEmpty(a)) {
-            return empty();
-        } else if (!vertically) {
+        if (!vertically) {
             return concat(a);
+        } else if (N.isEmpty(a)) {
+            return empty();
         } else if (a.length == 1) {
-            // The vertical walk below sizes itself from the rows at this call, so a single row is taken here too: a row
-            // replaced before traversal could otherwise disagree with that size (wrong output, or a walk that never ends).
             return of(a[0]);
         }
 
-        long n = 0;
-        int maxLen = 0;
-        int nonEmptyRows = 0;
-
-        for (final double[] e : a) {
-            final int len = N.len(e);
-
-            if (len > 0) {
-                n += len;
-                nonEmptyRows++;
-
-                if (len > maxLen) {
-                    maxLen = len;
-                }
-            }
-        }
-
-        if (n == 0) {
+        final VerticalCursor<double[]> cursor = new VerticalCursor<>(a);
+        if (!cursor.hasNext()) {
             return empty();
         }
 
-        // No of(row) shortcut for a single non-empty row (review 2026-11-26): the walks below read the rows when they
-        // are traversed, as in r148, so a row replaced in the outer array before traversal is the one returned.
-
-        final int rows = N.len(a);
-        final long count = n;
-
-        // The walk below checks about rows * maxLen positions, rescanning null or too short rows in every later column.
-        // It is the fastest per element, so it is kept unless most of those positions are empty (jagged input such as
-        // one long row among many short ones), where it would be up to 'rows' times slower than the elements it returns.
-        if (((long) rows * maxLen) >>> 2 > n) {
-            return of(flattenJaggedVertically(a, count, nonEmptyRows));
-        }
-
-        final DoubleIterator iter = new DoubleIteratorEx() {
-            private int rowNum = 0;
-            private int colNum = 0;
-            private long cnt = 0;
-
+        return of(new DoubleIteratorEx() {
             @Override
             public boolean hasNext() {
-                return cnt < count;
+                return cursor.hasNext();
             }
 
             @Override
-            public double nextDouble() throws NoSuchElementException {
-                if (cnt >= count) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+            public double nextDouble() {
+                final double[] row = cursor.nextRow();
+                return row[cursor.column];
+            }
 
-                cnt++;
+            @Override
+            long remainingForCount() {
+                return cursor.remaining;
+            }
 
-                if (rowNum == rows) {
-                    rowNum = 0;
-                    colNum++;
-                }
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
 
-                while (a[rowNum] == null || colNum >= a[rowNum].length) {
-                    if (rowNum < rows - 1) {
-                        rowNum++;
-                    } else {
-                        rowNum = 0;
-                        colNum++;
-                    }
-                }
-
-                return a[rowNum++][colNum];
+            @Override
+            public void advance(final long n) {
+                cursor.advance(n);
             }
 
             @Override
             public long count() {
-                final long ret = count - cnt;
-                cnt = count;
-                return ret;
+                return cursor.count();
             }
 
-            // The remaining size is known: fill an exactly sized list with the same nextDouble() calls instead of growing
-            // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public DoubleList toList() {
-                final long remaining = count - cnt;
-
-                if (remaining <= 0) {
+                if (!cursor.hasNext()) {
                     return new DoubleList();
                 }
 
-                if (remaining > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                }
-
-                final double[] result = new double[(int) remaining];
-
+                final double[] result = new double[checkedArraySize(cursor.remaining)];
                 for (int i = 0; i < result.length; i++) {
                     result[i] = nextDouble();
                 }
-
+                cursor.count();
                 return DoubleList.of(result);
             }
-        };
-
-        return of(iter);
+        });
     }
 
     /**
-     * Column-major iterator over a jagged {@code double[][]} (rows of different lengths, or {@code null} rows) holding
-     * {@code count > 0} elements in total. It keeps the indices (in row order) of the rows that have an element in the
-     * current column. A row that is too short for one column is too short for every later one, so it is dropped once
-     * instead of being rescanned for every column: O(count + rows) in total instead of O(rows * longest row).
-     */
-    private static DoubleIterator flattenJaggedVertically(final double[][] a, final long count, final int nonEmptyRows) {
-        return new DoubleIteratorEx() {
-            private int[] activeRows = null;
-            private int activeCount = 0;
-            private int activeIndex = 0;
-            private int colNum = 0;
-            private long cnt = 0;
-
-            @Override
-            public boolean hasNext() {
-                return cnt < count;
-            }
-
-            @Override
-            public double nextDouble() throws NoSuchElementException {
-                if (cnt >= count) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (activeIndex == activeCount) {
-                    nextColumn();
-                }
-
-                final double ret = a[activeRows[activeIndex++]][colNum];
-
-                if (++cnt == count) {
-                    activeRows = null;
-                }
-
-                return ret;
-            }
-
-            // Moves to the next column (the first one on the first call), keeping only the rows that have an element in it.
-            private void nextColumn() {
-                if (activeRows == null) {
-                    activeRows = new int[nonEmptyRows];
-
-                    for (int rowNum = 0; rowNum < a.length; rowNum++) {
-                        if (a[rowNum] != null && a[rowNum].length > 0) {
-                            if (activeCount == activeRows.length) {
-                                activeRows = Arrays.copyOf(activeRows, Math.max(activeRows.length * 2, 16));
-                            }
-
-                            activeRows[activeCount++] = rowNum;
-                        }
-                    }
-                } else {
-                    colNum++;
-
-                    int kept = 0;
-
-                    for (int i = 0; i < activeCount; i++) {
-                        if (colNum < a[activeRows[i]].length) {
-                            activeRows[kept++] = activeRows[i];
-                        }
-                    }
-
-                    activeCount = kept;
-                }
-
-                activeIndex = 0;
-            }
-
-            @Override
-            public long count() {
-                final long ret = count - cnt;
-                cnt = count;
-                activeRows = null;
-                return ret;
-            }
-
-            // The remaining size is known: fill an exactly sized list with the same nextDouble() calls instead of growing
-            // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-            @Override
-            public DoubleList toList() {
-                final long remaining = count - cnt;
-
-                if (remaining <= 0) {
-                    return new DoubleList();
-                }
-
-                if (remaining > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                }
-
-                final double[] result = new double[(int) remaining];
-
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = nextDouble();
-                }
-
-                return DoubleList.of(result);
-            }
-        };
-    }
-
-    /**
-     * Flattens a two-dimensional double array into a single DoubleStream with alignment.
-     * When arrays have different lengths, shorter arrays are padded with the specified value.
+     * Returns a stream of the array elements in row order or column order.
+     * Pads shorter rows to the length of the longest row using {@code valueForAlignment}.
+     * A {@code null} array produces an empty stream. A {@code null} row receives only padding.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4413,10 +3940,13 @@ public abstract class DoubleStream
      *     .sum();   // returns 21.0
      * }</pre>
      *
-     * @param a the two-dimensional double array; a {@code null} row is padded like an empty one
-     * @param valueForAlignment the value to use for padding shorter arrays
-     * @param vertically if {@code true}, reads elements column by column; if {@code false}, reads row by row
-     * @return a DoubleStream containing all elements from the array with alignment
+     * <p>The width is fixed at this call. A single row is bound immediately. A direct skip or count
+     * after construction takes constant time in either traversal order.
+     *
+     * @param a the two-dimensional array to flatten
+     * @param valueForAlignment the value to use for missing positions in shorter rows
+     * @param vertically {@code true} to read column by column, {@code false} to read row by row
+     * @return a stream of the flattened elements
      */
     public static DoubleStream flatten(final double[][] a, final double valueForAlignment, final boolean vertically) {
         if (N.isEmpty(a)) {
@@ -4426,231 +3956,68 @@ public abstract class DoubleStream
             return of(a[0]);
         }
 
-        long n = 0;
-        int maxLen = 0;
-
-        for (final double[] e : a) {
-            n += N.len(e);
-            maxLen = N.max(maxLen, N.len(e));
-        }
-
-        if (n == 0) {
+        final PaddedCursor<double[]> cursor = new PaddedCursor<>(a, vertically);
+        if (!cursor.hasNext()) {
             return empty();
         }
 
-        final int rows = N.len(a);
-        final int cols = maxLen;
-        final long count = (long) rows * cols;
-        DoubleIterator iter = null;
+        return of(new DoubleIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return cursor.hasNext();
+            }
 
-        if (vertically) {
-            iter = new DoubleIteratorEx() {
-                private int rowNum = 0;
-                private int colNum = 0;
-                private long cnt = 0;
+            @Override
+            public double nextDouble() {
+                final double[] row = cursor.nextRow();
+                return cursor.column < N.len(row) ? row[cursor.column] : valueForAlignment;
+            }
 
-                @Override
-                public boolean hasNext() {
-                    return cnt < count;
+            @Override
+            long remainingForCount() {
+                return cursor.remaining;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                cursor.advance(n);
+            }
+
+            @Override
+            public long count() {
+                return cursor.count();
+            }
+
+            @Override
+            public DoubleList toList() {
+                if (!cursor.hasNext()) {
+                    return new DoubleList();
                 }
 
-                @Override
-                public double nextDouble() throws NoSuchElementException {
-                    if (cnt >= count) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    cnt++;
-
-                    if (rowNum == rows) {
-                        rowNum = 0;
-                        colNum++;
-                    }
-
-                    if (a[rowNum] == null || colNum >= a[rowNum].length) {
-                        rowNum++;
-                        return valueForAlignment;
-                    } else {
-                        return a[rowNum++][colNum];
-                    }
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0) {
-                        return;
-                    }
-
-                    if (n >= count - cnt) {
-                        cnt = count;
-                        return;
-                    }
-
-                    cnt += n;
-                    colNum = (int) (cnt / rows);
-                    rowNum = (int) (cnt % rows);
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    return ret;
-                }
-
-                // The remaining size is known: fill an exactly sized list with the same nextDouble() calls instead of
-                // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-                @Override
-                public DoubleList toList() {
-                    final long remaining = count - cnt;
-
-                    if (remaining <= 0) {
-                        return new DoubleList();
-                    }
-
-                    if (remaining > Integer.MAX_VALUE - 8) {
-                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                    }
-
-                    final double[] result = new double[(int) remaining];
-
+                final double[] result = new double[checkedArraySize(cursor.remaining)];
+                if (!vertically) {
+                    // The sign bit distinguishes -0.0 from the default array value.
+                    cursor.copyRows(result,
+                            Double.doubleToRawLongBits(valueForAlignment) == 0L ? null : (from, to) -> Arrays.fill(result, from, to, valueForAlignment));
+                } else {
                     for (int i = 0; i < result.length; i++) {
                         result[i] = nextDouble();
                     }
-
-                    return DoubleList.of(result);
                 }
-            };
-
-        } else {
-            iter = new DoubleIteratorEx() {
-                private int rowNum = 0;
-                private int colNum = 0;
-                private long cnt = 0;
-
-                @Override
-                public boolean hasNext() {
-                    return cnt < count;
-                }
-
-                @Override
-                public double nextDouble() throws NoSuchElementException {
-                    if (cnt >= count) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    cnt++;
-
-                    if (colNum >= cols) {
-                        colNum = 0;
-                        rowNum++;
-                    }
-
-                    if (a[rowNum] == null || colNum >= a[rowNum].length) {
-                        colNum++;
-                        return valueForAlignment;
-                    } else {
-                        return a[rowNum][colNum++];
-                    }
-                }
-
-                @Override
-                boolean supportsFailureAtomicAdvance() {
-                    return true;
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0) {
-                        return;
-                    }
-
-                    if (n >= count - cnt) {
-                        cnt = count;
-                        return;
-                    }
-
-                    cnt += n;
-                    rowNum = (int) (cnt / cols);
-                    colNum = (int) (cnt % cols);
-                }
-
-                @Override
-                public long count() {
-                    final long ret = count - cnt;
-                    cnt = count;
-                    return ret;
-                }
-
-                // The remaining size is known: fill row-by-row with System.arraycopy and Arrays.fill instead of
-                // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
-                @Override
-                public DoubleList toList() {
-                    final long remaining = count - cnt;
-
-                    if (remaining <= 0) {
-                        return new DoubleList();
-                    }
-
-                    if (remaining > Integer.MAX_VALUE - 8) {
-                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
-                    }
-
-                    final double[] result = new double[(int) remaining];
-                    final boolean fillPadding = Double.doubleToRawLongBits(valueForAlignment) != 0L;
-
-                    if (colNum >= cols) {
-                        colNum = 0;
-                        rowNum++;
-                    }
-
-                    int pos = 0;
-                    int r = rowNum;
-                    int startCol = colNum;
-
-                    while (r < rows) {
-                        final double[] row = a[r++];
-                        final int rowLen = N.len(row);
-                        final int copyLen = rowLen > startCol ? Math.min(rowLen, cols) - startCol : 0;
-
-                        if (copyLen > 0) {
-                            System.arraycopy(row, startCol, result, pos, copyLen);
-                            pos += copyLen;
-                        }
-
-                        final int padLen = cols - startCol - copyLen;
-
-                        if (padLen > 0) {
-                            if (fillPadding) {
-                                Arrays.fill(result, pos, pos + padLen, valueForAlignment);
-                            }
-
-                            pos += padLen;
-                        }
-
-                        startCol = 0;
-                    }
-
-                    cnt = count;
-                    rowNum = rows;
-                    colNum = 0;
-
-                    return DoubleList.of(result);
-                }
-            };
-        }
-
-        return of(iter);
+                cursor.count();
+                return DoubleList.of(result);
+            }
+        });
     }
 
     /**
-     * Flattens a three-dimensional double array into a single DoubleStream.
-     * The array is flattened by first flattening each two-dimensional array, then concatenating the results.
+     * Returns a stream of the elements of the three-dimensional array in nested index order.
+     * A {@code null} array produces an empty stream. Null subarrays at any level are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4671,15 +4038,16 @@ public abstract class DoubleStream
      *     .sum();   // returns 21.0
      * }</pre>
      *
-     * @param a the three-dimensional double array; {@code null} sub-arrays and rows are skipped
-     * @return a DoubleStream containing all elements from the array
+     * @param a the three-dimensional array to flatten
+     * @return a stream of the flattened elements
      */
     public static DoubleStream flatten(final double[][][] a) {
         return N.isEmpty(a) ? empty() : Stream.of(a).flatMapToDouble(flattMapper);
     }
 
     /**
-     * Creates a DoubleStream that repeats the specified element for the given number of times.
+     * Returns a stream containing {@code n} copies of {@code element}.
+     * A count of zero produces an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4701,9 +4069,13 @@ public abstract class DoubleStream
      *     .count();   // returns 0
      * }</pre>
      *
+     * <p>On this source, {@code min()}, {@code max()}, {@code last()}, {@code kthLargest(k)}, {@code distinct()}, {@code toSet()}
+     * and {@code toMultiset()} take constant time and space. If more than {@link Integer#MAX_VALUE} elements
+     * remain, {@code toMultiset()} consumes the first excess element and throws {@link IllegalArgumentException}.</p>
+     *
      * @param element the element to repeat
-     * @param n the number of times to repeat
-     * @return a DoubleStream containing n copies of the element
+     * @param n the number of copies, which must be nonnegative
+     * @return a stream containing {@code n} copies of {@code element}
      * @throws IllegalArgumentException if {@code n} is negative.
      */
     public static DoubleStream repeat(final double element, final long n) throws IllegalArgumentException {
@@ -4715,8 +4087,23 @@ public abstract class DoubleStream
             return new ArrayDoubleStream(Array.repeat(element, (int) n), !Double.isNaN(element), null);
         }
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
+        class RepeatIterator extends DoubleIteratorEx implements DoubleIteratorEx.Repeated {
             private long cnt = n;
+
+            @Override
+            RepeatedPrimitive<Double> repeatedSource() {
+                return this;
+            }
+
+            @Override
+            public double repeatedValue() {
+                return element;
+            }
+
+            @Override
+            public void retainRank(final int rank, final boolean fromEnd) {
+                cnt = cnt >= rank ? 1 : 0;
+            }
 
             @Override
             public boolean hasNext() {
@@ -4731,6 +4118,11 @@ public abstract class DoubleStream
 
                 cnt--;
                 return element;
+            }
+
+            @Override
+            long remainingForCount() {
+                return cnt;
             }
 
             @Override
@@ -4786,11 +4178,14 @@ public abstract class DoubleStream
 
                 return DoubleList.of(toArray());
             }
-        }, !Double.isNaN(element), null);
+        }
+
+        return new IteratorDoubleStream(new RepeatIterator(), !Double.isNaN(element), null);
     }
 
     /**
-     * Creates an infinite DoubleStream of random double values between 0.0 (inclusive) and 1.0 (exclusive).
+     * Returns an infinite stream of uniformly distributed pseudorandom {@code double} values
+     * from {@code 0.0} (inclusive) to {@code 1.0} (exclusive). The source uses {@link java.util.concurrent.ThreadLocalRandom}.
      *
      * <p><b>Source of randomness:</b> each value is drawn from
      * {@link java.util.concurrent.ThreadLocalRandom#current()} of the thread that pulls it, so the stream is fast
@@ -4805,7 +4200,7 @@ public abstract class DoubleStream
      *     .limit(5)
      *     .toArray();   // returns array like [0.234, 0.789, 0.456, 0.123, 0.901]
      *
-     * // Generate random values in range [10, 20)
+     * // Scale to [10, 20], allowing for rounding at the upper limit
      * DoubleStream.random()
      *     .map(d -> d * 10 + 10)
      *     .limit(5)
@@ -4827,17 +4222,21 @@ public abstract class DoubleStream
      *     .summaryStatistics();
      * }</pre>
      *
-     * @return an infinite DoubleStream of random double values
+     * @return an infinite stream of pseudorandom {@code double} values
      */
     public static DoubleStream random() {
         return generate(() -> ThreadLocalRandom.current().nextDouble());
     }
 
     /**
-     * Creates a DoubleStream that generates elements using the provided hasNext and next suppliers.
-     * The stream continues as long as hasNext returns {@code true}.
-     * After the {@code hasNext} supplier first returns {@code false}, the stream remains exhausted
-     * and that supplier is not invoked again.
+     * Returns a stream that calls {@code next} for each element while {@code hasNext} returns {@code true}.
+     * Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a successful {@code hasNext} check is kept until {@code next}
+     * produces a value. A retry after a transient failure invokes only {@code next}. Avoid retrying
+     * a supplier that may already have consumed its input before throwing.
+     *
+     * <p>Recursively consuming the same iterator from either callback throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4856,14 +4255,14 @@ public abstract class DoubleStream
      * }).toArray();
      *
      * // Read from external source conditionally
-     * final Iterator<Double> source = getDataSource();
+     * final Iterator<Double> source = List.of(1.0, 2.5, 3.0).iterator();
      * DoubleStream.iterate(source::hasNext, () -> source.next())
      *     .sum();
      * }</pre>
      *
-     * @param hasNext a BooleanSupplier that returns {@code true} if the iteration should continue
-     * @param next a DoubleSupplier that provides the next double in the iteration
-     * @return a DoubleStream of elements generated by the iteration
+     * @param hasNext a supplier that determines whether to produce another element
+     * @param next the supplier of successive elements
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code next} is {@code null}.
      * @see Stream#iterate(BooleanSupplier, Supplier)
      */
@@ -4871,40 +4270,18 @@ public abstract class DoubleStream
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(next, cs.next);
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
-
-            @Override
-            public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    hasNextVal = hasNext.getAsBoolean();
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
-                }
-
-                return hasNextVal;
-            }
-
-            @Override
-            public double nextDouble() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNextVal = false;
-                return next.getAsDouble();
-            }
-        });
+        return of(DoubleIterator.generate(hasNext, next));
     }
 
     /**
-     * Creates a DoubleStream that starts with an initial value and generates subsequent values by applying a function.
-     * The stream continues as long as hasNext returns {@code true}.
-     * After the {@code hasNext} supplier first returns {@code false}, the stream remains exhausted
-     * and that supplier is not invoked again.
+     * Returns a stream that checks {@code hasNext} before producing each element.
+     * The first element is {@code init}. Each subsequent element is the result of applying
+     * {@code f} to the preceding element. Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a failed call to {@code f} can be retried with the same previous
+     * value. The successful {@code hasNext} check is kept until that step produces a value.
+     *
+     * <p>Recursively consuming the same iterator from either callback throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4928,9 +4305,9 @@ public abstract class DoubleStream
      * }</pre>
      *
      * @param init the initial value
-     * @param hasNext a BooleanSupplier that returns {@code true} if the iteration should continue
-     * @param f a function to apply to the previous element to generate the next element
-     * @return a DoubleStream of elements generated by the iteration
+     * @param hasNext a supplier that determines whether to produce another element
+     * @param f a function that computes the next candidate from the preceding value
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code f} is {@code null}.
      * @see Stream#iterate(Object, BooleanSupplier, java.util.function.UnaryOperator)
      */
@@ -4938,50 +4315,30 @@ public abstract class DoubleStream
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(f, cs.f);
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private double cur = 0;
-            private boolean isFirst = true;
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
+        return of(DoubleIterator.generate(hasNext, new DoubleSupplier() {
+            private double value = init;
+            private boolean first = true;
 
             @Override
-            public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    hasNextVal = hasNext.getAsBoolean();
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
-                }
-
-                return hasNextVal;
-            }
-
-            @Override
-            public double nextDouble() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNextVal = false;
-
-                if (isFirst) {
-                    isFirst = false;
-                    cur = init;
+            public double getAsDouble() {
+                if (first) {
+                    first = false;
                 } else {
-                    cur = f.applyAsDouble(cur);
+                    value = f.applyAsDouble(value);
                 }
-
-                return cur;
+                return value;
             }
-        });
+        }));
     }
 
     /**
-     * Creates a DoubleStream that starts with an initial value and generates subsequent values by applying a function.
-     * The stream continues as long as the predicate test passes for the current value.
-     * After the {@code hasNext} predicate first returns {@code false}, the stream remains exhausted
-     * and neither {@code hasNext} nor {@code f} is invoked again.
+     * Returns a stream that tests {@code init} and each successive value produced by {@code f}.
+     * The first candidate that fails {@code hasNext} is excluded. Once {@code hasNext} returns {@code false}, the stream remains exhausted.
+     *
+     * <p>When iterating manually, a retry after a transient predicate failure tests the same
+     * candidate again. If {@code f} throws, a retry applies it to the same previous value.
+     *
+     * <p>A recursive read of the same iterator from the predicate or step function throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5003,9 +4360,9 @@ public abstract class DoubleStream
      * }</pre>
      *
      * @param init the initial value
-     * @param hasNext predicate to test the current value; stream continues while this returns true
-     * @param f a function to apply to the previous element to generate the next element
-     * @return a DoubleStream of elements generated by the iteration
+     * @param hasNext a predicate that tests each candidate before it is emitted
+     * @param f a function that computes the next candidate from the preceding value
+     * @return a stream of the generated elements
      * @throws IllegalArgumentException if {@code hasNext} or {@code f} is {@code null}.
      * @see Stream#iterate(Object, java.util.function.Predicate, java.util.function.UnaryOperator)
      */
@@ -5013,57 +4370,71 @@ public abstract class DoubleStream
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(f, cs.f);
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private double cur = 0;
-            private boolean isFirst = true;
-            private boolean hasMore = true;
-            private boolean hasNextVal = false;
-            private double pending;
-            private boolean hasPending = false;
+        final class ConditionalIterator extends DoubleIteratorEx {
+            private DoublePredicate condition;
+            private DoubleUnaryOperator step;
+            private double candidate;
+            private byte state = UNTESTED;
+
+            ConditionalIterator(final double seed, final DoublePredicate condition, final DoubleUnaryOperator step) {
+                candidate = seed;
+                this.condition = condition;
+                this.step = step;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNextVal && hasMore) {
-                    if (isFirst) {
-                        hasNextVal = hasNext.test(init);
-                        if (hasNextVal) {
-                            isFirst = false;
-                            cur = init;
-                        }
-                    } else {
-                        if (!hasPending) {
-                            pending = f.applyAsDouble(cur);
-                            hasPending = true;
-                        }
-                        hasNextVal = hasNext.test(pending);
-                        hasPending = false;
-                        if (hasNextVal) {
-                            cur = pending;
-                        }
+                // A failed step needs its predecessor. A failed test needs the untested candidate.
+                if (state == UNBUFFERED) {
+                    state = SELECTING;
+                    try {
+                        candidate = step.applyAsDouble(candidate);
+                    } catch (final Throwable failure) {
+                        state = UNBUFFERED;
+                        throw failure;
                     }
-
-                    if (!hasNextVal) {
-                        hasMore = false;
-                    }
+                } else if (state == UNTESTED) {
+                    state = SELECTING;
+                } else {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNextVal;
+                try {
+                    if (condition.test(candidate)) {
+                        state = BUFFERED;
+                        return true;
+                    }
+
+                    condition = null;
+                    step = null;
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = UNTESTED;
+                    throw failure;
+                }
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (!hasNextVal && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextVal = false;
-                return cur;
+                state = UNBUFFERED;
+                return candidate;
             }
-        });
+        }
+
+        return new IteratorDoubleStream(new ConditionalIterator(init, hasNext, f));
     }
 
     /**
-     * Creates an infinite DoubleStream that starts with an initial value and generates subsequent values by applying a function.
+     * Returns an infinite stream starting with {@code init}. Each subsequent element is
+     * the result of applying {@code f} to the preceding element.
+     *
+     * <p>Calling this iterator's {@code nextDouble()} from {@code f} throws {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5089,17 +4460,18 @@ public abstract class DoubleStream
      * }</pre>
      *
      * @param init the initial value
-     * @param f a function to apply to the previous element to generate the next element
-     * @return an infinite DoubleStream of elements generated by the iteration
-     * @throws IllegalArgumentException if {@code f} is {@code null}.
+     * @param f a function that computes the next candidate from the preceding value
+     * @return an infinite stream of the generated elements
+     * @throws IllegalArgumentException if {@code f} is {@code null}
      * @see Stream#iterate(Object, java.util.function.UnaryOperator)
      */
     public static DoubleStream iterate(final double init, final DoubleUnaryOperator f) throws IllegalArgumentException {
         N.checkArgNotNull(f, cs.f);
 
         return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private double cur = 0;
-            private boolean isFirst = true;
+            private double cur = init;
+            // The seed is already available. Only later reads need a call to the step function.
+            private byte state = BUFFERED;
 
             @Override
             public boolean hasNext() {
@@ -5108,11 +4480,16 @@ public abstract class DoubleStream
 
             @Override
             public double nextDouble() {
-                if (isFirst) {
-                    isFirst = false;
-                    cur = init;
+                if (state == UNBUFFERED) {
+                    state = SELECTING;
+                    try {
+                        cur = f.applyAsDouble(cur);
+                    } finally {
+                        state = UNBUFFERED;
+                    }
                 } else {
-                    cur = f.applyAsDouble(cur);
+                    checkSelection(state == SELECTING);
+                    state = UNBUFFERED;
                 }
 
                 return cur;
@@ -5121,7 +4498,8 @@ public abstract class DoubleStream
     }
 
     /**
-     * Creates an infinite DoubleStream that generates elements using the provided DoubleSupplier.
+     * Returns an infinite stream that obtains each element from {@code s} on demand.
+     * Use {@link #limit(long)} or a short-circuiting operation to bound traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5153,9 +4531,9 @@ public abstract class DoubleStream
      *     .average();
      * }</pre>
      *
-     * @param s the DoubleSupplier that provides the elements of the stream
-     * @return an infinite DoubleStream generated by the given supplier
-     * @throws IllegalArgumentException if {@code s} is {@code null}.
+     * @param s the supplier of successive elements
+     * @return an infinite stream of the supplied elements
+     * @throws IllegalArgumentException if {@code s} is {@code null}
      * @see Stream#generate(Supplier)
      */
     public static DoubleStream generate(final DoubleSupplier s) throws IllegalArgumentException {
@@ -5175,7 +4553,7 @@ public abstract class DoubleStream
     }
 
     /**
-     * Concatenates multiple double arrays into a single DoubleStream.
+     * Returns a stream that traverses the supplied arrays in order, one at a time.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5198,7 +4576,8 @@ public abstract class DoubleStream
      * ).average().getAsDouble();   // returns 3.5
      * }</pre>
      *
-     * @param a the arrays of doubles to concatenate; {@code null} arrays are skipped
+     * @param a the arrays of doubles to concatenate; {@code null} arrays are skipped.
+     *        The arrays are not copied. Each row is selected when traversal reaches it.
      * @return a DoubleStream containing all elements from the input arrays in order
      * @see Stream#concat(Object[][])
      */
@@ -5210,34 +4589,51 @@ public abstract class DoubleStream
             return empty();
         }
 
-        return of(new DoubleIteratorEx() {
-            private int rowIndex = 0;
-            private double[] cur = null;
-            private int cursor = 0;
+        // A constructor argument avoids retaining the caller's outer array in a synthetic
+        // field. Once the last row is selected, only that row is needed.
+        final class Rows extends DoubleIteratorEx {
+            private double[][] rows;
+            private double[] current;
+            private int next;
+            private int cursor;
+            private int length;
+
+            Rows(final double[][] rows) {
+                this.rows = rows;
+            }
 
             @Override
             public boolean hasNext() {
-                while (cur == null || cursor >= cur.length) {
-                    if (rowIndex >= a.length) {
-                        cur = null;
-                        cursor = 0;
-                        return false;
+                return cursor < length || nextRow();
+            }
+
+            private boolean nextRow() {
+                while (rows != null) {
+                    final double[] row = rows[next++];
+                    if (next == rows.length) {
+                        rows = null;
                     }
 
-                    cur = a[rowIndex++];
-                    cursor = 0;
+                    if (row != null && row.length > 0) {
+                        current = row;
+                        cursor = 0;
+                        length = row.length;
+                        return true;
+                    }
                 }
 
-                return true;
+                // Release the final row on the first end probe, as in IteratorEx.of(array).
+                current = null;
+                return false;
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                if (cursor >= length && !nextRow()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[cursor++];
+                return current[cursor++];
             }
 
             @Override
@@ -5250,65 +4646,97 @@ public abstract class DoubleStream
                 long remaining = n;
 
                 while (remaining > 0 && hasNext()) {
-                    final int step = (int) Math.min(remaining, cur.length - cursor);
-                    cursor += step;
+                    final int step = length - cursor;
+                    if (remaining < step) {
+                        cursor += (int) remaining;
+                        return;
+                    }
+
+                    cursor = length;
                     remaining -= step;
+                }
+
+                if (cursor == length && rows == null) {
+                    current = null;
                 }
             }
 
-            @Override
-            public long count() {
-                long result = cur == null ? 0 : cur.length - cursor;
-                cur = null;
-                cursor = 0;
-
-                while (rowIndex < a.length) {
-                    result += N.len(a[rowIndex++]);
+            private long remainingCount() {
+                long size = length - cursor;
+                if (rows != null) {
+                    for (int i = next; i < rows.length; i++) {
+                        size += N.len(rows[i]);
+                    }
                 }
+
+                return size;
+            }
+
+            @Override
+            long remainingForCount() {
+                return remainingCount();
+            }
+
+            private void finish() {
+                rows = null;
+                current = null;
+                cursor = length;
+            }
+
+            @Override
+            KahanSummation drainSummation() {
+                // Preserve the accumulator across rows. Combining per-row sums changes rounding.
+                final KahanSummation result = new KahanSummation();
+                while (cursor < length) {
+                    result.add(current[cursor++]);
+                }
+
+                if (rows != null) {
+                    while (next < rows.length) {
+                        final double[] row = rows[next++];
+                        if (row != null) {
+                            result.addAll(row);
+                        }
+                    }
+                }
+
+                finish();
 
                 return result;
             }
 
             @Override
+            public long count() {
+                final long result = remainingCount();
+                finish();
+                return result;
+            }
+
+            @Override
             public double[] toArray() {
-                long total = cur == null ? 0 : cur.length - cursor;
-
-                for (int i = rowIndex; i < a.length; i++) {
-                    total += N.len(a[i]);
-                }
-
-                if (total == 0) {
-                    cur = null;
-                    cursor = 0;
-                    rowIndex = a.length;
-                    return N.EMPTY_DOUBLE_ARRAY;
-                }
-
+                final long total = remainingCount();
                 if (total > Integer.MAX_VALUE - 8) {
                     throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
                 }
 
-                final double[] result = new double[(int) total];
-                int pos = 0;
+                final double[] result = total == 0 ? N.EMPTY_DOUBLE_ARRAY : new double[(int) total];
+                int pos = length - cursor;
 
-                if (cur != null && cursor < cur.length) {
-                    final int len = cur.length - cursor;
-                    System.arraycopy(cur, cursor, result, 0, len);
-                    pos = len;
+                if (pos > 0) {
+                    System.arraycopy(current, cursor, result, 0, pos);
                 }
 
-                while (rowIndex < a.length) {
-                    final double[] row = a[rowIndex++];
-                    final int len = N.len(row);
-
-                    if (len > 0) {
-                        System.arraycopy(row, 0, result, pos, len);
-                        pos += len;
+                if (rows != null) {
+                    for (int i = next; i < rows.length; i++) {
+                        final double[] row = rows[i];
+                        if (row != null && row.length > 0) {
+                            System.arraycopy(row, 0, result, pos, row.length);
+                            pos += row.length;
+                        }
                     }
                 }
 
-                cur = null;
-                cursor = 0;
+                finish();
                 return result;
             }
 
@@ -5316,11 +4744,13 @@ public abstract class DoubleStream
             public DoubleList toList() {
                 return DoubleList.of(toArray());
             }
-        });
+        }
+
+        return of(new Rows(a));
     }
 
     /**
-     * Concatenates multiple DoubleIterators into a single DoubleStream.
+     * Returns a stream that traverses the supplied iterators in order, one at a time.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5352,7 +4782,7 @@ public abstract class DoubleStream
     }
 
     /**
-     * Concatenates multiple DoubleStreams into a single DoubleStream.
+     * Returns a stream that traverses the supplied streams in order, one at a time.
      * The input streams will be closed when the returned stream is closed.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
@@ -5397,12 +4827,14 @@ public abstract class DoubleStream
     }
 
     /**
-     * Concatenates a list of double arrays into a single DoubleStream.
+     * Returns a stream that traverses the supplied arrays in order, one at a time.
      *
-     * <p>The list is not copied: it is read, while the stream is traversed, through an iterator obtained when this
-     * method is called. It must therefore not be structurally modified between this call and the end of the traversal
-     * (a change in between may fail the traversal with {@code ConcurrentModificationException}, or be seen by it: an
-     * {@code ArrayList} cleared before the traversal gives an empty stream).
+     * <p>For an ordinary list, this method obtains the iterator immediately. Avoid structural changes
+     * until traversal finishes. They may affect the result or cause a {@code ConcurrentModificationException}.
+     * A list created by {@link java.util.Collections#nCopies(int, Object)} can be traversed by indexing the
+     * repeated array directly. Changes to array contents remain visible in either case.
+     *
+     * <p>A list iterator that recursively reads this stream while fetching a row gets an {@code IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5433,109 +4865,97 @@ public abstract class DoubleStream
             return empty();
         }
 
-        return of(new DoubleIteratorEx() {
-            private final Iterator<double[]> iter = c.iterator();
-            private double[] cur;
-            private int cursor = 0;
-
-            @Override
-            public boolean hasNext() {
-                while (N.isEmpty(cur) || cursor >= cur.length) {
-                    cur = null;
-                    cursor = 0;
-
-                    if (!iter.hasNext()) {
-                        return false;
-                    }
-
-                    cur = iter.next();
+        final List<?> copies = InternalUtil.copiesList(c);
+        if (copies != null) {
+            final Object row = copies.getFirst();
+            if (row == null) {
+                return empty();
+            }
+            if (row instanceof double[] values) {
+                if (values.length == 0) {
+                    return empty();
                 }
 
-                return true;
+                return new IteratorDoubleStream(new ArrayDoubleStream.ArrayCycleIterator(values, 0, values.length, copies.size()));
+            }
+        }
+
+        final ArrayChunks<double[]> chunks = new ArrayChunks<>(c, a -> a.length);
+
+        return of(new DoubleIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return chunks.hasNext();
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                if (!chunks.hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[cursor++];
+                return chunks.current[chunks.cursor++];
             }
 
-            // Do not override supportsFailureAtomicAdvance(): c.iterator() is caller-supplied and may throw
-            // on a later chunk after earlier chunks have already been consumed.
             @Override
             public void advance(final long n) {
-                long remaining = n;
+                chunks.advance(n, null);
+            }
 
-                while (remaining > 0 && hasNext()) {
-                    final int step = (int) Math.min(remaining, cur.length - cursor);
-                    cursor += step;
-                    remaining -= step;
-                }
+            @Override
+            void advanceResumably(final long n, final long[] left) {
+                chunks.advance(n, left);
             }
 
             @Override
             public long count() {
-                long result = cur == null ? 0 : cur.length - cursor;
-                cur = null;
-                cursor = 0;
-
-                while (iter.hasNext()) {
-                    result += N.len(iter.next());
-                }
-
-                return result;
+                return chunks.count();
             }
 
             @Override
             public DoubleList toList() {
-                DoubleList result = null;
-
-                while (true) {
-                    final int len = N.len(cur);
-
-                    if (cursor < len) {
-                        if (result == null && cursor > 0 && len - cursor >= 16 && len - cursor <= Integer.MAX_VALUE - 8) {
-                            result = DoubleList.of(N.copyOfRange(cur, cursor, len));
-                        } else {
-                            if (result == null) {
-                                result = new DoubleList();
-                            }
-
-                            if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
-                                for (int i = cursor; i < len; i++) {
-                                    result.add(cur[i]);
-                                }
-                            } else {
-                                result.addAll(cur);
-                            }
-                        }
-
-                        cursor = len;
-                    }
-
-                    if (!iter.hasNext()) {
-                        cur = null;
-                        cursor = 0;
-                        break;
-                    }
-
-                    cur = null;
-                    cursor = 0;
-                    cur = iter.next();
+                if (!chunks.hasNext()) {
+                    return new DoubleList();
                 }
 
-                return result == null ? new DoubleList() : result;
+                final int size = chunks.stableSize();
+                if (size >= 0) {
+                    final double[] result = new double[size];
+                    int offset = chunks.current.length - chunks.cursor;
+                    System.arraycopy(chunks.current, chunks.cursor, result, 0, offset);
+                    chunks.discardRow();
+
+                    for (double[] next = chunks.nextRow(); next != null; next = chunks.nextRow()) {
+                        if (next.length == 1) {
+                            result[offset++] = next[0];
+                        } else {
+                            System.arraycopy(next, 0, result, offset, next.length);
+                            offset += next.length;
+                        }
+                    }
+
+                    return DoubleList.of(result);
+                }
+
+                final DoubleList values = DoubleList.of(Arrays.copyOfRange(chunks.current, chunks.cursor, chunks.current.length));
+                chunks.discardRow();
+
+                for (double[] next = chunks.nextRow(); next != null; next = chunks.nextRow()) {
+                    checkedArraySize((long) values.size() + next.length);
+                    values.addAll(next);
+                }
+
+                return values;
             }
         });
     }
 
     /**
-     * Concatenates a collection of DoubleStreams into a single DoubleStream.
+     * Returns a stream that traverses the supplied streams in order, one at a time.
      * The input streams will be closed when the returned stream is closed.
      * The collection's membership and encounter order are snapshotted when this method is called.
+     * The snapshot stores one reference per run for {@link java.util.Collections#nCopies(int, Object) nCopies}
+     * and {@link com.landawn.abacus.util.Multiset Multiset}. A repeated stream still fails when opened after its first close.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
      * (the last one included). A failure thrown while closing an exhausted input
@@ -5570,117 +4990,60 @@ public abstract class DoubleStream
             return empty();
         }
 
-        final List<? extends DoubleStream> sources = new ArrayList<>(streams);
+        final ConcatSources<DoubleStream> sources = new ConcatSources<>(streams);
+        final class ConcatIterator extends DoubleIteratorEx implements Concatenated {
+            private ConcatCursor<DoubleStream, DoubleIteratorEx> owner;
 
-        // deep review 2026-11-30 G30 (as IntStream, G21): a named local class instead of an anonymous one, so that
-        // count()/toList() below can recognize the iterator of a nested concat (a.append(b).append(c) is
-        // concat(concat(a, b), c)).
-        final class ConcatIterator extends DoubleIteratorEx {
-            private final ListIterator<? extends DoubleStream> iterators = sources.listIterator();
-            private DoubleStream cur;
-            private DoubleIterator iter;
-            private boolean hasNextVal = false;
-            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
-            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
-            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
-            // other closed flags: a close() from another thread is seen on a best-effort basis.
-            private boolean closed = false;
+            ConcatIterator(final ConcatSources<DoubleStream> inputs) {
+                owner = new ConcatCursor<>(inputs, DoubleStream::iteratorForPipeline);
+            }
+
+            @Override
+            public ConcatCursor<?, ?> cursor() {
+                return owner;
+            }
 
             @Override
             public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                // Cache availability so nested concat/append chains probe each child once (O(d), not O(2^d)).
-                while (!hasNextVal && (iter == null || !iter.hasNext())) {
-                    if (closed) {
-                        return false; // closed by a callback of the input just polled
-                    }
-
-                    if (cur != null) {
-                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
-                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
-                        // finds no further input and returns false.
-
-                        // Clear cur/iter and snapshot slot before close(): a close handler that re-enters this
-                        // iterator may advance iterators onto a later stream, which the loop must re-check.
-                        final int index = iterators.previousIndex();
-                        final DoubleStream toClose = cur;
-                        cur = null;
-                        iter = null;
-                        // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
-                        // otherwise it keeps whatever the exhausted input still references, such as the array of a
-                        // sorted() input, reachable until this stream itself is unreachable.
-                        sources.set(index, null);
-                        toClose.close();
-                        continue;
-                    }
-
-                    if (!iterators.hasNext()) {
-                        return false;
-                    }
-
-                    cur = iterators.next();
-                    iter = cur == null ? null : cur.iteratorEx();
-                }
-
-                if (closed) {
-                    return false; // closed by the callback that produced this element
-                }
-
-                hasNextVal = true;
-                return true;
+                final ConcatCursor<DoubleStream, DoubleIteratorEx> state = owner;
+                return state != null && state.hasNext();
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (closed || (!hasNextVal && !hasNext())) {
+                final ConcatCursor<DoubleStream, DoubleIteratorEx> state = owner;
+                if (state == null) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
-
-                hasNextVal = false;
-                return iter.nextDouble();
-            }
-
-            // deep review 2026-11-30 G30 (as IntStream, G21): count() and toList() (which the inherited toArray() uses) take
-            // the rest of an array-backed input in one step - an O(1) count or one array copy - instead of one
-            // hasNext()/nextDouble() pair per element (measured about 5x faster for of(a).append(b).toArray() with two
-            // arrays of 1M elements). Only two kinds of input are taken that way, because for them the result is exactly the
-            // element-wise one: an array-backed stream, whose iterator runs no callback (so nothing can close this stream
-            // in the middle of the step), and a nested concat without further stages, whose own count()/toList() follow
-            // this same rule and which is closed, and so stopped, together with this stream. Every other input is still
-            // read element by element, with the same hasNext()/nextDouble() calls as the inherited implementations.
-            private boolean isBulkInput() {
-                return cur instanceof ArrayDoubleStream || iter instanceof ConcatIterator;
+                return state.nextInput().input.nextDouble();
             }
 
             @Override
             public long count() {
+                final ConcatCursor<DoubleStream, DoubleIteratorEx> state = owner;
                 long result = 0;
-
-                while (hasNext()) {
-                    if (isBulkInput()) {
-                        hasNextVal = false;
-                        result += iter.count();
+                while (state != null && state.hasNext()) {
+                    final ConcatCursor<DoubleStream, DoubleIteratorEx> leaf = state.nextInput();
+                    // A known size allows bulk counting without omitting any source callbacks.
+                    if (leaf.input.remainingForCount() >= 0) {
+                        result = Math.addExact(result, leaf.input.count());
                     } else {
-                        nextDouble();
-                        result++;
+                        leaf.input.nextDouble();
+                        result = Math.incrementExact(result);
                     }
                 }
-
                 return result;
             }
 
             @Override
             public DoubleList toList() {
+                final ConcatCursor<DoubleStream, DoubleIteratorEx> state = owner;
                 DoubleList result = null;
+                while (state != null && state.hasNext()) {
+                    final ConcatCursor<DoubleStream, DoubleIteratorEx> leaf = state.nextInput();
 
-                while (hasNext()) {
-                    if (isBulkInput()) {
-                        hasNextVal = false;
-                        final double[] part = iter.toArray(); // a copy of the rest of the input, never the input's own array
-
+                    if (leaf.source instanceof ArrayDoubleStream) {
+                        final double[] part = leaf.input.toArray();
                         if (result == null) {
                             result = DoubleList.of(part);
                         } else {
@@ -5690,31 +5053,34 @@ public abstract class DoubleStream
                         if (result == null) {
                             result = new DoubleList();
                         }
-
-                        result.add(nextDouble());
+                        result.add(leaf.input.nextDouble());
                     }
                 }
-
                 return result == null ? new DoubleList() : result;
             }
 
             @Override
             public void closeResource() {
-                closed = true;
+                // Detach the whole path. A buffered producer may still hold its local cursor.
+                final ConcatCursor<DoubleStream, DoubleIteratorEx> state = owner;
+                if (state != null) {
+                    state.closed = true;
+                    owner = null;
+                }
             }
         }
 
-        final ConcatIterator concatIter = new ConcatIterator();
-
+        final ConcatIterator concatIter = new ConcatIterator(sources);
         return new IteratorDoubleStream(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
-     * Concatenates a collection of DoubleIterators into a single DoubleStream.
+     * Returns a stream that traverses the supplied iterators in order, one at a time.
      *
      * <p>The collection's membership and encounter order are snapshotted when this method is called, so later
      * changes to the collection are not seen by the returned stream. Snapshotting does not traverse the supplied
      * iterators or modify the supplied collection.
+     * Each occurrence of a repeated iterator continues from the same cursor position.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5750,57 +5116,23 @@ public abstract class DoubleStream
             return empty();
         }
 
-        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
-        // leaked into the stream or raised ConcurrentModificationException during traversal.
-        final List<DoubleIterator> sources = new ArrayList<>(doubleIterators);
-
-        if (sources.isEmpty()) {
-            return empty();
-        }
-
+        final BorrowedIterators<DoubleIterator> inputs = new BorrowedIterators<>(doubleIterators);
         return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private final ListIterator<DoubleIterator> iter = sources.listIterator();
-            private DoubleIterator cur;
-            private boolean hasNext;
-
             @Override
             public boolean hasNext() {
-                if (hasNext) {
-                    return true;
-                }
-
-                while (cur == null || !cur.hasNext()) {
-                    if (!iter.hasNext()) {
-                        cur = null;
-                        return false;
-                    }
-
-                    cur = iter.next();
-                    iter.set(null);
-                }
-
-                hasNext = true;
-                return true;
+                return inputs.hasNext();
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                hasNext = false;
-                return cur.nextDouble();
+                return inputs.nextInput().nextDouble();
             }
         });
     }
 
     /**
-     * Zips two double arrays into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two double arrays using a zip function.
-     *
-     * <p>The operation stops when either array runs out of values. No default values are used
-     * for the shorter array.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5812,9 +5144,9 @@ public abstract class DoubleStream
      *
      * @param a the first double array ({@code null} is treated as empty)
      * @param b the second double array ({@code null} is treated as empty)
-     * @param zipFunction the function to combine pairs of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], BiFunction)
      */
     public static DoubleStream zip(final double[] a, final double[] b, final DoubleBinaryOperator zipFunction) throws IllegalArgumentException {
@@ -5869,11 +5201,8 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips three double arrays into a single stream until any of them runs out of values.
-     * This is a static factory method that combines elements from three double arrays using a zip function.
-     *
-     * <p>The operation stops when any array runs out of values. No default values are used
-     * for the shorter arrays.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5887,9 +5216,9 @@ public abstract class DoubleStream
      * @param a the first double array ({@code null} is treated as empty)
      * @param b the second double array ({@code null} is treated as empty)
      * @param c the third double array ({@code null} is treated as empty)
-     * @param zipFunction the function to combine triples of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], Object[], TriFunction)
      */
     public static DoubleStream zip(final double[] a, final double[] b, final double[] c, final DoubleTernaryOperator zipFunction)
@@ -5945,11 +5274,12 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips two double iterators into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two double iterators using a zip function.
+     * Combines pairs of {@code double} values in iterator order using {@code zipFunction}.
+     * Stops when an input cannot complete the next row. A {@code null} iterator is empty.
      *
-     * <p>The operation stops when either iterator runs out of values. No default values are used
-     * for the shorter iterator.
+     * <p>When the same iterator occurs more than once, its columns draw successive values. A call to
+     * {@code hasNext()} may consume an incomplete final group from that iterator. Distinct iterators
+     * must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5959,50 +5289,94 @@ public abstract class DoubleStream
      *       .toDoubleList();   // returns [5.0, 7.0, 9.0]
      * }</pre>
      *
+     * <p>When iterating manually, if a later input throws, a retry keeps the values already read for that
+     * pair. An exception from the zip function consumes the complete pair.
+     * Once any input reports its end, the iterator stops probing all inputs.
+     * Recursively probing or reading the result iterator from an input throws {@link IllegalStateException}.</p>
+     *
      * @param a the first double iterator ({@code null} is treated as empty)
      * @param b the second double iterator ({@code null} is treated as empty)
-     * @param zipFunction the function to combine pairs of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, BiFunction)
      */
     public static DoubleStream zip(final DoubleIterator a, final DoubleIterator b, final DoubleBinaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private final DoubleIterator iterA = a == null ? DoubleIterator.empty() : a;
-            private final DoubleIterator iterB = b == null ? DoubleIterator.empty() : b;
-            // Cache the hasNext() result and guard nextDouble() with it: without the guard, nextDouble() on an exhausted
-            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
-            private boolean hasNext = false;
+        // Constructor arguments avoid retaining exhausted inputs in synthetic capture fields.
+        class ZipIterator extends DoubleIteratorEx {
+            private DoubleIterator iterA;
+            private DoubleIterator iterB;
+            private byte state;
+            private byte filled;
+            private double valueA;
+
+            ZipIterator(final DoubleIterator iterA, final DoubleIterator iterB) {
+                final ZipInputs<DoubleIterator> shared = ZipInputs.aliases(iterA, iterB, null, false, StreamBase::zipDoubleColumn);
+                this.iterA = shared == null ? (iterA == null ? DoubleIterator.empty() : iterA) : shared.first();
+                this.iterB = shared == null ? (iterB == null ? DoubleIterator.empty() : iterB) : shared.second();
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    hasNext = iterA.hasNext() && iterB.hasNext();
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                state = SELECTING;
+                try {
+                    if ((filled >= 1 || iterA.hasNext()) && iterB.hasNext()) {
+                        state = BUFFERED;
+                        return true;
+                    }
+                } catch (final Throwable e) { // NOSONAR
+                    state = UNBUFFERED;
+                    throw e;
+                }
+
+                state = EXHAUSTED;
+                iterA = null;
+                iterB = null;
+                return false;
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-                return zipFunction.applyAsDouble(iterA.nextDouble(), iterB.nextDouble());
+                final double valueB;
+                state = SELECTING;
+                try {
+                    if (filled == 0) {
+                        valueA = iterA.nextDouble();
+                        filled = 1;
+                    }
+
+                    valueB = iterB.nextDouble();
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                // Only input failures leave the tuple pending. A failing zip function consumes it.
+                filled = 0;
+                return zipFunction.applyAsDouble(valueA, valueB);
             }
-        });
+        }
+
+        return new IteratorDoubleStream(new ZipIterator(a, b));
     }
 
     /**
-     * Zips three double iterators into a single stream until any of them runs out of values.
-     * This is a static factory method that combines elements from three double iterators using a zip function.
+     * Combines triples of {@code double} values in iterator order using {@code zipFunction}.
+     * Stops when an input cannot complete the next row. A {@code null} iterator is empty.
      *
-     * <p>The operation stops when any iterator runs out of values. No default values are used
-     * for the shorter iterators.
+     * <p>When the same iterator occurs more than once, its columns draw successive values. A call to
+     * {@code hasNext()} may consume an incomplete final group from that iterator. Distinct iterators
+     * must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6013,53 +5387,103 @@ public abstract class DoubleStream
      *       .toDoubleList();   // returns [12.0, 15.0, 18.0]
      * }</pre>
      *
+     * <p>When iterating manually, if a later input throws, a retry keeps the values already read for that
+     * triple. An exception from the zip function consumes the complete triple.
+     * Once any input reports its end, the iterator stops probing all inputs.
+     * Recursively probing or reading the result iterator from an input throws {@link IllegalStateException}.</p>
+     *
      * @param a the first double iterator ({@code null} is treated as empty)
      * @param b the second double iterator ({@code null} is treated as empty)
      * @param c the third double iterator ({@code null} is treated as empty)
-     * @param zipFunction the function to combine triples of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, Iterator, TriFunction)
      */
     public static DoubleStream zip(final DoubleIterator a, final DoubleIterator b, final DoubleIterator c, final DoubleTernaryOperator zipFunction)
             throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private final DoubleIterator iterA = a == null ? DoubleIterator.empty() : a;
-            private final DoubleIterator iterB = b == null ? DoubleIterator.empty() : b;
-            private final DoubleIterator iterC = c == null ? DoubleIterator.empty() : c;
-            // Cache the hasNext() result and guard nextDouble() with it: without the guard, nextDouble() on an exhausted
-            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
-            private boolean hasNext = false;
+        // Constructor arguments avoid retaining exhausted inputs in synthetic capture fields.
+        class ZipIterator extends DoubleIteratorEx {
+            private DoubleIterator iterA;
+            private DoubleIterator iterB;
+            private DoubleIterator iterC;
+            private byte state;
+            private byte filled;
+            private double valueA;
+            private double valueB;
+
+            ZipIterator(final DoubleIterator iterA, final DoubleIterator iterB, final DoubleIterator iterC) {
+                final ZipInputs<DoubleIterator> shared = iterA == null || iterB == null || iterC == null ? null
+                        : ZipInputs.aliases(iterA, iterB, iterC, false, StreamBase::zipDoubleColumn);
+                this.iterA = shared == null ? (iterA == null ? DoubleIterator.empty() : iterA) : shared.first();
+                this.iterB = shared == null ? (iterB == null ? DoubleIterator.empty() : iterB) : shared.second();
+                this.iterC = shared == null ? (iterC == null ? DoubleIterator.empty() : iterC) : shared.third();
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                state = SELECTING;
+                try {
+                    if ((filled >= 1 || iterA.hasNext()) && (filled >= 2 || iterB.hasNext()) && iterC.hasNext()) {
+                        state = BUFFERED;
+                        return true;
+                    }
+                } catch (final Throwable e) { // NOSONAR
+                    state = UNBUFFERED;
+                    throw e;
+                }
+
+                state = EXHAUSTED;
+                iterA = null;
+                iterB = null;
+                iterC = null;
+                return false;
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-                return zipFunction.applyAsDouble(iterA.nextDouble(), iterB.nextDouble(), iterC.nextDouble());
+                final double valueC;
+                state = SELECTING;
+                try {
+                    if (filled == 0) {
+                        valueA = iterA.nextDouble();
+                        filled = 1;
+                    }
+
+                    if (filled == 1) {
+                        valueB = iterB.nextDouble();
+                        filled = 2;
+                    }
+
+                    valueC = iterC.nextDouble();
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                // Only input failures leave the tuple pending. A failing zip function consumes it.
+                filled = 0;
+                return zipFunction.applyAsDouble(valueA, valueB, valueC);
             }
-        });
+        }
+
+        return new IteratorDoubleStream(new ZipIterator(a, b, c));
     }
 
     /**
-     * Zips two double streams into a single stream until one of them runs out of values.
-     * This is a static factory method that combines elements from two double streams using a zip function.
-     *
-     * <p>The operation stops when either stream runs out of values. No default values are used
-     * for the shorter stream. The input streams will be closed when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6071,9 +5495,9 @@ public abstract class DoubleStream
      *
      * @param a the first double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param b the second double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param zipFunction the function to combine pairs of values from the streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @see Stream#zip(Stream, Stream, BiFunction)
      */
@@ -6085,11 +5509,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips three double streams into a single stream until any of them runs out of values.
-     * This is a static factory method that combines elements from three double streams using a zip function.
-     *
-     * <p>The operation stops when any stream runs out of values. No default values are used
-     * for the shorter streams. The input streams will be closed when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6103,9 +5525,9 @@ public abstract class DoubleStream
      * @param a the first double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param b the second double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param c the third double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param zipFunction the function to combine triples of values from the streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, TriFunction)
@@ -6119,8 +5541,8 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips multiple double streams into a single stream until any of them runs out of values.
-     * This is a static factory method that combines elements from multiple double streams using a zip function.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * The result ends as soon as any input is exhausted.
      *
      * <p>The operation stops when any stream runs out of values. No default values are used
      * for the shorter streams. The input streams will be closed when the returned stream is closed.
@@ -6143,9 +5565,9 @@ public abstract class DoubleStream
      * @param streams the collection of double streams to zip; its contents are snapshotted, and {@code null} streams are treated as empty
      * @param zipFunction the function to combine values from all the streams; it must not return {@code null}
      * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
-     * @throws IllegalStateException if any stream in {@code streams} is already closed
+     * @throws IllegalStateException if there are more than {@code Integer.MAX_VALUE - 8} columns or any stream in {@code streams} is already closed
      *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Collection, DoubleNFunction)
      */
@@ -6158,12 +5580,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips two double arrays into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two double arrays using a zip function,
-     * with default values for arrays that run out of values early.
-     *
-     * <p>The operation continues until all arrays are exhausted. When an array runs out of values,
-     * the corresponding default value is used for the remaining iterations.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6177,11 +5596,11 @@ public abstract class DoubleStream
      *
      * @param a the first double array ({@code null} is treated as empty)
      * @param b the second double array ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use when array a runs out of values
-     * @param valueForNoneB the default value to use when array b runs out of values
-     * @param zipFunction the function to combine pairs of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], Object, Object, BiFunction)
      */
     public static DoubleStream zip(final double[] a, final double[] b, final double valueForNoneA, final double valueForNoneB,
@@ -6241,12 +5660,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips three double arrays into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three double arrays using a zip function,
-     * with default values for arrays that run out of values early.
-     *
-     * <p>The operation continues until all arrays are exhausted. When an array runs out of values,
-     * the corresponding default value is used for the remaining iterations.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6262,12 +5678,12 @@ public abstract class DoubleStream
      * @param a the first double array ({@code null} is treated as empty)
      * @param b the second double array ({@code null} is treated as empty)
      * @param c the third double array ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use when array a runs out of values
-     * @param valueForNoneB the default value to use when array b runs out of values
-     * @param valueForNoneC the default value to use when array c runs out of values
-     * @param zipFunction the function to combine triples of values from the arrays.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Object[], Object[], Object[], Object, Object, Object, TriFunction)
      */
     public static DoubleStream zip(final double[] a, final double[] b, final double[] c, final double valueForNoneA, final double valueForNoneB,
@@ -6327,12 +5743,11 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips two double iterators into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two double iterators using a zip function,
-     * with default values for iterators that run out of values early.
+     * Combines pairs of {@code double} values in iterator order using {@code zipFunction}.
+     * Uses each column's default for missing values until all inputs end. A {@code null} iterator is empty.
      *
-     * <p>The operation continues until all iterators are exhausted. When an iterator runs out of values,
-     * the corresponding default value is used for the remaining iterations.
+     * <p>Repeated columns draw successive values from the same iterator and share its first end signal.
+     * Distinct iterators must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6344,59 +5759,91 @@ public abstract class DoubleStream
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
-     * so no element is lost and the later pairs are not shifted.</p>
+     * so no element is lost and the later pairs are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining input drains. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first double iterator ({@code null} is treated as empty)
      * @param b the second double iterator ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use when iterator a runs out of values
-     * @param valueForNoneB the default value to use when iterator b runs out of values
-     * @param zipFunction the function to combine pairs of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, Object, Object, BiFunction)
      */
     public static DoubleStream zip(final DoubleIterator a, final DoubleIterator b, final double valueForNoneA, final double valueForNoneB,
             final DoubleBinaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private DoubleIterator iterA = a == null ? DoubleIterator.empty() : a; // not final: see pushBackA
-            private final DoubleIterator iterB = b == null ? DoubleIterator.empty() : b;
+        // Constructor parameters avoid hidden captures that would retain each input after its field is cleared.
+        class ZipIterator extends DoubleIteratorEx {
+            private DoubleIterator iterA;
+            private DoubleIterator iterB;
+            private boolean reading;
+
+            ZipIterator(final DoubleIterator iterA, final DoubleIterator iterB) {
+                final ZipInputs<DoubleIterator> shared = ZipInputs.aliases(iterA, iterB, null, true, StreamBase::zipDoubleColumn);
+                this.iterA = shared == null ? iterA : shared.first();
+                this.iterB = shared == null ? iterB : shared.second();
+            }
+
+            // Stop polling a finished input while the others drain. A thrown probe leaves the input available for retry.
+            private boolean hasA() {
+                if (iterA != null && iterA.hasNext()) {
+                    return true;
+                }
+                iterA = null;
+                return false;
+            }
+
+            private boolean hasB() {
+                if (iterB != null && iterB.hasNext()) {
+                    return true;
+                }
+                iterB = null;
+                return false;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext();
+                checkSelection(reading);
+                reading = true;
+                try {
+                    return hasA() || hasB();
+                } finally {
+                    reading = false;
+                }
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
-                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
-                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
-                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
-                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
-                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
-                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
-                // is unchanged.
-                if (iterA.hasNext()) {
-                    final double nextA = iterA.nextDouble();
-                    final double nextB;
+                checkSelection(reading);
+                final double nextA;
+                final double nextB;
+
+                // Only a successfully read input needs to be replayed after a later failure.
+                reading = true;
+                try {
+                    nextA = hasA() ? iterA.nextDouble() : valueForNoneA;
 
                     try {
-                        nextB = iterB.hasNext() ? iterB.nextDouble() : valueForNoneB;
+                        nextB = hasB() ? iterB.nextDouble() : valueForNoneB;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
                         throw e;
                     }
 
-                    return zipFunction.applyAsDouble(nextA, nextB);
-                } else if (iterB.hasNext()) {
-                    return zipFunction.applyAsDouble(valueForNoneA, iterB.nextDouble());
-                } else {
-                    // All inputs exhausted: this branch used to delegate to the last iterator's nextDouble(), so the
-                    // outcome depended on that iterator instead of always being NoSuchElementException.
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    if (iterA == null && iterB == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                } finally {
+                    reading = false;
                 }
+
+                return zipFunction.applyAsDouble(nextA, nextB);
             }
 
             // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
@@ -6417,16 +5864,17 @@ public abstract class DoubleStream
                     }
                 };
             }
-        });
+        }
+
+        return new IteratorDoubleStream(new ZipIterator(a, b));
     }
 
     /**
-     * Zips three double iterators into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three double iterators using a zip function,
-     * with default values for iterators that run out of values early.
+     * Combines triples of {@code double} values in iterator order using {@code zipFunction}.
+     * Uses each column's default for missing values until all inputs end. A {@code null} iterator is empty.
      *
-     * <p>The operation continues until all iterators are exhausted. When an iterator runs out of values,
-     * the corresponding default value is used for the remaining iterations.
+     * <p>Repeated columns draw successive values from the same iterator and share its first end signal.
+     * Distinct iterators must advance independently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6439,84 +5887,116 @@ public abstract class DoubleStream
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current triple are kept: the next call completes that triple from the failed input
-     * on, so no element is lost and the later triples are not shifted.</p>
+     * on, so no element is lost and the later triples are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining inputs drain. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first double iterator ({@code null} is treated as empty)
      * @param b the second double iterator ({@code null} is treated as empty)
      * @param c the third double iterator ({@code null} is treated as empty)
-     * @param valueForNoneA the default value to use when iterator a runs out of values
-     * @param valueForNoneB the default value to use when iterator b runs out of values
-     * @param valueForNoneC the default value to use when iterator c runs out of values
-     * @param zipFunction the function to combine triples of values from the iterators.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @see Stream#zip(Iterator, Iterator, Iterator, Object, Object, Object, TriFunction)
      */
     public static DoubleStream zip(final DoubleIterator a, final DoubleIterator b, final DoubleIterator c, final double valueForNoneA,
             final double valueForNoneB, final double valueForNoneC, final DoubleTernaryOperator zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return new IteratorDoubleStream(new DoubleIteratorEx() {
-            private DoubleIterator iterA = a == null ? DoubleIterator.empty() : a; // not final: see pushBackA
-            private DoubleIterator iterB = b == null ? DoubleIterator.empty() : b; // not final: see pushBackB
-            private final DoubleIterator iterC = c == null ? DoubleIterator.empty() : c;
+        // Constructor parameters avoid hidden captures that would retain each input after its field is cleared.
+        class ZipIterator extends DoubleIteratorEx {
+            private DoubleIterator iterA;
+            private DoubleIterator iterB;
+            private DoubleIterator iterC;
+            private boolean reading;
+
+            ZipIterator(final DoubleIterator iterA, final DoubleIterator iterB, final DoubleIterator iterC) {
+                final ZipInputs<DoubleIterator> shared = ZipInputs.aliases(iterA, iterB, iterC, true, StreamBase::zipDoubleColumn);
+                this.iterA = shared == null ? iterA : shared.first();
+                this.iterB = shared == null ? iterB : shared.second();
+                this.iterC = shared == null ? iterC : shared.third();
+            }
+
+            // Stop polling a finished input while the others drain. A thrown probe leaves the input available for retry.
+            private boolean hasA() {
+                if (iterA != null && iterA.hasNext()) {
+                    return true;
+                }
+                iterA = null;
+                return false;
+            }
+
+            private boolean hasB() {
+                if (iterB != null && iterB.hasNext()) {
+                    return true;
+                }
+                iterB = null;
+                return false;
+            }
+
+            private boolean hasC() {
+                if (iterC != null && iterC.hasNext()) {
+                    return true;
+                }
+                iterC = null;
+                return false;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext() || iterC.hasNext();
+                checkSelection(reading);
+                reading = true;
+                try {
+                    return hasA() || hasB() || hasC();
+                } finally {
+                    reading = false;
+                }
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
-                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
-                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
-                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
-                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
-                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
-                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
-                // counts as not read, and the number of hasNext() calls is unchanged.
-                if (iterA.hasNext()) {
-                    final double nextA = iterA.nextDouble();
-                    final double nextB;
+                checkSelection(reading);
+                final double nextA;
+                final double nextB;
+                final double nextC;
+
+                // Only a successfully read input needs to be replayed after a later failure.
+                reading = true;
+                try {
+                    nextA = hasA() ? iterA.nextDouble() : valueForNoneA;
 
                     try {
-                        nextB = iterB.hasNext() ? iterB.nextDouble() : valueForNoneB;
+                        nextB = hasB() ? iterB.nextDouble() : valueForNoneB;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
                         throw e;
                     }
 
-                    final double nextC;
-
                     try {
-                        nextC = iterC.hasNext() ? iterC.nextDouble() : valueForNoneC;
+                        nextC = hasC() ? iterC.nextDouble() : valueForNoneC;
                     } catch (final Throwable e) { // NOSONAR
-                        pushBackA(nextA);
-                        pushBackB(nextB);
+                        if (iterA != null) {
+                            pushBackA(nextA);
+                        }
+                        if (iterB != null) {
+                            pushBackB(nextB);
+                        }
                         throw e;
                     }
 
-                    return zipFunction.applyAsDouble(nextA, nextB, nextC);
-                } else if (iterB.hasNext()) {
-                    final double nextB = iterB.nextDouble();
-                    final double nextC;
-
-                    try {
-                        nextC = iterC.hasNext() ? iterC.nextDouble() : valueForNoneC;
-                    } catch (final Throwable e) { // NOSONAR
-                        pushBackB(nextB);
-                        throw e;
+                    if (iterA == null && iterB == null && iterC == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
-
-                    return zipFunction.applyAsDouble(valueForNoneA, nextB, nextC);
-                } else if (iterC.hasNext()) {
-                    return zipFunction.applyAsDouble(valueForNoneA, valueForNoneB, iterC.nextDouble());
-                } else {
-                    // All inputs exhausted: this branch used to delegate to the last iterator's nextDouble(), so the
-                    // outcome depended on that iterator instead of always being NoSuchElementException.
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                } finally {
+                    reading = false;
                 }
+
+                return zipFunction.applyAsDouble(nextA, nextB, nextC);
             }
 
             // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
@@ -6556,17 +6036,16 @@ public abstract class DoubleStream
                     }
                 };
             }
-        });
+        }
+
+        return new IteratorDoubleStream(new ZipIterator(a, b, c));
     }
 
     /**
-     * Zips two double streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from two double streams using a zip function,
-     * with default values for streams that run out of values early.
-     *
-     * <p>The operation continues until all streams are exhausted. When a stream runs out of values,
-     * the corresponding default value is used for the remaining iterations. The input streams will be closed
-     * when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6578,15 +6057,17 @@ public abstract class DoubleStream
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
-     * so no element is lost and the later pairs are not shifted.</p>
+     * so no element is lost and the later pairs are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining input drains. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param b the second double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param valueForNoneA the default value to use when stream a runs out of values
-     * @param valueForNoneB the default value to use when stream b runs out of values
-     * @param zipFunction the function to combine pairs of values from the streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @see Stream#zip(Stream, Stream, Object, Object, BiFunction)
      */
@@ -6599,13 +6080,10 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips three double streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from three double streams using a zip function,
-     * with default values for streams that run out of values early.
-     *
-     * <p>The operation continues until all streams are exhausted. When a stream runs out of values,
-     * the corresponding default value is used for the remaining iterations. The input streams will be closed
-     * when the returned stream is closed.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
+     * Closing the result closes the input streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6618,17 +6096,19 @@ public abstract class DoubleStream
      *
      * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
      * elements already read for the current triple are kept: the next call completes that triple from the failed input
-     * on, so no element is lost and the later triples are not shifted.</p>
+     * on, so no element is lost and the later triples are not shifted. Once an input reports its end, it is detached
+     * and not probed again while the remaining inputs drain. Recursively probing or reading the result iterator
+     * from an input throws {@link IllegalStateException}.</p>
      *
      * @param a the first double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param b the second double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param c the third double stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param valueForNoneA the default value to use when stream a runs out of values
-     * @param valueForNoneB the default value to use when stream b runs out of values
-     * @param valueForNoneC the default value to use when stream c runs out of values
-     * @param zipFunction the function to combine triples of values from the streams.
-     * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @param valueForNoneA the default value after {@code a} is exhausted
+     * @param valueForNoneB the default value after {@code b} is exhausted
+     * @param valueForNoneC the default value after {@code c} is exhausted
+     * @param zipFunction a function that combines the values at each position
+     * @return a stream of the combined values
+     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, Object, Object, Object, TriFunction)
@@ -6642,9 +6122,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Zips multiple double streams into a single stream until all of them run out of values.
-     * This is a static factory method that combines elements from multiple double streams using a zip function,
-     * with default values for streams that run out of values early.
+     * Combines elements at corresponding positions using {@code zipFunction}.
+     * When an input is exhausted, its default value fills the remaining positions.
+     * The result ends when all inputs are exhausted.
      *
      * <p>The operation continues until all streams are exhausted. When a stream runs out of values,
      * the corresponding default value from the valuesForNone array is used for the remaining iterations.
@@ -6678,7 +6158,7 @@ public abstract class DoubleStream
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of the streams
      *         collection, or if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
-     * @throws IllegalStateException if any stream in {@code streams} is already closed
+     * @throws IllegalStateException if there are more than {@code Integer.MAX_VALUE - 8} columns or any stream in {@code streams} is already closed
      *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Collection, double[], DoubleNFunction)
      */
@@ -6689,8 +6169,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Merges two double arrays into a single DoubleStream based on a selector function.
-     * The selector function determines which element to select next from the two arrays.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6719,10 +6200,9 @@ public abstract class DoubleStream
      *
      * @param a the first double array ({@code null} is treated as empty)
      * @param b the second double array ({@code null} is treated as empty)
-     * @param nextSelector a function that determines which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select from array a, otherwise selects from array b
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a DoubleStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], BiFunction)
      */
@@ -6769,6 +6249,22 @@ public abstract class DoubleStream
                 }
             }
 
+            @Override
+            public long count() {
+                long result = 0;
+                while (cursorA < lenA && cursorB < lenB) {
+                    nextDouble();
+                    result++;
+                }
+
+                // No selector runs on the remaining suffix. Use the current cursors after any nested reads.
+                result += lenA - cursorA;
+                result += lenB - cursorB;
+                cursorA = lenA;
+                cursorB = lenB;
+                return result;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextDouble() calls instead of
             // growing one element by element (a callback that consumes this iterator re-entrantly still ends the walk early).
             // The inherited toArray() uses this, and its trimToSize() then copies nothing.
@@ -6796,8 +6292,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Merges three double arrays into a single DoubleStream based on a selector function.
-     * The selector function determines which element to select next from the arrays.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6820,10 +6317,9 @@ public abstract class DoubleStream
      * @param a the first double array ({@code null} is treated as empty)
      * @param b the second double array ({@code null} is treated as empty)
      * @param c the third double array ({@code null} is treated as empty)
-     * @param nextSelector a function that determines which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select the first parameter, otherwise selects the second
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a DoubleStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], Object[], BiFunction)
      */
@@ -6836,8 +6332,13 @@ public abstract class DoubleStream
     }
 
     /**
-     * Merges two DoubleIterators into a single DoubleStream based on a selector function.
-     * The selector function determines which element to select next from the two iterators.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
+     *
+     * <p>A failed comparison leaves both values pending for a retry by a manual iterator.
+     * A source or selector that recursively advances the same merged iterator receives
+     * an {@link IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6859,10 +6360,9 @@ public abstract class DoubleStream
      *
      * @param a the first DoubleIterator ({@code null} is treated as empty)
      * @param b the second DoubleIterator ({@code null} is treated as empty)
-     * @param nextSelector a function that determines which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select from iterator a, otherwise selects from iterator b
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a DoubleStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, BiFunction)
      */
@@ -6870,93 +6370,93 @@ public abstract class DoubleStream
             throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        // Local class avoids capturing a/b in synthetic final fields so exhausted subtrees can be collected and pruned in O(1).
-        final class MergeIterator extends DoubleIteratorEx {
-            private DoubleIterator iterA;
-            private DoubleIterator iterB;
-            private double nextA = 0;
-            private double nextB = 0;
-            private boolean hasNextA = false;
-            private boolean hasNextB = false;
+        return new IteratorDoubleStream(new MergeIterator(a, b, nextSelector));
+    }
 
-            MergeIterator(final DoubleIterator iterA, final DoubleIterator iterB) {
-                this.iterA = iterA;
-                this.iterB = iterB;
+    private static final class MergeIterator extends DoubleIteratorEx {
+        private DoubleIterator iterA;
+        private DoubleIterator iterB;
+        private DoubleBiFunction<MergeResult> selector;
+        private double nextA;
+        private double nextB;
+        private boolean hasNextA;
+        private boolean hasNextB;
+        private boolean reading;
+
+        MergeIterator(final DoubleIterator iterA, final DoubleIterator iterB, final DoubleBiFunction<MergeResult> selector) {
+            this.iterA = iterA;
+            this.iterB = iterB;
+            this.selector = selector;
+        }
+
+        // Once a source ends its subtree and the selector are no longer needed.
+        private boolean availableA() {
+            if (iterA != null && iterA.hasNext()) {
+                return true;
             }
+            iterA = null;
+            selector = null;
+            return false;
+        }
 
-            @Override
-            public boolean hasNext() {
-                // A buffered head already proves availability; latch exhausted inputs to prune subtrees in k-way merge.
-                if (hasNextA || hasNextB) {
-                    return true;
-                }
-
-                if (iterA != null) {
-                    if (iterA.hasNext()) {
-                        return true;
-                    }
-
-                    iterA = null;
-                }
-
-                if (iterB != null) {
-                    if (iterB.hasNext()) {
-                        return true;
-                    }
-
-                    iterB = null;
-                }
-
-                return false;
+        private boolean availableB() {
+            if (iterB != null && iterB.hasNext()) {
+                return true;
             }
+            iterB = null;
+            selector = null;
+            return false;
+        }
 
-            @Override
-            public double nextDouble() throws NoSuchElementException {
-                // Peek both heads before calling the selector so a throwing selector retries the same values.
-                if (!hasNextA && iterA != null) {
-                    if (iterA.hasNext()) {
-                        nextA = iterA.nextDouble();
-                        hasNextA = true;
-                    } else {
-                        iterA = null;
-                    }
-                }
-
-                if (!hasNextB && iterB != null) {
-                    if (iterB.hasNext()) {
-                        nextB = iterB.nextDouble();
-                        hasNextB = true;
-                    } else {
-                        iterB = null;
-                    }
-                }
-
-                if (hasNextA && hasNextB) {
-                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
-                        hasNextA = false;
-                        return nextA;
-                    } else {
-                        hasNextB = false;
-                        return nextB;
-                    }
-                } else if (hasNextA) {
-                    hasNextA = false;
-                    return nextA;
-                } else if (hasNextB) {
-                    hasNextB = false;
-                    return nextB;
-                } else {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+        @Override
+        public boolean hasNext() {
+            if (hasNextA || hasNextB) {
+                return true;
+            }
+            checkSelection(reading);
+            reading = true;
+            try {
+                return availableA() || availableB();
+            } finally {
+                reading = false;
             }
         }
 
-        return new IteratorDoubleStream(new MergeIterator(a, b));
+        @Override
+        public double nextDouble() throws NoSuchElementException {
+            // Mark each head pending before probing the other input. A failed comparison
+            // retries both heads, and a recursive read cannot take the selected one twice.
+            checkSelection(reading);
+            reading = true;
+            try {
+                if (!hasNextA && availableA()) {
+                    nextA = iterA.nextDouble();
+                    hasNextA = true;
+                }
+                if (!hasNextB && availableB()) {
+                    nextB = iterB.nextDouble();
+                    hasNextB = true;
+                }
+
+                if (hasNextA && (!hasNextB || N.requireNonNull(selector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST)) {
+                    hasNextA = false;
+                    return nextA;
+                }
+                if (hasNextB) {
+                    hasNextB = false;
+                    return nextB;
+                }
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            } finally {
+                reading = false;
+            }
+        }
     }
 
     /**
-     * Merges three DoubleIterators into a single DoubleStream based on a selector function.
-     * The selector function determines which element to select next from the iterators.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6971,10 +6471,9 @@ public abstract class DoubleStream
      * @param a the first DoubleIterator ({@code null} is treated as empty)
      * @param b the second DoubleIterator ({@code null} is treated as empty)
      * @param c the third DoubleIterator ({@code null} is treated as empty)
-     * @param nextSelector a function that determines which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select the first parameter, otherwise selects the second
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a DoubleStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, Iterator, BiFunction)
      */
@@ -6987,8 +6486,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Merges two DoubleStreams into a single DoubleStream based on a selector function.
-     * The selector function determines which element to select next from the two streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      * The input streams will be closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -7008,10 +6508,9 @@ public abstract class DoubleStream
      *
      * @param a the first DoubleStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param b the second DoubleStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param nextSelector a function that determines which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select from stream a, otherwise selects from stream b
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a DoubleStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, BiFunction)
@@ -7024,8 +6523,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Merges three DoubleStreams into a single DoubleStream based on a selector function.
-     * The selector function determines which element to select next from the streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      * The input streams will be closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -7041,10 +6541,9 @@ public abstract class DoubleStream
      * @param a the first DoubleStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param b the second DoubleStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param c the third DoubleStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
-     * @param nextSelector a function that determines which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select the first parameter, otherwise selects the second
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a DoubleStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
      *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
@@ -7058,8 +6557,9 @@ public abstract class DoubleStream
     }
 
     /**
-     * Merges a collection of DoubleStreams into a single DoubleStream based on a selector function.
-     * The selector function determines which element to select next from the streams.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending elements.
+     * The selected element is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining elements of the other are emitted.
      *
      * <p>The streams are merged lazily as a balanced tree of pairwise merges of <i>adjacent</i> streams, so each
      * element passes through about {@code log2(k)} selector calls for {@code k} streams (for two or more streams, the tree
@@ -7068,9 +6568,11 @@ public abstract class DoubleStream
      * according to the same ordering that the nextSelector function expects; for a {@code nextSelector} that returns
      * {@code TAKE_FIRST} on ties, elements it treats as equal keep their source order, and the result is the same as
      * merging the streams one after another from left to right.
-     * The returned stream will automatically close all input streams when it is closed. If an input stream is found
-     * to be already closed, the streams that precede it in the collection are closed, the ones after it are left
-     * untouched, and the exception is rethrown.
+     *
+     * <p>Closing the result closes all inputs. The collection must remain stable during construction.
+     * If fetching a source fails, the sources already obtained are closed. If an input is already
+     * closed, only its predecessors are closed. In either case the original failure is rethrown
+     * with distinct cleanup failures suppressed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7094,10 +6596,9 @@ public abstract class DoubleStream
      * }</pre>
      *
      * @param streams the collection of DoubleStreams to merge; a {@code null} collection and {@code null} elements are treated as empty
-     * @param nextSelector a function that determines which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select the first parameter, otherwise selects the second
+     * @param nextSelector a function that chooses which of two pending elements to emit next
      * @return a DoubleStream containing the merged elements
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Collection, BiFunction)
@@ -7106,85 +6607,14 @@ public abstract class DoubleStream
             throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        if (N.isEmpty(streams)) {
-            return empty();
-        }
-
-        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
-        // change during this call.
-        Iterator<? extends DoubleStream> iter = streams.iterator();
-        int size = streams.size();
-
-        if (size == 1) {
-            final DoubleStream stream = iter.next();
-            return stream == null ? empty() : stream;
-        } else if (size == 2) {
-            final DoubleStream a = iter.next();
-            final DoubleStream b;
-
-            try {
-                b = iter.next();
-            } catch (final RuntimeException | Error e) {
-                closeOpenedSource(a, e);
-                throw e;
-            }
-
-            return merge(a, b, nextSelector);
-        }
-
-        // Merge adjacent pairs level by level - a balanced tree, as Stream.merge(Collection) does (C-104) - instead of
-        // folding left. The left fold merge(merge(merge(s1, s2), s3), ...) is k - 1 merges deep: an element of an early
-        // source passed through up to k - 1 selector calls (O(n * k) in total), and every hasNext()/next()/close()
-        // recursed through all levels (StackOverflowError, with sources left open, at about 2,000 sources). The tree is
-        // ceil(log2(k)) deep. Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in
-        // source order, so for such a selector the result is exactly the left fold's.
-        final List<DoubleStream> created = new ArrayList<>(size - 1);
-
-        try {
-            while (size > 1) {
-                final List<DoubleStream> nextLevel = new ArrayList<>((size + 1) / 2);
-
-                for (int i = 0; i + 1 < size; i += 2) {
-                    final DoubleStream a = iter.next();
-                    final DoubleStream b;
-
-                    try {
-                        b = iter.next();
-                    } catch (final RuntimeException | Error e) {
-                        closeOpenedSource(a, e);
-                        throw e;
-                    }
-
-                    final DoubleStream merged = merge(a, b, nextSelector);
-                    created.add(merged);
-                    nextLevel.add(merged);
-                }
-
-                if (size % 2 == 1) {
-                    nextLevel.add(iter.next());
-                }
-
-                iter = nextLevel.iterator();
-                size = nextLevel.size();
-            }
-        } catch (final RuntimeException | Error e) {
-            // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
-            // the sources it consumed; closing twice is a no-op). Sources not reached yet are left untouched.
-            for (int i = created.size() - 1; i >= 0; i--) {
-                closeOpenedSource(created.get(i), e);
-            }
-
-            throw e;
-        }
-
-        return iter.next();
+        final DoubleStream result = StreamBase.<DoubleStream> mergeBalanced(streams, (left, right) -> merge(left, right, nextSelector));
+        return result == null ? empty() : result;
     }
 
     /**
-     * Abstract extension of {@code DoubleStream}, reserved for internal use by the stream framework.
-     *
-     * <p>Its only constructor is private, so it cannot be subclassed outside {@code DoubleStream}; it currently has no
-     * subclasses (the internal implementations extend {@code DoubleStream} through {@code AbstractDoubleStream}).
+     * Provides access to the static factories of {@link DoubleStream} through the name
+     * {@code DoubleStreamEx}, for example {@code DoubleStreamEx.empty()}. This class declares
+     * no additional operations. Its private constructor prevents external subclassing.
      */
     public abstract static class DoubleStreamEx extends DoubleStream {
         private DoubleStreamEx(final boolean sorted, final Collection<LocalRunnable> closeHandlers) { //NOSONAR

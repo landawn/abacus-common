@@ -9,7 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -19,6 +21,8 @@ import java.io.StringWriter;
 
 import org.joda.time.DateTime;
 import org.joda.time.DateTimeZone;
+import org.joda.time.Instant;
+import org.joda.time.MutableDateTime;
 import org.joda.time.chrono.BuddhistChronology;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +45,29 @@ public class AbstractJodaDateTimeTypeTest extends TestBase {
         jodaDateTimeType = createType("JodaDateTime");
         writer = createCharacterWriter();
         config = mock(JsonXmlSerConfig.class);
+    }
+
+    @Test
+    public void jodaHandlersAgreeOnUtcFormatsAndRetainTheirOwnTargetZone() {
+        final JodaMutableDateTimeType mutableType = new JodaMutableDateTimeType();
+        final JodaInstantType instantType = new JodaInstantType();
+
+        for (final String text : new String[] { "0000-01-01T00:00:00Z", "2024-03-01t11:22:33z", "2024-03-01T11:22:33.123Z", "2024-03-01T11:22:33+0000" }) {
+            final String canonical = text.toUpperCase(java.util.Locale.ROOT).replace("+0000", "Z");
+            final long expected = java.time.Instant.parse(canonical).toEpochMilli();
+            final char[] chars = ("!" + text + "!").toCharArray();
+
+            final DateTime immutable = new DateTime(expected, DateTimeZone.getDefault());
+            assertEquals(immutable, jodaDateTimeType.valueOf(text));
+            assertEquals(immutable, jodaDateTimeType.valueOf(chars, 1, text.length()));
+
+            final MutableDateTime mutable = new MutableDateTime(expected, DateTimeZone.getDefault());
+            assertEquals(mutable, mutableType.valueOf(text));
+            assertEquals(mutable, mutableType.valueOf(chars, 1, text.length()));
+
+            assertEquals(Instant.ofEpochMilli(expected), instantType.valueOf(text));
+            assertEquals(Instant.ofEpochMilli(expected), instantType.valueOf(chars, 1, text.length()));
+        }
     }
 
     @Test
@@ -132,6 +159,28 @@ public class AbstractJodaDateTimeTypeTest extends TestBase {
 
         jodaDateTimeType.serializeTo(writer, dateTime, config);
         verify(writer, times(2)).write('"');
+    }
+
+    @Test
+    public void quotedMutableDateTimeUsesTheInstantBeforeTheWriterRuns() throws IOException {
+        final JodaMutableDateTimeType type = new JodaMutableDateTimeType();
+        when(config.getStringQuotation()).thenReturn('"');
+
+        for (final DateTimeFormat format : new DateTimeFormat[] { DateTimeFormat.ISO_8601_DATE_TIME, DateTimeFormat.ISO_8601_TIMESTAMP }) {
+            when(config.getDateTimeFormat()).thenReturn(format);
+            final MutableDateTime value = new MutableDateTime(123L, BuddhistChronology.getInstanceUTC());
+            final BufferedJsonWriter out = spy(Objectory.createBufferedJsonWriter());
+            // Writing the opening quote can flush a full buffer to a user-supplied writer.
+            doAnswer(call -> {
+                value.setMillis(86_400_123L);
+                return call.callRealMethod();
+            }).when(out).write('"');
+
+            type.serializeTo(out, value, config);
+
+            assertEquals(86_400_123L, value.getMillis());
+            assertEquals(format == DateTimeFormat.ISO_8601_DATE_TIME ? "\"1970-01-01T00:00:00Z\"" : "\"1970-01-01T00:00:00.123Z\"", out.toString());
+        }
     }
 
     @Test

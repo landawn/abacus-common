@@ -15,14 +15,19 @@
 package com.landawn.abacus.type;
 
 /**
- * Type handler for {@link Object} (and arbitrary subtype) values, providing basic
- * serialization, deserialization, and type conversion capabilities. This is the most
- * general fallback {@link Type} implementation, used when no more specific handler is
- * available for the runtime class. It inherits its behavior from {@code SingleValueType}.
+ * Fallback handler for {@link Object} and classes without a more specific handler.
+ * Use {@link Type#of(Class)} to obtain the handler for a particular class.
  *
- * @param <T> the specific Java class this type handler manages; defaults to {@link Object}
- *            when constructed via the no-arg constructor, but may be parameterized to any
- *            subclass via the protected constructors
+ * <p>For a recognized single-value wrapper, the handler converts the wrapped value and
+ * uses the corresponding factory or constructor to reconstruct the object. A class can
+ * specify the pair explicitly with {@link com.landawn.abacus.annotation.JsonXmlValue}
+ * and {@link com.landawn.abacus.annotation.JsonXmlCreator}.</p>
+ *
+ * <p>In plain object mode, formatting can delegate to the runtime type's handler or the
+ * value's own {@code toString()}. Parsing a string in this mode returns the string itself.
+ * Assigning that result to a more specific type can cause a {@link ClassCastException}.</p>
+ *
+ * @param <T> the Java class handled by this instance
  */
 public final class ObjectType<T> extends SingleValueType<T> {
 
@@ -60,5 +65,9 @@ public final class ObjectType<T> extends SingleValueType<T> {
      */
     protected ObjectType(final String typeName, final Class<T> targetClass) throws IllegalArgumentException {
         super(typeName, targetClass);
+    }
+
+    ObjectType(final String typeName, final Class<T> targetClass, final TypeFactory.TypeArguments arguments) {
+        super(typeName, targetClass, arguments);
     }
 }

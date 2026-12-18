@@ -65,12 +65,6 @@ public abstract class AbstractFloatType extends NumberType<Number> {
      * precision or range. A custom {@code Number.toString()} need not produce parseable numeric text.
      * </p>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code Number} value to convert
      * @return {@code x.toString()}, or {@code null} if input is {@code null}
      * @see #valueOf(String)
@@ -79,11 +73,7 @@ public abstract class AbstractFloatType extends NumberType<Number> {
     @MayReturnNull
     @Override
     public String stringOf(final Number x) {
-        if (x == null) {
-            return null; // NOSONAR
-        }
-
-        return x.toString();
+        return super.stringOf(x);
     }
 
     /**
@@ -103,10 +93,6 @@ public abstract class AbstractFloatType extends NumberType<Number> {
      *   <li>Valid numeric strings are parsed to {@code Float} values.</li>
      * </ul>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert, may be {@code null}
      * @return the {@code Float} value, or the default value if {@code str} is empty or {@code null}
      * @throws NumberFormatException if the string cannot be parsed as a {@code float}
@@ -120,6 +106,10 @@ public abstract class AbstractFloatType extends NumberType<Number> {
         }
 
         final String trimmedStr = str.trim();
+        final double value = shortFloatingPoint(trimmedStr, true);
+        if (!Double.isNaN(value)) {
+            return (float) value;
+        }
 
         if (hasDecimalLongSuffix(trimmedStr)) {
             try {
@@ -196,6 +186,14 @@ public abstract class AbstractFloatType extends NumberType<Number> {
 
         if (from == to) {
             throw new NumberFormatException("empty String");
+        }
+
+        // A subclass may define its own String grammar.
+        if (getClass() == FloatType.class || getClass() == PrimitiveFloatType.class) {
+            final double value = shortFloatingPoint(cbuf, from, to - from, true);
+            if (!Double.isNaN(value)) {
+                return (float) value;
+            }
         }
 
         return valueOf(new String(cbuf, from, to - from));
@@ -291,31 +289,29 @@ public abstract class AbstractFloatType extends NumberType<Number> {
      * Appends the string representation of a numeric value to an {@code Appendable}.
      * Writes {@code "null"} if the value is {@code null}, otherwise writes {@code x.toString()}
      * directly without narrowing to {@code float} first.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the {@code Appendable} to write to
      * @param x the {@code Number} value to append via {@code toString()}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Number x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
+        Objects.requireNonNull(appendable);
+        if (x instanceof Float value) {
+            appendFloat(appendable, value);
         } else {
-            appendable.append(x.toString());
+            appendable.append(x == null ? NULL_STRING : x.toString());
+        }
+    }
+
+    static void appendFloat(final Appendable appendable, final float value) throws IOException {
+        if (appendable instanceof StringBuilder sb) {
+            sb.append(value);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(value);
+        } else {
+            appendable.append(String.valueOf(value));
         }
     }
 
@@ -325,13 +321,6 @@ public abstract class AbstractFloatType extends NumberType<Number> {
      * If the configuration specifies {@code writeNullNumberAsZero} and the value is {@code null},
      * writes {@code 0.0} instead of {@code null}.
      * </p>
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code Number} value to write as {@code float}
@@ -340,14 +329,9 @@ public abstract class AbstractFloatType extends NumberType<Number> {
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
-    public void serializeTo(final CharacterWriter writer, Number x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        Objects.requireNonNull(writer);
-        x = x == null && config != null && config.isWriteNullNumberAsZero() ? Numbers.FLOAT_ZERO : x;
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            writer.write(Numbers.toFloat(x));
+    public void serializeTo(final CharacterWriter writer, final Number x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        if (!writeNullNumberIfNeeded(writer, x == null, config)) {
+            writer.write(x == null ? 0.0f : Numbers.toFloat(x));
         }
     }
 }

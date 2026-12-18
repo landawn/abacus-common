@@ -34,9 +34,9 @@ import java.util.Arrays;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * ByteArrayOutputStream baos = new ByteArrayOutputStream();
- * baos.write("Hello".getBytes());
+ * baos.write("Hello".getBytes(StandardCharsets.UTF_8));
  * baos.write((byte) ' ');
- * baos.write("World".getBytes());
+ * baos.write("World".getBytes(StandardCharsets.UTF_8));
  * String result = baos.toString();   // returns "Hello World"
  * }</pre>
  *
@@ -118,7 +118,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
-     * byte[] data = "Hello World".getBytes();
+     * byte[] data = "Hello World".getBytes(StandardCharsets.UTF_8);
      * baos.write(data, 6, 5);   // Writes "World"
      * }</pre>
      *
@@ -170,9 +170,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or an enlarged buffer cannot be allocated
      */
     public void write(final byte b) throws OutOfMemoryError {
-        ensureCapacity(count + 1);
-        buf[count] = b;
-        count += 1;
+        write((int) b);
     }
 
     /**
@@ -184,7 +182,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
-     * baos.write("Hello".getBytes());
+     * baos.write("Hello".getBytes(StandardCharsets.UTF_8));
      *
      * try (FileOutputStream fos = new FileOutputStream("output.txt")) {
      *     baos.writeTo(fos);   // Writes "Hello" to the file
@@ -230,7 +228,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
-     * baos.write("Hello".getBytes());
+     * baos.write("Hello".getBytes(StandardCharsets.UTF_8));
      * byte[] buffer = baos.array();
      * int validBytes = baos.size();   // Use only buffer[0] to buffer[validBytes-1]
      * }</pre>
@@ -248,7 +246,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * <pre>{@code
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
      * System.out.println(baos.size());   // prints 0
-     * baos.write("Hello".getBytes());
+     * baos.write("Hello".getBytes(StandardCharsets.UTF_8));
      * System.out.println(baos.size());   // prints 5
      * }</pre>
      *
@@ -267,7 +265,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
-     * baos.write("Hello".getBytes());
+     * baos.write("Hello".getBytes(StandardCharsets.UTF_8));
      * System.out.println(baos.size());   // prints 5
      * baos.reset();
      * System.out.println(baos.size());   // prints 0
@@ -287,7 +285,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
-     * baos.write("Hello".getBytes());
+     * baos.write("Hello".getBytes(StandardCharsets.UTF_8));
      * byte[] data = baos.toByteArray();   // returns new array with "Hello"
      * }</pre>
      *
@@ -306,7 +304,7 @@ public final class ByteArrayOutputStream extends OutputStream {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
-     * baos.write("Hello World".getBytes());
+     * baos.write("Hello World".getBytes(StandardCharsets.UTF_8));
      * String result = baos.toString();   // returns "Hello World"
      * }</pre>
      *

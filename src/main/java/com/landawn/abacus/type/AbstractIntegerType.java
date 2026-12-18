@@ -20,6 +20,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -60,12 +61,6 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
      * the string representation of the {@code int} value obtained via {@link Number#intValue()}.
      * </p>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code Number} value to convert
      * @return the string representation of the {@code int} value, or {@code null} if input is {@code null}
      * @see #valueOf(String)
@@ -97,10 +92,6 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
      *   <li>Valid numeric strings are parsed to {@code Integer} values.</li>
      * </ul>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert, may be {@code null}
      * @return the {@code Integer} value, or the default value if {@code str} is empty or {@code null}
      * @throws NumberFormatException if the string cannot be parsed as an {@code int}
@@ -114,12 +105,8 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
             return (Integer) defaultValue();
         }
 
-        // Numbers.parseIntOrElse accepts exactly the text Numbers.toInt accepts, without constructing an exception
-        // or any other object for the rest. MIN_VALUE also marks rejected text, which parseRejected parses the
-        // original way, so the suffix recovery and every failure diagnostic stay off this common path.
         final int value = Numbers.parseIntOrElse(str, Integer.MIN_VALUE);
-
-        return value != Integer.MIN_VALUE ? value : parseRejected(str);
+        return value != Integer.MIN_VALUE ? value : (int) parseIntegralFallback(str, Numbers::toInt);
     }
 
     /**
@@ -141,41 +128,6 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
         }
 
         return (Integer) super.valueOf(obj);
-    }
-
-    /**
-     * Parses text that {@link Numbers#parseIntOrElse(String, int)} did not accept as a {@code int} (or that is the text of {@code Integer.MIN_VALUE}, the rejection marker), with the
-     * single-suffix recovery and the failures documented on {@link #valueOf(String)}.
-     *
-     * @param str the non-empty text to parse
-     * @return the parsed value
-     * @throws NumberFormatException if the text is not a valid integer literal, with or without its single suffix
-     * @throws ArithmeticException if the text is a well-formed integer outside the {@code int} range
-     */
-    private static int parseRejected(final String str) throws NumberFormatException, ArithmeticException {
-        // Decimal text with an F/f/D/d suffix is accepted below only once the suffix is removed. Parse that form
-        // directly instead of first constructing the exception Numbers.toInt reports for it.
-        if (hasDecimalFloatingSuffix(str)) {
-            final int value = Numbers.parseIntOrElse(str.substring(0, str.length() - 1), Integer.MIN_VALUE);
-
-            if (value != Integer.MIN_VALUE) {
-                return value;
-            }
-        }
-
-        try {
-            return Numbers.toInt(str);
-        } catch (final NumberFormatException e) {
-            if (str.length() > 1) {
-                final char ch = str.charAt(str.length() - 1);
-
-                if (isNumericTypeSuffix(ch) && !isNumericTypeSuffix(str.charAt(str.length() - 2))) {
-                    return Numbers.toInt(str.substring(0, str.length() - 1));
-                }
-            }
-
-            throw e;
-        }
     }
 
     /**
@@ -324,31 +276,31 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
     /**
      * Appends the string representation of an {@code int} value to an {@code Appendable}.
      * Writes {@code "null"} if the value is {@code null}, otherwise writes the numeric value.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the {@code Appendable} to write to
      * @param x the {@code Number} value to append as {@code int}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Number x) throws NullPointerException, IOException {
+        Objects.requireNonNull(appendable);
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(N.stringOf(x.intValue()));
+            appendInt(appendable, x.intValue());
+        }
+    }
+
+    static void appendInt(final Appendable appendable, final int value) throws IOException {
+        if (appendable instanceof StringBuilder sb) {
+            sb.append(value);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(value);
+        } else if (appendable instanceof CharacterWriter writer) {
+            writer.writeInt(value);
+        } else {
+            appendable.append(N.stringOf(value));
         }
     }
 
@@ -358,13 +310,6 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
      * If the configuration specifies {@code writeNullNumberAsZero} and the value is {@code null},
      * writes {@code 0} instead of {@code null}.
      * </p>
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code Number} value to write as {@code int}
@@ -373,13 +318,9 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
-    public void serializeTo(final CharacterWriter writer, Number x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        x = x == null && config != null && config.isWriteNullNumberAsZero() ? Numbers.INTEGER_ZERO : x;
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            writer.writeInt(x.intValue());
+    public void serializeTo(final CharacterWriter writer, final Number x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        if (!writeNullNumberIfNeeded(writer, x == null, config)) {
+            writer.writeInt(x == null ? 0 : x.intValue());
         }
     }
 }

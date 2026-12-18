@@ -113,6 +113,12 @@ public class EscapeFilenamePerformanceMemoryTest extends TestBase {
             @Override
             public int translate(final CharSequence input, final int index, final java.io.Writer out) throws java.io.IOException {
                 for (int i = Math.min(longest, input.length() - index); i >= shortest; i--) {
+                    // The driver advances by complete code points. A candidate whose last
+                    // UTF-16 unit begins a pair would incorrectly swallow the low surrogate.
+                    if (Character.isSupplementaryCodePoint(Character.codePointAt(input, index + i - 1))) {
+                        continue;
+                    }
+
                     final String result = map.get(input.subSequence(index, index + i).toString());
 
                     if (result != null) {

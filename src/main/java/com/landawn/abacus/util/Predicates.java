@@ -42,6 +42,8 @@ import com.landawn.abacus.util.function.Predicate;
  * @see Functions
  */
 public final class Predicates {
+    // A shared package sentinel can itself arrive as a real key. Keep this null encoding private.
+    private static final Object NULL_KEY = new Object();
 
     private Predicates() {
     }
@@ -95,9 +97,8 @@ public final class Predicates {
     }
 
     /**
-     * Returns a stateful Predicate that maintains a set of seen elements and returns {@code true} only for distinct elements.
-     * The predicate uses a HashSet internally to track previously seen elements.
-     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Accepts the first occurrence of each value, including {@code null}. The predicate retains each
+     * distinct value in a hash set. Create a fresh predicate for each sequential traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -125,13 +126,13 @@ public final class Predicates {
     }
 
     /**
-     * Returns a stateful Predicate that maintains distinct elements based on a key extracted by the mapper function.
-     * The predicate returns {@code true} only for elements whose mapped keys haven't been seen before.
-     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Accepts the first element for each key, including a {@code null} key. The predicate retains each
+     * distinct key in a hash set. Create a fresh predicate for each sequential traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Predicate<Person> p = Predicates.distinctBy(Person::getName);
+     * record Person(String name) {}
+     * Predicate<Person> p = Predicates.distinctBy(Person::name);
      * p.test(new Person("Alice"));  // returns true
      * p.test(new Person("Alice"));  // returns false
      * }</pre>
@@ -158,9 +159,9 @@ public final class Predicates {
     }
 
     /**
-     * Returns a stateful Predicate that maintains a concurrent set of seen elements and returns {@code true} only for distinct elements.
-     * This predicate is thread-safe and can be used in parallel streams.
-     * This method is marked as {@code @Beta} and {@code @Stateful}, indicating it should not be saved or cached for reuse.
+     * Accepts each distinct value once, including {@code null}. Concurrent calls are safe. When equal
+     * elements compete, whichever call registers its value first wins, regardless of encounter order.
+     * The predicate retains the distinct values. Create a fresh predicate for each traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -170,7 +171,7 @@ public final class Predicates {
      * }</pre>
      *
      * @param <T> the type of the input to the predicate
-     * @return a stateful thread-safe Predicate that returns {@code true} for first occurrence of each distinct element
+     * @return a stateful thread-safe predicate accepting one occurrence of each distinct value
      */
     @Beta
     @Stateful
@@ -180,20 +181,22 @@ public final class Predicates {
 
             @Override
             public boolean test(final T value) {
-                final Object key = value == null ? Fn.NONE : value;
-                return map.putIfAbsent(key, Fn.NONE) == null;
+                final Object key = value == null ? NULL_KEY : value;
+                return map.putIfAbsent(key, NULL_KEY) == null;
             }
         };
     }
 
     /**
-     * Returns a stateful Predicate that maintains distinct elements based on a key extracted by the mapper function.
-     * This predicate is thread-safe and can be used in parallel streams.
-     * This method is marked as {@code @Beta} and {@code @Stateful}, indicating it should not be saved or cached for reuse.
+     * Accepts one element per distinct key, including a {@code null} key. Concurrent calls may invoke
+     * the mapper simultaneously. Use a thread-safe mapper in parallel pipelines. Whichever call registers
+     * a key first wins, regardless of encounter order. The predicate retains the distinct keys. Create a
+     * fresh predicate for each traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Predicate<Person> p = Predicates.concurrentDistinctBy(Person::getName);
+     * record Person(String name) {}
+     * Predicate<Person> p = Predicates.concurrentDistinctBy(Person::name);
      * p.test(new Person("Alice"));  // returns true (thread-safe)
      * p.test(new Person("Alice"));  // returns false
      * }</pre>
@@ -214,15 +217,14 @@ public final class Predicates {
             @Override
             public boolean test(final T value) {
                 final Object key = mapper.apply(value);
-                return map.putIfAbsent(key == null ? Fn.NONE : key, Fn.NONE) == null;
+                return map.putIfAbsent(key == null ? NULL_KEY : key, NULL_KEY) == null;
             }
         };
     }
 
     /**
-     * Returns a stateful Predicate that removes continuous repeat elements.
-     * The predicate returns {@code false} for elements that are equal to the immediately preceding element.
-     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Accepts the first element of each run of consecutive equal values. Only the previous element
+     * is retained. Create a fresh predicate for each sequential traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -230,6 +232,7 @@ public final class Predicates {
      * p.test("a");  // returns true
      * p.test("a");  // returns false (repeated)
      * p.test("b");  // returns true (different)
+     * p.test("a");  // returns true (a new run)
      * }</pre>
      *
      * @param <T> the type of the input to the predicate
@@ -240,12 +243,14 @@ public final class Predicates {
     @Stateful
     public static <T> Predicate<T> skipRepeats() {
         return new Predicate<>() {
-            private Object pre = Fn.NONE;
+            private T previous;
+            private boolean hasPrevious;
 
             @Override
             public boolean test(final T value) {
-                final boolean res = pre == Fn.NONE || !N.equals(value, pre);
-                pre = value;
+                final boolean res = !hasPrevious || !N.equals(value, previous);
+                previous = value;
+                hasPrevious = true;
                 return res;
             }
         };

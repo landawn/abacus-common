@@ -21,44 +21,27 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Indicates that the annotated element gracefully handles {@code null} values without throwing exceptions.
- * This annotation documents that the code has been specifically designed to be defensive against
- * {@code null} inputs, providing predictable behavior even when {@code null} values are encountered.
+ * Indicates that a method, constructor or parameter accepts {@code null} input.
  *
- * <p><b>When applied to methods or constructors:</b></p>
- * <ul>
- *   <li>The method/constructor can accept {@code null} arguments without throwing {@code NullPointerException}.</li>
- *   <li>Null inputs are handled with sensible default behavior or early returns.</li>
- *   <li>The implementation includes proper {@code null} checks and defensive programming.</li>
- * </ul>
+ * <p>On a parameter, the marker applies to that argument. On a method or constructor, it
+ * describes how the operation handles null inputs. The operation's documentation specifies
+ * the result, such as an empty collection, a default value or an early return.</p>
  *
- * <p><b>When applied to parameters:</b></p>
- * <ul>
- *   <li>{@code null} is an acceptable and expected value for this parameter.</li>
- *   <li>The method logic properly handles the {@code null} case.</li>
- *   <li>No {@code NullPointerException} will occur from passing {@code null}.</li>
- * </ul>
+ * <p>For example, {@link com.landawn.abacus.util.Array#asList(Object...) Array.asList} treats
+ * a null array as empty. A null element within a non-null array still occupies its own position.
+ * Other methods can impose their own restrictions on elements.</p>
  *
- * <p><b>Common null-safe patterns:</b></p>
- * <ul>
- *   <li>Returning empty collections instead of {@code null}.</li>
- *   <li>Using default values when {@code null} is provided.</li>
- *   <li>Gracefully skipping operations on {@code null} inputs.</li>
- *   <li>Implementing the Null Object pattern to represent absent values.</li>
- * </ul>
- *
- * <p><b>Framework usage:</b> abacus applies this marker liberally on the array and collection
- * helpers in {@code com.landawn.abacus.util.Array} and {@code CommonUtil}, where the convention
- * is that a {@code null} input is treated as an empty input (e.g., {@code N.size((List<?>) null) == 0},
- * {@code N.len((String) null) == 0}). It is the converse of {@link NotNull}: {@code @NotNull}
- * forbids {@code null}, {@code @NullSafe} explicitly tolerates it.</p>
+ * <p>This marker concerns inputs. The result may itself be {@code null}, as in the
+ * {@code trim} example below. Use {@link NotNull} or {@link MayReturnNull} on a method
+ * to document its return value.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * public class StringUtils {
  *     @NullSafe
+ *     @MayReturnNull
  *     public static String trim(@NullSafe String input) {
- *         return input == null ? "" : input.trim();
+ *         return input == null ? null : input.trim();
  *     }
  *
  *     @NullSafe

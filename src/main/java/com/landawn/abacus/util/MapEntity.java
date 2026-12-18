@@ -18,7 +18,6 @@ package com.landawn.abacus.util;
 
 import java.io.Serial;
 import java.io.Serializable;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -113,7 +112,7 @@ public final class MapEntity implements Serializable {
         this.entityName = entityName == null ? Strings.EMPTY : entityName;
         this.values = N.newHashMap(properties.size());
 
-        set(properties);
+        copyProperties(properties, values);
     }
 
     /**
@@ -131,21 +130,8 @@ public final class MapEntity implements Serializable {
         return entityName;
     }
 
-    /**
-     * Returns the key under which {@code propName} is stored: its simple name when it is qualified by this entity's
-     * name ({@code "Account.id"} for entity {@code "Account"}), otherwise {@code propName} itself.
-     *
-     * <p>Bug fix: with an empty entity name, a single-segment name with a leading dot ({@code ".id"}) is shortened
-     * to {@code "id"}, as it always was. {@link NameUtil#isCanonicalName(String, String)} no longer accepts an empty
-     * parent, so {@code new MapEntity("").set(".id", 1)} had started storing the key {@code ".id"}, and
-     * {@code get("id")} returned {@code null}. {@link Seid} keeps the same rule.</p>
-     */
     private String toSimplePropName(final String propName) {
-        if (entityName.isEmpty()) {
-            return !propName.isEmpty() && propName.charAt(0) == SK._PERIOD && propName.indexOf(SK._PERIOD, 1) < 0 ? NameUtil.getSimpleName(propName) : propName;
-        }
-
-        return NameUtil.isCanonicalName(entityName, propName) ? NameUtil.getSimpleName(propName) : propName;
+        return NameUtil.simplePropertyName(entityName, propName);
     }
 
     /**
@@ -201,7 +187,7 @@ public final class MapEntity implements Serializable {
      * @throws IllegalArgumentException if {@code propName} is {@code null},
      *         or if {@code targetType} is {@code null}
      * @throws RuntimeException if the stored value cannot be converted to {@code targetType}; the concrete type
-     *         is whatever {@link N#convert(Object, Class)} raises for that target type, and it is frequently not
+     *         is whatever {@link N#convert(Object, Class) N.convert(Object, Class)} raises for that target type, and it is frequently not
      *         an {@link IllegalArgumentException}. For a stored {@code "abc"}, {@code int.class} raises
      *         {@link NumberFormatException}; {@code java.util.Date.class}, {@code UUID.class} and an
      *         {@code enum} raise {@link IllegalArgumentException}; {@code LocalDate.class} raises
@@ -236,7 +222,7 @@ public final class MapEntity implements Serializable {
      * @return this MapEntity instance for method chaining
      * @throws IllegalArgumentException if {@code propName} is {@code null}
      */
-    public MapEntity set(String propName, final Object propValue) throws IllegalArgumentException {
+    public MapEntity set(final String propName, final Object propValue) throws IllegalArgumentException {
         N.checkArgNotNull(propName, cs.propName);
 
         values.put(toSimplePropName(propName), propValue);
@@ -258,11 +244,8 @@ public final class MapEntity implements Serializable {
      * user.set(props);
      * }</pre>
      *
-     * <p>{@code nameValues} should be a map of its own. Passing a live view of this entity's {@link #props()} (for
-     * example an unmodifiable wrapper), or {@code props()} itself after canonical names were written into it directly,
-     * is not supported: the entries are read while properties are being written, so a value may be read after it was
-     * overwritten, or a {@code ConcurrentModificationException} may be thrown after some properties were set. Pass a
-     * copy instead.</p>
+     * <p>Names are normalized in iteration order. If multiple names refer to the same property, the last
+     * value wins. A live view of {@link #props()} is accepted. Invalid names leave the entity unchanged.</p>
      *
      * @param nameValues a map of property names to values
      * @throws IllegalArgumentException if {@code nameValues} is {@code null} or contains a {@code null} property name
@@ -271,17 +254,16 @@ public final class MapEntity implements Serializable {
     public void set(final Map<String, Object> nameValues) throws IllegalArgumentException {
         N.checkArgNotNull(nameValues, cs.nameValues);
 
-        if (nameValues == values) {
-            // Snapshot when passed props() so canonical-key normalization cannot mutate values mid-iteration.
-            // Deliberately no more than that: the snapshot holds live entries, and a view of props() is not
-            // recognized here. Those inputs are documented as unsupported.
-            for (final Map.Entry<String, Object> entry : new ArrayList<>(nameValues.entrySet())) {
-                set(entry.getKey(), entry.getValue());
-            }
-        } else {
-            for (final Map.Entry<String, Object> entry : nameValues.entrySet()) {
-                set(entry.getKey(), entry.getValue());
-            }
+        // A view may alias values even when the maps differ by identity. Snapshot normalized
+        // mappings before writing so a later entry cannot be overwritten before it is read.
+        final Map<String, Object> updates = N.newHashMap(nameValues.size());
+        copyProperties(nameValues, updates);
+        values.putAll(updates);
+    }
+
+    private void copyProperties(final Map<String, Object> source, final Map<String, Object> target) {
+        for (final Map.Entry<String, Object> entry : source.entrySet()) {
+            target.put(toSimplePropName(N.checkArgNotNull(entry.getKey(), cs.propName)), entry.getValue());
         }
     }
 
@@ -302,11 +284,9 @@ public final class MapEntity implements Serializable {
      */
     @SuppressWarnings("UnusedReturnValue")
     @MayReturnNull
-    public Object remove(String propName) throws IllegalArgumentException {
+    public Object remove(final String propName) throws IllegalArgumentException {
         N.checkArgNotNull(propName, cs.propName);
 
-        // No isEmpty() short-circuit: it let a null propName return quietly from an empty entity while the
-        // same call failed once any property was set. Every accessor validates the property name.
         return values.remove(toSimplePropName(propName));
     }
 
@@ -321,16 +301,28 @@ public final class MapEntity implements Serializable {
      * user.removeAll(Arrays.asList("temp1", "temp2"));
      * }</pre>
      *
+     * <p>Names are removed in iteration order. If a name is null, earlier removals are retained.
+     * A live view such as {@link #keySet()} is supported. Repeated names from
+     * {@link java.util.Collections#nCopies(int, Object)} and {@link Multiset} are handled without
+     * allocating a snapshot entry for every occurrence.</p>
+     *
      * @param propNames a collection of property names to remove
      * @throws IllegalArgumentException if {@code propNames} is {@code null} or contains a {@code null} property name
+     * @throws IllegalStateException if the total occurrences of a multiset exceed the array snapshot limit
      * @see #remove(String)
      */
     public void removeAll(final Collection<String> propNames) throws IllegalArgumentException { // NOSONAR
         N.checkArgNotNull(propNames, cs.propNames);
 
-        // Snapshot first because removing from values invalidates a backed view such as values.keySet().
-        for (final String propName : new ArrayList<>(propNames)) {
-            remove(propName);
+        final Collection<String> source = N.occurrenceSource(propNames);
+        if (source instanceof Multiset<String> multiset) {
+            // Preserve the original snapshot size check before removing any properties.
+            multiset.checkedArraySize();
+        }
+
+        // Snapshot before mutating a backed view. Removing the same key again has no effect.
+        for (final Object propName : N.setElements(source).toArray()) {
+            remove((String) propName);
         }
     }
 
@@ -354,13 +346,12 @@ public final class MapEntity implements Serializable {
     public boolean containsKey(final String propName) throws IllegalArgumentException {
         N.checkArgNotNull(propName, cs.propName);
 
-        // See remove(String): the isEmpty() short-circuit made a null propName state-dependent.
         return values.containsKey(toSimplePropName(propName));
     }
 
     /**
      * Returns a set of all property names that have been set in this entity.
-     * The returned set contains simple property names (without entity name prefix).
+     * It contains the stored names, including any literal keys inserted through {@link #props()}.
      *
      * <p>The returned set is backed by the internal map, so changes to the entity
      * are reflected in the set, and removals from the set remove the corresponding
@@ -407,7 +398,9 @@ public final class MapEntity implements Serializable {
     /**
      * Returns the underlying map containing all properties.
      * The returned map is the actual internal storage, so modifications to it
-     * will affect this MapEntity.
+     * will affect this MapEntity. Direct writes bypass name validation and normalization.
+     * For example, a literal key {@code User.id} added here is distinct from {@code id},
+     * even when the entity name is {@code User}. Use {@link #set(String, Object)} for canonical names.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -529,8 +522,8 @@ public final class MapEntity implements Serializable {
 
     /**
      * Returns a string representation of this MapEntity.
-     * The string representation is the same as the string representation
-     * of the underlying properties map.
+     * Uses the format of the underlying properties map. A property that refers directly to this
+     * entity is rendered as {@code (this MapEntity)}. Indirect cycles are not detected.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -543,7 +536,22 @@ public final class MapEntity implements Serializable {
      */
     @Override
     public String toString() {
-        return values.toString();
+        if (values.isEmpty()) {
+            return "{}";
+        }
+
+        // Map.toString() recognizes a reference to the map itself, but cannot recognize its owner.
+        final StringBuilder result = new StringBuilder("{");
+        for (final Map.Entry<String, Object> entry : values.entrySet()) {
+            if (result.length() > 1) {
+                result.append(", ");
+            }
+
+            final Object value = entry.getValue();
+            result.append(entry.getKey()).append('=').append(value == this ? "(this MapEntity)" : value == values ? "(this Map)" : value);
+        }
+
+        return result.append('}').toString();
     }
 
     /**

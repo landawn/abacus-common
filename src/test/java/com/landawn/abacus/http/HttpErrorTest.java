@@ -1,6 +1,8 @@
 package com.landawn.abacus.http;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doReturn;
@@ -35,6 +37,69 @@ import com.landawn.abacus.exception.HttpResponseException;
 import com.landawn.abacus.exception.UncheckedIOException;
 
 public class HttpErrorTest extends TestBase {
+    @Test
+    public void cleanupRequiresAPrimaryFailureBeforeConsumingTheResource() {
+        final AtomicInteger closes = new AtomicInteger();
+        assertThrows(IllegalArgumentException.class, () -> HttpUtil.closeOnFailure(closes::incrementAndGet, null));
+        assertEquals(0, closes.get());
+    }
+
+    @Test
+    public void failedResponseSetupDisconnectsAndPreservesTheOpeningCause() throws Exception {
+        final Fixture fixture = fixture(200, null, false);
+        final IOException opening = new IOException("no status line");
+        final IllegalStateException disconnect = new IllegalStateException("disconnect");
+        when(fixture.connection.getResponseCode()).thenThrow(opening);
+        org.mockito.Mockito.doThrow(disconnect).when(fixture.connection).disconnect();
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, () -> fixture.client.get(String.class));
+        assertSame(opening, thrown.getCause());
+        assertEquals(List.of(disconnect), List.of(opening.getSuppressed()));
+        verify(fixture.connection).disconnect();
+        assertEquals(0, fixture.active.get());
+    }
+
+    @Test
+    public void optionalReasonPhraseCannotMaskTheStatusOrPreventReadingAnErrorBody() throws Exception {
+        final TrackingInput input = new TrackingInput("temporary".getBytes(StandardCharsets.UTF_8));
+        final Fixture fixture = fixture(503, input, false);
+        final IOException reason = new IOException("reason unavailable");
+        when(fixture.connection.getResponseMessage()).thenThrow(reason);
+
+        final HttpResponseException error = assertThrows(HttpResponseException.class, () -> fixture.client.get(String.class));
+        assertEquals(503, error.statusCode());
+        assertNull(error.responseMessage());
+        assertEquals("temporary", error.responseBody());
+        assertEquals(List.of(reason), List.of(error.getSuppressed()));
+        assertTrue(input.closed);
+        assertEquals(0, fixture.active.get());
+    }
+
+    @Test
+    public void readAndCloseFailuresStaySecondaryToTheStatus() throws Exception {
+        final IOException read = new IOException("body");
+        final AssertionError cleanup = new AssertionError("close");
+        final AtomicInteger closes = new AtomicInteger();
+        final Fixture fixture = fixture(422, new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw read;
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+                throw cleanup;
+            }
+        }, false);
+
+        final HttpResponseException error = assertThrows(HttpResponseException.class, () -> fixture.client.get(String.class));
+        assertEquals(422, error.statusCode());
+        assertEquals(List.of(read, cleanup), List.of(error.getSuppressed()));
+        assertEquals(1, closes.get());
+        assertEquals(0, fixture.active.get());
+    }
+
     @Test
     public void testMissingErrorStreamPreservesStatusAndHeaders() throws Exception {
         final Fixture fixture = fixture(404, null, false);

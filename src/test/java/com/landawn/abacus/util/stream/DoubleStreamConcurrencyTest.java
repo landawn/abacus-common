@@ -1,14 +1,9 @@
 package com.landawn.abacus.util.stream;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-
-import com.landawn.abacus.util.Duration;
 
 /** DoubleStream concurrency contracts. */
 public class DoubleStreamConcurrencyTest extends DoubleStreamTestSupport {

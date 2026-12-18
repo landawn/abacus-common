@@ -18,7 +18,8 @@ import java.io.IOException;
 import java.util.Objects;
 
 /**
- * Type handler for {@link StringBuffer} objects, providing conversion between StringBuffer and its string representation.
+ * Converts between text and mutable {@link StringBuffer} instances.
+ * Converting a character sequence produces an independent copy.
  */
 public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
 
@@ -36,15 +37,9 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
     }
 
     /**
-     * Returns the Class object representing the StringBuffer type.
+     * Returns the Java class handled by this type.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<StringBuffer> type = TypeFactory.getType(StringBuffer.class);
-     * Class<StringBuffer> clazz = type.javaType();   // Returns StringBuffer.class
-     * }</pre>
-     *
-     * @return the Class object for StringBuffer.class
+     * @return {@code StringBuffer.class}
      */
     @Override
     public Class<StringBuffer> javaType() {
@@ -52,21 +47,7 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
     }
 
     /**
-     * Converts a StringBuffer object to its string representation.
-     * This method returns the string content of the StringBuffer.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<StringBuffer> type = TypeFactory.getType(StringBuffer.class);
-     * StringBuffer sb = new StringBuffer("Hello World");
-     * String str = type.stringOf(sb);   // Returns "Hello World"
-     * }</pre>
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Captures the current contents as a string.
      *
      * @param x the StringBuffer object to convert
      * @return the string representation of the StringBuffer's content, or {@code null} if x is null
@@ -79,18 +60,7 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
     }
 
     /**
-     * Creates a StringBuffer object from its string representation.
-     * This method creates a new StringBuffer containing the provided string.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<StringBuffer> type = TypeFactory.getType(StringBuffer.class);
-     * StringBuffer sb = type.valueOf("Hello World");   // Creates StringBuffer with "Hello World"
-     * }</pre>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type ({@code null} yields {@code null}, while {@code ""} yields an empty {@code StringBuffer}).
-     * Strings produced by {@link Object#toString()} on arbitrary types are not guaranteed to be parseable in this way.</p>
+     * Creates a mutable copy of the supplied string, preserving empty text.
      *
      * @param str the string to convert to a StringBuffer
      * @return a new StringBuffer containing the string content, or {@code null} if str is null
@@ -102,6 +72,11 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
         return str == null ? null : new StringBuffer(str);
     }
 
+    /**
+     * Copies a character range directly into a new {@code StringBuffer}.
+     *
+     * @return a new sequence containing the requested characters, or {@code null} for a null array
+     */
     @Override
     public StringBuffer valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException {
         if (cbuf == null) {
@@ -112,6 +87,11 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
         return new StringBuffer(length).append(cbuf, offset, length);
     }
 
+    /**
+     * Copies a character sequence directly. Other values use their runtime string representation.
+     *
+     * @return a new sequence, or {@code null} for a null input or null representation
+     */
     @Override
     public StringBuffer valueOf(final Object obj) {
         if (obj == null) {
@@ -123,6 +103,7 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
         return super.valueOf(obj);
     }
 
+    /** Appends the sequence directly, or the literal {@code null} for a null reference. */
     @Override
     public void appendTo(final Appendable appendable, final StringBuffer x) throws NullPointerException, IOException {
         appendable.append(x == null ? NULL_STRING : x);

@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +20,95 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.stream.EntryStream;
 
 public class PrefixSearchTableTest extends TestBase {
+
+    @Test
+    void compactQueriesNeedOnlyStorageForTheirMatchingPrefixes() throws Exception {
+        final var table = PrefixSearchTable.<String, Integer> builder().add(List.of("a"), 1).add(List.of("a", "a"), 2).build();
+        final List<String> key = Collections.nCopies(Integer.MAX_VALUE, "a");
+
+        for (final List<String> query : List.of(key, ImmutableList.copyOf(key).reversed())) {
+            assertEquals(2, table.get(query).get());
+            final List<Map.Entry<List<String>, Integer>> matches = table.getAll(query).toList();
+            assertEquals(List.of(Map.entry(List.of("a"), 1), Map.entry(List.of("a", "a"), 2)), matches);
+            assertThrows(UnsupportedOperationException.class, () -> matches.get(0).getKey().set(0, "b"));
+
+            try (var out = new java.io.ObjectOutputStream(new java.io.ByteArrayOutputStream())) {
+                out.writeObject(matches.get(1));
+            }
+        }
+
+        final List<String> nulls = Collections.nCopies(Integer.MAX_VALUE, null);
+        assertThrows(NullPointerException.class, () -> table.get(nulls));
+        assertThrows(NullPointerException.class, () -> table.getAll(nulls));
+        assertThrows(NullPointerException.class, () -> table.toBuilder().add(nulls, null));
+        assertThrows(IllegalArgumentException.class, () -> table.get(Collections.nCopies(0, null)));
+    }
+
+    @Test
+    void branchingAPathPreservesEarlierCopiesAndLaterSiblings() {
+        final var builder = PrefixSearchTable.<String, Integer> builder().add(List.of("a", "b", "c", "d"), 1);
+        final var first = builder.build();
+        final var second = builder.add(List.of("a", "b", "c", "e"), 2).add(List.of("a", "b"), 3).build();
+        final var third = second.toBuilder().add(List.of("a", "z"), 4).add(List.of("a", "b", "c", "f"), 5).build();
+
+        assertTrue(first.get(List.of("a", "b", "c", "e")).isEmpty());
+        assertEquals(1, first.get(List.of("a", "b", "c", "d")).get());
+        assertEquals(2, second.get(List.of("a", "b", "c", "e")).get());
+        assertEquals(3, second.get(List.of("a", "b", "c", "f")).get());
+        assertTrue(second.get(List.of("a", "z")).isEmpty());
+        assertEquals(4, third.get(List.of("a", "z")).get());
+        assertEquals(5, third.get(List.of("a", "b", "c", "f")).get());
+    }
+
+    @Test
+    void extendingLeavesInOriginalAndCopiedBuildersKeepsSnapshotsIndependent() {
+        final PrefixSearchTable.Builder<Integer, String> builder = PrefixSearchTable.builder();
+        builder.add(List.of(0), "root");
+        for (int i = 1; i <= 1000; i++) {
+            builder.add(List.of(1, i), "child" + i);
+        }
+
+        final PrefixSearchTable<Integer, String> original = builder.build();
+        final PrefixSearchTable<Integer, String> copy = original.toBuilder().add(List.of(0, 2), "copy").add(List.of(1, 5, 2), "nested").build();
+        final PrefixSearchTable<Integer, String> extended = builder.add(List.of(0, 2), "other").build();
+
+        assertEquals("root", original.get(List.of(0, 2)).get());
+        assertEquals("other", extended.get(List.of(0, 2)).get());
+        assertEquals("copy", copy.get(List.of(0, 2)).get());
+        assertEquals("nested", copy.get(List.of(1, 5, 2)).get());
+        assertEquals("child5", original.get(List.of(1, 5, 2)).get());
+        assertEquals("child1000", copy.get(List.of(1, 1000)).get());
+    }
+
+    @Test
+    void renderingEvaluatesEachKeyImmediatelyBeforeItsValue() {
+        final List<String> calls = new ArrayList<>();
+        class Part {
+            private final String text;
+
+            Part(final String text) {
+                this.text = text;
+            }
+
+            @Override
+            public String toString() {
+                calls.add(text);
+                return text;
+            }
+        }
+
+        final PrefixSearchTable<Part, Part> table = PrefixSearchTable.<Part, Part> builder()
+                .add(List.of(new Part("a")), new Part("1"))
+                .add(List.of(new Part("b")), new Part("2"))
+                .build();
+        calls.clear();
+        final String rendered = table.toString();
+        // Map iteration order is unspecified. Conversion order should agree with the displayed order.
+        final boolean aFirst = rendered.startsWith("{a=");
+        assertEquals(aFirst ? List.of("a", "1", "b", "2") : List.of("b", "2", "a", "1"), calls);
+        assertEquals(aFirst ? "{a=Node[value=1, children={}], b=Node[value=2, children={}]}" : "{b=Node[value=2, children={}], a=Node[value=1, children={}]}",
+                rendered);
+    }
 
     // ===== get(List) =====
 
@@ -300,6 +390,32 @@ public class PrefixSearchTableTest extends TestBase {
         assertTrue(it.hasNext());
         it.next();
         assertThrows(java.util.NoSuchElementException.class, it::next);
+    }
+
+    @Test
+    public void getAllHandlesRepeatedLookaheadAndAFullMatchWithChildren() throws Exception {
+        final PrefixSearchTable<String, String> table = PrefixSearchTable.<String, String> builder()
+                .add(List.of("a"), "one")
+                .add(List.of("a", "b", "c"), "three")
+                .add(List.of("a", "b", "c", "d"), "four")
+                .build();
+        final List<String> query = new ArrayList<>(List.of("a", "b", "c"));
+        final var matches = table.getAll(query).iterator();
+        query.clear();
+
+        assertTrue(matches.hasNext());
+        assertTrue(matches.hasNext());
+        assertEquals(Map.entry(List.of("a"), "one"), matches.next());
+        assertTrue(matches.hasNext());
+        assertTrue(matches.hasNext());
+        final var last = matches.next();
+        assertEquals(Map.entry(List.of("a", "b", "c"), "three"), last);
+        assertThrows(UnsupportedOperationException.class, () -> last.getKey().clear());
+        assertThrows(java.util.NoSuchElementException.class, matches::next);
+        assertThrows(java.util.NoSuchElementException.class, matches::next);
+        try (java.io.ObjectOutputStream out = new java.io.ObjectOutputStream(new java.io.ByteArrayOutputStream())) {
+            out.writeObject(last);
+        }
     }
 
     @Test

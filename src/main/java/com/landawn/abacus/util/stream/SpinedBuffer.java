@@ -36,12 +36,10 @@ import com.landawn.abacus.util.cs;
 
 /**
  * A dynamically growing append-only buffer that uses a spine-and-chunk layout instead of a single
- * resizable backing array. The first chunk has size {@code initialCapacity}; each subsequent chunk is twice as large
- * as the one before it until a chunk reaches half of the 65,536-element cap, after which every chunk has exactly
- * 65,536 elements (also when the first chunk is larger than the cap). The chunks are tracked by a spine (an array of
- * chunk arrays) which itself grows by
- * doubling its number of chunk slots. This avoids the O(n) copy cost of a doubling {@code ArrayList}-style buffer while
- * keeping appends and sequential iteration cheap. There is no random access by index; elements are read through
+ * resizable backing array. A positive initial capacity allocates the first chunk immediately. Otherwise the
+ * first append allocates the default chunk. Each subsequent chunk is twice the size of the previous one,
+ * capped at 65,536 elements. The spine (an array of chunk arrays) doubles its number of slots when full.
+ * Growth copies only chunk references. There is no random access by index. Elements are read through
  * {@link #iterator()} or {@link #toArray()}.
  *
  * <p>It implements {@link Consumer} so it can be passed directly as the accumulator for stream
@@ -353,6 +351,11 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
             }
 
             return ret;
+        }
+
+        @Override
+        long remainingForCount() {
+            return end - cursor;
         }
 
         @Override
@@ -701,6 +704,11 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
             }
 
             @Override
+            long remainingForCount() {
+                return end - cursor;
+            }
+
+            @Override
             boolean supportsFailureAtomicAdvance() {
                 return true;
             }
@@ -1000,6 +1008,11 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
             }
 
             @Override
+            long remainingForCount() {
+                return end - cursor;
+            }
+
+            @Override
             boolean supportsFailureAtomicAdvance() {
                 return true;
             }
@@ -1296,6 +1309,11 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
                 }
 
                 return ret;
+            }
+
+            @Override
+            long remainingForCount() {
+                return end - cursor;
             }
 
             @Override

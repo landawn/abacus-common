@@ -15,8 +15,8 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
-import java.util.Map.Entry;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -323,7 +323,25 @@ public class EntryStreamMappingTest extends EntryStreamTestSupport {
         }).first().orElseThrow();
 
         assertEquals(g095Entry("b", 20), first);
-        assertEquals(Arrays.asList("getKey:a", "getValue:1", "map:a=1", "getKey:b", "getValue:2", "map:b=2", "iterator", "next:20", "getKey:b"), log);
+        assertEquals(Arrays.asList("getKey:a", "getValue:1", "map:a=1", "getKey:b", "getValue:2", "map:b=2", "iterator", "next:20"), log);
+    }
+
+    @Test
+    public void biFunctionMappingsReuseTheEntryComponentsPassedToTheMapper() {
+        final List<String> reads = new ArrayList<>();
+        final Map.Entry<String, Integer> entry = new G095RecordingEntry("a", 1, reads);
+        final List<Map.Entry<String, Integer>> keys = List.of(Map.entry("a", 1), Map.entry("a1", 1));
+        final List<Map.Entry<String, Integer>> values = List.of(Map.entry("a", 1), Map.entry("a", 2));
+
+        assertEquals(keys, EntryStream.ofNullable(entry).flatMapKey((k, v) -> Stream.of(k, k + v)).toList());
+        assertEquals(keys, EntryStream.ofNullable(entry).flatmapKey((k, v) -> List.of(k, k + v)).toList());
+        assertEquals(values, EntryStream.ofNullable(entry).flatMapValue((k, v) -> Stream.of(v, v + 1)).toList());
+        assertEquals(values, EntryStream.ofNullable(entry).flatmapValue((k, v) -> List.of(v, v + 1)).toList());
+        assertEquals(Map.of("a1", 1), EntryStream.ofNullable(entry).mapKeyPartial((k, v) -> Optional.of(k + v)).toMap());
+        assertEquals(Map.of("a", 2), EntryStream.ofNullable(entry).mapValuePartial((k, v) -> Optional.of(v + 1)).toMap());
+
+        assertEquals(6, Collections.frequency(reads, "getKey:a"));
+        assertEquals(6, Collections.frequency(reads, "getValue:1"));
     }
 
     // G095-01: sequential flatmapKey/flatmapValue expand null, empty, singleton and duplicate collections as before

@@ -1485,6 +1485,21 @@ public class IOUtilReview20260925bTest extends TestBase {
     }
 
     @Test
+    public void contentReadsSkipZipDirectoriesWithEitherSeparator() throws IOException {
+        final File files = writeZip("read.zip", "d\\", "nested/", "d\\x.txt", "other.txt");
+        final String first = "payload of d\\x.txt";
+        assertArrayEquals(first.getBytes(StandardCharsets.UTF_8), IOUtil.readAllBytes(files));
+        assertEquals(List.of(first), IOUtil.readAllLines(files));
+
+        final List<String> lines = new ArrayList<>();
+        IOUtil.forEachLine(files, lines::add);
+        assertEquals(List.of(first), lines);
+
+        final File dirs = writeZip("dirs.zip", "d\\", "nested/");
+        assertThrows(UncheckedIOException.class, () -> IOUtil.readAllBytes(dirs));
+    }
+
+    @Test
     public void testC630_backslashTerminatedDirectoryEntriesExtractAsDirectories() throws IOException {
         final File zip1 = writeZip("c630/a.zip", "d\\", "d\\x.txt");
         final File out1 = newDir("c630/out1");
@@ -1812,6 +1827,18 @@ public class IOUtilReview20260925bTest extends TestBase {
         assertEquals(0, IOUtil.toUrls(Collections.<File> emptyList()).size());
         assertEquals(1, IOUtil.toFiles(new URL[] { ok }).length);
         assertEquals(1, IOUtil.toUrls(Arrays.asList(new File("x"))).size());
+    }
+
+    @Test
+    public void lazyFileCollectionsAreValidatedBeforeAllocatingTheirFullSize() {
+        final List<File> files = Collections.nCopies(Integer.MAX_VALUE, null);
+        final List<URL> urls = Collections.nCopies(Integer.MAX_VALUE, null);
+
+        assertEquals("'urls' cannot hold a null element", assertThrows(IllegalArgumentException.class, () -> IOUtil.toFiles(urls)).getMessage());
+        assertEquals("'files' cannot hold a null element", assertThrows(IllegalArgumentException.class, () -> IOUtil.toUrls(files)).getMessage());
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.forEachLine(files, line -> {
+            throw new AssertionError("No lines expected");
+        }));
     }
 
     // ------------------------------------------------------------------------------------------------------------

@@ -15,6 +15,7 @@
 package com.landawn.abacus.type;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -22,7 +23,6 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -83,14 +83,8 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
     }
 
     /**
-     * Converts a boolean array to its string representation.
-     * The format is: [true, false, true] with elements separated by commas.
-     * Returns {@code null} if the input array is {@code null}, or "[]" if the array is empty.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Formats the values in brackets, for example {@code [true, false, true]}.
+     * An empty array produces {@code []}.
      *
      * @param x the boolean array to convert
      * @return the string representation of the array, or {@code null} if input is null
@@ -100,33 +94,18 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
     @MayReturnNull
     @Override
     public String stringOf(final boolean[] x) {
-        if (x == null) {
-            return null; // NOSONAR
-        } else if (x.length == 0) {
-            return STR_FOR_EMPTY_ARRAY;
-        }
-
-        return Strings.join(x, 0, x.length, ELEMENT_SEPARATOR, SK.BRACKET_L, SK.BRACKET_R);
+        return AbstractPrimitiveListType.stringOf(x, N.len(x));
     }
 
     /**
-     * Parses a string representation and creates a boolean array.
-     * Expected format: [true, false, true] or similar boolean value representations.
-     * Returns {@code null} if input is {@code null}, empty, or blank, or an empty array if input is {@code "[]"}.
+     * Parses comma-separated boolean values with optional square brackets.
+     * The accepted spellings and padding rules follow {@link AbstractBooleanType#valueOf(String)}.
+     * Quoted elements are unescaped before conversion.
+     * The unquoted literal {@code null} and empty or blank quoted elements produce {@code false}.
+     * Use {@code Boolean[]} to preserve null elements.
      *
-     * <p>Each element is parsed with the {@code boolean} element type's rule: {@code 1}, {@code y}, {@code Y} and
-     * {@code true} (any case) parse as {@code true}; {@code 0}, {@code -1}, {@code n}, {@code N} and {@code false} (any
-     * case) parse as {@code false}; any other element ({@code 2}, {@code 1.0}, {@code yes}) is rejected. The literal
-     * {@code null} parses as {@code false}, because a primitive array cannot hold {@code null}; this matches the JSON
-     * parser's null-to-default rule for primitive arrays. Use {@code Boolean[]} to preserve {@code null} elements. An
-     * element enclosed in a matching pair of double or single quotes is read by its content, with its escape sequences
-     * decoded, as the JSON parser reads a string token, so {@code "[\"true\", 'Y']"} yields {@code {true, true}}; an empty
-     * or blank quoted element is {@code false}, the default. For example
-     * {@code "[1, null, N, -1]"} yields {@code {true, false, false, false}}, and {@code "[1, 2]"} is rejected.</p>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form produced by
-     * {@code stringOf} back into a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the type's default). Strings produced by {@link Object#toString()} are not
-     * guaranteed to be parseable in this way.</p>
+     * <p>For example, {@code [1, null, N, -1, "Y"]} yields {@code [true, false, false, false, true]}.
+     * The token {@code 2} is rejected.</p>
      *
      * @param str the string to parse
      * @return the parsed boolean array; {@code null} if input is {@code null}, empty, or blank;
@@ -145,27 +124,17 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
             return N.EMPTY_BOOLEAN_ARRAY;
         }
 
-        final String[] strs = split(str);
-        final int len = strs.length;
-
-        if (len == 0) {
+        final ArrayElements elements = new ArrayElements(str);
+        if (elements.size == 0) {
             return N.EMPTY_BOOLEAN_ARRAY;
         }
 
-        final boolean[] a = new boolean[len];
-
-        for (int i = 0; i < len; i++) {
-            // split preserves an element's surrounding quotes: a JSON string token must be read as its unescaped content,
-            // as PrimitiveCharArrayType.valueOf already does and as the JSON parser reads a BooleanList; quoted text never
-            // parsed as true. Unescaping matters now that unrecognized text is rejected: an escaped tab before 1, or an
-            // escaped em space, is padding around 1 or blank text, not letters. The shared jsonElementContent does the
-            // decoding (code review 2026-10-05): the unquoted literal null becomes null and an empty quoted element its
-            // empty content, both of which the element type reads as its default, false, because a primitive element
-            // cannot hold null; the literal null is not boolean text, so the element type would reject it as a token.
-            a[i] = elementType.valueOf(jsonElementContent(strs[i], true));
+        final boolean[] array = new boolean[elements.size];
+        for (int i = 0; i < array.length; i++) {
+            array[i] = elements.nextBoolean(elementType);
         }
 
-        return a;
+        return array;
     }
 
     /**
@@ -187,56 +156,21 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
     }
 
     /**
-     * Appends the string representation of a boolean array to an Appendable.
-     * The format is: [true, false, true] with proper element separation.
-     * Appends "null" if the array is {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
-     * {@code boolean[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
+     * Appends the array in brackets, or the literal {@code null} for a null array.
      *
      * @param appendable the Appendable to write to
      * @param x the boolean array to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * @implNote For non-null arrays, the appended text matches {@link #stringOf(boolean[])}.
      */
     @Override
     public void appendTo(final Appendable appendable, final boolean[] x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    appendable.append(ELEMENT_SEPARATOR);
-                }
-
-                appendable.append(x[i] ? TRUE_STRING : FALSE_STRING);
-            }
-
-            appendable.append(SK._BRACKET_R);
-        }
+        AbstractPrimitiveListType.appendTo(appendable, x, N.len(x));
     }
 
     /**
-     * Writes the character representation of a boolean array to a CharacterWriter.
-     * Uses optimized character arrays for true/false values for better performance.
-     * Writes "null" if the array is {@code null}.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes boolean literals directly to the
-     * {@code CharacterWriter}.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
-     * {@code boolean[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
+     * Writes unquoted boolean literals in brackets, or the literal {@code null} for a null array.
      *
      * @param writer the CharacterWriter to write to
      * @param x the boolean array to write
@@ -246,21 +180,7 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final boolean[] x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            writer.write(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    writer.write(ELEMENT_SEPARATOR);
-                }
-
-                writer.write(x[i] ? TRUE_CHAR_ARRAY : FALSE_CHAR_ARRAY);
-            }
-
-            writer.write(SK._BRACKET_R);
-        }
+        AbstractPrimitiveListType.serializeTo(writer, x, N.len(x));
     }
 
     /**
@@ -272,26 +192,26 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
      * @return a boolean array containing the unboxed values, or {@code null} if input is null
      * @throws ClassCastException if an element is not a {@code Boolean}.
      * @throws NullPointerException if an element is {@code null} and cannot be unboxed.
-     * @throws ArrayIndexOutOfBoundsException if the collection supplies more elements during iteration than the size used to allocate the array.
      */
     @MayReturnNull
     @Override
-    public boolean[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
+    public boolean[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException {
         if (c == null) {
             return null; // NOSONAR
-        } else if (c.isEmpty()) {
-            return N.EMPTY_BOOLEAN_ARRAY;
         }
 
-        final boolean[] a = new boolean[c.size()];
-
+        final int size = c.size();
+        boolean[] a = size == 0 ? N.EMPTY_BOOLEAN_ARRAY : new boolean[size];
         int i = 0;
 
         for (final Object e : c) {
+            if (i == a.length) {
+                a = Arrays.copyOf(a, expandedArrayLength(i));
+            }
             a[i++] = (Boolean) e;
         }
 
-        return a;
+        return i == a.length ? a : Arrays.copyOf(a, i);
     }
 
     /**

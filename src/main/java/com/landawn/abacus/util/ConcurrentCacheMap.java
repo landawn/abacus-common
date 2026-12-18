@@ -61,9 +61,8 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * delegate directly to {@link ConcurrentHashMap}, they do not inherit this map's null-tolerant
  * query/remove behavior: {@code keySet().contains(null)}, {@code keySet().remove(null)} and
  * {@code values().contains(null)} throw {@link NullPointerException}, and {@code keySet().removeAll(c)} may throw it
- * when {@code c} contains {@code null}: {@link ConcurrentHashMap} removes {@code c}'s elements one by one, which throws
- * at the {@code null}, unless no entry has ever been stored (its table is not allocated yet) or {@code c} is a
- * {@link Set} larger than its internal table, where it tests each key with {@code c.contains} instead.</p>
+ * when {@code c} contains {@code null}. The result depends on which collection the backing
+ * view iterates and which it probes for membership.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -204,10 +203,8 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
      * Atomically associates the specified value with the specified key only if the key is
      * not already present.
      *
-     * <p>Unlike the default {@link Map#putIfAbsent(Object, Object)} inherited from
-     * {@link AbstractMap}, this implementation delegates directly to the underlying
-     * {@link ConcurrentHashMap#putIfAbsent(Object, Object)} and is therefore genuinely
-     * atomic and safe for concurrent use as a check-then-insert primitive.</p>
+     * <p>Delegates to {@link ConcurrentHashMap#putIfAbsent(Object, Object)}, which performs
+     * the check and insertion as a single atomic operation.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -517,9 +514,8 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
      * The set is backed directly by the underlying {@link ConcurrentHashMap}, so changes to the map are
      * reflected in the set, and vice versa. Unlike {@link #containsKey(Object)} and {@link #remove(Object)},
      * this view does not accept {@code null} arguments: {@code contains(null)} and {@code remove(null)} throw
-     * {@link NullPointerException}, and {@code removeAll(c)} may throw it when {@code c} contains {@code null} - it does
-     * unless no entry has ever been stored in this map or {@code c} is a {@link Set} larger than the underlying
-     * {@link ConcurrentHashMap}'s internal table (which then tests each key with {@code c.contains}).
+     * {@link NullPointerException}. The view's {@code removeAll(c)} may also throw that exception
+     * if {@code c} contains {@code null}.
      *
      * @return a set view of the keys contained in this map
      * @see ConcurrentHashMap#keySet()
@@ -579,7 +575,8 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
 
     /**
      * Removes all of the mappings from this map.
-     * The map will be empty after this call returns.
+     * Concurrent readers may see only some of the removals. Entries added concurrently
+     * may remain in the map after this call returns.
      */
     @Override
     public void clear() {

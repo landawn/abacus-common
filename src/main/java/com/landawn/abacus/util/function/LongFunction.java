@@ -106,19 +106,8 @@ public interface LongFunction<R> extends Throwables.LongFunction<R, RuntimeExcep
     }
 
     /**
-     * Returns a function that always returns its input argument.
-     *
-     * <p>This identity function is useful in several scenarios:
-     * <ul>
-     *   <li>As a default transformation when no change is needed</li>
-     *   <li>In stream operations where the long values should pass through unchanged</li>
-     *   <li>For testing or as a placeholder in function compositions</li>
-     *   <li>When conditionally applying transformations</li>
-     * </ul>
-     *
-     * <p>Note that this returns a Long object (boxed value), not a primitive long.
-     * For operations that need to maintain primitive types, consider using
-     * {@link java.util.function.LongUnaryOperator} instead.
+     * Returns the shared {@link #BOX} function, which boxes its {@code long} argument without changing its value.
+     * Use {@link LongUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -126,10 +115,10 @@ public interface LongFunction<R> extends Throwables.LongFunction<R, RuntimeExcep
      * Long result = identity.apply(42L);   // Returns 42L (boxed)
      * }</pre>
      *
-     * @return a function that always returns its input argument as a Long object
+     * @return the shared boxing function
      */
     static LongFunction<Long> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

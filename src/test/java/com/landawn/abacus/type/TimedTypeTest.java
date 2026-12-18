@@ -10,7 +10,10 @@ import static org.mockito.ArgumentMatchers.anyChar;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 
+import java.io.FilterReader;
+import java.io.FilterWriter;
 import java.io.IOException;
+import java.io.Reader;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.util.List;
@@ -109,38 +112,50 @@ public class TimedTypeTest extends TestBase {
         assertEquals("null", writer.toString());
     }
 
+    @SuppressWarnings("unchecked")
     @Test
     public void testAppendToPreservesCheckedFailureAndSuppressesCleanupFailure() {
-        final IOException writeFailure = new IOException("write failure");
+        final TimedType<Reader> type = (TimedType<Reader>) createType("Timed<java.io.Reader>");
+        final IOException readFailure = new IOException("read failure");
         final IOException cleanupFailure = new IOException("cleanup failure");
-        final Writer writer = new Writer() {
-            private int writeCount;
-
+        final Reader input = new FilterReader(Reader.nullReader()) {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                // The timestamp is already buffered. Releasing it can fail independently of this read.
+                throw readFailure;
+            }
+        };
+        final Writer writer = new FilterWriter(Writer.nullWriter()) {
             @Override
             public void write(final char[] cbuf, final int off, final int len) throws IOException {
-                if (writeCount++ == 0) {
-                    throw writeFailure;
-                }
-
                 throw cleanupFailure;
             }
+        };
 
-            @Override
-            public void flush() {
-                // no-op
-            }
+        final IOException thrown = assertThrows(IOException.class, () -> type.appendTo(writer, Timed.of(input, 1L)));
 
+        assertSame(readFailure, thrown);
+        assertEquals(1, thrown.getSuppressed().length);
+        assertSame(cleanupFailure, thrown.getSuppressed()[0]);
+    }
+
+    @Test
+    public void testAppendToDoesNotRetryAnIndeterminateWrite() {
+        final IOException writeFailure = new IOException("write failure");
+        final StringBuilder output = new StringBuilder();
+        final Writer writer = new FilterWriter(Writer.nullWriter()) {
             @Override
-            public void close() {
-                // no-op
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                output.append(cbuf[off]);
+                throw writeFailure;
             }
         };
 
         final IOException thrown = assertThrows(IOException.class, () -> timedType.appendTo(writer, Timed.of("test", 1L)));
 
         assertSame(writeFailure, thrown);
-        assertEquals(1, thrown.getSuppressed().length);
-        assertSame(cleanupFailure, thrown.getSuppressed()[0]);
+        assertEquals("[", output.toString());
+        assertEquals(0, thrown.getSuppressed().length);
     }
 
     @Test

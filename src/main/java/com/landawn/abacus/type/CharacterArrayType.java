@@ -22,7 +22,6 @@ import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -67,12 +66,6 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
      *   <li>{@code null} if the input is {@code null}</li>
      * </ul>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code Character[]} to convert; may be {@code null}
      * @return the string representation, or {@code null} if {@code x} is {@code null}
      * @see #valueOf(String)
@@ -81,75 +74,15 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
     @MayReturnNull
     @Override
     public String stringOf(final Character[] x) {
-        if (x == null) {
-            return null; // NOSONAR
-        } else if (x.length == 0) {
-            return STR_FOR_EMPTY_ARRAY;
-        }
-
-        final StringBuilder sb = Objectory.createStringBuilder(calculateBufferSize(x.length, 5));
-
-        try {
-            sb.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    sb.append(ELEMENT_SEPARATOR);
-                }
-
-                if (x[i] == null) {
-                    sb.append(NULL_CHAR_ARRAY);
-                } else {
-                    final char ch = x[i];
-
-                    sb.append(SK.SINGLE_QUOTE);
-
-                    if (isVerbatimEcmaScriptChar(ch)) {
-                        // Same output as the escaping path below, without its per-element String/StringWriter allocations.
-                        sb.append(ch);
-                    } else if (ch > 0x7F) {
-                        // escapeEcmaScript writes a lone char above U+007F (a surrogate half included, as each char is escaped
-                        // on its own) as a backslash, 'u' and four upper-case hex digits: build that text without the
-                        // per-char String, StringWriter and translator chain.
-                        sb.append('\\').append('u');
-
-                        for (int shift = 12; shift >= 0; shift -= 4) {
-                            final int digit = (ch >> shift) & 0xF;
-                            sb.append((char) (digit < 10 ? '0' + digit : 'A' + digit - 10));
-                        }
-                    } else {
-                        sb.append(EscapeUtil.escapeEcmaScript(String.valueOf(ch)));
-                    }
-
-                    sb.append(SK.SINGLE_QUOTE);
-                }
-            }
-
-            sb.append(SK._BRACKET_R);
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
-        }
+        return x == null ? null : stringOfCharacters(null, x, x.length);
     }
 
     /**
-     * Parses a string representation back into a {@code Character[]} array.
-     * The expected format is a bracket-enclosed, comma-separated list as produced by {@link #stringOf}.
-     * Elements may be enclosed in single or double quotes; backslash escape sequences inside quoted
-     * elements are decoded. The literal {@code null} (4 characters) is converted to a {@code null} array element.
-     * Whitespace outside quoted elements is ignored; quote a space character as {@code ' '}.
-     * Brackets containing only whitespace represent an empty array.
-     *
-     * <p>Special cases:</p>
-     * <ul>
-     *   <li>{@code null}, blank, or empty string returns {@code null}</li>
-     *   <li>{@code "[]"} returns an empty array</li>
-     * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * Reads quoted and unquoted characters, including mixed input such as {@code [a, 'b', ","]}.
+     * Outside quotes, structural whitespace is ignored. Inside quotes, escapes are decoded once
+     * and a space character is preserved. A multi-character value represents a decimal UTF-16 code unit.
+     * The literal {@code null} and an empty quoted value produce a null element.
+     * The surrounding square brackets are optional. Brackets containing only whitespace represent an empty array.
      *
      * @param str the string to parse; may be {@code null}
      * @return the parsed {@code Character[]}, or {@code null} if {@code str} is {@code null}, empty, or blank
@@ -168,36 +101,14 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
             return N.EMPTY_CHAR_OBJ_ARRAY;
         }
 
-        final String[] elements = split(str);
-        final int len = elements.length;
-
-        if (len == 0) {
+        final ArrayElements elements = new ArrayElements(str);
+        if (elements.size == 0) {
             return N.EMPTY_CHAR_OBJ_ARRAY;
         }
 
-        final Character[] array = new Character[len];
-
-        for (int i = 0; i < len; i++) {
-            final String element = elements[i];
-
-            if (element.length() == 4 && element.equals(NULL_STRING)) {
-                array[i] = null;
-                continue;
-            }
-
-            if (isQuotedElement(element)) {
-                if (element.length() == 3 && element.charAt(1) != '\\') {
-                    array[i] = element.charAt(1);
-                } else {
-                    final String content = element.substring(1, element.length() - 1);
-
-                    // Unescaping only rewrites backslash sequences, so content without a backslash is already its own unescaped form.
-                    array[i] = elementType.valueOf(content.indexOf('\\') < 0 ? content : EscapeUtil.unescapeEcmaScript(content));
-                }
-                continue;
-            }
-
-            array[i] = elementType.valueOf(element);
+        final Character[] array = new Character[elements.size];
+        for (int i = 0; i < array.length; i++) {
+            array[i] = elements.nextCharacter(elementType);
         }
 
         return array;
@@ -226,72 +137,24 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
      * The output format is a bracket-enclosed, comma-separated list.
      * Null elements are written as {@code null}; {@code non-null} characters are written unquoted.
      * If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the {@link Appendable} to write to
      * @param x          the {@code Character[]} to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Character[] x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    appendable.append(ELEMENT_SEPARATOR);
-                }
-
-                if (x[i] == null) {
-                    appendable.append(NULL_STRING);
-                } else {
-                    appendable.append(x[i]);
-                }
-            }
-
-            appendable.append(SK._BRACKET_R);
-        }
+        appendBoxedElements(appendable, x);
     }
 
     /**
-     * Writes a {@code Character[]} to a {@link CharacterWriter} with optional per-element quotation.
-     * The output format is a bracket-enclosed, comma-separated list.
-     * <ul>
-     *   <li>If {@code config} specifies a non-zero {@code charQuotation}, each {@code non-null} character
-     *       is wrapped in that quote character, and a single quote ({@code '}) is escaped with a
-     *       backslash when using single-quote quotation.</li>
-     *   <li>Null elements are always written as {@code null}, without quotes.</li>
-     *   <li>If {@code x} is {@code null}, the literal {@code null} is written.</li>
-     * </ul>
-     * <p>Non-JSON writers (such as XML and CSV writers, i.e., any {@link CharacterWriter} other than
-     * {@link BufferedJsonWriter}) always use the quoted, escaped array text from {@link #stringOf(Character[])},
-     * independently of {@code charQuotation}, so array delimiters and control characters round-trip.</p>
-     * <p>
-     * This method is specifically designed for JSON/XML/CSV serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying character quotation and escaping according to the supplied serialization
-     * config for {@link BufferedJsonWriter} (a {@code null} config means no surrounding quotation for JSON writers)
-     * and emitting escaped {@link #stringOf(Character[])} text for non-JSON writers. It is the streaming counterpart
-     * of {@code stringOf} and is invoked by the serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON, XML or CSV text (quoted and
-     * escaped), whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without
-     * quoting or escaping.
+     * Writes the characters in brackets. A null array or null element produces the literal {@code null}.
+     * A {@link BufferedJsonWriter} escapes each character for JSON and uses the character quotation
+     * specified in {@code config}. A null configuration or zero quotation disables surrounding quotes.
+     *
+     * <p>XML and CSV writers always escape the text from {@link #stringOf(Character[])} for their output format.
+     * Large arrays are encoded in bounded chunks. The array must remain unchanged during serialization.</p>
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x      the {@code Character[]} to write; may be {@code null}
@@ -304,43 +167,21 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else if (!(writer instanceof BufferedJsonWriter)) {
-            // Non-JSON writers (XML, CSV) must preserve array delimiters and controls until valueOf decodes them.
-            writer.writeCharacter(stringOf(x));
+            writeCharacters(writer, null, x, x.length);
         } else {
             writer.write(SK._BRACKET_L);
 
             final char charQuotation = (config == null) ? SK.CHAR_ZERO : config.getCharQuotation();
 
-            if (charQuotation > 0) {
-                for (int i = 0, len = x.length; i < len; i++) {
-                    if (i > 0) {
-                        writer.write(ELEMENT_SEPARATOR);
-                    }
-
-                    if (x[i] == null) {
-                        writer.write(NULL_CHAR_ARRAY);
-                    } else {
-                        writer.write(charQuotation);
-
-                        if (x[i] == '\'' && charQuotation == '\'') {
-                            writer.write('\\');
-                        }
-
-                        writer.writeCharacter(x[i]);
-                        writer.write(charQuotation);
-                    }
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    writer.write(ELEMENT_SEPARATOR);
                 }
-            } else {
-                for (int i = 0, len = x.length; i < len; i++) {
-                    if (i > 0) {
-                        writer.write(ELEMENT_SEPARATOR);
-                    }
-
-                    if (x[i] == null) {
-                        writer.write(NULL_CHAR_ARRAY);
-                    } else {
-                        writer.writeCharacter(x[i]);
-                    }
+                final Character value = x[i];
+                if (value == null) {
+                    writer.write(NULL_CHAR_ARRAY);
+                } else {
+                    AbstractCharacterType.writeCharacter(writer, value, charQuotation);
                 }
             }
 
@@ -349,7 +190,7 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
     }
 
     /**
-     * Converts a {@code Character[]} to a human-readable string using the standard join utility.
+     * Formats a {@code Character[]} for display.
      * Unlike {@link #stringOf}, elements are written without quote delimiters.
      * The format is a bracket-enclosed, comma-separated list (e.g., {@code [a, b, c]}).
      *
@@ -359,20 +200,6 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
     @MayReturnNull
     @Override
     public String toString(final Character[] x) {
-        if (x == null) {
-            return null; // NOSONAR
-        } else if (x.length == 0) {
-            return STR_FOR_EMPTY_ARRAY;
-        }
-
-        return Strings.join(x, ELEMENT_SEPARATOR, SK.BRACKET_L, SK.BRACKET_R);
-    }
-
-    /**
-     * Returns {@code true} if {@link EscapeUtil#escapeEcmaScript(String)} leaves the specified character unchanged,
-     * i.e. it is in U+0020..U+007F and is none of the single quote, double quote, backslash and slash.
-     */
-    private static boolean isVerbatimEcmaScriptChar(final char ch) {
-        return ch >= ' ' && ch <= 0x7F && ch != '\'' && ch != '"' && ch != '\\' && ch != '/';
+        return boxedArrayText(x, 3);
     }
 }

@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -45,9 +46,9 @@ import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.ShortIterator;
 import com.landawn.abacus.util.Suppliers;
-import com.landawn.abacus.util.stream.StreamBase.LocalRunnable;
-import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u;
+import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.StreamBase.LocalRunnable;
 
 public class ArrayStreamTest extends TestBase {
 
@@ -218,6 +219,53 @@ public class ArrayStreamTest extends TestBase {
         assertIteratorToArrayNullTerminates(Stream.of("a", "b", "c").peek(s -> {
             // no-op
         }), "a", "b", "c");
+    }
+
+    @Test
+    public void boundaryArrayCopyStopsAtTheFirstRejectedValue() {
+        final Number[] source = { -1, 1, 2.5, 3, 4, -2 };
+        for (final boolean first : new boolean[] { true, false }) {
+            final Stream<Number> input = Stream.of(source, 1, 5);
+            try (Stream<Number> mapped = first ? input.mapFirst(n -> n.intValue() * 10) : input.mapLast(n -> n.intValue() * 10)) {
+                final ObjIteratorEx<Number> cursor = mapped.iteratorEx();
+                final Integer[] output = { -1, -1, -1, -1 };
+                assertThrows(ArrayStoreException.class, () -> cursor.toArray(output));
+                assertArrayEquals(new Integer[] { first ? 10 : 1, -1, -1, -1 }, output);
+                assertArrayEquals(new Integer[] { 3, first ? 4 : 40 }, cursor.toArray(new Integer[0]));
+                assertFalse(cursor.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void boundaryBulkReadsRespectTheCurrentCursorAndActualOutputLength() {
+        final Integer[] source = { -1, 1, 2, 3, 4, 5, -1 };
+        for (final boolean count : new boolean[] { true, false }) {
+            final AtomicReference<ObjIteratorEx<Integer>> owner = new AtomicReference<>();
+            try (Stream<Integer> mapped = Stream.of(source, 1, 6).mapFirst(v -> {
+                owner.get().advance(2);
+                return v * 10;
+            })) {
+                final ObjIteratorEx<Integer> cursor = mapped.iteratorEx();
+                owner.set(cursor);
+                if (count) {
+                    assertEquals(3, cursor.count());
+                } else {
+                    // The destination was short before the mapper consumed two values.
+                    final Integer[] output = { -1, -1, -1, -1 };
+                    assertSame(output, cursor.toArray(output));
+                    assertArrayEquals(new Integer[] { 10, 4, 5, null }, output);
+                }
+                assertFalse(cursor.hasNext());
+            }
+        }
+
+        try (Stream<Integer> stream = Stream.of(source, 1, 6).mapLast(v -> v * 10)) {
+            final ObjIteratorEx<Integer> cursor = stream.iteratorEx();
+            cursor.advance(1);
+            assertSame(source, cursor.toArray(source));
+            assertArrayEquals(new Integer[] { 2, 3, 4, 50, null, 5, -1 }, source);
+        }
     }
 
     private static void assertIteratorToArrayNullTerminates(final Stream<String> stream, final String... expected) {
@@ -836,6 +884,240 @@ public class ArrayStreamTest extends TestBase {
         assertEquals(2, splits.size());
         assertEquals(10, splits.get(0).toList().size());
         assertTrue(splits.get(1).toList().isEmpty());
+    }
+
+    @Test
+    public void testWindowAndStepSizesAfterPartialTraversal() {
+        final ObjIteratorEx<Integer> step = Stream.of(integerArray, 1, 9).step(3).iteratorEx();
+        assertEquals(3, step.remainingForCount());
+        assertEquals(2, step.next());
+        step.advance(1);
+        assertEquals(1, step.remainingForCount());
+        assertEquals(8, step.next());
+        assertEquals(0, step.remainingForCount());
+
+        final ObjIteratorEx<List<Integer>> chunks = Stream.of(integerArray, 1, 9).split(3).iteratorEx();
+        assertEquals(3, chunks.remainingForCount());
+        chunks.advance(2);
+        assertEquals(1, chunks.remainingForCount());
+        assertEquals(List.of(8, 9), chunks.next());
+
+        final ObjIteratorEx<List<Integer>> windows = Stream.of(integerArray, 1, 9).sliding(4, 3).iteratorEx();
+        assertEquals(3, windows.remainingForCount());
+        assertEquals(List.of(2, 3, 4, 5), windows.next());
+        assertEquals(2, windows.remainingForCount());
+        windows.advance(1);
+        assertEquals(List.of(8, 9), windows.next());
+        assertEquals(0, windows.remainingForCount());
+        assertEquals(1, Stream.of(integerArray).sliding(Integer.MAX_VALUE, Integer.MAX_VALUE).count());
+        assertEquals(0, Stream.of(integerArray).sliding(3).skip(Long.MAX_VALUE).count());
+    }
+
+    @Test
+    public void testArrayRemainderDoesNotRunCallbacksDuringSizeQuery() {
+        final AtomicInteger calls = new AtomicInteger();
+        final ObjIteratorEx<Integer> dropped = Stream.of(integerArray).dropWhile(i -> {
+            calls.incrementAndGet();
+            return i < 3;
+        }).iteratorEx();
+
+        assertEquals(-1, dropped.remainingForCount());
+        assertEquals(0, calls.get());
+        assertTrue(dropped.hasNext());
+        assertEquals(8, dropped.remainingForCount());
+        assertEquals(3, dropped.next());
+        assertEquals(7, dropped.remainingForCount());
+        assertEquals(3, calls.get());
+
+        final ObjIteratorEx<Integer> mapped = Stream.of(integerArray).mapFirst(i -> -i).iteratorEx();
+        assertEquals(-1, mapped.remainingForCount());
+        assertEquals(-1, mapped.next());
+        assertEquals(9, mapped.remainingForCount());
+
+        try (Stream<Integer> top = Stream.of(integerArray).top(3, Comparator.naturalOrder())) {
+            final ObjIteratorEx<Integer> selected = top.iteratorEx();
+            assertEquals(-1, selected.remainingForCount());
+            assertTrue(selected.hasNext());
+            assertEquals(3, selected.remainingForCount());
+            selected.advance(1);
+            assertEquals(2, selected.remainingForCount());
+            assertEquals(2, selected.count());
+            assertEquals(0, selected.remainingForCount());
+        }
+    }
+
+    @Test
+    public void testFlatMapCountSkipsOnlyWindowsWithoutUserCallbacks() {
+        final AtomicInteger closed = new AtomicInteger();
+        assertEquals(8, Stream.just(1).flatMap(ignored -> Stream.of(integerArray).sliding(3).onClose(closed::incrementAndGet)).count());
+        assertEquals(1, closed.get());
+
+        final AtomicInteger created = new AtomicInteger();
+        final IntFunction<List<Integer>> supplier = size -> {
+            created.incrementAndGet();
+            return new ArrayList<>(size);
+        };
+        assertEquals(4, Stream.just(1).flatMap(ignored -> Stream.of(integerArray).split(3, supplier)).count());
+        assertEquals(4, created.get());
+
+        final AtomicInteger processed = new AtomicInteger();
+        assertEquals(5, Stream.just(1).flatMap(ignored -> Stream.of(integerArray).sliding(3, 2, Collectors.mapping(i -> {
+            processed.incrementAndGet();
+            return i;
+        }, Collectors.toList()))).count());
+        assertEquals(14, processed.get());
+    }
+
+    @Test
+    public void testOverlappingArrayWindowsKeepIndependentMutableStorage() {
+        final Integer[] values = new Integer[520];
+        Arrays.setAll(values, i -> i);
+        final List<List<Integer>> windows = Stream.of(values, 1, 519).sliding(300, 200).toList();
+        assertEquals(List.of(300, 300, 118), windows.stream().map(List::size).toList());
+        windows.get(0).set(200, -1);
+        windows.get(1).add(-2);
+        values[401] = -3;
+        assertEquals(201, windows.get(1).get(0));
+        assertEquals(401, windows.get(2).get(0));
+        assertEquals(518, windows.get(2).get(117));
+        assertEquals(201, values[201]);
+    }
+
+    @Test
+    public void collectionCallbacksCannotReadAnUnfinishedWindow() {
+        for (final boolean array : new boolean[] { true, false }) {
+            for (final boolean sliding : new boolean[] { false, true }) {
+                final WindowProbe probe = new WindowProbe();
+                final java.util.stream.Collector<Integer, List<Integer>, List<Integer>> collector = java.util.stream.Collector.of(() -> {
+                    probe.check();
+                    return new ArrayList<>();
+                }, (values, value) -> {
+                    probe.check();
+                    values.add(value);
+                }, (left, right) -> {
+                    left.addAll(right);
+                    return left;
+                }, values -> {
+                    // A completed window is committed before its finisher runs.
+                    if (values.get(0) == 0) {
+                        probe.nested = probe.output.next();
+                    }
+                    return values;
+                });
+
+                final Stream<Integer> input = array ? Stream.of(0, 1, 2, 3) : Stream.of(List.of(0, 1, 2, 3).iterator());
+                try (Stream<List<Integer>> result = sliding ? input.sliding(2, 1, collector) : input.split(2, collector)) {
+                    probe.output = result.iteratorEx();
+                    assertEquals(List.of(0, 1), probe.output.next());
+                    assertEquals(sliding ? List.of(1, 2) : List.of(2, 3), probe.nested);
+                    if (sliding) {
+                        assertEquals(List.of(2, 3), probe.output.next());
+                    }
+                    assertFalse(probe.output.hasNext());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void arrayWindowRetryRestartsAtTheSameElementAfterRecursiveSupplierFailure() {
+        for (final boolean sliding : new boolean[] { false, true }) {
+            final WindowProbe probe = new WindowProbe();
+            final AtomicBoolean fail = new AtomicBoolean(true);
+            final IntFunction<List<Integer>> supplier = size -> {
+                if (fail.getAndSet(false)) {
+                    probe.output.count();
+                }
+                probe.check();
+                return new ArrayList<>(size);
+            };
+
+            try (Stream<List<Integer>> result = sliding ? Stream.of(0, 1, 2, 3).sliding(2, 1, supplier) : Stream.of(0, 1, 2, 3).split(2, supplier)) {
+                probe.output = result.iteratorEx();
+                assertThrows(IllegalStateException.class, probe.output::next);
+                assertEquals(List.of(0, 1), probe.output.next());
+                assertEquals(sliding ? 2 : 1, probe.output.count());
+            }
+        }
+    }
+
+    @Test
+    public void predicateGroupsRejectNestedReadsWithoutRetestingTheBoundary() {
+        for (final boolean array : new boolean[] { true, false }) {
+            for (int variant = 0; variant < 3; variant++) {
+                final WindowProbe probe = new WindowProbe();
+                final List<Integer> tested = new ArrayList<>();
+                final java.util.function.Predicate<Integer> predicate = value -> {
+                    probe.check();
+                    tested.add(value);
+                    return value < 2;
+                };
+                final Stream<Integer> input = array ? Stream.of(0, 1, 2, 3) : Stream.of(List.of(0, 1, 2, 3).iterator());
+                try (Stream<List<Integer>> result = switch (variant) {
+                    case 0 -> input.split(predicate);
+                    case 1 -> input.split(predicate, () -> {
+                        probe.check();
+                        return new ArrayList<>();
+                    });
+                    default -> input.split(predicate, Collectors.mapping(value -> {
+                        probe.check();
+                        return value;
+                    }, Collectors.toList()));
+                }) {
+                    probe.output = result.iteratorEx();
+                    assertEquals(List.of(List.of(0, 1), List.of(2, 3)), probe.output.toList());
+                    assertEquals(List.of(0, 1, 2, 3), tested);
+                }
+            }
+        }
+    }
+
+    private static final class WindowProbe {
+        private ObjIteratorEx<List<Integer>> output;
+        private List<Integer> nested;
+        private boolean checking;
+
+        void check() {
+            if (!checking) {
+                checking = true;
+                try {
+                    assertThrows(IllegalStateException.class, output::hasNext);
+                    assertThrows(IllegalStateException.class, output::next);
+                    assertThrows(IllegalStateException.class, () -> output.advance(1));
+                    assertThrows(IllegalStateException.class, output::count);
+                } finally {
+                    checking = false;
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testArrayWindowsRetryAccumulatorButMovePastFailedFinisher() {
+        final AtomicBoolean failAdd = new AtomicBoolean(true);
+        final AtomicBoolean failFinish = new AtomicBoolean(true);
+        final java.util.stream.Collector<Integer, List<Integer>, List<Integer>> collector = java.util.stream.Collector.of(ArrayList::new, (list, value) -> {
+            if (value == 2 && failAdd.getAndSet(false)) {
+                throw new IllegalArgumentException("accumulate");
+            }
+            list.add(value);
+        }, (first, second) -> {
+            first.addAll(second);
+            return first;
+        }, list -> {
+            if (failFinish.getAndSet(false)) {
+                assertEquals(List.of(1, 2, 3), list);
+                throw new IllegalStateException("finish");
+            }
+            return list;
+        });
+
+        final ObjIteratorEx<List<Integer>> it = Stream.of(integerArray).sliding(3, 2, collector).iteratorEx();
+        assertThrows(IllegalArgumentException.class, it::next);
+        assertThrows(IllegalStateException.class, it::next);
+        assertEquals(List.of(3, 4, 5), it.next());
+        assertEquals(3, it.count());
+        assertFalse(it.hasNext());
     }
 
     @Test
@@ -2071,11 +2353,9 @@ public class ArrayStreamTest extends TestBase {
                 final G112IteratingList<String> iteratingList = Stream.of(source).skip(from).limit(length).toCollection(G112IteratingList::new);
                 assertEquals(expected, iteratingList, msg);
 
-                // elements already in the target are kept, new ones are appended
-                final List<String> prefilled = Stream.of(source).skip(from).limit(length).toCollection(() -> new ArrayList<>(Arrays.asList("p", null)));
-                final List<String> expectedPrefilled = new ArrayList<>(Arrays.asList("p", null));
-                expectedPrefilled.addAll(expected);
-                assertEquals(expectedPrefilled, prefilled, msg);
+                final List<String> prefilled = new ArrayList<>(Arrays.asList("p", null));
+                assertThrows(IllegalArgumentException.class, () -> Stream.of(source).skip(from).limit(length).toCollection(() -> prefilled), msg);
+                assertEquals(Arrays.asList("p", null), prefilled, msg);
 
                 assertEquals(new HashSet<>(expected), Stream.of(source).skip(from).limit(length).toCollection(HashSet::new), msg);
             }
@@ -2202,6 +2482,51 @@ public class ArrayStreamTest extends TestBase {
         final List<Integer> firstTwo = new ArrayList<>(Arrays.asList(result[0], result[1]));
         firstTwo.sort(null);
         assertEquals(Arrays.asList(4, 5), firstTwo);
+    }
+
+    @Test
+    public void sortedExtremaBoundComparisonsAcrossLongRunsOfTies() {
+        final Integer[] values = new Integer[8192];
+        Arrays.setAll(values, i -> i);
+        final int from = 7;
+        final int to = values.length - 4;
+        for (final int width : new int[] { 1, 2, 3, 4, 5, 7, 8, 9, 511, 512, 513, 2059, 4096, to - from - 1, to - from }) {
+            final AtomicInteger comparisons = new AtomicInteger();
+            final Comparator<Integer> byGroup = (a, b) -> {
+                comparisons.incrementAndGet();
+                return Boolean.compare(a >= to - width, b >= to - width);
+            };
+            for (final boolean parallel : new boolean[] { true, false }) {
+                final Stream<Integer> input = new ArrayStream<>(values, from, to, true, byGroup, null);
+                assertEquals(to - width, (parallel ? input.parallel(3) : input).max(byGroup).get());
+                assertTrue(comparisons.getAndSet(0) <= 28);
+            }
+            final List<Integer> max = new ArrayStream<>(values, from, to, true, byGroup, null).maxAll(byGroup);
+            assertEquals(Arrays.asList(values).subList(to - width, to), max);
+            assertTrue(comparisons.getAndSet(0) <= 28);
+
+            final List<Integer> min = new ArrayStream<>(values, from, to, true, byGroup, null).minAll(byGroup);
+            assertEquals(Arrays.asList(values).subList(from, to - width == from ? to : to - width), min);
+            assertTrue(comparisons.get() <= 28);
+        }
+    }
+
+    @Test
+    public void testArrayExtremaCopyOnlyTheTiedRange() {
+        final Integer[] sorted = new Integer[1000];
+        Arrays.setAll(sorted, i -> i);
+        final Comparator<Integer> byGroup = Comparator.comparingInt(i -> i / 500);
+        final List<Integer> min = new ArrayStream<>(sorted, 10, 990, true, byGroup, null).minAll(byGroup);
+        final List<Integer> max = new ArrayStream<>(sorted, 10, 990, true, byGroup, null).maxAll(byGroup);
+
+        assertEquals(Arrays.asList(sorted).subList(10, 500), min);
+        assertEquals(Arrays.asList(sorted).subList(500, 990), max);
+        assertEquals(500, new ArrayStream<>(sorted, 10, 990, true, byGroup, null).max(byGroup).get());
+        min.clear();
+        max.set(0, -1);
+        assertEquals(500, sorted[500]);
+        assertEquals(List.of(5, 9), Stream.of(600, 5, 9, 700).minAll(byGroup));
+        assertEquals(List.of(600, 700), Stream.of(600, 5, 9, 700).maxAll(byGroup));
     }
 
     @Test

@@ -22,13 +22,11 @@ import java.io.OutputStream;
 import java.io.Reader;
 import java.io.Writer;
 import java.net.URL;
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLOutputFactory;
 import javax.xml.stream.XMLResolver;
-import javax.xml.stream.XMLStreamException;
 
 import com.ctc.wstx.api.WstxOutputProperties;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -41,11 +39,11 @@ import com.fasterxml.jackson.databind.SerializationConfig;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.dataformat.xml.XmlMapper;
 import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.util.JsonMappers.MapperSupport;
 
 /**
- * A high-performance utility class for XML serialization and deserialization based on Jackson's {@code XmlMapper}.
- * This class provides convenient static methods for converting between Java objects and XML representations,
- * with support for various input/output formats and configuration options.
+ * Converts Java objects to and from XML using Jackson's {@link XmlMapper}.
+ * For generic targets, import Jackson's {@link com.fasterxml.jackson.core.type.TypeReference}.
  *
  * <p>The class maintains bounded caches of configuration-bound {@code XmlMapper} instances, keyed by the supplied
  * {@link SerializationConfig} / {@link DeserializationConfig}. A cached mapper is never reconfigured after its
@@ -55,15 +53,25 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * <p><b>Reuse your config objects.</b> Jackson's config classes do not override {@code equals}/{@code hashCode},
  * so these caches match on object identity. The config factory methods return fresh instances that carry their own
  * {@code ConfigOverrides}, and {@code with(...)} returns a new instance when it changes a setting. Recreating
- * configs inside a loop can construct a new mapper per call, retained until its cache entry is evicted. Hold a
- * single config instance and pass it repeatedly. The
+ * configs inside a loop can construct a new mapper per call, retained until its cache entry is evicted.
+ * Complete configuration before first use. Reuse the config without mutating it or its shared components. The
  * {@code SerializationFeature}/{@code DeserializationFeature} overloads do not use these caches at all - they
  * derive a lightweight {@link ObjectWriter}/{@link ObjectReader} instead - and are the cheaper choice when you
  * only need to toggle features.</p>
  *
+ * <p><b>Source ownership.</b> The URL overloads always close the streams they open, even when
+ * auto-close is disabled. For caller-supplied readers and streams Jackson normally closes the source
+ * after reading. Use try-with-resources as well, since a failure during parser initialization can
+ * occur before Jackson takes ownership.</p>
+ *
+ * <p><b>Print destinations.</b> For a {@link java.io.PrintWriter} or {@link java.io.PrintStream},
+ * the destination's error flag is checked after automatic close or when Jackson flushes a caller-owned
+ * target. A reported error fails the operation. The flag can include earlier errors.</p>
+ *
  * <p><b>Input conventions:</b> a {@code null} {@code SerializationConfig}/{@code DeserializationConfig} means
- * "use the default configuration". Reading from a {@link java.io.DataInput} is not supported by Jackson's XML
- * backend: those {@code fromXml} overloads always throw {@link UnsupportedOperationException}. An empty or blank
+ * "use the default configuration". Jackson's XML backend cannot read a {@link java.io.DataInput}.
+ * The static {@code fromXml} methods reject this source with {@link UnsupportedOperationException}
+ * after argument validation. {@link One} delegates to the supplied mapper, which may override this behavior. An empty or blank
  * XML source is not treated as {@code null}; it fails with a wrapped {@code JsonParseException}
  * ("Unexpected EOF in prolog"). Unknown elements are rejected: Jackson's {@code FAIL_ON_UNKNOWN_PROPERTIES} is on
  * by default. File output targets must already have an existing parent directory.</p>
@@ -75,7 +83,8 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * rather than embedding a prefix in a local name. Output streams and writers may already contain partial
  * output when validation fails.</p>
  *
- * <p>The selected {@link XMLOutputFactory} provider must support Woodstox's
+ * <p>The selected {@link XMLInputFactory} must return the installed resolver unchanged.
+ * The selected {@link XMLOutputFactory} provider must support Woodstox's
  * {@code com.ctc.wstx.outputValidateNames} property; initialization fails if it cannot enable validation.
  * This requirement applies to default, pretty-printing and configuration-bound mappers. A mapper supplied
  * to {@link #wrap(XmlMapper)} retains its own name handling. To serialize arbitrary string keys, use
@@ -87,10 +96,11 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * {@code Map} or {@code Collection} it exposes the <i>implementation</i> class, so the same logical content
  * produces different documents: {@code new HashMap<>()} gives {@code <HashMap>},
  * {@code new LinkedHashMap<>()} gives {@code <LinkedHashMap>}, {@code new TreeMap<>()} gives
- * {@code <TreeMap>}, {@code Map.of(..)} gives {@code <Map1>}, {@code Collections.singletonMap(..)} gives
- * {@code <SingletonMap>}, {@code List.of(..)} gives {@code <List12>} and {@code Collections.emptyMap()}
- * gives {@code <EmptyMap/>}. Swapping one {@code Map} implementation for another therefore changes the wire
- * format, and JDK-internal names such as {@code Map1} and {@code List12} leak into it. Reading back into
+ * {@code <TreeMap>}, {@code Collections.singletonMap(..)} gives {@code <SingletonMap>} and
+ * {@code Collections.emptyMap()} gives {@code <EmptyMap/>}. Even the size can affect the name. For example,
+ * OpenJDK 21 uses {@code Map1} for a one-entry {@code Map.of(..)} and {@code MapN} for other sizes.
+ * It uses {@code List12} for one or two elements in {@code List.of(..)} and {@code ListN} otherwise.
+ * These names depend on the JDK implementation and can change across releases. Reading back into
  * {@code Map.class} accepts any root name, so this only bites consumers that care about it - a schema, an
  * XPath expression, or a parser in another language. Pin the name when it matters, by passing
  * {@code XmlMappers.createSerializationConfig().withRootName("root")}, by using a caller-owned
@@ -154,21 +164,8 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * @see DeserializationConfig
  */
 public final class XmlMappers {
-    private static final int POOL_SIZE = 128;
-    @SuppressWarnings("deprecation")
-    private static final Map<SerializationConfig, XmlMapper> serializationMapperPool = new LinkedHashMap<>(N.initHashCapacity(POOL_SIZE + 1), 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(final Map.Entry<SerializationConfig, XmlMapper> eldest) {
-            return size() > POOL_SIZE;
-        }
-    };
-    @SuppressWarnings("deprecation")
-    private static final Map<DeserializationConfig, XmlMapper> deserializationMapperPool = new LinkedHashMap<>(N.initHashCapacity(POOL_SIZE + 1), 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(final Map.Entry<DeserializationConfig, XmlMapper> eldest) {
-            return size() > POOL_SIZE;
-        }
-    };
+    private static final Map<SerializationConfig, XmlMapper> serializationMapperPool = MapperSupport.newPool();
+    private static final Map<DeserializationConfig, XmlMapper> deserializationMapperPool = MapperSupport.newPool();
 
     private static final XmlMapper defaultXmlMapper = newSecureXmlMapper();
 
@@ -215,6 +212,7 @@ public final class XmlMappers {
     /**
      * Creates an XML output factory that validates element and attribute names.
      *
+     * @return the configured output factory
      * @throws IllegalStateException if the selected factory rejects or ignores required XML name validation
      */
     private static XMLOutputFactory newValidatingXmlOutputFactory() throws IllegalStateException {
@@ -263,22 +261,7 @@ public final class XmlMappers {
         setRequiredXmlInputFactoryProperty(factory, XMLInputFactory.SUPPORT_DTD, false);
         setRequiredXmlInputFactoryProperty(factory, XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
 
-        final XMLResolver installedResolver;
-
-        try {
-            factory.setXMLResolver((publicId, systemId, baseUri, namespace) -> {
-                throw new XMLStreamException("External XML entity resolution is disabled");
-            });
-            installedResolver = factory.getXMLResolver();
-        } catch (final RuntimeException e) {
-            throw new IllegalStateException("The XMLInputFactory does not support a rejecting XMLResolver", e);
-        }
-
-        // Verify outside the try block so our own IllegalStateException is not caught and double-wrapped.
-        if (installedResolver == null) {
-            throw new IllegalStateException("XMLInputFactory ignored required XMLResolver");
-        }
-
+        XmlUtil.Stax.installRejectingResolver(factory);
         return factory;
     }
 
@@ -324,11 +307,7 @@ public final class XmlMappers {
      * @throws RuntimeException if the configured mapper cannot serialize the object as XML
      */
     public static String toXml(final Object obj) throws RuntimeException {
-        try {
-            return defaultXmlMapper.writeValueAsString(obj);
-        } catch (final JsonProcessingException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return toXml(obj, false);
     }
 
     /**
@@ -391,17 +370,13 @@ public final class XmlMappers {
     @SafeVarargs
     public static String toXml(final Object obj, final SerializationFeature first, final SerializationFeature... features)
             throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(first, cs.first);
-        N.checkArgNotNull(features, cs.features);
-        for (final SerializationFeature feature : features) {
-            N.checkArgNotNull(feature, cs.features);
+        MapperSupport.checkFeatures(first, features);
+        if (first == SerializationFeature.INDENT_OUTPUT && features.length == 0) {
+            return toXml(obj, true);
         }
 
-        // Uses an ObjectWriter rather than a feature-derived SerializationConfig: SerializationConfig does not
-        // override equals/hashCode, so a config built here can never be found again in the mapper cache and every
-        // call would construct (and retain) a brand-new XmlMapper - which for XML also means a fresh
-        // XMLInputFactory lookup. ObjectWriter is immutable, thread-safe, cheap to derive, and inherits the
-        // hardened parser configuration of the default mapper.
+        // A fresh SerializationConfig would miss the identity-based cache and retain a mapper copy.
+        // An ObjectWriter can apply the requested features while sharing the default mapper's caches.
         try {
             return defaultXmlMapper.writer(first, features).writeValueAsString(obj);
         } catch (final JsonProcessingException e) {
@@ -433,8 +408,6 @@ public final class XmlMappers {
             return xmlMapper.writeValueAsString(obj);
         } catch (final JsonProcessingException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -455,13 +428,7 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or opening, writing, flushing, or closing the output file fails
      */
     public static void toXml(final Object obj, final File output) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(output, cs.output);
-
-        try {
-            defaultXmlMapper.writeValue(output, obj);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        toXml(obj, output, null);
     }
 
     /**
@@ -489,8 +456,6 @@ public final class XmlMappers {
             xmlMapper.writeValue(output, obj);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -513,13 +478,7 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
      */
     public static void toXml(final Object obj, final OutputStream output) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(output, cs.output);
-
-        try {
-            defaultXmlMapper.writeValue(output, obj);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        toXml(obj, output, null);
     }
 
     /**
@@ -546,13 +505,7 @@ public final class XmlMappers {
 
         final XmlMapper xmlMapper = getXmlMapper(config);
 
-        try {
-            xmlMapper.writeValue(output, obj);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
-        }
+        MapperSupport.write(xmlMapper, obj, output);
     }
 
     /**
@@ -575,13 +528,7 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
      */
     public static void toXml(final Object obj, final Writer output) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(output, cs.output);
-
-        try {
-            defaultXmlMapper.writeValue(output, obj);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        toXml(obj, output, null);
     }
 
     /**
@@ -608,13 +555,7 @@ public final class XmlMappers {
 
         final XmlMapper xmlMapper = getXmlMapper(config);
 
-        try {
-            xmlMapper.writeValue(output, obj);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
-        }
+        MapperSupport.write(xmlMapper, obj, output);
     }
 
     /**
@@ -635,13 +576,7 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML or writing the XML to {@code output} fails
      */
     public static void toXml(final Object obj, final DataOutput output) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(output, cs.output);
-
-        try {
-            defaultXmlMapper.writeValue(output, obj);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        toXml(obj, output, null);
     }
 
     /**
@@ -671,8 +606,6 @@ public final class XmlMappers {
             xmlMapper.writeValue(output, obj);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -759,14 +692,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final String xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final JsonProcessingException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -801,11 +727,7 @@ public final class XmlMappers {
             final DeserializationFeature... features) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(first, cs.first);
-        N.checkArgNotNull(features, cs.features);
-        for (final DeserializationFeature feature : features) {
-            N.checkArgNotNull(feature, cs.features);
-        }
+        MapperSupport.checkFeatures(first, features);
 
         // See toXml(Object, SerializationFeature, SerializationFeature...) for why this uses an ObjectReader
         // instead of a feature-derived DeserializationConfig.
@@ -848,8 +770,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -873,14 +793,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final File xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -916,8 +829,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -944,14 +855,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final InputStream xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -990,8 +894,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -1018,14 +920,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final Reader xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1064,8 +959,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -1075,7 +968,7 @@ public final class XmlMappers {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * URL xmlUrl = new URL("http://example.com/person.xml");
+     * URL xmlUrl = java.net.URI.create("https://example.com/person.xml").toURL();
      * Person person = XmlMappers.fromXml(xmlUrl, Person.class);
      * }</pre>
      *
@@ -1090,14 +983,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final URL xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try (InputStream is = xml.openStream()) {
-            return defaultXmlMapper.readValue(is, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1129,13 +1015,7 @@ public final class XmlMappers {
 
         final XmlMapper xmlMapper = getXmlMapper(config);
 
-        try (InputStream is = xml.openStream()) {
-            return xmlMapper.readValue(is, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
-        }
+        return IOUtil.readUrl(xml, input -> xmlMapper.readValue(input, targetType));
     }
 
     /**
@@ -1161,14 +1041,7 @@ public final class XmlMappers {
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
     public static <T> T fromXml(final DataInput xml, final Class<? extends T> targetType) throws IllegalArgumentException, UnsupportedOperationException {
-        N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(xml, cs.xml);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1188,10 +1061,10 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the DataInput containing XML data
      * @param targetType the class of the object to deserialize to
-     * @param config the deserialization configuration to use; if {@code null}, uses default configuration
+     * @param config ignored because the XML backend rejects all {@code DataInput} sources
      * @return never returns normally
      * @throws IllegalArgumentException if {@code targetType} or {@code xml} is {@code null}
-     * @throws UnsupportedOperationException if both arguments are non-null; Jackson's XML backend cannot read from a {@code DataInput}
+     * @throws UnsupportedOperationException if {@code xml} and {@code targetType} are non-null. Jackson cannot read XML from a {@code DataInput}
      *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
@@ -1289,14 +1162,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final String xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1330,11 +1196,7 @@ public final class XmlMappers {
             final DeserializationFeature... features) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(first, cs.first);
-        N.checkArgNotNull(features, cs.features);
-        for (final DeserializationFeature feature : features) {
-            N.checkArgNotNull(feature, cs.features);
-        }
+        MapperSupport.checkFeatures(first, features);
 
         // See toXml(Object, SerializationFeature, SerializationFeature...) for why this uses an ObjectReader
         // instead of a feature-derived DeserializationConfig.
@@ -1376,8 +1238,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -1401,14 +1261,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final File xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1443,8 +1296,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -1471,14 +1322,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final InputStream xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1517,8 +1361,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -1545,14 +1387,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final Reader xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try {
-            return defaultXmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1591,8 +1426,6 @@ public final class XmlMappers {
             return xmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
         }
     }
 
@@ -1617,14 +1450,7 @@ public final class XmlMappers {
      */
     @MayReturnNull
     public static <T> T fromXml(final URL xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(xml, cs.xml);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        try (InputStream is = xml.openStream()) {
-            return defaultXmlMapper.readValue(is, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1656,13 +1482,7 @@ public final class XmlMappers {
 
         final XmlMapper xmlMapper = getXmlMapper(config);
 
-        try (InputStream is = xml.openStream()) {
-            return xmlMapper.readValue(is, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
-        }
+        return IOUtil.readUrl(xml, input -> xmlMapper.readValue(input, targetType));
     }
 
     /**
@@ -1689,14 +1509,7 @@ public final class XmlMappers {
      */
     public static <T> T fromXml(final DataInput xml, final TypeReference<? extends T> targetType)
             throws IllegalArgumentException, UnsupportedOperationException {
-        N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(xml, cs.xml);
-
-        try {
-            return defaultXmlMapper.readValue(xml, defaultXmlMapper.constructType(targetType));
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return fromXml(xml, targetType, (DeserializationConfig) null);
     }
 
     /**
@@ -1716,10 +1529,10 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the DataInput containing XML data
      * @param targetType the type reference describing the target type
-     * @param config the deserialization configuration to use; if {@code null}, uses default configuration
+     * @param config ignored because the XML backend rejects all {@code DataInput} sources
      * @return never returns normally
      * @throws IllegalArgumentException if {@code targetType} or {@code xml} is {@code null}
-     * @throws UnsupportedOperationException if both arguments are non-null; Jackson's XML backend cannot read from a {@code DataInput}
+     * @throws UnsupportedOperationException if {@code xml} and {@code targetType} are non-null. Jackson cannot read XML from a {@code DataInput}
      *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
@@ -1807,23 +1620,8 @@ public final class XmlMappers {
         }
 
         synchronized (serializationMapperPool) {
-            XmlMapper mapper = serializationMapperPool.get(config);
-            if (mapper == null) {
-                // copy() reuses the default mapper's already-hardened XMLInputFactory instead of running a fresh
-                // XMLInputFactory.newFactory() ServiceLoader lookup and re-applying the security properties. That
-                // preserves the configured factory properties without repeating provider lookup while the
-                // pool monitor is held.
-                mapper = defaultXmlMapper.copy();
-                // ObjectMapper.setConfig does not update its _typeFactory field, so apply any custom TypeFactory first
-                // (as JsonMappers does).
-                if (config.getTypeFactory() != null) {
-                    mapper.setTypeFactory(config.getTypeFactory());
-                }
-                mapper.setConfig(config);
-                serializationMapperPool.put(config, mapper);
-            }
-
-            return mapper;
+            // Copies retain the XML factories configured by this class.
+            return serializationMapperPool.computeIfAbsent(config, key -> MapperSupport.configure(defaultXmlMapper.copy(), key));
         }
     }
 
@@ -1840,34 +1638,9 @@ public final class XmlMappers {
         }
 
         synchronized (deserializationMapperPool) {
-            XmlMapper mapper = deserializationMapperPool.get(config);
-            if (mapper == null) {
-                // copy() reuses the default mapper's already-hardened XMLInputFactory instead of running a fresh
-                // XMLInputFactory.newFactory() ServiceLoader lookup and re-applying the security properties. That
-                // preserves the configured factory properties without repeating provider lookup while the
-                // pool monitor is held.
-                mapper = defaultXmlMapper.copy();
-                // ObjectMapper.setConfig does not update its _typeFactory field, so apply any custom TypeFactory first
-                // (as JsonMappers does).
-                if (config.getTypeFactory() != null) {
-                    mapper.setTypeFactory(config.getTypeFactory());
-                }
-                mapper.setConfig(config);
-                deserializationMapperPool.put(config, mapper);
-            }
-
-            return mapper;
+            // Copies retain the XML factories configured by this class.
+            return deserializationMapperPool.computeIfAbsent(config, key -> MapperSupport.configure(defaultXmlMapper.copy(), key));
         }
-    }
-
-    /**
-     * Configuration-bound mappers remain in the bounded caches above. They must not be reconfigured
-     * after use because Jackson retains serializers and root deserializers internally.
-     *
-     * @param mapper the mapper used by the completed operation; retained by its configuration cache
-     */
-    private static void recycle(@SuppressWarnings("unused") final XmlMapper mapper) {
-        // No-op: see method documentation. The call sites retain their uniform finally blocks.
     }
 
     /**
@@ -1893,7 +1666,7 @@ public final class XmlMappers {
      * @see One
      */
     public static One wrap(final XmlMapper xmlMapper) throws IllegalArgumentException {
-        return new One(N.checkArgNotNull(xmlMapper, cs.xmlMapper));
+        return new One(xmlMapper);
     }
 
     /**
@@ -1940,9 +1713,7 @@ public final class XmlMappers {
          * @throws IllegalArgumentException if {@code xmlMapper} is {@code null}
          */
         One(final XmlMapper xmlMapper) throws IllegalArgumentException {
-            N.checkArgNotNull(xmlMapper, cs.xmlMapper);
-
-            this.xmlMapper = xmlMapper;
+            this.xmlMapper = N.checkArgNotNull(xmlMapper, cs.xmlMapper);
             // Deriving an ObjectWriter instead of copy()-ing the mapper: ObjectMapper.copy() throws
             // IllegalStateException for any subclass that does not override it, which made wrap() reject
             // perfectly usable custom mappers. writer(INDENT_OUTPUT) - rather than
@@ -1965,11 +1736,7 @@ public final class XmlMappers {
          * @throws RuntimeException if the configured mapper cannot serialize the object as XML
          */
         public String toXml(final Object obj) throws RuntimeException {
-            try {
-                return xmlMapper.writeValueAsString(obj);
-            } catch (final JsonProcessingException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            return toXml(obj, false);
         }
 
         /**
@@ -2049,11 +1816,7 @@ public final class XmlMappers {
         public void toXml(final Object obj, final OutputStream output) throws IllegalArgumentException, RuntimeException {
             N.checkArgNotNull(output, cs.output);
 
-            try {
-                xmlMapper.writeValue(output, obj);
-            } catch (final IOException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            MapperSupport.write(xmlMapper, obj, output);
         }
 
         /**
@@ -2076,11 +1839,7 @@ public final class XmlMappers {
         public void toXml(final Object obj, final Writer output) throws IllegalArgumentException, RuntimeException {
             N.checkArgNotNull(output, cs.output);
 
-            try {
-                xmlMapper.writeValue(output, obj);
-            } catch (final IOException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            MapperSupport.write(xmlMapper, obj, output);
         }
 
         /**
@@ -2333,11 +2092,7 @@ public final class XmlMappers {
             N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
-            try (InputStream is = xml.openStream()) {
-                return xmlMapper.readValue(is, targetType);
-            } catch (final IOException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            return IOUtil.readUrl(xml, input -> xmlMapper.readValue(input, targetType));
         }
 
         /**
@@ -2356,12 +2111,13 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the DataInput containing XML data
          * @param targetType the class of the object to deserialize to
-         * @return never returns normally
+         * @return the result of the wrapped mapper, possibly {@code null}, if it supports {@code DataInput}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
-         * @throws UnsupportedOperationException if both arguments are non-null; Jackson's XML backend cannot read from a {@code DataInput}
-         *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
+         * @throws UnsupportedOperationException if the mapper cannot read from {@code DataInput}, as with Jackson's standard XML backend
+         * @throws RuntimeException if the wrapped mapper fails to read or convert the input
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final DataInput xml, final Class<? extends T> targetType) throws IllegalArgumentException, UnsupportedOperationException {
             N.checkArgNotNull(targetType, cs.targetType);
             N.checkArgNotNull(xml, cs.xml);
@@ -2599,11 +2355,7 @@ public final class XmlMappers {
             N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
-            try (InputStream is = xml.openStream()) {
-                return xmlMapper.readValue(is, targetType);
-            } catch (final IOException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
-            }
+            return IOUtil.readUrl(xml, input -> xmlMapper.readValue(input, targetType));
         }
 
         /**
@@ -2622,12 +2374,13 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the DataInput containing XML data
          * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-         * @return never returns normally
+         * @return the result of the wrapped mapper, possibly {@code null}, if it supports {@code DataInput}
          * @throws IllegalArgumentException if {@code targetType} or {@code xml} is {@code null}
-         * @throws UnsupportedOperationException if both arguments are non-null; Jackson's XML backend cannot read from a {@code DataInput}
-         *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
+         * @throws UnsupportedOperationException if the mapper cannot read from {@code DataInput}, as with Jackson's standard XML backend
+         * @throws RuntimeException if the wrapped mapper fails to read or convert the input
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final DataInput xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, UnsupportedOperationException {
             N.checkArgNotNull(targetType, cs.targetType);
             N.checkArgNotNull(xml, cs.xml);

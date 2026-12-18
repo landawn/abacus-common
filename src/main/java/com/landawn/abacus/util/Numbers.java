@@ -20,7 +20,6 @@ import static java.lang.Double.longBitsToDouble;
 import static java.lang.Math.abs;
 import static java.lang.Math.getExponent;
 import static java.lang.Math.min;
-import static java.math.RoundingMode.CEILING;
 import static java.math.RoundingMode.FLOOR;
 import static java.math.RoundingMode.HALF_EVEN;
 import static java.math.RoundingMode.HALF_UP;
@@ -30,15 +29,12 @@ import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
-import java.util.function.UnaryOperator;
+import java.util.function.IntFunction;
 import java.util.regex.Pattern;
 
 import com.landawn.abacus.annotation.MayReturnNull;
@@ -586,7 +582,7 @@ public final class Numbers {
             { 585226005592931976L, 2, 123635709730000L, 9233062284813009L, 43835965440333360L, 761179012939631437L, 1263739024124850375L },
             { Long.MAX_VALUE, 2, 325, 9375, 28178, 450775, 9780504, 1795265022 } };
 
-    // Exclusive, truncation-aware bounds for the BigDecimal narrowing checks in numberConverterFuncMap:
+    // Exclusive, truncation-aware bounds for the BigDecimal narrowing checks in toLongWithinRange:
     // for the byte/short/int/long ranges (which all span zero), trunc(x) fits in [MIN, MAX] iff
     // MIN - 1 < x < MAX + 1. Comparing a BigDecimal against these bounds is O(digits) and never
     // materializes the integer part, unlike toBigInteger(), which can allocate a huge BigInteger
@@ -601,7 +597,7 @@ public final class Numbers {
     private static final BigDecimal BIG_DECIMAL_WITH_MAX_INT_VALUE_PLUS_ONE = BigDecimal.valueOf(Integer.MAX_VALUE).add(BigDecimal.ONE);
     private static final BigDecimal BIG_DECIMAL_WITH_MAX_LONG_VALUE_PLUS_ONE = BigDecimal.valueOf(Long.MAX_VALUE).add(BigDecimal.ONE);
 
-    // Shared by the converter table and object-narrowing paths. BigInteger.valueOf only caches a small range,
+    // Shared by the conversion and object-narrowing paths. BigInteger.valueOf only caches a small range,
     // so recreating these primitive bounds in each conversion would allocate for every target shown here.
     private static final BigInteger BIG_INTEGER_WITH_MIN_BYTE_VALUE = BigInteger.valueOf(Byte.MIN_VALUE);
     private static final BigInteger BIG_INTEGER_WITH_MIN_SHORT_VALUE = BigInteger.valueOf(Short.MIN_VALUE);
@@ -701,13 +697,11 @@ public final class Numbers {
     /** The largest {@code n} for which {@code n!} is finite as a {@code double}; {@code 171!} overflows to infinity. */
     private static final int MAX_FACTORIAL = 170;
 
-    /** {@code everySixteenthFactorial[i] == (16 * i)!} as a {@code double}, used by {@link #factorialToDouble(int)}. */
-    private static final double[] everySixteenthFactorial = { 0x1.0p0, 0x1.30777758p44, 0x1.956ad0aae33a4p117, 0x1.ee69a78d72cb6p202, 0x1.fe478ee34844ap295,
-            0x1.c619094edabffp394, 0x1.3638dd7bd6347p498, 0x1.7cac197cfe503p605, 0x1.1e5dfc140e1e5p716, 0x1.8ce85fadb707ep829, 0x1.95d5f3d928edep945 };
-
     /**
      * The exactly representable positive powers of ten: 10^k is an exact double iff 0 &lt;= k &lt;= 22,
-     * because 10^k = 2^k * 5^k requires 5^k &lt;= 2^53. Used by {@link #log10(double, RoundingMode)}.
+     * because 10^k = 2^k * 5^k requires 5^k &lt;= 2^53. Used by {@link #log10(double, RoundingMode)}, and as the
+     * exact second operand of the one-operation decimal parse in {@link #compactDouble(String, int)} (and so
+     * {@link #compactFloat(String, int)}) and {@link #parseExtractedDouble(String, int, int)}.
      */
     private static final double[] EXACT_DOUBLE_POWERS_OF_TEN = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
             1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
@@ -763,40 +757,17 @@ public final class Numbers {
     private static final boolean[] alphanumerics = new boolean[128];
 
     static {
-        alphanumerics['0'] = true;
-        alphanumerics['1'] = true;
-        alphanumerics['2'] = true;
-        alphanumerics['3'] = true;
-        alphanumerics['4'] = true;
-        alphanumerics['5'] = true;
-        alphanumerics['6'] = true;
-        alphanumerics['7'] = true;
-        alphanumerics['8'] = true;
-        alphanumerics['9'] = true;
+        final String valid = "0123456789+-.#xXaAbBcCdDeEfFlL";
 
-        alphanumerics['+'] = true;
-        alphanumerics['-'] = true;
-        alphanumerics['.'] = true;
-        alphanumerics['#'] = true;
+        for (int i = 0; i < valid.length(); i++) {
+            alphanumerics[valid.charAt(i)] = true;
+        }
+    }
 
-        alphanumerics['x'] = true;
-        alphanumerics['X'] = true;
-
-        alphanumerics['a'] = true;
-        alphanumerics['A'] = true;
-        alphanumerics['b'] = true;
-        alphanumerics['B'] = true;
-        alphanumerics['c'] = true;
-        alphanumerics['C'] = true;
-        alphanumerics['d'] = true;
-        alphanumerics['D'] = true;
-        alphanumerics['e'] = true;
-        alphanumerics['E'] = true;
-        alphanumerics['f'] = true;
-        alphanumerics['F'] = true;
-
-        alphanumerics['l'] = true;
-        alphanumerics['L'] = true;
+    // The VM version is parsed when IOUtil initializes. A null or empty token check
+    // should not initialize the entire Strings utility on that path.
+    private static boolean isEmptyToken(final String str) {
+        return str == null || str.isEmpty();
     }
 
     /**
@@ -810,11 +781,12 @@ public final class Numbers {
      * emits a bounded, escaped preview and applies the same bounding and escaping to the cause it attaches.
      * Sharing a single body with {@code parseFloat} keeps the two from drifting apart again.</p>
      *
-     * <p>No {@link #quickCheckForIsParsable(String)} pre-filter runs first, deliberately. On the success path
-     * -- the hot one, since this backs the {@code toFloat} coercions -- it would re-scan every character to
-     * buy nothing, and on the failure path the JDK parser is the authority on its own grammar. The pre-filter
-     * belongs where a rejection is a returned value rather than a throw ({@link #isParsable(String)},
-     * {@link #tryParseFloat(String)}, {@link #tryParseDouble(String)}), which is where it stays.</p>
+     * <p>Short decimals with exactly representable operands take one rounded operation. Other forms use
+     * the JDK parser directly, without a separate {@link #quickCheckForIsParsable(String)} pre-filter, deliberately:
+     * on the hot success path it would re-scan every character to buy nothing, and on the failure path the JDK
+     * parser is the authority on its own grammar. The pre-filter belongs where a rejection is a returned value
+     * rather than a throw ({@link #isParsable(String)}, {@link #tryParseFloat(String)},
+     * {@link #tryParseDouble(String)}).</p>
      *
      * @param str the non-empty string to parse
      * @return the parsed float
@@ -824,6 +796,11 @@ public final class Numbers {
     private static float parseFloatWithinLengthLimit(final String str) throws NumberFormatException {
         if (str.length() > MAX_FLOATING_POINT_TOKEN_LENGTH) {
             throw floatingPointTokenTooLong(str, "Float");
+        }
+
+        final float value = compactFloat(str, str.length());
+        if (!Float.isNaN(value)) {
+            return value;
         }
 
         try {
@@ -847,6 +824,11 @@ public final class Numbers {
     private static double parseDoubleWithinLengthLimit(final String str) throws NumberFormatException {
         if (str.length() > MAX_FLOATING_POINT_TOKEN_LENGTH) {
             throw floatingPointTokenTooLong(str, "Double");
+        }
+
+        final double value = compactDouble(str, str.length());
+        if (!Double.isNaN(value)) {
+            return value;
         }
 
         try {
@@ -885,7 +867,7 @@ public final class Numbers {
     }
 
     private static ArithmeticException numberOverflow(final String typeName, final Number num) {
-        return numberOverflow(typeName, num, null);
+        return new ArithmeticException(typeName + " overflow: " + describeNumberForError(num));
     }
 
     /**
@@ -895,11 +877,13 @@ public final class Numbers {
      *
      * @param typeName the target type's display name
      * @param num the value that does not fit
-     * @param text {@code num.toString()} if the caller already has it, otherwise {@code null}
+     * @param text the result of {@code num.toString()}, possibly {@code null}. For Float and Double the caller defers formatting.
      * @return the {@link ArithmeticException} to throw
      */
     private static ArithmeticException numberOverflow(final String typeName, final Number num, final String text) {
-        return new ArithmeticException(typeName + " overflow: " + describeNumberForError(num, text));
+        // Only these two final classes defer rendering. A custom Number may have returned null on its first and only read.
+        return num instanceof Float || num instanceof Double ? numberOverflow(typeName, num)
+                : new ArithmeticException(typeName + " overflow: " + describeNumberForError(num, text));
     }
 
     /**
@@ -909,12 +893,9 @@ public final class Numbers {
      * {@link #MAX_NUMBER_ERROR_TEXT_LENGTH}.
      *
      * @param num the value that does not fit
-     * @param knownText {@code num.toString()} when the caller already holds it, otherwise {@code null};
-     *        passing it in avoids a second call, which for an application subtype may be arbitrarily
-     *        expensive and may have just produced a megabyte-long string
      * @return a bounded description of {@code num}, never {@code null}
      */
-    private static String describeNumberForError(final Number num, final String knownText) {
+    private static String describeNumberForError(final Number num) {
         if (num instanceof BigInteger) {
             final BigInteger bi = (BigInteger) num;
 
@@ -930,14 +911,10 @@ public final class Numbers {
             }
         }
 
-        // Every other Number prints itself, and an application subtype is free to print a formatted, huge or
-        // control-character-carrying string. Bound and escape it exactly as the string-input diagnostics are:
-        // without this, toInt((Object) n) on a Number with a 100 KB toString() produced a 100 KB exception
-        // message, and one whose toString() held a line break injected that break into the log line.
-        // MAX_NUMBER_ERROR_TEXT_LENGTH is above everything the bit-length guards above admit, so no message
-        // that renders in full today changes.
-        final String text = knownText == null ? num.toString() : knownText;
+        return describeNumberForError(num, num.toString());
+    }
 
+    private static String describeNumberForError(final Number num, final String text) {
         if (text == null) {
             // A subtype may also return null from toString(); nothing about the value can be rendered then,
             // so name the type instead. Dereferencing it here would replace the documented
@@ -952,223 +929,19 @@ public final class Numbers {
         return previewForErrorMessage(text, 0, text.length(), MAX_NUMBER_ERROR_TEXT_LENGTH);
     }
 
-    private static final Map<Class<?>, Map<Class<?>, UnaryOperator<Number>>> numberConverterFuncMap = new HashMap<>();
-
-    /**
-     * The conversion to apply for each built-in target when the source is not one of the eight types
-     * {@link #numberConverterFuncMap} knows (a {@code BigInteger}/{@code BigDecimal} subclass counts as the type
-     * it extends, see {@link #applyBuiltInConversion}) &mdash; an {@code AtomicInteger}, a {@code LongAdder}, a
-     * {@code DoubleAdder}, an application's own fixed-point type. <b>Every</b> built-in target has an entry,
-     * so {@link #convert(Number, Class)} applies the same documented rule to such a source as to a supported
-     * one; only a target outside the built-in set falls through to that target's own {@code String} parser.
-     *
-     * <p>The integral entries are also the narrowing functions the table itself uses for its lossy source
-     * types, so the truncate-then-range-check rule is stated once rather than once per (target, source) pair
-     * with three different idioms, which is how it used to be written.</p>
-     */
-    private static final Map<Class<?>, UnaryOperator<Number>> unknownSourceConverterByTarget = new HashMap<>();
-
-    static {
-        // Widening conversions between integral primitives cannot overflow, so they stay direct method
-        // references; every lossy source goes through the shared narrowing function.
-        final UnaryOperator<Number> toByteFunc = it -> (byte) toLongWithinRange(it, Byte.MIN_VALUE, Byte.MAX_VALUE, "byte");
-        final UnaryOperator<Number> toShortFunc = it -> (short) toLongWithinRange(it, Short.MIN_VALUE, Short.MAX_VALUE, "short");
-        final UnaryOperator<Number> toIntFunc = it -> (int) toLongWithinRange(it, Integer.MIN_VALUE, Integer.MAX_VALUE, "int");
-        final UnaryOperator<Number> toLongFunc = it -> toLongWithinRange(it, Long.MIN_VALUE, Long.MAX_VALUE, "long");
-
-        final UnaryOperator<Number> toBigDecimalFunc = it -> unknownNumberToBigDecimal(it, "BigDecimal");
-        final UnaryOperator<Number> toBigIntegerFunc = Numbers::unknownNumberToBigInteger;
-
-        unknownSourceConverterByTarget.put(byte.class, toByteFunc);
-        unknownSourceConverterByTarget.put(Byte.class, toByteFunc);
-        unknownSourceConverterByTarget.put(short.class, toShortFunc);
-        unknownSourceConverterByTarget.put(Short.class, toShortFunc);
-        unknownSourceConverterByTarget.put(int.class, toIntFunc);
-        unknownSourceConverterByTarget.put(Integer.class, toIntFunc);
-        unknownSourceConverterByTarget.put(long.class, toLongFunc);
-        unknownSourceConverterByTarget.put(Long.class, toLongFunc);
-        unknownSourceConverterByTarget.put(float.class, Number::floatValue);
-        unknownSourceConverterByTarget.put(Float.class, Number::floatValue);
-        unknownSourceConverterByTarget.put(double.class, Number::doubleValue);
-        unknownSourceConverterByTarget.put(Double.class, Number::doubleValue);
-        unknownSourceConverterByTarget.put(BigInteger.class, toBigIntegerFunc);
-        unknownSourceConverterByTarget.put(BigDecimal.class, toBigDecimalFunc);
-
-        Map<Class<?>, UnaryOperator<Number>> temp = new HashMap<>();
-        temp.put(byte.class, UnaryOperator.identity());
-        temp.put(short.class, toByteFunc);
-        temp.put(int.class, toByteFunc);
-        temp.put(long.class, toByteFunc);
-        temp.put(float.class, toByteFunc);
-        temp.put(double.class, toByteFunc);
-        temp.put(BigInteger.class, toByteFunc);
-        temp.put(BigDecimal.class, toByteFunc);
-
-        numberConverterFuncMap.put(byte.class, temp);
-
-        // ================ for short.class
-
-        temp = new HashMap<>();
-        temp.put(byte.class, Number::shortValue);
-        temp.put(short.class, UnaryOperator.identity());
-        temp.put(int.class, toShortFunc);
-        temp.put(long.class, toShortFunc);
-        temp.put(float.class, toShortFunc);
-        temp.put(double.class, toShortFunc);
-        temp.put(BigInteger.class, toShortFunc);
-        temp.put(BigDecimal.class, toShortFunc);
-
-        numberConverterFuncMap.put(short.class, temp);
-
-        // ================ for int.class
-
-        temp = new HashMap<>();
-        temp.put(byte.class, Number::intValue);
-        temp.put(short.class, Number::intValue);
-        temp.put(int.class, UnaryOperator.identity());
-        temp.put(long.class, toIntFunc);
-        temp.put(float.class, toIntFunc);
-        temp.put(double.class, toIntFunc);
-        temp.put(BigInteger.class, toIntFunc);
-        temp.put(BigDecimal.class, toIntFunc);
-
-        numberConverterFuncMap.put(int.class, temp);
-
-        // ================ for long.class
-
-        temp = new HashMap<>();
-        temp.put(byte.class, Number::longValue);
-        temp.put(short.class, Number::longValue);
-        temp.put(int.class, Number::longValue);
-        temp.put(long.class, UnaryOperator.identity());
-        temp.put(float.class, toLongFunc);
-        temp.put(double.class, toLongFunc);
-        temp.put(BigInteger.class, toLongFunc);
-        temp.put(BigDecimal.class, toLongFunc);
-
-        numberConverterFuncMap.put(long.class, temp);
-
-        // ============================for float
-        temp = new HashMap<>();
-
-        temp.put(byte.class, Number::floatValue);
-        temp.put(short.class, Number::floatValue);
-        temp.put(int.class, Number::floatValue);
-        temp.put(long.class, Number::floatValue);
-
-        temp.put(float.class, UnaryOperator.identity());
-
-        temp.put(double.class, Number::floatValue);
-
-        // A magnitude beyond the float range saturates to +-Infinity (IEEE-754), consistent with Numbers.toFloat.
-        temp.put(BigInteger.class, Number::floatValue);
-        temp.put(BigDecimal.class, Number::floatValue);
-
-        numberConverterFuncMap.put(float.class, temp);
-
-        // ============================for double
-        temp = new HashMap<>();
-
-        temp.put(byte.class, Number::doubleValue);
-        temp.put(short.class, Number::doubleValue);
-        temp.put(int.class, Number::doubleValue);
-        temp.put(long.class, Number::doubleValue);
-
-        // The same decimal-spelling widening toDouble(Object) applies; one helper so the two cannot drift.
-        temp.put(float.class, it -> floatToDoubleViaDecimal(it.floatValue()));
-
-        temp.put(double.class, UnaryOperator.identity());
-
-        // A magnitude beyond the double range saturates to +-Infinity (IEEE-754), consistent with Numbers.toDouble.
-        temp.put(BigInteger.class, Number::doubleValue);
-        temp.put(BigDecimal.class, Number::doubleValue);
-
-        numberConverterFuncMap.put(double.class, temp);
-
-        // ============================for BigInteger
-        temp = new HashMap<>();
-
-        temp.put(byte.class, it -> BigInteger.valueOf(it.byteValue()));
-        temp.put(short.class, it -> BigInteger.valueOf(it.shortValue()));
-        temp.put(int.class, it -> BigInteger.valueOf(it.intValue()));
-        temp.put(long.class, it -> BigInteger.valueOf(it.longValue()));
-        // An integral target has no decimal-spelling question: the answer is the source's value truncated
-        // toward zero, so take the EXACT binary value -- see doubleToBigInteger, which is also what the
-        // unknown-Number fallback applies to a doubleValue(). A float widens to double exactly.
-        temp.put(float.class, it -> doubleToBigInteger(it.floatValue(), it, null));
-        temp.put(double.class, it -> doubleToBigInteger(it.doubleValue(), it, null));
-        temp.put(BigInteger.class, UnaryOperator.identity());
-        temp.put(BigDecimal.class, it -> bigDecimalToBigInteger((BigDecimal) it));
-
-        numberConverterFuncMap.put(BigInteger.class, temp);
-
-        // ============================for BigDecimal
-        temp = new HashMap<>();
-
-        temp.put(byte.class, it -> BigDecimal.valueOf(it.byteValue()));
-        temp.put(short.class, it -> BigDecimal.valueOf(it.shortValue()));
-        temp.put(int.class, it -> BigDecimal.valueOf(it.intValue()));
-        temp.put(long.class, it -> BigDecimal.valueOf(it.longValue()));
-        temp.put(float.class, it -> {
-            final float f = it.floatValue();
-
-            if (Float.isNaN(f) || Float.isInfinite(f)) {
-                throw numberOverflow("BigDecimal", it);
-            }
-
-            return new BigDecimal(Float.toString(f));
-        });
-        temp.put(double.class, it -> {
-            final double d = it.doubleValue();
-
-            if (Double.isNaN(d) || Double.isInfinite(d)) {
-                throw numberOverflow("BigDecimal", it);
-            }
-
-            return BigDecimal.valueOf(d);
-        });
-        temp.put(BigInteger.class, it -> new BigDecimal((BigInteger) it));
-        temp.put(BigDecimal.class, UnaryOperator.identity());
-
-        numberConverterFuncMap.put(BigDecimal.class, temp);
-
-        // =================================================================
-        final Map<Class<?>, Class<?>> p2w = Map.of(byte.class, Byte.class, short.class, Short.class, int.class, Integer.class, long.class, Long.class,
-                float.class, Float.class, double.class, Double.class);
-
-        final List<Class<?>> keys = new ArrayList<>(numberConverterFuncMap.keySet());
-
-        for (final Class<?> cls : keys) {
-            temp = numberConverterFuncMap.get(cls);
-
-            final List<Class<?>> keys2 = new ArrayList<>(temp.keySet());
-
-            for (final Class<?> cls2 : keys2) {
-                if (p2w.containsKey(cls2)) {
-                    temp.put(p2w.get(cls2), temp.get(cls2));
-                }
-            }
-
-            if (p2w.containsKey(cls)) {
-                numberConverterFuncMap.put(p2w.get(cls), temp);
-            }
-        }
-    }
-
     /**
      * Converts the given number to the specified target type with overflow checking.
      *
      * <p>This method supports conversion between all primitive number types (byte, short, int, long, float, double)
      * and their corresponding wrapper classes. It also supports conversion to and from BigInteger and BigDecimal.
-     * If a conversion to an integer type would overflow, an {@code ArithmeticException} is thrown; a
-     * {@code float}/{@code double} target instead saturates to {@code ±Infinity} (IEEE-754 semantics).
-     * A {@code float}/{@code double} target is a rounding target, not an exact one: an integral or
-     * arbitrary-precision source whose magnitude exceeds the target's significand (2<sup>24</sup> for
-     * {@code float}, 2<sup>53</sup> for {@code double}) is rounded to the nearest representable value, ties
-     * to even, exactly as {@code Number.floatValue()}/{@code doubleValue()} and a widening primitive cast
-     * do &mdash; {@code convert(16777217, Float.class)} is {@code 1.6777216E7} and
-     * {@code convert(Long.MAX_VALUE, Double.class)} is {@code 9.223372036854776E18}. That is precision loss,
-     * not overflow, and is never reported; only a magnitude beyond the type's range saturates.</p>
+     * Bounded integral targets reject overflow with {@link ArithmeticException}. Floating-point targets
+     * round finite values to the target precision. A value just above the largest finite value can
+     * round back to that value. Overflow after rounding yields {@code ±Infinity}.</p>
+     *
+     * <p>Rounding can lose precision even for integral sources. Consecutive integers above
+     * 2<sup>24</sup> for {@code float} and 2<sup>53</sup> for {@code double} can map to the same
+     * value. For example, {@code convert(16777217, Float.class)} returns {@code 1.6777216E7} and
+     * {@code convert(Long.MAX_VALUE, Double.class)} returns {@code 9.223372036854776E18}.</p>
      *
      * <p>For the directly supported source types, converting a finite fractional value to an integral target
      * ({@code byte}, {@code short}, {@code int}, {@code long}, or {@code BigInteger}) truncates the fractional
@@ -1182,26 +955,24 @@ public final class Numbers {
      * Long longValue = Numbers.convert(new BigInteger("9223372036854775807"), Long.class);  // returns 9223372036854775807L
      * Double widened = Numbers.convert(7, Double.class);                                    // returns 7.0
      *
-     * // Edge cases: null yields the target type's default; an out-of-range or non-finite
-     * // value throws for an integer/BigInteger target but saturates for float/double
+     * // Null yields the target type's default.
      * Byte byteValue = Numbers.convert(null, Byte.class);      // returns null
      * byte primByteValue = Numbers.convert(null, byte.class);  // returns 0
-     * Numbers.convert(1000, Byte.class);                       // throws ArithmeticException (outside byte range)
-     * Numbers.convert(Double.NaN, Integer.class);              // throws ArithmeticException (not representable)
-     * Float saturated = Numbers.convert(1e300, Float.class);   // returns Infinity (IEEE-754 saturation)
-     * Numbers.convert(1, Number.class);                        // throws IllegalArgumentException (unusable target type)
-     * Numbers.convert(null, Number.class);                     // returns null (a null value is never checked against the target)
+     * Numbers.convert(null, Number.class);                     // returns null
+     *
+     * // A floating-point target preserves NaN. Overflow depends on the rounded result.
+     * Numbers.convert(Double.NaN, Float.class);                             // returns NaN
+     * Numbers.convert(Math.nextUp((double) Float.MAX_VALUE), Float.class);  // returns Float.MAX_VALUE
+     * Numbers.convert(1e300, Float.class);                                  // returns Infinity
+     *
+     * Numbers.convert(1000, Byte.class);           // throws ArithmeticException (outside byte range)
+     * Numbers.convert(Double.NaN, Integer.class);  // throws ArithmeticException (not representable)
+     * Numbers.convert(1, Number.class);            // throws IllegalArgumentException (unusable target type)
      * }</pre>
      *
-     * <p><b>Note:</b> overflow handling depends on the target type. For an integer target
-     * ({@code byte}/{@code short}/{@code int}/{@code long}), an out-of-range value — including {@code NaN} and
-     * {@code ±Infinity} — throws {@link ArithmeticException}
-     * (consistent with {@code toByte}/{@code toShort}/{@code toInt}/{@code toLong}). For a {@code float}/{@code double}
-     * target, a magnitude beyond the type's range saturates to {@code ±Infinity} (IEEE-754 semantics, consistent with
-     * {@link #toFloat(Object)}/{@link #toDouble(Object)}), and {@code NaN}/{@code ±Infinity} inputs are preserved —
-     * no exception is thrown. For a {@code BigInteger}/{@code BigDecimal} target, a {@code NaN}/{@code ±Infinity} input
-     * is not representable and throws {@link ArithmeticException} (it is rejected as overflow, like the integer
-     * targets — only the {@code float}/{@code double} targets preserve a non-finite value).</p>
+     * <p>Conversions to {@code float} and {@code double} preserve {@code NaN} and signed infinities,
+     * as in {@link #toFloat(Object)} and {@link #toDouble(Object)}. A primitive integer type,
+     * its wrapper, {@code BigInteger} or {@code BigDecimal} rejects non-finite input with {@link ArithmeticException}.</p>
      *
      * <p><b>Note:</b> because {@code Integer.MAX_VALUE}/{@code Long.MAX_VALUE} are not exactly representable in
      * {@code float} (nor {@code Long.MAX_VALUE} in {@code double}), a value such as {@code (float) Integer.MAX_VALUE}
@@ -1268,18 +1039,15 @@ public final class Numbers {
      *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
      *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
      *         subtype without a public static factory method)
-     * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
-     *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
-     *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to a bounded integer target (such as {@code byte}/{@code short}/
-     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger})
-     *         would overflow, including a {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity}
-     *         value is converted to a {@code BigInteger} or
-     *         {@code BigDecimal} target (a {@code float}/{@code double} target saturates to {@code ±Infinity} instead of throwing);
-     *         or if a {@code BigInteger} result exceeds the JDK implementation's supported magnitude, as
+     * @throws NumberFormatException if the target's string parser rejects the source text, for example
+     *         when converting {@code Double.NaN} to {@code AtomicInteger}. The message contains a bounded,
+     *         escaped preview of the text.
+     * @throws ArithmeticException if a bounded integer target overflows, if a non-finite value is converted
+     *         to a primitive integer type, its wrapper, {@code BigInteger} or {@code BigDecimal}, or if a
+     *         {@code BigInteger} result exceeds the JDK implementation's supported magnitude, as
      *         {@code convert(new BigDecimal("1e2147483647"), BigInteger.class)} does (a {@code BigDecimal}
      *         target does not need to expand that scale into an integer)
-     * @see N#convert(Object, Class)
+     * @see N#convert(Object, Class) N.convert(Object, Class)
      */
     @MayReturnNull
     public static <T extends Number> T convert(final Number value, final Class<? extends T> targetType)
@@ -1327,13 +1095,9 @@ public final class Numbers {
      * even though a value smaller than one necessarily truncates to zero. The guard returns zero
      * directly for such values.</p>
      *
-     * <p>A non-zero {@code BigDecimal} has {@code precision - scale} digits before the decimal point, so
-     * {@code |bd| < 1} exactly when that count is not positive. The subtraction is widened to {@code long}
-     * defensively rather than out of necessity: the scale gate below already restricts it to a large
-     * <em>positive</em> scale, where {@code precision - scale} cannot leave the {@code int} range. Without
-     * that gate it could &mdash; a large <em>negative</em> scale (from a huge positive exponent, e.g.
-     * {@code "1e2147483647"}) would overflow and misreport a colossal value as a sub-one one &mdash; so the
-     * widening stays, to keep the guard correct on its own terms if the gate is ever loosened.</p>
+     * <p>For a nonzero {@code BigDecimal}, {@code |bd| < 1} exactly when
+     * {@code precision - scale <= 0}. Widening the subtraction to {@code long} keeps the
+     * comparison valid even at extreme scales.</p>
      *
      * <p>A sufficient bound from the unscaled value's bit length handles small fractions without computing
      * decimal precision. When that bound is inconclusive, the precision check is gated on
@@ -1375,29 +1139,69 @@ public final class Numbers {
      * Applies the built-in numeric conversion for {@code value} to {@code targetType}, or returns {@code null}
      * when there is none and the caller must fall back to the target type's string parser.
      *
-     * <p>A {@code Number} subtype the table does not know still reaches a built-in conversion for
-     * <em>every</em> built-in target, through {@link #unknownSourceConverterByTarget}, so {@code convert}
-     * applies the rule its Javadoc promises rather than whatever the target type's {@code String} factory
-     * happens to accept. Only a target outside the built-in set returns {@code null} here.</p>
+     * <p>Every built-in target also accepts custom sources. BigDecimal and BigInteger subclasses
+     * keep their native representation even if they display a formatted value.</p>
      */
     @MayReturnNull
     private static Number applyBuiltInConversion(final Number value, final Class<?> targetType) {
-        final Map<Class<?>, UnaryOperator<Number>> temp = numberConverterFuncMap.get(targetType);
-        // A BigInteger/BigDecimal subclass (a money or fixed-point wrapper) is looked up as the type it
-        // extends: keyed by its exact class it missed the table and went through the unknown-Number recovery,
-        // which reads toString() and falls back to doubleValue() - so a BigDecimal subclass printing "$1.50"
-        // converted to BigDecimal 1.5, while the integral targets (an instanceof test) stayed exact. The
-        // wrappers are final, so nothing else needs normalising.
-        final Class<?> sourceType = value instanceof BigDecimal ? BigDecimal.class : value instanceof BigInteger ? BigInteger.class : value.getClass();
-        final UnaryOperator<Number> func = temp == null ? null : temp.get(sourceType);
-
-        if (func != null) {
-            return func.apply(value);
+        if (targetType == int.class || targetType == Integer.class) {
+            return value instanceof Integer ? value : (int) toLongWithinRange(value, Integer.MIN_VALUE, Integer.MAX_VALUE, "int");
         }
 
-        final UnaryOperator<Number> unknownSource = unknownSourceConverterByTarget.get(targetType);
+        if (targetType == long.class || targetType == Long.class) {
+            return value instanceof Long ? value : toLongWithinRange(value, Long.MIN_VALUE, Long.MAX_VALUE, "long");
+        }
 
-        return unknownSource == null ? null : unknownSource.apply(value);
+        if (targetType == double.class || targetType == Double.class) {
+            return value instanceof Double ? value : toDouble(value);
+        }
+
+        if (targetType == float.class || targetType == Float.class) {
+            return value instanceof Float ? value : value.floatValue();
+        }
+
+        if (targetType == byte.class || targetType == Byte.class) {
+            return value instanceof Byte ? value : (byte) toLongWithinRange(value, Byte.MIN_VALUE, Byte.MAX_VALUE, "byte");
+        }
+
+        if (targetType == short.class || targetType == Short.class) {
+            return value instanceof Short ? value : (short) toLongWithinRange(value, Short.MIN_VALUE, Short.MAX_VALUE, "short");
+        }
+
+        if (targetType == BigInteger.class) {
+            if (value instanceof BigInteger) {
+                return value;
+            } else if (value instanceof BigDecimal) {
+                return bigDecimalToBigInteger((BigDecimal) value);
+            } else if (value instanceof Double || value instanceof Float) {
+                // Truncate the exact binary value. Even the shortest round-trip decimal can change the integer part.
+                return doubleToBigInteger(value.doubleValue(), value, null);
+            } else if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+                return BigInteger.valueOf(value.longValue());
+            }
+
+            return unknownNumberToBigInteger(value);
+        }
+
+        if (targetType == BigDecimal.class) {
+            if (value instanceof BigDecimal) {
+                return value;
+            } else if (value instanceof BigInteger) {
+                return new BigDecimal((BigInteger) value);
+            } else if (value instanceof Double || value instanceof Float) {
+                if (!Double.isFinite(value.doubleValue())) {
+                    throw numberOverflow("BigDecimal", value);
+                }
+
+                return value instanceof Float ? new BigDecimal(value.toString()) : BigDecimal.valueOf(value.doubleValue());
+            } else if (value instanceof Integer || value instanceof Long || value instanceof Short || value instanceof Byte) {
+                return BigDecimal.valueOf(value.longValue());
+            }
+
+            return unknownNumberToBigDecimal(value, "BigDecimal");
+        }
+
+        return null;
     }
 
     /**
@@ -1442,17 +1246,12 @@ public final class Numbers {
     private static String stringFormForTargetParser(final Number value) {
         final String text = N.stringOf(value);
 
-        return Strings.isEmpty(text) ? N.stringOf(Double.valueOf(value.doubleValue())) : text;
+        return isEmptyToken(text) ? N.stringOf(Double.valueOf(value.doubleValue())) : text;
     }
 
     /**
      * Converts the given number to the specified target type with overflow checking.
      * If the input value is {@code null}, returns the provided default value.
-     *
-     * <p>This method supports conversion between all primitive number types (byte, short, int, long, float, double)
-     * and their corresponding wrapper classes. It also supports conversion to and from BigInteger and BigDecimal.
-     * If a conversion to an integer type would overflow, an {@code ArithmeticException} is thrown; a
-     * {@code float}/{@code double} target instead saturates to {@code ±Infinity} (IEEE-754 semantics).</p>
      *
      * <p>For non-null input, this overload follows {@link #convert(Number, Class)}, including truncation toward
      * zero when a finite fractional value is converted to an integral target, the documented recovery
@@ -1481,15 +1280,12 @@ public final class Numbers {
      *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
      *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
      *         subtype without a public static factory method)
-     * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
-     *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
-     *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to a bounded integer target type (such as {@code byte}/{@code short}/
-     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger}) would overflow, including a
-     *         {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity} value is converted to a
-     *         {@code BigInteger} or {@code BigDecimal} target (a {@code float}/{@code double} target saturates to
-     *         {@code ±Infinity} instead of throwing); or if a {@code BigInteger} result exceeds the JDK
-     *         implementation's supported magnitude
+     * @throws NumberFormatException if the target's string parser rejects the source text, for example
+     *         when converting {@code Double.NaN} to {@code AtomicInteger}. The message contains a bounded,
+     *         escaped preview of the text.
+     * @throws ArithmeticException if a bounded integer target overflows, if a non-finite value is converted
+     *         to a primitive integer type, its wrapper, {@code BigInteger} or {@code BigDecimal}, or if a
+     *         {@code BigInteger} result exceeds the JDK implementation's supported magnitude
      * @see #convert(Number, Class)
      */
     @MayReturnNull
@@ -1507,17 +1303,9 @@ public final class Numbers {
     /**
      * Converts the given number to the specified target type using the provided Type instance.
      *
-     * <p>This method supports conversion between all primitive number types (byte, short, int, long, float, double),
-     * as well as their corresponding wrapper classes. It also supports conversion to and from BigInteger and BigDecimal.
-     * If a conversion to an integer type would overflow, an {@code ArithmeticException} is thrown; a
-     * {@code float}/{@code double} target instead saturates to {@code ±Infinity} (IEEE-754 semantics).
-     * A {@code float}/{@code double} target is a rounding target, not an exact one: an integral or
-     * arbitrary-precision source whose magnitude exceeds the target's significand (2<sup>24</sup> for
-     * {@code float}, 2<sup>53</sup> for {@code double}) is rounded to the nearest representable value, ties
-     * to even, exactly as {@code Number.floatValue()}/{@code doubleValue()} and a widening primitive cast
-     * do &mdash; {@code convert(16777217, Float.class)} is {@code 1.6777216E7} and
-     * {@code convert(Long.MAX_VALUE, Double.class)} is {@code 9.223372036854776E18}. That is precision loss,
-     * not overflow, and is never reported; only a magnitude beyond the type's range saturates.</p>
+     * <p>For the built-in targets, {@link #convert(Number, Class)} describes the same rounding and
+     * overflow rules. Floating-point targets preserve {@code NaN} and signed infinities. Overflow
+     * after rounding to the target precision yields {@code ±Infinity}.</p>
      *
      * <p>For the directly supported source types, converting a finite fractional value to an integral target
      * ({@code byte}, {@code short}, {@code int}, {@code long}, or {@code BigInteger}) truncates the fractional
@@ -1537,14 +1325,6 @@ public final class Numbers {
      * Byte byteValue      = Numbers.convert(null, byteType);  // returns null
      * Numbers.convert(1000, byteType);                        // throws ArithmeticException (outside byte range)
      * }</pre>
-     *
-     * <p><b>Note:</b> overflow handling depends on the target type, exactly as for
-     * {@link #convert(Number, Class)} &mdash; both overloads share one dispatch table. For an integer target
-     * ({@code byte}/{@code short}/{@code int}/{@code long}), an out-of-range value &mdash; including {@code NaN}
-     * and {@code ±Infinity} &mdash; throws {@link ArithmeticException}. For a {@code float}/{@code double}
-     * target, a magnitude beyond the type's range saturates to {@code ±Infinity} and {@code NaN}/{@code ±Infinity}
-     * inputs are preserved. For a {@code BigInteger}/{@code BigDecimal} target, a {@code NaN}/{@code ±Infinity}
-     * input is not representable and throws {@link ArithmeticException}.</p>
      *
      * <p><b>Note:</b> because {@code Integer.MAX_VALUE}/{@code Long.MAX_VALUE} are not exactly representable in
      * {@code float} (nor {@code Long.MAX_VALUE} in {@code double}), a value such as {@code (float) Integer.MAX_VALUE}
@@ -1604,17 +1384,14 @@ public final class Numbers {
      *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
      *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
      *         subtype without a public static factory method)
-     * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
-     *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
-     *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to a bounded integer target type (such as {@code byte}/{@code short}/
-     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger}) would overflow, including a
-     *         {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity} value is converted to a
-     *         {@code BigInteger} or {@code BigDecimal} target (a {@code float}/{@code double} target saturates to
-     *         {@code ±Infinity} instead of throwing); or if a {@code BigInteger} result exceeds the JDK
-     *         implementation's supported magnitude
+     * @throws NumberFormatException if the target's string parser rejects the source text, for example
+     *         when converting {@code Double.NaN} to {@code AtomicInteger}. The message contains a bounded,
+     *         escaped preview of the text.
+     * @throws ArithmeticException if a bounded integer target overflows, if a non-finite value is converted
+     *         to a primitive integer type, its wrapper, {@code BigInteger} or {@code BigDecimal}, or if a
+     *         {@code BigInteger} result exceeds the JDK implementation's supported magnitude
      * @see #convert(Number, Class)
-     * @see N#convert(Object, com.landawn.abacus.type.Type)
+     * @see N#convert(Object, com.landawn.abacus.type.Type) N.convert(Object, Type)
      * @see com.landawn.abacus.type.Type
      */
     @MayReturnNull
@@ -1647,11 +1424,6 @@ public final class Numbers {
     /**
      * Converts the given number to the specified target type using the provided Type instance, with a custom default value for {@code null}.
      *
-     * <p>This method supports conversion between all primitive number types (byte, short, int, long, float, double),
-     * as well as their corresponding wrapper classes. It also supports conversion to and from BigInteger and BigDecimal.
-     * If a conversion to an integer type would overflow, an {@code ArithmeticException} is thrown; a
-     * {@code float}/{@code double} target instead saturates to {@code ±Infinity} (IEEE-754 semantics).</p>
-     *
      * <p>For non-null input, this overload follows {@link #convert(Number, Type)}, including truncation toward
      * zero when a finite fractional value is converted to an integral target, the documented recovery
      * policy for unrecognized source types, and string parsing for custom target types.</p>
@@ -1681,15 +1453,12 @@ public final class Numbers {
      *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
      *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
      *         subtype without a public static factory method)
-     * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
-     *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
-     *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to a bounded integer target type (such as {@code byte}/{@code short}/
-     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger}) would overflow, including a
-     *         {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity} value is converted to a
-     *         {@code BigInteger} or {@code BigDecimal} target (a {@code float}/{@code double} target saturates to
-     *         {@code ±Infinity} instead of throwing); or if a {@code BigInteger} result exceeds the JDK
-     *         implementation's supported magnitude
+     * @throws NumberFormatException if the target's string parser rejects the source text, for example
+     *         when converting {@code Double.NaN} to {@code AtomicInteger}. The message contains a bounded,
+     *         escaped preview of the text.
+     * @throws ArithmeticException if a bounded integer target overflows, if a non-finite value is converted
+     *         to a primitive integer type, its wrapper, {@code BigInteger} or {@code BigDecimal}, or if a
+     *         {@code BigInteger} result exceeds the JDK implementation's supported magnitude
      * @see #convert(Number, Type)
      * @see #convert(Number, Class, Number)
      * @see com.landawn.abacus.type.Type
@@ -2130,7 +1899,7 @@ public final class Numbers {
     // settled - by design / won't-fix. Documented in the "exception type differs from the to* family" block
     // above. Do not propose unifying the two families on one exception type.
     public static u.OptionalInt extractFirstInt(final String str) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return u.OptionalInt.empty();
         }
 
@@ -2194,7 +1963,7 @@ public final class Numbers {
      * @see RegExUtil#INTEGER_FINDER
      */
     public static int extractFirstIntOrElse(final String str, final int defaultValue) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
         }
 
@@ -2256,7 +2025,7 @@ public final class Numbers {
      * @see RegExUtil#INTEGER_FINDER
      */
     public static u.OptionalLong extractFirstLong(final String str) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return u.OptionalLong.empty();
         }
 
@@ -2319,7 +2088,7 @@ public final class Numbers {
      * @see RegExUtil#INTEGER_FINDER
      */
     public static long extractFirstLongOrElse(final String str, final long defaultValue) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
         }
 
@@ -2468,7 +2237,7 @@ public final class Numbers {
      * @see RegExUtil#SCIENTIFIC_NUMBER_FINDER
      */
     public static u.OptionalDouble extractFirstDouble(final String str, final boolean allowScientificNotation) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return u.OptionalDouble.empty();
         }
 
@@ -2603,7 +2372,7 @@ public final class Numbers {
      */
     public static double extractFirstDoubleOrElse(final String str, final double defaultValue, final boolean allowScientificNotation)
             throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
         }
 
@@ -2666,7 +2435,125 @@ public final class Numbers {
             throw floatingPointTokenTooLong(source, start, end, "Double");
         }
 
+        // firstDoubleTokenSpan has already validated the token. Up to 17 digits fit in a long.
+        // When both operands are exact doubles, a single multiplication or division rounds the decimal correctly.
+        if (end - start <= 17) {
+            final char sign = source.charAt(start);
+            int pos = sign == '-' || sign == '+' ? start + 1 : start;
+            int point = end;
+            long digits = 0;
+
+            while (pos < end) {
+                final char ch = source.charAt(pos);
+                if (ch == '.') {
+                    point = pos;
+                } else if (ch == 'e' || ch == 'E') {
+                    break;
+                } else {
+                    digits = digits * 10 + (ch - '0');
+                }
+                pos++;
+            }
+
+            int power = point == end ? 0 : point + 1 - pos;
+            if (pos < end && end - pos <= 4) {
+                // A short exponent, including its optional sign, cannot overflow an int.
+                final char expSign = source.charAt(++pos);
+                if (expSign == '+' || expSign == '-') {
+                    pos++;
+                }
+
+                int exponent = 0;
+                while (pos < end) {
+                    exponent = exponent * 10 + source.charAt(pos++) - '0';
+                }
+                power += expSign == '-' ? -exponent : exponent;
+            }
+
+            if (pos == end && digits <= (1L << 53) && Math.abs(power) < EXACT_DOUBLE_POWERS_OF_TEN.length) {
+                final double magnitude = power < 0 ? digits / EXACT_DOUBLE_POWERS_OF_TEN[-power] : digits * EXACT_DOUBLE_POWERS_OF_TEN[power];
+                return sign == '-' ? -magnitude : magnitude;
+            }
+        }
+
         return Double.parseDouble(source.substring(start, end));
+    }
+
+    /**
+     * Scans a short, non-empty ASCII decimal. Store the unsigned digits above a signed
+     * byte containing the decimal power. Read the sign from the source to retain negative
+     * zero. Return -1 to use the full parser for other grammars or larger operands.
+     */
+    private static long compactDecimal(final String source, final int end) {
+        if (end > 17) {
+            return -1;
+        }
+
+        final char sign = source.charAt(0);
+        final int significandStart = sign == '-' || sign == '+' ? 1 : 0;
+        int pos = significandStart;
+        int point = -1;
+        long digits = 0;
+
+        while (pos < end) {
+            final char ch = source.charAt(pos);
+            if (ch >= '0' && ch <= '9') {
+                digits = digits * 10 + (ch - '0');
+            } else if (ch == '.' && point < 0) {
+                point = pos;
+            } else if (ch == 'e' || ch == 'E') {
+                break;
+            } else {
+                return -1;
+            }
+            pos++;
+        }
+
+        if (pos == significandStart || (point >= 0 && pos == significandStart + 1) || digits > (Long.MAX_VALUE >>> Byte.SIZE)) {
+            return -1;
+        }
+
+        final long exponent = pos == end ? 0 : scanDecimalTextExponent(source, pos, end);
+        if (exponent == INVALID_DECIMAL_EXPONENT) {
+            return -1;
+        }
+
+        final long power = exponent - (point < 0 ? 0 : pos - point - 1);
+        return (byte) power == power ? (digits << Byte.SIZE) | (power & 0xff) : -1;
+    }
+
+    // Both operands are exact in the requested precision, so one multiply or divide
+    // gives the correctly rounded value. NaN signals fallback, including literal "NaN".
+    private static double compactDouble(final String source, final int end) {
+        final long packed = compactDecimal(source, end);
+        final long digits = packed >>> Byte.SIZE;
+        final int power = (byte) packed;
+        if (packed < 0 || digits > (1L << 53) || Math.abs(power) >= EXACT_DOUBLE_POWERS_OF_TEN.length) {
+            return Double.NaN;
+        }
+
+        final double magnitude = power < 0 ? digits / EXACT_DOUBLE_POWERS_OF_TEN[-power] : digits * EXACT_DOUBLE_POWERS_OF_TEN[power];
+        return source.charAt(0) == '-' ? -magnitude : magnitude;
+    }
+
+    private static float compactFloat(final String source, final int end) {
+        final double value = compactDouble(source, end);
+        // All nonzero compact values lie between 1e-22 and 2^53 * 1e22, within the
+        // normal float range. A rounded double can land on a float midpoint but cannot
+        // cross it. Delegate those ties to the JDK to avoid double rounding.
+        final long midpoint = 1L << (Double.PRECISION - Float.PRECISION - 1);
+        return (doubleToRawLongBits(value) & (2 * midpoint - 1)) == midpoint ? Float.NaN : (float) value;
+    }
+
+    @MayReturnNull
+    private static BigDecimal compactBigDecimal(final String source) {
+        final long packed = compactDecimal(source, source.length());
+        if (packed < 0) {
+            return null;
+        }
+
+        final long digits = packed >>> Byte.SIZE;
+        return BigDecimal.valueOf(source.charAt(0) == '-' ? -digits : digits, -(byte) packed);
     }
 
     // PLAIN_DECIMAL, not the DECIMAL_FIRST grammar the to*(String) parsers use: the token handed to these two
@@ -2859,20 +2746,8 @@ public final class Numbers {
      * @see #decodeInteger(String)
      */
     public static byte toByte(final String str, final byte defaultValue) throws NumberFormatException, ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
-        }
-
-        if (str.length() < 5) {
-            final Integer result = N.stringIntCache.get(str);
-
-            if (result != null) {
-                if (result < Byte.MIN_VALUE || result > Byte.MAX_VALUE) {
-                    throw numberOverflow("byte", result);
-                }
-
-                return result.byteValue();
-            }
         }
 
         return (byte) parseLongInRange(str, Byte.MIN_VALUE, Byte.MAX_VALUE, "byte");
@@ -2963,22 +2838,15 @@ public final class Numbers {
     private static final int MALFORMED_INVALID_CHARACTER = 2;
 
     /**
-     * The non-throwing outcome of {@link #scanIntegerTokenQuiet(String, int, IntegerTokenSyntax)}. Besides the
-     * status it records what the scan learned about the token's shape ({@code negate}, {@code radix},
-     * {@code digitStart}), so a caller that must hand an overflowing token to an arbitrary-precision parser
-     * ({@link #decodeBigInteger(String)}) does not re-derive the prefix grammar with a private copy of it.
+     * The non-throwing outcome of {@link #scanIntegerTokenQuiet(String, int, IntegerTokenSyntax)}.
+     * An overflowing token retains its packed prefix so {@link #decodeBigInteger(String)} can reuse it.
      */
     private static final class IntegerTokenScan {
         long value;
         int status;
         int malformedKind;
         int errorIndex;
-        /** Whether the token carries a leading minus sign. */
-        boolean negate;
-        /** The radix the sign/prefix selected: 10, 16 ({@code 0x}/{@code 0X}/{@code #}) or 8 (a leading zero). */
-        int radix;
-        /** Index of the first digit, after the sign and any radix prefix. */
-        int digitStart;
+        int prefix;
     }
 
     /**
@@ -3116,10 +2984,6 @@ public final class Numbers {
         final int radix = prefixRadix(prefix);
         int pos = prefixLength(prefix);
 
-        scan.negate = negate;
-        scan.radix = radix;
-        scan.digitStart = pos;
-
         if (pos >= end) {
             scan.status = SCAN_MALFORMED;
             scan.malformedKind = MALFORMED_NO_DIGITS;
@@ -3158,6 +3022,7 @@ public final class Numbers {
 
         if (overflowed) {
             scan.status = SCAN_OVERFLOW;
+            scan.prefix = prefix;
             return scan;
         }
 
@@ -3186,6 +3051,22 @@ public final class Numbers {
 
         if (pos >= end) {
             return INVALID_INTEGER_TOKEN;
+        }
+
+        // All 18-digit decimal and 15-digit hexadecimal magnitudes fit in a signed long.
+        // Check the requested range just once for these short tokens.
+        if (end - pos <= (radix == 10 ? 18 : 15)) {
+            long magnitude = 0;
+            while (pos < end) {
+                final int digit = digitOf(str.charAt(pos++), radix);
+                if (digit < 0) {
+                    return INVALID_INTEGER_TOKEN;
+                }
+                magnitude = magnitude * radix + digit;
+            }
+
+            final long value = negate ? -magnitude : magnitude;
+            return value >= min && value <= max ? value : INVALID_INTEGER_TOKEN;
         }
 
         final long limit = negate ? min : -max;
@@ -3259,22 +3140,12 @@ public final class Numbers {
      * Unicode digits are rejected.
      */
     private static int digitOf(final char ch, final int radix) {
-        if (ch >= '0' && ch <= '9') {
-            final int d = ch - '0';
-            return d < radix ? d : -1;
+        if (radix == 10) {
+            return ch >= '0' && ch <= '9' ? ch - '0' : -1;
         }
 
-        if (radix == 16) {
-            if (ch >= 'a' && ch <= 'f') {
-                return ch - 'a' + 10;
-            }
-
-            if (ch >= 'A' && ch <= 'F') {
-                return ch - 'A' + 10;
-            }
-        }
-
-        return -1;
+        final int digit = Hex.asciiDigit(ch);
+        return digit < radix ? digit : -1;
     }
 
     /**
@@ -3476,17 +3347,8 @@ public final class Numbers {
      * @see #decodeInteger(String)
      */
     public static short toShort(final String str, final short defaultValue) throws NumberFormatException, ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
-        }
-
-        if (str.length() < 5) {
-            final Integer result = N.stringIntCache.get(str);
-
-            if (result != null) {
-                // Every cached key shorter than five characters is in [-999, 9999], inside the short range.
-                return result.shortValue();
-            }
         }
 
         return (short) parseLongInRange(str, Short.MIN_VALUE, Short.MAX_VALUE, "short");
@@ -3701,16 +3563,8 @@ public final class Numbers {
      * @see Integer#parseInt(String)
      */
     public static int toInt(final String str, final int defaultValue) throws NumberFormatException, ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
-        }
-
-        if (str.length() < 5) {
-            final Integer result = N.stringIntCache.get(str);
-
-            if (result != null) {
-                return result;
-            }
         }
 
         return (int) parseLongInRange(str, Integer.MIN_VALUE, Integer.MAX_VALUE, "int");
@@ -3796,8 +3650,7 @@ public final class Numbers {
      * truncate-then-range-check policy without trusting the subtype's {@code longValue()}.
      *
      * <p>This is the single statement of that policy: it backs {@link #toByte(Object, byte)},
-     * {@link #toShort(Object, short)}, {@link #toInt(Object, int)}, {@link #toLong(Object, long)}, every lossy
-     * integral entry of {@link #numberConverterFuncMap}, and the unknown-source fallback of
+     * {@link #toShort(Object, short)}, {@link #toInt(Object, int)}, {@link #toLong(Object, long)}, and the bounded integer targets of
      * {@link #convert(Number, Class)}.</p>
      *
      * @throws ArithmeticException if {@code num} is {@code NaN} or infinite, or if its value truncated toward zero
@@ -3873,6 +3726,15 @@ public final class Numbers {
                 throw numberOverflow(typeName, num);
             }
 
+            // Truncate directly to a scale-zero decimal. BigDecimal.longValue() otherwise
+            // goes through a temporary BigInteger for non-integral scales.
+            if (bd.getClass() == BigDecimal.class && bd.scale() != 0) {
+                if (bd.signum() == 0 || bd.precision() <= bd.scale()) {
+                    return 0;
+                }
+                return bd.setScale(0, RoundingMode.DOWN).longValue();
+            }
+
             return bd.longValue();
         }
 
@@ -3884,12 +3746,14 @@ public final class Numbers {
      * itself in any overflow message. Values outside the {@code long} conversion interval are rejected before
      * the cast, which would otherwise silently saturate at {@code Long.MIN_VALUE}/{@code Long.MAX_VALUE}.
      *
-     * @param knownText the source's already-computed rendering, or {@code null} when the caller has none.
-     *        Passing it avoids a second {@code toString()}: it is the subtype's own code, may be arbitrarily
-     *        expensive, and - for the mutable subtypes this recovery exists for - a second reading could render
-     *        a different value again. The message then reports the rendering the recovery itself worked from,
-     *        rather than a third view of the value. The {@code BigInteger}/{@code BigDecimal} recoveries
-     *        already thread it through.
+     * @param num the source number used in overflow diagnostics
+     * @param d the value to truncate
+     * @param min the smallest permitted integer
+     * @param max the largest permitted integer
+     * @param typeName the destination type to name in an overflow message
+     * @param knownText the source's previously computed text, or {@code null} if unavailable.
+     *        Reusing it avoids calling a custom {@code toString()} again after a mutable number may have changed.
+     * @return the truncated integer in {@code [min, max]}
      * @throws ArithmeticException if {@code d} is {@code NaN} or infinite, or if {@code d} truncated toward zero is
      *         outside {@code [min, max]}
      */
@@ -3975,7 +3839,7 @@ public final class Numbers {
      * Returns {@code str} as a {@code BigDecimal}, or {@code null} if it is not one. Used where a parse failure
      * is a routing decision rather than an error, so no exception is constructed for the common rejection.
      *
-     * <p>The gate is {@link #scanDecimalText(String)}, whose accepted set is exactly the set
+     * <p>After directly decoding short decimals, the gate is {@link #scanDecimalText(String)}, whose accepted set is exactly the set
      * {@link BigDecimal#BigDecimal(String)} accepts restricted to ASCII digits, so the {@code catch} below is a
      * belt-and-braces guard rather than the routing decision it used to be &mdash; and, more importantly, the
      * integral recovery in {@link #unknownNumberToLongWithinRange(Number, long, long, String)} keys off the
@@ -3983,11 +3847,15 @@ public final class Numbers {
      */
     @MayReturnNull
     private static BigDecimal parseBigDecimalQuietly(final String str) {
-        if (str == null || scanDecimalText(str) == null) {
+        if (isEmptyToken(str)) {
             return null;
         }
 
-        return parseScannedBigDecimalQuietly(str);
+        final BigDecimal value = compactBigDecimal(str);
+        if (value != null) {
+            return value;
+        }
+        return scanDecimalText(str) == null ? null : parseScannedBigDecimalQuietly(str);
     }
 
     /** Parses an already scanned token; the JDK remains the final arbiter of exponent and scale limits. */
@@ -4033,6 +3901,8 @@ public final class Numbers {
         long pointPosition;
         /** Whether the token carries a {@code '-'} sign. */
         boolean negative;
+        /** True when even a parser restricted to signed int exponents can accept the exponent. */
+        boolean exponentFitsInt;
     }
 
     /**
@@ -4102,7 +3972,7 @@ public final class Numbers {
 
         final int significandEnd = pos;
         final int fractionDigits = pointIndex < 0 ? 0 : significandEnd - pointIndex - 1;
-        final long exponent = pos == length ? 0 : scanDecimalTextExponent(text, pos);
+        final long exponent = pos == length ? 0 : scanDecimalTextExponent(text, pos, length);
 
         if (exponent == INVALID_DECIMAL_EXPONENT) {
             return null;
@@ -4118,6 +3988,7 @@ public final class Numbers {
 
         final DecimalTextScan scan = new DecimalTextScan();
         scan.negative = sign == '-';
+        scan.exponentFitsInt = exponent == (int) exponent;
         scan.firstDigit = firstDigit;
         scan.significandEnd = significandEnd;
         scan.pointIndex = pointIndex < 0 ? significandEnd : pointIndex;
@@ -4133,7 +4004,7 @@ public final class Numbers {
         return scan;
     }
 
-    /** {@link #scanDecimalTextExponent(String, int)} outcome for an absent, malformed or over-long exponent. */
+    /** {@link #scanDecimalTextExponent(String, int, int)} outcome for an absent, malformed or over-long exponent. */
     private static final long INVALID_DECIMAL_EXPONENT = Long.MIN_VALUE;
 
     /**
@@ -4141,8 +4012,7 @@ public final class Numbers {
      * {@link #INVALID_DECIMAL_EXPONENT} when what follows is not a signed run of at most
      * {@value #MAX_DECIMAL_TEXT_EXPONENT_DIGITS} significant ASCII digits.
      */
-    private static long scanDecimalTextExponent(final String text, final int markerIndex) {
-        final int length = text.length();
+    private static long scanDecimalTextExponent(final String text, final int markerIndex, final int length) {
         int pos = markerIndex + 1;
         boolean negative = false;
 
@@ -4159,7 +4029,10 @@ public final class Numbers {
             pos++;
         }
 
-        final int digitsStart = pos;
+        if (length - pos > MAX_DECIMAL_TEXT_EXPONENT_DIGITS) {
+            return INVALID_DECIMAL_EXPONENT;
+        }
+
         long exponent = 0;
 
         while (pos < length) {
@@ -4169,15 +4042,8 @@ public final class Numbers {
                 return INVALID_DECIMAL_EXPONENT;
             }
 
-            if (pos - digitsStart < MAX_DECIMAL_TEXT_EXPONENT_DIGITS) {
-                exponent = exponent * 10 + (ch - '0');
-            }
-
+            exponent = exponent * 10 + (ch - '0');
             pos++;
-        }
-
-        if (length - digitsStart > MAX_DECIMAL_TEXT_EXPONENT_DIGITS) {
-            return INVALID_DECIMAL_EXPONENT;
         }
 
         return negative ? -exponent : exponent;
@@ -4292,7 +4158,7 @@ public final class Numbers {
      * {@link #unknownNumberToBigDecimal(Number, String)} reads it, otherwise the {@code doubleValue()} view.
      *
      * <p>The fallback goes through {@link #doubleToBigInteger(double, Number, String)}, the exact-value rule
-     * the table applies to a {@code Double} source, and <em>not</em> through the {@code BigDecimal} target's
+     * applied to a {@code Double} source, and <em>not</em> through the {@code BigDecimal} target's
      * {@link BigDecimal#valueOf(double)} rendering. It used to: the shortest round-tripping decimal of a
      * {@code double} is not its value above 2<sup>53</sup>, so a subtype with an unusable {@code toString()}
      * and a {@code doubleValue()} of {@code 4611686018427388928.0} converted to {@code Long}
@@ -4310,10 +4176,39 @@ public final class Numbers {
         final String text = num.toString();
         final DecimalTextScan scan = text == null ? null : scanDecimalText(text);
 
-        // Without an exponent, the validated grammar and scale suffice to prove BigDecimal accepts the
-        // token. Keep exponent-bearing texts on the JDK path so its additional exponent limits still apply.
-        if (scan != null && scan.significandEnd == text.length() && (scan.firstDigit < 0 || scan.pointPosition <= 0)) {
-            return BigInteger.ZERO;
+        // Keep extreme exponents on the JDK path. A long significand can make the final scale
+        // representable even when the exponent itself exceeds the signed int range.
+        if (scan != null && scan.exponentFitsInt) {
+            if (scan.firstDigit < 0 || scan.pointPosition <= 0) {
+                return BigInteger.ZERO;
+            }
+
+            // The scan validated the complete fraction. Avoid building a potentially enormous unscaled
+            // integer and a matching power of ten only to discard all digits after the decimal point.
+            if (scan.pointPosition < MAX_LONG_DECIMAL_DIGITS) {
+                return BigInteger.valueOf(truncateDecimalTextWithinRange(text, scan, num, Long.MIN_VALUE, Long.MAX_VALUE, "BigInteger"));
+            }
+
+            // The exponent can move the decimal point into the fraction. Keep only the significant
+            // digits that become integral, skipping the original point if it lies inside that prefix.
+            // Let BigDecimal supply trailing zeros when the written digits do not cover the result.
+            final long digitEnd = scan.firstDigit + scan.pointPosition;
+            final boolean crossesPoint = scan.firstDigit < scan.pointIndex && digitEnd > scan.pointIndex;
+            final long end = crossesPoint ? digitEnd + 1 : digitEnd;
+
+            if (end <= scan.significandEnd) {
+                try {
+                    final String digits = crossesPoint ? new StringBuilder((int) scan.pointPosition).append(text, scan.firstDigit, scan.pointIndex)
+                            .append(text, scan.pointIndex + 1, (int) end)
+                            .toString() : text.substring(scan.firstDigit, (int) end);
+                    final BigInteger magnitude = new BigInteger(digits);
+                    return scan.negative ? magnitude.negate() : magnitude;
+                } catch (final ArithmeticException e) {
+                    final ArithmeticException overflow = numberOverflow("BigInteger", num, text);
+                    overflow.initCause(e);
+                    throw overflow;
+                }
+            }
         }
 
         final BigDecimal decimal = scan == null ? null : parseScannedBigDecimalQuietly(text);
@@ -4336,7 +4231,7 @@ public final class Numbers {
     /**
      * The single statement of how a {@code double} value becomes a {@code BigInteger}: the <em>exact</em>
      * binary value truncated toward zero, the same answer the {@code byte}/{@code short}/{@code int}/{@code long}
-     * targets give. It backs the {@code convert} table's {@code Float}/{@code Double} to {@code BigInteger}
+     * targets give. It backs the {@code convert} method's {@code Float}/{@code Double} to {@code BigInteger}
      * entries and the unknown-{@code Number} fallback, so the rule cannot be re-derived differently at one of
      * them.
      *
@@ -4534,15 +4429,8 @@ public final class Numbers {
      * @see Long#parseLong(String)
      */
     public static long toLong(final String str, final long defaultValue) throws NumberFormatException, ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
-        }
-
-        if (str.length() < 5) {
-            final Integer result = N.stringIntCache.get(str);
-            if (result != null) {
-                return result;
-            }
         }
 
         return parseLongInRange(str, Long.MIN_VALUE, Long.MAX_VALUE, "long");
@@ -4757,7 +4645,7 @@ public final class Numbers {
      * @see Float#parseFloat(String)
      */
     public static float toFloat(final String str, final float defaultValue) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
         }
 
@@ -5015,7 +4903,7 @@ public final class Numbers {
      * @see Double#parseDouble(String)
      */
     public static double toDouble(final String str, final double defaultValue) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
         }
 
@@ -5087,7 +4975,7 @@ public final class Numbers {
 
     /**
      * The documented {@code Float} to {@code double} widening of {@link #toDouble(Object)} and of the
-     * {@code convert} table: the float's canonical decimal spelling re-read as a {@code double}, so
+     * {@code convert} method: the float's canonical decimal spelling re-read as a {@code double}, so
      * {@code 1.21f} becomes {@code 1.21} rather than the widened binary {@code 1.2100000381469727}.
      * {@link Float#toString(float)} renders {@code NaN}, {@code Infinity}, {@code -Infinity} and {@code -0.0}
      * as the exact tokens {@link Double#parseDouble(String)} reads back, so no special case is needed for them.
@@ -5237,7 +5125,7 @@ public final class Numbers {
      */
     @MayReturnNull
     public static Integer decodeInteger(final String str) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return null;
         }
 
@@ -5320,7 +5208,7 @@ public final class Numbers {
      */
     @MayReturnNull
     public static Long decodeLong(final String str) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return null;
         }
 
@@ -5404,7 +5292,7 @@ public final class Numbers {
      */
     @MayReturnNull
     public static BigInteger decodeBigInteger(final String str) throws NumberFormatException, ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return null;
         }
 
@@ -5431,17 +5319,19 @@ public final class Numbers {
             throw new AssertionError("scanners disagree on " + previewForErrorMessage(str));
         }
 
-        // SCAN_OVERFLOW: every character was validated for its radix, so only the magnitude remains, and the
-        // only failure left is the JDK's ArithmeticException for a value beyond its supported range. The scan
-        // already located the digits and the radix. Hexadecimal and octal digits pack directly into bytes;
-        // the JDK String constructor otherwise accumulates digit groups by repeated multiplication.
-        if (scan.radix == 16 || scan.radix == 8) {
-            return packPowerOfTwoRadix(str, scan.digitStart, end, scan.radix, scan.negate);
+        return parseLargeInteger(str, end, scan.prefix);
+    }
+
+    /** Parses a validated integer outside the long range, excluding any suffix at {@code end}. */
+    private static BigInteger parseLargeInteger(final String str, final int end, final int prefix) {
+        final int radix = prefixRadix(prefix);
+
+        if (radix == 10) {
+            // BigInteger accepts the sign directly. Only a decimal with a suffix needs a copy.
+            return new BigInteger(end == str.length() ? str : str.substring(0, end));
         }
 
-        final BigInteger magnitude = new BigInteger(str.substring(scan.digitStart, end), scan.radix);
-
-        return scan.negate ? magnitude.negate() : magnitude;
+        return packPowerOfTwoRadix(str, prefixLength(prefix), end, radix, prefixNegate(prefix));
     }
 
     /** Packs a fully validated, nonzero octal/hexadecimal magnitude that exceeds the long range. */
@@ -5518,16 +5408,8 @@ public final class Numbers {
      * @see #tryParseDouble(String)
      */
     public static u.OptionalInt tryParseInt(final String str) {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return u.OptionalInt.empty();
-        }
-
-        if (str.length() < 5) {
-            final Integer cached = N.stringIntCache.get(str);
-
-            if (cached != null) {
-                return u.OptionalInt.of(cached);
-            }
         }
 
         final long value = scanIntegerTokenValueOrInvalid(str, 0, integerTokenEnd(str), IntegerTokenSyntax.DECIMAL_FIRST, Integer.MIN_VALUE, Integer.MAX_VALUE);
@@ -5568,16 +5450,8 @@ public final class Numbers {
      * @see #parseLongOrElse(String, long)
      */
     public static int parseIntOrElse(final String str, final int defaultValue) {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
-        }
-
-        if (str.length() < 5) {
-            final Integer cached = N.stringIntCache.get(str);
-
-            if (cached != null) {
-                return cached;
-            }
         }
 
         final long value = scanIntegerTokenValueOrInvalid(str, 0, integerTokenEnd(str), IntegerTokenSyntax.DECIMAL_FIRST, Integer.MIN_VALUE, Integer.MAX_VALUE);
@@ -5623,16 +5497,8 @@ public final class Numbers {
      * @see #tryParseDouble(String)
      */
     public static u.OptionalLong tryParseLong(final String str) {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return u.OptionalLong.empty();
-        }
-
-        if (str.length() < 5) {
-            final Integer cached = N.stringIntCache.get(str);
-
-            if (cached != null) {
-                return u.OptionalLong.of(cached);
-            }
         }
 
         final int end = integerTokenEnd(str);
@@ -5673,16 +5539,8 @@ public final class Numbers {
      * @see #parseIntOrElse(String, int)
      */
     public static long parseLongOrElse(final String str, final long defaultValue) {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return defaultValue;
-        }
-
-        if (str.length() < 5) {
-            final Integer cached = N.stringIntCache.get(str);
-
-            if (cached != null) {
-                return cached;
-            }
         }
 
         final int end = integerTokenEnd(str);
@@ -5811,7 +5669,7 @@ public final class Numbers {
      * @return whether {@code str} has valid floating-point syntax
      */
     static boolean quickCheckForIsParsable(final String str) {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return false;
         }
 
@@ -6187,7 +6045,7 @@ public final class Numbers {
      */
     @MayReturnNull
     public static Float parseFloat(final String str) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return null;
         }
 
@@ -6234,7 +6092,7 @@ public final class Numbers {
      */
     @MayReturnNull
     public static Double parseDouble(final String str) throws NumberFormatException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return null;
         }
 
@@ -6300,8 +6158,13 @@ public final class Numbers {
      */
     @MayReturnNull
     public static BigDecimal parseBigDecimal(final String str) throws NumberFormatException, ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return null;
+        }
+
+        final BigDecimal value = compactBigDecimal(str);
+        if (value != null) {
+            return value;
         }
 
         if (!quickCheckForNumericParsing(str)) {
@@ -6358,8 +6221,13 @@ public final class Numbers {
      * @see Float#parseFloat(String)
      */
     public static u.OptionalFloat tryParseFloat(final String str) {
-        if (Strings.isEmpty(str) || str.length() > MAX_FLOATING_POINT_TOKEN_LENGTH) {
+        if (isEmptyToken(str) || str.length() > MAX_FLOATING_POINT_TOKEN_LENGTH) {
             return u.OptionalFloat.empty();
+        }
+
+        final float value = compactFloat(str, str.length());
+        if (!Float.isNaN(value)) {
+            return u.OptionalFloat.of(value);
         }
 
         if (!quickCheckForIsParsable(str)) {
@@ -6413,8 +6281,13 @@ public final class Numbers {
      * @see Double#parseDouble(String)
      */
     public static u.OptionalDouble tryParseDouble(final String str) {
-        if (Strings.isEmpty(str) || str.length() > MAX_FLOATING_POINT_TOKEN_LENGTH) {
+        if (isEmptyToken(str) || str.length() > MAX_FLOATING_POINT_TOKEN_LENGTH) {
             return u.OptionalDouble.empty();
+        }
+
+        final double value = compactDouble(str, str.length());
+        if (!Double.isNaN(value)) {
+            return u.OptionalDouble.of(value);
         }
 
         if (!quickCheckForIsParsable(str)) {
@@ -6448,7 +6321,7 @@ public final class Numbers {
      * @return {@code false} if {@code str} is definitely not numeric, {@code true} if full parsing is needed
      */
     private static boolean quickCheckForNumericParsing(final String str) {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return false;
         }
 
@@ -6518,7 +6391,7 @@ public final class Numbers {
      *         otherwise {@link #CREATABLE_NO_DIGITS} or {@link #CREATABLE_SCALE_OUT_OF_RANGE}
      */
     private static int scanCreatable(final String str) {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return CREATABLE_NO_DIGITS;
         }
 
@@ -6550,7 +6423,7 @@ public final class Numbers {
             }
 
             for (int i = hexStart; i < length; i++) {
-                if (!isAsciiHexDigit(str.charAt(i))) {
+                if (Hex.asciiDigit(str.charAt(i)) < 0) {
                     return i;
                 }
             }
@@ -6674,10 +6547,6 @@ public final class Numbers {
         };
     }
 
-    private static boolean isAsciiHexDigit(final char ch) {
-        return ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F';
-    }
-
     /**
      * Returns the index of the first digit that disqualifies {@code str[start, end)} as a leading-zero octal
      * literal, or {@code -1} when the range is not leading-zero octal at all or is a valid one. The returned
@@ -6700,7 +6569,7 @@ public final class Numbers {
     /**
      * Returns {@code true} if a decimal-form token has a non-zero digit in its significand, i.e. before any
      * {@code e}/{@code E}. Index-based on purpose: {@link #createNumberAfterQuickCheck(String)} and
-     * {@link #createFloatingAfterTypeSuffix(String, boolean)} ask this for decimal tokens that a JDK parser
+     * {@link #createFloatingAfterQuickCheck(String, int, boolean)} ask this for decimal tokens that a JDK parser
      * reduced to zero, so it must not allocate mantissa/fraction substrings to answer.
      *
      * @param str a token with no hexadecimal digits (already accepted by {@link #scanCreatable(String)})
@@ -6961,7 +6830,7 @@ public final class Numbers {
      */
     @MayReturnNull
     public static Number createNumber(final String str) throws NumberFormatException, ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return null;
         }
 
@@ -7008,7 +6877,7 @@ public final class Numbers {
      * @see #isCreatable(String)
      */
     public static u.Optional<Number> tryCreateNumber(final String str) throws ArithmeticException {
-        if (Strings.isEmpty(str)) {
+        if (isEmptyToken(str)) {
             return u.Optional.empty();
         }
 
@@ -7048,66 +6917,19 @@ public final class Numbers {
 
         final char lastChar = str.charAt(len - 1);
 
-        // Detect if the return type has been requested. The digit test is ASCII-explicit, like every other
-        // one in this class: Character.isDigit would also admit non-ASCII Unicode digits, which this class
-        // rejects everywhere. Nothing changes today -- scanCreatable has already rejected any such character
-        // before this runs -- but it removes the one place a reader had to go and prove that to be sure.
-        final boolean requestType = !(lastChar >= '0' && lastChar <= '9') && lastChar != '.';
-
-        if (requestType) {
-            //Requesting a specific type.
-            switch (lastChar) {
-                case 'l':
-                case 'L':
-                    // scanCreatable already proved the payload is a signed decimal/octal integer token with no
-                    // decimal point and no exponent, so it is scanned in place: neither the suffix-stripping
-                    // substring nor the old Strings.isNumeric re-validation is needed, and a token that fits in
-                    // a long never allocates a copy of the input at all.
-                    return createIntegralAfterQuickCheck(str, len - 1, false);
-                case 'f':
-                case 'F':
-                    return createFloatingAfterTypeSuffix(str, true);
-                case 'd':
-                case 'D':
-                    return createFloatingAfterTypeSuffix(str, false);
-                default:
-                    // Unreachable: quickCheckForIsCreatable only admits the suffixes l/L/f/F/d/D.
-                    throw notAValidNumber(str, "number", null);
-            }
-        }
-        //User doesn't have a preference on the return type, so let's start
-        //small and go from there...
-        // scanCreatable has already rejected an exponent marker with no digits after it, so an 'e'/'E'
-        // anywhere in the token means a complete exponent.
-        final boolean hasExponent = str.indexOf('e') >= 0 || str.indexOf('E') >= 0;
-
-        if (str.indexOf('.') < 0 && !hasExponent) { // no decimal point and no exponent
-            //Must be an Integer, Long, Biginteger
-            return createIntegralAfterQuickCheck(str, len, true);
-        }
-
-        try {
-            final double d = Double.parseDouble(str);
-
-            if (Double.isInfinite(d) || (d == 0.0d && hasNonZeroSignificandDigit(str))) {
-                return parseBigDecimal(str);
-            }
-
-            return d;
-        } catch (final NumberFormatException nfe) {
-            try {
-                return parseBigDecimal(str);
-            } catch (final NumberFormatException e) {
-                throw notAValidNumber(str, "number", e);
-            }
-        }
+        return switch (lastChar) {
+            case 'l', 'L' -> createIntegralAfterQuickCheck(str, len - 1, false);
+            case 'f', 'F' -> createFloatingAfterQuickCheck(str, len - 1, true);
+            case 'd', 'D' -> createFloatingAfterQuickCheck(str, len - 1, false);
+            default -> str.indexOf('.') < 0 && str.indexOf('e') < 0 && str.indexOf('E') < 0 ? createIntegralAfterQuickCheck(str, len, true)
+                    : createFloatingAfterQuickCheck(str, len, false);
+        };
     }
 
     /**
      * Creates an {@link Integer}, {@link Long}, or {@link BigInteger} from an already-validated integral token, excluding any suffix.
-     * This helper serves the unsuffixed decimal/octal and hexadecimal paths. One range-checked scan selects the
-     * narrowest fitting type directly, instead of catching overflow from successively wider decode attempts;
-     * only values beyond the {@code long} range reach {@code decodeBigInteger}.
+     * One range-checked scan selects the narrowest fitting type allowed by the suffix.
+     * Only values beyond the {@code long} range need arbitrary-precision parsing.
      *
      * @param str the input, whose prefix {@code [0, end)} is the validated token (sign, decimal/octal/hex digits)
      * @param end the index after the token's last digit: {@code str.length()} on the unsuffixed paths, and
@@ -7130,45 +6952,45 @@ public final class Numbers {
             return Long.valueOf(value);
         }
 
-        // Only a token beyond the long range needs the suffix-stripping copy that BigInteger's String
-        // constructor requires; the common case above never allocates one.
-        final String token = end == str.length() ? str : str.substring(0, end);
-
+        // scanCreatable checked every digit, including those after the first overflow. Reuse its
+        // validated range so even a very long octal token can be packed without copying the text.
         try {
-            return decodeBigInteger(token);
+            return parseLargeInteger(str, end, scanIntegerTokenPrefix(str, 0, end, IntegerTokenSyntax.DECODE));
         } catch (final NumberFormatException e) {
             throw notAValidNumber(str, "number", e);
         }
     }
 
     /**
-     * Shared {@code f}/{@code F} and {@code d}/{@code D} suffix handling for {@link #createNumber(String)}.
-     * The last {@link NumberFormatException} from the JDK parsers or {@code parseBigDecimal} is attached as the
-     * cause of the unified fallback.
+     * Tries the requested floating-point type, promoting nonzero underflows and infinities to a wider type.
+     * The JDK parsers accept a trailing type suffix directly and apply no token length limit.
      *
-     * <p>The JDK parsers are called directly rather than through {@link #parseFloat(String)}/
-     * {@link #parseDouble(String)}: the {@code create} family applies no length limit (the value alone selects
-     * the type), whereas those two reject a token longer than {@link #MAX_FLOATING_POINT_TOKEN_LENGTH}.</p>
-     *
-     * @param str the original input string, including the trailing type suffix
-     * @param tryFloat {@code true} to try {@code Float} first (for {@code f}/{@code F}),
-     *        {@code false} to start at {@code Double} (for {@code d}/{@code D})
+     * @param str the validated token, including any suffix
+     * @param payloadEnd the exclusive end of the number before any suffix
+     * @param tryFloat whether the token has an explicit f or F suffix
      * @return the created {@link Float}, {@link Double}, or {@link BigDecimal}
-     * @throws NumberFormatException if the value cannot be converted to any floating/decimal type
+     * @throws NumberFormatException if the value cannot be converted to any floating or decimal type
      */
-    private static Number createFloatingAfterTypeSuffix(final String str, final boolean tryFloat) throws NumberFormatException {
-        final int payloadEnd = str.length() - 1;
-        NumberFormatException lastFailure = null;
-
+    private static Number createFloatingAfterQuickCheck(final String str, final int payloadEnd, final boolean tryFloat) throws NumberFormatException {
         if (tryFloat) {
+            final float value = compactFloat(str, payloadEnd);
+            if (!Float.isNaN(value)) {
+                return value;
+            }
+
             try {
                 final float f = Float.parseFloat(str);
                 // Primitive comparison on purpose: -0.0f must count as "underflowed to zero".
                 if (!(Float.isInfinite(f) || f == 0.0F && hasNonZeroSignificandDigit(str))) {
                     return f;
                 }
-            } catch (final NumberFormatException e) {
-                lastFailure = notAValidNumber(str, "Float", e);
+            } catch (final NumberFormatException ignored) {
+                // Try double before falling back to BigDecimal.
+            }
+        } else {
+            final double value = compactDouble(str, payloadEnd);
+            if (!Double.isNaN(value)) {
+                return value;
             }
         }
 
@@ -7178,17 +7000,15 @@ public final class Numbers {
             if (!(Double.isInfinite(d) || d == 0.0d && hasNonZeroSignificandDigit(str))) {
                 return d;
             }
-        } catch (final NumberFormatException e) {
-            lastFailure = notAValidNumber(str, "Double", e);
+        } catch (final NumberFormatException ignored) {
+            // BigDecimal supplies the diagnostic if all parsers reject the token.
         }
 
         try {
             return parseBigDecimal(str.substring(0, payloadEnd));
         } catch (final NumberFormatException e) {
-            lastFailure = e;
+            throw notAValidNumberWithBoundedCause(str, "number", e);
         }
-
-        throw notAValidNumberWithBoundedCause(str, "number", lastFailure);
     }
 
     /**
@@ -7728,11 +7548,10 @@ public final class Numbers {
      * </ul>
      *
      * <p>This method computes {@code Math.log(x) / Math.log(2)}. The result is <em>not</em> exact at every power
-     * of two: {@code Math.log} is only required to be within 1 ulp, and the division rounds again, so for example
-     * {@code log2(0x1p29)} evaluates to {@code 29.000000000000004} and {@code log2(0x1p-1066)} to
-     * {@code -1066.0000000000002} (a little over a fifth of all powers of two are affected on current JDKs).
-     * At such a power of two one of {@code Math.floor}/{@code Math.ceil} is off by one ({@code Math.ceil} for
-     * {@code 0x1p29}, {@code Math.floor} for {@code 0x1p-1066}).</p>
+     * of two. {@code Math.log} is accurate to within 1 ulp and division rounds again. On some JDKs,
+     * {@code log2(0x1p29)} evaluates to {@code 29.000000000000004}, so applying {@code Math.ceil}
+     * gives 30. Similarly, {@code log2(0x1p-1066)} can evaluate to {@code -1066.0000000000002},
+     * so applying {@code Math.floor} gives -1067.</p>
      *
      * <p>If the result of this method will be immediately rounded to an {@code int},
      * use {@link #log2(double, RoundingMode)}, which applies the requested rounding to the exact logarithm.</p>
@@ -7741,10 +7560,10 @@ public final class Numbers {
      * <pre>{@code
      * double log1 = Numbers.log2(8.0);     // returns 3.0 (2^3 = 8)
      * double log2 = Numbers.log2(16.0);    // returns 4.0 (2^4 = 16)
-     * double log3 = Numbers.log2(10.0);    // returns ~3.321928 (exact log2(10))
+     * double log3 = Numbers.log2(10.0);    // returns approximately 3.321928
      * double log4 = Numbers.log2(1024.0);  // returns 10.0 (2^10 = 1024)
      * double log5 = Numbers.log2(0.5);     // returns -1.0 (2^-1 = 0.5)
-     * double log8 = Numbers.log2(0x1p29);  // returns 29.000000000000004 (inexact at this power of two: Math.ceil gives 30)
+     * int exponent = Numbers.log2(0x1p29, RoundingMode.CEILING);  // returns 29
      *
      * // Edge cases: this method never throws
      * double log6 = Numbers.log2(0.0);   // returns -Infinity
@@ -7916,10 +7735,11 @@ public final class Numbers {
                     return prefixComparison < 0 ? logFloor : logFloor + 1;
                 }
 
-                // Since sqrt(2) is irrational, log2(x) - logFloor cannot be exactly 0.5
-                //
-                // To determine which side of logFloor.5 the logarithm is,
-                // we compare x^2 to 2^(2 * logFloor + 1).
+                if (x.bitLength() > 2048) {
+                    return aboveLogMidpoint(x, BigInteger.TWO, shift -> BigInteger.ONE.shiftLeft(logFloor - shift)) ? logFloor + 1 : logFloor;
+                }
+
+                // No exact tie is possible because sqrt(2) is irrational.
                 final BigInteger x2 = x.pow(2);
                 final int logX2Floor = x2.bitLength() - 1;
                 return (logX2Floor < 2 * logFloor + 1) ? logFloor : logFloor + 1;
@@ -8197,10 +8017,6 @@ public final class Numbers {
         final boolean isPowerOfTen = logFloor >= 0 && logFloor < EXACT_DOUBLE_POWERS_OF_TEN.length && x == EXACT_DOUBLE_POWERS_OF_TEN[logFloor];
 
         switch (mode) {
-            case UNNECESSARY:
-                checkRoundingUnnecessary(isPowerOfTen);
-                return logFloor;
-
             case FLOOR:
                 return logFloor;
 
@@ -8352,12 +8168,70 @@ public final class Numbers {
                     return floorLog + 1;
                 }
 
-                // Since sqrt(10) is irrational, log10(x) - floorLog can never be exactly 0.5
+                if (xBits > 2048) {
+                    return aboveLogMidpoint(x, BigInteger.TEN, floorPow::shiftRight) ? floorLog + 1 : floorLog;
+                }
+
+                // No exact tie is possible because sqrt(10) is irrational.
                 final BigInteger x2 = x.pow(2);
                 final BigInteger halfPowerSquared = floorPow.pow(2).multiply(BigInteger.TEN);
                 return (x2.compareTo(halfPowerSquared) <= 0) ? floorLog : floorLog + 1;
             default:
                 throw new AssertionError();
+        }
+    }
+
+    /**
+     * Compares x with the next logarithmic half step, power * sqrt(base), for base 2 or 10.
+     * A full square may be wider than BigInteger itself. Compare matching prefixes first,
+     * obtaining the lower power shifted right by the same number of places as x.
+     */
+    private static boolean aboveLogMidpoint(final BigInteger x, final BigInteger base, final IntFunction<BigInteger> shiftedPower) {
+        final int bits = x.bitLength();
+
+        // Even the largest prefix and its successor can be squared and multiplied by ten safely.
+        for (int width = 512; width <= (1 << 29); width <<= 1) {
+            final int shift = Math.max(0, bits - width);
+            final BigInteger a = x.shiftRight(shift);
+            final BigInteger b = shiftedPower.apply(shift);
+            final BigInteger baseTimesB2 = base.multiply(b.pow(2));
+
+            if (shift == 0) {
+                return a.pow(2).compareTo(baseTimesB2) > 0;
+            }
+
+            // In units of 2^shift the operands lie in [a, a + 1) and [b, b + 1).
+            if (a.add(BigInteger.ONE).pow(2).compareTo(baseTimesB2) <= 0) {
+                return false;
+            }
+            if (a.pow(2).compareTo(base.multiply(b.add(BigInteger.ONE).pow(2))) >= 0) {
+                return true;
+            }
+        }
+
+        return ratioAboveRoot(x, shiftedPower.apply(0), base.equals(BigInteger.TWO) ? 1 : 3);
+    }
+
+    // The remaining inputs are too large to square exactly. For n = 1 or 3,
+    // sqrt(n^2 + 1) has continued fraction [n, 2n, 2n, ...].
+    // Compare positive numerator / denominator to it one quotient at a time. Taking
+    // reciprocals reverses the comparison. The rational terminates, the root never does.
+    static boolean ratioAboveRoot(BigInteger numerator, BigInteger denominator, final int n) {
+        BigInteger expected = BigInteger.valueOf(n);
+        final BigInteger repeated = expected.shiftLeft(1);
+        boolean reversed = false;
+
+        while (true) {
+            final BigInteger[] division = numerator.divideAndRemainder(denominator);
+            final int cmp = division[0].compareTo(expected);
+            if (cmp != 0 || division[1].signum() == 0) {
+                return reversed != (cmp > 0);
+            }
+
+            numerator = denominator;
+            denominator = division[1];
+            expected = repeated;
+            reversed = !reversed;
         }
     }
 
@@ -8563,7 +8437,8 @@ public final class Numbers {
      * @see #ceilingPowerOfTwo(BigInteger)
      */
     public static BigInteger floorPowerOfTwo(final BigInteger x) throws IllegalArgumentException {
-        return BigInteger.ZERO.setBit(log2(x, RoundingMode.FLOOR));
+        final int exponent = log2(x, RoundingMode.FLOOR);
+        return x.getClass() == BigInteger.class && x.getLowestSetBit() == exponent ? x : BigInteger.ONE.shiftLeft(exponent);
     }
 
     /**
@@ -8692,7 +8567,7 @@ public final class Numbers {
          *          since Math.sqrt is monotonic.
          * (long) Math.sqrt(k * k) <= (long) Math.sqrt(x) <= (long) Math.sqrt((k + 1) * (k + 1))
          *          since casting to long is monotonic
-         * k <= (long) Math.sqrt(x)              = k + 1
+         * k <= (long) Math.sqrt(x)             <= k + 1
          *          since (long) Math.sqrt((double) (k * k)) == k for every k <= FLOOR_SQRT_MAX_LONG:
          *          rounding k * k to a double moves it by at most k * k / 2^53, which moves its square
          *          root by less than half an ulp of k, so the correctly rounded Math.sqrt lands on k.
@@ -8898,8 +8773,9 @@ public final class Numbers {
             case HALF_UP:
                 final int absRem = abs(rem);
                 final int cmpRemToHalfDivisor = absRem - (abs(q) - absRem);
-                // subtracting two nonnegative ints can't overflow
-                // cmpRemToHalfDivisor has the same sign as compare(abs(rem), abs(q) / 2).
+                // The remainder is nonzero and smaller in magnitude than q. Even for q == MIN_VALUE,
+                // where abs(q) stays negative, the inner subtraction wraps to the correct positive
+                // distance from the next multiple. Comparing these two distances cannot overflow.
                 if (cmpRemToHalfDivisor == 0) { // exactly on the half mark
                     increment = (mode == HALF_UP || (mode == HALF_EVEN && (div & 1) != 0));
                 } else {
@@ -9000,8 +8876,9 @@ public final class Numbers {
             case HALF_UP:
                 final long absRem = abs(rem);
                 final long cmpRemToHalfDivisor = absRem - (abs(q) - absRem);
-                // subtracting two nonnegative longs can't overflow
-                // cmpRemToHalfDivisor has the same sign as compare(abs(rem), abs(q) / 2).
+                // The remainder is nonzero and smaller in magnitude than q. Even for q == MIN_VALUE,
+                // where abs(q) stays negative, the inner subtraction wraps to the correct positive
+                // distance from the next multiple. Comparing these two distances cannot overflow.
                 if (cmpRemToHalfDivisor == 0) { // exactly on the half mark
                     increment = (mode == HALF_UP || (mode == HALF_EVEN && (div & 1) != 0)); //NOSONAR
                 } else {
@@ -9061,12 +8938,28 @@ public final class Numbers {
             throw new ArithmeticException("/ by zero");
         }
 
-        // Deliberate: scale-0 BigDecimal division, the same implementation as Guava's BigIntegerMath.divide.
-        // Hand-rolling this over p.divideAndRemainder(q) -- as the primitive divide(int/long) overloads above
-        // do -- looks leaner but measures slower: new BigDecimal(BigInteger) is a wrapper with no magnitude
-        // copy, and scale-0 divide bottoms out in the same BigInteger division, while the manual form adds a
-        // BigInteger[], abs(), shiftLeft(1), compareTo and valueOf()+add(). Measured ~2x slower for 32-bit
-        // operands and no better until roughly 16k-bit ones. Do not "optimize" this into the manual form.
+        // Preserve BigDecimal's handling of subclasses and its cause for inexact UNNECESSARY divisions.
+        if (p.getClass() == BigInteger.class && q.getClass() == BigInteger.class) {
+            if (p.signum() == 0 || q.equals(BigInteger.ONE)) {
+                return p;
+            }
+            if (q.equals(BigInteger.valueOf(-1))) {
+                // Let valueOf reuse small quotients. Negate larger magnitudes directly, including Long.MIN_VALUE.
+                return p.bitLength() <= 5 ? BigInteger.valueOf(-p.intValue()) : p.negate();
+            }
+            if (fitsInLong(p) && fitsInLong(q)) {
+                final long dividend = p.longValue();
+                final long divisor = q.longValue();
+                if (mode != RoundingMode.UNNECESSARY || dividend % divisor == 0) {
+                    return BigInteger.valueOf(divide(dividend, divisor, mode));
+                }
+            } else if (mode == RoundingMode.DOWN) {
+                return p.divide(q);
+            }
+        }
+
+        // Scale-zero division avoids the intermediate array and extra magnitudes needed to round
+        // BigInteger.divideAndRemainder by hand.
         final BigDecimal pDec = new BigDecimal(p);
         final BigDecimal qDec = new BigDecimal(q);
 
@@ -9513,6 +9406,12 @@ public final class Numbers {
         N.checkArgNotNull(a, cs.a);
         N.checkArgNotNull(b, cs.b);
 
+        // Keep the possible 2^63 result and subclasses on BigInteger's path.
+        if (a.getClass() == BigInteger.class && b.getClass() == BigInteger.class && a.signum() != 0 && b.signum() != 0 && a.bitLength() < 63
+                && b.bitLength() < 63) {
+            return BigInteger.valueOf(gcd(a.longValue(), b.longValue()));
+        }
+
         return a.gcd(b);
     }
 
@@ -9552,6 +9451,11 @@ public final class Numbers {
 
         if (a.signum() == 0 || b.signum() == 0) {
             return BigInteger.ZERO;
+        }
+
+        // For either sign, |x| <= 2^x.bitLength(). Even the unreduced product must fit.
+        if (a.getClass() == BigInteger.class && b.getClass() == BigInteger.class && (long) a.bitLength() + b.bitLength() < 63) {
+            return BigInteger.valueOf(lcm(a.longValue(), b.longValue()));
         }
 
         return a.divide(a.gcd(b)).multiply(b).abs();
@@ -9795,10 +9699,8 @@ public final class Numbers {
                         accum = multiplyExactForPow(accum, b, origB, origK);
                     }
                     k >>= 1;
-                    if (k > 0) {
-                        checkNoOverflow(-FLOOR_SQRT_MAX_INT <= b && b <= FLOOR_SQRT_MAX_INT, origB, origK);
-                        b *= b;
-                    }
+                    checkNoOverflow(-FLOOR_SQRT_MAX_INT <= b && b <= FLOOR_SQRT_MAX_INT, origB, origK);
+                    b *= b;
             }
         }
     }
@@ -9869,10 +9771,8 @@ public final class Numbers {
                         accum = multiplyExactForPow(accum, b, origB, origK);
                     }
                     k >>= 1;
-                    if (k > 0) {
-                        checkNoOverflow(-FLOOR_SQRT_MAX_LONG <= b && b <= FLOOR_SQRT_MAX_LONG, origB, origK);
-                        b *= b;
-                    }
+                    checkNoOverflow(-FLOOR_SQRT_MAX_LONG <= b && b <= FLOOR_SQRT_MAX_LONG, origB, origK);
+                    b *= b;
             }
         }
     }
@@ -10067,27 +9967,13 @@ public final class Numbers {
      * @see #multiplyExact(long, long)
      */
     public static long saturatedMultiply(final long a, final long b) {
-        // Hacker's Delight 2-13: nlz(x) + nlz(~x) counts the leading sign bits of x (sign bit included), so
-        // the four counts together bound |a * b|. Above 65 the product is at most 2^62 and fits; below 64 it is at least 2^63
-        // and cannot be exactly -2^63 (that needs two powers of two, which land on 64), so it overflows; at
-        // 64 or 65 it may go either way, so the product is formed and verified by result / a == b.
-        // Long.MIN_VALUE times a negative a is caught before that check: it always overflows, and for
-        // a == -1 the wrapped product Long.MIN_VALUE would pass the division check.
-        final int leadingZeros = Long.numberOfLeadingZeros(a) + Long.numberOfLeadingZeros(~a) + Long.numberOfLeadingZeros(b) + Long.numberOfLeadingZeros(~b);
-        if (leadingZeros > Long.SIZE + 1) {
-            return a * b;
+        final long product = a * b;
+        // A signed product fits exactly when its high word is the sign extension of its low word.
+        if (Math.multiplyHigh(a, b) == product >> (Long.SIZE - 1)) {
+            return product;
         }
-        // the return value if we will overflow (which we calculate by overflowing a long :) )
-        final long limit = Long.MAX_VALUE + ((a ^ b) >>> (Long.SIZE - 1));
-        if (leadingZeros < Long.SIZE || (a < 0 && b == Long.MIN_VALUE)) { //NOSONAR
-            // overflow
-            return limit;
-        }
-        final long result = a * b;
-        if (a == 0 || result / a == b) {
-            return result;
-        }
-        return limit;
+
+        return (a ^ b) < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
     }
 
     /**
@@ -10159,12 +10045,10 @@ public final class Numbers {
                         accum = saturatedMultiply(accum, b);
                     }
                     k >>= 1;
-                    if (k > 0) {
-                        if (-FLOOR_SQRT_MAX_INT > b || b > FLOOR_SQRT_MAX_INT) {
-                            return limit;
-                        }
-                        b *= b;
+                    if (-FLOOR_SQRT_MAX_INT > b || b > FLOOR_SQRT_MAX_INT) {
+                        return limit;
                     }
+                    b *= b;
             }
         }
     }
@@ -10240,12 +10124,10 @@ public final class Numbers {
                         accum = saturatedMultiply(accum, b);
                     }
                     k >>= 1;
-                    if (k > 0) {
-                        if (-FLOOR_SQRT_MAX_LONG > b || b > FLOOR_SQRT_MAX_LONG) {
-                            return limit;
-                        }
-                        b *= b;
+                    if (-FLOOR_SQRT_MAX_LONG > b || b > FLOOR_SQRT_MAX_LONG) {
+                        return limit;
                     }
+                    b *= b;
             }
         }
     }
@@ -10603,8 +10485,9 @@ public final class Numbers {
      * {@code 0! = 1}. If the true result would exceed {@code Double.MAX_VALUE}, this method
      * returns {@code Double.POSITIVE_INFINITY}.</p>
      *
-     * <p>The result is within 1 ulp of the true value, providing accurate floating-point
-     * approximations for factorial values.</p>
+     * <p>All finite results are correctly rounded to the nearest {@code double}. The first request for a
+     * finite factorial above {@code 20!} computes and caches the 150 values from {@code 21!} to {@code 170!}.
+     * Smaller factorials use the existing {@code long} table.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10632,16 +10515,25 @@ public final class Numbers {
      */
     public static double factorialToDouble(final int n) throws IllegalArgumentException {
         checkNonNegative(n, cs.n);
-        if (n > MAX_FACTORIAL) {
-            return Double.POSITIVE_INFINITY;
-        } else {
-            // Multiplying the last (n & 0xf) values into their own accumulator gives a more accurate
-            // result than multiplying by everySixteenthFactorial[n >> 4] directly.
-            double accum = 1.0;
-            for (int i = 1 + (n & ~0xf); i <= n; i++) {
-                accum *= i;
+        if (n < long_factorials.length) {
+            return long_factorials[n];
+        }
+
+        return n > MAX_FACTORIAL ? Double.POSITIVE_INFINITY : DoubleFactorials.VALUES[n - long_factorials.length];
+    }
+
+    // Keep the additional table and its bounded one-time computation out of unrelated Numbers calls.
+    // Multiplying a rounded factorial by the next factors can drift by more than an ulp (e.g. at 154!).
+    private static final class DoubleFactorials {
+        private static final double[] VALUES = new double[MAX_FACTORIAL + 1 - long_factorials.length];
+
+        static {
+            BigInteger factorial = BigInteger.valueOf(long_factorials[long_factorials.length - 1]);
+
+            for (int n = long_factorials.length; n <= MAX_FACTORIAL; n++) {
+                factorial = factorial.multiply(BigInteger.valueOf(n));
+                VALUES[n - long_factorials.length] = factorial.doubleValue();
             }
-            return accum * everySixteenthFactorial[n >> 4];
         }
     }
 
@@ -10652,8 +10544,8 @@ public final class Numbers {
      * {@code 0! = 1}. This method supports arbitrary-precision computation and can handle
      * very large values of {@code n}.</p>
      *
-     * <p><b>Performance Note:</b> This method uses an efficient binary recursive algorithm with
-     * balanced multiplies. It removes all factors of 2 from intermediate products and shifts them
+     * <p><b>Performance Note:</b> Balanced multiplication keeps at most one partial product for each
+     * power-of-two batch size. It removes all factors of 2 from intermediate products and shifts them
      * back in at the end. The result takes <i>O(n log n)</i> space, so use cautiously for very
      * large values of {@code n}.</p>
      *
@@ -10692,21 +10584,14 @@ public final class Numbers {
         checkNonNegative(n, cs.n);
 
         if (n > MAX_FACTORIAL_TO_BIG_INTEGER_ARG) {
-            // Before the O(n log n) pre-sized list below: for n = Integer.MAX_VALUE that list alone is a
-            // billion references, so the call died with OutOfMemoryError in milliseconds (or, with a huge
-            // heap, hours later in the product list) instead of reporting that the result cannot exist.
             throw new ArithmeticException("factorialToBigInteger(" + n + ") overflow: the result exceeds the supported BigInteger magnitude");
         }
 
-        // If the factorial is small enough, just use LongMath to do it.
         if (n < long_factorials.length) {
             return BigInteger.valueOf(long_factorials[n]);
         }
 
-        // Use long multiplication: n * log2(n) overflows int for large n. The quotient fits in an
-        // int for every non-negative int n because log2(n) is at most 31 and the divisor is 64.
-        final int approxSize = (int) divide((long) n * log2(n, CEILING), Long.SIZE, CEILING);
-        final ArrayList<BigInteger> bignums = new ArrayList<>(approxSize);
+        final BigInteger[] partials = new BigInteger[Integer.SIZE - Integer.numberOfLeadingZeros(n)];
 
         // Start from the pre-computed maximum long factorial.
         final int startingNumber = long_factorials.length;
@@ -10736,7 +10621,18 @@ public final class Numbers {
             final int normalizedBits = bits - tz;
             // If it doesn't fit in a long, then we store off the intermediate product.
             if (normalizedBits + productBits >= Long.SIZE) {
-                bignums.add(BigInteger.valueOf(product));
+                // Level i holds the product of 2^i batches. Carry equal-sized batches into the next
+                // level immediately so the tree needs only O(log n) live products, even for a huge n.
+                BigInteger carry = BigInteger.valueOf(product);
+                int level = 0;
+
+                while (partials[level] != null) {
+                    carry = carry.multiply(partials[level]);
+                    partials[level++] = null;
+                }
+
+                partials[level] = carry;
+
                 product = normalizedNum;
                 productBits = normalizedBits;
             } else {
@@ -10744,12 +10640,16 @@ public final class Numbers {
                 productBits = Long.SIZE - Long.numberOfLeadingZeros(product);
             }
         }
-        // Check for leftovers.
-        if (product > 1) {
-            bignums.add(BigInteger.valueOf(product));
+        // Fold smallest levels first. Together those levels hold fewer batches than
+        // the next occupied level, keeping the final multiplications balanced.
+        BigInteger result = BigInteger.valueOf(product);
+        for (final BigInteger partial : partials) {
+            if (partial != null) {
+                result = result.multiply(partial);
+            }
         }
-        // Efficiently multiply all the intermediate products together.
-        return listProduct(bignums).shiftLeft(shift);
+
+        return result.shiftLeft(shift);
     }
 
     /**
@@ -11329,13 +11229,9 @@ public final class Numbers {
      * <p><b>Note:</b> this method throws an {@code IllegalArgumentException} for a {@code null} or empty array,
      * whereas {@link N#average(long...)} returns {@code 0d} for a {@code null} or empty array.</p>
      *
-     * <p><b>Guarantee:</b> no intermediate sum overflows, whatever the magnitudes involved, so a series whose
-     * total exceeds the {@code long} range still averages correctly rather than wrapping &mdash;
-     * {@code mean(Long.MAX_VALUE, Long.MAX_VALUE)} is {@code 9.223372036854776E18}, not a negative value.
-     * The result is <em>not</em> guaranteed to be the correctly rounded mean: the exact integral total is
-     * converted to {@code double} before the division, so once it exceeds 2<sup>53</sup> in magnitude the
-     * result can be one ulp off even when the exact mean is representable &mdash;
-     * {@code mean(18014398509481986L, 0L, 0L)} is {@code 6.004799503160661E15}, whereas the exact mean is
+     * <p>The sum is exact even when an intermediate total exceeds the {@code long} range.
+     * The quotient is rounded once to the nearest {@code double}, with ties to even.
+     * For example, {@code mean(18014398509481986L, 0L, 0L)} returns exactly
      * {@code 6004799503160662}.</p>
      *
      * @param values a nonempty series of values
@@ -11712,7 +11608,7 @@ public final class Numbers {
         N.checkArgNotNull(roundingMode, cs.roundingMode);
 
         // Every finite float's canonical decimal scale is at most 46. Zero is unchanged at every scale.
-        if (!Float.isFinite(x) || x == 0.0f || scale >= 46) {
+        if (!Float.isFinite(x) || x == 0.0f || scale >= 46 || (scale >= 0 && x == Math.rint(x))) {
             return x;
         }
 
@@ -11780,7 +11676,8 @@ public final class Numbers {
         N.checkArgNotNull(roundingMode, cs.roundingMode);
 
         // 400 exceeds every finite double's canonical decimal scale (at most 325).
-        if (!Double.isFinite(x) || x == 0.0d || scale >= 400) {
+        // An integral input has no fractional digits to round at a nonnegative scale.
+        if (!Double.isFinite(x) || x == 0.0d || scale >= 400 || (scale >= 0 && x == Math.rint(x))) {
             return x;
         }
 
@@ -12074,7 +11971,6 @@ public final class Numbers {
      * @see Float#compare(float, float)
      */
     public static boolean fuzzyEquals(final float a, final float b, final float tolerance) throws IllegalArgumentException {
-        // Check that tolerance is valid (non-negative and not NaN)
         if (tolerance < 0.0 || Float.isNaN(tolerance)) {
             // Builder's eager tolerance check duplicates this text and BuilderRegressionTest pins the two equal.
             throw new IllegalArgumentException("tolerance must be non-negative and not NaN");
@@ -12130,7 +12026,6 @@ public final class Numbers {
      * @see Double#compare(double, double)
      */
     public static boolean fuzzyEquals(final double a, final double b, final double tolerance) throws IllegalArgumentException {
-        // Check that tolerance is valid (non-negative and not NaN)
         if (tolerance < 0.0 || Double.isNaN(tolerance)) {
             // Builder's eager tolerance check duplicates this text and BuilderRegressionTest pins the two equal.
             throw new IllegalArgumentException("tolerance must be non-negative and not NaN");
@@ -12173,15 +12068,7 @@ public final class Numbers {
      * @see #fuzzyCompare(double, double, double)
      */
     public static int fuzzyCompare(final float a, final float b, final float tolerance) throws IllegalArgumentException {
-        if (fuzzyEquals(a, b, tolerance)) {
-            return 0;
-        } else if (a < b) {
-            return -1;
-        } else if (a > b) {
-            return 1;
-        } else {
-            return Boolean.compare(Float.isNaN(a), Float.isNaN(b));
-        }
+        return fuzzyEquals(a, b, tolerance) ? 0 : Float.compare(a, b);
     }
 
     /**
@@ -12217,15 +12104,7 @@ public final class Numbers {
      * @see #fuzzyCompare(float, float, float)
      */
     public static int fuzzyCompare(final double a, final double b, final double tolerance) throws IllegalArgumentException {
-        if (fuzzyEquals(a, b, tolerance)) {
-            return 0;
-        } else if (a < b) {
-            return -1;
-        } else if (a > b) {
-            return 1;
-        } else {
-            return Boolean.compare(Double.isNaN(a), Double.isNaN(b));
-        }
+        return fuzzyEquals(a, b, tolerance) ? 0 : Double.compare(a, b);
     }
 
     /**
@@ -12423,7 +12302,7 @@ public final class Numbers {
      */
     private static BigInteger checkPositive(final BigInteger x, final String role) throws IllegalArgumentException {
         if (x.signum() <= 0) {
-            final String value = x.bitLength() > MAX_NUMBER_ERROR_BIT_LENGTH ? describeNumberForError(x, null) : x.toString();
+            final String value = describeNumberForError(x);
             throw new IllegalArgumentException(role + " (" + value + ") must be > 0");
         }
         return x;
@@ -12469,7 +12348,7 @@ public final class Numbers {
      */
     private static BigInteger checkNonNegative(final BigInteger x, final String role) throws IllegalArgumentException {
         if (x.signum() < 0) {
-            final String value = x.bitLength() > MAX_NUMBER_ERROR_BIT_LENGTH ? describeNumberForError(x, null) : x.toString();
+            final String value = describeNumberForError(x);
             throw new IllegalArgumentException(role + " (" + value + ") must be >= 0");
         }
         return x;

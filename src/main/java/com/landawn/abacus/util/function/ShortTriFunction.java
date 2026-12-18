@@ -42,7 +42,7 @@ public interface ShortTriFunction<R> extends Throwables.ShortTriFunction<R, Runt
      * Integer result1 = sum.apply((short) 10, (short) 20, (short) 30);   // returns 60
      *
      * ShortTriFunction<String> formatter = (x, y, z) ->
-     *     String.format("Point3D(%d, %d, %d)", x, y, z);
+     *     String.format(Locale.ROOT, "Point3D(%d, %d, %d)", x, y, z);
      * String result2 = formatter.apply((short) 1, (short) 2, (short) 3);
      * // returns "Point3D(1, 2, 3)"
      *

@@ -32,6 +32,8 @@ import com.landawn.abacus.util.N;
  * <ul>
  *   <li>{@link Number}: interpreted as milliseconds since the Unix epoch</li>
  *   <li>{@link java.util.Date}: converted to a {@link Calendar} with the same instant</li>
+ *   <li>{@link java.time.Instant}, {@link java.time.OffsetDateTime} and {@link java.time.ZonedDateTime}
+ *       retain their instant to millisecond precision and use UTC or the supplied zone or offset.</li>
  *   <li>{@link Calendar}: rebuilt as a new default-locale {@link Calendar} at the same instant and time zone
  *       via {@link com.landawn.abacus.util.Dates#createCalendar(Calendar)} (the calendar system, leniency and week rules of the source are not copied)</li>
  *   <li>{@link String}: parsed as a date-time string, or {@code "sysTime"}/{@code "SYS_TIME"} for the current time</li>
@@ -78,8 +80,12 @@ public class CalendarType extends AbstractCalendarType<Calendar> {
      * Converts an arbitrary object to a {@link Calendar} instance.
      * The conversion rules are:
      * <ul>
-     *   <li>{@link Number}: treated as milliseconds since the Unix epoch</li>
+     *   <li>{@link Number} supplies epoch milliseconds. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Date}: the date's instant is used to construct a new {@link Calendar}</li>
+     *   <li>{@link java.time.Instant}, {@link java.time.OffsetDateTime} and {@link java.time.ZonedDateTime}
+     *       produce a proleptic Gregorian calendar at the containing epoch millisecond. An instant
+     *       uses UTC. The other two inputs retain their offset or zone. These conversions accept
+     *       the full epoch-millisecond range, including years outside the ISO text parser's range.</li>
      *   <li>{@link Calendar}: rebuilt as a new default-locale {@link Calendar} at the same instant and time zone
      *       via {@link com.landawn.abacus.util.Dates#createCalendar(Calendar)}; the calendar system (for example a
      *       Buddhist or Japanese calendar), leniency and week rules of the source are not copied</li>
@@ -89,19 +95,21 @@ public class CalendarType extends AbstractCalendarType<Calendar> {
      *
      * @param obj the object to convert; may be {@code null}
      * @return a {@link Calendar} representing the input value, or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if the non-null value is not a supported date/time representation, or a non-lenient calendar contains invalid fields.
+     * @throws IllegalArgumentException if the number is non-finite, the epoch milliseconds overflow a {@code long}, the date/time representation
+     *         is unsupported, or a non-lenient calendar contains invalid fields.
      */
     @Override
     public Calendar valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number) {
-            return Dates.createCalendar(((Number) obj).longValue());
+        if (obj instanceof Number num) {
+            return Dates.createCalendar(epochMillis(num));
         } else if (obj instanceof java.util.Date) {
             return Dates.createCalendar((java.util.Date) obj);
         } else if (obj instanceof Calendar) {
             return Dates.createCalendar((Calendar) obj);
         }
 
-        return obj == null ? null : valueOf(N.stringOf(obj));
+        final Calendar calendar = tryFromJavaTime(obj);
+        return calendar != null || obj == null ? calendar : valueOf(N.stringOf(obj));
     }
 
     /**
@@ -116,10 +124,6 @@ public class CalendarType extends AbstractCalendarType<Calendar> {
      *       ({@link IllegalArgumentException})</li>
      *   <li>All other values: parsed by {@link com.landawn.abacus.util.Dates#parseToCalendar(String)}</li>
      * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null} or empty
      * @return a {@link Calendar} parsed from {@code str}, or {@code null} if {@code str} is {@code null}, empty, or the literal {@code "null"}
@@ -167,22 +171,7 @@ public class CalendarType extends AbstractCalendarType<Calendar> {
     @MayReturnNull
     @Override
     public Calendar valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Dates.createCalendar(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseDateTime(cbuf, offset, length, Dates::createCalendar);
     }
 
     /**

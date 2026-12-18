@@ -578,7 +578,7 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
         } else if (N.isEmpty(c)) {
             return empty();
         } else {
-            return new ImmutableSortedSet<>(new TreeSet<>(c), true);
+            return new ImmutableSortedSet<>(new TreeSet<>(N.setElements(c)), true);
         }
     }
 

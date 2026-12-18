@@ -35,77 +35,30 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.function.IntBiFunction;
 
 /**
- * A comprehensive utility class providing high-performance, thread-safe methods for regular expression operations
- * on strings, including pattern matching, replacement, splitting, and extraction. This class combines the power
- * of Java's regular expression engine with convenient helper methods and pre-compiled patterns for common use cases,
- * making regex operations more accessible and efficient for everyday programming tasks.
+ * Regular expression searches, replacements and splits for strings. Reuse a {@link Pattern}
+ * for repeated calls. A string regex must be nonempty and syntactically valid,
+ * even when the source is {@code null}. Regex descriptions use pattern syntax
+ * such as {@code \d}. Java string literals escape each backslash, as in {@code "\\d"}.
  *
- * <p>This utility class addresses common pain points in regex usage by providing null-safe operations, pre-compiled
- * patterns for performance optimization, and intuitive method names that clearly express intent. It includes
- * specialized patterns for extracting numbers, dates, emails, URLs, and Java identifiers, along with flexible
- * replacement mechanisms using both string literals and functional transformations.</p>
- *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Thread Safety:</b> All methods are thread-safe and can be used safely in concurrent environments</li>
- *   <li><b>Null Safety:</b> Comprehensive {@code null} checking with predictable behavior for {@code null} inputs</li>
- *   <li><b>Performance Optimized:</b> Pre-compiled patterns and efficient algorithms for common operations</li>
- *   <li><b>Pre-defined Patterns:</b> Common regex patterns for numbers, dates, emails, URLs, and identifiers</li>
- *   <li><b>Functional Support:</b> Lambda-friendly replacement methods with function-based transformations</li>
- *   <li><b>Stream Integration:</b> Native support for Java 8+ streams for match processing</li>
- *   <li><b>Flexible Replacement:</b> Multiple replacement strategies including literal, functional, and indexed</li>
- *   <li><b>Comprehensive Coverage:</b> Complete set of regex operations for string processing</li>
- * </ul>
- *
- * <p><b>Design Philosophy:</b></p>
- * <ul>
- *   <li><b>Convenience Over Complexity:</b> Simplified API that handles common regex tasks without boilerplate</li>
- *   <li><b>Performance Over Simplicity:</b> Pre-compiled patterns and optimized algorithms for production use</li>
- *   <li><b>Safety Over Speed:</b> Comprehensive {@code null} checking and error handling for robust applications</li>
- *   <li><b>Functional Programming:</b> Lambda-friendly design for modern Java development patterns</li>
- *   <li><b>Apache Heritage:</b> Built on proven Apache Commons Lang foundations with enhancements</li>
- * </ul>
- *
- * <p><b>Pre-compiled Pattern Constants:</b></p>
- * <ul>
- *   <li><b>{@link #JAVA_IDENTIFIER_MATCHER}:</b> Matches valid Java identifiers (variables, methods, classes)</li>
- *   <li><b>{@link #NUMBER_FINDER}:</b> Extracts numeric values including integers and decimals</li>
- *   <li><b>{@link #EMAIL_ADDRESS_RFC_5322_MATCHER}:</b> Checks that an entire string looks like an email address (used by {@link Strings#isValidEmailAddress(CharSequence)})</li>
- *   <li><b>{@link #URL_MATCHER}:</b> Checks that an entire string looks like a URL (http, https, ftp, or file; heuristic — for strict validation see {@link Strings#isValidUrl(CharSequence)})</li>
- *   <li><b>{@link #HTTP_URL_MATCHER}:</b> Checks that an entire string looks like an HTTP/HTTPS URL (heuristic; for strict validation see {@link Strings#isValidHttpUrl(CharSequence)})</li>
- *   <li><b>{@link #DATE_MATCHER}:</b> Recognizes ISO-style date formats (yyyy-MM-dd, yyyy/MM/dd, yyyy.MM.dd)</li>
- *   <li><b>{@link #WHITESPACE_MATCHER}:</b> Matches a string consisting entirely of whitespace</li>
- *   <li><b>{@link #LINE_SEPARATOR}:</b> Platform-independent line ending detection</li>
- * </ul>
- *
- * <p><b>Method Categories:</b></p>
- * <ul>
- *   <li><b>Pattern Matching:</b> {@code find()}, {@code matches()}, {@code countMatches()}</li>
- *   <li><b>Match Extraction:</b> {@code findFirst()}, {@code findLast()}, {@code findAll()}</li>
- *   <li><b>String Replacement:</b> {@code replaceFirst()}, {@code replaceLast()}, {@code replaceAll()}</li>
- *   <li><b>String Removal:</b> {@code removeFirst()}, {@code removeLast()}, {@code removeAll()} (replacement with {@code ""})</li>
- *   <li><b>String Splitting:</b> {@code split()}, {@code splitToLines()}</li>
- *   <li><b>Stream Operations:</b> {@code matchResults()}, {@code matchIndices()}</li>
- *   <li><b>Functional Replacement:</b> Methods accepting {@code Function} and {@code IntBiFunction} parameters</li>
- * </ul>
- *
- * <p><b>Common Usage Patterns:</b></p>
+ * <p>{@code find} locates a substring and {@code matches} checks the whole input.
+ * The string replacement overloads of {@code replaceFirst} and {@code replaceAll} interpret
+ * group references. {@code replaceLast} and all function overloads insert literal text.</p>
  * <pre>{@code
  * // Basic pattern matching and validation
  * boolean hasNumber = RegExUtil.find("Order #12345", RegExUtil.NUMBER_FINDER);
  * boolean isValidEmail = RegExUtil.matches("user@example.com", RegExUtil.EMAIL_ADDRESS_RFC_5322_MATCHER);
- * boolean isJavaClass = RegExUtil.matches("MyClass", RegExUtil.JAVA_IDENTIFIER_MATCHER);
+ * boolean hasIdentifierSyntax = RegExUtil.matches("MyClass", RegExUtil.JAVA_IDENTIFIER_MATCHER);
  *
  * // String cleaning and normalization
  * String normalized = RegExUtil.replaceAll("Hello    World", "\\s+", " ");
- * String cleaned = RegExUtil.replaceAll(text, RegExUtil.WHITESPACE_FINDER, " ");
+ * String cleaned = RegExUtil.replaceAll("a\tb\nc", RegExUtil.WHITESPACE_FINDER, " ");  // "a b c"
  *
  * // Extracting and counting matches
  * int numberCount = RegExUtil.countMatches("1 apple, 2 oranges, 3 bananas", "\\d+");
  * String[] emails = RegExUtil.split("user1@a.com;user2@b.com", ";");
  *
  * // Functional replacement with transformations
- * String uppercased = RegExUtil.replaceAll("hello world", "\\w+", (String match) -> match.toUpperCase());
+ * String uppercased = RegExUtil.replaceAll("hello world", "\\w+", word -> word.toUpperCase(java.util.Locale.ROOT));
  * // The IntBiFunction replacer receives the (start, end) indices of each match
  * String indexed = RegExUtil.replaceAll("a b c", "\\w", (start, end) -> "[" + start + "]");
  * }</pre>
@@ -117,12 +70,12 @@ import com.landawn.abacus.util.function.IntBiFunction;
  *     .map(MatchResult::group)
  *     .collect(Collectors.toList());
  *
- * // Complex replacement with context
- * String escapedSource = RegExUtil.replaceAll(sourceCode, RegExUtil.JAVA_IDENTIFIER_FINDER,
- *     identifier -> isReservedWord(identifier) ? escapeIdentifier(identifier) : identifier);
+ * // A function inserts the dollar sign literally. A string template can reference group 1.
+ * String price = RegExUtil.replaceAll("total 42", "\\d+", amount -> "$" + amount); // "total $42"
+ * String label = RegExUtil.replaceAll("total 42", "(\\d+)", "[$1]");                // "total [42]"
  *
  * // Line-by-line processing
- * String[] lines = RegExUtil.splitToLines(multilineText);
+ * String[] lines = RegExUtil.splitToLines("todo first\r\ntodo second");
  * String processedLines = Arrays.stream(lines)
  *     .map(line -> RegExUtil.replaceAll(line, "\\btodo\\b", "DONE"))
  *     .collect(Collectors.joining("\n"));
@@ -131,59 +84,6 @@ import com.landawn.abacus.util.function.IntBiFunction;
  * IntStream positions = RegExUtil.matchIndices("The quick brown fox", "\\b\\w{5}\\b");
  * positions.forEach(pos -> System.out.println("5-letter word at position: " + pos));
  * }</pre>
- *
- * <p><b>Performance Considerations:</b></p>
- * <ul>
- *   <li><b>Pattern Compilation:</b> Use pre-compiled Pattern objects for repeated operations</li>
- *   <li><b>Method Overloads:</b> Pattern-accepting methods are faster than string regex methods</li>
- *   <li><b>Stream Operations:</b> Lazy evaluation in stream methods for memory efficiency</li>
- *   <li><b>Replacement Strategies:</b> Functional replacements have slight overhead but offer flexibility</li>
- *   <li><b>Memory Usage:</b> Large text processing benefits from streaming approaches</li>
- * </ul>
- *
- * <p><b>Thread Safety and Concurrency:</b></p>
- * <ul>
- *   <li><b>Static Methods:</b> All utility methods use only method-local mutable state and are thread-safe</li>
- *   <li><b>Pattern Objects:</b> Pre-compiled Pattern instances are thread-safe and reusable</li>
- *   <li><b>Matcher Objects:</b> Internal Matcher instances are not shared between threads</li>
- *   <li><b>No Mutable Shared State:</b> The shared pattern constants are immutable; matcher instances are created per invocation</li>
- * </ul>
- *
- * <p><b>Pattern Matching Methods:</b></p>
- * <ul>
- *   <li><b>{@code find()}:</b> Tests if pattern exists anywhere in the string</li>
- *   <li><b>{@code matches()}:</b> Tests if entire string matches the pattern</li>
- *   <li><b>{@code countMatches()}:</b> Returns the number of non-overlapping matches</li>
- *   <li><b>{@code matchResults()}:</b> Returns a Stream of MatchResult objects for processing</li>
- *   <li><b>{@code matchIndices()}:</b> Returns start positions of all matches as IntStream</li>
- * </ul>
- *
- * <p><b>Replacement Method Variants:</b></p>
- * <ul>
- *   <li><b>String Replacement:</b> Template replacements for first/all and literal replacement for last</li>
- *   <li><b>Function Replacement:</b> Transform matches using Function&lt;String, String&gt;</li>
- *   <li><b>Indexed Replacement:</b> Transform matches with access to the match's start and end indices via IntBiFunction</li>
- *   <li><b>First/Last/All:</b> Control which occurrences are replaced</li>
- * </ul>
- *
- * <p><b>Splitting Operations:</b></p>
- * <ul>
- *   <li><b>{@code split()}:</b> Split string around regex matches with optional limit</li>
- *   <li><b>{@code splitToLines()}:</b> Platform-independent line splitting with limit support</li>
- *   <li><b>Limit Parameter:</b> Controls maximum number of resulting array elements</li>
- *   <li><b>Empty Handling:</b> A {@code null} source yields an empty array and an empty source an array holding one
- *       empty string; the no-limit overloads discard trailing empty results ({@code limit == 0}), while a negative
- *       limit keeps them</li>
- * </ul>
- *
- * <p><b>Error Handling and Validation:</b></p>
- * <ul>
- *   <li><b>IllegalArgumentException:</b> Thrown when a required {@code regex} is {@code null} or empty, or a required {@code Pattern} is {@code null}</li>
- *   <li><b>PatternSyntaxException:</b> Propagated from compilation of a syntactically invalid regex</li>
- *   <li><b>Consistent Validation:</b> String regexes are compiled and validated even when the source is {@code null} or empty</li>
- *   <li><b>Null Safety:</b> A {@code null} source is never matched; it returns {@code null} or the method's empty result</li>
- *   <li><b>Parameter Validation:</b> Comprehensive checking of method parameters</li>
- * </ul>
  *
  * <p><b>{@code null} vs. empty source:</b> an <i>empty but non-{@code null}</i> source is matched
  * normally by every method, so a zero-width-capable pattern still reports its one empty match and the
@@ -219,101 +119,6 @@ import com.landawn.abacus.util.function.IntBiFunction;
  * {@code countMatches(null, "a*")} was {@code 0}. Pass {@code ""} explicitly when a {@code null} and
  * an empty source must behave identically.</p>
  *
- * <p><b>Integration with Java Regex API:</b></p>
- * <ul>
- *   <li><b>Pattern Compatibility:</b> All methods accept both String regex and Pattern objects</li>
- *   <li><b>MatchResult Interface:</b> Stream methods return standard MatchResult objects</li>
- *   <li><b>Flag Support:</b> Pattern flags can be specified through Pattern.compile()</li>
- *   <li><b>Group Extraction:</b> Full support for capturing groups in MatchResult objects</li>
- * </ul>
- *
- * <p><b>Common Regex Patterns and Use Cases:</b></p>
- * <ul>
- *   <li><b>Data Validation:</b> Email, phone number, URL, and identifier validation</li>
- *   <li><b>Text Extraction:</b> Pulling specific data types from unstructured text</li>
- *   <li><b>Code Processing:</b> Java identifier extraction and source code manipulation</li>
- *   <li><b>Data Cleaning:</b> Whitespace normalization and text standardization</li>
- *   <li><b>Log Processing:</b> Extracting structured data from log files</li>
- *   <li><b>Template Processing:</b> Variable substitution and template expansion</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use pre-compiled Pattern constants for frequently used regex patterns</li>
- *   <li>Prefer Pattern-accepting methods over String regex methods for better performance</li>
- *   <li>Use functional replacement methods for complex transformations</li>
- *   <li>Consider stream-based methods for large-scale text processing</li>
- *   <li>Cache compiled Pattern objects when processing multiple strings with the same regex</li>
- *   <li>Use specific methods (find vs matches) based on your exact requirements</li>
- *   <li>Validate regex patterns during development to avoid runtime PatternSyntaxException</li>
- * </ul>
- *
- * <p><b>Common Anti-Patterns to Avoid:</b></p>
- * <ul>
- *   <li>Compiling the same regex pattern repeatedly instead of caching Pattern objects</li>
- *   <li>Using matches() when find() would be sufficient for substring detection</li>
- *   <li>Ignoring {@code null} safety - always handle potential {@code null} inputs appropriately</li>
- *   <li>Using overly complex regex when simple string operations would suffice</li>
- *   <li>Creating unnecessary intermediate strings in functional replacement chains</li>
- *   <li>Using replaceAll() when replaceFirst() or replaceLast() would be more appropriate</li>
- * </ul>
- *
- * <p><b>Performance Optimization Tips:</b></p>
- * <ul>
- *   <li><b>Pattern Reuse:</b> Store frequently used Pattern objects in static final fields</li>
- *   <li><b>Lazy Compilation:</b> Compile patterns only when first used for startup performance</li>
- *   <li><b>Stream Processing:</b> Use stream methods for memory-efficient processing of large texts</li>
- *   <li><b>Specific Methods:</b> Use the most specific method for your use case (first/last/all)</li>
- *   <li><b>Limit Parameters:</b> Use split limits to avoid unnecessary array allocations</li>
- * </ul>
- *
- * <p><b>Usage Examples: Log File Processing</b></p>
- * <pre>{@code
- * public class LogProcessor {
- *     private static final Pattern TIMESTAMP_PATTERN =
- *         Pattern.compile("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}");
- *     private static final Pattern ERROR_PATTERN =
- *         Pattern.compile("ERROR|FATAL", Pattern.CASE_INSENSITIVE);
- *
- *     public List<LogEntry> processLogFile(String logContent) {
- *         return Arrays.stream(RegExUtil.splitToLines(logContent))
- *             .filter(line -> RegExUtil.find(line, ERROR_PATTERN))
- *             .map(this::parseLogEntry)
- *             .collect(Collectors.toList());
- *     }
- *
- *     private LogEntry parseLogEntry(String line) {
- *         String timestamp = RegExUtil.matchResults(line, TIMESTAMP_PATTERN)
- *             .findFirst()
- *             .map(MatchResult::group)
- *             .orElse("Unknown");
- *
- *         String level = RegExUtil.matchResults(line, ERROR_PATTERN)
- *             .findFirst()
- *             .map(MatchResult::group)
- *             .orElse("INFO");
- *
- *         return new LogEntry(timestamp, level, line);
- *     }
- *
- *     public String anonymizeLog(String logContent) {
- *         // Replace email addresses with [EMAIL]
- *         String anonymized = RegExUtil.replaceAll(logContent, RegExUtil.EMAIL_ADDRESS_RFC_5322_FINDER, "[EMAIL]");
- *
- *         // Replace numbers with [NUM]
- *         return RegExUtil.replaceAll(anonymized, RegExUtil.NUMBER_FINDER, "[NUM]");
- *     }
- * }
- * }</pre>
- *
- * <p><b>Compatibility and Migration:</b></p>
- * <ul>
- *   <li><b>Apache Commons:</b> Drop-in replacement for most Apache Commons Lang regex utilities</li>
- *   <li><b>JDK Compatibility:</b> Uses modern JDK stream and matcher APIs (Java 9+)</li>
- *   <li><b>Backward Compatibility:</b> Method signatures designed for easy migration from raw regex usage</li>
- *   <li><b>Future-Proof:</b> Designed to accommodate future Java regex enhancements</li>
- * </ul>
- *
  * <p><b>Attribution:</b>
  * This class includes code adapted from Apache Commons Lang under the Apache License 2.0.
  * Methods from these libraries may have been modified for consistency, performance optimization, and null-safety enhancement.</p>
@@ -332,7 +137,7 @@ import com.landawn.abacus.util.function.IntBiFunction;
 public final class RegExUtil {
 
     /**
-     * A regular expression {@link Pattern} that matches valid Java identifiers within a string.
+     * Finds sequences with the character structure of a Java identifier.
      * <p>
      * This pattern captures sequences that follow Java's identifier naming rules: starting with
      * a character accepted by {@link Character#isJavaIdentifierStart(int)}, followed by any number of
@@ -363,9 +168,9 @@ public final class RegExUtil {
      *   <li>{@code "my-variable"} (not matched as a whole token; {@code "my"} and {@code "variable"} are matched separately)</li>
      * </ul>
      *
-     * <p><b>Note:</b> This pattern matches the syntactic structure of Java identifiers but does not
-     * validate against Java reserved keywords. For complete validation, use this pattern in conjunction
-     * with keyword checking.</p>
+     * <p>To check a candidate name for keywords and reserved literals, use
+     * {@link Strings#isValidJavaIdentifier(CharSequence)}. For class or interface names,
+     * use {@link Strings#isValidJavaTypeIdentifier(CharSequence)}.</p>
      *
      * @see #JAVA_IDENTIFIER_MATCHER
      * @see <a href="https://docs.oracle.com/javase/specs/jls/se8/html/jls-3.html#jls-3.8">Java Language Specification - Identifiers</a>
@@ -383,7 +188,7 @@ public final class RegExUtil {
      * <p>Regex breakdown:</p>
      * <ul>
      *   <li>{@code ([+-]?} — capturing group with optional plus or minus sign</li>
-     *   <li>{@code \\d+)} — followed by one or more digits</li>
+     *   <li>{@code \d+)} — followed by one or more digits</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -422,7 +227,7 @@ public final class RegExUtil {
      *
      * <p>Regex breakdown:</p>
      * <ul>
-     *   <li>{@code \\d+} — matches one or more digits</li>
+     *   <li>{@code \d+} — matches one or more digits</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -446,7 +251,7 @@ public final class RegExUtil {
      * <p>Regex breakdown:</p>
      * <ul>
      *   <li>{@code -} — matches the minus sign</li>
-     *   <li>{@code \\d+} — matches one or more digits</li>
+     *   <li>{@code \d+} — matches one or more digits</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -474,7 +279,7 @@ public final class RegExUtil {
      * <p>Regex breakdown:</p>
      * <ul>
      *   <li>{@code [+-]?} — optional sign</li>
-     *   <li>{@code (?:\\d+(?:\\.\\d*)?|\\.\\d+)} — digits with an optional fraction
+     *   <li>{@code (?:\d+(?:\.\d*)?|\.\d+)} — digits with an optional fraction
      *       ({@code 123}, {@code 123.45}, {@code 123.}), or a leading-dot fraction ({@code .5})</li>
      * </ul>
      *
@@ -510,9 +315,9 @@ public final class RegExUtil {
      * <ul>
      *   <li>{@code (?:...)} — a non-capturing group around the two alternatives, so they stay one unit
      *       when the constant is spliced into a larger expression</li>
-     *   <li>{@code \\d+(?:\\.\\d+)?} — an integer part with an optional fractional part</li>
+     *   <li>{@code \d+(?:\.\d+)?} — an integer part with an optional fractional part</li>
      *   <li>{@code |} — or</li>
-     *   <li>{@code \\.\\d+} — a leading-dot fraction (no integer part)</li>
+     *   <li>{@code \.\d+} — a leading-dot fraction (no integer part)</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -545,7 +350,7 @@ public final class RegExUtil {
      * <p>Regex breakdown:</p>
      * <ul>
      *   <li>{@code -} — required minus sign</li>
-     *   <li>{@code (?:\\d+(?:\\.\\d+)?|\\.\\d+)} — an integer part with an optional fractional part, or a
+     *   <li>{@code (?:\d+(?:\.\d+)?|\.\d+)} — an integer part with an optional fractional part, or a
      *       leading-dot fraction; the group makes the sign apply to both forms</li>
      * </ul>
      *
@@ -580,8 +385,8 @@ public final class RegExUtil {
      * <p>Regex breakdown:</p>
      * <ul>
      *   <li>{@code [+-]?} — optional sign</li>
-     *   <li>{@code (?:\\d+(?:\\.\\d*)?|\\.\\d+)} — digits with an optional fraction, or a leading-dot fraction</li>
-     *   <li>{@code (?:[eE][+-]?\\d+)?} — optional exponent part (e.g., {@code e10}, {@code E-3})</li>
+     *   <li>{@code (?:\d+(?:\.\d*)?|\.\d+)} — digits with an optional fraction, or a leading-dot fraction</li>
+     *   <li>{@code (?:[eE][+-]?\d+)?} — optional exponent part (e.g., {@code e10}, {@code E-3})</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -612,9 +417,9 @@ public final class RegExUtil {
      *
      * <p>Regex breakdown:</p>
      * <ul>
-     *   <li>{@code \\+?} — optional plus sign for international code</li>
-     *   <li>a lookahead requiring at least three digits</li>
-     *   <li>{@code [\\d\\s]{3,}} — the digits and whitespace making up the match</li>
+     *   <li>{@code (?:\+|\G|(?<![\d\s]))} — optional leading plus sign, or a run-start anchor ({@code \G} or not preceded by a digit or whitespace)</li>
+     *   <li>{@code (?=(?:\s*+\d){3})} — lookahead requiring at least three digits</li>
+     *   <li>{@code [\d\s]{3,}} — the digits and whitespace making up the match</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -624,65 +429,29 @@ public final class RegExUtil {
      *   <li>{@code "123 456"} (digits and spaces only; hyphens are not matched)</li>
      * </ul>
      *
-     * <p><b>Performance:</b> the lookahead {@code (?=(?:\\s*\\d){3})} is re-run from its own start at
-     * every candidate position, so {@code find()} over a long run of whitespace that never reaches three digits
-     * costs time quadratic in the input length: measured about 10&nbsp;ms at 2&nbsp;KB of spaces but roughly
-     * 2.2&nbsp;seconds at 31&nbsp;KB, i.e. about 4x for every doubling. Do not run this pattern against input of
-     * unbounded or attacker-controlled size; bound the length first. The anchored {@link #PHONE_NUMBER_MATCHER}
-     * has a single start position and stays linear.</p>
+     * <p>Each search checks the digit count once per run of digits and whitespace.
+     * A leading plus sign is included when present.</p>
      *
      * @see java.util.regex.Pattern
      */
-    public static final Pattern PHONE_NUMBER_FINDER = Pattern.compile("\\+?(?=(?:\\s*\\d){3})[\\d\\s]{3,}");
+    // Only the first position of a run needs the lookahead. \\G also allows a search
+    // starting partway through the run via Matcher.find(start).
+    public static final Pattern PHONE_NUMBER_FINDER = Pattern.compile("(?:\\+|\\G|(?<![\\d\\s]))(?=(?:\\s*+\\d){3})[\\d\\s]{3,}");
 
     /**
      * A regular expression {@link Pattern} that matches phone numbers with country codes.
      * <p>
-     * This pattern matches phone numbers written with an optional plus sign and then only digits and
-     * spaces. The lookahead requires at least 10 digits overall, but the two consuming pieces
-     * ({@code [\\d\\s]+} plus {@code [\\d\\s]{10,}}) together require at least <b>eleven</b> characters drawn
-     * from {@code [\\d\\s]}, so a bare ten-digit number such as {@code "5551234567"} does <b>not</b> match - a
-     * separator or an eleventh digit is needed.
-     * It is designed to match longer phone numbers that include country and area codes.
+     * Matches an optional plus sign followed by at least eleven ASCII digits or whitespace
+     * characters, including at least ten digits. A bare ten-digit number is too short.
+     * Parentheses and hyphens are outside the accepted format.
      * </p>
      *
-     * <p>Regex breakdown:</p>
-     * <ul>
-     *   <li>{@code \\+?} — optional plus sign for international code</li>
-     *   <li>a lookahead requiring at least ten digits overall</li>
-     *   <li>{@code (?:[\\d\\s]++\\([\\d\\s]{10,}|[\\d\\s]{11,})} — either one or more digits/spaces followed by a single
-     *       opening parenthesis and at least 10 trailing digits/spaces (vestigial; see the note below), or at least 11
-     *       digits/spaces with no parenthesis</li>
-     * </ul>
-     *
-     * <p>Example matches:</p>
-     * <ul>
-     *   <li>{@code "+1 234 567 8900"}</li>
-     *   <li>{@code "+44 20 1234 5678"}</li>
-     * </ul>
-     *
-     * <p>Example non-matches:</p>
-     * <ul>
-     *   <li>{@code "(123) 456 7890"} — parenthesised numbers are <b>not</b> supported</li>
-     *   <li>{@code "+1-234-567-8900"} — hyphens are not matched</li>
-     *   <li>{@code "5551234567"} — exactly ten digits with no separator is one character too short</li>
-     * </ul>
-     *
-     * <p><b>Note:</b> the {@code \\(} branch cannot make a parenthesised number match, because the
-     * closing {@code )} is absent from every consuming character class. It only ever admits a single
-     * unbalanced {@code (}. Treat this as a coarse finder for space-separated digit runs; use a
-     * dedicated phone-number library for real validation.</p>
-     *
-     * <p><b>Performance:</b> the lookahead {@code (?=(?:[\\s(]*\\d){10})} is re-run from its own start at
-     * every candidate position, so {@code find()} over a long run of whitespace that never reaches ten digits
-     * costs time quadratic in the input length (about 11&nbsp;ms at 2&nbsp;KB of spaces, roughly 3.1&nbsp;seconds
-     * at 31&nbsp;KB, about 4x for every doubling). Whole-string matching via {@link #PHONE_NUMBER_WITH_CODE_MATCHER}
-     * runs in linear time. Do not run {@code find()} against input of unbounded or attacker-controlled size;
-     * bound the length first.</p>
+     * <p>Examples include {@code "+1 234 567 8900"} and {@code "555 123 4567"}.
+     * As in {@link #PHONE_NUMBER_FINDER}, the search skips redundant suffixes of each run.</p>
      *
      * @see java.util.regex.Pattern
      */
-    public static final Pattern PHONE_NUMBER_WITH_CODE_FINDER = Pattern.compile("\\+?(?=(?:[\\s(]*\\d){10})(?:[\\d\\s]++\\([\\d\\s]{10,}|[\\d\\s]{11,})");
+    public static final Pattern PHONE_NUMBER_WITH_CODE_FINDER = Pattern.compile("(?:\\+|\\G|(?<![\\d\\s]))(?=(?:\\s*+\\d){10})[\\d\\s]{11,}");
 
     /**
      * A regular expression {@link Pattern} that matches dates in YYYY-MM-DD format with flexible separators.
@@ -695,10 +464,10 @@ public final class RegExUtil {
      * <p>Regex breakdown:</p>
      * <ul>
      *   <li>{@code (19|20)} — captures years starting with 19 or 20 (1900-2099)</li>
-     *   <li>{@code \\d\\d} — followed by two more digits to complete the year</li>
+     *   <li>{@code \d\d} — followed by two more digits to complete the year</li>
      *   <li>{@code ([- /.])} — capturing group for separator: hyphen, space, forward slash, or period</li>
      *   <li>{@code (0[1-9]|1[012])} — month: 01-09 or 10-12</li>
-     *   <li>{@code \\2} — backreference ensuring the same separator is used</li>
+     *   <li>{@code \2} — backreference ensuring the same separator is used</li>
      *   <li>{@code (0[1-9]|[12][0-9]|3[01])} — day: 01-09, 10-29, or 30-31</li>
      * </ul>
      *
@@ -739,11 +508,11 @@ public final class RegExUtil {
      *
      * <p>Regex breakdown:</p>
      * <ul>
-     *   <li>{@code ([01]\\d|2[0-3])} — capturing group for hours: 00-19 or 20-23</li>
+     *   <li>{@code ([01]\d|2[0-3])} — capturing group for hours: 00-19 or 20-23</li>
      *   <li>{@code :} — literal colon separator</li>
-     *   <li>{@code ([0-5]\\d)} — capturing group for minutes: 00-59</li>
+     *   <li>{@code ([0-5]\d)} — capturing group for minutes: 00-59</li>
      *   <li>{@code :} — literal colon separator</li>
-     *   <li>{@code ([0-5]\\d)} — capturing group for seconds: 00-59</li>
+     *   <li>{@code ([0-5]\d)} — capturing group for seconds: 00-59</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -785,17 +554,17 @@ public final class RegExUtil {
      * <p>Regex breakdown:</p>
      * <ul>
      *   <li>{@code (19|20)} — capturing group for century: 19 or 20 (years 1900-2099)</li>
-     *   <li>{@code \\d\\d} — two more digits to complete the year</li>
+     *   <li>{@code \d\d} — two more digits to complete the year</li>
      *   <li>{@code ([- /.])} — capturing group for date separator: hyphen, space, forward slash, or period</li>
      *   <li>{@code (0[1-9]|1[012])} — capturing group for month: 01-09 or 10-12</li>
-     *   <li>{@code \\2} — backreference ensuring the same date separator is used</li>
+     *   <li>{@code \2} — backreference ensuring the same date separator is used</li>
      *   <li>{@code (0[1-9]|[12][0-9]|3[01])} — capturing group for day: 01-09, 10-29, or 30-31</li>
      *   <li>{@code " "} — literal space separating date and time</li>
-     *   <li>{@code ([01]\\d|2[0-3])} — capturing group for hours: 00-19 or 20-23</li>
+     *   <li>{@code ([01]\d|2[0-3])} — capturing group for hours: 00-19 or 20-23</li>
      *   <li>{@code :} — literal colon separator</li>
-     *   <li>{@code ([0-5]\\d)} — capturing group for minutes: 00-59</li>
+     *   <li>{@code ([0-5]\d)} — capturing group for minutes: 00-59</li>
      *   <li>{@code :} — literal colon separator</li>
-     *   <li>{@code ([0-5]\\d)} — capturing group for seconds: 00-59</li>
+     *   <li>{@code ([0-5]\d)} — capturing group for seconds: 00-59</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -840,8 +609,8 @@ public final class RegExUtil {
      *
      * <p>Regex breakdown:</p>
      * <ul>
-     *   <li>{@code (?:\\d{4}[-\\s]?){3}} — three groups of 4 digits, each optionally followed by a hyphen or space</li>
-     *   <li>{@code \\d{4}} — final group of 4 digits</li>
+     *   <li>{@code (?:\d{4}[-\s]?){3}} — three groups of 4 digits, each optionally followed by a hyphen or space</li>
+     *   <li>{@code \d{4}} — final group of 4 digits</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -859,7 +628,7 @@ public final class RegExUtil {
     public static final Pattern BANK_CARD_NUMBER_FINDER = Pattern.compile("(?:\\d{4}[-\\s]?){3}\\d{4}");
 
     /**
-     * A regular expression {@link Pattern} that matches email addresses according to RFC 5322 specification.
+     * Finds email addresses matching an ASCII subset of RFC 5322.
      * <p>
      * This pattern implements a commonly used ASCII, RFC 5322-inspired subset. It handles quoted local parts,
      * IPv4 domain literals, RFC 5321 general address literals such as {@code [IPv6:2001:db8::1]} (the content after
@@ -926,8 +695,8 @@ public final class RegExUtil {
      * <ul>
      *   <li>{@code (https?|ftp|file)} — protocol: http, https, ftp, or file</li>
      *   <li>{@code ://} — protocol separator</li>
-     *   <li>{@code [^\\s/$.?#]} — first character of host (not whitespace, slash, dollar, dot, question mark, or hash)</li>
-     *   <li>{@code [^\\s]*} — zero or more non-whitespace characters (rest of URL)</li>
+     *   <li>{@code [^\s/$.?#]} — first character of host (not whitespace, slash, dollar, dot, question mark, or hash)</li>
+     *   <li>{@code [^\s]*} — zero or more non-whitespace characters (rest of URL)</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -970,8 +739,8 @@ public final class RegExUtil {
      * <ul>
      *   <li>{@code https?} — http or https scheme</li>
      *   <li>{@code ://} — protocol separator</li>
-     *   <li>{@code [^\\s/$.?#]} — first character of host (not whitespace, slash, dollar, dot, question mark, or hash)</li>
-     *   <li>{@code [^\\s]*} — zero or more non-whitespace characters (rest of URL, including {@code -}, {@code %}, {@code +}, {@code ~})</li>
+     *   <li>{@code [^\s/$.?#]} — first character of host (not whitespace, slash, dollar, dot, question mark, or hash)</li>
+     *   <li>{@code [^\s]*} — zero or more non-whitespace characters (rest of URL, including {@code -}, {@code %}, {@code +}, {@code ~})</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -1024,13 +793,13 @@ public final class RegExUtil {
      * A regular expression {@link Pattern} that matches alphanumeric strings with spaces.
      * <p>
      * This pattern matches sequences of letters (a-z, A-Z), digits (0-9), and whitespace characters.
-     * The {@code \\s} class is <b>ASCII</b>-only (exactly {@code [ \\t\\n\\x0B\\f\\r]}), so NBSP
+     * The {@code \s} class is <b>ASCII</b>-only (exactly {@code [ \t\n\x0B\f\r]}), so NBSP
      * ({@code U+00A0}) and the other Unicode space separators do <b>not</b> match.
      * </p>
      *
      * <p>Regex breakdown:</p>
      * <ul>
-     *   <li>{@code [a-zA-Z0-9\\s]+} — one or more alphanumeric characters or whitespace</li>
+     *   <li>{@code [a-zA-Z0-9\s]+} — one or more alphanumeric characters or whitespace</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -1054,22 +823,32 @@ public final class RegExUtil {
      *
      * <p>Regex breakdown:</p>
      * <ul>
-     *   <li>{@code (\\b\\w+\\b)} — captures a complete word</li>
-     *   <li>{@code (?=[\\s\\S]*\\b\\1\\b)} — lookahead to check if the same word appears again later</li>
+     *   <li>{@code (\b\w+\b)} — captures a complete word</li>
+     *   <li>{@code (?=[\s\S]*\b\1\b)} — lookahead to check if the same word appears again later</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String text = "the quick brown fox jumps over the lazy dog";
      * Matcher matcher = RegExUtil.DUPLICATES_FINDER.matcher(text);
-     * // Will match "the" (appears twice)
+     * if (matcher.find()) {
+     *     System.out.println(matcher.group());  // the
+     * }
      * }</pre>
      *
-     * <p><b>Performance:</b> the {@code [\\s\\S]*} lookahead rescans the remainder of the input for every word,
-     * so the cost grows far faster than the input does. Measured on text made only of distinct words (the worst
-     * case, since every lookahead runs to the end and fails): about 55&nbsp;ms at 2.4&nbsp;KB, but roughly
-     * 4.8&nbsp;seconds at 47&nbsp;KB. Do not run this pattern against input of unbounded or attacker-controlled
-     * size; collect words into a {@code Set} instead when the text may be large.</p>
+     * <p>The lookahead may scan the rest of the input once per word. For long texts,
+     * detect repeated words in a single pass with a set of the words already seen.</p>
+     * <pre>{@code
+     * String text = "one two one";
+     * Set<String> seen = new HashSet<>();
+     * Matcher words = Pattern.compile("\\w+", Pattern.UNICODE_CHARACTER_CLASS).matcher(text);
+     * while (words.find()) {
+     *     if (!seen.add(words.group())) {
+     *         System.out.println(words.group());  // one
+     *         break;
+     *     }
+     * }
+     * }</pre>
      *
      * @see java.util.regex.Pattern
      */
@@ -1079,15 +858,15 @@ public final class RegExUtil {
      * A regular expression {@link Pattern} that matches whitespace sequences.
      * <p>
      * This pattern matches one or more consecutive <b>ASCII</b> whitespace characters — exactly
-     * {@code [ \\t\\n\\x0B\\f\\r]}. It is <i>not</i> Unicode-aware: NBSP ({@code U+00A0}), {@code U+2028}
+     * {@code [ \t\n\x0B\f\r]}. It is <i>not</i> Unicode-aware: NBSP ({@code U+00A0}), {@code U+2028}
      * and the other Unicode space and line separators do <b>not</b> match. Compile your own
      * {@code Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS)} if you need those, and see
-     * {@link #LINE_SEPARATOR} ({@code \\R}), which <i>is</i> Unicode-aware.
+     * {@link #LINE_SEPARATOR} ({@code \R}), which <i>is</i> Unicode-aware.
      * </p>
      *
      * <p>Regex breakdown:</p>
      * <ul>
-     *   <li>{@code \\s+} — one or more whitespace characters</li>
+     *   <li>{@code \s+} — one or more whitespace characters</li>
      * </ul>
      *
      * <p>Example matches:</p>
@@ -1278,11 +1057,8 @@ public final class RegExUtil {
      * Pattern that matches the entire input if it contains a word that occurs again later.
      * Matching is case-sensitive, Unicode-aware, and spans line terminators.
      *
-     * <p><b>Performance:</b> this wraps {@link #DUPLICATES_FINDER} in a further {@code [\s\S]*}
-     * lookahead, so it inherits that pattern's cost and adds an outer scan on top - it is strictly
-     * slower. The finder alone measured about 55&nbsp;ms on 2.4&nbsp;KB of distinct words but roughly
-     * 4.8&nbsp;seconds on 47&nbsp;KB. Do not run either against input of unbounded or attacker-controlled
-     * size; collect the words into a {@code Set} instead.</p>
+     * <p>Like {@link #DUPLICATES_FINDER}, this can scan the input once per word.
+     * For large inputs, use the single-pass set example shown there.</p>
      *
      * @see #DUPLICATES_FINDER
      */
@@ -1328,7 +1104,7 @@ public final class RegExUtil {
     }
 
     private RegExUtil() {
-        // Singleton for utility class.
+        // Utility class.
     }
 
     /**
@@ -1757,16 +1533,25 @@ public final class RegExUtil {
             return null; // NOSONAR
         }
 
+        final long match = lastMatch(source, pattern);
+        return match < 0 ? null : source.substring((int) (match >>> 32), (int) match);
+    }
+
+    // Forward iteration preserves non-overlap and zero-width rules. Searching backward
+    // could select just the last "ab" when (ab)+ actually matched the whole "abab".
+    // Both UTF-16 offsets are nonnegative. Pack start in the high half and end in
+    // the low half to share the scan without allocating a range on every match.
+    private static long lastMatch(final String source, final Pattern pattern) {
         final Matcher matcher = pattern.matcher(source);
-        int lastStart = -1;
-        int lastEnd = -1;
+        int start = -1;
+        int end = -1;
 
         while (matcher.find()) {
-            lastStart = matcher.start();
-            lastEnd = matcher.end();
+            start = matcher.start();
+            end = matcher.end();
         }
 
-        return lastStart < 0 ? null : source.substring(lastStart, lastEnd);
+        return start < 0 ? -1L : ((long) start << 32) | end;
     }
 
     /**
@@ -1998,7 +1783,7 @@ public final class RegExUtil {
             throws IllegalArgumentException, PatternSyntaxException, IndexOutOfBoundsException {
         N.checkArgNotEmpty(regex, cs.regex);
 
-        return replaceFirst(source, Pattern.compile(regex), Strings.nullToEmpty(replacement));
+        return replaceFirst(source, Pattern.compile(regex), replacement);
     }
 
     /**
@@ -2094,7 +1879,19 @@ public final class RegExUtil {
             return Strings.EMPTY;
         }
 
-        return pattern.matcher(source).replaceFirst(Strings.nullToEmpty(replacement));
+        final String value = Strings.nullToEmpty(replacement);
+        final Matcher matcher = pattern.matcher(source);
+
+        if (isReplacementTemplate(value)) {
+            return matcher.replaceFirst(value);
+        }
+
+        return matcher.find() ? Strings.replaceRange(source, matcher.start(), matcher.end(), value) : source;
+    }
+
+    // Only dollar signs and backslashes need the JDK's replacement parser.
+    private static boolean isReplacementTemplate(final String value) {
+        return value.indexOf('$') >= 0 || value.indexOf('\\') >= 0;
     }
 
     /**
@@ -2290,23 +2087,8 @@ public final class RegExUtil {
             return Strings.EMPTY;
         }
 
-        final Matcher matcher = pattern.matcher(source);
-        int start = -1;
-        int end = -1;
-
-        // Forward scan for the LAST match (same iteration semantics as findLast): reverse find(i)
-        // probing could land mid-match and replace a shorter sub-match that forward iteration
-        // would never report (e.g. "(ab)+" on "ababab" replaced only the trailing "ab").
-        while (matcher.find()) {
-            start = matcher.start();
-            end = matcher.end();
-        }
-
-        if (start >= 0) {
-            return Strings.replaceRange(source, start, end, replacement);
-        }
-
-        return source;
+        final long match = lastMatch(source, pattern);
+        return match < 0 ? source : Strings.replaceRange(source, (int) (match >>> 32), (int) match, replacement);
     }
 
     /**
@@ -2339,21 +2121,14 @@ public final class RegExUtil {
             return Strings.EMPTY;
         }
 
-        final Matcher matcher = pattern.matcher(source);
-        int start = -1;
-        int end = -1;
-
-        // Forward scan for the LAST match (same iteration semantics as findLast).
-        while (matcher.find()) {
-            start = matcher.start();
-            end = matcher.end();
+        final long match = lastMatch(source, pattern);
+        if (match < 0) {
+            return source;
         }
 
-        if (start >= 0) {
-            return Strings.replaceRange(source, start, end, replacer.apply(source.substring(start, end)));
-        }
-
-        return source;
+        final int start = (int) (match >>> 32);
+        final int end = (int) match;
+        return Strings.replaceRange(source, start, end, replacer.apply(source.substring(start, end)));
     }
 
     /**
@@ -2386,21 +2161,14 @@ public final class RegExUtil {
             return Strings.EMPTY;
         }
 
-        final Matcher matcher = pattern.matcher(source);
-        int start = -1;
-        int end = -1;
-
-        // Forward scan for the LAST match (same iteration semantics as findLast).
-        while (matcher.find()) {
-            start = matcher.start();
-            end = matcher.end();
+        final long match = lastMatch(source, pattern);
+        if (match < 0) {
+            return source;
         }
 
-        if (start >= 0) {
-            return Strings.replaceRange(source, start, end, replacer.apply(start, end));
-        }
-
-        return source;
+        final int start = (int) (match >>> 32);
+        final int end = (int) match;
+        return Strings.replaceRange(source, start, end, replacer.apply(start, end));
     }
 
     /**
@@ -2446,7 +2214,7 @@ public final class RegExUtil {
             throws IllegalArgumentException, PatternSyntaxException, IndexOutOfBoundsException {
         N.checkArgNotEmpty(regex, cs.regex);
 
-        return replaceAll(source, Pattern.compile(regex), Strings.nullToEmpty(replacement));
+        return replaceAll(source, Pattern.compile(regex), replacement);
     }
 
     /**
@@ -2543,7 +2311,13 @@ public final class RegExUtil {
             return Strings.EMPTY;
         }
 
-        return pattern.matcher(source).replaceAll(Strings.nullToEmpty(replacement));
+        final String value = Strings.nullToEmpty(replacement);
+
+        if (isReplacementTemplate(value)) {
+            return pattern.matcher(source).replaceAll(value);
+        }
+
+        return replaceLiteral(source, pattern, null, (start, end) -> value);
     }
 
     /**
@@ -2571,31 +2345,7 @@ public final class RegExUtil {
         N.checkArgNotNull(pattern, cs.pattern);
         N.checkArgNotNull(replacer, cs.replacer);
 
-        if (source == null) {
-            return Strings.EMPTY;
-        }
-
-        final Matcher matcher = pattern.matcher(source);
-
-        if (!matcher.find()) {
-            return source;
-        }
-
-        // The function result is a literal replacement, not a template: append it as is. This builds the same
-        // string as Matcher.replaceAll with a quoteReplacement()-escaped result, without escaping every result
-        // and then re-parsing it char by char as a template.
-        final StringBuilder sb = new StringBuilder(source.length());
-        int lastEnd = 0;
-
-        do {
-            final int start = matcher.start();
-            final int end = matcher.end();
-
-            sb.append(source, lastEnd, start).append(Strings.nullToEmpty(replacer.apply(source.substring(start, end))));
-            lastEnd = end;
-        } while (matcher.find());
-
-        return sb.append(source, lastEnd, source.length()).toString();
+        return replaceLiteral(source, pattern, replacer, null);
     }
 
     /**
@@ -2622,6 +2372,15 @@ public final class RegExUtil {
         N.checkArgNotNull(pattern, cs.pattern);
         N.checkArgNotNull(replacer, cs.replacer);
 
+        return replaceLiteral(source, pattern, null, replacer);
+    }
+
+    private static final int REPLACEMENT_SAMPLE_SIZE = 8192;
+
+    // Exactly one callback is supplied. Both return literal text, including dollar signs
+    // and backslashes. The index variant never needs a substring of the matched text.
+    private static String replaceLiteral(final String source, final Pattern pattern, final Function<String, String> byText,
+            final IntBiFunction<String> byIndex) {
         if (source == null) {
             return Strings.EMPTY;
         }
@@ -2632,19 +2391,66 @@ public final class RegExUtil {
             return source;
         }
 
-        // The function result is a literal replacement, not a template: append it as is (see replaceAll(String, Pattern, Function)).
-        final StringBuilder sb = new StringBuilder(source.length());
+        StringBuilder result = null;
         int lastEnd = 0;
+        int estimateAt = Integer.MAX_VALUE;
 
         do {
             final int start = matcher.start();
             final int end = matcher.end();
+            final String value = Strings.nullToEmpty(byText == null ? byIndex.apply(start, end) : byText.apply(source.substring(start, end)));
 
-            sb.append(source, lastEnd, start).append(Strings.nullToEmpty(replacer.apply(start, end)));
+            if (result == null) {
+                // Leave unchanged matches in the source range copied at the first actual edit.
+                // This also handles zero-width deletions without skipping callbacks.
+                if (value.length() == end - start && source.regionMatches(start, value, 0, value.length())) {
+                    continue;
+                }
+
+                // Delay allocation while adjacent matches delete the prefix. A full
+                // deletion needs no builder, even when the source is very large.
+                if (start == lastEnd && end > start && value.isEmpty()) {
+                    lastEnd = end;
+                    continue;
+                }
+
+                // Later matches may delete the rest of the input. For a large
+                // source wait until we have seen both input and output to estimate.
+                final long expected = (long) source.length() - end + (start - lastEnd) + value.length();
+                if (expected > 8 * REPLACEMENT_SAMPLE_SIZE) {
+                    result = new StringBuilder(REPLACEMENT_SAMPLE_SIZE);
+                    estimateAt = REPLACEMENT_SAMPLE_SIZE / 2;
+                } else {
+                    result = new StringBuilder((int) expected);
+                }
+            } else if (lastEnd >= estimateAt && result.length() >= estimateAt) {
+                reserveReplacementSpace(result, lastEnd, source.length());
+                estimateAt = Integer.MAX_VALUE; // Once per invocation, even if the density changes later.
+            }
+
+            result.append(source, lastEnd, start).append(value);
             lastEnd = end;
         } while (matcher.find());
 
-        return sb.append(source, lastEnd, source.length()).toString();
+        if (result == null) {
+            // A successful match must still return a distinct nonempty String, even when
+            // every replacement was identical. The String copy can share its backing storage.
+            if (lastEnd == 0) {
+                return source.isEmpty() ? Strings.EMPTY : new String(source);
+            }
+
+            return source.substring(lastEnd);
+        }
+
+        return result.append(source, lastEnd, source.length()).toString();
+    }
+
+    // Allow some slack for unevenly spaced matches. A large insertion or repeated
+    // zero-width matches can skew the sample, so reserve at most four million extra characters.
+    private static void reserveReplacementSpace(final StringBuilder result, final int consumed, final int length) {
+        final long scaled = (long) result.length() * length / consumed;
+        final long projected = Math.min(scaled + REPLACEMENT_SAMPLE_SIZE, length * 2L);
+        result.ensureCapacity((int) Math.min(projected, 4 * 1024 * 1024));
     }
 
     /**
@@ -2813,28 +2619,40 @@ public final class RegExUtil {
             return IntStream.empty();
         }
 
-        final Matcher matcher = pattern.matcher(source);
+        return StreamSupport.intStream(new MatchIndexSpliterator(pattern.matcher(source)), false);
+    }
 
-        return StreamSupport.intStream(new Spliterators.AbstractIntSpliterator(Long.MAX_VALUE, Spliterator.ORDERED | Spliterator.NONNULL) {
-            private boolean exhausted;
+    // The matcher holds the entire input. A captured final local would retain it even
+    // after an exhausted spliterator was handed back to the caller.
+    private static final class MatchIndexSpliterator extends Spliterators.AbstractIntSpliterator {
+        private Matcher matcher;
 
-            @Override
-            public boolean tryAdvance(final IntConsumer action) {
-                N.requireNonNull(action);
+        MatchIndexSpliterator(final Matcher matcher) {
+            super(Long.MAX_VALUE, Spliterator.ORDERED | Spliterator.NONNULL);
+            this.matcher = matcher;
+        }
 
-                if (exhausted) {
-                    return false;
-                }
+        @Override
+        public long estimateSize() {
+            return matcher == null ? 0 : super.estimateSize();
+        }
 
-                if (matcher.find()) {
-                    action.accept(matcher.start());
-                    return true;
-                }
+        @Override
+        public boolean tryAdvance(final IntConsumer action) {
+            N.requireNonNull(action);
 
-                exhausted = true;
+            if (matcher == null) {
                 return false;
             }
-        }, false);
+
+            if (!matcher.find()) {
+                matcher = null;
+                return false;
+            }
+
+            action.accept(matcher.start());
+            return true;
+        }
     }
 
     /**
@@ -2867,9 +2685,7 @@ public final class RegExUtil {
      * @see Splitter#split(CharSequence)
      */
     public static String[] split(final String source, final String regex) throws IllegalArgumentException, PatternSyntaxException {
-        N.checkArgNotEmpty(regex, cs.regex);
-
-        return split(source, Pattern.compile(regex));
+        return split(source, regex, 0);
     }
 
     /**
@@ -2898,7 +2714,13 @@ public final class RegExUtil {
     public static String[] split(final String source, final String regex, final int limit) throws IllegalArgumentException, PatternSyntaxException {
         N.checkArgNotEmpty(regex, cs.regex);
 
-        return split(source, Pattern.compile(regex), limit);
+        if (source == null) {
+            Pattern.compile(regex); // A malformed regex is an error even when there is no input.
+            return N.EMPTY_STRING_ARRAY;
+        }
+
+        // String.split can handle a simple delimiter without compiling a Pattern.
+        return source.split(regex, limit);
     }
 
     /**
@@ -2927,15 +2749,7 @@ public final class RegExUtil {
      * @see Splitter#split(CharSequence)
      */
     public static String[] split(final String source, final Pattern pattern) throws IllegalArgumentException {
-        N.checkArgNotNull(pattern, cs.pattern);
-
-        if (source == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (source.isEmpty()) {
-            return new String[] { Strings.EMPTY };
-        }
-
-        return pattern.split(source);
+        return split(source, pattern, 0);
     }
 
     /**
@@ -2997,13 +2811,7 @@ public final class RegExUtil {
      * @see Pattern#split(CharSequence)
      */
     public static String[] splitToLines(final String source) {
-        if (source == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (source.isEmpty()) {
-            return new String[] { Strings.EMPTY };
-        }
-
-        return LINE_SEPARATOR.split(source);
+        return split(source, LINE_SEPARATOR, 0);
     }
 
     /**
@@ -3027,12 +2835,6 @@ public final class RegExUtil {
      * @see Pattern#split(CharSequence, int)
      */
     public static String[] splitToLines(final String source, final int limit) {
-        if (source == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (source.isEmpty()) {
-            return new String[] { Strings.EMPTY };
-        }
-
-        return LINE_SEPARATOR.split(source, limit);
+        return split(source, LINE_SEPARATOR, limit);
     }
 }

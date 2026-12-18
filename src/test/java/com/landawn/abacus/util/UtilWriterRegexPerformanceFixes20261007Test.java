@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -169,6 +170,64 @@ class UtilWriterRegexPerformanceFixes20261007Test extends TestBase {
         assertFalse(split.tryAdvance((int index) -> last[0] = index));
         assertFalse(split.tryAdvance((int index) -> last[0] = index));
         assertThrows(NullPointerException.class, () -> split.tryAdvance((IntConsumer) null));
+    }
+
+    @Test
+    void exhaustedIndexTraversalReleasesItsMatcherAndReportsNoRemainingElements() throws Exception {
+        final Spliterator.OfInt matches = RegExUtil.matchIndices("a".repeat(65_536), Pattern.compile("a+")).spliterator();
+        assertTrue(matches.tryAdvance((int index) -> assertEquals(0, index)));
+        assertFalse(matches.tryAdvance((int index) -> {
+            throw new AssertionError(index);
+        }));
+
+        // Check the reference directly. A GC-dependent weak-reference assertion is unreliable.
+        for (final var field : matches.getClass().getDeclaredFields()) {
+            if (field.getType() == java.util.regex.Matcher.class) {
+                field.setAccessible(true);
+                assertNull(field.get(matches), "an exhausted traversal must release the source held by its matcher");
+            }
+        }
+
+        assertEquals(0L, matches.estimateSize());
+        assertThrows(NullPointerException.class, () -> matches.tryAdvance((IntConsumer) null));
+    }
+
+    @Test
+    void deletingAFullMatchDoesNotReserveAnInputSizedOutputBuffer() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final long thread = Thread.currentThread().threadId();
+        final Pattern pattern = Pattern.compile("a+");
+        final String source = "a".repeat(1_048_576);
+        final com.landawn.abacus.util.function.IntBiFunction<String> remove = (start, end) -> null;
+
+        for (int i = 0; i < 16; i++) {
+            assertEquals("", RegExUtil.replaceAll("aaa", pattern, remove));
+        }
+
+        final long before = allocations.getThreadAllocatedBytes(thread);
+        final String result = RegExUtil.replaceAll(source, pattern, remove);
+        final long bytes = allocations.getThreadAllocatedBytes(thread) - before;
+        assertEquals("", result);
+        assertTrue(bytes < source.length() / 2, "a deletion allocated " + bytes + " bytes");
+    }
+
+    @Test
+    void aSmallFirstMatchDoesNotReserveSpaceForALargeDeletedSuffix() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final long thread = Thread.currentThread().threadId();
+        final Pattern pattern = Pattern.compile("x|a+");
+        final String source = "x,x," + "a".repeat(1_048_576);
+        final com.landawn.abacus.util.function.IntBiFunction<String> replacement = (start, end) -> start < 4 ? "$" : null;
+
+        for (int i = 0; i < 16; i++) {
+            assertEquals("$,$,", RegExUtil.replaceAll("x,x,aaa", pattern, replacement));
+        }
+
+        final long before = allocations.getThreadAllocatedBytes(thread);
+        final String result = RegExUtil.replaceAll(source, pattern, replacement);
+        final long bytes = allocations.getThreadAllocatedBytes(thread) - before;
+        assertEquals("$,$,", result);
+        assertTrue(bytes < source.length() / 2, "small replacement output allocated " + bytes + " bytes");
     }
 
     @Test

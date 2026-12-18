@@ -43,8 +43,7 @@ import com.landawn.abacus.type.Type;
  * <p>This is an internal interface and should not be used directly by application code.</p>
  *
  */
-interface JsonReader {
-    // < 32 = ' ' (Space) White space
+interface JsonReader extends AutoCloseable {
     /**
      * End of file marker. Returned when no more input is available.
      */
@@ -106,8 +105,6 @@ interface JsonReader {
      * Comma token ','. Used as the element separator in JSON objects and arrays.
      */
     int COMMA = 10;
-
-    // > 32 = ' ' (Space)
 
     /**
      * Returns the identifier of the token that was current immediately before the most recent
@@ -171,7 +168,6 @@ interface JsonReader {
      * @throws ParsingException if a quoted string is unterminated, an escape sequence is malformed, or unquoted token text contains unexpected whitespace
      */
     int nextToken(Type<?> nextTokenValueType) throws UncheckedIOException, ParsingException;
-    // int nextNameToken() throws UncheckedIOException;
 
     /**
      * Checks if the reader has text content available.
@@ -253,19 +249,14 @@ interface JsonReader {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * JsonReader reader = null;
-     * try {
-     *     reader = createReader(input);
+     * try (JsonReader reader = createReader(input)) {
      *     // Use the reader
-     * } finally {
-     *     if (reader != null) {
-     *         reader.close();
-     *     }
      * }
      * }</pre>
      *
      * @throws UncheckedIOException if closing the underlying character reader or its input resource fails
      */
+    @Override
     void close() throws UncheckedIOException;
 
     /**
@@ -315,7 +306,5 @@ interface JsonReader {
          * @return the property information, or {@code null} if not found
          */
         PropInfo readPropInfo(char[] cbuf, int fromIndex, int toIndex);
-
-        // PropInfo readPropInfo(String str, int fromIndex, int toIndex);
     }
 }

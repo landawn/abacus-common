@@ -67,6 +67,64 @@ public class KryoParserTest extends TestBase {
         parser = new KryoParser();
     }
 
+    @Test
+    public void failedSerializerCannotChangeTheWireFormatOfTheNextCall() {
+        parser.register(TestObject.class, new CustomSerializer() {
+            @Override
+            public void write(final Kryo kryo, final Output output, final TestObject object) {
+                kryo.setReferences(true);
+                throw new KryoException("failed before restoring reference tracking");
+            }
+        });
+
+        final byte[] original = parser.encode("next");
+        assertThrows(KryoException.class, () -> parser.encode(new TestObject()));
+        assertArrayEquals(original, parser.encode("next"));
+        assertEquals("next", parser.decode(original));
+    }
+
+    @Test
+    public void serializerSettingsDoNotLimitLaterGraphsOrBreakSharedCopies() {
+        parser.register(TestObject.class, new CustomSerializer() {
+            @Override
+            public void write(final Kryo kryo, final Output output, final TestObject object) {
+                super.write(kryo, output, object);
+                kryo.setMaxDepth(1);
+                kryo.setCopyReferences(false);
+            }
+        });
+
+        parser.encode(new TestObject("sample", 1));
+        final ArrayList<String> values = new ArrayList<>(List.of("a", "b"));
+        assertEquals(values, parser.decode(parser.encode(values)));
+        final Object[] copy = parser.deepCopy(new Object[] { values, values });
+        assertNotSame(values, copy[0]);
+        assertSame(copy[0], copy[1]);
+    }
+
+    @Test
+    public void recycledKryoDoesNotRetainCallerClassLoadingSettings() {
+        final Kryo first = parser.createKryo();
+        first.setRegistrationRequired(true);
+        parser.recycle(first);
+
+        final Kryo second = parser.createKryo();
+        try {
+            assertFalse(second.isRegistrationRequired());
+            second.setClassLoader(new ClassLoader() {
+            });
+        } finally {
+            parser.recycle(second);
+        }
+
+        final Kryo third = parser.createKryo();
+        try {
+            assertSame(Kryo.class.getClassLoader(), third.getClassLoader());
+        } finally {
+            parser.recycle(third);
+        }
+    }
+
     public static class TestObject implements Serializable {
         private String name;
         private int value;
@@ -209,6 +267,51 @@ public class KryoParserTest extends TestBase {
             result.value = input.readString();
             return result;
         }
+    }
+
+    @Test
+    public void poolRejectsReplacedBuffersAndDuplicateReturns() {
+        final Output replaced = KryoParser.createOutput();
+        final byte[] callerBuffer = new byte[replaced.getBuffer().length];
+        replaced.setBuffer(callerBuffer);
+        KryoParser.recycle(replaced);
+
+        final Output out = KryoParser.createOutput();
+        assertFalse(out.getBuffer() == callerBuffer);
+        KryoParser.recycle(out);
+        KryoParser.recycle(out);
+        final Output a = KryoParser.createOutput();
+        final Output b = KryoParser.createOutput();
+        assertFalse(a == b);
+        KryoParser.recycle(a);
+        KryoParser.recycle(b);
+
+        final Input in = KryoParser.createInput();
+        KryoParser.recycle(in);
+        KryoParser.recycle(in);
+        final Input x = KryoParser.createInput();
+        final Input y = KryoParser.createInput();
+        assertFalse(x == y);
+        KryoParser.recycle(x);
+        KryoParser.recycle(y);
+
+        final Kryo instance = parser.createKryo();
+        parser.recycle(instance);
+        parser.recycle(instance);
+        final Kryo first = parser.createKryo();
+        final Kryo second = parser.createKryo();
+        assertFalse(first == second);
+        parser.recycle(first);
+        parser.recycle(second);
+    }
+
+    @Test
+    public void cyclicContainersFailWithoutOverflowingStack() {
+        final List<Object> cycle = new ArrayList<>();
+        cycle.add(cycle);
+        assertThrows(KryoException.class, () -> parser.encode(cycle));
+        assertThrows(KryoException.class, () -> parser.serialize(cycle));
+        assertEquals("ready", parser.decode(parser.encode("ready")));
     }
 
     @Test
@@ -618,6 +721,77 @@ public class KryoParserTest extends TestBase {
         final RuntimeException thrown = assertThrows(RuntimeException.class, () -> parser.deserialize(encoded, null, TestObject.class));
         assertSame(serializerFailure, thrown);
         assertEquals(0, thrown.getSuppressed().length);
+    }
+
+    @Test
+    public void drainingAShortTrailingBlockStopsAtTheFirstEndOrRepeatedStall() {
+        final byte[] first = Strings.base64Decode(parser.serialize("first"));
+        final byte[] second = Strings.base64Decode(parser.serialize("second"));
+        final byte[] tail = { 1, 2 };
+        for (final InputStream source : List.of(chunks(first, tail, null, second), chunks(first, tail, new byte[0], new byte[0], second))) {
+            assertEquals("first", parser.deserialize(source, String.class));
+            assertEquals("second", parser.deserialize(source, String.class));
+        }
+    }
+
+    @Test
+    public void anEmptyPayloadDoesNotDrainTheNextSegment() {
+        final InputStream source = chunks(null, Strings.base64Decode(parser.serialize("next")));
+        assertThrows(KryoException.class, () -> parser.deserialize(source, String.class));
+        assertEquals("next", parser.deserialize(source, String.class));
+    }
+
+    @Test
+    public void aSourceCannotClaimMoreBytesThanRequested() {
+        final InputStream source = new ByteArrayInputStream(Strings.base64Decode(parser.serialize("first"))) {
+            @Override
+            public int read(final byte[] bytes, final int offset, final int length) {
+                return super.read(bytes, offset, length) < 0 ? -1 : length + 1;
+            }
+        };
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(source, String.class));
+    }
+
+    // A null block marks the end of the current segment. The stream remains open for the next one.
+    private static InputStream chunks(final byte[]... blocks) {
+        return new InputStream() {
+            int index;
+            int position;
+
+            @Override
+            public int read(final byte[] bytes, final int offset, final int length) {
+                if (length == 0) {
+                    return 0;
+                }
+                if (index == blocks.length) {
+                    return -1;
+                }
+                final byte[] block = blocks[index];
+                if (block == null) {
+                    index++;
+                    return -1;
+                }
+                final int count = Math.min(length, block.length - position);
+                System.arraycopy(block, position, bytes, offset, count);
+                position += count;
+                if (position == block.length) {
+                    index++;
+                    position = 0;
+                }
+                return count;
+            }
+
+            @Override
+            public int read() {
+                final byte[] one = new byte[1];
+                return read(one, 0, 1) > 0 ? one[0] & 0xff : -1;
+            }
+
+            @Override
+            public void close() {
+                throw new AssertionError("The supplied stream is caller-owned");
+            }
+        };
     }
 
     @Test

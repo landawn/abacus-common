@@ -21,11 +21,11 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.util.Duration;
 import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.Percentage;
-import com.landawn.abacus.util.function.Supplier;
-import com.landawn.abacus.util.function.ToDoubleFunction;
+import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalDouble;
-import com.landawn.abacus.util.u;
+import com.landawn.abacus.util.function.Supplier;
+import com.landawn.abacus.util.function.ToDoubleFunction;
 
 /** Stream reduction contracts. */
 public class StreamReductionTest extends StreamTestSupport {

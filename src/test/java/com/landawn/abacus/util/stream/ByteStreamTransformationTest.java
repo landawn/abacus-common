@@ -21,10 +21,10 @@ import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.ByteList;
 import com.landawn.abacus.util.IndexedByte;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.function.ByteBiPredicate;
 import com.landawn.abacus.util.function.ByteBinaryOperator;
 import com.landawn.abacus.util.function.ByteTriPredicate;
-import com.landawn.abacus.util.u.OptionalByte;
 
 /** ByteStream transformation contracts. */
 public class ByteStreamTransformationTest extends ByteStreamTestSupport {

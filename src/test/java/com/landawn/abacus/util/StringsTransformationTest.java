@@ -1,9 +1,5 @@
 package com.landawn.abacus.util;
 
-import static com.landawn.abacus.util.Strings.concatNullToEmpty;
-import static com.landawn.abacus.util.Strings.join;
-import static com.landawn.abacus.util.Strings.joinEntries;
-import static com.landawn.abacus.util.Strings.reverse;
 import static com.landawn.abacus.util.Strings.reverseDelimited;
 import static com.landawn.abacus.util.Strings.rotate;
 import static com.landawn.abacus.util.Strings.shuffle;
@@ -421,4 +417,23 @@ public class StringsTransformationTest extends StringsTestSupport {
         assertEquals(grinningFace, sort(grinningFace));
     }
 
+    @Test
+    public void delimiterMappingPreservesExcludedAndTrailingEmptyWords() {
+        assertEquals("[]::a::[]::[b]::[]", Strings.mapWords("::a::::b::", "::", Arrays.asList("a", null), w -> "[" + w + "]"));
+        assertEquals("::[a]::::[b]::", Strings.mapWords("::a::::b::", "::", java.util.Set.of(""), w -> "[" + w + "]"));
+        assertEquals("a", Strings.mapWords("a", "::", java.util.Set.of("a"), w -> {
+            throw new AssertionError();
+        }));
+    }
+
+    @Test
+    public void quoteEscapingHandlesAdjacentEvenAndOddRuns() {
+        for (int i = 0; i < 9; i++) {
+            final String run = "\\".repeat(i);
+            final String pairs = "\\".repeat(i + i % 2);
+            final String escaped = "\\".repeat(i + 1 - i % 2);
+            assertEquals(pairs + "x" + pairs, Strings.escapeQuotes(run + "x" + run, '\\'));
+            assertEquals(escaped + "'" + escaped + "\"", Strings.escapeQuotes(run + "'" + run + "\""));
+        }
+    }
 }

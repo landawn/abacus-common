@@ -1,6 +1,5 @@
 package com.landawn.abacus.util;
 
-import static com.landawn.abacus.util.Strings.substring;
 import static com.landawn.abacus.util.Strings.substringBetween;
 import static com.landawn.abacus.util.Strings.substringIndicesBetween;
 import static com.landawn.abacus.util.Strings.substringsBetween;

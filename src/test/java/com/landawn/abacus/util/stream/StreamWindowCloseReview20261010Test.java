@@ -38,6 +38,92 @@ import com.landawn.abacus.util.Duration;
  * by the slow-test class StreamWindowRetentionReview20261010Test.
  */
 class StreamWindowCloseReview20261010Test extends TestBase {
+    @Test
+    void maxWaitCloseDoesNotWaitForSourceAcquisitionOrStartALateReader() throws Exception {
+        final CountDownLatch entering = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        final AtomicInteger polls = new AtomicInteger();
+        final IteratorStream<Event> source = new IteratorStream<>(new ObjIteratorEx<Event>() {
+            @Override
+            public boolean hasNext() {
+                polls.incrementAndGet();
+                return false;
+            }
+
+            @Override
+            public Event next() {
+                throw new NoSuchElementException();
+            }
+        }) {
+            @Override
+            ObjIteratorEx<Event> iteratorEx() {
+                final ObjIteratorEx<Event> result = super.iteratorEx();
+                entering.countDown();
+                await(resume);
+                return result;
+            }
+        };
+
+        final ExecutorService workers = Executors.newFixedThreadPool(2);
+        try (Stream<Event> result = source.maxWait(Duration.ofSeconds(5), new Event(42))) {
+            final ObjIteratorEx<Event> cursor = result.iteratorEx();
+            final Future<Boolean> read = workers.submit(cursor::hasNext);
+            try {
+                assertTrue(entering.await(5, TimeUnit.SECONDS));
+                workers.submit(() -> result.close()).get(2, TimeUnit.SECONDS);
+            } finally {
+                resume.countDown();
+            }
+            assertFalse(read.get(5, TimeUnit.SECONDS));
+            assertFalse(cursor.hasNext());
+            assertEquals(0, polls.get());
+        } finally {
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void maxWaitSupplierCannotConsumeItsOwnPendingTimeout() {
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicReference<ObjIteratorEx<Event>> cursor = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
+        final Stream<Event> source = Stream.of(events(2)).peek(value -> await(release));
+
+        try (Stream<Event> result = source.maxWait(Duration.ofMillis(10), () -> {
+            if (calls.incrementAndGet() == 1) {
+                assertThrows(IllegalStateException.class, cursor.get()::hasNext);
+                assertThrows(IllegalStateException.class, cursor.get()::next);
+            }
+            return new Event(42);
+        })) {
+            cursor.set(result.iteratorEx());
+            assertEquals(new Event(42), cursor.get().next());
+            assertEquals(1, calls.get());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void timedSplitterCloseDoesNotRequestAnotherTimeout() {
+        final AtomicReference<Stream<List<Event>>> current = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
+        try (Stream<List<Event>> windows = Stream.of(events(4)).window((first, previous, count) -> {
+            calls.incrementAndGet();
+            return 5000L;
+        }, (first, previous, next, count) -> {
+            current.get().close();
+            return true;
+        })) {
+            current.set(windows);
+            final ObjIteratorEx<List<Event>> iterator = windows.iteratorEx();
+            assertEquals(List.of(new Event(1), new Event(6)), iterator.next());
+            assertFalse(iterator.hasNext());
+            assertEquals(1, calls.get());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "sliding", "slidingDelayed", "count", "countDelayed", "splitter", "wait" })
     void closeEndsIteration(final String kind) {
@@ -48,6 +134,57 @@ class StreamWindowCloseReview20261010Test extends TestBase {
             windows.close();
             assertFalse(iterator.hasNext());
             assertThrows(NoSuchElementException.class, iterator::next);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "sliding", "slidingDelayed", "count", "countDelayed", "splitter", "wait" })
+    void recursiveReadsCannotReplaceTheWindowBeingAccumulated(final String kind) {
+        final AtomicReference<ObjIteratorEx<List<Event>>> cursor = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
+        final Collector<Event, List<Event>, List<Event>> collector = Collector.of(ArrayList::new, (values, event) -> {
+            if (calls.getAndIncrement() == 0) {
+                assertThrows(IllegalStateException.class, cursor.get()::hasNext);
+                assertThrows(IllegalStateException.class, cursor.get()::next);
+            }
+            values.add(event);
+        }, (left, right) -> {
+            left.addAll(right);
+            return left;
+        });
+
+        try (Stream<List<Event>> result = windows(Stream.of(events(4)), kind, collector, false)) {
+            final ObjIteratorEx<List<Event>> iterator = result.iteratorEx();
+            cursor.set(iterator);
+            final List<List<Event>> values = iterator.toList();
+            final List<Event> expected = List.of(new Event(1), new Event(6), new Event(11), new Event(16));
+
+            if (kind.startsWith("sliding")) {
+                assertEquals(List.of(expected.subList(0, 2), expected.subList(1, 3), expected.subList(2, 4), expected.subList(3, 4)), values);
+            } else {
+                assertEquals(expected, values.stream().flatMap(List::stream).toList());
+            }
+            assertTrue(calls.get() >= expected.size());
+        }
+    }
+
+    @Test
+    void aFailedWindowInitializationCanBeRetried() {
+        final AtomicReference<ObjIteratorEx<List<Event>>> cursor = new AtomicReference<>();
+        final AtomicInteger attempts = new AtomicInteger();
+        final Stream.WindowHandler<Event, List<Event>> handler = Stream.WindowHandler.<Event, List<Event>> builder().timeExtractor(Event::time).build();
+        try (Stream<List<Event>> result = Stream.of(new Event(1)).window(Duration.ofMillis(10), Duration.ofMillis(5), () -> {
+            if (attempts.getAndIncrement() == 0) {
+                cursor.get().next();
+            }
+            return 0L;
+        }, handler, Collectors.toList())) {
+            final ObjIteratorEx<List<Event>> iterator = result.iteratorEx();
+            cursor.set(iterator);
+            assertThrows(IllegalStateException.class, iterator::hasNext);
+            assertEquals(List.of(new Event(1)), iterator.next());
+            assertFalse(iterator.hasNext());
+            assertEquals(2, attempts.get());
         }
     }
 

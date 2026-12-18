@@ -2,6 +2,7 @@ package com.landawn.abacus.type;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.Writer;
@@ -96,6 +97,11 @@ class PerformancePrimitiveListSerializationRegressionTest extends TestBase {
             Field arrayTypeField = typeClass.getDeclaredField("arrayType");
             arrayTypeField.setAccessible(true);
             arrayTypeField.set(listType, custom);
+            // Reject a missing destination before copying the list or invoking a custom serializer.
+            assertThrows(NullPointerException.class, () -> listType.appendTo(null, list), names[i]);
+            assertThrows(NullPointerException.class, () -> listType.serializeTo(null, list, null), names[i]);
+            assertEquals(0, callbacks.get(), names[i]);
+
             assertEquals(arrayType.stringOf(logical), listType.stringOf(list), names[i]);
             System.arraycopy(logical, 0, backing, 0, 3);
             StringBuilder expected = new StringBuilder(), actual = new StringBuilder();

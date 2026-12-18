@@ -90,12 +90,6 @@ public class DurationType extends AbstractType<Duration> {
      * Converts a {@link Duration} to its string representation.
      * The duration is serialized as its millisecond count (e.g., {@code "5000"} for 5 seconds).
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@link Duration} to convert; may be {@code null}
      * @return a string containing the millisecond count, or {@code null} if {@code x} is {@code null}
      * @see #valueOf(String)
@@ -143,65 +137,11 @@ public class DurationType extends AbstractType<Duration> {
     }
 
     /**
-     * Converts a millisecond count to a {@code long}, truncating a fractional value toward zero.
-     *
-     * <p>Behavior change: a {@code Number} used to be converted through its text, so a fractional value such as
-     * {@code 1500.9} threw {@link NumberFormatException}; it is now truncated toward zero ({@code 1500} ms). A value outside
-     * the {@code long} range or a non-finite value throws {@link ArithmeticException}: this method does not use
-     * {@link Number#longValue()} for such values because it would silently wrap or truncate them ({@code 2^63} would become
-     * a large negative duration and {@code 2^70} zero). Shared with {@link JdkDurationType}.</p>
-     *
-     * <p>Integral types, including the JDK's {@code AtomicInteger}, {@code AtomicLong}, {@code LongAdder} and
-     * {@code LongAccumulator} and the abacus {@code MutableLong}/{@code MutableInt}/{@code MutableShort}/{@code MutableByte},
-     * convert exactly through {@code longValue()}. {@code Double}, {@code Float}, {@code DoubleAdder},
-     * {@code DoubleAccumulator}, {@code MutableDouble} and {@code MutableFloat} are read once through {@code doubleValue()}, range-checked,
-     * and truncated toward zero, so every finite in-range value keeps its exact value
-     * ({@code Math.nextUp(1e18)} stays {@code 1000000000000000128}, and {@code -2^63} is accepted). {@code BigInteger},
-     * {@code BigDecimal} and any other {@code Number} go through {@link Numbers#toLong(Object)}, which range-checks a
-     * {@code BigDecimal} by comparison (so a tiny value such as {@code 1E-2147483647} truncates to {@code 0} instead of
-     * failing while its scale is evaluated) and range-checks an unrecognized implementation instead of trusting
-     * {@code longValue()}.</p>
-     *
-     * @param num the millisecond count
-     * @return the millisecond count as a {@code long}
-     * @throws ArithmeticException if {@code num} is outside the {@code long} range or is not finite
-     */
-    static long toMillis(final Number num) throws ArithmeticException {
-        if (num instanceof Long || num instanceof Integer || num instanceof Short || num instanceof Byte
-                || num instanceof java.util.concurrent.atomic.AtomicLong || num instanceof java.util.concurrent.atomic.AtomicInteger
-                || num instanceof java.util.concurrent.atomic.LongAdder || num instanceof java.util.concurrent.atomic.LongAccumulator
-                || num instanceof com.landawn.abacus.util.MutableLong || num instanceof com.landawn.abacus.util.MutableInt
-                || num instanceof com.landawn.abacus.util.MutableShort || num instanceof com.landawn.abacus.util.MutableByte) {
-            return num.longValue();
-        } else if (num instanceof Double || num instanceof Float || num instanceof java.util.concurrent.atomic.DoubleAdder
-                || num instanceof java.util.concurrent.atomic.DoubleAccumulator || num instanceof com.landawn.abacus.util.MutableDouble
-                || num instanceof com.landawn.abacus.util.MutableFloat) {
-            // Bug fix: Numbers.toLong reads an unrecognized Number from its toString() text, which for a DoubleAdder or a
-            // MutableDouble/MutableFloat is a rounded decimal ("1.0000000000000001E18" lost 28 ms; -2^63 was rejected, or
-            // became -9223372000000000000 from a float). Use the exact double.
-            final double value = num.doubleValue();
-
-            // [-2^63, 2^63) is exactly the range a double truncates into a long without clamping.
-            if (!(value >= -0x1p63 && value < 0x1p63)) {
-                throw new ArithmeticException("Millisecond value out of long range: " + value);
-            }
-
-            return (long) value;
-        }
-
-        return Numbers.toLong(num);
-    }
-
-    /**
      * Parses a millisecond-count string back into a {@link Duration}.
      * The string must contain a valid {@code long} value (e.g., {@code "5000"} for 5 seconds), parsed with the
      * {@link Numbers#toLong(String)} grammar: an optional sign, an optional trailing {@code L}/{@code l} suffix and
      * {@code 0x}/{@code #} hexadecimal are accepted ({@code "1000L"} and {@code "0x3E8"} both yield one second);
      * surrounding whitespace is not.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the millisecond count as a string; may be {@code null} or empty
      * @return the corresponding {@link Duration}, or {@code null} if {@code str} is {@code null} or empty
@@ -296,24 +236,11 @@ public class DurationType extends AbstractType<Duration> {
     /**
      * Appends a {@link Duration} value to an {@link Appendable} as its millisecond count.
      * If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the {@link Appendable} to write to
      * @param x          the {@link Duration} to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Duration x) throws NullPointerException, IOException {
@@ -330,13 +257,6 @@ public class DurationType extends AbstractType<Duration> {
      * Writes a {@link Duration} value to a {@link CharacterWriter} as its millisecond count,
      * using the writer's optimized {@code long}-write method.
      * If {@code x} is {@code null}, the literal {@code null} is written.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x      the {@link Duration} to write; may be {@code null}

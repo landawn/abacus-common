@@ -31,16 +31,15 @@ import com.landawn.abacus.util.cs;
  * @see java.util.function.BiConsumer
  */
 @FunctionalInterface
-public interface ObjIntConsumer<T> extends Throwables.ObjIntConsumer<T, RuntimeException>, java.util.function.ObjIntConsumer<T> { // NOSONAR //NOSONAR
+public interface ObjIntConsumer<T> extends Throwables.ObjIntConsumer<T, RuntimeException>, java.util.function.ObjIntConsumer<T> { //NOSONAR
     /**
      * Performs this operation on the given arguments.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ObjIntConsumer<List<String>> setAtIndex = (list, index) ->
-     *     list.set(index, "Updated");
-     * ObjIntConsumer<Counter> incrementBy = (counter, amount) ->
-     *     counter.add(amount);
+     * List<String> names = new ArrayList<>(List.of("A", "B"));
+     * ObjIntConsumer<List<String>> update = (list, index) -> list.set(index, "C");
+     * update.accept(names, 1);   // names contains ["A", "C"]
      * }</pre>
      *
      * @param t the first input argument

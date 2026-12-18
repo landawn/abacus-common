@@ -22,9 +22,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.DateTimeException;
 import java.time.Instant;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -73,10 +71,7 @@ public class InstantType extends AbstractTemporalType<Instant> {
      * Uses {@link Instant#toString()}, preserving nanoseconds in UTC (for example,
      * {@code "2023-12-25T10:30:45.123456789Z"}).
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}; all supported instants round-trip exactly. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * <p>All instants round-trip through {@link #valueOf(String)}, including {@link Instant#MIN} and {@link Instant#MAX}.</p>
      *
      * @param x the {@link Instant} to serialize; may be {@code null}
      * @return the full-precision ISO-8601 timestamp string, or {@code null} if {@code x} is {@code null}
@@ -93,7 +88,7 @@ public class InstantType extends AbstractTemporalType<Instant> {
      * Supported conversions:
      * <ul>
      *   <li>{@link Instant}: returned unchanged</li>
-     *   <li>{@link Number}: treated as milliseconds since the epoch</li>
+     *   <li>{@link Number} supplies epoch milliseconds. Fractions truncate toward zero.</li>
      *   <li>{@link Timestamp}: converted with nanosecond precision</li>
      *   <li>{@link java.util.Date} and {@link java.util.Calendar}: converted from their epoch-millisecond value</li>
      *   <li>{@link OffsetDateTime} and {@link ZonedDateTime}: converted with {@code toInstant()}</li>
@@ -103,7 +98,8 @@ public class InstantType extends AbstractTemporalType<Instant> {
      *
      * @param obj the object to convert; may be {@code null}
      * @return an {@link Instant} representing the input value, or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
+     * @throws IllegalArgumentException if the number is non-finite or outside the {@code long} range,
+     *         or the input is a non-lenient calendar containing invalid field values.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid
      *         ISO-8601 {@code Instant} (see {@link #valueOf(String)}).
      */
@@ -114,8 +110,8 @@ public class InstantType extends AbstractTemporalType<Instant> {
             return null;
         } else if (obj instanceof Instant instant) {
             return instant;
-        } else if (obj instanceof Number) {
-            return Instant.ofEpochMilli(((Number) obj).longValue());
+        } else if (obj instanceof Number num) {
+            return Instant.ofEpochMilli(epochMillis(num));
         } else if (obj instanceof Timestamp timestamp) {
             return timestamp.toInstant();
         } else if (obj instanceof java.util.Date date) {
@@ -135,11 +131,11 @@ public class InstantType extends AbstractTemporalType<Instant> {
     /**
      * Converts a string representation to an {@link Instant} instance.
      * <ul>
-     *   <li>{@code null} or null-datetime strings: returns {@code null}</li>
+     *   <li>{@code null}, an empty string or the case-insensitive token {@code "null"} returns {@code null}</li>
      *   <li>{@code "sysTime"} or {@code "SYS_TIME"} (case-insensitive): returns {@link Instant#now()}</li>
-     *   <li>Numeric strings of more than four characters (an optional sign followed by ASCII decimal digits only; no {@code 0x} hex, no {@code L} suffix): parsed as
-     *       milliseconds since the epoch (shorter numeric strings such as {@code "1234"} are handed to the ISO parser
-     *       and rejected)</li>
+     *   <li>A decimal {@code long} with more than four characters, counting an optional leading sign,
+     *       represents epoch milliseconds. Only ASCII digits are accepted.
+     *       For example, {@code "-2024"} is a millisecond count and {@code "2024"} is rejected.</li>
      *   <li>Canonical {@code yyyy-MM-dd'T'HH:mm:ss[.fraction]Z} strings (years {@code 0000..9999}): parsed directly</li>
      *   <li>All other values: parsed via {@link Instant#parse(CharSequence)}</li>
      * </ul>
@@ -149,16 +145,13 @@ public class InstantType extends AbstractTemporalType<Instant> {
      * ({@code ISO_INSTANT}) accepts it by JDK design.
      *
      * <p>Every string produced by {@link Instant#toString()} can be parsed back into an equivalent value,
-     * including the second-precision form (e.g. {@code "2023-10-15T10:30:45Z"}) and fractional seconds of any
-     * precision (e.g. {@code "2023-10-15T10:30:45.123456789Z"}).</p>
-     *
-     * <p>This method parses the full-precision string produced by {@code stringOf}. The value returned by
-     * {@link Instant#toString()} round-trips as well, including higher fractional precision.</p>
+     * including the second-precision form (e.g. {@code "2023-10-15T10:30:45Z"}) and fractional seconds
+     * with up to nine digits (e.g. {@code "2023-10-15T10:30:45.123456789Z"}).</p>
      *
      * @param str the string to parse; may be {@code null} or empty
      * @return the parsed {@link Instant}, or {@code null} if {@code str} is {@code null} or a null-datetime string
-     * @throws DateTimeParseException if the string is neither a millisecond number of more than four characters
-     *         (within the {@code long} range) nor a valid ISO-8601 representation
+     * @throws DateTimeParseException if a nonempty value other than a null or system-time token
+     *         cannot be parsed as epoch milliseconds or an ISO-8601 {@code Instant}
      * @see #valueOf(Object)
      * @see #stringOf(Instant)
      */
@@ -173,34 +166,14 @@ public class InstantType extends AbstractTemporalType<Instant> {
             return Instant.now();
         }
 
-        if (isPossibleMillis(str)) {
-            try {
-                // Long.parseLong, not Numbers.toLong: epoch text is decimal digits only, like the java.util.Date /
-                // Calendar handlers ("0x1F4A0" must not become 128160 ms). Overflow is reported as NFE here; the
-                // ArithmeticException arm mirrors the char[] overload so both paths end in DateTimeParseException.
-                return Instant.ofEpochMilli(Long.parseLong(str));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
+        final Instant epoch = tryEpochMillis(str);
+        if (epoch != null) {
+            return epoch;
         }
 
-        final int len = str.length();
+        final LocalDateTime utc = tryIsoDateTime(str, true);
 
-        // The yyyy-MM-dd'T'HH:mm:ss[.fraction]Z text stringOf/serializeTo write (years 0000-9999) is read directly:
-        // every java.time path below yields exactly this instant for it, at many times the cost. Any other text (a
-        // lower-case 'z', 24:00, a leap second, ...), and every failure, is left to Instant.parse below.
-        if (len >= 20 && str.charAt(len - 1) == 'Z' && str.charAt(10) == 'T') {
-            final LocalDate date = LocalDateType.parseIsoLocalDate(str);
-            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(str, 11, len - 1, true);
-
-            if (time != null) {
-                return LocalDateTime.of(date, time).toInstant(ZoneOffset.UTC);
-            }
-        }
-
-        // General path: ISO_INSTANT, which parses every form produced by Instant.toString(),
-        // including fractional seconds of any precision.
-        return Instant.parse(str);
+        return utc == null ? Instant.parse(str) : utc.toInstant(ZoneOffset.UTC);
     }
 
     /**
@@ -226,27 +199,14 @@ public class InstantType extends AbstractTemporalType<Instant> {
             return null; // NOSONAR
         }
 
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Instant.ofEpochMilli(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
+        final Instant epoch = tryEpochMillis(cbuf, offset, length);
+        if (epoch != null) {
+            return epoch;
         }
 
-        if (length >= 20 && offset >= 0 && offset <= cbuf.length - length && cbuf[offset + length - 1] == 'Z' && cbuf[offset + 10] == 'T') {
-            final LocalDate date = LocalDateType.parseIsoLocalDate(cbuf, offset);
-            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(cbuf, offset + 11, offset + length - 1, true);
+        final LocalDateTime utc = tryIsoDateTime(cbuf, offset, length, true);
 
-            if (time != null) {
-                return LocalDateTime.of(date, time).toInstant(ZoneOffset.UTC);
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return utc == null ? valueOf(String.valueOf(cbuf, offset, length)) : utc.toInstant(ZoneOffset.UTC);
     }
 
     /**
@@ -285,73 +245,52 @@ public class InstantType extends AbstractTemporalType<Instant> {
 
     /**
      * Sets an {@link Instant} value as a parameter in a {@link PreparedStatement}.
-     * The {@link Instant} is converted to a {@link Timestamp} via {@link Timestamp#from(Instant)}.
+     * Converts the {@link Instant} to a {@link Timestamp} after checking the epoch-millisecond range.
      * A {@code null} value sets SQL {@code NULL}.
      *
      * @param statement        the {@link PreparedStatement} in which to set the parameter
      * @param columnIndex the 1-based parameter index
      * @param x           the {@link Instant} to set; may be {@code null}
-     * @throws IllegalArgumentException if a non-null value cannot be converted to a {@code Timestamp} because its epoch-millisecond value overflows
+     * @throws IllegalArgumentException if the whole-second base or final epoch-millisecond value overflows
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs
      */
     @Override
     public void set(final PreparedStatement statement, final int columnIndex, final Instant x)
             throws IllegalArgumentException, NullPointerException, SQLException {
-        statement.setTimestamp(columnIndex, x == null ? null : Timestamp.from(x));
+        statement.setTimestamp(columnIndex, x == null ? null : Utils.toTimestamp(x));
     }
 
     /**
      * Sets an {@link Instant} value as a named parameter in a {@link CallableStatement}.
-     * The {@link Instant} is converted to a {@link Timestamp} via {@link Timestamp#from(Instant)}.
+     * Converts the {@link Instant} to a {@link Timestamp} after checking the epoch-millisecond range.
      * A {@code null} value sets SQL {@code NULL}.
      *
      * @param statement          the {@link CallableStatement} in which to set the parameter
      * @param parameterName the name of the parameter to set
      * @param x             the {@link Instant} to set; may be {@code null}
-     * @throws IllegalArgumentException if a non-null value cannot be converted to a {@code Timestamp} because its epoch-millisecond value overflows
+     * @throws IllegalArgumentException if the whole-second base or final epoch-millisecond value overflows
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Instant x)
             throws IllegalArgumentException, NullPointerException, SQLException {
-        statement.setTimestamp(parameterName, x == null ? null : Timestamp.from(x));
+        statement.setTimestamp(parameterName, x == null ? null : Utils.toTimestamp(x));
     }
 
     /**
-     * Appends the string representation of an {@link Instant} to an {@link Appendable}.
-     * Uses {@link #stringOf(Instant)}, i.e. {@link Instant#toString()} at full precision (e.g.,
-     * {@code "2023-12-25T10:30:45.123456789Z"}, or {@code "2023-12-25T10:30:45Z"} when the fraction is zero), not the
-     * millisecond-precision {@code ISO_8601_TIMESTAMP} format.
-     * If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Appends {@link #stringOf(Instant)} at full precision without quotation marks.
+     * A null reference appends the literal {@code null}.
      *
      * @param appendable the {@link Appendable} to write to
      * @param x          the {@link Instant} to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if appending the formatted date/time text or null literal to {@code appendable} fails
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Instant x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -367,15 +306,6 @@ public class InstantType extends AbstractTemporalType<Instant> {
      * The parser configuration defaults to {@code LONG}; set its date-time format to {@code null}
      * to preserve nanoseconds. Explicit second/millisecond formats intentionally reduce precision.
      * If {@code x} is {@code null}, the literal {@code null} is written.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x      the {@link Instant} to write; may be {@code null}
@@ -394,42 +324,14 @@ public class InstantType extends AbstractTemporalType<Instant> {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final DateTimeFormat dateTimeFormat = config == null ? null : config.getDateTimeFormat();
-
-            if (dateTimeFormat == DateTimeFormat.LONG) {
+            final DateTimeFormat format = config == null ? null : config.getDateTimeFormat();
+            if (format == null) {
+                super.serializeTo(writer, x, config);
+            } else if (format == DateTimeFormat.LONG) {
                 writer.write(x.toEpochMilli());
-                return;
-            }
-
-            // Format before writing any quotation character so out-of-range Instants (e.g. Instant.MAX/MIN)
-            // cannot leave an unmatched opening quote in the writer buffer on DateTimeException.
-            final String text;
-
-            if (dateTimeFormat == null) {
-                text = stringOf(x);
             } else {
-                switch (dateTimeFormat) {
-                    case ISO_8601_DATE_TIME:
-                        text = iso8601DateTimeDTF.format(x.atOffset(ZoneOffset.UTC));
-                        break;
-
-                    case ISO_8601_TIMESTAMP:
-                        text = iso8601TimestampDTF.format(x.atOffset(ZoneOffset.UTC));
-                        break;
-
-                    default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
-                }
-            }
-
-            final char quotation = config == null ? 0 : config.getStringQuotation();
-
-            if (quotation != 0) {
-                writer.write(quotation);
-                writer.write(text);
-                writer.write(quotation);
-            } else {
-                writer.write(text);
+                // Convert before opening the quote. An instant outside the UTC calendar range must leave the writer untouched.
+                writeIsoOffset(writer, LocalDateTime.ofInstant(x, ZoneOffset.UTC), ZoneOffset.UTC, format, config.getStringQuotation());
             }
         }
     }

@@ -20,12 +20,10 @@ import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.ClassUtil;
 
 /**
  * Type handler for SQL {@link java.sql.Blob} (Binary Large Object) values.
@@ -42,6 +40,9 @@ import com.landawn.abacus.util.ClassUtil;
  * {@link java.sql.ResultSet#getBlob(String)} and stored via
  * {@link java.sql.PreparedStatement#setBlob(int, java.sql.Blob)} /
  * {@link java.sql.CallableStatement#setBlob(String, java.sql.Blob)}.</p>
+ *
+ * <p>The caller should release a returned locator with {@link Blob#free()}.
+ * If a {@link ResultSet} supplies an incompatible implementation, the handler frees the rejected locator.</p>
  *
  * @see BlobInputStreamType
  * @see java.sql.Blob
@@ -76,13 +77,8 @@ public class BlobType extends AbstractType<Blob> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     BlobType(final Class<? extends Blob> targetClass) throws IllegalArgumentException {
-        super(resolveTypeName(targetClass));
+        super(Utils.resourceTypeName(targetClass));
         this.clazz = (Class<Blob>) targetClass;
-    }
-
-    private static String resolveTypeName(final Class<? extends Blob> targetClass) {
-        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
-        return simpleName.isEmpty() ? targetClass.getName() : simpleName;
     }
 
     /**
@@ -133,27 +129,17 @@ public class BlobType extends AbstractType<Blob> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is an instance of the {@link Blob} class handled by
-     * this type; otherwise the conversion is not supported.
-     * Unlike the inherited default, this method never reads or frees the supplied object: a
-     * {@link Blob} cannot be reconstructed from its string form, so converting through
-     * {@link #stringOf(Blob)} would only fail after the caller's locator had been read.
+     * Accepts a compatible {@link Blob} without reading or releasing the locator.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same {@link Blob} instance if {@code obj} is an instance of {@link #javaType()},
-     *         or {@code null} if {@code obj} is {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public Blob valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("Blob cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "Blob");
     }
 
     /**
@@ -164,11 +150,12 @@ public class BlobType extends AbstractType<Blob> {
      * @param columnIndex the 1-based index of the BLOB column
      * @return the {@code Blob} object at the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or {@code columnIndex} is out of range
      */
     @Override
     public Blob get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getBlob(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getBlob(columnIndex));
     }
 
     /**
@@ -179,11 +166,12 @@ public class BlobType extends AbstractType<Blob> {
      * @param columnName the column label as specified in the SQL AS clause, or the column name if no AS clause was used
      * @return the {@code Blob} object in the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or {@code columnName} is not found
      */
     @Override
     public Blob get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getBlob(columnName);
+        return Utils.jdbcValue(clazz, rs.getBlob(columnName));
     }
 
     /**
@@ -231,13 +219,7 @@ public class BlobType extends AbstractType<Blob> {
      */
     @Override
     public void appendTo(final Appendable appendable, final Blob x) throws NullPointerException, IOException, UnsupportedOperationException {
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -259,28 +241,6 @@ public class BlobType extends AbstractType<Blob> {
     @Override
     public void serializeTo(final CharacterWriter writer, final Blob x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, UnsupportedOperationException {
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            // Evaluate stringOf(x) before emitting any quote so unsupported BlobType fails cleanly without
-            // leaving an unmatched opening quote, while subclasses overriding stringOf(Blob) emit their text.
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
-                }
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

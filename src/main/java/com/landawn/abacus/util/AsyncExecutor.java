@@ -16,10 +16,13 @@
 
 package com.landawn.abacus.util;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -30,8 +33,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
@@ -61,6 +64,9 @@ import com.landawn.abacus.logging.LoggerFactory;
  * which is read once when this class is initialized; {@code 0} makes the hook return without waiting. An
  * externally supplied {@code Executor} keeps whatever threads its own factory creates.</p>
  *
+ * <p>The internal pool's workers and shutdown hook do not inherit {@link InheritableThreadLocal}
+ * values from the submitting thread. Pass any required per-task context explicitly.</p>
+ *
  * <p><b>Calling {@code System.exit} from a task:</b> {@link System#exit(int)} blocks the calling thread until
  * every shutdown hook has finished, so a task running on the internal pool that calls it can never complete
  * while the hook waits for it. JVM exit is then delayed by the whole hook timeout (120 seconds by default).
@@ -74,27 +80,33 @@ import com.landawn.abacus.logging.LoggerFactory;
  * borrowed executor down - it may be shared with the rest of the application.
  * Use {@link #shutdownAndAwait(long, TimeUnit)} to wait for tasks submitted through this instance.</p>
  *
+ * <p>Cancelling a returned future before its worker starts releases the reservation even if the
+ * underlying executor never drains its queue. Cancelling an already running task retains its
+ * reservation until user code returns, including any final action.</p>
+ *
+ * <p>If a supplied executor throws during submission, this instance propagates the failure
+ * and returns no future. A queued command that has not started is detached and cannot run
+ * later. If the executor started the command before throwing, it can still finish, and
+ * {@link #shutdownAndAwait(long, TimeUnit)} still waits for it within the timeout.</p>
+ *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * AsyncExecutor executor = new AsyncExecutor();
+ * try {
+ *     ContinuableFuture<Void> notice = executor.execute(() -> System.out.println("Started"));
+ *     ContinuableFuture<Integer> result = executor.execute(() -> 6 * 7);
  *
- * // Execute a simple task
- * ContinuableFuture<Void> future = executor.execute(() -> {
- *     System.out.println("Task executed asynchronously");
- * });
+ *     // Retry an I/O failure up to three times, waiting one second between attempts.
+ *     ContinuableFuture<String> config = executor.executeWithRetry(
+ *         () -> java.nio.file.Files.readString(java.nio.file.Path.of("config.txt")),
+ *         3, 1000, (text, error) -> error instanceof java.io.IOException);
  *
- * // Execute a task that returns a result
- * ContinuableFuture<String> resultFuture = executor.execute(() -> {
- *     return "Task completed";
- * });
- *
- * // Execute with retry
- * ContinuableFuture<String> retryFuture = executor.executeWithRetry(
- *     () -> performNetworkCall(),
- *     3,
- *     1000,
- *     (result, exception) -> exception != null // retry on any exception
- * );
+ *     notice.get();
+ *     System.out.println(result.get());  // 42
+ *     System.out.println(config.get().length());
+ * } finally {
+ *     executor.shutdownAndAwait(30, TimeUnit.SECONDS);
+ * }
  * }</pre>
  *
  * @see ContinuableFuture
@@ -105,7 +117,10 @@ import com.landawn.abacus.logging.LoggerFactory;
  */
 public class AsyncExecutor {
 
-    private static final Logger logger = LoggerFactory.getLogger(AsyncExecutor.class);
+    // LoggerFactory caches by name. Avoid loading a logging backend when the wrapper never emits a warning.
+    private static Logger logger() {
+        return LoggerFactory.getLogger(AsyncExecutor.class);
+    }
 
     private static final int DEFAULT_CORE_POOL_SIZE = Math.max(8, InternalUtil.CPU_CORES);
 
@@ -124,14 +139,14 @@ public class AsyncExecutor {
     private static long parseShutdownHookTimeoutMillis() {
         final String value = System.getProperty("abacus.asyncExecutor.shutdownHookTimeoutMillis");
 
-        if (Strings.isEmpty(value)) {
+        if (value == null || value.isEmpty()) {
             return 120_000L;
         }
 
         try {
             return Math.max(0, Long.parseLong(value.trim()));
         } catch (final NumberFormatException e) {
-            logger.warn("Ignoring non-numeric value of system property 'abacus.asyncExecutor.shutdownHookTimeoutMillis': " + value);
+            logger().warn("Ignoring non-numeric value of system property 'abacus.asyncExecutor.shutdownHookTimeoutMillis': " + value);
 
             return 120_000L;
         }
@@ -160,8 +175,15 @@ public class AsyncExecutor {
      * wrapper never shuts it down), so termination has to be expressed in terms of the work this
      * wrapper actually submitted. Each entry is removed by the task that owns it;
      * {@link #reclaimAbandonedTasks()} removes the ones a delegate accepted and then never ran.
+     * {@code null} when an exact {@code AsyncExecutor} wraps a plain (non-{@code ExecutorService})
+     * {@code Executor}; {@link #plainTasks} counts that work instead.
      */
-    private final Set<SubmittedTask> activeTasks = ConcurrentHashMap.newKeySet();
+    private final Set<SubmittedTask<?>> activeTasks;
+
+    // Non-null only for an exact AsyncExecutor over a plain Executor. Only an ExecutorService delegate
+    // can report termination, so no scan can ever reclaim such tasks and a count suffices. Every subclass
+    // keeps the set: it may override getExecutor() and hand some tasks to an ExecutorService.
+    private final AtomicLong plainTasks;
 
     private final Object terminationMonitor = new Object();
 
@@ -189,7 +211,11 @@ public class AsyncExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AsyncExecutor executor = new AsyncExecutor();
-     * executor.execute(() -> System.out.println("Hello from async task"));
+     * try {
+     *     executor.execute(() -> System.out.println("Hello from async task")).get();
+     * } finally {
+     *     executor.shutdown();
+     * }
      * }</pre>
      *
      */
@@ -236,6 +262,8 @@ public class AsyncExecutor {
         this.keepAliveTime = keepAliveTime;
         this.unit = unit;
         this.ownsExecutor = true;
+        activeTasks = ConcurrentHashMap.newKeySet();
+        plainTasks = null;
     }
 
     /**
@@ -290,6 +318,13 @@ public class AsyncExecutor {
         this.unit = TimeUnit.MILLISECONDS;
         this.ownsExecutor = false;
         this.executor = executor;
+        if (getClass() == AsyncExecutor.class && !(executor instanceof ExecutorService)) {
+            activeTasks = null;
+            plainTasks = new AtomicLong();
+        } else {
+            activeTasks = ConcurrentHashMap.newKeySet();
+            plainTasks = null;
+        }
     }
 
     /**
@@ -315,7 +350,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses the task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the task was not accepted and no future is returned
+     *         submission. No future is returned
      */
     public ContinuableFuture<Void> execute(final Throwables.Runnable<? extends Exception> command)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -351,7 +386,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses the task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the task was not accepted and no future is returned
+     *         submission. No future is returned
      */
     public ContinuableFuture<Void> execute(final Throwables.Runnable<? extends Exception> command, final java.lang.Runnable finallyAction)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -363,19 +398,11 @@ public class AsyncExecutor {
             try {
                 command.run();
                 return null;
-            } catch (final Exception | Error e) {
+            } catch (final Throwable e) {
                 primary = e;
                 throw e;
             } finally {
-                try {
-                    finallyAction.run();
-                } catch (final Exception | Error cleanupEx) {
-                    if (primary != null && primary != cleanupEx) {
-                        primary.addSuppressed(cleanupEx);
-                    } else if (primary == null) {
-                        throw cleanupEx;
-                    }
-                }
+                runFinally(finallyAction, primary);
             }
         }));
     }
@@ -411,8 +438,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if {@code commands} is non-empty and this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses a task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the refused task was not accepted, and the futures of the commands already submitted are
-     *         not returned
+     *         submission. Futures for commands already submitted are not returned
      */
     public List<ContinuableFuture<Void>> execute(final List<? extends Throwables.Runnable<? extends Exception>> commands)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -420,7 +446,8 @@ public class AsyncExecutor {
             return new ArrayList<>();
         }
 
-        final List<ContinuableFuture<Void>> results = new ArrayList<>(commands.size());
+        // A compact list can represent billions of commands. Even the first submission may be rejected.
+        final List<ContinuableFuture<Void>> results = new ArrayList<>(Math.min(1024, commands.size()));
 
         for (final Throwables.Runnable<? extends Exception> cmd : commands) {
             results.add(execute(cmd));
@@ -453,7 +480,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses the task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the task was not accepted and no future is returned
+     *         submission. No future is returned
      */
     public <R> ContinuableFuture<R> execute(final Callable<? extends R> command)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -487,7 +514,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses the task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the task was not accepted and no future is returned
+     *         submission. No future is returned
      */
     public <R> ContinuableFuture<R> execute(final Callable<? extends R> command, final java.lang.Runnable finallyAction)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -498,21 +525,28 @@ public class AsyncExecutor {
             Throwable primary = null;
             try {
                 return command.call();
-            } catch (final Exception | Error e) {
+            } catch (final Throwable e) {
                 primary = e;
                 throw e;
             } finally {
-                try {
-                    finallyAction.run();
-                } catch (final Exception | Error cleanupEx) {
-                    if (primary != null && primary != cleanupEx) {
-                        primary.addSuppressed(cleanupEx);
-                    } else if (primary == null) {
-                        throw cleanupEx;
-                    }
-                }
+                runFinally(finallyAction, primary);
             }
         }));
+    }
+
+    private static void runFinally(final Runnable action, final Throwable primary) {
+        if (primary == null) {
+            action.run();
+            return;
+        }
+
+        try {
+            action.run();
+        } catch (final Throwable cleanup) {
+            if (cleanup != primary) {
+                primary.addSuppressed(cleanup);
+            }
+        }
     }
 
     /**
@@ -547,8 +581,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if {@code commands} is non-empty and this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses a task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the refused task was not accepted, and the futures of the commands already submitted are
-     *         not returned
+     *         submission. Futures for commands already submitted are not returned
      */
     public <R> List<ContinuableFuture<R>> execute(final Collection<? extends Callable<? extends R>> commands)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -556,7 +589,7 @@ public class AsyncExecutor {
             return new ArrayList<>();
         }
 
-        final List<ContinuableFuture<R>> results = new ArrayList<>(commands.size());
+        final List<ContinuableFuture<R>> results = new ArrayList<>(Math.min(1024, commands.size()));
 
         for (final Callable<? extends R> cmd : commands) {
             results.add(execute(cmd));
@@ -568,10 +601,10 @@ public class AsyncExecutor {
     /**
      * Executes a Runnable command asynchronously with automatic retry on failure.
      *
-     * <p>The command will be retried up to the specified number of times if it fails and the
-     * retry condition evaluates to {@code true}. A delay is introduced between retry attempts.</p>
-     *
-     * <p>The maximum number of execution attempts is retryTimes + 1 (initial attempt plus retries).</p>
+     * <p>The command runs at most {@code retryTimes + 1} times. When another attempt is
+     * available, {@link Retry#run(Throwables.Runnable)} tests the exception and waits the
+     * configured delay before a retry. A direct {@link InterruptedException} stops retries
+     * without consulting the predicate and restores the executing thread's interrupt status.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -595,7 +628,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses the task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the task was not accepted and no future is returned
+     *         submission. No future is returned
      */
     public ContinuableFuture<Void> executeWithRetry(final Throwables.Runnable<? extends Exception> command, final int retryTimes,
             final long retryIntervalInMillis, final Predicate<? super Exception> retryCondition)
@@ -615,9 +648,9 @@ public class AsyncExecutor {
     /**
      * Executes a Callable command asynchronously with automatic retry on failure or unsatisfactory result.
      *
-     * <p>The command will be retried up to the specified number of times if the retry condition
-     * evaluates to {@code true}. The retry condition can check both the result value and any exception thrown.
-     * A delay is introduced between retry attempts.</p>
+     * <p>The retry condition tests returned values and eligible exceptions.
+     * A direct {@link InterruptedException} stops retries without consulting the
+     * predicate and restores the executing thread's interrupt status.</p>
      *
      * <p>The maximum number of execution attempts is retryTimes + 1 (initial attempt plus retries).
      * If the final attempt throws, the returned future fails with that exception. If the final attempt
@@ -647,7 +680,7 @@ public class AsyncExecutor {
      * @throws IllegalStateException if this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses the task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the task was not accepted and no future is returned
+     *         submission. No future is returned
      */
     public <R> ContinuableFuture<R> executeWithRetry(final Callable<? extends R> command, final int retryTimes, final long retryIntervalInMillis,
             final BiPredicate<? super R, ? super Exception> retryCondition) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -674,14 +707,15 @@ public class AsyncExecutor {
      * @throws IllegalStateException if this {@code AsyncExecutor} has already been shut down
      * @throws RejectedExecutionException if the underlying executor refuses the task - for
      *         example a bounded, externally supplied executor whose queue is full, or a shutdown that raced this
-     *         submission; the task was not accepted and no future is returned
+     *         submission. No future is returned
      */
     protected <R> ContinuableFuture<R> execute(final FutureTask<? extends R> futureTask)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(futureTask, cs.futureTask);
 
         final Executor executor;
-        final SubmittedTask task;
+        final SubmittedTask<R> task;
+        final Dispatch dispatch;
         // Selection and reservation are one admission step. Shutdown must see the reservation
         // before dispatch leaves this lock; user executor callbacks run outside the lock.
         synchronized (this) {
@@ -692,39 +726,44 @@ public class AsyncExecutor {
             if (isShutdown) {
                 throw new IllegalStateException("AsyncExecutor is shut down");
             }
-            task = new SubmittedTask(futureTask, executor);
-            activeTasks.add(task);
+            // Reject a null overridden executor before SubmittedTask -> ContinuableFuture falls
+            // back to N.Async.EXECUTOR.getExecutor() under this lock or reserves activeTasks.
+            Objects.requireNonNull(executor, "getExecutor() returned null");
+            task = new SubmittedTask<>(this, futureTask, executor);
+            dispatch = task.dispatch;
+            if (plainTasks != null) {
+                plainTasks.incrementAndGet();
+            } else {
+                activeTasks.add(task);
+            }
         }
 
         // The task is submitted wrapped so that this instance knows how much of its own work is still
         // in flight. That is what isTerminated()/shutdownAndAwait(..) report for a borrowed executor,
         // whose own termination state belongs to its owner and may never be reached at all.
         try {
-            executor.execute(() -> {
-                // The claim can only be lost to reclaimAbandonedTasks(), which takes a reservation over
-                // exclusively when the delegate has terminated - and a terminated executor is not running this.
-                if (task.claim()) {
-                    try {
-                        futureTask.run();
-                    } finally {
-                        removeActiveTask(task);
-                    }
-                }
-            });
-        } catch (final RuntimeException | Error e) {
+            executor.execute(dispatch);
+        } catch (final Throwable e) {
+            // A delegate may propagate an undeclared checked failure. Release the reservation in that case too.
             // Inline execution may have already released the reservation before done() throws.
-            if (task.claim()) {
-                removeActiveTask(task);
-            }
+            task.releaseIfUnstarted();
             throw e;
         }
 
-        return new ContinuableFuture<>(futureTask, null, executor);
+        return task;
     }
 
-    private void removeActiveTask(final SubmittedTask task) {
-        activeTasks.remove(task);
-        if (isShutdown && activeTasks.isEmpty()) {
+    private boolean noActiveTasks() {
+        return plainTasks == null ? activeTasks.isEmpty() : plainTasks.get() == 0;
+    }
+
+    private void removeActiveTask(final SubmittedTask<?> task) {
+        if (plainTasks != null) {
+            plainTasks.decrementAndGet();
+        } else {
+            activeTasks.remove(task);
+        }
+        if (isShutdown && noActiveTasks()) {
             synchronized (terminationMonitor) {
                 terminationMonitor.notifyAll();
             }
@@ -761,7 +800,7 @@ public class AsyncExecutor {
      * distinguishes a dropped task from one that has not started yet.</p>
      */
     private void reclaimAbandonedTasks() {
-        if (activeTasks.isEmpty()) {
+        if (plainTasks != null || activeTasks.isEmpty()) {
             return;
         }
 
@@ -769,7 +808,7 @@ public class AsyncExecutor {
         // another one per submission, so a live delegate there tells us nothing about the other tasks.
         // Perf fix: a subclass that merely inherits getExecutor() keeps this single-delegate fast path.
         if (!OVERRIDES_GET_EXECUTOR.get(getClass())) {
-            final Iterator<SubmittedTask> iter = activeTasks.iterator();
+            final Iterator<SubmittedTask<?>> iter = activeTasks.iterator();
 
             if (!iter.hasNext() || !iter.next().isDelegateTerminated()) {
                 return;
@@ -778,14 +817,14 @@ public class AsyncExecutor {
 
         boolean reclaimed = false;
         try {
-            for (final SubmittedTask task : activeTasks) {
-                if (task.isDelegateTerminated() && task.claim()) {
+            for (final SubmittedTask<?> task : activeTasks) {
+                if (task.isDelegateTerminated() && task.claim() != null) {
                     activeTasks.remove(task);
                     reclaimed = true;
                     try {
-                        task.cancel();
+                        task.cancel(false);
                     } catch (final RuntimeException e) {
-                        logger.warn("Error cancelling abandoned task", e);
+                        logger().warn("Error cancelling abandoned task", e);
                     }
                 }
             }
@@ -798,35 +837,107 @@ public class AsyncExecutor {
         }
     }
 
+    // A delegate may retain a command even after running or rejecting it. Unlike a
+    // bound method reference, this command can release the future and its payload.
+    private static final class Dispatch implements Runnable {
+        private volatile SubmittedTask<?> task;
+
+        private Dispatch(final SubmittedTask<?> task) {
+            this.task = task;
+        }
+
+        @Override
+        public void run() {
+            final SubmittedTask<?> current = task;
+            if (current != null) {
+                current.runTask();
+            }
+        }
+    }
+
     /**
-     * One task submitted through this instance, together with the reservation it holds in
-     * {@code activeTasks} and the executor it was handed to. {@code claimed} is won exactly once - by the
-     * executor thread that is about to run the task, by the submitting thread when dispatch was rejected, or
-     * by {@link #reclaimAbandonedTasks()} - which is what keeps those release paths from colliding.
-     * Identity equality is deliberate: two submissions are never the same reservation.
+     * The returned future doubles as its own reservation. Only the worker, a successful cancellation,
+     * a rejected submission or reclamation of a discarded task can take responsibility for releasing it.
+     * Claiming also detaches the owner, so retaining a completed future cannot pin all other submissions.
+     *
+     * @param <R> the task result type
      */
-    private static final class SubmittedTask {
-        private final FutureTask<?> futureTask;
+    static final class SubmittedTask<R> extends ContinuableFuture<R> {
+        // One shared handle avoids allocating an atomic wrapper for every submission.
+        private static final VarHandle RESERVATION;
 
-        private final Executor executor;
-
-        private final AtomicBoolean claimed = new AtomicBoolean();
-
-        SubmittedTask(final FutureTask<?> futureTask, final Executor executor) {
-            this.futureTask = futureTask;
-            this.executor = executor;
+        static {
+            try {
+                RESERVATION = MethodHandles.lookup().findVarHandle(SubmittedTask.class, "reservation", AsyncExecutor.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
         }
 
-        boolean claim() {
-            return claimed.compareAndSet(false, true);
+        @SuppressWarnings("unused") // Read and cleared through RESERVATION.
+        private volatile AsyncExecutor reservation;
+        private Dispatch dispatch;
+
+        private SubmittedTask(final AsyncExecutor owner, final FutureTask<? extends R> task, final Executor executor) {
+            super(task, null, executor);
+            dispatch = new Dispatch(this);
+            reservation = owner;
         }
 
-        boolean isDelegateTerminated() {
-            return executor instanceof ExecutorService es && es.isTerminated();
+        private AsyncExecutor claim() {
+            final AsyncExecutor owner = (AsyncExecutor) RESERVATION.getAndSet(this, null);
+            if (owner != null) {
+                // Only the winner can clear both links. A worker that already read the
+                // task still needs this reservation, so it cannot run a rejected task.
+                dispatch.task = null;
+                dispatch = null;
+            }
+            return owner;
         }
 
-        void cancel() {
-            futureTask.cancel(false);
+        private boolean isDelegateTerminated() {
+            return asyncExecutor instanceof ExecutorService es && es.isTerminated();
+        }
+
+        private void runTask() {
+            final AsyncExecutor owner = claim();
+            if (owner != null) {
+                try {
+                    ((FutureTask<?>) future).run();
+                } finally {
+                    owner.removeActiveTask(this);
+                }
+            }
+        }
+
+        private void releaseIfUnstarted() {
+            final AsyncExecutor owner = claim();
+            if (owner != null) {
+                owner.removeActiveTask(this);
+            }
+        }
+
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) {
+            try {
+                if (!super.cancel(mayInterruptIfRunning)) {
+                    return false;
+                }
+            } catch (final Throwable failure) {
+                // A custom FutureTask.done() can fail after the cancellation has taken effect.
+                // Keep that failure primary even if the task also overrides isCancelled().
+                runFinally(() -> {
+                    if (isCancelled()) {
+                        releaseIfUnstarted();
+                    }
+                }, failure);
+                throw failure;
+            }
+
+            // FutureTask.cancel(false) may succeed while user code is running. In that case the
+            // worker has already claimed the reservation and will release it in its finally block.
+            releaseIfUnstarted();
+            return true;
         }
     }
 
@@ -858,8 +969,13 @@ public class AsyncExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AsyncExecutor asyncExecutor = new AsyncExecutor();
-     * // Hand the same pool to an API that takes a plain Executor.
-     * CompletableFuture.supplyAsync(() -> loadData(), asyncExecutor.getExecutor());
+     * try {
+     *     // Hand the same pool to an API that takes a plain Executor.
+     *     CompletableFuture<String> task = CompletableFuture.supplyAsync(() -> "ready", asyncExecutor.getExecutor());
+     *     System.out.println(task.join());
+     * } finally {
+     *     asyncExecutor.shutdown();
+     * }
      * }</pre>
      *
      * @return the {@link Executor} instance used by this {@code AsyncExecutor} for executing tasks
@@ -874,30 +990,20 @@ public class AsyncExecutor {
         // This method is synchronized and isShutdown only ever changes under the same lock, so the state
         // tested above cannot move while the pool is being created: no second check is needed here.
         if (result == null) {
-            final int poolIndex = POOL_INDEX.incrementAndGet();
-            final AtomicInteger threadIndex = new AtomicInteger();
-
+            final String prefix = "abacus-async-" + POOL_INDEX.incrementAndGet() + "-";
+            // Either thread can outlive its creator by the entire application lifetime. Inheriting
+            // request state here would expose the first caller's values to unrelated later work.
+            final Thread.Builder.OfPlatform threads = Thread.ofPlatform().inheritInheritableThreadLocals(false).priority(Thread.NORM_PRIORITY);
             final ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(coreThreadPoolSize, maxThreadPoolSize, keepAliveTime, unit,
-                    new LinkedBlockingQueue<>(), r -> {
-                        final Thread t = new Thread(r, "abacus-async-" + poolIndex + "-" + threadIndex.incrementAndGet());
-                        t.setDaemon(true);
-                        // Bug fix: a new Thread inherits the priority of the thread that creates it, i.e. of
-                        // whichever caller's submission made the pool start this worker. r141 left it inherited,
-                        // so a worker first started from a MAX_PRIORITY (or MIN_PRIORITY) thread kept that
-                        // priority for every later task. Workers now always run at NORM_PRIORITY.
-                        if (t.getPriority() != Thread.NORM_PRIORITY) {
-                            t.setPriority(Thread.NORM_PRIORITY);
-                        }
-                        return t;
-                    });
+                    new LinkedBlockingQueue<>(), threads.daemon(true).name(prefix, 1).factory());
 
-            final Thread hook = new Thread(() -> {
+            final Thread hook = threads.daemon(false).name(prefix + "shutdown-hook").unstarted(() -> {
                 try {
                     shutdownAndAwait(SHUTDOWN_HOOK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
                 } catch (Exception e) {
-                    logger.warn("Error during shutdown: " + e.getMessage(), e);
+                    logger().warn("Error during shutdown: " + e.getMessage(), e);
                 }
-            }, "abacus-async-" + poolIndex + "-shutdown-hook");
+            });
 
             // Try to register the hook before publishing the pool. If JVM shutdown has already begun or
             // shutdown hook registration is restricted, the daemon pool remains usable without a hook.
@@ -905,7 +1011,7 @@ public class AsyncExecutor {
                 Runtime.getRuntime().addShutdownHook(hook);
                 shutdownHook = hook;
             } catch (final IllegalStateException | SecurityException e) {
-                logger.warn("Unable to register shutdown hook for the new AsyncExecutor pool (JVM may be shutting down or hook registration is restricted)."
+                logger().warn("Unable to register shutdown hook for the new AsyncExecutor pool (JVM may be shutting down or hook registration is restricted)."
                         + " Its worker threads are daemon threads, so JVM exit is not blocked.", e);
             }
 
@@ -1053,7 +1159,7 @@ public class AsyncExecutor {
         while (true) {
             reclaimAbandonedTasks();
 
-            if (activeTasks.isEmpty()) {
+            if (noActiveTasks()) {
                 return true;
             }
 
@@ -1063,25 +1169,30 @@ public class AsyncExecutor {
                 return true;
             }
 
-            synchronized (terminationMonitor) {
-                if (activeTasks.isEmpty()) {
-                    return true;
+            try {
+                synchronized (terminationMonitor) {
+                    if (noActiveTasks()) {
+                        return true;
+                    }
+
+                    final long waitRemaining = deadline - System.nanoTime();
+
+                    if (waitRemaining <= 0) {
+                        return true;
+                    }
+
+                    final long millis = TimeUnit.NANOSECONDS.toMillis(waitRemaining) + 1L;
+                    terminationMonitor.wait(plainTasks != null ? millis : Math.min(10L, millis));
                 }
-
-                final long waitRemaining = deadline - System.nanoTime();
-
-                if (waitRemaining <= 0) {
-                    return true;
-                }
-
+            } catch (final InterruptedException e) {
+                // Backend initialization and logging can run application code. Release the monitor
+                // first so finishing tasks can always publish their completion.
                 try {
-                    terminationMonitor.wait(Math.min(10L, TimeUnit.NANOSECONDS.toMillis(waitRemaining) + 1L));
-                } catch (final InterruptedException e) {
+                    logger().warn("Not all AsyncExecutor tasks completed successfully before shutdown");
+                } finally {
                     Thread.currentThread().interrupt();
-                    logger.warn("Not all AsyncExecutor tasks completed successfully before shutdown");
-
-                    return false;
                 }
+                return false;
             }
         }
     }
@@ -1090,7 +1201,8 @@ public class AsyncExecutor {
      * Checks whether all tasks have completed following shutdown.
      *
      * <p>Returns {@code true} only after this wrapper has been shut down and all admitted tasks have
-     * completed or dispatch has rejected them. An owned executor service must also have terminated.
+     * completed, been cancelled before starting through their returned futures, or been rejected.
+     * An owned executor service must also have terminated.
      * An uninitialized or idle wrapper returns {@code false} before shutdown.</p>
      *
      * <p>A task that the delegate accepted and then never ran - discarded by a saturation policy, or dropped
@@ -1126,7 +1238,7 @@ public class AsyncExecutor {
 
         final ExecutorService pending;
         synchronized (this) {
-            if (!isShutdown || !activeTasks.isEmpty()) {
+            if (!isShutdown || !noActiveTasks()) {
                 return false;
             }
             pending = ownsExecutor ? shutdownExecutorService : null;

@@ -537,6 +537,25 @@ public class DeepReview20261130G07Test extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> Collectors.collectingOrElseThrowIfEmpty(null));
     }
 
+    @Test
+    public void derivedCollectorsValidateCharacteristicsBeforeDroppingFlags() {
+        final Set<Characteristics> flags = new LinkedHashSet<>(Arrays.asList(Characteristics.IDENTITY_FINISH, null));
+        final Collector<String, List<String>, List<String>> invalid = new RawCollector<>(LIST_SUPPLIER, LIST_ACCUMULATOR, LIST_COMBINER, Function.identity(),
+                flags);
+        final String message = "'characteristics[1]' cannot be null";
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.collectingAndThen(invalid, List::size)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.collectingOrEmpty(invalid)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.groupingBy(String::length, invalid)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.groupingByConcurrent(String::length, invalid)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.partitioningBy(String::isEmpty, invalid)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.maxAll(invalid)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.MoreCollectors.combine(invalid, invalid)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Collectors.MoreCollectors.combine(invalid, invalid, invalid)).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class,
+                () -> Collectors.MoreCollectors.<String, Integer> combine(List.of(Collectors.counting(), invalid), a -> a.length)).getMessage());
+        assertEquals(Arrays.asList(Characteristics.IDENTITY_FINISH, null), new ArrayList<>(flags));
+    }
+
     // G07-7 (Javadoc): a container factory that returns null fails with NullPointerException, also for an empty stream.
     @Test
     public void testNullContainerFromFactory_documentedFailure() {

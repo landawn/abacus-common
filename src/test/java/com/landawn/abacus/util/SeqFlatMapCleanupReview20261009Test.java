@@ -186,6 +186,72 @@ class SeqFlatMapCleanupReview20261009Test extends TestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void directReadsAfterCloseHonorOnlyOnePendingProbe(final boolean pending) {
+        final AtomicInteger closes = new AtomicInteger();
+        final Seq<Integer, RuntimeException> mapped = Seq.<Integer, RuntimeException> of(1)
+                .flatMap(x -> Seq.<Integer, RuntimeException> of(1, 2, 3).onClose(closes::incrementAndGet));
+        final var it = mapped.iteratorEx();
+        assertEquals(1, it.next());
+        if (pending) {
+            assertTrue(it.hasNext());
+        }
+
+        mapped.close();
+        if (pending) {
+            assertEquals(2, it.next());
+        }
+
+        assertThrows(NoSuchElementException.class, it::next);
+        assertFalse(it.hasNext());
+        assertEquals(1, closes.get());
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "false, false", "false, true", "true, false", "true, true" })
+    void failedChildProbeClearsAPreviousPendingRead(final boolean directRead, final boolean closeBeforeRetry) throws IOException {
+        final IOException failure = new IOException("child probe");
+        final AtomicInteger probes = new AtomicInteger();
+        final AtomicInteger reads = new AtomicInteger();
+
+        try (Seq<Integer, IOException> result = Seq.<Integer, IOException> of(1).flatMap(x -> Seq.of(new Throwables.Iterator<Integer, IOException>() {
+            @Override
+            public boolean hasNext() throws IOException {
+                if (probes.incrementAndGet() == 2) {
+                    throw failure;
+                }
+                return reads.get() == 0;
+            }
+
+            @Override
+            public Integer next() {
+                return reads.incrementAndGet();
+            }
+        }))) {
+            final Throwables.Iterator<Integer, IOException> view = result.iteratorEx();
+            assertTrue(view.hasNext());
+
+            if (directRead) {
+                assertSame(failure, assertThrows(IOException.class, view::next));
+            } else {
+                assertSame(failure, assertThrows(IOException.class, view::hasNext));
+            }
+
+            if (closeBeforeRetry) {
+                result.close();
+                assertThrows(NoSuchElementException.class, view::next);
+                assertEquals(0, reads.get());
+                assertEquals(2, probes.get());
+            } else {
+                assertEquals(1, view.next());
+                assertEquals(1, reads.get());
+                assertEquals(3, probes.get());
+            }
+            assertFalse(view.hasNext());
+        }
+    }
+
     @Test
     void flatMapChecksEachChildOncePerHasNextAcrossTwoValueChildren() {
         final int[] childChecks = new int[2];

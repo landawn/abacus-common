@@ -29,6 +29,143 @@ import com.landawn.abacus.AbstractTest;
 public class BiMapTest extends AbstractTest {
 
     @Test
+    public void checkedBackingMapsKeepEncounterOrderAndSafeLiveMembership() {
+        final BiMap<String, Integer> map = new BiMap<>(() -> Collections.checkedMap(new LinkedHashMap<>(16, .75f, true), String.class, Integer.class),
+                HashMap::new);
+        map.put("first", 1);
+        map.put("second", 2);
+        final int ordered = java.util.Spliterator.ORDERED;
+        assertTrue(map.keySet().spliterator().hasCharacteristics(ordered));
+        assertTrue(map.values().spliterator().hasCharacteristics(ordered));
+        assertTrue(map.entrySet().spliterator().hasCharacteristics(ordered));
+        assertTrue(map.entrySet().containsAll(map.entrySet()));
+        assertEquals(map, Collections.unmodifiableMap(map));
+        assertEquals(List.of(1, 2), map.values().parallelStream().toList());
+    }
+
+    @Test
+    public void accessOrderedMapsCompareEqualToTheirLiveViewsWithoutReordering() {
+        final BiMap<String, Integer> map = new BiMap<>(() -> new LinkedHashMap<>(16, .75f, true), HashMap::new);
+        map.put("a", 1);
+        map.put("b", 2);
+
+        assertEquals(map, ImmutableBiMap.wrap(map));
+        assertEquals(map, ImmutableMap.wrap(map));
+        assertEquals(map, Collections.unmodifiableMap(map));
+        assertNotEquals(map, Map.of("a", 2, "b", 1));
+        assertEquals(List.of("a", "b"), new ArrayList<>(map.keySet()));
+    }
+
+    @Test
+    public void accessOrderedEntryMembershipDoesNotInvalidateIteration() {
+        final BiMap<String, Integer> map = new BiMap<>(() -> new LinkedHashMap<>(16, .75f, true), HashMap::new);
+        map.put("a", 1);
+        map.put("b", 2);
+
+        assertTrue(map.entrySet().containsAll(map.entrySet()));
+        assertFalse(map.entrySet().contains(Map.entry("a", 2)));
+        assertTrue(map.entrySet().contains(Map.entry("a", 1)));
+        assertEquals(List.of("a", "b"), new ArrayList<>(map.keySet()));
+    }
+
+    @Test
+    public void absentKeysNeedOneLookupPerDirection() {
+        final class CountingMap<K, V> extends java.util.AbstractMap<K, V> {
+            final Map<K, V> delegate = new HashMap<>();
+            int probes;
+
+            @Override
+            public V get(final Object key) {
+                probes++;
+                return delegate.get(key);
+            }
+
+            @Override
+            public boolean containsKey(final Object key) {
+                probes++;
+                return delegate.containsKey(key);
+            }
+
+            @Override
+            public V put(final K key, final V value) {
+                return delegate.put(key, value);
+            }
+
+            @Override
+            public java.util.Set<Entry<K, V>> entrySet() {
+                return delegate.entrySet();
+            }
+        }
+
+        final CountingMap<String, Integer> forward = new CountingMap<>();
+        final CountingMap<Integer, String> reverse = new CountingMap<>();
+        final BiMap<String, Integer> map = new BiMap<>(() -> forward, () -> reverse);
+        assertNull(map.putIfAbsent("a", 1));
+        assertEquals(1, forward.probes);
+        assertEquals(1, reverse.probes);
+        assertEquals(1, map.putIfAbsent("a", 2));
+        assertEquals(2, forward.probes);
+        assertEquals(1, reverse.probes);
+        assertEquals(9, map.getOrDefault("missing", 9));
+        assertEquals("missing", map.getByValueOrDefault(9, "missing"));
+        assertEquals(3, forward.probes);
+        assertEquals(2, reverse.probes);
+        assertThrows(IllegalArgumentException.class, () -> map.putIfAbsent("b", 1));
+        assertEquals(Map.of("a", 1), map);
+        assertEquals(Map.of(1, "a"), map.inverse());
+    }
+
+    @Test
+    public void bulkUpdatesRecognizeLiveSources() {
+        final Supplier<Map<String, String>> accessOrder = () -> new LinkedHashMap<>(16, .75f, true);
+        final BiMap<String, String> map = new BiMap<>(accessOrder, accessOrder);
+        map.put("a", "b");
+        map.put("b", "c");
+        map.put("c", "a");
+        map.putAll(map);
+        map.forcePutAll(ImmutableBiMap.wrap(map));
+        assertEquals(List.of("a", "b", "c"), new ArrayList<>(map.keySet()));
+
+        map.forcePutAll(ImmutableBiMap.wrap(map.inverse()));
+        assertEquals(Map.of("a", "c", "b", "a", "c", "b"), map);
+        assertEquals(Map.of("a", "b", "b", "c", "c", "a"), map.inverse());
+    }
+
+    @Test
+    public void copyRejectsAFactoryThatLosesKeys() {
+        final Map<String, Integer> original = new HashMap<>();
+        final BiMap<String, Integer> map = new BiMap<>(() -> original.isEmpty() ? original : new TreeMap<>(String.CASE_INSENSITIVE_ORDER), HashMap::new);
+        map.put("a", 1);
+        map.put("A", 2);
+        assertThrows(IllegalArgumentException.class, map::copy);
+        assertEquals(Map.of("a", 1, "A", 2), map);
+    }
+
+    @Test
+    public void undeclaredBackingFailureAlsoRollsBack() {
+        final java.io.IOException cause = new java.io.IOException("write");
+        final BiMap<String, Integer> map = new BiMap<>(HashMap::new, () -> new HashMap<Integer, String>() {
+            @Override
+            public String put(final Integer key, final String value) {
+                final String previous = super.put(key, value);
+                if (key == 2) {
+                    BiMapTest.<RuntimeException> throwUnchecked(cause);
+                }
+                return previous;
+            }
+        });
+        map.put("a", 1);
+        assertSame(cause, assertThrows(java.io.IOException.class, () -> map.put("a", 2)));
+        assertEquals(Map.of("a", 1), map);
+        assertEquals(Map.of(1, "a"), map.inverse());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void throwUnchecked(final Throwable e) throws E {
+        throw (E) e;
+    }
+
+    @Test
     public void testOf() {
         BiMap<String, Integer> biMap = BiMap.of("one", 1);
         assertEquals(1, biMap.size());
@@ -1018,6 +1155,45 @@ public class BiMapTest extends AbstractTest {
     // --- regression tests for 2026-06-10 deep-review fixes ---
 
     @Test
+    public void copyOfUsesTheMirroredComparatorForEveryLaterCopy() {
+        record Key(int id) {
+        }
+        final Comparator<Key> order = Comparator.comparingInt(Key::id).reversed();
+        final class Source extends TreeMap<Key, String> {
+            private int queries;
+
+            Source() {
+                super(order);
+            }
+
+            @Override
+            public Comparator<? super Key> comparator() {
+                queries++;
+                // Each call can return a new wrapper that implements the same ordering.
+                return order::compare;
+            }
+        }
+
+        final Source source = new Source();
+        source.put(new Key(1), "one");
+        source.put(new Key(2), "two");
+        final var copied = BiMap.copyOf(source);
+        final Comparator<?> captured = ((SortedMap<?, ?>) copied.keyMap).comparator();
+        assertEquals(1, source.queries);
+        assertSame(captured, ((SortedMap<?, ?>) copied.copy().keyMap).comparator());
+        assertSame(captured, ((SortedMap<?, ?>) copied.inverse().copy().valueMap).comparator());
+        assertEquals(List.of(new Key(2), new Key(1)), new ArrayList<>(copied.keySet()));
+        assertEquals(1, source.queries);
+
+        final var concurrent = new java.util.concurrent.ConcurrentSkipListMap<Key, String>(order);
+        concurrent.putAll(source);
+        final var reversed = BiMap.copyOf(concurrent).inverse().copy();
+        assertTrue(reversed.valueMap instanceof java.util.concurrent.ConcurrentSkipListMap);
+        assertSame(order, ((SortedMap<?, ?>) reversed.valueMap).comparator());
+        assertEquals(new Key(1), reversed.get("one"));
+    }
+
+    @Test
     public void testCopyOfComparatorBackedSortedMapThenCopy() {
         // regression: copyOf derived suppliers from the runtime map class, losing the comparator;
         // copy() then threw ClassCastException for non-Comparable keys
@@ -1079,6 +1255,207 @@ public class BiMapTest extends AbstractTest {
         assertEquals(2, m.size());
         assertEquals("a", m.getByValue(1));
         assertEquals("b", m.getByValue(2));
+    }
+
+    @Test
+    public void replaceAllRejectsAStagingMapThatCollapsesLiveKeys() {
+        final Map<String, Integer> forward = new LinkedHashMap<>();
+        final BiMap<String, Integer> map = new BiMap<>(() -> forward.isEmpty() ? forward : new TreeMap<>(String.CASE_INSENSITIVE_ORDER), LinkedHashMap::new);
+        map.put("a", 1);
+        map.put("A", 2);
+        final List<String> visited = new ArrayList<>();
+        final var iterator = map.keySet().iterator();
+
+        assertThrows(IllegalArgumentException.class, () -> map.replaceAll((key, value) -> {
+            visited.add(key);
+            return value + 10;
+        }));
+
+        assertEquals(List.of("a", "A"), visited);
+        assertEquals("a", iterator.next());
+        assertEquals(Map.of("a", 1, "A", 2), map);
+        assertEquals(Map.of(1, "a", 2, "A"), map.inverse());
+    }
+
+    @Test
+    public void replaceAllRetainsThePrimaryFailureWhenRestorationAlsoThrows() {
+        for (final boolean failForward : new boolean[] { false, true }) {
+            for (final boolean sameFailure : new boolean[] { false, true }) {
+                final IllegalStateException primary = new IllegalStateException("write");
+                final IllegalStateException secondary = sameFailure ? primary : new IllegalStateException("restore");
+                final FailingWriteMap<String, Integer> forward = new FailingWriteMap<>();
+                final Map<Integer, String> reverse = new LinkedHashMap<>() {
+                    private int clears;
+
+                    @Override
+                    public void forEach(final java.util.function.BiConsumer<? super Integer, ? super String> action) {
+                        super.forEach(action);
+                        if (failForward) {
+                            throw secondary;
+                        }
+                    }
+
+                    @Override
+                    public void clear() {
+                        super.clear();
+                        if (++clears == 2) {
+                            throw secondary;
+                        }
+                    }
+
+                    @Override
+                    public void putAll(final Map<? extends Integer, ? extends String> replacements) {
+                        super.putAll(replacements);
+                        throw primary;
+                    }
+                };
+                final BiMap<String, Integer> map = new BiMap<>(() -> forward.isEmpty() ? forward : new LinkedHashMap<>(),
+                        () -> reverse.isEmpty() ? reverse : new LinkedHashMap<>());
+                map.put("a", 1);
+                map.put("b", 2);
+                if (failForward) {
+                    forward.failAt = forward.writes + 2;
+                    forward.afterWrite = true;
+                    forward.failure = primary;
+                }
+
+                assertSame(primary, assertThrows(IllegalStateException.class, () -> map.replaceAll((key, value) -> value + 10)));
+                assertEquals(sameFailure ? List.of() : List.of(secondary), List.of(primary.getSuppressed()));
+                assertEquals(Map.of("a", 1, "b", 2), map);
+                assertEquals(Map.of(1, "a", 2, "b"), map.inverse());
+            }
+        }
+    }
+
+    @Test
+    public void replaceAllRejectsAChangedReverseComparatorBeforeEitherMapIsTouched() {
+        for (final boolean sortedStage : new boolean[] { false, true }) {
+            final Map<String, Integer> live = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            final BiMap<Integer, String> map = new BiMap<>(LinkedHashMap::new,
+                    () -> live.isEmpty() ? live : sortedStage ? new TreeMap<>() : new LinkedHashMap<>());
+            map.put(1, "alpha");
+            map.put(2, "beta");
+            final BiMap<String, Integer> inverse = map.inverse();
+            final var iterator = inverse.keySet().iterator();
+            final List<String> visited = new ArrayList<>();
+
+            assertThrows(IllegalArgumentException.class, () -> map.replaceAll((key, previous) -> {
+                visited.add(previous);
+                return key == 1 ? "same" : "SAME";
+            }));
+
+            assertEquals(List.of("alpha", "beta"), visited);
+            assertEquals("alpha", iterator.next());
+            assertEquals(Map.of(1, "alpha", 2, "beta"), map);
+            assertEquals(Map.of("alpha", 1, "beta", 2), inverse);
+
+            // The supplier change alone does not prevent a valid swap.
+            map.replaceAll((key, previous) -> key == 1 ? "BETA" : "ALPHA");
+            assertEquals(Map.of(1, "BETA", 2, "ALPHA"), map);
+            assertEquals(2, inverse.get("alpha"));
+            assertEquals(1, inverse.get("beta"));
+        }
+    }
+
+    @Test
+    public void replaceAllDetectsIdentityStagingAgainstAnEqualsBasedLiveMap() {
+        final Map<String, Integer> live = new LinkedHashMap<>();
+        final BiMap<Integer, String> map = new BiMap<>(LinkedHashMap::new, () -> live.isEmpty() ? live : new java.util.IdentityHashMap<>());
+        map.put(1, "alpha");
+        map.put(2, "beta");
+        final var iterator = map.inverse().keySet().iterator();
+
+        assertThrows(IllegalArgumentException.class, () -> map.replaceAll((key, previous) -> new String("same")));
+
+        assertEquals("alpha", iterator.next());
+        assertEquals(Map.of(1, "alpha", 2, "beta"), map);
+        assertEquals(Map.of("alpha", 1, "beta", 2), map.inverse());
+    }
+
+    @Test
+    public void replaceAllRestoresBothDirectionsWhenAWrapperHidesTheRealComparator() {
+        final Map<String, Integer> live = Collections.synchronizedMap(new TreeMap<>(String.CASE_INSENSITIVE_ORDER));
+        final BiMap<Integer, String> map = new BiMap<>(LinkedHashMap::new, () -> live.isEmpty() ? live : Collections.synchronizedMap(new LinkedHashMap<>()));
+        final String first = new String("alpha");
+        final String second = new String("beta");
+        map.put(1, first);
+        map.put(2, second);
+
+        assertThrows(IllegalArgumentException.class, () -> map.replaceAll((key, previous) -> key == 1 ? "same" : "SAME"));
+
+        assertSame(first, map.get(1));
+        assertSame(second, map.get(2));
+        assertEquals(2, map.inverse().size());
+        assertEquals(1, map.getByValue("ALPHA"));
+        assertEquals(2, map.getByValue("BETA"));
+        assertFalse(map.containsValue("same"));
+    }
+
+    @Test
+    public void replaceAllRestoresWritesThatThrowAfterChangingEitherBackingMap() {
+        final FailingWriteMap<String, Integer> forward = new FailingWriteMap<>();
+        final BiMap<String, Integer> first = new BiMap<>(() -> forward.isEmpty() ? forward : new LinkedHashMap<>(), LinkedHashMap::new);
+        first.put("a", 1);
+        first.put("b", 2);
+        forward.afterWrite = true;
+        forward.failAt = forward.writes + 2;
+        forward.failure = new AssertionError("forward");
+
+        assertSame(forward.failure, assertThrows(AssertionError.class, () -> first.replaceAll((k, v) -> v + 10)));
+        assertEquals(Map.of("a", 1, "b", 2), first);
+        assertEquals(Map.of(1, "a", 2, "b"), first.inverse());
+
+        final IllegalStateException failure = new IllegalStateException("inverse");
+        final Map<Integer, String> reverse = new LinkedHashMap<>() {
+            @Override
+            public void putAll(final Map<? extends Integer, ? extends String> m) {
+                super.putAll(m);
+                throw failure;
+            }
+        };
+        final BiMap<String, Integer> second = new BiMap<>(LinkedHashMap::new, () -> reverse.isEmpty() ? reverse : new LinkedHashMap<>());
+        second.put("a", 1);
+        second.put("b", 2);
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> second.replaceAll((k, v) -> v + 10)));
+        assertEquals(Map.of("a", 1, "b", 2), second);
+        assertEquals(Map.of(1, "a", 2, "b"), second.inverse());
+    }
+
+    @Test
+    public void replaceAllOnBuiltInMapsChecksEveryValueBeforeCommittingCycles() {
+        for (final int size : new int[] { 2, 12, 13, 2048 }) {
+            for (final boolean ordered : new boolean[] { false, true }) {
+                final BiMap<Integer, String> map = ordered ? new BiMap<>(LinkedHashMap.class, LinkedHashMap.class) : new BiMap<>();
+                final List<String> values = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) {
+                    values.add("v" + i);
+                    map.put(i, values.get(i));
+                }
+
+                final List<Integer> keys = new ArrayList<>(map.keySet());
+                final List<Integer> visited = new ArrayList<>();
+                assertThrows(IllegalArgumentException.class, () -> map.replaceAll((key, previous) -> {
+                    visited.add(key);
+                    return "same";
+                }));
+                assertEquals(keys, visited);
+
+                map.replaceAll((key, previous) -> {
+                    assertSame(values.get(key), previous);
+                    return values.get((key + 1) % size);
+                });
+                assertEquals(keys, new ArrayList<>(map.keySet()));
+                if (ordered) {
+                    assertEquals(new ArrayList<>(map.values()), new ArrayList<>(map.inverse().keySet()));
+                }
+                for (final Integer key : keys) {
+                    final String value = values.get((key + 1) % size);
+                    assertSame(value, map.get(key));
+                    assertSame(key, map.getByValue(value));
+                }
+            }
+        }
     }
 
     @Test

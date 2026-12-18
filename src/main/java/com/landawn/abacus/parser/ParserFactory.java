@@ -46,20 +46,17 @@ import com.landawn.abacus.util.cs;
  * // Check availability before creating parsers
  * if (ParserFactory.isKryoParserAvailable()) {
  *     KryoParser parser = ParserFactory.createKryoParser();
- *     // Use Kryo parser
+ *     parser.register(MyClass.class, 100);
  * }
  *
  * // Create JSON parser (always available)
  * JsonParser jsonParser = ParserFactory.createJsonParser();
  *
  * // Create XML parser with configuration
- * XmlSerConfig xsc = new XmlSerConfig();
- * XmlDeserConfig xdc = new XmlDeserConfig();
- * XmlParser xmlParser = ParserFactory.createXmlParser(xsc, xdc);
- *
- * // Register Kryo classes for better performance
- * ParserFactory.registerKryo(MyClass.class);
- * ParserFactory.registerKryo(MyClass.class, 100);   // uses an explicit ID
+ * if (ParserFactory.isXmlParserAvailable()) {
+ *     XmlSerConfig xsc = new XmlSerConfig().setPrettyFormat(true);
+ *     XmlParser xmlParser = ParserFactory.createXmlParser(xsc, null);
+ * }
  * }</pre>
  *
  * @see JsonParser
@@ -219,8 +216,8 @@ public final class ParserFactory {
     }
 
     /**
-     * Checks if abacus-common XML parser is available.
-     * abacus-common XML parser provides extended XML functionality specific to the abacus-common framework.
+     * Checks whether the Abacus XML parser can be constructed. This format writes separate
+     * {@code <key>} and {@code <value>} elements for map entries and supports structured keys.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -229,7 +226,7 @@ public final class ParserFactory {
      * }
      * }</pre>
      *
-     * @return {@code true} if abacus-common XML parser is available, {@code false} otherwise
+     * @return {@code true} if the Abacus XML parser is available, {@code false} otherwise
      */
     public static boolean isAbacusXmlParserAvailable() {
         return AbacusXmlAvailability.AVAILABLE;
@@ -382,7 +379,7 @@ public final class ParserFactory {
     }
 
     /**
-     * Creates a new abacus-common XML parser instance with default configuration.
+     * Creates a new Abacus XML parser with default configuration.
      * Uses {@code StAX} (Streaming API for XML) as the default parser type.
      * Type attributes may name built-ins and already-registered classes by their intrinsic names,
      * including classes supplied to deserialize or encountered during serialization. Unknown class names
@@ -396,15 +393,15 @@ public final class ParserFactory {
      * }
      * }</pre>
      *
-     * @return a new abacus-common {@code XmlParser} instance
-     * @throws NoClassDefFoundError if abacus-common XML support is not available
+     * @return a new Abacus {@code XmlParser} instance
+     * @throws NoClassDefFoundError if Abacus XML support is unavailable
      */
     public static XmlParser createAbacusXmlParser() throws NoClassDefFoundError {
         return new AbacusXmlParserImpl(XmlParserType.StAX);
     }
 
     /**
-     * Creates a new abacus-common XML parser instance with specified configurations.
+     * Creates a new Abacus XML parser with the supplied configurations.
      * Uses the same registered-class type policy as {@link #createAbacusXmlParser()}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -420,8 +417,8 @@ public final class ParserFactory {
      *
      * @param xsc the XML serialization configuration (may be {@code null} for default behavior)
      * @param xdc the XML deserialization configuration (may be {@code null} for default behavior)
-     * @return a new abacus-common {@code XmlParser} instance with the specified configurations
-     * @throws NoClassDefFoundError if abacus-common XML support is not available
+     * @return a new Abacus {@code XmlParser} instance with the specified configurations
+     * @throws NoClassDefFoundError if Abacus XML support is unavailable
      */
     public static XmlParser createAbacusXmlParser(final XmlSerConfig xsc, final XmlDeserConfig xdc) throws NoClassDefFoundError {
         return new AbacusXmlParserImpl(XmlParserType.StAX, xsc, xdc);
@@ -450,30 +447,27 @@ public final class ParserFactory {
     }
 
     /**
-     * Creates a new abacus-common XML SAX parser instance.
-     * SAX parser is event-driven and memory efficient for large documents.
+     * Creates an Abacus XML parser that reads SAX events.
      *
-     * @return a new abacus-common XML SAX parser
+     * @return a new Abacus XML SAX parser
      */
     static XmlParser createAbacusXmlSAXParser() {
         return new AbacusXmlParserImpl(XmlParserType.SAX);
     }
 
     /**
-     * Creates a new abacus-common XML StAX parser instance.
-     * StAX parser provides a good balance between performance and ease of use.
+     * Creates an Abacus XML parser that reads from a StAX cursor.
      *
-     * @return a new abacus-common XML StAX parser
+     * @return a new Abacus XML StAX parser
      */
     static XmlParser createAbacusXmlStAXParser() {
         return new AbacusXmlParserImpl(XmlParserType.StAX);
     }
 
     /**
-     * Creates a new abacus-common XML DOM parser instance.
-     * DOM parser loads the entire document into memory but provides random access.
+     * Creates an Abacus XML parser that loads the entire document into a DOM tree.
      *
-     * @return a new abacus-common XML DOM parser
+     * @return a new Abacus XML DOM parser
      */
     static XmlParser createAbacusXmlDOMParser() {
         return new AbacusXmlParserImpl(XmlParserType.DOM);
@@ -750,9 +744,13 @@ public final class ParserFactory {
     }
 
     /**
-     * @throws IllegalArgumentException if the registration ID is already assigned to a different class
+     * Checks the global IDs under {@link #_kryoRegistrationLock}.
+     *
+     * @param type the registration target
+     * @param id its requested ID
+     * @throws IllegalArgumentException if the ID belongs to a different registration target
      */
-    private static void checkKryoRegistrationIdAvailable(final Class<?> type, final int id) throws IllegalArgumentException {
+    static void checkKryoRegistrationIdAvailable(final Class<?> type, final int id) throws IllegalArgumentException {
         for (final Map.Entry<Class<?>, Integer> entry : _kryoClassIdMap.entrySet()) {
             if (entry.getValue().intValue() == id && !sameKryoRegistrationTarget(entry.getKey(), type)) {
                 throw new IllegalArgumentException("Kryo registration ID " + id + " is already assigned to " + entry.getKey().getName());

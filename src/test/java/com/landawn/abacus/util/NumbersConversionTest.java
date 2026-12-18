@@ -29,7 +29,6 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -828,8 +827,27 @@ public class NumbersConversionTest extends NumbersTestSupport {
         assertThrows(ArithmeticException.class, () -> Numbers.convert(Double.POSITIVE_INFINITY, BigInteger.class));
         assertThrows(ArithmeticException.class, () -> Numbers.convert(Float.NaN, Integer.class));
         assertThrows(ArithmeticException.class, () -> Numbers.convert(Double.NaN, Type.of(BigInteger.class)));
+        // Atomic targets parse the source text. NaN and infinity fail before any integer range check.
+        assertThrows(NumberFormatException.class, () -> Numbers.convert(Double.NaN, AtomicInteger.class));
+        assertThrows(NumberFormatException.class, () -> Numbers.convert(Double.NEGATIVE_INFINITY, Type.of(AtomicLong.class)));
+        assertThrows(ArithmeticException.class, () -> Numbers.convert(Long.MAX_VALUE, AtomicInteger.class));
         assertEquals(Float.valueOf(Float.NaN), Numbers.convert(Double.NaN, Float.class));
         assertEquals(Float.valueOf(Float.POSITIVE_INFINITY), Numbers.convert(1e300d, Float.class));
+    }
+
+    @Test
+    public void testConvert_FloatingOverflowDependsOnRounding() {
+        // Both inputs exceed the exact largest finite value by less than half a unit in its last place.
+        final double aboveFloat = Math.nextUp((double) Float.MAX_VALUE);
+        final BigDecimal aboveDouble = new BigDecimal(Double.MAX_VALUE).add(BigDecimal.ONE);
+
+        assertEquals(Float.MAX_VALUE, Numbers.convert(aboveFloat, Float.class));
+        assertEquals(-Float.MAX_VALUE, Numbers.convert(-aboveFloat, Type.of(Float.class), 0f));
+        assertEquals(Double.MAX_VALUE, Numbers.convert(aboveDouble, Type.of(Double.class)));
+        assertEquals(-Double.MAX_VALUE, Numbers.convert(aboveDouble.negate(), Double.class, 0d));
+
+        assertEquals(Float.POSITIVE_INFINITY, Numbers.convert(1e300, Float.class, 0f));
+        assertEquals(Double.NEGATIVE_INFINITY, Numbers.convert(new BigDecimal("-1e309"), Type.of(Double.class), 0d));
     }
 
     @Test

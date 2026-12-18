@@ -67,8 +67,10 @@ public interface Poolable {
      * Returns the activity print associated with this poolable object.
      * The activity print tracks the lifecycle and usage statistics of this object within the pool.
      *
-     * <p>The returned ActivityPrint should be the same instance throughout the object's lifetime
-     * to ensure consistent tracking of access patterns and expiration.
+     * <p>Return the same {@link ActivityPrint} throughout the object's lifetime to track access
+     * and expiration consistently. Eviction can call this method while holding the pool lock.
+     * Keep it fast and avoid modifying the pool from this callback. A structural change during
+     * victim selection can cause a {@link java.util.ConcurrentModificationException}.</p>
      *
      * @return the ActivityPrint for this object, never {@code null}
      */

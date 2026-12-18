@@ -2,14 +2,17 @@ package com.landawn.abacus.logging;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mockStatic;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -20,6 +23,8 @@ import java.util.logging.LogRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.ILoggerFactory;
+import org.slf4j.helpers.NOPLogger;
 
 import com.landawn.abacus.TestBase;
 
@@ -170,6 +175,104 @@ public class LoggerFactoryTest extends TestBase {
         assertNotNull(firstLogger);
         for (int i = 1; i < threadCount; i++) {
             assertSame(firstLogger, loggers[i]);
+        }
+    }
+
+    @Test
+    public void warmLookupSkipsProvidersThatReturnNoLogger() throws Exception {
+        final Field type = LoggerFactory.class.getDeclaredField("logType");
+        final Field initialized = LoggerFactory.class.getDeclaredField("initialized");
+        final Field cache = LoggerFactory.class.getDeclaredField("namedLoggers");
+        type.setAccessible(true);
+        initialized.setAccessible(true);
+        cache.setAccessible(true);
+
+        synchronized (LoggerFactory.class) {
+            final int originalType = type.getInt(null);
+            final boolean originalInitialized = initialized.getBoolean(null);
+            final Map<?, ?> published = (Map<?, ?>) cache.get(null);
+            final String name = "missing.delegate." + System.nanoTime();
+
+            try (var slf4j = mockStatic(org.slf4j.LoggerFactory.class);
+                 var log4j = mockStatic(org.apache.logging.log4j.LogManager.class)) {
+                slf4j.when(org.slf4j.LoggerFactory::getILoggerFactory).thenReturn((ILoggerFactory) requested -> null);
+                log4j.when(() -> org.apache.logging.log4j.LogManager.getLogger(name)).thenReturn(null);
+                type.setInt(null, 1);
+                initialized.setBoolean(null, true);
+
+                final Logger logger = LoggerFactory.getLogger(name);
+                assertInstanceOf(JdkLogger.class, logger);
+                assertSame(logger, LoggerFactory.getLogger(name));
+                assertDoesNotThrow(logger::isInfoEnabled);
+            } finally {
+                published.remove(name);
+                type.setInt(null, originalType);
+                initialized.setBoolean(null, originalInitialized);
+            }
+        }
+    }
+
+    @Test
+    public void nestedLookupsShareOnlySuccessfulProviderResults() throws Exception {
+        final Field type = LoggerFactory.class.getDeclaredField("logType");
+        final Field initialized = LoggerFactory.class.getDeclaredField("initialized");
+        final Field cache = LoggerFactory.class.getDeclaredField("namedLoggers");
+        type.setAccessible(true);
+        initialized.setAccessible(true);
+        cache.setAccessible(true);
+
+        synchronized (LoggerFactory.class) {
+            final int originalType = type.getInt(null);
+            final boolean originalInitialized = initialized.getBoolean(null);
+            final Map<?, ?> published = (Map<?, ?>) cache.get(null);
+            final String name = "reentrant.provider." + System.nanoTime();
+
+            try (var slf4j = mockStatic(org.slf4j.LoggerFactory.class)) {
+                for (final boolean warm : new boolean[] { false, true }) {
+                    for (final boolean fail : new boolean[] { false, true }) {
+                        class ReentrantProvider implements ILoggerFactory {
+                            final ArrayList<Logger> nested = new ArrayList<>();
+                            int calls;
+                            boolean leaked;
+
+                            @Override
+                            public org.slf4j.Logger getLogger(final String requested) {
+                                if (name.equals(requested) && calls++ < 2) {
+                                    nested.add(LoggerFactory.getLogger(requested));
+                                    leaked |= published.containsKey(name);
+                                    if (fail && nested.size() == 2) {
+                                        throw new IllegalStateException("provider failed after nested lookup");
+                                    }
+                                }
+                                return NOPLogger.NOP_LOGGER;
+                            }
+                        }
+
+                        final var provider = new ReentrantProvider();
+                        slf4j.when(org.slf4j.LoggerFactory::getILoggerFactory).thenReturn(provider);
+                        type.setInt(null, 1);
+                        initialized.setBoolean(null, warm);
+
+                        final Logger result = LoggerFactory.getLogger(name);
+                        assertEquals(2, provider.nested.size());
+                        assertSame(provider.nested.get(0), provider.nested.get(1));
+                        assertFalse(provider.leaked, "a cache hit must not expose a provisional logger");
+                        assertSame(result, LoggerFactory.getLogger(name));
+                        if (fail) {
+                            assertNotSame(provider.nested.get(0), result);
+                            assertTrue(type.getInt(null) > 1, "the next backend must handle a failed constructor");
+                        } else {
+                            assertSame(provider.nested.get(0), result);
+                            assertEquals(1, type.getInt(null));
+                        }
+                        published.remove(name);
+                    }
+                }
+            } finally {
+                published.remove(name);
+                type.setInt(null, originalType);
+                initialized.setBoolean(null, originalInitialized);
+            }
         }
     }
 

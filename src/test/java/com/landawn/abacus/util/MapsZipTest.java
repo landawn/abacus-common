@@ -6,9 +6,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,7 +22,83 @@ import org.junit.jupiter.api.Test;
 
 public class MapsZipTest extends MapsTestSupport {
 
-    // zip
+    @Test
+    void compactZipPairsToTheShorterRunEvenPastSaturatedSizes() {
+        final Multiset<String> keys = N.newMultiset(LinkedHashMap::new);
+        keys.add("a", Integer.MAX_VALUE);
+        keys.add("b", 2);
+        keys.add("c");
+        final Multiset<Integer> values = N.newMultiset(LinkedHashMap::new);
+        values.add(1, Integer.MAX_VALUE - 1);
+        values.add(2, 2);
+        values.add(3);
+
+        assertEquals(Map.of("a", 2, "b", 3), Maps.zip(ImmutableCollection.wrap(keys), ImmutableCollection.wrap(values)));
+        assertEquals(Map.of("a", 2), Maps.zip(keys, Collections.nCopies(Integer.MAX_VALUE, 2)));
+        assertEquals(Map.of("x", 2), Maps.zip(Collections.nCopies(Integer.MAX_VALUE, "x"), values));
+        assertEquals(Collections.singletonMap(null, null),
+                Maps.zip(Collections.nCopies(Integer.MAX_VALUE, null), Collections.nCopies(Integer.MAX_VALUE, null)));
+
+        final List<String> repeated = Collections.nCopies(3, "a");
+        assertEquals(Map.of("a", 6), Maps.zip(repeated, Collections.nCopies(3, 2), Integer::sum, HashMap::new));
+    }
+
+    @Test
+    public void largeZipAndInversionInsertSampledKeysInEncounterOrder() {
+        final List<Date> dates = new ArrayList<>();
+        // Equal high and low halves give these keys the same hash. Date accepts an
+        // equal-millis Timestamp, while Timestamp rejects the Date. Order matters.
+        for (int i = 0; i < 48; i++) {
+            final long millis = i * 0x1_0000_0001L;
+            dates.add(new Date(millis));
+            dates.add(new Timestamp(millis));
+        }
+        while (dates.size() < 16_385) {
+            dates.add(new Date(dates.size()));
+        }
+
+        final List<Integer> positions = new ArrayList<>();
+        final Map<Integer, Date> byPosition = new HashMap<>();
+        for (int i = 0; i < dates.size(); i++) {
+            positions.add(i);
+            byPosition.put(i, dates.get(i));
+        }
+        assertEquals(dates.size(), Maps.zip(dates, positions).size());
+
+        // A HashMap's encounter order is unspecified. Use a direct pass as the oracle.
+        final Map<Date, Integer> expected = HashMap.newHashMap(dates.size());
+        byPosition.forEach((index, date) -> expected.put(date, index));
+        assertEquals(expected.size(), Maps.invert(byPosition).size());
+        assertEquals(expected.size(), Maps.invert(byPosition, (left, right) -> right).size());
+    }
+
+    @Test
+    public void largeZipPreservesPairingAndTheCustomFactoryHint() {
+        final int size = 32_769;
+        final List<Integer> keys = new ArrayList<>(size);
+        final List<Integer> values = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            keys.add(i);
+            values.add(-i);
+        }
+        keys.set(size - 1, 0);
+
+        final Map<Integer, Integer> zipped = Maps.zip(keys, values);
+        assertEquals(size - 1, zipped.size());
+        assertEquals(1 - size, zipped.get(0));
+        assertEquals(-127, zipped.get(127));
+        assertEquals(-128, zipped.get(128));
+
+        final List<Integer> repeated = Collections.nCopies(size, 1);
+        assertEquals(Map.of(1, 1 - size), Maps.zip(repeated, values));
+        final List<Integer> hints = new ArrayList<>();
+        final Map<Integer, Integer> supplied = Maps.zip(repeated, values, length -> {
+            hints.add(length);
+            return new LinkedHashMap<>();
+        });
+        assertEquals(List.of(size), hints);
+        assertEquals(Map.of(1, 1 - size), supplied);
+    }
 
     @Test
     public void testMapSupplierBehavior() {

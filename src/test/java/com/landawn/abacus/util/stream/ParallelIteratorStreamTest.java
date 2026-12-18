@@ -3,13 +3,14 @@ package com.landawn.abacus.util.stream;
 import static org.assertj.core.api.Assertions.fail;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.util.AbstractCollection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -35,6 +36,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
 
@@ -48,6 +50,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.DoubleIterator;
@@ -536,6 +539,102 @@ public class ParallelIteratorStreamTest extends TestBase {
         assertEquals("Last: 10", result.get(9));
     }
 
+    private static Iterator<Integer> singleProbeInput(final Integer... values) {
+        return new Iterator<>() {
+            private final Iterator<Integer> source = Arrays.asList(values).iterator();
+            private boolean ready;
+
+            @Override
+            public boolean hasNext() {
+                assertFalse(ready, "The previous probe already offered an element");
+                ready = source.hasNext();
+                return ready;
+            }
+
+            @Override
+            public Integer next() {
+                assertTrue(ready);
+                ready = false;
+                return source.next();
+            }
+        };
+    }
+
+    @Test
+    public void parallelMapLastSharesTheSuccessfulLookaheadBetweenWorkers() {
+        final Iterator<Integer> input = singleProbeInput(2, null, 7);
+        assertEquals(List.of("item 2", "item null", "last 7"),
+                Stream.of(input).parallel(3, Runnable::run).mapLastOrElse(v -> "last " + v, v -> "item " + v).toList());
+    }
+
+    @Test
+    public void parallelExtremaReuseTheInitialProbe() {
+        for (final int workers : new int[] { 1, 3 }) {
+            assertEquals(2, Stream.of(singleProbeInput(4, 2, 7)).parallel(workers, Runnable::run).min(Integer::compare).get());
+            assertEquals(7, Stream.of(singleProbeInput(4, 2, 7)).parallel(workers, Runnable::run).max(Integer::compare).get());
+        }
+    }
+
+    @Test
+    public void parallelSlidingWindowsSeekWideCallbackFreeGapsOnce() {
+        final int increment = Integer.MAX_VALUE;
+        for (final int width : new int[] { 2, 3 }) {
+            for (final boolean terminal : new boolean[] { false, true }) {
+                final AtomicInteger seeks = new AtomicInteger();
+                final ObjIteratorEx<Long> input = new ObjIteratorEx<>() {
+                    private long position;
+                    private int reads;
+
+                    @Override
+                    public boolean hasNext() {
+                        return remainingForCount() != 0;
+                    }
+
+                    @Override
+                    public Long next() {
+                        assertTrue(++reads <= width * 2, "An element inside the gap was read");
+                        return position++;
+                    }
+
+                    @Override
+                    long remainingForCount() {
+                        return (long) increment + width - position;
+                    }
+
+                    @Override
+                    protected boolean canSeekWithoutTraversal() {
+                        return true;
+                    }
+
+                    @Override
+                    public void advance(final long n) {
+                        assertEquals(increment - width, n);
+                        seeks.incrementAndGet();
+                        position += n;
+                    }
+                };
+                final Stream<Long> parallel = Stream.of(input).parallel(3, Runnable::run);
+                final List<List<Long>> rows = new ArrayList<>();
+                if (width == 2) {
+                    if (terminal) {
+                        parallel.forEachPair(increment, (a, b) -> rows.add(List.of(a, b)));
+                    } else {
+                        rows.addAll(parallel.slidingMap(increment, false, (a, b) -> List.of(a, b)).toList());
+                    }
+                    assertEquals(List.of(List.of(0L, 1L), List.of((long) increment, increment + 1L)), rows);
+                } else {
+                    if (terminal) {
+                        parallel.forEachTriple(increment, (a, b, c) -> rows.add(List.of(a, b, c)));
+                    } else {
+                        rows.addAll(parallel.slidingMap(increment, false, (a, b, c) -> List.of(a, b, c)).toList());
+                    }
+                    assertEquals(List.of(List.of(0L, 1L, 2L), List.of((long) increment, increment + 1L, increment + 2L)), rows);
+                }
+                assertEquals(1, seeks.get());
+            }
+        }
+    }
+
     @Test
     public void testMapToChar() {
         ToCharFunction<Integer> mapper = n -> (char) ('A' + n - 1);
@@ -896,31 +995,33 @@ public class ParallelIteratorStreamTest extends TestBase {
 
     @Test
     public void testInterruptibility() throws InterruptedException {
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicBoolean wasInterrupted = new AtomicBoolean(false);
-
-        Thread thread = new Thread(() -> {
-            try (Stream<Integer> interruptibleStream = createStream(Arrays.asList(1, 2, 3, 4, 5))) {
-
-                latch.countDown();
-                interruptibleStream.forEach(n -> {
-                    try {
-                        Thread.sleep(1000);
-                    } catch (InterruptedException e) {
-                        wasInterrupted.set(true);
-                        Thread.currentThread().interrupt();
-                    }
-                });
+        final CountDownLatch started = new CountDownLatch(1);
+        final AtomicBoolean stop = new AtomicBoolean();
+        final AtomicBoolean interrupted = new AtomicBoolean();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread caller = new Thread(() -> {
+            // An unbounded source cannot finish before the interrupt, even on a slow test host.
+            try (Stream<Integer> input = Stream.iterate(() -> !stop.get(), () -> 1).parallel(2)) {
+                input.forEach(n -> started.countDown());
+            } catch (final Throwable e) {
+                failure.set(e);
+                interrupted.set(Thread.currentThread().isInterrupted());
             }
         });
 
-        thread.start();
-        latch.await();
-        Thread.sleep(100);
-        thread.interrupt();
-        thread.join(2000);
+        caller.start();
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            caller.interrupt();
+            caller.join(5000);
+            assertFalse(caller.isAlive(), "parallel traversal did not stop on interrupt");
+        } finally {
+            stop.set(true);
+            caller.join(5000);
+        }
 
-        assertTrue(wasInterrupted.get() || !thread.isAlive());
+        assertTrue(failure.get() instanceof UncheckedInterruptedException, String.valueOf(failure.get()));
+        assertTrue(interrupted.get(), "the terminal operation should restore the caller's interrupt status");
     }
 
     @Test
@@ -2036,7 +2137,7 @@ public class ParallelIteratorStreamTest extends TestBase {
     @Test
     public void testCollectWorkerContainersReceiveInterleavedElements() {
         final CountDownLatch secondTaken = new CountDownLatch(1);
-        final CountDownLatch thirdTaken = new CountDownLatch(1);
+        final CountDownLatch lastTaken = new CountDownLatch(1);
 
         final List<Integer> result = Stream.of(Arrays.asList(0, 1, 2, 3).iterator()).parallel(2).collect(ArrayList<Integer>::new, (container, e) -> {
             container.add(e);
@@ -2046,9 +2147,10 @@ public class ParallelIteratorStreamTest extends TestBase {
                     assertTrue(secondTaken.await(5, TimeUnit.SECONDS));
                 } else if (e == 1) {
                     secondTaken.countDown();
-                    assertTrue(thirdTaken.await(5, TimeUnit.SECONDS));
-                } else if (e == 2) {
-                    thirdTaken.countDown();
+                    // Keep this worker blocked until its sibling has claimed the final element.
+                    assertTrue(lastTaken.await(5, TimeUnit.SECONDS));
+                } else if (e == 3) {
+                    lastTaken.countDown();
                 }
             } catch (final InterruptedException ex) {
                 Thread.currentThread().interrupt();
@@ -2409,6 +2511,19 @@ public class ParallelIteratorStreamTest extends TestBase {
         assertThrows(IllegalStateException.class, () -> par(1, 2, 3).forEachPair(1, (a, b) -> {
             throw new IllegalStateException("x");
         }));
+    }
+
+    @Test
+    public void parallelWindowActionsPropagateTheOriginalCheckedException() {
+        final IOException pairFailure = new IOException("pair");
+        assertSame(pairFailure, assertThrows(IOException.class, () -> par(1, 2).forEachPair(1, (a, b) -> {
+            throw pairFailure;
+        })));
+
+        final IOException tripleFailure = new IOException("triple");
+        assertSame(tripleFailure, assertThrows(IOException.class, () -> par(1, 2, 3).forEachTriple(1, (a, b, c) -> {
+            throw tripleFailure;
+        })));
     }
 
     @Test

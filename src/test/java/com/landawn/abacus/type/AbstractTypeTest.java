@@ -38,10 +38,41 @@ import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.Range;
+import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.TypeReference;
 
 public class AbstractTypeTest extends TestBase {
+
+    @Test
+    void nullOutputFailsBeforeRenderingTheValue() {
+        final Type<String> type = new TestComparableType() {
+            @Override
+            public String stringOf(final String x) {
+                throw new AssertionError("A missing destination must not consume the value");
+            }
+        };
+        assertThrows(NullPointerException.class, () -> type.appendTo(null, "value"));
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, "value", null));
+    }
+
+    @Test
+    void millisSliceValidatesTheWholeRegionBeforeCheckingDigits() {
+        assertThrows(IndexOutOfBoundsException.class, () -> AbstractType.isPossibleMillis(new char[] { 'x' }, 0, 5));
+        assertThrows(IndexOutOfBoundsException.class, () -> AbstractType.isPossibleMillis("xx".toCharArray(), 1, Integer.MAX_VALUE));
+    }
+
+    @Test
+    void nullRenderingDoesNotHideBooleanConversionError() {
+        final Number number = new java.util.concurrent.atomic.AtomicInteger(1) {
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> AbstractType.booleanOf(number));
+    }
 
     @Test
     public void temporalCharacterSlicesRejectLongHexadecimalTokens() {
@@ -213,6 +244,46 @@ public class AbstractTypeTest extends TestBase {
         assertEquals(Type.SerializationType.SERIALIZABLE, stringType.serializationType());
         assertNull(stringType.elementType());
         assertEquals(0, stringType.parameterTypes().size());
+    }
+
+    @Test
+    void objectConversionsKeepNamedFormatsForMatchingContainers() {
+        final byte[] bytes = { 1, 2, 3 };
+        final byte[][] array = { bytes, {}, null };
+
+        for (final String name : List.of("Base64Encoded", "Bytes", "? extends Base64Encoded")) {
+            final Type<List<byte[]>> list = Type.of("List<" + name + ">");
+            assertArrayEquals(bytes, list.valueOf(List.of(bytes)).get(0));
+            assertArrayEquals(bytes, list.valueOf(List.of("AQID")).get(0));
+            assertArrayEquals(bytes, list.valueOf((Object) "[\"AQID\"]").get(0));
+            assertNull(list.valueOf((Object) null));
+
+            final Type<byte[][]> arrays = Type.of(name + "[]");
+            assertArrayEquals(array, arrays.valueOf(array));
+
+            final Type<Map<Boolean, List<byte[]>>> map = Type.of("Map<BooleanChar, List<" + name + ">>");
+            assertArrayEquals(bytes, map.valueOf(Map.of(true, List.of(bytes))).get(true).get(0));
+
+            final Type<Map.Entry<Boolean, byte[]>> entry = Type.of("Map.Entry<BooleanChar, " + name + ">");
+            assertArrayEquals(bytes, entry.valueOf(Map.entry(true, bytes)).getValue());
+            assertArrayEquals(bytes, entry.valueOf(Pair.of(true, bytes)).getValue());
+
+            final Type<List<Map.Entry<Boolean, byte[]>>> entries = Type.of("List<Map.Entry<BooleanChar, " + name + ">>");
+            assertArrayEquals(bytes, entries.valueOf(List.of(Map.entry("Y", bytes))).get(0).getValue());
+
+            final Type<Pair<Boolean, byte[]>> pair = Type.of("Pair<BooleanChar, " + name + ">");
+            assertArrayEquals(bytes, pair.valueOf(Pair.of(true, bytes)).right());
+            assertArrayEquals(bytes, pair.valueOf(Pair.of("Y", "AQID")).right());
+
+            final Type<Tuple.Tuple2<Boolean, byte[]>> tuple = Type.of("Tuple2<BooleanChar, " + name + ">");
+            assertArrayEquals(bytes, tuple.valueOf(Tuple.of(true, bytes))._2);
+
+            final Type<Pair<Boolean, List<byte[]>>> nested = Type.of("Pair<BooleanChar, List<" + name + ">>");
+            final List<byte[]> converted = nested.valueOf(Pair.of("Y", List.of("AQID", bytes))).right();
+            assertArrayEquals(bytes, converted.get(0));
+            assertArrayEquals(bytes, converted.get(1));
+            assertArrayEquals(bytes, tuple.valueOf(Tuple.of("Y", "AQID"))._2);
+        }
     }
 
     @Test

@@ -553,12 +553,12 @@ public class ReflectASMTest extends TestBase {
     @Test
     public void testArrayAndLambdaTargetInvocationFallsBackCleanly() {
         final String[] arr = { "x", "y" };
-        Assertions.assertEquals(-1, ReflectASM.on(arr).invocableMethodIndex("clone"));
+        Assertions.assertEquals(-1, ReflectASM.invocableMethodIndex(arr.getClass(), "clone"));
         final String[] cloned = Reflection.on(arr).invoke("clone");
         Assertions.assertArrayEquals(arr, cloned);
 
         final java.util.function.Supplier<String> lambda = () -> "ok";
-        Assertions.assertEquals(-1, ReflectASM.on(lambda).invocableMethodIndex("get"));
+        Assertions.assertEquals(-1, ReflectASM.invocableMethodIndex(lambda.getClass(), "get"));
         Assertions.assertEquals("ok", Reflection.on(lambda).invoke("get"));
     }
 }

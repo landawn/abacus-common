@@ -56,8 +56,7 @@ public class Tuple6Type<T1, T2, T3, T4, T5, T6> extends AbstractTupleType<Tuple6
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private Tuple6Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type, final Type<T5> t5Type,
-            final Type<T6> t6Type) {
+    Tuple6Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type, final Type<T5> t5Type, final Type<T6> t6Type) {
         super(ClassUtil.getCanonicalClassName(Tuple6.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.COMMA_SPACE + t3Type.name()
                 + SK.COMMA_SPACE + t4Type.name() + SK.COMMA_SPACE + t5Type.name() + SK.COMMA_SPACE + t6Type.name() + SK.GREATER_THAN,
                 ClassUtil.getSimpleClassName(Tuple6.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.COMMA_SPACE

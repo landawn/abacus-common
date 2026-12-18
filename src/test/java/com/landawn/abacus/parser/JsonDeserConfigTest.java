@@ -7,10 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.StringReader;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
@@ -22,6 +25,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.type.Type;
 
 public class JsonDeserConfigTest extends TestBase {
 
@@ -70,6 +75,64 @@ public class JsonDeserConfigTest extends TestBase {
     @Test
     public void testIsReadNullToEmpty() {
         Assertions.assertFalse(config.isReadNullToEmpty());
+    }
+
+    public record TextSlots(CharSequence text, List<CharSequence> items, CharSequence[] array, Map<String, CharSequence> values, Object open) {
+    }
+
+    @Test
+    void charSequenceSlotsReadStringsForScalarTokensAndHonorNullSettings() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final String source = "{\"text\":null,\"items\":[true,null,2],\"array\":[false,null,3],\"values\":{\"k\":null,\"n\":5},\"open\":6}";
+
+        for (final boolean asEmpty : new boolean[] { false, true }) {
+            final JsonDeserConfig cfg = JsonDeserConfig.create().setReadNullToEmpty(asEmpty);
+            final String expectedNull = asEmpty ? "" : null;
+            for (final TextSlots slots : List.of(parser.deserialize(source, cfg, TextSlots.class),
+                    parser.deserialize(new StringReader(source), cfg, TextSlots.class))) {
+                assertEquals(expectedNull, slots.text());
+                assertEquals(Arrays.asList("true", expectedNull, "2"), slots.items());
+                Assertions.assertArrayEquals(new CharSequence[] { "false", expectedNull, "3" }, slots.array());
+                assertTrue(slots.values().containsKey("k"));
+                assertEquals(expectedNull, slots.values().get("k"));
+                assertEquals("5", slots.values().get("n"));
+                assertEquals(6, slots.open());
+            }
+        }
+    }
+
+    @Test
+    void textInterfaceDoesNotReplaceExplicitHandlersOrUntypedElements() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final JsonDeserConfig cfg = JsonDeserConfig.create().setReadNullToEmpty(true);
+        final String source = "[1,null,true]";
+        assertEquals(Arrays.asList(1, null, true), parser.deserialize(source, cfg, List.class));
+        assertEquals(List.of("1", "", "true"), parser.deserialize(source, cfg, Type.of("List<CharSequence>")));
+        assertEquals(List.of("1", "", "true"), parser.deserialize(source, cfg.copy().setElementType(CharSequence.class), List.class));
+
+        final List<CharSequence> explicit = parser.deserialize("[\"text\"]", cfg.setElementType(StringBuilder.class), Type.of("List<CharSequence>"));
+        Assertions.assertInstanceOf(StringBuilder.class, explicit.getFirst());
+        Assertions.assertNull(parser.deserialize(new StringReader(""), cfg, CharSequence.class));
+    }
+
+    public record RawText(@JsonXmlField(isJsonRawValue = true) CharSequence property) {
+    }
+
+    @Test
+    void structuredTextSlotsCaptureJsonInsteadOfStoringUntypedContainers() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final JsonDeserConfig cfg = JsonDeserConfig.create().setValueType("k", CharSequence.class);
+        final Map<?, ?> values = parser.deserialize("{\"k\":[1,true],\"other\":[2]}", cfg, Map.class);
+        assertEquals("[1, true]", values.get("k"));
+        assertEquals(List.of(2), values.get("other"));
+
+        final List<java.util.Optional<CharSequence>> optionals = parser.deserialize("[{\"n\":1.00},[2]]", Type.of("List<java.util.Optional<CharSequence>>"));
+        assertEquals("{\"n\": 1.00}", optionals.get(0).orElseThrow());
+        assertEquals("[2]", optionals.get(1).orElseThrow());
+
+        final RawText raw = parser.deserialize("{\"property\":{\"n\":1.00}}", RawText.class);
+        assertEquals("{\"n\": 1.00}", raw.property());
+        assertEquals("{\"property\": {\"n\": 1.00}}", parser.serialize(raw));
     }
 
     // setReadNullToEmpty

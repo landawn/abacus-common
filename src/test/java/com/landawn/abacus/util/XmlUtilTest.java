@@ -17,6 +17,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.io.Writer;
@@ -61,11 +63,13 @@ import org.w3c.dom.NodeList;
 import org.w3c.dom.Text;
 import org.xml.sax.Attributes;
 import org.xml.sax.InputSource;
+import org.xml.sax.SAXNotRecognizedException;
 import org.xml.sax.XMLReader;
 import org.xml.sax.helpers.DefaultHandler;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedException;
+import com.landawn.abacus.exception.UncheckedIOException;
 
 import jakarta.xml.bind.JAXBContext;
 import jakarta.xml.bind.Marshaller;
@@ -73,6 +77,16 @@ import jakarta.xml.bind.Unmarshaller;
 import jakarta.xml.bind.annotation.XmlRootElement;
 
 public class XmlUtilTest extends TestBase {
+
+    @Test
+    public void textNormalizationPreservesInteriorSpacesAndOtherControls() {
+        final Text node = XmlUtil.createDOMParser().newDocument().createTextNode(" \t a\r\n  b  \f c\b ");
+        assertEquals("a   b   c", XmlUtil.getTextContent(node, true));
+        node.setData(" \t\f\r\n\b ");
+        assertEquals("", XmlUtil.getTextContent(node, true));
+        node.setData("  \u0001x\u0001  ");
+        assertEquals("\u0001x\u0001", XmlUtil.getTextContent(node, true));
+    }
 
     @Test
     public void testJaxbContextCleanupDoesNotBlockOtherKeysDuringReload() throws Exception {
@@ -375,6 +389,42 @@ public class XmlUtilTest extends TestBase {
     }
 
     @Test
+    public void testSaxParserRetiresAfterUndeclaredHandlerFailure() throws Exception {
+        // An undeclared Throwable can escape a handler without being wrapped in SAXException by the provider.
+        final Throwable stopped = new Throwable("stop");
+        final DefaultHandler handler = new DefaultHandler() {
+            @Override
+            public void startElement(final String uri, final String localName, final String qName, final Attributes attributes) {
+                XmlUtilTest.<RuntimeException> throwUndeclared(stopped);
+            }
+        };
+
+        try (ParserPoolState<SAXParser> state = new ParserPoolState<>("saxParserPool")) {
+            for (final boolean useReader : new boolean[] { false, true }) {
+                final SAXParser parser = state.keep(XmlUtil.createSAXParser());
+                final InputSource input = new InputSource(new StringReader("<item/>"));
+                try {
+                    if (useReader) {
+                        final XMLReader reader = parser.getXMLReader();
+                        reader.setContentHandler(handler);
+                        assertSame(stopped, assertThrows(Throwable.class, () -> reader.parse(input)));
+                    } else {
+                        assertSame(stopped, assertThrows(Throwable.class, () -> parser.parse(input, handler)));
+                    }
+                } finally {
+                    XmlUtil.recycleSAXParser(parser);
+                }
+                assertTrue(state.pool.isEmpty());
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void throwUndeclared(final Throwable stopped) throws E {
+        throw (E) stopped;
+    }
+
+    @Test
     public void testContentParserReclaimsClearedCapacity() throws Exception {
         assertParserPoolReclaimsClearedCapacity("contentDocBuilderPool", XmlUtil::createContentParser, XmlUtil::recycleContentParser);
     }
@@ -382,6 +432,151 @@ public class XmlUtilTest extends TestBase {
     @Test
     public void testSAXParserReclaimsClearedCapacity() throws Exception {
         assertParserPoolReclaimsClearedCapacity("saxParserPool", XmlUtil::createSAXParser, XmlUtil::recycleSAXParser);
+    }
+
+    @Test
+    public void resetCallbacksCannotReturnAPartiallyResetParser() throws Exception {
+        try (ParserPoolState<DocumentBuilder> state = new ParserPoolState<>("contentDocBuilderPool")) {
+            final AtomicReference<DocumentBuilder> owner = new AtomicReference<>();
+            final AtomicBoolean resetting = new AtomicBoolean();
+            owner.set(wrapParser(DocumentBuilder.class, new ResetUnsupportedDocumentBuilder() {
+                @Override
+                public void reset() {
+                    if (!resetting.getAndSet(true)) {
+                        XmlUtil.recycleContentParser(owner.get());
+                        assertTrue(state.pool.isEmpty(), "the parser must stay private until reset finishes");
+                        assertFalse(Thread.holdsLock(state.pool), "provider code must not block unrelated checkouts");
+                    }
+                }
+            }));
+
+            XmlUtil.recycleContentParser(owner.get());
+            assertEquals(1, state.pool.size());
+            assertSame(owner.get(), XmlUtil.createContentParser());
+        }
+    }
+
+    @Test
+    public void saxHandlerCleanupCoversPartiallyAppliedPropertyWrites() throws Exception {
+        final String lexicalHandler = "http://xml.org/sax/properties/lexical-handler";
+        for (final boolean viaReader : new boolean[] { true, false }) {
+            final AtomicReference<Object> installed = new AtomicReference<>();
+            final XMLReader reader = new org.xml.sax.helpers.XMLFilterImpl() {
+                @Override
+                public void setProperty(final String name, final Object value) {
+                    if (lexicalHandler.equals(name)) {
+                        installed.set(value);
+                        if (value != null) {
+                            throw new IllegalStateException("provider failed after installing the handler");
+                        }
+                    }
+                }
+            };
+            final SAXParser parser = wrapReader(reader);
+
+            final Object handler = new org.xml.sax.ext.DefaultHandler2();
+            assertThrows(IllegalStateException.class, () -> {
+                if (viaReader) {
+                    parser.getXMLReader().setProperty(lexicalHandler, handler);
+                } else {
+                    parser.setProperty(lexicalHandler, handler);
+                }
+            });
+            assertSame(handler, installed.get());
+            parser.reset();
+            assertNull(installed.get());
+        }
+    }
+
+    @Test
+    public void unknownSaxSettingsRetireTheParserOnlyAfterAnAttemptedWrite() throws Exception {
+        try (ParserPoolState<SAXParser> state = new ParserPoolState<>("saxParserPool")) {
+            // An XMLFilterImpl without a parent rejects both reads and writes of provider settings.
+            final SAXParser probe = state.keep(wrapReader(new org.xml.sax.helpers.XMLFilterImpl()));
+            assertThrows(SAXNotRecognizedException.class, () -> probe.getProperty("urn:option"));
+            assertThrows(SAXNotRecognizedException.class, () -> probe.getXMLReader().getFeature("urn:option"));
+            XmlUtil.recycleSAXParser(probe);
+            assertSame(probe, state.pool.remove().get());
+
+            for (final int route : new int[] { 0, 1, 2 }) {
+                final SAXParser parser = state.keep(wrapReader(new org.xml.sax.helpers.XMLFilterImpl()));
+                assertThrows(SAXNotRecognizedException.class, () -> {
+                    switch (route) {
+                        case 0 -> parser.setProperty("urn:option", true);
+                        case 1 -> parser.getXMLReader().setProperty("urn:option", true);
+                        default -> parser.getXMLReader().setFeature("urn:option", true);
+                    }
+                });
+                // A setter can throw after applying a change, and the failed getter gives us no baseline.
+                XmlUtil.recycleSAXParser(parser);
+                assertTrue(state.pool.isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void partiallyAppliedProviderSettingsPreventSaxReuse() throws Exception {
+        try (ParserPoolState<SAXParser> state = new ParserPoolState<>("saxParserPool")) {
+            for (final int route : new int[] { 0, 1, 2 }) {
+                final AtomicReference<Object> setting = new AtomicReference<>();
+                final SAXParser parser = state.keep(wrapReader(new org.xml.sax.helpers.XMLFilterImpl() {
+                    @Override
+                    public Object getProperty(final String name) {
+                        return setting.get();
+                    }
+
+                    @Override
+                    public boolean getFeature(final String name) {
+                        return setting.get() == Boolean.TRUE;
+                    }
+
+                    @Override
+                    public void setFeature(final String name, final boolean value) {
+                        setProperty(name, value);
+                    }
+
+                    @Override
+                    public void setProperty(final String name, final Object value) {
+                        setting.set(value);
+                        throw new IllegalStateException("partially applied");
+                    }
+                }));
+                assertThrows(IllegalStateException.class, () -> {
+                    switch (route) {
+                        case 0 -> parser.setProperty("urn:option", true);
+                        case 1 -> parser.getXMLReader().setProperty("urn:option", true);
+                        default -> parser.getXMLReader().setFeature("urn:option", true);
+                    }
+                });
+                assertEquals(Boolean.TRUE, setting.get());
+                XmlUtil.recycleSAXParser(parser);
+                assertTrue(state.pool.isEmpty());
+            }
+        }
+    }
+
+    private static SAXParser wrapReader(final XMLReader reader) throws ReflectiveOperationException {
+        return wrapParser(SAXParser.class, new ResetUnsupportedSaxParser() {
+            @Override
+            public void reset() {
+                // Simulate a provider that does not restore extension properties.
+            }
+
+            @Override
+            public XMLReader getXMLReader() {
+                return reader;
+            }
+
+            @Override
+            public Object getProperty(final String name) throws org.xml.sax.SAXNotRecognizedException, org.xml.sax.SAXNotSupportedException {
+                return reader.getProperty(name);
+            }
+
+            @Override
+            public void setProperty(final String name, final Object value) throws org.xml.sax.SAXNotRecognizedException, org.xml.sax.SAXNotSupportedException {
+                reader.setProperty(name, value);
+            }
+        });
     }
 
     @Test
@@ -537,6 +732,14 @@ public class XmlUtilTest extends TestBase {
     }
 
     @Test
+    public void unmarshalTypedIntegerAcceptsItsPrimitiveClass() {
+        final String xml = XmlUtil.marshal(new jakarta.xml.bind.JAXBElement<>(new javax.xml.namespace.QName("value"), Object.class, 7));
+        assertEquals(7, XmlUtil.unmarshal(int.class, xml));
+        assertEquals(7, XmlUtil.unmarshal(Integer.class, xml));
+        assertThrows(ClassCastException.class, () -> XmlUtil.unmarshal(long.class, xml));
+    }
+
+    @Test
     public void testMarshalUnmarshal() {
         Person original = new Person("John", 30);
         String xml = XmlUtil.marshal(original);
@@ -578,6 +781,32 @@ public class XmlUtilTest extends TestBase {
         assertEquals(new Person("Alice", 25),
                 XmlUtil.unmarshalAndClose(Person.class, trackingReader("<person><name>Alice</name><age>25</age></person>", closedOnSuccess)));
         assertTrue(closedOnSuccess.get());
+    }
+
+    @Test
+    public void testUnmarshalProviderCloseFailure() {
+        final XMLStreamException cleanup = new XMLStreamException("close");
+        final String xml = "<person><name>Alice</name><age>25</age></person>";
+        final XMLStreamReader success = new StreamReaderDelegate(XmlUtil.createXMLStreamReader(new StringReader(xml))) {
+            @Override
+            public void close() throws XMLStreamException {
+                super.close();
+                throw cleanup;
+            }
+        };
+        assertEquals(new Person("Alice", 25), XmlUtil.unmarshalAndClose(Person.class, success));
+
+        final AssertionError error = new AssertionError("provider failed");
+        final XMLStreamReader failure = new StreamReaderDelegate(XmlUtil.createXMLStreamReader(new StringReader("<person>"))) {
+            @Override
+            public void close() throws XMLStreamException {
+                super.close();
+                throw error;
+            }
+        };
+        final RuntimeException primary = assertThrows(RuntimeException.class, () -> XmlUtil.unmarshalAndClose(Person.class, failure));
+        assertEquals(1, primary.getSuppressed().length);
+        assertSame(error, primary.getSuppressed()[0]);
     }
 
     @Test
@@ -1001,6 +1230,27 @@ public class XmlUtilTest extends TestBase {
     }
 
     @Test
+    public void printDestinationErrorsSurviveXmlWrites() throws Exception {
+        final Document doc = XmlUtil.createDOMParser().newDocument();
+        doc.appendChild(doc.createElement("root"));
+        final OutputStream broken = new OutputStream() {
+            @Override
+            public void write(final int value) throws IOException {
+                throw new IOException("disk full");
+            }
+        };
+        try (PrintStream bytes = new PrintStream(broken);
+             PrintWriter writer = new PrintWriter(broken)) {
+            assertThrows(UncheckedIOException.class, () -> XmlUtil.transform(doc, bytes));
+            assertThrows(UncheckedIOException.class, () -> XmlUtil.transform(doc, writer));
+            assertThrows(IOException.class, () -> XmlUtil.writeCharacters("<a>", writer));
+            assertThrows(IOException.class, () -> XmlUtil.writeCharacters("<a>".toCharArray(), writer));
+            assertThrows(IOException.class, () -> XmlUtil.writeCharacters("<a>", bytes));
+            assertThrows(IOException.class, () -> XmlUtil.writeCharacters("<a>".toCharArray(), bytes));
+        }
+    }
+
+    @Test
     public void testWriteCharactersPreservesWriterFailuresWithoutRetrying() {
         for (boolean arrayInput : new boolean[] { false, true }) {
             for (boolean failOnFlush : new boolean[] { false, true }) {
@@ -1171,6 +1421,20 @@ public class XmlUtilTest extends TestBase {
         assertTrue(invokeToRuntimeException(top) instanceof com.landawn.abacus.exception.UncheckedIOException);
     }
 
+    @Test
+    public void staxNestedExceptionCanHaveItsOwnIoCause() throws Exception {
+        final IOException failure = new IOException("read");
+        final XMLStreamException error = new XMLStreamException("malformed") {
+            @Override
+            public Throwable getNestedException() {
+                return new IllegalStateException("provider", failure);
+            }
+        };
+        final RuntimeException actual = invokeToRuntimeException(error);
+        assertTrue(actual instanceof com.landawn.abacus.exception.UncheckedIOException);
+        assertSame(failure, actual.getCause());
+    }
+
     private static RuntimeException invokeToRuntimeException(final XMLStreamException e) throws Exception {
         final java.lang.reflect.Method m = XmlUtil.class.getDeclaredMethod("toRuntimeException", XMLStreamException.class);
         m.setAccessible(true);
@@ -1294,7 +1558,7 @@ public class XmlUtilTest extends TestBase {
     }
 
     /** A {@code DocumentBuilder} whose {@code reset()} is unsupported, which JAXP explicitly permits. */
-    private static final class ResetUnsupportedDocumentBuilder extends DocumentBuilder {
+    private static class ResetUnsupportedDocumentBuilder extends DocumentBuilder {
         @Override
         public Document parse(final org.xml.sax.InputSource is) {
             throw new UnsupportedOperationException();
@@ -1343,7 +1607,7 @@ public class XmlUtilTest extends TestBase {
     }
 
     /** A {@code SAXParser} whose {@code reset()} is unsupported, which JAXP explicitly permits. */
-    private static final class ResetUnsupportedSaxParser extends SAXParser {
+    private static class ResetUnsupportedSaxParser extends SAXParser {
         @Override
         @SuppressWarnings("deprecation")
         public org.xml.sax.Parser getParser() {
@@ -1366,12 +1630,12 @@ public class XmlUtilTest extends TestBase {
         }
 
         @Override
-        public void setProperty(final String name, final Object value) {
+        public void setProperty(final String name, final Object value) throws org.xml.sax.SAXNotRecognizedException, org.xml.sax.SAXNotSupportedException {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public Object getProperty(final String name) {
+        public Object getProperty(final String name) throws org.xml.sax.SAXNotRecognizedException, org.xml.sax.SAXNotSupportedException {
             throw new UnsupportedOperationException();
         }
     }
@@ -1420,6 +1684,16 @@ public class XmlUtilTest extends TestBase {
         // source and range are still validated before the destination
         assertThrows(NullPointerException.class, () -> XmlUtil.writeCharacters((char[]) null, 0, 0, (Writer) null));
         assertThrows(IndexOutOfBoundsException.class, () -> XmlUtil.writeCharacters("abc", -1, 1, (OutputStream) null));
+    }
+
+    @Test
+    public void testGetNextNodeByNameChecksSiblingsBeforeSubtreesAndStaysWithinRoot() throws Exception {
+        final Element root = parse("<r><start><left><branch><item id=\"deep\"/></branch></left><right><item id=\"near\"/></right></start><outside/></r>");
+        final Node start = root.getFirstChild();
+        assertEquals("deep", ((Element) XmlUtil.getNextNodeByName(start, "item")).getAttribute("id"));
+        assertNull(XmlUtil.getNextNodeByName(start, "outside"));
+        final Node direct = start.appendChild(root.getOwnerDocument().createElement("item"));
+        assertSame(direct, XmlUtil.getNextNodeByName(start, "item"));
     }
 
     // ---- deep review 2026-11-02 G085 begin ----

@@ -13,6 +13,7 @@
  */
 package com.landawn.abacus.util;
 
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -20,6 +21,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /**
  * Factory and utility methods for {@link java.util.concurrent.Executor}, {@link ExecutorService},
@@ -118,11 +120,9 @@ public final class MoreExecutors {
      * );
      * }</pre>
      *
-     * <p>The conversion is failure-atomic: if the shutdown hook cannot be registered - {@link Runtime#addShutdownHook}
-     * throws {@link IllegalStateException} once the JVM has begun shutting down - the caller's executor is left with
-     * the thread factory it had, rather than with daemon threads and no hook to drain them. (The rollback assumes the
-     * caller is not reconfiguring the same executor from another thread: a factory installed by someone else in the
-     * meantime is left alone.)</p>
+     * <p>If installation or shutdown hook registration fails, this method attempts to restore the
+     * original thread factory. A distinct rollback failure is suppressed on the original exception.
+     * Avoid reconfiguring the executor concurrently.</p>
      *
      * @param executor the executor to modify
      * @param terminationTimeout the maximum time to wait for the executor to terminate
@@ -136,21 +136,7 @@ public final class MoreExecutors {
      */
     public static ExecutorService getExitingExecutorService(final ThreadPoolExecutor executor, final long terminationTimeout, final TimeUnit timeUnit)
             throws IllegalArgumentException, IllegalStateException {
-        N.checkArgNotNull(executor, cs.executor);
-        N.checkArgNotNegative(terminationTimeout, cs.terminationTimeout);
-        N.checkArgNotNull(timeUnit, cs.timeUnit);
-
-        final ThreadFactory originalThreadFactory = executor.getThreadFactory();
-        final ThreadFactory daemonThreadFactory = useDaemonThreadFactory(executor);
-
-        try {
-            final ExecutorService service = Executors.unconfigurableExecutorService(executor);
-            addDelayedShutdownHook(service, terminationTimeout, timeUnit);
-            return service;
-        } catch (final RuntimeException | Error e) {
-            restoreThreadFactory(executor, daemonThreadFactory, originalThreadFactory);
-            throw e;
-        }
+        return exitingService(executor, terminationTimeout, timeUnit, Executors::unconfigurableExecutorService);
     }
 
     /**
@@ -210,11 +196,9 @@ public final class MoreExecutors {
      *     MoreExecutors.getExitingScheduledExecutorService(scheduler, 30, TimeUnit.SECONDS);
      * }</pre>
      *
-     * <p>The conversion is failure-atomic: if the shutdown hook cannot be registered - {@link Runtime#addShutdownHook}
-     * throws {@link IllegalStateException} once the JVM has begun shutting down - the caller's executor is left with
-     * the thread factory it had, rather than with daemon threads and no hook to drain them. (The rollback assumes the
-     * caller is not reconfiguring the same executor from another thread: a factory installed by someone else in the
-     * meantime is left alone.)</p>
+     * <p>If installation or shutdown hook registration fails, this method attempts to restore the
+     * original thread factory. A distinct rollback failure is suppressed on the original exception.
+     * Avoid reconfiguring the executor concurrently.</p>
      *
      * @param executor the scheduled executor to modify
      * @param terminationTimeout the maximum time to wait for the executor to terminate
@@ -228,19 +212,28 @@ public final class MoreExecutors {
      */
     public static ScheduledExecutorService getExitingScheduledExecutorService(final ScheduledThreadPoolExecutor executor, final long terminationTimeout,
             final TimeUnit timeUnit) throws IllegalArgumentException, IllegalStateException {
+        return exitingService(executor, terminationTimeout, timeUnit, Executors::unconfigurableScheduledExecutorService);
+    }
+
+    private static <E extends ThreadPoolExecutor, S extends ExecutorService> S exitingService(final E executor, final long terminationTimeout,
+            final TimeUnit timeUnit, final Function<E, S> wrap) {
         N.checkArgNotNull(executor, cs.executor);
         N.checkArgNotNegative(terminationTimeout, cs.terminationTimeout);
         N.checkArgNotNull(timeUnit, cs.timeUnit);
 
         final ThreadFactory originalThreadFactory = executor.getThreadFactory();
-        final ThreadFactory daemonThreadFactory = useDaemonThreadFactory(executor);
+        final ThreadFactory daemonThreadFactory = daemonThreadFactory(originalThreadFactory);
 
         try {
-            final ScheduledExecutorService service = Executors.unconfigurableScheduledExecutorService(executor);
+            executor.setThreadFactory(daemonThreadFactory);
+            final S service = wrap.apply(executor);
             addDelayedShutdownHook(service, terminationTimeout, timeUnit);
             return service;
         } catch (final RuntimeException | Error e) {
-            restoreThreadFactory(executor, daemonThreadFactory, originalThreadFactory);
+            final Throwable rollback = restoreThreadFactory(executor, daemonThreadFactory, originalThreadFactory);
+            if (rollback != null && rollback != e) {
+                e.addSuppressed(rollback);
+            }
             throw e;
         }
     }
@@ -255,8 +248,9 @@ public final class MoreExecutors {
      *   <li>Exit regardless of whether termination completed</li>
      * </ol>
      *
-     * <p>Note: Logging behavior is undefined in shutdown hooks because the logging system
-     * may install its own shutdown hooks.</p>
+     * <p>The hook retains a reference to the service until JVM shutdown. Use it for
+     * application-wide services. Logging from a shutdown hook may fail if the logging
+     * system has already shut down.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -278,13 +272,9 @@ public final class MoreExecutors {
         N.checkArgNotNegative(terminationTimeout, cs.terminationTimeout);
         N.checkArgNotNull(timeUnit, cs.timeUnit);
 
-        addShutdownHook(MoreExecutors.newThread("DelayedShutdownHook-for-" + service, () -> {
+        // Naming a hook must not invoke arbitrary executor toString() or hashCode() implementations.
+        addShutdownHook(newThread("DelayedShutdownHook-for-" + Objects.toIdentityString(service), () -> {
             try {
-                // We'd like to log progress and failures that may arise in the
-                // following code, but unfortunately, the behavior of logging
-                // is undefined in shutdown hooks.
-                // This is because the logging code installs a shutdown hook of its
-                // own. See Cleaner class inside {@link LogManager}.
                 service.shutdown();
                 //noinspection ResultOfMethodCallIgnored
                 service.awaitTermination(terminationTimeout, timeUnit);
@@ -308,78 +298,38 @@ public final class MoreExecutors {
         Runtime.getRuntime().addShutdownHook(hook);
     }
 
-    /**
-     * Configures the given ThreadPoolExecutor to use daemon threads.
-     * This ensures that threads created by the executor won't prevent JVM shutdown.
-     *
-     * <p>The method wraps the executor's existing thread factory to set the daemon flag
-     * on all newly created threads. Threads that the executor created previously are unchanged.
-     * If the existing factory declines to create a thread by returning {@code null}, the wrapper
-     * preserves that result.</p>
-     *
-     * @param executor the executor to configure with daemon threads
-     * @return the daemon thread factory that was installed, so that a caller whose setup fails afterwards can tell
-     *         it apart from one a third party installed in the meantime
-     */
-    private static ThreadFactory useDaemonThreadFactory(final ThreadPoolExecutor executor) {
-        final ThreadFactory daemonThreadFactory = new ThreadFactory() {
-            private final ThreadFactory impl = executor.getThreadFactory();
+    private static ThreadFactory daemonThreadFactory(final ThreadFactory original) {
+        return r -> {
+            N.checkArgNotNull(r, cs.r);
+            final Thread worker = original.newThread(r);
 
-            /**
-             * Creates a new daemon thread for the given runnable via the wrapped factory.
-             *
-             * @param r the runnable to execute in the new thread; must not be {@code null}
-             * @return the created thread, or {@code null} if the wrapped factory returns {@code null}
-             * @throws IllegalArgumentException if {@code r} is {@code null}.
-             * @throws IllegalThreadStateException if the underlying thread factory returns a thread that has already been started
-             */
-            @Override
-            public Thread newThread(final Runnable r) throws IllegalArgumentException, IllegalThreadStateException {
-                N.checkArgNotNull(r, cs.r);
-
-                final Thread res = impl.newThread(r);
-
-                if (res != null) {
-                    res.setDaemon(true);
-                }
-
-                return res;
+            // A ThreadFactory may decline a request by returning null.
+            if (worker != null) {
+                worker.setDaemon(true);
             }
+
+            return worker;
         };
-
-        executor.setThreadFactory(daemonThreadFactory);
-
-        return daemonThreadFactory;
     }
 
-    /**
-     * Undoes {@link #useDaemonThreadFactory(ThreadPoolExecutor)} after the rest of the conversion failed, so that a
-     * failed call leaves the caller's executor exactly as it found it.
-     *
-     * <p>The factory is put back only if {@code installed} is still the executor's factory: if the caller replaced it
-     * from another thread while the conversion was running, that replacement is the more recent intent and is kept.
-     * A failure of the restore itself is swallowed - the original failure is the one worth reporting.</p>
-     *
-     * @param executor the executor to restore
-     * @param installed the daemon thread factory this class installed
-     * @param original the thread factory the executor had before the conversion started
-     */
-    static void restoreThreadFactory(final ThreadPoolExecutor executor, final ThreadFactory installed, final ThreadFactory original) {
+    // A custom setter can install the new factory before failing. Roll it back only if
+    // it is still installed, leaving any intervening change by the caller alone.
+    static Throwable restoreThreadFactory(final ThreadPoolExecutor executor, final ThreadFactory installed, final ThreadFactory original) {
         try {
             if (executor.getThreadFactory() == installed) {
                 executor.setThreadFactory(original);
             }
-        } catch (final RuntimeException e) { // NOSONAR
-            // Best effort only: the exception that triggered the rollback is propagated by the caller.
+
+            return null;
+        } catch (final RuntimeException | Error rollback) {
+            return rollback;
         }
     }
 
     /**
      * Creates a new thread with the specified name and runnable.
-     * This is a package-private utility method used for creating shutdown hook threads.
-     *
-     * <p>The method attempts to set the thread name but silently ignores any
-     * SecurityException if the operation is not permitted.</p>
+     * This package-private utility creates shutdown hooks and shared workers. Either can outlive
+     * the caller, so it must not copy the caller's inheritable thread-local values.
      *
      * @param name the desired name for the thread
      * @param runnable the runnable to execute in the thread
@@ -390,12 +340,6 @@ public final class MoreExecutors {
         N.checkArgNotNull(name, cs.name);
         N.checkArgNotNull(runnable, cs.runnable);
 
-        final Thread result = Executors.defaultThreadFactory().newThread(runnable);
-        try {
-            result.setName(name);
-        } catch (final SecurityException e) {
-            // OK if we can't set the name in this environment.
-        }
-        return result;
+        return Thread.ofPlatform().name(name).daemon(false).priority(Thread.NORM_PRIORITY).inheritInheritableThreadLocals(false).unstarted(runnable);
     }
 }

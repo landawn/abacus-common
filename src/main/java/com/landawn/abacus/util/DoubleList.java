@@ -21,7 +21,6 @@ import java.io.InvalidObjectException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serial;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -39,275 +38,31 @@ import com.landawn.abacus.util.u.OptionalDouble;
 import com.landawn.abacus.util.stream.DoubleStream;
 
 /**
- * A resizable-array implementation for primitive {@code double} values. This class extends
- * {@link PrimitiveList} and stores elements without the per-element boxing required by
- * {@code List<Double>}.
+ * A resizable array of primitive {@code double} values. Indexed reads and writes
+ * take constant time. Appending takes amortized constant time, and inserting or
+ * removing an element shifts the following elements.
  *
- * <p>DoubleList is specifically designed for scenarios involving large collections of high-precision
- * floating-point values such as scientific computing, financial calculations, statistical analysis,
- * numerical simulations, mathematical modeling, and performance-critical applications requiring
- * double-precision arithmetic. The implementation uses a compact double array as the underlying storage
- * mechanism, providing direct primitive access without wrapper object allocation.</p>
+ * <p>{@link #of(double...)} and the array constructors share storage with the input
+ * until the list replaces its backing array. Use {@link #copyOf(double[])} for
+ * independent storage. {@link #toArray()} and serialization include only the first
+ * {@link #size()} elements, excluding unused capacity.</p>
  *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Primitive Storage:</b> Direct double storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link Collection} may box values</li>
- *   <li><b>Memory Efficiency:</b> Compact double array storage with minimal memory overhead</li>
- *   <li><b>Double-Precision Arithmetic:</b> Full support for IEEE 754 double-precision operations</li>
- *   <li><b>Rich Mathematical API:</b> Statistical operations {@code min()}, {@code max()} and {@code lowerMedian()}; sum and average via {@link #stream()}</li>
- *   <li><b>Set Operations:</b> Occurrence-aware intersection, difference, and symmetric difference operations</li>
- *   <li><b>Random Access:</b> O(1) element access and modification by index</li>
- *   <li><b>Dynamic Sizing:</b> Automatic capacity management with intelligent growth</li>
- *   <li><b>Stream Integration:</b> Full compatibility with DoubleStream for functional processing</li>
- * </ul>
+ * <p>Search, equality and sorting follow {@link Double#compare(double, double)}.
+ * All NaNs compare equal and negative zero precedes positive zero. {@link #min()}
+ * and {@link #max()} propagate NaN. {@link #lowerMedian()} orders NaNs last.</p>
  *
- * <p><b>Common Use Cases:</b></p>
- * <ul>
- *   <li><b>Scientific Computing:</b> Numerical simulations, mathematical modeling, research calculations</li>
- *   <li><b>Financial Analysis:</b> Price data, returns, risk calculations, portfolio optimization</li>
- *   <li><b>Statistical Analysis:</b> Data science, hypothesis testing, regression analysis</li>
- *   <li><b>Engineering Applications:</b> CAD calculations, finite element analysis, optimization problems</li>
- *   <li><b>Machine Learning:</b> Training data, feature vectors, model parameters, predictions</li>
- *   <li><b>Signal Processing:</b> Digital filters, Fourier transforms, time series analysis</li>
- *   <li><b>Geospatial Computing:</b> Coordinates, distances, geographic calculations</li>
- *   <li><b>Physics Simulations:</b> Particle systems, molecular dynamics, quantum calculations</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Creating and initializing double lists
- * DoubleList prices = DoubleList.of(100.50, 101.25, 99.75, 102.10);
- * DoubleList repeated = DoubleList.repeat(0.0, 10);                // returns [0.0, 0.0, ..., 0.0] (10 elements)
- * DoubleList measurements = new DoubleList(10000);
- * DoubleList random = DoubleList.random(1000);                     // returns 1000 random doubles
- *
- * // Basic operations
- * prices.add(103.45);                 // Append double value
- * double firstPrice = prices.get(0);  // Access by index: 100.50
- * prices.set(1, 101.50);              // Modify existing value
- *
- * // Mathematical operations for high-precision data
- * OptionalDouble min = prices.min();                       // Find minimum value
- * OptionalDouble max = prices.max();                       // Find maximum value
- * OptionalDouble median = prices.lowerMedian();            // Calculate lower median value
- * double sum = prices.stream().sum();                      // Calculate sum
- * double average = prices.stream().average().orElse(0.0);  // Calculate average
- *
- * // Set operations for data analysis
- * DoubleList set1 = DoubleList.of(1.0, 2.5, 3.7, 4.2);
- * DoubleList set2 = DoubleList.of(3.7, 4.2, 5.1, 6.8);
- * DoubleList intersection = set1.intersection(set2);  // returns [3.7, 4.2]
- * DoubleList difference = set1.difference(set2);      // returns [1.0, 2.5]
- *
- * // High-performance sorting and searching
- * prices.sort();                            // Sort in ascending order
- * prices.parallelSort();                    // Parallel sort for large datasets
- * int index = prices.binarySearch(101.50);  // returns the index of the updated price
- *
- * // Statistical and functional operations
- * DoubleList scaled = prices.stream()                      // Scale every price by 1.1
- *     .map(d -> d * 1.1)
- *     .collect(DoubleList::new, DoubleList::add, DoubleList::addAll);
- *
- * // Type conversions
- * FloatList floatValues = prices.stream()                  // Convert to float (precision loss)
- *     .mapToFloat(d -> (float) d)
- *     .collect(FloatList::new, FloatList::add, FloatList::addAll);
- * double[] primitiveArray = prices.toArray();  // To primitive array
- * List<Double> boxedList = prices.boxed();     // To boxed collection
+ * DoubleList values = DoubleList.of(3d, 1d, Double.NaN, 2d);
+ * values.removeIf(Double::isNaN);
+ * double median = values.lowerMedian().getAsDouble();  // 2.0
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b></p>
- * <ul>
- *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
- *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
- *   <li><b>Deletion:</b> O(1) for last element, O(n) for arbitrary position</li>
- *   <li><b>Search:</b> O(n) for contains/indexOf, O(log n) for binary search on sorted data</li>
- *   <li><b>Sorting:</b> O(n log n) using optimized primitive sorting algorithms</li>
- *   <li><b>Parallel Sorting:</b> O(n log n); delegates to the JDK primitive-array parallel sort for large lists on multi-core hosts, and to the sequential sort otherwise</li>
- *   <li><b>Set Operations:</b> O(n) to O(n²), depending on the operation and input sizes</li>
- *   <li><b>Mathematical Operations:</b> O(n) for statistical calculations</li>
- * </ul>
+ * <p>{@link #containsAll(DoubleList)} ignores duplicate counts.
+ * {@link #intersection(DoubleList)}, {@link #difference(DoubleList)} and
+ * {@link #symmetricDifference(DoubleList)} match occurrences one for one.</p>
  *
- * <p><b>Memory Efficiency:</b></p>
- * <ul>
- *   <li><b>Storage:</b> 8 bytes per element (64 bits) with no object overhead</li>
- *   <li><b>vs List&lt;Double&gt;:</b> Avoids one wrapper object per stored element; exact savings are JVM-dependent</li>
- *   <li><b>Capacity Management:</b> 1.75x growth factor balances memory and performance</li>
- *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
- * </ul>
- *
- * <p><b>Floating-Point Considerations:</b></p>
- * <ul>
- *   <li><b>IEEE 754 Compliance:</b> Full support for double-precision floating-point standard</li>
- *   <li><b>Special Values:</b> Proper handling of NaN, positive/negative infinity</li>
- *   <li><b>Precision:</b> ~15-17 decimal digits of precision (53-bit mantissa)</li>
- *   <li><b>Range:</b> Approximately ±1.8 × 10^308 with subnormal support</li>
- *   <li><b>Comparison:</b> NaN-aware comparison operations</li>
- *   <li><b>Decimal values:</b> Binary floating point cannot represent every decimal value exactly;
- *       use {@link java.math.BigDecimal} when exact decimal arithmetic is required</li>
- *   <li><b>Aggregation:</b> {@code min()} and {@code max()} <i>propagate</i> NaN (they do not skip it);
- *       any NaN present makes the result NaN. Use {@code stream().filter(d -> !Double.isNaN(d))} first to ignore NaN
- *       ({@code Double::isFinite} would also drop the infinities and change the result).
- *       ({@code lowerMedian()} instead orders NaN as the largest value, so it is only NaN when NaN occupies the middle position.)</li>
- * </ul>
- *
- * <p><b>Double-Specific Operations:</b></p>
- * <ul>
- *   <li><b>Mathematical Functions:</b> {@code min()}, {@code max()}, {@code lowerMedian()}</li>
- *   <li><b>Statistical Analysis:</b> Full integration with DoubleStream for advanced operations</li>
- *   <li><b>Random Generation:</b> {@code random(int)} for simulations and testing</li>
- *   <li><b>Parallel Operations:</b> {@code parallelSort()} for large dataset optimization</li>
- * </ul>
- *
- * <p><b>Factory Methods:</b></p>
- * <ul>
- *   <li><b>{@code of(double...)}:</b> Create from varargs array</li>
- *   <li><b>{@code copyOf(double[])}:</b> Create defensive copy of array</li>
- *   <li><b>{@code repeat(double, int)}:</b> Create with repeated values</li>
- *   <li><b>{@code random(int)}:</b> Create with random double values</li>
- * </ul>
- *
- * <p><b>Conversion Methods:</b></p>
- * <ul>
- *   <li><b>{@code toArray()}:</b> Convert to primitive double array</li>
- *   <li><b>{@code boxed()}:</b> Convert to {@code List<Double>}</li>
- *   <li><b>{@code stream()}:</b> Convert to DoubleStream for functional processing</li>
- * </ul>
- *
- * <p><b>Deque-like Operations:</b></p>
- * <ul>
- *   <li><b>{@code addFirst(double)}:</b> Insert at beginning (O(n) operation)</li>
- *   <li><b>{@code addLast(double)}:</b> Insert at end (O(1) amortized)</li>
- *   <li><b>{@code removeFirst()}:</b> Remove from beginning (O(n) operation)</li>
- *   <li><b>{@code removeLast()}:</b> Remove from end (O(1) operation)</li>
- *   <li><b>{@code getFirst()}:</b> Access first element (O(1) operation)</li>
- *   <li><b>{@code getLast()}:</b> Access last element (O(1) operation)</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b></p>
- * <ul>
- *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
- *   <li><b>External Synchronization:</b> Required when any thread may mutate the list</li>
- *   <li><b>Iterators:</b> Not fail-fast; concurrent modification yields undefined results</li>
- *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
- * </ul>
- *
- * <p><b>Capacity Management:</b></p>
- * <ul>
- *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage; first growth allocates at least 10 elements</li>
- *   <li><b>Growth Strategy:</b> 1.75x expansion when capacity exceeded</li>
- *   <li><b>Manual Control:</b> specify the initial capacity via the {@code DoubleList(int)} constructor</li>
- *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
- * </ul>
- *
- * <p><b>Error Handling:</b></p>
- * <ul>
- *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
- *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
- *   <li><b>IllegalArgumentException:</b> For invalid method parameters</li>
- *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
- * </ul>
- *
- * <p><b>Serialization Support:</b></p>
- * <ul>
- *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
- *   <li><b>Version Identifier:</b> Declares a fixed {@code serialVersionUID}</li>
- *   <li><b>Format:</b> A custom {@code writeObject} writes only the elements in
- *       {@code [0, size())}, so spare capacity is never emitted; {@code readObject} rejects a stream whose
- *       {@code size} does not fit its {@code elementData}</li>
- * </ul>
- *
- * <p><b>Integration with Collections Framework:</b></p>
- * <ul>
- *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
- *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
- *   <li><b>Utility Integration:</b> Works with Collections utility methods via boxed()</li>
- *   <li><b>Stream API:</b> Full integration with DoubleStream for functional processing</li>
- * </ul>
- *
- * <p><b>Mathematical and Statistical Operations:</b></p>
- * <ul>
- *   <li><b>Aggregation:</b> Sum, min, max, average operations via stream API</li>
- *   <li><b>Central Tendency:</b> {@code lowerMedian()} selects the lower median without sorting or otherwise modifying the list</li>
- *   <li><b>Occurrence Counting:</b> {@code frequency()} for frequency analysis</li>
- *   <li><b>Duplicate Detection:</b> {@code containsDuplicates()}, {@code removeDuplicates()}</li>
- *   <li><b>Advanced Statistics:</b> Standard deviation, variance via stream operations</li>
- * </ul>
- *
- * <p><b>Comparison with Alternatives:</b></p>
- * <ul>
- *   <li><b>vs List&lt;Double&gt;:</b> Avoids boxed element storage</li>
- *   <li><b>vs double[]:</b> Dynamic sizing, rich API, set operations, statistical functions</li>
- *   <li><b>vs FloatList:</b> Higher precision, larger range, better for scientific computing</li>
- *   <li><b>vs ArrayList&lt;Double&gt;:</b> No boxing overhead, primitive-specific methods</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use {@code DoubleList} when high precision is required for calculations</li>
- *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
- *   <li>Use bulk operations ({@code addAll}, {@code removeAll}) instead of loops</li>
- *   <li>Leverage DoubleStream for complex mathematical transformations</li>
- *   <li>Be aware of floating-point precision limitations in equality comparisons</li>
- * </ul>
- *
- * <p><b>Performance Tips:</b></p>
- * <ul>
- *   <li>Pre-size lists with known capacity using the {@code DoubleList(int)} constructor</li>
- *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
- *   <li>Sort data before using {@code binarySearch()} for O(log n) lookups</li>
- *   <li>Benchmark {@code parallelSort()} for the actual data size and runtime environment</li>
- *   <li>Consider {@code stream().parallel()} for CPU-intensive mathematical operations</li>
- * </ul>
- *
- * <p><b>Common Patterns:</b></p>
- * <ul>
- *   <li><b>Financial Data:</b> {@code DoubleList prices = new DoubleList(tradingDays);}</li>
- *   <li><b>Scientific Data:</b> {@code DoubleList measurements = DoubleList.random(count);}</li>
- *   <li><b>Statistical Analysis:</b> {@code DoubleList squares = DoubleList.of(1d, 2d, 3d).stream().map(value -> value * value).toDoubleList();}</li>
- *   <li><b>Mathematical Modeling:</b> {@code DoubleList coefficients = DoubleList.of(a, b, c, d);}</li>
- * </ul>
- *
- * <p><b>Related Classes:</b></p>
- * <ul>
- *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
- *   <li><b>{@link FloatList}:</b> Single-precision floating-point list implementation</li>
- *   <li><b>{@link LongList}:</b> 64-bit integer primitive list for discrete values</li>
- *   <li><b>{@link DoubleIterator}:</b> Specialized iterator for double primitives</li>
- *   <li><b>{@link DoubleStream}:</b> Functional processing of double sequences</li>
- * </ul>
- *
- * <p><b>Usage Examples: Financial Analysis</b></p>
- * <pre>{@code
- * // Analyze stock price data
- * DoubleList prices = DoubleList.of(100.0, 102.5, 101.8, 105.2, 103.7, 106.1);
- *
- * // Calculate daily returns
- * DoubleList returns = new DoubleList(prices.size() - 1);
- * for (int i = 1; i < prices.size(); i++) {
- *     double returnValue = (prices.get(i) - prices.get(i - 1)) / prices.get(i - 1);
- *     returns.add(returnValue);
- * }
- *
- * // Statistical analysis
- * double avgReturn = returns.stream().average().orElse(0.0);
- * double totalReturn = (prices.getLast() - prices.getFirst()) / prices.getFirst();
- * OptionalDouble maxReturn = returns.max();
- * OptionalDouble minReturn = returns.min();
- *
- * // Risk analysis using stream operations
- * double variance = returns.stream()
- *     .map(r -> Math.pow(r - avgReturn, 2))
- *     .average()
- *     .orElse(0.0);
- * double volatility = Math.sqrt(variance);
- *
- * // Weighted aggregation
- * double weightedReturn = returns.stream()
- *     .map(r -> r * 0.5)   // apply a scaling factor to each return
- *     .sum();
- * }</pre>
+ * <p>This class is unsynchronized. Do not modify the list or a shared array while an
+ * iterator or stream is reading it. Iterators do not detect concurrent modifications.</p>
  *
  * @see PrimitiveList
  * @see DoubleIterator
@@ -338,29 +93,22 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     private int size = 0;
 
     /**
-     * Constructs an empty DoubleList with an initial capacity of zero.
-     * The internal array will be initialized to an empty array and will grow
-     * as needed when elements are added.
+     * Constructs an empty list with zero initial capacity. The backing array grows as needed.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = new DoubleList();
      * list.size();     // returns 0
      * list.isEmpty();  // returns true
      * list.add(1.0);   // list is now [1.0]
      * }</pre>
-     *
      */
     public DoubleList() {
     }
 
     /**
-     * Constructs an empty DoubleList with the specified initial capacity.
+     * Constructs an empty list with the specified initial capacity.
+     * Reserving space in advance can reduce the number of array allocations.
      *
-     * <p>This constructor is useful when the approximate size of the list is known in advance,
-     * as it can help avoid the performance overhead of array resizing during element additions.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = new DoubleList(100);
      * list.size();     // returns 0 (capacity is pre-allocated, but no elements yet)
@@ -369,9 +117,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList(-1);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param initialCapacity the initial capacity of the list. Must be non-negative.
-     * @throws IllegalArgumentException if the specified initial capacity is negative.
-     * @throws OutOfMemoryError if the requested array cannot be allocated
+     * @param initialCapacity the number of elements the list can hold before it needs to grow
+     * @throws IllegalArgumentException if {@code initialCapacity} is negative
+     * @throws OutOfMemoryError if the backing array cannot be allocated
      */
     public DoubleList(final int initialCapacity) throws IllegalArgumentException, OutOfMemoryError {
         N.checkArgNotNegative(initialCapacity, cs.initialCapacity);
@@ -380,12 +128,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Constructs a DoubleList using the specified array as the backing array.
-     * The array is used directly without copying, making this constructor very efficient.
-     * Modifications to the list affect the provided array until an operation replaces the backing array.
-     * The size of the list will be equal to the length of the array.
+     * Constructs a list backed by {@code a} without copying it. The initial size is {@code a.length}.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(double[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] data = {1.0, 2.0, 3.0};
      * DoubleList list = new DoubleList(data);
@@ -394,20 +140,19 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.set(0, 9.0);  // data[0] is now 9.0 too (backing array is shared)
      * }</pre>
      *
-     * @param a the array to be used as the backing array for this list.
-     * @throws IllegalArgumentException if the specified array is {@code null}
+     * @param a the backing array
+     * @throws IllegalArgumentException if {@code a} is {@code null}
      */
     public DoubleList(final double[] a) throws IllegalArgumentException {
         this(N.checkArgNotNull(a, cs.a), a.length);
     }
 
     /**
-     * Constructs a DoubleList using the specified array as the backing array with a specific size.
-     * The array is used directly without copying. Only the first {@code size} elements of the array
-     * are considered part of the list. This constructor is useful when working with arrays
-     * that are larger than the actual data they contain.
+     * Constructs a list backed by {@code a} without copying it. Only the first {@code size}
+     * elements belong to the list. The remaining positions are available for future additions.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(double[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] data = {1.0, 2.0, 3.0, 0.0, 0.0};
      * DoubleList list = new DoubleList(data, 3);
@@ -417,11 +162,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList(data, 6);   // throws IndexOutOfBoundsException (6 > data.length)
      * }</pre>
      *
-     * @param a the array to be used as the backing array for this list.
-     * @param size the number of elements in the list. Must be between 0 and {@code a.length} (inclusive).
-     * @throws IllegalArgumentException if {@code a} is {@code null}
-     *         or if {@code size} is negative
-     * @throws IndexOutOfBoundsException if {@code size} is greater than the array length
+     * @param a the backing array
+     * @param size the initial number of elements
+     * @throws IllegalArgumentException if {@code a} is {@code null} or {@code size} is negative
+     * @throws IndexOutOfBoundsException if {@code size > a.length}
      */
     public DoubleList(final double[] a, final int size) throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(a, cs.a);
@@ -432,12 +176,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Creates a new DoubleList containing the specified elements. The specified array is used directly
-     * as the backing array without copying, so subsequent modifications to the array affect the list
-     * until an operation replaces its backing array.
-     * If the input array is {@code null}, an empty list is returned.
+     * Returns a list backed by the supplied array without copying it.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(double[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);        // returns [1.0, 2.0, 3.0]
      * DoubleList single = DoubleList.of(5.0);                // returns [5.0]
@@ -445,19 +187,20 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * DoubleList fromNull = DoubleList.of((double[]) null);  // returns [] (empty)
      * }</pre>
      *
-     * @param a the array of elements to be included in the new list. Can be {@code null}.
-     * @return a new DoubleList containing the elements from the specified array, or an empty list if the array is {@code null}
+     * @param a the elements, or {@code null} for an empty list
+     * @return a new list containing the supplied elements in order
+     * @see #of(double[], int)
      */
     public static DoubleList of(final double... a) {
         return new DoubleList(N.nullToEmpty(a));
     }
 
     /**
-     * Creates a new DoubleList containing the first {@code size} elements of the specified array.
-     * The array is used directly as the backing array without copying for efficiency.
-     * If the input array is {@code null}, it is treated as an empty array.
+     * Returns a list backed by the supplied array, with the first {@code size} elements in the list.
+     * A {@code null} array has length zero for this operation.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(double[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] data = {1.0, 2.0, 3.0, 4.0};
      * DoubleList list = DoubleList.of(data, 2);  // returns [1.0, 2.0]
@@ -466,28 +209,21 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * DoubleList.of(data, 5);                     // throws IndexOutOfBoundsException (5 > data.length)
      * }</pre>
      *
-     * @param a the array of double values to be used as the backing array. Can be {@code null}.
-     * @param size the number of elements from the array to include in the list.
-     *             Must be between 0 and the array length (inclusive).
-     * @return a new DoubleList containing the first {@code size} elements of the specified array
+     * @param a the backing array, or {@code null} for an empty array
+     * @param size the initial number of elements
+     * @return a new list containing the first {@code size} elements
      * @throws IllegalArgumentException if {@code size} is negative
-     * @throws IndexOutOfBoundsException if {@code size} is greater than the array length
+     * @throws IndexOutOfBoundsException if {@code size} exceeds the length of the array
+     * @see #of(double...)
      */
     public static DoubleList of(final double[] a, final int size) throws IllegalArgumentException, IndexOutOfBoundsException {
-        N.checkFromIndexSize(0, size, N.len(a));
-
         return new DoubleList(N.nullToEmpty(a), size);
     }
 
     /**
-     * Creates a new DoubleList that is a copy of the specified array.
+     * Returns an independent copy of the array elements in their original order.
+     * Use {@link #of(double...)} to share storage with the array.
      *
-     * <p>Unlike {@link #of(double...)}, this method always creates a defensive copy of the input array,
-     * ensuring that modifications to the returned list do not affect the original array.</p>
-     *
-     * <p>If the input array is {@code null}, an empty list is returned.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] data = {1.0, 2.0, 3.0};
      * DoubleList list = DoubleList.copyOf(data);  // returns [1.0, 2.0, 3.0]
@@ -496,21 +232,18 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * DoubleList empty = DoubleList.copyOf(null);   // returns [] (empty)
      * }</pre>
      *
-     * @param a the array to be copied. Can be {@code null}.
-     * @return a new DoubleList containing a copy of the elements from the specified array,
-     *         or an empty list if the array is {@code null}
+     * @param a the array to copy, or {@code null} for an empty list
+     * @return a new list containing the copied elements
+     * @see #copyOf(double[], int, int)
      */
     public static DoubleList copyOf(final double[] a) {
         return of(N.clone(a));
     }
 
     /**
-     * Creates a new DoubleList that is a copy of the specified range within the given array.
+     * Returns an independent copy of the elements in {@code a} from {@code fromIndex}
+     * (inclusive) to {@code toIndex} (exclusive). This overload requires a non-null array.
      *
-     * <p>This method creates a defensive copy of the elements in the range [fromIndex, toIndex),
-     * ensuring that modifications to the returned list do not affect the original array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] data = {1.0, 2.0, 3.0, 4.0, 5.0};
      * DoubleList list = DoubleList.copyOf(data, 1, 4);   // returns [2.0, 3.0, 4.0]
@@ -519,12 +252,13 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * DoubleList.copyOf(data, 0, 6);                      // throws IndexOutOfBoundsException (6 > data.length)
      * }</pre>
      *
-     * @param a the array from which a range is to be copied.
-     * @param fromIndex the initial index of the range to be copied, inclusive.
-     * @param toIndex the final index of the range to be copied, exclusive.
-     * @return a new DoubleList containing a copy of the elements in the specified range
+     * @param a the array to copy from
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return a new list containing the selected elements in order
      * @throws IllegalArgumentException if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > a.length}
+     * @see #copyOf(double[])
      */
     public static DoubleList copyOf(final double[] a, final int fromIndex, final int toIndex) throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(a, cs.a);
@@ -533,10 +267,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Creates a new DoubleList with the specified element repeated a given number of times.
-     * This method is useful for initializing a list with a default value.
+     * Returns a new list containing {@code length} copies of {@code element}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.repeat(7.5, 3);   // returns [7.5, 7.5, 7.5]
      * DoubleList empty = DoubleList.repeat(7.5, 0);  // returns [] (empty)
@@ -544,34 +276,29 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * DoubleList.repeat(1.0, -1);                     // throws IllegalArgumentException
      * }</pre>
      *
-     * @param element the double value to be repeated
-     * @param length the number of times to repeat the element. Must be non-negative.
-     * @return a new DoubleList containing {@code length} copies of the specified element
-     * @throws IllegalArgumentException if {@code length} is negative.
+     * @param element the value to repeat
+     * @param length the number of copies
+     * @return a list of the requested length, empty if {@code length} is zero
+     * @throws IllegalArgumentException if {@code length} is negative
      */
     public static DoubleList repeat(final double element, final int length) throws IllegalArgumentException {
         return of(Array.repeat(element, length));
     }
 
     /**
-     * Creates a new DoubleList filled with random double values.
-     * Each element is a random double value between 0.0 (inclusive) and 1.0 (exclusive),
-     * generated by {@link java.util.concurrent.ThreadLocalRandom} (see below).
+     * Returns a list of random {@code double} values in {@code [0.0, 1.0)}.
      *
-     * <p><b>Usage Examples:</b></p>
+     * <p>Random values come from {@link ThreadLocalRandom#current()}. For applications
+     * that require unpredictable values, use {@link java.security.SecureRandom}.</p>
+     *
      * <pre>{@code
      * DoubleList list = DoubleList.random(5);   // returns 5 random doubles, e.g. [0.13, 0.87, ...]
      * list.size();                              // returns 5
      * DoubleList empty = DoubleList.random(0);  // returns [] (empty)
      * }</pre>
      *
-     * <p>Randomness comes from {@link java.util.concurrent.ThreadLocalRandom#current()}, the calling thread's
-     * generator, so concurrent callers do not contend. The values are <b>not</b> cryptographically secure;
-     * callers that need unpredictable values should use {@link java.security.SecureRandom} directly (for
-     * example, fill an array from it and wrap the array with {@code of(..)}).</p>
-     *
-     * @param length the number of random double values to generate. Must be non-negative.
-     * @return a new DoubleList containing {@code length} random double values
+     * @param length the number of values to generate
+     * @return a new list of {@code length} random values
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static DoubleList random(final int length) throws NegativeArraySizeException {
@@ -590,20 +317,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the underlying double array backing this list without creating a copy.
-     * This method provides direct access to the internal array for performance-critical operations.
+     * {@inheritDoc}
      *
-     * <p><b>Warning:</b> The returned array is the actual internal storage of this list.
-     * Modifications to the returned array will directly affect this list's contents.
-     * The array may be larger than the list size; only indices from 0 to size()-1 contain valid elements.</p>
-     *
-     * <p>This method is marked as {@code @Beta} and should be used with caution.</p>
-     *
-     * @return the internal double array backing this list
-     * @deprecated This method is deprecated because it exposes internal state and can lead to bugs.
-     *             Use {@link #toArray()} instead to get a safe copy of the list elements.
-     *             If you need the internal array for performance reasons and understand the risks,
-     *             consider using a custom implementation or wrapping this list appropriately.
+     * @deprecated Use {@link #toArray()} for an independent copy of the elements.
      */
     @Beta
     @Deprecated
@@ -613,9 +329,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the element at the specified position in this list.
+     * Returns the element at {@code index}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.get(0);  // returns 1.0
@@ -624,8 +339,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.get(3);   // throws IndexOutOfBoundsException
      * }</pre>
      *
-     * @param index the index of the element to return
-     * @return the element at the specified position in this list
+     * @param index the index of the element to read
+     * @return the element at the specified index
      * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      */
     public double get(final int index) throws IndexOutOfBoundsException {
@@ -635,9 +350,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Replaces the element at the specified position in this list with the specified element.
+     * Replaces the element at {@code index} and returns its previous value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * double old = list.set(1, 9.0);  // returns 2.0, list is now [1.0, 9.0, 3.0]
@@ -647,8 +361,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * }</pre>
      *
      * @param index the index of the element to replace
-     * @param e the element to be stored at the specified position
-     * @return the element previously at the specified position
+     * @param e the new value
+     * @return the previous value at the specified index
      * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      */
     public double set(final int index, final double e) throws IndexOutOfBoundsException {
@@ -662,14 +376,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Appends the specified element to the end of this list.
-     * The list will automatically grow if necessary to accommodate the new element.
+     * Appends an element to this list in amortized constant time.
+     * If the backing array is full, the list copies its elements into a larger array.
      *
-     * <p>This method runs in amortized constant time. If the internal array needs to be
-     * resized to accommodate the new element, all existing elements will be copied to
-     * a new, larger array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = new DoubleList();
      * list.add(1.0);         // list is now [1.0]
@@ -677,8 +386,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.add(Double.NaN);  // list is now [1.0, 2.0, NaN]
      * }</pre>
      *
-     * @param e the element to be appended to this list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to append
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(int, double)
      */
     public void add(final double e) throws OutOfMemoryError {
         ensureCapacity(size + 1);
@@ -687,14 +397,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Inserts the specified element at the specified position in this list.
-     * Shifts the element currently at that position (if any) and any subsequent
-     * elements to the right (adds one to their indices).
+     * Inserts an element at {@code index}, shifting subsequent elements one position to the right.
+     * An index of {@code size()} appends the element.
      *
-     * <p>This method runs in linear time in the worst case (when inserting at the beginning
-     * of the list), as it may need to shift all existing elements.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.add(1, 9.0);  // list is now [1.0, 9.0, 2.0, 3.0]
@@ -704,11 +409,11 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.add(99, 0.0);   // throws IndexOutOfBoundsException
      * }</pre>
      *
-     * @param index the index at which the specified element is to be inserted
-     * @param e the element to be inserted
-     * @throws IndexOutOfBoundsException if the index is out of range
-     *         ({@code index < 0 || index > size()})
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param index the insertion index, from zero through {@code size()}
+     * @param e the element to insert
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index > size()}
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(double)
      */
     public void add(final int index, final double e) throws IndexOutOfBoundsException, OutOfMemoryError {
         rangeCheckForAdd(index);
@@ -727,50 +432,25 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Appends all elements from the specified DoubleList to the end of this list.
-     * The elements are appended in the order they appear in the specified list.
+     * {@inheritDoc}
      *
-     * @param c the DoubleList containing elements to be added to this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if c was not empty)
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * list.addAll(DoubleList.of(2d, 1d));  // list is now [1.0, 2.0, 2.0, 1.0]
+     * }</pre>
      */
     @Override
     public boolean addAll(final DoubleList c) throws OutOfMemoryError {
-        if (N.isEmpty(c)) {
-            return false;
-        }
-
-        final int numNew = c.size();
-
-        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        ensureCapacity((int) newSizeLong);
-
-        N.copy(c.elementData, 0, elementData, size, numNew);
-
-        size += numNew;
-
-        return true;
+        return addAll(size, c);
     }
 
     /**
-     * Inserts all elements from the specified DoubleList into this list at the specified position.
-     * Shifts the element currently at that position (if any) and any subsequent elements to the right
-     * (increases their indices). The new elements will appear in this list in the order they appear
-     * in the specified list.
+     * {@inheritDoc}
      *
-     * @param index the index at which to insert the first element from the specified list
-     * @param c the DoubleList containing elements to be inserted into this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if c was not empty)
-     * @throws IndexOutOfBoundsException if the index is out of range (index &lt; 0 || index &gt; size())
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * list.addAll(1, DoubleList.of(2d, 1d));  // list is now [1.0, 2.0, 1.0, 2.0]
+     * }</pre>
      */
     @Override
     public boolean addAll(final int index, final DoubleList c) throws IndexOutOfBoundsException, OutOfMemoryError {
@@ -780,71 +460,30 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return false;
         }
 
-        final int numNew = c.size();
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int numMoved = size - index;
-
-        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
-        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
-        if (elementData.length < newSize) {
-            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
-
-            if (index > 0) {
-                N.copy(elementData, 0, newData, 0, index);
-            }
-
-            N.copy(c.elementData, 0, newData, index, numNew);
-
-            if (numMoved > 0) {
-                N.copy(elementData, index, newData, index + numNew, numMoved);
-            }
-
-            elementData = newData;
-        } else {
-            if (numMoved > 0) {
-                N.copy(elementData, index, elementData, index + numNew, numMoved);
-            }
-
-            N.copy(c.elementData, 0, elementData, index, numNew);
-        }
-
-        size = newSize;
-
+        replaceRangeInternal(index, index, c.elementData, c.size);
         return true;
     }
 
     /**
-     * Appends all elements from the specified array to the end of this list.
-     * The elements are appended in the order they appear in the array.
+     * {@inheritDoc}
      *
-     * @param a the array containing elements to be added to this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if the array was not empty)
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * list.addAll(new double[] {2d, 1d});  // list is now [1.0, 2.0, 2.0, 1.0]
+     * }</pre>
      */
     @Override
     public boolean addAll(final double[] a) throws OutOfMemoryError {
-        return addAll(size(), a);
+        return addAll(size, a);
     }
 
     /**
-     * Inserts all elements from the specified array into this list at the specified position.
-     * Shifts the element currently at that position (if any) and any subsequent elements to the right
-     * (increases their indices). The new elements will appear in this list in the order they appear
-     * in the array.
+     * {@inheritDoc}
      *
-     * @param index the index at which to insert the first element from the specified array
-     * @param a the array containing elements to be inserted into this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list changed as a result of the call (i.e., if the array was not empty)
-     * @throws IndexOutOfBoundsException if the index is out of range (index &lt; 0 || index &gt; size())
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * list.addAll(1, new double[] {2d, 1d});  // list is now [1.0, 2.0, 1.0, 2.0]
+     * }</pre>
      */
     @Override
     public boolean addAll(final int index, final double[] a) throws IndexOutOfBoundsException, OutOfMemoryError {
@@ -854,73 +493,24 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return false;
         }
 
-        final int numNew = a.length;
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int numMoved = size - index;
-
-        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
-        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
-        if (elementData.length < newSize) {
-            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
-
-            if (index > 0) {
-                N.copy(elementData, 0, newData, 0, index);
-            }
-
-            N.copy(a, 0, newData, index, numNew);
-
-            if (numMoved > 0) {
-                N.copy(elementData, index, newData, index + numNew, numMoved);
-            }
-
-            elementData = newData;
-        } else {
-            if (numMoved > 0) {
-                N.copy(elementData, index, elementData, index + numNew, numMoved);
-            }
-
-            N.copy(a, 0, elementData, index, numNew);
-        }
-
-        size = newSize;
-
+        replaceRangeInternal(index, index, a, a.length);
         return true;
     }
 
     /**
-     * @throws IndexOutOfBoundsException if {@code index < 0} or {@code index > size()}
-     */
-    private void rangeCheckForAdd(final int index) throws IndexOutOfBoundsException {
-        if (index > size || index < 0) {
-            throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
-        }
-    }
-
-    /**
-     * Removes the first occurrence of the specified element from this list, if it is present.
-     * If the list does not contain the element, it is unchanged. Elements are compared using
-     * {@code Double.compare} for accurate floating-point comparison.
+     * Removes the first occurrence of {@code e}, if present. Use {@link #removeAt(int)}
+     * to remove an element by index.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p>This method runs in linear time, as it may need to search through the entire list.</p>
-     *
-     * <p><b>Note:</b> This method removes by value. To remove by index, use {@link #removeAt(int)}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 2.0);
      * boolean removed = list.remove(2.0);    // returns true, list is now [1.0, 3.0, 2.0]
      * boolean notFound = list.remove(99.0);  // returns false, list unchanged
      * }</pre>
      *
-     * @param e the element to be removed from this list, if present
-     * @return {@code true} if this list contained the specified element (and it was removed);
-     *         {@code false} otherwise
+     * @param e the value to remove
+     * @return {@code true} if an occurrence was removed, {@code false} otherwise
+     * @see #removeAllOccurrences(double)
      */
     public boolean remove(final double e) {
         for (int i = 0; i < size; i++) {
@@ -936,19 +526,18 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes all occurrences of the specified element from this list.
-     * The list is compacted after removal, and all remaining elements maintain their relative order.
-     * Elements are compared using {@code Double.compare} for accurate floating-point comparison.
+     * Removes every occurrence of {@code e}, preserving the order of the remaining elements.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 2.0, 4.0, 2.0);
      * boolean removed = list.removeAllOccurrences(2.0);   // returns true, list is now [1.0, 3.0, 4.0]
      * boolean notFound = list.removeAllOccurrences(9.0);  // returns false, list unchanged
      * }</pre>
      *
-     * @param e the element to be removed from this list
-     * @return {@code true} if at least one occurrence was removed from the list
+     * @param e the value to remove
+     * @return {@code true} if any occurrences were removed, {@code false} otherwise
+     * @see #remove(double)
      */
     public boolean removeAllOccurrences(final double e) {
         int w = indexOf(e);
@@ -985,14 +574,17 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes from this list all of its elements that are contained in the specified DoubleList.
-     * This operation effectively performs a set difference, removing elements based on their values
-     * rather than their positions. If an element appears multiple times, all occurrences are removed.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * @param c the DoubleList containing elements to be removed from this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list was modified as a result of this operation
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
+     *
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * list.removeAll(DoubleList.of(1d));  // list is now [2.0]
+     * }</pre>
+     *
+     * @see #difference(DoubleList)
+     * @see #retainAll(DoubleList)
      */
     @Override
     public boolean removeAll(final DoubleList c) {
@@ -1004,14 +596,17 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes from this list all of its elements that are contained in the specified array.
-     * This operation effectively performs a set difference, removing elements based on their values
-     * rather than their positions. If an element appears multiple times, all occurrences are removed.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * @param a the array containing elements to be removed from this list.
-     *          If {@code null} or empty, this list remains unchanged
-     * @return {@code true} if this list was modified as a result of this operation
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
+     *
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * list.removeAll(new double[] {1d});  // list is now [2.0]
+     * }</pre>
+     *
+     * @see #difference(double[])
+     * @see #retainAll(double[])
      */
     @Override
     public boolean removeAll(final double[] a) {
@@ -1023,32 +618,29 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes all elements from this list that satisfy the given predicate.
-     * The elements are tested in order, and those for which the predicate returns {@code true} are removed.
-     * The relative order of retained elements is preserved.
+     * Removes all elements that satisfy {@code p}, preserving the order of the remaining elements.
+     * The predicate runs once per element in list order before any elements are moved.
+     * If it throws, this method leaves the list unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
+     * <p>The predicate must not modify the list. This method allocates a temporary bitmap
+     * only when more than 64 elements follow the first match.</p>
+     *
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, -2.0, 3.0, -4.0, 5.0);
      * boolean removed = list.removeIf(d -> d < 0);   // returns true, list is now [1.0, 3.0, 5.0]
      *
      * DoubleList list2 = DoubleList.of(1.0, 2.0, 3.0);
-     * boolean none = list2.removeIf(d -> d > 100);   // returns false, list unchanged
+     * boolean none = list2.removeIf(d -> d > 100);   // returns false, list2 unchanged
      * }</pre>
      *
-     * <p>The list is left unchanged if {@code p} throws: no element is moved until every
-     * {@code p.test(..)} call has returned. Nothing is allocated when no element matches.</p>
-     *
-     * @param p the predicate which returns {@code true} for elements to be removed.
-     * @return {@code true} if any elements were removed
-     * @throws IllegalArgumentException if {@code p} is {@code null}.
+     * @param p the predicate that selects elements to remove
+     * @return {@code true} if any elements were removed, {@code false} otherwise
+     * @throws IllegalArgumentException if {@code p} is {@code null}
+     * @see #replaceIf(DoublePredicate, double)
      */
     public boolean removeIf(final DoublePredicate p) throws IllegalArgumentException {
         N.checkArgNotNull(p, cs.p);
 
-        // Split into locate-then-compact so the list is left untouched if the predicate throws:
-        // no element is moved until every p.test(..) call has returned. Nothing is allocated
-        // unless at least one element matches, and the marker set costs one bit per element.
         int first = 0;
 
         while (first < size && !p.test(elementData[first])) {
@@ -1059,21 +651,38 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return false;
         }
 
-        // bit k of removed[] corresponds to element (first + k); bit 0 is the match just found
-        final long[] removed = new long[((size - first) >> 6) + 1];
-        removed[0] |= 1L;
-
-        for (int i = first + 1; i < size; i++) {
-            if (p.test(elementData[i])) {
-                removed[(i - first) >> 6] |= 1L << (i - first);
-            }
-        }
-
+        // The first match is already known. Only the suffix needs to be marked before compaction.
+        final int start = first + 1;
+        final int remaining = size - start;
         int w = first;
 
-        for (int i = first + 1; i < size; i++) {
-            if ((removed[(i - first) >> 6] & (1L << (i - first))) == 0) {
-                elementData[w++] = elementData[i];
+        if (remaining <= Long.SIZE) {
+            long kept = 0;
+
+            for (int i = 0; i < remaining; i++) {
+                if (!p.test(elementData[start + i])) {
+                    kept |= 1L << i;
+                }
+            }
+
+            // Visit set bits in encounter order. The write cursor stays behind every unread element.
+            while (kept != 0) {
+                elementData[w++] = elementData[start + Long.numberOfTrailingZeros(kept)];
+                kept &= kept - 1;
+            }
+        } else {
+            final long[] removed = new long[((remaining - 1) >>> 6) + 1];
+
+            for (int i = 0; i < remaining; i++) {
+                if (p.test(elementData[start + i])) {
+                    removed[i >>> 6] |= 1L << i;
+                }
+            }
+
+            for (int i = 0; i < remaining; i++) {
+                if ((removed[i >>> 6] & (1L << i)) == 0) {
+                    elementData[w++] = elementData[start + i];
+                }
             }
         }
 
@@ -1084,15 +693,14 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes duplicate elements from this list, keeping only the first occurrence of each value.
-     * The relative order of retained elements is preserved. This method is optimized to handle
-     * both sorted and unsorted lists efficiently.
+     * {@inheritDoc}
      *
-     * <p>Values are compared with {@code Double.compare()}, so {@code NaN} counts as a duplicate of {@code NaN}
-     * while {@code -0.0} is <i>not</i> a duplicate of {@code 0.0}; the sorted fast path and the
-     * hash-set path apply the same rule.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * @return {@code true} if any duplicates were removed from the list
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(Double.NaN, -0.0d, Double.NaN, 0.0d);
+     * list.removeDuplicates();  // list is now [NaN, -0.0, 0.0]
+     * }</pre>
      */
     @Override
     public boolean removeDuplicates() {
@@ -1133,18 +741,17 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Retains only the elements in this list that are contained in the specified DoubleList.
-     * In other words, removes from this list all elements that are not contained in the specified list.
-     * This operation effectively performs a set intersection based on element values.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * <p>If the specified list is {@code null} or empty, all elements are removed from this list (it is
-     * cleared), because no elements can be retained. This is the opposite of {@link #removeAll(DoubleList)},
-     * which leaves this list unchanged for a {@code null} or empty argument.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * @param c the DoubleList containing elements to be retained in this list.
-     *          If {@code null} or empty, all elements of this list are removed
-     * @return {@code true} if this list was modified as a result of this operation
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * list.retainAll(DoubleList.of(1d));  // list is now [1.0, 1.0]
+     * }</pre>
+     *
+     * @see #intersection(DoubleList)
+     * @see #removeAll(DoubleList)
      */
     @Override
     public boolean retainAll(final DoubleList c) {
@@ -1158,18 +765,17 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Retains only the elements in this list that are contained in the specified array.
-     * In other words, removes from this list all elements that are not contained in the specified array.
-     * This operation effectively performs a set intersection based on element values.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * <p>If the specified array is {@code null} or empty, all elements are removed from this list (it is
-     * cleared), because no elements can be retained. This is the opposite of {@link #removeAll(double[])},
-     * which leaves this list unchanged for a {@code null} or empty argument.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * @param a the array containing elements to be retained in this list.
-     *          If {@code null} or empty, all elements of this list are removed
-     * @return {@code true} if this list was modified as a result of this operation
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * list.retainAll(new double[] {1d});  // list is now [1.0, 1.0]
+     * }</pre>
+     *
+     * @see #intersection(double[])
+     * @see #removeAll(double[])
      */
     @Override
     public boolean retainAll(final double[] a) {
@@ -1182,11 +788,18 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         return retainAll(DoubleList.of(a));
     }
 
+    // Check whether the shorter list is a prefix of the longer one. Two views of
+    // the same array always qualify because both start at index zero.
+    private boolean prefixMatches(final DoubleList other) {
+        final int length = Math.min(size, other.size);
+        return elementData == other.elementData || Arrays.equals(elementData, 0, length, other.elementData, 0, length);
+    }
+
     /**
-     * Performs a batch removal operation based on the specified collection and complement flag.
+     * Filters this list in place using membership in {@code c}, preserving the order of the retained elements.
      *
-     * @param c the collection of elements to check against
-     * @param complement if {@code true}, retain elements in c; if {@code false}, remove elements in c
+     * @param c the list of values to test for membership
+     * @param complement {@code true} to keep matches, {@code false} to remove matches
      * @return the number of elements removed
      */
     private int batchRemove(final DoubleList c, final boolean complement) {
@@ -1194,7 +807,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return 0;
         }
 
-        if (this == c) {
+        if (size <= c.size && prefixMatches(c)) {
             if (complement) {
                 return 0;
             }
@@ -1288,12 +901,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes and returns the element at the specified index.
+     * Removes and returns the element at {@code index}, shifting subsequent elements
+     * one position to the left. Use {@link #remove(double)} to remove an element by value.
      *
-     * <p>This is the preferred index-based removal method.
-     * Unlike {@link #remove(double)}, this method removes by index, not by value.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * double removed = list.removeAt(1);  // returns 2.0, list is now [1.0, 3.0]
@@ -1302,12 +912,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.removeAt(5);                    // throws IndexOutOfBoundsException
      * }</pre>
      *
-     * <p><b>Note:</b> this single-index form returns the removed {@code double} value; the multi-index
-     * {@link #removeAllAt(int...)} form removes several elements in place and returns {@code void}.</p>
-     *
      * @param index the index of the element to remove
      * @return the removed element
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index >= size()})
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      * @see #removeAllAt(int...)
      */
     public double removeAt(final int index) throws IndexOutOfBoundsException {
@@ -1321,16 +928,13 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes all elements at the specified indices from this list.
-     * The indices array is processed to handle removal correctly even for duplicate or unordered indices.
-     * After removal, remaining elements are shifted to fill gaps, maintaining their relative order.
+     * {@inheritDoc}
      *
-     * <p><b>Note:</b> this multi-index form removes several elements in place and returns {@code void}; the
-     * single-index {@link #removeAt(int)} form returns the removed {@code double} value.</p>
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.removeAllAt(3, 1, 1);  // list is now [1.0, 3.0]
+     * }</pre>
      *
-     * @param indices the indices of elements to be removed. If {@code null} or empty, this list remains unchanged.
-     *                May be unordered and may contain duplicates.
-     * @throws IndexOutOfBoundsException if any index is out of range ({@code index < 0 || index >= size()})
      * @see #removeAt(int)
      */
     @Override
@@ -1345,13 +949,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes a range of elements from this list.
-     * The range to be removed extends from fromIndex (inclusive) to toIndex (exclusive).
-     * Shifts any subsequent elements to the left to fill the gap.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index of the range to be removed (inclusive)
-     * @param toIndex the ending index of the range to be removed (exclusive)
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.removeRange(1, 3);  // list is now [1.0, 4.0]
+     * }</pre>
      */
     @Override
     public void removeRange(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -1374,24 +977,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Moves a range of elements within this list to a new position.
-     * The elements from fromIndex (inclusive) to toIndex (exclusive) are moved
-     * so that the element originally at fromIndex will be at newPositionAfterMove.
-     * Other elements are shifted as necessary to accommodate the move.
+     * {@inheritDoc}
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list = DoubleList.of(0, 1, 2, 3, 4, 5);
-     * list.moveRange(1, 3, 3);   // Moves elements [1, 2] to position starting at index 3
-     * // Result: [0, 3, 4, 1, 2, 5]
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.moveRange(0, 2, 2);  // list is now [3.0, 4.0, 1.0, 2.0]
      * }</pre>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to be moved
-     * @param toIndex the ending index (exclusive) of the range to be moved
-     * @param newPositionAfterMove the zero-based index where the first element of the range will be placed after the move;
-     *      must be between 0 and {@code size() - (toIndex - fromIndex)}, inclusive.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()},
-     *         or if {@code newPositionAfterMove < 0} or {@code newPositionAfterMove > size() - (toIndex - fromIndex)}
      */
     @Override
     public void moveRange(final int fromIndex, final int toIndex, final int newPositionAfterMove) throws IndexOutOfBoundsException {
@@ -1401,146 +992,83 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Replaces a range of elements in this list with elements from the specified DoubleList.
-     * The range to be replaced extends from fromIndex (inclusive) to toIndex (exclusive).
-     * The size of the list may change if the replacement has a different number of elements
-     * than the range being replaced.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index of the range to be replaced (inclusive)
-     * @param toIndex the ending index of the range to be replaced (exclusive)
-     * @param replacement the DoubleList whose elements will replace the specified range.
-     *                    If {@code null} or empty, the range is simply removed (no elements are inserted)
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws OutOfMemoryError if the resulting size would exceed the maximum supported array size
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.replaceRange(1, 3, DoubleList.of(1d));  // list is now [1.0, 1.0, 4.0]
+     * }</pre>
      */
     @Override
     public void replaceRange(final int fromIndex, final int toIndex, final DoubleList replacement) throws IndexOutOfBoundsException, OutOfMemoryError {
-        N.checkFromToIndex(fromIndex, toIndex, size());
-
         if (N.isEmpty(replacement)) {
             removeRange(fromIndex, toIndex);
             return;
         }
 
-        final int size = this.size;//NOSONAR
-        // Use long arithmetic to prevent integer overflow
-        final long newSizeLong = (long) size - (long) (toIndex - fromIndex) + replacement.size();
-
-        if (newSizeLong < 0 || newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int replacementSize = replacement.size();
-
-        if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
-            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
-
-            if (fromIndex > 0) {
-                N.copy(elementData, 0, newData, 0, fromIndex);
-            }
-
-            N.copy(replacement.elementData, 0, newData, fromIndex, replacementSize);
-
-            if (toIndex < size) {
-                N.copy(elementData, toIndex, newData, fromIndex + replacementSize, size - toIndex);
-            }
-
-            elementData = newData;
-        } else {
-            if (toIndex - fromIndex != replacementSize && toIndex != size) {
-                N.copy(elementData, toIndex, elementData, fromIndex + replacementSize, size - toIndex);
-            }
-
-            N.copy(replacement.elementData, 0, elementData, fromIndex, replacementSize);
-
-            if (newSize < size) {
-                N.fill(elementData, newSize, size, 0D);
-            }
-        }
-
-        this.size = newSize;
+        checkFromToIndex(fromIndex, toIndex);
+        replaceRangeInternal(fromIndex, toIndex, replacement.elementData, replacement.size);
     }
 
     /**
-     * Replaces a range of elements in this list with elements from the specified array.
-     * The range to be replaced extends from fromIndex (inclusive) to toIndex (exclusive).
-     * The size of the list may change if the replacement array has a different number of elements
-     * than the range being replaced.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index of the range to be replaced (inclusive)
-     * @param toIndex the ending index of the range to be replaced (exclusive)
-     * @param replacement the array whose elements will replace the specified range.
-     *                    If {@code null} or empty, the range is simply removed (no elements are inserted)
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws OutOfMemoryError if the resulting size would exceed the maximum supported array size
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.replaceRange(1, 3, new double[] {1d});  // list is now [1.0, 1.0, 4.0]
+     * }</pre>
      */
     @Override
     public void replaceRange(final int fromIndex, final int toIndex, final double[] replacement) throws IndexOutOfBoundsException, OutOfMemoryError {
-        N.checkFromToIndex(fromIndex, toIndex, size());
-
         if (N.isEmpty(replacement)) {
             removeRange(fromIndex, toIndex);
             return;
         }
 
-        final int size = this.size;//NOSONAR
-        // Use long arithmetic to prevent integer overflow
-        final long newSizeLong = (long) size - (long) (toIndex - fromIndex) + replacement.length;
+        checkFromToIndex(fromIndex, toIndex);
+        replaceRangeInternal(fromIndex, toIndex, replacement, replacement.length);
+    }
 
-        if (newSizeLong < 0 || newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+    private void replaceRangeInternal(final int fromIndex, final int toIndex, final double[] replacement, final int replacementSize) {
+        final int newSize = checkedCapacity((long) size - (toIndex - fromIndex) + replacementSize);
+        final double[] dest = newSize > elementData.length ? new double[calNewCapacity(newSize, elementData.length)] : elementData;
+
+        if (dest != elementData && fromIndex > 0) {
+            System.arraycopy(elementData, 0, dest, 0, fromIndex);
         }
 
-        final int newSize = (int) newSizeLong;
-
-        if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
-            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
-
-            if (fromIndex > 0) {
-                N.copy(elementData, 0, newData, 0, fromIndex);
-            }
-
-            N.copy(replacement, 0, newData, fromIndex, replacement.length);
-
-            if (toIndex < size) {
-                N.copy(elementData, toIndex, newData, fromIndex + replacement.length, size - toIndex);
-            }
-
-            elementData = newData;
-        } else {
-            if (toIndex - fromIndex != replacement.length && toIndex != size) {
-                N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-            }
-
-            N.copy(replacement, 0, elementData, fromIndex, replacement.length);
-
-            if (newSize < size) {
-                N.fill(elementData, newSize, size, 0D);
-            }
+        // Move the suffix first. Its destination starts beyond the replacement's source prefix
+        // even for a self-insertion or another list sharing this array.
+        if (toIndex < size && (dest != elementData || newSize != size)) {
+            System.arraycopy(elementData, toIndex, dest, fromIndex + replacementSize, size - toIndex);
         }
 
-        this.size = newSize;
+        System.arraycopy(replacement, 0, dest, fromIndex, replacementSize);
+
+        if (newSize < size) {
+            N.fill(dest, newSize, size, 0d);
+        }
+
+        elementData = dest;
+        size = newSize;
     }
 
     /**
-     * Replaces all occurrences of a specified value with a new value throughout the list.
-     * Values are compared using {@code Double.compare} for accurate floating-point comparison.
+     * Replaces every occurrence of {@code oldVal} with {@code newVal}.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 1.0, 3.0, 1.0);
      * int count = list.replaceAll(1.0, 9.0);   // returns 3, list is now [9.0, 2.0, 9.0, 3.0, 9.0]
      *
      * DoubleList list2 = DoubleList.of(1.0, 2.0, 3.0);
-     * int none = list2.replaceAll(99.0, 0.0);  // returns 0, list unchanged
+     * int none = list2.replaceAll(99.0, 0.0);  // returns 0, list2 unchanged
      * }</pre>
      *
-     * @param oldVal the value to be replaced
-     * @param newVal the value to replace oldVal
-     * @return the number of elements that were replaced
+     * @param oldVal the value to find
+     * @param newVal the replacement value
+     * @return the number of matches, even if the old and new values compare equal
+     * @see #replaceIf(DoublePredicate, double)
      */
     public int replaceAll(final double oldVal, final double newVal) {
         if (size() == 0) {
@@ -1567,22 +1095,17 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Replaces each element of this list with the result of applying the specified operator to that element.
-     * The operator is applied to each element in order from index 0 to size-1.
+     * Replaces each element with the result of applying {@code operator} to it in list order.
+     * If the operator throws, earlier replacements remain in the list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.replaceAll(d -> d * 2);  // list is now [2.0, 4.0, 6.0]
      * list.replaceAll(d -> d + 1);  // list is now [3.0, 5.0, 7.0]
      * }</pre>
      *
-     * <p>Elements are written as they are visited, so if {@code operator} throws, the elements already visited
-     * keep their new values and the remaining elements are unchanged. Contrast {@link #removeIf(DoublePredicate)},
-     * which leaves the list untouched when its predicate throws.</p>
-     *
-     * @param operator the operator to apply to each element.
-     * @throws IllegalArgumentException if {@code operator} is {@code null}.
+     * @param operator the function applied to each element
+     * @throws IllegalArgumentException if {@code operator} is {@code null}
      */
     public void replaceAll(final DoubleUnaryOperator operator) throws IllegalArgumentException {
         N.checkArgNotNull(operator, cs.operator);
@@ -1593,27 +1116,25 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Replaces all elements that satisfy the given predicate with the specified new value.
-     * Elements are tested with the predicate in order, and those for which it returns {@code true}
-     * are replaced with newValue.
+     * Replaces each element that satisfies {@code predicate} with {@code newValue}.
+     * Elements are tested and replaced in list order. If the predicate throws, earlier
+     * replacements remain in the list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, -2.0, 3.0, -4.0);
      * boolean changed = list.replaceIf(d -> d < 0, 0.0);   // returns true, list is now [1.0, 0.0, 3.0, 0.0]
      *
      * DoubleList list2 = DoubleList.of(1.0, 2.0, 3.0);
-     * boolean none = list2.replaceIf(d -> d > 100, 0.0);   // returns false, list unchanged
+     * boolean none = list2.replaceIf(d -> d > 100, 0.0);   // returns false, list2 unchanged
      * }</pre>
      *
-     * <p>Elements are written as they are visited, so if {@code predicate} throws, the elements already visited
-     * keep their new values and the remaining elements are unchanged. Contrast {@link #removeIf(DoublePredicate)},
-     * which leaves the list untouched when its predicate throws.</p>
-     *
-     * @param predicate the predicate to test elements.
-     * @param newValue the value to replace matching elements with
-     * @return {@code true} if at least one element was replaced
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate that selects elements to replace
+     * @param newValue the replacement value
+     * @return {@code true} if any element matched, even if its value was already {@code newValue},
+     *         {@code false} otherwise
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @see #removeIf(DoublePredicate)
+     * @see #replaceAll(double, double)
      */
     public boolean replaceIf(final DoublePredicate predicate, final double newValue) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -1632,10 +1153,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Replaces all elements in this list with the specified value.
-     * After this operation, every element in the list will have the same value.
+     * Replaces every element in this list with {@code value} without changing the size.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.fill(0.0);   // list is now [0.0, 0.0, 0.0]
@@ -1644,17 +1163,17 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * empty.fill(5.0);  // empty stays [] (no elements to fill)
      * }</pre>
      *
-     * @param value the value to fill the list with
+     * @param value the value to store
+     * @see #fill(int, int, double)
      */
     public void fill(final double value) {
         fill(0, size(), value);
     }
 
     /**
-     * Replaces elements in the specified range with the specified value.
-     * The range extends from fromIndex (inclusive) to toIndex (exclusive).
+     * Replaces every element in {@code [fromIndex, toIndex)} with {@code value}.
+     * Elements outside the range are unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 4.0, 5.0);
      * list.fill(1, 4, 0.0);    // list is now [1.0, 0.0, 0.0, 0.0, 5.0]
@@ -1662,10 +1181,11 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.fill(0, 10, 9.0);   // throws IndexOutOfBoundsException (10 > size())
      * }</pre>
      *
-     * @param fromIndex the starting index of the range to fill (inclusive)
-     * @param toIndex the ending index of the range to fill (exclusive)
-     * @param value the value to fill the range with
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @param value the value to store
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #fill(double)
      */
     public void fill(final int fromIndex, final int toIndex, final double value) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -1674,14 +1194,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns {@code true} if this list contains the specified element.
-     * More formally, returns {@code true} if and only if this list contains
-     * at least one element {@code e} such that {@code Double.compare(e, valueToFind) == 0}.
-     * This comparison method correctly handles NaN and signed zero values.
+     * Returns {@code true} if this list contains {@code valueToFind}.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p>This method performs a linear search through the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.contains(2.0);  // returns true
@@ -1691,62 +1206,63 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * withNaN.contains(Double.NaN);   // returns true (Double.compare treats NaN as equal to NaN)
      * }</pre>
      *
-     * @param valueToFind the element whose presence in this list is to be tested
-     * @return {@code true} if this list contains the specified element, {@code false} otherwise
+     * @param valueToFind the value to search for
+     * @return {@code true} if the value occurs at least once, {@code false} otherwise
+     * @see #indexOf(double)
      */
     public boolean contains(final double valueToFind) {
         return indexOf(valueToFind) >= 0;
     }
 
     /**
-     * Checks if this list contains any element from the specified DoubleList.
-     * Returns {@code true} if there is at least one element that appears in both lists.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * @param c the DoubleList to check for common elements.
-     *          If {@code null} or empty, {@code false} is returned
-     * @return {@code true} if this list contains any element from the specified list
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
+     *
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 1d);
+     * list.containsAny(DoubleList.of(2d, 1d));  // true
+     * }</pre>
+     *
+     * @see #disjoint(DoubleList)
      */
     @Override
     public boolean containsAny(final DoubleList c) {
-        if (isEmpty() || N.isEmpty(c)) {
-            return false;
-        }
-
         return !disjoint(c);
     }
 
     /**
-     * Checks if this list contains any element from the specified array.
-     * Returns {@code true} if there is at least one element that appears in both this list and the array.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * @param a the array to check for common elements.
-     *          If {@code null} or empty, {@code false} is returned
-     * @return {@code true} if this list contains any element from the specified array
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
+     *
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 1d);
+     * list.containsAny(new double[] {2d, 1d});  // true
+     * }</pre>
+     *
+     * @see #disjoint(double[])
      */
     @Override
     public boolean containsAny(final double[] a) {
-        if (isEmpty() || N.isEmpty(a)) {
-            return false;
-        }
-
         return !disjoint(a);
     }
 
     /**
-     * Checks if this list contains all elements from the specified DoubleList.
-     * Returns {@code true} only if every element in the specified list is also present in this list.
-     * The frequency of elements is not considered; only presence is checked.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * @param c the DoubleList to check for containment.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list contains all elements from the specified list
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
+     *
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * list.containsAll(DoubleList.of(1d, 1d));  // true
+     * }</pre>
+     *
+     * @see #containsAny(DoubleList)
      */
     @Override
     public boolean containsAll(final DoubleList c) {
-        if (N.isEmpty(c) || c == this) {
+        if (N.isEmpty(c) || (size >= c.size && prefixMatches(c))) {
             return true;
         } else if (isEmpty()) {
             return false;
@@ -1793,14 +1309,16 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Checks if this list contains all elements from the specified array.
-     * Returns {@code true} only if every element in the specified array is also present in this list.
-     * The frequency of elements is not considered; only presence is checked.
-     * The comparison is done using {@code Double.compare} to handle NaN values correctly.
+     * {@inheritDoc}
      *
-     * @param a the array to check for containment.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list contains all elements from the specified array
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
+     *
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * list.containsAll(new double[] {1d, 1d});  // true
+     * }</pre>
+     *
+     * @see #containsAny(double[])
      */
     @Override
     public boolean containsAll(final double[] a) {
@@ -1814,15 +1332,16 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Checks if this list and the specified DoubleList have no elements in common.
-     * Returns {@code true} if the two lists are disjoint (i.e., have no common elements).
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * @param c the DoubleList to check for disjointness.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list and the specified list have no elements in common
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 1d);
+     * list.disjoint(DoubleList.of(2d));  // true
+     * }</pre>
+     *
+     * @see #containsAny(DoubleList)
      */
     @Override
     public boolean disjoint(final DoubleList c) {
@@ -1830,7 +1349,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return true;
         }
 
-        if (c == this) {
+        if (Double.compare(elementData[0], c.elementData[0]) == 0) {
             return false;
         }
 
@@ -1862,15 +1381,16 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Checks if this list and the specified array have no elements in common.
-     * Returns {@code true} if the list and array are disjoint (i.e., have no common elements).
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * @param b the array to check for disjointness.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list and the specified array have no elements in common
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 1d);
+     * list.disjoint(new double[] {2d});  // true
+     * }</pre>
+     *
+     * @see #containsAny(double[])
      */
     @Override
     public boolean disjoint(final double[] b) {
@@ -1881,31 +1401,59 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         return disjoint(of(b));
     }
 
+    // When this list is smaller, count only its elements. The counts left after scanning b
+    // belong to the LAST occurrences of each value because matches consume the earliest ones.
+    // Filling from the end preserves encounter order without a second map of matched counts.
+    private DoubleList selectOccurrences(final DoubleList b, final boolean keepMatches) {
+        final LongList.LongCountMap remaining = new LongList.LongCountMap(Math.min(64, size));
+
+        for (int i = 0; i < size; i++) {
+            remaining.increment(Double.doubleToLongBits(elementData[i]));
+        }
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            if (remaining.decrementIfPositive(Double.doubleToLongBits(b.elementData[i])) && remaining.totalCount() == 0) {
+                return keepMatches ? copy() : new DoubleList();
+            }
+        }
+
+        final int unmatched = (int) remaining.totalCount();
+
+        if (unmatched == size) {
+            return keepMatches ? new DoubleList() : copy();
+        }
+
+        final double[] result = new double[keepMatches ? size - unmatched : unmatched];
+        int write = result.length;
+
+        for (int i = size; write > 0;) {
+            if (write == i) {
+                // Every element left in the prefix belongs to the result.
+                System.arraycopy(elementData, 0, result, 0, i);
+                break;
+            }
+
+            final double value = elementData[--i];
+            final boolean isUnmatched = remaining.decrementIfPositive(Double.doubleToLongBits(value));
+
+            if (isUnmatched != keepMatches) {
+                result[--write] = value;
+            }
+        }
+
+        return of(result);
+    }
+
     /**
-     * Returns a new list containing elements that are present in both this list and the specified list.
-     * For elements that appear multiple times, the intersection contains the minimum number of occurrences
-     * present in both lists. The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list1 = DoubleList.of(1.0, 1.0, 2.0, 3.0);
-     * DoubleList list2 = DoubleList.of(1.0, 2.0, 2.0, 4.0);
-     * DoubleList result = list1.intersection(list2);   // result will be [1.0, 2.0]
-     * // One occurrence of '1.0' (minimum count in both lists) and one occurrence of '2.0'
-     *
-     * DoubleList list3 = DoubleList.of(5.0, 5.0, 6.0);
-     * DoubleList list4 = DoubleList.of(5.0, 7.0);
-     * DoubleList result2 = list3.intersection(list4);   // result will be [5.0]
-     * // One occurrence of '5.0' (minimum count in both lists)
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * DoubleList result = list.intersection(DoubleList.of(2d, 1d));  // [1.0, 2.0]
      * }</pre>
      *
-     * @param b the list to find common elements with this list
-     * @return a new DoubleList containing elements present in both this list and the specified list,
-     *         considering the minimum number of occurrences in either list.
-     *         Returns an empty list if the specified list is {@code null} or empty, or if this list is empty.
      * @see #intersection(double[])
      * @see #difference(DoubleList)
      * @see #symmetricDifference(DoubleList)
@@ -1917,53 +1465,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return new DoubleList();
         }
 
-        if (b == this) {
-            return copy();
+        if (prefixMatches(b)) {
+            return copy(0, Math.min(size, b.size));
         }
 
         if (size < b.size) {
-            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
-            final LongList.LongCountMap remaining = new LongList.LongCountMap(Math.min(64, size));
-
-            for (int i = 0; i < size; i++) {
-                remaining.increment(Double.doubleToLongBits(elementData[i]));
-            }
-
-            final LongList.LongCountMap matched = new LongList.LongCountMap(remaining.distinctSize());
-
-            for (int i = 0, len = b.size; i < len; i++) {
-                final long bits = Double.doubleToLongBits(b.elementData[i]);
-
-                if (remaining.decrementIfPositive(bits)) {
-                    matched.increment(bits);
-
-                    if (remaining.totalCount() == 0) {
-                        return copy();
-                    }
-                }
-            }
-
-            final int matchedCount = (int) matched.totalCount();
-
-            if (matchedCount == 0) {
-                return new DoubleList();
-            }
-
-            final DoubleList c = new DoubleList(matchedCount);
-
-            for (int i = 0, len = size; i < len; i++) {
-                final double v = elementData[i];
-
-                if (matched.decrementIfPositive(Double.doubleToLongBits(v))) {
-                    c.add(v);
-
-                    if (matched.totalCount() == 0) {
-                        break;
-                    }
-                }
-            }
-
-            return c;
+            return selectOccurrences(b, true);
         }
 
         final LongList.LongCountMap bOccurrences = new LongList.LongCountMap(Math.min(64, b.size));
@@ -1990,30 +1497,15 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a new list containing elements that are present in both this list and the specified array.
-     * For elements that appear multiple times, the intersection contains the minimum number of occurrences
-     * present in both sources. The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list1 = DoubleList.of(1.0, 1.0, 2.0, 3.0);
-     * double[] array = new double[] {1.0, 2.0, 2.0, 4.0};
-     * DoubleList result = list1.intersection(array);   // result will be [1.0, 2.0]
-     * // One occurrence of '1.0' (minimum count in both sources) and one occurrence of '2.0'
-     *
-     * DoubleList list2 = DoubleList.of(5.0, 5.0, 6.0);
-     * double[] array2 = new double[] {5.0, 7.0};
-     * DoubleList result2 = list2.intersection(array2);   // result will be [5.0]
-     * // One occurrence of '5.0' (minimum count in both sources)
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * DoubleList result = list.intersection(new double[] {2d, 1d});  // [1.0, 2.0]
      * }</pre>
      *
-     * @param b the array to find common elements with this list
-     * @return a new DoubleList containing elements present in both this list and the specified array,
-     *         considering the minimum number of occurrences in either source.
-     *         Returns an empty list if the array is {@code null} or empty.
      * @see #intersection(DoubleList)
      * @see #difference(double[])
      * @see #symmetricDifference(double[])
@@ -2033,159 +1525,38 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a new list with the elements in this list but not in the specified list {@code b},
-     * considering the number of occurrences of each element. If an element appears n times in this list
-     * and m times in the specified list, the result will contain (n - m) occurrences of that element
-     * (or zero if m &gt;= n). The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list1 = DoubleList.of(1.0, 1.0, 2.0, 3.0);
-     * DoubleList list2 = DoubleList.of(1.0, 4.0);
-     * DoubleList result = list1.difference(list2);   // result will be [1.0, 2.0, 3.0]
-     * // One '1.0' remains because list1 has two occurrences and list2 has one
-     *
-     * DoubleList list3 = DoubleList.of(5.0, 6.0);
-     * DoubleList list4 = DoubleList.of(5.0, 5.0, 6.0);
-     * DoubleList result2 = list3.difference(list4);   // result will be [] (empty)
-     * // No elements remain because list4 has at least as many occurrences of each value as list3
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * DoubleList result = list.difference(DoubleList.of(1d));  // [2.0, 1.0]
      * }</pre>
      *
-     * @param b the list to compare against this list
-     * @return a new DoubleList containing the elements that are present in this list but not in the specified list,
-     *         considering the number of occurrences.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty.
      * @see #difference(double[])
-     * @see #symmetricDifference(DoubleList)
      * @see #intersection(DoubleList)
+     * @see #symmetricDifference(DoubleList)
      * @see N#difference(double[], double[])
      */
     @Override
     public DoubleList difference(final DoubleList b) {
-        if (isEmpty()) {
-            return new DoubleList();
-        }
-
-        if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
-        }
-
-        if (b == this) {
-            return new DoubleList();
-        }
-
-        if (size < b.size) {
-            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
-            final LongList.LongCountMap remaining = new LongList.LongCountMap(Math.min(64, size));
-
-            for (int i = 0; i < size; i++) {
-                remaining.increment(Double.doubleToLongBits(elementData[i]));
-            }
-
-            final LongList.LongCountMap cancelled = new LongList.LongCountMap(remaining.distinctSize());
-
-            for (int i = 0, len = b.size; i < len; i++) {
-                final long bits = Double.doubleToLongBits(b.elementData[i]);
-
-                if (remaining.decrementIfPositive(bits)) {
-                    cancelled.increment(bits);
-
-                    if (remaining.totalCount() == 0) {
-                        return new DoubleList();
-                    }
-                }
-            }
-
-            final int cancelledCount = (int) cancelled.totalCount();
-
-            if (cancelledCount == 0) {
-                return copy();
-            }
-
-            final DoubleList c = new DoubleList(size - cancelledCount);
-
-            for (int i = 0, len = size; i < len; i++) {
-                final double v = elementData[i];
-
-                if (!cancelled.decrementIfPositive(Double.doubleToLongBits(v))) {
-                    c.add(v);
-                } else if (cancelled.totalCount() == 0) {
-                    final int tailLen = len - i - 1;
-
-                    if (tailLen > 0) {
-                        c.ensureCapacity(c.size + tailLen);
-                        N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
-                        c.size += tailLen;
-                    }
-
-                    break;
-                }
-            }
-
-            return c;
-        }
-
-        final LongList.LongCountMap bOccurrences = new LongList.LongCountMap(Math.min(64, b.size));
-
-        for (int i = 0, len = b.size; i < len; i++) {
-            bOccurrences.increment(Double.doubleToLongBits(b.elementData[i]));
-        }
-
-        final DoubleList c = new DoubleList(N.min(size(), N.max(9, size() - b.size())));
-
-        for (int i = 0, len = size(); i < len; i++) {
-            final double v = elementData[i];
-
-            if (!bOccurrences.decrementIfPositive(Double.doubleToLongBits(v))) {
-                c.add(v);
-            } else if (bOccurrences.totalCount() == 0) {
-                final int tailLen = len - i - 1;
-
-                if (tailLen > 0) {
-                    c.ensureCapacity(c.size + tailLen);
-                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
-                    c.size += tailLen;
-                }
-
-                break;
-            }
-        }
-
-        return c;
+        return difference(b, false);
     }
 
     /**
-     * Returns a new list with the elements in this list but not in the specified array {@code b},
-     * considering the number of occurrences of each element. If an element appears n times in this list
-     * and m times in the specified array, the result will contain (n - m) occurrences of that element
-     * (or zero if m &gt;= n). The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list1 = DoubleList.of(1.0, 1.0, 2.0, 3.0);
-     * double[] array = new double[] {1.0, 4.0};
-     * DoubleList result = list1.difference(array);   // result will be [1.0, 2.0, 3.0]
-     * // One '1.0' remains because list1 has two occurrences and array has one
-     *
-     * DoubleList list2 = DoubleList.of(5.0, 6.0);
-     * double[] array2 = new double[] {5.0, 5.0, 6.0};
-     * DoubleList result2 = list2.difference(array2);   // result will be [] (empty)
-     * // No elements remain because array2 has at least as many occurrences of each value as list2
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * DoubleList result = list.difference(new double[] {1d});  // [2.0, 1.0]
      * }</pre>
      *
-     * @param b the array to compare against this list
-     * @return a new DoubleList containing the elements that are present in this list but not in the specified array,
-     *         considering the number of occurrences.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty.
      * @see #difference(DoubleList)
-     * @see #symmetricDifference(double[])
      * @see #intersection(double[])
+     * @see #symmetricDifference(double[])
      * @see N#difference(double[], double[])
      */
     @Override
@@ -2195,245 +1566,157 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         }
 
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         }
 
         return difference(of(b));
     }
 
     /**
-     * Returns a new DoubleList containing elements that are present in either this list or the specified list,
-     * after cancelling matching occurrences. This is the multiset symmetric difference operation.
-     * For elements that appear multiple times, the symmetric difference contains the absolute difference
-     * in occurrences between the two lists.
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list1 = DoubleList.of(1.0, 1.0, 2.0, 3.0);
-     * DoubleList list2 = DoubleList.of(2.0, 3.0, 3.0, 4.0);
-     * DoubleList result = list1.symmetricDifference(list2);
-     * // result will contain: [1.0, 1.0, 3.0, 4.0]
-     * // Elements explanation:
-     * // - 1.0 appears twice in list1 and zero times in list2, so both occurrences remain
-     * // - 2.0 appears once in each list, so it's removed from the result
-     * // - 3.0 appears once in list1 and twice in list2, so one occurrence remains
-     * // - 4.0 appears only in list2, so it remains in the result
+     * DoubleList list = DoubleList.of(1d);
+     * DoubleList result = list.symmetricDifference(DoubleList.of(1d, 2d, 1d));  // [1.0, 2.0]
      * }</pre>
      *
-     * <p><b>Ordering of the second operand's contributions.</b> Occurrences of equal values are
-     * interchangeable, so when a value survives {@code n} times, those {@code n} occurrences are taken from
-     * that value's <i>earliest</i> positions in the second operand and emitted in index order. This suffix of
-     * the result is a subsequence of the second operand by value. The complete result also includes the
-     * first operand's unmatched occurrences and is not necessarily equal to
-     * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code DoubleList.of(2d).symmetricDifference(DoubleList.of(2d, 1d, 2d))}
-     * returns {@code [2.0, 1.0]}, whereas concatenating the two differences would give {@code [1.0, 2.0]};
-     * both contain the same elements.</p>
-     *
-     * @param b the list to compare with this list for symmetric difference
-     * @return a new DoubleList containing elements that are present in either this list or the specified list,
-     *         but not in both, considering the number of occurrences.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
-     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
+     * @throws OutOfMemoryError {@inheritDoc}
      * @see #symmetricDifference(double[])
-     * @see #difference(DoubleList)
      * @see #intersection(DoubleList)
+     * @see #difference(DoubleList)
      * @see N#symmetricDifference(double[], double[])
      */
     @Override
     public DoubleList symmetricDifference(final DoubleList b) {
+        return difference(b, true);
+    }
+
+    private DoubleList difference(final DoubleList b, final boolean symmetric) {
         if (N.isEmpty(b)) {
-            return this.copy();
-        } else if (isEmpty()) {
-            return b.copy();
-        } else if (b == this) {
-            return new DoubleList();
+            return copy();
         }
 
-        if (size < b.size) {
-            // Hash only this list's distinct elements to bound auxiliary memory to O(min(|this|, |b|)):
-            // values absent from this list survive in b unconditionally, and for values in this list the
-            // earliest max(0, count_b - count_a) positions in b survive in index order.
-            final LongList.LongCountMap bCountsForA = new LongList.LongCountMap(Math.min(64, size));
+        if (isEmpty()) {
+            return symmetric ? b.copy() : new DoubleList();
+        }
 
+        // Right-side survivors use their earliest positions, so a longer right
+        // operand with duplicates cannot simply contribute its tail.
+        if ((!symmetric || size >= b.size) && prefixMatches(b)) {
+            return size <= b.size ? new DoubleList() : copy(b.size, size);
+        }
+
+        final boolean indexLeft = size < b.size;
+
+        if (indexLeft && !symmetric) {
+            return selectOccurrences(b, false);
+        }
+
+        // Index only keys from the smaller operand. When indexing the left, a right-side key
+        // absent from the table survives unconditionally, even when it occurs more than once.
+        final LongList.LongCountMap counts = new LongList.LongCountMap(Math.min(64, Math.min(size, b.size)));
+
+        if (indexLeft) {
             for (int i = 0; i < size; i++) {
-                bCountsForA.putZeroIfAbsent(Double.doubleToLongBits(elementData[i]));
+                counts.putZeroIfAbsent(Double.doubleToLongBits(elementData[i]));
             }
 
-            for (int i = 0, len = b.size; i < len; i++) {
-                bCountsForA.incrementIfPresent(Double.doubleToLongBits(b.elementData[i]));
+            for (int i = 0; i < b.size; i++) {
+                counts.incrementIfPresent(Double.doubleToLongBits(b.elementData[i]));
+            }
+        } else {
+            for (int i = 0; i < b.size; i++) {
+                counts.increment(Double.doubleToLongBits(b.elementData[i]));
+            }
+        }
+
+        int first = counts.totalCount() == 0 ? size : 0;
+
+        while (first < size && !counts.decrementIfPositive(Double.doubleToLongBits(elementData[first]))) {
+            first++;
+        }
+
+        // Copy an unmatched prefix in one block, or both inputs when they are disjoint.
+        if (first == size) {
+            if (!symmetric) {
+                return copy();
             }
 
-            if (bCountsForA.totalCount() == 0) {
-                final long totalLen = (long) size + b.size;
+            final DoubleList result = new DoubleList(checkedCapacity((long) size + b.size));
+            result.addAll(this);
+            result.addAll(b);
+            return result;
+        }
 
-                if (totalLen > MAX_ARRAY_SIZE) {
-                    throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
-                }
+        int remaining = b.size - 1;
+        final DoubleList result = new DoubleList(initialDifferenceCapacity(first, b.size));
+        System.arraycopy(elementData, 0, result.elementData, 0, first);
+        result.size = first;
+        int next = first + 1;
 
-                final double[] res = new double[(int) totalLen];
-                N.copy(elementData, 0, res, 0, size);
-                N.copy(b.elementData, 0, res, size, b.size);
-                return of(res);
+        while (remaining > 0 && next < size) {
+            final double value = elementData[next++];
+
+            if (counts.decrementIfPositive(Double.doubleToLongBits(value))) {
+                remaining--;
+            } else {
+                result.add(value);
             }
+        }
 
-            // Not presized for size: most elements may cancel, and the result keeps this array (review 2026-11-28: a
-            // size-long array was retained for a one-element result). ensureCapacity below sizes it for the final length.
-            final DoubleList c = new DoubleList(Math.min(size, 9));
-            int cancelledCount = 0;
+        if (next < size) {
+            final int tail = size - next;
+            result.ensureCapacity(result.size + tail);
+            System.arraycopy(elementData, next, result.elementData, result.size, tail);
+            result.size += tail;
+        }
 
-            for (int i = 0; i < size; i++) {
-                final double v = elementData[i];
+        if (symmetric && remaining > 0) {
+            result.ensureCapacity(checkedCapacity((long) result.size + remaining));
+            int cancelled = b.size - remaining;
 
-                if (bCountsForA.decrementIfPositive(Double.doubleToLongBits(v))) {
-                    cancelledCount++;
-                } else {
-                    c.add(v);
-                }
-            }
+            // Emit the earliest surviving copies. Once all cancellations are accounted
+            // for, the entire remaining suffix survives in its original order.
+            for (int i = 0; remaining > 0; i++) {
+                final double value = b.elementData[i];
+                final long key = Double.doubleToLongBits(value);
 
-            final long totalLen = (long) size + b.size - 2L * cancelledCount;
-
-            if (totalLen > MAX_ARRAY_SIZE) {
-                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
-            }
-
-            c.ensureCapacity((int) totalLen);
-            final double[] res = c.elementData;
-            int w = c.size;
-            int skipped = 0;
-
-            for (int i = 0, bLen = b.size; i < bLen; i++) {
-                final double v = b.elementData[i];
-
-                if (bCountsForA.decrementOrAbsent(Double.doubleToLongBits(v))) {
-                    res[w++] = v;
-                } else if (++skipped == cancelledCount) {
-                    final int tailLen = bLen - i - 1;
-
-                    if (tailLen > 0) {
-                        N.copy(b.elementData, i + 1, res, w, tailLen);
-                        w += tailLen;
-                    }
-
+                if (indexLeft ? counts.decrementOrAbsent(key) : counts.decrementIfPositive(key)) {
+                    result.elementData[result.size++] = value;
+                    remaining--;
+                } else if (--cancelled == 0) {
+                    System.arraycopy(b.elementData, i + 1, result.elementData, result.size, remaining);
+                    result.size += remaining;
                     break;
                 }
             }
-
-            c.size = w;
-            return c;
         }
 
-        final LongList.LongCountMap bOccurrences = new LongList.LongCountMap(Math.min(64, b.size));
-
-        for (int i = 0, len = b.size; i < len; i++) {
-            bOccurrences.increment(Double.doubleToLongBits(b.elementData[i]));
-        }
-
-        final DoubleList c = new DoubleList(N.max(9, size - b.size));
-
-        for (int i = 0, len = size(); i < len; i++) {
-            final double v = elementData[i];
-
-            if (!bOccurrences.decrementIfPositive(Double.doubleToLongBits(v))) {
-                c.add(v);
-            } else if (bOccurrences.totalCount() == 0) {
-                final int tailLen = len - i - 1;
-
-                if (tailLen > 0) {
-                    c.ensureCapacity(c.size + tailLen);
-                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
-                    c.size += tailLen;
-                }
-
-                return c;
-            }
-        }
-
-        final long remaining = bOccurrences.totalCount();
-
-        if (remaining > 0) {
-            final long totalLen = c.size + remaining;
-
-            if (totalLen > MAX_ARRAY_SIZE) {
-                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
-            }
-
-            c.ensureCapacity((int) totalLen);
-
-            for (int i = 0, len = b.size(); i < len; i++) {
-                final double v = b.elementData[i];
-
-                if (bOccurrences.decrementIfPositive(Double.doubleToLongBits(v))) {
-                    c.add(v);
-
-                    if (bOccurrences.totalCount() == 0) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        return c;
+        return result;
     }
 
     /**
-     * Returns a new DoubleList containing elements that are present in either this list or the specified array,
-     * after cancelling matching occurrences. This is the multiset symmetric difference operation.
-     * For elements that appear multiple times, the symmetric difference contains the absolute difference
-     * in occurrences between this list and the array.
+     * {@inheritDoc}
      *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} matches {@code NaN} while
-     * {@code -0.0} does not match {@code 0.0}.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list1 = DoubleList.of(1.0, 1.0, 2.0, 3.0);
-     * double[] array = new double[] {2.0, 3.0, 3.0, 4.0};
-     * DoubleList result = list1.symmetricDifference(array);
-     * // result will contain: [1.0, 1.0, 3.0, 4.0]
-     * // Elements explanation:
-     * // - 1.0 appears twice in list1 and zero times in array, so both occurrences remain
-     * // - 2.0 appears once in each source, so it's removed from the result
-     * // - 3.0 appears once in list1 and twice in array, so one occurrence remains
-     * // - 4.0 appears only in array, so it remains in the result
+     * DoubleList list = DoubleList.of(1d);
+     * DoubleList result = list.symmetricDifference(new double[] {1d, 2d, 1d});  // [1.0, 2.0]
      * }</pre>
      *
-     * <p><b>Ordering of the second operand's contributions.</b> Occurrences of equal values are
-     * interchangeable, so when a value survives {@code n} times, those {@code n} occurrences are taken from
-     * that value's <i>earliest</i> positions in the second operand and emitted in index order. This suffix of
-     * the result is a subsequence of the second operand by value. The complete result also includes the
-     * first operand's unmatched occurrences and is not necessarily equal to
-     * {@code difference(b)}
-     * followed by {@code DoubleList.of(b).difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code DoubleList.of(2d).symmetricDifference(new double[] {2d, 1d, 2d})}
-     * returns {@code [2.0, 1.0]}, whereas concatenating the two differences would give {@code [1.0, 2.0]};
-     * both contain the same elements.</p>
-     *
-     * @param b the array to compare with this list for symmetric difference
-     * @return a new DoubleList containing elements that are present in either this list or the specified array,
-     *         but not in both, considering the number of occurrences.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
-     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
+     * @throws OutOfMemoryError {@inheritDoc}
      * @see #symmetricDifference(DoubleList)
-     * @see #difference(double[])
      * @see #intersection(double[])
+     * @see #difference(double[])
      * @see N#symmetricDifference(double[], double[])
      */
     @Override
     public DoubleList symmetricDifference(final double[] b) {
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         } else if (isEmpty()) {
             return of(N.copyOfRange(b, 0, b.length));
         }
@@ -2442,10 +1725,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Counts the number of occurrences of the specified value in this list.
-     * Elements are compared using {@code Double.compare} for accurate floating-point comparison.
+     * Counts the occurrences of {@code valueToFind} in this list.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 2.0, 3.0, 2.0);
      * list.frequency(2.0);  // returns 3
@@ -2453,8 +1735,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.frequency(9.0);  // returns 0
      * }</pre>
      *
-     * @param valueToFind the value to count occurrences of
-     * @return the number of times the specified value appears in this list
+     * @param valueToFind the value to search for
+     * @return the number of occurrences, or zero if the value is absent
      */
     public int frequency(final double valueToFind) {
         if (size == 0) {
@@ -2473,40 +1755,38 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the index of the first occurrence of the specified element in this list,
-     * or {@code N.INDEX_NOT_FOUND} (-1) if this list does not contain the element. The search starts from index 0.
-     * Elements are compared using {@code Double.compare} for accurate floating-point comparison.
+     * Returns the index of the first occurrence of {@code valueToFind} in this list.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 2.0);
      * list.indexOf(2.0);  // returns 1 (first occurrence)
      * list.indexOf(9.0);  // returns -1 (not found)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @return the index of the first occurrence of the specified element, or {@code N.INDEX_NOT_FOUND} (-1) if not found
+     * @param valueToFind the value to search for
+     * @return the first matching index, or {@code -1} if the value is absent
+     * @see #indexOf(double, int)
      */
     public int indexOf(final double valueToFind) {
         return indexOf(valueToFind, 0);
     }
 
     /**
-     * Returns the index of the first occurrence of the specified element in this list,
-     * starting the search at the specified index, or {@code N.INDEX_NOT_FOUND} (-1) if the element is not found.
-     * Elements are compared using {@code Double.compare} for accurate floating-point comparison.
+     * Searches forward for {@code valueToFind} starting at {@code fromIndex} (inclusive).
+     * A negative index starts the search at zero. An index at or beyond {@code size()} gives {@code -1}.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 2.0);
      * list.indexOf(2.0, 2);  // returns 3 (first occurrence at or after index 2)
      * list.indexOf(1.0, 1);  // returns -1 (1.0 only appears before index 1)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @param fromIndex the index to start the search from (inclusive). May be negative, in which case it is treated as 0.
-     * @return the index of the first occurrence of the specified element at or after fromIndex,
-     *         or {@code N.INDEX_NOT_FOUND} (-1) if not found
+     * @param valueToFind the value to search for
+     * @param fromIndex the starting index (inclusive)
+     * @return the first matching index at or after {@code fromIndex}, or {@code -1} if no match exists
+     * @see #indexOf(double)
      */
     public int indexOf(final double valueToFind, final int fromIndex) {
         if (fromIndex >= size) {
@@ -2523,44 +1803,39 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the index of the last occurrence of the specified element in this list,
-     * or {@code N.INDEX_NOT_FOUND} (-1) if this list does not contain the element.
-     * The search starts from the end of the list and proceeds backwards.
-     * Elements are compared using {@code Double.compare} for accurate floating-point comparison.
+     * Returns the index of the last occurrence of {@code valueToFind} in this list.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 2.0);
      * list.lastIndexOf(2.0);  // returns 3 (last occurrence)
      * list.lastIndexOf(9.0);  // returns -1 (not found)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @return the index of the last occurrence of the specified element,
-     *         or {@code N.INDEX_NOT_FOUND} (-1) if not found
+     * @param valueToFind the value to search for
+     * @return the last matching index, or {@code -1} if the value is absent
+     * @see #lastIndexOf(double, int)
      */
     public int lastIndexOf(final double valueToFind) {
         return lastIndexOf(valueToFind, size - 1);
     }
 
     /**
-     * Returns the index of the last occurrence of the specified element in this list,
-     * searching backwards from the specified index, or {@code N.INDEX_NOT_FOUND} (-1) if not found.
-     * Elements are compared using {@code Double.compare} for accurate floating-point comparison.
-     * If {@code startIndexFromBack} is negative or the list is empty, {@code N.INDEX_NOT_FOUND} is returned.
+     * Searches backward for {@code valueToFind} starting at {@code startIndexFromBack} (inclusive).
+     * The starting index is measured from the beginning of the list. An index at or beyond
+     * {@code size()} starts at the last element. A negative index gives {@code -1}.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 2.0);
      * list.lastIndexOf(2.0, 2);   // returns 1 (last occurrence at or before index 2)
      * list.lastIndexOf(2.0, -1);  // returns -1 (negative start index)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @param startIndexFromBack the index to start searching backwards from (inclusive);
-     *        if greater than or equal to the list size, the search starts from the last element
-     * @return the index of the last occurrence of the specified element at or before
-     *         {@code startIndexFromBack}, or {@code N.INDEX_NOT_FOUND} (-1) if not found
+     * @param valueToFind the value to search for
+     * @param startIndexFromBack the starting index (inclusive)
+     * @return the last matching index at or before {@code startIndexFromBack}, or {@code -1} if no match exists
+     * @see #lastIndexOf(double)
      */
     public int lastIndexOf(final double valueToFind, final int startIndexFromBack) {
         if (startIndexFromBack < 0 || size == 0) {
@@ -2577,38 +1852,38 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the minimum element in this list wrapped in an OptionalDouble.
-     * If the list is empty, returns an empty OptionalDouble. If any element is NaN,
-     * the result is NaN (NaN propagates per {@link Math#min(double, double)}).
+     * Returns the minimum of this list.
+     * If any element in the list is {@code NaN}, the result contains {@code NaN}.
+     * Signed zeros follow {@link Math#min(double, double)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
      * OptionalDouble min = list.min();                // returns OptionalDouble[1.0]
      * OptionalDouble empty = new DoubleList().min();  // returns OptionalDouble.empty
      * }</pre>
      *
-     * @return an OptionalDouble containing the minimum element, or empty if the list is empty
+     * @return the minimum as an {@link OptionalDouble}, or an empty optional if the list is empty
+     * @see #min(int, int)
      */
     public OptionalDouble min() {
         return size() == 0 ? OptionalDouble.empty() : OptionalDouble.of(N.min(elementData, 0, size));
     }
 
     /**
-     * Returns the minimum element in the specified range of this list wrapped in an OptionalDouble.
-     * If the range is empty (fromIndex == toIndex), returns an empty OptionalDouble.
-     * If any element in the range is NaN, the result is NaN (NaN propagates per {@link Math#min(double, double)}).
+     * Returns the minimum of the range {@code [fromIndex, toIndex)}.
+     * If any element in the range is {@code NaN}, the result contains {@code NaN}.
+     * Signed zeros follow {@link Math#min(double, double)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
      * OptionalDouble min = list.min(1, 4);  // returns min of [2.0, 8.0, 1.0] = OptionalDouble[1.0]
      * }</pre>
      *
-     * @param fromIndex the starting index of the range (inclusive)
-     * @param toIndex the ending index of the range (exclusive)
-     * @return an OptionalDouble containing the minimum element in the range, or empty if the range is empty
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return the minimum as an {@link OptionalDouble}, or an empty optional if the range is empty
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #min()
      */
     public OptionalDouble min(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2617,38 +1892,38 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the maximum element in this list wrapped in an OptionalDouble.
-     * If the list is empty, returns an empty OptionalDouble. If any element is NaN,
-     * the result is NaN (NaN propagates per {@link Math#max(double, double)}).
+     * Returns the maximum of this list.
+     * If any element in the list is {@code NaN}, the result contains {@code NaN}.
+     * Signed zeros follow {@link Math#max(double, double)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
      * OptionalDouble max = list.max();                // returns OptionalDouble[9.0]
      * OptionalDouble empty = new DoubleList().max();  // returns OptionalDouble.empty
      * }</pre>
      *
-     * @return an OptionalDouble containing the maximum element, or empty if the list is empty
+     * @return the maximum as an {@link OptionalDouble}, or an empty optional if the list is empty
+     * @see #max(int, int)
      */
     public OptionalDouble max() {
         return size() == 0 ? OptionalDouble.empty() : OptionalDouble.of(N.max(elementData, 0, size));
     }
 
     /**
-     * Returns the maximum element in the specified range of this list wrapped in an OptionalDouble.
-     * If the range is empty (fromIndex == toIndex), returns an empty OptionalDouble.
-     * If any element in the range is NaN, the result is NaN (NaN propagates per {@link Math#max(double, double)}).
+     * Returns the maximum of the range {@code [fromIndex, toIndex)}.
+     * If any element in the range is {@code NaN}, the result contains {@code NaN}.
+     * Signed zeros follow {@link Math#max(double, double)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
      * OptionalDouble max = list.max(1, 4);  // returns max of [2.0, 8.0, 1.0] = OptionalDouble[8.0]
      * }</pre>
      *
-     * @param fromIndex the starting index of the range (inclusive)
-     * @param toIndex the ending index of the range (exclusive)
-     * @return an OptionalDouble containing the maximum element in the range, or empty if the range is empty
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return the maximum as an {@link OptionalDouble}, or an empty optional if the range is empty
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #max()
      */
     public OptionalDouble max(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2657,47 +1932,39 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the median value of all elements in this list.
+     * Returns the lower median of this list.
+     * For an odd number of elements this is the middle value in ascending order.
+     * For an even number it is the lower of the two middle values. The list is unchanged.
+     * {@link Double#compare(double, double)} places negative zero before positive zero and NaNs last.
      *
-     * <p>The median is the middle value when the elements are sorted in ascending order. For lists with
-     * an odd number of elements, this is the exact middle element. For lists with an even number of
-     * elements, this method returns the lower of the two middle elements (not the average).</p>
-     *
-     * <p><b>Note:</b> The median ordering places NaN after all other values, so the result is NaN only
-     * when NaN occupies the median position. The list is not modified.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
-     * OptionalDouble median = list.lowerMedian();  // returns OptionalDouble[5.0] (middle of sorted [1.0, 2.0, 5.0, 8.0, 9.0]; list is not modified)
+     * DoubleList list = DoubleList.of(4d, 1d, 3d, 2d);
+     * double median = list.lowerMedian().getAsDouble();  // 2.0
      * }</pre>
      *
-     * @return an OptionalDouble containing the median value if the list is non-empty, or an empty OptionalDouble if the list is empty
+     * @return the lower median as an {@link OptionalDouble}, or an empty optional if the list is empty
+     * @see #lowerMedian(int, int)
      */
     public OptionalDouble lowerMedian() {
         return size() == 0 ? OptionalDouble.empty() : OptionalDouble.of(N.lowerMedian(elementData, 0, size));
     }
 
     /**
-     * Returns the median value of elements within the specified range of this list.
+     * Returns the lower median of the range {@code [fromIndex, toIndex)}.
+     * For an odd number of elements this is the middle value in ascending order.
+     * For an even number it is the lower of the two middle values. The list is unchanged.
+     * {@link Double#compare(double, double)} places negative zero before positive zero and NaNs last.
      *
-     * <p>The median is computed for elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
-     * For ranges with an odd number of elements, this returns the exact middle element when sorted.
-     * For ranges with an even number of elements, this returns the lower of the two middle elements.</p>
-     *
-     * <p><b>Note:</b> The median ordering places NaN after all other values, so the result is NaN only
-     * when NaN occupies the median position. The list is not modified.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
-     * OptionalDouble median = list.lowerMedian(1, 4);  // returns median of [2.0, 8.0, 1.0] = OptionalDouble[2.0]
+     * DoubleList list = DoubleList.of(4d, 3d, 1d, 2d);
+     * double median = list.lowerMedian(1, 3).getAsDouble();  // 1.0
      * }</pre>
      *
-     * @param fromIndex the starting index (inclusive) of the range to calculate median for
-     * @param toIndex the ending index (exclusive) of the range to calculate median for
-     * @return an OptionalDouble containing the median value if the range is non-empty, or an empty OptionalDouble if the range is empty
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return the lower median as an {@link OptionalDouble}, or an empty optional if the range is empty
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #lowerMedian()
      */
     public OptionalDouble lowerMedian(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2706,13 +1973,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Performs the given action for each element in this list, in the order elements
-     * occur in the list, until all elements have been processed or the action throws
-     * an exception.
+     * Performs {@code action} on each element in list order until all elements have been
+     * processed or the action throws. The action must not modify this list.
      *
-     * <p>This method iterates through all elements from index 0 to size-1.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * double[] sum = {0.0};
@@ -2721,72 +1984,56 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList().forEach(d -> sum[0] += d);   // no-op on empty list, sum[0] still 6.0
      * }</pre>
      *
-     * @param action the action to be performed for each element.
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @param action the action to perform on each element
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @see #forEach(int, int, DoubleConsumer)
      */
     public void forEach(final DoubleConsumer action) throws IllegalArgumentException {
-        N.checkArgNotNull(action, cs.action);
-
         forEach(0, size, action);
     }
 
     /**
-     * Performs the given action for each element in the specified range of this list,
-     * in the order elements occur in the list (or reverse order if fromIndex &gt; toIndex),
-     * until all elements have been processed or the action throws an exception.
+     * Performs {@code action} starting at {@code fromIndex} and stopping before {@code toIndex}.
+     * Traversal proceeds forward if the start is smaller and backward if it is larger.
+     * Equal endpoints select no elements. The action must not modify this list.
      *
-     * <p>If {@code fromIndex <= toIndex}, iteration proceeds from fromIndex (inclusive)
-     * to toIndex (exclusive). If {@code fromIndex > toIndex}, iteration proceeds from
-     * fromIndex (inclusive) down to toIndex (exclusive) in reverse order.</p>
+     * <p>For backward traversal, {@code fromIndex == size()} starts at the last element.
+     * Use {@code toIndex == -1} to include index zero. On an empty list,
+     * {@code forEach(0, -1, action)} performs no calls.</p>
      *
-     * <p>Special case: if {@code toIndex == -1} and {@code fromIndex > toIndex},
-     * iteration starts from fromIndex down to 0 (inclusive).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 4.0, 5.0);
-     * DoubleList collected = new DoubleList();
-     * list.forEach(1, 4, collected::add);   // collected is now [2.0, 3.0, 4.0]
-     *
-     * DoubleList reversed = new DoubleList();
-     * list.forEach(4, -1, reversed::add);   // reversed is now [5.0, 4.0, 3.0, 2.0, 1.0] (reverse to start)
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * DoubleList forward = new DoubleList();
+     * list.forEach(1, 3, forward::add);  // forward is [2.0, 3.0]
+     * DoubleList backward = new DoubleList();
+     * list.forEach(list.size(), -1, backward::add);  // backward is [4.0, 3.0, 2.0, 1.0]
      * }</pre>
      *
-     * <p>For a descending range, {@code fromIndex == size()} starts at the last logical element,
-     * even when the backing array has spare capacity.</p>
-     *
-     * @param fromIndex the index of the first element (inclusive) to be processed
-     * @param toIndex the index of the last element (exclusive) to be processed,
-     *                or -1 for reverse iteration to the beginning
-     * @param action the action to be performed for each element.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex < -1}, or {@code max(fromIndex, toIndex) > size()}; {@code toIndex == -1} selects reverse traversal through index zero.
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @param fromIndex the inclusive starting index, from zero through {@code size()}
+     * @param toIndex the exclusive end, from {@code -1} through {@code size()}
+     * @param action the action to perform on each element
+     * @throws IndexOutOfBoundsException if either endpoint is outside its allowed range
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @see #copy(int, int, int)
      */
     public void forEach(final int fromIndex, final int toIndex, final DoubleConsumer action) throws IndexOutOfBoundsException, IllegalArgumentException {
-        N.checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex), size);
+        final int start = checkedTraversalStart(fromIndex, toIndex);
         N.checkArgNotNull(action, cs.action);
 
-        if (size > 0) {
-            if (fromIndex <= toIndex) {
-                for (int i = fromIndex; i < toIndex; i++) {
-                    action.accept(elementData[i]);
-                }
-            } else {
-                for (int i = N.min(size - 1, fromIndex); i > toIndex; i--) {
-                    action.accept(elementData[i]);
-                }
+        if (start <= toIndex) {
+            for (int i = start; i < toIndex; i++) {
+                action.accept(elementData[i]);
+            }
+        } else {
+            for (int i = start; i > toIndex; i--) {
+                action.accept(elementData[i]);
             }
         }
     }
 
     /**
-     * Returns an {@code OptionalDouble} containing the first element of this list,
-     * or an empty {@code OptionalDouble} if this list is empty.
+     * Returns the first element as an {@link OptionalDouble} without removing it.
      *
-     * <p>This method provides a null-safe way to access the first element without
-     * risking an exception when the list is empty.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.first().getAsDouble();             // returns 1.0
@@ -2794,22 +2041,17 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList().first().isPresent();   // returns false
      * }</pre>
      *
-     * @return an {@code OptionalDouble} containing the first element if present,
-     *         otherwise an empty {@code OptionalDouble}
+     * @return the first element, or an empty optional if this list is empty
      * @see #getFirst()
+     * @see #last()
      */
     public OptionalDouble first() {
         return size() == 0 ? OptionalDouble.empty() : OptionalDouble.of(elementData[0]);
     }
 
     /**
-     * Returns an {@code OptionalDouble} containing the last element of this list,
-     * or an empty {@code OptionalDouble} if this list is empty.
+     * Returns the last element as an {@link OptionalDouble} without removing it.
      *
-     * <p>This method provides a null-safe way to access the last element without
-     * risking an exception when the list is empty.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.last().getAsDouble();             // returns 3.0
@@ -2817,54 +2059,40 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList().last().isPresent();   // returns false
      * }</pre>
      *
-     * @return an {@code OptionalDouble} containing the last element if present,
-     *         otherwise an empty {@code OptionalDouble}
+     * @return the last element, or an empty optional if this list is empty
      * @see #getLast()
+     * @see #first()
      */
     public OptionalDouble last() {
         return size() == 0 ? OptionalDouble.empty() : OptionalDouble.of(elementData[size() - 1]);
     }
 
     /**
-     * Returns a new {@code DoubleList} containing only the distinct elements from the
-     * specified range of this list, preserving their original order of first occurrence.
+     * {@inheritDoc}
      *
-     * <p>This method creates a new list containing each unique element from the specified
-     * range exactly once, in the order they first appear. Duplicate values are removed.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p>For example, if the range contains [1.0, 2.0, 1.0, 3.0, 2.0], the returned
-     * list will contain [1.0, 2.0, 3.0].</p>
-     *
-     * <p>Elements are compared with {@code Double.compare()}, so {@code NaN} counts as a duplicate of
-     * {@code NaN} while {@code -0.0} is <i>not</i> a duplicate of {@code 0.0}.</p>
-     *
-     * @param fromIndex the index of the first element (inclusive) to process
-     * @param toIndex the index of the last element (exclusive) to process
-     * @return a new {@code DoubleList} containing the distinct elements from the specified range
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 1d, 2d);
+     * DoubleList result = list.distinct(1, 4);  // [2.0, 1.0]
+     * }</pre>
      */
     @Override
     public DoubleList distinct(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        if (toIndex - fromIndex > 1) {
-            return of(N.distinct(elementData, fromIndex, toIndex));
-        } else {
-            return of(N.copyOfRange(elementData, fromIndex, toIndex));
-        }
+        return of(N.distinct(elementData, fromIndex, toIndex));
     }
 
     /**
-     * Checks whether this list contains any duplicate elements.
+     * {@inheritDoc}
      *
-     * <p>This method returns {@code true} if any value appears more than once
-     * in the list, {@code false} if all elements are unique.</p>
+     * <p>{@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.</p>
      *
-     * <p>The comparison uses {@code Double.compare}, which means that
-     * {@code NaN} values are considered equal to themselves for this purpose.</p>
-     *
-     * @return {@code true} if this list contains at least one duplicate element,
-     *         {@code false} if all elements are unique
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * list.containsDuplicates();  // true
+     * }</pre>
      */
     @Override
     public boolean containsDuplicates() {
@@ -2872,18 +2100,14 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Checks whether the elements in this list are sorted in ascending order.
+     * {@inheritDoc}
      *
-     * <p>Returns {@code true} if the list is empty, contains only one element,
-     * or all elements are arranged in non-decreasing order under the total order
-     * described below (no element compares as less than the one before it).</p>
+     * <p>{@link Double#compare(double, double)} places negative zero before positive zero and NaNs last.</p>
      *
-     * <p>The order is the total order of {@link Double#compare(double,double)}, not that of {@code <=}:
-     * {@code NaN} is considered greater than every other value, and {@code -0.0} sorts before {@code 0.0} (so
-     * {@code [0.0, -0.0]} is <i>not</i> sorted).</p>
-     *
-     * @return {@code true} if this list is sorted in ascending order,
-     *         {@code false} otherwise
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 2d);
+     * list.isSorted();  // true
+     * }</pre>
      */
     @Override
     public boolean isSorted() {
@@ -2891,17 +2115,14 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Sorts the elements of this list into ascending order.
+     * {@inheritDoc}
      *
-     * <p>This method modifies the list in-place, arranging all elements according
-     * to their natural ordering. The sort is not guaranteed to be stable.</p>
+     * <p>{@link Double#compare(double, double)} places negative zero before positive zero and NaNs last.</p>
      *
-     * <p>The sorting algorithm is a Dual-Pivot Quicksort by Vladimir Yaroslavskiy,
-     * Jon Bentley, and Joshua Bloch. This algorithm offers O(n log(n)) performance
-     * on many data sets. The order imposed is the total order of {@link Double#compare(double,double)}: NaN
-     * values are sorted to the end of the list, and {@code -0.0} sorts before {@code 0.0}.</p>
-     *
-     * <p>If the list contains fewer than 2 elements, no sorting is performed.</p>
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(0.0d, Double.NaN, -0.0d);
+     * list.sort();  // list is now [-0.0, 0.0, NaN]
+     * }</pre>
      */
     @Override
     public void sort() {
@@ -2911,23 +2132,11 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Sorts the elements of this list into ascending order using a parallel sort algorithm.
+     * Sorts this list in place in the same ascending order as {@link #sort()}.
+     * The implementation may sort sequentially, depending on the element type,
+     * the list size and the available parallelism.
+     * {@link Double#compare(double, double)} places negative zero before positive zero and NaNs last.
      *
-     * <p>This method modifies the list in-place, arranging all elements according to their natural ordering.
-     * The order imposed is the total order of {@link Double#compare(double,double)}: NaN values are sorted to
-     * the end of the list, and {@code -0.0} sorts before {@code 0.0}.</p>
-     *
-     * <p>Parallelism is applied only where it can pay for itself, and is never guaranteed: for a small list,
-     * or on a single-processor host, this method performs the same sequential sort as {@link #sort()}. A
-     * larger list is handed to {@link java.util.Arrays#parallelSort(double[], int, int)}, which applies a
-     * threshold of its own and still sorts sequentially whenever the common
-     * {@link java.util.concurrent.ForkJoinPool} offers no parallelism, or the range left once the NaN values
-     * are set aside is too small to be worth splitting - so a large list on a multi-core host may be sorted
-     * sequentially too. The elements end up in the same order either way.</p>
-     *
-     * <p>If the list contains fewer than 2 elements, no sorting is performed.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
      * list.parallelSort();   // list is now [1.0, 2.0, 5.0, 8.0, 9.0]
@@ -2936,6 +2145,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * single.parallelSort(); // single stays [1.0] (fewer than 2 elements)
      * }</pre>
      *
+     * @see N#parallelSort(double[], int, int)
      */
     public void parallelSort() {
         if (size > 1) {
@@ -2944,14 +2154,14 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Sorts the elements of this list into descending order.
+     * {@inheritDoc}
      *
-     * <p>This method first sorts the list in ascending order using {@link #sort()},
-     * then reverses the entire list to achieve descending order. The result is the exact reverse of
-     * {@link #sort()}: NaN values appear at the beginning of the list, and {@code 0.0} appears before
-     * {@code -0.0}.</p>
+     * <p>NaNs come first, and positive zero precedes negative zero.</p>
      *
-     * <p>If the list contains fewer than 2 elements, no sorting is performed.</p>
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 1d);
+     * list.reverseSort();  // list is now [2.0, 1.0, 1.0]
+     * }</pre>
      */
     @Override
     public void reverseSort() {
@@ -2962,19 +2172,14 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Searches for the specified value in this sorted list using the binary search algorithm.
+     * Searches this list for {@code valueToFind} using binary search.
+     * The list must be in ascending order as defined by {@link #sort()}. Otherwise the result
+     * is undefined. If several elements match, any matching index may be returned.
+     * {@link Double#compare(double, double)} places negative zero before positive zero and NaNs last.
      *
-     * <p>The list must be sorted in ascending order prior to making this call.
-     * If it is not sorted, the results are undefined. If the list contains multiple
-     * elements with the specified value, there is no guarantee which one will be found.</p>
+     * <p>The insertion point is the index of the first greater element in the list, or
+     * {@code size()} if there is none.</p>
      *
-     * <p>Ordering follows {@link Double#compare(double,double)}, the same total order {@link #sort()} produces,
-     * so {@code NaN} is a findable key that sorts above every other value, and {@code -0.0} and {@code 0.0} are
-     * distinct keys: searching for {@code -0.0} does not find a stored {@code 0.0}.</p>
-     *
-     * <p>This method runs in O(log n) time for a list of size n.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 3.0, 5.0, 7.0);  // must be sorted
      * list.binarySearch(5.0);                               // returns 2 (found at index 2)
@@ -2983,47 +2188,35 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * }</pre>
      *
      * @param valueToFind the value to search for
-     * @return the index of the search key, if it is contained in the list;
-     *         otherwise, {@code (-(insertion point) - 1)}. The insertion point is
-     *         defined as the point at which the key would be inserted into the list:
-     *         the index of the first element greater than the key, or {@code size()}
-     *         if all elements in the list are less than the specified key.
+     * @return a matching index, or {@code -insertionPoint - 1} if the value is absent
+     * @see #binarySearch(int, int, double)
      */
     public int binarySearch(final double valueToFind) {
         return N.binarySearch(elementData, 0, size(), valueToFind);
     }
 
     /**
-     * Searches for the specified value within the specified range of this sorted list
-     * using the binary search algorithm.
+     * Searches the range {@code [fromIndex, toIndex)} for {@code valueToFind} using binary search.
+     * The range must be in ascending order as defined by {@link #sort()}. Otherwise the result
+     * is undefined. If several elements match, any matching index may be returned.
+     * {@link Double#compare(double, double)} places negative zero before positive zero and NaNs last.
      *
-     * <p>The range must be sorted in ascending order prior to making this call.
-     * If it is not sorted, the results are undefined. If the range contains multiple
-     * elements with the specified value, there is no guarantee which one will be found.</p>
+     * <p>The insertion point is the index of the first greater element in the range, or
+     * {@code toIndex} if there is none. A match and the insertion point both use indices
+     * in the full list.</p>
      *
-     * <p>Ordering follows {@link Double#compare(double,double)}, the same total order {@link #sort()} produces,
-     * so {@code NaN} is a findable key that sorts above every other value, and {@code -0.0} and {@code 0.0} are
-     * distinct keys: searching for {@code -0.0} does not find a stored {@code 0.0}.</p>
-     *
-     * <p>This method runs in O(log(toIndex - fromIndex)) time.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 3.0, 5.0, 7.0, 9.0);  // must be sorted
      * list.binarySearch(1, 4, 5.0);                              // returns 2 (found within range [3.0, 5.0, 7.0])
      * list.binarySearch(1, 4, 4.0);                              // returns -3 (-(insertion point 2) - 1)
      * }</pre>
      *
-     * @param fromIndex the index of the first element (inclusive) to be searched
-     * @param toIndex the index of the last element (exclusive) to be searched
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
      * @param valueToFind the value to search for
-     * @return the index of the search key, if it is contained in the specified range;
-     *         otherwise, {@code (-(insertion point) - 1)}. The insertion point is
-     *         defined as the point at which the key would be inserted into the range:
-     *         the index (into this list, not relative to {@code fromIndex}) of the first element
-     *         in the range greater than the key, or {@code toIndex} if all elements in the range
-     *         are less than the specified key.
+     * @return a matching index, or {@code -insertionPoint - 1} if the value is absent
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #binarySearch(double)
      */
     public int binarySearch(final int fromIndex, final int toIndex, final double valueToFind) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -3032,13 +2225,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Reverses the order of all elements in this list.
+     * {@inheritDoc}
      *
-     * <p>This method modifies the list in-place. After calling this method,
-     * the first element becomes the last, the second element becomes the
-     * second-to-last, and so on.</p>
-     *
-     * <p>If the list contains fewer than 2 elements, no reversal is performed.</p>
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.reverse();  // list is now [4.0, 3.0, 2.0, 1.0]
+     * }</pre>
      */
     @Override
     public void reverse() {
@@ -3048,17 +2240,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Reverses the order of elements in the specified range of this list.
+     * {@inheritDoc}
      *
-     * <p>This method modifies the list in-place, reversing only the elements
-     * between {@code fromIndex} (inclusive) and {@code toIndex} (exclusive).
-     * Elements outside this range are not affected.</p>
-     *
-     * <p>If the range contains fewer than 2 elements, no reversal is performed.</p>
-     *
-     * @param fromIndex the index of the first element (inclusive) to be reversed
-     * @param toIndex the index of the last element (exclusive) to be reversed
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.reverse(1, 3);  // list is now [1.0, 3.0, 2.0, 4.0]
+     * }</pre>
      */
     @Override
     public void reverse(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -3070,16 +2257,13 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Rotates all elements in this list by the specified distance.
-     * After calling rotate(distance), the element at index i will be moved to
-     * index {@code Math.floorMod((long) i + distance, size())} when the list is non-empty.
+     * {@inheritDoc}
      *
-     * <p>Positive values of distance rotate elements towards higher indices (right rotation),
-     * while negative values rotate towards lower indices (left rotation).
-     * The list is modified in place.</p>
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.rotate(1);  // list is now [4.0, 1.0, 2.0, 3.0]
+     * }</pre>
      *
-     * @param distance the distance to rotate the list. Positive values rotate right,
-     *                 negative values rotate left
      * @see N#rotate(double[], int)
      */
     @Override
@@ -3090,21 +2274,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Randomly permutes the elements in this list using a default source of randomness.
+     * {@inheritDoc}
      *
-     * <p>All permutations occur with approximately equal likelihood. This method
-     * runs in linear time.</p>
-     *
-     * <p>This implementation traverses the list backwards, from the last element
-     * up to the second, repeatedly swapping a randomly selected element into the
-     * current position.</p>
-     *
-     * <p>If the list contains fewer than 2 elements, no shuffling is performed.</p>
-     *
-     * <p>The source is {@link java.util.concurrent.ThreadLocalRandom} (as for the {@code random(..)}
-     * factories), which is <b>not</b> cryptographically secure; call {@link #shuffle(Random)} with a
-     * {@link java.security.SecureRandom} when the permutation must be unpredictable.</p>
-     *
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.shuffle();
+     * }</pre>
      */
     @Override
     public void shuffle() {
@@ -3114,19 +2289,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Randomly permutes the elements in this list using the specified source of randomness.
+     * {@inheritDoc}
      *
-     * <p>All permutations occur with equal likelihood assuming that the source of
-     * randomness is fair. This method runs in linear time.</p>
-     *
-     * <p>This implementation traverses the list backwards, from the last element
-     * up to the second, repeatedly swapping a randomly selected element into the
-     * current position using the provided {@code Random} instance.</p>
-     *
-     * <p>If the list contains fewer than 2 elements, no shuffling is performed.</p>
-     *
-     * @param random the source of randomness to use to shuffle the list.
-     * @throws IllegalArgumentException if {@code random} is {@code null}.
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.shuffle(new Random(42));
+     * }</pre>
      */
     @Override
     public void shuffle(final Random random) throws IllegalArgumentException {
@@ -3138,15 +2306,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Swaps the elements at the specified positions in this list.
+     * {@inheritDoc}
      *
-     * <p>After calling this method, the element previously at position {@code i}
-     * will be at position {@code j}, and vice versa.</p>
-     *
-     * @param i the index of one element to be swapped
-     * @param j the index of the other element to be swapped
-     * @throws IndexOutOfBoundsException if either {@code i} or {@code j}
-     *         is out of range ({@code i < 0 || i >= size() || j < 0 || j >= size()})
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * list.swap(0, 3);  // list is now [4.0, 2.0, 3.0, 1.0]
+     * }</pre>
      */
     @Override
     public void swap(final int i, final int j) throws IndexOutOfBoundsException {
@@ -3161,13 +2326,13 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a shallow copy of this list.
+     * {@inheritDoc}
      *
-     * <p>The returned list will have the same size and contain the same elements
-     * in the same order as this list. The new list will have its own backing array,
-     * so changes to the returned list will not affect this list, and vice versa.</p>
-     *
-     * @return a new {@code DoubleList} containing all elements of this list
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * DoubleList result = list.copy();  // [1.0, 2.0]
+     * result.set(0, 2d);  // list remains [1.0, 2.0]
+     * }</pre>
      */
     @Override
     public DoubleList copy() {
@@ -3175,17 +2340,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a shallow copy of the portion of this list between the specified
-     * {@code fromIndex} (inclusive) and {@code toIndex} (exclusive).
+     * {@inheritDoc}
      *
-     * <p>The returned list will contain {@code toIndex - fromIndex} elements.
-     * The new list will have its own backing array, so changes to the returned
-     * list will not affect this list, and vice versa.</p>
-     *
-     * @param fromIndex the index of the first element (inclusive) to be copied
-     * @param toIndex the index of the last element (exclusive) to be copied
-     * @return a new {@code DoubleList} containing the specified range of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * DoubleList result = list.copy(1, 3);  // [2.0, 3.0]
+     * }</pre>
      */
     @Override
     public DoubleList copy(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -3195,97 +2355,23 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a shallow copy of the portion of this list between the specified
-     * {@code fromIndex} and {@code toIndex} with the specified step.
+     * {@inheritDoc}
      *
-     * <p>The returned list will contain elements at indices {@code fromIndex},
-     * {@code fromIndex + step}, {@code fromIndex + 2*step}, ..., up to but not
-     * including {@code toIndex}. If {@code step} is negative and {@code fromIndex > toIndex},
-     * elements are copied in reverse order.</p>
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * DoubleList alternate = list.copy(0, list.size(), 2);     // [1.0, 3.0]
+     * DoubleList reversed = list.copy(list.size(), -1, -1);  // [4.0, 3.0, 2.0, 1.0]
+     * }</pre>
      *
-     * <p>For example, copying elements from index 0 to 10 with step 2 will return
-     * elements at indices 0, 2, 4, 6, 8.</p>
-     *
-     * <p>If the sign of {@code step} contradicts the direction of the range — a positive step with
-     * {@code fromIndex > toIndex}, or a negative step with {@code fromIndex < toIndex} — the result is an
-     * empty list rather than an exception. Only {@code step == 0} is rejected.</p>
-     *
-     * <p>For a descending range, {@code fromIndex == size()} starts at the last logical element,
-     * even when the backing array has spare capacity.</p>
-     *
-     * @param fromIndex the index of the first element to be copied
-     * @param toIndex the index boundary (exclusive) for copying
-     * @param step the increment between successive elements to be copied.
-     *             Must not be zero.
-     * @return a new {@code DoubleList} containing the selected elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex < -1}, or {@code max(fromIndex, toIndex) > size()}; {@code toIndex == -1} is permitted for reverse traversal.
-     * @throws IllegalArgumentException if {@code step} is zero.
      * @see N#copyOfRange(double[], int, int, int)
      */
     @Override
     public DoubleList copy(final int fromIndex, final int toIndex, final int step) throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex));
-
-        if (size == 0) {
-            return new DoubleList(N.copyOfRange(elementData, 0, 0, step));
-        }
-
-        // Clamp a descending start against the logical size (like forEach): fromIndex == size is accepted here, but
-        // N.copyOfRange would read it as a phantom slot of a longer backing array, or reject it when the array is full.
-        return new DoubleList(N.copyOfRange(elementData, fromIndex > toIndex ? N.min(size - 1, fromIndex) : fromIndex, toIndex, step));
+        return new DoubleList(N.copyOfRange(elementData, checkedTraversalStart(fromIndex, toIndex), toIndex, step));
     }
 
     /**
-     * Returns a list of {@code DoubleList} instances, each containing a consecutive
-     * subsequence of elements from the specified range of this list.
-     *
-     * <p>This method divides the specified range into chunks of the specified size
-     * (except possibly the last chunk, which may be smaller). Each chunk is returned
-     * as a separate {@code DoubleList}.</p>
-     *
-     * <p>For example, splitting a range containing [1, 2, 3, 4, 5, 6, 7] with
-     * chunk size 3 returns [[1, 2, 3], [4, 5, 6], [7]].</p>
-     *
-     * @param fromIndex the index of the first element (inclusive) to be included
-     * @param toIndex the index of the last element (exclusive) to be included
-     * @param chunkSize the desired size of each subsequence. Must be positive.
-     * @return a list of {@code DoubleList} instances, each containing a chunk of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws IllegalArgumentException if {@code chunkSize <= 0}.
-     */
-    @Override
-    public List<DoubleList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex, toIndex);
-        N.checkArgPositive(chunkSize, cs.chunkSize);
-
-        final int len = toIndex - fromIndex;
-
-        if (len == 0) {
-            return new ArrayList<>();
-        }
-
-        final List<DoubleList> result = new ArrayList<>((len - 1) / chunkSize + 1);
-
-        for (int i = fromIndex; i < toIndex;) {
-            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
-            result.add(of(N.copyOfRange(elementData, i, end)));
-            i = end;
-        }
-
-        return result;
-    }
-
-    /**
-     * Trims the capacity of this list to be the list's current size.
-     *
-     * <p>This method minimizes the storage of a {@code DoubleList} instance.
-     * If the backing array has excess capacity, a new array of the exact size
-     * is allocated and the elements are copied into it.</p>
-     *
-     * <p>An application can use this operation to minimize the storage of a
-     * {@code DoubleList} instance after it has finished adding elements.</p>
-     *
-     * @return this {@code DoubleList} instance (for method chaining)
+     * {@inheritDoc}
      */
     @Beta
     @Override
@@ -3298,8 +2384,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes all elements from this list. The list will be empty after this call returns.
-     * The capacity of the list is not changed.
+     * {@inheritDoc}
      */
     @Override
     public void clear() {
@@ -3311,9 +2396,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns {@code true} if this list contains no elements.
-     *
-     * @return {@code true} if this list contains no elements, {@code false} otherwise
+     * {@inheritDoc}
      */
     @Override
     public boolean isEmpty() {
@@ -3321,9 +2404,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the number of elements in this list.
-     *
-     * @return the number of elements in this list
+     * {@inheritDoc}
      */
     @Override
     public int size() {
@@ -3331,51 +2412,28 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a {@code List<Double>} containing all elements of this list.
+     * {@inheritDoc}
      *
-     * <p>This method creates a new {@code ArrayList<Double>} and copies all
-     * primitive double values from this list, boxing them into {@code Double}
-     * objects. The returned list is independent of this list.</p>
-     *
-     * <p>This is equivalent to calling {@code boxed(0, size())}.</p>
-     *
-     * @return a new {@code List<Double>} containing all elements of this list
-     */
-    @Override
-    public List<Double> boxed() {
-        return boxed(0, size);
-    }
-
-    /**
-     * Returns a {@code List<Double>} containing the elements in the specified
-     * range of this list.
-     *
-     * <p>This method creates a new {@code ArrayList<Double>} and copies the
-     * primitive double values from the specified range, boxing them into
-     * {@code Double} objects. The returned list is independent of this list.</p>
-     *
-     * @param fromIndex the index of the first element (inclusive) to be included
-     * @param toIndex the index of the last element (exclusive) to be included
-     * @return a new {@code List<Double>} containing the specified range of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d, 3d, 4d);
+     * List<Double> values = list.boxed(1, 3);  // [2.0, 3.0]
+     * }</pre>
      */
     @Override
     public List<Double> boxed(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        final List<Double> res = new ArrayList<>(toIndex - fromIndex);
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            res.add(elementData[i]);
-        }
-
-        return res;
+        return N.toList(elementData, fromIndex, toIndex);
     }
 
     /**
-     * Returns a new array containing all elements of this list in proper sequence.
+     * {@inheritDoc}
      *
-     * @return a new double array containing all elements of this list
+     * <pre>{@code
+     * DoubleList list = DoubleList.of(1d, 2d);
+     * double[] values = list.toArray();
+     * values[0] = 2d;  // list remains [1.0, 2.0]
+     * }</pre>
      */
     @Override
     public double[] toArray() {
@@ -3383,73 +2441,26 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a Collection containing the elements from the specified range converted to their boxed type.
-     * The type of Collection returned is determined by the provided supplier function.
-     * The returned collection is independent of this list.
+     * {@inheritDoc}
      *
-     * @param <C> the type of the collection to be returned
-     * @param fromIndex the index of the first element (inclusive) to be included
-     * @param toIndex the index of the last element (exclusive) to be included
-     * @param supplier a function that creates a new collection instance with the
-     *                 specified initial capacity
-     * @return a collection containing the specified range of elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
-     * @throws UnsupportedOperationException if the selected range is non-empty and the supplied collection does not support adding elements
+     * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <C extends Collection<Double>> C toCollection(final int fromIndex, final int toIndex, final IntFunction<? extends C> supplier)
             throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, UnsupportedOperationException {
         checkFromToIndex(fromIndex, toIndex);
-        N.checkArgNotNull(supplier, cs.supplier);
-
-        final C c = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            c.add(elementData[i]);
-        }
-
-        return c;
+        return N.toCollection(elementData, fromIndex, toIndex, supplier);
     }
 
     /**
-     * Returns a Multiset containing all elements from specified range converted to their boxed type.
-     * The type of Multiset returned is determined by the provided supplier function.
-     * A Multiset is a collection that allows duplicate elements and provides occurrence counting.
+     * {@inheritDoc}
      *
-     * @param fromIndex the index of the first element (inclusive) to be included
-     * @param toIndex the index of the last element (exclusive) to be included
-     * @param supplier a function that creates a new {@code Multiset} instance with the
-     *                 specified initial capacity
-     * @return a {@code Multiset} containing the specified range of elements with their counts
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}, or adding the selected elements would exceed {@link Integer#MAX_VALUE} occurrences for an element in the supplied multiset
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
-     */
-    @Override
-    public Multiset<Double> toMultiset(final int fromIndex, final int toIndex, final IntFunction<Multiset<Double>> supplier)
-            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException {
-        checkFromToIndex(fromIndex, toIndex);
-        N.checkArgNotNull(supplier, cs.supplier);
-
-        final Multiset<Double> multiset = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            multiset.add(elementData[i]);
-        }
-
-        return multiset;
-    }
-
-    /**
-     * Returns an iterator over the elements in this list in proper sequence.
+     * <pre>{@code
+     * DoubleIterator it = DoubleList.of(1d, 2d).iterator();
+     * double first = it.nextDouble();  // 1.0
+     * }</pre>
      *
-     * <p>The returned iterator is <b>not</b> fail-fast: it iterates over the list's
-     * backing array directly, and concurrent structural modifications during iteration
-     * yield undefined results rather than a {@code ConcurrentModificationException}.</p>
-     *
-     * @return a {@code DoubleIterator} over the elements in this list
+     * @return a {@link DoubleIterator} that reads the elements in list order
      */
     @Override
     public DoubleIterator iterator() {
@@ -3461,39 +2472,34 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a {@code DoubleStream} with this list as its source.
+     * Returns a sequential stream over this list in list order.
      *
-     * <p>This method creates a stream that will iterate over all elements in
-     * this list in the order they appear.</p>
+     * <p>The stream captures the backing array and the range at creation. Later writes to
+     * that array can affect unread elements. Appending elements does not extend the range,
+     * and replacing the array leaves the stream reading the original array. Do not modify
+     * the list or the array during traversal.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * double sum = list.stream().sum();                       // returns 6.0
      * long count = list.stream().filter(d -> d > 1).count();  // returns 2
      * }</pre>
      *
-     * <p>The stream captures the backing array reference and the range endpoints when it is created,
-     * but the array contents stay live: a {@code set}, {@code sort} or element shift inside the captured
-     * range can be observed by a stream that has not consumed those positions yet. Growing the list
-     * afterwards does not extend the stream, and any operation that reallocates the backing array leaves
-     * the stream reading the old one. Do not modify the list while a stream over it is in flight.</p>
-     *
-     * @return a sequential {@code DoubleStream} over the elements in this list
+     * @return a sequential {@link DoubleStream} of the list elements
+     * @see #stream(int, int)
      */
     public DoubleStream stream() {
         return DoubleStream.of(elementData, 0, size());
     }
 
     /**
-     * Returns a {@code DoubleStream} with the specified range of this
-     * list as its source.
+     * Returns a sequential stream over the range {@code [fromIndex, toIndex)} in list order.
      *
-     * <p>This method creates a stream that will iterate over the elements from
-     * {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) in the order
-     * they appear in the list.</p>
+     * <p>The stream captures the backing array and the range at creation. Later writes to
+     * that array can affect unread elements. Appending elements does not extend the range,
+     * and replacing the array leaves the stream reading the original array. Do not modify
+     * the list or the array during traversal.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0, 4.0, 5.0);
      * double sum = list.stream(1, 4).sum();   // returns 9.0 (2.0 + 3.0 + 4.0)
@@ -3501,16 +2507,11 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * list.stream(0, 10);                     // throws IndexOutOfBoundsException (10 > size())
      * }</pre>
      *
-     * <p>The stream captures the backing array reference and the range endpoints when it is created,
-     * but the array contents stay live: a {@code set}, {@code sort} or element shift inside the captured
-     * range can be observed by a stream that has not consumed those positions yet. Growing the list
-     * afterwards does not extend the stream, and any operation that reallocates the backing array leaves
-     * the stream reading the old one. Do not modify the list while a stream over it is in flight.</p>
-     *
-     * @param fromIndex the index of the first element (inclusive) to be included
-     * @param toIndex the index of the last element (exclusive) to be included
-     * @return a sequential {@code DoubleStream} over the specified range of elements
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return a sequential {@link DoubleStream} of the selected elements
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #stream()
      */
     public DoubleStream stream(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -3519,12 +2520,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the first element in this list.
+     * Returns the first element without removing it. Use {@link #first()} to receive
+     * an empty optional when this list is empty.
      *
-     * <p>This method provides direct access to the first element without creating
-     * an {@code Optional} wrapper, but will throw an exception if the list is empty.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.getFirst();               // returns 1.0
@@ -3532,10 +2530,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList().getFirst();   // throws NoSuchElementException
      * }</pre>
      *
-     * @return the first double value in the list
+     * @return the first element
      * @throws NoSuchElementException if this list is empty
-     * @see #first()
      * @see #getLast()
+     * @see #removeFirst()
      */
     public double getFirst() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3544,12 +2542,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the last element in this list.
+     * Returns the last element without removing it. Use {@link #last()} to receive
+     * an empty optional when this list is empty.
      *
-     * <p>This method provides direct access to the last element without creating
-     * an {@code Optional} wrapper, but will throw an exception if the list is empty.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * list.getLast();               // returns 3.0
@@ -3557,10 +2552,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList().getLast();   // throws NoSuchElementException
      * }</pre>
      *
-     * @return the last double value in the list
+     * @return the last element
      * @throws NoSuchElementException if this list is empty
-     * @see #last()
      * @see #getFirst()
+     * @see #removeLast()
      */
     public double getLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3569,58 +2564,50 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Inserts the specified element at the beginning of this list.
+     * Inserts an element at the beginning of this list, shifting all existing elements
+     * one position to the right. This takes linear time.
      *
-     * <p>Shifts the element currently at position 0 (if any) and any subsequent
-     * elements to the right (adds one to their indices). This operation has
-     * O(n) time complexity where n is the size of the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(2.0, 3.0);
      * list.addFirst(1.0);   // list is now [1.0, 2.0, 3.0]
      *
      * DoubleList empty = new DoubleList();
-     * empty.addFirst(5.0);  // empty is now [5.0]
+     * empty.addFirst(5.0);  // empty = [5.0]
      * }</pre>
      *
-     * @param e the element to add at the beginning of the list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to insert
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(int, double)
+     * @see #addLast(double)
      */
     public void addFirst(final double e) throws OutOfMemoryError {
         add(0, e);
     }
 
     /**
-     * Appends the specified element to the end of this list.
+     * Appends an element to this list in amortized constant time.
      *
-     * <p>This is equivalent to calling {@code add(e)} and has amortized
-     * constant time complexity.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0);
      * list.addLast(3.0);   // list is now [1.0, 2.0, 3.0]
      *
      * DoubleList empty = new DoubleList();
-     * empty.addLast(5.0);  // empty is now [5.0]
+     * empty.addLast(5.0);  // empty = [5.0]
      * }</pre>
      *
-     * @param e the element to add at the end of the list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to append
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(double)
+     * @see #addFirst(double)
      */
     public void addLast(final double e) throws OutOfMemoryError {
         add(e);
     }
 
     /**
-     * Removes and returns the first element from this list.
+     * Removes and returns the first element, shifting all remaining elements
+     * one position to the left. This takes linear time.
      *
-     * <p>Shifts any subsequent elements to the left (subtracts one from their
-     * indices). This operation has O(n) time complexity where n is the size
-     * of the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * double removed = list.removeFirst();   // returns 1.0, list is now [2.0, 3.0]
@@ -3628,8 +2615,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList().removeFirst();        // throws NoSuchElementException
      * }</pre>
      *
-     * @return the first double value that was removed from the list
+     * @return the removed element
      * @throws NoSuchElementException if this list is empty
+     * @see #removeLast()
+     * @see #getFirst()
      */
     public double removeFirst() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3638,11 +2627,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Removes and returns the last element from this list.
+     * Removes and returns the last element in constant time.
      *
-     * <p>This operation has O(1) time complexity.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(1.0, 2.0, 3.0);
      * double removed = list.removeLast();   // returns 3.0, list is now [1.0, 2.0]
@@ -3650,8 +2636,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * new DoubleList().removeLast();        // throws NoSuchElementException
      * }</pre>
      *
-     * @return the last double value that was removed from the list
+     * @return the removed element
      * @throws NoSuchElementException if this list is empty
+     * @see #removeFirst()
+     * @see #getLast()
      */
     public double removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3662,18 +2650,13 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns the hash code value for this list.
+     * Returns a hash code based on the elements and their order, excluding unused capacity.
+     * The result is equivalent to {@code Arrays.hashCode(toArray())}.
+     * All NaNs have the same element hash. Positive and negative zero have different element hashes.
+     * Avoid modifying this list while it is a key in a hash map or an element of a hash set.
      *
-     * <p>The hash code is calculated based on the elements in the list and their
-     * order. Two lists with the same elements in the same order will have the
-     * same hash code.</p>
-     *
-     * <p>Element hashes come from {@link Double#hashCode(double)}, which hashes the {@code doubleToLongBits}
-     * pattern, so the result is consistent with {@link #equals(Object)} for {@code NaN} and for signed zero:
-     * lists holding {@code NaN} at the same positions share a hash code, while {@code 0.0} and {@code -0.0}
-     * hash differently.</p>
-     *
-     * @return the hash code value for this list
+     * @return the hash code of this list
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -3681,18 +2664,13 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Compares the specified object with this list for equality.
+     * Returns {@code true} if {@code obj} is a {@code DoubleList} with the same size and equal
+     * elements at every corresponding index.
+     * {@link Double#compare(double, double)} treats all NaNs as equal and distinguishes the two signed zeros.
      *
-     * <p>Returns {@code true} if and only if the specified object is also a
-     * {@code DoubleList}, both lists have the same size, and all corresponding
-     * pairs of elements in the two lists are equal. Two double values are
-     * compared using {@code Double.compare} (which means that
-     * {@code NaN} equals {@code NaN} and {@code -0.0} does not equal {@code 0.0}
-     * for this method).</p>
-     *
-     * @param obj the object to be compared for equality with this list
-     * @return {@code true} if the specified object is equal to this list,
-     *         {@code false} otherwise
+     * @param obj the object to compare with this list
+     * @return {@code true} if the lists are equal, {@code false} otherwise
+     * @see #hashCode()
      */
     @SuppressFBWarnings
     @Override
@@ -3709,51 +2687,51 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Returns a string representation of this list.
+     * Returns the elements in list order, enclosed in square brackets and separated
+     * by a comma and a space. An empty list is represented by {@code []}.
      *
-     * <p>The string representation consists of the list's elements in order,
-     * enclosed in square brackets ("[]"). Adjacent elements are separated by
-     * the characters ", " (comma and space). Elements are converted to strings
-     * using {@code String.valueOf(double)}.</p>
+     * <pre>{@code
+     * DoubleList.of(1d, 2d, 1d).toString();  // "[1.0, 2.0, 1.0]"
+     * }</pre>
      *
-     * <p>If the list is empty, returns "[]".</p>
-     *
-     * @return a string representation of this list
+     * @return the string representation of this list
      */
     @Override
     public String toString() {
         return size == 0 ? Strings.STR_FOR_EMPTY_ARRAY : N.toString(elementData, 0, size);
     }
 
-    /**
-     * @throws OutOfMemoryError if {@code minCapacity} is negative or exceeds the maximum supported array size, or the enlarged array cannot be allocated
-     */
-    private void ensureCapacity(final int minCapacity) throws OutOfMemoryError {
-        if (minCapacity < 0 || minCapacity > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError(
-                    "Required capacity is too large: " + (minCapacity < 0 ? "it overflowed the int range" : minCapacity + " > " + MAX_ARRAY_SIZE));
-        }
-
-        if (N.isEmpty(elementData)) {
-            elementData = new double[Math.max(DEFAULT_CAPACITY, minCapacity)];
-        } else if (minCapacity - elementData.length > 0) {
-            final int newCapacity = calNewCapacity(minCapacity, elementData.length);
-
-            elementData = Arrays.copyOf(elementData, newCapacity);
+    // Keep spare capacity until the next append would require a copy.
+    void reserveIfFull(final int capacity) {
+        if (size == elementData.length && capacity > size) {
+            elementData = Arrays.copyOf(elementData, capacity);
         }
     }
 
     /**
-     * Writes this list to the given stream using only the elements in {@code [0, size())}.
+     * Ensures that the backing array can hold at least {@code minCapacity} elements.
      *
-     * <p>The default serialized form would emit the whole backing array. That is wasteful for a list
-     * whose capacity exceeds its size, and — because {@link #DoubleList(double[], int)} and
-     * {@code of(double[], int)} adopt the caller's array without copying — it would also write out
-     * whatever the caller left beyond {@code size()}. This method writes the same two fields under the
-     * same names, so streams stay readable in both directions across this change.</p>
+     * @param minCapacity the required capacity
+     * @throws OutOfMemoryError if {@code minCapacity} is negative, exceeds the maximum supported
+     *         array size, or requires an array that cannot be allocated
+     */
+    private void ensureCapacity(final int minCapacity) throws OutOfMemoryError {
+        checkedCapacity(minCapacity);
+
+        if (elementData.length == 0) {
+            elementData = new double[Math.max(DEFAULT_CAPACITY, minCapacity)];
+        } else if (minCapacity > elementData.length) {
+            elementData = Arrays.copyOf(elementData, calNewCapacity(minCapacity, elementData.length));
+        }
+    }
+
+    /**
+     * Writes the elements in {@code [0, size())} to the stream. Excluding unused capacity
+     * keeps values beyond the logical end of a shared array out of the serialized form.
+     * The field names and types are unchanged so older streams remain readable.
      *
      * @param os the stream to write to
-     * @throws IOException if writing the list fields or backing-array contents to {@code os} fails
+     * @throws IOException if writing the list fields fails
      */
     @Serial
     private void writeObject(final ObjectOutputStream os) throws IOException {
@@ -3766,15 +2744,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     }
 
     /**
-     * Restores this list from the given stream, rejecting a stream whose {@code size} does not fit its
-     * {@code elementData}.
-     *
-     * <p>Without this check a corrupted or hand-crafted stream would deserialize successfully and then
-     * fail much later with an {@link IndexOutOfBoundsException} from an unrelated method.</p>
+     * Restores the list after verifying that the stored size fits the backing array.
      *
      * @param is the stream to read from
-     * @throws IOException if reading the serialized fields fails, or the stored array is null, has the wrong primitive type, or is inconsistent with the stored size
-     * @throws ClassNotFoundException if a class needed to restore a serialized field cannot be resolved
+     * @throws IOException if reading the fields fails, the stored array is {@code null} or has the wrong type,
+     *         or the stored size is negative or exceeds the array length
+     * @throws ClassNotFoundException if a class needed to restore a field cannot be resolved
      */
     @Serial
     private void readObject(final ObjectInputStream is) throws IOException, ClassNotFoundException {

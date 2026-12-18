@@ -23,27 +23,15 @@ import java.util.Map;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.type.Type;
-import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Abstract base class providing common functionality for JSON parser implementations.
- * This class extends {@link AbstractParser} and implements the {@link JsonParser} interface,
- * serving as the foundation for concrete JSON parsing implementations.
- *
- * <p>This class provides:</p>
- * <ul>
- *   <li>Common constants for JSON syntax characters (braces, brackets, quotation marks)</li>
- *   <li>Default type definitions for objects, strings, and booleans</li>
- *   <li>Default serialization and deserialization configurations</li>
- *   <li>Implementation of {@link JsonParser} methods with configuration support</li>
- * </ul>
- *
- * <p>Subclasses should focus on the specific parsing algorithms while leveraging
- * these common utilities and configurations for consistent JSON processing behavior.</p>
+ * Shares syntax constants, default configurations and overloads that delegate to the
+ * configuration-aware {@link JsonParser} operations. Map keys and values default to
+ * the {@code Object} handler inherited from {@link AbstractParser}.
  *
  * @see JsonParser
  * @see AbstractParser
@@ -69,15 +57,6 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
 
     /** Single quote, accepted on input as a non-standard string delimiter. */
     protected static final char _SINGLE_QUOTE = SK._SINGLE_QUOTE;
-
-    /** Cached {@code Object} type, used when no more specific type is known. */
-    protected static final Type<Object> objType = TypeFactory.getType(Object.class);
-
-    /** Cached {@code String} type. */
-    protected static final Type<String> strType = TypeFactory.getType(String.class);
-
-    /** Cached {@code Boolean} type. */
-    protected static final Type<Boolean> boolType = TypeFactory.getType(Boolean.class);
 
     /** Key type assumed for map entries when the configuration specifies none ({@code Object}). */
     protected static final Type<?> defaultKeyType = objType;
@@ -562,7 +541,7 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (Reader reader = new FileReader("users.json");
+     * try (Reader reader = new FileReader("users.json", StandardCharsets.UTF_8);
      *      Stream<User> userStream = parser.stream(reader, true, Type.of(User.class))) {
      *     userStream.forEach(System.out::println);
      * }

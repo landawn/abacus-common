@@ -5,9 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 
@@ -64,9 +61,7 @@ class StreamParallelConcatCleanupReview20261009Test extends TestBase {
     }
 
     @Test
-    void closesTemporaryExecutorWhenTheReaderStopsRightAfterALateChild() throws Exception {
-        final AsyncExecutor temporary = new AsyncExecutor(1, 1, 1, TimeUnit.SECONDS);
-        final ExecutorService pool = (ExecutorService) temporary.getExecutor();
+    void closesTemporaryExecutorWhenTheReaderStopsRightAfterALateChild() {
         final CountDownLatch firstQueued = new CountDownLatch(1);
         final Iterator<Integer> source = new Iterator<>() {
             private int next;
@@ -86,17 +81,21 @@ class StreamParallelConcatCleanupReview20261009Test extends TestBase {
             }
         };
         final Stream<Integer> combined = Stream.parallelConcat(List.of(Stream.of(source)), 1, 1);
+        final AsyncExecutor temporary = new AsyncExecutor(1, 1, 1, TimeUnit.SECONDS) {
+            @Override
+            public <R> ContinuableFuture<R> execute(final Callable<? extends R> command) {
+                // Close after the worker queues a value, before its reader publishes the child that owns
+                // the executor. Intercept the actual submission whether or not the caller keeps the future.
+                final ContinuableFuture<R> future = super.execute(command);
+                await(firstQueued);
+                combined.close();
+                return future;
+            }
+        };
+        final ExecutorService pool = (ExecutorService) temporary.getExecutor();
 
         try (MockedStatic<StreamBase> methods = mockStatic(StreamBase.class, CALLS_REAL_METHODS)) {
             methods.when(() -> StreamBase.checkAsyncExecutor(StreamBase.DEFAULT_ASYNC_EXECUTOR, 1)).thenReturn(temporary);
-            // Close the pipeline after the worker has queued an element but before the reader publishes the child that
-            // owns the executor - the moment a buffered() consumer on another thread can close it.
-            methods.when(() -> StreamBase.execute(any(AsyncExecutor.class), anyInt(), anyInt(), anyList(), any(Runnable.class))).thenAnswer(invocation -> {
-                final Object result = invocation.callRealMethod();
-                await(firstQueued);
-                combined.close();
-                return result;
-            });
 
             final Iterator<Integer> iterator = combined.iterator();
 
@@ -104,6 +103,26 @@ class StreamParallelConcatCleanupReview20261009Test extends TestBase {
             // used to keep the late child open, so nothing ever shut the temporary executor down.
             assertFalse(iterator.hasNext(), "cancellation must reclaim the late child without traversing its queued element");
             assertTrue(pool.isShutdown(), "a child created after pipeline closure must release its temporary executor");
+        } finally {
+            combined.close();
+            temporary.shutdown();
+        }
+    }
+
+    @Test
+    void closesTemporaryExecutorWhenIteratorConcatIsCancelledDuringStartup() {
+        final AsyncExecutor temporary = new AsyncExecutor(1, 1, 1, TimeUnit.SECONDS);
+        final ExecutorService pool = (ExecutorService) temporary.getExecutor();
+        final Stream<Integer> combined = Stream.parallelConcatIterators(List.of(List.of(1, 2).iterator()), 1, 1);
+
+        try (MockedStatic<StreamBase> methods = mockStatic(StreamBase.class, CALLS_REAL_METHODS)) {
+            methods.when(() -> StreamBase.checkAsyncExecutor(null, 1)).thenAnswer(invocation -> {
+                combined.close();
+                return temporary;
+            });
+
+            assertFalse(combined.iterator().hasNext());
+            assertTrue(pool.isShutdown());
         } finally {
             combined.close();
             temporary.shutdown();

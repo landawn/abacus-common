@@ -34,7 +34,189 @@ public class MultimapConversionTest extends MultimapTestSupport {
     private record Box(int v) {
     }
 
+    @Test
+    void invertHandlesRepeatedValuesWithoutExpandingCompactGroups() {
+        final Map<String, List<String>> source = new LinkedHashMap<>();
+        source.put("a", Collections.nCopies(Integer.MAX_VALUE, "x"));
+        source.put("b", Collections.nCopies(3, "x"));
+        final ListMultimap<String, String> lists = ListMultimap.wrap(source);
+
+        assertThrows(ArithmeticException.class, lists::invert);
+        assertThrows(ArithmeticException.class, () -> lists.invert(N::newListMultimap));
+        final SetMultimap<String, String> sets = lists.invert(N::newLinkedSetMultimap);
+        assertEquals(List.of("a", "b"), new ArrayList<>(sets.get("x")));
+
+        final Multimap<String, String, Multiset<String>> counted = N.newMultimap(LinkedHashMap::new, Suppliers.ofMultiset());
+        counted.put("a", "x");
+        counted.get("a").setCount("x", Integer.MAX_VALUE);
+        counted.put("a", "y");
+        final Multimap<String, String, Multiset<String>> inverse = counted.invert(n -> N.newMultimap(LinkedHashMap::new, Suppliers.ofMultiset()));
+        assertEquals(Integer.MAX_VALUE, inverse.get("x").getCount("a"));
+        assertEquals(1, inverse.get("y").getCount("a"));
+        assertEquals(2, inverse.keyCount());
+    }
+
+    @Test
+    void invertKeepsUserCollectionCallbacksAndListEncounterOrder() {
+        final Map<String, List<Integer>> source = new LinkedHashMap<>();
+        source.put("a", Collections.nCopies(3, 1));
+        source.put("b", Collections.nCopies(2, 1));
+        final ListMultimap<String, Integer> lists = ListMultimap.wrap(source);
+        final AtomicInteger calls = new AtomicInteger();
+        final ListMultimap<Integer, String> inverse = lists.invert(n -> N.newListMultimap(LinkedHashMap::new, () -> new ArrayList<String>() {
+            @Override
+            public boolean add(final String value) {
+                calls.incrementAndGet();
+                return super.add(value);
+            }
+        }));
+
+        assertEquals(5, calls.get());
+        assertEquals(List.of("a", "a", "a", "b", "b"), inverse.get(1));
+        assertEquals(inverse, lists.invert());
+    }
+
+    @Test
+    void stringFormHandlesRecursiveKeysAndValuesAndRecoversAfterExceptions() {
+        final ListMultimap<Object, Object> map = N.newListMultimap(java.util.IdentityHashMap.class);
+        map.put(map, map);
+        assertEquals("{(this Map)=[(this Map)]}", map.toString());
+
+        final ListMultimap<String, Object> nested = N.newLinkedListMultimap();
+        nested.put("x", map);
+        map.get(map).add(nested);
+        assertEquals("{x=[{(this Map)=[(this Map), (this Map)]}]}", nested.toString());
+
+        map.put(map, new Object() {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("unprintable");
+            }
+        });
+        assertThrows(IllegalStateException.class, nested::toString);
+        map.clear();
+        assertEquals("{x=[{}]}", nested.toString());
+    }
+
     // flatValues
+
+    @Test
+    void flatValuesHandlesRepeatedValuesWithoutExpandingThemForSets() {
+        final Map<String, List<Integer>> map = new LinkedHashMap<>();
+        map.put("a", Collections.nCopies(Integer.MAX_VALUE, 3));
+        map.put("b", Collections.nCopies(7, 2));
+        final ListMultimap<String, Integer> input = ListMultimap.wrap(map);
+
+        assertEquals(Set.of(2, 3), input.flatValues(IntFunctions.ofSet()));
+        assertEquals(List.of(3, 2), new ArrayList<>(input.flatValues(IntFunctions.ofLinkedHashSet())));
+        assertEquals(Set.of(2, 3), input.flatValues(IntFunctions.ofTreeSet()));
+        assertEquals(Set.of(2, 3), input.flatValues(n -> {
+            assertEquals(Integer.MAX_VALUE, n);
+            return new java.util.concurrent.ConcurrentSkipListSet<>();
+        }));
+
+        final Multiset<Integer> counts = input.flatValues(IntFunctions.ofMultiset());
+        assertEquals(Integer.MAX_VALUE, counts.getCount(3));
+        assertEquals(7, counts.getCount(2));
+        assertThrows(ArithmeticException.class, () -> input.flatValues(IntFunctions.ofList()));
+        assertThrows(ArithmeticException.class, () -> input.flatValues(IntFunctions.ofLinkedList()));
+
+        final List<Integer> target = new ArrayList<>();
+        assertThrows(ArithmeticException.class, () -> input.flatValues(n -> target));
+        assertTrue(target.isEmpty());
+    }
+
+    @Test
+    void flatValuesRejectsCombinedOverflowBeforeExpandingTheFirstGroup() {
+        final Map<String, List<Integer>> map = new LinkedHashMap<>();
+        map.put("a", Collections.nCopies(1 << 30, 1));
+        map.put("b", Collections.nCopies(1 << 30, 2));
+        final ListMultimap<String, Integer> input = ListMultimap.wrap(map);
+        assertThrows(ArithmeticException.class, () -> input.flatValues(IntFunctions.ofList()));
+        assertEquals(Set.of(1, 2), input.flatValues(IntFunctions.ofSet()));
+
+        final Multiset<Integer> source = N.newMultiset(LinkedHashMap::new);
+        source.add(1, 1 << 30);
+        source.add(2, 1 << 30);
+        final ListMultimap<String, Integer> lists = ListMultimap.of("a", 4);
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> lists.replaceValues("a", source));
+        assertTrue(failure.getCause() instanceof ArithmeticException);
+        assertEquals(List.of(4), lists.get("a"));
+    }
+
+    @Test
+    void flatValuesRejectsPopulatedTargetsAndEmptyCollectionsStillOwnedByTheSource() {
+        final ListMultimap<String, Integer> input = N.newListMultimap();
+        final List<Integer> existing = new ArrayList<>(List.of(7));
+        assertThrows(IllegalArgumentException.class, () -> input.flatValues(n -> input.allValues()));
+        assertThrows(IllegalArgumentException.class, () -> input.flatValues(n -> existing));
+        input.put("first", 1);
+        input.put("second", 2);
+        final List<Integer> owned = input.get("second");
+        owned.clear();
+        assertThrows(IllegalArgumentException.class, () -> input.flatValues(n -> existing));
+        assertThrows(IllegalArgumentException.class, () -> input.flatValues(n -> owned));
+        assertThrows(IllegalArgumentException.class, () -> input.flatValues(n -> input.get("first")));
+        assertEquals(List.of(7), existing);
+        assertEquals(List.of(1), input.get("first"));
+        assertTrue(owned.isEmpty());
+        assertEquals(List.of(1), input.flatValues(ArrayList::new));
+    }
+
+    @Test
+    void flatValuesPassesASaturatedHintWithoutConsultingTheSpliterator() {
+        final List<Integer> huge = new java.util.AbstractList<>() {
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Integer get(final int index) {
+                throw new AssertionError("Unexpected traversal");
+            }
+
+            @Override
+            public java.util.Spliterator<Integer> spliterator() {
+                throw new AssertionError("The count is already saturated");
+            }
+        };
+
+        final ListMultimap<String, Integer> input = ListMultimap.wrap(Map.of("a", huge, "b", List.of(2)));
+        assertEquals(Integer.MAX_VALUE, input.allValues().size());
+        final IllegalStateException stop = new IllegalStateException("before allocating the result");
+        assertSame(stop, assertThrows(IllegalStateException.class, () -> input.flatValues(n -> {
+            assertEquals(Integer.MAX_VALUE, n);
+            throw stop;
+        })));
+    }
+
+    @Test
+    void flatValuesPreservesOrderAndCustomBulkWritesAcrossGroupSizes() {
+        final ListMultimap<Integer, Integer> input = new ListMultimap<>(LinkedHashMap.class, ArrayList.class);
+        final List<Integer> expected = new ArrayList<>();
+        for (int key = 1; key <= 6; key++) {
+            for (int value = 0; value < key; value++) {
+                final Integer element = value == 0 ? null : value;
+                input.put(key, element);
+                expected.add(element);
+            }
+        }
+
+        assertEquals(expected, input.flatValues(ArrayList::new));
+        final List<Integer> groupSizes = new ArrayList<>();
+        final ArrayList<Integer> target = new ArrayList<>() {
+            @Override
+            public boolean addAll(final Collection<? extends Integer> c) {
+                groupSizes.add(c.size());
+                return super.addAll(c);
+            }
+        };
+
+        assertSame(target, input.flatValues(n -> target));
+        assertEquals(expected, target);
+        assertEquals(List.of(1, 2, 3, 4, 5, 6), groupSizes);
+    }
 
     @Test
     public void testC351_flatValues_nullFactory_NPE_onEmptyAndNonEmpty() {
@@ -333,6 +515,22 @@ public class MultimapConversionTest extends MultimapTestSupport {
         final SetMultimap<Integer, String> inverted = sorted.invert();
         assertEquals(LinkedHashMap.class, inverted.backingMap.getClass());
         assertEquals(List.of(2, 1), new ArrayList<>(inverted.keySet()));
+    }
+
+    @Test
+    void invertRejectsPrepopulatedAndAliasedDestinationsBeforeWriting() {
+        final ListMultimap<String, String> input = N.newListMultimap();
+        final ListMultimap<String, String> target = N.newListMultimap();
+        target.put("v", "existing");
+
+        assertThrows(IllegalArgumentException.class, () -> input.invert(n -> input));
+        assertThrows(IllegalArgumentException.class, () -> input.invert(n -> ListMultimap.wrap(input.backingMap)));
+        assertThrows(IllegalArgumentException.class, () -> input.invert(n -> target));
+        input.put("k", "v");
+        assertThrows(IllegalArgumentException.class, () -> input.invert(n -> input));
+        assertThrows(IllegalArgumentException.class, () -> input.invert(n -> target));
+        assertEquals(Map.of("k", List.of("v")), input.toMap());
+        assertEquals(Map.of("v", List.of("existing")), target.toMap());
     }
 
     @Test

@@ -33,6 +33,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -71,6 +72,7 @@ import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.function.TriConsumer;
+import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 import lombok.AllArgsConstructor;
@@ -126,7 +128,7 @@ import lombok.Data;
  * column names, and therefore has no {@code skipFirstRow} parameter. Each header name is the
  * {@link #CELL_TO_STRING} rendering of its cell: a text cell is taken verbatim, a numeric header
  * {@code 2024} becomes {@code "2024.0"}, a boolean {@code "true"}, a formula its formula text. Only a
- * missing cell, a {@code CellType.BLANK} cell or an empty string is replaced by a synthesized unique
+ * missing cell, a blank or error cell, or an empty string is replaced by a synthesized unique
  * {@code "Column_i"} (with a numeric suffix if needed); a whitespace-only name is kept as-is and, like
  * every other non-empty name, may not repeat within the header row. In contrast, the {@code readRowsFromSheet} and
  * {@code streamRowsFromSheet} families never interpret a row as headers; they expose a raw
@@ -143,15 +145,23 @@ import lombok.Data;
  *
  * <p>Streams returned by {@code streamRowsFromSheet} carry an {@code onClose()} handler that closes
  * the underlying workbook, which for {@code File}/{@code Path} sources also releases the file;
- * always use them in a try-with-resources block. CSV overloads that accept a {@link Writer} flush
- * the writer but leave closing it to the caller.
+ * always use them in a try-with-resources block. Closing stops the source iterator and releases its
+ * references to the workbook. Rows already returned still refer to their sheet and can keep the
+ * workbook data in memory. Copy out the values you need during traversal.</p>
+ *
+ * <p>CSV overloads that accept a {@link Writer} flush the writer but leave closing it to the caller.
+ *
+ * <p><b>Workbook text.</b> Both writers accept well-formed UTF-16 in headers and text cells.
+ * In XLSX they preserve literal Excel escape sequences such as {@code _x0041_} and encode control
+ * characters that cannot appear directly in XML. Sheet names in both formats must be valid XML 1.0
+ * text. Invalid sheet names and unpaired surrogates in text cause an {@code IllegalArgumentException}.
  *
  * <p><b>Limitations:</b> the write methods build the entire workbook in memory before persisting it
  * (no SXSSF streaming-write variant), so very large exports may exhaust memory.
  * {@code writeRowsToSheet} writes each data row using that row's own size, so rows wider or narrower
  * than {@code headers} are emitted ragged (no padding or truncation to the header column count); the
  * {@code Dataset} overloads are rectangular by construction. Excel's own limits apply to every writer: a cell
- * holds at most 32,767 characters, and a sheet at most 65,536 rows and 256 columns in XLS (1,048,576 rows and
+ * holds at most 32,767 UTF-16 code units, and a sheet at most 65,536 rows and 256 columns in XLS (1,048,576 rows and
  * 16,384 columns in XLSX), header row included; POI rejects content beyond them with an
  * {@code IllegalArgumentException}, and nothing is written. The {@code exportSheetToCsv} File-sink
  * overloads write UTF-8 (via {@link IOUtil#newOutputStreamWriter(OutputStream)}); supply a
@@ -192,9 +202,9 @@ import lombok.Data;
  * {@link com.landawn.abacus.exception.UncheckedIOException}. A missing sheet name causes
  * {@code IllegalArgumentException} in the readers; the writers validate the sheet name up front and throw
  * {@code IllegalArgumentException} - before any workbook or temporary file exists - for a name that is
- * {@code null}, empty, longer than 31 characters (which POI would otherwise silently truncate, so a later
- * read by the original name would fail), contains any of {@code : \ / ? * [ ]}, or starts or ends with an
- * apostrophe. Methods keep no shared workbook state. Callers must coordinate
+ * {@code null}, empty, longer than 31 UTF-16 code units (which POI would otherwise silently truncate, so a later
+ * read by the original name would fail), contains a character forbidden in XML 1.0 or any of
+ * {@code : \ / ? * [ ]}, or starts or ends with an apostrophe. Methods keep no shared workbook state. Callers must coordinate
  * access to shared destinations, mutable options, callbacks, and POI objects.
  *
  * <p><b>Unreadable sources.</b> POI rejects some sources that hold no workbook it can open with an
@@ -281,8 +291,7 @@ public final class ExcelUtil {
         case NUMERIC -> cell.getNumericCellValue();
         case BOOLEAN -> cell.getBooleanCellValue();
         case FORMULA -> cell.getCellFormula();
-        case BLANK -> "";
-        case ERROR -> "";
+        case BLANK, ERROR -> "";
         default -> throw new RuntimeException("Unsupported cell type: " + cell.getCellType());
     };
 
@@ -316,8 +325,7 @@ public final class ExcelUtil {
         case NUMERIC -> String.valueOf(cell.getNumericCellValue());
         case BOOLEAN -> String.valueOf(cell.getBooleanCellValue());
         case FORMULA -> cell.getCellFormula();
-        case BLANK -> "";
-        case ERROR -> "";
+        case BLANK, ERROR -> "";
         default -> throw new RuntimeException("Unsupported cell type: " + cell.getCellType());
     };
 
@@ -337,7 +345,7 @@ public final class ExcelUtil {
      * <p><b>Header handling:</b> the {@code readDatasetFromSheet} family always consumes the first
      * physically defined row returned by the sheet iterator as the header row and uses the
      * {@link #CELL_TO_STRING} rendering of those cells as column names (a numeric header {@code 2024}
-     * becomes {@code "2024.0"}, a formula its text); only a missing cell, a {@code CellType.BLANK} cell
+     * becomes {@code "2024.0"}, a formula its text). A missing cell, a blank or error cell,
      * or an empty string is replaced by a synthesized unique {@code "Column_i"} (with a numeric suffix
      * when needed), while a whitespace-only name is kept as-is and may not repeat. It has no
      * {@code skipFirstRow} parameter. This differs from the
@@ -629,9 +637,9 @@ public final class ExcelUtil {
         // with both positions instead of letting RowDataset fail later with only the name.
         final Map<String, Integer> headerPositions = HashMap.newHashMap(columnCount);
 
-        for (int i = 0; i < columnCount; i++) {
-            final Cell cell = headerRow.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
-            final String name = cell == null ? "" : CELL_TO_STRING.apply(cell);
+        for (final Cell cell : headerRow) {
+            final int i = cell.getColumnIndex();
+            final String name = CELL_TO_STRING.apply(cell);
 
             if (!name.isEmpty()) {
                 final Integer previous = headerPositions.putIfAbsent(name, i);
@@ -645,6 +653,12 @@ public final class ExcelUtil {
             }
         }
 
+        // The extractor may mutate the headers array. Keep a separate, mutable name list for the Dataset.
+        final List<String> columnNameList = new ArrayList<>(columnCount);
+        final List<List<Object>> columnList = new ArrayList<>(columnCount);
+        // Every physical row after the header contributes exactly one value to each column.
+        final int dataRowCount = Math.max(sheet.getPhysicalNumberOfRows() - 1, 0);
+
         for (int i = 0; i < columnCount; i++) {
             if (headers[i] == null) {
                 final String baseName = "Column_" + i;
@@ -657,32 +671,50 @@ public final class ExcelUtil {
 
                 headers[i] = generatedName;
             }
-        }
 
-        final List<List<Object>> columnList = new ArrayList<>(columnCount);
-        // Every physical row after the header adds exactly one element to each column, and the lists are
-        // adopted by the Dataset as-is: size them once instead of growing (and retaining the growth slack).
-        final int dataRowCount = Math.max(sheet.getPhysicalNumberOfRows() - 1, 0);
-
-        for (int i = 0; i < columnCount; i++) {
+            columnNameList.add(headers[i]);
             columnList.add(new ArrayList<>(dataRowCount));
         }
 
-        // Snapshot the column names before rowExtractor runs: the extractor receives the live headers array, and a
-        // rename or null it writes there must neither rename a column nor fail the read (List.of rejected null).
-        final List<String> columnNameList = new ArrayList<>(Arrays.asList(headers));
-        final Object[] output = new Object[columnCount];
+        if (rowExtractor == RowExtractors.DEFAULT) {
+            while (rowIter.hasNext()) {
+                appendRow(rowIter.next(), columnList);
+            }
+        } else {
+            final Object[] output = new Object[columnCount];
 
-        while (rowIter.hasNext()) {
-            Arrays.fill(output, null);
-            rowExtractor.accept(headers, rowIter.next(), output);
+            while (rowIter.hasNext()) {
+                Arrays.fill(output, null);
+                rowExtractor.accept(headers, rowIter.next(), output);
 
-            for (int i = 0; i < columnCount; i++) {
-                columnList.get(i).add(output[i]);
+                for (int i = 0; i < columnCount; i++) {
+                    columnList.get(i).add(output[i]);
+                }
             }
         }
 
         return RowDataset.fromOwnedColumns(columnNameList, columnList);
+    }
+
+    // HSSF and XSSF iterate physical cells in column order. Fill gaps directly in the destination
+    // columns to distinguish missing cells (null) from explicit blanks ("") without a row buffer
+    // or, in XSSF, a tree lookup for every column of every row.
+    private static void appendRow(final Row row, final List<List<Object>> columns) {
+        int index = 0;
+
+        for (final Cell cell : row) {
+            final int column = cell.getColumnIndex();
+
+            while (index < column) {
+                columns.get(index++).add(null);
+            }
+
+            columns.get(index++).add(CELL_GETTER.apply(cell));
+        }
+
+        while (index < columns.size()) {
+            columns.get(index++).add(null);
+        }
     }
 
     /**
@@ -1068,7 +1100,7 @@ public final class ExcelUtil {
      *
      * <p><b>Note:</b> The entire workbook is still loaded into memory via {@code WorkbookFactory.create()}.
      * The Stream API provides convenient iteration and early termination support and avoids building
-     * a separate Dataset, but it still retains the entire POI workbook in memory.</p>
+     * a separate Dataset, but it still retains the entire POI workbook in memory until closed.</p>
      *
      * <p><strong>Important:</strong> The Stream must be closed after use to release file handles
      * and workbook resources. Always use try-with-resources or explicitly call {@code close()}
@@ -1183,17 +1215,54 @@ public final class ExcelUtil {
             final Sheet sheet = sheetName == null ? workbook.getSheetAt(sheetIndex) : getRequiredSheet(workbook, sheetName);
             // Ownership transfers only after sheet selection and close-handler registration succeed.
             // This also releases the file-backed package when a sheet is missing or iteration stops early.
-            result = Stream.of(sheet.rowIterator()).skip(skipFirstRow ? 1 : 0).onClose(() -> {
-                try {
-                    workbook.close();
-                } catch (IOException e) {
-                    throw new UncheckedException(e);
-                }
-            });
+            final WorkbookRows rows = new WorkbookRows(workbook, sheet.rowIterator());
+            result = Stream.of(rows).skip(skipFirstRow ? 1 : 0).onClose(rows::closeResource);
             return result;
         } finally {
             if (result == null) {
                 IOUtil.closeQuietly(workbook);
+            }
+        }
+    }
+
+    // POI's row iterator retains the sheet's backing map even after exhaustion. Closing the workbook
+    // releases file handles, but a retained stream would still keep every row reachable through that map.
+    private static final class WorkbookRows extends ObjIteratorEx<Row> {
+        private Workbook workbook;
+        private volatile Iterator<Row> rows;
+
+        WorkbookRows(final Workbook workbook, final Iterator<Row> rows) {
+            this.workbook = workbook;
+            this.rows = rows;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return rows.hasNext();
+        }
+
+        @Override
+        public Row next() {
+            return rows.next();
+        }
+
+        @Override
+        public void closeResource() {
+            final Workbook toClose;
+            synchronized (this) {
+                toClose = workbook;
+                if (toClose == null) {
+                    return;
+                }
+
+                workbook = null;
+                rows = Collections.emptyIterator();
+            }
+
+            try {
+                toClose.close();
+            } catch (IOException e) {
+                throw new UncheckedException(e);
             }
         }
     }
@@ -1232,15 +1301,15 @@ public final class ExcelUtil {
      * ExcelUtil.writeRowsToSheet("Users", headers, rows, new File("users.xlsx"));
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive)
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param headers the column headers as a list of objects (will be converted to strings)
      * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front
      * @throws IllegalArgumentException if {@code headers}, {@code rows}, {@code outputExcelFile} or {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1275,16 +1344,16 @@ public final class ExcelUtil {
      * ExcelUtil.writeRowsToSheet("Report", headers, data, options, new File("report.xlsx"));
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive)
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param headers the column headers as a list of objects (will be converted to strings)
      * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows
      * @param sheetCreateOptions configuration options for sheet formatting (null to apply no formatting)
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front
      * @throws IllegalArgumentException if {@code headers}, {@code rows}, {@code outputExcelFile} or {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1336,8 +1405,10 @@ public final class ExcelUtil {
                 sheet.createFreezePane(0, 1);
             }
 
-            if (sheetCreateOptions.getAutoFilter() != null) {
-                sheet.setAutoFilter(sheetCreateOptions.getAutoFilter());
+            final CellRangeAddress autoFilter = sheetCreateOptions.getAutoFilter();
+
+            if (autoFilter != null) {
+                sheet.setAutoFilter(autoFilter);
             } else if (sheetCreateOptions.isAutoFilterByFirstRow() && columnCount > 0) {
                 // The filter reference includes both its header and every completed data row.
                 sheet.setAutoFilter(new CellRangeAddress(0, sheet.getLastRowNum(), 0, columnCount - 1));
@@ -1372,8 +1443,8 @@ public final class ExcelUtil {
      * ExcelUtil.writeRowsToSheet("CustomSheet", headers, rows, customFormatter, new File("custom.xlsx"));
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param headers the column headers as a list of objects (will be converted to strings).
      * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
@@ -1381,8 +1452,8 @@ public final class ExcelUtil {
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
      * @throws IllegalArgumentException if {@code headers}, {@code rows}, {@code sheetSetter}, {@code outputExcelFile} or
      *         {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1418,8 +1489,8 @@ public final class ExcelUtil {
      * }
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param headers the column headers as a list of objects (will be converted to strings).
      * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
@@ -1427,7 +1498,7 @@ public final class ExcelUtil {
      * @param format the workbook format to produce ({@link ExcelFormat#XLS} or {@link ExcelFormat#XLSX}), must not be {@code null}.
      * @throws IllegalArgumentException if {@code headers}, {@code rows}, {@code sheetSetter}, {@code outputStream}, {@code format} or
      *         {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
      *         Nothing is written to {@code outputStream} in that case.
      * @throws UncheckedException if writing the workbook to {@code outputStream} or closing the workbook fails with an {@code
      *         IOException}
@@ -1452,7 +1523,7 @@ public final class ExcelUtil {
      * @param dateTimeFormat the Excel format string for date-time cells, or {@code null} for the default
      * @throws IllegalArgumentException if {@code headers}, {@code rows}, {@code sheetSetter}, {@code outputStream}, {@code format} or
      *         {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see {@link #validateSheetName(String)}).
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
      *         Nothing is written to {@code outputStream} in that case.
      * @throws UncheckedException if writing the workbook to the output stream or closing the workbook fails
      */
@@ -1474,7 +1545,7 @@ public final class ExcelUtil {
             int columnIndex = 0;
 
             for (final Object header : headers) {
-                headerRow.createCell(columnIndex++).setCellValue(N.stringOf(header));
+                setCellText(headerRow.createCell(columnIndex++), N.stringOf(header));
             }
 
             int rowNum = 1;
@@ -1504,8 +1575,8 @@ public final class ExcelUtil {
      * This is a thin {@link Path}-based delegate to {@link #writeRowsToSheet(String, List, List, Consumer, File)};
      * the workbook format is inferred from the path's filename extension.
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param headers the column headers as a list of objects (will be converted to strings).
      * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
@@ -1513,8 +1584,8 @@ public final class ExcelUtil {
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
      * @throws IllegalArgumentException if {@code headers}, {@code rows}, {@code sheetSetter}, {@code outputExcelPath} or
      *         {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1545,14 +1616,14 @@ public final class ExcelUtil {
      * ExcelUtil.writeDatasetToSheet("ImportedData", dataset, new File("output.xlsx"));
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param dataset the Dataset containing the data to write, must not be {@code null}.
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
      * @throws IllegalArgumentException if {@code dataset}, {@code outputExcelFile} or {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1582,15 +1653,15 @@ public final class ExcelUtil {
      * ExcelUtil.writeDatasetToSheet("Analysis", dataset, options, new File("analysis.xlsx"));
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param dataset the Dataset containing the data to write, must not be {@code null}.
      * @param sheetCreateOptions configuration options for sheet formatting (null to apply no formatting).
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
      * @throws IllegalArgumentException if {@code dataset}, {@code outputExcelFile} or {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1634,16 +1705,16 @@ public final class ExcelUtil {
      * ExcelUtil.writeDatasetToSheet("FormattedData", dataset, formatter, new File("formatted.xlsx"));
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param dataset the Dataset containing the data to write, must not be {@code null}.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
      * @throws IllegalArgumentException if {@code dataset}, {@code sheetSetter}, {@code outputExcelFile} or {@code sheetName} is
      *         {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1679,15 +1750,15 @@ public final class ExcelUtil {
      * }
      * }</pre>
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param dataset the Dataset containing the data to write, must not be {@code null}.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
      * @param outputStream the stream to write the Excel data to; it is not closed by this method.
      * @param format the workbook format to produce ({@link ExcelFormat#XLS} or {@link ExcelFormat#XLSX}), must not be {@code null}.
      * @throws IllegalArgumentException if {@code dataset}, {@code sheetSetter}, {@code outputStream}, {@code format} or
      *         {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
      *         Nothing is written to {@code outputStream} in that case.
      * @throws UncheckedException if writing the workbook to {@code outputStream} or closing the workbook fails with an {@code
      *         IOException}
@@ -1710,7 +1781,7 @@ public final class ExcelUtil {
      * @param dateTimeFormat the Excel format string for date-time cells, or {@code null} for the default
      * @throws IllegalArgumentException if {@code dataset}, {@code sheetSetter}, {@code outputStream}, {@code format} or
      *         {@code sheetName} is {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see {@link #validateSheetName(String)}).
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
      *         Nothing is written to {@code outputStream} in that case.
      * @throws UncheckedException if writing the workbook to the output stream or closing the workbook fails
      */
@@ -1732,7 +1803,7 @@ public final class ExcelUtil {
             final Row headerRow = sheet.createRow(0);
 
             for (int i = 0; i < columnCount; i++) {
-                headerRow.createCell(i).setCellValue(dataset.getColumnName(i));
+                setCellText(headerRow.createCell(i), dataset.getColumnName(i));
             }
 
             final MutableInt rowNum = MutableInt.of(1);
@@ -1758,16 +1829,16 @@ public final class ExcelUtil {
      * This is a thin {@link Path}-based delegate to {@link #writeDatasetToSheet(String, Dataset, Consumer, File)};
      * the workbook format is inferred from the path's filename extension.
      *
-     * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
-     *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
+     * @param sheetName the sheet name, 1 to 31 UTF-16 code units of valid XML 1.0 text, excluding
+     *        {@code : \ / ? * [ ]} and leading or trailing apostrophes. Sheet names are case-insensitive.
      * @param dataset the Dataset containing the data to write, must not be {@code null}.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
      * @param outputExcelPath the path to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
      * @throws IllegalArgumentException if {@code dataset}, {@code sheetSetter}, {@code outputExcelPath} or {@code sheetName} is
      *         {@code null},
-     *         or if {@code sheetName} is empty, longer than 31 characters or contains a character POI rejects (see the parameter).
-     *         Validation occurs before any temporary file is created.
+     *         or if the sheet name is invalid or a header or text cell contains an unpaired surrogate.
+     *         The sheet name is validated before any temporary file is created.
      * @throws UncheckedException if creating or writing the temporary workbook file, closing the workbook or output stream, or replacing
      *         the destination file fails with an {@code IOException}
      */
@@ -1819,7 +1890,7 @@ public final class ExcelUtil {
 
         CellStyle dateTimeStyle() {
             if (dateTimeStyle == null) {
-                dateTimeStyle = newStyle(dateTimeFormat);
+                dateTimeStyle = dateTimeFormat.equals(dateFormat) ? dateStyle() : newStyle(dateTimeFormat);
             }
 
             return dateTimeStyle;
@@ -1848,7 +1919,7 @@ public final class ExcelUtil {
         if (cellValue == null) {
             cell.setBlank();
         } else if (cellValue instanceof String val) {
-            cell.setCellValue(val);
+            setCellText(cell, val);
         } else if (cellValue instanceof Boolean val) {
             cell.setCellValue(val);
         } else if (cellValue instanceof java.sql.Date val) { // date-only: must be tested before java.util.Date
@@ -1873,8 +1944,17 @@ public final class ExcelUtil {
         } else if (cellValue instanceof Number val) {
             cell.setCellValue(val.doubleValue());
         } else {
-            cell.setCellValue(N.stringOf(cellValue));
+            setCellText(cell, N.stringOf(cellValue));
         }
+    }
+
+    private static void setCellText(final Cell cell, final String text) {
+        // XMLBeans silently replaces unpaired surrogates with '?', which can even merge distinct headers.
+        if (Strings.containsUnpairedSurrogate(text)) {
+            throw new IllegalArgumentException("Unpaired surrogate in cell " + cell.getAddress());
+        }
+
+        cell.setCellValue(text);
     }
 
     private static void applyStyle(final Cell cell, final CellStyle style) {
@@ -1940,25 +2020,43 @@ public final class ExcelUtil {
     private static Workbook newWorkbookForOutput(final ExcelFormat format) throws IllegalArgumentException {
         N.checkArgNotNull(format, cs.format);
 
-        return format == ExcelFormat.XLS ? new HSSFWorkbook() : new XSSFWorkbook();
+        if (format == ExcelFormat.XLS) {
+            return new HSSFWorkbook();
+        }
+
+        final XSSFWorkbook workbook = new XSSFWorkbook();
+        // POI always decodes _xHHHH_ on read. Opt in to the matching encoder before writing any cells.
+        workbook.setEscapeLiteralUnicodeSequences(true);
+        return workbook;
     }
 
     /**
-     * Rejects a sheet name POI would refuse or silently alter, before any workbook or temporary file exists.
+     * Rejects invalid or lossy sheet names, before any workbook or temporary file exists.
      *
      * <p>{@code Workbook.createSheet} throws for {@code null}, an empty name and the characters
-     * {@code : \ / ? * [ ]}, but silently truncates a name longer than 31 characters - the write then
-     * "succeeds" while a later {@code getSheet(originalName)} finds nothing. Applying POI's own validation
-     * up front makes every bad name fail the same way, from the same place.</p>
+     * {@code : \ / ? * [ ]}, but silently truncates a name longer than 31 UTF-16 code units - the write then
+     * "succeeds" while a later {@code getSheet(originalName)} finds nothing. Use a consistent name
+     * contract across formats and also reject invalid XML 1.0 characters that POI accepts but cannot
+     * serialize in the XLSX workbook metadata.</p>
      *
      * @param sheetName the requested sheet name
-     * @throws IllegalArgumentException if {@code sheetName} is {@code null}, empty, longer than 31 characters,
-     *         contains any of {@code : \ / ? * [ ]}, or starts or ends with an apostrophe
+     * @throws IllegalArgumentException if {@code sheetName} is {@code null}, empty, longer than 31 UTF-16 code units,
+     *         contains a character forbidden in XML 1.0 or any of {@code : \ / ? * [ ]}, or starts or ends with an apostrophe
      */
     private static void validateSheetName(final String sheetName) throws IllegalArgumentException {
         N.checkArgNotNull(sheetName, cs.sheetName);
 
         WorkbookUtil.validateSheetName(sheetName);
+
+        for (int i = 0; i < sheetName.length();) {
+            final int cp = sheetName.codePointAt(i);
+
+            if ((cp < 0x20 && cp != '\t' && cp != '\n' && cp != '\r') || (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0xFFFE || cp == 0xFFFF) {
+                throw new IllegalArgumentException("Invalid XML character in sheet name at index " + i);
+            }
+
+            i += Character.charCount(cp);
+        }
     }
 
     /**
@@ -2290,7 +2388,7 @@ public final class ExcelUtil {
         // the date 2023-11-14 into its serial number "45244.59259259259". Locale.ROOT keeps the rendering
         // deterministic across machines. Because a formatted number can legitimately contain the separator
         // (a thousands-separator format yields "1,001"), the result is written as a quoted string field.
-        final DataFormatter dataFormatter = new DataFormatter(Locale.ROOT);
+        DataFormatter dataFormatter = null;
 
         boolean skipFirstRow = N.notEmpty(csvHeaders);
         // Replacement headers must use the same width as data records, including columns beyond
@@ -2324,27 +2422,36 @@ public final class ExcelUtil {
                     bw.write(IOUtil.LINE_SEPARATOR_UNIX);
                 }
 
-                final int cellCount = fieldCount;
+                // HSSF and XSSF visit physical cells in column order. Pad gaps while advancing once
+                // through the row to avoid a tree lookup for every XSSF field, including missing ones.
+                final Iterator<Cell> cells = row.iterator();
+                Cell cell = cells.hasNext() ? cells.next() : null;
 
-                for (int i = 0; i < cellCount; i++) {
+                for (int i = 0; i < fieldCount; i++) {
                     if (i > 0) {
                         bw.write(separator);
                     }
 
-                    final Cell cell = row.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
-
-                    if (cell == null) {
+                    if (cell == null || cell.getColumnIndex() != i) {
                         CsvUtil.writeField(bw, strType, "");
                     } else {
                         final CellType cellType = cell.getCellType();
                         switch (cellType) {
                             case BLANK, ERROR -> CsvUtil.writeField(bw, strType, "");
                             case STRING -> CsvUtil.writeField(bw, strType, cell.getStringCellValue());
-                            case NUMERIC -> CsvUtil.writeField(bw, strType, dataFormatter.formatCellValue(cell));
+                            case NUMERIC -> {
+                                if (dataFormatter == null) {
+                                    dataFormatter = new DataFormatter(Locale.ROOT);
+                                }
+
+                                CsvUtil.writeField(bw, strType, dataFormatter.formatCellValue(cell));
+                            }
                             case BOOLEAN -> CsvUtil.writeField(bw, boolType, cell.getBooleanCellValue());
                             case FORMULA -> CsvUtil.writeField(bw, strType, cell.getCellFormula());
                             default -> throw new IllegalStateException("Unsupported cell type: " + cellType);
                         }
+
+                        cell = cells.hasNext() ? cells.next() : null;
                     }
                 }
             }
@@ -2542,10 +2649,25 @@ public final class ExcelUtil {
             final String sep = Strings.nullToEmpty(cellSeparator);
 
             return row -> {
-                final StringBuilder sb = Objectory.createStringBuilder();
                 final int cellCount = Math.max(row.getLastCellNum(), 0);
+                if (cellCount == 0) {
+                    return "";
+                }
 
+                final StringBuilder sb = Objectory.createStringBuilder();
                 try {
+                    if (usePhysicalCells(row, cellCount, cellMapper)) {
+                        int previous = 0;
+                        for (final Cell cell : row) {
+                            final int column = cell.getColumnIndex();
+                            sb.repeat(sep, column - previous);
+                            sb.append(Strings.nullToEmpty(cellMapper.apply(cell)));
+                            previous = column;
+                        }
+
+                        return sb.toString();
+                    }
+
                     for (int i = 0; i < cellCount; i++) {
                         if (i > 0) {
                             sb.append(sep);
@@ -2596,6 +2718,19 @@ public final class ExcelUtil {
                 final int cellCount = Math.max(row.getLastCellNum(), 0);
                 final List<T> list = new ArrayList<>(cellCount);
 
+                if (usePhysicalCells(row, cellCount, cellMapper)) {
+                    for (final Cell cell : row) {
+                        final int column = cell.getColumnIndex();
+                        while (list.size() < column) {
+                            list.add(null);
+                        }
+
+                        list.add(cellMapper.apply(cell));
+                    }
+
+                    return list;
+                }
+
                 for (int i = 0; i < cellCount; i++) {
                     final Cell cell = row.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
                     list.add(cell == null ? null : cellMapper.apply(cell));
@@ -2603,6 +2738,14 @@ public final class ExcelUtil {
 
                 return list;
             };
+        }
+
+        // XSSF stores cells in a sorted map. Iterating wide rows avoids a boxed lookup for
+        // each position, including gaps. Keep indexed access for custom mappers and rows.
+        // A class literal would link POI's optional OOXML module even for a wide HSSF header.
+        private static boolean usePhysicalCells(final Row row, final int width, final Function<?, ?> mapper) {
+            return width > 256 && (mapper == CELL_GETTER || mapper == CELL_TO_STRING) && row != null
+                    && "org.apache.poi.xssf.usermodel.XSSFRow".equals(row.getClass().getName());
         }
     }
 
@@ -2719,6 +2862,22 @@ public final class ExcelUtil {
             N.checkArgNotNull(cellMapper, cs.cellMapper);
 
             return (header, row, output) -> {
+                if (RowMappers.usePhysicalCells(row, header.length, cellMapper) && output != null && output.length >= header.length) {
+                    int index = 0;
+                    for (final Cell cell : row) {
+                        final int column = cell.getColumnIndex();
+                        if (column >= header.length) {
+                            break;
+                        }
+                        Arrays.fill(output, index, column, null);
+                        output[column] = cellMapper.apply(cell);
+                        index = column + 1;
+                    }
+
+                    Arrays.fill(output, index, header.length, null);
+                    return;
+                }
+
                 for (int i = 0, len = header.length; i < len; i++) {
                     final Cell cell = row.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
                     output[i] = cell == null ? null : cellMapper.apply(cell);
@@ -2735,10 +2894,9 @@ public final class ExcelUtil {
      * for temporal cell values. Uses the builder pattern to enable fluent, readable
      * configuration with optional settings.
      *
-     * <p>These options are applied after all sheet data has been written, ensuring that formatting
-     * decisions can be based on the actual content. Auto-sizing, for example, adjusts column widths
-     * based on the actual data written to each column, and auto-filters are positioned based on the
-     * header row structure.</p>
+     * <p>Date and date-time formats are applied as cells are written. Column sizing, freeze panes
+     * and filters are applied after the last row, so auto-sizing includes all written values and
+     * automatic filters cover all data rows.</p>
      *
      * <p><b>Configuration Precedence Rules:</b>
      * <ul>
@@ -2752,7 +2910,7 @@ public final class ExcelUtil {
      *   <li><b>Basic Report:</b> Enable {@code autoSizeColumn} and {@code freezeFirstRow}</li>
      *   <li><b>Interactive Data:</b> Add {@code autoFilterByFirstRow} for filtering capabilities</li>
      *   <li><b>Large Dataset:</b> Use {@code freezePane} to freeze multiple columns/rows</li>
-     *   <li><b>Simple Export:</b> Leave all options disabled (default values)</li>
+     *   <li><b>Simple Export:</b> Keep the default date formats and disable sheet post-processing</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2777,7 +2935,7 @@ public final class ExcelUtil {
      *
      * ExcelUtil.writeDatasetToSheet("Detailed Analysis", dataset, advancedOptions, new File("analysis.xlsx"));
      *
-     * // Default (no formatting) - fastest option
+     * // Use the default date formats and skip sheet post-processing
      * ExcelUtil.SheetCreateOptions defaultOptions = new ExcelUtil.SheetCreateOptions();
      * ExcelUtil.writeDatasetToSheet("Raw Data", dataset, defaultOptions, new File("raw.xlsx"));
      * }</pre>
@@ -2793,8 +2951,7 @@ public final class ExcelUtil {
         /**
          * Creates a new instance of SheetCreateOptions with default values.
          * All boolean flags are initialized to {@code false}, and object references are {@code null},
-         * resulting in no special formatting being applied to the generated sheet. This is the
-         * fastest option as it skips all post-processing formatting operations.
+         * so the export uses the default date and date-time formats and skips sheet post-processing.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2907,7 +3064,7 @@ public final class ExcelUtil {
 
         /**
          * Excel number-format applied to cell values that carry both a date and a time
-         * ({@link java.util.Date}, {@link java.sql.Timestamp}, {@link java.time.LocalDateTime} and
+         * ({@link java.util.Date}, {@link java.sql.Time}, {@link java.sql.Timestamp}, {@link java.time.LocalDateTime} and
          * {@link java.util.Calendar}).
          *
          * <p><b>Default:</b> {@code null}; {@code null} or an empty string means {@link ExcelUtil#DEFAULT_DATE_TIME_FORMAT}</p>

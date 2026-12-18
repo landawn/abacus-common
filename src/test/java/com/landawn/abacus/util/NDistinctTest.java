@@ -20,6 +20,83 @@ import testfixtures.entity.extendDirty.basic.Account;
 public class NDistinctTest extends NTestSupport {
 
     @Test
+    public void densePrimitiveDistinctPreservesOrderAcrossTheBitmapTransition() {
+        final int size = 16_384;
+        final int[] ints = new int[size + 2];
+        final long[] longs = new long[size + 2];
+
+        // Repeats before the transition leave gaps in the array, while the
+        // in-place variants compact those same values into a shorter prefix.
+        for (int i = 0; i < size; i++) {
+            final int offset = i / 2 * 8191 % (size / 2);
+            ints[i + 1] = Integer.MIN_VALUE + offset;
+            longs[i + 1] = Long.MAX_VALUE - offset;
+        }
+
+        final int[] expectedInts = Arrays.stream(ints, 1, size + 1).distinct().toArray();
+        final long[] expectedLongs = Arrays.stream(longs, 1, size + 1).distinct().toArray();
+        final IntList intList = IntList.of(Arrays.copyOfRange(ints, 1, size + 2), size);
+        final LongList longList = LongList.of(Arrays.copyOfRange(longs, 1, size + 2), size);
+
+        assertArrayEquals(expectedInts, N.distinct(ints, 1, size + 1));
+        assertArrayEquals(expectedLongs, N.distinct(longs, 1, size + 1));
+        assertTrue(intList.removeDuplicates());
+        assertTrue(longList.removeDuplicates());
+        assertArrayEquals(expectedInts, intList.toArray());
+        assertArrayEquals(expectedLongs, longList.toArray());
+
+        // The unsigned distance between long extrema exceeds Long.MAX_VALUE.
+        final long[] extremes = { Long.MAX_VALUE, Long.MIN_VALUE, 0, Long.MIN_VALUE, Long.MAX_VALUE, -1 };
+        final long[] expected = { Long.MAX_VALUE, Long.MIN_VALUE, 0, -1 };
+        assertArrayEquals(expected, N.distinct(extremes));
+        final LongList extremeList = LongList.of(extremes);
+        assertTrue(extremeList.removeDuplicates());
+        assertArrayEquals(expected, extremeList.toArray());
+    }
+
+    @Test
+    public void removingConsecutivePrimitiveKeysBoundsDeletionScansAndKeepsZero() throws ReflectiveOperationException {
+        final int count = 2047;
+        final int[] ints = new int[count];
+        final long[] longs = new long[count];
+        final N.IntKeySet intKeys = new N.IntKeySet(count + 1);
+        final N.LongKeySet longKeys = new N.LongKeySet(count + 1);
+        assertTrue(intKeys.add(0));
+        assertTrue(longKeys.add(0));
+
+        // Invert the respective hash multipliers to fill consecutive slots across
+        // the end of a 4096-slot table, with no collisions during insertion.
+        for (int i = 0; i < count; i++) {
+            final int slot = (3072 + i) & 4095;
+            ints[i] = ((slot << 20) + 1) * 0x144CBC89;
+            longs[i] = (((long) slot << 52) + 1) * 0xF1DE83E19937733DL;
+            assertTrue(intKeys.add(ints[i]));
+            assertTrue(longKeys.add(longs[i]));
+        }
+
+        for (int i = 0; i < count; i++) {
+            assertTrue(intKeys.remove(ints[i]));
+            assertTrue(longKeys.remove(longs[i]));
+
+            if (i == 3) {
+                // Check the work limit directly. A time-based assertion would depend on the machine.
+                for (final Object keys : List.of(intKeys, longKeys)) {
+                    final var boxed = keys.getClass().getDeclaredField("boxed");
+                    boxed.setAccessible(true);
+                    assertTrue(boxed.get(keys) instanceof HashSet<?>);
+                }
+            }
+        }
+
+        assertEquals(1, intKeys.size());
+        assertEquals(1, longKeys.size());
+        assertTrue(intKeys.remove(0));
+        assertTrue(longKeys.remove(0));
+        assertTrue(intKeys.isEmpty());
+        assertTrue(longKeys.isEmpty());
+    }
+
+    @Test
     public void distinctPreservesSeparateArrayReferencesAndOneNull() {
         final Object first = new int[] { 1 };
         final Object second = new int[] { 1 };

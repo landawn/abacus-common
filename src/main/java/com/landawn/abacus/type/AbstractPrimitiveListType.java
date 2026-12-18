@@ -19,9 +19,7 @@ import java.io.IOException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.PrimitiveList;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
@@ -84,57 +82,10 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         return null;
     }
 
+    // Built-in primitive arrays use these overloads with their full length. Lists pass the logical prefix
+    // of the backing array, with the same formatting and no snapshot or element boxing.
     static String stringOf(final char[] x, final int length) {
-        if (x == null) {
-            return null; // NOSONAR
-        } else if (length == 0) {
-            return STR_FOR_EMPTY_ARRAY;
-        }
-
-        final StringBuilder sb = Objectory.createStringBuilder(calculateBufferSize(length, 5));
-
-        try {
-            sb.append(SK._BRACKET_L);
-
-            for (int i = 0, len = length; i < len; i++) {
-                if (i > 0) {
-                    sb.append(ELEMENT_SEPARATOR);
-                }
-
-                sb.append(SK.SINGLE_QUOTE);
-
-                final char ch = x[i];
-
-                /*
-                 * EscapeUtil.escapeEcmaScript leaves printable ASCII (' ' .. 0x7f) unchanged except for the four
-                 * characters it rewrites (', ", \ and /); append those chars directly instead of allocating a
-                 * one-char String, a StringWriter and the escaped result per element.
-                 */
-                if (ch >= ' ' && ch <= 0x7f && ch != '\'' && ch != '"' && ch != '\\' && ch != '/') {
-                    sb.append(ch);
-                } else if (ch > 0x7f) {
-                    // escapeEcmaScript writes a lone char above U+007F (a surrogate half included, as each char is escaped on
-                    // its own) as a backslash, 'u' and four upper-case hex digits: build that text without the per-char
-                    // String, StringWriter and translator chain.
-                    sb.append('\\').append('u');
-
-                    for (int shift = 12; shift >= 0; shift -= 4) {
-                        final int digit = (ch >> shift) & 0xF;
-                        sb.append((char) (digit < 10 ? '0' + digit : 'A' + digit - 10));
-                    }
-                } else {
-                    sb.append(EscapeUtil.escapeEcmaScript(String.valueOf(ch)));
-                }
-
-                sb.append(SK.SINGLE_QUOTE);
-            }
-
-            sb.append(SK._BRACKET_R);
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
-        }
+        return x == null ? null : AbstractArrayType.stringOfCharacters(x, null, length);
     }
 
     static void appendTo(final Appendable appendable, final char[] x, final int length) throws NullPointerException, IOException {
@@ -143,7 +94,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             appendable.append(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     appendable.append(ELEMENT_SEPARATOR);
                 }
@@ -160,36 +111,17 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else if (!(writer instanceof BufferedJsonWriter)) {
-            // Non-JSON writers (XML, CSV) must preserve array delimiters and controls until valueOf decodes them.
-            writer.writeCharacter(stringOf(x, length));
+            AbstractArrayType.writeCharacters(writer, x, null, length);
         } else {
             writer.write(SK._BRACKET_L);
 
             final char charQuotation = (config == null) ? SK.CHAR_ZERO : config.getCharQuotation();
 
-            if (charQuotation > 0) {
-                for (int i = 0, len = length; i < len; i++) {
-                    if (i > 0) {
-                        writer.write(ELEMENT_SEPARATOR);
-                    }
-
-                    writer.write(charQuotation);
-
-                    if (x[i] == '\'' && charQuotation == '\'') {
-                        writer.write('\\');
-                    }
-
-                    writer.writeCharacter(x[i]);
-                    writer.write(charQuotation);
+            for (int i = 0; i < length; i++) {
+                if (i > 0) {
+                    writer.write(ELEMENT_SEPARATOR);
                 }
-            } else {
-                for (int i = 0, len = length; i < len; i++) {
-                    if (i > 0) {
-                        writer.write(ELEMENT_SEPARATOR);
-                    }
-
-                    writer.writeCharacter(x[i]);
-                }
+                AbstractCharacterType.writeCharacter(writer, x[i], charQuotation);
             }
 
             writer.write(SK._BRACKET_R);
@@ -212,7 +144,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             appendable.append(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     appendable.append(ELEMENT_SEPARATOR);
                 }
@@ -230,7 +162,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             writer.write(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     writer.write(ELEMENT_SEPARATOR);
                 }
@@ -284,7 +216,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             appendable.append(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     appendable.append(ELEMENT_SEPARATOR);
                 }
@@ -302,7 +234,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             writer.write(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     writer.write(ELEMENT_SEPARATOR);
                 }
@@ -374,7 +306,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             writer.write(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     writer.write(ELEMENT_SEPARATOR);
                 }
@@ -446,7 +378,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             writer.write(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     writer.write(ELEMENT_SEPARATOR);
                 }
@@ -518,38 +450,15 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
             writer.write(NULL_CHAR_ARRAY);
         } else {
             writer.write(SK._BRACKET_L);
-            final char quotation = length > 0 && config != null && config.isWriteLongAsString() ? config.getStringQuotation() : 0;
+            final char quotation = length > 0 ? AbstractLongType.longQuotation(config) : 0;
+            final boolean escapeQuotation = !(writer instanceof BufferedJsonWriter);
 
-            if (quotation != 0) {
-                if (writer instanceof BufferedJsonWriter) {
-                    for (int i = 0; i < length; i++) {
-                        if (i > 0) {
-                            writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                        }
-
-                        writer.write(quotation);
-                        writer.write(x[i]);
-                        writer.write(quotation);
-                    }
-                } else {
-                    for (int i = 0; i < length; i++) {
-                        if (i > 0) {
-                            writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                        }
-
-                        writer.writeCharacter(quotation);
-                        writer.write(x[i]);
-                        writer.writeCharacter(quotation);
-                    }
+            for (int i = 0; i < length; i++) {
+                if (i > 0) {
+                    writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
                 }
-            } else {
-                for (int i = 0; i < length; i++) {
-                    if (i > 0) {
-                        writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                    }
 
-                    writer.write(x[i]);
-                }
+                AbstractLongType.writeLong(writer, x[i], quotation, escapeQuotation);
             }
 
             writer.write(SK._BRACKET_R);
@@ -616,7 +525,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             writer.write(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     writer.write(ELEMENT_SEPARATOR);
                 }
@@ -688,7 +597,7 @@ public abstract class AbstractPrimitiveListType<T extends PrimitiveList<?, ?, ?>
         } else {
             writer.write(SK._BRACKET_L);
 
-            for (int i = 0, len = length; i < len; i++) {
+            for (int i = 0; i < length; i++) {
                 if (i > 0) {
                     writer.write(ELEMENT_SEPARATOR);
                 }

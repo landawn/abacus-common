@@ -84,10 +84,10 @@ public interface LongNConsumer {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongNConsumer logger = args -> System.out.println("Processing " + args.length + " values");
-     * LongNConsumer processor = args -> processValues(args);
-     * LongNConsumer combined = processor.andThen(logger);
-     * combined.accept(10L, 20L, 30L);   // First processes, then logs
+     * List<Long> totals = new ArrayList<>();
+     * LongNConsumer sum = values -> totals.add(Arrays.stream(values).sum());
+     * LongNConsumer count = values -> totals.add((long) values.length);
+     * sum.andThen(count).accept(10L, 20L, 30L);   // totals contains [60, 3]
      * }</pre>
      *
      * @param after the operation to perform after this operation.

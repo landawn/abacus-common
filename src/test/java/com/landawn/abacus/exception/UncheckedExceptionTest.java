@@ -23,6 +23,71 @@ import com.landawn.abacus.TestBase;
 public class UncheckedExceptionTest extends TestBase {
 
     @Test
+    public void formattingFailurePreservesCauseAndSuppressedExceptions() {
+        final IOException cause = new IOException() {
+            @Override
+            public String getLocalizedMessage() {
+                throw new AssertionError("format");
+            }
+        };
+        final IOException cleanup = new IOException("close");
+        cause.addSuppressed(cleanup);
+
+        final UncheckedException wrapped = new UncheckedException(cause);
+        assertEquals(cause.getClass().getName(), wrapped.getMessage());
+        Assertions.assertSame(cause, wrapped.getCause());
+        Assertions.assertArrayEquals(new Throwable[] { cleanup }, wrapped.getSuppressed());
+        assertEquals("context", new UncheckedException("context", cause).getMessage());
+        assertEquals("java.io.IOException: read", new UncheckedIOException(new IOException("read")).getMessage());
+    }
+
+    @Test
+    @SuppressWarnings("removal")
+    public void formattingFatalErrorsPropagateUnchanged() {
+        final OutOfMemoryError oom = new OutOfMemoryError("oom");
+        final InternalError internal = new InternalError("internal");
+        final StackOverflowError stackOverflow = new StackOverflowError("overflow");
+        final ThreadDeath threadDeath = new ThreadDeath();
+
+        Assertions.assertSame(oom, assertThrows(OutOfMemoryError.class, () -> new UncheckedException(failingCause(oom))));
+        Assertions.assertSame(internal, assertThrows(InternalError.class, () -> new UncheckedException(failingCause(internal))));
+        Assertions.assertSame(stackOverflow, assertThrows(StackOverflowError.class, () -> new UncheckedException(failingCause(stackOverflow))));
+        Assertions.assertSame(threadDeath, assertThrows(ThreadDeath.class, () -> new UncheckedException(failingCause(threadDeath))));
+    }
+
+    @Test
+    public void formattingInterruptedExceptionRestoresInterruptStatus() {
+        final IOException cause = failingCause(new InterruptedException("interrupted during format"));
+        final IOException cleanup = new IOException("close");
+        cause.addSuppressed(cleanup);
+
+        Thread.interrupted();
+        try {
+            final UncheckedException wrapped = new UncheckedException(cause);
+            assertEquals(cause.getClass().getName(), wrapped.getMessage());
+            Assertions.assertSame(cause, wrapped.getCause());
+            Assertions.assertArrayEquals(new Throwable[] { cleanup }, wrapped.getSuppressed());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private static IOException failingCause(final Throwable formattingFailure) {
+        return new IOException() {
+            @Override
+            public String getLocalizedMessage() {
+                throw sneakyThrow(formattingFailure);
+            }
+        };
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> RuntimeException sneakyThrow(final Throwable t) throws E {
+        throw (E) t;
+    }
+
+    @Test
     public void testConstructorWithCause() {
         IOException cause = new IOException("IO error");
         UncheckedException exception = new UncheckedException(cause);

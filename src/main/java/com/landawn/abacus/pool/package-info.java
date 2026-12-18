@@ -61,13 +61,16 @@
  * {@code isClosed()}, and {@code close()} remain available, as do the generic implementations'
  * {@code equals}, {@code hashCode}, and {@code toString} methods. Pools are
  * {@link java.lang.AutoCloseable} and also register a JVM shutdown hook to destroy their contents
- * on exit. Runtime metrics are available as an immutable {@link PoolStats} snapshot from
+ * on exit. The factory implementations register on construction. Subclasses of the two
+ * generic implementations defer automatic registration and periodic eviction until the
+ * first admission attempt that reaches the open pool under its lock.
+ * Runtime metrics are available as an immutable {@link PoolStats} snapshot from
  * {@link Pool#stats()}.</p>
  *
  * <p>Every {@link Pool} is {@link java.io.Serializable}. {@link AbstractPoolable} is not: it
  * represents a live pooled resource. Serializing a pool that still contains {@code AbstractPoolable}
- * or {@link PoolableAdapter} values fails with {@link java.io.NotSerializableException}. An empty
- * pool still serializes. If persistence is wanted, snapshot configuration or statistics and
+ * or {@link PoolableAdapter} values fails with {@link java.io.NotSerializableException}. Even an empty
+ * pool requires a serializable memory measure when one is configured. To persist a pool, snapshot configuration or statistics and
  * reconstruct live resources from that snapshot.</p>
  *
  * <h2>Usage example</h2>

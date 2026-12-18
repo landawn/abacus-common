@@ -50,8 +50,8 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * UnifiedStatus missing = UnifiedStatus.fromCodeOrNull(10);  // returns null
  *
  * // Checking status
- * if (userStatus == UnifiedStatus.ACTIVE) {
- *     // Allow access
+ * if (retrieved == UnifiedStatus.PROCESSING) {
+ *     // Report that processing is in progress
  * }
  * }</pre>
  *

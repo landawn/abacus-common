@@ -67,12 +67,6 @@ public final class BigIntegerType extends NumberType<BigInteger> {
      * Converts a {@link java.math.BigInteger} to its base-10 decimal string representation.
      * Delegates to {@link java.math.BigInteger#toString(int) BigInteger.toString(10)}.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code BigInteger} to convert; may be {@code null}
      * @return the decimal string representation of the value,
      *         or {@code null} if {@code x} is {@code null}
@@ -88,10 +82,6 @@ public final class BigIntegerType extends NumberType<BigInteger> {
      * Parses a base-10 decimal string and returns a new {@link java.math.BigInteger}.
      * Leading and trailing whitespace is trimmed before parsing; a whitespace-only string trims to empty
      * and throws {@link NumberFormatException}.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the decimal string to parse; may be {@code null} or empty
      * @return a new {@code BigInteger} parsed from the string,
@@ -159,7 +149,8 @@ public final class BigIntegerType extends NumberType<BigInteger> {
             to--;
         }
 
-        return new BigInteger(new String(cbuf, from, to - from), 10);
+        final long value = shortDecimal(cbuf, from, to);
+        return value == Long.MIN_VALUE ? new BigInteger(new String(cbuf, from, to - from), 10) : BigInteger.valueOf(value);
     }
 
     /**
@@ -177,9 +168,7 @@ public final class BigIntegerType extends NumberType<BigInteger> {
     @MayReturnNull
     @Override
     public BigInteger get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException {
-        final String stringValue = rs.getString(columnIndex);
-
-        return Strings.isEmpty(stringValue) ? null : new BigInteger(stringValue.trim());
+        return super.get(rs, columnIndex);
     }
 
     /**
@@ -197,9 +186,7 @@ public final class BigIntegerType extends NumberType<BigInteger> {
     @MayReturnNull
     @Override
     public BigInteger get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException {
-        final String stringValue = rs.getString(columnName);
-
-        return Strings.isEmpty(stringValue) ? null : new BigInteger(stringValue.trim());
+        return super.get(rs, columnName);
     }
 
     /**
@@ -216,7 +203,7 @@ public final class BigIntegerType extends NumberType<BigInteger> {
      */
     @Override
     public void set(final PreparedStatement statement, final int columnIndex, final BigInteger x) throws NullPointerException, SQLException {
-        statement.setString(columnIndex, (x == null) ? null : x.toString());
+        super.set(statement, columnIndex, x);
     }
 
     /**
@@ -233,6 +220,6 @@ public final class BigIntegerType extends NumberType<BigInteger> {
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final BigInteger x) throws NullPointerException, SQLException {
-        statement.setString(parameterName, (x == null) ? null : x.toString());
+        super.set(statement, parameterName, x);
     }
 }

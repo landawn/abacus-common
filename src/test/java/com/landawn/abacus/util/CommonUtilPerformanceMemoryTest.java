@@ -590,8 +590,8 @@ public class CommonUtilPerformanceMemoryTest extends TestBase {
             }
         }
 
-        // G014-02: lastElements(Iterable, n) on a Collection without a descending iterator (the ArrayDeque window path) sizes the
-        // window for exactly n elements; pins elements, order, null elements and the fresh mutable ArrayList result.
+        // Check the forward-only window around the original capacity boundary. The result stays mutable, preserves
+        // encounter order and keeps any nulls in the selected suffix.
         @Test
         void testLastElements_windowPathAroundOldCapacityCap() {
             final List<Integer> values = distinctValues(3000);

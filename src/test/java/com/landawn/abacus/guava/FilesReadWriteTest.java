@@ -35,7 +35,6 @@ import org.junit.jupiter.api.function.Executable;
 import com.google.common.io.ByteSource;
 import com.google.common.io.CharSource;
 import com.google.common.io.FileWriteMode;
-import com.landawn.abacus.util.ImmutableList;
 
 /** Files readwrite contracts. */
 @SuppressWarnings("resource")
@@ -351,6 +350,27 @@ public class FilesReadWriteTest extends FilesTestSupport {
 
         File latin = writeRawBytes("read-string-latin.txt", "Línea".getBytes(StandardCharsets.ISO_8859_1));
         assertEquals("Línea", Files.readString(latin, StandardCharsets.ISO_8859_1));
+    }
+
+    @Test
+    public void readStringDecodesWideCharactersAndRejectsTruncatedCodeUnits() throws IOException {
+        final String value = "\u6771\u4eac\r\n\uD83D\uDE00";
+        for (final Charset charset : List.of(StandardCharsets.UTF_16, StandardCharsets.UTF_16BE, StandardCharsets.UTF_16LE)) {
+            final byte[] bytes = value.getBytes(charset);
+            final File complete = writeRawBytes("complete-" + charset.name(), bytes);
+            assertEquals(value, Files.readString(complete, charset), charset.name());
+            final File truncated = writeRawBytes("truncated-" + charset.name(), Arrays.copyOf(bytes, bytes.length - 1));
+            assertThrows(MalformedInputException.class, () -> Files.readString(truncated, charset), charset.name());
+        }
+    }
+
+    @Test
+    public void readStringPreservesDoubleByteCharactersWithoutAByteOrderMark() throws IOException {
+        Assumptions.assumeTrue(Charset.isSupported("Shift_JIS"));
+        final Charset charset = Charset.forName("Shift_JIS");
+        final String value = "\u6771\u4eac";
+        final File file = writeRawBytes("two-byte.txt", value.getBytes(charset));
+        assertEquals(value, Files.readString(file, charset));
     }
 
     @Test

@@ -58,16 +58,25 @@ import java.lang.annotation.Target;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * public class StreamProcessor<T> {
- *     @IntermediateOp
- *     public StreamProcessor<T> filter(Predicate<T> predicate) {
- *         // Returns a new stage without consuming elements.
- *         return new FilteredStream<>(this, predicate);
+ *     private final java.util.stream.Stream<T> stream;
+ *
+ *     public StreamProcessor(java.util.stream.Stream<T> stream) {
+ *         this.stream = stream;
  *     }
  *
  *     @IntermediateOp
- *     public <R> StreamProcessor<R> map(Function<T, R> mapper) {
- *         // Lazy transformation — runs only when a terminal op is invoked.
- *         return new MappedStream<>(this, mapper);
+ *     public StreamProcessor<T> filter(java.util.function.Predicate<? super T> predicate) {
+ *         return new StreamProcessor<>(stream.filter(predicate));
+ *     }
+ *
+ *     @IntermediateOp
+ *     public <R> StreamProcessor<R> map(java.util.function.Function<? super T, ? extends R> mapper) {
+ *         return new StreamProcessor<>(stream.map(mapper));
+ *     }
+ *
+ *     @TerminalOp
+ *     public java.util.List<T> toList() {
+ *         return stream.toList();   // Traversal starts here.
  *     }
  * }
  *

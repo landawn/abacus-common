@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 
@@ -284,6 +285,21 @@ public class LongArrayTypeTest extends TestBase {
     }
 
     // ---- deep review 2026-09-25 G014 end ----
+
+    @Test
+    public void escapesEachValueWithTheSameQuotation() throws IOException {
+        final JsonXmlSerConfig<?> config = mock(JsonXmlSerConfig.class);
+        when(config.isWriteLongAsString()).thenReturn(true);
+        when(config.getStringQuotation()).thenReturn('"', (char) 0);
+
+        final BufferedXmlWriter xml = Objectory.createBufferedXmlWriter();
+        try {
+            longArrayType.serializeTo(xml, new Long[] { 17L, null, -42L }, config);
+            assertEquals("[&quot;17&quot;, null, &quot;-42&quot;]", xml.toString());
+        } finally {
+            Objectory.recycle(xml);
+        }
+    }
 
     @Test
     public void testSerializeTo_escapeQuotationOnNonJsonWriters() throws IOException {

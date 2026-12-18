@@ -24,6 +24,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -44,6 +45,138 @@ import com.landawn.abacus.util.Tuple.Tuple6;
 import com.landawn.abacus.util.Tuple.Tuple7;
 
 public class FuturesTest extends TestBase {
+
+    @Test
+    public void repeatedPlainFutureNeedsOnlyOneCompletionObserver() throws Exception {
+        final CompletableFuture<Integer> input = new CompletableFuture<>();
+        final ContinuableFuture<Integer> any = Futures.anyOf(ImmutableCollection.wrap(Collections.nCopies(4096, input)));
+        assertThrows(TimeoutException.class, () -> any.get(1, TimeUnit.NANOSECONDS));
+        assertEquals(1, input.getNumberOfDependents());
+        input.complete(17);
+        assertEquals(17, any.get());
+    }
+
+    @Test
+    public void repeatedIterationSharesTheObservationAndInvokesEachHandler() {
+        final CompletableFuture<Integer> input = new CompletableFuture<>();
+        final List<Integer> handled = new ArrayList<>();
+        final ObjIterator<Integer> results = Futures.iterate(Collections.nCopies(3, ContinuableFuture.wrap(input)), result -> {
+            handled.add(result.orElseIfFailure(null));
+            return handled.size();
+        });
+        assertEquals(1, input.getNumberOfDependents());
+        input.complete(7);
+        assertTrue(results.hasNext());
+        assertTrue(results.hasNext());
+        assertEquals(1, results.next());
+        assertEquals(2, results.next());
+        assertEquals(3, results.next());
+        assertFalse(results.hasNext());
+        assertEquals(List.of(7, 7, 7), handled);
+
+        final ObjIterator<Integer> many = Futures.iterate(Collections.nCopies(Integer.MAX_VALUE, ContinuableFuture.completed(19)));
+        assertEquals(19, many.next());
+        Futures.cancelPendingRelays(many);
+        assertFalse(many.hasNext());
+    }
+
+    @Test
+    public void repeatedIterationPublishesOnlyOneTimeout() {
+        final CompletableFuture<Integer> input = new CompletableFuture<>();
+        final ObjIterator<Exception> outcomes = Futures.iterate(Collections.nCopies(3, input), 1, TimeUnit.NANOSECONDS, Result::getException);
+        assertInstanceOf(TimeoutException.class, outcomes.next());
+        assertFalse(outcomes.hasNext());
+        assertFalse(input.isCancelled());
+    }
+
+    @Test
+    public void largeRepeatedInputsValidateAndCancelBeforeAllocatingResults() throws Exception {
+        final List<Future<Integer>> missing = Collections.nCopies(Integer.MAX_VALUE, null);
+        assertThrows(NullPointerException.class, () -> Futures.allOf(missing));
+        assertThrows(NullPointerException.class, () -> Futures.anyOf(missing));
+        assertThrows(NullPointerException.class, () -> Futures.iterate(missing));
+
+        final CompletableFuture<Integer> input = new CompletableFuture<>();
+        final List<Future<Integer>> copies = Collections.nCopies(Integer.MAX_VALUE, input);
+        final ContinuableFuture<List<Integer>> all = Futures.allOf(copies);
+        assertThrows(TimeoutException.class, () -> all.get(0, TimeUnit.NANOSECONDS));
+        assertTrue(all.cancel(false));
+        assertTrue(input.isCancelled());
+        assertTrue(all.isCancelled());
+        assertThrows(CancellationException.class, all::get);
+        assertThrows(CancellationException.class, Futures.anyOf(copies)::get);
+    }
+
+    @Test
+    public void repeatedMappedHandlesStillEvaluateEachOccurrence() throws Exception {
+        final AtomicInteger calls = new AtomicInteger();
+        final ContinuableFuture<Integer> input = ContinuableFuture.completed(0).map(ignored -> calls.incrementAndGet());
+        assertEquals(List.of(1, 2, 3), Futures.allOf(Collections.nCopies(3, input)).get());
+
+        final ContinuableFuture<Integer> retry = input.map(value -> {
+            if (value == 4) {
+                throw new IllegalStateException("first read");
+            }
+            return value;
+        });
+        assertEquals(5, Futures.anyOf(Collections.nCopies(2, retry)).get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void repeatedLazyPollDoesNotAllocateObserversOrInvokeUnusedMappings() throws Exception {
+        final AtomicInteger calls = new AtomicInteger();
+        final ContinuableFuture<Integer> input = ContinuableFuture.completed(0).map(ignored -> calls.incrementAndGet());
+        final ContinuableFuture<Integer> any = Futures.anyOf(Collections.nCopies(Integer.MAX_VALUE, input));
+        assertTrue(any.isDone());
+        assertEquals(0, calls.get());
+        assertEquals(1, any.get(0, TimeUnit.NANOSECONDS));
+        assertEquals(1, any.get());
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    public void synchronousCompletionCanReleaseObserverSlotsBeforeRegistrationThrows() throws Exception {
+        final IllegalStateException failure = new IllegalStateException("after notification");
+        final CompletableFuture<Integer> input = new CompletableFuture<>() {
+            @Override
+            public CompletableFuture<Integer> whenComplete(final BiConsumer<? super Integer, ? super Throwable> action) {
+                action.accept(7, null);
+                throw failure;
+            }
+        };
+
+        final ContinuableFuture<Integer> any = Futures.anyOf(input);
+        Assertions.assertSame(failure, assertThrows(IllegalStateException.class, any::get));
+        assertEquals(7, any.get());
+    }
+
+    @Test
+    @Timeout(10)
+    public void observerPublishesFailuresWhoseAccessorsThrow() {
+        final CompletionException wrapper = new CompletionException("broken wrapper", null) {
+            @Override
+            public Throwable getCause() {
+                throw new IllegalStateException("unavailable");
+            }
+        };
+        final IllegalStateException badDescription = new IllegalStateException() {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("unavailable");
+            }
+        };
+
+        for (final RuntimeException failure : List.of(wrapper, badDescription)) {
+            final CompletableFuture<Integer> input = CompletableFuture.failedFuture(failure);
+            final ContinuableFuture<Integer> aggregate = Futures.anyOf(input);
+            Assertions.assertSame(failure, assertThrows(ExecutionException.class, () -> aggregate.get(2, TimeUnit.SECONDS)).getCause());
+            Assertions.assertSame(failure, assertThrows(ExecutionException.class, aggregate::get).getCause());
+
+            final ObjIterator<Exception> iterator = Futures.iterate(List.of(input), 2, TimeUnit.SECONDS, result -> result.getException());
+            Assertions.assertSame(failure, iterator.next());
+            assertFalse(iterator.hasNext());
+        }
+    }
 
     @Test
     public void testIterateDetachesPendingCallbacksWhenRegistrationFails() throws Exception {
@@ -1332,22 +1465,16 @@ public class FuturesTest extends TestBase {
     }
 
     @Test
-    public void testIterateCollectionWithTimeoutExceeded() throws Exception {
-        CompletableFuture<Integer> cf1 = new CompletableFuture<>();
-        executor.submit(() -> {
-            try {
-                Thread.sleep(200);
-                cf1.complete(1);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        });
-
-        Collection<Future<Integer>> cfs = Arrays.asList(cf1);
-        ObjIterator<Integer> iter = Futures.iterate(cfs, 50, TimeUnit.MILLISECONDS);
+    @Timeout(10)
+    public void testIterateCollectionWithTimeoutExceeded() {
+        // Keep the input pending until the timeout is observed, even if iterator creation is delayed.
+        final CompletableFuture<Integer> cf1 = new CompletableFuture<>();
+        final ObjIterator<Integer> iter = Futures.iterate(List.of(cf1), 50, TimeUnit.MILLISECONDS);
 
         assertTrue(iter.hasNext());
-        assertThrows(RuntimeException.class, () -> iter.next());
+        assertInstanceOf(TimeoutException.class, assertThrows(RuntimeException.class, iter::next).getCause());
+        assertTrue(cf1.complete(1));
+        assertFalse(iter.hasNext());
     }
 
     @Test
@@ -1631,33 +1758,27 @@ public class FuturesTest extends TestBase {
     @Test
     @Timeout(10)
     public void testIterateFirstOutOrder() throws Exception {
-        List<CompletableFuture<Integer>> futures = new ArrayList<>();
+        final List<CompletableFuture<Integer>> futures = new ArrayList<>();
         for (int i = 0; i < 5; i++) {
-            final int value = i;
-            final int delay = (5 - i) * 200;
-            futures.add(CompletableFuture.supplyAsync(() -> {
-                try {
-                    Thread.sleep(delay);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-                return value;
-            }, executor));
+            futures.add(new CompletableFuture<>());
         }
 
-        ObjIterator<Integer> iter = Futures.iterate(futures);
-        List<Integer> results = new ArrayList<>();
+        // Register every observer first. Delays in separate workers cannot guarantee completion order.
+        final ObjIterator<Integer> iter = Futures.iterate(futures);
+        final List<Integer> order = List.of(4, 3, 2, 1, 0);
+        final Future<?> producer = executor.submit(() -> {
+            for (final int value : order) {
+                futures.get(value).complete(value);
+            }
+        });
 
+        final List<Integer> results = new ArrayList<>();
         while (iter.hasNext()) {
             results.add(iter.next());
         }
 
-        assertEquals(5, results.size());
-        assertEquals(4, results.get(0));
-        assertEquals(3, results.get(1));
-        assertEquals(2, results.get(2));
-        assertEquals(1, results.get(3));
-        assertEquals(0, results.get(4));
+        producer.get();
+        assertEquals(order, results);
     }
 
     @Test
@@ -2663,6 +2784,131 @@ public class FuturesTest extends TestBase {
             Thread.interrupted();
             pending.complete("cleanup");
         }
+    }
+
+    @Test
+    public void compositeCancellationCountsTransparentAliasesAsOneTask() {
+        final List<Function<List<Future<Integer>>, Future<?>>> aggregates = List.of(Futures::allOf, Futures::anyOf,
+                inputs -> Futures.combine(inputs, List::size));
+
+        for (final int size : new int[] { 4, 12 }) {
+            for (final Function<List<Future<Integer>>, Future<?>> aggregate : aggregates) {
+                final CountingTask task = new CountingTask();
+                final Future<?> result = aggregate.apply(aliases(task, size));
+                assertTrue(result.cancel(true));
+                assertEquals(1, task.calls);
+                assertTrue(result.isCancelled());
+                assertThrows(CancellationException.class, result::get);
+            }
+
+            final CountingTask task = new CountingTask();
+            final Future<?> result = Futures.compose(aliases(task, size), handles -> {
+                throw new AssertionError("A cancelled composite must skip the zip function");
+            });
+            assertTrue(result.cancel(true));
+            assertEquals(size, task.calls, "compose still cancels every listed handle");
+            assertTrue(result.isCancelled());
+            assertThrows(CancellationException.class, result::get);
+        }
+    }
+
+    private static List<Future<Integer>> aliases(final CountingTask task, final int size) {
+        final ContinuableFuture<Integer> first = ContinuableFuture.wrap(task);
+        final List<Future<Integer>> inputs = new ArrayList<>(List.of(first, task, ContinuableFuture.wrap(task), first.map(v -> v + 1).thenUse(Runnable::run)));
+
+        while (inputs.size() < size) {
+            inputs.add(ContinuableFuture.wrap(task));
+        }
+
+        return inputs;
+    }
+
+    private static final class CountingTask extends FutureTask<Integer> {
+        int calls;
+
+        CountingTask() {
+            super(() -> 0);
+        }
+
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) {
+            calls++;
+            return super.cancel(mayInterruptIfRunning);
+        }
+    }
+
+    @Test
+    public void compositeCancellationKeepsOverriddenCancellationIndependent() throws Exception {
+        final CountingTask task = new CountingTask();
+        final int[] calls = { 0 };
+        final ContinuableFuture<Integer> custom = new ContinuableFuture<>(task) {
+            @Override
+            public boolean cancel(final boolean mayInterruptIfRunning) {
+                calls[0]++;
+                return false;
+            }
+        };
+
+        final Future<Integer> result = Futures.compose(task, custom.thenUse(Runnable::run), (a, b) -> 42);
+        assertFalse(result.cancel(true));
+        assertEquals(1, task.calls);
+        assertEquals(1, calls[0]);
+        assertFalse(result.isCancelled());
+        assertEquals(42, result.get());
+    }
+
+    @Test
+    public void compositeCancellationRetainsFailureOrderAndAvoidsCycles() {
+        final IllegalStateException primary = new IllegalStateException("first");
+        final IllegalStateException existing = new IllegalStateException("existing");
+        final CompletionException second = new CompletionException(new AssertionError("retain the wrapper"));
+        final CancellationException third = new CancellationException("third");
+        final RuntimeException cycle = new RuntimeException("already reaches first");
+        final IllegalStateException middle = new IllegalStateException("intermediate");
+        primary.addSuppressed(existing);
+        middle.addSuppressed(primary);
+        cycle.addSuppressed(middle);
+
+        final CountingTask pending = new CountingTask();
+        final List<Future<Integer>> inputs = Arrays.asList(refusing(primary), null, refusing(second), refusing(second), refusing(existing), refusing(cycle),
+                refusing(third), null, refusing(primary), pending);
+        final Future<?> result = Futures.compose(inputs, List::size);
+        Assertions.assertSame(primary, assertThrows(IllegalStateException.class, () -> result.cancel(true)));
+
+        final Throwable[] suppressed = primary.getSuppressed();
+        assertEquals(5, suppressed.length);
+        Assertions.assertSame(existing, suppressed[0]);
+        assertEquals("futures[1]", assertInstanceOf(NullPointerException.class, suppressed[1]).getMessage());
+        Assertions.assertSame(second, suppressed[2]);
+        Assertions.assertSame(third, suppressed[3]);
+        assertEquals("futures[7]", assertInstanceOf(NullPointerException.class, suppressed[4]).getMessage());
+        assertTrue(pending.isCancelled());
+    }
+
+    @Test
+    public void compositeCancellationPreservesEarlierFailuresWhenAnErrorEscapes() {
+        final CancellationException first = new CancellationException("first");
+        final CancellationException second = new CancellationException("second");
+        final AssertionError fatal = new AssertionError("stop");
+        final Future<Integer> broken = new FutureTask<>(() -> 0) {
+            @Override
+            public boolean cancel(final boolean mayInterruptIfRunning) {
+                throw fatal;
+            }
+        };
+        final Future<?> result = Futures.compose(List.of(refusing(first), refusing(second), broken), List::size);
+
+        Assertions.assertSame(fatal, assertThrows(AssertionError.class, () -> result.cancel(true)));
+        Assertions.assertArrayEquals(new Throwable[] { second }, first.getSuppressed());
+    }
+
+    private static Future<Integer> refusing(final RuntimeException failure) {
+        return new FutureTask<>(() -> 0) {
+            @Override
+            public boolean cancel(final boolean mayInterruptIfRunning) {
+                throw failure;
+            }
+        };
     }
 
     @Test

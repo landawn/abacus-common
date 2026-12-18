@@ -19,6 +19,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileChannel.MapMode;
@@ -51,279 +52,33 @@ import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.ImmutableList;
 
 /**
- * A comprehensive file manipulation utility class that provides unified file operations by wrapping and extending
- * Google Guava's file utilities. This class serves as a facade combining functionality from both
- * {@code com.google.common.io.Files} and {@code com.google.common.io.MoreFiles}, offering a consistent
- * API for file manipulation, I/O operations, and path management. Argument validation and file-system
- * behavior come from the delegated Guava or JDK method.
+ * Adapts Guava and JDK file operations to {@link File} and {@link Path}. Use {@link Files.MoreFiles}
+ * to avoid an import conflict with another class named {@code Files}.
  *
- * <p>Note: This class delegates to Google Guava (Apache License 2.0); every method is a thin wrapper over
- * {@code com.google.common.io.Files} / {@code MoreFiles} or {@code java.nio.file.Files}, so the behaviour
- * documented here is the delegate's behaviour.</p>
+ * <p>Text methods without a charset use UTF-8. {@link #readString(File)} and {@link #readAllLines(File)}
+ * reject malformed input. {@link #readLines(File, Charset)} and {@link CharSource#read()} replace
+ * undecodable bytes. For streaming text from a path, the open options also affect decoding.
+ * See {@link #asCharSource(Path, Charset, OpenOption...)}.
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Unified API:</b> Single interface combining multiple Google Guava file utility classes</li>
- *   <li><b>Enhanced I/O Operations:</b> Improved file reading, writing, and streaming capabilities</li>
- *   <li><b>Charset Management:</b> Comprehensive character encoding support with sensible defaults</li>
- *   <li><b>Path Manipulation:</b> Advanced path simplification and file extension handling</li>
- *   <li><b>Directory Operations:</b> Recursive directory traversal, creation, and deletion utilities</li>
- *   <li><b>Memory Mapping:</b> High-performance memory-mapped file operations for large files</li>
- *   <li><b>Source/Sink Abstraction:</b> Guava's ByteSource/ByteSink and CharSource/CharSink integration</li>
- *   <li><b>NIO.2 Integration:</b> Modern Java NIO.2 Path support alongside legacy File operations</li>
- * </ul>
- *
- * <p><b>Design Philosophy:</b>
- * <ul>
- *   <li><b>Guava Integration:</b> Seamless wrapper around Google Guava's proven file utilities</li>
- *   <li><b>Performance Focus:</b> Optimized operations with minimal overhead and efficient algorithms</li>
- *   <li><b>Null handling:</b> required reference arguments reject {@code null} with a
- *       {@link NullPointerException} (the delegated Guava/JDK checks); optional varargs arrays
- *       (such as {@code attrs} in {@link #createParentDirectories(Path, FileAttribute[])} or
- *       {@code options} in {@link #deleteRecursively(Path, RecursiveDeleteOption[])}) and elements of
- *       {@code Path} option varargs are only checked by Guava/JDK when actually inspected (see individual methods). The related
- *       {@link Traverser#forTree(java.util.function.Function)} / {@link Traverser#forGraph(java.util.function.Function)}
- *       factories throw {@link IllegalArgumentException} for a {@code null} function instead.</li>
- *   <li><b>Modern Standards:</b> Support for both legacy File and modern Path APIs</li>
- *   <li><b>Consistency:</b> Uniform API design across all file operations</li>
- * </ul>
- *
- * <p><b>Core Operation Categories:</b>
- * <ul>
- *   <li><b>Reader/Writer Creation:</b> Buffered readers and writers with charset support</li>
- *   <li><b>Source/Sink Operations:</b> ByteSource, ByteSink, CharSource, and CharSink factory methods</li>
- *   <li><b>File Content Operations:</b> Reading, writing, and comparing file contents</li>
- *   <li><b>File Manipulation:</b> Copy, move, touch, and parent directory creation</li>
- *   <li><b>Memory Mapping:</b> High-performance memory-mapped file access</li>
- *   <li><b>Path Utilities:</b> Path simplification and filename/extension extraction</li>
- *   <li><b>Directory Traversal:</b> File and path tree traversal with predicates</li>
- *   <li><b>Recursive Operations:</b> Recursive deletion and directory content management</li>
- * </ul>
- *
- * <p><b>Charset Handling:</b>
- * <ul>
- *   <li><b>Default Charset:</b> UTF-8 as the default for text operations</li>
- *   <li><b>StandardCharsets:</b> Full support for all standard Java charset constants</li>
- *   <li><b>Custom Charsets:</b> Ability to specify any valid Charset for encoding/decoding</li>
- *   <li><b>Malformed input:</b> the JDK-backed {@link #readString(File)} / {@link #readAllLines(File)} reject
- *       undecodable bytes with a {@link java.nio.charset.CharacterCodingException} (a
- *       {@link java.nio.charset.MalformedInputException}, or for charsets with unmapped byte values such as
- *       {@code windows-1252} an {@link java.nio.charset.UnmappableCharacterException}), whereas the Guava-backed
- *       {@link #readLines(File, Charset)} and {@code asCharSource(...).read()} / {@code readLines()} replace them with
- *       U+FFFD - so a Latin-1 text file read with the UTF-8 default succeeds through {@code readLines} but throws
- *       from {@code readString}. Exception: {@code lines()} and {@code forEachLine(...)} of a {@link Path} source
- *       created with <i>no</i> open options ({@link #asCharSource(Path, Charset, OpenOption...)},
- *       {@code asByteSource(path).asCharSource(cs)}) are strict too, because Guava streams them through
- *       {@link java.nio.file.Files#lines(Path, Charset)}; pass {@link StandardOpenOption#READ} explicitly to get
- *       replacement instead</li>
- * </ul>
- *
- * <p><b>Common Usage Patterns:</b>
+ * <p>Whole-file operations open and close the file themselves. Close any reader, writer or stream
+ * you obtain from this class or from one of its sources or sinks. For example, to process lines
+ * without keeping the entire file in memory:
  * <pre>{@code
- * // Reading file content
- * String content = Files.readString(new File("config.json"));
- * List<String> lines = Files.readAllLines(new File("data.txt"));
- * byte[] bytes = Files.readAllBytes(new File("image.png"));
- *
- * // Writing file content
- * Files.write("Hello World".getBytes(), new File("output.txt"));
- * Files.asCharSink(file, StandardCharsets.UTF_8).write("Hello World");
- *
- * // File operations
- * Files.copy(sourceFile, targetFile);
- * Files.move(sourceFile, destinationFile);
- * Files.touch(new File("timestamp.txt"));
- *
- * // Directory operations
- * Files.createParentDirs(new File("path/to/nested/file.txt"));
- * // ALLOW_INSECURE is required on Windows (no SecureDirectoryStream); see deleteRecursively
- * Files.deleteRecursively(tempDir.toPath(), RecursiveDeleteOption.ALLOW_INSECURE);
- *
- * // Advanced I/O with Sources and Sinks
- * ByteSource source = Files.asByteSource(inputFile);
- * ByteSink sink = Files.asByteSink(outputFile);
- * source.copyTo(sink);
- *
- * // Memory-mapped files for large data
- * MappedByteBuffer buffer = Files.map(largeFile, MapMode.READ_ONLY);
+ * try (BufferedReader reader = Files.newReader(file, StandardCharsets.UTF_8)) {
+ *     String line;
+ *     while ((line = reader.readLine()) != null) {
+ *         process(line);
+ *     }
+ * }
  * }</pre>
  *
- * <p><b>Advanced File Operations:</b>
- * <pre>{@code
- * // File comparison
- * boolean identical = Files.equal(file1, file2);
- * boolean pathsEqual = Files.equal(path1, path2);
+ * <p>{@link #fileTraverser()} follows directory symbolic links and can encounter cycles.
+ * {@link #pathTraverser()} attempts to avoid following such links. Check the platform restrictions
+ * in {@link #deleteRecursively(Path, RecursiveDeleteOption...)} before deleting a directory tree.
  *
- * // Path manipulation
- * String simplified = Files.simplifyPath("/usr/local/../bin/./tool");
- * String name = Files.getNameWithoutExtension("document.pdf");
- * String extension = Files.getFileExtension("archive.tar.gz");
- *
- * // Directory traversal
- * Traverser<File> fileTraverser = Files.fileTraverser();
- * fileTraverser.depthFirstPreOrder(rootDir)
- *     .filter(File::isFile)
- *     .forEach(file -> processFile(file));
- *
- * // Path-based operations
- * ImmutableList<Path> entries = Files.listFiles(Paths.get("/home/user"));
- * Predicate<Path> isRegularFile = Files.isRegularFile();
- * entries.stream().filter(isRegularFile).forEach(this::processPath);
- * }</pre>
- *
- * <p><b>Integration with Guava Sources and Sinks:</b>
- * <ul>
- *   <li><b>ByteSource:</b> Readable byte stream abstraction with fluent operations</li>
- *   <li><b>ByteSink:</b> Writable byte stream abstraction with various write modes</li>
- *   <li><b>CharSource:</b> Readable character stream with charset-aware operations</li>
- *   <li><b>CharSink:</b> Writable character stream with charset and mode configuration</li>
- * </ul>
- *
- * <p><b>Performance Characteristics:</b>
- * <ul>
- *   <li><b>File Reading:</b> O(n) where n is file size, optimized buffering for large files</li>
- *   <li><b>File Writing:</b> O(n) with efficient buffering and flush strategies</li>
- *   <li><b>File Comparison:</b> O(n) with early termination for different sizes</li>
- *   <li><b>Directory Traversal:</b> O(n) where n is number of files, lazy evaluation</li>
- *   <li><b>Memory Mapping:</b> O(1) access time after initial mapping overhead</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b>
- * <ul>
- *   <li><b>Stateless Design:</b> All utility methods are stateless and thread-safe</li>
- *   <li><b>Concurrent Access:</b> Safe for concurrent access from multiple threads</li>
- *   <li><b>File System Operations:</b> Concurrent operations on the same paths still require caller
- *       coordination; copying, moving, and multi-step directory operations are not generally atomic</li>
- *   <li><b>Object Creation:</b> Factory methods create new instances without shared state</li>
- * </ul>
- *
- * <p><b>Error Handling:</b>
- * <ul>
- *   <li><b>IOException Propagation:</b> Proper exception handling and propagation</li>
- *   <li><b>Security Exceptions:</b> a {@link SecurityException} raised by a security manager propagates to the
- *       caller unchanged (nothing is caught here)</li>
- *   <li><b>File Not Found:</b> Clear error messages for missing files and directories</li>
- *   <li><b>Argument Validation:</b> limited to the delegates' own {@code null} and range checks; no path
- *       validation is performed before an operation</li>
- * </ul>
- *
- * <p><b>Memory Management:</b>
- * <ul>
- *   <li><b>Buffered Operations:</b> Intelligent buffering for optimal memory usage</li>
- *   <li><b>Large File Handling:</b> Memory-mapped files for efficient large file processing</li>
- *   <li><b>Stream Resources:</b> Automatic resource management with try-with-resources</li>
- *   <li><b>Memory Mapping:</b> Platform-optimized memory mapping for direct file access</li>
- * </ul>
- *
- * <p><b>Platform Compatibility:</b>
- * <ul>
- *   <li><b>Paths:</b> File and Path operations use the platform's path rules; {@code simplifyPath}
- *       specifically uses Unix-style forward slashes</li>
- *   <li><b>File System Features:</b> Adapts to different file system capabilities; on file systems without
- *       {@link SecureDirectoryStream} (Windows) the recursive-delete methods require
- *       {@link RecursiveDeleteOption#ALLOW_INSECURE}</li>
- *   <li><b>Symbolic Links:</b> {@link #fileTraverser()} follows symbolic links (and may loop);
- *       {@link #pathTraverser()} and the recursive-delete methods avoid following them where the file system
- *       allows - see each method</li>
- *   <li><b>Security Contexts:</b> Works within various security manager configurations</li>
- * </ul>
- *
- * <p><b>Integration with Java NIO.2:</b>
- * <ul>
- *   <li><b>Path Support:</b> Full integration with {@code java.nio.file.Path} operations</li>
- *   <li><b>OpenOption Support:</b> Configurable file opening options for advanced control</li>
- *   <li><b>FileAttribute Support:</b> File attribute handling for permissions and metadata</li>
- *   <li><b>Link Options:</b> Control over symbolic link following behavior</li>
- * </ul>
- *
- * <p><b>File Extension and Path Utilities:</b>
- * <ul>
- *   <li><b>Extension Extraction:</b> Reliable file extension parsing with edge case handling</li>
- *   <li><b>Name Without Extension:</b> Clean filename extraction without extension</li>
- *   <li><b>Path Simplification:</b> Resolves relative path components (./ and ../)</li>
- *   <li><b>Path Syntax:</b> Filename extraction follows the File or Path API used by the overload;
- *       lexical simplification uses Unix-style path syntax</li>
- * </ul>
- *
- * <p><b>Best Practices:</b>
- * <ul>
- *   <li>Use try-with-resources for automatic resource cleanup with readers/writers</li>
- *   <li>Specify explicit charsets to avoid platform-dependent behavior</li>
- *   <li>Use memory-mapped files for large file operations to improve performance</li>
- *   <li>Leverage ByteSource/ByteSink abstractions for composable I/O operations</li>
- *   <li>Use Path-based methods for new code, File-based methods for legacy compatibility</li>
- *   <li>Consider file locking for concurrent write operations</li>
- * </ul>
- *
- * <p><b>Common Anti-Patterns to Avoid:</b>
- * <ul>
- *   <li>Reading entire large files into memory when streaming would suffice</li>
- *   <li>Not closing resources properly (use try-with-resources)</li>
- *   <li>Using platform-default charset without explicit specification</li>
- *   <li>Assuming an earlier existence or permission check guarantees that a later operation succeeds</li>
- *   <li>Ignoring IOException in file operations</li>
- * </ul>
- *
- * <p><b>Comparison with Standard Libraries:</b>
- * <ul>
- *   <li><b>vs. java.nio.file.Files:</b> Enhanced API with Guava integration and additional utilities</li>
- *   <li><b>vs. Apache Commons IO:</b> More focused API with better type safety and fluent operations</li>
- *   <li><b>vs. Raw File I/O:</b> Higher-level abstractions with built-in best practices</li>
- *   <li><b>vs. IOUtil:</b> Specialized for Guava integration while IOUtil provides broader I/O utilities</li>
- * </ul>
- *
- * <p><b>MoreFiles Nested Class:</b>
- * <ul>
- *   <li><b>Alias Class:</b> A nested subclass that inherits all static methods from {@link Files}</li>
- *   <li><b>Interchangeable Use:</b> {@code Files.MoreFiles.getFileExtension(path)} is equivalent to
- *       {@code Files.getFileExtension(path)}</li>
- *   <li><b>Import-Clash Workaround:</b> Its primary purpose is to sidestep the very common import clash on the simple
- *       name {@code Files} (shared by {@link java.nio.file.Files}, {@link com.google.common.io.Files} and this facade);
- *       when another {@code Files} already occupies the simple name, callers can reach this facade through the
- *       conflict-free name {@code MoreFiles} by importing the nested class. See {@link Files.MoreFiles} for details.</li>
- *   <li><b>Naming Convenience:</b> Provided so callers familiar with Guava's {@code MoreFiles} can use a similarly named type</li>
- * </ul>
- *
- * <p><b>Related Utility Classes:</b>
- * <ul>
- *   <li><b>{@link com.landawn.abacus.util.IOUtil}:</b> Comprehensive I/O utilities with broader scope</li>
- *   <li><b>{@link com.google.common.io.Files}:</b> Original Google Guava Files class</li>
- *   <li><b>{@link com.google.common.io.MoreFiles}:</b> Extended Guava file operations</li>
- *   <li><b>{@link java.nio.file.Files}:</b> Standard Java NIO.2 file operations</li>
- *   <li><b>{@link com.landawn.abacus.util.Strings}:</b> String manipulation utilities</li>
- * </ul>
- *
- * <p><b>Usage Examples: Complete File Processing Workflow</b>
- * <pre>{@code
- * // Process configuration files with error handling
- * File configDir = new File("config");
- * File outputDir = new File("processed");
- * Files.createParentDirs(new File(outputDir, "dummy"));
- *
- * // Traverse all configuration files
- * Traverser<File> traverser = Files.fileTraverser();
- * traverser.depthFirstPreOrder(configDir)
- *     .filter(file -> file.isFile() && Files.getFileExtension(file.getName()).equals("json"))
- *     .forEach(file -> {
- *         try {
- *             // Read and process configuration
- *             String content = Files.readString(file);
- *             String processed = processConfiguration(content);
- *
- *             // Write to output directory
- *             String outputName = Files.getNameWithoutExtension(file.getName()) + ".processed";
- *             File outputFile = new File(outputDir, outputName);
- *             Files.asCharSink(outputFile, StandardCharsets.UTF_8).write(processed);
- *
- *             // Create backup
- *             File backupFile = new File(file.getParent(), file.getName() + ".bak");
- *             Files.copy(file, backupFile);
- *
- *         } catch (IOException e) {
- *             logger.error("Failed to process file: " + file, e);
- *         }
- *     });
- * }</pre>
+ * <p>Copy and move are non-atomic. Coordinate concurrent operations on the same files. Required
+ * reference arguments reject {@code null} with {@link NullPointerException}. Individual methods
+ * document how they handle optional arrays and elements.
  *
  * @see com.landawn.abacus.util.IOUtil
  * @see com.google.common.io.Files
@@ -708,7 +463,8 @@ public abstract class Files { //NOSONAR
     /**
      * Returns {@code true} if the two {@link File} objects are equal or, otherwise, if their contents
      * contain the same bytes. Equal {@code File} objects return {@code true} without accessing the file
-     * system; for distinct objects, both files must be readable regular files.
+     * system. If both reported lengths are nonzero and differ, the comparison returns {@code false}
+     * without opening either file. Otherwise both inputs must be readable regular files.
      *
      * <p>This method may be faster than reading both files into memory for comparison,
      * as it can stop reading as soon as a difference is found.
@@ -816,7 +572,7 @@ public abstract class Files { //NOSONAR
      *
      * <p>Use this method instead of {@link File#createTempFile(String, String)} when you wish to
      * create a directory, not a regular file. A common pitfall is to call {@code createTempFile},
-     * delete the file and create a directory in its place, but this leads a race condition which can
+     * delete the file and create a directory in its place, but this leads to a race condition which can
      * be exploited to create security vulnerabilities, especially when executable files are to be
      * written into the directory.
      *
@@ -1014,9 +770,10 @@ public abstract class Files { //NOSONAR
      *       volume, keeps the destination intact when the move fails.</li>
      * </ul>
      *
-     * <p>If {@code to} is another name of the existing regular file {@code from} (as determined by
-     * {@link java.nio.file.Files#isSameFile(Path, Path)}), only the rename is attempted, because the copy+delete
-     * fallback would truncate the file and then delete it. A rename that succeeds (for example onto a {@code "./"}
+     * <p>If {@code from} and {@code to} resolve to the same existing regular file (as determined by
+     * {@link java.nio.file.Files#isSameFile(Path, Path)}), a symbolic link source is rejected to protect its target.
+     * For a non-link regular file source only the rename is attempted, because the copy+delete fallback would truncate
+     * the file and then delete it. A rename that succeeds (for example onto a {@code "./"}
      * spelling of the same name) completes as usual; when it fails (for example onto a UNC or mapped-drive alias on
      * Windows) an {@link IllegalArgumentException} is thrown and the file is left untouched.
      *
@@ -1034,8 +791,8 @@ public abstract class Files { //NOSONAR
      * @param from the source file.
      * @param to the destination file (must be the complete target path, not just a directory).
      * @throws NullPointerException if a reference argument is {@code null}.
-     * @throws IllegalArgumentException if {@code from.equals(to)}, or if {@code to} is another name of the existing regular
-     *         file {@code from} that {@link File#renameTo(File)} cannot move onto.
+     * @throws IllegalArgumentException if {@code from.equals(to)}, or if {@code from} and {@code to} resolve to the same
+     *         existing regular file and either {@code from} is a symbolic link or {@link File#renameTo(File)} fails.
      * @throws IOException if checking whether both files are the same fails, or if renaming fails and the fallback cannot
      *         copy the contents or delete the original file;
      *         in that case {@code to} may have been overwritten or deleted, while {@code from} is left in place.
@@ -1048,7 +805,9 @@ public abstract class Files { //NOSONAR
         // renameTo cannot move onto (a UNC or mapped-drive alias on Windows, a bind mount on Linux), that copy truncates
         // the file to 0 bytes and the delete then removes it, without any exception. Only the rename is tried for it.
         if (!from.equals(to) && from.isFile() && to.exists() && isSameFile(from, to)) {
-            if (!from.renameTo(to)) {
+            // isSameFile follows the link, but renameTo moves the link itself. Renaming it onto its
+            // target can replace the data file with a self-referential link even if the rename succeeds.
+            if (!java.nio.file.Files.isRegularFile(from.toPath(), LinkOption.NOFOLLOW_LINKS) || !from.renameTo(to)) {
                 throw new IllegalArgumentException("Source " + from + " and destination " + to + " refer to the same file");
             }
 
@@ -1117,7 +876,7 @@ public abstract class Files { //NOSONAR
     }
 
     /**
-     * Fully maps a file read-only in to memory as per {@link
+     * Fully maps a file read-only into memory as per {@link
      * FileChannel#map(java.nio.channels.FileChannel.MapMode, long, long)}.
      * This creates a memory-mapped byte buffer that reflects the contents of the file.
      *
@@ -1131,7 +890,9 @@ public abstract class Files { //NOSONAR
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MappedByteBuffer buffer = Files.map(new File("data.bin"));
-     * int firstInt = buffer.getInt();
+     * if (buffer.remaining() >= Integer.BYTES) {
+     *     int firstInt = buffer.getInt();
+     * }
      * }</pre>
      *
      * @param file the file to map.
@@ -1147,7 +908,7 @@ public abstract class Files { //NOSONAR
     }
 
     /**
-     * Fully maps a file in to memory as per {@link
+     * Fully maps a file into memory as per {@link
      * FileChannel#map(java.nio.channels.FileChannel.MapMode, long, long)} using the requested {@link
      * MapMode}. This allows for read-only, read-write, or private (copy-on-write) mappings.
      *
@@ -1157,9 +918,10 @@ public abstract class Files { //NOSONAR
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Create a read-write mapping
      * MappedByteBuffer buffer = Files.map(new File("data.bin"), MapMode.READ_WRITE);
-     * buffer.putInt(0, 42);   // writes an int at the beginning of the file
+     * if (buffer.remaining() >= Integer.BYTES) {
+     *     buffer.putInt(0, 42);   // overwrites the first four bytes
+     * }
      * }</pre>
      *
      * <p>A missing file is handled per mode: in {@link MapMode#READ_ONLY} it is an error; in
@@ -1182,7 +944,7 @@ public abstract class Files { //NOSONAR
     }
 
     /**
-     * Maps a file in to memory as per {@link FileChannel#map(java.nio.channels.FileChannel.MapMode,
+     * Maps a file into memory as per {@link FileChannel#map(java.nio.channels.FileChannel.MapMode,
      * long, long)} using the requested {@link MapMode}. This method allows you to specify the
      * size of the mapping, which can be different from the file's current size. A {@code size}
      * larger than the file only works in {@link MapMode#READ_WRITE} or {@link MapMode#PRIVATE} mode
@@ -1543,10 +1305,12 @@ public abstract class Files { //NOSONAR
      * effectively mandatory there - without it the no-option form throws
      * {@link InsecureRecursiveDeleteException} for a regular file, a directory, and even a path
      * that does not exist, because the insecure check runs before {@code path} itself is touched.
-     * Only with {@link RecursiveDeleteOption#ALLOW_INSECURE} does a missing path yield the
-     * {@link NoSuchFileException} below. The one exception is a missing <i>parent</i> directory:
-     * the parent of {@code path} is opened first (to detect {@code SecureDirectoryStream} support),
-     * so if it does not exist a {@link NoSuchFileException} is thrown with or without the option.
+     * The parent directory is opened first, so a missing parent can cause a
+     * {@link NoSuchFileException} with or without the option.
+     *
+     * <p>A {@link SecureDirectoryStream} can report a missing entry by its name relative to the
+     * parent directory. In that case Guava can include the {@link NoSuchFileException} among the
+     * suppressed exceptions of a {@link java.nio.file.FileSystemException} for {@code path}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1565,10 +1329,8 @@ public abstract class Files { //NOSONAR
      * @throws InsecureRecursiveDeleteException if the security of recursive deletes can't be guaranteed for the file system and {@link
      *         RecursiveDeleteOption#ALLOW_INSECURE} was not specified - thrown before the existence of {@code path} is checked
      *         (but after its parent directory has been opened).
-     * @throws NoSuchFileException if {@code path} or its parent directory does not exist <i>(optional specific exception)</i>; on a file
-     *         system without {@link SecureDirectoryStream} a missing {@code path} whose parent exists is only reported when
-     *         {@link RecursiveDeleteOption#ALLOW_INSECURE} is given.
-     * @throws IOException if {@code path} or any file in the subtree rooted at it can't be deleted for any reason.
+     * @throws NoSuchFileException if the file system reports a missing path or parent directly <i>(optional specific exception)</i>.
+     * @throws IOException if deletion fails, including when a missing entry is reported as a suppressed exception.
      */
     public static void deleteRecursively(final Path path, final RecursiveDeleteOption... options)
             throws NullPointerException, InsecureRecursiveDeleteException, NoSuchFileException, IOException {
@@ -1757,11 +1519,11 @@ public abstract class Files { //NOSONAR
      * <p>This method is intended for simple cases where it is convenient to read all content
      * into a string. It is not intended for reading large files.
      *
-     * <p>This method is equivalent to: {@link java.nio.file.Files#readString(Path, Charset)}.
+     * <p>Decoding preserves line terminators and follows the charset's byte-order mark rules.
      *
      * <p>Unlike the Guava-backed {@code asCharSource(file, charset).read()} (and
      * {@link IOUtil#readAllToString(File, Charset)}), which replace malformed input with U+FFFD, this
-     * JDK-backed method rejects undecodable bytes with a {@link java.nio.charset.CharacterCodingException}
+     * method rejects undecodable bytes with a {@link java.nio.charset.CharacterCodingException}
      * (an {@code IOException}): a {@link java.nio.charset.MalformedInputException} for an invalid byte sequence,
      * or an {@link java.nio.charset.UnmappableCharacterException} for a byte value the charset leaves unmapped
      * (for example {@code 0x81} in {@code windows-1252}). Note the asymmetry with
@@ -1797,7 +1559,16 @@ public abstract class Files { //NOSONAR
         Objects.requireNonNull(file);
         Objects.requireNonNull(charset);
 
-        return java.nio.file.Files.readString(toPath(file), charset);
+        final Path path = toPath(file);
+        if (charset == StandardCharsets.UTF_8 || charset == StandardCharsets.ISO_8859_1 || charset == StandardCharsets.US_ASCII) {
+            return java.nio.file.Files.readString(path, charset);
+        }
+
+        // Some JDK 21 builds choose the compact String representation using the input byte count
+        // instead of the decoded character count. Keep the fast paths above and use a strict
+        // decoder elsewhere so multibyte text cannot be misinterpreted as Latin-1.
+        final byte[] bytes = java.nio.file.Files.readAllBytes(path);
+        return bytes.length == 0 ? "" : charset.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
     }
 
     /**

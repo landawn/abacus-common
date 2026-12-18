@@ -359,14 +359,41 @@ public class AvroParserTest extends TestBase {
 
     @Test
     public void testToGenericRecord_CollectionFieldsByPosition() throws Exception {
-        Method method = AvroParser.class.getDeclaredMethod("toGenericRecord", Object.class, Schema.class, boolean.class);
-        method.setAccessible(true);
         // Projection changes named-field validation, not positional record conversion.
         for (boolean ignoreUnknownFields : new boolean[] { false, true }) {
-            GenericRecord result = (GenericRecord) method.invoke(parser, Arrays.asList("ListUser", 29), testSchema, ignoreUnknownFields);
+            final String encoded = parser.serialize(List.of(List.of("ListUser", 29)), serConfig().setIgnoreUnknownFields(ignoreUnknownFields));
+            final GenericRecord result = parser.deserialize(encoded, deserConfig(), GenericRecord.class);
             assertEquals("ListUser", result.get("name").toString());
             assertEquals(29, result.get("age"));
         }
+    }
+
+    @Test
+    public void nullRootRecordReturnsNull() throws IOException {
+        final Schema schema = Schema.createUnion(Schema.create(Schema.Type.NULL), testSchema);
+        final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (DataFileWriter<Object> records = new DataFileWriter<>(new org.apache.avro.generic.GenericDatumWriter<>(schema))) {
+            records.create(schema, output);
+            records.append(null);
+        }
+        final AvroDeserConfig config = AvroDeserConfig.create().setSchema(schema);
+        assertNull(parser.deserialize(new ByteArrayInputStream(output.toByteArray()), config, Map.class));
+    }
+
+    @Test
+    public void recursiveRecordRejectsCyclesButAcceptsSharedChildren() {
+        final Schema schema = new Schema.Parser().parse("""
+                {"type":"record","name":"Tree","fields":[{"name":"children","type":{"type":"array","items":"Tree"}}]}
+                """);
+        final AvroSerConfig config = AvroSerConfig.create().setSchema(schema);
+        final Map<String, Object> root = new HashMap<>();
+        root.put("children", List.of(root));
+        assertThrows(IllegalArgumentException.class, () -> parser.serialize(root, config));
+
+        final Map<String, Object> leaf = Map.of("children", List.of());
+        root.put("children", List.of(leaf, leaf));
+        final GenericRecord result = parser.deserialize(parser.serialize(root, config), AvroDeserConfig.create().setSchema(schema), GenericRecord.class);
+        assertEquals(2, ((List<?>) result.get("children")).size());
     }
 
     @Test

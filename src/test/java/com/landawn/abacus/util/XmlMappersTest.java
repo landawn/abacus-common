@@ -19,7 +19,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StringReader;
 import java.io.StringWriter;
-import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -42,6 +41,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationConfig;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.SerializationConfig;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.dataformat.xml.XmlMapper;
@@ -481,6 +481,33 @@ public class XmlMappersTest extends TestBase {
     }
 
     @Test
+    public void testWrappedDataInputPreservesCustomReaderAndNullResult() throws Exception {
+        final DataInput source = new DataInputStream(new ByteArrayInputStream(new byte[] { 42 }));
+        final XmlMappers.One wrapper = XmlMappers.wrap(new XmlMapper() {
+            @Override
+            public <T> T readValue(final DataInput input, final Class<T> target) throws IOException {
+                assertSame(source, input);
+                return target.cast(input.readUnsignedByte());
+            }
+
+            @Override
+            public <T> T readValue(final DataInput input, final JavaType target) {
+                assertSame(source, input);
+                assertEquals(String.class, target.getContentType().getRawClass());
+                return null;
+            }
+        });
+
+        assertEquals(42, wrapper.fromXml(source, Integer.class));
+        assertNull(wrapper.fromXml(source, new TypeReference<List<String>>() {
+        }));
+        for (final Class<?> target : List.of(Class.class, TypeReference.class)) {
+            assertTrue(
+                    XmlMappers.One.class.getMethod("fromXml", DataInput.class, target).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        }
+    }
+
+    @Test
     public void testCreateSerializationConfig() {
         final SerializationConfig config = XmlMappers.createSerializationConfig();
         assertNotSame(config, XmlMappers.createSerializationConfig());
@@ -666,8 +693,8 @@ public class XmlMappersTest extends TestBase {
     }
 
     @Test
-    public void testRecycleIsPrivateSoCallerOwnedMappersCannotPoisonPool() throws Exception {
-        assertTrue(Modifier.isPrivate(XmlMappers.class.getDeclaredMethod("recycle", XmlMapper.class).getModifiers()));
+    public void testCallerOwnedMappersCannotBeRecycledIntoPool() {
+        assertThrows(NoSuchMethodException.class, () -> XmlMappers.class.getDeclaredMethod("recycle", XmlMapper.class));
     }
 
     private static void assertSecureXmlInputFactory(final XmlMapper mapper) throws XMLStreamException {
@@ -980,6 +1007,9 @@ public class XmlMappersTest extends TestBase {
                 () -> XmlMappers.configureSecureXmlInputFactory(ignoredResolverFactory));
         assertEquals("XMLInputFactory ignored required XMLResolver", ignoredResolverEx.getMessage());
         assertNull(ignoredResolverEx.getCause());
+
+        ignoredResolverFactory.resolver = (publicId, systemId, baseUri, namespace) -> null;
+        assertThrows(IllegalStateException.class, () -> XmlMappers.configureSecureXmlInputFactory(ignoredResolverFactory));
 
         final StubXmlInputFactory failingResolverFactory = new StubXmlInputFactory();
         final UnsupportedOperationException resolverCause = new UnsupportedOperationException("no resolver");

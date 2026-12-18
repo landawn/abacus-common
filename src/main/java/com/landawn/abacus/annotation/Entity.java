@@ -29,7 +29,7 @@ import java.lang.annotation.Target;
  * <ul>
  *   <li>Each instance of the entity corresponds to a row in the table</li>
  *   <li>Each field (marked with {@link Column}) corresponds to a column in the table</li>
- *   <li>The entity name (if specified) or class name determines the table name</li>
+ *   <li>{@link Table} supplies an explicit table name to Abacus bean metadata</li>
  * </ul>
  *
  * <p>Entity classes should follow these best practices:</p>
@@ -42,7 +42,8 @@ import java.lang.annotation.Target;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * @Entity(name = "users")
+ * @Entity(name = "User")
+ * @Table(name = "users")
  * public class User {
  *     @Id
  *     private Long id;
@@ -94,8 +95,8 @@ public @interface Entity {
     String value() default "";
 
     /**
-     * The name of the entity, which typically maps to the database table name.
-     * If not specified (empty string), the simple class name is used as the entity name.
+     * The logical entity name for persistence integrations. An empty string leaves the
+     * choice of name to the integration.
      *
      * <p>Persistence integrations that consume this metadata use the entity name for:</p>
      * <ul>
@@ -112,14 +113,15 @@ public @interface Entity {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * @Entity(name = "app_users")  // maps to 'app_users' table
+     * @Entity(name = "Account")  // logical entity name
+     * @Table(name = "app_users") // explicit table name
      * public class User { }
      *
-     * @Entity  // maps to 'Customer' table (class name)
+     * @Entity  // no explicit entity or table name
      * public class Customer { }
      * }</pre>
      *
-     * @return the entity name, or empty string to use the simple class name as default
+     * @return the logical entity name, or an empty string if unspecified
      */
     String name() default "";
 }

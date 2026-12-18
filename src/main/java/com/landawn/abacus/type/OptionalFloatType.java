@@ -107,12 +107,6 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
      * // Returns: null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the OptionalFloat object to convert
      * @return the string representation of the float value, or {@code null} if empty or null
      * @see #valueOf(String)
@@ -143,10 +137,6 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
      * // Returns: OptionalFloat.empty()
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to convert
      * @return an OptionalFloat containing the parsed float value, or empty if the input is empty or null
      * @throws NumberFormatException if the string cannot be parsed as a float
@@ -155,16 +145,36 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
      */
     @Override
     public OptionalFloat valueOf(final String str) throws NumberFormatException {
-        return Strings.isEmpty(str) ? OptionalFloat.empty() : OptionalFloat.of(Numbers.toFloat(str));
+        if (Strings.isEmpty(str)) {
+            return OptionalFloat.empty();
+        }
+
+        final double value = NumberType.shortFloatingPoint(str, true);
+        return OptionalFloat.of(Double.isNaN(value) ? Numbers.toFloat(str) : (float) value);
+    }
+
+    /**
+     * Parses a slice with the grammar and empty-value policy of {@link #valueOf(String)}.
+     *
+     * @throws NumberFormatException if the nonempty slice is malformed
+     */
+    @Override
+    public OptionalFloat valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, NumberFormatException {
+        final double value = getClass() == OptionalFloatType.class ? NumberType.shortFloatingPoint(cbuf, offset, length, true) : Double.NaN;
+        return Double.isNaN(value) ? super.valueOf(cbuf, offset, length) : OptionalFloat.of((float) value);
     }
 
     /**
      * Converts an object to an {@link OptionalFloat}.
      *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
+     *
      * @param obj the object to convert; may be {@code null}
      * @return an {@code OptionalFloat} containing the converted value, or {@link OptionalFloat#empty()} if {@code obj} is
      *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
      * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code float}
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public OptionalFloat valueOf(final Object obj) throws NumberFormatException {
@@ -174,13 +184,11 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
             return opt;
         }
 
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return OptionalFloat.empty();
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof Float || unwrapped instanceof Short || unwrapped instanceof Byte) {
             return OptionalFloat.of(((Number) unwrapped).floatValue());
@@ -225,8 +233,7 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
     public OptionalFloat get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException {
         final Object result = rs.getObject(columnIndex);
 
-        return result == null ? OptionalFloat.empty()
-                : OptionalFloat.of(result instanceof Float num ? num : (result instanceof Number num ? num.floatValue() : Numbers.toFloat(result.toString())));
+        return result == null ? OptionalFloat.empty() : OptionalFloat.of(Numbers.toFloat(result));
     }
 
     /**
@@ -263,8 +270,7 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
     public OptionalFloat get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException {
         final Object result = rs.getObject(columnName);
 
-        return result == null ? OptionalFloat.empty()
-                : OptionalFloat.of(result instanceof Float num ? num : (result instanceof Number num ? num.floatValue() : Numbers.toFloat(result.toString())));
+        return result == null ? OptionalFloat.empty() : OptionalFloat.of(Numbers.toFloat(result));
     }
 
     /**
@@ -334,51 +340,26 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
     }
 
     /**
-     * Appends the string representation of an {@link OptionalFloat} to an Appendable.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
+     * Appends the contained decimal value, or {@code null} for a null or empty optional.
      *
      * @param appendable the Appendable to write to
      * @param x the OptionalFloat value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final OptionalFloat x) throws NullPointerException, IOException {
         if (x == null || x.isEmpty()) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(N.stringOf(x.get()));
+            AbstractFloatType.appendFloat(appendable, x.get());
         }
     }
 
     /**
-     * Writes the character representation of an {@link OptionalFloat} to a CharacterWriter.
-     * This method is typically used for JSON/XML serialization.
-     * <p>
-     * A {@code null} or empty optional is written as {@code null} unless {@code config.isWriteNullNumberAsZero()} is
-     * set, in which case {@code 0.0} is written - the same substitution {@code FloatType} and {@code MutableFloatType}
-     * apply to a {@code null} value. A substituted zero reads back as a <i>present</i> {@code OptionalFloat.of(0.0f)},
-     * which is what the flag asks for. The XML serializers represent an empty optional property with the
-     * {@code isNull="true"} attribute form rather than with the text written here.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the numeric value of a present optional. A null or empty optional produces {@code null} by default.
+     * With {@code writeNullNumberAsZero}, it produces {@code 0.0}, which reads back as a present optional.
+     * XML serializers mark an empty optional property with the {@code isNull="true"} attribute.
      *
      * @param writer the CharacterWriter to write to
      * @param x the OptionalFloat value to write
@@ -388,14 +369,9 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final OptionalFloat x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null || x.isEmpty()) {
-            if (config != null && config.isWriteNullNumberAsZero()) {
-                writer.write(0.0f);
-            } else {
-                writer.write(NULL_CHAR_ARRAY);
-            }
-        } else {
-            writer.write(x.get());
+        final boolean absent = x == null || x.isEmpty();
+        if (!NumberType.writeNullNumberIfNeeded(writer, absent, config)) {
+            writer.write(absent ? 0.0f : x.get());
         }
     }
 }

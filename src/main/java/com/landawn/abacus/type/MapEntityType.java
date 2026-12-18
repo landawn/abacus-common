@@ -90,12 +90,6 @@ public class MapEntityType extends AbstractType<MapEntity> {
      * Converts a {@link MapEntity} object to its JSON string representation.
      * The {@code MapEntity} is serialized using the configured JSON parser with default settings.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * <p>A {@code MapEntity} whose entity name is empty is written with an empty key, as {@code {"": {...}}},
      * and {@link #valueOf(String)} reads that form back into an entity whose name is the empty string.</p>
      *
@@ -108,16 +102,12 @@ public class MapEntityType extends AbstractType<MapEntity> {
      */
     @Override
     public String stringOf(final MapEntity x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x, Utils.jsc);
+        return (x == null) ? null : Utils.Json.PARSER.serialize(x, Utils.Json.CONFIG);
     }
 
     /**
      * Parses a JSON string to create a {@link MapEntity} object.
      * The string must be a valid JSON object representation that can be deserialized into a {@code MapEntity}.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to parse, may be {@code null} or blank
      * @return the parsed {@code MapEntity} object, or {@code null} if the input is {@code null} or blank, or if
@@ -132,6 +122,6 @@ public class MapEntityType extends AbstractType<MapEntity> {
      */
     @Override
     public MapEntity valueOf(final String str) throws ParsingException, RuntimeException {
-        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, Utils.jdc, MapEntity.class);
+        return Strings.isBlank(str) ? null : Utils.Json.PARSER.deserialize(str, Utils.Json.READ_CONFIG, MapEntity.class);
     }
 }

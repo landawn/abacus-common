@@ -12,9 +12,13 @@ import static org.mockito.Mockito.verify;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.nio.BufferOverflowException;
+import java.nio.CharBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
@@ -27,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.Multiset;
 
 public class CollectionTypeTest extends TestBase {
 
@@ -52,6 +57,20 @@ public class CollectionTypeTest extends TestBase {
     }
 
     @Test
+    public void concreteCollectionKeepsItsDirectInterfaceInTheDeclaration() {
+        interface Bag<E> extends Collection<E> {
+        }
+
+        abstract class StringBag extends java.util.AbstractCollection<String> implements Bag<String> {
+        }
+
+        final CollectionType<String, StringBag> bag = new CollectionType<>(StringBag.class, Type.of(String.class));
+        assertEquals("Bag<String>", bag.declaringName());
+        Assertions.assertFalse(bag.isList());
+        Assertions.assertFalse(bag.isSet());
+    }
+
+    @Test
     public void testClazz() {
         Class<List<String>> result = listType.javaType();
         Assertions.assertNotNull(result);
@@ -61,6 +80,29 @@ public class CollectionTypeTest extends TestBase {
     public void testGetElementType() {
         Type<String> elementType = listType.elementType();
         Assertions.assertNotNull(elementType);
+    }
+
+    @Test
+    public void handlerSearchFollowsNestedBuiltInsAndStopsAtCustomCycles() {
+        final class Recursive extends CollectionType<Object, Queue<Object>> {
+            private Type<?> tail;
+
+            Recursive() {
+                super(queueType.javaType(), Type.of(Object.class));
+            }
+
+            @Override
+            public List<Type<?>> parameterTypes() {
+                return List.of(this, tail);
+            }
+        }
+
+        final Recursive handler = new Recursive();
+        handler.tail = Type.of("List<Map<String, Integer>>");
+        Assertions.assertFalse(TypeFactory.containsNamedValueHandler(handler));
+        handler.tail = Type.of("List<Map<String, List<Base64Encoded>>>");
+        Assertions.assertTrue(TypeFactory.containsNamedValueHandler(handler));
+        Assertions.assertTrue(TypeFactory.containsNamedValueHandler(handler.tail));
     }
 
     @Test
@@ -261,6 +303,23 @@ public class CollectionTypeTest extends TestBase {
         List<String> list = Arrays.asList("test");
         listType.appendTo(mockWriter, list);
         assertNotNull(list);
+    }
+
+    @Test
+    void appendingMoreThanIntegerMaxElementsStreamsUntilTheDestinationStops() throws IOException {
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add("x", Integer.MAX_VALUE);
+        values.add("y", 5);
+        final Type<Collection<String>> type = Type.of("Collection<String>");
+
+        // The logical size exceeds the largest array. A bounded destination keeps the test small.
+        final CharBuffer output = CharBuffer.allocate(8);
+        assertThrows(BufferOverflowException.class, () -> type.appendTo(output, values));
+        assertEquals("[x, x, x", output.flip().toString());
+
+        output.clear();
+        type.appendTo(output, List.of("z"));
+        assertEquals("[z]", output.flip().toString());
     }
 
     @Test

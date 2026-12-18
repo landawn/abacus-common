@@ -35,8 +35,8 @@ import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.Objectory;
 
 /**
@@ -66,16 +66,18 @@ import com.landawn.abacus.util.Objectory;
  * // Database operations
  * try (ResultSet rs = stmt.executeQuery("SELECT document FROM docs WHERE id = 1")) {
  *     if (rs.next()) {
- *         Reader docReader = type.get(rs, 1);
- *         String document = IOUtil.readAllToString(docReader);
+ *         try (Reader docReader = type.get(rs, 1)) {
+ *             String document = type.stringOf(docReader);
+ *         }
  *     }
  * }
  *
  * // Storing large text in database
- * PreparedStatement stmt = conn.prepareStatement("INSERT INTO docs (content) VALUES (?)");
- * Reader largeText = new StringReader(veryLargeString);
- * type.set(stmt, 1, largeText);
- * stmt.executeUpdate();
+ * try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO docs (content) VALUES (?)");
+ *         Reader largeText = new StringReader(veryLargeString)) {
+ *     type.set(stmt, 1, largeText);
+ *     stmt.executeUpdate();
+ * }
  * }</pre>
  *
  */
@@ -108,7 +110,6 @@ public class ReaderType extends AbstractType<Reader> {
         super(typeName);
 
         typeClass = Reader.class;
-
     }
 
     /**
@@ -120,14 +121,9 @@ public class ReaderType extends AbstractType<Reader> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     ReaderType(final Class<Reader> targetClass) throws IllegalArgumentException {
-        super(resolveTypeName(targetClass));
+        super(Utils.resourceTypeName(targetClass));
 
         typeClass = targetClass;
-    }
-
-    private static String resolveTypeName(final Class<Reader> targetClass) {
-        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
-        return simpleName.isEmpty() ? ClassUtil.getCanonicalClassName(targetClass) : simpleName;
     }
 
     /**
@@ -180,11 +176,8 @@ public class ReaderType extends AbstractType<Reader> {
      * System.out.println(nullStr);   // Output: null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)} for supported reader classes. Other subclasses can still be read, but require
-     * an explicitly registered type handler to reconstruct them from text. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * <p>{@link #valueOf(String)} can recreate a supported reader from its remaining text.
+     * Other reader classes require a registered handler to reconstruct them from text.</p>
      *
      * @param x the Reader to convert to string
      * @return the string containing all content read from the Reader, or {@code null} if the input is null
@@ -214,10 +207,6 @@ public class ReaderType extends AbstractType<Reader> {
      * Reader nullReader = type.valueOf(null);
      * System.out.println(nullReader);   // Output: null
      * }</pre>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to create a Reader from
      * @return a Reader containing the string content, or {@code null} if the input string is null
@@ -274,21 +263,23 @@ public class ReaderType extends AbstractType<Reader> {
             return new PushbackReader(opened);
         }
 
-        final String text;
+        Throwable failure = null;
 
-        try (Reader source = opened) {
+        try {
             // A JDBC driver can supply an arbitrary reader class. Reject unsupported conversions without consuming
             // its characters, but close the reader acquired for this failed conversion.
             if (!isTextConstructible()) {
                 throw unsupportedReaderClass();
             }
 
-            text = IOUtil.readAllToString(source);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
+            return typeClass == (Class<?>) CharArrayReader.class ? new CharArrayReader(IOUtil.readAllChars(opened))
+                    : new StringReader(IOUtil.readAllToString(opened));
+        } catch (final Throwable e) {
+            failure = e;
+            throw e;
+        } finally {
+            Utils.JdbcSource.closeAfterCopy(opened, failure);
         }
-
-        return typeClass == (Class<?>) CharArrayReader.class ? new CharArrayReader(text.toCharArray()) : new StringReader(text);
     }
 
     private UnsupportedOperationException unsupportedReaderClass() {
@@ -307,7 +298,8 @@ public class ReaderType extends AbstractType<Reader> {
      * Any other {@link Reader}, or an {@link java.io.InputStream} (decoded as UTF-8), has its remaining content read (it is
      * consumed but not closed - the caller still owns it) into a reader of the handled class; when the handled class cannot be created from
      * text, {@link UnsupportedOperationException} is thrown before the supplied reader or stream is read.
-     * Otherwise, the object is converted to string and then to a Reader.
+     * For other inputs, the type handler converts the object to text first. A target that cannot be built
+     * from text is rejected before reading a JDBC value such as {@link java.sql.SQLXML}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -321,8 +313,10 @@ public class ReaderType extends AbstractType<Reader> {
      * Reader reader3 = type.valueOf((Object) new char[] { 'H', 'i' });
      * System.out.println(IOUtil.readAllToString(reader3));   // Output: Hi
      *
-     * // From Clob (assuming clob is a valid SQL Clob object)
-     * Reader reader2 = type.valueOf(clob);
+     * // Closing an owning reader also releases the CLOB.
+     * try (Reader reader2 = type.valueOf(clob)) {
+     *     System.out.println(type.stringOf(reader2));
+     * }
      *
      * // From null
      * Reader nullReader = type.valueOf((Object) null);
@@ -361,7 +355,7 @@ public class ReaderType extends AbstractType<Reader> {
                 throw new UncheckedSQLException(e);
             }
 
-            return opened == null ? null : asHandledClass(opened);
+            return asHandledClass(opened);
         } else if (obj instanceof char[] chars) {
             if (!isTextConstructible()) {
                 throw unsupportedReaderClass();
@@ -373,14 +367,17 @@ public class ReaderType extends AbstractType<Reader> {
 
             // The string route would render the array as its list text ("['a', 'b']").
             return valueOf(new String(chars));
-        } else if (obj instanceof Reader || obj instanceof java.io.InputStream) {
-            // Read to the end below: reject an unsupported target first, so that the caller's reader/stream is not consumed.
+        } else if (obj instanceof Reader reader) {
             if (!isTextConstructible()) {
                 throw unsupportedReaderClass();
             }
 
-            return valueOf(obj instanceof Reader reader ? IOUtil.readAllToString(reader) : Type.<Object> of(obj.getClass()).stringOf(obj));
+            return typeClass == (Class<?>) CharArrayReader.class ? new CharArrayReader(IOUtil.readAllChars(reader)) : valueOf(IOUtil.readAllToString(reader));
         } else {
+            if (!isTextConstructible() && (obj instanceof java.io.InputStream || Utils.isJdbcTextSource(obj))) {
+                throw unsupportedReaderClass();
+            }
+
             return valueOf(Type.<Object> of(obj.getClass()).stringOf(obj));
         }
     }
@@ -394,10 +391,9 @@ public class ReaderType extends AbstractType<Reader> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Reader> type = TypeFactory.getType(Reader.class);
-     * // Assuming rs is a ResultSet with a character stream in column 1
-     * Reader reader = type.get(rs, 1);
-     * String content = IOUtil.readAllToString(reader);
-     * System.out.println(content);   // Output: content from the database
+     * try (Reader reader = type.get(rs, 1)) {
+     *     System.out.println(type.stringOf(reader));
+     * }
      * }</pre>
      *
      * @param rs the ResultSet to read from
@@ -422,10 +418,9 @@ public class ReaderType extends AbstractType<Reader> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Reader> type = TypeFactory.getType(Reader.class);
-     * // Assuming rs is a ResultSet with a character stream in column "content"
-     * Reader reader = type.get(rs, "content");
-     * String text = IOUtil.readAllToString(reader);
-     * System.out.println(text);   // Output: content from the database
+     * try (Reader reader = type.get(rs, "content")) {
+     *     System.out.println(type.stringOf(reader));
+     * }
      * }</pre>
      *
      * @param rs the ResultSet to read from
@@ -551,7 +546,7 @@ public class ReaderType extends AbstractType<Reader> {
      * Appends the content of a Reader to the given Appendable.
      * If the Appendable is a Writer, the content is copied directly.
      * Otherwise, the Reader content is appended in bounded chunks.
-     * In the non-Writer path, reading stops at end of stream or if a read and its retry both return zero.
+     * Both paths stop at the first end of input or after two consecutive reads without progress.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -568,11 +563,6 @@ public class ReaderType extends AbstractType<Reader> {
      * System.out.println(writer.toString());   // Output: Content
      * }</pre>
      *
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the Appendable to write to (e.g., StringBuilder, Writer)
      * @param x the Reader whose content should be appended; may be {@code null}, in which case
@@ -580,15 +570,6 @@ public class ReaderType extends AbstractType<Reader> {
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if appending to the destination fails, or reading {@code x} fails while copying directly to a {@code Writer}
      * @throws UncheckedIOException if reading non-null {@code x} fails when {@code appendable} is not a {@code Writer}
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Reader x) throws NullPointerException, IOException, UncheckedIOException {
@@ -597,43 +578,49 @@ public class ReaderType extends AbstractType<Reader> {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            if (appendable instanceof Writer writer) {
-                IOUtil.write(x, writer);
-            } else {
-                // An Appendable may stream to an external destination too; retaining all reader content
-                // first wastes memory and keeps consuming the source after the destination could have failed.
-                final char[] buf = Objectory.createCharArrayBuffer();
+            appendContent(appendable, x);
+        }
+    }
 
-                try {
-                    while (true) {
-                        final int count;
+    static void appendContent(final Appendable appendable, final Reader x) throws IOException {
+        if (appendable instanceof Writer writer) {
+            IOUtil.write(x, writer);
+        } else {
+            // An Appendable may stream to an external destination too; retaining all reader content
+            // first wastes memory and keeps consuming the source after the destination could have failed.
+            final char[] buf = Objectory.createCharArrayBuffer();
 
-                        try {
-                            count = IOUtil.read(x, buf, 0, buf.length);
-                        } catch (final IOException e) {
-                            // Preserve the non-Writer path's distinction between read and append failures.
-                            throw new UncheckedIOException(e);
-                        }
+            try {
+                while (true) {
+                    final int count;
 
-                        // Match readAllToString: stop if the source cannot make progress after a retry.
-                        if (count <= 0) {
-                            break;
-                        }
-
-                        if (appendable instanceof StringBuilder sb) {
-                            sb.append(buf, 0, count);
-                        } else if (appendable instanceof StringBuffer sbuf) {
-                            sbuf.append(buf, 0, count);
-                        } else {
-                            // Bug fix: hand a custom Appendable its own copy. CharBuffer.wrap exposed the pooled buffer, which
-                            // is refilled by the next read and recycled afterwards, so an Appendable that keeps the
-                            // CharSequence instead of copying it saw its text overwritten.
-                            appendable.append(new String(buf, 0, count));
-                        }
+                    try {
+                        count = InternalUtil.fillChars(x, buf, 0);
+                    } catch (final IOException e) {
+                        // Preserve the non-Writer path's distinction between read and append failures.
+                        throw new UncheckedIOException(e);
                     }
-                } finally {
-                    Objectory.recycle(buf);
+
+                    if (count == 0) {
+                        break;
+                    }
+
+                    if (appendable instanceof StringBuilder sb) {
+                        sb.append(buf, 0, count);
+                    } else if (appendable instanceof StringBuffer sbuf) {
+                        sbuf.append(buf, 0, count);
+                    } else {
+                        // Custom appendables can retain their input. Never expose the pooled buffer.
+                        appendable.append(new String(buf, 0, count));
+                    }
+
+                    // The short block already consumed the first EOF or two stalls.
+                    if (count < buf.length) {
+                        break;
+                    }
                 }
+            } finally {
+                Objectory.recycle(buf);
             }
         }
     }
@@ -665,15 +652,6 @@ public class ReaderType extends AbstractType<Reader> {
      * }
      * }</pre>
      *
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the CharacterWriter to write to
      * @param x the Reader whose content should be written; may be {@code null}, in which case
@@ -696,45 +674,56 @@ public class ReaderType extends AbstractType<Reader> {
                 return;
             }
 
-            final char quotation = config == null ? 0 : config.getStringQuotation();
+            serializeContent(writer, x, config == null ? 0 : config.getStringQuotation(), false);
+        }
+    }
 
-            if (quotation != 0) {
-                writer.write(quotation);
-            }
+    // UTF-8 InputStream handlers expose decoding failures as unchecked I/O exceptions. Readers and
+    // ASCII streams propagate checked read failures. Write failures are always checked.
+    static void serializeContent(final CharacterWriter writer, final Reader x, final char quotation, final boolean wrapReadFailures) throws IOException {
+        if (quotation != 0) {
+            writer.write(quotation);
+        }
 
-            final char[] buf = Objectory.createCharArrayBuffer();
+        final char[] buf = Objectory.createCharArrayBuffer();
 
-            try {
-                int carried = 0;
+        try {
+            int carried = 0;
 
-                while (true) {
-                    final int count = IOUtil.read(x, buf, carried, buf.length - carried);
-
-                    // IOUtil.read reports 0 when a read and its retry both make no progress; stop, as
-                    // readAllToString and appendTo do, instead of looping forever on such a Reader.
-                    if (count <= 0) {
-                        if (carried > 0) {
-                            Utils.writeStringContent(writer, buf, 0, carried, quotation);
-                        }
-                        break;
+            while (true) {
+                final int count;
+                try {
+                    count = InternalUtil.fillChars(x, buf, carried);
+                } catch (final IOException e) {
+                    if (wrapReadFailures) {
+                        throw new UncheckedIOException(e);
                     }
-
-                    final int available = carried + count;
-                    // A pair crossing the buffer boundary must reach the writer together; otherwise each half is escaped.
-                    carried = Character.isHighSurrogate(buf[available - 1]) ? 1 : 0;
-                    Utils.writeStringContent(writer, buf, 0, available - carried, quotation);
-
-                    if (carried > 0) {
-                        buf[0] = buf[available - 1];
-                    }
+                    throw e;
                 }
-            } finally {
-                Objectory.recycle(buf);
-            }
 
-            if (quotation != 0) {
-                writer.write(quotation);
+                final int available = carried + count;
+                if (available < buf.length) {
+                    // No more characters can complete a trailing high surrogate in this input.
+                    if (available > 0) {
+                        Utils.writeStringContent(writer, buf, 0, available, quotation);
+                    }
+                    break;
+                }
+
+                // A pair crossing the buffer boundary must reach the writer together; otherwise each half is escaped.
+                carried = Character.isHighSurrogate(buf[available - 1]) ? 1 : 0;
+                Utils.writeStringContent(writer, buf, 0, available - carried, quotation);
+
+                if (carried > 0) {
+                    buf[0] = buf[available - 1];
+                }
             }
+        } finally {
+            Objectory.recycle(buf);
+        }
+
+        if (quotation != 0) {
+            writer.write(quotation);
         }
     }
 }

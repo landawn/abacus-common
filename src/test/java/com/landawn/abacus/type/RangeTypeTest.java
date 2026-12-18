@@ -22,6 +22,9 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Range;
 
 public class RangeTypeTest extends TestBase {
@@ -319,6 +322,60 @@ public class RangeTypeTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> rangeType.valueOf("\u3000"));
         assertEquals(1, rangeType.valueOf("\u0001[1, 5]\u0007").lowerEndpoint());
         assertEquals(5, rangeType.valueOf("\u0001[1, 5]\u0007").upperEndpoint());
+    }
+
+    public static class Endpoint implements Comparable<Endpoint> {
+        public Range<Endpoint> owner;
+
+        @Override
+        public int compareTo(final Endpoint other) {
+            return 0;
+        }
+    }
+
+    @Test
+    public void rangeEndpointsShareTheEnclosingCyclePolicyAndPath() throws IOException {
+        final Type<Range<Endpoint>> type = Type.of("Range<" + Endpoint.class.getCanonicalName() + ">");
+        final Endpoint point = new Endpoint();
+        final Range<Endpoint> range = Range.closed(point, point);
+        final String original = type.stringOf(range);
+        point.owner = range;
+
+        assertThrows(ParsingException.class, () -> type.stringOf(range));
+
+        final JsonSerConfig cycles = JsonSerConfig.create().setCircularReferenceSupported(true);
+        final var writer = Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(writer, range, cycles);
+            // Both siblings are valid. Only the edge back to the active range is circular.
+            assertEquals("\"[{\\\"owner\\\": null}, {\\\"owner\\\": null}]\"", writer.toString());
+        } finally {
+            Objectory.recycle(writer);
+        }
+
+        assertEquals("{\"owner\": \"[null, null]\"}", ParserFactory.createJsonParser().serialize(point, cycles));
+        point.owner = null;
+        assertEquals(original, type.stringOf(range));
+    }
+
+    @Test
+    public void rangeValidatesDestinationsBeforeReadingEndpoints() {
+        final Type<Range<Endpoint>> type = Type.of("Range<" + Endpoint.class.getCanonicalName() + ">");
+        final Endpoint point = new Endpoint();
+        final Range<Endpoint> range = Range.closed(point, point);
+        point.owner = range;
+
+        assertThrows(NullPointerException.class, () -> type.appendTo(null, range));
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, range, null));
+    }
+
+    @Test
+    public void malformedRangeDiagnosticsAreBounded() {
+        final String text = "!!\n" + "x".repeat(10_000);
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> rangeType.valueOf(text));
+        assertTrue(error.getMessage().contains("\\u000a"));
+        assertTrue(error.getMessage().endsWith("[10003 chars]"));
+        assertTrue(error.getMessage().length() < 200);
     }
 
     public static class ComparableNullableBean implements Comparable<ComparableNullableBean> {

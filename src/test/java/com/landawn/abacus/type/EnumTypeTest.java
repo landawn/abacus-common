@@ -36,6 +36,35 @@ public class EnumTypeTest extends TestBase {
         VALUE1, VALUE2, VALUE3
     }
 
+    private enum ExtremeCode {
+        MIN, MAX;
+
+        public int code() {
+            return this == MIN ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+        }
+    }
+
+    @Test
+    void sparseCodesStayDistinctFromOrdinals() throws SQLException {
+        final EnumType<ExtremeCode> codes = new EnumType<>(ExtremeCode.class.getName(), com.landawn.abacus.util.EnumType.CODE);
+        assertSame(ExtremeCode.MIN, codes.valueOf(Integer.MIN_VALUE));
+        assertSame(ExtremeCode.MAX, codes.valueOf(Integer.MAX_VALUE));
+        assertNull(codes.valueOf(0));
+        assertThrows(IllegalArgumentException.class, () -> codes.valueOf(1));
+
+        final CallableStatement statement = mock(CallableStatement.class);
+        codes.set(statement, 1, ExtremeCode.MIN);
+        codes.set(statement, "max", ExtremeCode.MAX);
+        verify(statement).setInt(1, Integer.MIN_VALUE);
+        verify(statement).setInt("max", Integer.MAX_VALUE);
+
+        final EnumType<ExtremeCode> names = new EnumType<>(ExtremeCode.class.getName());
+        assertSame(ExtremeCode.MIN, names.valueOf(0));
+        assertSame(ExtremeCode.MAX, names.valueOf(1));
+        assertThrows(IllegalArgumentException.class, () -> names.valueOf(-1));
+        assertThrows(IllegalArgumentException.class, () -> names.valueOf(2));
+    }
+
     private enum SingleQuotedNameEnum {
         @JsonXmlField(name = "can't")
         VALUE
@@ -49,6 +78,26 @@ public class EnumTypeTest extends TestBase {
         final String encoded = parser.serialize(new SingleQuotedNameEnum[] { SingleQuotedNameEnum.VALUE }, config);
         assertEquals("['can\\'t']", encoded);
         assertEquals(SingleQuotedNameEnum.VALUE, parser.deserialize(encoded, SingleQuotedNameEnum[].class)[0]);
+    }
+
+    private enum MixedNames {
+        FIRST, @JsonProperty("second-value")
+        SECOND, THIRD
+    }
+
+    @Test
+    void aliasesDoNotReplaceOrdinaryNamesOrAffectOtherOrdinals() throws IOException {
+        final EnumType<MixedNames> names = new EnumType<>(MixedNames.class, com.landawn.abacus.util.EnumType.NAME);
+        final EnumType<MixedNames> ordinals = new EnumType<>(MixedNames.class, com.landawn.abacus.util.EnumType.ORDINAL);
+
+        for (final MixedNames value : MixedNames.values()) {
+            final String text = value == MixedNames.SECOND ? "second-value" : value.name();
+            assertSame(value, names.valueOf(value.name()));
+            assertSame(value, names.valueOf(text));
+            assertSame(value, ordinals.valueOf(text));
+            names.serializeTo(characterWriter, value, null);
+            verify(characterWriter).writeCharacter(text);
+        }
     }
 
     private enum JsonXmlNullNameEnum {
@@ -65,6 +114,34 @@ public class EnumTypeTest extends TestBase {
     private enum JsonXmlNameCollidesWithConstantNameEnum {
         @JsonXmlField(name = "SECOND")
         FIRST, SECOND
+    }
+
+    private enum ConflictingNumericNames {
+        @JsonXmlField(name = "1")
+        FIRST, @JsonProperty("-2147483648")
+        SECOND;
+
+        public int code() {
+            return this == FIRST ? Integer.MIN_VALUE : 7;
+        }
+    }
+
+    private enum CompatibleNumericNames {
+        @JsonXmlField(name = "01")
+        PADDED, @JsonXmlField(name = "1")
+        SELF, @JsonXmlField(name = "+1")
+        SIGNED, @JsonXmlField(name = "100")
+        UNCLAIMED
+    }
+
+    private enum ValueWithNumericName {
+        @JsonXmlField(name = "1")
+        FIRST, SECOND;
+
+        @JsonValue
+        public String token() {
+            return "value" + ordinal();
+        }
     }
 
     public enum DuplicateCodeEnum {
@@ -157,6 +234,40 @@ public class EnumTypeTest extends TestBase {
     public void testDuplicateJsonXmlNamesAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> createType(DuplicateJsonXmlNameEnum.class.getName()));
         assertThrows(IllegalArgumentException.class, () -> createType(JsonXmlNameCollidesWithConstantNameEnum.class.getName()));
+    }
+
+    @Test
+    public void numericNamesCannotCaptureAnotherConstantsSerializedNumber() {
+        final String name = ConflictingNumericNames.class.getName();
+        final EnumType<ConflictingNumericNames> names = new EnumType<>(name);
+        assertSame(ConflictingNumericNames.FIRST, names.valueOf("1"));
+        assertSame(ConflictingNumericNames.SECOND, names.valueOf("-2147483648"));
+
+        assertNumericNameConflict(com.landawn.abacus.util.EnumType.ORDINAL, "1");
+        assertNumericNameConflict(com.landawn.abacus.util.EnumType.CODE, "-2147483648");
+    }
+
+    private static void assertNumericNameConflict(final com.landawn.abacus.util.EnumType mode, final String token) {
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> new EnumType<>(ConflictingNumericNames.class.getName(), mode));
+        assertTrue(failure.getMessage().contains("FIRST"));
+        assertTrue(failure.getMessage().contains("SECOND"));
+        assertTrue(failure.getMessage().contains(mode.name()));
+        assertTrue(failure.getMessage().contains("'" + token + "'"));
+    }
+
+    @Test
+    public void numericNamesRemainValidWhenTheSerializedTokenIsUnambiguous() {
+        final EnumType<CompatibleNumericNames> ordinals = new EnumType<>(CompatibleNumericNames.class.getName(), com.landawn.abacus.util.EnumType.ORDINAL);
+        assertSame(CompatibleNumericNames.PADDED, ordinals.valueOf("01"));
+        assertSame(CompatibleNumericNames.SELF, ordinals.valueOf("1"));
+        assertSame(CompatibleNumericNames.SIGNED, ordinals.valueOf("+1"));
+        assertSame(CompatibleNumericNames.UNCLAIMED, ordinals.valueOf("100"));
+        assertNull(ordinals.valueOf("null"));
+
+        final EnumType<ValueWithNumericName> annotated = new EnumType<>(ValueWithNumericName.class.getName(), com.landawn.abacus.util.EnumType.ORDINAL);
+        assertSame(ValueWithNumericName.FIRST, annotated.valueOf("1"));
+        assertSame(ValueWithNumericName.SECOND, annotated.valueOf("value1"));
     }
 
     @Test

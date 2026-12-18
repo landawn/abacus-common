@@ -966,6 +966,23 @@ public class DatesParseTest extends TestBase {
     }
 
     @Test
+    public void bracketedZoneRequiresDigitsAfterTheDecimalPoint() {
+        for (final String suffix : new String[] { "Z[UTC]", "+00:00[UTC]", "+0000[UTC]", "+00:00:00[UTC]" }) {
+            final String invalid = "2025-01-15T10:30:45." + suffix;
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToInstant(invalid), invalid);
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToLocalDateTime(invalid), invalid);
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToJUDate(invalid), invalid);
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToTimestamp(invalid), invalid);
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToCalendar(invalid), invalid);
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToXMLGregorianCalendar(invalid), invalid);
+
+            assertEquals(Instant.parse("2025-01-15T10:30:45.5Z"), Dates.parseToInstant("2025-01-15T10:30:45.5" + suffix));
+            assertEquals(123456789, Dates.parseToTimestamp("2025-01-15T10:30:45.123456789" + suffix).getNanos());
+            assertEquals(Instant.parse("2025-01-15T10:30:00Z"), Dates.parseToInstant("2025-01-15T10:30" + suffix));
+        }
+    }
+
+    @Test
     public void testAutoDetectedSecondsPrecisionOffsetIsAcceptedByEveryTarget() {
         // Auto-detection accepts a seconds-precision +HH:mm:ss offset alongside +HH:mm and +HHmm,
         // with or without a fraction and inside the bracketed-zone form.

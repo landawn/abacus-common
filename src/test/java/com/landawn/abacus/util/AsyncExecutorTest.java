@@ -12,12 +12,15 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
@@ -35,10 +38,87 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
 
 import com.landawn.abacus.TestBase;
 
 public class AsyncExecutorTest extends TestBase {
+
+    @Test
+    @DisabledIfSystemProperty(named = "abacus.asyncExecutor.shutdownHookTimeoutMillis", matches = ".+", disabledReason = "An invalid custom timeout intentionally logs a warning during class initialization")
+    void borrowingAnExecutorDoesNotInitializeLogging() throws Exception {
+        final URL classes = AsyncExecutor.class.getProtectionDomain().getCodeSource().getLocation();
+        try (var loader = new URLClassLoader(new URL[] { classes }, ClassLoader.getPlatformClassLoader()) {
+            boolean loadedLoggerFactory() {
+                return findLoadedClass("com.landawn.abacus.logging.LoggerFactory") != null;
+            }
+        }) {
+            final Class<?> type = loader.loadClass(AsyncExecutor.class.getName());
+            final Executor delegate = Runnable::run;
+            final Object wrapper = type.getConstructor(Executor.class).newInstance(delegate);
+            assertSame(delegate, type.getMethod("getExecutor").invoke(wrapper));
+            type.getMethod("shutdown").invoke(wrapper);
+            assertFalse(loader.loadedLoggerFactory());
+        }
+    }
+
+    @Test
+    void largeBatchPropagatesTheFirstRejectionBeforeAllocatingEveryFuture() {
+        final RejectedExecutionException rejection = new RejectedExecutionException("busy");
+        final AsyncExecutor executor = new AsyncExecutor(task -> {
+            throw rejection;
+        });
+        try {
+            final List<Throwables.Runnable<Exception>> commands = Collections.nCopies(Integer.MAX_VALUE, () -> {
+            });
+            final Collection<Callable<Integer>> calls = Collections.nCopies(Integer.MAX_VALUE, () -> 1);
+            assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> executor.execute(commands)));
+            assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> executor.execute(calls)));
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    public void ownedThreadsDoNotCaptureCallerLocals() throws Exception {
+        final AtomicInteger copies = new AtomicInteger();
+        final InheritableThreadLocal<String> context = new InheritableThreadLocal<>() {
+            @Override
+            protected String childValue(final String value) {
+                copies.incrementAndGet();
+                return value;
+            }
+        };
+        final AsyncExecutor executor = new AsyncExecutor(1, 1, 1, TimeUnit.SECONDS);
+        context.set("request context");
+        try {
+            assertNull(executor.execute((Callable<String>) context::get).get(10, TimeUnit.SECONDS));
+            assertEquals(0, copies.get());
+            assertEquals("request context", new AsyncExecutor(Runnable::run).execute((Callable<String>) context::get).get());
+        } finally {
+            context.remove();
+            executor.shutdownAndAwait(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void undeclaredDispatchFailureReleasesReservation() {
+        final IOException failure = new IOException("dispatch");
+        final AsyncExecutor executor = new AsyncExecutor(task -> sneakyThrow(failure));
+        assertSame(failure, assertThrows(IOException.class, () -> executor.execute(() -> 1)));
+        executor.shutdown();
+        assertTrue(executor.isTerminated());
+    }
+
+    @Test
+    public void directThrowableKeepsPrimaryWhenCleanupFails() {
+        final AsyncExecutor executor = new AsyncExecutor(Runnable::run);
+        final Throwable primary = new Throwable("command");
+        final Throwable cleanup = new Throwable("cleanup");
+        final ContinuableFuture<Void> future = executor.execute((Throwables.Runnable<Exception>) () -> sneakyThrow(primary), () -> sneakyThrow(cleanup));
+        assertSame(primary, assertThrows(ExecutionException.class, future::get).getCause());
+        assertSame(cleanup, primary.getSuppressed()[0]);
+    }
 
     @Test
     public void zeroCorePoolStartsAWorkerAndQueuesAdditionalTasks() throws Exception {
@@ -317,6 +397,34 @@ public class AsyncExecutorTest extends TestBase {
             assertEquals(6, sum);
         } finally {
             executor.shutdown();
+        }
+    }
+
+    @Test
+    void cancellingABlockedCommandDoesNotStartAnotherAttempt() throws Exception {
+        final AtomicInteger attempts = new AtomicInteger();
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        try (ExecutorService worker = Executors.newSingleThreadExecutor()) {
+            final AsyncExecutor executor = new AsyncExecutor(worker);
+            try {
+                final ContinuableFuture<Integer> future = executor.executeWithRetry(() -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        entered.countDown();
+                        release.await();
+                    }
+                    return attempts.get();
+                }, 2, 0, (result, failure) -> failure != null);
+
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertTrue(future.cancel(true));
+                // Cancellation marks the future done before the interrupted worker
+                // returns. A task on the same worker observes all retry attempts.
+                assertEquals(1, worker.submit(attempts::get).get(5, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+                executor.shutdown();
+            }
         }
     }
 
@@ -921,7 +1029,9 @@ public class AsyncExecutorTest extends TestBase {
         // useSystemClassLoader=false would hide the test classpath behind an isolated loader and the child would
         // die with NoClassDefFoundError - which is still diagnosable here, because every assertion below embeds
         // the child's own output.
-        final ProcessBuilder builder = new ProcessBuilder(javaBin, "-cp", System.getProperty("java.class.path"), ShutdownHookSubmitProbe.class.getName());
+        // The probe submits two empty tasks. Avoid sizing another JVM's initial heap from host memory.
+        final ProcessBuilder builder = new ProcessBuilder(javaBin, "-Xms16m", "-Xmx192m", "-XX:+UseSerialGC", "-cp", System.getProperty("java.class.path"),
+                ShutdownHookSubmitProbe.class.getName());
         builder.redirectErrorStream(true);
 
         // The merged output must go to a file, not a pipe. Nothing drains a pipe until waitFor() has returned,

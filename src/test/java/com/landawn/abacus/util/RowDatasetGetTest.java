@@ -19,6 +19,18 @@ import com.landawn.abacus.util.function.IntFunction;
 
 public class RowDatasetGetTest extends RowDatasetTestSupport {
 
+    @Test
+    public void countedCollectionsCanReceiveRowsThroughClassesAndSuppliers() {
+        final Dataset rows = N.newEmptyDataset(List.of("a", "b", "c"));
+        rows.addRow(new Object[] { "x", "x", null });
+        final Multiset<String> expected = Multiset.of("x", "x", null);
+        assertEquals(expected, rows.getRow(0, Multiset.class));
+        assertEquals(expected, rows.getRow(0, n -> new Multiset<>(n)));
+        assertEquals(List.of(expected), rows.toList(Multiset.class));
+        assertEquals(List.of(expected), rows.stream(n -> new Multiset<>(n)).toList());
+        assertEquals(Multiset.of("x", "x"), rows.getRow(0, List.of("b", "a"), Multiset.class));
+    }
+
     // get
 
     @Test

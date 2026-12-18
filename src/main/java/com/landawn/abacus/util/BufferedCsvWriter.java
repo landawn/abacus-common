@@ -109,9 +109,6 @@ public final class BufferedCsvWriter extends CharacterWriter {
 
     }
 
-    /** The maximum index in the {@code REPLACEMENT_CHARS} array. */
-    static final int LENGTH_OF_REPLACEMENT_CHARS = REPLACEMENT_CHARS.length - 1;
-
     // end
 
     // <<<======================================================================================================
@@ -187,7 +184,7 @@ public final class BufferedCsvWriter extends CharacterWriter {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (FileWriter fw = new FileWriter("data.csv")) {
+     * try (FileWriter fw = new FileWriter("data.csv", Charsets.UTF_8)) {
      *     BufferedCsvWriter writer = Objectory.createBufferedCsvWriter(fw);
      *     try {
      *         writer.write("Product,Price,Description\n");

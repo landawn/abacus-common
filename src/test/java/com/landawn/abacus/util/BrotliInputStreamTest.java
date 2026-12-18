@@ -235,14 +235,31 @@ public class BrotliInputStreamTest extends TestBase {
     }
 
     @Test
-    public void testAvailableIsAlwaysZeroEvenWithDecodedBytesBuffered() throws IOException {
+    public void testAvailableTracksOnlyDecodedBytes() throws IOException {
         final BrotliInputStream bis = new BrotliInputStream(new ByteArrayInputStream(HELLO_BR));
         Assertions.assertEquals(0, bis.available());
         Assertions.assertEquals('h', bis.read());
-        // Four decoded bytes are buffered and readable without blocking, yet available() still reports 0.
-        Assertions.assertEquals(0, bis.available());
+        Assertions.assertEquals(4, bis.available());
+        Assertions.assertEquals(1, bis.skip(1));
+        Assertions.assertEquals(3, bis.available());
+        Assertions.assertEquals(2, bis.read(new byte[2]));
+        Assertions.assertEquals(1, bis.available());
         bis.close();
         Assertions.assertEquals(0, bis.available());
+    }
+
+    @Test
+    public void testAvailableDoesNotRefillAtBufferBoundaryOrEof() throws IOException {
+        try (BrotliInputStream bis = new BrotliInputStream(new ByteArrayInputStream(HELLO_BR), 2)) {
+            Assertions.assertEquals('h', bis.read());
+            Assertions.assertEquals(1, bis.available());
+            Assertions.assertEquals('e', bis.read());
+            Assertions.assertEquals(0, bis.available());
+            Assertions.assertEquals(3, bis.readAllBytes().length);
+            Assertions.assertEquals(0, bis.available());
+            Assertions.assertEquals(-1, bis.read());
+            Assertions.assertEquals(0, bis.available());
+        }
     }
 
     @Test
@@ -259,6 +276,38 @@ public class BrotliInputStreamTest extends TestBase {
         // A zero-length read still returns 0.
         Assertions.assertEquals(0, bis.read(new byte[0]));
         Assertions.assertEquals(0, bis.read(new byte[4], 0, 0));
+    }
+
+    @Test
+    public void testReadAfterCloseDoesNotAllocateTheLazyBuffer() throws IOException {
+        // This capacity exceeds the JVM array limit. No decode or buffer allocation is needed.
+        final BrotliInputStream stream = new BrotliInputStream(new ByteArrayInputStream(HELLO_BR), Integer.MAX_VALUE);
+        stream.close();
+        assertThrows(IllegalStateException.class, stream::read);
+        assertEquals(0, stream.skip(0));
+        stream.mark(1);
+        Assertions.assertFalse(stream.markSupported());
+        assertThrows(IOException.class, stream::reset);
+    }
+
+    @Test
+    public void testClosingFailureStillDetachesDecoderAndPreservesUnreadBytes() throws IOException {
+        final IOException failure = new IOException("closing the source");
+        final ByteArrayInputStream source = new ByteArrayInputStream(HELLO_BR) {
+            @Override
+            public void close() throws IOException {
+                throw failure;
+            }
+        };
+        final BrotliInputStream stream = new BrotliInputStream(source);
+        assertEquals('h', stream.read());
+        Assertions.assertSame(failure, assertThrows(IOException.class, stream::close));
+        stream.close();
+
+        final byte[] rest = new byte[8];
+        assertEquals(4, stream.read(rest));
+        assertEquals("ello", new String(rest, 0, 4, StandardCharsets.UTF_8));
+        assertThrows(IllegalStateException.class, () -> stream.skip(1));
     }
 
     @Test

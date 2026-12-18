@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.FilterWriter;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
@@ -144,44 +145,48 @@ public class MapEntryTypeTest extends TestBase {
 
     @Test
     public void testAppendToPropagatesWriterIOException() {
-        Writer writer = newFailingWriter();
+        Writer writer = newFailingWriter(new IOException("boom"));
         Map.Entry<String, Integer> entry = new AbstractMap.SimpleEntry<>("key", 123);
         assertThrows(IOException.class, () -> mapEntryType.appendTo(writer, entry));
     }
 
     @Test
     public void testAppendToDoesNotMaskRuntimeFailureDuringCleanup() {
-        final RuntimeException writeFailure = new IllegalStateException("write failure");
+        final RuntimeException valueFailure = new IllegalStateException("value failure");
         final IOException cleanupFailure = new IOException("cleanup failure");
-        final Writer writer = new Writer() {
-            private int writeCount;
-
+        final Writer writer = newFailingWriter(cleanupFailure);
+        final Map.Entry<String, Integer> entry = new AbstractMap.SimpleEntry<>("key", 123) {
             @Override
-            public void write(final char[] cbuf, final int off, final int len) throws IOException {
-                if (writeCount++ == 0) {
-                    throw writeFailure;
-                }
-
-                throw cleanupFailure;
-            }
-
-            @Override
-            public void flush() {
-                // no-op
-            }
-
-            @Override
-            public void close() {
-                // no-op
+            public Integer getValue() {
+                // Fail with a prefix still buffered so the cleanup has independent work to do.
+                throw valueFailure;
             }
         };
-        final Map.Entry<String, Integer> entry = new AbstractMap.SimpleEntry<>("key", 123);
 
         final RuntimeException thrown = assertThrows(RuntimeException.class, () -> mapEntryType.appendTo(writer, entry));
 
-        assertSame(writeFailure, thrown);
+        assertSame(valueFailure, thrown);
         assertEquals(1, thrown.getSuppressed().length);
         assertSame(cleanupFailure, thrown.getSuppressed()[0]);
+    }
+
+    @Test
+    public void testAppendToDoesNotReplayPartialOutputDuringCleanup() {
+        final RuntimeException writeFailure = new IllegalStateException("write failure");
+        final StringBuilder output = new StringBuilder();
+        final Writer writer = new FilterWriter(Writer.nullWriter()) {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) {
+                output.append(cbuf[off]);
+                throw writeFailure;
+            }
+        };
+
+        final RuntimeException thrown = assertThrows(RuntimeException.class, () -> mapEntryType.appendTo(writer, Map.entry("key", 123)));
+
+        assertSame(writeFailure, thrown);
+        assertEquals("{", output.toString());
+        assertEquals(0, thrown.getSuppressed().length);
     }
 
     @Test
@@ -265,11 +270,11 @@ public class MapEntryTypeTest extends TestBase {
         assertEquals(Integer.valueOf(2), mapEntryType.valueOf("{\"a\":1,\"a\":2}").getValue());
     }
 
-    private static Writer newFailingWriter() {
+    private static Writer newFailingWriter(final IOException failure) {
         return new Writer() {
             @Override
             public void write(final char[] cbuf, final int off, final int len) throws IOException {
-                throw new IOException("boom");
+                throw failure;
             }
 
             @Override
@@ -404,8 +409,10 @@ public class MapEntryTypeTest extends TestBase {
         Assertions.assertTrue(com.landawn.abacus.util.N.toJson(com.landawn.abacus.util.N.asMap(key, "x"), isoTs).contains("\"2020-09-13T12:26:40.123Z\""));
         assertEquals(key.getTime(), ((Map.Entry<Date, String>) dateKeyType.valueOf(json)).getKey().getTime());
 
-        // the default config (DateTimeFormat.LONG) keeps the type's own text for a date key, like the map writer
-        assertEquals("{\"2020-09-13T12:26:40Z\":\"x\"}", serializeEntryG014(dateKeyType, key, JsonSerConfig.create()));
+        // The default map-key text includes fractional seconds when omitting them would change the key.
+        final String defaultJson = serializeEntryG014(dateKeyType, key, JsonSerConfig.create());
+        assertEquals("{\"2020-09-13T12:26:40.123+00:00\":\"x\"}", defaultJson);
+        assertEquals(key, ((Map.Entry<Date, String>) dateKeyType.valueOf(defaultJson)).getKey());
 
         // writeLongAsString keeps a long key quoted even when quoteMapKey is off, like the map writer
         final Type longKeyType = createType("Map.Entry<Long, String>");
@@ -494,7 +501,7 @@ public class MapEntryTypeTest extends TestBase {
 
         assertEquals("{\"5\":\"x\"}", serializeRawEntryG114(objectKeyType, 5, "x", defaultConfig));
         assertEquals("{\"true\":1}", serializeRawEntryG114(objectKeyType, true, 1, defaultConfig));
-        assertEquals("{\"2020-09-13T12:26:40Z\":\"y\"}", serializeRawEntryG114(objectKeyType, new Date(1600000000123L), "y", defaultConfig));
+        assertEquals("{\"2020-09-13T12:26:40.123+00:00\":\"y\"}", serializeRawEntryG114(objectKeyType, new Date(1600000000123L), "y", defaultConfig));
         // the same text as a declared key type gives
         assertEquals(serializeRawEntryG114(createType("Map.Entry<Integer, Object>"), 5, "x", defaultConfig),
                 serializeRawEntryG114(objectKeyType, 5, "x", defaultConfig));
@@ -768,10 +775,11 @@ public class MapEntryTypeTest extends TestBase {
 
     @Test
     public void testStringOfAndEnumKeyAndXmlQuoteEscaping() throws IOException {
-        // stringOf goes through the map serializer, which dispatches on the runtime key/value classes (r162 behaviour):
-        // a declared BooleanInt value still renders as a JSON boolean, and a runtime/declared mismatch does not throw.
+        // A declared alias controls the string form too. Raw mismatches below keep runtime dispatch.
         final Type<Map.Entry<String, Boolean>> boolIntEntryType = Type.of("Map.Entry<String, BooleanInt>");
-        assertEquals("{\"flag\": true}", boolIntEntryType.stringOf(new AbstractMap.SimpleEntry<>("flag", Boolean.TRUE)));
+        final Map.Entry<String, Boolean> flag = new AbstractMap.SimpleEntry<>("flag", Boolean.TRUE);
+        assertEquals("{\"flag\": \"1\"}", boolIntEntryType.stringOf(flag));
+        assertEquals(flag, boolIntEntryType.valueOf(boolIntEntryType.stringOf(flag)));
 
         @SuppressWarnings({ "rawtypes", "unchecked" })
         final Type<Map.Entry> stringStringEntryType = (Type) Type.of("Map.Entry<String, String>");

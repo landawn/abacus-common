@@ -47,6 +47,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
+import javax.xml.namespace.QName;
+
 import org.apache.avro.Schema;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
@@ -59,14 +61,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import javax.xml.namespace.QName;
-import jakarta.xml.bind.JAXBElement;
-import jakarta.xml.bind.annotation.XmlElementDecl;
-import jakarta.xml.bind.annotation.XmlRegistry;
-import jakarta.xml.bind.annotation.XmlRootElement;
-import jakarta.xml.bind.annotation.XmlSeeAlso;
-import jakarta.xml.bind.annotation.XmlType;
-
 import com.esotericsoftware.kryo.Kryo;
 import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
@@ -76,11 +70,11 @@ import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.discovery.PetMarker;
-import com.landawn.abacus.parser.jaxbbinding.ObjectFactory;
 import com.landawn.abacus.parser.entity.AvroTrustFixed;
 import com.landawn.abacus.parser.entity.AvroTrustInnerRecord;
 import com.landawn.abacus.parser.entity.AvroTrustOuterRecord;
 import com.landawn.abacus.parser.entity.AvroTrustStatus;
+import com.landawn.abacus.parser.jaxbbinding.ObjectFactory;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.EntityId;
@@ -88,6 +82,13 @@ import com.landawn.abacus.util.IdentityHashSet;
 import com.landawn.abacus.util.MapEntity;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Seid;
+
+import jakarta.xml.bind.JAXBElement;
+import jakarta.xml.bind.annotation.XmlElementDecl;
+import jakarta.xml.bind.annotation.XmlRegistry;
+import jakarta.xml.bind.annotation.XmlRootElement;
+import jakarta.xml.bind.annotation.XmlSeeAlso;
+import jakarta.xml.bind.annotation.XmlType;
 
 @Tag("unit")
 class ParserRegressionFixes20261122Test extends TestBase {
@@ -1262,6 +1263,54 @@ class ParserRegressionFixes20261122Test extends TestBase {
     }
 
     // ===== Second Audit Pass: #1, #3, #8, #14, #17, N3, and Set.of unmodifiable Set =====
+
+    @Test
+    void configuredEntityMapValuesDoNotRetypeTheirOwnProperties() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final JsonDeserConfig config = JsonDeserConfig.create()
+                .setMapKeyType(Integer.class)
+                .setMapValueType(MapEntity.class)
+                .setValueType("age", Long.class)
+                .setValueType("9", String.class);
+        final String source = "{\"7\":{\"User\":{\"age\":30,\"name\":\"Jo\"}},\"8\":{\"Job\":{\"title\":\"Editor\"}},\"9\":\"skip\"}";
+
+        final Map<?, ?> values = parser.deserialize(source, config, Map.class);
+        final MapEntity user = assertInstanceOf(MapEntity.class, values.get(7));
+        assertEquals("User", user.entityName());
+        assertEquals(Map.of("age", 30L, "name", "Jo"), user.props());
+        assertEquals(Map.of("title", "Editor"), assertInstanceOf(MapEntity.class, values.get(8)).props());
+        assertEquals("skip", values.get(9));
+
+        assertEquals(values, parser.deserialize(source, config, Type.ofMap(Integer.class, Object.class)));
+        assertEquals(List.of(values), parser.stream("[" + source + "]", config, Type.<Map<?, ?>> of(Map.class)).toList());
+        assertSame(Type.of(MapEntity.class), config.getMapValueType());
+    }
+
+    @Test
+    void entityHintIsConsumedOnlyAtTheMapValueItSelects() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final JsonDeserConfig config = JsonDeserConfig.create().setMapValueType(EntityId.class);
+        final String source = "{\"manager\":{\"User\":{\"id\":7}},\"office\":{\"Branch\":{\"code\":\"LN\"}}}";
+
+        final Map<?, ?> ids = parser.deserialize(source, config, Map.class);
+        assertEquals(7, (Object) assertInstanceOf(EntityId.class, ids.get("manager")).get("id"));
+        assertEquals("LN", (Object) assertInstanceOf(EntityId.class, ids.get("office")).get("code"));
+
+        // A matching explicit declaration makes the hint redundant for this slot.
+        final Type<Map<String, EntityId>> declared = Type.ofMap(String.class, EntityId.class);
+        assertEquals(ids, parser.deserialize(source, config, declared));
+        assertEquals(List.of(ids), parser.deserialize("[" + source + "]", config, Type.of("List<Map<String, EntityId>>")));
+
+        for (final XmlParser xml : List.of(ParserFactory.createXmlParser(), ParserFactory.createAbacusXmlParser())) {
+            final XmlDeserConfig xmlConfig = XmlDeserConfig.create().setMapValueType(EntityId.class);
+            assertEquals(ids, xml.deserialize("<map>" + source + "</map>", xmlConfig, declared));
+        }
+
+        // A directly requested MapEntity has not consumed the map-value hint. It types the properties.
+        final MapEntity root = parser.deserialize("{\"Company\":" + source + "}", config, MapEntity.class);
+        assertEquals(ids, root.props());
+        assertSame(Type.of(EntityId.class), config.getMapValueType());
+    }
 
     @Test
     void testJsonMapEntityAndEntityIdHonorCallerMapValueTypeAndIsolateNestedMapTypes() {

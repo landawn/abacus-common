@@ -1,5 +1,6 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -8,11 +9,15 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.io.Reader;
+import java.sql.Blob;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -37,6 +42,75 @@ import com.landawn.abacus.util.Tuple.Tuple3;
 public class SingleValueTypeTest extends TestBase {
 
     private TestSingleValueType singleValueType;
+
+    public static final class ReaderValue {
+        public Reader value;
+
+        public ReaderValue(final Reader value) {
+            this.value = value;
+        }
+    }
+
+    public static final class RejectedValue {
+        @JsonXmlValue
+        public Reader value;
+
+        @JsonXmlCreator
+        public static RejectedValue of(final Reader reader) {
+            throw new IllegalArgumentException("rejected");
+        }
+    }
+
+    public static final class SkippedBlob {
+        public Blob value;
+
+        public static SkippedBlob of(final Blob value) {
+            return null;
+        }
+    }
+
+    @Test
+    public void jdbcCreatorOwnsAReaderOnlyAfterSuccessfulConstruction() throws Exception {
+        final ResultSet rs = mock(ResultSet.class);
+        final Reader discarded = mock(Reader.class);
+        final Reader accepted = mock(Reader.class);
+        when(rs.getCharacterStream(1)).thenReturn(discarded, accepted);
+        when(rs.wasNull()).thenReturn(true, false);
+        final Type<ReaderValue> type = new ObjectType<>(ReaderValue.class);
+        assertNull(type.get(rs, 1));
+        verify(discarded).close();
+        assertSame(accepted, type.get(rs, 1).value);
+        verify(accepted, never()).close();
+        accepted.close();
+    }
+
+    @Test
+    public void jdbcNullCheckAndCreatorFailuresRetainTheOriginalException() throws Exception {
+        final ResultSet rs = mock(ResultSet.class);
+        final Reader unread = mock(Reader.class);
+        final Reader rejected = mock(Reader.class);
+        final SQLException failure = new SQLException("wasNull");
+        final IOException closeFailure = new IOException("close");
+        when(rs.getCharacterStream("value")).thenReturn(unread, rejected);
+        when(rs.wasNull()).thenThrow(failure).thenReturn(false);
+        doThrow(closeFailure).when(rejected).close();
+        final Type<RejectedValue> type = new ObjectType<>(RejectedValue.class);
+        assertSame(failure, assertThrows(SQLException.class, () -> type.get(rs, "value")));
+        verify(unread).close();
+        final IllegalArgumentException rejection = assertThrows(IllegalArgumentException.class, () -> type.get(rs, "value"));
+        assertEquals("rejected", rejection.getMessage());
+        assertArrayEquals(new Throwable[] { closeFailure }, rejection.getSuppressed());
+        verify(rejected).close();
+    }
+
+    @Test
+    public void jdbcLocatorIsFreedWhenAnInferredFactoryReturnsNull() throws Exception {
+        final ResultSet rs = mock(ResultSet.class);
+        final Blob value = mock(Blob.class);
+        when(rs.getBlob("value")).thenReturn(value);
+        assertNull(new ObjectType<>(SkippedBlob.class).get(rs, "value"));
+        verify(value).free();
+    }
 
     public static class BoxedBooleanGetterValue {
         private boolean value;
@@ -1387,6 +1461,34 @@ public class SingleValueTypeTest extends TestBase {
         assertNotNull(created);
         assertEquals("hello", created.getValue());
         assertEquals("hello", factoryType.stringOf(created));
+    }
+
+    @Test
+    public void namedValueHandlersPreserveBase64AndJdbcRepresentations() throws SQLException {
+        final String prefix = GenericSingleBox.class.getCanonicalName() + "<";
+        for (final String format : new String[] { "Bytes", "Base64Encoded" }) {
+            final Type<GenericSingleBox<byte[]>> handler = Type.of(prefix + format + ">");
+            final GenericSingleBox<byte[]> box = handler.valueOf("AQI=");
+            assertArrayEquals(new byte[] { 1, 2 }, box.value());
+            assertEquals("AQI=", handler.stringOf(box));
+            assertArrayEquals(box.value(), handler.valueOf(box).value());
+            assertArrayEquals(box.value(), handler.valueOf(GenericSingleBox.of("AQI=")).value());
+        }
+
+        final Type<GenericSingleBox<java.sql.Time>> millis = Type.of(prefix + "MillisTime>");
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        millis.set(statement, 1, GenericSingleBox.of(new java.sql.Time(4321)));
+        verify(statement).setLong(1, 4321L);
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getLong(2)).thenReturn(1234L);
+        assertEquals(1234L, millis.get(rs, 2).value().getTime());
+    }
+
+    @Test
+    public void nullWriterFailsBeforeExtractingAnAnnotatedValue() {
+        final AnnotatedValue value = mock(AnnotatedValue.class);
+        assertThrows(NullPointerException.class, () -> new AnnotatedSingleValueType().serializeTo(null, value, null));
+        org.mockito.Mockito.verifyNoInteractions(value);
     }
 
     @Test

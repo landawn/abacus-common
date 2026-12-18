@@ -34,8 +34,8 @@ import com.landawn.abacus.util.ShortIterator;
  * Covered: the 2- and 3-input zips of the seven primitive stream classes (iterator, stream and zipWith forms), the
  * primitive-to-object zips of Stream, the object zips of Stream (round 5 asked every input first), the N-ary zips
  * (Stream.zip(Collection&lt;XxxStream&gt;, xxx[], ..), XxxStream.zip(Collection, xxx[], ..), Stream.zipIterators /
- * zip(Collection&lt;Stream&gt;) / zipIterables with valuesForNone). The number of hasNext() calls is unchanged, a shared
- * source is read as in r169, and the parallel default-value zips are unchanged (a failure ends them). The seven primitive
+ * zip(Collection&lt;Stream&gt;) / zipIterables with valuesForNone). A shared source is read as in r169, and the
+ * parallel default-value zips stop probing each input at its first end signal. A failure ends them. The seven primitive
  * sections are generated from one template and are identical after the type names are normalised.
  */
 public class DeepReview20261130ZipDefaultsTest extends TestBase {
@@ -400,7 +400,7 @@ public class DeepReview20261130ZipDefaultsTest extends TestBase {
     }
 
     // ---------------------------------------------------------------------------------------------------------------
-    // parallel default-value zips of Stream: unchanged (a failure ends them, so there is no interrupted tuple to complete;
+    // parallel default-value zips of Stream (a failure ends them, so there is no interrupted tuple to complete;
     // the inputs before the failed one stay advanced, as when a sequential zip is not retried)
     // ---------------------------------------------------------------------------------------------------------------
 
@@ -448,7 +448,7 @@ public class DeepReview20261130ZipDefaultsTest extends TestBase {
     }
 
     @Test
-    public void testParallelZip_resultsAndHasNextCallsAreUnchanged() {
+    public void testParallelZip_matchesSequentialResultsAndStopsProbingExhaustedInputs() {
         assertTimeoutPreemptively(Duration.ofSeconds(60), () -> {
             for (final int threads : new int[] { 2, 3 }) {
                 for (int lenA = 0; lenA <= 3; lenA++) {
@@ -469,9 +469,10 @@ public class DeepReview20261130ZipDefaultsTest extends TestBase {
                             Collections.sort(sorted2);
                             assertEquals(sorted2, actual2, label);
 
-                            // one hasNext() per input and tuple, plus one per input for the final, empty pull
+                            // A shorter input may release resources at its first false. Padding must not probe it again.
+                            final int[] lengths = { lenA, lenB, lenC };
                             for (int i = 0; i < 2; i++) {
-                                assertEquals(expected2.size() + 1, calls2[i].get(), label + ", input " + i);
+                                assertEquals(lengths[i] + 1, calls2[i].get(), label + ", input " + i);
                             }
 
                             final List<String> expected3 = drain(Stream
@@ -490,7 +491,7 @@ public class DeepReview20261130ZipDefaultsTest extends TestBase {
                             assertEquals(sorted3, actual3, label);
 
                             for (int i = 0; i < 3; i++) {
-                                assertEquals(expected3.size() + 1, calls3[i].get(), label + ", input " + i);
+                                assertEquals(lengths[i] + 1, calls3[i].get(), label + ", input " + i);
                             }
 
                             final List<String> actualN = Stream

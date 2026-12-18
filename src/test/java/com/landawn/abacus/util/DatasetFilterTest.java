@@ -32,9 +32,9 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
+import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.function.TriPredicate;
 import com.landawn.abacus.util.stream.Stream;
-import com.landawn.abacus.util.u.Optional;
 
 import testfixtures.entity.extendDirty.basic.Account;
 
@@ -785,7 +785,7 @@ public class DatasetFilterTest extends DatasetTestSupport {
     }
 
     @Test
-    @DisplayName("groupBy treats null keys as a single group (NULL_SENTINEL)")
+    @DisplayName("groupBy treats null keys as a single group")
     public void testGroupByNullKeys() {
         List<String> cols = new ArrayList<>(Arrays.asList("k", "v"));
         List<List<Object>> data = new ArrayList<>();
@@ -795,6 +795,38 @@ public class DatasetFilterTest extends DatasetTestSupport {
         Dataset grouped = ds.groupBy(Arrays.asList("k"));
         // Two distinct groups: null group and "x" group.
         assertEquals(2, grouped.size());
+    }
+
+    @Test
+    public void nullAndMarkerValuesStayDistinctWhenGroupingAndRemovingDuplicates() {
+        final Object marker = ClassUtil.newNullSentinel();
+        final int[] first = { 1 };
+        final int[] second = { 1 };
+        final Dataset rows = Dataset.rows(List.of("k", "g", "v"), new Object[][] { { null, "a", 0 }, { marker, "a", 1 }, { first, "a", 2 }, { second, "a", 3 },
+                { marker, "a", 4 }, { null, "a", 5 }, { first, "a", 6 } });
+        final List<Object> keys = Arrays.asList(null, marker, first, second);
+
+        assertEquals(keys, rows.groupBy(List.of("k")).getColumn("k"));
+        assertEquals(keys, rows.groupBy(List.of("k"), row -> row).getColumn("k"));
+        assertEquals(List.of(2L, 2L, 2L, 1L), rows.groupBy("k", "v", "count", java.util.stream.Collectors.counting()).getColumn("count"));
+        assertEquals(List.of(0, 1, 2, 3), rows.distinctBy("k").getColumn("v"));
+        assertEquals(List.of(0, 1, 2, 3), rows.distinctBy(List.of("k", "g"), row -> row.get(0)).getColumn("v"));
+
+        // A tuple compares its array components by content. A single array key keeps its reference identity.
+        assertEquals(List.of(0, 1, 2), rows.distinctBy(List.of("k", "g"), row -> row).getColumn("v"));
+        rows.removeDuplicateRowsBy("k");
+        assertEquals(List.of(0, 1, 2, 3), rows.getColumn("v"));
+    }
+
+    @Test
+    public void joinsAndSetOperationsMatchOnlyTheRequestedNullOrMarker() {
+        final Object marker = ClassUtil.newNullSentinel();
+        final Dataset left = Dataset.rows(List.of("k", "v"), new Object[][] { { null, 1 }, { marker, 2 }, { null, 3 } });
+        final Dataset right = Dataset.rows(List.of("k", "name"), new Object[][] { { marker, "marker" }, { null, "empty" } });
+
+        assertEquals(List.of("empty", "marker", "empty"), left.innerJoin(right, "k", "k").getColumn("name"));
+        assertEquals(List.of(2), left.intersectBy(right.copy(0, 1), List.of("k")).getColumn("v"));
+        assertEquals(List.of(1, 2), left.intersectAllBy(right, List.of("k")).getColumn("v"));
     }
 
     @Test

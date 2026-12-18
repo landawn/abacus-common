@@ -31,14 +31,14 @@ import com.landawn.abacus.util.cs;
  * @see java.util.function.BiFunction
  */
 @FunctionalInterface
-public interface ObjDoubleFunction<T, R> extends Throwables.ObjDoubleFunction<T, R, RuntimeException> { // NOSONAR //NOSONAR
+public interface ObjDoubleFunction<T, R> extends Throwables.ObjDoubleFunction<T, R, RuntimeException> { //NOSONAR
     /**
      * Applies this function to the given arguments.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjDoubleFunction<String, String> formatter = (str, value) ->
-     *     String.format("%s: %.2f", str, value);
+     *     String.format(Locale.ROOT, "%s: %.2f", str, value);
      * String result = formatter.apply("Price", 19.99);   // Returns "Price: 19.99"
      * }</pre>
      *
@@ -60,7 +60,7 @@ public interface ObjDoubleFunction<T, R> extends Throwables.ObjDoubleFunction<T,
      * ObjDoubleFunction<String, Double> priceCalculator = (name, discount) ->
      *     100.0 * (1 - discount);   // base price $100
      * Function<Double, String> formatter = price ->
-     *     String.format("$%.2f", price);
+     *     String.format(Locale.ROOT, "$%.2f", price);
      *
      * ObjDoubleFunction<String, String> discountedPriceFormatter =
      *     priceCalculator.andThen(formatter);

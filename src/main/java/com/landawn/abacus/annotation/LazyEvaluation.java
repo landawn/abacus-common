@@ -25,16 +25,14 @@ import java.lang.annotation.Target;
  * Lazy evaluation defers computation until the result is actually needed,
  * which can improve performance by avoiding unnecessary calculations.
  *
- * <p>Within abacus the marker is applied at type level on {@code com.landawn.abacus.util.Seq}
- * and the various {@code Stream}/{@code EntryStream}/{@code *Stream} classes to advertise that
- * the entire pipeline obeys lazy semantics — wiring up stages does no work until a method marked
- * with {@link TerminalOp} (or {@link TerminalOpTriggered}) is invoked. At method level, it
- * labels factory methods that hand back a lazy producer (a {@code Supplier}, {@code Stream},
- * iterator, etc.) rather than a fully materialized value.</p>
+ * <p>On {@link com.landawn.abacus.util.Seq} and the Abacus stream types, this marker
+ * describes how most stages defer element processing until traversal. A factory may
+ * still acquire resources immediately. A stage marked {@link TerminalOpTriggered}
+ * may consume its input during construction or when traversal begins.</p>
  *
- * <p>When applied to a method, it indicates that the method's computation
- * is deferred until the result is accessed. When applied to a type, it indicates
- * that the entire type or its operations follow lazy evaluation patterns.</p>
+ * <p>On a factory method the annotation describes a lazy result, such as a
+ * {@code Supplier}, {@code Stream} or iterator. The method's own contract specifies
+ * which work is deferred and whether the caller must close the result.</p>
  *
  * <p>Lazy evaluation is commonly used in:</p>
  * <ul>
@@ -70,12 +68,9 @@ import java.lang.annotation.Target;
  * }
  *
  * @LazyEvaluation
- * public class LazyList<T> implements List<T> {
- *     // Elements generated on-demand when accessed
- *     private final Function<Integer, T> generator;
- *
+ * public record LazyValues<T>(IntFunction<T> generator) {
  *     public T get(int index) {
- *         return generator.apply(index);   // value is computed only when requested
+ *         return generator.apply(index);
  *     }
  * }
  * }</pre>

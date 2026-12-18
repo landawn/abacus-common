@@ -3,6 +3,8 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -73,6 +75,30 @@ public class CommonUtilFillTest extends CommonUtilTestSupport {
         CommonUtil.fill(strings, 1, 4, "x");
         assertArrayEquals(new String[] { "test", "x", "x", "x", "test" }, strings);
         CommonUtil.fill(new String[0], "test");
+    }
+
+    @Test
+    public void testFill_referenceRangesAndStoreChecks() {
+        final Number[] a = new Integer[1033];
+        final Integer marker = Integer.valueOf(300);
+
+        for (final int count : new int[] { 0, 1, 255, 256, 257, 1023, 1024, 1025 }) {
+            CommonUtil.fill(a, marker);
+            CommonUtil.fill(a, 3, 3 + count, null);
+            for (int i = 0; i < a.length; i++) {
+                assertSame(i < 3 || i >= 3 + count ? marker : null, a[i]);
+            }
+        }
+
+        final Number[] before = a.clone();
+        CommonUtil.fill(a, 1, 1, 1.5);
+        assertThrows(ArrayStoreException.class, () -> CommonUtil.fill(a, 3, 1028, 1.5));
+        assertThrows(ArrayStoreException.class, () -> CommonUtil.fill(a, 1.5));
+        assertThrows(IndexOutOfBoundsException.class, () -> CommonUtil.fill(a, 3, a.length + 1, marker));
+        assertArrayEquals(before, a);
+        CommonUtil.fill((Number[]) null, marker);
+        CommonUtil.fill((Number[]) null, 0, 0, marker);
+        assertThrows(IndexOutOfBoundsException.class, () -> CommonUtil.fill((Number[]) null, 0, 1, marker));
     }
 
     @Test

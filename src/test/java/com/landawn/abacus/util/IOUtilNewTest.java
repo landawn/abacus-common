@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -16,6 +17,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
 import java.io.Writer;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 
 import org.junit.jupiter.api.Test;
@@ -23,6 +26,28 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.exception.UncheckedIOException;
 
 public class IOUtilNewTest extends IOUtilTestSupport {
+
+    @Test
+    void successfulFileReadsDoNotLoadTheLoggingBackend() throws Exception {
+        // Other tests may have already used a logger. Give this read its own
+        // copy of the library so it exercises first use in any test order.
+        final URL[] classes = { IOUtil.class.getProtectionDomain().getCodeSource().getLocation(), N.class.getProtectionDomain().getCodeSource().getLocation(),
+                UncheckedIOException.class.getProtectionDomain().getCodeSource().getLocation() };
+        try (var loader = new URLClassLoader(classes, ClassLoader.getPlatformClassLoader()) {
+            boolean loadedLoggerFactory() {
+                return findLoadedClass("com.landawn.abacus.logging.LoggerFactory") != null;
+            }
+        }) {
+            final Class<?> isolated = Class.forName(IOUtil.class.getName(), true, loader);
+            try (InputStream stream = (InputStream) isolated.getMethod("newFileInputStream", File.class).invoke(null, tempFile)) {
+                assertArrayEquals(TEST_CONTENT.getBytes(UTF_8), stream.readAllBytes());
+            }
+            try (InputStream stream = (InputStream) isolated.getMethod("newFileInputStream", String.class).invoke(null, tempFile.getPath())) {
+                assertArrayEquals(TEST_CONTENT.getBytes(UTF_8), stream.readAllBytes());
+            }
+            assertFalse(loader.loadedLoggerFactory());
+        }
+    }
 
     // newAppendableWriter
 
@@ -460,6 +485,45 @@ public class IOUtilNewTest extends IOUtilTestSupport {
     }
 
     // newFileOutputStream
+
+    @Test
+    void outputFactoriesCreateParentsAndOpenTheTargetOnlyOnce() throws IOException {
+        class Target extends File {
+            private static final long serialVersionUID = 1L;
+            int explicitCreates;
+
+            Target(final String name) {
+                super(tempFolder.resolve(name).toString());
+            }
+
+            @Override
+            public boolean createNewFile() throws IOException {
+                explicitCreates++;
+                return super.createNewFile();
+            }
+        }
+
+        for (final boolean append : new boolean[] { false, true }) {
+            final Target bytes = new Target("bytes-" + append + "/data");
+            try (OutputStream out = IOUtil.newFileOutputStream(bytes, append)) {
+                out.write(7);
+            }
+            assertArrayEquals(new byte[] { 7 }, Files.readAllBytes(bytes.toPath()));
+            assertEquals(0, bytes.explicitCreates);
+
+            final Target text = new Target("chars-" + append + "/data");
+            try (Writer out = IOUtil.newFileWriter(text, UTF_8, append)) {
+                out.write(UNICODE_CONTENT);
+            }
+            assertEquals(UNICODE_CONTENT, Files.readString(text.toPath()));
+            assertEquals(0, text.explicitCreates);
+        }
+
+        final Target explicit = new Target("explicit/data");
+        assertTrue(IOUtil.createFileIfNotExists(explicit));
+        assertFalse(IOUtil.createFileIfNotExists(explicit));
+        assertEquals(1, explicit.explicitCreates);
+    }
 
     @Test
     public void testNewFileOutputStream_InvalidDirectory() throws IOException {

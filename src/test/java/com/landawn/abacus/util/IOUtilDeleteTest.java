@@ -3,14 +3,78 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 
 import org.junit.jupiter.api.Test;
 
 public class IOUtilDeleteTest extends IOUtilTestSupport {
+
+    @Test
+    public void deepDeletionVisitsChildrenBeforeTheirParentsWithoutRecursing() {
+        final int depth = 20_000;
+        final int[] deleted = { 0 };
+
+        // Simulate a tree beyond the platform path length limit. All deletes
+        // are in memory and verify that the child has already been removed.
+        final class Directory extends File {
+            private static final long serialVersionUID = 1L;
+            private final Directory child;
+            private final int height;
+
+            Directory(final Directory child, final int height) {
+                super(height == depth ? tempFolder.toString() : "");
+                this.child = child;
+                this.height = height;
+            }
+
+            @Override
+            public boolean isDirectory() {
+                return true;
+            }
+
+            @Override
+            public File[] listFiles() {
+                return child == null ? new File[0] : new File[] { child };
+            }
+
+            @Override
+            public boolean delete() {
+                assertEquals(height, deleted[0]++);
+                return true;
+            }
+        }
+
+        Directory root = new Directory(null, 0);
+        for (int i = 1; i <= depth; i++) {
+            root = new Directory(root, i);
+        }
+
+        assertTrue(IOUtil.deleteFilesFromDirectory(root));
+        assertEquals(depth, deleted[0]);
+    }
+
+    @Test
+    public void filterReplacingDirectoryWithLinkCannotCauseDescentIntoTarget() throws IOException {
+        final Path root = Files.createDirectory(tempFolder.resolve("root"));
+        final Path child = Files.createDirectory(root.resolve("child"));
+        final Path other = Files.createDirectory(tempFolder.resolve("other"));
+        final Path survivor = Files.createFile(other.resolve("survivor"));
+
+        assertTrue(IOUtil.deleteFilesFromDirectory(root.toFile(), (dir, entry) -> {
+            if (child.equals(entry.toPath())) {
+                Files.delete(child);
+                assumeTrue(trySymlink(child, other), SYMLINK_UNSUPPORTED);
+            }
+            return true;
+        }));
+        assertTrue(Files.exists(survivor));
+        assertFalse(Files.isSymbolicLink(child));
+    }
 
     @Test
     public void testDeleteAllIfExists_NullFile() {

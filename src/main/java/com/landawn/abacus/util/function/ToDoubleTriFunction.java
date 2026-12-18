@@ -44,7 +44,7 @@ public interface ToDoubleTriFunction<A, B, C> extends Throwables.ToDoubleTriFunc
      * double volume = volumeCalculator.applyAsDouble(2, 3, 4);   // returns 24.0
      *
      * ToDoubleTriFunction<String, Integer, Double> weightedLength =
-     *     (str, weight, factor) -> str.length() * weight * factor;
+     *     (str, weight, factor) -> (double) str.length() * weight * factor;
      * double result = weightedLength.applyAsDouble("Hello", 2, 1.5);   // returns 15.0
      * }</pre>
      *

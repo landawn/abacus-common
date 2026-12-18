@@ -36,7 +36,7 @@ public interface ShortNConsumer {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortNConsumer sumPrinter = args -> {
-     *     int sum = 0;
+     *     long sum = 0;
      *     for (short value : args) sum += value;
      *     System.out.println("Sum: " + sum);
      * };
@@ -70,7 +70,7 @@ public interface ShortNConsumer {
      * <pre>{@code
      * ShortNConsumer logger = values -> System.out.println("Count: " + values.length);
      * ShortNConsumer summer = values -> {
-     *     int sum = 0;
+     *     long sum = 0;
      *     for (short v : values) sum += v;
      *     System.out.println("Sum: " + sum);
      * };

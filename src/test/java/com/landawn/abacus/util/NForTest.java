@@ -373,6 +373,55 @@ public class NForTest extends NTestSupport {
     }
 
     @Test
+    public void forEachNonNullDiscardsOnlyNullRunsAtEachLevel() {
+        final List<Integer> seen = new ArrayList<>();
+        N.forEachNonNull(guardedRun((Integer) null, Long.MAX_VALUE), seen::add);
+        final Iterable<Integer> source = () -> Iterators.concat(guardedRun((Integer) null, Long.MAX_VALUE), List.of(1).iterator());
+        final Iterable<Integer> child = () -> Iterators.concat(guardedRun((Integer) null, Long.MAX_VALUE), List.of(2).iterator());
+        final Iterable<Integer> leaf = () -> Iterators.concat(guardedRun((Integer) null, Long.MAX_VALUE), List.of(3).iterator());
+
+        N.forEachNonNull(source, seen::add);
+        N.forEachNonNull(source.iterator(), a -> child, (a, b) -> seen.add(10 * a + b));
+        N.forEachNonNull(source, a -> child, b -> leaf, (a, b, c) -> seen.add(100 * a + 10 * b + c));
+        N.forEachNonNull(new Integer[] { null, 1 }, a -> child, b -> leaf, (a, b, c) -> seen.add(100 * a + 10 * b + c));
+        N.forEachNonNull(ImmutableCollection.wrap(Collections.<Integer> nCopies(Integer.MAX_VALUE, null)), seen::add);
+        assertEquals(List.of(1, 12, 123, 123), seen);
+
+        final ObjIterator<Integer> repeated = Iterators.repeat(1, 4);
+        seen.clear();
+        N.forEachNonNull(repeated, value -> {
+            seen.add(value);
+            if (seen.size() == 1) {
+                repeated.next();
+            }
+        });
+        assertEquals(List.of(1, 1, 1), seen);
+        final ObjIterator<Integer> failed = Iterators.repeat(2, 3);
+        assertThrows(IOException.class, () -> N.forEachNonNull(failed, value -> {
+            throw new IOException();
+        }));
+        assertEquals(2, failed.count());
+    }
+
+    @Test
+    public void pairAndTripleGapsConsumeBufferedRunsAndRetainUserReads() {
+        final List<List<Integer>> windows = new ArrayList<>();
+        final int step = Integer.MAX_VALUE;
+        N.forEachPair(Iterators.concat(guardedRun(1, step), List.of(2).iterator()), step, (a, b) -> windows.add(Arrays.asList(a, b)));
+        assertEquals(List.of(List.of(1, 1), Arrays.asList(2, null)), windows);
+        windows.clear();
+        final Iterable<Integer> source = () -> Iterators.concat(guardedRun(1, step), List.of(2, 3).iterator());
+        N.forEachTriple(source, step, (a, b, c) -> windows.add(Arrays.asList(a, b, c)));
+        assertEquals(List.of(List.of(1, 1, 1), Arrays.asList(2, 3, null)), windows);
+        windows.clear();
+        final AtomicInteger reads = new AtomicInteger();
+        final ObjIterator<Integer> mapped = Iterators.map(Iterators.repeat(0, 8), ignored -> reads.getAndIncrement());
+        N.forEachTriple(mapped, 5, (a, b, c) -> windows.add(Arrays.asList(a, b, c)));
+        assertEquals(List.of(List.of(0, 1, 2), List.of(5, 6, 7)), windows);
+        assertEquals(8, reads.get());
+    }
+
+    @Test
     public void testForEachNonNull() {
         assertEquals(Arrays.asList("a", "b", "c"), collectNonNull(new String[] { "a", null, "b", null, "c" }));
         assertTrue(collectNonNull(new String[] { null, null, null }).isEmpty());

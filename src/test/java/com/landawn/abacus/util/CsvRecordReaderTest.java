@@ -388,6 +388,26 @@ class CsvRecordReaderTest extends TestBase {
     }
 
     @Test
+    void failedRefillReleasesAnOversizedPartialRecord() throws Exception {
+        final IOException failure = new IOException("source interrupted");
+        final Reader source = new StringReader("x".repeat(70_000)) {
+            @Override
+            public int read(final char[] target, final int offset, final int length) throws IOException {
+                final int n = super.read(target, offset, length);
+                if (n < 0) {
+                    throw failure;
+                }
+
+                return n;
+            }
+        };
+        final CsvRecordReader records = new CsvRecordReader(source);
+        assertSame(failure, assertThrows(IOException.class, () -> records.nextRecord(CsvUtil.CSV_LINE_PARSER)));
+        assertThrows(IllegalStateException.class, () -> records.parseRecordInto(new String[1]));
+        assertTrue(capacityOf(records, "recordBuilder") <= 64 * 1024);
+    }
+
+    @Test
     void oversizedUnterminatedQuotedBuffersAreReleasedOnFailure() throws Exception {
         final int maxRetained = 64 * 1024;
         final String hugeUnterminated = "\"" + "x".repeat(70_000);

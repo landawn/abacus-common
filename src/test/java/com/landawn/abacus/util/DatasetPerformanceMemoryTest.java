@@ -23,6 +23,213 @@ import com.landawn.abacus.TestBase;
 @Tag("slow-test")
 public class DatasetPerformanceMemoryTest extends TestBase {
 
+    private static com.sun.management.ThreadMXBean allocationCounter() {
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        org.junit.jupiter.api.Assumptions.assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean allocations = (com.sun.management.ThreadMXBean) bean;
+        org.junit.jupiter.api.Assumptions.assumeTrue(allocations.isThreadAllocatedMemorySupported() && allocations.isThreadAllocatedMemoryEnabled());
+        return allocations;
+    }
+
+    private static long referenceArraySize(final com.sun.management.ThreadMXBean allocations, final int rows) {
+        // Calibrate on the current VM so the bound works with or without compressed references.
+        final List<?> values = Collections.nCopies(rows, "x");
+        final long start = allocations.getCurrentThreadAllocatedBytes();
+        final Object[] reference = values.toArray();
+        final long arrayBytes = allocations.getCurrentThreadAllocatedBytes() - start;
+        assertEquals(rows, reference.length);
+        return arrayBytes;
+    }
+
+    private static void assertOneLargeArray(final long allocated, final long arrayBytes) {
+        assertTrue(allocated < arrayBytes + arrayBytes / 2, "Allocated " + allocated + " bytes for " + arrayBytes + " bytes of references");
+    }
+
+    @Test
+    void naturalSortAvoidsPerRowKeysForIntegersAndAlreadyOrderedColumns() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int count = 64 * 1024;
+        final List<Integer> shuffled = java.util.stream.IntStream.range(0, count).map(i -> (i * 31) % count + 1).boxed().toList();
+        final List<String> keys = List.of("constant", "id");
+        final Dataset rows = Dataset.columns(keys, List.of(Collections.nCopies(count, 1), shuffled));
+        final Dataset warmup = rows.copy();
+        warmup.sortBy("id");
+        warmup.sortBy(keys);
+
+        final long start = allocations.getCurrentThreadAllocatedBytes();
+        rows.sortBy("id");
+        final long sorted = allocations.getCurrentThreadAllocatedBytes();
+        rows.sortBy(keys);
+        final long end = allocations.getCurrentThreadAllocatedBytes();
+
+        assertEquals(1, rows.<Integer> get(0, 1));
+        assertEquals(count, rows.<Integer> get(count - 1, 1));
+        assertTrue(sorted - start < 20L * count, "Integer sort allocated " + (sorted - start) + " bytes");
+        assertTrue(end - sorted < count, "Already sorted columns allocated " + (end - sorted) + " bytes");
+    }
+
+    @Test
+    void descendingGroupsStayStableWithoutRowIndexStorage() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int count = 64 * 1024;
+        final List<Integer> ids = java.util.stream.IntStream.range(0, count).boxed().toList();
+        final List<Integer> groups = ids.stream().map(i -> (count - 1 - i) / 8).toList();
+        final Dataset rows = Dataset.columns(List.of("group", "id"), List.of(groups, ids));
+        rows.copy().sortBy("group");
+
+        final long start = allocations.getCurrentThreadAllocatedBytes();
+        rows.sortBy("group");
+        final long bytes = allocations.getCurrentThreadAllocatedBytes() - start;
+
+        assertTrue(bytes < count, "Descending groups allocated " + bytes + " bytes");
+        assertEquals(ids.stream().map(i -> count - 8 - i / 8 * 8 + i % 8).toList(), rows.getColumn("id"));
+    }
+
+    @Test
+    void naturalMultiColumnSortAvoidsBoxingEachRowNumber() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int count = 64 * 1024 + 1;
+        final List<Integer> ids = java.util.stream.IntStream.range(0, count).boxed().toList();
+        final List<Integer> shuffled = ids.stream().map(i -> i * 31 % count).toList();
+        final List<String> keys = List.of("group", "id");
+        final Dataset rows = Dataset.columns(keys, List.of(Collections.nCopies(count, "same"), shuffled));
+        rows.copy().sortBy(keys);
+
+        final long start = allocations.getCurrentThreadAllocatedBytes();
+        rows.sortBy(keys);
+        final long bytes = allocations.getCurrentThreadAllocatedBytes() - start;
+
+        assertEquals(ids, rows.getColumn("id"));
+        // One int per row plus a half-length merge buffer, with room for fixed overhead.
+        assertTrue(bytes < 12L * count, "Multiple sort columns allocated " + bytes + " bytes");
+    }
+
+    @Test
+    void topByKeepsOnlyTheLeadingKeysAndOneCandidate() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int count = 128 * 1024;
+        final List<Integer> ids = java.util.stream.IntStream.range(0, count).boxed().toList();
+        final Dataset rows = Dataset.columns(List.of("id", "constant"), List.of(ids, Collections.nCopies(count, 1)));
+        final List<String> keys = List.of("constant", "id");
+        rows.topBy(keys, 3);
+        final long before = allocations.getCurrentThreadAllocatedBytes();
+        final Dataset top = rows.topBy(keys, 3);
+        final long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+        assertEquals(List.of(count - 3, count - 2, count - 1), top.getColumn("id"));
+        assertTrue(allocated < count, "Allocated " + allocated + " bytes for three retained keys");
+    }
+
+    @Test
+    void compactColumnsExpandDirectlyIntoOwnedStorage() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int rows = 256 * 1024;
+        final long arrayBytes = referenceArraySize(allocations, rows);
+        final List<Object> values = Collections.nCopies(rows, "x");
+        final Multiset<String> counts = Multiset.of();
+        counts.add("x", rows);
+        final List<java.util.function.Supplier<Dataset>> copies = List.of(() -> Dataset.columns(List.of("c"), List.of(counts)),
+                () -> new RowDataset(List.of("c"), List.of(values)), () -> {
+                    final Dataset result = Dataset.columns(List.of(), List.of());
+                    result.addColumn("c", values);
+                    return result;
+                }, () -> {
+                    final Dataset result = Dataset.columns(List.of(), List.of());
+                    result.addColumns(List.of("c"), List.of(counts));
+                    return result;
+                });
+
+        for (final java.util.function.Supplier<Dataset> copy : copies) {
+            assertEquals(rows, copy.get().size());
+            final long before = allocations.getCurrentThreadAllocatedBytes();
+            final Dataset table = copy.get();
+            final long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+            assertEquals("x", table.get(rows - 1, 0));
+            assertOneLargeArray(allocated, arrayBytes);
+        }
+    }
+
+    @Test
+    void addingRowsIntoReservedColumnsNeedsOnlyOneSnapshot() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int rows = 256 * 1024;
+        final long arrayBytes = referenceArraySize(allocations, rows);
+        final List<Object[]> batch = new ArrayList<>(Collections.nCopies(rows, new Object[] { "x" }));
+        final List<Object> reserved = new ArrayList<>(rows + 1);
+        reserved.add("last");
+        final Dataset result = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("x")), new ArrayList<>(List.of(reserved)));
+        N.newEmptyDataset(List.of("x")).addRows(batch);
+
+        final long before = allocations.getCurrentThreadAllocatedBytes();
+        result.addRows(0, batch);
+        final long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+        assertEquals(rows + 1, result.size());
+        assertEquals("x", result.get(rows - 1, 0));
+        assertEquals("last", result.get(rows, 0));
+        assertOneLargeArray(allocated, arrayBytes);
+    }
+
+    @Test
+    void appendingIntoReservedColumnsNeedsOnlyOneSnapshot() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int rows = 256 * 1024;
+        final long arrayBytes = referenceArraySize(allocations, rows);
+        final Dataset source = N.newDataset("x", Collections.nCopies(rows, "a"));
+        final List<java.util.function.BiConsumer<Dataset, Dataset>> operations = List.of(Dataset::append, Dataset::prepend, Dataset::merge);
+        for (final java.util.function.BiConsumer<Dataset, Dataset> operation : operations) {
+            operation.accept(N.newDataset("x", List.of()), source);
+            final List<Object> reserved = new ArrayList<>(rows);
+            final Dataset result = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("x")), new ArrayList<>(List.of(reserved)));
+            final long before = allocations.getCurrentThreadAllocatedBytes();
+            operation.accept(result, source);
+            final long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+            assertEquals(rows, result.size());
+            assertEquals("a", result.get(rows - 1, 0));
+            assertOneLargeArray(allocated, arrayBytes);
+        }
+    }
+
+    @Test
+    void partialColumnCopiesUseBoundedScratchSpace() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int rows = 256 * 1024 + 13;
+        final long arrayBytes = referenceArraySize(allocations, rows);
+        final Dataset source = N.newDataset("x", Collections.nCopies(rows + 2, "a"));
+        final Dataset slice = source.slice(1, rows + 1);
+        final List<java.util.function.Supplier<List<?>>> copies = List.of(() -> source.copy(1, rows + 1).getColumn(0), () -> slice.copyColumn("x"),
+                () -> source.stream(1, rows + 1, "x").toList(), () -> slice.copy().getColumn(0));
+        for (final java.util.function.Supplier<List<?>> copy : copies) {
+            assertEquals(rows, copy.get().size());
+            final long before = allocations.getCurrentThreadAllocatedBytes();
+            final List<?> values = copy.get();
+            final long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+            assertEquals(rows, values.size());
+            assertEquals("a", values.getLast());
+            assertOneLargeArray(allocated, arrayBytes);
+        }
+    }
+
+    @Test
+    void unionAndOneSidedJoinsAvoidIntermediateColumnArrays() {
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final int rows = 256 * 1024 + 17;
+        final long arrayBytes = referenceArraySize(allocations, rows);
+        final Dataset source = N.newDataset("x", Collections.nCopies(rows + 2, "a"));
+        final Dataset empty = N.newDataset("x", List.of());
+        final Dataset one = N.newDataset("y", List.of(1));
+        final Dataset slice = source.slice(1, rows + 1);
+        final List<java.util.function.Supplier<Dataset>> operations = List.of(() -> slice.unionAll(source), () -> slice.fullJoin(empty, Map.of("x", "x")),
+                () -> empty.fullJoin(slice, Map.of("x", "x")), () -> one.cartesianProduct(slice), () -> slice.cartesianProduct(one));
+        for (final java.util.function.Supplier<Dataset> operation : operations) {
+            final int expected = operation.get().size();
+            final long before = allocations.getCurrentThreadAllocatedBytes();
+            final Dataset result = operation.get();
+            final long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+            assertEquals(expected, result.size());
+            // Two output columns in a join, or one column twice as long in a union.
+            assertTrue(allocated < arrayBytes * 5 / 2, "Allocated " + allocated + " bytes, single column size " + arrayBytes);
+        }
+    }
+
     // ---- perf review 2026-10-08 G059 end ----
     // ---- perf review 2026-10-08 G060 begin ----
     @Nested

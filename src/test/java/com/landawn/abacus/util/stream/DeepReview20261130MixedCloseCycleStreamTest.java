@@ -2,17 +2,21 @@ package com.landawn.abacus.util.stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.StringWriter;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -40,6 +44,81 @@ public class DeepReview20261130MixedCloseCycleStreamTest extends TestBase {
 
     /** For the scenarios that used to deadlock: the unfixed code pays this once per such test. */
     private static final Duration CYCLE_TIMEOUT = Duration.ofSeconds(10);
+
+    @Test
+    void subscriberCanCloseTheMainStreamAfterTakingOverItsInput() {
+        assertTimeoutPreemptively(CYCLE_TIMEOUT, () -> {
+            final AtomicReference<Stream<Integer>> owner = new AtomicReference<>();
+            final List<Integer> order = Collections.synchronizedList(new ArrayList<>());
+            final Stream<Integer> main = Stream.of(1, 2).onClose(() -> order.add(4)).addSubscriber(subscriber -> {
+                order.addAll(subscriber.toList());
+                owner.get().close();
+                order.add(3);
+            }, 1, 1000, command -> Thread.ofPlatform().daemon(true).start(command));
+            owner.set(main);
+
+            main.close();
+            assertEquals(List.of(1, 2, 3, 4), order);
+        });
+    }
+
+    @Test
+    void aSubscriberAlreadyWaitingForMainCloseFinishesBeforeMainCleanup() {
+        assertTimeoutPreemptively(CYCLE_TIMEOUT, () -> {
+            final AtomicReference<Stream<Integer>> owner = new AtomicReference<>();
+            final AtomicBoolean completed = new AtomicBoolean();
+            final IllegalStateException failure = new IllegalStateException("subscriber failed after nested close");
+            final Stream<Integer> main = Stream.of(1).onClose(() -> assertTrue(completed.get())).addSubscriber(subscriber -> {
+                assertEquals(1, subscriber.count());
+                owner.get().close();
+                completed.set(true);
+                throw failure;
+            }, 1, 1000, command -> {
+                // Force the subscriber to wait before execute() returns to the main close.
+                final Closer worker = new Closer("subscriber-closing-main", command);
+                worker.awaitParkedInClose();
+            });
+            owner.set(main);
+
+            assertSame(failure, assertThrows(IllegalStateException.class, main::close));
+            assertTrue(completed.get());
+            assertEquals(0, failure.getSuppressed().length);
+        });
+    }
+
+    @Test
+    void cancellingASubscriberBeforeItStartsStillReleasesTheMainStream() {
+        assertTimeoutPreemptively(CYCLE_TIMEOUT, () -> {
+            final AtomicInteger closed = new AtomicInteger();
+            final Stream<Integer> main = Stream.of(1)
+                    .onClose(closed::incrementAndGet)
+                    .addSubscriber(subscriber -> fail("cancelled before dispatch"), 1, 1000, task -> assertTrue(((Future<?>) task).cancel(false)));
+
+            assertThrows(CancellationException.class, main::close);
+            main.close();
+            assertEquals(1, closed.get());
+        });
+    }
+
+    @Test
+    void subscriberCleanupCanCloseTheSequenceThatInitiatedTheHandoff() {
+        assertTimeoutPreemptively(CYCLE_TIMEOUT, () -> {
+            final AtomicReference<Runnable> closeSequence = new AtomicReference<>();
+            final List<Integer> order = Collections.synchronizedList(new ArrayList<>());
+            final Stream<Integer> main = Stream.of(1, 2).onClose(() -> order.add(4)).addSubscriber(subscriber -> {
+                subscriber.onClose(() -> {
+                    closeSequence.get().run();
+                    order.add(3);
+                });
+                order.addAll(subscriber.iteratorEx().toList());
+            }, 1, 1000, command -> Thread.ofPlatform().daemon(true).start(command));
+            final var sequence = Seq.of(1).onClose(main::close);
+            closeSequence.set(sequence::close);
+
+            sequence.close();
+            assertEquals(List.of(1, 2, 3, 4), order);
+        });
+    }
 
     /** A daemon thread running one body; daemon so that a deadlocked closer (the unfixed code) cannot keep the JVM alive. */
     private static final class Closer {
@@ -134,6 +213,102 @@ public class DeepReview20261130MixedCloseCycleStreamTest extends TestBase {
     private static void assertSeqClosed(final Seq<?, ?> seq) {
         assertEquals("This sequence is already closed.", assertThrows(IllegalStateException.class, () -> seq.onClose(() -> {
         })).getMessage());
+    }
+
+    @Test
+    public void relatedStageWaitsForTheFinalFlushBeforeRunningHandlers() throws Exception {
+        final CountDownLatch flushing = new CountDownLatch(1);
+        final CountDownLatch finish = new CountDownLatch(1);
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        final StringWriter output = new StringWriter() {
+            @Override
+            public void flush() {
+                flushing.countDown();
+                await(finish);
+                events.add("flushed");
+            }
+        };
+        final Stream<String> writer = Stream.of("a").onEachSave(s -> s, output);
+        final Stream<String> view = writer.map(s -> s).onClose(() -> events.add("closed"));
+        assertEquals("a", view.iteratorEx().next());
+        final Closer first = new Closer("flushing writer", writer::close);
+        final Closer second;
+        try {
+            await(flushing);
+            second = new Closer("closing related stage", view::close);
+            second.awaitParkedInClose();
+            assertTrue(events.isEmpty());
+        } finally {
+            finish.countDown();
+        }
+        first.joinWithoutFailure();
+        second.joinWithoutFailure();
+        assertEquals(List.of("flushed", "closed"), events);
+    }
+
+    @Test
+    public void nestedCloseDuringFlushPreservesBothFailures() {
+        final IllegalStateException flushFailure = new IllegalStateException("flush");
+        final IllegalStateException closeFailure = new IllegalStateException("nested close");
+        final AtomicReference<Stream<String>> other = new AtomicReference<>();
+        final StringWriter output = new StringWriter() {
+            @Override
+            public void flush() {
+                other.get().close();
+                throw flushFailure;
+            }
+        };
+        final Stream<String> writer = Stream.of("a").onEachSave(s -> s, output);
+        other.set(writer.map(s -> s).onClose(() -> {
+            throw closeFailure;
+        }));
+        assertEquals("a", other.get().iteratorEx().next());
+        assertSame(flushFailure, assertThrows(IllegalStateException.class, writer::close));
+        assertEquals(List.of(closeFailure), Arrays.asList(flushFailure.getSuppressed()));
+        other.get().close();
+        writer.close();
+    }
+
+    @Test
+    public void closingTwoWritersWhoseFlushClosesTheOtherPipeline() {
+        assertTimeoutPreemptively(CYCLE_TIMEOUT, () -> {
+            final CountDownLatch flushing = new CountDownLatch(2);
+            final AtomicInteger closed = new AtomicInteger();
+            class Output extends StringWriter {
+                Stream<String> other;
+                int flushes;
+
+                @Override
+                public void flush() {
+                    flushes++;
+                    flushing.countDown();
+                    await(flushing);
+                    other.close();
+                }
+            }
+
+            final Output a = new Output();
+            final Output b = new Output();
+            final Stream<String> first = Stream.of("a").onEachSave(s -> s, a);
+            final Stream<String> second = Stream.of("b").onEachSave(s -> s, b);
+            // Distinct stages share each writer's cleanup. Both flush callbacks must be able to enter
+            // the other writer's close protocol without holding a monitor the other callback needs.
+            a.other = second.map(s -> s).onClose(closed::incrementAndGet);
+            b.other = first.map(s -> s).onClose(closed::incrementAndGet);
+            assertEquals("a", b.other.iteratorEx().next());
+            assertEquals("b", a.other.iteratorEx().next());
+
+            final Closer closeFirst = new Closer("first writer", first::close);
+            final Closer closeSecond = new Closer("second writer", second::close);
+            closeFirst.joinWithoutFailure();
+            closeSecond.joinWithoutFailure();
+
+            assertEquals(1, a.flushes);
+            assertEquals(1, b.flushes);
+            assertEquals(2, closed.get());
+            assertEquals("a\n", a.toString());
+            assertEquals("b\n", b.toString());
+        });
     }
 
     /**

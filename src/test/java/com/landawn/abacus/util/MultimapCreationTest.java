@@ -72,6 +72,70 @@ public class MultimapCreationTest extends MultimapTestSupport {
     }
 
     @Test
+    void repeatedMapsKeepSetMembershipAndListMultiplicity() {
+        final Map<String, Integer> source = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        source.put("Key", 2);
+        source.put("Other", null);
+        final ImmutableCollection<Map<String, Integer>> maps = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, source));
+        final SetMultimap<String, Integer> set = SetMultimap.merge(maps);
+        assertEquals(2, set.totalValueCount());
+        assertTrue(set.containsEntry("KEY", 2));
+        assertTrue(set.containsEntry("other", null));
+        assertThrows(ArithmeticException.class, () -> ListMultimap.merge(maps));
+
+        final ListMultimap<String, Integer> list = ListMultimap.merge(Collections.nCopies(3, source));
+        assertEquals(List.of(2, 2, 2), list.get("KEY"));
+        assertEquals(Collections.nCopies(3, null), list.get("other"));
+        assertTrue(ListMultimap.merge(Collections.<Map<String, Integer>> nCopies(Integer.MAX_VALUE, null)).isEmpty());
+    }
+
+    @Test
+    void ordinaryMapMergesOnlyTraverseTheCollectionOnce() {
+        final class MapsToMerge extends ArrayList<Map<String, Integer>> {
+            int traversals;
+
+            @Override
+            public java.util.Iterator<Map<String, Integer>> iterator() {
+                traversals++;
+                return super.iterator();
+            }
+        }
+        final MapsToMerge maps = new MapsToMerge();
+        maps.add(null);
+        maps.add(Map.of("x", 1));
+        maps.add(Map.of("x", 2));
+        assertEquals(List.of(1, 2), ListMultimap.merge(maps).get("x"));
+        assertEquals(1, maps.traversals);
+        assertEquals(Set.of(1, 2), SetMultimap.merge(maps).get("x"));
+        assertEquals(2, maps.traversals);
+    }
+
+    @Test
+    void groupingFactoriesOnlyReadOneSizeHint() {
+        final class Input extends ArrayList<String> {
+            int probes;
+
+            @Override
+            public int size() {
+                probes++;
+                return super.size();
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return size() == 0;
+            }
+        }
+        final Input input = new Input();
+        input.addAll(List.of("x", "x", "yy"));
+        assertEquals(3, ListMultimap.fromCollection(input, String::length).totalValueCount());
+        assertEquals(3, ListMultimap.fromCollection(input, String::length, String::toUpperCase).totalValueCount());
+        assertEquals(2, SetMultimap.fromCollection(input, String::length).totalValueCount());
+        assertEquals(2, SetMultimap.fromCollection(input, String::length, String::toUpperCase).totalValueCount());
+        assertEquals(4, input.probes);
+    }
+
+    @Test
     public void testConcatCollectionOfMaps() {
         Collection<Map<String, Integer>> maps = Arrays.asList(Collections.singletonMap("a", 1), Collections.singletonMap("b", 2),
                 Collections.singletonMap("a", 3));

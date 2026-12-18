@@ -17,9 +17,6 @@ package com.landawn.abacus.type;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.Writer;
-import java.lang.reflect.ParameterizedType;
-import java.lang.reflect.WildcardType;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -31,13 +28,11 @@ import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
-import com.landawn.abacus.parser.XmlSerConfig;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
@@ -78,9 +73,6 @@ import com.landawn.abacus.util.cs;
  */
 public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
-    /** Compact embedded JSON configuration retaining XML's present-null rejection. */
-    private static final JsonSerConfig XML_JSON_CONFIG = new XmlEmbeddedJsonConfig();
-
     /** The array class handled by this type (e.g., {@code String[].class}). */
     protected final Class<T[]> typeClass;
 
@@ -95,6 +87,14 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
     private final java.lang.reflect.Type reflectType;
 
+    // An array class alone cannot distinguish Map<BooleanChar, Base64Encoded>[] from Map[].
+    // Cache the result once so ordinary object arrays never traverse the descriptor on write.
+    final boolean hasNamedComponent;
+
+    // True when a serializable element handler (e.g. Optional<Object>, Pair<Object, String>,
+    // TupleN, Holder, or a single-value wrapper) can hold a nested reference back to this array.
+    final boolean mayHoldNestedReference;
+
     /**
      * Constructs an ObjectArrayType for the specified array class.
      * This constructor initializes the type handler by extracting the element type from the array class.
@@ -107,7 +107,11 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
         typeClass = arrayClass;
         reflectType = arrayClass;
-        elementType = TypeFactory.getType(arrayClass.getComponentType());
+        elementType = TypeFactory.arrayComponentType(arrayClass.getComponentType());
+        // The component class itself may have a registered handler. Preserve it for implementation
+        // classes and covariant rows even when the parser omits the root array brackets.
+        hasNamedComponent = TypeFactory.containsNamedValueHandler(elementType);
+        mayHoldNestedReference = CollectionType.mayHoldNestedReference(elementType);
         this.parameterTypes = List.of(elementType);
 
         jdc = JsonDeserConfig.create().setElementType(elementType);
@@ -121,15 +125,21 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
      * @throws IllegalArgumentException if {@code elementType} is {@code null} or represents a primitive type (including {@code void}).
      */
     ObjectArrayType(final Type<T> elementType) throws IllegalArgumentException {
+        this(elementType, null);
+    }
+
+    ObjectArrayType(final Type<T> elementType, final java.lang.reflect.GenericArrayType declaration) {
         super(validateObjectElementType(elementType).name() + "[]");
 
-        typeClass = (Class<T[]>) N.newArray(elementType.javaType(), 0).getClass();
-        // Most non-bean parameterized handlers (CollectionType, MapType, OptionalType, Pair/Triple/Tuple, etc.)
-        // inherit AbstractType.reflectType(), which returns only the raw Class. Reconstruct the component's
-        // ParameterizedType/GenericArrayType so GenericArrayType metadata is preserved for those arrays too.
-        final java.lang.reflect.Type compReflectType = resolveReflectType(elementType, false);
-        reflectType = compReflectType.equals(elementType.javaType()) ? typeClass : new TypeFactory.NamedGenericArrayType(compReflectType);
+        // ReflectiveTypes.array uses Array.newInstance so >255 array dimensions throw
+        // IllegalArgumentException instead of Class.arrayType()'s UnsupportedOperationException.
+        typeClass = (Class<T[]>) ReflectiveTypes.array(elementType.javaType());
+        // Most non-bean handlers expose only their raw class. Rebuild the
+        // component metadata unless the caller has the original declaration.
+        reflectType = declaration == null ? ReflectiveTypes.array(resolveReflectType(elementType, false)) : declaration;
         this.elementType = elementType;
+        hasNamedComponent = TypeFactory.containsNamedValueHandler(elementType);
+        mayHoldNestedReference = CollectionType.mayHoldNestedReference(elementType);
         this.parameterTypes = List.of(elementType);
 
         jdc = JsonDeserConfig.create().setElementType(elementType);
@@ -157,19 +167,24 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
         final String name = type.name();
 
         if ("?".equals(name)) {
-            return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[0]) : Object.class;
+            return allowWildcard ? ReflectiveTypes.wildcard(Object.class, null) : Object.class;
         } else if (name.startsWith("? extends ")) {
-            final java.lang.reflect.Type bound = resolveReflectType(TypeFactory.getType(name.substring(10)), false);
+            // Retain the bound handler directly so isolated or colliding class-loader identity is not lost.
+            final java.lang.reflect.Type bound = resolveReflectType(TypeFactory.upperBound(type), false);
             if (bound instanceof Class<?> cls && cls.isPrimitive()) {
-                return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[0]) : Object.class;
+                return allowWildcard ? ReflectiveTypes.wildcard(Object.class, null) : Object.class;
             }
-            return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { bound }, new java.lang.reflect.Type[0]) : bound;
+            return allowWildcard ? ReflectiveTypes.wildcard(bound, null) : bound;
         } else if (name.startsWith("? super ")) {
-            final java.lang.reflect.Type bound = resolveReflectType(TypeFactory.getType(name.substring(8)), false);
-            if (!allowWildcard || (bound instanceof Class<?> cls && cls.isPrimitive())) {
-                return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[0]) : Object.class;
+            if (!allowWildcard) {
+                return Object.class;
             }
-            return new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[] { bound });
+            // Retain the lower-bound handler directly so isolated or colliding class-loader identity is not lost.
+            final java.lang.reflect.Type bound = resolveReflectType(TypeFactory.lowerBound(type), false);
+            if (bound instanceof Class<?> cls && cls.isPrimitive()) {
+                return ReflectiveTypes.wildcard(Object.class, null);
+            }
+            return ReflectiveTypes.wildcard(Object.class, bound);
         }
 
         if ((type instanceof JSONType || type instanceof XMLType) && !type.parameterTypes().isEmpty()) {
@@ -192,31 +207,18 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
             return rawClass;
         }
 
-        final List<Type<?>> parameters = type.parameterTypes();
-
+        final List<Type<?>> parameters = ValueTypeResolver.expandedParameterTypes(type);
         if (parameters.isEmpty()) {
             return rawClass;
         }
 
-        final java.lang.reflect.Type[] typeArguments;
+        final java.lang.reflect.Type[] slots = new java.lang.reflect.Type[parameters.size()];
+        for (int i = 0; i < parameters.size(); i++) {
+            slots[i] = resolveReflectType(parameters.get(i), true);
+        }
 
-        if (type instanceof MultimapType && parameters.size() == 2 && rawClass.getTypeParameters().length == 3 && parameters.get(1).elementType() != null) {
-            // Multimap<K, E, V> declares 3 type variables while MultimapType's 2-argument shorthand stores [K, V].
-            typeArguments = new java.lang.reflect.Type[] { resolveReflectType(parameters.get(0), true),
-                    resolveReflectType(parameters.get(1).elementType(), true), resolveReflectType(parameters.get(1), true) };
-        } else if (type instanceof MapType<?, ?, ?> mapType && mapType.isSpringMultiValueMap() && parameters.size() == 2
-                && rawClass.getTypeParameters().length == 2 && parameters.get(1).elementType() != null) {
-            // Bug fix: MapType stores a Spring MultiValueMap<K, V>'s value type as List<V>, so using it directly as the
-            // second type argument described MultiValueMap<K, List<V>>[]. The declared type argument is V.
-            typeArguments = new java.lang.reflect.Type[] { resolveReflectType(parameters.get(0), true),
-                    resolveReflectType(parameters.get(1).elementType(), true) };
-        } else if (parameters.size() == rawClass.getTypeParameters().length) {
-            typeArguments = new java.lang.reflect.Type[parameters.size()];
-
-            for (int i = 0; i < parameters.size(); i++) {
-                typeArguments[i] = resolveReflectType(parameters.get(i), true);
-            }
-        } else {
+        final java.lang.reflect.Type[] typeArguments = ValueTypeResolver.ContainerLayout.declaredArguments(rawClass, slots);
+        if (typeArguments.length == 0 || typeArguments.length != rawClass.getTypeParameters().length) {
             return rawClass;
         }
 
@@ -226,122 +228,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
             }
         }
 
-        return new ComponentParameterizedType(rawClass.getDeclaringClass(), rawClass, typeArguments);
-    }
-
-    private static final class ComponentParameterizedType implements ParameterizedType {
-        private final java.lang.reflect.Type ownerType;
-        private final java.lang.reflect.Type rawType;
-        private final java.lang.reflect.Type[] typeArguments;
-
-        ComponentParameterizedType(final java.lang.reflect.Type ownerType, final java.lang.reflect.Type rawType, final java.lang.reflect.Type[] typeArguments) {
-            this.ownerType = ownerType;
-            this.rawType = rawType;
-            this.typeArguments = typeArguments;
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getActualTypeArguments() {
-            return typeArguments.clone();
-        }
-
-        @Override
-        public java.lang.reflect.Type getRawType() {
-            return rawType;
-        }
-
-        @Override
-        public java.lang.reflect.Type getOwnerType() {
-            return ownerType;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof ParameterizedType other && Objects.equals(ownerType, other.getOwnerType()) && Objects.equals(rawType, other.getRawType())
-                    && Arrays.equals(typeArguments, other.getActualTypeArguments());
-        }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(typeArguments) ^ Objects.hashCode(ownerType) ^ Objects.hashCode(rawType);
-        }
-
-        @Override
-        public String getTypeName() {
-            final StringBuilder result;
-
-            if (ownerType != null && rawType instanceof Class<?> rawClass) {
-                result = new StringBuilder(ownerType.getTypeName()).append('$').append(rawClass.getSimpleName());
-            } else {
-                result = new StringBuilder(rawType.getTypeName());
-            }
-
-            if (typeArguments.length == 0) {
-                return result.toString();
-            }
-
-            result.append('<');
-
-            for (int i = 0; i < typeArguments.length; i++) {
-                if (i > 0) {
-                    result.append(", ");
-                }
-
-                result.append(typeArguments[i].getTypeName());
-            }
-
-            return result.append('>').toString();
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
-        }
-    }
-
-    private static final class ComponentWildcardType implements WildcardType {
-        private final java.lang.reflect.Type[] upperBounds;
-        private final java.lang.reflect.Type[] lowerBounds;
-
-        ComponentWildcardType(final java.lang.reflect.Type[] upperBounds, final java.lang.reflect.Type[] lowerBounds) {
-            this.upperBounds = upperBounds;
-            this.lowerBounds = lowerBounds;
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getUpperBounds() {
-            return upperBounds.clone();
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getLowerBounds() {
-            return lowerBounds.clone();
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof WildcardType other && Arrays.equals(upperBounds, other.getUpperBounds())
-                    && Arrays.equals(lowerBounds, other.getLowerBounds());
-        }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(upperBounds) ^ Arrays.hashCode(lowerBounds);
-        }
-
-        @Override
-        public String getTypeName() {
-            if (lowerBounds.length > 0) {
-                return "? super " + lowerBounds[0].getTypeName();
-            }
-
-            return upperBounds.length == 0 || upperBounds[0] == Object.class ? "?" : "? extends " + upperBounds[0].getTypeName();
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
-        }
+        return ReflectiveTypes.parameterized(rawClass.getDeclaringClass(), rawClass, typeArguments);
     }
 
     /**
@@ -409,13 +296,10 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
     /**
      * Converts an object array to its JSON string representation.
-     * If the element type is serializable, performs custom JSON serialization.
-     * Otherwise, delegates to the JSON parser.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}; Non-null values of this type generally round-trip; {@code null}/empty handling is type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * For serializable elements, null slots are written as literal JSON {@code null} even
+     * when the declared element handler substitutes another value during ordinary serialization.
+     * The JSON parser also retains explicitly named handlers in
+     * structured elements such as {@code Map<BooleanChar, Base64Encoded>[]}.
      *
      * @param x the array to convert
      * @return JSON string representation, {@code null} if input is {@code null}, or {@code "[]"} for empty arrays
@@ -433,26 +317,12 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
             return STR_FOR_EMPTY_ARRAY;
         }
 
-        if (this.isSerializable()) {
+        if (isSerializable()) {
             final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
             Throwable failure = null;
 
             try {
-                bw.write(SK._BRACKET_L);
-
-                for (int i = 0, len = x.length; i < len; i++) {
-                    if (i > 0) {
-                        bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                    }
-
-                    if (x[i] == null) {
-                        bw.write(NULL_CHAR_ARRAY);
-                    } else {
-                        elementType.serializeTo(bw, x[i], Utils.jsc);
-                    }
-                }
-
-                bw.write(SK._BRACKET_R);
+                writeStringForm(bw, x, Utils.Json.CONFIG);
 
                 return bw.toString();
             } catch (final IOException e) {
@@ -466,9 +336,32 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
                 Utils.recycle(bw, failure);
             }
         } else {
-            return Utils.jsonParser.serialize(x, Utils.jsc);
+            return ParserUtil.serializeContainer(Utils.Json.PARSER, x, this, Utils.Json.CONFIG);
         }
 
+    }
+
+    // Primitive wrappers have the same bracketed display form across appendTo, stringOf
+    // (except Character[]) and toString. Reuse their direct primitive appends to avoid
+    // allocating a separate String per element or retaining a large temporary builder.
+    final String boxedArrayText(final T[] array, final int estimatedWidth) {
+        if (array == null) {
+            return null; // NOSONAR
+        } else if (array.length == 0) {
+            return STR_FOR_EMPTY_ARRAY;
+        }
+
+        // Match Strings.join's initial allocation limit. Small values may need much less space than the estimate.
+        final StringBuilder sb = Objectory.createStringBuilder(Math.min(1024 * 1024, calculateBufferSize(array.length, estimatedWidth)));
+
+        try {
+            appendTo(sb, array);
+            return sb.toString();
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e); // StringBuilder itself never throws.
+        } finally {
+            Objectory.recycle(sb);
+        }
     }
 
     /**
@@ -490,10 +383,6 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
      * one-element array, and the bare literal {@code "null"} yields {@code {null}} (a one-element array holding
      * {@code null}), not {@code null}.</p>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form produced by
-     * {@code stringOf} back into a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the type's default). Strings produced by {@link Object#toString()} are not
-     * guaranteed to be parseable in this way.</p>
-     *
      * @param str the JSON string to parse
      * @return the parsed array, {@code null} if input is {@code null}, empty, or blank, or an empty array for the "[]" representation
      * @throws ParsingException if {@code str} is not well-formed JSON array content (for example an unclosed bracket or
@@ -514,52 +403,115 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
         final String trimmed = str.strip();
 
         if (STR_FOR_EMPTY_ARRAY.equals(trimmed)) {
-            return Array.newInstance(elementType.javaType(), 0);
+            return Array.newInstance(typeClass.getComponentType(), 0);
         } else {
-            return Utils.jsonParser.deserialize(trimmed, jdc, this);
+            return Utils.Json.PARSER.deserialize(trimmed, jdc, this);
         }
     }
 
     /**
-     * Appends the {@code toString()}-style string representation of an object array to an Appendable.
-     * Optimizes performance by using buffered writers when appropriate.
-     * <p>
-     * Each element is appended by the declared element type's handler. When that declared type is {@code Object} the
-     * handler of the element's runtime class is used instead, exactly as {@code AbstractTupleType.appendElement} -
-     * the slot writer the Pair/Triple/Tuple, {@code Map.Entry} and optional handlers use - resolves a slot:
-     * {@code ObjectType} has no {@code appendTo} of its own, so it would otherwise fall back to {@code stringOf}, i.e.
-     * the JSON form. A map, collection or bean element therefore keeps the {@code toString()}-style form
-     * ({@code [{k:1}]}, not {@code [{"k": 1}]}), matching what the same value appends as when it is not in a container.
-     * A {@code null} element is appended as the literal {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Reads an array of boxed numbers. Built-in decimal conversions can write directly into
+     * the result. When a token needs the full grammar or an application handler, the fallback
+     * checks for missing slots before converting any element. A bare {@code null} leaves its slot empty.
+     *
+     * @param str the array text, possibly blank or {@code null}
+     * @param empty the shared zero-length result for the component type
+     * @return the parsed array, or {@code null} for blank or absent input
+     * @throws IllegalArgumentException if a slot is missing or a built-in conversion rejects a number
+     */
+    @SuppressWarnings("unchecked")
+    final T[] parseBoxedNumbers(final String str, final T[] empty) {
+        if (Strings.isBlank(str)) {
+            return null; // NOSONAR
+        } else if (STR_FOR_EMPTY_ARRAY.equals(str)) {
+            return empty;
+        }
+
+        final Class<?> component = typeClass.getComponentType();
+        final T[] decimalArray = (T[]) parseNumericArray(str, elementType, component);
+
+        if (decimalArray != null) {
+            return decimalArray;
+        }
+
+        final ArrayElements elements = new ArrayElements(str);
+        if (elements.size == 0) {
+            return empty;
+        }
+
+        final T[] array = Array.newInstance(component, elements.size);
+        for (int i = 0; i < array.length; i++) {
+            // Only a bare null skips the handler. Empty quoted tokens still fail as malformed numbers.
+            final String content = elements.nextNumber();
+            if (content != null) {
+                array[i] = elementType.valueOf(content);
+            }
+        }
+
+        return array;
+    }
+
+    final void appendBoxedElements(final Appendable out, final T[] array) throws IOException {
+        if (array == null) {
+            out.append(NULL_STRING);
+            return;
+        }
+
+        out.append(SK._BRACKET_L);
+
+        for (int i = 0; i < array.length; i++) {
+            if (i > 0) {
+                out.append(ELEMENT_SEPARATOR);
+            }
+
+            switch (array[i]) {
+                case null -> out.append(NULL_STRING);
+                case Byte value -> AbstractIntegerType.appendInt(out, value);
+                case Short value -> AbstractIntegerType.appendInt(out, value);
+                case Integer value -> AbstractIntegerType.appendInt(out, value);
+                case Long value -> AbstractLongType.appendLong(out, value);
+                case Float value -> AbstractFloatType.appendFloat(out, value);
+                case Double value -> AbstractDoubleType.appendDouble(out, value);
+                case Character value -> out.append(value);
+                case Boolean value -> out.append(value ? TRUE_STRING : FALSE_STRING);
+                default -> throw new AssertionError(array.getClass());
+            }
+        }
+
+        out.append(SK._BRACKET_R);
+    }
+
+    /**
+     * Appends the object array as display text, for example {@code [{k:1}]}.
+     * A null object array or element appears as the literal {@code null}.
+     *
+     * <p>Each element uses its declared handler. A non-null element declared as
+     * {@code Object} uses the handler for its runtime class. This keeps nested maps,
+     * collections and arrays in their plain text form.
+     * For a serialized representation, see {@link #stringOf(Object[])}.</p>
+     *
+     * <p>When appending a non-null object array to an unbuffered {@link java.io.Writer},
+     * this method flushes its temporary buffer before returning. The caller retains
+     * ownership of the destination.</p>
      *
      * @param appendable the Appendable to write to
      * @param x the array to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * @throws IllegalArgumentException if the append path contains a cycle or more than 256 tracked containers
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void appendTo(final Appendable appendable, final T[] x) throws NullPointerException, IOException, RuntimeException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else {
+            return;
+        }
+
+        AbstractTupleType.enterAppendContainer(x);
+        try {
             if (appendable instanceof Writer writer) {
-                final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
-                final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+                final BufferedWriter bw = Utils.appendWriter(writer);
                 Throwable failure = null;
 
                 try {
@@ -578,16 +530,12 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
                     }
 
                     bw.write(SK._BRACKET_R);
-
-                    if (!isBufferedWriter) {
-                        bw.flush();
-                    }
                 } catch (final IOException | RuntimeException | Error e) {
                     failure = e;
                     throw e;
                 } finally {
-                    if (!isBufferedWriter) {
-                        Utils.recycle((BufferedWriter) bw, failure);
+                    if (bw != writer) {
+                        Utils.recycle(bw, failure);
                     }
                 }
             } else {
@@ -608,109 +556,121 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
                 appendable.append(SK._BRACKET_R);
             }
+        } finally {
+            AbstractTupleType.exitAppendContainer(x);
         }
     }
 
     /**
-     * Writes the JSON character representation of an object array to a CharacterWriter.
-     * This method is typically used for JSON/XML serialization and handles {@code null} elements.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
-     * <p>
-     * When the element type is serializable (for example {@code String[]}, {@code Integer[]}, enum arrays) each element
-     * is written by its own type handler. When it is not (for example {@code Object[]}, {@code Bean[]},
-     * {@code Map[]}, {@code Object[][]}) the array is rendered the same way {@link #stringOf(Object[])} renders it: under a
-     * {@link com.landawn.abacus.parser.JsonSerConfig} the JSON parser writes real JSON (a number stays a number, a
-     * bean becomes an object, so {@code new Object[] {1, "a", null, bean}} becomes
-     * {@code [1, "a", null, {"name": "z", "age": 3}]}), and under an XML configuration the JSON text of the array is
-     * written as escaped character content, retaining XML's rejection of present-null {@code Nullable} values at
-     * any nested depth. A {@code null} config writes the elements element by element without
-     * quotation, as before. That embedded JSON is always written compactly: {@code prettyFormat} is not propagated to
-     * it, because this handler is not told the caller's current indentation and a pretty embedded array would restart
-     * at the left margin.
+     * Writes the array elements in brackets, or the literal {@code null} for a null reference.
+     *
+     * <p>For a directly serializable element type, the handler writes each element,
+     * including nulls, using the supplied configuration. For example, enabling
+     * {@link JsonXmlSerConfig#setWriteNullNumberAsZero(boolean)} changes an
+     * {@code Integer[]} containing {@code 1} and null to {@code [1, 0]}.</p>
+     *
+     * <p>For structured or mixed elements, such as {@code Object[]}, a JSON configuration
+     * produces compact embedded JSON. The result keeps its brackets even when the parser
+     * would omit them at the root. A non-JSON writer escapes this text as character data.
+     * An XML configuration uses the XML embedding defaults and rejects present-null
+     * {@code Nullable} values even inside nested structures. See the
+     * {@link Type#serializeTo(CharacterWriter, Object, JsonXmlSerConfig) embedded JSON rules}.</p>
+     *
+     * <p>With a null configuration this method writes each element using its declared
+     * handler, which can omit surrounding string quotation marks.</p>
      *
      * @param writer the CharacterWriter to write to
      * @param x the array to write
      * @param config the serialization configuration
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final T[] x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
         Objects.requireNonNull(writer);
 
+        if (x != null && x.length > 0 && config != null && (!isSerializable() || (getClass() == ObjectArrayType.class && mayHoldNestedReference))) {
+            // A structured element's own writer could quote its JSON as a string, and a serializable
+            // wrapper/tuple element can hold a back-reference to this array. Route both through
+            // the container path for compact JSON, active cycle tracking, XML presence checks and escaping.
+            AbstractTupleType.serializeContainer(writer, this, x, config);
+        } else {
+            writeElements(writer, x, config);
+        }
+    }
+
+    @Override
+    void writeRawJson(final BufferedJsonWriter writer, final T[] x, final JsonSerConfig config) throws IOException {
+        if (getClass() != ObjectArrayType.class) {
+            // Preserve specialized subclass stringOf formatting (e.g. CharacterArrayType).
+            super.writeRawJson(writer, x, config);
+        } else if (isSerializable()) {
+            writeStringForm(writer, x, config);
+        } else if (x.length == 0) {
+            writer.write(STR_FOR_EMPTY_ARRAY);
+        } else {
+            // Retain active cycle tracking and XML present-null checks for structured or cyclic-capable arrays.
+            AbstractTupleType.serializeContainer(writer, this, x, config);
+        }
+    }
+
+    private void writeStringForm(final BufferedJsonWriter writer, final T[] x, final JsonSerConfig config) throws IOException {
+        if (getClass() == ObjectArrayType.class && mayHoldNestedReference) {
+            ParserUtil.serializeRawContainer(Utils.Json.PARSER, x, this, config, writer);
+        } else {
+            writeElements(writer, x, config, true);
+        }
+    }
+
+    final void writeElements(final CharacterWriter writer, final T[] x, final JsonXmlSerConfig<?> config) throws IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (x.length > 0 && config != null && !isSerializable()) {
-            // A non-serializable element type (Object, bean, map, nested array) would otherwise go element by element
-            // through SingleValueType.serializeTo, which quotes stringOf(element): 1 -> "1", a bean -> a JSON string.
-            // Build the JSON the same way stringOf does. The writer is handed to the parser only when it is already a
-            // JSON writer; any other writer (XML, CSV) receives the text through writeCharacter so it is escaped for
-            // that format instead of receiving raw JSON.
-            if (config instanceof JsonSerConfig jsc) {
-                // Pretty format is deliberately not propagated to the embedded write: this handler is not told the
-                // caller's current indentation, so a pretty embedded array would restart at the left margin and
-                // mis-align every one of its lines. Same rule as AbstractTupleType.serializeSlot.
-                final JsonSerConfig embeddedConfig = jsc.isPrettyFormat() ? jsc.copy().setPrettyFormat(false) : jsc;
-
-                if (writer instanceof BufferedJsonWriter) {
-                    Utils.jsonParser.serialize(x, embeddedConfig, writer);
-                } else {
-                    writer.writeCharacter(Utils.jsonParser.serialize(x, embeddedConfig));
-                }
-            } else {
-                // stringOf uses ordinary JSON settings and would lose XML's present-null guard inside nested values.
-                writer.writeCharacter(config instanceof XmlSerConfig ? Utils.jsonParser.serialize(x, XML_JSON_CONFIG) : stringOf(x));
-            }
         } else {
-            writer.write(SK._BRACKET_L);
+            writeElements(writer, x, config, false);
+        }
+    }
 
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                }
+    // stringOf (including raw properties) writes null directly. serializeTo delegates
+    // even null slots to the element handler, which may have a configured replacement.
+    private void writeElements(final CharacterWriter writer, final T[] x, final JsonXmlSerConfig<?> config, final boolean stringForm) throws IOException {
+        writer.write(SK._BRACKET_L);
 
+        for (int i = 0, len = x.length; i < len; i++) {
+            if (i > 0) {
+                writer.write(ELEMENT_SEPARATOR);
+            }
+
+            if (stringForm && x[i] == null) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else {
                 elementType.serializeTo(writer, x[i], config);
             }
-
-            writer.write(SK._BRACKET_R);
         }
+
+        writer.write(SK._BRACKET_R);
     }
 
     /**
      * Converts a Collection to an array of the appropriate type.
-     * Creates a new array with the same size as the collection and copies all elements.
+     * Copies the elements in iteration order, retaining the declared component type.
      *
      * @param c the collection to convert
      * @return an array containing all elements from the collection, or {@code null} if the collection is null
      * @throws ArrayStoreException if any element in the collection is not assignable to the array's component type
-     * @throws ArrayIndexOutOfBoundsException if the collection supplies more elements during iteration than the size used to allocate the array.
      */
     @MayReturnNull
     @Override
-    public T[] collectionToArray(final Collection<?> c) throws ArrayStoreException, ArrayIndexOutOfBoundsException {
+    public T[] collectionToArray(final Collection<?> c) throws ArrayStoreException {
         if (c == null) {
             return null; // NOSONAR
         }
 
-        final Object[] array = N.newArray(typeClass.getComponentType(), c.size());
-
-        int i = 0;
-
-        for (final Object element : c) {
-            array[i++] = element;
-        }
-
-        return (T[]) array;
+        // Collection.toArray handles a changing size while preserving runtime array-store checks.
+        // A handler can advertise a supertype, e.g. Map.Entry for AbstractMap.SimpleEntry.
+        final T[] empty = Array.newInstance(typeClass.getComponentType(), 0);
+        return c.toArray(empty);
     }
 
     /**
@@ -736,7 +696,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
     /**
      * Computes a hash code for the given array.
-     * This method delegates to {@link N#hashCode(Object[])}, which hashes elements with
+     * This method delegates to {@link N#hashCode(Object[]) N.hashCode(Object[])}, which hashes elements with
      * {@link java.util.Objects#hashCode(Object)} (shallow), consistent with {@link #equals(Object[], Object[])}.
      *
      * @param x the array to hash
@@ -761,7 +721,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
     /**
      * Compares two arrays for equality.
-     * This method delegates to {@link N#equals(Object[], Object[])}, which compares elements with
+     * This method delegates to {@link N#equals(Object[], Object[]) N.equals(Object[], Object[])}, which compares elements with
      * {@link java.util.Objects#equals(Object, Object)} (shallow).
      *
      * @param x the first array

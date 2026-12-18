@@ -18,16 +18,15 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
- * A generic Properties class that implements the Map interface.
- * This class provides a generic wrapper around a Map with additional convenience methods
- * for retrieving values with type conversion and default values.
- *
- * <p>Unlike {@link java.util.Properties}, this class is generic and can store any type of objects,
- * not just strings. It also provides methods to retrieve values converted to specific types.</p>
+ * A map with typed lookups and fluent property assignment. Keys and values can have
+ * any type accepted by the backing map. Typed lookups use {@link N#convert(Object, Class) N.convert(Object, Class)}.
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -45,8 +44,9 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *
  * <p>This class is backed by a {@code volatile} map reference and the underlying
  * map is a {@link LinkedHashMap} by default, so iteration order reflects insertion order.
- * The volatile reference supports atomic replacement by internal refresh code; it does not make
- * ordinary map operations thread-safe.</p>
+ * A refresh can replace that reference atomically. Ordinary operations have the backing
+ * map's own concurrency guarantees. Bulk, compute and merge operations target the map
+ * in use at the start of the call, even if a callback triggers a refresh.</p>
  *
  * @param <K> the type of keys maintained by this map
  * @param <V> the type of mapped values
@@ -97,7 +97,9 @@ public class Properties<K, V> implements Map<K, V> {
      * Creates a new Properties instance from the specified map.
      * The returned Properties object contains a shallow copy of the entries from the input map,
      * stored in a {@link LinkedHashMap} that preserves the iteration order of the source map.
-     * Subsequent changes to the source map do not affect the returned instance.
+     * The two maps can be modified independently. They share the key and value objects.
+     * If the source uses a different notion of key equality, entries with equal keys
+     * can collapse into one mapping.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -144,7 +146,7 @@ public class Properties<K, V> implements Map<K, V> {
      * Retrieves the value associated with the specified property name and converts it to the specified target type.
      * This method helps avoid {@code NullPointerException} for primitive types if the target property is {@code null} or not set.
      * Conversion behavior, including closure of consumed resource-backed values, is defined by
-     * {@link N#convert(Object, Class)}.
+     * {@link N#convert(Object, Class) N.convert(Object, Class)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -163,12 +165,12 @@ public class Properties<K, V> implements Map<K, V> {
      * @param targetType the class of the type to which the value should be converted
      * @return the value associated with the specified property name, converted to the specified target type;
      *         if the property is not found or its value is {@code null}, returns the default value of {@code targetType}
-     *         (e.g. {@code 0} for primitive numeric types, {@code false} for {@code boolean}, {@code null} for reference types)
+     *         (e.g. {@code 0} for primitive numeric types, {@code false} for {@code boolean}, {@code null} for most reference types)
      * @throws IllegalArgumentException if {@code targetType} is {@code null} or the stored value cannot be converted to it
      * @throws NumberFormatException if the stored value is a string that cannot be parsed to the target numeric type
      * @throws ArithmeticException if a numeric value overflows the requested integer type
      * @throws RuntimeException if the converter for a non-{@code null} stored value throws a runtime exception
-     * @see N#convert(Object, Class)
+     * @see N#convert(Object, Class) N.convert(Object, Class)
      * @see #get(Object)
      * @see #getOrDefault(Object, Object)
      * @see #getOrDefault(Object, Object, Class)
@@ -210,8 +212,10 @@ public class Properties<K, V> implements Map<K, V> {
     }
 
     /**
-     * Retrieves the value associated with the specified property name or returns the default value if the property is not found.
-     * Converts the value to the specified target type using {@link N#convert(Object, Class)}; that method's
+     * Converts a non-null value to the requested type. Both an absent key and an explicit
+     * {@code null} mapping return the supplied default unchanged. The two-argument
+     * {@link #getOrDefault(Object, Object)} preserves an explicit {@code null} mapping.
+     * Converts the value to the specified target type using {@link N#convert(Object, Class) N.convert(Object, Class)}; that method's
      * resource-ownership rules apply to consumed resource-backed values.
      *
      * <p><b>Usage Examples:</b></p>
@@ -234,7 +238,7 @@ public class Properties<K, V> implements Map<K, V> {
      * @throws NumberFormatException if a found value is a string that cannot be parsed to the target numeric type
      * @throws ArithmeticException if a found numeric value overflows the requested integer type
      * @throws RuntimeException if the converter for a present value throws a runtime exception
-     * @see N#convert(Object, Class)
+     * @see N#convert(Object, Class) N.convert(Object, Class)
      * @see #get(Object)
      * @see #get(Object, Class)
      * @see #getOrDefault(Object, Object)
@@ -434,6 +438,161 @@ public class Properties<K, V> implements Map<K, V> {
     }
 
     /**
+     * Performs the given action for each entry in this map until all entries have been processed
+     * or the action throws an exception.
+     *
+     * <p>This method delegates directly to the backing map captured at the start of the call,
+     * preserving that map's synchronization and concurrency guarantees even if a callback triggers
+     * a refresh.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Properties<String, Object> props = new Properties<>();
+     * props.put("host", "localhost");
+     * props.put("port", 8080);
+     * props.forEach((k, v) -> System.out.println(k + "=" + v));
+     * }</pre>
+     *
+     * @param action the action to be performed for each entry
+     * @throws NullPointerException if {@code action} is {@code null}
+     */
+    @Override
+    public void forEach(final BiConsumer<? super K, ? super V> action) {
+        // Iterating the entry set directly would bypass a synchronized map's callback lock.
+        values.forEach(action);
+    }
+
+    /**
+     * Replaces each entry's value with the result of invoking the given function on that entry
+     * until all entries have been processed or the function throws an exception.
+     *
+     * <p>This method delegates directly to the backing map captured at the start of the call,
+     * preserving that map's synchronization and concurrency guarantees and ensuring a refresh
+     * triggered during the callback does not retarget the writes.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Properties<String, Integer> props = new Properties<>();
+     * props.put("a", 1);
+     * props.put("b", 2);
+     * props.replaceAll((k, v) -> v * 10);   // a=10, b=20
+     * }</pre>
+     *
+     * @param function the function to apply to each entry
+     * @throws NullPointerException if {@code function} is {@code null}
+     */
+    @Override
+    public void replaceAll(final BiFunction<? super K, ? super V, ? extends V> function) {
+        values.replaceAll(function);
+    }
+
+    /**
+     * If the specified key is not already associated with a value (or is mapped to {@code null}),
+     * attempts to compute its value using the given mapping function and enters it into this map
+     * unless {@code null}.
+     *
+     * <p>This method delegates directly to the backing map captured at the start of the call,
+     * preserving that map's synchronization and atomicity guarantees and ensuring a refresh
+     * triggered during the callback does not retarget the write.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Properties<String, Integer> props = new Properties<>();
+     * int port = props.computeIfAbsent("port", k -> 8080);   // returns 8080
+     * }</pre>
+     *
+     * @param key key with which the specified value is to be associated
+     * @param mappingFunction the mapping function to compute a value
+     * @return the current (existing or computed) value associated with the specified key,
+     *         or {@code null} if the computed value is {@code null}
+     * @throws NullPointerException if {@code mappingFunction} is {@code null}
+     */
+    @Override
+    public V computeIfAbsent(final K key, final Function<? super K, ? extends V> mappingFunction) {
+        // Map's default implementations could read from one map and write into another after a refresh.
+        return values.computeIfAbsent(key, mappingFunction);
+    }
+
+    /**
+     * If the value for the specified key is present and non-{@code null}, attempts to compute a
+     * new mapping given the key and its current mapped value, removing the entry if the computed
+     * value is {@code null}.
+     *
+     * <p>This method delegates directly to the backing map captured at the start of the call,
+     * preserving that map's synchronization and atomicity guarantees and ensuring a refresh
+     * triggered during the callback does not retarget the write.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Properties<String, Integer> props = new Properties<>();
+     * props.put("retries", 2);
+     * Integer updated = props.computeIfPresent("retries", (k, v) -> v + 1);   // returns 3
+     * }</pre>
+     *
+     * @param key key with which the specified value is to be associated
+     * @param remappingFunction the remapping function to compute a value
+     * @return the new value associated with the specified key, or {@code null} if none
+     * @throws NullPointerException if {@code remappingFunction} is {@code null}
+     */
+    @Override
+    public V computeIfPresent(final K key, final BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+        return values.computeIfPresent(key, remappingFunction);
+    }
+
+    /**
+     * Attempts to compute a mapping for the specified key and its current mapped value
+     * (or {@code null} if there is no current mapping), removing the entry if the computed
+     * value is {@code null}.
+     *
+     * <p>This method delegates directly to the backing map captured at the start of the call,
+     * preserving that map's synchronization and atomicity guarantees and ensuring a refresh
+     * triggered during the callback does not retarget the write.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Properties<String, Integer> props = new Properties<>();
+     * Integer count = props.compute("hits", (k, v) -> v == null ? 1 : v + 1);   // returns 1
+     * }</pre>
+     *
+     * @param key key with which the specified value is to be associated
+     * @param remappingFunction the remapping function to compute a value
+     * @return the new value associated with the specified key, or {@code null} if none
+     * @throws NullPointerException if {@code remappingFunction} is {@code null}
+     */
+    @Override
+    public V compute(final K key, final BiFunction<? super K, ? super V, ? extends V> remappingFunction) {
+        return values.compute(key, remappingFunction);
+    }
+
+    /**
+     * If the specified key is not already associated with a value or is associated with {@code null},
+     * associates it with the given non-{@code null} value; otherwise replaces the associated value
+     * with the results of the given remapping function, or removes it if the result is {@code null}.
+     *
+     * <p>This method delegates directly to the backing map captured at the start of the call,
+     * preserving that map's synchronization and atomicity guarantees and ensuring a refresh
+     * triggered during the callback does not retarget the write.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Properties<String, Integer> props = new Properties<>();
+     * props.put("hits", 1);
+     * Integer total = props.merge("hits", 2, Integer::sum);   // returns 3
+     * }</pre>
+     *
+     * @param key key with which the resulting value is to be associated
+     * @param value the non-{@code null} value to be merged with the existing value associated with the key
+     *        or, if no existing value or a {@code null} value is associated with the key, to be associated with the key
+     * @param remappingFunction the remapping function to recompute a value if present
+     * @return the new value associated with the specified key, or {@code null} if no value is associated with the key
+     * @throws NullPointerException if {@code value} or {@code remappingFunction} is {@code null}
+     */
+    @Override
+    public V merge(final K key, final V value, final BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
+        return values.merge(key, value, remappingFunction);
+    }
+
+    /**
      * Returns {@code true} if this map contains a mapping for the specified key.
      *
      * <p><b>Usage Examples:</b></p>
@@ -597,9 +756,9 @@ public class Properties<K, V> implements Map<K, V> {
 
     /**
      * Creates a shallow copy of this Properties instance.
-     * The keys and values themselves are not cloned. The returned instance is always
-     * backed by a new {@link LinkedHashMap} regardless of the backing map of this instance,
-     * so modifications to either instance do not affect the other.
+     * The returned instance has its own {@link LinkedHashMap}, regardless of the backing
+     * map of this instance. Both maps share the same key and value objects. Changes to
+     * those objects remain visible through both maps.
      *
      * <p><b>Subclasses:</b> the result is always a plain {@code Properties}, never the runtime type of
      * this instance, and subclass state declared outside the map is not carried over. A subclass that
@@ -658,7 +817,7 @@ public class Properties<K, V> implements Map<K, V> {
      */
     @Override
     public boolean equals(final Object obj) {
-        return this == obj || (obj instanceof Map && N.equals(values, obj));
+        return this == obj || (obj instanceof Map<?, ?> && values.equals(obj));
     }
 
     /**
@@ -677,30 +836,19 @@ public class Properties<K, V> implements Map<K, V> {
      */
     @Override
     public String toString() {
-        final Map<K, V> map = values;
-
-        if (map.isEmpty()) {
-            return "{}";
-        }
-
         final StringBuilder text = Objectory.createStringBuilder();
 
         try {
             text.append('{');
-            final var entries = map.entrySet().iterator();
-
-            while (entries.hasNext()) {
-                final var entry = entries.next();
-                // The backing map cannot recognize a reference to its public wrapper as self-reference.
-                text.append(entry.getKey() == this ? "(this Map)" : entry.getKey());
-                text.append('=');
-                text.append(entry.getValue() == this ? "(this Map)" : entry.getValue());
-
-                if (entries.hasNext()) {
+            // Delegate traversal to values.forEach so a synchronized backing map holds its mutex
+            // for the whole render, while still reading each live entry's key and value once.
+            values.forEach((key, value) -> {
+                if (text.length() > 1) {
                     text.append(", ");
                 }
-            }
 
+                text.append(key == this ? "(this Map)" : key).append('=').append(value == this ? "(this Map)" : value);
+            });
             return text.append('}').toString();
         } finally {
             Objectory.recycle(text);

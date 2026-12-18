@@ -22,6 +22,23 @@ public class DigestInputValidationTest extends TestBase {
     Path directory;
 
     @Test
+    void zeroLengthBulkReadsFallBackToOneByteOrEof() throws Exception {
+        final byte[] bytes = { 0, 1, -1, 7 };
+        final InputStream input = new ByteArrayInputStream(bytes) {
+            private int attempts;
+
+            @Override
+            public int read(final byte[] buffer, final int offset, final int length) {
+                if (++attempts > bytes.length + 1) {
+                    throw new AssertionError("Repeated zero-length read without progress");
+                }
+                return 0;
+            }
+        };
+        assertArrayEquals(DigestUtil.sha256(bytes), DigestUtil.sha256(input));
+    }
+
+    @Test
     void nullDigestDoesNotReadOrCloseStreamsIncludingEof() throws Exception {
         for (final byte[] data : new byte[][] { {}, { 1, 2, 3 } }) {
             final var input = new ByteArrayInputStream(data);

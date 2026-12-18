@@ -95,17 +95,7 @@ public final class LongType extends AbstractLongType {
     @MayReturnNull
     @Override
     public Long get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
-        final Object result = rs.getObject(columnIndex);
-
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Long) {
-            return (Long) result;
-        } else if (result instanceof Number) {
-            return Numbers.toLong(result);
-        } else {
-            return Numbers.toLong(result.toString());
-        }
+        return fromColumn(rs.getObject(columnIndex));
     }
 
     /**
@@ -126,16 +116,14 @@ public final class LongType extends AbstractLongType {
     @MayReturnNull
     @Override
     public Long get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
-        final Object result = rs.getObject(columnName);
+        return fromColumn(rs.getObject(columnName));
+    }
 
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Long) {
-            return (Long) result;
-        } else if (result instanceof Number) {
-            return Numbers.toLong(result);
-        } else {
-            return Numbers.toLong(result.toString());
+    private static Long fromColumn(final Object value) {
+        if (value == null || value instanceof Long) {
+            return (Long) value;
         }
+
+        return Numbers.toLong(value);
     }
 }

@@ -8,16 +8,40 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.parser.JsonParser;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.Fraction;
+import com.landawn.abacus.util.MutableByte;
+import com.landawn.abacus.util.MutableDouble;
+import com.landawn.abacus.util.MutableFloat;
+import com.landawn.abacus.util.MutableInt;
+import com.landawn.abacus.util.MutableLong;
+import com.landawn.abacus.util.MutableShort;
+import com.landawn.abacus.util.Objectory;
+import com.landawn.abacus.util.u.OptionalByte;
+import com.landawn.abacus.util.u.OptionalDouble;
+import com.landawn.abacus.util.u.OptionalFloat;
+import com.landawn.abacus.util.u.OptionalInt;
+import com.landawn.abacus.util.u.OptionalLong;
+import com.landawn.abacus.util.u.OptionalShort;
 
 public class NumberTypeTest extends TestBase {
 
@@ -176,6 +200,190 @@ public class NumberTypeTest extends TestBase {
         config = mock(JsonXmlSerConfig.class);
     }
 
+    private static final class TextFallback extends ReviewNumber {
+        private final CopyConstructorNumber value;
+
+        public TextFallback(final String text) {
+            super(Long.parseLong(text) + 1);
+            value = null;
+        }
+
+        public static TextFallback of(final CopyConstructorNumber value) {
+            throw new AssertionError("The selected factory would require a copy without an input instance");
+        }
+    }
+
+    private abstract static class NumberWithFactory extends ReviewNumber {
+        NumberWithFactory(final long value) {
+            super(value);
+        }
+
+        public static InheritedFactory valueOf(final String text) {
+            return new InheritedFactory(Long.parseLong(text) + 1);
+        }
+    }
+
+    private static final class InheritedFactory extends NumberWithFactory {
+        public InheritedFactory(final long raw) {
+            super(raw);
+        }
+
+        public static InheritedFactory parse(final String text) {
+            return new InheritedFactory(Long.parseLong(text) - 1);
+        }
+    }
+
+    @Test
+    public void unusableFieldFactoryAllowsStringConstructor() {
+        assertEquals(43, new NumberType<>(TextFallback.class).valueOf("42").intValue());
+        assertEquals(43, Type.of(TextFallback.class).valueOf("42").intValue());
+        assertThrows(NumberFormatException.class, () -> Type.of(TextFallback.class).valueOf("abc"));
+        assertNull(Type.of(TextFallback.class).valueOf(""));
+    }
+
+    @Test
+    public void inheritedStringFactoryHasItsNormalNamePriority() {
+        assertEquals(43, Type.of(InheritedFactory.class).valueOf("42").intValue());
+    }
+
+    @Test
+    public void directHandlersForNumericWrappersUseValueOf() {
+        for (final Class<?> wrapper : new Class<?>[] { Byte.class, Short.class, Integer.class, Long.class, Float.class, Double.class }) {
+            final Number value = new NumberType<>(wrapper).valueOf("-42");
+            assertEquals(wrapper, value.getClass());
+            assertEquals(-42, value.intValue());
+        }
+    }
+
+    @Test
+    public void missingDestinationIsRejectedBeforeInspectingNumberOptions() {
+        assertThrows(NullPointerException.class, () -> Type.of(Number.class).serializeTo(null, null, config));
+        assertThrows(NullPointerException.class, () -> Type.of(BigDecimal.class).serializeTo(null, BigDecimal.ONE, config));
+        assertThrows(NullPointerException.class, () -> Type.of(Fraction.class).serializeTo(null, null, config));
+        verifyNoInteractions(config);
+    }
+
+    private static final Class<?>[] INTEGER_WRAPPERS = { AtomicInteger.class, AtomicLong.class, MutableByte.class, MutableShort.class, MutableInt.class,
+            MutableLong.class, OptionalByte.class, OptionalShort.class, OptionalInt.class, OptionalLong.class, java.util.OptionalInt.class,
+            java.util.OptionalLong.class };
+
+    @Test
+    public void numericWritersRejectMissingDestinationsBeforeInvokingCallbacks() {
+        final Number number = mock(Number.class);
+        for (final Type<Number> handler : List.of(new ByteType(), new ShortType(), new IntegerType(), new LongType(), new FloatType(), new DoubleType())) {
+            assertThrows(NullPointerException.class, () -> handler.serializeTo(null, number, config));
+            assertThrows(NullPointerException.class, () -> handler.serializeTo(null, null, config));
+            assertThrows(NullPointerException.class, () -> handler.appendTo(null, number));
+        }
+
+        for (final Class<?> wrapper : INTEGER_WRAPPERS) {
+            assertThrows(NullPointerException.class, () -> Type.of(wrapper).serializeTo(null, null, config));
+        }
+        for (final Class<?> wrapper : List.of(MutableFloat.class, MutableDouble.class, OptionalFloat.class, OptionalDouble.class,
+                java.util.OptionalDouble.class)) {
+            assertThrows(NullPointerException.class, () -> Type.of(wrapper).serializeTo(null, null, config));
+        }
+        verifyNoInteractions(number, config);
+    }
+
+    @Test
+    public void integralWrapperSlicesPreserveGrammarRangesAndSubclassOverrides() {
+        for (final Class<?> wrapper : INTEGER_WRAPPERS) {
+            final Type<?> type = Type.of(wrapper);
+
+            for (final String text : List.of("-128", "+00000000000000000000000127", "0x3f", "-17L", "")) {
+                final char[] buffer = ("[" + text + "]").toCharArray();
+                assertEquals(String.valueOf(type.valueOf(text)), String.valueOf(type.valueOf(buffer, 1, text.length())), wrapper.getName());
+            }
+
+            assertThrows(NumberFormatException.class, () -> type.valueOf("x\u0661y".toCharArray(), 1, 1), wrapper.getName());
+            assertThrows(NumberFormatException.class, () -> type.valueOf("x1Fy".toCharArray(), 1, 2), wrapper.getName());
+            assertThrows(ArithmeticException.class, () -> type.valueOf("9223372036854775808".toCharArray(), 0, 19), wrapper.getName());
+            assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(new char[1], 2, 0), wrapper.getName());
+        }
+
+        final MutableIntType custom = new MutableIntType() {
+            @Override
+            public MutableInt valueOf(final String text) {
+                return MutableInt.of(Integer.parseInt(text) + 1);
+            }
+        };
+        assertEquals(43, custom.valueOf("x42y".toCharArray(), 1, 2).value());
+    }
+
+    @Test
+    public void numericAppendsMatchStringOfAcrossDestinations() throws IOException {
+        for (final Class<?> wrapper : INTEGER_WRAPPERS) {
+            checkNumericAppend(Type.of(wrapper), "-125");
+        }
+
+        for (final Class<?> type : List.of(Byte.class, Short.class, Integer.class, Long.class)) {
+            checkNumericAppend(Type.of(type), "127");
+        }
+
+        for (final Class<?> type : List.of(Float.class, Double.class, MutableFloat.class, MutableDouble.class, OptionalFloat.class, OptionalDouble.class,
+                java.util.OptionalDouble.class)) {
+            for (final String text : List.of("-0.0", "0.1", "NaN", "-Infinity", "1.1e-35", "1.1e220")) {
+                checkNumericAppend(Type.of(type), text);
+            }
+        }
+    }
+
+    @Test
+    public void decimalSlicesMatchJdkRoundingAndPreserveSignedZero() {
+        for (final String text : List.of("0", "-0", "-0.", ".0", "-.0", "+.125", "0.1", "0.0000000001", "-0.00000000001", "16777216", "16777217", "16777217.5",
+                "9007199254740992", "9007199254740993", "1.0000000596046447", "123456789012345678", " 1.0 ", ".5e2", "0x1.2p-4", "NaN")) {
+            final char[] chars = ("x" + text + "y").toCharArray();
+            final String single = Float.toString(Float.parseFloat(text));
+            final String wide = Double.toString(Double.parseDouble(text));
+
+            for (final Class<?> type : List.of(float.class, Float.class, MutableFloat.class, OptionalFloat.class)) {
+                checkFloatingPoint(Type.of(type), text, chars, single);
+            }
+            for (final Class<?> type : List.of(double.class, Double.class, MutableDouble.class, OptionalDouble.class, java.util.OptionalDouble.class)) {
+                checkFloatingPoint(Type.of(type), text, chars, wide);
+            }
+        }
+
+        final AbstractDoubleType custom = new AbstractDoubleType("DecimalWithOffset") {
+            @Override
+            public Double valueOf(final String text) {
+                return Double.valueOf(text) + 1;
+            }
+        };
+        assertEquals(1.125, custom.valueOf("x.125y".toCharArray(), 1, 4).doubleValue());
+    }
+
+    private static <T> void checkFloatingPoint(final Type<T> type, final String text, final char[] chars, final String expected) {
+        assertEquals(expected, type.stringOf(type.valueOf(text)), type.name());
+        assertEquals(expected, type.stringOf(type.valueOf(chars, 1, text.length())), type.name());
+    }
+
+    @Test
+    public void floatingPointHandlersRejectMissingDigitsAndRepeatedDecimalPoints() {
+        for (final Class<?> cls : List.of(float.class, Float.class, MutableFloat.class, OptionalFloat.class, double.class, Double.class, MutableDouble.class,
+                OptionalDouble.class, java.util.OptionalDouble.class)) {
+            final Type<?> type = Type.of(cls);
+            assertThrows(NumberFormatException.class, () -> type.valueOf("x-.y".toCharArray(), 1, 2), type.name());
+            assertThrows(NumberFormatException.class, () -> type.valueOf("1..2"), type.name());
+        }
+    }
+
+    private static <T> void checkNumericAppend(final Type<T> type, final String input) throws IOException {
+        final T number = type.valueOf(input);
+        final String expected = type.stringOf(number);
+        final BufferedJsonWriter output = Objectory.createBufferedJsonWriter();
+
+        try {
+            for (final Appendable destination : List.of(new StringBuilder(), new StringBuffer(), new java.io.StringWriter(), output)) {
+                type.appendTo(destination, number);
+                assertEquals(expected, destination.toString(), type.name());
+            }
+        } finally {
+            Objectory.recycle(output);
+        }
+    }
+
     @Test
     public void testNumberTypeWithTypeName() {
         NumberType<Number> numberType = (NumberType<Number>) createType("Number");
@@ -309,6 +517,80 @@ public class NumberTypeTest extends TestBase {
         sb = new StringBuilder();
         doubleNumberType.appendTo(sb, 123.45);
         assertEquals("123.45", sb.toString());
+    }
+
+    @Test
+    public void testDefaultNumberPreservesConfiguredRuntimeFormats() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final JsonSerConfig config = JsonSerConfig.create().setWriteLongAsString(true).setWriteBigDecimalAsPlain(true).setWriteNullNumberAsZero(true);
+        final Number[] values = { Long.MAX_VALUE, new AtomicLong(10L), MutableLong.of(-30L), new BigDecimal("4.2E+7"), 5, null };
+        final String prefix = "\"9223372036854775807\", \"10\", \"-30\", 42000000, 5, ";
+        final String content = prefix + "0";
+        final String text = parser.serialize(values, config);
+
+        assertEquals("[" + content + "]", text);
+        assertEquals(content, parser.serialize(values, config.copy().setBracketRootValue(false)));
+        assertEquals(Long.MAX_VALUE, parser.deserialize(text, Number[].class)[0]);
+        assertEquals("[" + prefix + "null]", parser.serialize(Arrays.asList(values), config));
+        assertEquals("{\"value\": \"9223372036854775807\"}", parser.serialize(new NumberSlot(Long.MAX_VALUE), config));
+        assertEquals("{\"value\": 42000000}", parser.serialize(new NumberSlot(new BigDecimal("4.2E+7")), config));
+        assertEquals("[9223372036854775807, 10, -30, 4.2E+7, 5, null]", parser.serialize(values));
+    }
+
+    public record NumberSlot(Number value) {
+    }
+
+    @Test
+    public void testNumberFractionIsQuotedInJsonAndPlainWithoutConfig() throws IOException {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final Fraction half = Fraction.of(1, 2);
+        final String text = parser.serialize(new Number[] { half });
+        assertEquals("[\"1/2\"]", text);
+        assertEquals("\"1/2\"", parser.serialize(new Number[] { half }, JsonSerConfig.create().setBracketRootValue(false)));
+        assertEquals(half, parser.deserialize(text, Fraction[].class)[0]);
+
+        final Type<Number> generic = Type.of(Number.class);
+        final BufferedJsonWriter out = Objectory.createBufferedJsonWriter();
+        try {
+            generic.serializeTo(out, half, null);
+            out.write(',');
+            generic.serializeTo(out, 5L, null);
+            out.write(',');
+            generic.serializeTo(out, new BigDecimal("4.2E+7"), null);
+            assertEquals("1/2,5,4.2E+7", out.toString());
+        } finally {
+            Objectory.recycle(out);
+        }
+    }
+
+    private static final class DelegatingNumber extends ReviewNumber {
+        private int calls;
+
+        private DelegatingNumber(final long value) {
+            super(value);
+        }
+
+        @Override
+        public String toString() {
+            return Long.toString(longValue());
+        }
+    }
+
+    @Test
+    public void testCustomNumberWriterCanDelegateToGenericNumber() {
+        TypeFactory.registerType(DelegatingNumber.class, new NumberType<DelegatingNumber>(DelegatingNumber.class) {
+            @Override
+            public void serializeTo(final CharacterWriter out, final DelegatingNumber value, final JsonXmlSerConfig<?> cfg) throws IOException {
+                if (++value.calls > 1) {
+                    throw new IllegalStateException("Recursive dispatch to custom writer");
+                }
+                Type.of(Number.class).serializeTo(out, value, cfg);
+            }
+        });
+
+        final DelegatingNumber value = new DelegatingNumber(7);
+        assertEquals("[7]", ParserFactory.createJsonParser().serialize(new Object[] { value }, JsonSerConfig.create().setWriteLongAsString(true)));
+        assertEquals(1, value.calls);
     }
 
     @Test

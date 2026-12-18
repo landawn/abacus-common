@@ -37,6 +37,40 @@ import com.landawn.abacus.TestBase;
  */
 public class ImmutableFamilyTest extends TestBase {
 
+    @Test
+    public void buildersRejectPublishingOrMutatingFromAnInputIterator() {
+        final ImmutableList.Builder<String> list = ImmutableList.builder();
+        final ImmutableSet.Builder<String> set = ImmutableSet.builder();
+
+        list.addAll(List.of("a", "b").stream().peek(value -> {
+            assertThrows(IllegalStateException.class, () -> list.add("nested"));
+            assertThrows(IllegalStateException.class, list::build);
+        }).iterator());
+        assertEquals(List.of("a", "b"), list.build());
+
+        assertThrows(IllegalStateException.class, () -> set.addAll(List.of("a").stream().peek(value -> set.build()).iterator()));
+        assertEquals(Set.of("b"), set.add("b").build());
+    }
+
+    @Test
+    public void mapBuildersRejectPublishingFromKeyCallbacksAndRecoverAfterFailure() {
+        final ImmutableMap.Builder<Object, Integer> map = ImmutableMap.builder();
+        final ImmutableBiMap.Builder<Object, Integer> biMap = ImmutableBiMap.builder();
+
+        assertThrows(IllegalStateException.class, () -> map.put(new CallbackKey(map::build), 1));
+        assertThrows(IllegalStateException.class, () -> biMap.put(new CallbackKey(biMap::build), 1));
+        assertEquals(Map.of("a", 2), map.put("a", 2).build());
+        assertEquals(Map.of("a", 2), biMap.put("a", 2).build());
+    }
+
+    private record CallbackKey(Runnable callback) {
+        @Override
+        public int hashCode() {
+            callback.run();
+            return 1;
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // B1 - ImmutableBiMap.Builder had no "consumed" guard, so build() handed back a live view that
     //      later put() calls mutated. The other three builders have thrown IllegalStateException all along.

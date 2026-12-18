@@ -11,8 +11,10 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BinaryOperator;
 
@@ -175,6 +177,35 @@ public class BeansMergeTest extends BeansTestSupport {
         assertEquals(200, target.getAge());
 
         assertThrows(IllegalArgumentException.class, () -> Beans.mergeInto(simpleBean, new SimpleBean(), Arrays.asList("nonExistentProp")));
+    }
+
+    @Test
+    public void selectedMergeUsesAllNamesInTheIteratorSnapshot() {
+        final SimpleBean source = new SimpleBean("New", 100);
+        source.setActive(true);
+        final SimpleBean target = new SimpleBean("Old", 200);
+        target.setActive(false);
+
+        Beans.mergeInto(source, target, growingSelection("active"));
+        assertEquals("New", target.getName());
+        assertEquals(100, target.getAge());
+        assertTrue(target.getActive());
+
+        final SimpleBean untouched = new SimpleBean("Old", 200);
+        assertThrows(IllegalArgumentException.class, () -> Beans.mergeInto(source, untouched, growingSelection("active", "missing")));
+        assertEquals("Old", untouched.getName());
+        assertEquals(200, untouched.getAge());
+    }
+
+    private static List<String> growingSelection(final String... extra) {
+        return new CopyOnWriteArrayList<>(List.of("name", "age")) {
+            @Override
+            public Iterator<String> iterator() {
+                // Simulate a writer adding names between size() and creation of the iterator snapshot.
+                addAllAbsent(List.of(extra));
+                return super.iterator();
+            }
+        };
     }
 
     @Test

@@ -12,6 +12,131 @@ import com.landawn.abacus.TestBase;
 public class KahanSummationTest extends TestBase {
 
     @Test
+    public void addingRunsMatchesIndividualAdditionsAcrossRoundingBoundaries() {
+        final double[] values = { 0d, -0d, Double.MIN_VALUE, -Double.MIN_NORMAL, Math.nextDown(1d), Math.ulp(1d) * 1.5, 0.1, -0.1, 0x1p959, Double.MAX_VALUE,
+                -Double.MAX_VALUE, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN };
+
+        for (final double initial : new double[] { -0d, Double.MIN_NORMAL, 1, Math.nextUp(1d), -1e20, 0x1.fffffffffffffp959 }) {
+            for (final double value : values) {
+                final KahanSummation single = new KahanSummation(2, initial, Math.ulp(initial) / 2);
+                final KahanSummation runs = new KahanSummation(2, initial, Math.ulp(initial) / 2);
+
+                // Include a cancellation and a small tail to expose changes to the low-order correction.
+                for (final double input : new double[] { value, -value, 0.125 }) {
+                    for (int i = 0; i < 4097; i++) {
+                        single.add(input);
+                    }
+                    runs.addRepeated(input, 4097);
+
+                    assertEquals(single.count(), runs.count());
+                    assertEquals(single.sum(), runs.sum());
+                    assertEquals(single.average(), runs.average());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void repeatedAdditionValidatesCountBeforeChangingTheTotal() {
+        final KahanSummation sum = new KahanSummation(Long.MAX_VALUE - 1, 3.0, 0.0);
+        sum.addRepeated(Double.NaN, 0);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> sum.addRepeated(7, -1));
+        Assertions.assertThrows(ArithmeticException.class, () -> sum.addRepeated(7, 2));
+        assertEquals(Long.MAX_VALUE - 1, sum.count());
+        assertEquals(3, sum.sum());
+        sum.addRepeated(7, 1);
+        assertEquals(Long.MAX_VALUE, sum.count());
+        assertEquals(10, sum.sum());
+    }
+
+    @Test
+    public void zeroCountCorrectionsCannotDiscardPreviouslyOverflowedTerms() {
+        final double max = Double.MAX_VALUE;
+        final KahanSummation direct = KahanSummation.of(max, max, -max);
+        direct.combine(0, -max);
+        assertEquals(3, direct.count());
+        assertEquals(0.0, direct.sum());
+        assertEquals(0.0, direct.average().orElseThrow());
+
+        final KahanSummation correction = new KahanSummation();
+        correction.combine(0, -max);
+        assertTrue(correction.average().isEmpty());
+
+        final KahanSummation merged = KahanSummation.of(max, max, -max, 1);
+        merged.combine(correction);
+        assertEquals(4, merged.count());
+        assertEquals(1.0, merged.sum());
+        assertEquals(0.25, merged.average().orElseThrow());
+
+        // An adjustment does not increment count, even when combined with itself.
+        for (int i = 0; i < 128; i++) {
+            correction.combine(correction);
+        }
+        assertEquals(0, correction.count());
+        assertEquals(Double.NEGATIVE_INFINITY, correction.sum());
+        assertTrue(correction.average().isEmpty());
+        assertEquals(1.0, merged.sum(), "Merging two accumulators must not share mutable state");
+    }
+
+    @Test
+    public void exactMeansRoundTiesToEvenAtTheSubnormalBoundary() {
+        final double min = Double.MIN_VALUE;
+        final double max = Double.MAX_VALUE;
+        for (final double sign : new double[] { -1, 1 }) {
+            for (final double base : new double[] { 0d, Math.nextDown(Double.MIN_NORMAL), Double.MIN_NORMAL, 1d, 0x1p959 }) {
+                final double unit = Math.ulp(base);
+                final double next = Math.nextUp(base);
+                final double[] values = { max, -max, sign * (4 * base), sign * (2 * unit) };
+                final double expected = sign * ((Double.doubleToLongBits(base) & 1) == 0 ? base : next);
+                assertEquals(expected, N.average(values));
+                final KahanSummation sum = KahanSummation.of(values);
+                assertEquals(expected, sum.average().orElseThrow());
+                // Move the exact mean a quarter of the smallest subnormal to either side of the tie.
+                sum.combine(0, sign * min);
+                assertEquals(sign * next, sum.average().orElseThrow());
+                sum.combine(0, -sign * (2 * min));
+                assertEquals(sign * base, sum.average().orElseThrow());
+            }
+        }
+    }
+
+    @Test
+    public void mergingExactPartsPreservesIndependentSubsequentUpdates() {
+        final KahanSummation left = KahanSummation.of(0x1p990, 0x1p110, 0.25);
+        final KahanSummation right = KahanSummation.of(-0x1p990, -0x1p110, 0.75);
+        left.combine(right);
+        assertEquals(1.0, left.sum());
+        right.combine(right);
+        right.add(0x1p991);
+        right.add(0x1p111);
+        assertEquals(1.5, right.sum());
+        assertEquals(1.0, left.sum());
+
+        final KahanSummation copy = new KahanSummation();
+        copy.combine(left);
+        left.add(1);
+        copy.add(-1);
+        assertEquals(0, copy.sum());
+        assertEquals(2, left.sum());
+    }
+
+    @Test
+    public void exactSummationDoesNotAllocateForEveryInput() {
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean allocations && allocations.isThreadAllocatedMemorySupported()
+                && allocations.isThreadAllocatedMemoryEnabled()) {
+            final KahanSummation sum = KahanSummation.of(Double.MAX_VALUE, -Double.MAX_VALUE, 0.25);
+            final long before = allocations.getCurrentThreadAllocatedBytes();
+            for (int i = 0; i < 16384; i++) {
+                sum.add((i & 1) == 0 ? Double.MIN_VALUE : -Double.MIN_VALUE);
+            }
+            final long allocated = allocations.getCurrentThreadAllocatedBytes() - before;
+            assertEquals(0.25, sum.sum());
+            assertTrue(allocated < 131072, () -> "Allocated " + allocated + " bytes for an already active exact total");
+        }
+    }
+
+    @Test
     public void testOf() {
         KahanSummation sum = KahanSummation.of(1.0, 2.0, 3.0, 4.0);
 
@@ -588,7 +713,7 @@ public class KahanSummationTest extends TestBase {
         final double huge = 0x1p1000;
 
         final KahanSummation summation = KahanSummation.of(huge, 12.5, -huge);
-        // 12.5 is not one of BigDecimal's cached small integers, so assertSame below detects a new BigDecimal.
+        // Both signs of zero leave the existing exact state intact.
         final Object exactBefore = exactTotal.get(summation);
         assertTrue(exactBefore != null);
 
@@ -597,16 +722,16 @@ public class KahanSummationTest extends TestBase {
         summation.combine(3, 0.0);
         summation.combine(2, -0.0);
 
-        // Zeros (either sign) leave the exact total untouched, without a new BigDecimal...
+        // The same accumulator is retained and the value is unchanged.
         assertSame(exactBefore, exactTotal.get(summation));
-        // ...but still count as observations.
+        // All zeros still count as observations.
         assertEquals(10, summation.count());
         assertEquals(12.5, summation.sum());
         assertEquals(1.25, summation.average().getAsDouble());
 
         // A non-zero value after the zeros is still added exactly.
         summation.add(2.0);
-        assertTrue(exactBefore != exactTotal.get(summation));
+        assertSame(exactBefore, exactTotal.get(summation), "A non-zero update can also reuse the mutable exact accumulator");
         assertEquals(14.5, summation.sum());
         assertEquals(14.5 / 11, summation.average().getAsDouble());
 
@@ -617,7 +742,7 @@ public class KahanSummationTest extends TestBase {
     }
 
     @Test
-    public void testCombineZeroCountZeroSimpleSumWithNonZeroResidualInvalidatesOverflowSafeSum() {
+    public void testCombineZeroCountZeroSimpleSumRetainsNonZeroResidual() {
         final KahanSummation other = new KahanSummation();
         other.combine(0, 1e100);
         other.combine(0, 1.0);

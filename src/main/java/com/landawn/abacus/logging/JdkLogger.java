@@ -74,7 +74,7 @@ class JdkLogger extends AbstractLogger {
      */
     @Override
     void log(final LogLevel level, final String message) throws NullPointerException {
-        log(SELF, toBackendLevel(level), message, null);
+        log(toBackendLevel(level), message, null);
     }
 
     /**
@@ -82,7 +82,7 @@ class JdkLogger extends AbstractLogger {
      */
     @Override
     void log(final LogLevel level, final String message, final Throwable throwable) throws NullPointerException {
-        log(SELF, toBackendLevel(level), message, throwable);
+        log(toBackendLevel(level), message, throwable);
     }
 
     private static Level toBackendLevel(final LogLevel level) {
@@ -311,28 +311,11 @@ class JdkLogger extends AbstractLogger {
     /**
      * Logs a message at the specified level.
      *
-     * <p>Delegates to {@link #log(String, Level, String, Throwable)} using {@link #SELF} as the
-     * caller fully qualified class name and no {@code Throwable}.</p>
-     *
      * @param level the logging level
      * @param msg the message to log
      */
     private void log(final Level level, final String msg) {
-        log(SELF, level, msg, null);
-    }
-
-    /**
-     * Logs a message at the specified level with an exception.
-     *
-     * <p>Delegates to {@link #log(String, Level, String, Throwable)} using {@link #SELF} as the
-     * caller fully qualified class name.</p>
-     *
-     * @param level the logging level
-     * @param msg the message to log
-     * @param t the exception or error to log
-     */
-    private void log(final Level level, final String msg, final Throwable t) {
-        log(SELF, level, msg, t);
+        log(level, msg, null);
     }
 
     /**
@@ -343,16 +326,15 @@ class JdkLogger extends AbstractLogger {
      * the stack trace to find the first frame outside of the logging framework.</p>
      *
      * <p>The level is checked upfront so that the (relatively expensive) stack trace walk in
-     * {@link #fillCallerData(String, LogRecord)} is skipped entirely when the level is disabled.</p>
+     * {@link #fillCallerData(LogRecord)} is skipped entirely when the level is disabled.</p>
      *
      * <p>See SLF4J bug report #13 for more details about why this approach is necessary.</p>
      *
-     * @param callerFQCN the fully qualified class name of the caller
      * @param level the logging level
      * @param msg the message to log
      * @param t the exception or error to log
      */
-    private void log(final String callerFQCN, final Level level, final String msg, final Throwable t) {
+    private void log(final Level level, final String msg, final Throwable t) {
         if (!loggerImpl.isLoggable(level)) {
             return;
         }
@@ -363,50 +345,25 @@ class JdkLogger extends AbstractLogger {
         logRecord.setLoggerName(loggerImpl.getName());
         logRecord.setThrown(t);
         // Note: parameters in LogRecord are not set because formatting is handled by AbstractLogger
-        fillCallerData(callerFQCN, logRecord);
+        fillCallerData(logRecord);
         loggerImpl.log(logRecord);
     }
 
     /**
-     * Fills in caller data if possible by examining the stack trace.
+     * Uses the first frame outside {@code JdkLogger} and {@code AbstractLogger} as the
+     * caller. Leaves the record unchanged if the walk finds no such frame.
      *
-     * <p>This method walks the stack trace to find the first frame that is not part
-     * of the logging framework (i.e., not {@code JdkLogger} or {@code AbstractLogger}), and uses that
-     * frame's class and method information as the caller data.</p>
-     *
-     * <p>The algorithm:</p>
-     * <ol>
-     *   <li>Find the first stack frame whose class name equals {@code callerFQCN} or {@link #SUPER}</li>
-     *   <li>From that point, skip all consecutive {@code callerFQCN} and {@code SUPER} frames</li>
-     *   <li>Use the first remaining (non-framework) frame as the caller</li>
-     * </ol>
-     *
-     * <p>If no framework frame or no subsequent caller frame is found, the {@code LogRecord} is left
-     * unmodified.</p>
-     *
-     * @param callerFQCN the fully qualified class name to search for in the stack; frames matching this
-     *                   name or {@link #SUPER} are treated as logging framework frames and skipped
      * @param logRecord the {@code LogRecord} to update with caller information
      */
-    private static void fillCallerData(final String callerFQCN, final LogRecord logRecord) {
-        /*
-         * The frames are walked lazily and the walk stops at the caller frame, a few frames from the top, instead of
-         * capturing and materializing the whole stack with new Throwable().getStackTrace(). SHOW_REFLECT_FRAMES keeps the
-         * same frames visible as a Throwable stack trace does (reflection frames shown, hidden frames not).
-         */
-        final boolean matchSelfByClass = SELF.equals(callerFQCN);
+    private static void fillCallerData(final LogRecord logRecord) {
+        // The walk starts in this method. Compare classes by identity so the walk
+        // needs neither class-name strings nor a captured caller name.
         final StackWalker.StackFrame caller = STACK_WALKER.walk(frames -> {
-            boolean frameworkFrameSeen = false;
-
             for (final Iterator<StackWalker.StackFrame> iter = frames.iterator(); iter.hasNext();) {
                 final StackWalker.StackFrame frame = iter.next();
                 final Class<?> declaringClass = frame.getDeclaringClass();
-                final boolean isFrameworkFrame = declaringClass == AbstractLogger.class
-                        || (matchSelfByClass ? declaringClass == JdkLogger.class : frame.getClassName().equals(callerFQCN));
 
-                if (isFrameworkFrame) {
-                    frameworkFrameSeen = true;
-                } else if (frameworkFrameSeen) {
+                if (declaringClass != JdkLogger.class && declaringClass != AbstractLogger.class) {
                     return frame;
                 }
             }

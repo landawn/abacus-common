@@ -40,6 +40,10 @@ import com.landawn.abacus.util.N;
  * Database columns are read and written using JDBC's native {@code LocalTime} support with a
  * {@link java.sql.Time} fallback for older drivers.</p>
  *
+ * <p>When converting epoch milliseconds, this handler uses the system default zone
+ * captured when {@link AbstractTemporalType} was initialized. Later changes to the
+ * JVM default leave that zone unchanged.</p>
+ *
  * <p>The serialization {@link com.landawn.abacus.util.DateTimeFormat} of a {@code JsonXmlSerConfig} does not apply
  * to this type: a {@code LocalTime} carries no instant, so {@code serializeTo} always writes the ISO-8601 text
  * (quoted per the config), whatever {@code LONG}/{@code ISO_8601_*} setting is in effect; a field-level
@@ -90,12 +94,6 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
      * String str = type.stringOf(time);   // "10:30:45"
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the LocalTime object to convert; may be {@code null}
      * @return the ISO-8601 time string, or {@code null} if the input is {@code null}
      * @see #valueOf(String)
@@ -111,17 +109,17 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
      * Supported conversions:
      * <ul>
      *   <li>{@link LocalTime}: returned unchanged</li>
-     *   <li>{@link Number}: treated as milliseconds since the epoch and read in the default zone</li>
+     *   <li>{@link Number} supplies epoch milliseconds, interpreted in the default zone. Fractions truncate toward zero.</li>
      *   <li>{@link java.sql.Timestamp}: its instant, read in the default zone with nanosecond precision</li>
      *   <li>other {@link java.util.Date} values: their epoch-millisecond value, read in the default zone</li>
      *   <li>{@link java.util.Calendar}: read in the zone attached to the calendar, so the result carries the calendar's
      *       own displayed time (a calendar with no zone falls back to the default zone)</li>
-     *   <li>{@link Instant}: read in the default zone with nanosecond precision, like a {@code Number} or {@code Date}</li>
+     *   <li>{@link Instant}: read in the default zone with nanosecond precision</li>
      *   <li>{@link OffsetDateTime} and {@link ZonedDateTime}: their own local time ({@code toLocalTime()}), that is the time
      *       displayed in the value's own offset or zone, like a {@code Calendar}; the instant is not re-read in the default
      *       zone</li>
      *   <li>{@code null}: returns {@code null}</li>
-     *   <li>any other type: converted to its string representation with {@link N#stringOf(Object)}, then parsed via
+     *   <li>any other type: converted to its string representation with {@link N#stringOf(Object) N.stringOf}, then parsed via
      *       {@link #valueOf(String)} (the text of a {@code LocalDateTime}, {@code LocalDate} or {@code OffsetTime} is rejected)</li>
      * </ul>
      *
@@ -137,7 +135,8 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
      *
      * @param obj The object to convert to LocalTime
      * @return The LocalTime representation of the object, or {@code null} if the input is null
-     * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
+     * @throws IllegalArgumentException if the number is non-finite or outside the {@code long} range,
+     *         or the input is a non-lenient calendar containing invalid field values.
      * @throws java.time.DateTimeException if the input is a {@code Calendar} whose {@code TimeZone} has an unrepresentable zone ID.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid ISO-8601
      *         LocalTime.
@@ -148,12 +147,12 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
             return null;
         } else if (obj instanceof LocalTime localTime) {
             return localTime;
-        } else if (obj instanceof Number) {
-            return LocalTime.ofInstant(Instant.ofEpochMilli(((Number) obj).longValue()), DEFAULT_ZONE_ID);
+        } else if (obj instanceof Number num) {
+            return LocalTime.ofInstant(Instant.ofEpochMilli(epochMillis(num)), DEFAULT_ZONE_ID);
         } else if (obj instanceof java.sql.Timestamp timestamp) {
             return LocalTime.ofInstant(timestamp.toInstant(), DEFAULT_ZONE_ID);
-        } else if (obj instanceof java.util.Date) {
-            return LocalTime.ofInstant(Instant.ofEpochMilli(((java.util.Date) obj).getTime()), DEFAULT_ZONE_ID);
+        } else if (obj instanceof java.util.Date date) {
+            return LocalTime.ofInstant(Instant.ofEpochMilli(date.getTime()), DEFAULT_ZONE_ID);
         } else if (obj instanceof java.util.Calendar cal) {
             // Keep the zone the caller attached to the Calendar: a Calendar's displayed fields are stated in its own
             // zone, and a LocalTime is nothing but displayed fields, so rebuilding in the JVM default zone would
@@ -177,19 +176,18 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
 
     /**
      * Parses a string to create a LocalTime object.
-     * The method supports multiple formats:
      * <ul>
      *   <li>{@code null}, empty string, or the literal {@code "null"} (case-insensitive) returns {@code null}</li>
      *   <li>{@code "sysTime"} or {@code "SYS_TIME"} (case-insensitive) returns the current {@code LocalTime}</li>
-     *   <li>Numeric strings of more than four characters (an optional sign followed by ASCII decimal digits only; no {@code 0x} hex, no {@code L} suffix) are treated as
-     *       milliseconds since the epoch, interpreted in the system default zone (shorter numeric strings such as
-     *       {@code "1234"} are handed to the ISO parser and rejected)</li>
-     *   <li>ISO-8601 formatted strings are parsed directly via {@link LocalTime#parse(CharSequence)}</li>
+     *   <li>A decimal {@code long} with more than four characters, counting an optional leading sign,
+     *       represents epoch milliseconds in the captured {@link #DEFAULT_ZONE_ID}. Only ASCII digits are accepted.
+     *       For example, {@code "-2024"} is a millisecond count and {@code "2024"} is rejected.</li>
+     *   <li>Standard ISO times are parsed directly. Other forms use {@link LocalTime#parse(CharSequence)}.</li>
      * </ul>
      *
      * <p>Every string produced by {@link LocalTime#toString()} can be parsed back into an equivalent value,
      * including the minute-precision form (e.g. {@code "10:30"}), the seconds form (e.g. {@code "10:30:45"}),
-     * and fractional seconds of any precision (e.g. {@code "10:30:45.123456789"}).</p>
+     * and fractional seconds with up to nine digits (e.g. {@code "10:30:45.123456789"}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -199,14 +197,10 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
      * LocalTime time3 = type.valueOf("1609459200000");
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form produced by
-     * {@code stringOf} back into a value of this type. Because {@code stringOf} delegates to
-     * {@link LocalTime#toString()}, the value returned by {@code toString()} round-trips as well.</p>
-     *
      * @param str the string to parse
      * @return the parsed {@code LocalTime} object, or {@code null} if the input is {@code null}, empty, or the literal {@code "null"}
-     * @throws DateTimeParseException if the string is neither a millisecond number of more than
-     *         four characters (within the {@code long} range) nor an ISO-8601 {@code LocalTime} representation
+     * @throws DateTimeParseException if a nonempty value other than a null or system-time token
+     *         cannot be parsed as epoch milliseconds or an ISO-8601 {@code LocalTime}
      * @see #valueOf(Object)
      * @see #stringOf(LocalTime)
      */
@@ -221,16 +215,9 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
             return LocalTime.now();
         }
 
-        if (isPossibleMillis(str)) {
-            try {
-                // Long.parseLong, not Numbers.toLong: epoch text is decimal digits only, like the java.util.Date /
-                // Calendar handlers ("0x1F4A0" must not become 128160 ms). Overflow is reported as NFE here; the
-                // ArithmeticException arm keeps the shape of the sibling handlers, whose char[] fast path reports it
-                // that way. Either exception falls through to the ISO parser's documented DateTimeParseException.
-                return LocalTime.ofInstant(Instant.ofEpochMilli(Long.parseLong(str)), DEFAULT_ZONE_ID);
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
+        final Instant epoch = tryEpochMillis(str);
+        if (epoch != null) {
+            return LocalTime.ofInstant(epoch, DEFAULT_ZONE_ID);
         }
 
         // The HH:mm[:ss[.fraction]] text stringOf writes is read directly (same value, a fraction of the cost); any
@@ -304,14 +291,6 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
         return LocalTime.of(hour, minute, second, nano);
     }
 
-    private static int parseTwoDigits(final String text, final int index) {
-        final int high = text.charAt(index) - '0';
-        final int low = text.charAt(index + 1) - '0';
-
-        return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
-    }
-
-    // Package-private (review 2026-11-26 nit I3c): LocalDateTimeType's char[] fast path reads its time part with it.
     @MayReturnNull
     static LocalTime parseIsoLocalTime(final char[] cbuf, final int from, final int end, final boolean secondsRequired) {
         final int length = end - from;
@@ -360,13 +339,6 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
         return LocalTime.of(hour, minute, second, nano);
     }
 
-    private static int parseTwoDigits(final char[] cbuf, final int index) {
-        final int high = cbuf[index] - '0';
-        final int low = cbuf[index + 1] - '0';
-
-        return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
-    }
-
     /**
      * Converts a character array to a LocalTime object.
      * A region of more than four characters holding only ASCII decimal digits, optionally preceded by a sign, is read
@@ -403,21 +375,20 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
             return time;
         }
 
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return LocalTime.ofInstant(Instant.ofEpochMilli(parseLong(cbuf, offset, length)), DEFAULT_ZONE_ID);
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
+        final Instant epoch = tryEpochMillis(cbuf, offset, length);
 
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return epoch == null ? valueOf(String.valueOf(cbuf, offset, length)) : LocalTime.ofInstant(epoch, DEFAULT_ZONE_ID);
+    }
+
+    // Time.toLocalTime discards fractions even when the underlying value contains milliseconds.
+    private static LocalTime fromSqlTime(final Time time) {
+        return time.toLocalTime().withNano(Math.floorMod(time.getTime(), 1000) * 1_000_000);
     }
 
     /**
      * Retrieves a LocalTime value from a ResultSet at the specified column index.
      * First attempts to get the value as a LocalTime object directly. If that fails,
-     * falls back to retrieving it as a java.sql.Time and converting it.
+     * falls back to retrieving it as a java.sql.Time, preserving any milliseconds supplied by the driver.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -440,16 +411,17 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
         try {
             return rs.getObject(columnIndex, LocalTime.class);
         } catch (final SQLException e) {
-            final Time ts = rs.getTime(columnIndex);
-
-            return ts == null ? null : ts.toLocalTime();
+            return jdbcFallback(e, () -> {
+                final Time value = rs.getTime(columnIndex);
+                return value == null ? null : fromSqlTime(value);
+            });
         }
     }
 
     /**
      * Retrieves a LocalTime value from a ResultSet using the specified column name.
      * First attempts to get the value as a LocalTime object directly. If that fails,
-     * falls back to retrieving it as a java.sql.Time and converting it.
+     * falls back to retrieving it as a java.sql.Time, preserving any milliseconds supplied by the driver.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -472,16 +444,17 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
         try {
             return rs.getObject(columnName, LocalTime.class);
         } catch (final SQLException e) {
-            final Time ts = rs.getTime(columnName);
-
-            return ts == null ? null : ts.toLocalTime();
+            return jdbcFallback(e, () -> {
+                final Time value = rs.getTime(columnName);
+                return value == null ? null : fromSqlTime(value);
+            });
         }
     }
 
     /**
      * Sets a LocalTime parameter in a PreparedStatement at the specified position.
      * First attempts to set the value as a LocalTime object directly. If that fails,
-     * falls back to setting it as a java.sql.Time.
+     * falls back to setting it as a java.sql.Time, truncating sub-millisecond precision.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -504,14 +477,14 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
         try {
             statement.setObject(columnIndex, x);
         } catch (final SQLException e) {
-            statement.setTime(columnIndex, x == null ? null : Time.valueOf(x));
+            bindFallback(e, () -> statement.setTime(columnIndex, x == null ? null : Utils.toSqlTime(x)));
         }
     }
 
     /**
      * Sets a LocalTime parameter in a CallableStatement using the specified parameter name.
      * First attempts to set the value as a LocalTime object directly. If that fails,
-     * falls back to setting it as a java.sql.Time.
+     * falls back to setting it as a java.sql.Time, truncating sub-millisecond precision.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -534,7 +507,7 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
         try {
             statement.setObject(parameterName, x);
         } catch (final SQLException e) {
-            statement.setTime(parameterName, x == null ? null : Time.valueOf(x));
+            bindFallback(e, () -> statement.setTime(parameterName, x == null ? null : Utils.toSqlTime(x)));
         }
     }
 }

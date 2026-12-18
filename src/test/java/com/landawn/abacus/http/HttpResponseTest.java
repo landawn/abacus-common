@@ -10,11 +10,14 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -44,6 +47,34 @@ public class HttpResponseTest extends TestBase {
 
         String body = response.body(String.class);
         assertEquals("test", body);
+    }
+
+    @Test
+    public void untypedMapBodiesMatchDirectClientReads() throws IOException {
+        final Type<LinkedHashMap<String, Integer>> mapType = Type.of("LinkedHashMap<String, Integer>");
+
+        for (final ContentFormat format : new ContentFormat[] { null, ContentFormat.NONE, ContentFormat.GZIP }) {
+            final HttpResponse absent = new HttpResponse("url", 1, 2, 200, "OK", null, null, format, null);
+            assertNull(absent.body(Map.class));
+            assertNull(absent.body(mapType));
+
+            for (final String text : List.of("", " \t\r\n", "{}")) {
+                final byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+                final HttpResponse response = new HttpResponse("url", 1, 2, 200, "OK", null, bytes, format, StandardCharsets.UTF_8);
+
+                assertEquals(Map.of(), HttpResponse.readBody(new ByteArrayInputStream(bytes), format, StandardCharsets.UTF_8, Map.class));
+                assertEquals(Map.of(), response.body(Map.class));
+                assertEquals(Map.of(), response.body(Type.of(Map.class)));
+                assertEquals(Map.of(), response.body(LinkedHashMap.class));
+                assertEquals(Map.of(), response.body(mapType));
+            }
+
+            final byte[] data = "{\"z\":3,\"a\":1}".getBytes(StandardCharsets.UTF_8);
+            final HttpResponse populated = new HttpResponse("url", 1, 2, 200, "OK", null, data, format, StandardCharsets.UTF_8);
+            final LinkedHashMap<String, Integer> typed = populated.body(mapType);
+            assertEquals(Map.of("z", 3, "a", 1), typed);
+            assertEquals(List.of("z", "a"), List.copyOf(typed.keySet()));
+        }
     }
 
     @Test

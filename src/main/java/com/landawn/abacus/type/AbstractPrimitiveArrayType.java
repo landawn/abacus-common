@@ -39,6 +39,16 @@ public abstract class AbstractPrimitiveArrayType<T> extends AbstractArrayType<T>
         super(typeName);
     }
 
+    // A weakly consistent iterator can yield more elements than size() reported. Grow without boxing
+    // or restarting the iteration, and leave the ordinary exact-size case allocation-free after sizing.
+    static int expandedArrayLength(final int length) {
+        if (length == Integer.MAX_VALUE) {
+            throw new OutOfMemoryError("Too many elements for an array");
+        }
+        // Widen before the first addition so the estimate cannot overflow before the cap is applied.
+        return (int) Math.min(Integer.MAX_VALUE, (long) length + (length >>> 1) + 1);
+    }
+
     /**
      * Returns {@code true} because this type represents a primitive array,
      * distinguishing it from object array types.

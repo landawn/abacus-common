@@ -501,12 +501,23 @@ public class DeepReview20261130G25Test extends TestBase {
             for (final int rejectAt : new int[] { 0, 1, THREADS - 1 }) {
                 for (final Map.Entry<String, Function<IntStream, Object>> e : ops.entrySet()) {
                     final AtomicInteger submissions = new AtomicInteger();
+                    final CountDownLatch rejected = new CountDownLatch(1);
                     final Executor rejecting = r -> {
                         if (submissions.getAndIncrement() == rejectAt) {
+                            rejected.countDown();
                             throw new RejectedExecutionException("rejected#" + rejectAt);
                         }
 
-                        pool.execute(r);
+                        // Keep the source nonempty until the chosen submission fails. Otherwise an accepted
+                        // worker can finish the input first and legitimately avoid the later submissions.
+                        pool.execute(() -> {
+                            try {
+                                rejected.await(5, TimeUnit.SECONDS);
+                            } catch (final InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                            r.run();
+                        });
                     };
                     final AtomicInteger closed = new AtomicInteger();
                     final IntStream s = IntStream.of(IntIterator.of(range(100))).onClose(closed::incrementAndGet).parallel(THREADS, rejecting);

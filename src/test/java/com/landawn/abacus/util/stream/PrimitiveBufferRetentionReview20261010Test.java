@@ -3,6 +3,9 @@ package com.landawn.abacus.util.stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Constructor;
@@ -11,6 +14,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Tag;
@@ -19,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.LongIterator;
 
 // Extends TestBase and is tagged "slow-test": performance/memory-tuning regressions stay out of
@@ -47,10 +52,95 @@ class PrimitiveBufferRetentionReview20261010Test extends TestBase {
         return values == null ? 0 : values.length;
     }
 
+    private static LongIteratorEx ringOf(final IntIteratorEx input) throws Exception {
+        final Class<?> type = Class.forName(ParallelPrimitiveBuffer.class.getName() + "$PrimitiveRing");
+        for (final Field field : input.getClass().getDeclaredFields()) {
+            if (field.getType() == type) {
+                field.setAccessible(true);
+                return (LongIteratorEx) field.get(input);
+            }
+        }
+
+        throw new AssertionError("Primitive ring missing from " + input.getClass());
+    }
+
+    @Test
+    void zipDefersWorkerStorageAndDropsTheFactoryOnEveryStartupPath() throws Exception {
+        for (final String mode : List.of("unopened", "read", "rejected")) {
+            final AtomicInteger submissions = new AtomicInteger();
+            final Executor executor = command -> {
+                if (submissions.incrementAndGet() == 2 && "rejected".equals(mode)) {
+                    throw new RejectedExecutionException();
+                }
+                command.run();
+            };
+            final int workers = "unopened".equals(mode) ? 32_768 : 2;
+            final IntStream stream = ParallelPrimitiveBuffer.parallelZip(IntIterator.of(1, 2), IntIterator.of(3, 4), Integer::sum, workers, true,
+                    new AsyncExecutor(executor));
+            final IntIteratorEx input = stream.iteratorEx();
+            final LongIteratorEx ring = ringOf(input);
+            final Field factory = ring.getClass().getDeclaredField("workerFactory");
+            factory.setAccessible(true);
+
+            try (stream) {
+                assertNotNull(factory.get(ring));
+                assertTrue(retained(ring, "iterators").isEmpty());
+                assertNull(retained(ring, "futures"));
+                assertEquals(0, retainedCapacity(ring));
+                assertEquals(0, submissions.get());
+
+                if ("read".equals(mode)) {
+                    assertEquals(4, input.nextInt());
+                    assertNull(factory.get(ring));
+                } else if ("rejected".equals(mode)) {
+                    assertThrows(RejectedExecutionException.class, input::hasNext);
+                    assertNull(factory.get(ring));
+                    assertFalse(input.hasNext());
+                }
+            }
+
+            assertNull(factory.get(ring));
+            assertTrue(retained(ring, "futures").isEmpty());
+            assertEquals("unopened".equals(mode) ? 0 : 2, submissions.get());
+        }
+    }
+
     private static void start(final LongIteratorEx ring) throws Exception {
         final Method method = ring.getClass().getDeclaredMethod("start");
         method.setAccessible(true);
         method.invoke(ring);
+    }
+
+    @Test
+    void inlineQueueLivesOnlyWhileInlineWorkersArePending() throws Exception {
+        final List<Runnable> queued = new ArrayList<>();
+        final LongIteratorEx ring = ring(List.of(LongIterator.of(1)), false, queued::add);
+        final Field field = ring.getClass().getDeclaredField("inlineIterators");
+        field.setAccessible(true);
+        try {
+            assertNull(field.get(ring));
+            start(ring);
+            assertNull(field.get(ring));
+            queued.forEach(Runnable::run);
+            assertArrayEquals(new long[] { 1 }, ring.toArray());
+        } finally {
+            ring.closeResource();
+        }
+
+        for (final boolean drain : new boolean[] { false, true }) {
+            final LongIteratorEx inline = ring(List.of(LongIterator.of(1), LongIterator.of(2)), false, Runnable::run);
+            try {
+                assertEquals(1, inline.nextLong());
+                if (drain) {
+                    assertArrayEquals(new long[] { 2 }, inline.toArray());
+                } else {
+                    inline.closeResource();
+                }
+                assertNull(field.get(inline));
+            } finally {
+                inline.closeResource();
+            }
+        }
     }
 
     @Test

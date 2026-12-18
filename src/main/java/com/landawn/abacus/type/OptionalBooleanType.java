@@ -17,10 +17,8 @@ import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.u.OptionalBoolean;
 
 /**
- * Type handler for {@link OptionalBoolean} objects from the {@code com.landawn.abacus.util.u} package,
- * providing serialization, deserialization, and database interaction capabilities for optional boolean values.
- * Note: this handles the abacus-specific {@code OptionalBoolean}, which has no direct JDK equivalent.
- * This handler manages the conversion between database boolean values and {@link OptionalBoolean} wrapper objects.
+ * Reads, writes and binds {@link OptionalBoolean} values. The empty optional
+ * represents an absent boolean and maps to SQL null.
  */
 public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
 
@@ -104,12 +102,6 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      * // Returns: null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the OptionalBoolean object to convert
      * @return "true" or "false" if the Optional contains a value, or {@code null} if empty or null
      * @see #valueOf(String)
@@ -149,33 +141,42 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      * // Throws IllegalArgumentException
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
-     * @param str the string to convert: {@code "1"}, {@code "y"}, {@code "Y"} and {@code "true"} (any case) are
-     *            {@code true}; {@code "0"}, {@code "-1"}, {@code "n"}, {@code "N"} and {@code "false"} (any case) are
-     *            {@code false}; surrounding padding is removed first ({@linkplain Character#isWhitespace(char) Unicode
-     *            whitespace} such as {@code U+3000}, or any character {@code <= ' '})
-     * @return an OptionalBoolean containing the parsed boolean value, or empty if the input is {@code null}, empty, or
-     *         blank (whitespace only) - the boolean handlers treat a blank string as absent, unlike the numeric
-     *         handlers which reject it
+     * @param str the input text, following the tokens and padding rules in {@link AbstractBooleanType#valueOf(String)}
+     * @return the parsed value, or an empty optional if the input is null or blank
      * @throws IllegalArgumentException if {@code str} is not blank and, without its padding, is none of the accepted texts
      * @see #valueOf(Object)
      * @see #stringOf(OptionalBoolean)
      */
     @Override
     public OptionalBoolean valueOf(final String str) throws IllegalArgumentException {
-        // parseBoolean already strips padding with the same definition Strings.isBlank uses (plus every
-        // character <= ' '), so an outer String.trim() here would be a no-op that only reads narrower.
         return Strings.isBlank(str) ? OptionalBoolean.empty() : OptionalBoolean.of(parseBoolean(str));
     }
 
     /**
-     * Converts an object to {@code OptionalBoolean}. A {@link Number} is read as the {@code Boolean} handler reads it: an
-     * {@code Integer}, {@code Short} or {@code Byte} {@code 1} is {@code true}, {@code 0} and {@code -1} are
-     * {@code false}, and any other value ({@code 2}), or a {@code Number} of any other class ({@code 1L}, {@code 1.0}),
-     * is rejected. Any other object is converted through its string form, read by {@link #valueOf(String)}.
+     * Parses a region using the same token and padding rules as {@link #valueOf(String)}.
+     *
+     * @param cbuf the source characters, possibly {@code null}
+     * @param offset the start of the region
+     * @param length the number of characters
+     * @return the parsed value, or {@code OptionalBoolean.empty()} for null or blank input
+     * @throws IndexOutOfBoundsException if the region lies outside a non-null array
+     * @throws IllegalArgumentException if the nonblank text is not a boolean token
+     */
+    @Override
+    public OptionalBoolean valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
+        if (getClass() != OptionalBooleanType.class || length == 0) {
+            // Preserve custom text conversions and the inherited zero-length bounds check.
+            return super.valueOf(cbuf, offset, length);
+        }
+
+        final Boolean value = parseBooleanSlice(cbuf, offset, length);
+        return value == null ? OptionalBoolean.empty() : OptionalBoolean.of(value);
+    }
+
+    /**
+     * Converts a scalar or a nested optional, nullable or holder value.
+     * Numeric inputs follow the rules in {@link AbstractBooleanType#valueOf(Object)}
+     * after unwrapping. Other values use their string representation.
      *
      * @param obj the object to convert; may be {@code null}
      * @return the converted value, or {@code OptionalBoolean.empty()} if {@code obj} is {@code null}, an empty
@@ -183,6 +184,7 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      * @throws IllegalArgumentException if {@code obj} (or its unwrapped value) is an {@code Integer}, {@code Short} or
      *         {@code Byte} other than {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, or an
      *         object whose string form is not blank and is none of the texts {@link #valueOf(String)} accepts
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public OptionalBoolean valueOf(final Object obj) throws IllegalArgumentException {
@@ -192,13 +194,11 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
             return opt;
         }
 
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return OptionalBoolean.empty();
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof Boolean b) {
             return OptionalBoolean.of(b);
@@ -213,11 +213,7 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
 
     /**
      * Retrieves a boolean value from a ResultSet at the specified column index and wraps it in an {@link OptionalBoolean}.
-     * Handles type conversion if the database column is not a boolean type: the value is converted with
-     * {@link N#convert(Object, Class)} - an {@code Integer}, {@code Short} or {@code Byte} {@code 1} and the texts
-     * {@code "1"}, {@code "y"}, {@code "Y"} and {@code "true"} are {@code true}; an {@code Integer}, {@code Short} or
-     * {@code Byte} {@code 0} or {@code -1} and the texts {@code "0"}, {@code "-1"}, {@code "n"}, {@code "N"} and
-     * {@code "false"} are {@code false}. A {@code Long} or {@code BigDecimal} column value is rejected.
+     * Non-boolean values follow {@link BooleanType} column conversion rules.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -237,7 +233,7 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      *
      * @param rs the ResultSet to read from
      * @param columnIndex the column index (1-based) to retrieve the value from
-     * @return an OptionalBoolean containing the boolean value, or empty if the column value is SQL NULL
+     * @return an OptionalBoolean containing the boolean value, or empty for SQL NULL or a converter result of {@code null}
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
      * @throws IllegalArgumentException if the column holds any other value, a number of any class other than
@@ -245,18 +241,12 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      */
     @Override
     public OptionalBoolean get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, IllegalArgumentException {
-        final Object result = rs.getObject(columnIndex);
-
-        return result == null ? OptionalBoolean.empty() : OptionalBoolean.of(result instanceof Boolean b ? b : N.convert(result, Boolean.class));
+        return fromColumn(rs.getObject(columnIndex));
     }
 
     /**
      * Retrieves a boolean value from a ResultSet using the specified column label and wraps it in an {@link OptionalBoolean}.
-     * Handles type conversion if the database column is not a boolean type: the value is converted with
-     * {@link N#convert(Object, Class)} - an {@code Integer}, {@code Short} or {@code Byte} {@code 1} and the texts
-     * {@code "1"}, {@code "y"}, {@code "Y"} and {@code "true"} are {@code true}; an {@code Integer}, {@code Short} or
-     * {@code Byte} {@code 0} or {@code -1} and the texts {@code "0"}, {@code "-1"}, {@code "n"}, {@code "N"} and
-     * {@code "false"} are {@code false}. A {@code Long} or {@code BigDecimal} column value is rejected.
+     * Non-boolean values follow {@link BooleanType} column conversion rules.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -276,7 +266,7 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      *
      * @param rs the ResultSet to read from
      * @param columnName the label for the column specified with the SQL AS clause
-     * @return an OptionalBoolean containing the boolean value, or empty if the column value is SQL NULL
+     * @return an OptionalBoolean containing the boolean value, or empty for SQL NULL or a converter result of {@code null}
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
      * @throws IllegalArgumentException if the column holds any other value, a number of any class other than
@@ -284,9 +274,13 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      */
     @Override
     public OptionalBoolean get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, IllegalArgumentException {
-        final Object result = rs.getObject(columnName);
+        return fromColumn(rs.getObject(columnName));
+    }
 
-        return result == null ? OptionalBoolean.empty() : OptionalBoolean.of(result instanceof Boolean b ? b : N.convert(result, Boolean.class));
+    private static OptionalBoolean fromColumn(final Object result) {
+        // A registered converter may return null for a non-null driver value.
+        final Boolean value = BooleanType.fromColumn(result);
+        return value == null ? OptionalBoolean.empty() : OptionalBoolean.of(value);
     }
 
     /**
@@ -359,24 +353,11 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      * Appends the string representation of an {@link OptionalBoolean} to an Appendable.
      * Writes "true" or "false" for a present value, or the literal "null" if {@code x} is
      * {@code null} or empty.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the Appendable to write to
      * @param x the OptionalBoolean value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final OptionalBoolean x) throws NullPointerException, IOException {
@@ -384,19 +365,9 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
     }
 
     /**
-     * Writes the character representation of an {@link OptionalBoolean} to a CharacterWriter.
-     * This method is typically used for JSON/XML serialization.
-     * <p>
-     * A {@code null} or empty optional is written as {@code null} unless {@code config.isWriteNullBooleanAsFalse()} is
-     * set, in which case {@code false} is written; a substituted value reads back as a <i>present</i>
-     * {@code OptionalBoolean.of(false)}.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the contained boolean or {@code null} when absent.
+     * If {@link JsonXmlSerConfig#isWriteNullBooleanAsFalse()} is enabled, an absent value
+     * writes {@code false}, which reads back as a present {@code OptionalBoolean.of(false)}.
      *
      * @param writer the CharacterWriter to write to
      * @param x the OptionalBoolean value to write
@@ -406,10 +377,6 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final OptionalBoolean x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null || x.isEmpty()) {
-            writer.write(config != null && config.isWriteNullBooleanAsFalse() ? FALSE_CHAR_ARRAY : NULL_CHAR_ARRAY);
-        } else {
-            writer.write(x.get() ? TRUE_CHAR_ARRAY : FALSE_CHAR_ARRAY);
-        }
+        AbstractBooleanType.writeBoolean(writer, x == null || x.isEmpty() ? null : x.get(), config);
     }
 }

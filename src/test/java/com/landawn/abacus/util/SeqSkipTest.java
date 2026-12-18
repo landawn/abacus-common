@@ -2,6 +2,8 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -136,6 +138,64 @@ public class SeqSkipTest extends SeqTestSupport {
         assertEquals(2, windows.size());
         assertEquals(Arrays.asList("a", null), windows.get(0));
         assertEquals(Arrays.asList(null, "c"), windows.get(1));
+    }
+
+    @Test
+    void aLoadedTailHandsOffItsPrivateListOrClearsConsumedAndSkippedSlots() throws Exception {
+        for (final boolean partial : List.of(false, true)) {
+            final Object marker = new Object();
+            final Object[] source = { 0, 1, marker, 3, null };
+            try (var tail = Seq.of(source).map(value -> value).takeLast(4)) {
+                final var input = tail.iteratorEx();
+                assertTrue(input.hasNext());
+                final var cursorField = input.getClass().getDeclaredField("iter");
+                cursorField.setAccessible(true);
+                final Object cursor = cursorField.get(input);
+                final var storage = cursor.getClass().getSuperclass().getDeclaredField("array");
+                storage.setAccessible(true);
+                final List<?> values = (List<?>) storage.get(cursor);
+                if (partial) {
+                    assertEquals(1, input.next());
+                    input.advance(1);
+                    assertEquals(Arrays.asList(null, null, 3, null), values);
+                    assertArrayEquals(new Object[] { 3, null }, input.toArray());
+                } else {
+                    assertSame(values, input.toList());
+                    assertEquals(Arrays.asList(1, marker, 3, null), values);
+                }
+                assertNull(storage.get(cursor));
+                assertSame(marker, source[2]);
+            }
+        }
+    }
+
+    @Test
+    void aSharedRepeatedCursorKeepsTheRemainingCopiesCompact() throws Exception {
+        final int max = Integer.MAX_VALUE;
+        final Object marker = new Object();
+        final List<Object> copies = Collections.nCopies(max, marker);
+        final var input = Throwables.Iterator.<Object, RuntimeException> of(copies);
+        try (var tail = Seq.of(input).takeLast(max)) {
+            assertEquals(0, input.skipBuffered(-1));
+            assertTrue(tail.iteratorEx().hasNext());
+            assertEquals(0, input.count());
+            assertSame(marker, tail.skip(max - 1L).first().get());
+        }
+
+        final var shared = Throwables.Iterator.<Object, RuntimeException> of(copies);
+        try (var prefix = Seq.of(shared).skipLast(max - 3)) {
+            assertEquals(1, shared.skipBuffered(1));
+            assertTrue(prefix.iteratorEx().hasNext());
+            assertEquals(2, shared.remainingForCount());
+            assertSame(marker, shared.next());
+            assertEquals(List.of(marker), prefix.toList());
+        }
+        assertEquals(0, shared.count());
+        assertEquals(0, Seq.of(Throwables.Iterator.of(Collections.nCopies(max, null))).skipNulls().count());
+        assertEquals(max, Seq.of(Throwables.Iterator.of(copies)).skipNulls().count());
+        assertThrows(IllegalStateException.class, () -> Seq.of(Throwables.Iterator.of(copies)).takeLast(max).limit(max).toList());
+        assertThrows(IllegalStateException.class, () -> Seq.of(Throwables.Iterator.of(copies)).skipLast(1).toList());
+        assertThrows(IllegalStateException.class, () -> Seq.of(Throwables.Iterator.of(copies)).toCollection(ArrayList::new));
     }
 
     @Test

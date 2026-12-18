@@ -16,23 +16,31 @@
 
 package com.landawn.abacus.util;
 
+import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.Hashtable;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.NoSuchElementException;
+import java.util.SequencedMap;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.Spliterator;
 import java.util.Spliterators;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
@@ -45,6 +53,7 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.util.If.OrElse;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalDouble;
+import com.landawn.abacus.util.function.IntBiConsumer;
 import com.landawn.abacus.util.function.IntBiFunction;
 import com.landawn.abacus.util.function.ObjIntFunction;
 import com.landawn.abacus.util.function.ObjIntPredicate;
@@ -78,7 +87,8 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Element counts are limited to {@code Integer.MAX_VALUE}</li>
  *   <li>Negative count arguments to count-setting and occurrence add/remove methods throw IllegalArgumentException;
  *       non-positive results from remapping callbacks remove the element as documented by those methods</li>
- *   <li>Setting count to 0 effectively removes the element from the multiset</li>
+ *   <li>Setting a count to zero removes that element. A null or nonpositive counter in a supplied
+ *       backing map represents an absent element, including in views, statistics and conversions.</li>
  *   <li>{@link #size()} returns {@link Integer#MAX_VALUE} if the total occurrence count exceeds that value,
  *       as required by the {@link Collection} contract; use {@link #sumOfOccurrences()} for the exact {@code long} total</li>
  * </ul>
@@ -206,7 +216,7 @@ import com.landawn.abacus.util.stream.Stream;
  * <p><b>Comparison with Other Collections:</b></p>
  * <ul>
  *   <li><b>vs Set:</b> Allows duplicates, provides count information</li>
- *   <li><b>vs List:</b> No ordering guarantees, optimized for count operations</li>
+ *   <li><b>vs List:</b> Groups occurrences by backing-map entry and supports efficient count operations</li>
  *   <li><b>vs Map&lt;E,Integer&gt;:</b> Implements Collection interface, specialized multiset operations</li>
  * </ul>
  *
@@ -263,6 +273,7 @@ public final class Multiset<E> implements Collection<E> {
     private static final Comparator<Map.Entry<?, MutableInt>> cmpByCount = (a, b) -> N.compare(a.getValue().value(), b.getValue().value());
 
     private final Map<E, MutableInt> backingMap;
+    private final transient SuppliedElements suppliedElements;
 
     /**
      * Constructs an empty multiset with a default {@link HashMap} as the backing map.
@@ -280,6 +291,7 @@ public final class Multiset<E> implements Collection<E> {
         // registered for it and Suppliers.ofMap(HashMap.class) always yields a new HashMap. Creating it directly skips
         // the per-construction Class -> Supplier lookup and the supplier-result checks.
         backingMap = new HashMap<>();
+        suppliedElements = null;
     }
 
     /**
@@ -299,6 +311,7 @@ public final class Multiset<E> implements Collection<E> {
         N.checkArgNotNegative(initialCapacity, cs.initialCapacity);
 
         backingMap = N.newHashMap(initialCapacity);
+        suppliedElements = null;
     }
 
     /**
@@ -307,8 +320,9 @@ public final class Multiset<E> implements Collection<E> {
      *
      * <p>If the input is another {@code Multiset}, its element counts are transferred one entry at a time
      * rather than one occurrence at a time, and the initial capacity is its number of distinct elements.
-     * If it is a {@link Set}, the initial capacity is set to its size. If it is any other
-     * {@link Collection}, the initial expected distinct count is capped at 16 (or half its size if smaller),
+     * If it is a {@link Set}, the initial capacity is set to its size. For a repetition list from
+     * {@link Collections#nCopies(int, Object)}, including a read-only view, room for one key suffices.
+     * For any other {@link Collection}, the initial expected distinct count is capped at 16 (or half its size if smaller),
      * and the backing map grows as needed. For any other
      * (or {@code null}) iterable, a small default capacity is used.</p>
      *
@@ -319,6 +333,11 @@ public final class Multiset<E> implements Collection<E> {
      * source occurrence by occurrence would also produce. If the source's own equivalence must be preserved,
      * create the copy with a same-typed backing map (see {@link #Multiset(Supplier)}) and
      * {@link #addAll(Collection) addAll} the source into it, or read the source through {@link #entrySet()}.</p>
+     *
+     * <p>When {@code iterable} is a {@link Collection}, elements are added via {@link #addAll(Collection)}.
+     * For any other iterable, repeated built-in scalar values produced by {@link Iterators#repeat(Object, long)}
+     * can be added as a group; a failed addition consumes the overflowing input and preserves all earlier
+     * accepted occurrences.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -335,16 +354,10 @@ public final class Multiset<E> implements Collection<E> {
     public Multiset(final Iterable<? extends E> iterable) throws IllegalArgumentException {
         this(initCapacity(iterable));
 
-        if (iterable instanceof Multiset<? extends E> multiset) {
-            for (final Map.Entry<? extends E, MutableInt> entry : multiset.backingMap.entrySet()) {
-                add(entry.getKey(), entry.getValue().value());
-            }
-        } else if (iterable instanceof Collection c) {
+        if (iterable instanceof Collection<? extends E> c) {
             addAll(c);
         } else if (iterable != null) {
-            for (final E e : iterable) {
-                add(e);
-            }
+            addFromIterator(iterable.iterator(), 1);
         }
     }
 
@@ -354,11 +367,11 @@ public final class Multiset<E> implements Collection<E> {
             // from it allocates a backing map proportional to the counts instead of to the number of
             // distinct elements - copying {a x 100_000_000} asked for a 50M-entry map and ran out of heap.
             return multiset.countOfDistinctElements();
-        } else if (iterable instanceof Set set) {
+        } else if (iterable instanceof Set<?> set) {
             return set.size();
-        } else if (iterable instanceof Collection c) {
+        } else if (iterable instanceof Collection<?> c) {
             // Occurrence count is not distinct cardinality; avoid a large table for repeated values.
-            return Math.min(c.size() / 2, 16);
+            return N.isCopiesList(N.occurrenceSource(c)) ? 1 : Math.min(c.size() / 2, 16);
         } else {
             return 9;
         }
@@ -399,7 +412,7 @@ public final class Multiset<E> implements Collection<E> {
      */
     @SuppressWarnings("rawtypes")
     public Multiset(final Class<? extends Map> valueMapType) throws IllegalArgumentException, NullPointerException {
-        this(Suppliers.ofMap(checkValueMapType(valueMapType)));
+        this(Suppliers.ofMap(checkValueMapType(valueMapType)), false);
     }
 
     /**
@@ -431,16 +444,10 @@ public final class Multiset<E> implements Collection<E> {
      * Multiset<String> multiset = new Multiset<>(() -> new TreeMap<>(String.CASE_INSENSITIVE_ORDER));
      * }</pre>
      *
-     * <p><b>Overload note:</b> {@link Iterable} is itself a functional interface, so a no-arg lambda whose body
-     * type fits <i>both</i> shapes is ambiguous between this constructor and {@link #Multiset(Iterable)} and
-     * will not compile. In practice that is only a lambda returning {@code null}: give it an explicit target
-     * type when you need one.</p>
-     * <pre>{@code
-     * new Multiset<String>(() -> new TreeMap<>());   // fine - a TreeMap is not an Iterator
-     * // new Multiset<String>(() -> null);           // does NOT compile: "reference to Multiset is ambiguous"
-     * Supplier<Map<String, Object>> supplier = () -> null;
-     * new Multiset<String>(supplier);                // fine - throws NullPointerException as documented
-     * }</pre>
+     * <p>Because {@link Iterable} is also a functional interface, an overloaded constructor
+     * reference such as {@code LinkedHashMap::new} or a lambda returning {@code null} can be
+     * ambiguous with {@link #Multiset(Iterable)}. Use {@code new Multiset<>(LinkedHashMap.class)},
+     * a lambda that returns a map, or an explicitly typed supplier.</p>
      *
      * <p>The supplied map must support {@code put}/{@code remove} and must place no constraint on its
      * <i>values</i>: every element's count is stored as a value and distinct elements routinely share a
@@ -451,8 +458,12 @@ public final class Multiset<E> implements Collection<E> {
      *         supplier is not empty or is a {@link BiMap}.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      */
-    @SuppressWarnings("unchecked")
     public Multiset(final Supplier<? extends Map<? extends E, ?>> mapSupplier) throws IllegalArgumentException, NullPointerException {
+        this(mapSupplier, true);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Multiset(final Supplier<? extends Map<? extends E, ?>> mapSupplier, final boolean supplied) {
         N.checkArgNotNull(mapSupplier, cs.mapSupplier);
 
         final Map<? extends E, ?> suppliedMap = N.requireNonNull(mapSupplier.get(), "mapSupplier.get()");
@@ -469,6 +480,10 @@ public final class Multiset<E> implements Collection<E> {
         }
 
         backingMap = (Map<E, MutableInt>) suppliedMap;
+        // A custom no-arg constructor can select access order as well. The ordinary
+        // LinkedHashMap class always starts in insertion order when built this way.
+        final boolean protectViews = supplied || (suppliedMap.getClass() != LinkedHashMap.class && mayReorderOnAccess(suppliedMap));
+        suppliedElements = protectViews || suppliedMap instanceof IdentityHashMap ? new SuppliedElements(protectViews) : null;
     }
 
     /**
@@ -487,6 +502,7 @@ public final class Multiset<E> implements Collection<E> {
         }
 
         backingMap = valueMap;
+        suppliedElements = new SuppliedElements(true);
     }
 
     /**
@@ -510,7 +526,7 @@ public final class Multiset<E> implements Collection<E> {
         }
 
         // Grow with distinct values instead of reserving a key slot for every occurrence.
-        final Multiset<T> multiset = new Multiset<>(N.newHashMap(Math.min(a.length, 16)));
+        final Multiset<T> multiset = new Multiset<>(Math.min(a.length, 16));
 
         for (final T e : a) {
             multiset.add(e, 1);
@@ -544,6 +560,10 @@ public final class Multiset<E> implements Collection<E> {
      * Creates a new multiset containing the elements from the specified iterator.
      * This method consumes the iterator and counts occurrences of each element.
      *
+     * <p>Repeated built-in scalar values from {@link Iterators#repeat(Object, long)} can be added as a group.
+     * A failed addition consumes the overflowing input and preserves all earlier accepted increments, just as
+     * individual additions would.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Iterator<String> iter = Arrays.asList("a", "b", "a").iterator();
@@ -561,9 +581,7 @@ public final class Multiset<E> implements Collection<E> {
         final Multiset<T> result = new Multiset<>();
 
         if (iterator != null) {
-            while (iterator.hasNext()) {
-                result.add(iterator.next());
-            }
+            result.addFromIterator(iterator, 1);
         }
 
         return result;
@@ -588,7 +606,7 @@ public final class Multiset<E> implements Collection<E> {
             return Optional.empty();
         }
 
-        final Iterator<Map.Entry<E, MutableInt>> it = backingMap.entrySet().iterator();
+        final Iterator<Map.Entry<E, MutableInt>> it = countIterator();
         if (!it.hasNext()) {
             return Optional.empty();
         }
@@ -629,7 +647,7 @@ public final class Multiset<E> implements Collection<E> {
             return Optional.empty();
         }
 
-        final Iterator<Map.Entry<E, MutableInt>> it = backingMap.entrySet().iterator();
+        final Iterator<Map.Entry<E, MutableInt>> it = countIterator();
         if (!it.hasNext()) {
             return Optional.empty();
         }
@@ -670,7 +688,7 @@ public final class Multiset<E> implements Collection<E> {
             return Optional.empty();
         }
 
-        final Iterator<Map.Entry<E, MutableInt>> it = backingMap.entrySet().iterator();
+        final Iterator<Map.Entry<E, MutableInt>> it = countIterator();
         if (!it.hasNext()) {
             return Optional.empty();
         }
@@ -715,7 +733,7 @@ public final class Multiset<E> implements Collection<E> {
             return Optional.empty();
         }
 
-        final Iterator<Map.Entry<E, MutableInt>> it = backingMap.entrySet().iterator();
+        final Iterator<Map.Entry<E, MutableInt>> it = countIterator();
         if (!it.hasNext()) {
             return Optional.empty();
         }
@@ -763,7 +781,7 @@ public final class Multiset<E> implements Collection<E> {
         long sum = 0;
 
         for (final MutableInt count : backingMap.values()) {
-            sum = Numbers.addExact(sum, count.value());
+            sum = Numbers.addExact(sum, occurrences(count));
         }
 
         return sum;
@@ -792,8 +810,12 @@ public final class Multiset<E> implements Collection<E> {
         long distinct = 0;
 
         for (final MutableInt count : backingMap.values()) {
-            sum = Numbers.addExact(sum, count.value());
-            distinct++;
+            final int occurrences = occurrences(count);
+
+            if (occurrences > 0) {
+                sum = Numbers.addExact(sum, occurrences);
+                distinct++;
+            }
         }
 
         return distinct == 0 ? OptionalDouble.empty() : OptionalDouble.of((double) sum / distinct);
@@ -843,6 +865,10 @@ public final class Multiset<E> implements Collection<E> {
      * <p>This method gives the same result as {@link Collections#frequency} for an
      * {@link Object#equals}-based multiset, but with better performance.</p>
      *
+     * <p>On a map that uses {@linkplain LinkedHashMap access order}, this count lookup
+     * is an access and can move the element to the end of the map. During iteration,
+     * use {@link #entrySet()} for the counts or {@link #contains(Object)} for membership.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Multiset<String> multiset = Multiset.of("a", "b", "a", "c");
@@ -858,7 +884,7 @@ public final class Multiset<E> implements Collection<E> {
         @SuppressWarnings("SuspiciousMethodCalls")
         final MutableInt count = backingMap.get(element);
 
-        return count == null ? 0 : count.value();
+        return occurrences(count);
     }
 
     // Bulk Operations
@@ -885,21 +911,22 @@ public final class Multiset<E> implements Collection<E> {
         checkOccurrences(occurrences, cs.occurrences);
 
         final MutableInt count = backingMap.get(element);
-        final int oldCount = count == null ? 0 : count.value();
+        final int oldCount = occurrences(count);
 
+        writeCount(element, count, occurrences);
+        return oldCount;
+    }
+
+    private void writeCount(final E element, final MutableInt count, final int occurrences) {
         if (occurrences == 0) {
             if (count != null) {
                 backingMap.remove(element);
             }
+        } else if (count == null) {
+            backingMap.put(element, MutableInt.of(occurrences));
         } else {
-            if (count == null) {
-                backingMap.put(element, MutableInt.of(occurrences));
-            } else {
-                count.setValue(occurrences);
-            }
+            count.setValue(occurrences);
         }
-
-        return oldCount;
     }
 
     /**
@@ -927,24 +954,14 @@ public final class Multiset<E> implements Collection<E> {
         checkOccurrences(newOccurrences, cs.newOccurrences);
 
         final MutableInt count = backingMap.get(element);
-        final int oldCount = count == null ? 0 : count.value();
+        final int oldCount = occurrences(count);
 
-        if (oldOccurrences == oldCount) {
-            if (newOccurrences == 0) {
-                if (count != null) {
-                    backingMap.remove(element);
-                }
-            } else {
-                if (count == null) {
-                    backingMap.put(element, MutableInt.of(newOccurrences));
-                } else {
-                    count.setValue(newOccurrences);
-                }
-            }
-            return true;
+        if (oldOccurrences != oldCount) {
+            return false;
         }
 
-        return false;
+        writeCount(element, count, newOccurrences);
+        return true;
     }
 
     /**
@@ -974,8 +991,8 @@ public final class Multiset<E> implements Collection<E> {
     /**
      * Adds the specified number of occurrences of an element to this multiset.
      *
-     * <p>This method is functionally equivalent (except for overflow checking) to calling
-     * {@code addAll(Collections.nCopies(occurrencesToAdd, element))}, but performs much better.</p>
+     * <p>The entire increment must fit. If the addition would overflow, the count is unchanged.
+     * By comparison, {@link #addAll(Collection)} keeps the occurrences added before an overflow.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1010,25 +1027,23 @@ public final class Multiset<E> implements Collection<E> {
     private int addAndGetOldCount(final E element, final int occurrencesToAdd, final String argName) throws IllegalArgumentException {
         checkOccurrences(occurrencesToAdd, argName);
 
-        MutableInt count = backingMap.get(element);
+        final MutableInt count = backingMap.get(element);
+        final int oldCount = occurrences(count);
 
-        if (count != null && occurrencesToAdd > (Integer.MAX_VALUE - count.value())) {
-            throw new IllegalArgumentException("The total count for element '" + element + "' is out of the bound of int (current=" + count.value() + ", "
-                    + argName + "=" + occurrencesToAdd + ")");
+        if (occurrencesToAdd > Integer.MAX_VALUE - oldCount) {
+            throw countOverflow(element, oldCount, argName, occurrencesToAdd);
         }
 
-        final int oldCount = count == null ? 0 : count.value();
-
-        if (count == null) {
-            if (occurrencesToAdd > 0) {
-                count = MutableInt.of(occurrencesToAdd);
-                backingMap.put(element, count);
-            }
-        } else {
-            count.add(occurrencesToAdd);
+        if (occurrencesToAdd > 0) {
+            writeCount(element, count, oldCount + occurrencesToAdd);
         }
 
         return oldCount;
+    }
+
+    private static IllegalArgumentException countOverflow(final Object element, final int current, final String argName, final long added) {
+        return new IllegalArgumentException(
+                Strings.lenientFormat("The total count for element '%s' is out of the bound of int (current=%s, %s=%s)", element, current, argName, added));
     }
 
     /**
@@ -1068,8 +1083,12 @@ public final class Multiset<E> implements Collection<E> {
      * System.out.println(multiset.getCount("a"));   // prints 2
      * }</pre>
      *
-     * <p>If {@code c} is another {@code Multiset}, its counts are added one distinct element at a time
-     * (as by {@link #add(Object, int)}) rather than one occurrence at a time.</p>
+     * <p>For another {@code Multiset}, this method adds one count per distinct element.
+     * For a list from {@link Collections#nCopies(int, Object)}, it computes the number of
+     * occurrences that fit in one step, preserving the effect of adding them individually.</p>
+     *
+     * <p>A read-only {@link ImmutableCollection#wrap(Collection)} view retains the usual
+     * element-by-element overflow behavior, including when it wraps this multiset.</p>
      *
      * @param c the collection containing elements to be added; a {@code null} or empty collection is
      *          treated as no elements to add and yields {@code false}.
@@ -1100,6 +1119,16 @@ public final class Multiset<E> implements Collection<E> {
      * System.out.println(multiset.getCount("b"));  // prints 3
      * }</pre>
      *
+     * <p>For another {@code Multiset}, each distinct element's count is multiplied by {@code occurrencesToAdd}
+     * and added in a single step. For a list from {@link Collections#nCopies(int, Object)}, it computes the
+     * number of copies that fit in one step, preserving the effect of adding them individually. A read-only
+     * {@link ImmutableCollection#wrap(Collection)} view retains the usual element-by-element overflow behavior,
+     * including when it wraps this multiset.</p>
+     *
+     * <p>With a standard hash or identity backing map, if {@code c}'s iterator produces repeated built-in scalar
+     * values via {@link Iterators#repeat(Object, long)}, they can be added as a group. A failed addition consumes
+     * the overflowing input and preserves all earlier successful increments, just as individual additions would.</p>
+     *
      * @param c the collection containing elements to be added; a {@code null} or empty collection is
      *          treated as no elements to add and yields {@code false}.
      * @param occurrencesToAdd the number of occurrences to add for each appearance of an element in {@code c}.
@@ -1120,83 +1149,162 @@ public final class Multiset<E> implements Collection<E> {
             return false;
         }
 
-        // Track actual modifications: a Multiset with only non-positive backing entries or a collection that
-        // yields no elements during iteration must return false per Collection.addAll's contract.
+        final Collection<? extends E> source = N.occurrenceSource(c);
+        if (source instanceof List<? extends E> list && N.isCopiesList(list)) {
+            final E element = list.getFirst();
+            // A wrapped list normally goes through the iterator. Preserve its individual
+            // lookups for keys and maps whose callbacks can observe each increment.
+            if (source == c || canBatchAdditions(element)) {
+                addCopies(element, list.size(), occurrencesToAdd);
+                return true;
+            }
+        }
+
         boolean modified = false;
 
-        if (c instanceof Multiset<? extends E> multiset) {
-            // Add each distinct element's whole count directly from the backing map without allocating Entry snapshots.
-            // Self-addition only mutates existing MutableInt values in place (no structural map modification).
-            if (multiset.backingMap == backingMap) {
-                for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
-                    final MutableInt count = entry.getValue();
-                    final int current = count.value();
-                    final long toAdd = (long) current * occurrencesToAdd;
-
-                    if (toAdd <= 0) {
-                        continue;
-                    }
-
-                    if (toAdd > Integer.MAX_VALUE - current) {
-                        throw new IllegalArgumentException("The total count for element '" + entry.getKey() + "' is out of the bound of int (current=" + current
-                                + ", count in c * occurrencesToAdd=" + toAdd + ")");
-                    }
-
-                    count.add((int) toAdd);
-                    modified = true;
-                }
-            } else {
-                for (final Map.Entry<? extends E, MutableInt> entry : multiset.backingMap.entrySet()) {
-                    final long toAdd = (long) entry.getValue().value() * occurrencesToAdd;
-
-                    if (toAdd <= 0) {
-                        continue;
-                    }
-
-                    final E element = entry.getKey();
-                    final MutableInt count = backingMap.get(element);
-                    final int current = count == null ? 0 : count.value();
-
-                    if (toAdd > Integer.MAX_VALUE - current) {
-                        throw new IllegalArgumentException("The total count for element '" + element + "' is out of the bound of int (current=" + current
-                                + ", count in c * occurrencesToAdd=" + toAdd + ")");
-                    }
-
-                    if (count == null) {
-                        backingMap.put(element, MutableInt.of((int) toAdd));
+        if (source instanceof Multiset<? extends E> multiset) {
+            final boolean grouped = c == multiset;
+            final boolean sameMap = multiset.backingMap == backingMap;
+            if (!grouped || (!sameMap && mayReorder() && multiset.mayReorder())) {
+                // Read-only views and two map wrappers can both hide access to the
+                // destination's own map. Get all counts before any lookup moves a key.
+                final InternalUtil.RunSnapshot<E> snapshot = new InternalUtil.RunSnapshot<>(multiset);
+                for (int i = 0; i < snapshot.size(); i++) {
+                    final E element = snapshot.get(i);
+                    final int count = snapshot.count(i);
+                    if (grouped) {
+                        addGroup(element, backingMap.get(element), count, occurrencesToAdd);
+                    } else if (count > 1 && canBatchAdditions(element)) {
+                        addCopies(element, count, occurrencesToAdd);
                     } else {
-                        count.add((int) toAdd);
+                        // Custom maps and keys can observe or reject each increment.
+                        for (int j = 0; j < count; j++) {
+                            add(element, occurrencesToAdd);
+                        }
                     }
-
-                    modified = true;
                 }
+
+                return !snapshot.isEmpty();
             }
-        } else if (c == backingMap.keySet()) {
+
+            for (final Map.Entry<? extends E, MutableInt> entry : multiset.countEntries()) {
+                final E element = entry.getKey();
+                final int count = entry.getValue().value();
+                addGroup(element, sameMap ? entry.getValue() : backingMap.get(element), count, occurrencesToAdd);
+                modified = true;
+            }
+        } else if (c == suppliedElements || c == backingMap.keySet()) {
+            // A get() during traversal can reorder an access-ordered map, so update its counters directly.
             for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
                 final MutableInt count = entry.getValue();
-                final int current = count == null ? 0 : count.value();
+                final int current = occurrences(count);
+                if (current == 0 && c == suppliedElements) {
+                    continue;
+                }
 
                 if (occurrencesToAdd > Integer.MAX_VALUE - current) {
-                    throw new IllegalArgumentException("The total count for element '" + entry.getKey() + "' is out of the bound of int (current=" + current
-                            + ", " + cs.occurrencesToAdd + "=" + occurrencesToAdd + ")");
+                    throw countOverflow(entry.getKey(), current, cs.occurrencesToAdd, occurrencesToAdd);
                 }
 
                 if (count == null) {
                     entry.setValue(MutableInt.of(occurrencesToAdd));
                 } else {
-                    count.add(occurrencesToAdd);
+                    count.setValue(current + occurrencesToAdd);
                 }
 
                 modified = true;
             }
         } else {
-            for (final E e : c) {
-                add(e, occurrencesToAdd);
+            // A caller may wrap the live key set. Reading its keys while updating the same
+            // access-ordered map can otherwise invalidate the source partway through.
+            final Collection<? extends E> elements = mayReorder() && c.spliterator().hasCharacteristics(Spliterator.DISTINCT) ? new ArrayList<>(c) : c;
+
+            return addFromIterator(elements.iterator(), occurrencesToAdd);
+        }
+
+        return modified;
+    }
+
+    // A multiset adds one atomic group per key. An ordinary collection keeps
+    // every complete increment that fitted before the first failing occurrence.
+    private void addGroup(final E key, final MutableInt counter, final int copies, final int increment) {
+        final int current = occurrences(counter);
+        final long toAdd = (long) copies * increment;
+        if (toAdd > Integer.MAX_VALUE - current) {
+            throw countOverflow(key, current, "count in c * occurrencesToAdd", toAdd);
+        }
+
+        writeCount(key, counter, current + (int) toAdd);
+    }
+
+    private void addCopies(final E key, final int copies, final int increment) {
+        final MutableInt counter = backingMap.get(key);
+        final int current = occurrences(counter);
+        final int accepted = Math.min(copies, (Integer.MAX_VALUE - current) / increment);
+        final int total = current + accepted * increment;
+
+        if (accepted > 0) {
+            writeCount(key, counter, total);
+        }
+
+        if (accepted < copies) {
+            throw countOverflow(key, total, cs.occurrencesToAdd, increment);
+        }
+    }
+
+    // Unlike an update, reading TreeMap entries does not invoke a custom comparator.
+    boolean canBatchReads() {
+        return canBatchAdditions() || backingMap.getClass() == TreeMap.class;
+    }
+
+    // A separate size pass can guide a later slice only on ordinary, non-concurrent maps.
+    // Reading their entries invokes no key callbacks, even on an access-ordered LinkedHashMap.
+    boolean hasStableEntries() {
+        final Class<?> type = backingMap.getClass();
+        return type == HashMap.class || type == LinkedHashMap.class || type == TreeMap.class || hasIdentityKeySemantics();
+    }
+
+    private boolean canBatchAdditions() {
+        return usesStandardEqualsMap() || backingMap.getClass() == IdentityHashMap.class;
+    }
+
+    // Plain objects and arrays also use identity equality and hashing without user callbacks.
+    boolean canBatchAdditions(final Object element) {
+        return canBatchAdditions() && (N.isBuiltinScalar(element) || element.getClass() == Object.class || element.getClass().isArray());
+    }
+
+    // Internal callers always pass a positive increment.
+    boolean addFromIterator(final Iterator<? extends E> iter, final int increment) {
+        boolean modified = false;
+        if (iter instanceof ImmutableIterator<?> cursor && canBatchAdditions()) {
+            while (iter.hasNext()) {
+                final long prefix = cursor.repeatedPrefixSize();
+                addFromRun(iter, iter.next(), increment, prefix);
+                modified = true;
+            }
+        } else {
+            while (iter.hasNext()) {
+                add(iter.next(), increment);
                 modified = true;
             }
         }
 
         return modified;
+    }
+
+    // The caller has read the first element of this run. A new key can rebalance earlier
+    // keys whose comparisons move a shared cursor. Only repeated scalar lookups are callback-free.
+    void addFromRun(final Iterator<?> iter, final E element, final int increment, final long prefix) {
+        final int before = add(element, increment);
+        if (prefix > 1 && before > 0 && canBatchAdditions(element)) {
+            // Leave the first overflowing addition for the next pass. It must consume
+            // exactly one input and report the count after all accepted additions.
+            final int capacity = (Integer.MAX_VALUE - before - increment) / increment;
+            final int extra = (int) Iterators.advance(iter, Math.min(prefix - 1, capacity));
+            if (extra > 0) {
+                add(element, extra * increment);
+            }
+        }
     }
 
     /**
@@ -1258,11 +1366,11 @@ public final class Multiset<E> implements Collection<E> {
         @SuppressWarnings("SuspiciousMethodCalls")
         final MutableInt count = backingMap.get(element);
 
-        if (count == null) {
+        final int oldCount = occurrences(count);
+
+        if (oldCount == 0) {
             return 0;
         }
-
-        final int oldCount = count.value();
 
         if (oldCount <= occurrencesToRemove) {
             //noinspection SuspiciousMethodCalls
@@ -1319,8 +1427,10 @@ public final class Multiset<E> implements Collection<E> {
      *
      * <p>Duplicate elements in {@code c} repeat the removal: an input count of {@code n} removes up to
      * {@code n * occurrencesToRemove} occurrences. Input contents are captured before mutation, so live
-     * views such as {@link #elementSet()} are supported. Multiset inputs use their counts directly
-     * without expanding repeated elements into an intermediate collection.</p>
+     * views such as {@link #elementSet()} are supported. For a multiset or a list from
+     * {@link Collections#nCopies(int, Object)}, including a read-only view made with
+     * {@link ImmutableCollection#wrap(Collection)}, the count determines the number to
+     * remove without expanding repeated elements into an array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1343,6 +1453,12 @@ public final class Multiset<E> implements Collection<E> {
             return false;
         }
 
+        final Collection<?> source = N.occurrenceSource(c);
+        if (source instanceof List<?> list && N.isCopiesList(list)) {
+            final long total = (long) list.size() * occurrencesToRemove;
+            return remove(list.getFirst(), (int) Math.min(Integer.MAX_VALUE, total)) > 0;
+        }
+
         if (c == this || (c instanceof Multiset<?> multiset && multiset.backingMap == backingMap)) {
             clear();
             return true;
@@ -1350,30 +1466,13 @@ public final class Multiset<E> implements Collection<E> {
 
         boolean result = false;
 
-        // Capture the input before removing anything, as r148 did: it may be a live elementSet() view of this
-        // multiset, or a Multiset whose backing map shares entries with this one (for example one backed by
-        // descendingMap() of the same TreeMap), and removing from this multiset would then invalidate an iterator
-        // over it halfway. Keys and counts are captured once per distinct element, not per occurrence.
-        if (c instanceof Multiset<?> multiset) {
-            final int size = multiset.backingMap.size();
-            final Object[] keys = new Object[size];
-            final int[] counts = new int[size];
-            int n = 0;
-
-            for (final Map.Entry<?, MutableInt> entry : multiset.backingMap.entrySet()) {
-                if (n == size) {
-                    break;
-                }
-
-                keys[n] = entry.getKey();
-                counts[n++] = entry.getValue().value();
-            }
-
-            for (int i = 0; i < n; i++) {
-                final int occurrences = (int) Math.min((long) counts[i] * occurrencesToRemove, Integer.MAX_VALUE);
-                if (occurrences > 0) {
-                    result |= remove(keys[i], occurrences) > 0;
-                }
+        // Live views can share a backing map with this multiset. Finish reading
+        // before any update can invalidate the input or change a pending count.
+        if (source instanceof Multiset<?> multiset) {
+            final InternalUtil.RunSnapshot<?> snapshot = new InternalUtil.RunSnapshot<>(multiset);
+            for (int i = 0; i < snapshot.size(); i++) {
+                final int occurrences = (int) Math.min((long) snapshot.count(i) * occurrencesToRemove, Integer.MAX_VALUE);
+                result |= remove(snapshot.get(i), occurrences) > 0;
             }
         } else {
             final Object[] elements = c.toArray();
@@ -1442,7 +1541,7 @@ public final class Multiset<E> implements Collection<E> {
         @SuppressWarnings("SuspiciousMethodCalls")
         final MutableInt count = backingMap.remove(e);
 
-        return count == null ? 0 : count.value();
+        return occurrences(count);
     }
 
     /**
@@ -1463,28 +1562,19 @@ public final class Multiset<E> implements Collection<E> {
     public boolean removeAllOccurrencesOf(final Collection<?> c) {
         if (N.isEmpty(c)) {
             return false;
-        } else if (c == this || c == backingMap.keySet() || (c instanceof Multiset<?> multiset && multiset.backingMap == backingMap)) {
-            // N.isEmpty(c) above already established that this multiset is not empty, so clearing it
-            // always changes it.
+        } else if (N.occurrenceSource(c) instanceof List<?> list && N.isCopiesList(list)) {
+            return removeAllOccurrencesOf(list.getFirst()) > 0;
+        } else if (c == this || c == elementSet() || (c instanceof Multiset<?> multiset && multiset.backingMap == backingMap)) {
             clear();
             return true;
         }
 
         boolean result = false;
 
-        if (c instanceof Multiset<?> multiset) {
-            // Multiset.toArray() expands every occurrence (O(total count)), so capture the distinct keys instead, before
-            // removing any (as r148 did): the argument's backing map may share entries with this one (a view such as
-            // descendingMap() of the same map), whose iterator a removal here would invalidate.
-            for (final Object e : multiset.backingMap.keySet().toArray()) {
-                result |= backingMap.remove(e) != null;
-            }
-        } else {
-            final Object[] keys = c.toArray();
-
-            for (final Object e : keys) {
-                result |= backingMap.remove(e) != null;
-            }
+        // Snapshot the candidates before a removal can invalidate a shared backing view.
+        final Object[] keys = N.setElements(c).toArray();
+        for (final Object key : keys) {
+            result |= removeAllOccurrencesOf(key) > 0;
         }
 
         return result;
@@ -1542,7 +1632,7 @@ public final class Multiset<E> implements Collection<E> {
         // unique, so a List needs no de-duplication.
         List<E> removingKeys = null;
 
-        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+        for (final Map.Entry<E, MutableInt> entry : countEntries()) {
             if (predicate.test(entry.getKey(), entry.getValue().value())) {
                 if (removingKeys == null) {
                     removingKeys = new ArrayList<>();
@@ -1552,15 +1642,21 @@ public final class Multiset<E> implements Collection<E> {
             }
         }
 
-        if (N.isEmpty(removingKeys)) {
+        return removeKeys(removingKeys);
+    }
+
+    private boolean removeKeys(final List<E> keys) {
+        if (keys == null) {
             return false;
         }
 
-        for (final E e : removingKeys) {
-            backingMap.remove(e);
+        boolean modified = false;
+
+        for (final E key : keys) {
+            modified |= backingMap.remove(key) != null;
         }
 
-        return true;
+        return modified;
     }
 
     /**
@@ -1576,8 +1672,9 @@ public final class Multiset<E> implements Collection<E> {
      * System.out.println(multiset.getCount("b"));  // prints 6
      * }</pre>
      *
-     * <p>The function is applied to every element before any count is changed, so if it throws, this
-     * multiset is left exactly as it was. The function must not modify this multiset.</p>
+     * <p>Every callback sees the original counts. If a callback throws, the counts remain
+     * unchanged. The function must not modify this multiset. The method only allocates
+     * storage for updated counts if at least one positive count changes.</p>
      *
      * @param function the function to compute new counts; returning {@code null} or a non-positive
      *                 value causes the element to be removed from the multiset.
@@ -1590,37 +1687,61 @@ public final class Multiset<E> implements Collection<E> {
             return;
         }
 
-        // Two phases: evaluate the function for every element without touching the map, then apply the
-        // results. Writing each new count as soon as it was computed (while deferring the removals) left a
-        // half-applied update behind whenever the function threw part-way through.
-        final int distinct = backingMap.size();
-        final List<MutableInt> countsToSet = new ArrayList<>(distinct);
-        final IntList newCounts = new IntList(distinct);
+        // Complete every callback before changing a counter. Keep each counter itself
+        // so that applying a result cannot reorder an access-ordered backing map.
+        CountUpdates first = null;
+        CountUpdates last = null;
+        int remainingCapacity = 0;
         List<E> keysToRemove = null;
 
-        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
-            final Integer newVal = function.apply(entry.getKey(), entry.getValue().value());
+        for (final Map.Entry<E, MutableInt> entry : countEntries()) {
+            final MutableInt counter = entry.getValue();
+            final int oldCount = counter.value();
+            final Integer newCount = function.apply(entry.getKey(), oldCount);
 
-            if (newVal == null || newVal <= 0) {
+            if (newCount == null || newCount <= 0) {
                 if (keysToRemove == null) {
                     keysToRemove = new ArrayList<>();
                 }
 
                 keysToRemove.add(entry.getKey());
-            } else {
-                countsToSet.add(entry.getValue());
-                newCounts.add(newVal);
+            } else if (newCount != oldCount) {
+                if (last == null) {
+                    final int size = backingMap.size();
+                    first = last = new CountUpdates(size <= 128 ? Math.max(1, size) : 16);
+                    remainingCapacity = size - last.counts.length;
+                } else if (last.size == last.counts.length) {
+                    final int capacity = Math.clamp(remainingCapacity, 1, Math.min(1024, last.size * 4));
+                    last.next = new CountUpdates(capacity);
+                    last = last.next;
+                    remainingCapacity -= capacity;
+                }
+
+                last.counters[last.size] = counter;
+                last.counts[last.size++] = newCount;
             }
         }
 
-        for (int i = 0, size = countsToSet.size(); i < size; i++) {
-            countsToSet.get(i).setValue(newCounts.get(i));
+        for (CountUpdates batch = first; batch != null; batch = batch.next) {
+            for (int i = 0; i < batch.size; i++) {
+                batch.counters[i].setValue(batch.counts[i]);
+            }
         }
 
-        if (N.notEmpty(keysToRemove)) {
-            for (final E key : keysToRemove) {
-                backingMap.remove(key);
-            }
+        removeKeys(keysToRemove);
+    }
+
+    // Bounded batches grow with the number of changed counts. A single change in a
+    // large map needs no full-sized staging arrays, and dense updates avoid recopying.
+    private static final class CountUpdates {
+        private final MutableInt[] counters;
+        private final int[] counts;
+        private CountUpdates next;
+        private int size;
+
+        CountUpdates(final int capacity) {
+            counters = new MutableInt[capacity];
+            counts = new int[capacity];
         }
     }
 
@@ -1638,8 +1759,8 @@ public final class Multiset<E> implements Collection<E> {
      * System.out.println(count);   // prints 5 (not modified)
      * }</pre>
      *
-     * <p>The function must not modify this multiset: the count it returns is written over whatever the
-     * function did, so such a modification is silently lost.</p>
+     * <p>The function must not modify this multiset. On normal return, the function's
+     * result determines the count for this element.</p>
      *
      * @param e the element whose count is to be computed.
      * @param mappingFunction the function to compute a count.
@@ -1651,20 +1772,8 @@ public final class Multiset<E> implements Collection<E> {
     public int computeIfAbsent(final E e, final ToIntFunction<? super E> mappingFunction) throws IllegalArgumentException {
         N.checkArgNotNull(mappingFunction, cs.mappingFunction);
 
-        final MutableInt count = backingMap.get(e);
-
-        if (count != null) {
-            return count.value();
-        }
-
-        final int newValue = mappingFunction.applyAsInt(e);
-
-        if (newValue > 0) {
-            backingMap.put(e, MutableInt.of(newValue));
-            return newValue;
-        }
-
-        return 0;
+        final int oldValue = getCount(e);
+        return oldValue > 0 ? oldValue : writeRemappedCount(e, oldValue, mappingFunction.applyAsInt(e));
     }
 
     /**
@@ -1678,8 +1787,8 @@ public final class Multiset<E> implements Collection<E> {
      * System.out.println(newCount);   // prints 4
      * }</pre>
      *
-     * <p>The function must not modify this multiset: the count it returns is written over whatever the
-     * function did, so such a modification is silently lost.</p>
+     * <p>The function must not modify this multiset. On normal return, the function's
+     * result determines the count for this element.</p>
      *
      * @param e the element whose count is to be computed.
      * @param remappingFunction the function to compute a new count; returning {@code null} or a
@@ -1697,19 +1806,25 @@ public final class Multiset<E> implements Collection<E> {
             return oldValue;
         }
 
-        // Box the result so a null return from the remapping function — interpreted as
-        // "remove the entry" per java.util.Map.computeIfPresent semantics — does not NPE
-        // during auto-unboxing.
         final Integer remapped = remappingFunction.apply(e, oldValue);
-        final int newValue = remapped == null ? 0 : remapped;
+        return writeRemappedCount(e, oldValue, remapped == null ? 0 : remapped);
+    }
 
-        if (newValue > 0) {
-            setCount(e, newValue);
-        } else {
-            backingMap.remove(e);
+    // The callback can detach a counter or insert a previously absent element. Apply
+    // the result to the live mapping even when the old count and the result are zero.
+    private int writeRemappedCount(final E key, final int oldValue, final int newValue) {
+        if (newValue <= 0) {
+            backingMap.remove(key);
+            return 0;
         }
 
-        return newValue > 0 ? newValue : 0;
+        if (oldValue == 0) {
+            backingMap.put(key, MutableInt.of(newValue));
+        } else {
+            setCount(key, newValue);
+        }
+
+        return newValue;
     }
 
     /**
@@ -1726,8 +1841,8 @@ public final class Multiset<E> implements Collection<E> {
      * System.out.println(newCount);   // prints 2
      * }</pre>
      *
-     * <p>The function must not modify this multiset: the count it returns is written over whatever the
-     * function did, so such a modification is silently lost.</p>
+     * <p>The function must not modify this multiset. On normal return, the function's
+     * result determines the count for this element.</p>
      *
      * @param key the element whose count is to be computed.
      * @param remappingFunction the function to compute a new count from the element and its current
@@ -1739,23 +1854,9 @@ public final class Multiset<E> implements Collection<E> {
     public int compute(final E key, final ObjIntFunction<? super E, Integer> remappingFunction) throws IllegalArgumentException {
         N.checkArgNotNull(remappingFunction, cs.remappingFunction);
 
-        final MutableInt count = backingMap.get(key);
-        final int oldValue = count == null ? 0 : count.value();
-        // Box to allow null return — treated as "remove" per java.util.Map.compute semantics.
+        final int oldValue = getCount(key);
         final Integer remapped = remappingFunction.apply(key, oldValue);
-        final int newValue = remapped == null ? 0 : remapped;
-
-        if (newValue > 0) {
-            if (count == null) {
-                backingMap.put(key, MutableInt.of(newValue));
-            } else {
-                setCount(key, newValue);
-            }
-        } else if (oldValue > 0) {
-            backingMap.remove(key);
-        }
-
-        return newValue > 0 ? newValue : 0;
+        return writeRemappedCount(key, oldValue, remapped == null ? 0 : remapped);
     }
 
     /**
@@ -1774,8 +1875,8 @@ public final class Multiset<E> implements Collection<E> {
      * System.out.println(newCount);   // prints 4
      * }</pre>
      *
-     * <p>The function must not modify this multiset: the count it returns is written over whatever the
-     * function did, so such a modification is silently lost.</p>
+     * <p>The function must not modify this multiset. On normal return, the function's
+     * result determines the count for this element.</p>
      *
      * @param key the element whose count is to be merged.
      * @param value the value to use as the new count if the element is absent, or to pass as the
@@ -1789,9 +1890,8 @@ public final class Multiset<E> implements Collection<E> {
         checkOccurrences(value, cs.value);
         N.checkArgNotNull(remappingFunction, cs.remappingFunction);
 
-        final MutableInt count = backingMap.get(key);
-
-        if (count == null) {
+        final int oldValue = getCount(key);
+        if (oldValue == 0) {
             if (value > 0) {
                 backingMap.put(key, MutableInt.of(value));
             }
@@ -1799,21 +1899,9 @@ public final class Multiset<E> implements Collection<E> {
             return value;
         }
 
-        // Box to allow null return from the remapping function — treated as "remove" per
-        // java.util.Map.merge semantics.
-        final Integer remapped = remappingFunction.apply(count.value(), value);
-        final int newValue = remapped == null ? 0 : remapped;
-
-        if (newValue > 0) {
-            setCount(key, newValue);
-        } else {
-            backingMap.remove(key);
-        }
-
-        return newValue > 0 ? newValue : 0;
+        final Integer remapped = remappingFunction.apply(oldValue, value);
+        return writeRemappedCount(key, oldValue, remapped == null ? 0 : remapped);
     }
-
-    // Comparison and hashing
 
     // Refined Collection Methods
 
@@ -1849,46 +1937,84 @@ public final class Multiset<E> implements Collection<E> {
     public boolean retainAll(final Collection<?> c) throws NullPointerException {
         N.requireNonNull(c, cs.c);
 
+        if (c == this || c == suppliedElements) {
+            return false;
+        }
+
         if (c.isEmpty()) {
-            final boolean result = !backingMap.isEmpty();
+            final boolean result = !isEmpty();
             clear();
             return result;
         }
 
-        final Collection<?> retained = (c.getClass() == ArrayList.class || c.getClass() == LinkedList.class) && c.size() > 16 && backingMap.size() > 2
-                ? N.newHashSet(c)
-                : c;
+        if ((c.getClass() == ArrayList.class || c.getClass() == LinkedList.class) && c.size() > 16 && backingMap.size() > 8) {
+            return retainFromList(c);
+        }
 
-        // Stage in a List, never a Set: see removeAllOccurrencesIf(ObjIntPredicate). A HashSet here would
-        // merge two backing-map keys that are equal under equals but distinct under the backing map's own
-        // equivalence, leaving one of them unretained-but-unremoved.
-        List<E> others = null;
+        return removeIf(key -> !c.contains(key));
+    }
 
-        for (final E e : backingMap.keySet()) {
-            if (!retained.contains(e)) {
-                if (others == null) {
-                    others = new ArrayList<>();
-                }
+    private boolean retainFromList(final Collection<?> values) {
+        if (backingMap.size() > values.size() / 2) {
+            return retainByLookup(values);
+        }
 
-                others.add(e);
+        // A long list can have far more distinct elements than the multiset can retain.
+        // Index just the missing keys. Reversing the lookup is safe only for scalar
+        // values, since a custom equals implementation may be directional.
+        final Set<E> keys = elementSet();
+        final Set<Object> missing = N.newHashSet(keys.size());
+        for (final E key : keys) {
+            if (!N.isBuiltinScalar(key)) {
+                return retainByLookup(values);
+            }
+
+            missing.add(key);
+        }
+
+        for (final Object value : values) {
+            if (!N.isBuiltinScalar(value)) {
+                return removeIf(k -> !values.contains(k));
+            }
+
+            if (missing.remove(value) && missing.isEmpty()) {
+                return false;
             }
         }
 
-        if (others == null) {
-            return false;
+        // Remove in backing order, including every identity-distinct copy of a missing key.
+        return removeIf(missing::contains);
+    }
+
+    private boolean retainByLookup(final Collection<?> values) {
+        // Only ordinary hash maps already require hashable keys. List.contains need
+        // never hash unrelated objects, including lists that can contain themselves.
+        Class<?> keyType = null;
+        if (usesStandardEqualsMap()) {
+            for (final E key : elementSet()) {
+                if (key != null) {
+                    if (!(key instanceof Collection) && !(key instanceof Map)) {
+                        keyType = key.getClass();
+                    }
+                    break;
+                }
+            }
         }
 
-        boolean modified = false;
-
-        for (final E e : others) {
-            modified |= backingMap.remove(e) != null;
+        for (final Object value : values) {
+            if (value != null && value.getClass() != keyType && !N.isBuiltinScalar(value)) {
+                return removeIf(key -> !values.contains(key));
+            }
         }
 
-        return modified;
+        final Set<?> index = N.newHashSet(values);
+        return usesStandardEqualsMap() ? removeIf(key -> !index.contains(key)) : removeIf(key -> !(N.isBuiltinScalar(key) ? index : values).contains(key));
     }
 
     /**
      * Returns {@code true} if this multiset contains at least one occurrence of the specified element.
+     * A membership check on a supplied access-ordered map, or a wrapper that may hide one, can
+     * scan the map to avoid changing its order or invalidating an active iterator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1905,7 +2031,7 @@ public final class Multiset<E> implements Collection<E> {
     @Override
     public boolean contains(final Object element) {
         //noinspection SuspiciousMethodCalls
-        return backingMap.containsKey(element);
+        return suppliedElements == null ? backingMap.containsKey(element) : suppliedElements.contains(element);
     }
 
     /**
@@ -1930,20 +2056,14 @@ public final class Multiset<E> implements Collection<E> {
      */
     @Override
     public boolean containsAll(final Collection<?> c) {
-        if (N.isEmpty(c)) {
+        if (c == this || c == suppliedElements || N.isEmpty(c)) {
             return true;
         }
 
-        // A Multiset's own iterator yields one element per OCCURRENCE, so passing one straight to
-        // containsAll would walk O(total count). Only distinct elements matter for containment.
-        return backingMap.keySet().containsAll(c instanceof Multiset<?> multiset ? multiset.elementSet() : c);
+        // Membership does not depend on the number of occurrences of a candidate.
+        final Collection<?> source = N.occurrenceSource(c);
+        return source instanceof List<?> list && N.isCopiesList(source) ? contains(list.getFirst()) : elementSet().containsAll(N.membershipElements(c));
     }
-
-    // Query Operations
-
-    // Comparison and hashing
-
-    // Refined Collection Methods
 
     /**
      * Returns a view of the distinct elements contained in this multiset.
@@ -1952,8 +2072,11 @@ public final class Multiset<E> implements Collection<E> {
      * occurrences from the multiset.
      *
      * <p>The returned set supports removal ({@code remove}, {@code removeAll}, {@code retainAll},
-     * {@code clear} and {@code Iterator.remove}) but not addition: {@code add} and {@code addAll}
-     * throw {@link UnsupportedOperationException}. Its iteration order is that of the backing map.</p>
+     * {@code clear} and {@code Iterator.remove}). Adding an element throws
+     * {@link UnsupportedOperationException}. Iteration follows the backing map's order.
+     * Removing a key with a null or nonpositive counter from this view leaves the backing entry
+     * untouched. Clearing the view clears the entire map. With identity keys, two different
+     * references can compare equal. A stream's {@code distinct()} compares them by equality.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1967,7 +2090,236 @@ public final class Multiset<E> implements Collection<E> {
      * @see #countOfDistinctElements()
      */
     public Set<E> elementSet() {
-        return backingMap.keySet();
+        return suppliedElements == null ? backingMap.keySet() : suppliedElements;
+    }
+
+    /**
+     * Counters in a supplied map can change without going through setCount. Both live views
+     * must still agree with the occurrence iterator. Privately owned identity maps need a view
+     * only to correct the key spliterator and can use their counters and iterators directly.
+     */
+    private final class SuppliedElements extends AbstractSet<E> {
+        private final boolean mayReorder = mayReorderOnAccess(backingMap);
+        private final boolean filterCounts;
+
+        SuppliedElements(final boolean filterCounts) {
+            this.filterCounts = filterCounts;
+        }
+
+        @Override
+        public int size() {
+            return countOfDistinctElements();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return Multiset.this.isEmpty();
+        }
+
+        @Override
+        public boolean contains(final Object key) {
+            if (!mayReorder) {
+                return getCount(key) > 0;
+            }
+
+            if (!backingMap.containsKey(key)) {
+                return false;
+            }
+
+            // Check one real counter first. When all counts are equal this
+            // avoids a scan, and values() avoids creating an entry wrapper
+            // for every visited key on a checked map.
+            final Iterator<MutableInt> values = backingMap.values().iterator();
+            if (!values.hasNext()) {
+                return false;
+            }
+            final MutableInt first = values.next();
+            if (backingMap.entrySet().contains(new AbstractMap.SimpleImmutableEntry<>(key, first))) {
+                return occurrences(first) > 0;
+            }
+
+            // The key exists. Only a null or nonpositive counter can hide it.
+            // Calling get() here would invalidate an access-ordered iterator.
+            while (values.hasNext()) {
+                final MutableInt counter = values.next();
+                if (occurrences(counter) == 0 && backingMap.entrySet().contains(new AbstractMap.SimpleImmutableEntry<>(key, counter))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public boolean containsAll(final Collection<?> keys) {
+            if (keys == this || keys == Multiset.this || keys.isEmpty()) {
+                return true;
+            }
+
+            // A compact multiset or repetition list may represent billions of
+            // identical membership checks. Each distinct input key suffices.
+            final Collection<?> candidates = N.setElements(keys);
+            if (mayReorder && countOfDistinctElements() == backingMap.size()) {
+                return backingMap.keySet().containsAll(candidates);
+            }
+            return super.containsAll(candidates);
+        }
+
+        @Override
+        public boolean remove(final Object key) {
+            // Removing an absent key must not invalidate an iterator over the visible entries.
+            return contains(key) && removeAllOccurrencesOf(key) > 0;
+        }
+
+        @Override
+        public boolean removeAll(final Collection<?> values) {
+            return filterCounts ? super.removeAll(values) : backingMap.keySet().removeAll(values);
+        }
+
+        @Override
+        public int hashCode() {
+            // A privately owned IdentityHashMap's key view sums identity hash codes.
+            return filterCounts ? super.hashCode() : backingMap.keySet().hashCode();
+        }
+
+        @Override
+        public void clear() {
+            Multiset.this.clear();
+        }
+
+        @Override
+        public Spliterator<E> spliterator() {
+            final Spliterator<E> keys = backingMap.keySet().spliterator();
+            if (!filterCounts) {
+                return new IdentityHashSet.IdentitySpliterator<>(keys);
+            }
+
+            // A SequencedMap may inherit a default key spliterator without ORDERED.
+            final int nonnull = keys.characteristics() & Spliterator.NONNULL;
+            return Spliterators.spliterator(this, distinctKeys(keys) | nonnull | Maps.encounterOrder(backingMap));
+        }
+
+        @Override
+        public void forEach(final Consumer<? super E> action) {
+            N.requireNonNull(action);
+            backingMap.forEach((key, counter) -> {
+                if (occurrences(counter) > 0) {
+                    action.accept(key);
+                }
+            });
+        }
+
+        @Override
+        public Iterator<E> iterator() {
+            if (!filterCounts) {
+                return backingMap.keySet().iterator();
+            }
+
+            return new Iterator<>() {
+                private final MultisetIterator<E> source = new MultisetIterator<>(backingMap.entrySet().iterator(), true);
+                private Iterator<E> remaining = source;
+                private E last;
+                private boolean removable;
+
+                @Override
+                public boolean hasNext() {
+                    return remaining.hasNext();
+                }
+
+                @Override
+                public E next() {
+                    last = remaining.next();
+                    removable = true;
+                    return last;
+                }
+
+                @Override
+                public void remove() {
+                    if (!removable) {
+                        throw new IllegalStateException();
+                    }
+
+                    if (remaining == source && source.entries != null && source.remaining == 0) {
+                        // No lookahead since next(). The backing iterator still points at last.
+                        source.entries.remove();
+                    } else {
+                        // hasNext() can read past invisible counters into the next group. Only
+                        // that case needs a snapshot before removing by key invalidates the cursor.
+                        if (remaining == source && source.hasNext()) {
+                            final List<E> tail = new ArrayList<>();
+                            source.forEachRemaining(tail::add);
+                            remaining = tail.iterator();
+                        }
+                        backingMap.remove(last);
+                    }
+
+                    last = null;
+                    removable = false;
+                }
+            };
+        }
+    }
+
+    private boolean filterCounts() {
+        return suppliedElements != null && suppliedElements.filterCounts;
+    }
+
+    private boolean mayReorder() {
+        return suppliedElements != null && suppliedElements.mayReorder;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean mayReorderOnAccess(final Map<?, ?> map) {
+        final Class<?> type = map.getClass();
+        if (type == HashMap.class || type == ConcurrentHashMap.class || type == IdentityHashMap.class || type == WeakHashMap.class || type == EnumMap.class
+                || type == Hashtable.class || map instanceof SortedMap) {
+            return false;
+        }
+
+        if (type == LinkedHashMap.class && map.isEmpty()) {
+            // LinkedHashMap has no access-order query. A clone of the empty JDK map retains
+            // its ordering policy and lets us check once without touching the caller's data.
+            final LinkedHashMap<Boolean, Boolean> probe = (LinkedHashMap<Boolean, Boolean>) ((LinkedHashMap<?, ?>) map).clone();
+            probe.put(false, false);
+            probe.put(true, true);
+            probe.get(false);
+            return probe.firstEntry().getKey();
+        }
+
+        // A custom wrapper can hide both the map type and encounter order. A
+        // standard unordered key spliterator still identifies the common safe
+        // cases through checked and synchronized wrappers.
+        final Spliterator<?> keys = map.keySet().spliterator();
+        return keys.hasCharacteristics(Spliterator.ORDERED) || !UnorderedKeys.recognizes(keys);
+    }
+
+    private static final class UnorderedKeys {
+        private static final Class<?> HASH = new HashMap<>().keySet().spliterator().getClass();
+        private static final Class<?> CONCURRENT = new ConcurrentHashMap<>().keySet().spliterator().getClass();
+
+        static boolean recognizes(final Spliterator<?> keys) {
+            final Class<?> type = keys.getClass();
+            return type == HASH || type == CONCURRENT || IdentityHashSet.IdentitySpliterator.isIdentityKeys(keys);
+        }
+    }
+
+    // Identity and comparator order can separate equals-equal keys. Reporting DISTINCT
+    // would allow Stream.distinct() to skip its equality check, including for equal entries.
+    private int distinctKeys(final Spliterator<?> keys) {
+        return backingMap instanceof IdentityHashMap || backingMap instanceof SortedMap || IdentityHashSet.IdentitySpliterator.isIdentityKeys(keys)
+                || keys.hasCharacteristics(Spliterator.SORTED) ? 0 : keys.characteristics() & Spliterator.DISTINCT;
+    }
+
+    private static int occurrences(final MutableInt counter) {
+        return counter == null ? 0 : Math.max(0, counter.value());
+    }
+
+    private Iterator<Map.Entry<E, MutableInt>> countIterator() {
+        final Iterator<Map.Entry<E, MutableInt>> entries = backingMap.entrySet().iterator();
+        return filterCounts() ? Iterators.filter(entries, entry -> occurrences(entry.getValue()) > 0) : entries;
+    }
+
+    private Iterable<Map.Entry<E, MutableInt>> countEntries() {
+        return filterCounts() ? this::countIterator : backingMap.entrySet();
     }
 
     private transient Set<Entry<E>> entrySet; // NOSONAR
@@ -1976,7 +2328,7 @@ public final class Multiset<E> implements Collection<E> {
      * Returns a view of the contents of this multiset, grouped into {@link Entry} instances,
      * each providing an element and its count.
      *
-     * <p>The entry set contains exactly one entry for each distinct element in the multiset.
+     * <p>The entry set contains one entry per distinct element, in backing-map order.
      * The entry set is backed by the multiset, so changes to the multiset are reflected in
      * the entry set.</p>
      *
@@ -1996,9 +2348,9 @@ public final class Multiset<E> implements Collection<E> {
      * key, but {@link Entry#equals} compares element and count. A multiset whose backing map separates two
      * elements that {@code equals} calls equal (an {@link java.util.IdentityHashMap}, say) can therefore yield
      * two entries that are equal to <i>each other</i> when their counts also match - which the {@link Set}
-     * contract does not allow. Iterating the view is unaffected and the view's {@link Set#size() size} is correct; the loss only
-     * appears if the entries are copied into an {@code equals}-based set, as {@code new HashSet<>(entrySet())}
-     * would. Use {@link #toMap()} for such a multiset.</p>
+     * contract does not allow. Iteration and {@link Set#size() size} include both entries. Copying them
+     * into an {@code equals}-based set or applying {@code stream().distinct()} can merge them.
+     * Use {@link #toMap()} to retain the backing map's key distinctions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2026,66 +2378,63 @@ public final class Multiset<E> implements Collection<E> {
 
         @Override
         public boolean contains(final Object obj) {
-            if (obj instanceof Multiset.Entry<?> entry) {
-                if (entry.count() <= 0) {
-                    return false;
-                }
-
-                @SuppressWarnings("SuspiciousMethodCalls")
-                final MutableInt count = backingMap.get(entry.element());
-
-                return count != null && count.value() == entry.count();
+            if (!(obj instanceof Multiset.Entry<?> entry)) {
+                return false;
             }
 
-            return false;
+            final int expected = entry.count();
+            if (expected <= 0) {
+                return false;
+            }
+
+            // Entry-set queries on LinkedHashMap do not count as accesses.
+            if (mayReorder()) {
+                return hasEntry(new AbstractMap.SimpleImmutableEntry<>(entry.element(), MutableInt.of(expected)));
+            }
+
+            return getCount(entry.element()) == expected;
+        }
+
+        @Override
+        public Spliterator<Entry<E>> spliterator() {
+            final int order = Maps.encounterOrder(backingMap);
+            final int distinct = usesStandardEqualsMap() ? Spliterator.DISTINCT : distinctKeys(backingMap.keySet().spliterator());
+            return Spliterators.spliterator(this, distinct | Spliterator.NONNULL | order);
         }
 
         @Override
         public int size() {
-            return backingMap.size();
+            return countOfDistinctElements();
         }
 
         @Override
         public boolean isEmpty() {
-            return backingMap.isEmpty();
+            return Multiset.this.isEmpty();
         }
 
         @Override
         public ObjIterator<Entry<E>> iterator() {
-            final Iterator<Map.Entry<E, MutableInt>> backingEntryIter = backingMap.entrySet().iterator();
-
-            return new ObjIterator<>() {
-                @Override
-                public boolean hasNext() {
-                    return backingEntryIter.hasNext();
-                }
-
-                /**
-                 * {@inheritDoc}
-                 * @throws NoSuchElementException if no element remains in this iterator
-                 */
-                @Override
-                public Entry<E> next() throws NoSuchElementException {
-                    final Map.Entry<E, MutableInt> next = backingEntryIter.next();
-                    return new ImmutableEntry<>(next.getKey(), next.getValue().value());
-                }
-            };
+            // Keep the backing iterator only in the generator's clearable state.
+            return ObjIterator.generate(countIterator(), Iterator::hasNext, iter -> {
+                final Map.Entry<E, MutableInt> entry = iter.next();
+                return new ImmutableEntry<>(entry.getKey(), entry.getValue().value());
+            });
         }
     }
 
     /**
-     * Returns an iterator over the elements in this multiset.
-     * Elements that occur multiple times will appear multiple times in the iterator,
-     * though not necessarily consecutively.
+     * Visits the entries in backing-map order and yields each entry's element once per occurrence,
+     * consecutively. The default {@link HashMap} does not specify an order between distinct elements.
+     * Skipping and counting can consume a whole entry at a time, even when it has billions of occurrences.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Multiset<String> multiset = Multiset.of("a", "a", "b");
-     * Iterator<String> iter = multiset.iterator();
-     * while (iter.hasNext()) {
-     *     System.out.println(iter.next());
-     * }
-     * // May print: a, a, b (order of identical elements not guaranteed)
+     * Multiset<String> multiset = new Multiset<>(LinkedHashMap.class);
+     * multiset.add("a");
+     * multiset.add("b");
+     * multiset.add("a");
+     * multiset.iterator().toList();           // [a, a, b]
+     * multiset.iterator().skip(1).toList();   // [a, b]
      * }</pre>
      *
      * <p>The returned iterator does <i>not</i> support {@link Iterator#remove()} - it throws
@@ -2097,224 +2446,149 @@ public final class Multiset<E> implements Collection<E> {
      */
     @Override
     public ObjIterator<E> iterator() {
-        final Iterator<Map.Entry<E, MutableInt>> entryIter = backingMap.entrySet().iterator();
+        return new MultisetIterator<>(backingMap.entrySet().iterator(), false);
+    }
 
-        final class MultisetIterator extends ObjIterator<E> {
-            private E element = null;
-            private int count = 0;
-            private int cnt = 0;
+    // Single traversal without allocating an immutable Entry for each group of occurrences.
+    Iterator<E> distinctIterator() {
+        return new MultisetIterator<>(backingMap.entrySet().iterator(), true);
+    }
 
-            @Override
-            public boolean hasNext() {
-                if (cnt >= count) {
-                    // The loop skips any entry whose count is not positive, which this class's own mutators
-                    // never store but a caller-supplied backing map could.
-                    while (cnt >= count && entryIter.hasNext()) {
-                        final Map.Entry<E, MutableInt> entry = entryIter.next();
-                        element = entry.getKey();
-                        count = entry.getValue().value();
-                        cnt = 0;
-                    }
+    // Inspect only the entry that hasNext() already cached. Reading the next
+    // backing-map entry can invoke user code before the current run is captured.
+    static boolean hasScalarRun(final Iterator<?> input) {
+        return input instanceof MultisetIterator<?> run && N.isBuiltinScalar(run.element);
+    }
 
-                    if (cnt >= count) {
-                        element = null;
-                    }
-                }
+    private static final class MultisetIterator<E> extends ObjIterator.Batched<E> implements ImmutableIterator.IndependentRuns {
+        private final boolean distinct;
+        private Iterator<Map.Entry<E, MutableInt>> entries;
+        private E element;
+        private int remaining;
 
-                return cnt < count;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if no element remains in this iterator
-             */
-            @Override
-            public E next() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final E ret = element;
-
-                if (++cnt >= count) {
-                    element = null;
-                }
-
-                return ret;
-            }
-
-            @Override
-            public long count() {
-                long remaining = cnt < count ? (long) count - cnt : 0L;
-                cnt = count;
-                element = null;
-
-                while (entryIter.hasNext()) {
-                    final int entryCount = entryIter.next().getValue().value();
-
-                    if (entryCount > 0) {
-                        remaining = Numbers.addExact(remaining, entryCount);
-                    }
-                }
-
-                return remaining;
-            }
-
-            void skipOccurrences(long remaining) {
-                if (remaining <= 0) {
-                    return;
-                }
-
-                if (cnt < count) {
-                    final int avail = count - cnt;
-
-                    if (remaining < avail) {
-                        cnt += (int) remaining;
-                        return;
-                    }
-
-                    remaining -= avail;
-                    cnt = count;
-                    element = null;
-                }
-
-                while (remaining > 0 && entryIter.hasNext()) {
-                    final Map.Entry<E, MutableInt> entry = entryIter.next();
-                    final int entryCount = entry.getValue().value();
-
-                    if (entryCount > 0) {
-                        if (remaining < entryCount) {
-                            element = entry.getKey();
-                            count = entryCount;
-                            cnt = (int) remaining;
-                            return;
-                        }
-
-                        remaining -= entryCount;
-                    }
-                }
-            }
-
-            @Override
-            public ObjIterator<E> skip(final long n) throws IllegalArgumentException {
-                N.checkArgNotNegative(n, cs.n);
-
-                if (n == 0) {
-                    return this;
-                }
-
-                final class SkippedMultisetIterator extends ObjIterator<E> {
-                    private final MultisetIterator root;
-                    private SkippedMultisetIterator prev;
-                    private long remaining;
-
-                    SkippedMultisetIterator(final MultisetIterator root, final SkippedMultisetIterator prev, final long remaining) {
-                        this.root = root;
-                        this.prev = prev;
-                        this.remaining = remaining;
-                    }
-
-                    private void skipRemaining() {
-                        if (remaining <= 0 && prev == null) {
-                            return;
-                        }
-
-                        // Fold chained .skip(n1).skip(n2)... calls iteratively so each remains O(distinct) rather
-                        // than falling back to ObjIterator.skip's per-occurrence loop.
-                        long total = 0;
-
-                        for (SkippedMultisetIterator cur = this; cur != null;) {
-                            final SkippedMultisetIterator nextPrev = cur.prev;
-                            final long r = cur.remaining;
-                            cur.prev = null;
-                            cur.remaining = 0;
-
-                            if (r > 0) {
-                                if (Long.MAX_VALUE - total < r) {
-                                    root.skipOccurrences(total);
-                                    total = r;
-                                } else {
-                                    total += r;
-                                }
-                            }
-
-                            cur = nextPrev;
-                        }
-
-                        if (total > 0) {
-                            root.skipOccurrences(total);
-                        }
-                    }
-
-                    @Override
-                    public ObjIterator<E> skip(final long n) throws IllegalArgumentException {
-                        N.checkArgNotNegative(n, cs.n);
-
-                        if (n == 0) {
-                            return this;
-                        }
-
-                        return new SkippedMultisetIterator(root, this, n);
-                    }
-
-                    @Override
-                    public boolean hasNext() {
-                        skipRemaining();
-                        return root.hasNext();
-                    }
-
-                    @Override
-                    public E next() throws NoSuchElementException {
-                        skipRemaining();
-                        return root.next();
-                    }
-
-                    @Override
-                    public long count() {
-                        skipRemaining();
-                        return root.count();
-                    }
-
-                    @Override
-                    public Object[] toArray() {
-                        skipRemaining();
-                        return root.toArray();
-                    }
-
-                    @Override
-                    public <A> A[] toArray(final A[] output) throws NullPointerException, ArrayStoreException {
-                        N.requireNonNull(output, cs.a);
-                        skipRemaining();
-                        return root.toArray(output);
-                    }
-
-                    @Override
-                    public List<E> toList() {
-                        skipRemaining();
-                        return root.toList();
-                    }
-
-                    @Override
-                    public <X extends Exception> void foreachRemaining(final Throwables.Consumer<? super E, X> action) throws IllegalArgumentException, X {
-                        N.checkArgNotNull(action, cs.action);
-                        skipRemaining();
-                        root.foreachRemaining(action);
-                    }
-
-                    @Override
-                    public <X extends Exception> void foreachIndexed(final Throwables.IntObjConsumer<? super E, X> action)
-                            throws IllegalArgumentException, IllegalStateException, X {
-                        N.checkArgNotNull(action, cs.action);
-                        skipRemaining();
-                        root.foreachIndexed(action);
-                    }
-                }
-
-                return new SkippedMultisetIterator(this, null, n);
-            }
+        MultisetIterator(final Iterator<Map.Entry<E, MutableInt>> entries, final boolean distinct) {
+            this.entries = entries;
+            this.distinct = distinct;
         }
 
-        return new MultisetIterator();
+        @Override
+        public boolean hasNext() {
+            if (remaining > 0) {
+                return true;
+            }
+
+            if (entries != null) {
+                while (entries.hasNext()) {
+                    final Map.Entry<E, MutableInt> entry = entries.next();
+                    final int count = occurrences(entry.getValue());
+
+                    // A caller-supplied backing map can contain zero or negative counts.
+                    if (count > 0) {
+                        element = entry.getKey();
+                        remaining = distinct ? 1 : count;
+                        return true;
+                    }
+                }
+
+                // A map iterator can still hold the entire backing table after its last entry.
+                entries = null;
+            }
+
+            return false;
+        }
+
+        @Override
+        public E next() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final E result = element;
+
+            if (--remaining == 0) {
+                element = null;
+            }
+
+            return result;
+        }
+
+        @Override
+        long repeatedPrefixSize() {
+            // hasNext() captured this entry's count. Read the cursor, never the mutable backing value.
+            return remaining;
+        }
+
+        @Override
+        long bufferedSize() {
+            // Fetching a new entry could call into a user-supplied backing map.
+            return remaining;
+        }
+
+        @Override
+        long skipBufferedNonNulls(final long limit) {
+            return element == null ? 0 : skipBuffered(limit);
+        }
+
+        @Override
+        long advanceBatch(final long limit) {
+            if (!hasNext()) {
+                return 0;
+            }
+
+            final int skipped = (int) Math.min(limit, remaining);
+
+            if ((remaining -= skipped) == 0) {
+                element = null;
+            }
+
+            return skipped;
+        }
+
+        @Override
+        public long count() {
+            long total = remaining;
+            remaining = 0;
+            element = null;
+
+            if (entries != null) {
+                while (entries.hasNext()) {
+                    final int count = occurrences(entries.next().getValue());
+
+                    if (count > 0) {
+                        total = Numbers.addExact(total, distinct ? 1 : count);
+                    }
+                }
+
+                entries = null;
+            }
+
+            return total;
+        }
+    }
+
+    /**
+     * Visits the inclusive first and last index of each matching run from {@code fromIndex} onward.
+     * Use ordinary element equality, as an index search does, even for comparator or identity maps.
+     * Checking the last index before emitting a run avoids allocating a large partial result for a
+     * run that extends beyond the representable index range.
+     */
+    void forEachMatchingRun(final Object target, final int fromIndex, final IntBiConsumer action) {
+        long start = 0;
+
+        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+            final int count = occurrences(entry.getValue());
+            if (count <= 0) {
+                continue;
+            }
+
+            final long end = start + count;
+            if (end > fromIndex && N.equals(entry.getKey(), target)) {
+                final int last = Numbers.toIntExact(end - 1);
+                action.accept((int) Math.max(start, fromIndex), last);
+            }
+
+            start = end;
+        }
     }
 
     /**
@@ -2338,8 +2612,9 @@ public final class Multiset<E> implements Collection<E> {
      * {@link java.util.concurrent.ConcurrentHashMap} raises nothing at all. Do not modify the multiset while
      * a traversal is in progress.</p>
      *
-     * <p>Characteristics reported are {@link Spliterator#SIZED} and {@link Spliterator#SUBSIZED}, which
-     * {@link Spliterators#spliterator(Iterator, long, int)} adds unconditionally.</p>
+     * <p>The spliterator reports {@link Spliterator#SIZED} and {@link Spliterator#SUBSIZED}.
+     * It also reports {@link Spliterator#ORDERED} when the backing map has an encounter order,
+     * so parallel stream operations can preserve the order of the occurrences.</p>
      *
      * @return a spliterator over all element occurrences in this multiset
      * @see #iterator()
@@ -2348,7 +2623,8 @@ public final class Multiset<E> implements Collection<E> {
      */
     @Override
     public Spliterator<E> spliterator() {
-        return new LateBindingSizedSpliterator<>(() -> Spliterators.spliterator(iterator(), sumOfOccurrences(), 0));
+        final int order = Maps.encounterOrder(backingMap);
+        return new LateBindingSizedSpliterator<>(order, () -> Spliterators.spliterator(iterator(), sumOfOccurrences(), order));
     }
 
     /**
@@ -2372,30 +2648,7 @@ public final class Multiset<E> implements Collection<E> {
     @Override
     public boolean removeIf(final Predicate<? super E> filter) throws NullPointerException {
         N.requireNonNull(filter, cs.filter);
-
-        // Stage in a List, never a Set: see removeAllOccurrencesIf(ObjIntPredicate). Allocated lazily, so a
-        // filter that matches nothing - the common case for a guard-style predicate - allocates nothing.
-        List<E> removingKeys = null;
-
-        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
-            if (filter.test(entry.getKey())) {
-                if (removingKeys == null) {
-                    removingKeys = new ArrayList<>();
-                }
-
-                removingKeys.add(entry.getKey());
-            }
-        }
-
-        if (N.isEmpty(removingKeys)) {
-            return false;
-        }
-
-        for (final E key : removingKeys) {
-            backingMap.remove(key);
-        }
-
-        return true;
+        return removeAllOccurrencesIf((key, count) -> filter.test(key));
     }
 
     /**
@@ -2418,11 +2671,9 @@ public final class Multiset<E> implements Collection<E> {
      * and {@link #toArray()} throws {@link IllegalStateException} rather than truncate once the total is too
      * large for an array.</p>
      *
-     * <p><b>Cost:</b> unlike most {@link Collection#size()} implementations this is <i>not</i> constant
-     * time - the total is summed over every distinct element on each call, so it is
-     * O({@link #countOfDistinctElements()}). Prefer {@link #countOfDistinctElements()} when the number of
-     * distinct elements is what is wanted, and {@link #isEmpty()} (which is constant time) for emptiness
-     * checks. Copying the occurrences with {@code new ArrayList<>(ms)} also computes their total.
+     * <p>This method sums the counters on each call, stopping once the total reaches {@link Integer#MAX_VALUE}.
+     * Prefer {@link #countOfDistinctElements()} for the number of distinct elements and {@link #isEmpty()}
+     * for emptiness checks. Copying the occurrences with {@code new ArrayList<>(ms)} also computes their total.
      * A spliterator computes its total when it binds, including during a stream's terminal operation.</p>
      *
      * @return the total number of element occurrences, saturated at {@link Integer#MAX_VALUE}
@@ -2439,7 +2690,7 @@ public final class Multiset<E> implements Collection<E> {
         long sum = 0;
 
         for (final MutableInt count : backingMap.values()) {
-            sum += count.value();
+            sum += occurrences(count);
 
             if (sum >= Integer.MAX_VALUE) {
                 return Integer.MAX_VALUE;
@@ -2451,7 +2702,8 @@ public final class Multiset<E> implements Collection<E> {
 
     /**
      * Returns the number of distinct elements in this multiset.
-     * This is equivalent to {@code elementSet().size()}.
+     * This is equivalent to {@code elementSet().size()}. With a caller-supplied backing map
+     * the method scans its counters to exclude elements with no occurrences.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2464,11 +2716,23 @@ public final class Multiset<E> implements Collection<E> {
      */
     @Beta
     public int countOfDistinctElements() {
-        return backingMap.size();
+        if (!filterCounts()) {
+            return backingMap.size();
+        }
+
+        int distinct = 0;
+        for (final MutableInt counter : backingMap.values()) {
+            if (occurrences(counter) > 0 && ++distinct == Integer.MAX_VALUE) {
+                break;
+            }
+        }
+
+        return distinct;
     }
 
     /**
      * Checks if this multiset is empty.
+     * With a caller-supplied map this checks counters until it finds a positive one or reaches the end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2482,7 +2746,17 @@ public final class Multiset<E> implements Collection<E> {
      */
     @Override
     public boolean isEmpty() {
-        return backingMap.isEmpty();
+        if (!filterCounts()) {
+            return backingMap.isEmpty();
+        }
+
+        for (final MutableInt counter : backingMap.values()) {
+            if (occurrences(counter) > 0) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -2508,8 +2782,7 @@ public final class Multiset<E> implements Collection<E> {
      * Converts the multiset to an array.
      *
      * <p>This method returns an array containing all the elements in this multiset.
-     * Elements that occur multiple times in the multiset will appear multiple times in the array.
-     * The order of elements in the array is unspecified.</p>
+     * Occurrences appear consecutively for each entry, in the order of {@link #iterator()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2520,22 +2793,121 @@ public final class Multiset<E> implements Collection<E> {
      *
      * @return a newly allocated array containing all the elements in this multiset
      * @throws IllegalStateException if the exact number of occurrences exceeds {@code Integer.MAX_VALUE - 8},
-     *         the largest array length every VM can allocate.
+     *         the library's conservative limit for array lengths.
      */
     @Override
     public Object[] toArray() throws IllegalStateException {
-        // Not toArray(N.EMPTY_OBJECT_ARRAY): for an empty multiset the delegate returns the array it was
-        // given, which would hand every caller that one shared constant. Collection.toArray() requires a
-        // newly allocated array in every case, so pass a fresh one.
-        return toArray(new Object[0]);
+        return snapshotOccurrences(sumOfOccurrences());
+    }
+
+    // A caller choosing between compact and expanded storage has already counted
+    // the occurrences. Still resize or trim if a weakly consistent map changes
+    // before the copy. Collection.toArray() also requires a fresh empty array.
+    Object[] snapshotOccurrences(final long size) {
+        return copyOccurrences(new Object[checkArraySize(size)], null);
+    }
+
+    // Expand directly into an unpublished ArrayList. For large inputs, reuse a short
+    // block across runs so there is no second array proportional to the result.
+    void appendOccurrences(final ArrayList<? super E> result, final int size) {
+        @SuppressWarnings("unchecked")
+        final E[] block = size < 2048 ? null : (E[]) new Object[256];
+        int used = 0;
+        int total = result.size();
+
+        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+            int count = occurrences(entry.getValue());
+            if (count == 0) {
+                continue;
+            }
+
+            // Counts may have changed since checkedArraySize() on a weakly consistent map.
+            total = checkArraySize((long) total + count);
+            final E element = entry.getKey();
+            if (block == null) {
+                N.appendCopies(result, element, count);
+                continue;
+            }
+
+            if (count > block.length - used) {
+                Arrays.fill(block, used, block.length, element);
+                N.copyArrayElements(block, 0, block.length, result);
+                count -= block.length - used;
+
+                if (count >= block.length) {
+                    // The suffix already contains this element. Overwrite just the
+                    // prefix, then reuse the uniform block for this entire run.
+                    Arrays.fill(block, 0, used, element);
+                    do {
+                        N.copyArrayElements(block, 0, block.length, result);
+                        count -= block.length;
+                    } while (count >= block.length);
+
+                    used = count;
+                    continue;
+                }
+
+                used = 0;
+            }
+
+            Arrays.fill(block, used, used + count, element);
+            used += count;
+        }
+
+        if (used > 0) {
+            N.copyArrayElements(block, 0, used, result);
+        }
+    }
+
+    // The caller has bounded length by both the destination and the requested slice.
+    // Read each positive entry once, including skipped entries, in iterator order.
+    int copyOccurrenceRange(int offset, final Object[] destination, final int length) {
+        int written = 0;
+        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+            final int count = occurrences(entry.getValue());
+            if (count == 0) {
+                continue;
+            }
+            final E element = entry.getKey();
+            if (offset >= count) {
+                offset -= count;
+                continue;
+            }
+
+            final int run = Math.min(count - offset, length - written);
+            offset = 0;
+            if (run == 1) {
+                destination[written] = element;
+            } else {
+                Arrays.fill(destination, written, written + run, element);
+            }
+            written += run;
+            if (written == length) {
+                break;
+            }
+        }
+        return written;
+    }
+
+    int checkedArraySize() {
+        return checkArraySize(sumOfOccurrences());
+    }
+
+    private static int checkArraySize(final long total) {
+        // Guard at the VM's array limit, not at Integer.MAX_VALUE: a total in (MAX_ARRAY_SIZE, MAX_VALUE]
+        // fits an int but fails the allocation with OutOfMemoryError("Requested array size exceeds VM limit").
+        if (total > N.MAX_ARRAY_SIZE) {
+            throw new IllegalStateException("Multiset too large to materialize as array: " + total + " > " + N.MAX_ARRAY_SIZE);
+        }
+
+        return (int) total;
     }
 
     /**
      * Converts the multiset to an array of a specific type.
      *
      * <p>This method returns an array containing all the elements in this multiset.
-     * Elements that occur multiple times in the multiset will appear multiple times in the array.
-     * The order of elements in the array is unspecified.</p>
+     * Occurrences appear consecutively for each entry, in the order of {@link #iterator()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2550,45 +2922,39 @@ public final class Multiset<E> implements Collection<E> {
      * @return an array containing all the elements in this multiset
      * @throws NullPointerException if {@code a} is {@code null}, as {@link Collection#toArray(Object[])} requires.
      * @throws IllegalStateException if the exact number of occurrences exceeds {@code Integer.MAX_VALUE - 8},
-     *         the largest array length every VM can allocate.
+     *         the library's conservative limit for array lengths.
      * @throws ArrayStoreException if an element cannot be stored in an array with the runtime component type of {@code a}
      */
     @Override
     public <T> T[] toArray(final T[] a) throws NullPointerException, IllegalStateException, ArrayStoreException {
         N.requireNonNull(a, cs.a);
 
-        final long total = sumOfOccurrences();
-        // Guard at the VM's array limit, not at Integer.MAX_VALUE: a total in (MAX_ARRAY_SIZE, MAX_VALUE]
-        // fits an int but fails the allocation with OutOfMemoryError("Requested array size exceeds VM limit").
-        if (total > N.MAX_ARRAY_SIZE) {
-            throw new IllegalStateException("Multiset too large to materialize as array: " + total + " > " + N.MAX_ARRAY_SIZE);
-        }
+        final int size = checkedArraySize();
+        return copyOccurrences(a.length < size ? N.newArray(a.getClass().getComponentType(), size) : a, a);
+    }
 
-        final int size = (int) total;
-        T[] ret = a.length < size ? N.newArray(a.getClass().getComponentType(), size) : a;
-
+    private <T> T[] copyOccurrences(T[] ret, final T[] supplied) {
         int idx = 0;
 
         for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
-            final int occurrences = entry.getValue().value();
+            final int occurrences = occurrences(entry.getValue());
 
             if (occurrences > 0) {
                 if (idx > ret.length - occurrences) {
-                    final long required = (long) idx + occurrences;
-
-                    if (required > N.MAX_ARRAY_SIZE) {
-                        throw new IllegalStateException("Multiset too large to materialize as array: " + required + " > " + N.MAX_ARRAY_SIZE);
-                    }
-
-                    ret = Arrays.copyOf(ret, (int) required);
+                    ret = Arrays.copyOf(ret, checkArraySize((long) idx + occurrences));
                 }
 
-                N.fill(ret, idx, idx + occurrences, entry.getKey());
+                if (occurrences == 1) {
+                    ret[idx] = (T) entry.getKey();
+                } else {
+                    N.fill(ret, idx, idx + occurrences, entry.getKey());
+                }
+
                 idx += occurrences;
             }
         }
 
-        if (ret != a && idx < ret.length) {
+        if (ret != supplied && idx < ret.length) {
             return Arrays.copyOf(ret, idx);
         }
 
@@ -2633,7 +2999,7 @@ public final class Multiset<E> implements Collection<E> {
     public Map<E, Integer> toMap() throws IllegalStateException {
         final Map<E, Integer> result = Maps.newTargetMap(backingMap);
 
-        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+        for (final Map.Entry<E, MutableInt> entry : countEntries()) {
             // Counts are never null, so a non-null previous value means the result map merged two keys the
             // backing map keeps apart (possible only on the LinkedHashMap fallback of newTargetMap).
             if (result.put(entry.getKey(), entry.getValue().value()) != null) {
@@ -2667,7 +3033,7 @@ public final class Multiset<E> implements Collection<E> {
      *                 once with the number of distinct elements in this multiset as a size hint.
      * @return the map created by {@code supplier}, populated with the elements of this multiset as
      *         keys and their counts as values
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns this multiset's backing map or a reversed view of it.
      * @throws NullPointerException if {@code supplier} returns {@code null} (even for an empty multiset), or a stored
      *         key is {@code null} and the supplied map rejects null-key insertion
      * @throws ClassCastException if a stored key cannot be compared or inserted into the supplied map
@@ -2678,7 +3044,7 @@ public final class Multiset<E> implements Collection<E> {
             throws IllegalArgumentException, NullPointerException, ClassCastException, UnsupportedOperationException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return copyCountsInto(N.requireNonNull(supplier.apply(backingMap.size()), "supplier returned null"));
+        return copyCountsInto(N.requireNonNull(supplier.apply(countOfDistinctElements()), "supplier returned null"));
     }
 
     /**
@@ -2689,11 +3055,35 @@ public final class Multiset<E> implements Collection<E> {
      * @return {@code result}
      */
     private <M extends Map<E, Integer>> M copyCountsInto(final M result) {
-        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+        // A constructor supplier can expose the same map (or a reversed/descending view of it) as
+        // Map<E, Integer>. Writing boxed counts there would replace the live MutableInt counters,
+        // or expose them later when currently empty.
+        if (aliasesBackingMap(result)) {
+            throw new IllegalArgumentException("The map supplier returned this Multiset's own backing map");
+        }
+
+        for (final Map.Entry<E, MutableInt> entry : countEntries()) {
             result.put(entry.getKey(), entry.getValue().value());
         }
 
         return result;
+    }
+
+    private boolean aliasesBackingMap(final Map<?, ?> candidate) {
+        if (candidate == backingMap) {
+            return true;
+        }
+
+        if (candidate instanceof SequencedMap<?, ?> target && backingMap instanceof SequencedMap<?, ?> source) {
+            final SequencedMap<?, ?> reversedTarget = target.reversed();
+            final SequencedMap<?, ?> reversedSource = source.reversed();
+
+            if (reversedTarget == source || reversedSource == target || reversedTarget == reversedSource) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2726,9 +3116,8 @@ public final class Multiset<E> implements Collection<E> {
      * @see #toMapSortedByOccurrences(Comparator)
      * @see #toMapSortedByKey(Comparator)
      */
-    @SuppressWarnings("rawtypes")
     public Map<E, Integer> toMapSortedByOccurrences() throws IllegalStateException {
-        return toMapSortedBy((Comparator) cmpByCount);
+        return toMapSortedBy(cmpByCount);
     }
 
     /**
@@ -2824,7 +3213,7 @@ public final class Multiset<E> implements Collection<E> {
      * @throws IllegalStateException if the backing map's key equivalence is finer than {@code equals}/
      *         {@code hashCode}, so that two distinct elements would collapse into one entry.
      */
-    Map<E, Integer> toMapSortedBy(final Comparator<Map.Entry<E, MutableInt>> comparator) throws IllegalStateException {
+    Map<E, Integer> toMapSortedBy(final Comparator<? super Map.Entry<E, MutableInt>> comparator) throws IllegalStateException {
         if (N.isEmpty(backingMap)) {
             return new LinkedHashMap<>();
         }
@@ -2834,12 +3223,22 @@ public final class Multiset<E> implements Collection<E> {
         // fewer entries than its size() reported, and the sort below then dereferences that null. The
         // zero-length form always allocates exactly as many slots as there are entries.
         final Map.Entry<E, MutableInt>[] entries = backingMap.entrySet().toArray(new Map.Entry[0]);
+        int size = entries.length;
+        if (filterCounts()) {
+            size = 0;
+            for (final Map.Entry<E, MutableInt> entry : entries) {
+                if (occurrences(entry.getValue()) > 0) {
+                    entries[size++] = entry;
+                }
+            }
+        }
 
-        Arrays.sort(entries, comparator);
+        Arrays.sort(entries, 0, size, comparator);
 
-        final Map<E, Integer> resultMap = N.newLinkedHashMap(entries.length);
+        final Map<E, Integer> resultMap = N.newLinkedHashMap(size);
 
-        for (final Map.Entry<E, MutableInt> entry : entries) {
+        for (int i = 0; i < size; i++) {
+            final Map.Entry<E, MutableInt> entry = entries[i];
             if (resultMap.put(entry.getKey(), entry.getValue().value()) != null) {
                 throw new IllegalStateException("Cannot represent this Multiset as a sorted Map<E, Integer>: its backing map holds '" + entry.getKey()
                         + "' as distinct from another element that is equal to it under equals/hashCode, so they would collapse into one entry."
@@ -2891,7 +3290,7 @@ public final class Multiset<E> implements Collection<E> {
      * @param mapSupplier a function that creates a new, empty map of the desired type; it is called
      *                    once with the number of distinct elements in this multiset as a size hint.
      * @return an immutable map with the elements of this multiset as keys and their counts as values
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null} or returns this multiset's backing map or a reversed view of it.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null} (even for an empty multiset), or a
      *         stored key is {@code null} and the supplied map rejects null-key insertion
      * @throws ClassCastException if a stored key cannot be compared or inserted into the supplied map
@@ -2902,7 +3301,7 @@ public final class Multiset<E> implements Collection<E> {
             throws IllegalArgumentException, NullPointerException, ClassCastException, UnsupportedOperationException {
         N.checkArgNotNull(mapSupplier, cs.mapSupplier);
 
-        return ImmutableMap.wrap(copyCountsInto(N.requireNonNull(mapSupplier.apply(backingMap.size()), "mapSupplier returned null")));
+        return ImmutableMap.wrap(copyCountsInto(N.requireNonNull(mapSupplier.apply(countOfDistinctElements()), "mapSupplier returned null")));
     }
 
     // Query Operations
@@ -2911,8 +3310,8 @@ public final class Multiset<E> implements Collection<E> {
      * Performs the given action for each element of the multiset until all elements
      * have been processed or the action throws an exception.
      *
-     * <p>Elements that occur multiple times in the multiset will be passed to the {@code Consumer}
-     * correspondingly many times, though not necessarily sequentially.</p>
+     * <p>Calls the action once per occurrence in the order of {@link #iterator()},
+     * with consecutive calls for all occurrences of each entry.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2930,7 +3329,7 @@ public final class Multiset<E> implements Collection<E> {
         for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
             final E element = entry.getKey();
 
-            for (int i = 0, count = entry.getValue().value(); i < count; i++) {
+            for (int i = 0, count = occurrences(entry.getValue()); i < count; i++) {
                 action.accept(element);
             }
         }
@@ -2955,14 +3354,14 @@ public final class Multiset<E> implements Collection<E> {
     public void forEach(final ObjIntConsumer<? super E> action) throws IllegalArgumentException {
         N.checkArgNotNull(action, cs.action);
 
-        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+        for (final Map.Entry<E, MutableInt> entry : countEntries()) {
             action.accept(entry.getKey(), entry.getValue().value());
         }
     }
 
     /**
-     * Returns an (unmodifiable) {@code Stream} with elements from the {@code Multiset}.
-     * Elements that occur multiple times in the multiset will appear multiple times in this {@code Stream}, though not necessarily sequentially.
+     * Returns a stream of all occurrences in the order of {@link #iterator()}.
+     * Each entry contributes a consecutive run of its element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2979,10 +3378,8 @@ public final class Multiset<E> implements Collection<E> {
     }
 
     /**
-     * Returns an (unmodifiable) Stream of entries in this multiset.
-     *
-     * <p>Each entry in the Stream represents a distinct element in the multiset and its count.
-     * The order of the entries in the Stream is unspecified.</p>
+     * Returns a stream of entries in backing-map order. Each entry is a snapshot of one
+     * distinct element and its count, as described in {@link #entrySet()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3095,7 +3492,7 @@ public final class Multiset<E> implements Collection<E> {
     public <X extends Exception> OrElse acceptIfNotEmpty(final Throwables.Consumer<? super Multiset<E>, X> action) throws IllegalArgumentException, X {
         N.checkArgNotNull(action, cs.action);
 
-        return If.is(!backingMap.isEmpty()).then(this, action);
+        return If.is(!isEmpty()).then(this, action);
     }
 
     /**
@@ -3118,7 +3515,7 @@ public final class Multiset<E> implements Collection<E> {
         int result = 0;
 
         // Identity-based maps also hash their values by identity; the count cells are an implementation detail.
-        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+        for (final Map.Entry<E, MutableInt> entry : countEntries()) {
             result += (entry.getKey() == null ? 0 : entry.getKey().hashCode()) ^ entry.getValue().intValue();
         }
 
@@ -3152,7 +3549,7 @@ public final class Multiset<E> implements Collection<E> {
             return true;
         }
 
-        if (!(obj instanceof Multiset<?> other) || backingMap.size() != other.backingMap.size()) {
+        if (!(obj instanceof Multiset<?> other) || countOfDistinctElements() != other.countOfDistinctElements()) {
             return false;
         }
 
@@ -3160,26 +3557,60 @@ public final class Multiset<E> implements Collection<E> {
             // Compare count values rather than their MutableInt identities, including for identity map wrappers.
             // Both directions are needed when the two maps disagree about which keys are equivalent,
             // while standard equals()-based maps of equal size only need one pass.
-            if (isStandardEqualsMap(backingMap) && isStandardEqualsMap(other.backingMap)) {
-                return hasSameCounts(backingMap, other.backingMap);
+            if (usesStandardEqualsMap() && other.usesStandardEqualsMap()) {
+                return hasSameCounts(this, other);
             }
 
-            return hasSameCounts(backingMap, other.backingMap) && hasSameCounts(other.backingMap, backingMap);
+            return hasSameCounts(this, other) && hasSameCounts(other, this);
         } catch (final ClassCastException | NullPointerException e) {
             return false;
         }
     }
 
-    private static boolean isStandardEqualsMap(final Map<?, ?> map) {
-        final Class<?> cls = map.getClass();
+    // Exact JDK classes only. Custom lookups may use a comparator or invoke callbacks on every probe.
+    boolean usesStandardEqualsMap() {
+        final Class<?> cls = backingMap.getClass();
         return cls == HashMap.class || cls == LinkedHashMap.class || cls == ConcurrentHashMap.class;
     }
 
-    private static boolean hasSameCounts(final Map<?, MutableInt> first, final Map<?, MutableInt> second) {
-        for (final Map.Entry<?, MutableInt> entry : first.entrySet()) {
-            final MutableInt count = second.get(entry.getKey());
+    // Exact JDK map classes where the lookup object is guaranteed reference-identical to the stored key.
+    boolean hasIdentityKeySemantics() {
+        final Class<?> cls = backingMap.getClass();
+        return cls == IdentityHashMap.class || cls == EnumMap.class;
+    }
 
-            if (count == null || count.intValue() != entry.getValue().intValue()) {
+    boolean isNavigableBacked() {
+        return backingMap instanceof NavigableMap<?, ?>;
+    }
+
+    // Retrieves the exact stored key in O(log n) when backed by a NavigableMap.
+    E ceilingStoredKey(final E element) {
+        return backingMap instanceof NavigableMap<E, MutableInt> sorted ? sorted.ceilingKey(element) : null;
+    }
+
+    private boolean hasEntry(final Map.Entry<?, MutableInt> candidate) {
+        if (backingMap.entrySet().contains(candidate)) {
+            return true;
+        }
+
+        // Standard equals-based JDK maps already compare both keys and MutableInt counts by value
+        // in O(1); only wrappers (e.g. over IdentityHashMap) need the identity-key scan.
+        if (!usesStandardEqualsMap() && backingMap.containsKey(candidate.getKey())) {
+            for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+                if (entry.getKey() == candidate.getKey()) {
+                    return occurrences(entry.getValue()) == candidate.getValue().value();
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean hasSameCounts(final Multiset<?> first, final Multiset<?> second) {
+        final boolean preserveOrder = second.mayReorder();
+
+        for (final Map.Entry<?, MutableInt> entry : first.countEntries()) {
+            if (preserveOrder ? !second.hasEntry(entry) : second.getCount(entry.getKey()) != entry.getValue().intValue()) {
                 return false;
             }
         }
@@ -3192,7 +3623,10 @@ public final class Multiset<E> implements Collection<E> {
      *
      * <p>The string representation consists of a list of key-value mappings in the Multiset, enclosed in braces ({@code {}}).
      * Adjacent mappings are separated by the characters {@code ", "} (comma and space).
-     * Each key-value mapping is rendered as the key followed by an equals sign ({@code =}) followed by the associated value.</p>
+     * Each key-value mapping is rendered as the key followed by an equals sign ({@code =}) followed by the associated value.
+     * The multiset formats the entries itself, even if the backing map overrides {@code toString()}.
+     * Direct references to this multiset and its backing map appear as {@code (this Collection)} and
+     * {@code (this Map)}, respectively. Indirect cycles are not detected.</p>
      *
      * <p>Note that this <i>element=count</i> rendering differs from {@link Entry#toString()}, which renders
      * a single entry in the {@code "element x count"} form ({@code b} / {@code a x 2}).</p>
@@ -3207,7 +3641,22 @@ public final class Multiset<E> implements Collection<E> {
      */
     @Override
     public String toString() {
-        return backingMap.toString();
+        // Formatting through the backing map would recurse when this multiset is a key.
+        final StringBuilder result = new StringBuilder("{");
+        for (final Map.Entry<E, MutableInt> entry : backingMap.entrySet()) {
+            final int count = occurrences(entry.getValue());
+            if (count == 0) {
+                continue;
+            }
+
+            if (result.length() > 1) {
+                result.append(", ");
+            }
+
+            final E key = entry.getKey();
+            result.append(key == this ? "(this Collection)" : key == backingMap ? "(this Map)" : key).append('=').append(count);
+        }
+        return result.append('}').toString();
     }
 
     /**
@@ -3225,7 +3674,7 @@ public final class Multiset<E> implements Collection<E> {
     }
 
     /**
-     * An unmodifiable element-count pair for a multiset. The {@link Multiset#entrySet} method returns
+     * An unmodifiable element-count pair for a multiset. The {@link Multiset#entrySet()} method returns
      * a view of the multiset whose elements are of this type. Every entry it yields is an immutable
      * snapshot taken when the entry was produced: its {@link #count()} does not track later changes to
      * the multiset. Note that this type is unrelated to the similarly-named type {@code Map.Entry}.

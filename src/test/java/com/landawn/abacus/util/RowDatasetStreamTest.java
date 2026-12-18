@@ -1,6 +1,7 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -90,6 +91,33 @@ public class RowDatasetStreamTest extends RowDatasetTestSupport {
         List<String> list = ds.stream(Arrays.asList("name", "age"), (int rowIndex, DisposableObjArray arr) -> arr.get(0) + "-" + arr.get(1)).toList();
         assertEquals(3, list.size());
         assertEquals("John-25", list.get(0));
+    }
+
+    @Test
+    public void rowSupplierReusesTheFirstArrayExactlyOnceAcrossIterationAndBulkRead() {
+        final List<Object[]> supplied = new ArrayList<>();
+        final IntFunction<Object[]> supplier = width -> {
+            final Object[] row = new Object[width];
+            supplied.add(row);
+            return row;
+        };
+
+        try (Stream<Object[]> stream = ds1.stream(List.of("id", "name"), supplier)) {
+            assertEquals(1, supplied.size());
+            final ObjIterator<Object[]> rows = stream.iterator();
+            assertTrue(rows.hasNext());
+            assertTrue(rows.hasNext());
+            final Object[] first = rows.next();
+            assertEquals(1, supplied.size());
+            assertSame(supplied.get(0), first);
+
+            final List<Object[]> rest = rows.toList();
+            assertEquals(3, supplied.size());
+            assertEquals(supplied.subList(1, 3), rest);
+            assertEquals(List.of(1, "Alice"), Arrays.asList(first));
+            assertEquals(List.of(2, "Bob"), Arrays.asList(rest.get(0)));
+            assertEquals(List.of(3, "Charlie"), Arrays.asList(rest.get(1)));
+        }
     }
 
     @Test

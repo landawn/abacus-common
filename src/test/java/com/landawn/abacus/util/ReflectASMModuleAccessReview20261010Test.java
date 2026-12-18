@@ -270,10 +270,6 @@ class ReflectASMModuleAccessReview20261010Test extends TestBase {
                 throw new AssertionError("Expected target failure from " + name);
             } catch (final IllegalAccessError actual) {
                 same(expected, actual);
-            } catch (final RuntimeException actual) {
-                // The reflective path wraps a target Error; the ASM path above propagates it directly.
-                // Both must preserve the original failure and execute the target exactly once.
-                same(expected, actual.getCause());
             }
             equal(before + 1, Reflection.on(target).get("calls"));
         }
@@ -284,15 +280,14 @@ class ReflectASMModuleAccessReview20261010Test extends TestBase {
                 final Object value = fixture(name);
                 Reflection.on(target).set(name, value);
                 same(value, Reflection.on(target).get(name));
-                check(!Reflection.asmUnreachableFields.get(target.getClass()).contains(name),
-                        "expected module restriction recorded as linkage failure: " + name);
+                equal(target.getClass().getField(name), Reflection.clsFieldPool.get(target.getClass()).get(name));
             }
             for (final String name : List.of("owner", "child")) {
                 final Object value = fixture(name);
                 final String field = name.equals("owner") ? "value" : "inheritedField";
                 Reflection.on(value).set(field, "updated");
                 equal("updated", Reflection.on(value).get(field));
-                check(!Reflection.asmUnreachableFields.get(value.getClass()).contains(field), "inaccessible field owner/declaring class reached ASM");
+                equal(value.getClass().getField(field), Reflection.clsFieldPool.get(value.getClass()).get(field));
             }
         }
 

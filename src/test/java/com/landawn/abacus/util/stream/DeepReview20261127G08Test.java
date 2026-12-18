@@ -101,6 +101,35 @@ public class DeepReview20261127G08Test extends TestBase {
     }
 
     @Test
+    public void mergeDoesNotProbeForKnownNullMappingAgain() {
+        final AtomicInteger lookups = new AtomicInteger();
+        final Object key = new Object() {
+            @Override
+            public int hashCode() {
+                lookups.incrementAndGet();
+                return 1;
+            }
+        };
+        final Map<Object, String> map = new HashMap<>();
+        map.put(key, null);
+
+        lookups.set(0);
+        Collectors.merge(map, key, "new", (oldValue, newValue) -> {
+            assertNull(oldValue);
+            assertNull(map.values().iterator().next(), "the remapper must still see the old null mapping");
+            return newValue;
+        });
+        assertTrue(lookups.get() <= 3, "insert probe, restore and update");
+        assertEquals("new", map.get(key));
+
+        map.put(key, null);
+        lookups.set(0);
+        Collectors.merge(map, key, null, (oldValue, newValue) -> null);
+        assertTrue(lookups.get() <= 2, "insert probe and removal");
+        assertTrue(map.isEmpty());
+    }
+
+    @Test
     public void testMerge_failingMergeFunction_leavesMapUnchanged() {
         final BinaryOperator<String> failing = (a, b) -> {
             throw new IllegalArgumentException("boom");

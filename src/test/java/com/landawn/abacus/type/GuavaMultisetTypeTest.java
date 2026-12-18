@@ -21,6 +21,7 @@ import com.google.common.collect.Multiset;
 import com.google.common.collect.SortedMultiset;
 import com.google.common.collect.TreeMultiset;
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
 
 public class GuavaMultisetTypeTest extends TestBase {
 
@@ -29,6 +30,17 @@ public class GuavaMultisetTypeTest extends TestBase {
     @BeforeEach
     public void setUp() {
         multisetType = (GuavaMultisetType<String, Multiset<String>>) createType("com.google.common.collect.Multiset<String>");
+    }
+
+    @Test
+    void namedCountKeysRoundTripWithoutCopyingTheSource() {
+        final Type<Multiset<byte[]>> type = Type.of("com.google.common.collect.ImmutableMultiset<Base64Encoded>");
+        final byte[] bytes = { 1, 2 };
+        final String json = type.stringOf(com.google.common.collect.ImmutableMultiset.of(bytes, bytes));
+        assertEquals("{\"AQI=\": 2}", json);
+        final var entry = type.valueOf(json).entrySet().iterator().next();
+        Assertions.assertArrayEquals(bytes, entry.getElement());
+        assertEquals(2, entry.getCount());
     }
 
     @Test
@@ -85,15 +97,27 @@ public class GuavaMultisetTypeTest extends TestBase {
     }
 
     @Test
-    public void testStringOfSizesTemporaryMapByDistinctElements() {
+    public void testStringOfConsumesOnlyDistinctEntries() {
         final Multiset<String> multiset = org.mockito.Mockito.mock(Multiset.class);
-        org.mockito.Mockito.when(multiset.size()).thenThrow(new AssertionError("total occurrence count must not size the temporary map"));
-        org.mockito.Mockito.when(multiset.elementSet()).thenReturn(Set.of("x"));
+        org.mockito.Mockito.when(multiset.size()).thenThrow(new AssertionError("total occurrence count must not affect serialization"));
+        org.mockito.Mockito.when(multiset.elementSet()).thenThrow(new AssertionError("entry iteration already supplies all elements"));
         org.mockito.Mockito.when(multiset.entrySet()).thenReturn(Set.of(com.google.common.collect.Multisets.immutableEntry("x", Integer.MAX_VALUE)));
 
         final String str = multisetType.stringOf(multiset);
 
         assertTrue(str.contains(String.valueOf(Integer.MAX_VALUE)));
+    }
+
+    @Test
+    public void testCyclicMultisetFailsWithoutHashingItsOwnContents() {
+        final Multiset<Object> values = LinkedHashMultiset.create();
+        final Type<Multiset<Object>> type = Type.of("com.google.common.collect.Multiset<Object>");
+        values.add(values);
+        assertThrows(ParsingException.class, () -> type.stringOf(values));
+        values.clear();
+        values.add("first", Integer.MAX_VALUE);
+        values.add(null, 3);
+        assertEquals("{\"first\": 2147483647, \"null\": 3}", type.stringOf(values));
     }
 
     @Test

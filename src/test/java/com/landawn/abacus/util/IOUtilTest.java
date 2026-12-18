@@ -1763,6 +1763,17 @@ public class IOUtilTest extends IOUtilTestSupport {
     }
 
     @Test
+    public void testRenameTo_PlatformSpecificPathsAreValidatedEvenForANullSource() {
+        for (final String name : List.of("C:other.txt", "c:", "...", ".. ", ". .")) {
+            if (IOUtil.IS_OS_WINDOWS) {
+                assertThrows(IllegalArgumentException.class, () -> IOUtil.renameTo(null, name), name);
+            } else {
+                assertFalse(IOUtil.renameTo(null, name), name);
+            }
+        }
+    }
+
+    @Test
     public void testRenameTo_Success() throws Exception {
         File srcFile = Files.createTempFile(tempFolder, "rename_src", ".txt").toFile();
         Files.write(srcFile.toPath(), "Rename content".getBytes());
@@ -4095,13 +4106,10 @@ public class IOUtilTest extends IOUtilTestSupport {
     }
 
     @Test
-    public void testCloseSuppressing_AttachesErrorAndRestoresInterruptStatus() throws Exception {
-        final java.lang.reflect.Method closeSuppressing = IOUtil.class.getDeclaredMethod("closeSuppressing", AutoCloseable.class, Throwable.class);
-        closeSuppressing.setAccessible(true);
-
+    public void testCloseSuppressing_AttachesErrorAndRestoresInterruptStatus() {
         final IOException primary1 = new IOException("primary");
         final AssertionError cleanupError = new AssertionError("cleanup error");
-        closeSuppressing.invoke(null, (AutoCloseable) () -> {
+        IOUtil.closeSuppressing(() -> {
             throw cleanupError;
         }, primary1);
         assertEquals(1, primary1.getSuppressed().length);
@@ -4111,7 +4119,7 @@ public class IOUtilTest extends IOUtilTestSupport {
         final InterruptedException interrupted = new InterruptedException("close interrupted");
         try {
             Thread.interrupted();
-            closeSuppressing.invoke(null, (AutoCloseable) () -> {
+            IOUtil.closeSuppressing(() -> {
                 throw interrupted;
             }, primary2);
             assertTrue(Thread.interrupted(), "Interrupt status must be restored when close() throws InterruptedException");
@@ -4120,6 +4128,21 @@ public class IOUtilTest extends IOUtilTestSupport {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    @Test
+    public void closeSuppressingValidatesBeforeClosingAndSkipsSelfSuppression() {
+        final int[] calls = { 0 };
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.closeSuppressing(() -> calls[0]++, null));
+        assertEquals(0, calls[0]);
+
+        final IOException primary = new IOException("read and close");
+        IOUtil.closeSuppressing(() -> {
+            calls[0]++;
+            throw primary;
+        }, primary);
+        assertEquals(1, calls[0]);
+        assertEquals(0, primary.getSuppressed().length);
     }
 
     @Test

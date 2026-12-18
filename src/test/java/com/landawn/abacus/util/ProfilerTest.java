@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -16,7 +17,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -26,25 +26,22 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.AbstractTest;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 
 @Tag("slow-test")
 public class ProfilerTest extends AbstractTest {
 
-    static {
-        Profiler.suspend();
-    }
-
-    private boolean isProfilerSuspended;
+    private boolean wasSuspended;
 
     @BeforeEach
     public void setUp() {
+        wasSuspended = Profiler.isSuspended();
         Profiler.resume();
-        isProfilerSuspended = Profiler.isSuspended();
     }
 
     @AfterEach
     public void tearDown() {
-        setProfilerSuspended(isProfilerSuspended);
+        setProfilerSuspended(wasSuspended);
     }
 
     private void doWork() {
@@ -130,9 +127,10 @@ public class ProfilerTest extends AbstractTest {
 
     @Test
     public void testInterruptingCallerCancelsProfilerWorker() throws InterruptedException {
+        Profiler.suspend(); // Exercise the same worker and wait path without the preparation delay.
         final CountDownLatch workerStarted = new CountDownLatch(1);
         final CountDownLatch blockWorker = new CountDownLatch(1);
-        final AtomicBoolean workerInterrupted = new AtomicBoolean();
+        final CountDownLatch workerInterrupted = new CountDownLatch(1);
         final AtomicReference<Throwable> callerFailure = new AtomicReference<>();
 
         final Thread caller = new Thread(() -> {
@@ -143,7 +141,7 @@ public class ProfilerTest extends AbstractTest {
                     try {
                         blockWorker.await();
                     } catch (final InterruptedException e) {
-                        workerInterrupted.set(true);
+                        workerInterrupted.countDown();
                         throw e;
                     }
                 });
@@ -153,13 +151,22 @@ public class ProfilerTest extends AbstractTest {
         });
 
         caller.start();
-        assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
-        caller.interrupt();
-        caller.join(5_000);
 
-        assertFalse(caller.isAlive());
-        assertNotNull(callerFailure.get());
-        assertTrue(workerInterrupted.get());
+        try {
+            assertTrue(workerStarted.await(5, TimeUnit.SECONDS));
+            caller.interrupt();
+            caller.join(5_000);
+
+            assertFalse(caller.isAlive());
+            assertInstanceOf(UncheckedInterruptedException.class, callerFailure.get());
+            // shutdownNow signals the worker asynchronously. Joining the caller alone does not
+            // guarantee the worker has had a chance to handle the interruption.
+            assertTrue(workerInterrupted.await(5, TimeUnit.SECONDS));
+        } finally {
+            blockWorker.countDown();
+            caller.interrupt();
+            caller.join(5_000);
+        }
     }
 
     @Test

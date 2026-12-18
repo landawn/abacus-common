@@ -14,8 +14,8 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map.Entry;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.TreeMap;
 import java.util.function.BiFunction;
 
@@ -25,8 +25,8 @@ import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Joiner;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.function.Supplier;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.function.Supplier;
 
 /** EntryStream combination contracts. */
 public class EntryStreamCombinationTest extends EntryStreamTestSupport {
@@ -332,6 +332,54 @@ public class EntryStreamCombinationTest extends EntryStreamTestSupport {
     }
 
     // merge
+
+    @Test
+    public void mergeChecksEachMapOnlyOnce() {
+        class Source extends LinkedHashMap<String, Integer> {
+            int probes;
+
+            @Override
+            public boolean isEmpty() {
+                probes++;
+                return super.isEmpty();
+            }
+        }
+
+        final Source first = new Source();
+        first.put("a", 1);
+        final Source second = new Source();
+        second.put("b", 2);
+        final Map<String, Integer> empty = Map.of();
+        final BiFunction<Entry<String, Integer>, Entry<String, Integer>, MergeResult> selector = (a, b) -> MergeResult.TAKE_FIRST;
+        assertEquals(List.of("a"), EntryStream.merge(first, empty, selector).keys().toList());
+        assertEquals(1, first.probes);
+        assertEquals(List.of("a"), EntryStream.merge(Arrays.asList(null, first, empty), selector).keys().toList());
+        assertEquals(2, first.probes);
+        assertEquals(List.of("a", "b"), EntryStream.merge(first, second, empty, selector).keys().toList());
+        assertEquals(List.of("a", "b"), EntryStream.merge(first, empty, second, selector).keys().toList());
+        assertEquals(4, first.probes);
+        assertEquals(2, second.probes);
+    }
+
+    @Test
+    public void concatChecksTheSourceCollectionOnlyOnce() {
+        class Sources extends ArrayList<Map<String, Integer>> {
+            int probes;
+
+            @Override
+            public boolean isEmpty() {
+                probes++;
+                return super.isEmpty();
+            }
+        }
+
+        final Sources sources = new Sources();
+        sources.add(Map.of("a", 1));
+        sources.add(null);
+        sources.add(Map.of("b", 2));
+        assertEquals(List.of("a", "b"), EntryStream.concat(sources).keys().toList());
+        assertEquals(1, sources.probes);
+    }
 
     @Test
     public void testMerge() {

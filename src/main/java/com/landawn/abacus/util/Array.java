@@ -25,57 +25,20 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.NullSafe;
 
 /**
- * A comprehensive utility class providing an extensive collection of static methods for array manipulation,
- * creation, transformation, and processing operations. This class serves as the primary array utility facade
- * in the Abacus library, offering operations for all primitive array types and multi-dimensional arrays.
+ * Creates arrays, converts between primitive and boxed values, and manipulates rectangular or ragged arrays.
  *
- * <p>The {@code Array} class provides a complete toolkit for array operations including boxing/unboxing,
- * matrix operations, array creation, type conversions, and advanced manipulations. The class has no
- * per-instance state; operations that read or mutate a caller-owned array still require the caller to
- * coordinate concurrent access. Individual method contracts specify their handling of {@code null},
- * invalid ranges, and incompatible component types.</p>
+ * <p>Boxing and unboxing preserve null arrays, layers and rows. Unboxing replaces null elements within
+ * a row with the primitive default or a caller-supplied value. Range arguments use an inclusive start
+ * and an exclusive end unless the method name specifies a closed range.</p>
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Comprehensive Boxing/Unboxing:</b> Efficient conversion between primitive and wrapper arrays</li>
- *   <li><b>Matrix Operations:</b> Transpose operations for 2D arrays of all primitive types</li>
- *   <li><b>Multi-dimensional Support:</b> Operations on 1D, 2D, and 3D arrays</li>
- *   <li><b>Null-Aware Operations:</b> Boxing, unboxing, and concatenation methods define explicit {@code null} behavior</li>
- *   <li><b>Type Safety:</b> Generic methods with compile-time type checking</li>
- *   <li><b>Range Operations:</b> Subset processing with fromIndex/toIndex parameters</li>
- *   <li><b>Reflection Integration:</b> Dynamic array creation using component types</li>
- * </ul>
+ * <p>Transposition requires a rectangular matrix. Concatenation combines corresponding rows and
+ * accepts ragged inputs. For example, {@link #concat(int[][], int[][])} joins matching rows,
+ * while {@link N#concat(Object[], Object[])} appends whole rows.</p>
  *
- * <p><b>Core Functional Categories:</b>
- * <ul>
- *   <li><b>Array Creation:</b> {@code newInstance()} with dynamic type specification</li>
- *   <li><b>Boxing Operations:</b> Convert primitive arrays to wrapper arrays</li>
- *   <li><b>Unboxing Operations:</b> Convert wrapper arrays to primitive arrays with {@code null} handling</li>
- *   <li><b>Matrix Operations:</b> {@code transpose()} for 2D array matrix transformations</li>
- *   <li><b>Range Processing:</b> Subset operations with index-based boundaries</li>
- *   <li><b>Multi-dimensional:</b> Support for 1D, 2D, and 3D array operations</li>
- *   <li><b>Type Conversions:</b> Safe conversions between different array types</li>
- *   <li><b>Validation:</b> Array structure validation for matrix operations</li>
- * </ul>
+ * <p>The {@code of} methods return their argument. The list returned by {@link #asList(Object...)}
+ * is backed by the array. Coordinate access when sharing mutable arrays or their views between threads.
+ * Empty results may reuse a shared zero-length array.</p>
  *
- * <p><b>Design Philosophy:</b>
- * <ul>
- *   <li><b>Null Handling:</b> Many conversion methods use a null-in/null-out convention (for example,
- *       {@code Array.box((int[]) null)} returns {@code null}), while reflection and element-access methods
- *       follow the JDK array APIs and reject invalid {@code null} arguments (except {@link #getLength(Object)},
- *       which maps a {@code null} array to 0). The conversion convention differs
- *       from {@link N}, whose array methods generally return an empty array for {@code null} inputs (for example,
- *       {@code N.concat((int[]) null, null)} returns an empty primitive array)</li>
- *   <li><b>Index Conventions:</b> Methods use {@code fromIndex} and {@code toIndex} parameters following
- *       half-open range conventions [fromIndex, toIndex)</li>
- *   <li><b>Exception Minimization:</b> Exceptions are thrown only when method contracts are violated
- *       (e.g., negative array sizes, invalid index ranges)</li>
- *   <li><b>Straightforward Implementations:</b> Simple, linear-cost implementations rather than tuned kernels
- *       (see the <i>Cost model</i> paragraph below)</li>
- *   <li><b>Type Preservation:</b> Maintains array component types through generic methods</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b>
  * <pre>{@code
  * // Dynamic array creation with reflection
  * int[] intArray = Array.newInstance(int.class, 10);
@@ -105,151 +68,14 @@ import com.landawn.abacus.annotation.NullSafe;
  * int[][] transposed2 = Array.transpose((int[][]) null);  // returns null
  * }</pre>
  *
- * <p><b>Boxing Operations:</b>
- * <ul>
- *   <li><b>All Primitive Types:</b> boolean, char, byte, short, int, long, float, double</li>
- *   <li><b>Multi-dimensional:</b> Support for 2D and 3D arrays</li>
- *   <li><b>Null Handling:</b> Proper handling of {@code null} elements in source arrays</li>
- *   <li><b>Type Safety:</b> Maintains correct wrapper types for each primitive</li>
- * </ul>
+ * <p>Computed lengths above {@link Integer#MAX_VALUE} cause an {@link IllegalArgumentException}.
+ * Allocations below that threshold can still fail with {@link OutOfMemoryError} due to JVM limits
+ * or available memory.</p>
  *
- * <p><b>Unboxing Operations:</b>
- * <ul>
- *   <li><b>Null Value Replacement:</b> Configurable default values for {@code null} elements</li>
- *   <li><b>Range Support:</b> Process subsets of arrays with fromIndex/toIndex</li>
- *   <li><b>Multi-dimensional:</b> Support for 2D and 3D wrapper arrays</li>
- *   <li><b>Varargs Support:</b> Convenient varargs methods for simple cases</li>
- * </ul>
- *
- * <p><b>Matrix Operations:</b>
- * <ul>
- *   <li><b>Transpose:</b> Matrix transposition for all primitive and object types</li>
- *   <li><b>Validation:</b> Automatic validation of matrix structure (rectangular arrays)</li>
- *   <li><b>Null and Shape Handling:</b> A {@code null} matrix produces {@code null}; ragged
- *       matrices ({@code null} rows or rows of differing lengths) are rejected. A rectangular
- *       matrix whose rows are all empty is accepted and transposes to an empty array</li>
- *   <li><b>Generic Support:</b> Type-safe transposition for object arrays</li>
- * </ul>
- *
- * <p><b>Cost model:</b> these are thin, straightforward implementations, not tuned kernels. A method that
- * returns a non-empty array allocates one and fills it element by element (or via
- * {@link System#arraycopy} where the component types match), so cost is linear in the number of elements,
- * and no method reuses or aliases a caller's array unless its own contract says so - {@link #of(int...)} and
- * the rest of the {@code of} family return the argument itself, and {@link #asList(Object...)} wraps it.
- * An <i>empty</i> result is usually a shared, cached zero-length array rather than a fresh one, which is
- * safe because a zero-length array has nothing to mutate. The {@code box} family additionally allocates
- * one wrapper per element unless the value is served by the JDK's own wrapper caches. The {@code unbox}
- * family reads primitive values from existing wrappers without allocating new wrappers.
- * Nothing here is parallelized.
- *
- * <p><b>Concurrency:</b>
- * <ul>
- *   <li><b>Stateless Utility:</b> The class has no per-operation instance state</li>
- *   <li><b>Caller-Owned State:</b> Reflective setters and backed views such as {@code asList(...)}
- *       can modify or expose the supplied array</li>
- *   <li><b>Coordination:</b> Callers must coordinate concurrent reads and writes to the same array</li>
- * </ul>
- *
- * <p><b>Index Range Conventions:</b>
- * <ul>
- *   <li><b>Half-Open Ranges:</b> fromIndex (inclusive) to toIndex (exclusive)</li>
- *   <li><b>Boundary Validation:</b> Comprehensive index bounds checking</li>
- *   <li><b>Empty Ranges:</b> Graceful handling of empty index ranges</li>
- *   <li><b>Consistent API:</b> Uniform index parameter conventions across all methods</li>
- * </ul>
- *
- * <p><b>Error Handling Strategy:</b>
- * <ul>
- *   <li><b>Contract Validation:</b> Invalid ranges, lengths, component types, and matrix shapes are rejected</li>
- *   <li><b>Null Handling:</b> Null behavior is method-specific; conversion and reflection methods differ</li>
- *   <li><b>Index Validation:</b> Clear IndexOutOfBoundsException for invalid ranges, except the reflective
- *       element accessors, which surface the JDK's message-less {@code ArrayIndexOutOfBoundsException}
- *       (see below)</li>
- *   <li><b>Allocation Limit:</b> A requested length above {@code Integer.MAX_VALUE} is rejected with an
- *       {@code IllegalArgumentException}, but the VM caps array lengths slightly below that value, so a length
- *       at or just below {@code Integer.MAX_VALUE} (or one the heap cannot hold) still fails with
- *       {@link OutOfMemoryError}</li>
- *   <li><b>Matrix Validation:</b> Validation of array structure for matrix operations</li>
- * </ul>
- *
- * <p>The reflective element accessors — {@link #get(Object, int)}, the {@code getBoolean}/{@code getInt}/… family,
- * {@link #set(Object, int, Object)} and the {@code setBoolean}/{@code setInt}/… family — add no checks of their
- * own; they surface whatever {@link java.lang.reflect.Array} throws, <i>including its messages</i>. That reflective
- * path still raises a <b>message-less</b> {@code ArrayIndexOutOfBoundsException} for a bad index and a message-less
- * {@code NullPointerException} for a {@code null} array, where ordinary array access would say
- * "Index 5 out of bounds for length 1". Prefer direct indexing when the component type is known at compile time;
- * reach for these only when it is not.</p>
- *
- * <p><b>Relationship to the JDK array APIs:</b> this class does not extend {@link java.util.Arrays}; it is a
- * separate facade that wraps {@link java.lang.reflect.Array} for the reflective {@code newInstance}/{@code get}/
- * {@code set} family and adds the boxing, range, repeat, concat and transpose operations {@code java.util.Arrays}
- * does not have. It neither accepts nor returns a {@link java.util.stream.Stream}, and its only bridge to the
- * collections framework is {@link #asList(Object...)}.
- *
- * <p><b>Related Utility Classes:</b>
- * <ul>
- *   <li><b>{@link com.landawn.abacus.util.N}:</b> General utility class with array operations</li>
- *   <li><b>{@link com.landawn.abacus.util.CommonUtil}:</b> Base utility operations</li>
- *   <li><b>{@link java.util.Arrays}:</b> Core Java array utilities</li>
- *   <li><b>{@link java.lang.reflect.Array}:</b> Reflection-based array operations</li>
- *   <li><b>{@link com.landawn.abacus.util.Iterables}:</b> Iterable utilities for array processing</li>
- *   <li><b>{@link com.landawn.abacus.util.stream.Stream}:</b> Stream operations for arrays</li>
- * </ul>
- *
- * <p><b>Usage Examples: Data Processing Pipeline</b>
- * <pre>{@code
- * // Complete array processing example
- * Integer[] rawData = {1, null, 3, null, 5, 6, null, 8};
- *
- * // Safe unboxing with default value for nulls
- * int[] processedData = Array.unbox(rawData, 0);   // [1, 0, 3, 0, 5, 6, 0, 8]
- *
- * // Process subset of data
- * int[] subset = Array.unbox(rawData, 2, 6, -1);   // [3, -1, 5, 6]
- *
- * // Work with 2D arrays
- * Integer[][] matrix = {{1, 2, 3}, {4, null, 6}, {7, 8, 9}};
- * int[][] cleanMatrix = Array.unbox(matrix, 0);       // nulls are replaced with 0
- * int[][] transposed = Array.transpose(cleanMatrix);  // returns {{1, 4, 7}, {2, 0, 8}, {3, 6, 9}}
- *
- * // Dynamic array creation
- * double[] doubles = Array.newInstance(double.class, 10);
- * Arrays.fill(doubles, 3.14);
- *
- * // Multi-dimensional processing
- * Double[][][] cube = new Double[2][3][4];
- * cube[0][0][0] = 1.5;
- * double[][][] processedCube = Array.unbox(cube, 0.0);
- * }</pre>
- *
- * <p><b>Usage Examples: Matrix Mathematics</b>
- * <pre>{@code
- * // Matrix operations for mathematical computations
- * double[][] matrixA = {{1.0, 2.0, 3.0}, {4.0, 5.0, 6.0}};
- * double[][] matrixB = {{7.0, 8.0}, {9.0, 10.0}, {11.0, 12.0}};
- *
- * // Transpose matrices for multiplication compatibility
- * double[][] transposedA = Array.transpose(matrixA);  // 3x2 matrix
- * double[][] transposedB = Array.transpose(matrixB);  // 2x3 matrix
- *
- * // Working with null-containing matrices
- * Double[][] sparseMatrix = {{1.0, null, 3.0}, {null, 5.0, null}};
- * double[][] denseMatrix = Array.unbox(sparseMatrix, 0.0);   // nulls are replaced with 0.0
- * double[][] result = Array.transpose(denseMatrix);
- *
- * // Validate matrix structure
- * try {
- *     double[][] invalid = {{1.0, 2.0}, {3.0}};
- *     double[][] transposed = Array.transpose(invalid);   // throws IllegalArgumentException
- * } catch (IllegalArgumentException e) {
- *     // Handle validation errors
- * }
- * }</pre>
- *
- * <p><b>Nested Classes:</b>
- * <ul>
- *   <li><b>{@link ArrayUtil}:</b> {@link Beta} sealed-hierarchy implementation holder; invoke methods through {@link Array} directly</li>
- * </ul>
+ * <p>The reflective accessors, including {@link #get(Object, int)} and {@link #set(Object, int, Object)},
+ * propagate exceptions from {@link java.lang.reflect.Array}. A bad index or a {@code null} array can
+ * produce an exception without a detail message. Prefer direct indexing when the component type
+ * is known at compile time.</p>
  *
  * <p><b>Name collision with {@link java.lang.reflect.Array}:</b> this class deliberately mirrors, and largely
  * wraps, {@code java.lang.reflect.Array}, and shares its simple name. A compilation unit that does
@@ -263,7 +89,6 @@ import com.landawn.abacus.annotation.NullSafe;
  * performance optimization, and enhanced null-safety within the Abacus framework.</p>
  *
  * @see com.landawn.abacus.util.N
- * @see com.landawn.abacus.util.CommonUtil
  * @see java.util.Arrays
  * @see java.lang.reflect.Array
  * @see com.landawn.abacus.util.Iterables
@@ -319,7 +144,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Creates a new instance of an array with the specified component type and dimensions.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#newInstance(Class, int...)} to create a new instance of the specified array.
+     * <p>This method uses {@link java.lang.reflect.Array} to create a new instance of the specified array.
      * The dimensions should be a valid int array representing the dimensions of the new array.
      *
      * <p><b>Usage Examples:</b></p>
@@ -345,6 +170,11 @@ public abstract sealed class Array permits Array.ArrayUtil {
         N.checkArgNotNull(dimensions, cs.dimensions);
         if (dimensions.length == 0) {
             throw new IllegalArgumentException("'dimensions' cannot be empty: at least one dimension is required");
+        }
+
+        // Avoid multi-dimensional allocation while keeping a fresh array even for length zero.
+        if (dimensions.length == 1) {
+            return (T) java.lang.reflect.Array.newInstance(componentType, dimensions[0]);
         }
 
         return (T) java.lang.reflect.Array.newInstance(componentType, dimensions);
@@ -378,7 +208,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Retrieves the element at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#get(Object, int)} to retrieve the element.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#get(Object, int)}.
      * The array can be an object array or a primitive array.
      *
      * <p><b>Usage Examples:</b></p>
@@ -398,13 +228,42 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static <T> T get(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        return (T) java.lang.reflect.Array.get(array, index);
+        if (array instanceof Object[] values && index >= 0 && index < values.length) {
+            return (T) values[index];
+        }
+
+        return (T) getPrimitiveOrReflect(array, index);
+    }
+
+    private static Object getPrimitiveOrReflect(final Object array, final int index) {
+        // Normal boxing can reuse cached wrappers. Reflection keeps its exception precedence and messages for invalid accesses.
+        if (index >= 0) {
+            if (array instanceof int[] values && index < values.length) {
+                return values[index];
+            } else if (array instanceof long[] values && index < values.length) {
+                return values[index];
+            } else if (array instanceof double[] values && index < values.length) {
+                return values[index];
+            } else if (array instanceof byte[] values && index < values.length) {
+                return values[index];
+            } else if (array instanceof char[] values && index < values.length) {
+                return values[index];
+            } else if (array instanceof boolean[] values && index < values.length) {
+                return values[index];
+            } else if (array instanceof float[] values && index < values.length) {
+                return values[index];
+            } else if (array instanceof short[] values && index < values.length) {
+                return values[index];
+            }
+        }
+
+        return java.lang.reflect.Array.get(array, index);
     }
 
     /**
      * Retrieves the boolean value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getBoolean(Object, int)} to retrieve the boolean value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getBoolean(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -425,13 +284,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static boolean getBoolean(final Object array, final int index)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof boolean[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getBoolean(array, index);
     }
 
     /**
      * Retrieves the byte value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getByte(Object, int)} to retrieve the byte value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getByte(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -451,13 +314,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see java.lang.reflect.Array#getByte(Object, int)
      */
     public static byte getByte(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof byte[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getByte(array, index);
     }
 
     /**
      * Retrieves the char value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getChar(Object, int)} to retrieve the char value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getChar(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -477,13 +344,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see java.lang.reflect.Array#getChar(Object, int)
      */
     public static char getChar(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof char[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getChar(array, index);
     }
 
     /**
      * Retrieves the short value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getShort(Object, int)} to retrieve the short value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getShort(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -503,13 +374,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see java.lang.reflect.Array#getShort(Object, int)
      */
     public static short getShort(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof short[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getShort(array, index);
     }
 
     /**
      * Retrieves the integer value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getInt(Object, int)} to retrieve the integer value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getInt(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -529,13 +404,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see java.lang.reflect.Array#getInt(Object, int)
      */
     public static int getInt(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof int[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getInt(array, index);
     }
 
     /**
      * Retrieves the long value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getLong(Object, int)} to retrieve the long value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getLong(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -555,13 +434,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see java.lang.reflect.Array#getLong(Object, int)
      */
     public static long getLong(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof long[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getLong(array, index);
     }
 
     /**
      * Retrieves the float value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getFloat(Object, int)} to retrieve the float value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getFloat(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -581,13 +464,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see java.lang.reflect.Array#getFloat(Object, int)
      */
     public static float getFloat(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof float[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getFloat(array, index);
     }
 
     /**
      * Retrieves the double value at the specified index from the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#getDouble(Object, int)} to retrieve the double value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#getDouble(Object, int)}.
      * The array must be a primitive array whose component type is convertible to the target type
      * by an identity or widening primitive conversion; object arrays (including boxed arrays) are not
      * supported — use {@link #get(Object, int)} / {@link #set(Object, int, Object)} for those.
@@ -607,19 +494,22 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see java.lang.reflect.Array#getDouble(Object, int)
      */
     public static double getDouble(final Object array, final int index) throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
+        if (array instanceof double[] values && index >= 0 && index < values.length) {
+            return values[index];
+        }
+
         return java.lang.reflect.Array.getDouble(array, index);
     }
 
     /**
      * Sets the value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#set(Object, int, Object)} to set the value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#set(Object, int, Object)}.
      * The array can be an object array or a primitive array.
-     * The {@code value} must be storable in the array: for an object array it must be assignable to the
-     * component type, and for a primitive array it must be a wrapper whose value converts to the component
-     * type by an identity or widening primitive conversion. A value that is not raises
-     * {@link IllegalArgumentException} (with a message such as "array element type mismatch") -
-     * <i>not</i> the {@link ArrayStoreException} an ordinary array assignment would raise.
+     * For a reference array, {@code value} must be {@code null} or assignable to the component type.
+     * For a primitive array, {@code value} must be a wrapper whose value converts to the component
+     * type by an identity or widening primitive conversion. Reflection reports incompatible values
+     * with {@link IllegalArgumentException}, including {@code null} for a primitive array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -638,13 +528,41 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void set(final Object array, final int index, final Object value)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.set(array, index, value);
+        if (array instanceof Object[] values && index >= 0 && index < values.length
+                && (value == null || values.getClass().getComponentType().isInstance(value))) {
+            values[index] = value;
+        } else {
+            setPrimitiveOrReflect(array, index, value);
+        }
+    }
+
+    private static void setPrimitiveOrReflect(final Object array, final int index, final Object value) {
+        if (array instanceof int[] values && value instanceof Integer v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else if (array instanceof long[] values && value instanceof Long v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else if (array instanceof double[] values && value instanceof Double v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else if (array instanceof byte[] values && value instanceof Byte v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else if (array instanceof char[] values && value instanceof Character v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else if (array instanceof boolean[] values && value instanceof Boolean v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else if (array instanceof float[] values && value instanceof Float v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else if (array instanceof short[] values && value instanceof Short v && index >= 0 && index < values.length) {
+            values[index] = v;
+        } else {
+            // Keep widening conversions and all error cases on the reflective path.
+            java.lang.reflect.Array.set(array, index, value);
+        }
     }
 
     /**
      * Sets the boolean value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setBoolean(Object, int, boolean)} to set the boolean value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setBoolean(Object, int, boolean)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -667,13 +585,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setBoolean(final Object array, final int index, final boolean z)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setBoolean(array, index, z);
+        if (array instanceof boolean[] values && index >= 0 && index < values.length) {
+            values[index] = z;
+        } else {
+            java.lang.reflect.Array.setBoolean(array, index, z);
+        }
     }
 
     /**
      * Sets the byte value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setByte(Object, int, byte)} to set the byte value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setByte(Object, int, byte)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -696,13 +618,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setByte(final Object array, final int index, final byte b)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setByte(array, index, b);
+        if (array instanceof byte[] values && index >= 0 && index < values.length) {
+            values[index] = b;
+        } else {
+            java.lang.reflect.Array.setByte(array, index, b);
+        }
     }
 
     /**
      * Sets the char value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setChar(Object, int, char)} to set the char value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setChar(Object, int, char)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -725,13 +651,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setChar(final Object array, final int index, final char c)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setChar(array, index, c);
+        if (array instanceof char[] values && index >= 0 && index < values.length) {
+            values[index] = c;
+        } else {
+            java.lang.reflect.Array.setChar(array, index, c);
+        }
     }
 
     /**
      * Sets the short value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setShort(Object, int, short)} to set the short value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setShort(Object, int, short)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -754,13 +684,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setShort(final Object array, final int index, final short s)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setShort(array, index, s);
+        if (array instanceof short[] values && index >= 0 && index < values.length) {
+            values[index] = s;
+        } else {
+            java.lang.reflect.Array.setShort(array, index, s);
+        }
     }
 
     /**
      * Sets the integer value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setInt(Object, int, int)} to set the integer value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setInt(Object, int, int)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -783,13 +717,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setInt(final Object array, final int index, final int i)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setInt(array, index, i);
+        if (array instanceof int[] values && index >= 0 && index < values.length) {
+            values[index] = i;
+        } else {
+            java.lang.reflect.Array.setInt(array, index, i);
+        }
     }
 
     /**
      * Sets the long value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setLong(Object, int, long)} to set the long value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setLong(Object, int, long)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -812,13 +750,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setLong(final Object array, final int index, final long l)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setLong(array, index, l);
+        if (array instanceof long[] values && index >= 0 && index < values.length) {
+            values[index] = l;
+        } else {
+            java.lang.reflect.Array.setLong(array, index, l);
+        }
     }
 
     /**
      * Sets the float value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setFloat(Object, int, float)} to set the float value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setFloat(Object, int, float)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -841,13 +783,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setFloat(final Object array, final int index, final float f)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setFloat(array, index, f);
+        if (array instanceof float[] values && index >= 0 && index < values.length) {
+            values[index] = f;
+        } else {
+            java.lang.reflect.Array.setFloat(array, index, f);
+        }
     }
 
     /**
      * Sets the double value at the specified index in the provided array.
      *
-     * <p>This method uses {@link java.lang.reflect.Array#setDouble(Object, int, double)} to set the double value.
+     * <p>Follows the conversion and error rules of {@link java.lang.reflect.Array#setDouble(Object, int, double)}.
      * The array must be a primitive array whose component type is one to which the given value can be
      * converted by an identity or widening primitive conversion — note this is the reverse of the
      * {@code get*} rule, so e.g. {@code setInt} accepts an {@code int[]}, {@code long[]}, {@code float[]}
@@ -870,7 +816,11 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     public static void setDouble(final Object array, final int index, final double d)
             throws NullPointerException, IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        java.lang.reflect.Array.setDouble(array, index, d);
+        if (array instanceof double[] values && index >= 0 && index < values.length) {
+            values[index] = d;
+        } else {
+            java.lang.reflect.Array.setDouble(array, index, d);
+        }
     }
 
     /**
@@ -880,7 +830,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method provides a null-safe wrapper around {@link Arrays#asList(Object...)}: a {@code null}
      * array (which {@code Arrays.asList} rejects) and an empty array both yield the shared empty list.</p>
      *
-     * <p><b>Not the same as {@link N#asList(Object...)}:</b> that method returns an immutable <i>copy</i>
+     * <p><b>Not the same as {@link N#asList(Object...) N.asList}:</b> that method returns an immutable <i>copy</i>
      * ({@code ImmutableList}) whose {@code set} throws {@code UnsupportedOperationException}, whereas this
      * method returns a <i>view</i> of the array - {@code set} writes through to the array and later changes
      * to the array show through the list. The two are not interchangeable.</p>
@@ -909,11 +859,11 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param a the array to be converted to a list. Can be {@code null} or empty.
      * @return a fixed-size list backed by the specified array, or an empty list if the array is {@code null} or empty.
      * @see Arrays#asList(Object...)
-     * @see N#asList(Object...)
-     * @see N#asArray(Object...)
+     * @see N#asList(Object...) N.asList(Object...)
+     * @see N#asArray(Object...) N.asArray(Object...)
      * @see List#of(Object...)
-     * @see N#toList(Object...)
-     * @see N#emptyList()
+     * @see N#toList(Object...) N.toList(Object...)
+     * @see N#emptyList() N.emptyList()
      */
     @SafeVarargs
     @NullSafe
@@ -1066,12 +1016,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * String[] names = Array.of("Alice", "Bob", "Charlie");    // returns String array of names
      * }</pre>
      *
-     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...)}.
+     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...) N.asArray}.
      *
      * @param <T> the type of the elements, which must extend {@code CharSequence}.
      * @param a the input array.
      * @return the same input array, or {@code null} if {@code a} is {@code null}.
-     * @see N#asArray(Object...)
+     * @see N#asArray(Object...) N.asArray(Object...)
      */
     @MayReturnNull
     @SafeVarargs
@@ -1088,12 +1038,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * java.sql.Date[] sqlDates = Array.of(java.sql.Date.valueOf("2025-01-01"));
      * }</pre>
      *
-     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...)}.
+     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...) N.asArray}.
      *
      * @param <T> the type of the elements, which must extend {@code java.util.Date}.
      * @param a the input array.
      * @return the same input array, or {@code null} if {@code a} is {@code null}.
-     * @see N#asArray(Object...)
+     * @see N#asArray(Object...) N.asArray(Object...)
      */
     @MayReturnNull
     @SafeVarargs
@@ -1110,12 +1060,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * GregorianCalendar[] gregorians = Array.of(new GregorianCalendar());
      * }</pre>
      *
-     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...)}.
+     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...) N.asArray}.
      *
      * @param <T> the type of the elements, which must extend {@code java.util.Calendar}.
      * @param a the input array.
      * @return the same input array, or {@code null} if {@code a} is {@code null}.
-     * @see N#asArray(Object...)
+     * @see N#asArray(Object...) N.asArray(Object...)
      */
     @MayReturnNull
     @SafeVarargs
@@ -1132,12 +1082,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Instant[] instants = Array.of(Instant.now(), Instant.now().plusSeconds(3600));
      * }</pre>
      *
-     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...)}.
+     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...) N.asArray}.
      *
      * @param <T> the type of the elements, which must implement {@code java.time.temporal.Temporal}.
      * @param a the input array.
      * @return the same input array, or {@code null} if {@code a} is {@code null}.
-     * @see N#asArray(Object...)
+     * @see N#asArray(Object...) N.asArray(Object...)
      */
     @MayReturnNull
     @SafeVarargs
@@ -1154,12 +1104,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * TimeUnit[] units = Array.of(TimeUnit.SECONDS, TimeUnit.MINUTES, TimeUnit.HOURS);
      * }</pre>
      *
-     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...)}.
+     * <p>For element types not covered by any {@code of(...)} overload (e.g., {@code UUID}, {@code BigDecimal}), use {@link N#asArray(Object...) N.asArray}.
      *
      * @param <T> the type of the elements, which must be an enum type.
      * @param a the input array.
      * @return the same input array, or {@code null} if {@code a} is {@code null}.
-     * @see N#asArray(Object...)
+     * @see N#asArray(Object...) N.asArray(Object...)
      */
     @MayReturnNull
     @SafeVarargs
@@ -1179,14 +1129,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method exists only to disambiguate generic varargs from the many typed {@code of(...)}
      * overloads (for example {@code of(int...)} or {@code of(CharSequence...)}), which is why its name
      * differs from {@code of} by capitalization alone. {@link #ofValues(Object...)} is the same method
-     * under a readable name; both are deprecated, so use {@link N#asArray(Object...)} (or a suitably typed
+     * under a readable name; both are deprecated, so use {@link N#asArray(Object...) N.asArray} (or a suitably typed
      * {@code of(...)} overload) instead of either.
      *
      * @param <T> the type of the elements in the array.
      * @param a the input array.
      * @return the same input array, or {@code null} if {@code a} is {@code null}.
-     * @deprecated replaced by {@link N#asArray(Object...)}.
-     * @see N#asArray(Object...)
+     * @deprecated replaced by {@link N#asArray(Object...) N.asArray}.
+     * @see N#asArray(Object...) N.asArray(Object...)
      */
     @Deprecated
     @MayReturnNull
@@ -1206,13 +1156,13 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *
      * <p>This is the readably named form of the same operation as {@link #oF(Object...)}: a distinct name
      * is needed because a plain {@code of(T...)} would be ambiguous with the typed {@code of(...)}
-     * overloads. Both are deprecated, so use {@link N#asArray(Object...)} instead of either.
+     * overloads. Both are deprecated, so use {@link N#asArray(Object...) N.asArray} instead of either.
      *
      * @param <T> the type of the elements in the array.
      * @param a the input array.
      * @return the same input array, or {@code null} if {@code a} is {@code null}.
-     * @deprecated replaced by {@link N#asArray(Object...)}.
-     * @see N#asArray(Object...)
+     * @deprecated replaced by {@link N#asArray(Object...) N.asArray}.
+     * @see N#asArray(Object...) N.asArray(Object...)
      */
     @Deprecated
     @MayReturnNull
@@ -1432,9 +1382,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
         final int len = (endExclusive - startInclusive) / by + ((endExclusive - startInclusive) % by == 0 ? 0 : 1);
         final char[] a = new char[len];
-        final char byChar = (char) by;
 
-        for (int i = 0; i < len; i++, startInclusive += byChar) {
+        for (int i = 0; i < len; i++, startInclusive += by) {
             a[i] = startInclusive;
         }
 
@@ -1635,8 +1584,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static char[] rangeClosed(char startInclusive, final char endInclusive) {
         if (startInclusive > endInclusive) {
             return N.EMPTY_CHAR_ARRAY;
-        } else if (startInclusive == endInclusive) {
-            return Array.of(startInclusive);
         }
 
         final int range = endInclusive - startInclusive + 1;
@@ -1670,8 +1617,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static byte[] rangeClosed(byte startInclusive, final byte endInclusive) {
         if (startInclusive > endInclusive) {
             return N.EMPTY_BYTE_ARRAY;
-        } else if (startInclusive == endInclusive) {
-            return Array.of(startInclusive);
         }
 
         final int range = endInclusive - startInclusive + 1;
@@ -1705,8 +1650,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static short[] rangeClosed(short startInclusive, final short endInclusive) {
         if (startInclusive > endInclusive) {
             return N.EMPTY_SHORT_ARRAY;
-        } else if (startInclusive == endInclusive) {
-            return Array.of(startInclusive);
         }
 
         final int range = endInclusive - startInclusive + 1;
@@ -1742,8 +1685,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static int[] rangeClosed(int startInclusive, final int endInclusive) throws IllegalArgumentException {
         if (startInclusive > endInclusive) {
             return N.EMPTY_INT_ARRAY;
-        } else if (startInclusive == endInclusive) {
-            return Array.of(startInclusive);
         }
 
         final long size = (long) endInclusive - startInclusive + 1;
@@ -1784,8 +1725,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static long[] rangeClosed(long startInclusive, final long endInclusive) throws IllegalArgumentException {
         if (startInclusive > endInclusive) {
             return N.EMPTY_LONG_ARRAY;
-        } else if (startInclusive == endInclusive) {
-            return Array.of(startInclusive);
         }
 
         final long range = endInclusive - startInclusive + 1;
@@ -1846,9 +1785,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
         final int len = (endInclusive - startInclusive) / by + 1;
         final char[] a = new char[len];
-        final char byChar = (char) by;
 
-        for (int i = 0; i < len; i++, startInclusive += byChar) {
+        for (int i = 0; i < len; i++, startInclusive += by) {
             a[i] = startInclusive;
         }
 
@@ -2105,22 +2043,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @see #repeat(boolean, int)
      */
     public static boolean[] repeat(final boolean[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_BOOLEAN_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final boolean[] ret = new boolean[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final boolean[] ret = new boolean[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2189,22 +2124,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static char[] repeat(final char[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_CHAR_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final char[] ret = new char[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final char[] ret = new char[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2273,22 +2205,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static byte[] repeat(final byte[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_BYTE_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final byte[] ret = new byte[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final byte[] ret = new byte[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2357,22 +2286,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static short[] repeat(final short[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_SHORT_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final short[] ret = new short[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final short[] ret = new short[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2441,22 +2367,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static int[] repeat(final int[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_INT_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final int[] ret = new int[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final int[] ret = new int[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2525,22 +2448,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static long[] repeat(final long[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_LONG_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final long[] ret = new long[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final long[] ret = new long[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2610,22 +2530,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static float[] repeat(final float[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_FLOAT_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final float[] ret = new float[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final float[] ret = new float[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2695,22 +2612,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static double[] repeat(final double[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_DOUBLE_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final double[] ret = new double[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final double[] ret = new double[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2779,22 +2693,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         (a length at or just below {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
      */
     public static String[] repeat(final String[] a, final int n) throws IllegalArgumentException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n);
+        }
+
         N.checkArgNotNegative(n, cs.n);
 
         if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_STRING_ARRAY;
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final String[] ret = new String[repeatedLength(a.length, n)];
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final String[] ret = new String[(int) len];
-
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2820,28 +2731,20 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param element the value to be repeated in the array.
      * @param n the length of the array to be generated.
      * @return an array of type 'T' and length <i>n</i> with all elements set to <i>element</i>.
-     * @throws IllegalArgumentException if <i>element</i> is {@code null} or {@code n} is negative ({@code n} at or
-     *         just below {@code Integer.MAX_VALUE} can still fail with {@link OutOfMemoryError}).
+     * @throws IllegalArgumentException if {@code element} is {@code null}, {@code n} is negative, or
+     *         {@code element} is already a 255-dimensional array. A length at or just below
+     *         {@code Integer.MAX_VALUE} can still fail with {@link OutOfMemoryError}.
      * @deprecated the array's component type is derived from {@code element.getClass()}, so a {@code null}
      *  element is rejected with an {@link IllegalArgumentException}. Prefer {@link Array#repeatNonNull(Object, int)},
      *  which states that requirement in its name, or {@link Array#repeat(Object, int, Class)}, which takes an
      *  explicit element class and therefore accepts a {@code null} element and controls the component type.
      * @see #repeat(Object, int, Class)
      * @see #repeatNonNull(Object, int)
-     * @see N#repeat(Object, int)
+     * @see N#repeat(Object, int) N.repeat(Object, int)
      */
     @Deprecated
     public static <T> T[] repeat(final T element, final int n) throws IllegalArgumentException {
-        N.checkArgNotNull(element, cs.element);
-        N.checkArgNotNegative(n, cs.n);
-
-        final T[] a = N.newArray(element.getClass(), n);
-
-        if (n > 0) {
-            N.fill(a, element);
-        }
-
-        return a;
+        return repeatNonNull(element, n);
     }
 
     /**
@@ -2873,12 +2776,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         but can still fail with {@link OutOfMemoryError}).
      * @throws ArrayStoreException if {@code n > 0} and {@code element} is non-{@code null} and not assignable to {@code elementClass}.
      * @see #repeatNonNull(Object, int)
-     * @see N#repeat(Object, int)
+     * @see N#repeat(Object, int) N.repeat(Object, int)
      */
     public static <T> T[] repeat(final T element, final int n, final Class<? extends T> elementClass) throws IllegalArgumentException, ArrayStoreException {
         N.checkArgNotNegative(n, cs.n);
         N.checkArgNotNull(elementClass, cs.elementClass);
         checkReferenceElementClass(elementClass);
+        if (n > 0 && element != null && !elementClass.isInstance(element)) {
+            throw new ArrayStoreException(element.getClass().getName());
+        }
 
         final T[] a = N.newArray(elementClass, n);
 
@@ -2926,6 +2832,10 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @throws ArrayStoreException if at least one value is copied and it is not assignable to the result array component type.
      */
     public static <T> T[] repeat(final T[] a, final int n, final Class<? extends T> elementClass) throws IllegalArgumentException, ArrayStoreException {
+        if (a != null && a.length == 1) {
+            return repeat(a[0], n, elementClass);
+        }
+
         N.checkArgNotNegative(n, cs.n);
         N.checkArgNotNull(elementClass, cs.elementClass);
         checkReferenceElementClass(elementClass);
@@ -2934,16 +2844,20 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return Array.newInstance(elementClass, 0);
         }
 
-        final int aLen = a.length;
-        final long len = aLen * (long) n;
+        final int length = repeatedLength(a.length, n);
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
+        // A narrower component type can fail even for a one-element input. Check before allocating all copies.
+        if (!elementClass.isAssignableFrom(a.getClass().getComponentType())) {
+            for (final T value : a) {
+                if (value != null && !elementClass.isInstance(value)) {
+                    throw new ArrayStoreException(value.getClass().getName());
+                }
+            }
         }
 
-        final T[] ret = N.newArray(elementClass, (int) len);
+        final T[] ret = N.newArray(elementClass, length);
 
-        fillRepeated(a, aLen, ret, (int) len);
+        fillRepeated(a, a.length, ret, ret.length);
 
         return ret;
     }
@@ -2963,6 +2877,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         }
     }
 
+    private static int repeatedLength(final int length, final int count) {
+        final long len = (long) length * count;
+        if (len > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
+        }
+
+        return (int) len;
+    }
+
     /**
      * Fills {@code ret[0, retLen)} with consecutive copies of {@code a[0, aLen)}.
      *
@@ -2973,18 +2896,21 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param a the source array (non-empty).
      * @param aLen the source length, {@code > 0}.
      * @param ret the destination array, of length {@code retLen}, a multiple of {@code aLen}.
-     * @param retLen the destination length; {@code 0} leaves {@code ret} untouched.
+     * @param retLen the positive destination length.
      */
     private static void fillRepeated(final Object a, final int aLen, final Object ret, final int retLen) {
-        if (retLen == 0) {
-            return;
-        }
-
         System.arraycopy(a, 0, ret, 0, aLen);
+        repeatPrefix(ret, 0, retLen, aLen);
+    }
 
-        for (int filled = aLen; filled < retLen;) {
-            final int count = Math.min(filled, retLen - filled);
-            System.arraycopy(ret, 0, ret, filled, count);
+    // Double a nonempty, initialized prefix using non-overlapping copies. Bounding the increment
+    // by the remaining space truncates the last copy when needed and prevents integer overflow.
+    static void repeatPrefix(final Object array, final int fromIndex, final int toIndex, final int prefixLength) {
+        final int length = toIndex - fromIndex;
+
+        for (int filled = prefixLength; filled < length;) {
+            final int count = Math.min(filled, length - filled);
+            System.arraycopy(array, fromIndex, array, fromIndex + filled, count);
             filled += count;
         }
     }
@@ -3026,10 +2952,11 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param element the value to be repeated in the array; must not be {@code null}
      * @param n the length of the array to be generated. Must be non-negative.
      * @return an array of type 'T' and length <i>n</i> with all elements set to <i>element</i>.
-     * @throws IllegalArgumentException if <i>element</i> is {@code null} or if <i>n</i> is negative ({@code n} at or
-     *         just below {@code Integer.MAX_VALUE} can still fail with {@link OutOfMemoryError}).
+     * @throws IllegalArgumentException if {@code element} is {@code null}, {@code n} is negative, or
+     *         {@code element} is already a 255-dimensional array. A length at or just below
+     *         {@code Integer.MAX_VALUE} can still fail with {@link OutOfMemoryError}.
      * @see #repeat(Object, int, Class)
-     * @see N#repeat(Object, int)
+     * @see N#repeat(Object, int) N.repeat(Object, int)
      */
     public static <T> T[] repeatNonNull(final T element, final int n) throws IllegalArgumentException {
         N.checkArgNotNull(element, cs.element);
@@ -3072,7 +2999,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
     @Beta
     public static int[] random(final int length) throws IllegalArgumentException {
         N.checkArgNotNegative(length, cs.length);
+        return randomInts(length);
+    }
 
+    // IntList shares these generators but relies on allocation to reject negative lengths
+    // with NegativeArraySizeException. Keep the public Array length checks separate.
+    static int[] randomInts(final int length) {
         final int[] a = new int[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
@@ -3086,9 +3018,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Generates an array of random integers within the specified range.
      *
-     * <p>Each element in the returned array is a random integer in the range [startInclusive, endExclusive).
-     * The whole {@code int} range is supported, including {@code random(Integer.MIN_VALUE, Integer.MAX_VALUE, len)},
-     * whose span does not fit in an {@code int}.</p>
+     * <p>Each element is in {@code [startInclusive, endExclusive)}. A range containing only one
+     * integer yields copies of that integer without drawing any random values. The span can exceed
+     * {@link Integer#MAX_VALUE}, as in {@code random(Integer.MIN_VALUE, Integer.MAX_VALUE, len)}.</p>
      *
      * <p><b>Source of randomness:</b> see {@link #random(int)} - values come from
      * {@link ThreadLocalRandom#current()} and are <b>not</b> cryptographically secure; use
@@ -3119,10 +3051,22 @@ public abstract sealed class Array permits Array.ArrayUtil {
         }
 
         N.checkArgNotNegative(length, cs.length);
+        return randomInts(startInclusive, endExclusive, length);
+    }
 
+    static int[] randomInts(final int startInclusive, final int endExclusive, final int length) {
         final int[] a = new int[length];
+        final long mod = (long) endExclusive - startInclusive;
+
+        if (mod == 1) {
+            if (startInclusive != 0) {
+                Arrays.fill(a, startInclusive);
+            }
+
+            return a;
+        }
+
         final ThreadLocalRandom random = ThreadLocalRandom.current();
-        final long mod = (long) endExclusive - (long) startInclusive;
 
         // <=, not <: a span of exactly Integer.MAX_VALUE is a legal nextInt(bound) argument, so only a span
         // that genuinely overflows an int needs the slower nextLong path.
@@ -4366,49 +4310,30 @@ public abstract sealed class Array permits Array.ArrayUtil {
     }
 
     /**
-     * Concatenates two two-dimensional arrays of generic type T element-wise by combining their corresponding row elements.
+     * Combines two arrays row by row. At index {@code i}, the result contains the elements of
+     * {@code a[i]} followed by those of {@code b[i]}. To append whole rows instead, use
+     * {@link N#concat(Object[], Object[])}.
      *
-     * <p><b>Note:</b> this differs from the one-dimensional {@link N#concat(Object[], Object[])}, which appends
-     * {@code b} after {@code a}. This method does <i>not</i> append the rows of {@code b} after the rows of
-     * {@code a}; it merges the two arrays row-by-row instead ({@code result[i] = N.concat(a[i], b[i])}).
-     *
-     * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
-     * The resulting array's length equals the maximum length of the two input arrays. For each row index:
+     * <p>The result has as many rows as the longer input. A missing row counts as {@code null}.
      * <ul>
-     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a non-{@code null} row at that index, the result row is {@code null}</li>
+     *   <li>Two non-null rows are concatenated.</li>
+     *   <li>One non-null row is copied.</li>
+     *   <li>Two {@code null} rows yield a {@code null} row.</li>
      * </ul>
      *
-     * <p><b>Deliberate divergence from the primitive overloads.</b> {@link #concat(int[][], int[][])} and its
-     * siblings normalise a {@code null} row to an empty row, so their result never contains {@code null}. This
-     * method propagates {@code null} instead, consistently on every path, so that a result row is {@code null}
-     * exactly when both input rows are {@code null} - matching {@link N#concat(Object[], Object[])}, which
-     * returns {@code null} for two {@code null} rows, and matching the top-level rule that
-     * {@code concat2D(null, null)} is {@code null} rather than an empty array. Iterate the result
-     * with a {@code null} check, or use {@link N#nullToEmpty(Object[], Class)} per row, passing the row's
-     * array class (e.g. {@code String[].class}).
+     * <p>The primitive overloads, such as {@link #concat(int[][], int[][])}, always return non-null rows.
+     * To treat a {@code null} result row as empty, pass it and its array class (for example,
+     * {@code String[].class}) to {@link N#nullToEmpty(Object[], Class) N.nullToEmpty}.
      *
-     * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
-     * which will be handled gracefully. Every array dimension is copied; the elements themselves are shared.
+     * <p>The result has the runtime type of {@code a}, even if {@code a} is empty. If {@code a}
+     * is {@code null}, the result takes its type from {@code b}. Two {@code null} arguments
+     * supply no component type and yield {@code null}.
      *
-     * <p><b>Result component type:</b> the returned array's runtime component type is always {@code a}'s, whatever
-     * {@code a}'s length - it falls back to {@code b}'s only when {@code a} itself is {@code null}. This is the rule
-     * {@link N#concat(Object[], Object[])} applies one dimension down, so a row of {@code b} that is not assignable
-     * to {@code a}'s type raises an {@link ArrayStoreException} regardless of whether {@code a} happens to be empty.
-     *
-     * <p><b>Why two {@code null}s give {@code null}:</b> unlike the primitive overloads such as
-     * {@link #concat(boolean[][], boolean[][])} — which return an empty array for two {@code null}s because
-     * their component type is fixed by the signature — the runtime component type of {@code T[][]} is only
-     * recoverable from an actual argument, so with both {@code null} there is nothing to allocate and
-     * {@code null} is returned instead.
-     *
-     * <p><b>Why the name carries a {@code 2D} suffix:</b> to read as a pair with {@link #concat3D(Object[][][], Object[][][])}
-     * and to keep the dimension visible at the call site. It is <i>not</i> forced by overload resolution:
-     * {@code concat(T[][], T[][])} and {@code concat(T[][][], T[][][])} would coexist without ambiguity, because
-     * a three-dimensional argument matches both and the three-dimensional one is the more specific
-     * ({@code T[][][]} is a {@code S[][]} with {@code S = T[]}). Note that an uncast {@code Array.concat(null, null)}
-     * is already ambiguous among the primitive overloads regardless.
+     * <p>Each non-null row has the result array's component type. Nonempty rows are copied,
+     * and the elements retain their identity. For example, an {@code Integer[]} row of a
+     * {@code Number[][]} can be combined with a {@code Double[]} row to produce a {@code Number[]}.
+     * An {@code Integer[][]} result can accept a {@code Number[]} row if every element is
+     * an {@code Integer} or {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4444,18 +4369,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param <T> the component type of the elements in the arrays.
-     * @param a the first two-dimensional array to concatenate. Can be {@code null} or empty, in which case the result is a
-     *           row-wise copy of {@code b} (or, when {@code b} is {@code null} too, an empty array if {@code a} is
-     *           non-{@code null} and {@code null} if it is not). Note that a non-{@code null}
-     *           {@code a} still dictates the result's runtime component type even when it is empty.
-     * @param b the second two-dimensional array to concatenate. Can be {@code null} or empty, in which case the result is a
-     *           row-wise copy of {@code a}.
-     * @return a new two-dimensional array containing the element-wise concatenation of the input arrays. The length equals max(a.length, b.length).
-     *         Each row in the result is the concatenation of the corresponding rows from {@code a} and {@code b}.
-     *         Returns {@code null} only when both {@code a} and {@code b} are {@code null}.
+     * @param a the first array, possibly {@code null} or empty.
+     * @param b the second array, possibly {@code null} or empty.
+     * @return a new two-dimensional array of the combined rows, or {@code null} if both inputs are {@code null}.
      * @throws IllegalArgumentException if the combined length of a corresponding row pair exceeds
      *         {@code Integer.MAX_VALUE}
-     * @throws ArrayStoreException if an element copied from {@code a} or {@code b} is incompatible with the runtime element component type of the winning outer array.
+     * @throws ArrayStoreException if a copied element is incompatible with the result's runtime element type.
      *
      * @see N#concat(Object[], Object[])
      * @see #concat3D(Object[][][], Object[][][])
@@ -4515,35 +4434,23 @@ public abstract sealed class Array permits Array.ArrayUtil {
     }
 
     /**
-     * Concatenates two three-dimensional arrays of generic type T element-wise by combining their corresponding two-dimensional layer elements.
+     * Combines corresponding layers by concatenating their rows as in {@link #concat2D(Object[][], Object[][])}.
+     * To append whole layers instead, use {@link N#concat(Object[], Object[])}.
      *
-     * <p><b>Note:</b> this differs from the one-dimensional {@link N#concat(Object[], Object[])}, which appends
-     * {@code b} after {@code a}. This method does <i>not</i> append the layers of {@code b} after the layers of
-     * {@code a}; it merges the two arrays layer-by-layer instead ({@code result[i] = Array.concat2D(a[i], b[i])}).
-     *
-     * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
-     * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
+     * <p>The result has as many layers as the longer input. A missing layer counts as {@code null}.
      * <ul>
-     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat2D method</li>
-     *   <li>If only one array has a non-{@code null} layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is {@code null}</li>
+     *   <li>If both layers are non-{@code null}, their corresponding rows are combined.</li>
+     *   <li>One non-null layer is copied.</li>
+     *   <li>Two {@code null} layers yield a {@code null} layer.</li>
      * </ul>
      *
-     * <p><b>Deliberate divergence from the primitive overloads.</b> {@link #concat(int[][][], int[][][])} and its
-     * siblings normalise a {@code null} layer to an empty layer, so their result never contains {@code null}.
-     * This method propagates {@code null} instead, consistently on every path, for the reason given on
-     * {@link #concat2D(Object[][], Object[][])}.
+     * <p>The primitive overloads, such as {@link #concat(int[][][], int[][][])}, always return non-null
+     * layers and rows.
      *
-     * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
-     * which will be handled gracefully. Every array dimension is copied; the elements themselves are shared.
-     *
-     * <p><b>Result component type:</b> as on {@link #concat2D(Object[][], Object[][])}, the returned array's runtime
-     * component type is always {@code a}'s, whatever {@code a}'s length - it falls back to {@code b}'s only when
-     * {@code a} itself is {@code null}.
-     *
-     * <p>See {@link #concat2D(Object[][], Object[][])} for why this family is named {@code concat2D}/{@code concat3D}
-     * rather than {@code concat}, and why two {@code null} arguments yield {@code null} here while the primitive
-     * overloads yield an empty array.
+     * <p>The result has the runtime type of {@code a}, even if {@code a} is empty. If {@code a}
+     * is {@code null}, the result takes its type from {@code b}. The outer array determines the
+     * types of all new layers and rows, even when individual input layers or rows have narrower
+     * component types. The elements themselves are shared.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4575,18 +4482,12 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param <T> the component type of the elements in the arrays.
-     * @param a the first three-dimensional array to concatenate. Can be {@code null} or empty, in which case the result is a
-     *           layer-wise copy of {@code b} (or, when {@code b} is {@code null} too, an empty array if {@code a} is
-     *           non-{@code null} and {@code null} if it is not). Note that a non-{@code null}
-     *           {@code a} still dictates the result's runtime component type even when it is empty.
-     * @param b the second three-dimensional array to concatenate. Can be {@code null} or empty, in which case the result is a
-     *           layer-wise copy of {@code a}.
-     * @return a new three-dimensional array containing the element-wise concatenation of the input arrays. The length equals max(a.length, b.length).
-     *         Each two-dimensional layer in the result is the concatenation of the corresponding layers from {@code a} and {@code b}.
-     *         Returns {@code null} only when both {@code a} and {@code b} are {@code null}.
+     * @param a the first array, possibly {@code null} or empty.
+     * @param b the second array, possibly {@code null} or empty.
+     * @return a new three-dimensional array of the combined layers, or {@code null} if both inputs are {@code null}.
      * @throws IllegalArgumentException if the combined length of a corresponding row pair (inside
      *         corresponding layers) exceeds {@code Integer.MAX_VALUE}
-     * @throws ArrayStoreException if an element copied from {@code a} or {@code b} is incompatible with the runtime element component type of the winning outer array.
+     * @throws ArrayStoreException if a copied element is incompatible with the result's runtime element type.
      *
      * @see N#concat(Object[], Object[])
      * @see #concat2D(Object[][], Object[][])
@@ -4659,8 +4560,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Boolean[] box(final boolean[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -4725,8 +4624,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Character[] box(final char[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -4791,8 +4688,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Byte[] box(final byte[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -4857,8 +4752,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Short[] box(final short[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -4923,8 +4816,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Integer[] box(final int[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -4989,8 +4880,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Long[] box(final long[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -5055,8 +4944,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Float[] box(final float[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -5121,8 +5008,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static Double[] box(final double[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -5688,8 +5573,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static boolean[] unbox(final Boolean[] a, final int fromIndex, final int toIndex, final boolean valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -5785,8 +5668,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static char[] unbox(final Character[] a, final int fromIndex, final int toIndex, final char valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -5880,8 +5761,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static byte[] unbox(final Byte[] a, final int fromIndex, final int toIndex, final byte valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -5975,8 +5854,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static short[] unbox(final Short[] a, final int fromIndex, final int toIndex, final short valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -6069,8 +5946,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static int[] unbox(final Integer[] a, final int fromIndex, final int toIndex, final int valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -6163,8 +6038,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static long[] unbox(final Long[] a, final int fromIndex, final int toIndex, final long valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -6260,8 +6133,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static float[] unbox(final Float[] a, final int fromIndex, final int toIndex, final float valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -6354,8 +6225,6 @@ public abstract sealed class Array permits Array.ArrayUtil {
      */
     @MayReturnNull
     public static double[] unbox(final Double[] a, final int fromIndex, final int toIndex, final double valueForNull) throws IndexOutOfBoundsException {
-        // Null check before bounds check, per the @return doc ("null if input is null").
-        // Otherwise N.checkFromToIndex(0, X>0, 0) throws IndexOutOfBoundsException for null arrays.
         if (a == null) {
             return null;
         }
@@ -7244,7 +7113,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7277,10 +7146,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new boolean[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new boolean[0][];
@@ -7289,7 +7156,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
         final boolean[][] c = new boolean[cols][];
 
         // Tall matrices stream each input row once into cols sequential output streams;
-        // wide/square matrices stream rows input rows once into freshly allocated output rows.
+        // wide and square matrices fill one output row at a time.
         if (rows > cols) {
             for (int i = 0; i < cols; i++) {
                 c[i] = new boolean[rows];
@@ -7320,7 +7187,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7350,10 +7217,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new char[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new char[0][];
@@ -7391,7 +7256,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7421,10 +7286,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new byte[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new byte[0][];
@@ -7462,7 +7325,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7491,10 +7354,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new short[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new short[0][];
@@ -7532,7 +7393,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7561,10 +7422,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new int[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new int[0][];
@@ -7602,7 +7461,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7631,10 +7490,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new long[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new long[0][];
@@ -7672,7 +7529,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7701,10 +7558,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new float[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new float[0][];
@@ -7742,7 +7597,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7771,10 +7626,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return new double[0][];
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
 
         if (cols == 0) {
             return new double[0][];
@@ -7812,7 +7665,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     /**
      * Transposes the input two-dimensional array.
      *
-     * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
+     * <p>The element at {@code [i][j]} moves to {@code [j][i]}.
      * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
      * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
      * {@code m == 0} or {@code n == 0}.
@@ -7847,10 +7700,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return a.clone();
         }
 
-        checkIfMatrixArray(a);
-
         final int rows = a.length;
-        final int cols = a[0].length;
+        final int cols = columnCount(a);
         final Class<?> rowType = a.getClass().getComponentType();
 
         if (cols == 0) {
@@ -7889,193 +7740,25 @@ public abstract sealed class Array permits Array.ArrayUtil {
         return c;
     }
 
-    private static void checkIfMatrixArray(final boolean[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final boolean[] row = a[i];
-
+    // Every matrix is an Object[] at the outer level, including matrices with primitive rows.
+    private static int columnCount(final Object[] matrix) {
+        int cols = 0;
+        for (int i = 0; i < matrix.length; i++) {
+            final Object row = matrix[i];
             if (row == null) {
                 throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
             }
 
-            if (row.length != cols) {
+            final int length = java.lang.reflect.Array.getLength(row);
+            if (i == 0) {
+                cols = length;
+            } else if (length != cols) {
                 throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + length + ", but index 0 has length " + cols);
             }
         }
-    }
 
-    private static void checkIfMatrixArray(final char[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final char[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
-    }
-
-    private static void checkIfMatrixArray(final byte[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final byte[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
-    }
-
-    private static void checkIfMatrixArray(final short[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final short[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
-    }
-
-    private static void checkIfMatrixArray(final int[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final int[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
-    }
-
-    private static void checkIfMatrixArray(final long[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final long[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
-    }
-
-    private static void checkIfMatrixArray(final float[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final float[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
-    }
-
-    private static void checkIfMatrixArray(final double[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final double[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
-    }
-
-    private static void checkIfMatrixArray(final Object[][] a) throws IllegalArgumentException {
-        if (a[0] == null) {
-            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
-        }
-
-        final int cols = a[0].length;
-
-        for (int i = 1, len = a.length; i < len; i++) {
-            final Object[] row = a[i];
-
-            if (row == null) {
-                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
-            }
-
-            if (row.length != cols) {
-                throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
-            }
-        }
+        return cols;
     }
 
     /**

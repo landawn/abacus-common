@@ -452,12 +452,13 @@ public final class Traverser<T> {
      * method), allowing for efficient operations:
      *
      * <pre>{@code
-     * // Find the first node matching a condition
-     * // Assuming: TreeNode root; boolean meetsCondition(TreeNode node);
-     * Traverser<TreeNode> traverser = Traverser.forTree(TreeNode::getChildren);
-     * Optional<TreeNode> found = traverser.depthFirstPreOrder(root)
-     *     .filter(node -> meetsCondition(node))
-     *     .findFirst();
+     * record TreeNode(String name, java.util.List<TreeNode> children) {}
+     * TreeNode leaf = new TreeNode("leaf", java.util.List.of());
+     * TreeNode root = new TreeNode("root", java.util.List.of(leaf));
+     * Traverser<TreeNode> traverser = Traverser.forTree(TreeNode::children);
+     * com.landawn.abacus.util.u.Optional<TreeNode> found = traverser.depthFirstPreOrder(root)
+     *     .filter(node -> node.children().isEmpty())
+     *     .findFirst();   // contains leaf
      * }</pre>
      *
      * <p>See <a href="https://en.wikipedia.org/wiki/Depth-first_search">Wikipedia</a> for more info.

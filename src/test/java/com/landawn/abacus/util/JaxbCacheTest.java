@@ -11,7 +11,6 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.StringReader;
 import java.io.StringWriter;
-import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -30,15 +29,24 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
+import javax.xml.parsers.SAXParserFactory;
 import javax.xml.transform.sax.SAXSource;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.xml.sax.ContentHandler;
+import org.xml.sax.ErrorHandler;
 import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
+import org.xml.sax.XMLReader;
+import org.xml.sax.helpers.AttributesImpl;
+import org.xml.sax.helpers.DefaultHandler;
+import org.xml.sax.helpers.XMLFilterImpl;
 
 import com.landawn.abacus.TestBase;
 
@@ -55,6 +63,122 @@ import jakarta.xml.bind.annotation.XmlRootElement;
 public class JaxbCacheTest extends TestBase {
     @TempDir
     Path temp;
+
+    @Test
+    void ordinaryModelsRestoreTheReaderTheyActuallyUse() throws Exception {
+        final JaxbBinding binding = JaxbBinding.of(StableBean.class);
+        final var factory = SAXParserFactory.newDefaultNSInstance();
+        final XMLReader first = factory.newSAXParser().getXMLReader();
+        final XMLReader other = factory.newSAXParser().getXMLReader();
+        final DefaultHandler original = new DefaultHandler();
+        first.setContentHandler(original);
+        other.setContentHandler(original);
+        final AtomicInteger reads = new AtomicInteger();
+        final SAXSource source = new SAXSource(new InputSource(new StringReader("<stableBean/>"))) {
+            @Override
+            public XMLReader getXMLReader() {
+                return reads.getAndIncrement() == 0 ? first : other;
+            }
+        };
+
+        assertInstanceOf(StableBean.class, binding.unmarshal(source));
+        assertSame(original, first.getContentHandler());
+        assertSame(original, other.getContentHandler());
+        assertEquals(1, reads.get());
+    }
+
+    @Test
+    void handlerRestorationPreservesUndeclaredReaderFailures() {
+        final Throwable failure = new Throwable("reader stopped");
+        final IllegalStateException content = new IllegalStateException("content");
+        final IllegalStateException error = new IllegalStateException("error");
+        final FailingHandlers reader = new FailingHandlers(failure, content, error);
+        final JaxbBinding binding = JaxbBinding.of(StableBean.class);
+
+        assertSame(failure, assertThrows(Throwable.class, () -> binding.unmarshal(reader.source())));
+        assertEquals(List.of(content, error), List.of(failure.getSuppressed()));
+        reader.checkRestored();
+    }
+
+    @Test
+    void readerRestorationAttemptsBothHandlersAndPreservesTheFirstFailure() {
+        final IllegalStateException parse = new IllegalStateException("parse");
+        final IllegalStateException content = new IllegalStateException("restore content");
+        final IllegalStateException error = new IllegalStateException("restore error");
+        final JaxbBinding binding = JaxbBinding.of(StableBean.class);
+        final FailingHandlers broken = new FailingHandlers(parse, content, error);
+        assertSame(parse, assertThrows(IllegalStateException.class, () -> binding.unmarshal(broken.source())));
+        assertEquals(List.of(content, error), List.of(parse.getSuppressed()));
+        broken.checkRestored();
+
+        final FailingHandlers success = new FailingHandlers(null, content, error);
+        assertSame(content, assertThrows(IllegalStateException.class, () -> binding.unmarshal(success.source())));
+        assertEquals(List.of(error), List.of(content.getSuppressed()));
+        success.checkRestored();
+
+        final IllegalStateException shared = new IllegalStateException("shared");
+        final FailingHandlers repeated = new FailingHandlers(shared, shared, shared);
+        assertSame(shared, assertThrows(IllegalStateException.class, () -> binding.unmarshal(repeated.source())));
+        assertEquals(0, shared.getSuppressed().length);
+        repeated.checkRestored();
+    }
+
+    private static final class FailingHandlers extends XMLFilterImpl {
+        private final DefaultHandler original = new DefaultHandler();
+        private final Throwable parse;
+        private final RuntimeException content;
+        private final RuntimeException error;
+
+        private FailingHandlers(final Throwable parse, final RuntimeException content, final RuntimeException error) {
+            this.parse = parse;
+            this.content = content;
+            this.error = error;
+            super.setContentHandler(original);
+            super.setErrorHandler(original);
+        }
+
+        private SAXSource source() {
+            return new SAXSource(this, new InputSource(new StringReader("<stableBean/>")));
+        }
+
+        private void checkRestored() {
+            assertSame(original, getContentHandler());
+            assertSame(original, getErrorHandler());
+        }
+
+        @Override
+        public void parse(final InputSource source) throws SAXException {
+            if (parse != null) {
+                FailingHandlers.<RuntimeException> raise(parse);
+            }
+
+            getContentHandler().startDocument();
+            getContentHandler().startElement("", "stableBean", "stableBean", new AttributesImpl());
+            getContentHandler().endElement("", "stableBean", "stableBean");
+            getContentHandler().endDocument();
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <E extends Throwable> void raise(final Throwable failure) throws E {
+            throw (E) failure;
+        }
+
+        @Override
+        public void setContentHandler(final ContentHandler handler) {
+            super.setContentHandler(handler);
+            if (handler == original) {
+                throw content;
+            }
+        }
+
+        @Override
+        public void setErrorHandler(final ErrorHandler handler) {
+            super.setErrorHandler(handler);
+            if (handler == original) {
+                throw error;
+            }
+        }
+    }
 
     @Test
     void identicalPathsUseTheirOwnLoaderEvenWhenLoadersCompareEqual() throws Exception {
@@ -90,16 +214,16 @@ public class JaxbCacheTest extends TestBase {
         try (EqualLoader first = new EqualLoader(fixture);
              EqualLoader second = new EqualLoader(fixture)) {
             Thread.currentThread().setContextClassLoader(first);
-            JAXBContext path = context("reviewjaxb");
-            JAXBContext type = context(StableBean.class);
-            assertSame(path, context("reviewjaxb"));
-            assertSame(type, context(StableBean.class));
+            JAXBContext path = XmlUtil.Jaxb.context("reviewjaxb");
+            JAXBContext type = XmlUtil.Jaxb.context(StableBean.class);
+            assertSame(path, XmlUtil.Jaxb.context("reviewjaxb"));
+            assertSame(type, XmlUtil.Jaxb.context(StableBean.class));
             Thread.currentThread().setContextClassLoader(second);
-            assertNotSame(path, context("reviewjaxb"));
-            assertNotSame(type, context(StableBean.class));
+            assertNotSame(path, XmlUtil.Jaxb.context("reviewjaxb"));
+            assertNotSame(type, XmlUtil.Jaxb.context(StableBean.class));
             Thread.currentThread().setContextClassLoader(null);
-            JAXBContext nullLoader = context(StableBean.class);
-            assertSame(nullLoader, context(StableBean.class));
+            JAXBContext nullLoader = XmlUtil.Jaxb.context(StableBean.class);
+            assertSame(nullLoader, XmlUtil.Jaxb.context(StableBean.class));
             assertNotSame(type, nullLoader);
         } finally {
             Thread.currentThread().setContextClassLoader(original);
@@ -125,7 +249,7 @@ public class JaxbCacheTest extends TestBase {
                         try {
                             Thread.currentThread().setContextClassLoader(loader);
                             assertTrue(start.await(10, TimeUnit.SECONDS));
-                            return context("reviewjaxb");
+                            return XmlUtil.Jaxb.context("reviewjaxb");
                         } finally {
                             Thread.currentThread().setContextClassLoader(original);
                         }
@@ -411,13 +535,6 @@ public class JaxbCacheTest extends TestBase {
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-classpath", classpath, "-d", temp.toString(), source.toString()));
         Files.writeString(temp.resolve("reviewjaxb/jaxb.index"), "Person\n", StandardCharsets.UTF_8);
         return temp.toUri().toURL();
-    }
-
-    // Identity observation holds a context strongly while asserting opportunistic cache reuse.
-    private static JAXBContext context(Object binding) throws Exception {
-        Method method = XmlUtil.class.getDeclaredMethod("jaxbContext", binding instanceof String ? String.class : Class.class);
-        method.setAccessible(true);
-        return (JAXBContext) method.invoke(null, binding);
     }
 
     @XmlRootElement

@@ -188,7 +188,10 @@ public interface Pool extends Serializable, AutoCloseable {
      * {@link #isClosed()} and repeated {@code close()} calls remain available.
      * A closed pool cannot be reopened.
      *
-     * <p>This method is idempotent - calling it multiple times has no additional effect.
+     * <p>This method is idempotent. In the generic implementations concurrent callers wait for
+     * the initiating call's {@link Poolable.Caller#CLOSE CLOSE} callbacks to finish. A close
+     * invoked from such a callback returns immediately if the target pool is already closing.
+     * This allows two pools to release each other without waiting on each other's callbacks.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

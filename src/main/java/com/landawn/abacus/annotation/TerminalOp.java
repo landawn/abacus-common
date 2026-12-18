@@ -22,8 +22,7 @@ import java.lang.annotation.Target;
 
 /**
  * Marks a method as a terminal operation in stream-like or pipeline processing.
- * Terminal operations consume the stream or pipeline and produce a final result,
- * triggering the execution of any pending intermediate operations.
+ * A terminal operation ends a pipeline and computes a result or performs a side effect.
  *
  * <p>Within abacus this annotation is applied across the pipeline APIs —
  * {@code com.landawn.abacus.util.Seq}, the various {@code *Stream} classes,
@@ -39,7 +38,7 @@ import java.lang.annotation.Target;
  *   <li>Consume enough of the stream to produce a final result; short-circuiting operations may
  *       stop before the source is exhausted.</li>
  *   <li>Produce a final result or side effect.</li>
- *   <li>Trigger execution of all pending lazy intermediate operations.</li>
+ *   <li>Evaluate intermediate stages as needed to obtain the result.</li>
  *   <li>Cannot be chained with further stream operations.</li>
  * </ul>
  *
@@ -49,7 +48,7 @@ import java.lang.annotation.Target;
  *       documented short-circuit behavior.</li>
  *   <li><b>Stream consumption:</b> Close and render the stream unusable after execution.</li>
  *   <li><b>Result production:</b> Return a value or collection, or perform side effects.</li>
- *   <li><b>Pipeline execution:</b> Trigger all pending intermediate operations in the pipeline.</li>
+ *   <li><b>Pipeline execution:</b> A result such as a known size may be available without calling a mapper.</li>
  * </ul>
  *
  * <p><b>Common terminal operations include:</b></p>
@@ -66,34 +65,19 @@ import java.lang.annotation.Target;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * public class StreamProcessor<T> {
- *     @TerminalOp
- *     public List<T> collect() {
- *         // Consumes entire stream and returns result
- *         List<T> result = new ArrayList<>();
- *         this.forEach(result::add);
- *         return result;
- *     }
- *
+ * public record StreamProcessor<T>(java.util.stream.Stream<T> source) {
  *     @TerminalOp
  *     public long count() {
- *         // Terminal operation that counts elements
- *         return this.reduce(0L, (count, element) -> count + 1, Long::sum);
- *     }
- *
- *     @TerminalOp
- *     public void forEach(Consumer<T> action) {
- *         // Side-effecting terminal operation
- *         for (T element : this) {
- *             action.accept(element);
+ *         try (source) {
+ *             return source.count();
  *         }
  *     }
  *
  *     @TerminalOp
- *     public Optional<T> findFirst() {
- *         // Short-circuiting terminal operation
- *         Iterator<T> iterator = this.iterator();
- *         return iterator.hasNext() ? Optional.of(iterator.next()) : Optional.empty();
+ *     public java.util.Optional<T> findFirst() {
+ *         try (source) {
+ *             return source.findFirst();
+ *         }
  *     }
  * }
  * }</pre>

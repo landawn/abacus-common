@@ -36,13 +36,13 @@ import com.landawn.abacus.util.Password;
  * <p>When setting password values via {@link #set(PreparedStatement, int, String)} or
  * {@link #set(CallableStatement, String, String)}, the input plain-text password is hashed before
  * being bound to the statement. Reads via {@link #get(ResultSet, int)} or
- * {@link #get(ResultSet, String)} return the stored hashed value as-is; because hashing is one-way,
- * there is no {@code stringOf}/{@code valueOf} round-trip that recovers the original plain-text password.</p>
+ * {@link #get(ResultSet, String)} return the stored digest as-is. The inherited
+ * {@link #stringOf(String)} and {@link #valueOf(String)} methods return their input unchanged.
+ * They provide no protection for plain text passed to a serializer or logger.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Storing a password (automatically hashed before being bound)
- * String plainPassword = "mySecretPassword";
+ * // Binding a value for a legacy column
  * Type<String> passwordType = TypeFactory.getType("Password");
  * try (PreparedStatement insertStmt = conn.prepareStatement("INSERT INTO users (username, password) VALUES (?, ?)")) {
  *     insertStmt.setString(1, "john");
@@ -104,34 +104,16 @@ public class PasswordType extends AbstractStringType {
         return password.getAlgorithm();
     }
 
-    /**
-     * Retrieves a password value from a ResultSet at the specified column index.
-     * The password is returned as-is from the database (typically the previously stored hashed form).
-     *
-     * @param rs the ResultSet to read from
-     * @param columnIndex the column index (1-based)
-     * @return the password string from the database, or {@code null} if the column value is SQL {@code NULL}
-     * @throws NullPointerException if {@code rs} is {@code null}.
-     * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
-     */
+    /** Reads the stored text without applying the digest again. */
     @Override
     public String get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getString(columnIndex);
+        return super.get(rs, columnIndex);
     }
 
-    /**
-     * Retrieves a password value from a ResultSet using the specified column label.
-     * The password is returned as-is from the database (typically the previously stored hashed form).
-     *
-     * @param rs the ResultSet to read from
-     * @param columnName the column label/name
-     * @return the password string from the database, or {@code null} if the column value is SQL {@code NULL}
-     * @throws NullPointerException if {@code rs} is {@code null}.
-     * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
-     */
+    /** Reads the stored text without applying the digest again. */
     @Override
     public String get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getString(columnName);
+        return super.get(rs, columnName);
     }
 
     /**

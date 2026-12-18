@@ -12,8 +12,10 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.ConcurrentModificationException;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -207,16 +209,20 @@ public class ReviewActionsUtilTest extends TestBase {
                 events.add("complete");
             }
         });
-        CompletableFuture<Void> delivery = CompletableFuture.runAsync(() -> observer.dispatcher.onNext(1));
-        try {
-            assertTrue(entered.await(5, TimeUnit.SECONDS));
-            CompletableFuture.runAsync(observer.dispatcher::onComplete).get(2, TimeUnit.SECONDS);
-            observer.dispatcher.onNext(2);
-            assertEquals(List.of("next"), events);
-        } finally {
-            release.countDown();
+        // A one-worker common pool would queue onComplete behind the deliberately blocked onNext.
+        try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+            Future<?> delivery = workers.submit(() -> observer.dispatcher.onNext(1));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                workers.submit(observer.dispatcher::onComplete).get(2, TimeUnit.SECONDS);
+                observer.dispatcher.onNext(2);
+                assertEquals(List.of("next"), events);
+            } finally {
+                release.countDown();
+            }
+            delivery.get(5, TimeUnit.SECONDS);
         }
-        delivery.get(5, TimeUnit.SECONDS);
+
         observer.dispatcher.onComplete();
         assertEquals(List.of("next", "returned", "complete"), events);
     }

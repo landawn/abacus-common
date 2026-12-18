@@ -580,6 +580,36 @@ public class MultisetUpdateTest extends MultisetTestSupport {
     }
 
     @Test
+    public void mixedUpdatesStayAtomicAcrossThousandsOfChanges() {
+        final Multiset<Integer> values = new Multiset<>(LinkedHashMap.class);
+        final int size = 4_097;
+
+        for (int i = 0; i < size; i++) {
+            values.add(i, i + 1);
+        }
+
+        assertThrows(IllegalStateException.class, () -> values.updateAllOccurrences((key, count) -> {
+            if (key == size - 1) {
+                throw new IllegalStateException("last callback");
+            }
+
+            return key % 5 == 0 ? null : count + 1;
+        }));
+
+        assertEquals(size, values.countOfDistinctElements());
+        values.updateAllOccurrences((key, count) -> {
+            assertEquals(key + 1, count);
+            assertEquals(1, values.getCount(0));
+            assertEquals(2, values.getCount(1));
+            return key % 5 == 0 ? null : key % 3 == 0 ? count : count + 1;
+        });
+
+        for (int i = 0; i < size; i++) {
+            assertEquals(i % 5 == 0 ? 0 : i % 3 == 0 ? i + 1 : i + 2, values.getCount(i));
+        }
+    }
+
+    @Test
     public void testC343_updateAllOccurrencesAppliesUpdatesAndRemovals() {
         final Multiset<String> ms = new Multiset<>();
         ms.add("a", 1);

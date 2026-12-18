@@ -18,8 +18,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
  * A shallowly immutable container that pairs a key with a value, where equality and hashing
- * of a direct {@code Keyed} are based solely on the key. This design provides significant performance
- * improvements in collections by avoiding expensive value comparisons.
+ * of a direct {@code Keyed} are based solely on the key.
  *
  * <p>More precisely, a direct {@code Keyed} instance is equal only to another instance of the <i>exact</i>
  * same runtime class with an equal key. A permitted subclass may add further equality state: {@link IndexedKeyed}
@@ -27,17 +26,12 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * {@code Keyed} and an {@code IndexedKeyed} never compare equal to each other, so the two can coexist in one
  * hash-based collection without breaking symmetry.</p>
  *
- * <p>It's designed for performance improvement by only hashing and comparing the {@code key} in
- * the {@code hashCode} and {@code equals} methods. This makes it ideal for scenarios where you need
- * to store key-value pairs in sets or as map keys, but only want to consider the
- * key for uniqueness.</p>
- *
  * <p>The key and value references never change, but this class does not copy or freeze the
  * referenced objects. In particular, a mutable key must not be changed in a way that affects
  * {@code equals} or {@code hashCode} while this object is stored in a hash-based collection.</p>
  *
  * <p><b>&#9888;&#65039; Array keys compare by identity.</b> Hashing and equality delegate to
- * {@link N#hashCode(Object)} / {@link N#equals(Object, Object)}, which use the key's own
+ * {@link N#hashCode(Object) N.hashCode(Object)} / {@link N#equals(Object, Object) N.equals(Object, Object)}, which use the key's own
  * {@code hashCode}/{@code equals} - and an array inherits those from {@link Object}. So
  * {@code Keyed.of(new int[] {1, 2}, v1)} does <b>not</b> equal {@code Keyed.of(new int[] {1, 2}, v2)}.
  * Wrap an array key in {@link Wrapper#of(Object)} first if you need content-based equality.</p>
@@ -46,6 +40,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
+ * record User(String firstName, String lastName) {}
  * Keyed<String, User> userKeyed = Keyed.of("userId123", new User("John", "Doe"));
  * Set<Keyed<String, User>> userSet = new HashSet<>();
  * userSet.add(userKeyed);
@@ -97,7 +92,7 @@ public sealed class Keyed<K, T> implements Immutable permits IndexedKeyed {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Keyed<Integer, String> keyed = Keyed.of(42, "The Answer");
-     * Keyed<String, User> withNull = Keyed.of("id", null);   // value can be null
+     * Keyed<String, String> withNull = Keyed.of("id", null);   // value can be null
      * }</pre>
      *
      * @param <K> the type of the key.
@@ -160,7 +155,7 @@ public sealed class Keyed<K, T> implements Immutable permits IndexedKeyed {
      * based solely on the key, ignoring the value. This ensures consistent
      * hashing behavior even if the value is mutable.
      *
-     * <p>This method uses {@link N#hashCode(Object)} to compute the hash code,
+     * <p>This method uses {@link N#hashCode(Object) N.hashCode(Object)} to compute the hash code,
      * which properly handles {@code null} keys by returning 0.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -188,7 +183,7 @@ public sealed class Keyed<K, T> implements Immutable permits IndexedKeyed {
      *   <li>Returns {@code true} if {@code obj} is the same instance as this object</li>
      *   <li>Returns {@code false} if {@code obj} is {@code null}</li>
      *   <li>Returns {@code false} if {@code obj} is not of the exact same runtime class as this instance</li>
-     *   <li>Otherwise, compares keys using {@link N#equals(Object, Object)}, which handles {@code null} keys properly</li>
+     *   <li>Otherwise, compares keys using {@link N#equals(Object, Object) N.equals(Object, Object)}, which handles {@code null} keys properly</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -223,7 +218,7 @@ public sealed class Keyed<K, T> implements Immutable permits IndexedKeyed {
      * The string representation includes both the key and value in a
      * readable format.
      *
-     * <p>Both the key and value are converted to strings using {@link N#toString(Object)},
+     * <p>Both the key and value are converted to strings using {@link N#toString(Object) N.toString},
      * which properly handles {@code null} values by converting them to the string {@code "null"}.</p>
      *
      * <p>The format is: {@code "{key=<key>, val=<value>}"}</p>

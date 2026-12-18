@@ -20,8 +20,6 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.SK;
-import com.landawn.abacus.util.Strings;
 
 /**
  * Type handler for boxed-float array ({@code Float[]}) values.
@@ -53,12 +51,6 @@ public final class FloatArrayType extends ObjectArrayType<Float> {
      *   <li>{@code null} if the input is {@code null}</li>
      * </ul>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code Float[]} to convert; may be {@code null}
      * @return the string representation, or {@code null} if {@code x} is {@code null}
      * @see #valueOf(String)
@@ -67,37 +59,18 @@ public final class FloatArrayType extends ObjectArrayType<Float> {
     @MayReturnNull
     @Override
     public String stringOf(final Float[] x) {
-        if (x == null) {
-            return null; // NOSONAR
-        } else if (x.length == 0) {
-            return STR_FOR_EMPTY_ARRAY;
-        }
-
-        return Strings.join(x, ELEMENT_SEPARATOR, SK.BRACKET_L, SK.BRACKET_R);
+        return boxedArrayText(x, 11);
     }
 
     /**
-     * Parses a string representation back into a {@code Float[]} array.
-     * The expected format is a bracket-enclosed, comma-separated list as produced by {@link #stringOf}.
-     * The literal {@code null} (4 characters) is converted to a {@code null} array element.
+     * Parses comma-separated {@code Float} values with optional square brackets.
+     * The unquoted literal {@code null} produces a null element. An empty pair of
+     * brackets, with or without whitespace inside, produces an empty array.
      *
-     * <p>Special cases:
-     * <ul>
-     *   <li>{@code null}, blank, or empty string returns {@code null}</li>
-     *   <li>{@code "[]"} returns an empty array</li>
-     * </ul>
+     * <p>Numbers may be enclosed in single or double quotes. Escapes in quoted text are
+     * decoded once. Both {@code ""} and {@code "null"} are invalid numbers.</p>
      *
-     * <p>A non-{@code null} element may also be enclosed in a matching pair of double or single quotes (for example
-     * {@code ["1", 2]}), as {@code Long[]}, the primitive array types and the JSON parser accept; the quotes are
-     * removed and the JSON escapes in the content are decoded once before the element is parsed. An empty quoted
-     * element is rejected as a malformed number rather than read as {@code null}. A quoted {@code "null"} is not a
-     * {@code null} element.</p>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
-     * @param str the string to parse; may be {@code null}
+     * @param str the string to parse, possibly {@code null}
      * @return the parsed {@code Float[]}, or {@code null} if {@code str} is {@code null}, empty, or blank
      * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
      *         contains a malformed Unicode escape
@@ -109,39 +82,7 @@ public final class FloatArrayType extends ObjectArrayType<Float> {
     @MayReturnNull
     @Override
     public Float[] valueOf(final String str) throws IllegalArgumentException, NumberFormatException {
-        if (Strings.isBlank(str)) {
-            return null; // NOSONAR
-        } else if (STR_FOR_EMPTY_ARRAY.equals(str)) {
-            return N.EMPTY_FLOAT_OBJ_ARRAY;
-        }
-
-        final Float[] decimalArray = (Float[]) parseNumericArray(str, elementType, Float.class);
-
-        if (decimalArray != null) {
-            return decimalArray;
-        }
-
-        final String[] elements = split(str);
-        final int len = elements.length;
-
-        if (len == 0) {
-            return N.EMPTY_FLOAT_OBJ_ARRAY;
-        }
-
-        final Float[] array = new Float[len];
-
-        for (int i = 0; i < len; i++) {
-            if (elements[i].length() == 4 && elements[i].equals(NULL_STRING)) {
-                array[i] = null;
-            } else {
-                // A quoted element (["1", 2]) is read like an unquoted one, as Long[], the primitive arrays and
-                // N.fromJson do; it can contain JSON escapes. The helper leaves empty quoted tokens intact so they
-                // still fail instead of becoming null.
-                array[i] = elementType.valueOf(jsonElementContent(elements[i]));
-            }
-        }
-
-        return array;
+        return parseBoxedNumbers(str, N.EMPTY_FLOAT_OBJ_ARRAY);
     }
 
     /**
@@ -167,78 +108,18 @@ public final class FloatArrayType extends ObjectArrayType<Float> {
      * The output format is a bracket-enclosed, comma-separated list.
      * Null elements are written as {@code null}; {@code non-null} values use {@link Float#toString()}.
      * If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
-     * {@code Float[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param appendable the {@link Appendable} to write to
      * @param x          the {@code Float[]} to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Float[] x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else if (appendable instanceof StringBuilder sb) {
-            sb.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    sb.append(ELEMENT_SEPARATOR);
-                }
-
-                if (x[i] == null) {
-                    sb.append(NULL_STRING);
-                } else {
-                    sb.append(x[i].floatValue());
-                }
-            }
-
-            sb.append(SK._BRACKET_R);
-        } else if (appendable instanceof StringBuffer sb) {
-            sb.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    sb.append(ELEMENT_SEPARATOR);
-                }
-
-                if (x[i] == null) {
-                    sb.append(NULL_STRING);
-                } else {
-                    sb.append(x[i].floatValue());
-                }
-            }
-
-            sb.append(SK._BRACKET_R);
-        } else if (appendable instanceof CharacterWriter writer) {
+        if (x != null && appendable instanceof CharacterWriter writer) {
             serializeTo(writer, x, null);
         } else {
-            appendable.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    appendable.append(ELEMENT_SEPARATOR);
-                }
-
-                if (x[i] == null) {
-                    appendable.append(NULL_STRING);
-                } else {
-                    appendable.append(x[i].toString());
-                }
-            }
-
-            appendable.append(SK._BRACKET_R);
+            appendBoxedElements(appendable, x);
         }
     }
 
@@ -247,13 +128,6 @@ public final class FloatArrayType extends ObjectArrayType<Float> {
      * The output format is a bracket-enclosed, comma-separated list.
      * Null elements are written as {@code null}, or {@code 0.0} when {@code writeNullNumberAsZero} is enabled; non-null values use the writer's optimized
      * float-write method. If {@code x} is {@code null}, the literal {@code null} is written.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes numeric literals and {@code null}
-     * elements directly to the {@code CharacterWriter}, forwarding the supplied serialization config to each
-     * element.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
-     * {@code Float[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x      the {@code Float[]} to write; may be {@code null}
@@ -263,20 +137,6 @@ public final class FloatArrayType extends ObjectArrayType<Float> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Float[] x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            writer.write(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    writer.write(ELEMENT_SEPARATOR);
-                }
-
-                elementType.serializeTo(writer, x[i], config);
-            }
-
-            writer.write(SK._BRACKET_R);
-        }
+        writeElements(writer, x, config);
     }
 }

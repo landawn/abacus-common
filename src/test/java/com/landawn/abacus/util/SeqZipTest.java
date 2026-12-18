@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,6 +16,85 @@ import org.junit.jupiter.api.Test;
 public class SeqZipTest extends SeqTestSupport {
 
     // zip
+
+    private static java.util.Iterator<Integer> failFirstRead(final int value) {
+        return new java.util.Iterator<>() {
+            private int attempts;
+            private boolean exhausted;
+
+            @Override
+            public boolean hasNext() {
+                assertFalse(exhausted);
+                exhausted = attempts >= 2;
+                return !exhausted;
+            }
+
+            @Override
+            public Integer next() {
+                if (attempts++ == 0) {
+                    throw new IllegalStateException("read failed");
+                }
+
+                return value;
+            }
+        };
+    }
+
+    @Test
+    public void unpaddedZipResumesPartialReadsAndRemembersExhaustion() throws Exception {
+        try (Seq<String, Exception> pairs = Seq.zip(Arrays.asList(null, "later").iterator(), failFirstRead(2), (x, y) -> x + ":" + y)) {
+            final var it = pairs.iteratorEx();
+            assertThrows(IllegalStateException.class, it::next);
+            assertEquals("null:2", it.next());
+            assertFalse(it.hasNext());
+            assertFalse(it.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, it::next);
+        }
+
+        try (Seq<Integer, Exception> triples = Seq.zip(Seq.of(1), Seq.of(failFirstRead(2)), Seq.of(failFirstRead(3)), (a, b, c) -> a + b + c)) {
+            final var it = triples.iteratorEx();
+            assertThrows(IllegalStateException.class, it::next);
+            assertThrows(IllegalStateException.class, it::next);
+            assertTrue(it.hasNext());
+            assertEquals(6, it.next());
+            assertFalse(it.hasNext());
+        }
+    }
+
+    @Test
+    public void checkedInputFailureRetainsRowButCombinerFailureConsumesIt() throws Exception {
+        final Seq<Integer, java.io.IOException> right = Seq.of(new Throwables.Iterator<Integer, java.io.IOException>() {
+            private int calls;
+
+            @Override
+            public boolean hasNext() {
+                return calls < 3;
+            }
+
+            @Override
+            public Integer next() throws java.io.IOException {
+                if (++calls == 1) {
+                    throw new java.io.IOException("read failed");
+                }
+
+                return calls;
+            }
+        });
+
+        try (Seq<Integer, java.io.IOException> pairs = Seq.zip(Seq.of(10, 20), right, (x, y) -> {
+            if (x == 10) {
+                throw new java.io.IOException("combiner failed");
+            }
+
+            return x + y;
+        })) {
+            final var it = pairs.iteratorEx();
+            assertEquals("read failed", assertThrows(java.io.IOException.class, it::next).getMessage());
+            assertEquals("combiner failed", assertThrows(java.io.IOException.class, it::next).getMessage());
+            assertEquals(23, it.next());
+            assertFalse(it.hasNext());
+        }
+    }
 
     @Test
     public void testZip_Arrays() throws Exception {

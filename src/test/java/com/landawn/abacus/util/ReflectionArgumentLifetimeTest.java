@@ -5,12 +5,17 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.invoke.MethodHandles;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Array;
 import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -52,6 +57,85 @@ public class ReflectionArgumentLifetimeTest extends TestBase {
 
         assertEquals(7, Reflection.on(CountTarget.class).newInstance(7).instance().count);
         assertEquals(1, constructorPool.size());
+    }
+
+    private static final class TripleTarget {
+        final Object first;
+        final Object second;
+        final Object third;
+
+        TripleTarget(final Object first, final Object second, final Object third) {
+            this.first = first;
+            this.second = second;
+            this.third = third;
+        }
+
+        private boolean matches(final Object a, final Object b, final Object c) {
+            return first == a && second == b && third == c;
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void runtimeArgumentCombinationsDoNotGrowSignatureCachesWithoutBound() throws Exception {
+        final Object[] values = { null, 1, 2L, 3d, 4f, 'c', true, "s", (byte) 1, (short) 1, new int[0], new Object() };
+        final var jobs = new ArrayList<Future<?>>();
+
+        try (var executor = Executors.newFixedThreadPool(4)) {
+            for (final Object first : values) {
+                jobs.add(executor.submit(() -> {
+                    for (final Object second : values) {
+                        for (final Object third : values) {
+                            final var target = Reflection.on(TripleTarget.class).newInstance(first, second, third);
+                            assertTrue(target.<Boolean> invoke("matches", first, second, third));
+                        }
+                    }
+                }));
+            }
+
+            for (final Future<?> job : jobs) {
+                job.get();
+            }
+        }
+
+        final var constructors = Reflection.clsConstructorPool.get(TripleTarget.class);
+        final var methods = Reflection.clsMethodPool.get(TripleTarget.class).get("matches");
+        assertTrue(constructors.size() <= 256);
+        assertTrue(methods.size() <= 256);
+
+        // A new hot signature must still be cacheable after the burst.
+        final Object[] args = { String.class, String.class, null };
+        final var target = Reflection.on(TripleTarget.class).newInstance(args);
+        assertTrue(target.<Boolean> invoke("matches", args));
+        final var key = Wrapper.of(new Class<?>[] { Class.class, Class.class, null });
+        assertTrue(constructors.containsKey(key));
+        assertTrue(methods.containsKey(key));
+    }
+
+    public static class HiddenArgument {
+    }
+
+    public static class HiddenArgumentTarget {
+        public HiddenArgumentTarget(final Object ignored) {
+        }
+
+        private int accept(final Object ignored) {
+            return 1;
+        }
+    }
+
+    @Test
+    void sameLoaderHiddenClassesAndTheirArraysDoNotBecomeCacheKeys() throws Exception {
+        try (var stream = HiddenArgument.class.getResourceAsStream("ReflectionArgumentLifetimeTest$HiddenArgument.class")) {
+            final Class<?> hidden = MethodHandles.lookup().defineHiddenClass(stream.readAllBytes(), true).lookupClass();
+
+            for (final Object value : new Object[] { hidden.getConstructor().newInstance(), Array.newInstance(hidden, 0, 0) }) {
+                final var target = Reflection.on(HiddenArgumentTarget.class).newInstance(value);
+                assertEquals(1, target.<Integer> invoke("accept", value).intValue());
+                assertTrue(Reflection.clsConstructorPool.get(HiddenArgumentTarget.class).isEmpty());
+                assertTrue(Reflection.clsMethodPool.get(HiddenArgumentTarget.class).isEmpty());
+            }
+        }
     }
 
     @Test

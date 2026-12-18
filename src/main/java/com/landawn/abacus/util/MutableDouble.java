@@ -19,29 +19,32 @@ package com.landawn.abacus.util;
 import java.io.Serial;
 
 /**
- * A mutable wrapper for a {@code double} value, providing methods to modify the wrapped value.
+ * A mutable wrapper for a {@code double} value. A method or lambda can update
+ * the value through a shared reference, and the caller can read it with {@link #value()}.
  *
- * <p>This class is useful in scenarios where you need to pass a double by reference,
- * accumulate double values in lambda expressions, or store frequently changing double values
- * in collections without creating new Double objects.</p>
+ * <p>Updates use Java {@code double} arithmetic. Rounding can leave the value unchanged,
+ * and overflow can produce an infinity. Equality and ordering follow
+ * {@link Double#compare(double, double)}. All NaNs compare equal, and negative zero
+ * precedes positive zero.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableDouble instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p>The inherited {@link Number#byteValue()} and {@link Number#shortValue()} methods
+ * narrow the result of {@link #intValue()} to eight and sixteen bits, respectively.</p>
  *
- * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
- * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
- * an element of a hash set; changing the value can make the entry unreachable in its current
- * bucket.</p>
+ * <p><strong>Thread safety.</strong> This class is not thread-safe. If multiple threads
+ * access the same instance and any thread modifies it, synchronize all access externally.
+ * Operations such as {@link #getAndSet(double)} and {@link #getAndIncrement()} are not atomic.</p>
  *
- * <p><b>Usage Examples:</b></p>
+ * <p><strong>Keys and set elements.</strong> Equality, hashing, and ordering depend on the
+ * current value. Changing it while the wrapper is a map key or a set element can make
+ * the entry unreachable. Remove the wrapper before changing its value.</p>
+ *
  * <pre>{@code
  * MutableDouble sum = MutableDouble.of(0.0);
- * prices.forEach(price -> sum.add(price));
- * System.out.println("Total: " + sum.value());
+ * List.of(1.5, 2.0, 0.5).forEach(sum::add);
+ * sum.value();  // 4.0
  * }</pre>
  *
- * <p>Note: This class is adapted from Apache Commons Lang.</p>
+ * <p>This class is adapted from Apache Commons Lang.</p>
  *
  * @see Double
  * @see Number
@@ -50,66 +53,69 @@ import java.io.Serial;
  */
 public final class MutableDouble extends Number implements Comparable<MutableDouble>, Mutable {
 
+    /** Identifies compatible versions of this class during deserialization. */
     @Serial
     private static final long serialVersionUID = 1587163916L;
 
     /**
-     * The mutable double value.
+     * The current {@code double} value.
      */
     private double value;
 
     /**
-     * Constructs a new MutableDouble with the default value of zero.
+     * Creates a wrapper initialized to {@code 0.0}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(0.0);
+     * MutableDouble num = new MutableDouble();
+     * num.value();  // 0.0
      * }</pre>
      *
+     * @see #of(double)
      */
     MutableDouble() {
     }
 
     /**
-     * Constructs a new MutableDouble with the specified initial value.
+     * Creates a wrapper with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(3.14159);
+     * MutableDouble num = new MutableDouble(10.5);
+     * num.value();  // 10.5
      * }</pre>
      *
-     * @param value the initial value to store
+     * @param value the initial value
+     * @see #of(double)
      */
     MutableDouble(final double value) {
         this.value = value;
     }
 
     /**
-     * Creates a new MutableDouble instance with the specified value.
-     * This is a factory method that provides a more fluent way to create instances.
+     * Creates a new {@code MutableDouble} with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble price = MutableDouble.of(19.99);
+     * MutableDouble num = MutableDouble.of(10.5);
+     * num.value();  // 10.5
      * }</pre>
      *
      * @param value the initial value
-     * @return a new MutableDouble instance containing the specified value
+     * @return a new wrapper containing {@code value}
+     * @see #value()
      */
     public static MutableDouble of(final double value) {
         return new MutableDouble(value);
     }
 
     /**
-     * Returns the current double value.
+     * Returns the current {@code double} value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.5);
-     * double val = num.value();   // returns 42.5
+     * MutableDouble num = MutableDouble.of(10.5);
+     * double current = num.value();  // 10.5
      * }</pre>
      *
-     * @return the current double value
+     * @return the current {@code double} value
+     * @see #setValue(double)
      */
     public double value() {
         return value;
@@ -118,22 +124,17 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     //-----------------------------------------------------------------------
 
     /**
-     * Gets the value as a primitive double.
+     * Returns the current {@code double} value. This method is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.5);
-     * double val = num.getValue();       // returns 42.5, value is unchanged
-     *
-     * num.setValue(7.25);
-     * val = num.getValue();              // returns 7.25, value is unchanged
-     *
-     * MutableDouble max = MutableDouble.of(Double.MAX_VALUE);
-     * val = max.getValue();              // returns 1.7976931348623157E308 (Double.MAX_VALUE)
+     * MutableDouble num = MutableDouble.of(10.5);
+     * num.getValue();  // 10.5
+     * num.setValue(20.5);
+     * num.getValue();  // 20.5
      * }</pre>
      *
-     * @return the current double value
-     * @deprecated replaced by {@link #value()}.
+     * @return the current {@code double} value
+     * @deprecated Use {@link #value()} instead.
      */
     @Deprecated
     public double getValue() {
@@ -141,35 +142,38 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Sets the value to the specified double.
+     * Replaces the current value with {@code newValue}.
+     * The new value may be NaN or either infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableDouble num = MutableDouble.of(10.5);
-     * num.setValue(20.7);   // value is now 20.7
+     * num.setValue(20.5);
+     * num.value();  // 20.5
      * }</pre>
      *
-     * @param newValue the value to set
+     * @param newValue the value to store
+     * @see #value()
+     * @see #getAndSet(double)
+     * @see #setAndGet(double)
      */
     public void setValue(final double newValue) {
         this.value = newValue;
     }
 
     /**
-     * Returns the current value and then sets the new value.
+     * Stores {@code newValue} and returns the previous value.
+     * The read and write are separate operations. Use external synchronization for an atomic update.
      *
-     * <p><strong>Note:</strong> this is not atomic; it simply returns the previous value
-     * and assigns the new one within a single method call. External synchronization is
-     * required for concurrent use.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableDouble num = MutableDouble.of(10.5);
-     * double old = num.getAndSet(20.7);   // returns 10.5, value is now 20.7
+     * double previous = num.getAndSet(20.5);  // 10.5
+     * num.value();  // 20.5
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the value before it was updated
+     * @param newValue the value to store
+     * @return the value before the assignment
+     * @see #setAndGet(double)
+     * @see #setValue(double)
      */
     public double getAndSet(final double newValue) {
         final double result = this.value;
@@ -178,17 +182,18 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Sets the value and then returns it.
-     * This is useful when you want to update and immediately use the new value.
+     * Stores {@code newValue} and returns the assigned value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableDouble num = MutableDouble.of(10.5);
-     * double newVal = num.setAndGet(20.7);   // returns 20.7, value is now 20.7
+     * double current = num.setAndGet(20.5);  // 20.5
+     * num.value();  // 20.5
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the new value after it has been set
+     * @param newValue the value to store
+     * @return the assigned value, {@code newValue}
+     * @see #getAndSet(double)
+     * @see #setValue(double)
      */
     public double setAndGet(final double newValue) {
         this.value = newValue;
@@ -196,22 +201,25 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Sets the value to {@code newValue} if the predicate evaluates to {@code true} when testing the current value.
-     * If the predicate returns {@code false}, the value remains unchanged.
+     * Tests the current value once and stores {@code newValue} if the predicate returns {@code true}.
+     * If the predicate returns {@code false} or throws, this method makes no assignment.
+     * The test and assignment are separate operations.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableDouble num = MutableDouble.of(10.5);
-     * boolean changed = num.setIf(val -> val < 15, 20.7);  // returns true, value becomes 20.7
-     * changed = num.setIf(val -> val < 15, 5.0);           // returns false, value remains 20.7
+     * num.setIf(v -> v < 15, 20.5);  // true
+     * num.setIf(v -> v < 15, 10.5);  // false
+     * num.setIf(v -> true, 20.5);  // true
+     * num.value();  // 20.5
      * }</pre>
      *
      * @param <E> the type of exception the predicate may throw
-     * @param predicate the predicate to test the current value
-     * @param newValue the new value to set if the condition is met
-     * @return {@code true} if the value was updated, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate to apply to the current value
+     * @param newValue the value to store if the predicate returns {@code true}
+     * @return the predicate result, even when {@code newValue} equals the current value
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
+     * @see #setValue(double)
      */
     public <E extends Exception> boolean setIf(final Throwables.DoublePredicate<E> predicate, final double newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -227,30 +235,33 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     //-----------------------------------------------------------------------
 
     /**
-     * Checks whether the double value is the special NaN (Not-a-Number) value.
+     * Returns {@code true} if the current value is NaN (not a number).
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(Double.NaN);
-     * boolean isNan = num.isNaN();   // returns true
+     * MutableDouble.of(Double.NaN).isNaN();  // true
+     * MutableDouble.of(Double.POSITIVE_INFINITY).isNaN();  // false
      * }</pre>
      *
-     * @return {@code true} if the value is NaN, {@code false} otherwise
+     * @return {@code true} for NaN, {@code false} otherwise
+     * @see Double#isNaN(double)
+     * @see #isInfinite()
      */
     public boolean isNaN() {
         return Double.isNaN(value);
     }
 
     /**
-     * Checks whether the double value is infinite (positive or negative infinity).
+     * Returns {@code true} if the current value is positive or negative infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(Double.POSITIVE_INFINITY);
-     * boolean isInf = num.isInfinite();   // returns true
+     * MutableDouble.of(Double.POSITIVE_INFINITY).isInfinite();  // true
+     * MutableDouble.of(Double.NEGATIVE_INFINITY).isInfinite();  // true
+     * MutableDouble.of(Double.NaN).isInfinite();  // false
      * }</pre>
      *
-     * @return {@code true} if the value is infinite, {@code false} otherwise
+     * @return {@code true} for either infinity, {@code false} otherwise
+     * @see Double#isInfinite(double)
+     * @see #isNaN()
      */
     public boolean isInfinite() {
         return Double.isInfinite(value);
@@ -259,28 +270,42 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     //-----------------------------------------------------------------------
 
     /**
-     * Increments the value by 1.0.
+     * Increments the current value by one.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(5.5);
-     * num.increment();   // value is now 6.5
+     * MutableDouble num = MutableDouble.of(10.5);
+     * num.increment();
+     * num.value();  // 11.5
+     *
+     * num.setValue(9_007_199_254_740_992.0);
+     * num.increment();
+     * num.value();  // 9_007_199_254_740_992.0
      * }</pre>
      *
+     * @see #getAndIncrement()
+     * @see #incrementAndGet()
      */
     public void increment() {
         value++;
     }
 
     /**
-     * Decrements the value by 1.0.
+     * Decrements the current value by one.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(5.5);
-     * num.decrement();   // value is now 4.5
+     * MutableDouble num = MutableDouble.of(10.5);
+     * num.decrement();
+     * num.value();  // 9.5
+     *
+     * num.setValue(-9_007_199_254_740_992.0);
+     * num.decrement();
+     * num.value();  // -9_007_199_254_740_992.0
      * }</pre>
      *
+     * @see #getAndDecrement()
+     * @see #decrementAndGet()
      */
     public void decrement() {
         value--;
@@ -289,106 +314,135 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     //-----------------------------------------------------------------------
 
     /**
-     * Adds the specified delta to the current value.
+     * Adds {@code delta} to the current value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(10.0);
-     * num.add(5.5);   // value is now 15.5
+     * MutableDouble num = MutableDouble.of(10.5);
+     * num.add(2.25);
+     * num.value();  // 12.75
+     *
+     * num.setValue(Double.MAX_VALUE);
+     * num.add(Double.MAX_VALUE);
+     * num.value();  // Double.POSITIVE_INFINITY
      * }</pre>
      *
-     * @param delta the value to add to the current value
+     * @param delta the amount to add
+     * @see #subtract(double)
+     * @see #getAndAdd(double)
+     * @see #addAndGet(double)
      */
     public void add(final double delta) {
         value += delta;
     }
 
     /**
-     * Subtracts the specified delta from the current value.
+     * Subtracts {@code delta} from the current value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(10.0);
-     * num.subtract(3.5);   // value is now 6.5
+     * MutableDouble num = MutableDouble.of(10.5);
+     * num.subtract(2.25);
+     * num.value();  // 8.25
+     *
+     * num.setValue(-Double.MAX_VALUE);
+     * num.subtract(Double.MAX_VALUE);
+     * num.value();  // Double.NEGATIVE_INFINITY
      * }</pre>
      *
-     * @param delta the value to subtract from the current value
+     * @param delta the amount to subtract
+     * @see #add(double)
      */
     public void subtract(final double delta) {
         value -= delta;
     }
 
     /**
-     * Returns the current value and then increments it by 1.0.
+     * Increments the current value by one and returns the previous value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(5.0);
-     * double old = num.getAndIncrement();   // returns 5.0, value is now 6.0
+     * MutableDouble num = MutableDouble.of(10.5);
+     * double previous = num.getAndIncrement();  // 10.5
+     * num.value();  // 11.5
      * }</pre>
      *
      * @return the value before incrementing
+     * @see #incrementAndGet()
+     * @see #increment()
      */
     public double getAndIncrement() {
         return value++;
     }
 
     /**
-     * Returns the current value and then decrements it by 1.0.
+     * Decrements the current value by one and returns the previous value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(5.0);
-     * double old = num.getAndDecrement();   // returns 5.0, value is now 4.0
+     * MutableDouble num = MutableDouble.of(10.5);
+     * double previous = num.getAndDecrement();  // 10.5
+     * num.value();  // 9.5
      * }</pre>
      *
      * @return the value before decrementing
+     * @see #decrementAndGet()
+     * @see #decrement()
      */
     public double getAndDecrement() {
         return value--;
     }
 
     /**
-     * Increments the value by 1.0 and then returns it.
+     * Increments the current value by one and returns the new value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(5.0);
-     * double newVal = num.incrementAndGet();   // returns 6.0, value is now 6.0
+     * MutableDouble num = MutableDouble.of(10.5);
+     * double current = num.incrementAndGet();  // 11.5
+     * num.value();  // 11.5
      * }</pre>
      *
      * @return the value after incrementing
+     * @see #getAndIncrement()
+     * @see #increment()
      */
     public double incrementAndGet() {
         return ++value;
     }
 
     /**
-     * Decrements the value by 1.0 and then returns it.
+     * Decrements the current value by one and returns the new value.
+     * Rounding can leave a large value unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(5.0);
-     * double newVal = num.decrementAndGet();   // returns 4.0, value is now 4.0
+     * MutableDouble num = MutableDouble.of(10.5);
+     * double current = num.decrementAndGet();  // 9.5
+     * num.value();  // 9.5
      * }</pre>
      *
      * @return the value after decrementing
+     * @see #getAndDecrement()
+     * @see #decrement()
      */
     public double decrementAndGet() {
         return --value;
     }
 
     /**
-     * Returns the current value and then adds the specified delta to it.
+     * Adds {@code delta} to the current value and returns the previous value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(10.0);
-     * double old = num.getAndAdd(5.5);   // returns 10.0, value is now 15.5
+     * MutableDouble num = MutableDouble.of(10.5);
+     * double previous = num.getAndAdd(2.25);  // 10.5
+     * num.value();  // 12.75
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value before adding delta
+     * @param delta the amount to add
+     * @return the value before the addition
+     * @see #addAndGet(double)
+     * @see #add(double)
      */
     public double getAndAdd(final double delta) {
         final double prev = value;
@@ -397,16 +451,19 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Adds the specified delta to the current value and then returns it.
+     * Adds {@code delta} to the current value and returns the new value.
+     * Rounding can leave the value unchanged. Overflow can produce an infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(10.0);
-     * double newVal = num.addAndGet(5.5);   // returns 15.5, value is now 15.5
+     * MutableDouble num = MutableDouble.of(10.5);
+     * double current = num.addAndGet(2.25);  // 12.75
+     * num.value();  // 12.75
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value after adding delta
+     * @param delta the amount to add
+     * @return the value after the addition
+     * @see #getAndAdd(double)
+     * @see #add(double)
      */
     public double addAndGet(final double delta) {
         return value += delta;
@@ -416,26 +473,20 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     // shortValue and byteValue rely on Number implementation
 
     /**
-     * Returns the value of this MutableDouble as an int by truncating the fractional part
-     * (narrowing primitive conversion from {@code double} to {@code int}).
+     * Returns the current value as an {@code int}.
+     * The conversion truncates toward zero. NaN becomes zero. Values below
+     * {@link Integer#MIN_VALUE}, including negative infinity, become that minimum.
+     * Values above {@link Integer#MAX_VALUE}, including positive infinity, become that maximum.
      *
-     * <p>Conversion rules:</p>
-     * <ul>
-     * <li>The fractional part is discarded (truncated towards zero)</li>
-     * <li>NaN is converted to {@code 0}</li>
-     * <li>Values larger than {@code Integer.MAX_VALUE} are converted to {@code Integer.MAX_VALUE}</li>
-     * <li>Values smaller than {@code Integer.MIN_VALUE} are converted to {@code Integer.MIN_VALUE}</li>
-     * <li>Positive infinity is converted to {@code Integer.MAX_VALUE}</li>
-     * <li>Negative infinity is converted to {@code Integer.MIN_VALUE}</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.7);
-     * int intVal = num.intValue();   // returns 42
+     * MutableDouble.of(-3.75).intValue();  // -3
+     * MutableDouble.of(Double.NaN).intValue();  // 0
+     * MutableDouble.of(Double.POSITIVE_INFINITY).intValue();  // Integer.MAX_VALUE
+     * MutableDouble.of(Double.NEGATIVE_INFINITY).intValue();  // Integer.MIN_VALUE
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type int
+     * @return the current value as an {@code int}
+     * @see #value()
      */
     @Override
     public int intValue() {
@@ -443,26 +494,20 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Returns the value of this MutableDouble as a long by truncating the fractional part
-     * (narrowing primitive conversion from {@code double} to {@code long}).
+     * Returns the current value as a {@code long}.
+     * The conversion truncates toward zero. NaN becomes zero. Values below
+     * {@link Long#MIN_VALUE}, including negative infinity, become that minimum.
+     * Values above {@link Long#MAX_VALUE}, including positive infinity, become that maximum.
      *
-     * <p>Conversion rules:</p>
-     * <ul>
-     * <li>The fractional part is discarded (truncated towards zero)</li>
-     * <li>NaN is converted to {@code 0}</li>
-     * <li>Values larger than {@code Long.MAX_VALUE} are converted to {@code Long.MAX_VALUE}</li>
-     * <li>Values smaller than {@code Long.MIN_VALUE} are converted to {@code Long.MIN_VALUE}</li>
-     * <li>Positive infinity is converted to {@code Long.MAX_VALUE}</li>
-     * <li>Negative infinity is converted to {@code Long.MIN_VALUE}</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.7);
-     * long longVal = num.longValue();   // returns 42L
+     * MutableDouble.of(-3.75).longValue();  // -3L
+     * MutableDouble.of(Double.NaN).longValue();  // 0L
+     * MutableDouble.of(Double.POSITIVE_INFINITY).longValue();  // Long.MAX_VALUE
+     * MutableDouble.of(Double.NEGATIVE_INFINITY).longValue();  // Long.MIN_VALUE
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type long
+     * @return the current value as a {@code long}
+     * @see #value()
      */
     @Override
     public long longValue() {
@@ -470,16 +515,19 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Returns the value of this MutableDouble as a float by casting.
-     * This may involve rounding and loss of precision since float has less precision than double.
+     * Returns the current value as a {@code float}.
+     * The conversion rounds to {@code float} precision. A finite value can become an infinity
+     * or a signed zero. NaN remains NaN.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.123456789);
-     * float floatVal = num.floatValue();   // returns 42.123455f (with precision loss)
+     * MutableDouble.of(3.5).floatValue();  // 3.5f
+     * MutableDouble.of(16_777_217.0).floatValue();  // 16_777_216.0f
+     * MutableDouble.of(Double.MAX_VALUE).floatValue();  // Float.POSITIVE_INFINITY
+     * MutableDouble.of(Double.MIN_VALUE).floatValue();  // 0.0f
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type float
+     * @return the current value as a {@code float}
+     * @see #value()
      */
     @Override
     public float floatValue() {
@@ -487,16 +535,14 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Returns the value of this MutableDouble as a double.
-     * This is an exact conversion with no loss of precision.
+     * Returns the current value as a {@code double}. This is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.5);
-     * double doubleVal = num.doubleValue();   // returns 42.5
+     * MutableDouble.of(10.5).doubleValue();  // 10.5
      * }</pre>
      *
-     * @return the numeric value represented by this object
+     * @return the current value as a {@code double}
+     * @see #value()
      */
     @Override
     public double doubleValue() {
@@ -506,24 +552,22 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this MutableDouble to another MutableDouble in ascending order.
-     * The comparison follows the same rules as {@link Double#compare(double, double)}:
-     * <ul>
-     * <li>Negative zero is considered less than positive zero</li>
-     * <li>NaN is considered equal to itself and greater than all other values including positive infinity</li>
-     * </ul>
+     * Compares the current values of the two wrappers using {@link Double#compare(double, double)}.
+     * Negative zero precedes positive zero. All NaNs compare equal and follow positive infinity.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num1 = MutableDouble.of(10.5);
-     * MutableDouble num2 = MutableDouble.of(20.5);
-     * int result = num1.compareTo(num2);   // returns negative value
+     * MutableDouble a = MutableDouble.of(10.5);
+     * MutableDouble b = MutableDouble.of(20.5);
+     * boolean less = a.compareTo(b) < 0;  // true
+     * a.compareTo(MutableDouble.of(10.5));  // 0
+     * boolean nanLast = MutableDouble.of(Double.NaN).compareTo(MutableDouble.of(Double.POSITIVE_INFINITY)) > 0;  // true
      * }</pre>
      *
-     * @param other the other MutableDouble to compare to, not {@code null}
-     * @return a negative value if this is less than other, zero if equal,
-     *         or a positive value if greater
+     * @param other the wrapper to compare with this one
+     * @return a negative integer, zero, or a positive integer if this value is less than,
+     *         equal to, or greater than the other value, respectively
      * @throws NullPointerException if {@code other} is {@code null}
+     * @see #equals(Object)
      */
     @Override
     public int compareTo(final MutableDouble other) throws NullPointerException {
@@ -533,26 +577,23 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this object against the specified object for equality.
-     * The result is {@code true} if and only if the argument is not {@code null}
-     * and is a {@code MutableDouble} object that contains the same {@code double} value
-     * as this object.
+     * Returns {@code true} if {@code obj} is a {@code MutableDouble} with a value that compares equal
+     * to the current value under {@link Double#compare(double, double)}.
+     * All NaNs compare equal, and the two signed zeros are distinct.
      *
-     * <p>The comparison uses {@link Double#compare(double, double)} to handle special cases:</p>
-     * <ul>
-     * <li>Two NaN values are considered equal</li>
-     * <li>Positive zero and negative zero are considered different</li>
-     * </ul>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num1 = MutableDouble.of(10.5);
-     * MutableDouble num2 = MutableDouble.of(10.5);
-     * boolean isEqual = num1.equals(num2);   // returns true
+     * MutableDouble num = MutableDouble.of(10.5);
+     * num.equals(MutableDouble.of(10.5));  // true
+     * num.equals(MutableDouble.of(20.5));  // false
+     * num.equals(Double.valueOf(10.5));  // false
+     * MutableDouble.of(Double.NaN).equals(MutableDouble.of(Double.NaN));  // true
+     * MutableDouble.of(-0.0).equals(MutableDouble.of(0.0));  // false
      * }</pre>
      *
-     * @param obj the object to compare with, {@code null} returns false
-     * @return {@code true} if the objects are equal; {@code false} otherwise
+     * @param obj the object to compare with this wrapper
+     * @return {@code true} if the wrappers are equal, {@code false} otherwise
+     * @see #hashCode()
+     * @see #compareTo(MutableDouble)
      */
     @Override
     public boolean equals(final Object obj) {
@@ -560,20 +601,19 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     }
 
     /**
-     * Returns a hash code for this MutableDouble.
-     * The hash code is computed using {@link Double#hashCode(double)} on the wrapped value.
+     * Returns the hash code of the current value using {@link Double#hashCode(double)}.
+     * All NaNs have the same hash code. Positive and negative zero have different hash codes.
      *
-     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
-     * key in a hash-based collection, because changing the value can make the entry unreachable in
-     * its current bucket (see {@link Mutable}).</p>
+     * <p>Changing the value can change the hash code. Remove this wrapper from any
+     * hash-based map or set that uses it as a key or element before changing it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.5);
-     * int hash = num.hashCode();   // returns Double.hashCode(42.5)
+     * MutableDouble num = MutableDouble.of(10.5);
+     * boolean sameHash = num.hashCode() == Double.hashCode(10.5);  // true
      * }</pre>
      *
-     * @return a hash code value for this object
+     * @return the hash code of the current value
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -583,16 +623,18 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
     //-----------------------------------------------------------------------
 
     /**
-     * Returns a String representation of this MutableDouble's value.
-     * The string representation is determined by {@link N#stringOf(double)}.
+     * Returns the string representation of the current value.
+     * The format follows {@link Double#toString(double)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableDouble num = MutableDouble.of(42.5);
-     * String str = num.toString();   // returns "42.5"
+     * MutableDouble num = MutableDouble.of(10.5);
+     * String text = num.toString();  // "10.5"
+     * MutableDouble.of(-0.0).toString();  // "-0.0"
+     * MutableDouble.of(Double.NaN).toString();  // "NaN"
      * }</pre>
      *
-     * @return the String representation of the current value
+     * @return the current value as a string
+     * @see N#stringOf(double)
      */
     @Override
     public String toString() {

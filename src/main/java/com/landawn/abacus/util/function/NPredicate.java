@@ -115,7 +115,7 @@ public interface NPredicate<T> {
      *     return true;
      * };
      * NPredicate<Integer> sumLessThan100 = args -> {
-     *     int sum = 0;
+     *     long sum = 0;
      *     for (Integer n : args) {
      *         sum += n;
      *     }

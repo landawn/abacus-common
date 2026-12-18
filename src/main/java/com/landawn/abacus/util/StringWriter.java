@@ -185,11 +185,9 @@ public final class StringWriter extends AppendableWriter {
      */
     @Override
     public StringWriter append(final CharSequence csq, final int start, final int end) throws IndexOutOfBoundsException {
-        // Resolve null to "null" and validate the range here, per the Appendable contract. Previously the arguments went
-        // straight to buf.append(csq, start, end), leaving null handling and the bounds failure to StringBuilder.
-        final CharSequence seq = csq == null ? Strings.NULL : csq;
-        Objects.checkFromToIndex(start, end, seq.length());
-        buf.append(seq, start, end);
+        // StringBuilder implements the same null and bounds contract. Prechecking would
+        // call a user-supplied sequence's length() twice.
+        buf.append(csq, start, end);
 
         return this;
     }
@@ -250,9 +248,6 @@ public final class StringWriter extends AppendableWriter {
      */
     @Override
     public void write(final char[] cbuf, final int off, final int length) throws NullPointerException, IndexOutOfBoundsException {
-        // Explicit range check (also the documented NullPointerException for a null cbuf). Previously the range was not
-        // checked here and any failure was left to buf.append(cbuf, off, length).
-        Objects.checkFromIndexSize(off, length, cbuf.length);
         buf.append(cbuf, off, length);
     }
 
@@ -293,10 +288,9 @@ public final class StringWriter extends AppendableWriter {
      */
     @Override
     public void write(final String str, final int off, final int length) throws IndexOutOfBoundsException {
-        // Resolve null to "null" and validate off/length before computing off + length. Previously the call was
-        // buf.append(str, off, off + length) with no explicit check: validation was left to StringBuilder and ran
-        // only after off + length (which can overflow) had been computed.
-        final CharSequence csq = str == null ? Strings.NULL : str;
+        // The writer takes a length, but append takes an end index. Check before adding
+        // so that a bad range cannot wrap around.
+        final String csq = str == null ? Strings.NULL : str;
         Objects.checkFromIndexSize(off, length, csq.length());
         buf.append(csq, off, off + length);
     }

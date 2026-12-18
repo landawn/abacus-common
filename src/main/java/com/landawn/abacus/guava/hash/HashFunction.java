@@ -46,7 +46,7 @@ import com.google.common.hash.HashCode;
  * <p><b>Simple hashing:</b></p>
  * <pre>{@code
  * HashFunction hf = Hashing.sha256();
- * HashCode hash = hf.hash("hello world".getBytes());
+ * HashCode hash = hf.hash("hello world".getBytes(StandardCharsets.UTF_8));
  * }</pre>
  *
  * <p><b>Incremental hashing with Hasher:</b></p>

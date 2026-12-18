@@ -1,5 +1,6 @@
 package com.landawn.abacus.util.stream;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -23,18 +24,15 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -47,8 +45,8 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ByteIterator;
-import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.CharIterator;
+import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.ImmutableList;
@@ -60,8 +58,8 @@ import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.ObjListIterator;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.ShortIterator;
-import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 
 public class StreamDeepReviewCoreAndCollectorsTest extends TestBase {
 
@@ -216,7 +214,7 @@ public class StreamDeepReviewCoreAndCollectorsTest extends TestBase {
         assertThrows(UnsupportedOperationException.class, () -> StreamBase.DEFAULT_ASYNC_EXECUTOR.shutdownAndAwait(1, TimeUnit.SECONDS));
 
         // A default-pool submission is bound to the default pool itself (review 2026-11-27): one ContinuableFuture node whose
-        // continuations run there, built without ContinuableFuture.wrap, which would consult N.ASYNC_EXECUTOR for each task.
+        // continuations run there, built without ContinuableFuture.wrap, which would consult the default async executor for each task.
         final java.lang.reflect.Field poolField = StreamBase.class.getDeclaredField("DEFAULT_THREAD_POOL_EXECUTOR");
         poolField.setAccessible(true);
         final java.lang.reflect.Field executorField = ContinuableFuture.class.getDeclaredField("asyncExecutor");
@@ -536,6 +534,29 @@ public class StreamDeepReviewCoreAndCollectorsTest extends TestBase {
     }
 
     @Test
+    public void collectorAdaptersValidateRequiredFinishersBeforeTraversal() {
+        final Collector<Integer, List<Integer>, Integer> missing = new TestCollector<>(ArrayList::new, List::add, (a, b) -> a, null, Collections.emptySet());
+
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> Collectors.collectingAndThen(missing, Function.identity())),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.collectingOrEmpty(missing)),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.collectingOrDefaultIfEmpty(missing, 1)),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.collectingOrElseThrowIfEmpty(missing)),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.minAll(missing)),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.maxAllWith(missing)),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.groupingBy(Function.identity(), missing)),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.groupingByConcurrent(Function.identity(), missing)),
+                () -> assertThrows(IllegalArgumentException.class, () -> Collectors.partitioningBy(x -> true, missing)));
+
+        // IDENTITY_FINISH allows the downstream to omit its finisher.
+        final Collector<Integer, List<Integer>, List<Integer>> identity = new TestCollector<>(ArrayList::new, List::add, (a, b) -> a, null,
+                Set.of(Collector.Characteristics.IDENTITY_FINISH));
+        assertEquals(List.of(1), Stream.of(1).collect(Collectors.collectingAndThen(identity, Function.identity())));
+        assertEquals(List.of(1), Stream.of(1).collect(Collectors.collectingOrEmpty(identity)).get());
+        assertEquals(List.of(1), Stream.of(1).collect(Collectors.maxAll(identity)));
+        assertEquals(List.of(1), Stream.of(1).collect(Collectors.partitioningBy(x -> true, identity)).get(true));
+    }
+
+    @Test
     public void testCollectorsConstructionChecksReplaceAllFallbackAndCollectionIteratorClose() {
         // filtering/mapping/flatMapping/flatmapping reject a non-identity downstream whose finisher() is null when they are
         // created, as in r156 (IllegalArgumentException from create(..)), instead of failing only when finishing
@@ -622,6 +643,54 @@ public class StreamDeepReviewCoreAndCollectorsTest extends TestBase {
         public void close() {
             closed.incrementAndGet();
         }
+    }
+
+    @Test
+    public void combinedCollectorsReadEachComponentOnceDuringSetup() {
+        final AtomicInteger lookups = new AtomicInteger();
+        final Collector<Integer, List<Integer>, Integer> size = new Collector<>() {
+            @Override
+            public Supplier<List<Integer>> supplier() {
+                lookups.incrementAndGet();
+                return ArrayList::new;
+            }
+
+            @Override
+            public BiConsumer<List<Integer>, Integer> accumulator() {
+                lookups.incrementAndGet();
+                return List::add;
+            }
+
+            @Override
+            public BinaryOperator<List<Integer>> combiner() {
+                lookups.incrementAndGet();
+                return (a, b) -> {
+                    a.addAll(b);
+                    return a;
+                };
+            }
+
+            @Override
+            public Function<List<Integer>, Integer> finisher() {
+                lookups.incrementAndGet();
+                return List::size;
+            }
+
+            @Override
+            public Set<Characteristics> characteristics() {
+                lookups.incrementAndGet();
+                return Collections.emptySet();
+            }
+        };
+
+        final int pair = Stream.of(1, 2).collect(Collectors.teeing(size, size, Integer::sum));
+        assertEquals(4, pair);
+        assertEquals(10, lookups.getAndSet(0));
+        final int triple = Stream.of(1, 2).collect(Collectors.MoreCollectors.combine(size, size, size, (a, b, c) -> a + b + c));
+        assertEquals(6, triple);
+        assertEquals(15, lookups.getAndSet(0));
+        assertArrayEquals(new Object[] { 2, 2 }, Stream.of(1, 2).collect(Collectors.MoreCollectors.combine(List.of(size, size), a -> a)));
+        assertEquals(10, lookups.get());
     }
 
     private record TestCollector<T, A, R>(Supplier<A> supplier, BiConsumer<A, T> accumulator, BinaryOperator<A> combiner, Function<A, R> finisher,

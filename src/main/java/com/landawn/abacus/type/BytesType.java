@@ -70,12 +70,6 @@ public class BytesType extends AbstractType<byte[]> {
      * Encodes a {@code byte[]} as a Base64 string.
      * Uses {@link com.landawn.abacus.util.Strings#base64Encode(byte[])} internally.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the byte array to encode; may be {@code null}
      * @return the Base64-encoded string representation of the array,
      *         or {@code null} if {@code x} is {@code null}
@@ -90,10 +84,6 @@ public class BytesType extends AbstractType<byte[]> {
     /**
      * Decodes a Base64-encoded string back to a {@code byte[]}.
      * Uses {@link com.landawn.abacus.util.Strings#base64Decode(String)} internally.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type ({@code null} returns {@code null}, while {@code ""} decodes to an empty {@code byte[0]}).
-     * Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the Base64-encoded string to decode; may be {@code null} or empty
      * @return the decoded byte array (an empty {@code byte[0]} if {@code str} is empty), or {@code null} if {@code str} is {@code null}
@@ -120,13 +110,8 @@ public class BytesType extends AbstractType<byte[]> {
      */
     @Override
     public byte[] valueOf(final Object obj) throws IllegalArgumentException {
-        // The inherited default would render a byte[] as its list text ("[1, 2, 3]") and then try to
-        // Base64-decode that text.
-        if (obj instanceof byte[] bytes) {
-            return bytes;
-        }
-
-        return super.valueOf(obj);
+        // A byte array's runtime handler would render a list of numbers instead of Base64.
+        return obj instanceof byte[] bytes ? bytes : super.valueOf(obj);
     }
 
     /**

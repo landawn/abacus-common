@@ -2,12 +2,15 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 
@@ -15,6 +18,88 @@ public class SeqMergeTest extends SeqTestSupport {
 
     private static MergeResult takeSmaller(Integer a, Integer b) {
         return a <= b ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+    }
+
+    @Test
+    public void mergeRetriesPendingHeadsAfterARecursiveSelectorRead() {
+        final AtomicReference<Throwables.Iterator<Integer, RuntimeException>> cursor = new AtomicReference<>();
+        final AtomicInteger comparisons = new AtomicInteger();
+        try (Seq<Integer, RuntimeException> merged = Seq.merge(List.of(1, 3), List.of(2, 4), (left, right) -> {
+            assertTrue(cursor.get().hasNext());
+            if (comparisons.getAndIncrement() == 0) {
+                cursor.get().next();
+            }
+            return takeSmaller(left, right);
+        })) {
+            final var it = merged.iteratorEx();
+            cursor.set(it);
+            assertThrows(IllegalStateException.class, it::next);
+            assertEquals(List.of(1, 2, 3, 4), it.toList());
+            assertEquals(4, comparisons.get());
+        }
+    }
+
+    @Test
+    public void mergeStopsRecursiveProbesAndRetainsANullHeadAfterReadFailure() {
+        final AtomicReference<Throwables.Iterator<Integer, RuntimeException>> cursor = new AtomicReference<>();
+        final Iterator<Integer> input = new Iterator<>() {
+            private final Iterator<Integer> values = List.of(2).iterator();
+            private boolean probed;
+            private boolean read;
+
+            @Override
+            public boolean hasNext() {
+                if (!probed) {
+                    probed = true;
+                    cursor.get().hasNext();
+                }
+                return values.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                if (!read) {
+                    read = true;
+                    cursor.get().count();
+                }
+                return values.next();
+            }
+        };
+
+        try (Seq<Integer, RuntimeException> merged = Seq.merge(Arrays.asList(null, 3).iterator(), input,
+                (left, right) -> left == null ? MergeResult.TAKE_FIRST : takeSmaller(left, right))) {
+            final var it = merged.iteratorEx();
+            cursor.set(it);
+            assertThrows(IllegalStateException.class, it::next);
+            assertThrows(IllegalStateException.class, it::next);
+            assertEquals(Arrays.asList(null, 2, 3), it.toList());
+        }
+    }
+
+    @Test
+    public void mergeChecksTheRemainingCursorAfterASharedRead() throws Exception {
+        final Iterator<Integer> single = List.of(1).iterator();
+        assertEquals(List.of(1), Seq.merge(single, single, SeqMergeTest::takeSmaller).toList());
+
+        final Iterator<Integer> shared = List.of(3, 1, 2, 0).iterator();
+        assertEquals(List.of(1, 2, 0, 3), Seq.merge(shared, shared, SeqMergeTest::takeSmaller).toList());
+    }
+
+    @Test
+    public void mergeCountsAnUnopposedRunWithoutSkippingComparisons() throws Exception {
+        final AtomicInteger calls = new AtomicInteger();
+        final Throwables.BiFunction<Integer, Integer, MergeResult, RuntimeException> choose = (left, right) -> {
+            calls.incrementAndGet();
+            return takeSmaller(left, right);
+        };
+        assertEquals(Long.MAX_VALUE, Seq.merge(Seq.of(1, 2), Seq.repeat(3, Long.MAX_VALUE), choose).skip(2).count());
+        assertEquals(2, calls.get());
+        assertThrows(ArithmeticException.class, () -> Seq.merge(Seq.repeat(3, Long.MAX_VALUE), Seq.of(1, 2), choose).count());
+        assertEquals(4, calls.get());
+        assertEquals(5, Seq.merge(Iterators.repeat(3, Long.MAX_VALUE), List.of(1).iterator(), choose).takeLast(5).count());
+        assertEquals(5, calls.get());
+        assertEquals(Integer.MAX_VALUE, Seq.merge(List.of(), Collections.nCopies(Integer.MAX_VALUE, 1), choose).count());
+        assertEquals(5, calls.get());
     }
 
     @Test

@@ -22,9 +22,12 @@ import java.lang.reflect.Type;
 
 import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.JSONException;
+import com.alibaba.fastjson2.JSONFactory;
 import com.alibaba.fastjson2.JSONReader;
 import com.alibaba.fastjson2.JSONWriter;
 import com.alibaba.fastjson2.TypeReference;
+import com.alibaba.fastjson2.reader.ObjectReader;
+import com.alibaba.fastjson2.reader.ObjectReaderProvider;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -49,12 +52,15 @@ import com.landawn.abacus.exception.UncheckedIOException;
  * MyClass obj = FastJson.fromJson(json, MyClass.class);
  * }</pre>
  *
- * <p>Caller-supplied readers, writers and output streams are never closed. Callers are responsible for closing them. The {@code File} output
- * overloads open and close their own stream.</p>
+ * <p>Caller-supplied readers, writers and output streams remain open. Callers are responsible for
+ * flushing their outputs and checking any {@link java.io.PrintWriter} or {@link java.io.PrintStream}
+ * for suppressed errors. The {@code File} output overloads open and close their own stream.</p>
  *
  * <p>Deserialization reads from a {@code String}, a {@code byte[]} (optionally a range of one) or a
  * {@code Reader}; there is no {@code File} or {@code InputStream} source overload. To read a file, wrap it
- * in a {@code Reader} (for example {@code new FileReader(f, StandardCharsets.UTF_8)}) and close it yourself.</p>
+ * in a {@code Reader} (for example {@code new FileReader(f, StandardCharsets.UTF_8)}) and close it yourself.
+ * A reader that returns zero for a positive-length request is retried once. A second consecutive
+ * zero is reported as a read failure.</p>
  *
  * <p><b>Argument validation:</b> every method rejects a {@code null} {@code targetType},
  * {@code typeReference}, {@code context}, {@code features} array or {@code output} target with an
@@ -64,18 +70,12 @@ import com.landawn.abacus.exception.UncheckedIOException;
  *
  * <p><b>Parse failures:</b> a {@code fromJson} method normally throws
  * {@link com.alibaba.fastjson2.JSONException} (an unchecked exception) when the input is not well-formed
- * JSON, or when a well-formed document cannot be bound to the requested type. One documented exception to
- * that rule: binding a <i>top-level</i> quoted string that is not a
- * number to {@code Double}, {@code double}, {@code Float} or {@code float} - for example
- * {@code fromJson("\"Infinity\"", Double.class)} - raises an
- * {@link ArrayIndexOutOfBoundsException} from inside FastJSON2 instead (the {@code Reader} overloads that
- * take no {@code JSONReader.Context} are not affected: they bind {@code "Infinity"}/{@code "-Infinity"} and
- * report non-numeric text with a {@code JSONException}). This is an upstream defect, not a
- * deliberate contract; the same string in a nested position ({@code {"d":"Infinity"}}) parses normally, and
- * a {@link java.math.BigDecimal} target reports the expected {@code JSONException}. It is reachable in
- * practice because {@link JsonMappers} writes a non-finite {@code Double} as exactly that top-level quoted
- * token. Catch {@link RuntimeException} rather than {@code JSONException} if you parse untrusted or
- * foreign-produced scalars.</p>
+ * JSON, or when a well-formed document cannot be bound to the requested type. The standard
+ * {@code Double}, {@code double}, {@code Float} and {@code float} bindings accept top-level
+ * quoted numbers using the corresponding Java floating-point syntax. This includes the quoted
+ * {@code "NaN"}, {@code "Infinity"} and {@code "-Infinity"} written by {@link JsonMappers}.
+ * An exponent in a top-level floating-point number must contain at least one digit, even when
+ * trailing content is allowed. A custom reader registered for the target type controls its own conversion.</p>
  *
  * <p><b>Unknown properties are ignored.</b> A JSON property with no matching target field is silently
  * discarded. This is the opposite of {@link JsonMappers} / {@link XmlMappers}, which enable Jackson's
@@ -217,11 +217,7 @@ public final class FastJson {
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
      */
     public static String toJson(final Object obj, final boolean prettyFormat) throws JSONException {
-        if (prettyFormat) {
-            return JSON.toJSONString(obj, JSONWriter.Feature.PrettyFormat);
-        } else {
-            return JSON.toJSONString(obj);
-        }
+        return prettyFormat ? JSON.toJSONString(obj, JSONWriter.Feature.PrettyFormat) : JSON.toJSONString(obj);
     }
 
     /**
@@ -242,7 +238,6 @@ public final class FastJson {
      * @throws IllegalArgumentException if {@code features} is {@code null} or contains a {@code null} element
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
      */
-    @SafeVarargs
     public static String toJson(final Object obj, final JSONWriter.Feature... features) throws IllegalArgumentException, JSONException {
         checkFeatures(features);
 
@@ -319,7 +314,6 @@ public final class FastJson {
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration,
      *         or writing the JSON to the file fails
      */
-    @SafeVarargs
     public static void toJson(final Object obj, final File output, final JSONWriter.Feature... features)
             throws IllegalArgumentException, UncheckedIOException, JSONException {
         N.checkArgNotNull(output, cs.output);
@@ -404,7 +398,6 @@ public final class FastJson {
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
      *         or writing JSON to {@code output} fails
      */
-    @SafeVarargs
     public static void toJson(final Object obj, final OutputStream output, final JSONWriter.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(output, cs.output);
@@ -459,13 +452,7 @@ public final class FastJson {
     public static void toJson(final Object obj, final Writer output) throws IllegalArgumentException, UncheckedIOException, JSONException {
         N.checkArgNotNull(output, cs.output);
 
-        final String json = JSON.toJSONString(obj);
-
-        try {
-            output.write(json);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        writeJson(output, JSON.toJSONString(obj));
     }
 
     /**
@@ -485,19 +472,12 @@ public final class FastJson {
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
      * @throws UncheckedIOException if writing the serialized JSON to {@code output} fails
      */
-    @SafeVarargs
     public static void toJson(final Object obj, final Writer output, final JSONWriter.Feature... features)
             throws IllegalArgumentException, UncheckedIOException, JSONException {
         N.checkArgNotNull(output, cs.output);
         checkFeatures(features);
 
-        final String json = JSON.toJSONString(obj, features);
-
-        try {
-            output.write(json);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        writeJson(output, JSON.toJSONString(obj, features));
     }
 
     /**
@@ -522,8 +502,10 @@ public final class FastJson {
         N.checkArgNotNull(output, cs.output);
         N.checkArgNotNull(context, cs.context);
 
-        final String json = JSON.toJSONString(obj, context);
+        writeJson(output, JSON.toJSONString(obj, context));
+    }
 
+    private static void writeJson(final Writer output, final String json) {
         try {
             output.write(json);
         } catch (final IOException e) {
@@ -538,7 +520,7 @@ public final class FastJson {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * byte[] jsonBytes = "{\"name\":\"John\",\"age\":30}".getBytes();
+     * byte[] jsonBytes = "{\"name\":\"John\",\"age\":30}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
      * Person person = FastJson.fromJson(jsonBytes, Person.class);
      * }</pre>
      *
@@ -553,6 +535,10 @@ public final class FastJson {
     public static <T> T fromJson(final byte[] json, final Class<? extends T> targetType) throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(targetType, cs.targetType);
 
+        if (isFloatingPoint(targetType) && json != null && json.length > 0) {
+            return readFloatingPoint(JSONReader.of(json), targetType, false);
+        }
+
         return JSON.parseObject(json, targetType);
     }
 
@@ -563,7 +549,7 @@ public final class FastJson {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * byte[] buffer = "prefix{\"name\":\"John\",\"age\":30}suffix".getBytes();
+     * byte[] buffer = "prefix{\"name\":\"John\",\"age\":30}suffix".getBytes(java.nio.charset.StandardCharsets.UTF_8);
      * Person person = FastJson.fromJson(buffer, 6, 24, Person.class);
      * }</pre>
      *
@@ -583,6 +569,10 @@ public final class FastJson {
             throws IllegalArgumentException, IndexOutOfBoundsException, JSONException {
         checkByteRange(json, offset, length);
         N.checkArgNotNull(targetType, cs.targetType);
+
+        if (isFloatingPoint(targetType) && length > 0) {
+            return readFloatingPoint(JSONReader.of(json, offset, length), targetType, false);
+        }
 
         return JSON.parseObject(json, offset, length, targetType);
     }
@@ -606,9 +596,7 @@ public final class FastJson {
      */
     @MayReturnNull
     public static <T> T fromJson(final String json, final Class<? extends T> targetType) throws IllegalArgumentException, JSONException {
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        return JSON.parseObject(json, targetType);
+        return fromJson(json, (Type) targetType);
     }
 
     /**
@@ -630,13 +618,9 @@ public final class FastJson {
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
     @MayReturnNull
-    @SafeVarargs
     public static <T> T fromJson(final String json, final Class<? extends T> targetType, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
-        N.checkArgNotNull(targetType, cs.targetType);
-        checkFeatures(features);
-
-        return JSON.parseObject(json, targetType, features);
+        return fromJson(json, (Type) targetType, features);
     }
 
     /**
@@ -661,10 +645,7 @@ public final class FastJson {
     @MayReturnNull
     public static <T> T fromJson(final String json, final Class<? extends T> targetType, final JSONReader.Context context)
             throws IllegalArgumentException, JSONException {
-        N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(context, cs.context);
-
-        return JSON.parseObject(json, targetType, context);
+        return fromJson(json, (Type) targetType, context);
     }
 
     /**
@@ -690,6 +671,10 @@ public final class FastJson {
     public static <T> T fromJson(final String json, final Type targetType) throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(targetType, cs.targetType);
 
+        if (isFloatingPoint(targetType) && json != null && !json.isEmpty()) {
+            return readFloatingPoint(JSONReader.of(json), targetType, false);
+        }
+
         return JSON.parseObject(json, targetType);
     }
 
@@ -712,11 +697,14 @@ public final class FastJson {
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
     @MayReturnNull
-    @SafeVarargs
     public static <T> T fromJson(final String json, final Type targetType, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(targetType, cs.targetType);
         checkFeatures(features);
+
+        if (isFloatingPoint(targetType) && json != null && !json.isEmpty()) {
+            return readFloatingPoint(JSONReader.of(json, JSONFactory.createReadContext(features)), targetType, false);
+        }
 
         return JSON.parseObject(json, targetType, features);
     }
@@ -745,6 +733,10 @@ public final class FastJson {
         N.checkArgNotNull(targetType, cs.targetType);
         N.checkArgNotNull(context, cs.context);
 
+        if (isFloatingPoint(targetType) && json != null && !json.isEmpty()) {
+            return readFloatingPoint(JSONReader.of(json, context), targetType, false);
+        }
+
         return JSON.parseObject(json, targetType, context);
     }
 
@@ -770,7 +762,7 @@ public final class FastJson {
     public static <T> T fromJson(final String json, final TypeReference<T> typeReference) throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(typeReference, cs.typeReference);
 
-        return JSON.parseObject(json, typeReference);
+        return fromJson(json, typeReference.getType());
     }
 
     /**
@@ -792,13 +784,11 @@ public final class FastJson {
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
     @MayReturnNull
-    @SafeVarargs
     public static <T> T fromJson(final String json, final TypeReference<T> typeReference, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(typeReference, cs.typeReference);
-        checkFeatures(features);
 
-        return JSON.parseObject(json, typeReference, features);
+        return fromJson(json, typeReference.getType(), features);
     }
 
     /**
@@ -823,9 +813,8 @@ public final class FastJson {
     public static <T> T fromJson(final String json, final TypeReference<T> typeReference, final JSONReader.Context context)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(typeReference, cs.typeReference);
-        N.checkArgNotNull(context, cs.context);
 
-        return JSON.parseObject(json, typeReference.getType(), context);
+        return fromJson(json, typeReference.getType(), context);
     }
 
     /**
@@ -849,10 +838,7 @@ public final class FastJson {
      */
     @MayReturnNull
     public static <T> T fromJson(final Reader json, final Class<? extends T> targetType) throws IllegalArgumentException, JSONException {
-        N.checkArgNotNull(json, cs.json);
-        N.checkArgNotNull(targetType, cs.targetType);
-
-        return JSON.parseObject(nonClosingReader(json), targetType);
+        return fromJson(json, (Type) targetType);
     }
 
     /**
@@ -875,14 +861,9 @@ public final class FastJson {
      * @throws JSONException if reading {@code json} fails, the JSON is malformed, or it cannot be bound to the requested type
      */
     @MayReturnNull
-    @SafeVarargs
     public static <T> T fromJson(final Reader json, final Class<? extends T> targetType, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
-        N.checkArgNotNull(json, cs.json);
-        N.checkArgNotNull(targetType, cs.targetType);
-        checkFeatures(features);
-
-        return JSON.parseObject(nonClosingReader(json), targetType, features);
+        return fromJson(json, (Type) targetType, features);
     }
 
     /**
@@ -912,11 +893,7 @@ public final class FastJson {
     @Beta
     public static <T> T fromJson(final Reader json, final Class<? extends T> targetType, final JSONReader.Context context)
             throws IllegalArgumentException, UncheckedIOException, JSONException {
-        N.checkArgNotNull(json, cs.json);
-        N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(context, cs.context);
-
-        return JSON.parseObject(IOUtil.readAllToString(json), targetType, context);
+        return fromJson(json, (Type) targetType, context);
     }
 
     /**
@@ -944,7 +921,11 @@ public final class FastJson {
         N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return JSON.parseObject(nonClosingReader(json), targetType);
+        if (isFloatingPoint(targetType)) {
+            return readFloatingPoint(JSONReader.of(InternalUtil.checkedInput(json, false)), targetType, true);
+        }
+
+        return JSON.parseObject(InternalUtil.checkedInput(json, false), targetType);
     }
 
     /**
@@ -969,14 +950,17 @@ public final class FastJson {
      * @throws JSONException if reading {@code json} fails, the JSON is malformed, or it cannot be bound to the requested type
      */
     @MayReturnNull
-    @SafeVarargs
     public static <T> T fromJson(final Reader json, final Type targetType, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
         checkFeatures(features);
 
-        return JSON.parseObject(nonClosingReader(json), targetType, features);
+        if (isFloatingPoint(targetType)) {
+            return readFloatingPoint(JSONReader.of(InternalUtil.checkedInput(json, false), JSONFactory.createReadContext(features)), targetType, true);
+        }
+
+        return JSON.parseObject(InternalUtil.checkedInput(json, false), targetType, features);
     }
 
     private static void checkFeatures(final Object[] features) throws IllegalArgumentException {
@@ -1021,16 +1005,137 @@ public final class FastJson {
         N.checkArgNotNull(targetType, cs.targetType);
         N.checkArgNotNull(context, cs.context);
 
-        return JSON.parseObject(IOUtil.readAllToString(json), targetType, context);
+        return fromJson(IOUtil.readAllToString(InternalUtil.checkedInput(json, false)), targetType, context);
     }
 
-    private static Reader nonClosingReader(final Reader source) {
-        // FastJSON closes its parser-owned reader; shield the caller-owned source on every exit path.
-        return new java.io.FilterReader(source) {
-            @Override
-            public void close() {
-                // Ownership remains with the caller.
+    private static boolean isFloatingPoint(final Type type) {
+        return type == Double.class || type == double.class || type == Float.class || type == float.class;
+    }
+
+    // FastJSON2's built-in floating-point readers can scan past a top-level closing quote,
+    // even into the suffix of a byte range. Decode the token once, within the reader's bounds.
+    @SuppressWarnings("unchecked")
+    private static <T> T readFloatingPoint(final JSONReader reader, final Type targetType, final boolean allowBlank) {
+        try (reader) {
+            if (allowBlank && reader.isEnd()) {
+                return null;
             }
-        };
+
+            final ObjectReader<?> objectReader = reader.getObjectReader(targetType);
+            final boolean builtIn = FloatingPointReaders.isBuiltIn(objectReader);
+            final T result;
+
+            if (reader.isString() && builtIn) {
+                result = (T) parseFloatingPoint(reader, targetType);
+            } else {
+                if ((reader.isNumber() || reader.current() == '.') && builtIn) {
+                    checkExponent(reader);
+                }
+
+                // Invoke the resolved ObjectReader with targetType as fieldType to match JSON.parseObject;
+                // JSONReader.read(Type) passes null for fieldType and would perform a redundant lookup.
+                result = (T) objectReader.readObject(reader, targetType, null, 0L);
+            }
+
+            if (!reader.isEnd() && !reader.isEnabled(JSONReader.Feature.IgnoreCheckClose)) {
+                throw new JSONException(reader.info("Unexpected content after floating-point number"));
+            }
+
+            return result;
+        }
+    }
+
+    // An incomplete exponent makes FastJSON2 read the byte beyond a slice, or a stale character
+    // in a pooled Reader buffer. Peek within the declared input and let FastJSON2 do the conversion.
+    private static void checkExponent(final JSONReader reader) {
+        final JSONReader.SavePoint start = reader.mark();
+
+        try {
+            boolean seenDot = reader.current() == '.';
+            int offset;
+            char ch;
+
+            while (true) {
+                offset = reader.getOffset();
+                // Use nextWithoutComment() so a trailing '/' (e.g. "1/2" under IgnoreCheckClose)
+                // does not trigger FastJSON2 comment parsing before the number reader runs.
+                reader.nextWithoutComment();
+                ch = reader.current();
+
+                if (reader.getOffset() != offset + 1) {
+                    return; // The token ended or was followed by whitespace.
+                }
+
+                if (ch >= '0' && ch <= '9') {
+                    continue;
+                }
+
+                // FastJSON2's floating-point readers consume at most one decimal point before an exponent.
+                if (ch == '.' && !seenDot) {
+                    seenDot = true;
+                    continue;
+                }
+
+                break;
+            }
+
+            if (ch == 'e' || ch == 'E') {
+                offset = reader.getOffset();
+                reader.nextWithoutComment();
+
+                if (reader.current() == '+' || reader.current() == '-') {
+                    offset++;
+                    reader.nextWithoutComment();
+                }
+
+                if (reader.getOffset() != offset + 1 || reader.current() < '0' || reader.current() > '9') {
+                    throw new JSONException("Missing exponent digits in floating-point number");
+                }
+            }
+        } finally {
+            reader.reset(start);
+        }
+    }
+
+    private static Number parseFloatingPoint(final JSONReader reader, final Type targetType) {
+        final String value = reader.readString();
+
+        if (value == null || value.isEmpty()) {
+            return null;
+        }
+
+        if ("null".equals(value)) {
+            if (reader.isEnabled(JSONReader.Feature.ErrorOnNullForPrimitives)) {
+                throw new JSONException(reader.info("Cannot parse null as a floating-point number"));
+            }
+
+            return null;
+        }
+
+        try {
+            if (targetType == Float.class || targetType == float.class) {
+                return Float.valueOf(value);
+            }
+
+            return Double.valueOf(value);
+        } catch (final NumberFormatException e) {
+            throw new JSONException(reader.info("Invalid floating-point number"), e);
+        }
+    }
+
+    private static final class FloatingPointReaders {
+        private static final ObjectReader<?> DOUBLE;
+        private static final ObjectReader<?> FLOAT;
+
+        static {
+            // A fresh provider identifies the standard singletons even if the global provider has been customized.
+            final ObjectReaderProvider defaults = new ObjectReaderProvider();
+            DOUBLE = defaults.getObjectReader(Double.class);
+            FLOAT = defaults.getObjectReader(Float.class);
+        }
+
+        private static boolean isBuiltIn(final ObjectReader<?> reader) {
+            return reader == DOUBLE || reader == FLOAT;
+        }
     }
 }

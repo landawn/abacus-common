@@ -35,6 +35,31 @@ import com.landawn.abacus.util.u.Optional;
 public class MultimapTest extends MultimapTestSupport {
 
     @Test
+    public void testBulkRemoveCopyOnWriteSet() {
+        final Map<String, Set<Integer>> backing = new HashMap<>();
+        backing.put("a", new java.util.concurrent.CopyOnWriteArraySet<>(List.of(1, 2, 3)));
+        final SetMultimap<String, Integer> map = SetMultimap.wrap(backing);
+
+        assertTrue(map.removeValues("a", List.of(1, 3)));
+        assertEquals(Set.of(2), map.get("a"));
+        assertTrue(map.removeValuesIf(k -> true, List.of(2)));
+        assertFalse(map.containsKey("a"));
+    }
+
+    @Test
+    public void testToMapRejectsItsOwnBackingMapBeforeWriting() {
+        final Map<String, List<Integer>> backing = new HashMap<>();
+        final ListMultimap<String, Integer> map = ListMultimap.wrap(backing);
+
+        assertThrows(IllegalArgumentException.class, () -> map.toMap(size -> backing));
+        map.put("a", 1);
+        final List<Integer> values = map.get("a");
+        assertThrows(IllegalArgumentException.class, () -> map.toMap(size -> backing));
+        map.put("a", 2);
+        assertEquals(List.of(1, 2), values);
+    }
+
+    @Test
     public void test_01() {
         Multimap<String, Integer, List<Integer>> map = CommonUtil.newListMultimap();
         map.put("a", 1);

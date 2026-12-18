@@ -80,6 +80,75 @@ public class DatasetSheetContractTest extends TestBase {
     }
 
     @Test
+    void tableTextPreservesNumericAndNestedValueFormatting() {
+        final Object[] values = { null, "z", 0, Integer.MIN_VALUE, Integer.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, -0.0, -0.0f, Double.POSITIVE_INFINITY,
+                Float.NEGATIVE_INFINITY, Double.NaN, Float.MIN_VALUE, Double.MAX_VALUE, new int[] { 1, 2 }, List.of(1, 3) };
+        final Dataset data = N.newDataset("x", Arrays.asList(values));
+        final List<Integer> keys = java.util.stream.IntStream.range(0, values.length).boxed().toList();
+        final Sheet<Integer, String, Object> grid = Sheet.columns(keys, List.of("x"), new Object[][] { values });
+
+        final String cells = N.toString(Arrays.asList(values));
+        assertEquals("{columnNames=[x], isFrozen=false, columns={x=" + cells + "}}", data.toString());
+        assertEquals("{rowKeySet=" + keys + ", columnKeySet=[x], columns={x=" + cells + "}}", grid.toString());
+    }
+
+    @Test
+    void columnFormattingAbbreviatesBackReferencesWithoutHidingRepeatedCells() {
+        final List<Object> column = new ArrayList<>();
+        final Object[] nested = { column, new int[] { 1, 2 } };
+        column.add(column);
+        column.add(nested);
+        column.add(nested);
+
+        final Dataset data = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("x")), new ArrayList<>(List.of(column)));
+        final String child = "[(this Collection), [1, 2]]";
+        assertEquals("{columnNames=[x], isFrozen=false, columns={x=[(this Collection), " + child + ", " + child + "]}}", data.toString());
+    }
+
+    @Test
+    void recursiveCellAndMetadataReferencesUseTableMarkers() {
+        final Dataset data = Dataset.rows(List.of("x"), new Object[][] { { null } });
+        data.set(0, 0, data);
+        data.setProperties(Map.of("owner", data));
+
+        assertEquals("{columnNames=[x], properties={owner=(this Dataset)}, isFrozen=false, columns={x=[(this Dataset)]}}", data.toString());
+
+        final Sheet<String, String, Object> grid = Sheet.rows(List.of("r"), List.of("c"), new Object[][] { { null } });
+        grid.set("r", "c", grid);
+        assertEquals("{rowKeySet=[r], columnKeySet=[c], columns={c=[(this Sheet)]}}", grid.toString());
+    }
+
+    @Test
+    void onlyAncestorsAreAbbreviatedWhenRenderingNestedTables() {
+        final Dataset data = Dataset.rows(List.of("x", "y"), new Object[][] { { null, null } });
+        final Sheet<String, String, Object> grid = Sheet.rows(List.of("r"), List.of("c"), new Object[][] { { data } });
+        data.set(0, 0, grid);
+        data.set(0, 1, grid);
+
+        final String child = "{rowKeySet=[r], columnKeySet=[c], columns={c=[(this Dataset)]}}";
+        assertEquals("{columnNames=[x, y], isFrozen=false, columns={x=[" + child + "], y=[" + child + "]}}", data.toString());
+        assertEquals("{rowKeySet=[r], columnKeySet=[c], columns={c=[{columnNames=[x, y], isFrozen=false, columns={x=[(this Sheet)], y=[(this Sheet)]}}]}}",
+                grid.toString());
+    }
+
+    @Test
+    void failedCellRenderingDoesNotLeaveActiveTables() {
+        final var failure = new IllegalStateException("formatting failed");
+        final Object broken = new Object() {
+            @Override
+            public String toString() {
+                throw failure;
+            }
+        };
+        final Sheet<String, String, Object> grid = Sheet.rows(List.of("r"), List.of("c"), new Object[][] { { broken } });
+        final Dataset data = Dataset.rows(List.of("x"), new Object[][] { { grid } });
+
+        assertSame(failure, assertThrows(IllegalStateException.class, data::toString));
+        grid.set("r", "c", 42);
+        assertEquals("{columnNames=[x], isFrozen=false, columns={x=[{rowKeySet=[r], columnKeySet=[c], columns={c=[42]}}]}}", data.toString());
+    }
+
+    @Test
     void mergeSnapshotsSelectionsAndPreservesMissingColumns() {
         final Dataset target = dataset();
         target.merge(target, 1, 3, target.columnNames());
@@ -116,14 +185,24 @@ public class DatasetSheetContractTest extends TestBase {
     }
 
     @Test
+    void oversizedSheetSelectionsFailWithoutAllocatingFromTheRequestSize() {
+        final var grid = sheet();
+        final List<String> rows = java.util.Collections.nCopies(Integer.MAX_VALUE, "r1");
+        final List<String> columns = java.util.Collections.nCopies(Integer.MAX_VALUE, "c1");
+        assertThrows(IllegalArgumentException.class, () -> grid.copy(rows, columns));
+        assertThrows(IllegalArgumentException.class, () -> grid.sortRowsByColumnValues(columns, (a, b) -> 0));
+        assertThrows(IllegalArgumentException.class, () -> grid.sortColumnsByRowValues(rows, (a, b) -> 0));
+    }
+
+    @Test
     void sheetSetRowAndColumnValues() {
         final var rows = sheet();
-        rows.setRow("r2", new ArrayList<>(rows.columnValues("c1")));
+        rows.setRow("r2", rows.columnValues("c1"));
         assertEquals(List.of(1, 4, 7), rows.rowValues("r2"));
         rows.setRow("r1", rows.rowValues("r1"));
         assertEquals(List.of(1, 2, 3), rows.rowValues("r1"));
         final var columns = sheet();
-        columns.setColumn("c2", new ArrayList<>(columns.rowValues("r1")));
+        columns.setColumn("c2", columns.rowValues("r1"));
         assertEquals(List.of(1, 2, 3), columns.columnValues("c2"));
         columns.setColumn("c1", columns.columnValues("c1"));
         assertEquals(List.of(1, 4, 7), columns.columnValues("c1"));
@@ -141,6 +220,10 @@ public class DatasetSheetContractTest extends TestBase {
         final var insertedColumn = sheet();
         insertedColumn.addColumn(0, "c0", new ArrayList<>(insertedColumn.columnValues("c3")));
         assertEquals(List.of(3, 6, 9), insertedColumn.columnValues("c0"));
+        final var crossed = sheet();
+        crossed.addRow(0, "new", crossed.columnValues("c1"));
+        assertEquals(List.of(1, 4, 7), crossed.rowValues("new"));
+        assertEquals(List.of(1, 1, 4, 7), crossed.columnValues("c1"));
         final var appendedRow = sheet();
         appendedRow.addRow("r4", new ArrayList<>(appendedRow.columnValues("c1")));
         assertEquals(List.of(1, 4, 7), appendedRow.rowValues("r4"));
@@ -161,7 +244,7 @@ public class DatasetSheetContractTest extends TestBase {
                 if (index == 1) {
                     throw new IllegalStateException("unreadable");
                 }
-                return 1;
+                return 99;
             }
         };
         final java.util.Collection<Integer> brokenIterator = new java.util.AbstractCollection<>() {
@@ -177,6 +260,8 @@ public class DatasetSheetContractTest extends TestBase {
         };
         assertThrows(IllegalStateException.class, () -> target.addColumn("x", brokenNext));
         assertThrows(IllegalStateException.class, () -> target.addRow(0, "x", brokenIterator));
+        assertThrows(IllegalStateException.class, () -> target.setRow("r1", brokenNext));
+        assertThrows(IllegalStateException.class, () -> target.setColumn("c1", brokenNext));
         assertThrows(IllegalStateException.class, () -> target.setRow("r1", brokenIterator));
         assertThrows(IllegalStateException.class, () -> target.setColumn("c1", brokenIterator));
         assertEquals(before, target);

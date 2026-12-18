@@ -1,5 +1,6 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -25,7 +26,38 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.annotation.AccessFieldByMethod;
+
 public class BeansTest extends BeansTestSupport {
+
+    public static final class StaticSetterBean {
+        public int id;
+
+        public String getName() {
+            return "instance";
+        }
+
+        public static void setName(final String value) {
+            throw new AssertionError("Bean mapping must not invoke a static setter");
+        }
+    }
+
+    @Test
+    public void testPropertyDiscoveryIgnoresStaticSetter() {
+        assertEquals(List.of("id"), Beans.getPropNameList(StaticSetterBean.class));
+        assertNull(Beans.getPropSetter(StaticSetterBean.class, "name"));
+        assertEquals(42, Beans.mapToBean(Map.of("id", 42, "name", "ignored"), true, StaticSetterBean.class).id);
+    }
+
+    @Test
+    public void testRecordClassificationExcludesAbstractRecordBase() {
+        record Point(int x) {
+        }
+
+        assertTrue(Beans.isRecordClass(Point.class));
+        assertFalse(Beans.isRecordClass(java.lang.Record.class));
+        assertFalse(Beans.isBeanClass(java.lang.Record.class));
+    }
 
     @Test
     public void testBeanOperationsRejectThrowableTargets() {
@@ -43,6 +75,312 @@ public class BeansTest extends BeansTestSupport {
         assertThrows(IllegalArgumentException.class, () -> Beans.clearProps(exception, "code"));
         assertThrows(IllegalArgumentException.class, () -> Beans.mergeInto(exception, new ExceptionWithProperties()));
         assertEquals("unchanged", exception.getCode());
+    }
+
+    @Test
+    public void testHugeMissingSelectionRejectedBeforeAllocation() {
+        final SimpleBean bean = new SimpleBean("John", 25);
+        final List<String> names = Collections.nCopies(Integer.MAX_VALUE, "missing");
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToMap(bean, names));
+        assertThrows(IllegalArgumentException.class, () -> Beans.deepBeanToMap(bean, names));
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToFlatMap(bean, names));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mergeInto(bean, bean, names));
+        assertThrows(IllegalArgumentException.class, () -> Beans.clearProps(bean, names));
+        assertThrows(IllegalArgumentException.class, () -> Beans.randomize(bean, names));
+    }
+
+    public static final class ClearBranch {
+        public SimpleBean child = new SimpleBean("original", 23);
+    }
+
+    public record ClearRecord(ClearBranch branch) {
+    }
+
+    public static final class ClearRoot {
+        public String title = "keep";
+        public ClearRecord outer = new ClearRecord(new ClearBranch());
+    }
+
+    @Test
+    public void testClearPropsUsesTheFirstClearedAncestorEvenAfterClearingItsDescendant() {
+        final ClearRoot root = new ClearRoot();
+        final ClearRecord outer = root.outer;
+        final SimpleBean child = outer.branch().child;
+
+        for (final String leaf : List.of("name", "missing")) {
+            // Clearing the record makes the original mutable branch unreachable.
+            assertThrows(UnsupportedOperationException.class,
+                    () -> Beans.clearProps(root, "title", "outer.branch.child", "OUTER", "outer.branch.child." + leaf));
+            assertEquals("keep", root.title);
+            assertSame(outer, root.outer);
+            assertSame(child, outer.branch().child);
+            assertEquals("original", child.getName());
+        }
+    }
+
+    public static final class ClearOuter {
+        public String title = "keep";
+        @com.landawn.abacus.annotation.JsonXmlField(aliases = "qualified.alias.for.parent")
+        public ThreeLevelMutableOuter parent = new ThreeLevelMutableOuter();
+    }
+
+    @Test
+    public void testClearPropsChecksEarlierShallowAliasesBeforeReadingADeeperPath() {
+        final ClearOuter bean = new ClearOuter();
+        final ThreeLevelMutableOuter parent = bean.parent;
+        final SimpleBean leaf = new SimpleBean("keep", 23);
+        final MiddleLeafRecord middle = new MiddleLeafRecord(leaf);
+        parent.setMid(middle);
+
+        for (final String key : List.of("parent.mid.leaf.name", "parent.mid.leaf.missing")) {
+            // A two-part name needs no read while it is being validated, but it can still clear
+            // an ancestor needed by a deeper path encountered later.
+            assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(bean, "title", "PARENT.MID", key));
+            // This spelling contains three dots but resolves to a single direct property.
+            assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(bean, "qualified.alias.for.parent", key));
+            assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(bean, "parent.mid.leaf.age", "parent.mid.leaf.name", "PARENT.MID", key));
+            assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(bean, "title", "parent", "PARENT.MID", key));
+            assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(bean, "title", "PARENT.MID", "parent", key));
+            assertEquals("keep", bean.title);
+            assertSame(parent, bean.parent);
+            assertSame(middle, parent.getMid());
+            assertEquals("keep", leaf.getName());
+            assertEquals(23, leaf.getAge());
+        }
+
+        Beans.clearProps(bean, "parent.mid.leaf.name", "parent.mid.leaf.age");
+        assertNull(leaf.getName());
+        assertEquals(0, leaf.getAge());
+    }
+
+    public static final class ClearGroups {
+        private final List<ClearRecord> backing = new ArrayList<>();
+        @AccessFieldByMethod
+        private List<ClearRecord> byMethod = new ArrayList<>();
+        public List<ClearRecord> writable = new ArrayList<>();
+
+        public List<ClearRecord> getItems() {
+            return backing;
+        }
+
+        public List<ClearRecord> getByMethod() {
+            return byMethod;
+        }
+
+        public List<ClearRecord> getWritable() {
+            return writable;
+        }
+    }
+
+    public static final class GroupHolder {
+        public ClearGroups groups = new ClearGroups();
+    }
+
+    @Test
+    public void testClearingGetterBoundCollectionsKeepsTheirNestedValuesReachable() {
+        Beans.registerXmlBindingClass(ClearGroups.class);
+        final GroupHolder owner = new GroupHolder();
+        final ClearGroups groups = owner.groups;
+        final ClearBranch branch = new ClearBranch();
+        final ClearRecord record = new ClearRecord(branch);
+        groups.getItems().add(record);
+        groups.getByMethod().add(record);
+        groups.getWritable().add(record);
+
+        Beans.clearProps(groups, "items", "items.branch.child.name");
+        assertSame(record, groups.getItems().getFirst());
+        assertNull(branch.child.getName());
+
+        Beans.clearProps(owner, "groups.byMethod", "groups.byMethod.branch.child.age");
+        assertSame(record, groups.getByMethod().getFirst());
+        assertEquals(0, branch.child.getAge());
+
+        // A direct field write would replace the list and require constructing the record.
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(groups, "writable", "writable.branch.child.age"));
+        assertSame(record, groups.getWritable().getFirst());
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static final class RepeatedSetter {
+        @AccessFieldByMethod
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String value) {
+            throw new IllegalStateException("first write");
+        }
+
+        public String getDisplay() {
+            return name;
+        }
+    }
+
+    @Test
+    public void testCompactPropertyNamesDoNotRequireExpandingAListBeforeTheFirstWrite() {
+        final List<String> names = Collections.nCopies(Integer.MAX_VALUE, "name");
+        final RepeatedSetter bean = new RepeatedSetter();
+        assertTrue(Beans.newRandomBeanList(RepeatedSetter.class, names, 0).isEmpty());
+        assertTrue(Beans.newRandomBeanList(RepeatedSetter.class, ImmutableList.wrap(names).reversed(), 0).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> Beans.newRandomBeanList(RepeatedSetter.class, names, -1));
+        assertTrue(Beans.mapsToBeans(null, names, RepeatedSetter.class).isEmpty());
+        assertEquals(Arrays.asList(null, null), Beans.mapsToBeans(Arrays.asList(null, null), names, RepeatedSetter.class));
+
+        assertEquals("first write", assertThrows(IllegalStateException.class, () -> Beans.clearProps(bean, names)).getMessage());
+        assertEquals("first write", assertThrows(IllegalStateException.class, () -> Beans.randomize(bean, names)).getMessage());
+        assertEquals("first write", assertThrows(IllegalStateException.class, () -> Beans.newRandomBean(RepeatedSetter.class, names)).getMessage());
+        assertEquals("first write",
+                assertThrows(IllegalStateException.class, () -> Beans.mapsToBeans(List.of(Map.of("name", "changed")), names, RepeatedSetter.class))
+                        .getMessage());
+    }
+
+    @Test
+    public void testCompactSelectionsValidateNamesBeyondIntegerMaxBeforeWriting() {
+        final RepeatedSetter bean = new RepeatedSetter();
+        assertTrue(Beans.getPropNameList(RepeatedSetter.class).contains("display"));
+
+        for (final String invalid : List.of("missing", "display")) {
+            final Multiset<String> names = new Multiset<>(java.util.LinkedHashMap.class);
+            names.add("name", Integer.MAX_VALUE);
+            names.add(invalid);
+
+            assertThrows(IllegalArgumentException.class, () -> Beans.clearProps(bean, names));
+            assertThrows(IllegalArgumentException.class, () -> Beans.randomize(bean, names));
+            assertThrows(IllegalArgumentException.class, () -> Beans.newRandomBean(RepeatedSetter.class, names));
+            assertThrows(IllegalArgumentException.class, () -> Beans.newRandomBeanList(RepeatedSetter.class, names, 0));
+            assertThrows(IllegalArgumentException.class, () -> Beans.mapsToBeans(List.of(), names, RepeatedSetter.class));
+        }
+    }
+
+    public static final class WriteRecorder {
+        @AccessFieldByMethod
+        private String name;
+        private final List<String> written = new ArrayList<>();
+        private Collection<String> selection;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String value) {
+            name = value;
+            written.add(value);
+
+            if (selection != null) {
+                selection.clear();
+            }
+        }
+    }
+
+    @Test
+    public void testCompactSelectionsPreserveAliasesAndSnapshotEveryAssignment() {
+        final Multiset<String> names = new Multiset<>(java.util.LinkedHashMap.class);
+        names.add("NAME", 20);
+        names.add("name", 6);
+
+        final AtomicInteger checks = new AtomicInteger();
+        final Map<String, Object> source = new java.util.LinkedHashMap<>() {
+            @Override
+            public boolean containsKey(final Object key) {
+                checks.incrementAndGet();
+                names.clear();
+                return super.containsKey(key);
+            }
+        };
+        source.put("NAME", "upper");
+        source.put("name", "lower");
+        final List<WriteRecorder> rows = Beans.mapsToBeans(Collections.nCopies(2, source), names, WriteRecorder.class);
+        assertEquals(52, checks.get());
+        assertTrue(names.isEmpty());
+        for (final WriteRecorder row : rows) {
+            assertEquals(26, row.written.size());
+            assertEquals(Collections.nCopies(20, "upper"), row.written.subList(0, 20));
+            assertEquals(Collections.nCopies(6, "lower"), row.written.subList(20, 26));
+        }
+
+        names.add("NAME", 20);
+        names.add("name", 6);
+        for (final WriteRecorder row : Beans.newRandomBeanList(WriteRecorder.class, names, 2)) {
+            assertEquals(26, row.written.size());
+            assertTrue(row.written.stream().allMatch(value -> value != null && value.length() == 16));
+        }
+
+        final WriteRecorder target = new WriteRecorder();
+        target.selection = names;
+        Beans.clearProps(target, names);
+        assertTrue(names.isEmpty());
+        assertEquals(Collections.nCopies(26, null), target.written);
+    }
+
+    public static final class ChangingIntermediate {
+        public String title = "keep";
+        @AccessFieldByMethod
+        private ClearBranch branch = new ClearBranch();
+        private int reads;
+
+        public ClearBranch getBranch() {
+            if (++reads == 2) {
+                throw new IllegalStateException("second read");
+            }
+
+            return branch;
+        }
+
+        public void setBranch(final ClearBranch value) {
+            branch = value;
+        }
+    }
+
+    @Test
+    public void testCompactSelectionsStillCheckAnEffectfulIntermediateForEachOccurrence() {
+        final ChangingIntermediate target = new ChangingIntermediate();
+        final Multiset<String> names = new Multiset<>(java.util.LinkedHashMap.class);
+        names.add("title");
+        names.add("branch.child.name", 24);
+
+        assertEquals("second read", assertThrows(IllegalStateException.class, () -> Beans.clearProps(target, names)).getMessage());
+        assertEquals("keep", target.title);
+        assertEquals(2, target.reads);
+    }
+
+    @Test
+    public void testBuilderGuardsReentrantCallbacksAndReleasesBeanAfterFailure() {
+        final SimpleBean bean = new SimpleBean("John", 25);
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(bean).deep().filter((name, value) -> {
+            Beans.deepBeanToMap(bean);
+            return true;
+        }).toMap());
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(bean).flat().toMap(size -> Beans.beanToFlatMap(bean)));
+        assertEquals("John", Beans.mapBuilder(bean).deep().toMap().get("name"));
+    }
+
+    public static final class ClearingBean {
+        private final List<String> selection = new ArrayList<>(List.of("name", "age"));
+        public int age = 22;
+
+        // Direct field access would bypass the setter that mutates the caller's selection.
+        @AccessFieldByMethod
+        private String name = "John";
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+            selection.clear();
+        }
+    }
+
+    @Test
+    public void testClearPropsAppliesValidatedNamesWhenSetterChangesSelection() {
+        final ClearingBean bean = new ClearingBean();
+        Beans.clearProps(bean, bean.selection);
+        assertNull(bean.getName());
+        assertEquals(0, bean.age);
+        assertTrue(bean.selection.isEmpty());
     }
 
     @Test
@@ -3265,6 +3603,37 @@ public class BeansTest extends BeansTestSupport {
         }
     }
 
+    public static class PrimitiveArrayField {
+        public int[] ids = { 1 };
+        private Integer[] other = { 2 };
+
+        public Integer[] getIds() {
+            return other;
+        }
+
+        public void setIds(final Integer[] ids) {
+            other = ids;
+        }
+    }
+
+    @AccessFieldByMethod
+    public static class ArrayByMethod extends PrimitiveArrayField {
+    }
+
+    @Test
+    public void primitiveArrayFieldDoesNotClaimTheBoxedArrayAccessors() {
+        final PrimitiveArrayField field = new PrimitiveArrayField();
+        assertNull(Beans.getPropGetter(PrimitiveArrayField.class, "ids"));
+        assertNull(Beans.getPropSetter(PrimitiveArrayField.class, "ids"));
+        assertSame(field.ids, Beans.getPropValue(field, "ids"));
+
+        final ArrayByMethod methods = new ArrayByMethod();
+        final Integer[] values = { 3 };
+        Beans.setPropValue(methods, "ids", values);
+        assertSame(values, Beans.getPropValue(methods, "ids"));
+        assertArrayEquals(new int[] { 1 }, methods.ids);
+    }
+
     // Regression of the isClaimedByIncompatibleBareField guard: a boxed getter/setter over a primitive public field is
     // compatible with it (int vs Integer), so the accessors are still found. In field mode the field stays the storage.
     @Test
@@ -4822,6 +5191,74 @@ public class BeansTest extends BeansTestSupport {
         final RecordHolderOuter withChild = new RecordHolderOuter();
         withChild.setHolder(new ImmutableEntityHolder(child));
         assertThrows(IllegalArgumentException.class, () -> Beans.clearProps(withChild, "holder.child.bogus"));
+    }
+
+    public static final class ArrayBuilderBean {
+        private final int[] ids;
+        private final Integer[] boxed;
+
+        private ArrayBuilderBean(final Builder builder) {
+            ids = builder.ids;
+            boxed = builder.boxed;
+        }
+
+        public int[] getIds() {
+            return ids;
+        }
+
+        public Integer[] getBoxed() {
+            return boxed;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private int[] ids;
+            private Integer[] boxed;
+
+            public Builder ids(final Integer... values) {
+                throw new AssertionError("Cannot pass an int[] to Integer...");
+            }
+
+            public Builder ids(final java.io.Serializable values) {
+                ids = (int[]) values;
+                return this;
+            }
+
+            public Builder boxed(final Object[] values) {
+                boxed = (Integer[]) values;
+                return this;
+            }
+
+            public Builder boxed(final int... values) {
+                throw new AssertionError("Cannot pass an Integer[] to int...");
+            }
+
+            public ArrayBuilderBean build() {
+                return new ArrayBuilderBean(this);
+            }
+        }
+    }
+
+    @Test
+    public void builderPrefersAssignableArrayParametersOverIncompatibleVarargs() {
+        final int[] ids = { 1, 2 };
+        final Integer[] boxed = { 3, null };
+        final ArrayBuilderBean source = ArrayBuilderBean.builder().ids(ids).boxed(boxed).build();
+        final ArrayBuilderBean copy = Beans.copy(source);
+        assertSame(ids, copy.ids);
+        assertSame(boxed, copy.boxed);
+        assertEquals(java.io.Serializable.class, Beans.getPropSetter(ArrayBuilderBean.Builder.class, "ids").getParameterTypes()[0]);
+        assertEquals(Object[].class, Beans.getPropSetter(ArrayBuilderBean.Builder.class, "boxed").getParameterTypes()[0]);
+
+        final ArrayBuilderBean mapped = Beans.mapToBean(Map.of("ids", ids, "boxed", boxed), ArrayBuilderBean.class);
+        assertSame(ids, mapped.ids);
+        assertSame(boxed, mapped.boxed);
+        final ArrayBuilderBean parsed = N.fromJson(N.toJson(source), ArrayBuilderBean.class);
+        assertArrayEquals(ids, parsed.ids);
+        assertArrayEquals(boxed, parsed.boxed);
     }
 
     public static final class OverloadedBuilderBeanA {

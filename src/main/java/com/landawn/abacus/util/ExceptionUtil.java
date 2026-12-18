@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -71,7 +72,7 @@ import com.landawn.abacus.util.u.Optional;
  */
 public final class ExceptionUtil {
 
-    private static final int MAX_DEPTH_FOR_LOOP_CAUSE = 100;
+    static final int MAX_DEPTH_FOR_LOOP_CAUSE = 100;
 
     private ExceptionUtil() {
         // Utility class - prevent instantiation
@@ -94,13 +95,10 @@ public final class ExceptionUtil {
 
         toRuntimeExceptionFuncMap.put(InterruptedException.class, e -> new UncheckedInterruptedException((InterruptedException) e));
 
-        toRuntimeExceptionFuncMap.put(ExecutionException.class, e -> e.getCause() == null ? new UncheckedException(e) : toRuntimeException(e.getCause()));
-
-        toRuntimeExceptionFuncMap.put(InvocationTargetException.class,
-                e -> e.getCause() == null ? new UncheckedException(e) : toRuntimeException(e.getCause()));
-
-        toRuntimeExceptionFuncMap.put(UndeclaredThrowableException.class,
-                e -> e.getCause() == null ? (UndeclaredThrowableException) e : toRuntimeException(e.getCause()));
+        // Non-null causes have already been unwrapped before mapper selection.
+        toRuntimeExceptionFuncMap.put(ExecutionException.class, UncheckedException::new);
+        toRuntimeExceptionFuncMap.put(InvocationTargetException.class, UncheckedException::new);
+        toRuntimeExceptionFuncMap.put(UndeclaredThrowableException.class, e -> (UndeclaredThrowableException) e);
     }
 
     private static final Function<Throwable, RuntimeException> RUNTIME_FUNC = e -> (RuntimeException) e;
@@ -374,46 +372,424 @@ public final class ExceptionUtil {
      * @throws NullPointerException if a registered exception mapper invoked for {@code e} returns {@code null}
      * @throws Error if {@code throwIfItIsError} is true and the exception remaining after unwrapping execution, invocation, or undeclared-throwable wrappers is an {@code Error}
      */
-    public static RuntimeException toRuntimeException(Throwable e, final boolean callInterrupt, final boolean throwIfItIsError)
+    public static RuntimeException toRuntimeException(final Throwable e, final boolean callInterrupt, final boolean throwIfItIsError)
             throws IllegalArgumentException, Error {
+        return convert(e, callInterrupt, throwIfItIsError, WrapperSuppression.IGNORE);
+    }
+
+    // Carry a worker or deferred callback's original failure across an internal API that
+    // cannot declare its checked type. Callers must retain their public exception contract.
+    @SuppressWarnings("unchecked")
+    static <X extends Throwable> RuntimeException sneakyThrow(final Throwable failure) throws X {
+        throw (X) failure;
+    }
+
+    // Try may receive a shared exception from a Future. Streams preserve cleanup from
+    // discarded wrappers. IOUtil also promises later close failures directly on the
+    // propagated exception, even when a custom mapper keeps the first failure as a cause.
+    enum WrapperSuppression {
+        IGNORE, ON_NEW_EXCEPTION, ALWAYS, DIRECT_ON_CLOSE;
+
+        boolean preservesReplacedSource() {
+            // ON_NEW_EXCEPTION must also preserve cleanup failures attached to a source exception
+            // replaced or discarded by a custom mapper, while still refusing to mutate a shared cause.
+            return this != IGNORE;
+        }
+    }
+
+    static RuntimeException convertCloseFailure(final Throwable failure) {
+        return convert(failure, true, true, WrapperSuppression.DIRECT_ON_CLOSE);
+    }
+
+    static RuntimeException convert(final Throwable e, final boolean callInterrupt, final boolean throwIfItIsError, final WrapperSuppression policy) {
+        return convert(e, callInterrupt, throwIfItIsError, policy, null);
+    }
+
+    static RuntimeException convert(final Throwable e, final boolean callInterrupt, final boolean throwIfItIsError, final WrapperSuppression policy,
+            final IdentityHashMap<Throwable, Throwable> observedCauses) {
+        return convert(e, callInterrupt, throwIfItIsError, policy, observedCauses, null);
+    }
+
+    // Try runs its final action after conversion. Remember discarded wrappers only when
+    // the returned exception might be shared. Looking them up again could call a user's
+    // getCause() twice, potentially selecting a different cause.
+    static final class FinalCleanup {
+        private RuntimeException shared;
+        private List<Throwable> wrappers;
+
+        void suppress(final Throwable primary, final Throwable cleanup) {
+            if (primary == cleanup) {
+                return;
+            }
+            if (primary == shared) {
+                final UncheckedException local = new UncheckedException(primary);
+                transferConversionFailures(local, primary, wrappers, WrapperSuppression.ON_NEW_EXCEPTION, false, null);
+                suppressOnce(local, cleanup);
+                throw local;
+            }
+            suppressOnce(primary, cleanup);
+        }
+    }
+
+    static RuntimeException convert(Throwable e, final boolean callInterrupt, final boolean throwIfItIsError, final WrapperSuppression policy,
+            IdentityHashMap<Throwable, Throwable> observedCauses, final FinalCleanup finalCleanup) {
         N.checkArgNotNull(e, cs.e);
 
-        // Unwrap wrapper exceptions first (depth-bounded for cyclic cause chains) so that the
-        // callInterrupt/throwIfItIsError flags are applied to the unwrapped cause as well.
+        final Throwable original = e;
         int unwrapDepth = 0;
         boolean unwrappedFromAnotherThread = false;
+        List<Throwable> wrappers = null;
 
-        while ((e instanceof ExecutionException || e instanceof InvocationTargetException || e instanceof UndeclaredThrowableException) && e.getCause() != null
-                && unwrapDepth++ < MAX_DEPTH_FOR_LOOP_CAUSE) {
-            // An ExecutionException reports what a task threw on *another* thread, so an InterruptedException
-            // found underneath it says nothing about the thread running this conversion. InvocationTargetException
-            // and UndeclaredThrowableException are raised on the calling thread and keep their meaning.
-            unwrappedFromAnotherThread = unwrappedFromAnotherThread || e instanceof ExecutionException;
-            e = e.getCause();
-        }
+        while (e instanceof ExecutionException || e instanceof InvocationTargetException || e instanceof UndeclaredThrowableException) {
+            // A wrapper can override getCause(). Keep the actual path observed during unwrapping,
+            // reusing Try's earlier observation when available. A mapper can retain part of this path.
+            final Throwable cause;
+            try {
+                cause = policy == WrapperSuppression.ON_NEW_EXCEPTION ? diagnosticCause(e, observedCauses) : causeOf(e, observedCauses);
+            } catch (final Throwable failure) {
+                // A failed cause lookup during close must not discard cleanup failures
+                // attached before conversion, including those from the later resources.
+                if (policy.preservesReplacedSource()) {
+                    transferConversionFailures(failure, e, unwrapDepth == 1 ? List.of(original) : wrappers, policy, true, null);
+                }
+                throw failure;
+            }
 
-        if ((e instanceof ExecutionException || e instanceof InvocationTargetException || e instanceof UndeclaredThrowableException) && e.getCause() != null) {
-            // Cyclic cause chain exhausted the depth budget: wrap directly instead of dispatching
-            // to the recursive wrapper converters (avoids StackOverflowError).
-            return new UncheckedException(e);
-        }
+            // A nested chain can loop back into the same wrapper. Observe each edge once, even
+            // if its accessor changes on a second call. A single ordinary cause needs no map.
+            if (observedCauses == null
+                    && (cause instanceof ExecutionException || cause instanceof InvocationTargetException || cause instanceof UndeclaredThrowableException)) {
+                observedCauses = new IdentityHashMap<>(2);
+            }
+            if (observedCauses != null) {
+                observedCauses.put(e, cause);
+            }
+            if (cause == null) {
+                break;
+            }
 
-        if (throwIfItIsError && e instanceof Error) {
-            throw (Error) e;
+            if (unwrapDepth++ >= MAX_DEPTH_FOR_LOOP_CAUSE) {
+                final RuntimeException converted = new UncheckedException(e);
+                transferConversionFailures(converted, e, wrappers, policy, false, null);
+                return converted;
+            }
+
+            // The usual case is a single wrapper. Allocate a mutable path only on the second step.
+            if (unwrapDepth > 1 && policy != WrapperSuppression.IGNORE) {
+                if (wrappers == null) {
+                    wrappers = new ArrayList<>(2);
+                    wrappers.add(original);
+                }
+                wrappers.add(e);
+            }
+
+            // A task's interruption must not interrupt the thread converting its ExecutionException.
+            unwrappedFromAnotherThread |= e instanceof ExecutionException;
+            e = cause;
         }
 
         if (callInterrupt && e instanceof InterruptedException && !unwrappedFromAnotherThread) {
             Thread.currentThread().interrupt();
         }
 
-        final Class<Throwable> cls = (Class<Throwable>) e.getClass();
-        Function<Throwable, RuntimeException> func = toRuntimeExceptionFuncMap.get(cls);
-
-        if (func == null) {
-            func = resolvedToRuntimeExceptionFuncCache.get(cls);
+        if (throwIfItIsError && e instanceof Error error) {
+            if (policy != WrapperSuppression.IGNORE) {
+                transferConversionFailures(error, e, unwrapDepth == 1 ? List.of(original) : wrappers, policy, false, null);
+            }
+            throw error;
         }
 
-        return N.requireNonNull(func.apply(e), "runtimeExceptionMapper returned null");
+        final Function<Throwable, RuntimeException> mapper = runtimeMapper(e);
+        final RuntimeException converted;
+        try {
+            converted = N.requireNonNull(mapper.apply(e), "runtimeExceptionMapper returned null");
+        } catch (final Throwable failure) {
+            if (policy.preservesReplacedSource()) {
+                final List<Throwable> discardedWrappers = unwrapDepth == 1 ? List.of(original) : wrappers;
+                final List<Throwable> deferred = transferConversionFailures(failure, e, discardedWrappers, policy, true, observedCauses);
+                // Protect a pre-existing/shared RuntimeException thrown by a custom mapper from being mutated
+                // by FinalCleanup even when no resource close failure was attached to the discarded wrappers/source.
+                if (finalCleanup != null && failure instanceof RuntimeException runtimeFailure && failure != original
+                        && (runtimeFailure == e || deferred != null || containsIdentity(discardedWrappers, runtimeFailure)
+                                || diagnosticMatch(e, t -> t == runtimeFailure, observedCauses, runtimeFailure) != null)) {
+                    finalCleanup.shared = runtimeFailure;
+                    finalCleanup.wrappers = deferred;
+                }
+            }
+            throw failure;
+        }
+
+        if (policy == WrapperSuppression.IGNORE) {
+            return converted;
+        }
+
+        final boolean custom = !BUILTIN_MAPPERS.containsKey(mapper);
+        // No transfer or deferred cleanup is needed for Try when the unwrapped cause is returned
+        // untouched without a final action, or when a built-in mapper wraps a direct failure.
+        // A custom mapper on a direct failure may discard source (and its close failures), so it must not short-circuit.
+        if (policy == WrapperSuppression.ON_NEW_EXCEPTION && finalCleanup == null && (converted == e || (unwrapDepth == 0 && !custom))) {
+            return converted;
+        }
+
+        final List<Throwable> deferred = transferConversionFailures(converted, e, unwrapDepth == 1 ? List.of(original) : wrappers, policy, custom,
+                observedCauses);
+        if (finalCleanup != null && converted != original && (converted == e || custom)) {
+            // A custom mapper can return an existing cause, too.
+            finalCleanup.shared = converted;
+            finalCleanup.wrappers = deferred;
+        }
+        return converted;
+    }
+
+    private static Function<Throwable, RuntimeException> runtimeMapper(final Throwable failure) {
+        final Function<Throwable, RuntimeException> direct = toRuntimeExceptionFuncMap.get(failure.getClass());
+        return direct != null ? direct : resolvedToRuntimeExceptionFuncCache.get(failure.getClass());
+    }
+
+    // A close batch can reuse its suppression index across a built-in identity conversion. A custom
+    // mapper may edit the primary even when it returns that same object. Check the current registration.
+    static boolean canPropagateUnchanged(final Throwable failure) {
+        return failure instanceof Error || (failure instanceof RuntimeException && !(failure instanceof UndeclaredThrowableException)
+                && BUILTIN_MAPPERS.containsKey(runtimeMapper(failure)));
+    }
+
+    // Return only discarded wrappers whose failures could not be attached to a
+    // shared cause. Try may need them later if its final action also fails.
+    @MayReturnNull
+    private static List<Throwable> transferConversionFailures(final Throwable target, final Throwable source, final List<Throwable> wrappers,
+            final WrapperSuppression policy, final boolean custom, final IdentityHashMap<Throwable, Throwable> observedCauses) {
+        if (policy == WrapperSuppression.ON_NEW_EXCEPTION && target == source) {
+            return wrappers;
+        }
+
+        // Built-in mappers retain the unwrapped source. A custom mapper can replace it
+        // entirely, in which case its cleanup failures need to travel with the wrapper failures.
+        final int size = wrappers == null ? 0 : wrappers.size();
+        final int required = policy == WrapperSuppression.DIRECT_ON_CLOSE ? 1 : 0;
+        int limit = custom && policy.preservesReplacedSource() && target != source ? size + 1 : size;
+        List<Throwable> pending = null;
+
+        for (int i = 0; i < limit; i++) {
+            final Throwable[] failures = (i == size ? source : wrappers.get(i)).getSuppressed();
+            if (failures.length == 0) {
+                continue;
+            }
+
+            if (custom && pending == null && limit > required) {
+                // Inspect user-defined causes only when there is something to transfer. Stop at the
+                // first retained wrapper so neither it nor any nested wrapper has to be read twice.
+                final IdentityHashMap<Throwable, Integer> path = new IdentityHashMap<>(size + 1);
+                for (int j = 0; j < size; j++) {
+                    path.put(wrappers.get(j), j);
+                }
+                path.put(source, size);
+
+                if (policy == WrapperSuppression.ON_NEW_EXCEPTION) {
+                    final Integer retained = path.get(target);
+                    if (retained != null) {
+                        return retained == 0 ? null : wrappers.subList(0, retained);
+                    }
+                    if (diagnosticMatch(source, t -> t == target, observedCauses, target) != null) {
+                        // Target is a pre-existing cause of source; defer source alongside any wrappers so
+                        // FinalCleanup preserves suppressed close failures attached to source without mutating target.
+                        return appendSource(wrappers, source);
+                    }
+                }
+
+                final Throwable retained = diagnosticMatch(target, path::containsKey, null, null);
+                if (retained != null) {
+                    limit = Math.max(required, path.get(retained));
+                    if (i >= limit) {
+                        break;
+                    }
+                }
+            }
+
+            pending = appendSuppressed(pending, failures);
+        }
+
+        transferSuppressed(target, pending);
+        return null;
+    }
+
+    private static List<Throwable> appendSource(final List<Throwable> wrappers, final Throwable source) {
+        if (wrappers == null || wrappers.isEmpty()) {
+            return List.of(source);
+        }
+        final List<Throwable> discarded = new ArrayList<>(wrappers.size() + 1);
+        discarded.addAll(wrappers);
+        discarded.add(source);
+        return discarded;
+    }
+
+    private static boolean containsIdentity(final List<Throwable> list, final Throwable target) {
+        if (list != null) {
+            for (int i = 0, size = list.size(); i < size; i++) {
+                if (list.get(i) == target) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // A diagnostic lookup is optional. It must not replace an operation failure or
+    // consume an interrupt meant for the user. A broken cause ends only this branch.
+    @MayReturnNull
+    static Throwable diagnosticCause(final Throwable failure, final IdentityHashMap<Throwable, Throwable> observedCauses) {
+        if (observedCauses != null && observedCauses.containsKey(failure)) {
+            return observedCauses.get(failure);
+        }
+        return diagnosticMatch(failure, null, null, null);
+    }
+
+    @MayReturnNull
+    private static Throwable diagnosticMatch(final Throwable failure, final Predicate<Throwable> test,
+            final IdentityHashMap<Throwable, Throwable> observedCauses, final Throwable onFailure) {
+        final boolean interrupted = Thread.currentThread().isInterrupted();
+        try {
+            return test == null ? failure.getCause() : firstMatch(failure, null, test, observedCauses);
+        } catch (final Throwable lookupFailure) {
+            // Be conservative when testing whether Try's mapped exception is shared.
+            // For a retained-wrapper lookup keep all known cleanup failures.
+            if (lookupFailure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            return onFailure;
+        } finally {
+            if (interrupted && !Thread.currentThread().isInterrupted()) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static List<Throwable> appendSuppressed(List<Throwable> pending, final Throwable[] failures) {
+        // The first array is already a private snapshot. Copy only if another wrapper contributes.
+        if (pending == null) {
+            return java.util.Arrays.asList(failures);
+        }
+
+        if (!(pending instanceof ArrayList<?>)) {
+            pending = new ArrayList<>(pending);
+        }
+
+        java.util.Collections.addAll(pending, failures);
+        return pending;
+    }
+
+    // A callback can close another sequence or stream that fails with this same primary,
+    // even on another thread. Each batch keeps its snapshot only while it owns the latest
+    // stamp. Stamps hold no exceptions. Collisions merely cause another snapshot.
+    static final class SuppressionIndex {
+        private static final AtomicLongArray STAMPS = new AtomicLongArray(64);
+
+        private final int slot;
+        private IdentityHashMap<Throwable, Boolean> seen;
+        private long stamp;
+
+        SuppressionIndex(final Throwable primary) {
+            // Compute this before locking. Hashing a locked object can inflate its monitor on JDK 21.
+            slot = slotOf(primary);
+        }
+
+        private static int slotOf(final Throwable primary) {
+            return System.identityHashCode(primary) & (STAMPS.length() - 1);
+        }
+
+        private static void invalidate(final Throwable primary) {
+            STAMPS.incrementAndGet(slotOf(primary));
+        }
+
+        void suppress(final Throwable primary, final Throwable failure) {
+            synchronized (primary) {
+                if (seen == null || stamp != STAMPS.get(slot)) {
+                    final Throwable[] prior = primary.getSuppressed();
+                    if (seen == null) {
+                        seen = new IdentityHashMap<>(prior.length);
+                    }
+                    for (final Throwable e : prior) {
+                        seen.put(e, Boolean.TRUE);
+                    }
+                    stamp = STAMPS.incrementAndGet(slot);
+                }
+
+                if (seen.put(failure, Boolean.TRUE) == null) {
+                    primary.addSuppressed(failure);
+                }
+            }
+        }
+    }
+
+    // Returns false only when suppression is disabled. A repeated instance can
+    // already be found by any later inspection of the primary failure.
+    static boolean suppressOnce(final Throwable primary, final Throwable failure) {
+        if (primary == failure) {
+            return true;
+        }
+
+        synchronized (primary) {
+            final Throwable[] existing = primary.getSuppressed();
+            for (final Throwable previous : existing) {
+                if (failure == previous) {
+                    return true;
+                }
+            }
+            if (existing.length > 1) {
+                SuppressionIndex.invalidate(primary);
+            }
+            primary.addSuppressed(failure);
+            return existing.length != 0 || primary.getSuppressed().length != 0;
+        }
+    }
+
+    static void transferSuppressed(final Throwable target, final List<Throwable> failures) {
+        if (failures == null || failures.isEmpty()) {
+            return;
+        }
+
+        // getSuppressed() copies the array. Snapshot it once and compare identities so
+        // concurrent conversions neither duplicate failures nor call user equals().
+        synchronized (target) {
+            final Throwable[] existing = target.getSuppressed();
+            if (existing.length > 1) {
+                SuppressionIndex.invalidate(target);
+            }
+
+            if (failures.size() <= 4) {
+                for (int i = 0; i < failures.size(); i++) {
+                    final Throwable failure = failures.get(i);
+                    if (failure != target && !alreadySuppressed(failure, existing, failures, i)) {
+                        target.addSuppressed(failure);
+                    }
+                }
+                return;
+            }
+
+            final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>(Math.max(existing.length, failures.size())));
+            java.util.Collections.addAll(seen, existing);
+
+            for (final Throwable failure : failures) {
+                if (failure != target && seen.add(failure)) {
+                    target.addSuppressed(failure);
+                }
+            }
+        }
+    }
+
+    private static boolean alreadySuppressed(final Throwable failure, final Throwable[] existing, final List<Throwable> incoming, final int index) {
+        for (final Throwable previous : existing) {
+            if (failure == previous) {
+                return true;
+            }
+        }
+
+        for (int i = 0; i < index; i++) {
+            if (failure == incoming.get(i)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -459,44 +835,81 @@ public final class ExceptionUtil {
     public static Exception tryToGetOriginalCheckedException(final Exception e) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(e, cs.e);
 
-        return tryToGetOriginalCheckedException(e, MAX_DEPTH_FOR_LOOP_CAUSE);
+        return originalCheckedException(e, null, null);
     }
 
-    /**
-     * @throws NullPointerException if {@code e} is {@code null} and {@code loopCount} is positive, or a registered exception mapper invoked to identify the wrapper returns {@code null}
-     */
-    private static Exception tryToGetOriginalCheckedException(final Exception e, int loopCount) throws NullPointerException {
-        if (loopCount <= 0) {
-            return e;
+    // The Seq/Stream bridge has to undo its own wrapping even when the source exception was
+    // itself a recognized wrapper. A stream stage may wrap the failure or replace it entirely.
+    // Remember the first cause observed at each step so neither search re-queries a user override.
+    static Exception restoreFromStream(final Exception failure, final Throwable[] origin, final int maxOriginDepth) {
+        final List<Throwable> wrappers = new ArrayList<>(2);
+        final IdentityHashMap<Throwable, Throwable> observed = origin == null ? null : new IdentityHashMap<>(4);
+
+        if (origin != null) {
+            final Exception source = (Exception) origin[0];
+            Throwable current = failure;
+            for (int depth = 0; current != null && depth < maxOriginDepth && !observed.containsKey(current); depth++) {
+                if (current == source || current == origin[1]) {
+                    if (current != source) {
+                        wrappers.add(current);
+                    }
+                    transferConversionFailures(source, source, wrappers, WrapperSuppression.ALWAYS, false, null);
+                    return source;
+                }
+
+                wrappers.add(current);
+                final Throwable cause = current.getCause();
+                observed.put(current, cause);
+                current = cause;
+            }
+            wrappers.clear();
         }
 
-        final Throwable cause = e.getCause();
+        final Exception restored = originalCheckedException(failure, observed, wrappers);
+        // A terminal step can close the stream and suppress cleanup failures on a wrapper
+        // before returning here. Keep those failures when replacing the wrapper by its cause.
+        transferConversionFailures(restored, restored, wrappers, WrapperSuppression.ALWAYS, false, null);
+        return restored;
+    }
 
-        if (e instanceof RuntimeException && cause instanceof Exception && !(cause instanceof RuntimeException)) {
-            if (e instanceof UncheckedException //
-                    || (uncheckedExceptionNameTester.test(ClassUtil.getSimpleClassName(e.getClass())))) {
-                return (Exception) cause;
+    private static Exception originalCheckedException(Exception current, final IdentityHashMap<Throwable, Throwable> observed, final List<Throwable> wrappers) {
+        for (int i = 0; i < MAX_DEPTH_FOR_LOOP_CAUSE; i++) {
+            final Throwable cause = causeOf(current, observed);
+            if (observed != null) {
+                observed.put(current, cause);
             }
 
-            Function<Throwable, RuntimeException> mapper = toRuntimeExceptionFuncMap.get(cause.getClass());
-
-            if (mapper == null) {
-                // Match forward conversion's nearest-superclass lookup and registration invalidation.
-                mapper = resolvedToRuntimeExceptionFuncCache.get(cause.getClass());
+            if (!(cause instanceof Exception nested)) {
+                break;
             }
 
-            // A mapper may choose different wrapper classes for different causes or change its own state.
-            // Built-in mappers either return UncheckedException subclasses (already handled above) or unwrap
-            // ExecutionException/InvocationTargetException causes rather than wrapping them; skipping them
-            // prevents false unwrapping and avoids throwaway Unchecked*Exception stack-trace allocations.
-            if (!BUILTIN_MAPPERS.containsKey(mapper) && mapper.apply(cause).getClass().equals(e.getClass())) {
-                return (Exception) cause;
+            if (current instanceof RuntimeException && !(nested instanceof RuntimeException) && wrapsCheckedException(current, nested)) {
+                if (wrappers != null) {
+                    wrappers.add(current);
+                }
+                return nested;
             }
-        } else if (cause instanceof Exception && (e instanceof InvocationTargetException || e instanceof ExecutionException)) {
-            return tryToGetOriginalCheckedException((Exception) cause, --loopCount);
+
+            if (!(current instanceof InvocationTargetException || current instanceof ExecutionException)) {
+                break;
+            }
+            if (wrappers != null) {
+                wrappers.add(current);
+            }
+            current = nested;
+        }
+        return current;
+    }
+
+    private static boolean wrapsCheckedException(final Exception wrapper, final Exception cause) {
+        if (wrapper instanceof UncheckedException || uncheckedExceptionNameTester.test(ClassUtil.getSimpleClassName(wrapper.getClass()))) {
+            return true;
         }
 
-        return e;
+        // Custom mappers can choose different wrappers for each cause and can change their own
+        // state. Built-in mappers are already covered above or unwrap their input.
+        final Function<Throwable, RuntimeException> mapper = runtimeMapper(cause);
+        return !BUILTIN_MAPPERS.containsKey(mapper) && mapper.apply(cause).getClass().equals(wrapper.getClass());
     }
 
     /**
@@ -517,46 +930,7 @@ public final class ExceptionUtil {
     public static boolean hasCause(final Throwable e, final Class<? extends Throwable> targetExceptionType) throws IllegalArgumentException {
         N.checkArgNotNull(targetExceptionType, cs.targetExceptionType);
 
-        if (e == null) {
-            return false;
-        }
-
-        if (targetExceptionType.isAssignableFrom(e.getClass())) {
-            return true;
-        }
-
-        Throwable cause = e.getCause();
-
-        if (cause == null || cause == e) {
-            return false;
-        }
-
-        if (targetExceptionType.isAssignableFrom(cause.getClass())) {
-            return true;
-        }
-
-        final Throwable next = cause.getCause();
-
-        if (next == null || next == e || next == cause) {
-            return false;
-        }
-
-        // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
-        // cause chains are fully traversed while cyclic chains still terminate.
-        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        seen.add(e);
-        seen.add(cause);
-        cause = next;
-
-        while (cause != null && seen.add(cause)) {
-            if (targetExceptionType.isAssignableFrom(cause.getClass())) {
-                return true;
-            }
-
-            cause = cause.getCause();
-        }
-
-        return false;
+        return firstMatch(e, targetExceptionType, null) != null;
     }
 
     /**
@@ -578,46 +952,52 @@ public final class ExceptionUtil {
     public static boolean hasCause(final Throwable e, final Predicate<? super Throwable> targetExceptionTester) throws IllegalArgumentException {
         N.checkArgNotNull(targetExceptionTester, cs.targetExceptionTester);
 
-        if (e == null) {
-            return false;
+        return firstMatch(e, null, targetExceptionTester) != null;
+    }
+
+    // Both hasCause and findCause use this traversal. Avoid an Optional or capturing lambda for a type
+    // check and defer allocation of an identity set until the chain is longer than two exceptions.
+    @MayReturnNull
+    private static Throwable firstMatch(final Throwable e, final Class<? extends Throwable> type, final Predicate<? super Throwable> test) {
+        return firstMatch(e, type, test, null);
+    }
+
+    private static Throwable causeOf(final Throwable failure, final IdentityHashMap<Throwable, Throwable> observedCauses) {
+        return observedCauses != null && observedCauses.containsKey(failure) ? observedCauses.get(failure) : failure.getCause();
+    }
+
+    @MayReturnNull
+    private static Throwable firstMatch(final Throwable e, final Class<? extends Throwable> type, final Predicate<? super Throwable> test,
+            final IdentityHashMap<Throwable, Throwable> observedCauses) {
+        if (e == null || (type != null ? type.isInstance(e) : test.test(e))) {
+            return e;
         }
 
-        if (targetExceptionTester.test(e)) {
-            return true;
+        final Throwable second = causeOf(e, observedCauses);
+        if (second == null || second == e) {
+            return null;
+        }
+        if (type != null ? type.isInstance(second) : test.test(second)) {
+            return second;
         }
 
-        Throwable cause = e.getCause();
-
-        if (cause == null || cause == e) {
-            return false;
+        Throwable cause = causeOf(second, observedCauses);
+        if (cause == null || cause == e || cause == second) {
+            return null;
         }
 
-        if (targetExceptionTester.test(cause)) {
-            return true;
-        }
-
-        final Throwable next = cause.getCause();
-
-        if (next == null || next == e || next == cause) {
-            return false;
-        }
-
-        // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
-        // cause chains are fully traversed while cyclic chains still terminate.
-        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>(4));
         seen.add(e);
-        seen.add(cause);
-        cause = next;
-
+        seen.add(second);
         while (cause != null && seen.add(cause)) {
-            if (targetExceptionTester.test(cause)) {
-                return true;
+            if (type != null ? type.isInstance(cause) : test.test(cause)) {
+                return cause;
             }
 
-            cause = cause.getCause();
+            cause = causeOf(cause, observedCauses);
         }
 
-        return false;
+        return null;
     }
 
     /**
@@ -633,46 +1013,7 @@ public final class ExceptionUtil {
      * @return {@code true} if the exception chain contains a SQL-related exception; {@code false} if {@code e} is {@code null}
      */
     public static boolean hasSQLCause(final Throwable e) {
-        if (e == null) {
-            return false;
-        }
-
-        if (isSQLRelated(e)) {
-            return true;
-        }
-
-        Throwable cause = e.getCause();
-
-        if (cause == null || cause == e) {
-            return false;
-        }
-
-        if (isSQLRelated(cause)) {
-            return true;
-        }
-
-        final Throwable next = cause.getCause();
-
-        if (next == null || next == e || next == cause) {
-            return false;
-        }
-
-        // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
-        // cause chains are fully traversed while cyclic chains still terminate.
-        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        seen.add(e);
-        seen.add(cause);
-        cause = next;
-
-        while (cause != null && seen.add(cause)) {
-            if (isSQLRelated(cause)) {
-                return true;
-            }
-
-            cause = cause.getCause();
-        }
-
-        return false;
+        return firstMatch(e, null, ExceptionUtil::isSQLRelated) != null;
     }
 
     private static boolean isSQLRelated(final Throwable cause) {
@@ -697,46 +1038,7 @@ public final class ExceptionUtil {
      * @return {@code true} if the exception chain contains an IO-related exception; {@code false} if {@code e} is {@code null}
      */
     public static boolean hasIOCause(final Throwable e) {
-        if (e == null) {
-            return false;
-        }
-
-        if (isIORelated(e)) {
-            return true;
-        }
-
-        Throwable cause = e.getCause();
-
-        if (cause == null || cause == e) {
-            return false;
-        }
-
-        if (isIORelated(cause)) {
-            return true;
-        }
-
-        final Throwable next = cause.getCause();
-
-        if (next == null || next == e || next == cause) {
-            return false;
-        }
-
-        // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
-        // cause chains are fully traversed while cyclic chains still terminate.
-        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        seen.add(e);
-        seen.add(cause);
-        cause = next;
-
-        while (cause != null && seen.add(cause)) {
-            if (isIORelated(cause)) {
-                return true;
-            }
-
-            cause = cause.getCause();
-        }
-
-        return false;
+        return firstMatch(e, null, ExceptionUtil::isIORelated) != null;
     }
 
     private static boolean isIORelated(final Throwable cause) {
@@ -894,46 +1196,7 @@ public final class ExceptionUtil {
     public static <E extends Throwable> Optional<E> findCause(final Throwable e, final Class<? extends E> targetExceptionType) throws IllegalArgumentException {
         N.checkArgNotNull(targetExceptionType, cs.targetExceptionType);
 
-        if (e == null) {
-            return Optional.empty();
-        }
-
-        if (targetExceptionType.isAssignableFrom(e.getClass())) {
-            return Optional.of((E) e);
-        }
-
-        Throwable cause = e.getCause();
-
-        if (cause == null || cause == e) {
-            return Optional.empty();
-        }
-
-        if (targetExceptionType.isAssignableFrom(cause.getClass())) {
-            return Optional.of((E) cause);
-        }
-
-        final Throwable next = cause.getCause();
-
-        if (next == null || next == e || next == cause) {
-            return Optional.empty();
-        }
-
-        // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
-        // cause chains are fully traversed while cyclic chains still terminate.
-        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        seen.add(e);
-        seen.add(cause);
-        cause = next;
-
-        while (cause != null && seen.add(cause)) {
-            if (targetExceptionType.isAssignableFrom(cause.getClass())) {
-                return Optional.of((E) cause);
-            }
-
-            cause = cause.getCause();
-        }
-
-        return Optional.empty();
+        return Optional.ofNullable(targetExceptionType.cast(firstMatch(e, targetExceptionType, null)));
     }
 
     /**
@@ -962,46 +1225,7 @@ public final class ExceptionUtil {
     public static Optional<Throwable> findCause(final Throwable e, final Predicate<? super Throwable> targetExceptionTester) throws IllegalArgumentException {
         N.checkArgNotNull(targetExceptionTester, cs.targetExceptionTester);
 
-        if (e == null) {
-            return Optional.empty();
-        }
-
-        if (targetExceptionTester.test(e)) {
-            return Optional.of(e);
-        }
-
-        Throwable cause = e.getCause();
-
-        if (cause == null || cause == e) {
-            return Optional.empty();
-        }
-
-        if (targetExceptionTester.test(cause)) {
-            return Optional.of(cause);
-        }
-
-        final Throwable next = cause.getCause();
-
-        if (next == null || next == e || next == cause) {
-            return Optional.empty();
-        }
-
-        // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
-        // cause chains are fully traversed while cyclic chains still terminate.
-        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        seen.add(e);
-        seen.add(cause);
-        cause = next;
-
-        while (cause != null && seen.add(cause)) {
-            if (targetExceptionTester.test(cause)) {
-                return Optional.of(cause);
-            }
-
-            cause = cause.getCause();
-        }
-
-        return Optional.empty();
+        return Optional.ofNullable(firstMatch(e, null, targetExceptionTester));
     }
 
     //-----------------------------------------------------------------------
@@ -1114,7 +1338,7 @@ public final class ExceptionUtil {
             // Not e.getClass().getCanonicalName(): an anonymous or local exception class has no canonical
             // name and would hand back null, which then flows out of this non-@MayReturnNull method (and
             // renders as the literal "null" in the withExceptionClassName form). ClassUtil falls back to
-            // getName() for exactly those classes - the same resolution this file already uses at line 209.
+            // getName() for exactly those classes - the same resolution registerRuntimeExceptionMapper uses.
             msg = ClassUtil.getCanonicalClassName(e.getClass());
         }
 

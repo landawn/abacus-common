@@ -10,6 +10,11 @@ public final class SupplierReviewFixtures {
     private SupplierReviewFixtures() {
     }
 
+    // MapsBackingMapTest registers a factory that reuses its caller's empty input.
+    public static final class EmptyTemplate extends java.util.HashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+    }
+
     // Reserved for AnonymousContainerConstructionTest, which registers global factories for these two classes.
     public static java.util.ArrayList<String> anonymousList() {
         return new java.util.ArrayList<>() {

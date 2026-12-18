@@ -24,11 +24,8 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Triple;
@@ -37,6 +34,11 @@ import com.landawn.abacus.util.Triple;
  * Type handler for {@link Triple} objects. This class provides serialization and
  * deserialization support for Triple instances, which contain three values (left, middle, right).
  * The serialization format is a JSON array: [left, middle, right].
+ *
+ * <p>The nesting limit of 256 active containers is shared with other wrappers, including
+ * tuples, optionals and HBase columns. Plain appending also counts object arrays, maps and
+ * collections. Exceeding the limit raises {@link IllegalArgumentException} during plain appending
+ * or {@link com.landawn.abacus.exception.ParsingException} when rendering a serialized value.</p>
  *
  * @param <L> the type of the left element
  * @param <M> the type of the middle element
@@ -68,7 +70,7 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
         this(TypeFactory.getType(leftTypeName), TypeFactory.getType(middleTypeName), TypeFactory.getType(rightTypeName));
     }
 
-    private TripleType(final Type<L> leftType, final Type<M> middleType, final Type<R> rightType) {
+    TripleType(final Type<L> leftType, final Type<M> middleType, final Type<R> rightType) {
         super(ClassUtil.getCanonicalClassName(Triple.class) + SK.LESS_THAN + leftType.name() + SK.COMMA_SPACE + middleType.name() + SK.COMMA_SPACE
                 + rightType.name() + SK.GREATER_THAN);
 
@@ -138,8 +140,7 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
     }
 
     /**
-     * Converts a Triple object to its string representation.
-     * The format is a JSON array: [left, middle, right].
+     * Writes a triple as the JSON array {@code [left, middle, right]}.
      * Each element is serialized by its declared element type handler from {@link #parameterTypes()}
      * (or the element's runtime type handler when the declared element type is {@code Object}),
      * delegating to {@link #serializeTo(CharacterWriter, Triple, JsonXmlSerConfig)}.
@@ -151,43 +152,16 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
      * String str = type.stringOf(triple);   // Returns ["A", 1, 3.14]
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the Triple object to convert, may be {@code null}
      * @return the JSON string representation, or {@code null} if {@code x} is {@code null}
-     * @throws RuntimeException if a value or bean property cannot be serialized by its selected type handler.
+     * @throws UncheckedIOException if the selected serializer reports an I/O failure
+     * @throws RuntimeException if a value or bean property cannot be serialized by its selected type handler
      * @see #valueOf(String)
      * @see #valueOf(Object)
      */
     @Override
     public String stringOf(final Triple<L, M, R> x) throws RuntimeException {
-        if (x == null) {
-            return null;
-        }
-
-        final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
-        Throwable failure = null;
-
-        try {
-            // Behaviour change (kept by owner decision): this used to serialize N.asArray(left, middle, right) with the
-            // JSON parser, i.e. each slot by the handler of its runtime class. serializeTo writes each slot with its
-            // declared handler (runtime class only for an Object slot), so stringOf agrees with serializeTo and valueOf(String).
-            serializeTo(bw, x, Utils.jsc);
-
-            return bw.toString();
-        } catch (final IOException e) {
-            failure = e;
-            throw new UncheckedIOException(e);
-        } catch (final RuntimeException | Error e) {
-            failure = e;
-            throw e;
-        } finally {
-            Utils.recycle(bw, failure);
-        }
+        return x == null ? null : Utils.serializeTuple(this, x);
     }
 
     /**
@@ -200,10 +174,6 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
      * Triple<String, Integer, Double> triple = type.valueOf("[\"A\", 1, 3.14]");
      * // triple.left() = "A", triple.middle() = 1, triple.right() = 3.14
      * }</pre>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * <p>Each slot is parsed directly from its JSON token using the declared type, preserving decimal
      * precision and scale for decimal types, including nested generic values. Numeric slots follow the
@@ -239,33 +209,20 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
     }
 
     /**
-     * Appends the string representation of a Triple object to the given Appendable.
-     * Writes the format: [left, middle, right].
-     * <p>
-     * Each element is appended by its declared element type handler. When that declared type is {@code Object} the
-     * handler of the element's runtime class is used instead, exactly as
-     * {@link #serializeTo(CharacterWriter, Triple, JsonXmlSerConfig)} does, so a map, collection or bean element keeps
-     * the {@code toString()}-style form rather than falling back to {@code ObjectType}'s JSON {@code stringOf}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Appends the triple as {@code [left, middle, right]} or the literal {@code null} for a null reference.
+     * Each element uses its declared handler. A non-null element declared as {@code Object}
+     * uses its runtime handler, so nested maps, collections and arrays keep their display format.
+     * For a serialized representation, see {@link #stringOf(Triple)}.
      *
-     * @param appendable the Appendable to write to
-     * @param x the Triple object to append, may be {@code null}
-     * @throws NullPointerException if {@code appendable} is {@code null}.
-     * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * <p>For a non-null triple, the handler flushes any temporary buffer it creates.
+     * The caller retains ownership of the destination.</p>
+     *
+     * @param appendable the destination
+     * @param x the triple to append, possibly {@code null}
+     * @throws NullPointerException if {@code appendable} is {@code null}
+     * @throws IOException if writing or flushing the temporary buffer fails
+     * @throws IllegalArgumentException if the append path contains a cycle or more than 256 tracked containers
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void appendTo(final Appendable appendable, final Triple<L, M, R> x) throws NullPointerException, IOException, RuntimeException {
@@ -278,8 +235,7 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
 
             try {
                 if (appendable instanceof Writer writer) {
-                    final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
-                    final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+                    final BufferedWriter bw = Utils.appendWriter(writer);
                     Throwable failure = null;
 
                     try {
@@ -292,16 +248,12 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
                         AbstractTupleType.appendElement(bw, rightType, x.right());
 
                         bw.write(SK._BRACKET_R);
-
-                        if (!isBufferedWriter) {
-                            bw.flush();
-                        }
                     } catch (final IOException | RuntimeException | Error e) {
                         failure = e;
                         throw e;
                     } finally {
-                        if (!isBufferedWriter) {
-                            Utils.recycle((BufferedWriter) bw, failure);
+                        if (bw != writer) {
+                            Utils.recycle(bw, failure);
                         }
                     }
                 } else {
@@ -322,38 +274,24 @@ public class TripleType<L, M, R> extends AbstractType<Triple<L, M, R>> {
     }
 
     /**
-     * Writes the character representation of a Triple object to the given CharacterWriter.
-     * This method is used for JSON/XML serialization. Writes the format: [left, middle, right].
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * Each element is written by its declared element type handler. When the declared element type is {@code Object}
-     * the handler of the element's runtime class is used instead, so an {@code Object} slot holding {@code 1} is
-     * written as {@code 1} rather than {@code "1"}. An element whose (declared or runtime) handler is not
-     * {@linkplain Type#isSerializable() serializable} delegates via
-     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)}: structured handlers
-     * (beans, maps, {@code List<Object>}, i.e., {@link SerializationType} other than {@link SerializationType#UNKNOWN})
-     * write compact embedded JSON directly to a {@link com.landawn.abacus.util.BufferedJsonWriter} (or character-escaped
-     * to other writers) under {@code JsonSerConfig}, write character-escaped embedded JSON using XML defaults (rejecting
-     * nested present-null {@code Nullable} values with {@link com.landawn.abacus.exception.ParsingException}) under
-     * {@code XmlSerConfig}, and fall back to escaped {@code stringOf} text under other or {@code null} configs;
-     * {@link SerializationType#UNKNOWN} handlers keep their own {@code serializeTo} form. A {@code null} element is
-     * written by its declared handler, so that handler's null-substitution flags apply. The representation depends on the supplied configuration;
-     * quotation, date formats, and null substitution can differ from {@link #stringOf(Triple)}.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the triple as {@code [left, middle, right]}, or the literal {@code null} for a null triple.
+     * Each position keeps its declared type handler. A non-null value declared as {@code Object}
+     * uses its runtime handler, so an integer in that position stays a JSON number.
+     *
+     * <p>Configured date formats, quotation marks and null substitutions can change individual
+     * values from their {@link #stringOf(Triple)} representation. Nested structures retain their
+     * delimiters as described in the {@link Type#serializeTo(CharacterWriter, Object, JsonXmlSerConfig)
+     * embedded JSON rules}.</p>
+     *
+     * <p>For a reference back to an active triple, circular-reference support writes
+     * the literal {@code null}. Without it, the handler rejects the cycle.</p>
      *
      * @param writer the CharacterWriter to write to
      * @param x the Triple object to write, may be {@code null}
      * @param config the serialization configuration, may be {@code null}
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Triple<L, M, R> x, final JsonXmlSerConfig<?> config)

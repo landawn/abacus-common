@@ -14,6 +14,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -246,6 +247,14 @@ public class AbstractStringTypeTest extends TestBase {
         sb.setLength(0);
         stringType.appendTo(sb, "");
         assertEquals("", sb.toString());
+    }
+
+    @Test
+    void missingDestinationIsRejectedBeforeReadingOutputOptions() {
+        assertThrows(NullPointerException.class, () -> stringType.serializeTo(null, "text", config));
+        assertThrows(NullPointerException.class, () -> stringType.serializeTo(null, null, config));
+        assertThrows(NullPointerException.class, () -> Type.of(java.time.DayOfWeek.class).serializeTo(null, java.time.DayOfWeek.SUNDAY, config));
+        verifyNoInteractions(config);
     }
 
     @Test

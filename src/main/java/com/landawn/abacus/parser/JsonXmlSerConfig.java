@@ -44,6 +44,23 @@ import com.landawn.abacus.util.cs;
  *   <li>Support for circular references</li>
  * </ul>
  *
+ * <p><b>Writing null values.</b> The settings {@link #setWriteNullStringAsEmpty(boolean)},
+ * {@link #setWriteNullNumberAsZero(boolean)} and {@link #setWriteNullBooleanAsFalse(boolean)}
+ * use the type of the property or element being written. All three are off by default.</p>
+ * <ul>
+ *   <li>JSON excludes null bean properties by default. To include them, select {@link Exclusion#NONE}
+ *       through {@link SerializationConfig#setExclusion(Exclusion)} or the bean annotation.</li>
+ *   <li>JSON also uses the settings for typed elements such as those in an {@code Integer[]} or a
+ *       {@code List<Integer>} property. A collection passed directly to the parser has no declared
+ *       element type. Its null elements, as well as null map values, remain {@code null}.</li>
+ *   <li>XML marks included null properties with {@code isNull="true"} and leaves null collection
+ *       elements unchanged. The settings apply to array elements written as embedded JSON, such as
+ *       an {@code Integer[]} property or map value. For a root array or an array in an {@code Object}
+ *       property, the {@link ParserFactory#createXmlParser() standard XML parser} embeds JSON for
+ *       these scalar arrays. The {@link ParserFactory#createAbacusXmlParser() Abacus XML parser}
+ *       writes individual elements, using {@code <e isNull="true" />} for nulls.</li>
+ * </ul>
+ *
  * @param <C> the concrete configuration type for method chaining
  * @see JsonSerConfig
  * @see XmlSerConfig
@@ -493,13 +510,7 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Checks if {@code null} string values should be written as empty strings.
      *
-     * <p>See {@link #setWriteNullStringAsEmpty(boolean)} for the exact scope of this flag: in JSON,
-     * {@code null} {@code String}/{@code CharSequence} bean properties that survive the exclusion strategy and
-     * {@code null} elements of typed collections/arrays (never {@code null} map values); in XML, {@code null} elements of a typed array
-     * written as embedded JSON - a typed-array bean property or map value in both XML parsers, and a root or
-     * {@code Object}-held typed array in {@code XmlParserImpl} only ({@code AbacusXmlParserImpl} writes those element by
-     * element, a {@code null} element as {@code <e isNull="true" />}); never {@code null} bean properties, nor
-     * elements of collections.</p>
+     * <p>See {@link #setWriteNullStringAsEmpty(boolean)} for affected properties and elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -517,25 +528,11 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Sets whether to write {@code null} string values as empty strings.
      *
-     * <p><b>Scope (JSON):</b> the flag is consulted wherever a {@code null} is rendered through the
-     * {@link com.landawn.abacus.type.Type} of a {@code String}/{@code CharSequence} slot:</p>
-     * <ul>
-     *   <li>{@code null} bean properties declared as {@code String}/{@code CharSequence} - but only when the
-     *       property survives the exclusion strategy: the default {@link Exclusion#NULL} drops {@code null}
-     *       properties before this flag is consulted, so use {@link SerializationConfig#setExclusion(Exclusion)}
-     *       with {@link Exclusion#NONE} to see the effect. Properties of any other type (numbers, booleans,
-     *       dates, nested beans, collections, maps) are not affected by this flag.</li>
-     *   <li>{@code null} elements of typed collections/arrays, e.g. {@code List<String>} {@code ["a", null]} and
-     *       {@code String[]} are written as {@code ["a", ""]}.</li>
-     * </ul>
-     * <p>{@code null} map values and elements of an untyped collection ({@code List<Object>}, a root {@code List})
-     * are always written as {@code null}. {@link JsonSerConfig#setWriteNullToEmpty(boolean)} empties a
-     * {@code null} {@code CharSequence} property even when this flag is off, so the two agree on {@code ""}
-     * for strings. In XML a {@code null} bean property is written as an empty element with
-     * {@code isNull="true"} whatever this flag says; a {@code null} element inside a typed <i>array</i>
-     * property (or map value) is still written as {@code ""}, because the array is rendered through its
-     * {@link com.landawn.abacus.type.Type}; {@code AbacusXmlParserImpl} writes a root typed array element by element,
-     * a {@code null} element as {@code <e isNull="true" />} whatever this flag says.</p>
+     * <p>In JSON this writes {@code ""} for included null {@code String} and {@code CharSequence}
+     * properties and for null elements of typed text arrays and collections. For example, a
+     * {@code List<String>} property containing {@code ["a", null]} becomes {@code ["a", ""]}.
+     * {@link JsonSerConfig#setWriteNullToEmpty(boolean)} also empties a null text property,
+     * independently of this option. See {@link JsonXmlSerConfig} for exclusion and XML rules.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -562,13 +559,7 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Checks if {@code null} number values should be written as zero.
      *
-     * <p>See {@link #setWriteNullNumberAsZero(boolean)} for the exact scope of this flag: in JSON,
-     * {@code null} numeric bean properties that survive the exclusion strategy and {@code null} elements of
-     * typed collections/arrays (never {@code null} map values); in XML, {@code null} elements of a typed array
-     * written as embedded JSON - a typed-array bean property or map value in both XML parsers, and a root or
-     * {@code Object}-held typed array in {@code XmlParserImpl} only ({@code AbacusXmlParserImpl} writes those element by
-     * element, a {@code null} element as {@code <e isNull="true" />}); never {@code null} bean properties, nor
-     * elements of collections.</p>
+     * <p>See {@link #setWriteNullNumberAsZero(boolean)} for affected properties and elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -586,26 +577,11 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Sets whether to write {@code null} number values as zero.
      *
-     * <p><b>Scope (JSON):</b> the flag is consulted wherever a {@code null} is rendered through the
-     * {@link com.landawn.abacus.type.Type} of a numeric slot ({@code Integer}, {@code Long}, {@code Double},
-     * {@code BigDecimal}, ...; the zero is written in the slot's own form, e.g. {@code 0} or {@code 0.0}):</p>
-     * <ul>
-     *   <li>{@code null} numeric bean properties - but only when the property survives the exclusion strategy:
-     *       the default {@link Exclusion#NULL} drops {@code null} properties before this flag is consulted, so
-     *       use {@link SerializationConfig#setExclusion(Exclusion)} with {@link Exclusion#NONE} to see the effect.
-     *       Properties of any other type (strings, booleans, dates, nested beans, collections, maps) are not
-     *       affected by this flag.</li>
-     *   <li>{@code null} elements of typed collections/arrays, e.g. {@code List<Integer>} {@code [1, null]} is
-     *       written as {@code [1, 0]}.</li>
-     * </ul>
-     * <p>{@code null} map values and elements of an untyped collection ({@code List<Object>}, a root {@code List})
-     * are always written as {@code null}. {@link JsonSerConfig#setWriteNullToEmpty(boolean)} does not override
-     * this flag: a numeric slot has no empty form, so a {@code null} number property is still written as
-     * {@code 0} when both are on. In XML a {@code null} bean property is written as an empty element with
-     * {@code isNull="true"} whatever this flag says; a {@code null} element inside a typed <i>array</i>
-     * property (or map value) is still written as {@code 0}, because the array is rendered through its
-     * {@link com.landawn.abacus.type.Type}; {@code AbacusXmlParserImpl} writes a root typed array element by element,
-     * a {@code null} element as {@code <e isNull="true" />} whatever this flag says.</p>
+     * <p>In JSON this writes zero in the declared numeric format, such as {@code 0} or {@code 0.0},
+     * for included null numeric properties and typed elements. For example, a {@code List<Integer>}
+     * property containing {@code [1, null]} becomes {@code [1, 0]}. This setting also applies when
+     * {@link JsonSerConfig#setWriteNullToEmpty(boolean)} is enabled. See {@link JsonXmlSerConfig}
+     * for exclusion and XML rules.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -632,13 +608,7 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Checks if {@code null} boolean values should be written as {@code false}.
      *
-     * <p>See {@link #setWriteNullBooleanAsFalse(boolean)} for the exact scope of this flag: in JSON,
-     * {@code null} {@code Boolean} bean properties that survive the exclusion strategy and {@code null} elements
-     * of typed collections/arrays (never {@code null} map values); in XML, {@code null} elements of a typed array
-     * written as embedded JSON - a typed-array bean property or map value in both XML parsers, and a root or
-     * {@code Object}-held typed array in {@code XmlParserImpl} only ({@code AbacusXmlParserImpl} writes those element by
-     * element, a {@code null} element as {@code <e isNull="true" />}); never {@code null} bean properties, nor
-     * elements of collections.</p>
+     * <p>See {@link #setWriteNullBooleanAsFalse(boolean)} for affected properties and elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -656,25 +626,10 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Sets whether to write {@code null} boolean values as {@code false}.
      *
-     * <p><b>Scope (JSON):</b> the flag is consulted wherever a {@code null} is rendered through the
-     * {@link com.landawn.abacus.type.Type} of a {@code Boolean} slot:</p>
-     * <ul>
-     *   <li>{@code null} {@code Boolean} bean properties - but only when the property survives the exclusion
-     *       strategy: the default {@link Exclusion#NULL} drops {@code null} properties before this flag is
-     *       consulted, so use {@link SerializationConfig#setExclusion(Exclusion)} with {@link Exclusion#NONE} to
-     *       see the effect. Properties of any other type (strings, numbers, dates, nested beans, collections,
-     *       maps) are not affected by this flag.</li>
-     *   <li>{@code null} elements of typed collections/arrays, e.g. {@code List<Boolean>} {@code [true, null]} is
-     *       written as {@code [true, false]}.</li>
-     * </ul>
-     * <p>{@code null} map values and elements of an untyped collection ({@code List<Object>}, a root {@code List})
-     * are always written as {@code null}. {@link JsonSerConfig#setWriteNullToEmpty(boolean)} does not override
-     * this flag: a {@code Boolean} slot has no empty form, so a {@code null} boolean property is still written
-     * as {@code false} when both are on. In XML a {@code null} bean property is written as an empty element
-     * with {@code isNull="true"} whatever this flag says; a {@code null} element inside a typed <i>array</i>
-     * property (or map value) is still written as {@code false}, because the array is rendered through its
-     * {@link com.landawn.abacus.type.Type}; {@code AbacusXmlParserImpl} writes a root typed array element by element,
-     * a {@code null} element as {@code <e isNull="true" />} whatever this flag says.</p>
+     * <p>In JSON this applies to included null {@code Boolean} properties and typed elements.
+     * For example, a {@code List<Boolean>} property containing {@code [true, null]} becomes
+     * {@code [true, false]}. This setting also applies when {@link JsonSerConfig#setWriteNullToEmpty(boolean)}
+     * is enabled. See {@link JsonXmlSerConfig} for exclusion and XML rules.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

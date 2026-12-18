@@ -87,13 +87,16 @@ import java.util.concurrent.LinkedBlockingQueue;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
+import com.esotericsoftware.kryo.DefaultSerializer;
 import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.KryoCopyable;
 import com.esotericsoftware.kryo.KryoException;
 import com.esotericsoftware.kryo.Registration;
 import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
 import com.esotericsoftware.kryo.serializers.DefaultSerializers;
+import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.BiMap;
@@ -112,6 +115,7 @@ import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.IntList;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.LongList;
 import com.landawn.abacus.util.Multimap;
@@ -129,8 +133,10 @@ import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.Range;
 import com.landawn.abacus.util.RowDataset;
+import com.landawn.abacus.util.RowDatasetKryoSerializer;
 import com.landawn.abacus.util.SetMultimap;
 import com.landawn.abacus.util.Sheet;
+import com.landawn.abacus.util.SheetKryoSerializer;
 import com.landawn.abacus.util.ShortList;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Triple;
@@ -206,14 +212,19 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Callers previously relying on automatic format detection must select the matching target mode.</p>
  *
  * <p><b>Object graphs:</b> serialization ({@code serialize}, {@link #encode(Object)}) does not track object
- * references, which is Kryo's default and part of the wire format: an object graph that contains a cycle
- * fails - with {@code KryoException} when the cycle passes through a bean field (Kryo wraps the stack overflow),
- * but with a raw {@code StackOverflowError} when it is formed only by collections, maps or arrays (for example a
- * list that contains itself) - and an object that is referenced from several places is written once per
- * occurrence and comes back as that many separate copies. {@link #deepCopy(Object)} tracks references
+ * references, which is Kryo's default and part of the wire format. This parser configures Kryo to
+ * reject reads and writes deeper than 256 levels with {@link KryoException}, including cycles through
+ * containers. Each occurrence of a shared object is written separately and decoded as a distinct copy.
+ * {@link #deepCopy(Object)} tracks references
  * to preserve cycles and shared identity in the copied graph. {@link #shallowCopy(Object)} copies only
  * the root, retaining its references to the original nested objects.
- * Registering a custom {@code Serializer} does not change this.</p>
+ * Custom serializers define how they copy their own values. A serializer instance may be
+ * shared by concurrent calls and must release any references to pooled Kryo objects and buffers
+ * when it returns.</p>
+ *
+ * <p>Serialization of a {@link RowDataset} slice, including a page, captures only its selected cells
+ * and metadata. Deserialization restores an independent frozen dataset with the same cursor and
+ * missing-property policy. A shallow copy has independent table storage and shares its cells.</p>
  *
  * <p><b>Instantiation:</b> Kryo creates every deserialized or copied object through an accessible no-arg
  * constructor (or a registered {@code Serializer} that does its own instantiation). Classes without one cannot
@@ -259,16 +270,19 @@ import com.landawn.abacus.util.u.OptionalShort;
 public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserConfig> {
 
     private static final int BUFFER_SIZE = 8192;
+    private static final int MAX_DEPTH = 256;
 
-    private static final List<Output> outputPool = new ArrayList<>(POOL_SIZE);
+    private static final List<NonClosingOutput> outputPool = new ArrayList<>();
 
-    private static final List<Input> inputPool = new ArrayList<>(POOL_SIZE);
+    private static final List<BorrowedInput> inputPool = new ArrayList<>();
 
     // Stream inputs own their bounded buffer; byte-array inputs borrow caller payloads and use
     // the separate pool above so recycling must continue to detach those payloads.
-    private static final List<StreamingInput> streamingInputPool = new ArrayList<>(POOL_SIZE);
+    private static final List<StreamingInput> streamingInputPool = new ArrayList<>();
 
     private static final class BorrowedInput extends Input {
+        private boolean pooled;
+
         BorrowedInput() {
             // Every user of this pool immediately installs its own byte array.
             super();
@@ -284,6 +298,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
     private static final class StreamingInput extends Input {
         private final byte[] ownedBuffer;
         private IOException readFailure;
+        private InputStream exhaustedSource;
 
         StreamingInput() {
             super(BUFFER_SIZE);
@@ -305,20 +320,18 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
 
         @Override
         protected int fill(final byte[] bytes, final int offset, final int count) {
-            if (inputStream == null) {
+            final InputStream source = inputStream;
+            if (source == null || source == exhaustedSource) {
                 return -1;
             }
             try {
-                final int read = inputStream.read(bytes, offset, count);
-                if (read != 0 || count == 0) {
-                    return read;
+                final int read = InternalUtil.readWithProgress(source, bytes, offset, count);
+                if (read < 0) {
+                    // Kryo may try another fill before reporting a truncated payload. Remember
+                    // which source ended, since a custom serializer can replace the input stream.
+                    exhaustedSource = source;
                 }
-                final int next = inputStream.read();
-                if (next < 0) {
-                    return -1;
-                }
-                bytes[offset] = (byte) next;
-                return 1;
+                return read;
             } catch (final IOException e) {
                 readFailure = e;
                 throw new KryoException(e);
@@ -327,8 +340,12 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
     }
 
     private static final class NonClosingOutput extends Output {
+        private final byte[] ownedBuffer;
+        private boolean pooled;
+
         NonClosingOutput(final int bufferSize) {
             super(bufferSize);
+            ownedBuffer = getBuffer();
         }
 
         @Override
@@ -338,10 +355,11 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
         }
     }
 
+    // These maps and the replay order form one snapshot guarded by kryoPool.
     private final Set<Class<?>> kryoClassSet = new HashSet<>();
-    private final Map<Class<?>, Integer> kryoClassIdMap = new ConcurrentHashMap<>();
-    private final Map<Class<?>, Serializer<?>> kryoClassSerializerMap = new ConcurrentHashMap<>();
-    private final Map<Class<?>, Tuple2<Serializer<?>, Integer>> kryoClassSerializerIdMap = new ConcurrentHashMap<>();
+    private final Map<Class<?>, Integer> kryoClassIdMap = new HashMap<>();
+    private final Map<Class<?>, Serializer<?>> kryoClassSerializerMap = new HashMap<>();
+    private final Map<Class<?>, Tuple2<Serializer<?>, Integer>> kryoClassSerializerIdMap = new HashMap<>();
 
     /**
      * Every class registered with this parser, in the order of its latest {@code register} call, whichever overload
@@ -352,17 +370,17 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      */
     private final Set<Class<?>> kryoRegistrationOrder = new LinkedHashSet<>();
 
+    // Checked out instances of the current registration version only.
     private final Map<Kryo, Kryo> xPool = new IdentityHashMap<>();
 
-    private final List<Kryo> kryoPool = new ArrayList<>(POOL_SIZE);
+    private final List<Kryo> kryoPool = new ArrayList<>();
 
     private long globalKryoRegistrationVersion = -1;
 
     /**
-     * Whether {@link #checkMergedKryoRegistrationIds()} has passed for the current registration state. The merged
-     * ID check is quadratic in the number of explicit-ID registrations, and its outcome can only change when this
-     * parser's registrations change or the global registration version moves; both reset this flag. A failed check
-     * leaves it {@code false}, so the conflict is reported again on every later call. Guarded by {@code kryoPool}.
+     * Whether {@link #checkMergedKryoRegistrationIds()} has passed for the current registration state.
+     * Local changes and a new global version invalidate the result. A failed check leaves it
+     * {@code false}, so the conflict is reported again on every later call. Guarded by {@code kryoPool}.
      */
     private boolean mergedKryoRegistrationIdsChecked = false;
 
@@ -377,14 +395,14 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      *
      * <p>This method converts the object to binary format using Kryo serialization,
      * then encodes the result as a Base64 string suitable for text-based transmission.
-     * Object references are not tracked: a cyclic graph fails (with {@code KryoException} when the cycle passes
-     * through a bean field) and shared references are duplicated (see the class documentation).</p>
+     * Object references are not tracked: graphs nested deeper than 256 levels (including cycles through
+     * beans or containers) fail with {@code KryoException} and shared references are duplicated (see the class documentation).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MyObject obj = new MyObject();
-     * String encoded = parser.serialize(obj);
-     * // encoded contains Base64 representation
+     * KryoParser parser = ParserFactory.createKryoParser();
+     * String encoded = parser.serialize("Hello", KryoSerConfig.create());
+     * String decoded = parser.deserialize(encoded, null, String.class); // "Hello"
      * }</pre>
      *
      * @param obj the object to serialize (may be {@code null})
@@ -392,7 +410,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * @return the Base64 encoded string representation of the serialized object
      * @throws IllegalArgumentException if the merged global and per-parser Kryo registrations assign one registration ID to two different classes
      * @throws UncheckedIOException if a configured serializer reports an I/O cause while encoding the object graph
-     * @throws KryoException if a serializer cannot encode the object graph, including a graph whose cycle passes through a bean field
+     * @throws KryoException if a serializer cannot encode the object graph, or if nesting exceeds 256 levels (including cyclic graphs)
      */
     @Override
     public String serialize(final Object obj, final KryoSerConfig config) throws IllegalArgumentException, UncheckedIOException, KryoException {
@@ -429,7 +447,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      *         or the merged global and per-parser Kryo registrations assign one registration ID to two different classes
      * @throws UncheckedIOException if creating, opening, writing, flushing or closing {@code output} fails, including an I/O cause
      *         wrapped by Kryo
-     * @throws KryoException if a serializer cannot encode the object graph, including a graph whose cycle passes through a bean field
+     * @throws KryoException if a serializer cannot encode the object graph, or if nesting exceeds 256 levels (including cyclic graphs)
      */
     @Override
     public void serialize(final Object obj, final KryoSerConfig config, final File output)
@@ -471,12 +489,12 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * @throws IllegalArgumentException if {@code output} is null,
      *         or the merged global and per-parser Kryo registrations assign one registration ID to two different classes
      * @throws UncheckedIOException if writing Kryo bytes to {@code output} or flushing it fails, including an I/O cause wrapped by Kryo
-     * @throws KryoException if a serializer cannot encode the object graph, including a graph whose cycle passes through a bean field
+     * @throws KryoException if a serializer cannot encode the object graph, or if nesting exceeds 256 levels (including cyclic graphs)
      */
     @Override
     public void serialize(final Object obj, final KryoSerConfig config, final OutputStream output)
             throws IllegalArgumentException, UncheckedIOException, KryoException {
-        write(obj, config, output);
+        write(obj, config, InternalUtil.checkedOutput(output));
     }
 
     /**
@@ -499,7 +517,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * @throws IllegalArgumentException if {@code output} is null,
      *         or the merged global and per-parser Kryo registrations assign one registration ID to two different classes
      * @throws UncheckedIOException if writing the Base64-encoded Kryo bytes to {@code output} or flushing it fails, including an I/O cause wrapped by Kryo
-     * @throws KryoException if a serializer cannot encode the object graph, including a graph whose cycle passes through a bean field
+     * @throws KryoException if a serializer cannot encode the object graph, or if nesting exceeds 256 levels (including cyclic graphs)
      */
     @Override
     public void serialize(final Object obj, final KryoSerConfig config, final Writer output)
@@ -513,7 +531,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
 
             BinaryParserSupport.writeBase64(os, output);
 
-            output.flush();
+            InternalUtil.checkedOutput(output).flush();
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
@@ -542,7 +560,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * @throws IllegalArgumentException if {@code output} is null,
      *         or the merged global and per-parser Kryo registrations assign one registration ID to two different classes
      * @throws UncheckedIOException if writing to or flushing {@code output} fails
-     * @throws KryoException if a serializer cannot encode the object graph, including a graph whose cycle passes through a bean field
+     * @throws KryoException if a serializer cannot encode the object graph, or if nesting exceeds 256 levels (including cyclic graphs)
      */
     private void write(final Object obj, final KryoSerConfig config, final OutputStream output)
             throws IllegalArgumentException, UncheckedIOException, KryoException {
@@ -926,10 +944,11 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
                 } finally {
                     // Preserve the InputStream overload's complete-consumption contract, including
                     // trailing bytes and malformed payloads, without closing the caller's stream.
-                    if (input.readFailure == null) {
+                    if (input.readFailure == null && input.exhaustedSource != source) {
                         try {
-                            // IOUtil retries an initial zero once; a second zero means no progress and must end the drain.
-                            while (IOUtil.read(source, input.ownedBuffer) > 0) {
+                            // A partial final block already observed EOF. Reading again could consume
+                            // the next segment of a caller-owned stream.
+                            while (InternalUtil.fillBytes(source, input.ownedBuffer) == input.ownedBuffer.length) {
                                 // Drain using the same owned buffer after decoding has finished.
                             }
                         } catch (final IOException e) {
@@ -948,6 +967,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
                 input.setVariableLengthEncoding(true);
                 input.setMaxArraySize(Integer.MAX_VALUE);
                 input.readFailure = null;
+                input.exhaustedSource = null;
                 synchronized (streamingInputPool) {
                     if (streamingInputPool.size() < POOL_SIZE && input.getBuffer() == input.ownedBuffer) {
                         input.releaseLargeScratchBuffer();
@@ -1002,7 +1022,8 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
 
     /**
      * Creates a shallow copy of the source object.
-     * Only the object itself is copied, not its referenced objects.
+     * A {@link RowDataset} copy has its own columns and property map. Its cell objects and
+     * property values still refer to the originals. Other types follow their serializers.
      *
      * <p>The copy is created through the class's no-arg constructor (or a registered serializer), so a
      * class without one, such as a {@code Collections.unmodifiable*} wrapper, {@code EnumMap} or this
@@ -1039,6 +1060,34 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
                 recycle(kryo);
             } else {
                 discardKryo(kryo);
+            }
+        }
+    }
+
+    /**
+     * Checks whether a custom copy hook or serializer could override the usual constructor requirement.
+     * Used by the bean copier only after a failed shallow copy.
+     *
+     * @param type the root class being copied
+     * @return whether a custom copy could be attempted
+     * @throws IllegalArgumentException if {@code type} is null
+     */
+    @Internal
+    public boolean hasCustomCopy(final Class<?> type) {
+        N.checkArgNotNull(type, cs.type);
+
+        if (KryoCopyable.class.isAssignableFrom(type) || type.isAnnotationPresent(DefaultSerializer.class)) {
+            return true;
+        }
+
+        // Keep the same lock order as createKryo. A local default can override a global serializer.
+        synchronized (kryoPool) {
+            if (kryoRegistrationOrder.contains(type)) {
+                return kryoClassSerializerMap.containsKey(type) || kryoClassSerializerIdMap.containsKey(type);
+            }
+
+            synchronized (ParserFactory._kryoRegistrationLock) {
+                return ParserFactory._kryoClassSerializerMap.containsKey(type) || ParserFactory._kryoClassSerializerIdMap.containsKey(type);
             }
         }
     }
@@ -1093,7 +1142,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
 
     private void discardKryo(final Kryo kryo) {
         // Kryo 5.x can retain the failed copy's source in needsCopyReference even after reset().
-        // Removing ownership as well as skipping the idle pool lets the entire failed graph be collected.
+        // Remove ownership as well as skipping the idle pool so retained state can be collected.
         synchronized (kryoPool) {
             xPool.remove(kryo);
         }
@@ -1102,8 +1151,8 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
     /**
      * Encodes an object to a byte array.
      * The byte array includes class information and can be decoded without specifying the target class.
-     * Object references are not tracked (a cyclic graph fails, with {@code KryoException} when the cycle passes
-     * through a bean field; shared references are duplicated) and every class in the graph needs a no-arg
+     * Object references are not tracked (graphs nested deeper than 256 levels, including cycles through
+     * beans or containers, fail with {@code KryoException}; shared references are duplicated) and every class in the graph needs a no-arg
      * constructor or a registered serializer to be decoded again; see the class documentation.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1116,7 +1165,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * @param source the object to encode (may be {@code null})
      * @return the encoded byte array
      * @throws IllegalArgumentException if the merged global and per-parser Kryo registrations assign one registration ID to two different classes
-     * @throws KryoException if a serializer cannot encode the object graph, including a graph whose cycle passes through a bean field
+     * @throws KryoException if a serializer cannot encode the object graph, or if nesting exceeds 256 levels (including cyclic graphs)
      */
     public byte[] encode(final Object source) throws IllegalArgumentException, KryoException {
         final ByteArrayOutputStream os = Objectory.createByteArrayOutputStream();
@@ -1345,30 +1394,30 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
             }
         }
 
-        for (final Map.Entry<Class<?>, Integer> entry : ParserFactory._kryoClassIdMap.entrySet()) {
-            if (entry.getValue().intValue() == id && !ParserFactory.sameKryoRegistrationTarget(entry.getKey(), type)) {
-                throw new IllegalArgumentException("Kryo registration ID " + id + " is already assigned to " + entry.getKey().getName());
-            }
-        }
-
-        for (final Map.Entry<Class<?>, Tuple2<Serializer<?>, Integer>> entry : ParserFactory._kryoClassSerializerIdMap.entrySet()) {
-            if (entry.getValue()._2.intValue() == id && !ParserFactory.sameKryoRegistrationTarget(entry.getKey(), type)) {
-                throw new IllegalArgumentException("Kryo registration ID " + id + " is already assigned to " + entry.getKey().getName());
-            }
-        }
+        ParserFactory.checkKryoRegistrationIdAvailable(type, id);
     }
 
     private void checkMergedKryoRegistrationIds() {
-        // Global registrations can be added after this parser's instance registrations. At this
-        // boundary both scopes are visible under a consistent lock snapshot, so reject a merged
-        // conflict before a pooled or newly constructed Kryo can escape. The same class is allowed
-        // in both scopes because the instance registration intentionally overrides the global one.
-        for (final Map.Entry<Class<?>, Integer> entry : kryoClassIdMap.entrySet()) {
-            checkKryoRegistrationIdAvailable(entry.getKey(), entry.getValue());
+        // Each scope already enforces uniqueness when registering. Global IDs may have
+        // changed since the local check. Index them once so refreshing the pool takes
+        // linear time, and never retain the index beyond this locked snapshot.
+        if ((kryoClassIdMap.isEmpty() && kryoClassSerializerIdMap.isEmpty())
+                || (ParserFactory._kryoClassIdMap.isEmpty() && ParserFactory._kryoClassSerializerIdMap.isEmpty())) {
+            return;
         }
 
-        for (final Map.Entry<Class<?>, Tuple2<Serializer<?>, Integer>> entry : kryoClassSerializerIdMap.entrySet()) {
-            checkKryoRegistrationIdAvailable(entry.getKey(), entry.getValue()._2);
+        final Map<Integer, Class<?>> globalIds = HashMap.newHashMap(ParserFactory._kryoClassIdMap.size() + ParserFactory._kryoClassSerializerIdMap.size());
+        ParserFactory._kryoClassIdMap.forEach((type, id) -> globalIds.put(id, type));
+        ParserFactory._kryoClassSerializerIdMap.forEach((type, registration) -> globalIds.put(registration._2, type));
+
+        kryoClassIdMap.forEach((type, id) -> checkGlobalRegistration(globalIds, type, id));
+        kryoClassSerializerIdMap.forEach((type, registration) -> checkGlobalRegistration(globalIds, type, registration._2));
+    }
+
+    private static void checkGlobalRegistration(final Map<Integer, Class<?>> globalIds, final Class<?> type, final Integer id) {
+        final Class<?> globalType = globalIds.get(id);
+        if (globalType != null && !ParserFactory.sameKryoRegistrationTarget(globalType, type)) {
+            throw new IllegalArgumentException("Kryo registration ID " + id + " is already assigned to " + globalType.getName());
         }
     }
 
@@ -1561,7 +1610,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
             Class<?> arrayClass = cls;
 
             for (int i = 0; i < 3; i++) {
-                arrayClass = java.lang.reflect.Array.newInstance(arrayClass, 0).getClass();
+                arrayClass = arrayClass.arrayType();
 
                 builtInClassesToRegister.add(arrayClass);
             }
@@ -1626,25 +1675,15 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
     Kryo createKryo() throws IllegalArgumentException {
         synchronized (kryoPool) {
             synchronized (ParserFactory._kryoRegistrationLock) {
-                final long currentGlobalRegistrationVersion = ParserFactory._kryoRegistrationVersion.get();
-
-                if (globalKryoRegistrationVersion != currentGlobalRegistrationVersion) {
-                    xPool.clear();
-                    kryoPool.clear();
-                    globalKryoRegistrationVersion = currentGlobalRegistrationVersion;
-                    mergedKryoRegistrationIdsChecked = false;
-                }
-
-                if (!mergedKryoRegistrationIdsChecked) {
-                    checkMergedKryoRegistrationIds();
-                    mergedKryoRegistrationIdsChecked = true;
-                }
+                refreshRegistrations();
 
                 // Keep the global lock through the pooled-instance decision. Otherwise a global
                 // registration could complete after the version check but before this removal,
                 // allowing one stale pooled Kryo to escape after the new registration is visible.
-                if (kryoPool.size() > 0) {
-                    return kryoPool.remove(kryoPool.size() - 1);
+                if (!kryoPool.isEmpty()) {
+                    final Kryo pooled = kryoPool.removeLast();
+                    xPool.put(pooled, pooled);
+                    return pooled;
                 }
             }
         }
@@ -1654,10 +1693,15 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
         final Kryo kryo = new Kryo();
 
         kryo.setRegistrationRequired(false);
+        // Reference tracking changes the wire format. Bound nesting instead so a self-containing
+        // list or array fails in Kryo before it exhausts the thread's stack.
+        kryo.setMaxDepth(MAX_DEPTH);
         // Kryo's constructor registers String with StringSerializer but declares no default serializer for it, so
         // re-registering String at an explicit ID, or its name-based fallback once ID 1 is reused, would get FieldSerializer,
         // which reflects into String internals (needs --add-opens java.lang) and writes the JVM's own string layout.
         kryo.addDefaultSerializer(String.class, DefaultSerializers.StringSerializer.class);
+        kryo.addDefaultSerializer(RowDataset.class, new RowDatasetKryoSerializer());
+        kryo.addDefaultSerializer(Sheet.class, new SheetKryoSerializer(kryo));
 
         final Map<Class<?>, Serializer<?>> primitiveSerializers = HashMap.newHashMap(16);
 
@@ -1674,19 +1718,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
 
         synchronized (kryoPool) {
             synchronized (ParserFactory._kryoRegistrationLock) {
-                final long currentGlobalRegistrationVersion = ParserFactory._kryoRegistrationVersion.get();
-
-                if (globalKryoRegistrationVersion != currentGlobalRegistrationVersion) {
-                    xPool.clear();
-                    kryoPool.clear();
-                    globalKryoRegistrationVersion = currentGlobalRegistrationVersion;
-                    mergedKryoRegistrationIdsChecked = false;
-                }
-
-                if (!mergedKryoRegistrationIdsChecked) {
-                    checkMergedKryoRegistrationIds();
-                    mergedKryoRegistrationIdsChecked = true;
-                }
+                refreshRegistrations();
 
                 // Keep the registry lock until the fully configured instance is published/returned.
                 // This makes creation linearizable with global register calls: a registration either
@@ -1699,6 +1731,23 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
 
                 return kryo;
             }
+        }
+    }
+
+    // Called under both locks before taking a pooled instance and again after a
+    // pool miss. Building the built-in registrations deliberately releases the locks.
+    private void refreshRegistrations() {
+        final long currentVersion = ParserFactory._kryoRegistrationVersion.get();
+        if (globalKryoRegistrationVersion != currentVersion) {
+            xPool.clear();
+            kryoPool.clear();
+            globalKryoRegistrationVersion = currentVersion;
+            mergedKryoRegistrationIdsChecked = false;
+        }
+
+        if (!mergedKryoRegistrationIdsChecked) {
+            checkMergedKryoRegistrationIds();
+            mergedKryoRegistrationIdsChecked = true;
         }
     }
 
@@ -1859,7 +1908,8 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * <p>The Kryo instance will not be recycled if:</p>
      * <ul>
      *   <li>The kryo instance is {@code null}</li>
-     *   <li>The kryo instance was not created by this parser (not in xPool)</li>
+     *   <li>The Kryo instance is not checked out from the current registration version</li>
+     *   <li>A serializer installed a reference resolver, changed the class loader or required registrations</li>
      *   <li>The pool is already at maximum capacity</li>
      * </ul>
      *
@@ -1882,13 +1932,21 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
             return;
         }
 
+        // Kryo.reset() clears graph data only. A custom serializer can leave reference tracking enabled,
+        // changing the next payload's wire format. Disabling it still retains the installed resolver.
+        if (kryo.getReferenceResolver() != null || kryo.isRegistrationRequired() || kryo.getClassLoader() != Kryo.class.getClassLoader()) {
+            discardKryo(kryo);
+            return;
+        }
+
+        kryo.setMaxDepth(MAX_DEPTH);
+        kryo.setCopyReferences(true);
+        kryo.setAutoReset(true);
         kryo.reset();
 
         synchronized (kryoPool) {
-            if (kryoPool.size() < POOL_SIZE && xPool.containsKey(kryo)) {
+            if (xPool.remove(kryo) != null && kryoPool.size() < POOL_SIZE) {
                 kryoPool.add(kryo);
-            } else {
-                xPool.remove(kryo);
             }
         }
     }
@@ -1917,8 +1975,10 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      */
     static Output createOutput() {
         synchronized (outputPool) {
-            if (outputPool.size() > 0) {
-                return outputPool.remove(outputPool.size() - 1);
+            if (!outputPool.isEmpty()) {
+                final NonClosingOutput output = outputPool.removeLast();
+                output.pooled = false;
+                return output;
             }
             return new NonClosingOutput(BUFFER_SIZE);
         }
@@ -1934,8 +1994,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * <p>The output will not be recycled if:</p>
      * <ul>
      *   <li>The output is {@code null}</li>
-     *   <li>The output's buffer is {@code null} or its length differs from {@code BUFFER_SIZE}</li>
-     *   <li>The output's {@code maxCapacity} is less than {@code BUFFER_SIZE}</li>
+     *   <li>The output is foreign or no longer uses its original fixed-capacity buffer</li>
      *   <li>The pool is already at maximum capacity</li>
      * </ul>
      *
@@ -1954,20 +2013,23 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * @param output the {@code Output} instance to recycle (may be {@code null})
      */
     static void recycle(final Output output) {
-        if (output == null) {
+        if (!(output instanceof NonClosingOutput owned)) {
             return;
         }
 
-        output.setOutputStream(null);
-        output.setVariableLengthEncoding(true);
+        owned.setOutputStream(null);
+        owned.setVariableLengthEncoding(true);
 
-        if (output.getBuffer() == null || output.getBuffer().length != BUFFER_SIZE || output.getMaxCapacity() < BUFFER_SIZE) {
+        // A custom serializer can install caller storage even at the standard size. Reusing
+        // it would let the next serialization overwrite data still owned by the caller.
+        if (owned.getBuffer() != owned.ownedBuffer || owned.getMaxCapacity() != BUFFER_SIZE) {
             return;
         }
 
         synchronized (outputPool) {
-            if (outputPool.size() < POOL_SIZE) {
-                outputPool.add(output);
+            if (!owned.pooled && outputPool.size() < POOL_SIZE) {
+                owned.pooled = true;
+                outputPool.add(owned);
             }
         }
     }
@@ -1994,8 +2056,10 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      */
     static Input createInput() {
         synchronized (inputPool) {
-            if (inputPool.size() > 0) {
-                return inputPool.remove(inputPool.size() - 1);
+            if (!inputPool.isEmpty()) {
+                final BorrowedInput input = inputPool.removeLast();
+                input.pooled = false;
+                return input;
             }
             return new BorrowedInput();
         }
@@ -2012,7 +2076,7 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * <p>The input will not be recycled if:</p>
      * <ul>
      *   <li>The input is {@code null}</li>
-     *   <li>An input not created by {@code createInput()} has a buffer larger than the default size</li>
+     *   <li>The input was not created by {@code createInput()}</li>
      *   <li>The pool is already at maximum capacity</li>
      * </ul>
      *
@@ -2032,29 +2096,20 @@ public final class KryoParser extends AbstractParser<KryoSerConfig, KryoDeserCon
      * @param input the {@code Input} instance to recycle (may be {@code null})
      */
     static void recycle(final Input input) {
-        if (input == null) {
+        if (!(input instanceof BorrowedInput borrowed)) {
             return;
         }
 
-        input.setVariableLengthEncoding(true);
-        input.setMaxArraySize(Integer.MAX_VALUE);
-
-        if (input instanceof BorrowedInput borrowed) {
-            // The payload belongs to the caller; its length does not describe pooled storage.
-            // Detach it even if the pool is full, and bound only the owned decoding scratch.
-            borrowed.setBuffer(N.EMPTY_BYTE_ARRAY);
-            borrowed.releaseLargeScratchBuffer();
-        } else if (input.getBuffer() != null && input.getBuffer().length > BUFFER_SIZE) {
-            return;
-        }
+        borrowed.setVariableLengthEncoding(true);
+        borrowed.setMaxArraySize(Integer.MAX_VALUE);
+        // The payload belongs to the caller. Detach even if the pool is full.
+        borrowed.setBuffer(N.EMPTY_BYTE_ARRAY);
+        borrowed.releaseLargeScratchBuffer();
 
         synchronized (inputPool) {
-            if (inputPool.size() < POOL_SIZE) {
-                // Every caller installs its payload with setBuffer, so the buffer is the last (decoded or caller-owned)
-                // payload: release it rather than pinning it in the static pool. Like setInputStream(null), this also
-                // clears the stream and resets position, limit and total.
-                input.setBuffer(N.EMPTY_BYTE_ARRAY);
-                inputPool.add(input);
+            if (!borrowed.pooled && inputPool.size() < POOL_SIZE) {
+                borrowed.pooled = true;
+                inputPool.add(borrowed);
             }
         }
     }

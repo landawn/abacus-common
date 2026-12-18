@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,6 +17,34 @@ import com.landawn.abacus.util.u.Optional;
 
 @SuppressWarnings("deprecation")
 public class RangeTest extends TestBase {
+
+    @Test
+    void intersectionUsesOrderingEvenWhenEndpointEqualityIgnoresPosition() {
+        record Point(int id, int position) implements Comparable<Point> {
+            @Override
+            public int compareTo(final Point other) {
+                return Integer.compare(position, other.position);
+            }
+
+            @Override
+            public boolean equals(final Object other) {
+                return other instanceof Point point && id == point.id;
+            }
+
+            @Override
+            public int hashCode() {
+                return id;
+            }
+        }
+
+        final Range<Point> left = Range.closed(new Point(1, 0), new Point(2, 5));
+        final Range<Point> right = Range.closed(new Point(1, 3), new Point(2, 8));
+        assertEquals(left, right);
+        for (final Range<Point> overlap : Arrays.asList(left.intersection(right).get(), right.intersection(left).get())) {
+            assertEquals(3, overlap.lowerEndpoint().position());
+            assertEquals(5, overlap.upperEndpoint().position());
+        }
+    }
 
     @Test
     public void testFactories() {
@@ -262,6 +291,47 @@ public class RangeTest extends TestBase {
         assertFalse(new Range.LowerEndpoint<>(5, false).includes(null));
         assertFalse(new Range.UpperEndpoint<>(5, true).includes(null));
         assertFalse(new Range.UpperEndpoint<>(5, false).includes(null));
+    }
+
+    @Test
+    public void reuseAnOperandWhenOnlyOneBoundaryChangesAndTheOtherIsShared() {
+        final java.math.BigDecimal one = new java.math.BigDecimal("1.0");
+        final java.math.BigDecimal two = new java.math.BigDecimal("2.0");
+        final java.math.BigDecimal three = new java.math.BigDecimal("3.0");
+
+        final Range<java.math.BigDecimal> outer = Range.closed(one, three);
+        final Range<java.math.BigDecimal> left = Range.closed(one, two);
+        final Range<java.math.BigDecimal> right = Range.closed(two, three);
+        assertSame(left, outer.intersection(left).get());
+        assertSame(right, outer.intersection(right).get());
+        assertSame(outer, left.span(outer));
+        assertSame(outer, right.span(outer));
+
+        // Only reference-identical endpoint values can be substituted on a tie.
+        final java.math.BigDecimal sameOrder = new java.math.BigDecimal("1.00");
+        final Range<java.math.BigDecimal> distinct = Range.closed(sameOrder, two);
+        assertSame(one, outer.intersection(distinct).get().lowerEndpoint());
+        assertSame(sameOrder, distinct.span(outer).lowerEndpoint());
+        final Range<java.math.BigDecimal> halfOpen = Range.closedOpen(one, three);
+        assertEquals(Range.open(one, three), halfOpen.intersection(Range.openClosed(one, three)).get());
+        assertEquals(outer, halfOpen.span(Range.openClosed(one, three)));
+    }
+
+    @Test
+    public void emptyRangeMayBeOnEitherSideOfAPointOrNeitherSideOfAWiderRange() {
+        final Range<Integer> left = Range.closedOpen(5, 5);
+        final Range<Integer> right = Range.openClosed(5, 5);
+        final Range<Integer> point = Range.just(5);
+        assertTrue(left.isBeforeRange(point));
+        assertFalse(left.isAfterRange(point));
+        assertFalse(right.isBeforeRange(point));
+        assertTrue(right.isAfterRange(point));
+
+        final Range<Integer> surrounding = Range.closed(4, 6);
+        assertFalse(left.isBeforeRange(surrounding));
+        assertFalse(left.isAfterRange(surrounding));
+        assertTrue(left.isBeforeRange(left));
+        assertTrue(left.isAfterRange(left));
     }
 
     @Test

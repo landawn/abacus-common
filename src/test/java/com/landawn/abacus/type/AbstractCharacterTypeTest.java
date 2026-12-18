@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -17,6 +18,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.DoubleAdder;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,6 +29,9 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.MutableChar;
+import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u.OptionalChar;
 
 public class AbstractCharacterTypeTest extends TestBase {
     private Type<Character> type;
@@ -309,6 +314,89 @@ public class AbstractCharacterTypeTest extends TestBase {
         assertEquals(Character.valueOf('X'), type.valueOf((Object) new StringBuilder("X")));
         assertEquals(Character.valueOf('A'), type.valueOf((Object) new StringBuilder("65")));
         assertThrows(NumberFormatException.class, () -> type.valueOf((Object) new StringBuilder("not-a-char")));
+    }
+
+    @Test
+    public void characterCodeIsTakenFromTheSampleThatPassedValidation() {
+        for (final Class<Character> target : java.util.List.of(char.class, Character.class)) {
+            for (final double next : new double[] { 99.75, Double.NaN }) {
+                final AtomicInteger reads = new AtomicInteger();
+                final Number changing = new DoubleAdder() {
+                    @Override
+                    public double doubleValue() {
+                        return reads.getAndIncrement() == 0 ? 65 : next;
+                    }
+                };
+
+                assertEquals('A', Type.of(target).valueOf(changing));
+                assertEquals(1, reads.get());
+                reads.set(0);
+                assertEquals('A', N.convert(changing, target));
+                assertEquals(1, reads.get());
+            }
+        }
+    }
+
+    @Test
+    public void invalidFloatingSampleCannotBeReplacedByASecondTextRead() {
+        for (final double invalid : new double[] { 65.5, Double.NaN, Double.POSITIVE_INFINITY }) {
+            final AtomicInteger renderings = new AtomicInteger();
+            final Number changing = new DoubleAdder() {
+                @Override
+                public double doubleValue() {
+                    return invalid;
+                }
+
+                @Override
+                public String toString() {
+                    renderings.incrementAndGet();
+                    return "65";
+                }
+            };
+
+            assertThrows(NumberFormatException.class, () -> type.valueOf(changing));
+            assertThrows(NumberFormatException.class, () -> Type.of(MutableChar.class).valueOf(changing));
+            assertThrows(NumberFormatException.class, () -> Type.of(OptionalChar.class).valueOf(changing));
+            assertEquals(0, renderings.get());
+        }
+    }
+
+    @Test
+    public void fractionalDecimalDiagnosticsDoNotRenderTheWholeNumber() {
+        final BigDecimal decimal = new BigDecimal(BigInteger.ONE.shiftLeft(40_000).add(BigInteger.ONE), 1);
+        final NumberFormatException failure = assertThrows(NumberFormatException.class, () -> type.valueOf(decimal));
+        org.junit.jupiter.api.Assertions.assertTrue(failure.getMessage().length() < 256);
+        assertEquals('A', type.valueOf(new BigDecimal(BigInteger.valueOf(65).multiply(BigInteger.TEN.pow(200)), 200)));
+    }
+
+    @Test
+    public void wrappedCharacterSlicesUseTheIntegerGrammarAndPreserveTheOneDigitRule() {
+        final MutableCharType mutable = new MutableCharType();
+        assertNull(mutable.valueOf(null, 0, 1));
+        assertNull(mutable.valueOf(new char[1], 1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> mutable.valueOf(new char[1], 2, 0));
+
+        for (final String token : new String[] { "5", "05", "٦٥", "+６８", "-000", "0".repeat(100) + "65", "65535" }) {
+            final char[] slice = ("x" + token + "x").toCharArray();
+            final char expected = type.valueOf(token);
+            assertEquals(expected, type.valueOf(slice, 1, token.length()));
+            assertEquals(expected, Type.of(MutableChar.class).valueOf(slice, 1, token.length()).value());
+            assertEquals(expected, Type.of(OptionalChar.class).valueOf(slice, 1, token.length()).get());
+        }
+        for (final String token : new String[] { "0x42", "12L", "77 ", "2147483648", "999999999999999999999" }) {
+            final char[] slice = token.toCharArray();
+            assertThrows(NumberFormatException.class, () -> type.valueOf(slice, 0, slice.length));
+            assertThrows(NumberFormatException.class, () -> Type.of(MutableChar.class).valueOf(slice, 0, slice.length));
+            assertThrows(NumberFormatException.class, () -> Type.of(OptionalChar.class).valueOf(slice, 0, slice.length));
+        }
+    }
+
+    @Test
+    public void missingCharacterWriterIsRejectedBeforeReadingQuotation() {
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, 'q', config));
+        assertThrows(NullPointerException.class, () -> Type.of(MutableChar.class).serializeTo(null, MutableChar.of('q'), config));
+        assertThrows(NullPointerException.class, () -> Type.of(OptionalChar.class).serializeTo(null, OptionalChar.of('q'), config));
+        verifyNoInteractions(config);
     }
 
     @Test

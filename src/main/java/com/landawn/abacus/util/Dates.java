@@ -17,6 +17,7 @@ package com.landawn.abacus.util;
 import java.io.IOException;
 import java.io.Writer;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.Time;
@@ -63,15 +64,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
+import javax.xml.datatype.DatatypeConstants;
 import javax.xml.datatype.DatatypeFactory;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import com.landawn.abacus.annotation.Beta;
+import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.exception.UncheckedReflectiveOperationException;
-import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.function.LongObjFunction;
 
@@ -292,9 +293,10 @@ import com.landawn.abacus.util.function.LongObjFunction;
  *       whole-minute offsets from -14:00 through +14:00 are representable, so its parser rejects an
  *       authoritative offset outside that range or containing non-zero seconds.</li>
  *   <li><b>Fraction grammar</b>: a named {@code .SSS} timestamp constant supplied explicitly requires
- *       exactly three fraction digits on every path. Auto-detected local and ISO timestamp forms accept
- *       1&ndash;9 digits interpreted as a fraction of a second on every target. In particular, the
- *       space-separated form follows the JDBC escape grammar used by {@code Timestamp.toString()}.</li>
+ *       exactly three fraction digits on every path. In auto-detected local and ISO timestamps, a decimal
+ *       point must be followed by 1&ndash;9 digits, including before the offset of a bracketed zone. The digits
+ *       represent a fraction of a second. The space-separated form follows the JDBC escape grammar used
+ *       by {@code Timestamp.toString()}.</li>
  *   <li><b>Epoch input</b>: {@link #parseEpochMillis(String)} and
  *       {@link #parseEpochMillisToInstant(String)} only; compose with {@link #dateAt(Instant, ZoneId)} /
  *       {@link #timeAt(Instant, ZoneId)} for explicitly-zoned epoch-to-civil conversion.</li>
@@ -486,8 +488,6 @@ import com.landawn.abacus.util.function.LongObjFunction;
  * @see javax.xml.datatype.XMLGregorianCalendar
  */
 public abstract sealed class Dates permits Dates.DateUtil {
-    private static final Logger logger = LoggerFactory.getLogger(Dates.class);
-
     private static final TimeZone UTC_TIME_ZONE = TimeZone.getTimeZone("UTC");
 
     private static final TimeZone GMT_TIME_ZONE = TimeZone.getTimeZone("GMT");
@@ -566,8 +566,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     public static final String LOCAL_MONTH_DAY_FORMAT = "MM-dd";
 
-    // static final String LOCAL_MONTH_DAY_FORMAT_SLASH = "MM/dd";
-
     /**
      * Date/Time format: {@code yyyy-MM-dd}.
      *
@@ -608,8 +606,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      */
     public static final String LOCAL_DATE_FORMAT = "yyyy-MM-dd";
-
-    // static final String LOCAL_DATE_FORMAT_SLASH = "yyyy/MM/dd";
 
     /**
      * Date/Time format: {@code HH:mm:ss}.
@@ -816,7 +812,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * a moment in time with explicit offset but without timezone identification. This is the default
      * written by {@code format(value, null, timeZone)} for a plain {@code java.util.Date} (the SQL types
      * take the millisecond-bearing {@link #ISO_OFFSET_TIMESTAMP_FORMAT}), so that an explicitly-zoned
-     * default rendering still identifies one instant and parses back to the same epoch value. Legacy
+     * default rendering identifies an instant to the nearest preceding whole second. Legacy
      * parsing and formatting require the canonical {@code Z} or {@code [+-]HH:mm} suffix (parsing also
      * accepts the basic {@code [+-]HHmm} form, as does auto-detection, with or without a fraction);
      * numeric offsets are limited to -18:00 through +18:00 and must have whole-minute precision, so
@@ -941,8 +937,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     public static final String ISO_8601_DATE_TIME_FORMAT = "yyyy-MM-dd'T'HH:mm:ss'Z'";
 
-    // static final String ISO_8601_DATE_TIME_FORMAT_SLASH = "yyyy/MM/dd'T'HH:mm:ss'Z'";
-
     /**
      * Date/Time format: {@code yyyy-MM-dd'T'HH:mm:ss.SSS'Z'}.
      *
@@ -976,8 +970,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      */
     public static final String ISO_8601_TIMESTAMP_FORMAT = "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'";
-
-    // static final String ISO_8601_TIMESTAMP_FORMAT_SLASH = "yyyy/MM/dd'T'HH:mm:ss.SSS'Z'";
 
     /**
      * Strict HTTP-date format (the IMF-fixdate form): {@code EEE, dd MMM yyyy HH:mm:ss 'GMT'}.
@@ -1033,6 +1025,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
     // that receives many one-off formats cannot grow this process-wide cache indefinitely.
     private static final int MAX_POOLED_FORMATS = 64;
 
+    // Entry counts alone do not bound retained memory when a caller supplies a very long literal.
+    private static final int MAX_CACHED_PATTERN_LENGTH = 1024;
+
     // The constructor argument is only the map's initial capacity: the bound is enforced by admission
     // (admitDateFormatQueue), and entries are never evicted, so the first MAX_POOLED_FORMATS distinct
     // (pattern, locale) keys are pooled for the life of the process and every later pattern builds a
@@ -1046,18 +1041,27 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
     private static final java.util.Date PROLEPTIC_GREGORIAN_CHANGE = new java.util.Date(Long.MIN_VALUE);
 
-    private static final DatatypeFactory dataTypeFactory;
+    // JAXP provider discovery can load application classes. Defer it until an XML calendar is requested.
+    private static final class XmlCalendarFactory {
+        private static final DatatypeFactory INSTANCE = create();
 
-    static {
-        DatatypeFactory temp = null;
-
-        try {
-            temp = DatatypeFactory.newInstance();
-        } catch (final Exception e) {
-            logger.error("Failed to initialize DatatypeFactory; XMLGregorianCalendar operations will throw UnsupportedOperationException", e);
+        private static DatatypeFactory create() {
+            try {
+                return DatatypeFactory.newInstance();
+            } catch (final Exception e) {
+                LoggerFactory.getLogger(Dates.class)
+                        .error("Failed to initialize DatatypeFactory; XMLGregorianCalendar operations will throw UnsupportedOperationException", e);
+                return null;
+            }
         }
 
-        dataTypeFactory = temp;
+        private static DatatypeFactory get() {
+            if (INSTANCE == null) {
+                throw new UnsupportedOperationException("DatatypeFactory is not available. XMLGregorianCalendar operations are not supported.");
+            }
+
+            return INSTANCE;
+        }
     }
 
     private static final Map<Class<? extends java.util.Date>, LongFunction<? extends java.util.Date>> dateCreatorPool = new ConcurrentHashMap<>();
@@ -1650,9 +1654,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     @Beta
     public static Calendar currentCalendarPlus(final long amount, final TimeUnit unit) throws IllegalArgumentException, ArithmeticException {
-        final Calendar ret = Calendar.getInstance();
-        ret.setTimeInMillis(currentTimeMillisPlus(amount, unit));
-        return ret;
+        return createCalendar(currentTimeMillisPlus(amount, unit));
     }
 
     /**
@@ -1680,9 +1682,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     @Beta
     public static GregorianCalendar currentGregorianCalendarPlus(final long amount, final TimeUnit unit) throws IllegalArgumentException, ArithmeticException {
-        final GregorianCalendar ret = new GregorianCalendar();
-        ret.setTimeInMillis(currentTimeMillisPlus(amount, unit));
-        return ret;
+        return createGregorianCalendar(currentTimeMillisPlus(amount, unit));
     }
 
     /**
@@ -1992,8 +1992,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
     /**
      * Creates a new instance of {@code java.sql.Timestamp} based on the provided date's time value.
-     * If {@code date} is itself a {@link Timestamp}, its complete nanosecond-precision instant is
-     * preserved; other {@code Date} implementations supply millisecond precision only.
+     * A plain {@link Timestamp} retains its stored whole seconds and nanoseconds even at
+     * the limits of the epoch-millisecond range. A timestamp subclass is converted to
+     * a plain timestamp using its millisecond and nanosecond accessors. Other {@code Date}
+     * implementations supply millisecond precision only.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2015,12 +2017,17 @@ public abstract sealed class Dates permits Dates.DateUtil {
     public static Timestamp createTimestamp(final java.util.Date date) throws IllegalArgumentException {
         N.checkArgNotNull(date, cs.date);
 
-        if (date instanceof Timestamp) {
-            // A field copy, not Timestamp.from(toInstant()): Timestamp(long) stores (time / 1000 - 1) * 1000 for a
-            // negative time, which wraps positive for the 808 lowest values (Long.MIN_VALUE .. MIN_VALUE + 807);
-            // getTime() undoes the wrap, toInstant() does not, so the copy landed 2^64 ms away from its source.
-            final Timestamp source = (Timestamp) date;
-            final Timestamp copy = new Timestamp(source.getTime());
+        if (date instanceof Timestamp source) {
+            final long millis = source.getTime();
+
+            // Near either long boundary, setNanos can make getTime() wrap into a different second,
+            // and toInstant() may see the wrapped whole-second field. Clone only there, since cloning
+            // also duplicates any calendar cached by toString(). Never call a subclass's clone().
+            if ((millis < Long.MIN_VALUE + 1000 || millis > Long.MAX_VALUE - 1000) && source.getClass() == Timestamp.class) {
+                return (Timestamp) source.clone();
+            }
+
+            final Timestamp copy = new Timestamp(millis);
             copy.setNanos(source.getNanos());
 
             return copy;
@@ -2327,6 +2334,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         in the range -14:00 through +14:00, which XML Schema cannot represent (the local-mean-time
      *         offset most region zones kept before about 1900; see
      *         {@link #createXMLGregorianCalendar(long, TimeZone)}).
+     *         Also thrown for a BCE leap day the XML provider cannot represent.
      * @throws UnsupportedOperationException if the {@code DatatypeFactory} is not available.
      * @see #createXMLGregorianCalendar(java.util.Date)
      * @see #createXMLGregorianCalendar(long)
@@ -2360,6 +2368,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         offset at that instant is not a whole number of minutes in the range -14:00 through +14:00,
      *         which XML Schema cannot represent (the local-mean-time offset most region zones kept before
      *         about 1900; see {@link #createXMLGregorianCalendar(long, TimeZone)}).
+     *         Also thrown for a BCE leap day the XML provider cannot represent.
      * @throws UnsupportedOperationException if the {@code DatatypeFactory} is not available.
      * @see #createXMLGregorianCalendar(Calendar)
      * @see #createXMLGregorianCalendar(long)
@@ -2370,8 +2379,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         final XMLGregorianCalendar result = createXMLGregorianCalendar(date.getTime());
 
-        if (date instanceof Timestamp timestamp && timestamp.getNanos() % 1_000_000 != 0) {
-            result.setFractionalSecond(BigDecimal.valueOf(timestamp.getNanos(), 9).stripTrailingZeros());
+        if (date instanceof Timestamp timestamp) {
+            setXmlSubMillis(result, timestamp.getNanos());
         }
 
         return result;
@@ -2400,6 +2409,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         a whole number of minutes in the range -14:00 through +14:00, which XML Schema cannot
      *         represent (the offset tested is the zone's {@code java.time} offset, the local-mean-time
      *         offset most region zones kept before about 1900); see {@link #createXMLGregorianCalendar(long, TimeZone)}.
+     *         Also thrown for a BCE leap day the XML provider cannot represent.
      * @see #createXMLGregorianCalendar(Calendar)
      * @see #createXMLGregorianCalendar(java.util.Date)
      * @see #createXMLGregorianCalendar(long, TimeZone)
@@ -2432,7 +2442,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * {@link GregorianCalendar} would be Julian before 1582-10-15 and read back ten days early.) Years
      * follow XML Schema 1.0 numbering, which has no year zero: ISO year 0 (1 BCE) is written {@code -0001}
      * and every earlier year is one lower, and a year past 9999 keeps all its digits
-     * ({@code 10000-01-01T00:00:00.000Z}). Every {@code long} is accepted, so a value can name a year
+     * ({@code 10000-01-01T00:00:00.000Z}). An XML provider may reject a BCE leap day because the
+     * renumbered year is no longer divisible by four. Otherwise the result may name a year
      * outside the {@code 0001} through {@code 9999} range {@link #parseToXMLGregorianCalendar(String)} and
      * {@link #format(java.util.Date)} support; those methods cannot read such a value back, while
      * {@code toGregorianCalendar()} still returns the instant.</p>
@@ -2458,16 +2469,14 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @throws UnsupportedOperationException if the {@code DatatypeFactory} is not available.
      * @throws IllegalArgumentException if the effective zone's {@code java.time} offset at {@code timeInMillis}
      *         is not a whole number of minutes in the range -14:00 through +14:00 (see the time zone
-     *         limitation above).
+     *         limitation above), or if the XML provider cannot represent a BCE leap day.
      * @see #createXMLGregorianCalendar(long)
      * @see #createXMLGregorianCalendar(Calendar)
      * @see #createXMLGregorianCalendar(java.util.Date)
      */
     public static XMLGregorianCalendar createXMLGregorianCalendar(final long timeInMillis, final TimeZone tz)
             throws UnsupportedOperationException, IllegalArgumentException {
-        if (dataTypeFactory == null) {
-            throw new UnsupportedOperationException("DatatypeFactory is not available. XMLGregorianCalendar operations are not supported.");
-        }
+        final DatatypeFactory factory = XmlCalendarFactory.get();
 
         // newXMLGregorianCalendar(GregorianCalendar) keeps the local civil fields and rounds the XML
         // timezone field to whole minutes, so a sub-minute offset silently produced a DIFFERENT instant
@@ -2494,7 +2503,26 @@ public abstract sealed class Dates permits Dates.DateUtil {
         final GregorianCalendar source = newProlepticGregorianCalendar(effectiveTimeZone);
         source.setTimeInMillis(timeInMillis);
 
-        return dataTypeFactory.newXMLGregorianCalendar(source);
+        return checkedXmlCalendar(factory, source);
+    }
+
+    private static XMLGregorianCalendar checkedXmlCalendar(final DatatypeFactory factory, final GregorianCalendar source) {
+        final XMLGregorianCalendar result = factory.newXMLGregorianCalendar(source);
+
+        // Some providers copy ISO 0000-02-29 as -0001-02-29 but reject the same date when reading
+        // the XML back. Fail at the conversion boundary instead of returning an invalid calendar.
+        if (result.getYear() < 0 && !result.isValid()) {
+            throw new IllegalArgumentException("Date cannot be represented by XMLGregorianCalendar: " + result);
+        }
+
+        return result;
+    }
+
+    private static void setXmlSubMillis(final XMLGregorianCalendar calendar, final int nanos) {
+        // Whole milliseconds already have the factory's three-digit scale, including .000.
+        if (nanos % 1_000_000 != 0) {
+            calendar.setFractionalSecond(BigDecimal.valueOf(nanos, 9).stripTrailingZeros());
+        }
     }
 
     /**
@@ -3146,7 +3174,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             final TimeZone effectiveZone = timeZone == null ? TimeZone.getDefault() : (TimeZone) timeZone.clone();
 
             try {
-                return parseJdbcTimestamp(date, effectiveZone);
+                return Timestamp.from(parseJdbcTimestamp(date, effectiveZone));
             } catch (final DateTimeException | IllegalArgumentException e) {
                 // On the failure path only, so a successful parse pays nothing for it: the JDBC resolver
                 // and checkGapAndOverlap reject exactly the same nonexistent and ambiguous wall times,
@@ -3170,10 +3198,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * @throws DateTimeException if {@code str} contains an invalid date/time field, a year before 0001, or a local time that cannot be resolved uniquely
      *         in {@code timeZone}
-     * @throws IllegalArgumentException if the custom time-zone calendar cannot resolve the local timestamp or the resulting instant cannot be represented
-     *         as a Timestamp
+     * @throws IllegalArgumentException if the custom time-zone calendar cannot resolve the local timestamp
      */
-    private static Timestamp parseJdbcTimestamp(final String str, final TimeZone timeZone) throws DateTimeException, IllegalArgumentException {
+    private static Instant parseJdbcTimestamp(final String str, final TimeZone timeZone) throws DateTimeException, IllegalArgumentException {
         final int year = parseInt(str, 0, 4);
         final int month = parseInt(str, 5, 7);
         final int day = parseInt(str, 8, 10);
@@ -3200,7 +3227,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         final LocalDateTime localDateTime = LocalDateTime.of(year, month, day, hour, minute, second);
 
-        return Timestamp.from(Instant.ofEpochMilli(resolveLocalMillis(localDateTime, timeZone)).plusNanos(nanos));
+        return Instant.ofEpochMilli(resolveLocalMillis(localDateTime, timeZone)).plusNanos(nanos);
     }
 
     /**
@@ -3238,7 +3265,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             return calendar.getTimeInMillis();
         }
 
-        return resolveLocalDateTimeStrict(localDateTime, zoneId, null).toInstant().toEpochMilli();
+        return Math.multiplyExact(localDateTime.toEpochSecond(strictOffset(localDateTime, zoneId, null)), 1000L);
     }
 
     /**
@@ -3256,7 +3283,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         // detectExtendedIsoFormat, not a local separator test: it checks the date separators the way parse() does
         // for every other legacy target, so a malformed head ("2025-01x15T10:30:45.123Z[UTC]") falls through to the
         // canonical-shape diagnostic instead of a DTF "could not be parsed at index 7" only this shape produced.
-        if (ISO_ZONED_DATE_TIME_FORMAT.equals(detectExtendedIsoFormat(text)) && text.charAt(19) == '.') {
+        if (text.endsWith("]") && ISO_ZONED_DATE_TIME_FORMAT.equals(detectExtendedIsoFormat(text)) && text.charAt(19) == '.') {
             // The DTF parsers read 'yyyy' proleptically and would accept year 0000 here alone.
             checkFixedFourDigitYearText(text, ISO_ZONED_DATE_TIME_FORMAT);
 
@@ -3283,7 +3310,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             final TimeZone effectiveZone = timeZone == null ? TimeZone.getDefault() : (TimeZone) timeZone.clone();
 
             try {
-                return parseJdbcTimestamp(text, effectiveZone).toInstant();
+                return parseJdbcTimestamp(text, effectiveZone);
             } catch (final DateTimeException | IllegalArgumentException e) {
                 throw parseFailure(text, null, effectiveZone, e);
             }
@@ -3305,7 +3332,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
             try {
                 // The grammar runs only for text whose fields the direct read rejects, and reports them.
-                LocalDateTime localDateTime = fastIsoLocalDateTime(text, text.length());
+                LocalDateTime localDateTime = fastLocalDateTime(text, text.length(), 'T');
 
                 if (localDateTime == null) {
                     localDateTime = DTF.AUTO_ISO_LOCAL_TIMESTAMP.parseToLocalDateTime(text);
@@ -3327,7 +3354,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             // as a numeric offset does (see checkTimeZone's formatAutoDetected). Passing the zone would
             // make the fixed-Z formatter treat it as a conflict. The fields before the 'Z' are read directly; the
             // grammar runs only for text the direct read rejects, and reports it.
-            final LocalDateTime utcDateTime = fastIsoLocalDateTime(text, text.length() - 1);
+            final LocalDateTime utcDateTime = fastLocalDateTime(text, text.length() - 1, 'T');
 
             if (utcDateTime != null) {
                 return utcDateTime.toInstant(ZoneOffset.UTC);
@@ -3406,15 +3433,14 @@ public abstract sealed class Dates permits Dates.DateUtil {
         return isIsoOffsetTail(text, start, text.length());
     }
 
-    /** Whether the offset that ends at {@code end} (exclusive) is {@code Z} or a signed {@link #isIsoOffsetTail} shape. */
+    /** Whether the time ends with a complete fraction (if present) and an accepted offset before a bracketed zone. */
     private static boolean isIsoOffsetOrZuluBefore(final String text, final int end) {
-        if (text.charAt(end - 1) == 'Z') {
-            return true;
-        }
+        final boolean zulu = text.charAt(end - 1) == 'Z';
+        final int start = zulu ? end - 1 : Math.max(text.lastIndexOf('+', end - 1), text.lastIndexOf('-', end - 1));
 
-        final int sign = Math.max(text.lastIndexOf('+', end - 1), text.lastIndexOf('-', end - 1));
-
-        return sign > 10 && isIsoOffsetTail(text, sign + 1, end);
+        // ISO_ZONED_DATE_TIME permits zero digits after the decimal point. Keep the same fraction
+        // grammar as the corresponding timestamp without a bracketed zone.
+        return start > 10 && text.charAt(start - 1) != '.' && (zulu || isIsoOffsetTail(text, start + 1, end));
     }
 
     /** Whether {@code text} between {@code start} and {@code end} (exclusive) is exactly {@code HHmm}, {@code HH:mm} or {@code HH:mm:ss}. */
@@ -3435,36 +3461,34 @@ public abstract sealed class Dates permits Dates.DateUtil {
     }
 
     /**
-     * The local date-time {@code text} spells as {@code yyyy-MM-dd'T'HH:mm:ss}, followed, when {@code end} is not 19,
-     * by a {@code '.'} and a fraction of 1 to 9 digits that ends at {@code end} (the caller owns whatever follows), or
-     * {@code null} when that shape does not hold or a field is out of range.
+     * Reads {@code yyyy-MM-dd} and {@code HH:mm:ss} separated by {@code separator}, optionally followed
+     * by a decimal point and one to nine fractional digits. The local part ends at {@code end}.
+     * Returns {@code null} if the shape differs or a field is out of range.
      *
-     * <p>The grammars that read this shape on the ISO-8601 parse paths - {@code java.time} formatters for the
-     * auto-detected timestamps, {@code SimpleDateFormat} for the two {@code 'Z'} constants - cost several times the
-     * rest of the parse. This direct read accepts exactly the text they accept in the shape (ASCII digits, a Common
-     * Era year, every field in its range, proleptic Gregorian dates) and yields the same value, the fraction read as
-     * a fraction of a second; for {@code null} the caller runs the grammar, which reports the failure.</p>
+     * <p>The grammars that read this shape - {@code java.time} formatters for the auto-detected timestamps and the
+     * {@link DTF} constants, {@code SimpleDateFormat} for the two {@code 'Z'} constants - cost several times the
+     * rest of the parse. This direct read accepts only ASCII digits, a Common Era year, every field in its range and
+     * proleptic Gregorian dates, and for such text yields the value the grammar yields, the fraction read as a
+     * fraction of a second. A grammar may accept more (the {@code uuuu} year of the {@code DTF} patterns also reads
+     * year {@code 0000}), so {@code null} is not a verdict: the caller then runs the grammar, which either parses the
+     * text or reports the failure.</p>
      */
     @MayReturnNull
-    private static LocalDateTime fastIsoLocalDateTime(final String text, final int end) {
+    private static LocalDateTime fastLocalDateTime(final String text, final int end, final char separator) {
         final boolean hasFraction = end != 19;
         final int fractionDigits = end - 20;
 
-        if ((hasFraction && (fractionDigits < 1 || fractionDigits > 9 || text.charAt(19) != '.')) || text.charAt(4) != '-' || text.charAt(7) != '-'
-                || text.charAt(10) != 'T' || text.charAt(13) != ':' || text.charAt(16) != ':') {
+        if ((hasFraction && (fractionDigits < 1 || fractionDigits > 9 || text.charAt(19) != '.')) || text.charAt(10) != separator) {
             return null;
         }
 
-        final int year = parseInt(text, 0, 4);
-        final int month = parseInt(text, 5, 7);
-        final int day = parseInt(text, 8, 10);
-        final int hour = parseInt(text, 11, 13);
-        final int minute = parseInt(text, 14, 16);
-        final int second = parseInt(text, 17, 19);
-        int nano = hasFraction ? parseInt(text, 20, end) : 0;
+        final LocalDate date = fastLocalDate(text);
+        if (date == null) {
+            return null;
+        }
 
-        if (year < 1 || month < 1 || month > 12 || day < 1 || day > java.time.Month.of(month).length(java.time.Year.isLeap(year)) || hour < 0 || hour > 23
-                || minute < 0 || minute > 59 || second < 0 || second > 59 || nano < 0) {
+        int nano = hasFraction ? parseInt(text, 20, end) : 0;
+        if (nano < 0) {
             return null;
         }
 
@@ -3474,7 +3498,40 @@ public abstract sealed class Dates permits Dates.DateUtil {
             }
         }
 
-        return LocalDateTime.of(year, month, day, hour, minute, second, nano);
+        final LocalTime time = fastLocalTime(text, 11, nano);
+        return time == null ? null : LocalDateTime.of(date, time);
+    }
+
+    // The caller has checked that all ten date characters are available.
+    @MayReturnNull
+    private static LocalDate fastLocalDate(final String text) {
+        if (text.charAt(4) != '-' || text.charAt(7) != '-') {
+            return null;
+        }
+
+        final int year = parseInt(text, 0, 4);
+        final int month = parseInt(text, 5, 7);
+        final int day = parseInt(text, 8, 10);
+
+        if (year < 1 || month < 1 || month > 12 || day < 1 || day > java.time.Month.of(month).length(java.time.Year.isLeap(year))) {
+            return null;
+        }
+
+        return LocalDate.of(year, month, day);
+    }
+
+    // The caller has checked that all eight time characters are available.
+    @MayReturnNull
+    private static LocalTime fastLocalTime(final String text, final int start, final int nano) {
+        if (text.charAt(start + 2) != ':' || text.charAt(start + 5) != ':') {
+            return null;
+        }
+
+        final int hour = parseInt(text, start, start + 2);
+        final int minute = parseInt(text, start + 3, start + 5);
+        final int second = parseInt(text, start + 6, start + 8);
+
+        return hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 ? null : LocalTime.of(hour, minute, second, nano);
     }
 
     /**
@@ -3491,7 +3548,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             return null;
         }
 
-        final LocalDateTime localDateTime = fastIsoLocalDateTime(text, zuluIndex);
+        final LocalDateTime localDateTime = fastLocalDateTime(text, zuluIndex, 'T');
 
         return localDateTime == null ? null : new java.util.Date(localDateTime.toInstant(ZoneOffset.UTC).toEpochMilli());
     }
@@ -3510,23 +3567,35 @@ public abstract sealed class Dates permits Dates.DateUtil {
             offsetIndex = text.indexOf('-', 20);
         }
 
-        final int tailLength = text.length() - offsetIndex - 1;
-
-        if (offsetIndex < 0 || (tailLength != 4 && (tailLength != 5 || text.charAt(offsetIndex + 3) != ':'))) {
+        final ZoneOffset offset = fastIsoOffset(text, offsetIndex);
+        if (offset == null) {
             return null;
         }
 
-        final LocalDateTime localDateTime = fastIsoLocalDateTime(text, offsetIndex);
+        final LocalDateTime localDateTime = fastLocalDateTime(text, offsetIndex, 'T');
+        return localDateTime == null ? null : localDateTime.toInstant(offset);
+    }
+
+    // Reads a signed HHmm or HH:mm offset ending at the end of the input.
+    @MayReturnNull
+    private static ZoneOffset fastIsoOffset(final String text, final int offsetIndex) {
+        final int tailLength = text.length() - offsetIndex - 1;
+
+        if (offsetIndex < 0 || (tailLength != 4 && (tailLength != 5 || text.charAt(offsetIndex + 3) != ':'))
+                || (text.charAt(offsetIndex) != '+' && text.charAt(offsetIndex) != '-')) {
+            return null;
+        }
+
         final int hours = parseInt(text, offsetIndex + 1, offsetIndex + 3);
         final int minutes = parseInt(text, text.length() - 2, text.length());
 
-        if (localDateTime == null || hours < 0 || hours > 18 || minutes < 0 || minutes > 59 || (hours == 18 && minutes != 0)) {
+        if (hours < 0 || hours > 18 || minutes < 0 || minutes > 59 || (hours == 18 && minutes != 0)) {
             return null;
         }
 
         final int offsetSeconds = hours * 3600 + minutes * 60;
 
-        return localDateTime.toInstant(ZoneOffset.ofTotalSeconds(text.charAt(offsetIndex) == '-' ? -offsetSeconds : offsetSeconds));
+        return ZoneOffset.ofTotalSeconds(text.charAt(offsetIndex) == '-' ? -offsetSeconds : offsetSeconds);
     }
 
     /**
@@ -3537,9 +3606,14 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @throws DateTimeException if {@code localDateTime} falls in a gap, is ambiguous without a preferred offset, or {@code preferredOffset} is invalid
      *         in {@code zone}
      */
-    private static ZonedDateTime resolveLocalDateTimeStrict(final LocalDateTime localDateTime, final ZoneId zone, final ZoneOffset preferredOffset)
-            throws DateTimeException {
-        final List<ZoneOffset> validOffsets = zone.getRules().getValidOffsets(localDateTime);
+    private static ZoneOffset strictOffset(final LocalDateTime localDateTime, final ZoneId zone, final ZoneOffset preferredOffset) throws DateTimeException {
+        final ZoneRules rules = zone.getRules();
+
+        if (preferredOffset == null && rules.isFixedOffset()) {
+            return rules.getOffset(Instant.EPOCH);
+        }
+
+        final List<ZoneOffset> validOffsets = rules.getValidOffsets(localDateTime);
 
         // The "(DST gap)" / "(DST overlap)" tags are the wording of checkGapAndOverlap and
         // ISO8601Util.resolveStrict, so one condition reads the same whichever resolver reports it.
@@ -3550,7 +3624,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
                                 + validOffsets);
             }
 
-            return ZonedDateTime.ofStrict(localDateTime, preferredOffset, zone);
+            return preferredOffset;
         }
 
         if (validOffsets.isEmpty()) {
@@ -3562,7 +3636,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
                     "Ambiguous local date-time " + localDateTime + " in zone " + zone + " (DST overlap); valid offsets are " + validOffsets);
         }
 
-        return ZonedDateTime.ofStrict(localDateTime, validOffsets.get(0), zone);
+        return validOffsets.get(0);
     }
 
     /**
@@ -3865,8 +3939,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
         }
 
         final ZoneRules rules = zoneId.getRules();
-        final ZoneOffset sourceOffset = rules.getOffset(Instant.ofEpochMilli(sourceMillis));
-        final LocalDateTime sourceLocal = LocalDateTime.ofInstant(Instant.ofEpochMilli(sourceMillis), sourceOffset);
+        final Instant source = Instant.ofEpochMilli(sourceMillis);
+        final ZoneOffset sourceOffset = rules.getOffset(source);
+        final LocalDateTime sourceLocal = LocalDateTime.ofInstant(source, sourceOffset);
 
         try {
             // Compute target civil fields directly in proleptic ISO LocalDateTime before resolving in the
@@ -4061,6 +4136,12 @@ public abstract sealed class Dates permits Dates.DateUtil {
     @MayReturnNull
     public static Calendar parseToCalendar(final String calendar, final String format, final TimeZone timeZone, final Locale locale)
             throws IllegalArgumentException {
+        return parseCalendar(calendar, format, timeZone, locale, "parseToCalendar");
+    }
+
+    @MayReturnNull
+    private static GregorianCalendar parseCalendar(final String calendar, final String format, final TimeZone timeZone, final Locale locale,
+            final String method) {
         N.checkArgNotNull(locale, cs.locale);
 
         if (isNullParseInput(calendar)) {
@@ -4068,7 +4149,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         }
 
         rejectEmptyDateTime(calendar);
-        checkCompleteLegacyDateFormat(calendar, format, "parseToCalendar");
+        checkCompleteLegacyDateFormat(calendar, format, method);
 
         // Build a proleptic result. A textual zone/offset is part of Calendar's value and is preserved;
         // the captured supplied/default zone is only the fallback for zone-less text. Returning a
@@ -4235,21 +4316,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
     @MayReturnNull
     public static GregorianCalendar parseToGregorianCalendar(final String calendar, final String format, final TimeZone timeZone, final Locale locale)
             throws IllegalArgumentException {
-        N.checkArgNotNull(locale, cs.locale);
-
-        if (isNullParseInput(calendar)) {
-            return null;
-        }
-
-        rejectEmptyDateTime(calendar);
-        checkCompleteLegacyDateFormat(calendar, format, "parseToGregorianCalendar");
-
-        // Proleptic parse+create with textual-zone preservation; see parseToCalendar.
-        final boolean noZoneSupplied = timeZone == null;
-        final TimeZone suppliedZone = noZoneSupplied ? TimeZone.getDefault() : (TimeZone) timeZone.clone();
-        final AppliedZoneOffset applied = new AppliedZoneOffset();
-        final long millis = parse(calendar, format, suppliedZone, locale, noZoneSupplied, applied);
-        return createParsedGregorianCalendar(millis, calendarResultTimeZone(calendar, format, millis, suppliedZone, locale, applied), locale);
+        return parseCalendar(calendar, format, timeZone, locale, "parseToGregorianCalendar");
     }
 
     /**
@@ -4307,8 +4374,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @throws UnsupportedOperationException if the {@code DatatypeFactory} is not available.
      * @throws IllegalArgumentException if the text is empty, is bare numeric text while {@code format} is
      *         {@code null} or empty (ambiguous), contains only a partial date (a time-only or partial-date
-     *         pattern, or such auto-detected text), cannot be parsed using the specified format, or its
-     *         effective offset cannot be represented by {@code XMLGregorianCalendar}.
+     *         pattern, or such auto-detected text), cannot be parsed using the specified format, its
+     *         effective offset cannot be represented by {@code XMLGregorianCalendar}, or the XML provider
+     *         cannot represent a parsed BCE leap day.
      * @see #parseToXMLGregorianCalendar(String)
      * @see #parseToXMLGregorianCalendar(String, String, TimeZone)
      * @see #parseToGregorianCalendar(String, String)
@@ -4358,8 +4426,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @throws IllegalArgumentException if the text is empty, is bare numeric text while {@code format} is
      *         {@code null} or empty (ambiguous), the pattern lacks a complete date, the date/time string cannot
      *         be parsed using the specified format, its effective offset cannot be represented by
-     *         {@code XMLGregorianCalendar}, or a fixed UTC/GMT format is combined with a
-     *         non-UTC-equivalent time zone.
+     *         {@code XMLGregorianCalendar}, a fixed UTC/GMT format is combined with a
+     *         non-UTC-equivalent time zone, or the XML provider cannot represent a parsed BCE leap day.
      * @see #parseToXMLGregorianCalendar(String)
      * @see #parseToXMLGregorianCalendar(String, String)
      * @see #parseToGregorianCalendar(String, String, TimeZone)
@@ -4398,7 +4466,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @throws IllegalArgumentException if {@code locale} is {@code null}, the text is empty, is bare numeric
      *         text while {@code format} is {@code null} or empty (ambiguous), the pattern lacks a complete
      *         date, the text cannot be parsed, the effective offset is not a whole-minute value in
-     *         -14:00 through +14:00, or the zone conflicts with a fixed-zone format
+     *         -14:00 through +14:00, the zone conflicts with a fixed-zone format, or the XML provider
+     *         cannot represent a parsed BCE leap day
      * @throws UnsupportedOperationException if XML datatype support is unavailable
      * @see <a href="#format-parse-round-trip-examples">Default format/parse round-trip examples</a>
      */
@@ -4413,9 +4482,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         // After the null contract, before the work: a missing factory made every argument check and the
         // entire parse run first, only to fail on something none of it depended on.
-        if (dataTypeFactory == null) {
-            throw new UnsupportedOperationException("DatatypeFactory is not available. XMLGregorianCalendar operations are not supported.");
-        }
+        final DatatypeFactory factory = XmlCalendarFactory.get();
 
         rejectEmptyDateTime(calendar);
         checkCompleteLegacyDateFormat(calendar, format, "parseToXMLGregorianCalendar");
@@ -4438,17 +4505,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         checkXMLTimeZoneRepresentable(resultZone, millis);
 
-        final XMLGregorianCalendar result = dataTypeFactory.newXMLGregorianCalendar(createParsedGregorianCalendar(millis, resultZone, locale));
+        final XMLGregorianCalendar result = checkedXmlCalendar(factory, createParsedGregorianCalendar(millis, resultZone, locale));
 
         if (exactInstant != null) {
-            // The full nanosecond fraction, at the narrowest scale that still writes whole milliseconds
-            // the way the factory does: a plain BigDecimal.valueOf(nano, 9) made "10:30:45.123Z" read
-            // back as ".123000000" while createXMLGregorianCalendar wrote ".123" for the same instant, so
-            // the default format/parse round trip was XML-equal but never text-equal. Trailing zeros are
-            // stripped and the scale floored at 3 (".500", ".000"), so sub-millisecond digits survive
-            // (".123456789") and whole-millisecond values match the factory's lexical form.
-            final BigDecimal fraction = BigDecimal.valueOf(exactInstant.getNano(), 9).stripTrailingZeros();
-            result.setFractionalSecond(fraction.scale() < 3 ? fraction.setScale(3) : fraction);
+            setXmlSubMillis(result, exactInstant.getNano());
         }
 
         return result;
@@ -4971,6 +5031,22 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 .parseToInstant(normalizeCompactIsoOffsetText(text, effectiveFormat), fallbackZone));
     }
 
+    /**
+     * Builds the same proleptic Gregorian result as the ISO calendar parser for a value
+     * that already supplies an instant and zone. Retains fixed offsets with seconds and
+     * uses the parser's US week settings, including for years outside its text range.
+     *
+     * @param millis the instant in epoch milliseconds
+     * @param zone the zone or offset to attach to the result
+     * @return a new calendar with the supplied instant and zone
+     * @throws IllegalArgumentException if {@code zone} is {@code null}
+     */
+    @Internal
+    public static GregorianCalendar createProlepticGregorianCalendar(final long millis, final ZoneId zone) {
+        N.checkArgNotNull(zone, cs.zone);
+        return createParsedGregorianCalendar(millis, zone == ZoneOffset.UTC ? UTC_TIME_ZONE : toLegacyTimeZone(zone), Locale.US);
+    }
+
     /** Creates the proleptic Gregorian result promised by the legacy parsing contract. */
     private static GregorianCalendar createParsedGregorianCalendar(final long millis, final TimeZone timeZone, final Locale locale) {
         final GregorianCalendar result = newProlepticGregorianCalendar(timeZone == null ? TimeZone.getDefault() : timeZone, locale);
@@ -4985,7 +5061,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * successfully by the authoritative legacy path, so failure to query a custom pattern's zone must not
      * re-parse the value under subtly different java.time rules, and a zone the query does recover is
      * kept only where it shows the wall clock the text spells - see
-     * {@link #zoneReproducingParsedInstant(TemporalAccessor, ZoneId, long, TimeZone, int, AppliedZoneOffset)}.
+     * {@link #zoneReproducingParsedInstant(ZoneId, long, TimeZone, AppliedZoneOffset)}.
      */
     private static TimeZone calendarResultTimeZone(final String text, final String format, final long millis, final TimeZone fallbackZone, final Locale locale,
             final AppliedZoneOffset applied) {
@@ -5011,11 +5087,13 @@ public abstract sealed class Dates permits Dates.DateUtil {
             return (TimeZone) UTC_TIME_ZONE.clone();
         }
 
-        final ZoneOffset isoOffset = isoOffsetFromText(text);
+        if (Strings.isEmpty(format) || ISO_OFFSET_DATE_TIME_FORMAT.equals(effectiveFormat) || ISO_OFFSET_TIMESTAMP_FORMAT.equals(effectiveFormat)
+                || ISO_ZONED_DATE_TIME_FORMAT.equals(effectiveFormat)) {
+            final ZoneOffset isoOffset = isoOffsetFromText(text);
 
-        if (isoOffset != null && (Strings.isEmpty(format) || ISO_OFFSET_DATE_TIME_FORMAT.equals(effectiveFormat)
-                || ISO_OFFSET_TIMESTAMP_FORMAT.equals(effectiveFormat) || ISO_ZONED_DATE_TIME_FORMAT.equals(effectiveFormat))) {
-            return toLegacyTimeZone(isoOffset);
+            if (isoOffset != null) {
+                return toLegacyTimeZone(isoOffset);
+            }
         }
 
         // A pattern without an unquoted zone or offset letter cannot make the re-read below report a zone: every
@@ -5036,17 +5114,11 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 final boolean localeDigits = attempt >= 2;
 
                 try {
-                    final ZoneReadFormatter zoneReader = zoneReadFormatter(effectiveFormat, shortNamesFirst, localeDigits, locale);
-                    final String javaTimePattern = zoneReader.javaTimePattern();
-                    final TemporalAccessor parsed = zoneReader.formatter().parse(text);
-                    ZoneId parsedZone = parsed.query(TemporalQueries.zone());
-
-                    if (parsedZone == null && parsed.isSupported(ChronoField.OFFSET_SECONDS)) {
-                        parsedZone = ZoneOffset.ofTotalSeconds(parsed.get(ChronoField.OFFSET_SECONDS));
-                    }
+                    // The zone query also resolves a bare numeric offset.
+                    final ZoneId parsedZone = zoneReadFormatter(effectiveFormat, shortNamesFirst, localeDigits, locale).parse(text, TemporalQueries.zone());
 
                     if (parsedZone != null) {
-                        return zoneReproducingParsedInstant(parsed, parsedZone, millis, fallbackZone, shortYearRun(javaTimePattern), applied);
+                        return zoneReproducingParsedInstant(parsedZone, millis, fallbackZone, applied);
                     }
 
                     break; // re-read, and the text carries no zone: the fallback zone is the zone
@@ -5069,32 +5141,23 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     private static final int MAX_ZONE_READ_FORMATTERS = 256;
 
-    private static final Map<ZoneReadFormatterKey, ZoneReadFormatter> zoneReadFormatterCache = new ConcurrentHashMap<>();
+    private static final Map<ZoneReadFormatterKey, DateTimeFormatter> zoneReadFormatterCache = new ConcurrentHashMap<>();
 
     private record ZoneReadFormatterKey(String format, boolean shortNamesFirst, boolean localeDigits, Locale locale) {
     }
 
     /**
-     * A formatter built by {@link #zoneReadFormatter} and the {@code java.time} pattern it was built from.
-     *
-     * @param javaTimePattern the pattern after {@link #collapseZoneLetterRuns(String, boolean)}
-     * @param formatter the immutable, thread-safe formatter
+     * Returns the formatter {@link #calendarResultTimeZone} uses to re-read a custom zoned pattern.
+     * A bounded cache reuses successful builds. Concurrent misses can build the same formatter twice.
      */
-    private record ZoneReadFormatter(String javaTimePattern, DateTimeFormatter formatter) {
-    }
-
-    /**
-     * Returns the formatter {@link #calendarResultTimeZone} re-reads a custom zoned pattern with, built at most once
-     * per key (building it took several times as long as the legacy parse itself). A pattern the builder rejects
-     * throws on every call, exactly as before, and is never cached.
-     */
-    private static ZoneReadFormatter zoneReadFormatter(final String effectiveFormat, final boolean shortNamesFirst, final boolean localeDigits,
+    private static DateTimeFormatter zoneReadFormatter(final String effectiveFormat, final boolean shortNamesFirst, final boolean localeDigits,
             final Locale locale) {
         // A null locale is not cached: toFormatter(null) below throws, as it always did.
-        final ZoneReadFormatterKey key = locale == null ? null : new ZoneReadFormatterKey(effectiveFormat, shortNamesFirst, localeDigits, locale);
+        final ZoneReadFormatterKey key = locale == null || effectiveFormat.length() > MAX_CACHED_PATTERN_LENGTH ? null
+                : new ZoneReadFormatterKey(effectiveFormat, shortNamesFirst, localeDigits, locale);
 
         if (key != null) {
-            final ZoneReadFormatter cached = zoneReadFormatterCache.get(key);
+            final DateTimeFormatter cached = zoneReadFormatterCache.get(key);
 
             if (cached != null) {
                 return cached;
@@ -5112,10 +5175,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
             builder.parseDefaulting(ChronoField.ERA, IsoEra.CE.getValue());
         }
 
-        final DateTimeFormatter formatter = builder.toFormatter(locale)
+        final DateTimeFormatter result = builder.toFormatter(locale)
                 .withResolverStyle(ResolverStyle.STRICT)
                 .withDecimalStyle(localeDigits ? DecimalStyle.of(locale) : DecimalStyle.STANDARD);
-        final ZoneReadFormatter result = new ZoneReadFormatter(javaTimePattern, formatter);
 
         // Same admission as admitDateFormatQueue: no lock once full, and an atomic bound check while filling.
         if (key != null && zoneReadFormatterCache.size() < MAX_ZONE_READ_FORMATTERS) {
@@ -5139,7 +5201,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * existed such text kept the fallback zone, whose fields were not the text's.
      */
     private static TimeZone lastResortZone(final long millis, final TimeZone fallbackZone, final AppliedZoneOffset applied) {
-        if (applied != null && applied.known && applied.millis != fallbackZone.getOffset(millis) && applied.millis % 1000 == 0
+        if (applied.known && applied.millis != fallbackZone.getOffset(millis) && applied.millis % 1000 == 0
                 && Math.abs(applied.millis) <= MAX_ZONE_OFFSET_SECONDS * 1000L) {
             return toLegacyTimeZone(ZoneOffset.ofTotalSeconds(applied.millis / 1000));
         }
@@ -5169,34 +5231,17 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * date the zone spends on daylight time, say - the result carries the offset the text implies as a
      * fixed-offset zone, so its fields are still the text's.</p>
      */
-    private static TimeZone zoneReproducingParsedInstant(final TemporalAccessor parsed, final ZoneId parsedZone, final long millis, final TimeZone fallbackZone,
-            final int shortYearRun, final AppliedZoneOffset applied) {
+    private static TimeZone zoneReproducingParsedInstant(final ZoneId parsedZone, final long millis, final TimeZone fallbackZone,
+            final AppliedZoneOffset applied) {
         final TimeZone region = toLegacyTimeZone(parsedZone);
-        final LocalDate localDate = parsed.query(TemporalQueries.localDate());
-        final LocalTime localTime = parsed.query(TemporalQueries.localTime());
-        LocalDateTime local = localDate == null ? null : LocalDateTime.of(localDate, localTime == null ? LocalTime.MIDNIGHT : localTime);
-        final long impliedSeconds;
 
-        if (applied != null && applied.known && applied.millis % 1000 == 0) {
-            // What SimpleDateFormat applied IS the wall clock's distance from the instant: no re-read field (a
-            // two-digit year read in another century, a fraction or a week-date read differently) can put it off,
-            // and a pattern without a complete date can still be checked.
-            impliedSeconds = applied.millis / 1000;
-            local = LocalDateTime.ofEpochSecond(Math.floorDiv(millis, 1000L) + impliedSeconds, 0, ZoneOffset.UTC);
-        } else if (local == null) {
-            // A pattern without a complete date leaves nothing to check the zone against.
+        // Only SimpleDateFormat interprets custom patterns. Use its actual offset instead of guessing
+        // its century window or reconstructing fractions and week dates from the java.time re-read.
+        if (!applied.known || applied.millis % 1000 != 0 || Math.abs((long) applied.millis) > MAX_ZONE_OFFSET_SECONDS * 1000L) {
             return region;
-        } else {
-            if (shortYearRun == 2 || (shortYearRun == 1 && local.getYear() >= 0 && local.getYear() <= 99)) {
-                // SimpleDateFormat reads a two-digit year - "yy", or "y" given exactly two digits - inside a window
-                // of 80 years back and 20 years forward from today, java.time "yy" within 2000-2099 and "y"
-                // literally: "75" was 1975 to the instant and 2075 (or 75) to the re-read.
-                local = twoDigitYearAsSimpleDateFormat(local);
-            }
-
-            // In whole seconds: offsets are, and the engines can read a sub-second field differently ('S').
-            impliedSeconds = local.toEpochSecond(ZoneOffset.UTC) - Math.floorDiv(millis, 1000L);
         }
+
+        final int impliedSeconds = applied.millis / 1000;
 
         if (parsedZone.getRules().isFixedOffset() && parsedZone.getRules().getOffset(Instant.EPOCH).getTotalSeconds() == impliedSeconds) {
             // A numeric offset or a fixed-offset zone reproduces the wall clock unless the engines split the text
@@ -5204,20 +5249,13 @@ public abstract sealed class Dates permits Dates.DateUtil {
             return region;
         }
 
-        if (Math.abs(impliedSeconds) > MAX_ZONE_OFFSET_SECONDS) {
-            // Only reachable without the applied offset: the engines read some field differently and the wall
-            // clock cannot be recovered, so keep the zone the text names.
-            return region;
-        }
-
-        final int impliedMillis = (int) impliedSeconds * 1000;
+        final int impliedMillis = applied.millis;
         // SimpleDateFormat records the region it selected for a name such as CST. The other fields may have
         // valid spellings (Mar for MMMM, for example) that cannot be recovered by reformatting the instant.
         // A numeric offset leaves the formatter's region in place too, so zoneId alone does not show that the text named
         // the fallback zone: only a re-read zone that is not a bare offset can (the fixed-offset check above settles a
         // numeric offset unless the engines split the text differently).
-        if (applied != null && !(parsedZone instanceof ZoneOffset) && fallbackZone.getID().equals(applied.zoneId)
-                && fallbackZone.getOffset(millis) == impliedMillis) {
+        if (!(parsedZone instanceof ZoneOffset) && fallbackZone.getID().equals(applied.zoneId) && fallbackZone.getOffset(millis) == impliedMillis) {
             return (TimeZone) fallbackZone.clone();
         }
 
@@ -5227,11 +5265,13 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         // A wall clock the region skips ("02:30 EST" on the spring-forward day): the region resolves it
         // forward to the same instant, exactly as set*/add* and the parsers do everywhere else.
-        if (ZonedDateTime.ofLocal(local.withNano(0), parsedZone, null).toEpochSecond() == Math.floorDiv(millis, 1000L)) {
+        final long epochSecond = Math.floorDiv(millis, 1000L);
+        final LocalDateTime local = LocalDateTime.ofEpochSecond(epochSecond + impliedSeconds, 0, ZoneOffset.UTC);
+        if (ZonedDateTime.ofLocal(local, parsedZone, null).toEpochSecond() == epochSecond) {
             return region;
         }
 
-        return toLegacyTimeZone(ZoneOffset.ofTotalSeconds((int) impliedSeconds));
+        return toLegacyTimeZone(ZoneOffset.ofTotalSeconds(impliedSeconds));
     }
 
     /**
@@ -5254,49 +5294,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
         }
 
         return false;
-    }
-
-    /**
-     * The length, 1 or 2, of the first unquoted run of at most two {@code y} in {@code pattern} - the letters
-     * {@code SimpleDateFormat} reads as a two-digit year when the text supplies exactly two digits - or 0.
-     */
-    private static int shortYearRun(final String pattern) {
-        boolean inQuote = false;
-
-        for (int i = 0, len = pattern.length(); i < len; i++) {
-            final char ch = pattern.charAt(i);
-
-            if (ch == '\'') {
-                inQuote = !inQuote;
-            } else if (!inQuote && ch == 'y' && (i == 0 || pattern.charAt(i - 1) != 'y')) {
-                int end = i + 1;
-
-                while (end < len && pattern.charAt(end) == 'y') {
-                    end++;
-                }
-
-                if (end - i <= 2) {
-                    return end - i;
-                }
-
-                i = end - 1;
-            }
-        }
-
-        return 0;
-    }
-
-    /**
-     * {@code reParsed} with its two-digit year moved into {@code SimpleDateFormat}'s default window: the hundred
-     * years starting 80 years before now, compared on the full date-time as {@code SimpleDateFormat} compares it
-     * (against the moment the formatter was created; a pooled formatter can be older than this call by minutes).
-     */
-    private static LocalDateTime twoDigitYearAsSimpleDateFormat(final LocalDateTime reParsed) {
-        final LocalDateTime windowStart = LocalDateTime.now().minusYears(80);
-        final int year = windowStart.getYear() + Math.floorMod(reParsed.getYear() - windowStart.getYear(), 100);
-        final LocalDateTime candidate = reParsed.withYear(year);
-
-        return candidate.isBefore(windowStart) ? candidate.plusYears(100) : candidate;
     }
 
     /**
@@ -5431,6 +5428,14 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         if (offsetStart <= 10) {
             return null;
+        }
+
+        if (end == text.length()) {
+            final ZoneOffset direct = fastIsoOffset(text, offsetStart);
+
+            if (direct != null) {
+                return direct;
+            }
         }
 
         String offset = text.substring(offsetStart, end);
@@ -5625,7 +5630,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         N.checkArgNotNull(instant, cs.instant);
         N.checkArgNotNull(zone, cs.zone);
 
-        return instant.atZone(zone).toLocalDate();
+        return LocalDate.ofInstant(instant, zone);
     }
 
     /**
@@ -5655,7 +5660,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
         N.checkArgNotNull(instant, cs.instant);
         N.checkArgNotNull(zone, cs.zone);
 
-        return instant.atZone(zone).toLocalTime();
+        // Keep the same civil date range check as dateAt and dateTimeAt at the Instant limits.
+        return LocalDateTime.ofInstant(instant, zone).toLocalTime();
     }
 
     /**
@@ -5689,7 +5695,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         N.checkArgNotNull(instant, cs.instant);
         N.checkArgNotNull(zone, cs.zone);
 
-        return instant.atZone(zone).toLocalDateTime();
+        return LocalDateTime.ofInstant(instant, zone);
     }
 
     /**
@@ -5714,7 +5720,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 return direct;
             }
 
-            final DateFormat sdf = getSDF(formatToUse, UTC_TIME_ZONE);
+            final DateFormatKey key = new DateFormatKey(formatToUse, Locale.US);
+            final DateFormat sdf = getSDF(key, UTC_TIME_ZONE);
 
             try {
                 return parseFully(sdf, dateTime);
@@ -5723,7 +5730,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 // (as carriesOwnZone decides for the other branch).
                 throw parseFailure(dateTime, explicitFormat, null, e);
             } finally {
-                recycleSDF(formatToUse, UTC_TIME_ZONE, sdf);
+                recycleSDF(key, sdf);
             }
         }
 
@@ -5771,11 +5778,15 @@ public abstract sealed class Dates permits Dates.DateUtil {
     }
 
     /**
-     * @param zoneIsDefaultSnapshot {@code true} when {@code timezone} is the caller's captured live
-     *        default (single-snapshot contract), not an explicitly supplied zone: fixed UTC/GMT
-     *        conflict checks are skipped, and the snapshot is used as-is instead of re-reading
-     *        {@link TimeZone#getDefault()}.
+     * Resolves a date and time without returning the formatter's offset.
      *
+     * @param dateTime the text to parse
+     * @param format the requested pattern, or {@code null} or empty for automatic detection
+     * @param timezone the fallback zone, or {@code null} for the default
+     * @param locale the locale used for localized fields
+     * @param zoneIsDefaultSnapshot whether {@code timezone} is a previously captured default.
+     *        A captured default can yield to a fixed UTC or GMT pattern without a conflict.
+     * @return the parsed instant in milliseconds since the Unix epoch
      * @throws IllegalArgumentException if {@code locale} is {@code null}, or the text, format, or time-zone combination cannot be resolved as a valid
      *         unambiguous instant.
      */
@@ -5801,9 +5812,15 @@ public abstract sealed class Dates permits Dates.DateUtil {
     }
 
     /**
-     * @param appliedOffset receives the offset {@code SimpleDateFormat} applied when the text went through it;
-     *        {@code null} when the caller does not need it
+     * Resolves the instant and optionally records the zone offset chosen by the legacy parser.
      *
+     * @param dateTime the text to parse
+     * @param format the requested pattern, or {@code null} or empty for automatic detection
+     * @param timezone the fallback zone, or {@code null} for the default
+     * @param locale the locale used for localized fields
+     * @param zoneIsDefaultSnapshot whether {@code timezone} is a previously captured default
+     * @param appliedOffset receives the offset if parsing used {@link SimpleDateFormat}, or {@code null} to discard it
+     * @return the parsed instant in milliseconds since the Unix epoch
      * @throws IllegalArgumentException if {@code locale} is {@code null}, or the text, format, or time-zone combination cannot be resolved as a valid
      *         unambiguous instant.
      */
@@ -5872,7 +5889,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             final TimeZone effectiveZone = timezone == null ? TimeZone.getDefault() : (TimeZone) timezone.clone();
 
             try {
-                return parseJdbcTimestamp(dateTime, effectiveZone).getTime();
+                return parseJdbcTimestamp(dateTime, effectiveZone).toEpochMilli();
             } catch (final DateTimeException | IllegalArgumentException e) {
                 // The caller's own format, not the detected one: this branch only runs when the format was
                 // empty, and naming the detected grammar told them they had passed a pattern they never
@@ -5889,7 +5906,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             try {
                 // Read directly, as parseAutoTimestampToInstant reads this shape; the grammar runs only for text whose
                 // fields the direct read rejects, and reports them.
-                LocalDateTime localDateTime = fastIsoLocalDateTime(dateTime, dateTime.length());
+                LocalDateTime localDateTime = fastLocalDateTime(dateTime, dateTime.length(), 'T');
 
                 if (localDateTime == null) {
                     localDateTime = dtfForParsing(formatToUse, true).parseToLocalDateTime(dateTime);
@@ -5922,12 +5939,13 @@ public abstract sealed class Dates permits Dates.DateUtil {
         // The fast parser already resolves local times strictly. Only its fallback needs this check:
         // preserve the precise gap/overlap diagnostic before SimpleDateFormat can lose that detail.
         checkGapAndOverlap(dateTime, formatToUse, timeZoneToUse);
-        final DateFormat sdf = getSDF(formatToUse, timeZoneToUse, locale);
+
+        // Machine formats use US symbols independently of the caller's locale.
+        final DateFormatKey key = new DateFormatKey(formatToUse, isPredefinedLegacyFormat(formatToUse) ? Locale.US : locale);
+        final DateFormat sdf = getSDF(key, timeZoneToUse);
 
         try {
-            // SimpleDateFormat's XXX accepts only the extended +HH:mm offset, while the predefined ISO
-            // offset constants also accept the basic +HHmm form (checkIsoOffsetText already validated it).
-            final java.util.Date parsed = parseFully(sdf, normalizeCompactIsoOffsetText(dateTime, formatToUse));
+            final java.util.Date parsed = parseFully(sdf, dateTime);
 
             if (appliedOffset != null) {
                 // Before the HTTP round trip below, which formats and so rewrites the calendar's fields.
@@ -5949,7 +5967,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             // The caller's format (empty when auto-detected), as every other branch of this method reports it.
             throw parseFailure(dateTime, format, timeZoneToUse, e);
         } finally {
-            recycleSDF(formatToUse, timeZoneToUse, locale, sdf);
+            recycleSDF(key, sdf);
         }
     }
 
@@ -6235,23 +6253,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
                     + "' supports Common Era years from 0001 through 9999; got instant " + Instant.ofEpochMilli(now));
         }
 
-        final char[] buf = new char[includeTime ? 19 : 10];
-        writePaddedInt(buf, 0, year, 4);
-        buf[4] = '-';
-        writePaddedInt(buf, 5, ldt.getMonthValue(), 2);
-        buf[7] = '-';
-        writePaddedInt(buf, 8, ldt.getDayOfMonth(), 2);
-
-        if (includeTime) {
-            buf[10] = ' ';
-            writePaddedInt(buf, 11, ldt.getHour(), 2);
-            buf[13] = ':';
-            writePaddedInt(buf, 14, ldt.getMinute(), 2);
-            buf[16] = ':';
-            writePaddedInt(buf, 17, ldt.getSecond(), 2);
-        }
-
-        return new String(buf);
+        return new String(dateTimePrefix(ldt, includeTime ? 19 : 10, ' '));
     }
 
     /**
@@ -6660,7 +6662,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param format the date format pattern; if {@code null} or empty, the default format is used.
      * @return a string representation of the XMLGregorianCalendar instance, or {@code null} if the calendar is {@code null}.
      * @throws IllegalArgumentException if the pattern is invalid or a predefined format cannot
-     *         represent the value's year or effective UTC offset
+     *         represent the value's year or effective UTC offset,
+     *         or a pattern or zone conversion would overflow the epoch-millisecond range
      * @throws IllegalStateException if XML lexical formatting is selected and the fields do not form a valid XML Schema built-in date/time type
      * @see #format(XMLGregorianCalendar)
      * @see #format(XMLGregorianCalendar, String, TimeZone)
@@ -6725,7 +6728,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         {@code timeZone}, a predefined format cannot represent the value's year or effective UTC
      *         offset, or default-format zone conversion cannot represent its effective XML timezone, a
      *         leap second, or a fraction finer than nanoseconds exactly, or {@code timeZone} carries rules
-     *         no {@link ZoneId} can express and the format is the default or {@link #ISO_ZONED_DATE_TIME_FORMAT}
+     *         no {@link ZoneId} can express and the format is the default or {@link #ISO_ZONED_DATE_TIME_FORMAT},
+     *         or a pattern or zone conversion would overflow the epoch-millisecond range
      * @throws IllegalStateException if XML lexical formatting is selected and the fields do not form a valid XML Schema built-in date/time type
      * @see #format(XMLGregorianCalendar)
      * @see #format(XMLGregorianCalendar, String)
@@ -6763,7 +6767,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         the value's year or effective UTC offset, or default-format zone conversion cannot represent
      *         its effective XML timezone, a leap second, or a fraction finer than nanoseconds exactly, or
      *         {@code timeZone} carries rules no {@link ZoneId} can express and the format is the default or
-     *         {@link #ISO_ZONED_DATE_TIME_FORMAT}
+     *         {@link #ISO_ZONED_DATE_TIME_FORMAT},
+     *         or a pattern or zone conversion would overflow the epoch-millisecond range
      * @throws IllegalStateException if XML lexical formatting is selected and the fields do not form a valid XML Schema built-in date/time type
      * @see <a href="#format-parse-round-trip-examples">Default format/parse round-trip examples</a>
      */
@@ -6780,20 +6785,31 @@ public abstract sealed class Dates permits Dates.DateUtil {
             return formatXMLGregorianCalendarDefault(calendar, timeZone, null);
         }
 
-        final GregorianCalendar gregorianCalendar = calendar.toGregorianCalendar();
-
-        return format(createJUDate(gregorianCalendar), format, xmlOutputTimeZone(gregorianCalendar, format, timeZone), locale);
+        return format(xmlToGregorianCalendar(calendar), format, timeZone, locale);
     }
 
-    /**
-     * The zone a custom pattern renders an XML calendar in: the caller's override, else the value's own
-     * XML timezone (the live default when that field is undefined, which is how
-     * {@link XMLGregorianCalendar#toGregorianCalendar()} already resolves it). This matches the
-     * {@code Calendar} overloads; dropping the value's defined offset for the default zone silently
-     * changed the wall-clock fields a zone-sensitive pattern printed. Zone-fixed formats keep theirs.
-     */
-    private static TimeZone xmlOutputTimeZone(final GregorianCalendar gregorianCalendar, final String format, final TimeZone timeZone) {
-        return timeZone == null && !isZoneFixedFormat(format) ? gregorianCalendar.getTimeZone() : timeZone;
+    private static GregorianCalendar xmlToGregorianCalendar(final XMLGregorianCalendar calendar) {
+        // XML years have arbitrary precision. Some providers silently narrow them to int,
+        // and GregorianCalendar can wrap its epoch milliseconds even for a year that fits in int.
+        final int year = calendar.getYear();
+
+        if (calendar.getEon() != null && calendar.getEon().signum() != 0) {
+            throw new IllegalArgumentException("XMLGregorianCalendar year exceeds the epoch-millisecond range");
+        }
+
+        final GregorianCalendar result = calendar.toGregorianCalendar();
+
+        if (year != DatatypeConstants.FIELD_UNDEFINED) {
+            final int isoYear = year < 0 ? year + 1 : year;
+            final int convertedYear = result.get(Calendar.ERA) == GregorianCalendar.BC ? 1 - result.get(Calendar.YEAR) : result.get(Calendar.YEAR);
+
+            // Lenient conversion can carry a leap second into the next year.
+            if (Math.abs((long) isoYear - convertedYear) > 1) {
+                throw new IllegalArgumentException("XMLGregorianCalendar date exceeds the epoch-millisecond range");
+            }
+        }
+
+        return result;
     }
 
     /**
@@ -7178,7 +7194,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param format the date format pattern; if {@code null} or empty, the default format is used.
      * @param appendable the Appendable to which the formatted date string is to be appended; must not be {@code null}.
      * @throws IllegalArgumentException if {@code appendable} is {@code null}, the pattern is invalid,
-     *         or a predefined format cannot represent the value's year or effective UTC offset
+     *         or a predefined format cannot represent the value's year or effective UTC offset,
+     *         or a pattern or zone conversion would overflow the epoch-millisecond range
      * @throws IllegalStateException if XML lexical formatting is selected and the fields do not form a valid XML Schema built-in date/time type
      * @throws UncheckedIOException if writing the formatted date/time text or null marker to {@code appendable} fails
      * @see #format(XMLGregorianCalendar, String)
@@ -7243,7 +7260,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         represent the value's year or effective UTC offset, or default-format zone conversion cannot
      *         represent its effective XML timezone, a leap second, or a fraction finer than nanoseconds
      *         exactly, or {@code timeZone} carries rules no {@link ZoneId} can express and the format is
-     *         the default or {@link #ISO_ZONED_DATE_TIME_FORMAT}
+     *         the default or {@link #ISO_ZONED_DATE_TIME_FORMAT},
+     *         or a pattern or zone conversion would overflow the epoch-millisecond range
      * @throws IllegalStateException if XML lexical formatting is selected and the fields do not form a valid XML Schema built-in date/time type
      * @throws UncheckedIOException if writing the formatted date/time text or null marker to {@code appendable} fails
      * @see #format(XMLGregorianCalendar, String, TimeZone)
@@ -7282,7 +7300,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         format cannot represent the value's year or effective UTC offset, or default-format zone
      *         conversion cannot represent its effective XML timezone, a leap second, or a fraction
      *         finer than nanoseconds exactly, or {@code timeZone} carries rules no {@link ZoneId} can
-     *         express and the format is the default or {@link #ISO_ZONED_DATE_TIME_FORMAT}
+     *         express and the format is the default or {@link #ISO_ZONED_DATE_TIME_FORMAT},
+     *         or a pattern or zone conversion would overflow the epoch-millisecond range
      * @throws IllegalStateException if XML lexical formatting is selected and the fields do not form a valid XML Schema built-in date/time type
      * @throws UncheckedIOException if writing the formatted date/time text or null marker to {@code appendable} fails
      */
@@ -7299,9 +7318,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         if (Strings.isEmpty(format)) {
             formatXMLGregorianCalendarDefault(calendar, timeZone, appendable);
         } else {
-            // Match format(XMLGregorianCalendar, ...): a null override retains the XML timezone.
-            final GregorianCalendar gregorianCalendar = calendar.toGregorianCalendar();
-            formatTo(createJUDate(gregorianCalendar), format, xmlOutputTimeZone(gregorianCalendar, format, timeZone), locale, appendable);
+            formatTo(xmlToGregorianCalendar(calendar), format, timeZone, locale, appendable);
         }
     }
 
@@ -7324,6 +7341,11 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         if (year < 1 || year > 9999) {
             throw new IllegalArgumentException("ISO 8601 formatting supports Common Era years from 0001 through 9999; got instant " + zdt.toInstant());
+        }
+
+        if (appendable instanceof StringBuilder) {
+            DateTimeFormatter.ISO_ZONED_DATE_TIME.formatTo(zdt, appendable);
+            return null;
         }
 
         final String str = DateTimeFormatter.ISO_ZONED_DATE_TIME.format(zdt);
@@ -7370,7 +7392,12 @@ public abstract sealed class Dates permits Dates.DateUtil {
                         + outputZone.getID() + "' has offset " + (offsetSeconds * 1000) + " milliseconds at epoch millisecond " + instant.toEpochMilli());
             }
 
-            str = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(zdt.toOffsetDateTime());
+            if (appendable instanceof StringBuilder) {
+                DateTimeFormatter.ISO_OFFSET_DATE_TIME.formatTo(zdt, appendable);
+                return null;
+            }
+
+            str = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(zdt);
         }
 
         if (appendable != null) {
@@ -7410,11 +7437,11 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         final boolean includeMillis = date instanceof Timestamp || date instanceof Date || date instanceof Time;
 
-        if (Strings.isEmpty(format) && (timeZone == null)) {
+        final boolean defaultFormat = Strings.isEmpty(format);
+
+        if (defaultFormat && timeZone == null) {
             return fastDateFormat(appendable, date.getTime(), includeMillis);
         }
-
-        final boolean defaultFormat = Strings.isEmpty(format);
 
         if (defaultFormat) {
             // Reaching here means an explicit time zone was given (the default-format/null-zone case is
@@ -7435,7 +7462,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
         // side alike, so both sides read one set of rules - which is not the same as round-tripping:
         // a daylight name, a Z offset with a seconds component and a zone-less overlap each read back
         // as a different instant (see the class javadoc's zone-rules paragraph and legacyRenderingZone).
-        if (isPredefinedLegacyFormat(format) && !ISO_ZONED_DATE_TIME_FORMAT.equals(format)) {
+        final boolean predefined = isPredefinedLegacyFormat(format);
+
+        if (predefined && !ISO_ZONED_DATE_TIME_FORMAT.equals(format)) {
             timeZone = legacyRenderingZone(timeZone, date.getTime());
         }
 
@@ -7448,32 +7477,25 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 throw new IllegalArgumentException("Format '" + format + "' supports Common Era years from 0001 through 9999; got instant " + instant);
             }
 
-            final String str = DTF.ISO_ZONED_DATE_TIME.format(zdt);
-
             if (appendable != null) {
-                appendFormattedText(appendable, str);
+                DTF.ISO_ZONED_DATE_TIME.formatTo(zdt, appendable);
+                return null;
             }
 
-            return str;
-        }
-
-        if (defaultFormat) {
-            checkDefaultFormatYear(date, timeZone);
-        } else if (hasFixedFourDigitLeadingYear(format)) {
-            checkFixedFourDigitYear(date, timeZone, format);
-        }
-
-        if (ISO_OFFSET_DATE_TIME_FORMAT.equals(format) || ISO_OFFSET_TIMESTAMP_FORMAT.equals(format)) {
-            checkIsoOffsetAtInstant(date, timeZone);
+            return DTF.ISO_ZONED_DATE_TIME.format(zdt);
         }
 
         final boolean utcTimestampFormat = ISO_8601_TIMESTAMP_FORMAT.equals(format);
 
         if (utcTimestampFormat || ISO_8601_DATE_TIME_FORMAT.equals(format)) {
-            // The two fixed-'Z' constants are exactly the shapes the default format writes: checkTimeZone has fixed
-            // the zone to UTC and checkFixedFourDigitYear has held the year to 0001-9999, so the character writer of
-            // fastDateFormat yields the text the pooled SimpleDateFormat would, without a formatter or pool round trip.
-            // The text still reaches the Appendable as one append(String), as on the SimpleDateFormat path.
+            checkFixedFourDigitYear(date, timeZone, format);
+
+            // Both fixed-'Z' constants use the default format's digits after the UTC and year checks above.
+            // A StringBuilder can receive the digits directly. Keep one append(String) for caller-defined appendables.
+            if (appendable instanceof StringBuilder) {
+                return fastDateFormat(appendable, date.getTime(), utcTimestampFormat);
+            }
+
             final String str = fastDateFormat(null, date.getTime(), utcTimestampFormat);
 
             if (appendable != null) {
@@ -7483,7 +7505,48 @@ public abstract sealed class Dates permits Dates.DateUtil {
             return str;
         }
 
-        final DateFormat sdf = getSDF(format, timeZone, locale);
+        final boolean withOffset = ISO_OFFSET_DATE_TIME_FORMAT.equals(format) || ISO_OFFSET_TIMESTAMP_FORMAT.equals(format);
+        final boolean numericDate = (withOffset || LOCAL_DATE_FORMAT.equals(format) || LOCAL_DATE_TIME_FORMAT.equals(format)
+                || LOCAL_TIMESTAMP_FORMAT.equals(format) || ISO_LOCAL_DATE_TIME_FORMAT.equals(format) || ISO_LOCAL_TIMESTAMP_FORMAT.equals(format))
+                && canRenderNumericDate(date, timeZone);
+
+        if (!numericDate || !yearInRangeForEveryZone(date.getTime())) {
+            if (defaultFormat) {
+                checkDefaultFormatYear(date, timeZone);
+            } else if (hasFixedFourDigitLeadingYear(format)) {
+                checkFixedFourDigitYear(date, timeZone, format);
+            }
+        }
+
+        final int checkedOffsetMillis = withOffset ? checkIsoOffsetAtInstant(date, timeZone) : 0;
+
+        // These numeric formats always use the proleptic Gregorian calendar and US digits. Keep subclass
+        // callbacks and nonstandard zone implementations on the same Calendar path as custom patterns.
+        if (numericDate) {
+            final long millis = date.getTime();
+            final int offsetMillis = withOffset ? checkedOffsetMillis : timeZone.getOffset(millis);
+            final boolean fraction = LOCAL_TIMESTAMP_FORMAT.equals(format) || ISO_LOCAL_TIMESTAMP_FORMAT.equals(format)
+                    || ISO_OFFSET_TIMESTAMP_FORMAT.equals(format);
+            final char separator = LOCAL_TIMESTAMP_FORMAT.equals(format) || LOCAL_DATE_TIME_FORMAT.equals(format) ? ' ' : 'T';
+            final char[] text = numericDateTime(millis + offsetMillis, LOCAL_DATE_FORMAT.equals(format), separator, fraction, withOffset,
+                    offsetMillis / 60_000);
+
+            if (appendable instanceof StringBuilder builder) {
+                builder.append(text);
+                return null;
+            }
+
+            final String str = new String(text);
+
+            if (appendable != null) {
+                appendFormattedText(appendable, str);
+            }
+
+            return str;
+        }
+
+        final DateFormatKey key = new DateFormatKey(format, predefined ? Locale.US : locale);
+        final DateFormat sdf = getSDF(key, timeZone);
 
         try {
             if (HTTP_DATE_FORMAT.equals(format)) {
@@ -7498,8 +7561,134 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
             return str;
         } finally {
-            recycleSDF(format, timeZone, locale, sdf);
+            recycleSDF(key, sdf);
         }
+    }
+
+    /**
+     * Formats a legacy date for a JSON map key. Keeps the default UTC text from
+     * {@link #format(java.util.Date)} when exact, adding fractional digits and an explicit
+     * {@code +00:00} offset when needed to preserve milliseconds or JDBC timestamp nanoseconds.
+     *
+     * @param date the date to format
+     * @return the exact UTC key text
+     * @throws NullPointerException if {@code date} is null
+     * @throws IllegalArgumentException if the date is outside Common Era years 0001 through 9999
+     */
+    @Internal
+    public static String formatDateKey(final java.util.Date date) throws IllegalArgumentException {
+        // Keep the Z-suffixed names of Instant keys distinct from a legacy date at the same instant.
+        return formatExactUtcDate(date, "+00:00");
+    }
+
+    static String formatExactUtcDate(final java.util.Date date) {
+        return formatExactUtcDate(date, "Z");
+    }
+
+    private static String formatExactUtcDate(final java.util.Date date, final String suffix) {
+        final long millis = date.getTime();
+        final int fraction;
+        final int digits;
+
+        if (date instanceof Timestamp timestamp) {
+            final int nanos = timestamp.getNanos();
+            if (nanos % 1_000_000 == 0) {
+                return fastDateFormat(null, millis, true);
+            }
+
+            digits = nanos % 1000 == 0 ? 6 : 9;
+            fraction = digits == 6 ? nanos / 1000 : nanos;
+        } else if (date instanceof Date || date instanceof Time || millis % 1000 == 0) {
+            return fastDateFormat(null, millis, date instanceof Date || date instanceof Time);
+        } else {
+            digits = 3;
+            fraction = Math.floorMod(millis, 1000);
+        }
+
+        final char[] text = utcDateTimePrefix(millis, 20 + digits + suffix.length());
+        text[19] = '.';
+        writePaddedInt(text, 20, fraction, digits);
+        suffix.getChars(0, suffix.length(), text, 20 + digits);
+        return new String(text);
+    }
+
+    // The first 19 characters are common to all UTC formats. Callers fill in the fraction and zone.
+    private static char[] utcDateTimePrefix(final long timeInMillis, final int length) {
+        // The civil fields come from java.time rather than from a GregorianCalendar built per call: this is
+        // the default rendering of every Date, and constructing and completing a calendar cost several
+        // times what the rest of the method does. Both views are proleptic ISO in UTC, so the fields are
+        // identical, and a proleptic year below 1 is exactly the BCE case the old ERA test rejected.
+        // LocalDateTime.ofEpochSecond accepts the whole long epoch-millisecond range (the extreme epoch
+        // days are far inside its limits), so no DateTimeException can arise before the year guard.
+        final LocalDateTime utc = LocalDateTime.ofEpochSecond(Math.floorDiv(timeInMillis, 1000L), 0, ZoneOffset.UTC);
+        final int year = utc.getYear();
+
+        if (year < 1 || year > 9999) {
+            throw new IllegalArgumentException(
+                    "ISO 8601 formatting supports Common Era years from 0001 through 9999; got instant " + Instant.ofEpochMilli(timeInMillis));
+        }
+
+        return dateTimePrefix(utc, length, 'T');
+    }
+
+    private static boolean canRenderNumericDate(final java.util.Date date, final TimeZone zone) {
+        final Class<?> type = date.getClass();
+
+        return (type == java.util.Date.class || type == Date.class || type == Time.class || type == Timestamp.class)
+                && (zone.getClass() == UTC_TIME_ZONE.getClass() || (zone.getClass() == SimpleTimeZone.class && !zone.useDaylightTime()));
+    }
+
+    // A TimeZone offset is a signed int in milliseconds. Only dates close to the limits of years
+    // 0001 through 9999 need a separate civil-year lookup before the offset and rendering checks.
+    private static boolean yearInRangeForEveryZone(final long millis) {
+        return millis >= -62_135_596_800_000L - Integer.MIN_VALUE && millis < 253_402_300_800_000L - Integer.MAX_VALUE;
+    }
+
+    // The caller has checked the civil year and, where present, the whole-minute ISO offset.
+    private static char[] numericDateTime(final long localMillis, final boolean dateOnly, final char separator, final boolean fraction,
+            final boolean withOffset, final int offsetMinutes) {
+        final LocalDateTime local = LocalDateTime.ofEpochSecond(Math.floorDiv(localMillis, 1000L), 0, ZoneOffset.UTC);
+        final int baseLength = dateOnly ? 10 : fraction ? 23 : 19;
+        final char[] text = dateTimePrefix(local, baseLength + (withOffset ? offsetMinutes == 0 ? 1 : 6 : 0), separator);
+
+        if (fraction) {
+            text[19] = '.';
+            writePaddedInt(text, 20, Math.floorMod(localMillis, 1000), 3);
+        }
+
+        if (withOffset) {
+            if (offsetMinutes == 0) {
+                text[baseLength] = 'Z';
+            } else {
+                text[baseLength] = offsetMinutes < 0 ? '-' : '+';
+                writePaddedInt(text, baseLength + 1, Math.abs(offsetMinutes) / 60, 2);
+                text[baseLength + 3] = ':';
+                writePaddedInt(text, baseLength + 4, Math.abs(offsetMinutes) % 60, 2);
+            }
+        }
+
+        return text;
+    }
+
+    // Fresh storage may be handed directly to a writer. Callers fill any fraction and zone suffix.
+    private static char[] dateTimePrefix(final LocalDateTime local, final int length, final char separator) {
+        final char[] text = new char[length];
+        writePaddedInt(text, 0, local.getYear(), 4);
+        text[4] = '-';
+        writePaddedInt(text, 5, local.getMonthValue(), 2);
+        text[7] = '-';
+        writePaddedInt(text, 8, local.getDayOfMonth(), 2);
+
+        if (length > 10) {
+            text[10] = separator;
+            writePaddedInt(text, 11, local.getHour(), 2);
+            text[13] = ':';
+            writePaddedInt(text, 14, local.getMinute(), 2);
+            text[16] = ':';
+            writePaddedInt(text, 17, local.getSecond(), 2);
+        }
+
+        return text;
     }
 
     /**
@@ -7509,47 +7698,12 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     private static String fastDateFormat(final Appendable appendable, final long timeInMillis, final boolean includeMillis)
             throws IllegalArgumentException, UncheckedIOException {
-        // The civil fields come from java.time rather than from a GregorianCalendar built per call: this is
-        // the default rendering of every Date, and constructing and completing a calendar cost several
-        // times what the rest of the method does. Both views are proleptic ISO in UTC, so the fields are
-        // identical, and a proleptic year below 1 is exactly the BCE case the old ERA test rejected.
-        // LocalDateTime.ofEpochSecond accepts the whole long epoch-millisecond range (the extreme epoch
-        // days are far inside its limits), so no DateTimeException can arise before the year guard.
-        final int milliSecond = (int) Math.floorMod(timeInMillis, 1000L);
-        final LocalDateTime utc = LocalDateTime.ofEpochSecond(Math.floorDiv(timeInMillis, 1000L), milliSecond * 1_000_000, ZoneOffset.UTC);
-        final int year = utc.getYear();
-        final int month = utc.getMonthValue();
-        final int day = utc.getDayOfMonth();
-        final int hour = utc.getHour();
-        final int minute = utc.getMinute();
-        final int second = utc.getSecond();
-
-        if (year < 1 || year > 9999) {
-            throw new IllegalArgumentException(
-                    "ISO 8601 formatting supports Common Era years from 0001 through 9999; got instant " + Instant.ofEpochMilli(timeInMillis));
-        }
-
-        // A fresh buffer per call rather than a pooled one: allocating 20-24 chars costs less than a pooled
-        // queue's two lock round trips, the buffer is never shared (so a Writer may receive it directly),
-        // and the String is built from it without a pooled StringBuilder and a second copy.
         final int length = includeMillis ? 24 : 20;
-        final char[] utcTimestamp = new char[length];
-        utcTimestamp[4] = '-';
-        utcTimestamp[7] = '-';
-        utcTimestamp[10] = 'T';
-        utcTimestamp[13] = ':';
-        utcTimestamp[16] = ':';
-
-        writePaddedInt(utcTimestamp, 0, year, 4);
-        writePaddedInt(utcTimestamp, 5, month, 2);
-        writePaddedInt(utcTimestamp, 8, day, 2);
-        writePaddedInt(utcTimestamp, 11, hour, 2);
-        writePaddedInt(utcTimestamp, 14, minute, 2);
-        writePaddedInt(utcTimestamp, 17, second, 2);
+        final char[] utcTimestamp = utcDateTimePrefix(timeInMillis, length);
 
         if (includeMillis) {
             utcTimestamp[19] = '.';
-            writePaddedInt(utcTimestamp, 20, milliSecond, 3);
+            writePaddedInt(utcTimestamp, 20, Math.floorMod(timeInMillis, 1000), 3);
             utcTimestamp[23] = 'Z';
         } else {
             utcTimestamp[19] = 'Z';
@@ -7602,9 +7756,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
     private static Instant exactInstant(final java.util.Date date) {
         if (date instanceof Timestamp) {
-            // Not Timestamp.toInstant(): it reads the whole-second field the Timestamp(long) constructor wrapped for
-            // the 808 lowest epoch values (see createTimestamp(java.util.Date)); getTime() is exact for every value,
-            // and the part of the fraction it does not carry is the sub-millisecond remainder of the nanos.
+            // Timestamp.toInstant() reads a wrapped whole-second field for the 808 lowest epoch values.
+            // Use getTime() as the authoritative millisecond value, even after a nanos update across
+            // a range boundary, and add just the sub-millisecond remainder.
             final Timestamp timestamp = (Timestamp) date;
 
             return Instant.ofEpochMilli(timestamp.getTime()).plusNanos(timestamp.getNanos() % 1_000_000);
@@ -7626,7 +7780,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             throw new IllegalArgumentException("A leap-second XMLGregorianCalendar cannot be converted exactly to an Instant for zone conversion");
         }
 
-        final Instant millisecondInstant = calendar.toGregorianCalendar().toInstant();
+        final Instant millisecondInstant = xmlToGregorianCalendar(calendar).toInstant();
         final BigDecimal fraction = calendar.getFractionalSecond();
 
         if (fraction == null) {
@@ -8194,8 +8348,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     private static long setFieldMillisWithRules(final long sourceMillis, final int calendarField, final int amount, final java.util.Date source,
             final String zoneIdString, final ZoneRules rules) throws IllegalArgumentException, ArithmeticException {
-        final ZoneOffset sourceOffset = rules.getOffset(Instant.ofEpochMilli(sourceMillis));
-        final LocalDateTime local = LocalDateTime.ofInstant(Instant.ofEpochMilli(sourceMillis), sourceOffset);
+        final Instant sourceInstant = Instant.ofEpochMilli(sourceMillis);
+        final ZoneOffset sourceOffset = rules.getOffset(sourceInstant);
+        final LocalDateTime local = LocalDateTime.ofInstant(sourceInstant, sourceOffset);
 
         try {
             int writtenDayOfMonth = -1;
@@ -8271,9 +8426,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
             // Validate against the target's actual resolved offset so boundary instants across historical
             // LMT or DST offset shifts neither throw prematurely nor leak bare Instant.toEpochMilli() overflow.
-            requireEpochMillisRange(resolvedLocal, resolvedOffset.getTotalSeconds() * 1000, calendarField, amount, sourceMillis);
-
-            final long resolved = instantAt(resolvedLocal, resolvedOffset);
+            final long resolved = requireEpochMillisRange(resolvedLocal, resolvedOffset.getTotalSeconds() * 1000, calendarField, amount, sourceMillis);
 
             // When validOffsets is non-empty, resolvedLocal == target at a valid offset, so all written
             // fields are guaranteed intact; only spring-forward gap shifts can alter the written fields.
@@ -8302,7 +8455,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
             if (calendarField == Calendar.YEAR || calendarField == Calendar.MONTH) {
                 final int dayOfMonth = c.get(Calendar.DAY_OF_MONTH);
-                final int clampedDayOfMonth = clampedDayOfMonth(c, calendarField, amount);
 
                 c.set(Calendar.DAY_OF_MONTH, 1);
 
@@ -8312,7 +8464,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
                     c.set(Calendar.MONTH, amount);
                 }
 
-                final int writtenDayOfMonth = clampedDayOfMonth > 0 ? clampedDayOfMonth : Math.min(dayOfMonth, c.getActualMaximum(Calendar.DAY_OF_MONTH));
+                // The range check already computed the clamped day. At Long.MIN_VALUE even a
+                // temporary move to May 1 can overflow GregorianCalendar and give the wrong month length.
+                final int writtenDayOfMonth = expectedTarget == null ? Math.min(dayOfMonth, c.getActualMaximum(Calendar.DAY_OF_MONTH))
+                        : expectedTarget.getDayOfMonth();
                 c.set(Calendar.DAY_OF_MONTH, writtenDayOfMonth);
             } else {
                 //noinspection MagicConstant
@@ -8411,7 +8566,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         final long yearOfEra = year >= 1 ? year : 1L - year;
 
         if (yearOfEra > Integer.MAX_VALUE) {
-            // Only reachable for year == Integer.MIN_VALUE, where 1 - year overflows int.
+            // The two lowest int values overflow when converted to a one-based year of era.
             throw new IllegalArgumentException("YEAR: " + year + " is outside the supported proleptic year range");
         }
 
@@ -8523,36 +8678,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
         }
 
         return seconds < 0 ? (seconds + 1L) * 1000L + (millis - 1000) : seconds * 1000L + millis;
-    }
-
-    /**
-     * The day of month a {@code setYears}/{@code setMonths} write keeps, clamped to the target month's length as
-     * {@link LocalDate#withYear(int)}/{@link LocalDate#withMonth(int)} clamp it, or {@code -1} when {@code java.time}
-     * cannot name the target (a month or year the field does not admit: the calendar's own rejection reports it, and
-     * the caller falls back to the calendar's clamp).
-     *
-     * <p>Read from {@code java.time} rather than from {@code getActualMaximum(DAY_OF_MONTH)} on the calendar holding
-     * the transient day 1 of the target month: the proleptic calendar's cutover is {@code new Date(Long.MIN_VALUE)},
-     * -292275055-05-16T16:47:04.192Z, so 1 May -292275055 lies before the cutover and {@code getActualMaximum}, which
-     * completes a lenient clone, computes it on the Julian fixed-date branch, about 2.19 million days earlier; the
-     * epoch milliseconds wrap, the clone's normalised fields land in a 30-day month of year +292272992, and a carried
-     * 31 May was clamped one day early ({@code setYears(2024-05-31, -292275055)} returned 30 May while
-     * {@code setDays}, {@code addYears} and {@code LocalDate.withYear} agree on the 31st). Only that month is
-     * affected: the earlier months of the first year are out of range, and a carried day beyond the 17th in the last
-     * month (August 292278994) is out of range too.</p>
-     */
-    private static int clampedDayOfMonth(final Calendar c, final int calendarField, final int amount) {
-        final LocalDateTime local = civilFieldsOf(c);
-
-        if (local == null) {
-            return -1;
-        }
-
-        try {
-            return (calendarField == Calendar.YEAR ? local.withYear(amount) : local.withMonth(amount + 1)).getDayOfMonth();
-        } catch (final DateTimeException e) {
-            return -1;
-        }
     }
 
     /** The public {@code set*} method a {@code Calendar} field belongs to, for diagnostics. */
@@ -9982,8 +10107,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10022,9 +10147,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        {@code IllegalArgumentException}.
      * @return a new date object of type T, rounded to the nearest whole unit as specified by the field;
      *         an exact tie rounds up to the later boundary (see <i>Rounding semantics</i> above).
-     * @throws IllegalArgumentException if {@code date} is {@code null}, or if {@code field} is not a supported Calendar field, or the evaluating time
-     *         zone carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is not a whole number of
-     *         seconds, or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code date} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million or the rounded
      *         epoch-millisecond value overflows.
      * @throws IllegalStateException if the registered creator, declared constructor, or {@link java.util.Date#clone()}
@@ -10099,8 +10224,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10124,8 +10249,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param field the CalendarField to which the date is to be rounded.
      * @return a new date object of type T, rounded to the nearest whole unit as specified by the field;
      *         an exact tie rounds up to the later boundary (see {@link #round(java.util.Date, int)}).
-     * @throws IllegalArgumentException if {@code date} or {@code field} is {@code null}, or if the field is not supported, or the evaluating time zone carries
-     *         custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code date} or {@code field} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million or the rounded
      *         epoch-millisecond value overflows.
      * @throws IllegalStateException if the registered creator, declared constructor, or {@link java.util.Date#clone()}
@@ -10181,8 +10307,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10210,9 +10336,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        {@code IllegalArgumentException}.
      * @return a new calendar object of type T, rounded to the nearest whole unit as specified by the
      *         field; an exact tie rounds up to the later boundary (see {@link #round(java.util.Date, int)}).
-     * @throws IllegalArgumentException if {@code calendar} is {@code null}, or if {@code field} is not a supported Calendar field, or the evaluating time
-     *         zone carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is not a whole number of
-     *         seconds, or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code calendar} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
@@ -10271,8 +10397,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10296,8 +10422,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param field the CalendarField to which the calendar is to be rounded.
      * @return a new calendar object of type T, rounded to the nearest whole unit as specified by the
      *         field; an exact tie rounds up to the later boundary (see {@link #round(java.util.Date, int)}).
-     * @throws IllegalArgumentException if {@code calendar} or {@code field} is {@code null}, or if the field is not supported, or the evaluating time zone
-     *         carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code calendar} or {@code field} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
@@ -10350,8 +10477,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10378,9 +10505,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        and {@link #SEMI_MONTH}; any other field (including {@code ERA}) throws
      *        {@code IllegalArgumentException}.
      * @return a new date object of type T, truncated to the specified field.
-     * @throws IllegalArgumentException if {@code date} is {@code null}, or if {@code field} is not a supported Calendar field, or the evaluating time
-     *         zone carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is not a whole number of
-     *         seconds, or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code date} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
      *         guard tests the absolute proleptic year, so the most negative epoch values are rejected
      *         as well as the largest).
@@ -10429,8 +10556,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10453,8 +10580,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param date the date to be truncated.
      * @param field the CalendarField to which the date is to be truncated.
      * @return a new date object of type T, truncated to the specified field.
-     * @throws IllegalArgumentException if {@code date} or {@code field} is {@code null}, or if the field is not supported, or the evaluating time zone carries
-     *         custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code date} or {@code field} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
      *         guard tests the absolute proleptic year, so the most negative epoch values are rejected
      *         as well as the largest).
@@ -10500,8 +10628,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10528,9 +10656,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        and {@link #SEMI_MONTH}; any other field (including {@code ERA}) throws
      *        {@code IllegalArgumentException}.
      * @return a new calendar object of type T, truncated to the specified field.
-     * @throws IllegalArgumentException if {@code calendar} is {@code null}, or if {@code field} is not a supported Calendar field, or the evaluating time
-     *         zone carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is not a whole number of
-     *         seconds, or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code calendar} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
@@ -10577,8 +10705,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10601,8 +10729,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param calendar the calendar to be truncated.
      * @param field the CalendarField to which the calendar is to be truncated.
      * @return a new calendar object of type T, truncated to the specified field.
-     * @throws IllegalArgumentException if {@code calendar} or {@code field} is {@code null}, or if the field is not supported, or the evaluating time zone
-     *         carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code calendar} or {@code field} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
@@ -10656,8 +10785,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10684,9 +10813,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        and {@link #SEMI_MONTH}; any other field (including {@code ERA}) throws
      *        {@code IllegalArgumentException}.
      * @return a new date object of type T, adjusted to the ceiling of the specified field.
-     * @throws IllegalArgumentException if {@code date} is {@code null}, or if {@code field} is not a supported Calendar field, or the evaluating time
-     *         zone carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is not a whole number of
-     *         seconds, or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code date} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million or the ceiling
      *         epoch-millisecond value overflows.
      * @throws IllegalStateException if the registered creator, declared constructor, or {@link java.util.Date#clone()}
@@ -10751,8 +10880,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10775,8 +10904,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param date the date to be adjusted.
      * @param field the CalendarField to which the date is to be adjusted.
      * @return a new date object of type T, adjusted to the nearest future unit as specified by the field.
-     * @throws IllegalArgumentException if {@code date} or {@code field} is {@code null}, or if the field is not supported, or the evaluating time zone carries
-     *         custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code date} or {@code field} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million or the ceiling
      *         epoch-millisecond value overflows.
      * @throws IllegalStateException if the registered creator, declared constructor, or {@link java.util.Date#clone()}
@@ -10823,8 +10953,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10851,9 +10981,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        and {@link #SEMI_MONTH}; any other field (including {@code ERA}) throws
      *        {@code IllegalArgumentException}.
      * @return a new calendar object of type T, adjusted to the ceiling of the specified field.
-     * @throws IllegalArgumentException if {@code calendar} is {@code null}, or if {@code field} is not a supported Calendar field, or the evaluating time
-     *         zone carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is not a whole number of
-     *         seconds, or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code calendar} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
@@ -10896,8 +11026,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * <p>Boundaries are computed on the proleptic ISO calendar (a customized
      * {@link GregorianCalendar#setGregorianChange(java.util.Date) Julian/Gregorian cutover} is not
-     * applied) and are resolved in the evaluating time zone, which must be one {@link ZoneId} can
-     * express.</p>
+     * applied). For fields coarser than {@code MILLISECOND}, the evaluating time zone must
+     * be representable as a {@link ZoneId}. Millisecond boundaries need no zone resolution.</p>
      *
      * <p><b>Daylight saving.</b> A boundary is a <i>resolved civil</i> boundary, not merely a local time
      * whose finer fields read zero. When an overlap repeats a nominal boundary, both occurrences are
@@ -10920,8 +11050,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param calendar the original calendar object to be adjusted.
      * @param field the field to be used for the ceiling operation, as a CalendarField.
      * @return a new calendar object representing the adjusted time.
-     * @throws IllegalArgumentException if {@code calendar} or {@code field} is {@code null}, or if the field is not supported, or the evaluating time zone
-     *         carries custom rules that cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if {@code calendar} or {@code field} is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million in either direction (the
@@ -10954,8 +11085,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * registered creator is honored rather than bypassed by mutating a clone. Evaluated in the
      * calendar's own zone, or the live default for the rare implementation whose zone is {@code null}.
      *
-     * @throws IllegalArgumentException if {@code field} is unsupported, or the evaluating zone carries rules
-     *         no {@link ZoneId} can express
+     * @throws IllegalArgumentException if {@code field} is unsupported or, for fields coarser than
+     *         {@code MILLISECOND}, the evaluating zone cannot be represented as a {@link ZoneId}
      * @throws ArithmeticException if the year magnitude exceeds 280 million
      */
     private static long modifiedMillis(final Calendar value, final int field, final ModifyType modType) throws IllegalArgumentException, ArithmeticException {
@@ -10991,9 +11122,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param field the calendar field to modify
      * @param timeZone the zone the boundaries belong to; not {@code null}
      * @param modType type to truncate, round or ceiling
-     *
-     * @throws IllegalArgumentException if {@code field} is unsupported, or {@code timeZone} carries rules
-     *         no {@link ZoneId} can express
+     * @return the selected boundary in epoch milliseconds
+     * @throws IllegalArgumentException if {@code field} is unsupported or, for fields coarser than
+     *         {@code MILLISECOND}, {@code timeZone} cannot be represented as a {@link ZoneId}
      * @throws ArithmeticException if the year magnitude exceeds 280 million
      */
     private static long modifiedMillis(final long millis, final int field, final TimeZone timeZone, final ModifyType modType)
@@ -11086,27 +11217,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
             final Instant cursorInstant = Instant.ofEpochMilli(cursor);
             final ZoneOffset offset = rules.getOffset(cursorInstant);
             final LocalDateTime local = floorLocal(LocalDateTime.ofInstant(cursorInstant, offset), field);
-            final long candidate = instantAt(local, offset);
             final List<ZoneOffset> validOffsets = rules.getValidOffsets(local);
 
-            if (offset.equals(rules.getOffset(Instant.ofEpochMilli(candidate)))) {
-                if (validOffsets.size() < 2) {
-                    return candidate;
-                }
-
-                // A fall-back replays the local boundary, and its second occurrence may also be at or
-                // before the input - in which case that later one is the floor.
-                long latest = candidate;
-
-                for (final ZoneOffset replay : validOffsets) {
-                    final long occurrence = instantAt(local, replay);
-
-                    if (occurrence <= millis && occurrence > latest) {
-                        latest = occurrence;
-                    }
-                }
-
-                return latest;
+            if (validOffsets.size() == 1 && validOffsets.get(0).equals(offset)) {
+                return instantAt(local, offset);
             }
 
             if (validOffsets.isEmpty()) {
@@ -11114,8 +11228,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 return rules.getTransition(local).getInstant().toEpochMilli();
             }
 
-            // The boundary is real, but only at another offset: the input sits in the part of its unit that a
-            // fall-back replays. Its latest occurrence at or before the input is the floor - the input's OWN
+            // Overlap or offset change. The latest occurrence at or before the input is the floor - the input's OWN
             // nominal boundary - even when the previous regime's clock had already crossed a later boundary
             // before falling back (America/St_Johns fell back from 00:01 to 23:01 through 2010, so Nov 7 00:00
             // preceded the replayed Nov 6 23:xx; Pacific/Chatham falls back from 03:45 to 02:45 every April):
@@ -11140,7 +11253,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             final ZoneOffsetTransition regimeStart = rules.previousTransition(cursorInstant.plusMillis(1));
 
             if (regimeStart == null) {
-                return candidate;
+                return instantAt(local, offset);
             }
 
             cursor = regimeStart.getInstant().toEpochMilli() - 1;
@@ -11373,9 +11486,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param calendar2 the second calendar, not {@code null}.
      * @param field the finest retained field when truncating the values for comparison.
      * @return {@code true} if {@code calendar1} and {@code calendar2} are equal up to the specified field; {@code false} otherwise.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
@@ -11425,9 +11538,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        and {@link #SEMI_MONTH}; any other field (including {@code ERA}) throws
      *        {@code IllegalArgumentException}.
      * @return {@code true} if equal; otherwise {@code false}.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
@@ -11476,9 +11589,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param date2 the second date, not {@code null}.
      * @param field the finest retained field when truncating the values for comparison.
      * @return {@code true} if {@code date1} and {@code date2} are equal up to the specified field; {@code false} otherwise.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
      * @see #truncate(java.util.Date, CalendarField)
      * @see #truncatedEquals(Calendar, Calendar, CalendarField)
@@ -11528,9 +11641,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        and {@link #SEMI_MONTH}; any other field (including {@code ERA}) throws
      *        {@code IllegalArgumentException}.
      * @return {@code true} if equal; otherwise {@code false}.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
      * @see #truncate(java.util.Date, int)
      * @see #truncatedEquals(Calendar, Calendar, int)
@@ -11575,9 +11688,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param calendar2 the second Calendar instance to be compared, not {@code null}.
      * @param field the finest retained field when truncating the values for comparison.
      * @return a negative integer, zero, or a positive integer as the first Calendar is less than, equal to, or greater than the second.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
@@ -11631,9 +11744,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        {@code IllegalArgumentException}.
      * @return a negative integer, zero, or a positive integer as the first
      * calendar is less than, equal to, or greater than the second.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      *         A non-lenient calendar holding an invalid field combination throws its own
      *         {@code IllegalArgumentException} (the rejection {@code Calendar} itself raises).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
@@ -11685,9 +11798,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @param date2 the second Date instance to be compared, not {@code null}.
      * @param field the finest retained field when truncating the values for comparison.
      * @return a negative integer, zero, or a positive integer as the first Date is less than, equal to, or greater than the second.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
      * @see #truncate(java.util.Date, CalendarField)
      * @see #truncatedCompareTo(Calendar, Calendar, CalendarField)
@@ -11741,9 +11854,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *        {@code IllegalArgumentException}.
      * @return a negative integer, zero, or a positive integer as the first
      * date is less than, equal to, or greater than the second.
-     * @throws IllegalArgumentException if any argument is {@code null}, if {@code field} is not a
-     *         supported field, or if the evaluating time zone carries custom rules that
-     *         cannot be verified against a {@link ZoneId}, or a fixed offset that is sub-second or beyond -18:00 through +18:00.
+     * @throws IllegalArgumentException if any argument is {@code null}, the field is unsupported,
+     *         or a field coarser than {@code MILLISECOND} requires a zone that cannot be represented
+     *         as a {@link ZoneId} (unverified custom rules, a sub-second offset, or an offset outside ±18:00).
      * @throws ArithmeticException if the year magnitude exceeds 280 million.
      * @see #truncate(java.util.Date, int)
      * @see #truncatedCompareTo(Calendar, Calendar, int)
@@ -12080,7 +12193,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *
      * @throws IllegalArgumentException if {@code date} is {@code null} or the specified fragment is not supported.
      */
-    @SuppressFBWarnings("SF_SWITCH_FALLTHROUGH")
     private static long getFragment(final java.util.Date date, final int fragment, final TimeUnit unit) throws IllegalArgumentException {
         N.checkArgNotNull(date, cs.date);
 
@@ -12096,53 +12208,33 @@ public abstract sealed class Dates permits Dates.DateUtil {
         // ZoneId. This avoids allocating a GregorianCalendar and sidesteps JDK GregorianCalendar's Julian-cutover
         // fallback near Long.MIN_VALUE under offsets west of -16:47:04.192 (such as GMT-17/GMT-18).
         final TimeZone defaultZone = TimeZone.getDefault();
+        final long millis = date.getTime();
+        final ZoneId zone;
 
         try {
-            final ZoneId zoneId = toZoneId(defaultZone);
-            final LocalDateTime ldt = LocalDateTime.ofInstant(Instant.ofEpochMilli(date.getTime()), zoneId);
-            long result = 0;
-            final int offset = (unit == TimeUnit.DAYS) ? 0 : 1;
-
-            switch (fragment) {
-                case Calendar.YEAR:
-                    result += unit.convert(ldt.getDayOfYear() - offset, TimeUnit.DAYS); //NOSONAR
-                    break;
-                case Calendar.MONTH:
-                    result += unit.convert(ldt.getDayOfMonth() - offset, TimeUnit.DAYS); //NOSONAR
-                    break;
-                default:
-                    break;
-            }
-
-            switch (fragment) {
-                case Calendar.YEAR:
-                case Calendar.MONTH:
-                case Calendar.DATE:
-                    result += unit.convert(ldt.getHour(), TimeUnit.HOURS);
-                    //$FALL-THROUGH$
-                case Calendar.HOUR_OF_DAY:
-                    result += unit.convert(ldt.getMinute(), TimeUnit.MINUTES);
-                    //$FALL-THROUGH$
-                case Calendar.MINUTE:
-                    result += unit.convert(ldt.getSecond(), TimeUnit.SECONDS);
-                    //$FALL-THROUGH$
-                case Calendar.SECOND:
-                    result += unit.convert(ldt.getNano() / 1_000_000, TimeUnit.MILLISECONDS);
-                    break;
-                case Calendar.MILLISECOND:
-                    break;
-                default:
-                    throw new IllegalArgumentException("The fragment " + fieldName(fragment) + " is not supported");
-            }
-
-            return result;
+            zone = toZoneId(defaultZone);
         } catch (final IllegalArgumentException ignored) {
             // Custom TimeZone rules that no ZoneId can express fall back to a proleptic GregorianCalendar.
+            final Calendar calendar = newProlepticGregorianCalendar(legacyRenderingZone(defaultZone, millis));
+            calendar.setTimeInMillis(millis);
+            return getFragment(calendar, fragment, unit);
         }
 
-        final Calendar calendar = newProlepticGregorianCalendar(legacyRenderingZone(defaultZone, date.getTime()));
-        calendar.setTime(date);
-        return getFragment(calendar, fragment, unit);
+        final LocalDateTime local = LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), zone);
+        final long millisOfDay = TimeUnit.NANOSECONDS.toMillis(local.toLocalTime().toNanoOfDay());
+        // Days are one-based. Finer units count only the complete days before this one, each a civil 24 hours.
+        final int offset = unit == TimeUnit.DAYS ? 0 : 1;
+        final long fragmentMillis = switch (fragment) {
+            case Calendar.YEAR -> TimeUnit.DAYS.toMillis(local.getDayOfYear() - offset) + millisOfDay;
+            case Calendar.MONTH -> TimeUnit.DAYS.toMillis(local.getDayOfMonth() - offset) + millisOfDay;
+            case Calendar.DATE -> millisOfDay;
+            case Calendar.HOUR_OF_DAY -> millisOfDay % TimeUnit.HOURS.toMillis(1);
+            case Calendar.MINUTE -> millisOfDay % TimeUnit.MINUTES.toMillis(1);
+            case Calendar.SECOND -> millisOfDay % TimeUnit.SECONDS.toMillis(1);
+            default -> throw new IllegalArgumentException("The fragment " + fieldName(fragment) + " is not supported");
+        };
+
+        return unit.convert(fragmentMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -12678,7 +12770,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         final long millis1 = date1.getTime();
         final long millis2 = date2.getTime();
 
-        return millis1 == millis2 || localDateAt(millis1, zone).equals(localDateAt(millis2, zone));
+        return millis1 == millis2 || localEpochDay(millis1, zone) == localEpochDay(millis2, zone);
     }
 
     /**
@@ -12790,7 +12882,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         final long millis1 = calendar1.getTimeInMillis();
         final long millis2 = calendar2.getTimeInMillis();
 
-        return millis1 == millis2 || localDateAt(millis1, zone).equals(localDateAt(millis2, zone));
+        return millis1 == millis2 || localEpochDay(millis1, zone) == localEpochDay(millis2, zone);
     }
 
     /**
@@ -13224,11 +13316,15 @@ public abstract sealed class Dates permits Dates.DateUtil {
     }
 
     private static LocalDate localDateAt(final long epochMillis, final ZoneId zone) {
+        return LocalDate.ofEpochDay(localEpochDay(epochMillis, zone));
+    }
+
+    private static long localEpochDay(final long epochMillis, final ZoneId zone) {
         // Exactly what Instant.ofEpochMilli(epochMillis).atZone(zone).toLocalDate() computes (the offset the
         // zone's rules give the instant, then LocalDateTime.ofEpochSecond's floor division of the local
         // second), without building the ZonedDateTime, LocalDateTime and LocalTime on the way.
         final int offsetSeconds = (zone instanceof ZoneOffset zo ? zo : zone.getRules().getOffset(Instant.ofEpochMilli(epochMillis))).getTotalSeconds();
-        return LocalDate.ofEpochDay(Math.floorDiv(Math.floorDiv(epochMillis, 1000L) + offsetSeconds, 86_400L));
+        return Math.floorDiv(Math.floorDiv(epochMillis, 1000L) + offsetSeconds, 86_400L);
     }
 
     /**
@@ -13451,10 +13547,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
         }
 
         final Calendar cal1 = newProlepticGregorianCalendar(zone);
-        cal1.setTime(date1);
+        cal1.setTimeInMillis(t1);
 
         final Calendar cal2 = newProlepticGregorianCalendar(zone);
-        cal2.setTime(date2);
+        cal2.setTimeInMillis(t2);
 
         return isSameLocalTime(cal1, cal2);
     }
@@ -13514,27 +13610,18 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 && calendar1.getClass() == calendar2.getClass();
     }
 
-    private static DateFormat getSDF(final String format, final TimeZone timeZone) {
-        return getSDF(format, timeZone, Locale.US);
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code locale} is {@code null} or the date-format pattern is invalid.
-     */
-    private static DateFormat getSDF(final String format, final TimeZone timeZone, final Locale locale) throws IllegalArgumentException {
-        N.checkArgNotNull(locale, cs.locale);
-
-        // Predefined machine formats must remain ASCII/English and round-trip independently of a
-        // caller locale whose number system or calendar differs from ISO/Gregorian conventions.
-        final Locale effectiveLocale = isPredefinedLegacyFormat(format) ? Locale.US : locale;
-        final DateFormatKey key = new DateFormatKey(format, effectiveLocale);
+    /** Borrows a formatter with the locale the caller selected for both lookup and recycling. */
+    private static DateFormat getSDF(final DateFormatKey key, final TimeZone timeZone) throws IllegalArgumentException {
+        final String format = key.format();
+        final Locale effectiveLocale = key.locale();
+        final boolean cacheable = format.length() <= MAX_CACHED_PATTERN_LENGTH;
 
         // Look the pool up without creating an entry. Admitting one here, before the SimpleDateFormat
         // exists, let an invalid pattern - which always throws below - consume one of the
         // MAX_POOLED_FORMATS slots with a queue that could never hold anything; 64 such patterns
         // exhausted the remaining admission slots for the life of the process. The entry is admitted
         // once the pattern has proved constructible and configurable, at the end of this method.
-        final Queue<DateFormat> pooled = dfPool.get(key);
+        final Queue<DateFormat> pooled = cacheable ? dfPool.get(key) : null;
         DateFormat sdf = pooled != null ? pooled.poll() : null;
 
         if (sdf == null) {
@@ -13548,7 +13635,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
         // that were actually rendered.
         sdf.setTimeZone(HTTP_DATE_FORMAT.equals(format) ? GMT_TIME_ZONE : timeZone);
 
-        if (pooled == null) {
+        if (cacheable && pooled == null) {
             admitDateFormatQueue(key);
         }
 
@@ -13600,16 +13687,19 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 || HTTP_DATE_FORMAT.equals(format);
     }
 
-    private static void recycleSDF(final String format, final TimeZone timeZone, final DateFormat sdf) {
-        recycleSDF(format, timeZone, Locale.US, sdf);
-    }
+    private static void recycleSDF(final DateFormatKey key, final DateFormat sdf) {
+        if (key.format().length() > MAX_CACHED_PATTERN_LENGTH) {
+            return;
+        }
 
-    private static void recycleSDF(final String format, @SuppressWarnings("unused") final TimeZone timeZone, final Locale locale, final DateFormat sdf) {
-        // A cloned caller zone can still share an arbitrary object graph with its owner. Detach it
-        // before retaining the formatter; getSDF installs the next borrower's zone on checkout.
-        sdf.setTimeZone(UTC_TIME_ZONE);
-        final Locale effectiveLocale = isPredefinedLegacyFormat(format) ? Locale.US : locale;
-        offerToDateFormatQueue(format, effectiveLocale, sdf);
+        final Queue<DateFormat> queue = dfPool.get(key);
+
+        if (queue != null) {
+            // A cloned caller zone can still share an arbitrary object graph with its owner. Detach
+            // it before pooling the formatter. The next borrower installs its own zone.
+            sdf.setTimeZone(UTC_TIME_ZONE);
+            queue.offer(sdf);
+        }
     }
 
     /**
@@ -13632,14 +13722,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
             if (dfPool.size() < MAX_POOLED_FORMATS) {
                 dfPool.putIfAbsent(key, new ArrayBlockingQueue<>(POOL_SIZE));
             }
-        }
-    }
-
-    private static void offerToDateFormatQueue(final String format, final Locale locale, final DateFormat sdf) {
-        final Queue<DateFormat> queue = dfPool.get(new DateFormatKey(format, locale));
-
-        if (queue != null) {
-            queue.offer(sdf);
         }
     }
 
@@ -13839,16 +13921,15 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
     /** Returns whether a SimpleDateFormat pattern contains any unquoted date field. */
     private static boolean hasAnyLegacyDateFields(final String pattern) {
-        return hasAnyUnquotedLegacyPatternLetter(pattern, "GyYMLwWDdFEu");
+        return hasAnyUnquotedPatternLetter(pattern, "GyYMLwWDdFEu");
     }
 
     /** Returns whether a SimpleDateFormat pattern has enough time-only fields to identify a clock hour. */
     private static boolean hasResolvableLegacyTimeFields(final String pattern) {
-        return hasAnyUnquotedLegacyPatternLetter(pattern, "Hk")
-                || (hasAnyUnquotedLegacyPatternLetter(pattern, "Kh") && hasAnyUnquotedLegacyPatternLetter(pattern, "a"));
+        return hasAnyUnquotedPatternLetter(pattern, "Hk") || (hasAnyUnquotedPatternLetter(pattern, "Kh") && hasAnyUnquotedPatternLetter(pattern, "a"));
     }
 
-    private static boolean hasAnyUnquotedLegacyPatternLetter(final String pattern, final String patternLetters) {
+    private static boolean hasAnyUnquotedPatternLetter(final String pattern, final String patternLetters) {
         boolean inQuote = false;
 
         for (int i = 0; i < pattern.length(); i++) {
@@ -14074,15 +14155,13 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * Resolves the zone a fixed-zone format renders or parses in, and rejects a caller-supplied zone
      * that contradicts a fixed-zone format the caller chose.
      *
-     * @param zoneIsDefaultSnapshot {@code true} when {@code timeZone} is the caller's captured live default
-     *        rather than an explicitly supplied zone. A default snapshot never conflicts with a fixed
-     *        UTC/GMT format: the conflict check exists to catch caller mistakes, and the caller did not
-     *        choose this zone.
-     * @param formatAutoDetected {@code true} when {@code format} was detected from the text rather than
-     *        supplied. A designator the <i>text</i> carries ({@code Z}, {@code GMT}) is data, not a caller
-     *        choice, so it wins over the fallback zone exactly as a numeric offset or a bracketed region
-     *        does; only an explicitly named fixed-zone constant makes a different zone a conflict.
-     *
+     * @param dateTime the input text, or {@code null} when formatting
+     * @param format the requested or detected pattern
+     * @param timeZone the fallback zone, or {@code null} for the default
+     * @param zoneIsDefaultSnapshot whether the fallback is a captured default, which can yield to a fixed zone
+     * @param formatAutoDetected whether the pattern came from the text. In that case a {@code Z} or
+     *        {@code GMT} designator takes precedence over the fallback zone.
+     * @return the fixed zone, a snapshot of the supplied zone, or the current default in that order
      * @throws IllegalArgumentException if an explicitly supplied time zone conflicts with the fixed GMT or UTC semantics of {@code format}
      */
     private static TimeZone checkTimeZone(final String dateTime, final String format, final TimeZone timeZone, final boolean zoneIsDefaultSnapshot,
@@ -14405,13 +14484,15 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * 1 BCE and negative before that, so a Common Era check is simply {@code year >= 1}.
      */
     private static int civilYear(final java.util.Date date, final TimeZone timeZone) {
+        final long millis = date.getTime();
+
         try {
-            return Instant.ofEpochMilli(date.getTime()).atZone(toZoneId(timeZone)).getYear();
+            return localDateAt(millis, toZoneId(timeZone)).getYear();
         } catch (final IllegalArgumentException e) {
             // The zone carries rules no ZoneId can express; the legacy civil view is then the only one
             // available, and it is also the one that will render the value.
             final GregorianCalendar calendar = newProlepticGregorianCalendar(timeZone);
-            calendar.setTime(date);
+            calendar.setTimeInMillis(millis);
 
             return calendar.get(Calendar.ERA) == GregorianCalendar.AD ? calendar.get(Calendar.YEAR) : 1 - calendar.get(Calendar.YEAR);
         }
@@ -14469,10 +14550,11 @@ public abstract sealed class Dates permits Dates.DateUtil {
     /**
      * Ensures that the predefined legacy ISO offset formatter can emit its effective offset exactly.
      *
+     * @return the checked offset in milliseconds
      * @throws IllegalArgumentException if the offset of {@code timeZone} at {@code date} is not a whole number of minutes or is outside -18:00 through
      *         +18:00
      */
-    private static void checkIsoOffsetAtInstant(final java.util.Date date, final TimeZone timeZone) throws IllegalArgumentException {
+    private static int checkIsoOffsetAtInstant(final java.util.Date date, final TimeZone timeZone) throws IllegalArgumentException {
         final int offsetMillis = timeZone.getOffset(date.getTime());
 
         if (offsetMillis % 60_000 != 0) {
@@ -14485,6 +14567,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
             throw new IllegalArgumentException(
                     "ISO offset formatting requires an offset from -18:00 through +18:00; got " + offsetMillis + " ms for " + timeZone.getID());
         }
+
+        return offsetMillis;
     }
 
     /**
@@ -14659,25 +14743,20 @@ public abstract sealed class Dates permits Dates.DateUtil {
     }
 
     /**
-     * Whether a class declares a {@code (long)} constructor, resolved once per class for
-     * {@link #constructOrCloneDate} and {@link #constructOrCloneCalendar}. A class's declared constructors
-     * never change, but {@code ClassUtil.getDeclaredConstructor} caches only the signatures it finds, so for
-     * a class without one every lookup threw and caught a {@code NoSuchMethodException}, stack trace and
-     * all: several microseconds on each {@code add*}, {@code set*}, {@code truncate}, {@code round} or
-     * {@code ceiling} of such a value. No JDK calendar declares one (the {@code BuddhistCalendar} and
-     * {@code JapaneseImperialCalendar} some default locales select included), and neither do most custom
-     * calendar subclasses. {@code ClassValue}, so the entry lives on the class it describes and never keeps
-     * that class or its loader alive.
+     * Cache each constructor, including a missing or inaccessible signature, on its declaring class.
+     * This avoids a lookup on each operation and repeated {@link NoSuchMethodException}s for subclasses
+     * that require cloning. A {@link ClassValue} lets the class and its loader be reclaimed together.
      */
-    private static boolean hasAccessibleDeclaredConstructor(final Class<?> type, final Class<?>... parameterTypes) {
+    @MayReturnNull
+    private static Constructor<?> accessibleDeclaredConstructor(final Class<?> type, final Class<?>... parameterTypes) {
         final Constructor<?> ctor = ClassUtil.getDeclaredConstructor(type, parameterTypes);
-        return ctor != null && ctor.canAccess(null);
+        return ctor != null && ctor.canAccess(null) ? ctor : null;
     }
 
-    private static final ClassValue<Boolean> longConstructorDeclaredPool = new ClassValue<>() {
+    private static final ClassValue<Constructor<?>> longConstructorDeclaredPool = new ClassValue<>() {
         @Override
-        protected Boolean computeValue(final Class<?> type) {
-            return hasAccessibleDeclaredConstructor(type, long.class);
+        protected Constructor<?> computeValue(final Class<?> type) {
+            return accessibleDeclaredConstructor(type, long.class);
         }
     };
 
@@ -14685,12 +14764,30 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * As {@link #longConstructorDeclaredPool}, for the no-arg constructor {@link #constructOrCloneCalendar}
      * tries next.
      */
-    private static final ClassValue<Boolean> noArgConstructorDeclaredPool = new ClassValue<>() {
+    private static final ClassValue<Constructor<?>> noArgConstructorDeclaredPool = new ClassValue<>() {
         @Override
-        protected Boolean computeValue(final Class<?> type) {
-            return hasAccessibleDeclaredConstructor(type);
+        protected Constructor<?> computeValue(final Class<?> type) {
+            return accessibleDeclaredConstructor(type);
         }
     };
+
+    /** Returns {@code null} only when the constructor is unavailable or cannot be invoked. */
+    @MayReturnNull
+    private static <T> T tryConstruct(final Class<T> type, final Constructor<?> constructor, final long millis) {
+        if (constructor == null) {
+            return null;
+        }
+
+        try {
+            return type.cast(constructor.getParameterCount() == 0 ? constructor.newInstance() : constructor.newInstance(millis));
+        } catch (final InstantiationException | IllegalAccessException e) {
+            return null;
+        } catch (final InvocationTargetException e) {
+            // Distinguish access failures before unwrapping. The constructor itself may have failed
+            // reflectively, and silently retrying with a clone would hide that failure.
+            throw ExceptionUtil.toRuntimeException(e, true);
+        }
+    }
 
     /**
      * Builds another {@code targetClass} instance at {@code millis}: a declared {@code (long)} constructor when
@@ -14704,18 +14801,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
      */
     private static java.util.Date constructOrCloneDate(final Class<? extends java.util.Date> targetClass, final long millis, final java.util.Date source)
             throws IllegalStateException {
-        // A missing signature is known per class; only a declared one is looked up (cached by ClassUtil).
-        final Constructor<? extends java.util.Date> constructor = longConstructorDeclaredPool.get(targetClass)
-                ? ClassUtil.getDeclaredConstructor(targetClass, long.class)
-                : null;
+        final java.util.Date result = tryConstruct(targetClass, longConstructorDeclaredPool.get(targetClass), millis);
 
-        if (constructor != null) {
-            try {
-                return ClassUtil.invokeConstructor(constructor, millis);
-            } catch (final UncheckedReflectiveOperationException e) {
-                // Declared but not invocable from here - an unexported module or a security manager.
-                // An exception thrown by the constructor body is a defect in that class and propagates.
-            }
+        if (result != null) {
+            return result;
         }
 
         final java.util.Date cloned = cloneDate(source);
@@ -14814,35 +14903,17 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *         runtime class
      */
     private static <T extends Calendar> T constructOrCloneCalendar(final Class<T> targetClass, final long millis, final T source) throws IllegalStateException {
-        // A missing signature is known per class; only a declared one is looked up (cached by ClassUtil).
-        Constructor<T> constructor = longConstructorDeclaredPool.get(targetClass) ? ClassUtil.getDeclaredConstructor(targetClass, long.class) : null;
+        final T result = tryConstruct(targetClass, longConstructorDeclaredPool.get(targetClass), millis);
 
-        if (constructor != null) {
-            try {
-                return ClassUtil.invokeConstructor(constructor, millis);
-            } catch (final UncheckedReflectiveOperationException e) {
-                // Declared but not invocable from here; try the no-arg form, then clone(). An exception
-                // thrown by the constructor body is a defect in that class and propagates.
-            }
+        if (result != null) {
+            return result;
         }
 
-        constructor = noArgConstructorDeclaredPool.get(targetClass) ? ClassUtil.getDeclaredConstructor(targetClass) : null;
+        final T empty = tryConstruct(targetClass, noArgConstructorDeclaredPool.get(targetClass), millis);
+        final T calendar = empty == null ? (T) cloneCalendar(source) : empty;
+        calendar.setTimeInMillis(millis);
 
-        if (constructor != null) {
-            try {
-                final T result = ClassUtil.invokeConstructor(constructor);
-                result.setTimeInMillis(millis);
-
-                return result;
-            } catch (final UncheckedReflectiveOperationException e) {
-                // Declared but not invocable from here; fall back to clone().
-            }
-        }
-
-        final T cloned = (T) cloneCalendar(source);
-        cloned.setTimeInMillis(millis);
-
-        return cloned;
+        return calendar;
     }
 
     private enum ModifyType {
@@ -15123,8 +15194,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * @return {@code true} if the date is within the specified range (inclusive).
      * @throws IllegalArgumentException if any argument is {@code null}, or if {@code startDate} is after
      *         {@code endDate}.
-     * @see N#geAndLe(Comparable, Comparable, Comparable)
-     * @see N#gtAndLt(Comparable, Comparable, Comparable)
+     * @see N#geAndLe(Comparable, Comparable, Comparable) N.geAndLe(Comparable, Comparable, Comparable)
+     * @see N#gtAndLt(Comparable, Comparable, Comparable) N.gtAndLt(Comparable, Comparable, Comparable)
      */
     // @ai-ignore isBetween endpoint convention - the inclusive [start, end] bound is deliberate and
     // differs from isOverlapping's half-open [start, end) ranges by design. Do not suggest aligning them.
@@ -15220,10 +15291,9 @@ public abstract sealed class Dates permits Dates.DateUtil {
      *   <li><b>Type-Safe Parsing:</b> Dedicated methods for each temporal type</li>
      *   <li><b>Null Safety:</b> Graceful handling of {@code null} inputs with {@code @MayReturnNull} annotations</li>
      *   <li><b>Reuse:</b> Each instance retains one immutable formatter, and {@link #of(String)} caches a
-     *       bounded number of distinct patterns, so a repeated pattern normally returns the same instance.
-     *       Past that bound it returns an equal but distinct one, so compare formatters with
-     *       {@code equals} rather than {@code ==}. Instances have value equality and may be used as map
-     *       keys</li>
+     *       bounded number of distinct patterns up to {@value Dates#MAX_CACHED_PATTERN_LENGTH} characters long.
+     *       Longer patterns still work. Compare formatters using {@code equals} because a later call
+     *       may build another instance with the same behavior.</li>
      *   <li><b>Time Zone Support:</b> Handling of offsets and zone IDs where the selected pattern supplies them</li>
      *   <li><b>Strict Parsing:</b> All parsing resolves with {@link ResolverStyle#STRICT}; the pattern is
      *       authoritative, so purely numeric input is matched against the pattern like any other text
@@ -15248,9 +15318,12 @@ public abstract sealed class Dates permits Dates.DateUtil {
      * they use the same civil-field versus instant semantics, textual-zone precedence, null-reference
      * and {@code "null"}-marker handling (both parse to Java {@code null}), and SQL {@code Date}/{@code Time} epoch-millisecond retention. In
      * particular, {@code parseToTime} accepts either a complete date or a genuinely time-only pattern
-     * that resolves an actual clock time; it rejects a partial date, a zone/literal-only pattern, or
-     * unresolved time fields in both APIs. Corresponding predefined formats resolve identically
-     * within the legacy constants' representable year and offset domain.
+     * that resolves an actual clock time. Both APIs reject time-only input with a partial date
+     * or without a resolvable clock time. An instant-producing DTF parser uses midnight for
+     * a date without clock fields and rejects an incomplete clock, such as minutes without hours
+     * or a day period ({@code B}) without a clock time.
+     * Corresponding predefined formats resolve identically within the legacy constants' representable
+     * year and offset domain.
      * Custom-pattern parsing still belongs to each formatter engine: legacy {@code Dates} targets use
      * non-lenient {@link SimpleDateFormat} (which chooses one side of a DST overlap), while {@code DTF}
      * and the static {@code Dates.parseToLocalXxx/OffsetDateTime/ZonedDateTime/Instant} methods use strict
@@ -15677,8 +15750,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
          * instead. Used only for auto-detection; the named {@code .SSS} constants keep their strict
          * exactly-three-digits meaning when supplied explicitly.
          *
+         * @param format the corresponding named timestamp format used in diagnostics
          * @param basePattern the pattern up to and including the seconds field, without any fraction
          * @param utcZLiteral whether a literal {@code 'Z'} (meaning UTC) follows the fraction
+         * @return the strict parser for the detected timestamp format
          */
         private static DTF ofVariableFraction(final String format, final String basePattern, final boolean utcZLiteral) {
             final DateTimeFormatterBuilder builder = new DateTimeFormatterBuilder().appendPattern(basePattern)
@@ -15711,31 +15786,11 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
         /** Returns whether a DateTimeFormatter pattern contains any unquoted date field. */
         private static boolean containsAnyDatePatternField(final String pattern) {
-            return containsAnyUnquotedPatternLetter(pattern, "GuyYQqMLwWEecFdgD");
+            return hasAnyUnquotedPatternLetter(pattern, "GuyYQqMLwWEecFdgD");
         }
 
         private static boolean containsUnquotedPatternLetter(final String pattern, final char patternLetter) {
-            return containsAnyUnquotedPatternLetter(pattern, String.valueOf(patternLetter));
-        }
-
-        private static boolean containsAnyUnquotedPatternLetter(final String pattern, final String patternLetters) {
-            boolean inQuote = false;
-
-            for (int i = 0; i < pattern.length(); i++) {
-                final char ch = pattern.charAt(i);
-
-                if (ch == '\'') {
-                    if (inQuote && i + 1 < pattern.length() && pattern.charAt(i + 1) == '\'') {
-                        i++; // escaped quote inside a literal
-                    } else {
-                        inQuote = !inQuote;
-                    }
-                } else if (!inQuote && patternLetters.indexOf(ch) >= 0) {
-                    return true;
-                }
-            }
-
-            return false;
+            return hasAnyUnquotedPatternLetter(pattern, String.valueOf(patternLetter));
         }
 
         /**
@@ -15833,7 +15888,67 @@ public abstract sealed class Dates permits Dates.DateUtil {
             final ZoneOffset parsedOffset = ZoneOffset.ofTotalSeconds(parsed.get(ChronoField.OFFSET_SECONDS));
             final LocalDateTime localDateTime = LocalDateTime.of(date == null ? LocalDate.ofEpochDay(0) : date, time == null ? LocalTime.MIDNIGHT : time);
 
-            resolveLocalDateTimeStrict(localDateTime, zone, parsedOffset);
+            strictOffset(localDateTime, zone, parsedOffset);
+        }
+
+        /**
+         * Reads common immutable inputs without constructing the formatter's field map. The public
+         * parseToTemporalAccessor method still returns the formatter's raw result. Other shapes,
+         * region zones and invalid values go through the original parser and its diagnostics.
+         */
+        private TemporalAccessor parseForConversion(final CharSequence text, final boolean zonedResolutionFollows) {
+            if (text instanceof String value && value.length() >= 19) {
+                final TemporalAccessor direct = fastDateTimeFields(value);
+                if (direct != null) {
+                    return direct;
+                }
+            }
+
+            return parseRaw(text, zonedResolutionFollows);
+        }
+
+        @MayReturnNull
+        private TemporalAccessor fastDateTimeFields(final String text) {
+            final int len = text.length();
+
+            if (this == LOCAL_DATE_TIME || this == ISO_LOCAL_DATE_TIME) {
+                return len == 19 ? fastLocalDateTime(text, len, this == LOCAL_DATE_TIME ? ' ' : 'T') : null;
+            }
+
+            if (this == AUTO_LOCAL_TIMESTAMP || this == AUTO_ISO_LOCAL_TIMESTAMP || this == EXPLICIT_LOCAL_TIMESTAMP || this == EXPLICIT_ISO_LOCAL_TIMESTAMP) {
+                if ((this == EXPLICIT_LOCAL_TIMESTAMP || this == EXPLICIT_ISO_LOCAL_TIMESTAMP) && len != 23) {
+                    return null;
+                }
+
+                return fastLocalDateTime(text, len, this == AUTO_LOCAL_TIMESTAMP || this == EXPLICIT_LOCAL_TIMESTAMP ? ' ' : 'T');
+            }
+
+            if (utcZFormat) {
+                if (!text.endsWith("Z") || (this == ISO_8601_DATE_TIME && len != 20) || (this == ISO_8601_TIMESTAMP && len != 24)) {
+                    return null;
+                }
+
+                final LocalDateTime local = fastLocalDateTime(text, len - 1, 'T');
+                return local == null ? null : local.atZone(UTC_ZONE_ID);
+            }
+
+            if (this == ISO_OFFSET_DATE_TIME || this == ISO_OFFSET_TIMESTAMP || this == AUTO_ISO_OFFSET_DATE_TIME) {
+                final boolean zulu = text.endsWith("Z");
+                final int end = len - (zulu ? 1 : 6);
+                if (end < 19 || (this == ISO_OFFSET_DATE_TIME && end != 19) || (this == ISO_OFFSET_TIMESTAMP && end != 23)) {
+                    return null;
+                }
+
+                final ZoneOffset offset = zulu ? ZoneOffset.UTC : fastIsoOffset(text, end);
+                if (offset == null) {
+                    return null;
+                }
+
+                final LocalDateTime local = fastLocalDateTime(text, end, 'T');
+                return local == null ? null : local.atZone(offset);
+            }
+
+            return null;
         }
 
         /**
@@ -15844,7 +15959,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
          *         {@code query}
          */
         private <R> R parseWith(final CharSequence text, final TemporalQuery<R> query) throws IllegalArgumentException {
-            final TemporalAccessor parsed = parseRaw(text);
+            final TemporalAccessor parsed = parseForConversion(text, false);
 
             try {
                 return query.queryFrom(parsed);
@@ -15870,7 +15985,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
          *         date/time
          */
         private ZonedDateTime parseZoned(final CharSequence text, final TimeZone fallbackZone) throws IllegalArgumentException {
-            return parseZoned(text, fallbackZone, parseRaw(text, true), false);
+            return parseZoned(text, fallbackZone, parseForConversion(text, true), false);
         }
 
         /**
@@ -15912,6 +16027,11 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 }
             }
 
+            // Only direct reads with a fixed UTC zone or a numeric offset are already resolved.
+            if (parsed instanceof ZonedDateTime resolved) {
+                return resolved;
+            }
+
             try {
                 final LocalDate date = parsed.query(TemporalQueries.localDate());
                 final LocalTime time = parsed.query(TemporalQueries.localTime());
@@ -15923,7 +16043,17 @@ public abstract sealed class Dates permits Dates.DateUtil {
                     throw new DateTimeException("No date fields in \"" + text + "\"; a complete local date is required to resolve an instant");
                 }
 
-                final LocalDateTime localDateTime = LocalDateTime.of(date, time == null ? LocalTime.MIDNIGHT : time);
+                // DateTimeFormatter can resolve a date while leaving an isolated minute, AM/PM or fraction unresolved.
+                // Midnight is the default only when the input did not supply any clock fields.
+                if (time == null && (parsed.isSupported(ChronoField.HOUR_OF_DAY) || parsed.isSupported(ChronoField.HOUR_OF_AMPM)
+                        || parsed.isSupported(ChronoField.AMPM_OF_DAY) || parsed.isSupported(ChronoField.MINUTE_OF_HOUR)
+                        || parsed.isSupported(ChronoField.SECOND_OF_MINUTE) || parsed.isSupported(ChronoField.NANO_OF_SECOND)
+                        || hasUnresolvedDayPeriod(text))) {
+                    throw new DateTimeException("Incomplete clock time in \"" + text + "\"");
+                }
+
+                final LocalDateTime localDateTime = parsed instanceof LocalDateTime local ? local
+                        : LocalDateTime.of(date, time == null ? LocalTime.MIDNIGHT : time);
                 final ZoneOffset parsedOffset = parsed.isSupported(ChronoField.OFFSET_SECONDS)
                         ? ZoneOffset.ofTotalSeconds(parsed.get(ChronoField.OFFSET_SECONDS))
                         : null;
@@ -15944,9 +16074,24 @@ public abstract sealed class Dates permits Dates.DateUtil {
                     }
                 }
 
-                return resolveLocalDateTimeStrict(localDateTime, effectiveZone, parsedOffset);
+                return ZonedDateTime.ofStrict(localDateTime, strictOffset(localDateTime, effectiveZone, parsedOffset), effectiveZone);
             } catch (final DateTimeException | IllegalArgumentException e) {
                 throw parseFailure(text, e);
+            }
+        }
+
+        private boolean hasUnresolvedDayPeriod(final CharSequence text) {
+            if (format.indexOf('B') < 0 || !containsUnquotedPatternLetter(format, 'B')) {
+                return false;
+            }
+
+            // STRICT exposes no field for a lone day period. SMART supplies a time for a period
+            // present in the text and none for an omitted optional period. Only test for its presence.
+            try {
+                return dateTimeFormatter.withResolverStyle(ResolverStyle.SMART).parse(text, TemporalQueries.localTime()) != null;
+            } catch (final DateTimeParseException e) {
+                // An auxiliary resolution failure must not invalidate a date already accepted by STRICT.
+                return false;
             }
         }
 
@@ -16007,17 +16152,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
          */
         private static ZoneId fallbackZoneId(final TimeZone fallbackZone, final boolean alreadyCloned) throws IllegalArgumentException {
             return toZoneId(fallbackZone == null ? TimeZone.getDefault() : (alreadyCloned ? fallbackZone : (TimeZone) fallbackZone.clone()));
-        }
-
-        /** Returns a zone/offset supplied by the parsed value (including a fixed formatter zone). */
-        private static ZoneId parsedZone(final TemporalAccessor parsed) {
-            ZoneId result = parsed.query(TemporalQueries.zone());
-
-            if (result == null && parsed.isSupported(ChronoField.OFFSET_SECONDS)) {
-                result = ZoneOffset.ofTotalSeconds(parsed.get(ChronoField.OFFSET_SECONDS));
-            }
-
-            return result;
         }
 
         /**
@@ -16153,6 +16287,10 @@ public abstract sealed class Dates permits Dates.DateUtil {
          * @throws IllegalArgumentException if {@code pattern} is not a valid {@link DateTimeFormatter} pattern
          */
         private static DTF cached(final String pattern, final Locale locale) throws IllegalArgumentException {
+            if (pattern.length() > MAX_CACHED_PATTERN_LENGTH) {
+                return new DTF(pattern, locale, false, false);
+            }
+
             final DateFormatKey key = new DateFormatKey(pattern, locale);
             DTF result = patternCache.get(key);
 
@@ -16216,20 +16354,6 @@ public abstract sealed class Dates permits Dates.DateUtil {
         }
 
         /**
-         * @throws IllegalArgumentException if {@code appendable} is {@code null}.
-         * @throws UncheckedIOException if writing the formatted date/time text to {@code appendable} fails.
-         */
-        private static void appendFormatted(final Appendable appendable, final String str) throws IllegalArgumentException, UncheckedIOException {
-            N.checkArgNotNull(appendable, cs.appendable);
-
-            try {
-                appendable.append(str);
-            } catch (final IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        }
-
-        /**
          * Formats the provided {@code java.util.Date} instance into a string representation using this formatter's pattern.
          *
          * <p><b>Usage Examples:</b></p>
@@ -16261,14 +16385,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
             // java.sql.Date and java.sql.Time deliberately throw from toInstant(); their getTime()
             // value still identifies the instant to format. Timestamp keeps its nanos (exactInstant reads them
             // without Timestamp.toInstant(), which is wrong for the 808 lowest epoch values).
-            final Instant instant = exactInstant(date);
-
-            if (httpDateFormat) {
-                checkHttpDateYear(instant);
-            }
-
-            final ZoneId displayZone = utcZFormat ? UTC_ZONE_ID : (httpDateFormat ? GMT_ZONE_ID : toZoneId(TimeZone.getDefault()));
-            return dateTimeFormatter.format(ZonedDateTime.ofInstant(instant, displayZone));
+            return dateTimeFormatter.format(displayTime(exactInstant(date), null));
         }
 
         /**
@@ -16305,28 +16422,17 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 return null;
             }
 
-            // Render the instant in the calendar's own zone (fixed-zone UTC/HTTP formatters override it).
-            final Instant instant = calendar.toInstant();
+            return dateTimeFormatter.format(displayTime(calendar.toInstant(), calendar));
+        }
 
+        private ZonedDateTime displayTime(final Instant instant, final Calendar calendar) {
             if (httpDateFormat) {
                 checkHttpDateYear(instant);
             }
 
-            final ZoneId displayZone;
-
-            if (utcZFormat) {
-                displayZone = UTC_ZONE_ID;
-            } else if (httpDateFormat) {
-                displayZone = GMT_ZONE_ID;
-            } else {
-                // Read the zone once - a Calendar implementation may answer differently on a second call -
-                // and fall back to the live default zone for the rare one whose getTimeZone() returns null,
-                // which is what the class-level contract promises and every other Calendar operation does.
-                final TimeZone calendarZone = calendar.getTimeZone();
-                displayZone = toZoneId(calendarZone == null ? TimeZone.getDefault() : calendarZone);
-            }
-
-            return dateTimeFormatter.format(ZonedDateTime.ofInstant(instant, displayZone));
+            final ZoneId displayZone = utcZFormat ? UTC_ZONE_ID
+                    : httpDateFormat ? GMT_ZONE_ID : toZoneId(calendar == null ? TimeZone.getDefault() : zoneOf(calendar));
+            return ZonedDateTime.ofInstant(instant, displayZone);
         }
 
         /**
@@ -16360,13 +16466,16 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 return null;
             }
 
+            checkTemporalForFormatting(temporal);
+            return dateTimeFormatter.format(temporal);
+        }
+
+        private void checkTemporalForFormatting(final TemporalAccessor temporal) {
             checkInstantBearingForFixedZoneFormat(temporal);
 
             if (httpDateFormat) {
                 checkHttpDateYear(Instant.from(temporal));
             }
-
-            return dateTimeFormatter.format(temporal);
         }
 
         /**
@@ -16416,12 +16525,12 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 return;
             }
 
-            appendFormatted(appendable, format(date));
+            appendTemporal(displayTime(exactInstant(date), null), appendable);
         }
 
         /**
          * Formats the provided java.util.Calendar instance into a string representation and appends it to the provided Appendable.
-         * The zone rules are those of {@link #format(java.util.Calendar)}, which this delegates to.
+         * The zone rules are those of {@link #format(java.util.Calendar)}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -16454,7 +16563,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 return;
             }
 
-            appendFormatted(appendable, format(calendar));
+            appendTemporal(displayTime(calendar.toInstant(), calendar), appendable);
         }
 
         /**
@@ -16489,7 +16598,30 @@ public abstract sealed class Dates permits Dates.DateUtil {
                 return;
             }
 
-            appendFormatted(appendable, format(temporal));
+            checkTemporalForFormatting(temporal);
+            appendTemporal(temporal, appendable);
+        }
+
+        private void appendTemporal(final TemporalAccessor temporal, final Appendable appendable) {
+            // Format directly only when every field is available. A custom pattern or temporal can
+            // fail after a partial write, so it must still produce the complete String before appending.
+            if (appendable instanceof StringBuilder && hasAllFormatFields(temporal)) {
+                dateTimeFormatter.formatTo(temporal, appendable);
+            } else {
+                appendFormattedText(appendable, dateTimeFormatter.format(temporal));
+            }
+        }
+
+        private boolean hasAllFormatFields(final TemporalAccessor temporal) {
+            final boolean withOffset = temporal instanceof ZonedDateTime || temporal instanceof OffsetDateTime;
+
+            if (this == LOCAL_DATE || this == LOCAL_TIME || this == LOCAL_DATE_TIME || this == ISO_LOCAL_DATE_TIME) {
+                return withOffset || temporal instanceof LocalDateTime || (this == LOCAL_DATE && temporal instanceof LocalDate)
+                        || (this == LOCAL_TIME && temporal instanceof LocalTime);
+            }
+
+            return withOffset && (this == ISO_OFFSET_DATE_TIME || this == ISO_OFFSET_TIMESTAMP || this == ISO_8601_DATE_TIME || this == ISO_8601_TIMESTAMP
+                    || this == HTTP_DATE || (this == ISO_ZONED_DATE_TIME && temporal instanceof ZonedDateTime));
         }
 
         /**
@@ -16529,6 +16661,13 @@ public abstract sealed class Dates permits Dates.DateUtil {
             }
 
             rejectEmptyDateTime(text);
+
+            if (this == LOCAL_DATE && text instanceof String value && value.length() == 10) {
+                final LocalDate direct = fastLocalDate(value);
+                if (direct != null) {
+                    return direct;
+                }
+            }
 
             return parseWith(text, LocalDate::from);
         }
@@ -16570,6 +16709,13 @@ public abstract sealed class Dates permits Dates.DateUtil {
             }
 
             rejectEmptyDateTime(text);
+
+            if (this == LOCAL_TIME && text instanceof String value && value.length() == 8) {
+                final LocalTime direct = fastLocalTime(value, 0, 0);
+                if (direct != null) {
+                    return direct;
+                }
+            }
 
             return parseWith(text, LocalTime::from);
         }
@@ -16646,13 +16792,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
          */
         @MayReturnNull
         public OffsetDateTime parseToOffsetDateTime(final CharSequence text) throws IllegalArgumentException {
-            if (isNullParseInput(text)) {
-                return null;
-            }
-
-            rejectEmptyDateTime(text);
-
-            return parseZoned(text, null).toOffsetDateTime();
+            return parseToOffsetDateTime(text, null);
         }
 
         /**
@@ -16684,13 +16824,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
          */
         @MayReturnNull
         public ZonedDateTime parseToZonedDateTime(final CharSequence text) throws IllegalArgumentException {
-            if (isNullParseInput(text)) {
-                return null;
-            }
-
-            rejectEmptyDateTime(text);
-
-            return parseZoned(text, null);
+            return parseToZonedDateTime(text, null);
         }
 
         /**
@@ -16720,13 +16854,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
          */
         @MayReturnNull
         public Instant parseToInstant(final CharSequence text) throws IllegalArgumentException {
-            if (isNullParseInput(text)) {
-                return null;
-            }
-
-            rejectEmptyDateTime(text);
-
-            return parseZoned(text, null).toInstant();
+            return parseToInstant(text, null);
         }
 
         /**
@@ -16857,13 +16985,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
          */
         @MayReturnNull
         public java.util.Date parseToJUDate(final CharSequence text) throws IllegalArgumentException {
-            if (isNullParseInput(text)) {
-                return null;
-            }
-
-            rejectEmptyDateTime(text);
-
-            return new java.util.Date(epochMillis(text, parseZoned(text, null)));
+            return parseToJUDate(text, null);
         }
 
         /**
@@ -17056,7 +17178,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
             // parseZoned rejects time-only text (no date to resolve an instant on); SQL Time wants exactly
             // the wall time, resolved on the 1970-01-01 epoch date in its written or fallback zone.
-            final TemporalAccessor parsed = parseRaw(text, true);
+            final TemporalAccessor parsed = parseForConversion(text, true);
 
             if (!parsed.isSupported(ChronoField.EPOCH_DAY)) {
                 try {
@@ -17079,7 +17201,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
                     }
 
                     final LocalDateTime anchoredDateTime = localTime.atDate(LocalDate.of(1970, 1, 1));
-                    final long anchoredMillis = resolveLocalDateTimeStrict(anchoredDateTime, anchorZone, parsedOffset).toInstant().toEpochMilli();
+                    final long anchoredMillis = instantAt(anchoredDateTime, strictOffset(anchoredDateTime, anchorZone, parsedOffset));
                     return Dates.createTime(anchoredMillis);
                 } catch (final DateTimeException | IllegalArgumentException e) {
                     throw parseFailure(text, e);
@@ -17137,13 +17259,7 @@ public abstract sealed class Dates permits Dates.DateUtil {
          */
         @MayReturnNull
         public Timestamp parseToTimestamp(final CharSequence text) throws IllegalArgumentException {
-            if (isNullParseInput(text)) {
-                return null;
-            }
-
-            rejectEmptyDateTime(text);
-
-            return timestampOf(text, parseZoned(text, null));
+            return parseToTimestamp(text, null);
         }
 
         /**
@@ -17246,8 +17362,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
 
             rejectEmptyDateTime(text);
 
-            final TemporalAccessor parsed = parseRaw(text, true);
-            final boolean hasParsedZone = parsedZone(parsed) != null;
+            final TemporalAccessor parsed = parseForConversion(text, true);
+            final boolean hasParsedZone = parsed.query(TemporalQueries.zone()) != null;
             // Snapshot caller/default zone only when resolution or fixed-zone validation actually uses it.
             final TimeZone fallbackZone = tz != null ? (!hasParsedZone || utcZFormat || httpDateFormat ? (TimeZone) tz.clone() : null)
                     : (hasParsedZone ? null : TimeZone.getDefault());
@@ -17335,6 +17451,8 @@ public abstract sealed class Dates permits Dates.DateUtil {
         }
 
         /**
+         * Computes the hash from the format, display name, locale, and UTC and HTTP date flags.
+         *
          * @return a hash code consistent with {@link #equals(Object)}
          */
         @Override

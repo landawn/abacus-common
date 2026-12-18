@@ -18,10 +18,7 @@ package com.landawn.abacus.util;
 import com.landawn.abacus.util.function.LongSupplier;
 
 /**
- * Utility class providing commonly used {@code LongSupplier} instances.
- *
- * <p>This class contains factory methods and constants for creating and accessing
- * standard long suppliers, such as suppliers for current time.</p>
+ * Provides a shared wall-clock supplier. Use {@link Ticker} for elapsed time.
  *
  * <p>This class is a top-level sibling of {@link Fn}, not a nested type. Use {@link Fn} for the
  * general functional-interface factory and {@link Fnn} for {@link Throwables} variants that can

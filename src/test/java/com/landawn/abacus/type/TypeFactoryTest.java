@@ -78,6 +78,43 @@ public class TypeFactoryTest extends TestBase {
         public T value;
     }
 
+    // Intentionally shadow the global String handler with a local, bounded variable.
+    public static class OpenDeclaration<UnboundFactorySlot, String extends Number, U extends String> {
+        public List<UnboundFactorySlot> items;
+        public List<String> numbers;
+        public List<? extends String> upper;
+        public U[] array;
+    }
+
+    @Test
+    public void testOpenDeclarationsDoNotPublishVariableNames() throws Exception {
+        final java.lang.reflect.Type variable = OpenDeclaration.class.getTypeParameters()[0];
+        final java.lang.reflect.Type list = OpenDeclaration.class.getField("items").getGenericType();
+        assertEquals(Object.class, TypeFactory.getType(variable).javaType());
+        assertEquals(Object.class, TypeFactory.getType(list).elementType().javaType());
+        assertSame(TypeFactory.getType(list), TypeFactory.getType(list));
+        assertNull(TypeFactory.getTypeIfPresent(variable.getTypeName()));
+        assertNull(TypeFactory.getTypeIfPresent(TypeFactory.getJavaTypeName(list)));
+    }
+
+    @Test
+    public void testOpenDeclarationsUseErasureEvenWhenTheVariableShadowsAHandler() throws Exception {
+        final Type<?> strings = TypeFactory.getType("List<String>");
+        final Type<?> upperStrings = TypeFactory.getType("List<? extends String>");
+        final Class<?> owner = OpenDeclaration.class;
+        assertEquals(Number.class, TypeFactory.getType(owner.getTypeParameters()[1]).javaType());
+        assertEquals(Number.class, TypeFactory.getType(owner.getField("numbers").getGenericType()).elementType().javaType());
+        assertEquals(Number.class, TypeFactory.getType(owner.getField("upper").getGenericType()).elementType().javaType());
+
+        final java.lang.reflect.Type array = owner.getField("array").getGenericType();
+        final Type<?> resolvedArray = TypeFactory.getType(array);
+        assertEquals(Number[].class, resolvedArray.javaType());
+        assertEquals(array, resolvedArray.reflectType());
+        assertSame(strings, TypeFactory.getType("List<String>"));
+        assertSame(upperStrings, TypeFactory.getType("List<? extends String>"));
+        assertEquals(String.class, strings.elementType().javaType());
+    }
+
     @Test
     public void testColdNestedCollectionRetainsGenericBeanArrayMetadata() {
         final Type<?> type = TypeFactory.getType("List<" + ColdNestedArrayElement.class.getCanonicalName() + "<String>[]>");
@@ -1027,6 +1064,27 @@ public class TypeFactoryTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> TypeFactory.registerType(namedFunctionType, NamedFunctionTarget.class,
                 (Function<NamedFunctionTarget, String>) null, NamedFunctionTarget::new));
         TypeFactory.registerType(namedFunctionType, NamedFunctionTarget.class, value -> value.value, NamedFunctionTarget::new);
+    }
+
+    @Test
+    void rejectUnrepresentableArrayRanksAndWildcardChainsBeforeCaching() {
+        for (final String name : List.of("String" + "[]".repeat(256), "List<Integer>" + " []".repeat(256), "? extends ? super String",
+                "? super ? extends Number", "? extends ".repeat(512) + "String")) {
+            assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(name));
+            assertNull(TypeFactory.getTypeIfPresent(name));
+        }
+    }
+
+    @Test
+    void rejectPaddedIntrinsicNamesBeforePublishingAliases() {
+        final String alias = "ReviewAlias_" + System.nanoTime();
+        for (final String name : List.of("  ", " " + alias, alias + " ")) {
+            final Type<Object> type = reviewFixesCustomType(Object.class, name, s -> s, String::valueOf);
+            assertThrows(IllegalArgumentException.class, () -> TypeFactory.registerType(type));
+            assertThrows(IllegalArgumentException.class, () -> TypeFactory.registerType(alias, type));
+            assertNull(TypeFactory.getTypeIfPresent(alias));
+            assertNull(TypeFactory.getTypeIfPresent(name));
+        }
     }
 
     @Test

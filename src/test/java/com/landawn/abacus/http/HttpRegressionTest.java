@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -66,6 +67,7 @@ import com.sun.net.httpserver.HttpServer;
 public class HttpRegressionTest extends TestBase {
 
     private HttpServer server;
+    private ExecutorService serverExecutor;
     private String baseUrl;
     private final List<Recorded> recorded = Collections.synchronizedList(new ArrayList<>());
     private volatile int responseCode = 200;
@@ -115,15 +117,25 @@ public class HttpRegressionTest extends TestBase {
 
             exchange.close();
         });
-        server.setExecutor(Executors.newFixedThreadPool(4));
+        serverExecutor = Executors.newFixedThreadPool(4);
+        server.setExecutor(serverExecutor);
         server.start();
         baseUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/";
     }
 
     @AfterEach
     public void tearDown() {
-        server.stop(0);
-        recorded.clear();
+        try {
+            if (server != null) {
+                server.stop(0);
+            }
+        } finally {
+            // HttpServer does not shut down an executor supplied by the caller.
+            if (serverExecutor != null) {
+                serverExecutor.close();
+            }
+            recorded.clear();
+        }
     }
 
     private Recorded last() {
@@ -1646,8 +1658,8 @@ public class HttpRegressionTest extends TestBase {
 
         assertThrows(IllegalArgumentException.class, () -> HttpClient.create(baseUrl, 10, 5000, 10000, null, (AtomicInteger) null));
         assertThrows(IllegalArgumentException.class, () -> HttpClient.create(url, 10, 5000, 10000, null, (AtomicInteger) null));
-        assertThrows(IllegalArgumentException.class, () -> HttpClient.create(baseUrl, 10, 5000, 10000, null, null, Executors.newSingleThreadExecutor()));
-        assertThrows(IllegalArgumentException.class, () -> HttpClient.create(url, 10, 5000, 10000, null, null, Executors.newSingleThreadExecutor()));
+        assertThrows(IllegalArgumentException.class, () -> HttpClient.create(baseUrl, 10, 5000, 10000, null, null, serverExecutor));
+        assertThrows(IllegalArgumentException.class, () -> HttpClient.create(url, 10, 5000, 10000, null, null, serverExecutor));
     }
 
     // ------------------------------------------------------------------------------------------

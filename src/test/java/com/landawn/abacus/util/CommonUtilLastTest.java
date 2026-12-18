@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractList;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -17,13 +18,71 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class CommonUtilLastTest extends CommonUtilTestSupport {
+
+    @Test
+    public void reverseLookupsUseTheActualEndOfAGrowingSnapshot() {
+        class GrowingList extends CopyOnWriteArrayList<String> {
+            private static final long serialVersionUID = 1L;
+
+            GrowingList() {
+                super(List.of("first", "second"));
+            }
+
+            @Override
+            public ListIterator<String> listIterator(final int index) {
+                // The size was read just before this write. The snapshot includes the appended item.
+                add("new");
+                return super.listIterator(index);
+            }
+        }
+
+        assertEquals("new", Nulls.lastNonNull(new GrowingList()));
+        assertEquals("new", N.lastElement(new GrowingList()).get());
+        assertEquals("new", N.lastOrDefaultIfEmpty(new GrowingList(), "missing"));
+        assertEquals("new", N.lastNonNull(new GrowingList()).get());
+        assertEquals("new", N.findLast(new GrowingList(), value -> true).get());
+        assertEquals("new", N.findLastNonNull(new GrowingList(), value -> true).get());
+        assertEquals(2, N.findLastIndex(new GrowingList(), value -> true).get());
+        assertEquals(2, N.lastIndexOf(new GrowingList(), "new"));
+        assertEquals(-1, N.lastIndexOf(new GrowingList(), "new", 1));
+        assertEquals(List.of("new"), N.lastElements(new GrowingList(), 1));
+    }
+
+    @Test
+    public void virtualListWindowsVisitOnlyTheRequestedSuffix() {
+        final int end = Integer.MAX_VALUE;
+        final List<Integer> virtual = new AbstractList<>() {
+            @Override
+            public int size() {
+                return end;
+            }
+
+            @Override
+            public Integer get(final int index) {
+                if (index < end - 3 || index >= end) {
+                    throw new AssertionError("Read outside the selected suffix");
+                }
+                return index;
+            }
+        };
+
+        final List<Integer> view = Collections.unmodifiableList(virtual);
+        final List<Integer> suffix = N.lastElements(view, 3);
+        assertEquals(List.of(end - 3, end - 2, end - 1), suffix);
+        suffix.clear();
+        assertEquals(end, view.size());
+        assertThrows(ArithmeticException.class, () -> N.firstElements(view, end));
+        assertThrows(ArithmeticException.class, () -> N.lastElements(view, end - 1));
+    }
 
     // lastElement
 
@@ -62,6 +121,35 @@ public class CommonUtilLastTest extends CommonUtilTestSupport {
         Assertions.assertFalse(CommonUtil.lastElement(Collections.emptyIterator()).isPresent());
 
         Assertions.assertFalse(CommonUtil.lastElement((Iterator<String>) null).isPresent());
+    }
+
+    @Test
+    public void finalSelectionChecksEachPositionOnce() {
+        final Iterable<String> source = () -> new Iterator<>() {
+            private final Iterator<String> data = Arrays.asList("a", "b", null).iterator();
+            private boolean ready;
+
+            @Override
+            public boolean hasNext() {
+                assertFalse(ready, "another availability check before consuming the selected element");
+                ready = data.hasNext();
+                return ready;
+            }
+
+            @Override
+            public String next() {
+                ready = false;
+                return data.next();
+            }
+        };
+
+        assertNull(N.lastElement(source).get());
+        assertNull(N.lastOrDefaultIfEmpty(source.iterator(), "empty"));
+        assertEquals("b", N.lastNonNull(source).get());
+        assertNull(Nulls.lastElement(source.iterator()));
+        assertEquals("b", Nulls.lastNonNull(source.iterator()));
+        assertTrue(N.lastElement((Iterable<?>) Collections::emptyIterator).isEmpty());
+        assertNull(N.firstElement((Iterable<String>) () -> Collections.<String> singleton(null).iterator()).get());
     }
 
     // lastElements
@@ -123,10 +211,8 @@ public class CommonUtilLastTest extends CommonUtilTestSupport {
         Assertions.assertThrows(IllegalArgumentException.class, () -> CommonUtil.lastElements(list.iterator(), -1));
     }
 
-    // G05-130: the window is collected in a pre-sized ArrayDeque again, with a null element held as an internal
-    // sentinel; the sentinel must never reach the caller and the window must keep its encounter order.
     @Test
-    public void testLastElementsMapsTheNullSentinelBack() {
+    public void testLastElementsPreservesNullsAndMutability() {
         final Set<String> set = new LinkedHashSet<>(Arrays.asList("a", null, "c"));
 
         assertEquals(Arrays.asList("a", null, "c"), CommonUtil.lastElements(set, 3));
@@ -134,13 +220,13 @@ public class CommonUtilLastTest extends CommonUtilTestSupport {
         assertEquals(Collections.singletonList("c"), CommonUtil.lastElements(set, 1));
         assertEquals(Arrays.asList(null, null), CommonUtil.lastElements(Arrays.asList(null, null, null).iterator(), 2));
 
-        // a real null, not a placeholder that merely prints as one, and a list the caller may modify
+        // The returned window is mutable and stores a real null.
         final List<String> window = CommonUtil.lastElements(Arrays.asList("a", null, "c").iterator(), 3);
         assertNull(window.get(1));
         window.set(0, "z");
         assertEquals(Arrays.asList("z", null, "c"), window);
 
-        // a window wider than the ArrayDeque's initial capacity keeps every element, in order
+        // A window wider than the initial capacity keeps every element in order.
         final List<Integer> source = new ArrayList<>();
 
         for (int i = 0; i < 3000; i++) {
@@ -165,6 +251,150 @@ public class CommonUtilLastTest extends CommonUtilTestSupport {
 
         assertEquals(Arrays.asList(null, "c"), CommonUtil.lastElements(set, 2));
         assertEquals(Arrays.asList(null, "c"), CommonUtil.lastElements(Arrays.asList("a", null, "c").iterator(), 2));
+    }
+
+    @Test
+    public void tailOfGrowingMultisetUsesTheCountsObservedDuringTraversal() {
+        final LinkedHashMap<String, MutableInt> entries = new LinkedHashMap<>() {
+            @Override
+            public Set<Map.Entry<String, MutableInt>> entrySet() {
+                // Emulate an insertion between reading the previous total and taking the iterator.
+                if (size() == 1) {
+                    put("later", MutableInt.of(3));
+                }
+                return super.entrySet();
+            }
+        };
+        entries.put("first", MutableInt.of(1));
+        final Multiset<String> counts = new Multiset<>(entries);
+        assertEquals(List.of("later", "later"), N.lastElements(ImmutableCollection.wrap(counts), 2));
+        assertEquals(4, counts.sumOfOccurrences());
+    }
+
+    @Test
+    public void testLastElementsCopiesTheWholeMultisetWhenTheLimitCoversIt() {
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("a", 2);
+        counts.add(null, 2);
+        counts.add("b");
+        for (final int limit : new int[] { 5, Integer.MAX_VALUE }) {
+            final List<String> result = N.lastElements(ImmutableCollection.wrap(counts), limit);
+            assertEquals(Arrays.asList("a", "a", null, null, "b"), result);
+            result.clear();
+            assertEquals(5, counts.sumOfOccurrences());
+        }
+    }
+
+    @Test
+    public void testLastElementsConsumesOnlyTheRemainingArray() {
+        final ObjIterator<String> input = ObjIterator.of("consumed", "skip", null, "last");
+        assertEquals("consumed", input.next());
+        assertEquals(Arrays.asList(null, "last"), N.lastElements(input, 2));
+        assertFalse(input.hasNext());
+    }
+
+    @Test
+    public void testLastElementsGrowsAWrappedWindowWhileEvictingPartOfARun() {
+        // The first run is gone when the last ten single values arrive. Each replaces a copy in the
+        // second run without freeing a storage slot, so the wrapped buffer must grow in encounter order.
+        final List<Integer> singles = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            singles.add(i);
+        }
+        final ObjIterator<Integer> joined = Iterators.concat(Iterators.repeat(1, 40), Iterators.repeat(null, 40), singles.iterator());
+        final List<Integer> expected = new ArrayList<>(Collections.nCopies(30, null));
+        expected.addAll(singles);
+        assertEquals(expected, N.lastElements(joined, 70));
+        assertFalse(joined.hasNext());
+    }
+
+    @Test
+    public void testLastElementsExpandsRunsAfterWindowWrapAndPartialEvictions() {
+        final List<Integer> singles = new ArrayList<>();
+        for (int i = 0; i < 85; i++) {
+            singles.add(i);
+        }
+        final List<Integer> expected = new ArrayList<>(singles);
+        expected.addAll(Collections.nCopies(74, null));
+        expected.addAll(singles);
+        expected.addAll(Collections.nCopies(64, -1));
+        expected.addAll(singles);
+
+        for (int n = 1; n <= expected.size() + 1; n++) {
+            final ObjIterator<Integer> source = Iterators.concat(singles.iterator(), Iterators.repeat(null, 74), singles.iterator(), Iterators.repeat(-1, 64),
+                    singles.iterator());
+            assertEquals(expected.subList(Math.max(0, expected.size() - n), expected.size()), N.lastElements(source, n), "n=" + n);
+            assertFalse(source.hasNext());
+        }
+    }
+
+    @Test
+    public void testLastElementsTracksEveryBoundAcrossIndexedCyclesAndAliases() {
+        final ObjIterator<Integer> cycle = Iterators.cycle(List.of(1, 2, 3), 100);
+        final ObjIterator<Integer> parent = cycle.skip(7).limit(190);
+        final ObjIterator<Integer> child = ObjIterator.defer(() -> parent).limit(120);
+        final ObjIterator<Integer> joined = Iterators.concat(Iterators.repeat(0, 40), child, ObjIterator.of(9));
+        assertEquals(List.of(1, 2, 3, 1, 9), N.lastElements(joined, 5));
+        assertEquals(2, parent.next());
+        assertEquals(69, parent.count());
+        assertEquals(103, cycle.count());
+
+        final ObjIterator<Integer> array = Iterators.cycle(1, 2, 3, 4);
+        assertEquals(List.of(3, 4, 1), N.lastElements(array.limit(101), 3));
+        assertEquals(2, array.next());
+        assertEquals(List.of(2, 3, 1, 2, 3), N.lastElements(Iterators.cycle(List.of(1, 2, 3), 7).skip(5), 5));
+    }
+
+    @Test
+    public void testLastElementsPreservesScalarReadsAndFailurePosition() {
+        final List<Integer> visits = new ArrayList<>();
+        final ObjIterator<Integer> input = Iterators.concat(Iterators.repeat(4, 100), ObjIterator.of(5, 6));
+        final Iterator<Integer> mapped = input.map(value -> {
+            visits.add(value);
+            if (value == 5) {
+                throw new IllegalStateException();
+            }
+            return value;
+        });
+
+        assertTrue(N.lastElements(mapped, 0).isEmpty());
+        assertTrue(visits.isEmpty());
+        assertThrows(IllegalStateException.class, () -> N.lastElements(mapped, 3));
+        assertEquals(101, visits.size());
+        assertEquals(6, input.next());
+    }
+
+    @Test
+    public void testLastElementsHandlesBoundedAndReplayedCycles() {
+        final List<Integer> period = Arrays.asList(1, null, 3);
+        final List<Integer> expected = Arrays.asList(null, 3, 1, null, 3);
+        assertEquals(expected, N.lastElements(Iterators.cycle(period, Long.MAX_VALUE), 5));
+        assertEquals(expected, N.lastElements(Iterators.cycle((Iterable<Integer>) period::iterator, Long.MAX_VALUE), 5));
+        assertEquals(expected, N.lastElements(Iterators.cycle(new ArrayList<>(period), Long.MAX_VALUE), 5));
+        assertEquals(List.of(3, 1, 2, 3, 1), N.lastElements(Iterators.cycleToSize(new ArrayDeque<>(List.of(1, 2, 3)), Long.MAX_VALUE), 5));
+    }
+
+    @Test
+    public void testLastElementsRespectsTheOpenRoundOfALiveCollection() {
+        // Leave room for one insertion so the deque can grow without moving its storage.
+        final ArrayDeque<Integer> values = new ArrayDeque<>(8);
+        values.addAll(List.of(1, 2, 3));
+        final ObjIterator<Integer> ordinary = Iterators.cycle(values, 2);
+        final ObjIterator<Integer> cycle = Iterators.cycle(values, 2);
+        values.add(4);
+
+        // An open iterator can still cover just three values. Compare against scalar
+        // traversal because a deque may also detect the structural change.
+        final List<Integer> expected = new ArrayList<>();
+        try {
+            while (ordinary.hasNext()) {
+                expected.add(ordinary.next());
+            }
+        } catch (final java.util.ConcurrentModificationException ex) {
+            assertThrows(java.util.ConcurrentModificationException.class, () -> N.lastElements(cycle, 7));
+            return;
+        }
+        assertEquals(expected.subList(Math.max(0, expected.size() - 7), expected.size()), N.lastElements(cycle, 7));
     }
 
     @Test

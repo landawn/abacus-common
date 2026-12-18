@@ -20,6 +20,30 @@ import com.landawn.abacus.util.stream.Collectors;
 /** Regressions for the 2026-09-05 Dataset/RowDataset/Sheet review cycle (C-014, C-015, C-017). */
 public class DatasetSheetIterativeTest extends TestBase {
 
+    @Test
+    void columnsCollection_readsEachColumnOnceAndOwnsItsCopy() {
+        final List<Integer> shared = new ArrayList<>(List.of(1, 2));
+        final List<Collection<?>> columns = new java.util.AbstractList<>() {
+            private int reads;
+
+            @Override
+            public Collection<?> get(final int index) {
+                assertEquals(reads++, index);
+                return shared;
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        final Dataset dataset = Dataset.columns(List.of("a", "b"), columns);
+        shared.clear();
+        dataset.set(0, 0, 10);
+        assertEquals(List.of(10, 2), dataset.getColumn("a"));
+        assertEquals(List.of(1, 2), dataset.getColumn("b"));
+    }
+
     // ------------------------------------------------------------------------------------------------
     // C-014 - Dataset.columns(...) must reject a null column instead of reading it as an empty one.
 

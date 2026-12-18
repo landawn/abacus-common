@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +36,124 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.annotation.AccessFieldByMethod;
 
 public class CommonUtilNewTest extends CommonUtilTestSupport {
+
+    @Test
+    public void datasetRowsUseCollectionShapeEvenWhenTheHandlerSerializesCounts() {
+        final Multiset<String> names = new Multiset<>(LinkedHashMap.class);
+        names.add("a", 2);
+        names.add(null);
+
+        final Map<String, Object> first = new LinkedHashMap<>();
+        first.put("z", 1);
+        first.put("a", 2);
+        first.put("m", 3);
+        final Dataset rows = N.newDataset(List.of(first, names, new int[] { 4, 5, 6 }, Map.of("z", 7, "m", 9)));
+        assertEquals(List.of("z", "a", "m"), rows.columnNames());
+        assertEquals(List.of(1, "a", 4, 7), rows.getColumn("z"));
+        assertEquals(Arrays.asList(2, "a", 5, null), rows.getColumn("a"));
+        assertEquals(Arrays.asList(3, null, 6, 9), rows.getColumn("m"));
+
+        final List<String> single = List.of("value");
+        assertEquals(List.of(7), N.newDataset(single, List.of(Multiset.of(7))).getColumn("value"));
+        assertSame(names, N.newDataset("value", List.of(names)).get(0, 0));
+        assertThrows(IllegalArgumentException.class, () -> N.newDataset(single, List.of(new Multiset<>())));
+        assertThrows(IllegalArgumentException.class, () -> N.newDataset(single, List.of(names)));
+        names.add("oversized", Integer.MAX_VALUE);
+        assertThrows(IllegalArgumentException.class, () -> N.newDataset(single, List.of(names)));
+    }
+
+    @Test
+    public void linkedAndSortedMultimapsUseTheirFactoryOrderingAndValidateBeforeReading() {
+        final Map<String, Integer> first = new LinkedHashMap<>();
+        first.put("z", 1);
+        first.put("a", 2);
+        assertEquals(List.of("z", "a"), List.copyOf(N.newLinkedListMultimap(first).keySet()));
+        assertEquals(List.of("z", "a"), List.copyOf(N.newLinkedSetMultimap(first).keySet()));
+        assertEquals(List.of("a", "z"), List.copyOf(N.newSortedListMultimap(first).keySet()));
+        assertEquals(List.of("a", "z"), List.copyOf(N.newSortedSetMultimap(first).keySet()));
+        assertThrows(IllegalArgumentException.class, () -> N.newListMultimap(-1));
+        assertThrows(IllegalArgumentException.class, () -> N.newSetMultimap(-1));
+        assertThrows(IllegalArgumentException.class, () -> N.newListMultimap(List.of(), null));
+        assertThrows(IllegalArgumentException.class, () -> N.newSetMultimap(List.of(), null));
+        assertThrows(IllegalArgumentException.class, () -> N.newListMultimap(List.of("a"), String::length, null));
+        assertThrows(IllegalArgumentException.class, () -> N.newSetMultimap(List.of("a"), String::length, null));
+        assertThrows(IllegalArgumentException.class, () -> N.newMultiset(BiMap::new));
+    }
+
+    @Test
+    public void linkedListCopiesPreserveCompactRunsAndCheckTheWholeSizeFirst() {
+        final Object first = new Object();
+        final Object last = new Object();
+        final Multiset<Object> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add(first, 2);
+        counts.add(null, 3);
+        counts.add(last);
+
+        final LinkedList<Object> values = N.newLinkedList(ImmutableCollection.wrap(counts));
+        assertEquals(Arrays.asList(first, first, null, null, null, last), values);
+        values.removeFirst();
+        assertEquals(2, counts.count(first));
+        assertEquals(Arrays.asList(null, null, null), N.newLinkedList(Collections.nCopies(3, null)));
+        assertEquals(List.of(first, first), N.newLinkedList(ImmutableList.wrap(Collections.nCopies(2, first)).reversed()));
+
+        counts.add(new Object(), Integer.MAX_VALUE);
+        assertThrows(IllegalStateException.class, () -> N.newLinkedList(counts));
+        assertThrows(ArithmeticException.class, () -> N.newLinkedList(ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, first))));
+    }
+
+    @Test
+    public void hashSetCopiesDoNotReserveTheEntireReportedSourceSize() {
+        final List<Integer> values = List.of(2, 0, 2, 3, 0, 1);
+        final Collection<Integer> source = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return values.iterator();
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+
+        assertEquals(Set.copyOf(values), N.newHashSet(source));
+        assertEquals(Set.copyOf(values), N.newConcurrentHashSet(source));
+        assertEquals(List.of(2, 0, 3, 1), new ArrayList<>(N.newLinkedHashSet(source)));
+        assertEquals(List.of(2, 0, 3, 1), new ArrayList<>(N.convert(source, new TypeReference<Set<Integer>>() {
+        }.type())));
+        assertEquals(2, N.convert(source, new TypeReference<Multiset<Integer>>() {
+        }.type()).count(2));
+    }
+
+    @Test
+    public void largeSetCopiesPreserveKeysAndConsumeTheSourceOnce() {
+        final List<Integer> data = new ArrayList<>();
+
+        for (int i = 0; i < 32_768; i++) {
+            data.add(i % 10_001);
+        }
+
+        final Set<Integer> expected = new LinkedHashSet<>(data);
+        final int[] calls = { 0 };
+        final Collection<Integer> collection = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                calls[0]++;
+                return data.iterator();
+            }
+
+            @Override
+            public int size() {
+                return data.size();
+            }
+        };
+
+        assertEquals(expected, N.newHashSet(collection));
+        assertEquals(expected, N.newConcurrentHashSet(collection));
+        assertEquals(new ArrayList<>(expected), new ArrayList<>(N.newLinkedHashSet(collection)));
+        assertEquals(new ArrayList<>(expected), new ArrayList<>(ImmutableSet.copyOf(collection)));
+        assertEquals(4, calls[0]);
+    }
 
     @Test
     public void testNewArray() {
@@ -220,6 +339,92 @@ public class CommonUtilNewTest extends CommonUtilTestSupport {
         Dataset padded = CommonUtil.newDataset(ragged);
         assertNull(padded.get(2, padded.getColumnIndex("City")));
         assertEquals("Charlie", padded.get(2, padded.getColumnIndex("Name")));
+    }
+
+    @Test
+    public void datasetColumnsCopyCompactOccurrencesIntoIndependentStorage() {
+        final Object first = new Object();
+        final Object last = new Object();
+        final Multiset<Object> values = new Multiset<>(LinkedHashMap.class);
+        values.add(first, 256);
+        values.add(null, 258);
+        values.add(last, 1_535);
+
+        final Map<String, Collection<?>> columns = new LinkedHashMap<>();
+        columns.put("a", values);
+        columns.put("b", values);
+        columns.put("short", Collections.nCopies(2, last));
+        final Dataset data = N.newDataset(columns);
+        assertEquals(2_049, data.size());
+        assertSame(first, data.get(255, 0));
+        assertNull(data.get(256, 0));
+        assertNull(data.get(513, 0));
+        assertSame(last, data.get(514, 0));
+        assertSame(last, data.get(2_048, 0));
+        assertSame(last, data.get(1, 2));
+        assertNull(data.get(2, 2));
+
+        data.set(0, 0, last);
+        assertSame(first, data.get(0, 1));
+        assertSame(first, values.iterator().next());
+        values.clear();
+        assertSame(first, data.get(0, 1));
+
+        // Keep the dimension error ahead of materialization.
+        assertThrows(IllegalArgumentException.class, () -> N.newDataset("huge", Collections.nCopies(Integer.MAX_VALUE, first)));
+    }
+
+    @Test
+    public void customDatasetColumnsKeepTheirSnapshotProtocol() {
+        final List<String> calls = new ArrayList<>();
+        final Collection<String> values = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                calls.add("size");
+                return 2;
+            }
+
+            @Override
+            public Object[] toArray() {
+                calls.add("snapshot");
+                return new Object[] { "a", "b" };
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                throw new AssertionError("Use the collection's own snapshot");
+            }
+        };
+        assertEquals(List.of("a", "b"), N.newDataset("column", values).getColumn("column"));
+        assertEquals(List.of("size", "snapshot"), calls);
+    }
+
+    @Test
+    public void compactDatasetColumnsDoNotAllocateASecondOccurrenceArray() {
+        final int n = 262_144;
+        final Multiset<Integer> counts = new Multiset<>();
+        counts.add(3, n);
+        final List<Integer> copies = Collections.nCopies(n, 5);
+
+        for (final Collection<Integer> column : List.<Collection<Integer>> of(copies, counts)) {
+            // Warm both paths before comparing against one materialization on this VM.
+            assertEquals(n, N.newArrayList(column).size());
+            assertEquals(n, N.newDataset("column", column).size());
+
+            if (java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean counter
+                    && counter.isThreadAllocatedMemorySupported() && counter.isThreadAllocatedMemoryEnabled() && !Thread.currentThread().isVirtual()) {
+                final long start = counter.getCurrentThreadAllocatedBytes();
+                final List<Integer> list = N.newArrayList(column);
+                final long middle = counter.getCurrentThreadAllocatedBytes();
+                final Dataset data = N.newDataset("column", column);
+                final long end = counter.getCurrentThreadAllocatedBytes();
+                final long overhead = (end - middle) - (middle - start);
+
+                assertEquals(list.getLast(), data.get(n - 1, 0));
+                // Even compressed references would need at least one extra MiB for a second array.
+                assertTrue(overhead < 512 * 1024, "Additional bytes for one dataset column: " + overhead);
+            }
+        }
     }
 
     // G027-02: bean metadata is resolved once per run of same-class rows; mixed classes, maps, nulls and missing columns keep their values

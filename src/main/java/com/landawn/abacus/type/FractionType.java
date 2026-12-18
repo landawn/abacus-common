@@ -15,6 +15,7 @@
 package com.landawn.abacus.type;
 
 import java.io.IOException;
+import java.util.Objects;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
@@ -106,12 +107,6 @@ public class FractionType extends AbstractType<Fraction> {
      * Uses {@link Fraction#toString()}, which produces a string in the form
      * {@code "numerator/denominator"} (e.g., {@code "3/4"}).
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@link Fraction} to convert; may be {@code null}
      * @return the string representation of the fraction, or {@code null} if {@code x} is {@code null}
      * @see #valueOf(String)
@@ -132,12 +127,8 @@ public class FractionType extends AbstractType<Fraction> {
      *   <li>Integer format, e.g., {@code "5"}</li>
      * </ul>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
-     * @param str the string to parse; may be {@code null} or empty. Leading and trailing whitespace is NOT
-     *            trimmed: a space is the mixed-number separator, so {@code " 1/2"} fails to parse
+     * @param str the string to parse, possibly {@code null} or empty. Whitespace is significant.
+     *            A space separates a mixed number, so {@code " 1/2"} fails to parse.
      * @return the parsed {@link Fraction}, or {@code null} if {@code str} is {@code null} or empty
      * @throws NumberFormatException if the string is non-empty but cannot be parsed as a fraction
      * @throws ArithmeticException if the parsed fraction is invalid: a zero denominator, or terms outside the
@@ -158,19 +149,11 @@ public class FractionType extends AbstractType<Fraction> {
      */
     @Override
     public Fraction valueOf(final Object obj) {
-        if (obj == null) {
-            return null;
+        if (obj == null || obj instanceof Fraction) {
+            return (Fraction) obj;
         }
 
-        if (obj instanceof Fraction f) {
-            return f;
-        }
-
-        if (obj instanceof String str) {
-            return valueOf(str);
-        }
-
-        return super.valueOf(obj);
+        return obj instanceof String str ? valueOf(str) : super.valueOf(obj);
     }
 
     /**
@@ -178,9 +161,8 @@ public class FractionType extends AbstractType<Fraction> {
      * {@link Fraction#ZERO} (that is, {@code "0/1"}, quoted exactly like any other fraction) when
      * {@code writeNullNumberAsZero} is enabled; otherwise it is written as {@code null}.
      *
-     * <p>A fraction has no unquoted JSON number form - {@code 3/4} is not a JSON number - so the substituted zero
-     * is written through the same quoting path as a non-null value. Emitting a bare {@code 0} instead would flip
-     * the field between a JSON number and a JSON string depending on nullness.</p>
+     * <p>Quoting the substituted zero keeps its JSON type consistent with a real fraction.
+     * For example, the JSON value for {@code 3/4} is the string {@code "3/4"}.</p>
      *
      * @param writer the destination writer
      * @param x the fraction to serialize; may be {@code null}
@@ -189,9 +171,8 @@ public class FractionType extends AbstractType<Fraction> {
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
-    public void serializeTo(final CharacterWriter writer, Fraction x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        x = x == null && config != null && config.isWriteNullNumberAsZero() ? Fraction.ZERO : x;
-
-        super.serializeTo(writer, x, config);
+    public void serializeTo(final CharacterWriter writer, final Fraction x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+        super.serializeTo(writer, x == null && config != null && config.isWriteNullNumberAsZero() ? Fraction.ZERO : x, config);
     }
 }

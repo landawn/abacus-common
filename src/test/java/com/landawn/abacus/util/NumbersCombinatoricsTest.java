@@ -20,7 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -192,6 +191,22 @@ public class NumbersCombinatoricsTest extends NumbersTestSupport {
         assertEquals(Double.POSITIVE_INFINITY, Numbers.binomialToDouble(2000, 1000), 0.0);
         assertFalse(Double.isInfinite(Numbers.binomialToDouble(1029, 514)));
         assertEquals(Double.POSITIVE_INFINITY, Numbers.binomialToDouble(1030, 515), 0.0);
+    }
+
+    @Test
+    public void factorialToDoubleRoundsEachExactFactorialOnce() {
+        BigInteger exact = BigInteger.ONE;
+
+        for (int n = 0; n <= 171; n++) {
+            if (n > 0) {
+                exact = exact.multiply(BigInteger.valueOf(n));
+            }
+
+            assertEquals(exact.doubleValue(), Numbers.factorialToDouble(n), n + "!");
+        }
+
+        assertEquals(Double.POSITIVE_INFINITY, Numbers.factorialToDouble(Integer.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> Numbers.factorialToDouble(-1));
     }
 
     @Test

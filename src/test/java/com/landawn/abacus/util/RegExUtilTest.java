@@ -1452,6 +1452,20 @@ public class RegExUtilTest extends AbstractTest {
     }
 
     @Test
+    void simpleAndEscapedDelimitersAgreeWithPrecompiledPatterns() {
+        for (final String regex : new String[] { ",", "\\.", "\\|", "\\\\", ":", "A", "\ud800", "\udfff", "\\s+", "(?=A)" }) {
+            final Pattern pattern = Pattern.compile(regex);
+            for (final String source : new String[] { "", "A,A,,", ".A.\\|A|.", ":\ud800\udfff:\ud800::", " x y " }) {
+                assertArrayEquals(pattern.split(source), RegExUtil.split(source, regex));
+                for (final int limit : new int[] { -1, 0, 1, 2, Integer.MAX_VALUE }) {
+                    assertArrayEquals(pattern.split(source, limit), RegExUtil.split(source, regex, limit));
+                }
+            }
+        }
+        assertThrows(PatternSyntaxException.class, () -> RegExUtil.split(null, "[", 1));
+    }
+
+    @Test
     @DisplayName("Test split(String, String) with valid regex")
     public void testSplitWithRegex() {
         Pattern comma = Pattern.compile(",");
@@ -1879,23 +1893,25 @@ public class RegExUtilTest extends AbstractTest {
     }
 
     @Test
-    @DisplayName("the two PHONE_NUMBER_* constants are still quadratic, exactly as their Performance warning says")
-    public void reviewFixes20260911_phoneFindersAreQuadraticAsDocumented() {
-        // Characterisation, not an aspiration: these two patterns are PRE-EXISTING and were deliberately not
-        // rewritten, only documented. If a later change makes one of them linear, this test goes red - and the
-        // <b>Performance:</b> paragraph on that constant must be removed in the same change.
-        final int n = 400;
+    @DisplayName("Phone finders skip redundant suffixes of long whitespace runs")
+    public void phoneFindersScanWhitespaceLinearly() {
+        assertFalse(RegExUtil.PHONE_NUMBER_WITH_CODE_MATCHER.matcher("1(2345678901").matches());
+        assertFalse(RegExUtil.PHONE_NUMBER_WITH_CODE_FINDER.matcher("          1(234567890").find());
+        assertEquals(java.util.List.of("123", "+456", " 789 "), RegExUtil.findAll("123+456x 789 ", RegExUtil.PHONE_NUMBER_FINDER));
+        final var partial = RegExUtil.PHONE_NUMBER_FINDER.matcher("123456");
+        assertTrue(partial.find(2));
+        assertEquals("3456", partial.group());
+
+        final int n = 8192;
         final long linearBudget = 20L * n;
 
-        // the lookahead re-runs from its own start at every candidate position
         final CountingCharSequence phone = new CountingCharSequence(" ".repeat(n) + "x");
         assertFalse(RegExUtil.PHONE_NUMBER_FINDER.matcher(phone).find());
-        assertTrue(phone.reads > linearBudget, "PHONE_NUMBER_FINDER is no longer superlinear (" + phone.reads + " reads): drop its Performance warning");
+        assertTrue(phone.reads <= linearBudget, "phone reads: " + phone.reads);
 
         final CountingCharSequence withCode = new CountingCharSequence(" ".repeat(n) + "x");
         assertFalse(RegExUtil.PHONE_NUMBER_WITH_CODE_FINDER.matcher(withCode).find());
-        assertTrue(withCode.reads > linearBudget,
-                "PHONE_NUMBER_WITH_CODE_FINDER is no longer superlinear (" + withCode.reads + " reads): drop its Performance warning");
+        assertTrue(withCode.reads <= linearBudget, "with-code reads: " + withCode.reads);
 
         // the rewritten consuming tail avoids splitting [\d\s]+ vs [\d\s]{10,}, so whole-string matching is now linear
         final CountingCharSequence split = new CountingCharSequence("1".repeat(n) + "x");

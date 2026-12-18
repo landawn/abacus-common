@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -11,6 +12,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.AccessFieldByMethod;
+import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -98,6 +101,35 @@ class BeansCaseVariantPropertyTest extends TestBase {
         // a getter-only accessor is not a property, so userName is absent rather than writing username's field.
         assertEquals(List.of("username"), Beans.getPropNameList(MissingUpperCaseSetter.class));
         assertAccessors(MissingUpperCaseSetter.class, "username", "getUsername", "setUsername");
+    }
+
+    @Test
+    void anExactPropertyWithAMissingMemberNeverBorrowsItsSiblingsMember() {
+        assertNull(Beans.getPropGetter(MixedFields.class, "userName"));
+        assertNull(Beans.getPropSetter(MixedFields.class, "userName"));
+        assertNull(Beans.getPropField(MixedFields.class, "getUserName"));
+        final MixedFields bean = new MixedFields();
+        assertEquals(Map.of("userName", "field", "username", "lower", "getUserName", "method"), Beans.beanToMap(bean));
+        final MixedFields copy = Beans.mapToBean(Map.of("getUserName", "new"), MixedFields.class);
+        assertEquals("new", copy.getGetUserName());
+        assertEquals("field", copy.userName);
+        assertEquals("lower", copy.getUsername());
+
+        assertNull(Beans.getPropSetter(ReadOnlySibling.class, "userName"));
+        final Map<String, Object> wrongName = Map.of("userName", "new");
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(wrongName, false, ReadOnlySibling.class));
+        assertEquals("lower", Beans.mapToBean(wrongName, ReadOnlySibling.class).getUsername());
+        assertEquals("lower", N.fromJson("{\"userName\":\"new\"}", ReadOnlySibling.class).getUsername());
+    }
+
+    @Test
+    void fluentAndBuilderSettersRespectExactOwnership() {
+        assertEquals(List.of("username"), Beans.getPropNameList(Fluent.class));
+        assertAccessors(Fluent.class, "username", "username", "username");
+        assertEquals("lower", Beans.mapToBean(Map.of("userName", "wrong"), Built.class).getUsername());
+        assertEquals("updated", Beans.mapToBean(Map.of("username", "updated"), Built.class).getUsername());
+        assertNull(Beans.getPropSetter(Built.Builder.class, "userName"));
+        assertEquals("username", Beans.getPropSetter(Built.Builder.class, "USERNAME").getName());
     }
 
     @Test
@@ -291,5 +323,87 @@ class BeansCaseVariantPropertyTest extends TestBase {
     public static class PublicFields {
         public String userName;
         public String username;
+    }
+
+    public static class MixedFields {
+        public String userName = "field";
+        private String username = "lower";
+        private String other = "method";
+
+        public String getUsername() {
+            return username;
+        }
+
+        public void setUsername(final String value) {
+            username = value;
+        }
+
+        public String getGetUserName() {
+            return other;
+        }
+
+        public void setGetUserName(final String value) {
+            other = value;
+        }
+    }
+
+    @Entity
+    @AccessFieldByMethod
+    public static class ReadOnlySibling extends MissingUpperCaseSetter {
+        public ReadOnlySibling() {
+            setUsername("lower");
+        }
+    }
+
+    public static class Fluent {
+        private String userName;
+        private String username;
+
+        public String userName() {
+            return userName;
+        }
+
+        public String username() {
+            return username;
+        }
+
+        public Fluent username(final String value) {
+            username = value;
+            return this;
+        }
+    }
+
+    public static class Built {
+        private final String userName = "upper";
+        private final String username;
+
+        private Built(final String username) {
+            this.username = username;
+        }
+
+        public String getUserName() {
+            return userName;
+        }
+
+        public String getUsername() {
+            return username;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static class Builder {
+            private String username = "lower";
+
+            public Builder username(final String value) {
+                username = value;
+                return this;
+            }
+
+            public Built build() {
+                return new Built(username);
+            }
+        }
     }
 }

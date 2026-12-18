@@ -20,18 +20,17 @@ import java.util.ListIterator;
 import java.util.NoSuchElementException;
 
 /**
- * An immutable implementation of {@link ListIterator} that provides read-only iteration
- * over list elements in both forward and backward directions.
+ * A bidirectional {@link ListIterator} with the forward operations of {@link ObjIterator}.
+ * Those operations consume elements in the forward direction. Inherited methods such as
+ * {@link #skip(long)} and {@link #limit(long)} return {@code ObjIterator} views of the shared cursor.
+ * For bidirectional views of skipped or limited elements, use {@link ObjListIterator}.
  *
- * <p>This class extends {@link ObjIterator} and implements {@link ListIterator}; its own implementations
- * of {@link #set(Object)}, {@link #add(Object)} and the inherited {@link #remove()} throw
- * {@link UnsupportedOperationException}. Because the class is extensible these methods are not
- * {@code final}, so a subclass can re-enable them; code that needs a guaranteed read-only list iterator
- * must pass an untrusted instance through {@link #of(ListIterator)}, which re-wraps it.</p>
+ * <p>Moving backward with {@link #previous()} can revisit elements even after a forward
+ * operation such as {@link #toList()} has reached the end.</p>
  *
- * <p>ImmutableListIterator is particularly useful when you need to provide iteration
- * capabilities over a list while ensuring the underlying data cannot be modified
- * through the iterator.</p>
+ * <p>The cursor is mutable. Traversal is not thread-safe unless an implementation says otherwise.
+ * Use {@link #of(ListIterator)} for a read-only view. The factory methods disable {@link #remove()},
+ * {@link #set(Object)}, and {@link #add(Object)}. Subclasses can override these methods.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -51,13 +50,15 @@ import java.util.NoSuchElementException;
  * @param <T> the type of elements returned by this iterator
  * @see ListIterator
  * @see ObjIterator
+ * @see ObjListIterator
+ * @see Iterators
+ * @see Enumerations
  */
 @SuppressWarnings("java:S6548")
 public abstract class ImmutableListIterator<T> extends ObjIterator<T> implements ListIterator<T> {
 
     /**
-     * Constructs a new {@code ImmutableListIterator}.
-     * This constructor is protected to allow subclassing.
+     * Constructs an {@code ImmutableListIterator} for use by subclasses.
      */
     protected ImmutableListIterator() {
     }
@@ -104,138 +105,129 @@ public abstract class ImmutableListIterator<T> extends ObjIterator<T> implements
     };
 
     /**
-     * Returns an empty ImmutableListIterator. This iterator has no elements,
-     * so {@link #hasNext()} and {@link #hasPrevious()} always return {@code false}.
-     *
-     * <p>The returned iterator is a singleton instance and can be safely shared.</p>
+     * Returns the shared empty iterator.
+     * {@link #hasNext()} and {@link #hasPrevious()} always return {@code false}.
+     * Both {@link #next()} and {@link #previous()} throw {@link NoSuchElementException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ImmutableListIterator<String> empty = ImmutableListIterator.empty();
-     * System.out.println(empty.hasNext());        // prints false
-     * System.out.println(empty.nextIndex());      // prints 0
-     * System.out.println(empty.previousIndex());  // prints -1
+     * ImmutableListIterator<String> iter = ImmutableListIterator.empty();
+     * iter.hasNext();   // false
+     * iter.hasPrevious();   // false
      * }</pre>
      *
-     * @param <T> the type of elements (not) returned by this iterator
-     * @return a shared singleton empty {@code ImmutableListIterator} instance
+     * @param <T> the element type
+     * @return the empty {@code ImmutableListIterator}
      */
     public static <T> ImmutableListIterator<T> empty() {
         return EMPTY;
     }
 
     /**
-     * Creates an ImmutableListIterator that wraps the provided ListIterator.
-     * The returned iterator provides read-only access to the elements.
+     * Returns a read-only view of the supplied {@link ListIterator} at its current position.
+     * The view shares the source cursor. Moving either iterator forward or backward moves both.
+     * The view disables {@link #set(Object)}, {@link #add(Object)}, and {@link #remove()}
+     * even if the source is a mutable subclass. Repeated wrapping shares the same cursor.
      *
-     * <p>If the provided iterator is {@code null} — or is the shared instance returned by
-     * {@link #empty()} — an empty ImmutableListIterator is returned. Otherwise, a new read-only
-     * wrapper is returned; even an {@code ImmutableListIterator} argument is re-wrapped, so a
-     * mutable subclass cannot expose modification operations through the returned iterator.</p>
-     *
-     * <p>The returned iterator reflects the current state of the provided iterator,
-     * including its current position. Modifications to the underlying collection
-     * after creating the immutable iterator may lead to undefined behavior.</p>
-     *
-     * <p>Exhaustion is deliberately <b>not</b> normalised: {@code next()} and {@code previous()} delegate
-     * straight to the wrapped list iterator, so whatever it raises at either end reaches the caller unchanged.
-     * What that is depends on the backing list - an {@link java.util.ArrayList} list iterator throws a
-     * message-less {@link NoSuchElementException}, an {@link java.util.AbstractList} one throws a
-     * {@code NoSuchElementException} carrying the internal {@link IndexOutOfBoundsException} as its cause (which
-     * is what an {@link ImmutableList} built by {@code of(...)} or {@code copyOf(Object[])} reports, being backed
-     * by {@code Arrays.asList}), and a list iterator left stale by a structural change to the
-     * backing list throws {@link java.util.ConcurrentModificationException} instead of reporting exhaustion at
-     * all. {@link ObjIterator#of(java.util.Iterator)} and {@link ObjListIterator#of(ListIterator)} behave the
-     * same way - none of the wrapping factories normalise exhaustion. Only {@link #empty()} and the iterators
-     * these classes build for themselves report {@code InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX}.</p>
-     *
-     * <p>So one {@link ImmutableList} built by {@code of(...)} still reports exhaustion in two different SHAPES,
-     * because its two traversals wrap different sources: {@code iterator()} wraps the backing collection's
-     * iterator and yields a message-less {@code NoSuchElementException}, while {@code listIterator()} wraps its
-     * list iterator and yields one carrying an {@link IndexOutOfBoundsException}. An {@code ArrayList}-backed
-     * {@code ImmutableList} (from {@link ImmutableList#copyOf(java.util.Collection)} or a builder) and a
-     * {@link ImmutableList#subList(int, int) subList} report the message-less, causeless form from both. Do not
-     * match on the message or cause of either; test {@code hasNext()} / {@code hasPrevious()} instead.</p>
+     * <p>The view delegates {@link #next()} and {@link #previous()} to the source and propagates its
+     * exceptions unchanged. Structural changes to the backing collection may cause
+     * {@link java.util.ConcurrentModificationException}. Check {@link #hasNext()} or {@link #hasPrevious()}
+     * before reading.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * List<Integer> numbers = new ArrayList<>(Arrays.asList(1, 2, 3));
-     * ListIterator<Integer> mutableIter = numbers.listIterator();
-     * ImmutableListIterator<Integer> immutableIter = ImmutableListIterator.of(mutableIter);
-     *
-     * // Can iterate but not modify
-     * while (immutableIter.hasNext()) {
-     *     System.out.println(immutableIter.next());
-     * }
-     * // immutableIter.set(4);   // Would throw UnsupportedOperationException
+     * ListIterator<String> source = List.of("a", "b", "c").listIterator(1);
+     * ImmutableListIterator<String> view = ImmutableListIterator.of(source);
+     * view.next();         // "b"
+     * source.previous();   // "b"
      * }</pre>
      *
-     * @param <T> the type of elements returned by the iterator
-     * @param iterator the {@link ListIterator} to wrap; may be {@code null}
-     * @return an {@code ImmutableListIterator} wrapping the provided iterator, or
-     *         {@link #empty()} if {@code iterator} is {@code null}
+     * @param <T> the element type
+     * @param iterator the iterator to wrap, which may be {@code null}
+     * @return a read-only view, or an empty iterator if {@code iterator} is {@code null}
      * @see #empty()
      */
     public static <T> ImmutableListIterator<T> of(final ListIterator<? extends T> iterator) {
-        if (iterator == null) {
-            return empty();
-        } else if (iterator == EMPTY) {
+        if (iterator == null || iterator == EMPTY) {
             return empty();
         }
 
-        return new ImmutableListIterator<>() {
-            @Override
-            public boolean hasNext() {
-                return iterator.hasNext();
-            }
+        // Both adapters are read-only handles to the same cursor. Peel only our own wrappers,
+        // even when the caller alternates the two factories, to keep traversal stack-safe.
+        final ListIterator<? extends T> source = iterator instanceof ObjListIterator.IteratorView<? extends T> view ? view.input() : iterator;
+        return new IteratorView<>(source instanceof IteratorView<? extends T> view ? view.iterator : source);
+    }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if no next element remains in this iterator
-             */
-            @Override
-            public T next() throws NoSuchElementException {
-                // No hasNext() guard: exhaustion is reported by the wrapped list iterator, not normalised to
-                // ERROR_MSG_FOR_NO_SUCH_EX - exactly as ObjIterator.of / ObjListIterator.of behave. Pinned by
-                // ImmutableListIteratorTest; see the note on of(ListIterator) before adding a guard.
-                return iterator.next();
-            }
+    static final class IteratorView<T> extends ImmutableListIterator<T> implements Forwarding {
+        private final ListIterator<? extends T> iterator;
 
-            @Override
-            public boolean hasPrevious() {
-                return iterator.hasPrevious();
-            }
+        IteratorView(final ListIterator<? extends T> iterator) {
+            this.iterator = iterator;
+        }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if no previous element remains in this iterator
-             */
-            @Override
-            public T previous() throws NoSuchElementException {
-                return iterator.previous();
-            }
+        @Override
+        public ListIterator<? extends T> input() {
+            return iterator;
+        }
 
-            @Override
-            public int nextIndex() {
-                return iterator.nextIndex();
-            }
+        @Override
+        public boolean hasNext() {
+            return iterator.hasNext();
+        }
 
-            @Override
-            public int previousIndex() {
-                return iterator.previousIndex();
-            }
-        };
+        @Override
+        public T next() throws NoSuchElementException {
+            // Preserve the backing iterator's exhaustion message and cause.
+            return iterator.next();
+        }
+
+        @Override
+        public boolean hasPrevious() {
+            return iterator.hasPrevious();
+        }
+
+        @Override
+        public T previous() throws NoSuchElementException {
+            return iterator.previous();
+        }
+
+        @Override
+        public int nextIndex() {
+            return iterator.nextIndex();
+        }
+
+        @Override
+        public int previousIndex() {
+            return iterator.previousIndex();
+        }
+
+        @Override
+        long fixedBatchSize() {
+            return iterator instanceof ImmutableIterator<?> cursor ? cursor.fixedBatchSize() : -1;
+        }
+
+        @Override
+        long repeatedPrefixSize() {
+            return Iterators.repeatedPrefixSize(iterator);
+        }
+
+        @Override
+        long advanceBatch(final long limit) {
+            return iterator instanceof ImmutableIterator<?> cursor ? cursor.advanceBatch(limit) : super.advanceBatch(limit);
+        }
+
+        @Override
+        public long count() {
+            return iterator instanceof Skip || fixedBatchSize() >= 0 ? Iterators.advance(iterator, Long.MAX_VALUE) : super.count();
+        }
     }
 
     /**
-     * This operation is not supported by {@code ImmutableListIterator}.
-     * Attempting to call this method will always throw {@link UnsupportedOperationException}.
+     * Always throws {@link UnsupportedOperationException}.
      *
-     * <p>Use a mutable {@link ListIterator} if you need to modify elements during iteration.</p>
-     *
-     * @param e the element with which to replace the last element returned by {@link #next()} or {@link #previous()}
-     * @throws UnsupportedOperationException always, as this is an immutable iterator
-     * @deprecated {@code ImmutableListIterator} does not support modification operations
+     * @param e the element that would replace the last element returned
+     * @throws UnsupportedOperationException always
+     * @deprecated This iterator does not support element replacement.
      */
     @Deprecated
     @Override
@@ -244,14 +236,11 @@ public abstract class ImmutableListIterator<T> extends ObjIterator<T> implements
     }
 
     /**
-     * This operation is not supported by {@code ImmutableListIterator}.
-     * Attempting to call this method will always throw {@link UnsupportedOperationException}.
+     * Always throws {@link UnsupportedOperationException}.
      *
-     * <p>Use a mutable {@link ListIterator} if you need to add elements during iteration.</p>
-     *
-     * @param e the element to insert
-     * @throws UnsupportedOperationException always, as this is an immutable iterator
-     * @deprecated {@code ImmutableListIterator} does not support modification operations
+     * @param e the element that would be inserted
+     * @throws UnsupportedOperationException always
+     * @deprecated This iterator does not support element insertion.
      */
     @Deprecated
     @Override

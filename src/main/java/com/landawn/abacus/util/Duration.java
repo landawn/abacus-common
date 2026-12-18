@@ -20,210 +20,28 @@ import java.time.temporal.Temporal;
 import java.time.temporal.TemporalUnit;
 
 /**
- * An immutable representation of a time-based amount stored with millisecond precision. It is a
- * compact alternative to {@code java.time.Duration} for code that neither needs nor wants to retain
- * sub-millisecond precision.
+ * An immutable, thread-safe amount of time measured in whole milliseconds.
+ * A signed {@code long} holds the entire value, covering about 292 million years
+ * in either direction. Days are always 24 hours.
  *
- * <p>Unlike {@code java.time.Duration} which stores both seconds and nanoseconds internally, this implementation
- * uses one signed millisecond value. Arithmetic is therefore straightforward, but converting from a
- * nanosecond-precision source necessarily discards any sub-millisecond portion before this class receives it.</p>
+ * <p>Factories and arithmetic operations throw {@link ArithmeticException} when the
+ * result exceeds the millisecond range. Conversion to larger units and division
+ * truncate toward zero, including for negative values. The part accessors use signed
+ * remainders, so {@code ofMillis(-1500).toMillisPart()} is {@code -500}.</p>
  *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Simple Representation:</b> One signed {@code long} stores the complete value</li>
- *   <li><b>Immutable Design:</b> Operations never modify an existing instance</li>
- *   <li><b>Comprehensive Arithmetic:</b> Full support for addition, subtraction, multiplication, and division operations</li>
- *   <li><b>Multiple Time Units:</b> Direct support for days, hours, minutes, seconds, and milliseconds</li>
- *   <li><b>Type Safety:</b> Strong typing prevents mixing incompatible duration operations</li>
- *   <li><b>ISO 8601 Formatting:</b> Standard duration string representation following ISO 8601 format</li>
- *   <li><b>JDK Interoperability:</b> Converts to {@code java.time.Duration} via {@link #toJdkDuration()};
- *       convert back with {@code Duration.ofMillis(jdkDuration.toMillis())}, which truncates any
- *       sub-millisecond part</li>
- *   <li><b>Compact State:</b> Each instance has one primitive value field</li>
- * </ul>
+ * <p>Use {@link #toJdkDuration()} for an exact conversion to {@link java.time.Duration}.
+ * The reverse conversion with {@link #from(java.time.Duration)} discards any
+ * sub-millisecond precision.</p>
  *
- * <p><b>IMPORTANT - Immutable Design:</b></p>
- * <ul>
- *   <li>This class implements {@link Immutable}, guaranteeing that instances cannot be modified after creation</li>
- *   <li>The internal milliseconds field is final and set only during construction</li>
- *   <li>Arithmetic never mutates an instance; implementations may return {@code this} or {@link #ZERO} when the value is unchanged</li>
- *   <li>Thread-safe by design due to immutability and lack of mutable state</li>
- * </ul>
- *
- * <p><b>Design Philosophy:</b></p>
- * <ul>
- *   <li><b>Precision Choice:</b> Millisecond precision is an explicit tradeoff</li>
- *   <li><b>Simplicity:</b> A single internal representation keeps arithmetic and conversion rules clear</li>
- *   <li><b>Immutability Over Mutability:</b> Ensures predictable behavior and thread safety</li>
- *   <li><b>Compatibility Over Isolation:</b> Seamless integration with standard Java time APIs</li>
- *   <li><b>Focused API:</b> The feature set covers common millisecond-duration use cases</li>
- * </ul>
- *
- * <p><b>Internal Representation:</b></p>
- * <ul>
- *   <li><b>Storage:</b> Single {@code long} field representing total milliseconds</li>
- *   <li><b>Range:</b> Supports the full range of {@code long} values (approximately ±292 million years)</li>
- *   <li><b>Precision:</b> Millisecond precision (1/1000 second granularity)</li>
- *   <li><b>Negative Durations:</b> Supported for representing time differences and offsets</li>
- * </ul>
- *
- * <p><b>Unit Conversion Factors</b> (used internally; not part of the public API):</p>
- * <ul>
- *   <li>1,000 milliseconds per second</li>
- *   <li>60,000 milliseconds per minute</li>
- *   <li>3,600,000 milliseconds per hour</li>
- *   <li>86,400,000 milliseconds per day</li>
- * </ul>
- *
- * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
- * // Creating durations from different time units
- * Duration fiveMinutes = Duration.ofMinutes(5);
- * Duration twoHours = Duration.ofHours(2);
- * Duration oneDay = Duration.ofDays(1);
- * Duration halfSecond = Duration.ofMillis(500);
- *
- * // Duration arithmetic
- * Duration total = fiveMinutes.plus(twoHours);     // returns 2 hours 5 minutes
- * Duration difference = oneDay.minus(twoHours);    // returns 22 hours
- * Duration doubled = fiveMinutes.multipliedBy(2);  // returns 10 minutes
- * Duration halved = twoHours.dividedBy(2);         // returns 1 hour
- *
- * // Duration properties and testing
- * boolean isZero = Duration.ZERO.isZero();                        // returns true
- * boolean isNegative = fiveMinutes.minus(twoHours).isNegative();  // returns true
- * Duration positive = fiveMinutes.minus(twoHours).abs();          // returns 1 hour 55 minutes
- *
- * // Converting to different units
- * long totalMinutes = twoHours.toMinutes();     // returns 120
- * long totalSeconds = fiveMinutes.toSeconds();  // returns 300
- * long totalMillis = halfSecond.toMillis();     // returns 500
+ * Duration shift = Duration.ofHours(8).minusMinutes(30);
+ * shift.toMinutes();                     // 450
+ * shift.toString();                      // "PT7H30M"
+ * Duration.ofMillis(-500).toString();    // "-PT0.500S"
  * }</pre>
  *
- * <p><b>Advanced Usage Examples:</b></p>
- * <pre>{@code
- * // Chained calculations
- * Duration workDay = Duration.ofHours(8);
- * Duration lunchBreak = Duration.ofMinutes(30);
- * Duration shortBreaks = Duration.ofMinutes(15).multipliedBy(2);
- * Duration totalWorkTime = workDay.minus(lunchBreak).minus(shortBreaks);   // returns 7 hours
- *
- * // Formatting and JDK interoperability
- * Duration uptime = Duration.ofDays(5).plusHours(3).plusMinutes(45);
- * String formatted = uptime.toString();   // returns "PT123H45M" (ISO 8601 format)
- * java.time.Duration jdkDuration = uptime.toJdkDuration();
- * Duration roundTrip = Duration.ofMillis(jdkDuration.toMillis());
- * boolean unchanged = uptime.equals(roundTrip);   // true
- * }</pre>
- *
- * <p><b>Static Factory Methods:</b></p>
- * <ul>
- *   <li><b>{@code ofDays(long)}:</b> Creates duration from day count</li>
- *   <li><b>{@code ofHours(long)}:</b> Creates duration from hour count</li>
- *   <li><b>{@code ofMinutes(long)}:</b> Creates duration from minute count</li>
- *   <li><b>{@code ofSeconds(long)}:</b> Creates duration from second count</li>
- *   <li><b>{@code ofMillis(long)}:</b> Creates duration from millisecond count</li>
- * </ul>
- *
- * <p><b>Arithmetic Operations:</b></p>
- * <ul>
- *   <li><b>Addition:</b> {@code plus()}, {@code plusDays()}, {@code plusHours()}, {@code plusMinutes()}, {@code plusSeconds()}, {@code plusMillis()}</li>
- *   <li><b>Subtraction:</b> {@code minus()}, {@code minusDays()}, {@code minusHours()}, {@code minusMinutes()}, {@code minusSeconds()}, {@code minusMillis()}</li>
- *   <li><b>Multiplication:</b> {@code multipliedBy(long)} for scaling durations</li>
- *   <li><b>Division:</b> {@code dividedBy(long)} for proportional splitting</li>
- *   <li><b>Negation:</b> {@code negated()} for direction reversal</li>
- *   <li><b>Absolute Value:</b> {@code abs()} for magnitude-only representation</li>
- * </ul>
- *
- * <p><b>Conversion Methods:</b></p>
- * <ul>
- *   <li><b>{@code toDays()}:</b> Converts to total day count (truncated)</li>
- *   <li><b>{@code toHours()}:</b> Converts to total hour count (truncated)</li>
- *   <li><b>{@code toMinutes()}:</b> Converts to total minute count (truncated)</li>
- *   <li><b>{@code toSeconds()}:</b> Converts to total second count (truncated)</li>
- *   <li><b>{@code toMillis()}:</b> Returns the exact millisecond representation</li>
- *   <li><b>{@code toJdkDuration()}:</b> Converts to {@code java.time.Duration}</li>
- * </ul>
- *
- * <p><b>Implementation Characteristics:</b></p>
- * <ul>
- *   <li><b>Creation:</b> O(1), with overflow checks where unit conversion is required</li>
- *   <li><b>Arithmetic:</b> O(1), using checked {@code long} operations where overflow is possible</li>
- *   <li><b>Comparison:</b> O(1), using the stored millisecond value</li>
- *   <li><b>Instance State:</b> One {@code long} field in addition to the normal object header</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b></p>
- * <ul>
- *   <li><b>Immutable State:</b> The milliseconds field is final and never modified</li>
- *   <li><b>Concurrent Access:</b> Safe for concurrent read access from multiple threads</li>
- *   <li><b>No Synchronization:</b> No locks or synchronization needed due to immutability</li>
- *   <li><b>Safe Publication:</b> Can be safely published between threads without additional synchronization</li>
- * </ul>
- *
- * <p><b>Overflow Handling:</b></p>
- * <ul>
- *   <li><b>Long Range:</b> Operations may overflow if results exceed {@code Long.MAX_VALUE} or {@code Long.MIN_VALUE}</li>
- *   <li><b>Checked Arithmetic:</b> Factory and arithmetic methods detect overflow and throw {@link ArithmeticException} rather than silently wrapping</li>
- *   <li><b>Practical Limits:</b> ±292 million years is sufficient for virtually all real-world scenarios</li>
- *   <li><b>Defensive Programming:</b> Consider range validation for user inputs in extreme scenarios</li>
- * </ul>
- *
- * <p><b>ISO 8601 String Representation:</b></p>
- * <ul>
- *   <li><b>Format:</b> {@code [-]PT[nH][nM][n[.nnn]S]} following ISO 8601 duration format</li>
- *   <li><b>Examples:</b> {@code "PT0S"} (zero), {@code "PT2H30M"} (2.5 hours), {@code "PT1.500S"} (1.5 seconds)</li>
- *   <li><b>Negative Durations:</b> Represented with negative sign on the entire duration</li>
- *   <li><b>Milliseconds:</b> Represented as fractional seconds when present</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use static factory methods ({@code ofHours()}, {@code ofMinutes()}) for readable duration creation</li>
- *   <li>Use this class when millisecond precision matches the surrounding API; use {@code java.time.Duration} when finer precision is required</li>
- *   <li>Use {@code compareTo()} for duration ordering rather than converting to primitive types</li>
- *   <li>Cache frequently used duration instances to reduce object allocation</li>
- *   <li>Use {@code abs()} when you need magnitude without caring about direction</li>
- *   <li>Consider overflow potential when performing arithmetic on very large durations</li>
- *   <li>Use {@code isZero()} and {@code isNegative()} for clear conditional logic</li>
- * </ul>
- *
- * <p><b>Common Anti-Patterns to Avoid:</b></p>
- * <ul>
- *   <li>Performing unnecessary conversions between this class and {@code java.time.Duration}</li>
- *   <li>Bypassing the named factory methods from code in this package</li>
- *   <li>Ignoring potential overflow in arithmetic operations with very large values</li>
- *   <li>Converting to primitive types for comparison instead of using {@code compareTo()}</li>
- *   <li>Creating multiple duration instances for the same logical duration value</li>
- *   <li>Using this class when nanosecond precision is actually required</li>
- * </ul>
- *
- * <p><b>Comparison with java.time.Duration:</b></p>
- * <ul>
- *   <li><b>Representation:</b> This class stores one millisecond count; {@code java.time.Duration} stores seconds plus a nanosecond adjustment</li>
- *   <li><b>Precision:</b> {@code java.time.Duration} supports nanoseconds, this class supports milliseconds</li>
- *   <li><b>State:</b> This class has one {@code long} value field; actual object size remains JVM-dependent</li>
- *   <li><b>Features:</b> {@code java.time.Duration} exposes a broader, nanosecond-precision API</li>
- *   <li><b>API:</b> Similar API design for easy migration between the two classes</li>
- * </ul>
- *
- * <p><b>Integration with Time APIs:</b></p>
- * <ul>
- *   <li><b>{@link java.time.Duration}:</b> Direct conversion via {@code toJdkDuration()}</li>
- *   <li><b>{@link System#currentTimeMillis()}:</b> Compatible with system time measurements</li>
- *   <li><b>{@link java.util.concurrent.TimeUnit}:</b> Can be converted using {@code toMillis()}</li>
- *   <li><b>Stopwatch Utilities:</b> Natural fit for timing and performance measurement</li>
- * </ul>
- *
- * @see Immutable
- * @see Comparable
- * @see System#currentTimeMillis()
- * @see java.util.concurrent.TimeUnit
- * @see java.time.Duration
- * @see java.time.temporal.Temporal
- * @see java.time.temporal.TemporalAmount
- * @see java.time.temporal.TemporalUnit
- * @see java.time.temporal.ChronoUnit
+ * @see #between(Temporal, Temporal)
+ * @see #toString()
  */
 @com.landawn.abacus.annotation.Immutable
 public final class Duration implements Comparable<Duration>, Immutable {
@@ -378,6 +196,30 @@ public final class Duration implements Comparable<Duration>, Immutable {
     }
 
     /**
+     * Converts a JDK duration to whole milliseconds, truncating any fraction toward zero.
+     * For example, both 900 microseconds and -900 microseconds convert to zero.
+     *
+     * @param duration the JDK duration to convert
+     * @return the duration in whole milliseconds
+     * @throws IllegalArgumentException if {@code duration} is {@code null}
+     * @throws ArithmeticException if the whole milliseconds do not fit in a {@code long}
+     * @see #toJdkDuration()
+     */
+    public static Duration from(final java.time.Duration duration) throws IllegalArgumentException, ArithmeticException {
+        N.checkArgNotNull(duration, cs.duration);
+
+        try {
+            return ofMillis(duration.toMillis());
+        } catch (final ArithmeticException cause) {
+            // HotSpot can reuse a suppression-disabled exception for frequent overflows. Callers closing
+            // a resource on conversion failure need an independent exception to retain any close failure.
+            final ArithmeticException overflow = new ArithmeticException("Duration overflows milliseconds: " + duration);
+            overflow.initCause(cause);
+            throw overflow;
+        }
+    }
+
+    /**
      * Calculates the duration between two dates by determining the time difference from the first date to the second.
      * The result represents the time interval as a {@link Duration} object, which can be positive (if {@code end} is
      * after {@code start}), negative (if {@code end} is before {@code start}), or zero (if both dates represent the same instant).
@@ -492,9 +334,8 @@ public final class Duration implements Comparable<Duration>, Immutable {
      * {@link Instant#from(java.time.temporal.TemporalAccessor)}. Other start types determine the interval
      * through {@code start.until(end, ChronoUnit.MILLIS)}.</p>
      *
-     * <p><b>Sub-millisecond precision is discarded, truncating towards zero.</b> This is the one entry
-     * point where a nanosecond-precision source meets this millisecond-precision class, and the
-     * remainder is dropped rather than rounded: a 999-microsecond gap between two {@link java.time.Instant}
+     * <p><b>Sub-millisecond precision is discarded, truncating towards zero.</b> For example,
+     * a 999-microsecond gap between two {@link java.time.Instant}
      * values yields {@link #ZERO}, and {@code -1999999} nanoseconds yields {@code -1} millisecond, not
      * {@code -2}. Use {@link java.time.Duration#between(Temporal, Temporal)} when the sub-millisecond part
      * matters.</p>
@@ -545,9 +386,21 @@ public final class Duration implements Comparable<Duration>, Immutable {
 
         if (start instanceof Instant first) {
             final Instant last = Instant.from(end);
-            // Normalize seconds and nanos before converting. Instant.until(MILLIS) can overflow its
-            // intermediate seconds product even when the fractional part brings the result back into range.
-            return ofMillis(java.time.Duration.ofSeconds(last.getEpochSecond() - first.getEpochSecond(), last.getNano() - first.getNano()).toMillis());
+            long seconds = last.getEpochSecond() - first.getEpochSecond();
+            int nanos = last.getNano() - first.getNano();
+            // Give both components the same sign before truncating toward zero.
+            if (seconds > 0 && nanos < 0) {
+                seconds--;
+                nanos += 1_000_000_000;
+            } else if (seconds < 0 && nanos > 0) {
+                seconds++;
+                nanos -= 1_000_000_000;
+            }
+            if (Math.abs(seconds) < Long.MAX_VALUE / MILLIS_PER_SECOND) {
+                return create(seconds * MILLIS_PER_SECOND + nanos / 1_000_000);
+            }
+            // Keep the exact overflow diagnostic and cause at the millisecond limits.
+            return from(java.time.Duration.ofSeconds(seconds, nanos));
         }
 
         return Duration.ofMillis(start.until(end, ChronoUnit.MILLIS));
@@ -629,7 +482,7 @@ public final class Duration implements Comparable<Duration>, Immutable {
     public Duration plus(final Duration duration) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(duration, cs.duration);
 
-        return plusMillis(duration.milliseconds);
+        return milliseconds == 0 && duration.milliseconds != 0 ? duration : plusMillis(duration.milliseconds);
     }
 
     /**
@@ -965,7 +818,7 @@ public final class Duration implements Comparable<Duration>, Immutable {
      * <ul>
      *   <li>If the multiplicand is 0, returns the ZERO constant</li>
      *   <li>If the multiplicand is 1, returns this instance</li>
-     *   <li>Otherwise, returns a new Duration with the multiplied value</li>
+     *   <li>Otherwise, returns a Duration with the multiplied value</li>
      * </ul>
      * <p>This instance is immutable and unaffected by this method call.</p>
      *
@@ -1004,7 +857,7 @@ public final class Duration implements Comparable<Duration>, Immutable {
      * <ul>
      *   <li>If the divisor is 0, throws ArithmeticException</li>
      *   <li>If the divisor is 1, returns this instance</li>
-     *   <li>Otherwise, returns a new Duration with the divided value (truncated)</li>
+     *   <li>Otherwise, returns a Duration with the divided value (truncated)</li>
      * </ul>
      * <p>This instance is immutable and unaffected by this method call.</p>
      *
@@ -1075,7 +928,7 @@ public final class Duration implements Comparable<Duration>, Immutable {
     }
 
     /**
-     * Returns a duration with a positive length.
+     * Returns the non-negative magnitude of this duration.
      * <p>
      * This method returns the absolute value of the duration. If the duration is already positive or zero,
      * it returns this instance. If the duration is negative, it returns a negated copy.
@@ -1416,7 +1269,7 @@ public final class Duration implements Comparable<Duration>, Immutable {
             return true;
         }
 
-        return obj instanceof Duration && ((Duration) obj).milliseconds == milliseconds;
+        return obj instanceof Duration other && other.milliseconds == milliseconds;
     }
 
     /**
@@ -1430,7 +1283,7 @@ public final class Duration implements Comparable<Duration>, Immutable {
      */
     @Override
     public int hashCode() {
-        return (Long.hashCode(milliseconds));
+        return Long.hashCode(milliseconds);
     }
 
     /**
@@ -1462,7 +1315,7 @@ public final class Duration implements Comparable<Duration>, Immutable {
      * JDK also trims trailing zeros in the fractional second where this class always pads to three
      * digits.</p>
      *
-     * <p>Both spellings are valid ISO-8601, and this one round-trips:
+     * <p>This representation round-trips through the JDK parser.
      * {@code java.time.Duration.parse(d.toString())} reproduces {@code d} exactly for every
      * {@code Duration}, including {@link Long#MIN_VALUE} and {@link Long#MAX_VALUE} milliseconds.</p>
      *
@@ -1488,15 +1341,19 @@ public final class Duration implements Comparable<Duration>, Immutable {
         final int seconds = (int) ((remainder % MILLIS_PER_MINUTE) / MILLIS_PER_SECOND);
         final int millis = (int) (remainder % MILLIS_PER_SECOND);
 
-        // A plain builder rather than the Objectory pool: the output is at most 27 chars, and a
-        // pooled builder would leak from the pool if any append below threw.
-        final StringBuilder sb = new StringBuilder(28);
-
-        if (milliseconds < 0) {
-            sb.append('-');
+        final String prefix = milliseconds < 0 ? "-PT" : "PT";
+        if (seconds == 0 && millis == 0) {
+            if (minutes == 0) {
+                return prefix + hours + 'H';
+            }
+            return hours == 0 ? prefix + minutes + 'M' : prefix + hours + 'H' + minutes + 'M';
+        }
+        final String padding = millis < 10 ? "00" : millis < 100 ? "0" : "";
+        if (hours == 0 && minutes == 0) {
+            return millis == 0 ? prefix + seconds + 'S' : prefix + seconds + '.' + padding + millis + 'S';
         }
 
-        sb.append("PT");
+        final StringBuilder sb = new StringBuilder(28).append(prefix);
 
         if (hours != 0) {
             sb.append(hours).append('H');
@@ -1506,23 +1363,10 @@ public final class Duration implements Comparable<Duration>, Immutable {
             sb.append(minutes).append('M');
         }
 
-        if (seconds == 0 && millis == 0 && sb.length() > (milliseconds < 0 ? 3 : 2)) {
-            // At least one of the hour/minute components was emitted, so "PT1H" is complete as-is.
-            return sb.toString();
-        }
-
         sb.append(seconds);
 
         if (millis > 0) {
-            sb.append('.');
-
-            if (millis < 10) {
-                sb.append("00");
-            } else if (millis < 100) {
-                sb.append('0');
-            }
-
-            sb.append(millis);
+            sb.append('.').append(padding).append(millis);
         }
 
         sb.append('S');

@@ -18,110 +18,52 @@ import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Interface for handling paginated data structures, providing methods to navigate through pages
- * of data and retrieve page information. This interface extends {@link Iterable} to allow
- * iteration over the pages.
+ * A sequence of zero-based pages. Each element returned by {@link #iterator()} represents
+ * an entire page. All pages contain {@link #pageSize()} items except possibly the last.
+ * An empty source has no pages, so {@link #firstPage()} and {@link #lastPage()} both
+ * return an empty {@link Optional}.
  *
- * <p>The Paginated interface is designed to work with any data structure that can be logically
- * divided into pages, such as database query results, API responses, or large collections that
- * need to be processed in chunks.</p>
- *
- * <p><b>Key concepts:</b></p>
- * <ul>
- *   <li>Pages are numbered starting from 0 (0-based index)</li>
- *   <li>Each page contains a fixed number of items (except possibly the last page)</li>
- *   <li>Navigation between pages is supported through various methods</li>
- *   <li>The interface is generic to support any type of paginated content</li>
- * </ul>
+ * <p>For example, {@link Dataset#paginate(int)} produces frozen pages backed by the source
+ * dataset. Consult the implementation for page ownership and the lifetime of its views.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Assuming a Paginated implementation for database results
- * Paginated<List<User>> userPages = userRepository.findAllPaginated(20);
- *
- * // Get specific page
- * List<User> firstPage = userPages.getPage(0);
- *
- * // Navigate through pages
- * Optional<List<User>> lastPageOpt = userPages.lastPage();
- * if (lastPageOpt.isPresent()) {
- *     List<User> lastUsers = lastPageOpt.get();
- * }
- *
- * // Stream all pages
- * userPages.stream()
- *     .flatmap(page -> page)
- *     .forEach(user -> process(user));
- *
- * // Iterate through pages
- * for (List<User> page : userPages) {
- *     processPage(page);
+ * Paginated<Dataset> pages = Dataset.rows(List.of("id"), new Object[][] { { 10 }, { 20 }, { 30 } }).paginate(2);
+ * for (Dataset page : pages) {
+ *     System.out.println(page.getColumn("id"));   // [10, 20], then [30]
  * }
  * }</pre>
  *
- * @param <T> the type of data contained in each page (e.g., {@code List<Entity>},
- *        {@code Page<Data>})
- * @see Optional
+ * @param <T> the type of one page, such as {@link Dataset} or {@code List<String>}
+ * @see Dataset#paginate(int)
  * @see Stream
  * @see Iterable
  */
 public interface Paginated<T> extends Iterable<T> {
 
     /**
-     * Returns the first page of the paginated data wrapped in an Optional.
-     * If the paginated data is empty (contains no pages), an empty Optional is returned.
-     *
-     * <p>This method provides a safe way to access the first page without throwing
-     * exceptions when the data set is empty.</p>
+     * Returns page zero if the source contains any items.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Paginated<List<Product>> products = productService.getPaginatedProducts();
-     *
-     * products.firstPage().ifPresent(firstPageProducts -> {
-     *     System.out.println("First page has " + firstPageProducts.size() + " products");
-     *     // Process first page products
-     * });
-     *
-     * // Or with explicit handling
-     * Optional<List<Product>> firstPage = products.firstPage();
-     * if (firstPage.isPresent()) {
-     *     displayProducts(firstPage.get());
-     * } else {
-     *     System.out.println("No products found");
-     * }
+     * Paginated<Dataset> pages = Dataset.rows(List.of("name"), new Object[][] { { "Ana" }, { "Bo" }, { "Cy" } }).paginate(2);
+     * pages.firstPage().ifPresent(page -> System.out.println(page.size()));   // 2
      * }</pre>
      *
-     * @return an Optional containing the first page if it exists, or Optional.empty() if there are no pages
+     * @return the first page, or an empty {@link Optional} if there are no pages
      */
     Optional<T> firstPage();
 
     /**
-     * Returns the last page of the paginated data wrapped in an Optional.
-     * If the paginated data is empty (contains no pages), an empty Optional is returned.
-     *
-     * <p>This method is useful for scenarios where you need to access the most recent
-     * data or check the final page of results. The implementation should efficiently
-     * retrieve the last page without iterating through all pages if possible.</p>
+     * Returns the final page, which may have fewer than {@link #pageSize()} items.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Paginated<List<LogEntry>> logs = logService.getPaginatedLogs();
-     *
-     * // Get the most recent log entries (assuming newest last)
-     * logs.lastPage().ifPresent(recentLogs -> {
-     *     System.out.println("Latest " + recentLogs.size() + " log entries");
-     *     recentLogs.forEach(System.out::println);
-     * });
-     *
-     * // Check if there's data before processing
-     * if (logs.lastPage().isPresent()) {
-     *     int totalPages = logs.totalPages();
-     *     System.out.println("Processing " + totalPages + " pages of logs");
-     * }
+     * Paginated<Dataset> pages = Dataset.rows(List.of("id"), new Object[][] { { 1 }, { 2 }, { 3 } }).paginate(2);
+     * pages.lastPage().ifPresent(page -> System.out.println(page.getColumn("id")));   // [3]
      * }</pre>
      *
-     * @return an Optional containing the last page if it exists, or Optional.empty() if there are no pages
+     * @return the last page, or an empty {@link Optional} if there are no pages
      */
     Optional<T> lastPage();
 
@@ -134,20 +76,11 @@ public interface Paginated<T> extends Iterable<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Paginated<List<Order>> orders = orderService.getPaginatedOrders();
-     * int totalPages = orders.totalPages();
-     *
-     * // Safely get a specific page
-     * int pageToRetrieve = 5;
-     * if (pageToRetrieve < totalPages) {
-     *     List<Order> page = orders.getPage(pageToRetrieve);
-     *     processOrders(page);
-     * }
-     *
-     * // Process multiple pages
-     * for (int i = 0; i < Math.min(10, totalPages); i++) {
-     *     List<Order> page = orders.getPage(i);
-     *     System.out.println("Page " + i + " has " + page.size() + " orders");
+     * Paginated<Dataset> pages = Dataset.rows(List.of("id"), new Object[][] { { 1 }, { 2 }, { 3 } }).paginate(2);
+     * int index = 1;
+     * if (index >= 0 && index < pages.totalPages()) {
+     *     Dataset page = pages.getPage(index);
+     *     System.out.println(page.size());   // 1
      * }
      * }</pre>
      *
@@ -159,24 +92,15 @@ public interface Paginated<T> extends Iterable<T> {
     T getPage(int pageNum) throws IllegalArgumentException;
 
     /**
-     * Returns the size of each page in the paginated data.
-     * This represents the maximum number of items that can be contained in a single page.
-     *
-     * <p>Note that the last page may contain fewer items than the page size if the total
-     * number of items is not evenly divisible by the page size.</p>
+     * Returns the maximum number of items that fit on a page.
+     * Use the last page's actual size when computing a total item count.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Paginated<List<Customer>> customers = customerService.getPaginatedCustomers();
-     * int pageSize = customers.pageSize();
-     *
-     * System.out.println("Each page contains up to " + pageSize + " customers");
-     *
-     * // Calculate total items (if all pages are full except possibly the last)
-     * int totalPages = customers.totalPages();
-     * customers.lastPage().ifPresent(lastPage -> {
-     *     long totalItems = (long) (totalPages - 1) * pageSize + lastPage.size();
-     *     System.out.println("Total customers: " + totalItems);
+     * Paginated<Dataset> pages = Dataset.rows(List.of("id"), new Object[][] { { 1 }, { 2 }, { 3 } }).paginate(2);
+     * pages.lastPage().ifPresent(last -> {
+     *     long total = (long) (pages.totalPages() - 1) * pages.pageSize() + last.size();
+     *     System.out.println(total);   // 3
      * });
      * }</pre>
      *
@@ -185,24 +109,11 @@ public interface Paginated<T> extends Iterable<T> {
     int pageSize();
 
     /**
-     * Returns the total number of pages in the paginated data.
-     * This method is deprecated and replaced by {@link #totalPages()}.
-     *
-     * <p><b>Migration note:</b> Use {@code totalPages()} instead of this method.
-     * This method will be removed in a future version.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * // Old code
-     * int oldPageCount = paginated.pageCount();
-     *
-     * // New code
-     * int newPageCount = paginated.totalPages();
-     * }</pre>
+     * Returns the same count as {@link #totalPages()}.
      *
      * @return the total number of pages
      * @see #totalPages()
-     * @deprecated replaced by {@code totalPages()} for better naming consistency
+     * @deprecated Use {@link #totalPages()} instead.
      */
     @Deprecated
     default int pageCount() {
@@ -210,30 +121,14 @@ public interface Paginated<T> extends Iterable<T> {
     }
 
     /**
-     * Returns the total number of pages in the paginated data.
-     * If the data is empty, this method returns 0.
-     *
-     * <p>This method is essential for pagination controls, determining valid page ranges,
-     * and calculating progress through large data sets.</p>
+     * Returns the number of pages, including a partially filled last page.
+     * A nonempty source has page indexes from zero through {@code totalPages() - 1}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Paginated<List<Document>> documents = searchService.searchDocuments(query);
-     * int totalPages = documents.totalPages();
-     *
-     * // Display pagination info
-     * System.out.println("Found " + totalPages + " pages of results");
-     *
-     * // Build pagination controls
-     * for (int i = 0; i < Math.min(totalPages, 10); i++) {
-     *     // Show first 10 page links
-     *     createPageLink(i);
-     * }
-     *
-     * // Check if pagination is needed
-     * if (totalPages > 1) {
-     *     showPaginationControls();
-     * }
+     * Paginated<Dataset> pages = Dataset.rows(List.of("id"), new Object[][] { { 1 }, { 2 }, { 3 } }).paginate(2);
+     * int count = pages.totalPages();   // 2
+     * int emptyCount = Dataset.rows(List.of("id"), new Object[0][]).paginate(2).totalPages();   // 0
      * }</pre>
      *
      * @return the total number of pages, or 0 if the paginated data is empty
@@ -241,8 +136,7 @@ public interface Paginated<T> extends Iterable<T> {
     int totalPages();
 
     /**
-     * Creates a Stream of all pages in the paginated data.
-     * This allows for functional-style processing of pages using the Stream API.
+     * Creates a stream whose elements are individual pages.
      *
      * <p>Whether page retrieval is lazy and whether the returned stream is initially sequential
      * are implementation-specific. Callers requiring sequential traversal can invoke
@@ -250,28 +144,11 @@ public interface Paginated<T> extends Iterable<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Paginated<List<Transaction>> transactions = transactionService.getPaginatedTransactions();
+     * Paginated<Dataset> pages = Dataset.rows(List.of("amount"), new Object[][] { { 20 }, { 70 }, { 110 } }).paginate(2);
+     * long totalItems = pages.stream().mapToLong(Dataset::size).sum();   // 3
      *
-     * // Process all transactions across all pages
-     * long totalAmount = transactions.stream()
-     *     .flatmap(page -> page)
-     *     .mapToLong(Transaction::getAmount)
-     *     .sum();
-     *
-     * // Find first page containing a specific transaction
-     * Optional<List<Transaction>> pageWithLargeTransaction = transactions.stream()
-     *     .filter(page -> page.stream().anyMatch(t -> t.getAmount() > 10000))
-     *     .findFirst();
-     *
-     * // Process only first 5 pages
-     * transactions.stream()
-     *     .limit(5)
-     *     .forEach(page -> processBatch(page));
-     *
-     * // Count total items across all pages
-     * long totalItems = transactions.stream()
-     *     .mapToLong(List::size)
-     *     .sum();
+     * // Flatten the column from each page in encounter order.
+     * List<Integer> amounts = pages.stream().flatmap(page -> page.<Integer> getColumn("amount")).toList();   // [20, 70, 110]
      * }</pre>
      *
      * @return a Stream of pages that can be processed using Stream operations

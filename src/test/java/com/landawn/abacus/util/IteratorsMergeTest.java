@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -19,6 +20,217 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.util.function.BiFunction;
 
 public class IteratorsMergeTest extends IteratorsTestSupport {
+
+    private static Iterator<Integer> strictInput(final Integer... values) {
+        return new Iterator<>() {
+            private final Iterator<Integer> iter = Arrays.asList(values).iterator();
+            private boolean exhausted;
+
+            @Override
+            public boolean hasNext() {
+                if (exhausted) {
+                    throw new AssertionError("Polled a closed source");
+                }
+
+                exhausted = !iter.hasNext();
+                return !exhausted;
+            }
+
+            @Override
+            public Integer next() {
+                return iter.next();
+            }
+        };
+    }
+
+    @Test
+    public void mergeRejectsRecursiveSelectionWithoutLosingEitherHead() {
+        final class RecursiveComparator implements Comparator<Integer> {
+            ObjIterator<Integer> merged;
+            boolean attempted;
+
+            @Override
+            public int compare(final Integer left, final Integer right) {
+                assertTrue(merged.hasNext());
+
+                if (!attempted) {
+                    attempted = true;
+                    merged.next();
+                }
+
+                return Integer.compare(left, right);
+            }
+        }
+
+        final RecursiveComparator sorted = new RecursiveComparator();
+        sorted.merged = Iterators.mergeSorted(strictInput(1, 3), strictInput(2, 4), sorted);
+
+        final RecursiveComparator pair = new RecursiveComparator();
+        pair.merged = Iterators.merge(strictInput(1, 3), strictInput(2, 4), MergeResult.minFirst(pair));
+
+        final RecursiveComparator group = new RecursiveComparator();
+        group.merged = Iterators.merge(List.of(strictInput(1), strictInput(2, 4), strictInput(3)), MergeResult.minFirst(group));
+
+        for (final ObjIterator<Integer> merged : List.of(sorted.merged, pair.merged, group.merged)) {
+            assertThrows(IllegalStateException.class, merged::next);
+
+            final List<Integer> delivered = new ArrayList<>();
+            merged.forEachRemaining(value -> {
+                delivered.add(value);
+                if (value == 1) {
+                    delivered.add(merged.next());
+                }
+            });
+
+            assertEquals(List.of(1, 2, 3, 4), delivered);
+        }
+    }
+
+    @Test
+    public void mergeCanRetryAfterARecursiveSourceProbeOrBulkRead() {
+        final class RecursiveSource implements Iterator<Integer> {
+            final Iterator<Integer> values = strictInput(1, 3);
+            ObjIterator<Integer> merged;
+            boolean probed;
+            boolean pulled;
+
+            @Override
+            public boolean hasNext() {
+                if (!probed) {
+                    probed = true;
+                    merged.hasNext();
+                }
+
+                return values.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                if (!pulled) {
+                    pulled = true;
+                    merged.foreachRemaining(value -> {
+                    });
+                }
+
+                return values.next();
+            }
+        }
+
+        final RecursiveSource source = new RecursiveSource();
+        final ObjIterator<Integer> merged = Iterators.mergeSorted(source, strictInput(2, 4));
+        source.merged = merged;
+
+        assertThrows(IllegalStateException.class, merged::hasNext);
+        assertThrows(IllegalStateException.class, () -> merged.forEachRemaining(value -> {
+        }));
+        assertEquals(List.of(1, 2, 3, 4), merged.toList());
+    }
+
+    @Test
+    public void mergeDoesNotProbeExhaustedInputsWhileDrainingOtherSources() {
+        final BiFunction<Integer, Integer, MergeResult> minFirst = (a, b) -> a <= b ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+        final List<Integer> expected = List.of(1, 2, 3, 4, 5);
+
+        for (final ObjIterator<Integer> merged : List.of(Iterators.merge(strictInput(1), strictInput(2, 3, 4, 5), minFirst),
+                Iterators.mergeSorted(strictInput(1, 2, 3, 4, 5), strictInput()),
+                Iterators.merge(List.of(strictInput(), strictInput(1, 3, 4, 5), strictInput(2), strictInput()), minFirst))) {
+            assertEquals(1, merged.next());
+            final List<Integer> output = new ArrayList<>(List.of(1));
+            merged.forEachRemaining(output::add);
+            assertEquals(expected, output);
+            assertFalse(merged.hasNext());
+            assertFalse(merged.hasNext());
+            assertThrows(NoSuchElementException.class, merged::next);
+        }
+    }
+
+    @Test
+    public void mergeRetriesTheUpperNodeWithoutRepeatingEarlierSelections() {
+        final List<String> interactions = new ArrayList<>();
+        final Iterator<Integer> third = new Iterator<>() {
+            private final Iterator<Integer> iter = List.of(3, 6).iterator();
+            private boolean failedProbe;
+            private boolean failedRead;
+
+            @Override
+            public boolean hasNext() {
+                if (!failedProbe) {
+                    failedProbe = true;
+                    throw new IllegalStateException("lookup");
+                }
+
+                return iter.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                if (!failedRead) {
+                    failedRead = true;
+                    throw new IllegalStateException("read");
+                }
+
+                return iter.next();
+            }
+        };
+        final ObjIterator<Integer> merged = Iterators.merge(List.of(strictInput(1, 4), strictInput(2, 5), third), (left, right) -> {
+            interactions.add(left + "/" + right);
+            if (interactions.size() == 2) {
+                throw new IllegalArgumentException("selection");
+            }
+
+            return left < right ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+        });
+
+        assertEquals(List.of(), interactions);
+        assertEquals("lookup", assertThrows(IllegalStateException.class, merged::next).getMessage());
+        assertEquals("read", assertThrows(IllegalStateException.class, merged::next).getMessage());
+        assertThrows(IllegalArgumentException.class, merged::next);
+
+        final List<Integer> result = new ArrayList<>();
+        assertThrows(IllegalStateException.class, () -> merged.forEachRemaining(value -> {
+            result.add(value);
+            if (value == 2) {
+                throw new IllegalStateException("callback");
+            }
+        }));
+
+        merged.foreachRemaining(result::add);
+        assertEquals(List.of(1, 2, 3, 4, 5, 6), result);
+        assertEquals(List.of("1/2", "1/3", "1/3", "4/2", "2/3", "4/5", "4/3", "4/6", "5/6"), interactions);
+    }
+
+    @Test
+    public void bothMergesRetryFailedComparisonsAndResumeAfterFailedCallbacks() {
+        for (final boolean sorted : new boolean[] { false, true }) {
+            final List<String> comparisons = new ArrayList<>();
+            final Comparator<Integer> comparator = (left, right) -> {
+                comparisons.add(left + "/" + right);
+                if (comparisons.size() == 1) {
+                    throw new IllegalArgumentException("failed comparison");
+                }
+
+                return Comparator.nullsFirst(Integer::compareTo).compare(left, right);
+            };
+            final Iterator<Integer> left = Arrays.asList(null, 2, 4).iterator();
+            final Iterator<Integer> right = Arrays.asList(1, 3).iterator();
+            final ObjIterator<Integer> merged = sorted ? Iterators.mergeSorted(left, right, comparator)
+                    : Iterators.merge(left, right, MergeResult.minFirst(comparator));
+
+            assertThrows(IllegalArgumentException.class, merged::next);
+            final List<Integer> output = new ArrayList<>();
+            assertThrows(IllegalStateException.class, () -> merged.forEachRemaining(value -> {
+                output.add(value);
+                if (output.size() == 2) {
+                    throw new IllegalStateException("failed callback");
+                }
+            }));
+
+            merged.foreachRemaining(output::add);
+            assertEquals(Arrays.asList(null, 1, 2, 3, 4), output);
+            assertEquals(Arrays.asList("null/1", "null/1", "2/1", "2/3", "4/3"), comparisons);
+            assertThrows(NoSuchElementException.class, merged::next);
+        }
+    }
 
     // merge
 

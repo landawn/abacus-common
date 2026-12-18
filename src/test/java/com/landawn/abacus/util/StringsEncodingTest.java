@@ -1,10 +1,8 @@
 package com.landawn.abacus.util;
 
-import static com.landawn.abacus.util.Strings.base64Encode;
 import static com.landawn.abacus.util.Strings.base64EncodeString;
 import static com.landawn.abacus.util.Strings.isBase64;
 import static com.landawn.abacus.util.Strings.isBase64Alphabet;
-import static com.landawn.abacus.util.Strings.substring;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;

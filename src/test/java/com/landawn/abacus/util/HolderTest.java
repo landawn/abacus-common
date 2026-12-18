@@ -19,6 +19,15 @@ import com.landawn.abacus.util.u.Optional;
 public class HolderTest extends TestBase {
 
     @Test
+    public void directSelfReferenceIsPrintable() {
+        final Holder<Object> holder = new Holder<>();
+        holder.setValue(holder);
+        assertEquals("Holder[(this Holder)]", holder.toString());
+        holder.setValue("changed");
+        assertEquals("Holder[changed]", holder.toString());
+    }
+
+    @Test
     public void testOfAndValue() {
         Holder<String> holder = Holder.of("test");
         assertEquals("test", holder.value());

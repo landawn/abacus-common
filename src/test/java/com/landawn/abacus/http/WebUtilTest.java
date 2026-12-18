@@ -21,6 +21,35 @@ import com.landawn.abacus.TestBase;
 public class WebUtilTest extends TestBase {
 
     @Test
+    public void longEscapedRunsArePreservedAcrossArguments() {
+        final String body = "'a\"$b\\`c'".repeat(4096);
+        for (final char quotation : new char[] { '\'', '"' }) {
+            final String command = WebUtil.buildCurl(HttpMethod.POST, "https://example.test/", Map.of("X-Name", "a'b"), body, "text/plain", quotation);
+            final String text = quotation == '\'' ? body.replace("'", "'\\''")
+                    : body.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("`", "\\`");
+            assertTrue(command.contains(" --data-raw " + quotation + text + quotation));
+        }
+    }
+
+    @Test
+    public void testCurlDiagnosticsDoNotRepeatRequestValues() {
+        for (final String command : List.of("curl -u user:private-value https://example.test/", "curl --user=user:private-value https://example.test/",
+                "curl -H 'Authorization: Bearer private-value'", "curl https://example.test/?key=private-value https://example.test/",
+                "curl https://example.test/ --header=:private-value", "curl https://example.test/ -d@private-value")) {
+            assertFalse(assertThrows(IllegalArgumentException.class, () -> WebUtil.curlToHttpRequestCode(command)).getMessage().contains("private-value"));
+            assertFalse(assertThrows(IllegalArgumentException.class, () -> WebUtil.curlToOkHttpRequestCode(command)).getMessage().contains("private-value"));
+        }
+    }
+
+    @Test
+    public void testCurlArgumentsAreNotReinterpretedByCurl() {
+        final String command = WebUtil.buildCurl(HttpMethod.GET, "--verbose", null, null, null, '\'');
+        assertTrue(command.contains("--url '--verbose'"), command);
+        assertThrows(IllegalArgumentException.class,
+                () -> WebUtil.buildCurl(HttpMethod.GET, "https://example.test/", Map.of("@headers", "x"), null, null, '"'));
+    }
+
+    @Test
     public void testCurlConvertersRejectFileAndStdinDataArguments() {
         for (final String value : new String[] { "@", "@-", "@payload.txt", "@caf\u00e9\u4e2d.txt" }) {
             for (final String option : new String[] { "-d ", "-d", "--data ", "--data=", "--data-ascii ", "--data-ascii=" }) {

@@ -245,22 +245,88 @@ class UtilIteratorSeqPerformanceFixes20261007Test extends TestBase {
         };
     }
 
-    private static void assertConsumedSlotsEmpty(final Object iter) throws Exception {
-        for (final String suffix : List.of("A", "B")) {
-            final Field flag = iter.getClass().getDeclaredField("hasNext" + suffix);
-            final Field slot = iter.getClass().getDeclaredField("next" + suffix);
-            flag.setAccessible(true);
-            slot.setAccessible(true);
-            final Object flags = flag.get(iter);
-            if (flags instanceof boolean[] present) {
-                final Object[] values = (Object[]) slot.get(iter);
-                for (int i = 0; i < present.length; i++) {
-                    if (!present[i]) {
-                        assertNull(values[i], "consumed " + suffix + " slot " + i);
+    @Test
+    void drainedMergesReleaseTheirSourcesAndAllPendingHeads() throws Exception {
+        for (final int count : new int[] { 2, 3, 4, 5, 32 }) {
+            final List<Iterator<Integer>> inputs = new ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                inputs.add(Arrays.asList(i, null, i + 1).iterator());
+            }
+
+            final ObjIterator<Integer> merged = Iterators.merge(inputs, (a, b) -> MergeResult.TAKE_SECOND);
+            assertEquals(3 * count, merged.toList().size());
+            assertFalse(merged.hasNext());
+            assertConsumedSlotsEmpty(merged);
+
+            int sourceFields = 0;
+            for (Class<?> type = merged.getClass(); type != null; type = type.getSuperclass()) {
+                for (final Field field : type.getDeclaredFields()) {
+                    if (Modifier.isStatic(field.getModifiers())) {
+                        continue;
+                    }
+
+                    field.setAccessible(true);
+                    if (Iterator.class.isAssignableFrom(field.getType())) {
+                        sourceFields++;
+                        assertNull(field.get(merged), field.getName());
+                    } else if (field.get(merged) instanceof Object[] slots) {
+                        if (slots instanceof Iterator[]) {
+                            sourceFields++;
+                        }
+                        for (final Object element : slots) {
+                            assertNull(element, field.getName());
+                        }
                     }
                 }
-            } else if (!((Boolean) flags)) {
-                assertNull(slot.get(iter), "consumed head " + suffix);
+            }
+            assertTrue(sourceFields > 0);
+        }
+    }
+
+    private static Field mergeField(final Object iter, final String name) throws NoSuchFieldException {
+        for (Class<?> type = iter.getClass(); type != null; type = type.getSuperclass()) {
+            for (final Field field : type.getDeclaredFields()) {
+                if (field.getName().equals(name)) {
+                    field.setAccessible(true);
+                    return field;
+                }
+            }
+        }
+
+        throw new NoSuchFieldException(name);
+    }
+
+    private static void assertConsumedSlotsEmpty(final Object iter) throws Exception {
+        for (final String suffix : List.of("A", "B")) {
+            final Field slot = mergeField(iter, "next" + suffix);
+
+            if (!slot.getType().isArray()) {
+                if (!mergeField(iter, "hasNext" + suffix).getBoolean(iter)) {
+                    assertNull(slot.get(iter), "consumed head " + suffix);
+                }
+                continue;
+            }
+
+            final Object[] values = (Object[]) slot.get(iter);
+            final boolean[] present;
+
+            if ("A".equals(suffix)) {
+                // Left heads now form a stack. Its links must point strictly down to earlier nodes.
+                final int[] previous = (int[]) mergeField(iter, "previousA").get(iter);
+                present = new boolean[values.length];
+                for (int i = mergeField(iter, "pendingA").getInt(iter); i >= 0; i = previous[i]) {
+                    assertTrue(previous[i] >= -1 && previous[i] < i);
+                    present[i] = true;
+                }
+            } else {
+                present = (boolean[]) mergeField(iter, "hasNextB").get(iter);
+            }
+
+            assertEquals(values.length, present.length);
+            for (int i = 0; i < present.length; i++) {
+                if (!present[i]) {
+                    assertNull(values[i], "consumed " + suffix + " slot " + i);
+                }
             }
         }
     }

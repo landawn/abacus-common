@@ -795,7 +795,7 @@ public class NReview20260924Test extends com.landawn.abacus.TestBase {
     // ------------------------------------------------------------------ C-231
 
     @Test
-    public void testC231_containsAnyOnTwoListsHashesTheProbedList() {
+    public void testC231_containsAnyOnOrdinaryListsAvoidsRepeatedScans() {
         final List<Integer> left = new ArrayList<>();
         final List<Integer> right = new ArrayList<>();
         for (int i = 0; i < 300; i++) {
@@ -805,9 +805,27 @@ public class NReview20260924Test extends com.landawn.abacus.TestBase {
             right.add(1000 + i);
         }
 
+        // Count equality checks on the element so that the larger list still uses ArrayList's own membership rule.
+        final AtomicInteger comparisons = new AtomicInteger();
+        final Object missing = new Object() {
+            @Override
+            public boolean equals(final Object value) {
+                comparisons.incrementAndGet();
+                return this == value;
+            }
+
+            @Override
+            public int hashCode() {
+                return -1;
+            }
+        };
+        assertFalse(N.containsAny(left, Collections.nCopies(right.size(), missing)));
+        assertTrue(comparisons.get() <= right.size(), "ordinary lists must avoid a full scan for every value");
+
+        // A subclass can define its own membership rule, so its contains method has to be consulted.
         final CountingArrayList<Integer> probed = new CountingArrayList<>(left);
         assertFalse(N.containsAny(probed, right));
-        assertEquals(0, probed.containsCalls, "the probed list is hashed once, not scanned per element");
+        assertEquals(right.size(), probed.containsCalls);
         assertTrue(N.containsNone(probed, right));
 
         right.set(150, 42);

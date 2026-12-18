@@ -33,9 +33,6 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.poi.ExcelUtil;
-import com.landawn.abacus.util.stream.ByteStream;
-import com.landawn.abacus.util.stream.CharStream;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.u.OptionalChar;
 import com.landawn.abacus.util.u.OptionalDouble;
@@ -43,6 +40,9 @@ import com.landawn.abacus.util.u.OptionalFloat;
 import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
+import com.landawn.abacus.util.stream.ByteStream;
+import com.landawn.abacus.util.stream.CharStream;
+import com.landawn.abacus.util.stream.Stream;
 
 @Tag("unit")
 public class InstructionCoverageLiftMoreTest extends TestBase {

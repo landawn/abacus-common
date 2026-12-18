@@ -124,6 +124,11 @@ public @interface JsonXmlField {
      * <p>The special value {@code "long"} reads and writes epoch milliseconds. It is not valid for
      * {@code java.time.LocalDate} or {@code java.time.LocalTime}, which do not identify an instant.</p>
      *
+     * <p>On a {@code String} field, a valid pattern leaves the text unchanged. On a
+     * {@code long} or {@code Long} field the value remains decimal text. Neither case
+     * converts the value to a date. These field-level settings take precedence over a
+     * class-level date or number format.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * @JsonXmlField(dateFormat = "yyyy-MM-dd HH:mm:ss")
@@ -142,11 +147,13 @@ public @interface JsonXmlField {
     /**
      * Specifies the time zone for date/time field serialization and deserialization.
      *
-     * <p>The ID is trimmed and resolved with {@link java.util.TimeZone#getTimeZone(String)} when the bean
-     * is first introspected. <b>An unrecognised ID (a typo such as {@code "America/New York"} or
-     * {@code "UTC+1"}) is not rejected - it silently resolves to GMT</b>, shifting every formatted instant
-     * without an error; region IDs ({@code "Europe/Paris"}), {@code "UTC"}, {@code "GMT"} and custom
-     * offsets in the form {@code "GMT+02:00"} are accepted. An empty string selects the JVM default zone.</p>
+     * <p>The parser trims the ID and resolves it with {@link java.util.TimeZone#getTimeZone(String)}
+     * when it first inspects the bean. Use a region ID such as {@code "Europe/Paris"},
+     * {@code "UTC"}, {@code "GMT"} or an offset such as {@code "GMT+02:00"}. An unknown ID
+     * such as {@code "America/New York"} or {@code "UTC+1"} silently selects GMT.</p>
+     *
+     * <p>An empty ID defers to the field's Jackson time zone, then {@link JsonXmlConfig#timeZone()},
+     * then the JVM default in effect when the parser builds the bean metadata.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <ul>
@@ -154,7 +161,7 @@ public @interface JsonXmlField {
      *   <li>{@code @JsonXmlField(timeZone = "America/New_York")}</li>
      * </ul>
      *
-     * @return the time zone ID (e.g., {@code "UTC"}, {@code "America/New_York"}), or an empty string for the system default
+     * @return the time zone ID or an empty string to inherit the configured zone
      * @see java.util.TimeZone#getTimeZone(String)
      */
     String timeZone() default "";
@@ -217,7 +224,7 @@ public @interface JsonXmlField {
      * drop a property from input as well, configure the parser with
      * {@code DeserializationConfig.setIgnoredPropNames(Class, Set)}; {@link Transient @Transient} and the
      * {@code transient} modifier are output-only too and do not block input.
-     * To write a property but never read it, use {@link #direction()} {@code = Direction.SERIALIZE_ONLY}
+     * To write a property while preventing assignment from input, use {@link #direction()} {@code = Direction.SERIALIZE_ONLY}
      * instead; combining {@code ignore = true} with a non-default {@link #direction()} is rejected with an
      * {@code IllegalArgumentException} when the bean is first introspected.</p>
      *
@@ -240,8 +247,11 @@ public @interface JsonXmlField {
 
     /**
      * Indicates whether the field value should be written as a JSON payload.
-     * In JSON output, a character-sequence value is inserted directly without additional
-     * quoting or escaping; it must already contain valid JSON. Other values are serialized as JSON.
+     * In JSON output, character sequences and other scalar values use their text form
+     * without additional quoting or escaping. This also applies to a scalar inside a
+     * holder or optional. The text must already contain valid JSON. Structured values,
+     * including tuples, entries and wrapped containers, keep their delimiters and
+     * share the enclosing path when circular-reference handling is enabled.
      *
      * <p>In XML output, the property value is first serialized as JSON, then embedded as
      * element text. XML markup characters are entity-escaped, and characters forbidden in
@@ -277,7 +287,7 @@ public @interface JsonXmlField {
      * <pre>{@code
      * public class User {
      *     @JsonXmlField(direction = Direction.SERIALIZE_ONLY)
-     *     private String displayName;  // field is written to JSON but not read from it
+     *     private String displayName;  // serialization includes it, input cannot overwrite it
      *
      *     @JsonXmlField(direction = Direction.DESERIALIZE_ONLY)
      *     private String tempPassword;  // field is read from JSON but not written to it
@@ -318,7 +328,8 @@ public @interface JsonXmlField {
 
         /**
          * The field is only included during serialization (object to JSON/XML).
-         * During deserialization (JSON/XML to object), this field will be ignored.
+         * During deserialization the parser never assigns the incoming value to this property.
+         * The parser may still read, validate or convert that value, so malformed input can cause a parsing error.
          *
          * <p>Use this for:</p>
          * <ul>

@@ -28,6 +28,7 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Base64.Decoder;
@@ -37,6 +38,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
@@ -52,75 +54,19 @@ import javax.lang.model.SourceVersion;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.u.Optional;
-import com.landawn.abacus.util.function.IntBiFunction;
+import com.landawn.abacus.util.function.ObjIntFunction;
+import com.landawn.abacus.util.function.ObjIntPredicate;
 import com.landawn.abacus.util.stream.IntStream;
 
 /**
  * Utility methods for common string operations, including validation, transformation, searching,
  * parsing, encoding, joining, and splitting.
  *
- * <p>The {@code Strings} class is designed as a final utility class that provides a comprehensive
- * string manipulation API covering validation, transformation, searching, parsing, encoding, and
- * formatting operations. It is a single facade <b>by design</b> (won't-fix): do not split it into
- * smaller types. Null handling and argument validation vary by operation and are documented
- * on each method. Callers remain responsible for coordinating mutable arguments such as arrays,
- * iterators, collections, callbacks, and random-number generators.</p>
- *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Null-Aware Operations:</b> Many methods define useful behavior for {@code null} inputs</li>
- *   <li><b>Broad Coverage:</b> String operations ranging from basic predicates to encoding helpers</li>
- *   <li><b>Implementation Variety:</b> Direct scans, pre-sized buffers, and specialized paths where useful</li>
- *   <li><b>Unicode Support:</b> Code-point, display-width, and normalization helpers where documented</li>
- *   <li><b>Encoding Support:</b> Base64, URL encoding, and character set conversions</li>
- *   <li><b>Pattern Matching:</b> Integration with {@link RegExUtil} for regular-expression operations</li>
- *   <li><b>Validation and Recognition:</b> Email, identifier, and Base64 checks plus URL recognition prefilters</li>
- *   <li><b>Case Operations:</b> Comprehensive case conversion and comparison utilities</li>
- * </ul>
- *
- * <p><b>Core Functional Categories:</b></p>
- * <ul>
- *   <li><b>Validation:</b> isEmpty, isBlank, isValidEmailAddress, isValidJavaIdentifier, isBase64</li>
- *   <li><b>Transformation:</b> reverse, abbreviate, capitalize, uncapitalize, swapCase</li>
- *   <li><b>Case Operations:</b> toUpperCase, toLowerCase, toCamelCase, toSnakeCase, toUpperCamelCase</li>
- *   <li><b>Padding:</b> padStart, padEnd, center with character or string padding</li>
- *   <li><b>Trimming:</b> trim, strip, trimToNull, stripToNull with whitespace handling</li>
- *   <li><b>Searching:</b> indexOf, lastIndexOf, contains, startsWith, endsWith</li>
- *   <li><b>Replacement:</b> literal replace, replaceAll, and replaceFirst operations</li>
- *   <li><b>Comparison:</b> equals, equalsIgnoreCase, compareIgnoreCase</li>
- *   <li><b>Encoding:</b> standard, URL-safe, and MIME Base64 string/byte helpers; {@code encodeUrlQuery} URL-query
- *       encoding; strict and lenient URL-query parsing to maps, multimaps, and beans</li>
- *   <li><b>Joining/Splitting:</b> join and split with literal delimiters; {@code splitOnWhitespace} for whitespace</li>
- *   <li><b>Extraction:</b> findFirstInteger, findFirstDouble, findFirstEmailAddress, findAllEmailAddresses</li>
- * </ul>
- *
- * <p><b>Design Philosophy:</b></p>
- * <ul>
- *   <li><b>Null Contracts:</b> Many methods return {@code null}, empty strings, or defaults for
- *       {@code null} input; methods with required arguments reject them as documented</li>
- *   <li><b>Empty over Null:</b> Methods prefer returning empty strings over {@code null} when appropriate</li>
- *   <li><b>Explicit Validation:</b> Invalid lengths, display widths, ranges, encodings, numbers, and required
- *       arguments can cause the exceptions documented by the corresponding method</li>
- *   <li><b>Method-Specific Contracts:</b> Null, empty-input, range, and exception behavior is documented per overload</li>
- *   <li><b>Collaborator arguments:</b> Overloads that take a required collaborator such as a
- *       {@link Charset}, {@link Locale}, {@link Random}, target {@link Class}, {@link java.util.function.Function},
- *       {@link java.util.function.Supplier}, or {@link java.util.function.IntUnaryOperator} document whether that
- *       collaborator is validated always or only when the primary input is processed. Two common patterns appear:
- *       <ul>
- *         <li><b>Primary-first:</b> a {@code null}/empty (or otherwise no-op) primary input returns before the
- *             collaborator is touched (for example {@code toLowerCase(str, locale)} and
- *             {@code base64EncodeString(str, charset)})</li>
- *         <li><b>Collaborator-first:</b> the collaborator is validated even when the primary input would otherwise
- *             short-circuit (for example {@code mapWords}, {@code capitalizeWords}, {@code capitalizeWordsFully},
- *             {@code reverseDelimited(String, String)}, {@code parseUrlQuery(..., Class)}, all
- *             {@code defaultIfNull}/{@code defaultIfEmpty}/{@code defaultIfBlank} overloads (both the default-value
- *             and the {@code Supplier} forms: a {@code null} supplier is rejected even when {@code str} would be
- *             returned as is), {@code split} overloads with a required delimiter or maximum, and computed-boundary
- *             substring methods that take an {@code IntUnaryOperator})</li>
- *       </ul>
- *       Optional collaborators that accept {@code null} as a default (commonly {@code null} {@code Charset} → UTF-8
- *       for URL encode/decode) are documented on the method itself.</li>
- * </ul>
+ * <p>Each overload documents how it handles null, empty inputs and required arguments.
+ * For example, {@code toLowerCase(str, locale)} returns an empty string unchanged before
+ * inspecting the locale. In contrast, {@code defaultIfEmpty(str, supplier)} requires a
+ * supplier even when {@code str} is nonempty. Callers must coordinate access to mutable
+ * arguments such as arrays, collections and iterators.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -233,49 +179,6 @@ import com.landawn.abacus.util.stream.IntStream;
  * open source projects under the Apache License 2.0. Methods from these libraries may have been
  * modified for consistency, performance optimization, and null-safety enhancement.</p>
  *
- * <p><b>{@code Strings} (Abacus) vs. {@code StringUtils} (Apache Commons Lang):</b> {@code Strings} is adapted
- * from {@code StringUtils} and keeps the familiar, null-safe core, with a few deliberate differences:</p>
- * <table>
- *   <caption>{@code Strings} (Abacus) compared with Apache Commons Lang {@code StringUtils}</caption>
- *   <tr>
- *     <th>Aspect</th>
- *     <th>{@code Strings} (Abacus)</th>
- *     <th>{@code StringUtils} (Commons Lang)</th>
- *   </tr>
- *   <tr>
- *     <td>Origin</td>
- *     <td>adapted from {@code StringUtils} (and Guava), tuned for consistency and null-safety</td>
- *     <td>the original third-party utility</td>
- *   </tr>
- *   <tr>
- *     <td>Dependency</td>
- *     <td>bundled in this library — no extra dependency</td>
- *     <td>requires {@code org.apache.commons:commons-lang3}</td>
- *   </tr>
- *   <tr>
- *     <td>Core predicates</td>
- *     <td>{@link #isEmpty(CharSequence) isEmpty} / {@link #isBlank(CharSequence) isBlank} / {@code isNotEmpty} /
- *         {@code isNotBlank} — same null-safe semantics</td>
- *     <td>same names and semantics</td>
- *   </tr>
- *   <tr>
- *     <td>{@code null} handling</td>
- *     <td>null-safe; explicit {@link #nullToEmpty(String) nullToEmpty} converter; consult each method for its {@code null} contract</td>
- *     <td>generally null-in &rarr; null/empty-out per method</td>
- *   </tr>
- *   <tr>
- *     <td>Ecosystem</td>
- *     <td>integrates with {@link Joiner}, {@link Splitter}, {@link com.landawn.abacus.util.RegExUtil RegExUtil}, {@link N}</td>
- *     <td>standalone</td>
- *   </tr>
- *   <tr>
- *     <td>Extras</td>
- *     <td>adds e.g. Base64 ({@link #base64Encode(byte[]) base64Encode}), {@link #uuid() uuid}, and rich
- *         {@code split}/{@code substring} families</td>
- *     <td>focused on the classic string helpers</td>
- *   </tr>
- * </table>
- *
  * <p><b>Null / empty input contract (quick reference):</b> the table below summarizes what each method
  * (or method family) returns when its primary {@code String}/{@code CharSequence} argument is {@code null}
  * or {@code ""} (the empty string). Multi-argument predicates ({@code isAllEmpty}, {@code isAnyBlank}, ...)
@@ -298,7 +201,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *     <tr><td>{@code isJavaKeyword}, {@code isValidJavaIdentifier}, {@code isValidJavaTypeIdentifier}, {@code isValidEmailAddress}, {@code isValidUrl}, {@code isValidHttpUrl}, {@code isWrappedWith}</td><td>{@code false}</td><td>{@code false}</td></tr>
  *     <tr><td>{@code isBase64(String)}, {@code isBase64Url(String)}, {@code isBase64Mime(String)}</td><td>{@code false}</td><td>{@code true}</td></tr>
  *     <tr><td colspan="3"><b>Character-class predicates</b></td></tr>
- *     <tr><td>{@code isAlpha}, {@code isAlphanumeric}, {@code isNumeric}, {@code isAsciiAlpha}, {@code isAsciiAlphanumeric}, {@code isAsciiNumeric}, {@code isAsciiPrintable}, {@code isAlphaSpace}, {@code isAlphanumericSpace}, {@code isNumericSpace}, {@code isAsciiAlphaSpace}, {@code isAsciiAlphanumericSpace}, {@code isWhitespace}, {@code isMixedCase}, {@code isAsciiInteger}, {@code isInteger}, {@code containsWhitespace}</td><td>{@code false}</td><td>{@code false} (&#9888;&#65039; Apache Commons Lang returns {@code true} for empty input for {@code isAsciiPrintable}, {@code isAlphaSpace}, {@code isAlphanumericSpace}, {@code isNumericSpace}, and {@code isWhitespace}; it has no {@code isAsciiAlphaSpace}/{@code isAsciiAlphanumericSpace} equivalent)</td></tr>
+ *     <tr><td>{@code isAlpha}, {@code isAlphanumeric}, {@code isNumeric}, {@code isAsciiAlpha}, {@code isAsciiAlphanumeric}, {@code isAsciiNumeric}, {@code isAsciiPrintable}, {@code isAlphaSpace}, {@code isAlphanumericSpace}, {@code isNumericSpace}, {@code isAsciiAlphaSpace}, {@code isAsciiAlphanumericSpace}, {@code isWhitespace}, {@code isMixedCase}, {@code isAsciiInteger}, {@code isInteger}, {@code containsWhitespace}, {@code containsUnpairedSurrogate}</td><td>{@code false}</td><td>{@code false} (&#9888;&#65039; Apache Commons Lang returns {@code true} for empty input for {@code isAsciiPrintable}, {@code isAlphaSpace}, {@code isAlphanumericSpace}, {@code isNumericSpace}, and {@code isWhitespace}; it has no {@code isAsciiAlphaSpace}/{@code isAsciiAlphanumericSpace} equivalent)</td></tr>
  *     <tr><td>{@code isAllLowerCase}, {@code isAllUpperCase}</td><td>{@code false}</td><td>{@code true} (vacuously true &mdash; an empty sequence has no code point that is not lowercase/uppercase &mdash; matching {@code isAllEmpty()}/{@code isAllBlank()} with no arguments; &#9888;&#65039; Apache Commons Lang returns {@code false} for empty input, and so do the other character-class predicates above)</td></tr>
  *     <tr><td colspan="3"><b>Null / empty converters</b></td></tr>
  *     <tr><td>{@code nullToEmpty}, {@code blankToEmpty}, {@code trimToEmpty}, {@code stripToEmpty}</td><td>{@code ""}</td><td>{@code ""}</td></tr>
@@ -461,122 +364,6 @@ import com.landawn.abacus.util.stream.IntStream;
  *   </tbody>
  * </table>
  *
- * <p><b>Cross-library behavior differences (quick reference):</b> a number of methods deliberately differ from the
- * equivalent helper in the JDK ({@code java.lang.String}/{@code Integer}/...), Apache Commons Lang
- * ({@code StringUtils}/{@code NumberUtils}), and Guava ({@code com.google.common.base.Strings} and the primitive
- * {@code Ints}/{@code Longs}/... helpers) &mdash; usually to be {@code null}-safe or more internally consistent. The table
- * below lists the notable cases; every cell whose behavior diverges is flagged with &#9888;&#65039;, and
- * "&mdash;" marks a library that has no direct equivalent. The {@code Strings} (Abacus) behavior is summarized in the
- * leftmost column and detailed in the tables above.</p>
- * <table>
- *   <caption>How selected {@code Strings} methods differ from JDK / Apache Commons Lang / Guava</caption>
- *   <thead>
- *     <tr><th>Method ({@code Strings} behavior)</th><th>JDK ({@code java.lang})</th><th>Apache Commons Lang</th><th>Guava</th></tr>
- *   </thead>
- *   <tbody>
- *     <tr>
- *       <td>{@code substring(str, beginIndex[, endIndex])} with a negative begin or end index &mdash; {@code Strings} returns {@code null}</td>
- *       <td>{@code String.substring} &#9888;&#65039; throws {@code StringIndexOutOfBoundsException}</td>
- *       <td>{@code StringUtils.substring} &#9888;&#65039; negative start/end count back from the end (e.g. {@code substring("abc", -2)} &rarr; {@code "bc"}, {@code substring("abc", 0, -1)} &rarr; {@code "ab"})</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code split} / {@code splitPreserveAllTokens} with {@code null} or {@code ""} &mdash; {@code Strings} returns {@code []} for {@code split(null/"")} and {@code splitPreserveAllTokens(null)}, but {@code [""]} for {@code splitPreserveAllTokens("")}</td>
- *       <td>{@code String.split} &#9888;&#65039; {@code null} &rarr; {@code NullPointerException}; {@code "".split(",")} &rarr; {@code [""]}</td>
- *       <td>&#9888;&#65039; {@code StringUtils.split(null)} and {@code splitPreserveAllTokens(null)} return {@code null}; {@code splitPreserveAllTokens("")} returns {@code []}</td>
- *       <td>{@code Splitter} &#9888;&#65039; {@code null} input &rarr; {@code NullPointerException}; empty input yields {@code [""]} unless configured to omit empty strings</td>
- *     </tr>
- *     <tr>
- *       <td>{@code split}/{@code splitPreserveAllTokens} with a {@code null} or {@code ""} delimiter &mdash; {@code Strings} throws {@code IllegalArgumentException}; use {@link #splitOnWhitespace(String)}</td>
- *       <td>{@code String.split("")} &#9888;&#65039; character-wise ({@code "abc"} &rarr; {@code ["a","b","c"]})</td>
- *       <td>{@code StringUtils.split(str, null)} &#9888;&#65039; whitespace split, omit empties</td>
- *       <td>{@code Splitter.on("")} throws {@code IllegalArgumentException} (same as {@code Strings})</td>
- *     </tr>
- *     <tr>
- *       <td>{@code indexOfAnyBut(str, [fromIndex,] chars...)} with a {@code null} or empty exclusion set &mdash; {@code Strings} treats no character as excluded and returns {@code 0} (or the clamped {@code fromIndex}) for a non-empty {@code str}</td>
- *       <td>&mdash;</td>
- *       <td>&#9888;&#65039; {@code StringUtils.indexOfAnyBut(str, (char[]) null / new char[0])} returns {@code -1}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code abbreviate(str, "", [offset,] maxLength)} (empty marker) with a non-empty {@code str} and {@code maxLength <= 0} &mdash; {@code Strings} throws {@code IllegalArgumentException}</td>
- *       <td>&mdash;</td>
- *       <td>&#9888;&#65039; up to 3.20.0, {@code StringUtils.abbreviate(str, "", [offset,] maxWidth)} returns {@code str} unchanged for
- *           {@code maxWidth <= 0}; since 3.21.0 it throws {@code IllegalArgumentException} as well</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code getBytes}/{@code getBytesUtf8} with {@code null} input &mdash; {@code Strings} returns {@code null}</td>
- *       <td>{@code String.getBytes} &#9888;&#65039; throws {@code NullPointerException} on a {@code null} receiver</td>
- *       <td>{@code StringUtils.getBytes} &#9888;&#65039; returns an empty {@code byte[]}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code isAllLowerCase} / {@code isAllUpperCase} &mdash; {@code Strings} returns {@code false} for {@code null} but {@code true} for {@code ""}</td>
- *       <td>&mdash;</td>
- *       <td>&#9888;&#65039; {@code StringUtils.isAllLowerCase}/{@code isAllUpperCase} return {@code false} for {@code ""} as well as for {@code null}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code isAsciiPrintable}/{@code isAlphaSpace}/{@code isAlphanumericSpace}/{@code isNumericSpace}/{@code isWhitespace} with {@code ""} input &mdash; {@code Strings} returns {@code false}</td>
- *       <td>&mdash;</td>
- *       <td>&#9888;&#65039; returns {@code true}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code padStart}/{@code padEnd}/{@code center} (and display-width pad) with {@code null} input &mdash; {@code Strings} treats {@code null} as {@code ""} and then pads</td>
- *       <td>&mdash;</td>
- *       <td>&#9888;&#65039; {@code StringUtils.leftPad}/{@code rightPad}/{@code center} return {@code null}</td>
- *       <td>&#9888;&#65039; {@code Strings.padStart}/{@code padEnd} throw {@code NullPointerException} for {@code null} input</td>
- *     </tr>
- *     <tr>
- *       <td>{@code appendIfMissing}/{@code prependIfMissing}/{@code wrap}/{@code wrapIfMissing} with {@code null} input &mdash; {@code Strings} returns {@code null}</td>
- *       <td>&mdash;</td>
- *       <td>Apache Commons Lang returns {@code null}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code replaceRange} with {@code null} input &mdash; {@code Strings} returns {@code null} (a valid empty range is still required)</td>
- *       <td>&mdash;</td>
- *       <td>{@code StringUtils.overlay(null, *, *, *)} returns {@code null}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code substringBefore}/{@code substringAfter}/{@code substringBeforeLast}/{@code substringAfterLast} with {@code ""} input and a non-empty delimiter &mdash; {@code Strings} returns {@code null}</td>
- *       <td>&mdash;</td>
- *       <td>&#9888;&#65039; returns {@code ""} (empty input &rarr; empty output)</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code commonPrefix}/{@code commonSuffix} with {@code null} input (or a {@code null} element) &mdash; {@code Strings} returns {@code null}</td>
- *       <td>&mdash;</td>
- *       <td>&#9888;&#65039; {@code StringUtils.getCommonPrefix(String...)} returns {@code ""} for {@code null} (array-based API)</td>
- *       <td>{@code Strings.commonPrefix}/{@code commonSuffix} &#9888;&#65039; throw {@code NullPointerException} for {@code null}</td>
- *     </tr>
- *     <tr>
- *       <td>{@code startsWith}/{@code endsWith} with both arguments {@code null} &mdash; {@code Strings} returns {@code false}</td>
- *       <td>{@code String.startsWith}/{@code endsWith} &#9888;&#65039; throw {@code NullPointerException} on a {@code null} receiver</td>
- *       <td>&#9888;&#65039; Apache Commons Lang returns {@code true}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code containsOnly} with {@code null} input &mdash; {@code Strings} returns {@code false}</td>
- *       <td>&mdash;</td>
- *       <td>{@code StringUtils.containsOnly(null, *)} returns {@code false}</td>
- *       <td>&mdash;</td>
- *     </tr>
- *     <tr>
- *       <td>{@code lenientFormat(template, args)} &mdash; {@code Strings} substitutes {@code %s} placeholders left-to-right, appends any surplus args as {@code : [a, b]}, leaves missing placeholders literal, and tolerates argument-count mismatches ({@code null} template &rarr; {@code "null"})</td>
- *       <td>{@code String.format}/{@code MessageFormat} use richer, incompatible placeholder syntax and different validation/error behavior ({@code null} template &rarr; {@code NullPointerException})</td>
- *       <td>&mdash;</td>
- *       <td>Guava's {@code lenientFormat}: mostly the same, with two differences &mdash; surplus args are appended as
- *           {@code " [a, b]"} without {@code Strings}' colon separator, and an array argument is rendered by
- *           {@code String.valueOf} (its type-and-identity form) rather than by {@link N#deepToString(Object)},
- *           which renders the elements as {@code [a, b]}</td>
- *     </tr>
- *   </tbody>
- * </table>
- *
  * @see Joiner
  * @see Splitter
  * @see com.landawn.abacus.util.RegExUtil
@@ -697,16 +484,11 @@ public final class Strings {
      */
     static final String STR_FOR_EMPTY_ARRAY = "[]";
 
-    // INVARIANT: Splitter's configuration (omitEmptyStrings/trimResults/stripResults/limit) is mutable and its
-    // builder setters mutate in place, so these two shared instances must be fully configured here and never
-    // reconfigured afterwards. Each is a distinct object (Splitter.forLines() allocates a new one) and both are
-    // safely published by static-final freeze, so concurrent splitting is safe as long as that holds.
+    /** Selects Character.isWhitespace(char) in the shared character search and removal paths. */
+    private static final int MATCH_WHITESPACE = -1;
 
-    /** Cached {@code Splitter} that splits on line terminators. Configured once here; never reconfigure. */
-    private static final Splitter lineSplitter = Splitter.forLines();
-
-    /** Cached {@code Splitter} that splits on line terminators and omits empty strings. Configured once here; never reconfigure. */
-    private static final Splitter omitEmptyLinesLineSplitter = Splitter.forLines().omitEmptyStrings();
+    // Bound speculative allocations when removing runs from large strings.
+    private static final int LARGE_REMOVAL_LENGTH = 8192;
 
     /** Standard Base64 encoder instance. */
     private static final Encoder BASE64_ENCODER = java.util.Base64.getEncoder();
@@ -728,6 +510,13 @@ public final class Strings {
 
     /** Maximum speculative initial capacity for string builders; larger results grow on demand. */
     private static final int MAX_INITIAL_STRING_BUILDER_CAPACITY = 1024 * 1024;
+
+    // Short joins are cheaper in the ordinary loop than setting up repeated text segments.
+    private static final int MIN_REPEATED_JOIN_SIZE = 16;
+
+    // Avoid a membership index for short removal sets or just a few edge checks.
+    private static final int STRIP_INDEX_MIN_CHARS = 512;
+    private static final int STRIP_INDEX_SCANS = 64;
 
     private static final long MAX_LONGEST_COMMON_SUBSTRING_DP_WORK = 1_000_000_000L;
 
@@ -823,7 +612,7 @@ public final class Strings {
      * @param value the character array to be converted, may be {@code null}
      * @return a String representation of the character array. Returns {@code null} if {@code value} is {@code null}.
      * @see String#valueOf(char[])
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     @MayReturnNull
     public static String valueOf(final char[] value) {
@@ -837,7 +626,8 @@ public final class Strings {
      * {@link Character#isJavaIdentifierStart(int)}; every subsequent code point must be accepted by
      * {@link Character#isJavaIdentifierPart(int)}. This includes the full set of letters, currency symbols,
      * connecting punctuation, combining marks, digits, and identifier-ignorable characters defined by those
-     * methods. Java keywords and the literals {@code true}, {@code false}, and {@code null} are rejected.</p>
+     * methods. Java keywords and the literals {@code true}, {@code false}, and {@code null} are rejected
+     * after removing {@linkplain Character#isIdentifierIgnorable(int) identifier-ignorable characters}.</p>
      *
      * <p>This checks JLS §3.8 identifier characters and excludes reserved keywords and literals.
      * The five restricted type identifiers
@@ -899,26 +689,45 @@ public final class Strings {
      * @see <a href="https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.8">Java Language Specification - Identifiers</a>
      */
     public static boolean isValidJavaIdentifier(final CharSequence charSequence) {
-        if (isEmpty(charSequence) || SourceVersion.isKeyword(charSequence)) {
-            return false;
+        return isValidJavaIdentifier(charSequence, false);
+    }
+
+    private static boolean isValidJavaIdentifier(final CharSequence charSequence, final boolean typeName) {
+        final CharSequence name = javaIdentifierSpelling(charSequence, true);
+        return name != null && !SourceVersion.isKeyword(name) && !(typeName && isRestrictedIdentifier(name));
+    }
+
+    // Source generators need javac's spelling for duplicate and shadowing checks.
+    // Keep the single String instance when there is nothing to remove.
+    static String javaIdentifierSpelling(final String identifier) {
+        return isEmpty(identifier) ? identifier : javaIdentifierSpelling(identifier, false).toString();
+    }
+
+    private static CharSequence javaIdentifierSpelling(final CharSequence identifier, final boolean validate) {
+        if (isEmpty(identifier)) {
+            return null;
         }
 
-        final int len = charSequence.length();
-        int codePoint = Character.codePointAt(charSequence, 0);
+        final int len = identifier.length();
+        StringBuilder spelling = null;
+        int segmentStart = 0;
+        for (int i = 0, codePoint; i < len; i += Character.charCount(codePoint)) {
+            codePoint = Character.codePointAt(identifier, i);
 
-        if (!Character.isJavaIdentifierStart(codePoint)) {
-            return false;
-        }
+            if (validate && !(i == 0 ? Character.isJavaIdentifierStart(codePoint) : Character.isJavaIdentifierPart(codePoint))) {
+                return null;
+            }
 
-        for (int i = Character.charCount(codePoint); i < len; i += Character.charCount(codePoint)) {
-            codePoint = Character.codePointAt(charSequence, i);
-
-            if (!Character.isJavaIdentifierPart(codePoint)) {
-                return false;
+            if (Character.isIdentifierIgnorable(codePoint)) {
+                if (spelling == null) {
+                    spelling = new StringBuilder();
+                }
+                spelling.append(identifier, segmentStart, i);
+                segmentStart = i + Character.charCount(codePoint);
             }
         }
 
-        return true;
+        return spelling == null ? identifier : spelling.append(identifier, segmentStart, len).toString();
     }
 
     /**
@@ -931,9 +740,8 @@ public final class Strings {
      * contextual rather than reserved keywords ({@code int var = 1;} is legal), but none can name a type ({@code class sealed {}}
      * does not compile on JDK 17+).</p>
      *
-     * <p>The five are a fixed list and are rejected on every JDK, even one older than 17 on which
-     * {@code sealed} and {@code permits} were still ordinary type names. The match is exact and
-     * case-sensitive, so {@code Record} and {@code record1} are accepted.</p>
+     * <p>The match is case-sensitive and ignores identifier-ignorable characters.
+     * Both {@code Record} and {@code record1} are accepted.</p>
      *
      * <p>The method returns {@code false} for {@code null} or empty input.</p>
      *
@@ -959,7 +767,7 @@ public final class Strings {
      * @see <a href="https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.8">Java Language Specification - Identifiers</a>
      */
     public static boolean isValidJavaTypeIdentifier(final CharSequence charSequence) {
-        return isValidJavaIdentifier(charSequence) && !isRestrictedIdentifier(charSequence);
+        return isValidJavaIdentifier(charSequence, true);
     }
 
     /**
@@ -1080,7 +888,7 @@ public final class Strings {
      * @see RegExUtil#EMAIL_ADDRESS_RFC_5322_MATCHER
      */
     public static boolean isValidEmailAddress(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
+        if (isEmpty(charSequence) || (charSequence instanceof String text && text.indexOf('@') < 0)) {
             return false;
         }
 
@@ -1199,6 +1007,14 @@ public final class Strings {
             return false;
         }
 
+        // Only HTTP(S), FTP and file schemes are accepted. Skip URI construction for plain text.
+        if (charSequence instanceof String text) {
+            final char first = text.charAt(0);
+            if (first != 'h' && first != 'H' && (httpOnly || (first != 'f' && first != 'F'))) {
+                return false;
+            }
+        }
+
         try {
             final URI uri = new URI(charSequence.toString());
             final String scheme = uri.getScheme();
@@ -1214,7 +1030,7 @@ public final class Strings {
 
             if ("file".equalsIgnoreCase(scheme)) {
                 // RFC 8089: a file URL has no userinfo or port; its authority, if present, is empty or a host.
-                if (uri.getUserInfo() != null || uri.getPort() >= 0) {
+                if (uri.getRawUserInfo() != null || uri.getPort() >= 0) {
                     return false;
                 }
 
@@ -1234,7 +1050,7 @@ public final class Strings {
                     }
                 }
 
-                return !isEmpty(uri.getPath());
+                return !isEmpty(uri.getRawPath());
             }
 
             final URI serverUri = uri.parseServerAuthority();
@@ -1483,17 +1299,7 @@ public final class Strings {
      * @see #isAnyEmpty(Iterable)
      */
     public static boolean isAllEmpty(final Iterable<? extends CharSequence> css) {
-        if (N.isEmptyCollection(css)) {
-            return true;
-        }
-
-        for (final CharSequence charSequence : css) {
-            if (isNotEmpty(charSequence)) {
-                return false;
-            }
-        }
-
-        return true;
+        return firstNonEmpty(css) == null;
     }
 
     /**
@@ -1619,17 +1425,7 @@ public final class Strings {
      * @see #isAnyBlank(Iterable)
      */
     public static boolean isAllBlank(final Iterable<? extends CharSequence> css) {
-        if (N.isEmptyCollection(css)) {
-            return true;
-        }
-
-        for (final CharSequence charSequence : css) {
-            if (isNotBlank(charSequence)) {
-                return false;
-            }
-        }
-
-        return true;
+        return firstNonBlank(css) == null;
     }
 
     /**
@@ -1757,12 +1553,8 @@ public final class Strings {
      * @see #isAllEmpty(Iterable)
      */
     public static boolean isAnyEmpty(final Iterable<? extends CharSequence> css) {
-        if (N.isEmptyCollection(css)) {
-            return false;
-        }
-
-        for (final CharSequence charSequence : css) {
-            if (isEmpty(charSequence)) {
+        for (final Iterator<? extends CharSequence> it = sequenceIterator(css); it.hasNext();) {
+            if (isEmpty(it.next())) {
                 return true;
             }
         }
@@ -1895,17 +1687,59 @@ public final class Strings {
      * @see #isAllBlank(Iterable)
      */
     public static boolean isAnyBlank(final Iterable<? extends CharSequence> css) {
-        if (N.isEmptyCollection(css)) {
-            return false;
-        }
-
-        for (final CharSequence charSequence : css) {
-            if (isBlank(charSequence)) {
+        for (final Iterator<? extends CharSequence> it = sequenceIterator(css); it.hasNext();) {
+            if (isBlank(it.next())) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    // A multiset or nCopies list (including an exact ImmutableCollection view over either) may represent
+    // billions of identical references. Only these sources provide a fresh cursor we can advance without
+    // consuming a caller's shared iterator.
+    private static <T extends CharSequence> Iterator<T> sequenceIterator(final Iterable<T> values) {
+        if (N.isEmptyCollection(values)) {
+            return ObjIterator.empty();
+        }
+
+        // Unwrap read-only ImmutableCollection views over Multiset or nCopies while keeping custom subclasses intact.
+        final Iterable<T> source = N.occurrenceSource(values);
+
+        if (!(source instanceof Multiset<T> multiset)) {
+            if (source instanceof List<T> list && N.isCopiesList(list)) {
+                final T value = list.getFirst();
+
+                if (value == null || value instanceof String) {
+                    return ObjIterator.just(value);
+                }
+            }
+
+            return values.iterator();
+        }
+
+        final ObjIterator<T> it = multiset.iterator();
+
+        return new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return it.hasNext();
+            }
+
+            @Override
+            public T next() {
+                final long count = it.repeatedPrefixSize();
+                final T value = it.next();
+
+                // Other CharSequences may be mutable or have observable length()/charAt() calls.
+                if (count > 1 && (value == null || value instanceof String)) {
+                    Iterators.advance(it, count - 1);
+                }
+
+                return value;
+            }
+        };
     }
 
     /**
@@ -1996,7 +1830,7 @@ public final class Strings {
      * @see #defaultIfNull(CharSequence, Supplier)
      * @see #defaultIfEmpty(CharSequence, CharSequence)
      * @see #defaultIfBlank(CharSequence, CharSequence)
-     * @see N#defaultIfNull(Object, Object)
+     * @see N#defaultIfNull(Object, Object) N.defaultIfNull(Object, Object)
      */
     public static <T extends CharSequence> T defaultIfNull(final T str, final T defaultValue) throws IllegalArgumentException {
         N.checkArgNotNull(defaultValue, cs.defaultValue);
@@ -2030,7 +1864,7 @@ public final class Strings {
      * @see #defaultIfNull(CharSequence, CharSequence)
      * @see #defaultIfEmpty(CharSequence, Supplier)
      * @see #defaultIfBlank(CharSequence, Supplier)
-     * @see N#defaultIfNull(Object, Supplier)
+     * @see N#defaultIfNull(Object, Supplier) N.defaultIfNull(Object, Supplier)
      */
     public static <T extends CharSequence> T defaultIfNull(final T str, final Supplier<? extends T> defaultValueSupplier)
             throws IllegalArgumentException, NullPointerException {
@@ -2068,7 +1902,7 @@ public final class Strings {
      * @see #defaultIfNull(CharSequence, CharSequence)
      * @see #defaultIfBlank(CharSequence, CharSequence)
      * @see #firstNonEmpty(CharSequence, CharSequence)
-     * @see N#defaultIfEmpty(CharSequence, CharSequence)
+     * @see N#defaultIfEmpty(CharSequence, CharSequence) N.defaultIfEmpty(CharSequence, CharSequence)
      */
     public static <T extends CharSequence> T defaultIfEmpty(final T str, final T defaultValue) throws IllegalArgumentException {
         N.checkArgNotEmpty(defaultValue, cs.defaultValue);
@@ -2104,7 +1938,7 @@ public final class Strings {
      * @see #defaultIfNull(CharSequence, Supplier)
      * @see #defaultIfBlank(CharSequence, Supplier)
      * @see #firstNonEmpty(CharSequence, CharSequence)
-     * @see N#defaultIfEmpty(CharSequence, Supplier)
+     * @see N#defaultIfEmpty(CharSequence, Supplier) N.defaultIfEmpty(CharSequence, Supplier)
      */
     public static <T extends CharSequence> T defaultIfEmpty(final T str, final Supplier<? extends T> defaultValueSupplier)
             throws IllegalArgumentException, NullPointerException {
@@ -2145,7 +1979,7 @@ public final class Strings {
      * @see #defaultIfNull(CharSequence, CharSequence)
      * @see #defaultIfEmpty(CharSequence, CharSequence)
      * @see #firstNonBlank(CharSequence, CharSequence)
-     * @see N#defaultIfBlank(CharSequence, CharSequence)
+     * @see N#defaultIfBlank(CharSequence, CharSequence) N.defaultIfBlank(CharSequence, CharSequence)
      */
     public static <T extends CharSequence> T defaultIfBlank(final T str, final T defaultValue) throws IllegalArgumentException {
         N.checkArgNotBlank(defaultValue, cs.defaultValue);
@@ -2181,7 +2015,7 @@ public final class Strings {
      * @see #defaultIfNull(CharSequence, Supplier)
      * @see #defaultIfEmpty(CharSequence, Supplier)
      * @see #firstNonBlank(CharSequence, CharSequence)
-     * @see N#defaultIfBlank(CharSequence, Supplier)
+     * @see N#defaultIfBlank(CharSequence, Supplier) N.defaultIfBlank(CharSequence, Supplier)
      */
     public static <T extends CharSequence> T defaultIfBlank(final T str, final Supplier<? extends T> defaultValueSupplier)
             throws IllegalArgumentException, NullPointerException {
@@ -2203,7 +2037,7 @@ public final class Strings {
      * A CharSequence is considered empty if it is {@code null} or has zero length.
      * If both are empty, {@code null} is returned. The returned value is the argument itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(CharSequence, CharSequence)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(CharSequence, CharSequence) N.firstNonEmpty}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2222,8 +2056,8 @@ public final class Strings {
      * @see #firstNonEmpty(CharSequence, CharSequence, CharSequence)
      * @see #firstNonEmpty(CharSequence...)
      * @see #firstNonBlank(CharSequence, CharSequence)
-     * @see N#firstNonEmpty(CharSequence, CharSequence)
-     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonEmpty(CharSequence, CharSequence) N.firstNonEmpty(CharSequence, CharSequence)
+     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence) N.firstNonEmptyOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     public static <T extends CharSequence> T firstNonEmpty(final T a, final T b) {
@@ -2237,7 +2071,7 @@ public final class Strings {
      * A CharSequence is considered empty if it is {@code null} or has zero length.
      * If all are empty, {@code null} is returned. The returned value is the argument itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(CharSequence, CharSequence, CharSequence)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(CharSequence, CharSequence, CharSequence) N.firstNonEmpty}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2258,8 +2092,8 @@ public final class Strings {
      * @see #firstNonEmpty(CharSequence, CharSequence)
      * @see #firstNonEmpty(CharSequence...)
      * @see #firstNonBlank(CharSequence, CharSequence, CharSequence)
-     * @see N#firstNonEmpty(CharSequence, CharSequence, CharSequence)
-     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonEmpty(CharSequence, CharSequence, CharSequence) N.firstNonEmpty(CharSequence, CharSequence, CharSequence)
+     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence) N.firstNonEmptyOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     public static <T extends CharSequence> T firstNonEmpty(final T a, final T b, final T c) {
@@ -2274,7 +2108,7 @@ public final class Strings {
      * If all values are empty or the array is {@code null} or empty, {@code null} is returned.
      * The returned value is the element itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(CharSequence...)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(CharSequence...) N.firstNonEmpty}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2295,8 +2129,8 @@ public final class Strings {
      * @see #firstNonEmpty(CharSequence, CharSequence)
      * @see #firstNonEmpty(Iterable)
      * @see #firstNonBlank(CharSequence...)
-     * @see N#firstNonEmpty(CharSequence...)
-     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonEmpty(CharSequence...) N.firstNonEmpty(CharSequence...)
+     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence) N.firstNonEmptyOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     @SafeVarargs
@@ -2322,7 +2156,7 @@ public final class Strings {
      * If all elements are empty or the Iterable is {@code null} or empty, {@code null} is returned.
      * The returned value is the element itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(Iterable)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonEmpty(Iterable) N.firstNonEmpty}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2342,16 +2176,14 @@ public final class Strings {
      * @return the first non-empty element of the Iterable. If all elements are empty or the Iterable is {@code null}, returns {@code null}.
      * @see #firstNonEmpty(CharSequence...)
      * @see #firstNonBlank(Iterable)
-     * @see N#firstNonEmpty(Iterable)
-     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonEmpty(Iterable) N.firstNonEmpty(Iterable)
+     * @see N#firstNonEmptyOrDefault(CharSequence[], CharSequence) N.firstNonEmptyOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     public static <T extends CharSequence> T firstNonEmpty(final Iterable<? extends T> strs) {
-        if (N.isEmptyCollection(strs)) {
-            return null;
-        }
+        for (final Iterator<? extends T> it = sequenceIterator(strs); it.hasNext();) {
+            final T val = it.next();
 
-        for (final T val : strs) {
             if (isNotEmpty(val)) {
                 return val;
             }
@@ -2367,7 +2199,7 @@ public final class Strings {
      * A CharSequence is considered blank if it is {@code null}, empty, or contains only whitespace characters.
      * If both are blank, {@code null} is returned. The returned value is the argument itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(CharSequence, CharSequence)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(CharSequence, CharSequence) N.firstNonBlank}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2386,8 +2218,8 @@ public final class Strings {
      * @see #firstNonBlank(CharSequence, CharSequence, CharSequence)
      * @see #firstNonBlank(CharSequence...)
      * @see #firstNonEmpty(CharSequence, CharSequence)
-     * @see N#firstNonBlank(CharSequence, CharSequence)
-     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonBlank(CharSequence, CharSequence) N.firstNonBlank(CharSequence, CharSequence)
+     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence) N.firstNonBlankOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     public static <T extends CharSequence> T firstNonBlank(final T a, final T b) {
@@ -2401,7 +2233,7 @@ public final class Strings {
      * A CharSequence is considered blank if it is {@code null}, empty, or contains only whitespace characters.
      * If all are blank, {@code null} is returned. The returned value is the argument itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(CharSequence, CharSequence, CharSequence)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(CharSequence, CharSequence, CharSequence) N.firstNonBlank}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2422,8 +2254,8 @@ public final class Strings {
      * @see #firstNonBlank(CharSequence, CharSequence)
      * @see #firstNonBlank(CharSequence...)
      * @see #firstNonEmpty(CharSequence, CharSequence, CharSequence)
-     * @see N#firstNonBlank(CharSequence, CharSequence, CharSequence)
-     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonBlank(CharSequence, CharSequence, CharSequence) N.firstNonBlank(CharSequence, CharSequence, CharSequence)
+     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence) N.firstNonBlankOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     public static <T extends CharSequence> T firstNonBlank(final T a, final T b, final T c) {
@@ -2438,7 +2270,7 @@ public final class Strings {
      * If all elements are blank or the array is {@code null} or empty, {@code null} is returned.
      * The returned value is the element itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(CharSequence...)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(CharSequence...) N.firstNonBlank}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2457,8 +2289,8 @@ public final class Strings {
      * @see #firstNonBlank(CharSequence, CharSequence)
      * @see #firstNonBlank(Iterable)
      * @see #firstNonEmpty(CharSequence...)
-     * @see N#firstNonBlank(CharSequence...)
-     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonBlank(CharSequence...) N.firstNonBlank(CharSequence...)
+     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence) N.firstNonBlankOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     @SafeVarargs
@@ -2484,7 +2316,7 @@ public final class Strings {
      * If all elements are blank or the Iterable is {@code null} or empty, {@code null} is returned.
      * The returned value is the element itself, not a copy.</p>
      *
-     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(Iterable)}, which returns an
+     * <p><b>Note:</b> unlike the same-named {@link N#firstNonBlank(Iterable) N.firstNonBlank}, which returns an
      * {@code Optional}, this method returns {@code null} when no element qualifies.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2504,16 +2336,14 @@ public final class Strings {
      * @return the first non-blank element of the Iterable. If all elements are blank or the Iterable is {@code null}, returns {@code null}.
      * @see #firstNonBlank(CharSequence...)
      * @see #firstNonEmpty(Iterable)
-     * @see N#firstNonBlank(Iterable)
-     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence)
+     * @see N#firstNonBlank(Iterable) N.firstNonBlank(Iterable)
+     * @see N#firstNonBlankOrDefault(CharSequence[], CharSequence) N.firstNonBlankOrDefault(CharSequence[], CharSequence)
      */
     @MayReturnNull
     public static <T extends CharSequence> T firstNonBlank(final Iterable<? extends T> strs) {
-        if (N.isEmptyCollection(strs)) {
-            return null;
-        }
+        for (final Iterator<? extends T> it = sequenceIterator(strs); it.hasNext();) {
+            final T val = it.next();
 
-        for (final T val : strs) {
             if (isNotBlank(val)) {
                 return val;
             }
@@ -3236,11 +3066,15 @@ public final class Strings {
             padStr = " ";
         }
 
-        final int strLen = str.length();
-        final int pads = minLength - strLen;
+        if (padStr.length() == 1) {
+            return center(str, minLength, padStr.charAt(0));
+        }
 
-        str = padStart(str, strLen + pads / 2, padStr);
-        return padEnd(str, minLength, padStr);
+        final int pads = minLength - str.length();
+        final String left = createPadding(padStr, pads / 2);
+        // The left pad may grow by one code unit to complete a surrogate pair.
+        final int rightLength = pads - left.length();
+        return left + str + (rightLength == left.length() ? left : createPadding(padStr, rightLength));
     }
 
     /**
@@ -3912,6 +3746,13 @@ public final class Strings {
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
                     .encode(CharBuffer.wrap(str));
+
+            // CharsetEncoder.encode allocates the output buffer. A full backing array is
+            // already an exact result, as is common for fixed-width encodings.
+            if (encoded.hasArray() && encoded.remaining() == encoded.array().length) {
+                return encoded.array();
+            }
+
             final byte[] result = new byte[encoded.remaining()];
             encoded.get(result);
             return result;
@@ -3920,8 +3761,16 @@ public final class Strings {
         }
     }
 
-    private static boolean containsUnpairedSurrogate(final String str) {
-        return containsUnpairedSurrogate(str, 0, str.length());
+    /**
+     * Checks whether a string contains a UTF-16 surrogate without its matching high or low surrogate.
+     * Valid supplementary characters, including adjacent surrogate pairs, do not count.
+     *
+     * @param str the string to inspect, possibly {@code null}
+     * @return {@code true} if the string contains an unpaired surrogate, or {@code false} for a
+     *         well-formed, empty or {@code null} string
+     */
+    public static boolean containsUnpairedSurrogate(final String str) {
+        return str != null && containsUnpairedSurrogate(str, 0, str.length());
     }
 
     // A range can cut a valid pair: only code units without a mate in the whole string count as malformed.
@@ -3949,14 +3798,12 @@ public final class Strings {
      */
     private static String decodeStrict(final byte[] bytes, final Charset charset) throws NullPointerException, IllegalArgumentException {
         if (charset == Charsets.UTF_8) {
-            /*
-             * The JDK's intrinsic String decoder substitutes U+FFFD for every malformed UTF-8 sequence and decodes
-             * well-formed input exactly like the reporting CharsetDecoder. So a result without U+FFFD proves the input
-             * was well-formed; otherwise (malformed input, or a genuine U+FFFD) the reporting decoder below decides.
-             */
+            // A genuine U+FFFD and a substituted decoding error have the same text.
+            // Recheck the bytes without a second decoded buffer, retaining the reporting
+            // decoder below for the exact failure and its CharacterCodingException cause.
             final String decoded = new String(bytes, Charsets.UTF_8);
 
-            if (decoded.indexOf('\uFFFD') < 0) {
+            if (decoded.indexOf('\uFFFD') < 0 || Utf8.isWellFormed(bytes)) {
                 return decoded;
             }
         }
@@ -3973,10 +3820,9 @@ public final class Strings {
     }
 
     /**
-     * Returns the char array of the specified CharSequence, or {@code null} if the specified CharSequence is {@code null}.
-     *
-     * <p>This method provides a null-safe way to convert a CharSequence to a char array.
-     * It handles String instances efficiently by using the native toCharArray() method.</p>
+     * Copies the UTF-16 code units of a character sequence into an array. A {@link CharBuffer}
+     * contributes the characters between its position and limit without moving its position
+     * or discarding its mark. Nonempty results are independent of the source.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3992,25 +3838,29 @@ public final class Strings {
     @MayReturnNull
     public static char[] toCharArray(final CharSequence charSequence) {
         if (charSequence == null) {
-            return null; // NOSONAR
-        } else if (charSequence.isEmpty()) {
-            return N.EMPTY_CHAR_ARRAY;
-        } else if (charSequence instanceof String) {
-            return ((String) charSequence).toCharArray();
-        } else if (charSequence instanceof StringBuilder) {
-            // bulk copy instead of one charAt call per char
-            final StringBuilder sb = (StringBuilder) charSequence;
-            final char[] array = new char[sb.length()];
-            sb.getChars(0, array.length, array, 0);
-            return array;
+            return null;
         }
 
-        final int len = N.len(charSequence);
+        final int len = charSequence.length();
+
+        if (len == 0) {
+            return N.EMPTY_CHAR_ARRAY;
+        } else if (charSequence instanceof String text) {
+            return text.toCharArray();
+        }
 
         final char[] array = new char[len];
 
-        for (int i = 0; i < len; i++) {
-            array[i] = charSequence.charAt(i);
+        if (charSequence instanceof StringBuilder builder) {
+            builder.getChars(0, len, array, 0);
+        } else if (charSequence instanceof StringBuffer buffer) {
+            buffer.getChars(0, len, array, 0);
+        } else if (charSequence instanceof CharBuffer buffer) {
+            buffer.get(buffer.position(), array);
+        } else {
+            for (int i = 0; i < len; i++) {
+                array[i] = charSequence.charAt(i);
+            }
         }
 
         return array;
@@ -4042,7 +3892,55 @@ public final class Strings {
             return N.EMPTY_INT_ARRAY;
         }
 
-        return charSequence.codePoints().toArray();
+        // Compact strings know their Latin-1 code-point count immediately. UTF-16 input
+        // gets one exact allocation, avoiding a growing stream buffer and its final copy.
+        if (!(charSequence instanceof String || charSequence instanceof StringBuilder)) {
+            return charSequence.codePoints().toArray();
+        }
+
+        return toCodePoints(charSequence, codePointCount(charSequence));
+    }
+
+    private static int[] toCodePoints(final CharSequence source, final int count) {
+        final int[] result = new int[count];
+        copyCodePoints(source, count, result, 0, 0);
+        return result;
+    }
+
+    private static int codePointCount(final CharSequence source) {
+        if (source instanceof String text) {
+            return text.codePointCount(0, text.length());
+        } else if (source instanceof StringBuilder builder) {
+            return builder.codePointCount(0, builder.length());
+        }
+
+        return Character.codePointCount(source, 0, source.length());
+    }
+
+    private static int readCodePoint(final CharSequence source, final int offset) {
+        if (source instanceof String text) {
+            return text.codePointAt(offset);
+        } else if (source instanceof StringBuilder builder) {
+            return builder.codePointAt(offset);
+        }
+
+        return Character.codePointAt(source, offset);
+    }
+
+    // A positive shift reserves the first symbols for suffix-array separators.
+    private static void copyCodePoints(final CharSequence source, final int count, final int[] out, final int start, final int shift) {
+        if (count == source.length()) {
+            // No surrogate pairs. Avoid a second lookahead, even for isolated surrogates.
+            for (int i = 0; i < count; i++) {
+                out[start + i] = source.charAt(i) + shift;
+            }
+        } else {
+            for (int i = 0, offset = 0; i < count; i++) {
+                final int codePoint = readCodePoint(source, offset);
+                out[start + i] = codePoint + shift;
+                offset += Character.charCount(codePoint);
+            }
+        }
     }
 
     // Case conversion
@@ -4466,39 +4364,22 @@ public final class Strings {
      */
     @MayReturnNull
     public static String toCamelCase(final String str, final char splitChar) throws IllegalArgumentException {
-        checkCaseFormatSplitChar(splitChar);
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        return toCamelCase(str, splitChar, false);
+        return toCamelCase(normalizeCaseSeparator(str, splitChar));
     }
 
-    /**
-     * Validates a character used to separate words during case conversion.
-     *
-     * @throws IllegalArgumentException if {@code splitChar} is a UTF-16 surrogate code unit
-     */
-    private static void checkCaseFormatSplitChar(final char splitChar) throws IllegalArgumentException {
+    // All case formats recognize hyphens, underscores and whitespace. A surrogate
+    // cannot be a separator because replacing it could split a supplementary letter.
+    private static String normalizeCaseSeparator(final String str, final char splitChar) {
         if (Character.isSurrogate(splitChar)) {
             throw new IllegalArgumentException(
                     "splitChar must not be a UTF-16 surrogate code unit: U+" + Integer.toHexString(splitChar).toUpperCase(Locale.ROOT));
         }
-    }
 
-    /**
-     * Folds a custom split character into the standard separator ({@code '-'}) and delegates to the
-     * core {@link #toCamelCase(String, boolean)} engine.
-     *
-     * @param str the input string to be converted to camel case; must not be {@code null} — the public
-     *        overloads return {@code null} and empty input unchanged before delegating here
-     * @param splitChar the character used as a word separator; {@code '_'} and {@code '-'} are passed through directly
-     * @param upperCamelCase {@code true} to produce UpperCamelCase/PascalCase, {@code false} for standard camelCase
-     * @return the converted camel case string
-     */
-    private static String toCamelCase(final String str, final char splitChar, final boolean upperCamelCase) {
-        return toCamelCase(splitChar == SK._UNDERSCORE || splitChar == SK._HYPHEN ? str : str.replace(splitChar, SK._HYPHEN), upperCamelCase);
+        if (str == null || splitChar == SK._UNDERSCORE || splitChar == SK._HYPHEN || Character.isWhitespace(splitChar)) {
+            return str;
+        }
+
+        return str.replace(splitChar, SK._HYPHEN);
     }
 
     /**
@@ -4522,127 +4403,90 @@ public final class Strings {
      * @return the converted camel case string
      */
     private static String toCamelCase(final String str, final boolean upperCamelCase) {
-        final int len = str.length();
-
-        if (isAsciiString(str)) {
-            return toCamelCaseAscii(str, upperCamelCase);
-        }
-
-        final StringBuilder sb = new StringBuilder(len);
-        final StringBuilder word = new StringBuilder();
-        boolean capitalizeWord = upperCamelCase;
-
-        for (int i = 0; i < len;) {
-            final int codePoint = str.codePointAt(i);
-            final int charCount = Character.charCount(codePoint);
-
-            if (codePoint == SK._UNDERSCORE || codePoint == SK._HYPHEN || Character.isWhitespace(codePoint)) {
-                if (!word.isEmpty()) {
-                    appendCamelCaseWord(sb, word, capitalizeWord);
-                    word.setLength(0);
-                }
-
-                if (!sb.isEmpty()) {//NOSONAR
-                    capitalizeWord = true;
-                }
-            } else {
-                final boolean atCaseBoundary = !word.isEmpty() && (Character.isUpperCase(codePoint) || Character.isTitleCase(codePoint))
-                        && (Character.isLowerCase(str.codePointBefore(i)) || (i + charCount < len && Character.isLowerCase(str.codePointAt(i + charCount))));
-
-                if (atCaseBoundary) {
-                    appendCamelCaseWord(sb, word, capitalizeWord);
-                    word.setLength(0);
-                    capitalizeWord = true;
-                }
-
-                word.appendCodePoint(codePoint);
-            }
-
-            i += charCount;
-        }
-
-        if (!word.isEmpty()) {
-            appendCamelCaseWord(sb, word, capitalizeWord);
-        }
-
-        return sb.toString();
+        return isAsciiString(str) ? toCamelCaseAscii(str, upperCamelCase) : convertUnicodeWords(str, CHAR_ZERO, upperCamelCase);
     }
 
     private static String toCamelCaseAscii(final String str, final boolean upperCamelCase) {
         final int len = str.length();
-        final StringBuilder result = new StringBuilder(len);
-        boolean capitalizeWord = upperCamelCase;
-        int wordStart = N.INDEX_NOT_FOUND;
+        byte[] result = null;
+        int writeIndex = 0;
+        boolean capitalizeNextLetter = upperCamelCase;
+        int wordStart = 0;
 
         for (int i = 0; i < len; i++) {
             final char ch = str.charAt(i);
 
             if (ch == SK._UNDERSCORE || ch == SK._HYPHEN || Character.isWhitespace(ch)) {
-                if (wordStart != N.INDEX_NOT_FOUND) {
-                    appendAsciiCamelCaseWord(result, str, wordStart, i, capitalizeWord);
-                    wordStart = N.INDEX_NOT_FOUND;
-                }
-
-                if (!result.isEmpty()) {//NOSONAR
-                    capitalizeWord = true;
-                }
-
+                // Leading separators do not change the case of the first word.
+                capitalizeNextLetter = upperCamelCase || writeIndex != 0;
+                wordStart = i + 1;
                 continue;
             }
 
-            final boolean atCaseBoundary = wordStart != N.INDEX_NOT_FOUND && isAsciiUpperCase(ch)
-                    && (isAsciiLowerCase(str.charAt(i - 1)) || (i + 1 < len && isAsciiLowerCase(str.charAt(i + 1))));
+            final boolean upper = isAsciiUpperCase(ch);
+            char mapped = ch;
 
-            if (atCaseBoundary) {
-                appendAsciiCamelCaseWord(result, str, wordStart, i, capitalizeWord);
-                capitalizeWord = true;
-                wordStart = i;
-            } else if (wordStart == N.INDEX_NOT_FOUND) {
-                wordStart = i;
-            }
-        }
+            if (upper || isAsciiLowerCase(ch)) {
+                // Check boundaries against the original letters, even when earlier ones changed case.
+                if (upper && i > wordStart && (isAsciiLowerCase(str.charAt(i - 1)) || (i + 1 < len && isAsciiLowerCase(str.charAt(i + 1))))) {
+                    capitalizeNextLetter = true;
+                }
 
-        if (wordStart != N.INDEX_NOT_FOUND) {
-            appendAsciiCamelCaseWord(result, str, wordStart, len, capitalizeWord);
-        }
+                if (upper != capitalizeNextLetter) {
+                    mapped = upper ? (char) (ch + ('a' - 'A')) : (char) (ch - ('a' - 'A'));
+                }
 
-        return result.toString();
-    }
-
-    private static void appendAsciiCamelCaseWord(final StringBuilder output, final String str, final int startIndex, final int endIndex,
-            final boolean capitalize) {
-        boolean capitalizeNextLetter = capitalize;
-
-        for (int i = startIndex; i < endIndex; i++) {
-            final char ch = str.charAt(i);
-
-            if (capitalizeNextLetter && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) {
-                output.append(ch >= 'a' ? (char) (ch - ('a' - 'A')) : ch);
                 capitalizeNextLetter = false;
-            } else {
-                output.append(ch >= 'A' && ch <= 'Z' ? (char) (ch + ('a' - 'A')) : ch);
             }
+
+            // Input is ASCII, so one byte per character is enough. Defer copying the prefix
+            // until a letter changes case or a separator actually shifts the remaining text.
+            if (result == null && (writeIndex != i || mapped != ch)) {
+                result = str.getBytes(StandardCharsets.ISO_8859_1);
+            }
+
+            if (result != null) {
+                result[writeIndex] = (byte) mapped;
+            }
+
+            writeIndex++;
         }
+
+        if (result == null) {
+            return writeIndex == len ? str : str.substring(0, writeIndex);
+        }
+
+        return new String(result, 0, writeIndex, StandardCharsets.ISO_8859_1);
     }
 
     private static boolean isAsciiString(final String str) {
-        for (int i = 0, len = str.length(); i < len; i++) {
-            if (str.charAt(i) > 0x7F) {
-                return false;
-            }
+        return skipAscii(str, 0) == str.length();
+    }
+
+    private static int skipAscii(final String str, final int index) {
+        return skipAscii(str, index, str.length());
+    }
+
+    private static int skipAscii(final String str, int index, final int end) {
+        while (index < end && str.charAt(index) <= 0x7F) {
+            index++;
         }
 
-        return true;
+        return index;
     }
 
     /**
-     * Appends one camel-case word: the word is lowercased with the locale-independent full Unicode mapping and,
-     * when {@code capitalize} is set, its first letter-or-cased code point is titlecased with the same Unicode 17
-     * mapping that {@link #capitalize(String)} applies. The first letter, rather than the first code point, is
-     * capitalized so a word such as {@code "2beta"} becomes {@code "2Beta"}.
+     * Appends one word after applying the full Unicode lowercase mapping with {@link Locale#ROOT}.
+     * For a capitalized word, the first letter or cased code point receives the same Unicode 17
+     * titlecase mapping as {@link #capitalize(String)}. Leading digits stay in place, so
+     * {@code "2beta"} becomes {@code "2Beta"}.
+     *
+     * @param output the camel-case result being built
+     * @param word the word to append
+     * @param capitalize whether to titlecase the first eligible code point
      */
-    private static void appendCamelCaseWord(final StringBuilder output, final CharSequence word, final boolean capitalize) {
-        final String lowerCaseWord = word.toString().toLowerCase(Locale.ROOT);
+    private static void appendCamelCaseWord(final StringBuilder output, final String word, final boolean capitalize) {
+        final String lowerCaseWord = word.toLowerCase(Locale.ROOT);
 
         if (!capitalize) {
             output.append(lowerCaseWord);
@@ -4792,13 +4636,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String toUpperCamelCase(final String str, final char splitChar) throws IllegalArgumentException {
-        checkCaseFormatSplitChar(splitChar);
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        return toCamelCase(str, splitChar, true);
+        return toUpperCamelCase(normalizeCaseSeparator(str, splitChar));
     }
 
     /**
@@ -4970,13 +4808,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String toSnakeCase(final String str, final char splitChar) throws IllegalArgumentException {
-        checkCaseFormatSplitChar(splitChar);
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        return toSnakeCase(splitChar == SK._UNDERSCORE || splitChar == SK._HYPHEN ? str : str.replace(splitChar, SK._HYPHEN));
+        return toSnakeCase(normalizeCaseSeparator(str, splitChar));
     }
 
     /**
@@ -5061,13 +4893,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String toScreamingSnakeCase(final String str, final char splitChar) throws IllegalArgumentException {
-        checkCaseFormatSplitChar(splitChar);
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        return toScreamingSnakeCase(splitChar == SK._UNDERSCORE || splitChar == SK._HYPHEN ? str : str.replace(splitChar, SK._HYPHEN));
+        return toScreamingSnakeCase(normalizeCaseSeparator(str, splitChar));
     }
 
     /**
@@ -5156,69 +4982,69 @@ public final class Strings {
             return toDelimitedCaseAscii(str, separator, toUpperCase);
         }
 
-        final StringBuilder sb = new StringBuilder(boundedInitialStringBuilderCapacity((long) str.length() + 16));
-        // C-504: each word is case-mapped on its own (before its separator is appended) so that the contextual
-        // Final_Sigma rule sees the same word boundaries as toCamelCase: "OS_a" with Greek capitals gives the
-        // final sigma in both toCamelCase and toSnakeCase, instead of the JDK deciding on the joined result.
-        final StringBuilder word = new StringBuilder();
-
-        for (int i = 0, len = str.length(); i < len;) {
-            final int codePoint = str.codePointAt(i);
-            final int charCount = Character.charCount(codePoint);
-
-            if (codePoint == SK._UNDERSCORE || codePoint == SK._HYPHEN || Character.isWhitespace(codePoint)) {
-                appendDelimitedCaseWord(sb, word, toUpperCase);
-
-                final boolean atStart = sb.isEmpty();
-
-                while (i < len) {
-                    final int sepCp = str.codePointAt(i);
-
-                    if (sepCp != SK._UNDERSCORE && sepCp != SK._HYPHEN && !Character.isWhitespace(sepCp)) {
-                        break;
-                    }
-
-                    i += Character.charCount(sepCp);
-                }
-
-                // Leading/trailing runs are dropped. An internal run (pure or mixed) is one delimiter.
-                if (!atStart && i < len) {
-                    sb.append(separator);
-                }
-
-                continue;
-            }
-
-            if ((Character.isUpperCase(codePoint) || Character.isTitleCase(codePoint)) && !word.isEmpty()
-                    && (Character.isLowerCase(str.codePointBefore(i)) || (i + charCount < len && Character.isLowerCase(str.codePointAt(i + charCount))))) {
-                // A case boundary inside a word: the word so far is complete, and a separator goes between the two.
-                appendDelimitedCaseWord(sb, word, toUpperCase);
-                sb.append(separator);
-            }
-
-            word.appendCodePoint(codePoint);
-
-            i += charCount;
-        }
-
-        appendDelimitedCaseWord(sb, word, toUpperCase);
-
-        return sb.toString();
+        return convertUnicodeWords(str, separator, toUpperCase);
     }
 
-    /**
-     * Appends one word of {@link #toDelimitedCase(String, char, boolean)} to {@code output} after applying the
-     * full, locale-independent Unicode upper- or lowercase mapping to that word alone, and clears {@code word}.
-     * A word that is empty appends nothing.
-     */
-    private static void appendDelimitedCaseWord(final StringBuilder output, final StringBuilder word, final boolean toUpperCase) {
-        if (word.isEmpty()) {
+    // A zero separator selects camel case. Map each word independently so contextual
+    // lowercase rules (notably Greek final sigma) see exactly the same word boundaries
+    // in every format. Keep indices into the source instead of a second growing buffer.
+    private static String convertUnicodeWords(final String str, final char separator, final boolean upper) {
+        final int len = str.length();
+        final StringBuilder result = new StringBuilder(boundedInitialStringBuilderCapacity(len));
+        int start = 0;
+
+        for (int i = 0; i < len;) {
+            final int codePoint = str.codePointAt(i);
+            final int next = i + Character.charCount(codePoint);
+            final boolean delimiter = codePoint == SK._UNDERSCORE || codePoint == SK._HYPHEN || Character.isWhitespace(codePoint);
+
+            if (delimiter || (i > start && (Character.isUpperCase(codePoint) || Character.isTitleCase(codePoint))
+                    && (Character.isLowerCase(str.codePointBefore(i)) || (next < len && Character.isLowerCase(str.codePointAt(next)))))) {
+                if (i > start) {
+                    appendUnicodeWord(result, str, start, i, separator, upper);
+                }
+
+                start = delimiter ? next : i;
+            }
+
+            i = next;
+        }
+
+        if (start < len) {
+            appendUnicodeWord(result, str, start, len, separator, upper);
+        }
+
+        return result.toString();
+    }
+
+    private static void appendUnicodeWord(final StringBuilder result, final String str, final int start, final int end, final char separator,
+            final boolean upper) {
+        final boolean camelCase = separator == CHAR_ZERO;
+        if (!camelCase && !result.isEmpty()) {
+            result.append(separator);
+        }
+
+        // A non-ASCII character elsewhere in the input need not force two temporary strings
+        // for every ASCII word. Only whole words can be mapped independently (e.g. final sigma).
+        if (skipAscii(str, start, end) == end) {
+            boolean uppercase = upper || (camelCase && !result.isEmpty());
+            for (int i = start; i < end; i++) {
+                final char ch = str.charAt(i);
+                result.append(uppercase ? Character.toUpperCase(ch) : Character.toLowerCase(ch));
+                if (camelCase && isAsciiAlpha(ch)) {
+                    uppercase = false;
+                }
+            }
+
             return;
         }
 
-        final String text = word.toString();
-        output.append(toUpperCase ? text.toUpperCase(Locale.ROOT) : text.toLowerCase(Locale.ROOT));
-        word.setLength(0);
+        final String word = str.substring(start, end);
+        if (camelCase) {
+            appendCamelCaseWord(result, word, upper || !result.isEmpty());
+        } else {
+            result.append(upper ? word.toUpperCase(Locale.ROOT) : word.toLowerCase(Locale.ROOT));
+        }
     }
 
     private static String toDelimitedCaseAscii(final String str, final char separator, final boolean toUpperCase) {
@@ -5300,14 +5126,8 @@ public final class Strings {
             return 1;
         }
 
-        // Not in the target form: only the ASCII check of isAsciiString remains for the rest.
-        for (; i < len; i++) {
-            if (str.charAt(i) > 0x7F) {
-                return -1;
-            }
-        }
-
-        return 0;
+        // A conversion is needed. Only the choice between ASCII and Unicode remains.
+        return skipAscii(str, i) == len ? 0 : -1;
     }
 
     /**
@@ -5340,13 +5160,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String toKebabCase(final String str, final char splitChar) throws IllegalArgumentException {
-        checkCaseFormatSplitChar(splitChar);
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        return toKebabCase(splitChar == SK._UNDERSCORE || splitChar == SK._HYPHEN ? str : str.replace(splitChar, SK._HYPHEN));
+        return toKebabCase(normalizeCaseSeparator(str, splitChar));
     }
 
     /**
@@ -5428,10 +5242,10 @@ public final class Strings {
             final char ch = str.charAt(i);
 
             if (ch > 0x7F) {
-                return swapCaseUnicode(str);
+                return swapCaseUnicode(str, firstAsciiLetter < 0 ? i : firstAsciiLetter);
             }
 
-            if (firstAsciiLetter == N.INDEX_NOT_FOUND && ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) {
+            if (firstAsciiLetter == N.INDEX_NOT_FOUND && isAsciiAlpha(ch)) {
                 firstAsciiLetter = i;
             }
         }
@@ -5440,42 +5254,55 @@ public final class Strings {
             return str;
         }
 
-        final char[] result = str.toCharArray();
-
-        for (int i = firstAsciiLetter, len = result.length; i < len; i++) {
-            final char ch = result[i];
-
-            if (ch >= 'A' && ch <= 'Z') {
-                result[i] = (char) (ch + ('a' - 'A'));
-            } else if (ch >= 'a' && ch <= 'z') {
-                result[i] = (char) (ch - ('a' - 'A'));
+        // A char array avoids charset conversion overhead on short strings. For longer ASCII text
+        // the one-byte copy saves half of the temporary storage and every character maps exactly.
+        if (str.length() < 128) {
+            final char[] result = str.toCharArray();
+            for (int i = firstAsciiLetter; i < result.length; i++) {
+                result[i] = swapAsciiCase(result[i]);
             }
+
+            return new String(result);
         }
 
-        return new String(result);
+        final byte[] result = str.getBytes(StandardCharsets.ISO_8859_1);
+        for (int i = firstAsciiLetter; i < result.length; i++) {
+            result[i] = (byte) swapAsciiCase((char) result[i]);
+        }
+
+        return new String(result, StandardCharsets.ISO_8859_1);
     }
 
-    private static String swapCaseUnicode(final String str) {
+    private static char swapAsciiCase(final char ch) {
+        return (char) (isAsciiUpperCase(ch) ? ch + ('a' - 'A') : isAsciiLowerCase(ch) ? ch - ('a' - 'A') : ch);
+    }
+
+    private static String swapCaseUnicode(final String str, int start) {
         final int strLen = str.length();
-        final StringBuilder result = new StringBuilder(strLen);
+
+        while (start < strLen) {
+            final int cp = str.codePointAt(start);
+            if (Character.isUpperCase(cp) || Character.isTitleCase(cp) || Character.isLowerCase(cp)) {
+                break;
+            }
+            start += Character.charCount(cp);
+        }
+
+        if (start == strLen) {
+            return str;
+        }
+
+        final StringBuilder result = new StringBuilder(strLen).append(str, 0, start);
         int lastCodePoint = -1;
         String lastMapping = null;
         int[] cachedCodePoints = null;
         String[] cachedMappings = null;
 
-        for (int fromIndex = 0; fromIndex < strLen;) {
+        for (int fromIndex = start; fromIndex < strLen;) {
             final int codePoint = str.codePointAt(fromIndex);
 
             if (codePoint < 0x80) {
-                // ASCII: only A-Z and a-z are cased, and their Locale.ROOT mapping is a plain +/-32 (no substring needed).
-                if (codePoint >= 'A' && codePoint <= 'Z') {
-                    result.append((char) (codePoint + ('a' - 'A')));
-                } else if (codePoint >= 'a' && codePoint <= 'z') {
-                    result.append((char) (codePoint - ('a' - 'A')));
-                } else {
-                    result.append((char) codePoint);
-                }
-
+                result.append(swapAsciiCase((char) codePoint));
                 fromIndex++;
                 continue;
             }
@@ -5593,8 +5420,11 @@ public final class Strings {
             return str;
         }
 
-        if (str.charAt(0) < 128 && !isAsciiUpperCase(str.charAt(0))) {
-            return str;
+        final char first = str.charAt(0);
+        // Every Latin-1 lowercase mapping under Locale.ROOT fits in a single char.
+        if (first <= 0xFF) {
+            final char lower = Character.toLowerCase(first);
+            return first == lower ? str : lower + str.substring(1);
         }
 
         final int firstCodePointLength = Character.charCount(str.codePointAt(0));
@@ -5692,7 +5522,7 @@ public final class Strings {
             return capitalizeAsciiWhitespaceSeparatedWords(str, false);
         }
 
-        return mapWhitespaceSeparatedWords(str, Strings::capitalize);
+        return transformWords(str, null, null);
     }
 
     /**
@@ -5721,23 +5551,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String capitalizeWords(final String str, final String delimiter) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        if (isAsciiString(str)) {
-            return capitalizeAsciiDelimitedWords(str, delimiter, false);
-        }
-
-        final String[] words = splitPreserveAllTokens(str, delimiter);
-
-        for (int i = 0; i < words.length; i++) {
-            words[i] = capitalize(words[i]);
-        }
-
-        return join(words, delimiter);
+        return capitalizeDelimitedWords(str, delimiter, null, false);
     }
 
     /**
@@ -5772,26 +5586,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String capitalizeWords(final String str, final String delimiter, final Collection<String> excludedWords) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        if (N.isEmpty(excludedWords)) {
-            return capitalizeWords(str, delimiter);
-        } else if (str.indexOf(delimiter) < 0) {
-            return capitalize(str);
-        }
-
-        final String[] words = splitPreserveAllTokens(str, delimiter);
-        final Set<String> excludedWordSet = N.newHashSet(excludedWords);
-
-        for (int i = 0, len = words.length; i < len; i++) {
-            words[i] = i != 0 && excludedWordSet.contains(words[i]) ? words[i] : capitalize(words[i]);
-        }
-
-        return join(words, delimiter);
+        return capitalizeDelimitedWords(str, delimiter, excludedWords, false);
     }
 
     /**
@@ -5825,7 +5620,7 @@ public final class Strings {
             return capitalizeAsciiWhitespaceSeparatedWords(str, true);
         }
 
-        return mapWhitespaceSeparatedWords(str, word -> capitalize(word.toLowerCase(Locale.ROOT)));
+        return transformWords(str, null, (word, start) -> capitalize(word.toLowerCase(Locale.ROOT)));
     }
 
     private static String capitalizeAsciiWhitespaceSeparatedWords(final String str, final boolean lowercaseRemainder) {
@@ -5849,35 +5644,34 @@ public final class Strings {
             return str;
         }
 
-        final char[] result = str.toCharArray();
+        final byte[] result = str.getBytes(StandardCharsets.ISO_8859_1);
 
         for (int i = firstChange; i < result.length; i++) {
-            final char ch = result[i];
+            final char ch = (char) result[i];
 
             if (Character.isWhitespace(ch)) {
                 atWordStart = true;
             } else {
                 if (atWordStart) {
                     if (isAsciiLowerCase(ch)) {
-                        result[i] = (char) (ch - ('a' - 'A'));
+                        result[i] = (byte) (ch - ('a' - 'A'));
                     }
                 } else if (lowercaseRemainder && isAsciiUpperCase(ch)) {
-                    result[i] = (char) (ch + ('a' - 'A'));
+                    result[i] = (byte) (ch + ('a' - 'A'));
                 }
 
                 atWordStart = false;
             }
         }
 
-        return new String(result);
+        return new String(result, StandardCharsets.ISO_8859_1);
     }
 
     /**
      * Delimiter-separated counterpart of {@link #capitalizeAsciiWhitespaceSeparatedWords(String, boolean)},
      * for an all-ASCII {@code str}. Equivalent to {@code splitPreserveAllTokens} &rarr; {@code capitalize}
      * (optionally after {@code toLowerCase(Locale.ROOT)}) &rarr; {@code join}, but done in place, so it
-     * allocates one {@code char[]} and one {@code String} instead of a token list, a token array, one
-     * {@code String} per word and a join buffer.
+     * uses a single temporary {@code byte[]} when a change is needed.
      *
      * <p>A word is a maximal run between non-overlapping left-to-right delimiter occurrences, which is exactly
      * what {@code splitPreserveAllTokens} produces; empty words between adjacent delimiters therefore
@@ -5890,15 +5684,15 @@ public final class Strings {
      *
      * <p>Restricted to ASCII input because {@code capitalize} applies the full Unicode 17 titlecase mapping,
      * which is not length-preserving in general (for example U+01F0 titlecases to two code units) and so
-     * cannot be done by mutating a {@code char[]} in place.</p>
+     * cannot be done by mutating a fixed-size array in place.</p>
      *
      * <p><b>Preconditions:</b> {@code str} must be non-{@code null} and contain only code units below U+0080,
      * and {@code delimiter} must be non-empty &mdash; an empty delimiter would match at every position without
-     * advancing. Both callers enforce this with {@link N#checkArgNotEmpty(CharSequence, String)} and an
+     * advancing. The caller enforces this with {@link N#checkArgNotEmpty(CharSequence, String)} and an
      * {@link #isAsciiString(String)} test before delegating here.</p>
      */
     private static String capitalizeAsciiDelimitedWords(final String str, final String delimiter, final boolean lowercaseRemainder) {
-        char[] result = null;
+        byte[] result = null;
         final int len = str.length();
         final int delimiterLength = delimiter.length();
         int wordStart = 0;
@@ -5916,10 +5710,10 @@ public final class Strings {
 
                 if (isAsciiLowerCase(first)) {
                     if (result == null) {
-                        result = str.toCharArray();
+                        result = str.getBytes(StandardCharsets.ISO_8859_1);
                     }
 
-                    result[wordStart] = (char) (first - ('a' - 'A'));
+                    result[wordStart] = (byte) (first - ('a' - 'A'));
                 }
 
                 if (lowercaseRemainder) {
@@ -5931,15 +5725,15 @@ public final class Strings {
                         }
 
                         if (i < wordEnd) {
-                            result = str.toCharArray();
+                            result = str.getBytes(StandardCharsets.ISO_8859_1);
                         }
                     }
 
                     for (; i < wordEnd; i++) {
-                        final char ch = result[i];
+                        final char ch = (char) result[i];
 
                         if (isAsciiUpperCase(ch)) {
-                            result[i] = (char) (ch + ('a' - 'A'));
+                            result[i] = (byte) (ch + ('a' - 'A'));
                         }
                     }
                 }
@@ -5952,7 +5746,7 @@ public final class Strings {
             wordStart = delimiterIndex + delimiterLength;
         }
 
-        return result == null ? str : new String(result);
+        return result == null ? str : new String(result, StandardCharsets.ISO_8859_1);
     }
 
     /**
@@ -5984,7 +5778,8 @@ public final class Strings {
 
     /**
      * Fully normalizes and capitalizes delimiter-separated words, leaving excluded words after the first token in lower case.
-     * Words and exclusions are compared after lower-casing with {@link Locale#ROOT}, so exclusion matching is case-insensitive.
+     * Words and exclusions are compared after lower-casing with {@link Locale#ROOT}. This preserves
+     * context-sensitive mappings such as Greek final sigma and can differ from {@link String#equalsIgnoreCase(String)}.
      * Non-excluded words use the full Unicode 17 titlecase mapping described by
      * {@link #capitalizeWordsFully(String, String)}.
      * Empty words between consecutive delimiters are preserved.
@@ -6004,7 +5799,7 @@ public final class Strings {
      * @param str the string to process, may be {@code null} or empty
      * @param delimiter the non-empty delimiter between words
      * @param excludedWords words to leave lower-cased after the first token; may be {@code null} or empty.
-     *        Matching is case-insensitive and the first token is always capitalized; compare
+     *        Matching uses the lower-case forms. The first token is always capitalized. Compare
      *        {@link #capitalizeWords(String, String, Collection)} (case-sensitive matching) and
      *        {@link #mapWords(String, String, Collection, Function)} (no first-token exemption)
      * @return the normalized words with each non-excluded word capitalized, or the original string if it is {@code null} or empty
@@ -6016,43 +5811,56 @@ public final class Strings {
     @MayReturnNull
     public static String capitalizeWordsFully(final String str, final String delimiter, final Collection<String> excludedWords)
             throws IllegalArgumentException {
+        return capitalizeDelimitedWords(str, delimiter, excludedWords, true);
+    }
+
+    private static String capitalizeDelimitedWords(final String str, final String delimiter, final Collection<String> excludedWords,
+            final boolean lowercaseRemainder) {
         N.checkArgNotEmpty(delimiter, cs.delimiter);
 
         if (str == null || str.isEmpty()) {
             return str;
         }
 
-        if (str.indexOf(delimiter) < 0) {
-            return isAsciiString(str) ? capitalizeAsciiDelimitedWords(str, delimiter, true) : capitalize(str.toLowerCase(Locale.ROOT));
-        }
-
-        final Set<String> normalizedExcludedWords;
-
-        if (N.isEmpty(excludedWords)) {
-            if (isAsciiString(str)) {
+        // The first token is never excluded. A single word needs no exclusion lookup.
+        if (excludedWords != null && str.indexOf(delimiter) < 0) {
+            if (lowercaseRemainder && isAsciiString(str)) {
                 return capitalizeAsciiDelimitedWords(str, delimiter, true);
             }
 
-            normalizedExcludedWords = null;
-        } else {
-            normalizedExcludedWords = N.newHashSet(excludedWords.size());
+            return capitalize(lowercaseRemainder ? str.toLowerCase(Locale.ROOT) : str);
+        }
 
-            for (final String excludedWord : excludedWords) {
-                if (excludedWord != null) {
-                    normalizedExcludedWords.add(excludedWord.toLowerCase(Locale.ROOT));
+        final Set<String> excluded;
+
+        if (N.isEmpty(excludedWords)) {
+            if (isAsciiString(str)) {
+                return capitalizeAsciiDelimitedWords(str, delimiter, lowercaseRemainder);
+            } else if (!lowercaseRemainder) {
+                return transformWords(str, delimiter, null);
+            }
+
+            excluded = null;
+        } else if (!lowercaseRemainder) {
+            excluded = N.newHashSet(excludedWords);
+        } else {
+            // Reserve for candidate keys, not occurrences. An arbitrary collection's size
+            // can still vastly exceed the number of distinct lower-case words.
+            final Collection<String> candidates = N.setElements(excludedWords);
+            excluded = N.newHashSet(Math.min(candidates.size(), N.SET_COPY_THRESHOLD));
+
+            for (final String word : candidates) {
+                if (word != null) {
+                    excluded.add(word.toLowerCase(Locale.ROOT));
                 }
             }
         }
 
-        final String[] words = splitPreserveAllTokens(str, delimiter);
-
-        for (int i = 0, len = words.length; i < len; i++) {
-            final String normalizedWord = words[i].toLowerCase(Locale.ROOT);
-            words[i] = i != 0 && normalizedExcludedWords != null && normalizedExcludedWords.contains(normalizedWord) ? normalizedWord
-                    : capitalize(normalizedWord);
-        }
-
-        return join(words, delimiter);
+        return transformWords(str, delimiter, (word, start) -> {
+            final String text = lowercaseRemainder ? word.toLowerCase(Locale.ROOT) : word;
+            // The first token is always capitalized, even if it is empty or excluded.
+            return start == 0 || excluded == null || !excluded.contains(text) ? capitalize(text) : text;
+        });
     }
 
     /**
@@ -6093,45 +5901,87 @@ public final class Strings {
     public static String mapWords(final String str, final Function<? super String, String> mapper) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        return mapWhitespaceSeparatedWords(str, mapper);
+        return isEmpty(str) ? str : transformWords(str, null, (word, start) -> mapper.apply(word));
     }
 
-    /**
-     * Applies {@code mapper} to each non-whitespace run in {@code str}, preserving the original whitespace.
-     */
-    private static String mapWhitespaceSeparatedWords(final String str, final Function<? super String, String> mapper) {
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
+    // A null delimiter selects nonempty whitespace-separated words. A literal delimiter
+    // also visits leading, trailing and adjacent empty tokens. Copy untouched spans only
+    // when a mapped word changes, preserving the original separators and input order.
+    // A null mapper titlecases only the first code point, without materializing each word.
+    private static String transformWords(final String str, final String delimiter, final ObjIntFunction<String, String> mapper) {
         final int len = str.length();
-        final StringBuilder sb = new StringBuilder(len);
-        int i = 0;
+        StringBuilder result = null;
+        int copied = 0;
+        int start = 0;
 
-        while (i < len) {
-            final int start = i;
-            final int cp = str.codePointAt(i);
+        while (true) {
+            int end;
 
-            if (Character.isWhitespace(cp)) {
-                do {
-                    i += Character.charCount(str.codePointAt(i));
-                } while (i < len && Character.isWhitespace(str.codePointAt(i)));
+            if (delimiter == null) {
+                while (start < len) {
+                    final int cp = str.codePointAt(start);
+                    if (!Character.isWhitespace(cp)) {
+                        break;
+                    }
+                    start += Character.charCount(cp);
+                }
 
-                sb.append(str, start, i);
+                if (start == len) {
+                    break;
+                }
+
+                end = start;
+                while (end < len) {
+                    final int cp = str.codePointAt(end);
+                    if (Character.isWhitespace(cp)) {
+                        break;
+                    }
+                    end += Character.charCount(cp);
+                }
             } else {
-                do {
-                    i += Character.charCount(str.codePointAt(i));
-                } while (i < len && !Character.isWhitespace(str.codePointAt(i)));
-
-                sb.append(mapWord(mapper, str.substring(start, i)));
+                final int index = str.indexOf(delimiter, start);
+                end = index < 0 ? len : index;
             }
+
+            final String mapped;
+            final int replacedEnd;
+            if (mapper == null && start == end) {
+                mapped = null;
+                replacedEnd = end;
+            } else if (mapper == null) {
+                // A literal delimiter can split a surrogate pair at either boundary of the word.
+                final int first = start + 1 == end ? str.charAt(start) : str.codePointAt(start);
+                mapped = Unicode17Data.TitleCaseData.titleCaseMapping(first);
+                replacedEnd = start + Character.charCount(first);
+            } else {
+                final String word = str.substring(start, end);
+                final String replacement = N.requireNonNull(mapper.apply(word, start), "mapper returned null");
+
+                if (start == 0 && end == len) {
+                    return replacement;
+                }
+
+                mapped = word.equals(replacement) ? null : replacement;
+                replacedEnd = end;
+            }
+
+            if (mapped != null) {
+                if (result == null) {
+                    result = new StringBuilder(boundedInitialStringBuilderCapacity(len));
+                }
+
+                result.append(str, copied, start).append(mapped);
+                copied = replacedEnd;
+            }
+
+            if (end == len) {
+                break;
+            }
+
+            start = delimiter == null ? end : end + delimiter.length();
         }
 
-        return sb.toString();
-    }
-
-    private static String mapWord(final Function<? super String, String> mapper, final String word) {
-        return N.requireNonNull(mapper.apply(word), "mapper returned null");
+        return result == null ? str : result.append(str, copied, len).toString();
     }
 
     /**
@@ -6170,20 +6020,7 @@ public final class Strings {
     @MayReturnNull
     public static String mapWords(final String str, final String delimiter, final Function<? super String, String> mapper)
             throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter); // NOSONAR
-        N.checkArgNotNull(mapper, cs.mapper); // NOSONAR
-
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        final String[] words = splitPreserveAllTokens(str, delimiter);
-
-        for (int i = 0, len = words.length; i < len; i++) {
-            words[i] = mapWord(mapper, words[i]);
-        }
-
-        return join(words, delimiter);
+        return mapWords(str, delimiter, null, mapper);
     }
 
     /**
@@ -6193,9 +6030,8 @@ public final class Strings {
      * <p>This method splits the input string by the specified delimiter and applies the mapper function to each word,
      * except for words that appear in the excludedWords collection. Leading, trailing, and interior empty tokens are preserved
      * and passed to {@code mapper} unless {@code excludedWords} contains the empty string.
-     * The words are then joined back together with the delimiter. Matching against {@code excludedWords} is case-sensitive.
-     * Unlike {@link #capitalizeWords(String, String, Collection)}, the first token is not exempted: an excluded word is
-     * left unmapped at every position, including the first.</p>
+     * Words are joined with the original delimiter. Exclusions are case-sensitive and apply to every token,
+     * including the first. {@link #capitalizeWords(String, String, Collection)} always capitalizes the first token.</p>
      *
      * <p>The method returns the original string if it is {@code null} or empty.</p>
      *
@@ -6206,7 +6042,7 @@ public final class Strings {
      * <pre>{@code
      * Set<String> excluded = Set.of("and", "or");
      * Strings.mapWords("jack and jill", " ", excluded, Strings::toUpperCase);  // returns "JACK and JILL"
-     * Strings.mapWords("and jack", " ", excluded, Strings::toUpperCase);       // returns "and JACK" (first token is not exempted)
+     * Strings.mapWords("and jack", " ", excluded, Strings::toUpperCase);       // returns "and JACK" (the first word is excluded)
      * Strings.mapWords("And jack", " ", excluded, Strings::toUpperCase);       // returns "AND JACK" (exclusion is case-sensitive)
      * Strings.mapWords("true or false", " ", excluded, s -> "*" + s + "*");    // returns "*true* or *false*"
      * Strings.mapWords("a b", " ", null, Strings::toUpperCase);                // returns "A B" (a null exclusion set exempts nothing)
@@ -6216,22 +6052,17 @@ public final class Strings {
      * @param str the string to be processed, may be {@code null} or empty. If it's {@code null} or empty, the method will return the input string
      *        after {@code delimiter} and {@code mapper} are validated.
      * @param delimiter the delimiter used to split the string into words; must not be {@code null} or empty
-     * @param excludedWords a collection of words to leave unmapped. Matching is case-sensitive, and an excluded word is
-     *        left unmapped at <i>every</i> position including the first — unlike
-     *        {@link #capitalizeWords(String, String, Collection)} and
-     *        {@link #capitalizeWordsFully(String, String, Collection)}, which both ignore the exclusion list for the
-     *        first token and therefore always capitalize it. {@code capitalizeWordsFully} also lowercases
-     *        every word and matches exclusions case-insensitively.
-     *        {@code null} or empty maps every word.
+     * @param excludedWords words to leave unmapped at any position, matched case-sensitively.
+     *        Pass {@code null} or an empty collection to map every word.
      * @param mapper the function used to map each word; must not be {@code null} and must not return {@code null}. If a word
      *        is in the excludedWords collection, it will not be mapped.
      * @return the processed string with all non-excluded words mapped using the provided mapper function, or the original string if it's {@code null} or empty.
      * @throws IllegalArgumentException if {@code delimiter} is {@code null} or empty, or if {@code mapper} is {@code null}.
-     *         Validation is <b>collaborator-first</b>: {@code delimiter} and {@code mapper} are checked before any short-circuit
-     *         return for a {@code null}/empty {@code str}. {@code excludedWords} may be {@code null}.
+     *         Both are checked even when {@code str} is {@code null} or empty.
      * @throws NullPointerException if {@code mapper} returns {@code null} for a word.
      * @see #mapWords(String, Function)
      * @see #mapWords(String, String, Function)
+     * @see #capitalizeWordsFully(String, String, Collection)
      */
     @MayReturnNull
     public static String mapWords(final String str, final String delimiter, final Collection<String> excludedWords,
@@ -6243,18 +6074,8 @@ public final class Strings {
             return str;
         }
 
-        if (N.isEmpty(excludedWords)) {
-            return mapWords(str, delimiter, mapper);
-        }
-
-        final String[] words = splitPreserveAllTokens(str, delimiter);
-        final Set<String> excludedWordSet = N.newHashSet(excludedWords);
-
-        for (int i = 0, len = words.length; i < len; i++) {
-            words[i] = excludedWordSet.contains(words[i]) ? words[i] : mapWord(mapper, words[i]);
-        }
-
-        return join(words, delimiter);
+        final Set<String> excluded = N.isEmpty(excludedWords) ? null : N.newHashSet(excludedWords);
+        return transformWords(str, delimiter, (word, start) -> excluded != null && excluded.contains(word) ? word : mapper.apply(word));
     }
 
     /**
@@ -6343,84 +6164,27 @@ public final class Strings {
             return str;
         }
 
-        if (!needsQuoteEscaping(str, quoteChar, escapeBothQuotes)) {
-            return str;
-        }
-
-        final StringBuilder sb = new StringBuilder(boundedInitialStringBuilderCapacity((long) str.length() + 16));
-
-        if (!escapeBothQuotes && quoteChar == _BACKSLASH) {
-            for (int i = 0, len = str.length(); i < len;) {
-                if (str.charAt(i) != _BACKSLASH) {
-                    sb.append(str.charAt(i++));
-                    continue;
-                }
-
-                final int runStart = i;
-                while (i < len && str.charAt(i) == _BACKSLASH) {
-                    i++;
-                }
-
-                final int runLength = i - runStart;
-                sb.append(str, runStart, i);
-
-                if ((runLength & 1) != 0) {
-                    sb.append(_BACKSLASH);
-                }
-            }
-
-            return sb.toString();
-        }
+        StringBuilder result = null;
+        int start = 0;
 
         for (int i = 0, len = str.length(); i < len; i++) {
             final char ch = str.charAt(i);
 
-            if ((ch == _BACKSLASH) && (i < (len - 1))) {
-                sb.append(ch);
-                sb.append(str.charAt(++i));
-            } else {
-                if (escapeBothQuotes ? (ch == _SINGLE_QUOTE) || (ch == _DOUBLE_QUOTE) : ch == quoteChar) {
-                    sb.append(_BACKSLASH);
-                }
-                sb.append(ch);
-            }
-        }
-
-        return sb.toString();
-    }
-
-    private static boolean needsQuoteEscaping(final String str, final char quoteChar, final boolean escapeBothQuotes) {
-        if (!escapeBothQuotes && quoteChar == _BACKSLASH) {
-            for (int i = 0, len = str.length(); i < len;) {
-                if (str.charAt(i++) != _BACKSLASH) {
-                    continue;
-                }
-
-                final int runStart = i - 1;
-
-                while (i < len && str.charAt(i) == _BACKSLASH) {
-                    i++;
-                }
-
-                if (((i - runStart) & 1) != 0) {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        for (int i = 0, len = str.length(); i < len; i++) {
-            final char ch = str.charAt(i);
-
-            if (ch == _BACKSLASH && i < len - 1) {
+            // In backslash mode only a pair of backslashes is already escaped. In other modes
+            // an existing escape consumes the following code unit regardless of its value.
+            if (ch == _BACKSLASH && i + 1 < len && (escapeBothQuotes || quoteChar != _BACKSLASH || str.charAt(i + 1) == _BACKSLASH)) {
                 i++;
             } else if (escapeBothQuotes ? ch == _SINGLE_QUOTE || ch == _DOUBLE_QUOTE : ch == quoteChar) {
-                return true;
+                if (result == null) {
+                    result = new StringBuilder(boundedInitialStringBuilderCapacity((long) len + 16));
+                }
+
+                result.append(str, start, i).append(_BACKSLASH);
+                start = i;
             }
         }
 
-        return false;
+        return result == null ? str : result.append(str, start, str.length()).toString();
     }
 
     // --------------------------------------------------------------------------
@@ -6535,13 +6299,8 @@ public final class Strings {
             return str;
         }
 
-        if (isSpaceNormalized(str)) {
-            return str;
-        }
-
-        final int len = str.length();
         int begin = 0;
-        int end = len;
+        int end = str.length();
 
         while (begin < end) {
             final int codePoint = str.codePointAt(begin);
@@ -6563,45 +6322,42 @@ public final class Strings {
             end -= Character.charCount(codePoint);
         }
 
-        final StringBuilder sb = new StringBuilder(end - begin);
-        boolean lastWasWhitespace = true; // suppress leading whitespace
+        // A trim-only change needs just a substring. Allocate a builder only when
+        // an interior run changes, then copy unchanged text in bulk.
+        StringBuilder result = null;
+        int start = begin;
 
         for (int i = begin; i < end;) {
             final int cp = str.codePointAt(i);
+            final int next = i + Character.charCount(cp);
 
-            if (isNormalizeSpaceWhitespace(cp)) {
-                if (!lastWasWhitespace) {
-                    sb.append(SK._SPACE);
-                    lastWasWhitespace = true;
+            if (!isNormalizeSpaceWhitespace(cp)) {
+                i = next;
+                continue;
+            }
+
+            final int whitespaceStart = i;
+            i = next;
+
+            while (i < end) {
+                final int following = str.codePointAt(i);
+                if (!isNormalizeSpaceWhitespace(following)) {
+                    break;
                 }
-            } else {
-                sb.appendCodePoint(cp);
-                lastWasWhitespace = false;
+                i += Character.charCount(following);
             }
 
-            i += Character.charCount(cp);
-        }
+            if (cp != SK._SPACE || i != next) {
+                if (result == null) {
+                    result = new StringBuilder(boundedInitialStringBuilderCapacity(end - begin - (i - whitespaceStart) + 1));
+                }
 
-        return sb.toString();
-    }
-
-    private static boolean isSpaceNormalized(final String str) {
-        boolean previousWasWhitespace = true;
-
-        for (int i = 0, len = str.length(); i < len;) {
-            final int codePoint = str.codePointAt(i);
-            final int charCount = Character.charCount(codePoint);
-            final boolean whitespace = isNormalizeSpaceWhitespace(codePoint);
-
-            if (whitespace && (previousWasWhitespace || codePoint != SK._SPACE || i + charCount == len)) {
-                return false;
+                result.append(str, start, whitespaceStart).append(SK._SPACE);
+                start = i;
             }
-
-            previousWasWhitespace = whitespace;
-            i += charCount;
         }
 
-        return true;
+        return result == null ? str.substring(begin, end) : result.append(str, start, end).toString();
     }
 
     /**
@@ -7139,11 +6895,12 @@ public final class Strings {
             return str;
         }
 
-        if (fromIndex >= str.length()) {
+        fromIndex = Math.max(0, fromIndex);
+
+        // Reject impossible matches before allocating the case-folded target and KMP failure table.
+        if (target.length() > str.length() - fromIndex) {
             return str;
         }
-
-        fromIndex = Math.max(0, fromIndex);
 
         if (replacement == null) {
             replacement = "";
@@ -7153,68 +6910,72 @@ public final class Strings {
             return str;
         }
 
-        // Search on the original string (regionMatches-based for ignoreCase): lowercasing the whole
-        // string would shift the indices for length-changing case mappings (e.g. U+0130 -> "i" + U+0307).
-        final char[] foldedTarget;
-        final int[] failure;
-
-        // Only the target is checked for surrogates: no case mapping crosses between the BMP and the supplementary planes or
-        // turns a surrogate into a non-surrogate, so a surrogate in the haystack can never match a surrogate-free target under
-        // either engine. Scanning the whole haystack here made a find-next loop quadratic.
-        if (ignoreCase && shouldUseIgnoreCaseKmp(str.length() - fromIndex, target.length()) && !containsSurrogate(target, 0, target.length())) {
-            foldedTarget = foldIgnoreCase(target, false);
-            failure = createKmpFailureTable(foldedTarget);
-        } else {
-            foldedTarget = null;
-            failure = null;
+        if (!ignoreCase && fromIndex == 0 && max < 0 && target.length() == 1 && replacement.length() == 1) {
+            return str.replace(target.charAt(0), replacement.charAt(0));
         }
 
-        int end = ignoreCase ? indexOfIgnoreCase(str, target, fromIndex, foldedTarget, failure) : str.indexOf(target, fromIndex);
+        // Search the original string. Lowercasing all of it could shift the
+        // offsets of length-changing case mappings such as U+0130.
+        final IgnoreCaseSearch search = ignoreCase ? compileIgnoreCaseSearch(target, str.length() - fromIndex, false) : null;
+        int end = ignoreCase ? findIgnoreCase(str, target, fromIndex, false, search) : str.indexOf(target, fromIndex);
 
         if (end == N.INDEX_NOT_FOUND) {
             return str;
         }
 
         final int substrLength = target.length();
-        int start = fromIndex;
-        int removedPrefixLength = 0;
+        int start = 0;
+        int prefixLength = 0;
 
-        // Consume a discarded prefix before allocating. Once output survives, keep the main append loop branch-free.
-        if (replacement.isEmpty() && end == 0) {
+        // A short retained prefix can precede a huge deletion run. Account for that run before
+        // sizing the builder, even when the search started partway through the input.
+        if (replacement.isEmpty()) {
+            prefixLength = end;
+
             do {
                 start = end + substrLength;
 
                 if (--max == 0) {
-                    return str.substring(start);
+                    return removeRange(str, prefixLength, start);
                 }
 
-                end = ignoreCase ? indexOfIgnoreCase(str, target, start, foldedTarget, failure) : str.indexOf(target, start);
+                end = ignoreCase ? findIgnoreCase(str, target, start, false, search) : str.indexOf(target, start);
             } while (end == start);
 
             if (end == N.INDEX_NOT_FOUND) {
-                return str.substring(start);
+                return removeRange(str, prefixLength, start);
             }
-
-            removedPrefixLength = start;
         }
 
-        // One match is already known. Preallocate only the minimum growth guaranteed by that match;
-        // estimating multiple matches can request a huge buffer even when only one match exists.
-        final long minimumCapacity = (long) str.length() - removedPrefixLength + Math.max(0, replacement.length() - target.length());
-        final int initialCapacity = minimumCapacity <= N.MAX_ARRAY_SIZE ? (int) minimumCapacity : str.length();
+        // Only the first pending match is guaranteed. Its effect gives a lower bound for a growing
+        // result and an upper bound for a shrinking one. A run of deletions may already be accounted for.
+        final int removed = start - prefixLength;
+        final boolean shrinking = replacement.length() < substrLength;
+        final long oneMatchLength = (long) str.length() - removed + replacement.length() - substrLength;
+        final int initialCapacity = shrinking ? initialShrinkCapacity(end - removed + replacement.length(), (int) oneMatchLength)
+                : oneMatchLength <= N.MAX_ARRAY_SIZE ? (int) oneMatchLength : str.length();
+        final boolean capped = shrinking && initialCapacity < oneMatchLength;
         final StringBuilder sb = new StringBuilder(initialCapacity);
 
-        sb.append(str, 0, fromIndex);
+        if (prefixLength > 0) {
+            sb.append(str, 0, prefixLength);
+        }
 
         while (end != N.INDEX_NOT_FOUND) {
+            final int next = end + substrLength;
+            if (capped && end - start + replacement.length() > sb.capacity() - sb.length()) {
+                final int retained = sb.length() + (end - start) + replacement.length();
+                sb.ensureCapacity(nextShrinkCapacity(retained, next - removed, str.length() - next));
+            }
+
             sb.append(str, start, end).append(replacement);
-            start = end + substrLength;
+            start = next;
 
             if (--max == 0) {
                 break;
             }
 
-            end = ignoreCase ? indexOfIgnoreCase(str, target, start, foldedTarget, failure) : str.indexOf(target, start);
+            end = ignoreCase ? findIgnoreCase(str, target, start, false, search) : str.indexOf(target, start);
         }
 
         sb.append(str, start, str.length());
@@ -7266,7 +7027,7 @@ public final class Strings {
      * <pre>{@code
      * Strings.replaceBetween("Hello [World]!", "[", "]", "Java");  // returns "Hello [Java]!"
      * Strings.replaceBetween("Start<old>End", "<", ">", "new");    // returns "Start<new>End"
-     * Strings.replaceBetween("A{B{C}D}E", "{", "}", "X");          // returns "A{X}D}E"
+     * Strings.replaceBetween("A[B[C]D]E", "[", "]", "X");          // returns "A[X]D]E"
      * Strings.replaceBetween("No delimiters", "[", "]", "test");   // returns "No delimiters"
      * Strings.replaceBetween("Only[Start", "[", "]", "test");      // returns "Only[Start"
      * Strings.replaceBetween(null, "[", "]", "test");              // returns null
@@ -7586,42 +7347,110 @@ public final class Strings {
      */
     @MayReturnNull
     public static String removeAll(final String str, final int fromIndex, final char removeChar) {
-        if (str == null || str.isEmpty()) {
+        return removeMatchingChars(str, fromIndex, removeChar);
+    }
+
+    // A negative sentinel is distinct from every UTF-16 code unit, including NUL and U+FFFF.
+    private static boolean matchesChar(final char ch, final int target) {
+        return target == MATCH_WHITESPACE ? Character.isWhitespace(ch) : ch == target;
+    }
+
+    private static int nextMatchingChar(final String str, final int fromIndex, final int target) {
+        if (target != MATCH_WHITESPACE) {
+            return str.indexOf(target, fromIndex);
+        }
+
+        for (int i = fromIndex, len = str.length(); i < len; i++) {
+            if (Character.isWhitespace(str.charAt(i))) {
+                return i;
+            }
+        }
+
+        return N.INDEX_NOT_FOUND;
+    }
+
+    private static String removeMatchingChars(final String str, final int fromIndex, final int target) {
+        if (isEmpty(str)) {
             return str;
         }
 
-        final int index = str.indexOf(removeChar, fromIndex);
-        if (index == N.INDEX_NOT_FOUND) {
+        final int first = nextMatchingChar(str, fromIndex, target);
+        if (first < 0) {
             return str;
-        } else {
-            int end = str.length();
+        }
 
-            while (end > index && str.charAt(end - 1) == removeChar) {
-                end--;
+        int end = str.length();
+        while (end > first && matchesChar(str.charAt(end - 1), target)) {
+            end--;
+        }
+
+        if (end == first) {
+            return str.substring(0, first);
+        }
+
+        // Exclude the entire first run before sizing the buffer. Long padding at
+        // either end should cost only the space needed for the retained substring.
+        int after = first + 1;
+        while (after < end && matchesChar(str.charAt(after), target)) {
+            after++;
+        }
+
+        final int removed = after - first;
+        final int maxLength = end - removed;
+        final boolean large = maxLength > LARGE_REMOVAL_LENGTH;
+
+        // A single gap needs no filtering after the retained spans are found. Using substrings
+        // also keeps compact strings in one-byte form without inflating a builder for Unicode.
+        int read = after;
+        if (first == 0 || large) {
+            read = nextMatchingChar(str, after, target);
+            if (read < 0 || read >= end) {
+                return first == 0 ? str.substring(after, end) : str.substring(0, first).concat(str.substring(after, end));
             }
+        }
 
-            if (end == index) {
-                return str.substring(0, index);
-            }
+        int count = read - removed;
+        char[] result = new char[initialShrinkCapacity(count, maxLength)];
+        str.getChars(0, first, result, 0);
+        if (read > after) {
+            str.getChars(after, read, result, first);
+        }
 
-            final char[] cbuf = new char[end - 1];
-
-            if (index > 0) {
-                str.getChars(0, index, cbuf, 0);
-            }
-
-            int count = index;
-
-            for (int i = index + 1; i < end; i++) {
-                final char ch = str.charAt(i);
-
-                if (ch != removeChar) {
-                    cbuf[count++] = ch;
+        for (int i = read; i < end;) {
+            // Even if every character survives, this chunk fits without a per-character resize check.
+            final int limit = i + Math.min(end - i, result.length - count);
+            while (i < limit) {
+                final char ch = str.charAt(i++);
+                if (!matchesChar(ch, target)) {
+                    result[count++] = ch;
                 }
             }
 
-            return new String(cbuf, 0, count);
+            if (count == result.length && i < end) {
+                result = java.util.Arrays.copyOf(result, nextShrinkCapacity(count, i - removed, end - i));
+            }
         }
+
+        return new String(result, 0, count);
+    }
+
+    // Repeated padding can leave very little text. Allow 256 more characters when the known prefix
+    // is small relative to a large input. Keep one buffer for short or prefix-dominated strings.
+    private static int initialShrinkCapacity(final int retained, final int maxLength) {
+        return maxLength > LARGE_REMOVAL_LENGTH && retained <= maxLength / 8 ? retained + 256 : maxLength;
+    }
+
+    // Double the buffer when at most a quarter of the scanned text survives. A mostly retained header
+    // can also precede megabytes of padding. Limit that first expansion, but skip intermediate buffers
+    // that would copy more than a quarter of the maximum result. The upper bound fits the input.
+    private static int nextShrinkCapacity(final int retained, final int scanned, final int remaining) {
+        if (retained <= scanned / 4) {
+            return retained + Math.min(retained, remaining);
+        }
+
+        final int maxLength = retained + remaining;
+        final long estimate = Math.max(MAX_INITIAL_STRING_BUILDER_CAPACITY, 8L * retained);
+        return estimate <= maxLength / 4 ? (int) estimate : maxLength;
     }
 
     /**
@@ -7770,11 +7599,7 @@ public final class Strings {
      *         If the input string is {@code null} or empty, the method will return an empty String array.
      */
     public static String[] split(final String str, final char delimiter) {
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, false, false);
+        return split(str, delimiter, Integer.MAX_VALUE, false);
     }
 
     /**
@@ -7806,11 +7631,7 @@ public final class Strings {
      *         If the input string is {@code null} or empty, the method will return an empty String array.
      */
     public static String[] split(final String str, final char delimiter, final boolean trim) {
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, trim, false);
+        return split(str, delimiter, Integer.MAX_VALUE, trim);
     }
 
     /**
@@ -7850,13 +7671,7 @@ public final class Strings {
      * @see #split(String, String, int)
      */
     public static String[] split(final String str, final char delimiter, final int max) throws IllegalArgumentException {
-        N.checkArgPositive(max, cs.max);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, max, false, false);
+        return split(str, delimiter, max, false);
     }
 
     /**
@@ -7902,12 +7717,7 @@ public final class Strings {
      */
     public static String[] split(final String str, final char delimiter, final int max, final boolean trim) throws IllegalArgumentException {
         N.checkArgPositive(max, cs.max);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, max, trim, false);
+        return splitWorker(str, delimiter, null, max, trim, false);
     }
 
     /**
@@ -7939,13 +7749,7 @@ public final class Strings {
      * @see #splitOnWhitespace(String)
      */
     public static String[] split(final String str, final String delimiter) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, false, false);
+        return split(str, delimiter, Integer.MAX_VALUE, false);
     }
 
     /**
@@ -7981,13 +7785,7 @@ public final class Strings {
      * @see #splitOnWhitespace(String, boolean)
      */
     public static String[] split(final String str, final String delimiter, final boolean trim) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, trim, false);
+        return split(str, delimiter, Integer.MAX_VALUE, trim);
     }
 
     /**
@@ -8027,14 +7825,7 @@ public final class Strings {
      * @see #splitOnWhitespace(String, int)
      */
     public static String[] split(final String str, final String delimiter, final int max) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-        N.checkArgPositive(max, cs.max);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, max, false, false);
+        return split(str, delimiter, max, false);
     }
 
     /**
@@ -8082,12 +7873,7 @@ public final class Strings {
     public static String[] split(final String str, final String delimiter, final int max, final boolean trim) throws IllegalArgumentException {
         N.checkArgNotEmpty(delimiter, cs.delimiter);
         N.checkArgPositive(max, cs.max);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitWorker(str, delimiter, max, trim, false);
+        return splitWorker(str, delimiter.charAt(0), delimiter, max, trim, false);
     }
 
     /**
@@ -8113,11 +7899,7 @@ public final class Strings {
      * @see #splitOnWhitespacePreserveAllTokens(String)
      */
     public static String[] splitOnWhitespace(final String str) {
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitOnWhitespaceWorker(str, Integer.MAX_VALUE, false, false);
+        return splitOnWhitespace(str, Integer.MAX_VALUE, false);
     }
 
     /**
@@ -8141,11 +7923,7 @@ public final class Strings {
      * @see #splitOnWhitespace(String)
      */
     public static String[] splitOnWhitespace(final String str, final boolean trim) {
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitOnWhitespaceWorker(str, Integer.MAX_VALUE, trim, false);
+        return splitOnWhitespace(str, Integer.MAX_VALUE, trim);
     }
 
     /**
@@ -8177,13 +7955,7 @@ public final class Strings {
      * @see #splitOnWhitespace(String)
      */
     public static String[] splitOnWhitespace(final String str, final int max) throws IllegalArgumentException {
-        N.checkArgPositive(max, cs.max);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitOnWhitespaceWorker(str, max, false, false);
+        return splitOnWhitespace(str, max, false);
     }
 
     /**
@@ -8217,19 +7989,14 @@ public final class Strings {
      */
     public static String[] splitOnWhitespace(final String str, final int max, final boolean trim) throws IllegalArgumentException {
         N.checkArgPositive(max, cs.max);
-
-        if (isEmpty(str)) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        return splitOnWhitespaceWorker(str, max, trim, false);
+        return splitWorker(str, MATCH_WHITESPACE, null, max, trim, false);
     }
 
     /**
      * Splits the provided text into an array, separator specified, preserving all tokens, including empty tokens created by adjacent separators.
      *
-     * <p>The separator is not included in the returned String array. Adjacent separators are treated as separators for empty tokens.
-     * This is an alternative to using StringTokenizer.</p>
+     * <p>The separator is omitted. Each pair of adjacent separators encloses one empty token.
+     * A leading or trailing separator also produces an empty token.</p>
      *
      * <p>An empty String array {@code []} will be returned if the input string is {@code null}.
      * A String array with single empty String: {@code [""]} will be returned if the input string is empty.</p>
@@ -8252,13 +8019,7 @@ public final class Strings {
      *         or a String array with single empty String: {@code [""]} will be returned if the input string is empty.
      */
     public static String[] splitPreserveAllTokens(final String str, final char delimiter) {
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, false, true);
+        return splitPreserveAllTokens(str, delimiter, Integer.MAX_VALUE, false);
     }
 
     /**
@@ -8288,13 +8049,7 @@ public final class Strings {
      *         or a String array with single empty String: {@code [""]} will be returned if the input string is empty.
      */
     public static String[] splitPreserveAllTokens(final String str, final char delimiter, final boolean trim) {
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, trim, true);
+        return splitPreserveAllTokens(str, delimiter, Integer.MAX_VALUE, trim);
     }
 
     /**
@@ -8367,14 +8122,7 @@ public final class Strings {
      */
     public static String[] splitPreserveAllTokens(final String str, final char delimiter, final int max, final boolean trim) throws IllegalArgumentException {
         N.checkArgPositive(max, cs.max);
-
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitWorker(str, delimiter, max, trim, true);
+        return splitWorker(str, delimiter, null, max, trim, true);
     }
 
     /**
@@ -8408,15 +8156,7 @@ public final class Strings {
      * @see #splitOnWhitespacePreserveAllTokens(String)
      */
     public static String[] splitPreserveAllTokens(final String str, final String delimiter) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, false, true);
+        return splitPreserveAllTokens(str, delimiter, Integer.MAX_VALUE, false);
     }
 
     /**
@@ -8450,15 +8190,7 @@ public final class Strings {
      * @see #splitOnWhitespacePreserveAllTokens(String, boolean)
      */
     public static String[] splitPreserveAllTokens(final String str, final String delimiter, final boolean trim) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitWorker(str, delimiter, Integer.MAX_VALUE, trim, true);
+        return splitPreserveAllTokens(str, delimiter, Integer.MAX_VALUE, trim);
     }
 
     /**
@@ -8496,16 +8228,7 @@ public final class Strings {
      * @see #splitOnWhitespacePreserveAllTokens(String, int)
      */
     public static String[] splitPreserveAllTokens(final String str, final String delimiter, final int max) throws IllegalArgumentException {
-        N.checkArgNotEmpty(delimiter, cs.delimiter);
-        N.checkArgPositive(max, cs.max);
-
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitWorker(str, delimiter, max, false, true);
+        return splitPreserveAllTokens(str, delimiter, max, false);
     }
 
     /**
@@ -8546,21 +8269,14 @@ public final class Strings {
     public static String[] splitPreserveAllTokens(final String str, final String delimiter, final int max, final boolean trim) throws IllegalArgumentException {
         N.checkArgNotEmpty(delimiter, cs.delimiter);
         N.checkArgPositive(max, cs.max);
-
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitWorker(str, delimiter, max, trim, true);
+        return splitWorker(str, delimiter.charAt(0), delimiter, max, trim, true);
     }
 
     /**
      * Splits the given string on whitespace, preserving empty tokens created at boundaries and by adjacent whitespace.
      *
-     * <p>Whitespace is defined by {@link Character#isWhitespace(char)}. Adjacent whitespace characters each
-     * produce an empty token, matching {@link #splitPreserveAllTokens(String, char)} on a space when the
+     * <p>Whitespace is defined by {@link Character#isWhitespace(char)}. Each pair of adjacent whitespace
+     * characters encloses one empty token, matching {@link #splitPreserveAllTokens(String, char)} on a space when the
      * input contains only spaces. A {@code null} input returns {@code []}; an empty input returns {@code [""]}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -8577,13 +8293,7 @@ public final class Strings {
      * @see #splitPreserveAllTokens(String, String)
      */
     public static String[] splitOnWhitespacePreserveAllTokens(final String str) {
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitOnWhitespaceWorker(str, Integer.MAX_VALUE, false, true);
+        return splitOnWhitespacePreserveAllTokens(str, Integer.MAX_VALUE, false);
     }
 
     /**
@@ -8603,13 +8313,7 @@ public final class Strings {
      * @see #splitOnWhitespacePreserveAllTokens(String)
      */
     public static String[] splitOnWhitespacePreserveAllTokens(final String str, final boolean trim) {
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitOnWhitespaceWorker(str, Integer.MAX_VALUE, trim, true);
+        return splitOnWhitespacePreserveAllTokens(str, Integer.MAX_VALUE, trim);
     }
 
     /**
@@ -8634,15 +8338,7 @@ public final class Strings {
      * @see #splitOnWhitespacePreserveAllTokens(String)
      */
     public static String[] splitOnWhitespacePreserveAllTokens(final String str, final int max) throws IllegalArgumentException {
-        N.checkArgPositive(max, cs.max);
-
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitOnWhitespaceWorker(str, max, false, true);
+        return splitOnWhitespacePreserveAllTokens(str, max, false);
     }
 
     /**
@@ -8668,236 +8364,86 @@ public final class Strings {
      */
     public static String[] splitOnWhitespacePreserveAllTokens(final String str, final int max, final boolean trim) throws IllegalArgumentException {
         N.checkArgPositive(max, cs.max);
-
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { EMPTY };
-        }
-
-        return splitOnWhitespaceWorker(str, max, trim, true);
+        return splitWorker(str, MATCH_WHITESPACE, null, max, trim, true);
     }
 
     /**
-     * Splits a string around a single character delimiter, with optional trimming and token preservation.
+     * Common literal and whitespace split. Callers validate the delimiter, then the positive limit,
+     * even for an empty or null source. A one-character delimiter uses {@link String#indexOf(int, int)}
+     * without manufacturing a temporary string.
      *
-     * <p>When {@code preserveAllTokens} is {@code true}, consecutive delimiters produce empty strings;
-     * when {@code false}, they are skipped. The {@code max} parameter limits the number of result entries.</p>
-     *
-     * <p><b>Precondition (C-551):</b> {@code max} is positive. It is NOT re-validated here: every public caller
-     * validates it first (after the delimiter where the public method takes a {@code String} one), before a
-     * {@code null} or empty {@code str} can short-circuit.</p>
-     *
-     * @param str the string to split, may be {@code null} or empty
-     * @param delimiter the character delimiter to split on
-     * @param max the maximum number of substrings to return; positive, already validated by the caller
-     * @param trim {@code true} to apply {@link String#trim()} semantics after token selection; when empty tokens are not preserved,
-     *        filtering happens first and trimming never removes a result entry
-     * @param preserveAllTokens {@code true} to preserve empty tokens between consecutive delimiters
-     * @return an array of substrings; never {@code null}
+     * @param str string to split, possibly null
+     * @param delimiterChar first delimiter character or {@link #MATCH_WHITESPACE}
+     * @param delimiter the full delimiter for string overloads, otherwise null
+     * @param max maximum number of retained tokens, already validated
+     * @param trim whether to trim after token selection
+     * @param preserveAllTokens whether to retain boundary and adjacent empty tokens
+     * @return the selected tokens in order
      */
-    private static String[] splitWorker(final String str, final char delimiter, final int max, final boolean trim, final boolean preserveAllTokens) {
+    private static String[] splitWorker(final String str, final int delimiterChar, final String delimiter, final int max, final boolean trim,
+            final boolean preserveAllTokens) {
         if (str == null) {
             return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return preserveAllTokens ? new String[] { EMPTY } : N.EMPTY_STRING_ARRAY;
         }
 
         final int len = str.length();
-
-        if (max == 1) {
-            int start = 0;
-
-            if (!preserveAllTokens) {
-                while (start < len && str.charAt(start) == delimiter) {
-                    start++;
-                }
-            }
-
-            return start < len || preserveAllTokens ? new String[] { splitToken(str, start, len, trim) } : N.EMPTY_STRING_ARRAY;
-        }
-
-        final List<String> substrs = new ArrayList<>();
-
+        final int delimiterLength = delimiter == null ? 1 : delimiter.length();
+        String first = null;
+        List<String> tokens = null;
         int start = 0;
-        int index;
+        int remaining = max;
 
-        while ((index = str.indexOf(delimiter, start)) >= 0) {
-            if (index > start || preserveAllTokens) {
-                substrs.add(splitToken(str, start, index, trim));
-
-                if (substrs.size() == max - 1) {
-                    start = index + 1;
-
-                    if (!preserveAllTokens) {
-                        while (start < len && str.charAt(start) == delimiter) {
-                            start++;
-                        }
-                    }
-
-                    if (start < len || preserveAllTokens) {
-                        substrs.add(splitToken(str, start, len, trim));
-                    }
-
-                    return substrs.toArray(N.EMPTY_STRING_ARRAY);
-                }
-            }
-
-            start = index + 1;
-        }
-
-        if (start < len || preserveAllTokens) {
-            substrs.add(splitToken(str, start, len, trim));
-        }
-
-        return substrs.toArray(N.EMPTY_STRING_ARRAY);
-    }
-
-    /**
-     * Splits a string around a string delimiter (single- or multi-character), with optional trimming and token
-     * preservation. Whitespace splitting lives in {@link #splitOnWhitespaceWorker(String, int, boolean, boolean)}.
-     *
-     * <p><b>Precondition (C-551):</b> {@code delimiter} is non-empty and {@code max} is positive. Neither is
-     * re-validated here: every public caller validates both first, in the documented order (delimiter, then
-     * {@code max}, before a {@code null} or empty {@code str} can short-circuit).</p>
-     *
-     * @param str the string to split, may be {@code null} or empty
-     * @param delimiter the string delimiter to split on; non-empty, already validated by the caller
-     * @param max the maximum number of substrings to return; positive, already validated by the caller
-     * @param trim {@code true} to apply {@link String#trim()} semantics after token selection; when empty tokens are not preserved,
-     *        filtering happens first and trimming never removes a result entry
-     * @param preserveAllTokens {@code true} to preserve empty tokens between consecutive delimiters
-     * @return an array of substrings; never {@code null}
-     */
-    private static String[] splitWorker(final String str, final String delimiter, final int max, final boolean trim, final boolean preserveAllTokens) {
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return preserveAllTokens ? new String[] { EMPTY } : N.EMPTY_STRING_ARRAY;
-        }
-
-        if (delimiter.length() == 1) {
-            return splitWorker(str, delimiter.charAt(0), max, trim, preserveAllTokens);
-        }
-
-        final int delimiterLength = delimiter.length();
-        final int len = str.length();
-
-        if (max == 1) {
-            int start = 0;
-
-            if (!preserveAllTokens) {
-                while (str.startsWith(delimiter, start)) {
-                    start += delimiterLength;
-                }
-            }
-
-            return start < len || preserveAllTokens ? new String[] { splitToken(str, start, len, trim) } : N.EMPTY_STRING_ARRAY;
-        }
-
-        final List<String> substrs = new ArrayList<>();
-
-        int i = 0;
-        int idx = -1;
-
-        while (i <= len - delimiterLength) {
-            if (substrs.size() == max - 1 && (preserveAllTokens || !str.startsWith(delimiter, i))) {
-                substrs.add(splitToken(str, i, len, trim));
-                return substrs.toArray(N.EMPTY_STRING_ARRAY);
-            }
-
-            if ((idx = str.indexOf(delimiter, i)) < 0) {
+        while (remaining > 1 && start < len) {
+            final int end = delimiterLength == 1 ? nextMatchingChar(str, start, delimiterChar) : str.indexOf(delimiter, start);
+            if (end < 0) {
                 break;
             }
 
-            if (idx > i) {
-                substrs.add(splitToken(str, i, idx, trim));
-            } else if (preserveAllTokens) {
-                substrs.add(EMPTY);
+            if (end > start || preserveAllTokens) {
+                final String token = splitToken(str, start, end, trim);
+                if (first == null) {
+                    first = token;
+                } else {
+                    if (tokens == null) {
+                        tokens = new ArrayList<>(Math.min(max, 10));
+                        tokens.add(first);
+                    }
+
+                    tokens.add(token);
+                }
+
+                remaining--;
             }
 
-            i = idx + delimiterLength;
+            start = end + delimiterLength;
         }
 
-        if (i < len) {
-            substrs.add(splitToken(str, i, len, trim));
-        } else if (preserveAllTokens) {
-            // Keep the empty token after a trailing delimiter, as in the single-character worker.
-            substrs.add(EMPTY);
+        // At the limit only the leading skipped separators disappear. Every separator
+        // after the next retained character belongs to the remainder, even a trailing one.
+        if (remaining == 1 && !preserveAllTokens) {
+            while (start < len && (delimiterLength == 1 ? matchesChar(str.charAt(start), delimiterChar) : str.startsWith(delimiter, start))) {
+                start += delimiterLength;
+            }
         }
 
-        return substrs.toArray(N.EMPTY_STRING_ARRAY);
+        return splitResult(tokens, first, start < len || preserveAllTokens ? splitToken(str, start, len, trim) : null);
     }
 
-    /**
-     * Splits {@code str} on {@link Character#isWhitespace(char)}, with optional trimming and token preservation.
-     *
-     * @param str the string to split; callers reject {@code null} and empty before delegating here
-     * @param max the maximum number of substrings to return (must be positive, validated by caller)
-     * @param trim {@code true} to apply {@link String#trim()} semantics after token selection; trimming never removes a result entry
-     * @param preserveAllTokens {@code true} to preserve empty tokens between consecutive whitespace
-     * @return an array of substrings; never {@code null}
-     */
-    private static String[] splitOnWhitespaceWorker(final String str, final int max, final boolean trim, final boolean preserveAllTokens) {
-        final int len = str.length();
-
-        if (max == 1) {
-            int start = 0;
-
-            if (!preserveAllTokens) {
-                while (start < len && Character.isWhitespace(str.charAt(start))) {
-                    start++;
-                }
+    // A single separator needs only the result array. Null means no token, distinct from a retained empty token.
+    private static String[] splitResult(final List<String> tokens, final String first, final String last) {
+        if (tokens == null) {
+            if (first == null) {
+                return last == null ? N.EMPTY_STRING_ARRAY : new String[] { last };
             }
 
-            return start < len || preserveAllTokens ? new String[] { splitToken(str, start, len, trim) } : N.EMPTY_STRING_ARRAY;
+            return last == null ? new String[] { first } : new String[] { first, last };
         }
 
-        final List<String> substrs = new ArrayList<>();
-
-        int start = 0;
-        boolean match = false;
-        boolean lastMatch = false;
-        int sizePlus1 = 1;
-        int i = 0;
-
-        while (i < len) {
-            if (Character.isWhitespace(str.charAt(i))) {
-                if (match || preserveAllTokens) {
-                    lastMatch = true;
-                    sizePlus1++;
-                    substrs.add(splitToken(str, start, i, trim));
-                    match = false;
-
-                    if (sizePlus1 == max) {
-                        start = i + 1;
-
-                        if (!preserveAllTokens) {
-                            while (start < len && Character.isWhitespace(str.charAt(start))) {
-                                start++;
-                            }
-                        }
-
-                        if (start < len || preserveAllTokens) {
-                            substrs.add(splitToken(str, start, len, trim));
-                        }
-
-                        return substrs.toArray(N.EMPTY_STRING_ARRAY);
-                    }
-                }
-                start = ++i;
-                continue;
-            }
-            lastMatch = false;
-            match = true;
-            i++;
+        if (last != null) {
+            tokens.add(last);
         }
 
-        if (match || (preserveAllTokens && lastMatch)) {
-            substrs.add(splitToken(str, start, i, trim));
-        }
-
-        return substrs.toArray(N.EMPTY_STRING_ARRAY);
+        return tokens.toArray(N.EMPTY_STRING_ARRAY);
     }
 
     /**
@@ -8969,13 +8515,7 @@ public final class Strings {
      *         If the input string is {@code null}, return an empty String array. If the input string is empty, return a String array with one empty String inside.
      */
     public static String[] splitToLines(final String str) {
-        if (str == null) {
-            return N.EMPTY_STRING_ARRAY;
-        } else if (str.isEmpty()) {
-            return new String[] { Strings.EMPTY };
-        }
-
-        return lineSplitter.splitToArray(str);
+        return splitToLines(str, false, false);
     }
 
     /**
@@ -9025,17 +8565,8 @@ public final class Strings {
             return new String[] { Strings.EMPTY };
         }
 
-        if (trim) {
-            return splitToLinesAndTrim(str, omitEmptyLines);
-        } else if (omitEmptyLines) {
-            return omitEmptyLinesLineSplitter.splitToArray(str);
-        } else {
-            return lineSplitter.splitToArray(str);
-        }
-    }
-
-    private static String[] splitToLinesAndTrim(final String str, final boolean omitEmptyLines) {
-        final List<String> lines = new ArrayList<>();
+        String first = null;
+        List<String> lines = null;
         final int len = str.length();
         int start = 0;
 
@@ -9044,10 +8575,19 @@ public final class Strings {
 
             // Same line boundaries as Splitter.forLines(), including CRLF as one separator.
             if (ch <= '\r' ? ch >= '\n' : ch == 0x85 || ch == 0x2028 || ch == 0x2029) {
-                final String line = trimmedSubstring(str, start, i);
+                final String line = splitToken(str, start, i, trim);
 
                 if (!omitEmptyLines || !line.isEmpty()) {
-                    lines.add(line);
+                    if (first == null) {
+                        first = line;
+                    } else {
+                        if (lines == null) {
+                            lines = new ArrayList<>();
+                            lines.add(first);
+                        }
+
+                        lines.add(line);
+                    }
                 }
 
                 if (ch == '\r' && i + 1 < len && str.charAt(i + 1) == '\n') {
@@ -9058,13 +8598,8 @@ public final class Strings {
             }
         }
 
-        final String line = trimmedSubstring(str, start, len);
-
-        if (!omitEmptyLines || !line.isEmpty()) {
-            lines.add(line);
-        }
-
-        return lines.toArray(N.EMPTY_STRING_ARRAY);
+        final String line = splitToken(str, start, len, trim);
+        return splitResult(lines, first, !omitEmptyLines || !line.isEmpty() ? line : null);
     }
 
     // -----------------------------------------------------------------------
@@ -9279,17 +8814,7 @@ public final class Strings {
      * @param strs the array of strings to be stripped. Each string in the array will be updated in-place &mdash; this is a {@code void}, in-place mutator, not a pure function that returns a new array.
      */
     public static void stripEach(final String[] strs) {
-        if (N.isEmpty(strs)) {
-            return;
-        }
-
-        for (int i = 0, len = strs.length; i < len; i++) {
-            final String str = strs[i];
-
-            if (isNotEmpty(str)) {
-                strs[i] = strip(str, null, false);
-            }
-        }
+        stripEach(strs, null);
     }
 
     /**
@@ -9405,19 +8930,15 @@ public final class Strings {
     /**
      * Strips any of a set of characters from the start and end of a String.
      *
-     * <p>This is similar to {@link String#trim()} but allows the characters to be stripped to be controlled.</p>
+     * <p>A {@code null} or empty input is returned unchanged. A {@code null} removal set uses the whitespace
+     * rules of {@link #strip(String)}. An empty removal set leaves the input unchanged.</p>
      *
-     * <p>A {@code null} input String returns {@code null}. An empty string ("") input returns the empty string.</p>
+     * <p>Matching respects whole Unicode code points. Removing U+1F600 from an edge that contains
+     * U+1F601 leaves it intact even though the two share a high surrogate. A lone surrogate matches
+     * only the same unpaired surrogate in {@code stripChars}. Long removal sets are indexed lazily
+     * when repeated searches would otherwise rescan them.</p>
      *
-     * <p>If the stripChars String is {@code null}, whitespace is stripped as defined by {@link Character#isWhitespace(char)}.
-     * If it is empty, no characters are stripped and the original string is returned. Alternatively use {@link #strip(String)}.</p>
-     *
-     * <p><b>Unicode:</b> a {@code stripChars} that contains no surrogate code unit (only BMP characters) is matched
-     * per UTF-16 code unit. A {@code stripChars} that contains a surrogate is matched by whole code point: a
-     * supplementary character in {@code stripChars} strips only that same code point, never one surrogate of a
-     * different pair (stripping U+1F600 from a string that starts or ends with U+1F601 leaves it unchanged, although
-     * the two share their high surrogate). A lone surrogate in {@code str} is still a code unit of its own; it is
-     * stripped only when {@code stripChars} contains the same unpaired surrogate.
+     * <p>
      * &#9888;&#65039; Apache Commons Lang up to 3.20.0: {@code StringUtils.strip}/{@code stripStart}/{@code stripEnd} match
      * per code unit whatever {@code stripChars} holds, so they split such a pair: {@code StringUtils.strip(U+1F601, U+1F600)}
      * returns the lone low surrogate U+DE01 where this method returns the input unchanged. Since 3.21.0 they return the
@@ -9446,83 +8967,173 @@ public final class Strings {
             return str;
         }
 
-        return strip(str, stripChars, stripChars != null && containsSurrogate(stripChars));
+        return strip(str, stripChars, stripMatcher(stripChars, str.length() > STRIP_INDEX_SCANS));
     }
 
-    private static String strip(final String str, final String stripChars, final boolean stripByCodePoint) {
-        final int len = str.length();
-        int start = 0;
-        int end = len;
-
+    private static String strip(final String str, final String stripChars, final ObjIntPredicate<String> matcher) {
         if (stripChars == null) {
             return str.strip();
-        } else if (stripByCodePoint) {
-            // C-555: a surrogate in stripChars switches to whole-code-point matching, so a supplementary character in
-            // stripChars can no longer split a valid pair of str that merely shares one surrogate with it.
-            while (start < end) {
-                final int codePoint = str.codePointAt(start);
+        }
 
-                if (!containsStripCodePoint(stripChars, codePoint)) {
+        final int start = firstUnstrippedIndex(str, stripChars, matcher);
+        final int end = strippedEndIndex(str, start, stripChars, matcher);
+        return str.substring(start, end);
+    }
+
+    private static int firstUnstrippedIndex(final String str, final String stripChars, final ObjIntPredicate<String> matcher) {
+        int start = 0;
+        final int len = str.length();
+
+        if (matcher != null) {
+            while (start < len) {
+                final int cp = str.codePointAt(start);
+                if (!matcher.test(stripChars, cp)) {
                     break;
                 }
-
-                start += Character.charCount(codePoint);
-            }
-
-            while (end > start) {
-                final int codePoint = str.codePointBefore(end);
-
-                if (!containsStripCodePoint(stripChars, codePoint)) {
-                    break;
-                }
-
-                end -= Character.charCount(codePoint);
+                start += Character.charCount(cp);
             }
         } else {
-            while (start < end && stripChars.indexOf(str.charAt(start)) != N.INDEX_NOT_FOUND) {
+            while (start < len && stripChars.indexOf(str.charAt(start)) >= 0) {
                 start++;
             }
+        }
 
-            while (end > start && stripChars.indexOf(str.charAt(end - 1)) != N.INDEX_NOT_FOUND) {
+        return start;
+    }
+
+    private static int strippedEndIndex(final String str, final int start, final String stripChars, final ObjIntPredicate<String> matcher) {
+        int end = str.length();
+
+        if (matcher != null) {
+            while (end > start) {
+                final int cp = str.codePointBefore(end);
+                if (!matcher.test(stripChars, cp)) {
+                    break;
+                }
+                end -= Character.charCount(cp);
+            }
+        } else {
+            while (end > start && stripChars.indexOf(str.charAt(end - 1)) >= 0) {
                 end--;
             }
         }
 
-        return start == 0 && end == len ? str : str.substring(start, end);
+        return end;
     }
 
-    /**
-     * C-555: whole-code-point membership test used by {@link #strip(String, String)}, {@link #stripStart(String, String)}
-     * and {@link #stripEnd(String, String)} when {@code stripChars} contains a surrogate. A supplementary code point
-     * matches only the same surrogate pair in {@code stripChars}; a lone surrogate (an unpaired code unit of
-     * {@code str}) matches only the same unpaired surrogate in {@code stripChars}, never one half of a pair.
-     */
-    private static boolean containsStripCodePoint(final String stripChars, final int codePoint) {
+    // A null matcher selects the fast char loop. For long removal sets, looking
+    // up only the edge code points avoids an unconditional full surrogate scan.
+    private static ObjIntPredicate<String> stripMatcher(final String stripChars, final boolean mayIndex) {
+        if (stripChars == null) {
+            return null;
+        }
+
+        if (stripChars.length() >= STRIP_INDEX_MIN_CHARS) {
+            if (mayIndex) {
+                return new StripLookup(stripChars.length());
+            }
+        } else if (!containsSurrogate(stripChars)) {
+            return null;
+        }
+
+        return (chars, cp) -> indexOfStripCodePoint(chars, cp) >= 0;
+    }
+
+    // C-555. String.indexOf(int) matches a surrogate pair as a whole, but a lone surrogate
+    // must not match half of a paired code point in the removal set.
+    private static int indexOfStripCodePoint(final String stripChars, final int codePoint) {
         if (codePoint < Character.MIN_SURROGATE || codePoint > Character.MAX_SURROGATE) {
-            // A BMP non-surrogate never occurs inside a pair, and String.indexOf(int) finds a supplementary code point
-            // only as a complete high/low pair.
-            return stripChars.indexOf(codePoint) != N.INDEX_NOT_FOUND;
+            return stripChars.indexOf(codePoint);
         }
 
         for (int i = 0, len = stripChars.length(); i < len;) {
             final int candidate = stripChars.codePointAt(i);
 
             if (candidate == codePoint) {
-                return true;
+                return i;
             }
 
             i += Character.charCount(candidate);
         }
 
-        return false;
+        return N.INDEX_NOT_FOUND;
+    }
+
+    // A few edge checks are usually cheaper than indexing the removal set. Account
+    // for the prefix actually searched so repeated early hits keep using indexOf.
+    // Reuse the last two hits and last miss for runs, alternating edges or array elements.
+    private static final class StripLookup implements ObjIntPredicate<String> {
+        private static final int PAGE_SHIFT = 12;
+        private static final int WORDS_PER_PAGE = (1 << PAGE_SHIFT) / Long.SIZE;
+
+        private long scanBudget;
+        private int previous = -1;
+        private int prior = -1;
+        private int excluded = -1;
+        private long[][] included;
+
+        private StripLookup(final int length) {
+            scanBudget = (long) STRIP_INDEX_SCANS * length;
+        }
+
+        @Override
+        public boolean test(final String stripChars, final int codePoint) {
+            if (codePoint == previous || codePoint == prior) {
+                return true;
+            }
+
+            if (codePoint == excluded) {
+                return false;
+            }
+
+            if (scanBudget > 0) {
+                final int index = indexOfStripCodePoint(stripChars, codePoint);
+                scanBudget -= index < 0 ? stripChars.length() : index + 1;
+
+                if (index < 0) {
+                    excluded = codePoint;
+                    return false;
+                }
+
+                prior = previous;
+                previous = codePoint;
+                return true;
+            }
+
+            if (included == null) {
+                included = createIndex(stripChars);
+            }
+
+            final long[] page = included[codePoint >>> PAGE_SHIFT];
+            return page != null && (page[(codePoint >>> 6) & (WORDS_PER_PAGE - 1)] & (1L << (codePoint & 63))) != 0;
+        }
+
+        private static long[][] createIndex(final String stripChars) {
+            // A supplementary code point near U+10FFFF need only allocate its own 4,096-code-point page.
+            final long[][] pages = new long[(Character.MAX_CODE_POINT >>> PAGE_SHIFT) + 1][];
+
+            for (int i = 0, len = stripChars.length(); i < len;) {
+                final int cp = stripChars.codePointAt(i);
+                final int page = cp >>> PAGE_SHIFT;
+
+                if (pages[page] == null) {
+                    pages[page] = new long[WORDS_PER_PAGE];
+                }
+
+                pages[page][(cp >>> 6) & (WORDS_PER_PAGE - 1)] |= 1L << (cp & 63);
+                i += Character.charCount(cp);
+            }
+
+            return pages;
+        }
     }
 
     /**
      * Strips the specified characters from the start and end of each string in the provided array.
      *
      * <p>This method uses {@link #strip(String, String)} to remove the specified characters.
-     * If the stripChars is {@code null}, whitespace is stripped as defined by {@link Character#isWhitespace(char)}.
-     * If the input array is {@code null} or empty, the method does nothing.</p>
+     * A {@code null} removal set strips whitespace. The operation shares any lookup built for a long
+     * removal set across the array. A {@code null} or empty array is left unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9541,13 +9152,13 @@ public final class Strings {
             return;
         }
 
-        final boolean stripByCodePoint = stripChars != null && containsSurrogate(stripChars);
+        final ObjIntPredicate<String> matcher = stripMatcher(stripChars, true);
 
         for (int i = 0, len = strs.length; i < len; i++) {
             final String str = strs[i];
 
             if (isNotEmpty(str)) {
-                strs[i] = strip(str, stripChars, stripByCodePoint);
+                strs[i] = strip(str, stripChars, matcher);
             }
         }
     }
@@ -9579,14 +9190,10 @@ public final class Strings {
     /**
      * Strips any of a set of characters from the start of a String.
      *
-     * <p>A {@code null} input String returns {@code null}. An empty string ("") input returns the empty string.</p>
-     *
-     * <p>If the stripChars String is {@code null}, whitespace is stripped as defined by {@link Character#isWhitespace(char)}.</p>
-     *
-     * <p><b>Unicode:</b> a {@code stripChars} without surrogates is matched per UTF-16 code unit; one that contains a
-     * surrogate is matched by whole code point, so a supplementary character in it strips only that same code point and
-     * never splits a different pair of {@code str}, while a lone surrogate in {@code str} is stripped only by the same
-     * unpaired surrogate in {@code stripChars}. See {@link #strip(String, String)}.</p>
+     * <p>A {@code null} or empty input is returned unchanged. A {@code null} removal set strips whitespace.
+     * An empty removal set leaves the input unchanged. As with {@link #strip(String, String)}, matching
+     * preserves surrogate pairs and removes a lone surrogate only if the same unpaired surrogate occurs
+     * in {@code stripChars}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9611,42 +9218,19 @@ public final class Strings {
             return str;
         }
 
-        return stripStart(str, stripChars, stripChars != null && containsSurrogate(stripChars));
+        return stripStart(str, stripChars, stripMatcher(stripChars, str.length() > STRIP_INDEX_SCANS));
     }
 
-    private static String stripStart(final String str, final String stripChars, final boolean stripByCodePoint) {
-        final int strLen = str.length();
-        int start = 0;
-        if (stripChars == null) {
-            while (start != strLen && Character.isWhitespace(str.charAt(start))) {
-                start++;
-            }
-        } else if (stripByCodePoint) {
-            // C-555: whole-code-point matching when stripChars holds a surrogate (see strip(String, String)).
-            while (start != strLen) {
-                final int codePoint = str.codePointAt(start);
-
-                if (!containsStripCodePoint(stripChars, codePoint)) {
-                    break;
-                }
-
-                start += Character.charCount(codePoint);
-            }
-        } else {
-            while (start != strLen && stripChars.indexOf(str.charAt(start)) != N.INDEX_NOT_FOUND) {
-                start++;
-            }
-        }
-
-        return start == 0 ? str : str.substring(start);
+    private static String stripStart(final String str, final String stripChars, final ObjIntPredicate<String> matcher) {
+        return stripChars == null ? str.stripLeading() : str.substring(firstUnstrippedIndex(str, stripChars, matcher));
     }
 
     /**
      * Strips the specified characters from the start of each string in the provided array.
      *
      * <p>This method uses {@link #stripStart(String, String)} to remove the specified characters.
-     * If the stripChars is {@code null}, whitespace is stripped as defined by {@link Character#isWhitespace(char)}.
-     * If the input array is {@code null} or empty, the method does nothing.</p>
+     * A {@code null} removal set strips whitespace. The operation shares any lookup built for a long
+     * removal set across the array. A {@code null} or empty array is left unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9666,13 +9250,13 @@ public final class Strings {
             return;
         }
 
-        final boolean stripByCodePoint = stripChars != null && containsSurrogate(stripChars);
+        final ObjIntPredicate<String> matcher = stripMatcher(stripChars, true);
 
         for (int i = 0, len = strs.length; i < len; i++) {
             final String str = strs[i];
 
             if (isNotEmpty(str)) {
-                strs[i] = stripStart(str, stripChars, stripByCodePoint);
+                strs[i] = stripStart(str, stripChars, matcher);
             }
         }
     }
@@ -9704,14 +9288,10 @@ public final class Strings {
     /**
      * Strips any of a set of characters from the end of a String.
      *
-     * <p>A {@code null} input String returns {@code null}. An empty string ("") input returns the empty string.</p>
-     *
-     * <p>If the stripChars String is {@code null}, whitespace is stripped as defined by {@link Character#isWhitespace(char)}.</p>
-     *
-     * <p><b>Unicode:</b> a {@code stripChars} without surrogates is matched per UTF-16 code unit; one that contains a
-     * surrogate is matched by whole code point, so a supplementary character in it strips only that same code point and
-     * never splits a different pair of {@code str}, while a lone surrogate in {@code str} is stripped only by the same
-     * unpaired surrogate in {@code stripChars}. See {@link #strip(String, String)}.</p>
+     * <p>A {@code null} or empty input is returned unchanged. A {@code null} removal set strips whitespace.
+     * An empty removal set leaves the input unchanged. As with {@link #strip(String, String)}, matching
+     * preserves surrogate pairs and removes a lone surrogate only if the same unpaired surrogate occurs
+     * in {@code stripChars}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9737,42 +9317,19 @@ public final class Strings {
             return str;
         }
 
-        return stripEnd(str, stripChars, stripChars != null && containsSurrogate(stripChars));
+        return stripEnd(str, stripChars, stripMatcher(stripChars, str.length() > STRIP_INDEX_SCANS));
     }
 
-    private static String stripEnd(final String str, final String stripChars, final boolean stripByCodePoint) {
-        int end = str.length();
-
-        if (stripChars == null) {
-            while (end > 0 && Character.isWhitespace(str.charAt(end - 1))) {
-                end--;
-            }
-        } else if (stripByCodePoint) {
-            // C-555: whole-code-point matching when stripChars holds a surrogate (see strip(String, String)).
-            while (end > 0) {
-                final int codePoint = str.codePointBefore(end);
-
-                if (!containsStripCodePoint(stripChars, codePoint)) {
-                    break;
-                }
-
-                end -= Character.charCount(codePoint);
-            }
-        } else {
-            while (end > 0 && stripChars.indexOf(str.charAt(end - 1)) != N.INDEX_NOT_FOUND) {
-                end--;
-            }
-        }
-
-        return end == str.length() ? str : str.substring(0, end);
+    private static String stripEnd(final String str, final String stripChars, final ObjIntPredicate<String> matcher) {
+        return stripChars == null ? str.stripTrailing() : str.substring(0, strippedEndIndex(str, 0, stripChars, matcher));
     }
 
     /**
      * Strips the specified characters from the end of each string in the provided array.
      *
      * <p>This method uses {@link #stripEnd(String, String)} to remove the specified characters.
-     * If the stripChars is {@code null}, whitespace is stripped as defined by {@link Character#isWhitespace(char)}.
-     * If the input array is {@code null} or empty, the method does nothing.</p>
+     * A {@code null} removal set strips whitespace. The operation shares any lookup built for a long
+     * removal set across the array. A {@code null} or empty array is left unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9792,13 +9349,13 @@ public final class Strings {
             return;
         }
 
-        final boolean stripByCodePoint = stripChars != null && containsSurrogate(stripChars);
+        final ObjIntPredicate<String> matcher = stripMatcher(stripChars, true);
 
         for (int i = 0, len = strs.length; i < len; i++) {
             final String str = strs[i];
 
             if (isNotEmpty(str)) {
-                strs[i] = stripEnd(str, stripChars, stripByCodePoint);
+                strs[i] = stripEnd(str, stripChars, matcher);
             }
         }
     }
@@ -9853,201 +9410,214 @@ public final class Strings {
     @MayReturnNull
     public static String stripAccents(final String str) {
         if (str == null) {
-            return null;
-        }
-
-        if (str.isEmpty()) {
             return str;
         }
 
-        boolean asciiOnly = true;
-
-        for (int i = 0, len = str.length(); i < len; i++) {
-            if (str.charAt(i) >= 0x80) {
-                asciiOnly = false;
-                break;
-            }
-        }
-
-        if (asciiOnly) {
-            return str;
-        }
-
+        // No surrogate is skipped here. A candidate pair will be read together by codePointAt below.
         final int len = str.length();
-        final int codePointCount = str.codePointCount(0, len);
-
-        if (codePointCount <= 8) {
-            return stripAccentsCodePointByCodePoint(str);
+        int first = skipAscii(str, 0);
+        while (first < len && !canHaveAccent(str.charAt(first))) {
+            first++;
+        }
+        if (first == len) {
+            return str;
         }
 
-        final String cachedResult = stripAccentsWithCodePointCache(str);
-
-        if (cachedResult != null) {
-            return cachedResult;
-        }
-
-        final char separator = findUnusedNormalizationSeparator(str);
-
-        if (separator == 0) {
-            return stripAccentsCodePointByCodePoint(str);
-        }
-
-        final StringBuilder separated = new StringBuilder(boundedInitialStringBuilderCapacity((long) len + codePointCount));
-
-        for (int i = 0; i < len;) {
-            final int codePoint = str.codePointAt(i);
-            separated.appendCodePoint(codePoint).append(separator);
-            i += Character.charCount(codePoint);
-        }
-
-        // A private-use starter between source code points prevents canonical mark reordering across
-        // their boundaries. This preserves the former per-code-point normalization semantics while
-        // reducing thousands of Normalizer calls to one for this high-distinct-code-point path.
-        final String decomposed = Normalizer.normalize(separated, Normalizer.Form.NFD);
-        StringBuilder result = null;
-        int sourceIndex = 0;
-        int segmentStart = 0;
-
-        while (sourceIndex < len) {
-            final int separatorIndex = decomposed.indexOf(separator, segmentStart);
-            final int sourceCodePoint = str.codePointAt(sourceIndex);
-            final int nextSourceIndex = sourceIndex + Character.charCount(sourceCodePoint);
-            final String strippedSegment = stripAccentSegment(decomposed, segmentStart, separatorIndex);
-
-            if (strippedSegment != null) {
-                if (result == null) {
-                    result = new StringBuilder(len);
-                    result.append(str, 0, sourceIndex);
-                }
-
-                result.append(strippedSegment);
-            } else if (result != null) {
-                result.append(str, sourceIndex, nextSourceIndex);
-            }
-
-            sourceIndex = nextSourceIndex;
-            segmentStart = separatorIndex + 1;
-        }
-
-        return result == null ? str : result.toString();
+        return str.charAt(first) <= 0xFF ? stripLatin1Accents(str, first) : stripAccentsFrom(str, first, 0, null);
     }
 
-    /**
-     * Caches the per-code-point normalization result for ordinary text, which typically contains only
-     * a small alphabet. A {@code null} return signals that the distinct non-ASCII alphabet exceeded the
-     * fixed cache and the separator-based bulk path should be used instead.
-     */
-    private static String stripAccentsWithCodePointCache(final String str) {
-        final int cacheSize = 128;
-        final int maxEntries = cacheSize / 2;
-        final int[] cachedCodePoints = new int[cacheSize];
-        final String[] cachedReplacements = new String[cacheSize];
-        final boolean[] cachedChanges = new boolean[cacheSize];
-        java.util.Arrays.fill(cachedCodePoints, -1);
+    // Skip normalization and the per-call cache while Latin-1 mappings suffice. Hand off at
+    // the first other candidate, keeping any output already written and the pending source span.
+    private static String stripLatin1Accents(final String str, final int first) {
+        final int len = str.length();
         StringBuilder result = null;
-        int entryCount = 0;
+        int start = 0;
 
-        for (int fromIndex = 0, len = str.length(); fromIndex < len;) {
-            final int codePoint = str.codePointAt(fromIndex);
-            final int toIndex = fromIndex + Character.charCount(codePoint);
-
-            if (codePoint < 0x80) {
-                if (result != null) {
-                    result.append((char) codePoint);
-                }
-
-                fromIndex = toIndex;
+        for (int i = first; i < len; i++) {
+            final char ch = str.charAt(i);
+            if (ch < 0xC0) {
                 continue;
             }
 
-            int cacheIndex = (codePoint ^ (codePoint >>> 7)) & (cacheSize - 1);
-
-            while (cachedCodePoints[cacheIndex] != -1 && cachedCodePoints[cacheIndex] != codePoint) {
-                cacheIndex = (cacheIndex + 1) & (cacheSize - 1);
-            }
-
-            if (cachedCodePoints[cacheIndex] == -1) {
-                if (entryCount == maxEntries) {
-                    return null;
+            if (ch > 0xFF) {
+                if (canHaveAccent(ch)) {
+                    return stripAccentsFrom(str, i, start, result);
                 }
-
-                final String decomposed = Normalizer.normalize(str.substring(fromIndex, toIndex), Normalizer.Form.NFD);
-                final String replacement = stripAccentSegment(decomposed, 0, decomposed.length());
-                cachedCodePoints[cacheIndex] = codePoint;
-                cachedReplacements[cacheIndex] = replacement;
-                cachedChanges[cacheIndex] = replacement != null;
-                entryCount++;
+                continue;
             }
 
-            if (cachedChanges[cacheIndex]) {
+            final char replacement = latin1AccentReplacement(ch);
+            if (replacement != '\0') {
                 if (result == null) {
-                    result = new StringBuilder(len);
-                    result.append(str, 0, fromIndex);
+                    result = new StringBuilder(boundedInitialStringBuilderCapacity(len));
                 }
 
-                result.append(cachedReplacements[cacheIndex]);
-            } else if (result != null) {
-                result.append(str, fromIndex, toIndex);
+                result.append(str, start, i).append(replacement);
+                start = i + 1;
             }
-
-            fromIndex = toIndex;
         }
 
-        return result == null ? str : result.toString();
+        return result == null ? str : result.append(str, start, len).toString();
     }
 
-    private static char findUnusedNormalizationSeparator(final String str) {
-        final int privateUseStart = 0xE000;
-        final boolean[] used = new boolean[0xF900 - privateUseStart];
+    private static String stripAccentsFrom(final String str, final int first, int start, StringBuilder result) {
+        final int len = str.length();
+        // Cache only non-ASCII code points, so zero marks an unused slot. Keeping
+        // the table at most half full bounds probes and guarantees a free slot.
+        final int remaining = len - first;
+        final int cacheSize = remaining <= 8 ? 0 : remaining >= 64 ? 128 : Integer.highestOneBit(remaining - 1) << 2;
+        final int[] keys = cacheSize == 0 ? N.EMPTY_INT_ARRAY : new int[cacheSize];
+        final String[] replacements = cacheSize == 0 ? N.EMPTY_STRING_ARRAY : new String[cacheSize];
+        int entries = 0;
 
-        for (int i = 0, len = str.length(); i < len; i++) {
-            final char ch = str.charAt(i);
+        for (int i = first; i < len;) {
+            final int cp = str.codePointAt(i);
+            final int next = i + Character.charCount(cp);
 
-            if (ch >= privateUseStart && ch < 0xF900) {
-                used[ch - privateUseStart] = true;
+            if (!canHaveAccent(cp)) {
+                i = next;
+                continue;
             }
-        }
 
-        for (int i = 0; i < used.length; i++) {
-            if (!used[i]) {
-                return (char) (privateUseStart + i);
-            }
-        }
-
-        return 0;
-    }
-
-    private static String stripAccentsCodePointByCodePoint(final String str) {
-        StringBuilder result = null;
-
-        for (int fromIndex = 0, len = str.length(); fromIndex < len;) {
-            final int codePoint = str.codePointAt(fromIndex);
-            final int toIndex = fromIndex + Character.charCount(codePoint);
-
-            if (codePoint < 0x80) {
-                if (result != null) {
-                    result.append((char) codePoint);
+            int slot = -1;
+            if (cacheSize > 0) {
+                slot = (cp ^ (cp >>> 7)) & (cacheSize - 1);
+                while (keys[slot] != 0 && keys[slot] != cp) {
+                    slot = (slot + 1) & (cacheSize - 1);
                 }
+
+                if (keys[slot] == 0 && entries == cacheSize / 2) {
+                    return stripAccentsInBlocks(str, i, start, result);
+                }
+            }
+
+            final String replacement;
+            if (slot >= 0 && keys[slot] == cp) {
+                replacement = replacements[slot];
             } else {
-                final String decomposed = Normalizer.normalize(str.substring(fromIndex, toIndex), Normalizer.Form.NFD);
-                final String strippedSegment = stripAccentSegment(decomposed, 0, decomposed.length());
+                final String decomposed = Normalizer.normalize(str.substring(i, next), Normalizer.Form.NFD);
+                replacement = stripAccentSegment(decomposed, 0, decomposed.length());
 
-                if (strippedSegment != null) {
-                    if (result == null) {
-                        result = new StringBuilder(len);
-                        result.append(str, 0, fromIndex);
+                if (slot >= 0) {
+                    keys[slot] = cp;
+                    replacements[slot] = replacement;
+                    entries++;
+                }
+            }
+
+            if (replacement != null) {
+                if (result == null) {
+                    result = new StringBuilder(boundedInitialStringBuilderCapacity(len));
+                }
+
+                result.append(str, start, i).append(replacement);
+                start = next;
+            }
+
+            i = next;
+        }
+
+        return result == null ? str : result.append(str, start, len).toString();
+    }
+
+    // Latin-1 decompositions containing a removable mark all have one ASCII base letter.
+    // Keep distinct letters such as Æ and Ø, whose NFD form has no removable mark.
+    private static char latin1AccentReplacement(final int cp) {
+        return switch (cp) {
+            case '\u00C0', '\u00C1', '\u00C2', '\u00C3', '\u00C4', '\u00C5' -> 'A';
+            case '\u00C7' -> 'C';
+            case '\u00C8', '\u00C9', '\u00CA', '\u00CB' -> 'E';
+            case '\u00CC', '\u00CD', '\u00CE', '\u00CF' -> 'I';
+            case '\u00D1' -> 'N';
+            case '\u00D2', '\u00D3', '\u00D4', '\u00D5', '\u00D6' -> 'O';
+            case '\u00D9', '\u00DA', '\u00DB', '\u00DC' -> 'U';
+            case '\u00DD' -> 'Y';
+            case '\u00E0', '\u00E1', '\u00E2', '\u00E3', '\u00E4', '\u00E5' -> 'a';
+            case '\u00E7' -> 'c';
+            case '\u00E8', '\u00E9', '\u00EA', '\u00EB' -> 'e';
+            case '\u00EC', '\u00ED', '\u00EE', '\u00EF' -> 'i';
+            case '\u00F1' -> 'n';
+            case '\u00F2', '\u00F3', '\u00F4', '\u00F5', '\u00F6' -> 'o';
+            case '\u00F9', '\u00FA', '\u00FB', '\u00FC' -> 'u';
+            case '\u00FD', '\u00FF' -> 'y';
+            default -> '\0';
+        };
+    }
+
+    // ASCII and the BMP private-use area have no canonical decomposition and
+    // contain none of the selected marks. In particular, U+E000 stays in the
+    // original source and can safely serve as the normalization separator.
+    private static boolean canHaveAccent(final int codePoint) {
+        // The common East Asian ranges have no removable marks, including after NFD.
+        // Hangul syllables decompose to jamo and voiced kana retain their U+3099 or U+309A.
+        if (codePoint < 0x3041) {
+            return codePoint >= 0x80;
+        }
+        return (codePoint < 0xE000 || codePoint > 0xF8FF) && !isCommonWideCodePoint(codePoint);
+    }
+
+    /**
+     * Continues processing a large alphabet after the per-call code point cache fills.
+     * One private-use starter separates adjacent source code points so canonical mark
+     * reordering stays inside a segment. Bounded blocks keep both the scratch space and
+     * the decomposed text independent of input length, even when no accents are found.
+     *
+     * @param str the original text
+     * @param offset UTF-16 index of the next code point to inspect
+     * @param start UTF-16 start of the unchanged run still to append
+     * @param result output so far, or {@code null} if no replacement has been needed
+     * @return the transformed text, or the original string if unchanged
+     */
+    private static String stripAccentsInBlocks(final String str, int offset, int start, StringBuilder result) {
+        final char separator = '\uE000';
+        final int blockSize = 2048;
+        final int len = str.length();
+        // A final supplementary code point plus its separator may cross the block limit by two.
+        final StringBuilder separated = new StringBuilder((int) Math.min(blockSize + 2, 2L * (len - offset)));
+
+        while (offset < len) {
+            separated.setLength(0);
+            int end = offset;
+            while (end < len && separated.length() < blockSize) {
+                final int cp = str.codePointAt(end);
+                if (canHaveAccent(cp)) {
+                    separated.appendCodePoint(cp).append(separator);
+                }
+                end += Character.charCount(cp);
+            }
+
+            if (separated.isEmpty()) {
+                break;
+            }
+
+            final String decomposed = Normalizer.normalize(separated, Normalizer.Form.NFD);
+            int segmentStart = 0;
+
+            while (offset < end) {
+                final int cp = str.codePointAt(offset);
+                final int next = offset + Character.charCount(cp);
+
+                if (canHaveAccent(cp)) {
+                    final int segmentEnd = decomposed.indexOf(separator, segmentStart);
+                    final String replacement = stripAccentSegment(decomposed, segmentStart, segmentEnd);
+
+                    if (replacement != null) {
+                        if (result == null) {
+                            result = new StringBuilder(boundedInitialStringBuilderCapacity(len));
+                        }
+
+                        result.append(str, start, offset).append(replacement);
+                        start = next;
                     }
 
-                    result.append(strippedSegment);
-                } else if (result != null) {
-                    result.append(str, fromIndex, toIndex);
+                    segmentStart = segmentEnd + 1;
                 }
-            }
 
-            fromIndex = toIndex;
+                offset = next;
+            }
         }
 
-        return result == null ? str : result.toString();
+        return result == null ? str : result.append(str, start, len).toString();
     }
 
     private static String stripAccentSegment(final String decomposed, final int startIndex, final int endIndex) {
@@ -10058,6 +9628,16 @@ public final class Strings {
             final int toIndex = fromIndex + Character.charCount(codePoint);
             final int replacement = codePoint == 0x0141 ? 'L' : codePoint == 0x0142 ? 'l' : codePoint;
             final boolean remove = isRemovableAccentMark(codePoint);
+
+            if (result == null && remove && toIndex == endIndex) {
+                // A lone mark disappears. A base plus one mark leaves a single
+                // code point, which cannot need recomposition with a neighbor.
+                if (fromIndex == startIndex) {
+                    return EMPTY;
+                } else if (fromIndex - startIndex == Character.charCount(decomposed.codePointAt(startIndex))) {
+                    return decomposed.substring(startIndex, fromIndex);
+                }
+            }
 
             if (result == null && (remove || replacement != codePoint)) {
                 result = new StringBuilder(endIndex - startIndex);
@@ -10088,12 +9668,12 @@ public final class Strings {
         // C-513: U+0338 COMBINING LONG SOLIDUS OVERLAY is the canonical negation overlay of the math relation
         // symbols (U+2260 NOT EQUAL TO decomposes to '=' + U+0338), not an accent: stripping it would flip the
         // meaning of the symbol, so it is preserved like the other structural modifiers (U+034F, the U+20D0 block).
-        if (!Unicode17Data.isMark(codePoint) || codePoint == 0x034F || codePoint == 0x0338) {
+        if (codePoint == 0x034F || codePoint == 0x0338) {
             return false;
         }
 
-        return (codePoint >= 0x0300 && codePoint <= 0x036F) || (codePoint >= 0x1AB0 && codePoint <= 0x1AFF) || (codePoint >= 0x1DC0 && codePoint <= 0x1DFF)
-                || (codePoint >= 0xFE20 && codePoint <= 0xFE2F);
+        return ((codePoint >= 0x0300 && codePoint <= 0x036F) || (codePoint >= 0x1AB0 && codePoint <= 0x1AFF) || (codePoint >= 0x1DC0 && codePoint <= 0x1DFF)
+                || (codePoint >= 0xFE20 && codePoint <= 0xFE2F)) && Unicode17Data.isMark(codePoint);
     }
 
     /**
@@ -10161,28 +9741,14 @@ public final class Strings {
             return str;
         }
 
-        if (str.length() == 1) {
-            final char ch = str.charAt(0);
-
-            if (ch == CHAR_CR || ch == CHAR_LF) {
-                return EMPTY;
-            }
-
-            return str;
-        }
-
-        int lastIdx = str.length() - 1;
+        final int lastIdx = str.length() - 1;
         final char last = str.charAt(lastIdx);
 
-        if (last == CHAR_LF) {
-            if (lastIdx > 0 && str.charAt(lastIdx - 1) == CHAR_CR) {
-                lastIdx--;
-            }
-        } else if (last != CHAR_CR) {
-            lastIdx++;
+        if (last == CHAR_LF && lastIdx > 0 && str.charAt(lastIdx - 1) == CHAR_CR) {
+            return str.substring(0, lastIdx - 1);
         }
 
-        return lastIdx == str.length() ? str : str.substring(0, lastIdx);
+        return last == CHAR_LF || last == CHAR_CR ? str.substring(0, lastIdx) : str;
     }
 
     /**
@@ -10402,9 +9968,8 @@ public final class Strings {
             return beginIndex == 0 ? str : str.substring(beginIndex);
         }
 
-        // Guard against int overflow for callers passing large beginIndex+maxLength, then move a cut
-        // inside a valid surrogate pair backward so the result remains within maxLength.
-        final int endIndex = floorCodePointBoundary(str, (int) Math.min((long) beginIndex + maxLength, str.length()));
+        // The remaining length exceeds maxLength, so the sum fits in an int.
+        final int endIndex = floorCodePointBoundary(str, beginIndex + maxLength);
         return str.substring(beginIndex, endIndex);
     }
 
@@ -10438,15 +10003,7 @@ public final class Strings {
      * @see #truncateEach(String[], int, int)
      */
     public static void truncateEach(final String[] strs, final int maxLength) throws IllegalArgumentException {
-        N.checkArgNotNegative(maxLength, cs.maxLength);
-
-        if (N.isEmpty(strs)) {
-            return;
-        }
-
-        for (int i = 0, len = strs.length; i < len; i++) {
-            strs[i] = truncate(strs[i], maxLength);
-        }
+        truncateEach(strs, 0, maxLength);
     }
 
     /**
@@ -10516,44 +10073,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String removeWhitespace(final String str) {
-        if (str == null || str.isEmpty()) {
-            return str;
-        }
-
-        final int len = str.length();
-        int firstWhitespace = 0;
-
-        while (firstWhitespace < len && !Character.isWhitespace(str.charAt(firstWhitespace))) {
-            firstWhitespace++;
-        }
-
-        if (firstWhitespace == len) {
-            return str;
-        }
-
-        int end = len;
-
-        while (end > firstWhitespace && Character.isWhitespace(str.charAt(end - 1))) {
-            end--;
-        }
-
-        if (end == firstWhitespace) {
-            return str.substring(0, firstWhitespace);
-        }
-
-        final char[] cbuf = new char[end - 1];
-        str.getChars(0, firstWhitespace, cbuf, 0);
-        int count = firstWhitespace;
-
-        for (int i = firstWhitespace + 1; i < end; i++) {
-            final char ch = str.charAt(i);
-
-            if (!Character.isWhitespace(ch)) {
-                cbuf[count++] = ch;
-            }
-        }
-
-        return new String(cbuf, 0, count);
+        return removeMatchingChars(str, 0, MATCH_WHITESPACE);
     }
 
     /**
@@ -11209,19 +10729,8 @@ public final class Strings {
      * @see #isMixedCase(CharSequence)
      */
     public static boolean isAllLowerCase(final CharSequence charSequence) {
-        // null is a missing input rather than an empty one: there is no sequence to examine, so it is
-        // not reported as lowercase. This also matches every other predicate in this class, which answers
-        // false for null.
         if (charSequence == null) {
             return false;
-        }
-
-        // An empty CharSequence is vacuously lowercase: it has no code point that fails the test. This is
-        // the same reading that makes isAllEmpty()/isAllBlank() true when called with no arguments, and it is
-        // a deliberate divergence from the character-class predicates below (isAlpha, isNumeric, ...) and from
-        // Apache Commons Lang's StringUtils.isAllLowerCase, all of which answer false for "".
-        if (charSequence.isEmpty()) {
-            return true;
         }
 
         for (int i = 0, len = charSequence.length(); i < len;) {
@@ -11272,19 +10781,8 @@ public final class Strings {
      * @see #isMixedCase(CharSequence)
      */
     public static boolean isAllUpperCase(final CharSequence charSequence) {
-        // null is a missing input rather than an empty one: there is no sequence to examine, so it is
-        // not reported as uppercase. This also matches every other predicate in this class, which answers
-        // false for null.
         if (charSequence == null) {
             return false;
-        }
-
-        // An empty CharSequence is vacuously uppercase: it has no code point that fails the test. This is
-        // the same reading that makes isAllEmpty()/isAllBlank() true when called with no arguments, and it is
-        // a deliberate divergence from the character-class predicates below (isAlpha, isNumeric, ...) and from
-        // Apache Commons Lang's StringUtils.isAllUpperCase, all of which answer false for "".
-        if (charSequence.isEmpty()) {
-            return true;
         }
 
         for (int i = 0, len = charSequence.length(); i < len;) {
@@ -11344,13 +10842,13 @@ public final class Strings {
      * @see Character#isTitleCase(int)
      */
     public static boolean isMixedCase(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
+        final int len = N.len(charSequence);
+        if (len < 2) {
             return false;
         }
 
         boolean containsUppercase = false;
         boolean containsLowercase = false;
-        final int len = charSequence.length();
 
         for (int i = 0; i < len;) {
             final int codePoint = Character.codePointAt(charSequence, i);
@@ -11668,11 +11166,7 @@ public final class Strings {
      * @see #isAsciiPrintable(char)
      */
     public static boolean isAsciiPrintable(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
-
-        final int len = charSequence.length();
+        final int len = N.len(charSequence);
 
         for (int i = 0; i < len; i++) {
             if (!isAsciiPrintable(charSequence.charAt(i))) {
@@ -11680,7 +11174,7 @@ public final class Strings {
             }
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -11712,19 +11206,7 @@ public final class Strings {
      * @see #isAsciiAlphaSpace(CharSequence)
      */
     public static boolean isAsciiAlpha(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
-
-        final int len = charSequence.length();
-
-        for (int i = 0; i < len; i++) {
-            if (!isAsciiAlpha(charSequence.charAt(i))) {
-                return false;
-            }
-        }
-
-        return true;
+        return isAsciiAlpha(charSequence, false);
     }
 
     /**
@@ -11755,21 +11237,21 @@ public final class Strings {
      * @see #isAlphaSpace(CharSequence)
      */
     public static boolean isAsciiAlphaSpace(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
+        return isAsciiAlpha(charSequence, true);
+    }
 
-        final int len = charSequence.length();
+    private static boolean isAsciiAlpha(final CharSequence charSequence, final boolean allowSpace) {
+        final int len = N.len(charSequence);
 
         for (int i = 0; i < len; i++) {
             final char ch = charSequence.charAt(i);
 
-            if (!isAsciiAlpha(ch) && ch != ' ') {
+            if (!isAsciiAlpha(ch) && (!allowSpace || ch != ' ')) {
                 return false;
             }
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -11804,19 +11286,7 @@ public final class Strings {
      * @see #isAsciiNumeric(CharSequence)
      */
     public static boolean isAsciiAlphanumeric(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
-
-        final int len = charSequence.length();
-
-        for (int i = 0; i < len; i++) {
-            if (!isAsciiAlphanumeric(charSequence.charAt(i))) {
-                return false;
-            }
-        }
-
-        return true;
+        return isAsciiAlphanumeric(charSequence, false);
     }
 
     /**
@@ -11848,21 +11318,21 @@ public final class Strings {
      * @see #isAlphanumericSpace(CharSequence)
      */
     public static boolean isAsciiAlphanumericSpace(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
+        return isAsciiAlphanumeric(charSequence, true);
+    }
 
-        final int len = charSequence.length();
+    private static boolean isAsciiAlphanumeric(final CharSequence charSequence, final boolean allowSpace) {
+        final int len = N.len(charSequence);
 
         for (int i = 0; i < len; i++) {
             final char ch = charSequence.charAt(i);
 
-            if (!isAsciiAlphanumeric(ch) && ch != ' ') {
+            if (!isAsciiAlphanumeric(ch) && (!allowSpace || ch != ' ')) {
                 return false;
             }
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -11875,8 +11345,7 @@ public final class Strings {
      *
      * <p><b>Note:</b> despite the similar names, this is a pure character-class check (digits only), while
      * {@link #isAsciiInteger(CharSequence)} is an integer-literal validator that accepts an optional sign.
-     * For a check that {@link Double#parseDouble(String)} succeeds (after an ASCII/whitespace pre-filter),
-     * use {@link Numbers#isParsable(String)}.</p>
+     * For floating-point syntax within the supported input length, use {@link Numbers#isParsable(String)}.</p>
      *
      * <p>For a side-by-side comparison of the related digit, integer, and number predicates, see
      * {@link #isNumeric(CharSequence)}.</p>
@@ -11904,11 +11373,7 @@ public final class Strings {
      * @see Numbers#isParsable(String)
      */
     public static boolean isAsciiNumeric(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
-
-        final int len = charSequence.length();
+        final int len = N.len(charSequence);
 
         for (int i = 0; i < len; i++) {
             if (!isAsciiNumeric(charSequence.charAt(i))) {
@@ -11916,7 +11381,7 @@ public final class Strings {
             }
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -11951,21 +11416,7 @@ public final class Strings {
      * @see #isAsciiAlpha(CharSequence)
      */
     public static boolean isAlpha(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
-
-        for (int i = 0, len = charSequence.length(); i < len;) {
-            final int codePoint = Character.codePointAt(charSequence, i);
-
-            if (!Character.isLetter(codePoint)) {
-                return false;
-            }
-
-            i += Character.charCount(codePoint);
-        }
-
-        return true;
+        return isAlpha(charSequence, false);
     }
 
     /**
@@ -12000,21 +11451,23 @@ public final class Strings {
      * @see #isAsciiAlphaSpace(CharSequence)
      */
     public static boolean isAlphaSpace(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
+        return isAlpha(charSequence, true);
+    }
 
-        for (int i = 0, len = charSequence.length(); i < len;) {
+    private static boolean isAlpha(final CharSequence charSequence, final boolean allowSpace) {
+        final int len = N.len(charSequence);
+
+        for (int i = 0; i < len;) {
             final int codePoint = Character.codePointAt(charSequence, i);
 
-            if (!Character.isLetter(codePoint) && codePoint != ' ') {
+            if (!Character.isLetter(codePoint) && (!allowSpace || codePoint != ' ')) {
                 return false;
             }
 
             i += Character.charCount(codePoint);
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -12050,21 +11503,7 @@ public final class Strings {
      * @see #isAsciiAlphanumeric(CharSequence)
      */
     public static boolean isAlphanumeric(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
-
-        for (int i = 0, len = charSequence.length(); i < len;) {
-            final int codePoint = Character.codePointAt(charSequence, i);
-
-            if (!Character.isLetterOrDigit(codePoint)) {
-                return false;
-            }
-
-            i += Character.charCount(codePoint);
-        }
-
-        return true;
+        return isAlphanumeric(charSequence, false);
     }
 
     /**
@@ -12099,21 +11538,23 @@ public final class Strings {
      * @see #isAsciiAlphanumericSpace(CharSequence)
      */
     public static boolean isAlphanumericSpace(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
+        return isAlphanumeric(charSequence, true);
+    }
 
-        for (int i = 0, len = charSequence.length(); i < len;) {
+    private static boolean isAlphanumeric(final CharSequence charSequence, final boolean allowSpace) {
+        final int len = N.len(charSequence);
+
+        for (int i = 0; i < len;) {
             final int codePoint = Character.codePointAt(charSequence, i);
 
-            if (!Character.isLetterOrDigit(codePoint) && codePoint != ' ') {
+            if (!Character.isLetterOrDigit(codePoint) && (!allowSpace || codePoint != ' ')) {
                 return false;
             }
 
             i += Character.charCount(codePoint);
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -12133,19 +11574,17 @@ public final class Strings {
      * <p><b>Comparison of the related digit/integer/number predicates:</b> this class provides a digit-class
      * check ({@link #isNumeric(CharSequence)} / {@link #isAsciiNumeric(CharSequence)} &mdash; digits only, no
      * sign or decimal point) and an integer-literal check ({@link #isInteger(String)} /
-     * {@link #isAsciiInteger(CharSequence)} &mdash; optional leading sign followed by digits). Number-literal checks
-     * live on {@link Numbers}: {@link Numbers#isParsable(String)} ({@code true} if and only if
-     * {@link Double#parseDouble(String)} succeeds after an ASCII/whitespace pre-filter) and {@link Numbers#isCreatable(String)}
-     * ({@code true} if and only if {@link Numbers#createNumber(String)} returns a non-null number, including
-     * hexadecimal ({@code 0x}), type suffixes ({@code L}/{@code f}/{@code d}), scientific notation, and a trailing decimal
-     * point). Only {@code isNumeric} accepts non-ASCII Unicode digits (e.g. Devanagari {@code "१२३"}); the
-     * other {@code Strings} predicates and both {@code Numbers} methods are ASCII-only. {@code isInteger}
-     * and {@code isAsciiInteger} are semantically equivalent; {@code isInteger} is deprecated and delegates
-     * to {@code isAsciiInteger}. {@code Numbers.isCreatable} is not a strict superset of
-     * {@code Numbers.isParsable}: leading-zero forms such as {@code "018"} and named floats such as
-     * {@code "NaN"} are accepted by {@code isParsable} but rejected by {@code isCreatable}, while
-     * {@code "0xFF"} and {@code "123L"} are accepted by {@code isCreatable} but rejected by
-     * {@code isParsable}.</p>
+     * {@link #isAsciiInteger(CharSequence)} &mdash; optional leading sign followed by digits).
+     * {@link Numbers#isParsable(String)} checks the syntax accepted by {@link Double#parseDouble(String)}
+     * within its documented input length limit. {@link Numbers#isCreatable(String)} checks the grammar and
+     * representable decimal scale required by {@link Numbers#createNumber(String)}, including hexadecimal
+     * ({@code 0x}), type suffixes ({@code L}/{@code f}/{@code d}), scientific notation and trailing decimal points.</p>
+     *
+     * <p>Of the methods in this table, only {@code isNumeric} accepts non-ASCII digits such as
+     * Devanagari {@code "१२३"}. The deprecated {@code isInteger} delegates to {@code isAsciiInteger}.
+     * Leading-zero forms such as {@code "018"} and named floats such as {@code "NaN"} pass {@code isParsable}
+     * and fail {@code isCreatable}. Integer hexadecimal {@code "0xFF"} and a long literal {@code "123L"}
+     * pass {@code isCreatable} and fail {@code isParsable}.</p>
      *
      * <table>
      *   <caption>Result of each predicate by input</caption>
@@ -12194,21 +11633,7 @@ public final class Strings {
      * @see Numbers#isCreatable(String)
      */
     public static boolean isNumeric(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
-
-        for (int i = 0, len = charSequence.length(); i < len;) {
-            final int codePoint = Character.codePointAt(charSequence, i);
-
-            if (!Character.isDigit(codePoint)) {
-                return false;
-            }
-
-            i += Character.charCount(codePoint);
-        }
-
-        return true;
+        return isNumeric(charSequence, false);
     }
 
     /**
@@ -12245,21 +11670,23 @@ public final class Strings {
      * @see Character#isDigit(int)
      */
     public static boolean isNumericSpace(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
-        }
+        return isNumeric(charSequence, true);
+    }
 
-        for (int i = 0, len = charSequence.length(); i < len;) {
+    private static boolean isNumeric(final CharSequence charSequence, final boolean allowSpace) {
+        final int len = N.len(charSequence);
+
+        for (int i = 0; i < len;) {
             final int codePoint = Character.codePointAt(charSequence, i);
 
-            if (!Character.isDigit(codePoint) && codePoint != ' ') {
+            if (!Character.isDigit(codePoint) && (!allowSpace || codePoint != ' ')) {
                 return false;
             }
 
             i += Character.charCount(codePoint);
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -12292,11 +11719,13 @@ public final class Strings {
      * @see Character#isWhitespace(int)
      */
     public static boolean isWhitespace(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
-            return false;
+        if (charSequence instanceof String text) {
+            return !text.isEmpty() && text.isBlank();
         }
 
-        for (int i = 0, len = charSequence.length(); i < len;) {
+        final int len = N.len(charSequence);
+
+        for (int i = 0; i < len;) {
             final int codePoint = Character.codePointAt(charSequence, i);
 
             if (!Character.isWhitespace(codePoint)) {
@@ -12306,7 +11735,7 @@ public final class Strings {
             i += Character.charCount(codePoint);
         }
 
-        return true;
+        return len > 0;
     }
 
     /**
@@ -12364,8 +11793,7 @@ public final class Strings {
      *
      * <p><b>Note:</b> despite the similar names, this is an integer-literal validator (optional sign + digits),
      * while {@link #isAsciiNumeric(CharSequence)} is a pure character-class check that accepts digits only (no
-     * sign). For a check that {@link Double#parseDouble(String)} succeeds (after an ASCII/whitespace
-     * pre-filter), use {@link Numbers#isParsable(String)}.</p>
+     * sign). For floating-point syntax within the supported input length, use {@link Numbers#isParsable(String)}.</p>
      *
      * <p>For a side-by-side comparison of the related digit, integer, and number predicates, see
      * {@link #isNumeric(CharSequence)}.</p>
@@ -12397,29 +11825,27 @@ public final class Strings {
      * @see Numbers#isParsable(String)
      */
     public static boolean isAsciiInteger(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
+        final int len = N.len(charSequence);
+        if (len == 0) {
             return false;
         }
 
-        final int len = charSequence.length();
-        int i = 0;
-        char ch = charSequence.charAt(0);
-
-        if (ch == '+' || ch == '-') {
-            i++;
+        final char first = charSequence.charAt(0);
+        if (first == '+' || first == '-') {
+            if (len == 1) {
+                return false;
+            }
+        } else if (!isAsciiNumeric(first)) {
+            return false;
         }
 
-        final int signOffset = i;
-
-        for (; i < len; i++) {
-            ch = charSequence.charAt(i);
-
-            if (ch < '0' || ch > '9') {
-                break;
+        for (int i = 1; i < len; i++) {
+            if (!isAsciiNumeric(charSequence.charAt(i))) {
+                return false;
             }
         }
 
-        return i == len && i > signOffset;
+        return true;
     }
 
     /**
@@ -12453,11 +11879,7 @@ public final class Strings {
      * @see #countMatches(String, int)
      */
     public static int indexOf(final String str, final int charValueToFind) {
-        if (str == null || str.isEmpty()) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        return str.indexOf(charValueToFind);
+        return str == null ? N.INDEX_NOT_FOUND : str.indexOf(charValueToFind);
     }
 
     /**
@@ -12491,14 +11913,8 @@ public final class Strings {
      *         or -1 if the character does not occur.
      * @see String#indexOf(int, int)
      */
-    public static int indexOf(final String str, final int charValueToFind, int fromIndex) {
-        fromIndex = Math.max(0, fromIndex);
-
-        if (str == null || str.isEmpty()) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        return str.indexOf(charValueToFind, fromIndex);
+    public static int indexOf(final String str, final int charValueToFind, final int fromIndex) {
+        return str == null ? N.INDEX_NOT_FOUND : str.indexOf(charValueToFind, fromIndex);
     }
 
     /**
@@ -12562,11 +11978,7 @@ public final class Strings {
      * @see Index#of(String, String)
      */
     public static int indexOf(final String str, final String valueToFind) {
-        if (str == null || valueToFind == null || valueToFind.length() > str.length()) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        return str.indexOf(valueToFind);
+        return str == null || valueToFind == null ? N.INDEX_NOT_FOUND : str.indexOf(valueToFind);
     }
 
     /**
@@ -12608,22 +12020,8 @@ public final class Strings {
      * @see String#indexOf(String, int)
      * @see StrUtil#indexOfToken(String, String, String, int)
      */
-    public static int indexOf(final String str, final String valueToFind, int fromIndex) {
-        fromIndex = Math.max(0, fromIndex);
-
-        if (str == null || valueToFind == null) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        if (valueToFind.isEmpty()) {
-            return Math.min(fromIndex, str.length());
-        }
-
-        if (valueToFind.length() > str.length() - fromIndex) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        return str.indexOf(valueToFind, fromIndex);
+    public static int indexOf(final String str, final String valueToFind, final int fromIndex) {
+        return str == null || valueToFind == null ? N.INDEX_NOT_FOUND : str.indexOf(valueToFind, fromIndex);
     }
 
     // @ai-ignore indexOfAny / lastIndexOfAny first-in-argument-order — by design / won't-fix:
@@ -12913,7 +12311,7 @@ public final class Strings {
      * is {@code null}, or if the substring array is {@code null} or empty. An empty candidate list is
      * "no witness" and returns {@code -1} for every method in this family. {@code null} elements are ignored;
      * an empty ({@code ""}) element matches at the search start index. Empty haystack is still searched, so
-     * {@code indexOfAny("", "")} is {@code 0} (matching {@code String.indexOf("", "")}).</p>
+     * {@code indexOfAny("", "")} is {@code 0} (matching {@code "".indexOf("")}).</p>
      * <table>
      *   <caption>Null and empty handling ({@code String...})</caption>
      *   <tr><th>Input</th><th>Result</th></tr>
@@ -12971,8 +12369,8 @@ public final class Strings {
      *
      * <p>The method returns {@code -1} if none of the substrings are found, or if the input string
      * is {@code null}, or if the substring array is {@code null} or empty, or if {@code fromIndex} is greater
-     * than the string length (even for an empty ({@code ""}) element). {@code null} elements are ignored; an
-     * empty ({@code ""}) element matches at the search start index.</p>
+     * than the string length (even for an empty ({@code ""}) element). {@code null} elements are ignored.
+     * An empty element matches at the search start index, including {@code fromIndex == str.length()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13199,6 +12597,26 @@ public final class Strings {
         return wordIndex < membership.length && (membership[wordIndex] & (1L << (value & 63))) != 0;
     }
 
+    // The first hit of each candidate in the traversal direction is its first (or last) occurrence.
+    // Clearing that candidate in our private bitmap saves a second bitmap for visited characters.
+    private static int lastDistinctMatch(final String str, final int start, final int end, final int step, final char[] candidates) {
+        final long[] remaining = createCharMembership(candidates);
+        int count = countDistinctChars(remaining);
+        int result = N.INDEX_NOT_FOUND;
+
+        for (int i = start; i != end && count > 0; i += step) {
+            final char ch = str.charAt(i);
+
+            if (containsChar(remaining, ch)) {
+                remaining[ch >>> 6] &= ~(1L << (ch & 63));
+                count--;
+                result = i;
+            }
+        }
+
+        return result;
+    }
+
     /** Number of distinct characters recorded in a membership bitset. */
     private static int countDistinctChars(final long[] membership) {
         int count = 0;
@@ -13257,8 +12675,8 @@ public final class Strings {
      *
      * <p>On JDK 16 and later {@code regionMatches(true, ...)} compares supplementary characters by code point, so a
      * Deseret capital letter (U+10400) matches its small letter (U+10428); the matched region still has the same
-     * UTF-16 length as {@code valueToFind}. The faster folded search used for long search strings is only taken
-     * for a search string without surrogates, where it gives exactly the same result.</p>
+     * UTF-16 length as {@code valueToFind}. For long targets, the search compares supplementary letters
+     * as whole code points and falls back to {@code regionMatches} on malformed UTF-16.</p>
      *
      * <p>The method returns -1 if the substring is not found, or if either the input string or the substring to find is {@code null}.
      * If {@code fromIndex} is negative, it is treated as 0. If {@code fromIndex} is greater than the string length, -1 is returned
@@ -13295,27 +12713,76 @@ public final class Strings {
             return N.INDEX_NOT_FOUND;
         }
 
-        final int substrLen = valueToFind.length();
-
-        // Only the needle is checked for surrogates (see replace engine): scanning the haystack on every call made the natural
-        // find-next loop quadratic.
-        if (shouldUseIgnoreCaseKmp(str.length() - fromIndex, substrLen) && !containsSurrogate(valueToFind, 0, substrLen)) {
-            final char[] foldedTarget = foldIgnoreCase(valueToFind, false);
-            return indexOfIgnoreCaseKmp(str, fromIndex, foldedTarget, createKmpFailureTable(foldedTarget));
+        if (str.regionMatches(true, fromIndex, valueToFind, 0, valueToFind.length())) {
+            return fromIndex;
         }
 
-        return indexOfIgnoreCaseRegionMatches(str, valueToFind, fromIndex);
+        final IgnoreCaseSearch search = compileIgnoreCaseSearch(valueToFind, str.length() - fromIndex, false);
+        return findIgnoreCase(str, valueToFind, fromIndex + 1, false, search);
     }
 
-    private static int indexOfIgnoreCase(final String str, final String valueToFind, final int fromIndex, final char[] foldedTarget, final int[] failure) {
-        return foldedTarget == null ? indexOfIgnoreCaseRegionMatches(str, valueToFind, fromIndex) : indexOfIgnoreCaseKmp(str, fromIndex, foldedTarget, failure);
+    @FunctionalInterface
+    private interface IgnoreCaseSearch {
+        /**
+         * Searches in the direction chosen when the pattern was compiled.
+         *
+         * @param str the source text
+         * @param bound first candidate start index to test, inclusive in either direction
+         * @return the UTF-16 match index, -1 if absent, or {@link IgnoreCaseMatchCursor#MALFORMED}
+         *         to request a retry with the JDK's handling of partial surrogate pairs
+         */
+        int find(String str, int bound);
     }
 
-    private static int indexOfIgnoreCaseRegionMatches(final String str, final String valueToFind, final int fromIndex) {
-        final int substrLen = valueToFind.length();
+    // A small number of possible starts is cheaper to check directly even for
+    // a very long target. Compile once for repeated replacement, counting or streaming.
+    private static IgnoreCaseSearch compileIgnoreCaseSearch(final String target, final int searchLength, final boolean reverse) {
+        final int length = target.length();
+        if (searchLength - length < 4 || !shouldUseIgnoreCaseKmp(searchLength, length)) {
+            return null;
+        }
 
-        for (int i = fromIndex, end = str.length() - substrLen + 1; i < end; i++) {
-            if (str.regionMatches(true, i, valueToFind, 0, substrLen)) {
+        if (!containsSurrogate(target)) {
+            final char[] pattern = foldIgnoreCase(target, reverse);
+            final int[] failure = createKmpFailureTable(pattern);
+            return (str, bound) -> findCharKmp(str, bound, reverse, pattern, failure, true, null);
+        }
+
+        if (containsUnpairedSurrogate(target)) {
+            return null;
+        }
+
+        // Fold supplementary letters as whole code points while reporting UTF-16 offsets.
+        // Validate only the part scanned by the cursor. Checking all remaining text on
+        // every search would make a sequence of short matches quadratic.
+        final IgnoreCasePattern pattern = new IgnoreCasePattern(target, reverse);
+        return (str, bound) -> {
+            if (str.regionMatches(true, bound, target, 0, length)) {
+                return bound;
+            }
+
+            final IgnoreCaseValidation validation = new IgnoreCaseValidation(str, reverse ? bound + length : bound, reverse);
+            return new IgnoreCaseMatchCursor(str, pattern, bound, reverse, validation).next();
+        };
+    }
+
+    private static int findIgnoreCase(final String str, final String target, final int bound, final boolean reverse, final IgnoreCaseSearch search) {
+        final int last = str.length() - target.length();
+        if (bound < 0 || bound > last) {
+            return N.INDEX_NOT_FOUND;
+        }
+
+        if (search != null) {
+            final int index = search.find(str, bound);
+            if (index != IgnoreCaseMatchCursor.MALFORMED) {
+                return index;
+            }
+        }
+
+        // Malformed input requires the JDK's exact treatment of partial pairs.
+        // Restart at the bound because a match can begin before the offending unit.
+        for (int i = bound; reverse ? i >= 0 : i <= last; i += reverse ? -1 : 1) {
+            if (str.regionMatches(true, i, target, 0, target.length())) {
                 return i;
             }
         }
@@ -13330,16 +12797,6 @@ public final class Strings {
     // purpose.
     private static boolean shouldUseIgnoreCaseKmp(final int searchLength, final int targetLength) {
         return targetLength >= 16 && (long) searchLength * targetLength >= 4096;
-    }
-
-    private static boolean containsSurrogate(final String str, final int startIndex, final int endIndex) {
-        for (int i = startIndex; i < endIndex; i++) {
-            if (Character.isSurrogate(str.charAt(i))) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static char foldIgnoreCase(final char character) {
@@ -13373,20 +12830,173 @@ public final class Strings {
         return failure;
     }
 
-    private static int indexOfIgnoreCaseKmp(final String str, final int fromIndex, final char[] foldedTarget, final int[] failure) {
-        for (int i = fromIndex, matched = 0, len = str.length(); i < len; i++) {
-            final char foldedChar = foldIgnoreCase(str.charAt(i));
+    // The same UTF-16 scan handles either direction. Token searches can require
+    // delimiter boundaries and resume at the next overlapping candidate if absent.
+    private static int findCharKmp(final String str, final int bound, final boolean reverse, final char[] pattern, final int[] failure,
+            final boolean ignoreCase, final String delimiter) {
+        final int size = pattern.length;
+        final int first = reverse ? Math.min(bound, str.length() - size) + size - 1 : bound;
+        final int step = reverse ? -1 : 1;
 
-            while (matched > 0 && foldedChar != foldedTarget[matched]) {
+        for (int i = first, matched = 0; i >= 0 && i < str.length(); i += step) {
+            final char ch = ignoreCase ? foldIgnoreCase(str.charAt(i)) : str.charAt(i);
+
+            while (matched > 0 && ch != pattern[matched]) {
                 matched = failure[matched - 1];
             }
 
-            if (foldedChar == foldedTarget[matched] && ++matched == foldedTarget.length) {
-                return i - foldedTarget.length + 1;
+            if (ch == pattern[matched] && ++matched == size) {
+                final int index = reverse ? i : i - size + 1;
+                if (delimiter == null || StrUtil.isDelimitedValueMatch(str, index, size, delimiter, delimiter.length(), str.length(), ignoreCase)) {
+                    return index;
+                }
+
+                matched = failure[matched - 1];
             }
         }
 
         return N.INDEX_NOT_FOUND;
+    }
+
+    /** A code-point KMP pattern for well-formed UTF-16, with its original UTF-16 length for returned offsets. */
+    private static final class IgnoreCasePattern {
+        private final int length;
+        private final int[] folded;
+        private final int[] failure;
+
+        private IgnoreCasePattern(final String value, final boolean reverse) {
+            length = value.length();
+            folded = new int[value.codePointCount(0, length)];
+            failure = new int[folded.length];
+
+            for (int i = 0, slot = reverse ? folded.length - 1 : 0; i < length; slot += reverse ? -1 : 1) {
+                final int codePoint = value.codePointAt(i);
+                folded[slot] = Character.toLowerCase(Character.toUpperCase(codePoint));
+                i += Character.charCount(codePoint);
+            }
+            for (int i = 1, matched = 0; i < folded.length;) {
+                if (folded[i] == folded[matched]) {
+                    failure[i++] = ++matched;
+                } else if (matched > 0) {
+                    matched = failure[matched - 1];
+                } else {
+                    i++;
+                }
+            }
+        }
+    }
+
+    /** Validates a growing text window once for all three cursors, starting with a small look-ahead. */
+    private static final class IgnoreCaseValidation {
+        private final String str;
+        private final boolean reverse;
+        private int limit;
+        private int chunkSize = 64;
+
+        private IgnoreCaseValidation(final String str, final int limit, final boolean reverse) {
+            this.str = str;
+            this.limit = limit;
+            this.reverse = reverse;
+        }
+
+        private boolean advance(final int scanIndex) {
+            final int remaining = reverse ? limit : str.length() - limit;
+            final int distance = reverse ? limit - scanIndex + 1 : scanIndex - limit + 1;
+            final int size = Math.min(remaining, Math.max(chunkSize, distance));
+            final int nextLimit = limit + (reverse ? -size : size);
+            // Range endpoints may split valid pairs; the validator checks their mates in the whole string.
+            if (containsUnpairedSurrogate(str, reverse ? nextLimit : limit, reverse ? limit : nextLimit)) {
+                return false;
+            }
+            limit = nextLimit;
+            chunkSize = Math.min(8192, chunkSize * 2);
+            return true;
+        }
+    }
+
+    /** Streams overlapping matches in either direction; the two delimiter cursors share one compiled pattern. */
+    private static final class IgnoreCaseMatchCursor {
+        // Distinct from exhaustion (-1): callers must restart with JDK-compatible region matching.
+        private static final int MALFORMED = -2;
+
+        private final String str;
+        private final IgnoreCasePattern pattern;
+        private final boolean reverse;
+        private final IgnoreCaseValidation validation;
+        private int scanIndex;
+        private int matched;
+        private int occurrence = N.INDEX_NOT_FOUND;
+        private boolean exhausted;
+
+        private IgnoreCaseMatchCursor(final String str, final IgnoreCasePattern pattern, final int bound, final boolean reverse,
+                final IgnoreCaseValidation validation) {
+            this.str = str;
+            this.pattern = pattern;
+            this.reverse = reverse;
+            this.validation = validation;
+            final int first = reverse ? Math.min(bound, str.length() - pattern.length) : bound;
+            exhausted = first < 0 || first > str.length() - pattern.length;
+            scanIndex = first + (reverse ? pattern.length : 0);
+        }
+
+        private int atOrBeyond(final int bound) {
+            while (!exhausted && (occurrence < 0 || (reverse ? occurrence > bound : occurrence < bound))) {
+                occurrence = next();
+            }
+            return occurrence;
+        }
+
+        private int next() {
+            if (exhausted) {
+                return N.INDEX_NOT_FOUND;
+            }
+            if (pattern.folded.length == 0) {
+                return nextEmpty();
+            }
+            while (true) {
+                final int index = nextMatch(validation.limit);
+                if (index >= 0) {
+                    return index;
+                }
+                if (reverse ? scanIndex <= 0 : scanIndex >= str.length()) {
+                    exhausted = true;
+                    return N.INDEX_NOT_FOUND;
+                }
+                if (!validation.advance(scanIndex)) {
+                    exhausted = true;
+                    return MALFORMED;
+                }
+            }
+        }
+
+        private int nextEmpty() {
+            // Empty tokens are candidates at every UTF-16 offset, including the end of the text.
+            if (scanIndex >= 0 && scanIndex <= str.length()) {
+                final int start = scanIndex;
+                scanIndex += reverse ? -1 : 1;
+                return start;
+            }
+            exhausted = true;
+            return N.INDEX_NOT_FOUND;
+        }
+
+        // Keep the matching loop independent of validation and small enough for hot-call inlining.
+        private int nextMatch(final int limit) {
+            while (reverse ? scanIndex > limit : scanIndex < limit) {
+                final int codePoint = reverse ? str.codePointBefore(scanIndex) : str.codePointAt(scanIndex);
+                scanIndex += reverse ? -Character.charCount(codePoint) : Character.charCount(codePoint);
+                final int folded = Character.toLowerCase(Character.toUpperCase(codePoint));
+
+                while (matched > 0 && folded != pattern.folded[matched]) {
+                    matched = pattern.failure[matched - 1];
+                }
+                if (folded == pattern.folded[matched] && ++matched == pattern.folded.length) {
+                    matched = pattern.failure[matched - 1];
+                    return scanIndex - (reverse ? 0 : pattern.length);
+                }
+            }
+            return N.INDEX_NOT_FOUND;
+        }
     }
 
     /**
@@ -13412,11 +13022,7 @@ public final class Strings {
      *         or -1 if the character does not occur or if the string is {@code null} or empty.
      */
     public static int lastIndexOf(final String str, final int charValueToFind) {
-        if (str == null || str.isEmpty()) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        return str.lastIndexOf(charValueToFind);
+        return str == null ? N.INDEX_NOT_FOUND : str.lastIndexOf(charValueToFind);
     }
 
     /**
@@ -13452,14 +13058,8 @@ public final class Strings {
      *         or equal to {@code startIndexFromBack}, or {@code -1} if the
      *         character does not occur before that point.
      */
-    public static int lastIndexOf(final String str, final int charValueToFind, int startIndexFromBack) {
-        if (str == null || str.isEmpty() || startIndexFromBack < 0) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        startIndexFromBack = Math.min(startIndexFromBack, str.length() - 1);
-
-        return str.lastIndexOf(charValueToFind, startIndexFromBack);
+    public static int lastIndexOf(final String str, final int charValueToFind, final int startIndexFromBack) {
+        return str == null ? N.INDEX_NOT_FOUND : str.lastIndexOf(charValueToFind, startIndexFromBack);
     }
 
     /**
@@ -13497,11 +13097,7 @@ public final class Strings {
      * @see Index#last(String, String)
      */
     public static int lastIndexOf(final String str, final String valueToFind) {
-        if (str == null || valueToFind == null || valueToFind.length() > str.length()) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        return str.lastIndexOf(valueToFind);
+        return str == null || valueToFind == null ? N.INDEX_NOT_FOUND : str.lastIndexOf(valueToFind);
     }
 
     /**
@@ -13535,18 +13131,8 @@ public final class Strings {
      *         or -1 if the substring does not occur or if any parameter is invalid.
      * @see StrUtil#lastIndexOfToken(String, String, String, int)
      */
-    public static int lastIndexOf(final String str, final String valueToFind, int startIndexFromBack) {
-        if (str == null || valueToFind == null || startIndexFromBack < 0 || valueToFind.length() > str.length()) {
-            return N.INDEX_NOT_FOUND;
-        }
-
-        if (valueToFind.isEmpty()) {
-            return Math.min(startIndexFromBack, str.length());
-        }
-
-        startIndexFromBack = Math.min(startIndexFromBack, str.length());
-
-        return str.lastIndexOf(valueToFind, startIndexFromBack);
+    public static int lastIndexOf(final String str, final String valueToFind, final int startIndexFromBack) {
+        return str == null || valueToFind == null ? N.INDEX_NOT_FOUND : str.lastIndexOf(valueToFind, startIndexFromBack);
     }
 
     /**
@@ -13624,39 +13210,15 @@ public final class Strings {
             return Math.min(startIndexFromBack, str.length());
         }
 
-        startIndexFromBack = Math.min(startIndexFromBack, str.length());
+        final int length = valueToFind.length();
+        final int last = Math.min(startIndexFromBack, str.length() - length);
 
-        final int substrLen = valueToFind.length();
-        final int lastStartIndex = N.min(startIndexFromBack, str.length() - substrLen);
-
-        // Only the needle is checked for surrogates (see replace engine): scanning the haystack on every call made the natural
-        // find-next loop quadratic.
-        if (shouldUseIgnoreCaseKmp(lastStartIndex + substrLen, substrLen) && !containsSurrogate(valueToFind, 0, substrLen)) {
-            final char[] reverseFoldedTarget = foldIgnoreCase(valueToFind, true);
-            final int[] failure = createKmpFailureTable(reverseFoldedTarget);
-
-            for (int i = lastStartIndex + substrLen - 1, matched = 0; i >= 0; i--) {
-                final char foldedChar = foldIgnoreCase(str.charAt(i));
-
-                while (matched > 0 && foldedChar != reverseFoldedTarget[matched]) {
-                    matched = failure[matched - 1];
-                }
-
-                if (foldedChar == reverseFoldedTarget[matched] && ++matched == substrLen) {
-                    return i;
-                }
-            }
-
-            return N.INDEX_NOT_FOUND;
+        if (str.regionMatches(true, last, valueToFind, 0, length)) {
+            return last;
         }
 
-        for (int i = lastStartIndex; i >= 0; i--) {
-            if (str.regionMatches(true, i, valueToFind, 0, substrLen)) {
-                return i;
-            }
-        }
-
-        return N.INDEX_NOT_FOUND;
+        final IgnoreCaseSearch search = compileIgnoreCaseSearch(valueToFind, last + length, true);
+        return findIgnoreCase(str, valueToFind, last - 1, true, search);
     }
 
     /**
@@ -13799,8 +13361,8 @@ public final class Strings {
      * the method returns the starting index of its last occurrence.</p>
      *
      * <p><b>Note:</b> the substrings are tried in array order and the last index of the first array element found
-     * is returned — not necessarily the largest (rightmost) last index among all matches. For a deterministic
-     * result, use {@link #maxLastIndexOfAll(String, String[])} or {@link #minLastIndexOfAll(String, String[])}.
+     * is returned. For a result independent of candidate order, use {@link #maxLastIndexOfAll(String, String[])}
+     * or {@link #minLastIndexOfAll(String, String[])}.
      * See the <a href="#indexOfAny-string-family-comparison">family comparison</a> on
      * {@link #indexOfAny(String, String[])} (haystack {@code "abca"} with candidates {@code "a"} and {@code "b"}).</p>
      *
@@ -13916,7 +13478,8 @@ public final class Strings {
             throws IllegalArgumentException {
         N.checkArgPositive(ordinal, cs.ordinal);
 
-        if (str == null || valueToFind == null || valueToFind.length() > str.length()) {
+        // Nonempty matches cannot overlap, so the requested occurrences must fit in the source.
+        if (str == null || valueToFind == null || (long) ordinal * valueToFind.length() > str.length()) {
             return N.INDEX_NOT_FOUND;
         }
 
@@ -14120,17 +13683,13 @@ public final class Strings {
      * @see #minIndexOfAll(String, int, String...)
      */
     public static int minIndexOfAll(final String str, int fromIndex, final char... valuesToFind) {
-        if (str == null || fromIndex > str.length() || N.isEmpty(valuesToFind)) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         fromIndex = Math.max(0, fromIndex);
 
-        final int strLen = str.length();
-
-        if (fromIndex >= strLen) {
+        if (str == null || fromIndex >= str.length() || N.isEmpty(valuesToFind)) {
             return N.INDEX_NOT_FOUND;
         }
+
+        final int strLen = str.length();
 
         if (shouldUseCharMembership(strLen - fromIndex, valuesToFind.length)) {
             final long[] membership = createCharMembership(valuesToFind);
@@ -14151,11 +13710,11 @@ public final class Strings {
             // below result, so there is no need to scan the rest of str for it.
             final int foundIndex = result == N.INDEX_NOT_FOUND ? str.indexOf(ch, fromIndex) : str.indexOf(ch, fromIndex, result);
 
-            result = foundIndex >= 0 && (result == N.INDEX_NOT_FOUND || foundIndex < result) ? foundIndex : result;
-
-            // Must stay ==, not <=; see minIndexOfAll(String, int, String...) for why.
-            if (result == fromIndex) {
-                break;
+            if (foundIndex >= 0) {
+                result = foundIndex;
+                if (result == fromIndex) {
+                    break;
+                }
             }
         }
 
@@ -14332,33 +13891,7 @@ public final class Strings {
         }
 
         if (shouldUseCharMembership(strLen - fromIndex, valuesToFind.length)) {
-            // One forward pass instead of one indexOf scan per candidate. Each time a candidate is seen for
-            // the first time, that index is that candidate's first occurrence; because the scan moves forward,
-            // the last such index is the maximum of the candidates' first occurrences. Candidates that never
-            // occur contribute nothing, matching the -1 they would return from indexOf.
-            final long[] membership = createCharMembership(valuesToFind);
-            final long[] seen = new long[membership.length];
-            int remaining = countDistinctChars(membership);
-            int result = N.INDEX_NOT_FOUND;
-
-            for (int i = fromIndex; i < strLen && remaining > 0; i++) {
-                final char ch = str.charAt(i);
-                final int wordIndex = ch >>> 6;
-
-                if (wordIndex >= membership.length) {
-                    continue;
-                }
-
-                final long bit = 1L << (ch & 63);
-
-                if ((membership[wordIndex] & bit) != 0 && (seen[wordIndex] & bit) == 0) {
-                    seen[wordIndex] |= bit;
-                    remaining--;
-                    result = i;
-                }
-            }
-
-            return result;
+            return lastDistinctMatch(str, fromIndex, strLen, 1, valuesToFind);
         }
 
         int result = N.INDEX_NOT_FOUND;
@@ -14529,35 +14062,7 @@ public final class Strings {
         startIndexFromBack = Math.min(startIndexFromBack, str.length() - 1);
 
         if (shouldUseCharMembership(startIndexFromBack + 1, valuesToFind.length)) {
-            // One backward pass instead of one lastIndexOf scan per candidate. Each time a candidate is seen
-            // for the first time, that index is that candidate's last occurrence at or before
-            // startIndexFromBack; because the scan moves backwards, the last such index is the minimum of
-            // the candidates' last occurrences. Candidates that never occur contribute nothing, matching the
-            // -1 they would return from lastIndexOf. This is the backward mirror of the fast path in
-            // maxIndexOfAll(String, int, char...).
-            final long[] membership = createCharMembership(valuesToFind);
-            final long[] seen = new long[membership.length];
-            int remaining = countDistinctChars(membership);
-            int result = N.INDEX_NOT_FOUND;
-
-            for (int i = startIndexFromBack; i >= 0 && remaining > 0; i--) {
-                final char ch = str.charAt(i);
-                final int wordIndex = ch >>> 6;
-
-                if (wordIndex >= membership.length) {
-                    continue;
-                }
-
-                final long bit = 1L << (ch & 63);
-
-                if ((membership[wordIndex] & bit) != 0 && (seen[wordIndex] & bit) == 0) {
-                    seen[wordIndex] |= bit;
-                    remaining--;
-                    result = i;
-                }
-            }
-
-            return result;
+            return lastDistinctMatch(str, startIndexFromBack, -1, -1, valuesToFind);
         }
 
         int result = N.INDEX_NOT_FOUND;
@@ -15026,33 +14531,8 @@ public final class Strings {
             return IntStream.range(startIndex, strLen);
         }
 
-        final int end = strLen - valLen + 1;
-        final char[] foldedTarget;
-        final int[] failure;
-
-        // Only the needle is checked for surrogates (see replace engine): scanning the haystack on every call made the natural
-        // find-next loop quadratic.
-        if (shouldUseIgnoreCaseKmp(strLen - startIndex, valLen) && !containsSurrogate(valueToFind, 0, valLen)) {
-            foldedTarget = foldIgnoreCase(valueToFind, false);
-            failure = createKmpFailureTable(foldedTarget);
-        } else {
-            foldedTarget = null;
-            failure = null;
-        }
-
-        return IntStream.ofIndices(str, startIndex, valLen, (s, from) -> {
-            if (foldedTarget != null) {
-                return indexOfIgnoreCaseKmp(s, from, foldedTarget, failure);
-            }
-
-            for (int idx = from; idx < end; idx++) {
-                if (s.regionMatches(true, idx, valueToFind, 0, valLen)) {
-                    return idx;
-                }
-            }
-
-            return N.INDEX_NOT_FOUND;
-        });
+        final IgnoreCaseSearch search = compileIgnoreCaseSearch(valueToFind, strLen - startIndex, false);
+        return IntStream.ofIndices(str, startIndex, valLen, (s, from) -> findIgnoreCase(s, valueToFind, from, false, search));
     }
 
     /**
@@ -15145,6 +14625,10 @@ public final class Strings {
      * @see String#indexOf(int)
      */
     public static int countMatches(final String str, final int codePoint) {
+        if (Character.isBmpCodePoint(codePoint)) {
+            return countMatches(str, (char) codePoint);
+        }
+
         if (isEmpty(str)) {
             return 0;
         }
@@ -15195,6 +14679,10 @@ public final class Strings {
     public static int countMatches(final String str, final String valueToFind) {
         if (isEmpty(str) || isEmpty(valueToFind)) {
             return 0;
+        }
+
+        if (valueToFind.length() == 1) {
+            return countMatches(str, valueToFind.charAt(0));
         }
 
         int occurrences = 0;
@@ -15255,21 +14743,23 @@ public final class Strings {
         int occurrences = 0;
         final int strLen = str.length();
         final int substrLen = valueToFind.length();
-        final char[] foldedTarget;
-        final int[] failure;
+        final int toIndex = strLen - substrLen;
+        int fromIndex = 0;
 
-        // Only the needle is checked for surrogates (see replace engine): scanning the haystack on every call made the natural
-        // find-next loop quadratic.
-        if (shouldUseIgnoreCaseKmp(strLen, substrLen) && !containsSurrogate(valueToFind, 0, substrLen)) {
-            foldedTarget = foldIgnoreCase(valueToFind, false);
-            failure = createKmpFailureTable(foldedTarget);
-        } else {
-            foldedTarget = null;
-            failure = null;
+        // A run of adjacent matches needs no pattern or failure table.
+        while (fromIndex <= toIndex && str.regionMatches(true, fromIndex, valueToFind, 0, substrLen)) {
+            occurrences++;
+            fromIndex += substrLen;
         }
 
-        for (int index = 0, fromIndex = 0, toIndex = strLen - substrLen; fromIndex <= toIndex;) {
-            index = indexOfIgnoreCase(str, valueToFind, fromIndex, foldedTarget, failure);
+        if (fromIndex >= toIndex) {
+            return occurrences;
+        }
+
+        final IgnoreCaseSearch search = compileIgnoreCaseSearch(valueToFind, strLen - fromIndex, false);
+
+        for (fromIndex++; fromIndex <= toIndex;) {
+            final int index = findIgnoreCase(str, valueToFind, fromIndex, false, search);
 
             if (index < 0) {
                 break;
@@ -15305,10 +14795,6 @@ public final class Strings {
      * @return {@code true} if the character is found in the string, {@code false} otherwise
      */
     public static boolean contains(final String str, final char charValueToFind) {
-        if (str == null || str.isEmpty()) {
-            return false;
-        }
-
         return indexOf(str, charValueToFind) != N.INDEX_NOT_FOUND;
     }
 
@@ -15341,10 +14827,6 @@ public final class Strings {
      * @see StrUtil#containsToken(String, String, String)
      */
     public static boolean contains(final String str, final String valueToFind) {
-        if (str == null || valueToFind == null) {
-            return false;
-        }
-
         return indexOf(str, valueToFind) != N.INDEX_NOT_FOUND;
     }
 
@@ -15379,10 +14861,6 @@ public final class Strings {
      * @see StrUtil#containsTokenIgnoreCase(String, String, String)
      */
     public static boolean containsIgnoreCase(final String str, final String valueToFind) {
-        if (str == null || valueToFind == null) {
-            return false;
-        }
-
         return indexOfIgnoreCase(str, valueToFind) != N.INDEX_NOT_FOUND;
     }
 
@@ -15580,10 +15058,6 @@ public final class Strings {
      * @see #containsNone(String, char[])
      */
     public static boolean containsAny(final String str, final char... valuesToFind) {
-        if (isEmpty(str) || N.isEmpty(valuesToFind)) {
-            return false;
-        }
-
         return !containsNone(str, valuesToFind);
     }
 
@@ -15624,10 +15098,6 @@ public final class Strings {
      * @see #containsNone(String, String[])
      */
     public static boolean containsAny(final String str, final String... valuesToFind) {
-        if (str == null || N.isEmpty(valuesToFind)) {
-            return false;
-        }
-
         return indexOfAny(str, valuesToFind) != N.INDEX_NOT_FOUND;
     }
 
@@ -15722,6 +15192,8 @@ public final class Strings {
     public static boolean containsNone(final String str, final char... valuesToFind) {
         if (str == null || str.isEmpty() || N.isEmpty(valuesToFind)) {
             return true;
+        } else if (valuesToFind.length == 1) {
+            return str.indexOf(valuesToFind[0]) < 0;
         }
 
         final int strLen = str.length();
@@ -15829,10 +15301,6 @@ public final class Strings {
      * @see #containsAny(String, String[])
      */
     public static boolean containsNone(final String str, final String... valuesToFind) {
-        if (N.isEmpty(valuesToFind)) {
-            return true;
-        }
-
         return !containsAny(str, valuesToFind);
     }
 
@@ -15873,10 +15341,6 @@ public final class Strings {
      * @see #containsAnyIgnoreCase(String, String[])
      */
     public static boolean containsNoneIgnoreCase(final String str, final String... valuesToFind) {
-        if (N.isEmpty(valuesToFind)) {
-            return true;
-        }
-
         return !containsAnyIgnoreCase(str, valuesToFind);
     }
 
@@ -15914,18 +15378,7 @@ public final class Strings {
      *         {@code false} if {@code str} is {@code null} or contains a disallowed character
      */
     public static boolean containsOnly(final String str, final char... allowedChars) {
-        if (str == null) {
-            return false;
-        } else if (str.isEmpty()) {
-            return true;
-        } else if (N.isEmpty(allowedChars)) {
-            // Deliberately explicit rather than load-bearing: indexOfAnyBut already reports index 0 for an
-            // empty exclusion set on a non-empty string, so the delegation below would also yield false.
-            // Stating it here keeps this contract local instead of resting on that method's empty-set rule.
-            return false;
-        }
-
-        return indexOfAnyBut(str, allowedChars) == N.INDEX_NOT_FOUND;
+        return str != null && indexOfAnyBut(str, allowedChars) == N.INDEX_NOT_FOUND;
     }
 
     /**
@@ -15955,17 +15408,7 @@ public final class Strings {
      * @return {@code true} if the string contains any whitespace characters, {@code false} otherwise
      */
     public static boolean containsWhitespace(final String str) {
-        if (str == null || str.isEmpty()) {
-            return false;
-        }
-
-        for (int i = 0, len = str.length(); i < len; i++) {
-            if (Character.isWhitespace(str.charAt(i))) {
-                return true;
-            }
-        }
-
-        return false;
+        return str != null && nextMatchingChar(str, 0, MATCH_WHITESPACE) >= 0;
     }
 
     /**
@@ -16446,7 +15889,7 @@ public final class Strings {
      * @param b the second string to compare, may be {@code null}
      * @return a negative integer, zero, or a positive integer as the first string is less than, equal to, or greater than the second string
      * @see #compareIgnoreCase(String, String)
-     * @see N#compare(Comparable, Comparable)
+     * @see N#compare(Comparable, Comparable) N.compare(Comparable, Comparable)
      */
     public static int compare(final String a, final String b) {
         return a == null ? (b == null ? 0 : -1) : (b == null ? 1 : a.compareTo(b));
@@ -16559,33 +16002,17 @@ public final class Strings {
             return 0;
         }
 
-        // find the position with the first difference across all strings
-        int firstDiff = -1;
-        char comparisonChar = 0;
-
         for (int stringPos = 0; stringPos < shortestStrLen; stringPos++) {
-            comparisonChar = strs[0].charAt(stringPos);
+            final char comparisonChar = strs[0].charAt(stringPos);
 
             for (int arrayPos = 1; arrayPos < arrayLen; arrayPos++) {
                 if (strs[arrayPos].charAt(stringPos) != comparisonChar) {
-                    firstDiff = stringPos;
-                    break;
+                    return stringPos;
                 }
             }
-
-            if (firstDiff != -1) {
-                break;
-            }
         }
 
-        if (firstDiff == -1 && shortestStrLen != longestStrLen) {
-            // we compared all the characters up to the length of the
-            // shortest string and didn't find a match, but the string lengths
-            // vary, so return the length of the shortest string.
-            return shortestStrLen;
-        }
-
-        return firstDiff;
+        return shortestStrLen == longestStrLen ? N.INDEX_NOT_FOUND : shortestStrLen;
     }
 
     /**
@@ -16946,7 +16373,8 @@ public final class Strings {
         return validSurrogatePairAt(str, index - 1) ? index + 1 : index;
     }
 
-    private static boolean containsSurrogate(final CharSequence str) {
+    // A paired surrogate counts too. Callers use this to select a Unicode-aware path.
+    static boolean containsSurrogate(final CharSequence str) {
         for (int i = 0, len = str.length(); i < len; i++) {
             if (Character.isSurrogate(str.charAt(i))) {
                 return true;
@@ -16961,17 +16389,18 @@ public final class Strings {
      *
      * <p>This method finds the longest sequence of Unicode code points that appears in both CharSequences at any position.
      * Unlike common prefix/suffix methods, the common substring can appear anywhere in both CharSequences.
-     * The comparison is case-sensitive and uses dynamic programming when its compact scan is estimated cheaper,
-     * switching to a suffix array for sufficiently large inputs. Supplementary characters are treated atomically,
-     * so the result never splits a valid surrogate pair.</p>
+     * The comparison is case-sensitive. A complete match can reuse the shorter {@link String} directly.
+     * Other searches use dynamic programming or a suffix array, depending on the estimated work.
+     * The result never splits a valid surrogate pair.</p>
      *
      * <p>The method returns {@code null} if either CharSequence is {@code null}. It returns an empty string if
      * either CharSequence is empty (but non-{@code null}) or if there is no common substring. When the two
      * code-point sequences and their two separators exceed the maximum array size and dynamic programming
      * would exceed the work limit, the method throws {@code IllegalArgumentException} before copying either input.</p>
      *
-     * <p>The dynamic-programming path uses O({@code codePointCount(a) * codePointCount(b)}) time and a row of
-     * O(min({@code codePointCount(a)}, {@code codePointCount(b)})) entries. When the estimated crossover favors it, the suffix-array path uses
+     * <p>The dynamic-programming path uses O({@code codePointCount(a) * codePointCount(b)}) time
+     * and auxiliary space proportional to the shorter sequence. It reads the longer sequence directly.
+     * When the estimated crossover favors it, the suffix-array path uses
      * O(({@code a.length()} + {@code b.length()}) log({@code a.length()} + {@code b.length()})) time and
      * linear auxiliary space. If several longest substrings have the same length, the one whose occurrence
      * ends earliest in {@code a} is returned.</p>
@@ -17014,108 +16443,139 @@ public final class Strings {
         if ((long) lengthA + lengthB + 2 > N.MAX_ARRAY_SIZE) {
             // Even an input made entirely of surrogate pairs needs one code point per two UTF-16 units.
             checkLongestCommonSubstringFallbackWork(Math.ceilDiv(lengthA, 2), Math.ceilDiv(lengthB, 2));
-            checkLongestCommonSubstringFallbackWork(Character.codePointCount(a, 0, lengthA), Character.codePointCount(b, 0, lengthB));
+        } else if (lengthA != lengthB && a instanceof String textA && b instanceof String textB) {
+            final String shorter = lengthA < lengthB ? textA : textB;
+            final String longer = lengthA < lengthB ? textB : textA;
+
+            if (canReuseShorterString(shorter, longer)) {
+                return shorter;
+            }
         }
 
-        if (!containsSurrogate(a) && !containsSurrogate(b)) {
-            final int[] match = longestCommonSubstringMatch(a.toString().toCharArray(), b.toString().toCharArray());
-            final int endIndex = match[0];
-            final int maxLen = match[1];
+        final int countA = codePointCount(a);
+        final int countB = codePointCount(b);
+        checkLongestCommonSubstringFallbackWork(countA, countB);
 
-            return maxLen == 0 ? EMPTY : a.subSequence(endIndex - maxLen, endIndex).toString();
+        final int[] match;
+        if (shouldUseLongestCommonSubstringSuffixArray(countA, countB)) {
+            if (a instanceof String textA && b instanceof String textB && !mayShareChar(textA, textB)) {
+                return EMPTY;
+            }
+
+            // Write the two sequences directly into their final array. The reserved
+            // symbols 1 and 0 stop common prefixes from crossing either input boundary.
+            final int[] combined = new int[countA + countB + 2];
+            copyCodePoints(a, countA, combined, 0, 2);
+            combined[countA] = 1;
+            copyCodePoints(b, countB, combined, countA + 1, 2);
+            match = longestCommonSubstringMatchSuffixArray(combined, countA, countB);
+        } else {
+            match = longestCommonSubstringMatch(a, countA, b, countB);
         }
 
-        final int[] codePointsA = a.toString().codePoints().toArray();
-        final int[] codePointsB = b.toString().codePoints().toArray();
-        final int[] match = longestCommonSubstringMatch(codePointsA, codePointsB);
-        final int endIndex = match[0];
-        final int maxLen = match[1];
-
-        if (maxLen == 0) {
+        final int size = match[1];
+        if (size == 0) {
             return EMPTY;
         }
 
-        return new String(codePointsA, endIndex - maxLen, maxLen);
+        final int first = match[0] - size;
+        if (countA == lengthA) {
+            return a.subSequence(first, match[0]).toString();
+        }
+
+        // Convert code point indices from the nearer edge. A short suffix of
+        // a long supplementary string need not revisit the whole prefix.
+        final int after = countA - match[0];
+        final int start;
+        final int end;
+        if (first <= after) {
+            start = Character.offsetByCodePoints(a, 0, first);
+            end = Character.offsetByCodePoints(a, start, size);
+        } else {
+            end = Character.offsetByCodePoints(a, lengthA, -after);
+            start = Character.offsetByCodePoints(a, end, -size);
+        }
+
+        return a.subSequence(start, end).toString();
+    }
+
+    // A failed probe is inconclusive. The full search still handles later occurrences and malformed UTF-16.
+    private static boolean canReuseShorterString(final String shorter, final String longer) {
+        if (Character.isLowSurrogate(shorter.charAt(0)) || Character.isHighSurrogate(shorter.charAt(shorter.length() - 1))) {
+            return false; // A literal match could begin or end inside a surrogate pair.
+        }
+
+        // Keep the probe linear by bounding the needle length or the number of candidate starts.
+        final int probeLength = 16;
+        if (shorter.length() <= probeLength || longer.length() - shorter.length() <= probeLength) {
+            return longer.contains(shorter);
+        }
+
+        if (longer.startsWith(shorter) || longer.endsWith(shorter)) {
+            return true;
+        }
+
+        final int candidate = longer.indexOf(shorter.substring(0, probeLength), 1);
+        return candidate >= 0 && longer.startsWith(shorter, candidate);
+    }
+
+    // Avoid all suffix-array storage when the alphabets are disjoint. A shared code point
+    // necessarily shares a UTF-16 unit. Collisions only send us to the normal exact comparison.
+    private static boolean mayShareChar(final String a, final String b) {
+        if (a.indexOf(b.charAt(0)) >= 0) {
+            return true;
+        }
+
+        long present = 0;
+        for (int i = 0; i < a.length(); i++) {
+            present |= 1L << (a.charAt(i) & 63);
+            if (present == -1L) {
+                return true;
+            }
+        }
+
+        for (int i = 1; i < b.length(); i++) {
+            if ((present & (1L << (b.charAt(i) & 63))) != 0) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
-     * Finds the longest common run of UTF-16 code units and returns {@code new int[] { exclusiveEndIndexInA, length }}.
+     * Returns {@code new int[] { exclusiveEndIndexInA, length }} in code points.
+     * Only the shorter input needs random access, so the longer one is read in place.
+     *
+     * @param a the input whose start index breaks ties
+     * @param countA number of code points in {@code a}
+     * @param b the other input
+     * @param countB number of code points in {@code b}
+     * @return the exclusive end index and length of the chosen match in {@code a}, or two zeros if there is no match
      */
-    private static int[] longestCommonSubstringMatch(final char[] a, final char[] b) {
-        if (shouldUseLongestCommonSubstringSuffixArray(a.length, b.length)) {
-            final int[] combined = new int[a.length + b.length + 2];
-
-            for (int i = 0; i < a.length; i++) {
-                combined[i] = a[i] + 2;
-            }
-
-            combined[a.length] = 1;
-
-            for (int i = 0; i < b.length; i++) {
-                combined[a.length + i + 1] = b[i] + 2;
-            }
-
-            return longestCommonSubstringMatchSuffixArray(combined, a.length, b.length);
-        }
-
-        final boolean aIsInnerSequence = a.length < b.length;
-        final char[] outerSequence = aIsInnerSequence ? b : a;
-        final char[] innerSequence = aIsInnerSequence ? a : b;
-        final int[] dp = new int[innerSequence.length + 1];
+    private static int[] longestCommonSubstringMatch(final CharSequence a, final int countA, final CharSequence b, final int countB) {
+        final boolean aIsInnerSequence = countA < countB;
+        final CharSequence outer = aIsInnerSequence ? b : a;
+        final boolean outerHasPairs = outer.length() > (aIsInnerSequence ? countB : countA);
+        final int[] inner = toCodePoints(aIsInnerSequence ? a : b, Math.min(countA, countB));
+        final int[] dp = new int[inner.length + 1];
         int endIndexInA = 0;
         int maxLen = 0;
 
-        for (int i = 1; i <= outerSequence.length; i++) {
-            for (int j = innerSequence.length; j > 0; j--) {
-                if (outerSequence[i - 1] == innerSequence[j - 1]) {
+        for (int i = 1, offset = 0, len = outer.length(); offset < len; i++) {
+            final int cp = outerHasPairs ? readCodePoint(outer, offset) : outer.charAt(offset);
+            offset += Character.charCount(cp);
+
+            // Reverse order keeps dp[j - 1] from the previous row available.
+            for (int j = inner.length; j > 0; j--) {
+                if (cp == inner[j - 1]) {
                     final int matchLen = dp[j] = 1 + dp[j - 1];
                     final int candidateEndIndexInA = aIsInnerSequence ? j : i;
 
-                    if (matchLen > maxLen || (matchLen == maxLen && candidateEndIndexInA < endIndexInA)) {
-                        maxLen = matchLen;
-                        endIndexInA = candidateEndIndexInA;
+                    if (matchLen == inner.length) {
+                        // No longer match is possible, and every full-length tie has this same content.
+                        return new int[] { candidateEndIndexInA, matchLen };
                     }
-                } else {
-                    dp[j] = 0;
-                }
-            }
-        }
-
-        return new int[] { endIndexInA, maxLen };
-    }
-
-    /**
-     * Finds the longest common run of code points and returns {@code new int[] { exclusiveEndIndexInA, length }}.
-     */
-    private static int[] longestCommonSubstringMatch(final int[] a, final int[] b) {
-        if (shouldUseLongestCommonSubstringSuffixArray(a.length, b.length)) {
-            final int[] combined = new int[a.length + b.length + 2];
-
-            for (int i = 0; i < a.length; i++) {
-                combined[i] = a[i] + 2;
-            }
-
-            combined[a.length] = 1;
-
-            for (int i = 0; i < b.length; i++) {
-                combined[a.length + i + 1] = b[i] + 2;
-            }
-
-            return longestCommonSubstringMatchSuffixArray(combined, a.length, b.length);
-        }
-
-        final boolean aIsInnerSequence = a.length < b.length;
-        final int[] outerSequence = aIsInnerSequence ? b : a;
-        final int[] innerSequence = aIsInnerSequence ? a : b;
-        final int[] dp = new int[innerSequence.length + 1];
-        int endIndexInA = 0;
-        int maxLen = 0;
-
-        for (int i = 1; i <= outerSequence.length; i++) {
-            for (int j = innerSequence.length; j > 0; j--) {
-                if (outerSequence[i - 1] == innerSequence[j - 1]) {
-                    final int matchLen = dp[j] = 1 + dp[j - 1];
-                    final int candidateEndIndexInA = aIsInnerSequence ? j : i;
 
                     if (matchLen > maxLen || (matchLen == maxLen && candidateEndIndexInA < endIndexInA)) {
                         maxLen = matchLen;
@@ -17169,86 +16629,58 @@ public final class Strings {
     private static int[] longestCommonSubstringMatchSuffixArray(final int[] sequence, final int lengthA, final int lengthB) {
         final int len = sequence.length;
         final int[] suffixArray = new int[len];
-        int[] ranks = new int[len];
-        int classCount = 0;
-
-        {
-            // Scope initialOrder so it can be reclaimed before allocating the prefix-doubling work arrays.
-            final long[] initialOrder = new long[len];
-
-            for (int i = 0; i < len; i++) {
-                initialOrder[i] = ((long) sequence[i] << 32) | (i & 0xFFFFFFFFL);
-            }
-
-            java.util.Arrays.sort(initialOrder);
-
-            int previousSymbol = -1;
-
-            for (int i = 0; i < len; i++) {
-                final int suffixIndex = (int) initialOrder[i];
-                final int symbol = sequence[suffixIndex];
-                suffixArray[i] = suffixIndex;
-
-                if (i == 0 || symbol != previousSymbol) {
-                    classCount++;
-                    previousSymbol = symbol;
-                }
-
-                ranks[suffixIndex] = classCount - 1;
-            }
-        }
-
         final int[] tempSuffixArray = new int[len];
-        int[] newRanks = new int[len];
+        int[] ranks = new int[len];
+        int[] newRanks = orderSuffixesBySymbol(sequence, suffixArray, tempSuffixArray);
+        int classCount = 0;
+        int previousSymbol = -1;
 
-        if (classCount < len) {
-            // classCount <= len - 1 here, so every bucket index (0 .. classCount) fits within len (respecting N.MAX_ARRAY_SIZE).
-            final int[] counts = new int[len];
+        for (final int suffix : suffixArray) {
+            final int symbol = sequence[suffix];
+            if (symbol != previousSymbol) {
+                classCount++;
+                previousSymbol = symbol;
+            }
 
-            for (int offset = 1; offset < len && classCount < len; offset = offset > len / 2 ? len : offset << 1) {
-                countingSortSuffixesBySecondRank(tempSuffixArray, ranks, offset, classCount, counts);
-                countingSortSuffixesByFirstRank(suffixArray, tempSuffixArray, ranks, classCount, counts);
+            ranks[suffix] = classCount - 1;
+        }
 
-                int newClassCount = 1;
-                newRanks[suffixArray[0]] = 0;
+        for (int offset = 1; offset < len && classCount < len; offset = offset > len / 2 ? len : offset << 1) {
+            orderSuffixesByRankPair(suffixArray, tempSuffixArray, ranks, offset, newRanks);
 
-                // Subtract, don't add: previous + offset overflows int when both are > 2^30.
-                final int limit = len - offset;
+            int newClassCount = 1;
+            newRanks[suffixArray[0]] = 0;
 
-                for (int i = 1; i < len; i++) {
-                    final int previous = suffixArray[i - 1];
-                    final int current = suffixArray[i];
-                    final int previousSecondRank = previous < limit ? ranks[previous + offset] : -1;
-                    final int currentSecondRank = current < limit ? ranks[current + offset] : -1;
+            // Subtract, don't add: previous + offset overflows int when both are > 2^30.
+            final int limit = len - offset;
 
-                    if (ranks[previous] != ranks[current] || previousSecondRank != currentSecondRank) {
-                        newClassCount++;
-                    }
+            for (int i = 1; i < len; i++) {
+                final int previous = suffixArray[i - 1];
+                final int current = suffixArray[i];
+                final int previousSecondRank = previous < limit ? ranks[previous + offset] : -1;
+                final int currentSecondRank = current < limit ? ranks[current + offset] : -1;
 
-                    newRanks[current] = newClassCount - 1;
+                if (ranks[previous] != ranks[current] || previousSecondRank != currentSecondRank) {
+                    newClassCount++;
                 }
 
-                final int[] swap = ranks;
-                ranks = newRanks;
-                newRanks = swap;
-                classCount = newClassCount;
+                newRanks[current] = newClassCount - 1;
             }
+
+            final int[] swap = ranks;
+            ranks = newRanks;
+            newRanks = swap;
+            classCount = newClassCount;
         }
 
-        // Sorting is complete; both work arrays can now hold the inverse order and LCP values.
-        final int[] suffixRanks = newRanks;
-
-        for (int i = 0; i < len; i++) {
-            suffixRanks[suffixArray[i]] = i;
-        }
-
+        // Once every suffix has a unique rank, ranks is already the inverse suffix array.
         final int[] longestCommonPrefixes = tempSuffixArray;
         longestCommonPrefixes[0] = 0;
         int commonPrefixLength = 0;
         int maxLen = 0;
 
         for (int i = 0; i < len; i++) {
-            final int suffixRank = suffixRanks[i];
+            final int suffixRank = ranks[i];
 
             if (suffixRank == 0) {
                 commonPrefixLength = 0;
@@ -17312,38 +16744,73 @@ public final class Strings {
         return new int[] { earliestStartInA + maxLen, maxLen };
     }
 
-    private static void countingSortSuffixesBySecondRank(final int[] result, final int[] ranks, final int offset, final int classCount, final int[] counts) {
-        java.util.Arrays.fill(counts, 0, classCount + 1, 0);
-
-        final int len = ranks.length;
-        final int limit = len - offset;
-
-        for (int i = 0; i < len; i++) {
-            final int key = i < limit ? ranks[i + offset] + 1 : 0;
-            counts[key]++;
+    /**
+     * Orders the initial suffixes by one Unicode symbol and returns the reusable bucket array.
+     * Even the largest code point shifted by two fits in 21 bits, so at most two stable
+     * counting passes are needed. Ordinary Latin text needs only the low bits.
+     *
+     * @param sequence shifted code points and separator symbols
+     * @param suffixArray destination for all suffix indices in first-symbol order
+     * @param scratch workspace of the same length as the sequence
+     * @return the bucket array for reuse in subsequent ranking passes
+     */
+    private static int[] orderSuffixesBySymbol(final int[] sequence, final int[] suffixArray, final int[] scratch) {
+        final int bits = 11;
+        final int radix = 1 << bits;
+        final int mask = radix - 1;
+        int max = 0;
+        for (final int symbol : sequence) {
+            max = Math.max(max, symbol);
         }
 
-        convertCountsToStartIndices(counts, classCount + 1);
-
-        for (int i = 0; i < len; i++) {
-            final int key = i < limit ? ranks[i + offset] + 1 : 0;
-            result[counts[key]++] = i;
+        final int buckets = Math.min(radix, max + 1);
+        final int[] counts = new int[Math.max(sequence.length, buckets)];
+        for (final int symbol : sequence) {
+            counts[symbol & mask]++;
         }
+        convertCountsToStartIndices(counts, buckets);
+
+        final int[] lowOrder = max < radix ? suffixArray : scratch;
+        for (int i = 0; i < sequence.length; i++) {
+            lowOrder[counts[sequence[i] & mask]++] = i;
+        }
+
+        if (max >= radix) {
+            final int highBuckets = (max >>> bits) + 1;
+            java.util.Arrays.fill(counts, 0, highBuckets, 0);
+            for (final int symbol : sequence) {
+                counts[symbol >>> bits]++;
+            }
+            convertCountsToStartIndices(counts, highBuckets);
+
+            for (final int index : scratch) {
+                suffixArray[counts[sequence[index] >>> bits]++] = index;
+            }
+        }
+
+        return counts;
     }
 
-    private static void countingSortSuffixesByFirstRank(final int[] result, final int[] suffixesBySecondRank, final int[] ranks, final int classCount,
-            final int[] counts) {
-        java.util.Arrays.fill(counts, 0, classCount + 1, 0);
-
-        for (final int suffixIndex : suffixesBySecondRank) {
-            counts[ranks[suffixIndex] + 1]++;
+    private static void orderSuffixesByRankPair(final int[] suffixArray, final int[] scratch, final int[] ranks, final int offset, final int[] bucketStarts) {
+        // The previous order is already sorted by the second rank after shifting
+        // each suffix back by offset. Missing second halves precede every real rank.
+        int position = suffixArray.length;
+        for (int i = suffixArray.length - 1; i >= 0; i--) {
+            final int suffix = suffixArray[i];
+            bucketStarts[ranks[suffix]] = i;
+            if (suffix >= offset) {
+                scratch[--position] = suffix - offset;
+            }
         }
 
-        convertCountsToStartIndices(counts, classCount + 1);
+        for (int i = 0; i < offset; i++) {
+            scratch[i] = suffixArray.length - offset + i;
+        }
 
-        for (final int suffixIndex : suffixesBySecondRank) {
-            final int key = ranks[suffixIndex] + 1;
-            result[counts[key]++] = suffixIndex;
+        // The backward scan left the first index of each rank as its bucket start.
+        // Distributing in second-rank order is stable and needs no extra count pass.
+        for (final int suffix : scratch) {
+            suffixArray[bucketStarts[ranks[suffix]]++] = suffix;
         }
     }
 
@@ -17430,7 +16897,7 @@ public final class Strings {
      * @param exclusiveEndIndex the ending index of the substring (exclusive).
      * @return the substring between the specified indices, or {@code null} if the input is invalid.
      * @see StrUtil#substringOrElseItself(String, int, int)
-     * @see N#copyOfRange(String, int, int)
+     * @see N#copyOfRange(String, int, int) N.copyOfRange(String, int, int)
      */
     @MayReturnNull
     public static String substring(final String str, final int inclusiveBeginIndex, final int exclusiveEndIndex) {
@@ -17574,17 +17041,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringAfter(final String str, final char delimiterOfExclusiveBeginIndex) {
-        if (str == null || str.isEmpty()) {
-            return null;
-        }
-
-        final int index = str.indexOf(delimiterOfExclusiveBeginIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(index + 1);
+        final int index = indexOf(str, delimiterOfExclusiveBeginIndex);
+        return index < 0 ? null : str.substring(index + 1);
     }
 
     /**
@@ -17616,21 +17074,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringAfter(final String str, final String delimiterOfExclusiveBeginIndex) {
-        if (str == null || delimiterOfExclusiveBeginIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveBeginIndex.isEmpty()) {
-            return str;
-        }
-
-        final int index = str.indexOf(delimiterOfExclusiveBeginIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(index + delimiterOfExclusiveBeginIndex.length());
+        final int index = indexOf(str, delimiterOfExclusiveBeginIndex);
+        return index < 0 ? null : str.substring(index + delimiterOfExclusiveBeginIndex.length());
     }
 
     /**
@@ -17669,17 +17114,9 @@ public final class Strings {
             return null;
         }
 
-        if (delimiterOfExclusiveBeginIndex.isEmpty()) {
-            return substring(str, 0, exclusiveEndIndex);
-        }
-
-        final int index = str.indexOf(delimiterOfExclusiveBeginIndex, 0, Math.min(exclusiveEndIndex, str.length()));
-
-        if (index < 0 || index + delimiterOfExclusiveBeginIndex.length() > exclusiveEndIndex) {
-            return null;
-        }
-
-        return substring(str, index + delimiterOfExclusiveBeginIndex.length(), exclusiveEndIndex);
+        final int endIndex = Math.min(exclusiveEndIndex, str.length());
+        final int index = str.indexOf(delimiterOfExclusiveBeginIndex, 0, endIndex);
+        return index < 0 ? null : str.substring(index + delimiterOfExclusiveBeginIndex.length(), endIndex);
     }
 
     /**
@@ -17712,21 +17149,8 @@ public final class Strings {
     @Beta
     @MayReturnNull
     public static String substringAfterIgnoreCase(final String str, final String delimiterOfExclusiveBeginIndex) {
-        if (str == null || delimiterOfExclusiveBeginIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveBeginIndex.isEmpty()) {
-            return str;
-        }
-
         final int index = indexOfIgnoreCase(str, delimiterOfExclusiveBeginIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(index + delimiterOfExclusiveBeginIndex.length());
+        return index < 0 ? null : str.substring(index + delimiterOfExclusiveBeginIndex.length());
     }
 
     /**
@@ -17756,17 +17180,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringAfterLast(final String str, final char delimiterOfExclusiveBeginIndex) {
-        if (str == null || str.isEmpty()) {
-            return null;
-        }
-
-        final int index = str.lastIndexOf(delimiterOfExclusiveBeginIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(index + 1);
+        final int index = lastIndexOf(str, delimiterOfExclusiveBeginIndex);
+        return index < 0 ? null : str.substring(index + 1);
     }
 
     /**
@@ -17797,21 +17212,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringAfterLast(final String str, final String delimiterOfExclusiveBeginIndex) {
-        if (str == null || delimiterOfExclusiveBeginIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveBeginIndex.isEmpty()) {
-            return EMPTY;
-        }
-
-        final int index = str.lastIndexOf(delimiterOfExclusiveBeginIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(index + delimiterOfExclusiveBeginIndex.length());
+        final int index = lastIndexOf(str, delimiterOfExclusiveBeginIndex);
+        return index < 0 ? null : str.substring(index + delimiterOfExclusiveBeginIndex.length());
     }
 
     /**
@@ -17898,21 +17300,8 @@ public final class Strings {
     @Beta
     @MayReturnNull
     public static String substringAfterLastIgnoreCase(final String str, final String delimiterOfExclusiveBeginIndex) {
-        if (str == null || delimiterOfExclusiveBeginIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveBeginIndex.isEmpty()) {
-            return EMPTY;
-        }
-
         final int index = lastIndexOfIgnoreCase(str, delimiterOfExclusiveBeginIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(index + delimiterOfExclusiveBeginIndex.length());
+        return index < 0 ? null : str.substring(index + delimiterOfExclusiveBeginIndex.length());
     }
 
     /**
@@ -17949,21 +17338,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringAfterAny(final String str, final char... delimitersOfExclusiveBeginIndex) {
-        if (str == null || N.isEmpty(delimitersOfExclusiveBeginIndex)) {
-            return null;
-        }
-
-        int index = -1;
-
-        for (final char delimiterOfExclusiveBeginIndex : delimitersOfExclusiveBeginIndex) {
-            index = str.indexOf(delimiterOfExclusiveBeginIndex);
-
-            if (index >= 0) {
-                return str.substring(index + 1);
-            }
-        }
-
-        return null;
+        final int index = indexOfAny(str, delimitersOfExclusiveBeginIndex);
+        return index < 0 ? null : str.substring(index + 1);
     }
 
     /**
@@ -18044,17 +17420,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringBefore(final String str, final char delimiterOfExclusiveEndIndex) {
-        if (str == null || str.isEmpty()) {
-            return null;
-        }
-
-        final int index = str.indexOf(delimiterOfExclusiveEndIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(0, index);
+        final int index = indexOf(str, delimiterOfExclusiveEndIndex);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18087,21 +17454,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringBefore(final String str, final String delimiterOfExclusiveEndIndex) {
-        if (str == null || delimiterOfExclusiveEndIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveEndIndex.isEmpty()) {
-            return EMPTY;
-        }
-
-        final int endIndex = str.indexOf(delimiterOfExclusiveEndIndex);
-
-        if (endIndex < 0) {
-            return null;
-        }
-
-        return str.substring(0, endIndex);
+        final int index = indexOf(str, delimiterOfExclusiveEndIndex);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18183,21 +17537,8 @@ public final class Strings {
     @Beta
     @MayReturnNull
     public static String substringBeforeIgnoreCase(final String str, final String delimiterOfExclusiveEndIndex) {
-        if (str == null || delimiterOfExclusiveEndIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveEndIndex.isEmpty()) {
-            return EMPTY;
-        }
-
-        final int endIndex = indexOfIgnoreCase(str, delimiterOfExclusiveEndIndex);
-
-        if (endIndex < 0) {
-            return null;
-        }
-
-        return str.substring(0, endIndex);
+        final int index = indexOfIgnoreCase(str, delimiterOfExclusiveEndIndex);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18228,17 +17569,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringBeforeLast(final String str, final char delimiterOfExclusiveEndIndex) {
-        if (str == null || str.isEmpty()) {
-            return null;
-        }
-
-        final int index = str.lastIndexOf(delimiterOfExclusiveEndIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(0, index);
+        final int index = lastIndexOf(str, delimiterOfExclusiveEndIndex);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18271,21 +17603,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringBeforeLast(final String str, final String delimiterOfExclusiveEndIndex) {
-        if (str == null || delimiterOfExclusiveEndIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveEndIndex.isEmpty()) {
-            return str;
-        }
-
-        final int index = str.lastIndexOf(delimiterOfExclusiveEndIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(0, index);
+        final int index = lastIndexOf(str, delimiterOfExclusiveEndIndex);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18369,21 +17688,8 @@ public final class Strings {
     @Beta
     @MayReturnNull
     public static String substringBeforeLastIgnoreCase(final String str, final String delimiterOfExclusiveEndIndex) {
-        if (str == null || delimiterOfExclusiveEndIndex == null) {
-            return null;
-        }
-
-        if (delimiterOfExclusiveEndIndex.isEmpty()) {
-            return str;
-        }
-
         final int index = lastIndexOfIgnoreCase(str, delimiterOfExclusiveEndIndex);
-
-        if (index < 0) {
-            return null;
-        }
-
-        return str.substring(0, index);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18420,21 +17726,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringBeforeAny(final String str, final char... delimitersOfExclusiveEndIndex) {
-        if (str == null || N.isEmpty(delimitersOfExclusiveEndIndex)) {
-            return null;
-        }
-
-        int index = -1;
-
-        for (final char delimiterOfExclusiveEndIndex : delimitersOfExclusiveEndIndex) {
-            index = str.indexOf(delimiterOfExclusiveEndIndex);
-
-            if (index >= 0) {
-                return str.substring(0, index);
-            }
-        }
-
-        return null;
+        final int index = indexOfAny(str, delimitersOfExclusiveEndIndex);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18471,21 +17764,8 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringBeforeAny(final String str, final String... delimitersOfExclusiveEndIndex) {
-        if (str == null || N.isEmpty(delimitersOfExclusiveEndIndex)) {
-            return null;
-        }
-
-        String substr = null;
-
-        for (final String delimiterOfExclusiveEndIndex : delimitersOfExclusiveEndIndex) {
-            substr = substringBefore(str, delimiterOfExclusiveEndIndex);
-
-            if (substr != null) {
-                return substr;
-            }
-        }
-
-        return null;
+        final int index = indexOfAny(str, delimitersOfExclusiveEndIndex);
+        return index < 0 ? null : str.substring(0, index);
     }
 
     /**
@@ -18662,18 +17942,9 @@ public final class Strings {
             return null;
         }
 
-        int startIndex = str.indexOf(delimiterOfExclusiveBeginIndex, 0, Math.min(exclusiveEndIndex, str.length()));
-
-        if (startIndex < 0 || startIndex >= exclusiveEndIndex) {
-            return null;
-        }
-
-        // startIndex < exclusiveEndIndex here, so after skipping the single-char delimiter
-        // startIndex <= exclusiveEndIndex still holds (no further bound check needed).
-        startIndex += 1;
-
-        // Clamp end index to the actual string length to avoid StringIndexOutOfBoundsException.
-        return str.substring(startIndex, N.min(exclusiveEndIndex, str.length()));
+        final int endIndex = Math.min(exclusiveEndIndex, str.length());
+        final int index = str.indexOf(delimiterOfExclusiveBeginIndex, 0, endIndex);
+        return index < 0 ? null : str.substring(index + 1, endIndex);
     }
 
     /**
@@ -18713,24 +17984,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String substringBetween(final String str, final String delimiterOfExclusiveBeginIndex, final int exclusiveEndIndex) {
-        if (str == null || delimiterOfExclusiveBeginIndex == null || exclusiveEndIndex < 0) {
-            return null;
-        }
-
-        int startIndex = str.indexOf(delimiterOfExclusiveBeginIndex, 0, Math.min(exclusiveEndIndex, str.length()));
-
-        if (startIndex < 0 || startIndex > exclusiveEndIndex) {
-            return null;
-        }
-
-        startIndex += delimiterOfExclusiveBeginIndex.length();
-
-        if (startIndex > exclusiveEndIndex) {
-            return null;
-        }
-
-        // Clamp end index to the actual string length to avoid StringIndexOutOfBoundsException.
-        return str.substring(startIndex, N.min(exclusiveEndIndex, str.length()));
+        return substringAfter(str, delimiterOfExclusiveBeginIndex, exclusiveEndIndex);
     }
 
     /**
@@ -18894,8 +18148,8 @@ public final class Strings {
      * Strings.substringBetween("abXcd", 0, "", "X");                           // returns "ab" (empty begin delimiter matches at the search start)
      * Strings.substringBetween("abXcd", 0, "X", "");                           // returns "" (empty end delimiter matches at the content start)
      * Strings.substringBetween(null, 0, "{{", "}}");                           // returns null
-     * Strings.substringBetween("test", 0, null, "}}");                         // returns null
-     * Strings.substringBetween("test", 0, "{{", null);                         // returns null
+     * Strings.substringBetween("test", 0, null, "]]");                         // returns null
+     * Strings.substringBetween("test", 0, "[[", null);                         // returns null
      * }</pre>
      *
      * @param str the string to extract from, may be {@code null}
@@ -19031,8 +18285,8 @@ public final class Strings {
      * Strings.substringBetweenIgnoreCase("abXcd", 0, "", "x");                           // returns "ab" (empty begin delimiter matches at the search start)
      * Strings.substringBetweenIgnoreCase("abXcd", 0, "x", "");                           // returns "" (empty end delimiter matches at the content start)
      * Strings.substringBetweenIgnoreCase(null, 0, "{{", "}}");                           // returns null
-     * Strings.substringBetweenIgnoreCase("test", 0, null, "}}");                         // returns null
-     * Strings.substringBetweenIgnoreCase("test", 0, "{{", null);                         // returns null
+     * Strings.substringBetweenIgnoreCase("test", 0, null, "]]");                         // returns null
+     * Strings.substringBetweenIgnoreCase("test", 0, "[[", null);                         // returns null
      * }</pre>
      *
      * @param str the string to extract from, may be {@code null}
@@ -19394,8 +18648,8 @@ public final class Strings {
      * Strings.substringBetweenFirstAndLast("test", 10, "t", "t");                   // returns null (fromIndex > length)
      * Strings.substringBetweenFirstAndLast("no-match", 0, "{{", "}}");              // returns null (delimiter not found)
      * Strings.substringBetweenFirstAndLast(null, 0, "{{", "}}");                    // returns null
-     * Strings.substringBetweenFirstAndLast("test", 0, null, "}}");                  // returns null
-     * Strings.substringBetweenFirstAndLast("test", 0, "{{", null);                  // returns null
+     * Strings.substringBetweenFirstAndLast("test", 0, null, "]]");                  // returns null
+     * Strings.substringBetweenFirstAndLast("test", 0, "[[", null);                  // returns null
      * }</pre>
      *
      * @param str the string to extract from, may be {@code null}
@@ -19732,26 +18986,8 @@ public final class Strings {
     public static List<String> substringsBetween(final String str, final int fromIndex, final int toIndex, final String delimiterOfExclusiveBeginIndex,
             final String delimiterOfExclusiveEndIndex, final DelimiterMatchMode delimiterMatchMode, final int maxCount)
             throws IndexOutOfBoundsException, IllegalArgumentException {
-
-        if (delimiterMatchMode == DelimiterMatchMode.SEQUENTIAL) {
-            N.checkFromToIndex(fromIndex, toIndex, N.len(str));
-            N.checkArgNotNegative(maxCount, cs.maxCount);
-
-            return sequentialSubstringsBetween(str, fromIndex, toIndex, delimiterOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex, maxCount,
-                    (begin, end) -> str.substring(begin, end));
-        }
-
-        final List<IndexRange> substringIndices = substringIndicesBetween(str, fromIndex, toIndex, delimiterOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex,
-                delimiterMatchMode, maxCount);
-
-        final List<String> res = new ArrayList<>(substringIndices.size());
-
-        for (final IndexRange range : substringIndices) {
-            res.add(str.substring(range.start(), range.end()));
-        }
-
-        return res;
-
+        return collectSubstringsBetween(str, fromIndex, toIndex, delimiterOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex, delimiterMatchMode, maxCount,
+                String::substring);
     }
 
     /**
@@ -19990,14 +19226,7 @@ public final class Strings {
      */
     public static List<IndexRange> substringIndicesBetween(final String str, final String delimiterOfExclusiveBeginIndex,
             final String delimiterOfExclusiveEndIndex, final DelimiterMatchMode delimiterMatchMode) throws IllegalArgumentException {
-        N.checkArgNotNull(delimiterMatchMode, cs.delimiterMatchMode);
-
-        if (str == null || isEmpty(delimiterOfExclusiveBeginIndex) || isEmpty(delimiterOfExclusiveEndIndex)) {
-            return new ArrayList<>();
-        }
-
-        return substringIndicesBetween(str, 0, str.length(), delimiterOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex, delimiterMatchMode,
-                Integer.MAX_VALUE);
+        return substringIndicesBetween(str, 0, N.len(str), delimiterOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex, delimiterMatchMode, Integer.MAX_VALUE);
     }
 
     /**
@@ -20114,144 +19343,121 @@ public final class Strings {
     public static List<IndexRange> substringIndicesBetween(final String str, final int fromIndex, final int toIndex,
             final String delimiterOfExclusiveBeginIndex, final String delimiterOfExclusiveEndIndex, final DelimiterMatchMode delimiterMatchMode,
             final int maxCount) throws IndexOutOfBoundsException, IllegalArgumentException {
+        return collectSubstringsBetween(str, fromIndex, toIndex, delimiterOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex, delimiterMatchMode, maxCount,
+                (source, begin, end) -> new IndexRange(begin, end));
+    }
+
+    @FunctionalInterface
+    private interface SubstringFactory<T> {
+        /**
+         * Creates either the matching text or its range only once a result is known to be retained.
+         *
+         * @param source the original string
+         * @param start the first index after the opening delimiter
+         * @param end the index of the closing delimiter
+         * @return the requested representation of {@code [start, end)}
+         */
+        T create(String source, int start, int end);
+    }
+
+    private static <T> List<T> collectSubstringsBetween(final String str, final int fromIndex, final int toIndex, final String open, final String close,
+            final DelimiterMatchMode delimiterMatchMode, final int maxCount, final SubstringFactory<T> resultFactory) {
         N.checkFromToIndex(fromIndex, toIndex, N.len(str));
         N.checkArgNotNull(delimiterMatchMode, cs.delimiterMatchMode);
         N.checkArgNotNegative(maxCount, cs.maxCount);
 
+        if (str == null || isEmpty(open) || isEmpty(close) || maxCount == 0) {
+            return new ArrayList<>();
+        }
+
         if (delimiterMatchMode == DelimiterMatchMode.SEQUENTIAL) {
-            return sequentialSubstringsBetween(str, fromIndex, toIndex, delimiterOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex, maxCount,
-                    IndexRange::new);
+            return sequentialSubstringsBetween(str, fromIndex, toIndex, open, close, maxCount, resultFactory);
         }
 
-        if (str == null || isEmpty(delimiterOfExclusiveBeginIndex) || isEmpty(delimiterOfExclusiveEndIndex) || maxCount == 0) {
-            return new ArrayList<>();
-        }
+        final boolean outermost = delimiterMatchMode == DelimiterMatchMode.OUTERMOST_ONLY;
+        final ArrayList<T> result = new ArrayList<>();
+        int cursor = fromIndex;
+        int[] stack = null;
+        int depth = 0;
+        int[] pending = N.EMPTY_INT_ARRAY;
+        int pendingSize = 0;
 
-        int idx = str.indexOf(delimiterOfExclusiveBeginIndex, fromIndex, toIndex);
+        while (cursor < toIndex) {
+            if (depth == 0) {
+                final int first = str.indexOf(open, cursor, toIndex);
 
-        if (idx < 0) {
-            return new ArrayList<>();
-        }
-
-        final List<IndexRange> res = new ArrayList<>(N.min(maxCount, 10));
-
-        final int lengthOfDelimiterOfExclusiveBeginIndex = delimiterOfExclusiveBeginIndex.length();
-        final int lengthOfDelimiterOfExclusiveEndIndex = delimiterOfExclusiveEndIndex.length();
-
-        idx += lengthOfDelimiterOfExclusiveBeginIndex;
-
-        // Stack of pending content starts as a growable int[] (bottom = the oldest open begin at index 0, top at
-        // stackSize - 1) rather than a Deque<Integer>, so no begin index is boxed. Pushed values are distinct
-        // content starts <= toIndex, so the stack never needs more than toIndex slots.
-        int[] stack = new int[8];
-        int stackSize = 0;
-
-        stack[stackSize++] = idx;
-        int next = -1;
-        // An earlier scan that started at noBeginFrom found no begin delimiter at all, so none starts at or after
-        // it. Together with next (the first begin delimiter found at or after the last scan's end) this keeps a
-        // deep nest from rescanning the whole remaining tail after every end delimiter (quadratic before).
-        int noBeginFrom = Integer.MAX_VALUE;
-        // C-542: the end index of the most recent match, whether or not it was stored in res (see below).
-        int lastEnd = -1;
-
-        for (int i = idx; i < toIndex;) {
-            if (stackSize == 0) {
-                idx = next >= i ? next : (i >= noBeginFrom ? -1 : str.indexOf(delimiterOfExclusiveBeginIndex, i, toIndex));
-
-                if (idx < 0) {
+                if (first < 0) {
                     break;
-                } else {
-                    idx += lengthOfDelimiterOfExclusiveBeginIndex;
-                    stack[stackSize++] = idx;
-                    i = idx;
                 }
+
+                if (stack == null) {
+                    stack = new int[8];
+                }
+
+                cursor = first + open.length();
+                stack[depth++] = cursor;
             }
 
-            idx = str.indexOf(delimiterOfExclusiveEndIndex, i, toIndex);
+            final int end = str.indexOf(close, cursor, toIndex);
 
-            if (idx < 0 || idx > toIndex - lengthOfDelimiterOfExclusiveEndIndex) {
+            if (end < 0) {
                 break;
-            } else {
-                final int endIndex = idx;
-                idx = lastEnd >= 0 ? Math.max(lastEnd + lengthOfDelimiterOfExclusiveEndIndex, stack[0]) : stack[0];
+            }
 
-                // A begin delimiter counts as nested only when its entire span ends at or before the
-                // current end delimiter's start. With multi-character delimiters the two occurrences may
-                // overlap (e.g. begin "ab" and end "bc" sharing a 'b'); accepting one by its start index
-                // alone would push a content start past endIndex and produce an inverted range.
-                // Every begin delimiter found by an earlier scan either was pushed or overlaps a pushed one (and so
-                // starts before the current end delimiter), hence the first begin at or after idx is next when
-                // next >= idx, and there is none when idx >= noBeginFrom.
-                int scanFrom = idx;
-                idx = next >= scanFrom ? next : (scanFrom >= noBeginFrom ? -1 : str.indexOf(delimiterOfExclusiveBeginIndex, scanFrom, toIndex));
-
-                while (true) {
-                    if (idx < 0) {
-                        noBeginFrom = Math.min(noBeginFrom, scanFrom);
-                        break;
-                    }
-
-                    if (idx + lengthOfDelimiterOfExclusiveBeginIndex > endIndex) {
-                        break;
-                    }
-
-                    idx += lengthOfDelimiterOfExclusiveBeginIndex;
-
-                    if (stackSize == stack.length) {
-                        stack = java.util.Arrays.copyOf(stack, (int) Math.min(2L * stackSize, toIndex));
-                    }
-
-                    stack[stackSize++] = idx;
-                    scanFrom = idx;
-                    idx = str.indexOf(delimiterOfExclusiveBeginIndex, scanFrom, toIndex);
+            // Search only up to this closing delimiter. This excludes overlapping openers and
+            // avoids scanning the remaining tail again for every closing delimiter in a deep nest.
+            int nested;
+            while ((nested = str.indexOf(open, cursor, end)) >= 0) {
+                if (depth == stack.length) {
+                    stack = java.util.Arrays.copyOf(stack, (int) Math.min(2L * depth, toIndex - fromIndex));
                 }
 
-                // If the scan stopped at a begin delimiter at or after the current end delimiter,
-                // retain it as the next candidate after the current nesting stack is exhausted.
-                // (A candidate rejected for overlapping the end delimiter starts before the resumed
-                // scan position and is ignored there.)
-                if (idx >= 0) {
-                    next = idx;
+                cursor = nested + open.length();
+                stack[depth++] = cursor;
+            }
+
+            final int start = stack[--depth];
+            cursor = end + close.length();
+
+            if (!outermost || depth == 0) {
+                // Once the parent closes, none of its children can become outermost.
+                pendingSize = 0;
+                result.add(resultFactory.create(str, start, end));
+
+                if (result.size() == maxCount) {
+                    return result;
+                }
+                continue;
+            }
+
+            // An unmatched opener must leave its complete children visible. Keep only
+            // their bounds until the parent closes, so a deep nest makes no throwaway
+            // ranges or substrings. A closing parent replaces a suffix of these pairs.
+            while (pendingSize > 0 && start < pending[pendingSize - 2]) {
+                pendingSize -= 2;
+            }
+
+            if (pendingSize / 2 < maxCount - result.size()) {
+                // Pending siblings are disjoint and consume at least two delimiter characters each.
+                if (pendingSize == pending.length) {
+                    pending = pendingSize == 0 ? new int[8] : java.util.Arrays.copyOf(pending, (int) Math.min(2L * pendingSize, toIndex - fromIndex));
                 }
 
-                final int startIndex = stack[--stackSize];
-
-                if (delimiterMatchMode == DelimiterMatchMode.OUTERMOST_ONLY && res.size() > 0 && startIndex < res.get(res.size() - 1).start()) {
-                    while (res.size() > 0 && startIndex < res.get(res.size() - 1).start()) {
-                        res.remove(res.size() - 1);
-                    }
-                }
-
-                // C-542: in OUTERMOST_ONLY an entry stored at index >= maxCount could never survive the final trim
-                // (an enclosing match only ever removes a suffix of res, which would include it), so it is not
-                // stored at all; the match is still consumed, and lastEnd keeps the scan position.
-                if (delimiterMatchMode != DelimiterMatchMode.OUTERMOST_ONLY || res.size() < maxCount) {
-                    res.add(new IndexRange(startIndex, endIndex));
-                }
-
-                lastEnd = endIndex;
-
-                // For OUTERMOST_ONLY, an entry already collected may still be replaced by an enclosing match whose
-                // end delimiter has not been reached yet (every pending begin delimiter on the stack opened before
-                // the current match and would enclose it), so only stop once no enclosing match can absorb it.
-                if (res.size() >= maxCount && (delimiterMatchMode != DelimiterMatchMode.OUTERMOST_ONLY || stackSize == 0)) {
-                    break;
-                }
-
-                i = endIndex + lengthOfDelimiterOfExclusiveEndIndex;
+                pending[pendingSize++] = start;
+                pending[pendingSize++] = end;
             }
         }
 
-        return res;
+        result.ensureCapacity(result.size() + pendingSize / 2);
+        for (int i = 0; i < pendingSize; i += 2) {
+            result.add(resultFactory.create(str, pending[i], pending[i + 1]));
+        }
+
+        return result;
     }
 
     private static <T> List<T> sequentialSubstringsBetween(final String str, final int fromIndex, final int toIndex, final String beginDelimiter,
-            final String endDelimiter, final int maxCount, final IntBiFunction<T> resultFactory) {
-        if (str == null || isEmpty(beginDelimiter) || isEmpty(endDelimiter) || maxCount == 0) {
-            return new ArrayList<>();
-        }
-
+            final String endDelimiter, final int maxCount, final SubstringFactory<T> resultFactory) {
         int begin = str.indexOf(beginDelimiter, fromIndex, toIndex);
 
         if (begin < 0) {
@@ -20268,7 +19474,7 @@ public final class Strings {
                 break;
             }
 
-            result.add(resultFactory.apply(begin, end));
+            result.add(resultFactory.create(str, begin, end));
 
             if (result.size() == maxCount) {
                 break;
@@ -20654,16 +19860,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -20861,16 +20059,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -21073,16 +20263,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -21285,16 +20467,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -21496,16 +20670,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -21707,16 +20873,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -21905,16 +21063,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -22103,16 +21253,8 @@ public final class Strings {
             throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
             return N.toString(a[fromIndex]);
         }
@@ -22148,11 +21290,11 @@ public final class Strings {
      * Joins the elements of the provided array into a single String.
      *
      * <p>This method concatenates all elements in the array using the default element separator.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * For a non-{@code null} array, it is equivalent to calling {@code Strings.join(a, 0, a.length, ELEMENT_SEPARATOR)}.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified array is {@code null} or empty.</p>
      *
@@ -22180,11 +21322,11 @@ public final class Strings {
      * Joins the elements of the provided array into a single String with the specified delimiter.
      *
      * <p>This method concatenates all elements in the array, separating each element with the specified delimiter string.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * A {@code null} or empty delimiter concatenates the elements without any separator.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified array is {@code null} or empty.</p>
      *
@@ -22220,10 +21362,10 @@ public final class Strings {
      *
      * <p>This method concatenates all elements in the array, separating each element with the specified delimiter.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.</p>
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns just the concatenation of prefix and suffix (an empty string when both are empty)
      * if the specified array is {@code null} or empty.</p>
@@ -22256,12 +21398,12 @@ public final class Strings {
      *
      * <p>This method concatenates all elements in the array, separating each element with the specified delimiter.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * If {@code trim} is {@code true}, each element's string representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns just the concatenation of prefix and suffix (an empty string when both are empty)
      * if the specified array is {@code null} or empty.</p>
@@ -22293,11 +21435,11 @@ public final class Strings {
      *
      * <p>This method concatenates elements in the array from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * A {@code null} or empty delimiter concatenates the elements without any separator.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified array is {@code null} or empty, or if {@code fromIndex == toIndex}.</p>
      *
@@ -22327,12 +21469,12 @@ public final class Strings {
      *
      * <p>This method concatenates elements in the array from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * If {@code trim} is {@code true}, each element's string representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified array is {@code null} or empty, or if {@code fromIndex == toIndex}.</p>
      *
@@ -22365,10 +21507,10 @@ public final class Strings {
      * <p>This method concatenates elements in the array from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.</p>
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns just the concatenation of prefix and suffix (an empty string when both are empty)
      * if the specified array is {@code null} or empty or {@code fromIndex == toIndex}.</p>
@@ -22406,12 +21548,12 @@ public final class Strings {
      * <p>This method concatenates elements in the array from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * If {@code trim} is {@code true}, each element's string representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method handles edge cases gracefully: if the array is {@code null} or empty, or if {@code fromIndex == toIndex},
      * it returns just the concatenation of prefix and suffix (or an empty string if both are empty).</p>
@@ -22445,23 +21587,32 @@ public final class Strings {
             final boolean trim) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         } else if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
-            final String single = toString(a[fromIndex], trim);
-            return single == null ? NULL : single;
+            return toString(a[fromIndex], trim);
         }
 
         final int elementCount = toIndex - fromIndex;
         final String actualDelimiter = nullToEmpty(delimiter);
+        // String.join sizes the output exactly. Limit its temporary array of element references on huge inputs.
+        if (!trim && a instanceof String[] strings && fromIndex == 0 && toIndex == a.length && isEmpty(prefix) && isEmpty(suffix)
+                && elementCount <= MAX_INITIAL_STRING_BUILDER_CAPACITY / 16) {
+            return String.join(actualDelimiter, strings);
+        }
+
+        // A slice or affixes prevent the whole-array join. For a larger String slice the JDK
+        // joiner can still build the final text from the original fields in a single copy.
+        if (!trim && a instanceof String[] strings && elementCount >= 8 && elementCount <= MAX_INITIAL_STRING_BUILDER_CAPACITY / 16) {
+            final java.util.StringJoiner result = new java.util.StringJoiner(actualDelimiter, nullToEmpty(prefix), nullToEmpty(suffix));
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                result.add(strings[i]);
+            }
+
+            return result.toString();
+        }
+
         final StringBuilder sb = new StringBuilder(calculateBufferSize(elementCount, 16, actualDelimiter.length(), N.len(prefix), N.len(suffix)));
 
         if (isNotEmpty(prefix)) {
@@ -22473,7 +21624,7 @@ public final class Strings {
                 sb.append(actualDelimiter);
             }
 
-            sb.append(toString(a[i], trim));
+            appendJoined(sb, a[i], trim);
         }
 
         if (isNotEmpty(suffix)) {
@@ -22487,10 +21638,10 @@ public final class Strings {
      * Joins the elements of the provided Iterable into a single String.
      *
      * <p>This method concatenates all elements in the iterable using the default element separator.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.</p>
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified Iterable is {@code null} or empty.</p>
      *
@@ -22518,11 +21669,11 @@ public final class Strings {
      * Joins the elements of the provided Iterable into a single String with the specified delimiter.
      *
      * <p>This method concatenates all elements in the iterable, separating each element with the specified delimiter string.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * A {@code null} or empty delimiter concatenates the elements without any separator.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified Iterable is {@code null} or empty.</p>
      *
@@ -22554,10 +21705,10 @@ public final class Strings {
      *
      * <p>This method concatenates all elements in the iterable, separating each element with the specified delimiter.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.</p>
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns just the concatenation of prefix and suffix if the Iterable is {@code null} or empty.</p>
      *
@@ -22588,18 +21739,19 @@ public final class Strings {
      *
      * <p>This method concatenates all elements in the iterable, separating each element with the specified delimiter.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * If {@code trim} is {@code true}, each element's string representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>Elements are converted and appended in encounter order as the iterable's iterator is consumed;
-     * they are not materialized into an intermediate collection or array. When {@code c} is a
-     * {@link Collection}, its {@link Collection#size() size()} is read once and used <i>only</i> to size the
-     * result buffer; the iterator is still consumed to completion, so a size that disagrees with the iterator
-     * (for example on a concurrently modified collection) cannot change the result.</p>
+     * they are not materialized into an intermediate collection or array. A collection's size is a hint,
+     * never a traversal limit. For example, a {@link Multiset} can hold more than {@link Integer#MAX_VALUE}
+     * occurrences. Repeated strings, boxed primitives and nulls in a multiset or a
+     * {@link java.util.Collections#nCopies(int, Object)} list may be appended together, including
+     * through {@link ImmutableCollection#wrap(Collection)}. Other values are converted once per occurrence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -22620,10 +21772,14 @@ public final class Strings {
      *         specified Iterable is {@code null} or empty; an empty string can also result from joining only empty elements.
      */
     public static String join(final Iterable<?> c, final String delimiter, final String prefix, final String suffix, final boolean trim) {
-        // A Collection knows its size, so pass it through as a buffer-capacity hint (mirroring
-        // joinEntries(Iterable, ...)). It is only a hint: the iterator is still consumed to completion, so a
-        // size that disagrees with the iterator cannot change the result.
-        return join(c == null ? null : c.iterator(), c instanceof Collection ? ((Collection<?>) c).size() : 1, delimiter, prefix, suffix, trim);
+        if (N.occurrenceSource(c) instanceof Collection<?> values && N.hasCompactOccurrences(values)) {
+            final int size = values.size();
+
+            return size >= MIN_REPEATED_JOIN_SIZE ? joinRepeated(values, 0, -1, delimiter, prefix, suffix, trim)
+                    : join(values.iterator(), size, delimiter, prefix, suffix, trim);
+        }
+
+        return join(c == null ? null : c.iterator(), c instanceof Collection<?> values ? values.size() : 1, delimiter, prefix, suffix, trim);
     }
 
     /**
@@ -22631,11 +21787,11 @@ public final class Strings {
      *
      * <p>This method concatenates elements in the collection from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * A {@code null} or empty delimiter concatenates the elements without any separator.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified Collection is {@code null} or empty, or if {@code fromIndex == toIndex}.</p>
      *
@@ -22666,12 +21822,12 @@ public final class Strings {
      *
      * <p>This method concatenates elements in the collection from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * If {@code trim} is {@code true}, each element's string representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified Collection is {@code null} or empty, or if {@code fromIndex == toIndex}.</p>
      *
@@ -22705,10 +21861,10 @@ public final class Strings {
      * <p>This method concatenates elements in the collection from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.</p>
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns just the concatenation of prefix and suffix if the collection is {@code null} or empty or {@code fromIndex == toIndex}.</p>
      *
@@ -22746,15 +21902,19 @@ public final class Strings {
      * <p>This method concatenates elements in the collection from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive),
      * separating each element with the specified delimiter string.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * If {@code trim} is {@code true}, each element's string representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>Elements in the requested range are converted and appended in encounter order without being
-     * materialized into an intermediate array. The method returns just the concatenation of prefix and suffix
+     * materialized into an intermediate array. For a {@link Multiset}, positioning skips repeated occurrences
+     * together using their counts. Repeated strings, boxed primitives and nulls in a multiset or a
+     * {@link java.util.Collections#nCopies(int, Object)} list may be appended together. Other values
+     * are converted once per occurrence.
+     * The method returns just the concatenation of prefix and suffix
      * if the collection is {@code null} or empty or {@code fromIndex == toIndex}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -22787,33 +21947,19 @@ public final class Strings {
             final boolean trim) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.size(c));
 
-        if (N.isEmpty(c) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         }
 
-        final Iterator<?> iter;
-
-        if (c instanceof final List<?> list) {
-            iter = list.listIterator(fromIndex);
-        } else {
-            iter = c.iterator();
-
-            for (int i = 0; i < fromIndex; i++) {
-                iter.next();
-            }
+        final Collection<?> source = N.occurrenceSource(c);
+        if (toIndex - fromIndex >= MIN_REPEATED_JOIN_SIZE && N.hasCompactOccurrences(source)) {
+            return joinRepeated(source, fromIndex, toIndex - fromIndex, delimiter, prefix, suffix, trim);
         }
+
+        final Iterator<?> iter = InternalUtil.iteratorFrom(source, fromIndex);
 
         if (toIndex - fromIndex == 1 && isEmpty(prefix) && isEmpty(suffix)) {
-            final String single = toString(iter.next(), trim);
-            return single == null ? NULL : single;
+            return toString(iter.next(), trim);
         }
 
         final int elementCount = toIndex - fromIndex;
@@ -22829,7 +21975,7 @@ public final class Strings {
                 sb.append(actualDelimiter);
             }
 
-            sb.append(toString(iter.next(), trim));
+            appendJoined(sb, iter.next(), trim);
         }
 
         if (isNotEmpty(suffix)) {
@@ -22843,11 +21989,11 @@ public final class Strings {
      * Joins the elements of the provided Iterator into a single String.
      *
      * <p>This method concatenates all elements from the iterator using the default element separator.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * The iterator is consumed during this operation.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified Iterator is {@code null} or has no elements.</p>
      *
@@ -22875,12 +22021,12 @@ public final class Strings {
      * Joins the elements of the provided Iterator into a single String with the specified delimiter.
      *
      * <p>This method concatenates all elements from the iterator, separating each element with the specified delimiter string.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * A {@code null} or empty delimiter concatenates the elements without any separator.
      * The iterator is consumed during this operation.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns an empty string if the specified Iterator is {@code null} or has no elements.</p>
      *
@@ -22912,11 +22058,11 @@ public final class Strings {
      *
      * <p>This method concatenates all elements from the iterator, separating each element with the specified delimiter.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * The iterator is consumed during this operation.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>The method returns just the concatenation of prefix and suffix if the Iterator is {@code null} or has no elements.</p>
      *
@@ -22947,13 +22093,13 @@ public final class Strings {
      *
      * <p>This method concatenates all elements from the iterator, separating each element with the specified delimiter.
      * The resulting string is prefixed and suffixed with the specified strings.
-     * Each element is converted with {@link N#toString(Object)}; a {@code null} element becomes {@code "null"}.
+     * Each element is converted with {@link N#toString(Object) N.toString}; a {@code null} element becomes {@code "null"}.
      * If {@code trim} is {@code true}, each element's string representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.
      * The iterator is consumed during this operation.</p>
      *
-     * <p>The rendering is not cycle-safe: an element that is a collection or array containing itself (directly or
-     * through another container) throws {@code StackOverflowError}.</p>
+     * <p>Each element is rendered independently. A cycle through nested object arrays or collections
+     * is marked with {@code "[...]"} for an array or {@code "(this Collection)"} for a collection.</p>
      *
      * <p>Elements are converted and appended as they are consumed; the iterator is not materialized into an intermediate collection.</p>
      *
@@ -22979,6 +22125,88 @@ public final class Strings {
         return join(iterator, 1, delimiter, prefix, suffix, trim);
     }
 
+    // The caller has consumed a positive run of identical text. Include the pending suffix
+    // in the length check so wrapped and unwrapped joins reject oversized runs consistently.
+    static void appendRepeatedText(final StringBuilder result, final String text, final int count, final String separator, final int suffixLength) {
+        if (count > 1) {
+            checkRepeatResultLength(count, text.length(), separator.length(), result.length(), suffixLength);
+        }
+
+        result.append(text);
+
+        if (count == 2) {
+            result.append(separator).append(text);
+        } else if (count > 2 && (!text.isEmpty() || !separator.isEmpty())) {
+            result.repeat(separator.concat(text), count - 1);
+        }
+    }
+
+    // Only compact collections give us a fresh cursor whose current run of identical references
+    // can be advanced in bulk. A negative count requests the full traversal, even past a
+    // saturated Collection.size(). The iterator overload must still respect a caller's cursor.
+    private static String joinRepeated(final Collection<?> values, final int fromIndex, final int elementCount, final String delimiter, final String prefix,
+            final String suffix, final boolean trim) {
+        if (values instanceof List<?> copies) {
+            final Object value = copies.getFirst();
+            final int count = elementCount < 0 ? copies.size() : elementCount;
+
+            if (value == null || N.isStringOrBoxedPrimitive(value)) {
+                return repeat(toString(value, trim), count, delimiter, prefix, suffix);
+            }
+
+            // A custom toString() may yield different text on each call, even for the same reference.
+            final List<?> slice = elementCount < 0 ? copies : copies.subList(fromIndex, fromIndex + count);
+            return join(slice.iterator(), count, delimiter, prefix, suffix, trim);
+        }
+
+        final ObjIterator<?> iter = ((Multiset<?>) values).iterator();
+
+        if (fromIndex > 0) {
+            Iterators.advance(iter, fromIndex);
+        }
+
+        final String separator = nullToEmpty(delimiter);
+        int remaining = elementCount;
+        StringBuilder result = null;
+
+        while (remaining != 0 && iter.hasNext()) {
+            final long repeated = iter.repeatedPrefixSize();
+            final Object element = iter.next();
+            final String text = toString(element, trim);
+
+            int count = 1;
+
+            if (repeated > 1 && remaining != 1 && (element == null || N.isStringOrBoxedPrimitive(element))) {
+                count = (int) (remaining < 0 ? repeated : Math.min(repeated, remaining));
+                // This count comes from the current multiset entry, so a single batch suffices.
+                iter.advanceBatch(count - 1);
+            }
+
+            if (remaining > 0) {
+                remaining -= count;
+            }
+
+            if (result == null) {
+                if (remaining == 0 || (remaining < 0 && !iter.hasNext())) {
+                    return count == 1 && isEmpty(prefix) && isEmpty(suffix) ? text : repeat(text, count, separator, prefix, suffix);
+                }
+
+                result = new StringBuilder(nullToEmpty(prefix));
+            } else {
+                result.append(separator);
+            }
+
+            appendRepeatedText(result, text, count, separator, N.len(suffix));
+        }
+
+        if (remaining > 0) {
+            // Match next() in the ordinary bounded loop if a rendering callback shrank the range.
+            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+        }
+
+        return result == null ? concatNullToEmpty(prefix, suffix) : result.append(nullToEmpty(suffix)).toString();
+    }
+
     /**
      * Shared implementation for the {@code Iterator}- and {@code Iterable}-based join overloads.
      *
@@ -22995,22 +22223,14 @@ public final class Strings {
     private static String join(final Iterator<?> iterator, final int estimatedElementCount, final String delimiter, final String prefix, final String suffix,
             final boolean trim) {
         if (iterator == null || !iterator.hasNext()) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+            return concatNullToEmpty(prefix, suffix);
         }
 
-        final String first = toString(iterator.next(), trim);
+        final String first = toString(iterator.next(), false);
         boolean hasNext = iterator.hasNext();
 
         if (!hasNext && isEmpty(prefix) && isEmpty(suffix)) {
-            return first == null ? NULL : first;
+            return trim ? first.trim() : first;
         }
 
         final String actualDelimiter = nullToEmpty(delimiter);
@@ -23020,10 +22240,11 @@ public final class Strings {
             sb.append(prefix);
         }
 
-        sb.append(first);
+        appendJoined(sb, first, trim);
 
         while (hasNext) {
-            sb.append(actualDelimiter).append(toString(iterator.next(), trim));
+            sb.append(actualDelimiter);
+            appendJoined(sb, iterator.next(), trim);
             hasNext = iterator.hasNext();
         }
 
@@ -23041,9 +22262,6 @@ public final class Strings {
      * Each entry is formatted as "key=value" and entries are separated by the default element separator.
      * The iteration order depends on the Map implementation.</p>
      *
-     * <p>Keys and values are converted with {@link N#toString(Object)}. A {@code null} key or value is therefore
-     * rendered as the literal text {@code "null"}.</p>
-     *
      * <p>The method returns an empty string for {@code null} or empty maps.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -23058,8 +22276,8 @@ public final class Strings {
      * Strings.joinEntries(null);      // returns ""
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
      * @return a string representation of the map entries, or an empty string if the map is {@code null} or empty.
      * @see #joinEntries(Map, String, String, String, String, boolean)
      */
@@ -23089,18 +22307,14 @@ public final class Strings {
      * Strings.joinEntries(null, ", ");      // returns ""
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @return a string representation of the map entries, or an empty string if the map is {@code null} or empty.
      * @see #joinEntries(Map, String, String, String, String, boolean)
      */
     public static String joinEntries(final Map<?, ?> m, final String entryDelimiter) {
-        if (N.isEmpty(m)) {
-            return EMPTY;
-        }
-
-        return joinEntries(m, 0, m.size(), entryDelimiter);
+        return joinEntries(m, entryDelimiter, SK.EQUAL);
     }
 
     /**
@@ -23126,19 +22340,15 @@ public final class Strings {
      * Strings.joinEntries(emptyMap, ", ", " = ");   // returns ""
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param keyValueDelimiter the delimiter string that separates the key and value within each entry; {@code null} or empty means the key and value are concatenated directly.
      * @return a string representation of the map entries, or an empty string if the map is {@code null} or empty.
      * @see #joinEntries(Map, String, String, String, String, boolean)
      */
     public static String joinEntries(final Map<?, ?> m, final String entryDelimiter, final String keyValueDelimiter) {
-        if (N.isEmpty(m)) {
-            return EMPTY;
-        }
-
-        return joinEntries(m, 0, m.size(), entryDelimiter, keyValueDelimiter);
+        return joinEntries(m, entryDelimiter, keyValueDelimiter, null, null, false);
     }
 
     /**
@@ -23164,8 +22374,8 @@ public final class Strings {
      * Strings.joinEntries(emptyMap, ", ", "=", "", "");    // returns ""
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param keyValueDelimiter the delimiter string that separates the key and value within each entry; {@code null} or empty means the key and value are concatenated directly.
      * @param prefix the prefix to be added at the beginning; may be {@code null} or empty, with {@code null} treated as empty.
@@ -23174,7 +22384,7 @@ public final class Strings {
      * @see #joinEntries(Map, String, String, String, String, boolean)
      */
     public static String joinEntries(final Map<?, ?> m, final String entryDelimiter, final String keyValueDelimiter, final String prefix, final String suffix) {
-        return joinEntries(m, 0, N.size(m), entryDelimiter, keyValueDelimiter, prefix, suffix, false);
+        return joinEntries(m, entryDelimiter, keyValueDelimiter, prefix, suffix, false);
     }
 
     /**
@@ -23185,7 +22395,9 @@ public final class Strings {
      * The entryDelimiter and keyValueDelimiter can be empty for direct concatenation.
      * If {@code trim} is {@code true}, each key and value representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.
-     * The iteration order depends on the Map implementation.</p>
+     * Entries are read in the map's iteration order until the iterator is exhausted. The reported size of the
+     * entry set is used only to estimate the initial buffer size. Changes during iteration follow the map's
+     * iterator contract.</p>
      *
      * <p>If the map is {@code null} or empty, the method returns only the concatenated prefix and suffix (or empty string if both are empty).</p>
      *
@@ -23206,8 +22418,8 @@ public final class Strings {
      * Strings.joinEntries(null, ", ", "=", "{", "}", false);   // returns "{}" (a null map behaves like an empty one)
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
      * @param entryDelimiter the delimiter that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param keyValueDelimiter the delimiter that separates the key and value within each entry; {@code null} or empty means the key and value are concatenated directly.
      * @param prefix the prefix to be added at the beginning; may be {@code null} or empty, with {@code null} treated as empty.
@@ -23217,23 +22429,20 @@ public final class Strings {
      */
     public static String joinEntries(final Map<?, ?> m, final String entryDelimiter, final String keyValueDelimiter, final String prefix, final String suffix,
             final boolean trim) {
-        return joinEntries(m, 0, N.size(m), entryDelimiter, keyValueDelimiter, prefix, suffix, trim);
+        return joinEntries(m == null ? null : m.entrySet(), entryDelimiter, keyValueDelimiter, prefix, suffix, trim, Map.Entry::getKey, Map.Entry::getValue);
     }
 
     /**
      * Joins a subset of entries from the provided Map into a single String.
      *
-     * <p>This method creates a string representation of a range of map entries (from fromIndex inclusive to toIndex exclusive)
+     * <p>This method formats the entries in the range {@code [fromIndex, toIndex)},
      * where each entry is formatted as "key=value" and entries are separated by the specified delimiter string.
      * The iteration order depends on the Map implementation. Note that {@code fromIndex}/{@code toIndex} select a
      * range over this entry-iteration order, which is only meaningful for maps with a defined encounter order
      * (e.g., {@code LinkedHashMap} or a {@code SortedMap}); for an unordered map such as {@code HashMap}, the
      * selected entries are effectively arbitrary.</p>
      *
-     * <p>Keys and values are converted with {@link N#toString(Object)}. A {@code null} key or value is therefore
-     * rendered as the literal text {@code "null"}.</p>
-     *
-     * <p>The method returns an empty string if the map is {@code null}, empty, or if fromIndex equals toIndex.</p>
+     * <p>An empty range produces an empty string. For a {@code null} or empty map, only {@code [0, 0)} is valid.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23248,13 +22457,12 @@ public final class Strings {
      * Strings.joinEntries(null, 0, 0, ", ");    // returns "" (a null map behaves like an empty one)
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
-     * @param fromIndex the starting index (inclusive) of entries to include. It must be non-negative.
-     * @param toIndex the ending index (exclusive) of entries to include. It must be non-negative and not less than fromIndex.
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
+     * @param fromIndex the inclusive start index in entry iteration order
+     * @param toIndex the exclusive end index in entry iteration order
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
-     * @return a string representation of the specified range of map entries. Returns an empty string if the map is
-     *         {@code null} or empty, or if {@code fromIndex == toIndex}.
+     * @return the joined entries, or an empty string for an empty range
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the map size,
      *         treating a {@code null} map as size zero.
      * @see #joinEntries(Map, int, int, String, String, String, String, boolean)
@@ -23266,7 +22474,7 @@ public final class Strings {
     /**
      * Joins a subset of entries from the provided Map into a single String with optional trimming.
      *
-     * <p>This method creates a string representation of a range of map entries (from fromIndex inclusive to toIndex exclusive)
+     * <p>This method formats the entries in the range {@code [fromIndex, toIndex)},
      * where each entry is formatted as "key=value" and entries are separated by the specified delimiter string.
      * If {@code trim} is {@code true}, each key and value representation is processed with {@link String#trim()},
      * which removes leading and trailing UTF-16 code units whose values are at most U+0020.
@@ -23275,7 +22483,7 @@ public final class Strings {
      * (e.g., {@code LinkedHashMap} or a {@code SortedMap}); for an unordered map such as {@code HashMap}, the
      * selected entries are effectively arbitrary.</p>
      *
-     * <p>The method returns an empty string if the map is {@code null}, empty, or if fromIndex equals toIndex.</p>
+     * <p>An empty range produces an empty string. For a {@code null} or empty map, only {@code [0, 0)} is valid.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23290,14 +22498,13 @@ public final class Strings {
      * Strings.joinEntries(null, 0, 0, ", ", true);  // returns "" (a null map behaves like an empty one)
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
-     * @param fromIndex the starting index (inclusive) of entries to include. It must be non-negative.
-     * @param toIndex the ending index (exclusive) of entries to include. It must be non-negative and not less than fromIndex.
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
+     * @param fromIndex the inclusive start index in entry iteration order
+     * @param toIndex the exclusive end index in entry iteration order
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param trim {@code true} to apply {@link String#trim()} semantics to each key and value representation
-     * @return a string representation of the specified range of map entries. Returns an empty string if the map is
-     *         {@code null} or empty, or if {@code fromIndex == toIndex}.
+     * @return the joined entries, or an empty string for an empty range
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the map size,
      *         treating a {@code null} map as size zero.
      * @see #joinEntries(Map, int, int, String, String, String, String, boolean)
@@ -23310,7 +22517,7 @@ public final class Strings {
     /**
      * Joins a subset of entries from the provided Map into a single String with specified delimiters.
      *
-     * <p>This method creates a string representation of a range of map entries (from fromIndex inclusive to toIndex exclusive)
+     * <p>This method formats the entries in the range {@code [fromIndex, toIndex)},
      * where each entry is formatted as "key[keyValueDelimiter]value" and entries are separated by the specified entry delimiter string.
      * The keyValueDelimiter can be empty, in which case the key and value are concatenated directly.
      * The iteration order depends on the Map implementation. Note that {@code fromIndex}/{@code toIndex} select a
@@ -23318,7 +22525,7 @@ public final class Strings {
      * (e.g., {@code LinkedHashMap} or a {@code SortedMap}); for an unordered map such as {@code HashMap}, the
      * selected entries are effectively arbitrary.</p>
      *
-     * <p>The method returns an empty string if the map is {@code null}, empty, or if fromIndex equals toIndex.</p>
+     * <p>An empty range produces an empty string. For a {@code null} or empty map, only {@code [0, 0)} is valid.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23332,14 +22539,13 @@ public final class Strings {
      * Strings.joinEntries(map, 0, 1, "|", "");          // returns "min10"
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
-     * @param fromIndex the starting index (inclusive) of entries to include. It must be non-negative.
-     * @param toIndex the ending index (exclusive) of entries to include. It must be non-negative and not less than fromIndex.
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
+     * @param fromIndex the inclusive start index in entry iteration order
+     * @param toIndex the exclusive end index in entry iteration order
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param keyValueDelimiter the delimiter string that separates the key and value within each entry; {@code null} or empty means the key and value are concatenated directly.
-     * @return a string representation of the specified range of map entries. Returns an empty string if the map is
-     *         {@code null} or empty, or if {@code fromIndex == toIndex}.
+     * @return the joined entries, or an empty string for an empty range
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the map size,
      *         treating a {@code null} map as size zero.
      * @see #joinEntries(Map, int, int, String, String, String, String, boolean)
@@ -23352,7 +22558,7 @@ public final class Strings {
     /**
      * Joins a subset of entries from the provided Map into a single String with specified delimiters and optional trimming.
      *
-     * <p>This method creates a string representation of a range of map entries (from fromIndex inclusive to toIndex exclusive)
+     * <p>This method formats the entries in the range {@code [fromIndex, toIndex)},
      * where each entry is formatted as "key[keyValueDelimiter]value" and entries are separated by the specified entry delimiter string.
      * The keyValueDelimiter can be empty, in which case the key and value are concatenated directly.
      * If {@code trim} is {@code true}, each key and value representation is processed with {@link String#trim()},
@@ -23362,7 +22568,7 @@ public final class Strings {
      * (e.g., {@code LinkedHashMap} or a {@code SortedMap}); for an unordered map such as {@code HashMap}, the
      * selected entries are effectively arbitrary.</p>
      *
-     * <p>The method returns an empty string if the map is {@code null}, empty, or if fromIndex equals toIndex.</p>
+     * <p>An empty range produces an empty string. For a {@code null} or empty map, only {@code [0, 0)} is valid.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23378,15 +22584,14 @@ public final class Strings {
      * Strings.joinEntries(null, 0, 0, ", ", "=", false);   // returns "" (a null map behaves like an empty one)
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
-     * @param fromIndex the starting index (inclusive) of entries to include. It must be non-negative.
-     * @param toIndex the ending index (exclusive) of entries to include. It must be non-negative and not less than fromIndex.
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
+     * @param fromIndex the inclusive start index in entry iteration order
+     * @param toIndex the exclusive end index in entry iteration order
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param keyValueDelimiter the delimiter string that separates the key and value within each entry; {@code null} or empty means the key and value are concatenated directly.
      * @param trim {@code true} to apply {@link String#trim()} semantics to each key and value representation
-     * @return a string representation of the specified range of map entries. Returns an empty string if the map is
-     *         {@code null} or empty, or if {@code fromIndex == toIndex}.
+     * @return the joined entries, or an empty string for an empty range
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the map size,
      *         treating a {@code null} map as size zero.
      */
@@ -23398,7 +22603,7 @@ public final class Strings {
     /**
      * Joins a subset of entries from the provided Map into a single String with specified delimiters and wrapping.
      *
-     * <p>This method creates a string representation of a range of map entries (from fromIndex inclusive to toIndex exclusive)
+     * <p>This method formats the entries in the range {@code [fromIndex, toIndex)},
      * where each entry is formatted as "key[keyValueDelimiter]value", entries are separated by the specified entry delimiter,
      * and the entire result is wrapped with prefix and suffix strings.
      * The keyValueDelimiter can be empty, in which case the key and value are concatenated directly.
@@ -23407,8 +22612,7 @@ public final class Strings {
      * (e.g., {@code LinkedHashMap} or a {@code SortedMap}); for an unordered map such as {@code HashMap}, the
      * selected entries are effectively arbitrary.</p>
      *
-     * <p>If the map is {@code null}, empty, or if fromIndex equals toIndex, the method returns only the concatenated prefix and suffix
-     * (or empty string if both are empty).</p>
+     * <p>An empty range produces only the prefix and suffix. For a {@code null} or empty map, only {@code [0, 0)} is valid.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23424,10 +22628,10 @@ public final class Strings {
      * Strings.joinEntries(null, 0, 0, ", ", "=", "{", "}");   // returns "{}" (a null map behaves like an empty one)
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
-     * @param fromIndex the starting index (inclusive) of entries to include. It must be non-negative.
-     * @param toIndex the ending index (exclusive) of entries to include. It must be non-negative and not less than fromIndex.
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
+     * @param fromIndex the inclusive start index in entry iteration order
+     * @param toIndex the exclusive end index in entry iteration order
      * @param entryDelimiter the delimiter string that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param keyValueDelimiter the delimiter string that separates the key and value within each entry; {@code null} or empty means the key and value are concatenated directly.
      * @param prefix the prefix to be added at the beginning; may be {@code null} or empty, with {@code null} treated as empty.
@@ -23444,7 +22648,7 @@ public final class Strings {
     /**
      * Joins a subset of entries from the provided Map into a single String with full control over formatting.
      *
-     * <p>This method creates a string representation of a range of map entries (from fromIndex inclusive to toIndex exclusive)
+     * <p>This method formats the entries in the range {@code [fromIndex, toIndex)},
      * where each entry is formatted as "key[keyValueDelimiter]value", entries are separated by the specified entry delimiter,
      * and the entire result is wrapped with prefix and suffix strings.
      * The entryDelimiter and keyValueDelimiter can be empty for direct concatenation.
@@ -23455,8 +22659,7 @@ public final class Strings {
      * (e.g., {@code LinkedHashMap} or a {@code SortedMap}); for an unordered map such as {@code HashMap}, the
      * selected entries are effectively arbitrary.</p>
      *
-     * <p>If the map is {@code null}, empty, or if fromIndex equals toIndex, the method returns only the concatenated prefix and suffix
-     * (or empty string if both are empty).</p>
+     * <p>An empty range produces only the prefix and suffix. For a {@code null} or empty map, only {@code [0, 0)} is valid.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23475,10 +22678,10 @@ public final class Strings {
      * Strings.joinEntries(null, 0, 0, ", ", "=", "{", "}", false);   // returns "{}" (a null map behaves like an empty one)
      * }</pre>
      *
-     * @param m the Map containing the entries to join, may be {@code null} or empty; keys and values are converted
-     *        with {@link N#toString(Object)}, so a {@code null} key or value renders as {@code "null"}; the rendering is not cycle-safe (a key or value that is a collection containing itself throws {@code StackOverflowError})
-     * @param fromIndex the start index in the entry set from which to start joining entries. It must be non-negative and no larger than the size of the map.
-     * @param toIndex the end index in the entry set up to which to join entries. It must be non-negative, no larger than the size of the map, and not less than fromIndex.
+     * @param m the map to traverse, or {@code null} for an empty map. Keys and values use {@link N#toString(Object) N.toString},
+     *        which renders {@code null} as {@code "null"} and marks cycles through object arrays and collections.
+     * @param fromIndex the inclusive start index in entry iteration order
+     * @param toIndex the exclusive end index in entry iteration order
      * @param entryDelimiter the delimiter that separates each entry; {@code null} or empty means the entries are concatenated without a delimiter.
      * @param keyValueDelimiter the delimiter that separates the key and value within each entry; {@code null} or empty means the key and value are concatenated directly.
      * @param prefix the prefix to be added at the beginning; may be {@code null} or empty, with {@code null} treated as empty.
@@ -23492,16 +22695,8 @@ public final class Strings {
             final String prefix, final String suffix, final boolean trim) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.size(m));
 
-        if (N.isEmpty(m) || fromIndex == toIndex) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (fromIndex == toIndex) {
+            return concatNullToEmpty(prefix, suffix);
         }
 
         final String actualEntryDelimiter = nullToEmpty(entryDelimiter);
@@ -23514,27 +22709,16 @@ public final class Strings {
         }
 
         int i = 0;
-        boolean isFirst = true;
 
         for (final Map.Entry<?, ?> entry : m.entrySet()) {
-            // C-528: the loop breaks as soon as i reaches toIndex (below), so only the lower bound needs testing here.
             if (i >= fromIndex) {
-                if (!isFirst) {
+                if (i > fromIndex) {
                     sb.append(actualEntryDelimiter);
                 }
-                isFirst = false;
 
-                if (trim) {
-                    // review 2026-11-26: toString(x, true) renders a key/value whose toString() returns null as
-                    // "null", as the non-trim branch does; N.toString(x).trim() threw NPE for it.
-                    sb.append(toString(entry.getKey(), true));
-                    sb.append(actualKeyValueDelimiter);
-                    sb.append(toString(entry.getValue(), true));
-                } else {
-                    sb.append(N.toString(entry.getKey()));
-                    sb.append(actualKeyValueDelimiter);
-                    sb.append(N.toString(entry.getValue()));
-                }
+                appendJoined(sb, entry.getKey(), trim);
+                sb.append(actualKeyValueDelimiter);
+                appendJoined(sb, entry.getValue(), trim);
             }
 
             i++;
@@ -23561,7 +22745,7 @@ public final class Strings {
      *
      * <p>The method returns an empty string for {@code null} or empty iterables.</p>
      *
-     * <p>Extracted keys and values are converted with {@link N#toString(Object)}. A {@code null} extraction result is
+     * <p>Extracted keys and values are converted with {@link N#toString(Object) N.toString}. A {@code null} extraction result is
      * therefore rendered as the literal text {@code "null"}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -23613,7 +22797,7 @@ public final class Strings {
      * {@link String#trim()}, which removes leading and trailing UTF-16 code units whose values are at most U+0020.
      * The iteration order depends on the Iterable implementation.</p>
      *
-     * <p>Extracted keys and values are converted with {@link N#toString(Object)}. A {@code null} extraction result is
+     * <p>Extracted keys and values are converted with {@link N#toString(Object) N.toString}. A {@code null} extraction result is
      * therefore rendered as the literal text {@code "null"}.</p>
      *
      * <p>If the iterable is {@code null} or empty, the method returns only the concatenated prefix and suffix
@@ -23665,18 +22849,10 @@ public final class Strings {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
-        final Iterator<? extends T> iter = N.iterate(c);
+        final Iterator<? extends T> iter = c == null ? null : c.iterator();
 
-        if (!iter.hasNext()) {
-            if (isEmpty(prefix) && isEmpty(suffix)) {
-                return EMPTY;
-            } else if (isEmpty(prefix)) {
-                return suffix;
-            } else if (isEmpty(suffix)) {
-                return prefix;
-            } else {
-                return concatNullToEmpty(prefix, suffix);
-            }
+        if (iter == null || !iter.hasNext()) {
+            return concatNullToEmpty(prefix, suffix);
         }
 
         final boolean isKnownSize = c instanceof Collection;
@@ -23690,28 +22866,18 @@ public final class Strings {
             sb.append(prefix);
         }
 
-        T e = null;
-        int i = 0;
-
-        while (iter.hasNext()) {
-            e = iter.next();
-
-            if (i++ > 0) {
+        boolean first = true;
+        do {
+            final T e = iter.next();
+            if (!first) {
                 sb.append(actualEntryDelimiter);
             }
+            first = false;
 
-            if (trim) {
-                // review 2026-11-26: toString(x, true) renders a key/value whose toString() returns null as
-                // "null", as the non-trim branch does; N.toString(x).trim() threw NPE for it.
-                sb.append(toString(keyExtractor.apply(e), true));
-                sb.append(actualKeyValueDelimiter);
-                sb.append(toString(valueExtractor.apply(e), true));
-            } else {
-                sb.append(N.toString(keyExtractor.apply(e)));
-                sb.append(actualKeyValueDelimiter);
-                sb.append(N.toString(valueExtractor.apply(e)));
-            }
-        }
+            appendJoined(sb, keyExtractor.apply(e), trim);
+            sb.append(actualKeyValueDelimiter);
+            appendJoined(sb, valueExtractor.apply(e), trim);
+        } while (iter.hasNext());
 
         if (isNotEmpty(suffix)) {
             sb.append(suffix);
@@ -24053,12 +23219,10 @@ public final class Strings {
      *
      * <p><b>Note:</b> {@code concat} renders a {@code null} argument as the literal string {@code "null"}
      * (consistent with {@code join} and Java's {@code +} operator), but an argument whose {@code toString()} returns
-     * {@code null} contributes an empty string (unlike {@code join}, which renders it {@code "null"}); like
-     * {@code join}, the rendering goes through
-     * {@link N#toString(Object)} and is not cycle-safe (a collection containing itself throws
-     * {@code StackOverflowError}), while the parallel
-     * {@link #concatNullToEmpty(String[]) concatNullToEmpty(String[])} and its fixed-arity overloads render a {@code null}
-     * argument as {@code ""}.</p>
+     * {@code null} contributes an empty string (unlike {@code join}, which renders it {@code "null"}).
+     * Each argument is rendered independently by {@link N#toString(Object) N.toString}, which marks cycles through object arrays
+     * and collections. {@link #concatNullToEmpty(String[]) concatNullToEmpty(String[])} and its fixed-arity
+     * overloads render a {@code null} argument as {@code ""}.</p>
      *
      * <p><b>Note:</b> fixed-arity {@code concat(Object, Object, ...)} overloads are provided for 2 through 9 arguments; for 10
      * or more objects (or an existing {@code Object[]}), use {@link #join(Object[], String) join(a, "")} as the idiom.</p>
@@ -24299,18 +23463,38 @@ public final class Strings {
     }
 
     private static String toString(final Object element, final boolean trim) {
-        if (element == null) {
-            return NULL;
+        // A custom toString() can itself return null. Apply the same rendering to every join path.
+        final String str = N.toString(element);
+        return str == null ? NULL : trim ? str.trim() : str;
+    }
+
+    private static void appendJoined(final StringBuilder target, final Object element, final boolean trim) {
+        final String text = element instanceof String value ? value : N.toString(element);
+
+        if (trim && text != null) {
+            appendTrimmed(target, text);
+        } else {
+            target.append(text);
+        }
+    }
+
+    // The same bounds as String.trim(), but the retained span goes straight into the join buffer.
+    static void appendTrimmed(final StringBuilder target, final String text) {
+        int start = 0;
+        int end = text.length();
+
+        while (start < end && text.charAt(start) <= ' ') {
+            start++;
         }
 
-        if (trim) {
-            // review 2026-11-26: an element whose toString() returns null made the trim form throw NPE, while the
-            // non-trim form renders it as "null" (StringBuilder.append / the callers' null check); render "null" here too.
-            final String str = N.toString(element);
+        while (end > start && text.charAt(end - 1) <= ' ') {
+            end--;
+        }
 
-            return str == null ? NULL : str.trim();
+        if (start == 0 && end == text.length()) {
+            target.append(text);
         } else {
-            return N.toString(element);
+            target.append(text, start, end);
         }
     }
 
@@ -24360,11 +23544,11 @@ public final class Strings {
      * @param arguments the arguments to be substituted into the message template. The first argument
      *     specified is substituted for the first occurrence of {@code "%s"} in the template, and so
      *     forth. A {@code null} argument is converted to the four-character string {@code "null"};
-     *     non-{@code null} values, including arrays, are converted using {@link N#deepToString(Object)}: a top-level
+     *     non-{@code null} values, including arrays, are converted using {@link N#deepToString(Object) N.deepToString}: a top-level
      *     array (and arrays nested in arrays) is rendered by content, while a {@code Collection} or {@code Map}
      *     argument is rendered by its own {@code toString()}, so an array inside it prints as {@code type@hash}.
-     *     This differs from {@link #concat(Object, Object)}/{@code join}, which render a collection element-wise,
-     *     but it keeps this lenient formatter safe for self-referencing collections.
+     *     JDK collections generally handle direct references to themselves in {@code toString()}.
+     *     Indirect cycles or custom implementations can still cause a {@link StackOverflowError}.
      * @return the formatted string with placeholders replaced by arguments.
      */
     public static String lenientFormat(String template, Object... arguments) {
@@ -24575,11 +23759,24 @@ public final class Strings {
             return reverseDelimited(str, delimiter.charAt(0));
         }
 
-        final String[] strs = splitPreserveAllTokens(str, delimiter);
+        int end = str.indexOf(delimiter);
+        if (end < 0) {
+            return str;
+        }
 
-        N.reverse(strs);
+        // Find non-overlapping separators from the left even when they overlap themselves.
+        // Write each token into its final position from the right without storing a token array.
+        final char[] result = new char[str.length()];
+        int start = 0;
+        do {
+            str.getChars(start, end, result, result.length - end);
+            start = end + delimiter.length();
+            delimiter.getChars(0, delimiter.length(), result, result.length - start);
+            end = str.indexOf(delimiter, start);
+        } while (end >= 0);
 
-        return join(strs, delimiter);
+        str.getChars(start, str.length(), result, 0);
+        return new String(result);
     }
 
     /**
@@ -24615,12 +23812,16 @@ public final class Strings {
             return str;
         }
 
-        final int[] codePoints = str.codePoints().toArray();
-
-        if (codePoints.length <= 1) {
+        final int count = str.codePointCount(0, str.length());
+        if (count == 1) {
             return str;
+        } else if (count == str.length()) {
+            final char[] chars = str.toCharArray();
+            N.sort(chars);
+            return new String(chars);
         }
 
+        final int[] codePoints = toCodePoints(str, count);
         N.sort(codePoints);
         return new String(codePoints, 0, codePoints.length);
     }
@@ -24686,7 +23887,7 @@ public final class Strings {
         // offset is now in (0, codePointCount), and converting it to a char index cannot split a valid surrogate pair.
         final int charOffset = str.offsetByCodePoints(0, offset);
 
-        return substring(str, charOffset) + substring(str, 0, charOffset);
+        return new StringBuilder(strLen).append(str, charOffset, strLen).append(str, 0, charOffset).toString();
     }
 
     /**
@@ -24765,12 +23966,16 @@ public final class Strings {
             return str;
         }
 
-        final int[] codePoints = str.codePoints().toArray();
-
-        if (codePoints.length <= 1) {
+        final int count = str.codePointCount(0, strLen);
+        if (count == 1) {
             return str;
+        } else if (count == strLen) {
+            final char[] chars = str.toCharArray();
+            N.shuffle(chars, random);
+            return new String(chars);
         }
 
+        final int[] codePoints = toCodePoints(str, count);
         N.shuffle(codePoints, random);
 
         return new String(codePoints, 0, codePoints.length);
@@ -25038,44 +24243,20 @@ public final class Strings {
     }
 
     private static boolean isBase64Structure(final byte[] base64, final boolean urlSafe, final boolean allowMimeWhitespace) {
-        if (base64 == null) {
-            return false;
-        }
-
-        int dataLength = 0;
-        int paddingLength = 0;
-
-        for (final byte value : base64) {
-            final int ch = value & 0xff;
-
-            if (isBase64Alphabet(ch, urlSafe)) {
-                if (paddingLength > 0) {
-                    return false;
-                }
-
-                dataLength++;
-            } else if (ch == BASE64_PAD) {
-                paddingLength++;
-            } else if (!allowMimeWhitespace || !isBase64MimeWhitespace(ch)) {
-                return false;
-            } else if (isPaddingSplitByWhitespace(dataLength, paddingLength)) {
-                return false;
-            }
-        }
-
-        return isValidBase64Length(dataLength, paddingLength);
+        return base64 != null && isBase64Structure(base64, null, base64.length, urlSafe, allowMimeWhitespace);
     }
 
     private static boolean isBase64Structure(final String base64, final boolean urlSafe, final boolean allowMimeWhitespace) {
-        if (base64 == null) {
-            return false;
-        }
+        return base64 != null && isBase64Structure(null, base64, base64.length(), urlSafe, allowMimeWhitespace);
+    }
 
+    // Scan either representation directly so validating text needs no temporary byte array.
+    private static boolean isBase64Structure(final byte[] bytes, final String text, final int len, final boolean urlSafe, final boolean allowMimeWhitespace) {
         int dataLength = 0;
         int paddingLength = 0;
 
-        for (int i = 0, len = base64.length(); i < len; i++) {
-            final char ch = base64.charAt(i);
+        for (int i = 0; i < len; i++) {
+            final int ch = bytes == null ? text.charAt(i) : bytes[i] & 0xff;
 
             if (isBase64Alphabet(ch, urlSafe)) {
                 if (paddingLength > 0) {
@@ -25084,10 +24265,10 @@ public final class Strings {
 
                 dataLength++;
             } else if (ch == BASE64_PAD) {
-                paddingLength++;
-            } else if (!allowMimeWhitespace || !isBase64MimeWhitespace(ch)) {
-                return false;
-            } else if (isPaddingSplitByWhitespace(dataLength, paddingLength)) {
+                if (++paddingLength > 2) {
+                    return false;
+                }
+            } else if (!allowMimeWhitespace || !isBase64MimeWhitespace(ch) || isPaddingSplitByWhitespace(dataLength, paddingLength)) {
                 return false;
             }
         }
@@ -25128,7 +24309,7 @@ public final class Strings {
             return dataLength % 4 != 1;
         }
 
-        return paddingLength <= 2 && (dataLength + paddingLength) % 4 == 0;
+        return (dataLength + paddingLength) % 4 == 0;
     }
 
     /**
@@ -25441,7 +24622,7 @@ public final class Strings {
             return Strings.EMPTY;
         }
 
-        return new String(base64Decode(base64String), charset); // NOSONAR
+        return new String(BASE64_DECODER.decode(base64String), charset); // NOSONAR
     }
 
     /**
@@ -25471,7 +24652,7 @@ public final class Strings {
             return Strings.EMPTY;
         }
 
-        return decodeStrict(base64Decode(base64String), charset);
+        return decodeStrict(BASE64_DECODER.decode(base64String), charset);
     }
 
     /**
@@ -25581,7 +24762,7 @@ public final class Strings {
             return Strings.EMPTY;
         }
 
-        return base64UrlEncode(str.getBytes(charset));
+        return BASE64_URL_ENCODER.encodeToString(str.getBytes(charset));
     }
 
     /**
@@ -25613,7 +24794,7 @@ public final class Strings {
             return Strings.EMPTY;
         }
 
-        return base64UrlEncode(encodeStrict(str, charset));
+        return BASE64_URL_ENCODER.encodeToString(encodeStrict(str, charset));
     }
 
     /**
@@ -26672,7 +25853,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String findFirstEmailAddress(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
+        if (isEmpty(charSequence) || (charSequence instanceof String text && text.indexOf('@') < 0)) {
             return null;
         }
 
@@ -26727,7 +25908,7 @@ public final class Strings {
      * @see #findFirstEmailAddress(CharSequence)
      */
     public static List<String> findAllEmailAddresses(final CharSequence charSequence) {
-        if (isEmpty(charSequence)) {
+        if (isEmpty(charSequence) || (charSequence instanceof String text && text.indexOf('@') < 0)) {
             return new ArrayList<>();
         }
 
@@ -26786,15 +25967,7 @@ public final class Strings {
             return null;
         }
 
-        final Matcher matcher = RegExUtil.INTEGER_FINDER.matcher(str);
-        if (matcher.find()) {
-            // Return the whole match, not group(1): the paired replaceFirstInteger uses Matcher.replaceFirst,
-            // which always replaces the whole match. Reading a group here instead would let the two silently
-            // disagree if the pattern ever gained anything outside its capturing group.
-            return matcher.group();
-        }
-
-        return null;
+        return RegExUtil.findFirst(str, RegExUtil.INTEGER_FINDER);
     }
 
     /**
@@ -26907,15 +26080,7 @@ public final class Strings {
             return null;
         }
 
-        final Matcher matcher = (allowScientificNotation ? RegExUtil.SCIENTIFIC_NUMBER_FINDER : RegExUtil.NUMBER_FINDER).matcher(str);
-
-        if (matcher.find()) {
-            // Whole match rather than group(1); see findFirstInteger for why the paired replaceFirstDouble
-            // (which uses Matcher.replaceFirst) requires these to stay group-0 based.
-            return matcher.group();
-        }
-
-        return null;
+        return RegExUtil.findFirst(str, allowScientificNotation ? RegExUtil.SCIENTIFIC_NUMBER_FINDER : RegExUtil.NUMBER_FINDER);
     }
 
     /**
@@ -26928,9 +26093,7 @@ public final class Strings {
      * <p>The method returns {@code null} for {@code null} input and {@code ""} for empty input (null-in/null-out,
      * consistent with the rest of the {@code replace*} family and with the paired {@link #findFirstInteger(String)}).</p>
      *
-     * <p><b>Note:</b> the {@code replacement} is treated as literal text — it is passed through
-     * {@link Matcher#quoteReplacement(String)} before being applied, so {@code '$'} and {@code '\'} in the
-     * replacement have no special (regex) meaning.</p>
+     * <p>The replacement is literal text. Dollar signs and backslashes are copied unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -26964,7 +26127,7 @@ public final class Strings {
 
         N.checkArgNotNull(replacement, cs.replacement);
 
-        return RegExUtil.INTEGER_FINDER.matcher(str).replaceFirst(Matcher.quoteReplacement(replacement));
+        return replaceFirstNumber(str, replacement, RegExUtil.INTEGER_FINDER);
     }
 
     /**
@@ -26982,9 +26145,7 @@ public final class Strings {
      * <p>The method returns {@code null} for {@code null} input and {@code ""} for empty input (null-in/null-out,
      * consistent with the rest of the {@code replace*} family and with the paired {@link #findFirstDouble(String)}).</p>
      *
-     * <p><b>Note:</b> the {@code replacement} is treated as literal text — it is passed through
-     * {@link Matcher#quoteReplacement(String)} before being applied, so {@code '$'} and {@code '\'} in the
-     * replacement have no special (regex) meaning.</p>
+     * <p>The replacement is literal text. Dollar signs and backslashes are copied unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -27014,13 +26175,7 @@ public final class Strings {
      */
     @MayReturnNull
     public static String replaceFirstDouble(final String str, final String replacement) throws IllegalArgumentException {
-        if (Strings.isEmpty(str)) {
-            return str;
-        }
-
-        N.checkArgNotNull(replacement, cs.replacement);
-
-        return RegExUtil.NUMBER_FINDER.matcher(str).replaceFirst(Matcher.quoteReplacement(replacement));
+        return replaceFirstDouble(str, replacement, false);
     }
 
     /**
@@ -27038,9 +26193,7 @@ public final class Strings {
      * <p>The method returns {@code null} for {@code null} input and {@code ""} for empty input (null-in/null-out,
      * consistent with the rest of the {@code replace*} family and with the paired {@link #findFirstDouble(String, boolean)}).</p>
      *
-     * <p><b>Note:</b> the {@code replacement} is treated as literal text — it is passed through
-     * {@link Matcher#quoteReplacement(String)} before being applied, so {@code '$'} and {@code '\'} in the
-     * replacement have no special (regex) meaning.</p>
+     * <p>The replacement is literal text. Dollar signs and backslashes are copied unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -27082,8 +26235,12 @@ public final class Strings {
 
         N.checkArgNotNull(replacement, cs.replacement);
 
-        return (allowScientificNotation ? RegExUtil.SCIENTIFIC_NUMBER_FINDER : RegExUtil.NUMBER_FINDER).matcher(str)
-                .replaceFirst(Matcher.quoteReplacement(replacement));
+        return replaceFirstNumber(str, replacement, allowScientificNotation ? RegExUtil.SCIENTIFIC_NUMBER_FINDER : RegExUtil.NUMBER_FINDER);
+    }
+
+    private static String replaceFirstNumber(final String str, final String replacement, final Pattern pattern) {
+        final Matcher matcher = pattern.matcher(str);
+        return matcher.find() ? replaceRange(str, matcher.start(), matcher.end(), replacement) : str;
     }
 
     private static int boundedInitialStringBuilderCapacity(final long estimatedCapacity) {
@@ -27253,7 +26410,8 @@ public final class Strings {
      * fullwidth ASCII variants U+FF01-U+FF5E. Every one of them is East Asian Wide or Fullwidth, is neither
      * zero-width nor of emoji presentation, and needs no grapheme-cluster segmentation, so its width is 2 under
      * every policy. This is purely a shortcut that skips the property-table binary searches (which give the
-     * same answers); it must be kept consistent with {@link Unicode17Data}.
+     * same answers) and must agree with {@link Unicode17Data}. These ranges also skip normalization in
+     * {@link #canHaveAccent(int)}. Verify their canonical decompositions when changing the ranges.
      */
     private static boolean isCommonWideCodePoint(final int codePoint) {
         return (codePoint >= 0x3400 && codePoint <= 0x9FFF) || (codePoint >= 0xAC00 && codePoint <= 0xD7A3) || (codePoint >= 0x3041 && codePoint <= 0x3096)
@@ -27310,10 +26468,10 @@ public final class Strings {
      *       its cluster (a base, or a standalone spacing mark) adds its own cell: halfwidth "ｶﾞ" (U+FF76 U+FF9E)
      *       measures {@code 2}.</li>
      * </ul>
-     * <p>A cluster without a visible base (a standalone vowel sign such as U+093E) measures its widest mark, a
-     * Prepend code point (such as U+0D4E) adds nothing and is never the base because it is drawn on the consonant that
-     * follows, and an
-     * Indic virama conjunct (such as "क्ष", U+0915 U+094D U+0937) stays one cluster that measures its base width.</p>
+     * <p>A cluster without a visible base measures its widest visible component. A standalone vowel sign
+     * such as U+093E or a visible Prepend code point such as U+0D4E therefore occupies one cell.
+     * A Prepend code point shares the following consonant's cell and never acts as a base.
+     * An Indic virama conjunct (such as "क्ष", U+0915 U+094D U+0937) stays one cluster that measures its base width.</p>
      *
      * <p>This handles combining sequences, Indic conjuncts, flags, keycaps, skin-tone sequences, and
      * ZWJ emoji as display units. It remains a terminal-cell heuristic rather than a guarantee of font
@@ -27381,13 +26539,10 @@ public final class Strings {
             final int codePoint = str.codePointAt(i);
 
             if (needsGraphemeClusterSegmentation(codePoint)) {
-                if (i == 0) {
-                    width = 0;
-                    segmentationStart = 0;
-                } else {
-                    width = widthBeforeLastCodePoint;
-                    segmentationStart = lastCodePointStart;
-                }
+                // A new mark can join the last additive character. Earlier additive characters
+                // are independent, so only this one needs to be measured again as part of a cluster.
+                width = widthBeforeLastCodePoint;
+                segmentationStart = lastCodePointStart;
 
                 break;
             }
@@ -27480,11 +26635,20 @@ public final class Strings {
      *   <li>each halfwidth voiced / semi-voiced sound mark U+FF9E / U+FF9F attached after another visible component
      *       (a base or a base-less spacing mark) adds its own cell (JIS X 0201 draws it as a separate halfwidth glyph),
      *       so the result does not depend on the order of a base-less cluster's parts;</li>
-     *   <li>a cluster without a visible base (a standalone vowel sign) still measures its widest mark, and a Prepend
-     *       code point adds nothing and is never the base, because it is drawn on the consonant that follows.</li>
+     *   <li>without a visible base the widest component determines the width. A visible Prepend code point
+     *       occupies a cell on its own but shares the following consonant's cell and never becomes a base.</li>
      * </ul>
      */
     private static int graphemeClusterDisplayWidth(final String str, final int startIndex, final int endIndex, final DisplayWidthPolicy policy) {
+        // Most clusters in mixed text contain just one code point. These need
+        // neither mark classification nor another lookup of the grapheme property.
+        if (endIndex - startIndex <= 2) {
+            final int first = str.codePointAt(startIndex);
+            if (startIndex + Character.charCount(first) == endIndex) {
+                return codePointDisplayWidthUnchecked(first, policy);
+            }
+        }
+
         int maxVisibleWidth = 0;
         int halfwidthSoundMarkWidth = 0;
         boolean hasVisibleBase = false;
@@ -27610,10 +26774,10 @@ public final class Strings {
 
     private static int nextGraphemeClusterBoundary(final String str, final int clusterStart) {
         int previousStart = clusterStart;
-        int previousCodePoint = str.codePointAt(previousStart);
-        byte previousProperty = Unicode17Data.graphemeBreakProperty(previousCodePoint);
+        final int firstCodePoint = str.codePointAt(previousStart);
+        byte previousProperty = Unicode17Data.graphemeBreakProperty(firstCodePoint);
         int regionalIndicatorCount = previousProperty == Unicode17Data.GCB_REGIONAL_INDICATOR ? 1 : 0;
-        int index = previousStart + Character.charCount(previousCodePoint);
+        int index = previousStart + Character.charCount(firstCodePoint);
 
         while (index < str.length()) {
             final int currentCodePoint = str.codePointAt(index);
@@ -27625,9 +26789,8 @@ public final class Strings {
 
             regionalIndicatorCount = currentProperty == Unicode17Data.GCB_REGIONAL_INDICATOR ? regionalIndicatorCount + 1 : 0;
             previousStart = index;
-            previousCodePoint = currentCodePoint;
             previousProperty = currentProperty;
-            index += Character.charCount(previousCodePoint);
+            index += Character.charCount(currentCodePoint);
         }
 
         return str.length();
@@ -27663,7 +26826,11 @@ public final class Strings {
             return false;
         }
 
-        if (Unicode17Data.indicConjunctBreakProperty(currentCodePoint) == Unicode17Data.INCB_CONSONANT
+        // GB9c needs a preceding InCB Linker, possibly followed by InCB Extend.
+        // In Unicode 17 these all have GCB Extend or ZWJ. Ordinary neighbours
+        // can skip the Indic property lookup and the backward scan.
+        if ((previousProperty == Unicode17Data.GCB_EXTEND || previousProperty == Unicode17Data.GCB_ZWJ)
+                && Unicode17Data.indicConjunctBreakProperty(currentCodePoint) == Unicode17Data.INCB_CONSONANT
                 && hasIndicConjunctLinkerBefore(str, clusterStart, previousStart + Character.charCount(str.codePointAt(previousStart)))) { // GB9c
             return false;
         }
@@ -27722,8 +26889,8 @@ public final class Strings {
      * <p>Unlike {@code String.format}, which pads based on character count, this method
      * uses the cluster-aware heuristic in {@link #displayWidth(String)}. Wide CJK
      * characters, ZWJ emoji, flags, keycaps, and skin-tone sequences are each treated as one
-     * display unit. Non-spacing marks and Prepend code points add no column; a spacing mark after a visible base
-     * adds at most one cell to its cluster and each attached halfwidth sound mark U+FF9E / U+FF9F adds one (see
+     * display unit. Non-spacing marks and Prepend code points attached to a base add no column. A spacing mark
+     * after a visible base adds at most one cell and each attached halfwidth sound mark U+FF9E / U+FF9F adds one (see
      * {@link #displayWidth(String)}).</p>
      *
      * <p>A {@code null} input is treated as {@code ""} and then padded, matching {@link #padEnd(String, int)}.
@@ -27794,9 +26961,8 @@ public final class Strings {
 
         // Mirror of the padStartToDisplayWidth guard, for UAX #29 GB9b: a trailing Prepend code point stays
         // joined to the following pad space, and the space then takes the Prepend's cell (a Prepend adds no cell
-        // to its cluster, C-568), so the result lands one column short. Only a Prepend can hold on to a following
-        // space, and every Prepend needs cluster segmentation, so this pre-check is exact.
-        if (!value.isEmpty() && needsGraphemeClusterSegmentation(value.codePointBefore(value.length()))) {
+        // to its cluster, C-568), so the result lands one column short. Only a Prepend can hold on to a following space.
+        if (!value.isEmpty() && Unicode17Data.graphemeBreakProperty(value.codePointBefore(value.length())) == Unicode17Data.GCB_PREPEND) {
             return topUpDisplayWidthPadding(padded, minDisplayWidth, policy, false);
         }
 
@@ -27809,8 +26975,8 @@ public final class Strings {
      * <p>Unlike {@code String.format}, which pads based on character count, this method
      * uses the cluster-aware heuristic in {@link #displayWidth(String)}. Wide CJK
      * characters, ZWJ emoji, flags, keycaps, and skin-tone sequences are each treated as one
-     * display unit. Non-spacing marks and Prepend code points add no column; a spacing mark after a visible base
-     * adds at most one cell to its cluster and each attached halfwidth sound mark U+FF9E / U+FF9F adds one (see
+     * display unit. Non-spacing marks and Prepend code points attached to a base add no column. A spacing mark
+     * after a visible base adds at most one cell and each attached halfwidth sound mark U+FF9E / U+FF9F adds one (see
      * {@link #displayWidth(String)}).</p>
      *
      * <p>A {@code null} input is treated as {@code ""} and then padded, matching {@link #padStart(String, int)}.
@@ -27882,9 +27048,12 @@ public final class Strings {
         // A leading Extend / SpacingMark / ZWJ code point joins the last pad space to its own cluster (UAX #29 GB9/GB9a),
         // where that space can be absorbed instead of adding its column - e.g. a width-2 Extend such as the emoji modifier
         // U+1F3FB, or a spacing mark with a non-zero combining class (" 〮" measures 2, not 3). The top-up adds the
-        // missing columns; only code points that need cluster segmentation can join a preceding space.
-        if (!value.isEmpty() && needsGraphemeClusterSegmentation(value.codePointAt(0))) {
-            return topUpDisplayWidthPadding(padded, minDisplayWidth, policy, true);
+        // missing columns. Check just these properties to avoid remeasuring ordinary emoji or Indic text.
+        if (!value.isEmpty()) {
+            final byte first = Unicode17Data.graphemeBreakProperty(value.codePointAt(0));
+            if (first == Unicode17Data.GCB_EXTEND || first == Unicode17Data.GCB_SPACING_MARK || first == Unicode17Data.GCB_ZWJ) {
+                return topUpDisplayWidthPadding(padded, minDisplayWidth, policy, true);
+            }
         }
 
         return padded;
@@ -27917,22 +27086,19 @@ public final class Strings {
     }
 
     /**
-     * A specialized utility class providing null-safe and {@link u.Optional}-wrapped string manipulation methods.
+     * Whole-token searches and substring extraction with optional or fallback results.
      *
-     * <p>{@code StrUtil} serves as a companion to the parent {@link Strings} class, offering two key design patterns:</p>
+     * <p>Extraction methods follow the bounds and delimiter rules of {@link Strings}. A successful
+     * extraction can be empty. For example, the substring after the period in {@code "file."}
+     * is {@code ""}. A fallback applies only when extraction fails, as in {@code "file"}.</p>
+     * <ul>
+     *   <li>Unsuffixed extraction methods return {@link u.Optional#empty()} on failure.</li>
+     *   <li>{@code OrElse} methods return the supplied default on failure. That default can be {@code null}.</li>
+     *   <li>{@code OrElseItself} methods return the original input on failure, including {@code null}.</li>
+     * </ul>
      *
-     * <ol>
-     *   <li><b>Optional-wrapped returns</b>: Methods return {@link u.Optional} instead of {@code null},
-     *       enabling fluent functional programming and eliminating explicit {@code null} checks.</li>
-     *   <li><b>Fallback returns</b>: Methods with {@code OrElse} or {@code OrElseItself} suffixes return
-     *       a default value or the original input string when extraction fails.</li>
-     * </ol>
-     *
-     * <p>Method names describe failure handling: unsuffixed extraction methods return empty optional values;
-     * {@code OrElse} methods return the supplied default; {@code OrElseItself} methods return the original
-     * input. Token search methods ({@code indexOfToken}, {@code containsToken}, ...) match whole delimiter-bounded tokens;
-     * they require a non-empty delimiter and reject a {@code null} or empty one with {@code IllegalArgumentException},
-     * like {@link Strings#split(String, String)}.</p>
+     * <p>Token searches check the delimiters immediately around each candidate.
+     * They require a non-empty delimiter even when the input string or token is {@code null}.</p>
      *
      * <h2>Usage Examples</h2>
      *
@@ -27968,26 +27134,9 @@ public final class Strings {
      * // returns u.Optional.of("hello")
      * }</pre>
      *
-     * <h2>Design Rationale</h2>
+     * <h2>Relationship to Strings</h2>
      *
-     * <p>This class exists to provide a cleaner API for common string extraction patterns where:</p>
-     * <ul>
-     *   <li>Null/not-found results are expected and should be handled gracefully</li>
-     *   <li>Functional composition with {@link u.Optional#map}, {@link u.Optional#filter}, etc. is desired</li>
-     *   <li>A sensible default or fallback behavior simplifies client code</li>
-     * </ul>
-     *
-     * <p>The token search methods exist only for their delimiter boundary check, so the delimiter is a required
-     * collaborator: a {@code null} or empty delimiter is rejected with {@code IllegalArgumentException} (validated
-     * before {@code str} is examined, as {@link Strings#split(String, String)} does) rather than silently degrading
-     * to the plain substring search that {@link Strings#indexOf(String, String)} and
-     * {@link Strings#contains(String, String)} already provide.</p>
-     *
-     * <h2>Relationship to Strings Class</h2>
-     *
-     * <p>Most extraction methods in {@code StrUtil} wrap corresponding methods in {@link Strings};
-     * token search methods add their own behavior. A key difference for the
-     * extraction wrappers is in return types and {@code null} handling:</p>
+     * <p>The same missing delimiter produces different return values depending on the extraction method.</p>
      *
      * <ul>
      *   <li>{@code Strings.substringAfter("hello", ".")} returns {@code null} if delimiter not found</li>
@@ -28005,16 +27154,9 @@ public final class Strings {
      * <p>This class has no mutable instance state. As with the enclosing utility, safe concurrent
      * use of mutable callbacks or other supplied objects remains the caller's responsibility.</p>
      *
-     * <h2>Null Handling</h2>
-     * <p>The primary string argument is handled as follows; required callbacks and other parameters
-     * retain the contracts documented by their individual methods:</p>
-     * <ul>
-     *   <li>Methods returning {@link u.Optional} return empty Optional for {@code null} input</li>
-     *   <li>{@code OrElse} methods return the default value for {@code null} input</li>
-     *   <li>{@code OrElseItself} methods return {@code null} for {@code null} input (preserving the original)</li>
-     *   <li>Token search methods returning {@code int}/{@code boolean} return {@code -1}/{@code false}
-     *       when the input string or token is {@code null}</li>
-     * </ul>
+     * <p>Required operators and delimiters are validated before inspecting the input.
+     * With a valid delimiter, token searches return {@code -1} or {@code false} for a
+     * {@code null} input or token. See {@link #indexOfToken(String, String, String)}.</p>
      *
      * @see Strings
      * @see u.Optional
@@ -28324,15 +27466,8 @@ public final class Strings {
                 return N.INDEX_NOT_FOUND;
             }
 
-            final boolean compositeKmp = Math.max(tokenLength, delimiterLength) >= 16 && token.codePointCount(0, tokenLength) == tokenLength
-                    && delimiter.codePointCount(0, delimiterLength) == delimiterLength;
-
             if (shouldUseIgnoreCaseKmp(len - fromIndex, tokenLength)) {
-                if (compositeKmp) {
-                    return findDelimitedKmp(str, token, delimiter, fromIndex, false, true);
-                }
-
-                return findDelimitedIgnoreCaseKmp(str, token, delimiter, fromIndex, false);
+                return findDelimitedKmp(str, token, delimiter, fromIndex, false, true);
             }
 
             long remainingWork = tokenSearchBudget(len - fromIndex);
@@ -28350,8 +27485,7 @@ public final class Strings {
                 }
 
                 if ((remainingWork -= (long) tokenLength + delimiterLength) <= 0) {
-                    return compositeKmp ? findDelimitedKmp(str, token, delimiter, index + 1, false, true)
-                            : findDelimitedIgnoreCaseKmp(str, token, delimiter, index + 1, false);
+                    return findDelimitedKmp(str, token, delimiter, index + 1, false, true);
                 }
 
                 searchFrom = index + 1;
@@ -28421,13 +27555,7 @@ public final class Strings {
          */
         @Beta
         public static int lastIndexOfToken(final String str, final String token, final String delimiter) throws IllegalArgumentException {
-            N.checkArgNotEmpty(delimiter, cs.delimiter); // C-538: a required collaborator, validated first like split
-
-            if (str == null) {
-                return N.INDEX_NOT_FOUND;
-            }
-
-            return lastIndexOfToken(str, token, delimiter, str.length());
+            return lastIndexOfToken(str, token, delimiter, Integer.MAX_VALUE);
         }
 
         /**
@@ -28484,15 +27612,11 @@ public final class Strings {
                 return N.INDEX_NOT_FOUND;
             }
 
-            if (containsTokenDelimiter(token, delimiter)) {
-                return N.INDEX_NOT_FOUND;
-            }
-
             final int len = str.length();
             final int tokenLength = token.length();
             final int delimiterLength = delimiter.length();
 
-            if (tokenLength > len) {
+            if (tokenLength > len || containsTokenDelimiter(token, delimiter)) {
                 return N.INDEX_NOT_FOUND;
             }
 
@@ -28546,16 +27670,16 @@ public final class Strings {
             return Math.max(64L, 4L * searchLength);
         }
 
-        // Both strings are search arguments rather than the searched text, so String.contains suits every ordinary
-        // size: its naive worst case is bounded by token length * delimiter length. Only a product too large for that
-        // bound to be negligible (2^20 character pairs) builds a KMP table; below it, the pattern copy and failure table
-        // would cost more than the scan they replace (a 16-character delimiter in a 256-character token is 4096 pairs).
+        // Bound the naive scan by candidate starts times delimiter length. A very long delimiter
+        // with only a few possible starts still takes linear time and needs no KMP table.
         private static boolean containsTokenDelimiter(final String token, final String delimiter) {
             if (delimiter.length() > token.length()) {
                 return false;
             }
-            if (delimiter.length() >= 16 && (long) token.length() * delimiter.length() >= 1L << 20) {
-                return findExactKmp(token, delimiter, 0, false) >= 0;
+
+            final int candidates = token.length() - delimiter.length() + 1;
+            if (delimiter.length() >= 16 && candidates > 4 && (long) candidates * delimiter.length() >= 1L << 20) {
+                return findExactKmp(token, delimiter, 0, false, false) >= 0;
             }
             return token.contains(delimiter);
         }
@@ -28564,14 +27688,11 @@ public final class Strings {
             if (delimiter.length() > token.length()) {
                 return false;
             }
-            if (shouldUseIgnoreCaseKmp(token.length(), delimiter.length()) && containsSurrogate(delimiter, 0, delimiter.length())) {
-                if (delimiter.codePointCount(0, delimiter.length()) == delimiter.length()) {
-                    return findExactKmp(token, delimiter, 0, false, true) >= 0;
-                }
-                if (!containsUnpairedSurrogate(delimiter) && !containsUnpairedSurrogate(token)) {
-                    return new IgnoreCaseMatchCursor(token, new IgnoreCasePattern(delimiter, false), 0, false).next() >= 0;
-                }
+            if (shouldUseIgnoreCaseKmp(token.length(), delimiter.length()) && containsSurrogate(delimiter)
+                    && delimiter.codePointCount(0, delimiter.length()) == delimiter.length()) {
+                return findExactKmp(token, delimiter, 0, false, true) >= 0;
             }
+
             return Strings.indexOfIgnoreCase(token, delimiter) >= 0;
         }
 
@@ -28580,9 +27701,6 @@ public final class Strings {
             return findDelimitedKmp(str, token, delimiter, bound, reverse, false);
         }
 
-        // Matching the delimiters as part of the pattern bounds the total work even when every raw token matches.
-        // Ignore-case callers use this only when neither region contains a surrogate pair. Lone surrogate units
-        // compare literally, including when concatenation assembles a pair across a token/delimiter boundary.
         private static int findDelimitedKmp(final String str, final String token, final String delimiter, final int bound, final boolean reverse,
                 final boolean ignoreCase) {
             final int length = str.length();
@@ -28590,32 +27708,38 @@ public final class Strings {
             final int delimiterLength = delimiter.length();
             final int lastStart = length - tokenLength;
 
-            // End-of-input boundaries need no delimiter. Check the nearer end first without allocating.
-            if (!reverse && bound == 0 && isDelimitedTokenAt(str, 0, token, delimiter, ignoreCase)) {
-                return 0;
+            // The caller may already know the token's offset. Test it before allocating the KMP tables.
+            final int first = reverse ? Math.min(bound, lastStart) : bound;
+            if (first < 0 || first > lastStart) {
+                return N.INDEX_NOT_FOUND;
             }
-            if (reverse && lastStart <= bound && isDelimitedTokenAt(str, lastStart, token, delimiter, ignoreCase)) {
-                return lastStart;
+            if (isDelimitedTokenAt(str, first, token, delimiter, ignoreCase)) {
+                return first;
             }
 
-            // Every other match has both delimiters inside the source. Including them in one KMP
-            // pattern bounds token and boundary comparisons together, even for overlapping delimiters.
-            if (tokenLength + 2L * delimiterLength <= length) {
+            final int otherEnd = reverse ? 0 : lastStart;
+            if (first == otherEnd) {
+                return N.INDEX_NOT_FOUND;
+            }
+
+            // Interior starts range from delimiterLength through lastStart - delimiterLength.
+            // If the search bound leaves none, only the opposite end can still match.
+            if (2L * delimiterLength <= lastStart && (reverse ? first > delimiterLength : first < lastStart - delimiterLength)) {
+                if (ignoreCase && (token.codePointCount(0, tokenLength) != tokenLength || delimiter.codePointCount(0, delimiterLength) != delimiterLength)) {
+                    return findDelimitedIgnoreCaseKmp(str, token, delimiter, first, reverse);
+                }
+
+                // One pattern bounds comparisons even for overlapping delimiters. Lone surrogate units
+                // stay literal when concatenation assembles a pair across a token/delimiter boundary.
                 final String pattern = delimiter + token + delimiter;
-                final int patternBound = reverse ? bound - delimiterLength : Math.max(0, bound - delimiterLength);
+                final int patternBound = reverse ? first - 1 - delimiterLength : Math.max(0, first + 1 - delimiterLength);
                 final int index = findExactKmp(str, pattern, patternBound, reverse, ignoreCase);
                 if (index >= 0) {
                     return index + delimiterLength;
                 }
             }
 
-            if (!reverse && lastStart >= bound && isDelimitedTokenAt(str, lastStart, token, delimiter, ignoreCase)) {
-                return lastStart;
-            }
-            if (reverse && isDelimitedTokenAt(str, 0, token, delimiter, ignoreCase)) {
-                return 0;
-            }
-            return N.INDEX_NOT_FOUND;
+            return isDelimitedTokenAt(str, otherEnd, token, delimiter, ignoreCase) ? otherEnd : N.INDEX_NOT_FOUND;
         }
 
         /**
@@ -28627,53 +27751,17 @@ public final class Strings {
                     && isDelimitedValueMatch(str, index, token.length(), delimiter, delimiter.length(), str.length(), ignoreCase);
         }
 
-        private static int findExactKmp(final String str, final String needle, final int bound, final boolean reverse) {
-            return findExactKmp(str, needle, bound, reverse, false);
-        }
-
         private static int findExactKmp(final String str, final String needle, final int bound, final boolean reverse, final boolean ignoreCase) {
-            final int size = needle.length();
-            if (reverse && bound < 0) {
-                return N.INDEX_NOT_FOUND;
-            }
             final char[] pattern = ignoreCase ? foldIgnoreCase(needle, reverse) : needle.toCharArray();
             if (reverse && !ignoreCase) {
                 N.reverse(pattern);
             }
-            final int[] failure = createKmpFailureTable(pattern);
-            final int first = reverse ? Math.min(bound, str.length() - size) + size - 1 : bound;
-            final int step = reverse ? -1 : 1;
-
-            for (int i = first, matched = 0; i >= 0 && i < str.length(); i += step) {
-                final char ch = ignoreCase ? foldIgnoreCase(str.charAt(i)) : str.charAt(i);
-                while (matched > 0 && ch != pattern[matched]) {
-                    matched = failure[matched - 1];
-                }
-                if (ch == pattern[matched] && ++matched == size) {
-                    return reverse ? i : i - size + 1;
-                }
-            }
-            return N.INDEX_NOT_FOUND;
+            return findCharKmp(str, bound, reverse, pattern, createKmpFailureTable(pattern), ignoreCase, null);
         }
 
-        private static int findDelimitedIgnoreCaseKmp(final String str, final String token, final String delimiter, final int bound, final boolean reverse) {
+        private static int findDelimitedIgnoreCaseKmp(final String str, final String token, final String delimiter, final int first, final boolean reverse) {
             final int tokenLength = token.length();
             final int length = str.length();
-            final int first = reverse ? Math.min(bound, length - tokenLength) : bound;
-
-            if (first < 0 || first > length - tokenLength) {
-                return N.INDEX_NOT_FOUND;
-            }
-            if (isDelimitedTokenAt(str, first, token, delimiter, true)) {
-                return first;
-            }
-
-            // If both delimiters cannot fit, only the two end-of-input candidates are possible. The nearer one
-            // was just checked (if allowed by the bound); test the other without building any patterns.
-            if (tokenLength + 2L * delimiter.length() > length) {
-                final int otherEnd = reverse ? 0 : length - tokenLength;
-                return isDelimitedTokenAt(str, otherEnd, token, delimiter, true) ? otherEnd : N.INDEX_NOT_FOUND;
-            }
 
             // JDK regionMatches can align malformed surrogate sequences differently from code-point matching:
             // "\uD801\uDC00a".regionMatches(true, 0, "\uD801\uD801\uDC00", 0, 3) is true on JDK 21/25.
@@ -28732,10 +27820,11 @@ public final class Strings {
 
             // Keep one token table for the whole compatibility scan rather than rebuilding it per candidate.
             if (shouldUseIgnoreCaseKmp(reverse ? first + tokenLength : length - first, tokenLength) && token.codePointCount(0, tokenLength) == tokenLength) {
-                return findDelimitedIgnoreCaseCharKmp(str, token, delimiter, first, reverse);
+                final char[] pattern = foldIgnoreCase(token, reverse);
+                return findCharKmp(str, first, reverse, pattern, createKmpFailureTable(pattern), true, delimiter);
             }
             for (int searchFrom = first; reverse ? searchFrom >= 0 : searchFrom <= length - tokenLength;) {
-                final int index = reverse ? Strings.lastIndexOfIgnoreCase(str, token, searchFrom) : Strings.indexOfIgnoreCase(str, token, searchFrom);
+                final int index = findIgnoreCase(str, token, searchFrom, reverse, null);
                 if (index < 0) {
                     return N.INDEX_NOT_FOUND;
                 }
@@ -28745,178 +27834,6 @@ public final class Strings {
                 searchFrom = index + (reverse ? -1 : 1);
             }
             return N.INDEX_NOT_FOUND;
-        }
-
-        private static int findDelimitedIgnoreCaseCharKmp(final String str, final String token, final String delimiter, final int bound,
-                final boolean reverse) {
-            final int tokenLength = token.length();
-            final int length = str.length();
-            final char[] pattern = foldIgnoreCase(token, reverse);
-            final int[] failure = createKmpFailureTable(pattern);
-            final int first = reverse ? bound + tokenLength - 1 : bound;
-            final int step = reverse ? -1 : 1;
-
-            for (int i = first, matched = 0; i >= 0 && i < length; i += step) {
-                final char ch = foldIgnoreCase(str.charAt(i));
-                while (matched > 0 && ch != pattern[matched]) {
-                    matched = failure[matched - 1];
-                }
-                if (ch == pattern[matched] && ++matched == tokenLength) {
-                    final int index = reverse ? i : i - tokenLength + 1;
-                    if (isDelimitedValueMatch(str, index, tokenLength, delimiter, delimiter.length(), length, true)) {
-                        return index;
-                    }
-                    matched = failure[matched - 1];
-                }
-            }
-            return N.INDEX_NOT_FOUND;
-        }
-
-        /** A code-point KMP pattern for well-formed UTF-16, with its original UTF-16 length for returned offsets. */
-        private static final class IgnoreCasePattern {
-            private final int length;
-            private final int[] folded;
-            private final int[] failure;
-
-            private IgnoreCasePattern(final String value, final boolean reverse) {
-                length = value.length();
-                folded = new int[value.codePointCount(0, length)];
-                failure = new int[folded.length];
-
-                for (int i = 0, slot = reverse ? folded.length - 1 : 0; i < length; slot += reverse ? -1 : 1) {
-                    final int codePoint = value.codePointAt(i);
-                    folded[slot] = Character.toLowerCase(Character.toUpperCase(codePoint));
-                    i += Character.charCount(codePoint);
-                }
-                for (int i = 1, matched = 0; i < folded.length;) {
-                    if (folded[i] == folded[matched]) {
-                        failure[i++] = ++matched;
-                    } else if (matched > 0) {
-                        matched = failure[matched - 1];
-                    } else {
-                        i++;
-                    }
-                }
-            }
-        }
-
-        /** Validates a growing text window once for all three cursors, starting with a small look-ahead. */
-        private static final class IgnoreCaseValidation {
-            private final String str;
-            private final boolean reverse;
-            private int limit;
-            private int chunkSize = 64;
-
-            private IgnoreCaseValidation(final String str, final int limit, final boolean reverse) {
-                this.str = str;
-                this.limit = limit;
-                this.reverse = reverse;
-            }
-
-            private boolean advance(final int scanIndex) {
-                final int remaining = reverse ? limit : str.length() - limit;
-                final int distance = reverse ? limit - scanIndex + 1 : scanIndex - limit + 1;
-                final int size = Math.min(remaining, Math.max(chunkSize, distance));
-                final int nextLimit = limit + (reverse ? -size : size);
-                // Range endpoints may split valid pairs; the validator checks their mates in the whole string.
-                if (containsUnpairedSurrogate(str, reverse ? nextLimit : limit, reverse ? limit : nextLimit)) {
-                    return false;
-                }
-                limit = nextLimit;
-                chunkSize = Math.min(8192, chunkSize * 2);
-                return true;
-            }
-        }
-
-        /** Streams overlapping matches in either direction; the two delimiter cursors share one compiled pattern. */
-        private static final class IgnoreCaseMatchCursor {
-            // Distinct from exhaustion (-1): callers must restart with JDK-compatible region matching.
-            private static final int MALFORMED = -2;
-
-            private final String str;
-            private final IgnoreCasePattern pattern;
-            private final boolean reverse;
-            private final IgnoreCaseValidation validation;
-            private int scanIndex;
-            private int matched;
-            private int occurrence = N.INDEX_NOT_FOUND;
-            private boolean exhausted;
-
-            // For text already checked as well-formed, such as the token/delimiter containment check.
-            private IgnoreCaseMatchCursor(final String str, final IgnoreCasePattern pattern, final int bound, final boolean reverse) {
-                this(str, pattern, bound, reverse, null);
-            }
-
-            private IgnoreCaseMatchCursor(final String str, final IgnoreCasePattern pattern, final int bound, final boolean reverse,
-                    final IgnoreCaseValidation validation) {
-                this.str = str;
-                this.pattern = pattern;
-                this.reverse = reverse;
-                this.validation = validation;
-                final int first = reverse ? Math.min(bound, str.length() - pattern.length) : bound;
-                exhausted = first < 0 || first > str.length() - pattern.length;
-                scanIndex = first + (reverse ? pattern.length : 0);
-            }
-
-            private int atOrBeyond(final int bound) {
-                while (!exhausted && (occurrence < 0 || (reverse ? occurrence > bound : occurrence < bound))) {
-                    occurrence = next();
-                }
-                return occurrence;
-            }
-
-            private int next() {
-                if (exhausted) {
-                    return N.INDEX_NOT_FOUND;
-                }
-                if (pattern.folded.length == 0) {
-                    return nextEmpty();
-                }
-                while (true) {
-                    final int limit = validation == null ? (reverse ? 0 : str.length()) : validation.limit;
-                    final int index = nextMatch(limit);
-                    if (index >= 0) {
-                        return index;
-                    }
-                    if (reverse ? scanIndex <= 0 : scanIndex >= str.length()) {
-                        exhausted = true;
-                        return N.INDEX_NOT_FOUND;
-                    }
-                    if (!validation.advance(scanIndex)) {
-                        exhausted = true;
-                        return MALFORMED;
-                    }
-                }
-            }
-
-            private int nextEmpty() {
-                // Empty tokens are candidates at every UTF-16 offset, including the end of the text.
-                if (scanIndex >= 0 && scanIndex <= str.length()) {
-                    final int start = scanIndex;
-                    scanIndex += reverse ? -1 : 1;
-                    return start;
-                }
-                exhausted = true;
-                return N.INDEX_NOT_FOUND;
-            }
-
-            // Keep the matching loop independent of validation and small enough for hot-call inlining.
-            private int nextMatch(final int limit) {
-                while (reverse ? scanIndex > limit : scanIndex < limit) {
-                    final int codePoint = reverse ? str.codePointBefore(scanIndex) : str.codePointAt(scanIndex);
-                    scanIndex += reverse ? -Character.charCount(codePoint) : Character.charCount(codePoint);
-                    final int folded = Character.toLowerCase(Character.toUpperCase(codePoint));
-
-                    while (matched > 0 && folded != pattern.folded[matched]) {
-                        matched = pattern.failure[matched - 1];
-                    }
-                    if (folded == pattern.folded[matched] && ++matched == pattern.folded.length) {
-                        matched = pattern.failure[matched - 1];
-                        return scanIndex - (reverse ? 0 : pattern.length);
-                    }
-                }
-                return N.INDEX_NOT_FOUND;
-            }
         }
 
         /**
@@ -28970,13 +27887,7 @@ public final class Strings {
          */
         @Beta
         public static int lastIndexOfTokenIgnoreCase(final String str, final String token, final String delimiter) throws IllegalArgumentException {
-            N.checkArgNotEmpty(delimiter, cs.delimiter); // C-538: a required collaborator, validated first like split
-
-            if (str == null) {
-                return N.INDEX_NOT_FOUND;
-            }
-
-            return lastIndexOfTokenIgnoreCase(str, token, delimiter, str.length());
+            return lastIndexOfTokenIgnoreCase(str, token, delimiter, Integer.MAX_VALUE);
         }
 
         /**
@@ -29042,30 +27953,20 @@ public final class Strings {
                 return N.INDEX_NOT_FOUND;
             }
 
-            if (containsTokenDelimiterIgnoreCase(token, delimiter)) {
-                return N.INDEX_NOT_FOUND;
-            }
-
             final int len = str.length();
             final int tokenLength = token.length();
             final int delimiterLength = delimiter.length();
 
-            if (tokenLength > len) {
+            if (tokenLength > len || containsTokenDelimiterIgnoreCase(token, delimiter)) {
                 return N.INDEX_NOT_FOUND;
             }
 
             startIndexFromBack = Math.min(startIndexFromBack, len);
 
             final int searchLength = Math.min(startIndexFromBack, len - tokenLength) + tokenLength;
-            final boolean compositeKmp = Math.max(tokenLength, delimiterLength) >= 16 && token.codePointCount(0, tokenLength) == tokenLength
-                    && delimiter.codePointCount(0, delimiterLength) == delimiterLength;
 
             if (shouldUseIgnoreCaseKmp(searchLength, tokenLength)) {
-                if (compositeKmp) {
-                    return findDelimitedKmp(str, token, delimiter, startIndexFromBack, true, true);
-                }
-
-                return findDelimitedIgnoreCaseKmp(str, token, delimiter, startIndexFromBack, true);
+                return findDelimitedKmp(str, token, delimiter, startIndexFromBack, true, true);
             }
 
             long remainingWork = tokenSearchBudget(searchLength);
@@ -29082,8 +27983,7 @@ public final class Strings {
                 }
 
                 if (index > 0 && (remainingWork -= (long) tokenLength + delimiterLength) <= 0) {
-                    return compositeKmp ? findDelimitedKmp(str, token, delimiter, index - 1, true, true)
-                            : findDelimitedIgnoreCaseKmp(str, token, delimiter, index - 1, true);
+                    return findDelimitedKmp(str, token, delimiter, index - 1, true, true);
                 }
 
                 searchFrom = index - 1;
@@ -29261,8 +28161,6 @@ public final class Strings {
         @Beta
         public static Optional<String> substring(final String str, final int inclusiveBeginIndex, final IntUnaryOperator functionOfExclusiveEndIndex)
                 throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfExclusiveEndIndex, cs.functionOfExclusiveEndIndex);
-
             return Optional.ofNullable(Strings.substring(str, inclusiveBeginIndex, functionOfExclusiveEndIndex));
         }
 
@@ -29297,9 +28195,13 @@ public final class Strings {
         @Beta
         public static Optional<String> substring(final String str, final IntUnaryOperator functionOfInclusiveBeginIndex, final int exclusiveEndIndex)
                 throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfInclusiveBeginIndex, cs.functionOfInclusiveBeginIndex);
-
             return Optional.ofNullable(Strings.substring(str, functionOfInclusiveBeginIndex, exclusiveEndIndex));
+        }
+
+        // An empty extraction is a match. StrUtil also allows a null fallback,
+        // which the public defaultIfNull methods reject.
+        private static String substringOrDefault(final String substring, final String fallback) {
+            return substring == null ? fallback : substring;
         }
 
         /**
@@ -29326,9 +28228,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringOrElse(final String str, final int inclusiveBeginIndex, final String defaultValue) {
-            final String ret = Strings.substring(str, inclusiveBeginIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substring(str, inclusiveBeginIndex), defaultValue);
         }
 
         /**
@@ -29356,9 +28256,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringOrElse(final String str, final int inclusiveBeginIndex, final int exclusiveEndIndex, final String defaultValue) {
-            final String ret = Strings.substring(str, inclusiveBeginIndex, exclusiveEndIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substring(str, inclusiveBeginIndex, exclusiveEndIndex), defaultValue);
         }
 
         /**
@@ -29388,11 +28286,7 @@ public final class Strings {
         @MayReturnNull
         public static String substringOrElse(final String str, final int inclusiveBeginIndex, final IntUnaryOperator functionOfExclusiveEndIndex,
                 final String defaultValue) throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfExclusiveEndIndex, cs.functionOfExclusiveEndIndex);
-
-            final String ret = Strings.substring(str, inclusiveBeginIndex, functionOfExclusiveEndIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substring(str, inclusiveBeginIndex, functionOfExclusiveEndIndex), defaultValue);
         }
 
         /**
@@ -29424,11 +28318,7 @@ public final class Strings {
         @MayReturnNull
         public static String substringOrElse(final String str, final IntUnaryOperator functionOfInclusiveBeginIndex, final int exclusiveEndIndex,
                 final String defaultValue) throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfInclusiveBeginIndex, cs.functionOfInclusiveBeginIndex);
-
-            final String ret = Strings.substring(str, functionOfInclusiveBeginIndex, exclusiveEndIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substring(str, functionOfInclusiveBeginIndex, exclusiveEndIndex), defaultValue);
         }
 
         /**
@@ -29455,9 +28345,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringOrElseItself(final String str, final int inclusiveBeginIndex) {
-            final String ret = Strings.substring(str, inclusiveBeginIndex);
-
-            return ret == null ? str : ret;
+            return substringOrElse(str, inclusiveBeginIndex, str);
         }
 
         /**
@@ -29485,9 +28373,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringOrElseItself(final String str, final int inclusiveBeginIndex, final int exclusiveEndIndex) {
-            final String ret = Strings.substring(str, inclusiveBeginIndex, exclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringOrElse(str, inclusiveBeginIndex, exclusiveEndIndex, str);
         }
 
         /**
@@ -29516,11 +28402,7 @@ public final class Strings {
         @MayReturnNull
         public static String substringOrElseItself(final String str, final int inclusiveBeginIndex, final IntUnaryOperator functionOfExclusiveEndIndex)
                 throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfExclusiveEndIndex, cs.functionOfExclusiveEndIndex);
-
-            final String ret = Strings.substring(str, inclusiveBeginIndex, functionOfExclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringOrElse(str, inclusiveBeginIndex, functionOfExclusiveEndIndex, str);
         }
 
         /**
@@ -29551,11 +28433,7 @@ public final class Strings {
         @MayReturnNull
         public static String substringOrElseItself(final String str, final IntUnaryOperator functionOfInclusiveBeginIndex, final int exclusiveEndIndex)
                 throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfInclusiveBeginIndex, cs.functionOfInclusiveBeginIndex);
-
-            final String ret = Strings.substring(str, functionOfInclusiveBeginIndex, exclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringOrElse(str, functionOfInclusiveBeginIndex, exclusiveEndIndex, str);
         }
 
         /**
@@ -30163,9 +29041,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterOrElse(final String str, final String delimiterOfExclusiveBeginIndex, final String defaultValue) {
-            final String ret = Strings.substringAfter(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringAfter(str, delimiterOfExclusiveBeginIndex), defaultValue);
         }
 
         /**
@@ -30192,9 +29068,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterOrElse(final String str, final char delimiterOfExclusiveBeginIndex, final String defaultValue) {
-            final String ret = Strings.substringAfter(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringAfter(str, delimiterOfExclusiveBeginIndex), defaultValue);
         }
 
         /**
@@ -30225,9 +29099,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterLastOrElse(final String str, final String delimiterOfExclusiveBeginIndex, final String defaultValue) {
-            final String ret = Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex), defaultValue);
         }
 
         /**
@@ -30255,9 +29127,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterLastOrElse(final String str, final char delimiterOfExclusiveBeginIndex, final String defaultValue) {
-            final String ret = Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex), defaultValue);
         }
 
         /**
@@ -30287,9 +29157,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeOrElse(final String str, final String delimiterOfExclusiveEndIndex, final String defaultValue) {
-            final String ret = Strings.substringBefore(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringBefore(str, delimiterOfExclusiveEndIndex), defaultValue);
         }
 
         /**
@@ -30316,9 +29184,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeOrElse(final String str, final char delimiterOfExclusiveEndIndex, final String defaultValue) {
-            final String ret = Strings.substringBefore(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringBefore(str, delimiterOfExclusiveEndIndex), defaultValue);
         }
 
         /**
@@ -30348,9 +29214,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeLastOrElse(final String str, final String delimiterOfExclusiveEndIndex, final String defaultValue) {
-            final String ret = Strings.substringBeforeLast(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringBeforeLast(str, delimiterOfExclusiveEndIndex), defaultValue);
         }
 
         /**
@@ -30378,9 +29242,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeLastOrElse(final String str, final char delimiterOfExclusiveEndIndex, final String defaultValue) {
-            final String ret = Strings.substringBeforeLast(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? defaultValue : ret;
+            return substringOrDefault(Strings.substringBeforeLast(str, delimiterOfExclusiveEndIndex), defaultValue);
         }
 
         /**
@@ -30407,9 +29269,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterOrElseItself(final String str, final char delimiterOfExclusiveBeginIndex) {
-            final String ret = Strings.substringAfter(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? str : ret;
+            return substringAfterOrElse(str, delimiterOfExclusiveBeginIndex, str);
         }
 
         /**
@@ -30436,9 +29296,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterOrElseItself(final String str, final String delimiterOfExclusiveBeginIndex) {
-            final String ret = Strings.substringAfter(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? str : ret;
+            return substringAfterOrElse(str, delimiterOfExclusiveBeginIndex, str);
         }
 
         /**
@@ -30471,9 +29329,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterOrElseItself(final String str, final String delimiterOfExclusiveBeginIndex, final int exclusiveEndIndex) {
-            final String ret = Strings.substringAfter(str, delimiterOfExclusiveBeginIndex, exclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringOrDefault(Strings.substringAfter(str, delimiterOfExclusiveBeginIndex, exclusiveEndIndex), str);
         }
 
         /**
@@ -30500,9 +29356,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterLastOrElseItself(final String str, final char delimiterOfExclusiveBeginIndex) {
-            final String ret = Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? str : ret;
+            return substringAfterLastOrElse(str, delimiterOfExclusiveBeginIndex, str);
         }
 
         /**
@@ -30532,9 +29386,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterLastOrElseItself(final String str, final String delimiterOfExclusiveBeginIndex) {
-            final String ret = Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex);
-
-            return ret == null ? str : ret;
+            return substringAfterLastOrElse(str, delimiterOfExclusiveBeginIndex, str);
         }
 
         /**
@@ -30566,9 +29418,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringAfterLastOrElseItself(final String str, final String delimiterOfExclusiveBeginIndex, final int exclusiveEndIndex) {
-            final String ret = Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex, exclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringOrDefault(Strings.substringAfterLast(str, delimiterOfExclusiveBeginIndex, exclusiveEndIndex), str);
         }
 
         /**
@@ -30595,9 +29445,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeOrElseItself(final String str, final char delimiterOfExclusiveEndIndex) {
-            final String ret = Strings.substringBefore(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringBeforeOrElse(str, delimiterOfExclusiveEndIndex, str);
         }
 
         /**
@@ -30627,9 +29475,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeOrElseItself(final String str, final String delimiterOfExclusiveEndIndex) {
-            final String ret = Strings.substringBefore(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringBeforeOrElse(str, delimiterOfExclusiveEndIndex, str);
         }
 
         /**
@@ -30666,9 +29512,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeOrElseItself(final String str, final int inclusiveBeginIndex, final String delimiterOfExclusiveEndIndex) {
-            final String ret = Strings.substringBefore(str, inclusiveBeginIndex, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringOrDefault(Strings.substringBefore(str, inclusiveBeginIndex, delimiterOfExclusiveEndIndex), str);
         }
 
         /**
@@ -30695,9 +29539,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeLastOrElseItself(final String str, final char delimiterOfExclusiveEndIndex) {
-            final String ret = Strings.substringBeforeLast(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringBeforeLastOrElse(str, delimiterOfExclusiveEndIndex, str);
         }
 
         /**
@@ -30724,9 +29566,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeLastOrElseItself(final String str, final String delimiterOfExclusiveEndIndex) {
-            final String ret = Strings.substringBeforeLast(str, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringBeforeLastOrElse(str, delimiterOfExclusiveEndIndex, str);
         }
 
         /**
@@ -30760,9 +29600,7 @@ public final class Strings {
         @Beta
         @MayReturnNull
         public static String substringBeforeLastOrElseItself(final String str, final int inclusiveBeginIndex, final String delimiterOfExclusiveEndIndex) {
-            final String ret = Strings.substringBeforeLast(str, inclusiveBeginIndex, delimiterOfExclusiveEndIndex);
-
-            return ret == null ? str : ret;
+            return substringOrDefault(Strings.substringBeforeLast(str, inclusiveBeginIndex, delimiterOfExclusiveEndIndex), str);
         }
 
         /**
@@ -31166,8 +30004,6 @@ public final class Strings {
         @Beta
         public static Optional<String> substringBetween(final String str, final int exclusiveBeginIndex, final IntUnaryOperator functionOfExclusiveEndIndex)
                 throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfExclusiveEndIndex, cs.functionOfExclusiveEndIndex);
-
             return Optional.ofNullable(Strings.substringBetween(str, exclusiveBeginIndex, functionOfExclusiveEndIndex));
         }
 
@@ -31210,8 +30046,6 @@ public final class Strings {
         @Beta
         public static Optional<String> substringBetween(final String str, final IntUnaryOperator functionOfExclusiveBeginIndex, final int exclusiveEndIndex)
                 throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfExclusiveBeginIndex, cs.functionOfExclusiveBeginIndex);
-
             return Optional.ofNullable(Strings.substringBetween(str, functionOfExclusiveBeginIndex, exclusiveEndIndex));
         }
 
@@ -31249,8 +30083,6 @@ public final class Strings {
         @Beta
         public static Optional<String> substringBetween(final String str, final String delimiterOfExclusiveBeginIndex,
                 final IntUnaryOperator functionOfExclusiveEndIndex) throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfExclusiveEndIndex, cs.functionOfExclusiveEndIndex);
-
             return Optional.ofNullable(Strings.substringBetween(str, delimiterOfExclusiveBeginIndex, functionOfExclusiveEndIndex));
         }
 
@@ -31289,8 +30121,6 @@ public final class Strings {
         @Beta
         public static Optional<String> substringBetween(final String str, final IntUnaryOperator functionOfExclusiveBeginIndex,
                 final String delimiterOfExclusiveEndIndex) throws IllegalArgumentException {
-            N.checkArgNotNull(functionOfExclusiveBeginIndex, cs.functionOfExclusiveBeginIndex);
-
             return Optional.ofNullable(Strings.substringBetween(str, functionOfExclusiveBeginIndex, delimiterOfExclusiveEndIndex));
         }
 
@@ -31393,8 +30223,8 @@ public final class Strings {
     /**
      * Controls how begin and end delimiters are paired when they nest.
      *
-     * <p>Every mode returns the text between delimiters; they differ only in how an occurrence
-     * nested inside another is treated. Accepted by every {@code substringsBetween} and {@code substringIndicesBetween}
+     * <p>The modes select which pairs delimit a substring or an index range. They differ in how they
+     * treat nested delimiters. Accepted by every {@code substringsBetween} and {@code substringIndicesBetween}
      * overload that declares a {@code DelimiterMatchMode} parameter (char and String delimiters; the String form
      * also has a {@code fromIndex}/{@code toIndex}/{@code maxCount} range overload), for example
      * {@link #substringsBetween(String, String, String, DelimiterMatchMode)}.</p>
@@ -31447,8 +30277,8 @@ public final class Strings {
          * }</pre>
          * <p>
          * In the first example the {@code '['} at index 1 is never closed, so {@code "c"} is the outermost
-         * <i>match</i> even though it is not at nesting depth zero. Every mode reports only closed pairs, so an
-         * unmatched begin delimiter never appears in a result; if depth relative to unmatched delimiters matters,
+         * <i>match</i> even though it is not at nesting depth zero. Every mode reports only closed pairs.
+         * If depth relative to unmatched delimiters matters,
          * compare the returned {@link IndexRange}s with the positions of the begin delimiters in the input.
          * </p>
          */
@@ -31466,15 +30296,17 @@ public final class Strings {
      */
     public record DisplayWidthPolicy(int ambiguousWidth, int emojiWidth) {
 
-        /** Default policy: ambiguous characters are narrow and emoji occupy two columns. */
+        /** The default policy counts ambiguous characters as one column and emoji as two. */
         public static final DisplayWidthPolicy DEFAULT = new DisplayWidthPolicy(1, 2);
 
-        /** Common CJK-terminal policy: ambiguous characters and emoji both occupy two columns. */
+        /** This common CJK terminal policy counts ambiguous characters and emoji as two columns each. */
         public static final DisplayWidthPolicy CJK = new DisplayWidthPolicy(2, 2);
 
         /**
          * Creates a display-width policy.
          *
+         * @param ambiguousWidth columns per East Asian Width {@code A} character
+         * @param emojiWidth columns per emoji presentation character or promoted sequence
          * @throws IllegalArgumentException if either width is not {@code 1} or {@code 2}
          */
         public DisplayWidthPolicy {

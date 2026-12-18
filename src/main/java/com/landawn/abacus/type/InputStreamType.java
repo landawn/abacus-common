@@ -21,8 +21,6 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PushbackInputStream;
-import java.io.Reader;
-import java.io.Writer;
 import java.nio.charset.Charset;
 import java.sql.Blob;
 import java.sql.CallableStatement;
@@ -38,16 +36,15 @@ import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Charsets;
-import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.Objectory;
+import com.landawn.abacus.util.InternalUtil;
 
 /**
  * Type handler for {@link java.io.InputStream} and its subclasses.
  * This class provides serialization, deserialization, and database access for {@code InputStream} instances.
  * Streams are serialized by reading all of their bytes and decoding them as a UTF-8 string;
  * {@link AsciiStreamType} and {@link ClobAsciiStreamType} specialize text conversion to US-ASCII.
- * The stream content is consumed during serialization, but the stream is not closed.
+ * Serialization consumes input up to the first end of stream and leaves the stream open.
  * Arbitrary binary input is not guaranteed to survive UTF-8 decoding and re-encoding; use a
  * {@code byte[]} type when a lossless binary string conversion is required.
  */
@@ -101,17 +98,10 @@ public class InputStreamType extends AbstractType<InputStream> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     InputStreamType(final Class<InputStream> targetClass) throws IllegalArgumentException {
-        super(resolveTypeName(targetClass));
+        super(Utils.resourceTypeName(targetClass));
 
         typeClass = targetClass;
         charset = Charsets.UTF_8;
-    }
-
-    // Fix (review 2026-11-26): an anonymous subclass has an empty simple name, which gave this handler an empty name();
-    // fall back to the class name, as ReaderType does.
-    private static String resolveTypeName(final Class<InputStream> targetClass) {
-        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
-        return simpleName.isEmpty() ? ClassUtil.getCanonicalClassName(targetClass) : simpleName;
     }
 
     /**
@@ -174,7 +164,14 @@ public class InputStreamType extends AbstractType<InputStream> {
     @MayReturnNull
     @Override
     public InputStream valueOf(final String str) throws UnsupportedOperationException {
-        return str == null ? null : wrap(str.getBytes(charset)); // NOSONAR
+        if (str == null) {
+            return null;
+        }
+        if (!isWrappable()) {
+            throw unsupportedStreamClass();
+        }
+
+        return wrap(str.getBytes(charset));
     }
 
     /**
@@ -208,16 +205,21 @@ public class InputStreamType extends AbstractType<InputStream> {
             return new PushbackInputStream(opened);
         }
 
-        try (InputStream source = opened) {
+        Throwable failure = null;
+
+        try {
             // A JDBC driver can supply an arbitrary stream class. Do not copy content into an unrelated target;
             // reject it while still closing the stream acquired for this failed conversion.
             if (!isWrappable()) {
                 throw unsupportedStreamClass();
             }
 
-            return new ByteArrayInputStream(IOUtil.readAllBytes(source));
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
+            return new ByteArrayInputStream(IOUtil.readAllBytes(opened));
+        } catch (final Throwable e) {
+            failure = e;
+            throw e;
+        } finally {
+            Utils.JdbcSource.closeAfterCopy(opened, failure);
         }
     }
 
@@ -233,18 +235,7 @@ public class InputStreamType extends AbstractType<InputStream> {
      * @throws UnsupportedOperationException if the handled stream class cannot be constructed from content
      */
     private InputStream wrap(final byte[] bytes) throws UnsupportedOperationException {
-        // In particular, decoder constructors cannot reconstruct already decoded stringOf output.
-        if (!isWrappable()) {
-            throw unsupportedStreamClass();
-        } else if (typeClass == (Class<?>) InputStream.class || typeClass == (Class<?>) ByteArrayInputStream.class) {
-            return new ByteArrayInputStream(bytes);
-        } else if (typeClass == (Class<?>) BufferedInputStream.class || typeClass == (Class<?>) FilterInputStream.class) {
-            return new BufferedInputStream(new ByteArrayInputStream(bytes));
-        } else if (typeClass == (Class<?>) DataInputStream.class) {
-            return new DataInputStream(new ByteArrayInputStream(bytes));
-        } else {
-            return new PushbackInputStream(new ByteArrayInputStream(bytes));
-        }
+        return asHandledClass(new ByteArrayInputStream(bytes));
     }
 
     /**
@@ -262,7 +253,8 @@ public class InputStreamType extends AbstractType<InputStream> {
      * stream is read.
      * All other objects are first converted to a string and then to a stream via {@link #valueOf(String)}; a
      * {@link java.io.Reader} (consumed but not closed) or a {@link java.sql.Clob} (read and then released) is read to its end
-     * that way, after the handled class has been checked.
+     * that way, after the handled class has been checked. An unsupported target is rejected
+     * before reading a JDBC value such as {@link java.sql.SQLXML}.
      *
      * @param obj the object to convert; may be {@code null}
      * @return an {@link InputStream} representation of the object, or {@code null} if {@code obj} is {@code null};
@@ -298,7 +290,7 @@ public class InputStreamType extends AbstractType<InputStream> {
                 throw new UncheckedSQLException(e);
             }
 
-            return opened == null ? null : asHandledClass(opened);
+            return asHandledClass(opened);
         } else if (obj instanceof byte[] bytes) {
             // The string route would render the array as its list text ("[1, 2, 3]").
             return wrap(bytes);
@@ -311,9 +303,8 @@ public class InputStreamType extends AbstractType<InputStream> {
 
             return wrap(IOUtil.readAllBytes(inputStream));
         } else {
-            // A Reader or a Clob is read to its end by stringOf (a Clob is also released): reject an unsupported target first,
-            // as for a stream above.
-            if ((obj instanceof java.io.Reader || obj instanceof java.sql.Clob) && !isWrappable()) {
+            // A text conversion can consume the reader or a one-shot JDBC value.
+            if (!isWrappable() && (obj instanceof java.io.Reader || Utils.isJdbcTextSource(obj))) {
                 throw unsupportedStreamClass();
             }
 
@@ -429,11 +420,6 @@ public class InputStreamType extends AbstractType<InputStream> {
      * If the target is a {@link java.io.Writer}, the stream is copied directly using character encoding;
      * otherwise the stream is decoded and appended in bounded chunks.
      * Note that this operation consumes the stream.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the {@link Appendable} to write to
      * @param x the {@link InputStream} to read from; may be {@code null}
@@ -441,15 +427,6 @@ public class InputStreamType extends AbstractType<InputStream> {
      * @throws IOException if appending to the destination fails, or reading and decoding {@code x} fails while copying directly to a
      *         {@code Writer}
      * @throws UncheckedIOException if reading and decoding non-null {@code x} fails when {@code appendable} is not a {@code Writer}
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final InputStream x) throws NullPointerException, IOException, UncheckedIOException {
@@ -458,62 +435,19 @@ public class InputStreamType extends AbstractType<InputStream> {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            if (appendable instanceof Writer writer) {
-                IOUtil.write(IOUtil.newInputStreamReader(x, charset), writer);
-            } else {
-                final Reader reader = IOUtil.newInputStreamReader(x, charset);
-                final char[] buf = Objectory.createCharArrayBuffer();
-
-                try {
-                    while (true) {
-                        final int count;
-
-                        try {
-                            count = IOUtil.read(reader, buf, 0, buf.length);
-                        } catch (final IOException e) {
-                            throw new UncheckedIOException(e);
-                        }
-
-                        if (count <= 0) {
-                            break;
-                        }
-
-                        if (appendable instanceof StringBuilder sb) {
-                            sb.append(buf, 0, count);
-                        } else if (appendable instanceof StringBuffer sbuf) {
-                            sbuf.append(buf, 0, count);
-                        } else {
-                            // Bug fix: hand a custom Appendable its own copy. CharBuffer.wrap exposed the pooled buffer, which
-                            // is refilled by the next read and recycled afterwards, so an Appendable that keeps the
-                            // CharSequence instead of copying it saw its text overwritten.
-                            appendable.append(new String(buf, 0, count));
-                        }
-                    }
-                } finally {
-                    Objectory.recycle(buf);
-                }
-            }
+            ReaderType.appendContent(appendable, InternalUtil.decodingReader(x, charset));
         }
     }
 
     /**
      * Writes the string content of an {@link InputStream} to a {@link CharacterWriter}.
      * The built-in handler fully consumes the stream using a bounded character buffer.
-     * Subclasses inheriting this method retain their {@link #stringOf(InputStream)} conversion,
+     * Custom subclasses retain their {@link #stringOf(InputStream)} conversion,
      * including any custom consumption behavior, before its returned text is escaped; nothing is written before that
      * conversion returns, and a {@code null} result is written as the unquoted {@code null} literal.
      * If {@code config} specifies a string quotation character, the output is quoted.
      * The built-in path writes content as it is read and does not close the stream. If reading fails part way,
      * the opening quotation and the content read before the failure have already been written, so the output is incomplete.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x the {@link InputStream} to write; may be {@code null}
@@ -530,7 +464,8 @@ public class InputStreamType extends AbstractType<InputStream> {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            if (getClass() != InputStreamType.class && getClass() != BinaryStreamType.class && getClass() != BlobInputStreamType.class) {
+            final boolean ascii = getClass() == AsciiStreamType.class || getClass() == ClobAsciiStreamType.class;
+            if (!ascii && getClass() != InputStreamType.class && getClass() != BinaryStreamType.class && getClass() != BlobInputStreamType.class) {
                 // Streaming the raw bytes would bypass a subclass's stringOf conversion and its
                 // consumption/failure contract. Retain config reads around that callback as well:
                 // a custom conversion may change the quotation used for its returned content.
@@ -561,52 +496,7 @@ public class InputStreamType extends AbstractType<InputStream> {
             }
 
             final char quotation = config == null ? 0 : config.getStringQuotation();
-            final Reader reader = IOUtil.newInputStreamReader(x, charset);
-            final char[] buf = Objectory.createCharArrayBuffer();
-
-            try {
-                if (quotation != 0) {
-                    writer.write(quotation);
-                }
-
-                // A high surrogate ending one chunk is held back and written with the next chunk. Writers escape a
-                // surrogate they see unpaired, so splitting a pair across two writes would change its spelling
-                // (two escaped halves instead of the character) depending on where the chunk boundary falls.
-                int carried = 0;
-
-                while (true) {
-                    final int count;
-                    try {
-                        count = IOUtil.read(reader, buf, carried, buf.length - carried);
-                    } catch (final IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-
-                    if (count <= 0) {
-                        if (carried > 0) {
-                            // A lone trailing high surrogate is escaped exactly as it was when the whole value was written at once.
-                            Utils.writeStringContent(writer, buf, 0, carried, quotation);
-                        }
-
-                        break;
-                    }
-
-                    final int available = carried + count;
-                    carried = available > 0 && Character.isHighSurrogate(buf[available - 1]) ? 1 : 0;
-
-                    Utils.writeStringContent(writer, buf, 0, available - carried, quotation);
-
-                    if (carried > 0) {
-                        buf[0] = buf[available - 1];
-                    }
-                }
-
-                if (quotation != 0) {
-                    writer.write(quotation);
-                }
-            } finally {
-                Objectory.recycle(buf);
-            }
+            ReaderType.serializeContent(writer, InternalUtil.decodingReader(x, charset), quotation, !ascii);
         }
     }
 }

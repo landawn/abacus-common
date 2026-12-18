@@ -18,14 +18,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
@@ -610,56 +605,10 @@ public class Builder<T> {
         return new DatasetBuilder(value);
     }
 
-    @SuppressWarnings("rawtypes")
-    private static final Map<Class<?>, Function<Object, Builder>> creatorMap = N.newHashMap(20);
-
-    static {
-        initCreatorMap();
-    }
-
-    @SuppressWarnings("rawtypes")
-    private static void initCreatorMap() {
-        creatorMap.put(BooleanList.class, val -> Builder.of((BooleanList) val));
-        creatorMap.put(CharList.class, val -> Builder.of((CharList) val));
-        creatorMap.put(ByteList.class, val -> Builder.of((ByteList) val));
-        creatorMap.put(ShortList.class, val -> Builder.of((ShortList) val));
-        creatorMap.put(IntList.class, val -> Builder.of((IntList) val));
-        creatorMap.put(LongList.class, val -> Builder.of((LongList) val));
-        creatorMap.put(FloatList.class, val -> Builder.of((FloatList) val));
-        creatorMap.put(DoubleList.class, val -> Builder.of((DoubleList) val));
-
-        // The eight primitive-list entries above are NOT optional: PrimitiveList does not implement
-        // java.util.List, so the instanceof chain in of(Object) has no branch for them and dropping an entry
-        // would silently downgrade of(Object) to a plain Builder for that type.
-        //
-        // Keys are matched against val.getClass(), so only concrete classes can ever hit this lookup -
-        // an interface key would be dead weight. For the collection types below the lookup is only a fast
-        // path: anything not listed still reaches the right builder through the instanceof chain in
-        // of(Object), at a slightly higher cost.
-        creatorMap.put(ArrayList.class, val -> Builder.of((List) val));
-        creatorMap.put(LinkedList.class, val -> Builder.of((List) val));
-
-        creatorMap.put(HashSet.class, val -> Builder.of((Collection) val));
-        creatorMap.put(LinkedHashSet.class, val -> Builder.of((Collection) val));
-
-        creatorMap.put(HashMap.class, val -> Builder.of((Map) val));
-        creatorMap.put(LinkedHashMap.class, val -> Builder.of((Map) val));
-        creatorMap.put(TreeMap.class, val -> Builder.of((Map) val));
-
-        creatorMap.put(Multiset.class, val -> Builder.of((Multiset) val));
-
-        creatorMap.put(Multimap.class, val -> Builder.of((Multimap) val));
-        creatorMap.put(ListMultimap.class, val -> Builder.of((Multimap) val));
-        creatorMap.put(SetMultimap.class, val -> Builder.of((Multimap) val));
-
-        creatorMap.put(RowDataset.class, val -> Builder.of((Dataset) val));
-    }
-
     /**
-     * Creates a Builder for the given value. This method automatically selects the most appropriate
-     * specialized builder based on the runtime type of the value. If the value is a known collection
-     * type (List, Set, Map, etc.), a specialized builder is returned. Otherwise, a generic Builder
-     * is returned.
+     * Wraps the original value. Even when its declared type is {@code Object}, a list, multiset,
+     * collection, map, multimap, dataset or one of the eight primitive lists gets its specialized
+     * builder. Other values get a plain {@code Builder}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -682,40 +631,31 @@ public class Builder<T> {
      * @return an appropriate {@code Builder} instance for the given value; never {@code null}
      * @throws IllegalArgumentException if the specified {@code value} is {@code null}.
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Builder<T> of(final T value) throws IllegalArgumentException {
         N.checkArgNotNull(value, cs.value);
 
-        final Function<Object, Builder> func = creatorMap.get(value.getClass());
+        // Each branch wraps the same T. Check lists and multisets before the broader Collection case.
+        final Builder<?> result = switch (value) {
+            case List<?> list -> of(list);
+            case Multiset<?> multiset -> of(multiset);
+            case Collection<?> collection -> of(collection);
+            case Map<?, ?> map -> of(map);
+            case Multimap<?, ?, ?> multimap -> of(multimap);
+            case Dataset dataset -> of(dataset);
+            case BooleanList list -> of(list);
+            case CharList list -> of(list);
+            case ByteList list -> of(list);
+            case ShortList list -> of(list);
+            case IntList list -> of(list);
+            case LongList list -> of(list);
+            case FloatList list -> of(list);
+            case DoubleList list -> of(list);
+            default -> new Builder<>(value);
+        };
 
-        if (func != null) {
-            return func.apply(value);
-        }
-
-        Builder result = null;
-
-        if (value instanceof List) {
-            result = of((List) value);
-        } else if (value instanceof Multiset) {
-            result = of((Multiset) value);
-        } else if (value instanceof Collection) {
-            result = of((Collection) value);
-        } else if (value instanceof Map) {
-            result = of((Map) value);
-        } else if (value instanceof Multimap) {
-            result = of((Multimap) value);
-        } else if (value instanceof Dataset) {
-            result = of((Dataset) value);
-        } else {
-            result = new Builder<>(value);
-        }
-
-        return result;
+        return (Builder<T>) result;
     }
-
-    //    public static <T> Builder<T> get(final Supplier<T> supplier) {
-    //        return new Builder<>(supplier.get());
-    //    }
 
     /**
      * Returns the wrapped value held by this builder.
@@ -2570,9 +2510,7 @@ public class Builder<T> {
          */
         @Override
         public ListBuilder<T, L> addAll(final Collection<? extends T> c) {
-            if (N.notEmpty(c)) {
-                val.addAll(c);
-            }
+            super.addAll(c);
 
             return this;
         }
@@ -2595,9 +2533,7 @@ public class Builder<T> {
         @SafeVarargs
         @Override
         public final ListBuilder<T, L> addAll(final T... a) {
-            if (N.notEmpty(a)) {
-                val.addAll(Arrays.asList(a));
-            }
+            super.addAll(a);
 
             return this;
         }
@@ -2626,8 +2562,7 @@ public class Builder<T> {
          */
         @Override
         public ListBuilder<T, L> remove(final Object e) {
-            //noinspection SuspiciousMethodCalls
-            val.remove(e);
+            super.remove(e);
 
             return this;
         }
@@ -2649,10 +2584,7 @@ public class Builder<T> {
          */
         @Override
         public ListBuilder<T, L> removeAll(final Collection<?> c) {
-            if (N.notEmpty(c)) {
-                //noinspection SuspiciousMethodCalls
-                val.removeAll(c);
-            }
+            super.removeAll(c);
 
             return this;
         }
@@ -2675,9 +2607,7 @@ public class Builder<T> {
         @SafeVarargs
         @Override
         public final ListBuilder<T, L> removeAll(final T... a) {
-            if (N.notEmpty(a)) {
-                val.removeAll(Arrays.asList(a));
-            }
+            super.removeAll(a);
 
             return this;
         }
@@ -2865,7 +2795,26 @@ public class Builder<T> {
          */
         public CollectionBuilder<T, C> addAll(final Collection<? extends T> c) {
             if (N.notEmpty(c)) {
-                val.addAll(c);
+                if (val.getClass() == ArrayList.class) {
+                    N.appendToArrayList((ArrayList<T>) val, c);
+                    return this;
+                }
+
+                final Collection<? extends T> source = N.occurrenceSource(c);
+                if (N.isStandardHashSet(val) && source instanceof Multiset<? extends T> counts && counts.hasStableEntries()) {
+                    counts.forEach((element, copies) -> {
+                        // Skip a run only after a duplicate. User-defined keys may observe every hash or comparison.
+                        for (int i = 0; i < copies; i++) {
+                            if (!val.add(element) && N.isBuiltinScalar(element)) {
+                                break;
+                            }
+                        }
+                    });
+                } else if (N.isStandardHashSet(val) && N.isCopiesList(source) && N.isBuiltinScalar(((List<?>) source).getFirst())) {
+                    val.add(((List<? extends T>) source).getFirst());
+                } else {
+                    val.addAll(c);
+                }
             }
 
             return this;
@@ -2888,7 +2837,14 @@ public class Builder<T> {
         @SuppressWarnings("unchecked")
         public CollectionBuilder<T, C> addAll(final T... a) {
             if (N.notEmpty(a)) {
-                val.addAll(Arrays.asList(a));
+                // Only the exact ArrayList copies a borrowed array without exposing it to user code.
+                if (val instanceof List) {
+                    final List<T> list = (List<T>) val;
+
+                    val.addAll(CommonUtil.insertionSource(list, a));
+                } else {
+                    val.addAll(Arrays.asList(a));
+                }
             }
 
             return this;
@@ -2935,8 +2891,16 @@ public class Builder<T> {
          */
         public CollectionBuilder<T, C> removeAll(final Collection<?> c) {
             if (N.notEmpty(c)) {
-                //noinspection SuspiciousMethodCalls
-                val.removeAll(c);
+                // A larger HashSet already removes the smaller argument by key.
+                final boolean removeByKey = N.isStandardHashSet(val) && (InternalUtil.isIndexReadable(c) || c.getClass() == LinkedList.class)
+                        && val.size() > c.size();
+                final Predicate<Object> indexed = removeByKey ? null : N.indexedRemoval(val, c);
+                if (indexed != null) {
+                    val.removeIf(indexed);
+                } else {
+                    //noinspection SuspiciousMethodCalls
+                    val.removeAll(c);
+                }
             }
 
             return this;
@@ -2960,7 +2924,7 @@ public class Builder<T> {
         @SuppressWarnings("unchecked")
         public CollectionBuilder<T, C> removeAll(final T... a) {
             if (N.notEmpty(a)) {
-                val.removeAll(Arrays.asList(a));
+                removeAll(Arrays.asList(a));
             }
 
             return this;
@@ -3296,7 +3260,7 @@ public class Builder<T> {
          * Copies all of the mappings from the specified map to this map.
          * The effect of this call is equivalent to that of calling {@code put(k, v)}
          * on this map once for each mapping from key {@code k} to value {@code v} in the
-         * specified map. Does nothing if the specified map is {@code null} or empty.
+         * specified map. Does nothing if the specified map is {@code null}, empty or the wrapped map itself.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3312,7 +3276,8 @@ public class Builder<T> {
          * @return this builder instance
          */
         public MapBuilder<K, V, M> putAll(final Map<? extends K, ? extends V> m) {
-            if (N.notEmpty(m)) {
+            // Copying an access-ordered LinkedHashMap onto itself changes its iteration order during traversal.
+            if (m != val && N.notEmpty(m)) {
                 val.putAll(m);
             }
 
@@ -3349,7 +3314,9 @@ public class Builder<T> {
         /**
          * Associates the value produced by the supplier with the specified key in this map
          * if the key is not already associated with a value or is associated with {@code null}.
-         * The supplier is only invoked if the value needs to be added.
+         * The supplier runs only when an initial lookup returns {@code null}. The result is inserted
+         * with {@link Map#putIfAbsent(Object, Object)}, preserving any non-null value installed while
+         * the supplier was running. Computation and insertion are separate operations.
          *
          * <p>Here, absent means the key is not found in this map or is mapped to {@code null}.</p>
          *
@@ -3378,10 +3345,8 @@ public class Builder<T> {
         public MapBuilder<K, V, M> putIfAbsentBySupplier(final K key, final Supplier<? extends V> supplier) throws IllegalArgumentException {
             N.checkArgNotNull(supplier, cs.supplier);
 
-            final V v = val.get(key);
-
-            if (v == null) {
-                val.put(key, supplier.get());
+            if (val.get(key) == null) {
+                val.putIfAbsent(key, supplier.get());
             }
 
             return this;
@@ -3411,10 +3376,9 @@ public class Builder<T> {
         /**
          * Removes all mappings for the specified keys from this map if they are present.
          * <p>
-         * This is equivalent to calling {@link Map#remove(Object)} for each key in the
-         * provided collection, but with the added convenience of method chaining.
-         * If the collection is empty or {@code null}, no changes are made to the map.
          * The keys are captured before removal, so the collection may be a live view backed by this map.
+         * Each key in a {@link Multiset} or {@link java.util.Collections#nCopies(int, Object)} list
+         * needs only one removal, regardless of its count. A null or empty collection leaves the map unchanged.</p>
          *
          * <p><b>Cardinality note:</b> this method accepts a collection of keys and removes each
          * corresponding map entry. By contrast, {@link MultimapBuilder#removeAll(Object)} accepts
@@ -3435,11 +3399,15 @@ public class Builder<T> {
          */
         public MapBuilder<K, V, M> removeAll(final Collection<?> keysToRemove) {
             if (N.notEmpty(keysToRemove)) {
-                // A key or value view of this map changes as entries are removed.
-                // Multiset.toArray() expands every occurrence, which can OOM or throw on huge counts.
-                final Object[] keys = keysToRemove instanceof Multiset<?> multiset ? multiset.elementSet().toArray() : keysToRemove.toArray();
-
-                for (final Object k : keys) {
+                if (keysToRemove instanceof List<?> keys && InternalUtil.isJdkImmutableList(keys)) {
+                    for (final Object key : keys) {
+                        //noinspection SuspiciousMethodCalls
+                        val.remove(key);
+                    }
+                    return this;
+                }
+                // Snapshot live views without expanding repeated keys before mutating the map.
+                for (final Object k : N.setElements(keysToRemove).toArray()) {
                     //noinspection SuspiciousMethodCalls
                     val.remove(k);
                 }
@@ -6113,14 +6081,14 @@ public class Builder<T> {
         }
 
         /**
-         * Compares two objects for equality using {@link N#equals(Object, Object)}.
+         * Compares two objects for equality using {@link N#equals(Object, Object) N.equals(Object, Object)}.
          * If the result of this equivalence chain has not already been determined
          * to be {@code false}, this method checks if the two objects are equal.
          *
          * <p>This method handles {@code null} values gracefully, considering two null
          * values as equal.</p>
          *
-         * <p>Arrays are compared <b>by identity</b>, matching {@link N#equals(Object, Object)}: two distinct
+         * <p>Arrays are compared <b>by identity</b>, matching {@link N#equals(Object, Object) N.equals(Object, Object)}: two distinct
          * arrays with equal contents are <i>not</i> equal here. Use
          * {@link #equals(Object, Object, BiPredicate)} with, for example, {@code N::deepEquals} to compare array
          * contents. This is consistent with {@link HashCodeBuilder#hash(Object)}, which also hashes arrays by
@@ -6159,9 +6127,11 @@ public class Builder<T> {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Builder
-         *     .equals(str1, str2, (a, b) -> a == null ? b == null : a.equalsIgnoreCase(b))
-         *     .result();
+         * String left = "Gold";
+         * String right = "gold";
+         * boolean equal = Builder
+         *         .equals(left, right, (a, b) -> a == null ? b == null : a.equalsIgnoreCase(b))
+         *         .result();   // true
          * }</pre>
          *
          * @param <T> the type of objects being compared
@@ -6524,7 +6494,7 @@ public class Builder<T> {
      * </ul>
      *
      * <p><b>Arrays</b> are hashed by identity, because {@link #hash(Object)} delegates to
-     * {@link N#hashCode(Object)}. Use {@link #hash(Object, ToIntFunction)} with, for example,
+     * {@link N#hashCode(Object) N.hashCode(Object)}. Use {@link #hash(Object, ToIntFunction)} with, for example,
      * {@code Arrays::hashCode} to hash an array by content.</p>
      *
      * <p><strong>Thread Safety:</strong> This class is not thread-safe and should
@@ -6551,7 +6521,7 @@ public class Builder<T> {
 
         /**
          * Adds the hash code of the specified object to the running hash code.
-         * The object's hash code is computed using {@link N#hashCode(Object)},
+         * The object's hash code is computed using {@link N#hashCode(Object) N.hashCode(Object)},
          * which handles {@code null} values gracefully (returning 0 for null).
          *
          * <p>The hash code is updated using the formula:
@@ -6559,7 +6529,7 @@ public class Builder<T> {
          * first value in a chain contributes its own hash unchanged. See the class javadoc for what that
          * implies.</p>
          *
-         * <p>An array argument is hashed <b>by identity</b>, matching {@link N#hashCode(Object)}. To hash one by
+         * <p>An array argument is hashed <b>by identity</b>, matching {@link N#hashCode(Object) N.hashCode(Object)}. To hash one by
          * content, use {@link #hash(Object, ToIntFunction)} with {@code Arrays::hashCode} (or
          * {@code Arrays::deepHashCode} for a nested array).</p>
          *
@@ -6797,13 +6767,11 @@ public class Builder<T> {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * @Override
-         * public int hashCode() {
-         *     return Builder
-         *         .hash(field1)
-         *         .hash(field2)
-         *         .hash(field3)
-         *         .result();
+         * record Key(String owner, int id) {
+         *     @Override
+         *     public int hashCode() {
+         *         return Builder.hash(owner).hash(id).result();
+         *     }
          * }
          * }</pre>
          *

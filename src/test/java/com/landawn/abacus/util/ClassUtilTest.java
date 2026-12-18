@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.Serializable;
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Constructor;
@@ -40,9 +41,45 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.annotation.DiffIgnore;
 import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.annotation.Record;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.function.Predicate;
 
 public class ClassUtilTest extends TestBase {
+
+    private static boolean componentInitialized;
+
+    static class ArrayComponent {
+        static {
+            componentInitialized = true;
+        }
+    }
+
+    @Test
+    void arrayLookupDoesNotInitializeNestedComponentOrSuppressLaterInitialization() {
+        final String name = ArrayComponent.class.getCanonicalName();
+        assertEquals(ArrayComponent[][].class, ClassUtil.forName(name + "[][]"));
+        assertFalse(componentInitialized);
+        assertEquals(ArrayComponent.class, ClassUtil.forName(name));
+        assertTrue(componentInitialized);
+    }
+
+    @Test
+    void arrayLookupRecognizesAliasesAndRejectsInvalidDimensions() {
+        assertEquals(java.sql.Date[][].class, ClassUtil.forName("Date[][]"));
+        assertEquals(java.util.Date[].class, ClassUtil.forName("JUDate[]"));
+        assertEquals(java.util.Optional[][].class, ClassUtil.forName("JdkOptional[][]"));
+        assertEquals(Map.Entry[][].class, ClassUtil.forName("Map.Entry[][]"));
+        assertEquals(int[][][][].class, ClassUtil.forName("[[[[I"));
+        assertEquals("[".repeat(255) + "I", ClassUtil.forName("int" + "[]".repeat(255)).getName());
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.forName("int" + "[]".repeat(256)));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.forName("String[]x[]"));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.forName("[I[]"));
+    }
+
+    @Test
+    void formattingKeepsJavaLangInsideUnicodePackageNames() {
+        assertEquals("πjava.lang.String", ClassUtil.formatParameterizedTypeName("πjava.lang.String"));
+    }
 
     @Test
     public void testGetDeclaredMethodCaseInsensitiveWithNullParameterTypes() throws Exception {
@@ -951,6 +988,33 @@ public class ClassUtilTest extends TestBase {
     }
 
     @Test
+    void formattingOpenDeclarationsDoesNotRegisterTypeVariablesAsGlobalAliases() throws Exception {
+        class GenericScope<ClassUtilElement extends Number> {
+            List<ClassUtilElement> elements;
+
+            void setValues(Map<String, List<? super ClassUtilElement>[]> values) {
+            }
+        }
+
+        assertEquals("List<ClassUtilElement>", ClassUtil.getParameterizedTypeNameByField(GenericScope.class.getDeclaredField("elements")));
+        assertEquals("Map<String, List<? super ClassUtilElement>[]>",
+                ClassUtil.getParameterizedTypeNameByMethod(GenericScope.class.getDeclaredMethod("setValues", Map.class)));
+        assertNull(TypeFactory.getTypeIfPresent("ClassUtilElement"));
+        assertNull(TypeFactory.getTypeIfPresent("List<ClassUtilElement>"));
+    }
+
+    @Test
+    void formattingOpenDeclarationsDistinguishesVariablesFromBuiltInTypeNames() throws Exception {
+        class GenericScope<Date extends CharSequence> {
+            Map<Date, java.util.Optional<java.util.Date>>[] values;
+            Date key;
+        }
+
+        assertEquals("Map<Date, JdkOptional<JUDate>>[]", ClassUtil.getParameterizedTypeNameByField(GenericScope.class.getDeclaredField("values")));
+        assertEquals("CharSequence", ClassUtil.getParameterizedTypeNameByField(GenericScope.class.getDeclaredField("key")));
+    }
+
+    @Test
     public void test_getParameterizedTypeNameByMethod() throws Exception {
         class TestClass {
             void setNames(List<String> names) {
@@ -1674,6 +1738,24 @@ public class ClassUtilTest extends TestBase {
     }
 
     @Test
+    public void wrapPrimitiveReflectsScalarBoxingAndPreservesArrayTypes() {
+        final Class<Integer> boxed = ClassUtil.wrapPrimitive(int.class);
+        assertEquals(Integer.class, boxed);
+        for (final Class<?> primitive : new Class<?>[] { boolean.class, char.class, byte.class, short.class, int.class, long.class, float.class,
+                double.class }) {
+            final Class<?> wrapper = ClassUtil.wrap(primitive);
+            assertEquals(wrapper, ClassUtil.wrapPrimitive(primitive));
+            assertEquals(wrapper, ClassUtil.wrapPrimitive(wrapper));
+            assertEquals(primitive.arrayType(), ClassUtil.wrapPrimitive(primitive.arrayType()));
+            assertEquals(wrapper.arrayType(), ClassUtil.wrapPrimitive(wrapper.arrayType()));
+        }
+        assertEquals(int[][].class, ClassUtil.wrapPrimitive(int[][].class));
+        assertEquals(void.class, ClassUtil.wrapPrimitive(void.class));
+        assertEquals(Object.class, ClassUtil.wrapPrimitive(Object.class));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.wrapPrimitive(null));
+    }
+
+    @Test
     public void test_wrap() {
         assertEquals(Integer.class, ClassUtil.wrap(int.class));
         assertEquals(Boolean.class, ClassUtil.wrap(boolean.class));
@@ -1855,6 +1937,24 @@ public class ClassUtilTest extends TestBase {
         assertNotEquals(nullMask, nullMask2);
 
         assertEquals("NULL", nullMask.toString());
+    }
+
+    @Test
+    void initializingCommonUtilDoesNotStartClassUtil() throws Exception {
+        // ClassUtil initializes its BiMap via CommonUtil. Forcing the reverse dependency in a two-thread
+        // test can deadlock the JVM, so detect ClassUtil's first initializer in a fresh loader instead.
+        try (URLClassLoader isolated = new URLClassLoader(isolatedClassPath(), ClassLoader.getPlatformClassLoader()) {
+            @Override
+            protected Class<?> findClass(final String name) throws ClassNotFoundException {
+                if (name.equals(ClassUtil.SentinelClass.class.getName())) {
+                    throw new AssertionError("CommonUtil must be able to initialize independently of ClassUtil");
+                }
+                return super.findClass(name);
+            }
+        }) {
+            final Class<?> common = Class.forName(CommonUtil.class.getName(), true, isolated);
+            assertEquals(isolated, common.getClassLoader());
+        }
     }
 
     @Test
@@ -2156,10 +2256,79 @@ public class ClassUtilTest extends TestBase {
         assertTrue(classes.stream().noneMatch(cls -> cls.getName().endsWith("package-info")), "package-info must not be reported as a class");
     }
 
+    private static URLClassLoader isolatedDiscoveryLoader(final Path... roots) throws IOException {
+        return new URLClassLoader(isolatedClassPath(roots), ClassLoader.getPlatformClassLoader());
+    }
+
+    private static URL[] isolatedClassPath(final Path... roots) throws IOException {
+        // Discovery always uses ClassUtil's own loader, including the isolated copy loaded here.
+        final List<URL> urls = new ArrayList<>();
+        for (final Path root : roots) {
+            urls.add(root.toUri().toURL());
+        }
+
+        urls.add(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation());
+        for (final String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
+            if (!entry.isEmpty()) {
+                urls.add(new File(entry).toURI().toURL());
+            }
+        }
+
+        return urls.toArray(URL[]::new);
+    }
+
+    @Test
+    void packageDiscoveryTestsEachVisibleClassOnceAcrossDirectoriesAndArchives(@TempDir final Path root) throws Exception {
+        final Path built = root.resolve("built");
+        final Path first = root.resolve("first");
+        final Path second = root.resolve("second");
+        final String pkg = "overlapprobe/child/";
+        final Path source = root.resolve("Shared.java");
+        Files.writeString(source, "package overlapprobe.child; class Shared {} class Second {} class Archived {}");
+        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none", "-d", built.toString(), source.toString()));
+
+        final Path archive = root.resolve("third.jar");
+        try (java.util.jar.JarOutputStream jar = new java.util.jar.JarOutputStream(Files.newOutputStream(archive))) {
+            for (final String folder : List.of("overlapprobe/", pkg)) {
+                jar.putNextEntry(new java.util.jar.JarEntry(folder));
+                jar.closeEntry();
+            }
+
+            for (final String name : List.of("Shared", "Second", "Archived")) {
+                final String entry = pkg + name + ".class";
+                jar.putNextEntry(new java.util.jar.JarEntry(entry));
+                Files.copy(built.resolve(entry), jar);
+                jar.closeEntry();
+            }
+        }
+
+        // Each root contributes one new class in addition to any duplicates.
+        Files.createDirectories(first.resolve(pkg));
+        Files.createDirectories(second.resolve(pkg));
+        Files.copy(built.resolve(pkg + "Shared.class"), first.resolve(pkg + "Shared.class"));
+        Files.copy(built.resolve(pkg + "Shared.class"), second.resolve(pkg + "Shared.class"));
+        Files.copy(built.resolve(pkg + "Second.class"), second.resolve(pkg + "Second.class"));
+
+        try (URLClassLoader loader = isolatedDiscoveryLoader(first, second, archive)) {
+            final Class<?> isolated = Class.forName(ClassUtil.class.getName(), true, loader);
+            final Method all = isolated.getMethod("findClassesInPackage", String.class, boolean.class, boolean.class);
+            final Method selected = isolated.getMethod("findClassesInPackage", String.class, boolean.class, boolean.class, java.util.function.Predicate.class);
+            final List<Class<?>> expected = List.of(loader.loadClass("overlapprobe.child.Shared"), loader.loadClass("overlapprobe.child.Second"),
+                    loader.loadClass("overlapprobe.child.Archived"));
+            final List<Class<?>> calls = new ArrayList<>();
+            final java.util.function.Predicate<Class<?>> acceptLast = cls -> {
+                calls.add(cls);
+                return cls == expected.getLast();
+            };
+
+            assertEquals(expected, all.invoke(null, "overlapprobe.child", false, false));
+            assertEquals(List.of(expected.getLast()), selected.invoke(null, "overlapprobe", true, true, acceptLast));
+            assertEquals(expected, calls, "Rejected classes must also reach the predicate just once");
+        }
+    }
+
     @Test
     public void testFindClassesInPackageRecursiveIgnoresDottedDirectoriesAndPackageInfo() throws Exception {
-        // findClassesInPackage scans what ClassUtil's own loader sees, so the directory under test is put on the
-        // class path of an isolated loader that holds its own copy of ClassUtil.
         final Path root = Files.createTempDirectory("classutil-scan");
         final Path pkg = root.resolve("zzscan/pkg");
         Files.createDirectories(pkg.resolve("v1.2"));
@@ -2172,17 +2341,7 @@ public class ClassUtilTest extends TestBase {
                     .run(null, null, null, "-d", root.toString(), pkg.resolve("package-info.java").toString(), pkg.resolve("sub/Keep.java").toString()));
             assertTrue(Files.exists(pkg.resolve("package-info.class")));
 
-            final List<URL> urls = new ArrayList<>();
-            urls.add(root.toUri().toURL());
-            urls.add(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation());
-
-            for (final String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
-                if (!entry.isEmpty()) {
-                    urls.add(new File(entry).toURI().toURL());
-                }
-            }
-
-            try (URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader())) {
+            try (URLClassLoader loader = isolatedDiscoveryLoader(root)) {
                 final Class<?> isolatedClassUtil = Class.forName(ClassUtil.class.getName(), true, loader);
                 final Method find = isolatedClassUtil.getMethod("findClassesInPackage", String.class, boolean.class, boolean.class);
 
@@ -2232,19 +2391,7 @@ public class ClassUtilTest extends TestBase {
         assertTrue(Files.exists(pkg.resolve("Outer$Inner.class")));
         Files.delete(pkg.resolve("Missing.class"));
 
-        // findClassesInPackage scans what ClassUtil's own loader sees, so the directory under test is put on the
-        // class path of an isolated loader that holds its own copy of ClassUtil.
-        final List<URL> urls = new ArrayList<>();
-        urls.add(root.toUri().toURL());
-        urls.add(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation());
-
-        for (final String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
-            if (!entry.isEmpty()) {
-                urls.add(new File(entry).toURI().toURL());
-            }
-        }
-
-        try (URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader())) {
+        try (URLClassLoader loader = isolatedDiscoveryLoader(root)) {
             final Class<?> isolatedClassUtil = Class.forName(ClassUtil.class.getName(), true, loader);
             final Method find = isolatedClassUtil.getMethod("findClassesInPackage", String.class, boolean.class, boolean.class);
 
@@ -2277,10 +2424,9 @@ public class ClassUtilTest extends TestBase {
     // ---- deep review 2026-11-02 G028 end ----
 
     // ---- deep review 2026-11-02b G028 begin ----
-    // G028-01: a class-path JAR whose file extension is not lower-case (".JAR", ".Jar") is served by the class loader
-    // but was skipped by the scan, which silently returned no classes for its packages.
+    // A classpath archive can have any extension. Class loaders identify it by the resource protocol.
     @Test
-    public void testFindClassesInPackage_scansJarWithUpperCaseExtension_r116(@org.junit.jupiter.api.io.TempDir final Path tempDir) throws Exception {
+    public void scansClasspathArchivesRegardlessOfFileExtension(@TempDir final Path tempDir) throws Exception {
         final Path root = tempDir.toAbsolutePath();
         final Path classes = Files.createDirectories(root.resolve("compiled"));
         final Path pkg = Files.createDirectories(classes.resolve("g028jarcase"));
@@ -2288,7 +2434,7 @@ public class ClassUtilTest extends TestBase {
         assertEquals(0,
                 ToolProvider.getSystemJavaCompiler().run(null, null, null, "-proc:none", "-d", classes.toString(), pkg.resolve("Keep.java").toString()));
 
-        for (final String archiveName : new String[] { "lower.jar", "UPPER.JAR", "Mixed.Jar" }) {
+        for (final String archiveName : new String[] { "lower.jar", "UPPER.JAR", "Mixed.Jar", "library.zip", "extensionless" }) {
             final Path archive = root.resolve(archiveName);
 
             try (java.util.jar.JarOutputStream jar = new java.util.jar.JarOutputStream(Files.newOutputStream(archive))) {
@@ -2299,19 +2445,7 @@ public class ClassUtilTest extends TestBase {
                 jar.closeEntry();
             }
 
-            // findClassesInPackage scans what ClassUtil's own loader sees, so the archive under test is put on the
-            // class path of an isolated loader that holds its own copy of ClassUtil.
-            final List<URL> urls = new ArrayList<>();
-            urls.add(archive.toUri().toURL());
-            urls.add(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation());
-
-            for (final String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
-                if (!entry.isEmpty()) {
-                    urls.add(new File(entry).toURI().toURL());
-                }
-            }
-
-            try (URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader())) {
+            try (URLClassLoader loader = isolatedDiscoveryLoader(archive)) {
                 assertEquals("jar", loader.getResource("g028jarcase/").getProtocol(), archiveName);
                 assertEquals("g028jarcase.Keep", Class.forName("g028jarcase.Keep", false, loader).getName(), archiveName);
 
@@ -2319,7 +2453,6 @@ public class ClassUtilTest extends TestBase {
                 final Method find = isolatedClassUtil.getMethod("findClassesInPackage", String.class, boolean.class, boolean.class);
 
                 for (final boolean recursive : new boolean[] { false, true }) {
-                    // Before the fix: [] for UPPER.JAR and Mixed.Jar (only "*.jar" archives were opened).
                     final List<?> found = (List<?>) find.invoke(null, "g028jarcase", recursive, false);
                     assertEquals(1, found.size(), archiveName + ": " + found);
                     assertEquals("g028jarcase.Keep", ((Class<?>) found.get(0)).getName(), archiveName);
@@ -2519,16 +2652,7 @@ public class ClassUtilTest extends TestBase {
                 jos.closeEntry();
             }
 
-            final List<URL> urls = new ArrayList<>();
-            urls.add(jarPath.toUri().toURL());
-            urls.add(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation());
-            for (final String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
-                if (!entry.isEmpty()) {
-                    urls.add(new File(entry).toURI().toURL());
-                }
-            }
-
-            try (URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader())) {
+            try (URLClassLoader loader = isolatedDiscoveryLoader(jarPath)) {
                 final Class<?> isolatedClassUtil = Class.forName(ClassUtil.class.getName(), true, loader);
                 final Method find = isolatedClassUtil.getMethod("findClassesInPackage", String.class, boolean.class, boolean.class);
                 final List<?> found = (List<?>) find.invoke(null, "zzscan.pkg", true, false);

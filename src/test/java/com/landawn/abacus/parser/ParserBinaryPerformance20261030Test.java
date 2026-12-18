@@ -58,7 +58,8 @@ class ParserBinaryPerformance20261030Test extends TestBase {
             assertTrue(((Collection<?>) field(parser, "kryoPool")).isEmpty());
             assertTrue(((Map<?, ?>) field(parser, "xPool")).isEmpty(), "Ownership must not retain a discarded Kryo and its failed source graph");
             assertEquals("next", parser.deepCopy("next"));
-            assertEquals(1, ((Map<?, ?>) field(parser, "xPool")).size());
+            assertEquals(1, ((List<?>) field(parser, "kryoPool")).size());
+            assertTrue(((Map<?, ?>) field(parser, "xPool")).isEmpty(), "Idle instances must have no active borrower");
         }
     }
 
@@ -102,7 +103,18 @@ class ParserBinaryPerformance20261030Test extends TestBase {
         assertNotSame(source, shallow);
         assertSame(source, shallow.next);
         assertSame(firstKryo, ((List<?>) field(parser, "kryoPool")).getFirst());
-        assertEquals(1, ((Map<?, ?>) field(parser, "xPool")).size());
+        final Map<?, ?> borrowed = (Map<?, ?>) field(parser, "xPool");
+        assertTrue(borrowed.isEmpty());
+        final Kryo active = parser.createKryo();
+        try {
+            assertSame(firstKryo, active);
+            assertSame(active, borrowed.get(active));
+            assertTrue(((List<?>) field(parser, "kryoPool")).isEmpty());
+        } finally {
+            parser.recycle(active);
+        }
+        assertTrue(borrowed.isEmpty());
+        assertSame(active, ((List<?>) field(parser, "kryoPool")).getFirst());
     }
 
     @Test

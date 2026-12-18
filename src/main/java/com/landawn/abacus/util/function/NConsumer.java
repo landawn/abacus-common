@@ -39,7 +39,7 @@ import com.landawn.abacus.util.cs;
  * printAll.accept("Hello", "World", "!");
  *
  * NConsumer<Integer> sumAndPrint = args -> {
- *     int sum = 0;
+ *     long sum = 0;
  *     for (Integer n : args) {
  *         sum += n;
  *     }

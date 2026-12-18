@@ -18,11 +18,30 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.Writer;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.MalformedInputException;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -33,11 +52,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
@@ -75,7 +97,31 @@ import com.landawn.abacus.type.Type;
  * <p>This is a final utility class and cannot be instantiated. All methods are static.
  * When auto-refresh is enabled for a loaded resource, a single shared background scheduler
  * polls registered files once per second and reloads any file whose last-modified timestamp
- * has advanced.</p>
+ * has advanced. A failed reload leaves the last successful values in place. Delays between
+ * attempts on the same modification time double from one second up to five minutes. A newer
+ * timestamp is eligible on the next poll.</p>
+ *
+ * <p>Loads and XML conversion leave caller-supplied readers and streams open. The first end
+ * of input marks the document boundary. A zero count on a positive-length bulk read
+ * is retried once. Two consecutive zero counts cause an I/O failure
+ * so that a stalled source cannot be mistaken for a complete configuration.</p>
+ *
+ * <p>When storing XML with type information, direct values of {@link java.util.Date}, the three JDBC
+ * date and time classes, {@link java.util.GregorianCalendar}, {@link Instant}, {@link OffsetDateTime}
+ * and {@link ZonedDateTime} retain their fractional seconds. The full range of {@code Instant} is
+ * supported. Zoned date-times retain their zone IDs.
+ * Gregorian calendars store the instant in UTC and do not preserve the calendar settings.
+ * Without type information these values use whole-second text. A type attribute alone cannot
+ * reconstruct classes without a parsing handler. For example, an unregistered {@link java.time.Year}
+ * loads as its text.</p>
+ *
+ * <p>XML loading strips leading and trailing whitespace. To retain a typed {@link Character}
+ * that would be stripped, the writer emits its decimal code (for example {@code 32} for space
+ * and {@code 09} for tab). Strings and untyped values keep their literal text.</p>
+ *
+ * <p>Store operations leave caller-supplied destinations open. With a directly supplied
+ * {@link java.io.PrintWriter} or {@link java.io.PrintStream}, a set error flag, including one
+ * set before the call, causes {@link UncheckedIOException} when the output is checked.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -94,76 +140,28 @@ import com.landawn.abacus.type.Type;
 @SuppressWarnings("java:S1192")
 public final class PropertiesUtil {
 
-    private static final Logger logger = LoggerFactory.getLogger(PropertiesUtil.class);
-
-    private static final String CVS_NAME = ".cvs";
-
-    private static final String SVN_NAME = ".svn";
-
-    private static final String GIT_NAME = ".git";
-
-    private static final List<String> COMMON_CONFIG_PATH = new ArrayList<>();
-
-    static {
-        COMMON_CONFIG_PATH.add("./config");
-        COMMON_CONFIG_PATH.add("./conf");
-        COMMON_CONFIG_PATH.add("./classes");
-        COMMON_CONFIG_PATH.add("./classes/config");
-        COMMON_CONFIG_PATH.add("./classes/conf");
-        COMMON_CONFIG_PATH.add("./target/classes/config");
-        COMMON_CONFIG_PATH.add("./target/classes/conf");
-        COMMON_CONFIG_PATH.add("./build/classes/config");
-        COMMON_CONFIG_PATH.add("./build/classes/conf");
-        COMMON_CONFIG_PATH.add("./bin/classes/config");
-        COMMON_CONFIG_PATH.add("./bin/classes/conf");
-        COMMON_CONFIG_PATH.add("./target/classes");
-        COMMON_CONFIG_PATH.add("./build/classes");
-        COMMON_CONFIG_PATH.add("./bin/classes");
-        COMMON_CONFIG_PATH.add("./../config");
-        COMMON_CONFIG_PATH.add("./../conf");
-        COMMON_CONFIG_PATH.add("./../classes");
-        COMMON_CONFIG_PATH.add("./../classes/config");
-        COMMON_CONFIG_PATH.add("./../classes/conf");
-        COMMON_CONFIG_PATH.add("./../target/classes/config");
-        COMMON_CONFIG_PATH.add("./../target/classes/conf");
-        COMMON_CONFIG_PATH.add("./../build/classes/config");
-        COMMON_CONFIG_PATH.add("./../build/classes/conf");
-        COMMON_CONFIG_PATH.add("./../bin/classes/config");
-        COMMON_CONFIG_PATH.add("./../bin/classes/conf");
-        COMMON_CONFIG_PATH.add("./../target/classes");
-        COMMON_CONFIG_PATH.add("./../build/classes");
-        COMMON_CONFIG_PATH.add("./../bin/classes");
-
-        COMMON_CONFIG_PATH.add("./resources/config");
-        COMMON_CONFIG_PATH.add("./resources/conf");
-        COMMON_CONFIG_PATH.add("./resources");
-        COMMON_CONFIG_PATH.add("./../resources/config");
-        COMMON_CONFIG_PATH.add("./../resources/conf");
-        COMMON_CONFIG_PATH.add("./../resources");
+    // Plain Reader and InputStream loads do not need a logging backend.
+    private static final class Logging {
+        static final Logger LOGGER = LoggerFactory.getLogger(PropertiesUtil.class);
     }
-
-    private static final int MAX_CONFIG_FILE_PATH_POOL_SIZE = 4096;
-
-    private static final Map<String, String> configFilePathPool = new ConcurrentHashMap<>();
 
     private static final String TYPE = "type";
 
     /** Value of the {@link #TYPE} attribute marking an element as a nested {@code Properties}. */
     private static final String PROPERTIES_TYPE_ATTR = "Properties";
 
-    private static final XmlSerConfig xsc = XmlSerConfig.create()
-            .setTagByPropertyName(true)
-            .setWriteTypeInfo(false)
-            .setDateTimeFormat(DateTimeFormat.ISO_8601_DATE_TIME)
-            .setExclusion(Exclusion.NONE)
-            .setIgnoredPropNames((Map<Class<?>, Set<String>>) null);
+    private static final String GENERATED_PROPERTIES_TYPE = Properties.class.getCanonicalName() + "<java.lang.String, java.lang.Object>";
 
-    private static final ScheduledExecutorService scheduledExecutor;
+    // The scheduler installs a JVM shutdown hook. Create it only after a
+    // successful auto-refresh registration needs to schedule the first poll.
+    private static final class RefreshScheduler {
+        static final ScheduledExecutorService EXECUTOR;
 
-    static {
-        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1);
-        executor.setRemoveOnCancelPolicy(true);
-        scheduledExecutor = MoreExecutors.getExitingScheduledExecutorService(executor);
+        static {
+            final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, task -> MoreExecutors.newThread("abacus-properties-refresh", task));
+            executor.setRemoveOnCancelPolicy(true);
+            EXECUTOR = MoreExecutors.getExitingScheduledExecutorService(executor);
+        }
     }
 
     /** Poll period of the auto-refresh task, in milliseconds. */
@@ -172,62 +170,51 @@ public final class PropertiesUtil {
     /** Upper bound on the back-off applied after repeated reload failures, in milliseconds. */
     private static final long MAX_REFRESH_BACKOFF_MILLIS = 5 * 60 * 1000L;
 
-    private static final Map<Resource, Properties<String, ?>> registeredAutoRefreshProperties = new ConcurrentHashMap<>(256);
-
-    /** Guards {@link #refreshTaskFuture}; never held while a reload is in progress. */
-    private static final Object refreshTaskLock = new Object();
-
-    /**
-     * The scheduled poll, or {@code null} while nothing is registered.
-     *
-     * <p>The task used to be scheduled unconditionally from a static initializer, so merely calling any
-     * method on this class - {@code load(InputStream)}, say, which has nothing to do with auto-refresh -
-     * started a thread that woke once a second for the life of the JVM. It is now started on the first
-     * registration and cancelled again when the last resource is unregistered.</p>
-     */
+    // Only lifecycle transitions use the registry lock. XML setters and file I/O can be slow,
+    // can load other resources, and can even stop their own registration.
+    private static final Map<Resource, Registration> registrations = new ConcurrentHashMap<>();
+    private static final Map<Thread, Registration> waitingFor = new IdentityHashMap<>(2);
     private static ScheduledFuture<?> refreshTaskFuture;
 
-    private static final Runnable refreshTask = () -> {
-        synchronized (registeredAutoRefreshProperties) {
-            for (final Map.Entry<Resource, Properties<String, ?>> entry : registeredAutoRefreshProperties.entrySet()) {
-                // Per-entry containment. scheduleWithFixedDelay cancels the task for good - silently - if its
-                // body ever throws, and refreshTaskFuture stays non-null so it is never rescheduled; one
-                // resource raising something refreshIfNeeded does not catch (it only guards the reload, and
-                // only against Exception) would therefore stop auto-refresh for EVERY registered resource,
-                // permanently. Containing it here also stops one bad resource from skipping the rest of the
-                // loop on this pass.
+    private static final class Registration {
+        final Resource resource;
+        final CompletableFuture<Properties<String, ?>> initial = new CompletableFuture<>();
+        Thread loader = Thread.currentThread(); // Guarded by registrations. Cleared as soon as the read finishes.
+
+        Registration(final Resource resource) {
+            this.resource = resource;
+        }
+    }
+
+    private static void refreshRegistrations() {
+        for (final Registration registration : registrations.values()) {
+            try {
+                // Skip registrations whose initial load is still in progress or completed exceptionally;
+                // calling getNow(null) on a failed initial future throws CompletionException and would
+                // log a spurious auto-refresh error for a resource that was never registered.
+                if (!registration.initial.isDone() || registration.initial.isCompletedExceptionally()) {
+                    continue;
+                }
+
+                final Properties<String, ?> properties = registration.initial.getNow(null);
+                if (properties != null) {
+                    refreshIfNeeded(registration, properties);
+                }
+            } catch (final Throwable failure) { // NOSONAR - an escaped failure disables all future polls.
                 try {
-                    refreshIfNeeded(entry.getKey(), entry.getValue());
-                } catch (final Throwable e) { // NOSONAR - deliberately broad: the poll must survive anything.
-                    logger.error(e, "Failed to auto-refresh properties from resource: {}", entry.getKey());
+                    Logging.LOGGER.error(failure, "Failed to auto-refresh properties from resource: {}", registration.resource);
+                } catch (final Throwable ignored) { // NOSONAR - an exception's own diagnostic methods can also fail.
+                    // Keep polling the other resources.
                 }
             }
         }
-    };
+    }
 
-    /**
-     * Reloads {@code properties} from {@code resource} if the backing file changed since the last
-     * successful load and the failure back-off (if any) has elapsed.
-     *
-     * <p>The last <i>observed</i> modification time and the last <i>attempt</i> are tracked separately.
-     * Previously the modification time was recorded only on success, so a file that could not be parsed
-     * was re-read - and logged at {@code error} - on every poll, once a second, forever. Recording it on
-     * failure too would have been wrong in the other direction: a reload that fails because the file is
-     * mid-rewrite must still be retried once that same content settles. Tracking both lets a failing
-     * resource back off exponentially while any genuinely new modification resets the back-off and is
-     * retried at once.</p>
-     *
-     * @param resource the registered resource to check
-     * @param properties the live instance to refresh in place
-     */
-    @SuppressWarnings({ "unchecked" })
-    private static void refreshIfNeeded(final Resource resource, final Properties<String, ?> properties) {
+    /** The shared scheduler serializes reloads. The registration identity is rechecked before publication. */
+    @SuppressWarnings("unchecked")
+    private static <V> void refreshIfNeeded(final Registration registration, final Properties<String, V> properties) {
+        final Resource resource = registration.resource;
         final File file = resource.getFile();
-
-        if (file == null) {
-            return;
-        }
-
         final long lastModified = file.lastModified();
 
         if (lastModified <= resource.getLastLoadTime()) {
@@ -239,45 +226,105 @@ public final class PropertiesUtil {
             return;
         }
 
-        if (logger.isDebugEnabled()) {
-            logger.debug("Start to refresh properties with the updated file: {}; propertyCount={}", file.getAbsolutePath(), properties.size());
-        }
+        try {
+            final Properties<String, V> loaded = (Properties<String, V>) readResource(resource);
+            // A fresh base Properties has no other owner. A subclass can retain its backing
+            // map or use a custom implementation, so take the same detached copy as before.
+            final Map<String, V> replacement = loaded.getClass() == Properties.class ? loaded.values : new LinkedHashMap<>(loaded.values);
 
-        try (InputStream is = IOUtil.newFileInputStream(file)) {
-            if (resource.getType() == ResourceType.PROPERTIES) {
-                replaceContents(load(is), (Properties<String, String>) properties);
-            } else {
-                replaceContents(loadFromXml(is, (Class<Properties<String, Object>>) properties.getClass()), (Properties<String, Object>) properties);
+            synchronized (registrations) {
+                // An unregister followed by a new load can reuse the same key while the file is being parsed.
+                if (registrations.get(resource) == registration) {
+                    properties.reset(replacement);
+                    resource.setLastLoadTime(lastModified);
+                    resource.recordRefreshSuccess();
+                }
             }
-
-            resource.setLastLoadTime(lastModified);
-            resource.recordRefreshSuccess();
-        } catch (final Exception e) {
-            final long backoffMillis = resource.recordRefreshFailure(lastModified, MAX_REFRESH_BACKOFF_MILLIS);
-
-            logger.error(e, "Failed to refresh properties from file: {}; propertyCount={}; next retry in {} ms", file.getAbsolutePath(), properties.size(),
-                    backoffMillis);
-        }
-
-        if (logger.isDebugEnabled()) {
-            logger.debug("End to refresh properties with the updated file: {}; propertyCount={}", file.getAbsolutePath(), properties.size());
+        } catch (final Throwable e) { // NOSONAR - the scheduler isolates every failed reload.
+            // A custom property map may throw an Error directly from put(). Apply
+            // the same back-off as for a failure wrapped by a reflective setter.
+            final long delay = resource.recordRefreshFailure(lastModified, MAX_REFRESH_BACKOFF_MILLIS);
+            Logging.LOGGER.error(e, "Failed to refresh properties from file: {}. Next retry in {} ms", file.getAbsolutePath(), delay);
         }
     }
 
-    /**
-     * Registers {@code properties} for auto-refresh, starting the shared poll task if it is not already
-     * running. The caller must hold the {@code registeredAutoRefreshProperties} monitor.
-     *
-     * @param resource the resource descriptor to register
-     * @param properties the instance to refresh in place
-     */
-    private static void registerForAutoRefresh(final Resource resource, final Properties<String, ?> properties) {
-        registeredAutoRefreshProperties.put(resource, properties);
+    @SuppressWarnings("unchecked")
+    private static Properties<String, ?> readResource(final Resource resource) {
+        try (InputStream input = IOUtil.newFileInputStream(resource.getFile())) {
+            return resource.getType() == ResourceType.PROPERTIES ? load(input) : loadFromXml(input, (Class<Properties<String, Object>>) resource.targetClass);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
 
-        synchronized (refreshTaskLock) {
-            if (refreshTaskFuture == null) {
-                refreshTaskFuture = scheduledExecutor.scheduleWithFixedDelay(refreshTask, REFRESH_PERIOD_MILLIS, REFRESH_PERIOD_MILLIS, TimeUnit.MILLISECONDS);
+    @SuppressWarnings("unchecked")
+    private static <T extends Properties<String, ?>> T loadRegistered(final Resource resource) {
+        final Thread caller = Thread.currentThread();
+        final Registration registration;
+        final boolean first;
+
+        synchronized (registrations) {
+            final Registration existing = registrations.get(resource);
+            first = existing == null;
+
+            if (first) {
+                registration = new Registration(resource);
+                registrations.put(resource, registration);
+            } else if (existing.loader == null) {
+                return (T) existing.initial.join(); // Already complete, including when the file is temporarily missing.
+            } else {
+                // A setter may request another pending file. Follow the waiting threads while
+                // holding the registry lock to catch direct recursion and cross-thread cycles.
+                for (Registration dependency = existing; dependency != null && dependency.loader != null; dependency = waitingFor.get(dependency.loader)) {
+                    if (dependency.loader == caller) {
+                        throw new IllegalStateException("Circular auto-refresh dependency on " + resource.getFile());
+                    }
+                }
+
+                registration = existing;
+                waitingFor.put(caller, existing);
             }
+        }
+
+        if (!first) {
+            try {
+                return (T) registration.initial.join();
+            } catch (final CompletionException e) {
+                throw ExceptionUtil.toRuntimeException(e.getCause(), false, true);
+            } finally {
+                synchronized (registrations) {
+                    waitingFor.remove(caller);
+                }
+            }
+        }
+
+        try {
+            // Sample before reading so a change during parsing remains visible to the next poll.
+            final long modified = resource.getFile().lastModified();
+            final T loaded = (T) readResource(resource);
+            resource.setLastLoadTime(modified);
+
+            synchronized (registrations) {
+                if (registrations.get(resource) == registration && refreshTaskFuture == null) {
+                    refreshTaskFuture = RefreshScheduler.EXECUTOR.scheduleWithFixedDelay(PropertiesUtil::refreshRegistrations, REFRESH_PERIOD_MILLIS,
+                            REFRESH_PERIOD_MILLIS, TimeUnit.MILLISECONDS);
+                }
+
+                registration.loader = null;
+                registration.initial.complete(loaded);
+            }
+            return loaded;
+        } catch (final Throwable failure) {
+            synchronized (registrations) {
+                registrations.remove(resource, registration);
+                registration.loader = null;
+                // Wrap unconditionally in a fresh CompletionException: CompletableFuture.join() rethrows a
+                // CompletionException unwrapped, so if failure is itself a CompletionException (especially one
+                // with a null cause), waiting callers unwrapping e.getCause() above would lose it or fail.
+                registration.initial.completeExceptionally(new CompletionException(null, failure));
+                stopRefreshTaskIfIdle();
+            }
+            throw failure;
         }
     }
 
@@ -291,6 +338,10 @@ public final class PropertiesUtil {
      * redeploy, or that load configuration for short-lived components, should unregister when done. The
      * shared poll task is cancelled automatically once the last resource is unregistered; the scheduler's
      * idle daemon worker thread, once started, is not terminated.</p>
+     *
+     * <p>Stopping also removes pending registrations. A read already in progress may finish.
+     * Its initial caller can still receive the loaded object, but a stopped registration
+     * cannot publish a reload or start polling again.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -310,22 +361,12 @@ public final class PropertiesUtil {
         N.checkArgNotNull(source, cs.source);
 
         final String normalizedPath = normalizeFilePath(source).getPath();
-        boolean removed = false;
 
-        synchronized (registeredAutoRefreshProperties) {
-            final Iterator<Map.Entry<Resource, Properties<String, ?>>> iter = registeredAutoRefreshProperties.entrySet().iterator();
-
-            while (iter.hasNext()) {
-                if (normalizedPath.equals(iter.next().getKey().getFilePath())) {
-                    iter.remove();
-                    removed = true;
-                }
-            }
-
+        synchronized (registrations) {
+            final boolean removed = registrations.keySet().removeIf(resource -> normalizedPath.equals(resource.getFilePath()));
             stopRefreshTaskIfIdle();
+            return removed;
         }
-
-        return removed;
     }
 
     /**
@@ -337,13 +378,13 @@ public final class PropertiesUtil {
      * PropertiesUtil.stopAllAutoRefresh();   // e.g. from ServletContextListener#contextDestroyed
      * }</pre>
      *
-     * @return the number of registrations removed
+     * @return the number of registrations removed, including initial loads in progress
      * @see #stopAutoRefresh(File)
      */
     public static int stopAllAutoRefresh() {
-        synchronized (registeredAutoRefreshProperties) {
-            final int count = registeredAutoRefreshProperties.size();
-            registeredAutoRefreshProperties.clear();
+        synchronized (registrations) {
+            final int count = registrations.size();
+            registrations.clear();
             stopRefreshTaskIfIdle();
 
             return count;
@@ -352,15 +393,9 @@ public final class PropertiesUtil {
 
     /** Cancels the shared poll task once nothing is registered. The caller holds the registry monitor. */
     private static void stopRefreshTaskIfIdle() {
-        if (!registeredAutoRefreshProperties.isEmpty()) {
-            return;
-        }
-
-        synchronized (refreshTaskLock) {
-            if (refreshTaskFuture != null) {
-                refreshTaskFuture.cancel(false);
-                refreshTaskFuture = null;
-            }
+        if (registrations.isEmpty() && refreshTaskFuture != null) {
+            refreshTaskFuture.cancel(false);
+            refreshTaskFuture = null;
         }
     }
 
@@ -390,36 +425,26 @@ public final class PropertiesUtil {
      * @return a list of absolute paths to existing configuration directories
      */
     public static List<String> getCommonConfigPaths() {
-        String currentLocation = getCurrentSourceCodeLocation().getAbsolutePath();
+        final String currentLocation = getCurrentSourceCodeLocation().getAbsolutePath();
 
-        if (logger.isInfoEnabled()) {
-            logger.info("current source location: " + currentLocation);
-        }
-
-        if (!(currentLocation.endsWith("/") || currentLocation.endsWith("\\"))) {
-            currentLocation = currentLocation + File.separatorChar;
+        if (Logging.LOGGER.isInfoEnabled()) {
+            Logging.LOGGER.info("current source location: " + currentLocation);
         }
 
         final List<String> result = new ArrayList<>();
-        File file = null;
-
-        for (final String path : COMMON_CONFIG_PATH) {
-            file = new File(currentLocation + path);
-
-            if (file.exists() && file.isDirectory()) {
-                result.add(file.getAbsolutePath());
-            }
-        }
-
-        for (final String path : COMMON_CONFIG_PATH) {
-            file = new File(path);
-
-            if (file.exists() && file.isDirectory()) {
-                result.add(file.getAbsolutePath());
-            }
-        }
-
+        addConfigPaths(result, currentLocation);
+        addConfigPaths(result, null);
         return result;
+    }
+
+    private static void addConfigPaths(final List<String> result, final String root) {
+        for (final String path : ConfigSearch.COMMON_PATHS) {
+            final File file = new File(root, path);
+
+            if (file.isDirectory()) {
+                result.add(file.getAbsolutePath());
+            }
+        }
     }
 
     private static File getCurrentSourceCodeLocation() {
@@ -467,10 +492,10 @@ public final class PropertiesUtil {
      *         the original {@code file} otherwise
      * @throws IllegalArgumentException if {@code file} is {@code null}
      */
-    public static File formatPath(File file) throws IllegalArgumentException {
+    public static File formatPath(final File file) throws IllegalArgumentException {
         N.checkArgNotNull(file, cs.file);
 
-        if (!file.exists()) {
+        if (file.getPath().contains("%20") && !file.exists()) {
             final String formattedPath = file.getAbsolutePath().replace("%20", " ");
             final File formattedFile = new File(formattedPath); //NOSONAR
 
@@ -507,7 +532,7 @@ public final class PropertiesUtil {
      */
     @MayReturnNull
     public static File findDir(final String configDir) throws IllegalArgumentException {
-        return findFile(configDir, true, null);
+        return findFile(configDir, true);
     }
 
     /**
@@ -536,25 +561,16 @@ public final class PropertiesUtil {
      */
     @MayReturnNull
     public static File findFile(final String configFileName) throws IllegalArgumentException {
-        return findFile(configFileName, false, null);
+        return findFile(configFileName, false);
     }
 
-    /**
-     * Finds the file specified by the given configuration file name.
-     *
-     * @param configFileName The name of the configuration file to be searched.
-     * @param isDir Indicates whether the target is a directory.
-     * @param foundDir A set of directories that have already been searched.
-     * @return The found file as a File object, or {@code null} if the file is not found.
-     * @throws IllegalArgumentException if the target file name is empty or {@code null}.
-     */
-    private static File findFile(final String configFileName, final boolean isDir, Set<String> foundDir) throws IllegalArgumentException {
+    private static File findFile(final String configFileName, final boolean isDir) throws IllegalArgumentException {
         if (Strings.isEmpty(configFileName)) {
             throw new IllegalArgumentException("target file name cannot be empty or null: " + configFileName);
         }
 
-        if (logger.isInfoEnabled()) {
-            logger.info("start to find file " + configFileName);
+        if (Logging.LOGGER.isInfoEnabled()) {
+            Logging.LOGGER.info("start to find file " + configFileName);
         }
 
         // find out the configuration file
@@ -562,8 +578,8 @@ public final class PropertiesUtil {
 
         if (configurationFile.exists()) {
             if (configurationFile.isDirectory() == isDir) {
-                if (logger.isInfoEnabled()) {
-                    logger.info("Found configuration file: " + configurationFile.getAbsolutePath());
+                if (Logging.LOGGER.isInfoEnabled()) {
+                    Logging.LOGGER.info("Found configuration file: " + configurationFile.getAbsolutePath());
                 }
 
                 return configurationFile;
@@ -576,7 +592,7 @@ public final class PropertiesUtil {
         }
 
         final String cacheKey = (isDir ? "D:" : "F:") + configFileName;
-        final String cachedPath = configFilePathPool.get(cacheKey);
+        final String cachedPath = ConfigSearch.pathCache.get(cacheKey);
 
         if (cachedPath != null) {
             final File file = new File(cachedPath);
@@ -584,30 +600,17 @@ public final class PropertiesUtil {
             if (file.exists() && file.isDirectory() == isDir) {
                 return file;
             } else {
-                configFilePathPool.remove(cacheKey);
+                ConfigSearch.pathCache.remove(cacheKey, cachedPath);
             }
         }
 
-        String folderPrefix = null;
-        String simpleConfigFileName = normalizeSearchName(configFileName, isDir);
-
-        final int index = simpleConfigFileName.lastIndexOf(File.separatorChar);
-
-        if (index > -1) {
-            folderPrefix = normalizeFolderPrefix(simpleConfigFileName.substring(0, index));
-
-            simpleConfigFileName = simpleConfigFileName.substring(index + 1);
-        }
-
-        if (foundDir == null) {
-            foundDir = N.newHashSet();
-        }
+        final ConfigSearch search = new ConfigSearch(configFileName, isDir);
 
         for (final String configPath : getCommonConfigPaths()) {
-            configurationFile = findFileInDir(folderPrefix, simpleConfigFileName, new File(configPath), isDir, foundDir);
+            configurationFile = search.findIn(new File(configPath));
 
             if (configurationFile != null && configurationFile.exists()) {
-                cacheConfigFilePath(cacheKey, configurationFile.getAbsolutePath());
+                ConfigSearch.cachePath(cacheKey, configurationFile.getAbsolutePath());
 
                 return configurationFile;
             }
@@ -615,26 +618,20 @@ public final class PropertiesUtil {
 
         final File dir = new File(IOUtil.CURRENT_DIR);
 
-        if (logger.isInfoEnabled()) {
-            logger.info("start to find simplified file: '" + simpleConfigFileName + "' from source path: '" + dir.getAbsolutePath()
+        if (Logging.LOGGER.isInfoEnabled()) {
+            Logging.LOGGER.info("start to find simplified file: '" + search.name + "' from source path: '" + dir.getAbsolutePath()
                     + "'. current folder identified by './' is: '" + IOUtil.CURRENT_DIR + "'.");
         }
 
-        configurationFile = findFileInDir(folderPrefix, simpleConfigFileName, dir, isDir, foundDir);
+        configurationFile = search.findIn(dir);
 
         if (configurationFile != null && configurationFile.exists()) {
-            cacheConfigFilePath(cacheKey, configurationFile.getAbsolutePath());
+            ConfigSearch.cachePath(cacheKey, configurationFile.getAbsolutePath());
 
             return configurationFile;
         }
 
         return null;
-    }
-
-    private static void cacheConfigFilePath(final String cacheKey, final String path) {
-        if (configFilePathPool.size() < MAX_CONFIG_FILE_PATH_POOL_SIZE || configFilePathPool.containsKey(cacheKey)) {
-            configFilePathPool.put(cacheKey, path);
-        }
     }
 
     /**
@@ -694,8 +691,10 @@ public final class PropertiesUtil {
 
     /**
      * Finds a file or directory within a specified directory.
-     * The search is recursive and will search all subdirectories.
-     * Directories named .cvs, .svn, and .git are ignored during the search.
+     * Each directory's direct entries are checked before its subdirectories are searched
+     * in depth-first order. Directory aliases are followed once per canonical path.
+     * A directory named {@code .cvs}, {@code .svn} or {@code .git} may itself match a directory
+     * search. Its contents are skipped.
      * The file name can include a relative path which will be preserved during the search.
      * Existing directory names are matched literally, including any {@code %20} characters.
      * Name comparison is <b>case-insensitive on every platform</b>.
@@ -719,89 +718,140 @@ public final class PropertiesUtil {
             throw new IllegalArgumentException("target file name cannot be empty or null: " + configFileName);
         }
 
-        String folderPrefix = null;
-        String simpleConfigFileName = normalizeSearchName(configFileName, isDir);
-
-        final int index = simpleConfigFileName.lastIndexOf(File.separatorChar);
-
-        if (index > -1) {
-            folderPrefix = normalizeFolderPrefix(simpleConfigFileName.substring(0, index));
-
-            simpleConfigFileName = simpleConfigFileName.substring(index + 1);
-        }
-
-        return findFileInDir(folderPrefix, simpleConfigFileName, directory, isDir, null);
+        return directory == null ? null : new ConfigSearch(configFileName, isDir).findIn(directory);
     }
 
     /**
-     * Finds the file specified by the given configuration file name in the specified directory.
-     *
-     * @param folderPrefix The prefix of the folder where the search should start.
-     * @param configFileName The name of the configuration file to be searched.
-     * @param directory The directory in which to search for the file.
-     * @param isDir Indicates whether the target is a directory.
-     * @param foundDir A set of directories that have already been searched.
-     * @return The found file as a File object, or {@code null} if the file is not found.
+     * One search, possibly spanning overlapping configuration roots. Visit one level at a time
+     * so a direct match takes precedence over any match in a subdirectory.
      */
-    private static File findFileInDir(final String folderPrefix, final String configFileName, File directory, final boolean isDir, Set<String> foundDir) {
-        if (directory == null) {
-            return null;
+    private static final class ConfigSearch extends SimpleFileVisitor<Path> {
+        private static final String CVS_NAME = ".cvs";
+        private static final String SVN_NAME = ".svn";
+        private static final String GIT_NAME = ".git";
+        private static final List<String> COMMON_PATHS = List.of("./config", "./conf", "./classes", "./classes/config", "./classes/conf",
+                "./target/classes/config", "./target/classes/conf", "./build/classes/config", "./build/classes/conf", "./bin/classes/config",
+                "./bin/classes/conf", "./target/classes", "./build/classes", "./bin/classes", "./../config", "./../conf", "./../classes", "./../classes/config",
+                "./../classes/conf", "./../target/classes/config", "./../target/classes/conf", "./../build/classes/config", "./../build/classes/conf",
+                "./../bin/classes/config", "./../bin/classes/conf", "./../target/classes", "./../build/classes", "./../bin/classes", "./resources/config",
+                "./resources/conf", "./resources", "./../resources/config", "./../resources/conf", "./../resources");
+        private static final int MAX_CONFIG_FILE_PATH_POOL_SIZE = 4096;
+        private static final Map<String, String> pathCache = new ConcurrentHashMap<>();
+
+        static void cachePath(final String cacheKey, final String path) {
+            if (pathCache.size() < MAX_CONFIG_FILE_PATH_POOL_SIZE || pathCache.containsKey(cacheKey)) {
+                pathCache.put(cacheKey, path);
+            }
         }
 
-        directory = normalizeFilePath(PropertiesUtil.formatPath(directory));
-        final String directoryPath = directory.getPath();
+        private final String folderPrefix;
+        private final String name;
+        private final boolean findDirectory;
+        private final Set<Path> visited = N.newHashSet();
+        private final List<Path> pending = new ArrayList<>();
+        private Path current;
+        private boolean matchesPrefix;
+        private File match;
 
-        if (foundDir == null) {
-            foundDir = N.newHashSet();
-        } else if (foundDir.contains(directoryPath)) {
-            return null;
+        ConfigSearch(final String configFileName, final boolean directory) {
+            final String path = normalizeSearchName(configFileName, directory);
+            final int index = path.lastIndexOf(File.separatorChar);
+            folderPrefix = index < 0 ? Strings.EMPTY : normalizeFolderPrefix(path.substring(0, index));
+            name = path.substring(index + 1);
+            findDirectory = directory;
         }
 
-        foundDir.add(directoryPath);
+        File findIn(final File root) {
+            match = null;
+            pending.clear();
+            final File startDirectory = formatPath(root);
 
-        // formatPath already resolves an encoded input when appropriate. An existing directory's name can contain literal "%20".
-        final String absolutePath = directory.getAbsolutePath();
+            try {
+                pending.add(startDirectory.toPath().toRealPath());
+            } catch (final IOException e) {
+                // Resolving ancestors can fail even if the requested directory itself is readable.
+                pending.add(normalizeFilePath(startDirectory).toPath());
+            }
 
-        if (logger.isInfoEnabled()) {
-            logger.info("finding file [" + configFileName + "] in directory [" + absolutePath + "] ...");
-        }
+            while (!pending.isEmpty()) {
+                current = pending.removeLast();
+                final String dirName = current.getFileName() == null ? Strings.EMPTY : current.getFileName().toString();
 
-        if (SVN_NAME.equals(directory.getName()) || GIT_NAME.equals(directory.getName()) || CVS_NAME.equals(directory.getName())) {
-            return null;
-        }
+                if (!visited.add(current) || SVN_NAME.equals(dirName) || GIT_NAME.equals(dirName) || CVS_NAME.equals(dirName)) {
+                    continue;
+                }
 
-        final File[] files = directory.listFiles();
+                if (Logging.LOGGER.isInfoEnabled()) {
+                    Logging.LOGGER.info("finding file [" + name + "] in directory [" + current + "] ...");
+                }
 
-        if ((files == null) || (files.length == 0)) {
-            return null;
-        }
+                matchesPrefix = folderPrefix.isEmpty() || pathEndsWithFolderPrefix(current.toString(), folderPrefix);
+                final int start = pending.size();
 
-        if (Strings.isEmpty(folderPrefix) || pathEndsWithFolderPrefix(absolutePath, folderPrefix)) {
-            for (final File file : files) {
-                if (file.getName().equalsIgnoreCase(configFileName)) {
-                    if ((isDir && file.isDirectory()) || (!isDir && file.exists() && !file.isDirectory())) { //NOSONAR
+                try {
+                    // At depth one, visitFile receives directories too. On Windows these attributes
+                    // come from the directory listing, avoiding a separate lookup for every entry.
+                    Files.walkFileTree(current, Set.of(), 1, this);
+                } catch (final IOException e) {
+                    // Keep looking in the other directories if this one cannot be read.
+                    pending.subList(start, pending.size()).clear();
+                    continue;
+                }
 
-                        if (logger.isInfoEnabled()) {
-                            logger.info("Found configuration file [" + file.getAbsolutePath() + "]");
-                        }
-
-                        return file;
+                if (match != null) {
+                    if (Logging.LOGGER.isInfoEnabled()) {
+                        Logging.LOGGER.info("Found configuration file [" + match.getAbsolutePath() + "]");
                     }
+
+                    return match;
+                }
+
+                // Push children in reverse encounter order for the same depth-first search as recursion.
+                if (pending.size() - start > 1) {
+                    Collections.reverse(pending.subList(start, pending.size()));
                 }
             }
+
+            return null;
         }
 
-        for (final File file : files) {
-            if (file.isDirectory()) {
-                final File result = findFileInDir(folderPrefix, configFileName, file, isDir, foundDir);
+        @Override
+        public FileVisitResult visitFile(final Path entry, final BasicFileAttributes attributes) {
+            if (entry.equals(current)) {
+                // walkFileTree reports a non-directory root as a file. It cannot match itself.
+                return FileVisitResult.CONTINUE;
+            }
 
-                if (result != null) {
-                    return result;
+            Path target = entry;
+            boolean directory = attributes.isDirectory();
+
+            // An ordinary entry is already under a resolved parent. Resolve only aliases, including
+            // Windows reparse points, to avoid walking every ancestor again for every directory.
+            if (attributes.isSymbolicLink() || attributes.isOther()) {
+                try {
+                    target = entry.toRealPath();
+                    directory = Files.readAttributes(target, BasicFileAttributes.class).isDirectory();
+                } catch (final IOException e) {
+                    return FileVisitResult.CONTINUE;
                 }
             }
+
+            if (matchesPrefix && directory == findDirectory && entry.getFileName().toString().equalsIgnoreCase(name)) {
+                match = entry.toFile();
+                return FileVisitResult.TERMINATE;
+            }
+
+            if (directory) {
+                pending.add(target);
+            }
+
+            return FileVisitResult.CONTINUE;
         }
 
-        return null;
+        @Override
+        public FileVisitResult visitFileFailed(final Path entry, final IOException error) {
+            return FileVisitResult.CONTINUE;
+        }
     }
 
     private static String normalizeSearchName(final String name, final boolean isDirectory) {
@@ -917,6 +967,7 @@ public final class PropertiesUtil {
      * background scheduler that reloads it whenever the source file's last-modified
      * timestamp advances. If a properties instance for the same file has already been
      * registered for auto-refresh, that same instance is returned instead of loading a new one.
+     * Concurrent requests for the same resource share the initial load. Other files may load independently.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -938,34 +989,7 @@ public final class PropertiesUtil {
         N.checkArgNotNull(source, cs.source);
 
         if (autoRefresh) {
-            final Resource resource = new Resource(Properties.class, source, ResourceType.PROPERTIES);
-
-            synchronized (registeredAutoRefreshProperties) {
-                final Properties<String, String> registered = (Properties<String, String>) registeredAutoRefreshProperties.get(resource);
-
-                // Looking up the normalized resource before opening the file is important: callers are
-                // promised the already-registered live object, even if the backing file is temporarily
-                // unavailable while an editor replaces it.
-                if (registered != null) {
-                    return registered;
-                }
-
-                // Sample the modification time BEFORE the content, exactly as refreshIfNeeded does. Read
-                // after it and a write that lands while this load is in flight is recorded as already
-                // loaded: every later poll sees "lastModified <= lastLoadTime" and the pre-write content
-                // is served until the file happens to be written again.
-                final long lastModified = resource.getFile().lastModified();
-
-                try (InputStream is = IOUtil.newFileInputStream(resource.getFile())) {
-                    final Properties<String, String> properties = load(is);
-                    resource.setLastLoadTime(lastModified);
-                    registerForAutoRefresh(resource, properties);
-
-                    return properties;
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            }
+            return loadRegistered(new Resource(Properties.class, source, ResourceType.PROPERTIES));
         }
 
         try (InputStream is = IOUtil.newFileInputStream(source)) {
@@ -1006,7 +1030,7 @@ public final class PropertiesUtil {
         final java.util.Properties tmp = new java.util.Properties();
 
         try {
-            tmp.load(source);
+            tmp.load(InternalUtil.checkedInput(source, false));
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -1042,27 +1066,12 @@ public final class PropertiesUtil {
         final java.util.Properties tmp = new java.util.Properties();
 
         try {
-            tmp.load(source);
+            tmp.load(InternalUtil.checkedInput(source, false));
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
 
         return new Properties<>(new LinkedHashMap<>((Map) tmp));
-    }
-
-    /**
-     * Replaces every mapping of {@code targetProperties} with those of {@code srcProperties}.
-     *
-     * <p>This is a wholesale replacement, not a merge: keys absent from the source are dropped, which is
-     * what a reload of a changed file requires.</p>
-     *
-     * @param <K> the key type
-     * @param <V> the value type
-     * @param srcProperties the properties to copy from
-     * @param targetProperties the live instance whose contents are replaced
-     */
-    private static <K, V> void replaceContents(final Properties<? extends K, ? extends V> srcProperties, final Properties<K, V> targetProperties) {
-        targetProperties.reset(new LinkedHashMap<>(srcProperties.values));
     }
 
     /**
@@ -1083,7 +1092,7 @@ public final class PropertiesUtil {
      * @param source the XML file from which to load the properties.
      * @return a Properties object containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null} or is a directory
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if opening or reading the properties source file fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1117,7 +1126,7 @@ public final class PropertiesUtil {
      *                    A background thread checks the file last modification time every second.
      * @return a Properties object containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null} or is a directory
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if opening or reading the properties source file fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1146,7 +1155,7 @@ public final class PropertiesUtil {
      * @param source the InputStream from which to load the properties; it is not closed by this method.
      * @return a Properties object containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if reading properties from {@code source} fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1175,7 +1184,7 @@ public final class PropertiesUtil {
      * @param source the Reader from which to load the properties; it is not closed by this method.
      * @return a Properties object containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if reading properties from {@code source} fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1213,7 +1222,7 @@ public final class PropertiesUtil {
      * @param targetClass the class of the target properties; if {@code null}, defaults to {@link Properties}.
      * @return an instance of the target properties class containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null} or is a directory
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if opening or reading the properties source file fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1231,10 +1240,16 @@ public final class PropertiesUtil {
      * scheduler that reloads it whenever the source file's last-modified timestamp advances.
      * If a properties instance for the same file and target class has already been registered for
      * auto-refresh, that same instance is returned instead of loading a new one.
+     * Concurrent requests for the same file and class share the initial load.
+     * Constructors and setters must not recursively request that same registration.
      *
      * <p>Only the returned root instance keeps its identity across a reload. A reload replaces every nested
      * {@code Properties} value with a new instance, so do not cache a nested {@code Properties} obtained from
-     * {@link Properties#get(Object)}; re-read it from the root instance after each refresh.</p>
+     * {@link Properties#get(Object)}. Read it from the root instance after each refresh.</p>
+     *
+     * <p>Store values used by custom accessors in the inherited map. The scheduler constructs a fresh
+     * instance and publishes its map to the registered root. Separate fields on that root retain their
+     * previous values.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1258,7 +1273,7 @@ public final class PropertiesUtil {
      * @param targetClass the class of the target properties; if {@code null}, defaults to {@link Properties}.
      * @return an instance of the target properties class containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null} or is a directory
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if opening or reading the properties source file fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1270,30 +1285,7 @@ public final class PropertiesUtil {
 
         if (autoRefresh) {
             final Class<?> effectiveTargetClass = targetClass == null ? Properties.class : targetClass;
-            final Resource resource = new Resource(effectiveTargetClass, source, ResourceType.XML);
-
-            synchronized (registeredAutoRefreshProperties) {
-                final T registered = (T) registeredAutoRefreshProperties.get(resource);
-
-                if (registered != null) {
-                    return registered;
-                }
-
-                // Sampled before the content for the same reason as in load(File, boolean): a write that
-                // lands during this load must leave lastLoadTime older than the file so the next poll
-                // still sees it.
-                final long lastModified = resource.getFile().lastModified();
-
-                try (InputStream is = IOUtil.newFileInputStream(resource.getFile())) {
-                    final T properties = loadFromXml(is, targetClass);
-                    resource.setLastLoadTime(lastModified);
-                    registerForAutoRefresh(resource, properties);
-
-                    return properties;
-                } catch (final IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            }
+            return loadRegistered(new Resource(effectiveTargetClass, source, ResourceType.XML));
         }
 
         try (InputStream is = IOUtil.newFileInputStream(source)) {
@@ -1332,7 +1324,7 @@ public final class PropertiesUtil {
      * @param targetClass the class of the target properties; if {@code null}, defaults to {@link Properties}.
      * @return an instance of the target properties class containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if reading properties from {@code source} fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1342,26 +1334,7 @@ public final class PropertiesUtil {
             throws IllegalArgumentException, ParsingException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(source, cs.source);
 
-        final DocumentBuilder docBuilder = XmlUtil.createContentParser();
-
-        Document doc;
-        try {
-            doc = docBuilder.parse(leaveOpen(source));
-        } catch (final SAXException e) {
-            throw new ParsingException(e);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            XmlUtil.recycleContentParser(docBuilder);
-        }
-
-        final Node node = doc.getDocumentElement();
-
-        if (node == null) {
-            throw new ParsingException("No document element found in XML source");
-        }
-
-        return loadFromXml(node, null, true, null, targetClass);
+        return parseXmlProperties(new InputSource(InternalUtil.checkedInput(source, false)), targetClass);
     }
 
     /**
@@ -1393,7 +1366,7 @@ public final class PropertiesUtil {
      * @param targetClass the class of the target properties; if {@code null}, defaults to {@link Properties}.
      * @return an instance of the target properties class containing the loaded properties.
      * @throws IllegalArgumentException if {@code source} is {@code null}
-     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} attribute
+     * @throws ParsingException if the XML cannot be parsed, has no document element, or declares a disallowed or blank {@code type} on a text element
      * @throws UncheckedIOException if reading properties from {@code source} fails
      * @throws RuntimeException if the XML parser cannot be created, sibling element names collide after property-name
      *         normalization, or constructing, converting, or assigning a property value throws a runtime exception
@@ -1403,11 +1376,14 @@ public final class PropertiesUtil {
             throws IllegalArgumentException, ParsingException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(source, cs.source);
 
-        final DocumentBuilder docBuilder = XmlUtil.createContentParser();
+        return parseXmlProperties(new InputSource(InternalUtil.checkedInput(source, false)), targetClass);
+    }
 
-        Document doc;
+    private static <T extends Properties<String, Object>> T parseXmlProperties(final InputSource source, final Class<? extends T> targetClass) {
+        final DocumentBuilder docBuilder = XmlUtil.createContentParser();
+        final Document doc;
         try {
-            doc = docBuilder.parse(new InputSource(leaveOpen(source)));
+            doc = docBuilder.parse(source);
         } catch (final SAXException e) {
             throw new ParsingException(e);
         } catch (final IOException e) {
@@ -1422,155 +1398,230 @@ public final class PropertiesUtil {
             throw new ParsingException("No document element found in XML source");
         }
 
-        return loadFromXml(node, null, true, null, targetClass);
+        return readXmlProperties(node, () -> newXmlProperties(targetClass));
     }
 
-    /**
-     * Loads properties from an XML element, recursively resolving nested properties and typed values.
-     *
-     * @throws RuntimeException if sibling element names collide after property-name normalization, or constructing,
-     *         converting, or assigning a property value throws a runtime exception
-     * @throws ParsingException if an XML element declares a type attribute that is not allowed
-     */
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static <T extends Properties<String, Object>> T loadFromXml(final Node source, Method propSetMethod, final boolean isFirstCall, final T output,
-            final Class<T> inputClass) throws RuntimeException, ParsingException {
+    // Validate all sibling groups before constructing a user-defined target or invoking any setters.
+    @SuppressWarnings("unchecked")
+    static <T extends Properties<String, Object>> T readXmlProperties(final Node source, final Supplier<T> factory) {
+        validateXmlPropertyNames(source);
 
-        // Normalized sibling names are map keys and therefore cannot be represented independently.
-        // Validate the entire document before mutating any existing target, once at the outer boundary.
-        if (isFirstCall && hasDuplicatedPropName(source)) {
-            throw new RuntimeException("The source XML document contains sibling element names that collide after property-name normalization.");
-        }
+        final T root = factory.get();
+        XmlLoader current = new XmlLoader(null, null, null, root, false, firstElement(source.getFirstChild()));
 
-        final Class<?> targetClass = output != null ? output.getClass()
-                : (isFirstCall ? (inputClass == null ? Properties.class : inputClass)
-                        : ((propSetMethod != null && Properties.class.isAssignableFrom(propSetMethod.getParameterTypes()[0]))
-                                ? propSetMethod.getParameterTypes()[0]
-                                : Properties.class));
-
-        final T properties = (T) (output == null ? N.newInstance(targetClass) : output);
-
-        final Set<String> newKeySet = N.newHashSet();
-        Node propNode = null;
-        String typeAttr = null;
-        String propName = null;
-        Object propValue = null;
-
-        // Sibling links rather than getChildNodes().item(i): on the JDK DOM an item(i) pass over a child list that a nested
-        // call (the recursion below, or a second read) also passes releases its NodeList cache twice, leaving the document
-        // with a cyclic cache pool on which every later interleaved child-list traversal is quadratic (see XmlUtil.isTextElement).
-        for (propNode = source.getFirstChild(); propNode != null; propNode = propNode.getNextSibling()) {
-            if (propNode.getNodeType() != Node.ELEMENT_NODE) {
+        while (current != null) {
+            final Node element = current.next;
+            if (element == null) {
+                current.finish();
+                current = current.parent;
                 continue;
             }
 
-            propName = Beans.normalizePropName(propNode.getNodeName());
-            newKeySet.add(propName);
+            current.next = firstElement(element.getNextSibling());
+            final String name = Beans.normalizePropNameUncached(element.getNodeName());
+            final Method setter = getPropSetterForXml(current.properties.getClass(), name);
+            final Node child = firstElement(element.getFirstChild());
 
-            typeAttr = XmlUtil.getAttribute(propNode, TYPE);
-            propSetMethod = getPropSetterForXml(targetClass, propName);
-
-            if (XmlUtil.isTextElement(propNode)) {
-                if (PROPERTIES_TYPE_ATTR.equals(Strings.strip(typeAttr))) {
-                    // An EMPTY nested Properties has no element children, so isTextElement() classifies it as
-                    // a text node. storeToXml writes type="Properties" for exactly that case and getTypeName
-                    // (the xmlToJava generator) already honours the marker; without this branch the value came
-                    // back as the String "" and the generated Properties-typed getter threw ClassCastException.
-                    final Class<T> nestedClass = (Class<T>) ((propSetMethod != null && Properties.class.isAssignableFrom(propSetMethod.getParameterTypes()[0]))
-                            ? propSetMethod.getParameterTypes()[0]
-                            : Properties.class);
-                    propValue = loadFromXml(propNode, propSetMethod, false, null, nestedClass);
-                } else if (Strings.isEmpty(typeAttr)) {
-                    propValue = Strings.strip(XmlUtil.getTextContent(propNode));
-                } else {
-                    final Type<?> declaredType = XmlUtil.getAttributeType(propNode);
-
-                    if (declaredType == null) {
-                        throw new ParsingException("XML type attribute is not allowed: " + typeAttr.strip());
-                    }
-
-                    propValue = declaredType.valueOf(Strings.strip(XmlUtil.getTextContent(propNode)));
-                }
+            if (child == null) {
+                current.assign(name, setter, readXmlText(element, setter));
             } else {
-                // Reuse an existing nested Properties value only when it matches the expected nested class,
-                // which happens when a subclass constructor pre-populated this name: the auto-refresh path
-                // always passes output == null, so refreshIfNeeded builds a fresh nested instance and does NOT
-                // preserve nested identity. Duplicate/list-style sibling properties are rejected above.
-                // Owner decision 2026-11-28 (do not change): a type attribute on an element (nested) node is ignored here, as in
-                // r162; rejecting non-Properties types with ParsingException was tried and rolled back (legacy XML files).
-                final Class<T> nestedClass = (Class<T>) ((propSetMethod != null && Properties.class.isAssignableFrom(propSetMethod.getParameterTypes()[0]))
-                        ? propSetMethod.getParameterTypes()[0]
-                        : Properties.class);
-                final Object existingPropValue = properties.get(propName);
-                final T targetPropValue = nestedClass.isInstance(existingPropValue) ? (T) existingPropValue : null;
-                propValue = loadFromXml(propNode, propSetMethod, false, targetPropValue, nestedClass);
+                // Owner decision 2026-11-28 (do not change): ignore the type attribute on an
+                // element with children. Legacy files can carry a non-Properties type here.
+                final Class<?> type = nestedPropertiesClass(setter);
+                final Object existing = current.properties.get(name);
+                final boolean reuse = type.isInstance(existing);
+                final Properties<String, Object> nested = reuse ? (Properties<String, Object>) existing : newXmlProperties(type);
+                current = new XmlLoader(current, name, setter, nested, reuse, child);
             }
+        }
 
-            final Object oldPropValue = properties.get(propName);
-            boolean updatedInPlace = false;
+        return root;
+    }
 
-            if (oldPropValue != null && propValue != null && oldPropValue.getClass().equals(propValue.getClass())
-                    && (oldPropValue instanceof Collection || oldPropValue instanceof Map) && !(oldPropValue instanceof Properties)
-                    && !(oldPropValue instanceof Immutable)) {
-                try {
-                    if (oldPropValue instanceof Collection) {
-                        ((Collection) oldPropValue).clear();
-                        ((Collection) oldPropValue).addAll((Collection) propValue);
-                        updatedInPlace = true;
-                    } else if (oldPropValue instanceof Map) {
-                        ((Map) oldPropValue).clear();
-                        ((Map) oldPropValue).putAll((Map) propValue);
-                        updatedInPlace = true;
-                    }
-                } catch (final UnsupportedOperationException e) {
-                    // Unmodifiable JDK collection/map: fall through and replace via setter/property assignment.
+    private static Class<?> nestedPropertiesClass(final Method setter) {
+        if (setter != null) {
+            final Class<?> parameterType = setter.getParameterTypes()[0];
+            if (Properties.class.isAssignableFrom(parameterType)) {
+                return parameterType;
+            }
+        }
+
+        return Properties.class;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Properties<String, Object>> T newXmlProperties(final Class<?> type) {
+        return (T) (type == null || type == Properties.class ? new Properties<String, Object>() : N.newInstance(type));
+    }
+
+    private static Object readXmlText(final Node element, final Method setter) {
+        final String attribute = XmlUtil.getAttribute(element, TYPE);
+        if (attribute == null) {
+            return Strings.strip(XmlUtil.getTextContent(element));
+        }
+
+        if (PROPERTIES_TYPE_ATTR.equals(Strings.strip(attribute))) {
+            // Empty nested properties have no element children. The marker distinguishes
+            // them from empty strings, including for generated subclass setters.
+            return newXmlProperties(nestedPropertiesClass(setter));
+        }
+
+        final Type<?> type = XmlUtil.getAttributeType(element);
+        if (type == null) {
+            throw new ParsingException("XML type attribute is not allowed: " + attribute.strip());
+        }
+
+        return type.valueOf(Strings.strip(XmlUtil.getTextContent(element)));
+    }
+
+    /** One unfinished nested element. Assign it to its parent only after all children have been populated. */
+    private static final class XmlLoader {
+        // Resolve each class once. Case-insensitive lookup can remove a different,
+        // newly loaded key (e.g. removeApiKey for a stale "apikey").
+        private static final ClassValue<Map<String, Method>> REMOVERS = new ClassValue<>() {
+            @Override
+            protected Map<String, Method> computeValue(final Class<?> type) {
+                if (type == Properties.class) {
+                    return Map.of();
                 }
+                final Map<String, Method> result = N.newHashMap();
+                for (final Method method : type.getMethods()) {
+                    if (method.getParameterCount() == 0 && method.getName().startsWith("remove") && !Modifier.isStatic(method.getModifiers())) {
+                        result.put(method.getName(), method);
+                    }
+                }
+                return result;
+            }
+        };
+
+        final XmlLoader parent;
+        final String name;
+        final Method setter;
+        final Properties<String, Object> properties;
+        final Set<String> observed;
+        Node next;
+
+        XmlLoader(final XmlLoader parent, final String name, final Method setter, final Properties<String, Object> properties, final boolean reuse,
+                final Node next) {
+            this.parent = parent;
+            this.name = name;
+            this.setter = setter;
+            this.properties = properties;
+            observed = reuse ? N.newHashSet() : null;
+            this.next = next;
+        }
+
+        void assign(final String key, final Method method, final Object value) {
+            if (observed != null) {
+                observed.add(key);
             }
 
-            if (!updatedInPlace) {
-                if (propSetMethod == null) {
-                    properties.set(propName, propValue);
+            if ((value instanceof Collection || value instanceof Map && !(value instanceof Properties))
+                    && replaceContainerContents(properties.get(key), value)) {
+                return;
+            }
+
+            if (method == null) {
+                properties.set(key, value);
+            } else {
+                // Calling toString() on an already loaded child can traverse the entire
+                // subtree again at every level or invoke an unrelated user override.
+                final Class<?> parameterType = method.getParameterTypes()[0];
+                if (Properties.class.isAssignableFrom(parameterType) && !(value instanceof Properties)
+                        && (value == null || Strings.isEmpty(value.toString()))) {
+                    Beans.setPropValue(properties, method, newXmlProperties(parameterType));
                 } else {
-                    final Class<?> parameterType = propSetMethod.getParameterTypes()[0];
-
-                    if ((propValue == null || Strings.isEmpty(propValue.toString())) && Properties.class.isAssignableFrom(parameterType)) {
-                        propValue = N.newInstance(parameterType);
-                    }
-
-                    Beans.setPropValue(properties, propSetMethod, propValue);
+                    Beans.setPropValue(properties, method, value);
                 }
             }
         }
 
-        if (output != null) {
-            final Set<String> oldKeySet = N.newHashSet(properties.keySet());
-            Method removeMethod = null;
-            for (final String key : oldKeySet) {
-                if (!newKeySet.contains(key)) {
-                    removeMethod = ClassUtil.getDeclaredMethod(properties.getClass(), "remove" + Strings.capitalize(key));
+        private Map<String, Method> unusedRemovers() {
+            final Map<String, Method> declared = REMOVERS.get(properties.getClass());
+            if (declared.isEmpty()) {
+                return declared;
+            }
 
-                    if (removeMethod == null) {
-                        properties.remove(key);
-                    } else {
-                        ClassUtil.invokeMethod(properties, removeMethod);
+            // Even an exact method name may belong to a different, newly loaded key:
+            // "apiKey" and "ApiKey" both use removeApiKey. Only the stale map entry should go.
+            final Map<String, Method> result = N.newHashMap(declared);
+            for (final String key : observed) {
+                result.remove("remove" + Strings.capitalize(key));
+                if (result.isEmpty()) {
+                    break;
+                }
+            }
+            return result;
+        }
+
+        private void removeStaleEntries() {
+            if (properties.getClass() == Properties.class && properties.values.getClass() == LinkedHashMap.class) {
+                properties.keySet().retainAll(observed);
+                return;
+            }
+
+            Map<String, Method> available = null;
+            for (final String key : new ArrayList<>(properties.keySet())) {
+                if (observed.contains(key)) {
+                    continue;
+                }
+
+                if (available == null) {
+                    available = unusedRemovers();
+                }
+                final Method remove = available.isEmpty() || Strings.isEmpty(key) ? null : available.remove("remove" + Strings.capitalize(key));
+                if (remove != null && remove.canAccess(properties)) {
+                    ClassUtil.invokeMethod(properties, remove);
+                    if (!properties.containsKey(key)) {
+                        continue;
                     }
                 }
+                properties.remove(key);
             }
         }
 
-        return properties;
+        void finish() {
+            // A subclass constructor may have pre-populated an existing child. Drop its
+            // stale keys without deleting constructor defaults on freshly created targets.
+            if (observed != null) {
+                removeStaleEntries();
+            }
+
+            if (parent != null) {
+                parent.assign(name, setter, properties);
+            }
+        }
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static boolean replaceContainerContents(final Object old, final Object value) {
+        if (old == null || old == value || old.getClass() != value.getClass() || old instanceof Immutable) {
+            return false;
+        }
+
+        try {
+            if (old instanceof Collection collection) {
+                collection.clear();
+                collection.addAll((Collection) value);
+                return true;
+            } else if (old instanceof Map map) {
+                map.clear();
+                map.putAll((Map) value);
+                return true;
+            }
+        } catch (final UnsupportedOperationException e) {
+            // Unmodifiable JDK containers are replaced through the normal setter path.
+        }
+
+        return false;
     }
 
     private static Method getPropSetterForXml(final Class<?> targetClass, final String propName) {
-        if (targetClass == null || targetClass.equals(Properties.class)) {
+        if (targetClass == Properties.class) {
             return null;
         }
 
-        if (Properties.class.isAssignableFrom(targetClass)) {
-            return Beans.isBeanClass(targetClass) ? Beans.getPropSetter(targetClass, propName) : Beans.getPropSetters(targetClass).get(propName);
-        }
-
-        return Beans.isBeanClass(targetClass) ? Beans.getPropSetter(targetClass, propName) : null;
+        return Beans.isBeanClass(targetClass) ? Beans.getPropSetter(targetClass, propName) : Beans.getPropSetters(targetClass).get(propName);
     }
 
     /**
@@ -1594,8 +1645,9 @@ public final class PropertiesUtil {
      * @param properties the properties to store.
      * @param comments the comments to include as a leading comment line in the stored file; may be {@code null} for no comment.
      * @param output the file to which the properties will be stored. The file is created if it does not already exist.
-     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null} (the output file is then neither created
-     *         nor modified), or if {@code output} is a directory
+     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null},
+     *         two keys have the same string representation, or {@code output} is a directory.
+     *         The file is unchanged on these validation failures.
      * @throws NullPointerException if any key or value is {@code null}; the output file is neither created nor modified
      * @throws UncheckedIOException if opening, writing, flushing, or closing the properties output file fails
      * @see #store(Properties, String, OutputStream)
@@ -1606,12 +1658,7 @@ public final class PropertiesUtil {
         N.checkArgNotNull(properties, cs.properties);
         N.checkArgNotNull(output, cs.output);
 
-        // Convert (and thereby validate) before touching the file: opening it truncates it, so a rejected
-        // argument must not be allowed to destroy an existing file. storeToXml(.., File) validates before
-        // opening too, but only partially - it resolves value types only when writeTypeInfo is true - so it
-        // is not a model for completeness here; this conversion materialises every key and value up front.
-        // The write below intentionally duplicates store(properties, comments, OutputStream) rather than
-        // delegating to it - keep the two bodies in step.
+        // Convert and check keys before opening the file, which would truncate its previous contents.
         final java.util.Properties tmp = toJavaProperties(properties);
 
         try {
@@ -1619,7 +1666,6 @@ public final class PropertiesUtil {
 
             try (OutputStream os = IOUtil.newFileOutputStream(output)) {
                 tmp.store(os, comments);
-                os.flush();
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
@@ -1646,7 +1692,8 @@ public final class PropertiesUtil {
      * @param properties the properties to store.
      * @param comments the comments to include as a leading comment line in the stored output; may be {@code null} for no comment.
      * @param output the OutputStream to which the properties will be stored. The stream is flushed but not closed.
-     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}
+     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null},
+     *         or two keys have the same string representation
      * @throws NullPointerException if any key or value is {@code null}
      * @throws UncheckedIOException if writing or flushing properties to {@code output} fails
      */
@@ -1657,8 +1704,7 @@ public final class PropertiesUtil {
         final java.util.Properties tmp = toJavaProperties(properties);
 
         try {
-            tmp.store(output, comments);
-            output.flush();
+            tmp.store(InternalUtil.checkedOutput(output), comments);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -1688,7 +1734,8 @@ public final class PropertiesUtil {
      * @param properties the properties to store.
      * @param comments the comments to include as a leading comment line in the stored output; may be {@code null} for no comment.
      * @param output the Writer to which the properties will be stored. The writer is flushed but not closed.
-     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}
+     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null},
+     *         or two keys have the same string representation
      * @throws NullPointerException if any key or value is {@code null}
      * @throws UncheckedIOException if writing or flushing properties to {@code output} fails
      */
@@ -1699,28 +1746,21 @@ public final class PropertiesUtil {
         final java.util.Properties tmp = toJavaProperties(properties);
 
         try {
-            tmp.store(output, comments);
-
-            output.flush();
-
+            tmp.store(InternalUtil.checkedOutput(output), comments);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code properties} is {@code null}
-     * @throws NullPointerException if a property key or value is null
-     */
-    private static java.util.Properties toJavaProperties(final Properties<?, ?> properties) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(properties, cs.properties);
-
+    private static java.util.Properties toJavaProperties(final Properties<?, ?> properties) {
         final java.util.Properties result = new java.util.Properties();
 
         for (final Map.Entry<?, ?> entry : properties.entrySet()) {
-            final Object key = Objects.requireNonNull(entry.getKey(), "property key");
-            final Object value = Objects.requireNonNull(entry.getValue(), () -> "property value for key: " + key);
-            result.setProperty(String.valueOf(key), String.valueOf(value));
+            final String name = Objects.requireNonNull(entry.getKey(), "property key").toString();
+            final Object value = Objects.requireNonNull(entry.getValue(), () -> "property value for key: " + name);
+            if (result.setProperty(name, String.valueOf(value)) != null) {
+                throw new IllegalArgumentException("Multiple property keys have the same string representation: " + name);
+            }
         }
 
         return result;
@@ -1758,9 +1798,11 @@ public final class PropertiesUtil {
      *                      For example: {@code <port type="int">8080</port>} or {@code <enabled type="boolean">true</enabled>}.
      *                      When {@code false}, type attributes are omitted; nested properties still use nested elements.
      * @param output the file to which the properties will be stored, encoded as UTF-8. The file is created if it does not already exist.
-     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}; if the root name
-     *         or a property key is not a usable, namespace-free XML element name; if nested {@code Properties}
-     *         instances contain a reference cycle; or if {@code writeTypeInfo} is {@code true} and a value has a
+     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}, the root name
+     *         or an emitted key is not a usable namespace-free XML element name, sibling names collide
+     *         after {@link Beans#normalizePropName(String)} normalization, nested properties form a cycle,
+     *         a built-in string or character value contains text forbidden by XML 1.0,
+     *         or {@code writeTypeInfo} is {@code true} and a value has a
      *         type the loader would not accept. These conditions are checked before anything is written. Also thrown
      *         if {@code output} is a directory.
      * @throws IllegalStateException if no DOM implementation is available for validating XML element names
@@ -1774,17 +1816,14 @@ public final class PropertiesUtil {
             throws IllegalArgumentException, IllegalStateException, NullPointerException, UncheckedIOException {
         N.checkArgNotNull(properties, cs.properties);
         N.checkArgNotNull(output, cs.output);
-        validateXmlStructure(properties, rootElementName, writeTypeInfo);
+        final XmlGroup root = prepareXml(properties, rootElementName, writeTypeInfo, null);
 
         try {
             IOUtil.createNewFileIfNotExists(output);
 
             try (OutputStream os = IOUtil.newFileOutputStream(output);
                  Writer writer = IOUtil.newOutputStreamWriter(os, Charsets.UTF_8)) {
-                // review 2026-11-26: write through storeToXmlInternal; the public Writer overload validated the whole
-                // property graph a second time.
-                storeToXmlInternal(properties, rootElementName, writeTypeInfo, writer);
-                writer.flush();
+                storeToXmlInternal(root, rootElementName, Charsets.UTF_8.name(), writer);
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
@@ -1821,9 +1860,11 @@ public final class PropertiesUtil {
      *                      For example: {@code <port type="int">8080</port>} or {@code <enabled type="boolean">true</enabled>}.
      *                      When {@code false}, type attributes are omitted; nested properties still use nested elements.
      * @param output the OutputStream to which the properties will be stored, encoded as UTF-8. The stream is flushed but not closed.
-     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}; if the root name
-     *         or a property key is not a usable, namespace-free XML element name; if nested {@code Properties}
-     *         instances contain a reference cycle; or if {@code writeTypeInfo} is {@code true} and a value has a
+     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}, the root name
+     *         or an emitted key is not a usable namespace-free XML element name, sibling names collide
+     *         after {@link Beans#normalizePropName(String)} normalization, nested properties form a cycle,
+     *         a built-in string or character value contains text forbidden by XML 1.0,
+     *         or {@code writeTypeInfo} is {@code true} and a value has a
      *         type the loader would not accept. These conditions are checked before anything is written.
      * @throws IllegalStateException if no DOM implementation is available for validating XML element names
      * @throws NullPointerException if a key for a non-null value is {@code null}
@@ -1835,17 +1876,8 @@ public final class PropertiesUtil {
             throws IllegalArgumentException, IllegalStateException, NullPointerException, UncheckedIOException {
         N.checkArgNotNull(properties, cs.properties);
         N.checkArgNotNull(output, cs.output);
-        validateXmlStructure(properties, rootElementName, writeTypeInfo);
-
-        final java.io.OutputStreamWriter writer = IOUtil.newOutputStreamWriter(output, Charsets.UTF_8);
-        try {
-            // review 2026-11-26: write through storeToXmlInternal; the public Writer overload validated the whole
-            // property graph a second time.
-            storeToXmlInternal(properties, rootElementName, writeTypeInfo, writer);
-            writer.flush();
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        final XmlGroup root = prepareXml(properties, rootElementName, writeTypeInfo, null);
+        storeToXmlInternal(root, rootElementName, Charsets.UTF_8.name(), IOUtil.newOutputStreamWriter(InternalUtil.checkedOutput(output), Charsets.UTF_8));
     }
 
     /**
@@ -1872,15 +1904,25 @@ public final class PropertiesUtil {
      * }
      * }</pre>
      *
+     * <p>The declaration uses the charset of an {@link OutputStreamWriter} supplied directly
+     * (including a {@link java.io.FileWriter}). In text and attribute values, characters the
+     * charset cannot preserve are written as numeric character references, including ASCII
+     * characters absent from some legacy encodings. XML syntax and element names must be
+     * representable in the charset. Other writers do not expose a charset, so their
+     * declaration defaults to UTF-8. If such a writer encodes bytes, configure it for UTF-8.</p>
+     *
      * @param properties the properties to store.
      * @param rootElementName the name of the root element in the XML.
      * @param writeTypeInfo if {@code true}, type information will be written as attributes in the XML.
      *                      For example: {@code <port type="int">8080</port>} or {@code <enabled type="boolean">true</enabled>}.
      *                      When {@code false}, type attributes are omitted; nested properties still use nested elements.
      * @param output the Writer to which the properties will be stored. The writer is flushed but not closed.
-     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}; if the root name
-     *         or a property key is not a usable, namespace-free XML element name; if nested {@code Properties}
-     *         instances contain a reference cycle; or if {@code writeTypeInfo} is {@code true} and a value has a
+     * @throws IllegalArgumentException if {@code properties} or {@code output} is {@code null}, the destination charset
+     *         cannot represent XML syntax, the root name or an emitted key is not a usable namespace-free XML element
+     *         name in the destination charset, sibling names collide
+     *         after {@link Beans#normalizePropName(String)} normalization, nested properties form a cycle,
+     *         a built-in string or character value contains text forbidden by XML 1.0,
+     *         or {@code writeTypeInfo} is {@code true} and a value has a
      *         type the loader would not accept. These conditions are checked before anything is written.
      * @throws IllegalStateException if no DOM implementation is available for validating XML element names
      * @throws NullPointerException if a key for a non-null value is {@code null}
@@ -1892,8 +1934,12 @@ public final class PropertiesUtil {
             throws IllegalArgumentException, IllegalStateException, NullPointerException, UncheckedIOException {
         N.checkArgNotNull(properties, cs.properties);
         N.checkArgNotNull(output, cs.output);
-        validateXmlStructure(properties, rootElementName, writeTypeInfo);
-        storeToXmlInternal(properties, rootElementName, writeTypeInfo, output);
+        final String encoding = output instanceof OutputStreamWriter writer ? writer.getEncoding() : null;
+        // OutputStreamWriter may expose a historical alias such as "UnicodeLittleUnmarked".
+        final Charset charset = encoding == null ? Charsets.UTF_8 : Charset.forName(encoding);
+        final XmlEncodingWriter encoder = charset == Charsets.UTF_8 || charset.contains(Charsets.UTF_8) ? null : new XmlEncodingWriter(output, charset);
+        final XmlGroup root = prepareXml(properties, rootElementName, writeTypeInfo, encoder);
+        storeToXmlInternal(root, rootElementName, charset.name(), encoder == null ? output : encoder);
     }
 
     /**
@@ -1910,58 +1956,339 @@ public final class PropertiesUtil {
     /** Guards {@link #nameValidationDocument}, which is a shared, non-thread-safe DOM object. */
     private static final Object nameValidationLock = new Object();
 
-    /**
-     * @throws IllegalArgumentException if {@code properties} is null, an emitted element name is invalid or contains a colon,
-     *         nested properties contain a reference cycle, or a requested type attribute cannot be represented
-     * @throws IllegalStateException if no DOM implementation is available for validating element names
-     * @throws NullPointerException if a property with a non-null value has a null key
-     */
-    private static void validateXmlStructure(final Properties<?, ?> properties, final String rootElementName, final boolean writeTypeInfo)
-            throws IllegalArgumentException, IllegalStateException, NullPointerException {
-        N.checkArgNotNull(properties, cs.properties);
+    // OutputStreamWriter normally replaces unrepresentable text with '?'. Insert references
+    // after XML escaping so each ampersand stays literal. Names, which cannot contain
+    // references, are validated against the same charset before the first write.
+    private static final class XmlEncodingWriter extends Writer {
+        private final Writer destination;
+        private final Charset charset;
+        private final char literalLimit;
+        private Mappings mappings;
+        private char[] buffer;
+        private char high;
 
-        validateXmlElementName(rootElementName, "rootElementName");
-
-        final Set<Properties<?, ?>> ancestors = Collections.newSetFromMap(new IdentityHashMap<>());
-        validateXmlProperties(properties, ancestors, writeTypeInfo);
-    }
-
-    /**
-     * Validates the property graph before XML output is produced.
-     *
-     * @throws IllegalArgumentException if the graph contains a reference cycle, the key of a non-null value is
-     *         not a valid XML element name, or {@code writeTypeInfo} is true and a value has no loadable type attribute
-     * @throws NullPointerException if a property with a non-null value has a null key
-     * @throws IllegalStateException if no DOM implementation is available to validate a property name
-     */
-    private static void validateXmlProperties(final Properties<?, ?> properties, final Set<Properties<?, ?>> ancestors, final boolean writeTypeInfo)
-            throws IllegalArgumentException, NullPointerException, IllegalStateException {
-        if (!ancestors.add(properties)) {
-            throw new IllegalArgumentException("Nested properties contain a reference cycle");
+        XmlEncodingWriter(final Writer destination, final Charset charset) {
+            this.destination = destination;
+            this.charset = charset;
+            // Some legacy charsets lose even printable ASCII, e.g. IBM864 maps '%' to U+066A on decode.
+            literalLimit = charset == Charsets.ISO_8859_1 ? '\u00ff' : charset.contains(Charsets.US_ASCII) ? '\u007f' : 0;
         }
 
-        try {
-            for (final Map.Entry<?, ?> entry : properties.entrySet()) {
-                final Object value = entry.getValue();
+        private boolean preserves(final int codePoint) {
+            if (codePoint <= literalLimit) {
+                return true;
+            }
 
-                // Null-valued entries are deliberately omitted, so their keys are never emitted either.
-                if (value == null) {
+            if (charset == Charsets.ISO_8859_1 || charset == Charsets.US_ASCII) {
+                return false;
+            }
+
+            if (mappings == null) {
+                mappings = new Mappings(charset);
+            }
+
+            return mappings.preserves(codePoint);
+        }
+
+        // canEncode alone misses ambiguous mappings, e.g. Shift_JIS maps yen to
+        // backslash. Check the round trip using fixed buffers only for legacy encodings.
+        private static final class Mappings {
+            private final CharsetEncoder encoder;
+            private final CharsetDecoder decoder;
+            private final CharBuffer chars = CharBuffer.allocate(2);
+            private final CharBuffer decoded = CharBuffer.allocate(2);
+            private final ByteBuffer bytes;
+            private final int[] recent = new int[64];
+
+            Mappings(final Charset charset) {
+                encoder = charset.newEncoder();
+                decoder = charset.newDecoder();
+                bytes = ByteBuffer.allocate((int) Math.ceil(2 * encoder.maxBytesPerChar()));
+            }
+
+            boolean preserves(final int codePoint) {
+                // For repeated symbols store the code point itself on success and its negative on failure.
+                final int slot = codePoint & (recent.length - 1);
+                if (Math.abs(recent[slot]) != codePoint) {
+                    chars.clear().limit(Character.toChars(codePoint, chars.array(), 0));
+                    final boolean exact = encoder.reset().encode(chars, bytes.clear(), true).isUnderflow() && encoder.flush(bytes).isUnderflow()
+                            && decoder.reset().decode(bytes.flip(), decoded.clear(), true).isUnderflow() && decoder.flush(decoded).isUnderflow()
+                            && chars.rewind().equals(decoded.flip());
+                    recent[slot] = exact ? codePoint : -codePoint;
+                }
+
+                return recent[slot] > 0;
+            }
+        }
+
+        @Override
+        public void write(final char[] chars, final int offset, final int length) throws IOException {
+            final int end = offset + length;
+            if (high == 0) {
+                // Ordinary short documents reach this method as one array. Preserve the
+                // direct write when all characters have an unambiguous representation.
+                int i = offset;
+                while (i < end && chars[i] <= literalLimit) {
+                    i++;
+                }
+                if (i == end) {
+                    destination.write(chars, offset, length);
+                    return;
+                }
+            }
+
+            encode(CharBuffer.wrap(chars), offset, end);
+        }
+
+        @Override
+        public void write(final String str, final int offset, final int length) throws IOException {
+            encode(str, offset, offset + length);
+        }
+
+        private void encode(final CharSequence text, final int start, final int end) throws IOException {
+            if (buffer == null) {
+                buffer = new char[2048];
+            }
+
+            int used = 0;
+            for (int i = start; i < end; i++) {
+                // Even the largest character reference (&#x10ffff;) fits in ten characters.
+                if (used > buffer.length - 10) {
+                    destination.write(buffer, 0, used);
+                    used = 0;
+                }
+
+                final char ch = text.charAt(i);
+                if (ch <= literalLimit && high == 0) {
+                    buffer[used++] = ch;
                     continue;
                 }
 
-                final Object key = Objects.requireNonNull(entry.getKey(), "property key");
-                validateXmlElementName(String.valueOf(key), "property key");
+                final int codePoint;
+                if (high != 0) {
+                    if (!Character.isLowSurrogate(ch)) {
+                        throw new MalformedInputException(1);
+                    }
+                    codePoint = Character.toCodePoint(high, ch);
+                    high = 0;
+                } else if (Character.isHighSurrogate(ch)) {
+                    // The serializer can split a supplementary character across writes.
+                    high = ch;
+                    continue;
+                } else if (Character.isLowSurrogate(ch)) {
+                    throw new MalformedInputException(1);
+                } else {
+                    codePoint = ch;
+                }
 
-                if (value instanceof Properties) {
-                    validateXmlProperties((Properties<?, ?>) value, ancestors, writeTypeInfo);
-                } else if (writeTypeInfo) {
-                    // Resolve the type attribute now, before any output is produced, so an unwritable
-                    // type cannot leave a truncated or half-written document behind.
-                    loadableTypeAttr(Type.of(value.getClass()), String.valueOf(key));
+                if (preserves(codePoint)) {
+                    used += Character.toChars(codePoint, buffer, used);
+                } else {
+                    buffer[used++] = '&';
+                    buffer[used++] = '#';
+                    buffer[used++] = 'x';
+                    for (int shift = codePoint > 0xffff ? 20 : 12; shift >= 0; shift -= 4) {
+                        buffer[used++] = Character.forDigit(codePoint >>> shift & 15, 16);
+                    }
+                    buffer[used++] = ';';
                 }
             }
-        } finally {
-            ancestors.remove(properties);
+
+            if (used > 0) {
+                destination.write(buffer, 0, used);
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            destination.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            flush();
+        }
+    }
+
+    // Snapshot just the checked name, value and serializer. A single-child chain should not
+    // require a resizable list or an iterator at every level when it is emitted.
+    private static final class XmlEntry {
+        final String name;
+        final Object value;
+        // A nested group or prevalidated literal string needs no further serializer.
+        final Type<Object> type;
+        final String attribute;
+        XmlEntry next;
+
+        XmlEntry(final String name, final Object value, final Type<Object> type, final String attribute) {
+            this.name = name;
+            this.value = value;
+            this.type = type;
+            this.attribute = attribute;
+        }
+    }
+
+    private static final class XmlGroup {
+        XmlEntry first;
+        XmlEntry last;
+        boolean marker;
+        boolean complete;
+
+        void append(final XmlEntry entry) {
+            if (last == null) {
+                first = entry;
+            } else {
+                last.next = entry;
+            }
+            last = entry;
+        }
+
+        void addScalar(final String name, final Object value, final boolean writeTypeInfo) {
+            if (last != null && last.value == value && value instanceof String) {
+                append(new XmlEntry(name, value, last.type, last.attribute));
+                return;
+            }
+
+            final boolean literal = value instanceof String text && BufferedXmlWriter.isSimpleXml10Text(text);
+            if (!literal) {
+                validateXmlScalar(name, value);
+            }
+
+            if (last != null && last.value.getClass() == value.getClass() && (last.type != null || literal)) {
+                append(new XmlEntry(name, value, literal ? null : last.type, last.attribute));
+            } else {
+                final Type<Object> type = Type.of(value.getClass());
+                append(new XmlEntry(name, value, literal ? null : type, writeTypeInfo ? escapeTypeAttr(loadableTypeAttr(type, name)) : null));
+            }
+        }
+    }
+
+    private static void validateXmlScalar(final String name, final Object value) {
+        final int invalid;
+        if (value instanceof String || value instanceof StringBuilder || value instanceof StringBuffer) {
+            // Avoid taking the StringBuffer monitor for every character. toString() caches its snapshot until the next mutation.
+            final CharSequence text = value instanceof StringBuffer buffer ? buffer.toString() : (CharSequence) value;
+            invalid = BufferedXmlWriter.firstInvalidXml10Character(text);
+        } else if (value instanceof Character || value instanceof MutableChar) {
+            final char ch = value instanceof Character c ? c : ((MutableChar) value).value();
+            invalid = BufferedXmlWriter.isXml10Character(ch) ? -1 : ch;
+        } else {
+            return;
+        }
+
+        if (invalid >= 0) {
+            throw new IllegalArgumentException("Property '" + name + "' contains U+" + String.format("%04X", invalid) + " which is not allowed in XML 1.0");
+        }
+    }
+
+    private static final class XmlInput {
+        final XmlInput parent;
+        final XmlGroup group;
+        final Iterator<? extends Map.Entry<?, ?>> entries;
+        final boolean uniqueStrings;
+        Set<String> names;
+
+        XmlInput(final XmlInput parent, final Properties<?, ?> properties, final XmlGroup group) {
+            this.parent = parent;
+            this.group = group;
+            // Capture one backing map across a refresh. Subclasses can override entrySet().
+            final Map<?, ?> source = properties.getClass() == Properties.class ? properties.values : properties;
+            entries = source.entrySet().iterator();
+            uniqueStrings = source.getClass() == LinkedHashMap.class;
+        }
+
+        String readName(final Object key, final XmlEncodingWriter encoder) {
+            final String name = Objects.requireNonNull(key, "property key").toString();
+            validateXmlElementName(name, "property key", encoder);
+            final String normalized = Beans.normalizePropNameUncached(name);
+
+            // A plain LinkedHashMap already enforces uniqueness until the first key whose
+            // spelling changes. Other maps may, for example, compare keys by identity.
+            if (names == null) {
+                if (uniqueStrings && key instanceof String && name.equals(normalized)) {
+                    return name;
+                }
+
+                names = N.newHashSet();
+                for (XmlEntry prior = group.first; prior != null; prior = prior.next) {
+                    names.add(prior.name);
+                }
+            }
+
+            if (!names.add(normalized)) {
+                throw new IllegalArgumentException("Sibling XML property names collide after normalization: " + name);
+            }
+            return name;
+        }
+    }
+
+    private static final String XML_SYNTAX_CHARS = "<?xml version=\"1.0\" encoding=\"\"?></> type=&amp;lt;gt;quot;apos;#x0123456789abcdef";
+
+    private static XmlGroup prepareXml(final Properties<?, ?> properties, final String rootElementName, final boolean writeTypeInfo,
+            final XmlEncodingWriter encoder) {
+        validateXmlElementName(rootElementName, "rootElementName", encoder);
+        if (encoder != null && encoder.literalLimit < '\u007f') {
+            validateXmlCharset(encoder);
+        }
+
+        // Reading the source twice could emit an unvalidated key after a refresh or a second
+        // call to a user-defined toString(). Retain value references, never the serialized text.
+        final XmlGroup root = new XmlGroup();
+        Map<Properties<?, ?>, XmlGroup> groups = null;
+        XmlInput current = new XmlInput(null, properties, root);
+
+        while (current != null) {
+            if (!current.entries.hasNext()) {
+                // Empty subclasses need a marker too. Leave nonempty subclasses unmarked
+                // so xmlToJava can derive their nested types.
+                current.group.marker |= writeTypeInfo && current.group.first == null;
+                current.group.complete = true;
+                current = current.parent;
+                continue;
+            }
+
+            final Map.Entry<?, ?> entry = current.entries.next();
+            final Object value = entry.getValue();
+            if (value == null) {
+                continue;
+            }
+
+            final String name = current.readName(entry.getKey(), encoder);
+
+            if (value instanceof Properties<?, ?> nested) {
+                // Flat configurations need neither a traversal stack nor an identity map.
+                // Include the root as soon as we visit the first child to catch self-references.
+                if (groups == null) {
+                    groups = new IdentityHashMap<>(4);
+                    groups.put(properties, root);
+                }
+
+                final XmlGroup parent = current.group;
+                XmlGroup child = groups.get(nested);
+                if (child == null) {
+                    child = new XmlGroup();
+                    child.marker = writeTypeInfo && nested.getClass() == Properties.class;
+                    groups.put(nested, child);
+                    current = new XmlInput(current, nested, child);
+                } else if (!child.complete) {
+                    // Only an active ancestor is a cycle. A completed subtree may have several names.
+                    throw new IllegalArgumentException("Nested properties contain a reference cycle");
+                }
+
+                parent.append(new XmlEntry(name, child, null, null));
+            } else {
+                current.group.addScalar(name, value, writeTypeInfo);
+            }
+        }
+
+        return root;
+    }
+
+    private static void validateXmlCharset(final XmlEncodingWriter encoder) {
+        // Legacy charsets with literalLimit == 0 (e.g. x-MacSymbol, x-IBM834) may not preserve XML prolog,
+        // tag, attribute, or character-reference syntax. Reject them before writing to avoid emitting corrupt XML.
+        if (!XML_SYNTAX_CHARS.codePoints().allMatch(encoder::preserves) || !encoder.charset.name().codePoints().allMatch(encoder::preserves)) {
+            throw new IllegalArgumentException("Destination charset cannot represent XML syntax: " + encoder.charset.name());
         }
     }
 
@@ -1974,17 +2301,27 @@ public final class PropertiesUtil {
      *
      * @param name the candidate element name
      * @param argumentName what {@code name} came from, for the error message
-     * @throws IllegalArgumentException if {@code name} is {@code null} or empty, contains {@code ':'}, or is not a valid
-     *         XML element name
+     * @param encoder the destination encoder, or {@code null} for a Unicode writer
+     * @throws IllegalArgumentException if {@code name} is {@code null} or empty, contains {@code ':'},
+     *         cannot be represented in the destination charset, or is not a valid XML element name
      * @throws IllegalStateException if no DOM implementation is available
      */
-    private static void validateXmlElementName(final String name, final String argumentName) throws IllegalArgumentException, IllegalStateException {
+    private static void validateXmlElementName(final String name, final String argumentName, final XmlEncodingWriter encoder)
+            throws IllegalArgumentException, IllegalStateException {
         if (Strings.isEmpty(name) || name.indexOf(':') >= 0) {
             throw new IllegalArgumentException(argumentName + " must be a non-empty, namespace-free XML element name: " + name);
         }
 
+        final boolean simpleAscii = isSimpleAsciiXmlElementName(name);
+
+        // Verify destination charset representability even on the ASCII fast path when the charset
+        // does not preserve all ASCII (literalLimit < 0x7f, e.g. x-MacSymbol, x-IBM834).
+        if (encoder != null && (!simpleAscii || encoder.literalLimit < '\u007f') && !name.codePoints().allMatch(encoder::preserves)) {
+            throw new IllegalArgumentException(argumentName + " cannot be written in " + encoder.charset.name() + ": " + name);
+        }
+
         // Fast path for standard ASCII XML names ([A-Za-z_][A-Za-z0-9_.-]*), avoiding lock contention and DOM allocation.
-        if (isSimpleAsciiXmlElementName(name)) {
+        if (simpleAscii) {
             return;
         }
 
@@ -2025,26 +2362,16 @@ public final class PropertiesUtil {
         return true;
     }
 
-    /**
-     * Stores the specified properties to the given XML Writer using a single shared {@link BufferedXmlWriter}.
-     *
-     * @param properties the properties to store.
-     * @param rootElementName the name of the root element in the XML.
-     * @param writeTypeInfo if {@code true}, type information will be written as attributes in the XML.
-     * @param output the Writer to which the properties will be stored.
-     * @throws UncheckedIOException if writing or flushing XML property elements to {@code output} fails
-     */
-    private static void storeToXmlInternal(final Properties<?, ?> properties, final String rootElementName, final boolean writeTypeInfo, final Writer output)
-            throws UncheckedIOException {
-        final BufferedXmlWriter bw = Objectory.createBufferedXmlWriter(output);
-        boolean completed = false;
+    private static void storeToXmlInternal(final XmlGroup root, final String name, final String encoding, final Writer output) throws UncheckedIOException {
+        final BufferedXmlWriter bw = Objectory.createBufferedXmlWriter(InternalUtil.checkedOutput(output));
         Throwable primaryFailure = null;
 
         try {
-            bw.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-            writeXmlElement(properties, rootElementName, writeTypeInfo, true, bw);
+            bw.write("<?xml version=\"1.0\" encoding=\"");
+            bw.write(encoding);
+            bw.write("\"?>");
+            writeXmlElements(root, name, bw);
             bw.flush();
-            completed = true;
         } catch (final IOException e) {
             final UncheckedIOException wrapped = new UncheckedIOException(e);
             primaryFailure = wrapped;
@@ -2054,18 +2381,12 @@ public final class PropertiesUtil {
             throw t;
         } finally {
             try {
-                // Discard buffered partial XML on failure so Objectory.recycle(bw) neither flushes a truncated
-                // document nor re-attempts a failed flush and masks primaryFailure.
-                if (!completed) {
-                    bw._reset();
-                }
-
-                // Keep Objectory.recycle(bw) in finally: moving it out of finally leaks the pooled writer/buffers
-                // on failure without preventing partial output (large payloads already flush once the buffer fills).
-                Objectory.recycle(bw);
+                Objectory.recycleWithoutFlush(bw);
             } catch (final Throwable cleanupFailure) {
                 if (primaryFailure != null) {
-                    primaryFailure.addSuppressed(cleanupFailure);
+                    if (primaryFailure != cleanupFailure) {
+                        primaryFailure.addSuppressed(cleanupFailure);
+                    }
                 } else {
                     throw cleanupFailure;
                 }
@@ -2073,75 +2394,128 @@ public final class PropertiesUtil {
         }
     }
 
-    private static void writeXmlElement(final Properties<?, ?> properties, final String rootElementName, final boolean writeTypeInfo, final boolean isFirstCall,
-            final BufferedXmlWriter bw) throws IOException {
-        // A subclass with no emitted children is just as ambiguous as an empty base Properties.
-        // Null values are omitted below, so isEmpty() alone would miss null-only subclasses.
-        // Keep nonempty subclasses unmarked: xmlToJava derives their nested classes from the children.
-        final boolean writePropertiesMarker = !isFirstCall && writeTypeInfo
-                && (properties.getClass().equals(Properties.class) || hasNoNonNullValue(properties));
+    private static void writeXmlElements(final XmlGroup root, final String name, final BufferedXmlWriter writer) throws IOException {
+        writer.write('<');
+        writer.write(name);
+        writer.write('>');
 
-        bw.write('<');
-        bw.write(rootElementName);
+        ArrayDeque<XmlEntry> parents = null;
+        XmlEntry entry = root.first;
+        while (true) {
+            if (entry == null) {
+                if (parents == null || parents.isEmpty()) {
+                    break;
+                }
 
-        if (writePropertiesMarker) {
-            bw.write(' ');
-            bw.write(TYPE);
-            bw.write("=\"");
-            bw.write(PROPERTIES_TYPE_ATTR);
-            bw.write("\">");
-        } else {
-            bw.write('>');
-        }
-
-        for (final Map.Entry<?, ?> entry : properties.entrySet()) { //NOSONAR
-            final Object propValue = entry.getValue();
-
-            if (propValue == null) {
+                final XmlEntry parent = parents.pop();
+                writeEndTag(writer, parent.name);
+                entry = parent.next;
                 continue;
             }
 
-            final String propName = entry.getKey().toString();
+            writer.write('<');
+            writer.write(entry.name);
+            final String attribute = entry.value instanceof XmlGroup child && child.marker ? PROPERTIES_TYPE_ATTR : entry.attribute;
+            if (attribute != null) {
+                writer.write(" type=\"");
+                writer.write(attribute);
+                writer.write('"');
+            }
+            writer.write('>');
 
-            if (propValue instanceof Properties) {
-                writeXmlElement((Properties<?, ?>) propValue, propName, writeTypeInfo, false, bw);
-            } else {
-                final Type<Object> type = Type.of(propValue.getClass());
-
-                bw.write('<');
-                bw.write(propName);
-
-                if (writeTypeInfo) {
-                    // escape: parameterized declaring names contain '<'/'>', which are
-                    // illegal inside an XML attribute value (the output couldn't be re-parsed).
-                    bw.write(" type=\"");
-                    bw.write(escapeTypeAttr(loadableTypeAttr(type, propName)));
-                    bw.write("\">");
-                } else {
-                    bw.write('>');
+            if (entry.value instanceof XmlGroup group) {
+                if (parents == null) {
+                    parents = new ArrayDeque<>();
                 }
-
-                type.serializeTo(bw, propValue, xsc);
-
-                bw.write("</");
-                bw.write(propName);
-                bw.write('>');
+                parents.push(entry);
+                entry = group.first;
+            } else {
+                XmlValues.write(writer, entry);
+                writeEndTag(writer, entry.name);
+                entry = entry.next;
             }
         }
 
-        bw.write("</");
-        bw.write(rootElementName);
-        bw.write('>');
+        writeEndTag(writer, name);
     }
 
-    private static boolean hasNoNonNullValue(final Properties<?, ?> properties) {
-        for (final Object value : properties.values()) {
-            if (value != null) {
-                return false;
+    // Keep the XML serializer out of plain property loads.
+    private static final class XmlValues {
+        private static final XmlSerConfig CONFIG = XmlSerConfig.create()
+                .setTagByPropertyName(true)
+                .setWriteTypeInfo(false)
+                .setDateTimeFormat(DateTimeFormat.ISO_8601_DATE_TIME)
+                .setExclusion(Exclusion.NONE)
+                .setIgnoredPropNames((Map<Class<?>, Set<String>>) null);
+
+        static void write(final BufferedXmlWriter writer, final XmlEntry entry) throws IOException {
+            final Object value = entry.value;
+            if (entry.type == null) {
+                writer.write((String) value);
+                return;
+            }
+            if (value instanceof StringBuilder || value instanceof StringBuffer || value instanceof MutableChar) {
+                // Preflight cannot freeze mutable text. Check and write one snapshot here
+                // without retaining snapshots of every property until the document is complete.
+                final String text = value.toString();
+                if (BufferedXmlWriter.isSimpleXml10Text(text)) {
+                    writer.write(text);
+                } else {
+                    validateXmlScalar(entry.name, text);
+                    writer.writeCharacter(text);
+                }
+                return;
+            }
+
+            if (entry.attribute != null && value instanceof Character ch && Character.isWhitespace(ch)) {
+                // The reader strips text before conversion. A single digit is
+                // the digit itself, so tab needs a second digit in its code.
+                writer.write(ch == '\t' ? "09" : Integer.toString(ch));
+                return;
+            }
+
+            if (value instanceof Instant instant) {
+                // Instant has an extra year at each end of the UTC calendar range. Its own
+                // ISO spelling covers those years without converting through OffsetDateTime.
+                writer.write((entry.attribute == null ? instant.truncatedTo(ChronoUnit.SECONDS) : instant).toString());
+                return;
+            }
+
+            final String exact = entry.attribute == null ? null : preciseTimeText(value);
+            if (exact == null) {
+                entry.type.serializeTo(writer, value, CONFIG);
+            } else {
+                writer.writeCharacter(exact);
             }
         }
 
-        return true;
+        // Keep whole-second spellings wherever they reconstruct the value. Use only
+        // built-in classes here so a custom date subclass still controls its format.
+        private static String preciseTimeText(final Object value) {
+            if (value instanceof java.util.Date date) {
+                final Class<?> cls = date.getClass();
+                if (cls == Timestamp.class && ((Timestamp) date).getNanos() != 0
+                        || (cls == java.util.Date.class || cls == java.sql.Date.class || cls == java.sql.Time.class) && date.getTime() % 1000 != 0) {
+                    return Dates.formatExactUtcDate(date);
+                }
+            } else if (value.getClass() == java.util.GregorianCalendar.class) {
+                final java.util.GregorianCalendar calendar = (java.util.GregorianCalendar) value;
+                if (calendar.getTimeInMillis() % 1000 != 0) {
+                    return Dates.format(calendar, Dates.ISO_8601_TIMESTAMP_FORMAT);
+                }
+            } else if (value instanceof OffsetDateTime offset && offset.getNano() != 0
+                    || value instanceof ZonedDateTime zoned && (zoned.getNano() != 0 || !(zoned.getZone() instanceof ZoneOffset))) {
+                return value.toString();
+            }
+
+            return null;
+        }
+    }
+
+    private static void writeEndTag(final BufferedXmlWriter writer, final String name) throws IOException {
+        writer.write("</");
+        writer.write(name);
+        writer.write('>');
     }
 
     /**
@@ -2228,10 +2602,12 @@ public final class PropertiesUtil {
      *        inside it is ignored; the string is parsed as-is.
      * @param sourcePath the source path where the generated Java code will be saved (e.g., "src/main/java").
      * @param packageName the package name for the generated Java class, or {@code null}/empty for the default package.
-     * @param className the name of the generated Java class; if {@code null}, the normalized and capitalized XML root name is used.
-     * @param isPublicField currently has NO effect on the generated source: properties are stored in the inherited {@code Properties} map and no fields are emitted, so the generated class is identical for {@code true} and {@code false}.
+     * @param className the class name, defaulting to the normalized and capitalized XML root name.
+     *        The names {@code java} and {@code com} would hide packages referenced by the generated class.
+     * @param isPublicField retained for compatibility. The generated class stores properties in its inherited map for both settings.
      * @throws IllegalArgumentException if {@code xml} is {@code null}, a source path or generated Java identifier is invalid, an unsupported or
      *         disallowed type is declared, or a nested class would have the same name as an enclosing class.
+     *         Generated identifiers cannot contain characters ignored by the Java compiler.
      * @throws RuntimeException if XML parsing fails, the document has no root element, sibling element names
      *         collide after property-name normalization, or reading XML or writing the generated source fails
      */
@@ -2269,10 +2645,12 @@ public final class PropertiesUtil {
      *        {@link #loadFromXml(File)}.
      * @param sourcePath the source path where the generated Java code will be saved (e.g., "src/main/java").
      * @param packageName the package name for the generated Java class, or {@code null}/empty for the default package.
-     * @param className the name of the generated Java class; if {@code null}, the normalized and capitalized XML root name is used.
-     * @param isPublicField currently has NO effect on the generated source: properties are stored in the inherited {@code Properties} map and no fields are emitted, so the generated class is identical for {@code true} and {@code false}.
+     * @param className the class name, defaulting to the normalized and capitalized XML root name.
+     *        The names {@code java} and {@code com} would hide packages referenced by the generated class.
+     * @param isPublicField retained for compatibility. The generated class stores properties in its inherited map for both settings.
      * @throws IllegalArgumentException if {@code xml} is {@code null} or is a directory, a source path or generated Java identifier is
      *         invalid, an unsupported or disallowed type is declared, or a nested class would have the same name as an enclosing class.
+     *         Generated identifiers cannot contain characters ignored by the Java compiler.
      * @throws RuntimeException if XML parsing fails, the document has no root element, sibling element names
      *         collide after property-name normalization, or reading XML or writing the generated source fails
      */
@@ -2316,20 +2694,22 @@ public final class PropertiesUtil {
      *        selects the charset.
      * @param sourcePath the source path where the generated Java code will be saved (e.g., "src/main/java").
      * @param packageName the package name for the generated Java class, or {@code null}/empty for the default package.
-     * @param className the name of the generated Java class; if {@code null}, the normalized and capitalized XML root name is used.
-     * @param isPublicField currently has NO effect on the generated source: properties are stored in the inherited {@code Properties} map and no fields are emitted, so the generated class is identical for {@code true} and {@code false}.
+     * @param className the class name, defaulting to the normalized and capitalized XML root name.
+     *        The names {@code java} and {@code com} would hide packages referenced by the generated class.
+     * @param isPublicField retained for compatibility. The generated class stores properties in its inherited map for both settings.
      * @throws IllegalArgumentException if {@code xml} is {@code null}, a source path or generated Java identifier is invalid, an unsupported or
      *         disallowed type is declared, or a nested class would have the same name as an enclosing class.
+     *         Generated identifiers cannot contain characters ignored by the Java compiler.
      * @throws RuntimeException if XML parsing fails, the document has no root element, sibling element names
      *         collide after property-name normalization, or reading XML or writing the generated source fails
      */
-    public static void xmlToJava(final InputStream xml, final String sourcePath, final String packageName, final String className, final boolean isPublicField)
-            throws IllegalArgumentException, RuntimeException {
+    public static void xmlToJava(final InputStream xml, final String sourcePath, final String packageName, final String className,
+            @SuppressWarnings("unused") final boolean isPublicField) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
 
         // Byte source: pass the raw stream so the parser applies the document's own encoding
         // declaration (and BOM sniffing) rather than a charset chosen here. See xmlToJava(File).
-        xmlToJava(new InputSource(leaveOpen(xml)), sourcePath, packageName, className, isPublicField);
+        xmlToJava(new InputSource(InternalUtil.checkedInput(xml, false)), sourcePath, packageName, className);
     }
 
     /**
@@ -2357,37 +2737,20 @@ public final class PropertiesUtil {
      *        character source, any {@code encoding=} declaration in the document is ignored.
      * @param sourcePath the source path where the generated Java code will be saved (e.g., "src/main/java").
      * @param packageName the package name for the generated Java class, or {@code null}/empty for the default package.
-     * @param className the name of the generated Java class. If {@code null}, uses the normalized and capitalized root element name.
-     * @param isPublicField currently has NO effect on the generated source: properties are stored in the inherited {@code Properties} map and no fields are emitted, so the generated class is identical for {@code true} and {@code false}.
+     * @param className the class name, defaulting to the normalized and capitalized XML root name.
+     *        The names {@code java} and {@code com} would hide packages referenced by the generated class.
+     * @param isPublicField retained for compatibility. The generated class stores properties in its inherited map for both settings.
      * @throws IllegalArgumentException if {@code xml} is {@code null}, a source path or generated Java identifier is invalid, an unsupported or
      *         disallowed type is declared, or a nested class would have the same name as an enclosing class.
+     *         Generated identifiers cannot contain characters ignored by the Java compiler.
      * @throws RuntimeException if XML parsing fails, the document has no root element, sibling element names
      *         collide after property-name normalization, or reading XML or writing the generated source fails
      */
-    public static void xmlToJava(final Reader xml, final String sourcePath, final String packageName, final String className, final boolean isPublicField)
-            throws IllegalArgumentException, RuntimeException {
+    public static void xmlToJava(final Reader xml, final String sourcePath, final String packageName, final String className,
+            @SuppressWarnings("unused") final boolean isPublicField) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
 
-        xmlToJava(new InputSource(leaveOpen(xml)), sourcePath, packageName, className, isPublicField);
-    }
-
-    // DOM parsers may close their input. Public stream/reader overloads leave ownership with the caller.
-    private static InputStream leaveOpen(final InputStream source) {
-        return source == null ? null : new java.io.FilterInputStream(source) {
-            @Override
-            public void close() {
-                // The caller closes the original stream.
-            }
-        };
-    }
-
-    private static Reader leaveOpen(final Reader source) {
-        return source == null ? null : new java.io.FilterReader(source) {
-            @Override
-            public void close() {
-                // The caller closes the original reader.
-            }
-        };
+        xmlToJava(new InputSource(InternalUtil.checkedInput(xml, false)), sourcePath, packageName, className);
     }
 
     /**
@@ -2399,12 +2762,11 @@ public final class PropertiesUtil {
      * @param sourcePath the source path where the generated Java code will be saved
      * @param packageName the package name for the generated Java class, or {@code null}/empty for the default package
      * @param className the name of the generated Java class; if {@code null}, the normalized and capitalized XML root name is used
-     * @param isPublicField retained for signature compatibility; has no effect on the generated source
      * @throws IllegalArgumentException if {@code sourcePath} is null or empty, or a supplied package or class name is not a valid Java identifier
      * @throws RuntimeException if parsing the XML, validating the generated structure, or writing the Java source fails
      */
     @SuppressFBWarnings("REC_CATCH_EXCEPTION")
-    private static void xmlToJava(final InputSource xml, final String sourcePath, final String packageName, String className, final boolean isPublicField)
+    private static void xmlToJava(final InputSource xml, final String sourcePath, final String packageName, final String className)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotEmpty(sourcePath, cs.sourcePath);
         validatePackageName(packageName);
@@ -2419,36 +2781,24 @@ public final class PropertiesUtil {
                 throw new RuntimeException("No document element found in XML source");
             }
 
-            // Normalized sibling names would generate duplicate accessors and map keys.
-            if (hasDuplicatedPropName(root)) {
-                throw new RuntimeException("The source XML document contains sibling element names that collide after property-name normalization.");
+            validateXmlPropertyNames(root);
+
+            final String name = className == null ? Strings.capitalize(Beans.normalizePropNameUncached(root.getNodeName())) : className;
+            // These legal identifiers hide the first component of fully qualified names
+            // used even in the extends clause. Reject before replacing any existing file.
+            if ("java".equals(name) || "com".equals(name)) {
+                throw new IllegalArgumentException("Generated class name hides a required package: " + name);
             }
 
-            if (className == null) {
-                className = generatedClassName(root);
-            } else {
-                checkJavaTypeIdentifier(className, cs.className);
-            }
-
-            validateGeneratedStructure(root, className, N.newHashSet());
-
-            // Generate completely in memory first. Invalid type declarations or identifiers must not
-            // delete/truncate an existing source file before generation has succeeded.
-            final java.io.StringWriter generatedSource = new java.io.StringWriter();
-
-            if (Strings.isNotEmpty(packageName)) {
-                generatedSource.write("package " + packageName + ";" + IOUtil.LINE_SEPARATOR_UNIX);
-                generatedSource.write(IOUtil.LINE_SEPARATOR_UNIX);
-            }
-
-            xmlPropertiesToJava(root, className, isPublicField, "", true, generatedSource);
-
+            final List<GeneratedClass> classes = generatedClasses(root, name);
             final String classFilePath = ClassUtil.makeFolderForPackage(sourcePath, Strings.isEmpty(packageName) ? null : packageName);
-            final File classFile = new File(classFilePath + className + ".java");
+            final File classFile = new File(classFilePath + name + ".java");
 
-            try (Writer writer = IOUtil.newFileWriter(classFile, Charsets.UTF_8)) {
-                writer.write(generatedSource.toString());
-                writer.flush();
+            try (Writer writer = IOUtil.newBufferedWriter(classFile, Charsets.UTF_8)) {
+                if (Strings.isNotEmpty(packageName)) {
+                    writer.write("package " + packageName + ";\n\n");
+                }
+                writeGeneratedClasses(classes, writer);
             }
         } catch (final Exception e) {
             throw ExceptionUtil.toRuntimeException(e, true);
@@ -2473,7 +2823,7 @@ public final class PropertiesUtil {
      * @throws IllegalArgumentException if {@code identifier} is null, empty, or not a valid Java identifier
      */
     private static void checkJavaIdentifier(final String identifier, final String argumentName) throws IllegalArgumentException {
-        if (!Strings.isValidJavaIdentifier(identifier)) {
+        if (!Strings.isValidJavaIdentifier(identifier) || !identifier.equals(Strings.javaIdentifierSpelling(identifier))) {
             throw new IllegalArgumentException(argumentName + " must be a valid Java identifier: " + identifier);
         }
     }
@@ -2488,257 +2838,221 @@ public final class PropertiesUtil {
      *         including a restricted type identifier such as {@code record} or {@code var}
      */
     private static void checkJavaTypeIdentifier(final String identifier, final String argumentName) throws IllegalArgumentException {
-        if (!Strings.isValidJavaTypeIdentifier(identifier)) {
+        // javac ignores some code points when matching identifiers. Reject them here
+        // so the public type, filename and accessor names have the same spelling.
+        if (!Strings.isValidJavaTypeIdentifier(identifier) || !identifier.equals(Strings.javaIdentifierSpelling(identifier))) {
             throw new IllegalArgumentException(argumentName + " must be a valid Java type name: " + identifier);
         }
     }
 
-    /**
-     * Derives and validates a Java class name from an XML element name.
-     *
-     * @throws IllegalArgumentException if the normalized and capitalized element name is not a valid Java type identifier
-     */
-    private static String generatedClassName(final Node node) throws IllegalArgumentException {
-        final String className = Strings.capitalize(Beans.normalizePropName(node.getNodeName()));
-        checkJavaTypeIdentifier(className, "XML element name");
-        return className;
+    private record GeneratedProperty(String name, String accessor, String type) {
     }
 
-    /**
-     * Validates names used by the generated class and its nested classes.
-     *
-     * @throws IllegalArgumentException if a generated class or property name is not a valid Java identifier for its
-     *         declaration, or a nested class has the same name as one of its enclosing classes
-     */
-    private static void validateGeneratedStructure(final Node node, final String className, final Set<String> enclosingClassNames)
-            throws IllegalArgumentException {
-        checkJavaTypeIdentifier(className, "generated class name");
-
-        if (!enclosingClassNames.add(className)) {
-            throw new IllegalArgumentException("A generated nested class has the same name as an enclosing class: " + className);
-        }
-
-        try {
-            final Set<String> capitalizedPropNames = N.newHashSet();
-            // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in loadFromXml.
-            for (Node childNode = node.getFirstChild(); childNode != null; childNode = childNode.getNextSibling()) {
-                if (childNode.getNodeType() != Node.ELEMENT_NODE) {
-                    continue;
-                }
-
-                final String propName = Beans.normalizePropName(childNode.getNodeName());
-                checkJavaIdentifier(propName, "normalized XML property name");
-
-                final String capitalizedName = Strings.capitalize(propName);
-                if (!capitalizedPropNames.add(capitalizedName)) {
-                    throw new RuntimeException(
-                            "The source XML document contains sibling element names that collide after accessor/class capitalization: " + capitalizedName);
-                }
-
-                if (!XmlUtil.isTextElement(childNode) && Strings.isEmpty(XmlUtil.getAttribute(childNode, TYPE))) {
-                    validateGeneratedStructure(childNode, generatedClassName(childNode), enclosingClassNames);
-                }
-            }
-        } finally {
-            enclosingClassNames.remove(className);
-        }
+    private record GeneratedClass(String name, int depth, boolean hasChildNodes, List<GeneratedProperty> properties) {
     }
 
-    private static void xmlPropertiesToJava(final Node xmlNode, String className, final boolean isPublicField, final String spaces, final boolean isRoot,
-            final Writer output) throws IOException {
-        if (className == null) {
-            className = generatedClassName(xmlNode);
-        }
+    /** Validate and resolve every declaration before opening the output file. */
+    private static List<GeneratedClass> generatedClasses(final Node root, final String className) {
+        final List<GeneratedClass> classes = new ArrayList<>();
+        final Set<String> enclosing = N.newHashSet();
 
-        if (isRoot) {
-            output.write(spaces + "/**" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(spaces + " * Auto-generated by Abacus." + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(spaces + " */" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(spaces + "public class " + className + " extends " + Properties.class.getCanonicalName() + "<java.lang.String, java.lang.Object> {"
-                    + IOUtil.LINE_SEPARATOR_UNIX);
-        } else {
-            output.write(IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(spaces + "public static class " + className + " extends " + Properties.class.getCanonicalName()
-                    + "<java.lang.String, java.lang.Object> {" + IOUtil.LINE_SEPARATOR_UNIX);
-        }
+        // Each open class needs only its next child and the accessor names seen so far.
+        // Record declarations in source order so the writer can stream even large classes.
+        class Level {
+            final GeneratedClass declaration;
+            final Set<String> accessors = N.newHashSet();
+            Node next;
 
-        // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in loadFromXml.
-        if (xmlNode.getFirstChild() != null) {
-            final Set<String> propNameSet = N.newHashSet();
-
-            String propName = null;
-
-            final String methodSpace = spaces + "    ";
-            String typeName = null;
-
-            for (Node childNode = xmlNode.getFirstChild(); childNode != null; childNode = childNode.getNextSibling()) {
-                if (childNode.getNodeType() != Node.ELEMENT_NODE) {
-                    continue;
+            Level(final Node node, final String name) {
+                checkJavaTypeIdentifier(name, "generated class name");
+                if (!enclosing.add(name)) {
+                    throw new IllegalArgumentException("A generated nested class has the same name as an enclosing class: " + name);
                 }
 
-                propName = Beans.normalizePropName(childNode.getNodeName());
-
-                if (propNameSet.contains(propName)) {
-                    continue;
-                }
-
-                propNameSet.add(propName);
-
-                output.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                typeName = getTypeName(childNode, propName);
-
-                writeMethod(methodSpace, propName, typeName, output);
-            }
-
-            // Retain generic mutation methods for compatibility, but deprecate them in favor of
-            // the generated property-specific accessors.
-            output.write(IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Deprecated" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Override" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "public " + className + " set(java.lang.String propName, java.lang.Object propValue) {" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "    " + "return (" + className + ") super.set(propName, propValue);" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-
-            output.write(IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Deprecated" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Override" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "public java.lang.Object put(java.lang.String propName, java.lang.Object propValue) {" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "    " + "return super.put(propName, propValue);" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-
-            output.write(IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Deprecated" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Override" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(
-                    methodSpace + "public void putAll(java.util.Map<? extends java.lang.String, ? extends java.lang.Object> m) {" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "    " + "super.putAll(m);" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-
-            output.write(IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Deprecated" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "@java.lang.Override" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "public java.lang.Object remove(java.lang.Object propName) {" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "    " + "return super.remove(propName);" + IOUtil.LINE_SEPARATOR_UNIX);
-            output.write(methodSpace + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-
-            //    output.write(IOUtil.LINE_SEPARATOR_UNIX);
-            //    output.write(methodSpace + "@Deprecated" + IOUtil.LINE_SEPARATOR_UNIX);
-            //    output.write(methodSpace + "@Override" + IOUtil.LINE_SEPARATOR_UNIX);
-            //    output.write(methodSpace + "public void clear() {" + IOUtil.LINE_SEPARATOR_UNIX);
-            //    output.write(methodSpace + "    " + "super.clear();" + IOUtil.LINE_SEPARATOR_UNIX);
-            //    output.write(methodSpace + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-
-            propNameSet.clear();
-
-            for (Node childNode = xmlNode.getFirstChild(); childNode != null; childNode = childNode.getNextSibling()) {
-                if (childNode.getNodeType() != Node.ELEMENT_NODE) {
-                    continue;
-                }
-
-                propName = Beans.normalizePropName(childNode.getNodeName());
-
-                if (propNameSet.contains(propName) || Strings.isNotEmpty(XmlUtil.getAttribute(childNode, TYPE))) {
-                    continue;
-                }
-
-                propNameSet.add(propName);
-
-                // !isTextElement = has at least one element child. Don't use getChildNodes().getLength() > 1:
-                // in compact XML (no whitespace text nodes, e.g. the output of storeToXml) a nested element
-                // with a single child element has length 1, while loadFromXml still treats it as a nested
-                // Properties (XmlUtil.isTextElement). The two must agree or the generated accessors are wrong.
-                if (!XmlUtil.isTextElement(childNode)) {
-                    xmlPropertiesToJava(childNode, null, isPublicField, spaces + "    ", false, output);
-                }
+                final Node first = node.getFirstChild();
+                declaration = new GeneratedClass(name, enclosing.size() - 1, first != null, new ArrayList<>());
+                classes.add(declaration);
+                next = firstElement(first);
             }
         }
 
-        output.write(spaces + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-    }
-
-    private static void writeMethod(final String spaces, final String propName, final String typeName, final Writer output) throws IOException {
-        output.write(spaces + "public " + typeName + " get" + Strings.capitalize(propName) + "() {" + IOUtil.LINE_SEPARATOR_UNIX);
-        output.write(spaces + "    " + "return (" + typeName + ") super.get(\"" + propName + "\");" + IOUtil.LINE_SEPARATOR_UNIX);
-        output.write(spaces + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-
-        output.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-        output.write(spaces + "public void set" + Strings.capitalize(propName) + "(" + typeName + " " + propName + ") {" + IOUtil.LINE_SEPARATOR_UNIX);
-        output.write(spaces + "    " + "super.put(\"" + propName + "\", " + propName + ");" + IOUtil.LINE_SEPARATOR_UNIX);
-
-        output.write(spaces + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-
-        output.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-        output.write(spaces + "public void remove" + Strings.capitalize(propName) + "() {" + IOUtil.LINE_SEPARATOR_UNIX);
-        output.write(spaces + "    " + "super.remove(\"" + propName + "\");" + IOUtil.LINE_SEPARATOR_UNIX);
-        output.write(spaces + "}" + IOUtil.LINE_SEPARATOR_UNIX);
-    }
-
-    /**
-     * Resolves the Java source type of an XML property.
-     *
-     * @throws IllegalArgumentException if a declared XML type is not allowed or cannot be resolved, denotes {@code void}, or has no canonical Java source name
-     */
-    private static String getTypeName(final Node node, final String propName) throws IllegalArgumentException {
-        // A node with an element child is a nested Properties type; a text-only node is a String property.
-        // Must match loadFromXml's detection (XmlUtil.isTextElement) — see comment in xmlPropertiesToJava.
-        final boolean isTextElement = XmlUtil.isTextElement(node);
-        String typeName = isTextElement ? "java.lang.String" : Strings.capitalize(propName);
-        final String typeAttr = XmlUtil.getAttribute(node, TYPE);
-
-        if (Strings.isNotEmpty(typeAttr)) {
-            if (PROPERTIES_TYPE_ATTR.equals(Strings.strip(typeAttr))) {
-                typeName = Properties.class.getCanonicalName() + "<java.lang.String, java.lang.Object>";
-            } else {
-                // Enforce the same XML type allowlist as loadFromXml.
-                // Owner decision 2026-11-28 (do not change): no structural "element node must be Properties" rejection here or in
-                // loadFromXml (legacy files may carry other type attributes on element nodes); only the allowlist applies.
-                final Type<?> type = XmlUtil.getAttributeType(node);
-                if (type == null || type.javaType() == void.class) {
-                    throw new IllegalArgumentException("Unsupported XML property type: " + typeAttr);
-                }
-
-                typeName = Properties.class.equals(type.javaType()) ? Properties.class.getCanonicalName() + "<java.lang.String, java.lang.Object>"
-                        : type.javaType().getCanonicalName();
-
-                if (typeName == null) {
-                    throw new IllegalArgumentException("The XML property type has no canonical Java source name: " + typeAttr);
-                }
-            }
-        }
-
-        return typeName;
-    }
-
-    private static boolean hasDuplicatedPropName(final Node node) {
-        if (node.getFirstChild() == null) {
-            return false;
-        }
-
-        String propName = null;
-
-        final Set<String> propNameSet = N.newHashSet();
-
-        // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in loadFromXml.
-        for (Node childNode = node.getFirstChild(); childNode != null; childNode = childNode.getNextSibling()) {
-            if (childNode.getNodeType() != Node.ELEMENT_NODE) {
+        final ArrayDeque<Level> stack = new ArrayDeque<>();
+        stack.push(new Level(root, className));
+        while (!stack.isEmpty()) {
+            final Level current = stack.peek();
+            final Node child = current.next;
+            if (child == null) {
+                enclosing.remove(current.declaration.name());
+                stack.pop();
                 continue;
             }
 
-            propName = Beans.normalizePropName(childNode.getNodeName());
+            current.next = firstElement(child.getNextSibling());
+            final String name = Beans.normalizePropNameUncached(child.getNodeName());
+            checkJavaIdentifier(name, "normalized XML property name");
+            final String accessor = Strings.capitalize(name);
+            if (!current.accessors.add(accessor)) {
+                throw new ParsingException(
+                        "The source XML document contains sibling element names that collide after accessor/class capitalization: " + accessor);
+            }
 
-            // !isTextElement (instead of getChildNodes().getLength() > 1) so duplicates nested below a
-            // compact single-child chain are still found — xmlToJava only checks the document root.
-            if (propNameSet.contains(propName) || (!XmlUtil.isTextElement(childNode) && hasDuplicatedPropName(childNode))) {
-                return true;
-            } else {
-                propNameSet.add(propName);
+            final String attribute = XmlUtil.getAttribute(child, TYPE);
+            final boolean text = XmlUtil.isTextElement(child);
+            // Only an absent type attribute implies a generated nested class; an explicit empty type=""
+            // must be validated and rejected consistently with type="   " and text elements with type="".
+            final boolean nested = !text && attribute == null;
+            final String type = nested ? accessor : generatedTypeName(child, attribute);
+            current.declaration.properties().add(new GeneratedProperty(name, accessor, type));
+            if (nested) {
+                stack.push(new Level(child, accessor));
             }
         }
 
-        return false;
+        return classes;
+    }
+
+    private static String generatedTypeName(final Node node, final String attribute) {
+        if (attribute == null) {
+            return "java.lang.String";
+        }
+
+        if (PROPERTIES_TYPE_ATTR.equals(Strings.strip(attribute))) {
+            return GENERATED_PROPERTIES_TYPE;
+        }
+
+        // Owner decision 2026-11-28 (do not change): legacy element nodes may carry other
+        // type attributes. Apply only the allowlist here, without a structural restriction.
+        final Type<?> type = XmlUtil.getAttributeType(node);
+        if (type == null || type.javaType() == void.class) {
+            throw new IllegalArgumentException("Unsupported XML property type: " + attribute);
+        }
+
+        final String name = type.javaType() == Properties.class ? GENERATED_PROPERTIES_TYPE : type.javaType().getCanonicalName();
+        if (name == null) {
+            throw new IllegalArgumentException("The XML property type has no canonical Java source name: " + attribute);
+        }
+
+        return name;
+    }
+
+    private static void writeGeneratedClasses(final List<GeneratedClass> classes, final Writer output) throws IOException {
+        int open = 0;
+        for (final GeneratedClass declaration : classes) {
+            while (open > declaration.depth()) {
+                line(output, "    ".repeat(--open), "}");
+            }
+
+            final String indent = "    ".repeat(open);
+            if (open == 0) {
+                output.write("/**\n * Auto-generated by Abacus.\n */\n");
+                line(output, indent, "public class " + declaration.name() + " extends " + GENERATED_PROPERTIES_TYPE + " {");
+            } else {
+                output.write('\n');
+                line(output, indent, "public static class " + declaration.name() + " extends " + GENERATED_PROPERTIES_TYPE + " {");
+            }
+
+            open++;
+            if (declaration.hasChildNodes()) {
+                final String methodIndent = indent + "    ";
+                for (final GeneratedProperty property : declaration.properties()) {
+                    writeAccessors(output, methodIndent, property);
+                }
+
+                // Preserve the old distinction between <root/> and a root containing text.
+                writeMutationMethods(output, methodIndent, declaration.name());
+            }
+        }
+
+        while (open > 0) {
+            line(output, "    ".repeat(--open), "}");
+        }
+    }
+
+    private static void writeAccessors(final Writer output, final String indent, final GeneratedProperty property) throws IOException {
+        final String name = property.name();
+        final String type = property.type();
+
+        output.write('\n');
+        line(output, indent, "public " + type + " get" + property.accessor() + "() {");
+        line(output, indent, "    return (" + type + ") super.get(\"" + name + "\");");
+        line(output, indent, "}");
+
+        output.write('\n');
+        line(output, indent, "public void set" + property.accessor() + "(" + type + " " + name + ") {");
+        line(output, indent, "    super.put(\"" + name + "\", " + name + ");");
+        line(output, indent, "}");
+
+        output.write('\n');
+        line(output, indent, "public void remove" + property.accessor() + "() {");
+        line(output, indent, "    super.remove(\"" + name + "\");");
+        line(output, indent, "}");
+    }
+
+    // Retain generic mutation methods for compatibility but deprecate them in favor of typed accessors.
+    private static void writeMutationMethods(final Writer output, final String indent, final String name) throws IOException {
+        writeOverride(output, indent, name + " set(java.lang.String propName, java.lang.Object propValue)",
+                "return (" + name + ") super.set(propName, propValue)");
+        writeOverride(output, indent, "java.lang.Object put(java.lang.String propName, java.lang.Object propValue)", "return super.put(propName, propValue)");
+        writeOverride(output, indent, "void putAll(java.util.Map<? extends java.lang.String, ? extends java.lang.Object> m)", "super.putAll(m)");
+        writeOverride(output, indent, "java.lang.Object remove(java.lang.Object propName)", "return super.remove(propName)");
+    }
+
+    private static void writeOverride(final Writer output, final String indent, final String declaration, final String body) throws IOException {
+        output.write('\n');
+        line(output, indent, "@java.lang.Deprecated");
+        line(output, indent, "@java.lang.Override");
+        line(output, indent, "public " + declaration + " {");
+        line(output, indent, "    " + body + ";");
+        line(output, indent, "}");
+    }
+
+    private static void line(final Writer output, final String indent, final String text) throws IOException {
+        output.write(indent);
+        output.write(text);
+        output.write('\n');
+    }
+
+    private static void validateXmlPropertyNames(final Node root) {
+        ArrayDeque<Node> pending = null;
+        Node first = firstElement(root.getFirstChild());
+
+        while (first != null) {
+            Set<String> names = null;
+            for (Node child = first; child != null;) {
+                final Node next = firstElement(child.getNextSibling());
+                // Ignore trailing whitespace and comments when deciding whether
+                // a sibling group needs duplicate detection.
+                if (child == first && next != null) {
+                    names = N.newHashSet();
+                }
+
+                if (names != null && !names.add(Beans.normalizePropNameUncached(child.getNodeName()))) {
+                    throw new ParsingException("The source XML document contains sibling element names that collide after property-name normalization.");
+                }
+
+                final Node nested = firstElement(child.getFirstChild());
+                if (nested != null) {
+                    if (pending == null) {
+                        pending = new ArrayDeque<>();
+                    }
+                    pending.push(nested);
+                }
+
+                child = next;
+            }
+
+            first = pending == null ? null : pending.pollFirst();
+        }
+    }
+
+    // Walk sibling links. Interleaved NodeList.item() traversals can invalidate the
+    // JDK DOM's shared list cache and make repeated child access quadratic.
+    private static Node firstElement(Node node) {
+        while (node != null && node.getNodeType() != Node.ELEMENT_NODE) {
+            node = node.getNextSibling();
+        }
+
+        return node;
     }
 
     /**
@@ -3105,9 +3419,9 @@ public final class PropertiesUtil {
          * @return the back-off applied, in milliseconds
          */
         long recordRefreshFailure(final long failedModifiedTime, final long maxBackoffMillis) {
-            if (failedModifiedTime != lastFailedModifiedTime) {
+            if (failedModifiedTime != lastFailedModifiedTime || refreshBackoffMillis == 0) {
                 lastFailedModifiedTime = failedModifiedTime;
-                refreshBackoffMillis = REFRESH_PERIOD_MILLIS;
+                refreshBackoffMillis = Math.min(maxBackoffMillis, REFRESH_PERIOD_MILLIS);
             } else {
                 refreshBackoffMillis = Math.min(maxBackoffMillis, Math.max(REFRESH_PERIOD_MILLIS, refreshBackoffMillis * 2));
             }

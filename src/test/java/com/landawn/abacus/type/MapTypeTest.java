@@ -1,15 +1,23 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.math.BigDecimal;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.util.AbstractMap.SimpleImmutableEntry;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -18,9 +26,16 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.IntFunctions;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Objectory;
+import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.TypeReference;
 
 import lombok.Data;
@@ -70,6 +85,150 @@ public class MapTypeTest extends TestBase {
     }
 
     @Test
+    public void declaredKeyAndValueAliasesSurviveNestedMapsAndLists() {
+        final byte[] bytes = { 1, 2 };
+        final Map<Boolean, byte[]> element = Map.of(true, bytes);
+
+        for (final String name : List.of("Map", "ImmutableMap")) {
+            final Type<Map<Boolean, List<Map<Boolean, byte[]>>>> nested = Type.of(name + "<BooleanInt, List<Map<BooleanChar, Base64Encoded>>>");
+            final Map<Boolean, List<Map<Boolean, byte[]>>> map = Map.of(true, List.of(element, element));
+            final String text = nested.stringOf(name.equals("Map") ? map : ImmutableMap.copyOf(map));
+            assertEquals("{\"1\": [{\"Y\": \"AQI=\"}, {\"Y\": \"AQI=\"}]}", text);
+            final List<Map<Boolean, byte[]>> restored = nested.valueOf(text).get(true);
+            assertArrayEquals(bytes, restored.get(0).get(true));
+            assertArrayEquals(bytes, restored.get(1).get(true));
+
+            final Type<Map<byte[], Boolean>> keyType = Type.of(name + "<Base64Encoded, BooleanChar>");
+            final String keyText = keyType.stringOf(name.equals("Map") ? Map.of(bytes, false) : ImmutableMap.of(bytes, false));
+            assertEquals("{\"AQI=\": \"N\"}", keyText);
+            assertArrayEquals(bytes, keyType.valueOf(keyText).keySet().iterator().next());
+        }
+
+        final Type<List<Map<Boolean, byte[]>>> list = Type.of("List<Map<BooleanChar, Base64Encoded>>");
+        assertArrayEquals(bytes, list.valueOf(list.stringOf(List.of(element))).getFirst().get(true));
+
+        final Type<Map<String, Map.Entry<Boolean, byte[]>>> entries = Type.of("Map<String, Map.Entry<BooleanChar, Base64Encoded>>");
+        final String nestedEntry = entries.stringOf(Map.of("entry", new SimpleImmutableEntry<>(true, bytes)));
+        assertEquals("{\"entry\": {\"Y\":\"AQI=\"}}", nestedEntry);
+        assertArrayEquals(bytes, entries.valueOf(nestedEntry).get("entry").getValue());
+    }
+
+    public static class BaseValue {
+        public int x = 1;
+    }
+
+    public static final class ExtendedValue extends BaseValue {
+        public int y = 2;
+    }
+
+    private interface Code {
+        String value();
+    }
+
+    private record TextCode(String value) implements Code {
+    }
+
+    public static final class RecursiveDocument {
+        @JsonXmlField(type = "XML<Map<String, Base64Encoded>>")
+        public Map<String, Object> payload;
+    }
+
+    @Test
+    public void embeddedDocumentRejectsAReferenceToItsOwnRootBeforeRetraversal() {
+        for (final String format : List.of("JSON", "XML")) {
+            final RecursiveDocument bean = new RecursiveDocument();
+            final int[] visits = { 0 };
+            bean.payload = new LinkedHashMap<>() {
+                @Override
+                public Set<Map.Entry<String, Object>> entrySet() {
+                    if (++visits[0] > 1) {
+                        throw new AssertionError("entered the same document twice");
+                    }
+                    return super.entrySet();
+                }
+            };
+            final Type<Map<String, Object>> type = Type.of(format + "<Map<String, Base64Encoded>>");
+            bean.payload.put("back", bean);
+            assertThrows(ParsingException.class, () -> type.stringOf(bean.payload));
+            assertEquals(1, visits[0]);
+
+            visits[0] = 0;
+            bean.payload.clear();
+            bean.payload.put("bytes", new byte[] { 1, 2 });
+            assertArrayEquals(new byte[] { 1, 2 }, (byte[]) type.valueOf(type.stringOf(bean.payload)).get("bytes"));
+        }
+    }
+
+    @Test
+    public void registeredInterfaceHandlerAppliesToCompatibleImplementationsAndUpperBounds() {
+        TypeFactory.registerType("MapTypeTestCode", Code.class, code -> "@" + code.value(), text -> new TextCode(text.substring(1)));
+        final Map<String, Code> codes = Map.of("k", new TextCode("text"));
+        for (final String alias : List.of("MapTypeTestCode", "? extends MapTypeTestCode")) {
+            final Type<Map<String, Code>> named = Type.of("Map<String, " + alias + ">");
+            final String text = named.stringOf(codes);
+            assertEquals("{\"k\": \"@text\"}", text);
+            assertEquals(codes, named.valueOf(text));
+            assertEquals("{\"k\": \"raw\"}", ((Type) named).stringOf(Map.of("k", "raw")));
+        }
+    }
+
+    @Test
+    public void embeddedDocumentsRespectDeclaredHandlersForRootAndNestedValues() {
+        final byte[] bytes = { 0, -128, -10 };
+        final Map<String, byte[]> payload = Map.of("key", bytes);
+        for (final String format : List.of("JSON", "XML")) {
+            final String name = format + "<Map<String, Base64Encoded>>";
+            final Type<Map<String, byte[]>> document = Type.of(name);
+            final String text = document.stringOf(payload);
+            assertTrue(text.contains("AID2"), text);
+            assertArrayEquals(bytes, document.valueOf(text).get("key"));
+
+            final Type<Map<String, Map<String, byte[]>>> outer = Type.of("Map<String, " + name + ">");
+            final String json = outer.stringOf(Map.of("document", payload));
+            assertEquals(Utils.Json.PARSER.serialize(Map.of("document", text)), json);
+            assertArrayEquals(bytes, outer.valueOf(json).get("document").get("key"));
+        }
+    }
+
+    @Test
+    public void openSlotsRawInputsAndBeanSubclassesRetainRuntimeWriters() {
+        final Map<String, BaseValue> values = Map.of("k", new ExtendedValue());
+        final String expected = Utils.Json.PARSER.serialize(values);
+        assertTrue(expected.contains("\"y\": 2"));
+        for (final String slot : List.of("Object", BaseValue.class.getName())) {
+            assertEquals(expected, Type.of("Map<String, " + slot + ">").stringOf(values));
+            assertEquals(expected, Type.of("Map.Entry<String, " + slot + ">").stringOf(values.entrySet().iterator().next()));
+        }
+
+        final Map<String, Object> raw = Map.of("raw", List.of(new byte[] { 1, 2 }, "text", 3));
+        final String mixed = "{\"raw\": [\"AQI=\", \"text\", 3]}";
+        assertEquals(mixed, Type.of("Map<BooleanChar, List<Base64Encoded>>").stringOf(raw));
+        assertEquals(mixed, Type.of("Map.Entry<BooleanChar, List<Base64Encoded>>").stringOf(raw.entrySet().iterator().next()));
+        assertEquals("{\"raw\": [[1, 2], \"text\", 3]}", Utils.Json.PARSER.serialize(raw));
+    }
+
+    @Test
+    public void typedContainersShareCycleTrackingAndRecoverAfterFailure() throws IOException {
+        final String name = "Map<String, List<Map<BooleanChar, Base64Encoded>>>";
+        final Type<Object> type = Type.of(name);
+        final Map<String, Object> source = new LinkedHashMap<>();
+        source.put("items", List.of(source));
+        assertThrows(ParsingException.class, () -> type.stringOf(source));
+
+        final Type<Object> entry = Type.of("Map.Entry<String, " + name + ">");
+        final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+        try {
+            entry.serializeTo(writer, Map.entry("k", source), JsonSerConfig.create().setCircularReferenceSupported(true));
+            assertEquals("{\"k\":{\"items\": [null]}}", writer.toString());
+        } finally {
+            Objectory.recycle(writer);
+        }
+
+        source.put("items", List.of(Map.of(true, new byte[] { 1, 2 })));
+        assertEquals("{\"items\": [{\"Y\": \"AQI=\"}]}", type.stringOf(source));
+    }
+
+    @Test
     public void testSpringMultiValueMapExposesListAsMapValueType() {
         final Type<LinkedMultiValueMap<String, Integer>> type = createType(new TypeReference<LinkedMultiValueMap<String, Integer>>() {
         });
@@ -98,6 +257,65 @@ public class MapTypeTest extends TestBase {
         assertEquals(List.of(1, 2), populated.get("a"));
         assertEquals(LinkedMultiValueMap.class, empty.getClass());
         assertTrue(empty.isEmpty());
+    }
+
+    @Test
+    public void springInterfacePreservesDeclaredListElements() {
+        final Type<MultiValueMap<Long, BigDecimal>> amounts = new TypeReference<MultiValueMap<Long, BigDecimal>>() {
+        }.type();
+        final BigDecimal value = new BigDecimal("1.2500");
+        final MultiValueMap<Long, BigDecimal> result = amounts.valueOf("{\"7\":[1.2500]}");
+        assertEquals(Map.of(7L, List.of(value)), result);
+        assertEquals(result, amounts.valueOf(amounts.stringOf(result)));
+
+        final Type<LinkedMultiValueMap<String, byte[]>> encoded = Type.of(LinkedMultiValueMap.class.getName() + "<String, Base64Encoded>");
+        final LinkedMultiValueMap<String, byte[]> files = encoded.valueOf("{\"file\":[\"AQI=\"]}");
+        assertArrayEquals(new byte[] { 1, 2 }, files.getFirst("file"));
+        assertEquals("{\"file\": [\"AQI=\"]}", encoded.stringOf(files));
+    }
+
+    @Test
+    public void optionalMapFactoriesUseTheInterfaceLoaderAndKeepRegistrationsAvailable() throws Exception {
+        // Isolate registrations from the application's Spring classes and other tests.
+        final URL spring = MultiValueMap.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { spring }, ClassLoader.getPlatformClassLoader())) {
+            final Class<Map> contract = (Class<Map>) loader.loadClass(MultiValueMap.class.getName()).asSubclass(Map.class);
+            final Class<? extends Map> implementation = loader.loadClass(LinkedMultiValueMap.class.getName()).asSubclass(Map.class);
+            assertNotSame(MultiValueMap.class, contract);
+            assertSame(implementation, N.newMap(contract).getClass());
+            assertSame(implementation, N.newMap(contract, 2).getClass());
+
+            final Type<Map> handler = new MapType(contract, "String", "BigDecimal");
+            assertSame(implementation, handler.valueOf("{}").getClass());
+            final Map unsized = implementation.getConstructor().newInstance();
+            final Map sized = implementation.getConstructor().newInstance();
+            assertTrue(Suppliers.registerForMap(contract, () -> unsized));
+            assertTrue(IntFunctions.registerForMap(contract, size -> {
+                assertEquals(7, size);
+                return sized;
+            }));
+            assertSame(sized, N.newMap(contract, 7));
+            assertSame(unsized, handler.valueOf("{\"tea\":[1.2500]}"));
+            assertEquals(List.of(new BigDecimal("1.2500")), unsized.get("tea"));
+        }
+    }
+
+    @Test
+    public void missingOptionalMapImplementationKeepsTheUsualAbstractMapFailure() throws Exception {
+        final URL spring = MultiValueMap.class.getProtectionDomain().getCodeSource().getLocation();
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { spring }, ClassLoader.getPlatformClassLoader()) {
+            @Override
+            protected Class<?> findClass(final String name) throws ClassNotFoundException {
+                if (name.equals(LinkedMultiValueMap.class.getName())) {
+                    throw new ClassNotFoundException(name);
+                }
+                return super.findClass(name);
+            }
+        }) {
+            final Class<? extends Map> contract = loader.loadClass(MultiValueMap.class.getName()).asSubclass(Map.class);
+            assertThrows(IllegalArgumentException.class, () -> N.newMap(contract));
+            assertThrows(IllegalArgumentException.class, () -> N.newMap(contract, 2));
+        }
     }
 
     @Test

@@ -56,25 +56,20 @@ import java.lang.annotation.RetentionPolicy;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Suppress a specific bug pattern
- * @SuppressFBWarnings(value = "NP_NULL_ON_SOME_PATH",
- *                         justification = "Null check performed by validation framework")
- * public void processData(String data) {
- *     // Method implementation
- * }
+ * public final class BufferView {
+ *     private final byte[] bytes;
  *
- * // Suppress multiple warnings
- * @SuppressFBWarnings(value = {"EI_EXPOSE_REP", "EI_EXPOSE_REP2"},
- *                         justification = "Intentional exposure for performance reasons")
- * public Date[] getDates() {
- *     return this.dates;
- * }
+ *     @SuppressFBWarnings(value = "EI_EXPOSE_REP2",
+ *             justification = "This view must reflect edits to the caller's array.")
+ *     public BufferView(byte[] bytes) {
+ *         this.bytes = Objects.requireNonNull(bytes);
+ *     }
  *
- * // Suppress by category
- * @SuppressFBWarnings(value = "SECURITY",
- *                         justification = "Security handled by external framework")
- * public class LegacyAuthenticator {
- *     // Class implementation
+ *     @SuppressFBWarnings(value = "EI_EXPOSE_REP",
+ *             justification = "Callers edit the shared array in place through this accessor.")
+ *     public byte[] array() {
+ *         return bytes;
+ *     }
  * }
  * }</pre>
  *

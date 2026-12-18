@@ -92,6 +92,69 @@ public class DatasetReviewFollowupTest extends TestBase {
             }
         }
 
+        @Test
+        void combineColumnsAcceptsLiveNamesAndSubLists() {
+            final Dataset all = wide(3, 2);
+            all.combineColumns(all.columnNames(), "combined", a -> a.get(2));
+            assertEquals(List.of("combined"), all.columnNames());
+            assertEquals(List.of(2, 1002), all.getColumn(0));
+
+            final Dataset some = wide(4, 2);
+            some.combineColumns(some.columnNames().subList(1, 3), "pair", List.class);
+            assertEquals(List.of("c0", "pair", "c3"), some.columnNames());
+            assertEquals(List.of(List.of(1, 2), List.of(1001, 1002)), some.getColumn("pair"));
+            assertEquals(2, some.getColumnIndex("c3"));
+        }
+
+        @Test
+        void rejectOversizedRepeatedColumnSelectionBeforeAllocation() {
+            final Dataset ds = wide(1, 1);
+            assertThrows(IllegalArgumentException.class, () -> ds.copy(Collections.nCopies(Integer.MAX_VALUE, "c0")));
+            assertThrows(IllegalArgumentException.class, () -> ds.merge(ds, 0, 1, Collections.nCopies(Integer.MAX_VALUE, "c0")));
+            assertThrows(IllegalArgumentException.class, () -> ds.merge(ds, 0, 1, Collections.nCopies(Integer.MAX_VALUE, "missing")));
+            assertEquals(1, ds.size());
+        }
+
+        @Test
+        void rejectedMetadataDoesNotChangeRowsOrSchema() {
+            final Dataset ds = wide(1, 1);
+            ds.setProperties(new java.util.TreeMap<>(Map.of("key", "value")));
+            final Dataset other = wide(1, 1);
+            other.setProperties(Collections.singletonMap(null, "unsupported"));
+            final Dataset slice = ds.slice(0, 1);
+            assertThrows(NullPointerException.class, () -> ds.prepend(other));
+            other.addColumn("extra", List.of(9));
+            assertThrows(NullPointerException.class, () -> ds.merge(other));
+            assertEquals(List.of("c0"), ds.columnNames());
+            assertEquals(1, ds.size());
+            assertEquals(1, slice.size());
+        }
+
+        @Test
+        void compactSequentialColumns() {
+            final List<Object> values = new java.util.LinkedList<>(List.of(1, 2, 3, 4, 5));
+            final Dataset ds = RowDataset.fromOwnedColumns(new ArrayList<>(List.of("a")), new ArrayList<>(List.of(values)));
+            ds.removeRowsAt(3, 1, 3);
+            assertEquals(List.of(1, 3, 5), ds.getColumn("a"));
+        }
+
+        @Test
+        void listResolvesSelectionOnlyOnce() {
+            final Dataset ds = wide(2, 2);
+            final List<String> selection = new ArrayList<>(List.of("c1", "c0")) {
+                private boolean read;
+
+                @Override
+                public java.util.Iterator<String> iterator() {
+                    assertFalse(read);
+                    read = true;
+                    return super.iterator();
+                }
+            };
+
+            assertEquals(List.of(List.of(1, 0), List.of(1001, 1000)), ds.toList(selection, List.class));
+        }
+
         // G201-01: short selections are checked pairwise; the first entry repeating an earlier one is still reported,
         // with the same message, on both sides of the pairwise/boolean[] threshold (8).
         @Test
@@ -330,7 +393,8 @@ public class DatasetReviewFollowupTest extends TestBase {
         private void assertJsonScan(final java.lang.invoke.MethodHandle scan, final String text) throws Throwable {
             final boolean expectedFailure = referenceHasJsonNonFiniteMarker(text);
             try {
-                scan.invoke(text, 7, "c");
+                // The reusable buffer may still contain a non-finite value after the current cell.
+                scan.invoke((text + "NaN").toCharArray(), text.length(), 7, "c");
                 assertFalse(expectedFailure, text);
             } catch (final IllegalArgumentException e) {
                 assertTrue(expectedFailure, text);
@@ -341,7 +405,7 @@ public class DatasetReviewFollowupTest extends TestBase {
         // G202-01: the first-character guard of checkJsonNumbers rejects exactly the texts the unguarded scan rejected.
         @Test
         void testCheckJsonNumbers_guardedScanMatchesUnguardedScan() throws Throwable {
-            final java.lang.invoke.MethodHandle scan = privateStatic("checkJsonNumbers", String.class, int.class, String.class);
+            final java.lang.invoke.MethodHandle scan = privateStatic("checkJsonNumbers", char[].class, int.class, int.class, String.class);
             final char[] alphabet = { 'N', 'a', 'I', 'n', 'f', 'x', '"', '\\', '1' };
             final StringBuilder sb = new StringBuilder();
 
@@ -397,18 +461,16 @@ public class DatasetReviewFollowupTest extends TestBase {
         private static final String EXPECTED_JSON = "[{\"id\":1, \"c\":[\"NaN\", \"Infinity\", \"a\\\"NaN\", \"N\", \"I\"]}, "
                 + "{\"id\":2, \"c\":{\"NaN\": [1.5, -0.0, 1.0E300]}}, {\"id\":3, \"c\":[1, 2, 3]}]";
 
-        // G202-02: isXmlCharacter with the common range tested first answers every code point exactly as before.
+        // G202-02: the XML 1.0 predicate used for cell exports answers every code point exactly as before.
         @Test
-        void testIsXmlCharacter_allCodePoints() throws Throwable {
-            final java.lang.invoke.MethodHandle predicate = privateStatic("isXmlCharacter", int.class);
-
+        void testIsXmlCharacter_allCodePoints() {
             for (int cp = -2; cp <= Character.MAX_CODE_POINT + 2; cp++) {
-                if ((boolean) predicate.invoke(cp) != referenceIsXmlCharacter(cp)) {
+                if (BufferedXmlWriter.isXml10Character(cp) != referenceIsXmlCharacter(cp)) {
                     throw new AssertionError("code point " + cp);
                 }
             }
             for (final int cp : new int[] { Integer.MIN_VALUE, Integer.MAX_VALUE, 0x7FFFFFF }) {
-                assertEquals(referenceIsXmlCharacter(cp), (boolean) predicate.invoke(cp));
+                assertEquals(referenceIsXmlCharacter(cp), BufferedXmlWriter.isXml10Character(cp));
             }
         }
 

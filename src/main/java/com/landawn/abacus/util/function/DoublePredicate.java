@@ -33,7 +33,7 @@ import com.landawn.abacus.util.cs;
  * {@code >}, {@code >=} operators, i.e. IEEE&nbsp;754 ordering: {@code NaN} satisfies none of them and
  * {@code -0.0} is treated as equal to {@code 0.0}. The equality-based predicates ({@link #IS_ZERO},
  * {@link #NOT_ZERO}, {@link #equal(double)}, {@link #notEqual(double)}) and {@link #between(double, double)}
- * instead use {@link N#equals(double, double)} / {@link N#compare(double, double)} (total ordering), which
+ * instead use {@link N#equals(double, double) N.equals(double, double)} / {@link N#compare(double, double) N.compare(double, double)} (total ordering), which
  * treats {@code NaN} as equal to itself and distinguishes {@code -0.0} from {@code 0.0}. This split is
  * intentional: relational tests follow intuitive numeric ordering, while equality tests follow the library's
  * {@code equals}/{@code compare} contract. As a consequence, {@code between(min, max)} is not strictly
@@ -69,13 +69,13 @@ public interface DoublePredicate extends Throwables.DoublePredicate<RuntimeExcep
      */
     DoublePredicate ALWAYS_FALSE = value -> false;
     /**
-     * A predicate that tests if a double value is zero using {@link N#equals(double, double)}.
+     * A predicate that tests if a double value is zero using {@link N#equals(double, double) N.equals(double, double)}.
      * Returns {@code true} only for {@code 0.0}; because the comparison uses total ordering,
      * {@code -0.0} is not considered zero (see class documentation).
      */
     DoublePredicate IS_ZERO = value -> N.equals(value, 0);
     /**
-     * A predicate that tests if a double value is not zero using {@link N#compare(double, double)}.
+     * A predicate that tests if a double value is not zero using {@link N#compare(double, double) N.compare(double, double)}.
      * Returns {@code true} for every value other than {@code 0.0}, including {@code -0.0} and {@code NaN}
      * (total ordering; see class documentation).
      */
@@ -208,7 +208,7 @@ public interface DoublePredicate extends Throwables.DoublePredicate<RuntimeExcep
     }
 
     /**
-     * Returns a predicate that tests if a double value is equal to the target value using {@link N#equals(double, double)}.
+     * Returns a predicate that tests if a double value is equal to the target value using {@link N#equals(double, double) N.equals(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -224,7 +224,7 @@ public interface DoublePredicate extends Throwables.DoublePredicate<RuntimeExcep
     }
 
     /**
-     * Returns a predicate that tests if a double value is not equal to the target value using {@link N#compare(double, double)}.
+     * Returns a predicate that tests if a double value is not equal to the target value using {@link N#compare(double, double) N.compare(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -304,7 +304,7 @@ public interface DoublePredicate extends Throwables.DoublePredicate<RuntimeExcep
     }
 
     /**
-     * Returns a predicate that tests if a double value is between two values (exclusive) using {@link N#compare(double, double)}.
+     * Returns a predicate that tests if a double value is between two values (exclusive) using {@link N#compare(double, double) N.compare(double, double)}.
      * The predicate returns {@code true} if the value is greater than {@code minValue} and less than {@code maxValue}.
      *
      * <p><b>Usage Examples:</b></p>

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -201,6 +202,39 @@ public class HttpRequestExecuteTest extends HttpRequestTestSupport {
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted();
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void interruptedSendRestoresTheFlagAfterOwnedClientCleanup() throws Exception {
+        for (final boolean typed : new boolean[] { false, true }) {
+            final HttpClient client = mock(HttpClient.class);
+            final InterruptedException interrupted = new InterruptedException("send");
+            final AssertionError cleanup = new AssertionError("cleanup");
+            when(client.send(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenThrow(interrupted);
+            doAnswer(call -> {
+                Thread.interrupted();
+                throw cleanup;
+            }).when(client).close();
+            final HttpRequest request = newOwnedRequest(client, java.net.http.HttpRequest.newBuilder());
+
+            try {
+                final RuntimeException thrown = assertThrows(RuntimeException.class, () -> {
+                    if (typed) {
+                        request.execute(HttpMethod.GET, String.class);
+                    } else {
+                        request.execute(HttpMethod.GET, BodyHandlers.ofString());
+                    }
+                });
+                assertTrue(Thread.currentThread().isInterrupted());
+                assertSame(interrupted, thrown.getCause());
+                assertEquals(1, thrown.getSuppressed().length);
+                assertSame(cleanup, thrown.getSuppressed()[0]);
+            } finally {
+                Thread.interrupted();
+            }
+            verify(client, times(1)).close();
         }
     }
 

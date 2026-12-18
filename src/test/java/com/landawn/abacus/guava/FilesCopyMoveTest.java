@@ -11,7 +11,6 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
 import org.junit.jupiter.api.Assumptions;
@@ -242,6 +241,24 @@ public class FilesCopyMoveTest extends FilesTestSupport {
 
         assertThrows(IllegalArgumentException.class, () -> Files.move(alias, same));
         assertArrayEquals(content, java.nio.file.Files.readAllBytes(same.toPath()));
+    }
+
+    @Test
+    public void movingSymbolicLinkOntoItsTargetPreservesBothEntries() throws IOException {
+        final byte[] content = "preserve".getBytes(StandardCharsets.UTF_8);
+        final File target = writeBytes("payload.txt", content);
+        final Path link = tempDir.resolve("link.txt");
+
+        try {
+            java.nio.file.Files.createSymbolicLink(link, target.toPath().getFileName());
+        } catch (final UnsupportedOperationException | IOException e) {
+            Assumptions.abort("Symbolic links unavailable here: " + e);
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> Files.move(link.toFile(), target));
+        assertTrue(java.nio.file.Files.isSymbolicLink(link));
+        assertFalse(java.nio.file.Files.isSymbolicLink(target.toPath()));
+        assertArrayEquals(content, java.nio.file.Files.readAllBytes(link));
     }
 
     // G001-01: same-file aliases that File.renameTo can handle keep their previous behaviour (rename only, no exception)

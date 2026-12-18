@@ -31,7 +31,7 @@ import com.landawn.abacus.util.cs;
  * printSubstring.accept("Hello World", 0, 5);   // prints "Hello"
  *
  * ObjBiIntConsumer<int[]> fillRange = (array, from, to) -> {
- *     for (int i = from; i < to && i < array.length; i++) {
+ *     for (int i = Math.max(0, from); i < to && i < array.length; i++) {
  *         array[i] = -1;
  *     }
  * };
@@ -45,7 +45,7 @@ import com.landawn.abacus.util.cs;
  * @see java.util.function.ObjIntConsumer
  */
 @FunctionalInterface
-public interface ObjBiIntConsumer<T> extends Throwables.ObjBiIntConsumer<T, RuntimeException> { // NOSONAR //NOSONAR
+public interface ObjBiIntConsumer<T> extends Throwables.ObjBiIntConsumer<T, RuntimeException> { //NOSONAR
     /**
      * Performs this operation on the given arguments.
      *
@@ -76,7 +76,7 @@ public interface ObjBiIntConsumer<T> extends Throwables.ObjBiIntConsumer<T, Runt
      * ObjBiIntConsumer<StringBuilder> appendRange = (sb, start, end) ->
      *     sb.append(" Range: [").append(start).append(", ").append(end).append("]");
      * ObjBiIntConsumer<StringBuilder> appendSum = (sb, start, end) ->
-     *     sb.append(" Sum: ").append(start + end);
+     *     sb.append(" Sum: ").append((long) start + end);
      *
      * ObjBiIntConsumer<StringBuilder> combined = appendRange.andThen(appendSum);
      * StringBuilder sb = new StringBuilder("Data:");

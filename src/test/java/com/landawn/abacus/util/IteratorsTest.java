@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +37,186 @@ import com.landawn.abacus.util.function.BiConsumer;
 import com.landawn.abacus.util.function.Function;
 
 public class IteratorsTest extends IteratorsTestSupport {
+
+    @Test
+    void basicIteratorAndSequenceTraversalDoNotInitializeLogging() throws Exception {
+        // The regular test loader may have initialized a backend in an earlier test.
+        final URL[] classes = { Iterators.class.getProtectionDomain().getCodeSource().getLocation(),
+                Seq.class.getProtectionDomain().getCodeSource().getLocation(), Throwables.class.getProtectionDomain().getCodeSource().getLocation() };
+        try (var loader = new URLClassLoader(classes, ClassLoader.getPlatformClassLoader()) {
+            boolean loadedLoggerFactory() {
+                return findLoadedClass("com.landawn.abacus.logging.LoggerFactory") != null;
+            }
+        }) {
+            final Class<?> helpers = loader.loadClass(Iterators.class.getName());
+            final Object repeated = helpers.getMethod("repeat", Object.class, int.class).invoke(null, "x", 3);
+            assertFalse(loader.loadedLoggerFactory());
+
+            final Class<?> sequences = loader.loadClass(Seq.class.getName());
+            final Object values = sequences.getMethod("of", Iterator.class).invoke(null, repeated);
+            assertEquals(3L, sequences.getMethod("count").invoke(values));
+            assertFalse(loader.loadedLoggerFactory());
+        }
+    }
+
+    @Test
+    public void elementAtUsesBatchesButStillConsumesTheSelectedElement() {
+        final ObjIterator<String> source = new ObjIterator<>() {
+            private long remaining = Long.MAX_VALUE;
+
+            @Override
+            public boolean hasNext() {
+                return remaining != 0;
+            }
+
+            @Override
+            public String next() {
+                assertEquals(1, remaining, "Only the selected element needs an individual read");
+                remaining--;
+                return null;
+            }
+
+            @Override
+            long advanceBatch(final long limit) {
+                final long count = Math.min(limit, remaining);
+                remaining -= count;
+                return count;
+            }
+        };
+
+        final Nullable<String> result = Iterators.elementAt(source, Long.MAX_VALUE - 1);
+        assertTrue(result.isPresent());
+        assertNull(result.get());
+        assertFalse(source.hasNext());
+    }
+
+    @Test
+    public void elementAtDoesNotProbeAgainIfAdvanceStoppedShort() {
+        final AtomicInteger probes = new AtomicInteger();
+        final Iterator<Integer> iter = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return probes.incrementAndGet() != 3;
+            }
+
+            @Override
+            public Integer next() {
+                return 1;
+            }
+        };
+
+        assertTrue(Iterators.elementAt(iter, 3).isEmpty());
+        assertEquals(3, probes.get());
+    }
+
+    @Test
+    public void testFlatMapRetriesTheFirstProbeWithoutLosingTheGroup() {
+        final AtomicBoolean fail = new AtomicBoolean(true);
+        final AtomicInteger mappings = new AtomicInteger();
+        final ObjIterator<Integer> flattened = Iterators.flatMap(List.of(1, 3), start -> {
+            mappings.incrementAndGet();
+            return () -> new Iterator<Integer>() {
+                private final Iterator<Integer> items = List.of(start, start + 1).iterator();
+
+                @Override
+                public boolean hasNext() {
+                    if (fail.getAndSet(false)) {
+                        throw new IllegalStateException("first probe");
+                    }
+
+                    return items.hasNext();
+                }
+
+                @Override
+                public Integer next() {
+                    return items.next();
+                }
+            };
+        });
+
+        assertThrows(IllegalStateException.class, flattened::hasNext);
+        assertTrue(flattened.hasNext());
+        assertEquals(1, flattened.next());
+        assertEquals(List.of(2, 3, 4), flattened.toList());
+        assertEquals(2, mappings.get());
+    }
+
+    @Test
+    public void testParallelProcessingSlicesTheSourcesInOnePass() {
+        final AtomicInteger opened = new AtomicInteger();
+        final AtomicInteger sourceReads = new AtomicInteger();
+        final Collection<Iterator<Integer>> sources = new AbstractCollection<>() {
+            @Override
+            public Iterator<Iterator<Integer>> iterator() {
+                opened.incrementAndGet();
+                return Arrays.asList(null, List.of(1).iterator(), List.of(2, 3, 4).iterator(), List.of(5).iterator())
+                        .stream()
+                        .peek(source -> sourceReads.incrementAndGet())
+                        .iterator();
+            }
+
+            @Override
+            public int size() {
+                return 4;
+            }
+        };
+
+        final List<Integer> output = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger completed = new AtomicInteger();
+        final Iterators.IterateOptions options = Iterators.IterateOptions.builder().offset(1).count(2).processThreads(2).build();
+        Iterators.forEach(sources, options, output::add, completed::incrementAndGet);
+
+        Collections.sort(output);
+        assertEquals(List.of(2, 3), output);
+        assertEquals(1, opened.get());
+        assertEquals(3, sourceReads.get());
+        assertEquals(1, completed.get());
+    }
+
+    @Test
+    public void testTakeWhileReleasesTheSourceAndPredicateAtNaturalExhaustion() throws Exception {
+        for (final boolean inclusive : new boolean[] { false, true }) {
+            for (final boolean bulk : new boolean[] { false, true }) {
+                final List<Integer> elements = new ArrayList<>(Arrays.asList(1, null));
+                final Iterator<Integer> source = revivableIterator(elements);
+                final Predicate<Integer> predicate = value -> true;
+                final ObjIterator<Integer> prefix = inclusive ? Iterators.takeWhileInclusive(source, predicate) : Iterators.takeWhile(source, predicate);
+
+                assertTrue(prefix.hasNext());
+                if (bulk) {
+                    assertEquals(elements, prefix.toList());
+                } else {
+                    assertEquals(1, prefix.next());
+                    assertNull(prefix.next());
+                    assertFalse(prefix.hasNext());
+                }
+
+                elements.add(2);
+                assertFalse(prefix.hasNext());
+                assertThrows(NoSuchElementException.class, prefix::next);
+                assertNoFieldRetains(prefix, source);
+                assertNoFieldRetains(prefix, predicate);
+            }
+        }
+    }
+
+    @Test
+    public void testSkippingAPrefixResumesAfterFailedArrayListConsumer() {
+        for (final boolean skipUntil : new boolean[] { false, true }) {
+            final List<Integer> values = new ArrayList<>(Arrays.asList(1, null, 2, 3, 4));
+            final ObjIterator<Integer> tail = skipUntil ? Iterators.skipUntil(values, x -> x == null) : Iterators.dropWhile(values, x -> x != null);
+            final List<Integer> consumed = new ArrayList<>();
+            assertThrows(IllegalStateException.class, () -> tail.forEachRemaining(value -> {
+                consumed.add(value);
+                if (consumed.size() == 3) {
+                    throw new IllegalStateException("after value 3");
+                }
+            }));
+
+            assertEquals(Arrays.asList(null, 2, 3), consumed);
+            assertEquals(List.of(4), tail.toList());
+        }
+    }
 
     // advance
 
@@ -651,6 +833,58 @@ public class IteratorsTest extends IteratorsTestSupport {
     }
 
     // equalsInOrder
+
+    @Test
+    void orderedComparisonStopsExactlyAtTheFirstDifferentPair() {
+        final long length = Long.MAX_VALUE;
+        final ObjIterator<String> repeated = Iterators.repeat(new String("a"), length);
+        final ObjIterator<String> shorter = Iterators.repeat("a", length - 1);
+        assertFalse(Iterators.equalsInOrder(repeated, shorter));
+        assertEquals("a", repeated.next());
+        assertFalse(shorter.hasNext());
+
+        final ObjIterator<String> left = Iterators.concat(Iterators.repeat(null, length), Iterators.repeat("x", length), ObjIterator.of("left", "suffix"));
+        final ObjIterator<String> right = Iterators.concat(Iterators.cycle((String) null).limit(length), Iterators.repeatElements(List.of("x"), length),
+                ObjIterator.of("right", "end"));
+        assertFalse(Iterators.equalsInOrder(left, right));
+        assertEquals("suffix", left.next());
+        assertEquals("end", right.next());
+    }
+
+    @Test
+    void orderedComparisonChargesBothViewsOfTheSameRun() {
+        for (final boolean deep : new boolean[] { false, true }) {
+            final ObjIterator<Integer> shared = Iterators.repeat(42, Long.MAX_VALUE - 1);
+            final ObjIterator<Integer> left = Iterators.concat(shared.limit(Long.MAX_VALUE), ObjIterator.of(1, 2));
+            final ObjIterator<Integer> right = Iterators.concat(ObjIterator.of(shared), ObjIterator.of(1, 3, 4));
+            assertFalse(deep ? N.equalsEverything(left, right) : Iterators.equalsInOrder(left, right));
+            assertFalse(shared.hasNext());
+            assertFalse(left.hasNext());
+            assertEquals(List.of(4), right.toList());
+        }
+    }
+
+    @Test
+    void comparingCustomKeysReadsEachPairEvenWhenTheReferencesRepeat() {
+        final AtomicInteger calls = new AtomicInteger();
+        final Object key = new Object() {
+            @Override
+            public boolean equals(final Object other) {
+                return calls.incrementAndGet() < 5;
+            }
+
+            @Override
+            public int hashCode() {
+                return 0;
+            }
+        };
+        final ObjIterator<Object> left = Iterators.repeat(key, 20);
+        final ObjIterator<Object> right = Iterators.repeat(new Object(), 20);
+        assertFalse(Iterators.equalsInOrder(left, right));
+        assertEquals(5, calls.get());
+        assertEquals(15, left.count());
+        assertEquals(15, right.count());
+    }
 
     @Test
     public void testEqualsInOrder() {
@@ -1917,12 +2151,8 @@ public class IteratorsTest extends IteratorsTestSupport {
     }
 
     /**
-     * B1: seven "nothing to do" fast paths hand back a bare {@code ObjIterator.of(iter)}, and that wrapper
-     * delegates {@code next()} to the source, so the source's own - usually message-less - exception escapes.
-     * Normalising it to {@code ERROR_MSG_FOR_NO_SUCH_EX} was tried and deliberately reverted, so what is pinned
-     * here is the part that must stay true regardless: once {@code hasNext()} is {@code false}, every one of
-     * these paths raises a {@link NoSuchElementException} (never some other type), carrying the source's own
-     * message rather than one of this library's.
+     * When the source ends before a wrapper's own bound, these delegating iterators preserve
+     * the source's {@link NoSuchElementException} and its original message.
      */
     @Test
     public void testFastPaths_nextPastEndThrowsTheSourcesOwnNoSuchElement() {

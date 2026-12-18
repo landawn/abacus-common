@@ -16,7 +16,6 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.util.AbstractMap;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -25,10 +24,7 @@ import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.Clazz;
 import com.landawn.abacus.util.ImmutableEntry;
-import com.landawn.abacus.util.SK;
-import com.landawn.abacus.util.Strings;
 
 /**
  * Type handler for immutable {@link java.util.Map.Entry} objects.
@@ -44,9 +40,6 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
 
     /** The base type name for immutable map entries, equal to {@code "Map.ImmutableEntry"}. */
     static final String MAP_IMMUTABLE_ENTRY = "Map.ImmutableEntry";
-
-    @SuppressWarnings("rawtypes")
-    private final Class<AbstractMap.SimpleImmutableEntry<K, V>> typeClass = (Class) AbstractMap.SimpleImmutableEntry.class; //NOSONAR
 
     private final String declaringName;
 
@@ -69,11 +62,15 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      *         structurally invalid.
      */
     ImmutableMapEntryType(final String keyTypeName, final String valueTypeName) throws IllegalArgumentException {
-        super(getTypeName(keyTypeName, valueTypeName, false));
+        this(TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName));
+    }
 
-        declaringName = getTypeName(keyTypeName, valueTypeName, true);
-        keyType = TypeFactory.getType(keyTypeName);
-        valueType = TypeFactory.getType(valueTypeName);
+    ImmutableMapEntryType(final Type<K> key, final Type<V> value) {
+        super(MapType.resolvedName(MAP_IMMUTABLE_ENTRY, key, value, false));
+
+        declaringName = MapType.resolvedName(MAP_IMMUTABLE_ENTRY, key, value, true);
+        keyType = key;
+        valueType = value;
         parameterTypes = List.of(keyType, valueType);
         jdc = JsonDeserConfig.create().setMapKeyType(keyType).setMapValueType(valueType);
     }
@@ -94,9 +91,10 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      *
      * @return the Class object for AbstractMap.SimpleImmutableEntry
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public Class<AbstractMap.SimpleImmutableEntry<K, V>> javaType() {
-        return typeClass;
+        return (Class) AbstractMap.SimpleImmutableEntry.class;
     }
 
     /**
@@ -138,12 +136,10 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
     /**
      * Serializes an immutable map entry to its JSON string representation as a single-entry object
      * (e.g., {@code {"age": 25}}).
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * The declared key and value handlers also apply to this text form. For example,
+     * {@code Map.ImmutableEntry<String, Base64Encoded>} writes a Base64 string for the value.
+     * A slot declared as {@code Object} uses the runtime type of its contents. For compatibility,
+     * this method also uses the runtime handler for a raw entry slot incompatible with the declaration.
      *
      * @param x the immutable map entry to serialize; may be {@code null}
      * @return the JSON string, or {@code null} if {@code x} is {@code null}
@@ -153,17 +149,13 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      */
     @Override
     public String stringOf(final AbstractMap.SimpleImmutableEntry<K, V> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(Collections.singletonMap(x.getKey(), x.getValue()), Utils.jsc);
+        return MapEntryType.stringOfEntry(x, keyType, valueType);
     }
 
     /**
      * Deserializes a JSON string into an immutable map entry instance.
      * The string must be a single-entry JSON object (e.g., {@code {"age":25}}).
      * Returns {@code null} for empty strings or the empty JSON object ({@code "{}"}).
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to parse; may be {@code null}, empty, blank, or {@code "{}"}
      * @return a new immutable map entry, or {@code null} if the input is {@code null}, empty, blank, or {@code "{}"}
@@ -179,54 +171,28 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
     @MayReturnNull
     @Override
     public AbstractMap.SimpleImmutableEntry<K, V> valueOf(final String str) throws IllegalArgumentException, ParsingException, RuntimeException {
-        if (Strings.isBlank(str) || "{}".equals(str)) {
-            return null; // NOSONAR
-        }
-
-        final Map<K, V> map = Utils.jsonParser.deserialize(str, jdc, Clazz.<K, V> ofMap());
-
-        if (map == null || map.isEmpty()) {
-            return null; // NOSONAR
-        }
-
-        if (map.size() != 1) {
-            throw new IllegalArgumentException("Map.ImmutableEntry JSON must contain exactly one entry, but got: " + map.size());
-        }
-
-        return ImmutableEntry.copyOf(map.entrySet().iterator().next());
+        final Map.Entry<K, V> entry = MapEntryType.readEntry(str, jdc, MAP_IMMUTABLE_ENTRY);
+        return entry == null ? null : ImmutableEntry.copyOf(entry);
     }
 
     /**
-     * Appends the {@code toString()}-style string representation of an immutable map entry to an {@link Appendable}.
-     * The output format is a single-entry map (e.g., {@code {age:25}}).
-     * {@link Writer} instances are wrapped in a buffered writer for better performance.
-     * <p>
-     * Both the key and the value are appended by their declared type handlers. When a declared type is {@code Object}
-     * the handler of that entry half's runtime class is used instead via {@link AbstractTupleType#appendElement},
-     * matching {@link ImmutableMapType#appendTo} and
-     * {@link #serializeTo(CharacterWriter, AbstractMap.SimpleImmutableEntry, JsonXmlSerConfig)}, so a map, collection
-     * or bean key or value keeps the {@code toString()}-style form rather than falling back to {@code ObjectType}'s
-     * JSON {@code stringOf}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * Appends a human-readable entry such as {@code {age:25}}, or the literal {@code null} for a null entry.
+     * Each part uses its declared type handler. A non-null key or value declared as {@code Object} uses
+     * its runtime type's handler, so nested maps and collections keep their usual plain-text form.
      *
-     * @param appendable the {@link Appendable} to write to
-     * @param x the immutable map entry to append; may be {@code null}
-     * @throws NullPointerException if {@code appendable} is {@code null}.
-     * @throws IOException if appending the entry delimiters, key, value or null literal fails, or flushing the temporary writer fails
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * <p>The entry delimiters add no JSON or XML quoting. For configured serialization use
+     * {@link #serializeTo(CharacterWriter, AbstractMap.SimpleImmutableEntry, JsonXmlSerConfig)}. For the serialized string form,
+     * see {@link #stringOf(AbstractMap.SimpleImmutableEntry)} and {@link #valueOf(String)}.</p>
+     *
+     * <p>When appending a non-null entry to an unbuffered {@link java.io.Writer}, this method flushes
+     * its temporary buffer before returning. The caller retains ownership of the destination.</p>
+     *
+     * @param appendable the destination
+     * @param x the entry to append, possibly {@code null}
+     * @throws NullPointerException if {@code appendable} is {@code null}
+     * @throws IOException if writing or flushing the temporary buffer fails
+     * @throws IllegalArgumentException if the append path contains a cycle or more than 256 tracked containers
+     * @throws RuntimeException if a key or value is incompatible with its declared type or its handler fails
      */
     @Override
     public void appendTo(final Appendable appendable, final AbstractMap.SimpleImmutableEntry<K, V> x)
@@ -235,56 +201,25 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
     }
 
     /**
-     * Writes the JSON representation of an immutable map entry to a {@link CharacterWriter}
-     * as a single-entry JSON object (e.g., {@code {"age":25}}).
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}. Map-key quoting follows JSON key rules (string keys remain quoted even when
-     * {@code config} is {@code null}); the value is delegated to its type handler with the supplied config.
-     * A key whose declared type is {@code Object} (a raw {@code SimpleImmutableEntry}) or another type served by the
-     * generic object handler (e.g. {@code Serializable}) is quoted by the rule of its runtime class, as the JSON map
-     * writer quotes every key of a {@code Map}.
-     * A key whose type is not serializable (a map, bean or collection key, e.g. {@code Map.ImmutableEntry<Map<String, Integer>, Integer>})
-     * is written as raw structure, like a value: the entry {@code ({a=1}, 2)} becomes {@code {{"a": 1}:2}}, as the JSON
-     * map writer writes the same key of a {@code Map}. This library reads it back, but it is not strict JSON (an object
-     * key must be a string), so a strict JSON reader rejects it.
-     * Under a {@code JsonSerConfig}, a key whose text depends on {@code writeLongAsString} (a long key),
-     * {@code writeBigDecimalAsPlain} (a {@code BigDecimal} key) or a {@code dateTimeFormat} other than
-     * {@code LONG} (a date/time key) is written with that configured text, exactly as the JSON map writer writes the
-     * same key of a {@code Map}.
-     * It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * The value is written by {@code AbstractTupleType.serializeSlot}, the same slot writer the Pair/Triple/Tuple
-     * and optional handlers use. For an {@code Object}-typed value slot
-     * ({@code Map.ImmutableEntry<K, Object>}) that handler is the generic object type, which dispatches on the runtime
-     * type of the value: a scalar keeps its JSON shape (an entry {@code ("k", 1)} is written as {@code {"k":1}} and
-     * reads back as an {@code Integer}), a {@code Date}/temporal value honours the config's {@code DateTimeFormat},
-     * and a map, bean or collection value is written as structural JSON under a {@code JsonSerConfig} (as escaped
-     * text under an XML config). The output therefore agrees with
-     * {@link #stringOf(AbstractMap.SimpleImmutableEntry)}, which goes through the map serializer, and with a
-     * {@code Map<K, Object>} property holding the same value.
-     * <p>
-     * Map-key quoting: an enum key is always written as a quoted JSON string (its name, or its ordinal for an
-     * {@code ORDINAL} enum type) unless the config is a {@code JsonSerConfig} with {@code quoteMapKey == false}. On a
-     * non-JSON writer (an XML config), a string key is first JSON-escaped and then XML-escaped, so the XML-decoded text
-     * is valid JSON; the value slot is written by its own handler and is not JSON-escaped the same way.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes a single-entry object such as {@code {"age":25}}, or the literal {@code null}
+     * for a null entry. A non-null key or value declared as {@code Object} uses its runtime handler.
+     *
+     * <p>The same {@link MapEntryType#serializeTo(CharacterWriter, Map.Entry, JsonXmlSerConfig)
+     * map entry rules} apply to key quoting and escaping, date and numeric formats, nested
+     * structures and circular references. The writer omits the space after the colon used by
+     * {@link #stringOf(AbstractMap.SimpleImmutableEntry)}.</p>
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x the immutable map entry to write; may be {@code null}
      * @param config the serialization configuration to use; may be {@code null}
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the entry delimiters, key, value or null literal to {@code writer} fails
-     * @throws RuntimeException if a contained value is incompatible with its declared type or its selected type handler fails while writing it.
+     * @throws RuntimeException if a value is incompatible with its declared type or its handler fails
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final AbstractMap.SimpleImmutableEntry<K, V> x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
-        MapEntryType.serializeEntry(writer, x, keyType, valueType, config);
+        MapEntryType.serializeEntry(writer, x, keyType, valueType, config, false);
     }
 
     /**
@@ -299,12 +234,6 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      *         structurally invalid.
      */
     protected static String getTypeName(final String keyTypeName, final String valueTypeName, final boolean isDeclaringName) throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return MAP_IMMUTABLE_ENTRY + SK.LESS_THAN + TypeFactory.getType(keyTypeName).declaringName() + SK.COMMA_SPACE
-                    + TypeFactory.getType(valueTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return MAP_IMMUTABLE_ENTRY + SK.LESS_THAN + TypeFactory.getType(keyTypeName).name() + SK.COMMA_SPACE + TypeFactory.getType(valueTypeName).name()
-                    + SK.GREATER_THAN;
-        }
+        return MapType.resolvedName(MAP_IMMUTABLE_ENTRY, TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName), isDeclaringName);
     }
 }

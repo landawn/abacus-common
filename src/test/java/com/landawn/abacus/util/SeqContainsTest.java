@@ -136,4 +136,65 @@ public class SeqContainsTest extends SeqTestSupport {
         assertEquals(new HashSet<>(Arrays.asList("b", null, "q")), wanted);
     }
     // ---- deep review 2026-10-16 G139 end ----
+
+    @Test
+    public void testMembershipPreservesRangePositionAndStride() throws Exception {
+        try (var range = Seq.rangeClosed(31, -29, -5)) {
+            final var cursor = range.iteratorEx();
+            assertEquals(31, cursor.next());
+            assertTrue(Seq.of(cursor).containsAny(31, 1, 21, -5));
+            assertEquals(16, cursor.next());
+            assertTrue(Seq.of(cursor).containsAll(List.of(-9, 6, 6)));
+            assertEquals(-14, cursor.next());
+            assertFalse(Seq.of(cursor).containsAny(-25, -9));
+            assertEquals(0, range.count());
+        }
+
+        try (var range = Seq.range(-12, 15, 3)) {
+            final var cursor = range.iteratorEx();
+            assertTrue(Seq.of(cursor).containsAny(9, -9));
+            assertTrue(Seq.of(cursor).containsAll(0));
+            assertEquals(3, cursor.next());
+            assertFalse(Seq.of(cursor).containsDuplicates());
+            assertEquals(0, range.count());
+        }
+
+        assertTrue(Seq.rangeClosed(Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE).containsAny(-1));
+        assertFalse(Seq.rangeClosed(-16, 16, 4).containsAll(0, 2, 4));
+        assertFalse(Seq.rangeClosed(1, 10).containsAll(Arrays.asList(1, null)));
+    }
+
+    @Test
+    public void testMembershipConsumesOnlyTheNecessaryScalarRuns() throws Exception {
+        final var early = NTestSupport.guardedRun("key", Long.MAX_VALUE);
+        assertTrue(Seq.of(early).containsAny("other", "key"));
+        assertEquals(Long.MAX_VALUE - 1, early.fixedBatchSize());
+
+        final var missing = NTestSupport.guardedRun("key", Long.MAX_VALUE);
+        assertFalse(Seq.of(missing).containsAll("key", "other"));
+        assertFalse(missing.hasNext());
+        assertTrue(Seq.of(NTestSupport.<Integer> guardedRun(null, Long.MAX_VALUE)).containsNone(List.of(1, 2, 3)));
+        assertFalse(Seq.of(NTestSupport.guardedRun(1, Long.MAX_VALUE)).containsAny(2));
+    }
+
+    @Test
+    public void testMembershipRetainsUserEqualityAndPairSnapshot() throws Exception {
+        final Object[] requested = { "one", "two" };
+        final Object value = new Object() {
+            private int calls;
+
+            @Override
+            public boolean equals(final Object other) {
+                requested[0] = "changed";
+                return ++calls == 5 && "one".equals(other);
+            }
+
+            @Override
+            public int hashCode() {
+                return 0;
+            }
+        };
+
+        assertTrue(Seq.repeat(value, 3).containsAny(requested));
+    }
 }

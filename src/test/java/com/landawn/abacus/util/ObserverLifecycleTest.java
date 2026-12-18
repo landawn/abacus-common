@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -16,6 +18,7 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -23,7 +26,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Delayed;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +39,137 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class ObserverLifecycleTest extends TestBase {
+    @Test
+    void completedSourcesDetachInputsAndCallbacksEvenWhenTheHandleIsRetained() throws Exception {
+        final Iterator<Integer> input = List.of(1, 2, 3).iterator();
+        final Observer<Integer> source = Observer.of(input);
+        final Observer<String> stage = source.limit(1).map(Object::toString);
+        final Signals<String> signals = new Signals<>();
+        signals.subscribe(stage);
+        signals.normal(stage, List.of("1"));
+        assertDetached(source, input);
+        assertThrows(IllegalStateException.class, () -> signals.subscribe(stage));
+
+        final PollQueue<Integer> queue = new PollQueue<>();
+        queue.add(7);
+        final Observer<Integer> failed = Observer.of(queue).filter(value -> {
+            throw new IllegalArgumentException("stop");
+        });
+        final Signals<Integer> failedSignals = new Signals<>();
+        failedSignals.subscribe(failed);
+        await(failedSignals.done);
+        settled(failed);
+        assertEquals(1, failedSignals.errors.size());
+        assertDetached(failed, queue);
+        queue.add(42);
+        assertEquals(42, queue.remove());
+    }
+
+    private static void assertDetached(Observer<?> source, Object input) throws Exception {
+        // Inspect completed ownership deterministically, without relying on GC scheduling.
+        for (Class<?> type = source.getClass(); type != null; type = type.getSuperclass()) {
+            for (final Field field : type.getDeclaredFields()) {
+                if (!java.lang.reflect.Modifier.isStatic(field.getModifiers()) && !field.getType().isPrimitive()) {
+                    field.setAccessible(true);
+                    assertNotSame(input, field.get(source), field::toString);
+                }
+            }
+        }
+        assertNull(source.dispatcher.downDispatcher, "the callback chain must be detached");
+        assertNull(observerField(source, "lastOperator"));
+        assertNull(observerField(source, "terminalFailure"));
+    }
+
+    @Test
+    void failingTaskCancellationStillReleasesAllTasksAndPreservesTheFirstFailure() throws Exception {
+        final PollQueue<Integer> queue = new PollQueue<>();
+        final Observer<Integer> observer = Observer.of(queue);
+        final Signals<Integer> signals = new Signals<>();
+        signals.subscribe(observer);
+        await(queue.waiting);
+
+        final RuntimeException first = new UndeclaredThrowableException(new IOException("first"));
+        final RuntimeException second = new IllegalStateException("second");
+
+        class Task extends FutureTask<Void> implements ScheduledFuture<Void> {
+            final RuntimeException failure;
+
+            Task(RuntimeException failure) {
+                super(() -> null);
+                this.failure = failure;
+            }
+
+            @Override
+            public boolean cancel(boolean interrupt) {
+                final boolean cancelled = super.cancel(interrupt);
+                if (failure != null) {
+                    throw failure;
+                }
+                return cancelled;
+            }
+
+            @Override
+            public int compareTo(Delayed other) {
+                return 0;
+            }
+
+            @Override
+            public long getDelay(TimeUnit unit) {
+                return 0;
+            }
+        }
+
+        final List<Task> tasks = List.of(new Task(first), new Task(second), new Task(null));
+        synchronized (observerField(observer, "eventGate")) {
+            tasks.forEach(task -> observer.scheduledFutures.put(task, 1L));
+        }
+
+        final InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> finish(observer));
+        await(queue.exited);
+        assertTrue(tasks.stream().allMatch(Future::isCancelled));
+        assertTrue(observer.scheduledFutures.isEmpty());
+        assertSame(first, failure.getCause());
+        assertArrayEquals(new Throwable[] { second }, first.getSuppressed());
+        assertDetached(observer, queue);
+        assertEquals(1, signals.completions.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void failingCleanupDoesNotReplayEarlierActionsAndLaterFailuresAreSuppressed() throws Exception {
+        final PollQueue<Integer> queue = new PollQueue<>();
+        final Observer<Integer> observer = Observer.of(queue);
+        final Signals<Integer> signals = new Signals<>();
+        signals.subscribe(observer);
+        await(queue.waiting);
+
+        final List<Integer> calls = new ArrayList<>();
+        final RuntimeException first = new IllegalStateException("first");
+        final Error second = new AssertionError("second");
+        synchronized (observerField(observer, "eventGate")) {
+            final List<Runnable> actions = (List<Runnable>) observerField(observer, "terminationActions");
+            actions.add(() -> calls.add(1));
+            actions.add(() -> {
+                calls.add(2);
+                throw first;
+            });
+            actions.add(() -> {
+                calls.add(3);
+                throw second;
+            });
+            actions.add(() -> calls.add(4));
+        }
+
+        final InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> finish(observer));
+        assertSame(first, failure.getCause());
+        assertArrayEquals(new Throwable[] { second }, first.getSuppressed());
+        await(queue.exited);
+        finish(observer);
+        assertEquals(List.of(1, 2, 3, 4), calls);
+        assertEquals(1, signals.completions.get());
+        assertDetached(observer, queue);
+    }
+
     @Test
     void countCompletedWindowsStopMappingAtDownstreamLimit() throws Exception {
         PollQueue<Integer> queue = new PollQueue<>();
@@ -54,6 +190,41 @@ public class ObserverLifecycleTest extends TestBase {
             signals.normal(observer, List.of(List.of(10)));
             await(queue.exited);
             assertEquals(1, mappedWindows.get());
+        } finally {
+            finish(observer);
+        }
+    }
+
+    @Test
+    void countTimedAndFinalBuffersAreIndependentlyMutable() throws Exception {
+        final PollQueue<Integer> queue = new PollQueue<>();
+        final CountDownLatch firstBatch = new CountDownLatch(1);
+        final CountDownLatch thirdItem = new CountDownLatch(1);
+        final Observer<List<Integer>> observer = Observer.of(queue).map(value -> {
+            if (value == 3) {
+                thirdItem.countDown();
+            }
+            return value;
+        }).buffer(1, TimeUnit.DAYS, 2).map(batch -> {
+            batch.add(99);
+            firstBatch.countDown();
+            return batch;
+        });
+        final Signals<List<Integer>> signals = new Signals<>();
+        signals.subscribe(observer);
+
+        try {
+            await(queue.waiting);
+            queue.add(1);
+            queue.add(2);
+            await(firstBatch);
+            fire(observer, "emitPeriodically");
+            queue.add(3);
+            await(thirdItem);
+            fire(observer, "emitPeriodically");
+            queue.add(4);
+            Observer.complete(queue);
+            signals.normal(observer, List.of(List.of(1, 2, 99), List.of(99), List.of(3, 99), List.of(4, 99)));
         } finally {
             finish(observer);
         }
@@ -133,6 +304,7 @@ public class ObserverLifecycleTest extends TestBase {
         signals.subscribe(observer);
         await(queue.waiting);
         List<ScheduledFuture<?>> tasks = new ArrayList<>(owner(observer).scheduledFutures.keySet());
+        final Object scheduled = operator(observer, "emitPeriodically");
         fire(observer, "emitPeriodically");
         signals.normal(observer, List.of(List.of()));
         await(queue.exited);
@@ -140,9 +312,89 @@ public class ObserverLifecycleTest extends TestBase {
         queue.add(99);
         assertEquals(99, queue.peek());
         assertEquals(1, queue.polls.get());
-        fire(observer, "emitPeriodically");
+        // A callback already submitted to the scheduler may still hold its operator after detachment.
+        fireCaptured(observer, scheduled, "emitPeriodically");
         assertEquals(1, signals.completions.get());
         assertEquals(1, signals.values.size());
+    }
+
+    @Test
+    void debounceFlushesTheDispatchersInitialValueExactlyOnce() throws Exception {
+        // A custom dispatcher can read its protected holder and use that object as ordinary data.
+        final Object value = new Observer.Dispatcher<>().holder.value();
+        final Observer<Object> observer = Observer.of(List.of("older", value)).debounce(1, TimeUnit.DAYS);
+        final Signals<Object> signals = new Signals<>();
+        signals.subscribe(observer);
+        signals.normal(observer, List.of(value));
+        assertSame(value, signals.values.get(0));
+    }
+
+    @Test
+    void timedEmissionsIncludeTheDispatchersInitialValueAndNull() throws Exception {
+        for (final boolean debounce : List.of(false, true)) {
+            for (final Object value : java.util.Arrays.asList(new Observer.Dispatcher<>().holder.value(), null)) {
+                final PollQueue<Integer> queue = new PollQueue<>();
+                queue.add(1);
+                queue.add(2);
+                final Observer<Object> mapped = Observer.of(queue).map(i -> i == 1 ? "older" : value);
+                final Observer<Object> observer = debounce ? mapped.debounce(1, TimeUnit.DAYS) : mapped.throttleLast(1, TimeUnit.DAYS);
+                final Signals<Object> signals = new Signals<>();
+                signals.subscribe(observer);
+
+                try {
+                    await(queue.waiting);
+                    fire(observer, "emitPending");
+                    Observer.complete(queue);
+                    signals.normal(observer, java.util.Collections.singletonList(value));
+                    assertSame(value, signals.values.get(0));
+                } finally {
+                    finish(observer);
+                }
+            }
+        }
+    }
+
+    @Test
+    void observeDoesNotWaitForAnImmediateTimerCallbackToReturn() throws Exception {
+        for (final Observer<Long> source : List.of(Observer.timer(0), Observer.interval(0, 1, TimeUnit.DAYS))) {
+            final Observer<Long> observer = source.limit(1);
+            final Signals<Long> signals = new Signals<>();
+            final FutureTask<Void> subscribe = new FutureTask<>(() -> signals.subscribe(observer), null);
+
+            // Hold the callback gate as a zero-delay onNext waiting for observe() to return would.
+            // Starting the source must be able to publish its future without reacquiring this gate.
+            synchronized (observerField(observer, "eventGate")) {
+                Thread.ofPlatform().daemon().start(subscribe);
+                subscribe.get(5, TimeUnit.SECONDS);
+            }
+
+            signals.normal(observer, List.of(0L));
+            assertTrue(((Future<?>) observerField(observer, "sourceFuture")).isCancelled());
+        }
+    }
+
+    @Test
+    void cancellationDuringReschedulingDoesNotLeaveALongDelayQueued() {
+        final Observer.ObserverScheduler pool = new Observer.ObserverScheduler("observer-test-");
+
+        try {
+            final ScheduledFuture<?> live = pool.scheduleAtFixedRate(() -> {
+            }, 1, 1, TimeUnit.DAYS);
+            final ScheduledFuture<?> cancelled = pool.scheduleAtFixedRate(() -> {
+            }, 1, 1, TimeUnit.DAYS);
+            assertTrue(cancelled.cancel(false));
+            assertFalse(pool.getQueue().contains(cancelled));
+
+            // Reproduce the executor's requeue after cancellation without racing a real timer.
+            pool.getQueue().add((Runnable) cancelled);
+            pool.afterExecute((Runnable) cancelled, null);
+            pool.afterExecute((Runnable) live, null);
+
+            assertFalse(pool.getQueue().contains(cancelled));
+            assertTrue(pool.getQueue().contains(live));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -562,7 +814,10 @@ public class ObserverLifecycleTest extends TestBase {
 
     // Fire the scheduled body through the production event gate; no sleeps or scheduler replacement.
     private static void fire(Observer<?> observer, String methodName, Object... arguments) throws Exception {
-        Object node = operator(observer, methodName);
+        fireCaptured(observer, operator(observer, methodName), methodName, arguments);
+    }
+
+    private static void fireCaptured(Observer<?> observer, Object node, String methodName, Object... arguments) throws Exception {
         Method callback = java.util.Arrays.stream(node.getClass().getDeclaredMethods()).filter(m -> m.getName().equals(methodName)).findFirst().orElseThrow();
         callback.setAccessible(true);
         Method event = Observer.class.getDeclaredMethod("runEvent", Runnable.class);

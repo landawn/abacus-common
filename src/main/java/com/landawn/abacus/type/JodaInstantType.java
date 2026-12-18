@@ -70,12 +70,6 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      * Uses millisecond precision in the format {@code "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"}
      * (e.g., {@code "2021-01-01T10:30:00.123Z"}).
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * <p>Unlike the {@code java.util.Date}/{@code Calendar} handlers, no year-range check is applied here: an instant
      * outside Common Era years 0001 through 9999 is printed as is, for example {@code "10000-01-01T00:00:00.000Z"} or
      * {@code "-0001-01-01T00:00:00.000Z"}. Text whose year has more than four digits or a leading {@code '-'} is
@@ -90,33 +84,35 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      */
     @Override
     public String stringOf(final Instant x) {
-        return (x == null) ? null : x.toString(jodaISO8601TimestampFT);
+        return super.stringOf(x);
     }
 
     /**
      * Converts an arbitrary object to a Joda {@link Instant} instance.
      * Supported conversions:
      * <ul>
-     *   <li>{@link Number}: treated as milliseconds since the epoch</li>
+     *   <li>{@link Number} supplies epoch milliseconds. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Date} (including its SQL subclasses): converted from its epoch-millisecond value, so
      *       the milliseconds are kept</li>
      *   <li>{@link Instant}: returned unchanged</li>
      *   <li>Other {@link org.joda.time.ReadableInstant} (such as {@code DateTime} and {@code MutableDateTime}) and
      *       {@link java.util.Calendar}: converted from their epoch-millisecond value</li>
+     *   <li>{@link java.time.Instant}, {@link java.time.OffsetDateTime} and {@link java.time.ZonedDateTime}
+     *       supply the epoch millisecond containing the instant.</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>Any other type: converted to its string form by its own type handler, then parsed via {@link #valueOf(String)}</li>
      * </ul>
      *
      * @param obj the object to convert; may be {@code null}
      * @return a Joda {@link Instant} representing the input value, or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if the non-null value is not a supported date/time representation, or a
-     *         non-lenient calendar contains invalid fields.
+     * @throws IllegalArgumentException if the number is non-finite, the epoch milliseconds overflow a {@code long}, the date/time representation
+     *         is unsupported, or a non-lenient calendar contains invalid fields.
      */
     @MayReturnNull
     @Override
     public Instant valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number) {
-            return Instant.ofEpochMilli(((Number) obj).longValue());
+        if (obj instanceof Number num) {
+            return Instant.ofEpochMilli(epochMillis(num));
         } else if (obj instanceof java.util.Date) {
             // Not through the text form: a plain java.util.Date is formatted at second precision, which would drop
             // the milliseconds (and a short Number such as 1234 would be rejected as ambiguous date text).
@@ -155,10 +151,6 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      *       timestamp via the default timestamp parser, {@link Dates#parseToTimestamp(String)}</li>
      * </ul>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to parse; may be {@code null} or empty
      * @return the parsed {@link Instant}, or {@code null} if {@code str} is {@code null} or a null-datetime string
      * @throws IllegalArgumentException if the string format is not recognized, including numeric text outside the
@@ -177,40 +169,13 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
             return Instant.now();
         }
 
-        if (isPossibleMillis(str)) {
-            try {
-                // Long.parseLong, not Numbers.toLong: epoch text is decimal digits only, like the java.util.Date /
-                // Calendar handlers ("0x1F4A0" must not become 128160 ms). Overflow is reported as NFE here; the
-                // ArithmeticException arm mirrors the char[] overload so both paths end in the same IAE.
-                return Instant.ofEpochMilli(Long.parseLong(str));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        final int len = str.length();
-
-        // Fast path for the two ISO-8601 UTC shapes produced by stringOf/serializeTo, selected by the terminal
-        // 'Z'/'z' rather than by length alone (a 24-char "+0000" / ".1234" text must reach the general parser).
-        // No charAt(10) == 'T' check: Joda's parser is lenient about lower-case 't'/'z' and year 0000, and that
-        // leniency is kept. Anything the fixed formatter rejects falls through to the general parser.
-        if ((len == 20 && (str.charAt(19) == 'Z' || str.charAt(19) == 'z')) || (len == 24 && (str.charAt(23) == 'Z' || str.charAt(23) == 'z'))) {
-            try {
-                return Instant.parse(str, len == 20 ? jodaISO8601DateTimeFT : jodaISO8601TimestampFT);
-            } catch (final IllegalArgumentException e) {
-                // fall through to the general parser below.
-            }
-        }
-
-        return Instant.ofEpochMilli(Dates.parseToTimestamp(str).getTime());
+        return Instant.ofEpochMilli(parseDateTimeMillis(str));
     }
 
     /**
      * Converts a region of a character array to a Joda {@link Instant} instance.
-     * If the character sequence has more than four characters and consists of an optional sign followed only by
-     * ASCII decimal digits, it is parsed as epoch milliseconds (no hexadecimal prefix or type suffix); otherwise
-     * the characters are converted to a {@link String} and delegated to {@link #valueOf(String)}, so both overloads
-     * give the same answer for the same text.
+     * The handler reads decimal epoch values longer than four characters and the two
+     * canonical UTC formats directly from the array. Other text uses {@link #valueOf(String)}.
      *
      * @param cbuf   the character array containing the value; may be {@code null}
      * @param offset the index of the first character to use
@@ -223,22 +188,7 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
     @MayReturnNull
     @Override
     public Instant valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Instant.ofEpochMilli(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseJodaDateTime(cbuf, offset, length, Instant::ofEpochMilli);
     }
 
     /**
@@ -287,10 +237,11 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      * @param x           the Joda {@link Instant} to set; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter index is invalid
+     * @throws IllegalArgumentException if the instant is outside the JDBC timestamp range
      */
     @Override
     public void set(final PreparedStatement statement, final int columnIndex, final Instant x) throws NullPointerException, SQLException {
-        statement.setTimestamp(columnIndex, x == null ? null : new Timestamp(x.getMillis()));
+        statement.setTimestamp(columnIndex, x == null ? null : Utils.toTimestamp(x.getMillis()));
     }
 
     /**
@@ -303,43 +254,26 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      * @param x             the Joda {@link Instant} to set; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter name is not found
+     * @throws IllegalArgumentException if the instant is outside the JDBC timestamp range
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Instant x) throws NullPointerException, SQLException {
-        statement.setTimestamp(parameterName, x == null ? null : new Timestamp(x.getMillis()));
+        statement.setTimestamp(parameterName, x == null ? null : Utils.toTimestamp(x.getMillis()));
     }
 
     /**
      * Appends the string representation of a Joda {@link Instant} to an {@link Appendable}.
      * Uses the ISO-8601 timestamp format (e.g., {@code "2021-01-01T10:30:00.123Z"}).
      * If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the {@link Appendable} to write to
      * @param x          the Joda {@link Instant} to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if appending the formatted date/time text or null literal to {@code appendable} fails
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Instant x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            jodaISO8601TimestampFT.printTo(appendable, x);
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -353,15 +287,6 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      * </ul>
      * Non-{@code LONG} formats are quoted when {@code config} specifies a string quotation character.
      * If {@code x} is {@code null}, the literal {@code null} is written.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x      the Joda {@link Instant} to write; may be {@code null}

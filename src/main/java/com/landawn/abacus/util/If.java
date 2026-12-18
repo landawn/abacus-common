@@ -140,10 +140,10 @@ public final class If {
     }
 
     /**
-     * Creates an If instance that checks if an index is valid (non-negative).
+     * Tests whether an index is non-negative. This does not check an upper bound.
      *
-     * <p>Returns {@code true} for {@code index >= 0}, {@code false} for {@code index < 0}.
-     * This is commonly used for checking the result of indexOf operations.</p>
+     * <p>Use this for searches such as {@link java.util.List#indexOf(Object)} that return
+     * a negative value when there is no match.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -422,7 +422,8 @@ public final class If {
     /**
      * Creates an If instance that checks if the given Multimap is {@code null} or empty.
      *
-     * <p>A Multimap is considered empty if it is {@code null} or has no key-value mappings.</p>
+     * <p>The condition holds for {@code null} or a multimap with no keys, as defined by
+     * {@link Multimap#isEmpty()}. A key with an empty value collection still counts.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -720,7 +721,8 @@ public final class If {
     /**
      * Creates an If instance that checks if the given Multimap is not {@code null} and not empty.
      *
-     * <p>A Multimap is considered not empty if it is not {@code null} and contains at least one key-value mapping.</p>
+     * <p>The condition holds for a non-null multimap with at least one key, even if its
+     * value collection is empty. See {@link Multimap#isEmpty()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -906,7 +908,7 @@ public final class If {
      *
      * // Example 3: Business rule validation with dynamic message
      * If.is(amount < 0)
-     *   .thenThrow(() -> new IllegalArgumentException("Amount must be positive: " + amount));
+     *   .thenThrow(() -> new IllegalArgumentException("Negative amount " + amount));
      *
      * // Example 4: With orElse fallback (only executes if condition is false)
      * If.isEmpty(data)
@@ -957,7 +959,7 @@ public final class If {
     public static final class OrElse {
         /**
          * Cached {@code OrElse} instance representing a {@code true} condition (the {@code then} branch was taken),
-         * on which every {@code orElse} method is a no-op.
+         * on which the {@code orElse} methods validate their arguments but skip the actions.
          *
          * <p>There is no reason to reference this constant directly: an {@code OrElse} is obtained by calling
          * {@link If#then(Throwables.Runnable)}, {@link If#thenDoNothing()} or a sibling, which already return the

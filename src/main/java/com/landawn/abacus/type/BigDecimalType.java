@@ -74,12 +74,6 @@ public final class BigDecimalType extends NumberType<BigDecimal> {
      * Delegates to {@link java.math.BigDecimal#toString()}, which may use scientific notation
      * for very large or very small values.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code BigDecimal} to convert; may be {@code null}
      * @return the string representation of the value (potentially in scientific notation),
      *         or {@code null} if {@code x} is {@code null}
@@ -88,17 +82,13 @@ public final class BigDecimalType extends NumberType<BigDecimal> {
      */
     @Override
     public String stringOf(final BigDecimal x) {
-        return (x == null) ? null : x.toString();
+        return super.stringOf(x);
     }
 
     /**
      * Parses a string and returns a new {@link java.math.BigDecimal} with unlimited precision.
      * Leading and trailing whitespace is trimmed before parsing.
      * Parsing uses {@link java.math.MathContext#UNLIMITED}, so no rounding occurs.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null} or empty
      * @return a new {@code BigDecimal} with unlimited precision,
@@ -237,19 +227,10 @@ public final class BigDecimalType extends NumberType<BigDecimal> {
     }
 
     /**
-     * Writes a {@link java.math.BigDecimal} value to a {@link CharacterWriter}.
-     * Writes {@code 0} for a {@code null} value when the config requests {@code writeNullNumberAsZero};
-     * otherwise writes the literal {@code "null"} character array if {@code x} is {@code null}.
-     * When {@code config} is non-{@code null} and
-     * {@link com.landawn.abacus.parser.JsonXmlSerConfig#isWriteBigDecimalAsPlain()} returns {@code true},
-     * the value is written using {@link java.math.BigDecimal#toPlainString()} (no scientific notation);
-     * otherwise {@link java.math.BigDecimal#toString()} is used.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes an unquoted numeric literal to the
-     * {@code CharacterWriter}, using plain notation when requested by config.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML numeric output, whereas
-     * {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering.
+     * Writes the unquoted decimal in plain notation when
+     * {@link JsonXmlSerConfig#isWriteBigDecimalAsPlain()} is enabled.
+     * The default is {@link BigDecimal#toString()}. A null value writes {@code null}
+     * or {@code 0} when {@link JsonXmlSerConfig#isWriteNullNumberAsZero()} is enabled.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code BigDecimal} value to write; may be {@code null}
@@ -259,18 +240,13 @@ public final class BigDecimalType extends NumberType<BigDecimal> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final BigDecimal x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            if (config != null && config.isWriteNullNumberAsZero()) {
-                writer.write('0');
-            } else {
-                writer.write(NULL_CHAR_ARRAY);
-            }
+        Objects.requireNonNull(writer);
+        if (x != null) {
+            writer.writeCharacter(config != null && config.isWriteBigDecimalAsPlain() ? x.toPlainString() : stringOf(x));
+        } else if (config != null && config.isWriteNullNumberAsZero()) {
+            writer.write('0');
         } else {
-            if (config != null && config.isWriteBigDecimalAsPlain()) {
-                writer.writeCharacter(x.toPlainString());
-            } else {
-                writer.writeCharacter(stringOf(x));
-            }
+            writer.write(NULL_CHAR_ARRAY);
         }
     }
 }

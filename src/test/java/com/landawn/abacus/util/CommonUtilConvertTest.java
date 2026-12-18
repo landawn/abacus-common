@@ -5,9 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -25,7 +27,9 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -34,18 +38,312 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import javax.sql.rowset.serial.SerialBlob;
 import javax.sql.rowset.serial.SerialClob;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.annotation.JsonXmlCreator;
+import com.landawn.abacus.annotation.JsonXmlValue;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.type.HolderType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 
 public class CommonUtilConvertTest extends CommonUtilTestSupport {
+
+    @Test
+    public void structuralConversionKeepsTheOriginalWrapperUntilExplicitValueConversion() {
+        final java.util.Optional<String> optional = java.util.Optional.of("17");
+        final List<?> list = List.of(optional);
+        final List<?> result = N.convert(list, Type.of("List<java.util.Optional<Long>>"));
+        assertNotSame(list, result);
+        assertSame(optional, result.getFirst());
+        assertEquals(java.util.Optional.of(17L), Type.of("java.util.Optional<Long>").valueOf(optional));
+
+        final Holder<String> holder = Holder.of("42");
+        final Map<?, ?> map = N.convert(Map.of("key", holder), Type.of("Map<String, Holder<Long>>"));
+        assertSame(holder, map.get("key"));
+        assertEquals(Holder.of(42L), Type.of("Holder<Long>").valueOf(holder));
+    }
+
+    @Test
+    public void multisetConversionsNormalizeElementsAndKeepCountMaps() {
+        final Type<Multiset<Integer>> target = new TypeReference<Multiset<Integer>>() {
+        }.type();
+        final Multiset<String> source = new Multiset<>();
+        source.add("07", 2);
+        source.add("7", 3);
+        source.add(null, 4);
+
+        final Multiset<Integer> result = N.convert(source, target);
+        assertEquals(5, result.count(7));
+        assertEquals(4, result.count(null));
+        assertEquals(2, result.countOfDistinctElements());
+        assertEquals(2, source.count("07"));
+        assertSame(source, N.convert(source, Multiset.class));
+
+        assertEquals(2, N.convert(Arrays.asList("7", "7", null), target).count(7));
+        assertEquals(2, N.convert(new String[] { "07", "7" }, target).count(7));
+        assertEquals(2, N.convert(new int[] { 7, 0, 7 }, target).count(7));
+        assertEquals(3, N.convert(Map.of("7", 3), target).count(7));
+        assertEquals(3, N.convert("{\"7\":3}", target).count(7));
+        assertEquals(0, N.convert("{\"7\":null,\"8\":0}", target).size());
+        assertThrows(IllegalArgumentException.class, () -> N.convert(Map.of("7", -1), target));
+
+        final Type<List<Multiset<Integer>>> nested = new TypeReference<List<Multiset<Integer>>>() {
+        }.type();
+        assertEquals(5, N.convert(List.of(source), nested).getFirst().count(7));
+    }
+
+    @Test
+    public void convertingSetsAndMultisetsKeepsLargeRunsCompact() {
+        final Collection<String> source = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, "7"));
+        final Type<Multiset<Integer>> counts = new TypeReference<Multiset<Integer>>() {
+        }.type();
+        assertEquals(Set.of("7"), N.convert(source, Set.class));
+        assertEquals(Set.of("7"), N.convert(source, HashSet.class));
+        assertEquals(Set.of(7L), N.convert(source, new TypeReference<ImmutableSet<Long>>() {
+        }.type()));
+        assertEquals(Integer.MAX_VALUE, N.convert(source, counts).count(7));
+        assertEquals(Integer.MAX_VALUE, N.convert(Collections.nCopies(Integer.MAX_VALUE, ""), counts).count(null));
+
+        final Multiset<String> values = new Multiset<>();
+        values.add("7", Integer.MAX_VALUE);
+        values.add("07", 1);
+        assertEquals(Set.of(7), N.convert(values, new TypeReference<Set<Integer>>() {
+        }.type()));
+        assertThrows(IllegalArgumentException.class, () -> N.convert(values, counts));
+
+        final Type<Multiset<DayOfWeek>> days = new TypeReference<Multiset<DayOfWeek>>() {
+        }.type();
+        final Multiset<DayOfWeek> week = N.convert(Map.of("MONDAY", Integer.MAX_VALUE), days);
+        assertEquals(Integer.MAX_VALUE, week.count(DayOfWeek.MONDAY));
+        assertEquals(EnumSet.of(DayOfWeek.MONDAY), N.convert(week, new TypeReference<EnumSet<DayOfWeek>>() {
+        }.type()));
+    }
+
+    @Test
+    public void compactConversionsRespectCustomHandlers() {
+        final Type<?> counts = new TypeReference<Multiset<Integer>>() {
+        }.type();
+        final Multiset<Integer> supplied = new Multiset<>();
+        supplied.add(42);
+        final Type<?> customCounts = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> "valueOf".equals(method.getName()) ? supplied : method.invoke(counts, args));
+        assertSame(supplied, N.convert(List.of(7, 7), customCounts));
+
+        final int[] calls = { 0 };
+        final Type<?> integer = Type.of(Integer.class);
+        final Type<?> varying = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> "valueOf".equals(method.getName()) ? ++calls[0] : method.invoke(integer, args));
+        final Type<?> set = new TypeReference<Set<Integer>>() {
+        }.type();
+        final Type<?> customElements = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> "elementType".equals(method.getName()) ? varying : method.invoke(set, args));
+        assertEquals(Set.of(1, 2, 3), N.convert(Collections.nCopies(3, "7"), customElements));
+        assertEquals(3, calls[0]);
+    }
+
+    private enum Status {
+        GOOD;
+
+        private static int calls;
+
+        @JsonXmlValue
+        public String value() {
+            return "7";
+        }
+
+        @JsonXmlCreator
+        public static Status parse(final String value) {
+            return ++calls == 1 ? null : GOOD;
+        }
+    }
+
+    @Test
+    public void compactConversionsCallEnumCreatorForEveryOccurrenceEvenAfterNull() {
+        final List<String> source = Collections.nCopies(3, "7");
+
+        Status.calls = 0;
+        final Set<Status> statuses = N.convert(source, new TypeReference<Set<Status>>() {
+        }.type());
+        assertEquals(3, Status.calls);
+        assertEquals(new LinkedHashSet<>(Arrays.asList(null, Status.GOOD)), statuses);
+
+        Status.calls = 0;
+        final Multiset<Status> counts = N.convert(source, new TypeReference<Multiset<Status>>() {
+        }.type());
+        assertEquals(3, Status.calls);
+        assertEquals(1, counts.count(null));
+        assertEquals(2, counts.count(Status.GOOD));
+    }
+
+    private static final class Tag {
+        static final Tag GOOD = new Tag();
+        static int calls;
+
+        @JsonXmlValue
+        public String value() {
+            return "7";
+        }
+
+        @JsonXmlCreator
+        public static Tag parse(final String value) {
+            return ++calls == 1 ? null : GOOD;
+        }
+    }
+
+    @Test
+    public void compactConversionsCallNonEnumCreatorForEveryOccurrenceEvenAfterNull() {
+        final Type<Set<Tag>> setType = new TypeReference<Set<Tag>>() {
+        }.type();
+        final Type<Multiset<Tag>> multisetType = new TypeReference<Multiset<Tag>>() {
+        }.type();
+
+        for (final Collection<String> source : List.of(Collections.nCopies(3, "7"), Multiset.of("7", "7", "7"))) {
+            Tag.calls = 0;
+            final Set<Tag> tags = N.convert(source, setType);
+            assertEquals(3, Tag.calls);
+            assertEquals(new LinkedHashSet<>(Arrays.asList(null, Tag.GOOD)), tags);
+
+            Tag.calls = 0;
+            final Multiset<Tag> counts = N.convert(source, multisetType);
+            assertEquals(3, Tag.calls);
+            assertEquals(1, counts.count(null));
+            assertEquals(2, counts.count(Tag.GOOD));
+        }
+    }
+
+    @Test
+    public void copyOnWriteTargetsPreserveConvertedOrderAndMultiplicity() {
+        final Type<CopyOnWriteArrayList<Integer>> target = new TypeReference<CopyOnWriteArrayList<Integer>>() {
+        }.type();
+        assertEquals(Arrays.asList(1, 2, null, 1), N.convert(Arrays.asList("1", "2", null, "1"), target));
+        assertEquals(List.of(1, 2, 1), N.convert(new long[] { 1, 2, 1 }, target));
+    }
+
+    @Test
+    public void streamCleanupTerminatesOnARecursiveHolderAndLeavesAContainedSourceOpen() throws IOException {
+        final Holder<Object> inner = Holder.of(null);
+        final Holder<Object> outer = Holder.of(inner);
+        final Type<Holder<Object>> handler = new HolderType<Object>("Object") {
+            @Override
+            public Holder<Object> valueOf(final Object source) {
+                if (inner.value() == null) {
+                    IOUtil.readAllToString((Reader) source);
+                    inner.setValue(java.util.Optional.of(inner));
+                }
+                return outer;
+            }
+        };
+
+        final Reader consumed = new StringReader("consumed");
+        try {
+            assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> assertSame(outer, N.convert(consumed, handler)));
+            assertThrows(IOException.class, consumed::read);
+        } finally {
+            inner.setValue(null);
+        }
+
+        try (Reader retained = new StringReader("retained")) {
+            inner.setValue(java.util.Optional.of(Holder.of(retained)));
+            assertSame(outer, N.convert(retained, handler));
+            assertEquals('r', retained.read());
+        }
+    }
+
+    @Test
+    public void cyclicTargetDescriptorsFailBeforeConsumingAnInput() throws IOException {
+        assertThrows(IllegalArgumentException.class, () -> N.convert("value", cyclicTarget(String.class)));
+        assertThrows(IllegalArgumentException.class, () -> N.convert(new Object[0], cyclicTarget(Object[].class)));
+        try (Reader reader = new StringReader("abc")) {
+            assertThrows(IllegalArgumentException.class, () -> N.convert(reader, cyclicTarget(Holder.class)));
+            assertEquals('a', reader.read());
+        }
+    }
+
+    private static Type<?> cyclicTarget(final Class<?> cls) {
+        final Type<?> delegate = Type.of(cls);
+        final Type<?>[] pair = new Type<?>[2];
+        final int[] visits = { 0 };
+        for (int i = 0; i < pair.length; i++) {
+            final int other = 1 - i;
+            pair[i] = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class }, (proxy, method, args) -> {
+                // Bound a broken traversal so this regression cannot hang the test runner.
+                if (++visits[0] > 100) {
+                    throw new AssertionError("Did not stop at the cyclic descriptor");
+                }
+                return switch (method.getName()) {
+                    case "parameterTypes" -> List.of(pair[other]);
+                    case "elementType" -> cls == String.class ? null : pair[other];
+                    default -> method.invoke(delegate, args);
+                };
+            });
+        }
+        return pair[0];
+    }
+
+    @Test
+    public void parseErrorsPrecedeStreamAndLobCleanupFailures() {
+        final IllegalStateException closeFailure = new IllegalStateException("close");
+        final Reader reader = new StringReader("invalid") {
+            @Override
+            public void close() {
+                throw closeFailure;
+            }
+        };
+        final IllegalArgumentException parseFailure = assertThrows(IllegalArgumentException.class, () -> N.convert(reader, Boolean.class));
+        assertSame(closeFailure, parseFailure.getSuppressed()[0]);
+        for (final Class<?> type : List.of(Boolean.class, Integer.class)) {
+            final Clob clob = (Clob) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { Clob.class },
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "length" -> 7L;
+                        case "getSubString" -> "invalid";
+                        case "free" -> throw new SQLException("free");
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+            final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> N.convert(clob, type));
+            assertEquals("free", error.getSuppressed()[0].getCause().getMessage());
+        }
+    }
+
+    @Test
+    public void invalidBlobLengthsDoNotReachTheDriverReadMethod() {
+        for (final long length : new long[] { -1, Integer.MAX_VALUE }) {
+            final Blob blob = (Blob) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { Blob.class },
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "length" -> length;
+                        case "free" -> throw new SQLException("free");
+                        default -> throw new AssertionError(method.getName());
+                    });
+            final RuntimeException error = assertThrows(RuntimeException.class, () -> N.convert(blob, byte[].class));
+            assertTrue(length < 0 ? error instanceof UncheckedSQLException : error instanceof IllegalArgumentException);
+            assertEquals("free", error.getSuppressed()[0].getCause().getMessage());
+        }
+    }
+
+    @Test
+    public void convertedCollectionsUseTheActualIteratorLength() {
+        for (final int reported : new int[] { 1, 3 }) {
+            final Collection<String> values = new java.util.AbstractCollection<>() {
+                @Override
+                public int size() {
+                    return reported;
+                }
+
+                @Override
+                public java.util.Iterator<String> iterator() {
+                    return List.of("1", "2").iterator();
+                }
+            };
+            assertEquals(List.of("1", "2"), N.convert(values, ArrayList.class));
+            assertThrows(java.util.ConcurrentModificationException.class, () -> N.convert(values, int[].class));
+        }
+    }
 
     // convert
 
@@ -272,7 +570,21 @@ public class CommonUtilConvertTest extends CommonUtilTestSupport {
         assertArrayEquals(new String[] { "x", "y" }, array);
     }
 
-    // integral values at the exact edges of the long range take the char range check; just outside it the textual path
+    @Test
+    public void testConvert_characterUsesTheTypeHandlersRangeCheckAtExtremeDecimalScales() {
+        final BigDecimal huge = new BigDecimal(BigInteger.TEN, Integer.MIN_VALUE);
+        final BigDecimal tiny = new BigDecimal(BigInteger.TEN, Integer.MAX_VALUE);
+
+        for (final BigDecimal invalid : List.of(huge, huge.negate(), tiny)) {
+            assertThrows(NumberFormatException.class, () -> CommonUtil.convert(invalid, char.class));
+            assertThrows(NumberFormatException.class, () -> CommonUtil.convert(invalid, Character.class));
+            assertThrows(NumberFormatException.class, () -> CommonUtil.convert(invalid, N.typeOf(Character.class)));
+        }
+
+        assertEquals(Character.valueOf('\0'), CommonUtil.convert(new BigDecimal(BigInteger.ZERO, Integer.MIN_VALUE), Character.class));
+    }
+
+    // Integral values just outside the long range raise NumberFormatException.
     @Test
     public void testConvert_integralNumberAtLongRangeEdgesToChar() {
         // inside the long range: IAE with the exact long value (Character target too)
@@ -306,7 +618,7 @@ public class CommonUtilConvertTest extends CommonUtilTestSupport {
             assertTrue(e.getMessage().startsWith("Integer value out of char range: "), e.getMessage());
         }
 
-        // beyond the long range the documented textual path is kept
+        // Values beyond the long range still raise NumberFormatException.
         assertThrows(NumberFormatException.class, () -> CommonUtil.convert(0x1p63, char.class));
         assertThrows(NumberFormatException.class, () -> CommonUtil.convert(new BigDecimal(Long.MIN_VALUE).subtract(BigDecimal.ONE), char.class));
         assertEquals('A', (char) CommonUtil.convert(new BigDecimal("65"), char.class));

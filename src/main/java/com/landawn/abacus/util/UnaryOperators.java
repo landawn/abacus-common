@@ -18,8 +18,7 @@ package com.landawn.abacus.util;
 import com.landawn.abacus.util.function.UnaryOperator;
 
 /**
- * Utility class providing various UnaryOperator implementations and factory methods.
- * This class contains the identity operator.
+ * Provides the shared identity operator.
  *
  * <p>This class is a top-level sibling of {@link Fn} (formerly nested as {@code Fn.UnaryOperators}),
  * not a nested type. Use {@link Fn} for the general functional-interface factory and {@link Fnn}
@@ -34,9 +33,7 @@ import com.landawn.abacus.util.function.UnaryOperator;
  */
 public final class UnaryOperators {
 
-    /** The Constant IDENTITY. */
-    @SuppressWarnings("rawtypes")
-    private static final UnaryOperator IDENTITY = t -> t;
+    private static final UnaryOperator<Object> IDENTITY = t -> t;
 
     private UnaryOperators() {
     }
@@ -58,6 +55,6 @@ public final class UnaryOperators {
      */
     @SuppressWarnings("unchecked")
     public static <T> UnaryOperator<T> identity() {
-        return IDENTITY;
+        return (UnaryOperator<T>) IDENTITY;
     }
 }

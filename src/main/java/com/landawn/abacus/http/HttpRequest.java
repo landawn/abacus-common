@@ -67,7 +67,9 @@ import com.landawn.abacus.util.cs;
  * task runs, so an unsupported {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT} ({@link UnsupportedOperationException}), a
  * payload/method mismatch ({@link IllegalStateException}) and the in-flight limit
  * ({@link java.util.concurrent.RejectedExecutionException}) are reported through the returned
- * future rather than thrown to the caller.</p>
+ * future rather than thrown to the caller. Submission captures the current request configuration.
+ * Payloads (including query maps) and individual header values are shared by reference and must
+ * remain unchanged until the future completes.</p>
  *
  * <p><b>Thread Safety:</b> Instances of this class are <i>not</i> thread-safe. Build and execute
  * each request on a single thread.</p>
@@ -286,25 +288,8 @@ public final class HttpRequest {
                 }
             }
 
-            checkSettings();
-            // Explicit merge, NOT Beans.mergeInto: the bean copy aliased the caller's live
-            // HttpHeaders instance into this request (later per-request headers such as basicAuth
-            // credentials leaked back into the shared settings object) and injected null-valued
-            // Content-Type/Content-Encoding header entries via the synthetic bean properties.
-            // The RAW format is copied (as copy() does), not getContentFormat(): that accessor derives
-            // JSON from a template's Content-Type header, and freezing the derived value into this
-            // request's field made a later formBody(..)/header("Content-Type", ..) change the label
-            // on the wire but not the serializer. The merged headers carry the derivation instead.
-            settings.setConnectTimeout(httpSettings.getConnectTimeout())
-                    .setReadTimeout(httpSettings.getReadTimeout())
-                    .setSSLSocketFactory(httpSettings.getSSLSocketFactory())
-                    .setProxy(httpSettings.getProxy())
-                    .setContentFormat(httpSettings.contentFormatOrNull());
-
-            // Copied as tri-state rather than through the boolean setters: materializing the
-            // defaults here would mark every flag "explicitly set" and stop it falling back to the
-            // client-level HttpSettings.
-            settings.copyConnectionFlagsFrom(httpSettings);
+            // Copy raw scalar state. A derived format must remain responsive to later header changes.
+            checkSettings().copyOptionsFrom(httpSettings);
 
             // The source is read-only input: headers() would create an empty HttpHeaders on the
             // caller's template and flip its getContentFormat() from null to NONE.
@@ -335,9 +320,7 @@ public final class HttpRequest {
      * @see HttpHeaders.Values
      */
     public HttpRequest basicAuth(final String username, final String password) {
-        checkSettings();
-
-        settings.basicAuth(username, password);
+        checkSettings().basicAuth(username, password);
 
         return this;
     }
@@ -363,9 +346,7 @@ public final class HttpRequest {
      * @see HttpHeaders.Values
      */
     public HttpRequest header(final String name, final Object value) throws IllegalArgumentException {
-        checkSettings();
-
-        settings.header(name, value);
+        checkSettings().header(name, value);
 
         return this;
     }
@@ -394,9 +375,7 @@ public final class HttpRequest {
      * @see HttpHeaders.Values
      */
     public HttpRequest headers(final String name1, final Object value1, final String name2, final Object value2) throws IllegalArgumentException {
-        checkSettings();
-
-        settings.headers(name1, value1, name2, value2);
+        checkSettings().headers(name1, value1, name2, value2);
 
         return this;
     }
@@ -429,9 +408,7 @@ public final class HttpRequest {
      */
     public HttpRequest headers(final String name1, final Object value1, final String name2, final Object value2, final String name3, final Object value3)
             throws IllegalArgumentException {
-        checkSettings();
-
-        settings.headers(name1, value1, name2, value2, name3, value3);
+        checkSettings().headers(name1, value1, name2, value2, name3, value3);
 
         return this;
     }
@@ -499,9 +476,7 @@ public final class HttpRequest {
      * @see HttpHeaders.Values
      */
     public HttpRequest setHeaders(final HttpHeaders headers) throws IllegalArgumentException {
-        checkSettings();
-
-        settings.setHeaders(headers);
+        checkSettings().setHeaders(headers);
 
         return this;
     }
@@ -524,9 +499,7 @@ public final class HttpRequest {
      * @throws IllegalArgumentException if {@code connectTimeout} is negative.
      */
     public HttpRequest connectTimeout(final long connectTimeout) throws IllegalArgumentException {
-        checkSettings();
-
-        settings.setConnectTimeout(connectTimeout);
+        checkSettings().setConnectTimeout(connectTimeout);
 
         return this;
     }
@@ -555,9 +528,7 @@ public final class HttpRequest {
             throw new IllegalArgumentException("'connectTimeout' must not be negative: " + connectTimeout);
         }
 
-        checkSettings();
-
-        settings.setConnectTimeout(connectTimeout.toMillis());
+        checkSettings().setConnectTimeout(connectTimeout.toMillis());
 
         return this;
     }
@@ -580,9 +551,7 @@ public final class HttpRequest {
      * @throws IllegalArgumentException if {@code readTimeout} is negative.
      */
     public HttpRequest readTimeout(final long readTimeout) throws IllegalArgumentException {
-        checkSettings();
-
-        settings.setReadTimeout(readTimeout);
+        checkSettings().setReadTimeout(readTimeout);
 
         return this;
     }
@@ -611,9 +580,7 @@ public final class HttpRequest {
             throw new IllegalArgumentException("'readTimeout' must not be negative: " + readTimeout);
         }
 
-        checkSettings();
-
-        settings.setReadTimeout(readTimeout.toMillis());
+        checkSettings().setReadTimeout(readTimeout.toMillis());
 
         return this;
     }
@@ -633,9 +600,7 @@ public final class HttpRequest {
      * @return This HttpRequest instance for method chaining
      */
     public HttpRequest useCaches(final boolean useCaches) {
-        checkSettings();
-
-        settings.useCaches(useCaches);
+        checkSettings().useCaches(useCaches);
 
         return this;
     }
@@ -659,9 +624,7 @@ public final class HttpRequest {
      * @see HttpSettings#setSSLSocketFactory(SSLSocketFactory)
      */
     public HttpRequest sslSocketFactory(final SSLSocketFactory sslSocketFactory) {
-        checkSettings();
-
-        settings.setSSLSocketFactory(sslSocketFactory);
+        checkSettings().setSSLSocketFactory(sslSocketFactory);
 
         return this;
     }
@@ -684,9 +647,7 @@ public final class HttpRequest {
      * @see HttpSettings#setProxy(Proxy)
      */
     public HttpRequest proxy(final Proxy proxy) {
-        checkSettings();
-
-        settings.setProxy(proxy);
+        checkSettings().setProxy(proxy);
 
         return this;
     }
@@ -762,12 +723,7 @@ public final class HttpRequest {
     public HttpRequest jsonBody(final String json) throws IllegalArgumentException {
         N.checkArgNotNull(json, cs.json);
 
-        setContentType(HttpHeaders.Values.APPLICATION_JSON);
-
-        request = json;
-        requestTarget = RequestTarget.BODY;
-
-        return this;
+        return typedBody(HttpHeaders.Values.APPLICATION_JSON, json);
     }
 
     /**
@@ -790,14 +746,7 @@ public final class HttpRequest {
     public HttpRequest jsonBody(final Object obj) throws ParsingException, UncheckedIOException {
         // Serialized before the Content-Type is touched, so a failure leaves the request unchanged
         // instead of relabelling a previously configured body.
-        final String json = N.toJson(obj);
-
-        setContentType(HttpHeaders.Values.APPLICATION_JSON);
-
-        request = json;
-        requestTarget = RequestTarget.BODY;
-
-        return this;
+        return typedBody(HttpHeaders.Values.APPLICATION_JSON, N.toJson(obj));
     }
 
     /**
@@ -818,12 +767,7 @@ public final class HttpRequest {
     public HttpRequest xmlBody(final String xml) throws IllegalArgumentException {
         N.checkArgNotNull(xml, cs.xml);
 
-        setContentType(HttpHeaders.Values.APPLICATION_XML);
-
-        request = xml;
-        requestTarget = RequestTarget.BODY;
-
-        return this;
+        return typedBody(HttpHeaders.Values.APPLICATION_XML, xml);
     }
 
     /**
@@ -846,14 +790,7 @@ public final class HttpRequest {
      */
     public HttpRequest xmlBody(final Object obj) throws ParsingException, UncheckedIOException {
         // Serialized before the Content-Type is touched, so a failure leaves the request unchanged.
-        final String xml = N.toXml(obj);
-
-        setContentType(HttpHeaders.Values.APPLICATION_XML);
-
-        request = xml;
-        requestTarget = RequestTarget.BODY;
-
-        return this;
+        return typedBody(HttpHeaders.Values.APPLICATION_XML, N.toXml(obj));
     }
 
     /**
@@ -874,12 +811,7 @@ public final class HttpRequest {
      * @return This HttpRequest instance for method chaining
      */
     public HttpRequest formBody(final Map<?, ?> formBodyByMap) {
-        setContentType(HttpHeaders.Values.APPLICATION_URL_ENCODED);
-
-        request = formBodyByMap;
-        requestTarget = RequestTarget.BODY;
-
-        return this;
+        return typedBody(HttpHeaders.Values.APPLICATION_URL_ENCODED, formBodyByMap);
     }
 
     /**
@@ -898,12 +830,12 @@ public final class HttpRequest {
      * @return This HttpRequest instance for method chaining
      */
     public HttpRequest formBody(final Object formBodyByBean) {
-        setContentType(HttpHeaders.Values.APPLICATION_URL_ENCODED);
+        return typedBody(HttpHeaders.Values.APPLICATION_URL_ENCODED, formBodyByBean);
+    }
 
-        request = formBodyByBean;
-        requestTarget = RequestTarget.BODY;
-
-        return this;
+    private HttpRequest typedBody(final String contentType, final Object value) {
+        setContentType(contentType);
+        return body(value);
     }
 
     private void setContentType(final String contentType) {
@@ -1473,7 +1405,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/data")
      *     .asyncGet(executor)
      *     .getThenAccept(response -> System.out.println("Got: " + response.statusCode()));
@@ -1486,8 +1418,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public ContinuableFuture<HttpResponse> asyncGet(final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncGet(HttpResponse.class, executor);
     }
 
@@ -1517,7 +1447,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users/123")
      *     .asyncGet(User.class, executor)
      *     .getThenAccept(user -> System.out.println("User: " + user.getName()));
@@ -1532,8 +1462,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public <T> ContinuableFuture<T> asyncGet(final Class<T> resultClass, final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncExecute(HttpMethod.GET, resultClass, executor);
     }
 
@@ -1563,7 +1491,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users")
      *     .jsonBody(newUser)
      *     .asyncPost(executor)
@@ -1577,8 +1505,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public ContinuableFuture<HttpResponse> asyncPost(final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncPost(HttpResponse.class, executor);
     }
 
@@ -1610,7 +1536,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users")
      *     .jsonBody(newUser)
      *     .asyncPost(User.class, executor)
@@ -1626,8 +1552,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public <T> ContinuableFuture<T> asyncPost(final Class<T> resultClass, final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncExecute(HttpMethod.POST, resultClass, executor);
     }
 
@@ -1657,7 +1581,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users/123")
      *     .jsonBody(updatedUser)
      *     .asyncPut(executor)
@@ -1671,8 +1595,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public ContinuableFuture<HttpResponse> asyncPut(final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncPut(HttpResponse.class, executor);
     }
 
@@ -1704,7 +1626,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users/123")
      *     .jsonBody(updatedUser)
      *     .asyncPut(User.class, executor)
@@ -1720,8 +1642,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public <T> ContinuableFuture<T> asyncPut(final Class<T> resultClass, final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncExecute(HttpMethod.PUT, resultClass, executor);
     }
 
@@ -1750,7 +1670,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users/123")
      *     .asyncDelete(executor)
      *     .getThenAccept(response -> System.out.println("Status: " + response.statusCode()));
@@ -1763,8 +1683,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public ContinuableFuture<HttpResponse> asyncDelete(final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncDelete(HttpResponse.class, executor);
     }
 
@@ -1795,7 +1713,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users/123")
      *     .asyncDelete(DeleteResponse.class, executor)
      *     .getThenAccept(response -> System.out.println("Deleted: " + response.isSuccess()));
@@ -1811,8 +1729,6 @@ public final class HttpRequest {
      */
     public <T> ContinuableFuture<T> asyncDelete(final Class<T> resultClass, final Executor executor)
             throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncExecute(HttpMethod.DELETE, resultClass, executor);
     }
 
@@ -1841,7 +1757,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/file")
      *     .asyncHead(executor)
      *     .getThenAccept(response -> System.out.println("Content-Length: " + response.headers().get("Content-Length")));
@@ -1854,8 +1770,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public ContinuableFuture<HttpResponse> asyncHead(final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncHead(HttpResponse.class, executor);
     }
 
@@ -1883,7 +1797,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Executor executor = Executors.newSingleThreadExecutor();
+     * Executor executor = ForkJoinPool.commonPool();
      * ContinuableFuture<HttpResponse> future = HttpRequest.url("http://localhost:18080/data")
      *         .asyncHead(HttpResponse.class, executor);
      * HttpResponse response = future.get();  // the HEAD response (when executed against a live server)
@@ -1898,8 +1812,6 @@ public final class HttpRequest {
      *         client's in-flight limit is instead reported through the returned future
      */
     public <T> ContinuableFuture<T> asyncHead(final Class<T> resultClass, final Executor executor) throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncExecute(HttpMethod.HEAD, resultClass, executor);
     }
 
@@ -1933,7 +1845,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/data")
      *     .asyncExecute(HttpMethod.GET, executor)
      *     .getThenAccept(response -> System.out.println("Status: " + response.statusCode()));
@@ -1978,7 +1890,8 @@ public final class HttpRequest {
             throws IllegalArgumentException, RejectedExecutionException {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
 
-        final Callable<T> cmd = () -> execute(httpMethod, resultClass);
+        final HttpRequest submitted = snapshot();
+        final Callable<T> cmd = () -> submitted.execute(httpMethod, resultClass);
         return httpClient._asyncExecutor.execute(cmd);
 
     }
@@ -1989,7 +1902,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * HttpRequest.url("http://localhost:18080/users/123")
      *     .asyncExecute(HttpMethod.GET, User.class, executor)
      *     .getThenAccept(user -> System.out.println("User: " + user.getName()));
@@ -2010,7 +1923,8 @@ public final class HttpRequest {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
         N.checkArgNotNull(executor, cs.executor);
 
-        final Callable<T> cmd = () -> execute(httpMethod, resultClass);
+        final HttpRequest submitted = snapshot();
+        final Callable<T> cmd = () -> submitted.execute(httpMethod, resultClass);
         return execute(cmd, executor);
     }
 
@@ -2039,8 +1953,9 @@ public final class HttpRequest {
     public ContinuableFuture<Void> asyncExecute(final HttpMethod httpMethod, final File output) throws IllegalArgumentException, RejectedExecutionException {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
 
+        final HttpRequest submitted = snapshot();
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, output);
+            submitted.execute(httpMethod, output);
 
             return null;
         };
@@ -2054,7 +1969,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * File file = new File("data.json");
      * HttpRequest.url("http://localhost:18080/large-data")
      *     .asyncExecute(HttpMethod.GET, file, executor)
@@ -2075,8 +1990,9 @@ public final class HttpRequest {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
         N.checkArgNotNull(executor, cs.executor);
 
+        final HttpRequest submitted = snapshot();
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, output);
+            submitted.execute(httpMethod, output);
 
             return null;
         };
@@ -2110,8 +2026,9 @@ public final class HttpRequest {
             throws IllegalArgumentException, RejectedExecutionException {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
 
+        final HttpRequest submitted = snapshot();
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, output);
+            submitted.execute(httpMethod, output);
 
             return null;
         };
@@ -2125,7 +2042,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * ByteArrayOutputStream baos = new ByteArrayOutputStream();
      * HttpRequest.url("http://localhost:18080/data")
      *     .asyncExecute(HttpMethod.GET, baos, executor)
@@ -2146,8 +2063,9 @@ public final class HttpRequest {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
         N.checkArgNotNull(executor, cs.executor);
 
+        final HttpRequest submitted = snapshot();
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, output);
+            submitted.execute(httpMethod, output);
 
             return null;
         };
@@ -2180,8 +2098,9 @@ public final class HttpRequest {
     public ContinuableFuture<Void> asyncExecute(final HttpMethod httpMethod, final Writer output) throws IllegalArgumentException, RejectedExecutionException {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
 
+        final HttpRequest submitted = snapshot();
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, output);
+            submitted.execute(httpMethod, output);
 
             return null;
         };
@@ -2195,7 +2114,7 @@ public final class HttpRequest {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
+     * Executor executor = ForkJoinPool.commonPool();
      * StringWriter writer = new StringWriter();
      * HttpRequest.url("http://localhost:18080/text")
      *     .asyncExecute(HttpMethod.GET, writer, executor)
@@ -2216,13 +2135,22 @@ public final class HttpRequest {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
         N.checkArgNotNull(executor, cs.executor);
 
+        final HttpRequest submitted = snapshot();
         final Callable<Void> cmd = () -> {
-            execute(httpMethod, output);
+            submitted.execute(httpMethod, output);
 
             return null;
         };
 
         return execute(cmd, executor);
+    }
+
+    private HttpRequest snapshot() {
+        final HttpRequest submitted = new HttpRequest(httpClient);
+        submitted.settings = settings == null ? null : settings.copy();
+        submitted.request = request;
+        submitted.requestTarget = requestTarget;
+        return submitted;
     }
 
     /**

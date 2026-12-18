@@ -157,7 +157,7 @@ class HttpSettingsCurlPerformance20261008Test extends TestBase {
                 final String command = "curl -sSL" + option + " " + TARGET;
                 final String message = assertThrows(IllegalArgumentException.class, () -> render.apply(command)).getMessage();
                 assertTrue(message.startsWith("Unsupported curl option '-" + option.charAt(0) + "':"), message);
-                assertTrue(message.endsWith("Command: " + command), message);
+                assertFalse(message.contains(command), message);
             }
         }
     }

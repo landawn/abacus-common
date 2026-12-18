@@ -117,11 +117,12 @@ public class UncheckedSQLException extends UncheckedException {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try {
-     *     connection.prepareStatement(query).executeQuery();
+     * try (PreparedStatement statement = connection.prepareStatement(query);
+     *         ResultSet results = statement.executeQuery()) {
+     *     process(results);
      * } catch (SQLException e) {
      *     throw new UncheckedSQLException(
-     *         "Failed to execute query: " + query + " with params: " + params, e);
+     *         "Failed to execute query", e);
      * }
      * }</pre>
      *

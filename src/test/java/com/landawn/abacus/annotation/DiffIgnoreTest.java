@@ -13,10 +13,14 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.Difference.BeanDifference;
+import com.landawn.abacus.util.Pair;
 
 public class DiffIgnoreTest extends TestBase {
 
@@ -37,6 +41,21 @@ public class DiffIgnoreTest extends TestBase {
     public void testFieldAnnotation() throws NoSuchFieldException {
         Field field = TestClass.class.getDeclaredField("ignoredField");
         assertTrue(field.isAnnotationPresent(DiffIgnore.class));
+    }
+
+    @Test
+    public void testRecordFieldIgnoredUnlessExplicitlySelected() {
+        record Item(long id, String name, @DiffIgnore int revision) {
+        }
+
+        final Item before = new Item(42, "old", 1);
+        final Item after = new Item(42, "new", 2);
+        final var diff = BeanDifference.of(before, after);
+
+        assertEquals(Map.of("id", 42L), diff.common());
+        assertEquals(Map.of("name", Pair.of("old", "new")), diff.differentValues());
+        assertEquals(diff.differentValues(), BeanDifference.of(before, after, List.of()).differentValues());
+        assertEquals(Map.of("revision", Pair.of(1, 2)), BeanDifference.of(before, after, List.of("revision")).differentValues());
     }
 
     @Test

@@ -698,8 +698,8 @@ public final class SK {
 
     /**
      * SQL LEFT JOIN clause: {@code "LEFT JOIN"}.
-     * Returns all rows from the left table and matching rows from the right table; columns from an
-     * unmatched right-side row are null-extended.
+     * Returns all rows from the left table and matching rows from the right table.
+     * Unmatched left rows have nulls in the right columns.
      *
      */
     public static final String LEFT_JOIN = "LEFT JOIN";
@@ -713,8 +713,8 @@ public final class SK {
 
     /**
      * SQL RIGHT JOIN clause: {@code "RIGHT JOIN"}.
-     * Returns all rows from the right table and matching rows from the left table; columns from an
-     * unmatched left-side row are null-extended.
+     * Returns all rows from the right table and matching rows from the left table.
+     * Unmatched right rows have nulls in the left columns.
      *
      */
     public static final String RIGHT_JOIN = "RIGHT JOIN";

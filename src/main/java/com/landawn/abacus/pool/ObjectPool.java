@@ -30,6 +30,10 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * a failed add also waits to check whether the element remains pooled before deciding whether to
  * destroy it; this ownership check and cleanup can finish after the timeout or interruption.</p>
  *
+ * <p>Each successful addition represents a separate pool entry. Eviction or cleanup
+ * calls {@link Poolable#destroy(Poolable.Caller)} for each discarded entry, even if
+ * another entry refers to the same instance. Return a borrowed resource only once.</p>
+ *
  * <p>ObjectPool is designed for scenarios where you need to reuse expensive objects like:
  * <ul>
  *   <li>Database connections</li>
@@ -123,13 +127,15 @@ public interface ObjectPool<E extends Poolable> extends Pool {
      * <p><b>Execution Order:</b></p>
      * <ol>
      *   <li>Attempts to add the object to the pool using {@link #add(Poolable)}</li>
-     *   <li>If add fails and {@code autoDestroyOnFailedToAdd} is {@code true}, destroys the non-null element unless still pooled by identity</li>
+     *   <li>On failure, applies the cleanup rules below if {@code autoDestroyOnFailedToAdd} is {@code true}</li>
      *   <li>Returns the success status of the add operation</li>
      * </ol>
      *
      * <p>Cleanup is attempted in a finally block even if an exception occurs. A null element
      * is ignored, and an instance still retained anywhere in this pool at the cleanup check is
-     * not destroyed. Callers must coordinate concurrent ownership transfers of the same instance;
+     * not destroyed. Cleanup also skips an instance whose destruction this pool already invoked during
+     * the same call on this thread, for example when an activity callback closed the pool.
+     * Callers must coordinate concurrent ownership transfers of the same instance;
      * the check does not prevent a later admission by another thread.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -141,7 +147,7 @@ public interface ObjectPool<E extends Poolable> extends Pool {
      *
      * @param element the object to be added to the pool, must not be {@code null}
      * @param autoDestroyOnFailedToAdd if {@code true}, destroys a rejected non-null element unless
-     *        that same instance remains pooled at the cleanup check
+     *        that same instance remains pooled or this pool already invoked its destruction reentrantly
      * @return {@code true} if the object was successfully added, {@code false} otherwise
      * @throws IllegalStateException if the pool has been closed
      * @throws IllegalArgumentException if the element is null.
@@ -188,7 +194,7 @@ public interface ObjectPool<E extends Poolable> extends Pool {
      * <p><b>Execution Order:</b></p>
      * <ol>
      *   <li>Attempts to add the object to the pool using {@link #add(Poolable, long, TimeUnit)}, waiting up to the specified timeout</li>
-     *   <li>If add fails (timeout or capacity) and {@code autoDestroyOnFailedToAdd} is {@code true}, destroys the non-null element unless still pooled by identity</li>
+     *   <li>On failure, applies the cleanup rules below if {@code autoDestroyOnFailedToAdd} is {@code true}</li>
      *   <li>Returns the success status of the add operation</li>
      * </ol>
      *
@@ -200,7 +206,7 @@ public interface ObjectPool<E extends Poolable> extends Pool {
      * @param timeout the maximum time to wait for space to become available
      * @param unit the time unit of the timeout argument, must not be {@code null}
      * @param autoDestroyOnFailedToAdd if {@code true}, destroys a rejected non-null element unless
-     *        that same instance remains pooled at the cleanup check
+     *        that same instance remains pooled or this pool already invoked its destruction reentrantly
      * @return {@code true} if successful, {@code false} if timeout elapsed or add failed
      * @throws IllegalStateException if the pool has been closed
      * @throws IllegalArgumentException if the element or unit is null.

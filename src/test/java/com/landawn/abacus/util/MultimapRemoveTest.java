@@ -29,6 +29,77 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 public class MultimapRemoveTest extends MultimapTestSupport {
 
+    @Test
+    void bulkRemovalSupportsCopyOnWriteViewsWithoutUsingTheirReadOnlyIterators() {
+        for (int view = 0; view < 5; view++) {
+            final List<Integer> root = new java.util.concurrent.CopyOnWriteArrayList<>(List.of(9, 1, 2, 3, 1, 8));
+            final List<Integer> selected = switch (view) {
+                case 0 -> root.subList(1, 5);
+                case 1 -> root.subList(1, 5).reversed();
+                case 2 -> root.reversed().subList(1, 5);
+                case 3 -> Collections.checkedList(root.subList(1, 5), Integer.class);
+                default -> Collections.synchronizedList(root.subList(1, 5));
+            };
+            final Map<String, List<Integer>> backing = new HashMap<>();
+            backing.put("a", selected);
+            final ListMultimap<String, Integer> values = ListMultimap.wrap(backing);
+
+            assertFalse(values.removeValues("a", Set.of(42)));
+            assertTrue(values.removeValues("a", Set.of(1, 3)));
+            assertEquals(List.of(9, 2, 8), root);
+            assertSame(selected, values.get("a"));
+            assertTrue(values.removeValuesIf(key -> true, Set.of(2)));
+            assertEquals(List.of(9, 8), root);
+            assertFalse(values.containsKey("a"));
+        }
+    }
+
+    @Test
+    void multisetValueRemovalTestsDistinctElementsWithoutExpandingCounts() {
+        final Multimap<String, String, Multiset<String>> values = CommonUtil.newMultimap(HashMap::new, Multiset::new);
+        values.put("a", "red");
+        values.get("a").add("blue", 6);
+        values.get("a").add("red", 7);
+
+        assertTrue(values.removeValues("a", Set.of("red")));
+        assertEquals(6, values.get("a").sumOfOccurrences());
+        values.get("a").add("blue", Integer.MAX_VALUE - 6);
+        assertTrue(values.removeValuesIf((key, counts) -> true, List.of("blue")));
+        assertFalse(values.containsKey("a"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void removalUsingFirstSelectedCollectionAppliesToLaterKeys(boolean entryPredicate) {
+        final ListMultimap<String, Integer> values = ListMultimap.wrap(new LinkedHashMap<>());
+        values.putValues("source", Arrays.asList(1, null, 2));
+        values.putValues("more", Arrays.asList(1, 3, null, 1, 2, 4));
+        values.putValues("drop", List.of(2, 1));
+
+        final List<Integer> removal = values.get("source");
+        assertTrue(removeAllSelected(values, entryPredicate, removal));
+        assertTrue(removal.isEmpty());
+        assertEquals(Set.of("more"), values.keySet());
+        assertEquals(List.of(3, 4), values.get("more"));
+    }
+
+    @Test
+    void removalUsingSelectedValueSetPreservesItsComparator() {
+        final Map<String, Set<String>> backing = new LinkedHashMap<>();
+        final Set<String> removal = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        removal.add("red");
+        backing.put("source", removal);
+        backing.put("other", new LinkedHashSet<>(List.of("RED", "blue")));
+        backing.put("untouched", Set.of("RED"));
+        final SetMultimap<String, String> values = SetMultimap.wrap(backing);
+
+        assertTrue(values.removeValuesIf(key -> !key.equals("untouched"), values.get("source")));
+        assertTrue(removal.isEmpty());
+        assertFalse(values.containsKey("source"));
+        assertEquals(Set.of("blue"), values.get("other"));
+        assertEquals(Set.of("RED"), values.get("untouched"));
+    }
+
     private static Map<String, List<Integer>> g053Backing() {
         final Map<String, List<Integer>> backing = new LinkedHashMap<>();
         backing.put("a", new ArrayList<>(Arrays.asList(1, 2, 1, 3)));

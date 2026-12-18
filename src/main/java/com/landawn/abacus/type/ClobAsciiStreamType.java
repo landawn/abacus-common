@@ -16,19 +16,15 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.Reader;
 import java.sql.CallableStatement;
 import java.sql.Clob;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Objects;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Charsets;
-import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.Objectory;
 
 /**
  * Type handler for CLOB (Character Large Object) values accessed as ASCII {@link java.io.InputStream}s.
@@ -43,7 +39,9 @@ import com.landawn.abacus.util.Objectory;
  * decoded as US-ASCII. For other {@link Appendable} targets, the stream is decoded and appended in
  * bounded chunks.</p>
  * <p>Callers must close streams returned by the {@code get} methods; closing a returned stream also
- * releases the internally acquired {@code Clob} locator.</p>
+ * releases the internally acquired {@code Clob} locator.
+ * Once closed, attempts to read data throw {@link java.io.IOException}. Further calls to
+ * {@code close()} have no effect, even if the first close failed.</p>
  *
  * @see InputStreamType
  * @see java.sql.Clob
@@ -167,15 +165,6 @@ public class ClobAsciiStreamType extends InputStreamType {
      * The stream is decoded with US-ASCII and read in chunks using a pooled character buffer.
      * If {@code config} specifies a non-zero string quotation character, the entire content is
      * wrapped in that quote character. If {@code x} is {@code null}, the literal {@code null} is written.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@link CharacterWriter} to write to
      * @param x      the ASCII {@link java.io.InputStream} to write; may be {@code null}
@@ -185,39 +174,7 @@ public class ClobAsciiStreamType extends InputStreamType {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final InputStream x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            if (getClass() != ClobAsciiStreamType.class) {
-                super.serializeTo(writer, x, config);
-                return;
-            }
-
-            final char quotation = config == null ? 0 : config.getStringQuotation();
-
-            if (quotation != 0) {
-                writer.write(quotation);
-            }
-
-            final Reader reader = IOUtil.newInputStreamReader(x, Charsets.US_ASCII); // NOSONAR
-            final char[] buf = Objectory.createCharArrayBuffer();
-
-            try {
-                int count = 0;
-
-                while ((count = IOUtil.read(reader, buf, 0, buf.length)) > 0) {
-                    Utils.writeStringContent(writer, buf, 0, count, quotation);
-                }
-            } finally {
-                Objectory.recycle(buf);
-            }
-
-            if (quotation != 0) {
-                writer.write(quotation);
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 
     /**

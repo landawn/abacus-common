@@ -1,8 +1,11 @@
 package com.landawn.abacus.util.stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -12,6 +15,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
@@ -698,6 +702,213 @@ public class DeepReview20261130PrimitiveDeferTest extends TestBase {
     }
 
     @Test
+    public void closingNestedDeferredStreamsReleasesEachSourceOnce() {
+        for (final Kind<?, ?, ?> kind : KINDS) {
+            verifyNestedClose(kind);
+        }
+    }
+
+    private static <T, ITER extends Iterator<T>, S extends BaseStream<T, ?, ?, ?, ?, ?, ITER, S>> void verifyNestedClose(final Kind<T, ITER, S> kind) {
+        final int depth = 4_096;
+        final AtomicInteger closes = new AtomicInteger();
+        S source = kind.of(1).onClose(closes::incrementAndGet);
+
+        for (int i = 0; i < depth; i++) {
+            final S input = source;
+            source = kind.defer.apply(() -> kind.of(2).append(input)).onClose(closes::incrementAndGet);
+            // Open just this level. No recursive read is needed to expose the entire close chain.
+            assertTrue(kind.iteratorEx.apply(source).hasNext(), kind.name);
+        }
+
+        assertEquals(0, closes.get(), kind.name);
+        source.close();
+        source.close();
+        assertEquals(depth + 1, closes.get(), kind.name);
+    }
+
+    @Test
+    public void adjacentDeferredCursorsHandleDeepReadsAndBulkOperations() {
+        for (final Kind<?, ?, ?> kind : KINDS) {
+            verifyNestedReads(kind);
+        }
+    }
+
+    private static <T, ITER extends Iterator<T>, S extends BaseStream<T, ?, ?, ?, ?, ?, ITER, S>> void verifyNestedReads(final Kind<T, ITER, S> kind) {
+        final int depth = 16_000;
+        final AtomicInteger opens = new AtomicInteger();
+        final AtomicInteger closes = new AtomicInteger();
+        S source = kind.of(1, 2, 3, 4).onClose(closes::incrementAndGet);
+        for (int i = 0; i < depth; i++) {
+            final S previous = source;
+            source = kind.defer.apply(() -> {
+                opens.incrementAndGet();
+                return previous;
+            });
+        }
+
+        try (S result = source) {
+            final IteratorEx<T> cursor = kind.iteratorEx.apply(result);
+            assertEquals(0, opens.get(), kind.name);
+            assertTrue(cursor.hasNext(), kind.name);
+            assertEquals(depth, opens.get(), kind.name);
+            assertEquals(1, num(cursor.next()), kind.name);
+            cursor.advance(1);
+            assertEquals(2, cursor.count(), kind.name);
+            assertFalse(cursor.hasNext(), kind.name);
+        }
+        assertEquals(depth, opens.get(), kind.name);
+        assertEquals(1, closes.get(), kind.name);
+    }
+
+    @Test
+    public void nestedResourceClaimsAndIndirectCyclesTerminate() {
+        for (final Kind<?, ?, ?> kind : KINDS) {
+            verifyNestedResources(kind);
+        }
+    }
+
+    private static <T> void verifyNestedResources(final Kind<T, ?, ?> kind) {
+        final CountingSource<T> source = new CountingSource<>(kind.boxed(1, 2));
+        IteratorEx<T> nested = kind.plainDeferredIterator.apply(() -> source);
+        for (int i = 0; i < 8_192; i++) {
+            final IteratorEx<T> inner = nested;
+            nested = kind.plainDeferredIterator.apply(() -> inner);
+        }
+
+        assertTrue(nested.hasNext(), kind.name);
+        nested.closeResource();
+        nested.closeResource();
+        assertEquals(1, source.closed.get(), kind.name);
+
+        final AtomicReference<Iterator<T>> first = new AtomicReference<>();
+        final IteratorEx<T> second = kind.plainDeferredIterator.apply(first::get);
+        first.set(kind.plainDeferredIterator.apply(() -> second));
+        assertThrows(IllegalStateException.class, second::hasNext, kind.name);
+        second.closeResource();
+        second.closeResource();
+    }
+
+    @Test
+    public void indirectStreamCyclesStopAndCloseEveryParticipatingStream() {
+        for (final Kind<?, ?, ?> kind : KINDS) {
+            verifyIndirectCycle(kind);
+        }
+
+        final AtomicReference<EntryStream<Integer, Integer>> first = new AtomicReference<>();
+        final EntryStream<Integer, Integer> second = EntryStream.defer(first::get);
+        first.set(EntryStream.defer(() -> second));
+        assertThrows(IllegalStateException.class, second::count);
+    }
+
+    private static <T, ITER extends Iterator<T>, S extends BaseStream<T, ?, ?, ?, ?, ?, ITER, S>> void verifyIndirectCycle(final Kind<T, ITER, S> kind) {
+        final AtomicReference<S> first = new AtomicReference<>();
+        final AtomicInteger closes = new AtomicInteger();
+        final S second = kind.defer.apply(first::get).onClose(closes::incrementAndGet);
+        first.set(kind.defer.apply(() -> second).onClose(closes::incrementAndGet));
+        assertThrows(IllegalStateException.class, second::count, kind.name);
+        assertEquals(2, closes.get(), kind.name);
+    }
+
+    @Test
+    public void deferredCloseRetainsTheFirstFailureAndOrdersSuppressedFailures() {
+        final IllegalStateException primary = new IllegalStateException();
+        final IllegalArgumentException middle = new IllegalArgumentException();
+        final AssertionError last = new AssertionError();
+        final Stream<Integer> root = Stream.of(1).onClose(() -> {
+            throw primary;
+        });
+        final Stream<Integer> inner = Stream.defer(() -> root).onClose(() -> {
+            throw middle;
+        });
+        final Stream<Integer> outer = Stream.defer(() -> inner).onClose(() -> {
+            throw last;
+        });
+
+        assertTrue(outer.iteratorEx().hasNext());
+        assertSame(primary, assertThrows(IllegalStateException.class, outer::close));
+        assertEquals(List.of(middle, last), List.of(primary.getSuppressed()));
+        outer.close();
+    }
+
+    @Test
+    public void inspectingASkippedCycleDoesNotOpenTheSourceUntilItsSizeIsNeeded() {
+        for (final Kind<?, ?, ?> kind : KINDS) {
+            verifySkippedCycle(kind);
+        }
+    }
+
+    private static <T, ITER extends Iterator<T>, S extends BaseStream<T, ?, ?, ?, ?, ?, ITER, S>> void verifySkippedCycle(final Kind<T, ITER, S> kind) {
+        final AtomicInteger opens = new AtomicInteger();
+        final S source = kind.defer.apply(() -> {
+            opens.incrementAndGet();
+            return kind.of(1, 2, 3);
+        });
+        try (S tail = source.cycled(2).skip(1).skip(1)) {
+            final IteratorEx<T> cursor = kind.iteratorEx.apply(tail);
+            // A zero-length primitive probe checks whether counting preserves callbacks.
+            assertTrue(cursor instanceof ObjIteratorEx<?> obj ? obj.preservesCallbacksOnCount() : ObjIteratorEx.wrappedCoversPrefix(cursor, 0));
+            assertEquals(0, opens.get(), kind.name);
+            assertTrue(ObjIteratorEx.wrappedCoversPrefix(cursor, 4), kind.name);
+            assertFalse(ObjIteratorEx.wrappedCoversPrefix(cursor, 5), kind.name);
+            assertEquals(1, opens.get(), kind.name);
+            assertEquals(3, num(cursor.next()), kind.name);
+            assertEquals(3, ObjIteratorEx.wrappedSize(cursor), kind.name);
+            assertEquals(3, cursor.count(), kind.name);
+            assertFalse(cursor.hasNext(), kind.name);
+        }
+    }
+
+    @Test
+    public void closeDuringInitializationReleasesTheReturnedSourceExactlyOnce() {
+        for (final Kind<?, ?, ?> kind : KINDS) {
+            verifyCloseDuringInitialization(kind);
+        }
+    }
+
+    private static <T> void verifyCloseDuringInitialization(final Kind<T, ?, ?> kind) {
+        final CountingSource<T> source = new CountingSource<>(kind.boxed(1, 2));
+        final AtomicReference<IteratorEx<T>> cursor = new AtomicReference<>();
+        final IteratorEx<T> deferred = kind.plainDeferredIterator.apply(() -> {
+            cursor.get().closeResource();
+            cursor.get().closeResource();
+            assertEquals(0, source.closed.get(), kind.name);
+            return source;
+        });
+        cursor.set(deferred);
+
+        assertFalse(deferred.hasNext(), kind.name);
+        assertEquals(1, source.closed.get(), kind.name);
+        assertThrows(NoSuchElementException.class, deferred::next, kind.name);
+        assertEquals(0, deferred.count(), kind.name);
+        deferred.closeResource();
+        assertEquals(1, source.closed.get(), kind.name);
+        assertEquals(1, num(source.next()), kind.name);
+    }
+
+    @Test
+    public void invalidDeferredSourcesKeepTheOriginalFailure() {
+        DeepReview20261130PrimitiveDeferTest.<ObjIteratorEx<Integer>> verifyInvalidSources(ObjIteratorEx::defer);
+        verifyInvalidSources(IntIteratorEx::deferEx);
+        verifyInvalidSources(LongIteratorEx::deferEx);
+        verifyInvalidSources(ByteIteratorEx::deferEx);
+        verifyInvalidSources(ShortIteratorEx::deferEx);
+        verifyInvalidSources(CharIteratorEx::deferEx);
+        verifyInvalidSources(DoubleIteratorEx::deferEx);
+        verifyInvalidSources(FloatIteratorEx::deferEx);
+    }
+
+    private static <I extends IteratorEx<?>> void verifyInvalidSources(final Function<Supplier<I>, I> defer) {
+        final AtomicReference<I> self = new AtomicReference<>();
+        self.set(defer.apply(self::get));
+        for (final I invalid : List.of(self.get(), defer.apply(() -> null))) {
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, invalid::hasNext);
+            invalid.closeResource();
+            assertSame(failure, assertThrows(IllegalStateException.class, invalid::count));
+            assertSame(failure, assertThrows(IllegalStateException.class, invalid::next));
+        }
+    }
+
+    @Test
     public void testDeferredIteratorWithoutACreatorThatStopsItIsUnchanged() {
         // passes without the change: <X>IteratorEx.deferEx (used by the transformations through the JDK streams) and the
         // public ObjIteratorEx.defer behave as before
@@ -814,6 +1025,9 @@ public class DeepReview20261130PrimitiveDeferTest extends TestBase {
             kind.stop.accept(untouched);
             kind.stop.accept(untouched);
             log.add("hasNext=" + untouched.hasNext());
+            assertTrue(ObjIteratorEx.wrappedCoversPrefix(untouched, 0), kind.name);
+            assertFalse(ObjIteratorEx.wrappedCoversPrefix(untouched, 1), kind.name);
+            assertEquals(0, ObjIteratorEx.wrappedSize(untouched), kind.name);
             untouched.advance(2);
             log.add("count=" + untouched.count() + ", toList=" + kind.toListSize.applyAsInt(untouched) + ", toArray=" + kind.toArrayLength.applyAsInt(untouched)
                     + ", calls=" + calls.get());

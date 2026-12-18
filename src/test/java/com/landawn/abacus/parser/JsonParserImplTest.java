@@ -29,6 +29,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.xml.datatype.DatatypeFactory;
+import javax.xml.datatype.XMLGregorianCalendar;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,9 +44,11 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.FastJson;
 import com.landawn.abacus.util.Fn;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.MapEntity;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.Seid;
 import com.landawn.abacus.util.Sheet;
@@ -64,6 +69,72 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 public class JsonParserImplTest extends TestBase {
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class DelimiterBean {
+        private final JsonSerConfig config = JsonSerConfig.create();
+        private String value = "ok";
+
+        public String getValue() {
+            config.setBracketRootValue(false).setWrapRootValue(false);
+            return value;
+        }
+
+        public void setValue(final String value) {
+            this.value = value;
+        }
+    }
+
+    @Test
+    public void testGetterChangesCannotUnbalanceAnOpenJsonContainer() {
+        final DelimiterBean bean = new DelimiterBean();
+        final JsonSerConfig config = bean.config;
+        final String wrapped = "{\"DelimiterBean\": {\"value\": \"ok\"}}";
+        assertEquals(wrapped, parser.serialize(bean, config.setWrapRootValue(true)));
+        assertFalse(config.isWrapRootValue());
+        assertEquals("[" + wrapped + "]", parser.serialize(new Object[] { bean }, config.setBracketRootValue(true).setWrapRootValue(true)));
+        assertEquals("[" + wrapped + "]", parser.serialize(List.of(bean), config.setBracketRootValue(true).setWrapRootValue(true)));
+        assertEquals("{\"a\": " + wrapped + "}", parser.serialize(Map.of("a", bean), config.setBracketRootValue(true).setWrapRootValue(true)));
+    }
+
+    private enum SheetLabel {
+        @com.landawn.abacus.annotation.JsonXmlField(name = "wire-name")
+        LABEL;
+
+        @Override
+        public String toString() {
+            return "display name";
+        }
+    }
+
+    @Test
+    public void testSheetUsesEnumWireNameForColumnData() {
+        final Sheet<String, SheetLabel, Integer> sheet = Sheet.rows(List.of("row"), List.of(SheetLabel.LABEL), List.of(List.of(42)));
+        final String json = parser.serialize(sheet, JsonSerConfig.create().setWriteRowColumnKeyType(true));
+        assertTrue(json.contains("\"wire-name\": [42]"), json);
+        assertEquals(sheet, parser.deserialize(json, new TypeReference<Sheet<String, SheetLabel, Integer>>() {
+        }.type()));
+    }
+
+    @Test
+    public void testArrayParsingAndParseIntoShareElementBoundaries() {
+        final String input = "[,1,{},[2],\"3\",,4,]";
+        final Object[] expected = { "", 1, Map.of(), List.of(2), "3", "", 4, "" };
+        final Object[] output = new Object[expected.length];
+        parser.parseInto(input, null, output);
+        assertArrayEquals(expected, output);
+        assertArrayEquals(expected, parser.deserialize(input, Object[].class));
+        assertArrayEquals(new int[] { 1, 2, 3 }, parser.deserialize("1,2,3", int[].class));
+        assertThrows(ParsingException.class, () -> parser.parseInto("[{} 2]", null, output));
+        assertThrows(ParsingException.class, () -> parser.deserialize("[{} 2]", Object[].class));
+    }
+
+    @Test
+    public void testSparseDatasetRowsPadOnlyMissingCells() {
+        final Dataset ds = parser.deserialize("[{\"a\":1},{},{\"b\":2},{\"a\":3,\"a\":4},{}]", Dataset.class);
+        assertEquals(Arrays.asList(1, null, null, 4, null), ds.getColumn("a"));
+        assertEquals(Arrays.asList(null, null, 2, null, null), ds.getColumn("b"));
+    }
 
     @Test
     public void testCircularReference_WritesNullPlaceholder() {
@@ -1728,6 +1799,102 @@ public class JsonParserImplTest extends TestBase {
         assertEquals(Arrays.asList(7), result.get(3).left());
         assertTrue(result.get(3).right().containsKey("b"));
         assertNull(result.get(3).right().get("b"));
+    }
+
+    @Test
+    public void testRawWrappersKeepCurrentPath() {
+        final RawWrapperBean bean = new RawWrapperBean();
+        final JsonSerConfig config = JsonSerConfig.create().setCircularReferenceSupported(true);
+        bean.raw = Holder.of(java.util.Optional.of(List.of(bean)));
+        assertEquals("{\"raw\": [null]}", parser.serialize(bean, config));
+        assertThrows(ParsingException.class, () -> parser.serialize(bean));
+
+        bean.raw = com.landawn.abacus.util.u.Nullable.of(Pair.of("k", bean));
+        assertEquals("{\"raw\": [\"k\", null]}", parser.serialize(bean, config));
+
+        bean.raw = new java.util.AbstractMap.SimpleImmutableEntry<>("key", List.of(bean));
+        final StringWriter out = new StringWriter();
+        parser.serialize(bean, config, out);
+        assertEquals("{\"raw\": {\"key\": [null]}}", out.toString());
+
+        final Holder<Object> holder = Holder.of(null);
+        holder.setValue(holder);
+        bean.raw = holder;
+        assertEquals("{\"raw\": null}", parser.serialize(bean, config));
+        holder.setValue(List.of(bean));
+        assertEquals("{\"raw\": [null]}", parser.serialize(bean, config));
+    }
+
+    @Test
+    public void testRawValueAccessorAndMapViewsKeepCurrentPath() {
+        final RawWrapperBean bean = new RawWrapperBean();
+        final JsonSerConfig config = JsonSerConfig.create().setCircularReferenceSupported(true);
+        bean.raw = RawValues.of(List.of(bean));
+        assertEquals("{\"raw\": [null]}", parser.serialize(bean, config));
+
+        bean.raw = com.landawn.abacus.util.ListMultimap.of("k", bean);
+        assertEquals("{\"raw\": {\"k\": [null]}}", parser.serialize(bean, config));
+        final com.google.common.collect.Multimap<String, Object> guava = com.google.common.collect.ArrayListMultimap.create();
+        guava.put("k", bean);
+        bean.raw = Holder.of(guava);
+        assertEquals("{\"raw\": {\"k\": [null]}}", parser.serialize(bean, config));
+
+        // A multiset uses the same structured key representation as its map of counts.
+        bean.raw = Map.of(bean, 2);
+        final String counts = parser.serialize(bean, config);
+        bean.raw = com.landawn.abacus.util.Multiset.of(bean, bean);
+        assertEquals(counts, parser.serialize(bean, config));
+        bean.raw = com.google.common.collect.LinkedHashMultiset.create(List.of(bean, bean));
+        assertEquals(counts, parser.serialize(bean, config));
+    }
+
+    @Test
+    public void testQuotedMapViewsShareThePathWithoutLosingTheirTextForm() {
+        final JsonSerConfig config = JsonSerConfig.create().setCircularReferenceSupported(true);
+        final List<Object> parent = new ArrayList<>();
+        final com.landawn.abacus.util.ListMultimap<String, Object> values = N.newLinkedListMultimap();
+        values.put("owner", parent);
+        parent.add(values);
+        parent.add(values);
+        assertThrows(ParsingException.class, () -> parser.serialize(parent));
+        assertEquals("[\"{\\\"owner\\\": [null]}\", \"{\\\"owner\\\": [null]}\"]", parser.serialize(parent, config));
+
+        values.clear();
+        values.put("self", values);
+        assertEquals("[\"{\\\"self\\\": [null]}\", \"{\\\"self\\\": [null]}\"]", parser.serialize(parent, config));
+
+        values.clear();
+        values.put("name", "v");
+        assertEquals(parser.serialize(parent), parser.serialize(parent, config));
+    }
+
+    @Test
+    public void testRawWrappersKeepStringFormAndSiblings() {
+        final RawWrapperBean bean = new RawWrapperBean();
+        final JsonSerConfig config = JsonSerConfig.create().setCircularReferenceSupported(true).setWriteLongAsString(true);
+        final List<Long> child = List.of(17L);
+        bean.raw = Holder.of(List.of(child, child));
+        assertEquals("{\"raw\": [[17], [17]]}", parser.serialize(bean, config));
+        bean.raw = Holder.of("{\"unquoted\":true}");
+        assertEquals("{\"raw\": {\"unquoted\":true}}", parser.serialize(bean, config));
+        bean.raw = com.landawn.abacus.util.u.Nullable.of(null);
+        assertEquals("{\"raw\": null}", parser.serialize(bean, config));
+
+        com.landawn.abacus.type.TypeFactory.registerType(RawCustomValue.class, value -> {
+            if (value.failure != null) {
+                throw value.failure;
+            }
+            return "{\"custom\":" + ++value.hits + "}";
+        }, value -> new RawCustomValue());
+        final RawCustomValue custom = new RawCustomValue();
+        bean.raw = custom;
+        assertEquals("{\"raw\": {\"custom\":1}}", parser.serialize(bean, config));
+        bean.raw = Holder.of(custom);
+        custom.failure = new IllegalStateException("raw handler failed");
+        Assertions.assertSame(custom.failure, assertThrows(IllegalStateException.class, () -> parser.serialize(bean, config)));
+        custom.failure = null;
+        assertEquals("{\"raw\": {\"custom\":2}}", parser.serialize(bean, config));
+        assertEquals(2, custom.hits);
     }
 
     @Test
@@ -4181,6 +4348,30 @@ public class JsonParserImplTest extends TestBase {
         return file;
     }
 
+    public static class RawWrapperBean {
+        @com.landawn.abacus.annotation.JsonXmlField(isJsonRawValue = true)
+        public Object raw;
+    }
+
+    public static final class RawValues {
+        @com.landawn.abacus.annotation.JsonXmlValue
+        private final List<Object> payload;
+
+        private RawValues(final List<Object> payload) {
+            this.payload = payload;
+        }
+
+        @com.landawn.abacus.annotation.JsonXmlCreator
+        public static RawValues of(final List<Object> payload) {
+            return new RawValues(payload);
+        }
+    }
+
+    private static final class RawCustomValue {
+        private int hits;
+        private IllegalStateException failure;
+    }
+
     @Data
     public static class ReviewFixes20260906_RawBean {
         private String name = "n";
@@ -6267,6 +6458,10 @@ public class JsonParserImplTest extends TestBase {
 
     @Test
     public void testReadRawJsonValue_enforcesMaxNestingDepth() {
+        final String atLimit = "[".repeat(256) + "]".repeat(256);
+        assertEquals(atLimit, parser.deserialize("{\"raw\":" + atLimit + "}", RawJsonPayloadBean.class).getRaw());
+        assertThrows(ParsingException.class, () -> parser.deserialize("{\"raw\":[" + atLimit + "]}", RawJsonPayloadBean.class));
+
         final int excessDepth = 300;
         final String deepArraysJson = "{\"raw\":" + "[".repeat(excessDepth) + "]".repeat(excessDepth) + "}";
         final ParsingException arrayDepthEx = assertThrows(ParsingException.class, () -> parser.deserialize(deepArraysJson, RawJsonPayloadBean.class));
@@ -6694,6 +6889,48 @@ public class JsonParserImplTest extends TestBase {
         };
 
         public abstract int eval(int a, int b);
+    }
+
+    @Test
+    public void testCompleteXmlCalendarKeyTextSurvivesMapAndEntryReads() {
+        final DatatypeFactory factory = DatatypeFactory.newDefaultInstance();
+        final String firstText = "1969-12-31T23:59:59.999999999001Z";
+        final String secondText = "1969-12-31T23:59:59.999999999002Z";
+        final XMLGregorianCalendar first = factory.newXMLGregorianCalendar(firstText);
+        final XMLGregorianCalendar second = factory.newXMLGregorianCalendar(secondText);
+        final Type<Map<XMLGregorianCalendar, String>> keys = Type.ofMap(XMLGregorianCalendar.class, String.class);
+        final Map<XMLGregorianCalendar, String> entries = Map.of(first, "a", second, "b");
+        final String json = parser.serialize(entries);
+
+        assertEquals(Map.of(firstText, "a", secondText, "b"), parser.deserialize(json, Map.class));
+        assertEquals(entries, parser.deserialize(json, keys));
+        assertEquals(entries, parser.deserialize(new StringReader(json), JsonDeserConfig.create().setMapKeyType(XMLGregorianCalendar.class), Map.class));
+        final Type<Map<Holder<XMLGregorianCalendar>, String>> wrapped = Type.of("Map<Holder<? extends XMLGregorianCalendar>, String>");
+        assertEquals(Map.of(Holder.of(first), "a", Holder.of(second), "b"), parser.deserialize(json, wrapped));
+
+        for (final String entryClass : List.of("Map.Entry", "Map.ImmutableEntry")) {
+            final Type<Map.Entry<XMLGregorianCalendar, String>> type = Type.of(entryClass + "<XMLGregorianCalendar, String>");
+            final XMLGregorianCalendar padded = factory.newXMLGregorianCalendar("2000-02-29T12:00:00.123456000000+01:30");
+            for (final XMLGregorianCalendar key : List.of(first, padded)) {
+                final Map.Entry<XMLGregorianCalendar, String> entry = new java.util.AbstractMap.SimpleImmutableEntry<>(key, "a");
+                final String text = type.stringOf(entry);
+                assertTrue(text.contains(key.toXMLFormat()));
+                assertEquals(entry, type.valueOf(text));
+                assertEquals(entry, parser.deserialize(text, type));
+            }
+        }
+
+        final JsonParser custom = new JsonParserImpl() {
+            @Override
+            protected Object readValue(final JsonReader reader, final boolean nullToEmpty, final Type<?> type) {
+                return type.javaType() == XMLGregorianCalendar.class ? second : super.readValue(reader, nullToEmpty, type);
+            }
+        };
+        assertEquals(Map.of(second, "a"), custom.deserialize(parser.serialize(Map.of(first, "a")), keys));
+
+        final Type<Map<String, XMLGregorianCalendar>> values = Type.ofMap(String.class, XMLGregorianCalendar.class);
+        assertThrows(IllegalArgumentException.class, () -> parser.deserialize("{\"k\":\"" + firstText + "\"}", values));
+        assertThrows(IllegalArgumentException.class, () -> parser.deserialize("{\"1969-12-31T23:59:59.999999999e0Z\":\"v\"}", keys));
     }
 
     @Test

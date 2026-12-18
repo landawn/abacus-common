@@ -14,16 +14,25 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
-import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.Iterators;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -46,6 +55,7 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
     private final Type<E> elementType;
 
     private final JsonDeserConfig jdc;
+    private final Type<?> mapViewType;
 
     /**
      * Package-private constructor for {@code MultisetType}.
@@ -55,15 +65,19 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
      * @param parameterTypeName the name of the element type parameter
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("unchecked")
     MultisetType(final String parameterTypeName) throws IllegalArgumentException {
-        super(getTypeName(typeClass, parameterTypeName, false));
+        this(TypeFactory.getType(parameterTypeName));
+    }
 
-        declaringName = getTypeName(typeClass, parameterTypeName, true);
-        elementType = TypeFactory.getType(parameterTypeName);
+    MultisetType(final Type<E> elementType) {
+        super(CollectionType.resolvedName(typeClass, elementType, false));
+
+        declaringName = CollectionType.resolvedName(typeClass, elementType, true);
+        this.elementType = elementType;
         parameterTypes = List.of(elementType);
 
         jdc = JsonDeserConfig.create().setMapKeyType(elementType).setMapValueType(Integer.class);
+        mapViewType = MultimapType.mapViewType(jdc);
     }
 
     /**
@@ -124,11 +138,11 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
      * Indicates whether instances of this type support serialization.
      * {@link Multiset} objects are serialized to and deserialized from JSON through this type handler.
      *
-     * <p>Because this type is reported as serializable and does not override {@code serializeTo}, a multiset that is
-     * nested in a bean property, a map value or a collection element is written as a quoted JSON <i>string</i> holding
-     * the value of {@link #stringOf(Multiset)} (e.g. {@code {"ms": "{\"a\": 2}"}}), not as a JSON object; in XML the
-     * same text is written as the element's escaped character content. The JSON and XML parsers read that form back.
-     * Only a multiset serialized as the root value is emitted as a plain JSON object.</p>
+     * <p>By default, a multiset in a bean, map or collection is a quoted JSON string containing
+     * {@link #stringOf(Multiset)} (e.g. {@code {"ms": "{\"a\": 2}"}}). XML embeds that text as escaped character content.
+     * The JSON and XML parsers read those forms back. At the root of a JSON document or in a
+     * {@link com.landawn.abacus.annotation.JsonXmlField#isJsonRawValue() raw JSON property},
+     * the multiset is written as a JSON object.</p>
      *
      * @return {@code true}
      */
@@ -139,14 +153,11 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
 
     /**
      * Converts a {@link Multiset} object to its JSON string representation.
-     * The {@code Multiset} is first converted to a {@link java.util.Map} via {@link Multiset#toMap()}
-     * where each element maps to its occurrence count, and the resulting map is then serialized as JSON.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Each distinct element maps to its occurrence count. Entries are written in the multiset's
+     * iteration order without copying them into a second map. The multiset must remain unchanged
+     * during serialization. Explicit element handlers such as {@code BooleanChar} apply to
+     * the keys. As in {@link MapType}, a null key is written as {@code "null"} and elements
+     * with identical key text cannot be distinguished when read back.
      *
      * @param x the {@code Multiset} object to convert, may be {@code null}
      * @return the JSON string representation of the {@code Multiset} as an element-to-count map
@@ -157,13 +168,52 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
      */
     @Override
     public String stringOf(final Multiset<E> x) throws RuntimeException {
+        return textForWriter(x, null, null);
+    }
+
+    @Override
+    String textForWriter(final Multiset<E> x, final CharacterWriter writer, final JsonXmlSerConfig<?> config) {
         if (x == null) {
             return null;
         } else if (x.isEmpty()) {
             return "{}";
         }
 
-        return Utils.jsonParser.serialize(x.toMap(), Utils.jsc);
+        return MultimapType.serializeMapView(x, countView(x), mapViewType, writer, config);
+    }
+
+    @Override
+    void writeRawJson(final BufferedJsonWriter writer, final Multiset<E> x, final JsonSerConfig config) throws IOException {
+        MultimapType.writeRawMap(writer, x, x.isEmpty() ? null : countView(x), mapViewType, config);
+    }
+
+    private static <E> Map<E, Integer> countView(final Multiset<E> x) {
+        return new CountMap<>(x.entrySet(), entry -> new AbstractMap.SimpleImmutableEntry<>(entry.element(), entry.count()));
+    }
+
+    // Copying into a hash map can recurse in hashCode() before a self-referential element
+    // reaches the parser. A live view lets the same identity guard as Multimap handle cycles.
+    static final class CountMap<E> extends AbstractMap<E, Integer> {
+        private final Set<Map.Entry<E, Integer>> counts;
+
+        <T> CountMap(final Set<T> entries, final Function<T, Map.Entry<E, Integer>> toEntry) {
+            counts = new AbstractSet<>() {
+                @Override
+                public Iterator<Map.Entry<E, Integer>> iterator() {
+                    return Iterators.map(entries.iterator(), toEntry);
+                }
+
+                @Override
+                public int size() {
+                    return entries.size();
+                }
+            };
+        }
+
+        @Override
+        public Set<Map.Entry<E, Integer>> entrySet() {
+            return counts;
+        }
     }
 
     /**
@@ -174,10 +224,6 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
      *
      * <p>An element whose count is {@code null} or {@code 0} (e.g. {@code {"a": null}} or {@code {"a": 0}}) is not
      * added, so it is absent from the result.</p>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to parse; may be {@code null} or blank
      * @return the parsed {@code Multiset} object, or {@code null} if the input is {@code null} or blank
@@ -200,7 +246,7 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
             return N.newMultiset();
         }
 
-        final Map<E, Integer> map = Utils.jsonParser.deserialize(str, jdc, Map.class);
+        final Map<E, Integer> map = Utils.Json.PARSER.deserialize(str, jdc, Map.class);
 
         if (map == null) {
             return null; // NOSONAR
@@ -231,11 +277,6 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
     @SuppressWarnings("hiding")
     protected static String getTypeName(final Class<?> typeClass, final String parameterTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN;
-
-        }
+        return CollectionType.resolvedName(typeClass, TypeFactory.getType(parameterTypeName), isDeclaringName);
     }
 }

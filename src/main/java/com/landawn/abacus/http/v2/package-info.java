@@ -13,7 +13,7 @@
  */
 
 /**
- * Fluent HTTP request support built on the Java 11+ {@link java.net.http.HttpClient}.
+ * Fluent request builders with HTTP/2 support through {@link java.net.http.HttpClient}.
  *
  * <p>{@link HttpRequest} constructs headers, query parameters, bodies, authentication, and timeouts,
  * then executes the request synchronously or as a {@link java.util.concurrent.CompletableFuture}.
@@ -22,10 +22,13 @@
  * parent package, and retains access to the JDK {@link java.net.http.HttpResponse} model (including
  * custom {@link java.net.http.HttpResponse.BodyHandler}s and HTTP/2).</p>
  *
- * <p>Builders are mutable and not thread-safe; the underlying JDK client is thread-safe and reused
- * when possible. Overloads that take a result {@code Class} throw
- * {@link com.landawn.abacus.exception.HttpResponseException} for non-2xx responses. Close streaming
- * {@link java.io.InputStream} bodies so request-owned clients are released.</p>
+ * <p>Configure each mutable builder on a single thread. The underlying JDK client supports
+ * concurrent requests and may be shared. Overloads with a result {@code Class} throw
+ * {@link com.landawn.abacus.exception.HttpResponseException} for non-2xx responses. Custom
+ * {@link java.net.http.HttpResponse.BodyHandler} instances retain their exact body types.
+ * Request-owned clients begin orderly shutdown before streaming handler results are delivered.
+ * A typed {@link java.io.InputStream} result releases its client on close. Close all returned
+ * streams when finished.</p>
  *
  * <p>Prefer this package when HTTP/2, PATCH, or JDK body handlers are required. Prefer
  * {@link com.landawn.abacus.http.HttpRequest} / {@link com.landawn.abacus.http.HttpClient} for the

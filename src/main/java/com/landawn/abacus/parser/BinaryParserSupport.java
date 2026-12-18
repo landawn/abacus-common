@@ -45,7 +45,9 @@ final class BinaryParserSupport {
         }
 
         final ByteBuffer encoded = BASE64_ENCODER.encode(ByteBuffer.wrap(source.array(), 0, source.size()));
-        return new String(encoded.array(), encoded.arrayOffset() + encoded.position(), encoded.remaining(), StandardCharsets.ISO_8859_1);
+        // The encoder guarantees a readable buffer, but its backing array need not be accessible.
+        return encoded.hasArray() ? new String(encoded.array(), encoded.arrayOffset() + encoded.position(), encoded.remaining(), StandardCharsets.ISO_8859_1)
+                : StandardCharsets.ISO_8859_1.decode(encoded).toString();
     }
 
     static void writeBase64(final ByteArrayOutputStream source, final Writer output) throws IOException {

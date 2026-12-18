@@ -21,7 +21,6 @@ import java.io.InvalidObjectException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serial;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -40,258 +39,31 @@ import com.landawn.abacus.util.function.ShortUnaryOperator;
 import com.landawn.abacus.util.stream.ShortStream;
 
 /**
- * A resizable-array list specialized for primitive {@code short} values. This class extends
- * {@link PrimitiveList} and avoids boxing in its primitive-specific storage and operations;
- * methods that explicitly return standard collections necessarily box their elements.
+ * A resizable array of primitive {@code short} values. Indexed reads and writes
+ * take constant time. Appending takes amortized constant time, and inserting or
+ * removing an element shifts the following elements.
  *
- * <p>ShortList is specifically designed for scenarios involving large collections of small integer
- * values such as audio samples and compact integer data. The implementation uses a {@code short[]}
- * as its backing storage. It is not a {@link java.util.List} or other JDK {@link Collection}; use
- * {@link #boxed()} when a standard collection is required.</p>
+ * <p>{@link #of(short...)} and the array constructors share storage with the input
+ * until the list replaces its backing array. Use {@link #copyOf(short[])} for
+ * independent storage. {@link #toArray()} and serialization include only the first
+ * {@link #size()} elements, excluding unused capacity.</p>
  *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Primitive Storage:</b> Direct {@code short[]} storage without per-element wrappers</li>
- *   <li><b>16-bit Integer Range:</b> Full support for short integer range (-32,768 to 32,767)</li>
- *   <li><b>Rich Mathematical API:</b> Statistical operations like min, max, median</li>
- *   <li><b>Multiset Operations:</b> Intersection, difference, and symmetric difference preserve occurrence counts</li>
- *   <li><b>Range Generation:</b> Built-in support for arithmetic progressions and sequences</li>
- *   <li><b>Random Access:</b> O(1) element access and modification by index</li>
- *   <li><b>Dynamic Sizing:</b> Automatic capacity growth</li>
- *   <li><b>Type Conversions:</b> Conversion to boxed lists and wider primitive lists</li>
- * </ul>
+ * <p>Use {@link #toIntList()} for a wider copy of the samples, or
+ * {@link ShortStream#asIntStream()} to widen values during traversal.
+ * Arithmetic on two {@code short} operands produces an {@code int}.</p>
  *
- * <p><b>Common Use Cases:</b></p>
- * <ul>
- *   <li><b>Audio Processing:</b> 16-bit audio samples, digital signal processing, sound data</li>
- *   <li><b>Memory-Constrained Systems:</b> Embedded systems, IoT devices, mobile applications</li>
- *   <li><b>Image Processing:</b> Pixel values, grayscale data, compressed image formats</li>
- *   <li><b>Network Protocols:</b> Port numbers, packet headers, protocol fields</li>
- *   <li><b>Data Compression:</b> Compact integer storage, delta encoding, difference arrays</li>
- *   <li><b>Gaming Applications:</b> Tile IDs, sprite indices, game state data</li>
- *   <li><b>Sensor Data:</b> Accelerometer readings, temperature values, measurement data</li>
- *   <li><b>Database Systems:</b> Compact integer columns, index storage, enumeration values</li>
- * </ul>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Creating and initializing short lists
- * ShortList audioSamples = ShortList.of((short) 1024, (short) -512, (short) 2048);
- * ShortList range = ShortList.range((short) 1, (short) 100);               // returns [1, 2, 3, ..., 99]
- * ShortList sequence = ShortList.range((short) 0, (short) 50, (short) 5);  // returns [0, 5, 10, ..., 45]
- * ShortList sensorData = new ShortList(1000);
- *
- * // Basic operations
- * audioSamples.add((short) 3072);           // Add audio sample
- * short firstSample = audioSamples.get(0);  // Access by index: 1024
- * audioSamples.set(1, (short) -1024);       // Modify existing sample
- *
- * // Mathematical operations for 16-bit data
- * OptionalShort min = audioSamples.min();             // Find minimum sample
- * OptionalShort max = audioSamples.max();             // Find maximum sample
- * OptionalShort median = audioSamples.lowerMedian();  // Calculate lower median sample
- *
- * // Multiset-style operations for data analysis
- * ShortList set1 = ShortList.of((short) 100, (short) 200, (short) 300);
- * ShortList set2 = ShortList.of((short) 200, (short) 300, (short) 400);
- * ShortList intersection = set1.intersection(set2);  // returns [200, 300]
- * ShortList difference = set1.difference(set2);      // returns [100]
- *
- * // High-performance sorting and searching
- * audioSamples.sort();                                  // Sort samples
- * audioSamples.parallelSort();                          // Parallel sort for large datasets
- * int index = audioSamples.binarySearch((short) 1024);  // Fast lookup
- *
- * // Type conversions
- * IntList intValues = audioSamples.toIntList();     // Convert to int (no precision loss)
- * short[] primitiveArray = audioSamples.toArray();  // To primitive array
- * List<Short> boxedList = audioSamples.boxed();     // To boxed collection
+ * ShortList samples = ShortList.of(Short.MIN_VALUE, (short) 0, Short.MAX_VALUE);
+ * int span = samples.getLast() - samples.getFirst();  // 65535
+ * samples.replaceAll(value -> (short) (value / 2));   // [-16384, 0, 16383]
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b></p>
- * <ul>
- *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
- *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
- *   <li><b>Deletion:</b> O(1) for last element, O(n) for arbitrary position</li>
- *   <li><b>Search:</b> O(n) for contains/indexOf, O(log n) for binary search on sorted data</li>
- *   <li><b>Sorting:</b> O(n log n) using optimized primitive sorting algorithms</li>
- *   <li><b>Containment Operations:</b> O(n) to O(n*m), depending on input sizes and the selected lookup strategy</li>
- *   <li><b>Mathematical Operations:</b> O(n) for statistical calculations</li>
- * </ul>
+ * <p>{@link #containsAll(ShortList)} ignores duplicate counts.
+ * {@link #intersection(ShortList)}, {@link #difference(ShortList)} and
+ * {@link #symmetricDifference(ShortList)} match occurrences one for one.</p>
  *
- * <p><b>Memory Efficiency:</b></p>
- * <ul>
- *   <li><b>Backing Elements:</b> Each occupied array slot stores one 16-bit value; the list object and array still have normal JVM overhead</li>
- *   <li><b>vs List&lt;Short&gt;:</b> Avoids per-element references and wrapper allocation, subject to JVM caching and layout details</li>
- *   <li><b>vs IntList:</b> Uses half as many bits per backing-array element</li>
- *   <li><b>Capacity Management:</b> 1.75x growth factor balances memory and performance</li>
- *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
- * </ul>
- *
- * <p><b>Short-Specific Operations:</b></p>
- * <ul>
- *   <li><b>Range Generation:</b> {@code range()}, {@code rangeClosed()} for arithmetic sequences</li>
- *   <li><b>Mathematical Functions:</b> {@code min()}, {@code max()}, {@code lowerMedian()}</li>
- *   <li><b>Type Conversions:</b> {@code toIntList()}</li>
- *   <li><b>Random Generation:</b> {@code random(int)} for test data and simulations</li>
- *   <li><b>Bulk Updates:</b> {@code replaceAll()}, {@code replaceIf()} for value transformations</li>
- * </ul>
- *
- * <p><b>Factory Methods:</b></p>
- * <ul>
- *   <li><b>{@code of(short...)}:</b> Create from varargs array</li>
- *   <li><b>{@code copyOf(short[])}:</b> Create defensive copy of array</li>
- *   <li><b>{@code range(short, short)}:</b> Create arithmetic sequence [start, end)</li>
- *   <li><b>{@code rangeClosed(short, short)}:</b> Create arithmetic sequence [start, end]</li>
- *   <li><b>{@code repeat(short, int)}:</b> Create with repeated values</li>
- *   <li><b>{@code random(int)}:</b> Create with random short values</li>
- * </ul>
- *
- * <p><b>Conversion Methods:</b></p>
- * <ul>
- *   <li><b>{@code toArray()}:</b> Convert to primitive short array</li>
- *   <li><b>{@code toIntList()}:</b> Convert to IntList with promoted values</li>
- *   <li><b>{@code boxed()}:</b> Convert to {@code List<Short>}</li>
- *   <li><b>{@code stream()}:</b> Convert to ShortStream for functional processing</li>
- * </ul>
- *
- * <p><b>Deque-like Operations:</b></p>
- * <ul>
- *   <li><b>{@code addFirst(short)}:</b> Insert at beginning (O(n) operation)</li>
- *   <li><b>{@code addLast(short)}:</b> Insert at end (O(1) amortized)</li>
- *   <li><b>{@code removeFirst()}:</b> Remove from beginning (O(n) operation)</li>
- *   <li><b>{@code removeLast()}:</b> Remove from end (O(1) operation)</li>
- *   <li><b>{@code getFirst()}:</b> Access first element (O(1) operation)</li>
- *   <li><b>{@code getLast()}:</b> Access last element (O(1) operation)</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b></p>
- * <ul>
- *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
- *   <li><b>External Synchronization:</b> Required for concurrent access</li>
- *   <li><b>Iterators:</b> Not fail-fast; concurrent modification yields undefined results</li>
- *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
- * </ul>
- *
- * <p><b>Capacity Management:</b></p>
- * <ul>
- *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage; first growth allocates at least 10 elements</li>
- *   <li><b>Growth Strategy:</b> 1.75x expansion when capacity exceeded</li>
- *   <li><b>Manual Control:</b> specify the initial capacity via the {@code ShortList(int)} constructor</li>
- *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
- * </ul>
- *
- * <p><b>Error Handling:</b></p>
- * <ul>
- *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
- *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
- *   <li><b>IllegalArgumentException:</b> For invalid method parameters</li>
- *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
- * </ul>
- *
- * <p><b>Serialization Support:</b></p>
- * <ul>
- *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
- *   <li><b>Compatibility:</b> A serialVersionUID identifies the class, but compatibility still depends on future field changes</li>
- *   <li><b>Format:</b> A custom {@code writeObject} writes only the elements in
- *       {@code [0, size())}, so spare capacity is never emitted; {@code readObject} rejects a stream whose
- *       {@code size} does not fit its {@code elementData}</li>
- * </ul>
- *
- * <p><b>Integration with Collections Framework:</b></p>
- * <ul>
- *   <li><b>Random Access:</b> O(1) element access and modification by index</li>
- *   <li><b>Collection Conversion:</b> {@link #boxed()} creates a standard list copy</li>
- *   <li><b>Utility Integration:</b> JDK collection utilities can be used on that boxed copy</li>
- *   <li><b>Stream API:</b> Primitive stream traversal through {@link ShortStream}</li>
- * </ul>
- *
- * <p><b>Mathematical and Statistical Operations:</b></p>
- * <ul>
- *   <li><b>Aggregation:</b> {@code min()} and {@code max()} are direct methods; sum is available via the stream API</li>
- *   <li><b>Central Tendency:</b> Median calculation without modifying the list</li>
- *   <li><b>Occurrence Counting:</b> {@code frequency()} for frequency analysis</li>
- *   <li><b>Duplicate Detection:</b> {@code containsDuplicates()}, {@code removeDuplicates()}</li>
- * </ul>
- *
- * <p><b>Comparison with Alternatives:</b></p>
- * <ul>
- *   <li><b>vs List&lt;Short&gt;:</b> Primitive storage avoids per-element references and most boxing</li>
- *   <li><b>vs short[]:</b> Dynamic sizing, rich API, multiset-style operations, and statistical functions</li>
- *   <li><b>vs IntList:</b> Half-width backing elements for values within the short range</li>
- *   <li><b>vs ArrayList&lt;Short&gt;:</b> No boxing overhead, primitive-specific methods</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Use {@code ShortList} when working with values in range [-32,768, 32,767]</li>
- *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
- *   <li>Use bulk operations ({@code addAll}, {@code removeAll}) instead of loops</li>
- *   <li>Convert to larger primitive types when values exceed short range</li>
- *   <li>Leverage sorting for improved binary search performance</li>
- *   <li>Consider memory savings when storing large collections of small integers</li>
- * </ul>
- *
- * <p><b>Performance Tips:</b></p>
- * <ul>
- *   <li>Pre-size lists with known capacity using the {@code ShortList(int)} constructor</li>
- *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
- *   <li>Sort data before using {@code binarySearch()} for O(log n) lookups</li>
- *   <li>Use {@code stream()} API for complex transformations and filtering</li>
- *   <li>Consider {@code parallelSort()} for large datasets</li>
- * </ul>
- *
- * <p><b>Common Patterns:</b></p>
- * <ul>
- *   <li><b>Audio Samples:</b> {@code ShortList samples = new ShortList(sampleRate);}</li>
- *   <li><b>Port Numbers:</b> {@code ShortList ports = ShortList.range((short) 8000, (short) 9000);}</li>
- *   <li><b>Sensor Data:</b> {@code ShortList readings = ShortList.random(count);}</li>
- *   <li><b>Compact Storage:</b> {@code ShortList ids = IntList.of(100, 200, 300).stream().mapToShort(value -> (short) value).toShortList();}</li>
- * </ul>
- *
- * <p><b>Related Classes:</b></p>
- * <ul>
- *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
- *   <li><b>{@link IntList}:</b> 32-bit integer primitive list for larger values</li>
- *   <li><b>{@link LongList}:</b> 64-bit integer primitive list for large values</li>
- *   <li><b>{@link ByteList}:</b> 8-bit integer primitive list for smaller values</li>
- *   <li><b>{@link ShortIterator}:</b> Specialized iterator for short primitives</li>
- *   <li><b>{@link ShortStream}:</b> Functional processing of short sequences</li>
- * </ul>
- *
- * <p><b>Usage Examples: Audio Sample Processing</b></p>
- * <pre>{@code
- * // Process 16-bit audio samples
- * ShortList leftChannel = new ShortList(44100);   // 1 second at 44.1kHz
- * ShortList rightChannel = new ShortList(44100);
- *
- * // Read audio samples (simulated)
- * for (int i = 0; i < 44100; i++) {
- *     leftChannel.add((short) (Math.sin(2 * Math.PI * 440 * i / 44100.0) * 32767));
- *     rightChannel.add((short) (Math.sin(2 * Math.PI * 880 * i / 44100.0) * 32767));
- * }
- *
- * // Audio processing
- * OptionalShort maxAmplitude = leftChannel.max();  // Find peak amplitude
- * OptionalShort minAmplitude = leftChannel.min();  // Find minimum amplitude
- *
- * // Apply gain (volume adjustment)
- * double gain = 0.5;
- * leftChannel.replaceAll(sample -> (short) (sample * gain));
- *
- * // Mix channels (mono conversion)
- * ShortList monoChannel = new ShortList(leftChannel.size());
- * for (int i = 0; i < leftChannel.size(); i++) {
- *     short mixed = (short) ((leftChannel.get(i) + rightChannel.get(i)) / 2);
- *     monoChannel.add(mixed);
- * }
- *
- * // Convert to float for DSP processing
- * FloatList floatSamples = monoChannel.stream()
- *     .asIntStream()
- *     .mapToFloat(sample -> sample / 32768.0f)
- *     .collect(FloatList::new, FloatList::add, FloatList::addAll);
- * }</pre>
+ * <p>This class is unsynchronized. Do not modify the list or a shared array while an
+ * iterator or stream is reading it. Iterators do not detect concurrent modifications.</p>
  *
  * @see PrimitiveList
  * @see ShortIterator
@@ -303,6 +75,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  * @see com.landawn.abacus.util.Iterables
  * @see com.landawn.abacus.util.Iterators
  * @see java.util.List
+ * @see java.util.RandomAccess
  * @see java.io.Serializable
  */
 public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
@@ -314,30 +87,11 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     static final int BOUND = Short.MAX_VALUE - Short.MIN_VALUE + 1;
 
     /**
-     * When the set side of value-membership work has more than this many elements (or the probed side more than four
-     * times as many), it uses a fixed 8 KB bit set over all {@link #BOUND} short values instead of a primitive
-     * {@code N.IntKeySet} hash set (the bit set's fixed allocation costs more than a hash set for tiny inputs).
+     * Use a membership bitmap of up to 8 KiB when the set side exceeds this threshold or
+     * the probed side exceeds four times the threshold. Smaller operands use a direct
+     * scan or an unboxed integer set.
      */
     private static final int BIT_SET_THRESHOLD = 64;
-
-    /**
-     * Above this many elements in the counted operand, occurrence counting uses a fixed 256 KB {@code int[BOUND]} table
-     * instead of a boxed {@link Multiset}.
-     */
-    private static final int COUNT_TABLE_THRESHOLD = 1024;
-
-    /**
-     * The supplier {@link #toMultiset()} and {@link #toMultiset(int, int)} use (via {@link #createMultisetSupplier()}): one
-     * shared instance, so {@code toMultiset(int, int, IntFunction)} can recognise it and fill the multiset from batched
-     * counts. Caps the expected size at the {@link #BOUND} distinct values.
-     */
-    private static final IntFunction<Multiset<Object>> DEFAULT_MULTISET_SUPPLIER = size -> N.newMultiset(Math.min(size, BOUND));
-
-    /**
-     * Above this many elements in the probed list, occurrence counting uses the same table even when the counted operand is
-     * small: every probed element would otherwise be boxed and hashed, which from this size on costs more than the table.
-     */
-    private static final int PROBED_COUNT_TABLE_THRESHOLD = BOUND;
 
     /**
      * The array buffer into which the elements of the ShortList are stored.
@@ -350,11 +104,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     private int size = 0;
 
     /**
-     * Constructs an empty ShortList with an initial capacity of zero.
-     * The internal array will be initialized to an empty array and will grow
-     * as needed when elements are added.
+     * Constructs an empty list with zero initial capacity. The backing array grows as needed.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = new ShortList();
      * list.size();     // returns 0
@@ -362,18 +113,14 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.add((short) 7);
      * list.size();      // returns 1
      * }</pre>
-     *
      */
     public ShortList() {
     }
 
     /**
-     * Constructs an empty ShortList with the specified initial capacity.
+     * Constructs an empty list with the specified initial capacity.
+     * Reserving space in advance can reduce the number of array allocations.
      *
-     * <p>This constructor is useful when the approximate size of the list is known in advance,
-     * as it can help avoid the performance overhead of array resizing during element additions.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = new ShortList(100);
      * list.size();        // returns 0 (capacity does not affect size)
@@ -382,9 +129,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * new ShortList(-1);  // throws IllegalArgumentException
      * }</pre>
      *
-     * @param initialCapacity the initial capacity of the list. Must be non-negative.
-     * @throws IllegalArgumentException if the specified initial capacity is negative.
-     * @throws OutOfMemoryError if the requested array size exceeds the maximum array size
+     * @param initialCapacity the number of elements the list can hold before it needs to grow
+     * @throws IllegalArgumentException if {@code initialCapacity} is negative
+     * @throws OutOfMemoryError if the backing array cannot be allocated
      */
     public ShortList(final int initialCapacity) throws IllegalArgumentException, OutOfMemoryError {
         N.checkArgNotNegative(initialCapacity, cs.initialCapacity);
@@ -393,10 +140,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Constructs a ShortList using the specified array as the backing array for this list without copying.
-     * The list will have the same length as the array. Changes are shared until growth or trimming replaces the backing array.
+     * Constructs a list backed by {@code a} without copying it. The initial size is {@code a.length}.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(short[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * short[] a = { (short) 1, (short) 2, (short) 3 };
      * ShortList list = new ShortList(a);
@@ -406,19 +153,19 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * new ShortList((short[]) null);  // throws IllegalArgumentException
      * }</pre>
      *
-     * @param a the array to be used as the backing array for this list.
-     * @throws IllegalArgumentException if the specified array is {@code null}
+     * @param a the backing array
+     * @throws IllegalArgumentException if {@code a} is {@code null}
      */
     public ShortList(final short[] a) throws IllegalArgumentException {
         this(N.checkArgNotNull(a, cs.a), a.length);
     }
 
     /**
-     * Constructs a ShortList using the specified array as the backing array for this list without copying.
-     * Only the first {@code size} elements of the array will be considered part of the list.
-     * Changes are shared until growth or trimming replaces the backing array.
+     * Constructs a list backed by {@code a} without copying it. Only the first {@code size}
+     * elements belong to the list. The remaining positions are available for future additions.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(short[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * short[] a = { (short) 1, (short) 2, (short) 3, (short) 4 };
      * ShortList list = new ShortList(a, 2);
@@ -427,10 +174,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * new ShortList(a, 5);  // throws IndexOutOfBoundsException (5 > a.length)
      * }</pre>
      *
-     * @param a the array to be used as the backing array for this list.
-     * @param size the number of elements in the list. Must be between 0 and a.length (inclusive).
-     * @throws IllegalArgumentException if {@code a} is {@code null}, or if {@code size} is negative
-     * @throws IndexOutOfBoundsException if {@code size} is greater than the array length
+     * @param a the backing array
+     * @param size the initial number of elements
+     * @throws IllegalArgumentException if {@code a} is {@code null} or {@code size} is negative
+     * @throws IndexOutOfBoundsException if {@code size > a.length}
      */
     public ShortList(final short[] a, final int size) throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(a, cs.a);
@@ -441,11 +188,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Creates a new ShortList backed by the specified array without copying.
-     * Changes to the array and list are shared until growth or trimming replaces the backing array.
-     * If the input array is {@code null}, an empty list is returned.
+     * Returns a list backed by the supplied array without copying it.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(short[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3);
      * list.size();                   // returns 3
@@ -453,9 +199,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * ShortList.of((short[]) null);  // returns an empty list (null is treated as empty)
      * }</pre>
      *
-     * @param a the array of short values to be used as the backing array. May be {@code null}.
-     * @return a new ShortList backed by the specified array, or an empty list if the array is {@code null}
-     * @see #copyOf(short[])
+     * @param a the elements, or {@code null} for an empty list
+     * @return a new list containing the supplied elements in order
      * @see #of(short[], int)
      */
     public static ShortList of(final short... a) {
@@ -463,11 +208,11 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Creates a new ShortList backed by the first {@code size} elements of the specified array, without copying.
-     * Changes are shared until growth or trimming replaces the backing array.
-     * If the input array is {@code null}, it is treated as an empty array.
+     * Returns a list backed by the supplied array, with the first {@code size} elements in the list.
+     * A {@code null} array has length zero for this operation.
+     * The list and array share storage until the list replaces its backing array.
+     * Use {@link #copyOf(short[])} for an independent copy.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * short[] a = { (short) 1, (short) 2, (short) 3, (short) 4 };
      * ShortList list = ShortList.of(a, 3);
@@ -476,30 +221,21 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * ShortList.of(a, 5);         // throws IndexOutOfBoundsException (5 > a.length)
      * }</pre>
      *
-     * @param a the array of short values to be used as the backing array. May be {@code null}.
-     * @param size the number of elements from the array to include in the list.
-     *             Must be between 0 and the array length (inclusive).
-     * @return a new ShortList backed by the specified array with the given logical size
+     * @param a the backing array, or {@code null} for an empty array
+     * @param size the initial number of elements
+     * @return a new list containing the first {@code size} elements
      * @throws IllegalArgumentException if {@code size} is negative
-     * @throws IndexOutOfBoundsException if {@code size} is greater than the array length
+     * @throws IndexOutOfBoundsException if {@code size} exceeds the length of the array
      * @see #of(short...)
-     * @see #copyOf(short[], int, int)
      */
     public static ShortList of(final short[] a, final int size) throws IllegalArgumentException, IndexOutOfBoundsException {
-        N.checkFromIndexSize(0, size, N.len(a));
-
         return new ShortList(N.nullToEmpty(a), size);
     }
 
     /**
-     * Creates a new ShortList that is a copy of the specified array.
+     * Returns an independent copy of the array elements in their original order.
+     * Use {@link #of(short...)} to share storage with the array.
      *
-     * <p>Unlike {@link #of(short...)}, this method always creates a defensive copy of the input array,
-     * ensuring that modifications to the returned list do not affect the original array.</p>
-     *
-     * <p>If the input array is {@code null}, an empty list is returned.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * short[] a = { (short) 1, (short) 2, (short) 3 };
      * ShortList list = ShortList.copyOf(a);
@@ -508,21 +244,18 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * ShortList.copyOf(null).size();  // returns 0
      * }</pre>
      *
-     * @param a the array to be copied. Can be {@code null}.
-     * @return a new ShortList containing a copy of the elements from the specified array,
-     *         or an empty list if the array is {@code null}
+     * @param a the array to copy, or {@code null} for an empty list
+     * @return a new list containing the copied elements
+     * @see #copyOf(short[], int, int)
      */
     public static ShortList copyOf(final short[] a) {
         return of(N.clone(a));
     }
 
     /**
-     * Creates a new ShortList that is a copy of the specified range within the given array.
+     * Returns an independent copy of the elements in {@code a} from {@code fromIndex}
+     * (inclusive) to {@code toIndex} (exclusive). This overload requires a non-null array.
      *
-     * <p>This method creates a defensive copy of the elements in the range [fromIndex, toIndex),
-     * ensuring that modifications to the returned list do not affect the original array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * short[] a = { (short) 1, (short) 2, (short) 3, (short) 4, (short) 5 };
      * ShortList list = ShortList.copyOf(a, 1, 4);
@@ -531,13 +264,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * ShortList.copyOf(a, 0, 6);         // throws IndexOutOfBoundsException (6 > a.length)
      * }</pre>
      *
-     * @param a the array from which a range is to be copied.
-     * @param fromIndex the initial index of the range to be copied, inclusive.
-     * @param toIndex the final index of the range to be copied, exclusive.
-     * @return a new ShortList containing a copy of the elements in the specified range
+     * @param a the array to copy from
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return a new list containing the selected elements in order
      * @throws IllegalArgumentException if {@code a} is {@code null}
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length}
-     *                                   or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > a.length}
+     * @see #copyOf(short[])
      */
     public static ShortList copyOf(final short[] a, final int fromIndex, final int toIndex) throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(a, cs.a);
@@ -546,10 +279,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Creates a ShortList containing a sequence of short values from startInclusive (inclusive) to
-     * endExclusive (exclusive), incrementing by 1. If startInclusive &gt;= endExclusive, an empty list is returned.
+     * Returns consecutive values from {@code startInclusive} to {@code endExclusive}
+     * (exclusive) in steps of one. The result is empty if {@code startInclusive >= endExclusive}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList.range((short) 1, (short) 5).toArray();  // returns [1, 2, 3, 4]
      * ShortList.range((short) 0, (short) 1).toArray();  // returns [0]
@@ -558,20 +290,19 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * }</pre>
      *
      * @param startInclusive the starting value (inclusive)
-     * @param endExclusive the ending value (exclusive)
-     * @return a new ShortList containing the sequence of values
+     * @param endExclusive the end value (exclusive)
+     * @return a new list containing the values in the sequence
+     * @see #rangeClosed(short, short)
      */
     public static ShortList range(final short startInclusive, final short endExclusive) {
         return of(Array.range(startInclusive, endExclusive));
     }
 
     /**
-     * Creates a ShortList containing a sequence of short values from startInclusive (inclusive) to
-     * endExclusive (exclusive), incrementing by the specified step value. The step can be positive
-     * or negative. If startInclusive equals endExclusive, or the step direction is inconsistent with
-     * the range (e.g., a positive step with endExclusive less than startInclusive), an empty list is returned.
+     * Returns a sequence starting at {@code startInclusive} and advancing by {@code by}.
+     * The sequence stops before reaching or crossing {@code endExclusive}. Equal endpoints
+     * or a step pointing away from the endpoint give an empty list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList.range((short) 0, (short) 10, (short) 2).toArray();   // returns [0, 2, 4, 6, 8]
      * ShortList.range((short) 10, (short) 0, (short) -3).toArray();  // returns [10, 7, 4, 1]
@@ -580,20 +311,20 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * }</pre>
      *
      * @param startInclusive the starting value (inclusive)
-     * @param endExclusive the ending value (exclusive)
-     * @param by the step value for incrementing. Must not be zero.
-     * @return a new ShortList containing the sequence of values
-     * @throws IllegalArgumentException if {@code by} is zero.
+     * @param endExclusive the end value (exclusive)
+     * @param by the signed, nonzero step between successive values
+     * @return a new list containing the values in the sequence
+     * @throws IllegalArgumentException if {@code by} is zero
+     * @see #rangeClosed(short, short, short)
      */
     public static ShortList range(final short startInclusive, final short endExclusive, final short by) throws IllegalArgumentException {
         return of(Array.range(startInclusive, endExclusive, by));
     }
 
     /**
-     * Creates a ShortList containing a sequence of short values from startInclusive to endInclusive
-     * (both inclusive), incrementing by 1. If startInclusive &gt; endInclusive, an empty list is returned.
+     * Returns consecutive values from {@code startInclusive} to {@code endInclusive}
+     * (both inclusive) in steps of one. The result is empty if {@code startInclusive > endInclusive}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList.rangeClosed((short) 1, (short) 5).toArray();  // returns [1, 2, 3, 4, 5]
      * ShortList.rangeClosed((short) 3, (short) 3).toArray();  // returns [3] (single element)
@@ -601,18 +332,19 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * }</pre>
      *
      * @param startInclusive the starting value (inclusive)
-     * @param endInclusive the ending value (inclusive)
-     * @return a new ShortList containing the sequence of values including both endpoints
+     * @param endInclusive the end value (inclusive)
+     * @return a new list containing the values in the sequence
+     * @see #range(short, short)
      */
     public static ShortList rangeClosed(final short startInclusive, final short endInclusive) {
         return of(Array.rangeClosed(startInclusive, endInclusive));
     }
 
     /**
-     * Creates a ShortList containing a sequence of short values from startInclusive to endInclusive
-     * (both inclusive), incrementing by the specified step value. The step can be positive or negative.
+     * Returns a sequence starting at {@code startInclusive} and advancing by {@code by}.
+     * The sequence includes {@code endInclusive} only if a step lands on it. Equal endpoints
+     * produce a single element. A step pointing away from a different endpoint gives an empty list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList.rangeClosed((short) 0, (short) 10, (short) 2).toArray();   // returns [0, 2, 4, 6, 8, 10]
      * ShortList.rangeClosed((short) 10, (short) 0, (short) -5).toArray();  // returns [10, 5, 0]
@@ -621,40 +353,40 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * }</pre>
      *
      * @param startInclusive the starting value (inclusive)
-     * @param endInclusive the ending value (inclusive)
-     * @param by the step value for incrementing. Must not be zero.
-     * @return a new ShortList containing the progression; the end value is included only if reached exactly,
-     *         and an inconsistent step direction produces an empty list
-     * @throws IllegalArgumentException if {@code by} is zero.
+     * @param endInclusive the end value (inclusive)
+     * @param by the signed, nonzero step between successive values
+     * @return a new list containing the values in the sequence
+     * @throws IllegalArgumentException if {@code by} is zero
+     * @see #range(short, short, short)
      */
     public static ShortList rangeClosed(final short startInclusive, final short endInclusive, final short by) throws IllegalArgumentException {
         return of(Array.rangeClosed(startInclusive, endInclusive, by));
     }
 
     /**
-     * Creates a ShortList containing the specified element repeated the given number of times.
+     * Returns a new list containing {@code length} copies of {@code element}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList.repeat((short) 7, 3).toArray();  // returns [7, 7, 7]
      * ShortList.repeat((short) 0, 0).size();     // returns 0 (empty list)
      * ShortList.repeat((short) 5, -1);           // throws IllegalArgumentException (length < 0)
      * }</pre>
      *
-     * @param element the short value to be repeated
-     * @param length the number of times to repeat the element. Must be non-negative.
-     * @return a new ShortList containing the element repeated {@code length} times
-     * @throws IllegalArgumentException if {@code length} is negative.
+     * @param element the value to repeat
+     * @param length the number of copies
+     * @return a list of the requested length, empty if {@code length} is zero
+     * @throws IllegalArgumentException if {@code length} is negative
      */
     public static ShortList repeat(final short element, final int length) throws IllegalArgumentException {
         return of(Array.repeat(element, length));
     }
 
     /**
-     * Creates a ShortList containing the specified number of random short values. The values are
-     * uniformly distributed across the entire range of short values (Short.MIN_VALUE to Short.MAX_VALUE).
+     * Returns a list of random {@code short} values from {@link Short#MIN_VALUE} through {@link Short#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
+     * <p>Random values come from {@link ThreadLocalRandom#current()}. For applications
+     * that require unpredictable values, use {@link java.security.SecureRandom}.</p>
+     *
      * <pre>{@code
      * ShortList list = ShortList.random(5);
      * list.size();                 // returns 5 (each element is a random short)
@@ -662,13 +394,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * ShortList.random(-1);        // throws NegativeArraySizeException (length < 0)
      * }</pre>
      *
-     * <p>Randomness comes from {@link java.util.concurrent.ThreadLocalRandom#current()}, the calling thread's
-     * generator, so concurrent callers do not contend. The values are <b>not</b> cryptographically secure;
-     * callers that need unpredictable values should use {@link java.security.SecureRandom} directly (for
-     * example, fill an array from it and wrap the array with {@code of(..)}).</p>
-     *
-     * @param length the number of random elements to generate. Must be non-negative.
-     * @return a new ShortList containing {@code length} random short values
+     * @param length the number of values to generate
+     * @return a new list of {@code length} random values
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static ShortList random(final int length) throws NegativeArraySizeException {
@@ -687,21 +414,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the underlying short array backing this list without creating a copy.
-     * This method provides direct access to the internal array for performance-critical operations.
+     * {@inheritDoc}
      *
-     * <p><b>Warning:</b> The returned array is the actual internal storage of this list.
-     * Modifications to the returned array affect this list while it still uses that array.
-     * Growth or trimming may replace the backing array, after which this array is detached.
-     * The array may be larger than the list size; only indices from 0 to size()-1 contain valid elements.</p>
-     *
-     * <p>This method is marked as {@code @Beta} and should be used with caution.</p>
-     *
-     * @return the internal short array backing this list
-     * @deprecated This method is deprecated because it exposes internal state and can lead to bugs.
-     *             Use {@link #toArray()} instead to get a safe copy of the list elements.
-     *             If you need the internal array for performance reasons and understand the risks,
-     *             consider using a custom implementation or wrapping this list appropriately.
+     * @deprecated Use {@link #toArray()} for an independent copy of the elements.
      */
     @Beta
     @Deprecated
@@ -711,9 +426,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the element at the specified position in this list.
+     * Returns the element at {@code index}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * list.get(0);   // returns 10
@@ -722,8 +436,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.get(-1);  // throws IndexOutOfBoundsException (index < 0)
      * }</pre>
      *
-     * @param index the index of the element to return
-     * @return the element at the specified position in this list
+     * @param index the index of the element to read
+     * @return the element at the specified index
      * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      */
     public short get(final int index) throws IndexOutOfBoundsException {
@@ -733,9 +447,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Replaces the element at the specified position in this list with the specified element.
+     * Replaces the element at {@code index} and returns its previous value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * short old = list.set(1, (short) 99);  // returns 20 (the previous value)
@@ -744,8 +457,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * }</pre>
      *
      * @param index the index of the element to replace
-     * @param e the element to be stored at the specified position
-     * @return the element previously at the specified position
+     * @param e the new value
+     * @return the previous value at the specified index
      * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      */
     public short set(final int index, final short e) throws IndexOutOfBoundsException {
@@ -759,13 +472,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Appends the specified element to the end of this list. The list will automatically grow if necessary.
+     * Appends an element to this list in amortized constant time.
+     * If the backing array is full, the list copies its elements into a larger array.
      *
-     * <p>This method runs in amortized constant time. If the internal array needs to be
-     * resized to accommodate the new element, all existing elements will be copied to
-     * a new, larger array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2);
      * list.add((short) 3);  // list is now [1, 2, 3]
@@ -773,8 +482,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.size();          // returns 4
      * }</pre>
      *
-     * @param e the element to be appended to this list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to append
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(int, short)
      */
     public void add(final short e) throws OutOfMemoryError {
         ensureCapacity(size + 1);
@@ -783,14 +493,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Inserts the specified element at the specified position in this list. Shifts the element currently
-     * at that position (if any) and any subsequent elements to the right (adds one to their indices).
-     * The list will automatically grow if necessary.
+     * Inserts an element at {@code index}, shifting subsequent elements one position to the right.
+     * An index of {@code size()} appends the element.
      *
-     * <p>This method runs in linear time in the worst case (when inserting at the beginning
-     * of the list), as it may need to shift all existing elements.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3);
      * list.add(1, (short) 9);  // list is now [1, 9, 2, 3]
@@ -799,11 +504,11 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.add(7, (short) 0);  // throws IndexOutOfBoundsException (index > size)
      * }</pre>
      *
-     * @param index the index at which the specified element is to be inserted
-     * @param e the element to be inserted
-     * @throws IndexOutOfBoundsException if the index is out of range
-     *         ({@code index < 0 || index > size()})
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param index the insertion index, from zero through {@code size()}
+     * @param e the element to insert
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index > size()}
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(short)
      */
     public void add(final int index, final short e) throws IndexOutOfBoundsException, OutOfMemoryError {
         rangeCheckForAdd(index);
@@ -822,49 +527,25 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Appends all elements from the specified ShortList to the end of this list, in the order they are
-     * stored in the specified list. The behavior of this operation is undefined if the specified list
-     * is modified during the operation.
+     * {@inheritDoc}
      *
-     * @param c the ShortList containing elements to be added to this list; {@code null} is treated as empty
-     * @return {@code true} if this list changed as a result of the call
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * list.addAll(ShortList.of((short) 2, (short) 1));  // list is now [1, 2, 2, 1]
+     * }</pre>
      */
     @Override
     public boolean addAll(final ShortList c) throws OutOfMemoryError {
-        if (N.isEmpty(c)) {
-            return false;
-        }
-
-        final int numNew = c.size();
-
-        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        ensureCapacity((int) newSizeLong);
-
-        N.copy(c.elementData, 0, elementData, size, numNew);
-
-        size += numNew;
-
-        return true;
+        return addAll(size, c);
     }
 
     /**
-     * Inserts all elements from the specified ShortList into this list, starting at the specified position.
-     * Shifts the element currently at that position (if any) and any subsequent elements to the right
-     * (increases their indices). The new elements will appear in this list in the order they are stored
-     * in the specified list.
+     * {@inheritDoc}
      *
-     * @param index the index at which to insert the first element from the specified list
-     * @param c the ShortList containing elements to be added to this list; {@code null} is treated as empty
-     * @return {@code true} if this list changed as a result of the call
-     * @throws IndexOutOfBoundsException if the index is out of range (index &lt; 0 || index &gt; size())
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * list.addAll(1, ShortList.of((short) 2, (short) 1));  // list is now [1, 2, 1, 2]
+     * }</pre>
      */
     @Override
     public boolean addAll(final int index, final ShortList c) throws IndexOutOfBoundsException, OutOfMemoryError {
@@ -874,67 +555,30 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return false;
         }
 
-        final int numNew = c.size();
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int numMoved = size - index;
-
-        if (elementData.length < newSize) {
-            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
-
-            if (index > 0) {
-                N.copy(elementData, 0, newData, 0, index);
-            }
-
-            N.copy(c.elementData, 0, newData, index, numNew);
-
-            if (numMoved > 0) {
-                N.copy(elementData, index, newData, index + numNew, numMoved);
-            }
-
-            elementData = newData;
-        } else {
-            if (numMoved > 0) {
-                N.copy(elementData, index, elementData, index + numNew, numMoved);
-            }
-
-            N.copy(c.elementData, 0, elementData, index, numNew);
-        }
-
-        size = newSize;
-
+        replaceRangeInternal(index, index, c.elementData, c.size);
         return true;
     }
 
     /**
-     * Appends all elements from the specified array to the end of this list, in the order they appear
-     * in the array.
+     * {@inheritDoc}
      *
-     * @param a the array containing elements to be added to this list; {@code null} is treated as empty
-     * @return {@code true} if this list changed as a result of the call; {@code false} if the array is {@code null} or empty
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * list.addAll(new short[] {2, 1});  // list is now [1, 2, 2, 1]
+     * }</pre>
      */
     @Override
     public boolean addAll(final short[] a) throws OutOfMemoryError {
-        return addAll(size(), a);
+        return addAll(size, a);
     }
 
     /**
-     * Inserts all elements from the specified array into this list, starting at the specified position.
-     * Shifts the element currently at that position (if any) and any subsequent elements to the right
-     * (increases their indices). The new elements will appear in this list in the order they appear
-     * in the array.
+     * {@inheritDoc}
      *
-     * @param index the index at which to insert the first element from the specified array
-     * @param a the array containing elements to be added to this list; {@code null} is treated as empty
-     * @return {@code true} if this list changed as a result of the call; {@code false} if the array is {@code null} or empty
-     * @throws IndexOutOfBoundsException if the index is out of range (index &lt; 0 || index &gt; size())
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * list.addAll(1, new short[] {2, 1});  // list is now [1, 2, 1, 2]
+     * }</pre>
      */
     @Override
     public boolean addAll(final int index, final short[] a) throws IndexOutOfBoundsException, OutOfMemoryError {
@@ -944,71 +588,23 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return false;
         }
 
-        final int numNew = a.length;
-        final long newSizeLong = (long) size + numNew;
-
-        if (newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int numMoved = size - index;
-
-        if (elementData.length < newSize) {
-            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
-
-            if (index > 0) {
-                N.copy(elementData, 0, newData, 0, index);
-            }
-
-            N.copy(a, 0, newData, index, numNew);
-
-            if (numMoved > 0) {
-                N.copy(elementData, index, newData, index + numNew, numMoved);
-            }
-
-            elementData = newData;
-        } else {
-            if (numMoved > 0) {
-                N.copy(elementData, index, elementData, index + numNew, numMoved);
-            }
-
-            N.copy(a, 0, elementData, index, numNew);
-        }
-
-        size = newSize;
-
+        replaceRangeInternal(index, index, a, a.length);
         return true;
     }
 
     /**
-     * @throws IndexOutOfBoundsException if {@code index} is negative or greater than the current list size
-     */
-    private void rangeCheckForAdd(final int index) throws IndexOutOfBoundsException {
-        if (index > size || index < 0) {
-            throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
-        }
-    }
-
-    /**
-     * Removes the first occurrence of the specified element from this list, if it is present.
-     * If the list does not contain the element, it is unchanged. More formally, removes the element
-     * with the lowest index i such that elementData[i] == e.
+     * Removes the first occurrence of {@code e}, if present. Use {@link #removeAt(int)}
+     * to remove an element by index.
      *
-     * <p>This method runs in linear time, as it may need to search through the entire list.</p>
-     *
-     * <p><b>Note:</b> This method removes by value. To remove by index, use {@link #removeAt(int)}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 2, (short) 3);
      * list.remove((short) 2);  // returns true; list is now [1, 2, 3] (only first occurrence removed)
      * list.remove((short) 9);  // returns false; list is unchanged
      * }</pre>
      *
-     * @param e the element to be removed from this list, if present
-     * @return {@code true} if this list contained the specified element (and it was removed);
-     *         {@code false} otherwise
+     * @param e the value to remove
+     * @return {@code true} if an occurrence was removed, {@code false} otherwise
+     * @see #removeAllOccurrences(short)
      */
     public boolean remove(final short e) {
         for (int i = 0; i < size; i++) {
@@ -1024,18 +620,17 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes all occurrences of the specified element from this list. The list is compacted after removal
-     * so that there are no gaps between elements.
+     * Removes every occurrence of {@code e}, preserving the order of the remaining elements.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 2, (short) 3, (short) 2);
      * list.removeAllOccurrences((short) 2);  // returns true; list is now [1, 3]
      * list.removeAllOccurrences((short) 9);  // returns false; list is unchanged
      * }</pre>
      *
-     * @param e the element to be removed from this list
-     * @return {@code true} if this list was modified (i.e., at least one occurrence was removed)
+     * @param e the value to remove
+     * @return {@code true} if any occurrences were removed, {@code false} otherwise
+     * @see #remove(short)
      */
     public boolean removeAllOccurrences(final short e) {
         int w = indexOf(e);
@@ -1072,12 +667,15 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes from this list all of its elements that are contained in the specified ShortList.
-     * This method compares elements by value, removing every occurrence of any value found in the
-     * specified list.
+     * {@inheritDoc}
      *
-     * @param c the ShortList containing elements to be removed from this list. If {@code null} or empty, this list remains unchanged.
-     * @return {@code true} if this list changed as a result of the call
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * list.removeAll(ShortList.of((short) 1));  // list is now [2]
+     * }</pre>
+     *
+     * @see #difference(ShortList)
+     * @see #retainAll(ShortList)
      */
     @Override
     public boolean removeAll(final ShortList c) {
@@ -1089,12 +687,15 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes from this list all of its elements that are contained in the specified array.
-     * This method compares elements by value, removing every occurrence of any value found in the
-     * specified array.
+     * {@inheritDoc}
      *
-     * @param a the array containing elements to be removed from this list. If {@code null} or empty, this list remains unchanged.
-     * @return {@code true} if this list changed as a result of the call
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * list.removeAll(new short[] {1});  // list is now [2]
+     * }</pre>
+     *
+     * @see #difference(short[])
+     * @see #retainAll(short[])
      */
     @Override
     public boolean removeAll(final short[] a) {
@@ -1106,33 +707,27 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes all elements from this list that satisfy the given predicate.
-     * Elements are tested in order from first to last, and those for which the predicate
-     * returns {@code true} are removed. The order of the remaining elements is preserved.
+     * Removes all elements that satisfy {@code p}, preserving the order of the remaining elements.
+     * The predicate runs once per element in list order before any elements are moved.
+     * If it throws, this method leaves the list unchanged.
      *
-     * <p>This is a functional programming approach to element removal, allowing complex
-     * removal logic to be expressed concisely using lambda expressions or method references.</p>
+     * <p>The predicate must not modify the list. This method allocates a temporary bitmap
+     * only when more than 64 elements follow the first match.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)1, (short)-2, (short)3, (short)-4, (short)5);
+     * ShortList list = ShortList.of((short) 1, (short) -2, (short) 3, (short) -4, (short) 5);
      * list.removeIf(s -> s < 0);   // Removes negative values
      * // list now contains: [1, 3, 5]
      * }</pre>
      *
-     * <p>The list is left unchanged if {@code p} throws: no element is moved until every
-     * {@code p.test(..)} call has returned. Nothing is allocated when no element matches.</p>
-     *
-     * @param p the predicate which returns {@code true} for elements to be removed.
-     * @return {@code true} if any elements were removed; {@code false} if the list was unchanged
-     * @throws IllegalArgumentException if {@code p} is {@code null}.
+     * @param p the predicate that selects elements to remove
+     * @return {@code true} if any elements were removed, {@code false} otherwise
+     * @throws IllegalArgumentException if {@code p} is {@code null}
+     * @see #replaceIf(ShortPredicate, short)
      */
     public boolean removeIf(final ShortPredicate p) throws IllegalArgumentException {
         N.checkArgNotNull(p, cs.p);
 
-        // Split into locate-then-compact so the list is left untouched if the predicate throws:
-        // no element is moved until every p.test(..) call has returned. Nothing is allocated
-        // unless at least one element matches, and the marker set costs one bit per element.
         int first = 0;
 
         while (first < size && !p.test(elementData[first])) {
@@ -1143,21 +738,38 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return false;
         }
 
-        // bit k of removed[] corresponds to element (first + k); bit 0 is the match just found
-        final long[] removed = new long[((size - first) >> 6) + 1];
-        removed[0] |= 1L;
-
-        for (int i = first + 1; i < size; i++) {
-            if (p.test(elementData[i])) {
-                removed[(i - first) >> 6] |= 1L << (i - first);
-            }
-        }
-
+        // The first match is already known. Only the suffix needs to be marked before compaction.
+        final int start = first + 1;
+        final int remaining = size - start;
         int w = first;
 
-        for (int i = first + 1; i < size; i++) {
-            if ((removed[(i - first) >> 6] & (1L << (i - first))) == 0) {
-                elementData[w++] = elementData[i];
+        if (remaining <= Long.SIZE) {
+            long kept = 0;
+
+            for (int i = 0; i < remaining; i++) {
+                if (!p.test(elementData[start + i])) {
+                    kept |= 1L << i;
+                }
+            }
+
+            // Visit set bits in encounter order. The write cursor stays behind every unread element.
+            while (kept != 0) {
+                elementData[w++] = elementData[start + Long.numberOfTrailingZeros(kept)];
+                kept &= kept - 1;
+            }
+        } else {
+            final long[] removed = new long[((remaining - 1) >>> 6) + 1];
+
+            for (int i = 0; i < remaining; i++) {
+                if (p.test(elementData[start + i])) {
+                    removed[i >>> 6] |= 1L << i;
+                }
+            }
+
+            for (int i = 0; i < remaining; i++) {
+                if ((removed[i >>> 6] & (1L << i)) == 0) {
+                    elementData[w++] = elementData[start + i];
+                }
             }
         }
 
@@ -1168,11 +780,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes all duplicate elements from this list, keeping only the first occurrence of each value.
-     * The relative order of unique elements is preserved. If the list is already sorted, this operation
-     * is optimized to run in linear time.
+     * {@inheritDoc}
      *
-     * @return {@code true} if any duplicates were removed, {@code false} if all elements were already unique
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 2, (short) 1, (short) 2, (short) 1);
+     * list.removeDuplicates();  // list is now [2, 1]
+     * }</pre>
      */
     @Override
     public boolean removeDuplicates() {
@@ -1206,18 +819,15 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
                 }
             }
         } else {
-            final long[] seen = new long[BOUND >>> 6];
-            seen[(elementData[0] & 0xFFFF) >>> 6] |= 1L << elementData[0];
+            // Use the smaller mask only when every original key fits the same window.
+            final Bits16 seen = new Bits16(elementData, 0, size);
+            seen.add(elementData[0]);
 
             for (int i = 1; i < size; i++) {
-                final int key = elementData[i] & 0xFFFF;
-                final long mask = 1L << key;
-
-                if ((seen[key >>> 6] & mask) == 0) {
-                    seen[key >>> 6] |= mask;
+                if (seen.add(elementData[i])) {
                     elementData[++idx] = elementData[i];
 
-                    if (idx == BOUND - 1) {
+                    if (idx == seen.capacity() - 1) {
                         break;
                     }
                 }
@@ -1235,15 +845,15 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Retains only the elements in this list that are contained in the specified ShortList.
-     * In other words, removes from this list all of its elements that are not contained in the
-     * specified list. Elements are compared by value.
+     * {@inheritDoc}
      *
-     * <p>If the specified list is {@code null} or empty, all elements are removed from this list.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * list.retainAll(ShortList.of((short) 1));  // list is now [1, 1]
+     * }</pre>
      *
-     * @param c the ShortList containing elements to be retained in this list.
-     *          If {@code null} or empty, all elements of this list are removed
-     * @return {@code true} if this list changed as a result of the call
+     * @see #intersection(ShortList)
+     * @see #removeAll(ShortList)
      */
     @Override
     public boolean retainAll(final ShortList c) {
@@ -1257,15 +867,15 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Retains only the elements in this list that are contained in the specified array.
-     * In other words, removes from this list all of its elements that are not contained in the
-     * specified array. Elements are compared by value.
+     * {@inheritDoc}
      *
-     * <p>If the specified array is {@code null} or empty, all elements are removed from this list.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * list.retainAll(new short[] {1});  // list is now [1, 1]
+     * }</pre>
      *
-     * @param a the array containing elements to be retained in this list.
-     *          If {@code null} or empty, all elements of this list are removed
-     * @return {@code true} if this list changed as a result of the call
+     * @see #intersection(short[])
+     * @see #removeAll(short[])
      */
     @Override
     public boolean retainAll(final short[] a) {
@@ -1278,11 +888,18 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         return retainAll(ShortList.of(a));
     }
 
+    // Check whether the shorter list is a prefix of the longer one. Two views of
+    // the same array always qualify because both start at index zero.
+    private boolean prefixMatches(final ShortList other) {
+        final int length = Math.min(size, other.size);
+        return elementData == other.elementData || Arrays.equals(elementData, 0, length, other.elementData, 0, length);
+    }
+
     /**
-     * Performs a batch removal operation based on the specified collection and complement flag.
+     * Filters this list in place using membership in {@code c}, preserving the order of the retained elements.
      *
-     * @param c the collection of elements to check against
-     * @param complement if {@code true}, retain elements in c; if {@code false}, remove elements in c
+     * @param c the list of values to test for membership
+     * @param complement {@code true} to keep matches, {@code false} to remove matches
      * @return the number of elements removed
      */
     private int batchRemove(final ShortList c, final boolean complement) {
@@ -1290,7 +907,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return 0;
         }
 
-        if (this == c) {
+        if (size <= c.size && prefixMatches(c)) {
             if (complement) {
                 return 0;
             }
@@ -1309,10 +926,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             // Every element of this list is probed, so the bit set also pays off for a small c once this list is large.
             if (c.size() > BIT_SET_THRESHOLD || size > 4 * BIT_SET_THRESHOLD) {
                 // Built completely before compaction starts, like the hash set below.
-                final long[] bits = presenceBits(c);
+                final Bits16 bits = c.presenceBits(this);
 
                 for (int i = 0; i < size; i++) {
-                    if (isPresent(bits, elementData[i]) == complement) {
+                    if (bits.contains(elementData[i]) == complement) {
                         elementData[w++] = elementData[i];
                     }
                 }
@@ -1349,12 +966,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes and returns the element at the specified index.
+     * Removes and returns the element at {@code index}, shifting subsequent elements
+     * one position to the left. Use {@link #remove(short)} to remove an element by value.
      *
-     * <p>This is the preferred index-based removal method.
-     * Unlike {@link #remove(short)}, this method removes by index, not by value.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * short removed = list.removeAt(1);  // returns 20; list is now [10, 30]
@@ -1362,12 +976,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.removeAt(5);                  // throws IndexOutOfBoundsException (index >= size)
      * }</pre>
      *
-     * <p><b>Note:</b> this single-index form returns the removed {@code short} value; the multi-index
-     * {@link #removeAllAt(int...)} form removes several elements in place and returns {@code void}.</p>
-     *
      * @param index the index of the element to remove
      * @return the removed element
-     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index >= size()})
+     * @throws IndexOutOfBoundsException if {@code index < 0 || index >= size()}
      * @see #removeAllAt(int...)
      */
     public short removeAt(final int index) throws IndexOutOfBoundsException {
@@ -1381,14 +992,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes all elements at the specified indices from this list. The indices array may contain
-     * duplicates and does not need to be sorted. Elements are removed efficiently in a single pass.
+     * {@inheritDoc}
      *
-     * <p><b>Note:</b> this multi-index form removes several elements in place and returns {@code void}; the
-     * single-index {@link #removeAt(int)} form returns the removed {@code short} value.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.removeAllAt(3, 1, 1);  // list is now [1, 3]
+     * }</pre>
      *
-     * @param indices the indices of elements to be removed; may be empty or {@code null} (no-op), may contain duplicates
-     * @throws IndexOutOfBoundsException if any index is out of range ({@code index < 0 || index >= size()})
      * @see #removeAt(int)
      */
     @Override
@@ -1403,14 +1013,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes from this list all elements whose index is between fromIndex (inclusive) and toIndex (exclusive).
-     * Shifts any subsequent elements to the left (reduces their index). If fromIndex equals toIndex,
-     * no elements are removed.
+     * {@inheritDoc}
      *
-     * @param fromIndex the index of the first element to be removed (inclusive)
-     * @param toIndex the index after the last element to be removed (exclusive)
-     * @throws IndexOutOfBoundsException if fromIndex or toIndex is out of range
-     *         (fromIndex &lt; 0 || toIndex &gt; size() || fromIndex &gt; toIndex)
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.removeRange(1, 3);  // list is now [1, 4]
+     * }</pre>
      */
     @Override
     public void removeRange(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -1433,24 +1041,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Moves a range of elements within this list to a new position.
-     * The elements from fromIndex (inclusive) to toIndex (exclusive) are moved
-     * so that the element originally at fromIndex will be at newPositionAfterMove.
-     * Other elements are shifted as necessary to accommodate the move.
+     * {@inheritDoc}
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short) 0, (short) 1, (short) 2, (short) 3, (short) 4, (short) 5);
-     * list.moveRange(1, 3, 3);   // Moves elements [1, 2] to position starting at index 3
-     * // Result: [0, 3, 4, 1, 2, 5]
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.moveRange(0, 2, 2);  // list is now [3, 4, 1, 2]
      * }</pre>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to be moved
-     * @param toIndex the ending index (exclusive) of the range to be moved
-     * @param newPositionAfterMove the index where the first element of the range
-     *        should be positioned after the move; must be &gt;= 0 and &lt;= {@code size() - lengthOfRange}
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()},
-     *         or if {@code newPositionAfterMove < 0} or {@code newPositionAfterMove > size() - (toIndex - fromIndex)}
      */
     @Override
     public void moveRange(final int fromIndex, final int toIndex, final int newPositionAfterMove) throws IndexOutOfBoundsException {
@@ -1460,144 +1056,79 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Replaces a range of elements in this list with the elements from the specified ShortList.
-     * The range to be replaced is [fromIndex, toIndex). If the replacement list has a different
-     * size than the range being replaced, the list will be resized accordingly.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index (inclusive) of the range to be replaced
-     * @param toIndex the ending index (exclusive) of the range to be replaced
-     * @param replacement the ShortList whose elements will replace the specified range; {@code null} or empty removes the range
-     * @throws IndexOutOfBoundsException if fromIndex or toIndex is out of range
-     *         (fromIndex &lt; 0 || toIndex &gt; size() || fromIndex &gt; toIndex)
-     * @throws OutOfMemoryError if the resulting size would exceed the maximum supported array size
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.replaceRange(1, 3, ShortList.of((short) 1));  // list is now [1, 1, 4]
+     * }</pre>
      */
     @Override
     public void replaceRange(final int fromIndex, final int toIndex, final ShortList replacement) throws IndexOutOfBoundsException, OutOfMemoryError {
-        N.checkFromToIndex(fromIndex, toIndex, size());
-
         if (N.isEmpty(replacement)) {
             removeRange(fromIndex, toIndex);
             return;
         }
 
-        final int size = this.size;//NOSONAR
-        // Use long arithmetic to prevent integer overflow
-        final long newSizeLong = (long) size - (long) (toIndex - fromIndex) + replacement.size();
-
-        if (newSizeLong < 0 || newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
-        }
-
-        final int newSize = (int) newSizeLong;
-        final int repLen = replacement.size();
-
-        if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
-            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
-
-            if (fromIndex > 0) {
-                N.copy(elementData, 0, newData, 0, fromIndex);
-            }
-
-            N.copy(replacement.elementData, 0, newData, fromIndex, repLen);
-
-            if (toIndex < size) {
-                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
-            }
-
-            elementData = newData;
-        } else {
-            if (toIndex - fromIndex != repLen && toIndex != size) {
-                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
-            }
-
-            N.copy(replacement.elementData, 0, elementData, fromIndex, repLen);
-
-            if (newSize < size) {
-                N.fill(elementData, newSize, size, (short) 0);
-            }
-        }
-
-        this.size = newSize;
+        checkFromToIndex(fromIndex, toIndex);
+        replaceRangeInternal(fromIndex, toIndex, replacement.elementData, replacement.size);
     }
 
     /**
-     * Replaces a range of elements in this list with the elements from the specified array.
-     * The range to be replaced is [fromIndex, toIndex). If the replacement array has a different
-     * size than the range being replaced, the list will be resized accordingly.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index (inclusive) of the range to be replaced
-     * @param toIndex the ending index (exclusive) of the range to be replaced
-     * @param replacement the array whose elements will replace the specified range. Can be empty or {@code null}.
-     * @throws IndexOutOfBoundsException if fromIndex or toIndex is out of range
-     *         (fromIndex &lt; 0 || toIndex &gt; size() || fromIndex &gt; toIndex)
-     * @throws OutOfMemoryError if the resulting size would exceed the maximum supported array size
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.replaceRange(1, 3, new short[] {1});  // list is now [1, 1, 4]
+     * }</pre>
      */
     @Override
     public void replaceRange(final int fromIndex, final int toIndex, final short[] replacement) throws IndexOutOfBoundsException, OutOfMemoryError {
-        N.checkFromToIndex(fromIndex, toIndex, size());
-
         if (N.isEmpty(replacement)) {
             removeRange(fromIndex, toIndex);
             return;
         }
 
-        final int size = this.size;//NOSONAR
-        // Use long arithmetic to prevent integer overflow
-        final long newSizeLong = (long) size - (long) (toIndex - fromIndex) + replacement.length;
+        checkFromToIndex(fromIndex, toIndex);
+        replaceRangeInternal(fromIndex, toIndex, replacement, replacement.length);
+    }
 
-        if (newSizeLong < 0 || newSizeLong > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+    private void replaceRangeInternal(final int fromIndex, final int toIndex, final short[] replacement, final int replacementSize) {
+        final int newSize = checkedCapacity((long) size - (toIndex - fromIndex) + replacementSize);
+        final short[] dest = newSize > elementData.length ? new short[calNewCapacity(newSize, elementData.length)] : elementData;
+
+        if (dest != elementData && fromIndex > 0) {
+            System.arraycopy(elementData, 0, dest, 0, fromIndex);
         }
 
-        final int newSize = (int) newSizeLong;
-        final int repLen = replacement.length;
-
-        if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
-            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
-
-            if (fromIndex > 0) {
-                N.copy(elementData, 0, newData, 0, fromIndex);
-            }
-
-            N.copy(replacement, 0, newData, fromIndex, repLen);
-
-            if (toIndex < size) {
-                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
-            }
-
-            elementData = newData;
-        } else {
-            if (toIndex - fromIndex != repLen && toIndex != size) {
-                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
-            }
-
-            N.copy(replacement, 0, elementData, fromIndex, repLen);
-
-            if (newSize < size) {
-                N.fill(elementData, newSize, size, (short) 0);
-            }
+        // Move the suffix first. Its destination starts beyond the replacement's source prefix
+        // even for a self-insertion or another list sharing this array.
+        if (toIndex < size && (dest != elementData || newSize != size)) {
+            System.arraycopy(elementData, toIndex, dest, fromIndex + replacementSize, size - toIndex);
         }
 
-        this.size = newSize;
+        System.arraycopy(replacement, 0, dest, fromIndex, replacementSize);
+
+        if (newSize < size) {
+            N.fill(dest, newSize, size, (short) 0);
+        }
+
+        elementData = dest;
+        size = newSize;
     }
 
     /**
-     * Replaces all occurrences of {@code oldVal} in this list with {@code newVal}.
-     * Equality is tested by {@code ==} (primitive equality).
+     * Replaces every occurrence of {@code oldVal} with {@code newVal}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1, (short) 3);
      * int count = list.replaceAll((short) 1, (short) 9);  // returns 2; list is now [9, 2, 9, 3]
      * list.replaceAll((short) 7, (short) 0);              // returns 0; list is unchanged
      * }</pre>
      *
-     * @param oldVal the value to be replaced
+     * @param oldVal the value to find
      * @param newVal the replacement value
-     * @return the number of elements replaced; {@code 0} if no element matched
-     * @see #replaceAll(ShortUnaryOperator)
+     * @return the number of matches, even if the old and new values compare equal
      * @see #replaceIf(ShortPredicate, short)
      */
     public int replaceAll(final short oldVal, final short newVal) {
@@ -1623,20 +1154,17 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Replaces each element of this list with the result of applying the specified operator to that element.
-     * The operator is applied to each element in order from first to last.
+     * Replaces each element with the result of applying {@code operator} to it in list order.
+     * If the operator throws, earlier replacements remain in the list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3);
      * list.replaceAll(e -> (short) (e * 2));  // list is now [2, 4, 6]
      * list.replaceAll(e -> (short) (e + 1));  // list is now [3, 5, 7]
      * }</pre>
      *
-     * @param operator the operator to apply to each element
-     * @throws IllegalArgumentException if {@code operator} is {@code null}.
-     * @see #replaceAll(short, short)
-     * @see #replaceIf(ShortPredicate, short)
+     * @param operator the function applied to each element
+     * @throws IllegalArgumentException if {@code operator} is {@code null}
      */
     public void replaceAll(final ShortUnaryOperator operator) throws IllegalArgumentException {
         N.checkArgNotNull(operator, cs.operator);
@@ -1647,22 +1175,23 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Replaces all elements that satisfy the given predicate with the specified new value.
-     * Elements are tested in order from first to last.
+     * Replaces each element that satisfies {@code predicate} with {@code newValue}.
+     * Elements are tested and replaced in list order. If the predicate throws, earlier
+     * replacements remain in the list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) -2, (short) 3, (short) -4);
      * boolean changed = list.replaceIf(e -> e < 0, (short) 0);  // returns true; list is now [1, 0, 3, 0]
      * list.replaceIf(e -> e > 100, (short) 0);                  // returns false; list is unchanged
      * }</pre>
      *
-     * @param predicate the predicate to test each element
-     * @param newValue the value to replace matching elements with
-     * @return {@code true} if any elements were replaced; {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate that selects elements to replace
+     * @param newValue the replacement value
+     * @return {@code true} if any element matched, even if its value was already {@code newValue},
+     *         {@code false} otherwise
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @see #removeIf(ShortPredicate)
      * @see #replaceAll(short, short)
-     * @see #replaceAll(ShortUnaryOperator)
      */
     public boolean replaceIf(final ShortPredicate predicate, final short newValue) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -1681,26 +1210,25 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Replaces all elements in this list with the specified value. The size of the list is unchanged.
+     * Replaces every element in this list with {@code value} without changing the size.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3);
      * list.fill((short) 0);  // list is now [0, 0, 0]
      * list.size();           // returns 3 (size is unchanged)
      * }</pre>
      *
-     * @param value the value to be stored in all elements of the list
+     * @param value the value to store
+     * @see #fill(int, int, short)
      */
     public void fill(final short value) {
         fill(0, size(), value);
     }
 
     /**
-     * Replaces all elements in the specified range with the specified value. The range to be filled
-     * extends from index fromIndex (inclusive) to index toIndex (exclusive).
+     * Replaces every element in {@code [fromIndex, toIndex)} with {@code value}.
+     * Elements outside the range are unchanged.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4, (short) 5);
      * list.fill(1, 4, (short) 0);  // list is now [1, 0, 0, 0, 5]
@@ -1708,11 +1236,11 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.fill(0, 6, (short) 7);  // throws IndexOutOfBoundsException (toIndex > size())
      * }</pre>
      *
-     * @param fromIndex the index of the first element (inclusive) to be filled with the specified value
-     * @param toIndex the index after the last element (exclusive) to be filled with the specified value
-     * @param value the value to be stored in all elements of the specified range
-     * @throws IndexOutOfBoundsException if fromIndex or toIndex is out of range
-     *         (fromIndex &lt; 0 || toIndex &gt; size() || fromIndex &gt; toIndex)
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @param value the value to store
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #fill(short)
      */
     public void fill(final int fromIndex, final int toIndex, final short value) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -1721,13 +1249,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns {@code true} if this list contains the specified element.
-     * More formally, returns {@code true} if and only if this list contains
-     * at least one element {@code e} such that {@code e == valueToFind}.
+     * Returns {@code true} if this list contains {@code valueToFind}.
      *
-     * <p>This method performs a linear search through the list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3);
      * list.contains((short) 2);             // returns true
@@ -1735,60 +1258,57 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * new ShortList().contains((short) 1);  // returns false (empty list)
      * }</pre>
      *
-     * @param valueToFind the element whose presence in this list is to be tested
-     * @return {@code true} if this list contains the specified element, {@code false} otherwise
+     * @param valueToFind the value to search for
+     * @return {@code true} if the value occurs at least once, {@code false} otherwise
+     * @see #indexOf(short)
      */
     public boolean contains(final short valueToFind) {
         return indexOf(valueToFind) >= 0;
     }
 
     /**
-     * Returns {@code true} if this list contains any of the elements in the specified ShortList.
-     * The operation returns as soon as any match is found.
+     * {@inheritDoc}
      *
-     * @param c the ShortList to be checked for containment in this list.
-     *          If {@code null} or empty, {@code false} is returned
-     * @return {@code true} if this list contains any element from the specified list
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 1);
+     * list.containsAny(ShortList.of((short) 2, (short) 1));  // true
+     * }</pre>
+     *
+     * @see #disjoint(ShortList)
      */
     @Override
     public boolean containsAny(final ShortList c) {
-        if (isEmpty() || N.isEmpty(c)) {
-            return false;
-        }
-
         return !disjoint(c);
     }
 
     /**
-     * Returns {@code true} if this list contains any of the elements in the specified array.
-     * The operation returns as soon as any match is found.
+     * {@inheritDoc}
      *
-     * @param a the array to be checked for containment in this list.
-     *          If {@code null} or empty, {@code false} is returned
-     * @return {@code true} if this list contains any element from the specified array
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 1);
+     * list.containsAny(new short[] {2, 1});  // true
+     * }</pre>
+     *
+     * @see #disjoint(short[])
      */
     @Override
     public boolean containsAny(final short[] a) {
-        if (isEmpty() || N.isEmpty(a)) {
-            return false;
-        }
-
         return !disjoint(a);
     }
 
     /**
-     * Returns {@code true} if this list contains at least one occurrence of every distinct value
-     * present in the specified ShortList. Duplicate values in {@code c} do not require additional
-     * occurrences in this list; only value presence is checked.
+     * {@inheritDoc}
      *
-     * @param c the ShortList whose distinct values must all be present in this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list contains every distinct element of the specified list
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * list.containsAll(ShortList.of((short) 1, (short) 1));  // true
+     * }</pre>
+     *
+     * @see #containsAny(ShortList)
      */
     @Override
     public boolean containsAll(final ShortList c) {
-        // review 2026-11-26 nit I5e: c == this is trivially true, as in IntList/LongList/CharList (no scan).
-        if (N.isEmpty(c) || c == this) {
+        if (N.isEmpty(c) || (size >= c.size && prefixMatches(c))) {
             return true;
         } else if (isEmpty()) {
             return false;
@@ -1797,16 +1317,14 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         if (needToSet(size(), c.size())) {
             // Match batchRemove/disjoint and CharList.containsAll: also use the unboxed presence bit set when the probed side is large.
             if (size > BIT_SET_THRESHOLD || c.size() > 4 * BIT_SET_THRESHOLD) {
-                final long[] bits = presenceBits(this);
+                final Bits16 bits = presenceBits(c);
 
                 for (int i = 0, len = c.size(); i < len; i++) {
-                    if (!isPresent(bits, c.elementData[i])) {
+                    if (!bits.contains(c.elementData[i])) {
                         return false;
                     }
                 }
             } else {
-                // review 2026-11-26 nit I5e: an unboxed int key set, as IntList uses, instead of this.toSet(), which
-                // boxed every element into a HashSet<Short>; membership by value is the same.
                 final N.IntKeySet set = new N.IntKeySet(size);
 
                 for (int i = 0; i < size; i++) {
@@ -1831,13 +1349,14 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns {@code true} if this list contains at least one occurrence of every distinct value
-     * present in the specified array. Duplicate values in {@code a} do not require additional
-     * occurrences in this list; only value presence is checked.
+     * {@inheritDoc}
      *
-     * @param a the array whose distinct values must all be present in this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list contains every distinct element of the specified array
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * list.containsAll(new short[] {1, 1});  // true
+     * }</pre>
+     *
+     * @see #containsAny(short[])
      */
     @Override
     public boolean containsAll(final short[] a) {
@@ -1851,12 +1370,14 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns {@code true} if this list has no elements in common with the specified ShortList.
-     * Two lists are disjoint if they share no common elements.
+     * {@inheritDoc}
      *
-     * @param c the ShortList to be checked for disjointness with this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list has no elements in common with the specified list
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 1);
+     * list.disjoint(ShortList.of((short) 2));  // true
+     * }</pre>
+     *
+     * @see #containsAny(ShortList)
      */
     @Override
     public boolean disjoint(final ShortList c) {
@@ -1864,7 +1385,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return true;
         }
 
-        if (c == this) {
+        if (elementData[0] == c.elementData[0]) {
             return false;
         }
 
@@ -1876,10 +1397,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             // IntKeySet hash-set path below for every element of the large list. Like removeAll/retainAll, also take the
             // primitive bit set once the probed side is large; the result is the same on either path.
             if (smaller.size > BIT_SET_THRESHOLD || larger.size > 4 * BIT_SET_THRESHOLD) {
-                final long[] bits = presenceBits(smaller);
+                final Bits16 bits = smaller.presenceBits(larger);
 
                 for (int i = 0, len = larger.size; i < len; i++) {
-                    if (isPresent(bits, larger.elementData[i])) {
+                    if (bits.contains(larger.elementData[i])) {
                         return false;
                     }
                 }
@@ -1908,12 +1429,14 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns {@code true} if this list has no elements in common with the specified array.
-     * This list and the array are disjoint if they share no common elements.
+     * {@inheritDoc}
      *
-     * @param b the array to be checked for disjointness with this list.
-     *          If {@code null} or empty, {@code true} is returned (vacuously)
-     * @return {@code true} if this list has no elements in common with the specified array
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 1);
+     * list.disjoint(new short[] {2});  // true
+     * }</pre>
+     *
+     * @see #containsAny(short[])
      */
     @Override
     public boolean disjoint(final short[] b) {
@@ -1925,27 +1448,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns a new list containing elements that are present in both this list and the specified list.
-     * For elements that appear multiple times, the intersection contains the minimum number of occurrences
-     * present in both lists. The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list1 = ShortList.of((short)0, (short)1, (short)2, (short)2, (short)3);
-     * ShortList list2 = ShortList.of((short)1, (short)2, (short)2, (short)4);
-     * ShortList result = list1.intersection(list2);   // result will be [(short)1, (short)2, (short)2]
-     * // One occurrence of '1' (minimum count in both lists) and two occurrences of '2'
-     *
-     * ShortList list3 = ShortList.of((short)5, (short)5, (short)6);
-     * ShortList list4 = ShortList.of((short)5, (short)7);
-     * ShortList result2 = list3.intersection(list4);   // result will be [(short)5]
-     * // One occurrence of '5' (minimum count in both lists)
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * ShortList result = list.intersection(ShortList.of((short) 2, (short) 1));  // [1, 2]
      * }</pre>
      *
-     * @param b the list to find common elements with this list
-     * @return a new ShortList containing elements present in both this list and the specified list,
-     *         considering the minimum number of occurrences in either list.
-     *         Returns an empty list if the specified list is {@code null} or empty, or if this list is empty.
      * @see #intersection(short[])
      * @see #difference(ShortList)
      * @see #symmetricDifference(ShortList)
@@ -1953,31 +1462,27 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      */
     @Override
     public ShortList intersection(final ShortList b) {
-        if (isEmpty()) {
+        if (isEmpty() || N.isEmpty(b)) {
             return new ShortList();
         }
 
-        if (N.isEmpty(b)) {
-            return new ShortList();
+        if (prefixMatches(b)) {
+            return copy(0, Math.min(size, b.size));
         }
 
-        if (b == this) {
-            return copy();
+        if (size < b.size / 4) {
+            return selectOccurrences(b, true);
         }
 
-        final ShortList result = new ShortList(N.min(9, size(), b.size()));
+        final Counts16 counts = b.countOccurrences(0, b.size, size);
+        int remaining = b.size;
+        final ShortList result = new ShortList(N.min(9, size, b.size));
 
-        if (b.size() > COUNT_TABLE_THRESHOLD || size() > PROBED_COUNT_TABLE_THRESHOLD) {
-            return intersectionByCountTable(b, result);
-        }
-
-        final Multiset<Short> bOccurrences = b.toMultiset();
-
-        for (int i = 0, len = size(); i < len; i++) {
-            if (bOccurrences.remove(elementData[i])) {
+        for (int i = 0; i < size; i++) {
+            if (counts.take(elementData[i])) {
                 result.add(elementData[i]);
 
-                if (bOccurrences.isEmpty()) {
+                if (--remaining == 0) {
                     break;
                 }
             }
@@ -1987,27 +1492,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns a new list containing elements that are present in both this list and the specified array.
-     * For elements that appear multiple times, the intersection contains the minimum number of occurrences
-     * present in both sources. The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list1 = ShortList.of((short)0, (short)1, (short)2, (short)2, (short)3);
-     * short[] array = new short[] {(short)1, (short)2, (short)2, (short)4};
-     * ShortList result = list1.intersection(array);   // result will be [(short)1, (short)2, (short)2]
-     * // One occurrence of '1' (minimum count in both sources) and two occurrences of '2'
-     *
-     * ShortList list2 = ShortList.of((short)5, (short)5, (short)6);
-     * short[] array2 = new short[] {(short)5, (short)7};
-     * ShortList result2 = list2.intersection(array2);   // result will be [(short)5]
-     * // One occurrence of '5' (minimum count in both sources)
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * ShortList result = list.intersection(new short[] {2, 1});  // [1, 2]
      * }</pre>
      *
-     * @param b the array to find common elements with this list
-     * @return a new ShortList containing elements present in both this list and the specified array,
-     *         considering the minimum number of occurrences in either source.
-     *         Returns an empty list if the array is {@code null} or empty.
      * @see #intersection(ShortList)
      * @see #difference(short[])
      * @see #symmetricDifference(short[])
@@ -2027,98 +1518,34 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns a new list containing the elements that are in this list but not in the specified list.
-     * If an element appears multiple times, the difference considers the count of occurrences -
-     * only the excess occurrences remain in the result. The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list1 = ShortList.of((short)1, (short)1, (short)2, (short)3);
-     * ShortList list2 = ShortList.of((short)1, (short)4);
-     * ShortList result = list1.difference(list2);   // result will be [(short)1, (short)2, (short)3]
-     * // One '1' remains because list1 has two occurrences and list2 has one
-     *
-     * ShortList list3 = ShortList.of((short)5, (short)6);
-     * ShortList list4 = ShortList.of((short)5, (short)5, (short)6);
-     * ShortList result2 = list3.difference(list4);   // result will be [] (empty)
-     * // No elements remain because list4 has at least as many occurrences of each value as list3
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * ShortList result = list.difference(ShortList.of((short) 1));  // [2, 1]
      * }</pre>
      *
-     * @param b the list to compare against this list
-     * @return a new ShortList containing the elements that are present in this list but not in the specified list,
-     *         considering the number of occurrences.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty.
      * @see #difference(short[])
-     * @see #symmetricDifference(ShortList)
      * @see #intersection(ShortList)
+     * @see #symmetricDifference(ShortList)
      * @see N#difference(short[], short[])
      */
     @Override
     public ShortList difference(final ShortList b) {
-        if (isEmpty()) {
-            return new ShortList();
-        }
-
-        if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
-        }
-
-        if (b == this) {
-            return new ShortList();
-        }
-
-        final ShortList result = new ShortList(N.min(size(), N.max(9, size() - b.size())));
-
-        if (b.size() > COUNT_TABLE_THRESHOLD || size() > PROBED_COUNT_TABLE_THRESHOLD) {
-            return differenceByCountTable(b, result);
-        }
-
-        final Multiset<Short> bOccurrences = b.toMultiset();
-
-        for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                result.add(elementData[i]);
-            } else if (bOccurrences.isEmpty()) {
-                final int tailLen = len - i - 1;
-
-                if (tailLen > 0) {
-                    result.ensureCapacity(result.size + tailLen);
-                    N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
-                    result.size += tailLen;
-                }
-
-                break;
-            }
-        }
-
-        return result;
+        return difference(b, false);
     }
 
     /**
-     * Returns a new list containing the elements that are in this list but not in the specified array.
-     * If an element appears multiple times, the difference considers the count of occurrences -
-     * only the excess occurrences remain in the result. The order of elements from this list is preserved.
+     * {@inheritDoc}
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list1 = ShortList.of((short)1, (short)1, (short)2, (short)3);
-     * short[] array = new short[] {(short)1, (short)4};
-     * ShortList result = list1.difference(array);   // result will be [(short)1, (short)2, (short)3]
-     * // One '1' remains because list1 has two occurrences and array has one
-     *
-     * ShortList list2 = ShortList.of((short)5, (short)6);
-     * short[] array2 = new short[] {(short)5, (short)5, (short)6};
-     * ShortList result2 = list2.difference(array2);   // result will be [] (empty)
-     * // No elements remain because array2 has at least as many occurrences of each value as list2
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * ShortList result = list.difference(new short[] {1});  // [2, 1]
      * }</pre>
      *
-     * @param b the array to compare against this list
-     * @return a new ShortList containing the elements that are present in this list but not in the specified array,
-     *         considering the number of occurrences.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty.
      * @see #difference(ShortList)
-     * @see #symmetricDifference(short[])
      * @see #intersection(short[])
+     * @see #symmetricDifference(short[])
      * @see N#difference(short[], short[])
      */
     @Override
@@ -2128,95 +1555,108 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         }
 
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         }
 
         return difference(of(b));
     }
 
     /**
-     * Returns a new ShortList containing the multiset symmetric difference of this list and the specified list.
-     * Each value appears as many times as the absolute difference between its two occurrence counts.
-     * For elements that appear multiple times, the symmetric difference contains occurrences that remain
-     * after removing the minimum number of shared occurrences from both sources.
+     * {@inheritDoc}
      *
-     * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list1 = ShortList.of((short)1, (short)1, (short)2, (short)3);
-     * ShortList list2 = ShortList.of((short)1, (short)2, (short)2, (short)4);
-     * ShortList result = list1.symmetricDifference(list2);
-     * // result will contain: [(short)1, (short)3, (short)2, (short)4]
-     * // Elements explanation:
-     * // - (short)1 appears twice in list1 and once in list2, so one occurrence remains
-     * // - (short)3 appears only in list1, so it remains
-     * // - (short)2 appears once in list1 and twice in list2, so one occurrence remains
-     * // - (short)4 appears only in list2, so it remains
+     * ShortList list = ShortList.of((short) 1);
+     * ShortList result = list.symmetricDifference(ShortList.of((short) 1, (short) 2, (short) 1));  // [1, 2]
      * }</pre>
      *
-     * <p><b>Ordering of the second operand's contributions.</b> Occurrences of equal values are
-     * interchangeable, so when a value survives {@code n} times, those {@code n} occurrences are taken from
-     * that value's <i>earliest</i> positions in the second operand and emitted in index order. This appended
-     * portion is a subsequence of the second operand by value, but the complete result is not necessarily equal to
-     * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code ShortList.of((short) 2).symmetricDifference(ShortList.of((short) 2, (short) 1, (short) 2))}
-     * returns {@code [2, 1]}, whereas concatenating the two differences would give {@code [1, 2]};
-     * both contain the same elements.</p>
-     *
-     * @param b the list to compare with this list for symmetric difference
-     * @return a new ShortList containing the unmatched occurrences from this list and the specified list.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
-     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
+     * @throws OutOfMemoryError {@inheritDoc}
      * @see #symmetricDifference(short[])
-     * @see #difference(ShortList)
      * @see #intersection(ShortList)
+     * @see #difference(ShortList)
      * @see N#symmetricDifference(short[], short[])
      */
     @Override
     public ShortList symmetricDifference(final ShortList b) {
+        return difference(b, true);
+    }
+
+    private ShortList difference(final ShortList b, final boolean symmetric) {
         if (N.isEmpty(b)) {
-            return this.copy();
-        } else if (isEmpty()) {
-            return b.copy();
-        } else if (b == this) {
-            return new ShortList();
+            return copy();
         }
 
-        final ShortList result = new ShortList(N.max(9, Math.abs(size() - b.size())));
-
-        if (b.size() > COUNT_TABLE_THRESHOLD || size() > PROBED_COUNT_TABLE_THRESHOLD) {
-            return symmetricDifferenceByCountTable(b, result);
+        if (isEmpty()) {
+            return symmetric ? b.copy() : new ShortList();
         }
 
-        final Multiset<Short> bOccurrences = b.toMultiset();
+        // On the right, unmatched copies come from the earliest positions, so a
+        // longer right operand with duplicates cannot simply contribute its tail.
+        if ((!symmetric || size >= b.size) && prefixMatches(b)) {
+            return size <= b.size ? new ShortList() : copy(b.size, size);
+        }
 
-        for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                result.add(elementData[i]);
-            } else if (bOccurrences.isEmpty()) {
-                final int tailLen = len - i - 1;
+        if (!symmetric && size < b.size / 4) {
+            return selectOccurrences(b, false);
+        }
 
-                if (tailLen > 0) {
-                    result.ensureCapacity(result.size + tailLen);
-                    N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
-                    result.size += tailLen;
-                }
+        final Counts16 counts = b.countOccurrences(0, b.size, size);
+        int first = 0;
 
-                return result;
+        while (first < size && !counts.take(elementData[first])) {
+            first++;
+        }
+
+        // A disjoint pair can be copied in bulk, with no speculative result growth.
+        if (first == size) {
+            if (!symmetric) {
+                return copy();
+            }
+
+            final ShortList result = new ShortList(checkedCapacity((long) size + b.size));
+            result.addAll(this);
+            result.addAll(b);
+            return result;
+        }
+
+        int remaining = b.size - 1;
+        final ShortList result = new ShortList(initialDifferenceCapacity(first, b.size));
+        System.arraycopy(elementData, 0, result.elementData, 0, first);
+        result.size = first;
+        int next = first + 1;
+
+        while (remaining > 0 && next < size) {
+            final short value = elementData[next++];
+
+            if (counts.take(value)) {
+                remaining--;
+            } else {
+                result.add(value);
             }
         }
 
-        if (!bOccurrences.isEmpty()) {
-            for (int i = 0, len = b.size(); i < len; i++) {
-                if (bOccurrences.remove(b.elementData[i])) {
-                    result.add(b.elementData[i]);
+        if (next < size) {
+            final int tail = size - next;
+            result.ensureCapacity(result.size + tail);
+            System.arraycopy(elementData, next, result.elementData, result.size, tail);
+            result.size += tail;
+        }
 
-                    if (bOccurrences.isEmpty()) {
-                        break;
-                    }
+        if (symmetric && remaining > 0) {
+            result.ensureCapacity(checkedCapacity((long) result.size + remaining));
+            int cancelled = b.size - remaining;
+
+            // Emit the earliest surviving copies. Once all cancellations are accounted
+            // for, the entire remaining suffix survives in its original order.
+            for (int i = 0; remaining > 0; i++) {
+                final short value = b.elementData[i];
+
+                if (counts.take(value)) {
+                    result.elementData[result.size++] = value;
+                    remaining--;
+                } else if (--cancelled == 0) {
+                    System.arraycopy(b.elementData, i + 1, result.elementData, result.size, remaining);
+                    result.size += remaining;
+                    break;
                 }
             }
         }
@@ -2224,62 +1664,97 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         return result;
     }
 
+    // On a much smaller receiver, count only its values. Matches consume the earliest
+    // occurrences, so the counts left over belong to the last ones. Fill from the end.
+    private ShortList selectOccurrences(final ShortList b, final boolean keepMatches) {
+        final Counts16 counts = countOccurrences(0, size, b.size);
+        int unmatched = size;
+
+        for (int i = 0; i < b.size; i++) {
+            if (counts.take(b.elementData[i]) && --unmatched == 0) {
+                return keepMatches ? copy() : new ShortList();
+            }
+        }
+
+        if (unmatched == size) {
+            return keepMatches ? new ShortList() : copy();
+        }
+
+        final short[] result = new short[keepMatches ? size - unmatched : unmatched];
+
+        for (int i = size, write = result.length; write > 0;) {
+            final short value = elementData[--i];
+
+            if (counts.take(value) != keepMatches) {
+                result[--write] = value;
+            }
+        }
+
+        return of(result);
+    }
+
+    private Counts16 countOccurrences(final int fromIndex, final int toIndex, final int probes) {
+        final short[] values = elementData;
+        final int length = toIndex - fromIndex;
+        int min = values[fromIndex];
+        int max = min;
+
+        // If the ends already span most of the domain, skip the range scan.
+        if (length > Counts16.BATCH_THRESHOLD && Math.abs(min - values[toIndex - 1]) >= BOUND / 2) {
+            min = Short.MIN_VALUE;
+            max = Short.MAX_VALUE;
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                final int value = values[i];
+
+                if (value < min) {
+                    min = value;
+                } else if (value > max) {
+                    max = value;
+                }
+            }
+        }
+
+        final boolean wraps = max - min > BOUND - Bits16.WINDOW && Bits16.fits(values, fromIndex, toIndex, min - Bits16.WINDOW / 2);
+        final Counts16 counts = new Counts16(min, max, length, probes, wraps);
+
+        if (min != max) {
+            for (int i = fromIndex; i < toIndex; i++) {
+                counts.increment(values[i]);
+            }
+        }
+
+        return counts;
+    }
+
     /**
-     * Returns a new ShortList containing the multiset symmetric difference of this list and the specified array.
-     * Each value appears as many times as the absolute difference between its two occurrence counts.
-     * For elements that appear multiple times, the symmetric difference contains occurrences that remain
-     * after removing the minimum number of shared occurrences from both sources.
+     * {@inheritDoc}
      *
-     * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified array.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list1 = ShortList.of((short)1, (short)1, (short)2, (short)3);
-     * short[] array = new short[] {(short)1, (short)2, (short)2, (short)4};
-     * ShortList result = list1.symmetricDifference(array);
-     * // result will contain: [(short)1, (short)3, (short)2, (short)4]
-     * // Elements explanation:
-     * // - (short)1 appears twice in list1 and once in array, so one occurrence remains
-     * // - (short)3 appears only in list1, so it remains
-     * // - (short)2 appears once in list1 and twice in array, so one occurrence remains
-     * // - (short)4 appears only in array, so it remains
+     * ShortList list = ShortList.of((short) 1);
+     * ShortList result = list.symmetricDifference(new short[] {1, 2, 1});  // [1, 2]
      * }</pre>
      *
-     * <p><b>Ordering of the second operand's contributions.</b> Occurrences of equal values are
-     * interchangeable, so when a value survives {@code n} times, those {@code n} occurrences are taken from
-     * that value's <i>earliest</i> positions in the second operand and emitted in index order. This appended
-     * portion is a subsequence of the second operand by value, but the complete result is not necessarily equal to
-     * {@code difference(b)}
-     * followed by {@code ShortList.of(b).difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code ShortList.of((short) 2).symmetricDifference(new short[] {(short) 2, (short) 1, (short) 2})}
-     * returns {@code [2, 1]}, whereas concatenating the two differences would give {@code [1, 2]};
-     * both contain the same elements.</p>
-     *
-     * @param b the array to compare with this list for symmetric difference
-     * @return a new ShortList containing the unmatched occurrences from this list and the specified array.
-     *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
-     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
+     * @throws OutOfMemoryError {@inheritDoc}
      * @see #symmetricDifference(ShortList)
-     * @see #difference(short[])
      * @see #intersection(short[])
+     * @see #difference(short[])
      * @see N#symmetricDifference(short[], short[])
      */
     @Override
     public ShortList symmetricDifference(final short[] b) {
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         } else if (isEmpty()) {
-            return of(N.copyOfRange(b, 0, b.length));
+            return copyOf(b);
         }
 
         return symmetricDifference(of(b));
     }
 
     /**
-     * Returns the number of times the specified value appears in this list.
+     * Counts the occurrences of {@code valueToFind} in this list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 2, (short) 3, (short) 2);
      * list.frequency((short) 2);  // returns 3
@@ -2287,8 +1762,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.frequency((short) 9);  // returns 0 (value not present)
      * }</pre>
      *
-     * @param valueToFind the value to count occurrences of
-     * @return the number of times the specified value appears in this list; {@code 0} if it is not present or the list is empty
+     * @param valueToFind the value to search for
+     * @return the number of occurrences, or zero if the value is absent
      */
     public int frequency(final short valueToFind) {
         if (size == 0) {
@@ -2307,11 +1782,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the index of the first occurrence of the specified element in this list,
-     * or -1 if this list does not contain the element. More formally, returns the lowest
-     * index i such that elementData[i] == valueToFind, or -1 if there is no such index.
+     * Returns the index of the first occurrence of {@code valueToFind} in this list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30, (short) 20);
      * list.indexOf((short) 20);  // returns 1 (first occurrence)
@@ -2319,23 +1791,18 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.indexOf((short) 99);  // returns -1 (not found)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @return the index of the first occurrence of the specified element in this list,
-     *         or -1 if this list does not contain the element
+     * @param valueToFind the value to search for
+     * @return the first matching index, or {@code -1} if the value is absent
      * @see #indexOf(short, int)
-     * @see #lastIndexOf(short)
      */
     public int indexOf(final short valueToFind) {
         return indexOf(valueToFind, 0);
     }
 
     /**
-     * Returns the index of the first occurrence of the specified element in this list,
-     * searching forwards from the specified index, or -1 if the element is not found.
-     * More formally, returns the lowest index i &gt;= fromIndex such that elementData[i] == valueToFind,
-     * or -1 if there is no such index.
+     * Searches forward for {@code valueToFind} starting at {@code fromIndex} (inclusive).
+     * A negative index starts the search at zero. An index at or beyond {@code size()} gives {@code -1}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 20, (short) 10, (short) 20, (short) 30);
      * list.indexOf((short) 20, 1);  // returns 2 (first occurrence at or after index 1)
@@ -2343,11 +1810,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.indexOf((short) 20, 3);  // returns -1 (no occurrence at or after index 3)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @param fromIndex the index to start searching from (inclusive).
-     *                  If negative, it is treated as 0.
-     * @return the index of the first occurrence of the element at position &gt;= fromIndex,
-     *         or -1 if the element is not found
+     * @param valueToFind the value to search for
+     * @param fromIndex the starting index (inclusive)
+     * @return the first matching index at or after {@code fromIndex}, or {@code -1} if no match exists
+     * @see #indexOf(short)
      */
     public int indexOf(final short valueToFind, final int fromIndex) {
         if (fromIndex >= size) {
@@ -2364,11 +1830,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the index of the last occurrence of the specified element in this list,
-     * or -1 if this list does not contain the element. More formally, returns the highest
-     * index i such that elementData[i] == valueToFind, or -1 if there is no such index.
+     * Returns the index of the last occurrence of {@code valueToFind} in this list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30, (short) 20);
      * list.lastIndexOf((short) 20);  // returns 3 (last occurrence)
@@ -2376,21 +1839,19 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.lastIndexOf((short) 99);  // returns -1 (not found)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @return the index of the last occurrence of the specified element in this list,
-     *         or -1 if this list does not contain the element
+     * @param valueToFind the value to search for
+     * @return the last matching index, or {@code -1} if the value is absent
+     * @see #lastIndexOf(short, int)
      */
     public int lastIndexOf(final short valueToFind) {
         return lastIndexOf(valueToFind, size - 1);
     }
 
     /**
-     * Returns the index of the last occurrence of the specified element in this list,
-     * searching backwards from the specified index, or -1 if the element is not found.
-     * More formally, returns the highest index i &lt;= startIndexFromBack such that
-     * elementData[i] == valueToFind, or -1 if there is no such index.
+     * Searches backward for {@code valueToFind} starting at {@code startIndexFromBack} (inclusive).
+     * The starting index is measured from the beginning of the list. An index at or beyond
+     * {@code size()} starts at the last element. A negative index gives {@code -1}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30, (short) 20);
      * list.lastIndexOf((short) 20, 3);  // returns 3 (searching back from index 3)
@@ -2398,12 +1859,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.lastIndexOf((short) 20, 0);  // returns -1 (only index 0, which holds 10)
      * }</pre>
      *
-     * @param valueToFind the element to search for
-     * @param startIndexFromBack the index to start searching backwards from (inclusive).
-     *        Any value greater than or equal to {@code size()} is treated as {@code size() - 1};
-     *        if it is negative (or this list is empty), {@code -1} is returned.
-     * @return the index of the last occurrence of the element at position &lt;= startIndexFromBack,
-     *         or -1 if the element is not found
+     * @param valueToFind the value to search for
+     * @param startIndexFromBack the starting index (inclusive)
+     * @return the last matching index at or before {@code startIndexFromBack}, or {@code -1} if no match exists
+     * @see #lastIndexOf(short)
      */
     public int lastIndexOf(final short valueToFind, final int startIndexFromBack) {
         if (startIndexFromBack < 0 || size == 0) {
@@ -2420,37 +1879,34 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the minimum element in this list. If the list is empty, an empty OptionalShort is returned.
+     * Returns the minimum of this list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)5, (short)2, (short)8, (short)1, (short)9);
+     * ShortList list = ShortList.of((short) 5, (short) 2, (short) 8, (short) 1, (short) 9);
      * OptionalShort min = list.min();               // returns OptionalShort[1]
      * OptionalShort empty = new ShortList().min();  // returns OptionalShort.empty
      * }</pre>
      *
-     * @return an OptionalShort containing the minimum element, or an empty OptionalShort if this list is empty
+     * @return the minimum as an {@link OptionalShort}, or an empty optional if the list is empty
+     * @see #min(int, int)
      */
     public OptionalShort min() {
         return size() == 0 ? OptionalShort.empty() : OptionalShort.of(N.min(elementData, 0, size));
     }
 
     /**
-     * Returns the minimum element in the specified range of this list. If the range is empty
-     * (fromIndex == toIndex), an empty OptionalShort is returned.
+     * Returns the minimum of the range {@code [fromIndex, toIndex)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)5, (short)2, (short)8, (short)1, (short)9);
+     * ShortList list = ShortList.of((short) 5, (short) 2, (short) 8, (short) 1, (short) 9);
      * OptionalShort min = list.min(1, 4);  // returns min of [2, 8, 1] = OptionalShort[1]
      * }</pre>
      *
-     * @param fromIndex the index of the first element (inclusive) to examine
-     * @param toIndex the index after the last element (exclusive) to examine
-     * @return an OptionalShort containing the minimum element in the specified range,
-     *         or an empty OptionalShort if the range is empty
-     * @throws IndexOutOfBoundsException if fromIndex or toIndex is out of range
-     *         (fromIndex &lt; 0 || toIndex &gt; size() || fromIndex &gt; toIndex)
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return the minimum as an {@link OptionalShort}, or an empty optional if the range is empty
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #min()
      */
     public OptionalShort min(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2459,37 +1915,34 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the maximum element in this list. If the list is empty, an empty OptionalShort is returned.
+     * Returns the maximum of this list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)5, (short)2, (short)8, (short)1, (short)9);
+     * ShortList list = ShortList.of((short) 5, (short) 2, (short) 8, (short) 1, (short) 9);
      * OptionalShort max = list.max();               // returns OptionalShort[9]
      * OptionalShort empty = new ShortList().max();  // returns OptionalShort.empty
      * }</pre>
      *
-     * @return an OptionalShort containing the maximum element, or an empty OptionalShort if this list is empty
+     * @return the maximum as an {@link OptionalShort}, or an empty optional if the list is empty
+     * @see #max(int, int)
      */
     public OptionalShort max() {
         return size() == 0 ? OptionalShort.empty() : OptionalShort.of(N.max(elementData, 0, size));
     }
 
     /**
-     * Returns the maximum element in the specified range of this list. If the range is empty
-     * (fromIndex == toIndex), an empty OptionalShort is returned.
+     * Returns the maximum of the range {@code [fromIndex, toIndex)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)5, (short)2, (short)8, (short)1, (short)9);
+     * ShortList list = ShortList.of((short) 5, (short) 2, (short) 8, (short) 1, (short) 9);
      * OptionalShort max = list.max(1, 4);  // returns max of [2, 8, 1] = OptionalShort[8]
      * }</pre>
      *
-     * @param fromIndex the index of the first element (inclusive) to examine
-     * @param toIndex the index after the last element (exclusive) to examine
-     * @return an OptionalShort containing the maximum element in the specified range,
-     *         or an empty OptionalShort if the range is empty
-     * @throws IndexOutOfBoundsException if fromIndex or toIndex is out of range
-     *         (fromIndex &lt; 0 || toIndex &gt; size() || fromIndex &gt; toIndex)
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return the maximum as an {@link OptionalShort}, or an empty optional if the range is empty
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #max()
      */
     public OptionalShort max(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2498,41 +1951,37 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the median value of all elements in this list.
+     * Returns the lower median of this list.
+     * For an odd number of elements this is the middle value in ascending order.
+     * For an even number it is the lower of the two middle values. The list is unchanged.
      *
-     * <p>The median is the middle value when the elements are sorted in ascending order. For lists with
-     * an odd number of elements, this is the exact middle element. For lists with an even number of
-     * elements, this method returns the lower of the two middle elements (not the average).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)5, (short)2, (short)8, (short)1, (short)9);
-     * OptionalShort median = list.lowerMedian();  // sorted order would be [1, 2, 5, 8, 9]; returns OptionalShort[5] without reordering the list
+     * ShortList list = ShortList.of((short) 4, (short) 1, (short) 3, (short) 2);
+     * short median = list.lowerMedian().getAsShort();  // 2
      * }</pre>
      *
-     * @return an OptionalShort containing the median value if the list is non-empty, or an empty OptionalShort if the list is empty
+     * @return the lower median as an {@link OptionalShort}, or an empty optional if the list is empty
+     * @see #lowerMedian(int, int)
      */
     public OptionalShort lowerMedian() {
         return size() == 0 ? OptionalShort.empty() : OptionalShort.of(N.lowerMedian(elementData, 0, size));
     }
 
     /**
-     * Returns the median value of elements within the specified range of this list.
+     * Returns the lower median of the range {@code [fromIndex, toIndex)}.
+     * For an odd number of elements this is the middle value in ascending order.
+     * For an even number it is the lower of the two middle values. The list is unchanged.
      *
-     * <p>The median is computed for elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
-     * For ranges with an odd number of elements, this returns the exact middle element when sorted.
-     * For ranges with an even number of elements, this returns the lower of the two middle elements.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)5, (short)2, (short)8, (short)1, (short)9);
-     * OptionalShort median = list.lowerMedian(1, 4);  // returns median of [2, 8, 1] = OptionalShort[2]
+     * ShortList list = ShortList.of((short) 4, (short) 3, (short) 1, (short) 2);
+     * short median = list.lowerMedian(1, 3).getAsShort();  // 1
      * }</pre>
      *
-     * @param fromIndex the starting index (inclusive) of the range to calculate median for
-     * @param toIndex the ending index (exclusive) of the range to calculate median for
-     * @return an OptionalShort containing the median value if the range is non-empty, or an empty OptionalShort if the range is empty
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > size()} or {@code fromIndex > toIndex}
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return the lower median as an {@link OptionalShort}, or an empty optional if the range is empty
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #lowerMedian()
      */
     public OptionalShort lowerMedian(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2541,9 +1990,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Performs the given action for each element in this list in order, from first to last.
+     * Performs {@code action} on each element in list order until all elements have been
+     * processed or the action throws. The action must not modify this list.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3);
      * int[] sum = { 0 };
@@ -2551,119 +2000,109 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * new ShortList().forEach(e -> sum[0]++);  // no-op on empty list; sum[0] stays 6
      * }</pre>
      *
-     * @param action the action to be performed for each element
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @param action the action to perform on each element
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @see #forEach(int, int, ShortConsumer)
      */
     public void forEach(final ShortConsumer action) throws IllegalArgumentException {
-        N.checkArgNotNull(action, cs.action);
-
         forEach(0, size, action);
     }
 
     /**
-     * Performs the given action for each element within the specified range of this list.
+     * Performs {@code action} starting at {@code fromIndex} and stopping before {@code toIndex}.
+     * Traversal proceeds forward if the start is smaller and backward if it is larger.
+     * Equal endpoints select no elements. The action must not modify this list.
      *
-     * <p>This method supports both forward and backward iteration based on the relative values of
-     * fromIndex and toIndex:</p>
-     * <ul>
-     *   <li>If {@code fromIndex <= toIndex}: iterates forward from fromIndex (inclusive) to toIndex (exclusive)</li>
-     *   <li>If {@code fromIndex > toIndex}: iterates backward from fromIndex (inclusive) to toIndex (exclusive);
-     *       {@code fromIndex == size()} starts at the last logical element</li>
-     *   <li>If {@code toIndex == -1}: treated as backward iteration from fromIndex to the beginning of the list</li>
-     * </ul>
+     * <p>For backward traversal, {@code fromIndex == size()} starts at the last element.
+     * Use {@code toIndex == -1} to include index zero. On an empty list,
+     * {@code forEach(0, -1, action)} performs no calls.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortList list = ShortList.of((short)10, (short)20, (short)30, (short)40, (short)50);
-     * list.forEach(0, 3, System.out::println);   // Forward: processes indices 0,1,2
-     * list.forEach(3, 0, System.out::println);   // Backward: processes indices 3,2,1
-     * list.forEach(4, -1, System.out::println);  // Backward: processes indices 4,3,2,1,0
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * ShortList forward = new ShortList();
+     * list.forEach(1, 3, forward::add);  // forward is [2, 3]
+     * ShortList backward = new ShortList();
+     * list.forEach(list.size(), -1, backward::add);  // backward is [4, 3, 2, 1]
      * }</pre>
      *
-     * @param fromIndex the starting index (inclusive)
-     * @param toIndex the ending index (exclusive), or -1 for backward iteration to the start
-     * @param action the action to be performed for each element
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex < -1}, or
-     *         {@code max(fromIndex, toIndex) > size()}; {@code toIndex == -1} permits reverse traversal through index zero
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @param fromIndex the inclusive starting index, from zero through {@code size()}
+     * @param toIndex the exclusive end, from {@code -1} through {@code size()}
+     * @param action the action to perform on each element
+     * @throws IndexOutOfBoundsException if either endpoint is outside its allowed range
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @see #copy(int, int, int)
      */
     public void forEach(final int fromIndex, final int toIndex, final ShortConsumer action) throws IndexOutOfBoundsException, IllegalArgumentException {
-        N.checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex), size);
+        final int start = checkedTraversalStart(fromIndex, toIndex);
         N.checkArgNotNull(action, cs.action);
 
-        if (size > 0) {
-            if (fromIndex <= toIndex) {
-                for (int i = fromIndex; i < toIndex; i++) {
-                    action.accept(elementData[i]);
-                }
-            } else {
-                for (int i = N.min(size - 1, fromIndex); i > toIndex; i--) {
-                    action.accept(elementData[i]);
-                }
+        if (start <= toIndex) {
+            for (int i = start; i < toIndex; i++) {
+                action.accept(elementData[i]);
+            }
+        } else {
+            for (int i = start; i > toIndex; i--) {
+                action.accept(elementData[i]);
             }
         }
     }
 
     /**
-     * Returns the first element in this list wrapped in an OptionalShort.
+     * Returns the first element as an {@link OptionalShort} without removing it.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * list.first().getAsShort();            // returns 10
      * new ShortList().first().isPresent();  // returns false (empty list)
      * }</pre>
      *
-     * @return an OptionalShort containing the first element, or empty if the list is empty
+     * @return the first element, or an empty optional if this list is empty
      * @see #getFirst()
+     * @see #last()
      */
     public OptionalShort first() {
         return size() == 0 ? OptionalShort.empty() : OptionalShort.of(elementData[0]);
     }
 
     /**
-     * Returns the last element in this list wrapped in an OptionalShort.
+     * Returns the last element as an {@link OptionalShort} without removing it.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * list.last().getAsShort();            // returns 30
      * new ShortList().last().isPresent();  // returns false (empty list)
      * }</pre>
      *
-     * @return an OptionalShort containing the last element, or empty if the list is empty
+     * @return the last element, or an empty optional if this list is empty
      * @see #getLast()
+     * @see #first()
      */
     public OptionalShort last() {
         return size() == 0 ? OptionalShort.empty() : OptionalShort.of(elementData[size() - 1]);
     }
 
     /**
-     * Returns a new ShortList containing only the distinct elements from the specified range.
+     * {@inheritDoc}
      *
-     * <p>Duplicate elements are removed, keeping only the first occurrence of each value.
-     * The order of the remaining elements is preserved.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range
-     * @param toIndex the ending index (exclusive) of the range
-     * @return a new ShortList containing the distinct elements
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1, (short) 2);
+     * ShortList result = list.distinct(1, 4);  // [2, 1]
+     * }</pre>
      */
     @Override
     public ShortList distinct(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        if (toIndex - fromIndex > 1) {
-            return of(N.distinct(elementData, fromIndex, toIndex));
-        } else {
-            return of(N.copyOfRange(elementData, fromIndex, toIndex));
-        }
+        return of(N.distinct(elementData, fromIndex, toIndex));
     }
 
     /**
-     * Checks whether this list contains duplicate elements.
+     * {@inheritDoc}
      *
-     * @return {@code true} if the list contains at least one duplicate element, {@code false} otherwise
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * list.containsDuplicates();  // true
+     * }</pre>
      */
     @Override
     public boolean containsDuplicates() {
@@ -2671,9 +2110,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Checks whether the elements in this list are sorted in ascending order.
+     * {@inheritDoc}
      *
-     * @return {@code true} if the list is sorted in ascending order or is empty, {@code false} otherwise
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 2);
+     * list.isSorted();  // true
+     * }</pre>
      */
     @Override
     public boolean isSorted() {
@@ -2681,10 +2123,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Sorts all elements in this list in ascending order.
+     * {@inheritDoc}
      *
-     * <p>This method modifies the list in place. After sorting, the elements will be
-     * arranged from smallest to largest value.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 2, (short) 1, (short) 1);
+     * list.sort();  // list is now [1, 1, 2]
+     * }</pre>
      */
     @Override
     public void sort() {
@@ -2694,18 +2138,17 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Sorts all elements in this list in ascending order using a parallel sort algorithm.
+     * Sorts this list in place in the same ascending order as {@link #sort()}.
+     * The implementation may sort sequentially, depending on the element type,
+     * the list size and the available parallelism.
      *
-     * <p>This method uses a parallel sorting algorithm which may be more efficient
-     * for large lists on multi-core systems. The list is modified in place.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 5, (short) 2, (short) 8, (short) 1);
      * list.parallelSort();  // list is now [1, 2, 5, 8]
      * list.isSorted();      // returns true
      * }</pre>
      *
+     * @see N#parallelSort(short[], int, int)
      */
     public void parallelSort() {
         if (size > 1) {
@@ -2714,10 +2157,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Sorts all elements in this list in descending order.
+     * {@inheritDoc}
      *
-     * <p>This method first sorts the list in ascending order, then reverses it to achieve
-     * descending order. The list is modified in place.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 1);
+     * list.reverseSort();  // list is now [2, 1, 1]
+     * }</pre>
      */
     @Override
     public void reverseSort() {
@@ -2728,12 +2173,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Searches for the specified value using binary search algorithm.
+     * Searches this list for {@code valueToFind} using binary search.
+     * The list must be in ascending order as defined by {@link #sort()}. Otherwise the result
+     * is undefined. If several elements match, any matching index may be returned.
      *
-     * <p>The list must be sorted in ascending order prior to making this call.
-     * If it is not sorted, the results are undefined.</p>
+     * <p>The insertion point is the index of the first greater element in the list, or
+     * {@code size()} if there is none.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 3, (short) 5, (short) 7);
      * list.binarySearch((short) 5);  // returns 2 (found at index 2)
@@ -2742,20 +2188,22 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * }</pre>
      *
      * @param valueToFind the value to search for
-     * @return the index of the search key if found; otherwise, (-(insertion point) - 1).
-     *         The insertion point is the point at which the key would be inserted into the list.
+     * @return a matching index, or {@code -insertionPoint - 1} if the value is absent
+     * @see #binarySearch(int, int, short)
      */
     public int binarySearch(final short valueToFind) {
         return N.binarySearch(elementData, 0, size(), valueToFind);
     }
 
     /**
-     * Searches for the specified value in the given range using binary search algorithm.
+     * Searches the range {@code [fromIndex, toIndex)} for {@code valueToFind} using binary search.
+     * The range must be in ascending order as defined by {@link #sort()}. Otherwise the result
+     * is undefined. If several elements match, any matching index may be returned.
      *
-     * <p>The specified range of the list must be sorted in ascending order prior to making
-     * this call. If it is not sorted, the results are undefined.</p>
+     * <p>The insertion point is the index of the first greater element in the range, or
+     * {@code toIndex} if there is none. A match and the insertion point both use indices
+     * in the full list.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 3, (short) 5, (short) 7, (short) 9);
      * list.binarySearch(1, 4, (short) 5);  // returns 2 (found at index 2 within [1, 4))
@@ -2764,15 +2212,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.binarySearch(0, 6, (short) 1);  // throws IndexOutOfBoundsException (toIndex > size())
      * }</pre>
      *
-     * @param fromIndex the starting index (inclusive) of the range to search
-     * @param toIndex the ending index (exclusive) of the range to search
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
      * @param valueToFind the value to search for
-     * @return the index of the search key if it is contained in the specified range;
-     *         otherwise, {@code (-insertion point - 1)}. The insertion point is defined
-     *         as the point at which the key would be inserted into the range: the index
-     *         of the first element in the range greater than the key, or {@code toIndex}
-     *         if all elements in the range are less than the specified key
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
+     * @return a matching index, or {@code -insertionPoint - 1} if the value is absent
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #binarySearch(short)
      */
     public int binarySearch(final int fromIndex, final int toIndex, final short valueToFind) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -2781,10 +2226,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Reverses the order of all elements in this list.
+     * {@inheritDoc}
      *
-     * <p>After calling this method, the first element becomes the last,
-     * the second becomes the second-to-last, and so on.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.reverse();  // list is now [4, 3, 2, 1]
+     * }</pre>
      */
     @Override
     public void reverse() {
@@ -2794,14 +2241,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Reverses the order of elements in the specified range of this list.
+     * {@inheritDoc}
      *
-     * <p>Elements from fromIndex (inclusive) to toIndex (exclusive) are reversed.
-     * Elements outside this range are not affected.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to reverse
-     * @param toIndex the ending index (exclusive) of the range to reverse
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.reverse(1, 3);  // list is now [1, 3, 2, 4]
+     * }</pre>
      */
     @Override
     public void reverse(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -2813,16 +2258,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Rotates all elements in this list by the specified distance.
-     * After calling rotate(distance), the element at index i will be moved to
-     * index {@code Math.floorMod((long) i + distance, size())} when the list is non-empty.
+     * {@inheritDoc}
      *
-     * <p>Positive values of distance rotate elements towards higher indices (right rotation),
-     * while negative values rotate towards lower indices (left rotation).
-     * The list is modified in place.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.rotate(1);  // list is now [4, 1, 2, 3]
+     * }</pre>
      *
-     * @param distance the distance to rotate the list. Positive values rotate right,
-     *                 negative values rotate left
      * @see N#rotate(short[], int)
      */
     @Override
@@ -2833,15 +2275,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Randomly shuffles the elements in this list.
+     * {@inheritDoc}
      *
-     * <p>After shuffling, each permutation of the list elements is equally likely.
-     * This method uses the default source of randomness.</p>
-     *
-     * <p>The source is {@link java.util.concurrent.ThreadLocalRandom} (as for the {@code random(..)}
-     * factories), which is <b>not</b> cryptographically secure; call {@link #shuffle(Random)} with a
-     * {@link java.security.SecureRandom} when the permutation must be unpredictable.</p>
-     *
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.shuffle();
+     * }</pre>
      */
     @Override
     public void shuffle() {
@@ -2851,13 +2290,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Randomly shuffles the elements in this list using the specified random number generator.
+     * {@inheritDoc}
      *
-     * <p>After shuffling, each permutation of the list elements is equally likely,
-     * assuming the provided Random instance produces uniformly distributed values.</p>
-     *
-     * @param random the random number generator to use for shuffling; must not be {@code null}
-     * @throws IllegalArgumentException if {@code random} is {@code null}.
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.shuffle(new Random(42));
+     * }</pre>
      */
     @Override
     public void shuffle(final Random random) throws IllegalArgumentException {
@@ -2869,13 +2307,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Swaps the elements at the specified positions in this list.
+     * {@inheritDoc}
      *
-     * <p>If the specified positions are the same, the list is not modified.</p>
-     *
-     * @param i the index of the first element to swap
-     * @param j the index of the second element to swap
-     * @throws IndexOutOfBoundsException if either index is out of range (i &lt; 0 || i &gt;= size() || j &lt; 0 || j &gt;= size())
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * list.swap(0, 3);  // list is now [4, 2, 3, 1]
+     * }</pre>
      */
     @Override
     public void swap(final int i, final int j) throws IndexOutOfBoundsException {
@@ -2890,11 +2327,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Creates and returns a new ShortList containing all elements of this list.
+     * {@inheritDoc}
      *
-     * <p>The returned list has independent primitive backing storage.</p>
-     *
-     * @return a new ShortList containing all elements of this list
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * ShortList result = list.copy();  // [1, 2]
+     * result.set(0, (short) 2);  // list remains [1, 2]
+     * }</pre>
      */
     @Override
     public ShortList copy() {
@@ -2902,15 +2341,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Creates and returns a new ShortList containing elements from the specified range.
+     * {@inheritDoc}
      *
-     * <p>The returned list contains elements from fromIndex (inclusive) to toIndex (exclusive)
-     * of this list. The returned list is independent of this list.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to copy
-     * @param toIndex the ending index (exclusive) of the range to copy
-     * @return a new ShortList containing the specified range of elements
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * ShortList result = list.copy(1, 3);  // [2, 3]
+     * }</pre>
      */
     @Override
     public ShortList copy(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -2920,84 +2356,23 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Creates and returns a new ShortList containing elements from the specified range sampled
-     * at the given step. Elements are selected starting at {@code fromIndex}, then
-     * {@code fromIndex + step}, {@code fromIndex + 2*step}, and so on. For reverse traversal,
-     * {@code fromIndex == size()} is clamped to {@code size() - 1} before stepping.
-     * A negative step selects elements in descending index order; {@code toIndex == -1}
-     * is treated as backward iteration to the beginning of the list (same semantics as
-     * {@link #forEach(int, int, ShortConsumer)}).
+     * {@inheritDoc}
      *
-     * <p>If the sign of {@code step} contradicts the direction of the range — a positive step with
-     * {@code fromIndex > toIndex}, or a negative step with {@code fromIndex < toIndex} — the result is an
-     * empty list rather than an exception. Only {@code step == 0} is rejected.</p>
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * ShortList alternate = list.copy(0, list.size(), 2);     // [1, 3]
+     * ShortList reversed = list.copy(list.size(), -1, -1);  // [4, 3, 2, 1]
+     * }</pre>
      *
-     * @param fromIndex the starting index (inclusive) of the range to copy
-     * @param toIndex the ending index (exclusive) of the range to copy; use {@code -1} for backward iteration to index 0
-     * @param step the stride between selected indices; must not be zero
-     * @return a new ShortList containing the selected elements
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex < -1}, or
-     *         {@code max(fromIndex, toIndex) > size()}
-     * @throws IllegalArgumentException if {@code step} is zero.
      * @see N#copyOfRange(short[], int, int, int)
      */
     @Override
     public ShortList copy(final int fromIndex, final int toIndex, final int step) throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex));
-
-        if (size == 0) {
-            return new ShortList(N.copyOfRange(elementData, 0, 0, step));
-        }
-
-        // Clamp a descending start against the logical size (like forEach): fromIndex == size is accepted here, but
-        // N.copyOfRange would read it as a phantom slot of a longer backing array, or reject it when the array is full.
-        return new ShortList(N.copyOfRange(elementData, fromIndex > toIndex ? N.min(size - 1, fromIndex) : fromIndex, toIndex, step));
+        return new ShortList(N.copyOfRange(elementData, checkedTraversalStart(fromIndex, toIndex), toIndex, step));
     }
 
     /**
-     * Splits the specified range of this list into consecutive subsequences of the specified size.
-     *
-     * <p>Returns a List of ShortList instances, where each inner list (except possibly the last)
-     * has the specified size. The last list may have fewer elements if the range size is not
-     * evenly divisible by the specified size.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to split
-     * @param toIndex the ending index (exclusive) of the range to split
-     * @param chunkSize the desired size of each subsequence. Must be positive.
-     * @return a List of ShortList instances containing the split subsequences
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
-     * @throws IllegalArgumentException if {@code chunkSize <= 0}.
-     */
-    @Override
-    public List<ShortList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex, toIndex);
-        N.checkArgPositive(chunkSize, cs.chunkSize);
-
-        final int len = toIndex - fromIndex;
-
-        if (len == 0) {
-            return new ArrayList<>();
-        }
-
-        final List<ShortList> result = new ArrayList<>((len - 1) / chunkSize + 1);
-
-        for (int i = fromIndex; i < toIndex;) {
-            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
-            result.add(of(N.copyOfRange(elementData, i, end)));
-            i = end;
-        }
-
-        return result;
-    }
-
-    /**
-     * Trims the capacity of this list to its current size.
-     *
-     * <p>If the capacity of this list is larger than its current size, the capacity
-     * is reduced to match the size. This operation minimizes the memory footprint
-     * of the list.</p>
-     *
-     * @return this list instance (for method chaining)
+     * {@inheritDoc}
      */
     @Beta
     @Override
@@ -3010,8 +2385,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes all elements from this list. The list will be empty after this call returns.
-     * The capacity of the list is not changed.
+     * {@inheritDoc}
      */
     @Override
     public void clear() {
@@ -3023,9 +2397,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns {@code true} if this list contains no elements.
-     *
-     * @return {@code true} if this list contains no elements, {@code false} otherwise
+     * {@inheritDoc}
      */
     @Override
     public boolean isEmpty() {
@@ -3033,9 +2405,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the number of elements in this list.
-     *
-     * @return the number of elements in this list
+     * {@inheritDoc}
      */
     @Override
     public int size() {
@@ -3043,46 +2413,28 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns a List containing all elements of this list as boxed Short objects.
+     * {@inheritDoc}
      *
-     * <p>This method converts each primitive short value to its corresponding
-     * Short wrapper object.</p>
-     *
-     * @return a new List&lt;Short&gt; containing all elements as boxed values
-     */
-    @Override
-    public List<Short> boxed() {
-        return boxed(0, size);
-    }
-
-    /**
-     * Returns a List containing elements from the specified range as boxed Short objects.
-     *
-     * <p>This method converts each primitive short value in the range to its corresponding
-     * Short wrapper object.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range to box
-     * @param toIndex the ending index (exclusive) of the range to box
-     * @return a new List&lt;Short&gt; containing the specified range of elements as boxed values
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4);
+     * List<Short> values = list.boxed(1, 3);  // [2, 3]
+     * }</pre>
      */
     @Override
     public List<Short> boxed(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        final List<Short> res = new ArrayList<>(toIndex - fromIndex);
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            res.add(elementData[i]);
-        }
-
-        return res;
+        return N.toList(elementData, fromIndex, toIndex);
     }
 
     /**
-     * Returns a new array containing all elements of this list in proper sequence.
+     * {@inheritDoc}
      *
-     * @return a new {@code short} array containing all elements of this list; an empty array if this list is empty
+     * <pre>{@code
+     * ShortList list = ShortList.of((short) 1, (short) 2);
+     * short[] values = list.toArray();
+     * values[0] = (short) 2;  // list remains [1, 2]
+     * }</pre>
      */
     @Override
     public short[] toArray() {
@@ -3090,12 +2442,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Converts this ShortList to an IntList.
+     * Returns an independent {@link IntList} with the elements converted to {@code int} in list order.
+     * The conversion preserves the sign of each {@code short} value.
      *
-     * <p>Each {@code short} value is widened to an {@code int} value (no precision loss). The resulting
-     * {@link IntList} contains the same number of elements as this list.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) -2, (short) 300);
      * IntList ints = list.toIntList();
@@ -3103,8 +2452,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * new ShortList().toIntList().size();  // returns 0 (empty list)
      * }</pre>
      *
-     * @return a new {@link IntList} containing all elements of this list widened to {@code int} values
-     * @see #boxed()
+     * @return a new list of the converted values
      */
     public IntList toIntList() {
         if (size == 0) {
@@ -3121,153 +2469,69 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns a new Collection containing the boxed {@code Short} values from the specified range.
-     * The concrete type of collection is determined by the provided supplier function.
+     * {@inheritDoc}
      *
-     * @param <C> the type of the collection to create
-     * @param fromIndex the starting index (inclusive) of the range
-     * @param toIndex the ending index (exclusive) of the range
-     * @param supplier a function that creates a new collection instance with the specified initial capacity
-     * @return a new collection containing the boxed elements from the specified range
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
-     * @throws UnsupportedOperationException if the selected range is non-empty and the supplied collection does not support adding elements
+     * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <C extends Collection<Short>> C toCollection(final int fromIndex, final int toIndex, final IntFunction<? extends C> supplier)
             throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, UnsupportedOperationException {
         checkFromToIndex(fromIndex, toIndex);
-        N.checkArgNotNull(supplier, cs.supplier);
-
-        final C collection = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            collection.add(elementData[i]);
-        }
-
-        return collection;
+        return N.toCollection(elementData, fromIndex, toIndex, supplier);
     }
 
     /**
-     * Returns a Set containing all distinct elements from the specified range converted to their boxed {@code Short} type.
-     *
-     * @param fromIndex the starting index (inclusive) of elements to include
-     * @param toIndex the ending index (exclusive) of elements to include
-     * @return a new Set containing the distinct elements from the specified range
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * {@inheritDoc}
      */
     @Override
     public Set<Short> toSet(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        checkFromToIndex(fromIndex, toIndex);
-
-        final int len = toIndex - fromIndex;
-
-        if (len <= BIT_SET_THRESHOLD) {
-            final Set<Short> set = N.newHashSet(len);
-
-            for (int i = fromIndex; i < toIndex; i++) {
-                set.add(elementData[i]);
-            }
-
-            return set;
-        }
-
-        final long[] seen = new long[BOUND >>> 6];
-        final short[] values = new short[Math.min(len, BOUND)];
-        int distinct = 0;
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            final short v = elementData[i];
-            final int key = v & 0xFFFF;
-            final long mask = 1L << key;
-
-            if ((seen[key >>> 6] & mask) == 0) {
-                seen[key >>> 6] |= mask;
-                values[distinct++] = v;
-
-                if (distinct == BOUND) {
-                    break;
-                }
-            }
-        }
-
-        final Set<Short> set = N.newHashSet(distinct);
-
-        for (int i = 0; i < distinct; i++) {
-            set.add(values[i]);
-        }
-
-        return set;
+        return super.toSet(fromIndex, toIndex);
     }
 
     /**
-     * Returns a Multiset containing the boxed {@code Short} elements from the specified range.
-     * The concrete type of Multiset is determined by the provided supplier function.
+     * {@inheritDoc}
      *
-     * @param fromIndex the starting index (inclusive) of the range
-     * @param toIndex the ending index (exclusive) of the range
-     * @param supplier a function that creates a new Multiset instance with the specified initial capacity
-     * @return a new Multiset containing the boxed elements from the specified range
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}, or adding
-     *         the selected elements would exceed {@link Integer#MAX_VALUE} occurrences of an element in the supplied multiset
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
+     * <p>The default factory batches counts for large ranges.</p>
+     *
+     * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Multiset<Short> toMultiset(final int fromIndex, final int toIndex, final IntFunction<Multiset<Short>> supplier)
             throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException {
         checkFromToIndex(fromIndex, toIndex);
-        N.checkArgNotNull(supplier, cs.supplier);
-
         final int len = toIndex - fromIndex;
-        final Multiset<Short> multiset = N.requireNonNull(supplier.apply(len), "supplier returned null");
 
-        // Review 2026-11-28: the batched counts group by primitive value, which only the default multisets agree with
-        // (DEFAULT_MULTISET_SUPPLIER, which toMultiset() and toMultiset(int, int) pass, and IntFunctions.ofMultiset()). A
-        // caller-supplied multiset may key on identity (an IdentityHashMap-backed one keeps every uncached box apart), so
-        // it receives every element, one boxed add per element, as in r162.
-        if (len <= COUNT_TABLE_THRESHOLD || !isDefaultMultisetSupplier(supplier)) {
-            for (int i = fromIndex; i < toIndex; i++) {
-                multiset.add(elementData[i]);
-            }
-        } else {
-            // Batch counts across the 65,536-value short domain while preserving first-seen insertion order.
-            final int[] counts = new int[BOUND];
-            final short[] order = new short[Math.min(len, BOUND)];
-            int distinct = 0;
+        if (len <= Counts16.BATCH_THRESHOLD || !isDefaultMultisetSupplier(supplier)) {
+            return super.toMultiset(fromIndex, toIndex, supplier);
+        }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                final short v = elementData[i];
-                final int key = v & 0xFFFF;
+        final Counts16 counts = countOccurrences(fromIndex, toIndex, len);
+        final Multiset<Short> multiset = supplier.apply(counts.capacityHint);
+        int remaining = len;
 
-                if (counts[key]++ == 0) {
-                    order[distinct++] = v;
-                }
-            }
+        // The first visit to each value transfers its entire count and clears the slot.
+        for (int i = fromIndex; i < toIndex && remaining > 0; i++) {
+            final short value = elementData[i];
+            final int count = counts.takeAll(value);
 
-            for (int i = 0; i < distinct; i++) {
-                final short v = order[i];
-                multiset.add(v, counts[v & 0xFFFF]);
+            if (count > 0) {
+                multiset.add(value, count);
+                remaining -= count;
             }
         }
 
         return multiset;
     }
 
-    // Package-private for tests: whether toMultiset(int, int, IntFunction) takes the batched-count path for this supplier.
-    static boolean isDefaultMultisetSupplier(final IntFunction<?> supplier) {
-        return supplier == DEFAULT_MULTISET_SUPPLIER || supplier == IntFunctions.ofMultiset();
-    }
-
     /**
-     * Returns an iterator over the elements in this list.
+     * {@inheritDoc}
      *
-     * <p>The iterator returns elements in order from first to last and does not support removal.
-     * It reads the current backing array with the size captured at iterator creation; subsequent
-     * structural modification is unsupported and the iterator is not fail-fast.</p>
+     * <pre>{@code
+     * ShortIterator it = ShortList.of((short) 1, (short) 2).iterator();
+     * short first = it.nextShort();  // 1
+     * }</pre>
      *
-     * @return a ShortIterator over the elements in this list
+     * @return a {@link ShortIterator} that reads the elements in list order
      */
     @Override
     public ShortIterator iterator() {
@@ -3279,12 +2543,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns a ShortStream with this list as its source.
+     * Returns a sequential stream over this list in list order.
      *
-     * <p>The stream reads the current backing array and size. Do not structurally modify this list
-     * between stream creation and consumption; the stream is not a defensive snapshot.</p>
+     * <p>The stream captures the backing array and the range at creation. Later writes to
+     * that array can affect unread elements. Appending elements does not extend the range,
+     * and replacing the array leaves the stream reading the original array. Do not modify
+     * the list or the array during traversal.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3);
      * list.stream().count();             // returns 3
@@ -3292,26 +2557,21 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * new ShortList().stream().count();  // returns 0 (empty list)
      * }</pre>
      *
-     * <p>The stream captures the backing array reference and the range endpoints when it is created,
-     * but the array contents stay live: a {@code set}, {@code sort} or element shift inside the captured
-     * range can be observed by a stream that has not consumed those positions yet. Growing the list
-     * afterwards does not extend the stream, and any operation that reallocates the backing array leaves
-     * the stream reading the old one. Do not modify the list while a stream over it is in flight.</p>
-     *
-     * @return a sequential ShortStream over the elements in this list
+     * @return a sequential {@link ShortStream} of the list elements
+     * @see #stream(int, int)
      */
     public ShortStream stream() {
         return ShortStream.of(elementData, 0, size());
     }
 
     /**
-     * Returns a ShortStream for the specified range of this list.
+     * Returns a sequential stream over the range {@code [fromIndex, toIndex)} in list order.
      *
-     * <p>The stream reads the current backing array from {@code fromIndex} (inclusive) to
-     * {@code toIndex} (exclusive). Do not structurally modify this list between stream creation
-     * and consumption; the stream is not a defensive snapshot.</p>
+     * <p>The stream captures the backing array and the range at creation. Later writes to
+     * that array can affect unread elements. Appending elements does not extend the range,
+     * and replacing the array leaves the stream reading the original array. Do not modify
+     * the list or the array during traversal.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4, (short) 5);
      * list.stream(1, 4).sum();    // returns 9 (elements [2, 3, 4])
@@ -3319,16 +2579,11 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * list.stream(0, 6);          // throws IndexOutOfBoundsException (toIndex > size())
      * }</pre>
      *
-     * <p>The stream captures the backing array reference and the range endpoints when it is created,
-     * but the array contents stay live: a {@code set}, {@code sort} or element shift inside the captured
-     * range can be observed by a stream that has not consumed those positions yet. Growing the list
-     * afterwards does not extend the stream, and any operation that reallocates the backing array leaves
-     * the stream reading the old one. Do not modify the list while a stream over it is in flight.</p>
-     *
-     * @param fromIndex the starting index (inclusive) of the range
-     * @param toIndex the ending index (exclusive) of the range
-     * @return a sequential ShortStream over the specified range of elements
-     * @throws IndexOutOfBoundsException if fromIndex &lt; 0, toIndex &gt; size(), or fromIndex &gt; toIndex
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @return a sequential {@link ShortStream} of the selected elements
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     * @see #stream()
      */
     public ShortStream stream(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
@@ -3337,22 +2592,19 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the first element in this list.
+     * Returns the first element without removing it. Use {@link #first()} to receive
+     * an empty optional when this list is empty.
      *
-     * <p>This method provides direct access to the first element without wrapping
-     * in an Optional.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * list.getFirst();             // returns 10
      * new ShortList().getFirst();  // throws NoSuchElementException (empty list)
      * }</pre>
      *
-     * @return the first {@code short} value in the list
-     * @throws NoSuchElementException if the list is empty
-     * @see #first()
+     * @return the first element
+     * @throws NoSuchElementException if this list is empty
      * @see #getLast()
+     * @see #removeFirst()
      */
     public short getFirst() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3361,22 +2613,19 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the last element in this list.
+     * Returns the last element without removing it. Use {@link #last()} to receive
+     * an empty optional when this list is empty.
      *
-     * <p>This method provides direct access to the last element without wrapping
-     * in an Optional.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * list.getLast();             // returns 30
      * new ShortList().getLast();  // throws NoSuchElementException (empty list)
      * }</pre>
      *
-     * @return the last {@code short} value in the list
-     * @throws NoSuchElementException if the list is empty
-     * @see #last()
+     * @return the last element
+     * @throws NoSuchElementException if this list is empty
      * @see #getFirst()
+     * @see #removeLast()
      */
     public short getLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3385,39 +2634,36 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Inserts the specified element at the beginning of this list.
+     * Inserts an element at the beginning of this list, shifting all existing elements
+     * one position to the right. This takes linear time.
      *
-     * <p>Shifts the element currently at position 0 and any subsequent elements
-     * to the right (adds one to their indices).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 2, (short) 3);
      * list.addFirst((short) 1);  // list is now [1, 2, 3]
      * list.addFirst((short) 0);  // list is now [0, 1, 2, 3]
      * }</pre>
      *
-     * @param e the element to add at the beginning of the list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to insert
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(int, short)
+     * @see #addLast(short)
      */
     public void addFirst(final short e) throws OutOfMemoryError {
         add(0, e);
     }
 
     /**
-     * Appends the specified element to the end of this list.
+     * Appends an element to this list in amortized constant time.
      *
-     * <p>This method is equivalent to {@link #add(short)}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 1, (short) 2);
      * list.addLast((short) 3);  // list is now [1, 2, 3]
      * list.addLast((short) 4);  // list is now [1, 2, 3, 4]
      * }</pre>
      *
-     * @param e the element to add at the end of the list
-     * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
+     * @param e the element to append
+     * @throws OutOfMemoryError if the resulting size exceeds the maximum supported array size or the backing array cannot grow
+     * @see #add(short)
      * @see #addFirst(short)
      */
     public void addLast(final short e) throws OutOfMemoryError {
@@ -3425,19 +2671,19 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes and returns the first element from this list.
+     * Removes and returns the first element, shifting all remaining elements
+     * one position to the left. This takes linear time.
      *
-     * <p>Shifts any subsequent elements to the left (subtracts one from their indices).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * list.removeFirst();             // returns 10; list is now [20, 30]
      * new ShortList().removeFirst();  // throws NoSuchElementException (empty list)
      * }</pre>
      *
-     * @return the first short value that was removed from the list
-     * @throws NoSuchElementException if the list is empty
+     * @return the removed element
+     * @throws NoSuchElementException if this list is empty
+     * @see #removeLast()
+     * @see #getFirst()
      */
     public short removeFirst() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3446,17 +2692,18 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Removes and returns the last element from this list.
+     * Removes and returns the last element in constant time.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList list = ShortList.of((short) 10, (short) 20, (short) 30);
      * list.removeLast();             // returns 30; list is now [10, 20]
      * new ShortList().removeLast();  // throws NoSuchElementException (empty list)
      * }</pre>
      *
-     * @return the last short value that was removed from the list
-     * @throws NoSuchElementException if the list is empty
+     * @return the removed element
+     * @throws NoSuchElementException if this list is empty
+     * @see #removeFirst()
+     * @see #getLast()
      */
     public short removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
@@ -3467,12 +2714,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns the hash code value for this list.
+     * Returns a hash code based on the elements and their order, excluding unused capacity.
+     * The result is equivalent to {@code Arrays.hashCode(toArray())}.
+     * Avoid modifying this list while it is a key in a hash map or an element of a hash set.
      *
-     * <p>The hash code is calculated based on the elements in the list and their order.
-     * Two lists with the same elements in the same order will have the same hash code.</p>
-     *
-     * @return the hash code value for this list
+     * @return the hash code of this list
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -3480,14 +2727,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Compares this list with the specified object for equality.
+     * Returns {@code true} if {@code obj} is a {@code ShortList} with the same size and equal
+     * elements at every corresponding index.
      *
-     * <p>Returns {@code true} if and only if the specified object is also a ShortList,
-     * both lists have the same size, and all corresponding pairs of elements
-     * are equal.</p>
-     *
-     * @param obj the object to compare with this list for equality
-     * @return {@code true} if the specified object is equal to this list, {@code false} otherwise
+     * @param obj the object to compare with this list
+     * @return {@code true} if the lists are equal, {@code false} otherwise
+     * @see #hashCode()
      */
     @SuppressFBWarnings
     @Override
@@ -3504,13 +2749,14 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Returns a string representation of this list.
+     * Returns the elements in list order, enclosed in square brackets and separated
+     * by a comma and a space. An empty list is represented by {@code []}.
      *
-     * <p>The string representation consists of the list's elements, enclosed in
-     * square brackets ("[]"). Adjacent elements are separated by comma and space ", ".
-     * Elements are converted to strings by String.valueOf(short).</p>
+     * <pre>{@code
+     * ShortList.of((short) 1, (short) 2, (short) 1).toString();  // "[1, 2, 1]"
+     * }</pre>
      *
-     * @return a string representation of this list
+     * @return the string representation of this list
      */
     @Override
     public String toString() {
@@ -3518,34 +2764,29 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * @throws OutOfMemoryError if {@code minCapacity} is negative or exceeds the maximum supported array size, or the enlarged array cannot be allocated
+     * Ensures that the backing array can hold at least {@code minCapacity} elements.
+     *
+     * @param minCapacity the required capacity
+     * @throws OutOfMemoryError if {@code minCapacity} is negative, exceeds the maximum supported
+     *         array size, or requires an array that cannot be allocated
      */
     private void ensureCapacity(final int minCapacity) throws OutOfMemoryError {
-        if (minCapacity < 0 || minCapacity > MAX_ARRAY_SIZE) {
-            throw new OutOfMemoryError(
-                    "Required capacity is too large: " + (minCapacity < 0 ? "it overflowed the int range" : minCapacity + " > " + MAX_ARRAY_SIZE));
-        }
+        checkedCapacity(minCapacity);
 
-        if (N.isEmpty(elementData)) {
+        if (elementData.length == 0) {
             elementData = new short[Math.max(DEFAULT_CAPACITY, minCapacity)];
-        } else if (minCapacity - elementData.length > 0) {
-            final int newCapacity = calNewCapacity(minCapacity, elementData.length);
-
-            elementData = Arrays.copyOf(elementData, newCapacity);
+        } else if (minCapacity > elementData.length) {
+            elementData = Arrays.copyOf(elementData, calNewCapacity(minCapacity, elementData.length));
         }
     }
 
     /**
-     * Writes this list to the given stream using only the elements in {@code [0, size())}.
-     *
-     * <p>The default serialized form would emit the whole backing array. That is wasteful for a list
-     * whose capacity exceeds its size, and — because {@link #ShortList(short[], int)} and
-     * {@code of(short[], int)} adopt the caller's array without copying — it would also write out
-     * whatever the caller left beyond {@code size()}. This method writes the same two fields under the
-     * same names, so streams stay readable in both directions across this change.</p>
+     * Writes the elements in {@code [0, size())} to the stream. Excluding unused capacity
+     * keeps values beyond the logical end of a shared array out of the serialized form.
+     * The field names and types are unchanged so older streams remain readable.
      *
      * @param os the stream to write to
-     * @throws IOException if writing the list size or serialized short values to {@code os} fails
+     * @throws IOException if writing the list fields fails
      */
     @Serial
     private void writeObject(final ObjectOutputStream os) throws IOException {
@@ -3558,16 +2799,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
-     * Restores this list from the given stream, rejecting a stream whose {@code size} does not fit its
-     * {@code elementData}.
-     *
-     * <p>Without this check a corrupted or hand-crafted stream would deserialize successfully and then
-     * fail much later with an {@link IndexOutOfBoundsException} from an unrelated method.</p>
+     * Restores the list after verifying that the stored size fits the backing array.
      *
      * @param is the stream to read from
-     * @throws IOException if reading the serialized fields from {@code is} fails, the stored array is null or not a {@code short[]},
-     *         or the stored size is negative or greater than the array length
-     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     * @throws IOException if reading the fields fails, the stored array is {@code null} or has the wrong type,
+     *         or the stored size is negative or exceeds the array length
+     * @throws ClassNotFoundException if a class needed to restore a field cannot be resolved
      */
     @Serial
     private void readObject(final ObjectInputStream is) throws IOException, ClassNotFoundException {
@@ -3584,184 +2821,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         size = sz;
     }
 
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Caps the expected multiset size at the 65,536 distinct values representable by this primitive type.</p>
-     */
-    @Override
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    protected <T> IntFunction<Multiset<T>> createMultisetSupplier() {
-        return (IntFunction) DEFAULT_MULTISET_SUPPLIER;
+    // Include the probe range when deciding whether the compact mask is safe.
+    private Bits16 presenceBits(final ShortList probes) {
+        return Bits16.of(elementData, size, probes.elementData, probes.size);
     }
-
-    /**
-     * Returns a bit set over all {@link #BOUND} short values in which bit {@code value & 0xFFFF} is set
-     * if and only if {@code list} contains {@code value}.
-     *
-     * @param list the list whose values are recorded
-     * @return a new {@code long[BOUND / 64]} presence bit set
-     */
-    private static long[] presenceBits(final ShortList list) {
-        final short[] a = list.elementData;
-        final long[] bits = new long[BOUND >>> 6];
-
-        for (int i = 0, len = list.size; i < len; i++) {
-            final int key = a[i] & 0xFFFF;
-            bits[key >>> 6] |= 1L << key;
-        }
-
-        return bits;
-    }
-
-    /**
-     * Tests the bit of {@code value} in a bit set built by {@link #presenceBits(ShortList)}.
-     *
-     * @param bits the presence bit set
-     * @param value the value to look up
-     * @return {@code true} if the value's bit is set
-     */
-    private static boolean isPresent(final long[] bits, final short value) {
-        final int key = value & 0xFFFF;
-
-        return (bits[key >>> 6] & (1L << key)) != 0;
-    }
-
-    /**
-     * Returns the number of occurrences of every short value in {@code list}, indexed by {@code value & 0xFFFF}.
-     *
-     * @param list the list whose values are counted
-     * @return a new {@code int[BOUND]} occurrence table
-     */
-    private static int[] occurrenceTable(final ShortList list) {
-        final short[] a = list.elementData;
-        final int[] occurrences = new int[BOUND];
-
-        for (int i = 0, len = list.size; i < len; i++) {
-            occurrences[a[i] & 0xFFFF]++;
-        }
-
-        return occurrences;
-    }
-
-    /*
-     * The count-table loops of intersection/difference/symmetricDifference are kept out of the public methods on purpose: a
-     * separate method gets its own JIT profile. While the loops were part of the public methods, a JVM that had warmed a
-     * method up on the Multiset path only compiled the table loop later without inlining its per-element add (low call-site
-     * frequency in the stale profile), and the loop then ran several times slower than normal, slower even than the Multiset path.
-     */
-
-    /**
-     * Count-table path of {@link #intersection(ShortList)}: appends to {@code result} each element of this list that still has
-     * an unmatched occurrence in {@code b}.
-     *
-     * @param b the list whose occurrences are counted
-     * @param result the result list to append to
-     * @return {@code result}
-     */
-    private ShortList intersectionByCountTable(final ShortList b, final ShortList result) {
-        final int[] bOccurrences = occurrenceTable(b);
-        int remainingOccurrences = b.size();
-
-        for (int i = 0, len = size(); i < len; i++) {
-            final int key = elementData[i] & 0xFFFF;
-
-            if (bOccurrences[key] > 0) {
-                bOccurrences[key]--;
-                result.add(elementData[i]);
-
-                if (--remainingOccurrences == 0) {
-                    break;
-                }
-            }
-        }
-
-        return result;
-    }
-
-    /**
-     * Count-table path of {@link #difference(ShortList)}: appends to {@code result} each element of this list that has no
-     * unmatched occurrence left in {@code b}.
-     *
-     * @param b the list whose occurrences are counted
-     * @param result the result list to append to
-     * @return {@code result}
-     */
-    private ShortList differenceByCountTable(final ShortList b, final ShortList result) {
-        final int[] bOccurrences = occurrenceTable(b);
-        int remainingOccurrences = b.size();
-
-        for (int i = 0, len = size(); i < len; i++) {
-            final int key = elementData[i] & 0xFFFF;
-
-            if (bOccurrences[key] > 0) {
-                bOccurrences[key]--;
-
-                if (--remainingOccurrences == 0) {
-                    final int tailLen = len - i - 1;
-
-                    if (tailLen > 0) {
-                        result.ensureCapacity(result.size + tailLen);
-                        N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
-                        result.size += tailLen;
-                    }
-
-                    break;
-                }
-            } else {
-                result.add(elementData[i]);
-            }
-        }
-
-        return result;
-    }
-
-    /**
-     * Count-table path of {@link #symmetricDifference(ShortList)}: appends the unmatched elements of this list, then the
-     * unmatched occurrences of {@code b} in index order.
-     *
-     * @param b the list whose occurrences are counted
-     * @param result the result list to append to
-     * @return {@code result}
-     */
-    private ShortList symmetricDifferenceByCountTable(final ShortList b, final ShortList result) {
-        final int[] bOccurrences = occurrenceTable(b);
-        // Multiset.isEmpty() of the boxed path in symmetricDifference is "no occurrence of b left", i.e. remainingOccurrences == 0.
-        int remainingOccurrences = b.size();
-
-        for (int i = 0, len = size(); i < len; i++) {
-            final int key = elementData[i] & 0xFFFF;
-
-            if (bOccurrences[key] > 0) {
-                bOccurrences[key]--;
-
-                if (--remainingOccurrences == 0) {
-                    final int tailLen = len - i - 1;
-
-                    if (tailLen > 0) {
-                        result.ensureCapacity(result.size + tailLen);
-                        N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
-                        result.size += tailLen;
-                    }
-
-                    return result;
-                }
-            } else {
-                result.add(elementData[i]);
-            }
-        }
-
-        for (int i = 0, len = b.size(); i < len && remainingOccurrences > 0; i++) {
-            final int key = b.elementData[i] & 0xFFFF;
-
-            if (bOccurrences[key] > 0) {
-                bOccurrences[key]--;
-                remainingOccurrences--;
-                result.add(b.elementData[i]);
-            }
-        }
-
-        return result;
-    }
-
 }

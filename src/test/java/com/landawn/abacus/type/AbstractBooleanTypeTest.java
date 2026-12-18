@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -491,6 +492,91 @@ public class AbstractBooleanTypeTest extends TestBase {
         assertNull(createType(MutableBoolean.class).valueOf(ideographicSpace));
         assertEquals(OptionalBoolean.of(true), createType(OptionalBoolean.class).valueOf(ideographicSpace + "1"));
         assertEquals(OptionalBoolean.empty(), createType(OptionalBoolean.class).valueOf(ideographicSpace));
+    }
+
+    @Test
+    public void missingBooleanWriterIsRejectedBeforeReadingOptions() {
+        for (final Type<?> target : new Type<?>[] { type, Type.of(boolean.class), Type.of("BooleanChar"), Type.of("BooleanInt"), Type.of(MutableBoolean.class),
+                Type.of(AtomicBoolean.class), Type.of(OptionalBoolean.class) }) {
+            assertThrows(NullPointerException.class, () -> target.serializeTo(null, null, config), target.name());
+        }
+        verifyNoInteractions(config);
+    }
+
+    @Test
+    public void paddedBooleanSlicesKeepTheOriginalDiagnosticAtASurrogateBoundary() {
+        for (final String input : new String[] { " ".repeat(63) + Character.toString(0x1F4DA), "x".repeat(64), "\u0001".repeat(4096), " - 1 " }) {
+            final char[] chars = ("ignored" + input + "ignored").toCharArray();
+            for (final Type<?> target : new Type<?>[] { type, Type.of(boolean.class), Type.of("BooleanChar"), Type.of("BooleanInt"),
+                    Type.of(MutableBoolean.class), Type.of(AtomicBoolean.class), Type.of(OptionalBoolean.class) }) {
+                final String expected = assertThrows(IllegalArgumentException.class, () -> target.valueOf(input)).getMessage();
+                final String actual = assertThrows(IllegalArgumentException.class, () -> target.valueOf(chars, 7, input.length())).getMessage();
+                assertEquals(expected, actual, target.name());
+            }
+        }
+    }
+
+    @Test
+    public void wrappedBooleanSlicesRespectPaddingEmptyValuesAndRegionBounds() {
+        final AtomicBooleanType atomic = new AtomicBooleanType();
+        final MutableBooleanType mutable = new MutableBooleanType();
+        final OptionalBooleanType optional = new OptionalBooleanType();
+        for (final String token : new String[] { "1", "y", " N ", "0", " TrUe\u3000", "\u0001fALsE\t", "-1", "  ", "\u3000", "" }) {
+            final char[] region = ("[" + token + "]").toCharArray();
+            final AtomicBoolean expected = atomic.valueOf(token);
+            final AtomicBoolean actual = atomic.valueOf(region, 1, token.length());
+            assertEquals(expected == null ? null : expected.get(), actual == null ? null : actual.get(), token);
+            assertEquals(mutable.valueOf(token), mutable.valueOf(region, 1, token.length()), token);
+            assertEquals(optional.valueOf(token), optional.valueOf(region, 1, token.length()), token);
+        }
+        assertNull(atomic.valueOf(null, 0, 1));
+        assertNull(mutable.valueOf(null, 0, 1));
+        assertEquals(OptionalBoolean.empty(), optional.valueOf(null, 0, 1));
+        for (final Type<?> reader : new Type<?>[] { atomic, mutable, optional }) {
+            assertThrows(IndexOutOfBoundsException.class, () -> reader.valueOf(new char[1], 2, 0));
+            assertThrows(IndexOutOfBoundsException.class, () -> reader.valueOf(new char[1], 1, 1));
+        }
+    }
+
+    @Test
+    public void customBooleanReadersStillReceiveTheirOriginalText() {
+        final AbstractBooleanType custom = new AbstractBooleanType("customFlag") {
+            @Override
+            public Class<Boolean> javaType() {
+                return Boolean.class;
+            }
+
+            @Override
+            public Boolean valueOf(final String input) {
+                return " Y ".equals(input) ? Boolean.FALSE : super.valueOf(input);
+            }
+        };
+        final MutableBooleanType customWrapper = new MutableBooleanType() {
+            @Override
+            public MutableBoolean valueOf(final String input) {
+                return MutableBoolean.of("opted in".equals(input));
+            }
+        };
+
+        final AtomicBooleanType atomic = new AtomicBooleanType() {
+            @Override
+            public AtomicBoolean valueOf(final String input) {
+                return new AtomicBoolean(" Y ".equals(input));
+            }
+        };
+        final OptionalBooleanType optional = new OptionalBooleanType() {
+            @Override
+            public OptionalBoolean valueOf(final String input) {
+                return OptionalBoolean.of(" Y ".equals(input));
+            }
+        };
+
+        assertEquals(Boolean.FALSE, custom.valueOf("x Y x".toCharArray(), 1, 3));
+        assertEquals(Boolean.TRUE, custom.valueOf("Y".toCharArray(), 0, 1));
+        assertTrue(customWrapper.valueOf("opted in".toCharArray(), 0, 8).value());
+        assertFalse(customWrapper.valueOf("true".toCharArray(), 0, 4).value());
+        assertTrue(atomic.valueOf("x Y x".toCharArray(), 1, 3).get());
+        assertEquals(OptionalBoolean.of(true), optional.valueOf("x Y x".toCharArray(), 1, 3));
     }
 
     private static void assertCharArrayMatchesString(final Type<Boolean> type, final char[] cbuf) {

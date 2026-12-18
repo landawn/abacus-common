@@ -21,8 +21,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
-import com.landawn.abacus.parser.XmlSerConfig;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
@@ -60,12 +59,6 @@ import com.landawn.abacus.util.Strings;
 public class RangeType<T extends Comparable<? super T>> extends AbstractType<Range<T>> {
 
     /**
-     * Shared {@code String} type handler used by {@link #serializeTo(CharacterWriter, Range, JsonXmlSerConfig)}
-     * to emit the bracket notation produced by {@link #stringOf(Range)} as a JSON/XML string value.
-     */
-    static final Type<String> strType = TypeFactory.getType(String.class);
-
-    /**
      * The type name identifier for Range type, equal to the simple class name {@code "Range"}.
      */
     public static final String RANGE = Range.class.getSimpleName();
@@ -93,7 +86,7 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
         this(TypeFactory.getType(parameterTypeName));
     }
 
-    private RangeType(final Type<T> elementType) {
+    RangeType(final Type<T> elementType) {
         super(RANGE + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN);
 
         declaringName = RANGE + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
@@ -180,13 +173,6 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      * value is read back, to millisecond precision, in the system default zone). {@code LocalDate}/{@code LocalTime}/
      * {@code LocalDateTime} endpoints are written as ISO text and round-trip exactly.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip, subject to the endpoint
-     * caveat above; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the Range to convert to string
      * @return the string representation of the Range, or {@code null} if the input is {@code null}
      * @throws RuntimeException if an endpoint cannot be serialized by its selected type handler.
@@ -200,24 +186,27 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
             return null; // NOSONAR
         }
 
-        return formatRange(x, Utils.jsc);
+        return formatRange(x, Utils.Json.CONFIG);
+    }
+
+    @Override
+    String textForWriter(final Range<T> value, final CharacterWriter writer, final JsonXmlSerConfig<?> config) {
+        final JsonSerConfig slots = rawJsonConfig(config);
+        // Endpoints may point to an ancestor already active on the enclosing writer.
+        final String text = writer instanceof BufferedJsonWriter && slots.isCircularReferenceSupported()
+                ? ParserUtil.serializeEmbeddedContainer(Utils.Json.PARSER, value, this, slots, writer)
+                : formatRange(value, slots);
+
+        // A range always starts with '[' or '('. Only a circular edge can produce the literal null.
+        return NULL_STRING.equals(text) ? null : text;
     }
 
     private String formatRange(final Range<T> x, final JsonSerConfig slotConfig) {
-        final BoundType boundType = x.boundType();
-        final char prefix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.OPEN_CLOSED) ? SK._PARENTHESIS_L : SK._BRACKET_L;
-        final char postfix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.CLOSED_OPEN) ? SK._PARENTHESIS_R : SK._BRACKET_R;
-
         final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
         Throwable failure = null;
 
         try {
-            bw.write(prefix);
-            AbstractTupleType.serializeSlot(bw, elementType, x.lowerEndpoint(), slotConfig);
-            bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-            AbstractTupleType.serializeSlot(bw, elementType, x.upperEndpoint(), slotConfig);
-            bw.write(postfix);
-
+            writeRawJson(bw, x, slotConfig);
             return bw.toString();
         } catch (final IOException e) {
             final UncheckedIOException uncheckedException = new UncheckedIOException(e);
@@ -228,6 +217,29 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
             throw e;
         } finally {
             Utils.recycle(bw, failure);
+        }
+    }
+
+    @Override
+    void writeRawJson(final BufferedJsonWriter bw, final Range<T> x, final JsonSerConfig slotConfig) throws IOException {
+        // A range is immutable but an endpoint can hold a reference back to it.
+        if (!AbstractTupleType.enterMutableContainer(x, slotConfig)) {
+            bw.write(NULL_CHAR_ARRAY);
+            return;
+        }
+
+        try {
+            final BoundType boundType = x.boundType();
+            final char prefix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.OPEN_CLOSED) ? SK._PARENTHESIS_L : SK._BRACKET_L;
+            final char postfix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.CLOSED_OPEN) ? SK._PARENTHESIS_R : SK._BRACKET_R;
+
+            bw.write(prefix);
+            AbstractTupleType.serializeSlot(bw, elementType, x.lowerEndpoint(), slotConfig);
+            bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+            AbstractTupleType.serializeSlot(bw, elementType, x.upperEndpoint(), slotConfig);
+            bw.write(postfix);
+        } finally {
+            AbstractTupleType.exitMutableContainer(x);
         }
     }
 
@@ -245,10 +257,6 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      * For integral endpoint types, unquoted decimals such as {@code 1.5} may truncate toward zero under
      * the JSON parser's numeric conversion rules. Quoted fractions are rejected; tokens that cannot be
      * converted numerically are passed to the declared element type's text parser.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse
      * @return the parsed Range object, or {@code null} if the input string is {@code null} or empty after
@@ -277,21 +285,17 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
             return null; // NOSONAR
         }
 
-        if (str.length() < 3) {
-            throw new IllegalArgumentException("Invalid Range format. Expected format like '[lower, upper]' but got: " + str);
-        }
-
         final char prefix = str.charAt(0);
         final char postfix = str.charAt(str.length() - 1);
 
-        if (!(prefix == SK._PARENTHESIS_L || prefix == SK._BRACKET_L) || !(postfix == SK._PARENTHESIS_R || postfix == SK._BRACKET_R)) {
-            throw new IllegalArgumentException("Invalid Range format. Expected format like '[lower, upper]' but got: " + str);
+        if (str.length() < 3 || !(prefix == SK._PARENTHESIS_L || prefix == SK._BRACKET_L) || !(postfix == SK._PARENTHESIS_R || postfix == SK._BRACKET_R)) {
+            throw new IllegalArgumentException("Invalid Range format. Expected format like '[lower, upper]' but got: " + describeForMessage(str));
         }
 
-        final Object[] endpoints = (Object[]) Utils.jsonParser.deserialize(str, 1, str.length() - 1, Utils.jdc, endpointArrayType);
+        final Object[] endpoints = (Object[]) Utils.Json.PARSER.deserialize(str, 1, str.length() - 1, Utils.Json.READ_CONFIG, endpointArrayType);
 
         if ((endpoints == null) || (endpoints.length != 2)) {
-            throw new IllegalArgumentException("Invalid Range format. Expected exactly 2 endpoints but got: " + str);
+            throw new IllegalArgumentException("Invalid Range format. Expected exactly 2 endpoints but got: " + describeForMessage(str));
         }
 
         final T lowerEndpoint = (T) endpoints[0];
@@ -308,16 +312,8 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      * Appends the string representation of a Range to the given Appendable.
      * The format depends on the bound type and includes the appropriate brackets/parentheses.
      * If the Range is {@code null}, appends "null".
-     * <p>
-     * Unlike the general {@code appendTo} contract (a {@code toString()}-style rendering), the text appended for a
-     * non-null range is exactly {@link #stringOf(Range)}: each endpoint keeps its serialized form, so {@code String}
-     * endpoints are JSON-quoted and escaped ({@code Range.closed("a", "b")} is appended as {@code ["a", "b"]}, not
-     * as {@code Range.toString()}'s {@code [a, b]}), and the appended text can be read back by
-     * {@link #valueOf(String)}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} appends the bracket notation as is, whereas
-     * {@code serializeTo} writes that same text as a JSON/XML string value (applying string quotation and character
-     * escaping per the serialization config) and is used by the JSON/XML serializers.
+     * String endpoints retain their JSON quotation and escaping. For example, appending
+     * {@code Range.closed("a", "b")} writes {@code ["a", "b"]}.
      *
      * @param appendable the Appendable to write to (e.g., StringBuilder, Writer)
      * @param x the Range to append
@@ -327,26 +323,14 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      */
     @Override
     public void appendTo(final Appendable appendable, final Range<T> x) throws NullPointerException, IOException, RuntimeException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
-     * Writes the character representation of a Range to the given CharacterWriter.
-     * The Range is first converted to a string representation, then written as a quoted string
-     * according to the serialization configuration.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} writes the bracket notation of {@link #stringOf(Range)} as a
-     * JSON/XML string value (quoted and escaped), whereas {@link #appendTo(Appendable, Range)} appends that same
-     * bracket notation as is (its endpoints keep their serialized, e.g. JSON-quoted, form).
+     * Writes the bracket notation as a string with the configured quotation and escaping.
+     * With circular-reference handling enabled, a reference to an active range or endpoint
+     * is written as the literal {@code null}. Otherwise, a cycle fails serialization.
+     * Null endpoints cannot be read back into a range.
      *
      * @param writer the CharacterWriter to write to
      * @param x the Range to write
@@ -358,14 +342,6 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
     @Override
     public void serializeTo(final CharacterWriter writer, final Range<T> x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            // Propagate XML's present-null Nullable rejection into structured Range endpoints, matching AbstractTupleType.serializeSlot.
-            final JsonSerConfig slotConfig = (config instanceof XmlSerConfig || config instanceof XmlEmbeddedJsonConfig)
-                    ? AbstractTupleType.XML_SLOT_JSON_CONFIG
-                    : Utils.jsc;
-            strType.serializeTo(writer, formatRange(x, slotConfig), config);
-        }
+        super.serializeTo(writer, x, config);
     }
 }

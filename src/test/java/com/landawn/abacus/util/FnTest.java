@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,9 +48,9 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableArray;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
-import com.landawn.abacus.util.function.BiFunction;
 import com.landawn.abacus.util.u.OptionalBoolean;
 import com.landawn.abacus.util.u.OptionalInt;
+import com.landawn.abacus.util.function.BiFunction;
 import com.landawn.abacus.util.function.BiPredicate;
 import com.landawn.abacus.util.function.BooleanSupplier;
 import com.landawn.abacus.util.function.Consumer;
@@ -60,6 +61,53 @@ import com.landawn.abacus.util.function.Supplier;
 import com.landawn.abacus.util.function.TriFunction;
 
 public class FnTest extends FnTestSupport {
+
+    @Test
+    void repeatedPredicatesRemainStatefulAndShortCircuitAtTheFirstDecisiveCall() {
+        final AtomicInteger calls = new AtomicInteger();
+        final int size = Integer.MAX_VALUE;
+        final Predicate<Integer> fewerThan = n -> calls.incrementAndGet() < n;
+        final Predicate<Integer> reached = n -> calls.incrementAndGet() >= n;
+        final Predicate<Integer> all = Fn.and(ImmutableCollection.wrap(Collections.nCopies(size, fewerThan)));
+        final Predicate<Integer> any = Fn.or(Collections.nCopies(size, reached));
+        assertFalse(all.test(4));
+        assertEquals(4, calls.get());
+        assertTrue(any.test(7));
+        assertEquals(7, calls.get());
+
+        final BiPredicate<Integer, Integer> belowSum = (a, b) -> calls.incrementAndGet() < a + b;
+        final BiPredicate<Integer, Integer> sumReached = (a, b) -> calls.incrementAndGet() >= a + b;
+        assertFalse(Fn.and(Collections.nCopies(size, belowSum)).test(5, 6));
+        assertEquals(11, calls.get());
+        assertTrue(Fn.or(ImmutableList.wrap(Collections.nCopies(size, sumReached))).test(6, 9));
+        assertEquals(15, calls.get());
+        assertThrows(IllegalArgumentException.class, () -> Fn.or(Collections.nCopies(size, (Predicate<Integer>) null)));
+        assertThrows(IllegalArgumentException.class, () -> Fn.and(Collections.nCopies(size, (BiPredicate<Integer, Integer>) null)));
+    }
+
+    @Test
+    void predicateMultisetCapturesCountsAndOrderBeforeTheFirstTest() {
+        final Multiset<Predicate<Integer>> predicates = new Multiset<>(LinkedHashMap.class);
+        final List<Integer> calls = new ArrayList<>();
+        predicates.add(n -> {
+            calls.add(n);
+            return true;
+        }, 2);
+        predicates.add(n -> {
+            calls.add(-n);
+            return false;
+        }, Integer.MAX_VALUE);
+        final Predicate<Integer> all = Fn.and(predicates);
+        final Predicate<Integer> any = Fn.or(predicates);
+        predicates.clear();
+        assertFalse(all.test(3));
+        assertTrue(any.test(5));
+        assertEquals(List.of(3, 3, -3, 5), calls);
+
+        predicates.add(n -> true, Integer.MAX_VALUE);
+        predicates.add(null);
+        assertThrows(IllegalArgumentException.class, () -> Fn.or(ImmutableCollection.wrap(predicates)));
+    }
 
     @Test
     public void testAndOr() {
@@ -660,6 +708,7 @@ public class FnTest extends FnTestSupport {
             Fn.println().accept("hello");
             Fn.println("=").accept("key", "value");
             Fn.println(" -> ").accept(new int[] { 1, 2 }, "x");
+            Fn.println("").accept(new int[] { 3 }, List.of("four"));
         } finally {
             System.setOut(original);
         }
@@ -667,6 +716,7 @@ public class FnTest extends FnTestSupport {
         assertTrue(printed.contains("hello"));
         assertTrue(printed.contains("key=value"));
         assertTrue(printed.contains("[1, 2] -> x"));
+        assertTrue(printed.contains("[3][four]"));
         assertThrows(IllegalArgumentException.class, () -> Fn.println(null));
         assertDoesNotThrow(() -> Fn.println(":").accept("a", "b"));
         assertDoesNotThrow(() -> Fn.println(", ").accept("a", "b"));
@@ -1004,6 +1054,64 @@ public class FnTest extends FnTestSupport {
         assertThrows(IllegalArgumentException.class, () -> Fn.or(Arrays.<java.util.function.Predicate<String>> asList(s -> true, null)));
         assertThrows(IllegalArgumentException.class, () -> Fn.and(Arrays.<java.util.function.BiPredicate<String, String>> asList(String::equals, null)));
         assertThrows(IllegalArgumentException.class, () -> Fn.or(Arrays.<java.util.function.BiPredicate<String, String>> asList(String::equals, null)));
+    }
+
+    @Test
+    public void testFutureDefaultInspectsEachExecutionCauseOnce() {
+        final AssertionError error = new AssertionError("nested");
+        final ExecutionException nested = new ExecutionException("wrapper", error) {
+            private boolean observed;
+
+            @Override
+            public synchronized Throwable getCause() {
+                if (observed) {
+                    throw new IllegalStateException("Repeated cause lookup");
+                }
+
+                observed = true;
+                return super.getCause();
+            }
+        };
+
+        final Future<String> future = failingFuture(new ExecutionException(nested));
+        final RuntimeException thrown = assertThrows(RuntimeException.class, () -> Fn.futureGetOrDefaultOnError("fallback").apply(future));
+        assertSame(error, thrown.getCause());
+    }
+
+    @Test
+    public void testFutureDefaultDoesNotRevisitCyclicExecutionCauses() {
+        final class ReadOnce extends ExecutionException {
+            private int reads;
+
+            @Override
+            public synchronized Throwable getCause() {
+                assertEquals(1, ++reads, "ExecutionException.getCause() was called twice");
+                return super.getCause();
+            }
+        }
+
+        final ReadOnce first = new ReadOnce();
+        final ReadOnce second = new ReadOnce();
+        first.initCause(second);
+        second.initCause(first);
+
+        assertEquals("fallback", Fn.futureGetOrDefaultOnError("fallback").apply(failingFuture(first)));
+        assertEquals(1, first.reads);
+        assertEquals(1, second.reads);
+    }
+
+    @Test
+    public void testFutureDefaultHandlesErrorsUpToTheExecutionWrapperLimit() {
+        final AssertionError error = new AssertionError("task failed");
+        ExecutionException failure = new ExecutionException("wrapper", error);
+        for (int i = 1; i < ExceptionUtil.MAX_DEPTH_FOR_LOOP_CAUSE; i++) {
+            failure = new ExecutionException("wrapper", failure);
+        }
+
+        final Function<Future<String>, String> getter = Fn.futureGetOrDefaultOnError("fallback");
+        final Future<String> atLimit = failingFuture(failure);
+        assertSame(error, assertThrows(RuntimeException.class, () -> getter.apply(atLimit)).getCause());
+        assertEquals("fallback", getter.apply(failingFuture(new ExecutionException("one more", failure))));
     }
 
     @Test

@@ -2,6 +2,9 @@ package com.landawn.abacus.util.stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
@@ -18,15 +21,19 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.AsyncExecutor;
+import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.MutableBoolean;
 
 /**
@@ -77,6 +84,16 @@ public class DeepReview20261130BufferedCloseStopTest extends TestBase {
      * {@code isTarget} accepts.
      */
     static Object find(final Object root, final Predicate<Object> isTarget) throws IllegalAccessException {
+        final Object found = findOrNull(root, isTarget);
+
+        if (found == null) {
+            throw new AssertionError("not reachable from " + root);
+        }
+
+        return found;
+    }
+
+    private static Object findOrNull(final Object root, final Predicate<Object> isTarget) throws IllegalAccessException {
         final Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         final ArrayDeque<Object> queue = new ArrayDeque<>();
         queue.add(root);
@@ -106,7 +123,12 @@ public class DeepReview20261130BufferedCloseStopTest extends TestBase {
                 continue;
             }
 
-            if (o instanceof final Collection<?> c) {
+            if (o instanceof final AtomicReference<?> ref) {
+                final Object value = ref.get();
+                if (value != null) {
+                    queue.add(value);
+                }
+            } else if (o instanceof final Collection<?> c) {
                 for (final Object e : c.toArray()) {
                     if (e != null) {
                         queue.add(e);
@@ -134,7 +156,63 @@ public class DeepReview20261130BufferedCloseStopTest extends TestBase {
             }
         }
 
-        throw new AssertionError("not reachable from " + root);
+        assertTrue(queue.isEmpty(), "inspection reached its safety limit");
+        return null;
+    }
+
+    @Test
+    void closeBeforeStartupReleasesInputSnapshotsWithoutReadingThem() throws Exception {
+        final List<Integer> other = List.of(2, 3);
+
+        for (final Function<Iterator<Integer>, Stream<?>> factory : List.<Function<Iterator<Integer>, Stream<?>>> of(
+                it -> Stream.parallelConcatIterators(List.of(it), 1, 4), it -> Stream.parallelZip(it, other.iterator(), Integer::sum, 2),
+                it -> Stream.parallelZip(it, other.iterator(), 0, 0, Integer::sum, 2),
+                it -> Stream.parallelZip(it, other.iterator(), other.iterator(), (a, b, c) -> a + b + c, 2),
+                it -> Stream.parallelZip(it, other.iterator(), other.iterator(), 0, 0, 0, (a, b, c) -> a + b + c, 2),
+                it -> Stream.parallelZipIterators(List.of(it, other.iterator()), row -> row, 2),
+                it -> Stream.parallelZipIterators(List.of(it, other.iterator()), List.of(0, 0), row -> row, 2),
+                it -> Stream.parallelMergeIterators(List.of(it, other.iterator(), other.iterator(), other.iterator()), (a, b) -> MergeResult.TAKE_FIRST, 2),
+                it -> Stream.parallelMerge(List.of(Stream.of(it), Stream.of(other), Stream.of(other), Stream.of(other)), (a, b) -> MergeResult.TAKE_FIRST,
+                        2))) {
+            final Iterator<Integer> source = List.of(1).iterator();
+            final Stream<?> stream = factory.apply(source);
+            final Iterator<?> view = stream.iteratorEx();
+            try (stream) {
+                assertSame(source, find(view, value -> value == source));
+            }
+            // Inspect before probing again. A later hasNext() could itself drop the stale child.
+            assertNull(findOrNull(view, value -> value == source));
+            assertFalse(view.hasNext());
+            assertEquals(1, source.next());
+        }
+    }
+
+    @Test
+    void startingWorkersDetachesFactoryEvenWhenSubmissionFails() throws Exception {
+        final RejectedExecutionException failure = new RejectedExecutionException();
+        for (final boolean reject : List.of(false, true)) {
+            final AsyncExecutor executor = new AsyncExecutor(command -> {
+                if (reject) {
+                    throw failure;
+                }
+                command.run();
+            });
+            final Iterator<Integer> source = List.of(1, 2).iterator();
+            final Stream<Integer> stream = Stream.parallelZip(source, List.of(3, 4).iterator(), Integer::sum, 2, executor);
+            final Iterator<Integer> view = stream.iteratorEx();
+            try (stream) {
+                if (reject) {
+                    assertSame(failure, assertThrows(RejectedExecutionException.class, view::hasNext));
+                    assertNull(findOrNull(view, value -> value == source));
+                    assertFalse(view.hasNext());
+                } else {
+                    assertEquals(4, view.next());
+                }
+            }
+            assertNull(findOrNull(view, value -> value == source));
+            assertFalse(view.hasNext());
+            assertEquals(reject ? 1 : 2, source.next());
+        }
     }
 
     static <T> List<T> fieldValues(final Object owner, final Class<T> type) throws IllegalAccessException {

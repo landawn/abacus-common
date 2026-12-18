@@ -30,6 +30,126 @@ import com.landawn.abacus.util.stream.Stream;
 public class MultisetIterationTest extends MultisetTestSupport {
 
     @Test
+    public void occurrenceOrderFollowsBackingEntriesAcrossSkips() {
+        final Multiset<String> values = new Multiset<>(java.util.LinkedHashMap.class);
+        values.add("a");
+        values.add("b");
+        values.add(null, 2);
+        values.add("a", 2);
+        values.add("b");
+
+        final List<String> expected = Arrays.asList("a", "a", "a", "b", "b", null, null);
+        final List<String> visited = new ArrayList<>();
+        values.forEach(e -> visited.add(e));
+        assertEquals(expected, visited);
+        assertEquals(expected, values.iterator().toList());
+        assertEquals(expected, Arrays.asList(values.toArray()));
+        assertEquals(expected, values.elements().toList());
+        assertEquals(Arrays.asList("a", "b", null), values.entries().map(Entry::element).toList());
+
+        for (int i = 0; i <= expected.size(); i++) {
+            assertEquals(expected.subList(i, expected.size()), values.iterator().skip(i / 2).skip(i - i / 2).toList());
+        }
+    }
+
+    @Test
+    public void skippedOccurrencesResumeAtTheFailedEntry() {
+        final List<Map.Entry<String, MutableInt>> entries = List.of(Map.entry("a", MutableInt.of(2)), Map.entry("b", MutableInt.of(3)),
+                Map.entry("c", MutableInt.of(1)));
+        final Multiset<String> values = new Multiset<>(new java.util.AbstractMap<String, MutableInt>() {
+            @Override
+            public Set<Map.Entry<String, MutableInt>> entrySet() {
+                return new java.util.AbstractSet<>() {
+                    @Override
+                    public int size() {
+                        return entries.size();
+                    }
+
+                    @Override
+                    public Iterator<Map.Entry<String, MutableInt>> iterator() {
+                        final Iterator<Map.Entry<String, MutableInt>> source = entries.iterator();
+                        return new Iterator<>() {
+                            private int reads;
+
+                            @Override
+                            public boolean hasNext() {
+                                return source.hasNext();
+                            }
+
+                            @Override
+                            public Map.Entry<String, MutableInt> next() {
+                                if (++reads == 2) {
+                                    throw new IllegalStateException("transient read failure");
+                                }
+                                return source.next();
+                            }
+                        };
+                    }
+                };
+            }
+        });
+
+        final ObjIterator<String> tail = values.iterator().skip(1).skip(3);
+        assertThrows(IllegalStateException.class, tail::hasNext);
+        assertEquals(List.of("b", "c"), tail.toList());
+    }
+
+    @Test
+    public void exhaustedIteratorsReleaseBackingEntries() throws IllegalAccessException {
+        final Multiset<String> source = Multiset.of("a", "a", "b");
+        final ObjIterator<String> counted = source.iterator();
+        assertTrue(counted.hasNext());
+        assertEquals(3, counted.count());
+        final ObjIterator<String> skipped = source.iterator();
+        assertFalse(skipped.skip(Long.MAX_VALUE).skip(Long.MAX_VALUE).hasNext());
+        final Iterator<?> walked = source.iterator();
+        walked.forEachRemaining(e -> {
+        });
+        final Iterator<?> entries = source.entrySet().iterator();
+        entries.forEachRemaining(e -> {
+        });
+
+        for (final Iterator<?> iter : List.of(counted, skipped, walked, entries)) {
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+            // Synthetic captures can keep the entire multiset alive even when the last element has been cleared.
+            for (final java.lang.reflect.Field field : iter.getClass().getDeclaredFields()) {
+                if (!field.getType().isPrimitive() && !java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                    field.setAccessible(true);
+                    final Object ref = field.get(iter);
+                    assertFalse(ref instanceof Iterator<?> || ref instanceof Map<?, ?> || ref instanceof Multiset<?>, field::toString);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void orderedOccurrenceSpliteratorInheritsOrderBeforeBindingOrSplitting() {
+        final Multiset<String> values = new Multiset<>(java.util.LinkedHashMap.class);
+        final Spliterator<String> all = values.spliterator();
+        assertTrue(all.hasCharacteristics(Spliterator.ORDERED | Spliterator.SIZED | Spliterator.SUBSIZED));
+        assertFalse(all.hasCharacteristics(Spliterator.DISTINCT));
+        final java.util.stream.Stream<String> parallel = values.parallelStream();
+
+        values.add("c", 12_000);
+        values.add("a", 5_000);
+        values.add("b", 7_000);
+        assertEquals(List.of("c", "a", "b"), parallel.distinct().toList());
+        final Spliterator<String> prefix = all.trySplit();
+        assertNotNull(prefix);
+        assertTrue(prefix.hasCharacteristics(Spliterator.ORDERED));
+        assertEquals(24_000L, prefix.getExactSizeIfKnown() + all.getExactSizeIfKnown());
+        final List<String> ordered = new ArrayList<>();
+        prefix.forEachRemaining(ordered::add);
+        all.forEachRemaining(ordered::add);
+        assertEquals(values.iterator().toList(), ordered);
+
+        final Multiset<String> sorted = new Multiset<>(java.util.TreeMap.class);
+        assertTrue(sorted.spliterator().hasCharacteristics(Spliterator.ORDERED));
+        assertFalse(new Multiset<>().spliterator().hasCharacteristics(Spliterator.ORDERED));
+    }
+
+    @Test
     public void testJdkStreamsBindCountsAndElementsAtTerminalOperation() {
         final Multiset<String> source = Multiset.of("old");
         final java.util.stream.Stream<String> sequential = source.stream();

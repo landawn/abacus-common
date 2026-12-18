@@ -182,12 +182,6 @@ public final class BeanType<T> extends AbstractType<T> {
      * Serializes a bean instance to its JSON string representation.
      * Uses the internal JSON parser with default serialization configuration.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the bean instance to serialize; may be {@code null}
      * @return the JSON string representation of the bean,
      *         or {@code null} if {@code x} is {@code null}
@@ -197,16 +191,12 @@ public final class BeanType<T> extends AbstractType<T> {
      */
     @Override
     public String stringOf(final T x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x, Utils.jsc);
+        return (x == null) ? null : Utils.Json.PARSER.serialize(x, Utils.Json.CONFIG);
     }
 
     /**
      * Deserializes a JSON string into a new bean instance of type {@code T}.
      * Uses the internal JSON parser targeting the reflection type of this handler.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to deserialize; may be {@code null}, empty, or blank
      * @return a new bean instance populated from the JSON data,
@@ -218,6 +208,6 @@ public final class BeanType<T> extends AbstractType<T> {
      */
     @Override
     public T valueOf(final String str) throws ParsingException, RuntimeException {
-        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, this);
+        return Strings.isBlank(str) ? null : Utils.Json.PARSER.deserialize(str, this);
     }
 }

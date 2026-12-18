@@ -14,7 +14,6 @@ import java.util.AbstractMap;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -689,21 +688,28 @@ public class StringsJoinTest extends StringsTestSupport {
     }
 
     @Test
-    public void testC527_selfContainingCollectionOverflowsTheStack() {
+    public void testC527_selfContainingCollectionIsRenderedOncePerJoinedElement() {
         final List<Object> self = new ArrayList<>();
         self.add("x");
         self.add(self);
 
-        assertThrows(StackOverflowError.class, () -> Strings.join(self));
-        assertThrows(StackOverflowError.class, () -> Strings.join(new Object[] { self }, ", "));
-        assertThrows(StackOverflowError.class, () -> Strings.join(self.iterator(), ", "));
+        final String rendered = "[x, (this Collection)]";
+        assertEquals("x, " + rendered, Strings.join(self));
+        assertEquals(rendered, Strings.join(new Object[] { self }, ", "));
+        assertEquals("x, " + rendered, Strings.join(self.iterator(), ", "));
+        assertEquals("<" + rendered + ">", Strings.join(self, 1, 2, "|", "<", ">", true));
 
         final Map<String, Object> map = new LinkedHashMap<>();
         map.put("k", self);
-        assertThrows(StackOverflowError.class, () -> Strings.joinEntries(map));
-        assertThrows(StackOverflowError.class, () -> Strings.concat(self, "x"));
+        assertEquals("k=" + rendered, Strings.joinEntries(map));
+        assertEquals(rendered + "x", Strings.concat(self, "x"));
 
-        // lenientFormat goes through N.deepToString and survives
+        final Object[] array = { " value ", null };
+        array[1] = array;
+        assertEquals("value|[ value , [...]]", Strings.join(array, 0, 2, "|", true));
+        assertEquals("<[ value , [...]]:" + rendered + ">", Strings.joinEntries(Map.of(array, self), 0, 1, "|", ":", "<", ">", true));
+
+        // lenientFormat delegates collection text to the collection itself.
         assertEquals("[x, (this Collection)]", Strings.lenientFormat("%s", self));
         assertEquals("[x, (this Collection)]", self.toString());
     }

@@ -19,32 +19,30 @@ package com.landawn.abacus.util;
 import java.io.Serial;
 
 /**
- * A mutable wrapper for an {@code int} value, providing methods to modify the wrapped value.
+ * A mutable wrapper for an {@code int} value. A method or lambda can update
+ * the value through a shared reference, and the caller can read it with {@link #value()}.
  *
- * <p>This class is useful in scenarios where you need to pass an integer by reference,
- * accumulate values in lambda expressions, or store frequently changing integer values
- * in collections without creating new Integer objects.</p>
+ * <p>Updates use Java {@code int} arithmetic. Overflow wraps around.
+ * Incrementing {@link Integer#MAX_VALUE} produces {@link Integer#MIN_VALUE}.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableInt instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p>The inherited {@link Number#byteValue()} and {@link Number#shortValue()} methods
+ * narrow the result of {@link #intValue()} to eight and sixteen bits, respectively.</p>
  *
- * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
- * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
- * an element of a hash set; changing the value can make the entry unreachable in its current
- * bucket.</p>
+ * <p><strong>Thread safety.</strong> This class is not thread-safe. If multiple threads
+ * access the same instance and any thread modifies it, synchronize all access externally.
+ * Operations such as {@link #getAndSet(int)} and {@link #getAndIncrement()} are not atomic.</p>
  *
- * <p>Arithmetic methods use ordinary Java {@code int} arithmetic; overflow and underflow
- * wrap around rather than throwing.</p>
+ * <p><strong>Keys and set elements.</strong> Equality, hashing, and ordering depend on the
+ * current value. Changing it while the wrapper is a map key or a set element can make
+ * the entry unreachable. Remove the wrapper before changing its value.</p>
  *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * MutableInt counter = MutableInt.of(0);
- * list.forEach(item -> counter.increment());
- * System.out.println("Count: " + counter.value());
+ * MutableInt count = MutableInt.of(0);
+ * List.of("one", "two", "three").forEach(word -> count.increment());
+ * count.value();  // 3
  * }</pre>
  *
- * <p>Note: This class is adapted from Apache Commons Lang.</p>
+ * <p>This class is adapted from Apache Commons Lang.</p>
  *
  * @see Integer
  * @see Number
@@ -53,66 +51,69 @@ import java.io.Serial;
  */
 public final class MutableInt extends Number implements Comparable<MutableInt>, Mutable {
 
+    /** Identifies compatible versions of this class during deserialization. */
     @Serial
     private static final long serialVersionUID = 512176391864L;
 
     /**
-     * The mutable int value.
+     * The current {@code int} value.
      */
     private int value;
 
     /**
-     * Constructs a new MutableInt with the default value of zero.
+     * Creates a wrapper initialized to {@code 0}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(0);
+     * MutableInt num = new MutableInt();
+     * num.value();  // 0
      * }</pre>
      *
+     * @see #of(int)
      */
     MutableInt() {
     }
 
     /**
-     * Constructs a new MutableInt with the specified initial value.
+     * Creates a wrapper with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
+     * MutableInt num = new MutableInt(10);
+     * num.value();  // 10
      * }</pre>
      *
-     * @param value the initial value to store
+     * @param value the initial value
+     * @see #of(int)
      */
     MutableInt(final int value) {
         this.value = value;
     }
 
     /**
-     * Creates a new MutableInt instance with the specified value.
-     * This is a factory method that provides a more fluent way to create instances.
+     * Creates a new {@code MutableInt} with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt count = MutableInt.of(10);
+     * MutableInt num = MutableInt.of(10);
+     * num.value();  // 10
      * }</pre>
      *
      * @param value the initial value
-     * @return a new MutableInt instance containing the specified value
+     * @return a new wrapper containing {@code value}
+     * @see #value()
      */
     public static MutableInt of(final int value) {
         return new MutableInt(value);
     }
 
     /**
-     * Returns the current int value.
+     * Returns the current {@code int} value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * int val = num.value();   // returns 42
+     * MutableInt num = MutableInt.of(10);
+     * int current = num.value();  // 10
      * }</pre>
      *
-     * @return the current int value
+     * @return the current {@code int} value
+     * @see #setValue(int)
      */
     public int value() {
         return value;
@@ -121,22 +122,17 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     //-----------------------------------------------------------------------
 
     /**
-     * Gets the value as a primitive int.
+     * Returns the current {@code int} value. This method is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * int val = num.getValue();          // returns 42, value is unchanged
-     *
-     * num.setValue(7);
-     * val = num.getValue();              // returns 7, value is unchanged
-     *
-     * MutableInt max = MutableInt.of(Integer.MAX_VALUE);
-     * val = max.getValue();              // returns 2147483647 (Integer.MAX_VALUE)
+     * MutableInt num = MutableInt.of(10);
+     * num.getValue();  // 10
+     * num.setValue(20);
+     * num.getValue();  // 20
      * }</pre>
      *
-     * @return the current int value
-     * @deprecated replaced by {@link #value()}.
+     * @return the current {@code int} value
+     * @deprecated Use {@link #value()} instead.
      */
     @Deprecated
     public int getValue() {
@@ -144,35 +140,37 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Sets the value to the specified int.
+     * Replaces the current value with {@code newValue}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * num.setValue(20);   // value is now 20
+     * num.setValue(20);
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the value to set
+     * @param newValue the value to store
+     * @see #value()
+     * @see #getAndSet(int)
+     * @see #setAndGet(int)
      */
     public void setValue(final int newValue) {
         this.value = newValue;
     }
 
     /**
-     * Returns the current value and then sets the new value.
+     * Stores {@code newValue} and returns the previous value.
+     * The read and write are separate operations. Use external synchronization for an atomic update.
      *
-     * <p><strong>Note:</strong> this is not atomic; it simply returns the previous value
-     * and assigns the new one within a single method call. External synchronization is
-     * required for concurrent use.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int old = num.getAndSet(20);   // returns 10, value is now 20
+     * int previous = num.getAndSet(20);  // 10
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the value before it was updated
+     * @param newValue the value to store
+     * @return the value before the assignment
+     * @see #setAndGet(int)
+     * @see #setValue(int)
      */
     public int getAndSet(final int newValue) {
         final int result = this.value;
@@ -181,17 +179,18 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Sets the value and then returns it.
-     * This is useful when you want to update and immediately use the new value.
+     * Stores {@code newValue} and returns the assigned value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int newVal = num.setAndGet(20);   // returns 20, value is now 20
+     * int current = num.setAndGet(20);  // 20
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the new value after it has been set
+     * @param newValue the value to store
+     * @return the assigned value, {@code newValue}
+     * @see #getAndSet(int)
+     * @see #setValue(int)
      */
     public int setAndGet(final int newValue) {
         this.value = newValue;
@@ -199,22 +198,25 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Sets the value to {@code newValue} if the predicate evaluates to {@code true} when testing the current value.
-     * If the predicate returns {@code false}, the value remains unchanged.
+     * Tests the current value once and stores {@code newValue} if the predicate returns {@code true}.
+     * If the predicate returns {@code false} or throws, this method makes no assignment.
+     * The test and assignment are separate operations.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * boolean updated = num.setIf(v -> v < 15, 20);  // returns true, value is now 20
-     * updated = num.setIf(v -> v < 15, 30);          // returns false, value remains 20
+     * num.setIf(v -> v < 15, 20);  // true
+     * num.setIf(v -> v < 15, 10);  // false
+     * num.setIf(v -> true, 20);  // true
+     * num.value();  // 20
      * }</pre>
      *
      * @param <E> the type of exception the predicate may throw
-     * @param predicate the predicate to test the current value
-     * @param newValue the new value to set if the condition is met
-     * @return {@code true} if the value was updated, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate to apply to the current value
+     * @param newValue the value to store if the predicate returns {@code true}
+     * @return the predicate result, even when {@code newValue} equals the current value
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
+     * @see #setValue(int)
      */
     public <E extends Exception> boolean setIf(final Throwables.IntPredicate<E> predicate, final int newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -230,28 +232,42 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     //-----------------------------------------------------------------------
 
     /**
-     * Increments the value by one.
+     * Increments the current value by one.
+     * The value wraps from {@link Integer#MAX_VALUE} to {@link Integer#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * num.increment();   // value is now 11
+     * num.increment();
+     * num.value();  // 11
+     *
+     * num.setValue(Integer.MAX_VALUE);
+     * num.increment();
+     * num.value();  // Integer.MIN_VALUE
      * }</pre>
      *
+     * @see #getAndIncrement()
+     * @see #incrementAndGet()
      */
     public void increment() {
         value++;
     }
 
     /**
-     * Decrements the value by one.
+     * Decrements the current value by one.
+     * The value wraps from {@link Integer#MIN_VALUE} to {@link Integer#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * num.decrement();   // value is now 9
+     * num.decrement();
+     * num.value();  // 9
+     *
+     * num.setValue(Integer.MIN_VALUE);
+     * num.decrement();
+     * num.value();  // Integer.MAX_VALUE
      * }</pre>
      *
+     * @see #getAndDecrement()
+     * @see #decrementAndGet()
      */
     public void decrement() {
         value--;
@@ -260,106 +276,127 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     //-----------------------------------------------------------------------
 
     /**
-     * Adds the specified delta to the current value.
+     * Adds {@code delta} to the current value.
+     * The result wraps around if it falls outside the {@code int} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * num.add(5);   // value is now 15
+     * num.add(3);
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
+     * @param delta the amount to add
+     * @see #subtract(int)
+     * @see #getAndAdd(int)
+     * @see #addAndGet(int)
      */
     public void add(final int delta) {
         value += delta;
     }
 
     /**
-     * Subtracts the specified delta from the current value.
+     * Subtracts {@code delta} from the current value.
+     * The result wraps around if it falls outside the {@code int} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * num.subtract(3);   // value is now 7
+     * num.subtract(3);
+     * num.value();  // 7
      * }</pre>
      *
-     * @param delta the value to subtract from the current value
+     * @param delta the amount to subtract
+     * @see #add(int)
      */
     public void subtract(final int delta) {
         value -= delta;
     }
 
     /**
-     * Returns the current value and then increments it by one.
+     * Increments the current value by one and returns the previous value.
+     * The value wraps from {@link Integer#MAX_VALUE} to {@link Integer#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int old = num.getAndIncrement();   // returns 10, value is now 11
+     * int previous = num.getAndIncrement();  // 10
+     * num.value();  // 11
      * }</pre>
      *
      * @return the value before incrementing
+     * @see #incrementAndGet()
+     * @see #increment()
      */
     public int getAndIncrement() {
         return value++;
     }
 
     /**
-     * Returns the current value and then decrements it by one.
+     * Decrements the current value by one and returns the previous value.
+     * The value wraps from {@link Integer#MIN_VALUE} to {@link Integer#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int old = num.getAndDecrement();   // returns 10, value is now 9
+     * int previous = num.getAndDecrement();  // 10
+     * num.value();  // 9
      * }</pre>
      *
      * @return the value before decrementing
+     * @see #decrementAndGet()
+     * @see #decrement()
      */
     public int getAndDecrement() {
         return value--;
     }
 
     /**
-     * Increments the value by one and then returns it.
+     * Increments the current value by one and returns the new value.
+     * The value wraps from {@link Integer#MAX_VALUE} to {@link Integer#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int newVal = num.incrementAndGet();   // returns 11, value is now 11
+     * int current = num.incrementAndGet();  // 11
+     * num.value();  // 11
      * }</pre>
      *
      * @return the value after incrementing
+     * @see #getAndIncrement()
+     * @see #increment()
      */
     public int incrementAndGet() {
         return ++value;
     }
 
     /**
-     * Decrements the value by one and then returns it.
+     * Decrements the current value by one and returns the new value.
+     * The value wraps from {@link Integer#MIN_VALUE} to {@link Integer#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int newVal = num.decrementAndGet();   // returns 9, value is now 9
+     * int current = num.decrementAndGet();  // 9
+     * num.value();  // 9
      * }</pre>
      *
      * @return the value after decrementing
+     * @see #getAndDecrement()
+     * @see #decrement()
      */
     public int decrementAndGet() {
         return --value;
     }
 
     /**
-     * Returns the current value and then adds the specified delta to it.
+     * Adds {@code delta} to the current value and returns the previous value.
+     * The result wraps around if it falls outside the {@code int} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int old = num.getAndAdd(5);   // returns 10, value is now 15
+     * int previous = num.getAndAdd(3);  // 10
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value before adding
+     * @param delta the amount to add
+     * @return the value before the addition
+     * @see #addAndGet(int)
+     * @see #add(int)
      */
     public int getAndAdd(final int delta) {
         final int prev = value;
@@ -368,16 +405,19 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Adds the specified delta to the current value and then returns it.
+     * Adds {@code delta} to the current value and returns the new value.
+     * The result wraps around if it falls outside the {@code int} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt num = MutableInt.of(10);
-     * int newVal = num.addAndGet(5);   // returns 15, value is now 15
+     * int current = num.addAndGet(3);  // 13
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value after adding
+     * @param delta the amount to add
+     * @return the value after the addition
+     * @see #getAndAdd(int)
+     * @see #add(int)
      */
     public int addAndGet(final int delta) {
         return value += delta;
@@ -387,16 +427,14 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     // shortValue and byteValue rely on Number implementation
 
     /**
-     * Returns the value of this MutableInt as an int.
-     * This method implements the abstract {@link Number} contract.
+     * Returns the current value as an {@code int}. This is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * int value = num.intValue();   // returns 42
+     * MutableInt.of(10).intValue();  // 10
      * }</pre>
      *
-     * @return the int value represented by this object
+     * @return the current value as an {@code int}
+     * @see #value()
      */
     @Override
     public int intValue() {
@@ -404,17 +442,14 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Returns the value of this MutableInt as a long.
-     * This method implements the abstract {@link Number} contract.
-     * The int value is widened to a long.
+     * Returns the current value as a {@code long}. The conversion preserves the sign and value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * long value = num.longValue();   // returns 42L
+     * MutableInt.of(-42).longValue();  // -42L
      * }</pre>
      *
-     * @return the value represented by this object after conversion to type long
+     * @return the current value as a {@code long}
+     * @see #value()
      */
     @Override
     public long longValue() {
@@ -422,18 +457,17 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Returns the value of this MutableInt as a float.
-     * This method implements the abstract {@link Number} contract.
-     * The int value is widened to a float. Note that this conversion may lose precision
-     * for very large integer values.
+     * Returns the current value as a {@code float}.
+     * The conversion is exact for every integer from -2<sup>24</sup> through 2<sup>24</sup>.
+     * Larger magnitudes may be rounded.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * float value = num.floatValue();   // returns 42.0f
+     * MutableInt.of(42).floatValue();  // 42.0f
+     * MutableInt.of(16_777_217).floatValue();  // 16_777_216.0f
      * }</pre>
      *
-     * @return the value represented by this object after conversion to type float
+     * @return the current value as a {@code float}
+     * @see #value()
      */
     @Override
     public float floatValue() {
@@ -441,17 +475,15 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Returns the value of this MutableInt as a double.
-     * This method implements the abstract {@link Number} contract.
-     * The int value is widened to a double without loss of precision.
+     * Returns the current value as a {@code double}. Every {@code int} value is exactly representable
+     * as a {@code double}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * double value = num.doubleValue();   // returns 42.0
+     * MutableInt.of(42).doubleValue();  // 42.0
      * }</pre>
      *
-     * @return the value represented by this object after conversion to type double
+     * @return the current value as a {@code double}
+     * @see #value()
      */
     @Override
     public double doubleValue() {
@@ -461,20 +493,20 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this MutableInt to another MutableInt in ascending order.
-     * Returns a negative value if this is less than the other, zero if equal,
-     * or a positive value if this is greater than the other.
+     * Compares the current values of the two wrappers using {@link Integer#compare(int, int)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableInt a = MutableInt.of(10);
      * MutableInt b = MutableInt.of(20);
-     * int result = a.compareTo(b);   // returns negative value
+     * boolean less = a.compareTo(b) < 0;  // true
+     * a.compareTo(MutableInt.of(10));  // 0
      * }</pre>
      *
-     * @param other the other MutableInt to compare to, not {@code null}
-     * @return negative if this is less, zero if equal, positive if greater
+     * @param other the wrapper to compare with this one
+     * @return a negative integer, zero, or a positive integer if this value is less than,
+     *         equal to, or greater than the other value, respectively
      * @throws NullPointerException if {@code other} is {@code null}
+     * @see #equals(Object)
      */
     @Override
     public int compareTo(final MutableInt other) throws NullPointerException {
@@ -484,19 +516,19 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this object to the specified object. The result is {@code true} if and only if
-     * the argument is not {@code null} and is a {@code MutableInt} object that contains the
-     * same {@code int} value as this object.
+     * Returns {@code true} if {@code obj} is a {@code MutableInt} with the same current value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt a = MutableInt.of(10);
-     * MutableInt b = MutableInt.of(10);
-     * boolean equal = a.equals(b);   // returns true
+     * MutableInt num = MutableInt.of(10);
+     * num.equals(MutableInt.of(10));  // true
+     * num.equals(MutableInt.of(20));  // false
+     * num.equals(Integer.valueOf(10));  // false
      * }</pre>
      *
-     * @param obj the object to compare with, {@code null} returns false
-     * @return {@code true} if the objects represent the same int value; {@code false} otherwise
+     * @param obj the object to compare with this wrapper
+     * @return {@code true} if the wrappers are equal, {@code false} otherwise
+     * @see #hashCode()
+     * @see #compareTo(MutableInt)
      */
     @Override
     public boolean equals(final Object obj) {
@@ -504,21 +536,19 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     }
 
     /**
-     * Returns a hash code for this MutableInt.
-     * The hash code is computed using {@link Integer#hashCode(int)} (equal to the wrapped
-     * {@code int} value itself).
+     * Returns the hash code of the current value using {@link Integer#hashCode(int)}.
+     * The value itself is the hash code.
      *
-     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
-     * key in a hash-based collection, because changing the value can make the entry unreachable in
-     * its current bucket (see {@link Mutable}).</p>
+     * <p>Changing the value can change the hash code. Remove this wrapper from any
+     * hash-based map or set that uses it as a key or element before changing it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * int hash = num.hashCode();   // returns 42
+     * MutableInt num = MutableInt.of(10);
+     * num.hashCode();  // 10
      * }</pre>
      *
-     * @return a hash code value for this object, equal to the primitive int value
+     * @return the hash code of the current value
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -528,15 +558,16 @@ public final class MutableInt extends Number implements Comparable<MutableInt>, 
     //-----------------------------------------------------------------------
 
     /**
-     * Returns the String representation of this MutableInt's value.
+     * Returns the string representation of the current value.
+     * The result uses signed decimal notation.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableInt num = MutableInt.of(42);
-     * String str = num.toString();   // returns "42"
+     * MutableInt num = MutableInt.of(10);
+     * String text = num.toString();  // "10"
      * }</pre>
      *
-     * @return the String representation of the current value
+     * @return the current value as a string
+     * @see N#stringOf(int)
      */
     @Override
     public String toString() {

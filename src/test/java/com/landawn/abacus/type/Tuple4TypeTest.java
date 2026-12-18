@@ -33,8 +33,8 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.Objectory;
-import com.landawn.abacus.util.Tuple.Tuple4;
 import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Tuple.Tuple4;
 
 public class Tuple4TypeTest extends TestBase {
 

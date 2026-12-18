@@ -50,7 +50,8 @@ public @interface JsonXmlConfig {
 
     /**
      * Specifies the naming policy to use when converting field names during serialization and deserialization.
-     * This controls how Java field names are transformed into JSON/XML property names (and matched on input).
+     * This controls how Java field names are transformed into JSON/XML property names and matched on input.
+     * An explicit serializer naming policy overrides the annotation for output.
      *
      * <p><b>Common naming policies:</b></p>
      * <ul>
@@ -104,7 +105,8 @@ public @interface JsonXmlConfig {
      * and {@code ZonedDateTime} fields use {@link java.time.format.DateTimeFormatter} pattern syntax.
      * When Joda-Time is present,
      * {@code DateTime} and {@code MutableDateTime} fields use its {@code DateTimeFormat} syntax.
-     * {@code java.time.Instant} and {@code java.time.OffsetDateTime} are not supported by this format option.</p>
+     * This class-level setting skips {@code java.time.Instant}, {@code java.time.OffsetDateTime}
+     * and non-temporal properties. A field-level {@link JsonXmlField#dateFormat()} takes precedence.</p>
      *
      * <p>The special value {@code "long"} reads and writes epoch milliseconds. It is not valid for
      * {@code java.time.LocalDate} or {@code java.time.LocalTime}.</p>
@@ -123,16 +125,13 @@ public @interface JsonXmlConfig {
     String dateFormat() default "";
 
     /**
-     * Specifies the time zone to use for date/time serialization and deserialization.
-     * If empty, the system default time zone is used.
+     * Specifies the default time zone for date/time formats on this class. Field-level
+     * settings take precedence. The parser resolves an empty ID to the JVM default zone
+     * when it builds the bean metadata.
      *
-     * <p>This ensures consistent date/time representation across different environments.
-     * Common practice is to use UTC for storing and transmitting dates.</p>
-     *
-     * <p>The ID is trimmed and resolved with {@link java.util.TimeZone#getTimeZone(String)} when the bean
-     * is first introspected. <b>An unrecognised ID (a typo such as {@code "America/New York"} or
-     * {@code "UTC+1"}) is not rejected - it silently resolves to GMT</b>, shifting every formatted instant
-     * without an error; custom offsets must use the form {@code "GMT+02:00"}.</p>
+     * <p>The parser trims the ID and resolves it with {@link java.util.TimeZone#getTimeZone(String)}.
+     * An unknown ID such as {@code "America/New York"} or {@code "UTC+1"} silently selects GMT.
+     * Use a region ID or an offset such as {@code "GMT+02:00"}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <ul>
@@ -200,10 +199,11 @@ public @interface JsonXmlConfig {
      * <ul>
      *   <li>{@link Exclusion#NULL} (default): Excludes fields with {@code null} values</li>
      *   <li>{@link Exclusion#DEFAULT}: Excludes {@code null} values and primitive type default values (0, {@code false}, etc.)</li>
-     *   <li>{@link Exclusion#NONE}: Includes all fields</li>
+     *   <li>{@link Exclusion#NONE}: Retains null and default values</li>
      * </ul>
      *
-     * <p>This helps reduce payload size and improve clarity by omitting unnecessary data.</p>
+     * <p>An explicit serializer exclusion policy overrides this setting. Ignored
+     * properties, direction and transient-field rules still apply.</p>
      *
      * @return the exclusion policy to apply during serialization
      * @see Exclusion

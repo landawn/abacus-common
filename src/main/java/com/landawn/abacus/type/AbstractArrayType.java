@@ -14,14 +14,17 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
 import java.lang.reflect.Array;
-import java.util.ArrayList;
 import java.util.Collection;
-import java.util.List;
+import java.util.HexFormat;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.cs;
 
@@ -40,17 +43,6 @@ import com.landawn.abacus.util.cs;
 public abstract class AbstractArrayType<T> extends AbstractType<T> {
 
     /**
-     * The powers of ten from 1e0 to 1e22, every one of them exactly representable as a {@code double}.
-     */
-    private static final double[] EXACT_DOUBLE_POWERS_OF_TEN = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-            1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
-
-    /**
-     * The powers of ten from 1e0 to 1e10, every one of them exactly representable as a {@code float}.
-     */
-    private static final float[] EXACT_FLOAT_POWERS_OF_TEN = { 1e0f, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f, 1e8f, 1e9f, 1e10f };
-
-    /**
      * Constructs a new {@code AbstractArrayType} with the specified type name.
      *
      * @param typeName the name of the array type (e.g., "int[]", "String[]", "Object[]")
@@ -58,6 +50,141 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
      */
     protected AbstractArrayType(final String typeName) throws IllegalArgumentException {
         super(typeName);
+    }
+
+    // The two public array handlers and CharList share one literal format. Supply exactly one source.
+    static String stringOfCharacters(final char[] chars, final Character[] boxed, final int length) {
+        if (length == 0) {
+            return STR_FOR_EMPTY_ARRAY;
+        }
+
+        final StringBuilder sb = Objectory.createStringBuilder(calculateBufferSize(length, 5));
+
+        try {
+            sb.append(SK._BRACKET_L);
+            char[] literal = null;
+
+            for (int i = 0; i < length; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                final int ch = characterAt(chars, boxed, i);
+
+                if (ch == -1) {
+                    sb.append(NULL_CHAR_ARRAY);
+                } else if (isPlainCharacter(ch)) {
+                    sb.append('\'').append((char) ch).append('\'');
+                } else {
+                    if (literal == null) {
+                        literal = new char[8]; // quotes plus a six-character Unicode escape
+                    }
+
+                    sb.append(literal, 0, encodeCharacter(literal, 0, (char) ch));
+                }
+            }
+
+            return sb.append(SK._BRACKET_R).toString();
+        } finally {
+            Objectory.recycle(sb);
+        }
+    }
+
+    // XML/CSV writers need both ECMA escapes for the array and the destination's escaping.
+    // Encode a bounded prefix at a time so even a large array needs no intermediate String.
+    static void writeCharacters(final CharacterWriter writer, final char[] chars, final Character[] boxed, final int length) throws IOException {
+        Objects.requireNonNull(writer);
+
+        if (length == 0) {
+            writer.writeCharacter(STR_FOR_EMPTY_ARRAY);
+            return;
+        }
+
+        // Clearing a pooled buffer costs more than a small local buffer for short arrays.
+        final boolean pooled = length > 128;
+        final char[] buffer = pooled ? Objectory.createCharArrayBuffer() : new char[length <= 2 ? 16 : 32];
+
+        // Reserve space for the separator, an eight-character quoted escape and the closing bracket.
+        final int limit = buffer.length - ELEMENT_SEPARATOR_CHAR_ARRAY.length - 9;
+
+        try {
+            int offset = 0;
+            buffer[offset++] = SK._BRACKET_L;
+
+            for (int i = 0; i < length; i++) {
+                if (offset > limit) {
+                    writer.writeCharacter(buffer, 0, offset);
+                    offset = 0;
+                }
+
+                if (i > 0) {
+                    System.arraycopy(ELEMENT_SEPARATOR_CHAR_ARRAY, 0, buffer, offset, ELEMENT_SEPARATOR_CHAR_ARRAY.length);
+                    offset += ELEMENT_SEPARATOR_CHAR_ARRAY.length;
+                }
+
+                final int ch = characterAt(chars, boxed, i);
+
+                if (ch == -1) {
+                    System.arraycopy(NULL_CHAR_ARRAY, 0, buffer, offset, NULL_CHAR_ARRAY.length);
+                    offset += NULL_CHAR_ARRAY.length;
+                } else {
+                    offset = encodeCharacter(buffer, offset, (char) ch);
+                }
+            }
+
+            buffer[offset++] = SK._BRACKET_R;
+            writer.writeCharacter(buffer, 0, offset);
+        } finally {
+            if (pooled) {
+                Objectory.recycle(buffer);
+            }
+        }
+    }
+
+    // A negative value represents a null boxed element. Reading a primitive code unit never boxes it.
+    private static int characterAt(final char[] chars, final Character[] boxed, final int index) {
+        if (boxed == null) {
+            return chars[index];
+        }
+
+        final Character value = boxed[index];
+        return value == null ? -1 : value;
+    }
+
+    private static boolean isPlainCharacter(final int ch) {
+        return ch >= ' ' && ch <= 0x7F && ch != '\'' && ch != '"' && ch != '\\' && ch != '/';
+    }
+
+    // Match escapeEcmaScript on one UTF-16 code unit without allocating a String and translator per element.
+    private static int encodeCharacter(final char[] buffer, int offset, final char ch) {
+        buffer[offset++] = '\'';
+
+        final char escape = switch (ch) {
+            case '\'', '"', '\\', '/' -> ch;
+            case '\b' -> 'b';
+            case '\n' -> 'n';
+            case '\t' -> 't';
+            case '\f' -> 'f';
+            case '\r' -> 'r';
+            default -> 0;
+        };
+
+        if (escape != 0) {
+            buffer[offset++] = '\\';
+            buffer[offset++] = escape;
+        } else if (ch >= ' ' && ch <= 0x7F) {
+            buffer[offset++] = ch;
+        } else {
+            buffer[offset++] = '\\';
+            buffer[offset++] = 'u';
+
+            for (int shift = 12; shift >= 0; shift -= 4) {
+                buffer[offset++] = "0123456789ABCDEF".charAt((ch >> shift) & 0xF);
+            }
+        }
+
+        buffer[offset++] = '\'';
+        return offset;
     }
 
     /**
@@ -96,10 +223,9 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
     /**
      * Converts the specified array to a new collection of the given collection class.
      * <p>
-     * A new collection of {@code collClass} is created with an initial capacity equal to
-     * the array length, and each element is added in iteration order via
-     * {@link #arrayToCollection(Object, Collection)}. If the input array is {@code null},
-     * {@code null} is returned.
+     * The array length serves as a size hint when constructing the collection.
+     * {@link #arrayToCollection(Object, Collection)} adds each element in iteration order.
+     * A null array returns {@code null}.
      * </p>
      *
      * @param <E> the element type of the resulting collection
@@ -147,17 +273,19 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
     protected static String[] split(final String str) throws IllegalArgumentException {
         N.checkArgNotNull(str, cs.str);
 
-        final String input = str.strip();
-        final String source;
-
-        if (input.length() >= 2 && input.charAt(0) == SK._BRACKET_L && input.charAt(input.length() - 1) == SK._BRACKET_R) {
-            source = input.substring(1, input.length() - 1).strip();
-        } else {
-            source = input;
+        final ArrayElements elements = new ArrayElements(str);
+        if (elements.size == 0) {
+            return N.EMPTY_STRING_ARRAY;
         }
 
-        // Always use the comma itself: choosing a delimiter from the first separator loses mixed-space elements.
-        return source.isEmpty() ? N.EMPTY_STRING_ARRAY : splitElements(source);
+        final String[] result = new String[elements.size];
+
+        for (int i = 0; i < result.length; i++) {
+            elements.advance();
+            result[i] = str.substring(elements.from, elements.to);
+        }
+
+        return result;
     }
 
     /**
@@ -212,11 +340,7 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
         }
 
         final int start = skipArrayWhitespace(str, 0, str.length());
-        int limit = str.length() - 1;
-
-        while (limit > start && Character.isWhitespace(str.charAt(limit))) {
-            limit--;
-        }
+        final int limit = trimArrayEnd(str, start, str.length()) - 1;
 
         if (limit - start < 2 || str.charAt(start) != '[' || str.charAt(limit) != ']') {
             return null;
@@ -337,7 +461,7 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
     }
 
     /**
-     * Skips structural whitespace without creating the stripped strings used by {@link #split(String)}.
+     * Skips structural whitespace before an array or element.
      *
      * @param str the array text
      * @param from the first index to inspect
@@ -356,6 +480,14 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
         }
 
         return pos;
+    }
+
+    private static int trimArrayEnd(final String str, final int start, int end) {
+        while (end > start && Character.isWhitespace(str.charAt(end - 1))) {
+            end--;
+        }
+
+        return end;
     }
 
     /**
@@ -391,7 +523,7 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
      * @return {@code true} if {@code null} starts at {@code pos} and ends before {@code limit}
      */
     private static boolean isNullToken(final String str, final int pos, final int limit) {
-        return pos + NULL_STRING.length() <= limit && str.startsWith(NULL_STRING, pos);
+        return limit - pos >= NULL_STRING.length() && str.startsWith(NULL_STRING, pos);
     }
 
     /**
@@ -614,13 +746,11 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
         long scale = (long) exponent - fractionDigits;
         final boolean singlePrecision = kind == 4 || kind == 10;
         final int maxScale = singlePrecision ? 10 : 22;
-        final long maxSignificand = singlePrecision ? 1L << 24 : 1L << 53;
-
-        boolean directlyConvertible = exactExponent && significantDigits <= 18 && significand <= maxSignificand && scale >= -maxScale && scale <= maxScale;
+        double magnitude = exactExponent && significantDigits <= 18 ? NumberType.decimalMagnitude(significand, scale, singlePrecision) : Double.NaN;
 
         // The ordinary short-decimal path needs no extra scan. Only try normalization when it can turn a fallback
         // into one exact multiplication/division; raising a scale already above the bound cannot help.
-        if (!directlyConvertible && exactExponent && significantDigits > 0 && scale <= maxScale) {
+        if (Double.isNaN(magnitude) && exactExponent && significantDigits > 0 && scale <= maxScale) {
             int end = significandEnd;
             int trailingZeros = 0;
 
@@ -655,21 +785,13 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
                 }
 
                 scale += trailingZeros;
-                directlyConvertible = significand <= maxSignificand && scale >= -maxScale && scale <= maxScale;
+                magnitude = NumberType.decimalMagnitude(significand, scale, singlePrecision);
             }
         }
 
         try {
             if (singlePrecision) {
-                final float value;
-
-                if (directlyConvertible) {
-                    final float magnitude = scale < 0 ? significand / EXACT_FLOAT_POWERS_OF_TEN[(int) -scale]
-                            : significand * EXACT_FLOAT_POWERS_OF_TEN[(int) scale];
-                    value = negative ? -magnitude : magnitude;
-                } else {
-                    value = Float.parseFloat(str.substring(from, pos));
-                }
+                final float value = Double.isNaN(magnitude) ? Float.parseFloat(str.substring(from, pos)) : (float) (negative ? -magnitude : magnitude);
 
                 if (kind == 4) {
                     ((float[]) result)[index] = value;
@@ -677,15 +799,7 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
                     ((Float[]) result)[index] = value;
                 }
             } else {
-                final double value;
-
-                if (directlyConvertible) {
-                    final double magnitude = scale < 0 ? significand / EXACT_DOUBLE_POWERS_OF_TEN[(int) -scale]
-                            : significand * EXACT_DOUBLE_POWERS_OF_TEN[(int) scale];
-                    value = negative ? -magnitude : magnitude;
-                } else {
-                    value = Double.parseDouble(str.substring(from, pos));
-                }
+                final double value = Double.isNaN(magnitude) ? Double.parseDouble(str.substring(from, pos)) : (negative ? -magnitude : magnitude);
 
                 if (kind == 5) {
                     ((double[]) result)[index] = value;
@@ -702,99 +816,206 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
     }
 
     /**
-     * Splits the given string on unquoted commas, ignoring commas inside quoted elements.
-     * <p>
-     * An element is treated as quoted when a single-quote ({@code '}) or double-quote ({@code "})
-     * character appears as its first non-whitespace character and has a matching closing quote
-     * followed by a comma or the end of the string. Within a quoted region commas and the opposite
-     * quote character are treated literally, and a backslash ({@code \}) escapes the following character.
-     * The surrounding quote characters are retained in the returned substrings.
-     * </p>
+     * Counts the elements of a scalar array and exposes their contents in a second pass.
+     * Both passes use the same separator rules on the original text. This avoids a token list
+     * and lets callers allocate the result once, even when quoted elements contain commas.
      *
-     * @param str the string to split
-     * @return the array of element substrings separated by unquoted commas
-     * @throws IllegalArgumentException if an unquoted element before, between, or after commas is empty or contains only whitespace
+     * <p>The first pass rejects missing slots before calling any element handler. For example,
+     * a trailing comma in {@code [bad,]} must be reported before attempting to parse {@code bad}
+     * as a number. Call a matching read method exactly {@link #size} times on valid input.
      */
-    private static String[] splitElements(final String str) throws IllegalArgumentException {
-        final List<String> result = new ArrayList<>();
-        int elemStart = 0;
-        char quoteChar = 0;
-        boolean escaped = false;
+    static final class ArrayElements {
+        private final String text;
+        private final int limit;
+        final int size;
+        private int next;
+        private int from;
+        private int to;
 
-        for (int i = 0, len = str.length(); i < len; i++) {
+        ArrayElements(final String text) {
+            this.text = text;
+
+            int start = skipArrayWhitespace(text, 0, text.length());
+            int end = trimArrayEnd(text, start, text.length());
+
+            if (end - start >= 2 && text.charAt(start) == SK._BRACKET_L && text.charAt(end - 1) == SK._BRACKET_R) {
+                end--;
+                start = skipArrayWhitespace(text, start + 1, end);
+            }
+
+            limit = end;
+            next = start;
+
+            int count = 0;
+
+            if (start < end) {
+                for (;;) {
+                    final int separator = elementSeparator(text, start, end);
+
+                    if (separator == start) {
+                        throw new IllegalArgumentException("Missing array element at index " + count);
+                    }
+
+                    count++;
+
+                    if (separator == end) {
+                        break;
+                    }
+
+                    start = skipArrayWhitespace(text, separator + 1, end);
+                }
+            }
+
+            size = count;
+        }
+
+        private void advance() {
+            from = next;
+            final int separator = elementSeparator(text, from, limit);
+            to = trimArrayEnd(text, from, separator);
+            next = separator == limit ? limit : skipArrayWhitespace(text, separator + 1, limit);
+        }
+
+        String nextNumber() {
+            advance();
+            return jsonElementContent(text, from, to, false);
+        }
+
+        Boolean nextBoolean(final Type<Boolean> handler) {
+            advance();
+
+            if (handler.getClass() == PrimitiveBooleanType.class || handler.getClass() == BooleanType.class) {
+                final boolean quoted = isQuotedElement(text, from, to);
+                final Boolean value = quoted ? booleanToken(text, from + 1, to - from - 2) : booleanToken(text, from, to - from);
+
+                if (value != null) {
+                    return value;
+                }
+            }
+
+            // Padding, escapes, empty strings and null use the handler's default and error policy.
+            return handler.valueOf(jsonElementContent(text, from, to, true));
+        }
+
+        char nextChar(final Type<Character> handler) {
+            final int literal = nextLiteral(handler);
+            return literal >= 0 ? (char) literal : handler.valueOf(jsonElementContent(text, from, to, true));
+        }
+
+        Character nextCharacter(final Type<Character> handler) {
+            final int literal = nextLiteral(handler);
+            if (literal >= 0) {
+                return (char) literal;
+            }
+
+            final String content = jsonElementContent(text, from, to, true);
+            return content == null ? null : handler.valueOf(content);
+        }
+
+        /**
+         * Advances once and tries to decode a single UTF-16 code unit in place. A fallback uses
+         * the bounds saved by this call, so the scalar handler can still process octal escapes,
+         * numeric character codes and malformed input without advancing to the next element.
+         *
+         * @param handler the configured character handler
+         * @return the decoded code unit, or {@code -1} to delegate the current token
+         */
+        private int nextLiteral(final Type<Character> handler) {
+            advance();
+            final int length = to - from;
+
+            // A plain quoted code unit is a literal, even with a custom element handler.
+            if (length == 3 && isQuotedElement(text, from, to)) {
+                return text.charAt(from + 1);
+            }
+
+            if (handler.getClass() != PrimitiveCharType.class && handler.getClass() != CharacterType.class) {
+                return -1;
+            }
+
+            if (length == 1) {
+                return text.charAt(from);
+            }
+
+            if ((length != 4 && length != 8) || text.charAt(from + 1) != '\\' || !isQuotedElement(text, from, to)) {
+                return -1;
+            }
+
+            final char escape = text.charAt(from + 2);
+            if (length == 4) {
+                return switch (escape) {
+                    case '\'', '"', '\\', '/' -> escape;
+                    case 'b' -> '\b';
+                    case 'n' -> '\n';
+                    case 't' -> '\t';
+                    case 'f' -> '\f';
+                    case 'r' -> '\r';
+                    default -> -1;
+                };
+            }
+
+            if (escape != 'u') {
+                return -1;
+            }
+
+            int code = 0;
+            for (int i = from + 3; i < to - 1; i++) {
+                final char digit = text.charAt(i);
+                if (!HexFormat.isHexDigit(digit)) {
+                    return -1;
+                }
+
+                code = (code << 4) | HexFormat.fromHexDigit(digit);
+            }
+
+            return code;
+        }
+    }
+
+    private static int elementSeparator(final String str, final int start, final int limit) {
+        // Only the first non-whitespace character can open a quoted element. Retesting that
+        // prefix for every quote in malformed text used to take quadratic time.
+        if (start < limit && (str.charAt(start) == SK._SINGLE_QUOTE || str.charAt(start) == SK._DOUBLE_QUOTE)) {
+            final int close = closingQuote(str, start, limit);
+
+            if (close >= 0) {
+                final int next = skipArrayWhitespace(str, close + 1, limit);
+
+                if (next == limit || str.charAt(next) == SK._COMMA) {
+                    return next;
+                }
+            }
+        }
+
+        // An unmatched quote is ordinary text, so the first comma still separates the elements.
+        final int comma = str.indexOf(SK._COMMA, start, limit);
+        return comma < 0 ? limit : comma;
+    }
+
+    // Matching delimiters must enclose the whole token, with no unescaped quote inside.
+    private static boolean isQuotedElement(final String text, final int from, final int to) {
+        if (to - from < 2) {
+            return false;
+        }
+
+        final char quote = text.charAt(from);
+        return (quote == SK._SINGLE_QUOTE || quote == SK._DOUBLE_QUOTE) && text.charAt(to - 1) == quote && closingQuote(text, from, to) == to - 1;
+    }
+
+    private static int closingQuote(final String str, final int start, final int limit) {
+        final char quote = str.charAt(start);
+
+        for (int i = start + 1; i < limit; i++) {
             final char ch = str.charAt(i);
 
-            if (quoteChar == 0) {
-                if (ch == SK._COMMA) {
-                    addTrimmedElement(str, elemStart, i, result);
-                    elemStart = i + 1;
-                } else if ((ch == '\'' || ch == '"') && isQuotedElementStart(str, elemStart, i)) {
-                    quoteChar = ch;
-                }
-            } else {
-                if (escaped) {
-                    escaped = false;
-                } else if (ch == '\\') {
-                    escaped = true;
-                } else if (ch == quoteChar) {
-                    quoteChar = 0;
-                }
+            if (ch == '\\') {
+                i++; // An escape consumes exactly one following character, including another backslash.
+            } else if (ch == quote) {
+                return i;
             }
         }
 
-        addTrimmedElement(str, elemStart, str.length(), result);
-
-        return result.toArray(new String[result.size()]);
-    }
-
-    private static void addTrimmedElement(final String str, int start, int end, final List<String> result) {
-        while (start < end && Character.isWhitespace(str.charAt(start))) {
-            start++;
-        }
-
-        while (end > start && Character.isWhitespace(str.charAt(end - 1))) {
-            end--;
-        }
-
-        if (start == end) {
-            throw new IllegalArgumentException("Missing array element at index " + result.size());
-        }
-
-        result.add(str.substring(start, end));
-    }
-
-    /**
-     * Returns {@code true} if {@code element} is enclosed in matching single or double quotes, with no unescaped
-     * occurrence of that quote inside {@code element} and with the closing quote itself unescaped.
-     */
-    static boolean isQuotedElement(final String element) {
-        final int len = element.length();
-
-        if (len < 2) {
-            return false;
-        }
-
-        final char quoteChar = element.charAt(0);
-
-        if ((quoteChar != SK._SINGLE_QUOTE && quoteChar != SK._DOUBLE_QUOTE) || element.charAt(len - 1) != quoteChar) {
-            return false;
-        }
-
-        boolean escaped = false;
-
-        for (int i = 1, limit = len - 1; i < limit; i++) {
-            final char ch = element.charAt(i);
-
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == quoteChar) {
-                return false;
-            }
-        }
-
-        return !escaped;
+        return -1;
     }
 
     /**
@@ -829,62 +1050,23 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
      * @throws IllegalArgumentException if {@code element} is a quoted element containing a malformed Unicode escape sequence
      */
     protected static String jsonElementContent(final String element, final boolean emptyQuotedIsDefault) {
-        final int len = element.length();
+        return jsonElementContent(element, 0, element.length(), emptyQuotedIsDefault);
+    }
 
-        if (len == 4 && element.equals(NULL_STRING)) {
+    private static String jsonElementContent(final String text, final int from, final int to, final boolean emptyQuotedIsDefault) {
+        final int len = to - from;
+
+        if (len == 4 && isNullToken(text, from, to)) {
             return null;
         }
 
-        // The PrimitiveLongArrayType guard: unless the caller asks otherwise, an empty quoted element is left quoted so
-        // it fails as a malformed number instead of becoming the element type's default.
-        if (len >= (emptyQuotedIsDefault ? 2 : 3) && isQuotedElement(element)) {
-            final String content = element.substring(1, len - 1);
+        // Keep empty quoted numeric tokens intact so the scalar parser rejects them.
+        if (len >= (emptyQuotedIsDefault ? 2 : 3) && isQuotedElement(text, from, to)) {
+            final String content = text.substring(from + 1, to - 1);
 
-            // Unescaping only rewrites backslash sequences, so content without a backslash is already its own
-            // unescaped form; the guard spares the translator's writer and scan for the common escape-free element
-            // (code review 2026-10-05).
             return content.indexOf('\\') < 0 ? content : EscapeUtil.unescapeEcmaScript(content);
         }
 
-        return element;
-    }
-
-    /**
-     * Determines whether the quote character at {@code quoteIndex} opens a quoted element.
-     *
-     * @param str the full string being split
-     * @param elemStart the start index of the current element slice
-     * @param quoteIndex the index in {@code str} of the candidate opening quote character
-     * @return {@code true} if the quote at {@code quoteIndex} begins a quoted element; {@code false} otherwise
-     */
-    private static boolean isQuotedElementStart(final String str, final int elemStart, final int quoteIndex) {
-        for (int i = elemStart; i < quoteIndex; i++) {
-            if (!Character.isWhitespace(str.charAt(i))) {
-                return false;
-            }
-        }
-
-        final char quoteChar = str.charAt(quoteIndex);
-        boolean escaped = false;
-
-        for (int i = quoteIndex + 1, len = str.length(); i < len; i++) {
-            final char ch = str.charAt(i);
-
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == quoteChar) {
-                int next = i + 1;
-
-                while (next < len && Character.isWhitespace(str.charAt(next))) {
-                    next++;
-                }
-
-                return next == len || str.charAt(next) == SK._COMMA;
-            }
-        }
-
-        return false;
+        return text.substring(from, to);
     }
 }

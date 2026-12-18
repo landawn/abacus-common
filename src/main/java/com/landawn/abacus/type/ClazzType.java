@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.type;
 
+import java.util.IdentityHashMap;
 import java.util.List;
 
 import com.landawn.abacus.util.ClassUtil;
@@ -67,7 +68,7 @@ public class ClazzType extends AbstractType<Class> {
         // TypeFactory answers a class token it cannot resolve with a fresh ObjectType over Object.class,
         // named after the token itself. Accepting it (or a wildcard/array/generic type containing it) would
         // silently resolve missing classes to Object.class, so reject unresolved tokens recursively here.
-        if (hasUnresolvedType(parameterType, typeName)) {
+        if (hasUnresolvedType(parameterType, typeName, null)) {
             throw new IllegalArgumentException("No class found by name: " + typeName + " for type: " + name());
         }
 
@@ -75,73 +76,69 @@ public class ClazzType extends AbstractType<Class> {
         parameterTypes = List.of(parameterType);
     }
 
-    private static boolean hasUnresolvedType(final Type<?> type, final String rawSpellName) {
-        final String name = type.name();
+    private static boolean hasUnresolvedType(Type<?> type, final String spelling, IdentityHashMap<Type<?>, Boolean> seen) {
+        // TypeAttrParser understands the original array suffix. Walk the dimensions without
+        // allocating a shorter name and another stack frame for each one.
+        while (type.getClass() == ObjectArrayType.class) {
+            type = type.elementType();
+        }
 
-        if (type instanceof ObjectType<?> && type.javaType() == Object.class) {
-            if (ObjectType.OBJECT.equals(name) || "java.lang.Object".equals(name) || "?".equals(name)) {
-                return false;
-            } else if (name.startsWith("? super ")) {
-                final String lower = name.substring("? super ".length());
-                return hasUnresolvedType(TypeFactory.getType(lower), lower);
+        final boolean builtIn = TypeFactory.isBuiltInHandler(type);
+        if (!builtIn) {
+            // Application handlers can refer back to themselves through their parameters.
+            // Skip just the repeated node so a missing class in a sibling slot is still rejected.
+            if (seen == null) {
+                seen = new IdentityHashMap<>(4);
             }
-
-            return true;
+            if (seen.put(type, Boolean.TRUE) != null) {
+                return false;
+            }
         }
 
+        final String name = type.name();
         if (name.startsWith("? extends ")) {
-            final String upper = name.substring("? extends ".length());
-            return hasUnresolvedType(TypeFactory.getType(upper), upper);
+            return hasUnresolvedType(TypeFactory.upperBound(type), name.substring("? extends ".length()), seen);
+        } else if (name.startsWith("? super ")) {
+            return hasUnresolvedType(TypeFactory.lowerBound(type), name.substring("? super ".length()), seen);
+        } else if (type instanceof ObjectType<?> && type.javaType() == Object.class) {
+            return !ObjectType.OBJECT.equals(name) && !"java.lang.Object".equals(name) && !"?".equals(name);
         }
 
-        if (type.isObjectArray() && type.elementType() != null) {
-            final String elemSpell = rawSpellName != null && rawSpellName.endsWith("[]") ? rawSpellName.substring(0, rawSpellName.length() - 2) : null;
-            return hasUnresolvedType(type.elementType(), elemSpell);
+        if (type.isObjectArray()) {
+            final Type<?> element = type.elementType();
+            if (element != null) {
+                return hasUnresolvedType(element, spelling, seen);
+            }
         }
 
-        if (type.isParameterizedType()) {
-            for (final Type<?> paramType : type.parameterTypes()) {
-                if (hasUnresolvedType(paramType, paramType.name())) {
+        final boolean parameterized = type.isParameterizedType();
+        if (builtIn && (parameterized || type instanceof BeanType<?>) && spelling.indexOf('<') >= 0 && !spelling.equals(name)) {
+            // A raw bean fallback can erase arguments from every enclosing handler's name.
+            // Validate the original List<Bean<Missing>> before the list exposes only Bean.
+            return hasUnresolvedDeclaration(spelling, seen);
+        }
+
+        if (parameterized) {
+            for (final Type<?> parameter : type.parameterTypes()) {
+                if (hasUnresolvedType(parameter, parameter.name(), seen)) {
                     return true;
                 }
             }
-        } else if (type instanceof BeanType<?> && rawSpellName != null && rawSpellName.indexOf('<') >= 0) {
-            // Raw-fallback bean expressions (e.g., Bean<JSON<Missing>> or Outer<Missing>.InnerBean) keep an empty
-            // parameterTypes() list; inspect their parsed owner and type arguments directly.
-            return hasUnresolvedBeanSpell(rawSpellName);
         }
 
         return false;
     }
 
-    private static boolean hasUnresolvedBeanSpell(final String spell) {
+    private static boolean hasUnresolvedDeclaration(final String spell, final IdentityHashMap<Type<?>, Boolean> seen) {
         final String trimmed = spell.trim();
-        int depth = 0;
-        int ownerDelimiter = -1;
-
-        for (int i = 0, len = trimmed.length(); i < len; i++) {
-            final char ch = trimmed.charAt(i);
-            if (ch == '<') {
-                depth++;
-            } else if (ch == '>') {
-                depth--;
-            } else if (depth == 0 && ch == '(') {
-                break;
-            } else if (depth == 0 && (ch == '.' || ch == '$')) {
-                ownerDelimiter = i;
-            }
-        }
-
-        if (ownerDelimiter > 0) {
-            final String ownerText = trimmed.substring(0, ownerDelimiter);
-            if (ownerText.indexOf('<') >= 0 && hasUnresolvedType(TypeFactory.getType(ownerText), ownerText)) {
-                return true;
-            }
+        final String ownerText = ValueTypeResolver.enclosingOwnerName(trimmed);
+        if (ownerText != null && ownerText.indexOf('<') >= 0 && hasUnresolvedType(TypeFactory.getType(ownerText), ownerText, seen)) {
+            return true;
         }
 
         final String[] typeArgs = TypeAttrParser.parse(trimmed).getTypeParameters();
         for (final String arg : typeArgs) {
-            if (hasUnresolvedType(TypeFactory.getType(arg), arg)) {
+            if (hasUnresolvedType(TypeFactory.getType(arg), arg, seen)) {
                 return true;
             }
         }
@@ -208,12 +205,6 @@ public class ClazzType extends AbstractType<Class> {
      * Converts a {@link Class} object to its canonical string name.
      * Uses {@link com.landawn.abacus.util.ClassUtil#getCanonicalClassName(Class)} for serialization.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@link Class} to convert; may be {@code null}
      * @return the canonical class name, or {@code null} if {@code x} is {@code null}
      * @see #valueOf(String)
@@ -229,10 +220,6 @@ public class ClazzType extends AbstractType<Class> {
      * Delegates to {@link com.landawn.abacus.util.ClassUtil#forName(String)}, which supports
      * primitive type names (e.g., {@code "int"}, but not {@code "void"}) and array notations.
      * The name of a hidden class (a lambda) cannot be resolved.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the class name to resolve; may be {@code null} or empty
      * @return the resolved {@link Class} object, or {@code null} if {@code str} is {@code null} or empty

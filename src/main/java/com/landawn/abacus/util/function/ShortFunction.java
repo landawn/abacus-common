@@ -90,8 +90,8 @@ public interface ShortFunction<R> extends Throwables.ShortFunction<R, RuntimeExc
     }
 
     /**
-     * Returns a function that always returns its input argument.
-     * This is equivalent to the identity function for short values, boxing them into Short objects.
+     * Returns the shared {@link #BOX} function, which boxes its {@code short} argument without changing its value.
+     * Use {@link ShortUnaryOperator#identity()} to keep the result primitive.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -100,10 +100,10 @@ public interface ShortFunction<R> extends Throwables.ShortFunction<R, RuntimeExc
      * Short result2 = identity.apply((short) -100);  // returns -100
      * }</pre>
      *
-     * @return a function that always returns its input argument as a Short object
+     * @return the shared boxing function
      */
     static ShortFunction<Short> identity() {
-        return t -> t;
+        return BOX;
     }
 
     /**

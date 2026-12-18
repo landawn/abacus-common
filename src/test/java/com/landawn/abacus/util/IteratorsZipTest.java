@@ -4,9 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 
 import org.junit.jupiter.api.Test;
@@ -16,7 +18,148 @@ import com.landawn.abacus.util.function.TriFunction;
 
 public class IteratorsZipTest extends IteratorsTestSupport {
 
-    // zip
+    @Test
+    public void recursiveInputProbeCannotPairLaterValuesWithAnUnfinishedPair() {
+        for (final boolean padded : new boolean[] { false, true }) {
+            final Iterator<Integer> left = Arrays.asList(null, 2, 3).iterator();
+            final RecursiveInput right = new RecursiveInput();
+            final BiIterator<Integer, Integer> pairs = padded ? BiIterator.zip(left, right, 8, 18) : BiIterator.zip(left, right);
+            final ObjIterator<Pair<Integer, Integer>> mapped = pairs.map(Pair::of);
+            right.onProbe = mapped::toList;
+
+            assertThrows(IllegalStateException.class, pairs::count);
+            final List<Pair<Integer, Integer>> values = new ArrayList<>();
+            mapped.foreachRemaining(values::add);
+            assertEquals(List.of(Pair.of(null, 11), Pair.of(2, 12), Pair.of(3, 13)), values);
+            assertEquals(0, pairs.count());
+        }
+    }
+
+    @Test
+    public void failedRecursiveReadRetainsBothEarlierValuesForRetry() {
+        for (final boolean padded : new boolean[] { false, true }) {
+            final Iterator<Integer> first = List.of(1, 2, 3).iterator();
+            final Iterator<Integer> second = Arrays.asList(null, 22, 23).iterator();
+            final RecursiveInput last = new RecursiveInput();
+            final TriIterator<Integer, Integer, Integer> triples = padded ? TriIterator.zip(first, second, last, 8, 28, 18)
+                    : TriIterator.zip(first, second, last);
+            final ObjIterator<Triple<Integer, Integer, Integer>> mapped = triples.map(Triple::of);
+            last.onRead = triples::count;
+
+            assertThrows(IllegalStateException.class, mapped::next);
+            final List<Triple<Integer, Integer, Integer>> values = new ArrayList<>();
+            mapped.foreachRemaining(values::add);
+            assertEquals(List.of(Triple.of(1, null, 11), Triple.of(2, 22, 12), Triple.of(3, 23, 13)), values);
+            assertEquals(0, triples.count());
+        }
+    }
+
+    @Test
+    public void firstInputCannotReenterBeforeOrAfterAdvancingItsCursor() {
+        for (final boolean padded : new boolean[] { false, true }) {
+            final RecursiveInput first = new RecursiveInput();
+            final Iterator<Integer> second = List.of(21, 22, 23).iterator();
+            final BiIterator<Integer, Integer> pairs = padded ? BiIterator.zip(first, second, 1, 2) : BiIterator.zip(first, second);
+
+            first.onProbe = pairs::next;
+            assertThrows(IllegalStateException.class, pairs::hasNext);
+            first.onRead = pairs::next;
+            assertThrows(IllegalStateException.class, pairs::next);
+            // An input may advance before calling back. A nested read would
+            // combine its second value with the first value of the other input.
+            first.afterRead = () -> assertThrows(IllegalStateException.class, pairs::next);
+            assertEquals(List.of(Pair.of(11, 21), Pair.of(12, 22), Pair.of(13, 23)), pairs.toList());
+        }
+    }
+
+    @Test
+    public void probesFromTheFirstReadCannotLeaveStaleValuesOrPadAStrictZip() {
+        final RecursiveInput first = new RecursiveInput();
+        final BiIterator<Integer, Integer> pairs = BiIterator.zip(first, List.of(1, 2, 3, 4).iterator(), -1, -2);
+        assertEquals(Pair.of(11, 1), pairs.next());
+        assertEquals(Pair.of(12, 2), pairs.next());
+        first.onRead = () -> assertThrows(IllegalStateException.class, pairs::hasNext);
+        assertEquals(List.of(Pair.of(13, 3), Pair.of(-1, 4)), pairs.toList());
+
+        final RecursiveInput second = new RecursiveInput();
+        final BiIterator<Integer, Integer> onePair = BiIterator.zip(second, List.of(1).iterator());
+        second.onRead = () -> assertThrows(IllegalStateException.class, onePair::next);
+        assertEquals(Pair.of(11, 1), onePair.next());
+        assertThrows(NoSuchElementException.class, onePair::next);
+        assertFalse(onePair.hasNext());
+
+        final RecursiveInput third = new RecursiveInput();
+        final ObjIterator<Integer> oneTriple = TriIterator.zip(third, List.of(1, 2, 3).iterator(), List.of(5).iterator()).map((a, b, c) -> a + b + c);
+        third.onRead = () -> assertThrows(IllegalStateException.class, oneTriple::toList);
+        assertEquals(17, oneTriple.next());
+        assertThrows(NoSuchElementException.class, oneTriple::next);
+        assertFalse(oneTriple.hasNext());
+    }
+
+    @Test
+    public void aThrowAfterMovingTheFirstInputDoesNotAdvanceLaterInputs() {
+        final RecursiveInput first = new RecursiveInput();
+        final RecursiveInput second = new RecursiveInput();
+        final TriIterator<Integer, Integer, Integer> triples = TriIterator.zip(first, second, List.of(1, 2).iterator());
+        final ObjIterator<Triple<Integer, Integer, Integer>> view = triples.map(Triple::of);
+        first.afterRead = view::count;
+        assertThrows(IllegalStateException.class, triples::next);
+        assertEquals(List.of(Triple.of(12, 11, 1), Triple.of(13, 12, 2)), view.toList());
+        assertEquals(13, second.next());
+    }
+
+    @Test
+    public void callbacksCanConsumeCompletedPairsAndTriples() {
+        final RecursiveInput input = new RecursiveInput();
+        final BiIterator<Integer, Integer> pairs = BiIterator.zip(List.of(1, 2, 3).iterator(), input);
+        input.onRead = () -> assertThrows(IllegalStateException.class, pairs::next);
+        assertEquals(12, pairs.map((a, b) -> {
+            assertEquals(Pair.of(2, 12), pairs.next());
+            return a + b;
+        }).next());
+        assertEquals(1, pairs.count());
+
+        final TriIterator<Integer, Integer, Integer> triples = TriIterator.zip(List.of(1, 2, 3).iterator(), List.of(4, 5, 6).iterator(),
+                List.of(7, 8, 9).iterator());
+        triples.next((a, b, c) -> {
+            assertEquals(Triple.of(1, 4, 7), Triple.of(a, b, c));
+            assertEquals(Triple.of(2, 5, 8), triples.next());
+        });
+        assertEquals(1, triples.count());
+    }
+
+    private static final class RecursiveInput implements Iterator<Integer> {
+        private final Iterator<Integer> source = List.of(11, 12, 13).iterator();
+        private Runnable onProbe;
+        private Runnable onRead;
+        private Runnable afterRead;
+
+        @Override
+        public boolean hasNext() {
+            if (onProbe != null) {
+                final Runnable callback = onProbe;
+                onProbe = null;
+                callback.run();
+            }
+            return source.hasNext();
+        }
+
+        @Override
+        public Integer next() {
+            if (onRead != null) {
+                final Runnable callback = onRead;
+                onRead = null;
+                callback.run();
+            }
+            final Integer value = source.next();
+            if (afterRead != null) {
+                final Runnable callback = afterRead;
+                afterRead = null;
+                callback.run();
+            }
+            return value;
+        }
+    }
 
     @Test
     public void testZip() {

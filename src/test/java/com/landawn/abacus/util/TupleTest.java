@@ -1852,6 +1852,7 @@ public class TupleTest extends TestBase {
         Tuple<?> t1 = Tuple.fromArray(new Object[0]);
         Tuple<?> t2 = Tuple.fromArray(new Object[0]);
         Assertions.assertSame(t1, t2);
+        assertSame(t1.toArray(), t2.toArray());
     }
 
     @Test
@@ -2159,7 +2160,74 @@ public class TupleTest extends TestBase {
     }
 
     @Test
+    public void testArrayValuedKeysUseIdentityInEveryPosition() {
+        final int[] row = { 42 };
+        for (int n = 1; n <= 9; n++) {
+            for (int position = 0; position < n; position++) {
+                final Object[] values = new Object[n];
+                values[position] = row;
+                final Tuple<?> key = Tuple.fromArray(values);
+                final Map<Tuple<?>, Integer> index = Map.of(key, position);
+                assertEquals(position, index.get(Tuple.fromCollection(Arrays.asList(values))));
+                assertTrue(key.contains(row));
+
+                values[position] = row.clone();
+                assertFalse(key.contains(values[position]));
+                assertFalse(index.containsKey(Tuple.fromArray(values)));
+            }
+        }
+    }
+
+    @Test
+    public void testTypedArrayFailureOnlyOverwritesTheCompatiblePrefix() {
+        for (int n = 1; n <= 9; n++) {
+            for (int incompatible = 0; incompatible < n; incompatible++) {
+                final Object[] elements = values(n);
+                elements[incompatible] = 42;
+                final Tuple<?> tuple = Tuple.fromArray(elements);
+                final String[] target = new String[n + 2];
+                Arrays.fill(target, "keep");
+
+                // The static type is wider than the actual component type.
+                final Object[] destination = target;
+                assertThrows(ArrayStoreException.class, () -> tuple.toArray(destination));
+                for (int i = 0; i < target.length; i++) {
+                    assertEquals(i < incompatible ? elements[i] : "keep", target[i]);
+                }
+
+                final String[] small = new String[n - 1];
+                assertThrows(ArrayStoreException.class, () -> tuple.toArray(small));
+                assertArrayEquals(new String[n - 1], small);
+            }
+        }
+    }
+
+    @Test
+    public void testTypedArrayKeepsNestedRuntimeTypeAndReferences() {
+        final int[] row = { 1, 2 };
+        final Object[] template = new int[0][];
+        final Object[] result = Tuple.of(row, null, row).toArray(template);
+        assertEquals(int[][].class, result.getClass());
+        assertSame(row, result[0]);
+        Assertions.assertNull(result[1]);
+        assertSame(row, result[2]);
+    }
+
+    @Test
     public void testFromCollectionHandlesSizeMismatchBetweenSizeAndIterator() {
+        final Collection<String> growsFromEmpty = new AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 0;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return List.of("first").iterator();
+            }
+        };
+        assertEquals(Tuple.of("first"), Tuple.fromCollection(growsFromEmpty));
+
         final java.util.Collection<String> shrinksToTwo = new java.util.AbstractCollection<>() {
             @Override
             public int size() {

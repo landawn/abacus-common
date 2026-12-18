@@ -49,10 +49,13 @@ public class BufferedJsonWriterTest extends TestBase {
     }
 
     @Test
-    public void testReplacementChars_LineAndParaSeparator() {
-        // U+2028 / U+2029 must be escaped to keep JSON valid as embedded JS source.
-        assertEquals("\\u2028", new String(BufferedJsonWriter.REPLACEMENT_CHARS[0x2028]));
-        assertEquals("\\u2029", new String(BufferedJsonWriter.REPLACEMENT_CHARS[0x2029]));
+    public void testReplacementChars_LineAndParaSeparator() throws IOException {
+        final BufferedJsonWriter writer = new BufferedJsonWriter();
+        writer.writeCharacter('\u2028');
+        writer.writeCharacter('\u2029');
+        writer.writeCharacter("x\u2028y\u2029z");
+        writer.writeCharacter("x\u2028y\u2029z".toCharArray(), 1, 3);
+        assertEquals("\\u2028\\u2029x\\u2028y\\u2029z\\u2028y\\u2029", writer.toString());
     }
 
     @Test
@@ -70,20 +73,22 @@ public class BufferedJsonWriterTest extends TestBase {
     }
 
     @Test
-    public void testHtmlSafeReplacementChars_ExtraEscapes() {
-        assertEquals("\\u003c", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['<']));
-        assertEquals("\\u003e", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['>']));
-        assertEquals("\\u0026", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['&']));
-        assertEquals("\\u003d", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['=']));
-        assertEquals("\\u0027", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['\'']));
+    public void testJsonEscapingPreservesHtmlMetacharacters() throws IOException {
+        final BufferedJsonWriter writer = new BufferedJsonWriter();
+        writer.writeCharacter("<>&='");
+        assertEquals("<>&='", writer.toString());
     }
 
     @Test
-    public void testHtmlSafeReplacementChars_StillCoversBaseEscapes() {
-        // HTML-safe table is a clone of the regular one, so base escapes survive.
-        assertEquals("\\\"", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['"']));
-        assertEquals("\\\\", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['\\']));
-        assertEquals("\\n", new String(BufferedJsonWriter.HTML_SAFE_REPLACEMENT_CHARS['\n']));
+    public void testAdjacentAsciiAndNonAsciiEscapes() throws IOException {
+        final BufferedJsonWriter writer = new BufferedJsonWriter();
+        final String input = "\u2028\"\\\n\u2029";
+        for (final char ch : input.toCharArray()) {
+            writer.writeCharacter(ch);
+        }
+        writer.writeCharacter(input);
+        writer.writeCharacter(input.toCharArray());
+        assertEquals("\\u2028\\\"\\\\\\n\\u2029".repeat(3), writer.toString());
     }
 
     @Test

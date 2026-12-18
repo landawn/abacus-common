@@ -28,6 +28,14 @@ import org.junit.jupiter.api.Test;
 public class JoinerTest extends JoinerTestSupport {
 
     @Test
+    public void multisetRangeSkipsWholeCountsAndStartsInsideAnEntry() {
+        final Multiset<String> elements = new Multiset<>(java.util.LinkedHashMap.class);
+        elements.setCount("first", Integer.MAX_VALUE - 1);
+        elements.setCount("last", 2);
+        assertEquals("first,last", Joiner.with(",").appendAll(elements, Integer.MAX_VALUE - 2, Integer.MAX_VALUE).toString());
+    }
+
+    @Test
     public void testAppendEntryObjectValueIsTrimmedAndStrippedLikeTheKey() {
         assertEquals("k=v", Joiner.with(", ").trimBeforeAppend().appendEntry(" k ", (Object) "  v  ").toString());
         assertEquals("k=v", Joiner.with(", ").stripBeforeAppend().appendEntry("\u2003k", (Object) "v\u2003").toString());
@@ -440,11 +448,8 @@ public class JoinerTest extends JoinerTestSupport {
         @SuppressWarnings("unchecked")
         final Queue<StringBuilder> pool = (Queue<StringBuilder>) poolField.get(null);
 
-        // Borrow the whole shared pool for the duration and hand it back in the finally. Draining it once keeps a
-        // pool left full by an earlier test from making Objectory.recycle() a silent no-op, which would hide the
-        // very double release this looks for; emptying it per trial instead would force 4000 fresh builders and so
-        // fire Objectory's every-1000th-object WARN -- stack trace included -- into the shared suite log four
-        // times. Borrowed, each trial just re-polls the builder the previous trial recycled.
+        // Keep one builder circulating so another test's full pool cannot hide a double release.
+        // Restore the original contents after all trials.
         final List<StringBuilder> borrowed = new ArrayList<>();
 
         for (StringBuilder pooled = pool.poll(); pooled != null; pooled = pool.poll()) {
@@ -806,6 +811,11 @@ public class JoinerTest extends JoinerTestSupport {
 
     @Test
     public void testRepeatOverflowGuard_AccountsForExistingBufferPrefixAndSnapshot() {
+        final Joiner withSuffix = Joiner.with("", "", "x").setEmptyValue("EMPTY");
+        final OutOfMemoryError overflow = assertThrows(OutOfMemoryError.class, () -> withSuffix.repeat("a", N.MAX_ARRAY_SIZE));
+        assertTrue(overflow.getMessage().contains("exceeds implementation limit"));
+        assertEquals("EMPTY", withSuffix.toString());
+
         final Joiner withPrefix = Joiner.with("", "1234567890", "").setEmptyValue("EMPTY");
         assertThrows(OutOfMemoryError.class, () -> withPrefix.repeat("a", Integer.MAX_VALUE - 8));
         assertEquals("EMPTY", withPrefix.toString());

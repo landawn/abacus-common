@@ -15,6 +15,7 @@ import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.ConcurrentModificationException;
 import java.util.HashMap;
@@ -41,6 +42,177 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 public class RowDatasetFullTest extends RowDatasetTestSupport {
+
+    @Test
+    public void groupedJoinsRejectPopulatedOrReusedCollectionsBeforeAddingRows() {
+        final Dataset left = Dataset.rows(List.of("k"), new Object[][] { { 1 }, { 1 } });
+        final Dataset right = Dataset.rows(List.of("k", "v"), new Object[][] { { 1, "a" }, { 1, "b" } });
+        final Map<String, String> on = Map.of("k", "k");
+        final List<Object> seeded = new ArrayList<>(List.of("keep"));
+        final IntFunction<List<Object>> supplier = count -> seeded;
+
+        assertThrows(IllegalArgumentException.class, () -> left.innerJoin(right, on, "rows", List.class, supplier));
+        assertThrows(IllegalArgumentException.class, () -> left.leftJoin(right, on, "rows", List.class, supplier));
+        assertThrows(IllegalArgumentException.class, () -> left.rightJoin(right, on, "rows", List.class, supplier));
+        assertThrows(IllegalArgumentException.class, () -> left.fullJoin(right, on, "rows", List.class, supplier));
+        assertThrows(IllegalArgumentException.class, () -> left.slice(0, 0).rightJoin(right, on, "rows", List.class, supplier));
+        assertEquals(List.of("keep"), seeded);
+
+        final List<Object> shared = new ArrayList<>();
+        assertThrows(IllegalArgumentException.class, () -> left.fullJoin(right, on, "rows", List.class, count -> shared));
+        assertEquals(List.of(List.of(1, "a"), List.of(1, "b")), shared);
+        assertThrows(NullPointerException.class, () -> left.fullJoin(right, on, "rows", List.class, count -> null));
+
+        // No group is requested for an unmatched left row.
+        final Dataset unmatched = left.leftJoin(right.slice(0, 0), on, "rows", List.class, supplier);
+        assertEquals(Arrays.asList(null, null), unmatched.getColumn("rows"));
+    }
+
+    @Test
+    public void oversizedJoinsFailBeforeReadingAPayloadOrBuildingTheResult() {
+        final int n = 46_341;
+        final List<Object> keys = Collections.nCopies(n, 1);
+        final Dataset left = new RowDataset(List.of("k"), List.of(keys));
+        final List<Object> payload = unreadableColumn(n);
+        final Dataset right = new RowDataset(List.of("k", "v"), List.of(keys, payload), null, true);
+        final Map<String, String> on = Map.of("k", "k");
+        assertThrows(IllegalArgumentException.class, () -> left.innerJoin(right, on));
+        assertThrows(IllegalArgumentException.class, () -> left.leftJoin(right, on));
+        assertThrows(IllegalArgumentException.class, () -> left.rightJoin(right, on));
+        assertThrows(IllegalArgumentException.class, () -> left.fullJoin(right, on));
+        assertThrows(IllegalArgumentException.class, () -> left.innerJoin(right, on, "rows", Object[].class));
+        assertThrows(IllegalArgumentException.class, () -> left.fullJoin(right, on, "rows", Number[].class));
+        assertThrows(IllegalArgumentException.class, () -> left.rightJoin(right, on, "rows", ArrayList.class));
+        assertThrows(IllegalArgumentException.class, () -> left.leftJoin(right, on, "rows", LinkedHashMap.class));
+
+        // A large Cartesian upper bound alone must not reject a selective join.
+        final Dataset unrelated = new RowDataset(List.of("k"), List.of(Collections.nCopies(n, 2)));
+        assertEquals(0, left.innerJoin(unrelated, on).size());
+        assertEquals(n, left.leftJoin(unrelated, on).size());
+        assertEquals(n, left.rightJoin(unrelated, on).size());
+        assertEquals(2 * n, left.fullJoin(unrelated, on).size());
+    }
+
+    @Test
+    public void fullJoinCountsUnmatchedRowsWhenCheckingForOverflow() {
+        // n^2 still fits. The extra unmatched right rows push it over the limit.
+        final int n = 46_340;
+        final List<Object> leftKeys = Collections.nCopies(n, 1);
+        final List<Object> rightKeys = new ArrayList<>(leftKeys);
+        rightKeys.addAll(Collections.nCopies(100_000, 2));
+
+        final Dataset left = new RowDataset(List.of("k"), List.of(leftKeys));
+        final Dataset right = new RowDataset(List.of("k", "v"), List.of(rightKeys, unreadableColumn(rightKeys.size())), null, true);
+        assertThrows(IllegalArgumentException.class, () -> left.fullJoin(right, Map.of("k", "k")));
+    }
+
+    private static List<Object> unreadableColumn(final int size) {
+        // Stop even a broken implementation as soon as it starts copying rows.
+        return new java.util.AbstractList<>() {
+            @Override
+            public Object get(final int index) {
+                throw new AssertionError("An impossible join started copying rows");
+            }
+
+            @Override
+            public int size() {
+                return size;
+            }
+        };
+    }
+
+    @Test
+    public void joinSizeChecksLeaveMatchesIntactAndDoNotRepeatCustomKeyCallbacks() {
+        final int n = 46_341;
+        final Map<String, String> on = Map.of("k", "k");
+        final List<Object> keys = new ArrayList<>(Collections.nCopies(n, 0));
+        keys.set(1, 1);
+        final Dataset left = new RowDataset(List.of("k"), List.of(keys));
+        final Dataset right = new RowDataset(List.of("k"), List.of(Collections.nCopies(n, 1)));
+
+        final Dataset joined = left.fullJoin(right, on);
+        assertEquals(2 * n - 1, joined.size());
+        assertNull(joined.get(0, 1));
+        assertEquals(Collections.nCopies(n, 1), joined.getColumn("k_2").subList(1, n + 1));
+        assertNull(joined.get(n + 1, 1));
+
+        final class CountingKey {
+            int calls;
+
+            @Override
+            public int hashCode() {
+                calls++;
+                return 2;
+            }
+        }
+
+        final CountingKey key = new CountingKey();
+        final Dataset custom = new RowDataset(List.of("k"), List.of(Collections.nCopies(n, key)));
+        assertEquals(0, custom.innerJoin(right, on).size());
+        assertEquals(n, key.calls);
+    }
+
+    @Test
+    public void fullAndRightJoinsPreserveUnmatchedRowOrderAndGiveEachMatchANewGroup() {
+        final Dataset left = Dataset.rows(List.of("k", "l"), new Object[][] { { 1, "A" }, { 2, "B" }, { 1, "C" } });
+        final Dataset right = Dataset.rows(List.of("k", "r"), new Object[][] { { 9, "p" }, { 1, "q" }, { 8, "r" }, { 1, "s" }, { 9, "t" } });
+        final Map<String, String> on = Map.of("k", "k");
+
+        final Dataset full = left.fullJoin(right, on);
+        assertEquals(List.of("k", "l", "k_2", "r"), full.columnNames());
+        assertEquals(Arrays.asList("A", "A", "B", "C", "C", null, null, null), full.getColumn("l"));
+        assertEquals(Arrays.asList("q", "s", null, "q", "s", "p", "r", "t"), full.getColumn("r"));
+
+        final Dataset outer = left.rightJoin(right, on);
+        assertEquals(Arrays.asList(null, "A", "C", null, "A", "C", null), outer.getColumn("l"));
+        assertEquals(List.of("p", "q", "q", "r", "s", "s", "t"), outer.getColumn("r"));
+
+        final List<Integer> requestedSizes = new ArrayList<>();
+        final Dataset grouped = left.fullJoin(right, on, "rows", List.class, size -> {
+            requestedSizes.add(size);
+            return new ArrayList<>(size);
+        });
+        final List<List<Object>> ones = List.of(List.of(1, "q"), List.of(1, "s"));
+        final List<List<Object>> nines = List.of(List.of(9, "p"), List.of(9, "t"));
+        final List<List<Object>> eights = List.of(List.of(8, "r"));
+        assertEquals(List.of(2, 2, 2, 1), requestedSizes);
+        assertEquals(Arrays.asList("A", "B", "C", null, null), grouped.getColumn("l"));
+        assertEquals(Arrays.asList(ones, null, ones, nines, eights), grouped.getColumn("rows"));
+        Assertions.assertNotSame(grouped.get(0, 2), grouped.get(2, 2));
+
+        final Dataset byRightKey = left.rightJoin(right, on, "rows", List.class, ArrayList::new);
+        assertEquals(Arrays.asList(null, "A", "C", null), byRightKey.getColumn("l"));
+        assertEquals(List.of(nines, ones, ones, eights), byRightKey.getColumn("rows"));
+        final List<List<Object>> firstMatch = byRightKey.get(1, 2);
+        final List<List<Object>> secondMatch = byRightKey.get(2, 2);
+        Assertions.assertNotSame(firstMatch, secondMatch);
+        Assertions.assertNotSame(firstMatch.get(0), secondMatch.get(0));
+    }
+
+    @Test
+    public void ungroupedOuterJoinsWithAnEmptySideDoNotIndexTheOtherSide() {
+        final class CountingKey {
+            int calls;
+
+            @Override
+            public int hashCode() {
+                calls++;
+                return 0;
+            }
+        }
+
+        final CountingKey key = new CountingKey();
+        final Dataset rows = Dataset.rows(List.of("id"), new Object[][] { { key }, { key } });
+        final Dataset empty = rows.slice(0, 0);
+        final Map<String, String> on = Map.of("id", "id");
+        assertEquals(List.of(key, key), empty.fullJoin(rows, on).getColumn("id_2"));
+        assertEquals(List.of(List.of(key), List.of(key)), empty.fullJoin(rows, on, "right", List.class).getColumn("right"));
+        assertEquals(List.of(key, key), rows.fullJoin(empty, on).getColumn("id"));
+        assertEquals(List.of(key, key), rows.leftJoin(empty, on).getColumn("id"));
+        assertEquals(List.of(key, key), empty.rightJoin(rows, on).getColumn("id_2"));
+        assertEquals(0, key.calls);
+        assertThrows(IllegalArgumentException.class, () -> empty.fullJoin(rows, Map.of("id", "missing")));
+    }
 
     @Test
     public void testAccept() {
@@ -1501,6 +1673,39 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
     }
 
     // sortBy
+
+    @Test
+    public void sortRejectsStaleRowIndexesBeforeMovingAnyRows() {
+        for (final boolean parallel : new boolean[] { false, true }) {
+            final Dataset rows = Dataset.rows(List.of("k", "v"), new Object[][] { { 3, "c" }, { 2, "b" }, { 1, "a" } });
+            final Comparator<Integer> comparator = (a, b) -> {
+                if (rows.size() == 3) {
+                    rows.removeRow(1);
+                }
+                return Integer.compare(a, b);
+            };
+
+            if (parallel) {
+                assertThrows(ConcurrentModificationException.class, () -> rows.parallelSortBy("k", comparator));
+            } else {
+                assertThrows(ConcurrentModificationException.class, () -> rows.sortBy("k", comparator));
+            }
+
+            assertEquals(List.of(3, 1), rows.getColumn("k"));
+            assertEquals(List.of("c", "a"), rows.getColumn("v"));
+        }
+    }
+
+    @Test
+    public void sortDetectsSameSizeChangesInsideKeyExtractor() {
+        final Dataset rows = Dataset.rows(List.of("k"), new Object[][] { { 2 }, { 1 } });
+        assertThrows(ConcurrentModificationException.class, () -> rows.sortBy(List.of("k"), values -> {
+            rows.removeRow(0);
+            rows.addRow(new Object[] { 3 });
+            return 1;
+        }));
+        assertEquals(List.of(1, 3), rows.getColumn("k"));
+    }
 
     @Test
     public void testSortByAppliesMultiCyclePermutationsCorrectly() {

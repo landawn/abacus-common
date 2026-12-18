@@ -35,7 +35,9 @@ import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,53 +51,24 @@ import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 
 /**
- * Utility methods for URL encoding and decoding
- * operations, including query parameter encoding, form data processing, and URL component manipulation.
- * This class combines the robustness of Apache HttpComponents with enhanced functionality for modern Java
- * applications, offering component-specific percent encoding and convenient object-to-query-string conversions.
+ * Encodes form fields and URI components and decodes query strings into maps, multimaps or beans.
+ * The default charset is UTF-8. Form encoding writes spaces as {@code +}. Component encoding
+ * uses percent escapes with the safe character sets described by each method.
  *
- * <p>This utility addresses common challenges in web development by providing null-safe operations, flexible
- * charset handling, customizable naming policies, and seamless integration with Java objects. It supports
- * both simple string-based operations and complex object serialization to URL-encoded format, making it
- * suitable for REST API clients, web form processing, and HTTP parameter manipulation.</p>
+ * <p>Decoding accepts ampersands and semicolons as separators. A name without an equals sign
+ * has a null value, while {@code name=} has an empty value. Use {@link #decodeToMultimap(String)}
+ * to retain duplicate values and {@link #decodeLenient(String)} to tolerate malformed escapes.</p>
  *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Encoding modes:</b> HTML form encoding plus URI-component safe sets derived from RFC 2396</li>
- *   <li><b>Object Serialization:</b> Automatic conversion of Java objects to URL-encoded query strings</li>
- *   <li><b>Flexible Parsing:</b> Support for both Map-based and object-based parameter decoding</li>
- *   <li><b>Charset Support:</b> Configurable, lossless character encoding; malformed UTF-16 and characters not
- *       representable in the selected charset are rejected rather than replaced</li>
- *   <li><b>Naming Policies:</b> Customizable field naming strategies for object serialization</li>
- *   <li><b>Stateless operation:</b> Separate calls share no mutable encoding state</li>
- *   <li><b>Performance Optimized:</b> BitSet-based encoding tables and efficient string processing</li>
- *   <li><b>Null Safety:</b> Comprehensive {@code null} handling with predictable behavior</li>
- * </ul>
+ * <p>For encoding, a map supplies entries and an object array supplies alternating names and values.
+ * A {@link CharSequence} takes precedence over bean properties, including for records. Text
+ * containing {@code '='} is an already encoded query and is used verbatim. Other text is encoded
+ * as one form field. For a single value that may contain {@code '='}, supply its name and value
+ * in a map or use {@link URLEncoder#encode(String, Charset)} directly.</p>
  *
- * <p><b>Design Philosophy:</b></p>
- * <ul>
- *   <li><b>Explicit rules:</b> Form data and URI components use distinct documented safe-character sets</li>
- *   <li><b>Developer Productivity:</b> Simplified API that handles complex encoding scenarios</li>
- *   <li><b>Performance First:</b> Optimized algorithms and pre-computed lookup tables</li>
- *   <li><b>Flexibility:</b> Support for various input types and output formats</li>
- *   <li><b>Apache Heritage:</b> Built on proven Apache HttpComponents foundations</li>
- * </ul>
- *
- * <p><b>Encoding Constants and Separators:</b></p>
- * <ul>
- *   <li><b>{@link #QP_SEP_A}:</b> Ampersand ('&amp;') separator for query parameters</li>
- *   <li><b>{@link #QP_SEP_S}:</b> Semicolon (';') separator for alternative parameter formatting</li>
- *   <li><b>{@link #NAME_VALUE_SEPARATOR}:</b> Equals ('=') separator for name-value pairs</li>
- *   <li><b>URL_ENCODER BitSet:</b> Pre-computed safe character table for URL encoding</li>
- * </ul>
- *
- * <p><b>Supported Character Sets:</b></p>
- * <ul>
- *   <li><b>Default (UTF-8):</b> Used when no charset is specified. This library always defaults to UTF-8 ({@code IOUtil.DEFAULT_CHARSET}), <b>not</b> the JVM's {@link Charset#defaultCharset()}, for cross-platform consistency</li>
- *   <li><b>UTF-8:</b> Recommended charset for modern web applications</li>
- *   <li><b>ISO-8859-1:</b> Legacy charset support for older systems</li>
- *   <li><b>Custom Charsets:</b> Any {@link Charset} supported by the JVM for decoding, and any charset with {@link Charset#canEncode()} for percent-encoding</li>
- * </ul>
+ * <p>Overloads accepting an {@link Appendable} leave it open and unflushed.
+ * If appending or encoding fails, the destination may contain a prefix of the query.
+ * Callers using a {@link java.io.PrintWriter} or {@link java.io.PrintStream} can check
+ * its error flag when they finish writing.</p>
  *
  * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
@@ -149,21 +122,13 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
  *     requestParameters, UserProfile.class);
  * }</pre>
  *
- * <p><b>Method Categories:</b></p>
- * <ul>
- *   <li><b>Encoding Methods:</b> Convert objects and parameters to URL-encoded strings</li>
- *   <li><b>URL Construction:</b> Combine base URLs with encoded parameter strings</li>
- *   <li><b>Decoding Methods:</b> Parse URL-encoded strings into Maps or objects</li>
- *   <li><b>Specialized Encoding:</b> Component-specific encoding (user info, path, query)</li>
- *   <li><b>Stream Processing:</b> Methods accepting Appendable for memory-efficient output</li>
- * </ul>
- *
  * <p><b>Object Serialization Support:</b></p>
  * <ul>
  *   <li><b>Bean Properties:</b> Automatic discovery and encoding of JavaBean properties</li>
  *   <li><b>Bean Access:</b> Properties are discovered through the library's JavaBean metadata</li>
  *   <li><b>Value Handling:</b> Map values, array-pair values, and bean property values are converted with their normal string representation</li>
- *   <li><b>Null Values:</b> Null bean properties are omitted; explicit null Map/array values are encoded as valueless tokens (the name only, matching how decode parses a token without {@code '='})</li>
+ *   <li><b>Null values.</b> Null bean properties are omitted. Explicit null map or array values
+ *       are encoded as the name alone, without {@code '='}.</li>
  *   <li><b>Type Conversion:</b> Automatic conversion of primitive and wrapper types</li>
  * </ul>
  *
@@ -179,73 +144,16 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
  *   <li><b>NO_CHANGE:</b> Preserve original property names</li>
  * </ul>
  *
+ * <p>If a naming policy maps two included bean properties to the same name, encoding fails.
+ * A map or an array of name/value pairs can generate repeated names. Use
+ * {@link #decodeToMultimap(String)} to retain every occurrence.</p>
+ *
  * <p><b>URL Component Encoding:</b></p>
  * <ul>
  *   <li><b>Query Parameters:</b> Standard form field encoding with '+' for spaces</li>
  *   <li><b>Path Components:</b> Path-specific encoding preserving directory structure</li>
  *   <li><b>User Info:</b> Encoding for username:password components in URLs</li>
  *   <li><b>Generic URI:</b> Component encoding using the documented RFC 2396-era safe sets</li>
- * </ul>
- *
- * <p><b>Performance Characteristics:</b></p>
- * <ul>
- *   <li><b>BitSet Optimization:</b> O(1) character safety lookup using pre-computed tables</li>
- *   <li><b>StringBuilder Usage:</b> Efficient string building for large parameter sets</li>
- *   <li><b>Streaming Support:</b> Memory-efficient processing via Appendable interface</li>
- *   <li><b>Reflection Caching:</b> Cached BeanInfo objects for repeated object processing</li>
- *   <li><b>Charset Efficiency:</b> Optimized byte-to-character conversions</li>
- * </ul>
- *
- * <p><b>Thread Safety and Concurrency:</b></p>
- * <ul>
- *   <li><b>Internal State:</b> Encoding tables are initialized once and are not mutated afterward</li>
- *   <li><b>Caller State:</b> A caller must not concurrently mutate an input Map/bean or a supplied Appendable</li>
- * </ul>
- *
- * <p><b>Error Handling:</b></p>
- * <ul>
- *   <li><b>UncheckedIOException:</b> Wraps IOException from Appendable operations</li>
- *   <li><b>IllegalArgumentException:</b> Thrown for invalid argument shapes or unsupported target types</li>
- *   <li><b>UnsupportedOperationException:</b> Thrown when percent-encoding requires a decode-only charset</li>
- *   <li><b>NullPointerException:</b> A destination map rejects a decoded {@code null} value</li>
- *   <li><b>Charset Fallback:</b> A {@code null} charset is handled gracefully with a fallback to UTF-8</li>
- * </ul>
- *
- * <p><b>Encoding Standards:</b></p>
- * <ul>
- *   <li><b>URI components:</b> Percent encoding with safe sets inherited from Apache HttpComponents and RFC 2396</li>
- *   <li><b>HTML Forms:</b> application/x-www-form-urlencoded format support</li>
- *   <li><b>Query Parameters:</b> Standard web form parameter encoding/decoding</li>
- *   <li><b>Character Encoding:</b> Proper Unicode support with configurable charsets</li>
- * </ul>
- *
- * <p><b>Integration with Web Frameworks:</b></p>
- * <ul>
- *   <li><b>Servlet API:</b> Conversion from the {@code Map<String, String[]>} shape returned by servlet requests</li>
- *   <li><b>Spring Framework:</b> Compatible with Spring's parameter binding mechanisms</li>
- *   <li><b>JAX-RS:</b> Suitable for REST client parameter encoding</li>
- *   <li><b>HTTP Clients:</b> Integration with Apache HttpClient, OkHttp, and others</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>Always specify charset explicitly for cross-platform compatibility</li>
- *   <li>Use UTF-8 encoding for modern web applications to ensure Unicode support</li>
- *   <li>Use Map or flat JavaBean inputs for structured parameter sets</li>
- *   <li>Use appropriate naming policies to match API expectations</li>
- *   <li>Bean metadata is cached internally for repeated processing of the same type</li>
- *   <li>Use streaming methods (Appendable) for very large parameter sets</li>
- *   <li>Validate decoded objects to ensure data integrity and security</li>
- * </ul>
- *
- * <p><b>Common Anti-Patterns to Avoid:</b></p>
- * <ul>
- *   <li>Manual string concatenation for query parameter building</li>
- *   <li>Ignoring character encoding issues in international applications</li>
- *   <li>Using platform default charset instead of explicitly specifying UTF-8</li>
- *   <li>Assuming all query parameters have single values (use multimap when appropriate)</li>
- *   <li>Not validating decoded object properties for security vulnerabilities</li>
- *   <li>Repeatedly encoding the same object types without utilizing caching mechanisms</li>
  * </ul>
  *
  * <p><b>Security Considerations:</b></p>
@@ -266,14 +174,6 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
  *         StandardCharsets.UTF_8, NamingPolicy.SNAKE_CASE);
  * // url: "https://api.example.com/search?search_term=Java+%26+XML&page=2"
  * }</pre>
- *
- * <p><b>Comparison with Alternative Approaches:</b></p>
- * <ul>
- *   <li><b>vs. URLEncoder/URLDecoder:</b> More features and object support vs. basic string encoding</li>
- *   <li><b>vs. Spring UriComponentsBuilder:</b> Lightweight and focused vs. comprehensive URI building</li>
- *   <li><b>vs. Apache HttpClient:</b> Specialized for URL encoding vs. full HTTP client functionality</li>
- *   <li><b>vs. Manual String Building:</b> Centralized percent-encoding instead of ad hoc concatenation</li>
- * </ul>
  *
  * <p><b>Attribution:</b>
  * This class includes code adapted from Apache HttpComponents under the Apache License 2.0.
@@ -306,123 +206,29 @@ public final class URLEncodedUtil {
      */
     public static final String NAME_VALUE_SEPARATOR = "=";
 
-    /**
-     * Unreserved characters, i.e., alphanumeric, plus: {@code _ - ! . ~ ' ( ) *}
-     *
-     * <p>This list is the same as the {@code unreserved} list in <a href="http://www.ietf.org/rfc/rfc2396.txt">RFC
-     * 2396</a>.</p>
-     */
-    private static final BitSet UNRESERVED = new BitSet(256);
-
-    /**
-     * Punctuation characters: , ; : $ &amp; + =
-     *
-     * <p>These are the additional characters allowed by userinfo.</p>
-     */
-    private static final BitSet PUNCT = new BitSet(256);
-
-    /**
-     * Characters which are safe to use in userinfo, i.e., {@link #UNRESERVED} plus {@link #PUNCT}
-     */
-    private static final BitSet USERINFO = new BitSet(256);
-
-    /**
-     * Characters which are safe to use in a path, i.e., {@link #UNRESERVED} plus {@link #PUNCT} plus / @
-     */
-    private static final BitSet PATH_SAFE = new BitSet(256);
-
-    /**
-     * Characters which are safe to use in a urlQuery or a fragment, i.e., {@link #RESERVED} plus {@link #UNRESERVED}
-     */
-    private static final BitSet URIC = new BitSet(256);
-
-    /**
-     * Reserved characters, i.e., {@code ;/?:@&=+$,[]}
-     *
-     * <p>This list is the same as the {@code reserved} list in <a href="http://www.ietf.org/rfc/rfc2396.txt">RFC 2396</a>
-     * as augmented by <a href="http://www.ietf.org/rfc/rfc2732.txt">RFC 2732</a>.</p>
-     */
-    private static final BitSet RESERVED = new BitSet(256);
-
-    /**
-     * Safe characters for x-www-form-urlencoded data, as per java.net.URLEncoder and browser behaviour, i.e.
-     * alphanumeric plus {@code "-", "_", ".", "*"}
-     */
-    private static final BitSet URL_ENCODER = new BitSet(256);
-
-    static {
-        // unreserved chars
-        // alpha characters
-        for (int i = 'a'; i <= 'z'; i++) {
-            UNRESERVED.set(i);
-        }
-
-        for (int i = 'A'; i <= 'Z'; i++) {
-            UNRESERVED.set(i);
-        }
-
-        // numeric characters
-        for (int i = '0'; i <= '9'; i++) {
-            UNRESERVED.set(i);
-        }
-
-        UNRESERVED.set('_'); // these are the characters of the "mark" list
-        UNRESERVED.set('-');
-        UNRESERVED.set('.');
-        UNRESERVED.set('*');
-        URL_ENCODER.or(UNRESERVED); // skip remaining unreserved characters
-        UNRESERVED.set('!');
-        UNRESERVED.set('~');
-        UNRESERVED.set('\'');
-        UNRESERVED.set('(');
-        UNRESERVED.set(')');
-        // punct chars
-        PUNCT.set(',');
-        PUNCT.set(';');
-        PUNCT.set(':');
-        PUNCT.set('$');
-        PUNCT.set('&');
-        PUNCT.set('+');
-        PUNCT.set('=');
-        // Safe for userinfo
-        USERINFO.or(UNRESERVED);
-        USERINFO.or(PUNCT);
-
-        // URL path safe
-        PATH_SAFE.or(UNRESERVED);
-        PATH_SAFE.set('/'); // segment separator
-        PATH_SAFE.set(';'); // param separator
-        PATH_SAFE.set(':'); // rest as per list in 2396, i.e., : @ & = + $ ,
-        PATH_SAFE.set('@');
-        PATH_SAFE.set('&');
-        PATH_SAFE.set('=');
-        PATH_SAFE.set('+');
-        PATH_SAFE.set('$');
-        PATH_SAFE.set(',');
-
-        RESERVED.set(';');
-        RESERVED.set('/');
-        RESERVED.set('?');
-        RESERVED.set(':');
-        RESERVED.set('@');
-        RESERVED.set('&');
-        RESERVED.set('=');
-        RESERVED.set('+');
-        RESERVED.set('$');
-        RESERVED.set(',');
-        RESERVED.set('['); // added by RFC 2732
-        RESERVED.set(']'); // added by RFC 2732
-
-        URIC.or(RESERVED);
-        URIC.or(UNRESERVED);
-    }
-
-    private static final int RADIX = 16;
+    // RFC 2396 marks and punctuation, with square brackets from RFC 2732 for query/fragment.
+    private static final String MARKS = "-_.!~*'()";
+    private static final String PUNCT = ",;:$&+=";
+    private static final BitSet USERINFO = safeCharacters(MARKS + PUNCT);
+    private static final BitSet PATH_SAFE = safeCharacters(MARKS + PUNCT + "/@");
+    private static final BitSet URIC = safeCharacters(MARKS + PUNCT + "/@?[]");
+    private static final BitSet URL_ENCODER = safeCharacters("-_.*");
 
     private static final char[] UPPER_HEX_DIGITS = "0123456789ABCDEF".toCharArray();
 
     private URLEncodedUtil() {
         // Utility class - prevent instantiation
+    }
+
+    private static BitSet safeCharacters(final String punctuation) {
+        final BitSet chars = new BitSet(128);
+        chars.set('a', 'z' + 1);
+        chars.set('A', 'Z' + 1);
+        chars.set('0', '9' + 1);
+        for (int i = 0; i < punctuation.length(); i++) {
+            chars.set(punctuation.charAt(i));
+        }
+        return chars;
     }
 
     /**
@@ -437,7 +243,7 @@ public final class URLEncodedUtil {
      *     appended verbatim (nothing is escaped, and duplicate names are preserved); otherwise it is encoded as a
      *     single form field. See the {@code parameters} note below.</li>
      * <li>Any other value - including a primitive array (an {@code int[]} is not an {@code Object[]}), a
-     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object)} and encoded as a
+     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object) N.stringOf} and encoded as a
      *     single valueless form field (the text only, with no {@code '='} and no value); it is NOT split into
      *     name/value pairs.</li>
      * </ul>
@@ -461,7 +267,7 @@ public final class URLEncodedUtil {
      *        {@code null}. A {@code CharSequence} containing {@code '='} is treated as an already URL-encoded
      *        query string and appended verbatim; one without {@code '='} is encoded as a single form field.
      *        Any other value - including a primitive array and a {@code Collection} - is converted with
-     *        {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT split into
+     *        {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT split into
      *        name/value pairs.
      * @return a URL-encoded query string (e.g., "name=John+Doe&amp;age=30"); returns empty string if {@code parameters} is {@code null}.
      * @throws IllegalArgumentException if a Map key or {@code Object[]} name element is {@code null}, an
@@ -473,7 +279,7 @@ public final class URLEncodedUtil {
      * @see URLEncoder#encode(String, Charset)
      */
     public static String encode(final Object parameters) throws IllegalArgumentException, ClassCastException {
-        return encode(parameters, IOUtil.DEFAULT_CHARSET);
+        return encode(parameters, StandardCharsets.UTF_8);
     }
 
     /**
@@ -488,7 +294,7 @@ public final class URLEncodedUtil {
      *     appended verbatim (nothing is escaped, and duplicate names are preserved); otherwise it is encoded as a
      *     single form field. See the {@code parameters} note below.</li>
      * <li>Any other value - including a primitive array (an {@code int[]} is not an {@code Object[]}), a
-     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object)} and encoded as a
+     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object) N.stringOf} and encoded as a
      *     single valueless form field (the text only, with no {@code '='} and no value); it is NOT split into
      *     name/value pairs.</li>
      * </ul>
@@ -510,7 +316,7 @@ public final class URLEncodedUtil {
      *        {@code null}. A {@code CharSequence} containing {@code '='} is treated as an already URL-encoded
      *        query string and appended verbatim; one without {@code '='} is encoded as a single form field.
      *        Any other value - including a primitive array and a {@code Collection} - is converted with
-     *        {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT split into
+     *        {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT split into
      *        name/value pairs.
      * @param charset the charset to use for percent-encoding; if {@code null}, defaults to UTF-8.
      * @return a URL-encoded query string; returns empty string if {@code parameters} is {@code null}.
@@ -541,15 +347,16 @@ public final class URLEncodedUtil {
      *     appended verbatim (nothing is escaped, and duplicate names are preserved); otherwise it is encoded as a
      *     single form field. See the {@code parameters} note below.</li>
      * <li>Any other value - including a primitive array (an {@code int[]} is not an {@code Object[]}), a
-     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object)} and encoded as a
+     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object) N.stringOf} and encoded as a
      *     single valueless form field (the text only, with no {@code '='} and no value); it is NOT split into
      *     name/value pairs.</li>
      * </ul>
      * <p>Characters are percent-encoded using the specified charset according to application/x-www-form-urlencoded rules.
      * A {@code null} Map value or {@code Object[]} value element is encoded as a valueless token (the name only,
      * without {@code '='}), matching how {@link #decode(String)} parses such a token, so a decode&rarr;encode round trip
-     * preserves {@code null}. An empty effective name with a null value is rejected because its empty token would disappear on decoding. A String value of {@code "null"} is encoded as {@code name=null}. Null JavaBean
-     * properties are omitted.</p>
+     * preserves {@code null}. An empty name with a null value is rejected because its token
+     * would disappear on decoding. A string value of {@code "null"} is encoded as
+     * {@code name=null}. Null bean properties are omitted.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -564,7 +371,7 @@ public final class URLEncodedUtil {
      *        {@code null}. A {@code CharSequence} containing {@code '='} is treated as an already URL-encoded
      *        query string and appended verbatim; one without {@code '='} is encoded as a single form field.
      *        Any other value - including a primitive array and a {@code Collection} - is converted with
-     *        {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT split into
+     *        {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT split into
      *        name/value pairs.
      * @param charset the charset to use for percent-encoding; if {@code null}, defaults to UTF-8.
      * @param namingPolicy the naming policy to transform property/key names (e.g., CAMEL_CASE, SCREAMING_SNAKE_CASE);
@@ -573,8 +380,9 @@ public final class URLEncodedUtil {
      *                     {@code Object[]} names.
      * @return a URL-encoded query string; returns empty string if {@code parameters} is {@code null}.
      * @throws IllegalArgumentException if a Map key or {@code Object[]} name element is {@code null}, an
-     *         {@code Object[]} has odd length, an effective name is empty and its value is null, or text to encode contains malformed UTF-16 or a character that
-     *         {@code charset} cannot represent
+     *         {@code Object[]} has odd length, an empty name has a null value, two included bean
+     *         properties map to the same name, or a field contains malformed UTF-16 or a character
+     *         that {@code charset} cannot represent
      * @throws ClassCastException if a non-null Map key or {@code Object[]} name element is not a String
      * @throws UnsupportedOperationException if a character requires percent-encoding and {@code charset} cannot encode
      *         ({@link Charset#canEncode()} is {@code false}, as for {@code ISO-2022-CN})
@@ -586,6 +394,11 @@ public final class URLEncodedUtil {
             return Strings.EMPTY;
         }
 
+        // A complete query and an already safe form field need no copying through a builder.
+        if (parameters instanceof String query && (query.indexOf('=') >= 0 || isSafeFormField(query))) {
+            return query;
+        }
+
         final StringBuilder sb = Objectory.createStringBuilder();
 
         try {
@@ -595,6 +408,16 @@ public final class URLEncodedUtil {
         } finally {
             Objectory.recycle(sb);
         }
+    }
+
+    private static boolean isSafeFormField(final String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (!URL_ENCODER.get(text.charAt(i))) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -628,7 +451,7 @@ public final class URLEncodedUtil {
      * @param url the base URL to which the query string will be appended (e.g., "http://example.com/path").
      * @param parameters the parameters to encode and append (Map, bean, Object array pairs, String, or any other
      *        value); may be {@code null}. Any other value - including a primitive array and a {@code Collection} -
-     *        is converted with {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT
+     *        is converted with {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT
      *        split into name/value pairs. An empty {@code Collection} or empty primitive array is therefore
      *        <b>not</b> one of the empty cases below - it encodes as the text {@code []}.
      * @return the URL with the encoded query string appended (e.g., "http://example.com/path?name=value");
@@ -642,7 +465,7 @@ public final class URLEncodedUtil {
      * @see #encode(Object)
      */
     public static String encode(final String url, final Object parameters) throws IllegalArgumentException, ClassCastException {
-        return encode(url, parameters, IOUtil.DEFAULT_CHARSET);
+        return encode(url, parameters, StandardCharsets.UTF_8);
     }
 
     /**
@@ -674,7 +497,7 @@ public final class URLEncodedUtil {
      * @param url the base URL to which the query string will be appended.
      * @param parameters the parameters to encode and append (Map, bean, Object array pairs, String, or any other
      *        value); may be {@code null}. Any other value - including a primitive array and a {@code Collection} -
-     *        is converted with {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT
+     *        is converted with {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT
      *        split into name/value pairs. An empty {@code Collection} or empty primitive array is therefore
      *        <b>not</b> one of the empty cases below - it encodes as the text {@code []}.
      * @param charset the charset to use for percent-encoding; if {@code null}, defaults to UTF-8.
@@ -724,7 +547,7 @@ public final class URLEncodedUtil {
      * @param url the base URL to which the query string will be appended.
      * @param parameters the parameters to encode and append (Map, bean, Object array pairs, String, or any other
      *        value); may be {@code null}. Any other value - including a primitive array and a {@code Collection} -
-     *        is converted with {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT
+     *        is converted with {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT
      *        split into name/value pairs. An empty {@code Collection} or empty primitive array is therefore
      *        <b>not</b> one of the empty cases below - it encodes as the text {@code []}.
      * @param charset the charset to use for percent-encoding; if {@code null}, defaults to UTF-8.
@@ -736,19 +559,19 @@ public final class URLEncodedUtil {
      *         returns the original URL if {@code parameters} is {@code null}, an empty {@code Map},
      *         an empty {@code CharSequence}, an empty {@code Object[]}, or otherwise produces no encoded fields.
      * @throws IllegalArgumentException if {@code url} is {@code null}, or if a Map key or {@code Object[]} name element is {@code null}, an
-     *         {@code Object[]} has odd length, an effective name is empty and its value is null, or text to encode contains malformed UTF-16 or a character that
-     *         {@code charset} cannot represent
+     *         {@code Object[]} has odd length, an empty name has a null value, two included bean
+     *         properties map to the same name, or a field contains malformed UTF-16 or a character
+     *         that {@code charset} cannot represent
      * @throws ClassCastException if a non-null Map key or {@code Object[]} name element is not a String
      * @throws UnsupportedOperationException if a character requires percent-encoding and {@code charset} cannot encode
      *         ({@link Charset#canEncode()} is {@code false}, as for {@code ISO-2022-CN})
      * @see #encode(String, Object, Charset)
      */
-    @SuppressWarnings("rawtypes")
     public static String encode(final String url, final Object parameters, final Charset charset, final NamingPolicy namingPolicy)
             throws IllegalArgumentException, ClassCastException, UnsupportedOperationException {
         N.checkArgNotNull(url, cs.url);
 
-        if (parameters == null || (parameters instanceof Map && ((Map) parameters).isEmpty()) || (parameters instanceof CharSequence seq && seq.isEmpty())
+        if (parameters == null || (parameters instanceof Map<?, ?> map && map.isEmpty()) || (parameters instanceof CharSequence seq && seq.isEmpty())
                 || (parameters instanceof Object[] a && a.length == 0)) {
             return url;
         }
@@ -761,10 +584,10 @@ public final class URLEncodedUtil {
 
             sb.append(url, 0, baseEnd);
 
-            if (url.indexOf('?', 0, baseEnd) >= 0) {
-                final char lastBaseChar = url.charAt(baseEnd - 1);
-
-                if (lastBaseChar != '?' && lastBaseChar != '&') {
+            // Only the first '?' opens the query. A later '?' can be part of the last value.
+            final int queryStart = url.indexOf('?', 0, baseEnd);
+            if (queryStart >= 0) {
+                if (queryStart + 1 < baseEnd && url.charAt(baseEnd - 1) != '&') {
                     sb.append('&');
                 }
             } else {
@@ -813,7 +636,7 @@ public final class URLEncodedUtil {
      *        {@code null}. A {@code CharSequence} containing {@code '='} is treated as an already URL-encoded
      *        query string and appended verbatim; one without {@code '='} is encoded as a single form field.
      *        Any other value - including a primitive array and a {@code Collection} - is converted with
-     *        {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT split into
+     *        {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT split into
      *        name/value pairs.
      * @param output the {@code Appendable} (e.g., {@code StringBuilder}, {@code Writer}) to which the encoded query string will be appended.
      * @throws IllegalArgumentException if {@code output}, a Map key, or an {@code Object[]} name element is
@@ -824,7 +647,7 @@ public final class URLEncodedUtil {
      * @see #encode(Object, Charset, Appendable)
      */
     public static void encode(final Object parameters, final Appendable output) throws IllegalArgumentException, ClassCastException, UncheckedIOException {
-        encode(parameters, IOUtil.DEFAULT_CHARSET, output);
+        encode(parameters, StandardCharsets.UTF_8, output);
     }
 
     /**
@@ -852,7 +675,7 @@ public final class URLEncodedUtil {
      *        {@code null}. A {@code CharSequence} containing {@code '='} is treated as an already URL-encoded
      *        query string and appended verbatim; one without {@code '='} is encoded as a single form field.
      *        Any other value - including a primitive array and a {@code Collection} - is converted with
-     *        {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT split into
+     *        {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT split into
      *        name/value pairs.
      * @param charset the charset to use for percent-encoding; if {@code null}, defaults to UTF-8.
      * @param output the {@code Appendable} to which the encoded query string will be appended.
@@ -888,14 +711,15 @@ public final class URLEncodedUtil {
      *     appended verbatim (nothing is escaped, and duplicate names are preserved); otherwise it is encoded as a
      *     single form field. See the {@code parameters} note below.</li>
      * <li>Any other value - including a primitive array (an {@code int[]} is not an {@code Object[]}), a
-     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object)} and encoded as a
+     *     {@code Collection} and a bare scalar - is converted with {@link N#stringOf(Object) N.stringOf} and encoded as a
      *     single valueless form field (the text only, with no {@code '='} and no value); it is NOT split into
      *     name/value pairs.</li>
      * </ul>
      * <p>A {@code null} Map value or {@code Object[]} value element is encoded as a valueless token (the name only,
      * without {@code '='}), matching how {@link #decode(String)} parses such a token, so a decode&rarr;encode round trip
-     * preserves {@code null}. An empty effective name with a null value is rejected because its empty token would disappear on decoding. A String value of {@code "null"} is encoded as {@code name=null}. Null JavaBean
-     * properties are omitted.</p>
+     * preserves {@code null}. An empty name with a null value is rejected because its token
+     * would disappear on decoding. A string value of {@code "null"} is encoded as
+     * {@code name=null}. Null bean properties are omitted.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -911,7 +735,7 @@ public final class URLEncodedUtil {
      *        {@code null}. A {@code CharSequence} containing {@code '='} is treated as an already URL-encoded
      *        query string and appended verbatim; one without {@code '='} is encoded as a single form field.
      *        Any other value - including a primitive array and a {@code Collection} - is converted with
-     *        {@link N#stringOf(Object)} and encoded as a single valueless form field; it is NOT split into
+     *        {@link N#stringOf(Object) N.stringOf} and encoded as a single valueless form field; it is NOT split into
      *        name/value pairs.
      * @param charset the charset to use for percent-encoding; if {@code null}, defaults to UTF-8.
      * @param namingPolicy the naming policy to transform property/key names (e.g., CAMEL_CASE, SCREAMING_SNAKE_CASE);
@@ -920,52 +744,33 @@ public final class URLEncodedUtil {
      *                     {@code Object[]} names.
      * @param output the {@code Appendable} to which the encoded query string will be appended.
      * @throws IllegalArgumentException if {@code output} is {@code null}, or if a Map key or {@code Object[]} name element is {@code null}, an
-     *         {@code Object[]} has odd length, an effective name is empty and its value is null, or text to encode contains malformed UTF-16 or a character that
-     *         {@code charset} cannot represent
+     *         {@code Object[]} has odd length, an empty name has a null value, two included bean
+     *         properties map to the same name, or a field contains malformed UTF-16 or a character
+     *         that {@code charset} cannot represent
      * @throws ClassCastException if a non-null Map key or {@code Object[]} name element is not a String
      * @throws UnsupportedOperationException if a character requires percent-encoding and {@code charset} cannot encode
      *         ({@link Charset#canEncode()} is {@code false}, as for {@code ISO-2022-CN})
      * @throws UncheckedIOException if appending percent-encoded names, values, or separators to {@code output} fails
      * @see #encode(Object, Charset, Appendable)
      */
-    @SuppressWarnings("rawtypes")
     public static void encode(final Object parameters, final Charset charset, final NamingPolicy namingPolicy, final Appendable output)
             throws IllegalArgumentException, ClassCastException, UnsupportedOperationException, UncheckedIOException {
         N.checkArgNotNull(output, cs.output);
 
-        if (parameters == null || (parameters instanceof Map && ((Map) parameters).isEmpty())) {
+        if (parameters == null) {
             return;
         }
 
         final boolean isNoChange = namingPolicy == null || namingPolicy == NamingPolicy.NO_CHANGE;
 
         try {
-            if (parameters instanceof Map) {
-                final Map<String, Object> map = (Map<String, Object>) parameters;
-                int i = 0;
-                for (final Map.Entry<String, Object> entry : map.entrySet()) {
-                    final String rawName = requireParameterName(entry.getKey());
-                    final String parameterName = isNoChange ? rawName : namingPolicy.convert(rawName);
-                    if (parameterName.isEmpty() && entry.getValue() == null) {
-                        throw new IllegalArgumentException("An empty parameter name requires a non-null value");
-                    }
-
-                    if (i++ > 0) {
-                        output.append(QP_SEP_A);
-                    }
-
-                    encodeFormFields(parameterName, charset, output);
-
-                    // A null value is a valueless token ("flag"), matching decode: emit the name only so
-                    // decode(encode(map)) preserves null instead of turning it into the literal string "null".
-                    if (entry.getValue() != null) {
-                        output.append(NAME_VALUE_SEPARATOR);
-
-                        encodeFormFields(N.stringOf(entry.getValue()), charset, output);
-                    }
+            if (parameters instanceof Map<?, ?> map) {
+                boolean separator = false;
+                for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                    final String name = requireParameterName(entry.getKey());
+                    appendParameter(isNoChange ? name : namingPolicy.convert(name), entry.getValue(), separator, charset, output);
+                    separator = true;
                 }
-            } else if (Beans.isBeanClass(parameters.getClass())) {
-                encode(Beans.beanToMap(parameters, true, null, namingPolicy), charset, NamingPolicy.NO_CHANGE, output);
             } else if (parameters instanceof Object[] a) {
                 if (0 != (a.length % 2)) {
                     throw new IllegalArgumentException(
@@ -973,43 +778,43 @@ public final class URLEncodedUtil {
                 }
 
                 for (int i = 0, len = a.length; i < len; i += 2) {
-                    final String rawName = requireParameterName(a[i]);
-                    final String parameterName = isNoChange ? rawName : namingPolicy.convert(rawName);
-                    if (parameterName.isEmpty() && a[i + 1] == null) {
-                        throw new IllegalArgumentException("An empty parameter name requires a non-null value");
-                    }
-
-                    if (i > 0) {
-                        output.append(QP_SEP_A);
-                    }
-
-                    encodeFormFields(parameterName, charset, output);
-
-                    // Same valueless-token rule as the Map path above: a null value emits the name only.
-                    if (a[i + 1] != null) {
-                        output.append(NAME_VALUE_SEPARATOR);
-
-                        encodeFormFields(N.stringOf(a[i + 1]), charset, output);
-                    }
+                    final String name = requireParameterName(a[i]);
+                    appendParameter(isNoChange ? name : namingPolicy.convert(name), a[i + 1], i > 0, charset, output);
                 }
             } else if (parameters instanceof CharSequence source) {
+                // A record can also implement CharSequence. Apply the text contract before checking for a bean.
                 final String str = source.toString();
 
                 if (str.contains(NAME_VALUE_SEPARATOR)) {
-                    // A CharSequence that already reads as a query string ("a=1&b=2") is a pre-built,
-                    // already-encoded query and is appended verbatim - the same rule
-                    // encode(String, Object, Charset, NamingPolicy) applies. Re-splitting it into
-                    // name/value pairs and re-encoding them escaped the existing escapes a second time
-                    // ("q=a%20b" -> "q=a%2520b"), so the two overloads disagreed on the same input.
+                    // Preserve escapes and duplicate names in an already encoded query.
                     output.append(str);
                 } else {
                     encodeFormFields(str, charset, output);
                 }
+            } else if (Beans.isBeanClass(parameters.getClass())) {
+                encode(Beans.beanToMap(parameters, true, null, namingPolicy), charset, NamingPolicy.NO_CHANGE, output);
             } else {
                 encodeFormFields(N.stringOf(parameters), charset, output);
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    private static void appendParameter(final String name, final Object value, final boolean separator, final Charset charset, final Appendable output)
+            throws IOException {
+        if (name.isEmpty() && value == null) {
+            throw new IllegalArgumentException("An empty parameter name requires a non-null value");
+        }
+        if (separator) {
+            output.append(QP_SEP_A);
+        }
+        encodeFormFields(name, charset, output);
+
+        // A null value is a valueless token. Writing '=' would turn it into an empty string.
+        if (value != null) {
+            output.append(NAME_VALUE_SEPARATOR);
+            encodeFormFields(value instanceof String str ? str : N.stringOf(value), charset, output);
         }
     }
 
@@ -1041,10 +846,10 @@ public final class URLEncodedUtil {
                 }
 
                 sb.append("\\u")
-                        .append(Character.toUpperCase(Character.forDigit((ch >> 12) & 0xF, RADIX)))
-                        .append(Character.toUpperCase(Character.forDigit((ch >> 8) & 0xF, RADIX)))
-                        .append(Character.toUpperCase(Character.forDigit((ch >> 4) & 0xF, RADIX)))
-                        .append(Character.toUpperCase(Character.forDigit(ch & 0xF, RADIX)));
+                        .append(UPPER_HEX_DIGITS[(ch >> 12) & 0xF])
+                        .append(UPPER_HEX_DIGITS[(ch >> 8) & 0xF])
+                        .append(UPPER_HEX_DIGITS[(ch >> 4) & 0xF])
+                        .append(UPPER_HEX_DIGITS[ch & 0xF]);
             } else if (sb != null) {
                 sb.append(ch);
             }
@@ -1083,7 +888,7 @@ public final class URLEncodedUtil {
      * @throws IOException if appending percent-encoded names, values, or separators to {@code output} fails
      */
     private static void encodeFormFields(final String content, final Charset charset, final Appendable output) throws IllegalArgumentException, IOException {
-        urlEncode(content, (charset != null) ? charset : IOUtil.DEFAULT_CHARSET, URL_ENCODER, true, output);
+        urlEncode(content, (charset != null) ? charset : StandardCharsets.UTF_8, URL_ENCODER, true, output);
     }
 
     /**
@@ -1103,47 +908,73 @@ public final class URLEncodedUtil {
             return;
         }
 
+        // A UTF-16 code unit may require nine output characters (three escaped UTF-8 bytes).
+        // Size large fields once when the builder might grow. Preserve incremental writes to other Appendables.
+        if (content.length() >= 1024 && charset == StandardCharsets.UTF_8 && output instanceof StringBuilder builder
+                && content.length() > (builder.capacity() - builder.length()) / 9) {
+            final long size = utf8EncodedLength(content, safeChars, blankAsPlus);
+
+            if (size == content.length() && (!blankAsPlus || content.indexOf(' ') < 0)) {
+                builder.append(content);
+                return;
+            }
+
+            if (size > 0 && size <= Integer.MAX_VALUE - builder.length()) {
+                builder.ensureCapacity(builder.length() + (int) size);
+            }
+        }
+
         // Safe characters are ASCII and therefore identical in any ASCII-superset charset, so they pass
         // through literally. Every byte of a run of non-safe characters is percent-escaped, so the decoder
         // always sees a contiguous %XX run holding the characters' complete encoded byte sequence. Emitting
         // individual safe-valued bytes from a multi-byte encoding (e.g. the 0x61 in UTF-16's 00 61) would
         // split a character across the literal/escape boundary and make the run undecodable.
-        final boolean isAsciiSingleByte = Charsets.UTF_8.equals(charset) || Charsets.ISO_8859_1.equals(charset) || Charsets.US_ASCII.equals(charset);
+        // Charset.equals compares names. A caller-supplied implementation with the same name
+        // may be decode-only, so bypass newEncoder() only for these exact built-in instances.
+        final int singleByteLimit = charset == StandardCharsets.ISO_8859_1 ? 0xff
+                : charset == StandardCharsets.UTF_8 || charset == StandardCharsets.US_ASCII ? 0x7f : -1;
         CharsetEncoder encoder = null;
 
         for (int i = 0, len = content.length(); i < len;) {
             final char ch = content.charAt(i);
 
             if (ch < 128 && safeChars.get(ch)) {
-                output.append(ch);
-                i++;
+                if (output instanceof StringBuilder builder) {
+                    final int start = i++;
+                    while (i < len && safeChars.get(content.charAt(i))) {
+                        i++;
+                    }
+
+                    builder.append(content, start, i);
+                } else {
+                    output.append(ch);
+                    i++;
+                }
             } else if (blankAsPlus && ch == ' ') {
                 output.append('+');
                 i++;
             } else {
                 int runEnd = i + 1;
-                boolean isAsciiRun = ch < 128;
+                boolean singleByteRun = ch <= singleByteLimit;
 
                 while (runEnd < len) {
                     final char next = content.charAt(runEnd);
 
-                    if (next < 128) {
-                        if (safeChars.get(next) || (blankAsPlus && next == ' ')) {
-                            break;
-                        }
-                    } else {
-                        isAsciiRun = false;
+                    if (next < 128 && (safeChars.get(next) || (blankAsPlus && next == ' '))) {
+                        break;
                     }
 
+                    singleByteRun &= next <= singleByteLimit;
                     runEnd++;
                 }
 
-                if (isAsciiRun && isAsciiSingleByte) {
-                    // Each ASCII character encodes to the single byte of the same value in this charset.
+                if (singleByteRun) {
+                    // Latin-1 also maps U+0080 through U+00FF directly. Check the entire run first
+                    // so an unencodable character leaves the same prefix as the reporting encoder.
                     for (int j = i; j < runEnd; j++) {
                         appendPercentEscape(content.charAt(j), output);
                     }
-                } else if (charset != Charsets.UTF_8 || !appendUtf8PercentEscapes(content, i, runEnd, output)) {
+                } else if (charset != StandardCharsets.UTF_8 || !appendUtf8PercentEscapes(content, i, runEnd, output)) {
                     // Every other charset, and a UTF-8 run holding an unpaired surrogate, goes through the reporting encoder.
                     // CharsetEncoder.encode(CharBuffer) resets the encoder before each run, so one instance serves all runs.
                     if (encoder == null) {
@@ -1168,6 +999,29 @@ public final class URLEncodedUtil {
                 i = runEnd;
             }
         }
+    }
+
+    // Defer malformed input to the ordinary encoder so it still writes the prefix preceding the invalid run.
+    private static long utf8EncodedLength(final String content, final BitSet safeChars, final boolean blankAsPlus) {
+        long size = 0;
+
+        for (int i = 0, len = content.length(); i < len; i++) {
+            final char ch = content.charAt(i);
+
+            if (ch < 0x80) {
+                size += safeChars.get(ch) || (blankAsPlus && ch == ' ') ? 1 : 3;
+            } else if (ch < 0x800) {
+                size += 6;
+            } else if (!Character.isSurrogate(ch)) {
+                size += 9;
+            } else if (Character.isHighSurrogate(ch) && ++i < len && Character.isLowSurrogate(content.charAt(i))) {
+                size += 12;
+            } else {
+                return -1;
+            }
+        }
+
+        return size;
     }
 
     /**
@@ -1245,8 +1099,8 @@ public final class URLEncodedUtil {
     }
 
     /**
-     * Encodes a string using the {@link #URIC} safe-character set (the union of
-     * {@link #RESERVED} and {@link #UNRESERVED} characters as defined in RFC 2396).
+     * Encodes a query or fragment using the {@link #URIC} safe set (RFC 2396 unreserved and reserved
+     * characters plus the square brackets from RFC 2732).
      * Spaces are percent-encoded rather than converted to {@code '+'}.
      *
      * <p>Used internally to encode the query and fragment segments of a URI.</p>
@@ -1290,9 +1144,10 @@ public final class URLEncodedUtil {
      * Decodes a URL-encoded query string into a {@code Map<String, String>} using UTF-8.
      * <p>
      * This method parses a URL query string (e.g., "name=value&amp;foo=bar") and converts it into a map
-     * where keys are parameter names and values are parameter values. Both '+' characters and <i>%XX</i> sequences
-     * are decoded. Leading and trailing whitespace in parameter names and values is preserved. If a parameter appears multiple times,
-     * only the last occurrence is retained (use {@link #decodeToMultimap(String)} to preserve all values).
+     * where keys are parameter names and values are parameter values. {@code '+'} becomes a space,
+     * and runs of {@code %XX} bytes are decoded using UTF-8. Leading and trailing whitespace is
+     * preserved. Only the last occurrence of a repeated name is retained. To keep all values,
+     * use {@link #decodeToMultimap(String)}.
      * </p>
      * <p>
      * Supports both <i>&amp;</i> and ';' as parameter separators (the semicolon separator follows
@@ -1318,16 +1173,16 @@ public final class URLEncodedUtil {
      * @see URLDecoder#decode(String, String)
      */
     public static Map<String, String> decode(final String urlQuery) throws IllegalArgumentException {
-        return decode(urlQuery, IOUtil.DEFAULT_CHARSET);
+        return decode(urlQuery, StandardCharsets.UTF_8);
     }
 
     /**
      * Decodes a URL-encoded query string into a {@code Map<String, String>} using the specified charset.
      * <p>
      * This method parses a URL query string and converts it into a map where keys are parameter names
-     * and values are parameter values. Both '+' characters and <i>%XX</i> sequences are decoded using the
-     * specified charset. Leading and trailing whitespace in parameter names and values is preserved. If a parameter appears
-     * multiple times, only the last occurrence is retained.
+     * and values are parameter values. {@code '+'} becomes a space,
+     * and runs of {@code %XX} bytes are decoded using the specified charset. Leading and trailing
+     * whitespace is preserved. Only the last occurrence of a repeated name is retained.
      * </p>
      * <p>
      * Supports both <i>&amp;</i> and ';' as parameter separators (the semicolon separator follows
@@ -1354,7 +1209,7 @@ public final class URLEncodedUtil {
      * @see URLDecoder#decode(String, Charset)
      */
     public static Map<String, String> decode(final String urlQuery, final Charset charset) throws IllegalArgumentException {
-        return decode(urlQuery, charset, Suppliers.ofLinkedHashMap());
+        return decodeIntoMap(urlQuery, charset, new LinkedHashMap<>(), true);
     }
 
     /**
@@ -1369,7 +1224,7 @@ public final class URLEncodedUtil {
      * @see #decodeLenient(String, Charset)
      */
     public static Map<String, String> decodeLenient(final String urlQuery) {
-        return decodeLenient(urlQuery, IOUtil.DEFAULT_CHARSET);
+        return decodeLenient(urlQuery, StandardCharsets.UTF_8);
     }
 
     /**
@@ -1383,14 +1238,15 @@ public final class URLEncodedUtil {
      * @see #decode(String, Charset)
      */
     public static Map<String, String> decodeLenient(final String urlQuery, final Charset charset) {
-        return decodeLenient(urlQuery, charset, Suppliers.ofLinkedHashMap());
+        return decodeIntoMap(urlQuery, charset, new LinkedHashMap<>(), false);
     }
 
     /**
      * Decodes a URL-encoded query string into a custom {@code Map} implementation using the specified charset and map supplier.
      * <p>
      * This method provides flexibility in choosing the Map implementation (e.g., {@code TreeMap}, {@code HashMap}, etc.)
-     * by accepting a custom supplier. Both '+' characters and <i>%XX</i> sequences are decoded using the specified charset.
+     * by accepting a custom supplier. {@code '+'} becomes a space,
+     * and runs of {@code %XX} bytes are decoded using the specified charset.
      * Leading and trailing whitespace in parameter names and values is preserved. If a parameter appears multiple times, only the last
      * occurrence is retained.
      * </p>
@@ -1408,12 +1264,10 @@ public final class URLEncodedUtil {
      * @param <M> the type of the Map to return, must extend {@code Map<String, String>}.
      * @param urlQuery the URL query string to decode, may be {@code null} or empty.
      * @param charset the charset to use for decoding percent-encoded characters; if {@code null}, defaults to UTF-8.
-     * @param mapSupplier a supplier that provides an instance of the desired Map implementation; must not be
-     *         {@code null} and must not return {@code null}.
-     * @return a Map of type M containing parameter names as keys and decoded parameter values as values;
-     *         returns an empty map (from supplier) if {@code urlQuery} is {@code null} or empty. A token
-     *         without {@code '='} is stored with a {@code null} value, so the supplied {@code Map} must
-     *         tolerate {@code null} values.
+     * @param mapSupplier supplies the destination map once, even for a null or empty query.
+     * @return the supplied map, updated in encounter order. The map is never cleared.
+     *         A token without {@code '='} stores a {@code null} value. If decoding fails,
+     *         the map retains entries written before the failure.
      * @throws IllegalArgumentException if {@code mapSupplier} is {@code null},
      *         or if a percent escape or its encoded byte sequence is malformed
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}, or if the {@code Map} returned by {@code mapSupplier} does not permit
@@ -1435,9 +1289,9 @@ public final class URLEncodedUtil {
      * @param <M> the map type
      * @param urlQuery the URL query string to decode, may be {@code null} or empty
      * @param charset the charset used to decode percent-encoded bytes; {@code null} selects UTF-8
-     * @param mapSupplier supplier for the result map; must not be {@code null} and must not return {@code null}
-     * @return the supplied map populated with decoded parameters; a token without {@code '='} is stored
-     *         with a {@code null} value, so the supplied {@code Map} must tolerate {@code null} values
+     * @param mapSupplier supplies the destination map once, even for a null or empty query.
+     * @return the supplied map, updated in encounter order. The map is never cleared.
+     *         A token without {@code '='} stores a {@code null} value.
      * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}, or if the {@code Map} returned by {@code mapSupplier} does not permit
      *         {@code null} values (for example {@code Hashtable} or {@code ConcurrentHashMap}) and
@@ -1464,7 +1318,7 @@ public final class URLEncodedUtil {
 
     private static <M extends Map<String, String>> M decodeIntoMap(final String urlQuery, final Charset charset, final M result, final boolean strict)
             throws IllegalArgumentException, NullPointerException {
-        if (Strings.isEmpty(urlQuery)) {
+        if (urlQuery == null || urlQuery.isEmpty()) {
             return result;
         }
 
@@ -1502,8 +1356,8 @@ public final class URLEncodedUtil {
      * <p>
      * This method parses a URL query string and converts it into a multimap where keys are parameter names
      * and values are lists of parameter values. Unlike {@link #decode(String)}, this method preserves all
-     * values when a parameter appears multiple times in the query string. Both '+' characters and <i>%XX</i>
-     * sequences are decoded. Leading and trailing whitespace in parameter names and values is preserved.
+     * values when a parameter appears multiple times in the query string. {@code '+'} becomes a space,
+     * and runs of {@code %XX} bytes are decoded using UTF-8. Leading and trailing whitespace in parameter names and values is preserved.
      * </p>
      * <p>
      * Supports both <i>&amp;</i> and ';' as parameter separators (the semicolon separator follows
@@ -1527,7 +1381,7 @@ public final class URLEncodedUtil {
      * @see #decode(String)
      */
     public static ListMultimap<String, String> decodeToMultimap(final String urlQuery) throws IllegalArgumentException {
-        return decodeToMultimap(urlQuery, IOUtil.DEFAULT_CHARSET);
+        return decodeToMultimap(urlQuery, StandardCharsets.UTF_8);
     }
 
     /**
@@ -1535,8 +1389,8 @@ public final class URLEncodedUtil {
      * <p>
      * This method parses a URL query string and converts it into a multimap where keys are parameter names
      * and values are lists of parameter values. Unlike {@link #decode(String, Charset)}, this method preserves
-     * all values when a parameter appears multiple times in the query string. Both '+' characters and <i>%XX</i>
-     * sequences are decoded using the specified charset. Leading and trailing whitespace in parameter names and values is preserved.
+     * all values when a parameter appears multiple times in the query string. {@code '+'} becomes a space,
+     * and runs of {@code %XX} bytes are decoded using the specified charset. Leading and trailing whitespace in parameter names and values is preserved.
      * </p>
      * <p>
      * Supports both <i>&amp;</i> and ';' as parameter separators (the semicolon separator follows
@@ -1573,7 +1427,7 @@ public final class URLEncodedUtil {
      * @see #decodeToMultimap(String)
      */
     public static ListMultimap<String, String> decodeToMultimapLenient(final String urlQuery) {
-        return decodeToMultimapLenient(urlQuery, IOUtil.DEFAULT_CHARSET);
+        return decodeToMultimapLenient(urlQuery, StandardCharsets.UTF_8);
     }
 
     /**
@@ -1597,7 +1451,7 @@ public final class URLEncodedUtil {
             throws IllegalArgumentException {
         final ListMultimap<String, String> result = N.newLinkedListMultimap();
 
-        if (Strings.isEmpty(urlQuery)) {
+        if (urlQuery == null || urlQuery.isEmpty()) {
             return result;
         }
 
@@ -1611,8 +1465,8 @@ public final class URLEncodedUtil {
      * <p>
      * This method parses a URL query string and populates a JavaBean or Map instance with the decoded parameters.
      * Parameter names are matched to bean property names (exact match first, falling back to case-insensitive matching). Values are automatically converted
-     * to the appropriate property types using the bean's property information. Both '+' characters and <i>%XX</i>
-     * sequences are decoded. Leading and trailing whitespace in parameter names and values is preserved.
+     * to the appropriate property types using the bean's property information. {@code '+'} becomes a space,
+     * and runs of {@code %XX} bytes are decoded using UTF-8. Leading and trailing whitespace in parameter names and values is preserved.
      * </p>
      * <p>
      * Supports both <i>&amp;</i> and ';' as parameter separators (the semicolon separator follows
@@ -1643,13 +1497,15 @@ public final class URLEncodedUtil {
      *         {@code ConcurrentNavigableMap.class} also resolve to) and {@code urlQuery} contains a token
      *         without {@code '='}; use a {@code null}-tolerant {@code Map} or
      *         {@link #decodeToMultimap(String)} instead
+     * @throws UnsupportedOperationException if a dotted parameter path targets a builder-based immutable bean
+     *         or an immutable intermediate bean
      * @throws RuntimeException if {@code targetType} is a bean type whose instance cannot be created or completed (for example
      *         its constructor or builder throws)
      * @see #decode(String, Charset, Class)
      */
     public static <T> T decode(final String urlQuery, final Class<? extends T> targetType)
             throws IllegalArgumentException, NullPointerException, RuntimeException {
-        return decode(urlQuery, IOUtil.DEFAULT_CHARSET, targetType);
+        return decode(urlQuery, StandardCharsets.UTF_8, targetType);
     }
 
     /**
@@ -1657,12 +1513,13 @@ public final class URLEncodedUtil {
      * <p>
      * This method parses a URL query string and populates a JavaBean or Map instance with the decoded parameters.
      * Parameter names are matched to bean property names (exact match first, falling back to case-insensitive matching). Values are automatically converted
-     * to the appropriate property types using the bean's property information. Both '+' characters and <i>%XX</i>
-     * sequences are decoded using the specified charset. Leading and trailing whitespace in parameter names and values is preserved.
+     * to the appropriate property types using the bean's property information. {@code '+'} becomes a space,
+     * and runs of {@code %XX} bytes are decoded using the specified charset. Leading and trailing whitespace in parameter names and values is preserved.
      * </p>
      * <p>
-     * If {@code targetType} is a Map class, this method delegates to {@link #decode(String, Charset, Supplier)}.
-     * Otherwise, it creates and populates a bean instance.
+     * A request for {@code Map.class} or {@code AbstractMap.class} preserves parameter order. Other map types
+     * use their own iteration order. For a bean, unmatched and read-only properties are skipped. Dotted names
+     * are resolved through nested properties and converted using the target property's type.
      * </p>
      * <p>
      * Supports both <i>&amp;</i> and ';' as parameter separators (the semicolon separator follows
@@ -1695,6 +1552,8 @@ public final class URLEncodedUtil {
      *         {@code ConcurrentNavigableMap.class} also resolve to) and {@code urlQuery} contains a token
      *         without {@code '='}; use a {@code null}-tolerant {@code Map} or
      *         {@link #decodeToMultimap(String)} instead
+     * @throws UnsupportedOperationException if a dotted parameter path targets a builder-based immutable bean
+     *         or an immutable intermediate bean
      * @throws RuntimeException if {@code targetType} is a bean type whose instance cannot be created or completed (for example
      *         its constructor or builder throws)
      * @see #decode(String, Class)
@@ -1720,13 +1579,15 @@ public final class URLEncodedUtil {
      *         {@code ConcurrentNavigableMap.class} also resolve to) and {@code urlQuery} contains a token
      *         without {@code '='}; use a {@code null}-tolerant {@code Map} or
      *         {@link #decodeToMultimap(String)} instead
+     * @throws UnsupportedOperationException if a dotted parameter path targets a builder-based immutable bean
+     *         or an immutable intermediate bean
      * @throws RuntimeException if {@code targetType} is a bean type whose instance cannot be created or completed (for example
      *         its constructor or builder throws)
      * @see #decode(String, Class)
      */
     public static <T> T decodeLenient(final String urlQuery, final Class<? extends T> targetType)
             throws IllegalArgumentException, NullPointerException, RuntimeException {
-        return decodeLenient(urlQuery, IOUtil.DEFAULT_CHARSET, targetType);
+        return decodeLenient(urlQuery, StandardCharsets.UTF_8, targetType);
     }
 
     /**
@@ -1747,6 +1608,8 @@ public final class URLEncodedUtil {
      *         {@code ConcurrentNavigableMap.class} also resolve to) and {@code urlQuery} contains a token
      *         without {@code '='}; use a {@code null}-tolerant {@code Map} or
      *         {@link #decodeToMultimap(String)} instead
+     * @throws UnsupportedOperationException if a dotted parameter path targets a builder-based immutable bean
+     *         or an immutable intermediate bean
      * @throws RuntimeException if {@code targetType} is a bean type whose instance cannot be created or completed (for example
      *         its constructor or builder throws)
      * @see #decode(String, Charset, Class)
@@ -1796,61 +1659,47 @@ public final class URLEncodedUtil {
     private static <T> T decodeToBean(final String urlQuery, final Charset charset, final BeanInfo beanInfo, final boolean strict) {
         final Object result = beanInfo.createBeanResult();
 
-        if (Strings.isEmpty(urlQuery)) {
+        if (urlQuery == null || urlQuery.isEmpty()) {
             return beanInfo.finishBeanResult(result);
         }
 
         forEachDecodedQueryParameter(urlQuery, charset, strict, (name, value) -> {
-            final PropInfo propInfo = beanInfo.getPropInfo(name);
+            final PropInfo direct = beanInfo.getPropInfo(name);
+            final PropInfo target = writableParameter(beanInfo, name, direct);
 
-            if (propInfo != null) {
-                // The read-only check must come before readPropValue(..): the text used to be converted first and
-                // only the setter ignored a getter-only (computed) property, so an unconvertible value for a
-                // property that is ignored anyway ("doubleCount=notAnInt") failed the whole decode.
-                if (propInfo.isSkippedOnWrite()) {
-                    return;
-                }
-
-                final Object propValue = value == null ? propInfo.type.defaultValue() : propInfo.readPropValue(value);
-                propInfo.setPropValue(result, propValue);
-                return;
+            if (target != null) {
+                final Object propValue = value == null ? target.type.defaultValue() : target.readPropValue(value);
+                setParameter(beanInfo, result, name, direct, propValue);
             }
-
-            // Dotted nested path ("detail.count"): convert through the LEAF PropInfo of the chain with
-            // readPropValue(..), exactly as a top-level property is converted above.
-            // Bug fix: r141 handed the raw String to beanInfo.setPropValue(..), which left the conversion to the
-            // leaf's own PropInfo.setPropValue(..) fallback. For the int, Integer, char, Date and long[] leaves
-            // compared against r141 the result is the same ("detail.count=7" set the int 7 then too). It differs
-            // for a String[] and for a List<String> leaf, which r141 filled with the whole text as their single
-            // element and which are now parsed like a top-level property of that type:
-            //   "detail.tags=a,b"                 String[] {"a", "b"}  (r141: {"a,b"}); elements are trimmed
-            //   "detail.names=a,b"                List ["a", "b"]      (r141: ["a,b"])
-            //   "detail.names=%5B%22a%22%2C%22b%22%5D", i.e. the JSON array text ["a","b"]
-            //                                     List ["a", "b"]      (r141: one element holding that text);
-            //                                     likewise for a String[] leaf
-            //   "detail.tags=", "detail.names="   null                 (r141: {""} / [""]); a blank value too
-            // The leaf's read-only check precedes the conversion for the same reason as above; such a value was
-            // skipped before too (beanInfo.setPropValue(..) ignores a read-only leaf), it just is no longer
-            // converted first.
-            final List<PropInfo> chain = beanInfo.getPropInfoChain(name);
-
-            if (chain.isEmpty()) {
-                return;
-            }
-
-            Beans.checkNewBeanDottedPathMutable(beanInfo, name, chain);
-
-            final PropInfo leafPropInfo = chain.get(chain.size() - 1);
-
-            if (leafPropInfo.isSkippedOnWrite()) {
-                return;
-            }
-
-            final Object propValue = value == null ? leafPropInfo.type.defaultValue() : leafPropInfo.readPropValue(value);
-            beanInfo.setPropValue(result, name, propValue, true);
         });
 
         return beanInfo.finishBeanResult(result);
+    }
+
+    // Resolve the leaf before conversion so dotted names such as "detail.tags" parse arrays and lists
+    // the same way as top-level names. Skip read-only properties even when their text cannot be converted.
+    private static PropInfo writableParameter(final BeanInfo beanInfo, final String name, final PropInfo direct) {
+        if (direct != null) {
+            return direct.isSkippedOnWrite() ? null : direct;
+        }
+
+        final List<PropInfo> chain = beanInfo.getPropInfoChain(name);
+
+        if (chain.isEmpty()) {
+            return null;
+        }
+
+        Beans.checkNewBeanDottedPathMutable(beanInfo, name, chain);
+        final PropInfo leaf = chain.getLast();
+        return leaf.isSkippedOnWrite() ? null : leaf;
+    }
+
+    private static void setParameter(final BeanInfo beanInfo, final Object result, final String name, final PropInfo direct, final Object value) {
+        if (direct != null) {
+            direct.setPropValue(result, value);
+        } else {
+            beanInfo.setPropValue(result, name, value, true);
+        }
     }
 
     /**
@@ -1859,7 +1708,7 @@ public final class URLEncodedUtil {
      * tokens are deliberately preserved. A token without {@code '='} is reported with a {@code null} value.
      *
      * @param urlQuery the raw query string, without any leading {@code '?'}; must not be {@code null}
-     * @param charset the charset used to decode percent escapes and {@code '+'}
+     * @param charset the charset used to decode percent-encoded bytes, defaulting to UTF-8
      * @param strict {@code true} to reject a malformed percent escape with an
      *        {@link IllegalArgumentException}; {@code false} to pass it through unchanged
      * @param action receives each decoded name and its value, or {@code null} for a valueless token
@@ -1867,43 +1716,34 @@ public final class URLEncodedUtil {
      */
     private static void forEachDecodedQueryParameter(final String urlQuery, final Charset charset, final boolean strict,
             final BiConsumer<String, String> action) throws IllegalArgumentException {
+        final Charset encoding = charset == null ? StandardCharsets.UTF_8 : charset;
         final int len = urlQuery.length();
-        int tokenStart = 0;
-        // The first '=' of the current token, tracked while the token is being scanned. Looking it up with
-        // indexOf(..) instead searched to the END of the whole query and then discarded anything past the
-        // token, so a query of valueless tokens ("a&b&c&...") re-scanned the tail once per token - quadratic
-        // in the query length.
-        int separatorIndex = -1;
+        int start = 0;
+        int escapes = 0;
+        String name = null;
 
-        for (int tokenEnd = 0; tokenEnd <= len; tokenEnd++) {
-            if (tokenEnd < len) {
-                final char ch = urlQuery.charAt(tokenEnd);
+        // Scan the query once for field boundaries. Searching the remaining query for '='
+        // separately for every valueless token would turn a long list of flags into a quadratic scan.
+        for (int i = 0; i <= len; i++) {
+            final char ch = i == len ? QP_SEP_A : urlQuery.charAt(i);
 
-                if (ch != QP_SEP_A && ch != QP_SEP_S) {
-                    if (separatorIndex < tokenStart && ch == '=') {
-                        separatorIndex = tokenEnd;
-                    }
-
-                    continue;
-                }
-            }
-
-            if (tokenStart < tokenEnd) {
-                final String name;
-                final String value;
-
-                if (separatorIndex < tokenStart) {
-                    name = decodeFormFields(urlQuery.substring(tokenStart, tokenEnd), charset, strict);
-                    value = null;
-                } else {
-                    name = decodeFormFields(urlQuery.substring(tokenStart, separatorIndex), charset, strict);
-                    value = decodeFormFields(urlQuery.substring(separatorIndex + 1, tokenEnd), charset, strict);
+            if (ch == '%') {
+                escapes++;
+            } else if (ch == '=' && name == null) {
+                name = decodeFormField(urlQuery, start, i, escapes, encoding, strict);
+                start = i + 1;
+                escapes = 0;
+            } else if (ch == QP_SEP_A || ch == QP_SEP_S) {
+                if (name != null) {
+                    action.accept(name, decodeFormField(urlQuery, start, i, escapes, encoding, strict));
+                    name = null;
+                } else if (start < i) {
+                    action.accept(decodeFormField(urlQuery, start, i, escapes, encoding, strict), null);
                 }
 
-                action.accept(name, value);
+                start = i + 1;
+                escapes = 0;
             }
-
-            tokenStart = tokenEnd + 1;
         }
     }
 
@@ -1957,33 +1797,10 @@ public final class URLEncodedUtil {
         for (final Map.Entry<String, String[]> entry : parameters.entrySet()) { //NOSONAR
             final String name = entry.getKey();
             final PropInfo directPropInfo = beanInfo.getPropInfo(name);
-            final PropInfo targetPropInfo;
+            final PropInfo targetPropInfo = writableParameter(beanInfo, name, directPropInfo);
 
-            // Resolve the property that actually receives the value before converting anything: the direct
-            // property, or the LEAF of the dotted nested path (a nested path used to get the joined text as a raw
-            // String, converted only by the leaf's PropInfo.setPropValue(..) fallback). Read-only (getter-only) targets are skipped
-            // here, ahead of readPropValue(..) below; converting first made an unconvertible value for an ignored
-            // property fail the whole call. String[] values are cloned so the bean never aliases the caller's array.
-            if (directPropInfo != null) {
-                if (directPropInfo.isSkippedOnWrite()) {
-                    continue;
-                }
-
-                targetPropInfo = directPropInfo;
-            } else {
-                final List<PropInfo> chain = beanInfo.getPropInfoChain(name);
-
-                if (chain.isEmpty()) {
-                    continue;
-                }
-
-                Beans.checkNewBeanDottedPathMutable(beanInfo, name, chain);
-
-                targetPropInfo = chain.get(chain.size() - 1);
-
-                if (targetPropInfo.isSkippedOnWrite()) {
-                    continue;
-                }
+            if (targetPropInfo == null) {
+                continue;
             }
 
             final String[] values = entry.getValue();
@@ -1992,187 +1809,211 @@ public final class URLEncodedUtil {
             if (N.isEmpty(values) || (values.length == 1 && Strings.isEmpty(values[0]))) {
                 propValue = targetPropInfo.type.defaultValue();
             } else if (targetPropInfo.type.javaType().equals(String[].class)) {
+                // Keep the bean independent of the caller's parameter arrays.
                 propValue = values.clone();
             } else {
                 propValue = targetPropInfo.readPropValue(Strings.join(values, ", "));
             }
 
-            if (directPropInfo != null) {
-                directPropInfo.setPropValue(result, propValue);
-            } else {
-                beanInfo.setPropValue(result, name, propValue, true);
-            }
+            setParameter(beanInfo, result, name, directPropInfo, propValue);
         }
 
         return beanInfo.finishBeanResult(result);
     }
 
     /**
-     * @throws IllegalArgumentException if {@code strict} is {@code true} and a percent escape or its encoded byte sequence is malformed
+     * Decodes a single name or value directly from the query. Diagnostics use offsets relative to
+     * this field. Literal characters are kept as written, even if the charset cannot represent them.
      */
-    private static String decodeFormFields(final String content, final Charset charset, final boolean strict) throws IllegalArgumentException {
-        if (content == null) {
-            return null;
+    private static String decodeFormField(final String query, final int start, final int end, final int escapes, final Charset charset, final boolean strict) {
+        if (escapes == 0 && query.indexOf('+', start, end) < 0) {
+            return query.substring(start, end);
         }
 
-        return urlDecode(content, (charset != null) ? charset : IOUtil.DEFAULT_CHARSET, true, strict);
+        return decodeComponent(query, start, end, escapes, charset, strict, true);
     }
 
     /**
-     * Decodes a percent-encoded URL string back to its original text representation.
-     * {@code %XX} sequences are interpreted as byte values and decoded using the given charset.
-     * Characters that appear literally in the string (i.e., not encoded) are retained unchanged.
+     * Decodes a UTF-8 URL component. Outside HTML forms, a literal plus sign stays a plus.
+     * Malformed escapes are kept verbatim and malformed UTF-8 uses the JDK replacement policy.
      *
-     * @param content the string to decode; {@code null} returns {@code null}.
-     * @param charset the charset used to decode percent-encoded byte sequences;
-     *                must not be {@code null}.
-     * @param plusAsBlank if {@code true}, {@code '+'} characters are converted to spaces
-     *                    (required for {@code application/x-www-form-urlencoded} query strings);
-     *                    if {@code false}, {@code '+'} is left as-is.
-     * @param strict if {@code true}, malformed escapes and invalid encoded byte sequences are rejected;
-     *               otherwise malformed escapes are retained and invalid byte sequences are replaced
-     * @return the decoded string.
-     * @throws IllegalArgumentException in strict mode if a percent escape or encoded byte sequence is malformed
+     * @param component the encoded component, possibly {@code null}
+     * @return the decoded component, or {@code null} for a null input
      */
-    private static String urlDecode(final String content, final Charset charset, final boolean plusAsBlank, final boolean strict)
-            throws IllegalArgumentException {
-        if (content == null) {
+    static String decodeUrlComponent(final String component) {
+        if (component == null) {
             return null;
         }
 
-        // Nothing to decode: the loop below would copy every character unchanged.
-        if (content.indexOf('%') < 0 && (!plusAsBlank || content.indexOf('+') < 0)) {
-            return content;
+        final int first = component.indexOf('%');
+        if (first < 0) {
+            return component;
         }
 
-        // Decode each contiguous escape run as bytes. Literal characters must not be round-tripped
-        // through the selected charset: URLDecoder semantics retain them as-is, and doing otherwise
-        // both corrupts unrepresentable Unicode and requires unsafe fixed-size byte estimates for
-        // stateful encoders such as ISO-2022-JP.
-        final StringBuilder result = new StringBuilder(content.length());
-        byte[] escapedBytes = null;
+        int escapes = 0;
+        for (int i = first; i >= 0; i = component.indexOf('%', i + 1)) {
+            escapes++;
+        }
+
+        return decodeComponent(component, 0, component.length(), escapes, StandardCharsets.UTF_8, false, false);
+    }
+
+    private static String decodeComponent(final String query, final int start, final int end, final int escapes, final Charset charset, final boolean strict,
+            final boolean plusAsSpace) {
+        // Each %XX occupies three characters and normally contributes at most one UTF-16 code unit.
+        // In lenient mode a malformed '%' may be literal, so use this only as a capacity hint.
+        final int length = end - start;
+        final int maxBytes = Math.min(escapes, length / 3);
+        final StringBuilder result = new StringBuilder(length - 2 * maxBytes);
+        byte[] bytes = null;
         CharsetDecoder decoder = null;
 
-        for (int i = 0, len = content.length(); i < len;) {
-            final char c = content.charAt(i);
+        for (int i = start; i < end;) {
+            final char ch = query.charAt(i);
 
-            if (c == '%') {
-                final int escapeStart = i;
-                final int upperDigit = i + 1 < len ? asciiHexDigit(content.charAt(i + 1)) : -1;
-                final int lowerDigit = i + 2 < len ? asciiHexDigit(content.charAt(i + 2)) : -1;
-
-                if (upperDigit < 0 || lowerDigit < 0) {
-                    if (strict) {
-                        throw new IllegalArgumentException(
-                                "Invalid percent escape at index " + escapeStart + ": '%' must be followed by two ASCII hexadecimal digits");
-                    }
-
-                    result.append(c);
+            if (ch != '%') {
+                if (plusAsSpace) {
+                    result.append(ch == '+' ? ' ' : ch);
                     i++;
+                } else {
+                    // File and classpath URLs often have long literal spans. Even '+' copies verbatim.
+                    final int next = query.indexOf('%', i + 1, end);
+                    final int until = next < 0 ? end : next;
+                    result.append(query, i, until);
+                    i = until;
+                }
+                continue;
+            }
+
+            final int first = escapedByte(query, i, end);
+
+            if (first < 0) {
+                if (strict) {
+                    throw new IllegalArgumentException(
+                            "Invalid percent escape at index " + (i - start) + ": '%' must be followed by two ASCII hexadecimal digits");
+                }
+
+                result.append('%');
+                i++;
+                continue;
+            }
+
+            if (charset == StandardCharsets.ISO_8859_1) {
+                // Every byte maps directly to a character, including 0x80 through 0x9F.
+                result.append((char) first);
+                i += 3;
+                continue;
+            }
+
+            if (charset == StandardCharsets.UTF_8) {
+                final int next = appendUtf8Run(query, i, end, first, result);
+
+                if (next >= 0) {
+                    i = next;
                     continue;
                 }
+            }
 
-                // Start with a small capped buffer and grow on demand up to len / 3 so a single escape
-                // in a multi-megabyte input does not allocate a len / 3 byte array.
-                if (escapedBytes == null) {
-                    escapedBytes = new byte[Math.min(len / 3, 64)];
+            // Decode a whole run for stateful charsets. For malformed UTF-8 use the JDK's exact
+            // error and replacement behavior, including how many bytes form one malformed sequence.
+            if (bytes == null) {
+                bytes = new byte[Math.min(maxBytes, 64)];
+            }
+
+            final int runStart = i;
+            bytes[0] = (byte) first;
+            int count = 1;
+            i += 3;
+
+            while (i < end && query.charAt(i) == '%') {
+                final int next = escapedByte(query, i, end);
+
+                if (next < 0) {
+                    break;
                 }
 
-                escapedBytes[0] = (byte) ((upperDigit << 4) + lowerDigit);
-                int byteCount = 1;
+                if (count == bytes.length) {
+                    bytes = Arrays.copyOf(bytes, Math.min(maxBytes, count * 2));
+                }
+
+                bytes[count++] = (byte) next;
                 i += 3;
+            }
 
-                while (i + 2 < len && content.charAt(i) == '%') {
-                    final int nextUpperDigit = asciiHexDigit(content.charAt(i + 1));
-                    final int nextLowerDigit = asciiHexDigit(content.charAt(i + 2));
-
-                    if (nextUpperDigit < 0 || nextLowerDigit < 0) {
-                        break;
-                    }
-
-                    if (byteCount == escapedBytes.length) {
-                        final int newLen = (int) Math.min(len / 3, (long) escapedBytes.length << 1);
-                        escapedBytes = N.copyOf(escapedBytes, newLen);
-                    }
-
-                    escapedBytes[byteCount++] = (byte) ((nextUpperDigit << 4) + nextLowerDigit);
-                    i += 3;
+            if (strict) {
+                if (decoder == null) {
+                    decoder = charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT);
                 }
 
-                if (charset == Charsets.UTF_8 && appendWellFormedUtf8(escapedBytes, byteCount, result)) {
-                    // Decoded directly; a malformed UTF-8 run is left to the decoder paths below, which reject or replace it.
-                } else if (strict) {
-                    // CharsetDecoder.decode(ByteBuffer) resets the decoder before each run, so one instance serves all runs.
-                    if (decoder == null) {
-                        decoder = charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT);
-                    }
-
-                    try {
-                        result.append(decoder.decode(ByteBuffer.wrap(escapedBytes, 0, byteCount)));
-                    } catch (final CharacterCodingException e) {
-                        throw new IllegalArgumentException("Invalid percent-encoded byte sequence at index " + escapeStart + " for charset " + charset.name(),
-                                e);
-                    }
-                } else {
-                    result.append(new String(escapedBytes, 0, byteCount, charset));
+                try {
+                    result.append(decoder.decode(ByteBuffer.wrap(bytes, 0, count)));
+                } catch (final CharacterCodingException e) {
+                    throw new IllegalArgumentException(
+                            "Invalid percent-encoded byte sequence at index " + (runStart - start) + " for charset " + charset.name(), e);
                 }
-            } else if (plusAsBlank && c == '+') {
-                result.append(' ');
-                i++;
             } else {
-                // Invalid/incomplete percent escapes are retained verbatim, one character at a
-                // time, so Unicode following an invalid '%' is never narrowed to a byte.
-                result.append(c);
-                i++;
+                result.append(new String(bytes, 0, count, charset));
             }
         }
 
         return result.toString();
     }
 
+    // The caller has already checked the leading '%'. Do not read across a name or value boundary.
+    private static int escapedByte(final String query, final int index, final int end) {
+        if (index > end - 3) {
+            return -1;
+        }
+
+        final int high = Hex.asciiDigit(query.charAt(index + 1));
+        final int low = Hex.asciiDigit(query.charAt(index + 2));
+        return high < 0 || low < 0 ? -1 : (high << 4) | low;
+    }
+
     /**
-     * Appends the characters of {@code bytes[0, count)} if they are well-formed UTF-8, decoded exactly as the UTF-8
-     * decoder decodes them but without a decoder or any buffer, and returns {@code true}. For any malformed sequence
-     * (bad lead or continuation byte, truncation, overlong form, encoded surrogate, value above U+10FFFF) the output is
-     * restored and {@code false} is returned, so the caller's decoder path rejects or replaces the run as before.
+     * Reads a contiguous run of percent-encoded UTF-8 without materializing a byte array. Returns the
+     * first unconsumed index. On invalid UTF-8 restore the previous length and return -1 to retry with
+     * the charset decoder. A malformed percent escape terminates the run and is handled separately.
      */
-    private static boolean appendWellFormedUtf8(final byte[] bytes, final int count, final StringBuilder output) {
+    private static int appendUtf8Run(final String query, final int start, final int end, final int first, final StringBuilder output) {
         final int mark = output.length();
+        int i = start;
+        int lead = first;
 
-        for (int i = 0; i < count;) {
-            final int lead = bytes[i] & 0xFF;
-            // Sequence length by lead byte: 1 for ASCII, 2 for C2..DF, 3 for E0..EF, 4 for F0..F4, 0 for any other lead.
-            final int length = lead < 0x80 ? 1 : lead < 0xC2 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : lead < 0xF5 ? 4 : 0;
-            int codePoint = length == 1 ? lead : lead & (0xFF >> (length + 1));
-            boolean wellFormed = length > 0 && i + length <= count;
+        do {
+            i += 3;
 
-            for (int j = i + 1; wellFormed && j < i + length; j++) {
-                wellFormed = (bytes[j] & 0xC0) == 0x80;
-                codePoint = (codePoint << 6) | (bytes[j] & 0x3F);
+            if (lead < 0x80) {
+                output.append((char) lead);
+                continue;
             }
 
-            if (!wellFormed || (length == 3 && (codePoint < 0x800 || Character.isSurrogate((char) codePoint)))
+            final int length = lead < 0xC2 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : lead < 0xF5 ? 4 : 0;
+            int codePoint = lead & (0xFF >> (length + 1));
+            boolean valid = length > 0;
+
+            for (int j = 1; j < length; j++) {
+                final int next = i < end && query.charAt(i) == '%' ? escapedByte(query, i, end) : -1;
+
+                if (next < 0x80 || next > 0xBF) {
+                    valid = false;
+                    break;
+                }
+
+                codePoint = (codePoint << 6) | (next & 0x3F);
+                i += 3;
+            }
+
+            // Reject overlong forms, UTF-16 surrogates and values outside the Unicode range.
+            if (!valid || (length == 3 && (codePoint < 0x800 || Character.isSurrogate((char) codePoint)))
                     || (length == 4 && (codePoint < 0x10000 || codePoint > Character.MAX_CODE_POINT))) {
                 output.setLength(mark);
-                return false;
+                return -1;
             }
 
             output.appendCodePoint(codePoint);
-            i += length;
-        }
+        } while (i < end && query.charAt(i) == '%' && (lead = escapedByte(query, i, end)) >= 0);
 
-        return true;
-    }
-
-    private static int asciiHexDigit(final char ch) {
-        if (ch >= '0' && ch <= '9') {
-            return ch - '0';
-        } else if (ch >= 'A' && ch <= 'F') {
-            return ch - 'A' + 10;
-        } else if (ch >= 'a' && ch <= 'f') {
-            return ch - 'a' + 10;
-        }
-
-        return -1;
+        return i;
     }
 }

@@ -10,10 +10,17 @@ import java.io.DataOutput;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
+import java.net.URI;
 import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -31,8 +38,12 @@ import org.json.JSONObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.alibaba.fastjson2.JSONException;
+import com.alibaba.fastjson2.JSONReader;
+import com.alibaba.fastjson2.reader.ObjectReaderProvider;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
@@ -46,6 +57,7 @@ import com.fasterxml.jackson.databind.module.SimpleModule;
 import com.fasterxml.jackson.databind.ser.std.StdSerializer;
 import com.fasterxml.jackson.dataformat.xml.XmlMapper;
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 
 /**
  * Regression tests for the 2026-09-02 review of {@link JsonMappers}, {@link XmlMappers}, {@link FastJson} and
@@ -99,6 +111,95 @@ public class JsonXmlMappersTest extends TestBase {
         final Field f = owner.getDeclaredField(field);
         f.setAccessible(true);
         return (Map<?, ?>) f.get(null);
+    }
+
+    private static final class FailingPrintSink extends OutputStream {
+        private int flushes;
+        private int closes;
+        private boolean failOnFlush;
+
+        @Override
+        public void write(final int b) {
+            // Only flush or close fails.
+        }
+
+        @Override
+        public void flush() throws IOException {
+            flushes++;
+            if (failOnFlush) {
+                throw new IOException("flush");
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            closes++;
+            throw new IOException("close");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void jacksonPrintTargetsReportCloseErrors(final boolean failOnFlush) {
+        for (final boolean xml : new boolean[] { false, true }) {
+            for (final boolean wrapped : new boolean[] { false, true }) {
+                final FailingPrintSink bytes = new FailingPrintSink();
+                final FailingPrintSink chars = new FailingPrintSink();
+                bytes.failOnFlush = failOnFlush;
+                chars.failOnFlush = failOnFlush;
+                final PrintStream stream = new PrintStream(bytes);
+                final PrintWriter writer = new PrintWriter(chars);
+                final Bean bean = new Bean("x", 1);
+                if (xml && wrapped) {
+                    final XmlMappers.One mapper = XmlMappers.wrap(new XmlMapper());
+                    assertThrows(UncheckedIOException.class, () -> mapper.toXml(bean, stream));
+                    assertThrows(UncheckedIOException.class, () -> mapper.toXml(bean, writer));
+                } else if (xml) {
+                    assertThrows(UncheckedIOException.class, () -> XmlMappers.toXml(bean, stream));
+                    assertThrows(UncheckedIOException.class, () -> XmlMappers.toXml(bean, writer));
+                } else if (wrapped) {
+                    final JsonMappers.One mapper = JsonMappers.wrap(new ObjectMapper());
+                    assertThrows(UncheckedIOException.class, () -> mapper.toJson(bean, stream));
+                    assertThrows(UncheckedIOException.class, () -> mapper.toJson(bean, writer));
+                } else {
+                    assertThrows(UncheckedIOException.class, () -> JsonMappers.toJson(bean, stream));
+                    assertThrows(UncheckedIOException.class, () -> JsonMappers.toJson(bean, writer));
+                }
+                Assertions.assertEquals(1, bytes.closes);
+                Assertions.assertEquals(1, chars.closes);
+            }
+        }
+    }
+
+    @Test
+    public void jacksonPrintTargetsHonorFlushAndOwnershipSettings() {
+        for (final boolean xml : new boolean[] { false, true }) {
+            final FailingPrintSink bytes = new FailingPrintSink();
+            final FailingPrintSink chars = new FailingPrintSink();
+            bytes.failOnFlush = true;
+            chars.failOnFlush = true;
+            final PrintStream stream = new PrintStream(bytes);
+            final PrintWriter writer = new PrintWriter(chars);
+            final Bean bean = new Bean("x", 1);
+            if (xml) {
+                final SerializationConfig config = XmlMappers.createSerializationConfig().without(JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+                assertThrows(UncheckedIOException.class, () -> XmlMappers.toXml(bean, stream, config));
+                assertThrows(UncheckedIOException.class, () -> XmlMappers.toXml(bean, writer, config));
+            } else {
+                final SerializationConfig config = JsonMappers.createSerializationConfig().without(JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+                final SerializationConfig deferred = config.without(JsonGenerator.Feature.FLUSH_PASSED_TO_STREAM);
+                JsonMappers.toJson(bean, stream, deferred);
+                JsonMappers.toJson(bean, writer, deferred);
+                Assertions.assertEquals(0, bytes.flushes);
+                Assertions.assertEquals(0, chars.flushes);
+                assertThrows(UncheckedIOException.class, () -> JsonMappers.toJson(bean, stream, config));
+                assertThrows(UncheckedIOException.class, () -> JsonMappers.toJson(bean, writer, config));
+            }
+            Assertions.assertEquals(1, bytes.flushes);
+            Assertions.assertEquals(1, chars.flushes);
+            Assertions.assertEquals(0, bytes.closes);
+            Assertions.assertEquals(0, chars.closes);
+        }
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -421,6 +522,113 @@ public class JsonXmlMappersTest extends TestBase {
         Assertions.assertEquals("a", XmlMappers.<Bean> fromXml(xmlUrl, xtr, XmlMappers.createDeserializationConfig()).getName());
         Assertions.assertEquals("a", XmlMappers.wrap(new XmlMapper()).fromXml(xmlUrl, Bean.class).getName());
         Assertions.assertEquals("a", XmlMappers.wrap(new XmlMapper()).<Bean> fromXml(xmlUrl, xtr).getName());
+    }
+
+    @Test
+    public void urlSourcesAreClosedOnceEvenWithParserAutoCloseDisabled() throws IOException {
+        final TypeReference<Bean> type = new TypeReference<>() {
+        };
+        final UrlSource json = new UrlSource("{\"name\":\"a\"}");
+        final UrlSource xml = new UrlSource("<Bean><name>a</name></Bean>");
+
+        for (final DeserializationConfig config : List.of(JsonMappers.createDeserializationConfig(),
+                JsonMappers.createDeserializationConfig().without(com.fasterxml.jackson.core.JsonParser.Feature.AUTO_CLOSE_SOURCE))) {
+            final int before = json.closes;
+            Assertions.assertEquals("a", JsonMappers.fromJson(json.url(), type, config).getName());
+            Assertions.assertEquals(before + 1, json.closes);
+        }
+
+        final DeserializationConfig noClose = XmlMappers.createDeserializationConfig().without(com.fasterxml.jackson.core.JsonParser.Feature.AUTO_CLOSE_SOURCE);
+        Assertions.assertEquals("a", XmlMappers.fromXml(xml.url(), type, noClose).getName());
+        Assertions.assertEquals("a", XmlMappers.wrap(new XmlMapper()).fromXml(xml.url(), Bean.class).getName());
+        Assertions.assertEquals(2, xml.closes);
+    }
+
+    @Test
+    public void urlCloseFailureCannotMaskParserFailureOrSuppressItself() {
+        for (final UrlSource source : List.of(new UrlSource("<Bean/>"), new UrlSource("{}"))) {
+            final IOException closeFailure = new IOException("close");
+            source.closeFailure = closeFailure;
+            final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> {
+                if (source.text.startsWith("<")) {
+                    XmlMappers.fromXml(source.url(), Bean.class);
+                } else {
+                    JsonMappers.wrap(new ObjectMapper()).fromJson(source.url(), Bean.class);
+                }
+            });
+            Assertions.assertSame(closeFailure, failure.getCause());
+            Assertions.assertEquals(1, source.closes);
+
+            final UncheckedIOException shared = assertThrows(UncheckedIOException.class, () -> IOUtil.readUrl(source.url(), input -> {
+                throw closeFailure;
+            }));
+            Assertions.assertSame(closeFailure, shared.getCause());
+            Assertions.assertEquals(0, closeFailure.getSuppressed().length);
+            Assertions.assertEquals(2, source.closes);
+        }
+
+        final UrlSource invalid = new UrlSource("{");
+        invalid.closeFailure = new IOException("close");
+        final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> JsonMappers.fromJson(invalid.url(), Bean.class));
+        Assertions.assertEquals(List.of(invalid.closeFailure), List.of(failure.getCause().getSuppressed()));
+        Assertions.assertEquals(1, invalid.closes);
+    }
+
+    @Test
+    public void urlParserSourcesRetryOneStallAndCloseOnceOnFailure() throws IOException {
+        final UrlSource source = new UrlSource("{\"name\":\"a\"}");
+        source.stalls = 1;
+        Assertions.assertEquals("a", JsonMappers.fromJson(source.url(), Bean.class).getName());
+        Assertions.assertEquals(1, source.closes);
+
+        source.stalls = 2;
+        assertThrows(UncheckedIOException.class, () -> JsonMappers.fromJson(source.url(), Bean.class));
+        Assertions.assertEquals(2, source.closes);
+    }
+
+    private static final class UrlSource extends URLStreamHandler {
+        final String text;
+        IOException closeFailure;
+        int stalls;
+        int closes;
+
+        UrlSource(final String text) {
+            this.text = text;
+        }
+
+        URL url() throws IOException {
+            return URL.of(URI.create("memory:input"), this);
+        }
+
+        @Override
+        protected URLConnection openConnection(final URL url) {
+            return new URLConnection(url) {
+                @Override
+                public void connect() {
+                    // In-memory source.
+                }
+
+                @Override
+                public InputStream getInputStream() {
+                    return new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)) {
+                        int remaining = stalls;
+
+                        @Override
+                        public int read(final byte[] bytes, final int offset, final int length) {
+                            return remaining-- > 0 ? 0 : super.read(bytes, offset, length);
+                        }
+
+                        @Override
+                        public void close() throws IOException {
+                            closes++;
+                            if (closeFailure != null) {
+                                throw closeFailure;
+                            }
+                        }
+                    };
+                }
+            };
+        }
     }
 
     @Test
@@ -802,29 +1010,93 @@ public class JsonXmlMappersTest extends TestBase {
         assertThrows(org.json.JSONException.class, () -> JsonUtil.wrap(new Object[] { Double.POSITIVE_INFINITY }));
     }
 
-    /**
-     * C-030: FastJson's documented "parse failures throw JSONException" contract does not hold for a
-     * top-level quoted non-numeric string bound to a floating-point type — an upstream FastJSON2 defect
-     * that surfaces an {@link ArrayIndexOutOfBoundsException}. Reachable because JsonMappers writes exactly
-     * that token for a bare non-finite Double.
-     */
     @Test
-    public void testFromJson_TopLevelQuotedScalarToDoubleThrowsAioobe() {
-        assertThrows(ArrayIndexOutOfBoundsException.class, () -> FastJson.fromJson("\"Infinity\"", Double.class));
-        assertThrows(ArrayIndexOutOfBoundsException.class, () -> FastJson.fromJson("\"Infinity\"", Float.class));
-        assertThrows(ArrayIndexOutOfBoundsException.class, () -> FastJson.fromJson("\"I\"", Double.class));
-        assertThrows(ArrayIndexOutOfBoundsException.class, () -> FastJson.fromJson("\"AAAAAAAAAA\"", Double.class));
-
-        // the reachable cross-facade path the javadoc warns about
+    public void testFromJson_TopLevelQuotedFloatingPointScalars() {
         final String bare = JsonMappers.toJson(Double.POSITIVE_INFINITY);
         Assertions.assertEquals("\"Infinity\"", bare);
-        assertThrows(ArrayIndexOutOfBoundsException.class, () -> FastJson.fromJson(bare, Double.class));
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, FastJson.fromJson(bare, Double.class));
+        Assertions.assertEquals(Float.POSITIVE_INFINITY, FastJson.fromJson(bare, float.class));
+        Assertions.assertEquals(Float.NEGATIVE_INFINITY, FastJson.fromJson(" \"-Infinity\" ", Float.class));
+        Assertions.assertEquals(-0.0d, FastJson.fromJson("\"-0.0\"", double.class));
+        Assertions.assertEquals(1.25f, FastJson.fromJson("\"1.25\"", Float.class));
+        Assertions.assertNull(FastJson.fromJson("\"null\"", Double.class));
+        Assertions.assertNull(FastJson.fromJson("\"\"", float.class));
 
-        // scope of the defect: "NaN" is special-cased, BigDecimal behaves, nested positions are fine
+        final JSONReader.Context context = new JSONReader.Context();
+        final com.alibaba.fastjson2.TypeReference<Double> reference = new com.alibaba.fastjson2.TypeReference<>() {
+        };
+
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, FastJson.fromJson("\"\\u0049nfinity\"", reference));
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, FastJson.fromJson(bare, reference, context));
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, FastJson.fromJson(bare + " 1", reference, JSONReader.Feature.IgnoreCheckClose));
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, FastJson.fromJson(new StringReader(bare + " "), Double.class));
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, FastJson.fromJson(new StringReader(bare), Double.class, context));
+
+        for (final String malformed : List.of("\"I\"", "\"abc\"", "\"AAAAAAAAAA\"", "\"1e\"", "\"Infinity", "\"Infinity\" 1")) {
+            assertThrows(JSONException.class, () -> FastJson.fromJson(malformed, Double.class));
+            assertThrows(JSONException.class, () -> FastJson.fromJson(malformed, Float.class, context));
+            assertThrows(JSONException.class, () -> FastJson.fromJson(new StringReader(malformed), double.class));
+            assertThrows(JSONException.class, () -> FastJson.fromJson(malformed.getBytes(StandardCharsets.UTF_8), float.class));
+        }
+
+        assertThrows(JSONException.class, () -> FastJson.fromJson("\"null\"", double.class, JSONReader.Feature.ErrorOnNullForPrimitives));
         Assertions.assertTrue(Double.isNaN(FastJson.fromJson("\"NaN\"", Double.class)));
         assertThrows(JSONException.class, () -> FastJson.fromJson("\"Infinity\"", java.math.BigDecimal.class));
         Assertions.assertEquals("Infinity", FastJson.fromJson("{\"d\":\"Infinity\"}", Map.class).get("d"));
         Assertions.assertEquals("Infinity", FastJson.<List<Object>> fromJson("[\"Infinity\"]", List.class).get(0));
+    }
+
+    @Test
+    public void testFromJson_QuotedFloatingPointByteRangeHonorsBoundaries() {
+        final String bare = "\"Infinity\"";
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, FastJson.fromJson(bare.getBytes(StandardCharsets.UTF_8), Double.class));
+
+        for (final String suffix : List.of("x", ",", "", " ", "0")) {
+            final byte[] bytes = ("abc" + bare + suffix).getBytes(StandardCharsets.UTF_8);
+            Assertions.assertEquals(Float.POSITIVE_INFINITY, FastJson.fromJson(bytes, 3, bare.length(), Float.class));
+            assertThrows(JSONException.class, () -> FastJson.fromJson(bytes, 3, bare.length() - 1, Double.class));
+        }
+    }
+
+    @Test
+    public void testFromJson_IncompleteFloatingPointExponentCannotReadBeyondInput() {
+        for (final String token : List.of("1e", " +1E+", "-1e-", ".1e", "1e+ ", "1e+ 1", "1e,2")) {
+            final byte[] json = token.getBytes(StandardCharsets.UTF_8);
+            // The byte immediately outside the slice is FastJSON2's end marker. Reading it could turn "1e" into 1.0.
+            final byte[] range = ("abc" + token + (char) 26 + "9").getBytes(StandardCharsets.UTF_8);
+
+            for (final Class<?> target : List.of(Double.class, double.class, Float.class, float.class)) {
+                assertThrows(JSONException.class, () -> FastJson.fromJson(token, target));
+                assertThrows(JSONException.class, () -> FastJson.fromJson(token, target, JSONReader.Feature.IgnoreCheckClose));
+                assertThrows(JSONException.class, () -> FastJson.fromJson(new StringReader(token), target));
+                assertThrows(JSONException.class, () -> FastJson.fromJson(json, target));
+                assertThrows(JSONException.class, () -> FastJson.fromJson(range, 3, json.length, target));
+            }
+        }
+
+        Assertions.assertEquals(0.125d, FastJson.fromJson(" 1.25E-1 ", Double.class));
+        Assertions.assertEquals(100f, FastJson.fromJson(new StringReader("1e+2 3"), float.class, JSONReader.Feature.IgnoreCheckClose));
+        Assertions.assertEquals(-0.0d, FastJson.fromJson("x-0e0z".getBytes(StandardCharsets.UTF_8), 1, 4, double.class));
+    }
+
+    @Test
+    public void testFromJson_CustomFloatingPointReaderTakesPrecedence() {
+        final ObjectReaderProvider provider = new ObjectReaderProvider();
+        provider.register(Double.class, (reader, type, name, features) -> (double) reader.readString().length());
+        final JSONReader.Context context = new JSONReader.Context(provider);
+
+        Assertions.assertEquals(8.0d, FastJson.fromJson("\"Infinity\"", Double.class, context));
+        Assertions.assertEquals(3.0d, FastJson.fromJson(new StringReader("\"abc\""), Double.class, context));
+
+        provider.register(Double.class, (reader, type, name, features) -> {
+            while (!reader.isEnd()) {
+                reader.next();
+            }
+
+            return 42.0d;
+        });
+
+        Assertions.assertEquals(42.0d, FastJson.fromJson("1e", Double.class, context));
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -880,14 +1152,9 @@ public class JsonXmlMappersTest extends TestBase {
         }
     }
 
-    /**
-     * C-033: {@code JsonUtil}'s circular-reference doc used to say only "a recursion error or an org.json
-     * nesting-depth error". There are three distinct outcomes, and two of them are {@link StackOverflowError}
-     * — an {@link Error}, which {@code catch (Exception)} will not stop.
-     */
     @Test
-    public void testToJson_CyclicGraphsFailInThreeDocumentedWays() {
-        // (1) a pure bean cycle is DETECTED and reported cleanly
+    public void testToJson_CyclesAreRejectedBeforeStackOverflow() {
+        // A bean-only cycle is detected by Beans.deepBeanToMap.
         final CycleNode self = new CycleNode();
         self.setChild(self);
         final IllegalArgumentException direct = assertThrows(IllegalArgumentException.class, () -> JsonUtil.wrap(self));
@@ -899,22 +1166,28 @@ public class JsonXmlMappersTest extends TestBase {
         y.setChild(x);
         assertThrows(IllegalArgumentException.class, () -> JsonUtil.wrap(x));
 
-        // (2) a self-containing Collection/Map hits org.json's own depth guard
+        // Container cycles are detected by identity, even below the org.json nesting limit.
         final List<Object> selfList = new ArrayList<>();
         selfList.add(selfList);
-        Assertions.assertTrue(assertThrows(org.json.JSONException.class, () -> JsonUtil.wrap(selfList)).getMessage().contains("recursion depth"));
+        assertWrappingCycle(() -> JsonUtil.wrap(selfList));
         final Map<String, Object> selfMap = new LinkedHashMap<>();
         selfMap.put("me", selfMap);
-        Assertions.assertTrue(assertThrows(org.json.JSONException.class, () -> JsonUtil.wrap(selfMap)).getMessage().contains("recursion depth"));
+        assertWrappingCycle(() -> JsonUtil.wrap(selfMap));
 
-        // (3) a cycle running THROUGH a collection/array back to a bean is NOT detected -> StackOverflowError
+        // Crossing an array or a bean-to-list boundary used to lose the recursion guard.
         final CycleNode viaList = new CycleNode();
         viaList.setKids(new ArrayList<>());
         viaList.getKids().add(viaList);
-        assertThrows(StackOverflowError.class, () -> JsonUtil.wrap(viaList));
+        assertWrappingCycle(() -> JsonUtil.wrap(viaList));
+        assertWrappingCycle(() -> JsonUtil.wrap(viaList.getKids()));
+        assertWrappingCycle(() -> JsonUtil.wrap(Map.of("entry", viaList)));
         final Object[] selfArr = new Object[1];
         selfArr[0] = selfArr;
-        assertThrows(StackOverflowError.class, () -> JsonUtil.wrap(selfArr));
+        assertWrappingCycle(() -> JsonUtil.wrap(selfArr));
+    }
+
+    private static void assertWrappingCycle(final org.junit.jupiter.api.function.Executable action) {
+        Assertions.assertEquals("Cyclic JSON wrapping reference", assertThrows(org.json.JSONException.class, action).getMessage());
     }
 
     // ------------------------------------------------------------------------------------------------

@@ -69,7 +69,7 @@ import com.landawn.abacus.util.function.Supplier;
  * UUIDs and exceptions.</p>
  *
  * <p>The class supports both built-in Java collections and custom collection implementations from
- * the abacus-common library. It also provides registration mechanisms for custom suppliers when working
+ * this library. It also provides registration mechanisms for custom suppliers when working
  * with non-standard collection or map implementations.</p>
  *
  * <p>Key features:</p>
@@ -109,6 +109,10 @@ import com.landawn.abacus.util.function.Supplier;
  * be invoked concurrently to create independent instances. Suppliers that capture a caller-provided
  * function, object, or custom supplier inherit that object's thread-safety; in particular,
  * {@link #ofInstance(Object)} deliberately returns the same instance on every invocation.</p>
+ *
+ * <p>A multimap factory needs a backing map that lets different keys hold equal collections and lets
+ * those collections change in place. A {@link BiMap} indexes values as reverse keys, so adding an element
+ * to a list or set can invalidate its reverse lookup. Use a map such as {@link LinkedHashMap} instead.</p>
  *
  * <p>This class is a top-level sibling of {@link Fn}, not a nested type. Use {@link Fn} for the
  * general functional-interface factory and {@link Fnn} for {@link Throwables} variants that can
@@ -188,101 +192,72 @@ public final class Suppliers {
     /** Shared supplier that creates a new empty {@link DoubleList} on every call. */
     private static final Supplier<DoubleList> DOUBLE_LIST = DoubleList::new;
 
+    // Each call creates an empty container, so one stateless factory can serve all element types.
     /** Shared supplier that creates a new empty {@link ArrayList} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super List> LIST = ArrayList::new;
+    private static final Supplier<List<?>> LIST = ArrayList::new;
 
     /** Shared supplier that creates a new empty {@link LinkedList} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super LinkedList> LINKED_LIST = LinkedList::new;
+    private static final Supplier<LinkedList<?>> LINKED_LIST = LinkedList::new;
 
     /** Shared supplier that creates a new empty {@link java.util.HashSet} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Set> SET = N::newHashSet;
+    private static final Supplier<Set<?>> SET = N::newHashSet;
 
     /** Shared supplier that creates a new empty {@link LinkedHashSet} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Set> LINKED_HASH_SET = N::newLinkedHashSet;
+    private static final Supplier<Set<?>> LINKED_HASH_SET = N::newLinkedHashSet;
 
     /** Shared supplier that creates a new empty, naturally ordered {@link TreeSet} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super TreeSet> TREE_SET = TreeSet::new;
+    private static final Supplier<TreeSet<?>> TREE_SET = TreeSet::new;
 
     /** Shared supplier that creates a new empty {@link ConcurrentSkipListSet} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super ConcurrentSkipListSet> CONCURRENT_SKIP_LIST_SET = ConcurrentSkipListSet::new;
-
-    /** Shared supplier that creates a new empty {@link LinkedList} typed as a {@link Queue} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Queue> QUEUE = LinkedList::new;
-
-    /** Shared supplier that creates a new empty {@link LinkedList} typed as a {@link Deque} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Deque> DEQUE = LinkedList::new;
+    private static final Supplier<ConcurrentSkipListSet<?>> CONCURRENT_SKIP_LIST_SET = ConcurrentSkipListSet::new;
 
     /** Shared supplier that creates a new empty {@link ArrayDeque} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super ArrayDeque> ARRAY_DEQUE = ArrayDeque::new;
+    private static final Supplier<ArrayDeque<?>> ARRAY_DEQUE = ArrayDeque::new;
 
     /** Shared supplier that creates a new unbounded {@link LinkedBlockingQueue} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super LinkedBlockingQueue> LINKED_BLOCKING_QUEUE = LinkedBlockingQueue::new;
+    private static final Supplier<LinkedBlockingQueue<?>> LINKED_BLOCKING_QUEUE = LinkedBlockingQueue::new;
 
     /** Shared supplier that creates a new unbounded {@link LinkedBlockingDeque} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super LinkedBlockingDeque> LINKED_BLOCKING_DEQUE = LinkedBlockingDeque::new;
+    private static final Supplier<LinkedBlockingDeque<?>> LINKED_BLOCKING_DEQUE = LinkedBlockingDeque::new;
 
     /** Shared supplier that creates a new empty {@link ConcurrentLinkedQueue} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super ConcurrentLinkedQueue> CONCURRENT_LINKED_QUEUE = ConcurrentLinkedQueue::new;
+    private static final Supplier<ConcurrentLinkedQueue<?>> CONCURRENT_LINKED_QUEUE = ConcurrentLinkedQueue::new;
 
     /** Shared supplier that creates a new empty, naturally ordered {@link PriorityQueue} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super PriorityQueue> PRIORITY_QUEUE = PriorityQueue::new;
+    private static final Supplier<PriorityQueue<?>> PRIORITY_QUEUE = PriorityQueue::new;
 
     /** Shared supplier that creates a new empty {@link HashMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Map> MAP = N::newHashMap;
+    private static final Supplier<Map<?, ?>> MAP = N::newHashMap;
 
     /** Shared supplier that creates a new empty {@link LinkedHashMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Map> LINKED_HASH_MAP = N::newLinkedHashMap;
+    private static final Supplier<Map<?, ?>> LINKED_HASH_MAP = N::newLinkedHashMap;
 
     /** Shared supplier that creates a new empty {@link IdentityHashMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super IdentityHashMap> IDENTITY_HASH_MAP = IdentityHashMap::new;
+    private static final Supplier<IdentityHashMap<?, ?>> IDENTITY_HASH_MAP = IdentityHashMap::new;
 
     /** Shared supplier that creates a new empty, naturally ordered {@link TreeMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super TreeMap> TREE_MAP = TreeMap::new;
+    private static final Supplier<TreeMap<?, ?>> TREE_MAP = TreeMap::new;
 
     /** Shared supplier that creates a new empty {@link ConcurrentHashMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super ConcurrentHashMap> CONCURRENT_HASH_MAP = ConcurrentHashMap::new;
+    private static final Supplier<ConcurrentHashMap<?, ?>> CONCURRENT_HASH_MAP = ConcurrentHashMap::new;
 
     /** Shared supplier that creates a new empty {@link ConcurrentSkipListMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super ConcurrentSkipListMap> CONCURRENT_SKIP_LIST_MAP = ConcurrentSkipListMap::new;
+    private static final Supplier<ConcurrentSkipListMap<?, ?>> CONCURRENT_SKIP_LIST_MAP = ConcurrentSkipListMap::new;
 
     /** Shared supplier that creates a new empty concurrent {@link Set} backed by a {@link ConcurrentHashMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Set> CONCURRENT_HASH_SET = ConcurrentHashMap::newKeySet;
+    private static final Supplier<Set<?>> CONCURRENT_HASH_SET = ConcurrentHashMap::newKeySet;
 
     /** Shared supplier that creates a new empty {@link BiMap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super BiMap> BI_MAP = BiMap::new;
+    private static final Supplier<BiMap<?, ?>> BI_MAP = BiMap::new;
 
     /** Shared supplier that creates a new empty {@link Multiset} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super Multiset> MULTISET = Multiset::new;
+    private static final Supplier<Multiset<?>> MULTISET = Multiset::new;
 
     /** Shared supplier that creates a new empty {@link ListMultimap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super ListMultimap> LIST_MULTIMAP = N::newListMultimap;
+    private static final Supplier<ListMultimap<?, ?>> LIST_MULTIMAP = N::newListMultimap;
 
     /** Shared supplier that creates a new empty {@link SetMultimap} on every call. */
-    @SuppressWarnings("rawtypes")
-    private static final Supplier<? super SetMultimap> SET_MULTIMAP = N::newSetMultimap;
+    private static final Supplier<SetMultimap<?, ?>> SET_MULTIMAP = N::newSetMultimap;
 
     /** Shared supplier that creates a new empty {@link StringBuilder} on every call. */
     private static final Supplier<StringBuilder> STRING_BUILDER = StringBuilder::new;
@@ -325,6 +300,11 @@ public final class Suppliers {
      * Wraps a caller-registered supplier so a {@code null} result fails at the factory with a
      * {@code NullPointerException} and a result not assignable to {@code targetClass} fails with a
      * {@code ClassCastException}, matching {@code IntFunctions}' registered creators.
+     *
+     * @param <T> the type to instantiate
+     * @param targetClass the registered type
+     * @param supplier the caller's factory
+     * @return a supplier that validates each result at invocation
      */
     private static <T> Supplier<T> registeredSupplier(final Class<T> targetClass, final java.util.function.Supplier<? extends T> supplier) {
         return () -> targetClass.cast(N.requireNonNull(supplier.get(), "The registered supplier returned null"));
@@ -794,9 +774,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the list
      * @return a supplier that creates new ArrayList instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<List<T>> ofList() {
-        return (Supplier) LIST;
+        return (Supplier<List<T>>) (Supplier<?>) LIST;
     }
 
     /**
@@ -813,9 +793,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the list
      * @return a supplier that creates new LinkedList instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<LinkedList<T>> ofLinkedList() {
-        return (Supplier) LINKED_LIST;
+        return (Supplier<LinkedList<T>>) (Supplier<?>) LINKED_LIST;
     }
 
     /**
@@ -832,9 +812,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the set
      * @return a supplier that creates new HashSet instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<Set<T>> ofSet() {
-        return (Supplier) SET;
+        return (Supplier<Set<T>>) (Supplier<?>) SET;
     }
 
     /**
@@ -851,9 +831,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the set
      * @return a supplier that creates new LinkedHashSet instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<Set<T>> ofLinkedHashSet() {
-        return (Supplier) LINKED_HASH_SET;
+        return (Supplier<Set<T>>) (Supplier<?>) LINKED_HASH_SET;
     }
 
     /**
@@ -870,9 +850,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the set
      * @return a supplier that creates new TreeSet instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<SortedSet<T>> ofSortedSet() {
-        return (Supplier) TREE_SET;
+        return (Supplier<SortedSet<T>>) (Supplier<?>) TREE_SET;
     }
 
     /**
@@ -889,9 +869,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the set
      * @return a supplier that creates new TreeSet instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<NavigableSet<T>> ofNavigableSet() {
-        return (Supplier) TREE_SET;
+        return (Supplier<NavigableSet<T>>) (Supplier<?>) TREE_SET;
     }
 
     /**
@@ -908,9 +888,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the set
      * @return a supplier that creates new TreeSet instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<TreeSet<T>> ofTreeSet() {
-        return (Supplier) TREE_SET;
+        return (Supplier<TreeSet<T>>) (Supplier<?>) TREE_SET;
     }
 
     /**
@@ -927,9 +907,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the queue
      * @return a supplier that creates new LinkedList instances as Queue
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<Queue<T>> ofQueue() {
-        return (Supplier) QUEUE;
+        return (Supplier<Queue<T>>) (Supplier<?>) LINKED_LIST;
     }
 
     /**
@@ -946,9 +926,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the deque
      * @return a supplier that creates new LinkedList instances as Deque
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<Deque<T>> ofDeque() {
-        return (Supplier) DEQUE;
+        return (Supplier<Deque<T>>) (Supplier<?>) LINKED_LIST;
     }
 
     /**
@@ -965,9 +945,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the deque
      * @return a supplier that creates new ArrayDeque instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<ArrayDeque<T>> ofArrayDeque() {
-        return (Supplier) ARRAY_DEQUE;
+        return (Supplier<ArrayDeque<T>>) (Supplier<?>) ARRAY_DEQUE;
     }
 
     /**
@@ -985,9 +965,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the queue
      * @return a supplier that creates new LinkedBlockingQueue instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<LinkedBlockingQueue<T>> ofLinkedBlockingQueue() {
-        return (Supplier) LINKED_BLOCKING_QUEUE;
+        return (Supplier<LinkedBlockingQueue<T>>) (Supplier<?>) LINKED_BLOCKING_QUEUE;
     }
 
     /**
@@ -1005,9 +985,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the deque
      * @return a supplier that creates new LinkedBlockingDeque instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<LinkedBlockingDeque<T>> ofLinkedBlockingDeque() {
-        return (Supplier) LINKED_BLOCKING_DEQUE;
+        return (Supplier<LinkedBlockingDeque<T>>) (Supplier<?>) LINKED_BLOCKING_DEQUE;
     }
 
     /**
@@ -1024,9 +1004,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the queue
      * @return a supplier that creates new ConcurrentLinkedQueue instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<ConcurrentLinkedQueue<T>> ofConcurrentLinkedQueue() {
-        return (Supplier) CONCURRENT_LINKED_QUEUE;
+        return (Supplier<ConcurrentLinkedQueue<T>>) (Supplier<?>) CONCURRENT_LINKED_QUEUE;
     }
 
     /**
@@ -1044,9 +1024,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the queue
      * @return a supplier that creates new PriorityQueue instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<PriorityQueue<T>> ofPriorityQueue() {
-        return (Supplier) PRIORITY_QUEUE;
+        return (Supplier<PriorityQueue<T>>) (Supplier<?>) PRIORITY_QUEUE;
     }
 
     /**
@@ -1064,9 +1044,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new HashMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<Map<K, V>> ofMap() {
-        return (Supplier) MAP;
+        return (Supplier<Map<K, V>>) (Supplier<?>) MAP;
     }
 
     /**
@@ -1084,9 +1064,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new LinkedHashMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<Map<K, V>> ofLinkedHashMap() {
-        return (Supplier) LINKED_HASH_MAP;
+        return (Supplier<Map<K, V>>) (Supplier<?>) LINKED_HASH_MAP;
     }
 
     /**
@@ -1105,9 +1085,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new IdentityHashMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<IdentityHashMap<K, V>> ofIdentityHashMap() {
-        return (Supplier) IDENTITY_HASH_MAP;
+        return (Supplier<IdentityHashMap<K, V>>) (Supplier<?>) IDENTITY_HASH_MAP;
     }
 
     /**
@@ -1125,9 +1105,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new TreeMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<SortedMap<K, V>> ofSortedMap() {
-        return (Supplier) TREE_MAP;
+        return (Supplier<SortedMap<K, V>>) (Supplier<?>) TREE_MAP;
     }
 
     /**
@@ -1145,9 +1125,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new TreeMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<NavigableMap<K, V>> ofNavigableMap() {
-        return (Supplier) TREE_MAP;
+        return (Supplier<NavigableMap<K, V>>) (Supplier<?>) TREE_MAP;
     }
 
     /**
@@ -1165,9 +1145,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new TreeMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<TreeMap<K, V>> ofTreeMap() {
-        return (Supplier) TREE_MAP;
+        return (Supplier<TreeMap<K, V>>) (Supplier<?>) TREE_MAP;
     }
 
     /**
@@ -1185,9 +1165,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new ConcurrentHashMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<ConcurrentMap<K, V>> ofConcurrentMap() {
-        return (Supplier) CONCURRENT_HASH_MAP;
+        return (Supplier<ConcurrentMap<K, V>>) (Supplier<?>) CONCURRENT_HASH_MAP;
     }
 
     /**
@@ -1205,9 +1185,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new ConcurrentHashMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<ConcurrentHashMap<K, V>> ofConcurrentHashMap() {
-        return (Supplier) CONCURRENT_HASH_MAP;
+        return (Supplier<ConcurrentHashMap<K, V>>) (Supplier<?>) CONCURRENT_HASH_MAP;
     }
 
     /**
@@ -1225,9 +1205,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new ConcurrentSkipListMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<ConcurrentNavigableMap<K, V>> ofConcurrentNavigableMap() {
-        return (Supplier) CONCURRENT_SKIP_LIST_MAP;
+        return (Supplier<ConcurrentNavigableMap<K, V>>) (Supplier<?>) CONCURRENT_SKIP_LIST_MAP;
     }
 
     /**
@@ -1244,9 +1224,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the set
      * @return a supplier that creates new concurrent Set instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<Set<T>> ofConcurrentHashSet() {
-        return (Supplier) CONCURRENT_HASH_SET;
+        return (Supplier<Set<T>>) (Supplier<?>) CONCURRENT_HASH_SET;
     }
 
     /**
@@ -1265,9 +1245,9 @@ public final class Suppliers {
      * @param <V> the value type
      * @return a supplier that creates new BiMap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, V> Supplier<BiMap<K, V>> ofBiMap() {
-        return (Supplier) BI_MAP;
+        return (Supplier<BiMap<K, V>>) (Supplier<?>) BI_MAP;
     }
 
     /**
@@ -1288,9 +1268,9 @@ public final class Suppliers {
      * @param <T> the type of elements in the multiset
      * @return a supplier that creates new Multiset instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <T> Supplier<Multiset<T>> ofMultiset() {
-        return (Supplier) MULTISET;
+        return (Supplier<Multiset<T>>) (Supplier<?>) MULTISET;
     }
 
     /**
@@ -1380,9 +1360,9 @@ public final class Suppliers {
      * @param <E> the type of mapped values
      * @return a Supplier that creates new ListMultimap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, E> Supplier<ListMultimap<K, E>> ofListMultimap() {
-        return (Supplier) LIST_MULTIMAP;
+        return (Supplier<ListMultimap<K, E>>) (Supplier<?>) LIST_MULTIMAP;
     }
 
     /**
@@ -1402,7 +1382,8 @@ public final class Suppliers {
      *
      * @param <K> the type of keys maintained by the multimap
      * @param <E> the type of mapped values
-     * @param mapType the Class object representing the Map implementation to use, must not be {@code null}
+     * @param mapType the non-null backing map type. The map must support equal values under different keys
+     *        and in-place changes to those values. See {@link Suppliers} for the limitation of {@link BiMap}.
      * @return a Supplier that creates new ListMultimap instances with the specified Map type
      * @throws IllegalArgumentException if {@code mapType} is {@code null} or cannot be used to create a map.
      */
@@ -1428,7 +1409,8 @@ public final class Suppliers {
      *
      * @param <K> the type of keys maintained by the multimap
      * @param <E> the type of mapped values
-     * @param mapType the Class object representing the Map implementation to use, must not be {@code null}
+     * @param mapType the non-null backing map type. The map must support equal values under different keys
+     *        and in-place changes to those values. See {@link Suppliers} for the limitation of {@link BiMap}.
      * @param valueType the Class object representing the List implementation to use for values, must not be {@code null}
      * @return a Supplier that creates new ListMultimap instances with the specified types
      * @throws IllegalArgumentException if either class is {@code null} or cannot be used to create the requested map
@@ -1469,7 +1451,8 @@ public final class Suppliers {
      *
      * @param <K> the type of keys maintained by the multimap
      * @param <E> the type of mapped values
-     * @param mapSupplier supplier that creates the backing Map instances, must not be {@code null}
+     * @param mapSupplier a non-null supplier of fresh, empty maps. The map must support equal values under different keys
+     *        and in-place changes to those values. See {@link Suppliers} for the limitation of {@link BiMap}.
      * @param valueSupplier supplier that creates the List instances for values, must not be {@code null}
      * @return a Supplier that creates new ListMultimap instances using the provided suppliers
      * @throws IllegalArgumentException if {@code mapSupplier} or {@code valueSupplier} is {@code null}; also thrown by the
@@ -1507,9 +1490,9 @@ public final class Suppliers {
      * @param <E> the type of mapped values
      * @return a Supplier that creates new SetMultimap instances
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings("unchecked")
     public static <K, E> Supplier<SetMultimap<K, E>> ofSetMultimap() {
-        return (Supplier) SET_MULTIMAP;
+        return (Supplier<SetMultimap<K, E>>) (Supplier<?>) SET_MULTIMAP;
     }
 
     /**
@@ -1529,7 +1512,8 @@ public final class Suppliers {
      *
      * @param <K> the type of keys maintained by the multimap
      * @param <E> the type of mapped values
-     * @param mapType the Class object representing the Map implementation to use, must not be {@code null}
+     * @param mapType the non-null backing map type. The map must support equal values under different keys
+     *        and in-place changes to those values. See {@link Suppliers} for the limitation of {@link BiMap}.
      * @return a Supplier that creates new SetMultimap instances with the specified Map type
      * @throws IllegalArgumentException if {@code mapType} is {@code null} or cannot be used to create a map.
      */
@@ -1555,7 +1539,8 @@ public final class Suppliers {
      *
      * @param <K> the type of keys maintained by the multimap
      * @param <E> the type of mapped values
-     * @param mapType the Class object representing the Map implementation to use, must not be {@code null}
+     * @param mapType the non-null backing map type. The map must support equal values under different keys
+     *        and in-place changes to those values. See {@link Suppliers} for the limitation of {@link BiMap}.
      * @param valueType the Class object representing the Set implementation to use for values, must not be {@code null}
      * @return a Supplier that creates new SetMultimap instances with the specified types
      * @throws IllegalArgumentException if either class is {@code null} or cannot be used to create the requested map
@@ -1596,7 +1581,8 @@ public final class Suppliers {
      *
      * @param <K> the type of keys maintained by the multimap
      * @param <E> the type of mapped values
-     * @param mapSupplier supplier that creates the backing Map instances, must not be {@code null}
+     * @param mapSupplier a non-null supplier of fresh, empty maps. The map must support equal values under different keys
+     *        and in-place changes to those values. See {@link Suppliers} for the limitation of {@link BiMap}.
      * @param valueSupplier supplier that creates the Set instances for values, must not be {@code null}
      * @return a Supplier that creates new SetMultimap instances using the provided suppliers
      * @throws IllegalArgumentException if {@code mapSupplier} or {@code valueSupplier} is {@code null}; also thrown by the
@@ -1638,7 +1624,8 @@ public final class Suppliers {
      * @param <K> the type of keys maintained by the multimap
      * @param <E> the type of mapped values
      * @param <V> the type of Collection used to store values
-     * @param mapSupplier supplier that creates the backing Map instances, must not be {@code null}
+     * @param mapSupplier a non-null supplier of fresh, empty maps. The map must support equal values under different keys
+     *        and in-place changes to those values. See {@link Suppliers} for the limitation of {@link BiMap}.
      * @param valueSupplier supplier that creates the Collection instances for values, must not be {@code null}
      * @return a Supplier that creates new Multimap instances using the provided suppliers
      * @throws IllegalArgumentException if {@code mapSupplier} or {@code valueSupplier} is {@code null}; also thrown by the
@@ -1697,7 +1684,7 @@ public final class Suppliers {
      * <p>For an anonymous class, unless a supplier is registered for it or it has a built-in mapping listed below, the
      * returned supplier's {@code get()} throws {@link IllegalArgumentException} without constructing anything; use a
      * named class instead. A registered supplier must return an instance of {@code targetType} itself, and readers do not
-     * use it (see {@link N#newInstance(Class)}).</p>
+     * use it (see {@link N#newInstance(Class) N.newInstance}).</p>
      *
      * <p>Supported types include:</p>
      * <ul>
@@ -1718,6 +1705,9 @@ public final class Suppliers {
      *   <li>{@code ImmutableSortedSet}, {@code ImmutableNavigableSet} (and subtypes) - returns TreeSet supplier</li>
      *   <li>{@code ImmutableSet} (and other subtypes) - returns HashSet supplier</li>
      * </ul>
+     * <p>These mappings can substitute a different type. For example, {@code AbstractQueue} produces
+     * a {@code LinkedList}, which implements {@code Queue} but does not extend {@code AbstractQueue}.</p>
+     *
      * <p>Custom interfaces and abstract sorted-set subtypes are rejected unless a matching supplier
      * was registered with {@link #registerForCollection(Class, java.util.function.Supplier)}.
      * Rejection does not cache a fallback, so registration can follow a failed lookup.
@@ -1835,13 +1825,15 @@ public final class Suppliers {
      * <p>For an anonymous class, unless a supplier is registered for it or it has a built-in mapping listed below, the
      * returned supplier's {@code get()} throws {@link IllegalArgumentException} without constructing anything; use a
      * named class instead. A registered supplier must return an instance of {@code targetType} itself, and readers do not
-     * use it (see {@link N#newInstance(Class)}).</p>
+     * use it (see {@link N#newInstance(Class) N.newInstance}).</p>
      *
      * <p>Supported types include:</p>
      * <ul>
      *   <li>{@code Map}, {@code HashMap}, {@code AbstractMap}, {@code EnumMap} - returns HashMap supplier</li>
      *   <li>{@code ConcurrentMap} - returns ConcurrentHashMap supplier</li>
      *   <li>{@code LinkedHashMap} - returns LinkedHashMap supplier</li>
+     *   <li>Spring's {@code MultiValueMap} interface - uses the {@code LinkedMultiValueMap} supplier when available.
+     *       This fallback leaves the interface available for registration, even after a lookup.</li>
      *   <li>{@code ConcurrentNavigableMap}, {@code ConcurrentSkipListMap} - returns ConcurrentSkipListMap supplier</li>
      *   <li>{@code SortedMap}, {@code NavigableMap}, {@code TreeMap} - returns TreeMap supplier; any other concrete sorted-map subtype is instantiated as its own runtime type</li>
      *   <li>{@code IdentityHashMap} - returns IdentityHashMap supplier</li>
@@ -1889,7 +1881,7 @@ public final class Suppliers {
         if (ret == null) {
             if (Map.class.equals(targetType) || AbstractMap.class.equals(targetType) || HashMap.class.equals(targetType) || EnumMap.class.equals(targetType)) {
                 ret = ofMap();
-            } else if (ConcurrentMap.class.equals(targetType)) {
+            } else if (ConcurrentMap.class.equals(targetType) || ConcurrentHashMap.class.equals(targetType)) {
                 ret = ofConcurrentHashMap();
             } else if (LinkedHashMap.class.equals(targetType)) {
                 ret = ofLinkedHashMap();
@@ -1900,8 +1892,6 @@ public final class Suppliers {
                 ret = ofSortedMap();
             } else if (IdentityHashMap.class.equals(targetType)) {
                 ret = ofIdentityHashMap();
-            } else if (ConcurrentHashMap.class.equals(targetType)) {
-                ret = ofConcurrentHashMap();
             } else if (BiMap.class.equals(targetType)) {
                 ret = ofBiMap();
             } else if (ImmutableSortedMap.class.isAssignableFrom(targetType)) {
@@ -1911,6 +1901,11 @@ public final class Suppliers {
             } else if (ImmutableMap.class.isAssignableFrom(targetType)) {
                 ret = ofMap();
             } else if (Modifier.isAbstract(targetType.getModifiers())) {
+                final Class<? extends Map> implementation = InternalUtil.springMapImplementation(targetType);
+                if (implementation != null) {
+                    // Keep the interface slot open for an explicit registration.
+                    return ofMap(implementation);
+                }
                 throw new IllegalArgumentException("Not able to create instance for abstract Map: " + targetType);
             } else {
                 // Anonymous classes get this supplier too; N.newInstance rejects them in get() (its comment says why).
@@ -1949,6 +1944,7 @@ public final class Suppliers {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Register a custom collection type
+     * class MyCustomList extends ArrayList<String> {}
      * Suppliers.registerForCollection(MyCustomList.class, MyCustomList::new);
      * Supplier<? extends Collection<String>> supplier = Suppliers.ofCollection(MyCustomList.class);
      * }</pre>
@@ -2001,6 +1997,7 @@ public final class Suppliers {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Register a custom Map type
+     * class MyCustomMap extends HashMap<String, Integer> {}
      * Suppliers.registerForMap(MyCustomMap.class, MyCustomMap::new);
      * Supplier<? extends Map<String, Integer>> supplier = Suppliers.ofMap(MyCustomMap.class);
      * }</pre>
@@ -2012,7 +2009,7 @@ public final class Suppliers {
      * @param targetClass the Class object of the Map implementation to register
      * @param supplier the Supplier that creates instances of the target class
      * @return {@code true} if the registration was successful, {@code false} if a supplier was already cached or registered
-     *         for this class (a previous {@link #ofMap(Class)} call for {@code targetClass} caches the supplier it
+     *         for this class (except for Spring's {@code MultiValueMap} fallback, a previous {@link #ofMap(Class)} call caches the supplier it
      *         discovers, so a later registration is rejected)
      * @throws IllegalArgumentException if either argument is {@code null}, if {@code targetClass} is not a Map
      *         class, or if {@code targetClass} is a built-in class.

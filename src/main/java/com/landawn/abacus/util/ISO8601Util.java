@@ -377,7 +377,11 @@ final class ISO8601Util {
                 final int fractionIndex = ++offset;
 
                 while (hasAsciiDigit(text, offset)) {
-                    offset++;
+                    if (offset - fractionIndex == MAX_FRACTION_DIGITS) {
+                        throw failure(offset, "At most nine fractional-second digits are supported");
+                    }
+
+                    nano = nano * 10 + (text.charAt(offset++) - '0');
                 }
 
                 final int fractionDigits = offset - fractionIndex;
@@ -385,12 +389,6 @@ final class ISO8601Util {
                 if (fractionDigits == 0) {
                     throw failure(fractionIndex, "At least one fractional-second digit is required after '.'");
                 }
-
-                if (fractionDigits > MAX_FRACTION_DIGITS) {
-                    throw failure(fractionIndex + MAX_FRACTION_DIGITS, "At most nine fractional-second digits are supported");
-                }
-
-                nano = parseDigits(text, fractionIndex, fractionDigits, "fractional second");
 
                 for (int i = fractionDigits; i < MAX_FRACTION_DIGITS; i++) {
                     nano *= 10;
@@ -450,6 +448,10 @@ final class ISO8601Util {
      * @throws ParseFailure if the local date-time has no valid offset or has multiple valid offsets in the specified zone
      */
     private static Instant resolveStrict(final LocalDateTime localDateTime, final ZoneId zone, final int errorIndex) throws ParseFailure {
+        if (zone instanceof ZoneOffset offset) {
+            return localDateTime.toInstant(offset);
+        }
+
         final ZoneRules rules = zone.getRules();
         final List<ZoneOffset> validOffsets = rules.getValidOffsets(localDateTime);
 

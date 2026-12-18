@@ -1021,6 +1021,21 @@ public class ObserverTest extends TestBase {
     // ==================== limit(long) ====================
 
     @Test
+    public void adjacentSkipAndLimitPreserveCountsPastLongMaxValue() throws Exception {
+        for (final boolean extraSkip : new boolean[] { false, true }) {
+            final Observer<Integer> observer = Observer.of(List.of(1, 2, 3, 4)).skip(Long.MAX_VALUE);
+            if (extraSkip) {
+                observer.skip(1);
+            }
+            observer.limit(1);
+            // Advance the first counter to just before its last skipped item.
+            final var counter = (java.util.concurrent.atomic.AtomicLong) declaredField(observer.dispatcher.downDispatcher, "counter");
+            counter.set(Long.MAX_VALUE - 1);
+            assertEquals(List.of(extraSkip ? 3 : 2), collect(observer));
+        }
+    }
+
+    @Test
     public void testSkipResumesAtLongMaxValueWithoutCounterOverflow() throws Exception {
         final Observer<Integer> observer = Observer.of(Arrays.asList(1, 2, 3)).skip(Long.MAX_VALUE);
         final Object skipDispatcher = observer.dispatcher.downDispatcher;
@@ -1033,6 +1048,26 @@ public class ObserverTest extends TestBase {
 
         Assertions.assertEquals(Arrays.asList(2, 3), collect(observer));
         Assertions.assertEquals(Long.MAX_VALUE, counter.get());
+    }
+
+    @Test
+    public void limitRejectsExtraCustomSignalsAtLongMaxValue() throws Exception {
+        final Observer<Integer> observer = Observer.of(List.of(1)).limit(Long.MAX_VALUE);
+        final Observer.Dispatcher<Object> limit = observer.dispatcher.downDispatcher;
+        final var counter = (java.util.concurrent.atomic.AtomicLong) declaredField(limit, "counter");
+        counter.set(Long.MAX_VALUE - 1);
+        final List<Object> seen = new ArrayList<>();
+        limit.append(new Observer.Dispatcher<>() {
+            @Override
+            public void onNext(final Object value) {
+                seen.add(value);
+            }
+        });
+
+        observer.dispatcher.onNext(1);
+        observer.dispatcher.onNext(2);
+        assertEquals(List.of(1), seen);
+        assertTrue(limit.isLimitReached());
     }
 
     @Test

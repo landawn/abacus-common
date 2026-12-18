@@ -161,7 +161,7 @@ public class CollectorsPerformanceMemoryTest extends TestBase {
             assertNotSame(Collectors.countingToInt(), Collectors.countingToInt());
         }
 
-        // G093-02: the accumulation containers, combiners, finishers and overflow wrap-around are unchanged.
+        // G093-02: overflow must leave the partial count intact, including when two partial counts are combined.
         @SuppressWarnings({ "rawtypes", "unchecked" })
         @Test
         public void testCounting_containersCombinerAndOverflow() {
@@ -186,8 +186,9 @@ public class CollectorsPerformanceMemoryTest extends TestBase {
             assertEquals(Long.valueOf(4), longCounting.finisher().apply(second));
 
             ((long[]) first)[0] = Long.MAX_VALUE;
-            longCounting.accumulator().accept(first, "overflow");
-            assertEquals(Long.valueOf(Long.MIN_VALUE), longCounting.finisher().apply(first));
+            assertThrows(ArithmeticException.class, () -> longCounting.accumulator().accept(first, "overflow"));
+            assertThrows(ArithmeticException.class, () -> longCounting.combiner().apply(first, second));
+            assertEquals(Long.valueOf(Long.MAX_VALUE), longCounting.finisher().apply(first));
 
             final java.util.stream.Collector intCounting = Collectors.countingToInt();
             final Object intFirst = intCounting.supplier().get();
@@ -205,8 +206,9 @@ public class CollectorsPerformanceMemoryTest extends TestBase {
             assertEquals(Integer.valueOf(3), intCounting.finisher().apply(intFirst));
 
             ((int[]) intFirst)[0] = Integer.MAX_VALUE;
-            intCounting.accumulator().accept(intFirst, "overflow");
-            assertEquals(Integer.valueOf(Integer.MIN_VALUE), intCounting.finisher().apply(intFirst));
+            assertThrows(ArithmeticException.class, () -> intCounting.accumulator().accept(intFirst, "overflow"));
+            assertThrows(ArithmeticException.class, () -> intCounting.combiner().apply(intFirst, intSecond));
+            assertEquals(Integer.valueOf(Integer.MAX_VALUE), intCounting.finisher().apply(intFirst));
         }
 
         // G093-02: grouped counting through the library paths that use counting()/countingToInt() as their downstream.

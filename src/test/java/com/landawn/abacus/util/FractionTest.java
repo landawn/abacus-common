@@ -1318,6 +1318,16 @@ public class FractionTest extends TestBase {
     }
 
     @Test
+    public void properFractionsShareTheCachedSimpleRepresentation() {
+        final Fraction first = Fraction.of(-2, 4);
+        assertSame(first.toString(), first.toProperString());
+        final Fraction second = Fraction.of(5, 7);
+        assertSame(second.toProperString(), second.toString());
+        assertThrows(NumberFormatException.class, () -> Fraction.of("1/2 3/4"));
+        assertEquals(Fraction.of(Integer.MIN_VALUE, 1), Fraction.of("-2147483648"));
+    }
+
+    @Test
     public void test_toProperString_cached() {
         Fraction f = Fraction.of(7, 4);
         String str1 = f.toProperString();

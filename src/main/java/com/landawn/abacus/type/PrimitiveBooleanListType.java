@@ -16,6 +16,7 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -99,8 +100,6 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
      * With the built-in handler, elements are separated by a comma and a space and enclosed in square brackets,
      * for example {@code [true, false, true]}. An empty list produces {@code []}; a {@code null} list returns {@code null}.
      *
-     * <p>The representation is intended to be parsed by {@link #valueOf(String)}.</p>
-     *
      * @param x the list to convert; may be {@code null}
      * @return the array-type string representation, or {@code null} if {@code x} is {@code null}
      * @implNote With the built-in array handler, this method formats the backing array directly up to {@code x.size()},
@@ -128,10 +127,6 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
      * are {@code false}; the unquoted literal {@code null} and empty or blank quoted elements are {@code false};
      * any other element is rejected.
      * Returns {@code null} if the input string is {@code null}, empty or blank.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse
      * @return a BooleanList created from the parsed values, or {@code null} if input is {@code null}, empty or blank
@@ -194,6 +189,8 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
     @SuppressWarnings("deprecation")
     @Override
     public void appendTo(final Appendable appendable, final BooleanList x) throws NullPointerException, IOException {
+        Objects.requireNonNull(appendable);
+
         if (x == null) {
             appendable.append(NULL_STRING);
         } else if (arrayType instanceof PrimitiveBooleanArrayType) {
@@ -225,6 +222,8 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
     @SuppressWarnings("deprecation")
     @Override
     public void serializeTo(final CharacterWriter writer, final BooleanList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else if (arrayType instanceof PrimitiveBooleanArrayType) {

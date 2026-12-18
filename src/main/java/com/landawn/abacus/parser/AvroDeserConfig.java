@@ -21,8 +21,8 @@ import com.landawn.abacus.util.N;
 
 /**
  * Configuration class for Apache Avro deserialization operations.
- * This class extends {@link DeserializationConfig} and adds the Avro {@link Schema} required for
- * deserializing types that are not {@code SpecificRecord} instances.
+ * Supply a reader {@link Schema} unless the target is a {@code SpecificRecord} or a collection
+ * whose declared or configured element type is a {@code SpecificRecord}.
  *
  * <p><b>Settings applied by {@link AvroParser}:</b> {@link #getSchema()}/{@link #setSchema(Schema)},
  * the inherited element type ({@link #setElementType(Class)} and overloads) used when deserializing
@@ -31,12 +31,9 @@ import com.landawn.abacus.util.N;
  * {@link com.landawn.abacus.exception.ParsingException}. Other inherited deserialization options (for
  * example map key/value types) are not consulted by the current Avro implementation.</p>
  *
- * <p><b>Design note:</b> The {@link #getSchema()}/{@link #setSchema(Schema)} pair is intentionally
- * duplicated between this class and {@link AvroSerConfig}. A shared {@code AvroConfig} base is not
- * possible because the two classes have different (and unrelated) supertypes —
- * {@code AvroDeserConfig extends DeserializationConfig} while {@code AvroSerConfig extends SerializationConfig} —
- * so the schema accessors (and their {@code equals}/{@code hashCode}/{@code toString} contributions) are
- * declared independently on each.</p>
+ * <p>A configured element type overrides the declared element type of the outer collection.
+ * For example, {@code setElementType(String.class)} converts Avro text values to Java strings
+ * even when the target is a raw {@link java.util.List}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

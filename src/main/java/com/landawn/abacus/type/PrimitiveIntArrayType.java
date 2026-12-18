@@ -15,6 +15,7 @@
 package com.landawn.abacus.type;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -22,7 +23,6 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -123,11 +123,6 @@ public final class PrimitiveIntArrayType extends AbstractPrimitiveArrayType<int[
      * // nullStr equals null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the int array to convert to string
      * @return the string representation of the array, or {@code null} if the input array is {@code null}.
      *         Returns "[]" for empty arrays.
@@ -137,19 +132,12 @@ public final class PrimitiveIntArrayType extends AbstractPrimitiveArrayType<int[
     @MayReturnNull
     @Override
     public String stringOf(final int[] x) {
-        if (x == null) {
-            return null; // NOSONAR
-        } else if (x.length == 0) {
-            return STR_FOR_EMPTY_ARRAY;
-        }
-
-        return Strings.join(x, 0, x.length, ELEMENT_SEPARATOR, SK.BRACKET_L, SK.BRACKET_R);
+        return AbstractPrimitiveListType.stringOf(x, N.len(x));
     }
 
     /**
-     * Parses a string representation of an int array and returns the corresponding int array.
-     * The string should contain comma-separated integer values enclosed in square brackets.
-     * For example, "[1, 2, 3]" will be parsed to an int array {1, 2, 3}.
+     * Parses comma-separated {@code int} values with optional square brackets.
+     * Whitespace around the array and its elements is ignored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -164,17 +152,11 @@ public final class PrimitiveIntArrayType extends AbstractPrimitiveArrayType<int[
      * // nullArr equals null
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form produced by
-     * {@code stringOf} back into a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the type's default). Strings produced by {@link Object#toString()} are not
-     * guaranteed to be parseable in this way.</p>
+     * <p>Numbers can be enclosed in single or double quotes. Escapes inside the quotes are decoded once.
+     * An empty quoted value is invalid. The bare literal {@code null} becomes zero, so
+     * {@code ["1", 2, null]} produces {@code [1, 2, 0]}.</p>
      *
-     * <p>Each element is the compact JSON text form of {@code stringOf}: an element enclosed in a matching pair of double or
-     * single quotes is read by its content with its JSON escapes decoded once, so {@code ["1", 2]} yields {@code {1, 2}},
-     * as {@link com.landawn.abacus.parser.JsonParser} reads the array; an empty quoted element is rejected as a malformed
-     * number rather than read as the default; and the unquoted literal {@code null} is the element default {@code 0},
-     * because a primitive array cannot hold {@code null}.</p>
-     *
-     * @param str the string to parse, expected format is "[value1, value2, ...]"
+     * @param str the array text to parse
      * @return the parsed int array, or {@code null} if the input string is {@code null}, empty, or blank.
      *         Returns an empty array for "[]".
      * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
@@ -200,22 +182,17 @@ public final class PrimitiveIntArrayType extends AbstractPrimitiveArrayType<int[
             return decimalArray;
         }
 
-        final String[] strs = split(str);
-        final int len = strs.length;
-
-        if (len == 0) {
+        final ArrayElements elements = new ArrayElements(str);
+        if (elements.size == 0) {
             return N.EMPTY_INT_ARRAY;
         }
 
-        final int[] a = new int[len];
-
-        for (int i = 0; i < len; i++) {
-            // Compact JSON text form: quoted numbers, escapes and null defaults come through
-            // jsonElementContent (split preserves quotes), as PrimitiveLongArrayType already did by hand.
-            a[i] = elementType.valueOf(jsonElementContent(strs[i]));
+        final int[] array = new int[elements.size];
+        for (int i = 0; i < array.length; i++) {
+            array[i] = elementType.valueOf(elements.nextNumber());
         }
 
-        return a;
+        return array;
     }
 
     /**
@@ -254,73 +231,19 @@ public final class PrimitiveIntArrayType extends AbstractPrimitiveArrayType<int[
      * // sb2.toString() equals "null"
      * }</pre>
      *
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
-     * {@code int[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
-     *
      * @param appendable the Appendable to write to (e.g., StringBuilder, Writer)
      * @param x the int array to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * @implNote For non-null arrays, the appended text matches {@link #stringOf(int[])}.
      */
     @Override
     public void appendTo(final Appendable appendable, final int[] x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else if (appendable instanceof StringBuilder sb) {
-            sb.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    sb.append(ELEMENT_SEPARATOR);
-                }
-
-                sb.append(x[i]);
-            }
-
-            sb.append(SK._BRACKET_R);
-        } else if (appendable instanceof StringBuffer sb) {
-            sb.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    sb.append(ELEMENT_SEPARATOR);
-                }
-
-                sb.append(x[i]);
-            }
-
-            sb.append(SK._BRACKET_R);
-        } else if (appendable instanceof CharacterWriter writer) {
-            serializeTo(writer, x, null);
-        } else {
-            appendable.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    appendable.append(ELEMENT_SEPARATOR);
-                }
-
-                appendable.append(N.stringOf(x[i]));
-            }
-
-            appendable.append(SK._BRACKET_R);
-        }
+        AbstractPrimitiveListType.appendTo(appendable, x, N.len(x));
     }
 
     /**
-     * Writes the character representation of an int array to the given CharacterWriter.
-     * This method is optimized for performance when writing to character-based outputs.
-     * The array is formatted as comma-separated values enclosed in square brackets.
+     * Writes the comma-separated elements of the {@code int} array in square brackets, or the literal {@code null} for a null array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -340,36 +263,15 @@ public final class PrimitiveIntArrayType extends AbstractPrimitiveArrayType<int[
      * }
      * }</pre>
      *
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes numeric literals directly to the
-     * {@code CharacterWriter}.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
-     * {@code int[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
-     *
      * @param writer the CharacterWriter to write to
      * @param x the int array to write
-     * @param config the serialization configuration (currently unused for int arrays)
+     * @param config the serialization configuration (ignored for int arrays)
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final int[] x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            writer.write(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    writer.write(ELEMENT_SEPARATOR);
-                }
-
-                writer.writeInt(x[i]);
-            }
-
-            writer.write(SK._BRACKET_R);
-        }
+        AbstractPrimitiveListType.serializeTo(writer, x, N.len(x));
     }
 
     /**
@@ -391,26 +293,26 @@ public final class PrimitiveIntArrayType extends AbstractPrimitiveArrayType<int[
      * @return an array containing the unboxed collection elements, or {@code null} if the input collection is null
      * @throws ClassCastException if an element is not a {@code Integer}.
      * @throws NullPointerException if an element is {@code null} and cannot be unboxed.
-     * @throws ArrayIndexOutOfBoundsException if the collection supplies more elements during iteration than the size used to allocate the array.
      */
     @MayReturnNull
     @Override
-    public int[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
+    public int[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException {
         if (c == null) {
             return null; // NOSONAR
-        } else if (c.isEmpty()) {
-            return N.EMPTY_INT_ARRAY;
         }
 
-        final int[] a = new int[c.size()];
-
+        final int size = c.size();
+        int[] a = size == 0 ? N.EMPTY_INT_ARRAY : new int[size];
         int i = 0;
 
         for (final Object e : c) {
+            if (i == a.length) {
+                a = Arrays.copyOf(a, expandedArrayLength(i));
+            }
             a[i++] = (Integer) e;
         }
 
-        return a;
+        return i == a.length ? a : Arrays.copyOf(a, i);
     }
 
     /**

@@ -291,6 +291,103 @@ public class RetryTest extends TestBase {
     }
 
     @Test
+    void anInterruptedCommandStopsWithoutAskingThePredicate() {
+        final AtomicInteger attempts = new AtomicInteger();
+        final AtomicInteger decisions = new AtomicInteger();
+        final Retry<Void> retry = Retry.withFixedDelay(2, 0, ex -> {
+            decisions.incrementAndGet();
+            return true;
+        });
+
+        try {
+            assertThrows(InterruptedException.class, () -> retry.run(() -> {
+                attempts.incrementAndGet();
+                Thread.currentThread().interrupt();
+                Thread.sleep(1); // Clears the flag before throwing.
+            }));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(1, attempts.get());
+            assertEquals(0, decisions.get());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void aCallableInterruptionIsPropagatedEvenOnTheLastAttempt() {
+        for (final int retries : new int[] { 0, 2 }) {
+            final InterruptedException interrupted = new InterruptedException("stop");
+            final Retry<String> retry = Retry.withFixedDelay(retries, 0, (value, ex) -> {
+                throw new AssertionError("interruption must skip the predicate");
+            });
+
+            try {
+                assertSame(interrupted, assertThrows(InterruptedException.class, () -> retry.call(() -> {
+                    throw interrupted;
+                })));
+                assertTrue(Thread.currentThread().isInterrupted());
+                assertEquals(0, interrupted.getSuppressed().length);
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    @Test
+    void timeoutsAndFailedTasksCanStillBeRetried() throws Exception {
+        final AtomicInteger attempts = new AtomicInteger();
+        final Retry<String> retry = Retry.withFixedDelay(2, 0, (value, ex) -> ex != null);
+        assertEquals("done", retry.call(() -> {
+            switch (attempts.getAndIncrement()) {
+                case 0 -> throw new java.net.SocketTimeoutException();
+                case 1 -> throw new java.util.concurrent.ExecutionException(new InterruptedException());
+                default -> {
+                    return "done";
+                }
+            }
+        }));
+        assertFalse(Thread.currentThread().isInterrupted());
+        assertEquals(3, attempts.get());
+    }
+
+    @Test
+    public void interruptedRetryKeepsTheEarlierExceptionAcrossRejectedValues() {
+        final IOException first = new IOException("original");
+        final AtomicInteger calls = new AtomicInteger();
+        final AtomicInteger decisions = new AtomicInteger();
+        final Retry<String> retry = Retry.withFixedDelay(Integer.MAX_VALUE, 0, (value, error) -> {
+            if (decisions.incrementAndGet() == 1) {
+                assertSame(first, error);
+            } else {
+                assertEquals("pending", value);
+                assertNull(error);
+                Thread.currentThread().interrupt();
+            }
+
+            return true;
+        });
+
+        try {
+            final IOException thrown = assertThrows(IOException.class, () -> retry.call(() -> {
+                if (calls.incrementAndGet() == 1) {
+                    throw first;
+                }
+                assertEquals(2, calls.get());
+                return "pending";
+            }));
+
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertSame(first, thrown);
+            assertEquals(1, thrown.getSuppressed().length);
+            assertTrue(thrown.getSuppressed()[0] instanceof InterruptedException);
+            assertEquals(2, calls.get());
+            assertEquals(2, decisions.get());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     public void testInterruptedWithoutPriorExceptionAndPredicateSuppression() {
         try {
             AtomicInteger attempts = new AtomicInteger();

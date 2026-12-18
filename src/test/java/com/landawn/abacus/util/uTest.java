@@ -32,6 +32,53 @@ import com.landawn.abacus.util.u.OptionalShort;
 public class uTest extends uTestSupport {
 
     @Test
+    public void genericFactoriesInferTheTargetTypeForStringsAndNulls() {
+        final Optional<Object> text = Optional.of("name");
+        final Optional<CharSequence> emptyText = Optional.ofNullable("");
+        final Optional<Integer> absent = Optional.ofNullable(null);
+        final Nullable<Number> presentNull = Nullable.of(null);
+        final Nullable<Object> nullableText = Nullable.of("");
+
+        assertEquals("name", text.get());
+        assertSame(Optional.of(""), emptyText);
+        assertTrue(absent.isEmpty());
+        assertTrue(presentNull.isPresent());
+        assertNull(presentNull.get());
+        assertSame(Nullable.of(""), nullableText);
+        assertSame(Nullable.<Integer> of(null), presentNull);
+        assertThrows(NullPointerException.class, () -> Optional.<Integer> of(null));
+    }
+
+    @Test
+    public void factoriesAndConversionsPreserveDistinctEmptyStringReferences() {
+        final String text = new String();
+        final var source = java.util.Optional.of(text);
+        assertNotSame(Strings.EMPTY, text);
+        assertSame(text, Optional.of(text).get());
+        assertSame(text, Optional.ofNullable(text).orElseThrow());
+        assertSame(text, Optional.from(source).toJdkOptional().orElseThrow());
+        assertSame(text, Nullable.of(text).get());
+        assertSame(text, Nullable.from(source).toOptional().get());
+        assertSame(text, Nullable.from(Optional.of(text)).toJdkOptional().orElseThrow());
+        assertSame(text, Optional.of("x").map(ignored -> text).get());
+        assertSame(text, Nullable.of("x").map(ignored -> text).get());
+
+        // Interned strings still use the existing immutable container.
+        assertSame(Optional.of(""), Optional.of(text.intern()));
+        assertSame(Nullable.of(""), Nullable.of(text.intern()));
+    }
+
+    @Test
+    public void nullExceptionResultsReportTheSupplierOnlyWhenInvoked() {
+        final String message = "The supplier must not return null";
+        assertEquals(message, assertThrows(NullPointerException.class, () -> OptionalInt.empty().orElseThrow(() -> null)).getMessage());
+        assertEquals(message, assertThrows(NullPointerException.class, () -> Optional.empty().orElseThrow(() -> null)).getMessage());
+        assertEquals(message, assertThrows(NullPointerException.class, () -> Nullable.empty().orElseThrow(() -> null)).getMessage());
+        assertEquals(message, assertThrows(NullPointerException.class, () -> Nullable.of(null).orElseThrowIfNull(() -> null)).getMessage());
+        assertNull(Nullable.of(null).orElseThrow(() -> null));
+    }
+
+    @Test
     public void reviewFixes20260906_containsComparesArraysByIdentity() {
         final int[] arr = { 1, 2 };
         assertFalse(Optional.of(arr).contains(new int[] { 1, 2 }));
@@ -239,6 +286,34 @@ public class uTest extends uTestSupport {
         assertThrows(NoSuchElementException.class, () -> absent.orElseThrow("boom {} {} {}", "a", "b", "c"));
         assertThrows(NoSuchElementException.class, () -> absent.orElseThrow("boom {} {} {} {}", "a", "b", "c", "d"));
         assertThrows(IllegalStateException.class, () -> absent.orElseThrow(IllegalStateException::new));
+    }
+
+    @Test
+    public void cachedPrimitiveOptionalsKeepTheWholeDocumentedRange() {
+        for (int i = -256; i <= 1024; i++) {
+            assertEquals(i, OptionalInt.of(i).getAsInt());
+            assertSame(OptionalInt.of(i), OptionalInt.ofNullable(i));
+            assertEquals(i, OptionalLong.of(i).getAsLong());
+            assertSame(OptionalLong.of(i), OptionalLong.ofNullable((long) i));
+
+            if (i >= -128 && i <= 256) {
+                assertEquals(i, OptionalShort.of((short) i).getAsShort());
+                assertSame(OptionalShort.of((short) i), OptionalShort.ofNullable((short) i));
+            }
+
+            if (i >= Byte.MIN_VALUE && i <= Byte.MAX_VALUE) {
+                assertEquals(i, OptionalByte.of((byte) i).getAsByte());
+                assertSame(OptionalByte.of((byte) i), OptionalByte.ofNullable((byte) i));
+            }
+
+            if (i >= 0 && i <= 128) {
+                assertEquals((char) i, OptionalChar.of((char) i).getAsChar());
+                assertSame(OptionalChar.of((char) i), OptionalChar.ofNullable((char) i));
+            }
+        }
+
+        assertEquals(Long.MIN_VALUE, OptionalLong.of(Long.MIN_VALUE).getAsLong());
+        assertEquals(Long.MAX_VALUE, OptionalLong.of(Long.MAX_VALUE).getAsLong());
     }
 
     @Test
@@ -594,6 +669,7 @@ public class uTest extends uTestSupport {
         assertNotEquals(OptionalFloat.of(0.0f), OptionalFloat.of(-0.0f));
         assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(OptionalFloat.of(-0.0f).getAsFloat()));
         final float altFloatNaN = Float.intBitsToFloat(0x7fc00001);
+        assertEquals(Float.floatToRawIntBits(altFloatNaN), Float.floatToRawIntBits(OptionalFloat.of(altFloatNaN).getAsFloat()));
         assertEquals(OptionalFloat.of(Float.NaN), OptionalFloat.of(altFloatNaN));
         assertEquals(OptionalFloat.of(Float.NaN).hashCode(), OptionalFloat.of(altFloatNaN).hashCode());
 
@@ -602,6 +678,7 @@ public class uTest extends uTestSupport {
         assertNotEquals(OptionalDouble.of(0.0d), OptionalDouble.of(-0.0d));
         assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(OptionalDouble.of(-0.0d).getAsDouble()));
         final double altDoubleNaN = Double.longBitsToDouble(0x7ff8000000000001L);
+        assertEquals(Double.doubleToRawLongBits(altDoubleNaN), Double.doubleToRawLongBits(OptionalDouble.of(altDoubleNaN).getAsDouble()));
         assertEquals(OptionalDouble.of(Double.NaN), OptionalDouble.of(altDoubleNaN));
         assertEquals(OptionalDouble.of(Double.NaN).hashCode(), OptionalDouble.of(altDoubleNaN).hashCode());
     }

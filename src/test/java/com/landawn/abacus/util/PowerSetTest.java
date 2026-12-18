@@ -1,6 +1,7 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,6 +20,21 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class PowerSetTest extends TestBase {
+
+    @Test
+    void aSubsetCanUseEachValueOnlyOnceEvenInAnIdentitySet() {
+        final String first = new String("same");
+        final Set<String> duplicates = Collections.newSetFromMap(new IdentityHashMap<>());
+        duplicates.add(first);
+        duplicates.add(new String("same"));
+
+        for (final Set<String> source : List.of(Set.of(first), Set.of(first, "another"))) {
+            final Set<Set<String>> result = Iterables.powerSet(source);
+            assertFalse(new ArrayList<>(result).contains(duplicates));
+            assertFalse(result.contains(duplicates));
+            assertTrue(result.contains(Set.of(new String("same"))));
+        }
+    }
 
     @Test
     void equalIdentityElementsUseContiguousBitsAndTheFirstRepresentative() {

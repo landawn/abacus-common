@@ -34,7 +34,9 @@ import com.landawn.abacus.logging.LoggerFactory;
  * participation and connection pooling in Spring environments.</p>
  *
  * <p>All close methods in this class follow the pattern of closing resources in reverse order
- * of their creation (ResultSet -&gt; Statement -&gt; Connection) to ensure proper cleanup.</p>
+ * of their creation (ResultSet -&gt; Statement -&gt; Connection) to ensure proper cleanup. Quiet
+ * cleanup treats logging as best effort. An error from the logging backend is deferred just like
+ * an error from a resource so that all remaining resources can be released.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -137,7 +139,7 @@ public final class DataSourceUtil {
                 isInSpring = false;
                 closeQuietly(connection);
             } catch (final Exception e) {
-                logger.error("Failed to release Connection", e);
+                throwCloseFailure(logCleanupFailure(null, "Failed to release Connection", e));
             }
         } else {
             closeQuietly(connection);
@@ -251,31 +253,7 @@ public final class DataSourceUtil {
             failure = e;
         }
 
-        try {
-            rs.close();
-        } catch (final SQLException | RuntimeException | Error e) {
-            failure = addCloseException(failure, e);
-        }
-
-        try {
-            if (stmt != null) {
-                stmt.close();
-            }
-        } catch (final SQLException | RuntimeException | Error e) {
-            failure = addCloseException(failure, e);
-        }
-
-        try {
-            if (conn != null) {
-                conn.close();
-            }
-        } catch (final SQLException | RuntimeException | Error e) {
-            failure = addCloseException(failure, e);
-        }
-
-        if (failure != null) {
-            throwCloseFailure(failure);
-        }
+        closeResources(rs, stmt, conn, failure);
     }
 
     /**
@@ -395,27 +373,7 @@ public final class DataSourceUtil {
      *         closes fail, the ResultSet's exception is thrown with the Statement's failure added as a suppressed exception
      */
     public static void close(final ResultSet rs, final Statement statement) throws UncheckedSQLException {
-        Throwable closeException = null;
-
-        try {
-            if (rs != null) {
-                rs.close();
-            }
-        } catch (final SQLException | RuntimeException | Error e) {
-            closeException = e;
-        }
-
-        try {
-            if (statement != null) {
-                statement.close();
-            }
-        } catch (final SQLException | RuntimeException | Error e) {
-            closeException = addCloseException(closeException, e);
-        }
-
-        if (closeException != null) {
-            throwCloseFailure(closeException);
-        }
+        close(rs, statement, null);
     }
 
     /**
@@ -446,27 +404,7 @@ public final class DataSourceUtil {
      *         closes fail, the Statement's exception is thrown with the Connection's failure added as a suppressed exception
      */
     public static void close(final Statement statement, final Connection connection) throws UncheckedSQLException {
-        Throwable closeException = null;
-
-        try {
-            if (statement != null) {
-                statement.close();
-            }
-        } catch (final SQLException | RuntimeException | Error e) {
-            closeException = e;
-        }
-
-        try {
-            if (connection != null) {
-                connection.close();
-            }
-        } catch (final SQLException | RuntimeException | Error e) {
-            closeException = addCloseException(closeException, e);
-        }
-
-        if (closeException != null) {
-            throwCloseFailure(closeException);
-        }
+        close(null, statement, connection);
     }
 
     /**
@@ -500,14 +438,17 @@ public final class DataSourceUtil {
      * @throws UncheckedSQLException if a database access error occurs while closing any of the resources
      */
     public static void close(final ResultSet rs, final Statement statement, final Connection connection) throws UncheckedSQLException {
-        Throwable closeException = null;
+        closeResources(rs, statement, connection, null);
+    }
 
+    // A lookup failure stays primary while every resource already acquired is still closed.
+    private static void closeResources(final ResultSet rs, final Statement statement, final Connection connection, Throwable closeException) {
         try {
             if (rs != null) {
                 rs.close();
             }
         } catch (final SQLException | RuntimeException | Error e) {
-            closeException = e;
+            closeException = addCloseException(closeException, e);
         }
 
         try {
@@ -623,7 +564,7 @@ public final class DataSourceUtil {
                 conn = stmt.getConnection();
             }
         } catch (final Exception e) {
-            logger.error("Failed to get Statement or Connection by ResultSet", e);
+            lookupError = logCleanupFailure(null, "Failed to get Statement or Connection by ResultSet", e);
         } catch (final Error e) {
             lookupError = e;
         }
@@ -766,46 +707,46 @@ public final class DataSourceUtil {
     }
 
     private static void closeQuietly(final ResultSet rs, final Statement statement, final Connection connection, Throwable error) {
-        if (rs != null) {
-            try {
-                rs.close();
-            } catch (final Exception e) {
-                logger.error("Failed to close ResultSet", e);
-            } catch (final Error e) {
-                error = addCloseException(error, e);
-            }
-        }
-
-        if (statement != null) {
-            try {
-                statement.close();
-            } catch (final Exception e) {
-                logger.error("Failed to close Statement", e);
-            } catch (final Error e) {
-                error = addCloseException(error, e);
-            }
-        }
-
-        if (connection != null) {
-            try {
-                connection.close();
-            } catch (final Exception e) {
-                logger.error("Failed to close Connection", e);
-            } catch (final Error e) {
-                error = addCloseException(error, e);
-            }
-        }
+        error = closeResourceQuietly(rs, "Failed to close ResultSet", error);
+        error = closeResourceQuietly(statement, "Failed to close Statement", error);
+        error = closeResourceQuietly(connection, "Failed to close Connection", error);
 
         if (error != null) {
             throw (Error) error;
         }
     }
 
+    private static Throwable closeResourceQuietly(final AutoCloseable resource, final String message, final Throwable error) {
+        if (resource != null) {
+            try {
+                resource.close();
+            } catch (final Exception e) {
+                return logCleanupFailure(error, message, e);
+            } catch (final Error e) {
+                return addCloseException(error, e);
+            }
+        }
+        return error;
+    }
+
+    private static Throwable logCleanupFailure(final Throwable primary, final String message, final Exception failure) {
+        try {
+            logger.error(message, failure);
+        } catch (final RuntimeException | Error loggingFailure) {
+            // User logging handlers can throw. Preserve an in-flight failure, defer errors until
+            // cleanup finishes, and keep ordinary logging exceptions quiet on the success path.
+            if (primary != null || loggingFailure instanceof Error) {
+                return addCloseException(primary, loggingFailure);
+            }
+        }
+        return primary;
+    }
+
     /**
      * Executes a batch of commands on a Statement and attempts to clear the batch.
      * The cleanup is attempted even if execution fails. A {@link SQLException} from
      * {@link Statement#clearBatch()} is logged and swallowed; any unchecked exception or error
-     * thrown by {@code clearBatch()} after a failed {@code executeBatch()} is attached as a
+     * thrown by {@code clearBatch()} or by its logging handler after a failed {@code executeBatch()} is attached as a
      * suppressed exception rather than masking the primary failure.
      *
      * <p><b>Usage Examples:</b></p>
@@ -841,7 +782,10 @@ public final class DataSourceUtil {
             try {
                 statement.clearBatch();
             } catch (final SQLException e) {
-                logger.error("Failed to clear batch parameters after executeBatch", e);
+                final Throwable failure = logCleanupFailure(primaryFailure, "Failed to clear batch parameters after executeBatch", e);
+                if (primaryFailure == null) {
+                    throwCloseFailure(failure);
+                }
             } catch (final RuntimeException | Error e) {
                 if (primaryFailure != null) {
                     addCloseException(primaryFailure, e);

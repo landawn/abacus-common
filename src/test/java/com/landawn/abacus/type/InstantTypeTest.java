@@ -5,10 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -27,19 +24,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
-import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.util.DateTimeFormat;
 
 public class InstantTypeTest extends TestBase {
 
     private InstantType instantType;
-    private CharacterWriter characterWriter;
 
     @BeforeEach
     public void setUp() {
         instantType = (InstantType) createType("Instant");
-        characterWriter = createCharacterWriter();
     }
 
     @Test
@@ -295,61 +289,41 @@ public class InstantTypeTest extends TestBase {
 
     @Test
     public void testSerializeTo_Null() throws IOException {
-        instantType.serializeTo(characterWriter, null, null);
-        verify(characterWriter).write(any(char[].class));
+        assertEquals("null", TemporalPrecisionTypeTest.serialized(instantType, null, null));
     }
 
     @Test
     public void testSerializeTo_NoConfig() throws IOException {
-        Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
-
-        instantType.serializeTo(characterWriter, instant, null);
-        verify(characterWriter).write(anyString());
+        final Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
+        assertEquals(instant.toString(), TemporalPrecisionTypeTest.serialized(instantType, instant, null));
     }
 
     @Test
     public void testSerializeTo_LongFormat() throws IOException {
-        Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
-        JsonXmlSerConfig<?> config = mock(JsonXmlSerConfig.class);
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.LONG);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        instantType.serializeTo(characterWriter, instant, config);
-        verify(characterWriter).write(instant.toEpochMilli());
+        final Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.LONG).noStringQuotation();
+        assertEquals(Long.toString(instant.toEpochMilli()), TemporalPrecisionTypeTest.serialized(instantType, instant, config));
     }
 
     @Test
     public void testSerializeTo_ISO8601DateTime() throws IOException {
-        Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
-        JsonXmlSerConfig<?> config = mock(JsonXmlSerConfig.class);
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_DATE_TIME);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        instantType.serializeTo(characterWriter, instant, config);
-        verify(characterWriter).write("2023-12-25T10:30:45Z");
+        final Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_DATE_TIME).noStringQuotation();
+        assertEquals("2023-12-25T10:30:45Z", TemporalPrecisionTypeTest.serialized(instantType, instant, config));
     }
 
     @Test
     public void testSerializeTo_ISO8601Timestamp() throws IOException {
-        Instant instant = Instant.parse("2023-12-25T10:30:45Z");
-        JsonXmlSerConfig<?> config = mock(JsonXmlSerConfig.class);
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_TIMESTAMP);
-        when(config.getStringQuotation()).thenReturn((char) 0);
-
-        instantType.serializeTo(characterWriter, instant, config);
-        verify(characterWriter).write("2023-12-25T10:30:45.000Z");
+        final Instant instant = Instant.parse("2023-12-25T10:30:45Z");
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_TIMESTAMP).noStringQuotation();
+        assertEquals("2023-12-25T10:30:45.000Z", TemporalPrecisionTypeTest.serialized(instantType, instant, config));
     }
 
     @Test
     public void testSerializeTo_WithQuotes() throws IOException {
-        Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
-        JsonXmlSerConfig<?> config = mock(JsonXmlSerConfig.class);
-        when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_TIMESTAMP);
-        when(config.getStringQuotation()).thenReturn('"');
-
-        instantType.serializeTo(characterWriter, instant, config);
-        verify(characterWriter, times(2)).write('"');
-        verify(characterWriter).write(anyString());
+        final Instant instant = Instant.parse("2023-12-25T10:30:45.123Z");
+        final JsonSerConfig config = JsonSerConfig.create().setDateTimeFormat(DateTimeFormat.ISO_8601_TIMESTAMP);
+        assertEquals("\"2023-12-25T10:30:45.123Z\"", TemporalPrecisionTypeTest.serialized(instantType, instant, config));
     }
 
     // --- review fixes 2026-09-06 (T10-01, T10-02, T10-03) ---

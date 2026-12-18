@@ -356,6 +356,74 @@ public class ReviewFixes20261126gIteratorDeferTest extends TestBase {
     }
 
     @Test
+    void deferredChainsResolveOnceWithoutConsumingTheStack() {
+        for (final Case c : cases()) {
+            final AtomicInteger calls = new AtomicInteger();
+            final Iterator<?> source = c.source.get();
+            Iterator<?> current = source;
+            for (int i = 0; i < 16_384; i++) {
+                final Iterator<?> previous = current;
+                current = c.defer.apply(() -> {
+                    calls.incrementAndGet();
+                    return previous;
+                });
+            }
+
+            assertEquals(0, Iterators.advance(current, 0), c.name);
+            assertEquals(0, calls.get(), c.name);
+            assertTrue(current.hasNext(), c.name);
+            assertEquals(c.expected.get(0), source.next(), c.name);
+            assertEquals(1, Iterators.advance(current, 1), c.name);
+            assertEquals(c.expected.get(2), current.next(), c.name);
+            assertFalse(source.hasNext(), c.name);
+            assertEquals(16_384, calls.get(), c.name);
+        }
+    }
+
+    @Test
+    void deferredCyclesFailWithoutReinvokingSuppliers() {
+        for (final Case c : cases()) {
+            final AtomicReference<Iterator<?>> root = new AtomicReference<>();
+            final AtomicInteger calls = new AtomicInteger();
+            final Iterator<?> first = c.defer.apply(() -> {
+                calls.incrementAndGet();
+                return root.get();
+            });
+            final Iterator<?> second = c.defer.apply(() -> {
+                calls.incrementAndGet();
+                return first;
+            });
+            root.set(second);
+            for (final Op op : c.ops) {
+                assertThrows(IllegalStateException.class, () -> op.run(first), c.name);
+                assertThrows(IllegalStateException.class, () -> op.run(second), c.name);
+            }
+            assertEquals(2, calls.get(), c.name);
+        }
+    }
+
+    @Test
+    void aFailureDeepInADeferredChainIsRethrownUnchanged() {
+        final IOException failure = new IOException("deferred source");
+        for (final Case c : cases()) {
+            final AtomicInteger calls = new AtomicInteger();
+            Iterator<?> current = c.defer.apply(() -> {
+                calls.incrementAndGet();
+                throw sneaky(failure);
+            });
+            for (int i = 0; i < 8192; i++) {
+                final Iterator<?> previous = current;
+                current = c.defer.apply(() -> previous);
+            }
+
+            for (final Op op : c.ops) {
+                assertSame(failure, failureOf(c, current, op), c.name);
+            }
+            assertEquals(1, calls.get(), c.name);
+        }
+    }
+
+    @Test
     public void testNormalPath() {
         for (final Case c : cases()) {
             final AtomicInteger calls = new AtomicInteger();

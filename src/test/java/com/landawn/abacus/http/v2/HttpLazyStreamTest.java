@@ -1,6 +1,8 @@
 package com.landawn.abacus.http.v2;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -8,18 +10,23 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.exception.UncheckedIOException;
+import com.landawn.abacus.util.Throwables;
 
 public class HttpLazyStreamTest extends HttpRequestTestSupport {
     private static InputStream responseStream(final boolean async, final HttpClient client, final InputStream raw) throws Exception {
@@ -151,6 +158,7 @@ public class HttpLazyStreamTest extends HttpRequestTestSupport {
         }
 
         stream.close();
+        assertRawStreamReleased(stream);
         assertThrows(IOException.class, stream::available);
         assertThrows(IOException.class, stream::read);
         assertThrows(IOException.class, () -> stream.read(new byte[0]));
@@ -158,6 +166,104 @@ public class HttpLazyStreamTest extends HttpRequestTestSupport {
         assertThrows(IOException.class, () -> stream.skip(1));
         stream.close();
         assertEquals(1, closes.get());
+        verify(client, times(1)).close();
+    }
+
+    // A real HTTP stream can retain queued chunks after close. Check the wrapper's
+    // references directly to avoid relying on garbage collection timing.
+    private static void assertRawStreamReleased(final InputStream stream) throws ReflectiveOperationException {
+        for (final Field field : stream.getClass().getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers()) && InputStream.class.isAssignableFrom(field.getType())) {
+                field.setAccessible(true);
+                assertNull(field.get(stream), field.getName());
+            }
+        }
+    }
+
+    private static InputStream gzipWithHeaderCallback(final Throwables.Runnable<IOException> callback, final AtomicInteger closes) throws IOException {
+        final InputStream bytes = new ByteArrayInputStream(gzip("hello"));
+        return new InputStream() {
+            private boolean first = true;
+
+            @Override
+            public int read() throws IOException {
+                if (first) {
+                    first = false;
+                    callback.run();
+                }
+                return bytes.read();
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+            }
+        };
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void readingTheHeaderCannotStartAnotherDecoder(final boolean async) throws Exception {
+        final HttpClient client = mock(HttpClient.class);
+        final AtomicInteger closes = new AtomicInteger();
+        final AtomicReference<InputStream> response = new AtomicReference<>();
+        final InputStream raw = gzipWithHeaderCallback(() -> {
+            final InputStream view = response.get();
+            assertEquals(0, view.available());
+            assertEquals(0, view.read(new byte[0]));
+            assertThrows(IllegalStateException.class, view::read);
+            assertThrows(IllegalStateException.class, () -> view.skip(1));
+        }, closes);
+
+        try (InputStream stream = responseStream(async, client, raw)) {
+            response.set(stream);
+            assertEquals("hello", new String(stream.readAllBytes(), StandardCharsets.UTF_8));
+            verify(client, never()).close();
+        }
+        assertEquals(1, closes.get());
+        verify(client, times(1)).close();
+    }
+
+    @Test
+    public void closingDuringHeaderInitializationDiscardsTheDecoderAndClosesTheBodyOnce() throws Exception {
+        final HttpClient client = mock(HttpClient.class);
+        final AtomicInteger closes = new AtomicInteger();
+        final AtomicReference<InputStream> response = new AtomicReference<>();
+        final InputStream raw = gzipWithHeaderCallback(() -> response.get().close(), closes);
+        final InputStream stream = responseStream(false, client, raw);
+        response.set(stream);
+        assertThrows(IOException.class, stream::read);
+        assertRawStreamReleased(stream);
+        stream.close();
+        assertEquals(1, closes.get());
+        verify(client, times(1)).close();
+    }
+
+    @Test
+    public void failedDecoderInitializationReleasesTheBodyAndPreservesCleanupFailures() throws Exception {
+        final HttpClient client = mock(HttpClient.class);
+        final IOException primary = new IOException("header");
+        final AssertionError cleanup = new AssertionError("close");
+        final InputStream raw = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw primary;
+            }
+
+            @Override
+            public void close() {
+                throw cleanup;
+            }
+        };
+
+        final InputStream stream = responseStream(false, client, raw);
+        final UncheckedIOException failure = assertThrows(UncheckedIOException.class, stream::read);
+        assertSame(primary, failure.getCause());
+        assertEquals(1, failure.getSuppressed().length);
+        assertSame(cleanup, failure.getSuppressed()[0]);
+        assertRawStreamReleased(stream);
+        assertThrows(IOException.class, stream::read);
+        stream.close();
         verify(client, times(1)).close();
     }
 

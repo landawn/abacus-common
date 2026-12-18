@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
@@ -1264,6 +1265,24 @@ public class DigestUtilTest extends TestBase {
         assertEquals(length, DigestUtil.utf8ChunkEnd(length - 1, length));
         assertEquals(length, DigestUtil.utf8ChunkEnd(length - chunk, length));
         assertEquals(length - 1, DigestUtil.utf8ChunkEnd(length - chunk - 1, length));
+    }
+
+    @Test
+    public void testLongUtf8UpdatesKeepPairsTogetherAndRejectMalformedSuffixesBeforeUpdating() {
+        final int chunk = DigestUtil.utf8ChunkEnd(0, Integer.MAX_VALUE);
+        final String pair = "\uD83D\uDE00";
+        final String boundaryPairs = "a".repeat(chunk - 1) + pair.repeat(chunk * 5) + "end";
+        final String dense = "\u4e00".repeat(chunk * 9) + "\u00e9";
+
+        for (final String text : new String[] { boundaryPairs, dense }) {
+            final byte[] expected = DigestUtil.sha256(("prefix" + text + "suffix").getBytes(StandardCharsets.UTF_8));
+            final MessageDigest actual = DigestUtil.getSha256Digest();
+            DigestUtil.updateDigest(actual, "prefix");
+            assertThrows(IllegalArgumentException.class, () -> DigestUtil.updateDigest(actual, text + "\uD800"));
+            DigestUtil.updateDigest(actual, text);
+            DigestUtil.updateDigest(actual, "suffix");
+            assertArrayEquals(expected, actual.digest());
+        }
     }
 
     @Test

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -22,6 +23,162 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.AbstractTest;
 
 public class BufferedReaderTest extends AbstractTest {
+
+    @Test
+    void copiedSkippedAndReturnedLinesShareLookahead() throws IOException {
+        final String data = "a\r\n\r\nskip\rlast";
+        for (final boolean stringSource : new boolean[] { true, false }) {
+            try (BufferedReader reader = stringSource ? new BufferedReader(data) : new BufferedReader(new StringReader(data))) {
+                final java.io.StringWriter output = new java.io.StringWriter();
+                assertTrue(reader.hasNextLine());
+                assertTrue(reader.hasNextLine());
+                assertTrue(reader.copyLineTo(output));
+                assertEquals("a", output.toString());
+                assertTrue(reader.hasNextLine());
+                assertEquals("", reader.readLine());
+                assertTrue(reader.skipLine());
+                assertTrue(reader.copyLineTo(output));
+                assertEquals("alast", output.toString());
+                assertFalse(reader.hasNextLine());
+                assertFalse(reader.copyLineTo(output));
+            }
+        }
+    }
+
+    @Test
+    void lineDestinationCannotRecycleTheArrayItIsReading() throws IOException {
+        final BufferedReader reader = new BufferedReader(new StringReader("text\n"));
+        final java.io.Writer destination = new java.io.Writer() {
+            @Override
+            public void write(final char[] data, final int offset, final int length) throws IOException {
+                assertThrows(IllegalStateException.class, reader::read);
+                Objectory.recycle(reader);
+                reader.close();
+                assertSame(data, reader._cbuf);
+            }
+
+            @Override
+            public void flush() {
+                // Nothing buffered.
+            }
+
+            @Override
+            public void close() {
+                // Nothing owned.
+            }
+        };
+
+        assertThrows(IOException.class, () -> reader.copyLineTo(destination));
+        assertNull(reader._cbuf);
+    }
+
+    @Test
+    void sourceCloseDiscardsAnInFlightFillButLeavesTheArrayReservedUntilReturn() throws IOException {
+        for (final int n : new int[] { 0, 2 }) {
+            final BufferedReader[] owner = new BufferedReader[1];
+            owner[0] = new BufferedReader(new StringReader("") {
+                @Override
+                public int read(final char[] data, final int offset, final int length) throws IOException {
+                    owner[0].close();
+                    assertTrue(data == owner[0]._cbuf, "The source can still write to this array");
+                    if (n > 0) {
+                        data[offset] = 'x';
+                        data[offset + 1] = '\n';
+                    }
+                    return n;
+                }
+            });
+            assertNull(owner[0].readLine());
+            assertNull(owner[0]._cbuf);
+            assertNull(owner[0].in);
+            assertThrows(IOException.class, owner[0]::read);
+        }
+    }
+
+    @Test
+    void callbackCannotRecycleOrReinitializeAnActiveReader() throws IOException {
+        final BufferedReader[] owner = new BufferedReader[1];
+        owner[0] = new BufferedReader(new StringReader("ok\n") {
+            private boolean first = true;
+
+            @Override
+            public int read(final char[] data, final int offset, final int length) throws IOException {
+                if (first) {
+                    first = false;
+                    assertThrows(IllegalStateException.class, owner[0]::readLine);
+                    assertThrows(IllegalStateException.class, owner[0]::ready);
+                    assertThrows(IllegalStateException.class, () -> owner[0].skip(1));
+                    assertThrows(IllegalStateException.class, owner[0]::_reset);
+                    assertThrows(IllegalStateException.class, () -> owner[0].reinit("other"));
+                    Objectory.recycle(owner[0]);
+                    assertTrue(data == owner[0]._cbuf);
+                }
+                return super.read(data, offset, length);
+            }
+        });
+        try (BufferedReader reader = owner[0]) {
+            assertEquals("ok", reader.readLine());
+            assertNull(reader.readLine());
+        }
+    }
+
+    @Test
+    void directBulkReadStopsAfterReadinessCallbackClosesTheSource() throws IOException {
+        final BufferedReader[] owner = new BufferedReader[1];
+        owner[0] = new BufferedReader(new StringReader("a") {
+            @Override
+            public boolean ready() throws IOException {
+                owner[0].close();
+                return true;
+            }
+        });
+        final char[] output = new char[Objectory.BUFFER_SIZE + 1];
+        assertEquals(1, owner[0].read(output));
+        assertEquals('a', output[0]);
+        assertThrows(IOException.class, owner[0]::read);
+    }
+
+    @Test
+    void failingCallbackStillReleasesTheReservedArray() throws IOException {
+        final BufferedReader[] owner = new BufferedReader[1];
+        final IOException failure = new IOException("read failed");
+        owner[0] = new BufferedReader(new StringReader("") {
+            @Override
+            public int read(final char[] data, final int offset, final int length) throws IOException {
+                owner[0].close();
+                throw failure;
+            }
+        });
+        assertSame(failure, assertThrows(IOException.class, owner[0]::read));
+        assertNull(owner[0]._cbuf);
+        assertNull(owner[0].in);
+    }
+
+    @Test
+    public void closeCanReenterFromSource() throws IOException {
+        final BufferedReader reader = new BufferedReader("first");
+        assertThrows(IllegalArgumentException.class, () -> reader.reinit(reader));
+        assertEquals("first", reader.readLine());
+
+        final Reader source = new Reader() {
+            private int closes;
+
+            @Override
+            public int read(final char[] chars, final int off, final int len) {
+                return -1;
+            }
+
+            @Override
+            public void close() throws IOException {
+                assertEquals(1, ++closes);
+                assertThrows(IllegalStateException.class, () -> reader.reinit("other"));
+                reader.close();
+            }
+        };
+        reader.reinit(source);
+        reader.close();
+        assertThrows(IOException.class, reader::read);
+    }
 
     private static final class FailOnSecondReadReader extends Reader {
         private int readCount;

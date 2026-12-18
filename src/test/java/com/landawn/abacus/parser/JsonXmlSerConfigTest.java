@@ -8,6 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -839,6 +842,62 @@ public class JsonXmlSerConfigTest extends TestBase {
             assertTrue(plain.contains("<ai>[1, null]</ai>"), plain);
             assertTrue(plain.contains("<ab>[true, null]</ab>"), plain);
         }
+    }
+
+    public record TextSlots(CharSequence text, List<CharSequence> items, Object open) {
+    }
+
+    @Test
+    void nullTextInterfaceUsesStringPolicyOnlyWhereDeclared() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final TextSlots slots = new TextSlots(null, java.util.Arrays.asList(new StringBuffer("a"), null), null);
+        final JsonSerConfig cfg = JsonSerConfig.create().setExclusion(Exclusion.NONE);
+
+        assertEquals("{\"text\": null, \"items\": [\"a\", null], \"open\": null}", parser.serialize(slots, cfg));
+        assertEquals("{\"text\": \"\", \"items\": [\"a\", null], \"open\": null}", parser.serialize(slots, cfg.copy().setWriteNullToEmpty(true)));
+        final JsonSerConfig strings = cfg.copy().setWriteNullStringAsEmpty(true);
+        assertEquals("{\"text\": \"\", \"items\": [\"a\", \"\"], \"open\": null}", parser.serialize(slots, strings));
+        assertEquals("[\"a\", null]", parser.serialize(slots.items(), strings));
+        assertEquals("{\"items\": [\"a\", \"\"]}", parser.serialize(slots, strings.setExclusion(Exclusion.NULL)));
+    }
+
+    @Test
+    void omittingRootBracketsPreservesTypedNullPoliciesAndElementPositions() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final Object[][] cases = { { new Integer[] { 1, null }, "1, 0" }, { new Boolean[] { null, true }, "false, true" },
+                { new Long[] { null, 3L }, "\"0\", \"3\"" }, { new String[] { null, "a", null }, "\"\", \"a\", \"\"" },
+                { new CharSequence[] { null, new StringBuilder("a"), null }, "\"\", \"a\", \"\"" },
+                { new Integer[][] { { null, 1 }, null, { 2, null } }, "[0, 1], null, [2, 0]" },
+                { new Object[] { null, 1, new String[] { null } }, "null, 1, [\"\"]" } };
+
+        for (final Exclusion exclusion : Exclusion.values()) {
+            final JsonSerConfig config = JsonSerConfig.create()
+                    .setExclusion(exclusion)
+                    .setWriteNullStringAsEmpty(true)
+                    .setWriteNullNumberAsZero(true)
+                    .setWriteNullBooleanAsFalse(true)
+                    .setWriteLongAsString(true)
+                    .setBracketRootValue(false);
+
+            for (final Object[] sample : cases) {
+                final Object values = sample[0];
+                final String expected = (String) sample[1];
+                assertEquals("[" + expected + "]", parser.serialize(values, config.copy().setBracketRootValue(true)));
+                assertEquals(expected, parser.serialize(values, config));
+
+                final StringWriter writer = new StringWriter();
+                parser.serialize(values, config, writer);
+                assertEquals(expected, writer.toString());
+
+                final ByteArrayOutputStream out = new ByteArrayOutputStream();
+                parser.serialize(values, config, out);
+                assertEquals(expected, out.toString(StandardCharsets.UTF_8));
+            }
+
+            assertEquals("\n  1,\n  0", parser.serialize(new Integer[] { 1, null }, config.setPrettyFormat(true).setIndentation("  ")));
+        }
+
+        assertEquals("null, 2", parser.serialize(new Integer[] { null, 2 }, JsonSerConfig.create().setBracketRootValue(false)));
     }
 
     @Test

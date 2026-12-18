@@ -13,6 +13,8 @@
  */
 package com.landawn.abacus.util;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayDeque;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -28,63 +30,35 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.util.Tuple.Tuple4;
 
-// This class is heavily inspired by CompletableFuture but redesigned for better usability and flexibility.
-// It provides some important features not available in CompletableFuture,
-// such as recursive cancellation support and fluent chaining with enhanced control.
-
 /**
- * A powerful and flexible asynchronous computation framework that extends the standard {@link Future} interface
- * with advanced functional composition capabilities, recursive cancellation support, and fluent chaining operations.
- * This class provides a more intuitive and feature-rich alternative to {@link CompletableFuture} for building
- * complex asynchronous workflows with enhanced control over execution, error handling, and cancellation.
+ * A {@link Future} with transformations, completion callbacks and cancellation of upstream tasks.
+ * Start a task with {@link #call(Callable)} or {@link #run(Throwables.Runnable)}, wrap an existing
+ * future with {@link #wrap(Future)}, or supply a value with {@link #completed(Object)}.
  *
- * <p>{@code ContinuableFuture} represents an asynchronous computation that can be seamlessly chained with other
- * computations, allowing developers to construct sophisticated asynchronous pipelines using a fluent API that
- * emphasizes readability and maintainability. Unlike traditional futures that require complex callback management,
- * this class provides intuitive methods for sequential, parallel, and conditional execution patterns.</p>
+ * <p>Use {@link #map(Throwables.Function)} to transform the result on each call to {@code get()}.
+ * The mapping function can run concurrently if several threads read the same view. To submit a
+ * single transformation to an executor, use {@link #thenCallAsync(Throwables.Function)}.</p>
  *
- * <p><b>IMPORTANT - Design Philosophy:</b>
- * <ul>
- *   <li><b>Simplicity Over Complexity:</b> Streamlined API focused on common asynchronous patterns</li>
- *   <li><b>Fluent Composition:</b> Method chaining enables readable asynchronous workflow construction</li>
- *   <li><b>Recursive Control:</b> Cancellation can be propagated throughout execution chains</li>
- *   <li><b>Error Propagation:</b> Consistent exception handling and error recovery mechanisms</li>
- *   <li><b>Executor Flexibility:</b> Fine-grained control over thread pool usage and execution contexts</li>
- * </ul>
+ * <pre>{@code
+ * ContinuableFuture<Integer> quantity = ContinuableFuture.call(() -> Integer.parseInt("3"));
+ * ContinuableFuture<Integer> price = ContinuableFuture.call(() -> 125);
+ * ContinuableFuture<Integer> total = quantity.callAsyncAfterBoth(price, Math::multiplyExact);
+ * int cents = total.get();   // 375
  *
- * <p><b>Key Features and Advantages:</b>
- * <ul>
- *   <li><b>Fluent API Design:</b> Intuitive method chaining for building complex asynchronous workflows</li>
- *   <li><b>Recursive Cancellation:</b> {@code cancelAll()} propagates cancellation through entire execution chains</li>
- *   <li><b>Built-in Delay Support:</b> Native {@code thenDelay()} methods for time-based workflow control</li>
- *   <li><b>Result Wrapping:</b> {@code getAsResult()} methods return {@link Result} objects for enhanced error handling</li>
- *   <li><b>Executor Flexibility:</b> Chain-wide executor selection with {@code thenUse()} - every later stage inherits it</li>
- *   <li><b>Multiple Combination Patterns:</b> Support for both/either completion scenarios with various callback types</li>
- *   <li><b>Type Safety:</b> Strong generic typing throughout the composition chain</li>
- *   <li><b>Explicit Dependencies:</b> Chained futures retain upstream references to support recursive cancellation</li>
- * </ul>
+ * // Recover a failed conversion in a callback that sees both the result and the failure.
+ * ContinuableFuture<Integer> parsed = ContinuableFuture.call(() -> Integer.parseInt("unknown"));
+ * int fallback = parsed.thenCallAsync((value, failure) -> failure == null ? value : 0).get();   // 0
+ * }</pre>
  *
- * <p><b>Core Composition Methods:</b>
- * <ul>
- *   <li><b>{@code thenRunAsync()}:</b> Execute a Runnable/Consumer/BiConsumer action after completion</li>
- *   <li><b>{@code thenCallAsync()}:</b> Execute a Callable/Function/BiFunction returning a new result</li>
- *   <li><b>{@code map()}:</b> Transform the result synchronously using a Function</li>
- *   <li><b>{@code thenDelay()}:</b> Add time delays between operations</li>
- *   <li><b>{@code thenUse()}:</b> Change executor for subsequent operations</li>
- * </ul>
- *
- * <p><b>Combination and Coordination Patterns:</b>
- * <ul>
- *   <li><b>Both Completion:</b> {@code runAsyncAfterBoth()}, {@code callAsyncAfterBoth()} - Wait for both futures</li>
- *   <li><b>Either Completion:</b> {@code runAsyncAfterEither()}, {@code callAsyncAfterEither()} - React to first completion</li>
- *   <li><b>First Success:</b> {@code runAsyncAfterFirstSuccess()}, {@code callAsyncAfterFirstSuccess()} - Wait for first successful completion</li>
- * </ul>
+ * <p>The {@code *AfterBoth} methods wait for both inputs. The {@code *AfterEither} methods take
+ * the first outcome observed, including failure or cancellation. Use {@code *AfterFirstSuccess}
+ * to wait for a successful outcome when one is available. Observation order can differ from
+ * completion order, particularly when both inputs are already done. See {@link Futures} to
+ * coordinate more than two inputs.</p>
  *
  * <p><b>Naming map:</b> overloads sharing a {@code ContinuableFuture} method name can have
  * materially different continuation behavior. The table below lists the continuation methods on
@@ -265,256 +239,56 @@ import com.landawn.abacus.util.Tuple.Tuple4;
  *   </tr>
  * </table>
  *
- * <p><b>Worker model.</b> Executor-backed methods submit a task to the configured executor <i>immediately</i>;
- * that task blocks in {@code get()} until its input future(s) complete and then runs the callback. It is not a
- * completion callback the way a {@code CompletableFuture} stage is, so it occupies one executor thread while it
- * waits. An executor may run a task directly on the calling thread, so an {@code Async} name does not itself
- * guarantee an immediate return. Cancellation or rejection can prevent a submitted continuation from executing,
- * including callbacks that handle both successful and exceptional upstream results. The {@code *AfterEither} and
- * {@code *AfterFirstSuccess} families additionally start one short-lived relay task on an internal daemon pool for
- * every input that is not a completed plain task (see {@link Futures}); a rejection by that pool surfaces as the
- * stage's failure.</p>
+ * <p><b>Worker model.</b> Each executor-backed stage submits a task immediately. That task
+ * occupies a worker while waiting for its inputs. A direct executor runs the task on the caller's
+ * thread. Cancellation or rejection can prevent even a failure-handling callback from running.
+ * If submission throws, a retained task that has not started is cancelled. A task that
+ * started before its executor threw may still finish.
+ * The {@code *AfterEither} and {@code *AfterFirstSuccess} methods can observe a pending
+ * {@link CompletableFuture} wrapped directly by {@link #wrap(Future)} through a listener.
+ * Other inputs that cannot be read immediately use a daemon relay pool. A rejection by that
+ * pool fails the stage.</p>
  *
- * <p><b>Failure shape.</b> Every executor-backed family ({@code then*}, {@code *AfterBoth}, {@code *AfterEither},
- * {@code *AfterFirstSuccess}) that propagates an upstream failure does so with a single wrapper: the
- * returned future's {@code get()} throws {@link ExecutionException} whose cause is the upstream's own failure
- * (the cause of the upstream's {@code ExecutionException}, or the {@link Error} itself when the upstream task threw
- * an {@code Error}); it is never a nested {@code ExecutionException}, however long the chain (the one exception is
- * a bare {@code Throwable} subclass that is neither an {@code Exception} nor an {@code Error}, which no task can
- * declare and which stays inside its carrier). A cancelled upstream
- * is reported as {@code ExecutionException(CancellationException)} with {@code isCancelled() == false}, exactly as a
- * {@code CompletableFuture} dependent reports it. The lazy wrappers ({@code map}, {@code thenDelay}, {@code thenUse})
- * instead mirror their source: a cancelled source makes them report {@code isCancelled() == true} and throw
- * {@code CancellationException} itself. The callbacks that receive an exception argument
- * ({@code BiConsumer}, {@code BiFunction}, {@code QuadConsumer}, {@code QuadFunction}, {@code Tuple4}) and the
- * {@link Result} returned by {@code getAsResult()} carry the same unwrapped exception: the cause of an
- * {@code ExecutionException}/{@code CompletionException}, a {@link CancellationException} for a cancelled input,
- * and - because the slot is typed {@link Exception} - the {@code ExecutionException} carrier when the upstream
- * failed with an {@code Error}. The synchronous {@code getAsResult}/{@code getThenApply}/{@code getThenAccept}
- * getters may also hand over the <i>calling thread's own</i> {@link InterruptedException} (interrupt status
- * restored) or {@link TimeoutException}.</p>
+ * <p>The shared executor queues new work once all its core threads are in use. A worker waiting
+ * for another task queued to the same saturated pool can prevent that task from running.
+ * {@link #thenUse(Executor)} selects an executor for subsequent asynchronous stages. The caller
+ * owns any supplied executor and should close it after the last stage finishes.</p>
  *
- * <p>These are conceptual correspondences rather than signature-identical equivalents:
- * the bi-argument callbacks receive {@link Exception} (not {@link Throwable}), callbacks may throw
- * checked exceptions, and execution uses this future's configured executor.</p>
- *
- * <p>For coordinating across an arbitrary number of futures (all/any of), see {@link Futures}.
- *
- * <p><b>Advanced Cancellation and Control:</b>
- * <ul>
- *   <li><b>{@code cancel()}:</b> Standard Future cancellation for single operation</li>
- *   <li><b>{@code cancelAll()}:</b> Recursive cancellation propagating through entire execution chain</li>
- *   <li><b>{@code mayInterruptIfRunning}:</b> Control over thread interruption during cancellation</li>
- *   <li><b>Upstream Future Tracking:</b> Automatic management of dependent future relationships</li>
- * </ul>
- *
- * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
- * // Basic asynchronous execution with chaining
- * ContinuableFuture<String> future = ContinuableFuture
- *     .call(() -> downloadData())
- *     .map(data -> processData(data))
- *     .thenDelay(1, TimeUnit.SECONDS)
- *     .thenCallAsync(data -> saveToDatabase(data));
- *
- * // Parallel execution with combination
- * ContinuableFuture<String> userFuture = ContinuableFuture.call(() -> fetchUser(userId));
- * ContinuableFuture<List<Order>> ordersFuture = ContinuableFuture.call(() -> fetchOrders(userId));
- *
- * ContinuableFuture<UserProfile> profileFuture = userFuture
- *     .callAsyncAfterBoth(ordersFuture, (user, orders) -> new UserProfile(user, orders));
- *
- * // Error handling and recovery using BiFunction-based thenCallAsync
- * ContinuableFuture<String> robustFuture = ContinuableFuture
- *     .call(() -> riskyOperation())
- *     .thenCallAsync((result, exception) -> {
- *         if (exception != null) {
- *             return "Default value";
- *         }
- *         return result;
- *     });
- *
- * // Custom executor usage
- * ExecutorService customExecutor = Executors.newCachedThreadPool();
- * try {
- *     String result = ContinuableFuture
- *         .call(() -> cpuIntensiveTask())
- *         .thenUse(customExecutor)
- *         .thenCallAsync(() -> ioIntensiveTask())
- *         .get();
- * } finally {
- *     customExecutor.shutdown();
+ * try (var workers = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+ *     int length = ContinuableFuture.completed("  sample  ")
+ *             .thenUse(workers)
+ *             .thenCallAsync(String::trim)
+ *             .thenCallAsync(String::length)
+ *             .get();   // 6
  * }
  * }</pre>
  *
- * <p><b>Advanced Composition Examples:</b></p>
- * <pre>{@code
- * // Complex workflow with multiple decision points
- * ContinuableFuture<String> workflowFuture = ContinuableFuture
- *     .call(() -> authenticateUser(credentials))
- *     .thenCallAsync(user -> {
- *         if (user.hasPermission("READ")) {
- *             return loadUserData(user.getId());
- *         } else {
- *             throw new SecurityException("Insufficient permissions");
- *         }
- *     })
- *     .map(data -> transformData(data))
- *     .thenCallAsync((result, ex) -> ex != null ? "Access Denied" : result);
+ * <p><b>Failure shape.</b> An asynchronous stage propagating an upstream failure removes one
+ * {@link ExecutionException} or {@link CompletionException} wrapper before rethrowing the failure.
+ * This keeps {@code get()} from adding a wrapper per stage. A task that itself throws a wrapper
+ * can still produce nested exceptions. If the cause is an {@link Error}, the worker rethrows that
+ * error. A cause that is neither an {@link Exception} nor an {@code Error} stays in its wrapper.
+ * A propagated upstream cancellation becomes an {@code ExecutionException} with a
+ * {@link CancellationException} cause, and the dependent task reports {@code isCancelled() == false}.</p>
  *
- * // Race condition handling - first successful result wins
- * ContinuableFuture<String> primaryService = ContinuableFuture.call(() -> callPrimaryAPI());
- * ContinuableFuture<String> backupService = ContinuableFuture.call(() -> callBackupAPI());
+ * <p>Callbacks with an exception parameter and the {@link Result} from {@link #getAsResult()} carry
+ * the underlying exception, including cancellation. They retain a wrapper when the cause is an
+ * {@code Error} because the slot has type {@code Exception}. The synchronous {@code getAsResult},
+ * {@code getThenApply} and {@code getThenAccept} methods can also report the caller's own
+ * {@link TimeoutException} or {@link InterruptedException}. Interruption restores the thread's
+ * interrupt status.</p>
  *
- * ContinuableFuture<String> fastestResponse = primaryService
- *     .callAsyncAfterFirstSuccess(backupService, (result) -> result);
- * }</pre>
+ * <p><b>Cancellation and storage.</b> {@link #cancel(boolean)} targets this stage's task.
+ * {@code map}, {@code thenUse} and {@code thenDelay} share their source task and reflect its
+ * cancellation directly. Each positive delay also has its own cancellable window, described
+ * in {@link #thenDelay(long, TimeUnit)}. A timed {@link #get(long, TimeUnit)} uses one wait
+ * budget across all the windows. It cannot preempt a caller-thread mapper.</p>
  *
- * <p><b>Result Handling and Error Management:</b>
- * <ul>
- *   <li><b>{@code getAsResult()}:</b> Result retrieval as a {@link Result} wrapper instead of throwing</li>
- *   <li><b>{@code getAsResult(timeout, unit)}:</b> Timeout-aware Result retrieval</li>
- *   <li><b>{@code thenCallAsync(BiFunction)} / {@code thenRunAsync(BiConsumer)}:</b> Unified success/error handling
- *       (analogous to {@code CompletableFuture.handle}/{@code whenComplete})</li>
- *   <li><b>{@code getThenApply}/{@code getThenAccept}:</b> Synchronous result-or-exception consumption</li>
- * </ul>
- *
- * <p><b>Executor Management and Threading:</b>
- * <ul>
- *   <li><b>Default Executor:</b> Uses the shared {@code N.ASYNC_EXECUTOR} thread pool unless an executor is supplied explicitly</li>
- *   <li><b>Custom Executors:</b> {@code thenUse()} selects the executor for every subsequent stage of the chain</li>
- *   <li><b>Async Variants:</b> Methods ending with "Async" for explicit asynchronous execution</li>
- *   <li><b>Thread Safety:</b> Future state and built-in coordination are thread-safe; callbacks supplied by callers
- *       must themselves be safe if they can be invoked concurrently (for example, by concurrent {@code map().get()} calls)</li>
- *   <li><b>Executor Ownership:</b> Custom executors remain owned by the caller and must be shut down by the caller</li>
- * </ul>
- *
- * <p><b>Performance Characteristics:</b>
- * <ul>
- *   <li><b>Chaining Overhead:</b> Each asynchronous stage submits a task that occupies an executor thread while waiting for its upstream stage</li>
- *   <li><b>Starvation:</b> the default {@code N.ASYNC_EXECUTOR} pool has a fixed size and an unbounded queue, so it never grows
- *       past its core size. If more stages are waiting for their inputs than the pool has workers, the work those inputs
- *       depend on can sit behind them in the queue; long fan-outs of pending stages should use a dedicated executor
- *       ({@code thenUse}) or {@link Futures}, whose aggregates never wait on the stage executor ({@code allOf}/
- *       {@code combine}/{@code compose} wait on the calling thread; {@code anyOf}/{@code iterate} observe pending
- *       inputs on an unbounded relay pool)</li>
- *   <li><b>Memory Usage:</b> Chained stages retain upstream references so that {@code cancelAll()} can traverse the dependency
- *       graph; a live downstream future therefore keeps every upstream stage and its result reachable</li>
- *   <li><b>Cancellation Cost:</b> O(n) where n is the length of the execution chain</li>
- *   <li><b>Combination Cost:</b> Coordination methods may use executor tasks that block while waiting for their input futures</li>
- *   <li><b>Delay Implementation:</b> The delay window starts when the delayed future first observes upstream completion
- *       (a call to {@code get()}, {@code isDone()} or {@code cancel()} on it, {@code thenDelay()} itself if the upstream was
- *       already done, or a further {@code thenDelay()}/{@code thenUse()} stage built on it while the upstream is done) and is waited
- *       out with an interruptible, cancellable wait</li>
- * </ul>
- *
- * <p><b>Thread Safety and Concurrency:</b>
- * <ul>
- *   <li><b>Immutable Chains:</b> Composition does not replace the original future; operations may return a new wrapper or, for a no-op delay, the same instance</li>
- *   <li><b>Safe Publication:</b> Results are safely published through happens-before relationships</li>
- *   <li><b>Concurrent Access:</b> Future state can be queried concurrently; a lazy {@code map()} function can run once per caller and must be thread-safe</li>
- *   <li><b>Executor Isolation:</b> Different stages can run on different thread pools safely</li>
- *   <li><b>Cancellation Coordination:</b> Thread-safe cancellation propagation throughout chains</li>
- * </ul>
- *
- * <p><b>Comparison with CompletableFuture:</b>
- * <ul>
- *   <li><b>Simpler API:</b> Focused on common use cases vs. comprehensive but complex API</li>
- *   <li><b>Better Cancellation:</b> Recursive {@code cancelAll()} vs. single-level cancellation</li>
- *   <li><b>Built-in Delays:</b> Native delay support vs. requiring external scheduling</li>
- *   <li><b>Result Wrapping:</b> {@link Result} objects for better error handling vs. exception throwing</li>
- *   <li><b>Upstream Tracking:</b> Automatic dependency management vs. manual reference management</li>
- *   <li><b>Fluent Design:</b> Optimized for method chaining readability</li>
- * </ul>
- *
- * <p><b>Static Factory Methods:</b>
- * <ul>
- *   <li><b>{@code call()}:</b> Create future from Callable with default or supplied executor</li>
- *   <li><b>{@code run()}:</b> Create future from Runnable with default or supplied executor</li>
- *   <li><b>{@code completed()}:</b> Create already-completed future with given value</li>
- *   <li><b>{@code wrap()}:</b> Wrap an existing {@link Future} as a {@code ContinuableFuture}</li>
- * </ul>
- *
- * <p><b>Best Practices and Recommendations:</b>
- * <ul>
- *   <li>Use method chaining to build readable asynchronous workflows</li>
- *   <li>Use {@code map()} when a lazy caller-thread transformation is intended; use {@code thenCallAsync()} for an executor-backed stage</li>
- *   <li>Use {@code cancelAll()} when cancellation should propagate to upstream futures</li>
- *   <li>Specify appropriate executors for CPU-bound vs I/O-bound operations</li>
- *   <li>Use {@code getAsResult()} methods for result retrieval that wraps exceptions in {@link Result}</li>
- *   <li>Use timed {@code get()} methods for wait budgets; {@code thenDelay()} adds a pause and is not a timeout mechanism</li>
- *   <li>Use {@code thenCallAsync(BiFunction)}/{@code thenRunAsync(BiConsumer)} for unified success/error processing</li>
- * </ul>
- *
- * <p><b>Common Anti-Patterns to Avoid:</b>
- * <ul>
- *   <li>Blocking on work queued to the same bounded executor from a callback, which can cause starvation or deadlock</li>
- *   <li>Creating deeply nested callback chains instead of using flat composition</li>
- *   <li>Ignoring cancellation propagation requirements in complex workflows</li>
- *   <li>Using default executor for both CPU-bound and I/O-bound operations</li>
- *   <li>Not handling exceptions appropriately in chained operations</li>
- *   <li>Holding long-lived references to the tail of a finished chain: it keeps every upstream stage and result reachable</li>
- * </ul>
- *
- * <p><b>Error Handling Strategies:</b>
- * <ul>
- *   <li><b>Propagation:</b> Exceptions automatically propagate through the chain unless handled</li>
- *   <li><b>Recovery:</b> Use {@code thenCallAsync(BiFunction)} (or the BiConsumer overload of {@code thenRunAsync})
- *       to handle and recover from upstream exceptions</li>
- *   <li><b>Timeout Handling:</b> Use timed {@code get()} methods or an external scheduler; {@code thenDelay()} only postpones the next stage</li>
- *   <li><b>Validation:</b> Use {@code getAsResult()} methods to safely retrieve results without exceptions</li>
- * </ul>
- *
- * <p><b>Usage Examples: Microservice Integration Pattern</b></p>
- * <pre>{@code
- * public class OrderProcessingService {
- *     private final UserService userService;
- *     private final InventoryService inventoryService;
- *     private final PaymentService paymentService;
- *
- *     public ContinuableFuture<OrderResult> processOrder(OrderRequest request) {
- *         // Parallel validation
- *         ContinuableFuture<User> userFuture = ContinuableFuture
- *             .call(() -> userService.validateUser(request.getUserId()));
- *
- *         ContinuableFuture<Boolean> inventoryFuture = ContinuableFuture
- *             .call(() -> inventoryService.checkAvailability(request.getItems()));
- *
- *         // Process after both validations complete
- *         return userFuture.callAsyncAfterBoth(inventoryFuture, (user, available) -> {
- *             if (!available) {
- *                 throw new OutOfStockException("Items not available");
- *             }
- *             return request;
- *         })
- *         .thenCallAsync(validatedRequest -> paymentService.processPayment(validatedRequest))
- *         .thenCallAsync(payment -> fulfillmentService.createShipment(payment))
- *         .map(shipment -> new OrderResult(shipment.getId(), "SUCCESS"))
- *         .thenCallAsync((result, ex) -> {
- *             if (ex != null) {
- *                 logger.error("Order processing failed", ex);
- *                 return new OrderResult(null, "FAILED: " + ex.getMessage());
- *             }
- *             return result;
- *         });
- *     }
- * }
- * }</pre>
- *
- * <p><b>Integration with Existing Futures:</b>
- * <ul>
- *   <li><b>CompletableFuture:</b> Can wrap and convert existing CompletableFuture instances</li>
- *   <li><b>Future:</b> Compatible with any Future implementation for result retrieval</li>
- *   <li><b>ExecutorService:</b> Works with any Executor implementation for custom threading</li>
- *   <li><b>Callable/Runnable:</b> Direct support for standard Java concurrency interfaces</li>
- * </ul>
- *
- * <p><b>Debugging and Monitoring:</b>
- * <ul>
- *   <li><b>Exception Stack Traces:</b> Preserves original exception information through chains</li>
- *   <li><b>Cancellation Propagation:</b> {@code cancelAll()} cancels the entire upstream chain</li>
- *   <li><b>State Inspection:</b> Standard Future methods for checking completion and cancellation state</li>
- * </ul>
+ * <p>{@link #cancelAll(boolean)} walks the dependency graph, visiting shared tasks once per
+ * invocation. It can cancel work shared by other consumers. Keeping a downstream future alive
+ * keeps the upstream tasks and their results reachable. Lazy views also retain their functions
+ * so each read can apply them again.</p>
  *
  * @param <T> the type of the value returned by this Future's {@code get} method.
  *
@@ -544,7 +318,7 @@ public class ContinuableFuture<T> implements Future<T> {
     ContinuableFuture(final Future<? extends T> future, final List<ContinuableFuture<?>> upFutures, final Executor asyncExecutor) {
         this.future = future;
         this.upFutures = upFutures;
-        this.asyncExecutor = asyncExecutor == null ? N.ASYNC_EXECUTOR.getExecutor() : asyncExecutor;
+        this.asyncExecutor = asyncExecutor == null ? N.Async.EXECUTOR.getExecutor() : asyncExecutor;
     }
 
     /**
@@ -569,7 +343,7 @@ public class ContinuableFuture<T> implements Future<T> {
      */
     public static ContinuableFuture<Void> run(final Throwables.Runnable<? extends Exception> action)
             throws IllegalArgumentException, RejectedExecutionException {
-        return run(action, N.ASYNC_EXECUTOR.getExecutor());
+        return run(action, N.Async.EXECUTOR.getExecutor());
     }
 
     /**
@@ -581,14 +355,10 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ExecutorService customExecutor = Executors.newFixedThreadPool(4);
-     * try {
-     *     ContinuableFuture.run(() -> {
-     *         // Heavy computation
-     *         performComplexCalculation();
-     *     }, customExecutor).get();
-     * } finally {
-     *     customExecutor.shutdown();
+     * try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+     *     var output = new StringBuilder();
+     *     ContinuableFuture.run(() -> output.append("ready"), executor).get();
+     *     System.out.println(output);   // ready
      * }
      * }</pre>
      *
@@ -603,12 +373,12 @@ public class ContinuableFuture<T> implements Future<T> {
         N.checkArgNotNull(action, cs.action);
         N.checkArgNotNull(executor, cs.executor);
 
-        final FutureTask<Void> futureTask = new FutureTask<>(() -> {
+        final OwnedTask<Void> futureTask = new OwnedTask<>(() -> {
             action.run();
             return null;
         });
 
-        executor.execute(futureTask);
+        futureTask.submitTo(executor);
 
         return new ContinuableFuture<>(futureTask, null, executor);
     }
@@ -639,7 +409,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * @see N#asyncExecute(Callable)
      */
     public static <T> ContinuableFuture<T> call(final Callable<? extends T> action) throws IllegalArgumentException, RejectedExecutionException {
-        return call(action, N.ASYNC_EXECUTOR.getExecutor());
+        return call(action, N.Async.EXECUTOR.getExecutor());
     }
 
     /**
@@ -651,11 +421,8 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
-     * try {
-     *     String result = ContinuableFuture.call(() -> fetchDataFromService(), scheduler).get();
-     * } finally {
-     *     scheduler.shutdown();
+     * try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+     *     int sum = ContinuableFuture.call(() -> Math.addExact(19, 23), executor).get();   // 42
      * }
      * }</pre>
      *
@@ -671,11 +438,58 @@ public class ContinuableFuture<T> implements Future<T> {
         N.checkArgNotNull(action, cs.action);
         N.checkArgNotNull(executor, cs.executor);
 
-        final FutureTask<? extends T> futureTask = new FutureTask<>(action);
+        final OwnedTask<? extends T> futureTask = new OwnedTask<>(action);
 
-        executor.execute(futureTask);
+        futureTask.submitTo(executor);
 
         return new ContinuableFuture<>(futureTask, null, executor);
+    }
+
+    // Only for tasks owned by this library. A failed submission may leave the command
+    // in a custom executor's queue. Cancel it there to release its callable, but never
+    // cancel work that already started: FutureTask.cancel(false) can otherwise replace
+    // a running task's eventual result with a cancellation.
+    static class OwnedTask<V> extends FutureTask<V> {
+        private static final VarHandle CLAIMED;
+
+        static {
+            try {
+                CLAIMED = MethodHandles.lookup().findVarHandle(OwnedTask.class, "claimed", boolean.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        @SuppressWarnings("unused") // Accessed through CLAIMED.
+        private volatile boolean claimed;
+
+        OwnedTask(final Callable<V> action) {
+            super(action);
+        }
+
+        final void submitTo(final Executor executor) {
+            try {
+                executor.execute(this);
+            } catch (final Throwable failure) {
+                if (CLAIMED.compareAndSet(this, false, true)) {
+                    try {
+                        super.cancel(false);
+                    } catch (final Throwable cleanup) {
+                        if (cleanup != failure) {
+                            failure.addSuppressed(cleanup);
+                        }
+                    }
+                }
+                throw failure;
+            }
+        }
+
+        @Override
+        public final void run() {
+            if (CLAIMED.compareAndSet(this, false, true)) {
+                super.run();
+            }
+        }
     }
 
     /**
@@ -692,19 +506,12 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Create a pre-completed future
-     * ContinuableFuture<String> future = ContinuableFuture.completed("Hello");
-     *
-     * // This doesn't block and returns immediately
-     * String result = future.get();   // returns "Hello"
-     *
-     * // Useful for conditional async operations
-     * ContinuableFuture<Data> loadData(boolean useCache) {
-     *     if (useCache && cache.contains(key)) {
-     *         return ContinuableFuture.completed(cache.get(key));
-     *     }
-     *     return ContinuableFuture.call(() -> fetchFromDatabase(key));
-     * }
+     * String cached = "Alice";
+     * ContinuableFuture<String> name = cached == null
+     *         ? ContinuableFuture.call(() -> "guest")
+     *         : ContinuableFuture.completed(cached);
+     * name.isDone();   // true
+     * name.get();      // "Alice"
      * }</pre>
      *
      * @param <T> the type of the result.
@@ -757,11 +564,22 @@ public class ContinuableFuture<T> implements Future<T> {
     }
 
     /**
-     * Tells whether this future is done and its {@code get()} does nothing but read a stored outcome: a plain
-     * {@code ContinuableFuture} (not a {@code map}/{@code thenDelay}/{@code thenUse} wrapper, which run user code
-     * or wait inside {@code get()}) over an exact {@link FutureTask}, an exact {@link CompletableFuture} or a
-     * {@link #completed(Object)} delegate. {@link Futures} reads such inputs on the calling thread instead of
-     * dedicating a relay thread to them.
+     * Returns the pending delegate when a callback can observe this stage without bypassing any behavior.
+     * Completed delegates stay on the inline path to preserve the encounter order of completed plain tasks.
+     *
+     * @return the delegate to observe, or {@code null} if the caller should use {@link #hasInstantOutcome()}
+     */
+    CompletableFuture<? extends T> pendingCompletionSource() {
+        return getClass() == ContinuableFuture.class && future.getClass() == CompletableFuture.class && !future.isDone()
+                ? (CompletableFuture<? extends T>) future
+                : null;
+    }
+
+    /**
+     * Tells whether this future is done and {@code get()} only reads a stored outcome.
+     * {@link Futures} can read a plain {@code ContinuableFuture} or {@code AsyncExecutor} submission
+     * inline when the delegate is an exact {@link FutureTask}, a library submission or terminal task, an exact
+     * {@link CompletableFuture} or a {@link #completed(Object)} delegate.
      *
      * @return {@code true} if a call to {@code get()} on this future returns or throws immediately without running
      *         user code
@@ -769,8 +587,26 @@ public class ContinuableFuture<T> implements Future<T> {
     boolean hasInstantOutcome() {
         // isDone() first, for every instance including the map/thenDelay/thenUse wrappers: a registration failure
         // raised by a custom delegate's isDone() must surface (and be retryable) whatever wraps it.
-        return isDone() && getClass() == ContinuableFuture.class
-                && (future.getClass() == FutureTask.class || future.getClass() == CompletableFuture.class || future instanceof CompletedFuture);
+        return isDone() && readsStoredOutcome(this);
+    }
+
+    // Repeated handles can share one completion observer only if get() reads the task's
+    // stored outcome. A lazy map or a custom Future may compute a new value on every read.
+    static boolean readsStoredOutcome(final Future<?> input) {
+        final Future<?> task = storedDelegate(input);
+        return hasStandardTaskAccess(task) || task.getClass() == CompletableFuture.class || task instanceof CompletedFuture;
+    }
+
+    // Only exact tasks with stable values qualify. A CompletableFuture can change after
+    // success via obtrudeValue or obtrudeException. Lazy and custom getters can run user code.
+    static boolean hasStoredSuccess(final Future<?> input) {
+        final Future<?> task = storedDelegate(input);
+        return task instanceof CompletedFuture || hasStandardTaskAccess(task) && task.state() == State.SUCCESS;
+    }
+
+    private static Future<?> storedDelegate(final Future<?> input) {
+        return input.getClass() == ContinuableFuture.class || input.getClass() == AsyncExecutor.SubmittedTask.class ? ((ContinuableFuture<?>) input).future
+                : input;
     }
 
     /**
@@ -787,20 +623,10 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Working with ExecutorService that returns Future
-     * ExecutorService executor = Executors.newFixedThreadPool(4);
-     * try {
-     *     Future<String> standardFuture = executor.submit(() -> "Hello");
-     *
-     *     // Wrap it to use ContinuableFuture features
-     *     ContinuableFuture<String> continuable = ContinuableFuture.wrap(standardFuture);
-     *
-     *     // Wait for the terminal stage before shutting down its executor.
-     *     continuable.thenRunAsync(result -> System.out.println("Got: " + result))
-     *                .thenCallAsync(() -> processNextStep())
-     *                .get();
-     * } finally {
-     *     executor.shutdown();
+     * try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+     *     Future<String> original = executor.submit(() -> "Hello");
+     *     ContinuableFuture<Integer> length = ContinuableFuture.wrap(original).thenCallAsync(String::length);
+     *     length.get();   // 5
      * }
      * }</pre>
      *
@@ -826,9 +652,9 @@ public class ContinuableFuture<T> implements Future<T> {
     }
 
     /**
-     * Attempts to cancel execution of this task. This method follows the standard {@link Future#cancel(boolean)}
-     * contract. If the task has already completed, has already been cancelled, or could not be
-     * cancelled for some other reason, this attempt will fail.
+     * Attempts to cancel execution of this task. A completed value or failure remains available.
+     * A repeated cancellation returns the underlying future's answer, which can differ between
+     * {@link CompletableFuture} and {@link FutureTask}. Use {@link #isCancelled()} to check the resulting state.
      *
      * <p>If cancellation succeeds, subsequent calls to {@link #isDone()} will always return {@code true}.
      * Subsequent calls to {@link #isCancelled()} will always return {@code true} if this method returned {@code true}.
@@ -889,15 +715,13 @@ public class ContinuableFuture<T> implements Future<T> {
     }
 
     /**
-     * Cancels this future and all distinct upstream futures in the dependency graph. This method is useful
-     * when you have a chain of dependent futures and want to cancel the entire computation pipeline.
+     * Attempts to cancel this task and each distinct upstream task in its dependency graph.
+     * A {@code false} answer from one task does not prevent cancellation of the others. If a custom
+     * future throws, the exception propagates and can stop the traversal.
      *
-     * <p>The method attempts to cancel all futures in the chain and returns {@code true} only if
-     * all cancellations were successful. If any future in the chain fails to cancel, the method
-     * still attempts to cancel the remaining futures. A stage that had already completed cannot be cancelled, so
-     * the result is {@code false} as soon as any stage of the chain is complete - even when every stage that was
-     * still pending was cancelled; the return value does not distinguish "nothing left to cancel" from "could not
-     * cancel".
+     * <p>When a task has completed normally or failed, this method returns {@code false} even if it
+     * cancelled all pending tasks. A delayed stage with an already completed source also ends its
+     * open delay window. The source's value or failure remains available.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -917,10 +741,15 @@ public class ContinuableFuture<T> implements Future<T> {
      * @see Future#cancel(boolean)
      */
     public boolean cancelAll(final boolean mayInterruptIfRunning) {
-        IdentityHashMap<ContinuableFuture<?>, Boolean> results = CANCELLATION_RESULTS.get();
+        // A plain leaf over CompletedFuture can never be cancelled, and nothing on the path to its
+        // cancel() is overridable, so the traversal would only return false after a map allocation.
+        if (upFutures == null && getClass() == ContinuableFuture.class && future instanceof CompletedFuture<?>) {
+            return false;
+        }
+        IdentityHashMap<Future<?>, Boolean> results = CANCELLATION_RESULTS.get();
         final boolean outermost = results == null;
         if (outermost) {
-            results = new IdentityHashMap<>();
+            results = upFutures == null ? new IdentityHashMap<>(2) : new IdentityHashMap<>();
             CANCELLATION_RESULTS.set(results);
         }
         try {
@@ -934,8 +763,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
     // Invocation-scoped memoization follows virtual calls, including transparent map/delay/executor wrappers.
     // Keeping the context through those calls preserves subclass behavior and visits shared ancestors once.
-    private static final ThreadLocal<IdentityHashMap<ContinuableFuture<?>, Boolean>> CANCELLATION_RESULTS = new ThreadLocal<>();
-    private static final ThreadLocal<IdentityHashMap<ContinuableFuture<?>, Boolean>> CANCELLATION_STATUS_RESULTS = new ThreadLocal<>();
+    private static final ThreadLocal<IdentityHashMap<Future<?>, Boolean>> CANCELLATION_RESULTS = new ThreadLocal<>();
+    private static final ThreadLocal<IdentityHashMap<Future<?>, Boolean>> CANCELLATION_STATUS_RESULTS = new ThreadLocal<>();
 
     /**
      * Checks if this task and all upstream futures in the chain have been cancelled. This method
@@ -961,10 +790,15 @@ public class ContinuableFuture<T> implements Future<T> {
      * @see Future#isCancelled()
      */
     public boolean isAllCancelled() {
-        IdentityHashMap<ContinuableFuture<?>, Boolean> results = CANCELLATION_STATUS_RESULTS.get();
+        // A plain leaf over CompletedFuture is never cancelled, and nothing on the path to its
+        // isCancelled() is overridable, so the traversal would only return false after a map allocation.
+        if (upFutures == null && getClass() == ContinuableFuture.class && future instanceof CompletedFuture<?>) {
+            return false;
+        }
+        IdentityHashMap<Future<?>, Boolean> results = CANCELLATION_STATUS_RESULTS.get();
         final boolean outermost = results == null;
         if (outermost) {
-            results = new IdentityHashMap<>();
+            results = upFutures == null ? new IdentityHashMap<>(2) : new IdentityHashMap<>();
             CANCELLATION_STATUS_RESULTS.set(results);
         }
         try {
@@ -979,19 +813,23 @@ public class ContinuableFuture<T> implements Future<T> {
     // Keep ordinary dependency chains on the heap instead of the Java call stack. Subclass
     // boundaries still dispatch virtually, so custom cancellation and transparent wrappers retain
     // their behavior and share the invocation's identity memoization with this traversal.
-    private boolean traverseCancellation(final IdentityHashMap<ContinuableFuture<?>, Boolean> results, final boolean cancel,
-            final boolean mayInterruptIfRunning) {
-        if (results.containsKey(this)) {
-            return results.get(this);
+    private boolean traverseCancellation(final IdentityHashMap<Future<?>, Boolean> results, final boolean cancel, final boolean mayInterruptIfRunning) {
+        final Future<?> key = cancellationKey();
+        final Boolean known = results.get(key);
+
+        if (known != null) {
+            return known;
         }
 
         // Pre-order check avoids walking an uncancelled upstream chain when querying isAllCancelled().
-        results.put(this, true);
-        final boolean selfCancelled = cancel ? cancel(mayInterruptIfRunning) : isCancelled();
+        results.put(key, true);
+        final boolean selfCancelled = cancelOrCheckStage(cancel, mayInterruptIfRunning);
 
-        if (!cancel && !selfCancelled) {
-            results.put(this, false);
-            return false;
+        // A stage without upstream needs no frame. Skipping the frame also skips its DelayedFuture
+        // window step, which is safe only because a thenDelay stage always has upFutures.
+        if (upFutures == null || (!cancel && !selfCancelled)) {
+            results.put(key, selfCancelled);
+            return selfCancelled;
         }
 
         final ArrayDeque<CancellationFrame> pending = new ArrayDeque<>();
@@ -1002,28 +840,38 @@ public class ContinuableFuture<T> implements Future<T> {
             final List<ContinuableFuture<?>> upstream = current.future.upFutures;
 
             if ((cancel || current.cancelled) && upstream != null && current.nextIndex < upstream.size()) {
-                final ContinuableFuture<?> previous = upstream.get(current.nextIndex++);
+                final ContinuableFuture<?> previous = upstream.get(current.nextIndex++).cancellationSource();
+                final Future<?> previousKey = previous.cancellationKey();
+                final Boolean previousResult = results.get(previousKey);
 
-                if (results.containsKey(previous)) {
-                    current.cancelled &= results.get(previous);
+                if (previousResult != null) {
+                    current.cancelled = current.cancelled && previousResult;
                 } else if (previous.getClass() == ContinuableFuture.class) {
-                    results.put(previous, true);
-                    final boolean prevCancelled = cancel ? previous.cancel(mayInterruptIfRunning) : previous.isCancelled();
+                    results.put(previousKey, true);
+                    final boolean prevCancelled = previous.cancelOrCheckStage(cancel, mayInterruptIfRunning);
 
-                    if (!cancel && !prevCancelled) {
-                        results.put(previous, false);
-                        current.cancelled = false;
+                    // Same leaf shortcut as at the root: a thenDelay stage always has upFutures, so no
+                    // DelayedFuture window step is skipped by not pushing a frame here.
+                    if (previous.upFutures == null || (!cancel && !prevCancelled)) {
+                        results.put(previousKey, prevCancelled);
+                        current.cancelled &= prevCancelled;
                     } else {
                         pending.push(new CancellationFrame(previous, prevCancelled));
                     }
                 } else {
                     final boolean cancelled = cancel ? previous.cancelAll(mayInterruptIfRunning) : previous.isAllCancelled();
-                    results.put(previous, cancelled);
+                    results.put(previousKey, cancelled);
                     current.cancelled &= cancelled;
                 }
             } else {
                 final boolean cancelled = current.cancelled;
-                results.put(current.future, cancelled);
+
+                if (cancel && !cancelled && current.future.future instanceof DelayedFuture<?> delayed) {
+                    // A completed upstream cannot be cancelled, but its delay window can still be open.
+                    delayed.cancelWindowIfUpstreamCompleted();
+                }
+
+                results.put(current.future.cancellationKey(), cancelled);
                 pending.pop();
 
                 if (pending.isEmpty()) {
@@ -1033,6 +881,28 @@ public class ContinuableFuture<T> implements Future<T> {
                 pending.peek().cancelled &= cancelled;
             }
         }
+    }
+
+    private boolean cancelOrCheckStage(final boolean cancel, final boolean mayInterruptIfRunning) {
+        // Delays share the upstream task. Cancel it exactly once, then visit the window on the way back.
+        return future instanceof DelayedFuture<?> || (cancel ? cancel(mayInterruptIfRunning) : isCancelled());
+    }
+
+    private ContinuableFuture<?> cancellationSource() {
+        // Transparent views own no cancellation state. Keep subclass dispatch on the actual source.
+        return this instanceof LazyView<?> view ? view.task.source : this;
+    }
+
+    private Future<?> cancellationKey() {
+        // Two calls to wrap(task) give one task two wrappers. Only plain leaves can share a key:
+        // a subclass may override cancellation, and each dependent has its own upstream edges.
+        return upFutures == null && getClass() == ContinuableFuture.class ? future : this;
+    }
+
+    // Aggregate cancellation also sees raw tasks alongside their wrap(), map() and thenUse() views.
+    // A delayed stage has its own cancellation window, and custom subclasses keep their own dispatch.
+    static Future<?> cancellationKey(final Future<?> input) {
+        return input instanceof ContinuableFuture<?> cf ? cf.cancellationSource().cancellationKey() : input;
     }
 
     private static final class CancellationFrame {
@@ -1104,7 +974,7 @@ public class ContinuableFuture<T> implements Future<T> {
      */
     @Override
     public T get() throws InterruptedException, CancellationException, ExecutionException {
-        return future.get();
+        return readResult(future);
     }
 
     /**
@@ -1148,7 +1018,55 @@ public class ContinuableFuture<T> implements Future<T> {
             throws NullPointerException, InterruptedException, TimeoutException, CancellationException, ExecutionException {
         N.requireNonNull(unit, cs.unit);
 
-        return future.get(timeout, unit);
+        return readResult(future, timeout, unit);
+    }
+
+    static <V> V readResult(final Future<? extends V> input) throws InterruptedException, ExecutionException {
+        checkStoredFailure(input);
+
+        try {
+            return input.get();
+        } catch (final RuntimeException | Error e) {
+            // A pending task may have failed while get() was waiting, and formatting its cause may itself have failed.
+            checkStoredFailure(input);
+            throw e;
+        }
+    }
+
+    static <V> V readResult(final Future<? extends V> input, final long timeout, final TimeUnit unit)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        checkStoredFailure(input);
+
+        try {
+            return input.get(timeout, unit);
+        } catch (final RuntimeException | Error e) {
+            checkStoredFailure(input);
+            throw e;
+        }
+    }
+
+    // Arbitrary FutureTask subclasses may override get(), state() or exceptionNow().
+    static boolean hasStandardTaskAccess(final Future<?> input) {
+        return input.getClass() == FutureTask.class || input.getClass() == OwnedTask.class || input.getClass() == InternalUtil.TerminalTask.class;
+    }
+
+    // The JDK can invoke the cause's toString() while constructing ExecutionException. Never run
+    // such diagnostics when reading an already failed task, especially under an aggregate's lock.
+    // Preserve get() overrides, and let get() report genuine cancellation and interruption itself.
+    private static void checkStoredFailure(final Future<?> input) throws ExecutionException {
+        if (hasStandardTaskAccess(input) && input.state() == State.FAILED) {
+            throw new ExecutionException("Task failed", input.exceptionNow());
+        }
+
+        if (input.getClass() == CompletableFuture.class && input.state() == State.FAILED) {
+            // exceptionNow() also calls CompletionException.getCause(), which a subclass can override.
+            final Throwable error = ((CompletableFuture<?>) input).handle((value, failure) -> failure).join();
+
+            if (error != null && !(error instanceof CancellationException)) {
+                throw new ExecutionException("Future failed", Futures.completionCause(error));
+            }
+            // A concurrent obtrudeValue/obtrudeException changed the outcome. Read it normally.
+        }
     }
 
     /**
@@ -1255,15 +1173,11 @@ public class ContinuableFuture<T> implements Future<T> {
      * String result = future.getNow("Computing...");
      * System.out.println(result);   // Prints "Computing..." if not done
      *
-     * // Polling pattern
-     * while (true) {
-     *     String current = future.getNow(null);
-     *     if (current != null) {
-     *         System.out.println("Got result: " + current);
-     *         break;
-     *     }
+     * // Poll by state if null is a legitimate result.
+     * while (!future.isDone()) {
      *     Thread.sleep(100);
      * }
+     * System.out.println("Got result: " + future.get());
      * }</pre>
      *
      * @param defaultValue the value to return if the computation is not yet complete.
@@ -1623,56 +1537,114 @@ public class ContinuableFuture<T> implements Future<T> {
     public <U> ContinuableFuture<U> map(final Throwables.Function<? super T, ? extends U, ? extends Exception> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
-        return new ContinuableFuture<>(new Future<U>() {
-            @Override
-            public boolean cancel(final boolean mayInterruptIfRunning) {
-                return ContinuableFuture.this.cancel(mayInterruptIfRunning);
+        return new LazyView<>(new LazyTask<>(this, function), asyncExecutor);
+    }
+
+    // A map or executor switch adds no independent completion state. Keep the original future
+    // (including subclass overrides) and a persistent chain of functions, without retaining
+    // intermediate wrappers, executors or a zero-duration delay window.
+    private static final class LazyView<T> extends ContinuableFuture<T> {
+        private final LazyTask<T> task;
+
+        private LazyView(final LazyTask<T> task, final Executor executor) {
+            super(task, null, executor);
+            this.task = task;
+        }
+
+        @Override
+        public boolean cancelAll(final boolean mayInterruptIfRunning) {
+            return task.source.cancelAll(mayInterruptIfRunning);
+        }
+
+        @Override
+        public boolean isAllCancelled() {
+            return task.source.isAllCancelled();
+        }
+    }
+
+    private static final class LazyTask<T> implements Future<T> {
+        private final ContinuableFuture<?> source;
+        private final LazyTask<?> previous;
+        private final Throwables.Function<Object, ?, ?> function;
+        private final int depth;
+        private final boolean normalizeTimeout;
+
+        @SuppressWarnings("unchecked")
+        private LazyTask(final ContinuableFuture<?> input, final Throwables.Function<?, ?, ?> mapper) {
+            final LazyTask<?> prior = input instanceof LazyView<?> view ? view.task : null;
+            source = prior == null ? input : prior.source;
+            normalizeTimeout = mapper == null || (prior != null && prior.normalizeTimeout);
+
+            if (mapper == null) {
+                // thenUse changes the executor for later stages only.
+                previous = prior == null ? null : prior.previous;
+                function = prior == null ? null : prior.function;
+                depth = prior == null ? 0 : prior.depth;
+            } else {
+                previous = prior == null || prior.depth == 0 ? null : prior;
+                function = (Throwables.Function<Object, ?, ?>) mapper;
+                depth = previous == null ? 1 : previous.depth + 1;
             }
+        }
 
-            @Override
-            public boolean isCancelled() {
-                return ContinuableFuture.this.isCancelled();
-            }
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) {
+            return source.cancel(mayInterruptIfRunning);
+        }
 
-            @Override
-            public boolean isDone() {
-                return ContinuableFuture.this.isDone();
-            }
+        @Override
+        public boolean isCancelled() {
+            return source.isCancelled();
+        }
 
-            @Override
-            public U get() throws InterruptedException, ExecutionException {
-                final T ret = ContinuableFuture.this.get();
+        @Override
+        public boolean isDone() {
+            return source.isDone();
+        }
 
-                try {
-                    return function.apply(ret);
-                } catch (final Throwable e) {
-                    throw new ExecutionException(e);
+        @Override
+        public T get() throws InterruptedException, ExecutionException {
+            return apply(source.get());
+        }
+
+        @Override
+        public T get(final long timeout, final TimeUnit unit) throws InterruptedException, TimeoutException, ExecutionException {
+            N.requireNonNull(unit, cs.unit);
+
+            // Preserve thenUse's non-positive timeout handling for custom upstream futures.
+            return apply(normalizeTimeout ? source.get(Math.max(0L, unit.toNanos(timeout)), TimeUnit.NANOSECONDS) : source.get(timeout, unit));
+        }
+
+        @SuppressWarnings("unchecked")
+        private T apply(Object value) throws ExecutionException {
+            // map's signature ensures that each function consumes its predecessor's output.
+            // Replay in insertion order for each get without a stack frame per transformation.
+            try {
+                if (depth == 1) {
+                    value = function.apply(value);
+                } else if (depth == 2) {
+                    // Short chains apply the same functions in the same order without the steps array.
+                    value = function.apply(previous.function.apply(value));
+                } else if (depth == 3) {
+                    value = function.apply(previous.function.apply(previous.previous.function.apply(value)));
+                } else if (depth > 3) {
+                    final LazyTask<?>[] steps = new LazyTask<?>[depth];
+
+                    for (LazyTask<?> step = this; step != null; step = step.previous) {
+                        steps[step.depth - 1] = step;
+                    }
+
+                    for (final LazyTask<?> step : steps) {
+                        value = step.function.apply(value);
+                    }
                 }
-            }
 
-            @Override
-            public U get(final long timeout, final TimeUnit unit) throws InterruptedException, TimeoutException, ExecutionException {
-                N.requireNonNull(unit, cs.unit);
-
-                final T ret = ContinuableFuture.this.get(timeout, unit);
-
-                try {
-                    return function.apply(ret);
-                } catch (final Throwable e) {
-                    throw new ExecutionException(e);
-                }
+                return (T) value;
+            } catch (final Throwable e) {
+                // The cause-only constructor calls user-defined toString(), which can mask the mapper failure.
+                throw new ExecutionException("Mapping failed", e);
             }
-        }, null, asyncExecutor) {
-            @Override
-            public boolean cancelAll(final boolean mayInterruptIfRunning) {
-                return ContinuableFuture.this.cancelAll(mayInterruptIfRunning);
-            }
-
-            @Override
-            public boolean isAllCancelled() {
-                return ContinuableFuture.this.isAllCancelled();
-            }
-        };
+        }
     }
 
     /**
@@ -1683,7 +1655,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * completes when the action finishes executing. The action is only executed after
      * this future completes successfully. If this future fails or is cancelled, the action is not run and the
      * returned future's {@code get()} throws {@link ExecutionException} whose cause is this future's own failure
-     * (see the class-level "Failure shape": the original cause, never a nested {@code ExecutionException}) or its
+     * (see the class-level description of failure propagation) or its
      * {@link CancellationException}; use the {@code BiConsumer} overload to handle the failure instead.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1721,7 +1693,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * completes when the consumer finishes executing. The consumer receives the result
      * of this future if it completes successfully. If this future fails or is cancelled, the consumer is not run
      * and the returned future's {@code get()} throws {@link ExecutionException} whose cause is this future's own
-     * failure (never a nested {@code ExecutionException}) or its {@link CancellationException}.
+     * failure or its {@link CancellationException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1801,9 +1773,8 @@ public class ContinuableFuture<T> implements Future<T> {
      * <p>This method returns a new {@code ContinuableFuture} that completes
      * with the result of the callable. The callable is only executed after this future
      * completes successfully. If this future fails or is cancelled, the callable is not run and the returned
-     * future's {@code get()} throws {@link ExecutionException} whose cause is this future's own failure (never a
-     * nested {@code ExecutionException}) or its {@link CancellationException}; use the {@code BiFunction} overload
-     * to recover instead.
+     * future's {@code get()} throws {@link ExecutionException} whose cause is this future's failure or its
+     * {@link CancellationException}. Use the {@code BiFunction} overload to recover instead.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1840,8 +1811,8 @@ public class ContinuableFuture<T> implements Future<T> {
      * with the transformed result. This method is similar to {@link #map(Throwables.Function)}
      * but executes asynchronously in the configured executor rather than synchronously when
      * get() is called. If this future fails or is cancelled, the function is not run and the returned future's
-     * {@code get()} throws {@link ExecutionException} whose cause is this future's own failure (never a nested
-     * {@code ExecutionException}, however long the chain) or its {@link CancellationException}.
+     * {@code get()} throws {@link ExecutionException} whose cause is this future's failure or its
+     * {@link CancellationException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2784,7 +2755,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * that outcome, then releases the background relay still blocked on the other one.
      *
      * <p>{@link Futures#iterate(java.util.Collection, java.util.function.Function)} starts one relay task
-     * per input that is not a completed plain task; an "either" combinator consumes only the first outcome, so
+     * per input that needs a blocking wait. An "either" combinator consumes only the first outcome, so
      * without the explicit release the losing input would keep a relay thread parked until it completed on its
      * own.</p>
      *
@@ -3068,8 +3039,13 @@ public class ContinuableFuture<T> implements Future<T> {
             return false; // the common case - a leaf secondary - allocates nothing
         }
 
-        final IdentityHashMap<Throwable, Boolean> visited = new IdentityHashMap<>();
-        final ArrayDeque<Throwable> pending = new ArrayDeque<>();
+        for (final Throwable suppressed : direct) {
+            if (suppressed == target) {
+                return true;
+            }
+        }
+        final IdentityHashMap<Throwable, Boolean> visited = new IdentityHashMap<>(4);
+        final ArrayDeque<Throwable> pending = new ArrayDeque<>(direct.length);
         visited.put(start, Boolean.TRUE);
 
         for (final Throwable suppressed : direct) {
@@ -3118,17 +3094,14 @@ public class ContinuableFuture<T> implements Future<T> {
      * @throws RejectedExecutionException if the executor cannot accept the submitted task
      */
     private <R> ContinuableFuture<R> execute(final Callable<? extends R> command, final ContinuableFuture<?> other) throws RejectedExecutionException {
-        return execute(new FutureTask<>(command), other);
-    }
+        final OwnedTask<? extends R> futureTask = new OwnedTask<>(command);
+        futureTask.submitTo(asyncExecutor);
 
-    /**
-     * @throws RejectedExecutionException if the executor cannot accept the submitted task
-     */
-    private <R> ContinuableFuture<R> execute(final FutureTask<? extends R> futureTask, final ContinuableFuture<?> other) throws RejectedExecutionException {
-        asyncExecutor.execute(futureTask);
-
-        final List<ContinuableFuture<?>> upFutureList = other == null || other == this ? List.<ContinuableFuture<?>> of(this)
-                : List.<ContinuableFuture<?>> of(this, other);
+        // An asynchronous task holds its mappers until it runs. Retain only their cancellation targets
+        // afterwards, so a finished task cannot keep the functions or their captured data alive.
+        final ContinuableFuture<?> first = cancellationSource();
+        final ContinuableFuture<?> second = other == null ? null : other.cancellationSource();
+        final List<ContinuableFuture<?>> upFutureList = second == null || second == first ? List.of(first) : List.of(first, second);
         return new ContinuableFuture<>(futureTask, upFutureList, asyncExecutor);
     }
 
@@ -3141,14 +3114,18 @@ public class ContinuableFuture<T> implements Future<T> {
      * The delay window (the delay converted to nanoseconds) is shared by every accessor of the returned future and
      * begins when that future first <i>observes</i> upstream completion - inside {@code get()}, {@code isDone()} or
      * {@code cancel()}, in this method itself if this future is already done, or when a further {@code thenDelay}/
-     * {@code thenUse} stage is built on it while this future is done. A delayed future that is created and then left
-     * untouched does not count its window down in the background; its first {@code get()} waits the
-     * full delay. Concurrent callers wait independently on that same window, so one caller cannot prevent another
+     * {@code thenUse} stage is built on it while this future is done. If the upstream task is still pending
+     * at construction and nobody observes its completion until the first {@code get()}, that call starts the
+     * full delay. If it was already complete, time since construction counts toward the delay.
+     * Concurrent callers wait independently on that same window, so one caller cannot prevent another
      * caller from observing its own timeout. For {@link #get(long, TimeUnit)}, the timeout is a single budget
-     * covering both the upstream wait and the remaining delay.
+     * covering the upstream wait and all remaining delays. Adjacent delay windows remain distinct.
+     * A later window begins when the earlier window is observed to have elapsed, even when the two
+     * delays are separated by a lazy mapping or an executor change. Polling {@code isDone()} can start
+     * later windows without running lazy mappings. Each retrieval applies them in order as their inputs become available.
      *
      * <p><b>Cancellation.</b> The returned future is a stage of its own and follows the {@link Future} contract: after
-     * {@code cancel()} returns, {@code isDone()} is {@code true}. Cancelling it before this future completes cancels
+     * a successful cancellation, {@code isDone()} is {@code true}. Cancelling it before this future completes cancels
      * this future's task (the two share it) and bypasses the delay; cancelling it once this future has completed
      * but while the window is still open ends the window: {@code cancel()} returns {@code true}, the stage reports
      * {@code isCancelled()}, every getter parked in the window wakes up with {@link CancellationException}, and the
@@ -3178,7 +3155,9 @@ public class ContinuableFuture<T> implements Future<T> {
             return this;
         }
 
-        return with(asyncExecutor, delay, unit);
+        // The delayed task still reads this view so mappings and subclass getters are preserved.
+        // Its cancellation edge is traversed iteratively, including in mixed async and delayed chains.
+        return new ContinuableFuture<>(new DelayedFuture<>(this, delay, unit), List.of(cancellationSource()), asyncExecutor);
     }
 
     /**
@@ -3214,52 +3193,18 @@ public class ContinuableFuture<T> implements Future<T> {
     public ContinuableFuture<T> thenUse(final Executor executor) throws IllegalArgumentException {
         N.checkArgNotNull(executor, cs.executor);
 
-        return with(executor, 0, TimeUnit.MILLISECONDS);
+        // Observe completion so an upstream thenDelay can start its window immediately.
+        isDone();
+        // new LazyTask<>(view, null) would copy source, previous, function and depth and set
+        // normalizeTimeout, so a task that already normalizes is shared instead of copied.
+        if (this instanceof LazyView<T> view && view.task.normalizeTimeout) {
+            return new LazyView<>(view.task, executor);
+        }
+        return new LazyView<>(new LazyTask<>(this, null), executor);
     }
 
     /**
-     * Creates the stage behind {@link #thenDelay(long, TimeUnit)} and {@link #thenUse(Executor)}: a
-     * {@link DelayedFuture} over this future's task, with no upstream list of its own (its {@code cancelAll} and
-     * {@code isAllCancelled} delegate to this future, exactly like the {@link #map(Throwables.Function)} wrapper)
-     * and with {@code executor} as the executor of every later stage.
-     *
-     * @param executor the executor to use for subsequent operations; already validated by the caller.
-     * @param delay the delay before executing subsequent operations; {@code 0} for a pure executor switch.
-     * @param unit the time unit for the delay; already validated by the caller.
-     * @return a new ContinuableFuture with the specified configuration.
-     */
-    private ContinuableFuture<T> with(final Executor executor, final long delay, final TimeUnit unit) {
-        // executor and unit were validated by the public caller (thenDelay / thenUse).
-        // Delegate through `this` (like map()) so subclass overrides on ContinuableFuture are honored.
-        final DelayedFuture<T> delayed = new DelayedFuture<>(this, delay, unit);
-
-        return new ContinuableFuture<>(delayed, null, executor) {
-            @Override
-            public boolean cancelAll(final boolean mayInterruptIfRunning) {
-                // Delegate to the enclosing future (like map()): this wrapper's upFutures is null, so a super-call
-                // would silently sever cancellation from the upstream chain. Never route through this wrapper's
-                // own cancel(): that would cancel the shared upstream task a second time and report the second
-                // (failing) attempt as "could not cancel".
-                final boolean upstreamCancelled = ContinuableFuture.this.cancelAll(mayInterruptIfRunning);
-
-                if (!upstreamCancelled) {
-                    // The upstream traversal cannot reach this stage's own delay window; end it when the upstream
-                    // had already completed. The result stays false: a completed upstream stage was not cancelled.
-                    delayed.cancelWindowIfUpstreamCompleted();
-                }
-
-                return upstreamCancelled;
-            }
-
-            @Override
-            public boolean isAllCancelled() {
-                return ContinuableFuture.this.isAllCancelled();
-            }
-        };
-    }
-
-    /**
-     * The delegate of {@link #thenDelay(long, TimeUnit)} / {@link #thenUse(Executor)}: the upstream outcome, held
+     * The delegate of {@link #thenDelay(long, TimeUnit)}: the upstream outcome, held
      * back for a delay window that opens when this future first observes upstream completion.
      *
      * <p>The window has one terminal transition, {@code PENDING -> ELAPSED | CANCELLED}, claimed by a CAS so that a
@@ -3280,48 +3225,120 @@ public class ContinuableFuture<T> implements Future<T> {
         /** {@link #delayStartTimeInNanos} value while the window has not been opened yet. */
         private static final long NOT_STARTED = Long.MIN_VALUE;
 
-        private final Future<? extends T> future;
-        private final long delayInNanos;
-        private final AtomicLong delayStartTimeInNanos = new AtomicLong(NOT_STARTED);
-        private final AtomicInteger window = new AtomicInteger(WINDOW_PENDING);
-        private final CountDownLatch windowCancelled = new CountDownLatch(1);
+        private static final VarHandle START;
+        private static final VarHandle WINDOW;
+        private static final VarHandle CANCELLATION_LATCH;
 
-        DelayedFuture(final Future<? extends T> future, final long delay, final TimeUnit unit) {
+        static {
+            try {
+                final MethodHandles.Lookup lookup = MethodHandles.lookup();
+                START = lookup.findVarHandle(DelayedFuture.class, "delayStartTimeInNanos", long.class);
+                WINDOW = lookup.findVarHandle(DelayedFuture.class, "window", int.class);
+                CANCELLATION_LATCH = lookup.findVarHandle(DelayedFuture.class, "windowCancelled", CountDownLatch.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        private final ContinuableFuture<? extends T> future;
+        private final long delayInNanos;
+        private volatile long delayStartTimeInNanos = NOT_STARTED;
+        private volatile int window;
+        private volatile CountDownLatch windowCancelled;
+
+        // Keep independent windows, including any mappings between them. Only built-in views can be
+        // bypassed, since custom futures may override get(), cancellation or the status checks.
+        private final DelayedFuture<?> previous;
+        private final DelayedFuture<?> jump;
+        private final int depth;
+        private volatile DelayedFuture<?> firstPending;
+
+        DelayedFuture(final ContinuableFuture<? extends T> future, final long delay, final TimeUnit unit) {
             this.future = future;
             delayInNanos = unit.toNanos(delay);
 
-            if (future.isDone()) {
-                startDelayIfNeeded();
+            final ContinuableFuture<?> source = future.cancellationSource();
+            previous = source.getClass() == ContinuableFuture.class && source.future instanceof DelayedFuture<?> earlier ? earlier : null;
+            depth = previous == null ? 1 : previous.depth + 1;
+
+            // Merge two equal spans into a jump of length 2 * span + 1. This keeps
+            // construction constant-time and lookup logarithmic, without linking a
+            // shared prefix to any of its dependent branches.
+            final DelayedFuture<?> middle = previous == null ? null : previous.jump;
+            if (middle != null && middle.jump != null && previous.depth - middle.depth == middle.depth - middle.jump.depth) {
+                jump = middle.jump;
+            } else {
+                jump = previous;
             }
+
+            firstPending = this;
+
+            if (previous == null ? future.isDone() : previous.observeWindow() == WINDOW_ELAPSED) {
+                startDelayIfNeeded();
+            } else if (previous != null) {
+                firstPending = previous.firstPending;
+            }
+        }
+
+        // A target is at least depth one, so every stage we descend from has a jump.
+        private DelayedFuture<?> windowAt(final int targetDepth) {
+            DelayedFuture<?> current = this;
+
+            while (current.depth > targetDepth) {
+                current = current.jump.depth >= targetDepth ? current.jump : current.previous;
+            }
+
+            return current;
+        }
+
+        private DelayedFuture<?> firstWindow() {
+            final DelayedFuture<?> first = firstPending;
+            return first.previous == null ? first : windowAt(1);
+        }
+
+        private DelayedFuture<?>[] intermediateWindows() {
+            final DelayedFuture<?>[] windows = new DelayedFuture<?>[depth - 2];
+            DelayedFuture<?> current = previous;
+
+            for (int i = windows.length - 1; i >= 0; i--) {
+                windows[i] = current;
+                current = current.previous;
+            }
+
+            return windows;
         }
 
         @Override
         public boolean cancel(final boolean mayInterruptIfRunning) {
-            if (future.cancel(mayInterruptIfRunning)) {
-                return true; // The upstream accepted: this stage is cancelled through it and the window is bypassed.
+            final Future<?> source = firstWindow().future;
+
+            if (source.cancel(mayInterruptIfRunning)) {
+                return true;
             }
 
-            if (!future.isDone() || future.isCancelled()) {
-                // Either the upstream is still running and refuses cancellation (this stage's getters are blocked
-                // inside it, so there is nothing of our own to end), or it was already cancelled.
+            if (!source.isDone() || source.isCancelled() || window != WINDOW_PENDING) {
                 return false;
             }
 
-            // The upstream completed, so the only pending work is this stage's own delay window. Future contract:
-            // once cancel() returns, isDone() must be true - so the window is ended rather than left to elapse.
-            startDelayIfNeeded();
+            // Cancelling any shared upstream window also cancels all dependent views.
+            // Windows before the hint have elapsed and cannot be cancelled.
+            DelayedFuture<?> stage = firstPending;
+            while (true) {
+                stage.startDelayIfNeeded();
 
-            return cancelWindow();
+                if (stage.cancelWindow()) {
+                    return true;
+                }
+                if (stage == this || stage.window == WINDOW_CANCELLED) {
+                    return false;
+                }
+
+                stage = windowAt(stage.depth + 1);
+            }
         }
 
-        /**
-         * Ends an open window on behalf of {@link ContinuableFuture#cancelAll(boolean)}, which has already dealt with
-         * the upstream itself (so this must not call {@code future.cancel} again).
-         */
+        // cancelAll has already visited the upstream task and must never cancel it twice.
         void cancelWindowIfUpstreamCompleted() {
-            // Not guarded by future.isCancelled(): for a cancelled upstream the CAS below is harmless (the stage
-            // already reports cancelled through the upstream), and skipping that query keeps cancelAll from
-            // touching the upstream more often than the traversal itself does.
             if (future.isDone()) {
                 startDelayIfNeeded();
                 cancelWindow();
@@ -3329,212 +3346,237 @@ public class ContinuableFuture<T> implements Future<T> {
         }
 
         private boolean cancelWindow() {
-            settleWindowIfElapsed();
+            if (observeElapsed() == WINDOW_PENDING && WINDOW.compareAndSet(this, WINDOW_PENDING, WINDOW_CANCELLED)) {
+                final CountDownLatch latch = windowCancelled;
+                if (latch != null) {
+                    latch.countDown();
+                }
 
-            if (window.compareAndSet(WINDOW_PENDING, WINDOW_CANCELLED)) {
-                windowCancelled.countDown();
                 return true;
             }
 
             return false;
         }
 
-        /**
-         * Claims the {@code ELAPSED} state once the window has run out.
-         *
-         * @return {@code true} if the window is over (elapsed), {@code false} while it is pending or once cancelled
-         */
-        private boolean settleWindowIfElapsed() {
-            if (window.get() == WINDOW_PENDING && Math.max(0L, System.nanoTime() - delayStartTimeInNanos.get()) >= delayInNanos) {
-                window.compareAndSet(WINDOW_PENDING, WINDOW_ELAPSED);
+        private int observeElapsed() {
+            if (window == WINDOW_PENDING && Math.max(0L, System.nanoTime() - delayStartTimeInNanos) >= delayInNanos) {
+                WINDOW.compareAndSet(this, WINDOW_PENDING, WINDOW_ELAPSED);
             }
 
-            return window.get() == WINDOW_ELAPSED;
+            return window;
         }
 
         @Override
         public boolean isCancelled() {
-            return future.isCancelled() || window.get() == WINDOW_CANCELLED;
+            DelayedFuture<?> stage = this;
+            while (stage.window != WINDOW_CANCELLED) {
+                if (stage.previous == null) {
+                    return stage.future.isCancelled();
+                }
+
+                stage = stage.previous;
+            }
+
+            return true;
         }
 
         @Override
         public boolean isDone() {
-            if (future.isCancelled() || window.get() == WINDOW_CANCELLED) {
-                return true;
+            return window != WINDOW_PENDING || observeWindow() != WINDOW_PENDING;
+        }
+
+        // Repeated probes usually stop at the same pending task or window. Every preceding window
+        // has already elapsed. A racing caller may leave an older hint, which is safe to revisit.
+        private int observeWindow() {
+            final DelayedFuture<?> first = firstPending;
+            if (first.previous == null) {
+                if (first.future.isCancelled()) {
+                    return WINDOW_CANCELLED;
+                }
+                if (!first.future.isDone()) {
+                    return WINDOW_PENDING;
+                }
             }
 
-            // The delay stage is not complete until the post-completion delay has elapsed.
-            // Returning future.isDone() alone would make get()/getNow() block while isDone()
-            // was already true, which violates the Future contract.
-            if (!future.isDone()) {
-                return false;
+            first.startDelayIfNeeded();
+            int state = first.observeElapsed();
+
+            // A poll typically opens just one new window. Copying every remaining
+            // stage here would allocate quadratically as the windows elapse.
+            DelayedFuture<?> stage = first;
+            while (state == WINDOW_ELAPSED && stage != this) {
+                stage = windowAt(stage.depth + 1);
+                stage.startDelayIfNeeded();
+                state = stage.observeElapsed();
+                firstPending = stage;
             }
 
-            startDelayIfNeeded();
-            settleWindowIfElapsed();
-
-            // One read: a cancel() that claims the window between the checks above and here still counts as done.
-            return window.get() != WINDOW_PENDING;
+            return state;
         }
 
         @Override
         public T get() throws InterruptedException, ExecutionException {
-            // Check an already-cancelled window before calling future.get() so lazy upstream wrappers
-            // (such as map()) do not execute their callback after this delayed stage was cancelled.
-            throwIfWindowCancelled();
-
-            T result = null;
-            ExecutionException executionException = null;
-            RuntimeException runtimeException = null;
-            Error error = null;
-
             try {
-                result = future.get();
-            } catch (final CancellationException e) {
-                // A getter already waiting upstream must also bypass the delay on cancellation.
-                throw e;
-            } catch (final ExecutionException e) {
-                executionException = e;
-            } catch (final RuntimeException e) {
-                runtimeException = e;
-            } catch (final Error e) {
-                error = e;
+                return getAfterDelay(-1);
+            } catch (final TimeoutException impossible) {
+                throw new AssertionError(impossible);
             }
-
-            startDelayIfNeeded();
-            awaitWindow();
-            throwIfWindowCancelled();
-
-            if (executionException != null) {
-                throw executionException;
-            } else if (runtimeException != null) {
-                throw runtimeException;
-            } else if (error != null) {
-                throw error;
-            }
-
-            return result;
         }
 
         @Override
         public T get(final long timeout, final TimeUnit unit) throws InterruptedException, TimeoutException, ExecutionException {
             N.requireNonNull(unit, cs.unit);
-            throwIfWindowCancelled();
+            return getAfterDelay(Math.max(0L, unit.toNanos(timeout)));
+        }
 
-            final long timeoutNanos = unit.toNanos(timeout);
-            final long startNanos = System.nanoTime();
-            T result = null;
-            ExecutionException executionException = null;
-            RuntimeException runtimeException = null;
-            Error error = null;
+        /**
+         * @param budget the total wait budget in nanoseconds, or a negative number for an untimed wait
+         * @return the result after applying each mapping at the appropriate point between delays
+         * @throws InterruptedException if this caller is interrupted while waiting
+         * @throws TimeoutException if the wait budget is exhausted
+         * @throws ExecutionException if the original computation or a mapping failed
+         * @throws CancellationException if any stage was cancelled
+         */
+        @SuppressWarnings("unchecked")
+        private T getAfterDelay(final long budget) throws InterruptedException, TimeoutException, ExecutionException {
+            final long started = budget < 0 ? 0 : System.nanoTime();
 
-            try {
-                // Future.get permits non-positive timeouts. Normalize them to zero so broken
-                // implementations do not reject a negative value before checking completion.
-                result = future.get(Math.max(0L, timeoutNanos), TimeUnit.NANOSECONDS);
-            } catch (final CancellationException e) {
-                // A getter already waiting upstream must also bypass the delay on cancellation.
+            // A cancelled window must prevent execution of even the earliest lazy mapper.
+            DelayedFuture<?> first = this;
+            boolean readDirectly = true;
+            for (DelayedFuture<?> stage = this; stage != null; stage = stage.previous) {
+                first = stage;
+                if (stage.window != WINDOW_ELAPSED) {
+                    stage.throwIfWindowCancelled();
+                    readDirectly = false;
+                } else if (stage.previous != null && stage.future instanceof LazyView<?>) {
+                    readDirectly = false;
+                }
+            }
+
+            // Elapsed windows are permanent. Without an intervening lazy view the
+            // original read already produces the final result, even on a repeated get.
+            if (readDirectly) {
+                return (T) (budget < 0 ? first.future.get() : first.future.get(remaining(started, budget), TimeUnit.NANOSECONDS));
+            }
+
+            Object value = null;
+            Throwable failure = null;
+            DelayedFuture<?>[] intermediate = null;
+            int pendingIndex = 1;
+            for (int i = 0; i < depth; i++) {
+                final DelayedFuture<?> stage;
+                if (i == 0) {
+                    stage = first;
+                } else if (i == depth - 1) {
+                    stage = this;
+                } else {
+                    // Preserve linear replay for successful gets. A timeout upstream
+                    // or in the first window needs no snapshot of later stages.
+                    if (intermediate == null) {
+                        intermediate = intermediateWindows();
+                    }
+                    stage = intermediate[i - 1];
+                }
+
+                if (failure == null) {
+                    try {
+                        if (i == 0) {
+                            value = budget < 0 ? stage.future.get() : stage.future.get(remaining(started, budget), TimeUnit.NANOSECONDS);
+                        } else if (stage.future instanceof LazyView<?> view) {
+                            // Re-check cancellation before invoking a downstream lazy mapper in case this
+                            // stage, the first still-pending downstream stage, or the terminal stage was
+                            // cancelled while an earlier stage ran. Monotonic pendingIndex keeps work O(depth).
+                            stage.throwIfWindowCancelled();
+                            if (pendingIndex < i) {
+                                pendingIndex = i;
+                            }
+                            while (pendingIndex < depth) {
+                                final DelayedFuture<?> candidate = pendingIndex == depth - 1 ? this : intermediate[pendingIndex - 1];
+                                if (candidate.window != WINDOW_ELAPSED) {
+                                    candidate.throwIfWindowCancelled();
+                                    break;
+                                }
+                                pendingIndex++;
+                            }
+                            throwIfWindowCancelled();
+                            // The previous window supplied the mapper's input. Calling get() here would replay the prefix.
+                            value = view.task.apply(value);
+                        }
+                    } catch (final CancellationException e) {
+                        throw e;
+                    } catch (final ExecutionException | RuntimeException | Error e) {
+                        failure = e;
+                    }
+                }
+
+                // Failures observe the same delays as successes. Every window shares this caller's single budget.
+                stage.startDelayIfNeeded();
+                stage.awaitWindow(started, budget);
+            }
+
+            if (failure instanceof ExecutionException e) {
                 throw e;
-            } catch (final ExecutionException e) {
-                executionException = e;
-            } catch (final RuntimeException e) {
-                runtimeException = e;
-            } catch (final Error e) {
-                error = e;
+            } else if (failure instanceof RuntimeException e) {
+                throw e;
+            } else if (failure instanceof Error e) {
+                throw e;
             }
 
-            startDelayIfNeeded();
+            return (T) value;
+        }
 
-            // Clamp elapsed deltas at >= 0 so slight cross-core nanoTime skew never overflows
-            // `timeoutNanos - elapsedNanos` when `timeoutNanos == Long.MAX_VALUE`.
-            final long elapsedNanos = Math.max(0L, System.nanoTime() - startNanos);
-            final long remainingNanos = timeoutNanos <= 0 ? 0L : Math.max(0L, timeoutNanos - elapsedNanos);
-            awaitWindow(remainingNanos);
-            throwIfWindowCancelled();
-
-            if (window.get() != WINDOW_ELAPSED) {
-                // The timeout budget was exhausted by the upstream wait and/or only part of
-                // the post-completion delay. The value must not become visible early.
-                throw new TimeoutException("Timeout after delay");
-            }
-
-            if (executionException != null) {
-                throw executionException;
-            } else if (runtimeException != null) {
-                throw runtimeException;
-            } else if (error != null) {
-                throw error;
-            }
-
-            return result;
+        private static long remaining(final long started, final long budget) {
+            return Math.max(0L, budget - Math.max(0L, System.nanoTime() - started));
         }
 
         private void startDelayIfNeeded() {
-            if (delayStartTimeInNanos.get() == NOT_STARTED) {
-                long now = System.nanoTime();
-                if (now == NOT_STARTED) {
-                    now++; // Avoid colliding with the NOT_STARTED sentinel.
-                }
-                delayStartTimeInNanos.compareAndSet(NOT_STARTED, now);
+            if (delayStartTimeInNanos == NOT_STARTED) {
+                final long now = System.nanoTime();
+                START.compareAndSet(this, NOT_STARTED, now == NOT_STARTED ? now + 1 : now);
             }
         }
 
         private void throwIfWindowCancelled() {
-            if (window.get() == WINDOW_CANCELLED) {
+            if (window == WINDOW_CANCELLED) {
                 throw new CancellationException("Cancelled while waiting for the delay to elapse");
             }
         }
 
         /**
-         * Waits until the window is settled (elapsed or cancelled).
-         *
-         * @throws InterruptedException if the calling thread is interrupted while waiting for the remaining delay
+         * @param started the start time of the caller's timed wait in nanoseconds
+         * @param budget the caller's total wait budget in nanoseconds, negative for an untimed wait
+         * @throws InterruptedException if the caller is interrupted while waiting
+         * @throws TimeoutException if this window remains open when the caller's budget expires
+         * @throws CancellationException if this window was cancelled
          */
-        private void awaitWindow() throws InterruptedException {
-            while (window.get() == WINDOW_PENDING) {
-                final long elapsedDelayNanos = Math.max(0L, System.nanoTime() - delayStartTimeInNanos.get());
-                final long remainingDelayNanos = delayInNanos - elapsedDelayNanos;
-
-                if (remainingDelayNanos <= 0) {
-                    window.compareAndSet(WINDOW_PENDING, WINDOW_ELAPSED);
-                    return;
+        private void awaitWindow(final long started, final long budget) throws InterruptedException, TimeoutException {
+            while (window == WINDOW_PENDING) {
+                final long delay = delayInNanos - Math.max(0L, System.nanoTime() - delayStartTimeInNanos);
+                if (delay <= 0) {
+                    WINDOW.compareAndSet(this, WINDOW_PENDING, WINDOW_ELAPSED);
+                    break;
                 }
 
-                windowCancelled.await(remainingDelayNanos, TimeUnit.NANOSECONDS);
+                final long nanos = budget < 0 ? delay : Math.min(delay, remaining(started, budget));
+                if (nanos == 0) {
+                    if (observeElapsed() == WINDOW_PENDING) {
+                        throw new TimeoutException("Timeout after delay");
+                    }
+                    break;
+                }
+
+                final CountDownLatch latch = windowCancelled;
+                if (latch == null) {
+                    // Install the latch only when a getter must park. Recheck the state before awaiting
+                    // so a cancellation that raced with installation cannot strand the getter.
+                    CANCELLATION_LATCH.compareAndSet(this, null, new CountDownLatch(1));
+                } else if (window == WINDOW_PENDING) {
+                    latch.await(nanos, TimeUnit.NANOSECONDS);
+                }
             }
-        }
 
-        /**
-         * Waits until the window is settled (elapsed or cancelled) or {@code maxWaitNanos} have passed, whichever
-         * comes first.
-         *
-         * @param maxWaitNanos the caller's non-negative remaining budget
-         * @throws InterruptedException if the calling thread is interrupted while waiting for the remaining delay
-         */
-        private void awaitWindow(final long maxWaitNanos) throws InterruptedException {
-            final long waitStartTimeInNanos = System.nanoTime();
-
-            while (window.get() == WINDOW_PENDING) {
-                final long elapsedDelayNanos = Math.max(0L, System.nanoTime() - delayStartTimeInNanos.get());
-                final long remainingDelayNanos = delayInNanos - elapsedDelayNanos;
-
-                if (remainingDelayNanos <= 0) {
-                    window.compareAndSet(WINDOW_PENDING, WINDOW_ELAPSED);
-                    return;
-                }
-
-                final long elapsedWaitNanos = Math.max(0L, System.nanoTime() - waitStartTimeInNanos);
-                final long remainingWaitNanos = maxWaitNanos - elapsedWaitNanos;
-
-                if (remainingWaitNanos <= 0) {
-                    return;
-                }
-
-                // Each caller waits independently and never on this object's monitor: holding it while waiting
-                // would let an untimed get() prevent another caller's timed get() from observing its own timeout.
-                // The latch, not a sleep, is what lets cancel() wake every parked getter at once.
-                windowCancelled.await(Math.min(remainingDelayNanos, remainingWaitNanos), TimeUnit.NANOSECONDS);
-            }
+            throwIfWindowCancelled();
         }
     }
 
@@ -3587,8 +3629,9 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * <p><b>Exception Handling:</b>
      * <ul>
-     *   <li><b>InterruptedException:</b> Wrapped in CompletionException</li>
-     *   <li><b>ExecutionException:</b> Its original cause is propagated without retaining the intermediate wrapper</li>
+     *   <li>{@link InterruptedException} restores the retrieval thread's interrupt flag and becomes the cause of a
+     *       {@link CompletionException}.</li>
+     *   <li>An {@link ExecutionException} contributes its cause, or the exception itself if the cause is absent or inaccessible.</li>
      *   <li><b>CancellationException:</b> <i>Not</i> propagated as cancellation. Cancelling this
      *       {@code ContinuableFuture} makes the returned {@code CompletableFuture} complete exceptionally with the
      *       {@code CancellationException} as the <i>cause</i>: {@code isCancelled()} stays {@code false} while
@@ -3690,8 +3733,9 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * <p><b>Exception Handling:</b>
      * <ul>
-     *   <li><b>InterruptedException:</b> Wrapped in CompletionException</li>
-     *   <li><b>ExecutionException:</b> Its original cause is propagated without retaining the intermediate wrapper</li>
+     *   <li>{@link InterruptedException} restores the retrieval thread's interrupt flag and becomes the cause of a
+     *       {@link CompletionException}.</li>
+     *   <li>An {@link ExecutionException} contributes its cause, or the exception itself if the cause is absent or inaccessible.</li>
      *   <li><b>CancellationException:</b> <i>Not</i> propagated as cancellation. Cancelling this
      *       {@code ContinuableFuture} makes the returned {@code CompletableFuture} complete exceptionally with the
      *       {@code CancellationException} as the <i>cause</i>: {@code isCancelled()} stays {@code false} while
@@ -3752,10 +3796,10 @@ public class ContinuableFuture<T> implements Future<T> {
             return get();
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new CompletionException(e);
+            throw new CompletionException("Interrupted while waiting for a result", e);
         } catch (final ExecutionException e) {
-            final Throwable cause = e.getCause();
-            throw new CompletionException(cause == null ? e : cause);
+            final Throwable cause = Futures.wrapperCause(e);
+            throw new CompletionException("Future failed", cause == null ? e : cause);
         }
     }
 }

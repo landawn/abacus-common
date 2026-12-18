@@ -2,18 +2,22 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.RejectedExecutionHandler;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -26,6 +30,45 @@ import com.landawn.abacus.TestBase;
 @Tag("unit")
 @Isolated
 class FuturesRelaySubmissionTest extends TestBase {
+    @Test
+    void newlyCreatedRelayWorkersDoNotInheritRequestState() throws Exception {
+        final Field field = Futures.class.getDeclaredField("RELAY_EXECUTOR");
+        field.setAccessible(true);
+        final ThreadPoolExecutor executor = (ThreadPoolExecutor) field.get(null);
+        final InheritableThreadLocal<String> request = new InheritableThreadLocal<>();
+        request.set("first caller");
+        try {
+            // Ask the real factory for a fresh worker. Dispatching to the pool could reuse an idle thread.
+            final FutureTask<String> observed = new FutureTask<>(request::get);
+            final Thread worker = executor.getThreadFactory().newThread(observed);
+            assertTrue(worker.isDaemon());
+            assertTrue(worker.getName().startsWith("abacus-futures-relay-"));
+            worker.start();
+            assertNull(observed.get(5, TimeUnit.SECONDS));
+        } finally {
+            request.remove();
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void wrappedCompletionPreservesNestedFailuresAndCancellation() throws Exception {
+        final CompletableFuture<String> pending = new CompletableFuture<>();
+        final ContinuableFuture<String> wrapped = ContinuableFuture.wrap(pending);
+        final ObjIterator<Result<String, Exception>> iterator = Futures.iterate(List.of(wrapped), result -> result);
+        final ContinuableFuture<String> aggregate = Futures.anyOf(wrapped);
+        assertThrows(TimeoutException.class, () -> aggregate.get(1, TimeUnit.MILLISECONDS));
+        final ExecutionException nested = new ExecutionException(new IllegalStateException("nested"));
+        pending.completeExceptionally(nested);
+        assertSame(nested, iterator.next().getException());
+        assertSame(nested, assertThrows(ExecutionException.class, aggregate::get).getCause());
+
+        final CompletableFuture<String> cancelled = new CompletableFuture<>();
+        final ObjIterator<Result<String, Exception>> cancelledResults = Futures.iterate(List.of(ContinuableFuture.wrap(cancelled)), result -> result);
+        cancelled.cancel(false);
+        assertTrue(cancelledResults.next().getException() instanceof java.util.concurrent.CancellationException);
+    }
+
     @Test
     @Timeout(20)
     void rejectedRelaySubmissionPropagatesAndAllowsRetry() throws Exception {
@@ -85,6 +128,18 @@ class FuturesRelaySubmissionTest extends TestBase {
                     }
                     throw (RuntimeException) failure;
                 });
+
+                // A pending exact CompletableFuture is observable without a relay, even through a plain wrapper.
+                final CompletableFuture<String> pending = new CompletableFuture<>();
+                final ContinuableFuture<String> wrapped = ContinuableFuture.wrap(pending);
+                final ObjIterator<String> iterator = Futures.iterate(wrapped);
+                final ContinuableFuture<String> aggregate = Futures.anyOf(wrapped);
+                assertThrows(TimeoutException.class, () -> aggregate.get(1, TimeUnit.MILLISECONDS));
+                assertFalse(pending.isCancelled());
+                pending.complete("ready");
+                assertEquals("ready", iterator.next());
+                assertFalse(iterator.hasNext());
+                assertEquals("ready", aggregate.get(2, TimeUnit.SECONDS));
 
                 // A done FutureTask SUBCLASS is observed through a relay (a completed plain task or
                 // ContinuableFuture.completed(..) would be read inline and never touch the relay pool).

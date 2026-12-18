@@ -48,7 +48,7 @@ import com.landawn.abacus.util.u.OptionalInt;
  * single-index families, an empty {@link BitSet} from {@code allOf}. With valid search arguments, a {@code null}
  * source produces an empty result. Empty inputs and out-of-range starts do not always mean a miss:
  * an empty pattern can match an empty input or the end of an input, and start indices are handled as described below.
- * Object elements are compared with {@link N#equals(Object, Object)}, so
+ * Object elements are compared with {@link N#equals(Object, Object) N.equals}, so
  * {@code null} elements compare correctly; {@code float}/{@code double} elements are compared with
  * {@link Float#compare(float, float)} / {@link Double#compare(double, double)}, so {@code NaN} matches itself and
  * {@code -0.0} does <i>not</i> match {@code 0.0}. The tolerance overloads are the exception: they match by
@@ -78,30 +78,34 @@ import com.landawn.abacus.util.u.OptionalInt;
  * {@link ArithmeticException} when a match is found past element {@code Integer.MAX_VALUE}, because the index is
  * counted as a {@code long} and then narrowed exactly.
  *
- * <p><b>Cost.</b> Element and predicate searches are O(n) and allocate nothing beyond the result.
- * Subarray and sublist searches scan candidate positions with early termination on the first
- * mismatch. The primitive-array {@code ofSubArray}/{@code lastOfSubArray} searches keep that allocation-free scan for
- * ordinary inputs, but once a pattern of at least 16 elements has spent {@code max(64, 4 * searched length)}
- * comparisons on rejected candidates (a candidate rejected at its first element is not counted, except in the
- * {@code boolean} overloads), the rest of the search runs Knuth-Morris-Pratt: O(n + m) in total, allocating
- * an {@code int[]} failure table of the pattern length. Object-array and list searches keep the plain scan - O(n*m)
- * worst case, with no pattern preprocessing - because their {@code equals} calls keep their original order and count,
- * so there a long, highly self-similar pattern really does cost that.
+ * <p><b>Cost.</b> Element and predicate searches take O(n) time. Value searches compare a
+ * {@link Collections#nCopies(int, Object)} list at most once and each eligible {@link Multiset}
+ * entry at most once, including through {@link ImmutableCollection#wrap(Collection)}.
+ * Predicate searches test every eligible occurrence in iteration order. Extra space beyond the
+ * result is constant, except that {@code allOf} tracks the disjoint matching runs of a multiset
+ * until it has verified that all their indices fit in an {@code int}.
+ *
+ * <p>Primitive subarray searches take O(n + m) time. A direct scan handles ordinary inputs.
+ * Long patterns with many partial matches can switch to Knuth-Morris-Pratt, using an {@code int[]}
+ * failure table of the pattern length. Searches with at most four candidates left finish directly.
+ * Object arrays and lists retain left-to-right comparisons within each candidate, including
+ * in backward searches. Their worst-case time is O(n * m).
  * For collection searches (when {@code size() < Integer.MAX_VALUE}), {@code allOf} takes an indexed path on any
  * {@link RandomAccess} list, whereas {@code of} and {@code last} take the indexed path on known array-backed lists
  * ({@code ArrayList}, {@code Arrays.asList}, {@code List.of}) and position {@link List#listIterator(int)} on other
  * lists ({@code last} prefers {@code descendingIterator()} on a list that is also a {@link java.util.Deque}, such as
- * {@code LinkedList}); on non-list collections, {@code of} and {@code allOf} walk the iterator, while {@code last} uses reverse
+ * {@code LinkedList}). On other non-list collections, {@code of} and {@code allOf} walk the iterator, while {@code last} uses reverse
  * traversal for deques, navigable sets, non-list sequenced collections, and collections exposing a public
  * {@code descendingIterator()}, or scans forward tracking the last match in O(1) extra space when no reverse iterator
- * is available (or when {@code size() == Integer.MAX_VALUE}). A sublist search takes the indexed
- * path when the searched list is {@code RandomAccess} (copying only the
- * matched slice of a pattern that is not {@code RandomAccess}, O(m) extra space); on a non-{@code RandomAccess}
- * searched list, a single-element ({@code sizeToMatch == 1}) search walks {@code ListIterator} directly in O(1) extra
- * space, and longer patterns copy the searched region and the pattern to arrays first, costing O(n) extra space.
+ * is available (or when {@code size() == Integer.MAX_VALUE}).
  *
- * <p>All methods are static. Array and collection contents are left unchanged; iterator searches consume input elements. Concurrent modification of an input is the
- * caller's problem, as usual.
+ * <p>Sublist searches access a {@link RandomAccess} source by index. A sequential source
+ * is traversed once in the search direction, using O(1) extra space for single-element
+ * patterns or an O(m) sliding window for longer patterns. When a pattern needs copying,
+ * only the requested slice is copied.
+ *
+ * <p>Array and collection contents are left unchanged. Iterator searches consume elements.
+ * Do not modify the inputs during a search.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -138,7 +142,7 @@ import com.landawn.abacus.util.u.OptionalInt;
  * }</pre>
  *
  * <p><b>The same operation exists in three places, with two "not found" conventions.</b> {@code Index.of} /
- * {@code Index.last} return an empty {@link OptionalInt}; {@link N#indexOf} / {@link N#lastIndexOf} (arrays and
+ * {@code Index.last} return an empty {@link OptionalInt}; {@link N#indexOf N.indexOf} / {@link N#lastIndexOf N.lastIndexOf} (arrays and
  * collections) and {@link Strings#indexOf(String, String)} / {@link Strings#lastIndexOf(String, String)} return a
  * primitive {@code int} using {@code -1}. Reach for this class when the {@code OptionalInt} ergonomics help, and for
  * {@code N}/{@code Strings} when a bare {@code int} is what the surrounding code wants. Note that {@code of} reads
@@ -146,8 +150,8 @@ import com.landawn.abacus.util.u.OptionalInt;
  *
  * @see OptionalInt
  * @see BitSet
- * @see N#indexOf
- * @see N#lastIndexOf
+ * @see N#indexOf N.indexOf
+ * @see N#lastIndexOf N.lastIndexOf
  * @see Strings#indexOf(String, String)
  * @see Strings#lastIndexOf(String, String)
  * @see String#indexOf(String)
@@ -571,7 +575,7 @@ public final class Index {
      * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
      *                                  {@code null}, empty, or {@code fromIndex >= source.length})
      * @see #of(float[], float, int)
-     * @see N#indexOf(float[], float, int, float)
+     * @see N#indexOf(float[], float, int, float) N.indexOf(float[], float, int, float)
      */
     public static OptionalInt of(final float[] source, final float valueToFind, final int fromIndex, final float tolerance) throws IllegalArgumentException {
         return toOptionalInt(N.indexOf(source, valueToFind, fromIndex, tolerance));
@@ -668,7 +672,7 @@ public final class Index {
      * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
      *                                  {@code null}, empty, or {@code fromIndex >= source.length})
      * @see #of(double[], double, int)
-     * @see N#indexOf(double[], double, int, double)
+     * @see N#indexOf(double[], double, int, double) N.indexOf(double[], double, int, double)
      */
     public static OptionalInt of(final double[] source, final double valueToFind, final int fromIndex, final double tolerance) throws IllegalArgumentException {
         return toOptionalInt(N.indexOf(source, valueToFind, fromIndex, tolerance));
@@ -678,7 +682,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the array.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given object array
-     * using {@link N#equals(Object, Object)} for null-safe comparison. {@code null} values are handled correctly - a {@code null}
+     * using {@link N#equals(Object, Object) N.equals} for null-safe comparison. {@code null} values are handled correctly - a {@code null}
      * {@code valueToFind} will match the first {@code null} element in the array.
      *
      * <p><b>Usage Examples:</b></p>
@@ -702,7 +706,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the array, starting from the specified index.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given object array,
-     * beginning at the specified {@code fromIndex}. Uses {@link N#equals(Object, Object)} for null-safe comparison.
+     * beginning at the specified {@code fromIndex}. Uses {@link N#equals(Object, Object) N.equals} for null-safe comparison.
      * Negative {@code fromIndex} values are treated as 0.
      *
      * <p><b>Usage Examples:</b></p>
@@ -729,7 +733,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the collection.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given collection
-     * using {@link N#equals(Object, Object)} for null-safe comparison. The index represents the position in iteration order.
+     * using {@link N#equals(Object, Object) N.equals} for null-safe comparison. The index represents the position in iteration order.
      * {@code null} values are handled correctly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -756,7 +760,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the collection, starting from the specified index.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given collection,
-     * beginning at the specified {@code fromIndex}. Uses {@link N#equals(Object, Object)} for null-safe comparison.
+     * beginning at the specified {@code fromIndex}. Uses {@link N#equals(Object, Object) N.equals} for null-safe comparison.
      * Negative {@code fromIndex} values are treated as 0. The index represents the position in iteration order.
      *
      * <p><b>Usage Examples:</b></p>
@@ -774,8 +778,6 @@ public final class Index {
      * @see #of(Collection, Object)
      */
     public static OptionalInt of(final Collection<?> source, final Object valueToFind, final int fromIndex) throws ArithmeticException {
-        // Review 2026-11-28: delegates again (r162) - N.indexOf already counts the index as a long and throws
-        // ArithmeticException past Integer.MAX_VALUE, so a private copy of its loop is not needed.
         return toOptionalInt(N.indexOf(source, valueToFind, fromIndex));
     }
 
@@ -783,8 +785,8 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the iterator.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} by iterating through the iterator
-     * and using {@link N#equals(Object, Object)} for null-safe comparison. The iterator will be consumed up to and including the matching element.
-     * Note that the iterator cannot be reset, so this operation is destructive.
+     * and using {@link N#equals(Object, Object) N.equals} for null-safe comparison. The iterator will be consumed up to and including the matching element.
+     * A miss exhausts the iterator. This method never rewinds it.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -809,8 +811,8 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the iterator, starting from the specified index.
      * <p>
      * This method skips the first {@code fromIndex} elements, then searches for {@code valueToFind} using
-     * {@link N#equals(Object, Object)} for null-safe comparison. The iterator will be consumed up to and including the matching element (or exhausted if not found).
-     * Note that the iterator cannot be reset, so this operation is destructive. Negative {@code fromIndex} values are treated as 0.
+     * {@link N#equals(Object, Object) N.equals} for null-safe comparison. The iterator will be consumed up to and including the matching element (or exhausted if not found).
+     * This method never rewinds the iterator. Negative {@code fromIndex} values are treated as 0.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1017,7 +1019,7 @@ public final class Index {
      * @return an OptionalInt containing the zero-based index of the first element equal (ignoring case) to {@code valueToFind},
      *         or an empty OptionalInt if not found or the array is {@code null}
      * @see #ofIgnoreCase(String[], String, int)
-     * @see N#indexOfIgnoreCase(String[], String)
+     * @see N#indexOfIgnoreCase(String[], String) N.indexOfIgnoreCase(String[], String)
      */
     public static OptionalInt ofIgnoreCase(final String[] source, final String valueToFind) {
         return toOptionalInt(N.indexOfIgnoreCase(source, valueToFind));
@@ -1041,7 +1043,7 @@ public final class Index {
      * @return an OptionalInt containing the zero-based index of the first element equal (ignoring case) to {@code valueToFind} at or after {@code fromIndex},
      *         or an empty OptionalInt if not found, the array is {@code null}, or {@code fromIndex >= source.length}
      * @see #ofIgnoreCase(String[], String)
-     * @see N#indexOfIgnoreCase(String[], String, int)
+     * @see N#indexOfIgnoreCase(String[], String, int) N.indexOfIgnoreCase(String[], String, int)
      */
     public static OptionalInt ofIgnoreCase(final String[] source, final String valueToFind, final int fromIndex) {
         return toOptionalInt(N.indexOfIgnoreCase(source, valueToFind, fromIndex));
@@ -1153,25 +1155,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         int remainingWork = subArraySearchBudget(len - first);
 
         // Unlike the other primitive overloads, no separate scan for the first element: the first element of a boolean
@@ -1186,13 +1182,15 @@ public final class Index {
                 }
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -1309,25 +1307,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         final int maxFromIndex = len - sizeToMatch;
         final char head = subArrayToFind[startIndexOfSubArray];
         int remainingWork = subArraySearchBudget(len - first);
@@ -1355,13 +1347,15 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -1482,25 +1476,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         final int maxFromIndex = len - sizeToMatch;
         final byte head = subArrayToFind[startIndexOfSubArray];
         int remainingWork = subArraySearchBudget(len - first);
@@ -1528,13 +1516,15 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -1655,25 +1645,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         final int maxFromIndex = len - sizeToMatch;
         final short head = subArrayToFind[startIndexOfSubArray];
         int remainingWork = subArraySearchBudget(len - first);
@@ -1701,13 +1685,15 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -1822,25 +1808,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         final int maxFromIndex = len - sizeToMatch;
         final int head = subArrayToFind[startIndexOfSubArray];
         int remainingWork = subArraySearchBudget(len - first);
@@ -1868,13 +1848,15 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -1989,25 +1971,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         final int maxFromIndex = len - sizeToMatch;
         final long head = subArrayToFind[startIndexOfSubArray];
         int remainingWork = subArraySearchBudget(len - first);
@@ -2035,20 +2011,22 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the first occurrence of the specified subarray in the given source array.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], boolean[])} for {@code float} arrays.
-     * Elements are compared using {@link N#equals(float, float)}, consistent with {@link Float#compare(float, float)}.
+     * Elements are compared using {@link N#equals(float, float) N.equals(float, float)}, consistent with {@link Float#compare(float, float)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2078,7 +2056,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified subarray in the given source array, starting from the specified index.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[])} for {@code float} arrays.
-     * Elements are compared using {@link N#equals(float, float)}, consistent with {@link Float#compare(float, float)}.
+     * Elements are compared using {@link N#equals(float, float) N.equals(float, float)}, consistent with {@link Float#compare(float, float)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2112,7 +2090,7 @@ public final class Index {
      * <p>
      * This method searches for the first occurrence of a portion of {@code subArrayToFind} within {@code source},
      * starting the search at {@code fromIndex}. It looks for {@code sizeToMatch} elements from {@code subArrayToFind}
-     * starting at {@code startIndexOfSubArray}. Elements are compared using {@link N#equals(float, float)},
+     * starting at {@code startIndexOfSubArray}. Elements are compared using {@link N#equals(float, float) N.equals(float, float)},
      * consistent with {@link Float#compare(float, float)}. This allows for flexible partial subarray matching.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
@@ -2157,25 +2135,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         final int maxFromIndex = len - sizeToMatch;
         final float head = subArrayToFind[startIndexOfSubArray];
         int remainingWork = subArraySearchBudget(len - first);
@@ -2203,20 +2175,22 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the first occurrence of the specified subarray in the given source array.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], boolean[])} for {@code double} arrays.
-     * Elements are compared using {@link N#equals(double, double)}, consistent with {@link Double#compare(double, double)}.
+     * Elements are compared using {@link N#equals(double, double) N.equals(double, double)}, consistent with {@link Double#compare(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2246,7 +2220,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified subarray in the given source array, starting from the specified index.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[])} for {@code double} arrays.
-     * Elements are compared using {@link N#equals(double, double)}, consistent with {@link Double#compare(double, double)}.
+     * Elements are compared using {@link N#equals(double, double) N.equals(double, double)}, consistent with {@link Double#compare(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2280,7 +2254,7 @@ public final class Index {
      * <p>
      * This method searches for the first occurrence of a portion of {@code subArrayToFind} within {@code source},
      * starting the search at {@code fromIndex}. It looks for {@code sizeToMatch} elements from {@code subArrayToFind}
-     * starting at {@code startIndexOfSubArray}. Elements are compared using {@link N#equals(double, double)},
+     * starting at {@code startIndexOfSubArray}. Elements are compared using {@link N#equals(double, double) N.equals(double, double)},
      * consistent with {@link Double#compare(double, double)}. This allows for flexible partial subarray matching.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
@@ -2325,25 +2299,19 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
-        final int first = N.max(fromIndex, 0);
         final int maxFromIndex = len - sizeToMatch;
         final double head = subArrayToFind[startIndexOfSubArray];
         int remainingWork = subArraySearchBudget(len - first);
@@ -2371,20 +2339,22 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i + 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
+            if (sizeToMatch >= 16 && maxFromIndex - i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.indexOf(source, subArrayToFind[j], i + matched + 1) - matched;
+                return next < 0 || next > maxFromIndex ? NOT_FOUND
+                        : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, false));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the first occurrence of the specified subarray in the given source array.
      * <p>
      * This method searches for the complete {@code subArrayToFind} as a contiguous sequence within {@code source}.
-     * Elements are compared using {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
+     * Elements are compared using {@link N#equals(Object, Object) N.equals}, which handles {@code null} values correctly.
      * This is the generic Object array version that works with any object type.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2421,7 +2391,7 @@ public final class Index {
      * Returns the index of the specified subarray in the given source array, starting from the specified index.
      * <p>
      * This method searches for the complete {@code subArrayToFind} as a contiguous sequence within {@code source},
-     * beginning at the specified {@code fromIndex}. Elements are compared using {@link N#equals(Object, Object)},
+     * beginning at the specified {@code fromIndex}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly. Negative {@code fromIndex} values are treated as 0.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2453,7 +2423,7 @@ public final class Index {
      * <p>
      * This method searches for the first occurrence of a portion of {@code subArrayToFind} within {@code source},
      * starting the search at {@code fromIndex}. It looks for {@code sizeToMatch} elements from {@code subArrayToFind}
-     * starting at {@code startIndexOfSubArray}. Elements are compared using {@link N#equals(Object, Object)},
+     * starting at {@code startIndexOfSubArray}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly. This allows for flexible partial subarray matching.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
@@ -2504,27 +2474,22 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+        if (source == null || subArrayToFind == null) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        final int first = Math.max(fromIndex, 0);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
         final Object head = subArrayToFind[startIndexOfSubArray];
 
-        for (int i = N.max(fromIndex, 0), maxFromIndex = len - sizeToMatch; i <= maxFromIndex; i++) {
+        for (int i = first, maxFromIndex = len - sizeToMatch; i <= maxFromIndex; i++) {
             if (!N.equals(source[i], head)) {
                 // Each candidate's first comparison runs in a loop of its own (as in String.indexOf), which the JIT keeps
                 // tight; the equals calls, their arguments and their order are exactly those of a candidate-by-candidate scan.
@@ -2548,14 +2513,14 @@ public final class Index {
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the first occurrence of the specified sublist in the given source list.
      * <p>
      * This method searches for the complete {@code subListToFind} as a contiguous sequence within {@code source}.
-     * Elements are compared using {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
+     * Elements are compared using {@link N#equals(Object, Object) N.equals}, which handles {@code null} values correctly.
      * The implementation is optimized for {@link RandomAccess} lists to provide O(1) element access.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2593,7 +2558,7 @@ public final class Index {
      * Returns the index of the specified sublist in the given source list, starting from the specified index.
      * <p>
      * This method searches for the complete {@code subListToFind} as a contiguous sequence within {@code source},
-     * beginning at the specified {@code fromIndex}. Elements are compared using {@link N#equals(Object, Object)},
+     * beginning at the specified {@code fromIndex}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly. Negative {@code fromIndex} values are treated as 0.
      * The implementation is optimized for {@link RandomAccess} lists.
      *
@@ -2628,14 +2593,12 @@ public final class Index {
      * <p>
      * This method searches for the first occurrence of a portion of {@code subListToFind} within {@code source},
      * starting the search at {@code fromIndex}. It looks for {@code sizeToMatch} elements from {@code subListToFind}
-     * starting at {@code startIndexOfSubList}. Elements are compared using {@link N#equals(Object, Object)},
+     * starting at {@code startIndexOfSubList}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly. This allows for flexible partial sublist matching.
      * <p>
-     * The implementation is optimized for {@link RandomAccess} lists: when {@code source} implements
-     * {@code RandomAccess}, only the matched slice of a non-{@code RandomAccess} {@code subListToFind} is copied
-     * to an array, whereas when {@code source} does not implement {@code RandomAccess}, single-element searches
-     * iterate directly and multi-element searches copy both the searched region of {@code source} and the
-     * matched slice of {@code subListToFind} to arrays before comparison.
+     * The source is searched by index if it implements {@link RandomAccess}. A sequential source
+     * is traversed once, using a sliding window for patterns longer than one element. Temporary
+     * storage, including any copy of the pattern slice, is proportional to the pattern length.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
      * </p>
@@ -2688,104 +2651,19 @@ public final class Index {
 
         final int len = N.size(source);
 
-        // "aaa".indexOf("", -1) => 0
-        // "aaa".indexOf("") => 0
-        // "aaa".indexOf("", 1) => 1
-        // "aaa".indexOf("", 3) => 3
-        // "aaa".indexOf("", 4) => 3
+        if (source == null || subListToFind == null) {
+            return NOT_FOUND;
+        }
+
+        final int first = Math.max(fromIndex, 0);
         if (sizeToMatch == 0) {
-            if (source == null || subListToFind == null) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(fromIndex < 0 ? 0 : N.min(fromIndex, len));
-            }
+            return OptionalInt.of(Math.min(first, len));
+        }
+        if (first > len - sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        final int first = N.max(fromIndex, 0);
-
-        if (source == null || subListToFind == null || fromIndex >= len || len - first < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
-        }
-
-        if (source instanceof RandomAccess) {
-            // Only a sequential pattern is copied (just the slice to match); a RandomAccess source is never copied.
-            final int maxFromIndex = len - sizeToMatch;
-
-            if (subListToFind instanceof RandomAccess) {
-                final int endIndexOfTargetSubList = startIndexOfSubList + sizeToMatch;
-                final Object head = subListToFind.get(startIndexOfSubList);
-
-                for (int i = first; i <= maxFromIndex; i++) {
-                    if (!N.equals(source.get(i), head)) {
-                        while (++i <= maxFromIndex && !N.equals(source.get(i), head)) {
-                            // not a candidate
-                        }
-
-                        if (i > maxFromIndex) {
-                            break;
-                        }
-                    }
-
-                    int j = startIndexOfSubList + 1;
-
-                    for (int k = i + 1; j < endIndexOfTargetSubList && N.equals(source.get(k), subListToFind.get(j)); k++, j++) {
-                        // the candidate still matches
-                    }
-
-                    if (j == endIndexOfTargetSubList) {
-                        return toOptionalInt(i);
-                    }
-                }
-            } else {
-                final Object[] target = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
-                        : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
-                final Object head = target[0];
-
-                for (int i = first; i <= maxFromIndex; i++) {
-                    if (!N.equals(source.get(i), head)) {
-                        while (++i <= maxFromIndex && !N.equals(source.get(i), head)) {
-                            // not a candidate
-                        }
-
-                        if (i > maxFromIndex) {
-                            break;
-                        }
-                    }
-
-                    int j = 1;
-
-                    for (int k = i + 1; j < sizeToMatch && N.equals(source.get(k), target[j]); k++, j++) {
-                        // the candidate still matches
-                    }
-
-                    if (j == sizeToMatch) {
-                        return toOptionalInt(i);
-                    }
-                }
-            }
-
-            return toOptionalInt(N.INDEX_NOT_FOUND);
-        } else {
-            if (sizeToMatch == 1) {
-                final Object head = subListToFind.get(startIndexOfSubList);
-                final Iterator<?> iter = first == 0 ? source.iterator() : source.listIterator(first);
-
-                for (int i = first; i < len && iter.hasNext(); i++) {
-                    if (N.equals(iter.next(), head)) {
-                        return toOptionalInt(i);
-                    }
-                }
-
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            }
-
-            final Object[] sourceSlice = (first == 0 ? source : source.subList(first, len)).toArray();
-            final Object[] targetSlice = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
-                    : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
-            final OptionalInt result = ofSubArray(sourceSlice, 0, targetSlice, 0, sizeToMatch);
-
-            return result.isPresent() ? toOptionalInt(result.orElseThrow() + first) : result;
-        }
+        return findSubList(source, first, len - sizeToMatch, subListToFind, subLen, startIndexOfSubList, sizeToMatch, false);
     }
 
     /**
@@ -3215,7 +3093,7 @@ public final class Index {
      * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
      *                                  {@code null}, empty, or {@code startIndexFromBack < 0})
      * @see #last(float[], float, int)
-     * @see N#lastIndexOf(float[], float, int, float)
+     * @see N#lastIndexOf(float[], float, int, float) N.lastIndexOf(float[], float, int, float)
      */
     public static OptionalInt last(final float[] source, final float valueToFind, final int startIndexFromBack, final float tolerance)
             throws IllegalArgumentException {
@@ -3317,7 +3195,7 @@ public final class Index {
      * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
      *                                  {@code null}, empty, or {@code startIndexFromBack < 0})
      * @see #last(double[], double, int)
-     * @see N#lastIndexOf(double[], double, int, double)
+     * @see N#lastIndexOf(double[], double, int, double) N.lastIndexOf(double[], double, int, double)
      */
     public static OptionalInt last(final double[] source, final double valueToFind, final int startIndexFromBack, final double tolerance)
             throws IllegalArgumentException {
@@ -3328,7 +3206,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified value in the given array.
      * <p>
      * This method searches backwards from the end of the array for the last occurrence of {@code valueToFind}.
-     * Elements are compared using {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
+     * Elements are compared using {@link N#equals(Object, Object) N.equals}, which handles {@code null} values correctly.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3357,7 +3235,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified value in the given array, searching backwards from the specified index.
      * <p>
      * This method searches backwards from {@code startIndexFromBack} (inclusive) towards the beginning of the array
-     * for the last occurrence of {@code valueToFind}. Elements are compared using {@link N#equals(Object, Object)},
+     * for the last occurrence of {@code valueToFind}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly. If {@code startIndexFromBack} is greater than or equal to the array length,
      * the entire array is searched.
      *
@@ -3385,9 +3263,9 @@ public final class Index {
     /**
      * Returns the index of the last occurrence of the specified value in the given collection.
      * <p>
-     * This method searches backwards from the end of the collection for the last occurrence of {@code valueToFind}.
-     * The index represents the position in iteration order. Elements are compared using {@link N#equals(Object, Object)},
-     * which handles {@code null} values correctly.
+     * The index is the zero-based position in iteration order. A {@link Multiset} is searched by
+     * entry counts, so a repeated value need only be compared once per entry. Elements are compared
+     * using {@link N#equals(Object, Object) N.equals}, including {@code null} values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3406,35 +3284,16 @@ public final class Index {
      * @see #of(Collection, Object)
      */
     public static OptionalInt last(final Collection<?> source, final Object valueToFind) throws ArithmeticException {
-        if (N.isEmpty(source)) {
-            return NOT_FOUND;
-        }
-
-        // Collection#size() saturates at Integer.MAX_VALUE, so only trust size()-based reverse traversal below that limit.
-        if (source.size() < Integer.MAX_VALUE) {
-            return toOptionalInt(N.lastIndexOf(source, valueToFind));
-        }
-
-        long lastMatch = -1;
-        long idx = 0;
-
-        for (final Object e : source) {
-            if (N.equals(e, valueToFind)) {
-                lastMatch = idx;
-            }
-
-            idx++;
-        }
-
-        return lastMatch < 0 ? NOT_FOUND : OptionalInt.of(Numbers.toIntExact(lastMatch));
+        return toOptionalInt(N.lastIndexOf(source, valueToFind));
     }
 
     /**
      * Returns the index of the last occurrence of the specified value in the given collection, searching backwards from the specified position.
      * <p>
-     * This method searches backwards from {@code startIndexFromBack} (inclusive) towards the beginning of the collection
-     * for the last occurrence of {@code valueToFind}. Elements are compared using {@link N#equals(Object, Object)},
-     * which handles {@code null} values correctly.
+     * Finds the greatest matching index at or before {@code startIndexFromBack}. A {@link Multiset}
+     * is searched by entry counts, and a run of equal values that spans the bound contributes
+     * {@code startIndexFromBack} as its last eligible index. Elements are compared using
+     * {@link N#equals(Object, Object) N.equals}, including {@code null} values.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3455,30 +3314,7 @@ public final class Index {
      * @see #last(Object[], Object, int)
      */
     public static OptionalInt last(final Collection<?> source, final Object valueToFind, final int startIndexFromBack) {
-        if (startIndexFromBack < 0 || N.isEmpty(source)) {
-            return NOT_FOUND;
-        }
-
-        if (source.size() < Integer.MAX_VALUE) {
-            return toOptionalInt(N.lastIndexOf(source, valueToFind, startIndexFromBack));
-        }
-
-        int lastMatch = N.INDEX_NOT_FOUND;
-        long idx = 0;
-
-        for (final Object e : source) {
-            if (N.equals(e, valueToFind)) {
-                lastMatch = (int) idx;
-            }
-
-            if (idx == startIndexFromBack) {
-                break;
-            }
-
-            idx++;
-        }
-
-        return toOptionalInt(lastMatch);
+        return toOptionalInt(N.lastIndexOf(source, valueToFind, startIndexFromBack));
     }
 
     /**
@@ -3671,7 +3507,7 @@ public final class Index {
      * @return an OptionalInt containing the zero-based index of the last element equal (ignoring case) to {@code valueToFind},
      *         or an empty OptionalInt if not found or the array is {@code null}
      * @see #lastOfIgnoreCase(String[], String, int)
-     * @see N#lastIndexOfIgnoreCase(String[], String)
+     * @see N#lastIndexOfIgnoreCase(String[], String) N.lastIndexOfIgnoreCase(String[], String)
      */
     public static OptionalInt lastOfIgnoreCase(final String[] source, final String valueToFind) {
         return toOptionalInt(N.lastIndexOfIgnoreCase(source, valueToFind));
@@ -3696,7 +3532,7 @@ public final class Index {
      * @return an OptionalInt containing the zero-based index of the last element equal (ignoring case) to {@code valueToFind} at or before {@code startIndexFromBack},
      *         or an empty OptionalInt if not found or the array is {@code null}
      * @see #lastOfIgnoreCase(String[], String)
-     * @see N#lastIndexOfIgnoreCase(String[], String, int)
+     * @see N#lastIndexOfIgnoreCase(String[], String, int) N.lastIndexOfIgnoreCase(String[], String, int)
      */
     public static OptionalInt lastOfIgnoreCase(final String[] source, final String valueToFind, final int startIndexFromBack) {
         return toOptionalInt(N.lastIndexOfIgnoreCase(source, valueToFind, startIndexFromBack));
@@ -3815,18 +3651,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        // "aaa".lastIndexOf("") = 3
-        // "aaa".lastIndexOf("", 0) = 0
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -3845,13 +3675,14 @@ public final class Index {
                 }
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -3967,16 +3798,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -4007,13 +3834,14 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -4129,16 +3957,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -4169,13 +3993,14 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -4294,16 +4119,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -4334,13 +4155,14 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -4459,16 +4281,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -4499,13 +4317,14 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
@@ -4624,16 +4443,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -4664,20 +4479,21 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the last occurrence of the specified subarray in the given source array.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], boolean[])} for {@code float} arrays.
-     * Elements are compared using {@link N#equals(float, float)}, consistent with {@link Float#compare(float, float)}.
+     * Elements are compared using {@link N#equals(float, float) N.equals(float, float)}, consistent with {@link Float#compare(float, float)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4709,7 +4525,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified subarray in the given source array, searching backwards from the specified position.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[])} for {@code float} arrays.
-     * Elements are compared using {@link N#equals(float, float)}, consistent with {@link Float#compare(float, float)}.
+     * Elements are compared using {@link N#equals(float, float) N.equals(float, float)}, consistent with {@link Float#compare(float, float)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4744,7 +4560,7 @@ public final class Index {
      * This method searches backwards for the last occurrence of a portion of {@code subArrayToFind} within {@code source},
      * starting the backwards search at {@code startIndexFromBack}. It looks for {@code sizeToMatch} elements from
      * {@code subArrayToFind} starting at {@code startIndexOfSubArray}. Elements are compared using
-     * {@link N#equals(float, float)}, consistent with {@link Float#compare(float, float)}.
+     * {@link N#equals(float, float) N.equals(float, float)}, consistent with {@link Float#compare(float, float)}.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code float} arrays.
      * <p>
@@ -4792,16 +4608,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -4832,20 +4644,21 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the last occurrence of the specified subarray in the given source array.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], boolean[])} for {@code double} arrays.
-     * Elements are compared using {@link N#equals(double, double)}, consistent with {@link Double#compare(double, double)}.
+     * Elements are compared using {@link N#equals(double, double) N.equals(double, double)}, consistent with {@link Double#compare(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4877,7 +4690,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified subarray in the given source array, searching backwards from the specified position.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[])} for {@code double} arrays.
-     * Elements are compared using {@link N#equals(double, double)}, consistent with {@link Double#compare(double, double)}.
+     * Elements are compared using {@link N#equals(double, double) N.equals(double, double)}, consistent with {@link Double#compare(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4912,7 +4725,7 @@ public final class Index {
      * This method searches backwards for the last occurrence of a portion of {@code subArrayToFind} within {@code source},
      * starting the backwards search at {@code startIndexFromBack}. It looks for {@code sizeToMatch} elements from
      * {@code subArrayToFind} starting at {@code startIndexOfSubArray}. Elements are compared using
-     * {@link N#equals(double, double)}, consistent with {@link Double#compare(double, double)}.
+     * {@link N#equals(double, double) N.equals(double, double)}, consistent with {@link Double#compare(double, double)}.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code double} arrays.
      * <p>
@@ -4960,16 +4773,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -5000,20 +4809,21 @@ public final class Index {
                 return toOptionalInt(i);
             }
 
-            // Keep ordinary searches allocation-free; repeated prefixes get a linear-work fallback.
-            if (sizeToMatch >= 16 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
-                return toOptionalInt(subArrayKmp(source, i - 1, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
+            if (sizeToMatch >= 16 && i > 4 && (remainingWork -= j - startIndexOfSubArray + 1) <= 0) {
+                final int matched = j - startIndexOfSubArray;
+                final int next = N.lastIndexOf(source, subArrayToFind[j], i + matched - 1) - matched;
+                return next < 0 ? NOT_FOUND : toOptionalInt(subArrayKmp(source, next, subArrayToFind, startIndexOfSubArray, sizeToMatch, true));
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the last occurrence of the specified subarray in the given source array.
      * <p>
      * This method searches backwards from the end of the array for the last occurrence of {@code subArrayToFind}
-     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object)},
+     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -5045,7 +4855,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified subarray in the given source array, searching backwards from the specified position.
      * <p>
      * This method searches backwards from {@code startIndexFromBack} for the last occurrence of {@code subArrayToFind}
-     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object)},
+     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -5079,7 +4889,7 @@ public final class Index {
      * This method searches backwards for the last occurrence of a portion of {@code subArrayToFind} within {@code source},
      * starting the backwards search at {@code startIndexFromBack}. It looks for {@code sizeToMatch} elements from
      * {@code subArrayToFind} starting at {@code startIndexOfSubArray}. Elements are compared using
-     * {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
+     * {@link N#equals(Object, Object) N.equals}, which handles {@code null} values correctly.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
      * </p>
@@ -5125,16 +4935,12 @@ public final class Index {
 
         final int len = N.len(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subArrayToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
+        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
+            return NOT_FOUND;
         }
 
-        if (source == null || subArrayToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
@@ -5164,14 +4970,14 @@ public final class Index {
             }
         }
 
-        return toOptionalInt(N.INDEX_NOT_FOUND);
+        return NOT_FOUND;
     }
 
     /**
      * Returns the index of the last occurrence of the specified sub-list in the given source list.
      * <p>
      * This method searches backwards from the end of the list for the last occurrence of {@code subListToFind}
-     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object)},
+     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -5199,7 +5005,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified sub-list in the given source list, searching backwards from the specified position.
      * <p>
      * This method searches backwards from {@code startIndexFromBack} for the last occurrence of {@code subListToFind}
-     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object)},
+     * as a contiguous sequence within {@code source}. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -5233,11 +5039,10 @@ public final class Index {
      * This method searches backwards for the last occurrence of a portion of {@code subListToFind} within {@code source},
      * starting the backwards search at {@code startIndexFromBack}. It looks for {@code sizeToMatch} elements from
      * {@code subListToFind} starting at {@code startIndexOfSubList}. Elements are compared using
-     * {@link N#equals(Object, Object)}, which handles {@code null} values correctly. The implementation is
-     * optimized for {@link RandomAccess} lists: when {@code source} implements {@code RandomAccess}, only the matched
-     * slice of a non-{@code RandomAccess} {@code subListToFind} is copied to an array, whereas when {@code source} does
-     * not implement {@code RandomAccess}, single-element searches iterate backwards directly and multi-element searches
-     * copy both the searched prefix of {@code source} and the matched slice of {@code subListToFind} to arrays before comparison.
+     * {@link N#equals(Object, Object) N.equals}, which handles {@code null} values correctly.
+     * The source is searched by index if it implements {@link RandomAccess}. A sequential source
+     * is traversed backwards once, using a sliding window for patterns longer than one element.
+     * Temporary storage, including any copy of the pattern slice, is proportional to the pattern length.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
      * </p>
@@ -5284,96 +5089,148 @@ public final class Index {
 
         final int len = N.size(source);
 
-        if (sizeToMatch == 0) {
-            if (source == null || subListToFind == null || startIndexFromBack < 0) {
-                return toOptionalInt(N.INDEX_NOT_FOUND);
-            } else {
-                return toOptionalInt(Math.min(startIndexFromBack, len));
-            }
-        }
-
         if (source == null || subListToFind == null || startIndexFromBack < 0 || len < sizeToMatch) {
-            return toOptionalInt(N.INDEX_NOT_FOUND);
+            return NOT_FOUND;
         }
 
-        final int first = N.min(startIndexFromBack, len - sizeToMatch);
+        if (sizeToMatch == 0) {
+            return OptionalInt.of(Math.min(startIndexFromBack, len));
+        }
 
-        if (source instanceof RandomAccess) {
-            // Only a sequential pattern is copied (just the slice to match); a RandomAccess source is never copied.
-            if (subListToFind instanceof RandomAccess) {
-                final int endIndexOfTargetSubList = startIndexOfSubList + sizeToMatch;
-                final Object head = subListToFind.get(startIndexOfSubList);
+        final int first = Math.min(startIndexFromBack, len - sizeToMatch);
+        return findSubList(source, first, 0, subListToFind, subLen, startIndexOfSubList, sizeToMatch, true);
+    }
 
-                for (int i = first; i >= 0; i--) {
-                    if (!N.equals(source.get(i), head)) {
-                        while (--i >= 0 && !N.equals(source.get(i), head)) {
-                            // not a candidate
-                        }
-
-                        if (i < 0) {
-                            break;
-                        }
-                    }
-
-                    int j = startIndexOfSubList + 1;
-
-                    for (int k = i + 1; j < endIndexOfTargetSubList && N.equals(source.get(k), subListToFind.get(j)); k++, j++) {
-                        // the candidate still matches
-                    }
-
-                    if (j == endIndexOfTargetSubList) {
-                        return toOptionalInt(i);
-                    }
-                }
-            } else {
-                final Object[] target = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
-                        : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
-                final Object head = target[0];
-
-                for (int i = first; i >= 0; i--) {
-                    if (!N.equals(source.get(i), head)) {
-                        while (--i >= 0 && !N.equals(source.get(i), head)) {
-                            // not a candidate
-                        }
-
-                        if (i < 0) {
-                            break;
-                        }
-                    }
-
-                    int j = 1;
-
-                    for (int k = i + 1; j < sizeToMatch && N.equals(source.get(k), target[j]); k++, j++) {
-                        // the candidate still matches
-                    }
-
-                    if (j == sizeToMatch) {
-                        return toOptionalInt(i);
-                    }
-                }
-            }
-
-            return toOptionalInt(N.INDEX_NOT_FOUND);
-        } else {
-            if (sizeToMatch == 1) {
-                final Object head = subListToFind.get(startIndexOfSubList);
+    private static OptionalInt findSubList(final List<?> source, final int first, final int last, final List<?> pattern, final int patternLength,
+            final int offset, final int size, final boolean reverse) {
+        final boolean indexed = source instanceof RandomAccess;
+        if (!indexed && size == 1) {
+            final Object head = pattern.get(offset);
+            if (reverse) {
                 final ListIterator<?> iter = source.listIterator(first + 1);
 
-                for (int i = first; i >= 0 && iter.hasPrevious(); i--) {
+                for (int i = first; i >= last && iter.hasPrevious(); i--) {
                     if (N.equals(iter.previous(), head)) {
-                        return toOptionalInt(i);
+                        return OptionalInt.of(i);
                     }
                 }
+            } else {
+                final Iterator<?> iter = first == 0 ? source.iterator() : source.listIterator(first);
 
-                return toOptionalInt(N.INDEX_NOT_FOUND);
+                for (int i = first; i <= last && iter.hasNext(); i++) {
+                    if (N.equals(iter.next(), head)) {
+                        return OptionalInt.of(i);
+                    }
+                }
             }
 
-            final int sourceEnd = first + sizeToMatch;
-            final Object[] sourcePrefix = (sourceEnd == len ? source : source.subList(0, sourceEnd)).toArray();
-            final Object[] targetSlice = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
-                    : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
+            return NOT_FOUND;
+        }
 
-            return lastOfSubArray(sourcePrefix, first, targetSlice, 0, sizeToMatch);
+        // Retain the indexed path for random-access lists. When the source is sequential, avoid
+        // copying known array-backed or repeated patterns alongside the sliding window.
+        final boolean direct = indexed ? pattern instanceof RandomAccess : InternalUtil.isIndexReadable(pattern) || N.isCopiesList(pattern);
+        final List<?> target = direct ? pattern
+                : Arrays.asList((offset == 0 && size == patternLength ? pattern : pattern.subList(offset, offset + size)).toArray());
+        final int start = direct ? offset : 0;
+
+        return indexed ? findInIndexedList(source, first, last, target, start, size, reverse)
+                : findInSequentialList(source, first, last, target, start, size, reverse);
+    }
+
+    private static OptionalInt findInIndexedList(final List<?> source, final int first, final int last, final List<?> target, final int start, final int size,
+            final boolean reverse) {
+        final int end = start + size;
+        final Object head = target.get(start);
+
+        if (N.isCopiesList(source)) {
+            // Every candidate is identical. Skip comparisons only when neither equals nor
+            // accessing the remaining pattern elements can invoke caller code.
+            final Object value = source.get(first);
+            if (value == null || value instanceof Enum<?> || N.isStringOrBoxedPrimitive(value)) {
+                if (N.isCopiesList(target)) {
+                    return N.equals(value, head) ? OptionalInt.of(first) : NOT_FOUND;
+                }
+
+                if (InternalUtil.isIndexReadable(target)) {
+                    for (int j = start; j < end; j++) {
+                        if (!N.equals(value, target.get(j))) {
+                            return NOT_FOUND;
+                        }
+                    }
+
+                    return OptionalInt.of(first);
+                }
+            }
+        }
+
+        final int step = reverse ? -1 : 1;
+        final int fence = last + step;
+        for (int i = first; i != fence; i += step) {
+            while (!N.equals(source.get(i), head)) {
+                i += step;
+                if (i == fence) {
+                    return NOT_FOUND;
+                }
+            }
+
+            // Compare each candidate left to right even when visiting them in reverse order.
+            int j = start + 1;
+            for (int k = i + 1; j < end && N.equals(source.get(k), target.get(j)); k++, j++) {
+                // The candidate still matches.
+            }
+
+            if (j == end) {
+                return OptionalInt.of(i);
+            }
+        }
+
+        return NOT_FOUND;
+    }
+
+    // Traverse the source once and stop on the first match in the requested direction. Even when
+    // scanning backwards, compare each candidate left to right to preserve the order of equals calls.
+    private static OptionalInt findInSequentialList(final List<?> source, final int first, final int last, final List<?> pattern, final int offset,
+            final int size, final boolean reverse) {
+        final ListIterator<?> iter = source.listIterator(reverse ? first + size : first);
+        final Object[] window = new Object[size];
+
+        for (int i = 0; i < size; i++) {
+            if (reverse) {
+                window[size - 1 - i] = iter.previous();
+            } else {
+                window[i] = iter.next();
+            }
+        }
+
+        int head = 0;
+        for (int index = first;; index += reverse ? -1 : 1) {
+            int position = head;
+            int matched = 0;
+            while (matched < size && N.equals(window[position], pattern.get(offset + matched))) {
+                matched++;
+                if (++position == size) {
+                    position = 0;
+                }
+            }
+
+            if (matched == size) {
+                return OptionalInt.of(index);
+            }
+            if (index == last) {
+                return NOT_FOUND;
+            }
+
+            // The leaving slot is also the entering slot in the circular window.
+            if (reverse) {
+                head = head == 0 ? size - 1 : head - 1;
+                window[head] = iter.previous();
+            } else {
+                window[head] = iter.next();
+                if (++head == size) {
+                    head = 0;
+                }
+            }
         }
     }
 
@@ -6048,7 +5905,7 @@ public final class Index {
      * Returns the indices of all occurrences of the specified value in the given array.
      * <p>
      * This method searches through the entire array and returns a BitSet containing the indices of all positions
-     * where {@code valueToFind} occurs. Elements are compared using {@link N#equals(Object, Object)},
+     * where {@code valueToFind} occurs. Elements are compared using {@link N#equals(Object, Object) N.equals},
      * which handles {@code null} values correctly.
      *
      * <p><b>Overload note:</b> {@link #allOf(Object[], Predicate)} is more specific than this method, so a bare
@@ -6093,7 +5950,7 @@ public final class Index {
     /**
      * Returns the indices of all occurrences of the specified value in the given array, starting from the specified index.
      * <p>
-     * Elements are compared using {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
+     * Elements are compared using {@link N#equals(Object, Object) N.equals}, which handles {@code null} values correctly.
      *
      * <p><b>Overload note:</b> {@link #allOf(Object[], Predicate, int)} is more specific than this method, so a
      * bare {@code null} second argument or a {@link Predicate} instance binds to the predicate overload rather
@@ -6141,7 +5998,7 @@ public final class Index {
      * <p>
      * This method searches through the entire collection (in iteration order) and returns a BitSet containing
      * the indices of all positions where {@code valueToFind} occurs. Elements are compared using
-     * {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
+     * {@link N#equals(Object, Object) N.equals}, which handles {@code null} values correctly.
      * The implementation is optimized for {@link RandomAccess} lists.
      *
      * <p><b>Overload note:</b> {@link #allOf(Collection, Predicate)} is more specific than this method, so a bare
@@ -6180,7 +6037,7 @@ public final class Index {
     /**
      * Returns the indices of all occurrences of the specified value in the given collection, starting from the specified index.
      * <p>
-     * Elements are compared (in iteration order) using {@link N#equals(Object, Object)}, which handles
+     * Elements are compared (in iteration order) using {@link N#equals(Object, Object) N.equals}, which handles
      * {@code null} values correctly. The implementation is optimized for {@link RandomAccess} lists.
      *
      * <p><b>Overload note:</b> {@link #allOf(Collection, Predicate, int)} is more specific than this method, so a
@@ -6207,6 +6064,19 @@ public final class Index {
     public static BitSet allOf(final Collection<?> source, final Object valueToFind, final int fromIndex) throws ArithmeticException {
         if (source == null) {
             return new BitSet(0);
+        }
+
+        final Collection<?> values = N.occurrenceSource(source);
+        if (N.isCopiesList(values)) {
+            final int first = Math.max(fromIndex, 0);
+            final int size = values.size();
+            if (first >= size || !N.equals(((List<?>) values).get(first), valueToFind)) {
+                return new BitSet(0);
+            }
+
+            final BitSet result = new BitSet(size);
+            result.set(first, size);
+            return result;
         }
 
         if (source instanceof List<?> list && source instanceof RandomAccess) {
@@ -6237,14 +6107,14 @@ public final class Index {
             return new BitSet(0);
         }
 
-        BitSet bitSet = null;
-        final Iterator<?> iter = source.iterator();
-        long idx = 0;
-
-        while (idx < fromIndex && iter.hasNext()) {
-            iter.next();
-            idx++;
+        if (values instanceof Multiset<?> counts) {
+            return matchingBits(counts, valueToFind, fromIndex);
         }
+
+        BitSet bitSet = null;
+        final int start = Math.max(fromIndex, 0);
+        final Iterator<?> iter = InternalUtil.occurrenceIteratorFrom(source, start);
+        long idx = start;
 
         while (iter.hasNext()) {
             if (N.equals(iter.next(), valueToFind)) {
@@ -6262,6 +6132,42 @@ public final class Index {
         }
 
         return bitSet == null ? new BitSet(0) : bitSet;
+    }
+
+    private static BitSet matchingBits(final Multiset<?> counts, final Object target, final int fromIndex) {
+        // Comparator and identity maps can store equal values in separate runs. Check every
+        // matching index before allocating a potentially huge BitSet for an earlier run.
+        final IntList ranges = new IntList(2);
+        counts.forEachMatchingRun(target, fromIndex, (first, last) -> {
+            final int size = ranges.size();
+            if (size > 0 && ranges.get(size - 1) == first - 1) {
+                ranges.set(size - 1, last);
+            } else {
+                ranges.add(first);
+                ranges.add(last);
+            }
+        });
+
+        if (ranges.isEmpty()) {
+            return new BitSet(0);
+        }
+
+        final int highest = ranges.get(ranges.size() - 1);
+        final BitSet result = new BitSet(highest == Integer.MAX_VALUE ? highest : highest + 1);
+        for (int i = 0; i < ranges.size(); i += 2) {
+            final int first = ranges.get(i);
+            final int last = ranges.get(i + 1);
+
+            // BitSet's exclusive upper bound cannot express Integer.MAX_VALUE + 1.
+            if (last == Integer.MAX_VALUE) {
+                result.set(first, last);
+                result.set(last);
+            } else {
+                result.set(first, last + 1);
+            }
+        }
+
+        return result;
     }
 
     /**
@@ -6288,8 +6194,6 @@ public final class Index {
      * @see #allOf(Object[], Predicate, int)
      */
     public static <T> BitSet allOf(final T[] source, final Predicate<? super T> predicate) throws IllegalArgumentException {
-        N.checkArgNotNull(predicate, cs.predicate);
-
         return allOf(source, predicate, 0);
     }
 
@@ -6359,17 +6263,15 @@ public final class Index {
      *
      * <p><b>Common Mistakes:</b></p>
      * <pre>{@code
-     * // DON'T: Pass null predicate
-     * Index.allOf(collection, null);   // throws IllegalArgumentException!
+     * List<Integer> collection = Arrays.asList(1, null, 3);
+     * // A bare null selects the predicate overload. Cast to Object to search for a null element.
+     * Index.allOf(collection, null);                        // throws IllegalArgumentException
+     * Index.allOf(collection, (Object) null);               // returns {1}
+     * Index.allOf(collection, Objects::nonNull);            // returns {0, 2}
      *
-     * // DO: Provide valid predicate
-     * Index.allOf(collection, Objects::nonNull);
-     *
-     * // DON'T: Assume predicate won't receive nulls
-     * Index.allOf(Arrays.asList(1, null, 3), x -> x > 0);   // throws NullPointerException inside the predicate!
-     *
-     * // DO: Handle nulls in predicate
-     * Index.allOf(Arrays.asList(1, null, 3), x -> x != null && x > 0);
+     * // The predicate receives each element, including nulls.
+     * Index.allOf(collection, x -> x > 0);                  // throws NullPointerException
+     * Index.allOf(collection, x -> x != null && x > 0);     // returns {0, 2}
      * }</pre>
      *
      * @param <T> the type of elements in the collection
@@ -6383,8 +6285,6 @@ public final class Index {
      */
     public static <T> BitSet allOf(final Collection<? extends T> source, final Predicate<? super T> predicate)
             throws IllegalArgumentException, ArithmeticException {
-        N.checkArgNotNull(predicate, cs.predicate);
-
         return allOf(source, predicate, 0);
     }
 
@@ -6454,13 +6354,9 @@ public final class Index {
         }
 
         BitSet bitSet = null;
-        final Iterator<? extends T> iter = source.iterator();
-        long idx = 0;
-
-        while (idx < fromIndex && iter.hasNext()) {
-            iter.next();
-            idx++;
-        }
+        final int start = Math.max(fromIndex, 0);
+        final Iterator<? extends T> iter = InternalUtil.occurrenceIteratorFrom(source, start);
+        long idx = start;
 
         while (iter.hasNext()) {
             if (predicate.test(iter.next())) {
@@ -6481,17 +6377,18 @@ public final class Index {
     }
 
     private static int subArraySearchBudget(final int searchLength) {
-        // Four comparisons per source value tolerate ordinary short partial matches without a table.
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(64L, 4L * searchLength));
+        // Before switching to KMP, search for the mismatching element at the same relative
+        // position in the remaining candidates. A long repeated prefix followed by an absent
+        // element then needs no failure table. The extra scan is linear and runs at most once.
+        // Switch to KMP after four comparisons per source element on long patterns. With four
+        // or fewer remaining candidates, finishing directly costs at most four pattern scans
+        // and avoids allocating and populating a failure table as large as the pattern.
+        return (int) Math.min(Integer.MAX_VALUE, 4L * searchLength);
     }
 
     // Primitive equality is an equivalence relation, including N.equals for NaN and signed zero.
     // Object/list searches deliberately keep their original equals call order.
     private static int subArrayKmp(final boolean[] source, final int bound, final boolean[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;
@@ -6519,10 +6416,6 @@ public final class Index {
     }
 
     private static int subArrayKmp(final char[] source, final int bound, final char[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;
@@ -6550,10 +6443,6 @@ public final class Index {
     }
 
     private static int subArrayKmp(final byte[] source, final int bound, final byte[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;
@@ -6581,10 +6470,6 @@ public final class Index {
     }
 
     private static int subArrayKmp(final short[] source, final int bound, final short[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;
@@ -6612,10 +6497,6 @@ public final class Index {
     }
 
     private static int subArrayKmp(final int[] source, final int bound, final int[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;
@@ -6643,10 +6524,6 @@ public final class Index {
     }
 
     private static int subArrayKmp(final long[] source, final int bound, final long[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;
@@ -6674,10 +6551,6 @@ public final class Index {
     }
 
     private static int subArrayKmp(final float[] source, final int bound, final float[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;
@@ -6705,10 +6578,6 @@ public final class Index {
     }
 
     private static int subArrayKmp(final double[] source, final int bound, final double[] pattern, final int offset, final int size, final boolean reverse) {
-        if (reverse ? bound < 0 : bound > source.length - size) {
-            return N.INDEX_NOT_FOUND;
-        }
-
         final int[] failure = new int[size];
         final int patternStart = reverse ? offset + size - 1 : offset;
         final int step = reverse ? -1 : 1;

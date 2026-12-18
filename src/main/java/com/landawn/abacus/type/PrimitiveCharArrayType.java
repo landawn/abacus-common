@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.io.Reader;
 import java.sql.Clob;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -31,7 +32,6 @@ import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -97,19 +97,13 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
     }
 
     /**
-     * Converts a char array to its string representation.
-     * The format is: ['a', 'b', 'c'] with each character quoted and separated by commas.
+     * Formats the characters in brackets, for example {@code ['a', 'b', 'c']}.
      * Each element is escaped with {@link EscapeUtil#escapeEcmaScript(String)}: quotes, backslashes and {@code /}
      * get a backslash (a single quote is written as <code>'\''</code>, a slash as <code>'\/'</code>), the C0 control
      * characters use {@code \n}-style or <code>&#92;uXXXX</code> escapes (a newline is written as <code>'\n'</code>), and
      * every character outside U+0020..U+007F is written as <code>&#92;uXXXX</code> (for example U+00E9, Latin small
      * letter e with acute, becomes <code>'&#92;u00E9'</code>); U+007F is written as-is.
-     * Returns {@code null} if the input array is {@code null}, or "[]" if the array is empty.
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * The empty array produces {@code []}.
      *
      * @param x the char array to convert
      * @return the string representation of the array, or {@code null} if input is null
@@ -119,98 +113,15 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
     @MayReturnNull
     @Override
     public String stringOf(final char[] x) {
-        if (x == null) {
-            return null; // NOSONAR
-        } else if (x.length == 0) {
-            return STR_FOR_EMPTY_ARRAY;
-        }
-
-        final StringBuilder sb = Objectory.createStringBuilder(calculateBufferSize(x.length, 5));
-
-        try {
-            sb.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    sb.append(ELEMENT_SEPARATOR);
-                }
-
-                final char ch = x[i];
-
-                sb.append(SK.SINGLE_QUOTE);
-
-                /*
-                 * Printable ASCII other than the four characters escapeEcmaScript rewrites (' " \ /) is left unchanged by it,
-                 * so it is appended directly instead of paying for a String, a StringWriter and the translator chain per char.
-                 */
-                if (ch >= ' ' && ch <= 0x7f && ch != '\'' && ch != '"' && ch != '\\' && ch != '/') {
-                    sb.append(ch);
-                } else {
-                    switch (ch) {
-                        case '\'':
-                            sb.append("\\'");
-                            break;
-                        case '"':
-                            sb.append("\\\"");
-                            break;
-                        case '\\':
-                            sb.append("\\\\");
-                            break;
-                        case '/':
-                            sb.append("\\/");
-                            break;
-                        case '\b':
-                            sb.append("\\b");
-                            break;
-                        case '\n':
-                            sb.append("\\n");
-                            break;
-                        case '\t':
-                            sb.append("\\t");
-                            break;
-                        case '\f':
-                            sb.append("\\f");
-                            break;
-                        case '\r':
-                            sb.append("\\r");
-                            break;
-                        default:
-                            // C0 control characters not listed above and chars above U+007F use 4-digit uppercase Unicode escapes.
-                            sb.append('\\').append('u');
-
-                            for (int shift = 12; shift >= 0; shift -= 4) {
-                                final int digit = (ch >> shift) & 0xF;
-                                sb.append((char) (digit < 10 ? '0' + digit : 'A' + digit - 10));
-                            }
-                            break;
-                    }
-                }
-
-                sb.append(SK.SINGLE_QUOTE);
-            }
-
-            sb.append(SK._BRACKET_R);
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
-        }
+        return AbstractPrimitiveListType.stringOf(x, N.len(x));
     }
 
     /**
-     * Parses a string representation and creates a char array.
-     * Expected format: ['a', 'b', 'c'] with quoted characters or [a, b, c] without quotes.
-     * Automatically detects whether characters are quoted and handles both formats. Backslash
-     * escape sequences inside quoted elements are decoded.
-     * Whitespace outside quoted elements is ignored; quote a space character as {@code ' '}.
-     * The unquoted literal {@code null} is the element default, the NUL character, because a primitive array cannot hold
-     * {@code null}.
-     * Brackets containing only whitespace represent an empty array.
-     * Returns {@code null} if input is {@code null}, empty, or blank, or an empty array if input is {@code "[]"}.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form produced by
-     * {@code stringOf} back into a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the type's default). Strings produced by {@link Object#toString()} are not
-     * guaranteed to be parseable in this way.</p>
+     * Reads quoted and unquoted characters, including mixed input such as {@code [a, 'b', ","]}.
+     * Outside quotes, structural whitespace is ignored. Inside quotes, escapes are decoded once
+     * and a space character is preserved. A multi-character value represents a decimal UTF-16 code unit.
+     * The literal {@code null} and an empty quoted value produce the NUL character.
+     * The surrounding square brackets are optional. Brackets containing only whitespace represent an empty array.
      *
      * @param str the string to parse
      * @return the parsed char array, or {@code null} if input is {@code null}, empty, or blank.
@@ -230,41 +141,17 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
             return N.EMPTY_CHAR_ARRAY;
         }
 
-        final String[] strs = split(str);
-        final int len = strs.length;
-
-        if (len == 0) {
+        final ArrayElements elements = new ArrayElements(str);
+        if (elements.size == 0) {
             return N.EMPTY_CHAR_ARRAY;
         }
 
-        final char[] a = new char[len];
-
-        // Detect quoting per element (mirroring CharacterArrayType): a single isQuoted flag derived
-        // from strs[0] mis-parses mixed-quoting input such as "[a, 'b']".
-        for (int i = 0; i < len; i++) {
-            final String element = strs[i];
-
-            // A bare null token in the compact JSON text form maps to the element type's default (NUL).
-            if ("null".equals(element)) {
-                a[i] = elementType.valueOf((String) null);
-                continue;
-            }
-
-            if (isQuotedElement(element)) {
-                if (element.length() == 3 && element.charAt(1) != '\\') {
-                    // A single quoted character other than a backslash unescapes to itself.
-                    a[i] = element.charAt(1);
-                } else {
-                    a[i] = elementType.valueOf(EscapeUtil.unescapeEcmaScript(element.substring(1, element.length() - 1)));
-                }
-
-                continue;
-            }
-
-            a[i] = elementType.valueOf(element);
+        final char[] array = new char[elements.size];
+        for (int i = 0; i < array.length; i++) {
+            array[i] = elements.nextChar(elementType);
         }
 
-        return a;
+        return array;
     }
 
     /**
@@ -321,22 +208,7 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
                 primaryException = e;
                 throw e;
             } finally {
-                try {
-                    clob.free();
-                } catch (final SQLException e) {
-                    final UncheckedSQLException freeException = new UncheckedSQLException(e);
-                    if (primaryException != null) {
-                        primaryException.addSuppressed(freeException);
-                    } else {
-                        throw freeException; //NOSONAR
-                    }
-                } catch (final RuntimeException | Error e) {
-                    if (primaryException == null) {
-                        throw e;
-                    } else if (primaryException != e) {
-                        primaryException.addSuppressed(e);
-                    }
-                }
+                Utils.JdbcSource.freeAfterRead(clob, primaryException);
             }
         } else {
             return valueOf(Type.<Object> of(obj.getClass()).stringOf(obj));
@@ -347,63 +219,25 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
      * Appends the string representation of a char array to an Appendable.
      * The format is: [a, b, c] without quotes around the characters.
      * Appends "null" if the array is {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the Appendable to write to
      * @param x the char array to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
+     * @implNote Use {@link #stringOf(char[])} for unambiguous text that preserves delimiters inside the array.
      */
     @Override
     public void appendTo(final Appendable appendable, final char[] x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(SK._BRACKET_L);
-
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    appendable.append(ELEMENT_SEPARATOR);
-                }
-
-                appendable.append(x[i]);
-            }
-
-            appendable.append(SK._BRACKET_R);
-        }
+        AbstractPrimitiveListType.appendTo(appendable, x, N.len(x));
     }
 
     /**
-     * Writes the character representation of a char array to a CharacterWriter.
-     * For a {@link BufferedJsonWriter}, characters are quoted when a character quotation is specified in the config,
-     * and single quotes within characters are escaped when using single quote quotation.
-     * Non-JSON writers ({@link com.landawn.abacus.util.BufferedXmlWriter} and {@link com.landawn.abacus.util.BufferedCsvWriter};
-     * {@code CharacterWriter} is sealed to these and {@link BufferedJsonWriter}) always write the quoted,
-     * escaped array text from {@link #stringOf(char[])} via {@link CharacterWriter#writeCharacter(String)},
-     * independently of {@code config} and {@code charQuotation}, so array delimiters and control characters round-trip.
-     * Writes "null" if the array is {@code null}.
-     * <p>
-     * This method is specifically designed for JSON/XML/CSV serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config for {@link BufferedJsonWriter} instances (a {@code null} config means no surrounding quotation for
-     * {@link BufferedJsonWriter}). It is the streaming counterpart of {@code stringOf} and is invoked by the serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML/CSV (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the characters in brackets, or {@code null} for a null array.
+     * A {@link BufferedJsonWriter} escapes each character for JSON and uses the character quotation
+     * specified in {@code config}. A null configuration or a zero quotation disables surrounding quotes.
+     *
+     * <p>XML and CSV writers always escape the text from {@link #stringOf(char[])} for their output format.
+     * Large arrays are encoded in bounded chunks. The array must remain unchanged during serialization.</p>
      *
      * @param writer the CharacterWriter to write to
      * @param x the char array to write
@@ -413,43 +247,7 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final char[] x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else if (!(writer instanceof BufferedJsonWriter)) {
-            // Non-JSON writers (XML, CSV) must preserve array delimiters and controls until valueOf decodes them.
-            writer.writeCharacter(stringOf(x));
-        } else {
-            writer.write(SK._BRACKET_L);
-
-            final char charQuotation = (config == null) ? SK.CHAR_ZERO : config.getCharQuotation();
-
-            if (charQuotation > 0) {
-                for (int i = 0, len = x.length; i < len; i++) {
-                    if (i > 0) {
-                        writer.write(ELEMENT_SEPARATOR);
-                    }
-
-                    writer.write(charQuotation);
-
-                    if (x[i] == '\'' && charQuotation == '\'') {
-                        writer.write('\\');
-                    }
-
-                    writer.writeCharacter(x[i]);
-                    writer.write(charQuotation);
-                }
-            } else {
-                for (int i = 0, len = x.length; i < len; i++) {
-                    if (i > 0) {
-                        writer.write(ELEMENT_SEPARATOR);
-                    }
-
-                    writer.writeCharacter(x[i]);
-                }
-            }
-
-            writer.write(SK._BRACKET_R);
-        }
+        AbstractPrimitiveListType.serializeTo(writer, x, N.len(x), config);
     }
 
     /**
@@ -461,26 +259,26 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
      * @return a char array containing the unboxed values, or {@code null} if input is null
      * @throws ClassCastException if an element is not a {@code Character}.
      * @throws NullPointerException if an element is {@code null} and cannot be unboxed.
-     * @throws ArrayIndexOutOfBoundsException if the collection supplies more elements during iteration than the size used to allocate the array.
      */
     @MayReturnNull
     @Override
-    public char[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
+    public char[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException {
         if (c == null) {
             return null; // NOSONAR
-        } else if (c.isEmpty()) {
-            return N.EMPTY_CHAR_ARRAY;
         }
 
-        final char[] a = new char[c.size()];
-
+        final int size = c.size();
+        char[] a = size == 0 ? N.EMPTY_CHAR_ARRAY : new char[size];
         int i = 0;
 
         for (final Object e : c) {
+            if (i == a.length) {
+                a = Arrays.copyOf(a, expandedArrayLength(i));
+            }
             a[i++] = (Character) e;
         }
 
-        return a;
+        return i == a.length ? a : Arrays.copyOf(a, i);
     }
 
     /**

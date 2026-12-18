@@ -1,6 +1,7 @@
 package com.landawn.abacus.parser;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -8,15 +9,24 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.IdentityHashSet;
 
 public class ParserConfigTest extends TestBase {
 
@@ -543,5 +553,87 @@ public class ParserConfigTest extends TestBase {
         final Map<Class<?>, Set<String>> mapWithNullKey = new HashMap<>();
         mapWithNullKey.put(null, Set.of("a"));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> config.setIgnoredPropNames(mapWithNullKey));
+    }
+
+    @Test
+    public void valueTypeEqualityRequiresLiteralKeysAndMatchingComparators() {
+        final TreeMap<String, Type<?>> types = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        types.put("Count", Type.of(Integer.class));
+        final JsonDeserConfig sorted = new JsonDeserConfig().setValueTypes(types);
+        assertEquivalent(sorted, sorted.copy(), sorted.copy().copy(), new JsonDeserConfig().setValueTypes(Collections.unmodifiableSortedMap(types)));
+
+        final TreeMap<String, Type<?>> alias = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        alias.put("count", Type.of(Integer.class));
+        assertDifferent(sorted, new JsonDeserConfig().setValueTypes(alias));
+        assertDifferent(sorted, new JsonDeserConfig().setValueType("count", Integer.class));
+        assertDifferent(sorted, new JsonDeserConfig().setValueType("Count", Integer.class));
+
+        // The spellings also collide under String.hashCode(). Hash checks alone cannot distinguish them.
+        final Comparator<String> byLength = Comparator.comparingInt(String::length);
+        final TreeMap<String, Type<?>> first = new TreeMap<>(byLength);
+        final TreeMap<String, Type<?>> second = new TreeMap<>(byLength);
+        first.put("Aa", Type.of(String.class));
+        second.put("BB", Type.of(String.class));
+        assertDifferent(new JsonDeserConfig().setValueTypes(first), new JsonDeserConfig().setValueTypes(second));
+    }
+
+    @Test
+    public void valueTypeEqualityPreservesIdentityAliasesAndAvoidsReorderingViews() {
+        final String key = new String("item");
+        final String alias = new String("item");
+        final IdentityHashMap<String, Type<?>> types = new IdentityHashMap<>();
+        types.put(key, Type.of(Integer.class));
+        final JsonDeserConfig identity = new JsonDeserConfig().setValueTypes(types);
+        assertDifferent(identity, new JsonDeserConfig().setValueType(key, Integer.class));
+        assertDifferent(identity, new JsonDeserConfig().setValueTypes(new IdentityHashMap<>(Map.of(alias, Type.of(Integer.class)))));
+
+        types.put(alias, Type.of(Long.class));
+        final JsonDeserConfig copy = identity.copy();
+        assertEquivalent(identity, copy, copy.copy(), new JsonDeserConfig().setValueTypes(Collections.unmodifiableMap(types)));
+        assertDifferent(identity, copy.setValueType(alias, String.class));
+        assertSame(Type.of(Long.class), identity.getValueType(alias));
+
+        final Map<String, Type<?>> accessOrder = new LinkedHashMap<>(4, 0.75f, true);
+        accessOrder.put("b", Type.of(Long.class));
+        accessOrder.put("a", Type.of(Integer.class));
+        final JsonDeserConfig view = new JsonDeserConfig().setValueTypes(Collections.unmodifiableMap(accessOrder));
+        assertEquivalent(view, view.copy(), new JsonDeserConfig().setValueTypes(accessOrder),
+                new JsonDeserConfig().setValueType("a", Integer.class).setValueType("b", Long.class));
+        assertEquals(List.of("b", "a"), List.copyOf(accessOrder.keySet()));
+    }
+
+    @Test
+    public void ignoredNameEqualityHandlesNestedLookupsAndNullEntries() {
+        final TreeSet<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        names.add("Secret");
+        final JsonSerConfig first = new JsonSerConfig().setIgnoredPropNames(names);
+        assertEquivalent(first, first.copy(), new JsonSerConfig().setIgnoredPropNames(Collections.unmodifiableSortedSet(names)));
+        assertDifferent(first, new JsonSerConfig().setIgnoredPropNames(Set.of("secret")));
+        assertDifferent(new XmlDeserConfig().setIgnoredPropNames(names), new XmlDeserConfig().setIgnoredPropNames(Set.of("secret")));
+
+        final IdentityHashSet<String> identities = new IdentityHashSet<>(Set.of("secret"));
+        assertDifferent(new JsonSerConfig().setIgnoredPropNames(identities), new JsonSerConfig().setIgnoredPropNames(Set.of("secret")));
+        final IdentityHashMap<Class<?>, Set<String>> ignored = new IdentityHashMap<>();
+        ignored.put(Object.class, names);
+        ignored.put(Long.class, null);
+        final JsonDeserConfig identity = new JsonDeserConfig().setIgnoredPropNames(ignored);
+        assertEquivalent(identity, identity.copy(), identity.copy().copy());
+        assertDifferent(identity, new JsonDeserConfig().setIgnoredPropNames(new HashMap<>(ignored)));
+        final JsonSerConfig wrapped = new JsonSerConfig().setIgnoredPropNames(Collections.unmodifiableMap(ignored));
+        assertEquivalent(wrapped, wrapped.copy(), first.copy().setIgnoredPropNames(Long.class, null));
+    }
+
+    private static void assertEquivalent(final ParserConfig<?>... configs) {
+        for (final ParserConfig<?> left : configs) {
+            for (final ParserConfig<?> right : configs) {
+                assertEquals(left, right);
+                assertEquals(left.hashCode(), right.hashCode());
+            }
+        }
+    }
+
+    private static void assertDifferent(final ParserConfig<?> left, final ParserConfig<?> right) {
+        assertNotEquals(left, right);
+        assertNotEquals(right, left);
     }
 }

@@ -21,6 +21,133 @@ import com.landawn.abacus.TestBase;
 @SuppressWarnings("deprecation")
 public class SeidTest extends TestBase {
 
+    @Test
+    public void directSelfReferenceIsPrintableForEachPropertyCount() {
+        final Seid id = Seid.of("User");
+        id.set("parent", id);
+        assertEquals("User: {parent=(this Seid)}", id.toString());
+        id.set("name", "Ada");
+        assertEquals("User: {name=Ada, parent=(this Seid)}", id.toString());
+        id.set("id", 7);
+        assertEquals("User: {id=7, name=Ada, parent=(this Seid)}", id.toString());
+    }
+
+    private static final class GuardedId extends Seid {
+        private final StringBuilder calls = new StringBuilder();
+
+        GuardedId(final String property, final Object value) {
+            super(property, value);
+        }
+
+        GuardedId(final Map<String, Object> properties) {
+            super(properties);
+        }
+
+        @Override
+        public Seid set(final String key, final Object value) {
+            calls.append("single");
+            return super.set(key, value);
+        }
+
+        @Override
+        public void set(final Map<String, Object> values) {
+            calls.append("batch");
+            super.set(values);
+        }
+    }
+
+    @Test
+    public void constructorsDoNotDispatchToOverriddenMutators() {
+        final GuardedId single = new GuardedId("User.id", 3);
+        assertEquals(Seid.of("User.id", 3), single);
+        assertEquals("", single.calls.toString());
+        single.set("id", 5);
+        assertEquals("single", single.calls.toString());
+
+        final GuardedId multi = new GuardedId(Map.of("User.id", 7, "User.version", 1));
+        assertEquals(Seid.of("User.id", 7, "User.version", 1), multi);
+        assertEquals("", multi.calls.toString());
+        multi.set(Map.of("id", 6));
+        assertEquals("batch", multi.calls.toString());
+    }
+
+    @Test
+    public void entityAndKeysComeFromTheSameEntryTraversal() {
+        final Map<String, Object> ordered = new LinkedHashMap<>();
+        ordered.put("Account.user", 3);
+        ordered.put("Other.id", null);
+        ordered.put("Account.details.id", 5);
+        ordered.put("user", 9);
+        final Map<String, Object> source = new AbstractMap<>() {
+            @Override
+            public int size() {
+                return ordered.size();
+            }
+
+            @Override
+            public Set<String> keySet() {
+                throw new AssertionError("A separate key traversal is unnecessary");
+            }
+
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                return ordered.entrySet();
+            }
+        };
+        final Seid result = Seid.create(source);
+        assertEquals("Account", result.entityName());
+        assertEquals("Account: {Account.details.id=5, Other.id=null, user=9}", result.toString());
+        assertEquals(9, result.getInt("Account.user"));
+        assertTrue(result.containsKey("Other.id"));
+        assertFalse(result.containsKey("id"));
+        ordered.clear();
+        assertEquals(3, result.size());
+    }
+
+    @Test
+    public void bulkUpdatesCollapseAliasesAndValidateBeforeChangingTheId() {
+        final Map<String, Object> props = new LinkedHashMap<>();
+        props.put("Account.id", 1);
+        props.put("id", null);
+        final Seid id = Seid.create(props);
+        assertEquals(1, id.size());
+        assertEquals("Account: {id=null}", id.toString());
+        assertEquals(Seid.of("Account.id", null), id);
+        final Seid copy = id.copy();
+        copy.set("Account.id", 4);
+        assertNull(id.get("id"));
+        id.set("Account.version", 2);
+        props.put("Account.version", 3);
+        props.put(null, "error");
+        assertThrows(IllegalArgumentException.class, () -> id.set(props));
+        assertThrows(IllegalArgumentException.class, () -> new Seid(props));
+        assertEquals("Account: {id=null, version=2}", id.toString());
+        assertEquals("Account: {id=4}", copy.toString());
+    }
+
+    @Test
+    public void nullBeanPropertyNameIsRejectedAsAnArgument() {
+        final SimpleUser user = new SimpleUser(7, "Bob");
+        assertThrows(IllegalArgumentException.class, () -> Seid.create(user, Collections.singletonList(null)));
+    }
+
+    @com.landawn.abacus.annotation.Id({ "tenant", "userId" })
+    public record CompositeUser(String tenant, @com.landawn.abacus.annotation.Column("user_id") long userId, String ignored) {
+    }
+
+    @Test
+    public void inferredIdPropertiesMatchExplicitNamesAndAliases() {
+        final CompositeUser user = new CompositeUser("acme", 123L, "name");
+        final EntityId expected = EntityId.of("CompositeUser", "tenant", "acme", "userId", 123L);
+        assertEquals(expected, Seid.create(user));
+        assertEquals(expected, EntityId.create(user, java.util.List.of("USER_ID", "tenant")));
+        assertEquals("CompositeUser: {tenant=acme, userId=123}", Seid.create(user).toString());
+
+        record User(@com.landawn.abacus.annotation.Id Long id, String name) {
+        }
+        assertEquals(Seid.of("User.id", 123L), Seid.create(new User(123L, "John")));
+    }
+
     public static class SimpleUser {
         private int id;
         private String name;

@@ -23,10 +23,107 @@ import org.junit.jupiter.api.io.TempDir;
 
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.util.NamingPolicy;
 
 @Tag("unit")
 public class ParserUtilMetadataPerformance20261030Test {
     private static volatile Object observed;
+
+    public static class TaggedBean {
+        public String firstName = "Ada";
+        @JsonXmlField(name = "alias")
+        public int other = 2;
+        public transient int count = 3;
+        @JsonXmlField(ignore = true)
+        public int extra = 4;
+    }
+
+    @Test
+    public void jsonExclusionUsesOneSnapshotPerBean() {
+        final TaggedBean bean = new TaggedBean();
+        bean.other = 0;
+        final JsonSerConfig config = new JsonSerConfig() {
+            private int calls;
+
+            @Override
+            public Exclusion getExclusion() {
+                return calls++ == 0 ? Exclusion.DEFAULT : null;
+            }
+        };
+        final String text = ParserFactory.createJsonParser().serialize(bean, config);
+        assertFalse(text.contains("alias"), text);
+        assertTrue(text.contains("Ada"), text);
+    }
+
+    @Test
+    public void jsonAndXmlUseOneNamingPolicySnapshotPerBean() {
+        final TaggedBean bean = new TaggedBean();
+        final JsonSerConfig json = new JsonSerConfig() {
+            private boolean supplied;
+
+            @Override
+            public NamingPolicy getPropNamingPolicy() {
+                if (supplied) {
+                    return null;
+                }
+                supplied = true;
+                return NamingPolicy.SNAKE_CASE;
+            }
+        };
+        final String serialized = ParserFactory.createJsonParser().serialize(bean, json);
+        assertTrue(serialized.contains("\"first_name\""), serialized);
+        assertTrue(serialized.contains("\"alias\""), serialized);
+        for (final XmlParser parser : java.util.List.of(ParserFactory.createAbacusXmlParser(), ParserFactory.createXmlParser())) {
+            final XmlSerConfig xml = new XmlSerConfig() {
+                private boolean supplied;
+
+                @Override
+                public NamingPolicy getPropNamingPolicy() {
+                    if (supplied) {
+                        return null;
+                    }
+                    supplied = true;
+                    return NamingPolicy.SNAKE_CASE;
+                }
+            };
+            final String text = parser.serialize(bean, xml.setTagByPropertyName(true).setWriteTypeInfo(false));
+            assertTrue(text.contains("<tagged_bean>"), text);
+            assertTrue(text.contains("<first_name>Ada</first_name>"), text);
+            assertTrue(text.contains("<alias>2</alias>"), text);
+        }
+    }
+
+    @Test
+    public void xmlFragmentsAreDeferredAndReusedOnlyForIncludedProperties() throws Exception {
+        final TaggedBean bean = new TaggedBean();
+        ParserUtil.refreshBeanPropInfo(TaggedBean.class);
+        final ParserUtil.BeanInfo info = ParserUtil.getBeanInfo(TaggedBean.class);
+        final var beanTags = ParserUtil.BeanInfo.class.getDeclaredField("xmlNameTags");
+        final var propTags = ParserUtil.PropInfo.class.getDeclaredField("xmlNameTags");
+        beanTags.setAccessible(true);
+        propTags.setAccessible(true);
+        ParserFactory.createJsonParser().serialize(bean);
+        assertNull(beanTags.get(info));
+        for (final ParserUtil.PropInfo prop : info.propInfoList) {
+            assertNull(propTags.get(prop));
+        }
+
+        final XmlParser parser = ParserFactory.createXmlParser();
+        final XmlSerConfig config = XmlSerConfig.create().setSkipTransientField(true);
+        final String xml = parser.serialize(bean, config);
+        assertFalse(xml.contains("count"), xml);
+        final Object tagArray = beanTags.get(info);
+        final Object aliasTags = propTags.get(info.getPropInfo("alias"));
+        assertNotNull(tagArray);
+        assertNotNull(aliasTags);
+        assertNull(propTags.get(info.getPropInfo("count")));
+        assertNull(propTags.get(info.getPropInfo("extra")));
+        assertTrue(parser.serialize(bean, config.setSkipTransientField(false)).contains("count"));
+        assertSame(tagArray, beanTags.get(info));
+        assertSame(aliasTags, propTags.get(info.getPropInfo("alias")));
+        assertNotNull(propTags.get(info.getPropInfo("count")));
+        assertNull(propTags.get(info.getPropInfo("extra")));
+    }
 
     @Test
     public void tolerantAliasesKeepTheirRankingCaseRulesAndUnicodeMatching() {

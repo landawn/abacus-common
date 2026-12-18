@@ -1380,21 +1380,10 @@ public class ParallelIteratorCharStreamTest extends TestBase {
         assertEquals(java.util.Arrays.asList("1a", "1d", "2a", "2d"), res);
         assertTrue(closed.get());
 
-        final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
-        // Review 2026-11-28: the mapper fails exactly once, so the other workers stop only because that failure stops them;
-        // a broken stop would drain the bounded source (1,000,000 mapper calls) instead of returning promptly.
-        final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
-        final java.util.concurrent.atomic.AtomicInteger callsAfterFailure = new java.util.concurrent.atomic.AtomicInteger();
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                () -> CharStream.generate(() -> (char) ('a' + (seq.incrementAndGet() % 26))).limit(1_000_000).parallel(3).flatMapArrayToObj(c -> {
-                    if (failed.get()) {
-                        callsAfterFailure.incrementAndGet();
-                    } else if (seq.get() >= 10 && failed.compareAndSet(false, true)) {
-                        throw new IllegalStateException("boom");
-                    }
-                    return new String[0];
-                }).toList());
-        org.junit.jupiter.api.Assertions.assertTrue(failed.get());
-        org.junit.jupiter.api.Assertions.assertTrue(callsAfterFailure.get() < 1000, "mapper calls after the failure: " + callsAfterFailure.get());
+        ParallelStreamConcurrencyTest
+                .checkArrayMapperFailure((reads, executor, mapper) -> CharStream.generate(() -> (char) ('a' + (reads.incrementAndGet() % 26)))
+                        .limit(1_000_000)
+                        .parallel(3, executor)
+                        .flatMapArrayToObj(v -> mapper.get()));
     }
 }

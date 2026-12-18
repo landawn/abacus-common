@@ -26,7 +26,7 @@ import com.landawn.abacus.util.cs;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * ObjBiIntPredicate<String> isSubstringValid = (str, start, end) ->
- *     start >= 0 && end <= str.length() && start < end;
+ *     start >= 0 && start <= end && end <= str.length();
  * boolean valid = isSubstringValid.test("Hello", 0, 5);   // returns true
  *
  * ObjBiIntPredicate<int[][]> isValidPosition = (matrix, row, col) ->
@@ -45,7 +45,7 @@ import com.landawn.abacus.util.cs;
  * @see java.util.function.BiPredicate
  */
 @FunctionalInterface
-public interface ObjBiIntPredicate<T> extends Throwables.ObjBiIntPredicate<T, RuntimeException> { // NOSONAR //NOSONAR
+public interface ObjBiIntPredicate<T> extends Throwables.ObjBiIntPredicate<T, RuntimeException> { //NOSONAR
     /**
      * Evaluates this predicate on the given arguments.
      *
@@ -63,7 +63,7 @@ public interface ObjBiIntPredicate<T> extends Throwables.ObjBiIntPredicate<T, Ru
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjBiIntPredicate<String> isInBounds = (str, start, end) ->
-     *     start >= 0 && end <= str.length();
+     *     start >= 0 && start <= end && end <= str.length();
      * ObjBiIntPredicate<String> isOutOfBounds = isInBounds.negate();
      * isOutOfBounds.test("Hello", -1, 5);   // returns true
      * }</pre>

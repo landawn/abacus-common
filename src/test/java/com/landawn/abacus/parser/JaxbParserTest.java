@@ -1,5 +1,6 @@
 package com.landawn.abacus.parser;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -34,6 +35,7 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 
+import javax.xml.namespace.QName;
 import javax.xml.parsers.SAXParser;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -48,6 +50,7 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.XmlUtil;
 
+import jakarta.xml.bind.JAXBElement;
 import jakarta.xml.bind.annotation.XmlAttribute;
 import jakarta.xml.bind.annotation.XmlElement;
 import jakarta.xml.bind.annotation.XmlRootElement;
@@ -62,6 +65,20 @@ public class JaxbParserTest extends TestBase {
     @BeforeEach
     public void setUp() {
         parser = new JaxbParser();
+    }
+
+    @Test
+    public void primitiveArrayRootRetainsItsActualJaxbType() {
+        final byte[] value = { 0, 1, -1, -128 };
+        // Object as the declared type makes JAXB include its schema type on the root.
+        final String xml = parser.serialize(new JAXBElement<>(new QName("value"), Object.class, value));
+        assertArrayEquals(value, parser.deserialize(xml, byte[].class));
+        assertArrayEquals(value, parser.deserialize(new StringReader(xml), byte[].class));
+        assertThrows(ParsingException.class, () -> parser.deserialize(xml, Byte[].class));
+        assertThrows(ParsingException.class, () -> parser.deserialize(xml, Object[].class));
+
+        final String number = parser.serialize(new JAXBElement<>(new QName("value"), Object.class, 7));
+        assertEquals(7, parser.deserialize(number, int.class));
     }
 
     @XmlRootElement
@@ -300,6 +317,34 @@ public class JaxbParserTest extends TestBase {
     }
 
     @Test
+    public void eachJaxbOperationValidatesOnlyOnceBeforeUsingItsSourceOrDestination() throws IOException {
+        final File file = tempDir.resolve("person.xml").toFile();
+        final Person person = new Person("Beth", 24);
+        final Type<Person> type = Type.of(Person.class);
+        final XmlSerConfig write = new XmlSerConfig() {
+            @Override
+            public Map<Class<?>, Set<String>> getIgnoredPropNames() {
+                // A second check after opening the stream would reject a write that has already truncated the file.
+                return file.exists() ? Map.of(Person.class, Set.of("age")) : null;
+            }
+        };
+        parser.serialize(person, write, file);
+        assertEquals(person, parser.deserialize(file, type));
+
+        final XmlDeserConfig read = new XmlDeserConfig() {
+            private boolean checked;
+
+            @Override
+            public Map<Class<?>, Set<String>> getIgnoredPropNames() {
+                assertFalse(checked);
+                checked = true;
+                return null;
+            }
+        };
+        assertEquals(person, parser.deserialize(file, read, type));
+    }
+
+    @Test
     public void testSerializeNullToFile() throws IOException {
         File file = tempDir.resolve("null.xml").toFile();
         parser.serialize(null, null, file);
@@ -489,9 +534,19 @@ public class JaxbParserTest extends TestBase {
 
     private static final class CloseTrackingInputStream extends ByteArrayInputStream {
         int closeCalls;
+        int stalls;
 
         CloseTrackingInputStream(final String xml) {
             super(xml.getBytes(StandardCharsets.UTF_8));
+        }
+
+        @Override
+        public synchronized int read(final byte[] bytes, final int offset, final int length) {
+            if (length > 0 && stalls > 0) {
+                stalls--;
+                return 0;
+            }
+            return super.read(bytes, offset, length);
         }
 
         @Override
@@ -503,15 +558,56 @@ public class JaxbParserTest extends TestBase {
 
     private static final class CloseTrackingReader extends StringReader {
         int closeCalls;
+        int stalls;
 
         CloseTrackingReader(final String xml) {
             super(xml);
         }
 
         @Override
+        public int read(final char[] chars, final int offset, final int length) throws IOException {
+            if (length > 0 && stalls > 0) {
+                stalls--;
+                return 0;
+            }
+            return super.read(chars, offset, length);
+        }
+
+        @Override
         public void close() {
             closeCalls++;
             super.close();
+        }
+    }
+
+    @Test
+    public void xmlInputsRetryOneStalledReadWithoutChangingOwnership() {
+        assertXmlReadProgress(parser, true);
+        assertXmlReadProgress(ParserFactory.createXmlParser(), true);
+        assertXmlReadProgress(ParserFactory.createAbacusXmlParser(), true);
+        assertXmlReadProgress(ParserFactory.createXmlDOMParser(), false);
+        assertXmlReadProgress(ParserFactory.createAbacusXmlDOMParser(), false);
+        assertXmlReadProgress(ParserFactory.createAbacusXmlSAXParser(), false);
+    }
+
+    private static void assertXmlReadProgress(final XmlParser xml, final boolean borrowed) {
+        for (int stalls = 1; stalls <= 2; stalls++) {
+            final CloseTrackingInputStream bytes = new CloseTrackingInputStream(PERSON_XML);
+            final CloseTrackingReader chars = new CloseTrackingReader(PERSON_XML);
+            bytes.stalls = stalls;
+            chars.stalls = stalls;
+            if (stalls == 1) {
+                assertEquals(new Person("Ines", 31), xml.deserialize(bytes, Person.class));
+                assertEquals(new Person("Ines", 31), xml.deserialize(chars, Person.class));
+            } else {
+                // Xerces can combine bytes from different read attempts into a spurious element name.
+                assertThrows(UncheckedIOException.class, () -> xml.deserialize(bytes, Person.class));
+                assertThrows(UncheckedIOException.class, () -> xml.deserialize(chars, Person.class));
+            }
+            if (borrowed) {
+                assertEquals(0, bytes.closeCalls);
+                assertEquals(0, chars.closeCalls);
+            }
         }
     }
 
@@ -963,7 +1059,7 @@ public class JaxbParserTest extends TestBase {
         final R2FailingOutputStream underlying = new R2FailingOutputStream(true, false);
         final java.io.BufferedOutputStream buffered = new java.io.BufferedOutputStream(underlying);
 
-        final UncheckedIOException e = assertThrows(UncheckedIOException.class, () -> parser.serializeToOwnedStream(g14Doc(3, -1), null, buffered));
+        final UncheckedIOException e = assertThrows(UncheckedIOException.class, () -> parser.serializeToOwnedStream(g14Doc(3, -1), buffered));
 
         assertTrue(r2CausedBy(e, "r2 disk full"), String.valueOf(e));
         assertEquals(1, e.getSuppressed().length);
@@ -977,8 +1073,7 @@ public class JaxbParserTest extends TestBase {
     public void testSerializeToOwnedStream_closeFailureAfterSuccessIsReported() {
         final R2FailingOutputStream underlying = new R2FailingOutputStream(false, true);
 
-        final IOException e = assertThrows(IOException.class,
-                () -> parser.serializeToOwnedStream(g14Doc(3, -1), null, new java.io.BufferedOutputStream(underlying)));
+        final IOException e = assertThrows(IOException.class, () -> parser.serializeToOwnedStream(g14Doc(3, -1), new java.io.BufferedOutputStream(underlying)));
 
         assertEquals("r2 close failure", e.getMessage());
         assertEquals(0, e.getSuppressed().length);
@@ -986,7 +1081,7 @@ public class JaxbParserTest extends TestBase {
 
         final R2FailingOutputStream clean = new R2FailingOutputStream(false, false);
         final RuntimeException adapterFailure = assertThrows(RuntimeException.class,
-                () -> parser.serializeToOwnedStream(g14Doc(3, 1), null, new java.io.BufferedOutputStream(clean)));
+                () -> parser.serializeToOwnedStream(g14Doc(3, 1), new java.io.BufferedOutputStream(clean)));
 
         assertTrue(r2CausedBy(adapterFailure, "G14 adapter failure on fail-1 \u00e9\u4e2d some padding text to make the element wider 1")
                 || String.valueOf(adapterFailure).contains("G14 adapter failure"), String.valueOf(adapterFailure));

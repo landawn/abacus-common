@@ -1,6 +1,7 @@
 package com.landawn.abacus.parser;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,13 +13,17 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
+import org.apache.avro.Schema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -256,6 +261,69 @@ public class ParserTest extends TestBase {
         testObject = new TestObject("testValue");
         serConfig = new TestSerializationConfig();
         deserConfig = new TestDeserializationConfig();
+    }
+
+    @Test
+    public void testNativeParsersSurfaceSuppressedPrintFailuresOnce() {
+        final JsonParser json = ParserFactory.createJsonParser();
+        assertPrintFailures(json, "raw", true);
+        for (final Parser<?, ?> format : List.of(json, ParserFactory.createXmlParser(), ParserFactory.createAbacusXmlParser())) {
+            assertPrintFailures(format, null, true);
+            assertPrintFailures(format, Map.of("key", "value"), true);
+        }
+    }
+
+    @Test
+    public void testJaxbSurfacesSuppressedPrintFailures() {
+        final XmlParser jaxb = ParserFactory.createJaxbParser();
+        assertPrintFailures(jaxb, null, true);
+        // A JAXB provider may flush during marshalling as well as when the parser finishes.
+        assertPrintFailures(jaxb, new JaxbParserTest.Person("Jane", 32), false);
+    }
+
+    @Test
+    public void testKryoSurfacesSuppressedPrintFailures() {
+        assertPrintFailures(ParserFactory.createKryoParser(), "value", true);
+    }
+
+    @Test
+    public void testAvroSurfacesSuppressedPrintFailures() {
+        final AvroParser avro = ParserFactory.createAvroParser();
+        final AvroSerConfig config = new AvroSerConfig().setSchema(Schema.createMap(Schema.create(Schema.Type.STRING)));
+        for (final Object value : new Object[] { null, Map.of("key", "value") }) {
+            final FailingFlushStream destination = new FailingFlushStream();
+            assertThrows(UncheckedIOException.class, () -> avro.serialize(value, config, new PrintStream(destination)));
+            assertFalse(destination.closed);
+        }
+    }
+
+    private static void assertPrintFailures(final Parser<?, ?> format, final Object value, final boolean singleFlush) {
+        final FailingFlushStream bytes = new FailingFlushStream();
+        final FailingFlushStream text = new FailingFlushStream();
+        assertThrows(UncheckedIOException.class, () -> format.serialize(value, new PrintStream(bytes)), format.getClass().getName());
+        assertThrows(UncheckedIOException.class, () -> format.serialize(value, new PrintWriter(text)), format.getClass().getName());
+        assertFalse(bytes.closed);
+        assertFalse(text.closed);
+        if (singleFlush) {
+            assertEquals(1, bytes.flushes);
+            assertEquals(1, text.flushes);
+        }
+    }
+
+    private static final class FailingFlushStream extends ByteArrayOutputStream {
+        int flushes;
+        boolean closed;
+
+        @Override
+        public void flush() throws IOException {
+            flushes++;
+            throw new IOException("flush failed");
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
     }
 
     @Test

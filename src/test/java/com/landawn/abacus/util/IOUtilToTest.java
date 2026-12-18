@@ -18,6 +18,44 @@ public class IOUtilToTest extends IOUtilTestSupport {
     // toFile
 
     @Test
+    public void testToFile_rejectsLiteralNulAsWellAsEscapedNul() throws Exception {
+        final URL literal = new URL("file", "", "/tmp/a\0b");
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.toFile(literal));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.toFile(new URL("file:///tmp/a%00b")));
+        assertEquals("a%00b", IOUtil.toFile(new URL("file:///tmp/a%2500b")).getName());
+    }
+
+    @Test
+    public void testToFile_rejectsMissingPathFromCustomHandler() throws Exception {
+        final URL url = new URL(null, "file:missing", new java.net.URLStreamHandler() {
+            @Override
+            protected void parseURL(final URL target, final String spec, final int start, final int limit) {
+                setURL(target, "file", "", -1, null, null, null, null, null);
+            }
+
+            @Override
+            protected java.net.URLConnection openConnection(final URL target) {
+                throw new AssertionError();
+            }
+        });
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.toFile(url));
+    }
+
+    @Test
+    public void testToFile_queryStartsAtFirstLiteralQuestionMark() throws Exception {
+        assertEquals(new File("/tmp/f"), IOUtil.toFile(new URL("file", "", "/tmp/f?x?y")));
+        assertEquals(new File("/tmp/f?x"), IOUtil.toFile(new URL("file", "", "/tmp/f%3Fx?y")));
+    }
+
+    @Test
+    public void testToFile_usesPathDecodingForMixedUtf8AndLiteralPluses() throws Exception {
+        final String name = "a+b+ \u20ac\ud83d\ude03%zz%\uff10\uff11\ufffd(";
+        assertEquals(name, IOUtil.toFile(new URL("file:///tmp/a+b%2B%20%E2%82%AC%F0%9F%98%83%zz%\uff10\uff11%E2%28")).getName());
+        assertEquals(new File("relative name.txt").getAbsoluteFile(), IOUtil.toFile(IOUtil.toUrl(new File("relative name.txt"))));
+    }
+
+    @Test
     public void testToFile_DecodesUtf8AndMalformedPercent() throws Exception {
         final File file = IOUtil.toFile(new URL("file:/tmp/a%20b/%E2%82%AC%2B%25bad%zz.txt"));
         final String path = file.getPath();

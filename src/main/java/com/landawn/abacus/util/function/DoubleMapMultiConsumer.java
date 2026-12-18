@@ -54,8 +54,8 @@ public interface DoubleMapMultiConsumer extends java.util.stream.DoubleStream.Do
      * <pre>{@code
      * DoubleStream.of(1.5, 2.5, 3.5)
      *     .mapMulti((value, consumer) -> {
-     *         // Generate values from 0.0 to value with step 1.0
-     *         for (double i = 0.0; i < value; i += 1.0) {
+     *         // Emit at most four non-negative integers smaller than the input.
+     *         for (int i = 0; i < 4 && i < value; i++) {
      *             consumer.accept(i);
      *         }
      *     })

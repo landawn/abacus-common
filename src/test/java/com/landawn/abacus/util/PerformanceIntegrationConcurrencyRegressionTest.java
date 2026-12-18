@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -10,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -30,30 +32,38 @@ class PerformanceIntegrationConcurrencyRegressionTest extends TestBase {
     @Test
     void failedAnyOfListenerRegistrationsReleaseCallbacksAndRemainRetryable() throws Exception {
         final IllegalStateException rejected = new IllegalStateException("listener registration rejected");
+        final List<BiConsumer<? super Integer, ? super Throwable>> rejectedCallbacks = new ArrayList<>();
         final CompletableFuture<Integer> input = new CompletableFuture<>() {
-            private int attempts;
-
             @Override
             public CompletableFuture<Integer> whenComplete(final BiConsumer<? super Integer, ? super Throwable> action) {
-                if (++attempts <= 20) {
+                if (rejectedCallbacks.size() < 20) {
+                    rejectedCallbacks.add(action);
                     throw rejected;
                 }
                 return super.whenComplete(action);
             }
         };
         final ContinuableFuture<Integer> aggregate = Futures.anyOf(input);
-        final Field callbacksField = aggregate.future.getClass().getDeclaredField("completionListeners");
-        callbacksField.setAccessible(true);
-        final List<?> callbacks = (List<?>) callbacksField.get(aggregate.future);
+        // Observer storage is allocated on the first wait and released at settlement.
+        // Inspect the current field so a local reference cannot keep a discarded callback alive.
+        final Field observersField = aggregate.future.getClass().getDeclaredField("observers");
+        observersField.setAccessible(true);
+        assertThrows(TimeoutException.class, () -> aggregate.get(0, TimeUnit.NANOSECONDS));
+        assertEquals(0, ((Object[]) observersField.get(aggregate.future)).length, "Polling needs no callback storage");
         for (int i = 0; i < 20; i++) {
             assertSame(rejected, assertThrows(IllegalStateException.class, () -> aggregate.get(1, TimeUnit.MILLISECONDS)));
-            assertTrue(callbacks.isEmpty(), "A failed registration must not accumulate a retained callback");
+            final Object[] observers = (Object[]) observersField.get(aggregate.future);
+            assertEquals(1, observers.length);
+            assertNull(observers[0], "A failed registration must release the callback");
         }
         assertThrows(TimeoutException.class, () -> aggregate.get(1, TimeUnit.MILLISECONDS));
-        assertEquals(1, callbacks.size(), "The successful pending registration stays owned by the aggregate");
+        assertInstanceOf(BiConsumer.class, ((Object[]) observersField.get(aggregate.future))[0],
+                "The successful pending registration stays owned by the aggregate");
+        rejectedCallbacks.forEach(action -> action.accept(-1, null));
+        assertFalse(aggregate.isDone(), "Late callbacks from rejected attempts must not settle the retry");
         input.complete(42);
         assertEquals(42, aggregate.get());
-        assertTrue(callbacks.isEmpty(), "Terminal publication releases the successful registration");
+        assertEquals(0, ((Object[]) observersField.get(aggregate.future)).length, "Terminal publication releases all callback storage");
     }
 
     @Test

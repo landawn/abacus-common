@@ -188,27 +188,17 @@ public class RowIdType extends AbstractType<RowId> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is an instance of the {@link RowId} class handled by this type;
-     * otherwise the conversion is not supported.
-     * Unlike the inherited default, this method never serializes the value: {@code AbstractType.valueOf(Object)}
-     * renders {@code obj} with the handler registered for its own runtime class and feeds that text to
-     * {@link #valueOf(String)}, which always throws - a {@code RowId} cannot be rebuilt from text.
+     * Accepts a compatible {@link RowId} without invoking {@link RowId#toString()}.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same {@link RowId} instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if {@code obj}
-     *         is {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public RowId valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("RowId cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "RowId");
     }
 
     /**
@@ -229,11 +219,12 @@ public class RowIdType extends AbstractType<RowId> {
      * @param columnIndex the 1-based index of the column to retrieve
      * @return the RowId value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}
      * @throws SQLException if a database access error occurs or the column index is invalid
      */
     @Override
     public RowId get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getRowId(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getRowId(columnIndex));
     }
 
     /**
@@ -254,11 +245,12 @@ public class RowIdType extends AbstractType<RowId> {
      * @param columnName the label of the column to retrieve (column name or alias)
      * @return the RowId value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}
      * @throws SQLException if a database access error occurs or the column label is not found
      */
     @Override
     public RowId get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getRowId(columnName);
+        return Utils.jdbcValue(clazz, rs.getRowId(columnName));
     }
 
     /**
@@ -268,8 +260,11 @@ public class RowIdType extends AbstractType<RowId> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<RowId> type = TypeFactory.getType(RowId.class);
-     * PreparedStatement stmt = conn.prepareStatement("UPDATE users SET status = ? WHERE ROWID = ?");
-     * type.set(stmt, 2, rowId);   // Set RowId at parameter index 2
+     * try (PreparedStatement stmt = conn.prepareStatement("UPDATE users SET status = ? WHERE ROWID = ?")) {
+     *     stmt.setString(1, "active");
+     *     type.set(stmt, 2, rowId);
+     *     stmt.executeUpdate();
+     * }
      * }</pre>
      *
      * @param statement the PreparedStatement to set the parameter on
@@ -290,8 +285,11 @@ public class RowIdType extends AbstractType<RowId> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<RowId> type = TypeFactory.getType(RowId.class);
-     * CallableStatement stmt = conn.prepareCall("{call update_user_status(?, ?)}");
-     * type.set(stmt, "user_rowid", rowId);   // Set RowId by parameter name
+     * try (CallableStatement stmt = conn.prepareCall("{call update_user_status(?, ?)}")) {
+     *     stmt.setString("status", "active");
+     *     type.set(stmt, "user_rowid", rowId);
+     *     stmt.execute();
+     * }
      * }</pre>
      *
      * @param statement the CallableStatement to set the parameter on
@@ -317,13 +315,7 @@ public class RowIdType extends AbstractType<RowId> {
      */
     @Override
     public void appendTo(final Appendable appendable, final RowId x) throws NullPointerException, IOException {
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -343,14 +335,8 @@ public class RowIdType extends AbstractType<RowId> {
      * }
      * }</pre>
      *
-     * <p>
-     * This method writes the display form of {@code x} to the {@code CharacterWriter}. The value is unquoted and
-     * unescaped, and the supplied serialization config is not applied. Because this type reports
-     * {@link #isSerializable()} as {@code false}, the resulting driver-specific text is not guaranteed to be valid
-     * standalone JSON or to round-trip. It is the streaming counterpart of {@code stringOf}.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> both methods produce the same plain, driver-specific display rendering;
-     * neither applies JSON/XML quoting or escaping.
+     * <p>This is driver-specific display text. It is written without escaping or quotation,
+     * so it may be unsuitable as standalone JSON or XML.</p>
      *
      * @param writer the CharacterWriter to write to
      * @param x the RowId to write; may be {@code null}
@@ -362,16 +348,11 @@ public class RowIdType extends AbstractType<RowId> {
     public void serializeTo(final CharacterWriter writer, final RowId x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         Objects.requireNonNull(writer);
 
-        if (x == null) {
+        final String text = x == null ? null : stringOf(x);
+        if (text == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                writer.write(str);
-            }
+            writer.write(text);
         }
     }
 }

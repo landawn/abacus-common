@@ -72,7 +72,7 @@ public interface DoubleNFunction<R> extends Throwables.DoubleNFunction<R, Runtim
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleNFunction<Double> sum = args -> DoubleStream.of(args).sum();
-     * DoubleNFunction<String> formatted = sum.andThen(d -> String.format("%.2f", d));
+     * DoubleNFunction<String> formatted = sum.andThen(d -> String.format(Locale.ROOT, "%.2f", d));
      * String result = formatted.apply(1.1, 2.2, 3.3);   // "6.60"
      * }</pre>
      *

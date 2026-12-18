@@ -19,6 +19,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Writer;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -27,9 +30,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.Deque;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,11 +39,10 @@ import java.util.Map.Entry;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Random;
+import java.util.RandomAccess;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
@@ -65,11 +65,9 @@ import java.util.stream.Collector;
 
 import com.landawn.abacus.exception.TooManyElementsException;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.BiFunctions;
@@ -88,6 +86,8 @@ import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Indexed;
 import com.landawn.abacus.util.IntFunctions;
+import com.landawn.abacus.util.IntList;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.Iterables;
 import com.landawn.abacus.util.Iterators;
 import com.landawn.abacus.util.Joiner;
@@ -243,174 +243,739 @@ abstract class AbstractStream<T> extends Stream<T> {
             return skip(0);
         }
 
-        final long skip = step - 1;
         final ObjIteratorEx<T> iter = iteratorEx();
+        if (hasSplitParts(iter)) {
+            return firstPart(iter, false);
+        }
 
-        // deep review 2026-11-30 (round 10, P12): a named local class (formerly anonymous), so that an in-memory upstream
-        // gets the subclass below with a terminal count, and any other upstream exactly this class, as before.
-        class StepIterator extends ObjIteratorEx<T> {
-            // Same shape as Seq.step: the gap is skipped on the way *in* to the next element, not on the way out of
-            // the previous one. Skipping eagerly inside next() made step(n).first() pull n source elements (visible
-            // through an upstream peek/onEach, wasteful for resource-backed or generated sources, and able to throw
-            // for a gap element that is never needed).
-            long remainingGap = 0;
-            private final long[] gapLeft = new long[1];
-            // deep review 2026-11-30 (round 7, step): see skipGap(); looked up once, it is too slow for the per-gap path.
-            private final boolean resumableUpstream = ObjIteratorEx.skipKind(iter) != ObjIteratorEx.SKIP_BY_OWN_ADVANCE;
+        if (iter instanceof SelectionIterator<?> previous && previous.directSteps >= SelectionIterator.STEP_LIMIT - 1) {
+            return newStream(new NestedStepIterator<>(this, iter, step), isSorted(), comparator());
+        }
 
-            @Override
-            public boolean hasNext() {
+        final boolean sized = iter instanceof ObjIteratorEx.BufferedIterator || iter instanceof DirectSelection || iter instanceof FiniteCycleIterator<?>
+                || iter instanceof SizedStepIterator<?>;
+        final ObjIteratorEx<T> iterator = sized ? new SizedStepIterator<>(this, iter, step) : new StepIterator<>(this, iter, step);
+        return newStream(iterator, isSorted(), comparator());
+    }
+
+    // A pending skip, first-element hook or first cycle can hide a seekable run.
+    // Check between batches so an unknown input still takes the ordinary callback path.
+    private abstract static class SelectionIterator<T> extends ObjIteratorEx<T> implements PrefixPosition, InternalUtil.SelectionStage<ObjIteratorEx<T>> {
+        final byte directSteps;
+        ObjIteratorEx<T> input;
+        boolean reading;
+        boolean selected;
+
+        SelectionIterator(final ObjIteratorEx<T> input, final boolean stepping) {
+            this.input = input;
+            final int previous = input instanceof SelectionIterator<?> stage ? stage.directSteps : input.canReadWithoutCallback() ? 0 : -1;
+            directSteps = (byte) (stepping && previous >= 0 ? Math.min(STEP_LIMIT, previous + 1) : previous);
+            selected = input instanceof DirectSelection || directSteps == STEP_LIMIT;
+        }
+
+        @Override
+        public final byte directSteps() {
+            return directSteps;
+        }
+
+        @Override
+        public final ObjIteratorEx<T> selectionInput() {
+            return input;
+        }
+
+        @Override
+        public final long selectionStride() {
+            return this instanceof StepIterator<T> stage ? stage.step : 0;
+        }
+
+        @Override
+        public final long selectionGap() {
+            if (this instanceof StepIterator<T> stage) {
+                return stage.remainingGap;
+            }
+            return input == null ? -1 : ((InterspersingIterator<T>) this).insert ? 1 : 0;
+        }
+
+        @Override
+        public final void selectionGap(final long gap) {
+            if (gap < 0) {
+                finish();
+                return;
+            }
+            selected = true;
+            if (this instanceof StepIterator<T> stage) {
+                stage.remainingGap = gap;
+            } else {
+                ((InterspersingIterator<T>) this).insert = gap != 0;
+            }
+        }
+
+        abstract long outputSize(long size);
+
+        abstract BigInteger outputSize(BigInteger size);
+
+        abstract void advanceKnown(long outputs);
+
+        abstract void finish();
+
+        abstract long countKnown(BigInteger size, long skipped, long cap);
+
+        @Override
+        ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+            return inputSize(counting, false) == null ? this : null;
+        }
+
+        // Only a count may drain a stage that knows its size but cannot seek.
+        // A seek through a pass-through last mapper must leave the final value pending.
+        private BigInteger inputSize(final boolean counting, final boolean reserveLast) {
+            if (!selected) {
+                return null;
+            }
+            if (input instanceof InterspersingIterator<?> layers && layers.nested()) {
+                return layers.groupSize(counting, reserveLast);
+            }
+            return counting ? IteratorStream.beforeLastSource(input).knownSizeForCount() : positionSize(input, reserveLast);
+        }
+
+        @Override
+        BigInteger knownSizeForCount() {
+            return outputSize(inputSize(true, false));
+        }
+
+        @Override
+        public BigInteger wideSize(final boolean reserveLast) {
+            return outputSize(inputSize(false, reserveLast));
+        }
+
+        @Override
+        final long skipBufferedResults(final long limit) {
+            return skipKnown(limit, false);
+        }
+
+        @Override
+        final long skipBeforeLast(final long limit) {
+            return skipKnown(limit, true);
+        }
+
+        private long skipKnown(final long limit, final boolean keepLast) {
+            if (!selected || limit <= 0) {
+                return 0;
+            }
+            checkSelection(reading);
+            reading = true;
+            try {
+                final long available = input.supportsFailureAtomicAdvance() ? input.remainingForCount() : -1;
+                if (available < 0 && this instanceof InterspersingIterator<?> layers && layers.grouped()) {
+                    return layers.skipPending(limit);
+                }
+                final long outputs = available <= 0 ? 0 : outputSize(available);
+                if (available < 0 || available == Long.MAX_VALUE && limit > outputs - (keepLast ? 1 : 0)) {
+                    BigInteger size = wideSize();
+                    final boolean reserveLast = size == null;
+                    if (reserveLast) {
+                        size = wideSize(true);
+                        // A nonempty infinite cycle has no last element to reserve. The number of
+                        // source positions skipped by nested steps can still exceed Long.MAX_VALUE.
+                        if (size == null && IteratorStream.canSeekUnbounded(input)) {
+                            advanceKnown(BigInteger.valueOf(limit), true);
+                            return limit;
+                        }
+                    }
+                    if (size != null) {
+                        final BigInteger bound = keepLast || reserveLast ? size.subtract(BigInteger.ONE).max(BigInteger.ZERO) : size;
+                        final BigInteger distance = bound.min(BigInteger.valueOf(limit));
+                        if (distance.signum() > 0) {
+                            advanceKnown(distance, reserveLast);
+                        }
+                        return distance.longValue();
+                    }
+                }
+                final long distance = Math.min(limit, keepLast && outputs > 0 ? outputs - 1 : outputs);
+                if (distance > 0) {
+                    advanceKnown(distance);
+                }
+                return distance;
+            } finally {
+                reading = false;
+            }
+        }
+
+        @Override
+        public final ObjIteratorEx<?> unboundedInput() {
+            return selected ? input : null;
+        }
+
+        @Override
+        BigInteger wideRemainingForCount() {
+            return knownSizeForCount();
+        }
+
+        @Override
+        public List<T> toList() {
+            final BigInteger available = directSteps < 0 ? null : wideSize(false);
+            if (available == null) {
+                return super.toList();
+            }
+
+            final int size = Stream.checkedListSize(available.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue());
+            final List<T> values = new ArrayList<>(size);
+            final ObjIteratorEx<T> source = listSource(this);
+            while (source.hasNext()) {
+                values.add(source.next());
+            }
+            if (source != this) {
+                finish();
+            }
+            return values;
+        }
+
+        @Override
+        public long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        protected long countForTerminal(final long skipped, final long cap) {
+            return countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            checkSelection(reading);
+            if (finished()) {
+                return 0;
+            }
+            // A raw JDK list iterator has no size query. Count through the iterator itself
+            // to preserve its live position and fail-fast behavior. No selected values or
+            // delimiters need to be created or walked, even if several stages are nested.
+            final long listCount = drainSmallList();
+            if (listCount >= 0) {
+                return listCount <= skipped ? 0 : Math.min(cap, listCount - skipped);
+            }
+            long total = -skipped;
+            int batch = 1;
+            while (true) {
+                // The first read can expose a list behind skip, defer or a first-element hook.
+                if (batch <= 2 && input instanceof SelectionIterator<?> previous) {
+                    final BigInteger values = previous.drainListSelections();
+                    if (values != null) {
+                        final long rest = InternalUtil.countAfterSkipping(outputSize(values), Math.max(0, -total), cap);
+                        finish();
+                        return total > 0 ? addCount(total, rest, cap) : rest;
+                    }
+                }
+                if (selected) {
+                    reading = true;
+                    try {
+                        final BigInteger size = inputSize(true, false);
+                        if (size != null) {
+                            final long rest = countKnown(size, Math.max(0, -total), cap);
+                            finish();
+                            return total > 0 ? addCount(total, rest, cap) : rest;
+                        }
+                    } finally {
+                        reading = false;
+                    }
+                }
+                int reads = batch;
+                do {
+                    if (!hasNext()) {
+                        return Math.max(0, total);
+                    }
+                    next();
+                    total = addCount(total, 1, cap);
+                } while (--reads > 0);
+                batch = Math.min(SCAN_CLOSED_CHECK_INTERVAL, batch * 2);
+            }
+        }
+
+        private boolean finished() {
+            return input == null || this instanceof StepIterator<?> step && step.remainingGap < 0;
+        }
+
+        // A chain of steps can only shrink an int-sized list. Even one final
+        // intersperse fits in long, so the ordinary path needs no BigIntegers.
+        long drainSmallList() {
+            final long values = input.drainPlainList();
+            if (values < 0) {
+                return -1;
+            }
+            final long result = outputSize(values);
+            finish();
+            return result;
+        }
+
+        // Each intersperse can double the count. An outer step can bring the result
+        // back into the long range, so keep the exact intermediate lengths.
+        private BigInteger drainListSelections() {
+            checkSelection(reading);
+            if (finished()) {
+                return BigInteger.ZERO;
+            }
+            if (this instanceof NestedStepIterator<?> chain) {
+                final ObjIteratorEx<?> source = chain.selectionSource(false);
+                final long count = source == null ? 0 : source.drainPlainList();
+                return count < 0 ? null : chain.selectionSize(BigInteger.valueOf(count), true);
+            }
+            final InterspersingIterator<?> layers = this instanceof InterspersingIterator<?> chain && chain.nested() ? chain : null;
+            final ObjIteratorEx<?> source = layers == null ? input : layers.baseInput();
+            final BigInteger values;
+            if (source instanceof SelectionIterator<?> previous) {
+                values = previous.drainListSelections();
+            } else {
+                final long count = source == null ? 0 : IteratorStream.hasPlainListSource(source) ? source.count() : -1;
+                values = count < 0 ? null : BigInteger.valueOf(count);
+            }
+            if (values == null) {
+                return null;
+            }
+            if (layers != null) {
+                final BigInteger result = layers.expand(values);
+                layers.finishGroup();
+                return result;
+            }
+
+            final BigInteger result = outputSize(values);
+            finish();
+            return result;
+        }
+
+        @Override
+        public void advance(final long n) {
+            advanceBuffered(n, null, false);
+        }
+
+        @Override
+        protected boolean advanceReportingEnd(final long n) {
+            return advanceBuffered(n, null, false) > 0;
+        }
+
+        @Override
+        void advanceResumably(final long n, final long[] left) {
+            if (advanceBuffered(n, left, false) > 0) {
+                left[0] = END_OF_SOURCE;
+            }
+        }
+    }
+
+    // A pass-through last mapper changes the cost of the final value but never the size.
+    static BigInteger positionSize(final ObjIteratorEx<?> input, final boolean reserveLast) {
+        final ObjIteratorEx<?> source = reserveLast ? IteratorStream.beforeLastSource(input) : IteratorStream.positionInput(input);
+        if (reserveLast && source.wideSeekPosition() instanceof PrefixPosition prefix) {
+            return prefix.wideSize(true);
+        }
+        return source.seekableSize();
+    }
+
+    // The distance is exact and is already known to fit in the selected run.
+    static void advancePosition(final ObjIteratorEx<?> input, final BigInteger distance, final boolean reserveLast) {
+        if (distance.signum() == 0) {
+            return;
+        }
+
+        final ObjIteratorEx<?> source = IteratorStream.positionInput(input);
+        if (reserveLast) {
+            final ObjIteratorEx<?> next = source.seekSource(true);
+            if (next != source) {
+                // A skipped last-value mapper probes its immediate input after each read.
+                // A shared dropWhile cursor may need to refill even if its source can seek.
+                advancePosition(next, distance, true);
+                next.hasNext();
+                return;
+            }
+        }
+
+        final WidePosition position = source.wideSeekPosition();
+        if (reserveLast && position instanceof PrefixPosition prefix) {
+            prefix.advanceKnown(distance, true);
+        } else if (position != null) {
+            position.advanceWide(distance);
+        } else if (distance.bitLength() < Long.SIZE) {
+            source.advance(distance.longValue());
+        } else if (source instanceof DirectSelection) {
+            // Even a full-width long range spans at most two long-sized chunks and two values.
+            advanceWindow(source, distance);
+        } else {
+            IteratorStream.widePosition(source).advanceWide(distance);
+        }
+    }
+
+    private static class StepIterator<T> extends SelectionIterator<T> {
+        private final AbstractStream<T> owner;
+        final long step;
+        private final boolean resumableUpstream;
+        private long[] gapLeft;
+
+        // Defer the gap until another value is requested. A short-circuiting first()
+        // must not read or invoke callbacks on any of the following elements.
+        long remainingGap;
+
+        StepIterator(final AbstractStream<T> owner, final ObjIteratorEx<T> iter, final long step) {
+            super(iter, true);
+            this.owner = owner;
+            this.step = step;
+            resumableUpstream = iter instanceof CycleIterator<?> || ObjIteratorEx.skipKind(iter) != ObjIteratorEx.SKIP_BY_OWN_ADVANCE;
+        }
+
+        @Override
+        void finish() {
+            selected = false;
+            remainingGap = END_OF_SOURCE;
+        }
+
+        @Override
+        long drainPlainList() {
+            checkSelection(reading);
+            return remainingGap < 0 ? 0 : drainSmallList();
+        }
+
+        @Override
+        BigInteger outputSize(final BigInteger size) {
+            if (size == null) {
+                return null;
+            }
+            return size.bitLength() < Long.SIZE ? BigInteger.valueOf(outputSize(size.longValue()))
+                    : InternalUtil.countSlidingWindows(size.subtract(BigInteger.valueOf(remainingGap)), step, step);
+        }
+
+        @Override
+        public void advanceKnown(final BigInteger outputs, final boolean reserveLast) {
+            final BigInteger distance = outputs.subtract(BigInteger.ONE).multiply(BigInteger.valueOf(step)).add(BigInteger.valueOf(remainingGap + 1));
+            advancePosition(input, distance, reserveLast);
+            remainingGap = step - 1;
+        }
+
+        @Override
+        void advanceKnown(final long outputs) {
+            // Stop just after the last selected value. The product is bounded by the available input.
+            input.advance(remainingGap + (outputs - 1) * step + 1);
+            remainingGap = step - 1;
+        }
+
+        @Override
+        long countKnown(final BigInteger size, final long skipped, final long cap) {
+            final long result;
+            if (size.bitLength() < Long.SIZE && input.supportsFailureAtomicAdvance()) {
+                final long total = outputSize(size.longValue());
+                input.advance(size.longValue());
+                result = total <= skipped ? 0 : Math.min(cap, total - skipped);
+            } else {
+                result = countWideWindows(input, size.subtract(BigInteger.valueOf(remainingGap)), step, step, skipped, cap);
+            }
+            return result;
+        }
+
+        @Override
+        final long outputSize(final long size) {
+            final long unread = size - remainingGap;
+            return unread <= 0 ? 0 : (unread - 1) / step + 1;
+        }
+
+        @Override
+        public boolean hasNext() {
+            checkSelection(reading);
+            reading = true;
+            try {
                 if (remainingGap != 0 && !skipGap()) {
                     return false;
                 }
 
-                return iter.hasNext();
-            }
+                if (input.hasNext()) {
+                    selected = true;
+                    return true;
+                }
 
-            @Override
-            public T next() throws NoSuchElementException {
+                finish();
+                return false;
+            } finally {
+                reading = false;
+            }
+        }
+
+        @Override
+        public T next() throws NoSuchElementException {
+            // The input can call back before the step's gap has been recorded.
+            checkSelection(reading);
+            reading = true;
+            try {
                 if (remainingGap != 0 && !skipGap()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T next = iter.next();
-                remainingGap = skip;
+                final T next = input.next();
+                selected = true;
+                remainingGap = step - 1;
                 return next;
+            } finally {
+                reading = false;
+            }
+        }
+
+        // Resumable iterators report the unfinished gap after a failure. They can also observe exhaustion
+        // inside the gap. Remember it here because a resource-backed source may already have closed itself.
+        // An iterator with only its own bulk advance cannot report partial progress. Retry its full gap
+        // only if the advance was failure-atomic.
+        private boolean skipGap() {
+            if (resumableUpstream && gapLeft == null && remainingGap > 0) {
+                gapLeft = new long[1];
             }
 
-            // deep review 2026-11-30 (round 7, step): as Seq.step, a call retried after a source failure inside the gap
-            // skips the unfinished rest of it. (Formerly the gap was dropped before a non-atomic advance: the retried call
-            // skipped nothing more, and every later element came from a shifted stride.) The gap is still skipped by ONE
-            // call into the upstream, which reads exactly what its own advance(n) reads and reports how much of the gap
-            // is left: a failure-atomic upstream advances in bulk, a plain iterator counts its skipped elements in its
-            // wrapper's own loop, map/filter/... keep their next() loop, now counted. An upstream with an advance(n) of
-            // its own and no resumable one (split, sliding, cycled, the array-backed mapFirst, Dataset/Sheet/Seq.stream()
-            // iterators, ... - see ObjIteratorEx.skipKind) is skipped by that advance exactly as before: one call per gap,
-            // a failure drops the gap unless the upstream is failure-atomic. The "is there a gap" test stays here, in the
-            // per-element path. gapLeft is written and read only after a failure: a write and read-back on every gap
-            // measured ~25% slower for step(2) over an in-memory source in a JVM running only that.
-            private boolean skipGap() {
-                if ((remainingGap > SCAN_CLOSED_CHECK_INTERVAL || remainingGap < 0) && !skipLongGap()) {
-                    return false; // round 21: see skipLongGap()
-                }
-
-                if (resumableUpstream) {
-                    try {
-                        iter.advanceResumably(remainingGap, gapLeft);
-                    } catch (final Throwable e) {
-                        remainingGap = gapLeft[0];
-                        throw e;
-                    }
-
-                    remainingGap = 0;
-                } else {
-                    final long gap = remainingGap;
-
-                    if (!iter.supportsFailureAtomicAdvance()) {
-                        remainingGap = 0; // a failing non-atomic advance leaves an unknown position: the gap counts as skipped
-                    }
-
-                    iter.advance(gap);
-                    remainingGap = 0;
-                }
-
+            if ((remainingGap > SCAN_CLOSED_CHECK_INTERVAL || remainingGap < 0) && !skipLongGap()) {
+                return false;
+            }
+            if (remainingGap == 0) {
                 return true;
             }
 
-            // deep review 2026-11-30 (round 21): a gap of more than SCAN_CLOSED_CHECK_INTERVAL elements over an
-            // upstream that skips by reading them (not failure-atomic, and skipped by next() or resumably; an upstream
-            // with an advance(n) of its own is still skipped by it in one call) is skipped in parts, and after each
-            // part this method checks whether this stream has been closed - a reader thread of a downstream buffered()
-            // or parallel stage runs the skip, where nothing else stops it (step(n) with a huge n over an endless
-            // source read on for ever after close()) - and whether the source has ended. Either latches remainingGap =
-            // -1: the stream has ended, and the source is not asked again. A part is SCAN_CLOSED_CHECK_INTERVAL
-            // elements and doubles after every SCAN_CLOSED_CHECK_INTERVAL parts, so that an upstream that skips without
-            // reading (and does not say it is failure-atomic) still takes only a few thousand parts for a gap of
-            // Long.MAX_VALUE. A failure inside a part leaves the rest of the gap for the next call, as for a whole gap.
-            // Returns false if the stream has ended.
-            private boolean skipLongGap() {
-                if (remainingGap < 0) {
+            if (resumableUpstream) {
+                try {
+                    advanceGap(remainingGap);
+                } catch (final Throwable e) {
+                    remainingGap = gapLeft[0];
+                    throw e;
+                }
+
+                if (gapLeft[0] == ObjIteratorEx.END_OF_SOURCE) {
+                    finish();
                     return false;
                 }
 
-                if (!resumableUpstream) {
-                    return true;
+                remainingGap = 0;
+            } else {
+                final long gap = remainingGap;
+
+                if (!input.supportsFailureAtomicAdvance()) {
+                    remainingGap = 0; // a failing non-atomic advance leaves an unknown position: the gap counts as skipped
                 }
 
-                long part = SCAN_CLOSED_CHECK_INTERVAL;
-                long parts = 0;
-                // The first part ends where the rest of the gap is a multiple of SCAN_CLOSED_CHECK_INTERVAL, the later
-                // ones are multiples of it: the walk of the default advanceResumably(..) re-checks at those points
-                // whether the upstream has become failure-atomic (round 7), so it switches to its bulk advance where it
-                // did before.
-                long next = remainingGap & (SCAN_CLOSED_CHECK_INTERVAL - 1);
+                input.advance(gap);
+                remainingGap = 0;
+            }
 
-                if (next == 0) {
-                    next = part;
-                }
+            return true;
+        }
 
-                while (remainingGap > next && !iter.supportsFailureAtomicAdvance()) {
-                    final long rest = remainingGap - next;
+        // Poll for closure between batches so a large step over an endless source can stop.
+        // Grow the batches gradually to keep a Long.MAX_VALUE seek affordable for cursors
+        // that can skip cheaply but cannot promise an all-or-nothing advance.
+        private boolean skipLongGap() {
+            if (remainingGap < 0) {
+                return false;
+            }
 
-                    try {
-                        iter.advanceResumably(next, gapLeft);
-                    } catch (final Throwable e) {
-                        remainingGap = rest + gapLeft[0];
-                        throw e;
-                    }
-
-                    remainingGap = rest;
-
-                    if (AbstractStream.this.isClosed() || !iter.hasNext()) {
-                        remainingGap = -1;
-                        return false;
-                    }
-
-                    if ((++parts & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && part <= Long.MAX_VALUE / 2) {
-                        part <<= 1;
-                    }
-
-                    next = part;
-                }
-
+            if (!resumableUpstream) {
                 return true;
             }
+
+            long part = SCAN_CLOSED_CHECK_INTERVAL;
+            long parts = 0;
+            // The first part ends where the rest of the gap is a multiple of SCAN_CLOSED_CHECK_INTERVAL, the later
+            // ones are multiples of it: the walk of the default advanceResumably(..) re-checks at those points
+            // whether the upstream has become failure-atomic (round 7), so it switches to its bulk advance where it
+            // did before.
+            long next = remainingGap & (SCAN_CLOSED_CHECK_INTERVAL - 1);
+
+            if (next == 0) {
+                next = part;
+            }
+
+            while (remainingGap > next && !input.supportsFailureAtomicAdvance()) {
+                // A completed first callback, a cached cycle or a selected step can
+                // reveal a seekable position behind an otherwise opaque wrapper.
+                remainingGap -= input.skipBufferedResults(remainingGap);
+                if (remainingGap <= next) {
+                    break;
+                }
+                final long rest = remainingGap - next;
+
+                try {
+                    advanceGap(next);
+                } catch (final Throwable e) {
+                    remainingGap = rest + gapLeft[0];
+                    throw e;
+                }
+
+                remainingGap = rest;
+
+                if (gapLeft[0] == ObjIteratorEx.END_OF_SOURCE || owner.isClosed() || !input.hasNext()) {
+                    finish();
+                    return false;
+                }
+
+                if ((++parts & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && part <= Long.MAX_VALUE / 2) {
+                    part <<= 1;
+                }
+
+                next = part;
+            }
+
+            return true;
         }
 
-        // deep review 2026-11-30 (round 10, P12): a terminal count is computed from the upstream's own terminal count, as
-        // Seq.step(n).count() does: (remaining - pending gap - 1) / step + 1. The inherited count() took every selected
-        // element through next() and skipped every gap through the upstream. Only for an in-memory upstream (a
-        // BufferedIterator: an array or a collection) that is failure-atomic (an array: its count() is size arithmetic and
-        // runs no callback). Any other upstream is walked as before, by StepIterator itself: its own count() may skip
-        // callbacks that the walk runs (a JDK stream's count() skips its peek()). The choice is made here, once: with the
-        // override (and a test) in StepIterator itself, step(64).count() over a plain iterator measured up to 3x slower in a
-        // JVM running many stream shapes. Only a terminal count, as in skipLast/takeLast: a caller holding the iterator can
-        // resume after a failure, so its ordinary count() still goes through hasNext()/next().
-        final class InMemoryStepIterator extends StepIterator {
-            @Override
-            long countForTerminal() {
-                if (remainingGap < 0) { // round 21: the stream has ended inside a long gap (see skipLongGap())
-                    return 0;
-                }
-
-                if (!iter.supportsFailureAtomicAdvance()) {
-                    return super.countForTerminal();
-                }
-
-                long len = iter.countForTerminal();
-
-                if (remainingGap > 0) {
-                    len = len > remainingGap ? len - remainingGap : 0;
-                    remainingGap = 0;
-                }
-
-                return len == 0 ? 0 : (len - 1) / step + 1;
+        private void advanceGap(final long distance) {
+            // A cycle can report a partial first round even though it has its own bulk advance.
+            if (input instanceof CycleIterator<?> cycle) {
+                cycle.advanceWithProgress(distance, gapLeft);
+            } else {
+                input.advanceResumably(distance, gapLeft);
             }
         }
+    }
 
-        final Iterator<T> iterator = iter instanceof ObjIteratorEx.BufferedIterator ? new InMemoryStepIterator() : new StepIterator();
+    /**
+     * Walks nested steps and delimiters without recursion. Only a trusted source can combine
+     * these reads because custom iterators must still observe each individual probe.
+     */
+    private static final class NestedStepIterator<T> extends StepIterator<T> {
+        NestedStepIterator(final AbstractStream<T> owner, final ObjIteratorEx<T> input, final long step) {
+            super(owner, input, step);
+        }
 
-        return newStream(iterator, isSorted(), comparator());
+        @Override
+        long drainPlainList() {
+            return -1; // Intermediate delimiter counts may exceed the long range.
+        }
+
+        @Override
+        public long count() {
+            return countForTerminal(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        protected long countForTerminal(final long skipped, final long cap) {
+            final ObjIteratorEx<T> source = selectionSource(false);
+            if (source == null) {
+                return 0;
+            }
+            // A plain list must consume its original iterator. For a known source first
+            // validate the final count, so a caller can still read after an overflow.
+            final BigInteger available = source.seekableSize();
+            final BigInteger size = selectionSize(available == null ? BigInteger.valueOf(source.drainPlainList()) : available, available == null);
+            final long count = InternalUtil.countAfterSkipping(size, skipped, cap);
+            if (available != null) {
+                advancePosition(source, available, false);
+            }
+            finish();
+            return count;
+        }
+
+        @Override
+        BigInteger knownSizeForCount() {
+            return wideSize(false);
+        }
+
+        @Override
+        public BigInteger wideSize(final boolean reserveLast) {
+            final ObjIteratorEx<T> source = selectionSource(false);
+            if (source == null) {
+                return BigInteger.ZERO;
+            }
+            final BigInteger size = source.seekableSize();
+            if (size == null) {
+                if (reserveLast && selected && source.hasNext()) {
+                    // Pending delimiters can be skipped. Reserve the following value
+                    // so the original list iterator still performs its fail-fast read.
+                    return selectionSize(BigInteger.ONE, false);
+                }
+                return null;
+            }
+            return selectionSize(size, false);
+        }
+
+        @Override
+        public void advanceKnown(final BigInteger outputs, final boolean reserveLast) {
+            advanceWindow(selectionSource(false), selectionDistance(outputs, false));
+        }
+
+        @Override
+        public boolean hasNext() {
+            final ObjIteratorEx<T> source = moveToSelection(ObjIteratorEx::advance);
+            if (source != null && source.hasNext()) {
+                return true;
+            }
+            finish();
+            return false;
+        }
+
+        @Override
+        public T next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            final ObjIteratorEx<T> producer = selectionSource(true);
+            if (producer == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            final T value = producer instanceof InterspersingIterator<T> layer ? layer.delimiter : producer.next();
+            commitSelection(producer);
+            return value;
+        }
+    }
+
+    // Only counting may replace the walk with a size from a callback-free source.
+    private static final class SizedStepIterator<T> extends StepIterator<T> {
+        SizedStepIterator(final AbstractStream<T> owner, final ObjIteratorEx<T> input, final long step) {
+            super(owner, input, step);
+        }
+
+        @Override
+        ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+            // An uncached cycle may still need to walk an arbitrary first round. Let that
+            // cursor decide, including when several steps separate it from the split.
+            if (counting && (input instanceof SizedStepIterator<?> || input instanceof FiniteCycleIterator<?>)) {
+                return input;
+            }
+            return counting && canCountInput() ? null : super.splitWalkSource(counting);
+        }
+
+        private boolean canCountInput() {
+            // A previous step can carry an exact count through another step even when
+            // the number of intermediate results exceeds Long.MAX_VALUE.
+            return input instanceof SizedStepIterator<?> || input instanceof FiniteCycleIterator<?> || input.supportsFailureAtomicAdvance();
+        }
+
+        @Override
+        BigInteger wideRemainingForCount() {
+            if (remainingGap < 0 || !canCountInput()) {
+                return null;
+            }
+
+            final BigInteger wide = input.wideRemainingForCount();
+            if (wide != null) {
+                return InternalUtil.countSlidingWindows(wide.subtract(BigInteger.valueOf(remainingGap)), step, step);
+            }
+
+            // A nested window would otherwise call the ordinary iterator count, reading every
+            // selected element even for a direct finite range.
+            final long size = input.remainingForCount();
+            return size < 0 ? null : BigInteger.valueOf(outputSize(size));
+        }
+
+        @Override
+        protected long countForTerminal() {
+            return countForTerminal(0);
+        }
+
+        @Override
+        protected long countForTerminal(final long skipped, final long cap) {
+            if (remainingGap < 0) {
+                return 0;
+            }
+
+            if (!canCountInput()) {
+                return super.countForTerminal(skipped, cap);
+            }
+
+            final BigInteger wide = input.wideRemainingForCount();
+            if (wide != null) {
+                final long total = countWideWindows(input, wide.subtract(BigInteger.valueOf(remainingGap)), step, step, skipped, cap);
+                finish();
+                return total;
+            }
+
+            final long total = outputSize(input.countForTerminal());
+            finish();
+            return total <= skipped ? 0 : Math.min(cap, total - skipped);
+        }
     }
 
     @Override
@@ -512,13 +1077,99 @@ abstract class AbstractStream<T> extends Stream<T> {
         return flatMapToChar(t -> CharStream.of(mapper.apply(t)));
     }
 
+    // Use one unboxing stage after flattening. Keep each collection's iterator and its pending read semantics,
+    // without creating and closing an object stream and a primitive stream for every collection.
+    private <R> Stream<R> collectionsForUnboxing(final Function<? super T, ? extends Collection<R>> mapper) {
+        final ObjIteratorEx<T> source = iteratorEx();
+        final ObjIteratorEx<R> iter = new ObjIteratorEx<>() {
+            private ObjIteratorEx<R> cur;
+            private volatile boolean closed;
+            private byte state;
+
+            @Override
+            public boolean hasNext() {
+                return select(false);
+            }
+
+            private boolean select(final boolean reading) {
+                checkSelection(state == SELECTING);
+                if ((!reading || state != BUFFERED) && closed) {
+                    state = UNBUFFERED;
+                    cur = null;
+                    return false;
+                }
+
+                state = SELECTING;
+                boolean more = false;
+                try {
+                    more = (cur != null && cur.hasNext()) || advanceGroup();
+                    return more;
+                } finally {
+                    state = more && !reading ? BUFFERED : UNBUFFERED;
+                }
+            }
+
+            private boolean advanceGroup() {
+                cur = null;
+                while (!closed && source.hasNext()) {
+                    // Both source callbacks and the collection methods may close this pipeline.
+                    if (closed) {
+                        return false;
+                    }
+
+                    final T element = source.next();
+                    if (closed) {
+                        return false;
+                    }
+
+                    final Collection<R> values = mapper.apply(element);
+                    if (closed || N.isEmpty(values)) {
+                        continue;
+                    }
+                    if (closed) {
+                        return false;
+                    }
+
+                    cur = ObjIteratorEx.ofNonEmpty(values);
+                    if (!closed && cur.hasNext()) {
+                        return true;
+                    }
+                    cur = null;
+                }
+
+                return false;
+            }
+
+            @Override
+            public R next() throws NoSuchElementException {
+                if (!select(true)) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return cur.next();
+            }
+
+            @Override
+            public void closeResource() {
+                // cur belongs to the reader, including a read pending after a successful hasNext().
+                closed = true;
+            }
+        };
+
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
+    }
+
     @Override
     public CharStream flatmapToChar(final Function<? super T, ? extends Collection<Character>> mapper) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return flatMapToChar(t -> CharStream.of(mapper.apply(t)));
+        if (isParallel()) {
+            return flatMapToChar(t -> CharStream.of(mapper.apply(t)));
+        }
+
+        return collectionsForUnboxing(mapper).mapToChar(Fn.FC.unbox());
     }
 
     @Override
@@ -536,7 +1187,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return flatMapToByte(t -> ByteStream.of(mapper.apply(t)));
+        if (isParallel()) {
+            return flatMapToByte(t -> ByteStream.of(mapper.apply(t)));
+        }
+
+        return collectionsForUnboxing(mapper).mapToByte(Fn.FB.unbox());
     }
 
     @Override
@@ -554,7 +1209,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return flatMapToShort(t -> ShortStream.of(mapper.apply(t)));
+        if (isParallel()) {
+            return flatMapToShort(t -> ShortStream.of(mapper.apply(t)));
+        }
+
+        return collectionsForUnboxing(mapper).mapToShort(Fn.FS.unbox());
     }
 
     @Override
@@ -572,7 +1231,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return flatMapToInt(t -> IntStream.of(mapper.apply(t)));
+        if (isParallel()) {
+            return flatMapToInt(t -> IntStream.of(mapper.apply(t)));
+        }
+
+        return collectionsForUnboxing(mapper).mapToInt(Fn.FI.unbox());
     }
 
     @Override
@@ -590,7 +1253,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return flatMapToLong(t -> LongStream.of(mapper.apply(t)));
+        if (isParallel()) {
+            return flatMapToLong(t -> LongStream.of(mapper.apply(t)));
+        }
+
+        return collectionsForUnboxing(mapper).mapToLong(Fn.FL.unbox());
     }
 
     @Override
@@ -608,7 +1275,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return flatMapToFloat(t -> FloatStream.of(mapper.apply(t)));
+        if (isParallel()) {
+            return flatMapToFloat(t -> FloatStream.of(mapper.apply(t)));
+        }
+
+        return collectionsForUnboxing(mapper).mapToFloat(Fn.FF.unbox());
     }
 
     @Override
@@ -626,7 +1297,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return flatMapToDouble(t -> DoubleStream.of(mapper.apply(t)));
+        if (isParallel()) {
+            return flatMapToDouble(t -> DoubleStream.of(mapper.apply(t)));
+        }
+
+        return collectionsForUnboxing(mapper).mapToDouble(Fn.FD.unbox());
     }
 
     @Override
@@ -715,130 +1390,58 @@ abstract class AbstractStream<T> extends Stream<T> {
 
             return flatmap(secondMapper);
         } else {
-            // A FIFO buffer read through a cursor: an ArrayList (not ArrayDeque) so that a mapper emitting a null element
-            // does not throw NPE, matching the parallel path above (SpinedBuffer permits null) and JDK Stream.mapMulti,
-            // and not a LinkedList, which allocated a node for every emitted element. The pending elements are
-            // buffer[cursor, size); a delivered slot is cleared at once, and the drained buffer is reset before the
-            // next source element is mapped. As in the primitive mapMulti operations, a mapper that throws exposes none
-            // of the elements it emitted in that call, an exceptionally large expansion is not kept for the rest of
-            // the pipeline, and closing the stream releases the buffer.
             @SuppressWarnings("resource")
             final ObjIteratorEx<T> iter = iteratorEx();
-
             final ObjIteratorEx<R> mappedIter = new ObjIteratorEx<>() { //NOSONAR
-                // Set by closeResource() so this iterator stops after the stream is closed.
-                // Deliberately a plain field (no per-element atomic/volatile access): a close() from another thread is seen on a best-effort basis.
-                private boolean closed = false;
-                // deep review 2026-11-30 G12: also set by closeResource(). Volatile, and read only where fillBuffer() goes on
-                // scanning after a mapper call that emitted nothing: that loop never leaves this iterator, so the producer
-                // thread of a buffered() pipeline might never see the plain flag set by the closing (consumer) thread.
-                private volatile boolean closeRequested = false;
-                // One list for the pipeline's lifetime, so the consumer stays a direct method reference; releasing a
-                // large expansion trims the list's capacity instead of replacing it.
-                private final ArrayList<R> buffer = new ArrayList<>();
-                private final Consumer<R> consumer = buffer::add;
-                private int cursor = 0;
-
-                private void fillBuffer() {
-                    resetBuffer();
-
-                    // deep review 2026-11-30 G12: closed is re-checked after iter.hasNext() and after iter.next(): an upstream
-                    // callback may close this stream there, and then no further element is read and the mapper is not called
-                    // (as IteratorStream.flatmap stops after its source's hasNext()).
-                    while (!closed && iter.hasNext() && !closed) {
-                        try {
-                            final T element = iter.next();
-
-                            if (closed) {
-                                break;
-                            }
-
-                            // Complete the mapper before exposing any of its output, as flatMap did.
-                            mapper.accept(element, consumer);
-                        } catch (final Throwable e) { // NOSONAR: precise rethrow also cleans up a sneaky checked exception from the mapper.
-                            resetBuffer(); // A failed mapper must not expose its partially emitted elements on retry.
-                            throw e;
-                        }
-
-                        if (!buffer.isEmpty()) {
-                            break;
-                        }
-
-                        if (closeRequested) {
-                            closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
-                            break;
-                        }
-                    }
-                }
+                private final InternalUtil.ExpansionBuffer<R> buffer = new InternalUtil.ExpansionBuffer<>();
 
                 @Override
                 public boolean hasNext() {
-                    if (!closed && cursor >= buffer.size()) {
-                        fillBuffer();
+                    if (buffer.hasNext()) {
+                        return true;
                     }
 
-                    if (closed) {
-                        clearBuffer();
+                    if (!buffer.beginFill()) {
                         return false;
                     }
 
-                    return cursor < buffer.size();
+                    try {
+                        do {
+                            // Either source callback can close this stage. A resource may also close on EOF.
+                            if (!iter.hasNext() || buffer.isClosed()) {
+                                buffer.close();
+                                return false;
+                            }
+
+                            final T element = iter.next();
+                            if (buffer.isClosed()) {
+                                return false;
+                            }
+
+                            mapper.accept(element, buffer);
+                            if (buffer.publish()) {
+                                return true;
+                            }
+                        } while (!buffer.isClosed());
+                    } catch (final Throwable e) { // NOSONAR: discard any partial output and allow a retry after a source or mapper failure.
+                        buffer.reset();
+                        throw e;
+                    }
+
+                    return false;
                 }
 
                 @Override
-                public R next() throws NoSuchElementException {
-                    if ((closed || cursor >= buffer.size()) && !hasNext()) {
+                public R next() {
+                    if (!buffer.hasNext() && !hasNext()) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
-
-                    try {
-                        return buffer.set(cursor++, null);
-                    } catch (final IndexOutOfBoundsException e) {
-                        // code review 2026-11-30: closeResource() on another thread (the consumer of a buffered() pipeline)
-                        // cleared the buffer between the check above and this read. Report the end, as the primitive
-                        // mapMulti iterators do, instead of the list's IndexOutOfBoundsException.
-                        if (closeRequested) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        throw e;
-                    }
-                }
-
-                private void resetBuffer() {
-                    // Reuse ordinary fan-out buffers without retaining an exceptional large expansion for the whole pipeline.
-                    if (!buffer.isEmpty()) {
-                        final boolean large = buffer.size() > MAX_BUFFERED_SIZE;
-                        buffer.clear();
-
-                        if (large) {
-                            buffer.trimToSize();
-                        }
-                    }
-
-                    cursor = 0;
-                }
-
-                private void clearBuffer() {
-                    buffer.clear();
-                    buffer.trimToSize();
-                    cursor = 0;
+                    return buffer.next();
                 }
 
                 @Override
                 public void closeResource() {
-                    closeRequested = true;
-                    closed = true;
-                    // deep review 2026-11-30 G12: release the undelivered elements at once (the owner's
-                    // UtilStreamPerformanceFixes20261007Test pins that), but only with clear(): no trimToSize() and no
-                    // cursor reset here. The close may come from the consumer of a buffered() pipeline while the producer
-                    // thread is still inside the mapper, and replacing the backing array under that thread's
-                    // ArrayList.add made the mapper's consumer fail with ArrayIndexOutOfBoundsException. clear() only
-                    // nulls slots and resets the size, which a concurrent add tolerates (what it adds is discarded with
-                    // the rest). The traversing thread trims the list and resets its cursor in hasNext() once it sees the
-                    // flag. (Detaching the list instead, as Seq.mapMulti does, was measured: a non-final buffer field
-                    // costs an emitting-heavy mapper about 30%.)
-                    buffer.clear();
+                    buffer.close();
                 }
             };
 
@@ -865,132 +1468,20 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
 
         final ObjIteratorEx<T> iter = iteratorEx();
-        final IntIteratorEx mappedIter = new IntIteratorEx() {
-            // Set by closeResource() so this iterator stops after the stream is closed. closeResource() also releases the
-            // buffer at once (see there).
-            // Deliberately a plain field (no per-element atomic/volatile access): a close() from another thread is seen on a best-effort basis.
-            private boolean closed = false;
-            // deep review 2026-11-30 G12: set by closeResource() before it detaches the buffer. Volatile, and read only
-            // off the per-value path: where fillBuffer() goes on scanning after a mapper call that emitted nothing (that
-            // loop never leaves this iterator, so the producer thread of a buffered() pipeline might never see the plain
-            // flag set by the closing thread), and where emit() finds the array full or detached.
-            private volatile boolean closeRequested = false;
-            // The values emitted for one input element are buffer[cursor, size). A plain array, not a primitive list:
-            // stale primitive values retain nothing, so a reset forgets the size instead of zero-filling the slots.
-            private int[] buffer = N.EMPTY_INT_ARRAY;
-            private int size;
-            private final IntConsumer consumer = this::emit;
-            private int cursor;
-
-            private void emit(final int value) {
-                int[] b = buffer;
-                final int s = size;
-
-                if (s >= b.length) {
-                    // closeRequested is written before the array is detached, so a detached (empty) array seen here
-                    // implies that this volatile read sees true: the stale size never indexes a new, shorter array.
-                    // s > b.length cannot happen on the traversing thread alone (size never exceeds the array), so it
-                    // also identifies a detached array, whatever order the closing thread's writes arrive in.
-                    if (closeRequested || s > b.length) {
-                        return; // detached by closeResource(): values emitted after a close are dropped
-                    }
-
-                    b = growMapMultiBuffer(b);
-                    buffer = b;
-                }
-
-                b[s] = value;
-                size = s + 1;
-            }
-
-            private void fillBuffer() {
-                resetBuffer();
-
-                // deep review 2026-11-30 G12: closed is re-checked after iter.hasNext() and after iter.next(): an upstream
-                // callback may close this stream there, and then no further element is read and the mapper is not called.
-                while (!closed && iter.hasNext() && !closed) {
-                    try {
-                        final T element = iter.next();
-
-                        if (closed) {
-                            break;
-                        }
-
-                        // Complete the mapper before exposing any of its output, as flatMap did.
-                        mapper.accept(element, consumer);
-                    } catch (final Throwable e) { // NOSONAR: precise rethrow also cleans up a sneaky checked exception from the mapper.
-                        resetBuffer(); // A failed mapper must not expose its partially emitted values on retry.
-                        throw e;
-                    }
-
-                    if (size > 0) {
-                        break;
-                    }
-
-                    if (closeRequested) {
-                        closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
-                        break;
-                    }
-                }
-            }
-
+        final IntIteratorEx mappedIter = new AbstractIntStream.MapMultiIterator() {
             @Override
-            public boolean hasNext() {
-                if (!closed && cursor >= size) {
-                    fillBuffer();
-                }
-
-                if (closed) {
-                    clearBuffer();
+            boolean readAndMap(final IntConsumer output) {
+                if (!iter.hasNext() || stopped) {
                     return false;
                 }
 
-                return cursor < size;
-            }
+                final T value = iter.next();
 
-            @Override
-            public int nextInt() throws NoSuchElementException {
-                if ((closed || cursor >= size) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                if (!stopped) {
+                    mapper.accept(value, output);
                 }
 
-                final int[] b = buffer;
-                final int c = cursor;
-
-                if (c >= b.length) { // closed (the array was detached) between the check above and this read
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cursor = c + 1;
-
-                return b[c];
-            }
-
-            private void resetBuffer() {
-                // Reuse ordinary fan-out buffers without retaining an exceptional large expansion for the whole pipeline.
-                if (size > MAX_BUFFERED_SIZE) {
-                    buffer = N.EMPTY_INT_ARRAY;
-                }
-
-                size = 0;
-                cursor = 0;
-            }
-
-            private void clearBuffer() {
-                buffer = N.EMPTY_INT_ARRAY;
-                size = 0;
-                cursor = 0;
-            }
-
-            @Override
-            public void closeResource() {
-                closeRequested = true; // first: see emit()
-                closed = true;
-                // deep review 2026-11-30 G12: release the array at once, but leave size and cursor to the traversing
-                // thread. Resetting them here raced with a mapper still emitting on the producer thread of a buffered()
-                // pipeline (emit() could index the empty array with a stale size). emit() and nextInt() tolerate the
-                // detached array, and the traversing thread resets its own state in hasNext() once it sees the flag.
-                buffer = N.EMPTY_INT_ARRAY;
+                return true;
             }
         };
 
@@ -1016,132 +1507,20 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
 
         final ObjIteratorEx<T> iter = iteratorEx();
-        final LongIteratorEx mappedIter = new LongIteratorEx() {
-            // Set by closeResource() so this iterator stops after the stream is closed. closeResource() also releases the
-            // buffer at once (see there).
-            // Deliberately a plain field (no per-element atomic/volatile access): a close() from another thread is seen on a best-effort basis.
-            private boolean closed = false;
-            // deep review 2026-11-30 G12: set by closeResource() before it detaches the buffer. Volatile, and read only
-            // off the per-value path: where fillBuffer() goes on scanning after a mapper call that emitted nothing (that
-            // loop never leaves this iterator, so the producer thread of a buffered() pipeline might never see the plain
-            // flag set by the closing thread), and where emit() finds the array full or detached.
-            private volatile boolean closeRequested = false;
-            // The values emitted for one input element are buffer[cursor, size). A plain array, not a primitive list:
-            // stale primitive values retain nothing, so a reset forgets the size instead of zero-filling the slots.
-            private long[] buffer = N.EMPTY_LONG_ARRAY;
-            private int size;
-            private final LongConsumer consumer = this::emit;
-            private int cursor;
-
-            private void emit(final long value) {
-                long[] b = buffer;
-                final int s = size;
-
-                if (s >= b.length) {
-                    // closeRequested is written before the array is detached, so a detached (empty) array seen here
-                    // implies that this volatile read sees true: the stale size never indexes a new, shorter array.
-                    // s > b.length cannot happen on the traversing thread alone (size never exceeds the array), so it
-                    // also identifies a detached array, whatever order the closing thread's writes arrive in.
-                    if (closeRequested || s > b.length) {
-                        return; // detached by closeResource(): values emitted after a close are dropped
-                    }
-
-                    b = growMapMultiBuffer(b);
-                    buffer = b;
-                }
-
-                b[s] = value;
-                size = s + 1;
-            }
-
-            private void fillBuffer() {
-                resetBuffer();
-
-                // deep review 2026-11-30 G12: closed is re-checked after iter.hasNext() and after iter.next(): an upstream
-                // callback may close this stream there, and then no further element is read and the mapper is not called.
-                while (!closed && iter.hasNext() && !closed) {
-                    try {
-                        final T element = iter.next();
-
-                        if (closed) {
-                            break;
-                        }
-
-                        // Complete the mapper before exposing any of its output, as flatMap did.
-                        mapper.accept(element, consumer);
-                    } catch (final Throwable e) { // NOSONAR: precise rethrow also cleans up a sneaky checked exception from the mapper.
-                        resetBuffer(); // A failed mapper must not expose its partially emitted values on retry.
-                        throw e;
-                    }
-
-                    if (size > 0) {
-                        break;
-                    }
-
-                    if (closeRequested) {
-                        closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
-                        break;
-                    }
-                }
-            }
-
+        final LongIteratorEx mappedIter = new AbstractLongStream.MapMultiIterator() {
             @Override
-            public boolean hasNext() {
-                if (!closed && cursor >= size) {
-                    fillBuffer();
-                }
-
-                if (closed) {
-                    clearBuffer();
+            boolean readAndMap(final LongConsumer output) {
+                if (!iter.hasNext() || stopped) {
                     return false;
                 }
 
-                return cursor < size;
-            }
+                final T value = iter.next();
 
-            @Override
-            public long nextLong() throws NoSuchElementException {
-                if ((closed || cursor >= size) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                if (!stopped) {
+                    mapper.accept(value, output);
                 }
 
-                final long[] b = buffer;
-                final int c = cursor;
-
-                if (c >= b.length) { // closed (the array was detached) between the check above and this read
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cursor = c + 1;
-
-                return b[c];
-            }
-
-            private void resetBuffer() {
-                // Reuse ordinary fan-out buffers without retaining an exceptional large expansion for the whole pipeline.
-                if (size > MAX_BUFFERED_SIZE) {
-                    buffer = N.EMPTY_LONG_ARRAY;
-                }
-
-                size = 0;
-                cursor = 0;
-            }
-
-            private void clearBuffer() {
-                buffer = N.EMPTY_LONG_ARRAY;
-                size = 0;
-                cursor = 0;
-            }
-
-            @Override
-            public void closeResource() {
-                closeRequested = true; // first: see emit()
-                closed = true;
-                // deep review 2026-11-30 G12: release the array at once, but leave size and cursor to the traversing
-                // thread. Resetting them here raced with a mapper still emitting on the producer thread of a buffered()
-                // pipeline (emit() could index the empty array with a stale size). emit() and nextLong() tolerate the
-                // detached array, and the traversing thread resets its own state in hasNext() once it sees the flag.
-                buffer = N.EMPTY_LONG_ARRAY;
+                return true;
             }
         };
 
@@ -1167,132 +1546,20 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
 
         final ObjIteratorEx<T> iter = iteratorEx();
-        final DoubleIteratorEx mappedIter = new DoubleIteratorEx() {
-            // Set by closeResource() so this iterator stops after the stream is closed. closeResource() also releases the
-            // buffer at once (see there).
-            // Deliberately a plain field (no per-element atomic/volatile access): a close() from another thread is seen on a best-effort basis.
-            private boolean closed = false;
-            // deep review 2026-11-30 G12: set by closeResource() before it detaches the buffer. Volatile, and read only
-            // off the per-value path: where fillBuffer() goes on scanning after a mapper call that emitted nothing (that
-            // loop never leaves this iterator, so the producer thread of a buffered() pipeline might never see the plain
-            // flag set by the closing thread), and where emit() finds the array full or detached.
-            private volatile boolean closeRequested = false;
-            // The values emitted for one input element are buffer[cursor, size). A plain array, not a primitive list:
-            // stale primitive values retain nothing, so a reset forgets the size instead of zero-filling the slots.
-            private double[] buffer = N.EMPTY_DOUBLE_ARRAY;
-            private int size;
-            private final DoubleConsumer consumer = this::emit;
-            private int cursor;
-
-            private void emit(final double value) {
-                double[] b = buffer;
-                final int s = size;
-
-                if (s >= b.length) {
-                    // closeRequested is written before the array is detached, so a detached (empty) array seen here
-                    // implies that this volatile read sees true: the stale size never indexes a new, shorter array.
-                    // s > b.length cannot happen on the traversing thread alone (size never exceeds the array), so it
-                    // also identifies a detached array, whatever order the closing thread's writes arrive in.
-                    if (closeRequested || s > b.length) {
-                        return; // detached by closeResource(): values emitted after a close are dropped
-                    }
-
-                    b = growMapMultiBuffer(b);
-                    buffer = b;
-                }
-
-                b[s] = value;
-                size = s + 1;
-            }
-
-            private void fillBuffer() {
-                resetBuffer();
-
-                // deep review 2026-11-30 G12: closed is re-checked after iter.hasNext() and after iter.next(): an upstream
-                // callback may close this stream there, and then no further element is read and the mapper is not called.
-                while (!closed && iter.hasNext() && !closed) {
-                    try {
-                        final T element = iter.next();
-
-                        if (closed) {
-                            break;
-                        }
-
-                        // Complete the mapper before exposing any of its output, as flatMap did.
-                        mapper.accept(element, consumer);
-                    } catch (final Throwable e) { // NOSONAR: precise rethrow also cleans up a sneaky checked exception from the mapper.
-                        resetBuffer(); // A failed mapper must not expose its partially emitted values on retry.
-                        throw e;
-                    }
-
-                    if (size > 0) {
-                        break;
-                    }
-
-                    if (closeRequested) {
-                        closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
-                        break;
-                    }
-                }
-            }
-
+        final DoubleIteratorEx mappedIter = new AbstractDoubleStream.MapMultiIterator() {
             @Override
-            public boolean hasNext() {
-                if (!closed && cursor >= size) {
-                    fillBuffer();
-                }
-
-                if (closed) {
-                    clearBuffer();
+            boolean readAndMap(final DoubleConsumer output) {
+                if (!iter.hasNext() || stopped) {
                     return false;
                 }
 
-                return cursor < size;
-            }
+                final T value = iter.next();
 
-            @Override
-            public double nextDouble() throws NoSuchElementException {
-                if ((closed || cursor >= size) && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                if (!stopped) {
+                    mapper.accept(value, output);
                 }
 
-                final double[] b = buffer;
-                final int c = cursor;
-
-                if (c >= b.length) { // closed (the array was detached) between the check above and this read
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cursor = c + 1;
-
-                return b[c];
-            }
-
-            private void resetBuffer() {
-                // Reuse ordinary fan-out buffers without retaining an exceptional large expansion for the whole pipeline.
-                if (size > MAX_BUFFERED_SIZE) {
-                    buffer = N.EMPTY_DOUBLE_ARRAY;
-                }
-
-                size = 0;
-                cursor = 0;
-            }
-
-            private void clearBuffer() {
-                buffer = N.EMPTY_DOUBLE_ARRAY;
-                size = 0;
-                cursor = 0;
-            }
-
-            @Override
-            public void closeResource() {
-                closeRequested = true; // first: see emit()
-                closed = true;
-                // deep review 2026-11-30 G12: release the array at once, but leave size and cursor to the traversing
-                // thread. Resetting them here raced with a mapper still emitting on the producer thread of a buffered()
-                // pipeline (emit() could index the empty array with a stale size). emit() and nextDouble() tolerate the
-                // detached array, and the traversing thread resets its own state in hasNext() once it sees the flag.
-                buffer = N.EMPTY_DOUBLE_ARRAY;
+                return true;
             }
         };
 
@@ -1484,48 +1751,79 @@ abstract class AbstractStream<T> extends Stream<T> {
             final Predicate<? super O> isPresent, final Function<? super O, ? extends R> getter) {
         final ObjIteratorEx<T> iter = iteratorEx();
 
-        return newStream(new ObjIteratorEx<R>() { //NOSONAR
-            private R next = null;
-            private boolean hasNext = false;
+        final ObjIteratorEx<R> mappedIter = new ObjIteratorEx<>() { //NOSONAR
+            // A present optional cannot contain null, so an empty slot needs no separate ready flag.
+            private R next;
+            private volatile boolean stopped;
+            private boolean selecting;
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    int fruitless = 0;
+                if (stopped || next != null) {
+                    return !stopped;
+                }
 
-                    while (iter.hasNext()) {
-                        final O opt = requireNonNullOptional(mapper.apply(iter.next()), optionalTypeName);
+                checkSelection(selecting);
+                selecting = true;
+                try {
+                    return select();
+                } finally {
+                    selecting = false;
+                }
+            }
 
-                        if (isPresent.test(opt)) {
-                            next = getter.apply(opt);
-                            hasNext = true;
-                            break;
+            private boolean select() {
+                int fruitless = 0;
+
+                while (!stopped && iter.hasNext() && !stopped) {
+                    final T element = iter.next();
+                    if (stopped) {
+                        break;
+                    }
+
+                    final O opt = requireNonNullOptional(mapper.apply(element), optionalTypeName);
+                    if (isPresent.test(opt)) {
+                        next = getter.apply(opt);
+                        // The mapper or a downstream reader may have closed the stage during this call.
+                        if (!stopped) {
+                            return true;
                         }
+                        next = null;
+                        return false;
+                    }
 
-                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
-                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
-                        // stops it.
-                        if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
-                            return false;
-                        }
+                    if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
+                        break;
                     }
                 }
 
-                return hasNext;
+                stopped = true;
+                return false;
             }
 
             @Override
             public R next() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (next == null && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
                 final R result = next;
                 next = null;
+                if (result == null) { // A close cleared the slot after hasNext().
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
                 return result;
             }
-        }, false, null);
+
+            @Override
+            public void closeResource() {
+                stopped = true;
+                next = null;
+            }
+        };
+
+        return newStream(mappedIter, false, null, mergeCloseHandlers(mappedIter::closeResource, closeHandlers(), true));
     }
 
     /**
@@ -1543,43 +1841,50 @@ abstract class AbstractStream<T> extends Stream<T> {
         final ObjIteratorEx<T> iter = iteratorEx();
 
         return newStream(new IntIteratorEx() { //NOSONAR
-            private int next = 0;
-            private boolean hasNext = false;
+            private int next;
+            private byte state;
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    int fruitless = 0;
-
-                    while (iter.hasNext()) {
-                        final O opt = requireNonNullOptional(mapper.apply(iter.next()), optionalTypeName);
-
-                        if (isPresent.test(opt)) {
-                            next = getter.applyAsInt(opt);
-                            hasNext = true;
-                            break;
-                        }
-
-                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
-                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
-                        // stops it.
-                        if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
-                            return false;
-                        }
-                    }
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                // Reserve this slot while the source and mapper run. A failed read can be retried.
+                state = SELECTING;
+                try {
+                    int fruitless = 0;
+                    while (iter.hasNext()) {
+                        final O opt = requireNonNullOptional(mapper.apply(iter.next()), optionalTypeName);
+                        if (isPresent.test(opt)) {
+                            next = getter.applyAsInt(opt);
+                            state = BUFFERED;
+                            return true;
+                        }
+
+                        // A buffered reader may keep scanning an unbounded source after its consumer closes.
+                        if ((++fruitless & SCAN_CLOSED_CHECK_MASK) == 0 && AbstractStream.this.isClosed()) {
+                            break;
+                        }
+                    }
+
+                    // A resource may close on the first end-of-input probe.
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = UNBUFFERED;
+                    throw failure;
+                }
             }
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-
+                state = UNBUFFERED;
                 return next;
             }
         }, false);
@@ -1600,43 +1905,50 @@ abstract class AbstractStream<T> extends Stream<T> {
         final ObjIteratorEx<T> iter = iteratorEx();
 
         return newStream(new LongIteratorEx() { //NOSONAR
-            private long next = 0;
-            private boolean hasNext = false;
+            private long next;
+            private byte state;
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    int fruitless = 0;
-
-                    while (iter.hasNext()) {
-                        final O opt = requireNonNullOptional(mapper.apply(iter.next()), optionalTypeName);
-
-                        if (isPresent.test(opt)) {
-                            next = getter.applyAsLong(opt);
-                            hasNext = true;
-                            break;
-                        }
-
-                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
-                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
-                        // stops it.
-                        if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
-                            return false;
-                        }
-                    }
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                // Reserve this slot while the source and mapper run. A failed read can be retried.
+                state = SELECTING;
+                try {
+                    int fruitless = 0;
+                    while (iter.hasNext()) {
+                        final O opt = requireNonNullOptional(mapper.apply(iter.next()), optionalTypeName);
+                        if (isPresent.test(opt)) {
+                            next = getter.applyAsLong(opt);
+                            state = BUFFERED;
+                            return true;
+                        }
+
+                        // A buffered reader may keep scanning an unbounded source after its consumer closes.
+                        if ((++fruitless & SCAN_CLOSED_CHECK_MASK) == 0 && AbstractStream.this.isClosed()) {
+                            break;
+                        }
+                    }
+
+                    // A resource may close on the first end-of-input probe.
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = UNBUFFERED;
+                    throw failure;
+                }
             }
 
             @Override
             public long nextLong() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-
+                state = UNBUFFERED;
                 return next;
             }
         }, false);
@@ -1657,43 +1969,50 @@ abstract class AbstractStream<T> extends Stream<T> {
         final ObjIteratorEx<T> iter = iteratorEx();
 
         return newStream(new DoubleIteratorEx() { //NOSONAR
-            private double next = 0;
-            private boolean hasNext = false;
+            private double next;
+            private byte state;
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    int fruitless = 0;
-
-                    while (iter.hasNext()) {
-                        final O opt = requireNonNullOptional(mapper.apply(iter.next()), optionalTypeName);
-
-                        if (isPresent.test(opt)) {
-                            next = getter.applyAsDouble(opt);
-                            hasNext = true;
-                            break;
-                        }
-
-                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
-                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
-                        // stops it.
-                        if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
-                            return false;
-                        }
-                    }
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
                 }
 
-                return hasNext;
+                // Reserve this slot while the source and mapper run. A failed read can be retried.
+                state = SELECTING;
+                try {
+                    int fruitless = 0;
+                    while (iter.hasNext()) {
+                        final O opt = requireNonNullOptional(mapper.apply(iter.next()), optionalTypeName);
+                        if (isPresent.test(opt)) {
+                            next = getter.applyAsDouble(opt);
+                            state = BUFFERED;
+                            return true;
+                        }
+
+                        // A buffered reader may keep scanning an unbounded source after its consumer closes.
+                        if ((++fruitless & SCAN_CLOSED_CHECK_MASK) == 0 && AbstractStream.this.isClosed()) {
+                            break;
+                        }
+                    }
+
+                    // A resource may close on the first end-of-input probe.
+                    state = EXHAUSTED;
+                    return false;
+                } catch (final Throwable failure) {
+                    state = UNBUFFERED;
+                    throw failure;
+                }
             }
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (state != BUFFERED && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
-
+                state = UNBUFFERED;
                 return next;
             }
         }, false);
@@ -1707,44 +2026,70 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(sameRange, cs.sameRange);
         checkArgNotNull(mapper, cs.mapper);
 
-        final ObjIteratorEx<T> iter = iteratorEx();
+        return groupConsecutive((first, previous, next) -> sameRange.test(first, next), Function.identity(), (previous, next) -> next, mapper);
+    }
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private T left = null, right = null, next = null;
-            private boolean hasNext = false;
+    private <A, R> Stream<R> groupConsecutive(final TriPredicate<? super T, ? super T, ? super T> belongs, final Function<T, A> start,
+            final BiFunction<? super A, ? super T, A> add, final BiFunction<? super T, ? super A, ? extends R> finish) {
+        final GroupScan<ObjIteratorEx<T>> scan = new GroupScan<>(this, iteratorEx());
+
+        return newStream(consecutiveGroupIterator(scan, belongs, start, add, finish), false, null);
+    }
+
+    // In an instance method some compilers capture the enclosing stream even when unused.
+    // Keep the source reachable only through GroupScan, which releases it on exhaustion.
+    private static <T, A, R> ObjIteratorEx<R> consecutiveGroupIterator(final GroupScan<ObjIteratorEx<T>> scan,
+            final TriPredicate<? super T, ? super T, ? super T> belongs, final Function<T, A> start, final BiFunction<? super A, ? super T, A> add,
+            final BiFunction<? super T, ? super A, ? extends R> finish) {
+        return new ObjIteratorEx<>() {
+            private boolean pending;
+            private T next;
 
             @Override
             public boolean hasNext() {
-                return hasNext || iter.hasNext();
+                return scan.ready(pending);
             }
 
             @Override
-            public U next() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                left = hasNext ? next : iter.next();
-                right = left;
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (sameRange.test(left, next)) {
-                        right = next;
-                    } else {
-                        break;
+            public R next() throws NoSuchElementException {
+                final T first;
+                A value;
+                final ObjIteratorEx<T> iter = scan.begin();
+                try {
+                    if (!pending) {
+                        next = iter.next();
+                        pending = true;
                     }
 
-                    hasNext = false;
+                    // A failed supplier, predicate or accumulation leaves the current candidate pending for a retry.
+                    // Keep only the boundary element between groups, even when the last group exhausts the source.
+                    first = next;
+                    T previous = first;
+                    value = start.apply(first);
+                    pending = false;
+                    next = null;
+
+                    int groupSize = 0;
+                    while (scan.hasNextInGroup(++groupSize)) {
+                        next = iter.next();
+                        pending = true;
+
+                        if (!belongs.test(first, previous, next)) {
+                            break;
+                        }
+
+                        value = add.apply(value, next);
+                        previous = next;
+                        pending = false;
+                        next = null;
+                    }
+                } finally {
+                    scan.end();
                 }
 
-                return mapper.apply(left, right);
+                return finish.apply(first, value);
             }
-        }, false, null);
+        };
     }
 
     @Override
@@ -1764,48 +2109,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collapsible, cs.collapsible);
         checkArgNotNull(supplier, cs.supplier);
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private final ObjIteratorEx<T> iter = iteratorEx();
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public C next() throws NoSuchElementException {
-                // Pull the first element before calling the supplier (an exhausted stream throws without calling it),
-                // but keep it pending until the container exists so a failing supplier does not lose that element.
-                if (!hasNext) {
-                    next = iter.next();
-                    hasNext = true;
-                }
-
-                final T first = next;
-                final C c = N.requireNonNull(supplier.get(), "supplier returned null");
-                c.add(first);
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(previous, next)) {
-                        c.add(next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                return c;
-            }
-        }, false, null);
+        return collapse((first, previous, next) -> collapsible.test(previous, next), supplier);
     }
 
     @Override
@@ -1816,40 +2120,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collapsible, cs.collapsible);
         checkArgNotNull(mergeFunction, cs.mergeFunction);
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public T next() throws NoSuchElementException {
-                T res = hasNext ? next : (next = iter.next());
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(previous, next)) {
-                        res = mergeFunction.apply(res, next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                return res;
-            }
-        }, false, null);
+        return collapse((first, previous, next) -> collapsible.test(previous, next), mergeFunction);
     }
 
     @Override
@@ -1860,45 +2131,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collapsible, cs.collapsible);
         checkArgNotNull(operator, cs.mergeFunction); // the public parameter is named mergeFunction
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public U next() throws NoSuchElementException {
-                if (!hasNext) {
-                    next = iter.next();
-                    hasNext = true;
-                }
-
-                U res = operator.apply(init, next);
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(previous, next)) {
-                        res = operator.apply(res, next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                return res;
-            }
-        }, false, null);
+        return collapse((first, previous, next) -> collapsible.test(previous, next), init, operator);
     }
 
     @Override
@@ -1909,66 +2142,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collapsible, cs.collapsible);
         checkArgNotNull(collector, cs.collector);
 
-        final Supplier<Object> supplier;
-        final BiConsumer<Object, ? super T> accumulator;
-        final Function<Object, R> finisher;
-        final boolean identityFinish;
-
-        // Collector accessors are user code too; a setup failure must release the source.
-        try {
-            supplier = (Supplier<Object>) collector.supplier();
-            accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-            identityFinish = isIdentityFinish(collector);
-            finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
-        } catch (final Throwable e) {
-            closeAfterFailure(e);
-            throw e;
-        }
-
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public R next() throws NoSuchElementException {
-                // Keep the first element pending until the supplier has produced the container (see collapse above).
-                if (!hasNext) {
-                    next = iter.next();
-                    hasNext = true;
-                }
-
-                final T first = next;
-                final Object c = supplier.get();
-                accumulator.accept(c, first);
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(previous, next)) {
-                        accumulator.accept(c, next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                return identityFinish ? (R) c : finisher.apply(c);
-            }
-        }, false, null);
+        return collapse((first, previous, next) -> collapsible.test(previous, next), collector);
     }
 
     @Override
@@ -1988,48 +2162,14 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collapsible, cs.collapsible);
         checkArgNotNull(supplier, cs.supplier);
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private final ObjIteratorEx<T> iter = iteratorEx();
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public C next() throws NoSuchElementException {
-                // Pull the first element before calling the supplier (an exhausted stream throws without calling it),
-                // but keep it pending until the container exists so a failing supplier does not lose that element.
-                if (!hasNext) {
-                    next = iter.next();
-                    hasNext = true;
-                }
-
-                final T first = next;
-                final C c = N.requireNonNull(supplier.get(), "supplier returned null");
-                c.add(first);
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(first, previous, next)) {
-                        c.add(next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                return c;
-            }
-        }, false, null);
+        return groupConsecutive(collapsible, first -> {
+            final C result = InternalUtil.checkCollectionDestination(supplier.get());
+            result.add(first);
+            return result;
+        }, (result, next) -> {
+            result.add(next);
+            return result;
+        }, (first, result) -> result);
     }
 
     @Override
@@ -2040,41 +2180,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collapsible, cs.collapsible);
         checkArgNotNull(mergeFunction, cs.mergeFunction);
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public T next() throws NoSuchElementException {
-                final T first = hasNext ? next : (next = iter.next());
-                T res = first;
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(first, previous, next)) {
-                        res = mergeFunction.apply(res, next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                return res;
-            }
-        }, false, null);
+        return groupConsecutive(collapsible, Function.identity(), mergeFunction, (first, result) -> result);
     }
 
     @Override
@@ -2085,46 +2191,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collapsible, cs.collapsible);
         checkArgNotNull(operator, cs.mergeFunction); // the public parameter is named mergeFunction
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public U next() throws NoSuchElementException {
-                if (!hasNext) {
-                    next = iter.next();
-                    hasNext = true;
-                }
-
-                final T first = next;
-                U res = operator.apply(init, first);
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(first, previous, next)) {
-                        res = operator.apply(res, next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                return res;
-            }
-        }, false, null);
+        return groupConsecutive(collapsible, first -> operator.apply(init, first), operator, (first, result) -> result);
     }
 
     @Override
@@ -2151,137 +2218,108 @@ abstract class AbstractStream<T> extends Stream<T> {
             throw e;
         }
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean hasNext = false;
-            private T next = null;
-
-            @Override
-            public boolean hasNext() {
-                return hasNext || iter.hasNext();
-            }
-
-            @Override
-            public R next() throws NoSuchElementException {
-                // Keep the first element pending until the supplier has produced the container (see collapse above).
-                if (!hasNext) {
-                    next = iter.next();
-                    hasNext = true;
-                }
-
-                final T first = next;
-                final Object c = supplier.get();
-                accumulator.accept(c, first);
-
-                hasNext = false;
-
-                while (iter.hasNext()) {
-                    final T previous = next;
-                    next = iter.next();
-                    hasNext = true;
-
-                    if (collapsible.test(first, previous, next)) {
-                        accumulator.accept(c, next);
-                    } else {
-                        break;
-                    }
-
-                    hasNext = false;
-                }
-
-                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                return identityFinish ? (R) c : finisher.apply(c);
-            }
-        }, false, null);
+        return groupConsecutive(collapsible, first -> {
+            final Object result = supplier.get();
+            accumulator.accept(result, first);
+            return result;
+        }, (result, next) -> {
+            accumulator.accept(result, next);
+            return result;
+        }, (first, result) -> identityFinish ? (R) result : finisher.apply(result));
     }
 
     @Override
     public Stream<T> scan(final BinaryOperator<T> accumulator) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
-
         checkArgNotNull(accumulator, cs.accumulator);
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private T res = null;
-            private boolean isFirst = true;
-
-            @Override
-            public boolean hasNext() {
-                return iter.hasNext();
-            }
-
-            @Override
-            public T next() throws NoSuchElementException {
-                if (isFirst) {
-                    res = iter.next();
-                    isFirst = false;
-                    return res;
-                } else {
-                    return (res = accumulator.apply(res, iter.next()));
-                }
-            }
-        }, false, null);
+        return newStream(new ScanIterator<>(iteratorEx(), null, false, Function.identity(), accumulator), false, null);
     }
 
     @Override
     public <U> Stream<U> scan(final U init, final BiFunction<? super U, ? super T, U> accumulator) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(accumulator, cs.accumulator);
-
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private U res = init;
-
-            @Override
-            public boolean hasNext() {
-                return iter.hasNext();
-            }
-
-            @Override
-            public U next() throws NoSuchElementException {
-                return (res = accumulator.apply(res, iter.next()));
-            }
-        }, false, null);
+        return scan(init, false, accumulator);
     }
 
     @Override
     public <U> Stream<U> scan(final U init, final boolean initIncluded, final BiFunction<? super U, ? super T, U> accumulator)
             throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
-
         checkArgNotNull(accumulator, cs.accumulator);
 
-        if (!initIncluded) {
-            return scan(init, accumulator);
+        return newStream(new ScanIterator<>(iteratorEx(), init, initIncluded, null, accumulator), false, null);
+    }
+
+    private static final class ScanIterator<T, U> extends ObjIteratorEx<U> {
+        private ObjIteratorEx<T> input;
+        private BiFunction<? super U, ? super T, U> accumulator;
+        private Function<T, U> firstValue;
+        private U prefix;
+        private boolean emitInitial;
+        private boolean reading;
+
+        ScanIterator(final ObjIteratorEx<T> input, final U init, final boolean initIncluded, final Function<T, U> firstValue,
+                final BiFunction<? super U, ? super T, U> accumulator) {
+            this.input = input;
+            this.accumulator = accumulator;
+            this.firstValue = firstValue;
+            prefix = init;
+            emitInitial = initIncluded;
         }
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean isFirst = true;
-            private U res = init;
-
-            @Override
-            public boolean hasNext() {
-                return isFirst || iter.hasNext();
+        @Override
+        public boolean hasNext() {
+            checkSelection(reading);
+            if (emitInitial) {
+                return true;
+            }
+            if (input == null) {
+                return false;
             }
 
-            @Override
-            public U next() throws NoSuchElementException {
-                if (isFirst) {
-                    isFirst = false;
-                    return init;
+            reading = true;
+            try {
+                if (input.hasNext()) {
+                    return true;
                 }
-
-                return (res = accumulator.apply(res, iter.next()));
+                // The source may release its own resources on the first end probe.
+                input = null;
+                accumulator = null;
+                firstValue = null;
+                prefix = null;
+                return false;
+            } finally {
+                reading = false;
             }
-        }, false, null);
+        }
+
+        @Override
+        public U next() throws NoSuchElementException {
+            checkSelection(reading);
+            if (emitInitial) {
+                emitInitial = false;
+                return prefix;
+            }
+            if (input == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            // Guard both callbacks. A recursive read could overwrite a prefix that the outer
+            // accumulator still needs. Commit the new value only after a successful read.
+            reading = true;
+            try {
+                final T value = input.next();
+                if (firstValue != null) {
+                    prefix = firstValue.apply(value);
+                    firstValue = null;
+                } else {
+                    prefix = accumulator.apply(prefix, value);
+                }
+                return prefix;
+            } finally {
+                reading = false;
+            }
+        }
     }
 
     @Override
@@ -2290,13 +2328,6 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         return split(chunkSize, IntFunctions.ofList());
     }
-
-    //    @Override
-    //    public Stream<Set<T>> splitToSet(final int chunkSize) throws IllegalStateException {
-    //        assertNotClosed();
-    //
-    //        return split(chunkSize, IntFunctions.<T> ofSet());
-    //    }
 
     @Override
     public Stream<List<T>> split(final Predicate<? super T> predicate) throws IllegalStateException, IllegalArgumentException {
@@ -2307,121 +2338,92 @@ abstract class AbstractStream<T> extends Stream<T> {
         return split(predicate, Suppliers.ofList());
     }
 
-    //    @Override
-    //    public Stream<Set<T>> splitToSet(final Predicate<? super T> predicate) throws IllegalStateException {
-    //        assertNotClosed();
-    //
-    //        return split(predicate, Suppliers.<T> ofSet());
-    //    }
+    // Only break element-by-element walks into batches. A specialized advance can skip a virtual range
+    // of Long.MAX_VALUE elements in one step, even when it makes no guarantees about failure.
+    private boolean advanceSplitSource(final ObjIteratorEx<?> input, long n, final long[] left) {
+        final int kind = ObjIteratorEx.skipKind(input);
+        while (n > 0) {
+            if (left != null) {
+                left[0] = n;
+            }
+            // A walk can become a constant-time seek after the first cycle or a short prefix.
+            // Recheck at batch boundaries and consume any callback-free run in a single step.
+            final boolean walk = n > SCAN_CLOSED_CHECK_INTERVAL && input.advancesByWalking();
+            if (isClosed()) {
+                return true;
+            }
+            if (walk) {
+                n -= input.skipBufferedResults(n);
+                if (n == 0) {
+                    break;
+                }
+            }
+            final long batch = walk ? Math.min(n, SCAN_CLOSED_CHECK_INTERVAL) : n;
+            // An adapter can forward a resumable skip without walking the input itself.
+            // Retrying the full batch after a partial failure would move the split point.
+            if (left != null) {
+                try {
+                    if (input.advanceForSplit(batch, left, kind) || isClosed()) {
+                        return true;
+                    }
+                } catch (final Throwable failure) {
+                    left[0] += n - batch;
+                    throw failure;
+                }
+            } else if (ObjIteratorEx.skipReportingEnd(input, batch, kind) || isClosed()) {
+                return true;
+            }
+            n -= batch;
+        }
+        return false;
+    }
+
+    private void drainSplitSource(final ObjIteratorEx<?> input) {
+        if (isClosed() || input.tryDrainSplitTail()) {
+            return;
+        }
+        // A cycle can hold more than Long.MAX_VALUE elements, so one advance may leave a suffix.
+        while (!isClosed() && input.hasNext()) {
+            if (input.traversalForSplit(false) == ObjIteratorEx.SplitTraversal.CYCLE) {
+                // A seekable period can itself span Long.MAX_VALUE elements. Discard all
+                // remaining rounds at once without computing their product in a long.
+                input.countForTerminal(0, 0);
+                return;
+            }
+            if (advanceSplitSource(input, Long.MAX_VALUE, null)) {
+                return;
+            }
+        }
+    }
+
+    private void drainForSplitCount(final ObjIteratorEx<?> input, final boolean terminal) {
+        if (!terminal && input.tryDrainSplitTail()) {
+            return;
+        }
+        if (terminal && input.tryCountWithoutCaching(0, 0, null) >= 0) {
+            return;
+        }
+
+        final ObjIteratorEx.SplitTraversal traversal = input.traversalForSplit(true);
+        if (traversal == ObjIteratorEx.SplitTraversal.WALK) {
+            // The ordinary count loop cannot notice cancellation on a long or endless input.
+            drainSplitSource(input);
+        } else if (terminal || traversal == ObjIteratorEx.SplitTraversal.CYCLE || input instanceof Stream.ConcatenatedIterator<?>
+                || input.wideRemainingForCount() != null) {
+            // Only the number of parts matters. A zero cap consumes even a cycle larger than Long.MAX_VALUE.
+            input.countForTerminal(0, 0);
+        } else {
+            // A manual iterator must still be resumable if a source count fails.
+            input.count();
+        }
+    }
 
     @Override
     public Stream<Stream<T>> splitAt(final int position) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
         checkArgNotNegative(position, cs.position);
 
-        final IteratorEx<T> iter = iteratorEx();
-        final MutableBoolean sourceCloseHandlersTransferred = MutableBoolean.of(false);
-        final LocalRunnable closeSource = newCloseHandler(this);
-        final Deque<LocalRunnable> sourceCloseHandlers = new LocalArrayDeque<>(1);
-        sourceCloseHandlers.add(closeSource);
-
-        // deep review 2026-11-30 (round 3, after close): closed is set by closeResource(), which the close handler of
-        // the returned stream calls. As split(int, ..) since round 2, this two-part iterator, obtained before that close,
-        // then reports no further part instead of reading the closed source on (the second part is not emitted),
-        // count() is 0 and advance(n) does nothing. A plain field: a close() from another thread is seen on a
-        // best-effort basis. It is a field of the iterator itself, and hasNext() stays a few bytecodes long: the terminal
-        // operations call it through the same call site as the hasNext() of the second part, and with the flag in a
-        // holder object a forEach over the second part of splitAt(Predicate) measured about 8% slower. The parts
-        // themselves are not chunking stages and are unchanged: the first is a materialized array, the second is the
-        // rest of the source as a stream and, like every iterator-backed stream, does not stop an iterator obtained
-        // before its close. (ArrayStream overrides this method: the two-part iterator of an array-backed stream holds
-        // no resource and is not stopped by close().)
-        final ObjIteratorEx<Stream<T>> parts = new ObjIteratorEx<>() { //NOSONAR
-            private int cursor = 0;
-            private boolean closed = false;
-
-            @Override
-            public boolean hasNext() {
-                return cursor < 2 && !closed;
-            }
-
-            @Override
-            public Stream<T> next() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                Stream<T> result = null;
-
-                if (cursor == 0) {
-                    if (position == 0) {
-                        result = newStreamWithTransferredCloseHandlers((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator(), null);
-                    } else {
-                        final List<T> list = new ArrayList<>(Math.min(position, 1024));
-                        int cnt = 0;
-
-                        while (cnt++ < position && iter.hasNext()) {
-                            list.add(iter.next());
-                        }
-
-                        result = newStreamWithTransferredCloseHandlers(StreamBase.toArray(list), 0, list.size(), isSorted(), comparator(), null);
-                    }
-                } else {
-                    // The tail stays lazy, as in r156: next() does not probe iter.hasNext(), which can block, fail or run
-                    // upstream callbacks before the tail is traversed (review 2026-11-27).
-                    result = newStreamWithTransferredCloseHandlers(iter, isSorted(), comparator(), sourceCloseHandlers);
-                    sourceCloseHandlersTransferred.setTrue();
-                }
-
-                cursor++;
-
-                return result;
-            }
-
-            @Override
-            public long count() {
-                if (cursor >= 2 || closed) {
-                    return 0;
-                }
-
-                iter.count();
-
-                final long ret = 2 - cursor; //NOSONAR
-                cursor = 2;
-                return ret;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0 || cursor >= 2 || closed) {
-                    return;
-                } else if ((n == 1) && (cursor == 0)) {
-                    iter.advance(position);
-                } else {
-                    while (iter.hasNext()) {
-                        iter.advance(Long.MAX_VALUE);
-                    }
-                }
-
-                cursor = n >= 2 ? 2 : cursor + (int) n;
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-            }
-        };
-
-        final Deque<LocalRunnable> outerCloseHandlers = new LocalArrayDeque<>(1);
-        outerCloseHandlers.add(LocalRunnable.wrap((Runnable) () -> {
-            parts.closeResource();
-
-            if (!sourceCloseHandlersTransferred.value()) {
-                closeSource.run();
-            }
-        }));
-
-        return newStreamWithTransferredCloseHandlers(parts, false, null, outerCloseHandlers);
+        return splitParts(position, null);
     }
 
     @Override
@@ -2463,34 +2465,223 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(where, cs.where);
 
-        final ObjIteratorEx<T> iter = iteratorEx();
-        final MutableBoolean sourceCloseHandlersTransferred = MutableBoolean.of(false);
-        final LocalRunnable closeSource = newCloseHandler(this);
-        final Deque<LocalRunnable> sourceCloseHandlers = new LocalArrayDeque<>(1);
-        sourceCloseHandlers.add(closeSource);
+        return splitParts(0, where);
+    }
 
-        // deep review 2026-11-30 (round 3, after close): this two-part iterator ends when the returned stream is closed
-        // (closed is set by closeResource(), which that stream's close handler calls); see splitAt(int). Unlike
-        // splitAt(int), this method also serves the array-backed streams, whose two-part iterator holds no resource and
-        // is not stopped by close() (as the one of ArrayStream.splitAt(int)): for them the flag is never set.
-        final boolean stopAfterClose = !(this instanceof ArrayStream);
+    // A split commits its position only after the whole skip succeeds. A retry may resume
+    // a partial source scan, but it has not lost either logical part. Use advance for a
+    // discarded part: pulling it with next() would hand ownership to an unreachable child.
+    abstract static class SplitParts<E> extends ObjIteratorEx<E> {
+        @Override
+        final boolean supportsFailureAtomicAdvance() {
+            return true;
+        }
 
-        final ObjIteratorEx<Stream<T>> parts = new ObjIteratorEx<>() { //NOSONAR
-            private int cursor = 0;
-            private T next = null;
-            private boolean hasNext = false;
-            private boolean closed = false;
+        @Override
+        protected final boolean countFitsInLong() {
+            return true;
+        }
+
+        @Override
+        protected final long countForTerminal(final long skipped, final long cap) {
+            // Even a huge source has at most two parts. Probing the size of a takeLast
+            // buffer here would build the entire prefix just to check for overflow.
+            final long total = countForTerminal();
+            return total <= skipped ? 0 : Math.min(cap, total - skipped);
+        }
+
+        @Override
+        abstract long remainingForCount();
+
+        boolean observed() {
+            return false;
+        }
+    }
+
+    // An ordering callback can retain both arguments. A singleton never reaches the
+    // comparator, so ownership is decided during traversal, not when creating the stage.
+    private static SplitParts<?> splitCursor(IteratorEx<?> input) {
+        while (input instanceof BoundCursor bound) {
+            input = bound.input();
+        }
+        return input instanceof SplitParts<?> parts ? parts : null;
+    }
+
+    static boolean hasSplitParts(final IteratorEx<?> input) {
+        return splitCursor(input) != null;
+    }
+
+    static boolean ownsSplitParts(final IteratorEx<?> input) {
+        final SplitParts<?> parts = splitCursor(input);
+        return parts != null && !parts.observed();
+    }
+
+    // A reordered tail can come first. When splitting a split, the new prefix can also
+    // own a child. Retain only the children that need closing, independently of order.
+    abstract static class HeldParts<E> extends SplitParts<E> implements LocalRunnable {
+        private Stream<?> firstHeld;
+        private Stream<?> secondHeld;
+        private boolean observed;
+        volatile boolean closed;
+
+        @Override
+        final boolean observed() {
+            return observed;
+        }
+
+        // Coordinate all changes of ownership with closeResource(). Never run a
+        // comparator, predicate, source traversal or close handler under this lock.
+        final void hold(final Stream<?> child) {
+            if (N.notEmpty(child.closeHandlers())) {
+                if (firstHeld == null) {
+                    firstHeld = child;
+                } else {
+                    secondHeld = child;
+                }
+            }
+        }
+
+        final void deliver(final Object value) {
+            if (value == firstHeld) {
+                firstHeld = null;
+            } else if (value == secondHeld) {
+                secondHeld = null;
+            }
+        }
+
+        final void markObserved() {
+            observed = true;
+            firstHeld = null;
+            secondHeld = null;
+        }
+
+        abstract void detach();
+
+        void stop() {
+            // Only asynchronous buffering has a worker to stop.
+        }
+
+        @Override
+        public final void closeResource() {
+            final Stream<?> a;
+            final Stream<?> b;
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                a = firstHeld;
+                b = secondHeld;
+                firstHeld = null;
+                secondHeld = null;
+                detach();
+            }
+            try (b;
+                 a) {
+                stop();
+            }
+        }
+
+        @Override
+        public final void run() {
+            closeResource();
+        }
+    }
+
+    // A two-part split has an exact size. Buffering both children in a tail queue would
+    // transfer the source to the last child even if it is discarded or never requested.
+    final Stream<T> firstPart(final ObjIteratorEx<T> elements, final boolean dropLast) {
+        return newStream(new SplitParts<>() {
+            private boolean consumed;
+
+            @Override
+            boolean observed() {
+                return !ownsSplitParts(elements);
+            }
+
+            @Override
+            long remainingForCount() {
+                final long available = elements.remainingForCount();
+                if (dropLast) {
+                    return Math.max(0, available - 1);
+                }
+                if (consumed && available > 0) {
+                    // step consumes the gap only on demand after the first part.
+                    elements.advance(1);
+                }
+                return consumed ? 0 : Math.min(1, available);
+            }
 
             @Override
             public boolean hasNext() {
-                if (closed) {
-                    // The element kept for the second part is released with the closed source.
-                    next = null;
-                    hasNext = false;
-                    return false;
-                }
+                return remainingForCount() > 0;
+            }
 
-                return cursor < 2;
+            @Override
+            public T next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+                final T part = elements.next();
+                consumed = true;
+                return part;
+            }
+
+            @Override
+            public void advance(final long distance) {
+                if (distance > 0 && hasNext()) {
+                    discardFirst(distance > 1);
+                }
+            }
+
+            private void discardFirst(final boolean includeGap) {
+                // Selecting the first part must still run its boundary predicate. A single
+                // advance(2) would discard both parts without locating that boundary.
+                elements.advance(1);
+                consumed = true;
+                if (!dropLast && includeGap) {
+                    elements.advance(1);
+                }
+            }
+
+            @Override
+            public long count() {
+                final long size = remainingForCount();
+                if (size > 0) {
+                    discardFirst(true);
+                }
+                return size;
+            }
+        }, isSorted(), comparator());
+    }
+
+    // A null predicate selects a positional split. Both forms commit the cursor only once
+    // the prefix scan, source drain or handoff succeeds. A source or predicate callback can
+    // close the owner at any point, but cannot borrow the unfinished part.
+    private Stream<Stream<T>> splitParts(final int position, final Predicate<? super T> where) {
+        final ObjIteratorEx<T> iter = iteratorEx();
+        final InternalUtil.SplitPrefix<T> prefix = new InternalUtil.SplitPrefix<>();
+        final LocalRunnable closeSource = newCloseHandler(this);
+        // An array split is a pair of views. Its iterator can continue after closing its owner.
+        final boolean stopAfterClose = !(this instanceof ArrayStream);
+
+        final ObjIteratorEx<Stream<T>> parts = new SplitParts<>() { //NOSONAR
+            private int cursor;
+            private int skippedPrefix;
+            private volatile boolean closed;
+            private IteratorStream.PartBuffer<T> pending = position > 0 && hasSplitParts(iter) ? new IteratorStream.PartBuffer<>() : null;
+            private boolean reading;
+            private boolean sourceEnded;
+
+            @Override
+            public boolean hasNext() {
+                checkSelection(reading);
+                return cursor < 2 && !closed;
+            }
+
+            @Override
+            long remainingForCount() {
+                return hasNext() ? 2 - cursor : 0;
             }
 
             @Override
@@ -2499,206 +2690,357 @@ abstract class AbstractStream<T> extends Stream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                Stream<T> result = null;
-
-                if (cursor == 0) {
-                    final List<T> list = new ArrayList<>();
-
-                    while (iter.hasNext()) {
-                        next = iter.next();
-
-                        if (!where.test(next)) {
-                            list.add(next);
-                        } else {
-                            hasNext = true;
-                            break;
-                        }
-                    }
-
-                    if (!hasNext) {
-                        next = null;
-                    }
-
-                    result = newStreamWithTransferredCloseHandlers(StreamBase.toArray(list), 0, list.size(), isSorted(), comparator(), null);
-                } else if (!hasNext) {
-                    result = newStreamWithTransferredCloseHandlers((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator(), null);
-                } else {
-                    final T first = next;
-                    next = null;
-                    hasNext = false;
-
-                    final IteratorEx<T> iterEx = new ObjIteratorEx<>() {
-                        private boolean isFirst = true;
-
-                        @Override
-                        public boolean hasNext() {
-                            return isFirst || iter.hasNext();
-                        }
-
-                        @Override
-                        public T next() throws NoSuchElementException {
-                            if (!hasNext()) {
-                                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                            }
-
-                            if (isFirst) {
-                                isFirst = false;
-                                return first;
-                            } else {
-                                return iter.next();
-                            }
-                        }
-
-                        // deep review 2026-11-30 G12: bulk advance/count through the source, as the tail of
-                        // Seq.splitAt(Predicate) and of splitAt(int) (which is the source iterator itself) do; the
-                        // inherited defaults read the tail element by element even over an array-backed source.
-                        @Override
-                        public void advance(final long n) {
-                            if (n <= 0) {
-                                return;
-                            }
-
-                            if (isFirst) {
-                                // The source first: if its (failure-atomic) advance throws, the buffered element is kept.
-                                if (n > 1) {
-                                    iter.advance(n - 1);
-                                }
-
-                                isFirst = false;
-                            } else {
-                                iter.advance(n);
-                            }
-                        }
-
-                        // deep review 2026-11-30 (round 15): as advance(n), telling whether the source reported its end
-                        // inside the skip (see IteratorStream.mapFirst). Before the buffered first element is delivered:
-                        // exactly advance(n), which does not tell.
-                        @Override
-                        protected boolean advanceReportingEnd(final long n) {
-                            if (isFirst || n <= 0) {
-                                advance(n);
-                                return false;
-                            }
-
-                            if (sourceKind == 0) {
-                                sourceKind = ObjIteratorEx.skipKind(iter);
-                            }
-
-                            return ObjIteratorEx.skipReportingEnd(iter, n, sourceKind);
-                        }
-
-                        // deep review 2026-11-30 (round 7, step): as advance(n), the source's own skip once the buffered
-                        // first element has been delivered: its resumable skip, or its own advance(n) as before if it has
-                        // one and no resumable one (see ObjIteratorEx.skipKind). Before that (never the case for step,
-                        // which takes an element before any gap): exactly advance(n), as before. sourceKind: 0 until
-                        // looked up.
-                        private int sourceKind = 0;
-
-                        @Override
-                        void advanceResumably(final long n, final long[] left) {
-                            if (isFirst) {
-                                ObjIteratorEx.advanceAsBefore(this, n, left);
-                                return;
-                            }
-
-                            if (sourceKind == 0) {
-                                sourceKind = ObjIteratorEx.skipKind(iter);
-                            }
-
-                            if (sourceKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
-                                ObjIteratorEx.advanceAsBefore(iter, n, left);
-                            } else {
-                                iter.advanceResumably(n, left);
-                            }
-                        }
-
-                        @Override
-                        boolean supportsFailureAtomicAdvance() {
-                            return ObjIteratorEx.supportsFailureAtomicAdvance(iter);
-                        }
-
-                        @Override
-                        public long count() {
-                            if (isFirst) {
-                                isFirst = false;
-                                return Math.addExact(iter.count(), 1L);
-                            }
-
-                            return iter.count();
-                        }
-                    };
-
-                    result = newStreamWithTransferredCloseHandlers(iterEx, isSorted(), comparator(), sourceCloseHandlers);
-                    sourceCloseHandlersTransferred.setTrue();
+                reading = true;
+                try {
+                    final Stream<T> part = cursor == 0 ? readPrefix() : transferTail();
+                    cursor++;
+                    return part;
+                } finally {
+                    reading = false;
                 }
+            }
 
-                cursor++;
+            private Stream<T> readPrefix() {
+                final IteratorStream.PartBuffer<T> stored = pending;
+                final List<T> list;
+                if (where != null) {
+                    list = scanToBoundary(true);
+                } else if (position == 0) {
+                    return emptyPart();
+                } else if (stored != null) {
+                    return readNestedPrefix(stored);
+                } else {
+                    final int length = position - skippedPrefix;
+                    list = prefix.read(Throwables.Iterator.<T, RuntimeException> of(iter), length, AbstractStream.this::isClosed);
+                    sourceEnded = list.size() < length;
+                }
+                // Only this unbounded stream reads the snapshot. Its array never escapes as a typed result.
+                @SuppressWarnings("unchecked")
+                final T[] snapshot = (T[]) StreamBase.toArray(list);
+                return newStreamWithTransferredCloseHandlers(snapshot, 0, snapshot.length, isSorted(), comparator(), null);
+            }
 
+            // A positional prefix of another split can own its source. Register each
+            // child as it arrives so a failed read can be retried or abandoned safely.
+            private Stream<T> readNestedPrefix(final IteratorStream.PartBuffer<T> stored) {
+                final int length = position - skippedPrefix;
+                sourceEnded = stored.gather(iter, length) < length;
+                final Stream<T> result = newStreamWithTransferredCloseHandlers(stored, isSorted(), comparator(), LocalArrayDeque.of(stored));
+                synchronized (prefix) {
+                    if (closed) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                    pending = null;
+                }
+                return result;
+            }
+
+            private List<T> scanToBoundary(final boolean collect) {
+                final List<T> list = prefix.read(Throwables.Iterator.<T, RuntimeException> of(iter), where::test,
+                        stopAfterClose ? AbstractStream.this::isClosed : null, collect);
+                sourceEnded = !prefix.hasBoundary();
+                return list;
+            }
+
+            private Stream<T> emptyPart() {
+                return newStreamWithTransferredCloseHandlers((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator(), null);
+            }
+
+            private Stream<T> transferTail() {
+                final ObjIteratorEx<T> tail;
+                if (where == null) {
+                    // Even an empty positional tail owns the source. Never probe it here:
+                    // hasNext() can block, fail or invoke callbacks before the tail is used.
+                    tail = sourceEnded ? ObjIteratorEx.empty() : iter;
+                } else if (prefix.hasBoundaryForTail()) {
+                    tail = new SplitTail<>(prefix.boundary(), iter);
+                } else {
+                    return emptyPart();
+                }
+                final Stream<T> result = newStreamWithTransferredCloseHandlers(tail, isSorted(), comparator(), LocalArrayDeque.of(closeSource));
+                prefix.transfer();
                 return result;
             }
 
             @Override
+            protected long countForTerminal() {
+                return countParts(true);
+            }
+
+            @Override
             public long count() {
-                if (cursor >= 2 || closed) {
+                return countParts(false);
+            }
+
+            private long countParts(final boolean terminal) {
+                if (!hasNext()) {
                     return 0;
                 }
-
-                next = null;
-                hasNext = false;
-                iter.count();
-
-                final long ret = 2 - cursor; //NOSONAR
-                cursor = 2;
-                return ret;
+                reading = true;
+                try {
+                    if (!sourceEnded) {
+                        drainForSplitCount(iter, terminal);
+                    }
+                    prefix.discard();
+                    final long result = 2 - cursor;
+                    cursor = 2;
+                    return result;
+                } finally {
+                    reading = false;
+                }
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0 || cursor >= 2 || closed) {
+                if (n <= 0 || !hasNext()) {
                     return;
-                } else if ((n == 1) && (cursor == 0)) {
-                    while (iter.hasNext()) {
-                        next = iter.next();
-
-                        if (where.test(next)) {
-                            hasNext = true;
-                            break;
+                }
+                reading = true;
+                try {
+                    if (n == 1 && cursor == 0) {
+                        if (where != null) {
+                            scanToBoundary(false);
+                        } else {
+                            skipPrefix();
+                            prefix.discard();
                         }
+                        cursor = 1;
+                    } else {
+                        if (!sourceEnded) {
+                            drainSplitSource(iter);
+                        }
+                        prefix.discard();
+                        cursor = 2;
                     }
+                } finally {
+                    reading = false;
+                }
+            }
 
-                    if (!hasNext) {
-                        next = null;
-                    }
-                } else {
-                    next = null;
-                    hasNext = false;
-
-                    while (iter.hasNext()) {
-                        iter.advance(Long.MAX_VALUE);
-                    }
+            private void skipPrefix() {
+                final IteratorStream.PartBuffer<T> stored = pending;
+                final int length = position - skippedPrefix;
+                final int remaining = stored == null ? prefix.remaining(length) : length - (int) stored.remainingForCount();
+                if (remaining == 0) {
+                    return;
                 }
 
-                cursor = n >= 2 ? 2 : cursor + (int) n;
+                // A failed element-by-element skip can already have passed part of the prefix.
+                // Track those values separately from the ones retained by an earlier read.
+                final long[] left = { remaining };
+                try {
+                    sourceEnded = advanceSplitSource(iter, remaining, left);
+                } catch (final Throwable failure) {
+                    skippedPrefix += remaining - (int) left[0];
+                    throw failure;
+                }
             }
 
             @Override
             public void closeResource() {
-                closed = true;
+                final IteratorStream.PartBuffer<T> stored;
+                synchronized (prefix) {
+                    closed = true;
+                    prefix.stop();
+                    stored = pending;
+                    pending = null;
+                }
+                if (stored != null) {
+                    stored.closeResource();
+                }
             }
         };
 
-        final Deque<LocalRunnable> outerCloseHandlers = new LocalArrayDeque<>(1);
-        outerCloseHandlers.add(LocalRunnable.wrap((Runnable) () -> {
+        final LocalRunnable close = LocalRunnable.wrap((Runnable) () -> {
             if (stopAfterClose) {
-                parts.closeResource();
+                try {
+                    parts.closeResource();
+                } catch (final Throwable failure) {
+                    if (!prefix.transferred()) {
+                        closeAfterFailure(failure);
+                    }
+                    throw failure;
+                }
             }
-
-            if (!sourceCloseHandlersTransferred.value()) {
+            if (!prefix.transferred()) {
                 closeSource.run();
             }
-        }));
+        });
+        return newStreamWithTransferredCloseHandlers(parts, false, null, LocalArrayDeque.of(close));
+    }
 
-        return newStreamWithTransferredCloseHandlers(parts, false, null, outerCloseHandlers);
+    // A predicate split has already consumed the element that starts its tail. Store that
+    // element separately from the split state so the tail can release it immediately.
+    private static final class SplitTail<E> extends ObjIteratorEx<E> {
+        private final ObjIteratorEx<E> input;
+        private E first;
+        private boolean pending = true;
+        private boolean reading;
+        private int sourceKind;
+
+        SplitTail(final E boundary, final ObjIteratorEx<E> input) {
+            first = boundary;
+            this.input = input;
+        }
+
+        @Override
+        ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+            return input;
+        }
+
+        @Override
+        ObjIteratorEx<?> seekSource(final boolean reserveLast) {
+            return pending || reading ? this : input;
+        }
+
+        @Override
+        long skipBufferedResults(final long limit) {
+            return pending ? 0 : input.skipBufferedResults(limit);
+        }
+
+        @Override
+        public boolean hasNext() {
+            checkSelection(reading);
+            return pending || input.hasNext();
+        }
+
+        @Override
+        public E next() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            if (!pending) {
+                return input.next();
+            }
+
+            final E result = first;
+            clearBoundary();
+            return result;
+        }
+
+        private void clearBoundary() {
+            first = null;
+            pending = false;
+        }
+
+        @Override
+        public void advance(final long n) {
+            advanceTail(n, false, null);
+        }
+
+        @Override
+        protected boolean advanceReportingEnd(final long n) {
+            return advanceTail(n, true, null);
+        }
+
+        @Override
+        void advanceResumably(final long n, final long[] left) {
+            advanceTail(n, false, left);
+        }
+
+        private boolean advanceTail(final long n, final boolean reportEnd, final long[] left) {
+            if (n <= 0) {
+                return false;
+            }
+            checkSelection(reading);
+            if (!pending) {
+                return skipInput(n, reportEnd, left);
+            }
+
+            // Keep the boundary if the source fails. A recursive read from the source
+            // must not claim it while we are still deciding whether to commit the skip.
+            reading = true;
+            try {
+                if (left != null) {
+                    left[0] = n - 1;
+                }
+                final boolean ended = n > 1 && skipInput(n - 1, reportEnd, left);
+                clearBoundary();
+                return ended;
+            } catch (final Throwable failure) {
+                if (left != null) {
+                    left[0]++; // The boundary remains part of the unfinished skip.
+                }
+                throw failure;
+            } finally {
+                reading = false;
+            }
+        }
+
+        private boolean skipInput(final long n, final boolean reportEnd, final long[] left) {
+            if (reportEnd) {
+                return ObjIteratorEx.skipReportingEnd(input, n, sourceKind());
+            }
+            if (left == null) {
+                input.advance(n);
+            } else if (sourceKind() == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                ObjIteratorEx.advanceAsBefore(input, n, left);
+            } else {
+                input.advanceResumably(n, left);
+            }
+            return false;
+        }
+
+        private int sourceKind() {
+            if (sourceKind == 0) {
+                sourceKind = ObjIteratorEx.skipKind(input);
+            }
+            return sourceKind;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return input.supportsFailureAtomicAdvance();
+        }
+
+        @Override
+        long remainingForCount() {
+            return pending ? -1 : input.remainingForCount();
+        }
+
+        @Override
+        BigInteger wideRemainingForCount() {
+            checkSelection(reading);
+            reading = true;
+            try {
+                final BigInteger wide = input.wideRemainingForCount();
+                return pending && wide != null ? wide.add(BigInteger.ONE) : wide;
+            } finally {
+                reading = false;
+            }
+        }
+
+        @Override
+        protected long countForTerminal(final long skipped, final long cap) {
+            checkSelection(reading);
+            reading = true;
+            try {
+                final boolean includeFirst = pending && skipped == 0;
+                final long prefix = pending && skipped > 0 ? skipped - 1 : skipped;
+                final long total = input.countForTerminal(prefix, cap);
+                clearBoundary();
+                return includeFirst ? addCount(total, 1, cap) : total;
+            } finally {
+                reading = false;
+            }
+        }
+
+        @Override
+        public long count() {
+            checkSelection(reading);
+            reading = true;
+            try {
+                // A failing source count leaves the boundary available for a retry.
+                final long tailCount = input.count();
+                if (!pending) {
+                    return tailCount;
+                }
+                clearBoundary();
+                return Math.incrementExact(tailCount);
+            } finally {
+                reading = false;
+            }
+        }
     }
 
     @Override
@@ -2726,13 +3068,6 @@ abstract class AbstractStream<T> extends Stream<T> {
         return sliding(windowSize, increment, IntFunctions.ofList());
     }
 
-    //    @Override
-    //    public Stream<Set<T>> slidingToSet(final int windowSize, final int increment) throws IllegalStateException {
-    //        assertNotClosed();
-    //
-    //        return sliding(windowSize, increment, IntFunctions.<T> ofSet());
-    //    }
-
     @Override
     public <C extends Collection<T>> Stream<C> sliding(final int windowSize, final IntFunction<? extends C> collectionSupplier)
             throws IllegalStateException, IllegalArgumentException {
@@ -2752,31 +3087,491 @@ abstract class AbstractStream<T> extends Stream<T> {
     public Stream<T> intersperse(final T delimiter) throws IllegalStateException {
         assertNotClosed();
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private final Iterator<T> iter = iteratorEx();
-            private boolean toInsert = false;
+        return newStream(new InterspersingIterator<>(iteratorEx(), delimiter), false, null);
+    }
 
-            @Override
-            public boolean hasNext() {
-                return iter.hasNext();
+    /**
+     * Inserts a delimiter only when another input remains. Adjacent stages encode the number
+     * of delimiters before the next input as one pending bit per stage, outermost bit first.
+     * Callback-free inputs can share a probe. Other inputs must observe every nested probe.
+     *
+     * @param <T> the element and delimiter type
+     */
+    private static final class InterspersingIterator<T> extends SelectionIterator<T> {
+        private T delimiter;
+        private boolean insert;
+
+        InterspersingIterator(final ObjIteratorEx<T> input, final T delimiter) {
+            super(input, false);
+            this.delimiter = delimiter;
+        }
+
+        private boolean direct() {
+            return directSteps == 0;
+        }
+
+        private boolean nested() {
+            return input instanceof InterspersingIterator<?>;
+        }
+
+        private boolean grouped() {
+            return direct() && nested();
+        }
+
+        private int depth() {
+            int count = 1;
+            ObjIteratorEx<?> cursor = input;
+            while (cursor instanceof InterspersingIterator<?> stage) {
+                count++;
+                cursor = stage.input;
+            }
+            return count;
+        }
+
+        // Adjacent stages over arrays, repeated values and plain list cursors can
+        // share a probe. User cursors keep the original calls and reentry checks.
+        private ObjIteratorEx<T> baseInput() {
+            ObjIteratorEx<T> base = this;
+            while (base instanceof InterspersingIterator<T> stage) {
+                base = stage.input;
+            }
+            return base;
+        }
+
+        private void finishGroup() {
+            ObjIteratorEx<?> cursor = this;
+            while (cursor instanceof InterspersingIterator<?> stage) {
+                cursor = stage.input;
+                stage.finish();
+            }
+        }
+
+        // Delimiters occur only between values. The last value always belongs to the source,
+        // even when a retained alias has consumed part of the pending delimiter run.
+        private Optional<T> lastDirect() {
+            final ObjIteratorEx<T> base = baseInput();
+            if (base == null || !base.hasNext()) {
+                finishGroup();
+                return Optional.empty();
+            }
+            if (base instanceof LastSelection source) {
+                source.retainLast();
+            } else if (base.supportsFailureAtomicAdvance()) {
+                final long remaining = base.remainingForCount();
+                if (remaining > 1) {
+                    base.advance(remaining - 1);
+                }
             }
 
-            @Override
-            public T next() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+            // A failed list read must leave any retained cursor positioned
+            // after all preceding delimiters.
+            ObjIteratorEx<T> cursor = this;
+            while (cursor instanceof InterspersingIterator<T> stage) {
+                stage.insert = false;
+                cursor = stage.input;
+            }
+            final T value = base.readLastAfterProbe();
+            finishGroup();
+            return Optional.of(value);
+        }
 
-                if (toInsert) {
-                    toInsert = false;
-                    return delimiter;
+        private long drainListSource() {
+            final ObjIteratorEx<T> base = baseInput();
+            return base == null ? 0 : base.drainPlainList();
+        }
+
+        @Override
+        long drainSmallList() {
+            if (!grouped()) {
+                return super.drainSmallList();
+            }
+            // Even with all delimiters pending, an int-sized list can be doubled
+            // 32 times without exceeding the long count used by this fast path.
+            final int depth = depth();
+            if (depth > Integer.SIZE) {
+                return -1;
+            }
+            final long count = drainListSource();
+            if (count < 0) {
+                return -1;
+            }
+            final long result = boundedSize(count, depth);
+            finishGroup();
+            return result;
+        }
+
+        private long boundedSize(final long size, final int depth) {
+            if (size <= 0) {
+                return size;
+            }
+            final long pending = pendingDelimiters();
+            if (pending == Long.MAX_VALUE || size > 1 && (depth >= Long.SIZE - 1 || size - 1 > (Long.MAX_VALUE - pending - 1) >>> depth)) {
+                return Long.MAX_VALUE;
+            }
+            return ((size - 1) << depth) + pending + 1;
+        }
+
+        private long pendingDelimiters() {
+            long pending = 0;
+            int depth = 0;
+            ObjIteratorEx<?> cursor = this;
+            while (cursor instanceof InterspersingIterator<?> stage) {
+                if (stage.insert) {
+                    if (depth >= Long.SIZE - 1) {
+                        return Long.MAX_VALUE;
+                    }
+                    pending |= 1L << depth;
+                }
+                depth++;
+                cursor = stage.input;
+            }
+            return pending;
+        }
+
+        // A plain list cursor cannot report its size. A successful probe still
+        // guarantees all delimiters before the next real value, even when that
+        // value is reserved for a last-element callback.
+        private long skipPending(final long limit) {
+            final long count = Math.min(limit, pendingDelimiters());
+            if (count == 0) {
+                return 0;
+            }
+            final ObjIteratorEx<T> base = baseInput();
+            if (base == null || !base.hasNext()) {
+                return 0;
+            }
+            advanceKnown(count);
+            return count;
+        }
+
+        private BigInteger groupSize(final boolean counting, final boolean reserveLast) {
+            final ObjIteratorEx<T> base = baseInput();
+            if (base == null) {
+                return BigInteger.ZERO;
+            }
+            final BigInteger available = counting ? IteratorStream.beforeLastSource(base).knownSizeForCount() : positionSize(base, reserveLast);
+            if (available == null && reserveLast && selected
+                    && (direct() || canRepeatProbe(IteratorStream.beforeLastSource(base)) || IteratorStream.hasPlainListSource(base))) {
+                // A repeated probe is safe, but the following value must still
+                // perform its list mutation check or invoke its mapper.
+                return base.hasNext() ? expand(BigInteger.ONE) : BigInteger.ZERO;
+            }
+            return expand(available);
+        }
+
+        // Each layer doubles the number of gaps. A pending delimiter at depth i
+        // contributes 2^i additional outputs, but only if another input remains.
+        private BigInteger expand(final BigInteger size) {
+            if (size == null || size.signum() == 0) {
+                return size;
+            }
+            final int depth = depth();
+            if (size.bitLength() < Long.SIZE) {
+                final long bounded = boundedSize(size.longValue(), depth);
+                if (bounded < Long.MAX_VALUE) {
+                    return BigInteger.valueOf(bounded);
+                }
+            }
+            return expandDelimiters(size, depth);
+        }
+
+        @Override
+        void finish() {
+            selected = false;
+            input = null;
+            delimiter = null;
+        }
+
+        @Override
+        public boolean hasNext() {
+            checkSelection(reading);
+            if (input == null) {
+                return false;
+            }
+
+            if (!direct() && nested()) {
+                readNested(false);
+                return input != null;
+            }
+
+            if (grouped()) {
+                ObjIteratorEx<T> base = this;
+                while (base instanceof InterspersingIterator<T> stage) {
+                    stage.selected = true;
+                    base = stage.input;
+                }
+                if (base != null && base.hasNext()) {
+                    return true;
+                }
+                finishGroup();
+                return false;
+            }
+
+            reading = true;
+            try {
+                if (!input.hasNext()) {
+                    finish();
+                    return false;
+                }
+                selected = true;
+                return true;
+            } finally {
+                reading = false;
+            }
+        }
+
+        @Override
+        public T next() {
+            if (!direct() && nested()) {
+                return readNested(true);
+            }
+
+            // A probe or read can re-enter the iterator before the delimiter position is committed.
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            if (insert) {
+                insert = false;
+                return delimiter;
+            }
+
+            if (grouped()) {
+                ObjIteratorEx<T> cursor = this;
+                while (cursor instanceof InterspersingIterator<T> stage && !stage.insert) {
+                    cursor = stage.input;
+                }
+                // Commit the flags after a possible fail-fast list read succeeds.
+                final T value;
+                if (cursor instanceof InterspersingIterator<T> stage) {
+                    value = stage.delimiter;
+                    stage.insert = false;
                 } else {
-                    final T res = iter.next();
-                    toInsert = true;
-                    return res;
+                    value = cursor.next();
+                }
+                ObjIteratorEx<T> previous = this;
+                while (previous != cursor) {
+                    final InterspersingIterator<T> stage = (InterspersingIterator<T>) previous;
+                    stage.insert = true;
+                    previous = stage.input;
+                }
+                return value;
+            }
+
+            reading = true;
+            try {
+                final T value = input.next();
+                insert = true;
+                return value;
+            } finally {
+                reading = false;
+            }
+        }
+
+        /**
+         * Walks an entire chain without recursion. A nested next() probes once for each stage it
+         * enters, stopping at the first pending delimiter. The source can fail or reenter during
+         * any probe, so each entered stage stays guarded until the read succeeds or unwinds.
+         *
+         * @param pull whether to consume the next value
+         * @return the value when reading, or null for a probe
+         * @throws NoSuchElementException if the input ends during a read
+         * @throws IllegalStateException if a callback reenters an active stage
+         */
+        private T readNested(final boolean pull) {
+            ObjIteratorEx<T> base = this;
+            ObjIteratorEx<T> producer = null;
+            InterspersingIterator<T> exhausted = null;
+            try {
+                while (base instanceof InterspersingIterator<T> stage) {
+                    checkSelection(stage.reading);
+                    stage.reading = true;
+                    base = stage.input;
+                }
+
+                InterspersingIterator<T> current = this;
+                for (;;) {
+                    if (base == null || !base.hasNext()) {
+                        exhausted = current;
+                        if (pull) {
+                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                        }
+                        return null;
+                    }
+                    if (!selected) {
+                        ObjIteratorEx<T> cursor = this;
+                        while (cursor instanceof InterspersingIterator<T> stage) {
+                            stage.selected = true;
+                            cursor = stage.input;
+                        }
+                    }
+                    if (!pull) {
+                        return null;
+                    }
+                    if (current.insert) {
+                        current.insert = false;
+                        producer = current;
+                        return current.delimiter;
+                    }
+                    if (!(current.input instanceof InterspersingIterator<T> child)) {
+                        final T value = base.next();
+                        producer = base;
+                        return value;
+                    }
+                    current = child;
+                }
+            } finally {
+                // Only ancestors of the producer consumed a value. On reentry, base is
+                // the first already guarded stage and belongs to the outer call.
+                ObjIteratorEx<T> cursor = this;
+                while (cursor != base) {
+                    final InterspersingIterator<T> stage = (InterspersingIterator<T>) cursor;
+                    stage.reading = false;
+                    if (stage == producer) {
+                        producer = null;
+                    } else if (producer != null) {
+                        stage.insert = true;
+                    }
+                    cursor = stage.input;
+                }
+                if (exhausted != null) {
+                    exhausted.finishGroup();
                 }
             }
-        }, false, null);
+        }
+
+        @Override
+        long remainingForCount() {
+            if (input == null) {
+                return 0;
+            }
+            if (!selected) {
+                return -1;
+            }
+            if (nested()) {
+                final ObjIteratorEx<T> base = baseInput();
+                if (base == null) {
+                    return 0;
+                }
+                return base.supportsFailureAtomicAdvance() ? boundedSize(base.remainingForCount(), depth()) : -1;
+            }
+            return input.supportsFailureAtomicAdvance() ? outputSize(input.remainingForCount()) : -1;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return remainingForCount() >= 0;
+        }
+
+        // There is no trailing delimiter. A pending delimiter adds one output
+        // only if there is another input value for it to precede.
+        @Override
+        long outputSize(final long size) {
+            if (size <= 0) {
+                return size;
+            }
+            return size > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : size * 2 - (insert ? 0 : 1);
+        }
+
+        @Override
+        BigInteger outputSize(final BigInteger size) {
+            return size == null || size.signum() == 0 ? size : size.shiftLeft(1).subtract(insert ? BigInteger.ZERO : BigInteger.ONE);
+        }
+
+        @Override
+        public void advanceKnown(final BigInteger outputs, final boolean reserveLast) {
+            if (nested()) {
+                // An odd distance toggles the pending delimiter. Starting on a value rounds
+                // that half up. Carry the rounding bit across layers to shift the magnitude once.
+                final int bits = outputs.bitLength();
+                int shift = 0;
+                boolean carry = false;
+                boolean endsOnDelimiter = false;
+                ObjIteratorEx<?> cursor = this;
+                while (cursor instanceof InterspersingIterator<?> stage) {
+                    if (shift < bits || carry) {
+                        if (outputs.testBit(shift) != carry) {
+                            stage.insert = !stage.insert;
+                            carry = stage.insert;
+                        }
+                        endsOnDelimiter |= !stage.insert;
+                        shift++;
+                    } else if (direct()) {
+                        return;
+                    }
+                    cursor = stage.input;
+                }
+
+                final BigInteger whole = outputs.shiftRight(shift);
+                advancePosition(cursor, carry ? whole.add(BigInteger.ONE) : whole, reserveLast);
+                if (endsOnDelimiter && !direct()) {
+                    // A pending step gap must be discharged before delivering a delimiter.
+                    cursor.hasNext();
+                }
+                return;
+            }
+            final boolean odd = outputs.testBit(0);
+            final BigInteger values = outputs.shiftRight(1).add(odd && !insert ? BigInteger.ONE : BigInteger.ZERO);
+            advancePosition(input, values, reserveLast);
+            finishAdvance(odd);
+        }
+
+        @Override
+        void advanceKnown(final long outputs) {
+            if (!direct() && nested()) {
+                advanceKnown(BigInteger.valueOf(outputs), false);
+                return;
+            }
+            if (grouped()) {
+                long distance = outputs;
+                ObjIteratorEx<?> cursor = this;
+                while (cursor instanceof InterspersingIterator<?> stage && distance > 0) {
+                    final boolean odd = (distance & 1) != 0;
+                    distance = distance / 2 + (odd && !stage.insert ? 1 : 0);
+                    stage.insert ^= odd;
+                    cursor = stage.input;
+                }
+                if (distance > 0) {
+                    cursor.advance(distance);
+                }
+                return;
+            }
+            final boolean odd = (outputs & 1) != 0;
+            final long values = outputs / 2 + (odd && !insert ? 1 : 0);
+            if (values > 0) {
+                input.advance(values);
+            }
+            finishAdvance(odd);
+        }
+
+        private void finishAdvance(final boolean odd) {
+            insert ^= odd;
+            // A delimiter is emitted only after confirming the following value. Even in a known
+            // run, that probe can move a retained upstream cursor across a pending step gap.
+            if (!insert && !(input instanceof DirectSelection)) {
+                input.hasNext();
+            }
+        }
+
+        @Override
+        long countKnown(final BigInteger size, final long skipped, final long cap) {
+            final long result;
+            if (size.bitLength() < Long.SIZE - 1) {
+                final long total = outputSize(size.longValue());
+                result = total <= skipped ? 0 : Math.min(cap, total - skipped);
+            } else {
+                result = InternalUtil.countAfterSkipping(outputSize(size), skipped, cap);
+            }
+            if (nested()) {
+                final ObjIteratorEx<T> base = baseInput();
+                if (base != null) {
+                    base.countForTerminal(0, 0);
+                }
+                finishGroup();
+            } else {
+                input.countForTerminal(0, 0);
+            }
+            return result;
+        }
     }
 
     @Override
@@ -2854,9 +3649,6 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(flagToBreak, cs.flagToBreak);
         checkArgNotNull(action, cs.action);
 
-        // deep review 2026-12-04 G12: no parallel branch. ParallelArrayStream and ParallelIteratorStream override this
-        // method (and route small inputs through their sequential view, not through here); the removed
-        // psp(takeWhile(..)).forEach(..) branch was unreachable, and takeWhile reads one element past the stop point.
         forEachUntilSequentially(flagToBreak, action);
     }
 
@@ -2872,7 +3664,7 @@ abstract class AbstractStream<T> extends Stream<T> {
      *
      * @throws E if {@code action} throws while processing an element
      */
-    private <E extends Exception> void forEachUntilSequentially(final MutableBoolean flagToBreak, final Throwables.Consumer<? super T, E> action) throws E {
+    final <E extends Exception> void forEachUntilSequentially(final MutableBoolean flagToBreak, final Throwables.Consumer<? super T, E> action) throws E {
         try {
             final ObjIteratorEx<T> iter = iteratorEx();
 
@@ -3008,83 +3800,114 @@ abstract class AbstractStream<T> extends Stream<T> {
      * reports no further elements, and an iterator that was never traversed does not call {@code iteratorSupplier}.
      *
      * @param <E> the element type of the returned stream
-     * @param iteratorSupplier materializes the remaining elements of this stream (through
-     *        {@link #viewWithoutCloseHandlers()}) and returns the iterator over the result
+     * @param iteratorSupplier materializes the remaining elements of the supplied view and returns the result iterator
      * @return the deferred stream
      */
-    private <E> Stream<E> deferredEntryStream(final Supplier<? extends Iterator<E>> iteratorSupplier) {
-        final ObjIteratorEx<E> iter = new ObjIteratorEx<>() { //NOSONAR
-            private Iterator<E> delegate = null;
-            private Throwable initFailure = null;
-            private boolean closed = false;
+    private <E> Stream<E> deferredEntryStream(final Function<Stream<T>, ? extends Iterator<E>> iteratorSupplier) {
+        final DeferredEntryIterator<T, E> iter = new DeferredEntryIterator<>(this, iteratorSupplier);
+        return newStream(iter, false, null, mergeCloseHandlers(iter, closeHandlers(), true));
+    }
 
-            @Override
-            public boolean hasNext() {
+    private static final class DeferredEntryIterator<S, T> extends ObjIteratorEx<T> implements LocalRunnable {
+        private AbstractStream<S> source;
+        private Function<Stream<S>, ? extends Iterator<T>> materializer;
+        private Iterator<T> delegate;
+        private Throwable failure;
+        private volatile boolean closed;
+        // Reader-owned recursion guard; kept separate from materializer so a concurrent
+        // closeResource() clearing materializer before volatile closed is visible cannot look recursive.
+        private boolean loading;
+
+        DeferredEntryIterator(final AbstractStream<S> source, final Function<Stream<S>, ? extends Iterator<T>> materializer) {
+            this.source = source;
+            this.materializer = materializer;
+        }
+
+        @Override
+        public boolean hasNext() {
+            final Iterator<T> current = get();
+            // A user-supplied map can close the stage from its own entry iterator.
+            return current != null && current.hasNext() && !closed;
+        }
+
+        @Override
+        public T next() throws NoSuchElementException {
+            final Iterator<T> current = get();
+            if (current == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            return current.next();
+        }
+
+        private Iterator<T> get() {
+            final Iterator<T> current = delegate;
+            if (current != null || closed) {
+                return closed ? null : current;
+            }
+            if (loading) {
+                throw new IllegalStateException("Recursive entry materialization");
+            }
+
+            final Throwable error = failure;
+            final AbstractStream<S> input = source;
+            final Function<Stream<S>, ? extends Iterator<T>> loader = materializer;
+            if (closed) {
+                return null;
+            }
+            if (error != null) {
+                throw rethrowCachedFailure(error);
+            }
+            if (input == null || loader == null) {
+                // A concurrent close may already have detached either reference.
+                return null;
+            }
+
+            // A failed load is final. Release the source, key mapper and collectors on either outcome.
+            source = null;
+            materializer = null;
+            loading = true;
+            try {
+                final Stream<S> view;
+                try {
+                    view = input.viewWithoutCloseHandlers();
+                } catch (final IllegalStateException e) {
+                    // Closing this stage detaches us before closing the source. If it won the race
+                    // with acquisition, the iterator is exhausted. A separately closed source still
+                    // fails, and exceptions from mappers, collectors or map factories stay visible.
+                    if (closed && input.isClosed()) {
+                        return null;
+                    }
+                    throw e;
+                }
+                if (!closed) {
+                    delegate = N.requireNonNull(loader.apply(view), "Map entry iterator is null");
+                }
+            } catch (final Throwable e) {
+                failure = e;
+                throw e;
+            } finally {
+                loading = false;
                 if (closed) {
-                    return false;
-                }
-
-                if (delegate == null) {
-                    init();
-                }
-
-                // Read delegate once: closeResource() clears it, so a close between the check and the call (re-entrant, or
-                // best effort from another thread) reports exhaustion instead of failing with NullPointerException.
-                // deep review 2026-11-30 G12: closed is checked again after d.hasNext(), as Seq.deferredEntrySeq does. The
-                // entry iterator of a caller-supplied map is user code and may close this stream; true must not be
-                // reported for an element that next() then refuses with NoSuchElementException.
-                final Iterator<E> d = delegate;
-                return !closed && d != null && d.hasNext() && !closed;
-            }
-
-            @Override
-            public E next() throws NoSuchElementException {
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                if (delegate == null) {
-                    init();
-                }
-
-                final Iterator<E> d = delegate;
-
-                if (closed || d == null) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return d.next();
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                delegate = null;
-            }
-
-            private void init() {
-                if (delegate == null) {
-                    if (initFailure != null) {
-                        throw rethrowCachedFailure(initFailure);
-                    }
-
-                    if (closed) {
-                        delegate = ObjIteratorEx.empty();
-                        return;
-                    }
-
-                    try {
-                        final Iterator<E> initialized = iteratorSupplier.get();
-                        delegate = closed ? ObjIteratorEx.empty() : initialized;
-                    } catch (final Throwable e) {
-                        initFailure = e;
-                        throw e;
-                    }
+                    delegate = null;
+                    failure = null;
                 }
             }
-        };
+            return delegate;
+        }
 
-        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
+        @Override
+        public void closeResource() {
+            closed = true;
+            source = null;
+            materializer = null;
+            delegate = null;
+            failure = null;
+        }
+
+        @Override
+        public void run() {
+            closeResource();
+        }
     }
 
     @Override
@@ -3098,8 +3921,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(downstream, cs.downstream);
         checkArgNotNull(mapFactory, cs.mapFactory);
 
-        return deferredEntryStream(
-                () -> viewWithoutCloseHandlers().groupTo(Fn.from(keyMapper), Fn.from(valueMapper), downstream, mapFactory).entrySet().iterator());
+        return deferredEntryStream(view -> view.groupTo(Fn.from(keyMapper), Fn.from(valueMapper), downstream, mapFactory).entrySet().iterator());
     }
 
     @Override
@@ -3124,8 +3946,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(mergeFunction, cs.mergeFunction);
         checkArgNotNull(mapFactory, cs.mapFactory);
 
-        return deferredEntryStream(
-                () -> viewWithoutCloseHandlers().toMap(Fn.from(keyMapper), Fn.from(valueMapper), mergeFunction, mapFactory).entrySet().iterator());
+        return deferredEntryStream(view -> view.toMap(Fn.from(keyMapper), Fn.from(valueMapper), mergeFunction, mapFactory).entrySet().iterator());
     }
 
     @Override
@@ -3145,7 +3966,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(predicate, cs.predicate);
         checkArgNotNull(downstream, cs.downstream);
 
-        return deferredEntryStream(() -> viewWithoutCloseHandlers().partitionTo(Fn.from(predicate), downstream).entrySet().iterator());
+        return deferredEntryStream(view -> view.partitionTo(Fn.from(predicate), downstream).entrySet().iterator());
     }
 
     @Override
@@ -3421,7 +4242,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         try {
             @SuppressWarnings("resource")
             final ObjIteratorEx<T> iter = iteratorEx();
-            final M result = N.requireNonNull(mapFactory.get(), "mapFactory returned null");
+            final M result = Collectors.checkStreamGroupMap(mapFactory.get());
 
             final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
             final BiConsumer<Object, ? super V> downstreamAccumulator = (BiConsumer<Object, ? super V>) downstream.accumulator();
@@ -3435,9 +4256,7 @@ abstract class AbstractStream<T> extends Stream<T> {
 
             while (iter.hasNext()) {
                 next = iter.next();
-                // deep review 2026-11-30 (round 12, D1): a null key is an ordinary key, as in Seq.groupTo; a map from
-                // mapFactory that cannot hold it fails with its own exception. A pre-populated key -> null entry is
-                // still replaced by a new container (Stream's behaviour, unchanged).
+                // A null key is ordinary here. Maps that disallow it report their own exception.
                 key = keyMapper.apply(next);
 
                 if ((v = intermediate.get(key)) == null) {
@@ -3564,7 +4383,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         try {
             @SuppressWarnings("resource")
             final ObjIteratorEx<T> iter = iteratorEx();
-            final M result = N.requireNonNull(mapFactory.get(), "mapFactory returned null");
+            final M result = Collectors.checkStreamGroupMap(mapFactory.get());
 
             final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
             final BiConsumer<Object, ? super V> downstreamAccumulator = (BiConsumer<Object, ? super V>) downstream.accumulator();
@@ -3816,8 +4635,7 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        // Not Collectors.averagingLongOrEmpty: that collector keeps a plain long sum (documented JDK-compatible wrap),
-        // while LongStream.average() is exact and overflow-safe, like Seq/N.averageLong - also under parallel().
+        // Keep the same rounding as LongStream.average() and the sequential iterator implementation.
         //noinspection resource
         return mapToLong(mapper).average();
     }
@@ -3831,72 +4649,50 @@ abstract class AbstractStream<T> extends Stream<T> {
         return collect(Collectors.averagingDoubleOrEmpty(mapper));
     }
 
+    // A worker publishes the value and its position together. Readers use the volatile position
+    // to stop searching beyond it. A matching null is distinct from no match until Optional.of.
+    static final class OrderedMatch<E> {
+        private final boolean first;
+        private volatile boolean found;
+        volatile long position;
+        private E value;
+        long nextPosition; // Iterator-backed streams assign positions under the source monitor.
+
+        OrderedMatch(final boolean first) {
+            this.first = first;
+            position = first ? Long.MAX_VALUE : -1;
+        }
+
+        boolean found() {
+            return found;
+        }
+
+        synchronized void offer(final long index, final E candidate) {
+            if (!found || (first ? index < position : index > position)) {
+                value = candidate;
+                position = index;
+                found = true;
+            }
+        }
+
+        Optional<E> result() {
+            return found() ? Optional.of(value) : Optional.empty();
+        }
+    }
+
+    // Once the sorted and direct shortcuts have declined, the parallel reduction owns cleanup.
+    // It combines values directly, without allocating one collector container per worker.
+    final Optional<T> reduceExtremum(final Comparator<? super T> comparator, final boolean maximum) {
+        return maximum ? reduce((a, b) -> comparator.compare(a, b) >= 0 ? a : b) : reduce((a, b) -> comparator.compare(a, b) <= 0 ? a : b);
+    }
+
     @Override
     public List<T> minAll(final Comparator<? super T> comparator) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
 
         checkArgNotNull(comparator, cs.comparator);
 
-        if (isParallel()) {
-            return collect(Collectors.minAll(comparator));
-        } else {
-            try {
-                @SuppressWarnings("resource")
-                final ObjIteratorEx<T> iter = iteratorEx();
-                List<T> result = new ArrayList<>();
-
-                if (!iter.hasNext()) {
-                    return result;
-                }
-
-                T candidate = iter.next();
-                result.add(candidate);
-
-                if (isSorted() && isSameComparator(comparator(), comparator)) {
-                    final Comparator<? super T> cmp = comparator;
-                    T next = null;
-
-                    while (iter.hasNext()) {
-                        next = iter.next();
-
-                        if (cmp.compare(next, candidate) == 0) {
-                            result.add(next);
-                        } else {
-                            break;
-                        }
-                    }
-                } else {
-                    final Comparator<? super T> cmp = comparator;
-                    T next = null;
-                    int cp = 0;
-
-                    while (iter.hasNext()) {
-                        next = iter.next();
-                        cp = cmp.compare(next, candidate);
-
-                        if (cp == 0) {
-                            result.add(next);
-                        } else if (cp < 0) {
-                            if (result.size() > 16) {
-                                // A long run of earlier ties may have grown the list: start a new one rather than keep that capacity.
-                                result = new ArrayList<>();
-                            } else {
-                                result.clear();
-                            }
-                            result.add(next);
-                            candidate = next;
-                        }
-                    }
-                }
-
-                return result;
-            } catch (final Throwable e) {
-                closeAfterFailure(e);
-                throw e;
-            } finally {
-                close();
-            }
-        }
+        return allExtrema(comparator, false);
     }
 
     @Override
@@ -3905,51 +4701,59 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(comparator, cs.comparator);
 
-        if (isParallel()) {
-            return collect(Collectors.maxAll(comparator));
-        } else {
-            try {
-                @SuppressWarnings("resource")
-                final ObjIteratorEx<T> iter = iteratorEx();
-                List<T> result = new ArrayList<>();
+        return allExtrema(comparator, true);
+    }
 
-                if (!iter.hasNext()) {
-                    return result;
-                }
+    private List<T> allExtrema(final Comparator<? super T> comparator, final boolean maximum) {
+        final boolean parts = this instanceof IteratorStream<T> input && hasSplitParts(input.elements);
+        if (parts && isStandardOrder(comparator)) {
+            // Two split children have no natural order. The sort buffer still owns both
+            // if comparison fails and can transfer a lone child after a successful close.
+            return sorted(comparator).toList();
+        }
+        if (isParallel() && !parts) {
+            return maximum ? collect(Collectors.maxAll(comparator)) : collect(Collectors.minAll(comparator));
+        }
 
-                T candidate = iter.next();
-                result.add(candidate);
-
-                final Comparator<? super T> cmp = comparator;
-
-                T next = null;
-                int cp = 0;
-
-                while (iter.hasNext()) {
-                    next = iter.next();
-                    cp = cmp.compare(next, candidate);
-
-                    if (cp == 0) {
-                        result.add(next);
-                    } else if (cp > 0) {
-                        if (result.size() > 16) {
-                            // A long run of earlier ties may have grown the list: start a new one rather than keep that capacity.
-                            result = new ArrayList<>();
-                        } else {
-                            result.clear();
-                        }
-                        result.add(next);
-                        candidate = next;
-                    }
-                }
-
-                return result;
-            } catch (final Throwable e) {
-                closeAfterFailure(e);
-                throw e;
-            } finally {
-                close();
+        try {
+            final ObjIteratorEx<T> iter = iteratorEx();
+            if (parts && iter.remainingForCount() == 1) {
+                return toList(); // No comparator will see the selected child.
             }
+
+            List<T> result = new ArrayList<>();
+            if (!iter.hasNext()) {
+                return result;
+            }
+
+            T candidate = iter.next();
+            result.add(candidate);
+            final boolean sortedMin = !maximum && isSorted() && isSameComparator(comparator(), comparator);
+            while (iter.hasNext()) {
+                final T next = iter.next();
+                final int cmp = comparator.compare(next, candidate);
+                if (cmp == 0) {
+                    result.add(next);
+                } else if (sortedMin) {
+                    break;
+                } else if ((cmp > 0) == maximum) {
+                    // Let an oversized array of earlier ties go when a better value appears.
+                    if (result.size() > 16) {
+                        result = new ArrayList<>();
+                    } else {
+                        result.clear();
+                    }
+                    result.add(next);
+                    candidate = next;
+                }
+            }
+
+            return result;
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        } finally {
+            close();
         }
     }
 
@@ -3963,6 +4767,43 @@ abstract class AbstractStream<T> extends Stream<T> {
         return findFirst(predicate);
     }
 
+    // These terminals never return a split child or pass it to a user callback.
+    // Reading the tail transfers ownership of its source, even for a string or
+    // boolean result. Only close children still identifiable as split parts.
+    private static <E> boolean consumeParts(final IteratorEx<E> parts, final Throwables.Predicate<? super E, RuntimeException> action) {
+        while (parts.hasNext()) {
+            final E value = parts.next();
+            final Stream<?> part = ownsSplitParts(parts) ? (Stream<?>) value : null;
+            try (part) {
+                if (action.test(value)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesEither(final T first, final T second) {
+        if (this instanceof IteratorStream<T> stream && stream.useSeriesMembership()) {
+            return stream.matchesSeries(first == second ? java.util.Collections.singleton(first) : Arrays.asList(first, second), false);
+        }
+        return matchesMember(first == second ? Fn.equal(first) : value -> N.equals(value, first) || N.equals(value, second), false);
+    }
+
+    private boolean matchesSet(final Set<T> set, final boolean all) {
+        if (this instanceof IteratorStream<T> stream && stream.useSeriesMembership()) {
+            return stream.matchesSeries(set, all);
+        }
+        return matchesMember(all ? value -> set.remove(value) && set.isEmpty() : set::contains, all);
+    }
+
+    private boolean matchesMember(final Throwables.Predicate<? super T, RuntimeException> predicate, final boolean forceSequential) {
+        if (this instanceof IteratorStream<T> stream && hasSplitParts(stream.elements)) {
+            return consumeParts(stream.elements, predicate);
+        }
+        return (forceSequential ? sequential() : this).anyMatch(predicate);
+    }
+
     @SafeVarargs
     @Override
     public final boolean containsAll(final T... a) throws IllegalStateException {
@@ -3972,10 +4813,9 @@ abstract class AbstractStream<T> extends Stream<T> {
             if (N.isEmpty(a)) {
                 return true;
             } else if (a.length == 1 || (a.length == 2 && N.equals(a[0], a[1]))) {
-                return anyMatch(Fn.equal(a[0]));
+                return matchesEither(a[0], a[0]);
             } else {
-                final Set<T> set = N.toSet(a);
-                return sequential().anyMatch(value -> set.remove(value) && set.isEmpty());
+                return matchesSet(N.toSet(a), true);
             }
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -3994,10 +4834,9 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return true;
             } else if (c.size() == 1) {
                 final T val = c instanceof List ? ((List<T>) c).get(0) : c.iterator().next();
-                return anyMatch(Fn.equal(val));
+                return matchesEither(val, val);
             } else {
-                final Set<T> set = N.newHashSet(c);
-                return sequential().anyMatch(value -> set.remove(value) && set.isEmpty());
+                return matchesSet(N.newHashSet(c), true);
             }
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -4016,21 +4855,11 @@ abstract class AbstractStream<T> extends Stream<T> {
             if (N.isEmpty(a)) {
                 return false;
             } else if (a.length == 1 || (a.length == 2 && N.equals(a[0], a[1]))) {
-                return anyMatch(Fn.equal(a[0]));
+                return matchesEither(a[0], a[0]);
             } else if (a.length == 2) {
-                return anyMatch(new com.landawn.abacus.util.function.Predicate<>() {
-                    private final T val1 = a[0];
-                    private final T val2 = a[1];
-
-                    @Override
-                    public boolean test(final T t) {
-                        return N.equals(t, val1) || N.equals(t, val2);
-                    }
-                });
+                return matchesEither(a[0], a[1]);
             } else {
-                final Set<T> set = N.toSet(a);
-
-                return anyMatch(set::contains);
+                return matchesSet(N.toSet(a), false);
             }
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -4049,11 +4878,9 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return false;
             } else if (c.size() == 1) {
                 final T val = c instanceof List ? ((List<T>) c).get(0) : c.iterator().next();
-                return anyMatch(Fn.equal(val));
+                return matchesEither(val, val);
             } else {
-                final Set<T> set = asMembershipSet(c);
-
-                return anyMatch(set::contains);
+                return matchesSet(asMembershipSet(c), false);
             }
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -4073,38 +4900,12 @@ abstract class AbstractStream<T> extends Stream<T> {
     @SafeVarargs
     @Override
     public final boolean containsNone(final T... a) throws IllegalStateException {
-        assertNotClosed();
-
-        try {
-            if (N.isEmpty(a)) {
-                return true;
-            }
-
-            return !containsAny(a);
-        } catch (final Throwable e) {
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            close();
-        }
+        return !containsAny(a);
     }
 
     @Override
     public boolean containsNone(final Collection<? extends T> c) throws IllegalStateException {
-        assertNotClosed();
-
-        try {
-            if (N.isEmpty(c)) {
-                return true;
-            }
-
-            return !containsAny(c);
-        } catch (final Throwable e) {
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            close();
-        }
+        return !containsAny(c);
     }
 
     @Override
@@ -4119,12 +4920,40 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return Optional.empty();
             }
 
-            return Optional.of(iter.next());
+            return selectedValue(iter, iter.next());
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
         } finally {
             close();
+        }
+    }
+
+    // Pulling a split child transfers the source to it. Until close succeeds the caller
+    // cannot receive the result. Never close arbitrary values returned by a user mapper.
+    final Optional<T> selectedValue(final Iterator<T> iter, final T value) {
+        final Optional<T> result = Optional.of(value);
+        if (iter instanceof IteratorEx<?> parts && ownsSplitParts(parts)) {
+            try {
+                close();
+            } catch (final Throwable failure) {
+                ((Stream<?>) value).closeAfterFailure(failure);
+                throw failure;
+            }
+        }
+        return result;
+    }
+
+    // A buffered end probe can close the upstream before a terminal hands the
+    // selected part to the caller. Preserve the probe failure if that part also fails to close.
+    private static boolean hasNextAfter(final Iterator<?> iter, final Object value) {
+        try {
+            return iter.hasNext();
+        } catch (final Throwable failure) {
+            if (iter instanceof IteratorEx<?> parts && ownsSplitParts(parts)) {
+                ((Stream<?>) value).closeAfterFailure(failure);
+            }
+            throw failure;
         }
     }
 
@@ -4134,19 +4963,61 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         try {
             @SuppressWarnings("resource")
-            final Iterator<T> iter = iteratorEx();
+            final ObjIteratorEx<T> iter = iteratorEx();
+
+            if (iter instanceof BoxedArray<?, T> array) {
+                return array.drainLast();
+            } else if (iter instanceof InterspersingIterator<T> layers && layers.direct()) {
+                return layers.lastDirect();
+            }
+
+            final boolean parts = hasSplitParts(iter);
+            if (parts && iter.remainingForCount() == 2) {
+                // A limited split also implements LastSelection. Discard the first child
+                // without claiming its close handlers through next().
+                iter.advance(1);
+            } else if (iter instanceof LastSelection source) {
+                source.retainLast();
+            }
 
             if (!iter.hasNext()) {
                 return Optional.empty();
             }
 
-            T next = iter.next();
+            if (iter instanceof StepIterator<?> steps && steps.input instanceof DirectSelection) {
+                // hasNext() already skipped the pending gap. Skip complete strides before boxing the final value.
+                steps.skipBeforeLast(Long.MAX_VALUE);
+            }
 
-            while (iter.hasNext()) {
+            if (!parts && iter.canReadWithoutCallback()) {
+                return Optional.of(iter.readLastAfterProbe());
+            }
+
+            T next = iter.next();
+            int batch = 1;
+            int untilSeek = 1;
+            while (hasNextAfter(iter, next)) {
+                // A deferred source or cycle may become seekable after its first reads.
+                // A concatenation may expose only the current run. Keep its last value
+                // for ordinary iteration, including any pending last-value callback.
+                if (--untilSeek == 0 && !parts) {
+                    final BigInteger size = positionSize(iter, true);
+                    if (size != null && size.compareTo(BigInteger.ONE) > 0) {
+                        advancePosition(iter, size.subtract(BigInteger.ONE), true);
+                        if (!iter.hasNext()) {
+                            break;
+                        }
+                        batch = 1;
+                    } else {
+                        batch = Math.min(SCAN_CLOSED_CHECK_INTERVAL, batch * 2);
+                    }
+                    untilSeek = batch;
+                }
+
                 next = iter.next();
             }
 
-            return Optional.of(next);
+            return selectedValue(iter, next);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -4192,14 +5063,21 @@ abstract class AbstractStream<T> extends Stream<T> {
             // while a sole null element throws NullPointerException when wrapped below.
             final T first = iter.next();
 
-            if (iter.hasNext()) {
+            if (hasNextAfter(iter, first)) {
+                if (iter instanceof IteratorEx<?> parts && ownsSplitParts(parts)) {
+                    // No child escapes a failed cardinality check. Preserve that failure
+                    // if releasing the source also fails, whichever part owns it.
+                    try (Stream<?> a = (Stream<?>) first;
+                         Stream<?> b = (Stream<?>) iter.next()) {
+                        throw Collectors.onlyOneTooManyElements(a, b);
+                    }
+                }
                 // deep review 2026-11-30 (round 11, E3): abbreviate each element as Seq.onlyOne does - an element's toString()
                 // is arbitrary user data and may be huge or multi-line.
-                throw new TooManyElementsException("There are at least two elements: " + Strings.abbreviate(N.toString(first), MAX_ELEMENT_LENGTH_IN_ERROR_MSG)
-                        + ", " + Strings.abbreviate(N.toString(iter.next()), MAX_ELEMENT_LENGTH_IN_ERROR_MSG));
+                throw Collectors.onlyOneTooManyElements(first, iter.next());
             }
 
-            return Optional.of(first);
+            return selectedValue(iter, first);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -4264,103 +5142,92 @@ abstract class AbstractStream<T> extends Stream<T> {
     @Override
     public Stream<T> debounce(final Duration duration) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
-
         checkArgNotNull(duration, cs.duration);
-        checkArgPositive(duration.toMillis(), cs.duration);
+        final long millis = duration.toMillis();
+        checkArgPositive(millis, cs.duration);
 
         if (isParallel()) {
-            // Debounce is inherently sequential and time-ordered; run it on the sequential view.
+            // Debounce is inherently sequential and time-ordered.
             return psp(s -> s.debounce(duration));
-        } else {
-            return newStream(new ObjIteratorEx<>() { //NOSONAR
-                private final ObjIteratorEx<T> iter = iteratorEx();
-                private final long durationNanos = TimeUnit.MILLISECONDS.toNanos(duration.toMillis());
-                private T prev; // the most recent element of the current burst, awaiting a quiet gap
-                private boolean hasPrev = false;
-                private long prevTime = 0;
-                private T next;
-                private boolean hasNext = false;
-                // deep review 2026-12-04 coordinator (round 2): set when the close check below ends the traversal, so that a later
-                // hasNext() reports the end again instead of reading the source (and possibly emitting) once more.
-                private boolean ended = false;
+        }
 
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
+        final ObjIteratorEx<T> iter = iteratorEx();
+        final long durationNanos = TimeUnit.MILLISECONDS.toNanos(millis);
+        return newStream(new ObjIteratorEx<>() { //NOSONAR
+            private T pending;
+            private boolean hasPending;
+            private long previousTime;
+            private T next;
+            private byte state;
 
-                    if (ended) {
-                        return false;
-                    }
+            @Override
+            public boolean hasNext() {
+                if (state != UNBUFFERED) {
+                    checkSelection(state == SELECTING);
+                    return state == BUFFERED;
+                }
 
+                // A reentrant read must not start a second scan while the current burst is incomplete.
+                state = SELECTING;
+                try {
                     int superseded = 0;
-
                     while (iter.hasNext()) {
-                        final T val = iter.next();
-                        // nanoTime, not currentTimeMillis: a monotonic clock, so wall-clock adjustments can't open or close the window.
+                        final T value = iter.next();
                         final long now = System.nanoTime();
+                        final boolean emit = hasPending && now - previousTime >= durationNanos;
+                        final T previous = pending;
+                        pending = value;
+                        previousTime = now;
 
-                        if (!hasPrev) {
-                            prev = val;
-                            prevTime = now;
-                            hasPrev = true;
-                        } else if (now - prevTime >= durationNanos) {
-                            // prev was followed by a quiet gap >= duration -> emit it; val starts the next burst.
-                            next = prev;
-                            hasNext = true;
-                            prev = val;
-                            prevTime = now;
+                        if (!hasPending) {
+                            hasPending = true;
+                        } else if (emit) {
+                            next = previous;
+                            state = BUFFERED;
                             return true;
-                        } else {
-                            // val arrived within the quiet window -> it supersedes prev.
-                            prev = val;
-                            prevTime = now;
-
-                            // deep review 2026-12-04 coordinator (from G12, G22): nothing to emit yet - as the scans of
-                            // filter/dropWhile/mapPartial, stop once this stream is closed, checked once per
-                            // SCAN_CLOSED_CHECK_INTERVAL superseded elements: a reader thread of a downstream buffered() or
-                            // parallel stage runs this loop, and a burst from an endless source never ends it. The pending
-                            // element is released.
-                            if ((++superseded & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
-                                ended = true;
-                                prev = null;
-                                hasPrev = false;
-                                return false;
-                            }
+                        } else if ((++superseded & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
+                            // A continuous burst from an endless source might otherwise never return.
+                            state = EXHAUSTED;
+                            pending = null;
+                            hasPending = false;
+                            return false;
                         }
                     }
 
-                    // Source exhausted: the most recent pending element is always emitted.
-                    if (hasPrev) {
-                        next = prev;
-                        hasNext = true;
-                        hasPrev = false;
-                        prev = null;
-                        return true;
+                    // The last burst may end in a null value. Flush it once without another source probe.
+                    state = hasPending ? BUFFERED : EXHAUSTED;
+                    next = pending;
+                    pending = null;
+                    hasPending = false;
+                    return state == BUFFERED;
+                } finally {
+                    if (state == SELECTING) {
+                        state = UNBUFFERED; // A failed probe or read leaves the previous burst available for retry.
                     }
+                }
+            }
 
-                    return false;
+            @Override
+            public T next() throws NoSuchElementException {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                @Override
-                public T next() throws NoSuchElementException {
-                    if (!hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-                    final T res = next;
-                    next = null;
-                    return res;
-                }
-            }, isSorted(), comparator());
-        }
+                state = hasPending ? UNBUFFERED : EXHAUSTED;
+                final T value = next;
+                next = null;
+                return value;
+            }
+        }, isSorted(), comparator());
     }
 
     @Override
     public Stream<T> skipNulls() throws IllegalStateException {
         assertNotClosed();
+
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return this; // Even an empty part is a non-null stream.
+        }
 
         if (isParallel()) {
             //noinspection resource
@@ -4381,14 +5248,27 @@ abstract class AbstractStream<T> extends Stream<T> {
             return skip(0);
         }
 
+        final ObjIteratorEx<T> iter = iteratorEx();
+        if (hasSplitParts(iter)) {
+            if (startInclusive == 0) {
+                return skip(endExclusive);
+            }
+            // Excluding the second part leaves its lazy (possibly infinite) tail unread.
+            return startInclusive == 1 ? limit(1) : skip(0);
+        }
+
         return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private final ObjIteratorEx<T> iter = iteratorEx();
             private int idx = 0; // position of the next source element; only counted until the range has been skipped
             private boolean skipped = false;
             // deep review 2026-12-04 G12: set (and skipped left false) once the element-by-element walk over the range
             // has run into the end of the source, or has seen this stream closed: the stream has ended, and the source is
             // not asked again - as skip(n) since 2026-11-30 rounds 16 and 21. Tested only off the per-element path.
             private boolean ended = false;
+
+            @Override
+            ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+                return ended ? null : iter;
+            }
 
             @Override
             public boolean hasNext() {
@@ -4443,6 +5323,92 @@ abstract class AbstractStream<T> extends Stream<T> {
             }
 
             @Override
+            protected long countForTerminal() {
+                return countForTerminal(0);
+            }
+
+            @Override
+            long remainingForCount() {
+                if (ended) {
+                    return 0;
+                }
+                // Before the drop a saturated size cannot safely be reduced by the range length.
+                return skipped ? iter.remainingForCount() : -1;
+            }
+
+            @Override
+            long skipBeforeLast(final long limit) {
+                if (ended || skipped) {
+                    return ended ? 0 : iter.skipBeforeLast(limit);
+                }
+                // A saturated input can be larger than Long.MAX_VALUE. Subtracting the
+                // whole range gives a safe lower bound here, not an exact remaining size.
+                final long available = iter.remainingForCount();
+                final long removed = (long) endExclusive - Math.max(idx, startInclusive);
+                if (available <= removed + 1 || !iter.supportsFailureAtomicAdvance()) {
+                    return 0;
+                }
+                final long distance = Math.min(limit, available - removed - 1);
+                advance(distance);
+                return distance;
+            }
+
+            @Override
+            ObjIteratorEx<?> seekSource(final boolean reserveLast) {
+                return skipped && !ended ? iter : this;
+            }
+
+            @Override
+            boolean coversPrefixForCount(final long length) {
+                if (ended) {
+                    return length <= 0;
+                }
+                if (skipped || length <= startInclusive - idx) {
+                    return iter.coversPrefixForCount(length);
+                }
+
+                final long rangeLeft = (long) endExclusive - Math.max(idx, startInclusive);
+                return length <= Long.MAX_VALUE - rangeLeft && iter.coversPrefixForCount(length + rangeLeft);
+            }
+
+            @Override
+            protected long countForTerminal(final long prefix, final long cap) {
+                if (ended) {
+                    // Honor an earlier mid-range close or exhaustion even if iter now reports a known size.
+                    return 0;
+                }
+                if (skipped) {
+                    return iter.countForTerminal(prefix, cap);
+                }
+                if (cap == 0 && iter.traversalForSplit(true) == ObjIteratorEx.SplitTraversal.CYCLE) {
+                    // Discarding the entire result of a split needs no range arithmetic.
+                    // Preserve mapLast callbacks even when the cycle has no cheap size probe.
+                    final long total = iter.countForTerminal(0, 0);
+                    ended = true;
+                    return total;
+                }
+                if (!iter.coversPrefixForCount(endExclusive - idx)) {
+                    // A pass-through last mapper hides its size to preserve its callback.
+                    // The source can still prove that the entire skipped range exists.
+                    final ObjIteratorEx<?> source = IteratorStream.beforeLastSource(iter);
+                    if (source == iter || source.remainingForCount() < endExclusive - idx) {
+                        final long total = count();
+                        return total <= prefix ? 0 : Math.min(cap, total - prefix);
+                    }
+                }
+
+                // A full range removes exactly its length, wherever it falls. Apply both deductions before
+                // counting a cycle whose original size may exceed Long.MAX_VALUE even when the answer fits.
+                final long rangeLeft = (long) endExclusive - Math.max(idx, startInclusive);
+                if (prefix > Long.MAX_VALUE - rangeLeft) {
+                    iter.advance(rangeLeft);
+                    return iter.countForTerminal(prefix, cap);
+                }
+
+                return iter.countForTerminal(prefix + rangeLeft, cap);
+            }
+
+            @Override
             public void advance(final long n) {
                 if (n <= 0 || ended) {
                     return;
@@ -4460,7 +5426,8 @@ abstract class AbstractStream<T> extends Stream<T> {
 
                 final int head = Math.max(0, startInclusive - idx); // the kept elements in front of the range
 
-                if (n < head) {
+                // At the boundary the next probe still owns the drop, just as after head calls to next().
+                if (n <= head) {
                     iter.advance(n);
                     idx += (int) n;
                 } else {
@@ -4468,8 +5435,15 @@ abstract class AbstractStream<T> extends Stream<T> {
                     // (failure-atomic) advance consumes nothing here either.
                     final long rangeLeft = (long) endExclusive - Math.max(idx, startInclusive);
 
-                    iter.advance(n > Long.MAX_VALUE - rangeLeft ? Long.MAX_VALUE : n + rangeLeft);
-                    skipped = true;
+                    if (n > Long.MAX_VALUE - rangeLeft) {
+                        // Keep the drop pending for the next access. Splitting this into two immediate advances
+                        // would lose the first one's progress if the second failed and the caller retried.
+                        iter.advance(n);
+                        idx = Math.max(idx, startInclusive);
+                    } else {
+                        iter.advance(n + rangeLeft);
+                        skipped = true;
+                    }
                 }
             }
 
@@ -4496,23 +5470,22 @@ abstract class AbstractStream<T> extends Stream<T> {
                     return;
                 }
 
-                if (iter.supportsFailureAtomicAdvance()) {
-                    try {
-                        advance(n);
-                    } catch (final Throwable e) {
-                        left[0] = n;
-                        throw e;
-                    }
-
-                    return;
-                }
-
                 long rest = n;
 
                 try {
+                    // A deferred source can fail while reporting its capabilities, before the first skipped element.
+                    if (iter.supportsFailureAtomicAdvance()) {
+                        advance(n);
+                        return;
+                    }
+
                     while (rest > 0 && hasNext()) {
                         next();
                         rest--;
+                    }
+
+                    if (rest > 0) {
+                        left[0] = ObjIteratorEx.END_OF_SOURCE;
                     }
                 } catch (final Throwable e) {
                     left[0] = rest;
@@ -4582,16 +5555,56 @@ abstract class AbstractStream<T> extends Stream<T> {
             return sequential().skip(n, onSkip).parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads());
         }
 
-        final Predicate<T> filter = new Predicate<>() {
-            final MutableLong cnt = MutableLong.of(n);
+        return dropWhile(new Predicate<T>() {
+            private long remaining = n;
 
             @Override
             public boolean test(final T value) {
-                return cnt.getAndDecrement() > 0;
+                if (remaining == 0) {
+                    return false;
+                }
+
+                remaining--; // The input has been consumed even if onSkip throws.
+                onSkip.accept(value);
+                return true;
+            }
+        });
+    }
+
+    // Parallel intersection and difference share the same occurrence accounting. A null result
+    // lets each source choose its empty-input path while preserving upstream callbacks.
+    final <U> Predicate<T> parallelOccurrenceFilter(final Function<? super T, ? extends U> mapper, final Collection<U> c, final boolean intersection) {
+        final Multiset<?> counts;
+        try {
+            counts = N.isEmpty(c) ? null : Multiset.create(c);
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        }
+        if (counts == null || counts.isEmpty()) {
+            return null;
+        }
+
+        final Holder<Multiset<?>> remaining = Holder.of(counts);
+        return value -> {
+            final Multiset<?> available = remaining.value();
+            if (available == null) {
+                return !intersection;
+            }
+
+            final Object key = mapper.apply(value);
+            synchronized (available) {
+                if (available.isEmpty()) {
+                    return !intersection;
+                }
+                final boolean removed = available.remove(key);
+                if (removed && available.isEmpty()) {
+                    // Release even the backing table while the rest of the source is still draining.
+                    remaining.setValue(null);
+                }
+                return removed == intersection;
             }
         };
-
-        return dropWhile(filter, onSkip);
     }
 
     @Override
@@ -4640,6 +5653,274 @@ abstract class AbstractStream<T> extends Stream<T> {
         return newStream(sequential().filter(value -> multiset.isEmpty() || !multiset.remove(mapper.apply(value))).iteratorEx(), isSorted(), comparator());
     }
 
+    final Stream<T> withEmptyAction(final ObjIteratorEx<T> input, final Runnable action) {
+        final EmptyAction<ObjIteratorEx<T>> state = new EmptyAction<>(input, ObjIteratorEx.empty(), action);
+        return newStream(new EmptyActionIterator<>(state), isSorted(), comparator(), mergeCloseHandlers(state, closeHandlers(), true));
+    }
+
+    private static final class EmptyActionIterator<T> extends ObjIteratorEx<T> implements EmptyActionCursor<ObjIteratorEx<T>> {
+        private final EmptyAction<ObjIteratorEx<T>> state;
+
+        EmptyActionIterator(final EmptyAction<ObjIteratorEx<T>> state) {
+            this.state = state;
+        }
+
+        @Override
+        public EmptyAction<ObjIteratorEx<T>> emptyAction() {
+            return state;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return state.hasNext();
+        }
+
+        @Override
+        public T next() {
+            return state.get().next();
+        }
+
+        @Override
+        long remainingForCount() {
+            return state.remainingForCount();
+        }
+
+        @Override
+        ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+            return state.get();
+        }
+
+        @Override
+        protected boolean advanceReportingEnd(final long n) {
+            if (n <= 0) {
+                return false;
+            }
+            final ObjIteratorEx<T> source = state.get();
+            return ObjIteratorEx.skipReportingEnd(source, n, state.skipKind(source));
+        }
+
+        @Override
+        boolean advanceForSplit(final long n, final long[] left, final int kind) {
+            if (n <= 0) {
+                return false;
+            }
+            left[0] = n;
+            final ObjIteratorEx<T> source = state.get();
+            return source.advanceForSplit(n, left, state.skipKind(source));
+        }
+
+        @Override
+        ObjIteratorEx<?> cycleCountInput() {
+            return state.get();
+        }
+
+        @Override
+        BigInteger wideRemainingForCount() {
+            return IteratorStream.selectedCountInput(state.get()).wideRemainingForCount();
+        }
+
+        @Override
+        protected long countForTerminal() {
+            return countForTerminal(0);
+        }
+
+        @Override
+        protected long countForTerminal(final long skipped, final long cap) {
+            // A finite cycle may fit in a long only after deducting a downstream skip.
+            return state.get().countForTerminal(skipped, cap);
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return state.get().supportsFailureAtomicAdvance();
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n > 0) {
+                state.get().advance(n);
+            }
+        }
+
+        @Override
+        void advanceResumably(final long n, final long[] left) {
+            state.advanceResumably(n, left);
+        }
+
+        @Override
+        public long count() {
+            return state.get().count();
+        }
+
+        @Override
+        public Object[] toArray() {
+            return state.get().toArray();
+        }
+
+        @Override
+        public <A> A[] toArray(final A[] a) {
+            N.requireNonNull(a, cs.a);
+            return state.get().toArray(a);
+        }
+
+        @Override
+        public List<T> toList() {
+            return state.get().toList();
+        }
+
+        @Override
+        public void closeResource() {
+            state.run();
+        }
+    }
+
+    final Stream<T> withFallback(final ObjIteratorEx<T> input, final Supplier<? extends Stream<T>> supplier) {
+        final boolean[] retained = new boolean[1];
+        final Fallback<Stream<T>, ObjIteratorEx<T>> fallback = new Fallback<>(input, ObjIteratorEx.empty(), supplier, source -> {
+            final ObjIteratorEx<T> supplied = IteratorStream.suppliedInput(source);
+            if (retained[0]) {
+                // Propagate cursor retention to lazily supplied streams so fresh cycle prefix counts preserve position.
+                if (source instanceof IteratorStream<?> s) {
+                    s.iteratorExposed = true;
+                }
+                IteratorStream.markCycleRetained(supplied);
+            }
+            return supplied;
+        });
+        return newStream(new FallbackIterator<>(fallback, retained), false, null, mergeCloseHandlers(fallback, closeHandlers(), true));
+    }
+
+    final Stream<T> withFallback(final Fallback<Stream<T>, ObjIteratorEx<T>> fallback) {
+        return newStream(new FallbackIterator<>(fallback, null), false, null, mergeCloseHandlers(fallback, closeHandlers(), true));
+    }
+
+    static StreamBase<?, ?, ?, ?, ?, ?, ?, ?> fallbackOwner(final IteratorEx<?> input) {
+        return input instanceof FallbackIterator<?> selected ? selected.fallback.suppliedOwner() : null;
+    }
+
+    // The concrete checks let the hot map loop recognize both lazy adapters
+    // without an extra flag in every mapper or an interface lookup per value.
+    static boolean isLazyInput(final ObjIteratorEx<?> input) {
+        return input instanceof FallbackIterator<?> || input instanceof ObjIteratorEx.DeferredIterator<?>;
+    }
+
+    private static final class FallbackIterator<T> extends ObjIteratorEx<T> implements FallbackCursor<ObjIteratorEx<T>>, RetainedCycleCursor {
+        private final Fallback<Stream<T>, ObjIteratorEx<T>> fallback;
+        private final boolean[] retained;
+
+        FallbackIterator(final Fallback<Stream<T>, ObjIteratorEx<T>> fallback, final boolean[] retained) {
+            this.fallback = fallback;
+            this.retained = retained;
+        }
+
+        @Override
+        public void markRetained() {
+            if (retained != null) {
+                retained[0] = true;
+            }
+        }
+
+        @Override
+        public Fallback<?, ObjIteratorEx<T>> choice() {
+            return fallback;
+        }
+
+        @Override
+        ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+            return fallback.isStopped() ? null : fallback.get(this);
+        }
+
+        @Override
+        public boolean hasNext() {
+            return fallback.get(this).hasNext() && !fallback.isStopped();
+        }
+
+        @Override
+        public T next() {
+            return fallback.forNext(this).next();
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return fallback.get(this).supportsFailureAtomicAdvance();
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n > 0) {
+                fallback.get(this).advance(n);
+            }
+        }
+
+        @Override
+        protected boolean advanceReportingEnd(final long n) {
+            if (n <= 0 || fallback.isStopped()) {
+                return false;
+            }
+            final ObjIteratorEx<T> input = fallback.get(this);
+            return ObjIteratorEx.skipReportingEnd(input, n, fallback.skipKind(input));
+        }
+
+        @Override
+        void advanceResumably(final long n, final long[] left) {
+            fallback.advanceResumably(this, n, left);
+        }
+
+        @Override
+        boolean canCountWideCycle() {
+            return fallback.get(this).canCountWideCycle();
+        }
+
+        @Override
+        ObjIteratorEx<?> cycleCountInput() {
+            return fallback.get(this);
+        }
+
+        @Override
+        long skipBeforeLast(final long limit) {
+            return fallback.isStopped() ? 0 : fallback.get(this).skipBeforeLast(limit);
+        }
+
+        @Override
+        protected boolean preservesCallbacksOnCount() {
+            return canCountWideCycle();
+        }
+
+        @Override
+        protected long countForTerminal(final long skipped, final long cap) {
+            // A cycle or boxed range may overflow before subtracting a prefix. Other fallbacks
+            // retain the selected iterator's public count() behavior.
+            final ObjIteratorEx<T> input = fallback.get(this);
+            return IteratorStream.hasCycleForCount(input) ? input.countForTerminal(skipped, cap) : super.countForTerminal(skipped, cap);
+        }
+
+        @Override
+        public long count() {
+            return fallback.get(this).count();
+        }
+
+        @Override
+        public Object[] toArray() {
+            return fallback.get(this).toArray();
+        }
+
+        @Override
+        public <A> A[] toArray(final A[] a) {
+            N.requireNonNull(a, cs.a);
+            return fallback.get(this).toArray(a);
+        }
+
+        @Override
+        public List<T> toList() {
+            return fallback.get(this).toList();
+        }
+
+        @Override
+        public void closeResource() {
+            fallback.stop();
+        }
+    }
+
     @Override
     public Stream<T> symmetricDifference(final Collection<? extends T> c) throws IllegalStateException {
         assertNotClosed();
@@ -4669,82 +5950,85 @@ abstract class AbstractStream<T> extends Stream<T> {
             return newStream(sourceIter, isSorted(), comparator());
         }
 
-        // Inline two-phase iterator avoids .append(), which would close this stream before emitting elements from c.
-        return newStream(new ObjIteratorEx<>() {
-            private Iterator<? extends T> rightIter = null;
-            private boolean drainingLeft = true;
-            private T next;
-            private boolean hasNext = false;
+        final SymmetricDifferenceIterator<T> iter = new SymmetricDifferenceIterator<>(
+                new InternalUtil.SymmetricDifferenceIterator<>(Throwables.Iterator.of(sourceIter), c, multiset, this::isClosed));
+        return newStream(iter, false, null, mergeCloseHandlers(iter, closeHandlers(), true));
+    }
 
-            @Override
-            public boolean hasNext() {
-                if (hasNext) {
-                    return true;
-                }
+    private static final class SymmetricDifferenceIterator<T> extends ObjIteratorEx<T> implements LocalRunnable {
+        private final InternalUtil.SymmetricDifferenceIterator<T, RuntimeException> cursor;
 
-                if (drainingLeft) {
-                    int fruitless = 0;
+        SymmetricDifferenceIterator(final InternalUtil.SymmetricDifferenceIterator<T, RuntimeException> cursor) {
+            this.cursor = cursor;
+        }
 
-                    while (sourceIter.hasNext()) {
-                        final T value = sourceIter.next();
+        @Override
+        public boolean hasNext() {
+            return cursor.hasNext();
+        }
 
-                        if (multiset.isEmpty() || !multiset.remove(value)) {
-                            next = value;
-                            hasNext = true;
-                            return true;
-                        }
+        @Override
+        public T next() {
+            return cursor.next();
+        }
 
-                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
-                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
-                        // stops it.
-                        if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && AbstractStream.this.isClosed()) {
-                            return false;
-                        }
-                    }
+        @Override
+        long skipBufferedResults(final long limit) {
+            return cursor.skipBuffered(limit);
+        }
 
-                    drainingLeft = false;
+        @Override
+        public long count() {
+            return cursor.count();
+        }
 
-                    if (!multiset.isEmpty()) {
-                        rightIter = c.iterator();
-                    }
-                }
+        @Override
+        public void closeResource() {
+            cursor.closeResource();
+        }
 
-                if (rightIter != null) {
-                    while (!multiset.isEmpty() && rightIter.hasNext()) {
-                        final T value = rightIter.next();
-
-                        if (multiset.remove(value)) {
-                            next = value;
-                            hasNext = true;
-                            return true;
-                        }
-                    }
-
-                    rightIter = null;
-                }
-
-                return false;
-            }
-
-            @Override
-            public T next() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final T ret = next;
-                next = null;
-                hasNext = false;
-                return ret;
-            }
-        }, false, null);
+        @Override
+        public void run() {
+            closeResource();
+        }
     }
 
     @Override
     public Stream<T> reversed() throws IllegalStateException {
         assertNotClosed();
 
-        return newStream(reversedIterator(this), false, null);
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return input.bufferParts(2, () -> true);
+        }
+        final ObjIteratorEx<T> reordered = reorderSeries(true, 0, null);
+        return newStream(reordered == null ? reversedIterator(this) : reordered, false, null);
+    }
+
+    private ObjIteratorEx<T> reorderSeries(final boolean reverse, final int distance, final Comparator<? super T> order) {
+        if (!(this instanceof IteratorStream<T> input)) {
+            return null;
+        }
+
+        final SeriesInput<? extends T> values;
+        if (input.elements instanceof BoxedSeries<T> series && (order == null || isStandardOrder(order))) {
+            values = series.source;
+        } else if (input.elements instanceof RepeatIterator<T> repeat && (order == null || repeat.canSkipComparisons(order))) {
+            values = repeat;
+        } else if (input.elements instanceof SeriesOrder<T> previous && (order == null || previous.canSkipComparisons(order))) {
+            values = previous.pendingValues();
+            if (values == null) {
+                return null;
+            }
+        } else {
+            return null;
+        }
+
+        if (order == null) {
+            return new SeriesOrder<>(this, values, reverse, distance);
+        }
+
+        final boolean descending = order == Comparator.reverseOrder() || order == REVERSED_COMPARATOR;
+        return new SeriesOrder<T>(this, values, values.descending() != descending, 0).forSort();
     }
 
     // Review 2026-11-26 nit I4g: static, with the source set through bind(..) and cleared once loaded, and the loaded
@@ -4763,11 +6047,10 @@ abstract class AbstractStream<T> extends Stream<T> {
         return new ObjIteratorEx<T>() { //NOSONAR
             private AbstractStream<T> src; // set by bind(..)
             private boolean initialized = false;
+            private boolean loading;
 
             private T[] elements;
             private int fromIndex = 0;
-            private int toIndex = 0;
-
             private int cursor = 0;
 
             @Override
@@ -4821,11 +6104,16 @@ abstract class AbstractStream<T> extends Stream<T> {
             // (arrayForIntermediateOp() -> toArray(true)) does, and fails on a closed source as the load does. Any other
             // source is loaded as before, so that every upstream callback runs; an array-backed stream's load is O(1).
             private long countSource() {
-                final long ret = src.count();
-
-                initialized = true;
-                src = null;
-                return ret;
+                checkSelection(loading);
+                loading = true;
+                try {
+                    final long ret = src.count();
+                    initialized = true;
+                    src = null;
+                    return ret;
+                } finally {
+                    loading = false;
+                }
             }
 
             @Override
@@ -4869,7 +6157,7 @@ abstract class AbstractStream<T> extends Stream<T> {
 
                 final int len = cursor - fromIndex;
 
-                a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+                a = arrayTarget(a, len);
 
                 // Reordered writes can overwrite unread source slots when the caller supplies the backing array.
                 final Object[] target = a == elements ? new Object[len] : a;
@@ -4882,27 +6170,26 @@ abstract class AbstractStream<T> extends Stream<T> {
                     System.arraycopy(target, 0, a, 0, len);
                 }
 
-                if (a.length > len) {
-                    a[len] = null;
-                }
-
                 cursor = fromIndex; // Move cursor to the end after copying.
                 elements = null;
 
-                return a;
+                return nullTerminate(a, len);
             }
 
             private void init() {
-                if (!initialized) {
+                // The source or one of its close handlers may try to read this cursor during the load.
+                checkSelection(loading);
+                loading = true;
+                try {
                     final Tuple3<Object[], Integer, Integer> tp = src.arrayForIntermediateOp();
 
                     fromIndex = tp._2;
-                    toIndex = tp._3;
-                    elements = fromIndex < toIndex ? (T[]) tp._1 : null;
-
-                    cursor = toIndex;
+                    cursor = tp._3;
+                    elements = fromIndex < cursor ? (T[]) tp._1 : null;
                     initialized = true;
                     src = null;
+                } finally {
+                    loading = false;
                 }
             }
 
@@ -4923,7 +6210,11 @@ abstract class AbstractStream<T> extends Stream<T> {
             return this;
         }
 
-        return newStream(rotatedIterator(this, distance), false, null);
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return input.bufferParts(2, () -> (distance & 1) != 0);
+        }
+        final ObjIteratorEx<T> reordered = reorderSeries(false, distance, null);
+        return newStream(reordered == null ? rotatedIterator(this, distance) : reordered, false, null);
     }
 
     // Review 2026-11-26 nit I4g: static with bind(..), as reversedIterator above and AbstractIntStream.rotatedIterator, so
@@ -4932,11 +6223,10 @@ abstract class AbstractStream<T> extends Stream<T> {
         return new ObjIteratorEx<T>() { //NOSONAR
             private AbstractStream<T> src; // set by bind(..)
             private boolean initialized = false;
+            private boolean loading;
 
             private T[] elements;
             private int fromIndex = -1;
-            private int toIndex = -1;
-
             private int len;
             private int start;
             private int cnt = 0;
@@ -4956,13 +6246,19 @@ abstract class AbstractStream<T> extends Stream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T ret = elements[(int) (((long) start + cnt++) % len) + fromIndex];
+                final T ret = elements[fromIndex + rotatedIndex(cnt++)];
 
                 if (cnt >= len) {
                     elements = null;
                 }
 
                 return ret;
+            }
+
+            private int rotatedIndex(final int index) {
+                // The sum is below 2 * len, so at most one wrap is needed. Widen before adding.
+                final long position = (long) start + index;
+                return (int) (position < len ? position : position - len);
             }
 
             @Override
@@ -4986,11 +6282,16 @@ abstract class AbstractStream<T> extends Stream<T> {
             // by its own count() (which closes it as the load does) instead of being copied into an array, as
             // Seq.rotated(d).count() counts its source. Any other source is loaded as before.
             private long countSource() {
-                final long ret = src.count();
-
-                initialized = true;
-                src = null;
-                return ret;
+                checkSelection(loading);
+                loading = true;
+                try {
+                    final long ret = src.count();
+                    initialized = true;
+                    src = null;
+                    return ret;
+                } finally {
+                    loading = false;
+                }
             }
 
             @Override
@@ -5034,7 +6335,7 @@ abstract class AbstractStream<T> extends Stream<T> {
 
                 final int remaining = len - cnt;
 
-                a = a.length >= remaining ? a : (A[]) N.newArray(a.getClass().getComponentType(), remaining);
+                a = arrayTarget(a, remaining);
 
                 // Snapshot only the remaining output when copying back into the source would corrupt a later run.
                 final Object[] target = a == elements ? new Object[remaining] : a;
@@ -5043,8 +6344,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                     // No element can fail the array-store check here (the usual case: toArray() passes an Object[]) and
                     // the target is not the source array, so copy the at most two contiguous runs of the backing range,
                     // [head, len) then [0, ...), in bulk.
-                    final long first = (long) start + cnt;
-                    final int head = (int) (first < len ? first : first - len);
+                    final int head = rotatedIndex(cnt);
                     final int headLength = Math.min(len - head, remaining);
 
                     System.arraycopy(elements, fromIndex + head, target, 0, headLength);
@@ -5052,7 +6352,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                 } else {
                     // Element by element, so that a mistyped array fails with the usual ArrayStoreException.
                     for (int i = cnt; i < len; i++) {
-                        target[i - cnt] = elements[(int) (((long) start + i) % len) + fromIndex];
+                        target[i - cnt] = elements[fromIndex + rotatedIndex(i)];
                     }
                 }
 
@@ -5060,24 +6360,21 @@ abstract class AbstractStream<T> extends Stream<T> {
                     System.arraycopy(target, 0, a, 0, remaining);
                 }
 
-                if (a.length > remaining) {
-                    a[remaining] = null;
-                }
-
                 cnt = len; // Move cursor to the end after copying.
                 elements = null;
 
-                return a;
+                return nullTerminate(a, remaining);
             }
 
             private void init() {
-                if (!initialized) {
+                // The source or one of its close handlers may try to read this cursor during the load.
+                checkSelection(loading);
+                loading = true;
+                try {
                     final Tuple3<Object[], Integer, Integer> tp = src.arrayForIntermediateOp();
 
                     fromIndex = tp._2;
-                    toIndex = tp._3;
-
-                    len = toIndex - fromIndex;
+                    len = tp._3 - fromIndex;
                     elements = len > 0 ? (T[]) tp._1 : null;
 
                     if (len > 0) {
@@ -5092,6 +6389,8 @@ abstract class AbstractStream<T> extends Stream<T> {
 
                     initialized = true;
                     src = null;
+                } finally {
+                    loading = false;
                 }
             }
 
@@ -5109,6 +6408,9 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
         checkArgNotNull(random, cs.random);
 
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return input.bufferParts(2, () -> random.nextInt(2) == 0);
+        }
         return lazyLoad(a -> {
             N.shuffle(a, random);
             return a;
@@ -5136,6 +6438,15 @@ abstract class AbstractStream<T> extends Stream<T> {
             return this;
         }
 
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return input.bufferParts(2, null, cmpToUse, false);
+        }
+
+        final ObjIteratorEx<T> reordered = reorderSeries(false, 0, cmpToUse);
+        if (reordered != null) {
+            return newStream(reordered, true, cmpToUse);
+        }
+
         return lazyLoad(a -> {
             if (isParallel()) {
                 N.parallelSort((T[]) a, cmpToUse);
@@ -5147,6 +6458,15 @@ abstract class AbstractStream<T> extends Stream<T> {
         }, true, cmpToUse);
     }
 
+    static boolean isStandardOrder(final Comparator<?> comparator) {
+        return comparator == NATURAL_COMPARATOR || comparator == REVERSED_COMPARATOR || comparator == Comparators.nullsLast()
+                || comparator == Comparator.naturalOrder() || comparator == Comparator.reverseOrder();
+    }
+
+    private IteratorStream.PartBuffer<T> keySortBuffer() {
+        return this instanceof IteratorStream<T> input && hasSplitParts(input.elements) ? new IteratorStream.PartBuffer<>(input, 2, null, null, false) : null;
+    }
+
     @SuppressWarnings("rawtypes")
     @Override
     public Stream<T> sortedBy(final Function<? super T, ? extends Comparable> keyMapper) throws IllegalStateException, IllegalArgumentException {
@@ -5154,9 +6474,10 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> comparator = Comparators.comparingBy(keyMapper);
+        final Comparator<? super T> order = Comparators.comparingBy(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(comparator);
+        return parts == null ? sorted(order) : parts.sortBy(order, Comparators.comparingBy(value -> parts.expose(value) ? keyMapper.apply(value) : null));
     }
 
     @Override
@@ -5165,9 +6486,10 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> comparator = Comparators.comparingInt(keyMapper);
+        final Comparator<? super T> order = Comparators.comparingInt(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(comparator);
+        return parts == null ? sorted(order) : parts.sortBy(order, Comparators.comparingInt(value -> parts.expose(value) ? keyMapper.applyAsInt(value) : 0));
     }
 
     @Override
@@ -5176,9 +6498,10 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> comparator = Comparators.comparingLong(keyMapper);
+        final Comparator<? super T> order = Comparators.comparingLong(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(comparator);
+        return parts == null ? sorted(order) : parts.sortBy(order, Comparators.comparingLong(value -> parts.expose(value) ? keyMapper.applyAsLong(value) : 0));
     }
 
     @Override
@@ -5187,9 +6510,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> comparator = Comparators.comparingDouble(keyMapper);
+        final Comparator<? super T> order = Comparators.comparingDouble(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(comparator);
+        return parts == null ? sorted(order)
+                : parts.sortBy(order, Comparators.comparingDouble(value -> parts.expose(value) ? keyMapper.applyAsDouble(value) : 0));
     }
 
     @Override
@@ -5216,9 +6541,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> cmpToUse = Comparators.reversedComparingInt(keyMapper);
+        final Comparator<? super T> order = Comparators.reversedComparingInt(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(cmpToUse);
+        return parts == null ? sorted(order)
+                : parts.sortBy(order, Comparators.reversedComparingInt(value -> parts.expose(value) ? keyMapper.applyAsInt(value) : 0));
     }
 
     @Override
@@ -5227,9 +6554,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> cmpToUse = Comparators.reversedComparingLong(keyMapper);
+        final Comparator<? super T> order = Comparators.reversedComparingLong(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(cmpToUse);
+        return parts == null ? sorted(order)
+                : parts.sortBy(order, Comparators.reversedComparingLong(value -> parts.expose(value) ? keyMapper.applyAsLong(value) : 0));
     }
 
     @Override
@@ -5238,9 +6567,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> cmpToUse = Comparators.reversedComparingDouble(keyMapper);
+        final Comparator<? super T> order = Comparators.reversedComparingDouble(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(cmpToUse);
+        return parts == null ? sorted(order)
+                : parts.sortBy(order, Comparators.reversedComparingDouble(value -> parts.expose(value) ? keyMapper.applyAsDouble(value) : 0));
     }
 
     @Override
@@ -5250,9 +6581,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> cmpToUse = Comparators.reversedComparingBy(keyMapper);
+        final Comparator<? super T> order = Comparators.reversedComparingBy(keyMapper);
+        final IteratorStream.PartBuffer<T> parts = keySortBuffer();
 
-        return sorted(cmpToUse);
+        return parts == null ? sorted(order)
+                : parts.sortBy(order, Comparators.reversedComparingBy(value -> parts.expose(value) ? keyMapper.apply(value) : null));
     }
 
     private Stream<T> lazyLoad(final UnaryOperator<Object[]> operator, final boolean sorted, final Comparator<? super T> comparator) {
@@ -5267,204 +6600,30 @@ abstract class AbstractStream<T> extends Stream<T> {
     }
 
     @Override
-    public Stream<T> distinctBy(final Function<? super T, ?> keyMapper) throws IllegalStateException, IllegalArgumentException {
+    public final Stream<T> distinctBy(final Function<? super T, ?> keyMapper) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
-
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        if (!isParallel() && this instanceof ArrayStream<T> s) {
-            // deep review 2026-11-30 (round 13, F7): the sequential array-backed form (the iterator-backed one is
-            // IteratorStream.distinctBy) gets an iterator of its own instead of filter(..), whose iterator read on after
-            // close(), with the close handling and flag policy of IteratorStream.distinctBy (round 12, D8): after close()
-            // it reports no further element, and while it skips elements whose key was seen before - reading the array
-            // without emitting - it reads its volatile closeRequested once per CLOSED_CHECK_INTERVAL skipped elements,
-            // so a close() from another thread ends that scan too. The elements read, the keyMapper calls and the result
-            // are those of the filter(..) form, and count() and toList() loop over the array themselves, as the
-            // iterator of ArrayStream.filter(..) does; the key set is created on the first element and released at the
-            // end of the array and on close.
-            final T[] a = s.elements;
-            final int toIndex = s.toIndex;
-
-            final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
-                // A power of 2.
-                private static final int CLOSED_CHECK_INTERVAL = 1024;
-
-                private int cursor = s.fromIndex;
-                private Set<Object> seen;
-                // Whether next holds an element hasNext() has taken and next() has not handed out yet.
-                private boolean hasNext = false;
-                private T next = null;
-                // Latched at the end of the array, or by closeResource(): later calls read no further element (the key
-                // set is released then). A plain field: a close() made on the traversing thread (by the keyMapper or
-                // hashCode()/equals() of a key) is seen at once; one from another thread on a best-effort basis while
-                // elements are emitted, and for sure through closeRequested while elements are skipped without emitting.
-                private boolean exhausted = false;
-                // Also set by closeResource(), last. Read once per CLOSED_CHECK_INTERVAL skipped elements; never read while
-                // elements are emitted.
-                private volatile boolean closeRequested = false;
-
-                @Override
-                public boolean hasNext() {
-                    if (hasNext) {
-                        return true;
-                    }
-
-                    if (exhausted) {
-                        return false;
-                    }
-
-                    Set<Object> set = seen;
-                    int skipped = 0;
-
-                    while (cursor < toIndex) {
-                        if (set == null) {
-                            seen = set = N.newHashSet();
-                        }
-
-                        final T candidate = a[cursor++];
-                        final boolean added = set.add(hashKey(keyMapper.apply(candidate)));
-
-                        // Checked once after the call that can run user code: the keyMapper with hashCode()/equals() of the key.
-                        if (exhausted) {
-                            break;
-                        }
-
-                        if (added) {
-                            next = candidate;
-                            hasNext = true;
-                            return true;
-                        }
-
-                        // A key seen before, nothing to emit: see a close() from another thread.
-                        if ((++skipped & (CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
-                            break;
-                        }
-                    }
-
-                    exhausted = true;
-                    seen = null;
-                    next = null;
-                    return false;
-                }
-
-                @Override
-                public T next() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    hasNext = false;
-                    return next;
-                }
-
-                // Same keyMapper calls in the same order as the hasNext()/next() loop; when the keyMapper throws, the
-                // cursor is past the failing element, as after a failing hasNext().
-                @Override
-                public long count() {
-                    long ret = 0;
-
-                    if (hasNext) {
-                        hasNext = false;
-                        ret++;
-                    }
-
-                    if (exhausted) {
-                        return ret;
-                    }
-
-                    Set<Object> set = seen;
-                    int skipped = 0;
-
-                    while (cursor < toIndex) {
-                        if (set == null) {
-                            seen = set = N.newHashSet();
-                        }
-
-                        final boolean added = set.add(hashKey(keyMapper.apply(a[cursor++])));
-
-                        if (exhausted) {
-                            break;
-                        }
-
-                        if (added) {
-                            ret++;
-                        } else if ((++skipped & (CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
-                            break;
-                        }
-                    }
-
-                    exhausted = true;
-                    seen = null;
-                    next = null;
-                    return ret;
-                }
-
-                @Override
-                public List<T> toList() {
-                    final List<T> result = new ArrayList<>();
-
-                    if (hasNext) {
-                        hasNext = false;
-                        result.add(next);
-                    }
-
-                    if (exhausted) {
-                        return result;
-                    }
-
-                    Set<Object> set = seen;
-                    int skipped = 0;
-
-                    while (cursor < toIndex) {
-                        if (set == null) {
-                            seen = set = N.newHashSet();
-                        }
-
-                        final T candidate = a[cursor++];
-                        final boolean added = set.add(hashKey(keyMapper.apply(candidate)));
-
-                        if (exhausted) {
-                            break;
-                        }
-
-                        if (added) {
-                            result.add(candidate);
-                        } else if ((++skipped & (CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
-                            break;
-                        }
-                    }
-
-                    exhausted = true;
-                    seen = null;
-                    next = null;
-                    return result;
-                }
-
-                @Override
-                public void closeResource() {
-                    exhausted = true;
-                    hasNext = false; // an element hasNext() had taken is not handed out after close(), as in distinct()
-                    seen = null;
-                    // next is left as it is: a next() racing a close() from another thread then hands out the element
-                    // hasNext() reported, never a null that was not in the source (as IteratorStream.distinctBy).
-                    closeRequested = true; // last: a reader that sees it also sees the writes above
-                }
-            };
-
-            return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
+        // Match the single-worker fallback in parallel filter. An ordinary predicate would keep
+        // the key set alive even in a closed or exhausted iterator.
+        if (!isParallel()
+                || (this instanceof ArrayStream<T> array ? canBeSequential(maxThreadNum(), array.fromIndex, array.toIndex) : canBeSequential(maxThreadNum()))) {
+            return distinctInOrder(keyMapper);
         }
 
-        final Predicate<T> predicate = new Predicate<>() {
-            private final Set<Object> set = isParallel() ? ConcurrentHashMap.newKeySet() : N.newHashSet();
-
-            @Override
-            public boolean test(final T value) {
-                return set.add(hashKey(keyMapper.apply(value)));
-            }
-        };
-
-        return filter(predicate);
+        final Set<Object> keys = ConcurrentHashMap.newKeySet();
+        // ConcurrentHashMap rejects null. A key local to this operation cannot collide with a
+        // marker observed elsewhere, including through a borrowed queue.
+        final Object nullKey = new Object();
+        return filter(value -> {
+            final Object key = keyMapper.apply(value);
+            return keys.add(key == null ? nullKey : key);
+        });
     }
+
+    // Plain distinct uses the candidate itself (a null mapper) and preserves encounter order
+    // even when the subsequent stage is parallel. The public distinctBy always supplies a mapper.
+    abstract Stream<T> distinctInOrder(Function<? super T, ?> keyMapper);
 
     @Override
     public Stream<T> top(final int n) throws IllegalStateException, IllegalArgumentException {
@@ -5480,32 +6639,39 @@ abstract class AbstractStream<T> extends Stream<T> {
 
     @Override
     public Optional<Map<Percentage, T>> percentiles() throws IllegalStateException, ClassCastException {
-        assertNotClosed();
-
-        try {
-            @SuppressWarnings("unchecked")
-            final Object[] a = toSortedArray(NATURAL_COMPARATOR);
-
-            if (N.isEmpty(a)) {
-                return Optional.empty();
-            }
-
-            return Optional.of((Map<Percentage, T>) N.percentilesOfSorted(a));
-        } catch (final Throwable e) {
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            close();
-        }
+        return percentiles(NATURAL_COMPARATOR);
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public Optional<Map<Percentage, T>> percentiles(final Comparator<? super T> comparator) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
 
         checkArgNotNull(comparator, cs.comparator);
 
         try {
+            if (this instanceof IteratorStream<T> input) {
+                // Ranks on direct series need no array, even for more than Long.MAX_VALUE elements.
+                final boolean reversed = comparator == Comparator.reverseOrder() || comparator == REVERSED_COMPARATOR;
+                if (input.elements instanceof SeriesOrder<T> series && series.canSkipComparisons(comparator)) {
+                    return series.hasNext() ? Optional.of(series.drainPercentiles(reversed)) : Optional.empty();
+                }
+                if (input.elements instanceof BoxedSeries<T> series && isStandardOrder(comparator)) {
+                    if (!series.hasNext()) {
+                        return Optional.empty();
+                    }
+                    return Optional.of((Map<Percentage, T>) series.source.drainPercentiles(reversed));
+                }
+                if (input.elements instanceof RepeatIterator<T> repeat && repeat.canSkipComparisons(comparator)) {
+                    if (!repeat.hasNext()) {
+                        return Optional.empty();
+                    }
+                    repeat.retainLast();
+                    final T value = repeat.next();
+                    return Optional.of(InternalUtil.percentilesAt(1L, ignored -> value));
+                }
+            }
+
             final Object[] a = toSortedArray(comparator);
 
             if (N.isEmpty(a)) {
@@ -5534,6 +6700,10 @@ abstract class AbstractStream<T> extends Stream<T> {
      */
     @SuppressWarnings("unchecked")
     private Object[] toSortedArray(final Comparator<? super T> cmp) {
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return sorted(cmp).toArray();
+        }
+
         final boolean alreadySorted = isSorted() && isSameComparator(cmp, comparator());
         final Object[] a = toArrayForIntermediateOp();
 
@@ -5609,16 +6779,16 @@ abstract class AbstractStream<T> extends Stream<T> {
                             result.add(a[idx]);
                         }
 
-                        if (++indices[length - 1] == toIndex) {
-                            for (int i = length - 1; i > 0; i--) {
-                                if (indices[i] > toIndex - (length - i)) {
-                                    indices[i - 1]++;
+                        // Carry once to the rightmost index that can move, then rebuild the suffix once.
+                        // Rewriting it at every carry made long combinations quadratic per result.
+                        int pivot = length - 1;
+                        while (pivot > 0 && indices[pivot] == toIndex - length + pivot) {
+                            pivot--;
+                        }
 
-                                    for (int j = i; j < length; j++) {
-                                        indices[j] = indices[j - 1] + 1;
-                                    }
-                                }
-                            }
+                        indices[pivot]++;
+                        for (int i = pivot + 1; i < length; i++) {
+                            indices[i] = indices[i - 1] + 1;
                         }
 
                         return result;
@@ -5665,129 +6835,10 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         if (!repeat) {
             return combinations(length);
-        } else {
-            final ObjIteratorEx<List<T>> iter = new ObjIteratorEx<>() { //NOSONAR
-                private boolean initialized = false;
-                private boolean closed = false;
-                private List<List<T>> list = null;
-                private int size = 0;
-                private int cursor = 0;
-
-                @Override
-                public boolean hasNext() {
-                    if (closed) {
-                        return false;
-                    }
-
-                    if (!initialized) {
-                        init();
-                    }
-
-                    return !closed && cursor < size;
-                }
-
-                @Override
-                public List<T> next() throws NoSuchElementException {
-                    if (!hasNext()) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    final List<List<T>> current = list;
-                    final int idx = cursor;
-                    if (closed || current == null || idx >= size) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    cursor = idx + 1;
-                    final List<T> ret = current.get(idx);
-
-                    if (cursor >= size) {
-                        list = null;
-                    }
-
-                    return ret;
-                }
-
-                @Override
-                public void advance(final long n) {
-                    if (n <= 0 || closed) {
-                        return;
-                    }
-
-                    if (!initialized) {
-                        init();
-                    }
-
-                    if (closed) {
-                        return;
-                    }
-
-                    cursor = n <= size - cursor ? cursor + (int) n : size;
-
-                    if (cursor >= size) {
-                        list = null;
-                    }
-                }
-
-                @Override
-                public long count() {
-                    if (closed) {
-                        return 0;
-                    }
-
-                    if (!initialized) {
-                        init();
-                    }
-
-                    if (closed) {
-                        return 0;
-                    }
-
-                    final long ret = size - cursor;
-                    cursor = size;
-                    list = null;
-                    return ret;
-                }
-
-                @Override
-                public void closeResource() {
-                    closed = true;
-                    size = 0;
-                    list = null;
-                    items = null;
-                }
-
-                private List<T> items;
-
-                private void init() {
-                    if (!initialized) {
-                        if (closed) {
-                            initialized = true;
-                            return;
-                        }
-
-                        // Materialize sequentially without closing this stream yet so parallel streams keep
-                        // encounter order and close handlers run only when the returned stream closes.
-                        // Keep the drained elements: if building the product fails (e.g. it is too large), a retry
-                        // must fail the same way instead of draining the now-empty source and reporting no elements.
-                        if (items == null) {
-                            items = Arrays.asList(AbstractStream.this.toArrayWithoutClosing());
-                        }
-
-                        final List<List<T>> built = Iterables.cartesianProduct(N.repeat(items, length));
-                        initialized = true;
-                        items = null; // only needed while building the product can still fail
-
-                        if (!closed) {
-                            list = built;
-                            size = built.size();
-                        }
-                    }
-                }
-            };
-
-            return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
         }
+
+        final ProductIterator<T> iter = new ProductIterator<>(this, length);
+        return newStream(iter, false, null, mergeCloseHandlers(iter, closeHandlers(), true));
     }
 
     @Override
@@ -5844,126 +6895,207 @@ abstract class AbstractStream<T> extends Stream<T> {
             throw e;
         }
 
-        // Captured through a holder, not cList itself, so that init() can release the axes (see there).
-        final Holder<List<Collection<? extends T>>> axesHolder = Holder.of(cList);
+        final ProductIterator<T> iter = new ProductIterator<>(cList);
+        return newStream(iter, false, null, mergeCloseHandlers(iter, closeHandlers(), true));
+    }
 
-        final ObjIteratorEx<List<T>> iter = new ObjIteratorEx<>() { //NOSONAR
-            private boolean initialized = false;
-            private boolean closed = false;
-            private List<List<T>> list = null;
-            private int size = 0;
-            private int cursor = 0;
+    // These stages snapshot finite inputs lazily and produce one list per index. Keep cursor changes
+    // after the successful read, so a callback failure leaves the same position available for a retry.
+    private abstract static class SnapshotListIterator<T> extends ObjIteratorEx<List<T>> implements LocalRunnable {
+        private int size;
+        private int cursor;
+        private boolean loading;
+        volatile boolean closed;
 
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
+        abstract int load();
 
-                if (!initialized) {
-                    init();
-                }
+        abstract List<T> read(int index);
 
-                return !closed && cursor < size;
-            }
+        abstract void release();
 
-            @Override
-            public List<T> next() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final List<List<T>> current = list;
-                final int idx = cursor;
-                if (closed || current == null || idx >= size) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cursor = idx + 1;
-                final List<T> ret = current.get(idx);
-
-                if (cursor >= size) {
-                    list = null;
-                }
-
-                return ret;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0 || closed) {
-                    return;
-                }
-
-                if (!initialized) {
-                    init();
-                }
-
-                if (closed) {
-                    return;
-                }
-
-                cursor = n <= size - cursor ? cursor + (int) n : size;
-
-                if (cursor >= size) {
-                    list = null;
-                }
-            }
-
-            @Override
-            public long count() {
-                if (closed) {
-                    return 0;
-                }
-
-                if (!initialized) {
-                    init();
-                }
-
-                if (closed) {
-                    return 0;
-                }
-
-                final long ret = size - cursor;
-                cursor = size;
-                list = null;
-                return ret;
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                size = 0;
-                list = null;
-                axesHolder.setValue(null);
-            }
-
-            private void init() {
-                if (!initialized) {
+        @Override
+        public boolean hasNext() {
+            if (!closed && size == 0) {
+                checkSelection(loading);
+                loading = true;
+                try {
+                    size = load();
+                    if (size == 0) {
+                        closed = true;
+                    }
+                } finally {
+                    loading = false;
                     if (closed) {
-                        initialized = true;
-                        axesHolder.setValue(null);
-                        return;
-                    }
-
-                    final List<List<T>> built = Iterables.cartesianProduct(axesHolder.value());
-                    initialized = true;
-                    // deep review 2026-11-27 G12: the product view copies its axes, so drop the originals (this stream's
-                    // materialized elements and the caller's collections) instead of holding a second set of references for
-                    // as long as the returned stream is reachable, as combinations(int, true) drops its items. Kept until
-                    // here: a product that is too large fails the same way on a retry.
-                    axesHolder.setValue(null);
-
-                    if (!closed) {
-                        list = built;
-                        size = built.size();
+                        // A callback can close the stage while the snapshot is being built.
+                        release();
                     }
                 }
             }
 
-        };
+            return !closed;
+        }
 
-        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
+        @Override
+        public List<T> next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final List<T> result = read(cursor);
+            if (++cursor == size) {
+                closeResource();
+            }
+
+            return result;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            // A failing snapshot has not consumed any output. Once loaded, we can seek by index.
+            return true;
+        }
+
+        @Override
+        long remainingForCount() {
+            return closed ? 0 : size == 0 ? -1 : size - cursor;
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n > 0 && hasNext()) {
+                if (n >= size - cursor) {
+                    closeResource();
+                } else {
+                    cursor += (int) n;
+                }
+            }
+        }
+
+        @Override
+        public long count() {
+            if (!hasNext()) {
+                return 0;
+            }
+
+            closeResource();
+            return size - cursor;
+        }
+
+        @Override
+        public void run() {
+            closeResource();
+        }
+
+        @Override
+        public void closeResource() {
+            closed = true;
+            release();
+        }
+    }
+
+    // Both operations traverse a finite Cartesian product. A power has only one distinct axis,
+    // so keep that snapshot once and decode a tuple index as a base-items.length number.
+    private static final class ProductIterator<T> extends SnapshotListIterator<T> {
+        private AbstractStream<T> source;
+        private final int length;
+        private T[] items;
+        private int[] divisors;
+        private List<Collection<? extends T>> axes;
+        private List<List<T>> product;
+
+        ProductIterator(final AbstractStream<T> source, final int length) {
+            this.source = source;
+            this.length = length;
+        }
+
+        ProductIterator(final List<Collection<? extends T>> axes) {
+            this.axes = axes;
+            length = 0;
+        }
+
+        @Override
+        int load() {
+            final List<Collection<? extends T>> pending = axes;
+            if (pending != null) {
+                final List<List<T>> built = Iterables.cartesianProduct(pending);
+                axes = null;
+                product = built;
+                return built.size();
+            }
+
+            final AbstractStream<T> input = source;
+            if (input != null) {
+                // Preserve encounter order and defer source close handlers until the result closes.
+                items = input.toArrayWithoutClosing();
+                source = null;
+            }
+
+            // Retain the snapshot on overflow so a retry sees the same input.
+            final T[] values = items;
+            return values == null || closed ? 0 : powerSize(values.length);
+        }
+
+        private int powerSize(final int radix) {
+            if (length == 0) {
+                return 1;
+            }
+            if (radix <= 1) {
+                return radix;
+            }
+
+            // Even a binary axis overflows at 31 places. Check before allocating by the requested length.
+            final String tooLarge = "Cartesian product too large; must have size at most Integer.MAX_VALUE";
+            N.checkArgument(length < Integer.SIZE - 1, tooLarge);
+            final int[] strides = new int[length];
+            long total = 1;
+
+            for (int i = length - 1; i >= 0; i--) {
+                strides[i] = (int) total;
+                total *= radix;
+                N.checkArgument(total <= Integer.MAX_VALUE, tooLarge);
+            }
+
+            divisors = strides;
+            return (int) total;
+        }
+
+        @Override
+        List<T> read(final int index) {
+            final List<List<T>> tuples = product;
+            final T[] values = items;
+            final int[] strides = divisors;
+            if (closed) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            if (tuples != null) {
+                return tuples.get(index);
+            } else if (length == 0) {
+                return new ArrayList<>(0);
+            } else if (values.length == 1) {
+                return N.repeat(values[0], length);
+            }
+
+            final List<T> result = new ArrayList<>(length);
+            int remainder = index;
+
+            for (final int divisor : strides) {
+                final int digit = remainder / divisor;
+                result.add(values[digit]);
+                remainder -= digit * divisor;
+            }
+
+            return result;
+        }
+
+        @Override
+        void release() {
+            source = null;
+            axes = null;
+            items = null;
+            divisors = null;
+            product = null;
+        }
     }
 
     @Override
@@ -5972,23 +7104,20 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(generator, cs.generator);
 
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return input.materializeParts(parts -> copyToGeneratedArray(parts.toArray(), generator));
+        }
+
         try {
+            if (this instanceof IteratorStream<?> stream && stream.elements instanceof ExactArraySource exact) {
+                return exact.fillArray(generator);
+            }
+
             // toArray(false), not the closing terminal toArray(): the latter closed this stream
             // (running its close handlers) before the generator was called, so a failing close handler replaced a
             // generator/copy failure that had not even happened yet. The stream is now closed once, below, after
             // the generator step, through the ordinary closeAfterFailure/finally path (LST/C-114 precedence).
-            final Object[] src = toArray(false);
-            A[] dest = N.requireNonNull(generator.apply(src.length), "generator returned null");
-
-            if (dest.length < src.length) {
-                // A generator that ignores its size argument (e.g. n -> new String[0]) used to blow up in arraycopy
-                // here while the array-backed stream tolerated it; grow the array, keeping its runtime type.
-                dest = Arrays.copyOf(dest, src.length);
-            }
-
-            //noinspection SuspiciousSystemArraycopy
-            System.arraycopy(src, 0, dest, 0, src.length);
-            return dest;
+            return copyToGeneratedArray(toArray(false), generator);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -5997,9 +7126,20 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
     }
 
+    private static <A> A[] copyToGeneratedArray(final Object[] src, final IntFunction<A[]> generator) {
+        final A[] dest = InternalUtil.generateArray(generator, src.length, null);
+        //noinspection SuspiciousSystemArraycopy
+        System.arraycopy(src, 0, dest, 0, src.length);
+        return dest;
+    }
+
     @Override
     public Dataset toDataset() throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
+
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return input.materializeParts(N::newDataset);
+        }
 
         try {
             return N.newDataset(Arrays.asList(toArray(false)));
@@ -6016,6 +7156,10 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
         checkArgNotEmpty(columnNames, cs.columnNames);
 
+        if (this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            return input.materializeParts(parts -> N.newDataset(columnNames, parts));
+        }
+
         try {
             return N.newDataset(columnNames, Arrays.asList(toArray(false)));
         } catch (final Throwable e) {
@@ -6026,19 +7170,38 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
     }
 
+    private void appendValues(final Joiner joiner) {
+        @SuppressWarnings("resource")
+        final IteratorEx<T> iter = iteratorEx();
+        if (hasSplitParts(iter)) {
+            consumeParts(iter, part -> {
+                joiner.append(part);
+                return false;
+            });
+        } else {
+            while (iter.hasNext()) {
+                joiner.append(iter.next());
+            }
+        }
+    }
+
+    @Override
+    public void println() throws IllegalStateException {
+        if (this instanceof IteratorStream<T> stream && hasSplitParts(stream.elements)) {
+            // A split has at most two values and cannot exceed the print limit.
+            N.println(join(", ", "[", "]"));
+        } else {
+            super.println();
+        }
+    }
+
     @Override
     public String join(final CharSequence delimiter, final CharSequence prefix, final CharSequence suffix)
             throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
 
         try (final Joiner joiner = Joiner.with(delimiter, prefix, suffix).reuseBuffer()) {
-            @SuppressWarnings("resource")
-            final IteratorEx<T> iter = iteratorEx();
-
-            while (iter.hasNext()) {
-                joiner.append(iter.next());
-            }
-
+            appendValues(joiner);
             return joiner.toString();
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -6054,13 +7217,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(joiner, cs.joiner);
 
         try {
-            @SuppressWarnings("resource")
-            final IteratorEx<T> iter = iteratorEx();
-
-            while (iter.hasNext()) {
-                joiner.append(iter.next());
-            }
-
+            appendValues(joiner);
             return joiner;
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -6077,10 +7234,13 @@ abstract class AbstractStream<T> extends Stream<T> {
         try {
             final Set<Object> set = N.newHashSet();
             @SuppressWarnings("resource")
-            final Iterator<T> iter = iteratorEx();
+            final IteratorEx<T> iter = iteratorEx();
+            if (hasSplitParts(iter)) {
+                return consumeParts(iter, part -> !set.add(part));
+            }
 
             while (iter.hasNext()) {
-                if (!set.add(hashKey(iter.next()))) {
+                if (!set.add(iter.next())) {
                     return true;
                 }
             }
@@ -6196,10 +7356,51 @@ abstract class AbstractStream<T> extends Stream<T> {
     public Stream<Indexed<T>> indexed() throws IllegalStateException {
         assertNotClosed();
 
-        final MutableLong idx = MutableLong.of(0);
+        final ObjIteratorEx<T> sourceIter = iteratorForPipeline();
 
-        //noinspection resource
-        return newStream(sequential().map(t -> Indexed.of(t, idx.getAndIncrement())).iteratorEx(), true, INDEXED_COMPARATOR);
+        return newStream(new ObjIteratorEx.IndexedIterator<ObjIteratorEx<T>, Indexed<T>>(sourceIter) {
+            @Override
+            Indexed<T> read() {
+                return Indexed.of(input.next(), commitIndex());
+            }
+
+            @Override
+            void discard() {
+                input.next();
+            }
+        }, true, INDEXED_COMPARATOR);
+    }
+
+    // Both first-round traversal and fresh counts use iteratorForPipeline() so acquiring
+    // an inner cycle does not by itself force that cycle to preserve a replay position.
+    abstract static class CycleIterator<T> extends ObjIteratorEx<T> implements RetainedCycleCursor {
+        boolean retained;
+
+        @Override
+        final ObjIteratorEx<?> splitWalkSource(final boolean counting) {
+            return supportsFailureAtomicAdvance() || (counting && canCountWideCycle()) ? null : this;
+        }
+
+        @Override
+        public void markRetained() {
+            retained = true;
+        }
+
+        // Array-backed cycles are already cached. Iterator-backed cycles can fail only while
+        // reading their first round. Track its cursor, which can lag behind a prefetched value.
+        int firstRoundPosition() {
+            return 0;
+        }
+
+        final void advanceWithProgress(final long n, final long[] left) {
+            final int before = firstRoundPosition();
+            try {
+                advance(n);
+            } catch (final Throwable failure) {
+                left[0] = n - (firstRoundPosition() - before);
+                throw failure;
+            }
+        }
     }
 
     @Override
@@ -6213,32 +7414,32 @@ abstract class AbstractStream<T> extends Stream<T> {
     // its iterator is obtained and that iterator once the first round is cached, so a held iterator no longer reaches
     // AbstractStream.this (and the upstream). The cached cycle itself stays, as it must.
     private static <T> ObjIteratorEx<T> cycledIterator(final AbstractStream<T> source) {
-        return new ObjIteratorEx<T>() { //NOSONAR
-            private AbstractStream<T> src; // set by bind(..)
-            private Iterator<T> iter = null;
+        final class InfiniteCycle extends CycleIterator<T> implements UnboundedCycle {
+            private AbstractStream<T> src;
+            private ObjIteratorEx<T> iter = null;
             private List<T> list = null;
             private Object[] a = null;
             private int len = 0;
             private int cursor = -1;
 
-            private boolean initialized = false;
+            private byte state = CYCLE_NEW;
+            private CycleReplay replay;
 
             @Override
             public boolean hasNext() {
-                if (!initialized) {
+                if (state != CYCLE_READY) {
+                    if (state == CYCLE_REPLAY) {
+                        return replay.hasNext();
+                    }
                     init();
                 }
 
                 if (a != null) {
                     return len > 0;
-                } else if (iter.hasNext()) {
+                } else if (sourceHasNext()) {
                     return true;
                 } else {
-                    a = list.toArray();
-                    list = null; // The immutable cycle snapshot now owns the cached values.
-                    iter = null; // Never read again once a is set (review 2026-11-26 nit I4g).
-                    len = a.length;
-                    cursor = 0;
+                    finishFirstRound();
 
                     return len > 0;
                 }
@@ -6246,50 +7447,183 @@ abstract class AbstractStream<T> extends Stream<T> {
 
             @Override
             public T next() throws NoSuchElementException {
-                if (!hasNext()) {
+                return len == 0 ? readFirstRound() : readCached();
+            }
+
+            private T readCached() {
+                if (cursor >= len) {
+                    cursor = 0;
+                }
+
+                return (T) a[cursor++];
+            }
+
+            private T readFirstRound() {
+                if (state != CYCLE_READY) {
+                    if (state == CYCLE_REPLAY) {
+                        return (T) replay.next();
+                    }
+                    init();
+                }
+
+                if (a != null) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (len > 0) {
-                    if (cursor >= len) {
-                        cursor = 0;
+                // Keep one guard around both calls while the next position is undecided.
+                state = CYCLE_READING;
+                try {
+                    if (iter.hasNext()) {
+                        final T value = iter.next();
+                        list.add(value);
+                        return value;
                     }
-
-                    return (T) a[cursor++];
-                } else {
-                    final T e = iter.next();
-                    list.add(e);
-
-                    return e;
+                } finally {
+                    state = CYCLE_READY;
                 }
+
+                finishFirstRound();
+                if (len == 0) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return readCached();
+            }
+
+            @Override
+            protected long tryCountCyclePrefix(final long skipped, final long limit) {
+                if (replay != null || (state == CYCLE_READY && a == null && skipped > SCAN_CLOSED_CHECK_INTERVAL - limit && startReplay())) {
+                    return replay.count(BigInteger.valueOf(skipped), limit, true);
+                }
+                if (state != CYCLE_NEW) {
+                    return -1;
+                }
+                if (limit == 0) {
+                    return 0;
+                }
+                if (retained) {
+                    // A retained/shared cursor must stay positioned after the counted prefix rather
+                    // than being retired into an empty state; use compact replay for large direct
+                    // periods and decline otherwise so the caller walks/caches normally.
+                    if (skipped <= SCAN_CLOSED_CHECK_INTERVAL - limit) {
+                        return -1;
+                    }
+                    final AbstractStream<T> owner = src;
+                    init();
+                    final ObjIteratorEx<T> input = iter;
+                    if (!startReplay()) {
+                        return -1;
+                    }
+                    if (replay.hasPrefix() && owner.isClosed()) {
+                        // A first-element hook closed the upstream owner while probing the compact period.
+                        // Restore first-round traversal with the committed first element re-prepended instead of
+                        // retiring this retained cursor, so the caller's normal walk keeps it positioned and replayable.
+                        final T first = (T) replay.next();
+                        replay = null;
+                        state = CYCLE_READY;
+                        iter = ObjIteratorEx.of(Iterators.concat(ObjIterator.of(first), input));
+                        list = new ArrayList<>();
+                        return -1;
+                    }
+                    return replay.count(BigInteger.valueOf(skipped), limit, true);
+                }
+
+                final AbstractStream<T> owner = src;
+                final ObjIteratorEx<T> input = owner.iteratorForPipeline();
+                src = null;
+                state = CYCLE_READY;
+                a = N.EMPTY_OBJECT_ARRAY; // Retire the cursor unless this prefix leaves a compact replay.
+                if (skipped > Integer.MAX_VALUE - 8L - limit) {
+                    replay = CycleReplay.unbounded(input, null, 0);
+                    if (replay != null) {
+                        if (replay.hasPrefix() && owner.isClosed()) {
+                            // A first hook closed its owner. The normal count path
+                            // retains the committed row and its cancellation boundary.
+                            final T first = (T) replay.next();
+                            replay = null;
+                            return countFromFirst(owner, input, first, -1, skipped, limit, true);
+                        }
+                        state = CYCLE_REPLAY;
+                        return replay.count(BigInteger.valueOf(skipped), limit, true);
+                    }
+                }
+                return owner.countFreshCycle(-1, skipped, limit, true, input, input.remainingForCount(), ObjIteratorEx::next);
+            }
+
+            @Override
+            long remainingForCount() {
+                if (replay != null) {
+                    return replay.hasNext() ? UNBOUNDED_SIZE : 0;
+                }
+                if (a == null) {
+                    return supportsFailureAtomicAdvance() ? UNBOUNDED_SIZE : -1;
+                }
+
+                return len == 0 ? 0 : UNBOUNDED_SIZE;
             }
 
             @Override
             boolean supportsFailureAtomicAdvance() {
-                return a != null;
+                return a != null || replay != null || (state != CYCLE_READING && CycleReplay.canSeek(src, iter, list != null && !list.isEmpty()));
+            }
+
+            @Override
+            int firstRoundPosition() {
+                return list == null ? 0 : list.size();
+            }
+
+            @Override
+            public void advanceWide(final BigInteger count) {
+                if (count.bitLength() < Long.SIZE) {
+                    advance(count.longValue());
+                    return;
+                }
+
+                BigInteger distance = count;
+                if (replay == null && a == null) {
+                    // A wide advance can be the first request to a directly seekable source.
+                    advance(Long.MAX_VALUE);
+                    distance = count.subtract(BigInteger.valueOf(Long.MAX_VALUE));
+                }
+                if (replay != null) {
+                    replay.count(distance, 0, true);
+                } else if (len > 0) {
+                    advance(distance.mod(BigInteger.valueOf(len)).longValue());
+                }
             }
 
             @Override
             public void advance(long n) {
+                if (replay != null) {
+                    replay.advance(n);
+                    return;
+                }
                 if (n <= 0) {
                     return;
                 }
 
-                if (!initialized) {
+                if (state != CYCLE_READY) {
                     init();
                 }
 
-                while (a == null && n > 0) {
-                    if (iter.hasNext()) {
-                        list.add(iter.next());
-                        n--;
-                    } else {
-                        a = list.toArray();
-                        list = null;
-                        iter = null;
-                        len = a.length;
-                        cursor = 0;
-                        break;
+                if (a == null && n > SCAN_CLOSED_CHECK_INTERVAL && startReplay()) {
+                    replay.advance(n);
+                    return;
+                }
+
+                if (a == null && n > 0) {
+                    state = CYCLE_READING;
+                    try {
+                        while (n > 0 && iter.hasNext()) {
+                            list.add(iter.next());
+                            n--;
+                        }
+                    } finally {
+                        state = CYCLE_READY;
+                    }
+
+                    if (n > 0) {
+                        finishFirstRound();
                     }
                 }
 
@@ -6298,23 +7632,56 @@ abstract class AbstractStream<T> extends Stream<T> {
                 }
             }
 
-            private void init() {
-                if (!initialized) {
-                    iter = src.iteratorEx();
-                    list = new ArrayList<>();
-                    // Mark initialized only after iteratorEx() succeeds so retries keep failing cleanly.
-                    initialized = true;
-                    src = null;
+            private boolean startReplay() {
+                state = CYCLE_READING;
+                try {
+                    replay = CycleReplay.unbounded(iter, list.isEmpty() ? null : list::get, list.size());
+                    if (replay == null) {
+                        return false;
+                    }
+                    iter = null;
+                    list = null;
+                    return true;
+                } finally {
+                    state = replay == null ? CYCLE_READY : CYCLE_REPLAY;
                 }
             }
 
-            // Sets src here, not in a field initializer: an initializer reading the captured parameter makes javac keep it
-            // in a synthetic val$source field, which "src = null" does not release (review 2026-11-26 nit I4g).
-            ObjIteratorEx<T> bind(final AbstractStream<T> s) {
-                src = s;
-                return this;
+            private void finishFirstRound() {
+                a = list.toArray();
+                list = null; // The immutable cycle snapshot now owns the cached values.
+                iter = null; // Never read again once a is set (review 2026-11-26 nit I4g).
+                len = a.length;
+                cursor = 0;
             }
-        }.bind(source);
+
+            private boolean sourceHasNext() {
+                state = CYCLE_READING;
+                try {
+                    return iter.hasNext();
+                } finally {
+                    state = CYCLE_READY;
+                }
+            }
+
+            private void init() {
+                if (state == CYCLE_READING) {
+                    throw new IllegalStateException("Recursive read while caching a cycle");
+                }
+
+                // A failed acquisition leaves the source available to a later attempt.
+                iter = src.iteratorForPipeline();
+                list = new ArrayList<>();
+                state = CYCLE_READY;
+                src = null;
+            }
+
+            InfiniteCycle(final AbstractStream<T> owner) {
+                src = owner;
+            }
+        }
+
+        return new InfiniteCycle(source);
     }
 
     @Override
@@ -6332,25 +7699,87 @@ abstract class AbstractStream<T> extends Stream<T> {
         return newStream(cycledIterator(this, rounds), false, null);
     }
 
-    // Review 2026-11-26 nit I4g: static with bind(..), as AbstractIntStream.cycledIterator(source, rounds): the source is
-    // cleared once its iterator is obtained, that iterator once the first round is cached, and the cached round once the
-    // last round is exhausted, so a held, exhausted iterator no longer reaches AbstractStream.this (and the upstream) or
-    // the elements.
+    // A step can span more than Long.MAX_VALUE underlying elements. A non-null size
+    // permits an exact advance up to that size without omitting observable callbacks.
+    interface WidePosition {
+        BigInteger wideSize();
+
+        void advanceWide(BigInteger count);
+    }
+
+    // A nested prefix can seek through an onLast or mapLast only while leaving at least
+    // one result for ordinary iteration. With reserveLast, the available size may cover
+    // just the current run of a concatenation. It is never a substitute for the total count.
+    interface PrefixPosition extends WidePosition {
+        // Return a selected input only if its unlimited replay permits arbitrary finite
+        // jumps here. Never unwrap a limit, a pending callback or an unresolved source.
+        default ObjIteratorEx<?> unboundedInput() {
+            return null;
+        }
+
+        BigInteger wideSize(boolean reserveLast);
+
+        void advanceKnown(BigInteger count, boolean reserveLast);
+
+        @Override
+        default BigInteger wideSize() {
+            return wideSize(false);
+        }
+
+        @Override
+        default void advanceWide(final BigInteger count) {
+            if (count.signum() > 0) {
+                advanceKnown(count, false);
+            }
+        }
+    }
+
+    abstract static class FiniteCycleIterator<E> extends CycleIterator<E> implements ExactArraySource, WidePosition {
+        @Override
+        public final BigInteger wideSize() {
+            return supportsFailureAtomicAdvance() ? wideRemainingForCount() : null;
+        }
+
+        @Override
+        boolean canCountWideCycle() {
+            return remainingForCount() >= 0;
+        }
+
+        @Override
+        long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip, final CycleWindow window) {
+            return window != null ? countCycleWindow(this, wideSkip, cap) : -1;
+        }
+    }
+
+    private static <T> long countFromFirst(final AbstractStream<T> owner, final ObjIteratorEx<T> input, final T first, final long rounds, final long skipped,
+            final long cap, final boolean prefix) {
+        final ObjIteratorEx<T> rest = ObjIteratorEx.of(Iterators.concat(ObjIterator.of(first), input));
+        return owner.countFreshCycle(rounds, skipped, cap, prefix, rest, -1, ObjIteratorEx::next);
+    }
+
+    // Binding after construction keeps the compiler from capturing the source in a second, final field.
     private static <T> ObjIteratorEx<T> cycledIterator(final AbstractStream<T> source, final long rounds) {
-        return new ObjIteratorEx<T>() { //NOSONAR
+        return new FiniteCycleIterator<T>() { //NOSONAR
             private AbstractStream<T> src; // set by bind(..)
-            private Iterator<T> iter = null;
+            private ObjIteratorEx<T> iter = null;
             private List<T> list = null;
             private Object[] a = null;
             private int len = 0;
-            private int cursor = -1;
+            // During the first round this counts emitted or skipped elements. A failed bulk read
+            // leaves the unconsumed suffix in list[cursor..size), ready for the next attempt.
+            // Re-wrapping the source on each failure kept old buffers and grew the call stack.
+            private int cursor;
             private long m = 0;
 
-            private boolean initialized = false;
+            private byte state = CYCLE_NEW;
+            private CycleReplay replay;
 
             @Override
             public boolean hasNext() {
-                if (!initialized) {
+                if (state != CYCLE_READY) {
+                    if (state == CYCLE_REPLAY) {
+                        return replay.hasNext();
+                    }
                     init();
                 }
 
@@ -6372,60 +7801,97 @@ abstract class AbstractStream<T> extends Stream<T> {
                     len = 0;
                     m = rounds;
                     return false;
-                } else if (iter.hasNext()) {
+                } else if (cursor < list.size() || sourceHasNext()) {
                     return true;
                 } else {
-                    final Object[] snapshot = list.toArray();
-                    list = null; // The immutable cycle snapshot now owns the cached values.
-                    iter = null; // Never read again once the first round is cached (review 2026-11-26 nit I4g).
-                    m++;
-
-                    if (m < rounds && snapshot.length > 0) {
-                        a = snapshot;
-                        len = snapshot.length;
-                        cursor = 0;
-                        return true;
-                    }
-
-                    // Nothing to replay (empty source): m == rounds keeps answering false.
-                    m = rounds;
-                    return false;
+                    return finishFirstRound();
                 }
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                if (!hasNext()) {
+                return len == 0 ? readFirstRound() : readCached();
+            }
+
+            private T readCached() {
+                if (cursor >= len) {
+                    cursor = 0;
+                    m++;
+                }
+
+                final T ret = (T) a[cursor++];
+
+                // Release the cached round on the final element of the last round (hasNext() would answer false
+                // from here on).
+                if (cursor >= len && rounds - m <= 1) {
+                    a = null;
+                    len = 0;
+                    m = rounds;
+                }
+
+                return ret;
+            }
+
+            private T readFirstRound() {
+                if (state != CYCLE_READY) {
+                    if (state == CYCLE_REPLAY) {
+                        return (T) replay.next();
+                    }
+                    init();
+                }
+
+                if (m >= rounds) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+                if (cursor < list.size()) {
+                    return list.get(cursor++);
+                }
+
+                // Keep one guard around both calls while the next position is undecided.
+                state = CYCLE_READING;
+                try {
+                    if (iter.hasNext()) {
+                        final T value = iter.next();
+                        list.add(value);
+                        cursor++;
+                        return value;
+                    }
+                } finally {
+                    state = CYCLE_READY;
+                }
+
+                if (!finishFirstRound()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (len > 0) {
-                    if (cursor >= len) {
-                        cursor = 0;
-                        m++;
-                    }
+                return readCached();
+            }
 
-                    final T ret = (T) a[cursor++];
+            // Once the source reports exhaustion, freeze the round without another hasNext() call.
+            // A bulk drain may have cached elements that still belong to the current round.
+            private boolean finishFirstRound() {
+                final Object[] snapshot = list.toArray();
+                list = null;
+                iter = null;
 
-                    // Release the cached round on the final element of the last round (hasNext() would answer false
-                    // from here on).
-                    if (cursor >= len && rounds - m <= 1) {
-                        a = null;
-                        len = 0;
-                        m = rounds;
-                    }
-
-                    return ret;
-                } else {
-                    final T e = iter.next();
-                    list.add(e);
-
-                    return e;
+                if (snapshot.length == 0) {
+                    m = rounds;
+                    return false;
                 }
+
+                a = snapshot;
+                len = snapshot.length;
+
+                if (cursor == len) {
+                    m++;
+                    cursor = 0;
+                }
+
+                return true;
             }
 
             private boolean ensureFirstRoundCached() {
-                if (!initialized) {
+                if (state != CYCLE_READY) {
                     init();
                 }
 
@@ -6434,51 +7900,16 @@ abstract class AbstractStream<T> extends Stream<T> {
                 }
 
                 if (a == null) {
-                    final int alreadyEmitted = list.size();
-
+                    state = CYCLE_READING;
                     try {
                         while (iter.hasNext()) {
                             list.add(iter.next());
                         }
-                    } catch (final Throwable e) { // NOSONAR
-                        // deep review 2026-11-30 G13 (as AbstractIntStream, G22): this bulk drain cached elements that were
-                        // never handed out. Without this, a retry (or a later next()/hasNext()) took list.size() as the
-                        // emitted count and dropped them from the first round only. Put them back in front of the source
-                        // and out of the cache, which is the state element-by-element traversal would have reached; no
-                        // cost on the per-element path.
-                        final int cached = list.size();
-
-                        if (cached > alreadyEmitted) {
-                            final List<T> unemitted = list.subList(alreadyEmitted, cached);
-                            iter = pendingThenSource(unemitted.toArray(), iter);
-                            unemitted.clear();
-                        }
-
-                        throw e;
+                    } finally {
+                        state = CYCLE_READY;
                     }
 
-                    final Object[] snapshot = list.toArray();
-                    list = null;
-                    iter = null;
-
-                    if (snapshot.length == 0) {
-                        m = rounds;
-                        return false;
-                    }
-
-                    if (alreadyEmitted < snapshot.length) {
-                        a = snapshot;
-                        len = snapshot.length;
-                        cursor = alreadyEmitted;
-                    } else {
-                        m++;
-                        if (m >= rounds) {
-                            return false;
-                        }
-                        a = snapshot;
-                        len = snapshot.length;
-                        cursor = 0;
-                    }
+                    return finishFirstRound();
                 } else if (cursor >= len) {
                     cursor = 0;
                     m++;
@@ -6493,17 +7924,113 @@ abstract class AbstractStream<T> extends Stream<T> {
             }
 
             @Override
+            long remainingForCount() {
+                if (replay != null) {
+                    return replay.remainingForCount();
+                }
+                if (a == null) {
+                    if (m >= rounds) {
+                        return 0;
+                    }
+                    if (state == CYCLE_READING) {
+                        return -1;
+                    }
+                    final ObjIteratorEx<?> input = src instanceof IteratorStream<?> source ? source.elements : iter;
+                    final int cached = list == null ? 0 : list.size();
+                    return knownCycleSize(cached == 0 ? input : IteratorStream.directPeriod(input, false), rounds, cached, cursor);
+                }
+
+                return boundedCycleSize(rounds - m, len, len - cursor);
+            }
+
+            @Override
+            BigInteger wideRemainingForCount() {
+                final long known = remainingForCount();
+                if (known >= 0 && known < Long.MAX_VALUE) {
+                    return null;
+                }
+                if (replay != null) {
+                    return replay.remaining();
+                }
+
+                if (a == null) {
+                    if (state != CYCLE_READY) {
+                        init();
+                    }
+                    // A direct range can itself exceed Long.MAX_VALUE. Include any cached prefix
+                    // in every round and subtract only the values actually delivered from it.
+                    final ObjIteratorEx<?> input = iter instanceof DirectSelection ? iter : compactPeriod();
+                    if (hasDirectPositions(input)) {
+                        return directSize(input).add(BigInteger.valueOf(list.size())).multiply(BigInteger.valueOf(rounds)).subtract(BigInteger.valueOf(cursor));
+                    }
+                    state = CYCLE_READING;
+                    try {
+                        if (input.supportsFailureAtomicAdvance()) {
+                            final long size = input.remainingForCount();
+                            if (size >= 0) {
+                                // A known, seekable period does not need a replay buffer just to count.
+                                final BigInteger wide = size == Long.MAX_VALUE ? input.wideRemainingForCount() : null;
+                                final BigInteger length = (wide == null ? BigInteger.valueOf(size) : wide).add(BigInteger.valueOf(list.size()));
+                                return length.multiply(BigInteger.valueOf(rounds)).subtract(BigInteger.valueOf(cursor));
+                            }
+                        }
+                    } finally {
+                        state = CYCLE_READY;
+                    }
+                    if (!ensureFirstRoundCached() || remainingForCount() < Long.MAX_VALUE) {
+                        return null;
+                    }
+                }
+
+                return BigInteger.valueOf(rounds - m).multiply(BigInteger.valueOf(len)).subtract(BigInteger.valueOf(cursor));
+            }
+
+            @Override
             boolean supportsFailureAtomicAdvance() {
-                return m >= rounds || a != null;
+                return m >= rounds || a != null || replay != null
+                        || (state != CYCLE_READING && CycleReplay.canSeek(src, iter, list != null && !list.isEmpty()));
+            }
+
+            @Override
+            int firstRoundPosition() {
+                return cursor;
+            }
+
+            @Override
+            public void advanceWide(BigInteger count) {
+                if (count.bitLength() < Long.SIZE) {
+                    advance(count.longValue());
+                    return;
+                }
+                if (replay == null && a == null) {
+                    // Complete the first period or switch a large range to compact replay.
+                    advance(Long.MAX_VALUE);
+                    count = count.subtract(BigInteger.valueOf(Long.MAX_VALUE));
+                }
+                if (replay != null) {
+                    replay.count(count, 0, true);
+                } else {
+                    final BigInteger[] position = count.add(BigInteger.valueOf(cursor)).divideAndRemainder(BigInteger.valueOf(len));
+                    m += position[0].longValueExact();
+                    cursor = position[1].intValue();
+                    if (m == rounds) {
+                        a = null;
+                        len = 0;
+                    }
+                }
             }
 
             @Override
             public void advance(long n) {
+                if (replay != null) {
+                    replay.advance(n);
+                    return;
+                }
                 if (n <= 0) {
                     return;
                 }
 
-                if (!initialized) {
+                if (state != CYCLE_READY) {
                     init();
                 }
 
@@ -6511,13 +8038,38 @@ abstract class AbstractStream<T> extends Stream<T> {
                     return;
                 }
 
-                while (a == null && n > 0) {
-                    if (iter.hasNext()) {
-                        list.add(iter.next());
-                        n--;
-                    } else {
-                        ensureFirstRoundCached();
-                        break;
+                if (a == null && n > SCAN_CLOSED_CHECK_INTERVAL) {
+                    final ObjIteratorEx<?> input = iter instanceof DirectSelection ? iter : compactPeriod();
+                    if (CycleReplay.large(input)) {
+                        replay = new CycleReplay(input, rounds, list.isEmpty() ? null : list::get, list.size(), cursor).through(iter);
+                        iter = null;
+                        list = null;
+                        state = CYCLE_REPLAY;
+                        replay.advance(n);
+                        return;
+                    }
+                }
+
+                if (a == null && cursor < list.size()) {
+                    final int buffered = (int) Math.min(n, list.size() - cursor);
+                    cursor += buffered;
+                    n -= buffered;
+                }
+
+                if (a == null && n > 0) {
+                    state = CYCLE_READING;
+                    try {
+                        while (n > 0 && iter.hasNext()) {
+                            list.add(iter.next());
+                            cursor++;
+                            n--;
+                        }
+                    } finally {
+                        state = CYCLE_READY;
+                    }
+
+                    if (n > 0) {
+                        finishFirstRound();
                     }
                 }
 
@@ -6556,16 +8108,206 @@ abstract class AbstractStream<T> extends Stream<T> {
             }
 
             @Override
-            long countForTerminal(final long skipped) {
+            protected long countForTerminal() {
+                return countForTerminal(0);
+            }
+
+            @Override
+            protected long tryCountCyclePrefix(final long skipped, final long limit) {
+                if (replay != null) {
+                    return replay.count(BigInteger.valueOf(skipped), limit, true);
+                }
+                if (state == CYCLE_NEW && !retained) {
+                    return countFresh(skipped, limit, true);
+                }
+                // Decline destructive fresh counting on retained/shared cursors so LimitIterator
+                // uses the replay-preserving count or CycleWindow path instead of setting m = rounds.
+                return super.tryCountCyclePrefix(skipped, limit);
+            }
+
+            @Override
+            long tryCountWithoutCaching(final long skipped, final long cap, final BigInteger wideSkip) {
+                // A retained cursor may be traversed by a different stream, whose close the
+                // original owner cannot observe. Let that caller walk any unknown first period.
+                if (state == CYCLE_NEW && retained && !knownRetainedPeriod(src)) {
+                    return -1;
+                }
+
+                return state == CYCLE_NEW && wideSkip == null ? countFresh(skipped, cap, false) : tryCountCycleRemainder(skipped, cap, wideSkip);
+            }
+
+            private long countFresh(final long skipped, final long cap, final boolean prefix) {
+                // A terminal count closes the stream on failure, so there is no replay
+                // to preserve. Iterator.count() below remains resumable even if a source read fails.
+                final AbstractStream<T> owner = src;
+                final ObjIteratorEx<T> input = owner.iteratorForPipeline();
+                src = null;
+                state = CYCLE_READY;
+                m = rounds;
+                final long known = input.remainingForCount();
+                final boolean large = prefix && skipped > Integer.MAX_VALUE - 8L - cap;
+                if (large) {
+                    replay = CycleReplay.forPrefix(input, rounds);
+                    if (replay != null) {
+                        state = CYCLE_REPLAY;
+                        return replay.count(BigInteger.valueOf(skipped), cap, true);
+                    }
+                }
+                if (known < 0 && IteratorStream.directPeriod(input, true) != null) {
+                    ObjIteratorEx<?> series = IteratorStream.directPeriod(input, false);
+                    int cached = 0;
+                    if (series == null) {
+                        if (!input.hasNext()) {
+                            return 0;
+                        }
+                        final T first = input.next();
+                        cached = 1;
+                        series = IteratorStream.directPeriod(input, false);
+                        if (series == null || owner.isClosed()) {
+                            // A close may stop the wrapped source or leave it readable. Resume the
+                            // original count including this row and its normal cancellation boundary.
+                            return countFromFirst(owner, input, first, rounds, skipped, cap, prefix);
+                        }
+                        if (large && CycleReplay.supported(series)) {
+                            replay = new CycleReplay(series, rounds, i -> first, 1, 0).through(input);
+                            state = CYCLE_REPLAY;
+                            return replay.count(BigInteger.valueOf(skipped), cap, true);
+                        }
+                    }
+                    return countAfterLargeSkip(series, rounds, cached, 0, BigInteger.valueOf(skipped), cap, prefix);
+                }
+                return owner.countFreshCycle(rounds, skipped, cap, prefix, input, known, ObjIteratorEx::next);
+            }
+
+            @Override
+            protected long countForTerminal(final long skipped, final long cap) {
+                final long result = state == CYCLE_NEW ? countFresh(skipped, cap, false) : tryCountCycleRemainder(skipped, cap, null);
+                if (result >= 0) {
+                    return result;
+                }
+
                 if (!ensureFirstRoundCached()) {
                     return 0;
                 }
                 advance(skipped);
-                return count();
+                if (cap == Long.MAX_VALUE) {
+                    return countCached();
+                }
+                final long total = Math.min(cap, remainingForCount());
+                a = null;
+                len = 0;
+                m = rounds;
+                return total;
+            }
+
+            @Override
+            boolean coversPrefixForCount(final long length) {
+                if (replay != null) {
+                    return replay.remainingForCount() >= length;
+                }
+                if (a == null) {
+                    final long known = remainingForCount();
+                    if (known >= 0) {
+                        // Answer in O(1) for any known DirectSelection cycle size (including length == 0
+                        // from preservesCallbacksOnCount()) without materializing the first round.
+                        return known >= length;
+                    }
+                }
+                // Snapshotting the first round also enables bulk counting when the range exceeds the source.
+                return ensureFirstRoundCached() && remainingForCount() >= length;
+            }
+
+            @Override
+            protected boolean preservesCallbacksOnCount() {
+                // Asking about callbacks must not force the replay cache before a skipLast count.
+                return true;
+            }
+
+            @Override
+            boolean canCountWideCycle() {
+                if (super.canCountWideCycle()) {
+                    return true;
+                }
+                if (state == CYCLE_READING) {
+                    return false;
+                }
+                final byte before = state;
+                state = CYCLE_READING;
+                try {
+                    final ObjIteratorEx<?> input = src instanceof IteratorStream<?> source ? source.elements : iter;
+                    return IteratorStream.directPeriod(input, true) != null;
+                } finally {
+                    state = before;
+                }
+            }
+
+            // Preserve the transformed value for a retry if the size check overflows.
+            private ObjIteratorEx<?> compactPeriod() {
+                state = CYCLE_READING;
+                try {
+                    ObjIteratorEx<?> series = IteratorStream.directPeriod(iter, false);
+                    if (series == null && IteratorStream.directPeriod(iter, true) != null && iter.hasNext()) {
+                        list.add(iter.next());
+                        series = IteratorStream.directPeriod(iter, false);
+                    }
+                    return series == null ? iter : series;
+                } finally {
+                    state = CYCLE_READY;
+                }
+            }
+
+            @Override
+            long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip, final CycleWindow window) {
+                if (replay != null) {
+                    return replay.count(wideSkip == null ? BigInteger.valueOf(skipped) : wideSkip, cap, window != null);
+                }
+                if (state != CYCLE_READY) {
+                    init();
+                }
+                final int cached = list == null ? 0 : list.size();
+                final ObjIteratorEx<?> input = iter == null || iter instanceof DirectSelection ? iter : compactPeriod();
+                if (window != null) {
+                    if (m >= rounds) {
+                        return 0;
+                    }
+                    if (list != null && list.size() != cached && window.owner() != null && window.owner().isClosed()) {
+                        // A close from the first mapper retires its in-flight row.
+                        cursor++;
+                        return 0;
+                    }
+                    if (a == null && !(input instanceof DirectSelection) && !sourceHasNext() && !finishFirstRound()) {
+                        return 0;
+                    }
+                    if (a != null || (retained ? new CycleWindow(null) : window).needsReplay(input, rounds, list.size(), cursor, wideSkip, cap)) {
+                        return countCycleWindow(this, wideSkip, cap);
+                    }
+                }
+                if (a != null || m >= rounds) {
+                    return -1;
+                }
+
+                // A size or capability check can itself initialize a lazy source.
+                state = CYCLE_READING;
+                try {
+                    final long total = tryCountFirstRound(input, rounds, list.size(), cursor, skipped, cap, wideSkip, window);
+                    if (total >= 0) {
+                        list = null;
+                        iter = null;
+                        m = rounds;
+                    }
+                    return total;
+                } finally {
+                    state = CYCLE_READY;
+                }
             }
 
             @Override
             public long count() {
+                final long result = tryCountCycleRemainder(0, Long.MAX_VALUE, null);
+                return result >= 0 ? result : countCached();
+            }
+
+            private long countCached() {
                 if (!ensureFirstRoundCached()) {
                     return 0L;
                 }
@@ -6579,47 +8321,27 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return total;
             }
 
-            // The number of elements left, as an array or list size, for toArray(), toArray(A[]) and toList(). Call only
-            // after ensureFirstRoundCached() returned true (the cached round is then not exhausted: cursor < len).
-            private int remainingSize() {
-                final int remInCurRound = len - cursor;
-                final long fullRoundsRemaining = rounds - m - 1;
-                final long totalLong;
-
-                try {
-                    totalLong = Math.addExact(remInCurRound, Math.multiplyExact(fullRoundsRemaining, (long) len));
-                } catch (final ArithmeticException e) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: the element count exceeds Long.MAX_VALUE", e);
+            private boolean prepareForArray() {
+                if (state != CYCLE_READY) {
+                    init();
                 }
 
-                if (totalLong > Integer.MAX_VALUE - 8) {
-                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + totalLong);
-                }
-
-                return (int) totalLong;
-            }
-
-            // Copies the rest of the current round and then the remaining whole rounds into dest[0, total). Nothing is
-            // consumed: the caller releases the cycle once the copy has succeeded.
-            private void copyRemainingTo(final Object[] dest, final int total) {
-                final int remInCurRound = len - cursor;
-
-                System.arraycopy(a, cursor, dest, 0, remInCurRound);
-                int pos = remInCurRound;
-
-                if (pos < total) {
-                    System.arraycopy(a, 0, dest, pos, len);
-                    final int patternStart = pos;
-                    int copied = len;
-                    pos += len;
-
-                    while (pos < total) {
-                        final int chunk = Math.min(copied, total - pos);
-                        System.arraycopy(dest, patternStart, dest, pos, chunk);
-                        pos += chunk;
-                        copied += chunk;
+                // Reject an impossible result before trying to cache billions of source elements.
+                // A failed size check leaves this iterator available for normal traversal.
+                if (a == null && m < rounds) {
+                    state = CYCLE_READING;
+                    try {
+                        checkFirstRoundSize(rounds, list.size(), cursor, iter.remainingForCount());
+                    } finally {
+                        state = CYCLE_READY;
                     }
                 }
+
+                return ensureFirstRoundCached();
+            }
+
+            private int remainingSize() {
+                return checkedCycleArraySize(len - cursor, rounds - m - 1, len);
             }
 
             private void releaseCycle() {
@@ -6630,43 +8352,53 @@ abstract class AbstractStream<T> extends Stream<T> {
 
             @Override
             public Object[] toArray() {
-                if (!ensureFirstRoundCached()) {
-                    return N.EMPTY_OBJECT_ARRAY;
+                return toArray(N.EMPTY_OBJECT_ARRAY);
+            }
+
+            @Override
+            public <A> A[] fillArray(final IntFunction<A[]> generator) {
+                if (replay != null) {
+                    final Object[] values = toArray();
+                    final A[] result = InternalUtil.generateArray(generator, values.length, null);
+                    System.arraycopy(values, 0, result, 0, values.length);
+                    return result;
+                }
+                if (!prepareForArray()) {
+                    return InternalUtil.generateArray(generator, 0, null);
                 }
 
+                final Object[] round = a;
+                final int start = cursor;
                 final int total = remainingSize();
-                final Object[] result = new Object[total];
-                copyRemainingTo(result, total);
+                // Preserve the terminal operation's order. The generator runs after the input is exhausted.
                 releaseCycle();
+
+                final A[] result = InternalUtil.generateArray(generator, total, null);
+                copyCycle(round, 0, start, round.length, result, total);
                 return result;
             }
 
-            // deep review 2026-11-30 G13 (as ArrayStream.cycled(rounds), G14): the remaining elements are written straight
-            // into the target (or its exactly sized replacement). This used to call toArray() and copy that Object[] into a
-            // second array of the same size - also for the empty Object[] that the terminal Stream.toArray() passes.
             @Override
             public <A> A[] toArray(final A[] target) {
                 N.requireNonNull(target, cs.a);
+                if (replay != null) {
+                    final int size = replay.arraySize();
+                    final A[] result = arrayTarget(target, size);
+                    replay.copyTo(result, size);
+                    return nullTerminate(result, size);
+                }
 
-                if (!ensureFirstRoundCached()) {
-                    if (target.length > 0) {
-                        target[0] = null;
-                    }
-
-                    return target;
+                if (!prepareForArray()) {
+                    return nullTerminate(target, 0);
                 }
 
                 final int total = remainingSize();
-                final A[] out = target.length >= total ? target : (A[]) N.newArray(target.getClass().getComponentType(), total);
+                final A[] out = arrayTarget(target, total);
 
-                copyRemainingTo(out, total);
-
-                if (out.length > total) {
-                    out[total] = null;
-                }
+                copyCycle(a, 0, cursor, len, out, total);
 
                 releaseCycle();
-                return out;
+                return nullTerminate(out, total);
             }
 
             // deep review 2026-11-30 G13 (as ArrayStream.cycled(rounds), G14): fills a presized list block by block instead
@@ -6676,7 +8408,14 @@ abstract class AbstractStream<T> extends Stream<T> {
             // temporary; an element-wise add loop was measured several times slower.
             @Override
             public List<T> toList() {
-                if (!ensureFirstRoundCached()) {
+                if (replay != null) {
+                    final ArrayList<T> result = new ArrayList<>(replay.arraySize());
+                    while (replay.hasNext()) {
+                        result.add((T) replay.next());
+                    }
+                    return result;
+                }
+                if (!prepareForArray()) {
                     return new ArrayList<>(0);
                 }
 
@@ -6724,14 +8463,25 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return result;
             }
 
-            private void init() {
-                if (!initialized) {
-                    iter = src.iteratorEx();
-                    list = new ArrayList<>();
-                    // Mark initialized only after iteratorEx() succeeds so retries keep failing cleanly.
-                    initialized = true;
-                    src = null;
+            private boolean sourceHasNext() {
+                state = CYCLE_READING;
+                try {
+                    return iter.hasNext();
+                } finally {
+                    state = CYCLE_READY;
                 }
+            }
+
+            private void init() {
+                if (state == CYCLE_READING) {
+                    throw new IllegalStateException("Recursive read while caching a cycle");
+                }
+
+                // A failed acquisition leaves the source available to a later attempt.
+                iter = src.iteratorForPipeline();
+                list = new ArrayList<>();
+                state = CYCLE_READY;
+                src = null;
             }
 
             // Sets src here, not in a field initializer: an initializer reading the captured parameter makes javac keep it
@@ -6741,33 +8491,6 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return this;
             }
         }.bind(source);
-    }
-
-    /**
-     * Returns an iterator over {@code pending} followed by the rest of {@code source}. Used by the
-     * {@code cycled(rounds)} iterator after a failed bulk drain of its first round, to hand back the elements
-     * that the drain had read from {@code source} but not yet emitted.
-     *
-     * @param <T> the element type
-     * @param pending the elements already read from {@code source} that have not been emitted
-     * @param source the source iterator, positioned after {@code pending}
-     * @return an iterator over {@code pending} and then the remaining elements of {@code source}
-     */
-    private static <T> Iterator<T> pendingThenSource(final Object[] pending, final Iterator<T> source) {
-        return new Iterator<>() {
-            private int idx = 0;
-
-            @Override
-            public boolean hasNext() {
-                return idx < pending.length || source.hasNext();
-            }
-
-            @SuppressWarnings("unchecked")
-            @Override
-            public T next() throws NoSuchElementException {
-                return idx < pending.length ? (T) pending[idx++] : source.next();
-            }
-        };
     }
 
     /**
@@ -6807,123 +8530,51 @@ abstract class AbstractStream<T> extends Stream<T> {
     public Stream<List<T>> rollup() throws IllegalStateException {
         assertNotClosed();
 
-        final ObjIteratorEx<List<T>> iter = new ObjIteratorEx<>() { //NOSONAR
-            private boolean initialized = false;
-            private boolean closed = false;
-            private List<T> elements;
-            private int toIndex = 0;
-            private int cursor = 0;
+        final RollupIterator<T> iter = new RollupIterator<>(this);
+        return newStream(iter, false, null, mergeCloseHandlers(iter, closeHandlers(), true));
+    }
 
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
+    private static final class RollupIterator<T> extends SnapshotListIterator<T> {
+        private AbstractStream<T> source;
+        private List<T> elements;
 
-                if (!initialized) {
-                    init();
-                }
+        RollupIterator(final AbstractStream<T> source) {
+            this.source = source;
+        }
 
-                return !closed && cursor < toIndex;
+        @Override
+        int load() {
+            final AbstractStream<T> input = source;
+            if (input == null) {
+                return 0;
             }
 
-            @Override
-            public List<T> next() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+            // Immutable prefix views share this single copy without aliasing the caller's array.
+            final List<T> snapshot = ImmutableList.wrap(Arrays.asList(input.toArrayWithoutClosing()));
+            source = null;
+            elements = snapshot;
+            return snapshot.size() + 1;
+        }
 
-                final List<T> current = elements;
-                final int idx = cursor;
-                if (closed || current == null || idx >= toIndex) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                cursor = idx + 1;
-                final List<T> ret = current.subList(0, idx);
-
-                if (cursor >= toIndex) {
-                    elements = null;
-                }
-
-                return ret;
+        @Override
+        List<T> read(final int index) {
+            final List<T> snapshot = elements;
+            if (closed) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
             }
 
-            @Override
-            public long count() {
-                if (closed) {
-                    return 0;
-                }
+            return snapshot.subList(0, index);
+        }
 
-                if (!initialized) {
-                    init();
-                }
-
-                if (closed) {
-                    return 0;
-                }
-
-                final long ret = toIndex - cursor;
-                cursor = toIndex;
-                elements = null;
-                return ret;
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0 || closed) {
-                    return;
-                }
-
-                if (!initialized) {
-                    init();
-                }
-
-                if (closed) {
-                    return;
-                }
-
-                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
-
-                if (cursor >= toIndex) {
-                    elements = null;
-                }
-            }
-
-            @Override
-            public void closeResource() {
-                closed = true;
-                toIndex = 0;
-                elements = null;
-            }
-
-            private void init() {
-                if (!initialized) {
-                    if (closed) {
-                        initialized = true;
-                        return;
-                    }
-
-                    // Snapshot in a single copy via toArrayWithoutClosing() and hand out immutable views of it;
-                    // keeps this stream open until the returned stream closes without a second full-array copy.
-                    final List<T> snapshot = ImmutableList.wrap(Arrays.asList(AbstractStream.this.toArrayWithoutClosing()));
-                    initialized = true;
-
-                    if (!closed) {
-                        elements = snapshot;
-                        toIndex = snapshot.size() + 1;
-                    }
-                }
-            }
-        };
-
-        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
+        @Override
+        void release() {
+            source = null;
+            elements = null;
+        }
     }
 
     @Override
     public Stream<T> buffered() throws IllegalStateException {
-        assertNotClosed();
-
         return buffered(DEFAULT_BUFFERED_SIZE_PER_ITERATOR);
     }
 
@@ -6935,112 +8586,262 @@ abstract class AbstractStream<T> extends Stream<T> {
         final BlockingQueue<T> queueToBuffer;
 
         try {
-            // bufferSize is a bound, not a size: ArrayBlockingQueue allocates its whole capacity up front, so a large
-            // bound (e.g. Integer.MAX_VALUE, "let the producer run far ahead") would cost gigabytes or fail with an
-            // OutOfMemoryError before a single element is read. Above MAX_ARRAY_BLOCKING_QUEUE_CAPACITY (65,536, the same
-            // threshold as Stream.newBoundedQueue(int) and Seq.buffered(int); deep review 2026-11-30, round 12, D7: it was
-            // MAX_BUFFERED_SIZE, 10,240) use a LinkedBlockingQueue: equally bounded and blocking, but it allocates only for
-            // elements actually buffered.
-            queueToBuffer = bufferSize <= MAX_ARRAY_BLOCKING_QUEUE_CAPACITY ? new ArrayBlockingQueue<>(bufferSize) : new LinkedBlockingQueue<>(bufferSize);
+            queueToBuffer = newBoundedQueue(bufferSize);
         } catch (final Throwable e) {
             // No stream owns this one yet: release it (and any file/JDBC handle behind it) before the failure propagates.
             closeAfterFailure(e);
             throw e;
         }
 
-        return buffered(queueToBuffer, true);
+        return bufferedStage(queueToBuffer, true);
     }
 
     @Override
     public Stream<T> buffered(final BlockingQueue<T> queueToBuffer) throws IllegalStateException, IllegalArgumentException {
-        return buffered(queueToBuffer, false);
-    }
-
-    private Stream<T> buffered(final BlockingQueue<T> queueToBuffer, final boolean ownsQueue) {
         assertNotClosed();
         checkArgNotNull(queueToBuffer, cs.queueToBuffer);
-        checkArgument(queueToBuffer.isEmpty(), "'queueToBuffer' must be empty");
+        final boolean empty;
+        try {
+            empty = queueToBuffer.isEmpty();
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        }
 
-        // Preserve isSorted() and comparator() on a single stage without the 3-stage flatMap wrapper.
-        final ObjIteratorEx<T> bufferedWrapper = new ObjIteratorEx<>() {
-            private volatile BufferedIterator<T> iter;
-            private volatile boolean closed = false;
-            // A private lock, not this iterator's monitor: a parallel stream built on this iterator holds that monitor while
-            // a worker waits in hasNext() for the source, so close() would wait for the source's next element (or forever).
-            private final Object lock = new Object();
+        checkArgument(empty, "'queueToBuffer' must be empty");
+        return bufferedStage(queueToBuffer, false);
+    }
 
-            private BufferedIterator<T> init() {
-                BufferedIterator<T> current = iter;
+    private Stream<T> bufferedStage(final BlockingQueue<T> queueToBuffer, final boolean ownsQueue) {
+        if (ownsQueue && this instanceof IteratorStream<T> input && hasSplitParts(input.elements)) {
+            final BufferedParts<T> parts = new BufferedParts<>(this, queueToBuffer);
+            return newStream(parts, isSorted(), comparator(), mergeCloseHandlers(parts, closeHandlers(), true));
+        }
 
-                if (current != null) {
-                    return current;
-                }
+        final BufferedStage<T> stage = new BufferedStage<>(this, queueToBuffer, ownsQueue);
+        return newStream(stage, isSorted(), comparator(), mergeCloseHandlers(stage, closeHandlers(), true));
+    }
 
-                synchronized (lock) {
-                    if (closed) {
-                        return BufferedIterator.empty();
-                    }
+    // A held closed stage must not pin the original queue, its backing array or a failed worker.
+    // Use constructor arguments rather than final captures that cannot be cleared.
+    private static class BufferedStage<T> extends ObjIteratorEx<T> implements LocalRunnable {
+        private final boolean ownsQueue;
+        private AbstractStream<T> source;
+        private BlockingQueue<T> initialQueue;
+        private volatile BufferedIterator<T> delegate;
+        private volatile boolean closed;
+        private boolean starting;
 
-                    current = iter;
+        BufferedStage(final AbstractStream<T> source, final BlockingQueue<T> queue, final boolean ownsQueue) {
+            this.source = source;
+            initialQueue = queue;
+            this.ownsQueue = ownsQueue;
+        }
 
-                    if (current == null) {
-                        //noinspection resource
-                        current = buffered(iteratorEx(), queueToBuffer, null, ownsQueue);
-                        iter = current;
-                    }
+        Iterator<T> producer(final ObjIteratorEx<T> input) {
+            return input;
+        }
 
-                    return current;
-                }
+        private BufferedIterator<T> getDelegate() {
+            final BufferedIterator<T> current = delegate;
+            if (current != null) {
+                return current;
             }
 
-            @Override
-            public boolean hasNext() {
+            final AbstractStream<T> owner = source;
+            final BlockingQueue<T> queue = initialQueue;
+            if (closed || owner == null || queue == null) {
+                return BufferedIterator.empty();
+            }
+            if (starting) {
+                throw new IllegalStateException("Recursive buffered stream initialization");
+            }
+
+            // One reader starts the task. Never hold a lock over queue or executor callbacks.
+            // A failed start is retryable. Publish before checking closed so either the reader
+            // or a concurrent close will release a late producer.
+            starting = true;
+            try {
+                final BufferedIterator<T> started = startBuffered(Arrays.<Iterator<? extends T>> asList(producer(owner.iteratorEx())), 1, queue, false, null,
+                        null, ownsQueue, () -> closed);
+                delegate = started;
+                initialQueue = null;
                 if (closed) {
-                    return false;
+                    delegate = null;
+                    started.closeResource();
+                    return BufferedIterator.empty();
                 }
+                return started;
+            } finally {
+                starting = false;
+            }
+        }
 
-                if (init().hasNext()) {
-                    return true;
-                }
-
-                // As in r148 (whose buffered elements came from a flatMap'ed inner stream that was closed once drained):
-                // release the buffer and close the source on exhaustion, so a caller that only iterates and never calls
-                // close() does not leak the source (files, JDBC resources). Closing again later is a no-op.
-                closeResource();
-                AbstractStream.this.close();
+        @Override
+        public boolean hasNext() {
+            final AbstractStream<T> owner = source;
+            if (closed || owner == null) {
                 return false;
             }
+            if (getDelegate().hasNext()) {
+                return !closed;
+            }
 
-            @Override
-            public T next() throws NoSuchElementException {
-                if (!hasNext()) {
+            // A caller consuming only through the iterator can exhaust the input without
+            // ever explicitly closing the pipeline.
+            closeResource();
+            owner.close();
+            return false;
+        }
+
+        @Override
+        public T next() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            return getDelegate().next();
+        }
+
+        @Override
+        public void closeResource() {
+            closed = true;
+            final BufferedIterator<T> current = delegate;
+            delegate = null;
+            initialQueue = null;
+            source = null;
+            if (current != null) {
+                current.closeResource();
+            }
+        }
+
+        @Override
+        public void run() {
+            closeResource();
+        }
+    }
+
+    // Only an internal split and an internal queue leave the children unobserved. A supplied
+    // queue or a user stage before buffering can retain a reference when the producer publishes it.
+    private static final class BufferedParts<E> extends HeldParts<E> {
+        private final BufferedStage<E> stage;
+        private int remaining;
+        private E reserved;
+
+        BufferedParts(final AbstractStream<E> source, final BlockingQueue<E> queue) {
+            stage = new BufferedStage<>(source, queue, true) {
+                @Override
+                Iterator<E> producer(final ObjIteratorEx<E> input) {
+                    return publishing(input);
+                }
+            };
+        }
+
+        private Iterator<E> publishing(final ObjIteratorEx<E> input) {
+            return new Iterator<>() {
+                private boolean started;
+
+                @Override
+                public boolean hasNext() {
+                    return !closed && input.hasNext();
+                }
+
+                @Override
+                public E next() {
+                    if (!started) {
+                        // Read the live position on the producer. The first queue offer publishes
+                        // this count to the consumer, which alone updates it thereafter.
+                        remaining = (int) input.remainingForCount();
+                        started = true;
+                    }
+
+                    final E value = input.next();
+                    final Stream<?> child = (Stream<?>) value;
+                    final boolean owned = ownsSplitParts(input);
+                    synchronized (BufferedParts.this) {
+                        if (!owned) {
+                            markObserved();
+                            return value;
+                        }
+                        if (!closed) {
+                            hold(child);
+                            return value;
+                        }
+                    }
+                    child.close();
+                    return value;
+                }
+            };
+        }
+
+        @Override
+        long remainingForCount() {
+            return hasNext() ? remaining : 0;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return !closed && (reserved != null || stage.hasNext());
+        }
+
+        @Override
+        public E next() {
+            final E saved = reserved;
+            final E value = saved == null ? stage.next() : saved;
+            synchronized (this) {
+                if (closed) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+                deliver(value);
+                reserved = null;
+                remaining--;
+            }
+            return value;
+        }
 
-                return init().next();
+        @Override
+        public void advance(final long distance) {
+            if (distance <= 0 || !hasNext()) {
+                return;
             }
 
-            @Override
-            public void closeResource() {
-                final BufferedIterator<T> toClose;
-
-                synchronized (lock) {
-                    closed = true;
-                    toClose = iter;
-                    iter = null;
-                }
-
-                if (toClose != null) {
-                    toClose.closeResource();
+            // An interrupted second poll must leave the first part available for a retry.
+            if (reserved == null) {
+                final E value = stage.next();
+                synchronized (this) {
+                    if (closed) {
+                        return;
+                    }
+                    reserved = value;
                 }
             }
-        };
 
-        // deep review 2026-11-27 G12: newStream(..), not a plain IteratorStream, so a parallel stream stays parallel with its
-        // settings, as ParallelArrayStream.buffered(int) (via ArrayStream.buffered(int)) already did; a parallel
-        // iterator-backed stream's buffered(n) and every buffered(queue) silently turned it sequential. The close order is
-        // unchanged: the buffer first, then this stream's handlers, then this stream itself.
-        return newStream(bufferedWrapper, isSorted(), comparator(), mergeCloseHandlers(bufferedWrapper::closeResource, closeHandlers(), true));
+            if (distance > 1 && remaining > 1 && stage.hasNext()) {
+                stage.next();
+                remaining--;
+            }
+            reserved = null;
+            remaining--;
+        }
+
+        @Override
+        public long count() {
+            long count = 0;
+            while (hasNext()) {
+                advance(1);
+                count++;
+            }
+            return count;
+        }
+
+        @Override
+        void detach() {
+            reserved = null;
+        }
+
+        @Override
+        void stop() {
+            stage.closeResource();
+        }
     }
 
     @Override
@@ -7064,7 +8865,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return this;
             }
 
-            s = Stream.of(c);
+            s = Stream.of(ObjIteratorEx.ofNonEmpty(c));
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -7079,7 +8880,6 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(optional, cs.optional);
 
-        // return append(op.stream());
         return optional.isEmpty() ? this : append(optional.orElseThrow());
     }
 
@@ -7102,7 +8902,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                 return this;
             }
 
-            s = Stream.of(c);
+            s = Stream.of(ObjIteratorEx.ofNonEmpty(c));
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -7117,7 +8917,6 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(optional, cs.optional);
 
-        // return prepend(op.stream());
         return optional.isEmpty() ? this : prepend(optional.orElseThrow());
     }
 
@@ -7137,7 +8936,9 @@ abstract class AbstractStream<T> extends Stream<T> {
             throw e;
         }
 
-        return Stream.merge(iteratorEx(), iterB, nextSelector).onClose(newCloseHandler(this));
+        // Collection merge and zip consume the cursor internally. Acquiring it here must
+        // preserve existing aliases without marking a private upstream cycle as retained.
+        return Stream.merge(iteratorForPipeline(), iterB, nextSelector).onClose(newCloseHandler(this));
     }
 
     @Override
@@ -7166,7 +8967,7 @@ abstract class AbstractStream<T> extends Stream<T> {
             throw e;
         }
 
-        return Stream.<T, T2, R> zip(iteratorEx(), iterB, zipFunction).onClose(newCloseHandler(this));
+        return Stream.<T, T2, R> zip(iteratorForPipeline(), iterB, zipFunction).onClose(newCloseHandler(this));
     }
 
     @Override
@@ -7185,7 +8986,7 @@ abstract class AbstractStream<T> extends Stream<T> {
             throw e;
         }
 
-        return Stream.<T, T2, R> zip(iteratorEx(), iterB, valueForNoneA, valueForNoneB, zipFunction).onClose(newCloseHandler(this));
+        return Stream.<T, T2, R> zip(iteratorForPipeline(), iterB, valueForNoneA, valueForNoneB, zipFunction).onClose(newCloseHandler(this));
     }
 
     @Override
@@ -7206,7 +9007,7 @@ abstract class AbstractStream<T> extends Stream<T> {
             throw e;
         }
 
-        return Stream.<T, T2, T3, R> zip(iteratorEx(), iterB, iterC, zipFunction).onClose(newCloseHandler(this));
+        return Stream.<T, T2, T3, R> zip(iteratorForPipeline(), iterB, iterC, zipFunction).onClose(newCloseHandler(this));
     }
 
     @Override
@@ -7227,7 +9028,8 @@ abstract class AbstractStream<T> extends Stream<T> {
             throw e;
         }
 
-        return Stream.<T, T2, T3, R> zip(iteratorEx(), iterB, iterC, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction).onClose(newCloseHandler(this));
+        return Stream.<T, T2, T3, R> zip(iteratorForPipeline(), iterB, iterC, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction)
+                .onClose(newCloseHandler(this));
     }
 
     @Override
@@ -7276,8 +9078,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         return Stream.zip(this, b, c, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction);
     }
 
-    @SuppressWarnings("rawtypes")
-    private static final Function TO_LINE_OF_STRING = N::stringOf;
+    private static final Function<Object, String> TO_LINE_OF_STRING = N::stringOf;
 
     @Override
     public Stream<T> onEachSave(final File output) throws IllegalStateException {
@@ -7291,146 +9092,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(toLine, cs.toLine);
-
-        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
-            private final Iterator<T> iter = iteratorEx();
-            // A private lock, not this iterator's monitor: a parallel stream built on this iterator holds that monitor while
-            // a worker waits in hasNext() for the source, so close() would wait for the source's next element (or forever).
-            private final Object lock = new Object();
-            private Writer writer = null;
-            private BufferedWriter bw = null;
-            private volatile boolean initialized = false; // written last by init()
-            // Set by closeResource(): an iterator obtained before close() reports no further elements instead of
-            // pulling another source element and failing on the released writer.
-            private volatile boolean closed = false;
-            private long cnt = 0;
-
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                if (!initialized) {
-                    synchronized (lock) {
-                        if (closed) {
-                            return false;
-                        }
-
-                        if (!initialized) {
-                            // Create/truncate the file as soon as traversal starts - even if the stream turns out to be
-                            // empty - like persist(File) does, so an empty run does not leave a previous run's output behind.
-                            init();
-                        }
-                    }
-                }
-
-                // Outside the monitor: the upstream read may block until a close handler runs, and close() needs the monitor.
-                // Re-check: a concurrent close() may be what let the upstream read return.
-                return iter.hasNext() && !closed;
-            }
-
-            @Override
-            public T next() {
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                // Open (create/truncate) the file before pulling, as hasNext() does: a direct next() on an empty stream
-                // must not leave a previous run's content behind.
-                if (!initialized) {
-                    synchronized (lock) {
-                        if (closed) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (!initialized) {
-                            init();
-                        }
-                    }
-                }
-
-                // Pulled outside the monitor (see hasNext()).
-                final T next = iter.next();
-
-                // The file was opened above, so only stop early when the stream was closed meanwhile (volatile read).
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                // Formatted outside the monitor: the callback may block, and close() needs the monitor.
-                final String line = toLine.apply(next);
-
-                synchronized (lock) {
-                    if (closed) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    try {
-                        bw.write(line == null ? Strings.NULL : line);
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                        if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                            bw.flush();
-                        }
-                    } catch (final IOException e) {
-                        throw toRuntimeException(e);
-                    }
-                }
-
-                return next;
-            }
-
-            /**
-             * @throws UncheckedIOException if flushing buffered output fails.
-             */
-            @Override
-            public void closeResource() throws UncheckedIOException {
-                synchronized (lock) {
-                    closed = true;
-
-                    if (writer != null) {
-                        Throwable primaryFailure = null;
-
-                        try {
-                            if (bw != null) {
-                                flushAndRecycle(bw, true, null);
-                            }
-                        } catch (final IOException e) {
-                            primaryFailure = new UncheckedIOException(e);
-                            throw (UncheckedIOException) primaryFailure;
-                        } catch (final Throwable e) {
-                            primaryFailure = e;
-                            throw e;
-                        } finally {
-                            final Writer toClose = writer;
-                            writer = null;
-                            bw = null;
-
-                            if (primaryFailure != null) {
-                                closeAfterFailure(toClose, primaryFailure);
-                            } else {
-                                IOUtil.close(toClose);
-                            }
-                        }
-                    }
-                }
-            }
-
-            private void init() {
-                // Mark initialized only once the file is open: after a failed open (e.g. the output is a directory) a
-                // later hasNext()/next() retries - and fails again with the same descriptive exception - instead of
-                // writing to a null writer.
-                if (writer == null) {
-                    writer = IOUtil.newFileWriter(output);
-                }
-
-                bw = Objectory.createBufferedWriter(writer);
-                initialized = true;
-            }
-        };
-
-        return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
+        return saveLines(new LineSavingIterator<>(iteratorEx(), toLine, null, output));
     }
 
     @Override
@@ -7438,108 +9100,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(toLine, cs.toLine);
-
-        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
-            private final Iterator<T> iter = iteratorEx();
-            // A private lock, not this iterator's monitor: a parallel stream built on this iterator holds that monitor while
-            // a worker waits in hasNext() for the source, so close() would wait for the source's next element (or forever).
-            private final Object lock = new Object();
-            private BufferedWriter bw = null;
-            private volatile boolean initialized = false; // written last by init()
-            // Set by closeResource(): an iterator obtained before close() reports no further elements instead of
-            // pulling another source element and failing on the released writer.
-            private volatile boolean closed = false;
-            private long cnt = 0;
-
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                // Outside the monitor: the upstream read may block until a close handler runs, and close() needs the monitor.
-                // Re-check: a concurrent close() may be what let the upstream read return.
-                return iter.hasNext() && !closed;
-            }
-
-            @Override
-            public T next() {
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                // Pulled outside the monitor (see hasNext()).
-                final T next = iter.next();
-
-                // Wrap and validate the output (a null output is rejected here) before the formatter runs, as r145 did.
-                if (!initialized) {
-                    synchronized (lock) {
-                        if (closed) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (!initialized) {
-                            init();
-                        }
-                    }
-                }
-
-                // Stop early when the stream was closed meanwhile (volatile read), as the File overload does.
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                // Formatted outside the monitor: the callback may block, and close() needs the monitor.
-                final String line = toLine.apply(next);
-
-                synchronized (lock) {
-                    if (closed) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    try {
-                        bw.write(line == null ? Strings.NULL : line);
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                        if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                            bw.flush();
-                        }
-                    } catch (final IOException e) {
-                        throw toRuntimeException(e);
-                    }
-                }
-
-                return next;
-            }
-
-            /**
-             * @throws UncheckedIOException if flushing buffered output fails.
-             */
-            @Override
-            public void closeResource() throws UncheckedIOException {
-                synchronized (lock) {
-                    closed = true;
-
-                    if (bw != null) {
-                        final BufferedWriter toFlush = bw;
-                        bw = null;
-
-                        try {
-                            flushAndRecycle(toFlush, true, null);
-                        } catch (final IOException e) {
-                            throw new UncheckedIOException(e);
-                        }
-                    }
-                }
-            }
-
-            private void init() {
-                bw = Objectory.createBufferedWriter(output);
-                initialized = true;
-            }
-        };
-
-        return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
+        return saveLines(new LineSavingIterator<>(iteratorEx(), toLine, output));
     }
 
     @Override
@@ -7547,110 +9108,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(toLine, cs.toLine);
-
-        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
-            private final Iterator<T> iter = iteratorEx();
-            // A private lock, not this iterator's monitor: a parallel stream built on this iterator holds that monitor while
-            // a worker waits in hasNext() for the source, so close() would wait for the source's next element (or forever).
-            private final Object lock = new Object();
-            private Writer bw = null;
-            private boolean isBufferedWriter = false;
-            private volatile boolean initialized = false; // written last by init()
-            // Set by closeResource(): an iterator obtained before close() reports no further elements instead of
-            // pulling another source element and failing on the released writer.
-            private volatile boolean closed = false;
-            private long cnt = 0;
-
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                // Outside the monitor: the upstream read may block until a close handler runs, and close() needs the monitor.
-                // Re-check: a concurrent close() may be what let the upstream read return.
-                return iter.hasNext() && !closed;
-            }
-
-            @Override
-            public T next() {
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                // Pulled outside the monitor (see hasNext()).
-                final T next = iter.next();
-
-                // Wrap and validate the output (a null output is rejected here) before the formatter runs, as r145 did.
-                if (!initialized) {
-                    synchronized (lock) {
-                        if (closed) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (!initialized) {
-                            init();
-                        }
-                    }
-                }
-
-                // Stop early when the stream was closed meanwhile (volatile read), as the File overload does.
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                // Formatted outside the monitor: the callback may block, and close() needs the monitor.
-                final String line = toLine.apply(next);
-
-                synchronized (lock) {
-                    if (closed) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    try {
-                        bw.write(line == null ? Strings.NULL : line);
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                        if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                            bw.flush();
-                        }
-                    } catch (final IOException e) {
-                        throw toRuntimeException(e);
-                    }
-                }
-
-                return next;
-            }
-
-            /**
-             * @throws UncheckedIOException if flushing buffered output fails.
-             */
-            @Override
-            public void closeResource() throws UncheckedIOException {
-                synchronized (lock) {
-                    closed = true;
-
-                    if (bw != null) {
-                        final Writer toFlush = bw;
-                        bw = null;
-
-                        try {
-                            flushAndRecycle(toFlush, !isBufferedWriter, null);
-                        } catch (final IOException e) {
-                            throw new UncheckedIOException(e);
-                        }
-                    }
-                }
-            }
-
-            private void init() {
-                isBufferedWriter = output instanceof java.io.BufferedWriter;
-                bw = isBufferedWriter ? output : Objectory.createBufferedWriter(output);
-                initialized = true;
-            }
-        };
-
-        return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
+        return saveLines(new LineSavingIterator<>(iteratorEx(), toLine, null, output));
     }
 
     @Override
@@ -7659,146 +9117,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(write, cs.write);
-
-        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
-            private final Iterator<T> iter = iteratorEx();
-            // A private lock, not this iterator's monitor: a parallel stream built on this iterator holds that monitor while
-            // a worker waits in hasNext() for the source, so close() would wait for the source's next element (or forever).
-            private final Object lock = new Object();
-            private Writer writer = null;
-            private BufferedWriter bw = null;
-            private volatile boolean initialized = false; // written last by init()
-            // Set by closeResource(): an iterator obtained before close() reports no further elements instead of
-            // pulling another source element and failing on the released writer.
-            private volatile boolean closed = false;
-            private long cnt = 0;
-
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
-
-                if (!initialized) {
-                    synchronized (lock) {
-                        if (closed) {
-                            return false;
-                        }
-
-                        if (!initialized) {
-                            // Create/truncate the file as soon as traversal starts - even if the stream turns out to be
-                            // empty - like persist(File) does, so an empty run does not leave a previous run's output behind.
-                            init();
-                        }
-                    }
-                }
-
-                // Outside the monitor: the upstream read may block until a close handler runs, and close() needs the monitor.
-                // Re-check: a concurrent close() may be what let the upstream read return.
-                return iter.hasNext() && !closed;
-            }
-
-            @Override
-            public T next() {
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                // Open (create/truncate) the file before pulling, as hasNext() does: a direct next() on an empty stream
-                // must not leave a previous run's content behind.
-                if (!initialized) {
-                    synchronized (lock) {
-                        if (closed) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (!initialized) {
-                            init();
-                        }
-                    }
-                }
-
-                // Pulled outside the monitor (see hasNext()).
-                final T next = iter.next();
-
-                synchronized (lock) {
-                    if (closed) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    try {
-                        write.accept(next, bw);
-
-                        // The callback closed this stream (same thread, reentrant lock) and released bw. It has already
-                        // written the element, so return it - as an element hasNext() reported before close() is returned
-                        // elsewhere - and skip only the line separator.
-                        if (closed) {
-                            return next;
-                        }
-
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                        if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                            bw.flush();
-                        }
-                    } catch (final IOException e) {
-                        throw toRuntimeException(e);
-                    }
-                }
-
-                return next;
-            }
-
-            /**
-             * @throws UncheckedIOException if flushing buffered output fails.
-             */
-            @Override
-            public void closeResource() throws UncheckedIOException {
-                synchronized (lock) {
-                    closed = true;
-
-                    if (writer != null) {
-                        Throwable primaryFailure = null;
-
-                        try {
-                            if (bw != null) {
-                                flushAndRecycle(bw, true, null);
-                            }
-                        } catch (final IOException e) {
-                            primaryFailure = new UncheckedIOException(e);
-                            throw (UncheckedIOException) primaryFailure;
-                        } catch (final Throwable e) {
-                            primaryFailure = e;
-                            throw e;
-                        } finally {
-                            final Writer toClose = writer;
-                            writer = null;
-                            bw = null;
-
-                            if (primaryFailure != null) {
-                                closeAfterFailure(toClose, primaryFailure);
-                            } else {
-                                IOUtil.close(toClose);
-                            }
-                        }
-                    }
-                }
-            }
-
-            private void init() {
-                // Mark initialized only once the file is open: after a failed open (e.g. the output is a directory) a
-                // later hasNext()/next() retries - and fails again with the same descriptive exception - instead of
-                // writing to a null writer.
-                if (writer == null) {
-                    writer = IOUtil.newFileWriter(output);
-                }
-
-                bw = Objectory.createBufferedWriter(writer);
-                initialized = true;
-            }
-        };
-
-        return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
+        return saveLines(new LineSavingIterator<>(iteratorEx(), null, write, output));
     }
 
     @Override
@@ -7807,101 +9126,179 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(write, cs.write);
+        return saveLines(new LineSavingIterator<>(iteratorEx(), null, write, output));
+    }
 
-        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
-            private final Iterator<T> iter = iteratorEx();
-            // A private lock, not this iterator's monitor: a parallel stream built on this iterator holds that monitor while
-            // a worker waits in hasNext() for the source, so close() would wait for the source's next element (or forever).
-            private final Object lock = new Object();
-            private Writer bw = null;
-            private boolean isBufferedWriter = false;
-            private volatile boolean initialized = false; // written last by init()
-            // Set by closeResource(): an iterator obtained before close() reports no further elements instead of
-            // pulling another source element and failing on the released writer.
-            private volatile boolean closed = false;
-            private long cnt = 0;
+    private Stream<T> saveLines(final LineSavingIterator<T> iter) {
+        return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter.closeRow, closeHandlers(), true));
+    }
 
-            @Override
-            public boolean hasNext() {
-                if (closed) {
-                    return false;
-                }
+    // Writer callbacks can close this stage, just as a JDBC setter can close the stream in the
+    // middle of a row. Use the same close gate so a pooled writer stays valid through the callback.
+    private static final class LineSavingIterator<E> extends ObjIteratorEx<E> {
+        private final JdbcRowClose closeRow = new JdbcRowClose(this::releaseResources);
+        private final OutputBatch batch = new OutputBatch();
+        private final boolean fileTarget;
+        private final boolean byteTarget;
+        private Iterator<E> source;
+        private Function<? super E, String> toLine;
+        private Throwables.BiConsumer<? super E, Writer, IOException> write;
+        private File file;
+        private OutputStream bytes;
+        private Writer output;
+        private BufferedWriter writer;
+        private boolean opening;
+        private boolean recycle;
 
-                // Outside the monitor: the upstream read may block until a close handler runs, and close() needs the monitor.
-                // Re-check: a concurrent close() may be what let the upstream read return.
-                return iter.hasNext() && !closed;
+        LineSavingIterator(final Iterator<E> source, final Function<? super E, String> toLine,
+                final Throwables.BiConsumer<? super E, Writer, IOException> write, final File file) {
+            this.source = source;
+            this.toLine = toLine;
+            this.write = write;
+            this.file = file;
+            fileTarget = true;
+            byteTarget = false;
+        }
+
+        LineSavingIterator(final Iterator<E> source, final Function<? super E, String> toLine,
+                final Throwables.BiConsumer<? super E, Writer, IOException> write, final Writer output) {
+            this.source = source;
+            this.toLine = toLine;
+            this.write = write;
+            this.output = output;
+            fileTarget = false;
+            byteTarget = false;
+        }
+
+        LineSavingIterator(final Iterator<E> source, final Function<? super E, String> toLine, final OutputStream output) {
+            this.source = source;
+            this.toLine = toLine;
+            bytes = output;
+            fileTarget = false;
+            byteTarget = true;
+        }
+
+        @Override
+        public boolean hasNext() {
+            final Iterator<E> input = source;
+            if (closeRow.isClosed() || input == null || (fileTarget && writer == null && !open())) {
+                return false;
             }
 
-            @Override
-            public T next() {
-                if (closed) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            // An upstream read may block until its own close handler runs.
+            return input.hasNext() && !closeRow.isClosed();
+        }
+
+        @Override
+        public E next() {
+            final Iterator<E> input = source;
+            final Function<? super E, String> formatter = toLine;
+            if (closeRow.isClosed() || input == null || (fileTarget && writer == null && !open())) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            // File traversal creates or truncates even an empty output. Caller-owned destinations
+            // are validated only on the first element, before its formatter runs.
+            final E value = input.next();
+            if (closeRow.isClosed() || (writer == null && !open())) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            // Formatters, like the source itself, may wait for a close handler.
+            final String line = formatter == null ? null : formatter.apply(value);
+            closeRow.begin();
+            Throwable failure = null;
+            try {
+                // A manual iterator can resume with more rows after a failed periodic flush.
+                batch.flushFailed = false;
+                if (formatter == null) {
+                    write.accept(value, writer);
+                } else {
+                    writer.write(line == null ? Strings.NULL : line);
                 }
 
-                // Pulled outside the monitor (see hasNext()).
-                final T next = iter.next();
+                if (!closeRow.closedByOwner()) {
+                    writer.write(IOUtil.LINE_SEPARATOR_UNIX);
+                    batch.rowWritten(writer);
+                }
+            } catch (final IOException e) {
+                final RuntimeException wrapped = toRuntimeException(e);
+                failure = wrapped;
+                throw wrapped;
+            } catch (final Throwable e) {
+                failure = e;
+                throw e;
+            } finally {
+                closeRow.end(failure);
+            }
 
-                synchronized (lock) {
-                    if (closed) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
+            return value;
+        }
 
-                    if (!initialized) {
-                        init();
-                    }
+        private boolean open() {
+            checkSelection(opening);
+            if (!closeRow.tryBegin()) {
+                return false;
+            }
 
+            opening = true;
+            Throwable failure = null;
+            try {
+                // An open failure is retryable. Keep a file writer that opened successfully if
+                // obtaining its buffer fails, so retry or close still owns that file handle.
+                if (fileTarget && output == null) {
+                    output = IOUtil.newFileWriter(file);
+                    file = null;
+                }
+
+                writer = byteTarget ? Objectory.createBufferedWriter(InternalUtil.checkedOutput(bytes))
+                        : Objectory.createBufferedWriter(InternalUtil.checkedOutput(output));
+                recycle = writer != output;
+                bytes = null;
+                if (!fileTarget) {
+                    output = null;
+                }
+            } catch (final Throwable e) {
+                failure = e;
+                throw e;
+            } finally {
+                opening = false;
+                closeRow.end(failure);
+            }
+
+            return !closeRow.isClosed();
+        }
+
+        @Override
+        public void closeResource() {
+            closeRow.run();
+        }
+
+        private void releaseResources() {
+            final BufferedWriter buffered = writer;
+            final Writer owned = fileTarget ? output : null;
+            writer = null;
+            output = null;
+            bytes = null;
+            file = null;
+            source = null;
+            toLine = null;
+            write = null;
+
+            // Only file destinations belong to this stage. Keep a failed flush primary if closing
+            // the file also fails, and never recycle an existing writer supplied by the caller.
+            try (owned) {
+                if (buffered != null) {
                     try {
-                        write.accept(next, bw);
-
-                        // The callback closed this stream (same thread, reentrant lock) and released bw. It has already
-                        // written the element, so return it - as an element hasNext() reported before close() is returned
-                        // elsewhere - and skip only the line separator.
-                        if (closed) {
-                            return next;
-                        }
-
-                        bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                        if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                            bw.flush();
-                        }
+                        batch.finish(buffered, recycle, null);
                     } catch (final IOException e) {
-                        throw toRuntimeException(e);
+                        throw new UncheckedIOException(e);
                     }
                 }
-
-                return next;
+            } catch (final IOException e) {
+                throw new UncheckedIOException(e);
             }
-
-            /**
-             * @throws UncheckedIOException if flushing buffered output fails.
-             */
-            @Override
-            public void closeResource() throws UncheckedIOException {
-                synchronized (lock) {
-                    closed = true;
-
-                    if (bw != null) {
-                        final Writer toFlush = bw;
-                        bw = null;
-
-                        try {
-                            flushAndRecycle(toFlush, !isBufferedWriter, null);
-                        } catch (final IOException e) {
-                            throw new UncheckedIOException(e);
-                        }
-                    }
-                }
-            }
-
-            private void init() {
-                isBufferedWriter = output instanceof java.io.BufferedWriter;
-                bw = isBufferedWriter ? output : Objectory.createBufferedWriter(output);
-                initialized = true;
-            }
-        };
-
-        return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
+        }
     }
 
     /**
@@ -8214,31 +9611,18 @@ abstract class AbstractStream<T> extends Stream<T> {
 
     @Override
     public long persist(final File output) throws IllegalStateException, IllegalArgumentException, UncheckedIOException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(output, cs.output);
-
-        return persist(TO_LINE_OF_STRING, output);
+        return persist(null, null, TO_LINE_OF_STRING, output);
     }
 
     @Override
     public long persist(final String header, final String tail, final File output)
             throws IllegalStateException, IllegalArgumentException, UncheckedIOException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(output, cs.output);
-
         return persist(header, tail, TO_LINE_OF_STRING, output);
     }
 
     @Override
     public long persist(final Function<? super T, String> toLine, final File output)
             throws IllegalStateException, IllegalArgumentException, UncheckedIOException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(toLine, cs.toLine);
-        checkArgNotNull(output, cs.output);
-
         return persist(null, null, toLine, output);
     }
 
@@ -8249,37 +9633,12 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(toLine, cs.toLine);
         checkArgNotNull(output, cs.output);
-
-        Writer writer = null;
-
-        try {
-            writer = IOUtil.newFileWriter(output);
-            return persist(header, tail, toLine, writer);
-        } catch (final Throwable e) {
-            // Opening the file can fail before the Writer overload owns (and closes) this stream, and flushing/closing
-            // the writer can fail as well: neither close failure may replace the primary failure.
-            final Writer toClose = writer;
-            writer = null; // closed here, not again in the finally below
-            closeAfterFailure(toClose, e);
-            throw e;
-        } finally {
-            try {
-                IOUtil.close(writer);
-            } finally {
-                close();
-            }
-        }
+        return persistFile(output, writer -> persistLines(header, tail, toLine, null, writer));
     }
 
     @Override
     public long persist(final Function<? super T, String> toLine, final OutputStream output)
             throws IllegalStateException, IllegalArgumentException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(toLine, cs.toLine);
-        checkArgNotNull(output, cs.output);
-
-        // deep review 2026-11-30 G13: delegates like the File and Writer overloads; this was a copy of the overload below.
         return persist(null, null, toLine, output);
     }
 
@@ -8290,38 +9649,11 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(toLine, cs.toLine);
         checkArgNotNull(output, cs.output);
-
-        BufferedWriter bw = null;
-
-        try {
-            bw = Objectory.createBufferedWriter(output);
-            return persist(header, tail, toLine, bw);
-        } catch (final Throwable e) {
-            // The writer is still flushed and recycled, but that must not replace the primary failure either.
-            final BufferedWriter toRecycle = bw;
-            bw = null; // recycled here, not again in the finally below
-            recycleAfterFailure(toRecycle, e);
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            try {
-                if (bw != null) {
-                    Objectory.recycle(bw);
-                }
-            } finally {
-                close();
-            }
-        }
-
+        return persistBuffered(output, Objectory::createBufferedWriter, writer -> persistLines(header, tail, toLine, null, writer));
     }
 
     @Override
     public long persist(final Function<? super T, String> toLine, final Writer output) throws IllegalStateException, IllegalArgumentException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(toLine, cs.toLine);
-        checkArgNotNull(output, cs.output);
-
         return persist(null, null, toLine, output);
     }
 
@@ -8332,60 +9664,12 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(toLine, cs.toLine);
         checkArgNotNull(output, cs.output);
-
-        try {
-            final boolean isBufferedWriter = IOUtil.isBufferedWriter(output);
-            final Writer bw = isBufferedWriter ? output : Objectory.createBufferedWriter(output); //NOSONAR
-            long cnt = 0;
-            Throwable primaryFailure = null;
-
-            try {
-                @SuppressWarnings("resource")
-                final Iterator<T> iter = iteratorEx();
-
-                if (header != null) {
-                    bw.write(header);
-                    bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                }
-
-                while (iter.hasNext()) {
-                    final String line = toLine.apply(iter.next());
-                    bw.write(line == null ? Strings.NULL : line);
-                    bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-
-                    if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                        bw.flush();
-                    }
-                }
-
-                if (tail != null) {
-                    bw.write(tail);
-                    bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                }
-            } catch (final Throwable e) {
-                primaryFailure = e;
-                throw e;
-            } finally {
-                flushAndRecycle(bw, !isBufferedWriter, primaryFailure);
-            }
-
-            return cnt;
-        } catch (final Throwable e) {
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            close();
-        }
+        return persistLines(header, tail, toLine, null, output);
     }
 
     @Override
     public long persist(final Throwables.BiConsumer<? super T, Writer, IOException> write, final File output)
             throws IllegalStateException, IllegalArgumentException, UncheckedIOException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(write, cs.write);
-        checkArgNotNull(output, cs.output);
-
         return persist(null, null, write, output);
     }
 
@@ -8396,17 +9680,36 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         checkArgNotNull(write, cs.write);
         checkArgNotNull(output, cs.output);
+        return persistFile(output, writer -> persistLines(header, tail, null, write, writer));
+    }
 
+    @Override
+    public long persist(final Throwables.BiConsumer<? super T, Writer, IOException> write, final Writer output)
+            throws IllegalStateException, IllegalArgumentException, IOException {
+        return persist(null, null, write, output);
+    }
+
+    @Override
+    public long persist(final String header, final String tail, final Throwables.BiConsumer<? super T, Writer, IOException> write, final Writer output)
+            throws IllegalStateException, IllegalArgumentException, IOException {
+        assertNotClosed();
+
+        checkArgNotNull(write, cs.write);
+        checkArgNotNull(output, cs.output);
+        return persistLines(header, tail, null, write, output);
+    }
+
+    // All file terminals own their writer. Open failures must close the stream, and an additional
+    // close failure must be suppressed on the original write or traversal failure.
+    private long persistFile(final File output, final Throwables.ToLongFunction<Writer, IOException> sink) throws IOException {
         Writer writer = null;
 
         try {
             writer = IOUtil.newFileWriter(output);
-            return persist(header, tail, write, writer);
+            return sink.applyAsLong(writer);
         } catch (final Throwable e) {
-            // Opening the file can fail before the Writer overload owns (and closes) this stream, and flushing/closing
-            // the writer can fail as well: neither close failure may replace the primary failure.
             final Writer toClose = writer;
-            writer = null; // closed here, not again in the finally below
+            writer = null;
             closeAfterFailure(toClose, e);
             throw e;
         } finally {
@@ -8418,29 +9721,37 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
     }
 
-    @Override
-    public long persist(final Throwables.BiConsumer<? super T, Writer, IOException> write, final Writer output)
-            throws IllegalStateException, IllegalArgumentException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(write, cs.write);
-        checkArgNotNull(output, cs.output);
-
-        return persist(null, null, write, output);
-    }
-
-    @Override
-    public long persist(final String header, final String tail, final Throwables.BiConsumer<? super T, Writer, IOException> write, final Writer output)
-            throws IllegalStateException, IllegalArgumentException, IOException {
-        assertNotClosed();
-
-        checkArgNotNull(write, cs.write);
-        checkArgNotNull(output, cs.output);
+    // The caller owns the byte stream. The sink flushes the wrapper and this method returns
+    // it to its pool even on failure, without closing the destination.
+    private long persistBuffered(final OutputStream output, final Function<OutputStream, ? extends BufferedWriter> wrap,
+            final Throwables.ToLongFunction<Writer, IOException> sink) throws IOException {
+        BufferedWriter writer = null;
 
         try {
-            final boolean isBufferedWriter = IOUtil.isBufferedWriter(output);
-            final Writer bw = isBufferedWriter ? output : Objectory.createBufferedWriter(output); //NOSONAR
-            long cnt = 0;
+            writer = wrap.apply(InternalUtil.checkedOutput(output));
+            return sink.applyAsLong(writer);
+        } catch (final Throwable e) {
+            final BufferedWriter toRecycle = writer;
+            writer = null;
+            recycleAfterFailure(toRecycle, e);
+            closeAfterFailure(e);
+            throw e;
+        } finally {
+            try {
+                if (writer != null) {
+                    Objectory.recycle(writer);
+                }
+            } finally {
+                close();
+            }
+        }
+    }
+
+    private long persistLines(final String header, final String tail, final Function<? super T, String> toLine,
+            final Throwables.BiConsumer<? super T, Writer, IOException> write, final Writer output) throws IOException {
+        try {
+            final BufferedWriter bw = Objectory.createBufferedWriter(InternalUtil.checkedOutput(output));
+            final OutputBatch batch = new OutputBatch();
             Throwable primaryFailure = null;
 
             try {
@@ -8453,27 +9764,29 @@ abstract class AbstractStream<T> extends Stream<T> {
                 }
 
                 while (iter.hasNext()) {
-                    write.accept(iter.next(), bw);
+                    if (write != null) {
+                        write.accept(iter.next(), bw);
+                    } else {
+                        final String line = toLine.apply(iter.next());
+                        bw.write(line == null ? Strings.NULL : line);
+                    }
                     bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
-                    if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                        bw.flush();
-                    }
+                    batch.rowWritten(bw);
                 }
 
                 if (tail != null) {
                     bw.write(tail);
                     bw.write(IOUtil.LINE_SEPARATOR_UNIX);
                 }
-
             } catch (final Throwable e) {
                 primaryFailure = e;
                 throw e;
             } finally {
-                flushAndRecycle(bw, !isBufferedWriter, primaryFailure);
+                batch.finish(bw, bw != output, primaryFailure);
             }
 
-            return cnt;
+            return batch.count;
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -8519,12 +9832,14 @@ abstract class AbstractStream<T> extends Stream<T> {
                         if (batchIntervalInMillis > 0) {
                             final long batchDoneAt = System.nanoTime();
 
-                            if (iter.hasNext()) {
-                                final long remainingMillis = batchIntervalInMillis - (System.nanoTime() - batchDoneAt) / 1_000_000L;
+                            if (!iter.hasNext()) {
+                                break; // The final full batch already probed the source to its end.
+                            }
 
-                                if (remainingMillis > 0) {
-                                    N.sleepUninterruptibly(remainingMillis);
-                                }
+                            final long remainingMillis = batchIntervalInMillis - (System.nanoTime() - batchDoneAt) / 1_000_000L;
+
+                            if (remainingMillis > 0) {
+                                N.sleepUninterruptibly(remainingMillis);
                             }
                         }
                     }
@@ -8547,9 +9862,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                     statement.clearBatch();
                 } catch (final Throwable e2) {
                     // A JDBC driver may reuse its failure instance when clearing the failed batch.
-                    if (e != e2) {
-                        e.addSuppressed(e2);
-                    }
+                    addSuppressedIfDistinct(e, e2);
                 }
             }
 
@@ -8633,55 +9946,15 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(output, cs.output);
-
-        Writer writer = null;
-
-        try {
-            writer = IOUtil.newFileWriter(output);
-            return persistToCsv(writer);
-        } catch (final Throwable e) {
-            // Opening the file can fail before the Writer overload owns (and closes) this stream, and flushing/closing
-            // the writer can fail as well: neither close failure may replace the primary failure.
-            final Writer toClose = writer;
-            writer = null; // closed here, not again in the finally below
-            closeAfterFailure(toClose, e);
-            throw e;
-        } finally {
-            try {
-                IOUtil.close(writer);
-            } finally {
-                close();
-            }
-        }
+        return persistFile(output, writer -> persistCsvRows(null, writer));
     }
 
     @Override
     public long persistToCsv(final Collection<String> headers, final File output)
             throws IllegalStateException, IllegalArgumentException, UncheckedIOException, IOException {
         assertNotClosed();
-
-        checkArgNotEmpty(headers, cs.csvHeaders);
-        checkArgNotNull(output, cs.output);
-
-        Writer writer = null;
-
-        try {
-            writer = IOUtil.newFileWriter(output);
-            return persistToCsv(headers, writer);
-        } catch (final Throwable e) {
-            // Opening the file can fail before the Writer overload owns (and closes) this stream, and flushing/closing
-            // the writer can fail as well: neither close failure may replace the primary failure.
-            final Writer toClose = writer;
-            writer = null; // closed here, not again in the finally below
-            closeAfterFailure(toClose, e);
-            throw e;
-        } finally {
-            try {
-                IOUtil.close(writer);
-            } finally {
-                close();
-            }
-        }
+        final List<Object> snapshot = snapshotCsvHeaders(headers, output);
+        return persistFile(output, writer -> persistCsvRows(snapshot, writer));
     }
 
     @Override
@@ -8689,91 +9962,63 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(output, cs.output);
-
-        BufferedCsvWriter bw = null;
-
-        try {
-            bw = Objectory.createBufferedCsvWriter(output);
-            return persistToCsv(bw);
-        } catch (final Throwable e) {
-            // The writer is still flushed and recycled, but that must not replace the primary failure either.
-            final BufferedCsvWriter toRecycle = bw;
-            bw = null; // recycled here, not again in the finally below
-            recycleAfterFailure(toRecycle, e);
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            try {
-                if (bw != null) {
-                    Objectory.recycle(bw);
-                }
-            } finally {
-                close();
-            }
-        }
+        return persistBuffered(output, Objectory::createBufferedCsvWriter, writer -> persistCsvRows(null, writer));
     }
 
     @Override
     public long persistToCsv(final Collection<String> headers, final OutputStream output) throws IllegalStateException, IllegalArgumentException, IOException {
         assertNotClosed();
-
-        checkArgNotEmpty(headers, cs.csvHeaders);
-        checkArgNotNull(output, cs.output);
-
-        BufferedCsvWriter bw = null;
-
-        try {
-            bw = Objectory.createBufferedCsvWriter(output);
-            return persistToCsv(headers, bw);
-        } catch (final Throwable e) {
-            // The writer is still flushed and recycled, but that must not replace the primary failure either.
-            final BufferedCsvWriter toRecycle = bw;
-            bw = null; // recycled here, not again in the finally below
-            recycleAfterFailure(toRecycle, e);
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            try {
-                if (bw != null) {
-                    Objectory.recycle(bw);
-                }
-            } finally {
-                close();
-            }
-        }
+        final List<Object> snapshot = snapshotCsvHeaders(headers, output);
+        return persistBuffered(output, Objectory::createBufferedCsvWriter, writer -> persistCsvRows(snapshot, writer));
     }
 
     @Override
     public long persistToCsv(final Writer output) throws IllegalStateException, IllegalArgumentException, IOException {
         assertNotClosed();
-
-        return persistToCsv(null, output, true);
+        checkArgNotNull(output, cs.output);
+        return persistCsvRows(null, output);
     }
 
     @Override
     public long persistToCsv(final Collection<String> csvHeaders, final Writer output) throws IllegalStateException, IllegalArgumentException, IOException {
         assertNotClosed();
-
-        return persistToCsv(csvHeaders, output, false);
+        return persistCsvRows(snapshotCsvHeaders(csvHeaders, output), output);
     }
 
-    private long persistToCsv(final Collection<String> csvHeaders, final Writer output, final boolean canCsvHeadersBeEmpty)
-            throws IllegalStateException, IllegalArgumentException, IOException {
-        assertNotClosed();
-
-        if (!canCsvHeadersBeEmpty) {
-            checkArgNotEmpty(csvHeaders, cs.csvHeaders);
-        }
-
+    private List<Object> snapshotCsvHeaders(final Collection<String> headers, final Object output) {
+        checkArgNotEmpty(headers, cs.csvHeaders);
         checkArgNotNull(output, cs.output);
 
+        // Even a nonempty collection can fail while being copied. Finish reading the caller's
+        // headers before opening a file for writing, which would truncate an existing export.
         try {
-            final List<Object> headers = N.newArrayList(csvHeaders);
+            final List<Object> snapshot = new ArrayList<>(headers);
+            N.checkArgNotEmpty(snapshot, cs.csvHeaders);
+            return snapshot;
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        }
+    }
+
+    private static void writeCsvHeaders(final BufferedCsvWriter writer, final List<Object> headers) throws IOException {
+        for (int i = 0, size = headers.size(); i < size; i++) {
+            if (i > 0) {
+                writer.write(SK._COMMA);
+            }
+
+            CsvUtil.writeField(writer, null, headers.get(i));
+        }
+    }
+
+    private long persistCsvRows(final List<Object> csvHeaders, final Writer output) throws IOException {
+        try {
+            final List<Object> headers = csvHeaders == null ? new ArrayList<>() : csvHeaders;
             final boolean isBufferedWriter = output instanceof BufferedCsvWriter;
-            final BufferedCsvWriter bw = isBufferedWriter ? (BufferedCsvWriter) output : Objectory.createBufferedCsvWriter(output);
+            final BufferedCsvWriter bw = isBufferedWriter ? (BufferedCsvWriter) output : Objectory.createBufferedCsvWriter(InternalUtil.checkedOutput(output));
 
             final char separator = SK._COMMA;
-            long cnt = 0;
+            final OutputBatch batch = new OutputBatch();
             T next = null;
             Class<?> cls = null;
             Throwable primaryFailure = null;
@@ -8783,7 +10028,6 @@ abstract class AbstractStream<T> extends Stream<T> {
                 final Iterator<T> iter = iteratorEx();
 
                 if (iter.hasNext()) {
-                    cnt++;
                     next = iter.next();
 
                     if (next == null) {
@@ -8813,13 +10057,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                             }
                         }
 
-                        for (int i = 0; i < headSize; i++) {
-                            if (i > 0) {
-                                bw.write(separator);
-                            }
-
-                            CsvUtil.writeField(bw, null, headers.get(i));
-                        }
+                        writeCsvHeaders(bw, headers);
 
                         bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
@@ -8833,6 +10071,8 @@ abstract class AbstractStream<T> extends Stream<T> {
                             CsvUtil.writeField(bw, propInfo.jsonXmlType, propInfo.getPropValue(next));
                         }
 
+                        batch.rowWritten(bw);
+
                         // A later row may be of another bean class (e.g. sibling subclasses in a Stream<Animal>), so the
                         // header properties are resolved per row class - each row is read through its own class's
                         // accessors - and a row is rejected only if its class lacks a header property.
@@ -8842,7 +10082,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                         PropInfo[] rowPropInfos = propInfos;
 
                         while (iter.hasNext()) {
-                            next = checkCsvRowType(iter.next(), Object.class, cnt + 1);
+                            next = checkCsvRowType(iter.next(), Object.class, batch.count + 1);
 
                             if (next.getClass() != rowCls) {
                                 rowCls = next.getClass();
@@ -8855,7 +10095,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                                 rowPropInfos = propInfosByClass.get(rowCls);
 
                                 if (rowPropInfos == null) {
-                                    rowPropInfos = getCsvBeanRowPropInfos(rowCls, headers, firstCls, cnt + 1);
+                                    rowPropInfos = getCsvBeanRowPropInfos(rowCls, headers, firstCls, batch.count + 1);
                                     propInfosByClass.put(rowCls, rowPropInfos);
                                 }
                             }
@@ -8872,9 +10112,7 @@ abstract class AbstractStream<T> extends Stream<T> {
                                 CsvUtil.writeField(bw, propInfo.jsonXmlType, propInfo.getPropValue(next));
                             }
 
-                            if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                                bw.flush();
-                            }
+                            batch.rowWritten(bw);
                         }
                     } else if (next instanceof Map) {
                         Map<Object, Object> row = (Map<Object, Object>) next;
@@ -8885,13 +10123,7 @@ abstract class AbstractStream<T> extends Stream<T> {
 
                         final int headSize = headers.size();
 
-                        for (int i = 0; i < headSize; i++) {
-                            if (i > 0) {
-                                bw.write(separator);
-                            }
-
-                            CsvUtil.writeField(bw, null, headers.get(i));
-                        }
+                        writeCsvHeaders(bw, headers);
 
                         bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
@@ -8903,8 +10135,10 @@ abstract class AbstractStream<T> extends Stream<T> {
                             CsvUtil.writeField(bw, null, row.get(headers.get(i)));
                         }
 
+                        batch.rowWritten(bw);
+
                         while (iter.hasNext()) {
-                            row = (Map<Object, Object>) checkCsvRowType(iter.next(), Map.class, cnt + 1);
+                            row = (Map<Object, Object>) checkCsvRowType(iter.next(), Map.class, batch.count + 1);
 
                             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
@@ -8916,23 +10150,15 @@ abstract class AbstractStream<T> extends Stream<T> {
                                 CsvUtil.writeField(bw, null, row.get(headers.get(i)));
                             }
 
-                            if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                                bw.flush();
-                            }
+                            batch.rowWritten(bw);
                         }
                     } else if (N.notEmpty(headers) && next instanceof Collection) {
                         final int headSize = headers.size();
                         Collection<Object> row = (Collection<Object>) next;
 
-                        checkCsvRowSize(row.size(), headSize, cnt);
+                        checkCsvRowSize(row.size(), headSize, 1);
 
-                        for (int i = 0; i < headSize; i++) {
-                            if (i > 0) {
-                                bw.write(separator);
-                            }
-
-                            CsvUtil.writeField(bw, null, headers.get(i));
-                        }
+                        writeCsvHeaders(bw, headers);
 
                         bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
@@ -8946,9 +10172,11 @@ abstract class AbstractStream<T> extends Stream<T> {
                             CsvUtil.writeField(bw, null, rowIter.next());
                         }
 
+                        batch.rowWritten(bw);
+
                         while (iter.hasNext()) {
-                            row = (Collection<Object>) checkCsvRowType(iter.next(), Collection.class, cnt + 1);
-                            checkCsvRowSize(row.size(), headSize, cnt + 1);
+                            row = (Collection<Object>) checkCsvRowType(iter.next(), Collection.class, batch.count + 1);
+                            checkCsvRowSize(row.size(), headSize, batch.count + 1);
                             rowIter = row.iterator();
 
                             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
@@ -8961,21 +10189,13 @@ abstract class AbstractStream<T> extends Stream<T> {
                                 CsvUtil.writeField(bw, null, rowIter.next());
                             }
 
-                            if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                                bw.flush();
-                            }
+                            batch.rowWritten(bw);
                         }
                     } else if (N.notEmpty(headers) && next instanceof Object[] row) {
                         final int headSize = headers.size();
-                        checkCsvRowSize(row.length, headSize, cnt);
+                        checkCsvRowSize(row.length, headSize, 1);
 
-                        for (int i = 0; i < headSize; i++) {
-                            if (i > 0) {
-                                bw.write(separator);
-                            }
-
-                            CsvUtil.writeField(bw, null, headers.get(i));
-                        }
+                        writeCsvHeaders(bw, headers);
 
                         bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
@@ -8987,9 +10207,11 @@ abstract class AbstractStream<T> extends Stream<T> {
                             CsvUtil.writeField(bw, null, row[i]);
                         }
 
+                        batch.rowWritten(bw);
+
                         while (iter.hasNext()) {
-                            row = (Object[]) checkCsvRowType(iter.next(), Object[].class, cnt + 1);
-                            checkCsvRowSize(row.length, headSize, cnt + 1);
+                            row = (Object[]) checkCsvRowType(iter.next(), Object[].class, batch.count + 1);
+                            checkCsvRowSize(row.length, headSize, batch.count + 1);
 
                             bw.write(IOUtil.LINE_SEPARATOR_UNIX);
 
@@ -9001,33 +10223,23 @@ abstract class AbstractStream<T> extends Stream<T> {
                                 CsvUtil.writeField(bw, null, row[i]);
                             }
 
-                            if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                                bw.flush();
-                            }
+                            batch.rowWritten(bw);
                         }
                     } else {
                         throw new IllegalArgumentException(
                                 cls + " is not supported for CSV format. Use bean/Map rows, or Collection/Object[] rows with explicit headers");
                     }
                 } else if (N.notEmpty(headers)) {
-                    final int headSize = headers.size();
-
-                    for (int i = 0; i < headSize; i++) {
-                        if (i > 0) {
-                            bw.write(separator);
-                        }
-
-                        CsvUtil.writeField(bw, null, headers.get(i));
-                    }
+                    writeCsvHeaders(bw, headers);
                 }
             } catch (final Throwable e) {
                 primaryFailure = e;
                 throw e;
             } finally {
-                flushAndRecycle(bw, !isBufferedWriter, primaryFailure);
+                batch.finish(bw, !isBufferedWriter, primaryFailure);
             }
 
-            return cnt;
+            return batch.count;
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -9113,26 +10325,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(output, cs.output);
-
-        Writer writer = null;
-
-        try {
-            writer = IOUtil.newFileWriter(output);
-            return persistToJson(writer);
-        } catch (final Throwable e) {
-            // Opening the file can fail before the Writer overload owns (and closes) this stream, and flushing/closing
-            // the writer can fail as well: neither close failure may replace the primary failure.
-            final Writer toClose = writer;
-            writer = null; // closed here, not again in the finally below
-            closeAfterFailure(toClose, e);
-            throw e;
-        } finally {
-            try {
-                IOUtil.close(writer);
-            } finally {
-                close();
-            }
-        }
+        return persistFile(output, this::persistToJson);
     }
 
     @Override
@@ -9140,28 +10333,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         assertNotClosed();
 
         checkArgNotNull(output, cs.output);
-
-        BufferedJsonWriter bw = null;
-
-        try {
-            bw = Objectory.createBufferedJsonWriter(output);
-            return persistToJson(bw);
-        } catch (final Throwable e) {
-            // The writer is still flushed and recycled, but that must not replace the primary failure either.
-            final BufferedJsonWriter toRecycle = bw;
-            bw = null; // recycled here, not again in the finally below
-            recycleAfterFailure(toRecycle, e);
-            closeAfterFailure(e);
-            throw e;
-        } finally {
-            try {
-                if (bw != null) {
-                    Objectory.recycle(bw);
-                }
-            } finally {
-                close();
-            }
-        }
+        return persistBuffered(output, Objectory::createBufferedJsonWriter, this::persistToJson);
     }
 
     @Override
@@ -9172,9 +10344,10 @@ abstract class AbstractStream<T> extends Stream<T> {
 
         try {
             final boolean isBufferedWriter = output instanceof BufferedJsonWriter;
-            final BufferedJsonWriter bw = isBufferedWriter ? (BufferedJsonWriter) output : Objectory.createBufferedJsonWriter(output); // NOSONAR
+            final BufferedJsonWriter bw = isBufferedWriter ? (BufferedJsonWriter) output
+                    : Objectory.createBufferedJsonWriter(InternalUtil.checkedOutput(output));
 
-            long cnt = 0;
+            final OutputBatch batch = new OutputBatch();
             Throwable primaryFailure = null;
 
             try {
@@ -9184,16 +10357,16 @@ abstract class AbstractStream<T> extends Stream<T> {
                 bw.write("[");
 
                 while (iter.hasNext()) {
-                    if (cnt > 0) {
+                    if (batch.count > 0) {
                         bw.write(SK._COMMA);
                     }
 
                     bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                    writeJsonArrayElement(bw, iter.next());
+                    // A nested value must be quoted as part of this array and must not flush a
+                    // complete document after every structured element.
+                    ParserUtil.writeJsonValue(bw, iter.next(), null);
 
-                    if (++cnt % BATCH_SIZE_FOR_FLUSH == 0) {
-                        bw.flush();
-                    }
+                    batch.rowWritten(bw);
                 }
 
                 bw.write(IOUtil.LINE_SEPARATOR_UNIX);
@@ -9202,10 +10375,10 @@ abstract class AbstractStream<T> extends Stream<T> {
                 primaryFailure = e;
                 throw e;
             } finally {
-                flushAndRecycle(bw, !isBufferedWriter, primaryFailure);
+                batch.finish(bw, !isBufferedWriter, primaryFailure);
             }
 
-            return cnt;
+            return batch.count;
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -9214,50 +10387,43 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
     }
 
-    /**
-     * Final flush (and, for a writer created by the terminal itself, recycle) of the {@code persist*(..., Writer)}
-     * terminals. It also runs after a failure of the write loop, so that the lines written before the failure still
-     * reach the target, but then a flush or recycle failure must not replace the primary failure (for example the
-     * {@code toLine} mapper's exception): it is added to {@code primaryFailure} as a suppressed exception instead, as
-     * {@code closeAfterFailure} does for a failing close handler.
-     *
-     * @param writer the writer to flush
-     * @param recycle whether {@code writer} was created by the terminal and must be returned to the {@code Objectory} pool
-     * @param primaryFailure the failure of the write loop, or {@code null} if it completed normally
-     * @throws IOException if {@code primaryFailure} is {@code null} and flushing fails
-     */
-    private static void flushAndRecycle(final Writer writer, final boolean recycle, final Throwable primaryFailure) throws IOException {
-        if (primaryFailure == null) {
-            try {
-                writer.flush();
-            } catch (final Throwable flushFailure) {
-                // A failed flush leaves the unwritten characters buffered, so the recycle retries the write and usually
-                // fails again: its UncheckedIOException must not replace the IOException of the flush itself.
-                if (recycle) {
-                    recycleAfterFailure((BufferedWriter) writer, flushFailure);
-                }
+    // A failed flush may already have exposed data to the destination. Never repeat that
+    // flush during cleanup. A mapper or traversal failure still leaves pending rows to flush.
+    private static final class OutputBatch {
+        private long count;
+        private boolean flushFailed;
 
-                throw flushFailure;
+        void rowWritten(final BufferedWriter writer) throws IOException {
+            if (++count % BATCH_SIZE_FOR_FLUSH == 0) {
+                flushFailed = true;
+                writer.flush();
+                flushFailed = false;
+            }
+        }
+
+        void finish(final BufferedWriter writer, final boolean recycle, final Throwable primaryFailure) throws IOException {
+            if (!flushFailed) {
+                try {
+                    writer.flush();
+                } catch (final Throwable flushFailure) {
+                    if (primaryFailure == null) {
+                        if (recycle) {
+                            recycleAfterFailure(writer, flushFailure);
+                        }
+
+                        throw flushFailure;
+                    }
+
+                    addSuppressedIfDistinct(primaryFailure, flushFailure);
+                }
             }
 
             if (recycle) {
-                Objectory.recycle((BufferedWriter) writer);
-            }
-
-            return;
-        }
-
-        try {
-            writer.flush();
-        } catch (final Throwable flushFailure) { // NOSONAR
-            addSuppressedTo(primaryFailure, flushFailure);
-        }
-
-        if (recycle) {
-            try {
-                Objectory.recycle((BufferedWriter) writer);
-            } catch (final Throwable recycleFailure) { // NOSONAR
-                addSuppressedTo(primaryFailure, recycleFailure);
+                if (primaryFailure == null) {
+                    Objectory.recycle(writer);
+                } else {
+                    recycleAfterFailure(writer, primaryFailure);
+                }
             }
         }
     }
@@ -9267,66 +10433,13 @@ abstract class AbstractStream<T> extends Stream<T> {
             try {
                 Objectory.recycle(writer);
             } catch (final Throwable recycleFailure) { // NOSONAR
-                addSuppressedTo(primaryFailure, recycleFailure);
-            }
-        }
-    }
-
-    private static void addSuppressedTo(final Throwable primaryFailure, final Throwable secondaryFailure) {
-        if (secondaryFailure != primaryFailure) {
-            primaryFailure.addSuppressed(secondaryFailure);
-        }
-    }
-
-    /** Default configuration for writing one element in JSON value position. */
-    private static final JsonSerConfig JSON_ELEMENT_SER_CONFIG = JsonSerConfig.create();
-
-    /**
-     * Writes one element in JSON <i>value</i> position, i.e. as it would appear inside a JSON array.
-     *
-     * <p>This cannot use {@code N.toJson(Object, Writer)}: that is the <i>root document</i> entry point,
-     * and its root-scalar shortcut deliberately writes a {@code String}, {@code Character} or date
-     * unquoted and unescaped, and a {@code null} as nothing at all. That contract is correct for a root
-     * value but produces unparseable text inside the {@code [...]} array written here - a quote or a
-     * comma in an element would corrupt the document and a {@code null} element would disappear.
-     * Routing scalars through {@link Type#serializeTo} applies the same quoting and escaping the JSON
-     * serializer uses for a nested value, so the result matches
-     * {@code N.toJson(aCollectionOfTheSameElements)} exactly.
-     *
-     * @param bw the writer to write to
-     * @param element the element to write; may be {@code null}
-     * @throws IOException if writing the JSON representation of {@code element} to {@code bw} fails
-     */
-    private static void writeJsonArrayElement(final BufferedJsonWriter bw, final Object element) throws IOException {
-        if (element == null) {
-            bw.write("null");
-            return;
-        }
-
-        @SuppressWarnings("unchecked")
-        final Type<Object> type = (Type<Object>) N.typeOf(element.getClass());
-
-        if (type.isSerializable()) {
-            type.serializeTo(bw, element, JSON_ELEMENT_SER_CONFIG);
-        } else {
-            // Beans, Maps, Collections and arrays are already written correctly by the parser;
-            // unwrap IOException from UncheckedIOException so persistToJson propagates the declared IOException.
-            try {
-                N.toJson(element, bw);
-            } catch (final UncheckedIOException e) {
-                if (e.getCause() instanceof IOException ioe) {
-                    throw ioe;
-                }
-
-                throw e;
+                addSuppressedIfDistinct(primaryFailure, recycleFailure);
             }
         }
     }
 
     @Override
     public <U> Stream<Pair<T, U>> crossJoin(final Collection<? extends U> b) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
         return crossJoin(b, Fn.pair());
     }
 
@@ -9338,7 +10451,8 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(b, cs.b);
         checkArgNotNull(function, cs.function);
 
-        return flatMapInEncounterOrder(t -> Stream.of(b).map(u -> function.apply(t, u)));
+        // The right side is replayable. A single match cursor per left row avoids a source and map pipeline for every row.
+        return flatMapInEncounterOrder(left -> N.isEmpty(b) ? null : joinMatches(left, b, function));
     }
 
     /**
@@ -9376,6 +10490,274 @@ abstract class AbstractStream<T> extends Stream<T> {
         }
     }
 
+    // One worker builds the right index on demand. A right-side callback can close the join,
+    // even from another thread, so run callbacks outside the lock and wake waiters on close.
+    private static final class JoinIndex<V> implements LocalRunnable {
+        private final boolean retryable;
+        private Function<JoinIndex<V>, V> loader;
+        private Thread owner;
+        private boolean waiting;
+        private Throwable failure;
+        private volatile V value;
+        private volatile boolean closed;
+
+        static <V> JoinIndex<V> oneShot(final Function<JoinIndex<V>, V> loader) {
+            return new JoinIndex<>(false, loader);
+        }
+
+        static <V> JoinIndex<V> repeatable(final Function<JoinIndex<V>, V> loader) {
+            return new JoinIndex<>(true, loader);
+        }
+
+        private JoinIndex(final boolean retryable, final Function<JoinIndex<V>, V> loader) {
+            this.retryable = retryable;
+            this.loader = loader;
+        }
+
+        V get() {
+            final V current = value;
+            return current != null ? current : load();
+        }
+
+        V require() {
+            final V current = get();
+            if (current == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return current;
+        }
+
+        private V load() {
+            final Function<JoinIndex<V>, V> task;
+            synchronized (this) {
+                while (owner != null && !closed) {
+                    if (owner == Thread.currentThread()) {
+                        throw new IllegalStateException("Recursive join index construction");
+                    }
+                    try {
+                        waiting = true;
+                        wait();
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw toRuntimeException(e);
+                    }
+                }
+
+                if (closed || value != null) {
+                    return value;
+                }
+                if (failure != null) {
+                    throw rethrowCachedFailure(failure);
+                }
+
+                owner = Thread.currentThread();
+                task = loader;
+            }
+
+            final V loaded;
+            try {
+                loaded = task.apply(this);
+            } catch (final Throwable e) {
+                publish(null, e);
+                throw e;
+            }
+            return publish(loaded, null);
+        }
+
+        private synchronized V publish(final V result, final Throwable error) {
+            // Only a collection or a completed snapshot can be read again. A one-shot
+            // right stream has already been closed, so preserve the actual failure.
+            if (!closed && (error == null || !retryable)) {
+                value = result;
+                failure = error;
+                loader = null;
+            }
+            owner = null;
+            signalWaiters();
+            return value;
+        }
+
+        // The unmatched tail must neither start a new snapshot nor reopen one that failed.
+        synchronized V completed() {
+            if (failure != null) {
+                throw rethrowCachedFailure(failure);
+            }
+            return value;
+        }
+
+        @Override
+        public synchronized void run() {
+            closed = true;
+            owner = null;
+            value = null;
+            loader = null;
+            failure = null;
+            signalWaiters();
+        }
+
+        private void signalWaiters() {
+            if (waiting) {
+                waiting = false;
+                notifyAll();
+            }
+        }
+
+        boolean hasNext(final Iterator<?> source) {
+            return !closed && source.hasNext() && !closed;
+        }
+
+        void checkOpen() {
+            if (closed) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+        }
+    }
+
+    // Preserve direct copies and exact-size overflow checks on arrays and generated finite series.
+    // An ordinary iterator can keep yielding elements after close, including unbounded generators.
+    private static <U> List<U> joinSnapshot(final Stream<? extends U> source, final JoinIndex<?> index) {
+        if (source instanceof ArrayStream<?>
+                || source instanceof IteratorStream<?> iter && (iter.elements instanceof DirectSelection || ObjIteratorEx.canCopyListForJoin(iter.elements))) {
+            return (List<U>) source.toList();
+        }
+
+        return readJoinStream(source, input -> {
+            final List<U> result = new ArrayList<>();
+            while (index.hasNext(input)) {
+                result.add(input.next());
+            }
+            return index.closed ? List.of() : result;
+        });
+    }
+
+    private static <U, K> Map<K, List<U>> joinLists(final Iterator<? extends U> input, final Function<? super U, ? extends K> keyExtractor,
+            final JoinIndex<?> index) {
+        final Map<K, List<U>> groups = new HashMap<>();
+
+        while (index.hasNext(input)) {
+            final U row = input.next();
+            if (index.closed) {
+                break;
+            }
+
+            final K key = keyExtractor.apply(row);
+            if (index.closed) {
+                break;
+            }
+
+            // A unique key needs only one slot. Grow the list only on an actual duplicate.
+            groups.computeIfAbsent(key, k -> new ArrayList<>(1)).add(row);
+        }
+
+        return groups;
+    }
+
+    private static <U, K> Map<K, U> mergeJoinRows(final Iterator<? extends U> input, final Function<? super U, ? extends K> keyExtractor,
+            final BinaryOperator<U> mergeFunction, final JoinIndex<?> index) {
+        final Map<K, U> groups = new HashMap<>();
+        while (index.hasNext(input)) {
+            final U row = input.next();
+            if (index.closed) {
+                break;
+            }
+            final K key = keyExtractor.apply(row);
+            if (index.closed) {
+                // keyExtractor may close the join stream; skip mergeFunction on duplicate keys.
+                break;
+            }
+            Collectors.merge(groups, key, row, mergeFunction);
+        }
+
+        return groups;
+    }
+
+    // A right-side indexing failure takes priority over cleanup. This includes user keys,
+    // collectors and right inputs whose iterator cannot be acquired.
+    private static <U, R> R readJoinStream(final Stream<? extends U> source, final Function<Iterator<? extends U>, R> reader) {
+        try {
+            return reader.apply(source.iteratorForPipeline());
+        } catch (final Throwable failure) {
+            source.closeAfterFailure(failure);
+            throw failure;
+        } finally {
+            source.close();
+        }
+    }
+
+    // The current mapped iterator can outlive its parent after a partial read. Release its
+    // reference to a potentially large match list on close as well as the main join index.
+    private static final class JoinMatches<L, U, R> extends ObjIteratorEx<R> implements LocalRunnable {
+        private final L left;
+        private final BiFunction<? super L, ? super U, ? extends R> function;
+        private volatile Iterator<? extends U> input;
+
+        JoinMatches(final L left, final Collection<? extends U> values, final BiFunction<? super L, ? super U, ? extends R> function) {
+            this.left = left;
+            this.function = function;
+            input = values.iterator();
+        }
+
+        @Override
+        public boolean hasNext() {
+            final Iterator<? extends U> current = input;
+            return current != null && current.hasNext();
+        }
+
+        @Override
+        public R next() {
+            final Iterator<? extends U> current = input;
+            if (current == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            return function.apply(left, current.next());
+        }
+
+        @Override
+        public void run() {
+            input = null;
+        }
+    }
+
+    private static <L, U, R> Stream<R> joinMatches(final L left, final Collection<? extends U> values,
+            final BiFunction<? super L, ? super U, ? extends R> function) {
+        final JoinMatches<L, U, R> matches = new JoinMatches<>(left, values, function);
+        return new IteratorStream<>(matches, mergeCloseHandlers(matches, null));
+    }
+
+    private <U, K, R> Stream<R> joinByKey(final JoinIndex<Map<K, List<U>>> index, final Function<? super T, ? extends K> leftKeyExtractor,
+            final BiFunction<? super T, ? super U, ? extends R> function, final boolean includeUnmatched) {
+        return this.<R> flatMap(left -> {
+            final Map<K, List<U>> groups = index.get();
+            if (groups == null) {
+                return null;
+            }
+            final List<U> values = groups.get(leftKeyExtractor.apply(left));
+            if (N.isEmpty(values)) {
+                return includeUnmatched ? Stream.of(function.apply(left, null)) : null;
+            }
+            return joinMatches(left, values, function);
+        }).onClose(index);
+    }
+
+    private record CollectedGroups<K, D>(Map<K, D> groups, Supplier<D> empty) {
+        D resolve(final K key) {
+            final D value = groups.get(key);
+            // A collector may finish a real group with null. Only an absent key needs a fresh fallback.
+            return value != null || groups.containsKey(key) ? value : empty.get();
+        }
+    }
+
+    private static <K, D> CollectedGroups<K, D> collectedGroups(final Map<K, D> groups, final Collector<?, ?, D> downstream, final JoinIndex<?> index) {
+        index.checkOpen();
+        final Supplier<Object> supplier = (Supplier<Object>) downstream.supplier();
+        if (isIdentityFinish(downstream)) {
+            return new CollectedGroups<>(groups, (Supplier<D>) supplier);
+        }
+        final Function<Object, D> finisher = (Function<Object, D>) downstream.finisher();
+        return new CollectedGroups<>(groups, () -> finisher.apply(supplier.get()));
+    }
+
     @Override
     public <U, R> Stream<R> crossJoin(final Stream<? extends U> b, final BiFunction<? super T, ? super U, ? extends R> function)
             throws IllegalStateException, IllegalArgumentException {
@@ -9385,28 +10767,17 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        //noinspection resource
-        return flatMapInEncounterOrder(new Function<T, Stream<R>>() {
-            private volatile List<U> c = null;
+        final JoinIndex<List<U>> rows = JoinIndex.oneShot(state -> joinSnapshot(b, state));
 
-            @Override
-            public Stream<R> apply(final T t) {
-                if (c == null) {
-                    synchronized (this) { // lock the private function instance, never the caller's stream
-                        if (c == null) {
-                            c = (List<U>) b.toList();
-                        }
-                    }
-                }
-
-                return Stream.of(c).map(u -> function.apply(t, u));
-            }
-        }).onClose(newCloseHandler(b));
+        return this.<R> flatMapInEncounterOrder(left -> {
+            final List<U> values = rows.get();
+            return values == null ? null : joinMatches(left, values, function);
+        }).onClose(rows).onClose(newCloseHandler(b));
     }
 
     /**
-     * {@code flatMap} for the sequential-only {@code crossJoin} overloads. A parallel {@code flatMap} emits the joined
-     * elements in completion order, so on a parallel stream the flattening runs on the sequential view and this
+     * {@code flatMap} for the sequential-only {@code crossJoin} overloads. A parallel {@code flatMap} can change
+     * encounter order, so on a parallel stream the flattening runs on the sequential view and this
      * stream's parallel settings are restored for the downstream stages, as {@code skipNulls} and {@code rateLimited} do.
      *
      * @param <R> the element type of the returned stream
@@ -9425,23 +10796,12 @@ abstract class AbstractStream<T> extends Stream<T> {
     @Override
     public <U, K> Stream<Pair<T, U>> innerJoin(final Collection<? extends U> b, final Function<? super T, ? extends K> leftKeyExtractor,
             final Function<? super U, ? extends K> rightKeyExtractor) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(leftKeyExtractor, cs.leftKeyExtractor);
-        checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
-
         return innerJoin(b, leftKeyExtractor, rightKeyExtractor, Fn.pair());
     }
 
     @Override
     public <K> Stream<Pair<T, T>> innerJoin(final Collection<? extends T> b, final Function<? super T, ? extends K> keyMapper)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(keyMapper, cs.keyMapper);
-
         return innerJoin(b, keyMapper, Fn.pair());
     }
 
@@ -9456,22 +10816,9 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
         checkArgNotNull(function, cs.function);
 
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<K, U> rightKeyMap = null;
+        final JoinIndex<Map<K, List<U>>> index = JoinIndex.repeatable(state -> joinLists(b.iterator(), rightKeyExtractor, state));
 
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            rightKeyMap = ListMultimap.fromCollection(b, rightKeyExtractor);
-                        }
-                    }
-                }
-
-                return Stream.of(rightKeyMap.get(leftKeyExtractor.apply(t))).map(u -> function.apply(t, u));
-            }
-        });
+        return this.<U, K, R> joinByKey(index, leftKeyExtractor, function, false);
     }
 
     @Override
@@ -9498,33 +10845,14 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<K, U> rightKeyMap = null;
+        final JoinIndex<Map<K, List<U>>> index = JoinIndex.oneShot(state -> readJoinStream(b, input -> joinLists(input, rightKeyExtractor, state)));
 
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            rightKeyMap = ((Stream<U>) b).sequential().toMultimap(Fn.from(rightKeyExtractor));
-                        }
-                    }
-                }
-
-                return Stream.of(rightKeyMap.get(leftKeyExtractor.apply(t))).map(u -> function.apply(t, u));
-            }
-        }).onClose(newCloseHandler(b));
+        return this.<U, K, R> joinByKey(index, leftKeyExtractor, function, false).onClose(newCloseHandler(b));
     }
 
     @Override
     public <U> Stream<Pair<T, U>> innerJoin(final Collection<? extends U> b, final BiPredicate<? super T, ? super U> predicate)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(predicate, cs.predicate);
-
         return innerJoin(b, predicate, Fn.pair());
     }
 
@@ -9543,23 +10871,12 @@ abstract class AbstractStream<T> extends Stream<T> {
     @Override
     public <U, K> Stream<Pair<T, U>> fullJoin(final Collection<? extends U> b, final Function<? super T, ? extends K> leftKeyExtractor,
             final Function<? super U, ? extends K> rightKeyExtractor) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(leftKeyExtractor, cs.leftKeyExtractor);
-        checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
-
         return fullJoin(b, leftKeyExtractor, rightKeyExtractor, Fn.pair());
     }
 
     @Override
     public <K> Stream<Pair<T, T>> fullJoin(final Collection<? extends T> b, final Function<? super T, ? extends K> keyMapper)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(keyMapper, cs.keyMapper);
-
         return fullJoin(b, keyMapper, Fn.pair());
     }
 
@@ -9574,57 +10891,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
         checkArgNotNull(function, cs.function);
 
-        final boolean isParallelStream = isParallel();
-        final Map<U, U> joinedRights = new IdentityHashMap<>();
-        final Holder<List<U>> holder = new Holder<>();
-
-        // Snapshot b once lazily so collections whose iterator materializes fresh wrapper instances per pass
-        // (e.g. EnumMap.entrySet() / IdentityHashMap.entrySet()) keep stable identity in joinedRights; copied by iteration,
-        // not toArray(), so the snapshot holds the live entries.
-        //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<Object, U> rightKeyMap = null;
-
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            List<U> c = holder.value();
-                            if (c == null) {
-                                c = copyByIteration(b);
-                                holder.setValue(c);
-                            }
-                            rightKeyMap = ListMultimap.fromCollection(c, rightKeyExtractor);
-                        }
-                    }
-                }
-
-                final List<U> values = rightKeyMap.get(leftKeyExtractor.apply(t));
-
-                return N.isEmpty(values) ? Stream.of(function.apply(t, null)) : Stream.of(values).map(u -> {
-                    if (isParallelStream) {
-                        synchronized (joinedRights) {
-                            joinedRights.put(u, u);
-                        }
-                    } else {
-                        joinedRights.put(u, u);
-                    }
-
-                    return function.apply(t, u);
-                });
-            }
-        }).append(deferTail(() -> {
-            final List<U> rights = holder.value();
-
-            if (rights == null) {
-                // No left element was processed, so nothing was joined and no identity snapshot is needed: stream b itself
-                // instead of copying all of it first.
-                return Stream.of(b).map(u -> function.apply(null, u));
-            }
-
-            return Stream.of(rights).filter(u -> !joinedRights.containsKey(u)).map(u -> function.apply(null, u));
-        }));
+        return keyedOuterJoin(joinRows(b), () -> Stream.of(b), leftKeyExtractor, rightKeyExtractor, function, true);
     }
 
     @Override
@@ -9651,61 +10918,13 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        final boolean isParallelStream = isParallel();
-        final Map<U, U> joinedRights = new IdentityHashMap<>();
-        final Holder<List<U>> holder = new Holder<>();
-
         //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<Object, U> rightKeyMap = null;
-
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            List<U> c = holder.value();
-                            if (c == null) {
-                                c = ((Stream<U>) b).toList();
-                                holder.setValue(c);
-                            }
-                            rightKeyMap = ListMultimap.fromCollection(c, rightKeyExtractor);
-                        }
-                    }
-                }
-
-                final List<U> values = rightKeyMap.get(leftKeyExtractor.apply(t));
-
-                return N.isEmpty(values) ? Stream.of(function.apply(t, null)) : Stream.of(values).map(u -> {
-                    if (isParallelStream) {
-                        synchronized (joinedRights) {
-                            joinedRights.put(u, u);
-                        }
-                    } else {
-                        joinedRights.put(u, u);
-                    }
-
-                    return function.apply(t, u);
-                });
-            }
-        }).append(deferTail(() -> {
-            // The right side is materialized lazily by the mapper; when this (left) stream was empty
-            // the mapper never ran, so consume b here to keep the documented join semantics. Built only when
-            // traversal reaches the tail (see deferTail): closing the result early does not consume b.
-            final List<U> rights = holder.value() != null ? holder.value() : ((Stream<U>) b).toList();
-
-            return Stream.of(rights).filter(u -> !joinedRights.containsKey(u)).map(u -> function.apply(null, u));
-        })).onClose(newCloseHandler(b));
+        return this.<U, K, R> keyedOuterJoin(joinRows(b), b::sequential, leftKeyExtractor, rightKeyExtractor, function, true).onClose(newCloseHandler(b));
     }
 
     @Override
     public <U> Stream<Pair<T, U>> fullJoin(final Collection<? extends U> b, final BiPredicate<? super T, ? super U> predicate)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(predicate, cs.predicate);
-
         return fullJoin(b, predicate, Fn.pair());
     }
 
@@ -9718,73 +10937,18 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(predicate, cs.predicate);
         checkArgNotNull(function, cs.function);
 
-        final boolean isParallelStream = isParallel();
-        final Map<U, U> joinedRights = new IdentityHashMap<>();
-        final Holder<List<U>> holder = new Holder<>();
-
-        //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile List<U> rightList = null;
-
-            @Override
-            public Stream<R> apply(final T t) {
-                List<U> rights = rightList;
-                if (rights == null) {
-                    synchronized (this) {
-                        rights = rightList;
-                        if (rights == null) {
-                            rights = copyByIteration(b);
-                            holder.setValue(rights);
-                            rightList = rights;
-                        }
-                    }
-                }
-
-                return Stream.of(rights).filter(u -> predicate.test(t, u)).map(u -> {
-                    if (isParallelStream) {
-                        synchronized (joinedRights) {
-                            joinedRights.put(u, u);
-                        }
-                    } else {
-                        joinedRights.put(u, u);
-                    }
-
-                    return (R) function.apply(t, u);
-                }).appendIfEmpty(() -> Stream.of(t).map(tt -> function.apply(t, null)));
-            }
-        }).append(deferTail(() -> {
-            final List<U> rights = holder.value();
-
-            if (rights == null) {
-                // No left element was processed, so nothing was joined and no identity snapshot is needed: stream b itself
-                // instead of copying all of it first.
-                return Stream.of(b).map(u -> function.apply(null, u));
-            }
-
-            return Stream.of(rights).filter(u -> !joinedRights.containsKey(u)).map(u -> function.apply(null, u));
-        }));
+        return predicateOuterJoin(b, predicate, function, true);
     }
 
     @Override
     public <U, K> Stream<Pair<T, U>> leftJoin(final Collection<? extends U> b, final Function<? super T, ? extends K> leftKeyExtractor,
             final Function<? super U, ? extends K> rightKeyExtractor) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(leftKeyExtractor, cs.leftKeyExtractor);
-        checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
-
         return leftJoin(b, leftKeyExtractor, rightKeyExtractor, Fn.pair());
     }
 
     @Override
     public <K> Stream<Pair<T, T>> leftJoin(final Collection<? extends T> b, final Function<? super T, ? extends K> keyMapper)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(keyMapper, cs.keyMapper);
-
         return leftJoin(b, keyMapper, Fn.pair());
     }
 
@@ -9799,24 +10963,9 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
         checkArgNotNull(function, cs.function);
 
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<K, U> rightKeyMap = null;
+        final JoinIndex<Map<K, List<U>>> index = JoinIndex.repeatable(state -> joinLists(b.iterator(), rightKeyExtractor, state));
 
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            rightKeyMap = ListMultimap.fromCollection(b, rightKeyExtractor);
-                        }
-                    }
-                }
-
-                final List<U> values = rightKeyMap.get(leftKeyExtractor.apply(t));
-
-                return N.isEmpty(values) ? Stream.of(function.apply(t, null)) : Stream.of(values).map(u -> function.apply(t, u));
-            }
-        });
+        return this.<U, K, R> joinByKey(index, leftKeyExtractor, function, true);
     }
 
     @Override
@@ -9843,35 +10992,14 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<K, U> rightKeyMap = null;
+        final JoinIndex<Map<K, List<U>>> index = JoinIndex.oneShot(state -> readJoinStream(b, input -> joinLists(input, rightKeyExtractor, state)));
 
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            rightKeyMap = ((Stream<U>) b).sequential().toMultimap(Fn.from(rightKeyExtractor));
-                        }
-                    }
-                }
-
-                final List<U> values = rightKeyMap.get(leftKeyExtractor.apply(t));
-
-                return N.isEmpty(values) ? Stream.of(function.apply(t, null)) : Stream.of(values).map(u -> function.apply(t, u));
-            }
-        }).onClose(newCloseHandler(b));
+        return this.<U, K, R> joinByKey(index, leftKeyExtractor, function, true).onClose(newCloseHandler(b));
     }
 
     @Override
     public <U> Stream<Pair<T, U>> leftJoin(final Collection<? extends U> b, final BiPredicate<? super T, ? super U> predicate)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(predicate, cs.predicate);
-
         return leftJoin(b, predicate, Fn.pair());
     }
 
@@ -9893,23 +11021,12 @@ abstract class AbstractStream<T> extends Stream<T> {
     @Override
     public <U, K> Stream<Pair<T, U>> rightJoin(final Collection<? extends U> b, final Function<? super T, ? extends K> leftKeyExtractor,
             final Function<? super U, ? extends K> rightKeyExtractor) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(leftKeyExtractor, cs.leftKeyExtractor);
-        checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
-
         return rightJoin(b, leftKeyExtractor, rightKeyExtractor, Fn.pair());
     }
 
     @Override
     public <K> Stream<Pair<T, T>> rightJoin(final Collection<? extends T> b, final Function<? super T, ? extends K> keyMapper)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(keyMapper, cs.keyMapper);
-
         return rightJoin(b, keyMapper, Fn.pair());
     }
 
@@ -9924,52 +11041,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
         checkArgNotNull(function, cs.function);
 
-        final boolean isParallelStream = isParallel();
-        final Map<U, U> joinedRights = new IdentityHashMap<>();
-        final Holder<List<U>> holder = new Holder<>();
-
-        //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<K, U> rightKeyMap = null;
-
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            List<U> c = holder.value();
-                            if (c == null) {
-                                c = copyByIteration(b);
-                                holder.setValue(c);
-                            }
-                            rightKeyMap = ListMultimap.fromCollection(c, rightKeyExtractor);
-                        }
-                    }
-                }
-
-                return Stream.of(rightKeyMap.get(leftKeyExtractor.apply(t))).map(u -> {
-                    if (isParallelStream) {
-                        synchronized (joinedRights) {
-                            joinedRights.put(u, u);
-                        }
-                    } else {
-                        joinedRights.put(u, u);
-                    }
-
-                    return function.apply(t, u);
-                });
-            }
-        }).append(deferTail(() -> {
-            final List<U> rights = holder.value();
-
-            if (rights == null) {
-                // No left element was processed, so nothing was joined and no identity snapshot is needed: stream b itself
-                // instead of copying all of it first.
-                return Stream.of(b).map(u -> function.apply(null, u));
-            }
-
-            return Stream.of(rights).filter(u -> !joinedRights.containsKey(u)).map(u -> function.apply(null, u));
-        }));
+        return keyedOuterJoin(joinRows(b), () -> Stream.of(b), leftKeyExtractor, rightKeyExtractor, function, false);
     }
 
     @Override
@@ -9996,59 +11068,13 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        final boolean isParallelStream = isParallel();
-        final Map<U, U> joinedRights = new IdentityHashMap<>();
-        final Holder<List<U>> holder = new Holder<>();
-
         //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile ListMultimap<K, U> rightKeyMap = null;
-
-            @Override
-            public Stream<R> apply(final T t) {
-                if (rightKeyMap == null) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (rightKeyMap == null) {
-                            List<U> c = holder.value();
-                            if (c == null) {
-                                c = ((Stream<U>) b).toList();
-                                holder.setValue(c);
-                            }
-                            rightKeyMap = ListMultimap.fromCollection(c, rightKeyExtractor);
-                        }
-                    }
-                }
-
-                return Stream.of(rightKeyMap.get(leftKeyExtractor.apply(t))).map(u -> {
-                    if (isParallelStream) {
-                        synchronized (joinedRights) {
-                            joinedRights.put(u, u);
-                        }
-                    } else {
-                        joinedRights.put(u, u);
-                    }
-
-                    return function.apply(t, u);
-                });
-            }
-        }).append(deferTail(() -> {
-            // The right side is materialized lazily by the mapper; when this (left) stream was empty
-            // the mapper never ran, so consume b here to keep the documented join semantics. Built only when
-            // traversal reaches the tail (see deferTail): closing the result early does not consume b.
-            final List<U> rights = holder.value() != null ? holder.value() : ((Stream<U>) b).toList();
-
-            return Stream.of(rights).filter(u -> !joinedRights.containsKey(u)).map(u -> function.apply(null, u));
-        })).onClose(newCloseHandler(b));
+        return this.<U, K, R> keyedOuterJoin(joinRows(b), b::sequential, leftKeyExtractor, rightKeyExtractor, function, false).onClose(newCloseHandler(b));
     }
 
     @Override
     public <U> Stream<Pair<T, U>> rightJoin(final Collection<? extends U> b, final BiPredicate<? super T, ? super U> predicate)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(predicate, cs.predicate);
-
         return rightJoin(b, predicate, Fn.pair());
     }
 
@@ -10061,73 +11087,18 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(predicate, cs.predicate);
         checkArgNotNull(function, cs.function);
 
-        final boolean isParallelStream = isParallel();
-        final Map<U, U> joinedRights = new IdentityHashMap<>();
-        final Holder<List<U>> holder = new Holder<>();
-
-        //noinspection resource
-        return flatMap(new Function<T, Stream<R>>() {
-            private volatile List<U> rightList = null;
-
-            @Override
-            public Stream<R> apply(final T t) {
-                List<U> rights = rightList;
-                if (rights == null) {
-                    synchronized (this) {
-                        rights = rightList;
-                        if (rights == null) {
-                            rights = copyByIteration(b);
-                            holder.setValue(rights);
-                            rightList = rights;
-                        }
-                    }
-                }
-
-                return Stream.of(rights).filter(u -> predicate.test(t, u)).map(u -> {
-                    if (isParallelStream) {
-                        synchronized (joinedRights) {
-                            joinedRights.put(u, u);
-                        }
-                    } else {
-                        joinedRights.put(u, u);
-                    }
-
-                    return (R) function.apply(t, u);
-                });
-            }
-        }).append(deferTail(() -> {
-            final List<U> rights = holder.value();
-
-            if (rights == null) {
-                // No left element was processed, so nothing was joined and no identity snapshot is needed: stream b itself
-                // instead of copying all of it first.
-                return Stream.of(b).map(u -> function.apply(null, u));
-            }
-
-            return Stream.of(rights).filter(u -> !joinedRights.containsKey(u)).map(u -> function.apply(null, u));
-        }));
+        return predicateOuterJoin(b, predicate, function, false);
     }
 
     @Override
     public <U, K> Stream<Pair<T, List<U>>> groupJoin(final Collection<? extends U> b, final Function<? super T, ? extends K> leftKeyExtractor,
             final Function<? super U, ? extends K> rightKeyExtractor) throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(leftKeyExtractor, cs.leftKeyExtractor);
-        checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
-
         return groupJoin(b, leftKeyExtractor, rightKeyExtractor, Fn.pair());
     }
 
     @Override
     public <K> Stream<Pair<T, List<T>>> groupJoin(final Collection<? extends T> b, final Function<? super T, ? extends K> keyMapper)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(keyMapper, cs.keyMapper);
-
         return groupJoin(b, keyMapper, Fn.pair());
     }
 
@@ -10142,35 +11113,10 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
         checkArgNotNull(function, cs.function);
 
-        final Function<T, R> mapper = new Function<>() {
-            private volatile boolean initialized = false;
-            private volatile Map<K, List<U>> map = null;
+        final JoinIndex<Map<K, List<U>>> index = JoinIndex.repeatable(state -> joinLists(b.iterator(), rightKeyExtractor, state));
 
-            @Override
-            public R apply(final T t) {
-                if (!initialized) {
-                    init();
-                }
-
-                // Local, not a field: this mapper instance is shared across parallel worker threads.
-                final List<U> val = map.get(leftKeyExtractor.apply(t));
-
-                return function.apply(t, Objects.requireNonNullElseGet(val, Suppliers.ofList()));
-            }
-
-            private void init() {
-                if (!initialized) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (!initialized) {
-                            map = groupRightSide(b.iterator(), rightKeyExtractor, Collectors.<U> toList());
-                            initialized = true;
-                        }
-                    }
-                }
-            }
-        };
-
-        return map(mapper);
+        return this.<R> map(t -> function.apply(t, Objects.requireNonNullElseGet(index.require().get(leftKeyExtractor.apply(t)), Suppliers.ofList())))
+                .onClose(index);
     }
 
     @Override
@@ -10197,49 +11143,17 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        final Function<T, R> mapper = new Function<>() {
-            private volatile boolean initialized = false;
-            private volatile Map<K, List<U>> map = null;
+        final JoinIndex<Map<K, List<U>>> index = JoinIndex.oneShot(state -> readJoinStream(b, input -> joinLists(input, rightKeyExtractor, state)));
 
-            @Override
-            public R apply(final T t) {
-                if (!initialized) {
-                    init();
-                }
-
-                // Local, not a field: this mapper instance is shared across parallel worker threads.
-                final List<U> val = map.get(leftKeyExtractor.apply(t));
-
-                return function.apply(t, Objects.requireNonNullElseGet(val, Suppliers.ofList()));
-            }
-
-            private void init() {
-                if (!initialized) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (!initialized) {
-                            map = groupRightSide((Stream<U>) b, rightKeyExtractor, Collectors.<U> toList());
-                            initialized = true;
-                        }
-                    }
-                }
-            }
-        };
-
-        //noinspection resource
-        return map(mapper).onClose(newCloseHandler(b));
+        return this.<R> map(t -> function.apply(t, Objects.requireNonNullElseGet(index.require().get(leftKeyExtractor.apply(t)), Suppliers.ofList())))
+                .onClose(index)
+                .onClose(newCloseHandler(b));
     }
 
     @Override
     public <U, K> Stream<Pair<T, U>> groupJoin(final Collection<? extends U> b, final Function<? super T, ? extends K> leftKeyExtractor,
             final Function<? super U, ? extends K> rightKeyExtractor, final BinaryOperator<U> mergeFunction)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(leftKeyExtractor, cs.leftKeyExtractor);
-        checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
-        checkArgNotNull(mergeFunction, cs.mergeFunction);
-
         return groupJoin(b, leftKeyExtractor, rightKeyExtractor, mergeFunction, Fn.pair());
     }
 
@@ -10255,37 +11169,9 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(mergeFunction, cs.mergeFunction);
         checkArgNotNull(function, cs.function);
 
-        final Function<T, R> mapper = new Function<>() {
-            private volatile boolean initialized = false;
-            private volatile Map<K, U> map = null;
+        final JoinIndex<Map<K, U>> index = JoinIndex.repeatable(state -> mergeJoinRows(b.iterator(), rightKeyExtractor, mergeFunction, state));
 
-            @Override
-            public R apply(final T t) {
-                if (!initialized) {
-                    init();
-                }
-
-                // Local, not a field: this mapper instance is shared across parallel worker threads.
-                // An absent key and a key mapped to null are indistinguishable to 'func' here (both hand it
-                // null), so a containsKey() probe would only cost a second lookup.
-                final U val = map.get(leftKeyExtractor.apply(t));
-
-                return function.apply(t, val);
-            }
-
-            private void init() {
-                if (!initialized) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (!initialized) {
-                            map = Stream.of(b).toMap(Fn.from(rightKeyExtractor), Fn.<U> identity(), mergeFunction);
-                            initialized = true;
-                        }
-                    }
-                }
-            }
-        };
-
-        return map(mapper);
+        return this.<R> map(t -> function.apply(t, index.require().get(leftKeyExtractor.apply(t)))).onClose(index);
     }
 
     @Override
@@ -10301,50 +11187,16 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        final Function<T, R> mapper = new Function<>() {
-            private volatile boolean initialized = false;
-            private volatile Map<K, U> map = null;
+        final JoinIndex<Map<K, U>> index = JoinIndex
+                .oneShot(state -> readJoinStream(b, input -> mergeJoinRows(input, rightKeyExtractor, mergeFunction, state)));
 
-            @Override
-            public R apply(final T t) {
-                if (!initialized) {
-                    init();
-                }
-
-                // Local, not a field: this mapper instance is shared across parallel worker threads.
-                // An absent key and a key mapped to null are indistinguishable to 'func' here (both hand it
-                // null), so a containsKey() probe would only cost a second lookup.
-                final U val = map.get(leftKeyExtractor.apply(t));
-
-                return function.apply(t, val);
-            }
-
-            private void init() {
-                if (!initialized) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (!initialized) {
-                            map = b.sequential().toMap(Fn.from(rightKeyExtractor), Fn.identity(), mergeFunction);
-                            initialized = true;
-                        }
-                    }
-                }
-            }
-        };
-
-        //noinspection resource
-        return map(mapper).onClose(newCloseHandler(b));
+        return this.<R> map(t -> function.apply(t, index.require().get(leftKeyExtractor.apply(t)))).onClose(index).onClose(newCloseHandler(b));
     }
 
     @Override
     public <U, K, D> Stream<Pair<T, D>> groupJoin(final Collection<? extends U> b, final Function<? super T, ? extends K> leftKeyExtractor,
             final Function<? super U, ? extends K> rightKeyExtractor, final Collector<? super U, ?, D> downstream)
             throws IllegalStateException, IllegalArgumentException {
-        assertNotClosed();
-
-        checkArgNotNull(b, cs.b);
-        checkArgNotNull(leftKeyExtractor, cs.leftKeyExtractor);
-        checkArgNotNull(rightKeyExtractor, cs.rightKeyExtractor);
-
         return groupJoin(b, leftKeyExtractor, rightKeyExtractor, downstream, Fn.pair());
     }
 
@@ -10360,51 +11212,10 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(downstream, cs.downstream);
         checkArgNotNull(function, cs.function);
 
-        final Function<T, R> mapper = new Function<>() {
-            private volatile boolean initialized = false;
-            private volatile Map<K, D> map = null;
-            private Supplier<Object> emptySupplier = null;
-            private Function<Object, D> emptyFinisher = null;
-            private boolean emptyIdentityFinish = false;
+        final JoinIndex<CollectedGroups<K, D>> index = JoinIndex
+                .repeatable(state -> collectedGroups(groupRightSide(b.iterator(), rightKeyExtractor, downstream, state), downstream, state));
 
-            @Override
-            public R apply(final T t) {
-                if (!initialized) {
-                    init();
-                }
-
-                final K key = leftKeyExtractor.apply(t);
-
-                // Local, not a field: this mapper instance is shared across parallel worker threads.
-                final D val = map.get(key);
-
-                if (val == null && !map.containsKey(key)) {
-                    // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                    // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                    final D emptyVal = emptyIdentityFinish ? (D) emptySupplier.get() : emptyFinisher.apply(emptySupplier.get());
-                    return function.apply(t, emptyVal);
-                } else {
-                    return function.apply(t, val);
-                }
-            }
-
-            private void init() {
-                if (!initialized) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (!initialized) {
-                            map = groupRightSide(b.iterator(), rightKeyExtractor, downstream);
-                            emptySupplier = (Supplier<Object>) downstream.supplier();
-                            emptyIdentityFinish = isIdentityFinish(downstream);
-                            emptyFinisher = emptyIdentityFinish ? null : (Function<Object, D>) downstream.finisher();
-                            // Written last: this volatile write publishes the three plain fields above.
-                            initialized = true;
-                        }
-                    }
-                }
-            }
-        };
-
-        return map(mapper);
+        return this.<R> map(t -> function.apply(t, index.require().resolve(leftKeyExtractor.apply(t)))).onClose(index);
     }
 
     @Override
@@ -10443,68 +11254,177 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkJoinPartner(b);
 
-        final Function<T, R> mapper = new Function<>() {
-            private volatile boolean initialized = false;
-            private volatile Map<K, D> map = null;
-            private Supplier<Object> emptySupplier = null;
-            private Function<Object, D> emptyFinisher = null;
-            private boolean emptyIdentityFinish = false;
+        final JoinIndex<CollectedGroups<K, D>> index = JoinIndex
+                .oneShot(state -> collectedGroups(readJoinStream(b, input -> groupRightSide(input, rightKeyExtractor, downstream, state)), downstream, state));
 
-            @Override
-            public R apply(final T t) {
-                if (!initialized) {
-                    init();
-                }
-
-                final K key = leftKeyExtractor.apply(t);
-
-                // Local, not a field: this mapper instance is shared across parallel worker threads.
-                final D val = map.get(key);
-
-                if (val == null && !map.containsKey(key)) {
-                    // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                    // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                    final D emptyVal = emptyIdentityFinish ? (D) emptySupplier.get() : emptyFinisher.apply(emptySupplier.get());
-                    return function.apply(t, emptyVal);
-                } else {
-                    return function.apply(t, val);
-                }
-            }
-
-            private void init() {
-                if (!initialized) {
-                    synchronized (this) { // lock the private function instance, never a caller-supplied object
-                        if (!initialized) {
-                            map = groupRightSide((Stream<U>) b, rightKeyExtractor, downstream);
-                            emptySupplier = (Supplier<Object>) downstream.supplier();
-                            emptyIdentityFinish = isIdentityFinish(downstream);
-                            emptyFinisher = emptyIdentityFinish ? null : (Function<Object, D>) downstream.finisher();
-                            // Written last: this volatile write publishes the three plain fields above.
-                            initialized = true;
-                        }
-                    }
-                }
-            }
-        };
-
-        //noinspection resource
-        return map(mapper).onClose(newCloseHandler(b));
+        return this.<R> map(t -> function.apply(t, index.require().resolve(leftKeyExtractor.apply(t)))).onClose(index).onClose(newCloseHandler(b));
     }
 
-    /**
-     * Copies {@code c} by iterating it, so the copy holds exactly the instances its iterator hands out. Unlike
-     * {@code new ArrayList<>(c)}, which goes through {@code c.toArray()}, this keeps the live entries of
-     * {@code EnumMap.entrySet()} / {@code IdentityHashMap.entrySet()} (whose {@code toArray()} returns detached
-     * {@code SimpleEntry} copies), so {@code Map.Entry.setValue} in a join function still writes through.
-     */
-    static <U> List<U> copyByIteration(final Collection<? extends U> c) {
-        final List<U> list = new ArrayList<>(c.size());
+    // Match positions, since two occurrences of the same object (including null) are separate right rows.
+    // Retaining the rows preserves live entries returned by a collection iterator.
+    private static final class OuterJoinRows<U> {
+        private static final VarHandle WORD = MethodHandles.arrayElementVarHandle(long[].class);
 
-        for (final U u : c) {
-            list.add(u);
+        final List<U> values;
+        private final long[] matched;
+
+        OuterJoinRows(final List<U> values) {
+            this.values = values instanceof RandomAccess ? values : new ArrayList<>(values);
+            matched = new long[Math.ceilDiv(this.values.size(), Long.SIZE)];
         }
 
-        return list;
+        <T, R> Stream<R> matches(final T left, final IntStream positions, final BiFunction<? super T, ? super U, ? extends R> function) {
+            return positions.mapToObj(i -> {
+                // Parallel workers may mark different rows in the same word. Bits never clear,
+                // so repeated matches can skip the atomic update once the bit is visible.
+                final int word = i / Long.SIZE;
+                final long bit = 1L << (i % Long.SIZE);
+                if (((long) WORD.getOpaque(matched, word) & bit) == 0) {
+                    WORD.getAndBitwiseOrRelease(matched, word, bit);
+                }
+
+                return function.apply(left, values.get(i));
+            });
+        }
+
+        <T, R> Stream<R> unmatched(final BiFunction<? super T, ? super U, ? extends R> function) {
+            return IntStream.range(0, values.size())
+                    .filter(i -> ((long) WORD.getAcquire(matched, i / Long.SIZE) & (1L << (i % Long.SIZE))) == 0)
+                    .mapToObj(i -> function.apply(null, values.get(i)));
+        }
+    }
+
+    private static <U> JoinIndex<OuterJoinRows<U>> joinRows(final Stream<? extends U> source) {
+        return JoinIndex.oneShot(state -> new OuterJoinRows<>(joinSnapshot(source, state)));
+    }
+
+    private static final int MAX_EAGER_JOIN_ROWS = 1 << 20;
+    private static final int MAX_INITIAL_JOIN_ROWS = 8192;
+    private static final int JOIN_ROW_GROWTH = 16;
+
+    private static int initialJoinCapacity(final int estimate) {
+        if (estimate <= MAX_EAGER_JOIN_ROWS) {
+            return estimate;
+        }
+
+        // Work back from the estimate so a full snapshot reaches it in one final growth.
+        // Otherwise a size just past a growth boundary can force another array copy.
+        int initial = estimate;
+        do {
+            initial = Math.ceilDiv(initial, JOIN_ROW_GROWTH);
+        } while (initial > MAX_INITIAL_JOIN_ROWS);
+        return initial;
+    }
+
+    private static <U> JoinIndex<OuterJoinRows<U>> joinRows(final Collection<? extends U> source) {
+        return JoinIndex.repeatable(state -> {
+            // Preserve live EnumMap and IdentityHashMap entries. Calling source.toArray()
+            // can produce detached copies whose setValue would no longer write through.
+            final int estimate = Stream.checkedListSize(source.size());
+            if (state.closed) {
+                return null;
+            }
+
+            final Iterator<? extends U> input = source.iterator();
+            if (!state.hasNext(input)) {
+                return state.closed ? null : new OuterJoinRows<>(List.of());
+            }
+
+            // A virtual collection can report billions of rows before its first read fails.
+            // Reserve space only after that read succeeds and grow large estimates in stages.
+            final U first = input.next();
+            if (state.closed) {
+                return null;
+            }
+
+            int capacity = initialJoinCapacity(estimate);
+            final ArrayList<U> values = new ArrayList<>(capacity);
+            values.add(first);
+            while (state.hasNext(input)) {
+                final U value = input.next();
+                if (capacity < estimate && values.size() == capacity) {
+                    if (state.closed) {
+                        return null;
+                    }
+
+                    // Base each reservation on rows already received, even if the size hint is stale.
+                    capacity = (int) Math.min(estimate, (long) capacity * JOIN_ROW_GROWTH);
+                    values.ensureCapacity(capacity);
+                }
+                values.add(value);
+            }
+            return state.closed ? null : new OuterJoinRows<>(values);
+        });
+    }
+
+    private <U, K, R> Stream<R> keyedOuterJoin(final JoinIndex<OuterJoinRows<U>> rows, final Supplier<? extends Stream<? extends U>> rightInput,
+            final Function<? super T, ? extends K> leftKeyExtractor, final Function<? super U, ? extends K> rightKeyExtractor,
+            final BiFunction<? super T, ? super U, ? extends R> function, final boolean full) {
+        // Keep the completed snapshot available if extracting the keys fails. Taking the snapshot
+        // can itself have consumed and closed a one-shot stream.
+        final JoinIndex<Map<K, IntList>> index = JoinIndex.repeatable(state -> {
+            final OuterJoinRows<U> input = rows.get();
+            if (input == null) {
+                return null;
+            }
+            final List<U> values = input.values;
+            final Map<K, IntList> positions = new HashMap<>();
+
+            for (int i = 0, size = values.size(); i < size && !state.closed; i++) {
+                final K key = rightKeyExtractor.apply(values.get(i));
+                if (state.closed) {
+                    break;
+                }
+                positions.computeIfAbsent(key, k -> new IntList(1)).add(i);
+            }
+
+            return positions;
+        });
+
+        final Stream<R> joined = flatMap(left -> {
+            final Map<K, IntList> lookup = index.get();
+            final OuterJoinRows<U> current = rows.value;
+            if (lookup == null || current == null) {
+                return null;
+            }
+            final IntList positions = lookup.get(leftKeyExtractor.apply(left));
+
+            if (positions == null) {
+                return full ? Stream.of(function.apply(left, null)) : null;
+            }
+
+            return current.matches(left, positions.stream(), function);
+        });
+
+        return appendUnmatched(joined, rows, rightInput, function).onClose(index).onClose(rows);
+    }
+
+    private <U, R> Stream<R> predicateOuterJoin(final Collection<? extends U> right, final BiPredicate<? super T, ? super U> predicate,
+            final BiFunction<? super T, ? super U, ? extends R> function, final boolean full) {
+        final JoinIndex<OuterJoinRows<U>> rows = joinRows(right);
+        final Stream<R> joined = flatMap(left -> {
+            final OuterJoinRows<U> input = rows.get();
+            if (input == null) {
+                return null;
+            }
+            final IntStream positions = IntStream.range(0, input.values.size()).filter(i -> predicate.test(left, input.values.get(i)));
+            final Stream<R> matches = input.matches(left, positions, function);
+            return full ? matches.appendIfEmpty(() -> Stream.of(left).map(t -> function.apply(t, null))) : matches;
+        });
+
+        return this.<U, R> appendUnmatched(joined, rows, () -> Stream.of(right), function).onClose(rows);
+    }
+
+    private <U, R> Stream<R> appendUnmatched(final Stream<R> joined, final JoinIndex<OuterJoinRows<U>> rows,
+            final Supplier<? extends Stream<? extends U>> rightInput, final BiFunction<? super T, ? super U, ? extends R> function) {
+        return joined.append(deferTail(() -> {
+            final OuterJoinRows<U> current = rows.completed();
+            if (rows.closed) {
+                return Stream.empty();
+            }
+            // With no left rows, stream the right side on demand, including unbounded inputs.
+            return current == null ? rightInput.get().map(u -> function.apply(null, u)) : current.unmatched(function);
+        }));
     }
 
     /**
@@ -10538,28 +11458,6 @@ abstract class AbstractStream<T> extends Stream<T> {
     }
 
     /**
-     * Builds the right-side index of a {@code groupJoin} over a stream, closing {@code b} afterwards like the
-     * terminal {@code groupTo} this replaces did. A failure of the grouping (the right key extractor, the downstream
-     * collector or {@code b}'s own upstream) wins over a failing close handler of {@code b}, which is added to it as
-     * a suppressed exception.
-     *
-     * @see #groupRightSide(Iterator, Function, Collector)
-     */
-    static <U, K, D> Map<K, D> groupRightSide(final Stream<U> b, final Function<? super U, ? extends K> keyExtractor,
-            final Collector<? super U, ?, D> downstream) {
-        try {
-            return groupRightSide(b.iteratorEx(), keyExtractor, downstream);
-        } catch (final Throwable e) { // NOSONAR
-            // let the primary failure win over a close failure of b (LST/C-114 at a site the C-011 rewrite created); the
-            // other *Join(Stream) paths get this from the terminal they run on b (toMultimap/toList/toMap).
-            b.closeAfterFailure(e);
-            throw e;
-        } finally {
-            b.close();
-        }
-    }
-
-    /**
      * Groups the right side of a {@code groupJoin} by key. Like {@code groupTo}, this accepts a {@code null} key:
      * every {@code groupJoin} overload documents that keys use ordinary map equality, so a
      * {@code null} right key must match a {@code null} left key (as it does in {@code innerJoin}/{@code leftJoin}).
@@ -10572,9 +11470,14 @@ abstract class AbstractStream<T> extends Stream<T> {
      * @param downstream reduces the right elements sharing a key
      * @return a {@code HashMap} from key to the reduced right elements
      */
-    @SuppressWarnings("unchecked")
     static <U, K, D> Map<K, D> groupRightSide(final Iterator<? extends U> iterator, final Function<? super U, ? extends K> keyExtractor,
             final Collector<? super U, ?, D> downstream) {
+        return groupRightSide(iterator, keyExtractor, downstream, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <U, K, D> Map<K, D> groupRightSide(final Iterator<? extends U> iterator, final Function<? super U, ? extends K> keyExtractor,
+            final Collector<? super U, ?, D> downstream, final JoinIndex<?> index) {
         final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
         final BiConsumer<Object, ? super U> downstreamAccumulator = (BiConsumer<Object, ? super U>) downstream.accumulator();
         final Map<K, Object> result = new HashMap<>();
@@ -10582,22 +11485,46 @@ abstract class AbstractStream<T> extends Stream<T> {
         Object container = null;
         U next = null;
 
-        while (iterator.hasNext()) {
+        while (index == null ? iterator.hasNext() : index.hasNext(iterator)) {
             next = iterator.next();
+            if (index != null) {
+                index.checkOpen();
+            }
             key = keyExtractor.apply(next);
+            if (index != null) {
+                // keyExtractor may close the join stream; stop before invoking downstream callbacks.
+                index.checkOpen();
+            }
 
             if ((container = result.get(key)) == null) {
                 container = downstreamSupplier.get();
+                if (index != null) {
+                    index.checkOpen();
+                }
                 result.put(key, container);
             }
 
             downstreamAccumulator.accept(container, next);
         }
 
+        if (index != null) {
+            index.checkOpen();
+        }
+
         if (!isIdentityFinish(downstream)) {
             final Function<Object, Object> downstreamFinisher = (Function<Object, Object>) downstream.finisher();
 
-            result.replaceAll((k, v) -> downstreamFinisher.apply(v));
+            if (index == null) {
+                result.replaceAll((k, v) -> downstreamFinisher.apply(v));
+            } else {
+                // Check cancellation before each finisher call and after the pass so closing in a
+                // finisher or on another thread stops remaining groups and skips collectedGroups().
+                for (final Entry<K, Object> entry : result.entrySet()) {
+                    index.checkOpen();
+                    entry.setValue(downstreamFinisher.apply(entry.getValue()));
+                }
+                index.checkOpen();
+            }
         }
 
         return (Map<K, D>) result;
@@ -10611,44 +11538,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(b, "Iterator 'b' cannot be null");
         checkArgNotNull(predicate, cs.predicate);
 
-        final Function<T, Pair<T, List<U>>> mapper = new Function<>() {
-            private final Iterator<U> iter = b;
-            private final U none = (U) NONE;
-            private U next = none;
-
-            @Override
-            public Pair<T, List<U>> apply(final T t) {
-                final List<U> list = new ArrayList<>();
-
-                if (next == none) {
-                    if (iter.hasNext()) {
-                        next = iter.next();
-                    } else {
-                        return Pair.of(t, list);
-                    }
-                }
-
-                while (predicate.test(t, next)) {
-                    list.add(next);
-
-                    if (iter.hasNext()) {
-                        next = iter.next();
-                    } else {
-                        next = none;
-                        break;
-                    }
-                }
-
-                return Pair.of(t, list);
-            }
-        };
-
-        if (isParallel()) {
-            //noinspection resource
-            return sequential().map(mapper).parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads());
-        } else {
-            return map(mapper);
-        }
+        return joinByRange(b, predicate, Collectors.<U> toList(), Fn.pair());
     }
 
     @Override
@@ -10669,64 +11559,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(collector, cs.collector);
         checkArgNotNull(function, cs.function);
 
-        final Supplier<Object> supplier;
-        final BiConsumer<Object, ? super U> accumulator;
-        final Function<Object, D> finisher;
-        final boolean identityFinish;
-
-        // Collector accessors are user code too; a setup failure must release the source.
-        try {
-            supplier = (Supplier<Object>) collector.supplier();
-            accumulator = (BiConsumer<Object, ? super U>) collector.accumulator();
-            identityFinish = isIdentityFinish(collector);
-            finisher = identityFinish ? null : (Function<Object, D>) collector.finisher();
-        } catch (final Throwable e) {
-            closeAfterFailure(e);
-            throw e;
-        }
-
-        final Function<T, R> mapper = new Function<>() {
-            private final Iterator<U> iter = b;
-            private final U none = (U) NONE;
-            private U next = none;
-
-            @Override
-            public R apply(final T t) {
-                final Object container = supplier.get();
-
-                if (next == none) {
-                    if (iter.hasNext()) {
-                        next = iter.next();
-                    } else {
-                        // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                        // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                        return function.apply(t, identityFinish ? (D) container : finisher.apply(container));
-                    }
-                }
-
-                while (predicate.test(t, next)) {
-                    accumulator.accept(container, next);
-
-                    if (iter.hasNext()) {
-                        next = iter.next();
-                    } else {
-                        next = none;
-                        break;
-                    }
-                }
-
-                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                return function.apply(t, identityFinish ? (D) container : finisher.apply(container));
-            }
-        };
-
-        if (isParallel()) {
-            //noinspection resource
-            return sequential().map(mapper).parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads());
-        } else {
-            return map(mapper);
-        }
+        return joinRanges(b, predicate, collector, function, null);
     }
 
     @Override
@@ -10741,6 +11574,172 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkArgNotNull(function, cs.function);
         checkArgNotNull(mapperForUnJoinedElements, cs.mapperForUnJoinedElements);
 
+        return joinRanges(b, predicate, collector, function, mapperForUnJoinedElements);
+    }
+
+    private abstract static class RangeJoin<T, R> extends ObjIteratorEx<R> implements MappingCursor {
+        private final RangeJoin<?, ?> previous;
+        private RangeJoin<?, ?> successor;
+        private final ObjIteratorEx<T> left;
+        private final ArrayStream<T> array;
+        private int cursor;
+        boolean reading;
+
+        RangeJoin(final Stream<T> source) {
+            source.assertNotClosed();
+            if (source instanceof ArrayStream<T> rows) {
+                array = rows;
+                cursor = rows.fromIndex;
+                left = null;
+                previous = null;
+            } else {
+                array = null;
+                left = source instanceof IteratorStream<T> stream ? stream.elements : source.iteratorEx();
+                previous = IteratorStream.transformInput(left) instanceof RangeJoin<?, ?> join ? join : null;
+            }
+        }
+
+        @Override
+        public final ObjIteratorEx<?> selectedInput() {
+            // Expose the upstream link so circular defer/appendIfEmpty detection and stopped-probe
+            // fallbacks traverse through joinByRange just as they do through IteratorStream.Transform.
+            if (array != null) {
+                return cursor < array.toIndex ? ObjIteratorEx.of(array.elements, cursor, array.toIndex) : ObjIteratorEx.empty();
+            }
+            return left;
+        }
+
+        @Override
+        final Iterator<?> inputForTailCount() {
+            // Let takeLast().count() observe same-thread and concurrent close between range-join rows.
+            return this;
+        }
+
+        abstract R apply(T value);
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(reading);
+            if (previous != null) {
+                RangeJoin<?, ?> first = previous;
+                while (first.previous != null) {
+                    checkSelection(first.reading);
+                    first = first.previous;
+                }
+                return first.hasNext();
+            }
+            if (array != null) {
+                return cursor < array.toIndex;
+            }
+
+            reading = true;
+            try {
+                return isLazyInput(left) ? MappingCursor.hasNextThroughMaps(left) : left.hasNext();
+            } finally {
+                reading = false;
+            }
+        }
+
+        @Override
+        public final R next() {
+            checkSelection(reading);
+            if (previous != null) {
+                return nextLinked();
+            }
+            if (array != null) {
+                if (cursor >= array.toIndex) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+                return apply(array.elements[cursor++]);
+            }
+
+            final T value;
+            reading = true;
+            try {
+                value = left.next();
+            } finally {
+                reading = false;
+            }
+            return apply(value);
+        }
+
+        // Traverse consecutive joins without nesting a Java call for every stage. Each
+        // pending join owns its left row until its collector completes. Clear the link
+        // before the finisher so it can read this join again, even through an earlier alias.
+        private R nextLinked() {
+            RangeJoin<?, ?> pending = null;
+            try {
+                RangeJoin<?, ?> first = this;
+                while (first.previous != null) {
+                    checkSelection(first.reading);
+                    first.reading = true;
+                    first.successor = pending;
+                    pending = first;
+                    first = first.previous;
+                }
+
+                Object value = first.next();
+                while (pending != null) {
+                    final RangeJoin<?, ?> current = pending;
+                    pending = current.successor;
+                    current.successor = null;
+                    try {
+                        value = current.applyEarlierResult(value);
+                    } finally {
+                        current.reading = false;
+                    }
+                }
+                return (R) value;
+            } finally {
+                while (pending != null) {
+                    final RangeJoin<?, ?> current = pending;
+                    pending = current.successor;
+                    current.successor = null;
+                    current.reading = false;
+                }
+            }
+        }
+
+        private R applyEarlierResult(final Object value) {
+            return apply(IteratorStream.transformValue(left, value));
+        }
+
+        // Preserve ArrayStream.map preallocation. A finisher may read another row,
+        // so the initial capacity is only an upper bound.
+        @Override
+        public final <A> A[] toArray(final A[] a) {
+            checkSelection(reading);
+            if (array == null) {
+                return super.toArray(a);
+            }
+
+            N.requireNonNull(a, cs.a);
+            final A[] result = arrayTarget(a, array.toIndex - cursor);
+            final Object[] buffer = result;
+            int size = 0;
+            while (cursor < array.toIndex) {
+                buffer[size++] = apply(array.elements[cursor++]);
+            }
+            return ArrayStream.finishToArray(a, result, size);
+        }
+
+        @Override
+        public final List<R> toList() {
+            checkSelection(reading);
+            if (array == null) {
+                return super.toList();
+            }
+
+            final List<R> result = new ArrayList<>(array.toIndex - cursor);
+            while (cursor < array.toIndex) {
+                result.add(apply(array.elements[cursor++]));
+            }
+            return result;
+        }
+    }
+
+    private <U, D, R> Stream<R> joinRanges(final Iterator<U> b, final BiPredicate<? super T, ? super U> predicate, final Collector<? super U, ?, D> collector,
+            final BiFunction<? super T, ? super D, ? extends R> function, final Function<Iterator<U>, Stream<R>> mapperForUnJoinedElements) {
         final Supplier<Object> supplier;
         final BiConsumer<Object, ? super U> accumulator;
         final Function<Object, D> finisher;
@@ -10756,65 +11755,72 @@ abstract class AbstractStream<T> extends Stream<T> {
             closeAfterFailure(e);
             throw e;
         }
-        final U none = (U) NONE;
-        final Holder<U> nextValueHolder = Holder.of(none);
 
-        final Function<T, R> mapper = new Function<>() {
-            private final Iterator<U> iter = b;
-            private U next = none;
+        final GroupScan<Iterator<U>> scan = new GroupScan<>(this, b);
+        final class RangeMapper extends RangeJoin<T, R> {
+            private U next;
+            private boolean pending;
+
+            RangeMapper(final Stream<T> source) {
+                super(source);
+            }
 
             @Override
-            public R apply(final T t) {
-                final Object container = supplier.get();
-
-                if (next == none) {
-                    if (iter.hasNext()) {
-                        next = iter.next();
-                        nextValueHolder.setValue(next);
-                    } else {
-                        // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                        // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                        return function.apply(t, identityFinish ? (D) container : finisher.apply(container));
-                    }
-                }
-
-                // nextValueHolder always mirrors next (set right after every fetch), so a predicate or accumulator failure
-                // leaves the lookahead element for a retry and for the unjoined tail; an element whose accumulator.accept
-                // threw stays the lookahead and is offered again.
-                while (predicate.test(t, next)) {
-                    accumulator.accept(container, next);
-
-                    if (iter.hasNext()) {
-                        next = iter.next();
-                        nextValueHolder.setValue(next);
-                    } else {
-                        next = none;
-                        nextValueHolder.setValue(none);
-                        break;
-                    }
-                }
-
-                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
-                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
-                return function.apply(t, identityFinish ? (D) container : finisher.apply(container));
+            R apply(final T t) {
+                return function.apply(t, collectMatches(t));
             }
-        };
 
-        if (isParallel()) {
-            //noinspection resource
-            return sequential().map(mapper)
-                    // value == none also occurs when this (left) stream was empty and the mapper never
-                    // ran: the untouched iterator must still be routed to mapperForUnJoinedElements.
-                    .append(deferTail(() -> nextValueHolder.value() == none ? (b.hasNext() ? mapperForUnJoinedElements.apply(b) : Stream.<R> empty())
-                            : mapperForUnJoinedElements.apply(Iterators.concat(ObjIterator.of(nextValueHolder.value()), b))))
-                    .parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads());
-        } else {
-            //noinspection resource
-            // value == none also occurs when this (left) stream was empty and the mapper never
-            // ran: the untouched iterator must still be routed to mapperForUnJoinedElements.
-            return map(mapper).append(deferTail(() -> nextValueHolder.value() == none ? (b.hasNext() ? mapperForUnJoinedElements.apply(b) : Stream.<R> empty())
-                    : mapperForUnJoinedElements.apply(Iterators.concat(ObjIterator.of(nextValueHolder.value()), b))));
+            private D collectMatches(final T t) {
+                final Object container;
+                reading = true;
+                try {
+                    container = supplier.get();
+
+                    int groupSize = 0;
+                    while (pending || (groupSize == 0 ? scan.hasNext() : scan.hasNextInGroup(groupSize))) {
+                        if (!pending) {
+                            next = scan.input().next();
+                            pending = true;
+                        }
+
+                        if (!predicate.test(t, next)) {
+                            break;
+                        }
+
+                        // A failed test or accumulation keeps the lookahead for a retry. Once accepted, release it
+                        // before the next source read so a failed read cannot make the next range include it again.
+                        accumulator.accept(container, next);
+                        groupSize++;
+                        pending = false;
+                        next = null;
+                    }
+                } finally {
+                    reading = false;
+                }
+
+                return identityFinish ? (D) container : finisher.apply(container);
+            }
+
+            Stream<R> tail() {
+                if (pending) {
+                    return mapperForUnJoinedElements.apply(Iterators.concat(ObjIterator.of(next), scan.input()));
+                }
+
+                // With an empty left side the right iterator is untouched. Otherwise its end may already be known.
+                return scan.hasNext() ? mapperForUnJoinedElements.apply(scan.input()) : Stream.empty();
+            }
         }
+
+        final boolean parallel = isParallel();
+        final Stream<T> source = parallel ? sequential() : this;
+        final RangeMapper mapper = new RangeMapper(source);
+        Stream<R> joined = source.newStream(mapper);
+
+        if (mapperForUnJoinedElements != null) {
+            joined = joined.append(deferTail(mapper::tail));
+        }
+
+        return parallel ? joined.parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads()) : joined;
     }
 
     @Override
@@ -10827,9 +11833,9 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkJoinPartner(b);
 
         try {
-            return joinByRange(b.iteratorEx(), predicate).onClose(newCloseHandler(b));
+            return joinByRange(b.iteratorForPipeline(), predicate).onClose(newCloseHandler(b));
         } catch (final Throwable e) {
-            // Construction can fail after acquiring b.iteratorEx() before the joined stream owns the right-hand close handler.
+            // Construction can fail before the joined stream owns the right-hand close handler.
             closeAfterFailure(e);
             closeOpenedSource(b, e);
             throw e;
@@ -10856,9 +11862,9 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkJoinPartner(b);
 
         try {
-            return ((Stream<R>) joinByRange(b.iteratorEx(), predicate, collector, function)).onClose(newCloseHandler(b));
+            return ((Stream<R>) joinByRange(b.iteratorForPipeline(), predicate, collector, function)).onClose(newCloseHandler(b));
         } catch (final Throwable e) {
-            // Construction can fail after acquiring b.iteratorEx() before the joined stream owns the right-hand close handler.
+            // Construction can fail before the joined stream owns the right-hand close handler.
             closeAfterFailure(e);
             closeOpenedSource(b, e);
             throw e;
@@ -10879,6 +11885,7 @@ abstract class AbstractStream<T> extends Stream<T> {
         checkJoinPartner(b);
 
         try {
+            // The callback can retain the remaining right-hand iterator, so this acquisition is public.
             return joinByRange(b.iteratorEx(), predicate, collector, function, mapperForUnJoinedElements).onClose(newCloseHandler(b));
         } catch (final Throwable e) {
             // Construction can fail after acquiring b.iteratorEx() before the joined stream owns the right-hand close handler.

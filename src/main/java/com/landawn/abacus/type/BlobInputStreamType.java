@@ -29,7 +29,9 @@ import java.sql.SQLException;
  *
  * <p>When reading, the returned stream reads directly from the underlying BLOB object.
  * Callers must close the stream after use; closing it also releases the internally acquired
- * {@code Blob} locator.</p>
+ * {@code Blob} locator.
+ * Once closed, attempts to read data throw {@link java.io.IOException}. Further calls to
+ * {@code close()} have no effect, even if the first close failed.</p>
  *
  * @see InputStreamType
  * @see java.sql.Blob

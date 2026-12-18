@@ -28,6 +28,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
@@ -75,7 +76,9 @@ import java.util.function.Predicate;
  * <p>Outside Android, queue and iterator sources run each subscription on its own platform daemon thread.
  * There is no fixed source-thread limit; each active source occupies an OS thread, including while waiting.
  * Timer and interval sources use the scheduled executors. Distinct operators retain their uniqueness
- * history during an active subscription and release it when the subscription terminates.</p>
+ * history during an active subscription and release it when the subscription terminates. Built-in sources
+ * release their callback chain at termination. An active queue or iterator task retains its input only
+ * until the task returns.</p>
  * <p>A fatal {@link Error} also stops the subscription and releases timed state, then propagates
  * unchanged from the failing task. It does not invoke an additional terminal callback. Failures
  * while submitting or starting source work likewise release resources before propagating.</p>
@@ -92,9 +95,9 @@ public abstract class Observer<T> {
 
     private static final AtomicInteger WORKER_ID = new AtomicInteger();
 
-    private static final Object NONE = ClassUtil.newNullSentinel();
+    private static final Object NONE = new ClassUtil.None();
 
-    private static final Object COMPLETE_FLAG = ClassUtil.newNullSentinel();
+    private static final Object COMPLETE_FLAG = new ClassUtil.None();
 
     /**
      * Legacy interval multiplier retained for source and binary compatibility. Current timed
@@ -116,9 +119,9 @@ public abstract class Observer<T> {
     };
 
     /**
-     * Shared executor used to execute each asynchronous emission loop on its own platform daemon thread for
-     * {@link BlockingQueueObserver} and {@link IteratorObserver} subscriptions.
-     * On Android, delegates to {@link AndroidUtil#getThreadPoolExecutor()}.
+     * Shared executor for {@link #of(BlockingQueue) queue}, {@link #of(Collection) collection} and
+     * {@link #of(Iterator) iterator} subscriptions. Each asynchronous emission loop uses its own
+     * daemon platform thread, except on Android where it uses {@link AndroidUtil#getThreadPoolExecutor()}.
      */
     protected static final Executor asyncExecutor;
 
@@ -143,27 +146,37 @@ public abstract class Observer<T> {
     }
 
     /**
-     * Scheduled executor used by intermediate operators (debounce, throttleFirst/throttleLast, buffer)
+     * Scheduled executor used by intermediate operators (debounce, throttleLast and buffer)
      * to schedule deferred or periodic tasks within the processing pipeline.
      */
-    protected static final ScheduledThreadPoolExecutor schedulerForIntermediateOp = new ScheduledThreadPoolExecutor(
-            IOUtil.IS_PLATFORM_ANDROID ? Math.max(8, IOUtil.CPU_CORES) : N.max(64, IOUtil.CPU_CORES * 8), daemonThreadFactory("abacus-observer-intermediate-"));
+    protected static final ScheduledThreadPoolExecutor schedulerForIntermediateOp = new ObserverScheduler("abacus-observer-intermediate-");
 
     /**
-     * Scheduled executor used by terminal observe operations ({@link TimerObserver},
-     * {@link IntervalObserver}) to emit items on a scheduled basis.
+     * Schedules emissions from {@link #timer(long) timers} and {@link #interval(long) periodic sources}.
      */
-    protected static final ScheduledThreadPoolExecutor schedulerForObserveOp = new ScheduledThreadPoolExecutor(
-            IOUtil.IS_PLATFORM_ANDROID ? Math.max(8, IOUtil.CPU_CORES) : N.max(64, IOUtil.CPU_CORES * 8), daemonThreadFactory("abacus-observer-terminal-"));
+    protected static final ScheduledThreadPoolExecutor schedulerForObserveOp = new ObserverScheduler("abacus-observer-terminal-");
 
     static {
-        // Timed pipelines frequently cancel tasks with long delays. Remove them immediately so
-        // cancelled futures do not retain their observer/dispatcher graphs until the delay expires.
-        schedulerForIntermediateOp.setRemoveOnCancelPolicy(true);
-        schedulerForObserveOp.setRemoveOnCancelPolicy(true);
-
         stopOnJvmExit(schedulerForIntermediateOp);
         stopOnJvmExit(schedulerForObserveOp);
+    }
+
+    static final class ObserverScheduler extends ScheduledThreadPoolExecutor {
+        ObserverScheduler(final String threadNamePrefix) {
+            super(IOUtil.IS_PLATFORM_ANDROID ? Math.max(8, IOUtil.CPU_CORES) : N.max(64, IOUtil.CPU_CORES * 8), daemonThreadFactory(threadNamePrefix));
+            setRemoveOnCancelPolicy(true);
+        }
+
+        @Override
+        protected void afterExecute(final Runnable task, final Throwable failure) {
+            super.afterExecute(task, failure);
+
+            // A periodic task can be cancelled after its callback returns but before the executor
+            // requeues it. At cancellation time there is nothing in the delay queue to remove.
+            if (task instanceof RunnableScheduledFuture<?> scheduled && scheduled.isPeriodic() && scheduled.isCancelled() && getRemoveOnCancelPolicy()) {
+                remove(task);
+            }
+        }
     }
 
     /**
@@ -197,7 +210,7 @@ public abstract class Observer<T> {
      * Periodic buffer tasks tracked for cancellation when a subscription terminates. The mapped
      * delay is retained for binary/source compatibility with the existing internal representation.
      */
-    protected final Map<ScheduledFuture<?>, Long> scheduledFutures = new LinkedHashMap<>();
+    protected final Map<ScheduledFuture<?>, Long> scheduledFutures;
 
     /** The head of the dispatcher chain that receives items from the upstream source. */
     protected final Dispatcher<Object> dispatcher;
@@ -213,12 +226,12 @@ public abstract class Observer<T> {
     private boolean subscribed;
 
     // Always acquire this gate before an operator's local lock, including in scheduled callbacks.
-    private final Object eventGate = new Object();
+    private final Object eventGate;
     private boolean lifecycleFinished;
     private boolean terminalDelivered;
     private Exception terminalFailure;
-    private final List<Runnable> terminationActions = new ArrayList<>();
-    private final Object waitGate = new Object();
+    private final List<Runnable> terminationActions;
+    private final Object waitGate;
     private Thread pollingThread;
     private boolean internalWakeup;
     private ScheduledFuture<?> sourceFuture;
@@ -260,11 +273,14 @@ public abstract class Observer<T> {
             if (lifecycleFinished) {
                 return;
             }
-            // Close the lifecycle before flushing: a downstream limit can reenter the terminal path.
+
+            // Close the lifecycle before flushing. A downstream limit can reenter the terminal path.
             lifecycleFinished = true;
             hasMore = false;
+
             try {
                 stopSource();
+
                 if (!terminalDelivered) {
                     if (error == null) {
                         dispatcher.onComplete();
@@ -273,55 +289,98 @@ public abstract class Observer<T> {
                     }
                 }
             } catch (final Throwable failure) {
-                abortSubscription(failure);
+                releaseSubscription(failure);
                 throw failure;
-            } finally {
-                try {
-                    for (final Runnable cleanup : terminationActions) {
-                        cleanup.run();
-                    }
-                    terminationActions.clear();
-                    cancelScheduledFutures();
-                } catch (final Throwable failure) {
-                    abortSubscription(failure);
-                    throw failure;
-                }
             }
+
+            releaseSubscription(null);
         }
     }
 
-    // Abort does not emit an Exception-valued terminal signal. Continue cleanup even if one
-    // action fails, preserving the original failure rather than replacing it with cleanup errors.
+    // Aborting a failed task must not send another terminal signal.
     private void abortSubscription(final Throwable failure) {
         synchronized (eventGate) {
+            if (lifecycleFinished) {
+                return;
+            }
+
             lifecycleFinished = true;
             hasMore = false;
+
             try {
                 stopSource();
             } catch (final Throwable cleanupFailure) {
-                if (cleanupFailure != failure) {
-                    failure.addSuppressed(cleanupFailure);
-                }
+                combineFailures(failure, cleanupFailure);
             }
-            // A terminal callback may fail after lifecycleFinished was set, so do not return early.
-            for (final Runnable cleanup : terminationActions) {
-                try {
-                    cleanup.run();
-                } catch (final Throwable cleanupFailure) {
-                    if (cleanupFailure != failure) {
-                        failure.addSuppressed(cleanupFailure);
-                    }
-                }
-            }
-            terminationActions.clear();
+
+            releaseSubscription(failure);
+        }
+    }
+
+    // Called once under eventGate. Retrying the entire list after a cleanup throws can
+    // release an already returned resource twice and hide the first exception.
+    private void releaseSubscription(final Throwable primary) {
+        Throwable failure = primary;
+
+        for (final Runnable cleanup : terminationActions) {
             try {
-                cancelScheduledFutures();
+                cleanup.run();
             } catch (final Throwable cleanupFailure) {
-                if (cleanupFailure != failure) {
-                    failure.addSuppressed(cleanupFailure);
-                }
+                failure = combineFailures(failure, cleanupFailure);
             }
         }
+
+        terminationActions.clear();
+
+        try {
+            cancelScheduledFutures();
+        } catch (final Throwable cleanupFailure) {
+            failure = combineFailures(failure, cleanupFailure);
+        } finally {
+            // The single-use handle can outlive its callbacks and any values they captured.
+            dispatcher.downDispatcher = null;
+            lastOperator = null;
+            terminalFailure = null;
+        }
+
+        if (primary == null) {
+            rethrowCleanupFailure(failure);
+        }
+    }
+
+    private static void rethrowCleanupFailure(final Throwable failure) {
+        // Unwrapping a runtime wrapper here would also discard its suppressed failures.
+        if (failure instanceof RuntimeException e) {
+            throw e;
+        }
+
+        if (failure != null) {
+            throw ExceptionUtil.toRuntimeException(failure, true, true);
+        }
+    }
+
+    private static Throwable combineFailures(final Throwable first, final Throwable next) {
+        if (first == null) {
+            return next;
+        }
+
+        if (first != next) {
+            first.addSuppressed(next);
+        }
+
+        return first;
+    }
+
+    private static <T> void installSubscription(final Observer<T> source, final Consumer<? super T> action, final Consumer<? super Exception> onError,
+            final Runnable onComplete) {
+        source.appendOperator(new DispatcherBase<>(e -> source.deliverError(onError, e), () -> source.deliverComplete(onComplete)) {
+            @Override
+            public void onNext(final Object param) {
+                action.accept((T) param);
+            }
+        });
+
+        source.startSubscriptionActions();
     }
 
     private void startSource(final Runnable submission) {
@@ -334,11 +393,12 @@ public abstract class Observer<T> {
     }
 
     private void stopSource() {
-        if (sourceFuture != null) {
-            sourceFuture.cancel(false);
-        }
-        // Register and interrupt only the queue-polling region, never the user's onNext callback.
         synchronized (waitGate) {
+            if (sourceFuture != null) {
+                sourceFuture.cancel(false);
+            }
+
+            // Interrupt only a queue poll, never a user's onNext callback.
             if (pollingThread != null && pollingThread != Thread.currentThread()) {
                 internalWakeup = true;
                 pollingThread.interrupt();
@@ -363,10 +423,11 @@ public abstract class Observer<T> {
     }
 
     private void publishSourceFuture(final ScheduledFuture<?> future) {
-        synchronized (eventGate) {
+        // A zero-delay callback can already hold eventGate and wait for observe() to return.
+        // Serialize publication with stopSource instead. Each stop closes hasMore before taking waitGate.
+        synchronized (waitGate) {
             sourceFuture = future;
-            // A zero-delay invocation can finish before schedule() returns its future.
-            if (lifecycleFinished) {
+            if (!hasMore) {
                 future.cancel(false);
             }
         }
@@ -419,17 +480,23 @@ public abstract class Observer<T> {
     }
 
     /** Deferred initializers for timed intermediate operators. They run only after a terminal dispatcher is installed. */
-    private final List<Runnable> subscriptionActions = new ArrayList<>();
+    private final List<Runnable> subscriptionActions;
 
     // One owner holds all source/lifecycle state. Facades change only the element type advertised to
     // callers; the current-stage guard prevents a retained earlier type from reaching the new tail.
     private final Observer<?> pipelineOwner;
     private Observer<?> currentStage = this;
-    private final ThreadLocal<Observer<?>> subscriptionDelegate = new ThreadLocal<>();
+    private final ThreadLocal<Observer<?>> subscriptionDelegate;
 
     private Observer(final Observer<?> owner) {
         dispatcher = owner.dispatcher;
         pipelineOwner = owner;
+        scheduledFutures = owner.scheduledFutures;
+        eventGate = owner.eventGate;
+        waitGate = owner.waitGate;
+        terminationActions = owner.terminationActions;
+        subscriptionActions = owner.subscriptionActions;
+        subscriptionDelegate = owner.subscriptionDelegate;
     }
 
     @SuppressWarnings("unchecked")
@@ -452,6 +519,66 @@ public abstract class Observer<T> {
         mutation.run();
         pipelineOwner.currentStage = next;
         return next;
+    }
+
+    // The built-in head only appends operators. Remember the last one we attached, while
+    // continuing to honor any custom head's append override and its own chain management.
+    private Dispatcher<Object> lastOperator;
+
+    private void appendOperator(final Dispatcher<Object> operator) {
+        if (dispatcher.getClass() == Dispatcher.class) {
+            (lastOperator == null ? dispatcher : lastOperator).append(operator);
+            lastOperator = operator;
+        } else {
+            dispatcher.append(operator);
+        }
+    }
+
+    private void appendTransform(final Function<Object, ?> transform) {
+        if (lastOperator instanceof Transforms steps && steps.downDispatcher == null) {
+            steps.add(transform);
+        } else {
+            appendOperator(new Transforms(transform));
+        }
+    }
+
+    // Run adjacent maps and filters in order without adding a stack frame per operation.
+    // A private sentinel keeps a rejected item distinct from a mapper returning null.
+    private static final class Transforms extends Dispatcher<Object> {
+        private static final Object REJECTED = new Object();
+        private final Function<Object, ?> first;
+        private List<Function<Object, ?>> rest;
+
+        Transforms(final Function<Object, ?> first) {
+            this.first = first;
+        }
+
+        void add(final Function<Object, ?> transform) {
+            if (rest == null) {
+                rest = new ArrayList<>(4);
+            }
+
+            rest.add(transform);
+        }
+
+        @Override
+        public void onNext(final Object input) {
+            if (downDispatcher == null) {
+                return;
+            }
+
+            Object value = first.apply(input);
+
+            if (rest != null) {
+                for (int i = 0, n = rest.size(); i < n && value != REJECTED; i++) {
+                    value = rest.get(i).apply(value);
+                }
+            }
+
+            if (value != REJECTED) {
+                downDispatcher.onNext(value);
+            }
+        }
     }
 
     private static final class TypedStage<R> extends Observer<R> {
@@ -493,6 +620,12 @@ public abstract class Observer<T> {
     protected Observer(final Dispatcher<Object> dispatcher) throws IllegalArgumentException {
         this.dispatcher = N.checkArgNotNull(dispatcher, cs.dispatcher);
         pipelineOwner = this;
+        scheduledFutures = new LinkedHashMap<>();
+        eventGate = new Object();
+        waitGate = new Object();
+        terminationActions = new ArrayList<>();
+        subscriptionActions = new ArrayList<>();
+        subscriptionDelegate = new ThreadLocal<>();
     }
 
     /**
@@ -548,24 +681,37 @@ public abstract class Observer<T> {
 
     /** Starts deferred intermediate work after the terminal dispatcher has been appended. */
     protected final void startSubscriptionActions() {
+        if (this != pipelineOwner) {
+            pipelineOwner.startSubscriptionActions();
+            return;
+        }
+
         final List<Runnable> actions;
 
         synchronized (this) {
+            if (subscriptionActions.isEmpty()) {
+                return;
+            }
+
             actions = new ArrayList<>(subscriptionActions);
             subscriptionActions.clear();
         }
 
-        try {
-            for (final Runnable action : actions) {
-                synchronized (eventGate) {
-                    if (!lifecycleFinished && hasMore) {
-                        action.run();
+        // Install the whole chain and keep eventGate held through abortSubscription(e) on failure
+        // so a timer started by an earlier action cannot deliver into a half-started pipeline.
+        synchronized (eventGate) {
+            try {
+                for (final Runnable action : actions) {
+                    if (!hasMore || lifecycleFinished) {
+                        break;
                     }
+
+                    action.run();
                 }
+            } catch (final Throwable e) {
+                abortSubscription(e);
+                throw e;
             }
-        } catch (final Throwable e) {
-            abortSubscription(e);
-            throw e;
         }
     }
 
@@ -575,6 +721,7 @@ public abstract class Observer<T> {
      * causing an Observer created via {@link #of(BlockingQueue)} to stop polling and invoke
      * its completion handler. The flag is first offered to the queue and, if the queue is
      * full, is inserted with a blocking {@code put}.
+     * The marker is a control message. Moving it to another observed queue also signals completion there.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -605,8 +752,8 @@ public abstract class Observer<T> {
     }
 
     /**
-     * Creates an Observer from a BlockingQueue. When subscribed, the Observer blocks waiting
-     * for elements and emits each one until it encounters the completion flag (added via
+     * Creates an Observer from a BlockingQueue. A background worker waits for elements
+     * and emits each one until it encounters the completion flag (added via
      * {@link #complete(BlockingQueue)}) or until emission is stopped by a downstream operator
      * such as {@link #limit(long)}. An empty queue does not stop emission; the Observer waits
      * indefinitely for the next element.
@@ -838,15 +985,8 @@ public abstract class Observer<T> {
      */
     public Observer<T> debounce(final long intervalDurationInMillis) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().debounceInternal(intervalDurationInMillis);
+        ownerForStage().sampleLatest(intervalDurationInMillis, TimeUnit.MILLISECONDS, Sampling.DEBOUNCE);
         return this;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code intervalDurationInMillis} is negative
-     */
-    private Observer<T> debounceInternal(final long intervalDurationInMillis) throws IllegalArgumentException {
-        return debounceInternal(intervalDurationInMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -872,164 +1012,7 @@ public abstract class Observer<T> {
      */
     public Observer<T> debounce(final long intervalDuration, final TimeUnit unit) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().debounceInternal(intervalDuration, unit);
-        return this;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code intervalDuration} is negative or {@code unit} is {@code null}
-     */
-    private Observer<T> debounceInternal(final long intervalDuration, final TimeUnit unit) throws IllegalArgumentException {
-        N.checkArgument(intervalDuration >= 0, "Interval cannot be negative");
-        N.checkArgNotNull(unit, "Time unit cannot be null");
-
-        if (intervalDuration == 0) {
-            return this;
-        }
-
-        final long intervalDurationInNanos = unit.toNanos(intervalDuration);
-
-        dispatcher.append(new Dispatcher<>() {
-            private final Object terminalSignal = new Object();
-            { //NOSONAR
-                terminationActions.add(() -> terminate(false));
-            }
-            private ScheduledFuture<?> future;
-            private long generation = 0;
-            private boolean terminated = false;
-
-            @Override
-            public void onNext(final Object param) {
-                Exception schedulingFailure = null;
-
-                synchronized (holder) {
-                    if (terminated) {
-                        return;
-                    }
-
-                    holder.setValue(param);
-
-                    if (future != null) {
-                        future.cancel(false);
-                    }
-
-                    final long scheduledGeneration = ++generation;
-
-                    try {
-                        future = schedulerForIntermediateOp.schedule(() -> runEvent(() -> emitPending(scheduledGeneration)), intervalDurationInNanos,
-                                TimeUnit.NANOSECONDS);
-                    } catch (final Exception e) {
-                        terminated = true;
-                        holder.setValue(NONE);
-                        hasMore = false;
-                        schedulingFailure = e;
-                    }
-                }
-
-                if (schedulingFailure != null) {
-                    super.onError(schedulingFailure);
-                }
-            }
-
-            @Override
-            public void onError(final Exception error) {
-                if (terminate(false)) {
-                    super.onError(error);
-                }
-            }
-
-            @Override
-            public void onComplete() {
-                final Object pending = takePendingOnTermination(true);
-
-                if (pending == terminalSignal) {
-                    return;
-                }
-
-                if (pending != NONE && downDispatcher != null && !isLimitReached()) {
-                    try {
-                        downDispatcher.onNext(pending);
-                    } catch (final Exception e) {
-                        if (terminalDelivered) {
-                            throw ExceptionUtil.toRuntimeException(e, true);
-                        }
-                        super.onError(e);
-                        return;
-                    }
-                }
-
-                super.onComplete();
-            }
-
-            private void emitPending(final long scheduledGeneration) {
-                Exception failure = null;
-
-                synchronized (holder) {
-                    if (terminated || scheduledGeneration != generation) {
-                        return;
-                    }
-
-                    final Object pending = holder.value();
-                    holder.setValue(NONE);
-                    future = null;
-
-                    if (pending != NONE && downDispatcher != null && !isLimitReached()) {
-                        try {
-                            // Keep the state lock while delivering so a terminal signal cannot
-                            // overtake this scheduled onNext.
-                            downDispatcher.onNext(pending);
-                        } catch (final Exception e) {
-                            terminated = true;
-                            generation++;
-                            hasMore = false;
-                            failure = e;
-                        }
-                    }
-                }
-
-                if (failure != null) {
-                    if (terminalDelivered) {
-                        throw ExceptionUtil.toRuntimeException(failure, true);
-                    }
-                    super.onError(failure);
-                }
-            }
-
-            private boolean terminate(final boolean keepPending) {
-                synchronized (holder) {
-                    if (terminated) {
-                        return false;
-                    }
-
-                    terminated = true;
-                    generation++;
-
-                    if (future != null) {
-                        future.cancel(false);
-                        future = null;
-                    }
-
-                    if (!keepPending) {
-                        holder.setValue(NONE);
-                    }
-
-                    return true;
-                }
-            }
-
-            private Object takePendingOnTermination(final boolean keepPending) {
-                synchronized (holder) {
-                    if (!terminate(keepPending)) {
-                        return terminalSignal;
-                    }
-
-                    final Object pending = holder.value();
-                    holder.setValue(NONE);
-                    return pending;
-                }
-            }
-        });
-
+        ownerForStage().sampleLatest(intervalDuration, unit, Sampling.DEBOUNCE);
         return this;
     }
 
@@ -1063,15 +1046,8 @@ public abstract class Observer<T> {
      */
     public Observer<T> throttleFirst(final long intervalDurationInMillis) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().throttleFirstInternal(intervalDurationInMillis);
+        ownerForStage().throttleFirstInternal(intervalDurationInMillis, TimeUnit.MILLISECONDS);
         return this;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code intervalDurationInMillis} is negative
-     */
-    private Observer<T> throttleFirstInternal(final long intervalDurationInMillis) throws IllegalArgumentException {
-        return throttleFirstInternal(intervalDurationInMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -1108,17 +1084,17 @@ public abstract class Observer<T> {
     /**
      * @throws IllegalArgumentException if {@code intervalDuration} is negative or {@code unit} is {@code null}
      */
-    private Observer<T> throttleFirstInternal(final long intervalDuration, final TimeUnit unit) throws IllegalArgumentException {
+    private void throttleFirstInternal(final long intervalDuration, final TimeUnit unit) throws IllegalArgumentException {
         N.checkArgument(intervalDuration >= 0, "Interval cannot be negative");
         N.checkArgNotNull(unit, "Time unit cannot be null");
 
         if (intervalDuration == 0) {
-            return this;
+            return;
         }
 
         final long intervalDurationInNanos = unit.toNanos(intervalDuration);
 
-        dispatcher.append(new Dispatcher<>() {
+        appendOperator(new Dispatcher<>() {
             private long lastEmissionTime;
             private boolean hasEmitted;
             private boolean terminated;
@@ -1227,8 +1203,6 @@ public abstract class Observer<T> {
                 }
             }
         });
-
-        return this;
     }
 
     /**
@@ -1257,15 +1231,8 @@ public abstract class Observer<T> {
      */
     public Observer<T> throttleLast(final long intervalDurationInMillis) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().throttleLastInternal(intervalDurationInMillis);
+        ownerForStage().sampleLatest(intervalDurationInMillis, TimeUnit.MILLISECONDS, Sampling.THROTTLE_LAST);
         return this;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code intervalDurationInMillis} is negative
-     */
-    private Observer<T> throttleLastInternal(final long intervalDurationInMillis) throws IllegalArgumentException {
-        return throttleLastInternal(intervalDurationInMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -1291,56 +1258,69 @@ public abstract class Observer<T> {
      */
     public Observer<T> throttleLast(final long intervalDuration, final TimeUnit unit) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().throttleLastInternal(intervalDuration, unit);
+        ownerForStage().sampleLatest(intervalDuration, unit, Sampling.THROTTLE_LAST);
         return this;
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code intervalDuration} is negative or {@code unit} is {@code null}
-     */
-    private Observer<T> throttleLastInternal(final long intervalDuration, final TimeUnit unit) throws IllegalArgumentException {
+    private enum Sampling {
+        DEBOUNCE, THROTTLE_LAST
+    }
+
+    // Both operators retain the latest item. Only debounce restarts the delay on every arrival
+    // and flushes an incomplete window on normal completion.
+    private void sampleLatest(final long intervalDuration, final TimeUnit unit, final Sampling mode) {
         N.checkArgument(intervalDuration >= 0, "Interval cannot be negative");
         N.checkArgNotNull(unit, "Time unit cannot be null");
 
         if (intervalDuration == 0) {
-            return this;
+            return;
         }
 
         final long intervalDurationInNanos = unit.toNanos(intervalDuration);
 
-        dispatcher.append(new Dispatcher<>() {
-            { //NOSONAR
+        appendOperator(new Dispatcher<>() {
+            private ScheduledFuture<?> future;
+            private long generation;
+            private boolean terminated;
+
+            {
                 terminationActions.add(this::terminate);
             }
-            private ScheduledFuture<?> future;
-            private boolean terminated = false;
 
             @Override
-            public void onNext(final Object param) {
-                Exception schedulingFailure = null;
+            public void onNext(final Object value) {
+                Exception failure = null;
 
                 synchronized (holder) {
                     if (terminated) {
                         return;
                     }
 
-                    if (holder.value() == NONE) {
-                        try {
-                            future = schedulerForIntermediateOp.schedule(() -> runEvent(this::emitPending), intervalDurationInNanos, TimeUnit.NANOSECONDS);
-                        } catch (final Exception e) {
-                            terminated = true;
-                            hasMore = false;
-                            schedulingFailure = e;
+                    // The protected holder's initial value and null can both be data.
+                    // The outstanding task, independent of the payload, identifies an open window.
+                    holder.setValue(value);
+                    if (future != null) {
+                        if (mode == Sampling.THROTTLE_LAST) {
+                            return;
                         }
+
+                        future.cancel(false);
+                        future = null;
                     }
 
-                    if (!terminated) {
-                        holder.setValue(param);
+                    final long scheduledGeneration = ++generation;
+                    try {
+                        future = schedulerForIntermediateOp.schedule(() -> runEvent(() -> emitPending(scheduledGeneration)), intervalDurationInNanos,
+                                TimeUnit.NANOSECONDS);
+                    } catch (final Exception e) {
+                        terminate();
+                        hasMore = false;
+                        failure = e;
                     }
                 }
 
-                if (schedulingFailure != null) {
-                    super.onError(schedulingFailure);
+                if (failure != null) {
+                    super.onError(failure);
                 }
             }
 
@@ -1353,29 +1333,47 @@ public abstract class Observer<T> {
 
             @Override
             public void onComplete() {
-                if (terminate()) {
-                    super.onComplete();
-                }
-            }
-
-            private void emitPending() {
-                Exception failure = null;
-
+                final boolean flush;
+                final Object pending;
                 synchronized (holder) {
                     if (terminated) {
+                        return;
+                    }
+
+                    flush = mode == Sampling.DEBOUNCE && future != null;
+                    pending = holder.value();
+                    terminate();
+                }
+
+                if (flush && downDispatcher != null && !isLimitReached()) {
+                    try {
+                        downDispatcher.onNext(pending);
+                    } catch (final Exception e) {
+                        reportFailure(e);
+                        return;
+                    }
+                }
+
+                super.onComplete();
+            }
+
+            private void emitPending(final long scheduledGeneration) {
+                Exception failure = null;
+                synchronized (holder) {
+                    // Cancellation cannot withdraw an earlier callback already waiting at the event gate.
+                    if (terminated || future == null || scheduledGeneration != generation) {
                         return;
                     }
 
                     final Object pending = holder.value();
                     holder.setValue(NONE);
                     future = null;
-
-                    if (pending != NONE && downDispatcher != null && !isLimitReached()) {
+                    if (downDispatcher != null && !isLimitReached()) {
                         try {
-                            // Serialize delivery with terminal signals.
+                            // A terminal signal must not overtake the reserved item.
                             downDispatcher.onNext(pending);
                         } catch (final Exception e) {
-                            terminated = true;
+                            terminate();
                             hasMore = false;
                             failure = e;
                         }
@@ -1383,11 +1381,16 @@ public abstract class Observer<T> {
                 }
 
                 if (failure != null) {
-                    if (terminalDelivered) {
-                        throw ExceptionUtil.toRuntimeException(failure, true);
-                    }
-                    super.onError(failure);
+                    reportFailure(failure);
                 }
+            }
+
+            private void reportFailure(final Exception failure) {
+                if (terminalDelivered) {
+                    throw ExceptionUtil.toRuntimeException(failure, true);
+                }
+
+                super.onError(failure);
             }
 
             private boolean terminate() {
@@ -1408,8 +1411,6 @@ public abstract class Observer<T> {
                 }
             }
         });
-
-        return this;
     }
 
     /**
@@ -1434,15 +1435,8 @@ public abstract class Observer<T> {
      */
     public Observer<T> delay(final long delayInMillis) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().delayInternal(delayInMillis);
+        ownerForStage().delayInternal(delayInMillis, TimeUnit.MILLISECONDS);
         return this;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code delayInMillis} is negative
-     */
-    private Observer<T> delayInternal(final long delayInMillis) throws IllegalArgumentException {
-        return delayInternal(delayInMillis, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -1474,17 +1468,17 @@ public abstract class Observer<T> {
     /**
      * @throws IllegalArgumentException if {@code delay} is negative or {@code unit} is {@code null}
      */
-    private Observer<T> delayInternal(final long delay, final TimeUnit unit) throws IllegalArgumentException {
+    private void delayInternal(final long delay, final TimeUnit unit) throws IllegalArgumentException {
         N.checkArgument(delay >= 0, "Delay cannot be negative");
         N.checkArgNotNull(unit, "Time unit cannot be null");
 
         if (delay == 0) {
-            return this;
+            return;
         }
 
         final long delayInNanos = unit.toNanos(delay);
 
-        dispatcher.append(new Dispatcher<>() {
+        appendOperator(new Dispatcher<>() {
             private final long startTimeInNanos = System.nanoTime();
             private volatile boolean isDelayed = false;
 
@@ -1506,8 +1500,6 @@ public abstract class Observer<T> {
                 }
             }
         });
-
-        return this;
     }
 
     /**
@@ -1536,8 +1528,8 @@ public abstract class Observer<T> {
         return nextStage(() -> ownerForStage().timeIntervalInternal());
     }
 
-    private Observer<Timed<T>> timeIntervalInternal() {
-        dispatcher.append(new Dispatcher<>() {
+    private void timeIntervalInternal() {
+        appendOperator(new Dispatcher<>() {
             private long startTimeInNanos = System.nanoTime();
 
             @Override
@@ -1551,8 +1543,6 @@ public abstract class Observer<T> {
                 }
             }
         });
-
-        return (Observer<Timed<T>>) this;
     }
 
     /**
@@ -1576,20 +1566,7 @@ public abstract class Observer<T> {
      */
     public Observer<Timed<T>> timestamp() throws IllegalStateException {
         checkCurrentStage();
-        return nextStage(() -> ownerForStage().timestampInternal());
-    }
-
-    private Observer<Timed<T>> timestampInternal() {
-        dispatcher.append(new Dispatcher<>() {
-            @Override
-            public void onNext(final Object param) {
-                if (downDispatcher != null) {
-                    downDispatcher.onNext(Timed.of(param, System.currentTimeMillis()));
-                }
-            }
-        });
-
-        return (Observer<Timed<T>>) this;
+        return nextStage(() -> pipelineOwner.appendTransform(value -> Timed.of(value, System.currentTimeMillis())));
     }
 
     /**
@@ -1603,7 +1580,8 @@ public abstract class Observer<T> {
      * }</pre>
      *
      * <p>After the requested number of items has been skipped, all subsequent items
-     * are forwarded, including when {@code n} is {@link Long#MAX_VALUE}.</p>
+     * are forwarded, including when {@code n} is {@link Long#MAX_VALUE}. An earlier
+     * {@link #limit(long)} still counts the items skipped here.</p>
      *
      * @param n the number of items to skip; if zero, no items are skipped (a negative
      *        value is rejected as described below)
@@ -1613,29 +1591,11 @@ public abstract class Observer<T> {
      */
     public Observer<T> skip(final long n) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().skipInternal(n);
-        return this;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code n} is negative
-     */
-    private Observer<T> skipInternal(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
         if (n > 0) {
-            dispatcher.append(new Dispatcher<>() {
-                private final AtomicLong counter = new AtomicLong();
-
-                @Override
-                public void onNext(final Object param) {
-                    if (downDispatcher != null && (counter.get() >= n || counter.getAndUpdate(count -> count < n ? count + 1 : count) >= n)) {
-                        downDispatcher.onNext(param);
-                    }
-                }
-            });
+            pipelineOwner.appendSlice(n, true);
         }
-
         return this;
     }
 
@@ -1658,64 +1618,70 @@ public abstract class Observer<T> {
      */
     public Observer<T> limit(final long maxSize) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().limitInternal(maxSize);
+        N.checkArgNotNegative(maxSize, cs.maxSize);
+        pipelineOwner.appendSlice(maxSize, false);
         return this;
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code maxSize} is negative
-     */
-    private Observer<T> limitInternal(final long maxSize) throws IllegalArgumentException {
-        N.checkArgNotNegative(maxSize, cs.maxSize);
-
-        if (maxSize == 0) {
+    // Adjacent skips and limits describe a single half-open range. Keep another stage
+    // only when the combined position would overflow a long.
+    private void appendSlice(final long count, final boolean skip) {
+        if (!skip && count == 0) {
+            // Custom sources can push directly into the dispatcher even after hasMore is false.
             hasMore = false;
-            // hasMore = false alone only stops sources that poll the flag. Nothing used to be appended here, so an
-            // item pushed straight into the dispatcher chain (custom sources) still flowed downstream past
-            // limit(0). This dispatcher swallows every item and reports the limit as reached.
-            dispatcher.append(new Dispatcher<>() {
-                @Override
-                boolean isLimitReached() {
-                    return true;
-                }
-
-                @Override
-                public void onNext(final Object param) {
-                    hasMore = false;
-                }
-            });
-            return this;
         }
 
-        dispatcher.append(new Dispatcher<>() {
-            private final AtomicLong counter = new AtomicLong();
-
-            @Override
-            boolean isLimitReached() {
-                return counter.get() >= maxSize || super.isLimitReached();
+        if (lastOperator instanceof Slice slice && slice.downDispatcher == null) {
+            if (!skip && count == 0) {
+                slice.from = slice.to = 0;
+                return;
             }
 
-            @Override
-            public void onNext(final Object param) {
-                if (downDispatcher != null) {
-                    final long current = counter.incrementAndGet();
-
-                    if (current <= maxSize) {
-                        downDispatcher.onNext(param);
-
-                        if (current == maxSize) {
-                            hasMore = false;
-                        }
-                    } else {
-                        hasMore = false;
-                    }
+            final long amount = slice.to < 0 ? count : Math.min(count, slice.to - slice.from);
+            if (amount <= Long.MAX_VALUE - slice.from) {
+                if (skip) {
+                    slice.from += amount;
                 } else {
-                    hasMore = false;
+                    slice.to = slice.from + amount;
                 }
+                return;
             }
-        });
+        }
 
-        return this;
+        appendOperator(new Slice(this, skip ? count : 0, skip ? -1 : count));
+    }
+
+    private static final class Slice extends Dispatcher<Object> {
+        private final Observer<?> owner;
+        private final AtomicLong counter = new AtomicLong();
+        private long from;
+        private long to; // -1 means unbounded. Long.MAX_VALUE is a valid finite limit.
+
+        Slice(final Observer<?> owner, final long from, final long to) {
+            this.owner = owner;
+            this.from = from;
+            this.to = to;
+        }
+
+        @Override
+        boolean isLimitReached() {
+            return (to >= 0 && counter.get() >= to) || super.isLimitReached();
+        }
+
+        @Override
+        public void onNext(final Object param) {
+            // Saturate to prevent extra custom signals from wrapping the counter.
+            // An unbounded slice needs no further updates once the prefix is skipped.
+            final long cap = to < 0 ? from : to;
+            final long previous = counter.get() >= cap ? cap : counter.getAndUpdate(n -> n < cap ? n + 1 : n);
+            if (previous >= from && (to < 0 || previous < to) && downDispatcher != null) {
+                downDispatcher.onNext(param);
+            }
+
+            if (to >= 0 && previous >= to - 1) {
+                owner.hasMore = false;
+            }
+        }
     }
 
     /**
@@ -1736,61 +1702,7 @@ public abstract class Observer<T> {
      */
     public Observer<T> distinct() throws IllegalStateException {
         checkCurrentStage();
-        ownerForStage().distinctInternal();
-        return this;
-    }
-
-    private Observer<T> distinctInternal() {
-        dispatcher.append(new Dispatcher<>() {
-            private Set<T> set = N.newHashSet();
-
-            {
-                // Guard set cleanup against concurrent custom-source onNext calls that do not hold eventGate.
-                terminationActions.add(() -> {
-                    synchronized (holder) {
-                        set = null;
-                    }
-                });
-            }
-
-            @Override
-            public void onNext(final Object param) {
-                if (downDispatcher == null) {
-                    return;
-                }
-
-                final boolean added;
-                synchronized (holder) {
-                    if (set == null) {
-                        return;
-                    }
-                    added = set.add((T) param);
-                }
-
-                if (added) {
-                    downDispatcher.onNext(param);
-                }
-            }
-
-            @Override
-            public void onError(final Exception error) {
-                synchronized (holder) {
-                    set = null;
-                }
-
-                super.onError(error);
-            }
-
-            @Override
-            public void onComplete() {
-                synchronized (holder) {
-                    set = null;
-                }
-
-                super.onComplete();
-            }
-        });
-
+        ownerForStage().distinctByInternal(Function.identity());
         return this;
     }
 
@@ -1821,10 +1733,10 @@ public abstract class Observer<T> {
     /**
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}
      */
-    private Observer<T> distinctByInternal(final Function<? super T, ?> keyExtractor) throws IllegalArgumentException {
+    private void distinctByInternal(final Function<? super T, ?> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        dispatcher.append(new Dispatcher<>() {
+        appendOperator(new Dispatcher<>() {
             private volatile Set<Object> set = N.newHashSet();
 
             {
@@ -1874,8 +1786,6 @@ public abstract class Observer<T> {
                 super.onComplete();
             }
         });
-
-        return this;
     }
 
     /**
@@ -1896,25 +1806,8 @@ public abstract class Observer<T> {
      */
     public Observer<T> filter(final Predicate<? super T> filter) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
-        ownerForStage().filterInternal(filter);
-        return this;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code filter} is {@code null}
-     */
-    private Observer<T> filterInternal(final Predicate<? super T> filter) throws IllegalArgumentException {
         N.checkArgNotNull(filter, cs.filter);
-
-        dispatcher.append(new Dispatcher<>() {
-            @Override
-            public void onNext(final Object param) {
-                if (downDispatcher != null && filter.test((T) param)) {
-                    downDispatcher.onNext(param);
-                }
-            }
-        });
-
+        pipelineOwner.appendTransform(value -> filter.test((T) value) ? value : Transforms.REJECTED);
         return this;
     }
 
@@ -1939,25 +1832,7 @@ public abstract class Observer<T> {
     public <R> Observer<R> map(final Function<? super T, R> mapper) throws IllegalStateException, IllegalArgumentException {
         checkCurrentStage();
         N.checkArgNotNull(mapper, cs.mapper);
-        return nextStage(() -> ownerForStage().mapInternal(mapper));
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     */
-    private <R> Observer<R> mapInternal(final Function<? super T, R> mapper) throws IllegalArgumentException {
-        N.checkArgNotNull(mapper, cs.mapper);
-
-        dispatcher.append(new Dispatcher<>() {
-            @Override
-            public void onNext(final Object param) {
-                if (downDispatcher != null) {
-                    downDispatcher.onNext(mapper.apply((T) param));
-                }
-            }
-        });
-
-        return (Observer<R>) this;
+        return nextStage(() -> pipelineOwner.appendTransform((Function<Object, ?>) mapper));
     }
 
     /**
@@ -1990,13 +1865,8 @@ public abstract class Observer<T> {
         return nextStage(() -> ownerForStage().flatMapInternal(mapper));
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}
-     */
-    private <R> Observer<R> flatMapInternal(final Function<? super T, ? extends Collection<? extends R>> mapper) throws IllegalArgumentException {
-        N.checkArgNotNull(mapper, cs.mapper);
-
-        dispatcher.append(new Dispatcher<>() {
+    private <R> void flatMapInternal(final Function<? super T, ? extends Collection<? extends R>> mapper) {
+        appendOperator(new Dispatcher<>() {
             @Override
             public void onNext(final Object param) {
                 if (downDispatcher != null && !terminalDelivered && !downDispatcher.isLimitReached()) {
@@ -2012,14 +1882,13 @@ public abstract class Observer<T> {
                 }
             }
         });
-
-        return (Observer<R>) this;
     }
 
     /**
      * Buffers items into lists based on a time window. Emits a list of items
      * every timespan period. Normal completion emits a final non-empty partial
      * buffer; an error discards it.
+     * Each emitted list is independently mutable. The elements themselves are shared.
      *
      * <p>A window that expires with no items buffered still emits an empty list; the periodic emission is
      * never suppressed. Only the final partial buffer delivered on normal completion is suppressed when it
@@ -2044,20 +1913,14 @@ public abstract class Observer<T> {
         checkCurrentStage();
         N.checkArgument(timespan > 0, "timespan cannot be 0 or negative");
         N.checkArgNotNull(unit, "Time unit cannot be null");
-        return nextStage(() -> ownerForStage().bufferInternal(timespan, unit));
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code timespan} is zero or negative or {@code unit} is {@code null}
-     */
-    private Observer<List<T>> bufferInternal(final long timespan, final TimeUnit unit) throws IllegalArgumentException {
-        return bufferInternal(timespan, unit, Integer.MAX_VALUE);
+        return nextStage(() -> ownerForStage().bufferInternal(timespan, unit, Integer.MAX_VALUE));
     }
 
     /**
      * Buffers items into lists based on time windows or item count, whichever occurs first.
      * Emits when either the time window expires or the buffer reaches the specified count.
      * Normal completion emits a final non-empty partial buffer; an error discards it.
+     * Each emitted list is independently mutable. The elements themselves are shared.
      *
      * <p>A window that expires with no items buffered still emits an empty list; the periodic emission is
      * never suppressed. Only the final partial buffer delivered on normal completion is suppressed when it
@@ -2087,16 +1950,9 @@ public abstract class Observer<T> {
         return nextStage(() -> ownerForStage().bufferInternal(timespan, unit, count));
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code timespan} or {@code count} is zero or negative, or {@code unit} is {@code null}
-     */
-    private Observer<List<T>> bufferInternal(final long timespan, final TimeUnit unit, final int count) throws IllegalArgumentException {
-        N.checkArgument(timespan > 0, "timespan cannot be 0 or negative");
-        N.checkArgNotNull(unit, "Time unit cannot be null");
-        N.checkArgument(count > 0, "count cannot be 0 or negative");
-
-        dispatcher.append(new Dispatcher<>() {
-            private final List<T> queue = new ArrayList<>();
+    private void bufferInternal(final long timespan, final TimeUnit unit, final int count) {
+        appendOperator(new Dispatcher<>() {
+            private ArrayList<T> queue = new ArrayList<>();
             private volatile ScheduledFuture<?> scheduledFuture;
             private boolean terminated = false;
 
@@ -2114,16 +1970,24 @@ public abstract class Observer<T> {
 
             @Override
             public void onNext(final Object param) {
-                synchronized (queue) {
+                synchronized (holder) {
                     if (terminated) {
                         return;
+                    }
+
+                    // Allocate a count-sized batch only once that many elements have actually
+                    // arrived. Time-only buffers use Integer.MAX_VALUE as their count.
+                    if (queue == null) {
+                        queue = new ArrayList<>(count);
                     }
 
                     queue.add((T) param);
 
                     if (queue.size() == count) {
-                        final List<T> list = new ArrayList<>(queue);
-                        queue.clear();
+                        // Transfer ownership before calling user code, which can reenter onNext.
+                        final ArrayList<T> list = queue;
+                        queue = null;
+                        list.trimToSize();
 
                         if (downDispatcher != null && !isLimitReached()) {
                             // Serialize count-triggered delivery with terminal signals.
@@ -2168,13 +2032,25 @@ public abstract class Observer<T> {
             private void emitPeriodically() {
                 Exception failure = null;
 
-                synchronized (queue) {
+                synchronized (holder) {
                     if (terminated) {
                         return;
                     }
 
-                    final List<T> list = new ArrayList<>(queue);
-                    queue.clear();
+                    final List<T> list;
+
+                    if (N.isEmpty(queue)) {
+                        list = new ArrayList<>(0);
+                        // An idle window ends a burst. Forget the peak capacity before the next one.
+                        if (queue == null) {
+                            queue = new ArrayList<>();
+                        } else {
+                            queue.trimToSize();
+                        }
+                    } else {
+                        list = new ArrayList<>(queue);
+                        queue.clear();
+                    }
 
                     if (downDispatcher != null && !isLimitReached()) {
                         try {
@@ -2183,7 +2059,7 @@ public abstract class Observer<T> {
                         } catch (final Exception e) {
                             terminated = true;
                             hasMore = false;
-                            queue.clear();
+                            queue = null;
                             failure = e;
                         }
                     }
@@ -2201,14 +2077,19 @@ public abstract class Observer<T> {
             private List<T> terminate(final boolean takePending) {
                 cancelScheduledFuture();
 
-                synchronized (queue) {
+                synchronized (holder) {
                     if (terminated) {
                         return TERMINATED_BUFFER;
                     }
 
                     terminated = true;
-                    final List<T> pending = takePending && N.notEmpty(queue) ? new ArrayList<>(queue) : null;
-                    queue.clear();
+                    final ArrayList<T> pending = takePending && N.notEmpty(queue) ? queue : null;
+                    queue = null;
+
+                    if (pending != null) {
+                        pending.trimToSize();
+                    }
+
                     return pending;
                 }
             }
@@ -2221,8 +2102,6 @@ public abstract class Observer<T> {
                 }
             }
         });
-
-        return (Observer<List<T>>) this;
     }
 
     /**
@@ -2259,14 +2138,7 @@ public abstract class Observer<T> {
         N.checkArgument(timespan > 0, "timespan cannot be 0 or negative");
         N.checkArgument(timeskip > 0, "timeskip cannot be 0 or negative");
         N.checkArgNotNull(unit, "Time unit cannot be null");
-        return nextStage(() -> ownerForStage().bufferInternal(timespan, timeskip, unit));
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code timespan} or {@code timeskip} is zero or negative, or {@code unit} is {@code null}
-     */
-    private Observer<List<T>> bufferInternal(final long timespan, final long timeskip, final TimeUnit unit) throws IllegalArgumentException {
-        return bufferInternal(timespan, timeskip, unit, Integer.MAX_VALUE);
+        return nextStage(() -> ownerForStage().bufferInternal(timespan, timeskip, unit, Integer.MAX_VALUE));
     }
 
     /**
@@ -2310,17 +2182,8 @@ public abstract class Observer<T> {
         return nextStage(() -> ownerForStage().bufferInternal(timespan, timeskip, unit, count));
     }
 
-    /**
-     * @throws IllegalArgumentException if {@code timespan}, {@code timeskip}, or {@code count} is zero or negative,
-     *         or {@code unit} is {@code null}
-     */
-    private Observer<List<T>> bufferInternal(final long timespan, final long timeskip, final TimeUnit unit, final int count) throws IllegalArgumentException {
-        N.checkArgument(timespan > 0, "timespan cannot be 0 or negative");
-        N.checkArgument(timeskip > 0, "timeskip cannot be 0 or negative");
-        N.checkArgNotNull(unit, "Time unit cannot be null");
-        N.checkArgument(count > 0, "count cannot be 0 or negative");
-
-        dispatcher.append(new Dispatcher<>() {
+    private void bufferInternal(final long timespan, final long timeskip, final TimeUnit unit, final int count) {
+        appendOperator(new Dispatcher<>() {
             private final List<List<T>> TERMINATED_WINDOWS = new ArrayList<>(0);
             private final List<List<T>> windows = new ArrayList<>();
             private final Map<List<T>, ScheduledFuture<?>> windowFutures = new IdentityHashMap<>();
@@ -2539,8 +2402,6 @@ public abstract class Observer<T> {
                 windowFutures.clear();
             }
         });
-
-        return (Observer<List<T>>) this;
     }
 
     /**
@@ -2621,18 +2482,30 @@ public abstract class Observer<T> {
 
     /** Cancels and forgets all periodic intermediate-operation tasks associated with this Observer. */
     void cancelScheduledFutures() {
-        if (N.notEmpty(scheduledFutures)) {
-            for (final ScheduledFuture<?> future : scheduledFutures.keySet()) {
-                future.cancel(false);
-            }
-
-            scheduledFutures.clear();
+        if (scheduledFutures.isEmpty()) {
+            return;
         }
+
+        // Custom sources can register futures whose cancellation throws or calls back here.
+        // Detach them first so reentrant cleanup never retries a task in this batch.
+        final ScheduledFuture<?>[] tasks = scheduledFutures.keySet().toArray(ScheduledFuture<?>[]::new);
+        scheduledFutures.clear();
+        Throwable failure = null;
+
+        for (final ScheduledFuture<?> future : tasks) {
+            try {
+                future.cancel(false);
+            } catch (final Throwable cancellationFailure) {
+                failure = combineFailures(failure, cancellationFailure);
+            }
+        }
+
+        rethrowCleanupFailure(failure);
     }
 
     /**
      * Internal dispatcher class that handles the chaining of operators and event propagation
-     * through the Observer pipeline. Each operator appends a new Dispatcher to the chain.
+     * through the Observer pipeline. Adjacent maps, filters and timestamps can share a dispatcher.
      *
      * @param <T> the type of items handled by this dispatcher
      */
@@ -2643,7 +2516,7 @@ public abstract class Observer<T> {
             // Empty by design.
         }
 
-        /** Holds the most-recently-received item for debounce/throttle operators; initialised to the sentinel {@code NONE}. */
+        /** Mutable value for timed operators. Its initial value is also legal as ordinary data. */
         protected final Holder<Object> holder = Holder.of(NONE);
 
         /** The next dispatcher in the chain, or {@code null} if this is the last dispatcher. */
@@ -2760,130 +2633,85 @@ public abstract class Observer<T> {
         }
     }
 
-    /**
-     * Observer implementation that emits items from a BlockingQueue.
-     * Items are pulled from the queue asynchronously until a completion flag is encountered
-     * or emission is stopped by a downstream operator such as {@link #limit(long)}; an empty
-     * queue does not stop emission.
-     *
-     * @param <T> the type of items in the queue
-     */
-    static final class BlockingQueueObserver<T> extends ObserverBase<T> {
+    /** An asynchronous subscription transfers its single-use input to the source task. */
+    private abstract static class AsyncObserver<T, S> extends ObserverBase<T> {
+        private S input;
 
-        /** The blocking queue from which items are pulled during subscription. */
-        private final BlockingQueue<T> queue;
-
-        BlockingQueueObserver(final BlockingQueue<T> queue) {
-            this.queue = queue;
+        AsyncObserver(final S input) {
+            this.input = input;
         }
 
-        /**
-         * Subscribes to the BlockingQueue with the specified handlers.
-         * Items are polled from the queue on a background thread until {@link Observer#complete(BlockingQueue)}
-         * has been called or {@link #hasMore} is set to {@code false}.
-         *
-         * @param action the action to perform on each item
-         * @param onError the consumer invoked if an exception occurs during emission
-         * @param onComplete the runnable invoked when the queue signals completion
-         * @throws IllegalStateException if this stage has been replaced or the pipeline has already been subscribed
-         * @throws IllegalArgumentException if any of {@code action}, {@code onError}, or {@code onComplete} is
-         *         {@code null}.
-         */
         @Override
-        public void observe(final Consumer<? super T> action, final Consumer<? super Exception> onError, final Runnable onComplete)
+        public final void observe(final Consumer<? super T> action, final Consumer<? super Exception> onError, final Runnable onComplete)
                 throws IllegalStateException, IllegalArgumentException {
             beginSubscription(action, onError, onComplete);
 
-            dispatcher.append(new DispatcherBase<>(e -> ((Observer<?>) this).deliverError(onError, e), () -> ((Observer<?>) this).deliverComplete(onComplete)) {
-                @Override
-                public void onNext(final Object param) {
-                    action.accept((T) param);
-                }
-            });
+            // Transfer only after validation. A rejected subscription must leave the source
+            // available, and a blocked read must keep a stable reference during cancellation.
+            final S source = input;
+            input = null;
+            installSubscription(this, action, onError, onComplete);
+            final Observer<T> self = this;
 
-            startSubscriptionActions();
-
-            ((Observer<?>) this).startSource(() -> asyncExecutor.execute(() -> {
+            self.startSource(() -> asyncExecutor.execute(() -> {
                 try {
-                    while (hasMore) {
-                        final T next = ((Observer<?>) this).pollSource(queue);
-                        if (!hasMore || next == COMPLETE_FLAG) {
-                            break;
-                        }
-                        if (next != null) {
-                            ((Observer<?>) this).emitSource(next);
-                        }
-                    }
-                    ((Observer<?>) this).finishSubscription(null);
+                    drain(source);
+                    self.finishSubscription(null);
                 } catch (final Error fatal) {
-                    ((Observer<?>) this).abortSubscription(fatal);
+                    self.abortSubscription(fatal);
                     throw fatal;
                 } catch (final Exception e) {
-                    ((Observer<?>) this).reportSourceFailure(e);
+                    self.reportSourceFailure(e);
                 }
             }));
+        }
+
+        abstract void drain(S source) throws InterruptedException;
+    }
+
+    /** Polls until a completion flag or a downstream stop. An empty queue keeps waiting. */
+    static final class BlockingQueueObserver<T> extends AsyncObserver<T, BlockingQueue<T>> {
+        BlockingQueueObserver(final BlockingQueue<T> queue) {
+            super(queue);
+        }
+
+        @Override
+        void drain(final BlockingQueue<T> queue) throws InterruptedException {
+            final Observer<T> self = this;
+
+            while (hasMore) {
+                final T next = self.pollSource(queue);
+
+                if (!hasMore || next == COMPLETE_FLAG) {
+                    break;
+                }
+
+                if (next != null) {
+                    self.emitSource(next);
+                }
+            }
         }
     }
 
-    /**
-     * Observer implementation that emits items from an Iterator.
-     * Items are pulled from the iterator asynchronously until hasNext() returns {@code false}.
-     *
-     * @param <T> the type of items in the iterator
-     */
-    static final class IteratorObserver<T> extends ObserverBase<T> {
-
-        /** The iterator from which items are pulled during subscription. */
-        private final Iterator<? extends T> iter;
-
+    /** Pulls from an iterator until exhaustion or a downstream stop. */
+    static final class IteratorObserver<T> extends AsyncObserver<T, Iterator<? extends T>> {
         IteratorObserver(final Iterator<? extends T> iterator) {
-            this.iter = iterator;
+            super(iterator);
         }
 
-        /**
-         * Subscribes to the Iterator with the specified handlers.
-         * Items are pulled from the iterator on a background thread until
-         * {@code iter.hasNext()} returns {@code false} or {@link #hasMore} is set to {@code false}.
-         *
-         * @param action the action to perform on each item
-         * @param onError the consumer invoked if an exception occurs during emission
-         * @param onComplete the runnable invoked when the iterator is exhausted
-         * @throws IllegalStateException if this stage has been replaced or the pipeline has already been subscribed
-         * @throws IllegalArgumentException if any of {@code action}, {@code onError}, or {@code onComplete} is
-         *         {@code null}.
-         */
         @Override
-        public void observe(final Consumer<? super T> action, final Consumer<? super Exception> onError, final Runnable onComplete)
-                throws IllegalStateException, IllegalArgumentException {
-            beginSubscription(action, onError, onComplete);
+        void drain(final Iterator<? extends T> iter) {
+            final Observer<T> self = this;
 
-            dispatcher.append(new DispatcherBase<>(e -> ((Observer<?>) this).deliverError(onError, e), () -> ((Observer<?>) this).deliverComplete(onComplete)) {
-                @Override
-                public void onNext(final Object param) {
-                    action.accept((T) param);
+            while (hasMore && iter.hasNext()) {
+                // A timer can terminate the subscription while hasNext() is blocked.
+                if (!hasMore) {
+                    break;
                 }
-            });
 
-            startSubscriptionActions();
-
-            ((Observer<?>) this).startSource(() -> asyncExecutor.execute(() -> {
-                try {
-                    while (hasMore && iter.hasNext()) {
-                        if (!hasMore) {
-                            break;
-                        }
-                        ((Observer<?>) this).emitSource(iter.next());
-                    }
-                    ((Observer<?>) this).finishSubscription(null);
-                } catch (final Error fatal) {
-                    ((Observer<?>) this).abortSubscription(fatal);
-                    throw fatal;
-                } catch (final Exception e) {
-                    ((Observer<?>) this).reportSourceFailure(e);
-                }
-            }));
+                self.emitSource(iter.next());
+            }
         }
-
     }
 
     /**
@@ -2923,15 +2751,7 @@ public abstract class Observer<T> {
         public void observe(final Consumer<? super T> action, final Consumer<? super Exception> onError, final Runnable onComplete)
                 throws IllegalStateException, IllegalArgumentException {
             beginSubscription(action, onError, onComplete);
-
-            dispatcher.append(new DispatcherBase<>(e -> ((Observer<?>) this).deliverError(onError, e), () -> ((Observer<?>) this).deliverComplete(onComplete)) {
-                @Override
-                public void onNext(final Object param) {
-                    action.accept((T) param);
-                }
-            });
-
-            startSubscriptionActions();
+            installSubscription(this, action, onError, onComplete);
 
             final Runnable task = () -> {
                 ((Observer<?>) this).emitSource(0L);
@@ -2989,15 +2809,7 @@ public abstract class Observer<T> {
         public void observe(final Consumer<? super T> action, final Consumer<? super Exception> onError, final Runnable onComplete)
                 throws IllegalStateException, IllegalArgumentException {
             beginSubscription(action, onError, onComplete);
-
-            dispatcher.append(new DispatcherBase<>(e -> ((Observer<?>) this).deliverError(onError, e), () -> ((Observer<?>) this).deliverComplete(onComplete)) {
-                @Override
-                public void onNext(final Object param) {
-                    action.accept((T) param);
-                }
-            });
-
-            startSubscriptionActions();
+            installSubscription(this, action, onError, onComplete);
 
             ((Observer<?>) this).startSource(() -> {
                 if (!hasMore) {

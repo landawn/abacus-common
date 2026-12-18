@@ -661,7 +661,7 @@ public class IOUtilReview20260924Test extends TestBase {
         final StringWriter w = new StringWriter();
         IOUtil.writeLines(one, w);
         assertEquals("x\u00e9\n", w.toString());
-        assertEquals(3, hasNextCalls.get()); // the 3-arg emptiness check + the loop's two
+        assertEquals(2, hasNextCalls.get()); // one probe for the element and one for exhaustion
 
         final StringWriter w2 = new StringWriter();
         IOUtil.writeLines((Iterator<?>) null, w2);

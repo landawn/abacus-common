@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.io.Writer;
 import java.lang.reflect.Field;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.sql.Timestamp;
 import java.text.DateFormat;
 import java.time.Instant;
@@ -30,6 +32,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import javax.xml.datatype.DatatypeFactory;
+import javax.xml.datatype.XMLGregorianCalendar;
+
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
@@ -41,6 +46,26 @@ public class DatesResourceUsageTest extends TestBase {
     private static final String LEGACY_PATTERN = "yyyy/MM/dd HH:mm:ss";
     private static final DateTimeFormatter REFERENCE = DateTimeFormatter.ofPattern("uuuu/MM/dd HH:mm:ss", Locale.ROOT);
     private static final Instant INSTANT = Instant.parse("2025-01-15T10:30:45Z");
+
+    @Test
+    public void ordinaryDateCreationDoesNotStartXmlProviderDiscovery() throws Exception {
+        // Isolate first use from other tests, which may already have created XML calendars.
+        final URL[] classes = { Dates.class.getProtectionDomain().getCodeSource().getLocation(), N.class.getProtectionDomain().getCodeSource().getLocation() };
+
+        try (var loader = new URLClassLoader(classes, ClassLoader.getPlatformClassLoader()) {
+            boolean requestedXmlFactory() {
+                return findLoadedClass(DatatypeFactory.class.getName()) != null;
+            }
+        }) {
+            final Class<?> dates = Class.forName(Dates.class.getName(), true, loader);
+            assertEquals(new Date(0), dates.getMethod("createJUDate", long.class).invoke(null, 0L));
+            assertFalse(loader.requestedXmlFactory());
+
+            final XMLGregorianCalendar xml = (XMLGregorianCalendar) dates.getMethod("createXMLGregorianCalendar", long.class).invoke(null, 0L);
+            assertEquals(0L, xml.toGregorianCalendar().getTimeInMillis());
+            assertTrue(loader.requestedXmlFactory());
+        }
+    }
 
     // SimpleTimeZone.clone() shares subclass fields, just as a caller's zone can retain application state.
     private static final class PayloadZone extends SimpleTimeZone {

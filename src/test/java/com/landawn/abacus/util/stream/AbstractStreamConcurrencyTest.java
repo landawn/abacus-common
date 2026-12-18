@@ -19,14 +19,15 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.guava.Files;
@@ -35,7 +36,6 @@ import com.landawn.abacus.util.Duration;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.RateLimiter;
 
 /** AbstractStream concurrency contracts. */
@@ -74,12 +74,10 @@ public class AbstractStreamConcurrencyTest extends AbstractStreamTestSupport {
     // delay
 
     @Test
+    @Timeout(15)
     public void testDelay() {
-        stream = createStream(1, 2, 3);
-        long start = System.currentTimeMillis();
-        stream.delay(Duration.ofMillis(100)).toList();
-        long duration = System.currentTimeMillis() - start;
-        assertTrue(duration < 300);
+        // A first read has no delay. Use a long interval so scheduling jitter cannot hide a full pause.
+        assertEquals(1, createStream(1, 2, 3).delay(Duration.ofSeconds(30)).first().get());
     }
 
     @Test
@@ -90,15 +88,17 @@ public class AbstractStreamConcurrencyTest extends AbstractStreamTestSupport {
 
     @Test
     public void testDelayWithDuration() {
-        List<Integer> input = Arrays.asList(1, 2);
-        Stream<Integer> stream = createStream(input);
-
-        long start = System.currentTimeMillis();
-        List<Integer> result = stream.delay(Duration.ofMillis(100)).toList();
-        long duration = System.currentTimeMillis() - start;
+        final List<Integer> input = List.of(1, 2, 3);
+        final long[] emitted = new long[input.size()];
+        final List<Integer> result = createStream(input).delay(Duration.ofMillis(100)).onEach(n -> emitted[n - 1] = System.nanoTime()).toList();
 
         assertEquals(input, result);
-        assertTrue(duration < 200);
+
+        // Allow a coarse timer tick. Scheduling and processing can extend each gap without violating the contract.
+        for (int i = 1; i < emitted.length; i++) {
+            final long gap = emitted[i] - emitted[i - 1];
+            assertTrue(gap >= TimeUnit.MILLISECONDS.toNanos(80), () -> "Unexpectedly short delay of " + gap + " ns");
+        }
     }
 
     // persist
@@ -375,9 +375,7 @@ public class AbstractStreamConcurrencyTest extends AbstractStreamTestSupport {
         assertEquals("fresh\n", target.toString());
     }
 
-    // G089-01: persist(toLine, Writer) - the final flush is the first write to the target; its IOException must surface
-    // (documented "@throws IOException if ... flushing the output fails") instead of being replaced by the
-    // UncheckedIOException of the recycle that retries the same buffered write.
+    // A failed write can have already reached the target in part. Replaying it could duplicate output.
     @Test
     public void testPersistWriter_finalFlushFailureThrowsIOException() {
         final AtomicInteger failures = new AtomicInteger();
@@ -387,18 +385,19 @@ public class AbstractStreamConcurrencyTest extends AbstractStreamTestSupport {
         final IOException e = assertThrows(IOException.class, () -> source.persist(Fn.identity(), g089FailingWriter(true, failures)));
 
         assertEquals("write failed #1", e.getMessage());
-        assertEquals(1, e.getSuppressed().length);
-        assertTrue(e.getSuppressed()[0] instanceof UncheckedIOException);
+        assertEquals(1, failures.get());
+        assertEquals(0, e.getSuppressed().length);
         assertEquals(1, closeCount.get());
 
         final AtomicInteger flushFailures = new AtomicInteger();
         final IOException e2 = assertThrows(IOException.class,
                 () -> Stream.of("a").persist("H", "T", (s, w) -> w.write(s), g089FailingWriter(false, flushFailures)));
         assertEquals("flush failed #1", e2.getMessage());
+        assertEquals(1, flushFailures.get());
+        assertEquals(0, e2.getSuppressed().length);
     }
 
-    // G089-01: a failure of the write loop (the toLine mapper here) stays the primary failure when the target fails too;
-    // the flush and recycle failures are added to it as suppressed, as before
+    // A buffered prefix is flushed once after a mapper failure. Its write failure stays secondary.
     @Test
     public void testPersistWriter_loopFailureStaysPrimaryWhenTheTargetFailsToo() {
         final AtomicInteger failures = new AtomicInteger();
@@ -411,9 +410,10 @@ public class AbstractStreamConcurrencyTest extends AbstractStreamTestSupport {
         }, g089FailingWriter(true, failures)));
 
         assertEquals("mapper failed", e.getMessage());
-        assertEquals(2, e.getSuppressed().length);
+        assertEquals(1, failures.get());
+        assertEquals(1, e.getSuppressed().length);
         assertEquals("write failed #1", e.getSuppressed()[0].getMessage());
-        assertTrue(e.getSuppressed()[1] instanceof UncheckedIOException);
+        assertTrue(e.getSuppressed()[0] instanceof IOException);
     }
 
     // persistToCsv
@@ -740,23 +740,67 @@ public class AbstractStreamConcurrencyTest extends AbstractStreamTestSupport {
         assertEquals("[{\"key\":\"val1\"}]", maps.toString().replaceAll("\\s", ""));
     }
 
-    // G089-01: persistToJson/persistToCsv(.., OutputStream) end in the Writer terminal's final flush too, so a failing flush
-    // of the target is the documented IOException (it was the UncheckedIOException of the recycle's retry); the toLine
-    // OutputStream overload, which already threw it, is unchanged
+    @Test
+    public void persistenceDoesNotRetryFailedPeriodicFlushDuringCleanup() {
+        final List<Integer> values = Collections.nCopies(StreamBase.BATCH_SIZE_FOR_FLUSH, 1);
+        final List<List<Integer>> rows = Collections.nCopies(StreamBase.BATCH_SIZE_FOR_FLUSH, List.of(1));
+        final AtomicInteger failures = new AtomicInteger();
+
+        assertThrows(IOException.class, () -> Stream.of(values).persist(Object::toString, g122FlushFailingStream(failures)));
+        assertEquals(1, failures.getAndSet(0));
+        assertThrows(IOException.class, () -> Stream.of(values).persistToJson(g122FlushFailingStream(failures)));
+        assertEquals(1, failures.getAndSet(0));
+        assertThrows(IOException.class, () -> Stream.of(rows).persistToCsv(List.of("value"), g122FlushFailingStream(failures)));
+        assertEquals(1, failures.getAndSet(0));
+        assertThrows(UncheckedIOException.class, () -> Stream.of(values).onEachSave(Object::toString, g122FlushFailingStream(failures)).count());
+        assertEquals(1, failures.get());
+    }
+
+    @Test
+    public void persistToJsonFlushesStructuredRowsInBatches() throws IOException {
+        final AtomicInteger flushes = new AtomicInteger();
+        final StringWriter writer = new StringWriter() {
+            @Override
+            public void flush() {
+                flushes.incrementAndGet();
+                super.flush();
+            }
+        };
+        final List<Map<String, List<String>>> rows = Collections.nCopies(StreamBase.BATCH_SIZE_FOR_FLUSH + 1, Map.of("a", Arrays.asList("b", null, "x\"y")));
+
+        assertEquals(rows.size(), Stream.of(rows).persistToJson(writer));
+        assertEquals(2, flushes.get(), "one full batch and a final flush");
+        assertEquals(rows, N.fromJson(writer.toString(), List.class));
+    }
+
+    @Test
+    public void persistToJsonDoesNotRetryFailedStructuredElementFlush() {
+        final AtomicInteger failures = new AtomicInteger();
+        final IOException failure = assertThrows(IOException.class,
+                () -> Stream.just(Map.of("a", List.of(1, 2))).persistToJson(g122FlushFailingStream(failures)));
+
+        assertEquals("flush failed #1", failure.getMessage());
+        assertEquals(1, failures.get());
+    }
+
+    // All three overloads must report a destination flush failure exactly once.
     @Test
     public void testPersistToJsonAndCsvOutputStream_finalFlushFailureThrowsIOException() {
         final AtomicInteger jsonFailures = new AtomicInteger();
         final IOException jsonFailure = assertThrows(IOException.class, () -> Stream.of(1, 2).persistToJson(g122FlushFailingStream(jsonFailures)));
         assertEquals("flush failed #1", jsonFailure.getMessage());
+        assertEquals(1, jsonFailures.get());
 
         final AtomicInteger csvFailures = new AtomicInteger();
         final IOException csvFailure = assertThrows(IOException.class,
                 () -> Stream.of(List.of(List.of(1, 2))).persistToCsv(List.of("a", "b"), g122FlushFailingStream(csvFailures)));
         assertEquals("flush failed #1", csvFailure.getMessage());
+        assertEquals(1, csvFailures.get());
 
         final AtomicInteger lineFailures = new AtomicInteger();
         final IOException lineFailure = assertThrows(IOException.class, () -> Stream.of("a").persist(Fn.identity(), g122FlushFailingStream(lineFailures)));
         assertEquals("flush failed #1", lineFailure.getMessage());
+        assertEquals(1, lineFailures.get());
     }
 
     // G089-01: same for persistToJson(Writer) and persistToCsv(.., Writer), which share the final flush/recycle step.
@@ -765,16 +809,19 @@ public class AbstractStreamConcurrencyTest extends AbstractStreamTestSupport {
         final AtomicInteger jsonFailures = new AtomicInteger();
         final IOException jsonFailure = assertThrows(IOException.class, () -> Stream.of(1, 2).persistToJson(g089FailingWriter(true, jsonFailures)));
         assertEquals("write failed #1", jsonFailure.getMessage());
+        assertEquals(1, jsonFailures.get());
 
         final AtomicInteger csvFailures = new AtomicInteger();
         final IOException csvFailure = assertThrows(IOException.class,
                 () -> Stream.of(List.of(List.of(1, 2))).persistToCsv(List.of("a", "b"), g089FailingWriter(true, csvFailures)));
         assertEquals("write failed #1", csvFailure.getMessage());
+        assertEquals(1, csvFailures.get());
 
         final AtomicInteger csvFlushFailures = new AtomicInteger();
         final IOException csvFlushFailure = assertThrows(IOException.class,
                 () -> Stream.of(List.of(Map.of("k", 1))).persistToCsv(g089FailingWriter(false, csvFlushFailures)));
         assertEquals("flush failed #1", csvFlushFailure.getMessage());
+        assertEquals(1, csvFlushFailures.get());
     }
 
     @Test

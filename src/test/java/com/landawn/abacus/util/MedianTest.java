@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -31,6 +32,199 @@ import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 
 public class MedianTest extends TestBase {
+
+    @Test
+    public void largeObjectMediansKeepStableReferencesAcrossTiesAndSliceBoundaries() {
+        record Item(int group) {
+        }
+
+        final Comparator<Item> order = Comparator.nullsLast(Comparator.comparingInt(Item::group));
+
+        for (final int length : new int[] { 1023, 1024, 1025, 4096 }) {
+            for (int shape = 0; shape < 5; shape++) {
+                final Item[] values = new Item[length + 2];
+                values[0] = new Item(Integer.MIN_VALUE);
+                values[length + 1] = new Item(Integer.MAX_VALUE);
+
+                for (int i = 0; i < length; i++) {
+                    // Distinct instances with equal keys expose an unstable partition or a reversed boundary tie.
+                    values[i + 1] = switch (shape) {
+                        case 0 -> new Item(i * 19 % 31);
+                        case 1 -> new Item(-i / 3);
+                        case 2 -> (i & 1) == 0 ? new Item(i) : null;
+                        case 3 -> new Item(i == length - 1 ? -1 : i);
+                        default -> new Item(i);
+                    };
+                }
+
+                final Item[] original = values.clone();
+                final List<Item> list = new ArrayList<>(Arrays.asList(values));
+
+                for (final Comparator<Item> comparator : List.of(order, order.reversed())) {
+                    final Item[] sorted = Arrays.copyOfRange(values, 1, length + 1);
+                    Arrays.sort(sorted, comparator);
+                    final Item[] full = Arrays.copyOfRange(values, 1, length + 1);
+
+                    for (final Pair<Item, Nullable<Item>> result : List.of(Median.of(values, 1, length + 1, comparator),
+                            Median.of(list, 1, length + 1, comparator), Median.of(full, comparator), Median.of(Arrays.asList(full), comparator))) {
+                        assertSame(sorted[(length - 1) / 2], result.left());
+                        assertEquals(length % 2 == 0, result.right().isPresent());
+
+                        if (length % 2 == 0) {
+                            assertSame(sorted[length / 2], result.right().get());
+                        }
+                    }
+                }
+
+                for (int i = 0; i < values.length; i++) {
+                    assertSame(original[i], values[i]);
+                    assertSame(original[i], list.get(i));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void repeatedListsLargerThanAnArrayDoNotNeedExpansion() {
+        final List<String> values = Collections.nCopies(Integer.MAX_VALUE, null);
+        final Comparator<String> nullsFirst = Comparator.nullsFirst(Comparator.naturalOrder());
+
+        assertEquals(Pair.of(null, Nullable.empty()), Median.of(values));
+        assertEquals(Pair.of(null, Nullable.of(null)), Median.of(values, 1, Integer.MAX_VALUE, nullsFirst));
+        assertEquals(Pair.of(null, Nullable.empty()), Median.of(values, 5, 6, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> Median.of(values, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> Median.of(values, 4, 6, Comparator.naturalOrder()));
+    }
+
+    @Test
+    public void repeatedRanksDoNotExpandImmutableViews() {
+        final List<String> copies = Collections.nCopies(Integer.MAX_VALUE, "same");
+        final ImmutableList<String> wrapped = ImmutableList.wrap(copies);
+        final ImmutableList<String> owned = ImmutableList.copyOf(copies);
+
+        for (final ImmutableList<String> values : List.of(owned, wrapped, owned.reversed(), wrapped.reversed())) {
+            assertEquals(Pair.of("same", Nullable.empty()), Median.of(values));
+            assertEquals(Pair.of("same", Nullable.of("same")), Median.of(values, 1, Integer.MAX_VALUE));
+            assertEquals("same", N.lowerMedian(values));
+            assertEquals("same", N.kthLargest(values, Integer.MAX_VALUE / 2));
+            assertEquals(List.of("same", "same"), N.top(values, 2));
+        }
+    }
+
+    @Test
+    public void plainImmutableCollectionViewsPreserveCompactMedianSelection() {
+        final Collection<String> repeated = ImmutableCollection.wrap(Collections.nCopies(4096, null));
+        final int[] comparisons = { 0 };
+        final Comparator<String> countComparisons = (left, right) -> {
+            comparisons[0]++;
+            return 0;
+        };
+
+        assertEquals(Pair.of(null, Nullable.of(null)), Median.of(repeated, countComparisons));
+        assertEquals(Pair.of(null, Nullable.empty()), Median.of(repeated, 1, 4096, countComparisons));
+        assertEquals(2, comparisons[0]);
+        assertThrows(NullPointerException.class, () -> Median.of(repeated, Comparator.naturalOrder()));
+
+        final Multiset<String> counts = new Multiset<>(java.util.LinkedHashMap.class);
+        counts.add("z", Integer.MAX_VALUE);
+        counts.add("a", Integer.MAX_VALUE);
+        final Collection<String> wrapped = ImmutableCollection.wrap(counts);
+        assertEquals(Pair.of("a", Nullable.of("z")), Median.of(wrapped));
+        assertEquals(Pair.of("z", Nullable.empty()), Median.of(wrapped, 0, Integer.MAX_VALUE));
+        assertEquals(Pair.of("z", Nullable.of("z")), Median.of(wrapped, Integer.MAX_VALUE - 2, Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void repeatedRankAndTopQueriesPreserveComparatorAndResultContracts() {
+        final List<String> values = Collections.nCopies(Integer.MAX_VALUE, "element");
+        assertEquals("element", N.lowerMedian(values));
+        assertEquals("element", N.kthLargest(values, Integer.MAX_VALUE / 2));
+        assertEquals("element", N.kthLargest(values, 5, Integer.MAX_VALUE, 1));
+        assertThrows(IllegalArgumentException.class, () -> N.kthLargest(values, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.lowerMedian(values, -1, 1));
+
+        final List<String> selected = N.top(values, 3);
+        assertEquals(List.of("element", "element", "element"), selected);
+        selected.clear();
+        assertEquals(Integer.MAX_VALUE, values.size());
+        assertEquals(List.of("element", "element"), N.top(values, 7, Integer.MAX_VALUE, 2, true));
+
+        final List<String> nulls = Collections.nCopies(10, null);
+        assertThrows(NullPointerException.class, () -> N.lowerMedian(nulls, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> N.kthLargest(nulls, 4, Comparator.naturalOrder()));
+        assertThrows(NullPointerException.class, () -> N.top(nulls, 3, Comparator.naturalOrder()));
+        assertEquals(nulls, N.top(nulls, 10, Comparator.naturalOrder()));
+    }
+
+    @Test
+    public void saturatedMultisetUsesExactOccurrenceRanksAndPreservesPresentNulls() {
+        final Multiset<String> values = new Multiset<>(java.util.LinkedHashMap.class);
+        values.add("z", Integer.MAX_VALUE);
+        values.add(null, Integer.MAX_VALUE);
+
+        // The two central occurrences are separated by a key boundary, beyond any Java array size.
+        assertEquals(Pair.of(null, Nullable.of("z")), Median.of(values));
+        final var descending = Median.of(values, Comparator.nullsLast(Comparator.naturalOrder()));
+        assertEquals("z", descending.left());
+        assertTrue(descending.right().isPresent());
+        assertNull(descending.right().get());
+
+        // A bounded range still describes only the indicated prefix, even at the size() limit.
+        assertEquals(Pair.of("z", Nullable.empty()), Median.of(values, 0, Integer.MAX_VALUE));
+        assertEquals(Pair.of("z", Nullable.of("z")), Median.of(values, Integer.MAX_VALUE - 2, Integer.MAX_VALUE));
+        values.add("m");
+        assertEquals(Pair.of("m", Nullable.empty()), Median.of(values));
+    }
+
+    @Test
+    public void multisetRangeClipsRunsBeforeStableSorting() {
+        final Multiset<String> values = new Multiset<>(java.util.LinkedHashMap.class);
+        values.add("BB", 19);
+        values.add("c", 13);
+        values.add("AA", 17);
+        values.add("end", 21);
+        final List<String> expanded = new ArrayList<>(values);
+        final Comparator<String> byLength = Comparator.comparingInt(String::length);
+
+        for (int from = 0; from < expanded.size(); from++) {
+            for (int to = from + 1; to <= expanded.size(); to++) {
+                assertEquals(Median.of(expanded, from, to, byLength), Median.of(values, from, to, byLength));
+            }
+        }
+
+        final Multiset<String> nulls = new Multiset<>();
+        nulls.add(null, 32);
+        assertThrows(NullPointerException.class, () -> Median.of(nulls, Comparator.naturalOrder()));
+        assertEquals(Pair.of(null, Nullable.empty()), Median.of(nulls, 1, 2, Comparator.naturalOrder()));
+        assertEquals(Pair.of(null, Nullable.of(null)), Median.of(nulls));
+    }
+
+    @Test
+    public void largePrimitiveRangesKeepBothRanksAcrossEmptyBuckets() {
+        final byte[] bytes = new byte[2050];
+        final short[] shorts = new short[2050];
+        final char[] chars = new char[2050];
+
+        // Interleaving leaves the two ranks in widely separated buckets. Ignore the two sentinels.
+        for (int i = 1; i < bytes.length - 1; i += 2) {
+            bytes[i] = Byte.MAX_VALUE;
+            bytes[i + 1] = Byte.MIN_VALUE;
+            shorts[i] = Short.MAX_VALUE;
+            shorts[i + 1] = Short.MIN_VALUE;
+            chars[i] = Character.MAX_VALUE;
+            chars[i + 1] = 1;
+        }
+
+        assertEquals(Pair.of(Byte.MIN_VALUE, OptionalByte.of(Byte.MAX_VALUE)), Median.of(bytes, 1, bytes.length - 1));
+        assertEquals(Pair.of(Short.MIN_VALUE, OptionalShort.of(Short.MAX_VALUE)), Median.of(shorts, 1, shorts.length - 1));
+        assertEquals(Pair.of((char) 1, OptionalChar.of(Character.MAX_VALUE)), Median.of(chars, 1, chars.length - 1));
+        assertEquals(Pair.of(Byte.MIN_VALUE, OptionalByte.empty()), Median.of(bytes, 2, bytes.length - 1));
+        assertEquals(Pair.of(Short.MIN_VALUE, OptionalShort.empty()), Median.of(shorts, 2, shorts.length - 1));
+        assertEquals(Pair.of((char) 1, OptionalChar.empty()), Median.of(chars, 2, chars.length - 1));
+        assertEquals(Byte.MAX_VALUE, bytes[1]);
+        assertEquals(Short.MAX_VALUE, shorts[1]);
+        assertEquals(Character.MAX_VALUE, chars[1]);
+    }
 
     @Test
     public void testOf_CharArray() {

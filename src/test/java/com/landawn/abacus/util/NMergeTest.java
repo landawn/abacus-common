@@ -1,6 +1,7 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,7 +11,9 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 
 import org.junit.jupiter.api.Test;
@@ -18,6 +21,64 @@ import org.junit.jupiter.api.Test;
 public class NMergeTest extends NTestSupport {
 
     private static final BiFunction<Integer, Integer, MergeResult> BY_VALUE = (x, y) -> x <= y ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+
+    @Test
+    public void compactMergeOpensOnlyTheSourcesReachedBeforeFailure() {
+        for (final boolean useMultiset : new boolean[] { false, true }) {
+            final int count = Integer.MAX_VALUE - 16;
+            final AtomicInteger opened = new AtomicInteger();
+            final IllegalStateException failure = new IllegalStateException();
+            final Iterable<Integer> child = () -> {
+                if (opened.incrementAndGet() > 8_200) {
+                    throw failure;
+                }
+                return List.of(1).iterator();
+            };
+            final Collection<Iterable<Integer>> inputs;
+            if (useMultiset) {
+                final Multiset<Iterable<Integer>> runs = new Multiset<>(LinkedHashMap.class);
+                runs.add(List.of(2));
+                runs.add(child, count);
+                inputs = ImmutableCollection.wrap(runs);
+            } else {
+                inputs = Collections.nCopies(count, child);
+            }
+
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> N.merge(inputs, BY_VALUE)));
+            assertEquals(8_201, opened.get());
+        }
+    }
+
+    @Test
+    public void compactMergeChecksAllKnownSizesBeforeOpeningSources() {
+        final Multiset<Iterable<Integer>> inputs = new Multiset<>(LinkedHashMap.class);
+        inputs.add(() -> {
+            throw new AssertionError("the combined size is already too large");
+        });
+        inputs.add(List.of(1, 2), Integer.MAX_VALUE / 2);
+        assertThrows(ArithmeticException.class, () -> N.merge(inputs, BY_VALUE));
+
+        final Iterable<Integer> unknown = () -> {
+            throw new AssertionError("too many sources");
+        };
+        assertThrows(ArithmeticException.class, () -> N.merge(Collections.nCopies(Integer.MAX_VALUE, unknown), BY_VALUE));
+    }
+
+    @Test
+    public void singleNonemptyMergeSourceKeepsItsCompactCursor() {
+        final Iterable<Integer> values = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, 7));
+        final List<Integer> empty = List.of();
+        for (final List<Iterable<Integer>> sources : List.of(List.of(empty, values), List.of(values, empty), List.of(empty, values, empty))) {
+            final Multiset<Integer> result = N.merge(sources, (a, b) -> {
+                throw new AssertionError("there is only one active source");
+            }, hint -> {
+                assertEquals(Integer.MAX_VALUE, hint);
+                return new Multiset<>();
+            });
+            assertEquals(Integer.MAX_VALUE, result.getCount(7));
+            assertEquals(Collections.singleton(7), N.merge(sources, BY_VALUE, ignored -> new HashSet<>()));
+        }
+    }
 
     @Test
     public void testMerge_arraysAndIterables() {

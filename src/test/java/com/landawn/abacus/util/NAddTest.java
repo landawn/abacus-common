@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -11,12 +12,38 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
 public class NAddTest extends NTestSupport {
+
+    @Test
+    public void testAddAllMultisetsRetainsCompressedCountsAndHandlesSelfAddition() {
+        final Multiset<String> source = new Multiset<>();
+        source.add("a", Integer.MAX_VALUE);
+        source.add("b", 2);
+        final Multiset<String> target = new Multiset<>();
+
+        assertTrue(N.addAll(target, source));
+        assertEquals(Integer.MAX_VALUE, target.getCount("a"));
+        assertEquals(2, target.getCount("b"));
+        assertEquals(Integer.MAX_VALUE + 2L, source.sumOfOccurrences());
+
+        final Multiset<String> self = Multiset.of("a", "a", "b");
+        assertTrue(N.addAll(self, self));
+        assertEquals(4, self.getCount("a"));
+        assertEquals(2, self.getCount("b"));
+
+        final Multiset<String> full = new Multiset<>();
+        full.add("a", Integer.MAX_VALUE - 1);
+        assertThrows(IllegalArgumentException.class, () -> N.addAll(full, Multiset.of("a", "a")));
+        assertEquals(Integer.MAX_VALUE - 1, full.getCount("a"));
+    }
 
     @Test
     public void testAdd_arrays() {
@@ -120,6 +147,61 @@ public class NAddTest extends NTestSupport {
         assertThrows(IllegalArgumentException.class, () -> N.addAll((Integer[]) null, 1, 2));
         assertArrayEquals(new Integer[] { 1 }, N.addAll(new Integer[] { 1 }, (Integer[]) null));
         assertArrayEquals(new Integer[] {}, N.addAll(new Integer[] {}, (Integer[]) null));
+    }
+
+    @Test
+    public void testAddAllHashSetCapturesMixedRunsBeforeChangingTheReceiver() {
+        final LinkedHashSet<String> target = new LinkedHashSet<>(List.of("before"));
+        final Multiset<String> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add("x", Integer.MAX_VALUE);
+        counts.add(null, 3);
+        counts.add("y", 4);
+        final ObjIterator<String> source = ImmutableCollection.wrap(counts).iterator();
+
+        assertTrue(N.addAll(target, source.limit(Integer.MAX_VALUE + 5L)));
+        assertEquals(Arrays.asList("before", "x", null, "y"), new ArrayList<>(target));
+        assertEquals(2, source.count());
+        assertFalse(N.addAll(target, counts.iterator()));
+
+        // The final cursor would fail fast if the first run modified its backing set.
+        final ObjIterator<String> shared = Iterators.repeat("z", Long.MAX_VALUE);
+        final ObjIterator<String> joined = Iterators.concat(shared.limit(4), shared, target.iterator());
+        assertTrue(N.addAll(target, ObjIterator.defer(() -> joined)));
+        assertEquals(Arrays.asList("before", "x", null, "y", "z"), new ArrayList<>(target));
+        assertFalse(shared.hasNext());
+        assertFalse(joined.hasNext());
+    }
+
+    @Test
+    public void testAddAllHashSetRetainsFailedReadsAndUserHashCalls() {
+        final HashSet<Object> target = new HashSet<>();
+        final IllegalStateException failure = new IllegalStateException("later input");
+        final ObjIterator<Object> delayed = Iterators.concat(Iterators.repeat("later", Long.MAX_VALUE), ObjIterator.defer(() -> {
+            throw failure;
+        }));
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> N.addAll(target, delayed)));
+        assertTrue(target.isEmpty());
+
+        final int[] hashes = { 0 };
+        final Object key = new Object() {
+            @Override
+            public int hashCode() {
+                if (++hashes[0] == 3) {
+                    throw failure;
+                }
+                return 7;
+            }
+        };
+        final ObjIterator<Object> source = Iterators.concat(Iterators.repeat(key, 6), ObjIterator.just("last"));
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> N.addAll(target, source)));
+        assertEquals(3, hashes[0]);
+        assertEquals(1, target.size());
+        assertFalse(source.hasNext());
+
+        final ObjIterator<String> endless = Iterators.concat(Iterators.cycle("x"), ObjIterator.just("last"));
+        assertThrows(ArithmeticException.class, () -> N.addAll(target, endless));
+        assertEquals("x", endless.next());
+        assertEquals(1, target.size());
     }
 
     @Test

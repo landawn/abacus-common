@@ -199,6 +199,75 @@ public class IteratorsSkipTest extends IteratorsTestSupport {
     }
 
     @Test
+    public void testLimitMaxCountStillBoundsInfiniteSources() {
+        for (final int offset : new int[] { 0, 1 }) {
+            final ObjIterator<Integer> source = guardedCycle();
+            final ObjIterator<Integer> limited = offset == 0 ? Iterators.limit(source, Long.MAX_VALUE) : Iterators.skipAndLimit(source, offset, Long.MAX_VALUE);
+
+            assertEquals(Long.MAX_VALUE - 1, Iterators.advance(limited, Long.MAX_VALUE - 1));
+            assertEquals(offset, limited.next());
+            assertFalse(limited.hasNext());
+            assertThrows(NoSuchElementException.class, limited::next);
+            assertEquals(1 - offset, source.next());
+        }
+
+        final ObjIterator<Integer> bounded = Iterators.skipAndLimit(guardedCycle(), 0, Long.MAX_VALUE);
+        assertEquals(Long.MAX_VALUE, Iterators.advance(bounded, Long.MAX_VALUE));
+        assertFalse(bounded.hasNext());
+    }
+
+    @Test
+    public void testDeferredPrimitiveIteratorsKeepBatchAdvance() {
+        final List<ImmutableIterator<?>> views = List.of(BooleanIterator.defer(() -> BooleanIterator.of(new boolean[3])),
+                ByteIterator.defer(() -> ByteIterator.of(new byte[3])), CharIterator.defer(() -> CharIterator.of(new char[3])),
+                ShortIterator.defer(() -> ShortIterator.of(new short[3])), IntIterator.defer(() -> IntIterator.of(new int[3])),
+                LongIterator.defer(() -> LongIterator.of(new long[3])), FloatIterator.defer(() -> FloatIterator.of(new float[3])),
+                DoubleIterator.defer(() -> DoubleIterator.of(new double[3])));
+        for (final ImmutableIterator<?> view : views) {
+            assertEquals(2, view.advanceBatch(2));
+            assertEquals(1, view.count());
+        }
+    }
+
+    @Test
+    public void testWrappedIteratorKeepsBatchAdvance() {
+        for (final ObjIterator<Integer> wrapped : List.of(ObjIterator.of(guardedCycle()), ObjIterator.defer(IteratorsSkipTest::guardedCycle))) {
+            assertEquals(Long.MAX_VALUE, Iterators.advance(wrapped, Long.MAX_VALUE));
+            assertEquals(1, wrapped.next());
+        }
+
+        assertEquals(Long.MAX_VALUE, ObjIterator.of(guardedCycle().limit(Long.MAX_VALUE)).count());
+    }
+
+    // A per-element fallback would take effectively forever at this boundary. Fail promptly if a
+    // wrapper loses the source's ability to advance an entire cycle in a single step.
+    private static ObjIterator<Integer> guardedCycle() {
+        return new ObjIterator<>() {
+            private final ObjIterator<Integer> source = Iterators.cycle(0, 1);
+            private int reads;
+
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            long advanceBatch(final long limit) {
+                return source.advanceBatch(limit);
+            }
+
+            @Override
+            public Integer next() {
+                if (++reads > 3) {
+                    throw new AssertionError("Lost batch advancement");
+                }
+
+                return source.next();
+            }
+        };
+    }
+
+    @Test
     public void testSkipAndLimitMaxCount() {
         Iterator<Integer> iter = testList.iterator();
         ObjIterator<Integer> result = Iterators.skipAndLimit(iter, 2, Long.MAX_VALUE);

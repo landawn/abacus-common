@@ -75,7 +75,9 @@ public class UncheckedException extends RuntimeException {
     /**
      * Constructs a new {@code UncheckedException} by wrapping the specified throwable.
      * This constructor preserves all information from the original exception including its
-     * stack trace and any suppressed exceptions.
+     * stack trace and any suppressed exceptions. The default detail message is
+     * {@code cause.toString()}. If formatting {@code cause} fails, its class name is used,
+     * except that {@link VirtualMachineError} and {@link ThreadDeath} propagate unchanged.
      *
      * <p>The wrapped exception becomes the cause of this {@code UncheckedException}, allowing the
      * original exception information to be preserved and accessed via {@link #getCause()}.</p>
@@ -93,7 +95,7 @@ public class UncheckedException extends RuntimeException {
      * @throws IllegalArgumentException if {@code cause} is {@code null}.
      */
     public UncheckedException(final Throwable cause) throws IllegalArgumentException {
-        super(requireCause(cause));
+        super(detailMessage(requireCause(cause)), cause);
 
         copySuppressed(cause);
     }
@@ -129,6 +131,24 @@ public class UncheckedException extends RuntimeException {
         copySuppressed(cause);
     }
 
+    @SuppressWarnings("removal")
+    private static String detailMessage(final Throwable cause) {
+        try {
+            return cause.toString();
+        } catch (final ThreadDeath | VirtualMachineError fatal) {
+            // Propagate JVM-fatal errors and thread termination rather than masking them with a fallback message.
+            throw fatal;
+        } catch (final Throwable formattingFailure) {
+            // RuntimeException(Throwable) calls user code. A broken formatter must not
+            // replace the original failure or prevent cleanup in the wrapping caller.
+            if (formattingFailure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+
+            return cause.getClass().getName();
+        }
+    }
+
     /**
      * Validates that the provided throwable is not {@code null} and returns it to be used as the cause.
      *
@@ -137,9 +157,7 @@ public class UncheckedException extends RuntimeException {
      * @throws IllegalArgumentException if {@code cause} is {@code null}.
      */
     private static Throwable requireCause(final Throwable cause) throws IllegalArgumentException {
-        N.checkArgNotNull(cause, cs.cause);
-
-        return cause;
+        return N.checkArgNotNull(cause, cs.cause);
     }
 
     /**
@@ -149,12 +167,8 @@ public class UncheckedException extends RuntimeException {
      * @param cause the wrapped exception whose suppressed exceptions should be preserved
      */
     private void copySuppressed(final Throwable cause) {
-        final Throwable[] suppressedExceptions = cause.getSuppressed();
-
-        if (N.notEmpty(suppressedExceptions)) {
-            for (final Throwable suppressedException : suppressedExceptions) {
-                this.addSuppressed(suppressedException);
-            }
+        for (final Throwable suppressedException : cause.getSuppressed()) {
+            addSuppressed(suppressedException);
         }
     }
 

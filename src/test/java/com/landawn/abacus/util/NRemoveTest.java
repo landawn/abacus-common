@@ -8,11 +8,15 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -20,10 +24,306 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.Vector;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
 
 public class NRemoveTest extends NTestSupport {
+
+    private static <T> List<List<T>> reversedViews(final List<T> values) {
+        return List.of(new ArrayList<>(values).reversed(), new LinkedList<>(values).reversed(), new Vector<>(values).reversed(),
+                new CopyOnWriteArrayList<>(values).reversed(), new CopyOnWriteArrayList<>(values).subList(0, values.size()).reversed(),
+                Collections.synchronizedList(new ArrayList<>(values).reversed()), Collections.synchronizedList(new CopyOnWriteArrayList<>(values).reversed()),
+                new ArrayList<>(values).reversed().subList(0, values.size()));
+    }
+
+    @Test
+    public void removeAtUsesViewPositionsAndOriginalIndices() {
+        for (final List<Integer> view : reversedViews(List.of(1, 2, 3, 4, 5, 6, 7))) {
+            assertTrue(N.removeAt(view, 2, 1, 2));
+            assertEquals(List.of(7, 4, 3, 2, 1), view);
+        }
+    }
+
+    @Test
+    public void removeRangeUsesViewPositionsAcrossBulkRemovalThreshold() {
+        for (final List<Integer> view : reversedViews(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9))) {
+            assertTrue(N.removeRange(view, 1, 5));
+            assertEquals(List.of(9, 4, 3, 2, 1), view);
+            assertTrue(N.removeRange(view, 0, 3));
+            assertEquals(List.of(2, 1), view);
+        }
+    }
+
+    @Test
+    public void removeAllMatchesSetAgainstTheSameViewPositions() {
+        final String first = new String("x");
+        final String second = new String("x");
+        final Set<String> selected = new IdentityHashSet<>();
+        selected.add(first);
+
+        for (final List<String> view : reversedViews(List.of(first, second, "y", first, "z"))) {
+            assertTrue(N.removeAll(view, selected));
+            assertEquals(List.of("z", "y", "x"), view);
+            assertSame(second, view.getLast());
+        }
+    }
+
+    @Test
+    public void deduplicationKeepsFirstReferenceInViewOrder() {
+        final String first = new String("x");
+        final String second = new String("x");
+
+        for (final List<String> view : reversedViews(List.of(first, "a", second, "b"))) {
+            assertTrue(N.removeDuplicates(view));
+            assertEquals(List.of("b", "x", "a"), view);
+            assertSame(second, view.get(1));
+        }
+
+        for (final List<String> view : reversedViews(List.of(first, second, "b"))) {
+            assertTrue(N.removeDuplicates(view, true));
+            assertSame(second, view.getLast());
+        }
+    }
+
+    @Test
+    public void wrappedArrayListRemovesDuplicatesWithoutRepeatedShifts() {
+        class CountingList extends ArrayList<Integer> {
+            private static final long serialVersionUID = 1L;
+            int removals;
+
+            @Override
+            public Integer remove(final int index) {
+                removals++;
+                return super.remove(index);
+            }
+        }
+
+        final CountingList values = new CountingList();
+        for (final List<Integer> view : List.of(Collections.checkedList(values, Integer.class), Collections.synchronizedList(values))) {
+            values.clear();
+            values.addAll(List.of(3, 1, 3, 2, 1));
+            assertTrue(N.removeDuplicates(view));
+            assertEquals(List.of(3, 1, 2), values);
+            assertEquals(0, values.removals);
+        }
+    }
+
+    @Test
+    public void removeRangeKeepsCopyOnWriteSublistUsable() {
+        final List<Integer> root = new CopyOnWriteArrayList<>(List.of(0, 1, 2, 3, 4, 5, 6));
+        final List<Integer> view = root.subList(1, 6);
+        assertTrue(N.removeRange(view, 1, 3));
+        assertEquals(List.of(1, 4, 5), view);
+        assertEquals(List.of(0, 1, 4, 5, 6), root);
+    }
+
+    @Test
+    public void duplicateRemovalUsesTheFirstRetainedRepresentative() {
+        final Date first = new java.sql.Timestamp(17);
+        final Date plain = new Date(17);
+        final Date equalToFirst = new java.sql.Timestamp(17);
+        final Date[] input = { first, plain, equalToFirst };
+        assertEquals(1, N.distinct(input).size());
+
+        for (final boolean sorted : new boolean[] { false, true }) {
+            final Date[] distinct = N.removeDuplicates(input, sorted);
+            assertEquals(1, distinct.length);
+            assertSame(first, distinct[0]);
+
+            final ArrayDeque<Date> forward = new ArrayDeque<>(List.of(first, plain));
+            assertTrue(N.removeDuplicates(forward, sorted));
+            assertEquals(1, forward.size());
+            assertSame(first, forward.getFirst());
+
+            final ArrayDeque<Date> reverse = new ArrayDeque<>(List.of(plain, first));
+            assertFalse(N.removeDuplicates(reverse, sorted));
+            assertSame(plain, reverse.getFirst());
+            assertSame(first, reverse.getLast());
+        }
+    }
+
+    @Test
+    public void twoElementFallbackDoesNotRepeatEqualityAfterIteratorRemovalFails() {
+        final int[] comparisons = { 0 };
+        final class Key {
+            @Override
+            public boolean equals(final Object other) {
+                comparisons[0]++;
+                return other instanceof Key;
+            }
+
+            @Override
+            public int hashCode() {
+                return 1;
+            }
+        }
+
+        final ArrayDeque<Key> queue = new ArrayDeque<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<Key> iterator() {
+                return ObjIterator.of(super.iterator());
+            }
+        };
+        final Key first = new Key();
+        queue.add(first);
+        queue.add(new Key());
+        assertTrue(N.removeDuplicates(queue));
+        assertEquals(1, comparisons[0]);
+        assertEquals(1, queue.size());
+        assertSame(first, queue.getFirst());
+    }
+
+    @Test
+    public void removeSortedPrimitiveDuplicatesKeepsFirstValueOfEachRun() {
+        assertArrayEquals(new char[] { 'a', 'b', 'c' }, N.removeDuplicates(new char[] { '!', 'a', 'b', 'b', 'c', 'c', 'd' }, 1, 6, true));
+        assertArrayEquals(new byte[] { -1, 0, 1 }, N.removeDuplicates(new byte[] { -2, -1, -1, 0, 1, 1, 2 }, 1, 6, true));
+        assertArrayEquals(new short[] { -1, 0, 1 }, N.removeDuplicates(new short[] { -2, -1, -1, 0, 1, 1, 2 }, 1, 6, true));
+        assertArrayEquals(new int[] { -1, 0, 1 }, N.removeDuplicates(new int[] { -2, -1, -1, 0, 1, 1, 2 }, 1, 6, true));
+        assertArrayEquals(new long[] { -1, 0, 1 }, N.removeDuplicates(new long[] { -2, -1, -1, 0, 1, 1, 2 }, 1, 6, true));
+
+        final int[] distinct = { 1, 2, 3 };
+        final int[] copy = N.removeDuplicates(distinct, true);
+        assertNotSame(distinct, copy);
+        assertArrayEquals(distinct, copy);
+        assertArrayEquals(new int[] { 0 }, N.removeDuplicates(new int[100_000], true));
+        assertArrayEquals(new int[] { 1, 2, 1 }, N.removeDuplicates(new int[] { 1, 2, 2, 1 }, true));
+
+        final float f = Float.intBitsToFloat(0x7fc00007);
+        final float[] floats = N.removeDuplicates(new float[] { -1, -0f, -0f, 0f, f, Float.NaN }, 1, 6, true);
+        assertArrayEquals(new float[] { -0f, 0f, f }, floats);
+        assertEquals(Float.floatToRawIntBits(f), Float.floatToRawIntBits(floats[2]));
+
+        final double d = Double.longBitsToDouble(0x7ff8000000000007L);
+        final double[] doubles = N.removeDuplicates(new double[] { -1, -0d, -0d, 0d, d, Double.NaN }, 1, 6, true);
+        assertArrayEquals(new double[] { -0d, 0d, d }, doubles);
+        assertEquals(Double.doubleToRawLongBits(d), Double.doubleToRawLongBits(doubles[2]));
+    }
+
+    @Test
+    public void sortedDuplicateRemovalKeepsAnIndependentCopyOfTheRequestedRange() {
+        final String first = new String("same");
+        final String[] input = new String[8192];
+        Arrays.fill(input, first);
+        input[0] = "before";
+        input[input.length - 2] = new String("same");
+        input[input.length - 1] = "after";
+
+        final String[] result = N.removeDuplicates(input, 1, input.length, true);
+        assertArrayEquals(new String[] { "same", "after" }, result);
+        assertSame(first, result[0]);
+        assertSame(first, N.removeDuplicates(input, 1, input.length - 2, true)[0]);
+        assertArrayEquals(new String[] { null }, N.removeDuplicates(new String[8192], true));
+        result[0] = null;
+        assertSame(first, input[1]);
+
+        // A comparison can mutate the input, so the suffix must already be independent.
+        final Object[] values = { first, first, first, null, "last" };
+        final Object mutator = new Object() {
+            @Override
+            public boolean equals(final Object other) {
+                values[4] = "changed";
+                return other == this;
+            }
+
+            @Override
+            public int hashCode() {
+                return System.identityHashCode(this);
+            }
+        };
+        values[3] = mutator;
+        final Object[] kept = N.removeDuplicates(values, true);
+        assertEquals("changed", values[4]);
+        assertSame(mutator, kept[1]);
+        assertEquals("last", kept[2]);
+    }
+
+    @Test
+    public void singleRunAndDistinctPrimitiveRangesPreserveExtremesAndPayloads() {
+        assertArrayEquals(new char[] { Character.MAX_VALUE }, N.removeDuplicates(new char[] { 0, Character.MAX_VALUE, Character.MAX_VALUE }, 1, 3, true));
+        assertArrayEquals(new char[] { 0, Character.MAX_VALUE }, N.removeDuplicates(new char[] { 0, Character.MAX_VALUE }, true));
+        assertArrayEquals(new byte[] { Byte.MIN_VALUE }, N.removeDuplicates(new byte[] { Byte.MIN_VALUE, Byte.MIN_VALUE }, true));
+        assertArrayEquals(new byte[] { Byte.MIN_VALUE, Byte.MAX_VALUE }, N.removeDuplicates(new byte[] { Byte.MIN_VALUE, Byte.MAX_VALUE }, true));
+        assertArrayEquals(new short[] { Short.MIN_VALUE }, N.removeDuplicates(new short[] { Short.MIN_VALUE, Short.MIN_VALUE }, true));
+        assertArrayEquals(new short[] { Short.MIN_VALUE, Short.MAX_VALUE }, N.removeDuplicates(new short[] { Short.MIN_VALUE, Short.MAX_VALUE }, true));
+        assertArrayEquals(new long[] { Long.MAX_VALUE }, N.removeDuplicates(new long[] { Long.MAX_VALUE, Long.MAX_VALUE }, true));
+        assertArrayEquals(new long[] { Long.MIN_VALUE, Long.MAX_VALUE }, N.removeDuplicates(new long[] { Long.MIN_VALUE, Long.MAX_VALUE }, true));
+
+        final float f = Float.intBitsToFloat(0x7fc00007);
+        final float[] singleFloat = N.removeDuplicates(new float[] { f, Float.NaN }, true);
+        assertEquals(1, singleFloat.length);
+        assertEquals(Float.floatToRawIntBits(f), Float.floatToRawIntBits(singleFloat[0]));
+        assertArrayEquals(new float[] { -0f, +0f }, N.removeDuplicates(new float[] { -0f, +0f }, true));
+
+        final double d = Double.longBitsToDouble(0x7ff8000000000007L);
+        final double[] singleDouble = N.removeDuplicates(new double[] { d, Double.NaN }, true);
+        assertEquals(1, singleDouble.length);
+        assertEquals(Double.doubleToRawLongBits(d), Double.doubleToRawLongBits(singleDouble[0]));
+        assertArrayEquals(new double[] { -0d, +0d }, N.removeDuplicates(new double[] { -0d, +0d }, true));
+    }
+
+    @Test
+    public void removeDuplicatesChecksTheRemainderAfterPartialUnsupportedScan() {
+        class RejectAfterOne extends ArrayList<String> {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean removeIf(final java.util.function.Predicate<? super String> filter) {
+                filter.test(getFirst());
+                throw new UnsupportedOperationException();
+            }
+        }
+
+        final List<String> values = new RejectAfterOne();
+        values.addAll(List.of("a", "b", "c"));
+        assertFalse(N.removeDuplicates(values));
+        assertFalse(N.removeDuplicates(values, true));
+        values.set(2, "a");
+        assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(values));
+        assertFalse(N.removeDuplicates(values, true));
+        values.set(1, "a");
+        assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(values, true));
+        assertEquals(List.of("a", "a", "a"), values);
+    }
+
+    @Test
+    public void removeDuplicatesDoesNotRetryElementFailuresAsUnsupportedRemoval() {
+        final UnsupportedOperationException failure = new UnsupportedOperationException("element failure");
+        class Fragile {
+            private boolean first = true;
+
+            @Override
+            public boolean equals(final Object other) {
+                failOnce();
+                return this == other;
+            }
+
+            @Override
+            public int hashCode() {
+                failOnce();
+                return System.identityHashCode(this);
+            }
+
+            private void failOnce() {
+                if (first) {
+                    first = false;
+                    throw failure;
+                }
+            }
+        }
+
+        final List<Object> hashed = new ArrayList<>(List.of(new Fragile(), "b", "c"));
+        assertSame(failure, assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(hashed)));
+        final List<Object> adjacent = new ArrayList<>(List.of("a", new Fragile(), "c"));
+        assertSame(failure, assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(adjacent, true)));
+        final ArrayDeque<Object> sequential = new ArrayDeque<>(List.of("a", new Fragile(), "c"));
+        assertSame(failure, assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(sequential, true)));
+        assertFalse(N.removeDuplicates(List.of("a", "b")));
+        assertThrows(UnsupportedOperationException.class, () -> N.removeDuplicates(List.of("a", "a")));
+    }
 
     @Test
     public void removeDuplicatesArrayValuesInRangesAndCollections() {
@@ -90,6 +390,350 @@ public class NRemoveTest extends NTestSupport {
     }
 
     // removeAll
+
+    @Test
+    public void removeAllKeepsDenseAndIsolatedSurvivorsInOrder() {
+        // Include a retained prefix and a second run before crossing several bitmap words.
+        for (final int stride : new int[] { 1, 2, 63, 64, 65, 127, 128, 129, 2049, 65537 }) {
+            final int[] input = new int[65537];
+            for (int i = 0; i < input.length; i++) {
+                final boolean keep = i < 71 || i >= 90 && i < 201 || i > 201 && i % stride == 0;
+                input[i] = keep ? i : -1 - (i & 1);
+            }
+
+            final int[] before = input.clone();
+            final int[] expected = Arrays.stream(input).filter(value -> value >= 0).toArray();
+            assertArrayEquals(expected, N.removeAll(input, -1, -2));
+            assertArrayEquals(expected, N.removeAll(input, -1, -2, -3, -4, -5));
+            assertArrayEquals(before, input);
+        }
+
+        final long[] longs = { Long.MIN_VALUE, -1L, 7L, -2L, Long.MAX_VALUE, -1L, 0L };
+        assertArrayEquals(new long[] { Long.MIN_VALUE, 7L, Long.MAX_VALUE, 0L }, N.removeAll(longs, -1L, -2L));
+        assertNotSame(longs, N.removeAll(longs, 1L, 2L));
+        assertEquals(0, N.removeAll(longs, longs).length);
+    }
+
+    @Test
+    public void removeAllPreservesSurvivingRawBitsAndSignedMaskBoundaries() {
+        final float floatPayload = Float.intBitsToFloat(0x7fc0_1842);
+        final double doublePayload = Double.longBitsToDouble(0xfff8_0000_0000_0021L);
+        final float[] floats = new float[257];
+        final double[] doubles = new double[257];
+        Arrays.fill(floats, -0f);
+        Arrays.fill(doubles, -0d);
+        for (final int i : new int[] { 0, 17, 63, 64, 65, 129, 256 }) {
+            floats[i] = floatPayload;
+            doubles[i] = doublePayload;
+        }
+        floats[19] = 0f;
+        doubles[19] = 0d;
+
+        final float[] keptFloats = N.removeAll(floats, -0f, -1f);
+        final double[] keptDoubles = N.removeAll(doubles, -0d, -1d, 1d, 2d, 3d);
+        assertEquals(8, keptFloats.length);
+        assertEquals(8, keptDoubles.length);
+        for (int i = 0; i < 8; i++) {
+            assertEquals(Float.floatToRawIntBits(i == 2 ? 0f : floatPayload), Float.floatToRawIntBits(keptFloats[i]));
+            assertEquals(Double.doubleToRawLongBits(i == 2 ? 0d : doublePayload), Double.doubleToRawLongBits(keptDoubles[i]));
+        }
+        assertArrayEquals(new double[] { 0d }, N.removeAll(doubles, -0d, Double.NaN));
+
+        final char[] chars = new char[129];
+        final short[] shorts = new short[129];
+        Arrays.fill(chars, Character.MAX_VALUE);
+        Arrays.fill(shorts, Short.MIN_VALUE);
+        chars[10] = 63;
+        shorts[10] = -65;
+        assertArrayEquals(new char[] { 63 }, N.removeAll(chars, Character.MAX_VALUE, (char) 64));
+        assertArrayEquals(new short[] { -65 }, N.removeAll(shorts, Short.MIN_VALUE, (short) -64));
+        assertArrayEquals(new byte[] { -64, 64 }, N.removeAll(new byte[] { -128, -64, 64, -1 }, (byte) -1, (byte) -128));
+    }
+
+    @Test
+    public void removeAllAndAdjacentDuplicatesKeepTheChosenStringReferences() {
+        final String first = new String("same");
+        final String second = new String("same");
+        final String[] source = { "outside", null, null, first, second, "other", second, first, null, "outside" };
+        final String[] adjacent = N.removeDuplicates(source, 1, 9, true);
+        assertArrayEquals(new String[] { null, first, "other", second, null }, adjacent);
+        assertSame(first, adjacent[1]);
+        assertSame(second, adjacent[3]);
+
+        final String[] kept = N.removeAll(source, null, "outside", "other");
+        assertArrayEquals(new String[] { first, second, second, first }, kept);
+        assertSame(first, kept[0]);
+        assertSame(second, kept[2]);
+        assertSame(first, kept[3]);
+        assertSame(second, source[4]);
+    }
+
+    @Test
+    public void removeAllHandlesLongerRemovalArraysWithoutLosingSurvivorOrderOrDuplicates() {
+        final int[] ints = new int[8192];
+        final long[] longs = new long[ints.length];
+        final float[] floats = new float[ints.length];
+        final double[] doubles = new double[ints.length];
+        final String[] texts = new String[ints.length];
+        for (int i = 0; i < ints.length; i++) {
+            ints[i] = i;
+            longs[i] = i;
+            floats[i] = i;
+            doubles[i] = i;
+            texts[i] = Integer.toString(i);
+        }
+        floats[ints.length - 1] = Float.NaN;
+        doubles[ints.length - 1] = Double.NaN;
+        texts[ints.length - 1] = null;
+
+        // Hits in the first few and last few slots must both count. The two text
+        // survivors are equal but come from different positions in the input.
+        final String first = new String("missing");
+        final String second = new String("missing");
+        final String[] kept = N.removeAll(new String[] { null, first, "2", "3400", second, null }, texts);
+        assertArrayEquals(new String[] { first, second }, kept);
+        assertSame(first, kept[0]);
+        assertSame(second, kept[1]);
+        assertArrayEquals(new int[] { -1, -1 }, N.removeAll(new int[] { 0, -1, 500, -1, 8191 }, ints));
+        assertArrayEquals(new long[] { -1, -1 }, N.removeAll(new long[] { 0, -1, 500, -1, 8191 }, longs));
+        assertArrayEquals(new float[] { -0f, -1f }, N.removeAll(new float[] { -0f, 0f, Float.intBitsToFloat(0x7fc0_2131), -1f }, floats));
+        assertArrayEquals(new double[] { -0d, -1d }, N.removeAll(new double[] { -0d, 0d, Double.longBitsToDouble(0xfff8_0000_0000_0021L), -1d }, doubles));
+        assertEquals(0, N.removeAll(new long[] { 0, 1, 2, 3 }, longs).length);
+
+        assertEquals(0, N.removeAll(longs, longs.clone()).length);
+        assertEquals(0, N.removeAll(Arrays.copyOf(ints, 4096), ints).length);
+        assertEquals(0, N.removeAll(Arrays.copyOf(floats, 4096), floats).length);
+        assertEquals(0, N.removeAll(Arrays.copyOf(doubles, 4096), doubles).length);
+        assertEquals(0, N.removeAll(Arrays.copyOf(texts, 4096), texts).length);
+
+        Arrays.fill(ints, 7);
+        assertArrayEquals(new int[] { 4, 4, 3 }, N.removeAll(new int[] { 4, 7, 4, 7, 3 }, ints));
+    }
+
+    @Test
+    public void unsortedArrayDistinctUsesAbsolutePositionsAndTheFirstStoredValue() {
+        final int[] ints = new int[8194];
+        for (int i = 1; i < ints.length - 1; i++) {
+            ints[i] = i % 2 == 0 ? 0 : i;
+        }
+        ints[0] = ints[ints.length - 1] = -1;
+        final int[] expected = Arrays.stream(ints, 1, ints.length - 1).distinct().toArray();
+        assertArrayEquals(expected, N.distinct(ints, 1, ints.length - 1));
+        assertArrayEquals(Arrays.stream(expected).asLongStream().toArray(), N.distinct(Arrays.stream(ints).asLongStream().toArray(), 1, ints.length - 1));
+
+        final float f = Float.intBitsToFloat(0x7fc0_1842);
+        final double d = Double.longBitsToDouble(0xfff8_0000_0000_0021L);
+        final float[] floats = N.distinct(new float[] { 7f, f, -0f, Float.NaN, 0f, -0f, 2f, 7f }, 1, 7);
+        final double[] doubles = N.distinct(new double[] { 7d, d, -0d, Double.NaN, 0d, -0d, 2d, 7d }, 1, 7);
+        assertArrayEquals(new float[] { f, -0f, 0f, 2f }, floats);
+        assertArrayEquals(new double[] { d, -0d, 0d, 2d }, doubles);
+        assertEquals(Float.floatToRawIntBits(f), Float.floatToRawIntBits(floats[0]));
+        assertEquals(Double.doubleToRawLongBits(d), Double.doubleToRawLongBits(doubles[0]));
+
+        final String first = new String("equal");
+        final String second = new String("equal");
+        final String[] texts = { "outside", null, first, null, "b", second, "a", "outside" };
+        final String[] distinct = N.removeDuplicates(texts, 1, 7, false);
+        assertArrayEquals(new String[] { null, first, "b", "a" }, distinct);
+        assertSame(first, distinct[1]);
+    }
+
+    @Test
+    public void sortedRangesWithOneRunOrNoDuplicatesPreserveExactValues() {
+        assertArrayEquals(new char[] { Character.MAX_VALUE }, N.removeDuplicates(new char[] { 0, 65535, 65535, 0 }, 1, 3, true));
+        assertArrayEquals(new byte[] { Byte.MIN_VALUE }, N.removeDuplicates(new byte[] { 0, -128, -128, 0 }, 1, 3, true));
+        assertArrayEquals(new short[] { Short.MIN_VALUE }, N.removeDuplicates(new short[] { 0, -32768, -32768, 0 }, 1, 3, true));
+        assertArrayEquals(new long[] { Long.MAX_VALUE }, N.removeDuplicates(new long[] { 0, Long.MAX_VALUE, Long.MAX_VALUE, 0 }, 1, 3, true));
+
+        assertArrayEquals(new char[] { 0, 65535 }, N.removeDuplicates(new char[] { 1, 0, 65535, 1 }, 1, 3, true));
+        assertArrayEquals(new byte[] { -128, 127 }, N.removeDuplicates(new byte[] { 1, -128, 127, 1 }, 1, 3, true));
+        assertArrayEquals(new short[] { -32768, 32767 }, N.removeDuplicates(new short[] { 1, -32768, 32767, 1 }, 1, 3, true));
+        assertArrayEquals(new long[] { Long.MIN_VALUE, Long.MAX_VALUE }, N.removeDuplicates(new long[] { 1, Long.MIN_VALUE, Long.MAX_VALUE, 1 }, 1, 3, true));
+
+        final float firstFloat = Float.intBitsToFloat(0x7fc0_1234);
+        final double firstDouble = Double.longBitsToDouble(0x7ff8_0000_0000_1234L);
+        final float[] floats = N.removeDuplicates(new float[] { 0, firstFloat, Float.NaN, 0 }, 1, 3, true);
+        final double[] doubles = N.removeDuplicates(new double[] { 0, firstDouble, Double.NaN, 0 }, 1, 3, true);
+        assertEquals(1, floats.length);
+        assertEquals(1, doubles.length);
+        assertEquals(Float.floatToRawIntBits(firstFloat), Float.floatToRawIntBits(floats[0]));
+        assertEquals(Double.doubleToRawLongBits(firstDouble), Double.doubleToRawLongBits(doubles[0]));
+        assertArrayEquals(new float[] { -0f, 0f }, N.removeDuplicates(new float[] { 1, -0f, 0f, 1 }, 1, 3, true));
+        assertArrayEquals(new double[] { -0d, 0d }, N.removeDuplicates(new double[] { 1, -0d, 0d, 1 }, 1, 3, true));
+    }
+
+    @Test
+    public void shortAndCharMasksPreserveLateOutliersAcrossSignedAndUnsignedBoundaries() {
+        // The first 13 keys fit a 512-value window. The last three reuse low
+        // bits of earlier keys but must survive removal of that prefix.
+        final int[] offsets = { 0, 1, 63, 64, 65, 127, 128, -1, -63, -64, -65, 255, -256, 256, 512, 32768 };
+        final int compact = 13;
+        final int end = compact * 64;
+
+        for (final int start : new int[] { 0, 63, 0x7fff, 0x8000, 0xd800, 0xffff }) {
+            final char[] keys = new char[offsets.length];
+            final short[] signed = new short[offsets.length];
+            for (int i = 0; i < offsets.length; i++) {
+                keys[i] = (char) (start + offsets[i]);
+                signed[i] = (short) keys[i];
+            }
+
+            final char[] chars = new char[end + 3];
+            final short[] shorts = new short[chars.length];
+            for (int i = 0; i < chars.length; i++) {
+                final int key = i < end ? i % compact : compact + i - end;
+                chars[i] = keys[key];
+                shorts[i] = signed[key];
+            }
+
+            final char[] narrowChars = Arrays.copyOf(keys, compact);
+            final short[] narrowShorts = Arrays.copyOf(signed, compact);
+            assertArrayEquals(narrowChars, N.removeDuplicates(chars, 0, end, false));
+            assertArrayEquals(narrowShorts, N.removeDuplicates(shorts, 0, end, false));
+            assertArrayEquals(keys, N.removeDuplicates(chars, false));
+            assertArrayEquals(signed, N.removeDuplicates(shorts, false));
+            assertArrayEquals(Arrays.copyOfRange(keys, compact, keys.length), N.removeAll(chars, narrowChars));
+            assertArrayEquals(Arrays.copyOfRange(signed, compact, signed.length), N.removeAll(shorts, narrowShorts));
+
+            final char[] compactChars = Arrays.copyOf(chars, end);
+            final short[] compactShorts = Arrays.copyOf(shorts, end);
+            assertEquals(0, N.removeAll(compactChars, narrowChars).length);
+            assertEquals(0, N.removeAll(compactShorts, narrowShorts).length);
+            assertTrue(N.containsDuplicates(compactChars, false));
+            assertTrue(N.containsDuplicates(compactShorts, false));
+
+            // The missing key shares a bit with the first key in a compact table.
+            final char[] absentChars = new char[16];
+            final short[] absentShorts = new short[16];
+            Arrays.fill(absentChars, keys[14]);
+            Arrays.fill(absentShorts, signed[14]);
+            assertArrayEquals(compactChars, N.removeAll(compactChars, absentChars));
+            assertArrayEquals(compactShorts, N.removeAll(compactShorts, absentShorts));
+            assertTrue(CharList.of(compactChars).disjoint(CharList.of(absentChars)));
+            assertTrue(ShortList.of(compactShorts).disjoint(ShortList.of(absentShorts)));
+            assertFalse(CharList.of(compactChars).containsAll(absentChars));
+            assertFalse(ShortList.of(compactShorts).containsAll(absentShorts));
+
+            final CharList letters = CharList.of(chars.clone());
+            final ShortList numbers = ShortList.of(shorts.clone());
+            assertEquals(keys.length, letters.toSet().size());
+            assertEquals(signed.length, numbers.toSet().size());
+            assertTrue(letters.removeDuplicates());
+            assertTrue(numbers.removeDuplicates());
+            assertArrayEquals(keys, letters.toArray());
+            assertArrayEquals(signed, numbers.toArray());
+
+            // Membership compaction must read the entire argument first when storage is shared.
+            final CharList allLetters = CharList.of(chars);
+            final ShortList allNumbers = ShortList.of(shorts);
+            assertTrue(allLetters.removeAll(CharList.of(chars, end)));
+            assertTrue(allNumbers.removeAll(ShortList.of(shorts, end)));
+            assertArrayEquals(Arrays.copyOfRange(keys, compact, keys.length), allLetters.toArray());
+            assertArrayEquals(Arrays.copyOfRange(signed, compact, signed.length), allNumbers.toArray());
+        }
+    }
+
+    @Test
+    public void everyShortAndCharIsDistinctUntilTheFirstRepeatedValue() {
+        final char[] chars = new char[65537];
+        final short[] shorts = new short[chars.length];
+        for (int i = 0; i < chars.length; i++) {
+            chars[i] = (char) (63 + 7919 * i);
+            shorts[i] = (short) chars[i];
+        }
+
+        assertFalse(N.containsDuplicates(chars, 0, 65536, false));
+        assertFalse(N.containsDuplicates(shorts, 0, 65536, false));
+        assertTrue(N.containsDuplicates(chars, false));
+        assertTrue(N.containsDuplicates(shorts, false));
+        assertArrayEquals(Arrays.copyOf(chars, 65536), N.removeDuplicates(chars, false));
+        assertArrayEquals(Arrays.copyOf(shorts, 65536), N.removeDuplicates(shorts, false));
+    }
+
+    @Test
+    public void largeNarrowDistinctUsesSpaceForSurvivors() {
+        final var counter = ManagementFactory.getThreadMXBean();
+        assumeTrue(counter instanceof com.sun.management.ThreadMXBean mx && mx.isThreadAllocatedMemorySupported() && mx.isThreadAllocatedMemoryEnabled()
+                && !Thread.currentThread().isVirtual());
+        final var mx = (com.sun.management.ThreadMXBean) counter;
+        final long thread = Thread.currentThread().threadId();
+        final char[] chars = new char[100_000];
+        final short[] shorts = new short[chars.length];
+        for (int i = 0; i < chars.length; i++) {
+            chars[i] = (char) (i % 512);
+            shorts[i] = (short) (i % 512 - 256);
+        }
+
+        long minimum = Long.MAX_VALUE;
+        for (int i = 0; i < 5; i++) {
+            final long before = mx.getThreadAllocatedBytes(thread);
+            final char[] distinctChars = N.removeDuplicates(chars, false);
+            final short[] distinctShorts = N.removeDuplicates(shorts, false);
+            minimum = Math.min(minimum, mx.getThreadAllocatedBytes(thread) - before);
+            assertEquals(512, distinctChars.length);
+            assertEquals(512, distinctShorts.length);
+        }
+
+        // Two full-domain scratch outputs would take 256 KiB, before any masks.
+        assertTrue(minimum < 32 * 1024, "Allocated " + minimum + " bytes");
+    }
+
+    @Test
+    public void removalCopiesUnmatchedPrimitiveArraysAndKeepsEqualStringReferences() {
+        final byte[] bytes = { -1, 0, 1 };
+        final char[] chars = { 0, 1, Character.MAX_VALUE };
+        final short[] shorts = { Short.MIN_VALUE, 0, Short.MAX_VALUE };
+        final byte[] byteCopy = N.removeAll(bytes, (byte) 2, (byte) 3);
+        final char[] charCopy = N.removeAll(chars, (char) 2, (char) 3);
+        final short[] shortCopy = N.removeAll(shorts, (short) 2, (short) 3);
+        assertNotSame(bytes, byteCopy);
+        assertNotSame(chars, charCopy);
+        assertNotSame(shorts, shortCopy);
+        assertArrayEquals(bytes, byteCopy);
+        assertArrayEquals(chars, charCopy);
+        assertArrayEquals(shorts, shortCopy);
+
+        final String first = new String("same");
+        final String second = new String("same");
+        final String[] result = N.removeAll(new String[] { null, first, "a", "b", second, "c", first, null }, "a", "b", null, "c", "a");
+        assertEquals(3, result.length);
+        assertSame(first, result[0]);
+        assertSame(second, result[1]);
+        assertSame(first, result[2]);
+    }
+
+    @Test
+    public void removeAllTemporaryStorageFollowsTheSmallerInputAndSelectedResult() {
+        final var counter = ManagementFactory.getThreadMXBean();
+        assumeTrue(counter instanceof com.sun.management.ThreadMXBean mx && mx.isThreadAllocatedMemorySupported() && mx.isThreadAllocatedMemoryEnabled()
+                && !Thread.currentThread().isVirtual());
+        final var mx = (com.sun.management.ThreadMXBean) counter;
+        final long thread = Thread.currentThread().threadId();
+        final long[] keys = new long[100_000];
+        Arrays.setAll(keys, i -> i);
+        final long[] small = { -1, 100, 735, 9000 };
+        final String[] repeats = new String[keys.length];
+        Arrays.fill(repeats, "same");
+
+        // Take the lowest reading so the first call's class loading does not affect the bound.
+        long minimum = Long.MAX_VALUE;
+        for (int i = 0; i < 4; i++) {
+            final long before = mx.getThreadAllocatedBytes(thread);
+            final long[] retained = N.removeAll(keys, 1L, 2L);
+            final long[] unmatched = N.removeAll(small, keys);
+            final String[] distinct = N.removeDuplicates(repeats, true);
+            minimum = Math.min(minimum, mx.getThreadAllocatedBytes(thread) - before);
+
+            assertEquals(keys.length - 2, retained.length);
+            assertEquals(3, retained[1]);
+            assertArrayEquals(new long[] { -1 }, unmatched);
+            assertArrayEquals(new String[] { "same" }, distinct);
+        }
+
+        // The retained long[] needs about 800 KB. A full temporary input copy
+        // or a large hash table for the four-element call would exceed 1 MiB.
+        assertTrue(minimum < 1_048_576, "Allocated " + minimum + " bytes");
+    }
 
     @Test
     public void testRemoveAll() {

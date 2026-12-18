@@ -54,7 +54,6 @@ import com.landawn.abacus.annotation.TerminalOpTriggered;
 import com.landawn.abacus.exception.TooManyElementsException;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.BiIterator;
-import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Comparators;
 import com.landawn.abacus.util.Difference;
 import com.landawn.abacus.util.Duration;
@@ -77,58 +76,34 @@ import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.u.Optional;
 
 /**
- * A specialized stream implementation for processing sequences of Map.Entry elements with functional-style operations.
- * This final class extends {@link StreamBase} and provides comprehensive entry-specific operations including
- * filtering, mapping, reduction, and collection operations optimized for key-value pair data types.
+ * A stream of {@link Map.Entry} elements with sequential and parallel operations on keys, values, and pairs.
+ * Use {@link #keys()} or {@link #values()} to continue the pipeline with just one part of each entry.
  *
- * <p>EntryStream represents a sequence of Map.Entry elements supporting sequential and parallel aggregate operations.
- * It provides a more convenient alternative to a generic {@code Stream<Map.Entry<K, V>>} when working specifically with
- * key-value pairs, offering entry-specific utility methods for map-like computations and transformations.
+ * <h2>Using a stream</h2>
+ * <p>Create, configure, and consume a pipeline on one thread. Each stream supports a single
+ * traversal. Continue with the stream returned by each intermediate operation. To branch or
+ * repeat a computation, create a fresh stream. Unless a method documents a snapshot, keep
+ * the source and other inputs unchanged until traversal finishes or the stream closes.</p>
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>Type Safety:</b> Strongly typed key/value operations with compile-time generic checks</li>
- *   <li><b>Map shortcuts:</b> {@link #keys()}, {@link #values()} and {@link #count()} of a stream created directly
- *       from a {@code Map} read the map instead of traversing its entries</li>
- *   <li><b>Map Integration:</b> Seamless conversion to/from Map instances and map-like operations</li>
- *   <li><b>Key/Value Operations:</b> Dedicated methods for key and value transformations</li>
- *   <li><b>Grouping Support:</b> Advanced grouping and aggregation capabilities</li>
- *   <li><b>Parallel Support:</b> Efficient parallel processing capabilities for large entry datasets</li>
- *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
- * </ul>
+ * <p>Most intermediate operations are lazy. A terminal operation consumes the pipeline and
+ * closes it on success or failure. For manual traversal with {@link #iterator()}, use
+ * try-with-resources to close the stream. Repeated calls to {@link #close()} are safe.
+ * A closed stream rejects further processing with {@link IllegalStateException}.</p>
  *
- * <p><b>⚠️ IMPORTANT - one thread, one pipeline:</b></p>
- * <ol>
- *   <li><b>A stream must not be used by more than one thread.</b> {@code EntryStream} is not thread-safe: create it,
- *       call its operations and consume it on a single thread. A parallel {@code EntryStream} ({@code parallel(..)})
- *       runs its stages on worker threads. That concurrency is internal to the stream; it does not make the stream
- *       itself safe to be called from several threads. The one exception is {@code close()}, which may be called from
- *       another thread to stop a traversal under way.</li>
- *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
- *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
- *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
- *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
- *       undefined; create a new stream for each pipeline.</li>
- * </ol>
+ * <p>Parallel stages use workers internally. This does not make a stream thread-safe.
+ * Another thread can request cancellation with {@code close()}, subject to the restrictions
+ * on subscriber handoff described in {@link Stream}.</p>
  *
- * <p><b>⚠️ IMPORTANT - Stream Lifecycle:</b>
- * <ul>
- *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
- *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
- *   <li>Streams are automatically closed after terminal operations complete</li>
- *   <li>Use try-with-resources for streams created from I/O sources</li>
- * </ul>
+ * <h2>Parallel execution and order</h2>
+ * <p>Parallel stages such as {@code map}, {@code filter}, and {@code flatMap} can emit results
+ * in completion order. Stay sequential when encounter order matters. Switching back to
+ * {@code sequential()} does not restore an order lost upstream.</p>
  *
- * <p><b>Common Use Cases:</b>
- * <ul>
- *   <li><b>Map Processing:</b> Transforming, filtering, and aggregating map data</li>
- *   <li><b>Data Analysis:</b> Processing key-value datasets and performing statistical operations</li>
- *   <li><b>Configuration Management:</b> Processing configuration entries and settings</li>
- *   <li><b>Data Transformation:</b> Converting between different map formats and structures</li>
- *   <li><b>Database Results:</b> Processing query results with key-value relationships</li>
- * </ul>
+ * <h2>Map sources</h2>
+ * <p>For a stream created directly from a map, {@link #keys()}, {@link #values()}, and
+ * {@link #count()} can read the map directly without traversing its entries.</p>
  *
- * <p><b>Usage Examples:</b></p>
+ * <h2>Usage examples</h2>
  * <pre>{@code
  * // Basic entry stream operations
  * Map<String, Integer> scores = Map.of("Alice", 95, "Bob", 87, "Charlie", 92);
@@ -140,10 +115,10 @@ import com.landawn.abacus.util.u.Optional;
  * // Key and value transformations
  * Map<String, String> roles = Map.of("ADMIN_ALICE", "owner", "USER_BOB", "reader");
  * Map<String, String> adminRoles = EntryStream.of(roles)
- *     .mapKey(key -> key.toLowerCase())             // maps keys to lowercase
- *     .filterByKey(key -> key.startsWith("admin"))  // filters admin users
- *     .mapValue(value -> value.toUpperCase())       // normalizes each role
- *     .toMap();                                     // {admin_alice=OWNER}
+ *     .mapKey(key -> key.toLowerCase(Locale.ROOT))        // maps keys to lowercase
+ *     .filterByKey(key -> key.startsWith("admin"))        // filters admin users
+ *     .mapValue(value -> value.toUpperCase(Locale.ROOT))  // normalizes each role
+ *     .toMap();                                             // {admin_alice=OWNER}
  *
  * // Grouping and aggregation
  * Map<String, Integer> salesData = new LinkedHashMap<>();
@@ -187,22 +162,13 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>{@code toMap()}, {@code toMultimap()} - Convert to map collections</li>
  * </ul>
  *
- * <p><b>Performance Considerations:</b>
- * <ul>
- *   <li>Use {@code EntryStream} when its key/value-aware operations make a pipeline clearer; it does not imply a universal
- *       performance advantage over {@code Stream<Map.Entry>}.</li>
- *   <li>The crossover point at which parallel processing helps depends on the source, per-entry work, executor, and hardware;
- *       benchmark representative workloads rather than relying on a fixed entry-count threshold.</li>
- *   <li>Most intermediate operations are lazy; materializing operations may build their result at call time or on first traversal</li>
- * </ul>
- *
  * <p><b>{@code EntryStream} vs. {@link Stream} &mdash; how they differ:</b>
  * An {@code EntryStream<K, V>} is essentially a {@code Stream<Map.Entry<K, V>>} enriched with a
  * key/value-aware API. Both live in the same package and share the same execution model &mdash; lazy,
  * single-use, auto-closeable, and runnable either sequentially or in {@code parallel()}. They differ in
  * element shape and the operations they expose:
  *
- * <table border="1">
+ * <table>
  *   <caption>{@code EntryStream} compared with {@code Stream}</caption>
  *   <tr><th>Aspect</th><th>{@code EntryStream<K, V>}</th><th>{@code Stream<T>}</th></tr>
  *   <tr>
@@ -223,7 +189,7 @@ import com.landawn.abacus.util.u.Optional;
  *     <td>Map integration</td>
  *     <td>Starts directly from a map ({@link #of(Map)}); terminals such as {@code toMap()} and
  *         {@code toMultimap()} rebuild a map without extra key/value extractors.</td>
- *     <td>Build a map with {@code Collectors.toMap(keyMapper, valueMapper)}, supplying the extractors
+ *     <td>Build a map with {@code Stream.toMap(keyMapper, valueMapper)}, supplying the extractors
  *         explicitly.</td>
  *   </tr>
  * </table>
@@ -267,11 +233,18 @@ import com.landawn.abacus.util.u.Optional;
  * {@link NullPointerException}, as {@code java.util.stream} does; the raw accumulation container is never returned
  * in its place.
  *
- * @param <K> the type of the keys in the entries of the stream
- * @param <V> the type of the values in the entries of the stream
+ * @param <K> the key type
+ * @param <V> the value type
  *
- * @see StreamBase
+ * @see BaseStream
  * @see Stream
+ * @see ByteStream
+ * @see CharStream
+ * @see ShortStream
+ * @see IntStream
+ * @see LongStream
+ * @see FloatStream
+ * @see DoubleStream
  * @see Map.Entry
  * @see ObjIterator
  * @see Optional
@@ -347,16 +320,12 @@ public final class EntryStream<K, V> extends
      * Returns a stream consisting of the keys from the entries in this EntryStream.
      * This is an intermediate operation.
      *
-     * <p>When this stream was created from a {@code Map}, the returned stream reads that map's
-     * {@code keySet()} directly; it does not consume this {@code EntryStream}, and closing it closes
-     * this one. The iterator follows the map's mutation policy and may throw
-     * {@code ConcurrentModificationException}. If the view is empty when this method is called,
-     * the returned stream stays empty even if mappings are added later. The map is read when this
-     * method is called, not when this {@code EntryStream} was created: a mutation made in between is
-     * visible here, whereas the entry pipeline itself (for example {@code toList()} or
-     * {@code filter(..).keys()}) captured the map at creation and may then see no entries or throw
-     * {@code ConcurrentModificationException}. Do not modify the map while any stream over it is in use.
-     * For a non-map source, {@code keys()} maps this stream and shares its one-shot consumption.
+     * <p>On a sequential stream created directly from a nonempty map, this method opens the map's
+     * {@code keySet()} view. Closing the returned stream closes this one. The view is opened when
+     * {@code keys()} is called, while the entry iterator was opened when this stream was created.
+     * An empty map at creation or an empty view at this call yields a stream that stays empty.
+     * Other pipelines map each entry to its key and share this stream's one-shot consumption.
+     * Do not modify the map during use. Its iterators may throw {@code ConcurrentModificationException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -408,16 +377,12 @@ public final class EntryStream<K, V> extends
      * Returns a stream consisting of the values from the entries in this EntryStream.
      * This is an intermediate operation.
      *
-     * <p>When this stream was created from a {@code Map}, the returned stream reads that map's
-     * {@code values()} collection directly; it does not consume this {@code EntryStream}, and closing it
-     * closes this one. The iterator follows the map's mutation policy and may throw
-     * {@code ConcurrentModificationException}. If the view is empty when this method is called,
-     * the returned stream stays empty even if mappings are added later. The map is read when this
-     * method is called, not when this {@code EntryStream} was created: a mutation made in between is
-     * visible here, whereas the entry pipeline itself (for example {@code toList()} or
-     * {@code filter(..).values()}) captured the map at creation and may then see no entries or throw
-     * {@code ConcurrentModificationException}. Do not modify the map while any stream over it is in use.
-     * For a non-map source, {@code values()} maps this stream and shares its one-shot consumption.
+     * <p>On a sequential stream created directly from a nonempty map, this method opens the map's
+     * {@code values()} view. Closing the returned stream closes this one. The view is opened when
+     * {@code values()} is called, while the entry iterator was opened when this stream was created.
+     * An empty map at creation or an empty view at this call yields a stream that stays empty.
+     * Other pipelines map each entry to its value and share this stream's one-shot consumption.
+     * Do not modify the map during use. Its iterators may throw {@code ConcurrentModificationException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -552,7 +517,7 @@ public final class EntryStream<K, V> extends
      * @param targetClass the class to filter the keys by
      * @return a new EntryStream with keys filtered by the specified class
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @see #selectByValue(Class)
      * @see #filterByKey(Predicate)
      */
@@ -594,7 +559,7 @@ public final class EntryStream<K, V> extends
      * @param targetClass the class to filter the values by
      * @return a new EntryStream with values filtered by the specified class
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @see #selectByKey(Class)
      * @see #filterByValue(Predicate)
      */
@@ -615,8 +580,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the elements of this stream that match the given predicate.
-     * This is an intermediate operation.
+     * Returns a stream of the entries that match {@code predicate}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -626,12 +590,13 @@ public final class EntryStream<K, V> extends
      *                                             .toMap();   // returns {"b"=2, "c"=3}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate to apply to each entry to determine if it should be included
-     * @return a new EntryStream consisting of entries that match the given predicate
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return a stream of the matching entries
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#filter(Predicate)
      */
     @ParallelSupported
@@ -646,8 +611,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the elements of this stream that match the given bi-predicate.
-     * This is an intermediate operation that allows filtering based on both key and value.
+     * Returns a stream of the entries that match {@code predicate}.
+     *
+     * <p>The predicate receives the key and value as separate arguments.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -657,12 +623,14 @@ public final class EntryStream<K, V> extends
      *                                             .toMap();   // returns {"cherry"=7}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless bi-predicate to apply to each key-value pair
-     * @return a new EntryStream consisting of entries that match the given predicate
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return a stream of the matching entries
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see Stream#filter(Predicate)
      */
     @ParallelSupported
@@ -676,9 +644,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the elements of this stream that match the given predicate.
-     * Additionally, performs the specified action on each element that doesn't match the predicate.
-     * This is an intermediate operation.
+     * Returns a stream of the entries that match {@code predicate}.
+     * Calls {@code onDrop} for each rejected entry. Parallel workers can read ahead
+     * and invoke the action beyond a downstream short-circuit boundary.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -690,11 +658,12 @@ public final class EntryStream<K, V> extends
      * // dropped contains entry "a"=1
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate to apply to each entry
-     * @param onDrop the action to perform on entries that don't match the predicate
-     * @return a new EntryStream consisting of entries that match the given predicate
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @param onDrop the action for each rejected entry, which must support concurrent calls in parallel
+     * @return a stream of the matching entries
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} or {@code onDrop} is {@code null}.
      * @see Stream#filter(Predicate)
@@ -727,12 +696,13 @@ public final class EntryStream<K, V> extends
      * <p><b>Note:</b> By design there is no {@code (keyPredicate, onDrop)} overload; to capture dropped entries,
      * use the entry-level {@link #filter(Predicate, Consumer)} with a key-based predicate.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param keyPredicate a non-interfering, stateless predicate to apply to each key
      * @return a new EntryStream consisting of entries whose keys match the given predicate
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyPredicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyPredicate} is {@code null}
      * @see #filterByValue(Predicate)
      * @see Stream#filter(Predicate)
      */
@@ -763,12 +733,13 @@ public final class EntryStream<K, V> extends
      * <p><b>Note:</b> By design there is no {@code (valuePredicate, onDrop)} overload; to capture dropped entries,
      * use the entry-level {@link #filter(Predicate, Consumer)} with a value-based predicate.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param valuePredicate a non-interfering, stateless predicate to apply to each value
      * @return a new EntryStream consisting of entries whose values match the given predicate
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valuePredicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code valuePredicate} is {@code null}
      * @see #filterByKey(Predicate)
      * @see Stream#filter(Predicate)
      */
@@ -785,36 +756,11 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the longest prefix of elements from this stream
-     * that satisfy the given predicate. As soon as an element fails the predicate test,
-     * no further elements are processed for inclusion. This is an intermediate operation.
+     * Returns the longest matching prefix of a sequential stream.
+     * The first entry for which {@code predicate} returns {@code false} is excluded.
      *
-     * <p>The returned stream stops once it encounters an element for which the predicate returns {@code false}.
-     * For sorted data, this acts as a logical "take while condition is true" operation.
-     *
-     * <p><b>Notes on parallel streams:</b><br>
-     * ⚠️ In a parallel stream, elements after the first unmatched element (the first element for which
-     * the predicate returns {@code false}) may still be processed and included in the result if they
-     * individually satisfy the predicate.<br>
-     * There is no guarantee of encounter-order prefix semantics in parallel streams.
-     *
-     * <p>Parallel-stream behavior of these related short-circuiting operations:</p>
-     * <pre>
-     * ┌─────────────────┬─────────────────────────┬────────────────────────────────────────────────────────────────┐
-     * │     Method      │        Boundary         │                            Warning                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ takeWhile       │ first unmatched         │ elements after it may still be processed and included if they  │
-     * │                 │ (predicate false)       │ individually satisfy the predicate                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ dropWhile (+    │ first unmatched         │ prefix boundary is preserved: only the leading run is          │
-     * │ onDrop)         │ (predicate false)       │ dropped (predicate checks are serialized). Downstream          │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ skipUntil       │ first matched           │ prefix boundary is preserved: only the leading run is          │
-     * │                 │ (predicate true)        │ skipped (it is dropWhile(not predicate)). Downstream           │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * └─────────────────┴─────────────────────────┴────────────────────────────────────────────────────────────────┘
-     * </pre>
+     * <p>In parallel, workers can test and emit matching entries beyond the first
+     * nonmatching entry. Use a sequential pipeline when the exact prefix matters.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -827,12 +773,13 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {1="a", 2="b"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate to apply to each entry
-     * @return a new EntryStream consisting of elements taken while the predicate returns true
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return a stream of matching entries subject to the parallel ordering rules above
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#takeWhile(Predicate)
      */
     @ParallelSupported
@@ -847,36 +794,13 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the longest prefix of elements from this stream
-     * that satisfy the given predicate. As soon as an element fails the predicate test,
-     * no further elements are processed for inclusion. This is an intermediate operation.
+     * Returns the longest matching prefix of a sequential stream.
+     * The first entry for which {@code predicate} returns {@code false} is excluded.
      *
-     * <p>The returned stream stops once it encounters an element for which the predicate returns {@code false}.
-     * For sorted data, this acts as a logical "take while condition is true" operation.
+     * <p>In parallel, workers can test and emit matching entries beyond the first
+     * nonmatching entry. Use a sequential pipeline when the exact prefix matters.</p>
      *
-     * <p><b>Notes on parallel streams:</b><br>
-     * ⚠️ In a parallel stream, elements after the first unmatched element (the first element for which
-     * the predicate returns {@code false}) may still be processed and included in the result if they
-     * individually satisfy the predicate.<br>
-     * There is no guarantee of encounter-order prefix semantics in parallel streams.
-     *
-     * <p>Parallel-stream behavior of these related short-circuiting operations:</p>
-     * <pre>
-     * ┌─────────────────┬─────────────────────────┬────────────────────────────────────────────────────────────────┐
-     * │     Method      │        Boundary         │                            Warning                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ takeWhile       │ first unmatched         │ elements after it may still be processed and included if they  │
-     * │                 │ (predicate false)       │ individually satisfy the predicate                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ dropWhile (+    │ first unmatched         │ prefix boundary is preserved: only the leading run is          │
-     * │ onDrop)         │ (predicate false)       │ dropped (predicate checks are serialized). Downstream          │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ skipUntil       │ first matched           │ prefix boundary is preserved: only the leading run is          │
-     * │                 │ (predicate true)        │ skipped (it is dropWhile(not predicate)). Downstream           │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * └─────────────────┴─────────────────────────┴────────────────────────────────────────────────────────────────┘
-     * </pre>
+     * <p>The predicate receives the key and value as separate arguments.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -889,12 +813,14 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {1="a", 2="bb"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless bi-predicate to apply to each key-value pair
-     * @return a new EntryStream consisting of elements taken while the predicate returns true
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return a stream of matching entries subject to the parallel ordering rules above
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see Stream#takeWhile(Predicate)
      */
     @ParallelSupported
@@ -908,38 +834,12 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements from the start while the given predicate evaluates to
-     * {@code true}. Once an element fails the predicate test, all subsequent elements
-     * are included without further filtering. This is an intermediate operation.
+     * Skips the leading entries while {@code predicate} returns {@code true}.
+     * The first nonmatching entry and all subsequent entries are retained
+     * without further predicate checks.
      *
-     * <p>The resulting stream begins with the first element for which the predicate
-     * returns {@code false}, effectively performing a "drop while condition is true"
-     * operation that preserves encounter order in sequential streams.
-     *
-     * <p><b>Notes on parallel streams:</b><br>
-     * In a parallel stream the prefix boundary is still honoured: each element is taken from the shared
-     * cursor and tested under the same lock, so only the leading run of matching elements is dropped and
-     * the first unmatched element is always retained.<br>
-     * ⚠️ What parallel execution does not preserve is the encounter order of the retained elements.
-     *
-     * <p>Parallel-stream behavior of these related short-circuiting operations:</p>
-     * <pre>
-     * ┌─────────────────┬─────────────────────────┬────────────────────────────────────────────────────────────────┐
-     * │     Method      │        Boundary         │                            Warning                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ takeWhile       │ first unmatched         │ elements after it may still be processed and included if they  │
-     * │                 │ (predicate false)       │ individually satisfy the predicate                             │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ dropWhile (+    │ first unmatched         │ prefix boundary is preserved: only the leading run is          │
-     * │ onDrop)         │ (predicate false)       │ dropped (predicate checks are serialized). Downstream          │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * ├─────────────────┼─────────────────────────┼────────────────────────────────────────────────────────────────┤
-     * │ skipUntil       │ first matched           │ prefix boundary is preserved: only the leading run is          │
-     * │                 │ (predicate true)        │ skipped (it is dropWhile(not predicate)). Downstream           │
-     * │                 │                         │ encounter order is unspecified                                 │
-     * └─────────────────┴─────────────────────────┴────────────────────────────────────────────────────────────────┘
-     * </pre>
+     * <p>Parallel workers take and test each entry under the same lock. This preserves
+     * the prefix boundary, although retained entries may be emitted out of order.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -952,12 +852,13 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {3="c", 4="d"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate to apply to each entry
-     * @return a new EntryStream consisting of the remaining elements after dropping
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return a stream of the entries following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @see Stream#dropWhile(Predicate)
      */
     @ParallelSupported
@@ -972,23 +873,14 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements from the start while the given predicate evaluates to
-     * {@code true}. Once an element fails the predicate test, all subsequent elements
-     * are included without further filtering. This is an intermediate operation.
+     * Skips the leading entries while {@code predicate} returns {@code true}.
+     * The first nonmatching entry and all subsequent entries are retained
+     * without further predicate checks.
      *
-     * <p>The resulting stream begins with the first element for which the predicate
-     * returns {@code false}, effectively performing a "drop while condition is true"
-     * operation that preserves encounter order in sequential streams.
+     * <p>Parallel workers take and test each entry under the same lock. This preserves
+     * the prefix boundary, although retained entries may be emitted out of order.</p>
      *
-     * <p><b>Notes on parallel streams:</b> Only the leading matching prefix is dropped.
-     * The first non-matching entry and all later entries are retained, but their output order
-     * is not guaranteed to match the source encounter order.
-     *
-     * <p>In parallel streams, {@code takeWhile} may include later matching entries.
-     * {@code dropWhile} (including its {@code onDrop} overload) drops only the leading matching
-     * prefix, and {@code skipUntil} retains the first matching entry and all later entries.
-     * These operations do not guarantee the output encounter order in parallel.
+     * <p>The predicate receives the key and value as separate arguments.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1001,12 +893,14 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {3="ccc", 4="dddd"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless bi-predicate to apply to each key-value pair
-     * @return a new EntryStream consisting of the remaining elements after dropping
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return a stream of the entries following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see Stream#dropWhile(Predicate)
      */
     @ParallelSupported
@@ -1020,27 +914,14 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements from the start while the given predicate evaluates to
-     * {@code true}. Once an element fails the predicate test, all subsequent elements
-     * are included without further filtering. Additionally, the specified action is performed
-     * on each dropped element. This is an intermediate operation.
+     * Skips the leading entries while {@code predicate} returns {@code true}.
+     * The first nonmatching entry and all subsequent entries are retained
+     * without further predicate checks. Calls {@code onDrop} for each skipped entry.
      *
-     * <p>The resulting stream begins with the first element for which the predicate
-     * returns {@code false}, effectively performing a "drop while condition is true"
-     * operation that preserves encounter order in sequential streams.
-     *
-     * <p><b>Notes on parallel streams:</b> Only the leading matching prefix is dropped.
-     * The first non-matching entry and all later entries are retained, but their output order
-     * is not guaranteed to match the source encounter order.
-     *
-     * <p>In parallel streams, {@code takeWhile} may include later matching entries.
-     * {@code dropWhile} (including its {@code onDrop} overload) drops only the leading matching
-     * prefix, and {@code skipUntil} retains the first matching entry and all later entries.
-     * These operations do not guarantee the output encounter order in parallel.
-     *
-     * <p>Predicate checks and {@code onDrop} calls for the leading prefix are serialized, even
-     * in parallel streams.</p>
+     * <p>Parallel workers take and test each entry under the same lock. This preserves
+     * the prefix boundary, although retained entries may be emitted out of order.
+     * The action runs under the same lock as the predicate, so different workers can
+     * invoke it in turn.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1054,11 +935,12 @@ public final class EntryStream<K, V> extends
      * // dropped contains entries {1="a", 2="b"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate to apply to each entry
-     * @param onDrop the action to perform on each dropped entry
-     * @return a new EntryStream consisting of the remaining elements after dropping
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @param onDrop the action for each skipped entry
+     * @return a stream of the entries following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code predicate} or {@code onDrop} is {@code null}.
      * @see Stream#dropWhile(Predicate)
@@ -1077,18 +959,12 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements until the given predicate evaluates to {@code true}. Once an
-     * element satisfies the predicate, that element and all subsequent elements are
-     * included without further predicate checks. This is an intermediate operation.
+     * Skips the leading entries until {@code predicate} returns {@code true}.
+     * The first matching entry and all subsequent entries are retained
+     * without further predicate checks.
      *
-     * <p><b>Notes on parallel streams:</b> The first matching entry and all later entries are
-     * retained, but their output order is not guaranteed to match the source encounter order.
-     *
-     * <p>In parallel streams, {@code takeWhile} may include later matching entries.
-     * {@code dropWhile} (including its {@code onDrop} overload) drops only the leading matching
-     * prefix, and {@code skipUntil} retains the first matching entry and all later entries.
-     * These operations do not guarantee the output encounter order in parallel.
+     * <p>Parallel workers take and test each entry under the same lock. This preserves
+     * the prefix boundary, although retained entries may be emitted out of order.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1100,12 +976,13 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {3="c", 4="d"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless predicate to apply to each entry
-     * @return a new EntryStream consisting of the remaining elements after skipping
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return a stream of the entries following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      */
     @Beta
     @ParallelSupported
@@ -1120,18 +997,14 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the remaining elements of this stream after
-     * discarding elements until the given predicate evaluates to {@code true}. Once an
-     * element satisfies the predicate, that element and all subsequent elements are
-     * included without further predicate checks. This is an intermediate operation.
+     * Skips the leading entries until {@code predicate} returns {@code true}.
+     * The first matching entry and all subsequent entries are retained
+     * without further predicate checks.
      *
-     * <p><b>Notes on parallel streams:</b> The first matching entry and all later entries are
-     * retained, but their output order is not guaranteed to match the source encounter order.
+     * <p>Parallel workers take and test each entry under the same lock. This preserves
+     * the prefix boundary, although retained entries may be emitted out of order.</p>
      *
-     * <p>In parallel streams, {@code takeWhile} may include later matching entries.
-     * {@code dropWhile} (including its {@code onDrop} overload) drops only the leading matching
-     * prefix, and {@code skipUntil} retains the first matching entry and all later entries.
-     * These operations do not guarantee the output encounter order in parallel.
+     * <p>The predicate receives the key and value as separate arguments.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1143,12 +1016,14 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {3="ccc", 4="dddd"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
-     * @param predicate a non-interfering, stateless bi-predicate to apply to each key-value pair
-     * @return a new EntryStream consisting of the remaining elements after skipping
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return a stream of the entries following the skipped prefix
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      */
     @Beta
     @ParallelSupported
@@ -1162,8 +1037,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with entries transformed using the given mapper function.
-     * This is an intermediate operation.
+     * Returns a stream of the entries produced by applying {@code mapper} to each entry.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1175,14 +1049,15 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"A"="1", "B"="2"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless function that transforms each entry
-     * @return a new EntryStream with transformed entries
+     * @param mapper a stateless, non-interfering function to apply to each entry
+     * @return a stream of the mapped entries
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#map(Function)
      */
     @ParallelSupported
@@ -1197,8 +1072,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with entries transformed using the given key and value mapper functions.
-     * This is an intermediate operation.
+     * Returns a stream of entries whose keys and values are computed by applying
+     * {@code keyMapper} and {@code valueMapper} to each entry.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1211,13 +1086,14 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"A"="Value: 1", "B"="Value: 2"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param keyMapper a non-interfering, stateless function to transform each entry's key
-     * @param valueMapper a non-interfering, stateless function to transform each entry's value
-     * @return a new EntryStream with transformed entries
+     * @param keyMapper a stateless, non-interfering function that computes each new key
+     * @param valueMapper a stateless, non-interfering function that computes each new value
+     * @return a stream of the mapped entries
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code valueMapper} is {@code null}.
      * @see #map(Function)
@@ -1237,9 +1113,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with entries transformed using the given bi-function mapper.
-     * The bi-function receives the key and value of each entry as separate parameters.
-     * This is an intermediate operation.
+     * Returns a stream of the entries produced by applying {@code mapper} to the key and value of each entry.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1251,14 +1125,16 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"A"="a:1", "B"="b:2"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless bi-function that transforms each key-value pair into a new entry
-     * @return a new EntryStream with transformed entries
+     * @param mapper a stateless, non-interfering function to apply to the key and value of each entry
+     * @return a stream of the mapped entries
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #map(Function)
      * @see #map(BiFunction, BiFunction)
      * @see Stream#map(Function)
@@ -1275,8 +1151,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with entries transformed using the given key and value mapper bi-functions.
-     * This is an intermediate operation.
+     * Returns a stream of entries whose keys and values are computed by applying
+     * {@code keyMapper} and {@code valueMapper} to the key and value of each entry.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1289,15 +1165,17 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {10="hello has value 5", 15="world has value 10"}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param keyMapper a non-interfering, stateless bi-function to transform each key-value pair into a new key
-     * @param valueMapper a non-interfering, stateless bi-function to transform each key-value pair into a new value
-     * @return a new EntryStream with transformed entries
+     * @param keyMapper a stateless, non-interfering function that computes each new key
+     * @param valueMapper a stateless, non-interfering function that computes each new value
+     * @return a stream of the mapped entries
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code valueMapper} is {@code null}.
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #map(Function)
      * @see #map(BiFunction)
      * @see #map(Function, Function)
@@ -1312,16 +1190,20 @@ public final class EntryStream<K, V> extends
         checkArgNotNull(keyMapper, cs.keyMapper);
         checkArgNotNull(valueMapper, cs.valueMapper);
 
-        final Function<Map.Entry<K, V>, Map.Entry<KK, VV>> mapper = t -> new SimpleImmutableEntry<>(keyMapper.apply(t.getKey(), t.getValue()),
-                valueMapper.apply(t.getKey(), t.getValue()));
+        final Function<Map.Entry<K, V>, Map.Entry<KK, VV>> mapper = entry -> {
+            // Both transformations must see the same pair, including for a live map entry.
+            final K key = entry.getKey();
+            final V value = entry.getValue();
+            return new SimpleImmutableEntry<>(keyMapper.apply(key, value), valueMapper.apply(key, value));
+        };
 
         return map(mapper);
     }
 
     /**
-     * Returns a new EntryStream by applying a one-to-many transformation to each entry.
-     * The mapper function receives each entry and a consumer that accepts multiple output entries.
-     * This is an intermediate operation.
+     * Returns a stream of the entries emitted by {@code mapper}.
+     * For each input entry, the mapper can pass zero or more output entries
+     * to the supplied consumer.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1337,6 +1219,10 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"a0"=0, "a1"=1, "b0"=0, "b1"=1, "b2"=2} (entry order may vary)
      * }</pre>
      *
+     * <p>During sequential traversal, a source callback or mapper that recursively probes or reads
+     * the same open result iterator receives an {@link IllegalStateException}. The callback can
+     * still close the result.</p>
+     *
      * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
      * supported. If {@code mapper} throws, none of the entries it emitted during that call reach the result.</p>
      *
@@ -1344,10 +1230,10 @@ public final class EntryStream<K, V> extends
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless bi-consumer that receives each entry and a consumer for output entries
-     * @return a new EntryStream with mapped entries
+     * @param mapper a stateless, non-interfering function that emits zero or more entries per input
+     * @return a stream of the emitted entries
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#mapMulti(BiConsumer)
      */
     @Beta
@@ -1363,9 +1249,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream by applying a transformation that may produce optional entries.
-     * Only entries that are present in the returned Optional are included in the result stream.
-     * This is an intermediate operation.
+     * Applies {@code mapper} to each entry and returns a stream of the
+     * values present in the resulting optionals. Empty optionals contribute no entries.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1379,17 +1264,18 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"B"=20, "C"=30}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an entry that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the entry is reached.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless function that transforms each entry to an optional entry
-     * @return a new EntryStream with transformed entries, excluding empty optionals
+     * @param mapper a stateless, non-interfering function that maps each entry to a non-null optional
+     * @return a stream of the values present in the mapped optionals
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#mapPartial(Function)
      */
     @ParallelSupported
@@ -1411,9 +1297,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream by applying a bi-function transformation that may produce optional entries.
-     * Only entries that are present in the returned Optional are included in the result stream.
-     * This is an intermediate operation.
+     * Applies {@code mapper} to the key and value of each entry and returns a stream of the
+     * values present in the resulting optionals. Empty optionals contribute no entries.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1426,17 +1311,19 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"B"=20, "C"=30}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an entry that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the entry is reached.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless bi-function that transforms each key-value pair to an optional entry
-     * @return a new EntryStream with transformed entries, excluding empty optionals
+     * @param mapper a stateless, non-interfering function that maps the key and value of each entry to a non-null optional
+     * @return a stream of the values present in the mapped optionals
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #mapPartial(Function)
      * @see Stream#mapPartial(Function)
      */
@@ -1471,13 +1358,14 @@ public final class EntryStream<K, V> extends
      * {@link #mapKey(BiFunction)} for it and reports {@code reference to mapKey is ambiguous}. An exact method reference such as
      * {@code String::trim} is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param keyMapper a non-interfering, stateless function to transform each key
      * @return a new EntryStream with transformed keys
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #mapKey(BiFunction)
      * @see #mapValue(Function)
      * @see #map(Function)
@@ -1505,7 +1393,7 @@ public final class EntryStream<K, V> extends
      * Map<String, Integer> map = Map.of("a", 1, "b", 2, "c", 3);
      * Map<String, Integer> result = EntryStream.of(map)
      *                                           .mapKey((k, v) -> k + v)
-     *                                           .toMap();   // returns {"a1"=1, "b2"=2, "c3"=3}
+     *                                           .toMap();   // returns {"a1"=1, "b2"=2, "c3"=3} (entry order may vary)
      * }</pre>
      *
      * <p><b>Note:</b> pass an <i>inexact</i> method reference - one that names an overloaded or a varargs method,
@@ -1515,13 +1403,14 @@ public final class EntryStream<K, V> extends
      * {@link #mapKey(Function)} for it and reports {@code reference to mapKey is ambiguous}. An exact two-argument method
      * reference such as {@code String::concat} is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param keyMapper a non-interfering, stateless bi-function to transform each key using both key and value
      * @return a new EntryStream with transformed keys
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #mapKey(Function)
      * @see #mapValue(BiFunction)
      * @see #map(Function)
@@ -1535,8 +1424,11 @@ public final class EntryStream<K, V> extends
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Function<Map.Entry<K, V>, Map.Entry<KK, V>> mapper = entry -> new SimpleImmutableEntry<>(keyMapper.apply(entry.getKey(), entry.getValue()),
-                entry.getValue());
+        final Function<Map.Entry<K, V>, Map.Entry<KK, V>> mapper = entry -> {
+            final K key = entry.getKey();
+            final V value = entry.getValue();
+            return new SimpleImmutableEntry<>(keyMapper.apply(key, value), value);
+        };
 
         return map(mapper);
     }
@@ -1560,13 +1452,14 @@ public final class EntryStream<K, V> extends
      * {@link #mapValue(BiFunction)} for it and reports {@code reference to mapValue is ambiguous}. An exact method reference such as
      * {@code String::trim} is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <VV> the type of values in the resulting entries
      * @param valueMapper a non-interfering, stateless function to transform each value
      * @return a new EntryStream with transformed values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see #mapValue(BiFunction)
      * @see #mapKey(Function)
      * @see #map(Function)
@@ -1604,13 +1497,14 @@ public final class EntryStream<K, V> extends
      * {@link #mapValue(Function)} for it and reports {@code reference to mapValue is ambiguous}. An exact two-argument method
      * reference such as {@code String::concat} is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <VV> the type of values in the resulting entries
      * @param valueMapper a non-interfering, stateless bi-function to transform each value using both key and value
      * @return a new EntryStream with transformed values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see #mapValue(Function)
      * @see #mapKey(BiFunction)
      * @see #map(Function)
@@ -1624,8 +1518,10 @@ public final class EntryStream<K, V> extends
 
         checkArgNotNull(valueMapper, cs.valueMapper);
 
-        final Function<Map.Entry<K, V>, Map.Entry<K, VV>> mapper = entry -> new SimpleImmutableEntry<>(entry.getKey(),
-                valueMapper.apply(entry.getKey(), entry.getValue()));
+        final Function<Map.Entry<K, V>, Map.Entry<K, VV>> mapper = entry -> {
+            final K key = entry.getKey();
+            return new SimpleImmutableEntry<>(key, valueMapper.apply(key, entry.getValue()));
+        };
 
         return map(mapper);
     }
@@ -1655,7 +1551,8 @@ public final class EntryStream<K, V> extends
      * {@link #mapKeyPartial(BiFunction)} for it and reports {@code reference to mapKeyPartial is ambiguous}. An exact method
      * reference is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an entry that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the entry is reached.
@@ -1664,7 +1561,7 @@ public final class EntryStream<K, V> extends
      * @param keyMapper a non-interfering, stateless function to transform each key to an optional key
      * @return a new EntryStream with transformed keys, excluding entries with empty optional keys
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #mapKeyPartial(BiFunction)
      * @see #mapValuePartial(Function)
      * @see Stream#mapPartial(Function)
@@ -1713,7 +1610,8 @@ public final class EntryStream<K, V> extends
      * {@link #mapKeyPartial(Function)} for it and reports {@code reference to mapKeyPartial is ambiguous}. An exact method
      * reference is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an entry that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the entry is reached.
@@ -1722,7 +1620,7 @@ public final class EntryStream<K, V> extends
      * @param keyMapper a non-interfering, stateless bi-function to transform each key-value pair to an optional key
      * @return a new EntryStream with transformed keys, excluding entries with empty optional keys
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #mapKeyPartial(Function)
      * @see #mapValuePartial(BiFunction)
      * @see Stream#mapPartial(Function)
@@ -1739,12 +1637,14 @@ public final class EntryStream<K, V> extends
         final Map.Entry<KK, V> noneEntry = NONE_ENTRY_SENTINEL;
 
         final Function<Map.Entry<K, V>, Map.Entry<KK, V>> mapper = entry -> {
-            final Optional<? extends KK> op = keyMapper.apply(entry.getKey(), entry.getValue());
+            final K key = entry.getKey();
+            final V value = entry.getValue();
+            final Optional<? extends KK> op = keyMapper.apply(key, value);
             if (op == null) {
                 throw new NullPointerException("keyMapper returned a null Optional; return Optional.empty() for no result");
             }
 
-            return op.isPresent() ? new SimpleImmutableEntry<>(op.get(), entry.getValue()) : noneEntry;
+            return op.isPresent() ? new SimpleImmutableEntry<>(op.get(), value) : noneEntry;
         };
 
         return removeNoneEntries(_stream.map(mapper));
@@ -1775,7 +1675,8 @@ public final class EntryStream<K, V> extends
      * {@link #mapValuePartial(BiFunction)} for it and reports {@code reference to mapValuePartial is ambiguous}. An exact method
      * reference is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an entry that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the entry is reached.
@@ -1784,7 +1685,7 @@ public final class EntryStream<K, V> extends
      * @param valueMapper a non-interfering, stateless function to transform each value to an optional value
      * @return a new EntryStream with transformed values, excluding entries with empty optional values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see #mapValuePartial(BiFunction)
      * @see #mapKeyPartial(Function)
      * @see Stream#mapPartial(Function)
@@ -1833,7 +1734,8 @@ public final class EntryStream<K, V> extends
      * {@link #mapValuePartial(Function)} for it and reports {@code reference to mapValuePartial is ambiguous}. An exact method
      * reference is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * <p>The mapper must return an empty optional - never {@code null} - for an entry that has no result;
      * a {@code null} return fails with a {@link NullPointerException} when the entry is reached.
@@ -1842,7 +1744,7 @@ public final class EntryStream<K, V> extends
      * @param valueMapper a non-interfering, stateless bi-function to transform each key-value pair to an optional value
      * @return a new EntryStream with transformed values, excluding entries with empty optional values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see #mapValuePartial(Function)
      * @see #mapKeyPartial(BiFunction)
      * @see Stream#mapPartial(Function)
@@ -1859,12 +1761,13 @@ public final class EntryStream<K, V> extends
         final Map.Entry<K, VV> noneEntry = NONE_ENTRY_SENTINEL;
 
         final Function<Map.Entry<K, V>, Map.Entry<K, VV>> mapper = entry -> {
-            final Optional<? extends VV> op = valueMapper.apply(entry.getKey(), entry.getValue());
+            final K key = entry.getKey();
+            final Optional<? extends VV> op = valueMapper.apply(key, entry.getValue());
             if (op == null) {
                 throw new NullPointerException("valueMapper returned a null Optional; return Optional.empty() for no result");
             }
 
-            return op.isPresent() ? new SimpleImmutableEntry<>(entry.getKey(), op.get()) : noneEntry;
+            return op.isPresent() ? new SimpleImmutableEntry<>(key, op.get()) : noneEntry;
         };
 
         return removeNoneEntries(_stream.map(mapper));
@@ -1888,11 +1791,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream by applying a one-to-many transformation where each entry is mapped to an EntryStream.
-     * The resulting streams are concatenated into a single stream.
-     * A {@code null} mapped EntryStream is treated as empty; each non-{@code null} one is closed after its entries
-     * are consumed, or when the returned EntryStream is closed while consuming it.
-     * This is an intermediate operation.
+     * Applies {@code mapper} to each entry and flattens the resulting entry streams
+     * into a single stream of entries. A {@code null} result contributes no entries.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -1916,15 +1817,16 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"a0"=0, "a1"=1, "b0"=0} (entry order may vary)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless function that transforms each entry to an EntryStream
-     * @return a new EntryStream with flat-mapped entries
+     * @param mapper a stateless, non-interfering function that maps each entry to an entry stream
+     * @return a stream of the entries from the mapped entry streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
      *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      * @see Stream#flatmap(Function)
      */
@@ -1940,11 +1842,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream by applying a one-to-many transformation where each key-value pair is mapped to an EntryStream.
-     * The resulting streams are concatenated into a single stream.
-     * A {@code null} mapped EntryStream is treated as empty; each non-{@code null} one is closed after its entries
-     * are consumed, or when the returned EntryStream is closed while consuming it.
-     * This is an intermediate operation.
+     * Applies {@code mapper} to the key and value of each entry and flattens the resulting entry streams
+     * into a single stream of entries. A {@code null} result contributes no entries.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1956,15 +1856,17 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"a1"=2, "a2"=4, "b1"=1, "b2"=2} (entry order may vary)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless bi-function that transforms each key-value pair to an EntryStream
-     * @return a new EntryStream with flat-mapped entries
+     * @param mapper a stateless, non-interfering function that maps the key and value of each entry to an entry stream
+     * @return a stream of the entries from the mapped entry streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
      *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #flatMap(Function)
      * @see Stream#flatMap(Function)
      * @see Stream#flatmap(Function)
@@ -1981,10 +1883,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream by applying a one-to-many transformation where each entry is mapped to a Map.
-     * The entries of the resulting maps are concatenated into a single stream (equal keys from different maps are all
-     * kept, not merged); a {@code null} map is treated as empty.
-     * This is an intermediate operation.
+     * Applies {@code mapper} to each entry and flattens the resulting maps
+     * into a single stream of entries. A {@code null} result contributes no entries.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -2008,14 +1908,15 @@ public final class EntryStream<K, V> extends
      *                                           .toMap();   // returns {"group1_item1"=1, "group1_item2"=2, "group2_item1"=1} (entry order may vary)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of keys in the resulting entries
      * @param <VV> the type of values in the resulting entries
-     * @param mapper a non-interfering, stateless function that transforms each entry to a Map
-     * @return a new EntryStream with flat-mapped entries
+     * @param mapper a stateless, non-interfering function that maps each entry to a map
+     * @return a stream of the entries from the mapped maps
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      * @see Stream#flatmap(Function)
      */
@@ -2032,12 +1933,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Applies a mapping operation on the stream with multiple output elements for each input element.
-     * It takes a BiFunction as an argument which is applied to each key-value pair in the stream.
-     * The result is a new EntryStream consisting of all output elements produced by the BiFunction for each input element.
-     *
-     * <p>This is an intermediate operation that allows one-to-many transformations where each key-value pair
-     * can be transformed into a Map of zero or more new entries; a {@code null} map is treated as empty.</p>
+     * Applies {@code mapper} to the key and value of each entry and flattens the resulting maps
+     * into a single stream of entries. A {@code null} result contributes no entries.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2053,14 +1950,16 @@ public final class EntryStream<K, V> extends
      * // Result (entry order may vary): {group1_item1=1, group1_item2=2, group2_item1=1}
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of the keys in the resulting entries
      * @param <VV> the type of the values in the resulting entries
-     * @param mapper a non-interfering, stateless BiFunction that transforms each key-value pair into a Map
-     * @return a new EntryStream with transformed entries
+     * @param mapper a stateless, non-interfering function that maps the key and value of each entry to a map
+     * @return a stream of the entries from the mapped maps
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #flatmap(Function)
      * @see Stream#flatMap(Function)
      * @see Stream#flatmap(Function)
@@ -2077,15 +1976,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Applies a mapping operation on the stream with multiple output elements for each input element.
-     * It takes a Function as an argument which is applied to each entry in the stream.
-     * The result is a new {@link EntryStream} consisting of all output entries produced by the Function for each input entry.
-     *
-     * <p>This is an intermediate operation that allows one-to-many transformations where each entry
-     * can be transformed into an Abacus {@link Stream} of zero or more new entries.</p>
-     *
-     * <p>A {@code null} mapped stream is treated as empty. Each non-{@code null} mapped stream is closed after its
-     * entries are consumed, or when the returned EntryStream is closed while consuming it.</p>
+     * Applies {@code mapper} to each entry and flattens the resulting streams
+     * into a single stream of entries. A {@code null} result contributes no entries.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Naming Convention:</b></p>
      * <p>This library uses specific naming for different {@code flatMap} variants:</p>
@@ -2110,17 +2003,17 @@ public final class EntryStream<K, V> extends
      * {@link #flattMap(BiFunction)} and reports {@code reference to flattMap is ambiguous}. A reference to a method
      * that has no two-argument form is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of the keys in the resulting entries
      * @param <VV> the type of the values in the resulting entries
-     * @param mapper a non-interfering, stateless Function that transforms each entry into an Abacus
-     *        {@link Stream} of {@link Map.Entry Map.Entry} instances
-     * @return a new {@code EntryStream} with the flattened contents of the mapped Abacus streams
+     * @param mapper a stateless, non-interfering function that maps each entry to a stream
+     * @return a stream of the entries from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
      *         returned stream, when {@code mapper} returns the {@link #entries() entries()} of this stream or of the
      *         returned stream.
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      * @see Stream#flatmap(Function)
      */
@@ -2139,15 +2032,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Applies a mapping operation on the stream with multiple output elements for each input element.
-     * It takes a BiFunction as an argument which is applied to each key-value pair in the stream.
-     * The result is a new {@link EntryStream} consisting of all output entries produced by the BiFunction for each input entry.
-     *
-     * <p>This is an intermediate operation that allows one-to-many transformations where each key-value pair
-     * can be transformed into an Abacus {@link Stream} of zero or more new entries.</p>
-     *
-     * <p>A {@code null} mapped stream is treated as empty. Each non-{@code null} mapped stream is closed after its
-     * entries are consumed, or when the returned EntryStream is closed while consuming it.</p>
+     * Applies {@code mapper} to the key and value of each entry and flattens the resulting streams
+     * into a single stream of entries. A {@code null} result contributes no entries.
+     * Each mapped stream is closed when exhausted or when the result is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2164,16 +2051,18 @@ public final class EntryStream<K, V> extends
      * overload and {@link #flattMap(Function)} and reports {@code reference to flattMap is ambiguous}.
      * A reference to a method that only takes two arguments is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of the keys in the resulting entries
      * @param <VV> the type of the values in the resulting entries
-     * @param mapper a non-interfering, stateless BiFunction that transforms each key-value pair into a Stream of new entries
-     * @return a new {@code EntryStream} with the flattened contents of the mapped Abacus streams
+     * @param mapper a stateless, non-interfering function that maps the key and value of each entry to a stream
+     * @return a stream of the entries from the mapped streams
      * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
      *         returned stream, when {@code mapper} returns the {@link #entries() entries()} of this stream or of the
      *         returned stream.
-     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #flattMap(Function)
      * @see Stream#flatMap(Function)
      * @see Stream#flatmap(Function)
@@ -2191,13 +2080,76 @@ public final class EntryStream<K, V> extends
         return flattMap(Fn.Entries.f(mapper));
     }
 
+    private <KK, VV> EntryStream<KK, VV> expandEntry(final BiFunction<Map.Entry<K, V>, EntryExpansion, Stream<Map.Entry<KK, VV>>> mapper) {
+        final EntryExpansion expansion = new EntryExpansion(_stream);
+        final EntryStream<KK, VV> result = flattMap(e -> mapper.apply(e, expansion));
+        expansion.result = result._stream; // published before traversal starts, including parallel worker submission
+        return result;
+    }
+
+    private static final class EntryExpansion {
+        private final Stream<?> source;
+        private Stream<?> result;
+
+        private EntryExpansion(final Stream<?> source) {
+            this.source = source;
+        }
+
+        private <A, R> Stream<R> map(final Stream<? extends A> inner, final Function<? super A, ? extends R> mapper) {
+            if (inner == null) {
+                return null;
+            }
+
+            // Check before adding the entry mapper. Its wrapper would hide the cursor from
+            // flatMap's ordinary self-reference check, allowing recursion or draining the parent.
+            if (sameInput(inner, source) || sameInput(inner, result)) {
+                throw new IllegalStateException("Cannot flatMap a stream into itself");
+            }
+
+            try {
+                // The mapped child owns the inner stream and is closed by flattMap.
+                return inner.sequential().map(mapper);
+            } catch (final Throwable failure) {
+                inner.closeAfterFailure(failure);
+                throw failure;
+            }
+        }
+
+        private static boolean sameInput(final Stream<?> inner, final Stream<?> pipeline) {
+            if (pipeline == null) {
+                return false;
+            }
+
+            if (inner == pipeline) {
+                return true;
+            }
+
+            if (inner instanceof IteratorStream<?> a && pipeline instanceof IteratorStream<?> b) {
+                return a.elements == b.elements;
+            }
+
+            if (inner instanceof AbstractStream<?> a && a.cachedSequentialView() == pipeline) {
+                return true;
+            }
+
+            if (pipeline instanceof AbstractStream<?> b && b.cachedSequentialView() == inner) {
+                return true;
+            }
+
+            // ArrayStream.parallel(...) and ParallelArrayStream.sequential() create new array-backed views
+            // over the same slice linked by ParentCloseHandler, so closing inner closes pipeline mid-traversal.
+            // Check an actual shared parent-close chain rather than closeHandlers/isParallel heuristics so
+            // independent ArrayStreams over the same array are allowed while orig -> parallel -> sequential is rejected.
+            return inner instanceof ArrayStream<?> a && pipeline instanceof ArrayStream<?> b && a.elements == b.elements && a.fromIndex == b.fromIndex
+                    && a.toIndex == b.toIndex && StreamBase.shareParentChain(a, b);
+        }
+    }
+
     /**
-     * Applies a mapping operation on the keys in this EntryStream with multiple output elements for each input key.
-     * It takes a Function as an argument which is applied to each key in the stream.
-     * The result is a new EntryStream pairing each output key produced by the Function with that entry's original value.
-     *
-     * <p>This is an intermediate operation that allows one-to-many key transformations while preserving the original values.
-     * Each key can be transformed into zero or more new keys, all paired with the same original value.</p>
+     * Maps each key to a stream of new keys and pairs each one with the source entry's value.
+     * The value is read via {@link Map.Entry#getValue()} when each output entry is created, so
+     * an empty stream requires no value lookup. Use {@link #flatMapKey(BiFunction)} to capture the
+     * value once when calling the mapper.
      *
      * <p>A {@code null} stream returned by {@code keyMapper} is treated as empty. Each non-{@code null} one is closed
      * after its keys are consumed, or when the returned EntryStream is closed while consuming it.</p>
@@ -2216,13 +2168,15 @@ public final class EntryStream<K, V> extends
      * {@link #flatMapKey(BiFunction)} and reports {@code reference to flatMapKey is ambiguous}. A reference to a method
      * that has no two-argument form, such as {@code Stream::ofNullable}, is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of the keys in the resulting entries
      * @param keyMapper a non-interfering, stateless function to apply to each key to transform it into a Stream of new keys
      * @return a new EntryStream with transformed keys
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalStateException if the stream is closed or the mapper returns the entries of
+     *         this stream or the result itself, including a sequential or parallel view or a view sharing the same iterator
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #flatMapKey(BiFunction)
      * @see #flatMapValue(Function)
      * @see #flatmapKey(Function)
@@ -2235,18 +2189,7 @@ public final class EntryStream<K, V> extends
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Function<Map.Entry<K, V>, Stream<Map.Entry<KK, V>>> secondMapper = e -> {
-            // The returned stream is closed by flattMap once consumed, or when the resulting EntryStream is closed.
-            @SuppressWarnings("resource")
-            final Stream<? extends KK> keys = keyMapper.apply(e.getKey());
-            if (keys == null) {
-                return null;
-            }
-            // Consume inner stream sequentially and link its close handlers through map(..) without spinning up parallel workers.
-            return keys.sequential().<Map.Entry<KK, V>> map(kk -> new SimpleImmutableEntry<>(kk, e.getValue()));
-        };
-
-        return flattMap(secondMapper);
+        return expandEntry((e, expansion) -> expansion.map(keyMapper.apply(e.getKey()), key -> new SimpleImmutableEntry<>(key, e.getValue())));
     }
 
     /**
@@ -2255,7 +2198,7 @@ public final class EntryStream<K, V> extends
      * The result is a new EntryStream pairing each output key produced by the BiFunction with that entry's original value.
      *
      * <p>This is an intermediate operation that allows one-to-many key transformations based on both key and value.
-     * Each entry can be transformed into zero or more new keys, all paired with the same original value.</p>
+     * Each output key is paired with the value passed to the mapper, even if the source entry changes later.</p>
      *
      * <p>A {@code null} stream returned by {@code keyMapper} is treated as empty. Each non-{@code null} one is closed
      * after its keys are consumed, or when the returned EntryStream is closed while consuming it.</p>
@@ -2274,13 +2217,15 @@ public final class EntryStream<K, V> extends
      * {@link #flatMapKey(Function)} and reports {@code reference to flatMapKey is ambiguous}. A reference to a method
      * that only takes two arguments is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of the keys in the resulting entries
      * @param keyMapper a non-interfering, stateless bi-function to apply to each key-value pair to transform it into a Stream of new keys
      * @return a new EntryStream with transformed keys
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalStateException if the stream is closed or the mapper returns the entries of
+     *         this stream or the result itself, including a sequential or parallel view or a view sharing the same iterator
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #flatMapKey(Function)
      * @see Stream#flatMap(Function)
      * @see #flatMapValue(BiFunction)
@@ -2293,27 +2238,18 @@ public final class EntryStream<K, V> extends
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Function<Map.Entry<K, V>, Stream<Map.Entry<KK, V>>> secondMapper = e -> {
-            // The returned stream is closed by flattMap once consumed, or when the resulting EntryStream is closed.
-            @SuppressWarnings("resource")
-            final Stream<? extends KK> keys = keyMapper.apply(e.getKey(), e.getValue());
-            if (keys == null) {
-                return null;
-            }
-            return keys.sequential().<Map.Entry<KK, V>> map(kk -> new SimpleImmutableEntry<>(kk, e.getValue()));
-        };
-
-        return flattMap(secondMapper);
+        return expandEntry((e, expansion) -> {
+            final K key = e.getKey();
+            final V value = e.getValue();
+            return expansion.map(keyMapper.apply(key, value), mapped -> new SimpleImmutableEntry<>(mapped, value));
+        });
     }
 
     /**
-     * Applies a mapping operation on the keys in this EntryStream with multiple output elements for each input key.
-     * It takes a Function as an argument which is applied to each key in the stream.
-     * The result is a new EntryStream pairing each output key produced by the Function with that entry's original value.
-     *
-     * <p>This is an intermediate operation that allows one-to-many key transformations while preserving the original values.
-     * Each key can be transformed into a collection of new keys, all paired with the same original value;
-     * a {@code null} collection is treated as empty.</p>
+     * Maps each key to a collection of new keys and pairs each one with the source entry's value.
+     * The value is read via {@link Map.Entry#getValue()} when each output entry is created, so
+     * an empty collection requires no value lookup. Use {@link #flatmapKey(BiFunction)} to capture the
+     * value once when calling the mapper. A {@code null} collection is treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2329,13 +2265,14 @@ public final class EntryStream<K, V> extends
      * overload and {@link #flatmapKey(BiFunction)} and reports {@code reference to flatmapKey is ambiguous}.
      * A reference to a method that has no two-argument form, such as {@code Collections::singletonList}, is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of the keys in the resulting entries
      * @param keyMapper a non-interfering, stateless function to apply to each key to transform it into a Collection of new keys
      * @return a new EntryStream with transformed keys
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see Stream#flatMap(Function)
      * @see #flatMapKey(Function)
      * @see #flatmapValue(Function)
@@ -2382,13 +2319,14 @@ public final class EntryStream<K, V> extends
      * overload and {@link #flatmapKey(Function)} and reports {@code reference to flatmapKey is ambiguous}.
      * A reference to a method that only takes two arguments is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <KK> the type of the keys in the resulting entries
      * @param keyMapper a non-interfering, stateless bi-function to apply to each key-value pair to transform it into a Collection of new keys
      * @return a new EntryStream with transformed keys
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #flatMapKey(Function)
      * @see #flatMapKey(BiFunction)
      * @see #flatmapValue(BiFunction)
@@ -2402,21 +2340,21 @@ public final class EntryStream<K, V> extends
         checkArgNotNull(keyMapper, cs.keyMapper);
 
         final Function<Map.Entry<K, V>, Collection<Map.Entry<KK, V>>> secondMapper = e -> {
-            final Collection<? extends KK> mapped = keyMapper.apply(e.getKey(), e.getValue());
+            final K key = e.getKey();
+            final V value = e.getValue();
+            final Collection<? extends KK> mapped = keyMapper.apply(key, value);
             // No isEmpty() check here: flatmap checks the view once (r148 made one isEmpty()/size() call per element).
-            return lazyMapped(mapped, kk -> new SimpleImmutableEntry<>(kk, e.getValue()));
+            return lazyMapped(mapped, kk -> new SimpleImmutableEntry<>(kk, value));
         };
 
         return of(_stream.flatmap(secondMapper));
     }
 
     /**
-     * Applies a mapping operation on the values in this EntryStream with multiple output elements for each input value.
-     * It takes a Function as an argument which is applied to each value in the stream.
-     * The result is a new EntryStream pairing each entry's original key with each output value produced by the Function.
-     *
-     * <p>This is an intermediate operation that allows one-to-many value transformations while preserving the original keys.
-     * Each value can be transformed into zero or more new values, all paired with the same original key.</p>
+     * Maps each value to a stream of new values and pairs each one with the source entry's key.
+     * The key is read via {@link Map.Entry#getKey()} when each output entry is created, so
+     * an empty stream requires no key lookup. Use {@link #flatMapValue(BiFunction)} to capture the
+     * key once when calling the mapper.
      *
      * <p>A {@code null} stream returned by {@code valueMapper} is treated as empty. Each non-{@code null} one is closed
      * after its values are consumed, or when the returned EntryStream is closed while consuming it.</p>
@@ -2435,13 +2373,15 @@ public final class EntryStream<K, V> extends
      * {@link #flatMapValue(BiFunction)} and reports {@code reference to flatMapValue is ambiguous}. A reference to a method
      * that has no two-argument form, such as {@code Stream::ofNullable}, is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <VV> the type of the values in the resulting entries
      * @param valueMapper a non-interfering, stateless function to apply to each value to transform it into a Stream of new values
      * @return a new EntryStream with transformed values
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalStateException if the stream is closed or the mapper returns the entries of
+     *         this stream or the result itself, including a sequential or parallel view or a view sharing the same iterator
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see Stream#flatMap(Function)
      * @see #flatMapKey(Function)
      * @see #flatmapValue(Function)
@@ -2454,17 +2394,7 @@ public final class EntryStream<K, V> extends
 
         checkArgNotNull(valueMapper, cs.valueMapper);
 
-        final Function<Map.Entry<K, V>, Stream<Map.Entry<K, VV>>> secondMapper = e -> {
-            // The returned stream is closed by flattMap once consumed, or when the resulting EntryStream is closed.
-            @SuppressWarnings("resource")
-            final Stream<? extends VV> values = valueMapper.apply(e.getValue());
-            if (values == null) {
-                return null;
-            }
-            return values.sequential().<Map.Entry<K, VV>> map(vv -> new SimpleImmutableEntry<>(e.getKey(), vv));
-        };
-
-        return flattMap(secondMapper);
+        return expandEntry((e, expansion) -> expansion.map(valueMapper.apply(e.getValue()), value -> new SimpleImmutableEntry<>(e.getKey(), value)));
     }
 
     /**
@@ -2473,7 +2403,7 @@ public final class EntryStream<K, V> extends
      * The result is a new EntryStream pairing each entry's original key with each output value produced by the BiFunction.
      *
      * <p>This is an intermediate operation that allows one-to-many value transformations based on both key and value.
-     * Each entry can be transformed into zero or more new values, all paired with the same original key.</p>
+     * Each output value is paired with the key passed to the mapper, even if the source entry changes later.</p>
      *
      * <p>A {@code null} stream returned by {@code valueMapper} is treated as empty. Each non-{@code null} one is closed
      * after its values are consumed, or when the returned EntryStream is closed while consuming it.</p>
@@ -2492,13 +2422,15 @@ public final class EntryStream<K, V> extends
      * {@link #flatMapValue(Function)} and reports {@code reference to flatMapValue is ambiguous}. A reference to a method
      * that only takes two arguments is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <VV> the type of the values in the resulting entries
      * @param valueMapper a non-interfering, stateless bi-function to apply to each key-value pair to transform it into a Stream of new values
      * @return a new EntryStream with transformed values
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalStateException if the stream is closed or the mapper returns the entries of
+     *         this stream or the result itself, including a sequential or parallel view or a view sharing the same iterator
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see #flatMapValue(Function)
      * @see Stream#flatMap(Function)
      * @see #flatMapKey(BiFunction)
@@ -2511,27 +2443,17 @@ public final class EntryStream<K, V> extends
 
         checkArgNotNull(valueMapper, cs.valueMapper);
 
-        final Function<Map.Entry<K, V>, Stream<Map.Entry<K, VV>>> secondMapper = e -> {
-            // The returned stream is closed by flattMap once consumed, or when the resulting EntryStream is closed.
-            @SuppressWarnings("resource")
-            final Stream<? extends VV> values = valueMapper.apply(e.getKey(), e.getValue());
-            if (values == null) {
-                return null;
-            }
-            return values.sequential().<Map.Entry<K, VV>> map(vv -> new SimpleImmutableEntry<>(e.getKey(), vv));
-        };
-
-        return flattMap(secondMapper);
+        return expandEntry((e, expansion) -> {
+            final K key = e.getKey();
+            return expansion.map(valueMapper.apply(key, e.getValue()), mapped -> new SimpleImmutableEntry<>(key, mapped));
+        });
     }
 
     /**
-     * Applies a mapping operation on the values in this EntryStream with multiple output elements for each input value.
-     * It takes a Function as an argument which is applied to each value in the stream.
-     * The result is a new EntryStream pairing each entry's original key with each output value produced by the Function.
-     *
-     * <p>This is an intermediate operation that allows one-to-many value transformations while preserving the original keys.
-     * Each value can be transformed into a collection of new values, all paired with the same original key;
-     * a {@code null} collection is treated as empty.</p>
+     * Maps each value to a collection of new values and pairs each one with the source entry's key.
+     * The key is read via {@link Map.Entry#getKey()} when each output entry is created, so
+     * an empty collection requires no key lookup. Use {@link #flatmapValue(BiFunction)} to capture the
+     * key once when calling the mapper. A {@code null} collection is treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2547,13 +2469,14 @@ public final class EntryStream<K, V> extends
      * overload and {@link #flatmapValue(BiFunction)} and reports {@code reference to flatmapValue is ambiguous}.
      * A reference to a method that has no two-argument form, such as {@code Collections::singletonList}, is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <VV> the type of the values in the resulting entries
      * @param valueMapper a non-interfering, stateless function to apply to each value to transform it into a Collection of new values
      * @return a new EntryStream with transformed values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see Stream#flatMap(Function)
      * @see #flatMapValue(Function)
      * @see #flatmapKey(Function)
@@ -2598,13 +2521,14 @@ public final class EntryStream<K, V> extends
      * overload and {@link #flatmapValue(Function)} and reports {@code reference to flatmapValue is ambiguous}.
      * A reference to a method that only takes two arguments is fine.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param <VV> the type of the values in the resulting entries
      * @param valueMapper a non-interfering, stateless bi-function to apply to each key-value pair to transform it into a Collection of new values
      * @return a new EntryStream with transformed values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueMapper} is {@code null}
      * @see #flatMapValue(Function)
      * @see #flatMapValue(BiFunction)
      * @see #flatmapKey(BiFunction)
@@ -2618,9 +2542,10 @@ public final class EntryStream<K, V> extends
         checkArgNotNull(valueMapper, cs.valueMapper);
 
         final Function<Map.Entry<K, V>, Collection<Map.Entry<K, VV>>> secondMapper = e -> {
-            final Collection<? extends VV> mapped = valueMapper.apply(e.getKey(), e.getValue());
+            final K key = e.getKey();
+            final Collection<? extends VV> mapped = valueMapper.apply(key, e.getValue());
             // No isEmpty() check here: flatmap checks the view once (r148 made one isEmpty()/size() call per element).
-            return lazyMapped(mapped, vv -> new SimpleImmutableEntry<>(e.getKey(), vv));
+            return lazyMapped(mapped, vv -> new SimpleImmutableEntry<>(key, vv));
         };
 
         return of(_stream.flatmap(secondMapper));
@@ -2748,10 +2673,12 @@ public final class EntryStream<K, V> extends
      * {@link Stream#groupTo(Throwables.Function)}. A map that cannot hold a {@code null} key fails with its own
      * exception when the grouping runs.
      *
-     * @param mapFactory the supplier providing a new empty Map into which the results will be inserted
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        A key keeps its {@code null} value until an element is assigned to that group.
      * @return a new EntryStream with keys and their associated list of values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapFactory} is {@code null}
+     * @throws IllegalArgumentException if {@code mapFactory} is {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value when grouping runs during traversal
      * @throws NullPointerException if {@code mapFactory} returns {@code null} when the grouping runs (checked once,
      *         before any entry is added, so an empty stream is rejected too)
      * @see Stream#groupBy(Function, Function, Supplier)
@@ -2852,11 +2779,13 @@ public final class EntryStream<K, V> extends
      * @param <VV> the type of the value in the resulting Map.Entry.
      * @param keyMapper the function to be applied to each element in the stream to determine the group it belongs to
      * @param valueMapper the function to be applied to each element in the stream to determine its value in the group
-     * @param mapFactory the supplier providing a new empty Map into which the results will be inserted
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        A key keeps its {@code null} value until an element is assigned to that group.
      * @return a new EntryStream consisting of entries where the key is the group identifier, and the value is a list of elements that mapped to the corresponding key.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, or {@code mapFactory} is
-     *         {@code null}
+     *         {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value when grouping runs during traversal
      * @throws NullPointerException if {@code mapFactory} returns {@code null} when the grouping runs (checked before
      *         any entry is added — once on a sequential stream, once per worker thread on a parallel stream — so an
      *         empty stream is rejected too)
@@ -2943,12 +2872,18 @@ public final class EntryStream<K, V> extends
      * {@link Stream#groupTo(Throwables.Function)}. A map that cannot hold a {@code null} key fails with its own
      * exception when the grouping runs.
      *
+     * <p>During reduction, the supplied map can temporarily hold intermediate values whose type differs
+     * from the final result type. If the downstream collector changes the type, use a map that permits
+     * those values. A runtime type check on values can otherwise cause a {@link ClassCastException}.</p>
+     *
      * @param <D> the type of the result of the downstream collector
      * @param downstream the collector to use for grouping the entries
-     * @param mapFactory the supplier providing a new empty Map into which the results will be inserted
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        Each unseen key retains its {@code null} placeholder, which is passed to any non-identity finisher.
      * @return a new EntryStream with keys and their associated collected results
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code downstream} or {@code mapFactory} is {@code null}
+     * @throws IllegalArgumentException if {@code downstream} or {@code mapFactory} is {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value when grouping runs during traversal
      * @throws NullPointerException if {@code mapFactory} returns {@code null} when the grouping runs (checked before
      *         any entry is added — once on a sequential stream, once per worker thread on a parallel stream — so an
      *         empty stream is rejected too)
@@ -3043,15 +2978,21 @@ public final class EntryStream<K, V> extends
      * {@link Stream#groupBy(Function)}. A map that cannot hold a {@code null} key fails with its own exception when
      * the grouping runs.
      *
+     * <p>During reduction, the supplied map can temporarily hold intermediate values whose type differs
+     * from the final result type. If the downstream collector changes the type, use a map that permits
+     * those values. A runtime type check on values can otherwise cause a {@link ClassCastException}.</p>
+     *
      * @param <KK> the type of the key in the resulting Map.Entry.
      * @param <D> the type of the result of the downstream collector.
      * @param keyMapper the function to be applied to each element in the stream to determine the group it belongs to
      * @param downstream the collector to use for grouping the entries
-     * @param mapFactory the supplier providing a new empty Map into which the results will be inserted
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        Each unseen key retains its {@code null} placeholder, which is passed to any non-identity finisher.
      * @return a new EntryStream consisting of entries where the key is the group identifier and the value is the result of the downstream collector.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code downstream}, or {@code mapFactory} is
-     *         {@code null}
+     *         {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value when grouping runs during traversal
      * @throws NullPointerException if {@code mapFactory} returns {@code null} when the grouping runs (checked before
      *         any entry is added — once on a sequential stream, once per worker thread on a parallel stream — so an
      *         empty stream is rejected too)
@@ -3102,7 +3043,7 @@ public final class EntryStream<K, V> extends
      *        when the map keeps insertion order)
      * @return a new EntryStream with keys and their associated merged values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}
      * @see Stream#groupBy(Function, Function, BinaryOperator)
      */
     @SequentialOnly
@@ -3334,7 +3275,7 @@ public final class EntryStream<K, V> extends
      *        the first parameter is the key of the last (not the first) element of the current group, and the second parameter is the key of the next element to check
      * @return a new Stream with lists of values whose keys are collapsible
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code collapsible} is {@code null}.
+     * @throws IllegalArgumentException if {@code collapsible} is {@code null}
      * @see #collapseByKey(BiPredicate, Function, Collector)
      * @see Stream#collapse(BiPredicate, Collector)
      */
@@ -3430,7 +3371,7 @@ public final class EntryStream<K, V> extends
      *        the first parameter is the value of the last (not the first) element of the current group, and the second parameter is the value of the next element to check
      * @return a new Stream with lists of keys whose values are collapsible
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code collapsible} is {@code null}.
+     * @throws IllegalArgumentException if {@code collapsible} is {@code null}
      * @see #collapseByValue(BiPredicate, Function, Collector)
      * @see Stream#collapse(BiPredicate, Collector)
      */
@@ -3551,14 +3492,12 @@ public final class EntryStream<K, V> extends
      *
      * @param <C> the type of the collection to store the chunks.
      * @param chunkSize the size of each chunk
-     * @param collectionSupplier a function which returns a new, empty collection of the appropriate type.
-     *        It receives the expected size of the collection, so it must accept an {@code int}:
-     *        {@code ArrayList::new} works, {@code LinkedList::new} does not (there is no
-     *        {@code LinkedList(int)} constructor) &mdash; write {@code size -> new LinkedList<>()} instead
+     * @param collectionSupplier creates a fresh empty collection given the exact number of entries in the
+     *        chunk, including a shorter final chunk. For example, use {@code ArrayList::new} or {@code size -> new LinkedList<>()}.
      * @return a new Stream consisting of collections of Map.Entry objects, each representing a chunk of the original Stream.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code chunkSize} is not positive, or if {@code collectionSupplier} is
-     *         {@code null}.
+     * @throws IllegalArgumentException if {@code chunkSize} is not positive, if {@code collectionSupplier} is
+     *         {@code null}, or if {@code collectionSupplier} returns a nonempty collection during traversal
      * @throws NullPointerException if {@code collectionSupplier} returns {@code null}
      * @see Stream#split(int, IntFunction)
      */
@@ -3573,7 +3512,7 @@ public final class EntryStream<K, V> extends
 
     /**
      * Creates a sliding window over the elements of the Stream, where each window is a List of Map.Entry objects.
-     * The window moves over the elements of the Stream according to the specified window size.
+     * Each successive window starts one entry later.
      *
      * <p>This is an intermediate operation and can only be processed sequentially.
      * Each window contains up to {@code windowSize} elements; if the stream contains fewer than
@@ -3604,7 +3543,7 @@ public final class EntryStream<K, V> extends
 
     /**
      * Creates a sliding window over the elements of the Stream, where each window is a collection of Map.Entry objects specified by the collectionSupplier.
-     * The window moves over the elements of the Stream according to the specified window size.
+     * Each successive window starts one entry later.
      *
      * <p>This is an intermediate operation and can only be processed sequentially.
      * Each window contains up to {@code windowSize} elements; if the stream contains fewer than
@@ -3622,14 +3561,12 @@ public final class EntryStream<K, V> extends
      *
      * @param <C> the type of the collection to store the windows.
      * @param windowSize the size of the window to be used for sliding over the Stream elements
-     * @param collectionSupplier a function which returns a new, empty collection of the appropriate type.
-     *        It receives the expected size of the collection, so it must accept an {@code int}:
-     *        {@code ArrayList::new} works, {@code LinkedList::new} does not (there is no
-     *        {@code LinkedList(int)} constructor) &mdash; write {@code size -> new LinkedList<>()} instead
+     * @param collectionSupplier creates a fresh empty collection given the exact number of entries in the
+     *        window, including a shorter final window. For example, use {@code ArrayList::new} or {@code size -> new LinkedList<>()}.
      * @return a new Stream where each element is a collection of Map.Entry objects from the original Stream, representing a window.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code windowSize} is not positive, or if {@code collectionSupplier} is
-     *         {@code null}.
+     * @throws IllegalArgumentException if {@code windowSize} is not positive, if {@code collectionSupplier} is
+     *         {@code null}, or if {@code collectionSupplier} returns a nonempty collection during traversal
      * @throws NullPointerException if {@code collectionSupplier} returns {@code null}
      */
     @SequentialOnly
@@ -3643,7 +3580,8 @@ public final class EntryStream<K, V> extends
 
     /**
      * Creates a sliding window over the elements of the Stream, where each window is a List of Map.Entry objects.
-     * The window moves over the elements of the Stream according to the specified window size and increment.
+     * Each successive window starts {@code increment} entries later. A window that reaches the end of the input
+     * is the last one, even if some entries would still overlap the next window.
      *
      * <p>This is an intermediate operation and can only be processed sequentially.
      * Each window contains up to {@code windowSize} elements; the final emitted window may be shorter
@@ -3675,7 +3613,8 @@ public final class EntryStream<K, V> extends
 
     /**
      * Creates a sliding window over the elements of the Stream, where each window is a collection of Map.Entry objects specified by the collectionSupplier.
-     * The window moves over the elements of the Stream according to the specified window size and increment.
+     * Each successive window starts {@code increment} entries later. A window that reaches the end of the input
+     * is the last one, even if some entries would still overlap the next window.
      *
      * <p>This is an intermediate operation and can only be processed sequentially.
      * Each window contains up to {@code windowSize} elements; the final emitted window may be shorter
@@ -3694,14 +3633,13 @@ public final class EntryStream<K, V> extends
      * @param <C> the type of the collection to store the windows.
      * @param windowSize the size of the window to be used for sliding over the Stream elements
      * @param increment the number of elements to move the window forward after each step
-     * @param collectionSupplier a function which returns a new, empty collection of the appropriate type.
-     *        It receives the expected size of the collection, so it must accept an {@code int}:
-     *        {@code ArrayList::new} works, {@code LinkedList::new} does not (there is no
-     *        {@code LinkedList(int)} constructor) &mdash; write {@code size -> new LinkedList<>()} instead
+     * @param collectionSupplier creates a fresh empty collection given the exact number of entries in the
+     *        window, including a shorter final window. For example, use {@code ArrayList::new} or {@code size -> new LinkedList<>()}.
      * @return a new Stream where each element is a collection of Map.Entry objects from the original Stream, representing a window.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code windowSize} or {@code increment} is not positive, or if
-     *         {@code collectionSupplier} is {@code null}.
+     * @throws IllegalArgumentException if {@code windowSize} or {@code increment} is not positive, if
+     *         {@code collectionSupplier} is {@code null}, or if {@code collectionSupplier} returns a nonempty
+     *         collection during traversal
      * @throws NullPointerException if {@code collectionSupplier} returns {@code null}
      */
     @SequentialOnly
@@ -3714,8 +3652,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream consisting of the elements that are present in both this stream and the specified collection.
-     * For entries that appear multiple times, the intersection contains the minimum number of occurrences present in both sources.
+     * Returns the entries shared by this stream and {@code c}.
+     * The count of each entry is the smaller of its two occurrence counts.
+     * Entries match when both their keys and their values are equal.
      *
      * <p>This method only runs sequentially, even in a parallel stream.
      * The order of elements in the resulting stream is determined by their order in this stream.</p>
@@ -3735,9 +3674,8 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset.
      *
-     * @param c the collection to find common elements with this stream; {@code null} is treated as empty
-     * @return a new EntryStream containing entries present in both this stream and the specified collection,
-     *         considering the minimum number of occurrences in either source
+     * @param c the collection to compare with this stream, or {@code null} for an empty input
+     * @return a stream of the shared occurrences
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#intersection(Collection)
      * @see N#intersection(Collection, Collection)
@@ -3762,7 +3700,7 @@ public final class EntryStream<K, V> extends
      */
     private Set<Object> distinctEntriesOrNull(final Collection<?> entries) {
         try {
-            final Set<Object> set = N.newHashSet(entries.size());
+            final Set<Object> set = N.newHashSet(hashSizeHint(entries.size()));
 
             for (final Object entry : entries) {
                 if (!set.add(entry)) {
@@ -3778,8 +3716,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream consisting of the elements that are present in both this stream and the specified map.
-     * For entries that appear multiple times, the intersection contains the minimum number of occurrences present in both sources.
+     * Returns the entries shared by this stream and the entries of {@code map}.
+     * The count of each entry is the smaller of its two occurrence counts.
+     * Entries match when both their keys and their values are equal.
      *
      * <p>This method only runs sequentially, even in a parallel stream.
      * The order of elements in the resulting stream is determined by their order in this stream.</p>
@@ -3796,9 +3735,8 @@ public final class EntryStream<K, V> extends
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily;
      * {@link SequentialOnly always sequential}; does not buffer this stream's entries, but keeps the supplied map's entries in an internal set.
      *
-     * @param map the map to find common elements with this stream; {@code null} is treated as empty
-     * @return a new EntryStream containing entries present in both this stream and the specified map,
-     *         considering the minimum number of occurrences in either source
+     * @param map the map to compare with this stream, or {@code null} for an empty input
+     * @return a stream of the shared occurrences
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#intersection(Collection)
      * @see N#intersection(Collection, Collection)
@@ -3834,8 +3772,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream consisting of the elements of this stream that are not present in the specified collection,
-     * considering the number of occurrences of each element.
+     * Returns the entries left after removing one occurrence from this stream
+     * for each matching occurrence in {@code c}.
+     * Entries match when both their keys and their values are equal.
      *
      * <p>This method only runs sequentially, even in a parallel stream.
      * The order of elements in the resulting stream is determined by their order in this stream.</p>
@@ -3854,9 +3793,8 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset.
      *
-     * @param c the collection to compare against this stream; {@code null} is treated as empty
-     * @return a new EntryStream containing the elements that are present in this stream but not in the specified collection,
-     *         considering the number of occurrences
+     * @param c the collection to compare with this stream, or {@code null} for an empty input
+     * @return a stream of the unmatched occurrences from this stream
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#difference(Collection)
      * @see N#difference(Collection, Collection)
@@ -3873,8 +3811,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream consisting of the elements of this stream that are not present in the specified map,
-     * considering the number of occurrences of each element.
+     * Returns the entries left after removing one occurrence from this stream
+     * for each matching occurrence in the entries of {@code map}.
+     * Entries match when both their keys and their values are equal.
      *
      * <p>This method only runs sequentially, even in a parallel stream.
      * The order of elements in the resulting stream is determined by their order in this stream.</p>
@@ -3891,9 +3830,8 @@ public final class EntryStream<K, V> extends
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily;
      * {@link SequentialOnly always sequential}; does not buffer this stream's entries, but keeps the supplied map's entries in an internal set.
      *
-     * @param map the map to compare against this stream; {@code null} is treated as empty
-     * @return a new EntryStream containing the elements that are present in this stream but not in the specified map,
-     *         considering the number of occurrences; this stream itself if the map is {@code null} or empty
+     * @param map the map to compare with this stream, or {@code null} for an empty input
+     * @return a stream of the unmatched occurrences from this stream
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#difference(Collection)
      * @see N#difference(Collection, Collection)
@@ -3931,10 +3869,10 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream consisting of elements that are present in either this stream or the specified collection,
-     * but not in both. This is the set-theoretic symmetric difference operation.
-     * For elements that appear multiple times, the symmetric difference contains occurrences that remain
-     * after removing the minimum number of shared occurrences from both sources.
+     * Returns the unmatched entries of this stream and {@code c}.
+     * Each match removes one occurrence from each input. An entry that occurs
+     * three times in one input and once in the other contributes two copies.
+     * Entries match when both their keys and their values are equal.
      *
      * <p>The order of elements is preserved, with elements from this stream appearing first,
      * followed by elements from the specified collection.
@@ -3955,9 +3893,8 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset.
      *
-     * @param c the collection to compare with this stream for symmetric difference; {@code null} is treated as empty
-     * @return a new EntryStream containing entries that are present in either this stream or the collection,
-     *         but not in both, considering the number of occurrences
+     * @param c the collection to compare with this stream, or {@code null} for an empty input
+     * @return a stream of the unmatched occurrences from both inputs
      * @throws IllegalStateException if the stream is already closed
      * @see #intersection(Collection)
      * @see #difference(Collection)
@@ -3978,10 +3915,10 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream consisting of elements that are present in either this stream or the specified map,
-     * but not in both. This is the set-theoretic symmetric difference operation.
-     * For elements that appear multiple times, the symmetric difference contains occurrences that remain
-     * after removing the minimum number of shared occurrences from both sources.
+     * Returns the unmatched entries of this stream and the entries of {@code map}.
+     * Each match removes one occurrence from each input. An entry that occurs
+     * three times in one input and once in the other contributes two copies.
+     * Entries match when both their keys and their values are equal.
      *
      * <p>The order of elements is preserved, with elements from this stream appearing first,
      * followed by elements from the specified map.
@@ -3999,10 +3936,8 @@ public final class EntryStream<K, V> extends
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily;
      * {@link SequentialOnly always sequential}; stores occurrence counts for the supplied map's entries.
      *
-     * @param map the map to compare with this stream for symmetric difference; {@code null} is treated as empty
-     * @return a new EntryStream containing entries that are present in either this stream or the map,
-     *         but not in both, considering the number of occurrences; this stream itself if the map is {@code null} or
-     *         empty
+     * @param map the map to compare with this stream, or {@code null} for an empty input
+     * @return a stream of the unmatched occurrences from both inputs
      * @throws IllegalStateException if the stream is already closed
      * @see #intersection(Collection)
      * @see #difference(Collection)
@@ -4030,9 +3965,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * This method always throws {@link UnsupportedOperationException} because sorting
-     * {@code Map.Entry} objects by natural order is not well-defined.
-     * Use {@link #sorted(Comparator)} with an explicit comparator instead.
+     * Always throws {@link UnsupportedOperationException}. Entries have no natural
+     * order. Use {@link #sorted(Comparator)} to specify how to compare entries.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4054,11 +3988,6 @@ public final class EntryStream<K, V> extends
     public EntryStream<K, V> sorted() throws IllegalStateException, UnsupportedOperationException {
         assertOpenAndDetachMap();
 
-        //    final Comparator<Map.Entry<K, V>> cmp = Comparators.<K, V> comparingByKey((Comparator) Comparators.naturalOrder())
-        //            .thenComparing(Comparators.comparingByValue((Comparator) Comparators.naturalOrder()));
-        //
-        //    return of(_stream.sorted(cmp));
-
         throw closeAndCreateUnsupported("Use sorted(Comparator) instead.");
     }
 
@@ -4076,11 +4005,7 @@ public final class EntryStream<K, V> extends
     private UnsupportedOperationException closeAndCreateUnsupported(final String message) {
         final UnsupportedOperationException ex = new UnsupportedOperationException(message);
 
-        try {
-            close();
-        } catch (final Throwable e) { // NOSONAR
-            ex.addSuppressed(e);
-        }
+        closeAfterFailure(ex);
 
         return ex;
     }
@@ -4095,7 +4020,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Sort by value in descending order
-     * EntryStream<String, Integer> sorted = EntryStream.of(map)
+     * EntryStream<String, Integer> sorted = EntryStream.of("aa", 12, "b", 7)
      *     .sorted(Map.Entry.<String, Integer>comparingByValue().reversed());
      * }</pre>
      *
@@ -4104,7 +4029,7 @@ public final class EntryStream<K, V> extends
      * @param comparator the comparator to compare the entries
      * @return a new EntryStream with entries sorted by the specified comparator
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code comparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} is {@code null}
      * @see #reverseSorted(Comparator)
      * @see Comparators#comparingByKey()
      * @see Comparators#comparingByKey(Comparator)
@@ -4132,7 +4057,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Sort by key in case-insensitive order
-     * EntryStream<String, Integer> sorted = EntryStream.of(map)
+     * EntryStream<String, Integer> sorted = EntryStream.of("apple", 1, "Beach", 2)
      *     .sortedByKey(String.CASE_INSENSITIVE_ORDER);
      * }</pre>
      *
@@ -4141,7 +4066,7 @@ public final class EntryStream<K, V> extends
      * @param keyComparator the comparator to compare the keys
      * @return a new EntryStream with entries sorted by the specified key comparator
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyComparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyComparator} is {@code null}
      * @see #sortedByValue(Comparator)
      * @see #sorted(Comparator)
      * @see Stream#sorted(Comparator)
@@ -4170,7 +4095,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Sort by value in descending order
-     * EntryStream<String, Integer> sorted = EntryStream.of(map)
+     * EntryStream<String, Integer> sorted = EntryStream.of("aa", 12, "b", 7)
      *     .sortedByValue(Comparator.reverseOrder());
      * }</pre>
      *
@@ -4179,7 +4104,7 @@ public final class EntryStream<K, V> extends
      * @param valueComparator the comparator to compare the values
      * @return a new EntryStream with entries sorted by the specified value comparator
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueComparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueComparator} is {@code null}
      * @see #sortedByKey(Comparator)
      * @see #sorted(Comparator)
      * @see Stream#sorted(Comparator)
@@ -4208,7 +4133,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Sort by the length of the key string
-     * EntryStream<String, Integer> sorted = EntryStream.of(map)
+     * EntryStream<String, Integer> sorted = EntryStream.of("aa", 12, "b", 7)
      *     .sortedBy(entry -> entry.getKey().length());
      * }</pre>
      *
@@ -4217,7 +4142,7 @@ public final class EntryStream<K, V> extends
      * @param sortKeyExtractor the function to extract the comparable value for comparison
      * @return a new EntryStream with entries sorted by the extracted values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}.
+     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}
      * @see #sorted(Comparator)
      * @see #sortedByInt(ToIntFunction)
      * @see Stream#sortedBy(Function)
@@ -4247,7 +4172,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Sort by the sum of key and value
-     * EntryStream<Integer, Integer> sorted = EntryStream.of(map)
+     * EntryStream<Integer, Integer> sorted = EntryStream.of(1, 9, 2, 6)
      *     .sortedByInt(entry -> entry.getKey() + entry.getValue());
      * }</pre>
      *
@@ -4256,7 +4181,7 @@ public final class EntryStream<K, V> extends
      * @param sortKeyExtractor the function to extract the integer value for comparison
      * @return a new EntryStream with entries sorted by the extracted integer values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}.
+     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}
      * @see #sortedBy(Function)
      * @see #sortedByLong(ToLongFunction)
      * @see #sorted(Comparator)
@@ -4284,9 +4209,10 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * record Event(long timestamp) {}
      * // Sort by a timestamp extracted from the value
-     * EntryStream<String, Event> sorted = EntryStream.of(eventMap)
-     *     .sortedByLong(entry -> entry.getValue().getTimestamp());
+     * EntryStream<String, Event> sorted = EntryStream.of("start", new Event(100), "end", new Event(200))
+     *     .sortedByLong(entry -> entry.getValue().timestamp());
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
@@ -4294,7 +4220,7 @@ public final class EntryStream<K, V> extends
      * @param sortKeyExtractor the function to extract the long value for comparison
      * @return a new EntryStream with entries sorted by the extracted long values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}.
+     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}
      * @see #sortedByInt(ToIntFunction)
      * @see #sortedByDouble(ToDoubleFunction)
      * @see #sorted(Comparator)
@@ -4323,8 +4249,8 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Sort by a score calculated from key and value
-     * EntryStream<String, Double> sorted = EntryStream.of(scoreMap)
+     * // Sort by a score scaled by a weight
+     * EntryStream<String, Double> sorted = EntryStream.of("a", 0.5, "b", 0.8)
      *     .sortedByDouble(entry -> entry.getValue() * 0.8);
      * }</pre>
      *
@@ -4333,7 +4259,7 @@ public final class EntryStream<K, V> extends
      * @param sortKeyExtractor the function to extract the double value for comparison
      * @return a new EntryStream with entries sorted by the extracted double values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}.
+     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}
      * @see #sortedByLong(ToLongFunction)
      * @see #sortedByInt(ToIntFunction)
      * @see #sorted(Comparator)
@@ -4354,9 +4280,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * This method always throws {@link UnsupportedOperationException} because reverse-sorting
-     * {@code Map.Entry} objects by natural order is not well-defined.
-     * Use {@link #reverseSorted(Comparator)} with an explicit comparator instead.
+     * Always throws {@link UnsupportedOperationException}. Entries have no natural
+     * order. Use {@link #reverseSorted(Comparator)} to specify how to compare entries.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4378,11 +4303,6 @@ public final class EntryStream<K, V> extends
     public EntryStream<K, V> reverseSorted() throws IllegalStateException, UnsupportedOperationException {
         assertOpenAndDetachMap();
 
-        //        @SuppressWarnings("rawtypes")
-        //        final Comparator<Map.Entry<K, V>> cmp = Comparators.reverseOrder(Comparators.<K, V> comparingByKey((Comparator) Comparators.naturalOrder())
-        //                .thenComparing(Comparators.comparingByValue((Comparator) Comparators.naturalOrder())));
-        //
-        //        return of(_stream.sorted(cmp));
         throw closeAndCreateUnsupported("Use reverseSorted(Comparator) instead.");
     }
 
@@ -4398,7 +4318,7 @@ public final class EntryStream<K, V> extends
      * // Sort by key length in descending order
      * Comparator<Map.Entry<String, Integer>> cmp =
      *     Comparator.comparing(e -> e.getKey().length());
-     * EntryStream<String, Integer> sorted = EntryStream.of(map)
+     * EntryStream<String, Integer> sorted = EntryStream.of("aa", 12, "b", 7)
      *     .reverseSorted(cmp);
      * }</pre>
      *
@@ -4407,7 +4327,7 @@ public final class EntryStream<K, V> extends
      * @param comparator the comparator to compare the entries
      * @return a new EntryStream with entries reverse sorted by the specified comparator
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code comparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} is {@code null}
      * @see #sorted(Comparator)
      * @see Comparators#comparingByKey()
      * @see Comparators#comparingByKey(Comparator)
@@ -4435,7 +4355,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Sort by value in descending order
-     * EntryStream<String, Integer> sorted = EntryStream.of(map)
+     * EntryStream<String, Integer> sorted = EntryStream.of("aa", 12, "b", 7)
      *     .reverseSortedBy(Map.Entry::getValue);
      * }</pre>
      *
@@ -4444,7 +4364,7 @@ public final class EntryStream<K, V> extends
      * @param sortKeyExtractor the function to extract the comparable value for comparison
      * @return a new EntryStream with entries reverse sorted by the extracted values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}.
+     * @throws IllegalArgumentException if {@code sortKeyExtractor} is {@code null}
      * @see #reverseSorted(Comparator)
      * @see #sortedBy(Function)
      * @see Stream#reverseSortedBy(Function)
@@ -4462,15 +4382,18 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream of indexed entries from this EntryStream.
-     * Each element in the stream is an Indexed object containing the index and the entry.
+     * Pairs each entry with its zero-based index in the current pipeline.
      *
      * <p>This is an intermediate operation that preserves the order of elements.
-     * The index starts from 0 and increments by 1 for each element.
+     * The index starts at 0 and increments in the order source reads succeed.
+     * A nested read that completes first receives the earlier index.
+     * A failed source read does not consume a position. Use {@code longIndex()} for
+     * positions beyond {@link Integer#MAX_VALUE}. Requesting an element beyond index
+     * {@link Long#MAX_VALUE} throws {@link ArithmeticException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .indexed()
      *     .forEach(indexed -> System.out.println(
      *         "Entry at index " + indexed.index() + ": " +
@@ -4480,7 +4403,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a Stream of Indexed objects containing the index and the entry
+     * @return a stream of the indexed entries
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#indexed()
      */
@@ -4494,8 +4417,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of the distinct elements of this EntryStream.
-     * This is a stateful intermediate operation.
+     * Returns a stream containing only the first occurrence of each distinct entry.
      *
      * <p>Entries are compared for equality using their {@code equals} method.
      * For {@code Map.Entry}, this means entries are equal if both their keys and values are equal.
@@ -4517,7 +4439,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; retains the distinct entries seen so far in memory.
      *
-     * @return a new EntryStream with distinct elements
+     * @return a stream of distinct entries
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#distinct()
      */
@@ -4555,7 +4477,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Keep the first entry when equal entries are found
-     * EntryStream.of(entries)
+     * EntryStream.of("a", 1, "a", 1, "b", 2)
      *     .distinct((first, duplicate) -> first)
      *     .toList();
      * }</pre>
@@ -4565,7 +4487,7 @@ public final class EntryStream<K, V> extends
      * @param mergeFunction the function to merge duplicate elements
      * @return a new EntryStream with distinct elements
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}
      * @see Stream#distinct(BinaryOperator)
      */
     @ParallelSupported
@@ -4685,7 +4607,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Keep entries with distinct key lengths
-     * EntryStream<String, Integer> stream = EntryStream.of(map);
+     * EntryStream<String, Integer> stream = EntryStream.of("a", 1, "b", 2, "cc", 3);
      * stream.distinctBy(e -> e.getKey().length())
      *       .toList();   // keeps first entry for each unique key length
      * }</pre>
@@ -4695,7 +4617,7 @@ public final class EntryStream<K, V> extends
      * @param keyMapper the function to extract the key for comparison
      * @return a new EntryStream with distinct elements based on the extracted keys
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see Stream#distinctBy(Function)
      */
     @ParallelSupported
@@ -4733,7 +4655,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Keep entries with distinct keys, preferring higher values
-     * EntryStream<String, Integer> stream = EntryStream.of(map);
+     * EntryStream<String, Integer> stream = EntryStream.of("a", 1, "b", 2, "a", 3);
      * stream.distinctBy(Map.Entry::getKey,
      *                   (e1, e2) -> e1.getValue() > e2.getValue() ? e1 : e2)
      *       .toList();
@@ -4762,11 +4684,12 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream with the elements rotated by the specified distance; a distance of {@code 0} returns
-     * this EntryStream itself. Positive values rotate the elements to the right, while negative values rotate them to the left.
+     * Rotates the entries by {@code distance} positions.
+     * Positive distances move entries from the end to the beginning. Negative distances
+     * move them from the beginning to the end. A distance of zero returns this stream.
      *
-     * <p>This stateful intermediate operation materializes the upstream before rotating and emitting
-     * results; materialization may be deferred until the first traversal.</p>
+     * <p>This operation may buffer the entire input before emitting the first entry.
+     * A known repetition of one entry can be reordered by position without storing every copy.</p>
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -4781,9 +4704,10 @@ public final class EntryStream<K, V> extends
      *     .toList();   // returns [("c", 3), ("d", 4), ("a", 1), ("b", 2)]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p>{@link IntermediateOp Intermediate} and {@link SequentialOnly sequential}. The
+     * {@link TerminalOpTriggered first traversal} may trigger buffering of all entries.</p>
      *
-     * @param distance the distance to rotate the elements
+     * @param distance the number of positions to rotate, positive to the right and negative to the left
      * @return a new EntryStream with the elements rotated by the specified distance, or this EntryStream itself if
      *         {@code distance} is {@code 0}
      * @throws IllegalStateException if the stream is already closed
@@ -4801,7 +4725,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with the elements shuffled randomly.
+     * Returns a stream of the entries in random order.
+     * This operation may buffer the entire input before emitting the first entry.
      *
      * <p>This stateful intermediate operation materializes the upstream before shuffling and emitting
      * results; materialization may be deferred until the first traversal.</p>
@@ -4811,14 +4736,14 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Shuffle entries randomly
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .shuffled()
      *     .toList();   // returns entries in random order
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
-     * @return a new EntryStream with the elements shuffled
+     * @return a stream of the shuffled entries
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#shuffled()
      */
@@ -4833,7 +4758,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with the elements shuffled using the specified random.
+     * Returns a stream of the entries in random order using {@code random}.
+     * This operation may buffer the entire input before emitting the first entry.
      *
      * <p>This stateful intermediate operation materializes the upstream before shuffling and emitting
      * results; materialization may be deferred until the first traversal.</p>
@@ -4844,15 +4770,15 @@ public final class EntryStream<K, V> extends
      * <pre>{@code
      * // Shuffle entries with a specific seed for reproducible results
      * Random rnd = new Random(42);
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .shuffled(rnd)
      *     .toList();   // returns entries in a deterministic random order
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
-     * @param random the random to shuffle the elements
-     * @return a new EntryStream with the elements shuffled using the specified random
+     * @param random the source of randomness for the shuffle
+     * @return a stream of the shuffled entries
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code random} is {@code null}
      * @see Stream#shuffled(Random)
@@ -4869,10 +4795,10 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with the elements in reverse order.
+     * Returns the entries in reverse encounter order.
      *
-     * <p>This stateful intermediate operation materializes the upstream before reversing and emitting
-     * results; materialization may be deferred until the first traversal.</p>
+     * <p>This operation may buffer the entire input before emitting the first entry.
+     * A known repetition of one entry can be reordered by position without storing every copy.</p>
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -4887,7 +4813,8 @@ public final class EntryStream<K, V> extends
      *     .toList();   // returns [("c", 3), ("b", 2), ("a", 1)]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p>{@link IntermediateOp Intermediate} and {@link SequentialOnly sequential}. The
+     * {@link TerminalOpTriggered first traversal} may trigger buffering of all entries.</p>
      *
      * @return a new EntryStream with the elements reversed
      * @throws IllegalStateException if the stream is already closed
@@ -4904,22 +4831,23 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with the elements cycled.
-     * A non-empty source repeats indefinitely; an empty source remains empty.
+     * Repeats the entries of this stream indefinitely. An empty stream remains empty.
      *
-     * <p>This method only runs sequentially, even in parallel streams.
-     * All elements are stored in memory after the first iteration.
+     * <p>Cycling runs sequentially. An iterator source retains entries for replay during its
+     * first pass. A direct {@code cycled().limit(n).count()} reads at most one pass without
+     * building a replay cache.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Create an infinite stream of cycling entries
-     * EntryStream.of(smallMap)
+     * EntryStream.of("a", 1, "b", 2)
      *     .cycled()
      *     .limit(10)
-     *     .toList();   // returns 10 entries if smallMap is non-empty, cycling through its entries
+     *     .toList();   // returns 10 entries, alternating between a=1 and b=2
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link SequentialOnly Sequential} traversal can retain the entire source.
      *
      * @return a new EntryStream with the elements cycled
      * @throws IllegalStateException if the stream is already closed
@@ -4935,11 +4863,13 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with the elements cycled a specified number of times.
+     * Repeats the entries of this stream for {@code rounds} rounds.
+     * Zero rounds produce an empty stream without reading the source.
      *
-     * <p>This method only runs sequentially, even in parallel streams.
-     * For more than one round the elements are retained in memory during the first pass so that they can be replayed;
-     * zero rounds read no elements and one round passes the elements through without retaining them.
+     * <p>Cycling runs sequentially. Zero rounds read no entries and one round passes the entries
+     * through. For additional rounds, iterator sources cache entries on the first pass.
+     * A direct {@code count()} or {@code skip(n).count()} needs no replay cache and throws
+     * {@link ArithmeticException} if the remaining count exceeds {@link Long#MAX_VALUE}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4954,7 +4884,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; retains elements for replay when more than one round is requested.
      *
-     * @param rounds the number of rounds to cycle the elements
+     * @param rounds the number of rounds, which must be nonnegative
      * @return a new EntryStream with the elements cycled the specified number of times; may be this stream itself (for
      *         example when {@code rounds} is {@code 1})
      * @throws IllegalStateException if the stream is already closed
@@ -4992,8 +4922,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Prepends the specified map to the current EntryStream.
-     * If the map is {@code null} or empty, this stream itself is returned.
+     * Returns a stream with the entries from {@code map} before the entries of this stream.
+     * A {@code null} or empty input contributes no entries.
      *
      * <p>This stage pulls elements sequentially even on a parallel stream, while keeping the stream's parallel
      * settings for subsequent stages.
@@ -5031,7 +4961,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Prepends the specified stream to the current EntryStream.
+     * Returns a stream with the entries from {@code stream} before the entries of this stream.
+     * A {@code null} input contributes no entries.
      *
      * <p>This stage pulls elements sequentially even on a parallel stream, while keeping the stream's parallel
      * settings for subsequent stages.
@@ -5068,8 +4999,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Prepends the specified optional entry to the current EntryStream.
-     * If the optional entry is empty, the original stream is returned.
+     * Returns a stream with the entries from {@code optional} before the entries of this stream.
+     * An empty optional contributes no entries.
      *
      * <p>This stage pulls elements sequentially even on a parallel stream, while keeping the stream's parallel
      * settings for subsequent stages.
@@ -5087,7 +5018,7 @@ public final class EntryStream<K, V> extends
      * @param optional the optional entry to prepend to the stream
      * @return a new EntryStream with the optional entry prepended
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code optional} is {@code null}.
+     * @throws IllegalArgumentException if {@code optional} is {@code null}
      * @see #prepend(Map)
      */
     @SequentialOnly
@@ -5106,8 +5037,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Appends the specified map to the current EntryStream.
-     * If the map is {@code null} or empty, this stream itself is returned.
+     * Returns a stream with the entries from {@code map} after the entries of this stream.
+     * A {@code null} or empty input contributes no entries.
      *
      * <p>This stage pulls elements sequentially even on a parallel stream, while keeping the stream's parallel
      * settings for subsequent stages.
@@ -5145,7 +5076,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Appends the specified stream to the current EntryStream.
+     * Returns a stream with the entries from {@code stream} after the entries of this stream.
+     * A {@code null} input contributes no entries.
      *
      * <p>This stage pulls elements sequentially even on a parallel stream, while keeping the stream's parallel
      * settings for subsequent stages.
@@ -5182,8 +5114,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Appends the specified optional entry to the current EntryStream.
-     * If the optional entry is empty, the original stream is returned.
+     * Returns a stream with the entries from {@code optional} after the entries of this stream.
+     * An empty optional contributes no entries.
      *
      * <p>This stage pulls elements sequentially even on a parallel stream, while keeping the stream's parallel
      * settings for subsequent stages.
@@ -5201,7 +5133,7 @@ public final class EntryStream<K, V> extends
      * @param optional the optional entry to append to the stream
      * @return a new EntryStream with the optional entry appended
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code optional} is {@code null}.
+     * @throws IllegalArgumentException if {@code optional} is {@code null}
      * @see #append(Map)
      */
     @SequentialOnly
@@ -5267,8 +5199,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a stream consisting of this stream's entries when it is non-empty, or the entries from the
-     * stream provided by the supplier when this stream is empty.
+     * Returns the entries of this stream if it is nonempty. Otherwise, traversal
+     * calls {@code supplier} and reads the entries of the supplied stream.
+     * A {@code null} result is treated as an empty stream.
      *
      * <p>This stage pulls elements sequentially even on a parallel stream, while keeping the stream's parallel
      * settings for subsequent stages.
@@ -5294,7 +5227,7 @@ public final class EntryStream<K, V> extends
      * @param supplier the supplier providing the EntryStream to use if the current stream is empty
      * @return a stream containing this stream's entries if non-empty, otherwise the supplier's stream entries
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}
      * @see Stream#appendIfEmpty(Supplier)
      */
     @SequentialOnly
@@ -5318,15 +5251,14 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Executes the specified action if the stream is empty.
+     * Calls {@code action} when traversal first determines that the stream is empty.
      *
      * <p>This method only runs sequentially, even in parallel streams.
-     * The action runs when traversal first observes an empty source, including manual iterator use.
      * A downstream operation that never checks the source, such as {@code limit(0)}, can bypass it.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("a", 10, "b", 20)
      *     .filter(e -> e.getValue() > 100)
      *     .ifEmpty(() -> System.out.println("No entries with value > 100"))
      *     .toList();
@@ -5337,7 +5269,7 @@ public final class EntryStream<K, V> extends
      * @param action the action to execute if the stream is empty
      * @return a new EntryStream with the action registered to execute if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      * @see Stream#ifEmpty(Runnable)
      */
     @SequentialOnly
@@ -5352,7 +5284,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Skips the first <i>n</i> elements of this EntryStream.
+     * Returns a stream that skips the first {@code n} entries.
+     * If there are fewer than {@code n} entries, the result is empty.
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -5365,9 +5298,8 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param n the number of elements to skip
-     * @return a new EntryStream with the first <i>n</i> elements skipped; may be this stream itself (for example when
-     *         {@code n} is {@code 0})
+     * @param n the number of entries to skip, which must be nonnegative
+     * @return a stream of the remaining entries
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see Stream#skip(long)
@@ -5383,7 +5315,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Skips the first <i>n</i> elements of this EntryStream and applies the specified consumer to each skipped element.
+     * Returns a stream that skips the first {@code n} entries.
+     * Calls {@code onSkip} for each skipped entry.
+     * If there are fewer than {@code n} entries, the result is empty.
      *
      * <p>This method only runs sequentially, even in parallel streams: the skip stage takes the entries one at a time
      * in the order it receives them, invokes {@code onSkip} for the first <i>n</i> of them one at a time, and does not
@@ -5402,10 +5336,9 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param n the number of elements to skip
-     * @param onSkip the consumer to apply to each skipped element
-     * @return a new EntryStream with the first <i>n</i> elements skipped; may be this stream itself (for example when
-     *         {@code n} is {@code 0})
+     * @param n the number of entries to skip, which must be nonnegative
+     * @param onSkip the action for each skipped entry
+     * @return a stream of the remaining entries
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative, or if {@code onSkip} is {@code null}.
      * @see #skip(long)
@@ -5424,7 +5357,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Limits the number of elements in this EntryStream to the specified maximum size.
+     * Returns a stream containing at most the first {@code maxSize} entries.
+     * A limit of zero produces an empty stream.
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -5437,8 +5371,8 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param maxSize the maximum number of elements to include in the stream
-     * @return a new EntryStream with at most <i>maxSize</i> elements
+     * @param maxSize the maximum number of entries to retain, which must be nonnegative
+     * @return a stream of at most {@code maxSize} entries
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code maxSize} is negative.
      * @see Stream#limit(long)
@@ -5454,9 +5388,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a new EntryStream with entries selected at regular intervals.
-     * The step parameter determines the interval between entries in the resulting stream.
-     * For example, a step of 2 will include every second entry from the original stream.
+     * Returns a stream containing the entries at zero-based positions
+     * {@code 0}, {@code step}, {@code 2 * step}, and so on.
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -5469,11 +5402,10 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential} (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param step the interval between elements to include in the resulting stream
-     * @return a new EntryStream consisting of every 'step'th entry of this stream; may be this stream itself (for example
-     *         when {@code step} is {@code 1})
+     * @param step the positive interval between successive positions
+     * @return a stream of the selected entries, which may be this stream if {@code step} is one
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code step} is not positive.
+     * @throws IllegalArgumentException if {@code step} is not positive
      * @see Stream#step(long)
      */
     @SequentialOnly
@@ -5487,21 +5419,20 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Limits the rate at which elements are processed in this EntryStream.
-     * The rateLimiter parameter controls the rate of processing.
+     * Limits the rate at which entries are pulled from this stream using {@code rateLimiter}.
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * RateLimiter rateLimiter = RateLimiter.create(2.0);   // 2 permits per second
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .rateLimited(rateLimiter)
-     *     .forEach((k, v) -> processEntry(k, v));   // targets an average of 2 entries per second; stored permits can allow bursts
+     *     .forEach((k, v) -> System.out.println(k + "=" + v));   // targets an average of 2 entries per second; stored permits can allow bursts
      * }</pre>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every entry?</th><th>Drops entries?</th><th>Typical use</th></tr>
      *   <tr>
@@ -5529,10 +5460,10 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential} (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param rateLimiter the RateLimiter to control the rate of processing
+     * @param rateLimiter the rate limiter that controls access to the source
      * @return a new EntryStream with rate-limited processing
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code rateLimiter} is {@code null}.
+     * @throws IllegalArgumentException if {@code rateLimiter} is {@code null}
      * @see #delay(Duration)
      * @see #debounce(Duration)
      * @see Stream#rateLimited(RateLimiter)
@@ -5548,8 +5479,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Delays each element in this EntryStream by the given duration except for the first element.
-     * A zero delay returns this EntryStream itself; a negative one is rejected.
+     * Delays each entry after the first by the specified duration.
+     * The first entry is available without an added delay.
      *
      * <p>This method only runs sequentially, even in parallel streams.
      *
@@ -5562,7 +5493,7 @@ public final class EntryStream<K, V> extends
      * }</pre>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every entry?</th><th>Drops entries?</th><th>Typical use</th></tr>
      *   <tr>
@@ -5590,7 +5521,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential} (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param duration the duration to delay each element; must not be {@code null} or negative
+     * @param duration the nonnegative delay between entries
      * @return a new EntryStream with delayed processing, or this EntryStream itself if the delay is zero
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code duration} is {@code null} or negative; the stream is closed before the
@@ -5606,9 +5537,13 @@ public final class EntryStream<K, V> extends
         _stream.assertNotClosed();
         checkArgNotNull(duration, cs.duration);
 
-        // BaseStream.delay(0) returns the underlying stream unchanged; wrap(..) preserves this instance and _map. A negative
-        // duration is rejected there, which closes the underlying stream and so this one (round 12, D6).
-        return wrap(_stream.delay(duration));
+        if (duration.toMillis() == 0) {
+            return this;
+        }
+
+        // A negative delay closes the delegate before it throws. Release the map even when no new stage is returned.
+        _map = null;
+        return of(_stream.delay(duration));
     }
 
     /**
@@ -5637,14 +5572,15 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Collapse rapid bursts: keep the latest entry and emit it when iteration observes a 300ms quiet gap.
-     * EntryStream.of(updates)
+     * Map<String, Integer> cache = new HashMap<>();
+     * // Keep the latest entry and emit it when iteration observes a 300ms quiet gap.
+     * EntryStream.of("a", 1, "a", 2)
      *     .debounce(Duration.ofMillis(300))
      *     .forEach((key, value) -> cache.put(key, value));
      * }</pre>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every entry?</th><th>Drops entries?</th><th>Typical use</th></tr>
      *   <tr>
@@ -5693,24 +5629,24 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs the provided action on the entries pulled by downstream/terminal operation.
-     * Mostly, it's used for debugging.
-     * This is an intermediate operation.
+     * Applies {@code action} to each entry as downstream operations pull entries.
+     * A short-circuiting operation may consume only part of the stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .peek(e -> System.out.println("Processing: " + e))
      *     .filter(e -> e.getValue() > 0)
      *     .toList();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param action the action to be performed on the entries pulled by downstream/terminal operation
      * @return a new EntryStream consisting of the elements of this stream with the provided action applied to each element
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      * @see #onEach(BiConsumer)
      * @see #onEach(Consumer)
      * @see Stream#onEach(Consumer)
@@ -5727,24 +5663,25 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs the provided action on the entries pulled by downstream/terminal operation.
-     * Mostly, it's used for debugging.
-     * This is an intermediate operation.
+     * Applies {@code action} to the key and value of each entry as downstream operations pull entries.
+     * A short-circuiting operation may consume only part of the stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .peek((k, v) -> System.out.println("Processing: " + k + "=" + v))
      *     .filter(e -> e.getValue() > 0)
      *     .toList();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param action the action to be performed on the entries pulled by downstream/terminal operation
      * @return a new EntryStream consisting of the elements of this stream with the provided action applied to each element
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #onEach(Consumer)
      * @see #onEach(BiConsumer)
      * @see Stream#onEach(Consumer)
@@ -5760,23 +5697,24 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs the provided action on the entries pulled by downstream/terminal operation.
-     * This is an intermediate operation.
+     * Applies {@code action} to each entry as downstream operations pull entries.
+     * A short-circuiting operation may consume only part of the stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .onEach(e -> System.out.println("Processing: " + e))
      *     .filter(e -> e.getValue() > 0)
      *     .toList();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param action the action to be performed on the entries pulled by downstream/terminal operation
      * @return a new EntryStream consisting of the elements of this stream with the provided action applied to each element
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      * @see #peek(BiConsumer)
      * @see #peek(Consumer)
      * @see Stream#peek(Consumer)
@@ -5793,23 +5731,25 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs the provided action on the entries pulled by downstream/terminal operation.
-     * This is an intermediate operation.
+     * Applies {@code action} to the key and value of each entry as downstream operations pull entries.
+     * A short-circuiting operation may consume only part of the stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .onEach((k, v) -> System.out.println("Processing: " + k + "=" + v))
      *     .filter(e -> e.getValue() > 0)
      *     .toList();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily.
+     * {@link ParallelSupported Parallel} workers may read ahead and buffer results in a bounded queue.
      *
      * @param action the action to be performed on the entries pulled by downstream/terminal operation
      * @return a new EntryStream consisting of the elements of this stream with the provided action applied to each element
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @see #peek(Consumer)
      * @see #peek(BiConsumer)
      * @see Stream#peek(Consumer)
@@ -5825,32 +5765,31 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs the provided action on each entry of the EntryStream.
-     * This is a terminal operation that consumes all entries in the stream.
+     * Applies {@code action} to each entry.
      *
-     * <p>The action is performed on Map.Entry objects. For actions on separate key-value pairs,
-     * use {@link #forEach(Throwables.BiConsumer)}.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .forEach(entry -> System.out.println(entry.getKey() + " = " + entry.getValue()));
      *
      * // With exception handling
-     * EntryStream.of(map)
-     *     .forEach(entry -> processEntry(entry));   // invokes processEntry, which may throw a checked exception
+     * EntryStream.of("aa", 12, "b", 7)
+     *     .forEach(entry -> {
+     *         if (entry.getValue() < 0) {
+     *             throw new IOException("Negative value");
+     *         }
+     *     });
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the action
-     * @param action the action to be performed for each entry
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on each entry
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
      * @throws E if the action throws an exception
      * @see #forEach(Throwables.BiConsumer)
      * @see Stream#forEach(Throwables.Consumer)
@@ -5867,32 +5806,28 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs the provided action on each key-value pair of the EntryStream.
-     * This is a terminal operation that consumes all entries in the stream.
+     * Applies {@code action} to the key and value of each entry separately.
      *
-     * <p>Unlike {@link #forEach(Throwables.Consumer)}, this method provides the key and value
-     * as separate parameters to the action, which can be more convenient.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("aa", 12, "b", 7)
      *     .forEach((key, value) -> System.out.println(key + " = " + value));
      *
-     * // Process key-value pairs
-     * EntryStream.of(userScores)
-     *     .forEach((userId, score) -> updateUserScore(userId, score));
+     * Map<String, Integer> totals = new HashMap<>();
+     * EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
+     *     .forEach((userId, score) -> totals.merge(userId, score, Integer::sum));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the action
-     * @param action the action to be performed for each key-value pair
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the key and value of each entry separately
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @throws E if the action throws an exception
      * @see #forEach(Throwables.Consumer)
      * @see Stream#forEach(Throwables.Consumer)
@@ -5909,15 +5844,14 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs the provided action on each entry of the EntryStream along with its index.
-     * This is a terminal operation that consumes all entries in the stream.
+     * Applies {@code action} to the index and value of each entry.
+     * On a sequential stream, the zero-based index is the position in the current pipeline.
+     * On a parallel stream, workers share an invocation counter. Use {@link #indexed()}
+     * before processing if each entry must retain its pipeline position.
+     * An index above {@link Integer#MAX_VALUE} causes an {@link ArithmeticException}.
      *
-     * <p>The index starts from 0 and increments for each entry processed. This is useful
-     * when you need to track the position of entries during processing.
-     *
-     * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
-     * For parallel stream pipelines, this operation does not guarantee to respect the encounter
-     * order of the stream, as doing so would sacrifice the benefit of parallelism.
+     * <p>Parallel workers can invoke the action concurrently and in any order.
+     * The action must coordinate access to any shared mutable state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5932,11 +5866,11 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the action
-     * @param action the action to be performed for each entry with its index
+     * @param <E> the type of exception the action may throw
+     * @param action the action to perform on the index and value of each entry
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
-     * @throws ArithmeticException if the element index exceeds {@code Integer.MAX_VALUE}
+     * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws ArithmeticException if the index exceeds {@code Integer.MAX_VALUE}
      * @throws E if the action throws an exception
      * @see Stream#forEachIndexed(Throwables.IntObjConsumer)
      */
@@ -5961,12 +5895,12 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with minimum key length
-     * Optional<Map.Entry<String, Integer>> min = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> min = EntryStream.of("aa", 12, "b", 7)
      *     .min((e1, e2) -> Integer.compare(e1.getKey().length(), e2.getKey().length()));
      *
-     * // Using a custom comparator for complex comparison
-     * Optional<Map.Entry<String, Person>> youngest = EntryStream.of(personMap)
-     *     .min((e1, e2) -> Integer.compare(e1.getValue().getAge(), e2.getValue().getAge()));
+     * record Person(int age) {}
+     * Optional<Map.Entry<String, Person>> youngest = EntryStream.of("Alice", new Person(25), "Bob", new Person(30))
+     *     .min((e1, e2) -> Integer.compare(e1.getValue().age(), e2.getValue().age()));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
@@ -5974,7 +5908,7 @@ public final class EntryStream<K, V> extends
      * @param comparator the comparator to compare the entries
      * @return an {@code Optional} containing the minimum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code comparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} is {@code null}
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #minByKey(Comparator)
      * @see #minByValue(Comparator)
@@ -6001,11 +5935,11 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with minimum key (natural ordering)
-     * Optional<Map.Entry<String, Integer>> min = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> min = EntryStream.of("aa", 12, "b", 7)
      *     .minByKey(Comparator.naturalOrder());
      *
      * // Find entry with minimum key by length
-     * Optional<Map.Entry<String, Integer>> shortest = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> shortest = EntryStream.of("aa", 12, "b", 7)
      *     .minByKey(Comparator.comparingInt(String::length));
      * }</pre>
      *
@@ -6014,7 +5948,7 @@ public final class EntryStream<K, V> extends
      * @param keyComparator the comparator to compare the keys
      * @return an {@code Optional} containing the minimum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyComparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyComparator} is {@code null}
      * @throws NullPointerException if the selected entry is {@code null} (even when it is the only entry), or if any
      *         entry compared is {@code null}: the key comparator reads the key of every entry, {@code null} ones
      *         included, even when that entry is not the result
@@ -6042,12 +5976,12 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with minimum value
-     * Optional<Map.Entry<String, Integer>> min = EntryStream.of(scores)
+     * Optional<Map.Entry<String, Integer>> min = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .minByValue(Comparator.naturalOrder());
      *
-     * // Find person entry with minimum age
-     * Optional<Map.Entry<String, Person>> youngest = EntryStream.of(persons)
-     *     .minByValue(Comparator.comparingInt(Person::getAge));
+     * record Person(int age) {}
+     * Optional<Map.Entry<String, Person>> youngest = EntryStream.of("Alice", new Person(25), "Bob", new Person(30))
+     *     .minByValue(Comparator.comparingInt(Person::age));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
@@ -6055,7 +5989,7 @@ public final class EntryStream<K, V> extends
      * @param valueComparator the comparator to compare the values
      * @return an {@code Optional} containing the minimum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueComparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueComparator} is {@code null}
      * @throws NullPointerException if the selected entry is {@code null} (even when it is the only entry), or if any
      *         entry compared is {@code null}: the value comparator reads the value of every entry, {@code null} ones
      *         included, even when that entry is not the result
@@ -6081,16 +6015,18 @@ public final class EntryStream<K, V> extends
      *
      * <p>Entries whose extracted sort key is {@code null} are considered bigger than entries with a
      * {@code non-null} sort key. An entry with a null sort key is selected only when all extracted keys are null.
+     * In a sequential stream a single entry requires no key extraction. With two or more entries, the
+     * mapper runs once per entry, including null entries. Parallel comparisons may extract a key repeatedly.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with minimum total (key length + value)
-     * Optional<Map.Entry<String, Integer>> min = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> min = EntryStream.of("aa", 12, "b", 7)
      *     .minBy(entry -> entry.getKey().length() + entry.getValue());
      *
-     * // Find entry with earliest date
-     * Optional<Map.Entry<String, Event>> earliest = EntryStream.of(events)
-     *     .minBy(entry -> entry.getValue().getDate());
+     * record Event(long timestamp) {}
+     * Optional<Map.Entry<String, Event>> earliest = EntryStream.of("start", new Event(100), "end", new Event(200))
+     *     .minBy(entry -> entry.getValue().timestamp());
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
@@ -6098,9 +6034,8 @@ public final class EntryStream<K, V> extends
      * @param keyMapper the function to extract the comparable sort key from each entry
      * @return an {@code Optional} containing the minimum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
-     * @throws NullPointerException if the selected entry is {@code null}, or if {@code keyMapper} rejects a {@code null} entry:
-     *         it is applied to every entry, {@code null} ones included, even when that entry is not the minimum
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
+     * @throws NullPointerException if the selected entry is {@code null}, or if {@code keyMapper} rejects a {@code null} entry
      * @see #min(Comparator)
      * @see Stream#minBy(Function)
      */
@@ -6126,12 +6061,12 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with maximum key length
-     * Optional<Map.Entry<String, Integer>> max = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> max = EntryStream.of("aa", 12, "b", 7)
      *     .max((e1, e2) -> Integer.compare(e1.getKey().length(), e2.getKey().length()));
      *
-     * // Using a custom comparator for complex comparison
-     * Optional<Map.Entry<String, Person>> oldest = EntryStream.of(personMap)
-     *     .max((e1, e2) -> Integer.compare(e1.getValue().getAge(), e2.getValue().getAge()));
+     * record Person(int age) {}
+     * Optional<Map.Entry<String, Person>> oldest = EntryStream.of("Alice", new Person(25), "Bob", new Person(30))
+     *     .max((e1, e2) -> Integer.compare(e1.getValue().age(), e2.getValue().age()));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
@@ -6139,7 +6074,7 @@ public final class EntryStream<K, V> extends
      * @param comparator the comparator to compare the entries
      * @return an {@code Optional} containing the maximum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code comparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} is {@code null}
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #maxByKey(Comparator)
      * @see #maxByValue(Comparator)
@@ -6166,11 +6101,11 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with maximum key (natural ordering)
-     * Optional<Map.Entry<String, Integer>> max = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> max = EntryStream.of("aa", 12, "b", 7)
      *     .maxByKey(Comparator.naturalOrder());
      *
      * // Find entry with longest key
-     * Optional<Map.Entry<String, Integer>> longest = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> longest = EntryStream.of("aa", 12, "b", 7)
      *     .maxByKey(Comparator.comparingInt(String::length));
      * }</pre>
      *
@@ -6179,7 +6114,7 @@ public final class EntryStream<K, V> extends
      * @param keyComparator the comparator to compare the keys
      * @return an {@code Optional} containing the maximum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyComparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyComparator} is {@code null}
      * @throws NullPointerException if the selected entry is {@code null} (even when it is the only entry), or if any
      *         entry compared is {@code null}: the key comparator reads the key of every entry, {@code null} ones
      *         included, even when that entry is not the result
@@ -6207,12 +6142,12 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with maximum value
-     * Optional<Map.Entry<String, Integer>> max = EntryStream.of(scores)
+     * Optional<Map.Entry<String, Integer>> max = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .maxByValue(Comparator.naturalOrder());
      *
-     * // Find person entry with maximum age
-     * Optional<Map.Entry<String, Person>> oldest = EntryStream.of(persons)
-     *     .maxByValue(Comparator.comparingInt(Person::getAge));
+     * record Person(int age) {}
+     * Optional<Map.Entry<String, Person>> oldest = EntryStream.of("Alice", new Person(25), "Bob", new Person(30))
+     *     .maxByValue(Comparator.comparingInt(Person::age));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
@@ -6220,7 +6155,7 @@ public final class EntryStream<K, V> extends
      * @param valueComparator the comparator to compare the values
      * @return an {@code Optional} containing the maximum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code valueComparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code valueComparator} is {@code null}
      * @throws NullPointerException if the selected entry is {@code null} (even when it is the only entry), or if any
      *         entry compared is {@code null}: the value comparator reads the value of every entry, {@code null} ones
      *         included, even when that entry is not the result
@@ -6246,16 +6181,18 @@ public final class EntryStream<K, V> extends
      *
      * <p>Entries whose extracted sort key is {@code null} are considered smaller than entries with a
      * {@code non-null} sort key. An entry with a null sort key is selected only when all extracted keys are null.
+     * In a sequential stream a single entry requires no key extraction. With two or more entries, the
+     * mapper runs once per entry, including null entries. Parallel comparisons may extract a key repeatedly.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find entry with maximum total (key length + value)
-     * Optional<Map.Entry<String, Integer>> max = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> max = EntryStream.of("aa", 12, "b", 7)
      *     .maxBy(entry -> entry.getKey().length() + entry.getValue());
      *
-     * // Find entry with latest date
-     * Optional<Map.Entry<String, Event>> latest = EntryStream.of(events)
-     *     .maxBy(entry -> entry.getValue().getDate());
+     * record Event(long timestamp) {}
+     * Optional<Map.Entry<String, Event>> latest = EntryStream.of("start", new Event(100), "end", new Event(200))
+     *     .maxBy(entry -> entry.getValue().timestamp());
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
@@ -6263,9 +6200,8 @@ public final class EntryStream<K, V> extends
      * @param keyMapper the function to extract the comparable sort key from each entry
      * @return an {@code Optional} containing the maximum entry of this EntryStream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
-     * @throws NullPointerException if the selected entry is {@code null}, or if {@code keyMapper} rejects a {@code null} entry:
-     *         it is applied to every entry, {@code null} ones included, even when that entry is not the maximum
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
+     * @throws NullPointerException if the selected entry is {@code null}, or if {@code keyMapper} rejects a {@code null} entry
      * @see #max(Comparator)
      * @see Stream#maxBy(Function)
      */
@@ -6282,30 +6218,30 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Checks if any elements of this EntryStream match the provided predicate.
-     * This is a short-circuiting terminal operation.
+     * Returns whether at least one entry matches {@code predicate}.
+     * An empty stream returns {@code false} without invoking the predicate.
      *
-     * <p>The predicate operates on Map.Entry objects. For predicates on separate key-value pairs,
-     * use {@link #anyMatch(Throwables.BiPredicate)}.
+     * <p>This terminal operation short-circuits on the first matching entry.
+     * Parallel workers may already be testing other entries when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if any entry has a null value
-     * boolean hasNullValue = EntryStream.of(map)
+     * boolean hasNullValue = EntryStream.of("testA", (Integer) null, "b", 20)
      *     .anyMatch(entry -> entry.getValue() == null);
      *
      * // Check if any key starts with "test"
-     * boolean hasTestKey = EntryStream.of(map)
+     * boolean hasTestKey = EntryStream.of("testA", (Integer) null, "b", 20)
      *     .anyMatch(entry -> entry.getKey().startsWith("test"));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate to apply to elements of this stream
-     * @return {@code true} if any elements match the predicate, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return {@code true} if at least one entry matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
      * @see #anyMatch(Throwables.BiPredicate)
      * @see #allMatch(Throwables.Predicate)
@@ -6324,30 +6260,32 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Checks if any elements of this EntryStream match the provided bi-predicate.
-     * This is a short-circuiting terminal operation.
+     * Returns whether at least one entry matches {@code predicate}.
+     * An empty stream returns {@code false} without invoking the predicate.
+     * The predicate receives the key and value as separate arguments.
      *
-     * <p>Unlike {@link #anyMatch(Throwables.Predicate)}, this method provides the key and value
-     * as separate parameters to the predicate, which can be more convenient.
+     * <p>This terminal operation short-circuits on the first matching entry.
+     * Parallel workers may already be testing other entries when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if any score is above 90
-     * boolean hasHighScore = EntryStream.of(studentScores)
+     * boolean hasHighScore = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .anyMatch((student, score) -> score > 90);
      *
      * // Check if any key equals its value
-     * boolean hasEqualKeyValue = EntryStream.of(map)
+     * boolean hasEqualKeyValue = EntryStream.of("a", "a", "b", "c")
      *     .anyMatch((key, value) -> key.equals(value));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the predicate
-     * @param predicate a non-interfering, stateless bi-predicate to apply to key-value pairs of this stream
-     * @return {@code true} if any elements match the predicate, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return {@code true} if at least one entry matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @throws E if the predicate throws an exception
      * @see #anyMatch(Throwables.Predicate)
      * @see Stream#anyMatch(Throwables.Predicate)
@@ -6364,31 +6302,30 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Checks if all elements of this EntryStream match the provided predicate.
-     * This is a short-circuiting terminal operation.
+     * Returns whether every entry matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>Returns {@code true} if all elements match the predicate or if the stream is empty.
-     * The predicate operates on Map.Entry objects. For predicates on separate key-value pairs,
-     * use {@link #allMatch(Throwables.BiPredicate)}.
+     * <p>This terminal operation short-circuits on the first nonmatching entry.
+     * Parallel workers may already be testing other entries when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if all values are positive
-     * boolean allPositive = EntryStream.of(scores)
+     * boolean allPositive = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .allMatch(entry -> entry.getValue() > 0);
      *
      * // Check if all keys are non-empty strings
-     * boolean allNonEmpty = EntryStream.of(map)
+     * boolean allNonEmpty = EntryStream.of("aa", 12, "b", 7)
      *     .allMatch(entry -> !entry.getKey().isEmpty());
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate to apply to elements of this stream
-     * @return {@code true} if all elements match the predicate or this EntryStream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return {@code true} if every entry matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
      * @see #allMatch(Throwables.BiPredicate)
      * @see #anyMatch(Throwables.Predicate)
@@ -6407,31 +6344,32 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Checks if all elements of this EntryStream match the provided bi-predicate.
-     * This is a short-circuiting terminal operation.
+     * Returns whether every entry matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
+     * The predicate receives the key and value as separate arguments.
      *
-     * <p>Returns {@code true} if all elements match the predicate or if the stream is empty.
-     * Unlike {@link #allMatch(Throwables.Predicate)}, this method provides the key and value
-     * as separate parameters to the predicate.
+     * <p>This terminal operation short-circuits on the first nonmatching entry.
+     * Parallel workers may already be testing other entries when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if all scores are passing (>= 60)
-     * boolean allPassing = EntryStream.of(studentScores)
+     * boolean allPassing = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .allMatch((student, score) -> score >= 60);
      *
      * // Check if all keys are shorter than their values
-     * boolean keyShorterThanValue = EntryStream.of(stringMap)
+     * boolean keyShorterThanValue = EntryStream.of("a", "one", "b", "two")
      *     .allMatch((key, value) -> key.length() < value.length());
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the predicate
-     * @param predicate a non-interfering, stateless bi-predicate to apply to key-value pairs of this stream
-     * @return {@code true} if all elements match the predicate or this EntryStream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return {@code true} if every entry matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @throws E if the predicate throws an exception
      * @see #allMatch(Throwables.Predicate)
      * @see Stream#allMatch(Throwables.Predicate)
@@ -6448,31 +6386,30 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Checks if no elements of this EntryStream match the provided predicate.
-     * This is a short-circuiting terminal operation.
+     * Returns whether no entry matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
      *
-     * <p>Returns {@code true} if no elements match the predicate or if the stream is empty.
-     * The predicate operates on Map.Entry objects. For predicates on separate key-value pairs,
-     * use {@link #noneMatch(Throwables.BiPredicate)}.
+     * <p>This terminal operation short-circuits on the first matching entry.
+     * Parallel workers may already be testing other entries when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if no values are negative
-     * boolean noNegatives = EntryStream.of(scores)
+     * boolean noNegatives = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .noneMatch(entry -> entry.getValue() < 0);
      *
      * // Check if no keys contain spaces
-     * boolean noSpaces = EntryStream.of(map)
+     * boolean noSpaces = EntryStream.of("aa", 12, "b", 7)
      *     .noneMatch(entry -> entry.getKey().contains(" "));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the predicate
-     * @param predicate a non-interfering, stateless predicate to apply to elements of this stream
-     * @return {@code true} if no elements match the predicate or this EntryStream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return {@code true} if no entry matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
      * @see #noneMatch(Throwables.BiPredicate)
      * @see #anyMatch(Throwables.Predicate)
@@ -6491,31 +6428,32 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Checks if no elements of this EntryStream match the provided bi-predicate.
-     * This is a short-circuiting terminal operation.
+     * Returns whether no entry matches {@code predicate}.
+     * An empty stream returns {@code true} without invoking the predicate.
+     * The predicate receives the key and value as separate arguments.
      *
-     * <p>Returns {@code true} if no elements match the predicate or if the stream is empty.
-     * Unlike {@link #noneMatch(Throwables.Predicate)}, this method provides the key and value
-     * as separate parameters to the predicate.
+     * <p>This terminal operation short-circuits on the first matching entry.
+     * Parallel workers may already be testing other entries when the result is known.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if no scores are failing (< 60)
-     * boolean noFailures = EntryStream.of(studentScores)
+     * boolean noFailures = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .noneMatch((student, score) -> score < 60);
      *
      * // Check if no key equals its value
-     * boolean noEqualKeyValue = EntryStream.of(map)
+     * boolean noEqualKeyValue = EntryStream.of("a", "x", "b", "y")
      *     .noneMatch((key, value) -> key.equals(value));
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that may be thrown by the predicate
-     * @param predicate a non-interfering, stateless bi-predicate to apply to key-value pairs of this stream
-     * @return {@code true} if no elements match the predicate or this EntryStream is empty, otherwise {@code false}
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return {@code true} if no entry matches, otherwise {@code false}
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @throws NullPointerException if the stream encounters a {@code null} entry while extracting its key and value
      * @throws E if the predicate throws an exception
      * @see #noneMatch(Throwables.Predicate)
      * @see Stream#noneMatch(Throwables.Predicate)
@@ -6542,11 +6480,11 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if between 2 and 5 entries have values over 100
-     * boolean inRange = EntryStream.of(scores)
+     * boolean inRange = EntryStream.of("x", 101, "y", 205, "z", 75)
      *     .hasMatchCountBetween(2, 5, entry -> entry.getValue() > 100);
      *
      * // Check if exactly 3 entries have keys starting with "test"
-     * boolean exactlyThree = EntryStream.of(map)
+     * boolean exactlyThree = EntryStream.of("testA", 1, "testB", 2, "testC", 3)
      *     .hasMatchCountBetween(3, 3, entry -> entry.getKey().startsWith("test"));
      * }</pre>
      *
@@ -6588,11 +6526,11 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Check if between 1 and 3 students have scores over 90
-     * boolean inRange = EntryStream.of(studentScores)
+     * boolean inRange = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .hasMatchCountBetween(1, 3, (student, score) -> score > 90);
      *
      * // Check if at least 5 entries have matching key-value lengths
-     * boolean atLeastFive = EntryStream.of(stringMap)
+     * boolean atLeastFive = EntryStream.of("a", "x", "b", "y", "c", "z", "d", "w", "e", "v")
      *     .hasMatchCountBetween(5, Long.MAX_VALUE, (key, value) -> key.length() == value.length());
      * }</pre>
      *
@@ -6625,13 +6563,12 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the first entry of this stream wrapped in an {@code Optional}, or an empty
-     * {@code Optional} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first entry without processing the rest of the stream, which is then closed.
+     * Returns the first entry, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()}: it returns the first entry delivered by the
-     * current pipeline. Parallel intermediate operations may reorder entries, so the result need
-     * not be the first entry of the original source and may differ between runs.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * entry of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the entries.</p>
      *
      * <p><b>Null entries:</b> a selected {@code null} entry causes a {@link NullPointerException}.
      * An entry whose key or value is {@code null} is permitted.</p>
@@ -6644,7 +6581,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code Optional} containing the first entry of the stream, or an empty {@code Optional} if the stream is empty
+     * @return the first entry, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #first()
@@ -6656,19 +6593,16 @@ public final class EntryStream<K, V> extends
     @SequentialOnly
     @TerminalOp
     public Optional<Map.Entry<K, V>> findFirst() throws IllegalStateException, NullPointerException {
-        assertOpenAndDetachMap();
-
         return first();
     }
 
     /**
-     * Returns the first entry of this stream wrapped in an {@code Optional}, or an empty
-     * {@code Optional} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first entry without processing the rest of the stream, which is then closed.
+     * Returns the first entry, or an empty optional if the stream is empty.
      *
-     * <p>This method is an alias of {@link #first()}: it returns the first entry delivered by the
-     * current pipeline. Parallel intermediate operations may reorder entries, so the result need
-     * not be the first entry of the original source and may differ between runs.</p>
+     * <p>This is an alias for {@link #first()}, even on a parallel stream. It reads the first
+     * entry of the current pipeline. For a parallel search that can return any match,
+     * use {@code findAny(predicate)}.
+     * Parallel stages upstream may already have reordered the entries.</p>
      *
      * <p><b>Null entries:</b> a selected {@code null} entry causes a {@link NullPointerException}.
      * An entry whose key or value is {@code null} is permitted.</p>
@@ -6681,7 +6615,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code Optional} containing the first entry of the stream, or an empty {@code Optional} if the stream is empty
+     * @return the first entry, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #first()
@@ -6693,22 +6627,16 @@ public final class EntryStream<K, V> extends
     @SequentialOnly
     @TerminalOp
     public Optional<Map.Entry<K, V>> findAny() throws IllegalStateException, NullPointerException {
-        assertOpenAndDetachMap();
-
         return first();
     }
 
     /**
-     * Returns the first entry of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code Optional}, or an empty {@code Optional} if no entry matches. This is a
-     * short-circuiting terminal operation: it stops at the first match, and the stream is then closed.
+     * Returns the first matching entry, or an empty optional if no entry matches.
      *
-     * <p>When several entries match, the one at the smallest encounter-order index in the current
-     * pipeline wins, including in parallel. Earlier parallel operations may already have reordered
-     * the source. If that ordering guarantee is not needed,
-     * {@link #findAny(Throwables.Predicate)} may find a match faster in parallel. The predicate operates
-     * on {@code Map.Entry} objects; use {@link #findFirst(Throwables.BiPredicate)} to receive key and
-     * value as separate arguments.</p>
+     * <p>The first match is the one with the lowest index in the current pipeline.
+     * Parallel workers may test later entries before the result is known. Use
+     * {@code findAny(predicate)} when any match will do.
+     * Parallel stages upstream may already have reordered the entries.</p>
      *
      * <p><b>Null entries:</b> a selected {@code null} entry causes a {@link NullPointerException}.
      * An entry whose key or value is {@code null} is permitted.</p>
@@ -6723,11 +6651,11 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each entry of the stream
-     * @return an {@code Optional} containing the first entry that matches the predicate, or an empty {@code Optional} if no entry matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return the first matching entry, or an empty optional if no entry matches
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #findAny(Throwables.Predicate)
@@ -6747,15 +6675,13 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the first entry of this stream that matches the given {@code bi-predicate}, wrapped in an
-     * {@code Optional}, or an empty {@code Optional} if no entry matches. This is a
-     * short-circuiting terminal operation: it stops at the first match, and the stream is then closed.
+     * Returns the first matching entry, or an empty optional if no entry matches.
+     * The predicate receives the key and value as separate arguments.
      *
-     * <p>The bi-predicate receives each entry's key and value as separate arguments, so callers need not
-     * handle {@code Map.Entry} objects. When several entries match, the one at the smallest encounter-order
-     * index in the current pipeline wins, including in parallel. Earlier parallel operations may already
-     * have reordered the source. If that ordering guarantee is not
-     * needed, {@link #findAny(Throwables.BiPredicate)} may find a match faster in parallel.</p>
+     * <p>The first match is the one with the lowest index in the current pipeline.
+     * Parallel workers may test later entries before the result is known. Use
+     * {@code findAny(predicate)} when any match will do.
+     * Parallel stages upstream may already have reordered the entries.</p>
      *
      * <p><b>Null entries:</b> any {@code null} entry evaluated by this overload causes a
      * {@link NullPointerException} before the bi-predicate is invoked, because the key/value adapter
@@ -6773,13 +6699,13 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless bi-predicate to test the key and value of each entry
-     * @return an {@code Optional} containing the first entry that matches the bi-predicate, or an empty {@code Optional} if no entry matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return the first matching entry, or an empty optional if no entry matches
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws NullPointerException if an entry evaluated by the predicate is {@code null}
-     * @throws E if the bi-predicate throws an exception
+     * @throws E if the predicate throws an exception
      * @see #findFirst(Throwables.Predicate)
      * @see #findAny(Throwables.BiPredicate)
      * @see #findLast(Throwables.BiPredicate)
@@ -6797,17 +6723,10 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns any entry of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code Optional}, or an empty {@code Optional} if no entry matches. This is a
-     * short-circuiting terminal operation: it stops as soon as a match is found, and the stream is then closed.
+     * Returns a matching entry, or an empty optional if no entry matches.
      *
-     * <p>In sequential streams this behaves exactly like {@link #findFirst(Throwables.Predicate)}. In parallel
-     * streams there is no ordering guarantee: the matching entry found first by any worker thread is
-     * returned, so the result may differ between runs — which is what can make it faster than
-     * {@link #findFirst(Throwables.Predicate)} in parallel. (Note the contrast with the no-arg
-     * {@link #findAny()}, which is an alias of {@link #first()}.) The predicate operates on
-     * {@code Map.Entry} objects; use {@link #findAny(Throwables.BiPredicate)} to receive key and value
-     * as separate arguments.</p>
+     * <p>A sequential search returns the first match. A parallel search can return any
+     * match, so repeated searches over the same source may give different results.</p>
      *
      * <p><b>Null entries:</b> a selected {@code null} entry causes a {@link NullPointerException}.
      * An entry whose key or value is {@code null} is permitted.</p>
@@ -6822,11 +6741,11 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each entry of the stream
-     * @return an {@code Optional} containing a matching entry, or an empty {@code Optional} if no entry matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return a matching entry, or an empty optional if no entry matches
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #findFirst(Throwables.Predicate)
@@ -6846,17 +6765,11 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns any entry of this stream that matches the given {@code bi-predicate}, wrapped in an
-     * {@code Optional}, or an empty {@code Optional} if no entry matches. This is a
-     * short-circuiting terminal operation: it stops as soon as a match is found, and the stream is then closed.
+     * Returns a matching entry, or an empty optional if no entry matches.
+     * The predicate receives the key and value as separate arguments.
      *
-     * <p>The bi-predicate receives each entry's key and value as separate arguments, so callers need not
-     * handle {@code Map.Entry} objects. In sequential streams this behaves exactly like
-     * {@link #findFirst(Throwables.BiPredicate)}. In parallel streams there is no ordering guarantee: the
-     * matching entry found first by any worker thread is returned, so the result may differ between
-     * runs — which is what can make it faster than {@link #findFirst(Throwables.BiPredicate)} in
-     * parallel. (Note the contrast with the no-arg {@link #findAny()}, which is an alias
-     * of {@link #first()}.)</p>
+     * <p>A sequential search returns the first match. A parallel search can return any
+     * match, so repeated searches over the same source may give different results.</p>
      *
      * <p><b>Null entries:</b> any {@code null} entry evaluated by this overload causes a
      * {@link NullPointerException} before the bi-predicate is invoked, because the key/value adapter
@@ -6874,13 +6787,13 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless bi-predicate to test the key and value of each entry
-     * @return an {@code Optional} containing a matching entry, or an empty {@code Optional} if no entry matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return a matching entry, or an empty optional if no entry matches
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws NullPointerException if an entry evaluated by the predicate is {@code null}
-     * @throws E if the bi-predicate throws an exception
+     * @throws E if the predicate throws an exception
      * @see #findAny(Throwables.Predicate)
      * @see #findFirst(Throwables.BiPredicate)
      * @see #findLast(Throwables.BiPredicate)
@@ -6898,16 +6811,12 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the last entry of this stream that matches the given {@code predicate}, wrapped in an
-     * {@code Optional}, or an empty {@code Optional} if no entry matches. This is a terminal
-     * operation, and the stream is then closed.
+     * Returns the last matching entry, or an empty optional if no entry matches.
      *
-     * <p>Iterator-backed streams must traverse the remaining entries; array-backed streams can
-     * search backward and stop once the last match is established. When several entries match,
-     * the entry at the largest encounter-order index in the current pipeline wins. Parallel
-     * intermediate operations may already have reordered the source. The predicate operates on
-     * {@code Map.Entry} objects; use
-     * {@link #findLast(Throwables.BiPredicate)} to receive key and value as separate arguments.</p>
+     * <p>The last match is the one with the highest index in the current pipeline.
+     * Iterator-backed streams generally traverse the remaining entries. An array-backed
+     * stream can search backwards and stop at the first match it encounters.
+     * Parallel stages upstream may already have reordered the entries.</p>
      *
      * <p><b>Null entries:</b> a selected {@code null} entry causes a {@link NullPointerException}.
      * An entry whose key or value is {@code null} is permitted.</p>
@@ -6922,11 +6831,11 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless predicate to test each entry of the stream
-     * @return an {@code Optional} containing the last entry that matches the predicate, or an empty {@code Optional} if no entry matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test each entry
+     * @return the last matching entry, or an empty optional if no entry matches
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #findFirst(Throwables.Predicate)
@@ -6947,15 +6856,13 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the last entry of this stream that matches the given {@code bi-predicate}, wrapped in an
-     * {@code Optional}, or an empty {@code Optional} if no entry matches. This is a terminal
-     * operation, and the stream is then closed.
+     * Returns the last matching entry, or an empty optional if no entry matches.
+     * The predicate receives the key and value as separate arguments.
      *
-     * <p>The bi-predicate receives each entry's key and value as separate arguments, so callers need not
-     * handle {@code Map.Entry} objects. Iterator-backed streams must traverse the remaining entries;
-     * array-backed streams can search backward and stop once the last match is established.
-     * When several entries match, the entry at the largest encounter-order index in the current
-     * pipeline wins. Parallel intermediate operations may already have reordered the source.</p>
+     * <p>The last match is the one with the highest index in the current pipeline.
+     * Iterator-backed streams generally traverse the remaining entries. An array-backed
+     * stream can search backwards and stop at the first match it encounters.
+     * Parallel stages upstream may already have reordered the entries.</p>
      *
      * <p><b>Null entries:</b> any {@code null} entry evaluated by this overload causes a
      * {@link NullPointerException} before the bi-predicate is invoked, because the key/value adapter
@@ -6973,13 +6880,13 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param <E> the type of exception that the predicate may throw
-     * @param predicate a non-interfering, stateless bi-predicate to test the key and value of each entry
-     * @return an {@code Optional} containing the last entry that matches the bi-predicate, or an empty {@code Optional} if no entry matches
+     * @param <E> the type of exception the predicate may throw
+     * @param predicate a stateless, non-interfering predicate to test the key and value of each entry
+     * @return the last matching entry, or an empty optional if no entry matches
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws NullPointerException if an entry evaluated by the predicate is {@code null}
-     * @throws E if the bi-predicate throws an exception
+     * @throws E if the predicate throws an exception
      * @see #findLast(Throwables.Predicate)
      * @see #findFirst(Throwables.BiPredicate)
      * @see #findAny(Throwables.BiPredicate)
@@ -6998,9 +6905,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the first entry of this stream wrapped in an {@code Optional}, or an empty
-     * {@code Optional} if this stream is empty. This is a short-circuiting terminal operation:
-     * it stops at the first entry without processing the rest of the stream, which is then closed.
+     * Returns the first entry, or an empty optional if the stream is empty.
      *
      * <p>{@link #findFirst()} and {@link #findAny()} are aliases of this method. They return the
      * first entry delivered by the current pipeline; parallel intermediate operations may have
@@ -7017,7 +6922,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code Optional} containing the first entry of the stream, or an empty {@code Optional} if the stream is empty
+     * @return the first entry, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #findFirst()
@@ -7035,10 +6940,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the last entry of this stream wrapped in an {@code Optional}, or an empty {@code Optional}
-     * if this stream is empty. This is a terminal operation: iterator-backed streams traverse the
-     * remaining entries and retain only the latest one, while array-backed streams can access the
-     * last entry directly. The stream is then closed.
+     * Returns the last entry, or an empty optional if the stream is empty.
+     * An iterator source must be traversed to the end. An array source can provide the last entry directly.
      *
      * <p><b>Null entries:</b> a selected {@code null} entry causes a {@link NullPointerException}.
      * An entry whose key or value is {@code null} is permitted.</p>
@@ -7052,7 +6955,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code Optional} containing the last entry of the stream, or an empty {@code Optional} if the stream is empty
+     * @return the last entry, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws NullPointerException if the selected entry is {@code null}
      * @see #first()
@@ -7069,28 +6972,24 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the entry at the specified position in this stream.
-     * This is a terminal operation.
-     *
-     * <p>The position is zero-based, meaning the first entry in the stream has a position of 0,
-     * the second has a position of 1, and so on.
+     * Returns the entry at the zero-based index {@code position}, or an empty optional if the index is beyond the end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Get the third entry (index 2)
-     * Optional<Map.Entry<String, Integer>> third = EntryStream.of(map)
+     * Optional<Map.Entry<String, Integer>> third = EntryStream.of("a", 1, "b", 2, "c", 3)
      *     .elementAt(2);
      *
-     * // Get the 10th highest score
-     * Optional<Map.Entry<String, Integer>> tenth = EntryStream.of(scores)
+     * // Get the second highest score
+     * Optional<Map.Entry<String, Integer>> second = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .sortedByValue(Comparator.reverseOrder())
-     *     .elementAt(9);
+     *     .elementAt(1);
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param position the position of the entry to return (zero-based)
-     * @return an {@code Optional} containing the entry at the specified position, or empty if that position does not exist
+     * @param position the zero-based index of the entry, which must be nonnegative
+     * @return the entry at the zero-based index {@code position}, or an empty optional if the index is beyond the end
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code position} is negative.
      * @throws NullPointerException if the selected entry is {@code null}
@@ -7106,27 +7005,23 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an {@code Optional} containing the only entry of this EntryStream if it contains exactly one entry.
-     * This is a terminal operation.
-     *
-     * <p>If the stream is empty, an empty {@code Optional} is returned.
-     * If the stream contains more than one entry,
-     * a {@link TooManyElementsException} is thrown.
+     * Returns the only entry, or an empty optional if the stream is empty.
+     * Throws {@link TooManyElementsException} if the stream contains more than one entry.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Get the only entry from a single-entry map
-     * Optional<Map.Entry<String, Integer>> only = EntryStream.of(singletonMap).onlyOne();
+     * Optional<Map.Entry<String, Integer>> only = EntryStream.of(Map.of("Alice", 85)).onlyOne();
      *
      * // Get the only matching entry
-     * Optional<Map.Entry<String, Integer>> onlyHigh = EntryStream.of(scores)
+     * Optional<Map.Entry<String, Integer>> onlyHigh = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .filter((k, v) -> v == 100)
      *     .onlyOne();   // throws if multiple entries have value 100
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an {@code Optional} containing the sole entry, or empty if the stream is empty
+     * @return the only entry, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws TooManyElementsException if the EntryStream contains more than one entry
      * @throws NullPointerException if the selected entry is {@code null}
@@ -7142,9 +7037,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * This method always throws {@link UnsupportedOperationException} because computing
-     * percentiles on {@code Map.Entry} objects without an explicit comparator is not
-     * well-defined. Use {@link #percentiles(Comparator)} with an appropriate comparator instead.
+     * Always throws {@link UnsupportedOperationException}. Entries have no natural
+     * order. Use {@link #percentiles(Comparator)} to specify how to compare entries.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7172,40 +7066,35 @@ public final class EntryStream<K, V> extends
     public Optional<Map<Percentage, Map.Entry<K, V>>> percentiles() throws IllegalStateException, UnsupportedOperationException {
         assertOpenAndDetachMap();
 
-        //    final Comparator<Map.Entry<Comparable, Comparable>> cmp = Comparators.<Comparable, Comparable> comparingByKey()
-        //            .thenComparing(Comparators.comparingByValue());
-        //
-        //    return percentiles((Comparator) cmp);
-
         throw closeAndCreateUnsupported("Use percentiles(Comparator) instead.");
     }
 
     /**
      * Calculates the percentiles of the elements in the stream according to the provided comparator.
-     * All elements will be loaded into memory and sorted if not yet.
+     * The stream materializes all entries and sorts them unless they already follow the supplied order.
      * The returned map contains the percentile values as keys and the corresponding elements as values.
      *
-     * <p>This is a terminal operation and can only be processed sequentially.
+     * <p>On a parallel stream, sorting can invoke the comparator concurrently.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Get percentiles of entries sorted by value
      * Optional<Map<Percentage, Map.Entry<String, Integer>>> percentiles =
-     *     EntryStream.of(scores)
+     *     EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *         .percentiles(Map.Entry.comparingByValue());
      *
      * // Get percentiles of entries sorted by key length
-     * Optional<Map<Percentage, Map.Entry<String, Object>>> keyLengthPercentiles =
-     *     EntryStream.of(map)
+     * Optional<Map<Percentage, Map.Entry<String, Integer>>> keyLengthPercentiles =
+     *     EntryStream.of("aa", 12, "b", 7)
      *         .percentiles((e1, e2) -> Integer.compare(e1.getKey().length(), e2.getKey().length()));
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
      * @param comparator the comparator to determine the order of the entries
      * @return an {@code Optional} containing a map of percentiles to entries, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code comparator} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} is {@code null}
      * @see N#percentilesOfSorted(Object[])
      * @see Stream#percentiles(Comparator)
      * @see Comparators#comparingByKey()
@@ -7213,7 +7102,7 @@ public final class EntryStream<K, V> extends
      * @see Comparators#comparingByValue()
      * @see Comparators#comparingByValue(Comparator)
      */
-    @SequentialOnly
+    @ParallelSupported
     @TerminalOp
     public Optional<Map<Percentage, Map.Entry<K, V>>> percentiles(final Comparator<? super Map.Entry<K, V>> comparator)
             throws IllegalStateException, IllegalArgumentException {
@@ -7225,10 +7114,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns the count of entries in this EntryStream.
-     * This is a terminal operation.
+     * Returns the number of entries in this stream.
      *
-     * <p>For a sequential stream created directly from a {@code Map} (such as {@link #of(Map)}, optionally followed by
+     * <p>For a sequential stream created directly from a nonempty {@code Map} (such as {@link #of(Map)}, optionally followed by
      * {@link #onClose(Runnable)}) from which nothing has been read yet, the map's {@code size()} is returned without
      * iterating its entries; the stream is still closed. A map that reports {@code Integer.MAX_VALUE} - the value
      * {@code Map.size()} saturates at - is counted by iterating its entries instead, so the result is exact for a
@@ -7237,17 +7125,17 @@ public final class EntryStream<K, V> extends
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Count total entries
-     * long total = EntryStream.of(map).count();
+     * long total = EntryStream.of("aa", 12, "b", 7).count();
      *
      * // Count entries matching criteria
-     * long highScores = EntryStream.of(scores)
+     * long highScores = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .filter((student, score) -> score > 90)
      *     .count();
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return the number of entries in this EntryStream
+     * @return the number of entries in this stream
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#count()
      */
@@ -7283,16 +7171,18 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an iterator over the entries in this EntryStream.
+     * Returns an iterator over the entries of this stream.
+     * The iterator does not close the stream, even when it reaches the end.
+     * Use try-with-resources to close the stream after traversal.
      *
-     * <p><b>Warning:</b> This method should be used with caution. The stream must be properly closed
-     * after iteration to avoid resource leaks. Consider using terminal operations like
-     * {@link #forEach(Throwables.Consumer)} instead.
+     * <p>Stop using the iterator when the stream closes. An iterator may still return
+     * values after closure, but its underlying resources may already have been released.
+     * See {@link BaseStream#iterator()} for details.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Manual iteration (remember to close!)
-     * try (EntryStream<String, Integer> stream = EntryStream.of(map)) {
+     * try (EntryStream<String, Integer> stream = EntryStream.of("aa", 12, "b", 7)) {
      *     ObjIterator<Map.Entry<String, Integer>> iter = stream.iterator();
      *     while (iter.hasNext()) {
      *         Map.Entry<String, Integer> entry = iter.next();
@@ -7301,20 +7191,13 @@ public final class EntryStream<K, V> extends
      * }
      * }</pre>
      *
-     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
-     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
-     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
-     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
-     *
      * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return an iterator over the entries in this EntryStream
+     * @return an iterator over the entries of this stream
      * @throws IllegalStateException if the stream is already closed
-     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
-     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
-     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
-     *             such as {@link #toList()} when lazy pull semantics are not required. It is intentionally kept
-     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @deprecated This method remains supported with no plans for removal. Manual traversal
+     *             requires explicit closure. Prefer an auto-closing terminal operation such as
+     *             {@link #toList()} when manual traversal is unnecessary.
      * @see #biIterator()
      * @see Stream#iterator()
      */
@@ -7324,24 +7207,27 @@ public final class EntryStream<K, V> extends
     public ObjIterator<Map.Entry<K, V>> iterator() throws IllegalStateException {
         assertOpenAndDetachMap();
 
-        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
-            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
-        }
+        warnIfCloseHandlers();
 
         return _stream.iteratorEx();
     }
 
     /**
-     * Returns a BiIterator over the key-value pairs in this EntryStream.
-     * This provides a convenient way to iterate over keys and values separately.
+     * Returns an iterator over the key-value pairs of this stream.
+     * The iterator does not close the stream, even when it reaches the end.
+     * Use try-with-resources to close the stream after traversal.
      *
-     * <p><b>Warning:</b> This method should be used with caution. The stream must be properly closed
-     * after iteration to avoid resource leaks.
+     * <p>Stop using the iterator when the stream closes. An iterator may still return
+     * values after closure, but its underlying resources may already have been released.
+     * See {@link BaseStream#iterator()} for details.</p>
+     *
+     * <p>Reading a {@code null} entry throws {@link NullPointerException}. A {@code null}
+     * key or value is passed through unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Iterate over key-value pairs using forEachRemaining
-     * try (EntryStream<String, Integer> stream = EntryStream.of(map)) {
+     * try (EntryStream<String, Integer> stream = EntryStream.of("aa", 12, "b", 7)) {
      *     BiIterator<String, Integer> iter = stream.biIterator();
      *     iter.forEachRemaining((key, value) -> {
      *         System.out.println(key + " = " + value);
@@ -7349,7 +7235,7 @@ public final class EntryStream<K, V> extends
      * }
      *
      * // Or iterate using hasNext/next with Pair
-     * try (EntryStream<String, Integer> stream = EntryStream.of(map)) {
+     * try (EntryStream<String, Integer> stream = EntryStream.of("aa", 12, "b", 7)) {
      *     BiIterator<String, Integer> iter = stream.biIterator();
      *     while (iter.hasNext()) {
      *         Pair<String, Integer> pair = iter.next();
@@ -7358,16 +7244,9 @@ public final class EntryStream<K, V> extends
      * }
      * }</pre>
      *
-     * <p>A {@code null} entry makes {@code next()} and {@code forEachRemaining(..)} of the returned iterator throw a
-     * {@link NullPointerException}; an entry whose key or value is {@code null} is delivered as is.</p>
-     *
-     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> As with {@link #iterator()}, closing
-     * this stream may not stop the iteration on the returned iterator; see {@link BaseStream#iterator()} for how an
-     * iterator obtained before {@link #close()} behaves afterwards.</p>
-     *
      * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a BiIterator over the key-value pairs in this EntryStream
+     * @return an iterator over the key-value pairs of this stream
      * @throws IllegalStateException if the stream is already closed
      * @see #iterator()
      */
@@ -7375,9 +7254,7 @@ public final class EntryStream<K, V> extends
     public BiIterator<K, V> biIterator() throws IllegalStateException {
         assertOpenAndDetachMap();
 
-        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
-            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
-        }
+        warnIfCloseHandlers();
 
         return BiIterator.of(_stream.iteratorEx());
     }
@@ -7390,8 +7267,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a list containing all entries of this stream.
-     * This is a terminal operation.
+     * Collects the entries of this stream into a modifiable list.
      *
      * <p>The returned list is mutable and contains {@code Map.Entry} objects.
      * Structural modifications to the list do not affect the original map. If this stream was
@@ -7399,18 +7275,19 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * List<Map.Entry<String, Integer>> entries = EntryStream.of(map).toList();
+     * List<Map.Entry<String, Integer>> entries = EntryStream.of("aa", 12, "b", 7).toList();
      *
      * // Get sorted list of entries
-     * List<Map.Entry<String, Integer>> sorted = EntryStream.of(scores)
+     * List<Map.Entry<String, Integer>> sorted = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .sortedByValue(Comparator.reverseOrder())
      *     .toList();
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; accumulates the result list in memory.
      *
-     * @return a List containing the entries of this stream
-     * @throws IllegalStateException if the stream is already closed
+     * @return a modifiable list containing the entries of this stream
+     * @throws IllegalStateException if the stream is already closed or a direct sequential map source
+     *         contains more than {@code Integer.MAX_VALUE - 8} entries
      * @see #toSet()
      * @see #toMap()
      * @see Stream#toList()
@@ -7425,15 +7302,14 @@ public final class EntryStream<K, V> extends
         _map = null;
 
         if (m != null && !isParallel()) {
-            return _stream.toCollection(() -> new ArrayList<>(m.size()));
+            return _stream.toCollection(() -> new ArrayList<>(Stream.checkedListSize(m.size())));
         }
 
         return _stream.toList();
     }
 
     /**
-     * Returns a set containing all unique entries of this stream.
-     * This is a terminal operation.
+     * Collects the entries of this stream into a modifiable set.
      *
      * <p>The returned set is mutable. Duplicate entries (based on equals/hashCode) are removed.
      * Note that the uniqueness is based on the entire Map.Entry, not just the key.
@@ -7444,17 +7320,17 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Set<Map.Entry<String, Integer>> uniqueEntries = EntryStream.of(map).toSet();
+     * Set<Map.Entry<String, Integer>> uniqueEntries = EntryStream.of("aa", 12, "b", 7).toSet();
      *
      * // Get unique high-scoring entries
-     * Set<Map.Entry<String, Integer>> highScorers = EntryStream.of(scores)
+     * Set<Map.Entry<String, Integer>> highScorers = EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65)
      *     .filter((student, score) -> score > 90)
      *     .toSet();
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; accumulates the result set in memory.
      *
-     * @return a Set containing the unique entries of this stream
+     * @return a modifiable set containing the distinct entries of this stream
      * @throws IllegalStateException if the stream is already closed
      * @see #toList()
      * @see Stream#toSet()
@@ -7469,27 +7345,35 @@ public final class EntryStream<K, V> extends
         _map = null;
 
         if (m != null && !isParallel()) {
-            return _stream.toCollection(() -> N.newHashSet(m.size()));
+            return _stream.toCollection(() -> N.newHashSet(hashSizeHint(m.size())));
         }
 
         return _stream.toSet();
     }
 
+    private static int hashSizeHint(final int size) {
+        // A virtual map can saturate size() and still collapse to few keys or fail on an
+        // early duplicate. Avoid allocating a billion hash slots on the first insertion.
+        return size > Integer.MAX_VALUE - 8 ? 1024 : size;
+    }
+
     /**
-     * Returns a collection containing all entries of this stream.
-     * This is a terminal operation.
+     * Collects the entries of this stream into a collection created by {@code supplier}.
      *
      * <p>The type of collection is determined by the provided supplier.
+     *
+     * <p>The destination is validated before traversal, even for empty input. A validation
+     * failure closes the stream and leaves the destination unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Collect to LinkedHashSet to preserve order
      * LinkedHashSet<Map.Entry<String, Integer>> orderedSet =
-     *     EntryStream.of(map).toCollection(LinkedHashSet::new);
+     *     EntryStream.of("aa", 12, "b", 7).toCollection(LinkedHashSet::new);
      *
      * // Collect to TreeSet with custom comparator
      * TreeSet<Map.Entry<String, Integer>> sorted =
-     *     EntryStream.of(scores).toCollection(
+     *     EntryStream.of("Alice", 85, "Bob", 100, "Claire", 65).toCollection(
      *         () -> new TreeSet<>(Map.Entry.comparingByValue())
      *     );
      * }</pre>
@@ -7497,10 +7381,10 @@ public final class EntryStream<K, V> extends
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; accumulates the result collection in memory.
      *
      * @param <C> the type of the collection
-     * @param supplier the supplier providing the collection
+     * @param supplier a supplier of a fresh empty collection independent of the input
      * @return a collection containing the entries of this stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}; the stream is closed
+     * @throws IllegalArgumentException if the supplier is null or returns a nonempty collection
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked once, before any entry is added,
      *         so an empty stream is rejected too); the stream is closed
      * @see Stream#toCollection(Supplier)
@@ -7518,10 +7402,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a {@code Multiset} containing all the {@code Map.Entry} elements from this stream.
-     * A multiset is a collection that allows duplicate elements and keeps track of their frequencies.
-     *
-     * <p>This is a terminal operation.
+     * Collects the entries into a multiset that counts the occurrences of each entry.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7535,6 +7416,7 @@ public final class EntryStream<K, V> extends
      *
      * @return a {@code Multiset} containing all entries from this stream
      * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalArgumentException if a single entry occurs more than {@link Integer#MAX_VALUE} times
      * @see Stream#toMultiset()
      * @see #toMultiset(Supplier)
      */
@@ -7548,15 +7430,13 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a {@code Multiset} containing all the {@code Map.Entry} elements from this stream,
-     * using the provided supplier to create the multiset.
-     *
-     * <p>This is a terminal operation.
+     * Collects the entries into a multiset that counts the occurrences of each entry.
+     * The {@code supplier} creates the result multiset.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Supplier<Multiset<Map.Entry<String, Integer>>> supplier = () -> new Multiset<>();
-     * Multiset<Map.Entry<String, Integer>> multiset = EntryStream.of(map)
+     * Multiset<Map.Entry<String, Integer>> multiset = EntryStream.of("aa", 12, "b", 7)
      *     .toMultiset(supplier);
      * }</pre>
      *
@@ -7566,7 +7446,8 @@ public final class EntryStream<K, V> extends
      *                 results will be inserted
      * @return a {@code Multiset} containing all entries from this stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}; the stream is closed
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}, returns a nonempty multiset, or a single
+     *         entry's count would exceed {@link Integer#MAX_VALUE}
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked once, before any entry is added,
      *         so an empty stream is rejected too); the stream is closed
      * @see Stream#toMultiset(Supplier)
@@ -7585,9 +7466,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a {@code Map} containing the key-value pairs from this stream.
-     * If duplicate keys are encountered, an {@code IllegalStateException} is thrown.
-     * Use {@link #toMap(BinaryOperator)} with a merge function to handle duplicates.
+     * Collects the keys and values of this stream into a map.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p>This is a terminal operation that must be executed sequentially.
      *
@@ -7607,8 +7487,8 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; accumulates the result map in memory.
      *
-     * @return a {@code Map} containing all key-value pairs from this stream
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @see Stream#toMap(Throwables.Function, Throwables.Function)
      * @see #toMap(BinaryOperator)
      * @see #toMap(Supplier)
@@ -7626,7 +7506,7 @@ public final class EntryStream<K, V> extends
         _map = null;
 
         if (m != null && !isParallel()) {
-            return _stream.toMap(Fn.key(), Fn.value(), () -> N.newHashMap(m.size()));
+            return _stream.toMap(Fn.key(), Fn.value(), () -> N.newHashMap(hashSizeHint(m.size())));
         }
 
         return sequentialSource().toMap(Fn.key(), Fn.value());
@@ -7645,8 +7525,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a {@code Map} containing the key-value pairs from this stream, using the provided
-     * merge function to resolve collisions between values associated with the same key.
+     * Collects the keys and values of this stream into a map.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p>This is a terminal operation that must be executed sequentially.
      *
@@ -7676,9 +7556,9 @@ public final class EntryStream<K, V> extends
      *                      and the new value - even when the existing value is {@code null}, unlike
      *                      {@link Map#merge(Object, Object, BiFunction)}, which treats a {@code null}
      *                      existing value as absent. A {@code null} result removes the key
-     * @return a {@code Map} containing all key-value pairs from this stream
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}
      * @see Stream#toMap(Throwables.Function, Throwables.Function, BinaryOperator)
      * @see #toMap()
      * @see #toMap(Supplier)
@@ -7698,16 +7578,15 @@ public final class EntryStream<K, V> extends
         _map = null;
 
         if (m != null && !isParallel()) {
-            return _stream.toMap(Fn.key(), Fn.value(), mergeFunction, () -> N.newHashMap(m.size()));
+            return _stream.toMap(Fn.key(), Fn.value(), mergeFunction, () -> N.newHashMap(hashSizeHint(m.size())));
         }
 
         return sequentialSource().toMap(Fn.key(), Fn.value(), mergeFunction);
     }
 
     /**
-     * Returns a {@code Map} containing the key-value pairs from this stream, using the provided
-     * supplier to create the map. If duplicate keys are encountered, an {@code IllegalStateException} is thrown.
-     * Use {@link #toMap(BinaryOperator, Supplier)} with a merge function to handle duplicates.
+     * Collects the keys and values of this stream into a map. The {@code mapFactory} creates the result map.
+     * Duplicate keys cause an {@link IllegalStateException}.
      *
      * <p>This is a terminal operation that must be executed sequentially.
      *
@@ -7741,8 +7620,8 @@ public final class EntryStream<K, V> extends
      * @param <M> the type of the resulting {@code Map}
      * @param mapFactory a function which returns a new, empty {@code Map} into which the
      *                   results will be inserted
-     * @return a {@code Map} containing all key-value pairs from this stream
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @return a map of the resulting keys and values
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @throws IllegalArgumentException if {@code mapFactory} is {@code null}; the stream is closed
      * @throws NullPointerException if {@code mapFactory} returns {@code null} (checked once, before any entry is added,
      *         so an empty stream is rejected too); the stream is closed
@@ -7765,8 +7644,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns a {@code Map} containing the key-value pairs from this stream, using the provided
-     * merge function to resolve collisions and the provided supplier to create the map.
+     * Collects the keys and values of this stream into a map. The {@code mapFactory} creates the result map.
+     * For duplicate keys, {@code mergeFunction} combines the values.
      *
      * <p>This is a terminal operation that must be executed sequentially.
      *
@@ -7800,7 +7679,7 @@ public final class EntryStream<K, V> extends
      *                      existing value as absent. A {@code null} result removes the key
      * @param mapFactory a function which returns a new, empty {@code Map} into which the
      *                   results will be inserted
-     * @return a {@code Map} containing all key-value pairs from this stream
+     * @return a map of the resulting keys and values
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mergeFunction} or {@code mapFactory} is {@code null}; the stream is
      *         closed
@@ -7853,7 +7732,7 @@ public final class EntryStream<K, V> extends
      * @param function the function to apply to the resulting map
      * @return the result of applying the function to the collected map
      * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered during map collection
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code function} is {@code null}
      * @throws E if the function throws an exception
      * @see #toMap()
      * @see #toMapThenAccept(Throwables.Consumer)
@@ -7898,7 +7777,7 @@ public final class EntryStream<K, V> extends
      * @param <E> the type of exception that may be thrown by the consumer
      * @param consumer the consumer to accept the resulting map
      * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered during map collection
-     * @throws IllegalArgumentException if {@code consumer} is {@code null}.
+     * @throws IllegalArgumentException if {@code consumer} is {@code null}
      * @throws E if the consumer throws an exception
      * @see #toMap()
      * @see #toMapThenApply(Throwables.Function)
@@ -7938,7 +7817,7 @@ public final class EntryStream<K, V> extends
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; accumulates the result map in memory.
      *
      * @return an {@code ImmutableMap} containing all key-value pairs from this stream
-     * @throws IllegalStateException if the stream is already closed, or if duplicate keys are encountered
+     * @throws IllegalStateException if the stream is already closed or duplicate keys are encountered
      * @see Stream#toImmutableMap(Throwables.Function, Throwables.Function)
      * @see #toImmutableMap(BinaryOperator)
      * @see #toMap()
@@ -7950,8 +7829,6 @@ public final class EntryStream<K, V> extends
     @SequentialOnly
     @TerminalOp
     public ImmutableMap<K, V> toImmutableMap() throws IllegalStateException {
-        _stream.assertNotClosed();
-
         final Map<K, V> map = toMap();
 
         return map.isEmpty() ? ImmutableMap.empty() : ImmutableMap.wrap(map);
@@ -7986,7 +7863,7 @@ public final class EntryStream<K, V> extends
      *                      existing value as absent. A {@code null} result removes the key
      * @return an {@code ImmutableMap} containing all key-value pairs from this stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code mergeFunction} is {@code null}
      * @see Stream#toImmutableMap(Throwables.Function, Throwables.Function, BinaryOperator)
      * @see #toImmutableMap()
      * @see #toMap(BinaryOperator)
@@ -7998,10 +7875,6 @@ public final class EntryStream<K, V> extends
     @SequentialOnly
     @TerminalOp
     public ImmutableMap<K, V> toImmutableMap(final BinaryOperator<V> mergeFunction) throws IllegalStateException, IllegalArgumentException {
-        _stream.assertNotClosed();
-
-        checkArgNotNull(mergeFunction, cs.mergeFunction);
-
         final Map<K, V> map = toMap(mergeFunction);
 
         return map.isEmpty() ? ImmutableMap.empty() : ImmutableMap.wrap(map);
@@ -8069,15 +7942,16 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; accumulates the result map in memory.
      *
+     * <p>The destination is checked before the first entry is read, even when the stream is empty. A key mapped to
+     * an empty collection counts as an existing key. This terminal closes the stream on success or failure.</p>
+     *
      * @param <C> the type of collection used to store values in the multimap
      * @param <M> the type of the resulting multimap
-     * @param mapFactory a function which returns a new, empty {@code Multimap} into which
-     *                   the results will be inserted
+     * @param mapFactory a supplier of a new, empty, mutable multimap
      * @return a {@code Multimap} containing all key-value pairs from this stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapFactory} is {@code null}; the stream is closed
-     * @throws NullPointerException if {@code mapFactory} returns {@code null} (checked once, before any entry is added,
-     *         so an empty stream is rejected too); the stream is closed
+     * @throws IllegalArgumentException if {@code mapFactory} is {@code null} or returns a multimap that already contains keys
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}, even for an empty stream
      * @see Stream#toMultimap(Throwables.Function, Throwables.Function, Supplier)
      * @see #toMultimap()
      * @see #groupTo(Supplier)
@@ -8108,9 +7982,9 @@ public final class EntryStream<K, V> extends
      *     .groupTo();
      * // Result: {"a"=[1, 3], "b"=[2, 4]}
      *
-     * // Group and process employee data
-     * List<Employee> employees = getEmployees();
-     * Map<String, List<Employee>> byDept = EntryStream.of(employees, Employee::getDepartment)
+     * record Employee(String department) {}
+     * List<Employee> employees = List.of(new Employee("IT"), new Employee("HR"));
+     * Map<String, List<Employee>> byDept = EntryStream.of(employees, Employee::department)
      *     .groupTo();
      * }</pre>
      *
@@ -8168,12 +8042,13 @@ public final class EntryStream<K, V> extends
      * exception; the stream is closed.
      *
      * @param <M> the type of the resulting {@code Map}
-     * @param mapFactory a function which returns a new, empty {@code Map} into which the
-     *                   grouped results will be inserted
+     * @param mapFactory a supplier of a fresh map, either empty or containing only keys mapped to {@code null}.
+     *        A key keeps its {@code null} value until an element is assigned to that group.
      * @return a {@code Map} where each key maps to a {@code List} of all values associated
      *         with that key in this stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code mapFactory} is {@code null}; the stream is closed
+     * @throws IllegalArgumentException if {@code mapFactory} is {@code null},
+     *         or if {@code mapFactory} returns a map with a non-null value
      * @throws NullPointerException if {@code mapFactory} returns {@code null} (checked once, before any entry is added,
      *         so an empty stream is rejected too); the stream is closed
      * @see Stream#groupTo(Throwables.Function, Throwables.Function, Supplier)
@@ -8225,7 +8100,7 @@ public final class EntryStream<K, V> extends
      * @param function the function to apply to the grouped map
      * @return the result of applying the function to the grouped map
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code function} is {@code null}
      * @throws E if the function throws an exception
      * @see #groupTo()
      * @see #groupToThenAccept(Throwables.Consumer)
@@ -8257,7 +8132,7 @@ public final class EntryStream<K, V> extends
      * // Prints: {a=[1, 3], b=[2]}
      *
      * // Process each group
-     * EntryStream.of("dept1", emp1, "dept2", emp2, "dept1", emp3)
+     * EntryStream.of("dept1", "Alice", "dept2", "Bob", "dept1", "Claire")
      *     .groupToThenAccept(map -> {
      *         map.forEach((dept, employees) ->
      *             System.out.println(dept + " has " + employees.size() + " employees"));
@@ -8272,7 +8147,7 @@ public final class EntryStream<K, V> extends
      * @param <E> the type of exception that may be thrown by the consumer
      * @param consumer the consumer to accept the grouped map
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code consumer} is {@code null}.
+     * @throws IllegalArgumentException if {@code consumer} is {@code null}
      * @throws E if the consumer throws an exception
      * @see #groupTo()
      * @see #groupToThenApply(Throwables.Function)
@@ -8289,8 +8164,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs a reduction on the entries of this stream, using the provided identity value
-     * and accumulation function, and returns the reduced value.
+     * Combines the entries of this stream using {@code accumulator}.
+     * The reduction starts with {@code identity}, which is also the result for an empty stream.
      *
      * <p>This is a terminal operation that must be executed sequentially.
      *
@@ -8314,9 +8189,9 @@ public final class EntryStream<K, V> extends
      *
      * @param identity the identity value for the accumulating function
      * @param accumulator an associative, non-interfering, stateless function for combining two values
-     * @return the result of the reduction
+     * @return the reduced value, or {@code identity} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code accumulator} is {@code null}.
+     * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @see Stream#reduce(Object, BinaryOperator)
      * @see #reduce(BinaryOperator)
      */
@@ -8335,8 +8210,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs a reduction on the entries of this stream, using an associative accumulation
-     * function, and returns an {@code Optional} describing the reduced value, if any.
+     * Combines the entries of this stream using {@code accumulator}.
+     * The first entry supplies the initial value. An empty stream produces an empty optional.
      *
      * <p>This is a terminal operation that supports parallel execution.
      *
@@ -8359,9 +8234,9 @@ public final class EntryStream<K, V> extends
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param accumulator an associative, non-interfering, stateless function for combining two values
-     * @return an {@code Optional} describing the result, or empty if the stream is empty
+     * @return the reduced value, or an empty optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code accumulator} is {@code null}.
+     * @throws IllegalArgumentException if {@code accumulator} is {@code null}
      * @throws NullPointerException if the final reduction result is {@code null}
      * @see Stream#reduce(BinaryOperator)
      * @see #reduce(Map.Entry, BinaryOperator)
@@ -8378,7 +8253,12 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Performs a mutable reduction operation on the entries of this stream. This is equivalent to:
+     * Collects the entries into a mutable result container.
+     * The {@code supplier} creates a fresh container and {@code accumulator} adds each entry.
+     * In parallel, workers can create separate containers. The {@code combiner} merges the
+     * second container into the first. It must be associative and compatible with the accumulator.
+     *
+     * <p>Sequential evaluation is equivalent to the following pseudocode.</p>
      * <pre>{@code
      * R result = supplier.get();
      * for (Map.Entry<K, V> entry : entries) {
@@ -8408,12 +8288,10 @@ public final class EntryStream<K, V> extends
      * {@link ParallelSupported parallel-supported}; memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> the type of the result
-     * @param supplier a function that creates a new result container
-     * @param accumulator an associative, non-interfering, stateless function for incorporating
-     *                    an additional element into a result
-     * @param combiner an associative, non-interfering, stateless function for combining two
-     *                 values, which must be compatible with the accumulator function
-     * @return the result of the reduction
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an entry to a container
+     * @param combiner an associative function that merges the second result container into the first
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code accumulator}, or {@code combiner} is
      *         {@code null}.
@@ -8468,10 +8346,9 @@ public final class EntryStream<K, V> extends
      * {@link ParallelSupported parallel-supported}; memory use is determined by the supplied result container and accumulator.
      *
      * @param <R> the type of the mutable result container
-     * @param supplier a function that creates a new mutable result container
-     * @param accumulator an associative, non-interfering, stateless function that adds an
-     *                    entry into the result container
-     * @return the result container
+     * @param supplier a function that creates a fresh, non-null result container on each call
+     * @param accumulator a stateless, non-interfering function that adds an entry to a container
+     * @return the populated result container
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code supplier} or {@code accumulator} is {@code null}, or if this stream
      *         is parallel, the container type returned by {@code supplier} cannot be combined by default and two
@@ -8651,10 +8528,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Joins the entries of this stream into a string using the specified delimiter.
-     * Each entry is formatted as "key=value".
-     *
-     * <p>This is a terminal operation.
+     * Joins the entries of this stream into a string separated by {@code delimiter}.
+     * Each entry is formatted as {@code key=value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8665,10 +8540,10 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param delimiter the delimiter to be used between each entry
+     * @param delimiter the separator between successive entries
      * @return a string representation of the entries joined by the delimiter
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code delimiter} is {@code null}.
+     * @throws IllegalArgumentException if {@code delimiter} is {@code null}
      * @see Stream#join(CharSequence)
      * @see #join(CharSequence, CharSequence, CharSequence)
      * @see #join(CharSequence, CharSequence)
@@ -8678,16 +8553,13 @@ public final class EntryStream<K, V> extends
     @TerminalOp
     @Override
     public String join(final CharSequence delimiter) throws IllegalStateException, IllegalArgumentException {
-        assertOpenAndDetachMap();
-
-        return join(delimiter, "", "");
+        return join(delimiter, "=", "", "");
     }
 
     /**
-     * Joins the entries of this stream into a string using the specified delimiter,
-     * prefix, and suffix. Each entry is formatted as "key=value".
-     *
-     * <p>This is a terminal operation.
+     * Joins the entries of this stream into a string separated by {@code delimiter}.
+     * The result starts with {@code prefix} and ends with {@code suffix}.
+     * Each entry is formatted as {@code key=value}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8702,9 +8574,9 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param delimiter the delimiter to be used between each entry
-     * @param prefix the sequence of characters to be used at the beginning
-     * @param suffix the sequence of characters to be used at the end
+     * @param delimiter the separator between successive entries
+     * @param prefix the text to place before the joined entries
+     * @param suffix the text to place after the joined entries
      * @return a string representation of the entries joined by the delimiter and
      *         enclosed with prefix and suffix
      * @throws IllegalStateException if the stream is already closed
@@ -8719,8 +8591,6 @@ public final class EntryStream<K, V> extends
     @Override
     public String join(final CharSequence delimiter, final CharSequence prefix, final CharSequence suffix)
             throws IllegalStateException, IllegalArgumentException {
-        assertOpenAndDetachMap();
-
         return join(delimiter, "=", prefix, suffix);
     }
 
@@ -8744,7 +8614,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param delimiter the delimiter to be used between each entry
+     * @param delimiter the separator between successive entries
      * @param keyValueDelimiter the delimiter to be used between key and value in each entry
      * @return a string representation of the entries
      * @throws IllegalStateException if the stream is already closed
@@ -8756,8 +8626,6 @@ public final class EntryStream<K, V> extends
     @SequentialOnly
     @TerminalOp
     public String join(final CharSequence delimiter, final CharSequence keyValueDelimiter) throws IllegalStateException, IllegalArgumentException {
-        assertOpenAndDetachMap();
-
         return join(delimiter, keyValueDelimiter, "", "");
     }
 
@@ -8788,10 +8656,10 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param delimiter the delimiter to be used between each entry
+     * @param delimiter the separator between successive entries
      * @param keyValueDelimiter the delimiter to be used between key and value in each entry
-     * @param prefix the sequence of characters to be used at the beginning
-     * @param suffix the sequence of characters to be used at the end
+     * @param prefix the text to place before the joined entries
+     * @param suffix the text to place after the joined entries
      * @return a string representation of the entries with custom formatting
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code delimiter}, {@code keyValueDelimiter}, {@code prefix}, or {@code suffix} is {@code null}.
@@ -8825,10 +8693,7 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Joins the entries of this stream using the provided {@code Joiner}.
-     * The {@code Joiner} specifies the delimiter, prefix, suffix, and other formatting options.
-     *
-     * <p>This is a terminal operation.
+     * Appends the entries of this stream to {@code joiner} using its formatting settings.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8847,7 +8712,7 @@ public final class EntryStream<K, V> extends
      * @return the same {@code Joiner} instance after all entries have been appended
      * @throws IllegalStateException if the stream is already closed, or if the stream has an entry to append and
      *         {@code joiner} has been closed
-     * @throws IllegalArgumentException if {@code joiner} is {@code null}.
+     * @throws IllegalArgumentException if {@code joiner} is {@code null}
      * @see Stream#joinTo(Joiner)
      * @see #join(CharSequence, CharSequence, CharSequence, CharSequence)
      * @see Joiner
@@ -8908,7 +8773,7 @@ public final class EntryStream<K, V> extends
      * @return a new EntryStream transformed by the provided function.
      * @throws IllegalStateException if the stream is already closed, or if {@code transfer} returns a stream that
      *         is already closed (this stream is closed first)
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws IllegalArgumentException if {@code transfer} is {@code null}
      * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      * @see #transformViaStream(Function, boolean)
      * @see Stream#transform(Function)
@@ -8920,10 +8785,6 @@ public final class EntryStream<K, V> extends
     public <KK, VV> EntryStream<KK, VV> transformViaStream(
             final Function<? super Stream<Map.Entry<K, V>>, ? extends Stream<? extends Map.Entry<? extends KK, ? extends VV>>> transfer)
             throws IllegalStateException, IllegalArgumentException, NullPointerException {
-        assertOpenAndDetachMap();
-
-        checkArgNotNull(transfer, cs.transfer);
-
         return transformViaStream(transfer, false);
     }
 
@@ -8965,7 +8826,7 @@ public final class EntryStream<K, V> extends
      * @throws IllegalStateException if the stream is already closed, or if {@code transfer} returns a stream that
      *         is already closed (this stream is closed first; with {@code deferred = true} this is thrown on
      *         first traversal)
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws IllegalArgumentException if {@code transfer} is {@code null}
      * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      * @see Stream#transform(Function)
      * @see Stream#transformViaJdkStream(Function)
@@ -8988,75 +8849,12 @@ public final class EntryStream<K, V> extends
         // is closed (as on any failure of transfer), as Stream.transform/transformViaJdkStream and Seq.transformViaStream.
         // It used to be an empty stream.
         if (deferred) {
-            final Object lock = new Object();
-            @SuppressWarnings("unchecked")
-            final Stream<Map.Entry<KK, VV>>[] initialized = new Stream[1];
-            final boolean[] closed = { false };
+            final DeferredTransfer<Stream<? extends Map.Entry<? extends KK, ? extends VV>>, ObjIteratorEx<? extends Map.Entry<? extends KK, ? extends VV>>> deferredTransfer = new DeferredTransfer<>(
+                    this, () -> N.requireNonNull(transfer.apply(_stream), "transfer returned null"), Stream::iteratorEx, ObjIteratorEx.empty());
+            final ObjIteratorEx<? extends Map.Entry<? extends KK, ? extends VV>> iter = ObjIteratorEx.defer(deferredTransfer);
 
-            // As Stream.transformViaJdkStream (review 2026-11-27): closing the result before it is traversed closes this stream
-            // without invoking transfer, and this stream is closed through newCloseHandler(this) so that its JDBC row gates are
-            // kept (a raw this::close dropped them).
-            @SuppressWarnings("resource") // the stream taken from initialized[0] is closed here
-            final Runnable closeInitialized = () -> {
-                final Stream<Map.Entry<KK, VV>> s;
-
-                synchronized (lock) {
-                    closed[0] = true;
-                    s = initialized[0];
-                    initialized[0] = null;
-                }
-
-                if (s != null) {
-                    s.close();
-                }
-            };
-
-            @SuppressWarnings({ "rawtypes", "unchecked", "resource" }) // the transferred stream is published or closed here
-            final ObjIteratorEx<Map.Entry<KK, VV>> iter = ObjIteratorEx.defer(() -> {
-                synchronized (lock) {
-                    if (closed[0]) {
-                        return ObjIteratorEx.empty();
-                    }
-                }
-
-                final Stream<? extends Map.Entry<? extends KK, ? extends VV>> transferred;
-                try {
-                    transferred = N.requireNonNull(transfer.apply(_stream), "transfer returned null");
-                } catch (final Throwable e) {
-                    closeAfterFailure(e);
-                    throw e;
-                }
-
-                final Stream<Map.Entry<KK, VV>> s = (Stream) transferred;
-                final ObjIteratorEx<Map.Entry<KK, VV>> sIter;
-                try {
-                    sIter = s.iteratorEx();
-                } catch (final Throwable e) {
-                    closeOpenedSource(s, e);
-                    closeAfterFailure(e);
-                    throw e;
-                }
-
-                final boolean closeNow;
-
-                synchronized (lock) {
-                    if (closed[0]) {
-                        closeNow = true;
-                    } else {
-                        initialized[0] = s;
-                        closeNow = false;
-                    }
-                }
-
-                if (closeNow) {
-                    s.close();
-                    return ObjIteratorEx.empty();
-                }
-
-                return sIter;
-            });
-
-            return new EntryStream<>(new IteratorStream<>(iter, false, null, null).onClose(closeInitialized).onClose(newCloseHandler(this)));
+            // Keep the source's JDBC row gates when closing during a setter.
+            return new EntryStream<>(new IteratorStream<>(iter, false, null, null).onClose(deferredTransfer).onClose(newCloseHandler(this)));
         } else {
             // linkCloseToThisAfter(..) also closes this stream when the eager transfer throws; there is no
             // result to hand ownership to, so it would otherwise leak (StreamBase.transform(..) does the same).
@@ -9072,29 +8870,22 @@ public final class EntryStream<K, V> extends
         }
     }
 
-    //    @SequentialOnly
-    //    @IntermediateOp
-    //    @Beta
-    //    public <KK, VV> EntryStream<KK, VV> transform(Function<? super EntryStream<K, V>, EntryStream<KK, VV>> transfer) {
-    //        return transfer.apply(this);
-    //    }
-
     /**
-     * Checks if the current stream is parallel.
+     * Returns whether this stream is configured for parallel execution.
      *
      * <p>This method delegates to the underlying stream implementation to determine
      * whether the stream is configured for parallel execution.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream<String, Integer> stream = EntryStream.of(map);
+     * EntryStream<String, Integer> stream = EntryStream.of("aa", 12, "b", 7);
      * boolean isParallel = stream.isParallel();   // false by default
      *
      * EntryStream<String, Integer> parallelStream = stream.parallel();
      * boolean isParallel2 = parallelStream.isParallel();   // true
      * }</pre>
      *
-     * @return {@code true} if the stream is parallel, {@code false} otherwise
+     * @return {@code true} if this stream is parallel, otherwise {@code false}
      * @see Stream#isParallel()
      */
     @Override
@@ -9103,19 +8894,20 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an equivalent stream that is sequential.
+     * Returns a stream configured for sequential execution.
+     * This does not restore any encounter order lost in upstream parallel stages.
      *
      * <p>If the stream is already sequential, this method returns the current stream.
      * If the stream is parallel, it returns a new sequential EntryStream with the same elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream<String, Integer> parallelStream = EntryStream.of(map).parallel();
+     * EntryStream<String, Integer> parallelStream = EntryStream.of("aa", 12, "b", 7).parallel();
      * EntryStream<String, Integer> sequentialStream = parallelStream.sequential();
      * boolean isSequential = !sequentialStream.isParallel();   // true
      * }</pre>
      *
-     * @return a sequential stream
+     * @return a sequential stream, which may be this stream
      * @throws IllegalStateException if the stream is already closed
      * @see Stream#sequential()
      */
@@ -9244,7 +9036,7 @@ public final class EntryStream<K, V> extends
      * <pre>{@code
      * // Original: {("a", 1), ("b", 2), ("c", 3)}
      * // Inverted: {(1, "a"), (2, "b"), (3, "c")}
-     * EntryStream.of(map)
+     * EntryStream.of("a", 1, "b", 2, "c", 3)
      *     .invertedToDisposableEntry()
      *     .forEach(e -> System.out.println(e.getKey() + " -> " + e.getValue()));
      * }</pre>
@@ -9346,28 +9138,25 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Registers a close handler to be invoked when the stream is closed.
-     * This method can be called multiple times to register multiple handlers.
-     * Handlers are invoked in the order they were added, first-added, first-invoked.
-     *
-     * <p>Close handlers are useful for cleaning up resources that were allocated for stream processing.
-     * The handlers will be invoked when the stream is closed, either explicitly by calling {@link #close()}
-     * or implicitly when a terminal operation completes.
+     * Registers {@code closeHandler} to run when the stream closes, either explicitly
+     * or after a terminal operation. Handlers registered in pipeline order run in
+     * registration order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream.of(map)
+     * EntryStream.of("a", 5, "b", 15)
      *     .onClose(() -> System.out.println("Stream processing completed"))
-     *     .onClose(() -> releaseResources())
+     *     .onClose(() -> System.out.println("Closing the source"))
      *     .filter(e -> e.getValue() > 10)
      *     .toMap();
      * // All close handlers are invoked after toMap() completes
      * }</pre>
      *
-     * @param closeHandler a Runnable whose run method will be invoked when the stream is closed; must not be {@code null}
-     * @return an EntryStream with the close handler registered. This may be the same EntryStream instance.
+     * @param closeHandler the action to run when the stream closes
+     * @return the stream with the handler registered, which may be this stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code closeHandler} is {@code null}.
+     * @throws IllegalArgumentException if {@code closeHandler} is {@code null}
+     * @see BaseStream#onClose(Runnable)
      */
     @SequentialOnly
     @IntermediateOp
@@ -9388,22 +9177,16 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Closes the EntryStream.
+     * Closes the stream, runs its close handlers, and releases associated resources.
+     * Calling this method again has no effect.
      *
-     * <p>This method releases any resources associated with the stream. If the stream is already closed,
-     * then invoking this method has no effect. All registered close handlers (added via {@link #onClose(Runnable)})
-     * are invoked when this method is called.
-     *
-     * <p>Streams are automatically closed after a terminal operation completes, so explicit closing
-     * is typically not necessary. However, if a stream may be abandoned before a terminal operation,
-     * it should be closed explicitly.
-     *
-     * <p>Close handlers are typically used to release external resources like file handles, database
-     * connections, or network sockets that were used during stream processing.</p>
+     * <p>Terminal operations close the stream on success or failure. Close the
+     * stream explicitly after manual iteration or when abandoning the pipeline.
+     * See {@link BaseStream#close()} for cancellation and failure handling.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * EntryStream<String, Integer> stream = EntryStream.of(map);
+     * EntryStream<String, Integer> stream = EntryStream.of("a", 5, "b", 15);
      * try {
      *     // Use the stream
      *     stream.filter(e -> e.getValue() > 10).toMap();
@@ -9412,13 +9195,18 @@ public final class EntryStream<K, V> extends
      * }
      * }</pre>
      *
+     * @throws RuntimeException if a registered close handler fails. Later failures are suppressed on the first failure.
      */
     @Override
     public void close() {
+        delegateForClose().close();
+    }
+
+    // Both direct close and the iterative source stack must release the map. Delegating without a lock
+    // avoids lock inversion when the entry stream and its delegate are closed concurrently.
+    Stream<Entry<K, V>> delegateForClose() {
         _map = null;
-        // Delegate without synchronizing on this EntryStream wrapper so closing a linked wrapper and _stream
-        // concurrently cannot invert lock order (wrapper -> _stream vs _stream -> closeHandler -> wrapper).
-        _stream.close();
+        return _stream;
     }
 
     @Override
@@ -9439,18 +9227,12 @@ public final class EntryStream<K, V> extends
         return (Function) mapper_func;
     }
 
-    //    @SuppressWarnings("rawtypes")
-    //    private static final EntryStream EMPTY_STREAM = new EntryStream(Stream.<Map.Entry> empty());
-
     /**
-     * Returns an empty EntryStream.
-     *
-     * <p>This is a static factory method that creates an EntryStream with no elements.
-     * It's useful as a starting point for building streams or as a return value for methods
-     * that might return no results.
+     * Returns an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * Map<String, Integer> map = Map.of("a", 47, "b", 58);
      * EntryStream<String, Integer> empty = EntryStream.empty();
      * long count = empty.count();   // 0
      *
@@ -9462,7 +9244,7 @@ public final class EntryStream<K, V> extends
      *
      * @param <K> the type of keys in the EntryStream
      * @param <V> the type of values in the EntryStream
-     * @return an empty EntryStream
+     * @return an empty stream
      * @see Stream#empty()
      */
     public static <K, V> EntryStream<K, V> empty() {
@@ -9470,19 +9252,21 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed.
+     * Returns a sequential stream that calls {@code supplier} only when traversal needs input.
+     * A {@code null} result is treated as an empty stream.
      *
-     * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
-     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed, the
-     * supplier is not invoked at all, so a supplier that opens a resource opens nothing in that case. Once the returned
-     * stream is closed, an iterator obtained from it before reports no further elements, whether or not it had been
-     * traversed.
+     * <p>The supplier runs at most once. The stream remembers the supplied stream or
+     * the failure, so retrying a failed initialization rethrows the same exception.
+     * Stages already attached to a parallel input keep their execution mode.</p>
      *
-     * <p><b>Implementation Note:</b> a supplier that returns the deferred stream itself fails with {@code IllegalStateException}
-     * instead of {@code StackOverflowError}; a stream derived from the deferred stream (for example {@code self.map(f)}) is
-     * not detected (see {@link Stream#defer(Supplier)}).
+     * <p>Closing the returned stream closes the supplied stream if one was obtained.
+     * Closing alone never invokes the supplier. An iterator obtained before closure
+     * then reports no more entries.</p>
+     *
+     * <p>Recursive initialization and cycles of deferred or fallback streams throw
+     * {@link IllegalStateException} during traversal. Do not return a pipeline derived
+     * from the deferred stream itself. Ordinary mapping stages allow cycle detection,
+     * but other adapters can hide a cycle.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9500,9 +9284,9 @@ public final class EntryStream<K, V> extends
      *
      * @param <K> the type of keys in the EntryStream
      * @param <V> the type of values in the EntryStream
-     * @param supplier the supplier that provides the EntryStream; a {@code null} result is treated as an empty stream
-     * @return an EntryStream that is lazily populated by the provided supplier
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @param supplier the supplier of the input stream
+     * @return a sequential stream that obtains its input on demand
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}
      * @see Stream#defer(Supplier)
      */
     public static <K, V> EntryStream<K, V> defer(final Supplier<? extends EntryStream<? extends K, ? extends V>> supplier) throws IllegalArgumentException {
@@ -9526,18 +9310,17 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream containing the provided entry if it is not {@code null}, otherwise returns an empty EntryStream.
-     *
-     * <p>This method is useful for safely creating streams from {@code nullable} entries, avoiding NullPointerException.
+     * Returns a stream containing {@code entry}, or an empty stream if {@code entry} is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * Map<String, Integer> map = Map.of("a", 47, "b", 58);
      * Map.Entry<String, Integer> entry = map.entrySet().stream().findFirst().orElse(null);
      * EntryStream<String, Integer> stream = EntryStream.ofNullable(entry);
      * // If entry is null, stream will be empty
      *
      * // Safe chaining with nullable entries
-     * Map.Entry<String, Integer> nullableEntry = getNullableEntry();
+     * Map.Entry<String, Integer> nullableEntry = null;
      * int sum = EntryStream.ofNullable(nullableEntry)
      *     .values().mapToInt(Integer::intValue)
      *     .sum();   // 0 if entry was null
@@ -9545,8 +9328,8 @@ public final class EntryStream<K, V> extends
      *
      * @param <K> the type of keys in the EntryStream
      * @param <V> the type of values in the EntryStream
-     * @param entry the Map.Entry to be included in the EntryStream if it is not null
-     * @return an EntryStream containing the provided entry if it is not {@code null}, otherwise an empty EntryStream
+     * @param entry the entry to include, or {@code null} for an empty stream
+     * @return a stream containing zero or one entry
      * @see Stream#ofNullable(Object)
      */
     public static <K, V> EntryStream<K, V> ofNullable(final Map.Entry<? extends K, ? extends V> entry) {
@@ -9636,7 +9419,7 @@ public final class EntryStream<K, V> extends
      *     "Science", 92.3
      * );
      * double average = grades.values().mapToDouble(Double::doubleValue).average().orElse(0.0);
-     * // average = 91.6
+     * // average is approximately 91.6
      * }</pre>
      *
      * @param <K> the type of keys in the EntryStream
@@ -9834,7 +9617,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Returns an EntryStream containing the entries from the given map.
+     * Returns a stream over the entries of {@code map} in iteration order.
+     * A {@code null} or empty map produces an empty stream.
      *
      * <p>This method creates a stream of all key-value pairs in the map. The order of entries
      * in the stream depends on the map implementation (e.g., HashMap has no guaranteed order,
@@ -9860,10 +9644,8 @@ public final class EntryStream<K, V> extends
      *
      * @param <K> the type of keys in the EntryStream
      * @param <V> the type of values in the EntryStream
-     * @param map the map containing the entries to be included in the EntryStream; a {@code null} or empty map
-     *        (checked when this method is called) yields an empty stream. The map must not be modified while the
-     *        returned stream is in use
-     * @return an EntryStream containing the entries from the given map
+     * @param map the source map, which may be {@code null}
+     * @return a stream of the map entries
      * @see Stream#of(Map)
      */
     public static <K, V> EntryStream<K, V> of(final Map<? extends K, ? extends V> map) {
@@ -9871,14 +9653,22 @@ public final class EntryStream<K, V> extends
             return empty();
         }
 
+        return ofNonEmpty(map);
+    }
+
+    // The caller has already checked the map. Checking its views can repeat a costly size computation.
+    static <K, V> EntryStream<K, V> ofNonEmpty(final Map<? extends K, ? extends V> map) {
         @SuppressWarnings("rawtypes")
         final Map<K, V> tmp = (Map) map;
 
-        return new EntryStream<>(tmp, Stream.of(tmp.entrySet()));
+        return new EntryStream<>(tmp, Stream.of(ObjIteratorEx.ofNonEmpty(tmp.entrySet())));
     }
 
     /**
-     * Returns an EntryStream containing the entries from the given iterator.
+     * Returns a stream over the remaining entries of {@code iterator}.
+     * A {@code null} iterator produces an empty stream. Traversal advances the supplied
+     * iterator, so do not use it independently while the stream is open. A short-circuiting
+     * operation may leave elements unread. Closing the stream does not drain the iterator.
      *
      * <p>This method creates a stream that lazily consumes entries from the iterator.
      * The iterator is advanced as stream operations consume entries. A short-circuiting terminal
@@ -9886,6 +9676,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * Map<String, Integer> map = Map.of("a", 47, "b", 58);
      * Iterator<Map.Entry<String, Integer>> iterator = map.entrySet().iterator();
      * EntryStream<String, Integer> stream = EntryStream.of(iterator);
      *
@@ -9898,9 +9689,8 @@ public final class EntryStream<K, V> extends
      *
      * @param <K> the type of keys in the EntryStream
      * @param <V> the type of values in the EntryStream
-     * @param iterator the iterator providing the entries to be included in the EntryStream; {@code null} yields an
-     *        empty stream
-     * @return an EntryStream containing the entries from the given iterator
+     * @param iterator the source iterator, which may be {@code null}
+     * @return a stream over the remaining entries
      */
     public static <K, V> EntryStream<K, V> of(final Iterator<? extends Map.Entry<? extends K, ? extends V>> iterator) {
         return new EntryStream<>(Stream.of(iterator));
@@ -9915,6 +9705,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * Map<String, Integer> map = Map.of("a", 47, "b", 58);
      * Set<Map.Entry<String, Integer>> entrySet = map.entrySet();
      * EntryStream<String, Integer> stream = EntryStream.of(entrySet);
      *
@@ -9936,11 +9727,6 @@ public final class EntryStream<K, V> extends
     public static <K, V> EntryStream<K, V> of(final Iterable<? extends Map.Entry<? extends K, ? extends V>> entries) {
         return new EntryStream<>(Stream.of(entries));
     }
-
-    //    @SafeVarargs
-    //    public static <K, V> EntryStream<K, V> of(final Map.Entry<K, V>... entries) {
-    //        return new EntryStream<K, V>(Stream.of(entries));
-    //    }
 
     /**
      * Returns an EntryStream containing the entries from the given Multimap.
@@ -9999,7 +9785,7 @@ public final class EntryStream<K, V> extends
      * @param a the array to be converted into an EntryStream; a {@code null} or empty array yields an empty stream
      * @param keyMapper the function to map array elements to keys
      * @return an EntryStream containing the entries from the provided array
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      */
     public static <T, K> EntryStream<K, T> of(final T[] a, final Function<? super T, ? extends K> keyMapper) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
@@ -10059,12 +9845,13 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * record Person(String name, int age) {}
      * List<Person> people = Arrays.asList(
      *     new Person("Alice", 25),
      *     new Person("Bob", 30),
      *     new Person("Charlie", 25)
      * );
-     * EntryStream<Integer, Person> byAge = EntryStream.of(people, Person::getAge);
+     * EntryStream<Integer, Person> byAge = EntryStream.of(people, Person::age);
      * // Group people by age
      * Map<Integer, List<Person>> ageGroups = byAge.groupTo(Suppliers.ofLinkedHashMap());
      * }</pre>
@@ -10074,7 +9861,7 @@ public final class EntryStream<K, V> extends
      * @param c the iterable to be converted into an EntryStream; {@code null} yields an empty stream
      * @param keyMapper the function to map collection elements to keys
      * @return an EntryStream containing the entries from the provided collection
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      */
     public static <T, K> EntryStream<K, T> of(final Iterable<? extends T> c, final Function<? super T, ? extends K> keyMapper) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
@@ -10093,6 +9880,7 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * record Person(String name, int age) {}
      * List<Person> people = Arrays.asList(
      *     new Person("Alice", 25),
      *     new Person("Bob", 30),
@@ -10102,8 +9890,8 @@ public final class EntryStream<K, V> extends
      * // Create EntryStream with name as key and age as value
      * Map<String, Integer> nameToAge = EntryStream.of(
      *     people,
-     *     Person::getName,
-     *     Person::getAge
+     *     Person::name,
+     *     Person::age
      * ).toMap();
      * // Result: {Alice=25, Bob=30, Charlie=25}
      * }</pre>
@@ -10146,7 +9934,7 @@ public final class EntryStream<K, V> extends
      * @param iterator the iterator providing the elements to be converted into entries; {@code null} yields an empty stream
      * @param keyMapper the function that extracts/computes a key from each element
      * @return a new EntryStream containing entries created from the iterator elements
-     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
      * @see #of(Iterator, Function, Function)
      * @see Stream#mapToEntry(Function, Function)
      */
@@ -10169,14 +9957,15 @@ public final class EntryStream<K, V> extends
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * record Person(String name, int age) {}
      * List<Person> people = Arrays.asList(
      *     new Person("Alice", 25),
      *     new Person("Bob", 30)
      * );
      * EntryStream<String, Integer> stream = EntryStream.of(
      *     people.iterator(),
-     *     Person::getName,
-     *     Person::getAge
+     *     Person::name,
+     *     Person::age
      * );
      * Map<String, Integer> result = stream.toMap();
      * // Result: {Alice=25, Bob=30}
@@ -10275,13 +10064,13 @@ public final class EntryStream<K, V> extends
             return EntryStream.empty();
         }
 
-        return Stream.of(maps).flatmapToEntry(Fn.<Map<? extends K, ? extends V>> identity());
+        return Stream.of(ObjIteratorEx.ofNonEmpty(maps)).flatmapToEntry(Fn.<Map<? extends K, ? extends V>> identity());
     }
 
     /**
-     * Merges two maps into a single EntryStream based on the provided nextSelector function.
-     * The nextSelector function determines the order in which entries from the two maps
-     * appear in the resulting stream.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending entries.
+     * The selected entry is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining entries of the other are emitted.
      *
      * <p>The merge operation is particularly useful when you need to combine sorted maps
      * while maintaining a specific ordering, or when implementing custom merge strategies
@@ -10305,9 +10094,9 @@ public final class EntryStream<K, V> extends
      * @param a the first map to be merged; a {@code null} or empty map contributes no entries (the result is then
      *        simply the stream of the other map and {@code nextSelector} is never called)
      * @param b the second map to be merged; may be {@code null} or empty, like {@code a}
-     * @param nextSelector a function that determines which entry should be selected next from the two maps
+     * @param nextSelector a function that chooses which of two pending entries to emit next
      * @return an EntryStream containing the merged entries from the two maps
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Map, Map, Map, BiFunction)
      * @see #merge(Collection, BiFunction)
@@ -10321,21 +10110,25 @@ public final class EntryStream<K, V> extends
 
         if (N.isEmpty(a)) {
             return of(b);
-        } else if (N.isEmpty(b)) {
-            return of(a);
-        } else {
-            @SuppressWarnings("rawtypes")
-            final Set<Map.Entry<K, V>> entrySetA = (Set) a.entrySet();
-            @SuppressWarnings("rawtypes")
-            final Set<Map.Entry<K, V>> entrySetB = (Set) b.entrySet();
-            return of(Stream.merge(entrySetA, entrySetB, nextSelector));
         }
+
+        return N.isEmpty(b) ? ofNonEmpty(a) : mergeNonEmpty(a, b, nextSelector);
+    }
+
+    // Map.isEmpty() may compute the size of a view. Reuse the checks made while skipping empty inputs.
+    @SuppressWarnings("rawtypes")
+    private static <K, V> EntryStream<K, V> mergeNonEmpty(final Map<? extends K, ? extends V> a, final Map<? extends K, ? extends V> b,
+            final BiFunction<? super Map.Entry<K, V>, ? super Map.Entry<K, V>, MergeResult> nextSelector) {
+        final Set<Map.Entry<K, V>> entrySetA = (Set) a.entrySet();
+        final Set<Map.Entry<K, V>> entrySetB = (Set) b.entrySet();
+
+        return of(Stream.merge(entrySetA, entrySetB, nextSelector));
     }
 
     /**
-     * Merges three maps into a single EntryStream based on the provided nextSelector function.
-     * The nextSelector function determines the order in which entries from the maps
-     * appear in the resulting stream by comparing pairs of entries.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending entries.
+     * The selected entry is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining entries of the other are emitted.
      *
      * <p>This method extends the two-map merge functionality to handle three maps,
      * internally merging them in pairs while maintaining the ordering defined by
@@ -10368,9 +10161,9 @@ public final class EntryStream<K, V> extends
      * @param a the first map to be merged; a {@code null} or empty map contributes no entries
      * @param b the second map to be merged; may be {@code null} or empty, like {@code a}
      * @param c the third map to be merged; may be {@code null} or empty, like {@code a}
-     * @param nextSelector a function that determines which entry should be selected next
+     * @param nextSelector a function that chooses which of two pending entries to emit next
      * @return an EntryStream containing the merged entries from the three maps
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Map, Map, BiFunction)
      * @see #merge(Collection, BiFunction)
@@ -10385,9 +10178,9 @@ public final class EntryStream<K, V> extends
         if (N.isEmpty(a)) {
             return merge(b, c, nextSelector);
         } else if (N.isEmpty(b)) {
-            return merge(a, c, nextSelector);
+            return N.isEmpty(c) ? ofNonEmpty(a) : mergeNonEmpty(a, c, nextSelector);
         } else if (N.isEmpty(c)) {
-            return merge(a, b, nextSelector);
+            return mergeNonEmpty(a, b, nextSelector);
         } else {
             @SuppressWarnings("rawtypes")
             final Set<Map.Entry<K, V>> entrySetA = (Set) a.entrySet();
@@ -10400,9 +10193,9 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Merges a collection of maps into a single EntryStream based on the provided nextSelector function.
-     * The nextSelector function determines the order in which entries from different maps
-     * appear in the resulting stream.
+     * Merges the inputs by applying {@code nextSelector} to pairs of pending entries.
+     * The selected entry is emitted and the other remains available for the next
+     * comparison. When one input ends, the remaining entries of the other are emitted.
      *
      * <p>This method is useful when you have multiple maps that need to be merged with
      * a custom ordering strategy, such as merging sorted maps while maintaining order
@@ -10430,10 +10223,9 @@ public final class EntryStream<K, V> extends
      * @param <V> the type of values in the maps
      * @param maps the collection of maps to be merged; {@code null} or empty maps are skipped, and a {@code null} or
      *        empty collection yields an empty stream
-     * @param nextSelector a function that determines which entry should be selected next; it receives
-     *                     {@code Map.Entry<K, V>} arguments, like the two- and three-map overloads
+     * @param nextSelector a function that chooses which of two pending entries to emit next
      * @return an EntryStream containing the merged entries from all maps
-     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
      * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Map, Map, BiFunction)
      * @see #merge(Map, Map, Map, BiFunction)
@@ -10458,7 +10250,8 @@ public final class EntryStream<K, V> extends
                     firstNonEmpty = map;
                 } else {
                     if (entrySets == null) {
-                        entrySets = new ArrayList<>(maps.size());
+                        // Only nonempty maps contribute an axis, so a sparse collection needs little storage.
+                        entrySets = new ArrayList<>(Math.min(maps.size(), 64));
                         entrySets.add((Set) firstNonEmpty.entrySet());
                     }
 
@@ -10470,16 +10263,15 @@ public final class EntryStream<K, V> extends
         if (firstNonEmpty == null) {
             return EntryStream.empty();
         } else if (entrySets == null) {
-            return of(firstNonEmpty);
+            return ofNonEmpty(firstNonEmpty);
         }
 
         return of(Stream.mergeIterables(entrySets, nextSelector));
     }
 
     /**
-     * Zips two arrays of keys and values into an EntryStream.
-     * Each key at index i is paired with the value at index i to create an entry.
-     * The operation continues until one of the arrays runs out of elements.
+     * Pairs each key with the value at the same position.
+     * Stops when either input is exhausted.
      *
      * <p>This method is useful for creating key-value pairs from parallel arrays
      * where the relationship between keys and values is defined by their position.
@@ -10499,7 +10291,7 @@ public final class EntryStream<K, V> extends
      * @param <V> the type of values
      * @param keys the array of keys; if either array is {@code null} or empty the result is an empty stream
      * @param values the array of values
-     * @return an EntryStream containing entries created from the corresponding elements of the arrays
+     * @return a stream of the resulting entries
      * @see #zip(Object[], Object[], Object, Object)
      * @see #zip(Iterable, Iterable)
      * @see #of(Object[], Function)
@@ -10517,9 +10309,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Zips two arrays of keys and values into an EntryStream with default values.
-     * Each key at index i is paired with the value at index i to create an entry.
-     * If one array is shorter, the provided default values are used for the remaining elements.
+     * Pairs each key with the value at the same position.
+     * Uses {@code defaultKey} or {@code defaultValue} for missing inputs until both inputs are exhausted.
      *
      * <p>This method ensures that all elements from both arrays are used, filling in
      * with default values when one array is longer than the other.
@@ -10549,7 +10340,7 @@ public final class EntryStream<K, V> extends
      *        {@code defaultValue})
      * @param defaultKey the default key to use when the keys array is shorter (i.e., the values array is longer)
      * @param defaultValue the default value to use when the values array is shorter (i.e., the keys array is longer)
-     * @return an EntryStream containing entries created from the arrays with defaults for missing elements
+     * @return a stream of the resulting entries
      * @see #zip(Object[], Object[])
      * @see #zip(Iterable, Iterable, Object, Object)
      * @see Stream#zip(Object[], Object[], Object, Object, BiFunction)
@@ -10566,9 +10357,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Zips two iterables of keys and values into an EntryStream.
-     * Each key from the keys iterable is paired with the corresponding value from the values iterable
-     * to create an entry. The operation continues until one of the iterables runs out of elements.
+     * Pairs each key with the value at the same position.
+     * Stops when either input is exhausted.
      *
      * <p>This method is useful for creating key-value pairs from separate collections
      * where the relationship is defined by iteration order.
@@ -10588,7 +10378,7 @@ public final class EntryStream<K, V> extends
      * @param <V> the type of values
      * @param keys the iterable providing keys; if either iterable is {@code null} the result is an empty stream
      * @param values the iterable providing values
-     * @return an EntryStream containing entries created from the corresponding elements
+     * @return a stream of the resulting entries
      * @see #zip(Iterable, Iterable, Object, Object)
      * @see #zip(Object[], Object[])
      * @see Stream#zip(Iterable, Iterable, BiFunction)
@@ -10605,9 +10395,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Zips two iterables of keys and values into an EntryStream with default values.
-     * Each key is paired with the corresponding value to create an entry.
-     * If one iterable is shorter, the provided default values are used for the remaining elements.
+     * Pairs each key with the value at the same position.
+     * Uses {@code defaultKey} or {@code defaultValue} for missing inputs until both inputs are exhausted.
      *
      * <p>This method ensures that all elements from both iterables are used, filling in
      * with default values when one iterable has fewer elements than the other.
@@ -10632,7 +10421,7 @@ public final class EntryStream<K, V> extends
      *        gets {@code defaultValue})
      * @param defaultKey the default key to use when the keys iterable is shorter (i.e., values has more elements)
      * @param defaultValue the default value to use when the values iterable is shorter (i.e., keys has more elements)
-     * @return an EntryStream containing entries with defaults for missing elements
+     * @return a stream of the resulting entries
      * @see #zip(Iterable, Iterable)
      * @see #zip(Object[], Object[], Object, Object)
      * @see Stream#zip(Iterable, Iterable, Object, Object, BiFunction)
@@ -10651,9 +10440,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Zips two iterators of keys and values into an EntryStream.
-     * Each key from the keys iterator is paired with the corresponding value from the values iterator
-     * to create an entry. The operation continues until one of the iterators runs out of elements.
+     * Pairs each key with the value at the same position.
+     * Stops when either input is exhausted.
      *
      * <p>The iterators advance as the returned stream is traversed. A short-circuiting terminal
      * operation may leave entries unread, and the longer iterator may retain unused elements.
@@ -10674,7 +10462,7 @@ public final class EntryStream<K, V> extends
      * @param <V> the type of values
      * @param keys the iterator providing keys; if either iterator is {@code null} the result is an empty stream
      * @param values the iterator providing values
-     * @return an EntryStream containing entries created from the corresponding elements
+     * @return a stream of the resulting entries
      * @see #zip(Iterator, Iterator, Object, Object)
      * @see #zip(Iterable, Iterable)
      * @see Stream#zip(Iterator, Iterator, BiFunction)
@@ -10690,9 +10478,8 @@ public final class EntryStream<K, V> extends
     }
 
     /**
-     * Zips two iterators of keys and values into an EntryStream with default values.
-     * Each key is paired with the corresponding value to create an entry.
-     * If one iterator is exhausted before the other, the provided default values are used.
+     * Pairs each key with the value at the same position.
+     * Uses {@code defaultKey} or {@code defaultValue} for missing inputs until both inputs are exhausted.
      *
      * <p>This method ensures that all elements from both iterators are used, filling in
      * with default values when one iterator has fewer elements than the other.
@@ -10719,7 +10506,7 @@ public final class EntryStream<K, V> extends
      *        gets {@code defaultValue})
      * @param defaultKey the default key to use when the keys iterator is shorter (i.e., values has more elements)
      * @param defaultValue the default value to use when the values iterator is shorter (i.e., keys has more elements)
-     * @return an EntryStream containing entries with defaults for missing elements
+     * @return a stream of the resulting entries
      * @see #zip(Iterator, Iterator)
      * @see #zip(Iterable, Iterable, Object, Object)
      * @see Stream#zip(Iterator, Iterator, Object, Object, BiFunction)

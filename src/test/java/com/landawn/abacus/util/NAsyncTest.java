@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,14 +17,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,6 +37,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 public class NAsyncTest extends NTestSupport {
+
+    @Test
+    public void initializingNDoesNotInstallBackgroundServices() throws Exception {
+        final IsolatedAbacusClassLoader isolated = new IsolatedAbacusClassLoader(NAsyncTest.class.getClassLoader());
+        final Class<?> api = Class.forName(N.class.getName(), true, isolated);
+
+        assertTrue(api != N.class);
+        assertFalse(isolated.hasLoaded(AsyncExecutor.class));
+        assertFalse(isolated.hasLoaded(MoreExecutors.class));
+        assertFalse(isolated.hasLoaded(com.landawn.abacus.logging.LoggerFactory.class));
+    }
 
     // asyncExecute
 
@@ -160,6 +176,139 @@ public class NAsyncTest extends NTestSupport {
         }, 1, -1, e -> false));
         assertThrows(IllegalArgumentException.class, () -> N.asyncExecute(() -> "x", -1, 0, (r, e) -> false));
         assertThrows(IllegalArgumentException.class, () -> N.asyncExecute(() -> "x", 1, -1, (r, e) -> false));
+    }
+
+    @Test
+    public void canceledCommandsPublishOneCompletionEvenIfTheyNeverStarted() {
+        final List<Runnable> pending = new ArrayList<>();
+        final Executor executor = pending::add;
+        final ObjIterator<String> calls = N.callAsync(List.of(() -> "first", () -> "canceled", () -> "last"), executor);
+        final Future<?> canceled = (Future<?>) pending.get(1);
+
+        pending.getFirst().run();
+        assertTrue(canceled.cancel(false));
+        assertFalse(canceled.cancel(true));
+        pending.get(1).run();
+        pending.getLast().run();
+        assertEquals("first", calls.next());
+        assertThrows(CancellationException.class, calls::hasNext);
+        assertEquals("last", calls.next());
+        assertFalse(calls.hasNext());
+
+        pending.clear();
+        final AtomicInteger ran = new AtomicInteger();
+        final ObjIterator<Void> runs = N.runAsync(List.of(ran::incrementAndGet, ran::incrementAndGet), executor);
+        assertTrue(((Future<?>) pending.getFirst()).cancel(true));
+        pending.forEach(Runnable::run);
+        assertThrows(CancellationException.class, runs::next);
+        assertTrue(runs.hasNext());
+        assertTrue(runs.hasNext());
+        assertNull(runs.next());
+        assertFalse(runs.hasNext());
+        assertEquals(1, ran.get());
+    }
+
+    @Test
+    public void cancelingARunningTaskWinsOverItsLaterReturnValue() {
+        final List<Runnable> pending = new ArrayList<>();
+        final ObjIterator<String> calls = N.callAsync(List.of(() -> {
+            assertTrue(((Future<?>) pending.getFirst()).cancel(false));
+            return "discarded";
+        }, () -> "last"), pending::add);
+
+        pending.forEach(Runnable::run);
+        assertThrows(CancellationException.class, calls::next);
+        assertEquals("last", calls.next());
+        assertFalse(calls.hasNext());
+    }
+
+    @Test
+    public void asyncResultsPreserveNullsAndOrdinaryObjectsAcrossFailures() {
+        final Object key = ClassUtil.newNullSentinel();
+        final IllegalStateException error = new IllegalStateException("middle");
+        final ObjIterator<Object> calls = N.callAsync(List.of(() -> key, () -> {
+            throw error;
+        }, () -> null, () -> error), Runnable::run);
+
+        assertSame(key, calls.next());
+        assertSame(error, assertThrows(IllegalStateException.class, calls::next));
+        assertTrue(calls.hasNext());
+        assertNull(calls.next());
+        assertSame(error, calls.next());
+        assertFalse(calls.hasNext());
+    }
+
+    @Test
+    public void unrepresentableCommandSnapshotsFailBeforeSubmission() {
+        final Multiset<Callable<Integer>> calls = new Multiset<>();
+        final Multiset<Throwables.Runnable<Exception>> runs = new Multiset<>();
+        calls.add(() -> 1, Integer.MAX_VALUE);
+        runs.add(() -> {
+        }, Integer.MAX_VALUE);
+        final Executor reject = task -> {
+            throw new AssertionError("Cannot submit a partial command snapshot");
+        };
+
+        assertThrows(ArithmeticException.class, () -> N.callAsync(calls, reject));
+        assertThrows(ArithmeticException.class, () -> N.runAsync(runs, reject));
+        assertThrows(ArithmeticException.class, () -> N.callInParallel(calls, reject));
+        assertThrows(ArithmeticException.class, () -> N.runInParallel(runs, reject));
+
+        final List<Callable<Integer>> manyCalls = Collections.nCopies(Integer.MAX_VALUE, () -> 1);
+        final List<Throwables.Runnable<Exception>> manyRuns = Collections.nCopies(Integer.MAX_VALUE, () -> {
+        });
+        assertThrows(ArithmeticException.class, () -> N.callAsync(manyCalls, reject));
+        assertThrows(ArithmeticException.class, () -> N.runAsync(manyRuns, reject));
+        assertThrows(ArithmeticException.class, () -> N.callInParallel(ImmutableList.wrap(manyCalls).reversed(), reject));
+        assertThrows(ArithmeticException.class, () -> N.runInParallel(manyRuns, reject));
+    }
+
+    @Test
+    public void compactCommandsValidateBeforeSubmissionAndPropagateEarlyRejection() {
+        final RejectedExecutionException rejection = new RejectedExecutionException("first");
+        final Executor reject = task -> {
+            throw rejection;
+        };
+        final int n = Integer.MAX_VALUE - 9;
+        final List<Callable<Integer>> calls = Collections.nCopies(n, () -> 1);
+        final List<Throwables.Runnable<Exception>> runs = Collections.nCopies(n, () -> {
+        });
+
+        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> N.callAsync(calls, reject)));
+        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> N.runAsync(runs, reject)));
+        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> N.callInParallel(calls, reject)));
+        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> N.runInParallel(runs, reject)));
+
+        final Multiset<Callable<Integer>> commands = new Multiset<>(LinkedHashMap.class);
+        commands.add(() -> 1, n - 2);
+        commands.add(() -> 2);
+        assertSame(rejection, assertThrows(RejectedExecutionException.class, () -> N.callAsync(commands, reject)));
+        commands.add(null);
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> N.callAsync(commands, reject));
+        assertTrue(failure.getMessage().contains("index " + (n - 1)));
+        assertThrows(IllegalArgumentException.class, () -> N.runAsync(Collections.nCopies(Integer.MAX_VALUE, null), reject));
+    }
+
+    @Test
+    public void compactCommandSnapshotsRemainIndependentDuringSubmission() {
+        final AtomicInteger calls = new AtomicInteger();
+        final Multiset<Callable<Integer>> commands = new Multiset<>(LinkedHashMap.class);
+        commands.add(calls::incrementAndGet, 65_536);
+        commands.add(() -> null, 2);
+        final ObjIterator<Integer> results = N.callAsync(commands, task -> {
+            if (calls.get() == 0) {
+                commands.clear();
+            }
+            task.run();
+        });
+
+        assertTrue(commands.isEmpty());
+        for (int i = 1; i <= 65_536; i++) {
+            assertEquals(i, results.next());
+        }
+        assertNull(results.next());
+        assertNull(results.next());
+        assertFalse(results.hasNext());
     }
 
     @Test
@@ -379,13 +528,8 @@ public class NAsyncTest extends NTestSupport {
         }
     }
 
-    // review 2026-11-24: asyncExecute(command, delayInMillis) on a shut-down executor. Both overloads document
-    // IllegalStateException "if the shared executor has already been shut down", and resolve that executor BEFORE
-    // scheduling so the rejected command is not left behind on SCHEDULED_EXECUTOR. The shared executors are
-    // JVM-global and must not be shut down by a test, so this runs against a private copy of the library classes
-    // (IsolatedAbacusClassLoader): its own N, ASYNC_EXECUTOR and SCHEDULED_EXECUTOR, created and shut down here.
-    // Residue: the copy's SCHEDULED_EXECUTOR registered a JVM shutdown hook (MoreExecutors), which only
-    // re-shuts the already-terminated pool at JVM exit.
+    // Both delayed overloads must resolve a live continuation executor before scheduling the command.
+    // Run against a private copy of the classes so this test can shut down its own executors safely.
 
     @Test
     public void testAsyncExecuteWithDelay_onShutDownExecutor_throwsAndSchedulesNothing() throws Exception {
@@ -393,10 +537,14 @@ public class NAsyncTest extends NTestSupport {
         final Class<?> isolatedN = Class.forName(N.class.getName(), true, isolated);
         assertTrue(isolatedN != N.class);
 
-        final Field asyncExecutorField = isolatedN.getDeclaredField("ASYNC_EXECUTOR");
+        final Class<?> async = Class.forName(N.Async.class.getName(), true, isolated);
+        final Field asyncExecutorField = async.getDeclaredField("EXECUTOR");
         asyncExecutorField.setAccessible(true);
         final Object isolatedAsyncExecutor = asyncExecutorField.get(null);
-        final Field scheduledExecutorField = isolatedN.getDeclaredField("SCHEDULED_EXECUTOR");
+        assertFalse(isolated.hasLoaded(N.Scheduler.class));
+
+        final Class<?> scheduler = Class.forName(N.Scheduler.class.getName(), true, isolated);
+        final Field scheduledExecutorField = scheduler.getDeclaredField("EXECUTOR");
         scheduledExecutorField.setAccessible(true);
         final ScheduledExecutorService isolatedScheduledExecutor = (ScheduledExecutorService) scheduledExecutorField.get(null);
 
@@ -404,6 +552,8 @@ public class NAsyncTest extends NTestSupport {
         final AtomicBoolean runnableRan = new AtomicBoolean();
 
         try {
+            // Use the fresh scheduler before checking shutdown. A previously created worker could mask inheritance.
+            assertCleanScheduledWorker(isolatedScheduledExecutor);
             isolatedAsyncExecutor.getClass().getMethod("shutdown").invoke(isolatedAsyncExecutor);
 
             final Method callableOverload = isolatedN.getMethod("asyncExecute", Callable.class, long.class);
@@ -442,6 +592,28 @@ public class NAsyncTest extends NTestSupport {
         assertFalse(runnableRan.get());
     }
 
+    private static void assertCleanScheduledWorker(final ScheduledExecutorService scheduler) throws Exception {
+        final AtomicInteger copies = new AtomicInteger();
+        final InheritableThreadLocal<String> request = new InheritableThreadLocal<>() {
+            @Override
+            protected String childValue(final String value) {
+                copies.incrementAndGet();
+                return value;
+            }
+        };
+        request.set("first request");
+        try {
+            final Thread worker = scheduler.schedule(() -> {
+                assertNull(request.get());
+                return Thread.currentThread();
+            }, 1, TimeUnit.MILLISECONDS).get(10, TimeUnit.SECONDS);
+            assertTrue(worker.isDaemon());
+            assertEquals(0, copies.get());
+        } finally {
+            request.remove();
+        }
+    }
+
     /**
      * Child-first loader for {@code com.landawn.abacus.*} classes, defined from the parent's class files, so that the
      * test gets fresh static state (N's shared executors) without touching the JVM-wide copies.
@@ -449,6 +621,10 @@ public class NAsyncTest extends NTestSupport {
     private static final class IsolatedAbacusClassLoader extends ClassLoader {
         IsolatedAbacusClassLoader(final ClassLoader parent) {
             super(parent);
+        }
+
+        boolean hasLoaded(final Class<?> type) {
+            return findLoadedClass(type.getName()) != null;
         }
 
         @Override

@@ -2169,47 +2169,47 @@ public class IntListTest extends IntListTestSupport {
         assertEquals(10_160, symLarge.get(40));
         assertEquals(10_179, symLarge.get(59));
 
-        // Exercise IntCountMap probe-budget fallback to boxed HashMap via Fibonacci-colliding keys (shift = 20 for expectedSize = 2000).
-        final IntList.IntCountMap collidingMap = new IntList.IntCountMap(2000);
-        final int[] collidingKeys = new int[140];
-        int found = 0;
-        for (int candidate = 1; found < collidingKeys.length; candidate++) {
-            if (((candidate * 0x9E3779B9) >>> 20) == 0) {
-                collidingKeys[found++] = candidate;
-            }
+        // Long probe chains force a fallback to a boxed HashMap.
+        final IntList.IntCountMap collidingMap = new IntList.IntCountMap(2_000);
+        final int step = collidingKeyStep();
+        final int distinct = 140;
+        for (int i = 1; i <= distinct; i++) {
+            collidingMap.increment(i * step);
+            collidingMap.increment(i * step);
         }
-        for (final int k : collidingKeys) {
-            collidingMap.increment(k);
-            collidingMap.increment(k);
-        }
-        assertEquals(collidingKeys.length, collidingMap.distinctSize());
-        assertEquals(collidingKeys.length * 2L, collidingMap.totalCount());
-        assertTrue(collidingMap.decrementIfPositive(collidingKeys[0]));
-        assertTrue(collidingMap.decrementOrAbsent(collidingKeys[0]));
-        assertFalse(collidingMap.decrementOrAbsent(collidingKeys[0]));
+        assertEquals(distinct, collidingMap.distinctSize());
+        assertEquals(distinct * 2L, collidingMap.totalCount());
+        assertTrue(collidingMap.decrementIfPositive(step));
+        assertTrue(collidingMap.decrementOrAbsent(step));
+        assertFalse(collidingMap.decrementOrAbsent(step));
         assertTrue(collidingMap.decrementOrAbsent(-1));
     }
 
-    @Test
-    public void testCountMapFallbackWithCollidingKeysMatchesReference() {
-        // Keys x * inverse(GOLDEN) all hash to slot 0 of the open-addressing count map, which forces the boxed fallback.
-        final int n = 300;
-        final int[] a = new int[n + 50];
-        final int[] b = new int[n];
+    // Invert the hash multiplier modulo 2^32. Multiples of this step hash back to
+    // small integers with all high bits clear, so they share the initial slot.
+    private static int collidingKeyStep() {
         int inverse = 0x9E3779B9;
 
         for (int i = 0; i < 5; i++) {
             inverse *= 2 - 0x9E3779B9 * inverse;
         }
 
+        return inverse;
+    }
+
+    @Test
+    public void testCountMapFallbackWithCollidingKeysMatchesReference() {
+        final int n = 300;
+        final int[] a = new int[n + 50];
+        final int[] b = new int[n];
+        final int step = collidingKeyStep();
+
         for (int i = 0; i < n; i++) {
-            a[i] = (int) ((i + 1) * inverse);
-            b[i] = (int) (((i % 200) + 1) * inverse);
+            a[i] = (i + 1) * step;
+            b[i] = a[i % 200];
         }
 
-        for (int i = n; i < a.length; i++) {
-            a[i] = a[i - n];
-        }
+        System.arraycopy(a, 0, a, n, a.length - n);
 
         final IntList listA = IntList.of(a);
         final IntList listB = IntList.of(b);

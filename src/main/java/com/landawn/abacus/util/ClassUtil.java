@@ -41,6 +41,12 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.URI;
 import java.net.URL;
+import java.nio.file.FileVisitOption;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.CodeSource;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -61,6 +67,7 @@ import java.time.YearMonth;
 import java.time.ZonedDateTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
@@ -97,19 +104,19 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
-import java.util.regex.Pattern;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.MayReturnNull;
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.type.ReflectiveTypes;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Tuple.Tuple1;
 import com.landawn.abacus.util.Tuple.Tuple2;
@@ -132,230 +139,23 @@ import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 
 /**
- * A comprehensive utility class providing advanced Java reflection operations, class manipulation,
- * and dynamic bean introspection capabilities. This class serves as a powerful toolkit for runtime class analysis,
- * property access, method invocation, and type conversion operations commonly required in enterprise applications,
- * frameworks, serialization libraries, and dynamic programming scenarios where compile-time type information
- * is unavailable or insufficient for complex runtime operations.
+ * Utilities for resolving class names, traversing type hierarchies and looking up or
+ * invoking declared members. For JavaBean properties use {@link Beans}.
  *
- * <p><b>Key Features and Capabilities:</b></p>
- * <ul>
- *   <li><b>Advanced Reflection Operations:</b> High-performance class loading, instantiation, and metadata access</li>
- *   <li><b>Bean Property Introspection:</b> Comprehensive JavaBean property discovery and manipulation (delegated to {@link Beans})</li>
- *   <li><b>Type Conversion System:</b> Sophisticated type conversion between primitives, wrappers, and objects</li>
- *   <li><b>Method Handle Support:</b> Modern method handle creation for improved reflection performance</li>
- *   <li><b>Package Scanning:</b> Efficient class discovery and classpath scanning capabilities</li>
- *   <li><b>Type-Name Formatting:</b> Readable, normalized names for parameterized and array types</li>
- *   <li><b>Cached Metadata:</b> Thread-safe caching of reflection metadata for optimal performance</li>
- *   <li><b>Security Aware:</b> Proper handling of security managers and access control</li>
- * </ul>
+ * <p>{@link #wrap(Class)} and {@link #unwrap(Class)} map primitive classes and
+ * one-dimensional arrays to their wrapper equivalents and back. These methods return
+ * class objects. To convert a value, use {@link Type} or {@link N}.</p>
  *
- * <p><b>Design Philosophy:</b></p>
- * <ul>
- *   <li><b>Performance First:</b> Extensive caching and optimization for high-throughput reflection operations</li>
- *   <li><b>Type Safety Priority:</b> Strong typing support with comprehensive type conversion capabilities</li>
- *   <li><b>Cache Efficiency:</b> Intelligent caching strategies to balance memory usage and performance</li>
- *   <li><b>Security Conscious:</b> Proper access control and security manager integration</li>
- *   <li><b>Framework Integration:</b> Designed for seamless integration with enterprise frameworks</li>
- * </ul>
- *
- * <p><b>Core Operation Categories:</b></p>
- * <table border="1" style="border-collapse: collapse;">
- *   <caption><b>ClassUtil Operation Types and Methods</b></caption>
- *   <tr style="background-color: #f2f2f2;">
- *     <th>Operation Type</th>
- *     <th>Primary Methods</th>
- *     <th>Caching</th>
- *     <th>Use Cases</th>
- *   </tr>
- *   <tr>
- *     <td>Class Loading</td>
- *     <td>forName()</td>
- *     <td>ClassLoader cache</td>
- *     <td>Dynamic class loading, plugin systems</td>
- *   </tr>
- *   <tr>
- *     <td>Bean Introspection (via {@link Beans})</td>
- *     <td>Beans.getPropNameList(), Beans.getPropGetters()</td>
- *     <td>Property metadata cache</td>
- *     <td>ORM frameworks, serialization</td>
- *   </tr>
- *   <tr>
- *     <td>Property Access (via {@link Beans})</td>
- *     <td>Beans.getPropValue(), Beans.setPropValue()</td>
- *     <td>Method handle cache</td>
- *     <td>Data binding, configuration management</td>
- *   </tr>
- *   <tr>
- *     <td>Type Conversion</td>
- *     <td>wrap(), unwrap()</td>
- *     <td>Type mapping cache</td>
- *     <td>Type safety, primitive handling</td>
- *   </tr>
- *   <tr>
- *     <td>Method Operations</td>
- *     <td>getDeclaredMethod(), invokeMethod()</td>
- *     <td>Method signature cache</td>
- *     <td>Dynamic method invocation</td>
- *   </tr>
- * </table>
- *
- * <p><b>Bean Property Operations:</b> the operations below live in {@link Beans}, not in this class; they are
- * listed here because {@code ClassUtil} supplies the underlying reflection primitives.</p>
- * <ul>
- *   <li><b>Property Discovery:</b> Automatic discovery of JavaBean properties using getter/setter conventions</li>
- *   <li><b>Type-Safe Access:</b> Strong typing for property values with automatic type conversion</li>
- *   <li><b>Nested Properties:</b> Support for nested property access using dot notation</li>
- *   <li><b>Collection Handling:</b> Special handling for List, Set, Map, and array properties</li>
- *   <li><b>Annotation Support:</b> Integration with property annotations for metadata</li>
- *   <li><b>Performance Optimized:</b> Cached property descriptors for repeated access</li>
- * </ul>
- *
- * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
- * // Dynamic class loading and instantiation
- * Class<?> clazz = ClassUtil.forName("com.example.MyClass");
- * Object instance = N.newInstance(clazz);
- *
- * // Type conversion operations
- * Class<?> wrapperType = ClassUtil.wrap(int.class);          // returns Integer.class
- * Class<?> primitiveType = ClassUtil.unwrap(Integer.class);  // returns int.class
- *
- * // Method handle creation for performance
- * Method getter = Beans.getPropGetter(MyBean.class, "name");
- * MethodHandle handle = ClassUtil.createMethodHandle(getter);
- *
- * // Bean property introspection (via Beans utility)
- * List<String> properties = Beans.getPropNameList(MyBean.class);
- *
- * // Property value access (via Beans utility)
- * MyBean bean = new MyBean();
- * String name = (String) Beans.getPropValue(bean, "name");
- * Beans.setPropValue(bean, "name", "John Doe");
+ * Class<?> array = ClassUtil.forName("int[][]");
+ * Class<?> boxed = ClassUtil.wrap(int.class);  // Integer.class
+ * Method length = ClassUtil.getDeclaredMethod(String.class, "length");
+ * int count = ClassUtil.invokeMethod("abc", length);  // 3
  * }</pre>
  *
- * <p><b>Advanced Reflection Patterns:</b></p>
- * <pre>{@code
- * public class DynamicBeanProcessor {
- *
- *     // Generic bean copying using Beans utility
- *     public void copyProperties(Object source, Object target) {
- *         List<String> sourceProps = Beans.getPropNameList(source.getClass());
- *         Map<String, Method> targetGetters = Beans.getPropGetters(target.getClass());
- *
- *         for (String propName : sourceProps) {
- *             if (targetGetters.containsKey(propName)) {
- *                 try {
- *                     Object value = Beans.getPropValue(source, propName);
- *                     if (value != null) {
- *                         Beans.setPropValue(target, propName, value);
- *                     }
- *                 } catch (Exception e) {
- *                     logger.warn("Failed to copy property: " + propName, e);
- *                 }
- *             }
- *         }
- *     }
- *
- *     // Dynamic configuration binding
- *     public <T> T bindConfiguration(Map<String, Object> config, Class<T> targetClass) {
- *         try {
- *             T instance = N.newInstance(targetClass);
- *             List<String> properties = Beans.getPropNameList(targetClass);
- *
- *             for (Map.Entry<String, Object> entry : config.entrySet()) {
- *                 String key = entry.getKey();
- *                 Object value = entry.getValue();
- *
- *                 if (properties.contains(key)) {
- *                     Beans.setPropValue(instance, key, value);
- *                 }
- *             }
- *
- *             return instance;
- *         } catch (Exception e) {
- *             throw new RuntimeException("Failed to bind configuration", e);
- *         }
- *     }
- *
- *     // Dynamic proxy with method interception
- *     public Object createProxy(Object target, MethodInterceptor interceptor) {
- *         Class<?> targetClass = target.getClass();
- *
- *         return Proxy.newProxyInstance(
- *             targetClass.getClassLoader(),
- *             targetClass.getInterfaces(),
- *             (proxy, method, args) -> {
- *                 // Pre-processing
- *                 Object[] processedArgs = interceptor.beforeMethod(method, args);
- *
- *                 // Method invocation
- *                 Object result = ClassUtil.invokeMethod(target, method, processedArgs);
- *
- *                 // Post-processing
- *                 return interceptor.afterMethod(method, result);
- *             }
- *         );
- *     }
- * }
- * }</pre>
- *
- * <p><b>Type Conversion and Wrapping:</b> These methods map {@code Class} objects to other {@code Class}
- * objects; they never convert values.</p>
- * <ul>
- *   <li><b>Primitive Wrapping:</b> {@link #wrap(Class)} maps a primitive type (and a primitive array type) to its
- *       wrapper equivalent; any other class is returned unchanged</li>
- *   <li><b>Primitive Unwrapping:</b> {@link #unwrap(Class)} performs the reverse mapping</li>
- *   <li><b>Type Classification:</b> {@link #isPrimitiveType(Class)}, {@link #isPrimitiveWrapper(Class)} and
- *       {@link #isPrimitiveArrayType(Class)} classify a class without loading its metadata</li>
- *   <li><b>Value Conversion:</b> For converting <i>values</i> between types, use {@link com.landawn.abacus.type.Type}
- *       or {@link N}</li>
- * </ul>
- *
- * <p><b>Performance Optimization Features:</b></p>
- * <ul>
- *   <li><b>Metadata Caching:</b> Thread-safe caches for class metadata, reducing reflection overhead</li>
- *   <li><b>Method Handle Support:</b> Modern method handles for improved performance over reflection</li>
- *   <li><b>Lazy Initialization:</b> On-demand loading of class metadata and property information</li>
- *   <li><b>Memory Efficiency:</b> Optimized memory usage patterns for cache management</li>
- *   <li><b>Concurrent Access:</b> Thread-safe operations for high-concurrency environments</li>
- * </ul>
- *
- * <p><b>Security and Access Control:</b></p>
- * <ul>
- *   <li><b>Security Manager Integration:</b> Proper handling of security manager restrictions</li>
- *   <li><b>Access Control:</b> Respect for Java access modifiers and visibility rules</li>
- *   <li><b>Privilege Escalation:</b> Controlled access to restricted members when necessary</li>
- *   <li><b>ClassLoader Isolation:</b> Proper handling of different class loader contexts</li>
- * </ul>
- *
- * <p><b>Framework Integration Patterns:</b></p>
- * <ul>
- *   <li><b>ORM Frameworks:</b> Bean property access for object-relational mapping</li>
- *   <li><b>Serialization Libraries:</b> Dynamic property enumeration and value extraction</li>
- *   <li><b>Dependency Injection:</b> Bean instantiation and property injection</li>
- *   <li><b>Configuration Management:</b> Dynamic binding of configuration properties</li>
- *   <li><b>Data Binding:</b> Automatic conversion between different object representations</li>
- * </ul>
- *
- * <p><b>Package Scanning and Class Discovery:</b></p>
- * <ul>
- *   <li><b>Classpath Scanning:</b> Efficient discovery of classes in packages and JAR files</li>
- *   <li><b>Annotation-Based Discovery:</b> Find classes with specific annotations</li>
- *   <li><b>Interface Implementation:</b> Discover classes implementing specific interfaces</li>
- *   <li><b>Filter Support:</b> Configurable filters for class discovery operations</li>
- *   <li><b>JAR File Processing:</b> Scans class entries in top-level JAR files; nested archives are not traversed</li>
- * </ul>
- *
- * <p><b>Type-Name Formatting:</b></p>
- * <ul>
- *   <li><b>Readable Names:</b> {@link #formatParameterizedTypeName(String)} strips {@code "class "}/{@code "interface "}
- *       prefixes, normalizes {@code [L...;} array notation, and drops the {@code java.lang.} package prefix</li>
- *   <li><b>Generic Members:</b> {@link #getParameterizedTypeNameByField(Field)} and
- *       {@link #getParameterizedTypeNameByMethod(Method)} recover the declared generic type of a field or method</li>
- *   <li><b>Reflection Types:</b> {@link #getTypeName(java.lang.reflect.Type)} applies the same formatting to any
- *       {@link java.lang.reflect.Type}</li>
- * </ul>
+ * <p>{@link #getTypeName(java.lang.reflect.Type)} and {@link #formatParameterizedTypeName(String)}
+ * produce display names, which may omit packages or collapse repeated owner names.
+ * Use {@link Class#getName()} when a binary name is required.</p>
  *
  * <p>Metadata derived from caller-supplied classes is computed lazily and retained through {@link ClassValue};
  * these caches do not independently keep a disposable class loader alive. Successful reflection lookups retain
@@ -402,7 +202,7 @@ public final class ClassUtil {
      */
     @Deprecated
     @Internal
-    public static final Method SENTINEL_METHOD = ClassUtil.lookupDeclaredMethod(SentinelClass.class, "sentinelMethod");
+    public static final Method SENTINEL_METHOD;
 
     /**
      * A sentinel {@code Field} placeholder used internally to represent the absence of a field
@@ -416,6 +216,7 @@ public final class ClassUtil {
 
     static {
         try {
+            SENTINEL_METHOD = SentinelClass.class.getDeclaredMethod("sentinelMethod");
             SENTINEL_FIELD = SentinelClass.class.getDeclaredField("SENTINEL_FIELD");
         } catch (final Exception e) {
             throw ExceptionUtil.toRuntimeException(e, true);
@@ -430,296 +231,71 @@ public final class ClassUtil {
 
     private static final String PACKAGE_INFO_CLASS_FILE = "package-info" + CLASS_POSTFIX;
 
-    // Initial-capacity hint, not a bound, for the name/alias maps. forName uses this library's defining
-    // loader and retains its resolved names. Caller-supplied Class metadata is scoped by ClassValue below.
-    @SuppressWarnings("deprecation")
-    private static final int POOL_SIZE = InternalUtil.POOL_SIZE;
-
-    // Built-in aliases resolved without class-loader lookups.
-    private static final Map<String, Class<?>> BUILT_IN_TYPE = new HashMap<>(POOL_SIZE);
+    // Canonical names and simple aliases only. Array classes are resolved on demand.
+    private static final Map<String, Class<?>> BUILT_IN_TYPE = new HashMap<>(512);
 
     static {
-        BUILT_IN_TYPE.put(boolean.class.getCanonicalName(), boolean.class);
-        BUILT_IN_TYPE.put(char.class.getCanonicalName(), char.class);
-        BUILT_IN_TYPE.put(byte.class.getCanonicalName(), byte.class);
-        BUILT_IN_TYPE.put(short.class.getCanonicalName(), short.class);
-        BUILT_IN_TYPE.put(int.class.getCanonicalName(), int.class);
-        BUILT_IN_TYPE.put(long.class.getCanonicalName(), long.class);
-        BUILT_IN_TYPE.put(float.class.getCanonicalName(), float.class);
-        BUILT_IN_TYPE.put(double.class.getCanonicalName(), double.class);
-
-        BUILT_IN_TYPE.put(Boolean.class.getCanonicalName(), Boolean.class);
-        BUILT_IN_TYPE.put(Character.class.getCanonicalName(), Character.class);
-        BUILT_IN_TYPE.put(Byte.class.getCanonicalName(), Byte.class);
-        BUILT_IN_TYPE.put(Short.class.getCanonicalName(), Short.class);
-        BUILT_IN_TYPE.put(Integer.class.getCanonicalName(), Integer.class);
-        BUILT_IN_TYPE.put(Long.class.getCanonicalName(), Long.class);
-        BUILT_IN_TYPE.put(Float.class.getCanonicalName(), Float.class);
-        BUILT_IN_TYPE.put(Double.class.getCanonicalName(), Double.class);
-
-        BUILT_IN_TYPE.put(String.class.getCanonicalName(), String.class);
-
-        BUILT_IN_TYPE.put(Enum.class.getCanonicalName(), Enum.class);
-        BUILT_IN_TYPE.put(Class.class.getCanonicalName(), Class.class);
-        BUILT_IN_TYPE.put(Object.class.getCanonicalName(), Object.class);
-
-        BUILT_IN_TYPE.put(BigInteger.class.getCanonicalName(), BigInteger.class);
-        BUILT_IN_TYPE.put(BigDecimal.class.getCanonicalName(), BigDecimal.class);
-
-        BUILT_IN_TYPE.put(java.util.Date.class.getCanonicalName(), java.util.Date.class);
-        BUILT_IN_TYPE.put(Calendar.class.getCanonicalName(), Calendar.class);
-        BUILT_IN_TYPE.put(GregorianCalendar.class.getCanonicalName(), GregorianCalendar.class);
-        BUILT_IN_TYPE.put(XMLGregorianCalendar.class.getCanonicalName(), XMLGregorianCalendar.class);
-
-        BUILT_IN_TYPE.put(Collection.class.getCanonicalName(), Collection.class);
-        BUILT_IN_TYPE.put(List.class.getCanonicalName(), List.class);
-        BUILT_IN_TYPE.put(ArrayList.class.getCanonicalName(), ArrayList.class);
-        BUILT_IN_TYPE.put(LinkedList.class.getCanonicalName(), LinkedList.class);
-        BUILT_IN_TYPE.put(Stack.class.getCanonicalName(), Stack.class);
-        BUILT_IN_TYPE.put(Vector.class.getCanonicalName(), Vector.class);
-        BUILT_IN_TYPE.put(Set.class.getCanonicalName(), Set.class);
-        BUILT_IN_TYPE.put(HashSet.class.getCanonicalName(), HashSet.class);
-        BUILT_IN_TYPE.put(LinkedHashSet.class.getCanonicalName(), LinkedHashSet.class);
-        BUILT_IN_TYPE.put(SortedSet.class.getCanonicalName(), SortedSet.class);
-        BUILT_IN_TYPE.put(NavigableSet.class.getCanonicalName(), NavigableSet.class);
-        BUILT_IN_TYPE.put(TreeSet.class.getCanonicalName(), TreeSet.class);
-        BUILT_IN_TYPE.put(Queue.class.getCanonicalName(), Queue.class);
-        BUILT_IN_TYPE.put(Deque.class.getCanonicalName(), Deque.class);
-        BUILT_IN_TYPE.put(BlockingDeque.class.getCanonicalName(), BlockingDeque.class);
-        BUILT_IN_TYPE.put(ArrayDeque.class.getCanonicalName(), ArrayDeque.class);
-        BUILT_IN_TYPE.put(ArrayBlockingQueue.class.getCanonicalName(), ArrayBlockingQueue.class);
-        BUILT_IN_TYPE.put(LinkedBlockingQueue.class.getCanonicalName(), LinkedBlockingQueue.class);
-        BUILT_IN_TYPE.put(ConcurrentLinkedQueue.class.getCanonicalName(), ConcurrentLinkedQueue.class);
-        BUILT_IN_TYPE.put(LinkedBlockingDeque.class.getCanonicalName(), LinkedBlockingDeque.class);
-        BUILT_IN_TYPE.put(ConcurrentLinkedDeque.class.getCanonicalName(), ConcurrentLinkedDeque.class);
-        BUILT_IN_TYPE.put(PriorityQueue.class.getCanonicalName(), PriorityQueue.class);
-        BUILT_IN_TYPE.put(DelayQueue.class.getCanonicalName(), DelayQueue.class);
-        BUILT_IN_TYPE.put(Map.class.getCanonicalName(), Map.class);
-        BUILT_IN_TYPE.put(HashMap.class.getCanonicalName(), HashMap.class);
-        BUILT_IN_TYPE.put(LinkedHashMap.class.getCanonicalName(), LinkedHashMap.class);
-        BUILT_IN_TYPE.put(IdentityHashMap.class.getCanonicalName(), IdentityHashMap.class);
-        BUILT_IN_TYPE.put(ConcurrentMap.class.getCanonicalName(), ConcurrentMap.class);
-        BUILT_IN_TYPE.put(ConcurrentHashMap.class.getCanonicalName(), ConcurrentHashMap.class);
-        BUILT_IN_TYPE.put(SortedMap.class.getCanonicalName(), SortedMap.class);
-        BUILT_IN_TYPE.put(NavigableMap.class.getCanonicalName(), NavigableMap.class);
-        BUILT_IN_TYPE.put(TreeMap.class.getCanonicalName(), TreeMap.class);
-        BUILT_IN_TYPE.put(Iterator.class.getCanonicalName(), Iterator.class);
-
-        BUILT_IN_TYPE.put(File.class.getCanonicalName(), File.class);
-        BUILT_IN_TYPE.put(InputStream.class.getCanonicalName(), InputStream.class);
-        BUILT_IN_TYPE.put(ByteArrayInputStream.class.getCanonicalName(), ByteArrayInputStream.class);
-        BUILT_IN_TYPE.put(FileInputStream.class.getCanonicalName(), FileInputStream.class);
-        BUILT_IN_TYPE.put(OutputStream.class.getCanonicalName(), OutputStream.class);
-        BUILT_IN_TYPE.put(ByteArrayOutputStream.class.getCanonicalName(), ByteArrayOutputStream.class);
-        BUILT_IN_TYPE.put(FileOutputStream.class.getCanonicalName(), FileOutputStream.class);
-        BUILT_IN_TYPE.put(Reader.class.getCanonicalName(), Reader.class);
-        BUILT_IN_TYPE.put(StringReader.class.getCanonicalName(), StringReader.class);
-        BUILT_IN_TYPE.put(FileReader.class.getCanonicalName(), FileReader.class);
-        BUILT_IN_TYPE.put(InputStreamReader.class.getCanonicalName(), InputStreamReader.class);
-        BUILT_IN_TYPE.put(Writer.class.getCanonicalName(), Writer.class);
-        BUILT_IN_TYPE.put(StringWriter.class.getCanonicalName(), StringWriter.class);
-        BUILT_IN_TYPE.put(FileWriter.class.getCanonicalName(), FileWriter.class);
-        BUILT_IN_TYPE.put(OutputStreamWriter.class.getCanonicalName(), OutputStreamWriter.class);
-
-        BUILT_IN_TYPE.put(Date.class.getCanonicalName(), Date.class);
-        BUILT_IN_TYPE.put(Time.class.getCanonicalName(), Time.class);
-        BUILT_IN_TYPE.put(Timestamp.class.getCanonicalName(), Timestamp.class);
-
-        BUILT_IN_TYPE.put(Blob.class.getCanonicalName(), Blob.class);
-        BUILT_IN_TYPE.put(Clob.class.getCanonicalName(), Clob.class);
-        BUILT_IN_TYPE.put(NClob.class.getCanonicalName(), NClob.class);
-        BUILT_IN_TYPE.put(SQLXML.class.getCanonicalName(), SQLXML.class);
-        BUILT_IN_TYPE.put(RowId.class.getCanonicalName(), RowId.class);
-
-        BUILT_IN_TYPE.put(URL.class.getCanonicalName(), URL.class);
-        BUILT_IN_TYPE.put(URI.class.getCanonicalName(), URI.class);
-
-        BUILT_IN_TYPE.put(BooleanList.class.getCanonicalName(), BooleanList.class);
-        BUILT_IN_TYPE.put(CharList.class.getCanonicalName(), CharList.class);
-        BUILT_IN_TYPE.put(ByteList.class.getCanonicalName(), ByteList.class);
-        BUILT_IN_TYPE.put(ShortList.class.getCanonicalName(), ShortList.class);
-        BUILT_IN_TYPE.put(IntList.class.getCanonicalName(), IntList.class);
-        BUILT_IN_TYPE.put(LongList.class.getCanonicalName(), LongList.class);
-        BUILT_IN_TYPE.put(FloatList.class.getCanonicalName(), FloatList.class);
-        BUILT_IN_TYPE.put(DoubleList.class.getCanonicalName(), DoubleList.class);
-
-        BUILT_IN_TYPE.put(MutableBoolean.class.getCanonicalName(), MutableBoolean.class);
-        BUILT_IN_TYPE.put(MutableChar.class.getCanonicalName(), MutableChar.class);
-        BUILT_IN_TYPE.put(MutableByte.class.getCanonicalName(), MutableByte.class);
-        BUILT_IN_TYPE.put(MutableShort.class.getCanonicalName(), MutableShort.class);
-        BUILT_IN_TYPE.put(MutableInt.class.getCanonicalName(), MutableInt.class);
-        BUILT_IN_TYPE.put(MutableLong.class.getCanonicalName(), MutableLong.class);
-        BUILT_IN_TYPE.put(MutableFloat.class.getCanonicalName(), MutableFloat.class);
-        BUILT_IN_TYPE.put(MutableDouble.class.getCanonicalName(), MutableDouble.class);
-
-        BUILT_IN_TYPE.put(OptionalBoolean.class.getCanonicalName(), OptionalBoolean.class);
-        BUILT_IN_TYPE.put(OptionalChar.class.getCanonicalName(), OptionalChar.class);
-        BUILT_IN_TYPE.put(OptionalByte.class.getCanonicalName(), OptionalByte.class);
-        BUILT_IN_TYPE.put(OptionalShort.class.getCanonicalName(), OptionalShort.class);
-        BUILT_IN_TYPE.put(OptionalInt.class.getCanonicalName(), OptionalInt.class);
-        BUILT_IN_TYPE.put(OptionalLong.class.getCanonicalName(), OptionalLong.class);
-        BUILT_IN_TYPE.put(OptionalFloat.class.getCanonicalName(), OptionalFloat.class);
-        BUILT_IN_TYPE.put(OptionalDouble.class.getCanonicalName(), OptionalDouble.class);
-        BUILT_IN_TYPE.put(Optional.class.getCanonicalName(), Optional.class);
-        BUILT_IN_TYPE.put(Nullable.class.getCanonicalName(), Nullable.class);
-
-        BUILT_IN_TYPE.put(Holder.class.getCanonicalName(), Holder.class);
-        BUILT_IN_TYPE.put(Pair.class.getCanonicalName(), Pair.class);
-        BUILT_IN_TYPE.put(Triple.class.getCanonicalName(), Triple.class);
-        BUILT_IN_TYPE.put(Tuple.class.getCanonicalName(), Tuple.class);
-        BUILT_IN_TYPE.put(Tuple1.class.getCanonicalName(), Tuple1.class);
-        BUILT_IN_TYPE.put(Tuple2.class.getCanonicalName(), Tuple2.class);
-        BUILT_IN_TYPE.put(Tuple3.class.getCanonicalName(), Tuple3.class);
-        BUILT_IN_TYPE.put(Tuple4.class.getCanonicalName(), Tuple4.class);
-        BUILT_IN_TYPE.put(Tuple5.class.getCanonicalName(), Tuple5.class);
-        BUILT_IN_TYPE.put(Tuple6.class.getCanonicalName(), Tuple6.class);
-        BUILT_IN_TYPE.put(Tuple7.class.getCanonicalName(), Tuple7.class);
-        BUILT_IN_TYPE.put(Tuple8.class.getCanonicalName(), Tuple8.class);
-        BUILT_IN_TYPE.put(Tuple9.class.getCanonicalName(), Tuple9.class);
-
-        BUILT_IN_TYPE.put(Fraction.class.getCanonicalName(), Fraction.class);
-        BUILT_IN_TYPE.put(Range.class.getCanonicalName(), Range.class);
-        BUILT_IN_TYPE.put(Duration.class.getCanonicalName(), Duration.class);
-
-        BUILT_IN_TYPE.put(BiMap.class.getCanonicalName(), BiMap.class);
-        BUILT_IN_TYPE.put(ListMultimap.class.getCanonicalName(), ListMultimap.class);
-        BUILT_IN_TYPE.put(SetMultimap.class.getCanonicalName(), SetMultimap.class);
-        BUILT_IN_TYPE.put(Multimap.class.getCanonicalName(), Multimap.class);
-        BUILT_IN_TYPE.put(Multiset.class.getCanonicalName(), Multiset.class);
-        BUILT_IN_TYPE.put(HBaseColumn.class.getCanonicalName(), HBaseColumn.class);
-
-        BUILT_IN_TYPE.put(ImmutableList.class.getCanonicalName(), ImmutableList.class);
-        BUILT_IN_TYPE.put(ImmutableSet.class.getCanonicalName(), ImmutableSet.class);
-        BUILT_IN_TYPE.put(ImmutableMap.class.getCanonicalName(), ImmutableMap.class);
-        BUILT_IN_TYPE.put(ImmutableCollection.class.getCanonicalName(), ImmutableCollection.class);
-        BUILT_IN_TYPE.put(ImmutableSortedSet.class.getCanonicalName(), ImmutableSortedSet.class);
-        BUILT_IN_TYPE.put(ImmutableNavigableSet.class.getCanonicalName(), ImmutableNavigableSet.class);
-        BUILT_IN_TYPE.put(ImmutableSortedMap.class.getCanonicalName(), ImmutableSortedMap.class);
-        BUILT_IN_TYPE.put(ImmutableNavigableMap.class.getCanonicalName(), ImmutableNavigableMap.class);
-        BUILT_IN_TYPE.put(ImmutableBiMap.class.getCanonicalName(), ImmutableBiMap.class);
-
-        BUILT_IN_TYPE.put(Type.class.getCanonicalName(), Type.class);
-        BUILT_IN_TYPE.put(Dataset.class.getCanonicalName(), Dataset.class);
-        BUILT_IN_TYPE.put(RowDataset.class.getCanonicalName(), RowDataset.class);
-        BUILT_IN_TYPE.put(Sheet.class.getCanonicalName(), Sheet.class);
-
-        BUILT_IN_TYPE.put(Map.Entry.class.getCanonicalName(), Map.Entry.class);
-        BUILT_IN_TYPE.put("java.util.Map.Entry", Map.Entry.class);
+        register(boolean.class, char.class, byte.class, short.class, int.class, long.class, float.class, double.class, Boolean.class, Character.class,
+                Byte.class, Short.class, Integer.class, Long.class, Float.class, Double.class, String.class, Enum.class, Class.class, Object.class,
+                BigInteger.class, BigDecimal.class, Calendar.class, GregorianCalendar.class, XMLGregorianCalendar.class, Collection.class, List.class,
+                ArrayList.class, LinkedList.class, Stack.class, Vector.class, Set.class, HashSet.class, LinkedHashSet.class, SortedSet.class,
+                NavigableSet.class, TreeSet.class, Queue.class, Deque.class, BlockingDeque.class, ArrayDeque.class, ArrayBlockingQueue.class,
+                LinkedBlockingQueue.class, ConcurrentLinkedQueue.class, LinkedBlockingDeque.class, ConcurrentLinkedDeque.class, PriorityQueue.class,
+                DelayQueue.class, Map.class, HashMap.class, LinkedHashMap.class, IdentityHashMap.class, ConcurrentMap.class, ConcurrentHashMap.class,
+                SortedMap.class, NavigableMap.class, TreeMap.class, Iterator.class, File.class, InputStream.class, ByteArrayInputStream.class,
+                FileInputStream.class, OutputStream.class, ByteArrayOutputStream.class, FileOutputStream.class, Reader.class, StringReader.class,
+                FileReader.class, InputStreamReader.class, Writer.class, StringWriter.class, FileWriter.class, OutputStreamWriter.class, Date.class, Time.class,
+                Timestamp.class, Blob.class, Clob.class, NClob.class, SQLXML.class, RowId.class, URL.class, URI.class, BooleanList.class, CharList.class,
+                ByteList.class, ShortList.class, IntList.class, LongList.class, FloatList.class, DoubleList.class, MutableBoolean.class, MutableChar.class,
+                MutableByte.class, MutableShort.class, MutableInt.class, MutableLong.class, MutableFloat.class, MutableDouble.class, OptionalBoolean.class,
+                OptionalChar.class, OptionalByte.class, OptionalShort.class, OptionalInt.class, OptionalLong.class, OptionalFloat.class, OptionalDouble.class,
+                Optional.class, Nullable.class, Holder.class, Pair.class, Triple.class, Tuple.class, Tuple1.class, Tuple2.class, Tuple3.class, Tuple4.class,
+                Tuple5.class, Tuple6.class, Tuple7.class, Tuple8.class, Tuple9.class, Fraction.class, Range.class, Duration.class, BiMap.class,
+                ListMultimap.class, SetMultimap.class, Multimap.class, Multiset.class, HBaseColumn.class, ImmutableList.class, ImmutableSet.class,
+                ImmutableMap.class, ImmutableCollection.class, ImmutableSortedSet.class, ImmutableNavigableSet.class, ImmutableSortedMap.class,
+                ImmutableNavigableMap.class, ImmutableBiMap.class, Type.class, Dataset.class, RowDataset.class, Sheet.class, Map.Entry.class, Instant.class,
+                LocalDate.class, LocalDateTime.class, LocalTime.class, OffsetDateTime.class, OffsetTime.class, ZonedDateTime.class, Year.class,
+                YearMonth.class);
         BUILT_IN_TYPE.put("Map.Entry", Map.Entry.class);
 
-        BUILT_IN_TYPE.put(java.time.Duration.class.getCanonicalName(), java.time.Duration.class);
-        BUILT_IN_TYPE.put(Instant.class.getCanonicalName(), Instant.class);
-        BUILT_IN_TYPE.put(LocalDate.class.getCanonicalName(), LocalDate.class);
-        BUILT_IN_TYPE.put(LocalDateTime.class.getCanonicalName(), LocalDateTime.class);
-        BUILT_IN_TYPE.put(LocalTime.class.getCanonicalName(), LocalTime.class);
-        BUILT_IN_TYPE.put(OffsetDateTime.class.getCanonicalName(), OffsetDateTime.class);
-        BUILT_IN_TYPE.put(OffsetTime.class.getCanonicalName(), OffsetTime.class);
-        BUILT_IN_TYPE.put(ZonedDateTime.class.getCanonicalName(), ZonedDateTime.class);
-        BUILT_IN_TYPE.put(Year.class.getCanonicalName(), Year.class);
-        BUILT_IN_TYPE.put(YearMonth.class.getCanonicalName(), YearMonth.class);
-
-        BUILT_IN_TYPE.put(java.util.Optional.class.getCanonicalName(), java.util.Optional.class);
-        BUILT_IN_TYPE.put(java.util.OptionalInt.class.getCanonicalName(), java.util.OptionalInt.class);
-        BUILT_IN_TYPE.put(java.util.OptionalLong.class.getCanonicalName(), java.util.OptionalLong.class);
-        BUILT_IN_TYPE.put(java.util.OptionalDouble.class.getCanonicalName(), java.util.OptionalDouble.class);
-
-        Set<Class<?>> classes = new LinkedHashSet<>(BUILT_IN_TYPE.values());
-        for (final Class<?> cls : classes) {
-            Class<?> arrayClass = cls;
-
-            for (int i = 0; i < 7; i++) {
-                arrayClass = java.lang.reflect.Array.newInstance(arrayClass, 0).getClass();
-
-                BUILT_IN_TYPE.put(arrayClass.getCanonicalName(), arrayClass);
-            }
-        }
-
-        classes = new LinkedHashSet<>(BUILT_IN_TYPE.values());
-
-        for (final Class<?> cls : classes) {
-            if (cls.getCanonicalName().startsWith("java.util.Date") || cls.getCanonicalName().startsWith("java.time.Duration")
-                    || cls.getCanonicalName().startsWith("java.util.Optional")) {
-                continue;
-            }
-
-            BUILT_IN_TYPE.put(cls.getSimpleName(), cls);
-        }
-
-        BUILT_IN_TYPE.put("JUDate", java.util.Date.class);
-
-        BUILT_IN_TYPE.put("JdkDuration", java.time.Duration.class);
-
-        BUILT_IN_TYPE.put("JdkOptional", java.util.Optional.class);
-        BUILT_IN_TYPE.put("JdkOptionalInt", java.util.OptionalInt.class);
-        BUILT_IN_TYPE.put("JdkOptionalLong", java.util.OptionalLong.class);
-        BUILT_IN_TYPE.put("JdkOptionalDouble", java.util.OptionalDouble.class);
-
+        // These simple names already designate SQL or Abacus classes.
+        register(java.util.Date.class, "JUDate");
+        register(java.time.Duration.class, "JdkDuration");
+        register(java.util.Optional.class, "JdkOptional");
+        register(java.util.OptionalInt.class, "JdkOptionalInt");
+        register(java.util.OptionalLong.class, "JdkOptionalLong");
+        register(java.util.OptionalDouble.class, "JdkOptionalDouble");
     }
 
-    private static final Map<String, String> builtinTypeNameMap = new HashMap<>(100);
+    private static void register(final Class<?>... classes) {
+        for (final Class<?> cls : classes) {
+            register(cls, cls.getSimpleName());
+        }
+    }
+
+    private static void register(final Class<?> cls, final String alias) {
+        BUILT_IN_TYPE.put(cls.getCanonicalName(), cls);
+        BUILT_IN_TYPE.put(alias, cls);
+    }
+
+    private static final Map<String, String> builtinTypeNameMap = HashMap.newHashMap(52);
 
     static {
-        builtinTypeNameMap.put(boolean[].class.getName(), "boolean[]");
-        builtinTypeNameMap.put(char[].class.getName(), "char[]");
-        builtinTypeNameMap.put(byte[].class.getName(), "byte[]");
-        builtinTypeNameMap.put(short[].class.getName(), "short[]");
-        builtinTypeNameMap.put(int[].class.getName(), "int[]");
-        builtinTypeNameMap.put(long[].class.getName(), "long[]");
-        builtinTypeNameMap.put(float[].class.getName(), "float[]");
-        builtinTypeNameMap.put(double[].class.getName(), "double[]");
+        for (final Class<?> cls : new Class<?>[] { boolean.class, char.class, byte.class, short.class, int.class, long.class, float.class, double.class,
+                Boolean.class, Character.class, Byte.class, Short.class, Integer.class, Long.class, Float.class, Double.class, String.class, CharSequence.class,
+                Number.class, Object.class }) {
+            final String descriptor = cls.arrayType().getName();
+            final String name = cls.getSimpleName() + "[]";
+            builtinTypeNameMap.put(descriptor, name);
+            builtinTypeNameMap.put("class " + descriptor, name);
 
-        builtinTypeNameMap.put(Boolean[].class.getName(), "Boolean[]");
-        builtinTypeNameMap.put(Character[].class.getName(), "Character[]");
-        builtinTypeNameMap.put(Byte[].class.getName(), "Byte[]");
-        builtinTypeNameMap.put(Short[].class.getName(), "Short[]");
-        builtinTypeNameMap.put(Integer[].class.getName(), "Integer[]");
-        builtinTypeNameMap.put(Long[].class.getName(), "Long[]");
-        builtinTypeNameMap.put(Float[].class.getName(), "Float[]");
-        builtinTypeNameMap.put(Double[].class.getName(), "Double[]");
-
-        builtinTypeNameMap.put(String[].class.getName(), "String[]");
-        builtinTypeNameMap.put(CharSequence[].class.getName(), "CharSequence[]");
-        builtinTypeNameMap.put(Number[].class.getName(), "Number[]");
-        builtinTypeNameMap.put(Object[].class.getName(), "Object[]");
-
-        for (final Map.Entry<String, String> entry : new ArrayList<>(builtinTypeNameMap.entrySet())) {
-            builtinTypeNameMap.put("class " + entry.getKey(), entry.getValue());
+            if (!cls.isPrimitive()) {
+                builtinTypeNameMap.put(cls.getName(), cls.getSimpleName());
+            }
         }
-
-        builtinTypeNameMap.put(Boolean.class.getName(), "Boolean");
-        builtinTypeNameMap.put(Character.class.getName(), "Character");
-        builtinTypeNameMap.put(Byte.class.getName(), "Byte");
-        builtinTypeNameMap.put(Short.class.getName(), "Short");
-        builtinTypeNameMap.put(Integer.class.getName(), "Integer");
-        builtinTypeNameMap.put(Long.class.getName(), "Long");
-        builtinTypeNameMap.put(Float.class.getName(), "Float");
-        builtinTypeNameMap.put(Double.class.getName(), "Double");
-
-        builtinTypeNameMap.put(String.class.getName(), "String");
-        builtinTypeNameMap.put(CharSequence.class.getName(), "CharSequence");
-        builtinTypeNameMap.put(Number.class.getName(), "Number");
-        builtinTypeNameMap.put(Object.class.getName(), "Object");
     }
 
-    // Matches a complete "java.lang." token that is followed by a class name (uppercase). Hoisted out of
-    // formatParameterizedTypeName, which used String.replaceAll and so recompiled it on every call.
-    private static final Pattern JAVA_LANG_PREFIX = Pattern.compile("(?<![\\w.$])java\\.lang\\.(?=[A-Z])");
-    private static final Pattern CLASS_OR_INTERFACE_PREFIX = Pattern.compile("(?<![\\p{javaJavaIdentifierPart}.$])(?:class|interface) ");
-
-    private static final Map<String, String> SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME = new HashMap<>();
-
-    static {
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(boolean.class.getName(), "Z");
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(char.class.getName(), "C");
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(byte.class.getName(), "B");
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(short.class.getName(), "S");
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(int.class.getName(), "I");
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(long.class.getName(), "J");
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(float.class.getName(), "F");
-        SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.put(double.class.getName(), "D");
-    }
-
-    private static final Map<String, Class<?>> clsNamePool = new ConcurrentCacheMap<>(POOL_SIZE);
+    private static final Map<String, Class<?>> clsNamePool = new ConcurrentCacheMap<>(64);
 
     // Separate lazy values avoid resolving unrelated reflection metadata during a simple name lookup.
     // ClassValue permits the class and metadata referencing it to be collected together.
@@ -739,16 +315,16 @@ public final class ClassUtil {
 
     private static final ClassValue<Class<?>> enclosingClassPool = classValue(Class::getEnclosingClass);
 
-    private static final ClassValue<Map<List<Class<?>>, Constructor<?>>> classDeclaredConstructorPool = classValue(cls -> new ConcurrentHashMap<>());
+    private static final ClassValue<Map<Object, Constructor<?>>> classDeclaredConstructorPool = classValue(ClassUtil::declaredConstructors);
 
-    private static final ClassValue<Map<String, Method>> classNoArgDeclaredMethodPool = classValue(cls -> new ConcurrentHashMap<>());
+    private static final ClassValue<MethodPool<Method>> classNoArgDeclaredMethodPool = classValue(cls -> new MethodPool<>());
 
-    private static final ClassValue<Map<String, Map<List<Class<?>>, Method>>> classDeclaredMethodPool = classValue(cls -> new ConcurrentHashMap<>());
+    private static final ClassValue<MethodPool<Map<Object, Method>>> classDeclaredMethodPool = classValue(cls -> new MethodPool<>());
 
     // Exact declared names remain cacheable; arbitrary case-insensitive caller spellings have bounded admission.
     private static final int METHOD_ALIAS_CACHE_LIMIT = 256;
 
-    private static <V> ClassValue<V> classValue(final java.util.function.Function<Class<?>, V> factory) {
+    private static <V> ClassValue<V> classValue(final Function<Class<?>, V> factory) {
         return new ClassValue<>() {
             @Override
             protected V computeValue(final Class<?> type) {
@@ -791,108 +367,24 @@ public final class ClassUtil {
     }
 
     /**
-     * Percent-decodes the path component of a {@code file:}/{@code jar:} URL, leaving the path's shape
-     * (leading {@code '/'}, {@code '/'} separators, {@code jar:} {@code '!'} marker) untouched.
+     * Decodes UTF-8 escapes in a classpath URL. Literal plus signs and malformed escapes
+     * are preserved. Invalid UTF-8 bytes use the JDK replacement character.
      *
-     * <p>Two things this deliberately does <b>not</b> do:</p>
-     * <ul>
-     *   <li>It does not use {@link java.net.URLDecoder}: that applies
-     *       {@code application/x-www-form-urlencoded} rules, so a literal {@code '+'} in a directory
-     *       name would silently become a space.</li>
-     *   <li>It does not decode only {@code "%20"}, which is what this used to do: {@code '#'}
-     *       ({@code %23}), {@code '+'} ({@code %2B}) and every non-ASCII character stayed escaped, so
-     *       the returned path did not name an existing file.</li>
-     * </ul>
-     *
-     * <p>Escape sequences are decoded as UTF-8, matching how the JDK's class loaders encode
-     * classpath URLs. Nothing here throws - this is a diagnostic/scanning path where a best-effort answer
-     * beats a failure - but the two malformed cases are handled differently:</p>
-     * <ul>
-     *   <li>A malformed <i>escape</i> - a {@code '%'} not followed by two ASCII hexadecimal digits - is left
-     *       <b>verbatim</b>: {@code "/bad%ZZ"} decodes to {@code "/bad%ZZ"}.</li>
-     *   <li>A well-formed escape run whose <i>bytes</i> are not valid UTF-8 is decoded with the JDK's
-     *       replacement policy, so those bytes become {@code U+FFFD} and the original values are lost:
-     *       {@code "/opt/caf%E9/app.jar"} (an ISO-8859-1 {@code e} with an acute accent) decodes to
-     *       {@code "/opt/caf�/app.jar"}. Such a path names no existing file, which is the intended
-     *       outcome for a scan - it is simply skipped.</li>
-     * </ul>
-     *
-     * @param path the raw (still percent-encoded) path component of a URL
-     * @return the decoded path
+     * @param path the raw URL path, possibly {@code null}
+     * @return the decoded path, or {@code null} for null input
      */
     private static String decodeUrlPath(final String path) {
-        if (path == null || path.indexOf('%') < 0) {
-            return path;
-        }
-
-        final int len = path.length();
-        final StringBuilder sb = new StringBuilder(len);
-        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-
-        for (int i = 0; i < len;) {
-            final char ch = path.charAt(i);
-
-            if (ch != '%') {
-                sb.append(ch);
-                i++;
-                continue;
-            }
-
-            // Collect the whole run of escapes so a multi-byte UTF-8 character decodes as one unit.
-            bytes.reset();
-            int j = i;
-
-            while (j + 2 < len && path.charAt(j) == '%') {
-                final int hi = hexDigit(path.charAt(j + 1));
-                final int lo = hexDigit(path.charAt(j + 2));
-
-                if (hi < 0 || lo < 0) {
-                    break;
-                }
-
-                bytes.write((hi << 4) + lo);
-                j += 3;
-            }
-
-            if (j == i) { // '%' not followed by two hex digits: keep it verbatim.
-                sb.append(ch);
-                i++;
-            } else {
-                sb.append(bytes.toString(Charsets.UTF_8));
-                i = j;
-            }
-        }
-
-        return sb.toString();
-    }
-
-    /**
-     * Returns the numeric value of a single ASCII hexadecimal digit, or {@code -1} if {@code c} is not one.
-     *
-     * <p>Deliberately not {@link Character#digit(char, int)}: that also accepts non-ASCII digits (Arabic-Indic
-     * and friends), which are not legal in a percent-encoded octet - such an escape has to stay verbatim rather
-     * than decode to a byte. {@code IOUtil} keeps its own copy of this helper for the same reason; it is not
-     * shared, so that this low-level path does not have to run {@code IOUtil}'s class initializer.</p>
-     *
-     * @param c the character to decode
-     * @return the value {@code 0}..{@code 15}, or {@code -1} if {@code c} is not an ASCII hexadecimal digit
-     */
-    private static int hexDigit(final char c) {
-        if (c >= '0' && c <= '9') {
-            return c - '0';
-        } else if (c >= 'A' && c <= 'F') {
-            return c - 'A' + 10;
-        } else if (c >= 'a' && c <= 'f') {
-            return c - 'a' + 10;
-        }
-
-        return -1;
+        return URLEncodedUtil.decodeUrlComponent(path);
     }
 
     /**
      * Returns the Class object associated with the class or interface with the given string name.
      * This method supports primitive types (boolean, char, byte, short, int, long, float, double)
      * and array types with format {@code java.lang.String[]}.
+     *
+     * <p>Resolving an array does not initialize its component class, including when
+     * nested classes are written with dots. Resolving a non-array class by name may
+     * initialize it. Built-in names and aliases use class literals.</p>
      *
      * <p>The method also handles:</p>
      * <ul>
@@ -918,120 +410,80 @@ public final class ClassUtil {
      * @throws IllegalArgumentException if {@code className} is {@code null}
      *         or if the class cannot be located by the specified name.
      */
+    @SuppressWarnings("unchecked")
     public static <T> Class<T> forName(final String className) throws IllegalArgumentException {
         N.checkArgNotNull(className, cs.className);
 
-        return forName(className, true);
-    }
-
-    /**
-     * Supports primitive types: boolean, char, byte, short, int, long, float, double. And array type with format {@code java.lang.String[]}.
-     *
-     * @param <T> the class type represented by the returned {@code Class} object
-     * @param className the fully qualified class name
-     * @param cacheResult {@code true} to cache the result, {@code false} otherwise
-     * @return the Class object for the specified class name
-     * @throws IllegalArgumentException if no class can be located by {@code className}.
-     */
-    @SuppressWarnings("unchecked")
-    private static <T> Class<T> forName(final String className, final boolean cacheResult) throws IllegalArgumentException {
         Class<?> cls = BUILT_IN_TYPE.get(className);
 
-        if (cls != null) {
-            return (Class<T>) cls;
+        if (cls == null) {
+            cls = clsNamePool.get(className);
         }
-
-        cls = clsNamePool.get(className);
 
         if (cls == null) {
             final int arrayIndex = className.indexOf("[]");
 
-            if (arrayIndex < 0) {
-                try {
-                    cls = Class.forName(className); // NOSONAR
-                } catch (final ClassNotFoundException e) {
-                    if (className.indexOf(SK._PERIOD) < 0 && !SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.containsKey(className)) {
-                        try {
-                            cls = Class.forName("java.lang." + className); // NOSONAR
-                        } catch (final ClassNotFoundException e1) {
-                            // ignore.
-                        }
-                    }
-                }
+            try {
+                cls = arrayIndex < 0 ? resolveClass(className, true) : resolveArray(className, arrayIndex);
+            } catch (final ClassNotFoundException e) {
+                throw new IllegalArgumentException("No class found by name: " + className, e);
             }
 
-            if (cls == null) {
-                if (arrayIndex > 0) {
-                    final String componentTypeName = className.substring(0, arrayIndex);
-                    final String temp = className.replace("[]", ""); //NOSONAR
-
-                    if (componentTypeName.equals(temp)) {
-                        final int dimensions = (className.length() - temp.length()) / 2;
-                        final String prefixOfArray = "[".repeat(dimensions);
-
-                        final String symbolOfPrimitiveArrayClassName = SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.get(componentTypeName);
-
-                        if (symbolOfPrimitiveArrayClassName != null) {
-                            try {
-                                cls = Class.forName(prefixOfArray + symbolOfPrimitiveArrayClassName); // NOSONAR
-                            } catch (final ClassNotFoundException e2) {
-                                // ignore.
-                            }
-                        } else {
-                            try {
-                                // Try the literal binary name first ($-spelled nested classes, plain classes).
-                                cls = Class.forName(prefixOfArray + "L" + componentTypeName + ";"); // NOSONAR
-                            } catch (final ClassNotFoundException e3) {
-                                try {
-                                    // Resolve the component name like any other class name ("String",
-                                    // dot-spelled nested classes, ...) and build the array from its binary
-                                    // name. Type.of-based reconstruction is lossy (e.g. SimpleEntry's Type
-                                    // normalizes to Map.Entry), so resolve the actual class instead.
-                                    final Class<?> componentClass = forName(componentTypeName, cacheResult);
-
-                                    cls = Class.forName(prefixOfArray + "L" + componentClass.getName() + ";"); // NOSONAR
-                                } catch (final ClassNotFoundException | IllegalArgumentException e4) {
-                                    // ignore.
-                                }
-                            }
-                        }
-                    }
-                } else if (arrayIndex < 0) {
-                    String newClassName = className;
-                    int lastIndex = -1;
-
-                    while ((lastIndex = newClassName.lastIndexOf(SK._PERIOD)) > 0) {
-                        newClassName = newClassName.substring(0, lastIndex) + "$" + newClassName.substring(lastIndex + 1);
-
-                        try {
-                            cls = Class.forName(newClassName); // NOSONAR
-                            break;
-                        } catch (final ClassNotFoundException e3) {
-                            // ignore.
-                        }
-                    }
-
-                    // Support dot-spelled nested classes in java.lang (e.g. "Thread.State", "ProcessBuilder.Redirect.Type").
-                    if (cls == null && newClassName.indexOf(SK._PERIOD) < 0 && !newClassName.equals(className)) {
-                        try {
-                            cls = Class.forName("java.lang." + newClassName); // NOSONAR
-                        } catch (final ClassNotFoundException e4) {
-                            // ignore.
-                        }
-                    }
-                }
-            }
-
-            if (cls == null) {
-                throw new IllegalArgumentException("No class found by name: " + className);
-            }
-
-            if (cacheResult) {
-                clsNamePool.put(className, cls);
-            }
+            clsNamePool.put(className, cls);
         }
 
         return (Class<T>) cls;
+    }
+
+    private static Class<?> resolveArray(final String name, final int arrayIndex) throws ClassNotFoundException {
+        final int suffixLength = name.length() - arrayIndex;
+
+        if (arrayIndex == 0 || name.charAt(0) == '[' || suffixLength > 255 * 2 || (suffixLength & 1) != 0) {
+            throw new ClassNotFoundException(name);
+        }
+
+        for (int i = arrayIndex + 2; i < name.length(); i += 2) {
+            if (!name.startsWith("[]", i)) {
+                throw new ClassNotFoundException(name);
+            }
+        }
+
+        final String componentName = name.substring(0, arrayIndex);
+        Class<?> cls = BUILT_IN_TYPE.get(componentName);
+
+        if (cls == null) {
+            // Keep the component out of the name cache. A subsequent lookup for the component
+            // itself must still initialize it, even when its array was resolved first.
+            cls = resolveClass(componentName, false);
+        }
+
+        for (int i = 0; i < suffixLength; i += 2) {
+            cls = cls.arrayType();
+        }
+
+        return cls;
+    }
+
+    private static Class<?> resolveClass(final String name, final boolean initialize) throws ClassNotFoundException {
+        final ClassLoader loader = ClassUtil.class.getClassLoader();
+        String candidate = name;
+
+        while (true) {
+            try {
+                return Class.forName(candidate, initialize, loader); // NOSONAR
+            } catch (final ClassNotFoundException e) {
+                // Try a binary nested name one separator at a time, starting at the innermost class.
+                final int separator = candidate.lastIndexOf('.');
+
+                if (separator < 0) {
+                    return Class.forName("java.lang." + candidate, initialize, loader); // NOSONAR
+                } else if (separator == 0) {
+                    throw e;
+                }
+
+                candidate = candidate.substring(0, separator) + '$' + candidate.substring(separator + 1);
+            }
+        }
     }
 
     // Superclasses/Superinterfaces. Copied from Apache Commons Lang under Apache License v2.
@@ -1172,10 +624,11 @@ public final class ClassUtil {
      * List<Class<?>> classes = ClassUtil.findClassesInPackage("com.example.myapp", true, false);
      * }</pre>
      *
-     * @param packageName the name of the package to search for classes
+     * @param packageName the package name. A single trailing separator is optional.
      * @param isRecursive if {@code true}, searches recursively in sub-packages
      * @param skipClassLoadingException if {@code true}, skips classes that cannot be loaded and continues scanning
-     * @return a list of classes in the specified package. The classes are loaded but NOT initialized.
+     * @return a modifiable list of distinct classes in first-discovery order. Scanning loads classes
+     *         without requesting initialization.
      *         Classes with no canonical name - anonymous and local classes, any class nested inside one of
      *         those, and hidden classes - are excluded, as are {@code package-info} files, exactly as in
      *         {@link #findClassesInPackage(String, boolean, boolean, Predicate)}.
@@ -1191,187 +644,37 @@ public final class ClassUtil {
     }
 
     /**
-     * Retrieves a filtered list of classes in the specified package by scanning the classpath and applying
-     * a configurable predicate filter. This method provides advanced package scanning capabilities with
-     * comprehensive error handling, recursive sub-package traversal, and flexible class filtering options
-     * essential for framework development, plugin systems, and dynamic class discovery scenarios in
-     * enterprise applications requiring runtime class enumeration and analysis.
+     * Scans package directories and top-level archives exposed by the defining class loader
+     * or, if no matching resources are found, the system class loader. Supports {@code jar:},
+     * {@code zip:} and {@code wsjar:} archive URLs regardless of the filename extension.
+     * JDK runtime images and nested archives are not supported.
      *
-     * <p>This method performs classpath scanning to discover classes within the specified package hierarchy.
-     * It scans file system directories and top-level JARs located via {@code ClassUtil.class.getClassLoader()}
-     * and the system class loader. Literal archive punctuation in a directory or file name is preserved;
-     * only an archive resource's unescaped {@code !/} separator identifies its archive boundary.
-     * Archive protocols {@code jar:}, {@code zip:}, and {@code wsjar:} are supported.</p>
+     * <p>Classes are loaded without requesting initialization. A predicate can itself trigger
+     * initialization by using a class. Predicate failures propagate regardless of the
+     * {@code skipClassLoadingException} flag.</p>
      *
-     * <p><b>⚠️ IMPORTANT - JDK Package Limitation:</b>
-     * This method does not work for JDK core packages (e.g., java.lang, java.util, javax.swing) as these
-     * packages are typically loaded from the bootstrap classpath and may not be accessible through
-     * standard resource enumeration mechanisms. Use this method only for application-specific packages
-     * and third-party library packages available on the standard classpath.</p>
-     *
-     * <p><b>Key Features and Capabilities:</b></p>
-     * <ul>
-     *   <li><b>Recursive Package Scanning:</b> Optional deep traversal of package hierarchies and sub-packages</li>
-     *   <li><b>Flexible Class Filtering:</b> Predicate-based filtering for selective class discovery</li>
-     *   <li><b>Error Recovery:</b> Configurable handling of class loading failures during scanning</li>
-     *   <li><b>JAR File Support:</b> Comprehensive scanning of classes within JAR archives</li>
-     *   <li><b>ClassLoader Compatibility:</b> Works with various class loader implementations</li>
-     *   <li><b>Performance Optimized:</b> Efficient scanning algorithms minimizing I/O overhead</li>
-     * </ul>
-     *
-     * <p><b>Scanning Process and Algorithm:</b></p>
-     * <ol>
-     *   <li><b>Resource Discovery:</b> Locate package resources on classpath using class loader</li>
-     *   <li><b>Path Analysis:</b> Determine if resources are file system directories or JAR entries</li>
-     *   <li><b>Class Enumeration:</b> Recursively enumerate .class files based on recursive flag</li>
-     *   <li><b>Class Loading:</b> Attempt to load each discovered class using appropriate class loader</li>
-     *   <li><b>Error Handling:</b> Skip or propagate class loading errors based on configuration</li>
-     *   <li><b>Filtering:</b> Apply predicate filter to loaded classes for selective inclusion</li>
-     *   <li><b>Result Assembly:</b> Collect filtered classes into result list for return</li>
-     * </ol>
-     *
-     * <p><b>Use Cases and Applications:</b></p>
-     * <ul>
-     *   <li><b>Plugin Systems:</b> Dynamic discovery of plugin classes implementing specific interfaces</li>
-     *   <li><b>Framework Development:</b> Automatic registration of components, services, and handlers</li>
-     *   <li><b>Testing Frameworks:</b> Discovery of test classes and test suites for automated execution</li>
-     *   <li><b>Configuration Management:</b> Enumeration of configuration classes for property binding</li>
-     *   <li><b>Dependency Injection:</b> Discovery of annotated classes for container registration</li>
-     *   <li><b>Code Analysis:</b> Static analysis tools requiring comprehensive class enumeration</li>
-     * </ul>
-     *
-     * <p><b>Common Usage Patterns:</b></p>
      * <pre>{@code
-     * // Basic package scanning for all classes
-     * List<Class<?>> allClasses = ClassUtil.findClassesInPackage(
-     *     "com.example.myapp",
-     *     true,
-     *     true,
-     *     Fn.alwaysTrue()
-     * );
-     *
-     * // Filter for interface classes only
-     * List<Class<?>> interfaces = ClassUtil.findClassesInPackage(
-     *     "com.example.api",
-     *     true,
-     *     false,
-     *     Class::isInterface
-     * );
-     *
-     * // Find classes with specific annotation
-     * List<Class<?>> services = ClassUtil.findClassesInPackage(
-     *     "com.example.services",
-     *     true,
-     *     true,
-     *     cls -> cls.isAnnotationPresent(Service.class)
-     * );
-     *
-     * // Find concrete implementation classes
-     * List<Class<?>> implementations = ClassUtil.findClassesInPackage(
-     *     "com.example.impl",
-     *     false,
-     *     true,
-     *     cls -> !cls.isInterface() && !Modifier.isAbstract(cls.getModifiers())
-     * );
+     * List<Class<?>> services = ClassUtil.findClassesInPackage("com.example.services", true, false,
+     *         cls -> cls.isAnnotationPresent(Service.class));
      * }</pre>
      *
-     * <p><b>Advanced Filtering Examples:</b></p>
-     * <pre>{@code
-     * // Complex predicate combining multiple criteria
-     * Predicate<Class<?>> complexFilter = cls ->
-     *     !cls.isInterface() &&
-     *     !Modifier.isAbstract(cls.getModifiers()) &&
-     *     cls.isAnnotationPresent(Component.class) &&
-     *     Arrays.stream(cls.getInterfaces())
-     *           .anyMatch(intf -> intf.equals(Processor.class));
-     *
-     * List<Class<?>> processors = ClassUtil.findClassesInPackage(
-     *     "com.example.processors",
-     *     true,
-     *     true,
-     *     complexFilter
-     * );
-     *
-     * // Filter by class hierarchy
-     * List<Class<?>> subclasses = ClassUtil.findClassesInPackage(
-     *     "com.example.handlers",
-     *     true,
-     *     false,
-     *     cls -> BaseHandler.class.isAssignableFrom(cls) &&
-     *            !cls.equals(BaseHandler.class)
-     * );
-     * }</pre>
-     *
-     * <p><b>Discovered classes are loaded without requesting initialization.</b> The scan does not itself
-     * invoke their static initializers, so a class whose {@code <clinit>} would fail or block can still be
-     * discovered. Class-loader code and the supplied predicate may have side effects of their own; a predicate
-     * can also trigger initialization by actively using a class.</p>
-     *
-     * <p><b>Error Handling Strategies:</b></p>
-     * <ul>
-     *   <li><b>Skip Loading Errors (skipClassLoadingException = true):</b>
-     *       <ul>
-     *         <li>Continues scanning when individual classes fail to load (a missing dependency of a scanned
-     *             class surfaces as {@code ClassNotFoundException} or a {@link LinkageError})</li>
-     *         <li>Logs warnings for failed class loading attempts</li>
-     *         <li>Suitable for exploratory scanning and plugin discovery</li>
-     *         <li>Prevents single malformed class from stopping entire scan</li>
-     *       </ul>
-     *   </li>
-     *   <li><b>Fail Fast (skipClassLoadingException = false):</b>
-     *       <ul>
-     *         <li>Throws exception immediately when class loading fails</li>
-     *         <li>Ensures all discovered classes are successfully loadable</li>
-     *         <li>Suitable for strict validation and deployment verification</li>
-     *         <li>Provides precise error reporting for debugging purposes</li>
-     *       </ul>
-     *   </li>
-     * </ul>
-     *
-     * <p><b>Performance Considerations:</b></p>
-     * <ul>
-     *   <li><b>Classpath Size Impact:</b> Scanning time increases with classpath complexity</li>
-     *   <li><b>JAR File Overhead:</b> Additional I/O cost for scanning classes within JAR archives</li>
-     *   <li><b>Recursive Scanning Cost:</b> Deep package hierarchies increase scanning time</li>
-     *   <li><b>Class Loading Overhead:</b> Loading and linking classes incurs work even without initialization</li>
-     *   <li><b>Memory Usage:</b> Large result sets consume significant memory</li>
-     * </ul>
-     *
-     * <p><b>Security and ClassLoader Considerations:</b></p>
-     * <ul>
-     *   <li><b>ClassLoader Context:</b> Uses {@code ClassUtil.class.getClassLoader()} first, then the system class loader</li>
-     *   <li><b>Security Manager:</b> Respects security manager restrictions on class loading</li>
-     *   <li><b>Package Access:</b> May fail for packages with restricted access permissions</li>
-     *   <li><b>Module System:</b> Limited compatibility with Java 9+ module system restrictions</li>
-     * </ul>
-     *
-     * <p><b>Debugging and Troubleshooting:</b></p>
-     * <ul>
-     *   <li><b>Empty Results:</b> Check package name spelling and classpath configuration</li>
-     *   <li><b>Class Loading Failures:</b> Enable debug logging to identify problematic classes</li>
-     *   <li><b>Performance Issues:</b> Use non-recursive scanning for large package hierarchies</li>
-     *   <li><b>Memory Consumption:</b> Implement result streaming for large class sets</li>
-     * </ul>
-     *
-     * @param packageName the fully qualified name of the package to scan for classes (e.g., "com.example.services").
-     *                Must not be {@code null} or empty. Packages in the JDK runtime image are not supported.
+     * @param packageName the fully qualified name of the package to scan (e.g., "com.example.services").
+     *                Periods, slashes and backslashes separate segments. A single trailing separator is optional.
+     *                Packages in the JDK runtime image are not supported.
      * @param isRecursive if {@code true}, recursively scans sub-packages within the specified package hierarchy.
      *                    If {@code false}, scans only the immediate package without descending into sub-packages.
      * @param skipClassLoadingException if {@code true}, continues scanning when individual classes fail to load,
      *                                  logging warnings for failed attempts. If {@code false}, throws an exception
      *                                  immediately when any class loading operation fails.
-     * @param predicate a filtering predicate applied to each successfully loaded class. Only classes for which
-     *                  this predicate returns {@code true} are included in the result list.
-     *                  Use {@code Fn.alwaysTrue()} to include all discovered classes without filtering.
-     * @return a list containing all classes found in the specified package that satisfy the predicate filter.
-     *         Returns an empty list if no matching classes are found. The list is modifiable and preserves
-     *         discovery order; duplicate classes may appear if multiple resources overlap.
-     *         Classes with no canonical name are excluded: a class whose {@link Class#getCanonicalName()} is
-     *         {@code null} - anonymous and local classes, any class nested inside one of those, and hidden
-     *         classes - is skipped before {@code predicate} is applied, so the predicate never sees it.
-     *         {@code package-info.class} files are skipped the same way: they hold package annotations, not a
-     *         class declared in the package. When scanning recursively, sub-directories whose names
-     *         contain a {@code '.'} (resource folders such as {@code "v1.2"}) cannot be packages and are skipped.
+     * @param predicate a filter applied once per eligible class, even when multiple classpath entries
+     *                  expose that class and the filter rejects it. Use {@code Fn.alwaysTrue()} to accept all classes.
+     * @return a modifiable list of matching classes in first-discovery order, empty if no classes match.
+     *         Overlapping directories and archives contribute each class only once.
+     *         Classes without a canonical name, including anonymous and local classes, their nested
+     *         classes and hidden classes, are skipped before the predicate runs.
+     *         {@code package-info.class} files are skipped because they hold package annotations.
+     *         Scans skip empty or dotted directory names and files with dots before the {@code .class}
+     *         extension, so a file named {@code sub.Widget.class} cannot stand for {@code sub/Widget.class}.
      * @throws IllegalArgumentException if {@code packageName} is {@code null} or empty, or has an empty segment (such as
      *         {@code ".a"} or {@code "a..b"}), or if no resources are found for the specified package (e.g., the package
      *         does not exist or is a JDK package), or if {@code predicate} is {@code null}.
@@ -1399,7 +702,7 @@ public final class ClassUtil {
             throw new IllegalArgumentException("Invalid package name: " + packageName);
         }
 
-        final PackageResources packageResources = getResources(packageName);
+        final PackageResources packageResources = getResources(packageName, pkgPath);
         final List<URL> resourceList = packageResources.resources();
         final ClassLoader classLoader = packageResources.classLoader();
 
@@ -1407,13 +710,22 @@ public final class ClassUtil {
             throw new IllegalArgumentException("No resource found for package: " + packageName);
         }
 
+        // One loader resolves overlapping copies to the same Class. Even a single ZIP can repeat an
+        // entry. Record each class before filtering so a rejected class never runs the predicate twice.
+        final Set<Class<?>> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Predicate<Class<?>> matches = cls -> seen.add(cls) && predicate.test(cls);
+
         final List<Class<?>> classes = new ArrayList<>();
         for (final URL resource : resourceList) {
             // Separate a real jar URL before decoding: a file path may contain literal ".jar!", and
             // decoding an escaped '%21' first would mistake part of an archive's own path for '!/'.
             String fullPath = resource.getPath();
-            if ("jar".equals(resource.getProtocol()) || "zip".equals(resource.getProtocol()) || "wsjar".equals(resource.getProtocol())) {
-                final int jarMarker = fullPath.indexOf("!/");
+            final String protocol = resource.getProtocol();
+            final boolean archive = "jar".equals(protocol) || "zip".equals(protocol) || "wsjar".equals(protocol);
+
+            if (archive) {
+                // The filesystem path itself may contain a directory ending in a literal '!'.
+                final int jarMarker = fullPath.lastIndexOf("!/");
 
                 if (jarMarker >= 0) {
                     fullPath = fullPath.substring(0, jarMarker);
@@ -1433,32 +745,18 @@ public final class ClassUtil {
 
             final File file = new File(fullPath);
 
-            if (file.exists() && file.isDirectory()) {
-                findClassesInDirectory(file, normalizedPackageName, isRecursive, skipClassLoadingException, classLoader, predicate, classes);
-            } else if (file.exists() && Strings.endsWithIgnoreCase(file.getName(), JAR_POSTFIX)) {
-                // Case-insensitive: the class loader serves "LIB.JAR" / "Lib.Jar" archives like any other JAR.
-                JarFile jarFile = null;
-
-                try { //NOSONAR
-                    jarFile = new JarFile(file.getPath());
-
+            if (file.isDirectory()) {
+                findClassesInDirectory(file, normalizedPackageName, isRecursive, skipClassLoadingException, classLoader, matches, classes);
+            } else if (file.isFile() && (archive || Strings.endsWithIgnoreCase(file.getName(), JAR_POSTFIX))) {
+                // URLClassLoader exposes a top-level ZIP or extensionless archive via the same jar: URL as a .jar.
+                try (JarFile jarFile = new JarFile(file)) {
                     final Enumeration<JarEntry> entries = jarFile.entries();
-                    JarEntry entry = null;
-                    String entryName = null;
 
                     while (entries.hasMoreElements()) {
-                        entry = entries.nextElement();
-                        entryName = entry.getName();
+                        final JarEntry entry = entries.nextElement();
+                        final String entryName = entry.getName();
 
-                        if (!entry.isDirectory() && entryName.startsWith(pkgPath) && entryName.endsWith(CLASS_POSTFIX)
-                                && !entryName.endsWith("/" + PACKAGE_INFO_CLASS_FILE)) {
-                            final String relativeEntryName = entryName.substring(pkgPath.length());
-                            final int lastSlashIndex = relativeEntryName.lastIndexOf('/');
-
-                            if (lastSlashIndex >= 0 && (!isRecursive || relativeEntryName.indexOf('.') < lastSlashIndex)) {
-                                continue;
-                            }
-
+                        if (entryName.startsWith(pkgPath) && isDiscoveryClassFile(entryName, pkgPath.length(), isRecursive)) {
                             // Strip the ".class" suffix BEFORE converting '/' to '.': replace on the converted
                             // name would also hit package segments named "class*" (e.g. com.example.classes).
                             final String className = filePathToPackageName(entryName.substring(0, entryName.length() - CLASS_POSTFIX.length()));
@@ -1466,50 +764,94 @@ public final class ClassUtil {
                             final Class<?> clazz = loadForDiscovery(className, classLoader, skipClassLoadingException);
 
                             // See the directory branch: the predicate is evaluated outside the load's try block.
-                            if (clazz != null && predicate.test(clazz)) {
+                            if (clazz != null && matches.test(clazz)) {
                                 classes.add(clazz);
                             }
                         }
                     }
                 } catch (final IOException e) {
                     throw new UncheckedIOException(packageName + " (" + file + ") does not appear to be a valid package", e);
-                } finally {
-                    IOUtil.close(jarFile);
                 }
             }
-
         }
 
         return classes;
     }
 
-    private static void findClassesInDirectory(final File directory, final String packageName, final boolean isRecursive,
-            final boolean skipClassLoadingException, final ClassLoader classLoader, final Predicate<? super Class<?>> predicate, final List<Class<?>> classes) {
-        final File[] files = directory.listFiles();
-
-        if (N.isEmpty(files)) {
-            return;
+    private static boolean isDiscoveryClassFile(final String path, final int prefixLength, final boolean recursive) {
+        if (!path.endsWith(CLASS_POSTFIX)) {
+            return false;
         }
 
-        for (final File file : files) {
-            if (file == null) {
-                continue;
-            }
+        // A dotted filename or a backslash in a ZIP entry can masquerade as a child package after
+        // conversion to a binary name. Reject aliases before loading or applying the recursion policy.
+        final int nameStart = path.lastIndexOf('/') + 1;
+        final int suffix = path.length() - CLASS_POSTFIX.length();
 
-            // package-info.class is a compiler artifact, not a class declared in the package.
-            if (file.isFile() && file.getName().endsWith(CLASS_POSTFIX) && !PACKAGE_INFO_CLASS_FILE.equals(file.getName())) {
-                final String className = packageName + '.' + file.getName().substring(0, file.getName().length() - CLASS_POSTFIX.length());
-                final Class<?> clazz = loadForDiscovery(className, classLoader, skipClassLoadingException);
+        return (recursive || nameStart == prefixLength) && nameStart < suffix && path.indexOf('.', prefixLength) == suffix
+                && path.indexOf('\\', prefixLength) < 0 && (nameStart == prefixLength || path.indexOf("//", prefixLength - 1) < 0)
+                && !path.startsWith(PACKAGE_INFO_CLASS_FILE, nameStart);
+    }
 
-                // Predicate failures belong to the caller and must not be treated as class-loading failures.
-                if (clazz != null && predicate.test(clazz)) {
-                    classes.add(clazz);
+    private static void findClassesInDirectory(final File directory, final String packageName, final boolean isRecursive,
+            final boolean skipClassLoadingException, final ClassLoader classLoader, final Predicate<? super Class<?>> predicate, final List<Class<?>> classes) {
+        final Path root = directory.toPath();
+
+        // File.listFiles() discarded attributes already provided by the Windows directory listing,
+        // forcing a second filesystem query for each class. The visitor reuses them where available.
+        // Follow links as before, with the walker's ancestor check preventing a recursive link loop.
+        try {
+            Files.walkFileTree(root, Set.of(FileVisitOption.FOLLOW_LINKS), isRecursive ? Integer.MAX_VALUE : 1, new SimpleFileVisitor<>() {
+                private String currentPackage = packageName;
+
+                @Override
+                public FileVisitResult preVisitDirectory(final Path dir, final BasicFileAttributes attrs) {
+                    if (!root.equals(dir)) {
+                        final String segment = dir.getFileName().toString();
+                        if (segment.indexOf('.') >= 0) {
+                            // A dotted directory cannot represent a single package segment.
+                            return FileVisitResult.SKIP_SUBTREE;
+                        }
+                        currentPackage += '.' + segment;
+                    }
+
+                    return FileVisitResult.CONTINUE;
                 }
-            } else if (file.isDirectory() && isRecursive && file.getName().indexOf('.') < 0) {
-                // Traverse this physical root only. Re-enumerating all roots for each child multiplies overlapping package trees.
-                // A directory containing '.' cannot represent a single Java package segment.
-                findClassesInDirectory(file, packageName + SK._PERIOD + file.getName(), true, skipClassLoadingException, classLoader, predicate, classes);
-            }
+
+                @Override
+                public FileVisitResult postVisitDirectory(final Path dir, final IOException failure) {
+                    if (!root.equals(dir)) {
+                        currentPackage = currentPackage.substring(0, currentPackage.lastIndexOf('.'));
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(final Path file, final BasicFileAttributes attrs) {
+                    if (attrs.isRegularFile()) {
+                        final String name = file.getFileName().toString();
+                        if (isDiscoveryClassFile(name, 0, false)) {
+                            final String className = currentPackage + '.' + name.substring(0, name.length() - CLASS_POSTFIX.length());
+                            final Class<?> clazz = loadForDiscovery(className, classLoader, skipClassLoadingException);
+
+                            // Keep predicate failures outside the class-loading exception handler.
+                            if (clazz != null && predicate.test(clazz)) {
+                                classes.add(clazz);
+                            }
+                        }
+                    }
+
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(final Path file, final IOException failure) {
+                    // As with listFiles() and isFile(), skip unreadable paths, including link loops.
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -1560,9 +902,8 @@ public final class ClassUtil {
     /**
      * @throws UncheckedIOException if a class loader fails to enumerate resources for the package.
      */
-    private static PackageResources getResources(final String packageName) throws UncheckedIOException {
+    private static PackageResources getResources(final String packageName, final String pkgPath) throws UncheckedIOException {
         final List<URL> resourceList = new ArrayList<>();
-        final String pkgPath = packageNameToFilePath(packageName);
         final ClassLoader localClassLoader = ClassUtil.class.getClassLoader(); // NOSONAR
         final ClassLoader sysClassLoader = ClassLoader.getSystemClassLoader();
         ClassLoader resolvedClassLoader = localClassLoader;
@@ -1647,11 +988,7 @@ public final class ClassUtil {
      * @see #getAllSuperTypes(Class)
      */
     public static Set<Class<?>> getAllInterfaces(final Class<?> targetClass) {
-        final Set<Class<?>> interfacesFound = N.newLinkedHashSet();
-
-        getAllInterfaces(targetClass, interfacesFound);
-
-        return interfacesFound;
+        return collectSuperTypes(targetClass, false);
     }
 
     /**
@@ -1686,9 +1023,8 @@ public final class ClassUtil {
 
     /**
      * Returns all interfaces and superclasses that the specified class implements or extends, excluding {@code Object.class}.
-     * The resulting set is equivalent to the union of what {@link #getAllInterfaces(Class)} and {@link #getAllSuperclasses(Class)}
-     * would return for a {@code non-null} class, though this method uses its own traversal rather than calling either of them
-     * (and, unlike {@link #getAllSuperclasses(Class)}, tolerates a {@code null} {@code targetClass} instead of throwing).
+     * Each class contributes its interfaces in depth-first declaration order, followed by its superclass.
+     * Only the first occurrence of each type is retained.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1703,47 +1039,54 @@ public final class ClassUtil {
      * @see #getAllSuperclasses(Class)
      */
     public static Set<Class<?>> getAllSuperTypes(final Class<?> targetClass) {
-        final Set<Class<?>> superTypesFound = N.newLinkedHashSet();
-
-        getAllSuperTypes(targetClass, superTypesFound);
-
-        return superTypesFound;
+        return collectSuperTypes(targetClass, true);
     }
 
-    private static void getAllInterfaces(Class<?> targetClass, final Set<Class<?>> interfacesFound) {
-        while (targetClass != null) {
-            final Class<?>[] interfaces = targetClass.getInterfaces();
+    private static Set<Class<?>> collectSuperTypes(Class<?> current, final boolean includeSuperclasses) {
+        final Set<Class<?>> types = N.newLinkedHashSet();
 
-            for (final Class<?> i : interfaces) {
-                if (interfacesFound.add(i)) {
-                    getAllInterfaces(i, interfacesFound);
-                }
+        while (current != null && current != Object.class) {
+            collectInterfaces(current.getInterfaces(), types, null);
+            current = current.getSuperclass();
+
+            if (includeSuperclasses && current != null && current != Object.class) {
+                types.add(current);
             }
-
-            targetClass = targetClass.getSuperclass();
         }
+
+        return types;
     }
 
-    private static void getAllSuperTypes(Class<?> targetClass, final Set<Class<?>> superTypesFound) {
-        while (targetClass != null) {
-            final Class<?>[] interfaces = targetClass.getInterfaces();
+    // Keep deeply generated hierarchies off the call stack. Only a branch with multiple parents
+    // needs a work deque. Mark an interface when visited, so a diamond follows declaration order.
+    private static void collectInterfaces(final Class<?>[] direct, final Set<Class<?>> seen, final Deque<Class<?>> output) {
+        ArrayDeque<Class<?>> pending = null;
 
-            for (final Class<?> i : interfaces) {
-                if (superTypesFound.add(i)) {
-                    getAllInterfaces(i, superTypesFound);
+        for (Class<?> current : direct) {
+            while (current != null) {
+                if (!seen.add(current)) {
+                    current = pending == null ? null : pending.poll();
+                    continue;
                 }
+
+                if (output != null) {
+                    output.addLast(current);
+                }
+
+                final Class<?>[] parents = current.getInterfaces();
+
+                if (parents.length > 1) {
+                    if (pending == null) {
+                        pending = new ArrayDeque<>(parents.length - 1);
+                    }
+
+                    for (int i = parents.length - 1; i > 0; i--) {
+                        pending.push(parents[i]);
+                    }
+                }
+
+                current = parents.length > 0 ? parents[0] : (pending == null ? null : pending.poll());
             }
-
-            final Class<?> superclass = targetClass.getSuperclass();
-
-            // No need to recurse into the superclass chain here: this while-loop already advances
-            // through it (see "cls = superclass" below), so a recursive call would just re-walk
-            // the same chain a second time.
-            if (superclass != null && !superclass.equals(Object.class)) {
-                superTypesFound.add(superclass);
-            }
-
-            targetClass = superclass;
         }
     }
 
@@ -1771,9 +1114,54 @@ public final class ClassUtil {
         return enclosingClassPool.get(targetClass);
     }
 
+    // A single parameter is its own immutable key. Use array equality for longer signatures
+    // and never retain an array supplied by the caller. Invalid null elements cannot match.
+    private static Object signature(final Class<?>[] types) {
+        if (types == null || types.length == 0) {
+            return Collections.emptyList();
+        }
+        if (types.length == 1 && types[0] != null) {
+            return types[0];
+        }
+        return new ParameterTypes(types);
+    }
+
+    private record ParameterTypes(Class<?>[] types) {
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof ParameterTypes other && Arrays.equals(types, other.types);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(types);
+        }
+    }
+
+    private static Map<Object, Constructor<?>> declaredConstructors(final Class<?> owner) {
+        // The map contains declarations only. A missing signature can refer to short-lived
+        // classes, so keep the caller's parameter types out of long-lived owners' caches.
+        final Constructor<?>[] constructors = owner.getDeclaredConstructors();
+        if (constructors.length == 0) {
+            return Collections.emptyMap();
+        }
+        if (constructors.length == 1) {
+            return Map.of(signature(constructors[0].getParameterTypes()), constructors[0]);
+        }
+
+        final Map<Object, Constructor<?>> result = HashMap.newHashMap(constructors.length);
+        for (final Constructor<?> constructor : constructors) {
+            result.put(signature(constructor.getParameterTypes()), constructor);
+        }
+        return result;
+    }
+
     /**
      * Returns the constructor declared in the specified class with the given parameter types.
      * Returns {@code null} if no constructor is found.
+     *
+     * <p>Successful lookups can share a constructor instance. To change accessibility
+     * independently, use {@link Class#getDeclaredConstructor(Class...)} directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1793,35 +1181,19 @@ public final class ClassUtil {
     public static <T> Constructor<T> getDeclaredConstructor(final Class<T> targetClass, final Class<?>... parameterTypes) throws IllegalArgumentException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final List<Class<?>> signature = parameterTypes == null || parameterTypes.length == 0 ? Collections.emptyList() : Array.asList(parameterTypes);
-        final Map<List<Class<?>>, Constructor<?>> constructors = classDeclaredConstructorPool.get(targetClass);
-        Constructor<?> constructor = constructors.get(signature);
-
-        if (constructor == null) {
-            try {
-                constructor = targetClass.getDeclaredConstructor(parameterTypes);
-            } catch (final NoSuchMethodException e) {
-                return null;
-            }
-
-            // Cache successes only: a missing signature on a long-lived owner must not retain child-loader classes.
-            // Keep accessibility unchanged, and never retain the caller's mutable parameter array.
-            final List<Class<?>> key = parameterTypes == null || parameterTypes.length == 0 ? Collections.emptyList() : Array.asList(parameterTypes.clone());
-            final Constructor<?> existing = constructors.putIfAbsent(key, constructor);
-            if (existing != null) {
-                constructor = existing;
-            }
-        }
-
-        return (Constructor<T>) constructor;
+        return (Constructor<T>) classDeclaredConstructorPool.get(targetClass).get(signature(parameterTypes));
     }
 
     /**
      * Returns the method declared in the specified class with the given method name and parameter types.
      * Returns {@code null} if no method is found with the specified name and parameter types.
      *
-     * <p>If no declared method matches the name exactly, a case-insensitive match on the method
-     * name (with the same parameter types) is attempted as a fallback.</p>
+     * <p>If no declared method matches the name exactly, this method tries a case-insensitive
+     * match with the same parameter types. It prefers a non-bridge method, then a more
+     * specific return type. Remaining ties follow the order of {@link Class#getDeclaredMethods()}.</p>
+     *
+     * <p>Successful lookups can share a method instance. To change accessibility
+     * independently, use {@link Class#getDeclaredMethod(String, Class...)} with the exact name.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1843,94 +1215,51 @@ public final class ClassUtil {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(methodName, cs.methodName);
 
-        Method method = null;
-
         if (parameterTypes == null || parameterTypes.length == 0) {
-            final Map<String, Method> methodNamePool = classNoArgDeclaredMethodPool.get(targetClass);
-            method = methodNamePool.get(methodName);
-
-            if (method == null) {
-                method = lookupDeclaredMethod(targetClass, methodName, parameterTypes);
-
-                // SHOULD NOT set it true here.
-                // if (method != null) {
-                // ClassUtil.setAccessible(method, true);
-                // }
-
-                if (method != null) {
-                    Method existing = null;
-
-                    if (methodName.equals(method.getName())) {
-                        existing = methodNamePool.putIfAbsent(methodName, method);
-                    } else if (methodName.length() <= METHOD_ALIAS_CACHE_LIMIT) {
-                        synchronized (methodNamePool) {
-                            if (methodNamePool.size() < METHOD_ALIAS_CACHE_LIMIT) {
-                                existing = methodNamePool.putIfAbsent(methodName, method);
-                            } else {
-                                existing = methodNamePool.get(methodName);
-                            }
-                        }
-                    }
-
-                    if (existing != null) {
-                        method = existing;
-                    }
-                }
-            }
-        } else {
-            final List<Class<?>> parameterTypeList = Array.asList(parameterTypes);
-            final Map<String, Map<List<Class<?>>, Method>> methodNamePool = classDeclaredMethodPool.get(targetClass);
-            Map<List<Class<?>>, Method> methodPool = methodNamePool.get(methodName);
-
-            if (methodPool != null) {
-                method = methodPool.get(parameterTypeList);
+            final MethodPool<Method> methods = classNoArgDeclaredMethodPool.get(targetClass);
+            final Method cached = methods.get(methodName);
+            if (cached != null) {
+                return cached;
             }
 
+            final Method method = methods.lookup(targetClass, methodName, parameterTypes);
             if (method == null) {
-                method = lookupDeclaredMethod(targetClass, methodName, parameterTypes);
+                return null;
+            }
+            final Method cachedMethod = methods.admit(methodName, method, m -> m);
+            return cachedMethod == null ? method : cachedMethod;
+        }
 
-                // SHOULD NOT set it true here.
-                // if (method != null) {
-                // ClassUtil.setAccessible(method, true);
-                // }
-
-                if (method != null) {
-                    if (methodPool == null) {
-                        if (methodName.equals(method.getName())) {
-                            methodPool = methodNamePool.computeIfAbsent(methodName, k -> new ConcurrentHashMap<>());
-                        } else if (methodName.length() <= METHOD_ALIAS_CACHE_LIMIT) {
-                            synchronized (methodNamePool) {
-                                methodPool = methodNamePool.get(methodName);
-
-                                if (methodPool == null && methodNamePool.size() < METHOD_ALIAS_CACHE_LIMIT) {
-                                    methodPool = new ConcurrentHashMap<>();
-                                    final Map<List<Class<?>>, Method> existingPool = methodNamePool.putIfAbsent(methodName, methodPool);
-
-                                    if (existingPool != null) {
-                                        methodPool = existingPool;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Missing signatures are deliberately not retained, especially child types queried on parent classes.
-                    if (methodPool != null) {
-                        final Method existing = methodPool.putIfAbsent(Array.asList(parameterTypes.clone()), method);
-                        if (existing != null) {
-                            method = existing;
-                        }
-                    }
-                }
+        final MethodPool<Map<Object, Method>> methods = classDeclaredMethodPool.get(targetClass);
+        Map<Object, Method> overloads = methods.get(methodName);
+        if (overloads != null) {
+            final Method cached = overloads.get(signature(parameterTypes));
+            if (cached != null) {
+                return cached;
             }
         }
 
-        return method;
+        final Method method = methods.lookup(targetClass, methodName, parameterTypes);
+        if (method == null) {
+            return null;
+        }
+
+        if (overloads == null) {
+            overloads = methods.admit(methodName, method, m -> new ConcurrentHashMap<>());
+            if (overloads == null) {
+                return method;
+            }
+        }
+
+        // Never use the caller's mutable parameter array as a cache key.
+        final Method existing = overloads.putIfAbsent(signature(method.getParameterTypes()), method);
+        return existing == null ? method : existing;
     }
 
     /**
      * Gets the parameterized type name of the specified field, including generic type information.
-     * This method attempts to resolve the field's generic type if available.
+     * Type variables in parameterized declarations retain their declared names, for example {@code List<T>}.
+     * A field declared as a type variable alone uses its erased type.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1950,26 +1279,13 @@ public final class ClassUtil {
     public static String getParameterizedTypeNameByField(final Field field) throws IllegalArgumentException {
         N.checkArgNotNull(field, cs.field);
 
-        final String typeName = formatParameterizedTypeName(field.getGenericType().getTypeName());
-
-        if (Strings.isNotEmpty(typeName) && typeName.indexOf('<') > 0 && typeName.indexOf('>') > 0) { // NOSONAR
-            try {
-                final Type<Object> type = Type.of(typeName);
-
-                if (field.getType().isAssignableFrom(type.javaType())) {
-                    return type.name();
-                }
-            } catch (final Throwable e) {
-                // ignore.
-            }
-        }
-
-        return Type.of(field.getType()).name();
+        return parameterizedTypeName(field.getGenericType(), field.getType());
     }
 
     /**
      * Gets the parameterized type name of the specified method, including generic type information.
      * This method examines the method's first parameter type (if present) or the return type to extract generic type information.
+     * As with {@link #getParameterizedTypeNameByField(Field)}, type variables within a parameterized type retain their names.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1990,162 +1306,100 @@ public final class ClassUtil {
     public static String getParameterizedTypeNameByMethod(final Method method) throws IllegalArgumentException {
         N.checkArgNotNull(method, cs.method);
 
-        final boolean hasParams = method.getParameterCount() > 0;
-        final String typeName = formatParameterizedTypeName(
-                hasParams ? method.getGenericParameterTypes()[0].getTypeName() : method.getGenericReturnType().getTypeName());
+        if (method.getParameterCount() == 0) {
+            return parameterizedTypeName(method.getGenericReturnType(), method.getReturnType());
+        }
 
-        Class<?> methodType = null;
+        // A non-generic parameter already supplies its raw class. Avoid cloning a second parameter array.
+        final java.lang.reflect.Type first = method.getGenericParameterTypes()[0];
+        return first instanceof Class<?> cls ? Type.of(cls).name() : parameterizedTypeName(first, method.getParameterTypes()[0]);
+    }
 
-        if (Strings.isNotEmpty(typeName) && typeName.indexOf('<') > 0 && typeName.indexOf('>') > 0) { // NOSONAR
-            try {
-                final Type<Object> type = Type.of(typeName);
-                methodType = hasParams ? method.getParameterTypes()[0] : method.getReturnType();
+    private static String parameterizedTypeName(final java.lang.reflect.Type genericType, final Class<?> rawType) {
+        if (genericType != rawType) {
+            final String typeName = formatParameterizedTypeName(genericType.getTypeName());
 
-                if (methodType.isAssignableFrom(type.javaType())) {
-                    return type.name();
+            if (typeName.indexOf('<') > 0 && typeName.indexOf('>') > 0) {
+                if (ReflectiveTypes.hasTypeVariables(genericType)) {
+                    // Resolving the text would treat a declaration-local variable as a globally registered type.
+                    return OpenTypeNames.shorten(typeName);
                 }
-            } catch (final Throwable e) {
-                // ignore.
+
+                try {
+                    final Type<?> type = Type.of(typeName);
+
+                    if (rawType.isAssignableFrom(type.javaType())) {
+                        return type.name();
+                    }
+                } catch (final RuntimeException | LinkageError ignored) {
+                    // An unavailable type argument can prevent resolution. Retain the erased type.
+                }
             }
         }
 
-        if (methodType == null) {
-            methodType = hasParams ? method.getParameterTypes()[0] : method.getReturnType();
+        return Type.of(rawType).name();
+    }
+
+    private static final class OpenTypeNames {
+        private static final Map<String, String> ALIASES = new HashMap<>();
+
+        static {
+            // Only shorten whole class names. A variable can itself be named Date or Optional.
+            BUILT_IN_TYPE.forEach((name, cls) -> {
+                if (name.indexOf('.') < 0 && !cls.isPrimitive()) {
+                    ALIASES.put(cls.getName(), name);
+                }
+            });
         }
 
-        return Type.of(methodType).name();
+        static String shorten(final String typeName) {
+            StringBuilder result = null;
+            int copied = 0;
+
+            // All aliases are keyed by qualified names. Skip variables and punctuation in place.
+            for (int i = 0, len = typeName.length(); i < len;) {
+                final int start = i;
+                boolean qualified = false;
+                while (i < len) {
+                    final int cp = typeName.codePointAt(i);
+                    if (cp == '.') {
+                        qualified = true;
+                    } else if (!Character.isJavaIdentifierPart(cp)) {
+                        break;
+                    }
+                    i += Character.charCount(cp);
+                }
+
+                if (qualified) {
+                    final String alias = ALIASES.get(typeName.substring(start, i));
+                    if (alias != null) {
+                        if (result == null) {
+                            result = new StringBuilder(len);
+                        }
+                        result.append(typeName, copied, start).append(alias);
+                        copied = i;
+                    }
+                }
+                if (i < len) {
+                    i += Character.charCount(typeName.codePointAt(i));
+                }
+            }
+            return result == null ? typeName : result.append(typeName, copied, typeName.length()).toString();
+        }
     }
 
     // Superclasses/Superinterfaces. Copied from Apache Commons Lang under Apache License v2.
     // ----------------------------------------------------------------------
 
     /**
-     * Formats and normalizes parameterized type names by removing unnecessary prefixes, suffixes, and performing
-     * intelligent transformations to create clean, readable type representations. This method serves as a crucial
-     * utility for type introspection, documentation generation, serialization frameworks, and development tools
-     * requiring human-readable type names from Java's verbose reflection-based type representations commonly
-     * encountered in generic programming, framework development, and runtime type analysis scenarios.
+     * Formats a type name for display. Removes the {@code class } and {@code interface }
+     * prefixes and shortens {@code java.lang} class names. Standalone JVM array descriptors
+     * such as {@code [[I} and {@code [Ljava.lang.String;} become {@code int[][]} and
+     * {@code String[]} respectively.
      *
-     * <p>This method addresses the complexity of Java's type system representation by transforming verbose,
-     * implementation-specific type names into standardized, readable formats suitable for user interfaces,
-     * logging, documentation, and API responses. It handles the intricacies of array types, nested classes,
-     * generic parameters, and built-in type mappings while maintaining type accuracy and readability across
-     * different Java versions and compilation environments where type name representation may vary.</p>
-     *
-     * <p><b>Key Transformation Operations:</b></p>
-     * <ul>
-     *   <li><b>Built-in Type Mapping:</b> Removes "java.lang." from jdk built-in types</li>
-     *   <li><b>Prefix Removal:</b> Removes "class " and "interface " prefixes from type names</li>
-     *   <li><b>Array Type Handling:</b> Transforms array notation from internal format to readable format</li>
-     *   <li><b>Duplicated Owner Cleanup:</b> Collapses duplicated owner-type prefixes preceding '$' (the '$' separator itself is preserved).
-     *       The test is structural - a segment of the form {@code P + P} or {@code P + "." + P} is collapsed to
-     *       {@code P} - so it also fires on a genuine {@code package.Class} whose two halves coincide, e.g.
-     *       {@code "a.a$B"} formats as {@code "a$B"}. Use {@link Class#getName()} when an exact binary name matters.</li>
-     *   <li><b>Generic Type Cleanup:</b> Normalizes generic type parameter representations</li>
-     *   <li><b>Package Path Optimization:</b> Handles fully qualified names with appropriate formatting</li>
-     * </ul>
-     *
-     * <p><b>Type Name Transformation Examples:</b></p>
-     * <table border="1" style="border-collapse: collapse;">
-     *   <caption><b>Common Type Name Transformations</b></caption>
-     *   <tr style="background-color: #f2f2f2;">
-     *     <th>Input Type Name</th>
-     *     <th>Formatted Output</th>
-     *     <th>Transformation Applied</th>
-     *   </tr>
-     *   <tr>
-     *     <td>class java.lang.String</td>
-     *     <td>String</td>
-     *     <td>Class prefix removal</td>
-     *   </tr>
-     *   <tr>
-     *     <td>interface java.util.List</td>
-     *     <td>java.util.List</td>
-     *     <td>Interface prefix removal</td>
-     *   </tr>
-     *   <tr>
-     *     <td>class [Ljava.lang.String;</td>
-     *     <td>String[]</td>
-     *     <td>Array notation conversion</td>
-     *   </tr>
-     *   <tr>
-     *     <td>com.x.Outer.com.x.Outer$Inner</td>
-     *     <td>com.x.Outer$Inner</td>
-     *     <td>Duplicated owner prefix cleanup</td>
-     *   </tr>
-     *   <tr>
-     *     <td>java.util.List&lt;java.lang.String&gt;</td>
-     *     <td>java.util.List&lt;String&gt;</td>
-     *     <td>Generic type preservation</td>
-     *   </tr>
-     * </table>
-     *
-     * <p><b>Common Usage Patterns:</b></p>
-     * <pre>{@code
-     * // Format reflection-based type names for display
-     * Field field = MyClass.class.getDeclaredField("myProperty");
-     * String typeName = field.getGenericType().getTypeName();
-     * String formatted = ClassUtil.formatParameterizedTypeName(typeName);
-     * System.out.println("Property type: " + formatted);
-     *
-     * // Clean up method return type names
-     * Method method = MyService.class.getMethod("processData");
-     * String returnType = method.getGenericReturnType().getTypeName();
-     * String cleanType = ClassUtil.formatParameterizedTypeName(returnType);
-     *
-     * // Format parameter types for documentation
-     * Parameter[] params = method.getParameters();
-     * for (Parameter param : params) {
-     *     String paramType = param.getParameterizedType().getTypeName();
-     *     String formattedType = ClassUtil.formatParameterizedTypeName(paramType);
-     *     System.out.println(param.getName() + ": " + formattedType);
-     * }
-     *
-     * // API response type formatting
-     * class TypeInfoResponse {
-     *     public String getFormattedType(Class<?> clazz) {
-     *         return ClassUtil.formatParameterizedTypeName(clazz.getTypeName());
-     *     }
-     * }
-     * }</pre>
-     *
-     * <p><b>Array Type Handling:</b></p>
-     * <ul>
-     *   <li><b>Object and Primitive Arrays:</b> Normalizes JVM array descriptors and {@code Class.toString()} forms
-     *       such as {@code "class [Ljava.lang.String;"} or {@code "class [[Ljava.lang.String;"} to {@code "String[]"}
-     *       and {@code "String[][]"}</li>
-     * </ul>
-     *
-     * <p><b>Inner Class and Nested Type Processing:</b></p>
-     * <ul>
-     *   <li><b>Duplicated Owner Cleanup:</b> Collapses duplicated owner-type name segments around '$'; the '$' separator is kept in the result</li>
-     * </ul>
-     *
-     * <p><b>Comparison and Compatibility:</b></p>
-     * <ul>
-     *   <li><b>vs. Class.getSimpleName():</b> Handles generic types and provides more comprehensive formatting</li>
-     *   <li><b>vs. Type.getTypeName():</b> Adds intelligent cleanup and standardization</li>
-     *   <li><b>vs. toString() methods:</b> Consistent formatting across different type implementations</li>
-     *   <li><b>Cross-JVM Compatibility:</b> Standardizes type names across different Java implementations</li>
-     * </ul>
-     *
-     * <p><b>Error Handling and Edge Cases:</b></p>
-     * <ul>
-     *   <li><b>Null Input:</b> Handles {@code null} input gracefully without throwing exceptions</li>
-     *   <li><b>Empty Strings:</b> Processes empty type names appropriately</li>
-     *   <li><b>Malformed Names:</b> Robust handling of unexpected type name formats</li>
-     *   <li><b>Unicode Characters:</b> Proper handling of Unicode characters in type names</li>
-     * </ul>
-     *
-     * <p><b>Best Practices and Recommendations:</b></p>
-     * <ul>
-     *   <li>Use this method for user-facing type name display to ensure consistency</li>
-     *   <li>Cache formatted type names if performing repeated formatting operations</li>
-     *   <li>Combine with other ClassUtil methods for comprehensive type introspection</li>
-     *   <li>Consider locale-specific formatting requirements for internationalized applications</li>
-     *   <li>Use in combination with validation to ensure type name accuracy</li>
-     *   <li>Document the expected input format when integrating with external systems</li>
-     * </ul>
+     * <p>Immediately before a {@code $}, two copies of the same owner name, optionally
+     * separated by a period, collapse to one. For example {@code a.a$B} becomes
+     * {@code a$B}. Use {@link Class#getName()} for a faithful binary name.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2220,9 +1474,8 @@ public final class ClassUtil {
 
         // Collapse duplicated owner prefixes before stripping "java.lang." so both halves of a duplicated
         // java.lang.* owner (e.g. "java.lang.Thread.java.lang.Thread$State") still match.
-        if (res.contains("class ") || res.contains("interface ")) {
-            res = CLASS_OR_INTERFACE_PREFIX.matcher(res).replaceAll("");
-        }
+        res = removeTypePrefix(res, "class ", false);
+        res = removeTypePrefix(res, "interface ", false);
 
         if (res.indexOf('$') > 0) {
             res = collapseDuplicatedOwnerPrefixes(res);
@@ -2230,9 +1483,32 @@ public final class ClassUtil {
 
         // Strip a complete "java.lang." token only when a class name follows (uppercase): subpackages such as
         // java.lang.reflect and user packages containing that segment must keep their full name.
-        res = JAVA_LANG_PREFIX.matcher(res).replaceAll("");
+        return removeTypePrefix(res, "java.lang.", true);
+    }
 
-        return res;
+    private static String removeTypePrefix(final String typeName, final String prefix, final boolean requireUppercase) {
+        StringBuilder result = null;
+        int copied = 0;
+
+        for (int at = typeName.indexOf(prefix); at >= 0; at = typeName.indexOf(prefix, at + prefix.length())) {
+            // A single-character lookbehind can see only the low surrogate of a supplementary identifier.
+            final int previous = at == 0 ? -1 : typeName.codePointBefore(at);
+            final int end = at + prefix.length();
+
+            if (previous == '.' || Character.isJavaIdentifierPart(previous)
+                    || (requireUppercase && (end == typeName.length() || !Character.isUpperCase(typeName.codePointAt(end))))) {
+                continue;
+            }
+
+            if (result == null) {
+                result = new StringBuilder(typeName.length());
+            }
+
+            result.append(typeName, copied, at);
+            copied = end;
+        }
+
+        return result == null ? typeName : result.append(typeName, copied, typeName.length()).toString();
     }
 
     /**
@@ -2246,65 +1522,36 @@ public final class ClassUtil {
         StringBuilder sb = null;
         int copiedUpTo = 0;
 
-        for (int i = 0, len = typeName.length(); i < len; i++) {
-            if (typeName.charAt(i) != '$') {
-                continue;
-            }
-
+        for (int i = typeName.indexOf('$'), len = typeName.length(); i >= 0; i = typeName.indexOf('$', i + 1)) {
             // Walk back over the identifier segment that precedes this '$'.
             int start = i;
-            char ch = 0;
 
-            while (start > 0 && (Character.isLetterOrDigit(ch = typeName.charAt(start - 1)) || ch == '_' || ch == '.')) {
-                start--;
+            while (start > 0) {
+                final int cp = typeName.codePointBefore(start);
+
+                if (cp == '$' || (cp != '.' && !Character.isJavaIdentifierPart(cp))) {
+                    break;
+                }
+
+                start -= Character.charCount(cp);
             }
 
-            final String owner = duplicatedOwnerOf(typeName.substring(start, i));
+            // The two copies may be adjacent or separated by a dot. Compare in place, since most
+            // nested class names have no duplicated prefix and should allocate nothing here.
+            final int width = (i - start) / 2;
+            final int middle = start + width;
 
-            if (owner != null) {
+            if (width > 0 && (middle == i - width || typeName.charAt(middle) == '.') && typeName.regionMatches(start, typeName, i - width, width)) {
                 if (sb == null) {
                     sb = new StringBuilder(len);
                 }
 
-                sb.append(typeName, copiedUpTo, start).append(owner);
+                sb.append(typeName, copiedUpTo, middle);
                 copiedUpTo = i;
             }
         }
 
         return sb == null ? typeName : sb.append(typeName, copiedUpTo, typeName.length()).toString();
-    }
-
-    /**
-     * Returns {@code P} when {@code segment} is {@code P + P} or {@code P + "." + P}, and {@code null} otherwise.
-     *
-     * <p>The odd-length form additionally requires the middle character to be a {@code '.'}; the previous
-     * implementation accepted any separator, so {@code "FooXFoo"} collapsed to {@code "Foo"} as well.</p>
-     *
-     * <p>The test is deliberately purely structural, so it cannot distinguish a repeated owner from an ordinary
-     * {@code package.Class} whose two halves happen to match: {@code "a.a$B"} - class {@code B} nested in class
-     * {@code a} of package {@code a} - is collapsed to {@code "a$B"} just like {@code "Foo.Foo$Inner"} is. That
-     * ambiguity is inherent to the rule and is covered by
-     * {@code ClassUtilTest#testFormatParameterizedTypeName_oddLengthDuplicateWithSeparator}; callers that need a
-     * faithful binary name should use {@link Class#getName()} rather than this display formatter.</p>
-     *
-     * @param segment the identifier segment immediately preceding a {@code '$'}
-     * @return the single owner name if {@code segment} is that owner repeated, otherwise {@code null}
-     */
-    private static String duplicatedOwnerOf(final String segment) {
-        final int len = segment.length();
-        final int half = len / 2;
-
-        if (half == 0) {
-            return null;
-        }
-
-        final String first = segment.substring(0, half);
-
-        if (len % 2 == 0) {
-            return first.equals(segment.substring(half)) ? first : null;
-        }
-
-        return segment.charAt(half) == '.' && first.equals(segment.substring(half + 1)) ? first : null;
     }
 
     /**
@@ -2353,8 +1600,8 @@ public final class ClassUtil {
     }
 
     /**
-     * Gets an iterator that can iterate over a class hierarchy in ascending (subclass to superclass) order,
-     * excluding interfaces.
+     * Iterates from the given type through its superclasses. An interface supplied as the starting type
+     * is returned once. No superinterfaces are visited.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2365,7 +1612,7 @@ public final class ClassUtil {
      * }</pre>
      *
      * @param type the type to get the class hierarchy from; if {@code null}, an empty iterator is returned
-     * @return an iterator over the class hierarchy of the given class, excluding interfaces
+     * @return an iterator over the starting type and its superclasses
      * @see #hierarchy(Class, boolean)
      */
     public static ObjIterator<Class<?>> hierarchy(final Class<?> type) {
@@ -2374,7 +1621,9 @@ public final class ClassUtil {
 
     /**
      * Gets an iterator that can iterate over a class hierarchy in ascending (subclass to superclass) order.
-     * Optionally includes interfaces implemented by the class and its superclasses.
+     * Each class is followed by its interfaces in depth-first declaration order when
+     * {@code includeInterface} is enabled. A shared interface appears only at its first visit.
+     * An interface supplied as the starting type is always returned.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2387,7 +1636,7 @@ public final class ClassUtil {
      * }</pre>
      *
      * @param type the type to get the class hierarchy from; if {@code null}, an empty iterator is returned
-     * @param includeInterface if {@code true}, includes interfaces; if {@code false}, excludes interfaces
+     * @param includeInterface whether to visit superinterfaces of each type
      * @return an iterator over the class hierarchy of the given class
      * @see #hierarchy(Class)
      */
@@ -2396,105 +1645,190 @@ public final class ClassUtil {
             return ObjIterator.empty();
         }
 
-        final ObjIterator<Class<?>> superClassesIter = new ObjIterator<>() {
-            private Class<?> next = type;
+        return includeInterface ? new HierarchyIterator(type) : new SuperclassIterator(type);
+    }
 
-            @Override
-            public boolean hasNext() {
-                return next != null;
-            }
+    // A static iterator avoids a synthetic reference to the starting type and its class loader
+    // after traversal. The common superclass-only case needs just one reference.
+    private static class SuperclassIterator extends ObjIterator<Class<?>> {
+        Class<?> nextClass;
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if the class hierarchy iterator has no next element.
-             */
-            @Override
-            public Class<?> next() throws NoSuchElementException {
-                if (next == null) {
-                    throw new NoSuchElementException();
-                }
-
-                final Class<?> result = next;
-                next = result.getSuperclass();
-                return result;
-            }
-        };
-
-        if (!includeInterface) {
-            return superClassesIter;
+        SuperclassIterator(final Class<?> type) {
+            nextClass = type;
         }
 
-        return new ObjIterator<>() {
-            private final Set<Class<?>> seenInterfaces = new HashSet<>();
-            private Iterator<Class<?>> interfacesIter = N.emptyIterator();
+        @Override
+        public boolean hasNext() {
+            return nextClass != null;
+        }
 
-            @Override
-            public boolean hasNext() {
-                return interfacesIter.hasNext() || superClassesIter.hasNext();
+        @Override
+        public Class<?> next() {
+            if (nextClass == null) {
+                throw new NoSuchElementException();
             }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if the class hierarchy iterator has no next element.
-             */
-            @Override
-            public Class<?> next() throws NoSuchElementException {
-                if (interfacesIter.hasNext()) {
-                    return interfacesIter.next();
+            final Class<?> current = nextClass;
+            nextClass = current.getSuperclass();
+            return current;
+        }
+    }
+
+    private static final class HierarchyIterator extends SuperclassIterator {
+        private Set<Class<?>> seen;
+        private ArrayDeque<Class<?>> interfaces;
+
+        HierarchyIterator(final Class<?> type) {
+            super(type);
+        }
+
+        @Override
+        public boolean hasNext() {
+            return super.hasNext() || (interfaces != null && !interfaces.isEmpty());
+        }
+
+        @Override
+        public Class<?> next() {
+            if (interfaces != null && !interfaces.isEmpty()) {
+                final Class<?> result = interfaces.removeFirst();
+
+                if (seen == null && interfaces.isEmpty()) {
+                    interfaces = null;
                 }
 
-                final Class<?> nextSuperclass = superClassesIter.next();
-                final Class<?>[] directInterfaces = nextSuperclass.getInterfaces();
-
-                if (directInterfaces.length > 0) {
-                    final List<Class<?>> currentInterfaces = new ArrayList<>(directInterfaces.length);
-                    walkInterfaces(currentInterfaces, directInterfaces);
-                    interfacesIter = currentInterfaces.iterator();
-                }
-
-                return nextSuperclass;
+                return result;
             }
 
-            private void walkInterfaces(final List<Class<?>> addTo, final Class<?>[] interfaces) {
-                for (final Class<?> cls : interfaces) {
-                    // Each discovered interface contributes all of its ancestors immediately. Recording
-                    // discovery in seenInterfaces avoids rewalking shared diamond branches and deduplicates addTo.
-                    if (seenInterfaces.add(cls)) {
-                        addTo.add(cls);
-                        walkInterfaces(addTo, cls.getInterfaces());
+            final Class<?> current = super.next();
+
+            if (current != Object.class) {
+                final Class<?>[] direct = current.getInterfaces();
+
+                if (direct.length > 0) {
+                    if (seen == null) {
+                        seen = new HashSet<>();
+                        interfaces = new ArrayDeque<>(direct.length);
                     }
+
+                    collectInterfaces(direct, seen, interfaces);
                 }
             }
-        };
+
+            if (nextClass == null || nextClass == Object.class) {
+                seen = null;
+
+                if (interfaces != null && interfaces.isEmpty()) {
+                    interfaces = null;
+                }
+            }
+
+            return current;
+        }
     }
 
     static Method lookupDeclaredMethod(final Class<?> targetClass, final String methodName, final Class<?>... parameterTypes) {
-        Method method = null;
+        final MethodPool<?> methods = parameterTypes == null || parameterTypes.length == 0 ? classNoArgDeclaredMethodPool.get(targetClass)
+                : classDeclaredMethodPool.get(targetClass);
+        // Callers that may adjust accessibility need their own Method object.
+        return methods.lookup(targetClass, methodName, parameterTypes);
+    }
 
-        try {
-            method = targetClass.getDeclaredMethod(methodName, parameterTypes);
-        } catch (final NoSuchMethodException e) {
-            // ignore.
-        }
+    private static final class MethodPool<V> extends ConcurrentHashMap<String, V> {
+        private static final long serialVersionUID = 1L;
 
-        if (method == null) {
-            final Method[] methods = targetClass.getDeclaredMethods();
-            final int paramCount = parameterTypes == null ? 0 : parameterTypes.length;
+        private transient volatile int[] signatures;
 
-            for (final Method m : methods) {
-                if (m.getParameterCount() == paramCount && m.getName().equalsIgnoreCase(methodName)
-                        && (paramCount == 0 || N.equals(parameterTypes, m.getParameterTypes()))) {
-                    // Prefer concrete declared methods over synthetic bridge methods, and narrower return types
-                    // when bridge status matches, mirroring Class#getDeclaredMethod regardless of JVM method order.
-                    if (method == null || (method.isBridge() && !m.isBridge()) || (method.isBridge() == m.isBridge()
-                            && !m.getReturnType().equals(method.getReturnType()) && method.getReturnType().isAssignableFrom(m.getReturnType()))) {
-                        method = m;
-                    }
-                }
+        V admit(final String name, final Method method, final Function<Method, V> factory) {
+            if (name.equals(method.getName())) {
+                return install(name, factory.apply(method));
+            }
+            if (name.length() > METHOD_ALIAS_CACHE_LIMIT) {
+                return null;
+            }
+            synchronized (this) {
+                return size() < METHOD_ALIAS_CACHE_LIMIT ? install(name, factory.apply(method)) : get(name);
             }
         }
 
-        return method;
+        private V install(final String name, final V value) {
+            final V existing = putIfAbsent(name, value);
+            return existing == null ? value : existing;
+        }
+
+        Method lookup(final Class<?> owner, final String name, final Class<?>[] parameterTypes) {
+            final int[] known = signatures;
+            if (known != null && Arrays.binarySearch(known, hash(name, parameterTypes)) < 0) {
+                return null;
+            }
+
+            try {
+                return owner.getDeclaredMethod(name, parameterTypes);
+            } catch (final NoSuchMethodException e) {
+                final Method[] methods = owner.getDeclaredMethods();
+                final Method result = findMethodIgnoringCase(methods, name, parameterTypes);
+                if (known == null && result == null) {
+                    signatures = index(methods, parameterTypes == null || parameterTypes.length == 0);
+                }
+                return result;
+            }
+        }
+
+        // The first miss already scans every declaration. Keep just one hash per declaration in
+        // this pool so later misses retain no caller names or types. Collisions fall back to
+        // reflection. Concurrent builders publish only complete, equivalent arrays.
+        private static int[] index(final Method[] methods, final boolean zeroParameters) {
+            // Separate the two lookup pools. No-argument misses need no parameter array copies.
+            int size = 0;
+            for (final Method method : methods) {
+                if ((method.getParameterCount() == 0) == zeroParameters) {
+                    size++;
+                }
+            }
+
+            final int[] keys = new int[size];
+            int index = 0;
+            for (final Method method : methods) {
+                if ((method.getParameterCount() == 0) == zeroParameters) {
+                    keys[index++] = hash(method.getName(), zeroParameters ? null : method.getParameterTypes());
+                }
+            }
+
+            Arrays.sort(keys);
+            return keys;
+        }
+
+        private static int hash(final String name, final Class<?>[] parameterTypes) {
+            int hash = parameterTypes == null ? 1 : Arrays.hashCode(parameterTypes);
+            for (int i = 0; i < name.length(); i++) {
+                final char ch = name.charAt(i);
+                if (Character.isSurrogate(ch)) {
+                    // A caller can supply unpaired surrogates. Keep only the common prefix and
+                    // UTF-16 length here so equalsIgnoreCase decides how to match the suffix.
+                    return 31 * hash + name.length();
+                }
+                hash = 31 * hash + Character.toLowerCase(Character.toUpperCase(ch));
+            }
+            return hash;
+        }
+    }
+
+    static Method findMethodIgnoringCase(final Method[] methods, final String methodName, final Class<?>[] parameterTypes) {
+        final int arity = parameterTypes == null ? 0 : parameterTypes.length;
+        Method best = null;
+        for (final Method candidate : methods) {
+            if (candidate.getParameterCount() != arity || !candidate.getName().equalsIgnoreCase(methodName)
+                    || arity > 0 && !Arrays.equals(parameterTypes, candidate.getParameterTypes())) {
+                continue;
+            }
+
+            // Preserve the first tie in reflection order. A concrete implementation wins over a
+            // synthetic bridge, and a covariant return wins among methods with equal bridge status.
+            if (best == null || best.isBridge() && !candidate.isBridge() || best.isBridge() == candidate.isBridge()
+                    && best.getReturnType() != candidate.getReturnType() && best.getReturnType().isAssignableFrom(candidate.getReturnType())) {
+                best = candidate;
+            }
+        }
+        return best;
     }
 
     /**
@@ -2806,10 +2140,8 @@ public final class ClassUtil {
     public static boolean isPrimitiveType(final Class<?> targetClass) throws IllegalArgumentException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        // Answer from the Class itself rather than Type.of(cls): Type.of registers a Type in a global,
-        // process-lifetime cache for whatever class it is handed, which is a lot of machinery to answer a
-        // boolean - and getPackage(Class) routes every class through here. void is excluded deliberately:
-        // Class.isPrimitive() reports void as primitive, this method never has.
+        // Avoid registering a Type in the global pool for a class that may have a short-lived loader.
+        // Class.isPrimitive() includes void, which has no values.
         return targetClass.isPrimitive() && targetClass != void.class;
     }
 
@@ -2884,6 +2216,25 @@ public final class ClassUtil {
     }
 
     /**
+     * Resolves the runtime reference type used when testing assignments through reflection.
+     * A primitive scalar such as {@code int.class} has a corresponding boxed value. Arrays
+     * retain their declared class because Java cannot pass an {@code int[]} to an
+     * {@code Integer[]} parameter.
+     *
+     * @param <T> the represented value type
+     * @param targetClass the declared class
+     * @return the wrapper for one of the eight primitive value types, otherwise the original
+     *         class, including arrays and {@code void.class}
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
+     * @see #wrap(Class)
+     */
+    @Internal
+    @SuppressWarnings("unchecked")
+    public static <T> Class<T> wrapPrimitive(final Class<T> targetClass) throws IllegalArgumentException {
+        return isPrimitiveType(targetClass) ? (Class<T>) PRIMITIVE_2_WRAPPER.get(targetClass) : targetClass;
+    }
+
+    /**
      * Returns the corresponding wrapper type of the specified class if it is a primitive type; otherwise returns the class itself.
      * This method also handles primitive array types, converting them to their wrapper array equivalents.
      *
@@ -2940,8 +2291,10 @@ public final class ClassUtil {
     }
 
     /**
-     * Creates a MethodHandle for the specified method. MethodHandles provide
-     * a more efficient way to invoke methods compared to standard reflection.
+     * Creates a method handle using this class's lookup, including for caller-sensitive methods.
+     * If ordinary access is denied or would narrow a protected superclass receiver to {@code ClassUtil},
+     * the declaring package must be open to this module for
+     * {@link MethodHandles#privateLookupIn(Class, MethodHandles.Lookup)} to grant private access.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2958,40 +2311,33 @@ public final class ClassUtil {
      * @throws IllegalArgumentException if {@code method} is {@code null}
      * @throws UnsupportedOperationException if every supported lookup strategy fails to create a method handle for {@code method}.
      */
-    @SuppressFBWarnings("REC_CATCH_EXCEPTION")
     public static MethodHandle createMethodHandle(final Method method) throws IllegalArgumentException, UnsupportedOperationException {
         N.checkArgNotNull(method, cs.method);
 
+        final MethodHandles.Lookup lookup = MethodHandles.lookup();
         final Class<?> declaringClass = method.getDeclaringClass();
+        Throwable denied = null;
 
-        if (Modifier.isPublic(method.getModifiers()) && Modifier.isPublic(declaringClass.getModifiers())) {
-            try {
-                // Exported public methods need no private/module access. Caller-sensitive methods still use the fallback strategies.
-                return MethodHandles.publicLookup().unreflect(method);
-            } catch (final Exception e) {
-                // Preserve the existing privileged strategies for non-exported or caller-sensitive public methods.
+        try {
+            // A full-privilege lookup can bind caller-sensitive methods such as Class.forName.
+            final MethodHandle handle = lookup.unreflect(method);
+            // Protected instance methods on a superclass in another package (notably Object.clone/finalize)
+            // succeed under ClassUtil's lookup only by narrowing the receiver to uninstantiable ClassUtil;
+            // fall through to privateLookupIn(declaringClass, lookup) unless the declaring receiver is preserved.
+            if (Modifier.isStatic(method.getModifiers()) || handle.type().parameterType(0) == declaringClass) {
+                return handle;
             }
+        } catch (final IllegalAccessException | SecurityException e) {
+            denied = e;
         }
 
         try {
-            final MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(declaringClass, MethodHandles.lookup());
-
-            return lookup.in(declaringClass).unreflect(method);
-        } catch (final Exception e) {
-            try {
-                final Constructor<MethodHandles.Lookup> constructor = MethodHandles.Lookup.class.getDeclaredConstructor(Class.class);
-                ClassUtil.setAccessible(constructor, true);
-
-                return constructor.newInstance(declaringClass).in(declaringClass).unreflect(method);
-            } catch (final Exception ex) {
-                try {
-                    // Always this class's own full-privilege lookup. Retrying the private lookup of the first attempt would
-                    // only repeat its failure - e.g. a caller-sensitive method (Class.forName) once its package is opened.
-                    return MethodHandles.lookup().unreflect(method);
-                } catch (final Exception exx) {
-                    throw new UnsupportedOperationException(exx);
-                }
+            return MethodHandles.privateLookupIn(declaringClass, lookup).unreflect(method);
+        } catch (final IllegalAccessException | SecurityException inaccessible) {
+            if (denied != null) {
+                inaccessible.addSuppressed(denied);
             }
+            throw new UnsupportedOperationException("Cannot create a method handle for " + method, inaccessible);
         }
     }
 
@@ -3025,23 +2371,8 @@ public final class ClassUtil {
         }
     }
 
-    static class None {
-        // private static final int HASH_CODE = -2147483629; // is a prime.
-
-        private None() {
-        }
-
-        @Override
-        public int hashCode() {
-            // return HASH_CODE;
-            return System.identityHashCode(this);
-        }
-
-        @SuppressWarnings("RedundantMethodOverride")
-        @Override
-        public boolean equals(final Object obj) {
-            return obj == this;
-        }
+    // Package-local markers can be constructed without initializing the enclosing reflection caches.
+    static final class None {
 
         @Override
         public String toString() {

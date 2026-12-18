@@ -588,7 +588,7 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
         } else if (N.isEmpty(c)) {
             return empty();
         } else {
-            return new ImmutableNavigableSet<>(new TreeSet<>(c), true);
+            return new ImmutableNavigableSet<>(new TreeSet<>(N.setElements(c)), true);
         }
     }
 

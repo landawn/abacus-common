@@ -58,6 +58,7 @@ import com.landawn.abacus.util.u;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
 
 public class AbacusXmlParserImplTest extends TestBase {
@@ -604,6 +605,54 @@ public class AbacusXmlParserImplTest extends TestBase {
             final Map<String, Object> result = parser.deserialize(xml, config, Type.<Map<String, Object>> of("Map<String, Object>"));
 
             assertEquals(Arrays.asList(1, 2), result.get("x"), parserType.toString());
+        }
+    }
+
+    @Test
+    public void testDeserialize_rootNameDoesNotReplaceContainerSchema() {
+        final XmlDeserConfig config = XmlDeserConfig.create()
+                .setValueType("map", String.class)
+                .setValueType("list", String.class)
+                .setValueType("array", String.class);
+        final XmlDeserConfig open = XmlDeserConfig.create()
+                .setValueType("map", Type.ofMap(Integer.class, Long.class))
+                .setValueType("list", Type.ofList(Long.class))
+                .setValueType("array", Long[].class);
+        final String entries = "<map><entry><key>map</key><value>2</value></entry><entry><key>z</key><value>3</value></entry></map>";
+        final String nested = "<map><entry><key>list</key><value><list><e>2</e></list></value></entry>"
+                + "<entry><key>z</key><value><list><e>3</e></list></value></entry></map>";
+
+        for (final XmlParserType mode : XmlParserType.values()) {
+            final XmlParser parser = parserOf(mode);
+            // The key named "map" still receives its own override. Other entries keep their declared types.
+            for (final String xml : List.of(entries, "<map>{\"map\":2,\"z\":3}</map>")) {
+                assertEquals(Map.of("map", "2", "z", 3L), parser.deserialize(xml, config, Type.ofMap(String.class, Long.class)), mode.name());
+            }
+
+            assertEquals(Map.of(1, 2L), parser.deserialize("<map>{\"1\":2}</map>", config, Type.ofMap(Integer.class, Long.class)), mode.name());
+            assertEquals(Map.of(1, 2L), parser.deserialize("<map>{\"1\":2}</map>", open, Object.class), mode.name());
+            assertEquals(Map.of("list", List.of("2"), "z", List.of(3L)), parser.deserialize(nested, config, Type.of("Map<String, List<Long>>")), mode.name());
+
+            for (final String body : List.of("<e>2</e>", "[2]")) {
+                assertEquals(List.of(2L), parser.deserialize("<list>" + body + "</list>", config, Type.ofList(Long.class)), mode.name());
+                assertArrayEquals(new Long[] { 2L }, parser.deserialize("<array>" + body + "</array>", config, Long[].class), mode.name());
+                assertEquals(List.of(2L), parser.deserialize("<list>" + body + "</list>", open, Object.class), mode.name());
+                assertArrayEquals(new Long[] { 2L }, (Long[]) parser.deserialize("<array>" + body + "</array>", open, Object.class), mode.name());
+            }
+        }
+    }
+
+    @Test
+    public void testDeserialize_namedRootChoosesBeanTypeOnlyForObjectTarget() {
+        final XmlDeserConfig config = XmlDeserConfig.create().setValueType("person", Utf16Bean.class);
+        final String named = "<bean name='person'><property name='name'>Ann</property></bean>";
+
+        for (final XmlParserType mode : XmlParserType.values()) {
+            final XmlParser parser = parserOf(mode);
+            for (final String xml : List.of("<person><name>Ann</name></person>", named)) {
+                assertEquals(new Person("Ann", 0), parser.deserialize(xml, config, Person.class), mode.name());
+                assertEquals("Ann", assertInstanceOf(Utf16Bean.class, parser.deserialize(xml, config, Object.class), mode.name()).getName(), mode.name());
+            }
         }
     }
 
@@ -3883,13 +3932,13 @@ public class AbacusXmlParserImplTest extends TestBase {
         }
     }
 
-    // G006-03, map-key site: a repeated object used as a map KEY is written as an empty <key></key> in pretty format too, and every
-    // backend reads the pretty form back like the compact form.
+    // A circular key uses the same null marker as a circular value, so a real empty key remains distinct.
     @Test
-    public void testSerialize_prettyCircularReferenceAsMapKeyWritesEmptyKey() {
+    public void testSerialize_prettyCircularReferenceAsMapKeyPreservesEmptyKey() {
         final G115KeyLoop bean = new G115KeyLoop();
         bean.setAttrs(new LinkedHashMap<>());
         bean.getAttrs().put(bean, "v");
+        bean.getAttrs().put("", "empty");
 
         final XmlSerConfig compact = new XmlSerConfig().setCircularReferenceSupported(true);
         final XmlSerConfig pretty = new XmlSerConfig().setCircularReferenceSupported(true).setPrettyFormat(true);
@@ -3897,13 +3946,16 @@ public class AbacusXmlParserImplTest extends TestBase {
         for (final XmlParserType parserType : XmlParserType.values()) {
             final AbacusXmlParserImpl parser = new AbacusXmlParserImpl(parserType);
             final String prettyXml = parser.serialize(bean, pretty);
+            assertTrue(prettyXml.contains("<key isNull=\"true\" />"), prettyXml);
             assertTrue(prettyXml.contains("<key></key>"), prettyXml);
 
             final G115KeyLoop fromCompact = parser.deserialize(parser.serialize(bean, compact), G115KeyLoop.class);
             final G115KeyLoop fromPretty = parser.deserialize(prettyXml, G115KeyLoop.class);
 
             assertEquals(fromCompact.getAttrs(), fromPretty.getAttrs(), parserType.name());
-            assertEquals(1, fromPretty.getAttrs().size(), parserType.name());
+            assertEquals(2, fromPretty.getAttrs().size(), parserType.name());
+            assertEquals("v", fromPretty.getAttrs().get(null), parserType.name());
+            assertEquals("empty", fromPretty.getAttrs().get(""), parserType.name());
         }
     }
 
@@ -5733,6 +5785,114 @@ public class AbacusXmlParserImplTest extends TestBase {
         }
     }
 
+    @Test
+    public void beanShapedMapResultsKeepOrderAndRemainIndependentOfTheNextParse() {
+        final String xml = "<zqxNoBean><first>1</first><child><zqxNested><value>2</value></zqxNested></child><last>3</last></zqxNoBean>";
+        for (final XmlParserType type : ALL_TYPES) {
+            final XmlParser parser = parserOf(type);
+            final Map<?, ?> decoded = assertInstanceOf(Map.class, parser.deserialize(xml, Object.class));
+            assertEquals(LinkedHashMap.class, decoded.getClass(), type.name());
+            assertEquals(List.of("first", "child", "last"), List.copyOf(decoded.keySet()));
+            assertEquals(LinkedHashMap.class, decoded.get("child").getClass());
+            assertEquals(Map.of("first", "4"), parser.deserialize("<zqxNoBean><first>4</first></zqxNoBean>", Object.class));
+            assertEquals(Map.of("first", "1", "child", Map.of("value", "2"), "last", "3"), decoded);
+        }
+    }
+
+    @Test
+    public void beanShapedMapsHonorGlobalAndMapSpecificIgnoredNames() {
+        final String xml = "<zqxNoBean><skip>hidden</skip><nested><list><e>skip</e></list></nested><keep>shown</keep></zqxNoBean>";
+        final String attributes = "<bean name=\"zqxNoBean\"><property name=\"skip\">hidden</property><property name=\"keep\">shown</property></bean>";
+        final String ignoredOnly = "<zqxNoBean><skip>hidden</skip></zqxNoBean>";
+        for (final XmlParserType type : ALL_TYPES) {
+            final XmlParser parser = parserOf(type);
+            final XmlDeserConfig config = new XmlDeserConfig().setIgnoredPropNames(Set.of("skip", "nested"));
+            assertEquals(Map.of("keep", "shown"), parser.deserialize(xml, config, Object.class), type.name());
+            assertEquals(Map.of("keep", "shown"), parser.deserialize(attributes, config, Object.class), type.name());
+            assertEquals(Map.of(), parser.deserialize(ignoredOnly, config, Object.class), type.name());
+
+            config.setIgnoredPropNames(Map.class, Set.of("keep", "nested"));
+            assertEquals(Map.of("skip", "hidden"), parser.deserialize(xml, config, Object.class), type.name());
+            assertEquals(Map.of("skip", "hidden"), parser.deserialize(attributes, config, Object.class), type.name());
+        }
+    }
+
+    @Test
+    public void arrayItemsShareTheirConfiguredContainerOptions() {
+        class Options extends XmlDeserConfig {
+            private int copies;
+
+            @Override
+            public XmlDeserConfig copy() {
+                copies++;
+                return super.copy();
+            }
+        }
+
+        final String item = "<e><list><e>1</e><e>2</e></list></e>";
+        for (final XmlParserType type : ALL_TYPES) {
+            final Options options = new Options();
+            options.setElementType(Type.of("List<Integer>"));
+            final Object[] array = parserOf(type).deserialize("<array>" + item.repeat(3) + "</array>", options, Object[].class);
+            assertArrayEquals(new Object[] { List.of(1, 2), List.of(1, 2), List.of(1, 2) }, array, type.name());
+            assertTrue(options.copies <= 1, () -> type + " made " + options.copies + " configuration copies");
+        }
+    }
+
+    public static class ContainerNames {
+        public record Map(String name) {
+        }
+
+        public record List(String name) {
+        }
+
+        public record Set(String name) {
+        }
+
+        public record Collection(String name) {
+        }
+
+        public record Array(String name) {
+        }
+
+        public record Envelope(Map bean, java.util.List<List> items, java.util.Map<Set, Collection> index, Array[] array) {
+        }
+    }
+
+    @Test
+    public void declaredBeansNamedLikeContainerElementsRoundTrip() {
+        final ContainerNames.Map map = new ContainerNames.Map("map");
+        final ContainerNames.List list = new ContainerNames.List("list");
+        final ContainerNames.Set set = new ContainerNames.Set("set");
+        final ContainerNames.Collection collection = new ContainerNames.Collection("collection");
+        final ContainerNames.Array array = new ContainerNames.Array("array");
+        final ContainerNames.Envelope envelope = new ContainerNames.Envelope(map, List.of(list), Map.of(set, collection), new ContainerNames.Array[] { array });
+
+        for (final XmlParserType type : ALL_TYPES) {
+            final XmlParser parser = new AbacusXmlParserImpl(type, null, null, Set.of(ContainerNames.class.getDeclaredClasses()));
+            for (final boolean named : new boolean[] { true, false }) {
+                for (final boolean typed : new boolean[] { true, false }) {
+                    final XmlSerConfig config = new XmlSerConfig().setTagByPropertyName(named).setWriteTypeInfo(typed);
+                    for (final Object bean : List.of(map, list, set, collection, array)) {
+                        final String xml = parser.serialize(bean, config);
+                        assertEquals(bean, parser.deserialize(xml, bean.getClass()), type + " " + xml);
+                    }
+
+                    final String xml = parser.serialize(envelope, config);
+                    final ContainerNames.Envelope decoded = parser.deserialize(xml, ContainerNames.Envelope.class);
+                    assertEquals(map, decoded.bean(), xml);
+                    assertEquals(envelope.items(), decoded.items(), xml);
+                    assertEquals(envelope.index(), decoded.index(), xml);
+                    assertArrayEquals(envelope.array(), decoded.array(), xml);
+                }
+            }
+
+            // Structural tags still select containers in an open slot and cannot fill an unrelated bean slot.
+            assertEquals(List.of("x"), parser.deserialize("<list><e>x</e></list>", Object.class));
+            assertThrows(ParsingException.class, () -> parser.deserialize("<list><e>x</e></list>", ContainerNames.Map.class));
+        }
+    }
+
     @Data
     public static class E {
         private String name;
@@ -6480,6 +6640,7 @@ public class AbacusXmlParserImplTest extends TestBase {
     }
 
     @Data
+    @EqualsAndHashCode(callSuper = false)
     @NoArgsConstructor
     @AllArgsConstructor
     public static class DiscoveryDog extends DiscoveryAbstractMarker {

@@ -131,35 +131,31 @@ public class DatasetSheetRegressionDTest extends TestBase {
     @Nested
     public class B02_SheetReadsAreSafeWithoutWrites extends TestBase {
 
-        private Object indexMapOf(final Sheet<?, ?, ?> sheet, final String fieldName) throws Exception {
-            final Field f = Sheet.class.getDeclaredField(fieldName);
-            f.setAccessible(true);
-            return f.get(sheet);
-        }
-
-        private int indexSizeOf(final Sheet<?, ?, ?> sheet, final String fieldName) throws Exception {
-            final Object index = indexMapOf(sheet, fieldName);
-            final java.lang.reflect.Method size = index.getClass().getDeclaredMethod("size");
-            size.setAccessible(true);
-            return (int) size.invoke(index);
+        private Map<?, ?> indexMapOf(final Sheet<?, ?, ?> sheet, final String fieldName) throws Exception {
+            final Field keys = Sheet.class.getDeclaredField(fieldName);
+            keys.setAccessible(true);
+            final Object axis = keys.get(sheet);
+            final Field indexes = axis.getClass().getDeclaredField("indexes");
+            indexes.setAccessible(true);
+            return (Map<?, ?>) indexes.get(axis);
         }
 
         @Test
         public void constructorsBuildTheIndexMapsEagerly() throws Exception {
             final Sheet<String, String, Integer> dataless = new Sheet<>(Arrays.asList("r1", "r2"), Arrays.asList("c1"));
-            assertNotNull(indexMapOf(dataless, "_rowKeyIndexMap"));
-            assertNotNull(indexMapOf(dataless, "_columnKeyIndexMap"));
-            assertEquals(2, indexSizeOf(dataless, "_rowKeyIndexMap"));
+            assertNotNull(indexMapOf(dataless, "_rowKeySet"));
+            assertNotNull(indexMapOf(dataless, "_columnKeySet"));
+            assertEquals(2, indexMapOf(dataless, "_rowKeySet").size());
 
             final Sheet<String, String, Integer> empty = new Sheet<>();
-            assertNotNull(indexMapOf(empty, "_rowKeyIndexMap"));
+            assertNotNull(indexMapOf(empty, "_rowKeySet"));
 
             final Sheet<String, String, Integer> copied = dataless.copy();
-            assertNotNull(indexMapOf(copied, "_rowKeyIndexMap"));
+            assertNotNull(indexMapOf(copied, "_rowKeySet"));
 
             final Sheet<String, String, Integer> transposed = dataless.transposed();
-            assertNotNull(indexMapOf(transposed, "_rowKeyIndexMap"));
-            assertEquals(1, indexSizeOf(transposed, "_rowKeyIndexMap"));
+            assertNotNull(indexMapOf(transposed, "_rowKeySet"));
+            assertEquals(1, indexMapOf(transposed, "_rowKeySet").size());
         }
 
         /**

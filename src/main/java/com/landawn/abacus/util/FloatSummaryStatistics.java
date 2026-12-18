@@ -83,9 +83,9 @@ public class FloatSummaryStatistics implements FloatConsumer {
      * @param sum the sum of all values as a {@code double}
      * @throws IllegalArgumentException if {@code count} is negative, the empty state is not canonical, {@code min} is
      *         greater than {@code max}, {@code min} and {@code max} disagree on being {@code NaN}, or the
-     *         {@code NaN} state of {@code sum} is unreachable for the given {@code min} and {@code max}. A
-     *         {@code NaN} {@code sum} is accepted when {@code min} is {@code -Infinity} and {@code max} is
-     *         {@code +Infinity}, since summing opposite infinities produces exactly that state.
+     *         sum's finite, infinite or {@code NaN} status disagrees with the extrema. A {@code NaN}
+     *         input or a pair of opposite infinities requires a {@code NaN} sum. With only one sign of
+     *         infinity present the sum must be infinite with that sign. Finite extrema require a finite sum.
      */
     public FloatSummaryStatistics(final long count, final float min, final float max, final double sum) throws IllegalArgumentException {
         if (count < 0) {
@@ -96,12 +96,7 @@ public class FloatSummaryStatistics implements FloatConsumer {
             if (min != Float.POSITIVE_INFINITY || max != Float.NEGATIVE_INFINITY || sum != 0D) {
                 throw new IllegalArgumentException("Invalid empty state: min, max, and sum must be canonical");
             }
-            // A NaN input makes min, max and sum all NaN, so min and max must agree on NaN and a NaN
-            // min requires a NaN sum. A NaN sum with non-NaN min/max is only reachable by summing
-            // opposite infinities, which forces min == -Infinity and max == +Infinity; any other
-            // non-NaN min/max paired with a NaN sum is unreachable.
-        } else if (N.compare(min, max) > 0 || Float.isNaN(min) != Float.isNaN(max) || (Float.isNaN(min) && !Double.isNaN(sum))
-                || (Double.isNaN(sum) && !Float.isNaN(min) && !(min == Float.NEGATIVE_INFINITY && max == Float.POSITIVE_INFINITY))) {
+        } else if (N.compare(min, max) > 0 || !hasConsistentSum(min, max, sum)) {
             throw new IllegalArgumentException("minimum, maximum, and sum are inconsistent");
         }
 
@@ -109,6 +104,18 @@ public class FloatSummaryStatistics implements FloatConsumer {
 
         this.min = min;
         this.max = max;
+    }
+
+    private static boolean hasConsistentSum(final float min, final float max, final double sum) {
+        if (Float.isNaN(min) || Float.isNaN(max)) {
+            return Float.isNaN(min) && Float.isNaN(max) && Double.isNaN(sum);
+        }
+
+        if (min == Float.NEGATIVE_INFINITY) {
+            return max == Float.POSITIVE_INFINITY ? Double.isNaN(sum) : sum == Double.NEGATIVE_INFINITY;
+        }
+
+        return max == Float.POSITIVE_INFINITY ? sum == Double.POSITIVE_INFINITY : Double.isFinite(sum);
     }
 
     /**

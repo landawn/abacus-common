@@ -18,6 +18,7 @@ import static java.util.Objects.requireNonNull;
 
 import java.util.AbstractMap;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -36,8 +37,8 @@ import com.landawn.abacus.util.stream.EntryStream;
  * <p>Conceptually it's a "Trie" except it searches by a list of key prefixes instead of string
  * prefixes.</p>
  *
- * <p>Instances are immutable and are created through a {@link Builder} obtained from
- * {@link #builder()}.</p>
+ * <p>The table structure is immutable. Keys and values are shared with the caller. Keep key equality
+ * and hash codes stable for the lifetime of the table. Create a table through {@link #builder()}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -61,6 +62,18 @@ public final class PrefixSearchTable<K, V> implements Immutable {
 
     private PrefixSearchTable(Map<K, Node<K, V>> nodes) {
         this.nodes = nodes;
+    }
+
+    // Validate every element before invoking key hashing. A JDK copies list (including
+    // an immutable wrapper) has a single stable reference, even at Integer.MAX_VALUE.
+    private static <K> List<K> snapshotKey(final List<? extends K> key) {
+        N.checkArgNotNull(key, cs.compoundKey);
+
+        if (N.isCopiesList(key)) {
+            return key.isEmpty() ? List.of() : Collections.nCopies(key.size(), requireNonNull(key.getFirst()));
+        }
+
+        return List.copyOf(key);
     }
 
     /**
@@ -87,10 +100,8 @@ public final class PrefixSearchTable<K, V> implements Immutable {
      * @throws NullPointerException if any key element is {@code null}
      * @see #getAll(List)
      */
-    public Optional<V> get(List<? extends K> compoundKey) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(compoundKey, cs.compoundKey);
-        // Validate and snapshot the entire key before invoking key hashing, including any unmatched suffix.
-        final List<K> keySnapshot = List.copyOf(compoundKey);
+    public Optional<V> get(final List<? extends K> compoundKey) throws IllegalArgumentException, NullPointerException {
+        final List<K> keySnapshot = snapshotKey(compoundKey);
         N.checkArgument(!keySnapshot.isEmpty(), "cannot search by empty key");
         Map<K, Node<K, V>> remaining = nodes;
         V result = null;
@@ -113,8 +124,9 @@ public final class PrefixSearchTable<K, V> implements Immutable {
      * Searches the table for prefixes of {@code compoundKey} and returns a <em>lazy</em>
      * {@link EntryStream} of all matching mappings in ascending order of prefix length.
      *
-     * <p>The returned stream is backed by a single-use iterator and should be consumed at most once.
-     * If no non-empty prefix exists in the table, an empty {@code EntryStream} is returned.</p>
+     * <p>The key is validated and copied before this method returns. Traversal then looks up one
+     * match at a time, from shortest to longest. A full match reuses the immutable key snapshot.
+     * Each shorter prefix is copied so that retaining it does not retain the rest of the key.</p>
      *
      * <p>To get only the longest matched prefix, use {@link #get(List)} instead.</p>
      *
@@ -137,60 +149,65 @@ public final class PrefixSearchTable<K, V> implements Immutable {
      * @throws NullPointerException if any key element is {@code null} (thrown eagerly by this method)
      * @see #get(List)
      */
-    public EntryStream<List<K>, V> getAll(List<? extends K> compoundKey) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(compoundKey, cs.compoundKey);
-
-        final List<K> keySnapshot = List.copyOf(compoundKey);
+    public EntryStream<List<K>, V> getAll(final List<? extends K> compoundKey) throws IllegalArgumentException, NullPointerException {
+        final List<K> keySnapshot = snapshotKey(compoundKey);
         N.checkArgument(!keySnapshot.isEmpty(), "cannot search by empty key");
 
-        return EntryStream.of(new Iterator<Map.Entry<List<K>, V>>() {
-            private Map<K, Node<K, V>> remaining = nodes;
-            private int cursor = 0;
-            private Map.Entry<List<K>, V> next;
+        return EntryStream.of(new PrefixIterator<>(nodes, keySnapshot));
+    }
 
-            @Override
-            public boolean hasNext() {
-                if (next == null && remaining != null && cursor < keySnapshot.size()) {
-                    while (remaining != null && cursor < keySnapshot.size()) {
-                        Node<K, V> node = remaining.get(keySnapshot.get(cursor));
+    // Only the current subtree is needed. Avoid capturing the entire table in the lazy stream.
+    private static final class PrefixIterator<K, V> implements Iterator<Map.Entry<List<K>, V>> {
+        private Map<K, Node<K, V>> remaining;
+        private List<K> key;
+        private int cursor;
+        private Map.Entry<List<K>, V> next;
 
-                        if (node == null) {
-                            remaining = null;
-                            break;
-                        }
+        PrefixIterator(final Map<K, Node<K, V>> nodes, final List<K> key) {
+            remaining = nodes;
+            this.key = key;
+        }
 
-                        cursor++;
-                        remaining = node.children;
+        @Override
+        public boolean hasNext() {
+            while (next == null && remaining != null) {
+                final Node<K, V> node = remaining.get(key.get(cursor));
 
-                        if (node.value != null) {
-                            // Copied rather than handed out as keySnapshot.subList(0, cursor): a sub-view of an
-                            // immutable list is immutable too, but it is NOT Serializable (unlike the List.copyOf
-                            // result) and it pins the whole snapshot array behind a one-element prefix. The copy
-                            // is bounded by the matched prefix length and happens at most once per match.
-                            next = new AbstractMap.SimpleImmutableEntry<>(List.copyOf(keySnapshot.subList(0, cursor)), node.value);
-                            break;
-                        }
-                    }
+                if (node == null) {
+                    remaining = null;
+                    key = null;
+                    break;
                 }
 
-                return next != null;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public Map.Entry<List<K>, V> next() throws NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException();
+                cursor++;
+                final boolean fullMatch = cursor == key.size();
+                if (node.value != null) {
+                    // A subList view would pin the suffix and would not be serializable.
+                    final List<K> prefix = fullMatch ? key : snapshotKey(key.subList(0, cursor));
+                    next = new AbstractMap.SimpleImmutableEntry<>(prefix, node.value);
                 }
 
-                final Map.Entry<List<K>, V> result = next;
-                next = null;
-                return result;
+                if (fullMatch || node.children.isEmpty()) {
+                    remaining = null;
+                    key = null;
+                } else {
+                    remaining = node.children;
+                }
             }
-        });
+
+            return next != null;
+        }
+
+        @Override
+        public Map.Entry<List<K>, V> next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
+            }
+
+            final Map.Entry<List<K>, V> result = next;
+            next = null;
+            return result;
+        }
     }
 
     /**
@@ -214,11 +231,7 @@ public final class PrefixSearchTable<K, V> implements Immutable {
      * @return a new builder containing all current mappings of this table
      */
     public Builder<K, V> toBuilder() {
-        final Builder<K, V> builder = new Builder<>(N.newHashMap(nodes.size()));
-        for (final Map.Entry<K, Node<K, V>> entry : nodes.entrySet()) {
-            builder.nodes.put(entry.getKey(), entry.getValue().toBuilder());
-        }
-        return builder;
+        return new Builder<>(copyNodes(nodes));
     }
 
     /**
@@ -241,33 +254,27 @@ public final class PrefixSearchTable<K, V> implements Immutable {
      */
     @Override
     public String toString() {
-        // The default rendering (HashMap.toString -> Node.toString -> children.toString -> ...) costs several
-        // stack frames per trie level, so a table this class can build could not be printed. Same output,
-        // produced from an explicit stack of pending fragments: a String is emitted as is, a node or a child
-        // map is expanded in place.
-        final StringBuilder sb = new StringBuilder();
-        final ArrayDeque<Object> pending = new ArrayDeque<>();
-        pending.push(nodes);
+        // Keep one iterator per level. A recursive walk can exhaust the stack, while pushing
+        // all siblings in reverse uses space proportional to the width and renders keys too early.
+        final StringBuilder sb = new StringBuilder("{");
+        final ArrayDeque<Iterator<Map.Entry<K, Node<K, V>>>> levels = new ArrayDeque<>();
+        levels.push(nodes.entrySet().iterator());
 
-        while (!pending.isEmpty()) {
-            final Object pendingItem = pending.pop();
-
-            if (pendingItem instanceof String text) {
-                sb.append(text);
-            } else if (pendingItem instanceof Node<?, ?> node) {
-                sb.append("Node[value=").append(node.value()).append(", children=");
-                pending.push("]");
-                pending.push(node.children());
+        while (!levels.isEmpty()) {
+            final Iterator<Map.Entry<K, Node<K, V>>> level = levels.peek();
+            if (level.hasNext()) {
+                final Map.Entry<K, Node<K, V>> entry = level.next();
+                final Node<K, V> node = entry.getValue();
+                sb.append(entry.getKey()).append("=Node[value=").append(node.value).append(", children={");
+                levels.push(node.children.entrySet().iterator());
             } else {
-                final Object[] entries = ((Map<?, ?>) pendingItem).entrySet().toArray();
-                sb.append('{');
-                pending.push("}");
-
-                // Pushed in reverse so that the entries are rendered in the map's own iteration order.
-                for (int i = entries.length - 1; i >= 0; i--) {
-                    final Map.Entry<?, ?> entry = (Map.Entry<?, ?>) entries[i];
-                    pending.push(entry.getValue());
-                    pending.push((i == 0 ? "" : ", ") + entry.getKey() + "=");
+                levels.pop();
+                sb.append('}');
+                if (!levels.isEmpty()) {
+                    sb.append(']');
+                    if (levels.peek().hasNext()) {
+                        sb.append(", ");
+                    }
                 }
             }
         }
@@ -300,7 +307,7 @@ public final class PrefixSearchTable<K, V> implements Immutable {
      * @param <V> the type of values stored in the table
      */
     public static final class Builder<K, V> {
-        private final Map<K, Node.Builder<K, V>> nodes;
+        private final Map<K, Node<K, V>> nodes;
 
         /**
          * Adds the mapping from {@code compoundKey} to {@code value}.
@@ -320,23 +327,24 @@ public final class PrefixSearchTable<K, V> implements Immutable {
          *         or the key has already been mapped to a value that is not equal to {@code value}
          * @throws NullPointerException if any key element is {@code null}
          */
-        public Builder<K, V> add(List<? extends K> compoundKey, V value) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(compoundKey, cs.compoundKey);
-
-            // Snapshot via List.copyOf so size, null-element validation, and traversal use a single view.
-            final List<K> validatedKey = List.copyOf(compoundKey);
+        public Builder<K, V> add(final List<? extends K> compoundKey, final V value) throws IllegalArgumentException, NullPointerException {
+            final List<K> validatedKey = snapshotKey(compoundKey);
             final int size = validatedKey.size();
             N.checkArgument(size > 0, "empty key not allowed");
 
             N.checkArgNotNull(value, cs.value);
 
-            Node.Builder<K, V> node = nodes.computeIfAbsent(validatedKey.get(0), k -> new Node.Builder<>());
+            Node<K, V> node = nodes.computeIfAbsent(validatedKey.get(0), k -> new Node<>());
 
             for (int i = 1; i < size; i++) {
                 node = node.child(validatedKey.get(i));
             }
 
-            N.checkArgument(node.set(value), "conflicting key: %s", validatedKey);
+            if (node.value == null) {
+                node.value = value;
+            } else {
+                N.checkArgument(value.equals(node.value), "conflicting key: %s", validatedKey);
+            }
 
             return this;
         }
@@ -385,20 +393,14 @@ public final class PrefixSearchTable<K, V> implements Immutable {
          *         .build();
          * }</pre>
          *
-         * <p>Construction traverses compound keys iteratively without a recursive depth limit.</p>
+         * <p>Construction traverses compound keys iteratively without a recursive depth limit.
+         * Leaf nodes share an empty child map. Extending a key in this builder after a build
+         * leaves previously built tables unchanged.</p>
          *
          * @return a new {@code PrefixSearchTable} containing all mappings added to this builder
          */
         public PrefixSearchTable<K, V> build() {
-            if (nodes.isEmpty()) {
-                return new PrefixSearchTable<>(Map.of());
-            }
-
-            final Map<K, Node<K, V>> built = N.newHashMap(nodes.size());
-            for (final Map.Entry<K, Node.Builder<K, V>> entry : nodes.entrySet()) {
-                built.put(entry.getKey(), entry.getValue().build());
-            }
-            return new PrefixSearchTable<>(built);
+            return new PrefixSearchTable<>(nodes.isEmpty() ? Map.of() : copyNodes(nodes));
         }
 
         /**
@@ -408,80 +410,81 @@ public final class PrefixSearchTable<K, V> implements Immutable {
             this(new HashMap<>());
         }
 
-        Builder(final Map<K, Node.Builder<K, V>> nodes) {
+        private Builder(final Map<K, Node<K, V>> nodes) {
             this.nodes = nodes;
         }
     }
 
-    private record Node<K, V>(V value, Map<K, Node<K, V>> children) {
-
-        Builder<K, V> toBuilder() {
-            final Builder<K, V> builder = new Builder<>(N.newHashMap(children.size()));
-            final var pending = new ArrayDeque<Map.Entry<Node<K, V>, Builder<K, V>>>();
-            pending.push(Map.entry(this, builder));
-            // Explicit traversal keeps long compound keys independent of the JVM call-stack limit.
-            while (!pending.isEmpty()) {
-                final var frame = pending.pop();
-                frame.getValue().value = frame.getKey().value;
-                for (final var child : frame.getKey().children.entrySet()) {
-                    final Builder<K, V> copy = new Builder<>(N.newHashMap(child.getValue().children.size()));
-                    frame.getValue().children.put(child.getKey(), copy);
-                    pending.push(Map.entry(child.getValue(), copy));
-                }
-            }
-            return builder;
+    // Only a builder mutates nodes. Both build() and toBuilder() copy the entire structure
+    // before handing it to a different owner. No writable node is shared with a published table.
+    private static <K, V> Map<K, Node<K, V>> copyNodes(final Map<K, Node<K, V>> nodes) {
+        record Branch<K, V>(Map<K, Node<K, V>> source, Map<K, Node<K, V>> target) {
         }
 
-        static class Builder<K, V> {
-            private V value;
-            private final Map<K, Builder<K, V>> children;
+        final Map<K, Node<K, V>> result = N.newHashMap(nodes.size());
+        final ArrayDeque<Branch<K, V>> pending = new ArrayDeque<>();
+        pending.push(new Branch<>(nodes, result));
 
-            Builder() {
-                this(new HashMap<>());
-            }
+        while (!pending.isEmpty()) {
+            final Branch<K, V> branch = pending.pop();
 
-            Builder(final Map<K, Builder<K, V>> children) {
-                this.children = children;
-            }
+            for (final var entry : branch.source.entrySet()) {
+                Node<K, V> source = entry.getValue();
+                Node<K, V> target = new Node<>(source.value);
+                branch.target.put(entry.getKey(), target);
 
-            /**
-             * @throws NullPointerException if {@code key} is {@code null}
-             */
-            Builder<K, V> child(K key) throws NullPointerException {
-                requireNonNull(key);
-                return children.computeIfAbsent(key, k -> new Builder<>());
-            }
-
-            /**
-             * Sets the value carried by this node to {@code value} if it is not already set.
-             * Returns {@code false} if the value has already been set to a value that is not equal
-             * to {@code value}; otherwise returns {@code true}.
-             */
-            boolean set(V value) {
-                if (this.value == null) {
-                    this.value = value;
-                    return true;
-                } else {
-                    return value.equals(this.value);
-                }
-            }
-
-            Node<K, V> build() {
-                final Node<K, V> root = new Node<>(value, children.isEmpty() ? Map.of() : N.newHashMap(children.size()));
-                final var pending = new ArrayDeque<Map.Entry<Builder<K, V>, Node<K, V>>>();
-                pending.push(Map.entry(this, root));
-                // Newly allocated child maps remain private until the entire snapshot is assembled.
-                while (!pending.isEmpty()) {
-                    final var frame = pending.pop();
-                    for (final var child : frame.getKey().children.entrySet()) {
-                        final Map<K, Builder<K, V>> grandChildren = child.getValue().children;
-                        final Node<K, V> copy = new Node<>(child.getValue().value, grandChildren.isEmpty() ? Map.of() : N.newHashMap(grandChildren.size()));
-                        frame.getValue().children.put(child.getKey(), copy);
-                        pending.push(Map.entry(child.getValue(), copy));
+                // Copy unbranched paths inline. Only a fork needs another traversal frame.
+                while (!source.children.isEmpty()) {
+                    if (source.children.size() > 1) {
+                        target.children = N.newHashMap(source.children.size());
+                        pending.push(new Branch<>(source.children, target.children));
+                        break;
                     }
+
+                    final var child = source.children.entrySet().iterator().next();
+                    source = child.getValue();
+                    final Node<K, V> next = new Node<>(source.value);
+                    target.children = Map.of(child.getKey(), next);
+                    target = next;
                 }
-                return root;
             }
+        }
+
+        return result;
+    }
+
+    private static final class Node<K, V> {
+        private V value;
+        private Map<K, Node<K, V>> children = Map.of();
+
+        Node() {
+        }
+
+        Node(final V value) {
+            this.value = value;
+        }
+
+        Node<K, V> child(final K key) {
+            final int count = children.size();
+
+            if (count == 0) {
+                final Node<K, V> first = new Node<>();
+                children = Map.of(key, first);
+                return first;
+            } else if (count == 1) {
+                final Node<K, V> existing = children.get(key);
+
+                if (existing != null) {
+                    return existing;
+                }
+
+                // Upgrade only at the first fork. The old single child stays reachable.
+                final Map<K, Node<K, V>> branch = N.newHashMap(2);
+                branch.putAll(children);
+                children = branch;
+            }
+
+            return children.computeIfAbsent(key, k -> new Node<>());
         }
     }
 }

@@ -207,17 +207,8 @@ public class ParallelIteratorIntStreamTest extends TestBase {
 
     @Test
     public void testDropWhile() {
-        int[] result = createIntStream(1, 2, 3, 4, 5).dropWhile(n -> n < 3).sorted().toArray();
-        assertTrue(result.length >= 2);
-        // After dropping while < 3, should include 3, 4, 5
-        boolean hasThree = false;
-        for (int v : result) {
-            if (v == 3) {
-                hasThree = true;
-                break;
-            }
-        }
-        assertTrue(hasThree);
+        final int[] result = createIntStream(1, 2, 3, 4, 5, 2).dropWhile(n -> n < 3).sorted().toArray();
+        assertArrayEquals(new int[] { 2, 3, 4, 5 }, result);
     }
 
     @Test
@@ -2037,8 +2028,15 @@ public class ParallelIteratorIntStreamTest extends TestBase {
             }).first());
             assertEquals(0, laterTests.get());
 
-            final java.util.concurrent.atomic.AtomicInteger genCount = new java.util.concurrent.atomic.AtomicInteger();
-            assertEquals(5, IntStream.generate(genCount::incrementAndGet).parallel(2, pool).dropWhile(x -> x < 5).first().get());
+            // Only the prefix is tested in encounter order. A second worker can publish 6 before the first publishes 5.
+            final AtomicInteger genCount = new AtomicInteger();
+            final List<Integer> tested = Collections.synchronizedList(new ArrayList<>());
+            final int first = IntStream.generate(genCount::incrementAndGet).parallel(2, pool).dropWhile(x -> {
+                tested.add(x);
+                return x < 5;
+            }).first().get();
+            assertEquals(List.of(1, 2, 3, 4, 5), tested);
+            assertTrue(first >= 5 && first <= genCount.get());
 
             // 2. Exhausted mapped sub-stream onClose failure stops workers on infinite generate(...)
             final java.util.concurrent.atomic.AtomicBoolean onceCloseFail = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -2144,20 +2142,7 @@ public class ParallelIteratorIntStreamTest extends TestBase {
         assertEquals(java.util.Arrays.asList("a1", "a4", "b1", "b4"), res);
         assertTrue(closed.get());
 
-        final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
-        // Review 2026-11-28: the mapper fails exactly once, so the other workers stop only because that failure stops them;
-        // a broken stop would drain the bounded source (1,000,000 mapper calls) instead of returning promptly.
-        final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
-        final java.util.concurrent.atomic.AtomicInteger callsAfterFailure = new java.util.concurrent.atomic.AtomicInteger();
-        assertThrows(IllegalStateException.class, () -> IntStream.generate(seq::incrementAndGet).limit(1_000_000).parallel(3).flatMapArrayToObj(v -> {
-            if (failed.get()) {
-                callsAfterFailure.incrementAndGet();
-            } else if (seq.get() >= 10 && failed.compareAndSet(false, true)) {
-                throw new IllegalStateException("boom");
-            }
-            return new String[0];
-        }).toList());
-        org.junit.jupiter.api.Assertions.assertTrue(failed.get());
-        org.junit.jupiter.api.Assertions.assertTrue(callsAfterFailure.get() < 1000, "mapper calls after the failure: " + callsAfterFailure.get());
+        ParallelStreamConcurrencyTest.checkArrayMapperFailure((reads, executor,
+                mapper) -> IntStream.generate(reads::incrementAndGet).limit(1_000_000).parallel(3, executor).flatMapArrayToObj(v -> mapper.get()));
     }
 }

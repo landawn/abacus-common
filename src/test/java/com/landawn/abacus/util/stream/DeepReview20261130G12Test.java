@@ -358,6 +358,9 @@ public class DeepReview20261130G12Test extends TestBase {
             assertNull(closeWhileEmitting(mapper -> Stream.of(1, 2, 3).mapMultiToInt((x, c) -> mapper.accept(c::accept)).boxed()), "mapMultiToInt");
             assertNull(closeWhileEmitting(mapper -> Stream.of(1, 2, 3).mapMultiToLong((x, c) -> mapper.accept(c::accept)).boxed()), "mapMultiToLong");
             assertNull(closeWhileEmitting(mapper -> Stream.of(1, 2, 3).mapMultiToDouble((x, c) -> mapper.accept(c::accept)).boxed()), "mapMultiToDouble");
+            assertNull(closeWhileEmitting(mapper -> IntStream.of(1).mapMulti((x, c) -> mapper.accept(c::accept)).boxed()), "IntStream.mapMulti");
+            assertNull(closeWhileEmitting(mapper -> LongStream.of(1).mapMulti((x, c) -> mapper.accept(c::accept)).boxed()), "LongStream.mapMulti");
+            assertNull(closeWhileEmitting(mapper -> DoubleStream.of(1).mapMulti((x, c) -> mapper.accept(c::accept)).boxed()), "DoubleStream.mapMulti");
         }
     }
 

@@ -23,6 +23,53 @@ import com.landawn.abacus.util.stream.Stream;
 public class BooleanListTest extends BooleanListTestSupport {
 
     @Test
+    public void occurrenceSelectionRespectsBothEndsAndLogicalSizes() {
+        final BooleanList left = BooleanList.of(new boolean[] { true, true, false, false, true, true, true, false, true }, 8);
+        final BooleanList right = BooleanList.of(new boolean[] { false, true, true, false, false }, 3);
+
+        assertEquals(BooleanList.of(true, true, false), left.intersection(right));
+        assertEquals(BooleanList.of(false, true, true, true, false), left.difference(right));
+        assertEquals(BooleanList.of(false, true, true, true, false), left.symmetricDifference(right));
+        assertEquals(BooleanList.of(true, true, false, false, true), right.symmetricDifference(left));
+
+        final BooleanList uniform = BooleanList.repeat(true, 4096);
+        assertTrue(right.containsAll(uniform));
+        assertFalse(uniform.containsAll(right));
+        assertFalse(uniform.disjoint(right));
+        assertFalse(right.disjoint(uniform));
+    }
+
+    @Test
+    public void booleanCountsAndSortsRespectRangeBoundaries() {
+        final boolean[] values = { true, false, false, true, false, true, true, false };
+        final List<Boolean> boxed = BooleanList.of(values).boxed();
+
+        for (int from = 0; from <= values.length; from++) {
+            for (int to = from; to <= values.length; to++) {
+                final List<Boolean> range = boxed.subList(from, to);
+                final Multiset<Boolean> expected = new Multiset<>(range);
+                final BooleanList view = BooleanList.of(values, to);
+                assertEquals(expected, N.toCollection(values, from, to, IntFunctions.ofMultiset()));
+                assertEquals(expected, view.toMultiset(from, to));
+                assertEquals(expected, view.toMultiset(from, to, capacity -> {
+                    assertEquals(range.size(), capacity);
+                    return new Multiset<>();
+                }));
+
+                final boolean[] actual = values.clone();
+                final List<Boolean> sorted = new ArrayList<>(boxed);
+                sorted.subList(from, to).sort(null);
+                N.sort(actual, from, to);
+                assertEquals(sorted, BooleanList.of(actual).boxed());
+
+                sorted.subList(from, to).sort(java.util.Comparator.reverseOrder());
+                N.reverseSort(actual, from, to);
+                assertEquals(sorted, BooleanList.of(actual).boxed());
+            }
+        }
+    }
+
+    @Test
     public void reviewFixes20260906_addAllAtIndexSurvivesSelfAliasing() {
         // Passing the list to itself makes source and destination the same array, across a reallocation by
         // ensureCapacity. It is correct because the tail shift runs BEFORE the source copy and the two regions

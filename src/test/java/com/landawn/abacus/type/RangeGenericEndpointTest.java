@@ -85,7 +85,7 @@ public class RangeGenericEndpointTest extends TestBase {
             assertThrows(RuntimeException.class, () -> type.valueOf("[null,10]"));
         }
         Type<List<Range<Box<BigDecimal>>>> listType = TypeFactory.getType("List<Range<" + Box.class.getName() + "<BigDecimal>>>");
-        List<Range<Box<BigDecimal>>> parsed = Utils.jsonParser.deserialize("[\"[2.000, 10.000]\"]", listType);
+        List<Range<Box<BigDecimal>>> parsed = Utils.Json.PARSER.deserialize("[\"[2.000, 10.000]\"]", listType);
         assertEquals(new BigDecimal("10.000"), parsed.get(0).upperEndpoint().value);
     }
 

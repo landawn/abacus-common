@@ -25,20 +25,11 @@ import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Strings;
 
 /**
- * Type handler for {@link Boolean} values that are stored as integers ({@code 1}/{@code 0})
- * in the database.
- * Text conversion maps {@code Boolean.TRUE} to {@code "1"} and {@code Boolean.FALSE} or {@code null} to {@code "0"},
- * providing compatibility with database schemas that represent boolean flags as integer columns.
+ * Encodes {@link Boolean#TRUE} as {@code "1"} and both false and null as {@code "0"}.
+ * Text and numeric object inputs follow {@link AbstractBooleanType}. Blank text is false.
  *
- * <p>JDBC mapping: values are stored via {@link java.sql.PreparedStatement#setInt} and
- * retrieved via {@link java.sql.ResultSet#getInt}. Any positive integer value is treated as
- * {@code true}; zero or negative values are {@code false}. SQL NULL maps to {@code null} on read
- * and is stored as SQL NULL ({@link java.sql.Types#INTEGER}) on write. Text and {@link Number} values follow the
- * library-wide rule instead: an {@code Integer}, {@code Short} or {@code Byte} {@code 1} and the texts {@code "1"},
- * {@code "y"}, {@code "Y"} and {@code "true"} (any case) are {@code true}; an {@code Integer}, {@code Short} or
- * {@code Byte} {@code 0} or {@code -1} and the texts {@code "0"}, {@code "-1"}, {@code "n"}, {@code "N"} and
- * {@code "false"} (any case) are {@code false}; any other number, a {@code Number} of any other class ({@code 1L},
- * {@code 1.0}), and any other text are rejected with an {@link IllegalArgumentException}.</p>
+ * <p>JDBC uses SQL {@link java.sql.Types#INTEGER}. A positive integer reads as true,
+ * zero and negative integers read as false, and SQL null reads as null.</p>
  */
 @SuppressWarnings("java:S2160")
 public final class BooleanIntType extends AbstractType<Boolean> {
@@ -90,10 +81,7 @@ public final class BooleanIntType extends AbstractType<Boolean> {
      * Converts a {@link Boolean} to its integer string representation.
      * Maps {@code true} to {@code "1"} and {@code false} / {@code null} to {@code "0"}.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null boolean values round-trip exactly; {@code null} is encoded as {@code "0"}
-     * and decodes as {@link Boolean#FALSE}. This is the key distinction from {@link Object#toString()}, whose result is
-     * not guaranteed to be convertible back into the original value.</p>
+     * <p>Reading back the text of a null value returns {@link Boolean#FALSE}.</p>
      *
      * @param b the {@code Boolean} value to convert; may be {@code null}
      * @return {@code "1"} if {@code b} is {@link Boolean#TRUE}, {@code "0"} otherwise
@@ -106,15 +94,7 @@ public final class BooleanIntType extends AbstractType<Boolean> {
     }
 
     /**
-     * Parses a string to a {@link Boolean} with the library-wide rule for text, which includes the {@code 1}/{@code 0}
-     * convention: {@code "1"}, {@code "y"}, {@code "Y"} and {@code "true"} (any case) yield {@code true};
-     * {@code "0"}, {@code "-1"}, {@code "n"}, {@code "N"} and {@code "false"} (any case) yield {@code false}; surrounding
-     * padding is removed first; any other text, numeric text such as {@code "2"} or {@code "1.0"} included, is rejected.
-     * {@code null} and blank text yield {@code false}, the default value.
-     *
-     * <p>This method parses strings produced by {@code stringOf} back into values of this type. Non-null boolean
-     * values round-trip exactly; the {@code "0"} produced for {@code null} decodes as {@link Boolean#FALSE}. Strings
-     * produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * Parses a boolean using {@link AbstractBooleanType#valueOf(String)} token and padding rules.
      *
      * @param str the string to parse (typically {@code "0"} or {@code "1"}); may be {@code null}
      * @return the parsed value, or {@link Boolean#FALSE} if {@code str} is {@code null} or blank
@@ -128,11 +108,8 @@ public final class BooleanIntType extends AbstractType<Boolean> {
     }
 
     /**
-     * Converts an object to a {@link Boolean} value.
-     * Booleans are returned as-is. An {@code Integer}, {@code Short} or {@code Byte} returns {@code true} when its
-     * value is {@code 1} and {@code false} when it is {@code 0} or {@code -1}; any other value ({@code 2}), and a
-     * {@code Number} of any other class ({@code 1L}, {@code 1.0}, {@code BigDecimal}), is rejected. Other objects use their
-     * string form, read by {@link #valueOf(String)}.
+     * Converts a boolean, a supported number or the object's text using
+     * {@link AbstractBooleanType#valueOf(Object)}.
      *
      * @param obj the object to convert; may be {@code null}
      * @return the Boolean value, or {@code false} if {@code obj} is {@code null}
@@ -143,18 +120,7 @@ public final class BooleanIntType extends AbstractType<Boolean> {
      */
     @Override
     public Boolean valueOf(final Object obj) throws IllegalArgumentException {
-        // Without this override the inherited valueOf(Object) stringified a Boolean to
-        // "true"/"false", which the 1/0 parser mapped to FALSE - even for Boolean.TRUE; a
-        // Number went through its decimal string, disagreeing with the JDBC get() path.
-        if (obj == null) {
-            return Boolean.FALSE;
-        } else if (obj instanceof Boolean b) {
-            return b;
-        } else if (obj instanceof Number n) {
-            return booleanOf(n);
-        }
-
-        return valueOf(obj.toString());
+        return obj == null ? Boolean.FALSE : AbstractBooleanType.booleanValue(obj);
     }
 
     /**
@@ -190,14 +156,8 @@ public final class BooleanIntType extends AbstractType<Boolean> {
      */
     @Override
     public Boolean valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if (cbuf == null || length == 0) {
-            return Boolean.FALSE;
-        }
-
-        final Boolean token = booleanToken(cbuf, offset, length);
-
-        // Padded, blank or unrecognized text is read by valueOf(String); "1" and "0" are read in place.
-        return token != null ? token : valueOf(new String(cbuf, offset, length));
+        final Boolean value = parseBooleanSlice(cbuf, offset, length);
+        return value == null ? Boolean.FALSE : value;
     }
 
     /**
@@ -281,23 +241,12 @@ public final class BooleanIntType extends AbstractType<Boolean> {
     }
 
     /**
-     * Appends a {@link Boolean} value to an {@link Appendable} as a 0/1 string.
-     * Appends {@code "1"} if {@code x} is {@code true}; appends {@code "0"} otherwise
-     * (including when {@code x} is {@code null}).
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering without
-     * surrounding quotation (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying character quotation via {@link JsonXmlSerConfig#getCharQuotation()} when configured)
-     * and is used by the JSON/XML serializers.
+     * Appends {@code "1"} for true or {@code "0"} for false or null, without quotation marks.
      *
      * @param appendable the target {@code Appendable}
      * @param x the {@code Boolean} value to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This implementation appends {@code stringOf(x)} to {@code appendable}: {@code "1"} for {@code true} and
-     * {@code "0"} for {@code false} or {@code null}. The appended text is therefore identical to {@code stringOf(x)}
-     * and round-trips non-null values through {@link #valueOf(String)}; a null value decodes as {@code false}.
      */
     @Override
     public void appendTo(final Appendable appendable, final Boolean x) throws NullPointerException, IOException {
@@ -305,37 +254,18 @@ public final class BooleanIntType extends AbstractType<Boolean> {
     }
 
     /**
-     * Writes a {@link Boolean} value to a {@link CharacterWriter} as a {@code 0}/{@code 1} string.
-     * If {@code config} specifies a non-zero character quotation character, the value is wrapped
-     * in that quotation character; otherwise the raw {@code "1"} or {@code "0"} string is written.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying character quotation ({@link JsonXmlSerConfig#getCharQuotation()}) according to the
-     * supplied serialization config (a {@code null} config means no surrounding quotation). It is the streaming counterpart
-     * of {@code stringOf} and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (wrapped in character quotes
-     * when configured), whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without
-     * surrounding quotation.
+     * Writes {@code "1"} for true or {@code "0"} for false or null.
+     * A nonzero {@linkplain JsonXmlSerConfig#getCharQuotation() character quote}
+     * surrounds the value.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code Boolean} value to write; may be {@code null}
-     * @param config the serialization configuration; if non-{@code null} and its
-     *               {@link com.landawn.abacus.parser.JsonXmlSerConfig#getCharQuotation()} is non-zero,
-     *               the value is wrapped in that character; may be {@code null}
+     * @param config the quotation settings, or {@code null} for unquoted output
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Boolean x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        final char ch = config == null ? 0 : config.getCharQuotation();
-
-        if (ch == 0) {
-            writer.write(stringOf(x));
-        } else {
-            writer.write(ch);
-            writer.write(stringOf(x));
-            writer.write(ch);
-        }
+        AbstractBooleanType.writeCode(writer, stringOf(x), config);
     }
 }

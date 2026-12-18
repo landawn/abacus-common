@@ -35,7 +35,9 @@ import java.io.OutputStream;
  * only when you want to finish the LZ4 stream without closing the underlying
  * output stream.</p>
  *
- * <p>This class is not thread-safe.</p>
+ * <p>This class is not thread-safe. The underlying stream must not call back into
+ * a write, flush or finish in progress. Such calls, including attempts to close
+ * the stream during those operations, throw {@link IllegalStateException}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -49,8 +51,10 @@ import java.io.OutputStream;
  */
 public final class LZ4BlockOutputStream extends OutputStream {
 
-    private final net.jpountz.lz4.LZ4BlockOutputStream out;
-    private final OutputStream underlying;
+    // A successful finish releases the encoder buffers. The sink stays available for flush and close.
+    private net.jpountz.lz4.LZ4BlockOutputStream out;
+    private OutputStream underlying;
+    private boolean active;
 
     /**
      * Creates a new LZ4BlockOutputStream that will compress data and write it to
@@ -70,7 +74,7 @@ public final class LZ4BlockOutputStream extends OutputStream {
     public LZ4BlockOutputStream(final OutputStream os) throws IllegalArgumentException {
         N.checkArgNotNull(os, cs.os);
         underlying = os;
-        out = new net.jpountz.lz4.LZ4BlockOutputStream(os);
+        out = new net.jpountz.lz4.LZ4BlockOutputStream(new IOUtil.NonClosingOutputStream(os));
     }
 
     /**
@@ -99,7 +103,7 @@ public final class LZ4BlockOutputStream extends OutputStream {
     public LZ4BlockOutputStream(final OutputStream os, final int blockSize) throws IllegalArgumentException {
         N.checkArgNotNull(os, cs.os);
         underlying = os;
-        out = new net.jpountz.lz4.LZ4BlockOutputStream(os, blockSize);
+        out = new net.jpountz.lz4.LZ4BlockOutputStream(new IOUtil.NonClosingOutputStream(os), blockSize);
     }
 
     /**
@@ -113,12 +117,18 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * }</pre>
      *
      * @param b the byte to write (the 8 low-order bits are written)
-     * @throws IllegalStateException if this stream has already been finished or closed
+     * @throws IllegalStateException if finished, closed or called from a write, flush or finish in progress
      * @throws IOException if writing a compressed block to the underlying output stream fails
      */
     @Override
     public void write(final int b) throws IllegalStateException, IOException {
-        out.write(b);
+        final var encoder = encoder();
+        begin();
+        try {
+            encoder.write(b);
+        } finally {
+            active = false;
+        }
     }
 
     /**
@@ -132,13 +142,13 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * }</pre>
      *
      * @param b the byte array to write
-     * @throws IllegalStateException if this stream has already been finished or closed
+     * @throws IllegalStateException if finished, closed or called from a write, flush or finish in progress
      * @throws NullPointerException if {@code b} is {@code null}
      * @throws IOException if writing a compressed block to the underlying output stream fails
      */
     @Override
     public void write(final byte[] b) throws IllegalStateException, NullPointerException, IOException {
-        out.write(b);
+        writeRange(encoder(), b, 0, b.length);
     }
 
     /**
@@ -162,7 +172,7 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * @throws NullPointerException if {@code b} is {@code null}
      * @throws IndexOutOfBoundsException if {@code off} is negative, {@code length} is negative,
      *         or {@code length} is greater than {@code b.length - off}
-     * @throws IllegalStateException if this stream has already been finished or closed
+     * @throws IllegalStateException if finished, closed or called from a write, flush or finish in progress
      * @throws IOException if writing a compressed block to the underlying output stream fails
      */
     @Override
@@ -180,7 +190,41 @@ public final class LZ4BlockOutputStream extends OutputStream {
             throw new IndexOutOfBoundsException("off: " + off + ", len: " + length + ", length: " + b.length);
         }
 
-        out.write(b, off, length);
+        writeRange(encoder(), b, off, length);
+    }
+
+    private void writeRange(final OutputStream encoder, final byte[] b, final int off, final int length) throws IOException {
+        begin();
+        try {
+            // The encoder adds length to its buffered byte count as an int. Reserve room for
+            // the largest possible block (32 MiB) so even a nearly full byte[] can be written.
+            if (length > Integer.MAX_VALUE - (1 << 25)) {
+                final int half = length >>> 1;
+                encoder.write(b, off, half);
+                encoder.write(b, off + half, length - half);
+            } else {
+                encoder.write(b, off, length);
+            }
+        } finally {
+            active = false;
+        }
+    }
+
+    private void begin() {
+        // The encoder resets its cursor only after the sink returns. Reentering it here
+        // could write the same block twice or silently lose the recursive write.
+        if (active) {
+            throw new IllegalStateException("Recursive LZ4 output operation");
+        }
+        active = true;
+    }
+
+    private net.jpountz.lz4.LZ4BlockOutputStream encoder() {
+        if (out == null) {
+            throw new IllegalStateException("This stream is already closed");
+        }
+
+        return out;
     }
 
     /**
@@ -198,11 +242,19 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * lz4Out.flush();   // Flush underlying stream (data still buffered until finish())
      * }</pre>
      *
+     * @throws IllegalStateException if called from a write, flush or finish in progress
      * @throws IOException if flushing the underlying output stream fails
      */
     @Override
     public void flush() throws IOException {
-        out.flush();
+        if (underlying != null) {
+            begin();
+            try {
+                underlying.flush();
+            } finally {
+                active = false;
+            }
+        }
     }
 
     /**
@@ -213,8 +265,8 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * It is not required before {@link #close()}, which finishes the stream automatically if it
      * has not already been finished.</p>
      *
-     * <p>After calling finish(), no more data can be written to this stream, but the
-     * underlying output stream remains open and can be used for other purposes.</p>
+     * <p>After a successful finish, this stream releases its compression buffers. Further writes
+     * fail, but the underlying stream remains open until {@link #close()} is called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -223,11 +275,18 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * // The underlying stream is still open for other uses
      * }</pre>
      *
-     * @throws IllegalStateException if this stream has already been finished or closed
+     * @throws IllegalStateException if finished, closed or called from a write, flush or finish in progress
      * @throws IOException if writing the final compressed block or end marker, or flushing the underlying stream fails
      */
     public void finish() throws IllegalStateException, IOException {
-        out.finish();
+        final var encoder = encoder();
+        begin();
+        try {
+            encoder.finish();
+            out = null;
+        } finally {
+            active = false;
+        }
     }
 
     /**
@@ -243,9 +302,10 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * the end marker is written, the delegate remains unfinished: {@link #write(int) write} is still
      * accepted and a subsequent close retries finishing. If flushing or closing the underlying stream
      * fails after the end marker is written, the delegate is already finished and further writes are
-     * rejected. In either case this wrapper attempts to close the underlying stream after the failure,
-     * preserving the original exception and suppressing any distinct cleanup failure. A later close
-     * therefore depends on the underlying stream's state; a failed close has no general recovery guarantee.</p>
+     * rejected. Each close attempt calls the underlying stream's {@code close()} once, even if finishing
+     * fails. In that case a distinct cleanup failure is suppressed on the original failure. If only closing
+     * the underlying stream fails, the compression buffers are released and a later close retries only
+     * the underlying stream. Recovery depends on that stream's state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -257,28 +317,37 @@ public final class LZ4BlockOutputStream extends OutputStream {
      * }
      * }</pre>
      *
+     * @throws IllegalStateException if called from a write, flush or finish in progress
      * @throws IOException if finishing compressed output or closing the underlying output stream fails
      */
     @Override
     public void close() throws IOException {
-        try {
-            out.close();
-        } catch (final IOException e) {
-            closeUnderlyingAfterFailure(e);
-            throw e;
-        } catch (final RuntimeException | Error e) {
-            closeUnderlyingAfterFailure(e);
-            throw e;
+        final OutputStream sink = underlying;
+        if (sink == null) {
+            return;
         }
-    }
 
-    private void closeUnderlyingAfterFailure(final Throwable primary) {
+        begin();
+        // Detach before the sink can call us back. The encoder closes a non-closing
+        // wrapper, so a sink.close() failure cannot be mistaken for a finish failure.
+        var encoder = out;
+        out = null;
+        underlying = null;
         try {
-            underlying.close();
-        } catch (final IOException | RuntimeException | Error cleanupFailure) {
-            if (cleanupFailure != primary) {
-                primary.addSuppressed(cleanupFailure);
+            if (encoder != null) {
+                encoder.close();
+                encoder = null;
             }
+            sink.close();
+        } catch (final Throwable failure) {
+            if (encoder != null) {
+                IOUtil.closeSuppressing(sink, failure);
+            }
+            underlying = sink;
+            out = encoder;
+            throw failure;
+        } finally {
+            active = false;
         }
     }
 }

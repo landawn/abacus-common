@@ -14,7 +14,6 @@
 
 package com.landawn.abacus.parser;
 
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.N;
 
 /**
@@ -26,7 +25,7 @@ import com.landawn.abacus.util.N;
  * <pre>{@code
  * JsonSerConfig config = new JsonSerConfig()
  *     .setQuotePropName(true)
- *     .setQuoteMapKey(false)
+ *     .setQuoteMapKey(true)
  *     .setPrettyFormat(true)
  *     .setDateTimeFormat(DateTimeFormat.ISO_8601_DATE_TIME);
  * }</pre>
@@ -34,10 +33,11 @@ import com.landawn.abacus.util.N;
  * <p>Default configuration values:</p>
  * <ul>
  *   <li>quotePropName: {@code true} - Property names are quoted by default</li>
- *   <li>quoteMapKey: {@code true} - Map keys are quoted by default</li>
+ *   <li>quoteMapKey: {@code true} - Scalar map keys are quoted by default</li>
  *   <li>bracketRootValue: {@code true} - Root values are bracketed by default</li>
  *   <li>wrapRootValue: {@code false} - Bean values are not wrapped with type name by default</li>
- *   <li>writeNullToEmpty: {@code false} - {@code null} values remain {@code null} by default</li>
+ *   <li>writeNullToEmpty: {@code false} - Included null properties keep their null values.
+ *       The default {@link Exclusion#NULL} policy omits null bean properties.</li>
  *   <li>writeDatasetAsRows: {@code false} - Datasets are written by columns by default</li>
  *   <li>writeRowColumnKeyType: {@code false} - Sheet row/column key types are not written by default</li>
  *   <li>writeColumnType: {@code false} - Dataset/Sheet column types are not written by default</li>
@@ -101,9 +101,8 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
     /**
      * Checks if {@code null} bean properties should be written as empty values.
      *
-     * <p>See {@link #setWriteNullToEmpty(boolean)} for the exact scope: only bean properties that survive
-     * the exclusion strategy are affected, and only {@code CharSequence}, collection/array and {@code Map}
-     * properties get an empty value; other {@code null} properties are still written as {@code null}.</p>
+     * <p>{@link #setWriteNullToEmpty(boolean)} applies to text, collection, array and map properties
+     * that survive exclusion. Separate settings control how null numbers and booleans are written.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -219,6 +218,12 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
 
     /**
      * Sets whether to include row and column key type information when serializing Sheet objects.
+     *
+     * <p>With or without type metadata, when a date/time or plain decimal format would
+     * merge distinct keys within a row or column key set, that key set uses the
+     * type-specific text. For {@link java.util.Date} and {@link java.sql.Timestamp}
+     * in that key set, the parser writes the exact UTC instant.
+     * Cell values retain the configured formatting.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -382,6 +387,8 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
 
     /**
      * Sets whether property names should be quoted in the JSON output.
+     * Keep the default {@code true} for standard JSON. This setting affects bean property names.
+     * Use {@link #setQuoteMapKey(boolean)} to control scalar map keys.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -401,7 +408,7 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
     }
 
     /**
-     * Checks if all map keys should be quoted in the JSON output.
+     * Checks if all scalar map keys should be quoted in the JSON output.
      *
      * <p>See {@link #setQuoteMapKey(boolean)}: {@code false} only un-quotes numeric, boolean and {@code null}
      * keys; {@link String} keys are always quoted.</p>
@@ -414,7 +421,7 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
      * config.isQuoteMapKey();                       // returns false
      * }</pre>
      *
-     * @return {@code true} if every map key is quoted, {@code false} if numeric/boolean/{@code null} keys are written bare
+     * @return {@code true} if every scalar map key is quoted, {@code false} if numeric/boolean/{@code null} keys are written bare
      */
     public boolean isQuoteMapKey() {
         return quoteMapKey;
@@ -423,10 +430,22 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
     /**
      * Sets whether map keys should be quoted in the JSON output.
      *
-     * <p>When {@code false}, numeric and boolean map keys (and a {@code null} key) are written bare, e.g.
+     * <p>When {@code false}, numeric and boolean map keys (and a {@code null} key) use a nonstandard,
+     * unquoted form, e.g.
      * <code>{1: "a", true: "b", null: "c"}</code>. {@link String} keys are <b>always</b> written quoted so
      * the output stays parseable - unlike {@link #setQuotePropName(boolean)}, which un-quotes every bean
-     * property name. The default {@code true} quotes every key.</p>
+     * property name. The default {@code true} quotes every scalar key.</p>
+     *
+     * <p>Arrays, collections, maps and beans used as keys retain their structure in either
+     * mode. This is an Abacus extension. Use scalar keys for interoperable JSON.</p>
+     *
+     * <p>With the default {@code LONG} date format, temporal map keys use text so they
+     * can be read as member names. A plain {@link java.util.Date} with fractional seconds
+     * or a {@link java.sql.Timestamp} with sub-millisecond precision uses the exact UTC
+     * value with a {@code +00:00} suffix. Earlier versions dropped these fractions.
+     * Explicit ISO formats retain their configured precision. JSON names carry no Java type
+     * information. Keys with identical text, such as a date and a matching string, can
+     * still overwrite each other when read back.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -440,7 +459,7 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
      * jsonParser.serialize(map, new JsonSerConfig().setQuoteMapKey(true));   // {"str": 1, "2": 2, "true": 3, "null": 4}
      * }</pre>
      *
-     * @param quoteMapKey {@code true} to quote every map key (default), {@code false} to write numeric, boolean and {@code null} keys bare (String keys stay quoted)
+     * @param quoteMapKey {@code true} to quote every scalar map key (default), {@code false} to write numeric, boolean and {@code null} keys bare (String keys stay quoted)
      * @return {@code this} instance for method chaining
      */
     public JsonSerConfig setQuoteMapKey(final boolean quoteMapKey) {
@@ -469,7 +488,12 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
     /**
      * Sets whether the root value should be enclosed with the appropriate bracket characters
      * ({@code {}} for objects/maps, {@code []} for arrays/collections).
-     * When {@code false}, the root-level brackets are omitted, producing an unwrapped value.
+     * With {@code false}, the parser omits the outer delimiters. The result can be a fragment,
+     * such as {@code 1, 0} for {@code new Integer[] {1, null}} with
+     * {@link #setWriteNullNumberAsZero(boolean)} enabled. Elements keep their positions.
+     *
+     * <p>This option applies to a parser root. Nested objects and arrays keep their delimiters,
+     * including those written through a type handler inside a tuple, wrapper or map entry.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -535,27 +559,11 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
      */
     @Override
     public int hashCode() {
-        int h = 17;
-        h = 31 * h + N.hashCode(getIgnoredPropNames());
-        h = 31 * h + N.hashCode(getCharQuotation());
-        h = 31 * h + N.hashCode(getStringQuotation());
-        h = 31 * h + N.hashCode(getDateTimeFormat());
-        h = 31 * h + N.hashCode(getExclusion());
-        h = 31 * h + N.hashCode(isSkipTransientField());
-        h = 31 * h + N.hashCode(isPrettyFormat());
-        h = 31 * h + N.hashCode(isWriteLongAsString());
-        h = 31 * h + N.hashCode(writeNullStringAsEmpty);
-        h = 31 * h + N.hashCode(writeNullNumberAsZero);
-        h = 31 * h + N.hashCode(writeNullBooleanAsFalse);
+        int h = super.hashCode();
         h = 31 * h + N.hashCode(writeNullToEmpty);
         h = 31 * h + N.hashCode(writeDatasetAsRows);
         h = 31 * h + N.hashCode(writeRowColumnKeyType);
         h = 31 * h + N.hashCode(writeColumnType);
-        h = 31 * h + N.hashCode(isWriteBigDecimalAsPlain());
-        h = 31 * h + N.hashCode(isFailOnEmptyBean());
-        h = 31 * h + N.hashCode(isCircularReferenceSupported());
-        h = 31 * h + N.hashCode(getIndentation());
-        h = 31 * h + N.hashCode(getPropNamingPolicy());
         h = 31 * h + N.hashCode(quotePropName);
         h = 31 * h + N.hashCode(quoteMapKey);
         h = 31 * h + N.hashCode(bracketRootValue);
@@ -569,34 +577,20 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
      * @param obj the object to compare with
      * @return {@code true} if the objects are equal, {@code false} otherwise
      */
-    @SuppressFBWarnings
     @Override
     public boolean equals(final Object obj) {
         if (this == obj) {
             return true;
         }
 
-        // Require exact same class to keep equals symmetric, the same rule SerializationConfig#equals applies: a
-        // subclass narrowing equality with its own `instanceof <OwnType>` test would otherwise be equal to a plain
-        // JsonSerConfig in one direction only. Mirrors AvroSerConfig/KryoSerConfig, which get it via super.equals.
-        if (obj != null && obj.getClass() == getClass()) {
-            final JsonSerConfig other = (JsonSerConfig) obj;
-
-            return getCharQuotation() == other.getCharQuotation() //NOSONAR
-                    && getStringQuotation() == other.getStringQuotation() && getDateTimeFormat() == other.getDateTimeFormat()
-                    && getExclusion() == other.getExclusion() && isSkipTransientField() == other.isSkipTransientField()
-                    && isPrettyFormat() == other.isPrettyFormat() && isWriteLongAsString() == other.isWriteLongAsString()
-                    && writeNullStringAsEmpty == other.writeNullStringAsEmpty && writeNullNumberAsZero == other.writeNullNumberAsZero
-                    && writeNullBooleanAsFalse == other.writeNullBooleanAsFalse && isWriteBigDecimalAsPlain() == other.isWriteBigDecimalAsPlain()
-                    && isFailOnEmptyBean() == other.isFailOnEmptyBean() && isCircularReferenceSupported() == other.isCircularReferenceSupported()
-                    && getPropNamingPolicy() == other.getPropNamingPolicy() && writeNullToEmpty == other.writeNullToEmpty
-                    && writeDatasetAsRows == other.writeDatasetAsRows && writeRowColumnKeyType == other.writeRowColumnKeyType
-                    && writeColumnType == other.writeColumnType && quotePropName == other.quotePropName && quoteMapKey == other.quoteMapKey
-                    && bracketRootValue == other.bracketRootValue && wrapRootValue == other.wrapRootValue && N.equals(getIndentation(), other.getIndentation())
-                    && N.equals(getIgnoredPropNames(), other.getIgnoredPropNames());
+        if (!super.equals(obj)) {
+            return false;
         }
 
-        return false;
+        final JsonSerConfig other = (JsonSerConfig) obj;
+        return writeNullToEmpty == other.writeNullToEmpty && writeDatasetAsRows == other.writeDatasetAsRows
+                && writeRowColumnKeyType == other.writeRowColumnKeyType && writeColumnType == other.writeColumnType && quotePropName == other.quotePropName
+                && quoteMapKey == other.quoteMapKey && bracketRootValue == other.bracketRootValue && wrapRootValue == other.wrapRootValue;
     }
 
     /**

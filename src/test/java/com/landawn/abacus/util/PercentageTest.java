@@ -5,11 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.Spliterator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -127,13 +126,9 @@ public class PercentageTest extends TestBase {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
     public void testRangeCachingIsAtomicUnderConcurrentFirstAccess() throws Exception {
-        final Field field = Percentage.class.getDeclaredField("rangePool");
-        field.setAccessible(true);
-        final Map<Integer, ImmutableSet<Percentage>> cache = (Map<Integer, ImmutableSet<Percentage>>) field.get(null);
-        final Integer key = (Percentage._0_0001.ordinal() << 16) | (Percentage._99_9999.ordinal() << 8) | (Percentage._0_001.ordinal() + 1);
-        cache.remove(key);
+        // Use a fresh cache so the race remains cold regardless of test execution order.
+        final Percentage.RangeCache cache = new Percentage.RangeCache(Percentage._40);
 
         final int threadCount = 32;
         final ExecutorService executor = Executors.newFixedThreadPool(threadCount);
@@ -143,16 +138,18 @@ public class PercentageTest extends TestBase {
 
         try {
             for (int i = 0; i < threadCount; i++) {
+                final boolean longerRange = i % 2 == 0;
                 futures.add(executor.submit(() -> {
                     ready.countDown();
                     start.await();
-                    return Percentage.range(Percentage._0_0001, Percentage._99_9999, Percentage._0_001);
+                    return longerRange ? cache.get(Percentage._60.ordinal(), Percentage._10) : cache.get(Percentage._55.ordinal(), Percentage._10);
                 }));
             }
 
             assertTrue(ready.await(10, TimeUnit.SECONDS));
             start.countDown();
             final ImmutableSet<Percentage> expected = futures.get(0).get();
+            assertEquals(Set.of(Percentage._40, Percentage._50), expected);
 
             for (final Future<ImmutableSet<Percentage>> future : futures) {
                 Assertions.assertSame(expected, future.get());
@@ -179,6 +176,23 @@ public class PercentageTest extends TestBase {
         assertEquals(List.of(Percentage._99_999, last), new ArrayList<>(Percentage.rangeClosed(Percentage._99_999, last)));
         assertEquals(List.of(last), new ArrayList<>(Percentage.rangeClosed(last, last, Percentage._50)));
         Assertions.assertSame(Percentage.rangeClosed(last, last), Percentage.rangeClosed(last, last, Percentage._50));
+    }
+
+    @Test
+    public void testDifferentStepsCanSelectTheSameImmutableRange() {
+        final ImmutableSet<Percentage> one = Percentage.range(Percentage._1, Percentage._50, Percentage._10);
+        Assertions.assertSame(one, Percentage.range(Percentage._1, Percentage._20, Percentage._95));
+        Assertions.assertSame(one, Percentage.rangeClosed(Percentage._1, Percentage._1));
+
+        final ImmutableSet<Percentage> range = Percentage.range(Percentage._40, Percentage._60);
+        Assertions.assertSame(range, Percentage.rangeClosed(Percentage._40, Percentage._55, Percentage._5));
+        assertTrue(range.spliterator().hasCharacteristics(Spliterator.DISTINCT | Spliterator.ORDERED | Spliterator.SIZED));
+        assertEquals(List.of(Percentage._40, Percentage._45, Percentage._50, Percentage._55), range.parallelStream().toList());
+        final var iterator = range.iterator();
+        assertEquals(Percentage._40, iterator.next());
+        Assertions.assertThrows(UnsupportedOperationException.class, iterator::remove);
+        assertFalse(range.contains(null));
+        assertEquals(4, range.size());
     }
 
     @Test
@@ -290,13 +304,29 @@ public class PercentageTest extends TestBase {
     }
 
     @Test
-    public void testIntValue() throws Exception {
-        final Method intValueMethod = Percentage.class.getDeclaredMethod("intValue", Percentage.class);
-        intValueMethod.setAccessible(true);
+    public void testScaledValuesMatchDecimalSteps() {
+        for (final Percentage first : Percentage.values()) {
+            final int start = scaled(first);
+            assertEquals(start, BigDecimal.valueOf(first.doubleValue()).movePointRight(6).intValueExact());
 
-        Assertions.assertEquals(1, ((Integer) intValueMethod.invoke(null, Percentage._0_0001)).intValue());
-        Assertions.assertEquals(500_000, ((Integer) intValueMethod.invoke(null, Percentage._50)).intValue());
-        Assertions.assertEquals(999_999, ((Integer) intValueMethod.invoke(null, Percentage._99_9999)).intValue());
+            for (final Percentage step : Percentage.values()) {
+                final List<Percentage> expected = new ArrayList<>();
+                final int increment = scaled(step);
+
+                for (final Percentage value : Percentage.values()) {
+                    if (value.compareTo(first) >= 0 && (scaled(value) - start) % increment == 0) {
+                        expected.add(value);
+                    }
+                }
+
+                assertEquals(expected, new ArrayList<>(Percentage.rangeClosed(first, Percentage._99_9999, step)));
+            }
+        }
+    }
+
+    private static int scaled(final Percentage percentage) {
+        final String str = percentage.toString();
+        return new BigDecimal(str.substring(0, str.length() - 1)).movePointRight(4).intValueExact();
     }
 
     @Test

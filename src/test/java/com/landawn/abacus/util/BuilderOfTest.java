@@ -45,7 +45,7 @@ public class BuilderOfTest extends BuilderTestSupport {
 
     @Test
     public void testOf_Object_List_DispatchesToListBuilder() {
-        // A custom list not in the creatorMap but instanceof List
+        // A custom implementation also gets the list builder.
         java.util.Vector<String> vector = new java.util.Vector<>();
         Builder<?> builder = Builder.of(vector);
         assertNotNull(builder);
@@ -54,7 +54,7 @@ public class BuilderOfTest extends BuilderTestSupport {
 
     @Test
     public void testOf_Object_Map_DispatchesToMapBuilder() {
-        // A custom map not in the creatorMap but instanceof Map
+        // A custom implementation also gets the map builder.
         java.util.WeakHashMap<String, Integer> weakMap = new java.util.WeakHashMap<>();
         Builder<?> builder = Builder.of(weakMap);
         assertNotNull(builder);
@@ -162,8 +162,7 @@ public class BuilderOfTest extends BuilderTestSupport {
         assertEquals(val, builder.val());
     }
 
-    // PrimitiveList is not a java.util.List, so the instanceof chain in of(Object) has no branch for
-    // these - only the creatorMap entries make this work.
+    // Primitive lists need their own dispatch even when the declared type is Object.
     @Test
     public void testOf_Object_primitiveLists_returnSpecializedBuilders() {
         assertEquals(BooleanListBuilder.class, Builder.of((Object) BooleanList.of(true)).getClass());

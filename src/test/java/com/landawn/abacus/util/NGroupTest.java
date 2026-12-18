@@ -12,6 +12,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
 
@@ -58,8 +60,7 @@ public class NGroupTest extends NTestSupport {
         assertEquals(List.of("two", "three"), N.groupBy(ranged, 1, 4, s -> s.charAt(0)).get('t'));
         assertEquals(List.of("four"), N.groupBy(CommonUtil.toLinkedList("one", "two", "three", "four", "five"), 1, 4, s -> s.charAt(0), TreeMap::new).get('f'));
         LinkedHashSet<String> set = new LinkedHashSet<>(ranged);
-        assertTrue(
-                N.groupBy(set, 1, 4, s -> s.charAt(0), TreeMap::new).containsKey('t') || N.groupBy(set, 1, 4, s -> s.charAt(0), TreeMap::new).containsKey('f'));
+        assertEquals(Map.of('t', List.of("two", "three"), 'f', List.of("four")), N.groupBy(set, 1, 4, s -> s.charAt(0), TreeMap::new));
 
         List<String> colored = Arrays.asList("apple:red", "banana:yellow", "apricot:orange");
         assertEquals(List.of("red", "orange"), N.groupBy(colored, s -> s.charAt(0), s -> s.split(":")[1]).get('a'));
@@ -68,6 +69,55 @@ public class NGroupTest extends NTestSupport {
         assertEquals(List.of("red", "orange"), N.groupBy(colored.iterator(), s -> s.charAt(0), s -> s.split(":")[1], TreeMap::new).get('a'));
 
         assertEquals(Arrays.asList('o', 't'), N.groupBy(stringList, String::length, s -> s.charAt(0)).get(3));
+    }
+
+    @Test
+    public void groupingIteratorFinishesEachNullContainerExactlyOnce() {
+        final List<String> events = new ArrayList<>();
+        final Collector<String, Object, String> collector = Collector.of(() -> {
+            events.add("create");
+            return null;
+        }, (container, element) -> {
+            assertNull(container);
+            events.add(element);
+        }, (a, b) -> {
+            throw new AssertionError("Sequential grouping does not combine partial maps");
+        }, container -> {
+            assertNull(container);
+            events.add("finish");
+            return "done";
+        });
+
+        final Map<Integer, String> result = N.groupBy(List.of("a", "bb", "c").iterator(), String::length, collector, TreeMap::new);
+        assertEquals(Map.of(1, "done", 2, "done"), result);
+        assertEquals(List.of("create", "a", "create", "bb", "c", "finish", "finish"), events);
+    }
+
+    @Test
+    public void groupingUsesTheSuppliedMapForBothAccumulationAndResults() {
+        final List<String> values = List.of("a", "b", "A");
+        final Collector<String, StringBuilder, Long> lengths = Collector.of(StringBuilder::new, StringBuilder::append, StringBuilder::append,
+                buffer -> (long) buffer.length());
+        for (final boolean iterator : new boolean[] { false, true }) {
+            final AtomicInteger calls = new AtomicInteger();
+            final Supplier<Map<String, Long>> sorted = () -> {
+                calls.incrementAndGet();
+                return new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            };
+            final Map<String, Long> grouped = iterator ? N.groupBy(values.iterator(), s -> s, lengths, sorted) : N.groupBy(values, s -> s, lengths, sorted);
+            assertEquals(1, calls.get());
+            assertEquals(Map.of("a", 2L, "b", 1L), grouped);
+            assertEquals(2L, grouped.get("A"));
+
+            // Long is the result type. The map also needs to accept the StringBuilder that accumulates a group.
+            final Map<String, Long> checked = Collections.checkedMap(new TreeMap<>(), String.class, Long.class);
+            if (iterator) {
+                assertThrows(ClassCastException.class, () -> N.groupBy(values.iterator(), s -> s, lengths, () -> checked));
+            } else {
+                assertThrows(ClassCastException.class, () -> N.groupBy(values, s -> s, lengths, () -> checked));
+            }
+            assertTrue(checked.isEmpty());
+        }
     }
 
     @Test

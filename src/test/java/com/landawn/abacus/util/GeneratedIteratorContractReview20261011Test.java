@@ -9,9 +9,13 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -21,6 +25,158 @@ import com.landawn.abacus.TestBase;
 @Tag("unit")
 class GeneratedIteratorContractReview20261011Test extends TestBase {
     private static final RuntimeException FAILURE = new IllegalStateException("producer failure");
+
+    private static final class Probe {
+        private Iterator<?> iterator;
+        private int calls;
+        private int produced;
+        private Runnable nestedBulk;
+
+        boolean available() {
+            if (++calls > 1) {
+                return false;
+            }
+            assertThrows(IllegalStateException.class, iterator::hasNext);
+            assertThrows(IllegalStateException.class, iterator::next);
+            return true;
+        }
+
+        int value() {
+            assertEquals(1, ++produced);
+            assertTrue(iterator.hasNext(), "The approved slot remains visible until the supplier succeeds");
+            assertThrows(IllegalStateException.class, iterator::next);
+            return 1;
+        }
+    }
+
+    private static void checkGeneration(final Object expected, final Function<Probe, Iterator<?>> factory) {
+        final Probe probe = new Probe();
+        probe.iterator = factory.apply(probe);
+        assertEquals(expected, probe.iterator.next());
+        assertFalse(probe.iterator.hasNext());
+        assertThrows(NoSuchElementException.class, probe.iterator::next);
+        assertEquals(2, probe.calls);
+        assertEquals(1, probe.produced);
+    }
+
+    @Test
+    void aConditionalGeneratorCannotConsumeOneApprovalTwice() {
+        checkGeneration(1, p -> ObjIterator.generate(p::available, p::value));
+        checkGeneration(1, p -> ObjIterator.generate(p, Probe::available, Probe::value));
+        checkGeneration(1, p -> ObjIterator.generate(p, (state, prev) -> state.available(), (state, prev) -> state.value()));
+        checkGeneration(true, p -> BooleanIterator.generate(p::available, () -> p.value() == 1));
+        checkGeneration((char) 1, p -> CharIterator.generate(p::available, () -> (char) p.value()));
+        checkGeneration((byte) 1, p -> ByteIterator.generate(p::available, () -> (byte) p.value()));
+        checkGeneration((short) 1, p -> ShortIterator.generate(p::available, () -> (short) p.value()));
+        checkGeneration(1, p -> IntIterator.generate(p::available, p::value));
+        checkGeneration(1L, p -> LongIterator.generate(p::available, p::value));
+        checkGeneration(1f, p -> FloatIterator.generate(p::available, p::value));
+        checkGeneration(1d, p -> DoubleIterator.generate(p::available, p::value));
+    }
+
+    @Test
+    void aFailedProbeIsRetriedAndARejectedRecursiveReadPreservesTheApprovedSlot() {
+        final Probe probe = new Probe();
+        final IntIterator generator = IntIterator.generate(() -> {
+            if (++probe.calls == 1) {
+                throw FAILURE;
+            }
+            return probe.calls == 2;
+        }, () -> ++probe.produced == 1 ? (Integer) probe.iterator.next() : 42);
+        probe.iterator = generator;
+
+        assertSame(FAILURE, assertThrows(IllegalStateException.class, generator::hasNext));
+        assertThrows(IllegalStateException.class, generator::nextInt);
+        assertEquals(42, generator.nextInt());
+        assertEquals(2, probe.calls);
+        assertEquals(2, probe.produced);
+        assertFalse(generator.hasNext());
+    }
+
+    @Test
+    void tupleProducersCannotOverwriteTheirOwnHolder() {
+        for (final boolean indexed : new boolean[] { false, true }) {
+            for (int mode = 0; mode < 5; mode++) {
+                final Probe bi = new Probe();
+                final Consumer<Pair<Integer, String>> pairOutput = pair -> {
+                    assertEquals(1, ++bi.produced);
+                    pair.set(7, "pair");
+                    assertThrows(IllegalStateException.class, bi.iterator::next);
+                    assertThrows(IllegalStateException.class, bi.nestedBulk::run);
+                };
+                final BiIterator<Integer, String> pairs = indexed ? BiIterator.generate(7, 8, (i, pair) -> pairOutput.accept(pair))
+                        : BiIterator.generate(bi::available, pairOutput);
+                bi.iterator = pairs;
+                bi.nestedBulk = () -> pairs.forEachRemaining((left, right) -> {
+                    throw new AssertionError("Nested call consumed a pair");
+                });
+                final List<Pair<Integer, String>> pairValues = new ArrayList<>();
+                consumeBi(pairs, mode, pairValues);
+                assertEquals(List.of(Pair.of(7, "pair")), pairValues);
+                assertEquals(indexed ? 0 : 2, bi.calls);
+
+                final Probe tri = new Probe();
+                final Consumer<Triple<Integer, String, String>> tripleOutput = triple -> {
+                    assertEquals(1, ++tri.produced);
+                    triple.set(7, "middle", "right");
+                    assertThrows(IllegalStateException.class, tri.iterator::next);
+                    assertThrows(IllegalStateException.class, tri.nestedBulk::run);
+                };
+                final TriIterator<Integer, String, String> triples = indexed ? TriIterator.generate(7, 8, (i, triple) -> tripleOutput.accept(triple))
+                        : TriIterator.generate(tri::available, tripleOutput);
+                tri.iterator = triples;
+                tri.nestedBulk = () -> triples.foreachRemaining((left, middle, right) -> {
+                    throw new AssertionError("Nested call consumed a triple");
+                });
+                final List<Triple<Integer, String, String>> tripleValues = new ArrayList<>();
+                consumeTri(triples, mode, tripleValues);
+                assertEquals(List.of(Triple.of(7, "middle", "right")), tripleValues);
+                assertEquals(indexed ? 0 : 2, tri.calls);
+            }
+        }
+    }
+
+    @Test
+    void tupleProducerMayProbeAheadAndDownstreamActionsMayConsume() {
+        final Probe probe = new Probe();
+        final BiIterator<Integer, Boolean> pairs = BiIterator.generate(() -> ++probe.calls <= 3, pair -> {
+            pair.set(++probe.produced, probe.iterator.hasNext());
+            assertThrows(IllegalStateException.class, probe.iterator::next);
+        });
+        probe.iterator = pairs;
+        final List<Pair<Integer, Boolean>> values = new ArrayList<>();
+        pairs.forEachRemaining((left, right) -> {
+            values.add(Pair.of(left, right));
+            if (left == 1) {
+                values.add(pairs.next());
+            }
+        });
+        assertEquals(List.of(Pair.of(1, true), Pair.of(2, true), Pair.of(3, false)), values);
+        assertEquals(4, probe.calls);
+        assertEquals(3, probe.produced);
+    }
+
+    @Test
+    void tupleAvailabilityFailureDoesNotDisableFurtherProbes() {
+        final AtomicInteger calls = new AtomicInteger();
+        final BooleanSupplier available = () -> {
+            if (calls.incrementAndGet() == 1) {
+                throw FAILURE;
+            }
+            return calls.get() == 2;
+        };
+
+        final BiIterator<Integer, Integer> pairs = BiIterator.generate(available, pair -> pair.set(1, 2));
+        assertSame(FAILURE, assertThrows(IllegalStateException.class, pairs::next));
+        assertEquals(Pair.of(1, 2), pairs.next());
+        assertFalse(pairs.hasNext());
+
+        calls.set(0);
+        final TriIterator<Integer, Integer, Integer> triples = TriIterator.generate(available, triple -> triple.set(1, 2, 3));
+        assertSame(FAILURE, assertThrows(IllegalStateException.class, triples::hasNext));
+        assertEquals(Triple.of(1, 2, 3), triples.next());
+        assertFalse(triples.hasNext());
+    }
 
     private static void consumeBi(final BiIterator<Integer, String> iterator, final int mode, final List<Pair<Integer, String>> values) {
         switch (mode) {

@@ -30,7 +30,8 @@ import com.landawn.abacus.util.N;
  * This class provides serialization, deserialization, and database access capabilities for
  * {@code java.util.Date} instances. Database columns are read and written as
  * {@link java.sql.Timestamp} values. The special strings {@code "sysTime"} and {@code "SYS_TIME"} (case-insensitive) resolve to the
- * current system time, and numeric strings are interpreted as milliseconds since the epoch.
+ * current system time. Signed or unsigned decimal strings longer than four characters
+ * represent epoch milliseconds.
  *
  * <p>The type name used in the type system is {@code "JUDate"} (to avoid ambiguity with
  * {@code java.sql.Date}).</p>
@@ -93,21 +94,24 @@ public class JUDateType extends AbstractDateType<Date> {
      * Converts an arbitrary object to a {@link java.util.Date} instance.
      * Supported conversions:
      * <ul>
-     *   <li>{@link Number}: treated as milliseconds since the epoch</li>
+     *   <li>{@link Number} supplies epoch milliseconds. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Date}: creates a new {@link java.util.Date} instance with the same time value</li>
      *   <li>{@link java.util.Calendar}: creates a new {@link java.util.Date} from {@link java.util.Calendar#getTimeInMillis()}</li>
+     *   <li>{@link java.time.Instant}, {@link java.time.OffsetDateTime} and {@link java.time.ZonedDateTime}
+     *       supply the epoch millisecond containing the instant.</li>
      *   <li>{@code null}: returns {@code null}</li>
-     *   <li>Any other type: converted to string via {@link N#stringOf(Object)} and then parsed via {@link #valueOf(String)}</li>
+     *   <li>Any other type: converted to string via {@link N#stringOf(Object) N.stringOf} and then parsed via {@link #valueOf(String)}</li>
      * </ul>
      *
      * @param obj the object to convert; may be {@code null}
      * @return a {@link java.util.Date} representing the input value, or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if the non-null value is not a supported date/time representation, or a non-lenient calendar contains invalid fields.
+     * @throws IllegalArgumentException if the number is non-finite, the epoch milliseconds overflow a {@code long}, the date/time representation
+     *         is unsupported, or a non-lenient calendar contains invalid fields.
      */
     @Override
     public Date valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number) {
-            return new Date(((Number) obj).longValue());
+        if (obj instanceof Number num) {
+            return new Date(epochMillis(num));
         } else if (obj instanceof Date) {
             return new Date(((Date) obj).getTime());
         } else if (obj instanceof java.util.Calendar cal) {
@@ -134,10 +138,6 @@ public class JUDateType extends AbstractDateType<Date> {
      *   <li>All other values: parsed via {@link Dates#parseToJUDate(String)}, which rejects shorter numeric strings
      *       such as {@code "1234"} (and out-of-range numeric strings) as ambiguous date text</li>
      * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null} or empty
      * @return the parsed {@link java.util.Date}, or {@code null} if {@code str} is {@code null} or a null-datetime string
@@ -185,22 +185,7 @@ public class JUDateType extends AbstractDateType<Date> {
     @MayReturnNull
     @Override
     public Date valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Dates.createJUDate(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseDateTime(cbuf, offset, length, Dates::createJUDate);
     }
 
     /**
@@ -248,10 +233,11 @@ public class JUDateType extends AbstractDateType<Date> {
      * @param x the {@link java.util.Date} to set; may be {@code null}
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws IllegalArgumentException if the instant is outside the JDBC timestamp range
      */
     @Override
     public void set(final PreparedStatement statement, final int columnIndex, final Date x) throws NullPointerException, SQLException {
-        statement.setTimestamp(columnIndex, x == null ? null : x instanceof java.sql.Timestamp ? (java.sql.Timestamp) x : new java.sql.Timestamp(x.getTime()));
+        statement.setTimestamp(columnIndex, x == null ? null : x instanceof Timestamp ts ? ts : Utils.toTimestamp(x.getTime()));
     }
 
     /**
@@ -265,10 +251,10 @@ public class JUDateType extends AbstractDateType<Date> {
      * @param x the {@link java.util.Date} to set; may be {@code null}
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws IllegalArgumentException if the instant is outside the JDBC timestamp range
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Date x) throws NullPointerException, SQLException {
-        statement.setTimestamp(parameterName,
-                x == null ? null : x instanceof java.sql.Timestamp ? (java.sql.Timestamp) x : new java.sql.Timestamp(x.getTime()));
+        statement.setTimestamp(parameterName, x == null ? null : x instanceof Timestamp ts ? ts : Utils.toTimestamp(x.getTime()));
     }
 }

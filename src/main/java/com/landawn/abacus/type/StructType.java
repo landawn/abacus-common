@@ -20,7 +20,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Struct;
-import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
@@ -43,7 +42,7 @@ import com.landawn.abacus.util.cs;
  * transfer the supplied or retrieved instances unchanged.</p>
  *
  * <p>{@link #stringOf(Struct)} reads the attributes with {@link Struct#getAttributes()} and formats them
- * with {@link N#stringOf(Object)}, wrapping SQL failures in {@link UncheckedSQLException}; an attribute that is itself
+ * with {@link N#stringOf(Object) N.stringOf}, wrapping SQL failures in {@link UncheckedSQLException}; an attribute that is itself
  * a JDBC value such as a nested {@code Struct} is rejected with {@link ParsingException} (see {@link #stringOf(Struct)}).
  * {@link #isSerializable()} returns {@code false}; the formatted attributes do not recreate the SQL structured value.
  * {@link #valueOf(String)} always throws {@link UnsupportedOperationException}, including for {@code null} arguments.
@@ -108,7 +107,7 @@ public class StructType extends AbstractType<Struct> {
     }
 
     /**
-     * Reads the attributes with {@link Struct#getAttributes()} and formats them with {@link N#stringOf(Object)}.
+     * Reads the attributes with {@link Struct#getAttributes()} and formats them with {@link N#stringOf(Object) N.stringOf}.
      * The attribute array is formatted in its existing order by the JSON serializer: an attribute with a serializable
      * type handler (a string, number, date, {@code Clob} and the like) is written by that handler, and a Java array,
      * collection, map or bean attribute is written element by element in the same way. Nested JDBC values are not
@@ -157,23 +156,17 @@ public class StructType extends AbstractType<Struct> {
     }
 
     /**
-     * Preserves existing Struct values of {@link #javaType()} without reading their attributes. Non-matching values are rejected
-     * without calling their {@code toString()} method or otherwise serializing them.
+     * Accepts a compatible {@link Struct} without reading its attributes.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same Struct instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if the input is {@code null}
-     * @throws UnsupportedOperationException if the input is non-null and is not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public Struct valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("Struct cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "Struct");
     }
 
     /**
@@ -184,11 +177,11 @@ public class StructType extends AbstractType<Struct> {
      * @return the Struct value, or {@code null} for SQL NULL
      * @throws NullPointerException if {@code rs} is null
      * @throws SQLException if a database access error occurs
-     * @throws ClassCastException if the column does not contain a Struct value
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      */
     @Override
     public Struct get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return (Struct) rs.getObject(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getObject(columnIndex));
     }
 
     /**
@@ -199,11 +192,11 @@ public class StructType extends AbstractType<Struct> {
      * @return the Struct value, or {@code null} for SQL NULL
      * @throws NullPointerException if {@code rs} is null
      * @throws SQLException if a database access error occurs
-     * @throws ClassCastException if the column does not contain a Struct value
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      */
     @Override
     public Struct get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return (Struct) rs.getObject(columnName);
+        return Utils.jdbcValue(clazz, rs.getObject(columnName));
     }
 
     /**
@@ -249,13 +242,7 @@ public class StructType extends AbstractType<Struct> {
      */
     @Override
     public void appendTo(final Appendable appendable, final Struct x) throws NullPointerException, IOException {
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -278,26 +265,6 @@ public class StructType extends AbstractType<Struct> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Struct x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
-                }
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

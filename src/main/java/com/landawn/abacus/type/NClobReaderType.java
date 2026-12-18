@@ -28,6 +28,8 @@ import java.sql.SQLException;
  * {@link java.sql.PreparedStatement#setNClob(int, Reader) setNClob}.
  * Callers must close readers returned by the {@code get} methods; closing a returned reader also
  * releases the internally acquired {@code NClob} locator.
+ * Once closed, attempts to read data throw {@link java.io.IOException}. Further calls to
+ * {@code close()} have no effect, even if the first close failed.
  *
  * @see ReaderType
  * @see ClobReaderType

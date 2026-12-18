@@ -39,6 +39,7 @@ import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Pair;
+import com.landawn.abacus.util.TypeReference;
 
 public class JsonHttpMessageConverterTest extends TestBase {
 
@@ -63,6 +64,22 @@ public class JsonHttpMessageConverterTest extends TestBase {
     public static class TestGenericWrapper {
         public List<TestPerson> items;
         public int count;
+    }
+
+    // The local variable deliberately shares its spelling with a global handler.
+    private static class BoundedRequest<String extends TestPerson> {
+        java.util.Optional<? extends String> body;
+    }
+
+    @Test
+    public void wildcardBodyUsesTheDeclaredBoundEvenWhenItsNameIsRegistered() throws Exception {
+        final ParameterizedType optional = (ParameterizedType) BoundedRequest.class.getDeclaredField("body").getGenericType();
+        final Type bound = optional.getActualTypeArguments()[0];
+        final String json = "{\"name\":\"Taylor\"}";
+        final TestPerson person = assertInstanceOf(TestPerson.class, converter.readInternal(bound, new StringReader(json)));
+        assertEquals("Taylor", person.name);
+        final java.util.Optional<?> wrapped = assertInstanceOf(java.util.Optional.class, converter.readInternal(optional, new StringReader(json)));
+        assertEquals("Taylor", assertInstanceOf(TestPerson.class, wrapped.orElseThrow()).name);
     }
 
     private static class MockHttpInputMessage implements HttpInputMessage {
@@ -886,8 +903,33 @@ public class JsonHttpMessageConverterTest extends TestBase {
         assertEquals("", first.toString());
     }
 
-    // The check keeps its state between writes: an escape, a string or a token split across two chunks is read correctly, through
-    // char[], String and single-char writes alike; after a failure nothing more is passed on, and close() never closes the target.
+    @Test
+    public void structuredKeysAreRejectedBeforePublishingInvalidHttpJson() {
+        for (final Object key : List.of(List.of("q"), Map.of("k", 1), new int[] { 1, 2 })) {
+            for (final Object value : List.of(Map.of(key, 1), Map.entry(key, 1), List.of(Map.of(key, 1)))) {
+                final StringWriter output = new StringWriter();
+                assertThrows(ParsingException.class, () -> converter.writeInternal(value, null, output));
+                assertEquals("", output.toString());
+            }
+        }
+    }
+
+    @Test
+    public void keyValidationPreservesQuotedNamesAcrossChunks() throws Exception {
+        for (int mode = 0; mode < 3; mode++) {
+            final int currentMode = mode;
+            final RecordingWriter target = new RecordingWriter();
+            final Writer guard = newNonfiniteNumberGuard(target);
+            final String[] chunks = { "{\"k\\", "\"]:x\"", " \r", "\n:", " \"v:}:\", ", "\"\": 2}" };
+            write(guard, chunks, currentMode);
+            assertEquals(String.join("", chunks), target.text.toString());
+            final Writer invalid = newNonfiniteNumberGuard(new RecordingWriter());
+            assertThrows(ParsingException.class, () -> write(invalid, new String[] { "{[1]", "  ", ":2}" }, currentMode));
+        }
+    }
+
+    // A split escape, string or token must work with all three overloads. After a
+    // failure no more content is passed on, and closing never closes the target.
     @Test
     public void testNonfiniteNumberGuard_stateCarriesAcrossWrites() throws Exception {
         final String[][] rejected = { { "[\"a\\", "\"\", NaN]" }, { "[\"a\\", "\\\", NaN]" }, { "[Na", "N]" }, { "[-", "Infinity]" }, { "[Infin", "ity]" },
@@ -990,6 +1032,32 @@ public class JsonHttpMessageConverterTest extends TestBase {
         assertEquals(Boolean.TRUE, converter2.readInternal(java.io.Serializable.class, new StringReader("true")));
         assertNull(converter2.readInternal(java.io.Serializable.class, new StringReader("null")));
         assertThrows(ParsingException.class, () -> converter2.readInternal(CharSequence.class, new StringReader("123")));
+    }
+
+    @Test
+    public void charSequenceScalarRequiresTextEvenWhenWrapped() {
+        final Type wrapped = new TypeReference<java.util.Optional<CharSequence>>() {
+        }.reflectType();
+        final Type values = new TypeReference<List<CharSequence>>() {
+        }.reflectType();
+
+        assertEquals("123", converter.readInternal(CharSequence.class, new StringReader("\"123\"")));
+        assertEquals(java.util.Optional.of("true"), converter.readInternal(wrapped, new StringReader("\"true\"")));
+        assertEquals(java.util.Optional.empty(), converter.readInternal(wrapped, new StringReader("null")));
+        for (final String input : List.of("true", "false", "-0.25", "1e30")) {
+            assertThrows(ParsingException.class, () -> converter.readInternal(CharSequence.class, new StringReader(input)));
+            assertThrows(ParsingException.class, () -> converter.readInternal(wrapped, new StringReader(input)));
+        }
+
+        // A real collection retains the parser's typed element conversion.
+        assertEquals(List.of("123", "true"), converter.readInternal(values, new StringReader("[123, true]")));
+        final JsonDeserConfig config = new JsonDeserConfig().setReadNullToEmpty(true).setIgnoreNullOrEmpty(true).setElementType(String.class);
+        final JsonHttpMessageConverter custom = new JsonHttpMessageConverter(new JsonSerConfig(), config);
+        assertThrows(ParsingException.class, () -> custom.readInternal(CharSequence.class, new StringReader("false")));
+        assertNull(custom.readInternal(CharSequence.class, new StringReader("null")));
+        assertEquals("", custom.readInternal(CharSequence.class, new StringReader("\"\"")));
+        assertEquals(String.class, config.getElementType().javaType());
+        assertTrue(config.isIgnoreNullOrEmpty());
     }
 
     @Test

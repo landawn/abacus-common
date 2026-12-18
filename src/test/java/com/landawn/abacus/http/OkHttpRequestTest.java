@@ -205,6 +205,40 @@ public class OkHttpRequestTest extends TestBase {
     // --- Configuration methods ---
 
     @Test
+    public void replacingTheBodyReleasesThePreviousUpload() throws Exception {
+        enqueueResponses(2);
+        final OkHttpRequest request = OkHttpRequest.url(baseUrl).body("old", null);
+        assertEquals("OK", request.post(String.class));
+        assertEquals("old", server.takeRequest().getBody().readUtf8());
+
+        // Inspect the retained builder directly, without relying on a particular GC schedule.
+        final okhttp3.Request.Builder builder = (okhttp3.Request.Builder) getField(request, "requestBuilder");
+        request.formBody(Map.of("name", "new"));
+        assertNull(builder.build().body());
+        assertEquals("OK", request.post(String.class));
+        assertEquals("name=new", server.takeRequest().getBody().readUtf8());
+
+        request.body(null);
+        assertNull(builder.build().body());
+    }
+
+    @Test
+    public void rejectedTimeoutsLeaveTheCurrentClientIntact() throws Exception {
+        final OkHttpRequest request = OkHttpRequest.url(baseUrl);
+        assertThrows(IllegalArgumentException.class, () -> request.readTimeout(Duration.ofNanos(1)));
+        assertThrows(IllegalArgumentException.class, () -> request.connectTimeout(Integer.MAX_VALUE + 1L));
+        assertNull(getField(request, "httpClientBuilder"));
+
+        enqueueResponses(1);
+        assertEquals("OK", request.readTimeout(5_000L).get(String.class));
+        final Object cached = getField(request, "derivedHttpClient");
+        assertNotNull(cached);
+        assertThrows(IllegalArgumentException.class, () -> request.connectTimeout(Duration.ofMillis(-1)));
+        assertThrows(IllegalArgumentException.class, () -> request.readTimeout(Long.MAX_VALUE));
+        assertSame(cached, getField(request, "derivedHttpClient"));
+    }
+
+    @Test
     public void testConnectTimeoutMillis() {
         OkHttpRequest request = OkHttpRequest.url("https://api.example.com").connectTimeout(5000L);
         assertNotNull(request);

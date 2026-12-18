@@ -19,6 +19,7 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -26,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -46,6 +48,7 @@ import com.landawn.abacus.util.stream.Stream;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.IdentifierTree;
+import com.sun.source.tree.LiteralTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.VariableTree;
@@ -90,6 +93,12 @@ import lombok.experimental.Accessors;
  * valid Java identifier: the JLS restricted identifiers {@code permits}, {@code record}, {@code sealed},
  * {@code var} and {@code yield} cannot name a type and are rejected. Generated <i>field</i> names are ordinary
  * identifiers, so those five words remain legal there and only true keywords are prefixed with an underscore.</p>
+ *
+ * <p>Generated type, field and package names must be free of
+ * {@linkplain Character#isIdentifierIgnorable(int) identifier-ignorable characters}. Java drops these
+ * characters before resolving names. This can hide duplicate fields, shadow types such as {@code String}
+ * or make a source file name disagree with its public type. String literal values may contain
+ * ignorable characters, but must fit in a Java string constant.</p>
  */
 public final class CodeGenerationUtil {
 
@@ -171,9 +180,18 @@ public final class CodeGenerationUtil {
     /** First line of the Javadoc emitted above a generated inner property-name interface. */
     private static final String GENERATED_DOC_LINE = "* Auto-generated class for property(field) name table.";
 
+    private static final String STANDALONE_DOC_PREFIX = " * Auto-generated class for property(field) name table for classes: {@code ";
+
+    private static final String LIST_IMPORT = "import java.util.List;";
+    private static final String LIST_FACTORY_IMPORT = "import static java.util.List.of;";
+
     // JLS 3.3: only an odd run of contiguous backslashes before u+XXXX starts a raw Unicode escape;
     // an even run (e.g. "\\u0020" in a Java regex/string literal) is escaped backslashes, not a Unicode escape.
     private static final Pattern RAW_UNICODE_ESCAPE_PATTERN = Pattern.compile("(?<!\\\\)(?:\\\\\\\\)*\\\\u+[0-9a-fA-F]{4}");
+
+    // Match only the generated single-line initializers. Possessive repetition keeps long escaped values stack-safe.
+    private static final Pattern STANDALONE_FIELD = Pattern.compile("(?:java\\.lang\\.)?String \\p{javaJavaIdentifierPart}++ = \"(?:[^\"\\\\]++|\\\\.)*+\";"
+            + "|(?:java\\.util\\.)?List<(?:java\\.lang\\.)?String> \\p{javaJavaIdentifierPart}++ = (?:List\\.)?of\\([\\p{javaJavaIdentifierPart}, ]*+\\);");
 
     private CodeGenerationUtil() {
         // Utility class - prevent instantiation
@@ -188,8 +206,13 @@ public final class CodeGenerationUtil {
     private static String checkJavaTypeIdentifier(final String identifier, final String argumentName) throws IllegalArgumentException {
         N.checkArgNotEmpty(identifier, argumentName);
         N.checkArgument(Strings.isValidJavaTypeIdentifier(identifier), "%s must be a valid Java type name: %s", argumentName, identifier);
+        checkSourceSpelling(identifier, argumentName);
 
         return identifier;
+    }
+
+    private static void checkSourceSpelling(final String identifier, final String source) {
+        N.checkArgument(identifier.equals(Strings.javaIdentifierSpelling(identifier)), "%s contains identifier-ignorable characters: %s", source, identifier);
     }
 
     /**
@@ -198,6 +221,7 @@ public final class CodeGenerationUtil {
     private static void checkGeneratedFieldName(final String fieldName, final String sourceDescription) throws IllegalArgumentException {
         final String emittedName = toGeneratedFieldName(fieldName);
         N.checkArgument(Strings.isValidJavaIdentifier(emittedName), "%s produced an invalid Java field name: %s", sourceDescription, fieldName);
+        checkSourceSpelling(emittedName, sourceDescription);
     }
 
     private static String toGeneratedFieldName(final String fieldName) {
@@ -221,6 +245,7 @@ public final class CodeGenerationUtil {
             N.checkArgument(Strings.isValidJavaIdentifier(fieldName), "Invalid generated Java field name: %s", requestedFieldName);
         }
 
+        checkSourceSpelling(fieldName, "property name list");
         while (!generatedFieldNames.add(fieldName)) {
             fieldName = "_" + fieldName;
         }
@@ -229,10 +254,32 @@ public final class CodeGenerationUtil {
     }
 
     private static String escapeJavaStringLiteral(final String str) {
-        final StringBuilder sb = new StringBuilder(str.length());
+        // javac rejects a literal with 65,535 UTF-16 units. The class file also limits the
+        // modified UTF-8 encoding to 65,535 bytes. NUL takes two bytes and each surrogate takes three.
+        if (str.length() >= 65_535) {
+            throw new IllegalArgumentException("Generated string constant must contain fewer than 65,535 UTF-16 code units");
+        }
+
+        int bytes = 0;
+        int start = 0;
+        StringBuilder sb = null;
 
         for (int i = 0, len = str.length(); i < len; i++) {
             final char ch = str.charAt(i);
+            bytes += ch >= 1 && ch <= 0x7f ? 1 : ch <= 0x7ff ? 2 : 3;
+            if (bytes > 65_535) {
+                throw new IllegalArgumentException("Generated string constant exceeds 65,535 modified UTF-8 bytes");
+            }
+
+            if (ch >= ' ' && ch != 127 && ch != '\\' && ch != '"') {
+                continue;
+            }
+
+            if (sb == null) {
+                sb = new StringBuilder(len);
+            }
+            sb.append(str, start, i);
+            start = i + 1;
 
             switch (ch) {
                 case '\\':
@@ -257,31 +304,55 @@ public final class CodeGenerationUtil {
                     sb.append("\\r");
                     break;
                 default:
-                    if (ch < 32 || ch == 127) {
-                        sb.append('\\').append((char) ('0' + ((ch >> 6) & 7))).append((char) ('0' + ((ch >> 3) & 7))).append((char) ('0' + (ch & 7)));
-                    } else {
-                        sb.append(ch);
-                    }
+                    sb.append('\\').append((char) ('0' + ((ch >> 6) & 7))).append((char) ('0' + ((ch >> 3) & 7))).append((char) ('0' + (ch & 7)));
                     break;
             }
         }
 
-        return sb.toString();
+        return sb == null ? str : sb.append(str, start, str.length()).toString();
     }
 
-    private static String escapeJavadocText(final String str) {
-        return str.replace("&", "&amp;")
-                // Java translates Unicode escapes before recognizing comments. Rendering a
-                // backslash as an entity prevents text such as "\\u002a\\u002f" from becoming
-                // a comment terminator in the generated source while preserving its Javadoc text.
-                .replace("\\", "&#92;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-                .replace("\"", "&quot;")
-                .replace("{@", "&#123;@")
-                .replace("*/", "*&#47;")
-                .replace('\r', ' ')
-                .replace('\n', ' ');
+    private static void appendDocumentedConstant(final StringBuilder sb, final String value, final String classes, final String stringType,
+            final String fieldName) {
+        // Reject oversized constants before expanding any entities in the generated documentation.
+        final String literal = escapeJavaStringLiteral(value);
+        sb.append("<code>&quot;");
+        int start = 0;
+
+        for (int i = 0, len = value.length(); i < len; i++) {
+            final String escaped = switch (value.charAt(i)) {
+                case '&' -> "&amp;";
+                case '<' -> "&lt;";
+                case '>' -> "&gt;";
+                case '"' -> "&quot;";
+                // Java translates Unicode escapes before recognizing comments. A literal backslash
+                // followed by u002a and another escape could otherwise terminate the Javadoc.
+                case '\\' -> "&#92;";
+                case '{' -> i + 1 < len && value.charAt(i + 1) == '@' ? "&#123;" : null;
+                case '/' -> i > 0 && value.charAt(i - 1) == '*' ? "&#47;" : null;
+                case '\r', '\n' -> " ";
+                default -> null;
+            };
+            if (escaped != null) {
+                sb.append(value, start, i).append(escaped);
+                start = i + 1;
+            }
+        }
+
+        sb.append(value, start, value.length())
+                .append("&quot;</code> for classes: ")
+                .append(classes)
+                .append(" */")
+                .append(LINE_SEPARATOR)
+                .append(INDENTATION)
+                .append("    ")
+                .append(stringType)
+                .append(' ')
+                .append(fieldName)
+                .append(" = \"")
+                .append(literal)
+                .append("\";")
+                .append(LINE_SEPARATOR);
     }
 
     /**
@@ -294,6 +365,7 @@ public final class CodeGenerationUtil {
 
         for (final String identifier : packageName.split("\\.", -1)) {
             N.checkArgument(Strings.isValidJavaIdentifier(identifier), "packageName must be a valid Java package name: %s", packageName);
+            checkSourceSpelling(identifier, "packageName");
         }
     }
 
@@ -312,7 +384,8 @@ public final class CodeGenerationUtil {
      * @return generated Java source that declares the inner interface and constants
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, or property names produce invalid or duplicate Java field names after Java
      *         keywords are prefixed with an underscore, or {@value #X} equals the simple name of {@code entityClass} or of any of its enclosing classes -
-     *         a member type may not repeat the simple name of a class enclosing it.
+     *         a member type may not repeat the simple name of a class enclosing it. Also if both {@code String} and {@code java}
+     *         are shadowed where a property constant must refer to {@code java.lang.String}.
      * @see #generatePropNameTableClass(Class, String)
      */
     @Beta
@@ -330,15 +403,13 @@ public final class CodeGenerationUtil {
      * }</pre>
      *
      * @param entityClass the entity class that contributes bean property names; must not be {@code null}
-     * @param propNameTableClassName interface name for generated constants; must be a valid Java type name
+     * @param propNameTableClassName interface name for generated constants; must be a valid Java type name without ignorable characters
      * @return generated Java source that declares the inner interface and constants
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, or {@code propNameTableClassName} is not a valid Java type name, or
      *         property names produce invalid or duplicate Java field names after Java keywords are prefixed with an underscore. {@code "String"} is
-     *         rejected because the generated interface is a member type of the entity, so that name would shadow {@code java.lang.String} throughout the
-     *         entity - both in the generated constants, which are declared {@code String}, and in hand-written members this generator cannot rewrite. A
-     *         name equal to the simple name of {@code entityClass} or of any of its enclosing classes is rejected for the same structural reason: a member
-     *         type may not repeat the simple name of a class enclosing it. No other implicitly imported name is rejected - whether {@code Integer} or
-     *         {@code Object}, say, clashes depends on the entity's own body, which this method does not read.
+     *         rejected because the new member type could shadow {@code java.lang.String} in hand-written members. A member type may not repeat
+     *         the simple name of the entity or any enclosing class. Also if both {@code String} and {@code java} are shadowed where a property
+     *         constant must refer to {@code java.lang.String}.
      * @see #generatePropNameTableClass(Class, String, String)
      */
     @Beta
@@ -360,21 +431,28 @@ public final class CodeGenerationUtil {
      *   <li>everything between a matching marker pair for <i>this</i> interface name, when markers
      *       are present; or</li>
      *   <li>for sources generated before markers existed, a line whose trimmed content is
-     *       <b>exactly</b> {@code "public interface <name> {"} (optionally followed by
-     *       {@code " // NOSONAR"}) through the next line consisting solely of {@code '}'}, plus the
-     *       generated Javadoc immediately above it.</li>
+     *       <b>exactly</b> <code>"public interface &lt;name&gt; &#123;"</code> (optionally followed by
+     *       {@code " // NOSONAR"}) through the end of the interface, plus the
+     *       generated Javadoc immediately above it. Without this Javadoc, a legacy table must
+     *       contain at least one string constant and each name must match its value after
+     *       keyword escaping.</li>
      * </ul>
      * <p>Hand-written declarations whose names merely <i>start with</i> {@code propNameTableClassName}
      * are never matched, and no other content is touched. The file is replaced through a temporary
      * sibling file, so a failure part-way through cannot truncate it.</p>
      *
-     * <p>If the entity source file does not exist, the source is returned without any file being
-     * written.</p>
+     * <p>Write-back looks for a top-level type in the entity's package, in a source file
+     * named after its simple name. For example, passing {@code Outer.User.class} targets a
+     * top-level {@code User} in {@code User.java}. It does not search inside {@code Outer.java}.
+     * Omit the source directory to generate text only. If the target file is missing, the
+     * generated text is returned without writing a file.</p>
      *
      * <p>Source write-back requires a JDK compiler. The source is parsed without annotation processing
-     * to locate the named top-level entity and its direct members, and the proposed result is parsed
+     * to locate the named top-level entity in its expected package and its direct members, and the proposed result is parsed
      * before replacing the file. Other declarations, comments, BOM and existing line endings are preserved.
-     * Ambiguous or invalid source and raw Unicode escape spellings are rejected without writing.</p>
+     * Ambiguous or invalid source and raw Unicode escape spellings are rejected without writing.
+     * The generator qualifies {@code java.lang.String} when it detects a shadowing type. Parsing does not
+     * type-check the entity or resolve references in other files.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -383,24 +461,20 @@ public final class CodeGenerationUtil {
      * }</pre>
      *
      * @param entityClass the entity class that contributes bean property names; must not be {@code null}
-     * @param propNameTableClassName interface name for generated constants; must be a valid Java type name
+     * @param propNameTableClassName interface name for generated constants; must be a valid Java type name without ignorable characters
      * @param sourceDirectory source root directory; if {@code null} or empty, source is not written
      * @return generated Java source that declares the inner interface and constants, wrapped in the
      *         marker comments described above
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, or {@code propNameTableClassName} is not a valid Java type name, or is
-     *         {@code "String"}, or equals the simple name of {@code entityClass} or of any of its enclosing classes. The generated interface is a member
-     *         type of the entity, so {@code "String"} would shadow {@code java.lang.String} throughout the entity - both in the generated constants, which
-     *         are declared {@code String}, and in hand-written members this method cannot rewrite - and a member type may not repeat the simple name of a
-     *         class enclosing it. A repeated enclosing name never compiles, and {@code "String"} is a type error in every generated constant; the refusal
-     *         is deliberately conservative, covering even a property-less entity, whose generated interface is empty and would in fact compile. Either
-     *         name is refused before any file is touched. No other implicitly imported name is rejected - whether {@code Integer} or {@code Object}, say,
-     *         clashes depends on the entity's own body, which is read only to be rewritten, not to be type-checked. Also if generated property fields have
-     *         invalid or duplicate Java identifiers after keyword escaping.
+     *         {@code "String"}, or equals the simple name of {@code entityClass} or of any of its enclosing classes. Naming the interface
+     *         {@code "String"} could change the types of hand-written members, so this name is refused even for an empty table. Also if property
+     *         names yield invalid or duplicate Java identifiers after keyword escaping, or the entity and generated table together shadow both
+     *         {@code String} and {@code java} where a property constant must refer to {@code java.lang.String}.
      * @throws UncheckedIOException if reading the existing source, writing the temporary replacement, or replacing the source file throws an {@link
      *         IOException}.
      * @throws IllegalStateException if write-back of an existing entity source requires an unavailable JDK compiler, parsing or source-location checks
      *         fail, a generated marker pair is incomplete, duplicated, misplaced, or encloses unrelated code, an existing interface is not generated code,
-     *         or the source changes before replacement.
+     *         the source declares a different package or shadows both spellings of the string type, or the source changes before replacement.
      */
     @Beta
     public static String generatePropNameTableClass(final Class<?> entityClass, final String propNameTableClassName, final String sourceDirectory)
@@ -415,6 +489,42 @@ public final class CodeGenerationUtil {
                     "propNameTableClassName must differ from the simple name of the entity and of each of its enclosing classes: %s", propNameTableClassName);
         }
 
+        if (Strings.isNotEmpty(sourceDirectory)) {
+            final String packageName = ClassUtil.getPackageName(entityClass);
+            final File packageDir = new File(sourceDirectory, packageName.replace('.', File.separatorChar));
+            final File file = new File(packageDir, ClassUtil.getSimpleClassName(entityClass) + ".java");
+
+            if (file.exists()) {
+                try {
+                    final String source = Files.readString(file.toPath(), StandardCharsets.UTF_8);
+                    final SourceLayout layout = parseSourceLayout(source, entityClass, propNameTableClassName, file);
+                    final String generated = innerPropertyTable(entityClass, propNameTableClassName, layout);
+                    final String updated = replacePropertyTable(source, layout, entityClass, propNameTableClassName, generated, file);
+                    if (!Files.readString(file.toPath(), StandardCharsets.UTF_8).equals(source)) {
+                        throw new IllegalStateException("Source changed while generating: " + file);
+                    }
+                    if (!updated.equals(source)) {
+                        writeSourceAtomically(updated, file);
+                    }
+                    return generated;
+                } catch (final IOException e) {
+                    throw ExceptionUtil.toRuntimeException(e, true);
+                }
+            }
+        }
+        return innerPropertyTable(entityClass, propNameTableClassName, null);
+    }
+
+    private static String innerPropertyTable(final Class<?> entityClass, final String propNameTableClassName, final SourceLayout layout) {
+        final List<String> propNames = Beans.getPropNameList(entityClass);
+        final boolean qualifyString = !propNames.isEmpty() && ((layout != null && layout.shadowsString) || shadowsType(entityClass, "String"));
+        if (qualifyString) {
+            N.checkArgument(!"java".equals(propNameTableClassName) && !shadowsType(entityClass, "java"),
+                    "A type named java prevents the qualified java.lang.String required by this entity");
+            if (layout != null && layout.shadowsJava) {
+                throw new IllegalStateException("The source shadows both String and java in " + entityClass.getName());
+            }
+        }
         final StringBuilder sb = new StringBuilder();
 
         final String interfaceName = "public interface " + propNameTableClassName;
@@ -432,21 +542,17 @@ public final class CodeGenerationUtil {
                 .append(LINE_SEPARATOR)
                 .append("     */");
 
-        //    if (Character.isLowerCase(propNameTableClassName.charAt(0))) {
-        //        sb.append(LINE_SEPARATOR).append("    @SuppressWarnings(\"java:S1192\")");
-        //    }
-
         sb.append(LINE_SEPARATOR)
                 .append("    ")
                 .append(interfaceName)
                 .append(" {")
                 .append(Character.isLowerCase(propNameTableClassName.charAt(0)) ? NOSONAR_COMMENTS : "")
                 .append(LINE_SEPARATOR)
-                .append(LINE_SEPARATOR); //
+                .append(LINE_SEPARATOR);
 
         final Set<String> generatedFieldNames = N.newHashSet();
 
-        for (final String propName : Beans.getPropNameList(entityClass)) {
+        for (final String propName : propNames) {
             checkGeneratedFieldName(propName, "bean property name");
             final String generatedFieldName = toGeneratedFieldName(propName);
             addGeneratedFieldName(generatedFieldNames, generatedFieldName, "bean property name");
@@ -455,7 +561,7 @@ public final class CodeGenerationUtil {
                     .append(propName)
                     .append("\"} */")
                     .append(LINE_SEPARATOR)
-                    .append("        String ")
+                    .append(qualifyString ? "        java.lang.String " : "        String ")
                     .append(generatedFieldName)
                     .append(" = \"")
                     .append(escapeJavaStringLiteral(propName))
@@ -466,41 +572,33 @@ public final class CodeGenerationUtil {
 
         sb.append("    }").append(LINE_SEPARATOR).append(INDENTATION).append(endMarker).append(LINE_SEPARATOR);
 
-        final String ret = sb.toString();
+        return sb.toString();
+    }
 
-        if (Strings.isNotEmpty(sourceDirectory)) {
-
-            String packageDir = sourceDirectory;
-            final String packageName = ClassUtil.getPackageName(entityClass);
-
-            if (Strings.isNotEmpty(packageName)) {
-                if (!(packageDir.endsWith("/") || packageDir.endsWith("\\"))) {
-                    packageDir += "/";
-                }
-
-                packageDir += Strings.replaceAll(packageName, ".", "/");
+    private static boolean shadowsType(final Class<?> entityClass, final String name) {
+        for (Class<?> scope = entityClass; scope != null; scope = scope.getEnclosingClass()) {
+            if (scope.getSimpleName().equals(name)) {
+                return true;
             }
-
-            final File file = new File(packageDir + IOUtil.DIR_SEPARATOR + ClassUtil.getSimpleClassName(entityClass) + ".java");
-
-            if (!file.exists()) {
-                return ret;
-            }
-
-            try {
-                final String source = Files.readString(file.toPath(), StandardCharsets.UTF_8);
-                final String updated = replacePropertyTable(source, entityClass.getSimpleName(), propNameTableClassName, ret, file);
-                if (!Files.readString(file.toPath(), StandardCharsets.UTF_8).equals(source)) {
-                    throw new IllegalStateException("Source changed while generating: " + file);
+            for (final var parameter : scope.getTypeParameters()) {
+                if (parameter.getName().equals(name)) {
+                    return true;
                 }
-                writeSourceAtomically(updated, file);
-            } catch (final IOException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
+            }
+            // getClasses() alone misses private member types and types inherited through superinterfaces.
+            final Set<Class<?>> owners = ClassUtil.getAllSuperTypes(scope);
+            owners.add(scope);
+            for (final Class<?> owner : owners) {
+                for (final Class<?> member : owner.getDeclaredClasses()) {
+                    final int modifiers = member.getModifiers();
+                    if (member.getSimpleName().equals(name) && (owner == scope || Modifier.isPublic(modifiers) || Modifier.isProtected(modifiers)
+                            || (!Modifier.isPrivate(modifiers) && owner.getPackageName().equals(scope.getPackageName())))) {
+                        return true;
+                    }
+                }
             }
         }
-
-        return ret;
-
+        return false;
     }
 
     /**
@@ -508,9 +606,8 @@ public final class CodeGenerationUtil {
      *         members, or the existing interface is not a generated property table.
      * @throws IOException if parsing the source or closing the compiler file manager throws an I/O exception.
      */
-    private static String replacePropertyTable(final String source, final String entityName, final String tableName, final String generated, final File file)
-            throws IllegalStateException, IOException {
-        final SourceLayout layout = parseSourceLayout(source, entityName, tableName, file);
+    private static String replacePropertyTable(final String source, final SourceLayout layout, final Class<?> entityClass, final String tableName,
+            final String generated, final File file) throws IllegalStateException, IOException {
         final String begin = GENERATED_BEGIN_MARKER_PREFIX + tableName + GENERATED_MARKER_SUFFIX;
         final String end = GENERATED_END_MARKER_PREFIX + tableName + GENERATED_MARKER_SUFFIX;
         int markerStart = -1;
@@ -571,22 +668,34 @@ public final class CodeGenerationUtil {
             to = lineEnd(source, layout.table[1]);
             final int docStart = source.lastIndexOf("/**", from);
             final int docEnd = docStart < 0 ? -1 : source.indexOf("*/", docStart);
-            if (docEnd >= 0 && docEnd < from && source.substring(docEnd + 2, from).isBlank() && source.substring(docStart, docEnd).contains(GENERATED_DOC_LINE)
-                    && !insideMember(docStart, layout.members)) {
+            // A hand-written comment can quote the generated phrase. Only own the complete legacy header.
+            final String body = docEnd >= docStart + 3 ? source.substring(docStart + 3, docEnd).strip() : "";
+            if ((body.equals(GENERATED_DOC_LINE) || body.equals(GENERATED_DOC_LINE.substring(2))) && docEnd < from
+                    && source.substring(docEnd + 2, from).isBlank() && !insideMember(docStart, layout.members)) {
                 from = lineStart(source, docStart);
                 if (!source.substring(from, docStart).isBlank()) {
                     throw new IllegalStateException("Generated documentation shares a line with another member in " + file);
                 }
+            } else if (!layout.propertyConstants) {
+                // Empty interfaces and unrelated literal constants also pass the legacy syntax checks.
+                throw new IllegalStateException("Cannot identify unmarked interface as a generated property table in " + file);
             }
         }
-        final String newline = source.contains("\r\n") ? "\r\n" : source.indexOf('\n') >= 0 ? "\n" : source.indexOf('\r') >= 0 ? "\r" : LINE_SEPARATOR;
-        final String replacement = generated.replace(LINE_SEPARATOR, newline);
+        final String replacement = withExistingLineEndings(source, generated);
         final String updated = source.substring(0, from) + replacement + source.substring(to);
-        parseSourceLayout(updated, entityName, tableName, file); // Parse before staging; no attribution, processors or class loading.
+        if (!updated.equals(source)) {
+            parseSourceLayout(updated, entityClass, tableName, file); // Parse before staging; no attribution, processors or class loading.
+        }
         return updated;
     }
 
-    private record SourceLayout(int start, int end, List<int[]> members, int[] table, boolean legacyGeneratedTable) {
+    private static String withExistingLineEndings(final String source, final String generated) {
+        final String newline = source.contains("\r\n") ? "\r\n" : source.indexOf('\n') >= 0 ? "\n" : source.indexOf('\r') >= 0 ? "\r" : LINE_SEPARATOR;
+        return generated.replace(LINE_SEPARATOR, newline);
+    }
+
+    private record SourceLayout(int start, int end, List<int[]> members, int[] table, boolean legacyGeneratedTable, boolean propertyConstants,
+            boolean shadowsString, boolean shadowsJava) {
     }
 
     /**
@@ -594,7 +703,7 @@ public final class CodeGenerationUtil {
      *         ambiguous, source positions cannot be resolved, or a conflicting table declaration exists.
      * @throws IOException if parsing the source or closing the compiler file manager throws an I/O exception.
      */
-    private static SourceLayout parseSourceLayout(final String source, final String entityName, final String tableName, final File file)
+    private static SourceLayout parseSourceLayout(final String source, final Class<?> entityClass, final String tableName, final File file)
             throws IllegalStateException, IOException {
         final var compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
@@ -618,6 +727,11 @@ public final class CodeGenerationUtil {
             if (diagnostics.getDiagnostics().stream().anyMatch(d -> d.getKind() == Diagnostic.Kind.ERROR)) {
                 throw new IllegalStateException("Cannot parse entity source: " + file);
             }
+            final String declaredPackage = unit.getPackageName() == null ? "" : unit.getPackageName().toString();
+            if (!declaredPackage.equals(ClassUtil.getPackageName(entityClass))) {
+                throw new IllegalStateException("Source package does not match " + entityClass.getName() + " in " + file);
+            }
+            final String entityName = entityClass.getSimpleName();
             ClassTree owner = null;
             for (final Tree declaration : unit.getTypeDecls()) {
                 if (declaration instanceof ClassTree type && type.getSimpleName().contentEquals(entityName)) {
@@ -639,6 +753,7 @@ public final class CodeGenerationUtil {
             final List<int[]> members = new ArrayList<>();
             int[] table = null;
             boolean legacyGeneratedTable = false;
+            boolean propertyConstants = false;
             for (final Tree member : owner.getMembers()) {
                 final int[] range = { (int) positions.getStartPosition(unit, member), (int) positions.getEndPosition(unit, member) };
                 if (range[0] < 0 || range[1] < range[0]) {
@@ -651,10 +766,23 @@ public final class CodeGenerationUtil {
                     }
                     table = range;
                     legacyGeneratedTable = isLegacyGeneratedTableMembers(type);
+                    propertyConstants = legacyGeneratedTable && hasMatchingPropertyConstants(type);
                 }
             }
-            return new SourceLayout(start, end, members, table, legacyGeneratedTable);
+            return new SourceLayout(start, end, members, table, legacyGeneratedTable, propertyConstants, shadowsType(unit, owner, "String"),
+                    shadowsType(unit, owner, "java"));
         }
+    }
+
+    // A source being rewritten may contain new member types or explicit imports absent from the loaded class.
+    private static boolean shadowsType(final CompilationUnitTree unit, final ClassTree owner, final String name) {
+        return owner.getTypeParameters().stream().anyMatch(t -> t.getName().contentEquals(name))
+                || owner.getMembers().stream().anyMatch(t -> t instanceof ClassTree type && type.getSimpleName().contentEquals(name))
+                || unit.getTypeDecls().stream().anyMatch(t -> t instanceof ClassTree type && type.getSimpleName().contentEquals(name))
+                || unit.getImports()
+                        .stream()
+                        .anyMatch(i -> i.getQualifiedIdentifier() instanceof MemberSelectTree type && type.getIdentifier().contentEquals(name)
+                                && !"java.lang.String".equals(type.toString()));
     }
 
     private static boolean isLegacyGeneratedTableMembers(final ClassTree table) {
@@ -677,6 +805,16 @@ public final class CodeGenerationUtil {
         }
 
         return true;
+    }
+
+    private static boolean hasMatchingPropertyConstants(final ClassTree table) {
+        for (final Tree member : table.getMembers()) {
+            if (!(member instanceof VariableTree field) || !(field.getInitializer() instanceof LiteralTree literal)
+                    || !(literal.getValue() instanceof String value) || !field.getName().contentEquals(toGeneratedFieldName(value))) {
+                return false;
+            }
+        }
+        return !table.getMembers().isEmpty();
     }
 
     private static boolean insideMember(final int offset, final List<int[]> members) {
@@ -836,7 +974,7 @@ public final class CodeGenerationUtil {
      * }</pre>
      *
      * @param entityClasses entity classes that contribute bean property names; must not be {@code null} or empty
-     * @param propNameTableClassName top-level interface name to generate; must be a valid Java type name
+     * @param propNameTableClassName top-level interface name to generate; must be a valid Java type name without ignorable characters
      * @return generated Java source for the standalone property-name table
      * @throws IllegalArgumentException if {@code entityClasses} is null, empty, contains null, or has no usable class after filtering interfaces and
      *         Lombok builder classes, or generated property fields have invalid or duplicate Java identifiers, or {@code propNameTableClassName} is not a
@@ -858,18 +996,20 @@ public final class CodeGenerationUtil {
      * }</pre>
      *
      * @param entityClasses entity classes that contribute bean property names; must not be {@code null} or empty
-     * @param propNameTableClassName top-level interface name to generate; must be a valid Java type name
+     * @param propNameTableClassName top-level interface name to generate; must be a valid Java type name without ignorable characters
      * @param propNameTableClassPackageName package for generated source; if {@code null} or empty,
-     *        uses the first entity's package; otherwise it must be a valid dot-separated Java package name
+     *        uses the first entity's package; otherwise it must be a valid dot-separated Java package name without ignorable characters
      * @param sourceDirectory source root directory; if {@code null} or empty, source is not written
      * @return generated Java source for the standalone property-name table
      * @throws IllegalArgumentException if {@code entityClasses} is null, empty, contains null, or has no usable class after filtering interfaces and
      *         Lombok builder classes, or generated property fields have invalid or duplicate Java identifiers, or {@code propNameTableClassName} is not a
      *         valid Java type name, or the nonempty package name contains an invalid Java identifier.
-     * @throws UncheckedIOException if creating or writing the generated source file throws an {@link IOException} when {@code sourceDirectory} is nonempty.
+     * @throws UncheckedIOException if reading or writing the generated source file throws an {@link IOException} when {@code sourceDirectory} is nonempty.
+     * @throws IllegalStateException if an existing nonblank file does not match the generated standalone layout for the requested package and interface
      */
     public static String generatePropNameTableClasses(final Collection<Class<?>> entityClasses, final String propNameTableClassName,
-            final String propNameTableClassPackageName, final String sourceDirectory) throws IllegalArgumentException, UncheckedIOException {
+            final String propNameTableClassPackageName, final String sourceDirectory)
+            throws IllegalArgumentException, UncheckedIOException, IllegalStateException {
 
         final PropNameTableCodeConfig codeConfig = PropNameTableCodeConfig.builder()
                 .entityClasses(entityClasses)
@@ -889,6 +1029,16 @@ public final class CodeGenerationUtil {
      * function-based property constants, class-level property lists, inherited interfaces, and
      * optional write-to-file behavior.</p>
      *
+     * <p>Each property value is emitted as a compile-time string constant. It must contain fewer
+     * than 65,535 UTF-16 code units and use at most 65,535 bytes in the class file's modified UTF-8
+     * encoding. The generator checks these limits before replacing a source file.</p>
+     *
+     * <p>When writing a standalone file, the generator replaces the whole file. An existing nonblank
+     * file must start with the expected package, optional generated imports, generated Javadoc and
+     * matching interface declaration. The body must contain only documented string or list constants
+     * and generated nested tables. Only blank lines may follow the generated closing brace.
+     * Regeneration preserves the file's line endings and any UTF-8 BOM.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * PropNameTableCodeConfig config = PropNameTableCodeConfig.builder()
@@ -902,22 +1052,22 @@ public final class CodeGenerationUtil {
      *        non-empty {@code entityClasses} collection and a non-empty {@code className}
      * @return generated Java source for the property-name table class
      * @throws IllegalArgumentException if {@code codeConfig} is {@code null}, its {@code entityClasses} is {@code null} or empty, its
-     *         class/package/converted property names are not valid Java names, or generated interface/field names collide, {@code extendedInterfaces}
-     *         contains a null, non-interface, duplicate, or self-referential type, {@code generateClassPropNameList} is enabled while the entities have
-     *         duplicate simple class names, or no usable entity class remains after filtering out interfaces and Lombok builder classes; a generated or
-     *         inherited type named {@code java} prevents the qualified {@code String} reference required by a generated or inherited type named
-     *         {@code String}, or the qualified {@code List} reference required by a generated or inherited type named {@code List} when
-     *         {@code generateClassPropNameList} is enabled; or an inherited instance method named {@code of} conflicts with the unqualified list factory
-     *         required by a generated or inherited type or field named {@code List}. Also
-     *         if an entity class is null, or an enabled property function has a null/empty key, a null callback, or produces an invalid field identifier.
+     *         class/package/property names are invalid or contain identifier-ignorable characters, generated interface/field names collide,
+     *         {@code extendedInterfaces} contains a null, non-interface, duplicate, or self-referential type, {@code generateClassPropNameList} is enabled
+     *         while entities have duplicate simple class names, or no usable entity class remains after filtering out interfaces and Lombok builder classes.
+     *         Also thrown if a generated or inherited type named {@code java} prevents qualification of {@code String} or {@code List} when shadowed,
+     *         an inherited instance method named {@code of} conflicts with the unqualified list factory required by a generated or inherited type or
+     *         field named {@code List}, an entity class is null, or an enabled property function has a null/empty key, a null callback, or produces an
+     *         invalid field identifier, or any property value is too long for a Java string constant.
      * @throws RuntimeException if a configured property-name converter or property function throws an unchecked exception.
-     * @throws UncheckedIOException if creating or writing the generated source file throws an {@link IOException} when {@code srcDir} is configured.
+     * @throws UncheckedIOException if reading or writing the generated source file throws an {@link IOException} when {@code srcDir} is configured.
+     * @throws IllegalStateException if an existing nonblank file does not match the generated standalone layout for the requested package and interface
      */
     public static String generatePropNameTableClasses(final PropNameTableCodeConfig codeConfig)
-            throws IllegalArgumentException, RuntimeException, UncheckedIOException {
+            throws IllegalArgumentException, RuntimeException, UncheckedIOException, IllegalStateException {
         N.checkArgNotNull(codeConfig, cs.codeConfig);
 
-        final Collection<Class<?>> entityClasses = N.checkArgNotEmpty(codeConfig.getEntityClasses(), "codeConfig.getEntityClasses()");
+        final Collection<Class<?>> entityClasses = N.setElements(N.checkArgNotEmpty(codeConfig.getEntityClasses(), "codeConfig.getEntityClasses()"));
 
         for (final Class<?> cls : entityClasses) {
             N.checkArgNotNull(cls, "entity class");
@@ -1052,6 +1202,14 @@ public final class CodeGenerationUtil {
         boolean importListFactory = false;
 
         final StringBuilder sb = new StringBuilder();
+        if (Strings.isNotEmpty(packageName)) {
+            sb.append("package ").append(packageName).append(";").append(LINE_SEPARATOR);
+        }
+        if (generateClassPropNameList && !qualifyList) {
+            sb.append(LINE_SEPARATOR).append(LIST_IMPORT).append(LINE_SEPARATOR);
+        }
+        // A type or a field generated below can shadow List. Defer only the static import of List.of.
+        final int importPosition = sb.length();
 
         final String allClassName = Stream.of(entityClassesToUse).map(ClassUtil::getSimpleClassName).join(", ", "[", "]");
 
@@ -1099,21 +1257,17 @@ public final class CodeGenerationUtil {
             sb.append(LINE_SEPARATOR)
                     .append("/**")
                     .append(LINE_SEPARATOR)
-                    .append(" * Auto-generated class for property(field) name table for classes: {@code ")
+                    .append(STANDALONE_DOC_PREFIX)
                     .append(allClassName)
                     .append("}")
                     .append(LINE_SEPARATOR)
                     .append(" */");
 
-            //    if (Character.isLowerCase(propNameTableClassName.charAt(0))) {
-            //        sb.append(LINE_SEPARATOR).append("@SuppressWarnings(\"java:S1192\")");
-            //    }
-
             sb.append(LINE_SEPARATOR)
                     .append(interfaceName)
                     .append(" {")
                     .append(Character.isLowerCase(propNameTableClassName.charAt(0)) ? NOSONAR_COMMENTS : "")
-                    .append(LINE_SEPARATOR); //
+                    .append(LINE_SEPARATOR);
 
             final List<String> propNames = new ArrayList<>(propNameMap.keySet());
             N.sort(propNames);
@@ -1173,231 +1327,105 @@ public final class CodeGenerationUtil {
             }
         }
 
-        {
-            if (codeConfig.isGenerateSnakeCase()) {
-                final ListMultimap<Tuple2<String, String>, String> propNameMap = N.newListMultimap();
-                final ListMultimap<String, String> classPropNameListMap = N.newLinkedListMultimap();
-                final BiFunction<Class<?>, String, String> propNameConverterForSnakeCase = CommonUtil
-                        .defaultIfNull(codeConfig.getPropNameConverterForSnakeCase(), (cls, propName) -> Strings.toSnakeCase(propName));
-
-                for (final ConvertedProp prop : convertedProps) {
-                    final String propNameInSnakeCase = propNameConverterForSnakeCase.apply(prop.entityClass, prop.newPropName);
-
-                    if (Strings.isEmpty(propNameInSnakeCase)) {
-                        continue;
-                    }
-
-                    if (prop.newPropName.equals(prop.propName)) {
-                        propNameMap.put(Tuple.of(prop.newPropName, propNameInSnakeCase), prop.simpleClassName);
-                    } else {
-                        propNameMap.put(Tuple.of(prop.newPropName, propNameInSnakeCase), prop.simpleClassName + "." + prop.propName);
-                    }
-
-                    if (generateClassPropNameList) {
-                        classPropNameListMap.put(prop.simpleClassName, prop.newPropName);
-                    }
-                }
-
-                sb.append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append("/**")
-                        .append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append(" * Auto-generated class for lower case property(field) name table for classes: {@code ")
-                        .append(allClassName)
-                        .append("}")
-                        .append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append(" */");
-
-                //noinspection DuplicateExpressions
-                sb.append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append("public interface ")
-                        .append(snakeCaseClassName)
-                        .append(" {")
-                        .append(Character.isLowerCase(snakeCaseClassName.charAt(0)) ? NOSONAR_COMMENTS : "")
-                        .append(LINE_SEPARATOR); //
-
-                final List<Tuple2<String, String>> propNameTPs = new ArrayList<>(propNameMap.keySet());
-                N.sortBy(propNameTPs, it -> it._1);
-                final Set<String> generatedFieldNames = N.newHashSet();
-
-                for (final Tuple2<String, String> propNameTP : propNameTPs) {
-                    final String clsNameList = Stream.of(propNameMap.get(propNameTP)).distinct().sorted().join(", ", "{@code [", "]}");
-                    final String generatedFieldName = toGeneratedFieldName(propNameTP._1);
-                    addGeneratedFieldName(generatedFieldNames, generatedFieldName, "snake-case property names");
-
-                    sb.append(LINE_SEPARATOR)
-                            .append(INDENTATION)
-                            .append("    /** Property(field) name in lower case concatenated with underscore: <code>&quot;")
-                            .append(escapeJavadocText(propNameTP._2))
-                            .append("&quot;</code> for classes: ")
-                            .append(clsNameList)
-                            .append(" */")
-                            .append(LINE_SEPARATOR)
-                            .append(INDENTATION)
-                            .append("    ")
-                            .append(stringType)
-                            .append(" ")
-                            .append(generatedFieldName)
-                            .append(" = \"")
-                            .append(escapeJavaStringLiteral(propNameTP._2))
-                            .append("\";")
-                            .append(LINE_SEPARATOR);
-                }
-
-                if (generateClassPropNameList) {
-                    final boolean listShadowed = outerListShadowed || generatedFieldNames.contains("List");
-                    final String listFactory = listShadowed ? "of(" : "List.of(";
-                    importListFactory |= listShadowed;
-                    for (final Map.Entry<String, List<String>> classPropNameListEntry : classPropNameListMap) {
-                        final String fieldNameForPropNameList = addUniqueGeneratedFieldName(generatedFieldNames,
-                                Strings.toCamelCase(classPropNameListEntry.getKey()) + "PropNameList");
-
-                        sb.append(LINE_SEPARATOR)
-                                .append(INDENTATION)
-                                .append("    /** Unmodifiable property(field) name list for class: {@code \"")
-                                .append(classPropNameListEntry.getKey())
-                                .append("\"}.")
-                                .append(" */")
-                                .append(LINE_SEPARATOR)
-                                .append(INDENTATION)
-                                .append("    ")
-                                .append(listType)
-                                .append("<")
-                                .append(stringType)
-                                .append("> ")
-                                .append(fieldNameForPropNameList)
-                                .append(" = ")
-                                .append(listFactory)
-                                // distinct(): a converter mapping several properties to one name must not repeat it in the list.
-                                .append(Stream.of(classPropNameListEntry.getValue())
-                                        .distinct()
-                                        .sorted()
-                                        .map(CodeGenerationUtil::toGeneratedFieldName)
-                                        .join(", "))
-                                .append(");")
-                                .append(LINE_SEPARATOR);
-                    }
-                }
-
-                sb.append(LINE_SEPARATOR).append(INDENTATION).append("}").append(LINE_SEPARATOR);
-            }
-
+        record CaseTable(String name, String label, BiFunction<Class<?>, String, String> converter) {
+        }
+        final List<CaseTable> caseTables = new ArrayList<>();
+        if (codeConfig.isGenerateSnakeCase()) {
+            caseTables.add(new CaseTable(snakeCaseClassName, "lower",
+                    N.defaultIfNull(codeConfig.getPropNameConverterForSnakeCase(), (cls, propName) -> Strings.toSnakeCase(propName))));
+        }
+        if (codeConfig.isGenerateScreamingSnakeCase()) {
+            caseTables.add(new CaseTable(screamingSnakeCaseClassName, "upper",
+                    N.defaultIfNull(codeConfig.getPropNameConverterForScreamingSnakeCase(), (cls, propName) -> Strings.toScreamingSnakeCase(propName))));
         }
 
-        {
-            if (codeConfig.isGenerateScreamingSnakeCase()) {
-                final ListMultimap<Tuple2<String, String>, String> propNameMap = N.newListMultimap();
-                final ListMultimap<String, String> classPropNameListMap = N.newLinkedListMultimap();
-                final BiFunction<Class<?>, String, String> propNameConverterForScreamingSnakeCase = CommonUtil
-                        .defaultIfNull(codeConfig.getPropNameConverterForScreamingSnakeCase(), (cls, propName) -> Strings.toScreamingSnakeCase(propName));
+        for (final CaseTable table : caseTables) {
+            final ListMultimap<Tuple2<String, String>, String> propNameMap = N.newListMultimap();
+            final ListMultimap<String, String> classPropNameListMap = N.newLinkedListMultimap();
 
-                for (final ConvertedProp prop : convertedProps) {
-                    final String propNameInScreamingSnakeCase = propNameConverterForScreamingSnakeCase.apply(prop.entityClass, prop.newPropName);
+            for (final ConvertedProp prop : convertedProps) {
+                final String value = table.converter.apply(prop.entityClass, prop.newPropName);
 
-                    if (Strings.isEmpty(propNameInScreamingSnakeCase)) {
-                        continue;
-                    }
-
-                    if (prop.newPropName.equals(prop.propName)) {
-                        propNameMap.put(Tuple.of(prop.newPropName, propNameInScreamingSnakeCase), prop.simpleClassName);
-                    } else {
-                        propNameMap.put(Tuple.of(prop.newPropName, propNameInScreamingSnakeCase), prop.simpleClassName + "." + prop.propName);
-                    }
-
-                    if (generateClassPropNameList) {
-                        classPropNameListMap.put(prop.simpleClassName, prop.newPropName);
-                    }
+                if (Strings.isEmpty(value)) {
+                    continue;
                 }
 
-                sb.append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append("/**")
-                        .append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append(" * Auto-generated class for upper case property(field) name table for classes: {@code ")
-                        .append(allClassName)
-                        .append("}")
-                        .append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append(" */");
+                if (prop.newPropName.equals(prop.propName)) {
+                    propNameMap.put(Tuple.of(prop.newPropName, value), prop.simpleClassName);
+                } else {
+                    propNameMap.put(Tuple.of(prop.newPropName, value), prop.simpleClassName + "." + prop.propName);
+                }
 
-                //noinspection DuplicateExpressions
-                sb.append(LINE_SEPARATOR)
-                        .append(INDENTATION)
-                        .append("public interface ")
-                        .append(screamingSnakeCaseClassName)
-                        .append(" {")
-                        .append(Character.isLowerCase(screamingSnakeCaseClassName.charAt(0)) ? NOSONAR_COMMENTS : "")
-                        .append(LINE_SEPARATOR); //
+                if (generateClassPropNameList) {
+                    classPropNameListMap.put(prop.simpleClassName, prop.newPropName);
+                }
+            }
 
-                final List<Tuple2<String, String>> propNameTPs = new ArrayList<>(propNameMap.keySet());
-                N.sortBy(propNameTPs, it -> it._1);
-                final Set<String> generatedFieldNames = N.newHashSet();
+            sb.append(LINE_SEPARATOR)
+                    .append(INDENTATION)
+                    .append("/**")
+                    .append(LINE_SEPARATOR)
+                    .append(INDENTATION)
+                    .append(" * Auto-generated class for " + table.label + " case property(field) name table for classes: {@code ")
+                    .append(allClassName)
+                    .append("}")
+                    .append(LINE_SEPARATOR)
+                    .append(INDENTATION)
+                    .append(" */");
 
-                for (final Tuple2<String, String> propNameTP : propNameTPs) {
-                    final String clsNameList = Stream.of(propNameMap.get(propNameTP)).distinct().sorted().join(", ", "{@code [", "]}");
-                    final String generatedFieldName = toGeneratedFieldName(propNameTP._1);
-                    addGeneratedFieldName(generatedFieldNames, generatedFieldName, "screaming-snake-case property names");
+            sb.append(LINE_SEPARATOR)
+                    .append(INDENTATION)
+                    .append("public interface ")
+                    .append(table.name)
+                    .append(" {")
+                    .append(Character.isLowerCase(table.name.charAt(0)) ? NOSONAR_COMMENTS : "")
+                    .append(LINE_SEPARATOR);
+
+            final List<Tuple2<String, String>> propNameTPs = new ArrayList<>(propNameMap.keySet());
+            N.sortBy(propNameTPs, it -> it._1);
+            final Set<String> generatedFieldNames = N.newHashSet();
+
+            for (final Tuple2<String, String> propNameTP : propNameTPs) {
+                final String clsNameList = Stream.of(propNameMap.get(propNameTP)).distinct().sorted().join(", ", "{@code [", "]}");
+                final String generatedFieldName = toGeneratedFieldName(propNameTP._1);
+                addGeneratedFieldName(generatedFieldNames, generatedFieldName, table.label + " snake-case property names");
+
+                sb.append(LINE_SEPARATOR).append(INDENTATION).append("    /** Property(field) name in " + table.label + " case concatenated with underscore: ");
+                appendDocumentedConstant(sb, propNameTP._2, clsNameList, stringType, generatedFieldName);
+            }
+
+            if (generateClassPropNameList) {
+                final boolean listShadowed = outerListShadowed || generatedFieldNames.contains("List");
+                final String listFactory = listShadowed ? "of(" : "List.of(";
+                importListFactory |= listShadowed;
+                for (final Map.Entry<String, List<String>> classPropNameListEntry : classPropNameListMap) {
+                    final String fieldNameForPropNameList = addUniqueGeneratedFieldName(generatedFieldNames,
+                            Strings.toCamelCase(classPropNameListEntry.getKey()) + "PropNameList");
 
                     sb.append(LINE_SEPARATOR)
                             .append(INDENTATION)
-                            .append("    /** Property(field) name in upper case concatenated with underscore: <code>&quot;")
-                            .append(escapeJavadocText(propNameTP._2))
-                            .append("&quot;</code> for classes: ")
-                            .append(clsNameList)
+                            .append("    /** Unmodifiable property(field) name list for class: {@code \"")
+                            .append(classPropNameListEntry.getKey())
+                            .append("\"}.")
                             .append(" */")
                             .append(LINE_SEPARATOR)
                             .append(INDENTATION)
                             .append("    ")
+                            .append(listType)
+                            .append("<")
                             .append(stringType)
-                            .append(" ")
-                            .append(generatedFieldName)
-                            .append(" = \"")
-                            .append(escapeJavaStringLiteral(propNameTP._2))
-                            .append("\";")
+                            .append("> ")
+                            .append(fieldNameForPropNameList)
+                            .append(" = ")
+                            .append(listFactory)
+                            // distinct(): a converter mapping several properties to one name must not repeat it in the list.
+                            .append(Stream.of(classPropNameListEntry.getValue()).distinct().sorted().map(CodeGenerationUtil::toGeneratedFieldName).join(", "))
+                            .append(");")
                             .append(LINE_SEPARATOR);
                 }
-
-                if (generateClassPropNameList) {
-                    final boolean listShadowed = outerListShadowed || generatedFieldNames.contains("List");
-                    final String listFactory = listShadowed ? "of(" : "List.of(";
-                    importListFactory |= listShadowed;
-                    for (final Map.Entry<String, List<String>> classPropNameListEntry : classPropNameListMap) {
-                        final String fieldNameForPropNameList = addUniqueGeneratedFieldName(generatedFieldNames,
-                                Strings.toCamelCase(classPropNameListEntry.getKey()) + "PropNameList");
-
-                        sb.append(LINE_SEPARATOR)
-                                .append(INDENTATION)
-                                .append("    /** Unmodifiable property(field) name list for class: {@code \"")
-                                .append(classPropNameListEntry.getKey())
-                                .append("\"}.")
-                                .append(" */")
-                                .append(LINE_SEPARATOR)
-                                .append(INDENTATION)
-                                .append("    ")
-                                .append(listType)
-                                .append("<")
-                                .append(stringType)
-                                .append("> ")
-                                .append(fieldNameForPropNameList)
-                                .append(" = ")
-                                .append(listFactory)
-                                // distinct(): a converter mapping several properties to one name must not repeat it in the list.
-                                .append(Stream.of(classPropNameListEntry.getValue())
-                                        .distinct()
-                                        .sorted()
-                                        .map(CodeGenerationUtil::toGeneratedFieldName)
-                                        .join(", "))
-                                .append(");")
-                                .append(LINE_SEPARATOR);
-                    }
-                }
-
-                sb.append(LINE_SEPARATOR).append(INDENTATION).append("}").append(LINE_SEPARATOR);
             }
+
+            sb.append(LINE_SEPARATOR).append(INDENTATION).append("}").append(LINE_SEPARATOR);
         }
 
         {
@@ -1466,17 +1494,13 @@ public final class CodeGenerationUtil {
                         .append(INDENTATION)
                         .append(" */");
 
-                //    if (Character.isLowerCase(propNameTableClassName.charAt(0))) {
-                //        sb.append(LINE_SEPARATOR).append("@SuppressWarnings(\"java:S1192\")");
-                //    }
-
                 sb.append(LINE_SEPARATOR)
                         .append(INDENTATION)
                         .append("public interface ")
                         .append(functionClassName)
                         .append(" {")
                         .append(Character.isLowerCase(functionClassName.charAt(0)) ? NOSONAR_COMMENTS : "")
-                        .append(LINE_SEPARATOR); //
+                        .append(LINE_SEPARATOR);
 
                 final Set<String> generatedFieldNames = N.newHashSet();
 
@@ -1488,23 +1512,8 @@ public final class CodeGenerationUtil {
                         final String clsNameList = Stream.of(funcPropNameMap.get(propNameTP)).distinct().sorted().join(", ", "{@code [", "]}");
                         addGeneratedFieldName(generatedFieldNames, propNameTP._1, "propFunctions");
 
-                        sb.append(LINE_SEPARATOR)
-                                .append(INDENTATION)
-                                .append("    /** Function property(field) name <code>&quot;")
-                                .append(escapeJavadocText(propNameTP._2))
-                                .append("&quot;</code> for classes: ")
-                                .append(clsNameList)
-                                .append(" */")
-                                .append(LINE_SEPARATOR)
-                                .append(INDENTATION)
-                                .append("    ")
-                                .append(stringType)
-                                .append(" ")
-                                .append(propNameTP._1)
-                                .append(" = \"")
-                                .append(escapeJavaStringLiteral(propNameTP._2))
-                                .append("\";")
-                                .append(LINE_SEPARATOR);
+                        sb.append(LINE_SEPARATOR).append(INDENTATION).append("    /** Function property(field) name ");
+                        appendDocumentedConstant(sb, propNameTP._2, clsNameList, stringType, propNameTP._1);
                     }
                 }
 
@@ -1516,17 +1525,10 @@ public final class CodeGenerationUtil {
 
         N.checkArgument(!importListFactory || !inheritedInstanceOf,
                 "An inherited instance method named of conflicts with the list factory required by a generated List name");
-        final StringBuilder header = new StringBuilder();
-        if (Strings.isNotEmpty(packageName)) {
-            header.append("package ").append(packageName).append(";").append(LINE_SEPARATOR);
-        }
-        if (generateClassPropNameList && !qualifyList) {
-            header.append(LINE_SEPARATOR).append("import java.util.List;").append(LINE_SEPARATOR);
-        }
         if (importListFactory) {
-            header.append(LINE_SEPARATOR).append("import static java.util.List.of;").append(LINE_SEPARATOR);
+            sb.insert(importPosition, LINE_SEPARATOR + LIST_FACTORY_IMPORT + LINE_SEPARATOR);
         }
-        final String ret = header.append(sb).toString();
+        String ret = sb.toString();
 
         final String srcDir = codeConfig.getSrcDir();
 
@@ -1543,16 +1545,98 @@ public final class CodeGenerationUtil {
 
             IOUtil.mkdirsIfNotExists(new File(packageDir));
             final File file = new File(packageDir + IOUtil.DIR_SEPARATOR + propNameTableClassName + ".java");
-            IOUtil.createFileIfNotExists(file);
-
             try {
-                IOUtil.write(ret, file);
+                // A table name can resolve to the entity's own source file. Only regenerate our standalone sources.
+                if (file.exists()) {
+                    final String previous = Files.readString(file.toPath(), StandardCharsets.UTF_8);
+                    if (previous.equals(ret)) {
+                        return ret;
+                    }
+                    final boolean bom = previous.startsWith("\uFEFF");
+                    final String source = bom ? previous.substring(1) : previous;
+                    if (!source.isBlank() && !isStandaloneTable(source, packageName, propNameTableClassName)) {
+                        throw new IllegalStateException("Refusing to replace a source file without a matching standalone table: " + file);
+                    }
+                    ret = withExistingLineEndings(source, ret);
+                    if (bom) {
+                        ret = "\uFEFF" + ret;
+                    }
+                    if (previous.equals(ret)) {
+                        return ret;
+                    }
+                }
+                writeSourceAtomically(ret, file);
             } catch (final IOException e) {
                 throw ExceptionUtil.toRuntimeException(e, true);
             }
         }
 
         return ret;
+    }
+
+    private static boolean isStandaloneTable(final String source, final String packageName, final String tableName) {
+        if (RAW_UNICODE_ESCAPE_PATTERN.matcher(source).find()) {
+            return false; // Java can translate a Unicode escape into a quote, comment delimiter or brace.
+        }
+        // A comment or text block can quote our Javadoc verbatim. Only accept the complete preamble in its original position.
+        final Iterator<String> lines = source.lines().filter(line -> !line.isBlank()).iterator();
+        if (!packageName.isEmpty() && (!lines.hasNext() || !lines.next().equals("package " + packageName + ";"))) {
+            return false;
+        }
+        String line = lines.hasNext() ? lines.next() : "";
+        if (line.equals(LIST_IMPORT) && lines.hasNext()) {
+            line = lines.next();
+        }
+        if (line.equals(LIST_FACTORY_IMPORT) && lines.hasNext()) {
+            line = lines.next();
+        }
+        if (!line.equals("/**") || !lines.hasNext()) {
+            return false;
+        }
+        final String doc = lines.next();
+        if (!doc.startsWith(STANDALONE_DOC_PREFIX + "[") || !doc.endsWith("]}") || doc.contains("*/") || !lines.hasNext() || !lines.next().equals(" */")
+                || !lines.hasNext()) {
+            return false;
+        }
+        final String declaration = lines.next();
+        final String prefix = "public interface " + tableName;
+        final String suffix = " {" + (Character.isLowerCase(tableName.charAt(0)) ? NOSONAR_COMMENTS : "");
+        if (!declaration.equals(prefix + suffix)) {
+            final String extended = prefix + " extends ";
+            if (declaration.length() <= extended.length() + suffix.length() || !declaration.startsWith(extended) || !declaration.endsWith(suffix)
+                    || !declaration.substring(extended.length(), declaration.length() - suffix.length()).matches("[\\p{javaJavaIdentifierPart}., ]+")) {
+                return false;
+            }
+        }
+
+        return isStandaloneBody(lines);
+    }
+
+    private static boolean isStandaloneBody(final Iterator<String> lines) {
+        // Indentation cannot distinguish a nested table from a second top-level type. Only the
+        // three optional case/function tables introduce another brace pair outside an initializer.
+        boolean nested = false;
+        while (lines.hasNext()) {
+            final String body = lines.next().strip();
+            if (body.equals("}")) {
+                if (!nested) {
+                    return !lines.hasNext();
+                }
+                nested = false;
+            } else if (!nested && body.equals("/**") && lines.hasNext()) {
+                final String label = lines.next().strip();
+                if (!label.startsWith("* Auto-generated class for ") || label.contains("*/") || !lines.hasNext() || !lines.next().strip().equals("*/")
+                        || !lines.hasNext() || !lines.next().strip().matches("public interface \\p{javaJavaIdentifierPart}+ \\{(?: // NOSONAR)?")) {
+                    return false;
+                }
+                nested = true;
+            } else if (!(body.startsWith("/** Property(field) name ") || body.startsWith("/** Function property(field) name ")
+                    || body.startsWith("/** Unmodifiable property(field) name list for class: ")) || !body.endsWith(" */")
+                    || body.indexOf("*/") != body.length() - 2 || !lines.hasNext() || !STANDALONE_FIELD.matcher(lines.next().strip()).matches()) {
+                return false;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1613,13 +1697,14 @@ public final class CodeGenerationUtil {
          * Converts property names before constants are emitted.
          *
          * <p>The function receives {@code (entityClass, propName)}. Return {@code null} or empty
-         * to skip a property. A non-empty result must be a Java identifier (Java keywords are
-         * accepted and emitted with an underscore prefix). If {@code null}, identity mapping is used.</p>
+         * to skip a property. A non-empty result must be a Java identifier without ignorable characters.
+         * Java keywords are accepted and emitted with an underscore prefix. If {@code null}, identity mapping is used.</p>
          */
         private BiFunction<Class<?>, String, String> propNameConverter;
 
         /**
-         * Whether to generate a {@code List<String>} constant per entity class. Default is {@code false}.
+         * Whether to generate a {@code List<String>} constant per entity class with at least one
+         * emitted property in the ordinary or corresponding case-specific table. Default is {@code false}.
          *
          * <p><b>Note:</b> The property names in each generated {@code xxxPropNameList} constant are emitted in
          * alphabetically sorted order, not bean-declaration order.</p>

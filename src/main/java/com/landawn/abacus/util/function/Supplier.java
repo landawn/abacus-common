@@ -34,18 +34,13 @@ public interface Supplier<T> extends Throwables.Supplier<T, RuntimeException>, j
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Supplier<String> helloSupplier = () -> "Hello, World!";
-     * String greeting = helloSupplier.get();   // returns "Hello, World!"
+     * Supplier<String> greeting = () -> "Hello";
+     * greeting.get();   // "Hello"
      *
-     * Supplier<LocalDateTime> timestampSupplier = LocalDateTime::now;
-     * LocalDateTime now = timestampSupplier.get();   // returns current date-time
-     *
-     * Supplier<UUID> uuidSupplier = UUID::randomUUID;
-     * UUID id = uuidSupplier.get();   // returns a random UUID
-     *
-     * // Lazy initialization pattern
-     * Supplier<ExpensiveObject> lazyInit = () -> new ExpensiveObject();
-     * ExpensiveObject obj = lazyInit.get();   // creates object only when needed
+     * Supplier<StringBuilder> freshBuffer = StringBuilder::new;
+     * StringBuilder first = freshBuffer.get();
+     * StringBuilder second = freshBuffer.get();
+     * boolean independent = first != second;   // true
      * }</pre>
      *
      * @return a result

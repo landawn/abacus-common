@@ -1,8 +1,11 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -14,12 +17,656 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.nio.file.Files;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.exception.UncheckedIOException;
+import com.landawn.abacus.parser.JsonParser;
+import com.landawn.abacus.parser.ParserFactory;
+import com.landawn.abacus.type.Type;
 
 public class IOUtilReadTest extends IOUtilTestSupport {
+
+    @Test
+    public void propertiesReadOnlyOneDocumentEvenWhenTheLastLineIsUnterminated() {
+        for (final String first : List.of("a=1", "a=1\n", "a=1\r\n")) {
+            final String[] chunks = { first, null, "b=2" };
+            final InputStream stream = resumableBytes(chunks);
+            final Reader reader = resumableReaderG043(chunks);
+            assertEquals(java.util.Map.of("a", "1"), PropertiesUtil.load(stream));
+            assertEquals(java.util.Map.of("a", "1"), PropertiesUtil.load(reader));
+            assertEquals(java.util.Map.of("b", "2"), PropertiesUtil.load(stream));
+            assertEquals(java.util.Map.of("b", "2"), PropertiesUtil.load(reader));
+        }
+    }
+
+    @Test
+    public void parserAdaptersRememberEofAcrossReadMethodsUntilReset() throws IOException {
+        final InputStream bytes = InternalUtil.checkedInput(new ByteArrayInputStream(new byte[] { 'x' }), false);
+        final Reader chars = InternalUtil.checkedInput(new StringReader("x"), false);
+        assertSame(bytes, InternalUtil.checkedInput(bytes, false));
+        assertSame(chars, InternalUtil.checkedInput(chars, false));
+        bytes.mark(2);
+        chars.mark(2);
+        final byte[] data = new byte[2];
+        final char[] text = new char[2];
+        assertEquals(1, bytes.read(data));
+        assertEquals(1, chars.read(text));
+        assertEquals(-1, bytes.read());
+        assertEquals(-1, chars.read());
+        assertEquals(0, bytes.read(data, 1, 0));
+        assertEquals(0, chars.read(text, 1, 0));
+        assertEquals(-1, bytes.read(data, 1, 1));
+        assertEquals(-1, chars.read(text, 1, 1));
+        assertEquals(0, bytes.available());
+        assertFalse(chars.ready());
+        bytes.reset();
+        chars.reset();
+        assertEquals('x', bytes.read());
+        assertEquals('x', chars.read());
+        assertEquals(-1, bytes.read(data));
+        assertEquals(-1, chars.read(text));
+        assertEquals(0, bytes.skip(1));
+        assertEquals(0, chars.skip(1));
+    }
+
+    @Test
+    public void parserSkipCannotResumeTheNextDocumentOrRetryASecondStall() throws IOException {
+        for (final String[] chunks : new String[][] { { "a", null, "b" }, { "", "a", null, "b" } }) {
+            final InputStream source = resumableBytes(chunks);
+            final Reader reader = resumableReaderG043(chunks);
+            final InputStream bytes = InternalUtil.checkedInput(source, false);
+            final Reader chars = InternalUtil.checkedInput(reader, false);
+            assertEquals(1, bytes.skip(2));
+            assertEquals(1, chars.skip(2));
+            assertEquals(-1, bytes.read(new byte[1]));
+            assertEquals(-1, chars.read(new char[1]));
+            assertEquals("b", IOUtil.readAllToString(source));
+            assertEquals("b", IOUtil.readAllToString(reader));
+        }
+
+        final InputStream bytes = InternalUtil.checkedInput(resumableBytes(false, "a", "", "", "b"), false);
+        final Reader chars = InternalUtil.checkedInput(resumableReaderG043("a", "", "", "b"), false);
+        assertThrows(IOException.class, () -> bytes.skip(2));
+        assertThrows(IOException.class, () -> chars.skip(2));
+    }
+
+    @Test
+    public void parserSkipPreservesMarksAndBackwardSeeks() throws IOException {
+        final InputStream bytes = InternalUtil.checkedInput(new ByteArrayInputStream(new byte[] { 'a', 'b' }), false);
+        final Reader chars = InternalUtil.checkedInput(new StringReader("ab"), false);
+        assertEquals(1, chars.skip(1));
+        assertEquals(-1, chars.skip(-1));
+        bytes.mark(3);
+        chars.mark(3);
+        assertEquals(2, bytes.skip(Long.MAX_VALUE));
+        assertEquals(2, chars.skip(Long.MAX_VALUE));
+        assertEquals(-1, bytes.read());
+        assertEquals(-1, chars.read());
+        bytes.reset();
+        chars.reset();
+        assertEquals('a', bytes.read());
+        assertEquals('a', chars.read());
+    }
+
+    @Test
+    public void nestedParserAdaptersCannotTakeOwnershipOfABorrowedSource() throws IOException {
+        assertThrows(NullPointerException.class, () -> InternalUtil.checkedInput((InputStream) null, false));
+        assertThrows(NullPointerException.class, () -> InternalUtil.checkedInput((Reader) null, false));
+
+        final int[] closes = { 0, 0 };
+        final InputStream bytes = InternalUtil.checkedInput(new ByteArrayInputStream(new byte[0]) {
+            @Override
+            public void close() {
+                closes[0]++;
+            }
+        }, true);
+        final Reader chars = InternalUtil.checkedInput(new StringReader("") {
+            @Override
+            public void close() {
+                closes[1]++;
+            }
+        }, true);
+
+        InternalUtil.checkedInput(InternalUtil.checkedInput(bytes, false), true).close();
+        InternalUtil.checkedInput(InternalUtil.checkedInput(chars, false), true).close();
+        assertArrayEquals(new int[] { 0, 0 }, closes);
+        bytes.close();
+        chars.close();
+        assertArrayEquals(new int[] { 1, 1 }, closes);
+    }
+
+    @Test
+    public void aStalledSingleCharacterReadCannotFabricateANul() throws IOException {
+        final Reader chars = InternalUtil.checkedInput(resumableReaderG043("", "a", "\0", "", null, "tail"), false);
+        assertEquals('a', chars.read());
+        assertEquals(0, chars.read());
+        assertEquals(-1, chars.read());
+        assertEquals(-1, chars.read());
+        final Reader stalled = InternalUtil.checkedInput(resumableReaderG043("", "", "b"), false);
+        assertThrows(IOException.class, () -> stalled.read());
+    }
+
+    @Test
+    public void parserReaderReusesItsSingleCharacterBufferAcrossRetriesAndReads() throws IOException {
+        final Reader source = new Reader() {
+            private final Reader input = resumableReaderG043("", "a", "b", null);
+            private char[] firstBuffer;
+
+            @Override
+            public int read(final char[] buffer, final int offset, final int length) throws IOException {
+                if (firstBuffer == null) {
+                    firstBuffer = buffer;
+                }
+                assertSame(firstBuffer, buffer);
+                return input.read(buffer, offset, length);
+            }
+
+            @Override
+            public void close() throws IOException {
+                input.close();
+            }
+        };
+        try (Reader reader = InternalUtil.checkedInput(source, true)) {
+            assertEquals('a', reader.read());
+            assertEquals('b', reader.read());
+            assertEquals(-1, reader.read());
+        }
+    }
+
+    @Test
+    public void parserAdaptersRejectAnOverreportedReadEvenOnARetry() {
+        for (final boolean stall : new boolean[] { false, true }) {
+            for (final boolean ranged : new boolean[] { false, true }) {
+                final InputStream bytes = InternalUtil.checkedInput(new ByteArrayInputStream(new byte[0]) {
+                    boolean first = stall;
+
+                    @Override
+                    public int read(final byte[] target, final int offset, final int length) {
+                        if (first) {
+                            first = false;
+                            return 0;
+                        }
+
+                        return length + 1;
+                    }
+                }, false);
+                final Reader chars = InternalUtil.checkedInput(new StringReader("") {
+                    boolean first = stall;
+
+                    @Override
+                    public int read(final char[] target, final int offset, final int length) {
+                        if (first) {
+                            first = false;
+                            return 0;
+                        }
+
+                        return length + 1;
+                    }
+                }, false);
+
+                if (ranged) {
+                    assertThrows(IOException.class, () -> bytes.read(new byte[5], 1, 2));
+                    assertThrows(IOException.class, () -> chars.read(new char[5], 1, 2));
+                } else {
+                    assertThrows(IOException.class, () -> bytes.read(new byte[5]));
+                    assertThrows(IOException.class, () -> chars.read(new char[5]));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void aBulkReadCannotClaimElementsOutsideTheRequestedRange() {
+        for (final boolean afterProgress : new boolean[] { false, true }) {
+            final class BadInput extends ByteArrayInputStream {
+                boolean first = afterProgress;
+
+                BadInput() {
+                    super(new byte[0]);
+                }
+
+                @Override
+                public int read(final byte[] target, final int off, final int len) {
+                    if (first) {
+                        first = false;
+                        target[off] = 1;
+                        return 1;
+                    }
+
+                    return len + 1;
+                }
+            }
+
+            final class BadReader extends StringReader {
+                boolean first = afterProgress;
+                boolean reported;
+
+                BadReader() {
+                    super("");
+                }
+
+                @Override
+                public int read(final char[] target, final int off, final int len) {
+                    if (first) {
+                        first = false;
+                        target[off] = 'a';
+                        return 1;
+                    }
+
+                    if (reported) {
+                        return -1;
+                    }
+                    reported = true;
+                    return len + 1;
+                }
+            }
+
+            assertThrows(IOException.class, () -> IOUtil.read(new BadInput(), new byte[8], 1, 3));
+            assertThrows(IOException.class, () -> IOUtil.read(new BadReader(), new char[8], 1, 3));
+            assertThrows(UncheckedIOException.class, () -> IOUtil.readBytes(new BadInput(), 0, 3));
+            assertThrows(UncheckedIOException.class, () -> IOUtil.readAllChars(new BadInput()));
+            assertThrows(UncheckedIOException.class, () -> IOUtil.readChars(new BadReader(), 0, 3));
+            assertThrows(UncheckedIOException.class, () -> IOUtil.readToString(new BadReader(), 0, 3));
+            assertThrows(UncheckedIOException.class, () -> IOUtil.readFirstLine(new BadReader()));
+            assertThrows(UncheckedIOException.class, () -> IOUtil.readLastLine(new BadReader()));
+            assertThrows(UncheckedIOException.class, () -> IOUtil.readAllLines(new BadReader()));
+            assertThrows(IOException.class, () -> IOUtil.write(new BadInput(), 0, 3, java.io.OutputStream.nullOutputStream()));
+            assertThrows(IOException.class, () -> IOUtil.write(new BadReader(), 0, 3, java.io.Writer.nullWriter()));
+            assertThrows(IOException.class, () -> IOUtil.write(new BadInput(), 0, 3, tempFile));
+            assertThrows(IOException.class, () -> IOUtil.write(new BadReader(), 0, 3, tempFile));
+        }
+    }
+
+    @Test
+    public void aPartialReadStopsAtTheFirstEndOfInputOrSecondConsecutiveStall() throws IOException {
+        for (final boolean stalled : new boolean[] { false, true }) {
+            for (final int size : new int[] { 1, Objectory.BUFFER_SIZE + 7 }) {
+                final String prefix = "a".repeat(size);
+                final byte[] expected = prefix.getBytes(UTF_8);
+                final String[] chunks = stalled ? new String[] { prefix, "", "", "tail" } : new String[] { prefix, null, "tail" };
+
+                final Reader chars = resumableReaderG043(chunks);
+                assertArrayEquals(prefix.toCharArray(), IOUtil.readAllChars(chars));
+                assertEquals("tail", IOUtil.readAllToString(chars));
+                assertEquals(prefix, IOUtil.readAllToString(resumableReaderG043(chunks)));
+                assertEquals(prefix, IOUtil.readToString(resumableReaderG043(chunks), 0, size + 1));
+                assertEquals(size, IOUtil.skip(resumableReaderG043(chunks), size + 1L));
+
+                final InputStream bytes = resumableBytes(chunks);
+                assertArrayEquals(expected, IOUtil.readAllBytes(bytes));
+                assertEquals("tail", IOUtil.readAllToString(bytes));
+                assertEquals(prefix, IOUtil.readAllToString(resumableBytes(chunks)));
+                assertArrayEquals(expected, IOUtil.readBytes(resumableBytes(chunks), 0, size + 1));
+                assertEquals(size, IOUtil.skip(resumableBytes(chunks), size + 1L));
+            }
+        }
+    }
+
+    @Test
+    public void decodedReadsStopAtTheFirstByteBoundary() {
+        for (final boolean ready : new boolean[] { false, true }) {
+            // The JDK decoder can encounter EOF while still returning a full character or
+            // the replacement character for an incomplete final UTF-8 sequence.
+            final String[] chunks = { ready ? "A" : "\u00c2", null, "tail" };
+            final String expected = ready ? "A" : "\ufffd";
+            final InputStream input = resumableBytes(ready, chunks);
+            assertArrayEquals(expected.toCharArray(), IOUtil.readAllChars(input));
+            assertEquals("tail", IOUtil.readAllToString(input));
+
+            assertEquals(expected, IOUtil.readToString(resumableBytes(ready, chunks), 0, 5));
+            assertArrayEquals(new char[0], IOUtil.readChars(resumableBytes(ready, chunks), 1, 5));
+            assertEquals(List.of(expected), IOUtil.readAllLines(resumableBytes(ready, chunks)));
+            assertEquals(List.of(expected), IOUtil.readLines(resumableBytes(ready, chunks), 0, 2));
+            final List<String> lines = new java.util.ArrayList<>();
+            IOUtil.forEachLine(resumableBytes(ready, chunks), lines::add);
+            assertEquals(List.of(expected), lines);
+
+            try (LineIterator iterator = LineIterator.of(resumableBytes(ready, chunks))) {
+                assertEquals(expected, iterator.next());
+                assertFalse(iterator.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void streamTypeWritesExactlyTheBytesBeforeEndOfInput() throws IOException {
+        final Type<InputStream> type = Type.of(InputStream.class);
+        for (final boolean ready : new boolean[] { false, true }) {
+            final String[] chunks = { ready ? "A" : "\u00c2", null, "tail" };
+            final String expected = type.stringOf(resumableBytes(ready, chunks));
+            final StringBuilder output = new StringBuilder();
+            type.appendTo(output, resumableBytes(ready, chunks));
+            assertEquals(expected, output.toString());
+
+            final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+            try {
+                type.serializeTo(writer, resumableBytes(ready, chunks), null);
+                assertEquals(expected, writer.toString());
+            } finally {
+                Objectory.recycle(writer);
+            }
+        }
+    }
+
+    @Test
+    public void jsonReaderDoesNotJoinSeparateInputs() {
+        final JsonParser parser = ParserFactory.createJsonParser();
+        final InputStream first = resumableBytes(true, "1", null, "2");
+        assertEquals(Integer.valueOf(1), parser.deserialize(first, Integer.class));
+        assertEquals("2", IOUtil.readAllToString(first));
+
+        final InputStream array = resumableBytes(true, "\u00ef", "\u00bb", "\u00bf", "[[]]", null, "next");
+        assertEquals(List.of(List.of()), parser.stream(array, false, Type.of(List.class)).toList());
+        assertEquals("next", IOUtil.readAllToString(array));
+    }
+
+    @Test
+    public void decoderPreservesZeroReadErrorsAndStreamOwnership() {
+        assertThrows(UncheckedIOException.class, () -> IOUtil.readAllChars(resumableBytes(true, "", "data")));
+        final InputStream utf16 = resumableBytes(true, "\u00ff", "\u00fe", "x", "\0", null, "tail");
+        assertEquals("x", IOUtil.readToString(utf16, java.nio.charset.StandardCharsets.UTF_16, 0, 10));
+        assertEquals("tail", IOUtil.readAllToString(utf16));
+
+        final int[] closes = { 0 };
+        final InputStream stream = new java.io.FilterInputStream(resumableBytes(true, "A", null, "B")) {
+            @Override
+            public void close() {
+                closes[0]++;
+            }
+        };
+
+        assertEquals(List.of("A"), IOUtil.readAllLines(stream));
+        assertEquals(0, closes[0]);
+        try (LineIterator lines = LineIterator.of(stream)) {
+            assertEquals("B", lines.next());
+        }
+        assertEquals(1, closes[0]);
+    }
+
+    @Test
+    public void internalReadHelpersRejectMissingSourcesEvenWithEmptyBuffers() {
+        assertThrows(NullPointerException.class, () -> InternalUtil.decodingReader(null, UTF_8));
+        assertThrows(NullPointerException.class, () -> InternalUtil.fillChars(null, new char[0], 0));
+        assertThrows(NullPointerException.class, () -> InternalUtil.fillBytes(null, new byte[0]));
+        assertThrows(NullPointerException.class, () -> InternalUtil.readWithProgress(null, new byte[0], 0, 0));
+    }
+
+    private static InputStream resumableBytes(final String[] chunks) {
+        return resumableBytes(false, chunks);
+    }
+
+    private static InputStream resumableBytes(final boolean ready, final String... chunks) {
+        return new InputStream() {
+            final Reader reader = resumableReaderG043(chunks);
+
+            @Override
+            public int available() {
+                return ready ? 1 : 0;
+            }
+
+            @Override
+            public int read() {
+                throw new AssertionError("Expected a bulk read");
+            }
+
+            @Override
+            public int read(final byte[] target, final int off, final int len) throws IOException {
+                final char[] chars = new char[len];
+                final int n = reader.read(chars, 0, len);
+
+                for (int i = 0; i < n; i++) {
+                    target[off + i] = (byte) chars[i];
+                }
+
+                return n;
+            }
+        };
+    }
+
+    @Test
+    public void anUnterminatedFinalLineDoesNotReadBeyondTheEndOfInput() throws IOException {
+        for (final String[] chunks : new String[][] { { "x\ny", null, "tail" }, { "x\ny", "", "", "tail" } }) {
+            final Reader last = resumableReaderG043(chunks);
+            assertEquals("y", IOUtil.readLastLine(last));
+            assertEquals("tail", IOUtil.readLastLine(last));
+
+            final Reader all = resumableReaderG043(chunks);
+            assertEquals(java.util.List.of("x", "y"), IOUtil.readAllLines(all));
+            assertEquals("tail", IOUtil.readFirstLine(all));
+
+            try (BufferedReader buffered = new BufferedReader(resumableReaderG043(chunks))) {
+                assertEquals(null, IOUtil.readLine(buffered, 2));
+                assertEquals("tail", buffered.readLine());
+            }
+
+            try (BufferedReader buffered = new BufferedReader(resumableReaderG043(chunks))) {
+                assertEquals(java.util.List.of("y"), IOUtil.readLines(buffered, 1, 3));
+                assertEquals("tail", buffered.readLine());
+            }
+        }
+    }
+
+    @Test
+    public void aBufferedReadAheadReportsEndOfInputOnceAcrossReadMethods() throws IOException {
+        final char[] buf = new char[Objectory.BUFFER_SIZE + 1];
+
+        for (final boolean stalled : new boolean[] { false, true }) {
+            try (BufferedReader buffered = readyReader("x", stalled)) {
+                assertEquals("x", IOUtil.readAllToString(buffered));
+                assertEquals("tail", IOUtil.readAllToString(buffered));
+            }
+
+            try (BufferedReader buffered = readyReader("x", stalled)) {
+                assertEquals(1, buffered.read(buf, 0, 4));
+                assertEquals('x', buf[0]);
+                assertEquals(0, buffered.read(buf, 0, 0));
+                assertEquals(0, buffered.skip(0));
+                assertTrue(buffered.ready());
+                assertEquals(null, buffered.readLine());
+                assertEquals("tail", buffered.readLine());
+            }
+
+            try (BufferedReader buffered = readyReader("x", stalled)) {
+                assertEquals("x", buffered.readLine());
+                assertEquals(-1, buffered.read(buf));
+                assertEquals('t', buffered.read());
+            }
+
+            try (BufferedReader buffered = readyReader("x", stalled)) {
+                assertEquals(1, buffered.read(buf));
+                assertEquals(0, buffered.skip(1));
+                assertEquals("tail", buffered.readLine());
+            }
+
+            try (BufferedReader buffered = readyReader("x\r", stalled)) {
+                assertEquals("x", buffered.readLine());
+                assertTrue(buffered.ready());
+                assertTrue(buffered.ready());
+                assertEquals(-1, buffered.read());
+                assertEquals("tail", buffered.readLine());
+            }
+
+            try (BufferedReader buffered = readyReader("x", stalled)) {
+                assertEquals(1, buffered.read(buf));
+                buffered.reinit(new StringReader("new"));
+                assertEquals("new", buffered.readLine());
+            }
+        }
+    }
+
+    private static BufferedReader readyReader(final String first, final boolean stalled) {
+        final Reader source = stalled ? resumableReaderG043(first, "", "", "tail") : resumableReaderG043(first, null, "tail");
+
+        return new BufferedReader(new java.io.FilterReader(source) {
+            private int checks;
+
+            @Override
+            public boolean ready() {
+                // Once the first lookahead sees EOF, the next source read could block.
+                return ++checks == 1;
+            }
+        });
+    }
+
+    @Test
+    public void lastLineHandlesSplitTerminatorsAndPartialLines() {
+        final String segment = "a".repeat(Objectory.BUFFER_SIZE + 5);
+        assertEquals(segment, IOUtil.readLastLine(resumableReaderG043("discard\r", "\n", segment, "\r", "\n")));
+        assertEquals("end", IOUtil.readLastLine(resumableReaderG043(segment, "\r\nend")));
+        assertEquals("", IOUtil.readLastLine(resumableReaderG043(segment, "\r", "\n\n")));
+        assertEquals("", IOUtil.readLastLine(resumableReaderG043("x\r", "\r\n")));
+        assertEquals("y", IOUtil.readLastLine(resumableReaderG043("x\r", "\n", "", "y", "\r")));
+    }
+
+    @Test
+    public void discardedLinesDoNotAllocateOneStringPerLine() throws IOException {
+        final int count = 120_000;
+        final String lines = "discard\r\n".repeat(count) + "last";
+        final Reader source = new StringReader(lines);
+        IOUtil.readLastLine(new StringReader("discard\nlast"));
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+
+        try (BufferedReader buffered = new BufferedReader(new StringReader(lines))) {
+            final long before = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes();
+            final String last = IOUtil.readLastLine(source);
+            final String indexed = IOUtil.readLine(buffered, count);
+            final long used = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes() - before;
+
+            assertEquals("last", last);
+            assertEquals("last", indexed);
+            assertTrue(used < 2_000_000L, () -> "Allocated " + used + " bytes for two short lines");
+        }
+    }
+
+    @Test
+    public void aLargeStaleFileLengthCannotForceAnUnrelatedAllocation() throws IOException {
+        final byte[] expected = Files.readAllBytes(tempFile.toPath());
+        final File reported = new File(tempFile.getPath()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public long length() {
+                return 16 * IOUtil.ONE_MB;
+            }
+        };
+
+        IOUtil.readAllBytes(tempFile);
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final long before = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes();
+        final byte[] result = IOUtil.readAllBytes(reported);
+        final long used = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes() - before;
+
+        assertArrayEquals(expected, result);
+        assertTrue(used < 4 * IOUtil.ONE_MB, () -> "Allocated " + used + " bytes to read a " + result.length + "-byte file");
+    }
+
+    private static com.sun.management.ThreadMXBean allocationCounter() {
+        return java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean bean
+                && bean.isThreadAllocatedMemorySupported() && bean.isThreadAllocatedMemoryEnabled() ? bean : null;
+    }
+
+    @Test
+    public void largeUnknownLengthReadsAssembleTheResultOnce() throws IOException {
+        final String text = "ab\u20ac\ud83d\ude00".repeat(210_000) + "tail";
+        final byte[] input = text.getBytes(UTF_8);
+        // Exclude the exact-length optimization for the JDK ByteArrayInputStream class.
+        final InputStream bytes = new ByteArrayInputStream(input) {
+        };
+        final StringReader chars = new StringReader(text);
+        IOUtil.readAllBytes(new ByteArrayInputStream(new byte[1]) {
+        });
+        IOUtil.readAllChars(new StringReader("x"));
+
+        final com.sun.management.ThreadMXBean allocations = allocationCounter();
+        final long before = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes();
+        final byte[] byteResult = IOUtil.readAllBytes(bytes);
+        final char[] charResult = IOUtil.readAllChars(chars);
+        final long used = allocations == null ? 0 : allocations.getCurrentThreadAllocatedBytes() - before;
+
+        assertArrayEquals(input, byteResult);
+        assertArrayEquals(text.toCharArray(), charResult);
+        assertEquals(-1, bytes.read());
+        assertEquals(-1, chars.read());
+
+        // The blocks and the exact result coexist briefly. Allow extra space for
+        // partially filled blocks, class loading and the block index on this VM.
+        final long resultBytes = input.length + 2L * text.length();
+        assertTrue(used < 2 * resultBytes + 2_000_000L, () -> "Allocated " + used + " bytes for " + resultBytes + " bytes of results");
+    }
+
+    @Test
+    public void invalidBufferSizeCannotTruncateAnExistingFile() throws IOException {
+        final byte[] before = Files.readAllBytes(tempFile.toPath());
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.newBufferedOutputStream(tempFile, Integer.MAX_VALUE));
+        assertArrayEquals(before, Files.readAllBytes(tempFile.toPath()));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.newBufferedInputStream(tempFile, Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void growingBuffersRespectExactLimitsAndLeaveTheNextElementUnread() throws IOException {
+        final String text = "abc\u20ac".repeat(20000);
+        final String content = text + "!";
+        final byte[] encoded = text.getBytes(UTF_8);
+        final ByteArrayInputStream bytes = new ByteArrayInputStream(content.getBytes(UTF_8));
+        assertArrayEquals(encoded, IOUtil.readBytes(bytes, 0, encoded.length));
+        assertEquals('!', bytes.read());
+
+        final StringReader chars = new StringReader(content);
+        assertArrayEquals(text.toCharArray(), IOUtil.readChars(chars, 0, text.length()));
+        assertEquals('!', chars.read());
+        assertEquals(content, IOUtil.readAllToString(new StringReader(content)));
+        final StringReader bounded = new StringReader(content);
+        assertEquals(text, IOUtil.readToString(bounded, 0, text.length()));
+        assertEquals('!', bounded.read());
+    }
+
+    @Test
+    public void byteArraySlicesKeepTheirBoundsAndMarksAndYieldIndependentCopies() throws IOException {
+        final int size = Objectory.BUFFER_SIZE * 3 + 7;
+        final byte[] data = new byte[size + 10];
+        new java.util.Random(4987).nextBytes(data);
+        final ByteArrayInputStream bytes = new ByteArrayInputStream(data, 4, size);
+        bytes.mark(size);
+
+        assertArrayEquals(java.util.Arrays.copyOfRange(data, 7, size + 1), IOUtil.readBytes(bytes, 3, size - 6));
+        assertEquals(data[size + 1] & 0xff, bytes.read());
+        assertEquals(2, IOUtil.skip(bytes, Long.MAX_VALUE));
+        assertEquals(-1, bytes.read());
+
+        bytes.reset();
+        final byte[] copy = IOUtil.readAllBytes(bytes);
+        assertArrayEquals(java.util.Arrays.copyOfRange(data, 4, size + 4), copy);
+        data[4]++;
+        assertNotEquals(data[4], copy[0]);
+        bytes.reset();
+        assertEquals(new String(data, 4, size, UTF_8), IOUtil.readAllToString(bytes, UTF_8));
+        assertEquals(0, bytes.available());
+    }
+
+    @Test
+    public void byteArraySubclassesStillUseTheirBulkReadImplementation() {
+        final ByteArrayInputStream input = new ByteArrayInputStream("abcdef".getBytes(UTF_8)) {
+            @Override
+            public int available() {
+                throw new AssertionError("Remaining length is unknown");
+            }
+
+            @Override
+            public long skip(final long n) {
+                throw new AssertionError("Cannot seek");
+            }
+
+            @Override
+            public int read(final byte[] b, final int offset, final int length) {
+                return super.read(b, offset, Math.min(1, length));
+            }
+        };
+
+        assertArrayEquals("cd".getBytes(UTF_8), IOUtil.readBytes(input, 2, 2));
+        assertEquals("ef", IOUtil.readAllToString(input));
+    }
 
     // read
 

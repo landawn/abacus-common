@@ -50,13 +50,15 @@ public class ParsingException extends RuntimeException {
     @Serial
     private static final long serialVersionUID = 7678894353902496315L;
 
+    private static final int NO_TOKEN = -2;
+
     /**
      * The token, position, or error code where the parse failure occurred.
      * Defaults to {@code -2} when not specified by the caller.
      *
      * @serial
      */
-    private int errorToken = -2; //NOSONAR
+    private final int errorToken;
 
     /**
      * Constructs a new {@code ParsingException} with no detail message.
@@ -69,7 +71,7 @@ public class ParsingException extends RuntimeException {
      *
      */
     public ParsingException() {
-        super();
+        this(null, NO_TOKEN);
     }
 
     /**
@@ -85,7 +87,7 @@ public class ParsingException extends RuntimeException {
      *                by the {@link #getMessage()} method.
      */
     public ParsingException(final String message) {
-        super(message);
+        this(message, NO_TOKEN);
     }
 
     /**
@@ -160,7 +162,7 @@ public class ParsingException extends RuntimeException {
      *              (A {@code null} value is permitted, and indicates that the cause is nonexistent or unknown.)
      */
     public ParsingException(final String message, final Throwable cause) {
-        super(message, cause);
+        this(message, NO_TOKEN, cause);
     }
 
     /**
@@ -173,11 +175,8 @@ public class ParsingException extends RuntimeException {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try {
-     *     // parsing operation
-     * } catch (IOException e) {
-     *     throw new ParsingException(e);
-     * }
+     * var cause = new java.io.EOFException("Missing closing brace");
+     * throw new ParsingException(cause);
      * }</pre>
      *
      * @param cause the cause (which is saved for later retrieval by the {@link #getCause()} method).
@@ -185,6 +184,7 @@ public class ParsingException extends RuntimeException {
      */
     public ParsingException(final Throwable cause) {
         super(cause);
+        errorToken = NO_TOKEN;
     }
 
     /**

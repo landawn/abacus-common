@@ -1,10 +1,12 @@
 package com.landawn.abacus.util.stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -14,8 +16,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -33,6 +37,593 @@ import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.LongIterator;
 
 public class ParallelPrimitiveBufferTest extends TestBase {
+    private static Stream<Integer> mappedInput(final int kind, final Executor executor) {
+        final Integer[] values = { 42, null, 0, 1, -1, 42 };
+        final Stream<Integer> input = kind == 2 ? Stream.of(Arrays.asList(values).subList(1, 5).iterator()) : Stream.of(values, 1, 5);
+        return input.parallel(new BaseStream.ParallelSettings(3, kind == 0 ? BaseStream.SplitStrategy.ARRAY : BaseStream.SplitStrategy.ITERATOR, executor));
+    }
+
+    @Test
+    @Timeout(15)
+    public void testObjectToPrimitiveMappingPreservesBitsAndInlineOrder() {
+        for (int kind = 0; kind < 3; kind++) {
+            assertArrayEquals(new byte[] { Byte.MIN_VALUE, 0, 1, -1 },
+                    mappedInput(kind, Runnable::run).mapToByte(x -> x == null ? Byte.MIN_VALUE : x.byteValue()).toArray());
+            assertArrayEquals(new char[] { 'x', 0, 1, Character.MAX_VALUE },
+                    mappedInput(kind, Runnable::run).mapToChar(x -> x == null ? 'x' : (char) (int) x).toArray());
+            assertArrayEquals(new short[] { Short.MIN_VALUE, 0, 1, -1 },
+                    mappedInput(kind, Runnable::run).mapToShort(x -> x == null ? Short.MIN_VALUE : x.shortValue()).toArray());
+            assertArrayEquals(new int[] { Integer.MIN_VALUE, 0, 1, -1 },
+                    mappedInput(kind, Runnable::run).mapToInt(x -> x == null ? Integer.MIN_VALUE : x).toArray());
+
+            final List<Integer> visited = new ArrayList<>();
+            assertArrayEquals(new long[] { Long.MIN_VALUE, 0, 1, -1 }, mappedInput(kind, Runnable::run).mapToLong(x -> {
+                visited.add(x);
+                return x == null ? Long.MIN_VALUE : x;
+            }).toArray());
+            assertEquals(Arrays.asList(null, 0, 1, -1), visited);
+
+            final int[] floatBits = { 0x7fc01234, 0, 0x80000000, 0xffc05678 };
+            final long[] doubleBits = { 0x7ff8000000001234L, 0, 0x8000000000000000L, 0xfff8000000005678L };
+            final float[] floats = mappedInput(kind, Runnable::run).mapToFloat(x -> Float.intBitsToFloat(floatBits[x == null ? 0 : x < 0 ? 3 : x + 1]))
+                    .toArray();
+            final double[] doubles = mappedInput(kind, Runnable::run).mapToDouble(x -> Double.longBitsToDouble(doubleBits[x == null ? 0 : x < 0 ? 3 : x + 1]))
+                    .toArray();
+            assertEquals(4, floats.length);
+            assertEquals(4, doubles.length);
+            for (int i = 0; i < 4; i++) {
+                assertEquals(floatBits[i], Float.floatToRawIntBits(floats[i]));
+                assertEquals(doubleBits[i], Double.doubleToRawLongBits(doubles[i]));
+            }
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testFlatMappedWorkersPreserveBitsAndSkipNullChildren() {
+        for (int kind = 0; kind < 3; kind++) {
+            assertArrayEquals(new byte[] { 0, 1, -1 },
+                    mappedInput(kind, Runnable::run).flatMapToByte(x -> x == null ? null : ByteStream.of(x.byteValue())).toArray());
+            assertArrayEquals(new char[] { 0, 1, Character.MAX_VALUE },
+                    mappedInput(kind, Runnable::run).flatMapToChar(x -> x == null ? null : CharStream.of((char) (int) x)).toArray());
+            assertArrayEquals(new short[] { 0, 1, -1 },
+                    mappedInput(kind, Runnable::run).flatMapToShort(x -> x == null ? null : ShortStream.of(x.shortValue())).toArray());
+            assertArrayEquals(new int[] { 0, 1, -1 }, mappedInput(kind, Runnable::run).flatMapToInt(x -> x == null ? null : IntStream.of(x)).toArray());
+            assertArrayEquals(new long[] { 0, 1, -1 }, mappedInput(kind, Runnable::run).flatMapToLong(x -> x == null ? null : LongStream.of(x)).toArray());
+
+            final float[] floats = mappedInput(kind, Runnable::run).flatMapToFloat(x -> {
+                if (x == null || x == 0) {
+                    return x == null ? null : FloatStream.empty();
+                }
+                return FloatStream.of(Float.intBitsToFloat(0x7fc01234), -0.0f);
+            }).toArray();
+            final double[] doubles = mappedInput(kind, Runnable::run).flatMapToDouble(x -> {
+                if (x == null || x == 0) {
+                    return x == null ? null : DoubleStream.empty();
+                }
+                return DoubleStream.of(Double.longBitsToDouble(0xfff8000000005678L), -0.0);
+            }).toArray();
+            assertEquals(4, floats.length);
+            assertEquals(4, doubles.length);
+            for (int i = 0; i < floats.length; i += 2) {
+                assertEquals(0x7fc01234, Float.floatToRawIntBits(floats[i]));
+                assertEquals(0x80000000, Float.floatToRawIntBits(floats[i + 1]));
+                assertEquals(0xfff8000000005678L, Double.doubleToRawLongBits(doubles[i]));
+                assertEquals(0x8000000000000000L, Double.doubleToRawLongBits(doubles[i + 1]));
+            }
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testFlatMappedWorkerKeepsIterationFailureAndChildFirstCleanup() {
+        for (int kind = 0; kind < 3; kind++) {
+            for (final boolean failProbe : new boolean[] { true, false }) {
+                final RuntimeException read = new IllegalStateException("read");
+                final RuntimeException child = new IllegalArgumentException("child");
+                final RuntimeException outer = new IllegalArgumentException("outer");
+                final var order = new ArrayList<String>();
+                final IntStream mapped = mappedInput(kind, Runnable::run).onClose(() -> {
+                    order.add("outer");
+                    throw outer;
+                }).flatMapToInt(x -> {
+                    order.add("mapper");
+                    return IntStream.of(1).filter(v -> {
+                        if (failProbe) {
+                            throw read;
+                        }
+                        return true;
+                    }).map(v -> {
+                        throw read;
+                    }).onClose(() -> {
+                        order.add("child");
+                        throw child;
+                    });
+                });
+                assertSame(read, assertThrows(IllegalStateException.class, mapped::toArray));
+                assertArrayEquals(new Throwable[] { child, outer }, read.getSuppressed());
+                assertEquals(List.of("mapper", "child", "outer"), order);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testWorkerClosesChildReturnedAfterPipelineCloseWithoutReadingIt() throws Exception {
+        for (int kind = 0; kind < 3; kind++) {
+            final CountDownLatch insideMapper = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicInteger mappings = new AtomicInteger();
+            final AtomicInteger reads = new AtomicInteger();
+            final AtomicInteger children = new AtomicInteger();
+            final AtomicInteger outer = new AtomicInteger();
+            final ExecutorService pool = Executors.newSingleThreadExecutor();
+
+            try (IntStream mapped = mappedInput(kind, pool::execute).onClose(outer::incrementAndGet).flatMapToInt(x -> {
+                mappings.incrementAndGet();
+                insideMapper.countDown();
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Pipeline close waited for the mapper");
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return IntStream.of(1).onEach(v -> reads.incrementAndGet()).onClose(children::incrementAndGet);
+            })) {
+                final FutureTask<Boolean> read = new FutureTask<>(mapped.iteratorEx()::hasNext);
+                Thread.ofPlatform().daemon(true).start(read);
+                assertTrue(insideMapper.await(5, TimeUnit.SECONDS));
+                mapped.close();
+                assertEquals(1, outer.get());
+                release.countDown();
+                assertFalse(read.get(5, TimeUnit.SECONDS));
+                pool.shutdown();
+                assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+                assertEquals(1, mappings.get());
+                assertEquals(0, reads.get());
+                assertEquals(1, children.get());
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testFlatMappedWorkerStopsOnReentrantCloseAndRejectsResultViews() {
+        for (int kind = 0; kind < 3; kind++) {
+            final var result = new AtomicReference<IntStream>();
+            final var order = new ArrayList<String>();
+            result.set(mappedInput(kind, Runnable::run).onClose(() -> order.add("outer")).flatMapToInt(x -> {
+                order.add("mapper");
+                return IntStream.of(1).onClose(() -> {
+                    order.add("child");
+                    result.get().close();
+                });
+            }));
+            assertArrayEquals(new int[] { 1 }, result.get().toArray());
+            assertEquals(List.of("mapper", "child", "outer"), order);
+
+            result.set(mappedInput(kind, Runnable::run).flatMapToInt(x -> result.get().sequential()));
+            final var self = assertThrows(IllegalStateException.class, result.get()::toArray);
+            assertTrue(self.getMessage().contains("into itself"));
+        }
+    }
+
+    private static BaseStream.ParallelSettings flatMapSettings(final int kind, final Executor executor) {
+        return new BaseStream.ParallelSettings(2, kind == 0 ? BaseStream.SplitStrategy.ARRAY : BaseStream.SplitStrategy.ITERATOR, executor);
+    }
+
+    private static IntStream flatMapInput(final int kind, final Executor executor) {
+        final int[] values = { 0, 1, 2, 3, 4, 5 };
+        final IntStream source = kind == 2 ? IntStream.of(IntIteratorEx.of(values, 1, 5)) : IntStream.of(values, 1, 5);
+        return source.parallel(flatMapSettings(kind, executor));
+    }
+
+    private static void awaitWorker(final CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(5, TimeUnit.SECONDS), "Timed out waiting for the other flatMap worker");
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    // Block a failing child's cleanup until the competing worker returns. The second mapper
+    // has already started, so the race tests new claims without depending on CPU scheduling.
+    private static final class ChildOpenRace implements Executor, AutoCloseable {
+        private final RuntimeException openFailure = new IllegalStateException("opening child");
+        private final RuntimeException closeFailure = new IllegalArgumentException("closing child");
+        private final CountDownLatch siblingMapping = new CountDownLatch(1);
+        private final CountDownLatch closing = new CountDownLatch(1);
+        private final CountDownLatch firstExit = new CountDownLatch(1);
+        private final AtomicInteger otherCalls = new AtomicInteger();
+        private final ExecutorService pool = Executors.newFixedThreadPool(2);
+
+        @Override
+        public void execute(final Runnable task) {
+            pool.execute(() -> {
+                try {
+                    task.run();
+                } finally {
+                    firstExit.countDown();
+                }
+            });
+        }
+
+        @Override
+        public void close() {
+            pool.shutdownNow();
+        }
+
+        private void awaitCleanup() {
+            otherCalls.incrementAndGet();
+            siblingMapping.countDown();
+            awaitWorker(closing);
+        }
+
+        private void failClose() {
+            closing.countDown();
+            awaitWorker(firstExit);
+            throw closeFailure;
+        }
+
+        private IntStream intChild(final int x) {
+            if (x != 1) {
+                awaitCleanup();
+                return null;
+            }
+            return new IteratorIntStream(IntIteratorEx.EMPTY) {
+                @Override
+                IntIteratorEx iteratorEx() {
+                    awaitWorker(siblingMapping);
+                    throw openFailure;
+                }
+
+                @Override
+                public void close() {
+                    failClose();
+                }
+            };
+        }
+
+        private Stream<Integer> objectChild(final int x) {
+            if (x != 1) {
+                awaitCleanup();
+                return null;
+            }
+            return new IteratorStream<Integer>(ObjIteratorEx.empty()) {
+                @Override
+                ObjIteratorEx<Integer> iteratorEx() {
+                    awaitWorker(siblingMapping);
+                    throw openFailure;
+                }
+
+                @Override
+                public void close() {
+                    failClose();
+                }
+            };
+        }
+
+        private void verify(final Runnable terminal) {
+            assertSame(openFailure, assertThrows(IllegalStateException.class, terminal::run));
+            assertArrayEquals(new Throwable[] { closeFailure }, openFailure.getSuppressed());
+            assertEquals(1, otherCalls.get(), "A failed open must stop new source claims before a potentially blocking close");
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testFailedChildOpenStopsOtherWorkersBeforeCleanup() {
+        for (int kind = 0; kind < 3; kind++) {
+            try (var race = new ChildOpenRace()) {
+                race.verify(flatMapInput(kind, race).flatMap(race::intChild)::toArray);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testFailedObjectChildOpenStopsOtherWorkersBeforeCleanup() {
+        for (int kind = 0; kind < 3; kind++) {
+            try (var race = new ChildOpenRace()) {
+                race.verify(flatMapInput(kind, race).flatMapToObj(race::objectChild)::toArray);
+            }
+            try (var race = new ChildOpenRace()) {
+                final Stream<Integer> source = kind == 2 ? Stream.of(List.of(1, 2, 3, 4).iterator()) : Stream.of(1, 2, 3, 4);
+                race.verify(source.parallel(flatMapSettings(kind, race)).flatMap(race::objectChild)::toArray);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testObjectFlatMapSupportsCovariantChildrenAndNullElements() {
+        for (int kind = 0; kind < 3; kind++) {
+            final var order = new ArrayList<String>();
+            final Stream<Number> values = flatMapInput(kind, Runnable::run).onClose(() -> order.add("upstream")).flatMapToObj(x -> switch (x) {
+                case 1 -> Stream.of(1L, null).onClose(() -> order.add("first"));
+                case 2 -> null;
+                case 3 -> Stream.<Integer> empty().onClose(() -> order.add("empty"));
+                default -> Stream.just(2.5).onClose(() -> order.add("last"));
+            });
+            assertEquals(Arrays.asList(1L, null, 2.5), values.toList());
+            assertEquals(List.of("first", "empty", "last", "upstream"), order);
+
+            order.clear();
+            final List<Integer> prefix = mappedInput(kind, Runnable::run).onClose(() -> order.add("upstream")).flatMap(x -> {
+                order.add("mapper " + x);
+                return Stream.of(x, 2).onClose(() -> order.add("child"));
+            }).limit(1).toList();
+            assertEquals(Arrays.asList((Integer) null), prefix);
+            assertEquals(List.of("mapper null", "child", "upstream"), order);
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testObjectFlatMapChildFailureRetainsCleanupOrder() {
+        for (int kind = 0; kind < 3; kind++) {
+            for (final boolean failProbe : new boolean[] { true, false }) {
+                final RuntimeException read = new IllegalStateException("read");
+                final RuntimeException child = new IllegalArgumentException("child");
+                final RuntimeException outer = new IllegalArgumentException("outer");
+                final Stream<String> mapped = flatMapInput(kind, Runnable::run).onClose(() -> {
+                    throw outer;
+                }).flatMapToObj(x -> Stream.just("test").filter(s -> {
+                    if (failProbe) {
+                        throw read;
+                    }
+                    return true;
+                }).<String> map(s -> {
+                    throw read;
+                }).onClose(() -> {
+                    throw child;
+                }));
+                assertSame(read, assertThrows(IllegalStateException.class, mapped::toList));
+                assertArrayEquals(new Throwable[] { child, outer }, read.getSuppressed());
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testObjectFlatMapReleasesChildReturnedAfterClose() throws Exception {
+        for (int kind = 0; kind < 3; kind++) {
+            final CountDownLatch insideMapper = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicInteger mappings = new AtomicInteger();
+            final AtomicInteger reads = new AtomicInteger();
+            final AtomicInteger children = new AtomicInteger();
+            final ExecutorService pool = Executors.newSingleThreadExecutor();
+
+            try (Stream<Integer> mapped = flatMapInput(kind, pool::execute).flatMapToObj(x -> {
+                mappings.incrementAndGet();
+                insideMapper.countDown();
+                awaitWorker(release);
+                return Stream.just(x).onEach(v -> reads.incrementAndGet()).onClose(children::incrementAndGet);
+            })) {
+                final FutureTask<Boolean> read = new FutureTask<>(mapped.iteratorEx()::hasNext);
+                Thread.ofPlatform().daemon(true).start(read);
+                assertTrue(insideMapper.await(5, TimeUnit.SECONDS));
+                mapped.close();
+                release.countDown();
+                assertFalse(read.get(5, TimeUnit.SECONDS));
+                pool.shutdown();
+                assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+                assertEquals(1, mappings.get());
+                assertEquals(0, reads.get());
+                assertEquals(1, children.get());
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testPrimitiveFlatMapBoundaryValuesAndEmptyChildren() {
+        for (int kind = 0; kind < 3; kind++) {
+            final byte[] bytes = flatMapInput(kind, Runnable::run).flatMapToByte(x -> x % 2 == 0 ? null : ByteStream.of(Byte.MIN_VALUE, Byte.MAX_VALUE))
+                    .toArray();
+            assertArrayEquals(new byte[] { Byte.MIN_VALUE, Byte.MAX_VALUE, Byte.MIN_VALUE, Byte.MAX_VALUE }, bytes);
+            final char[] chars = flatMapInput(kind, Runnable::run).flatMapToChar(x -> x == 3 ? CharStream.of(Character.MAX_VALUE, '\0') : CharStream.empty())
+                    .toArray();
+            assertArrayEquals(new char[] { Character.MAX_VALUE, '\0' }, chars);
+            final short[] shorts = flatMapInput(kind, Runnable::run).flatMapToShort(x -> x == 1 ? ShortStream.of(Short.MIN_VALUE, Short.MAX_VALUE) : null)
+                    .toArray();
+            assertArrayEquals(new short[] { Short.MIN_VALUE, Short.MAX_VALUE }, shorts);
+            final long[] longs = flatMapInput(kind, Runnable::run).flatMapToLong(x -> x == 4 ? LongStream.of(Long.MIN_VALUE, Long.MAX_VALUE) : null).toArray();
+            assertArrayEquals(new long[] { Long.MIN_VALUE, Long.MAX_VALUE }, longs);
+
+            final int[] ints = flatMapInput(kind, Runnable::run).flatMap(x -> x < 3 ? IntStream.empty() : IntStream.of(x, -x)).toArray();
+            assertArrayEquals(new int[] { 3, -3, 4, -4 }, ints);
+
+            final float[] fs = { Float.intBitsToFloat(0xffc00023), -0.0f };
+            final double[] ds = { Double.longBitsToDouble(0x7ff800000000789aL), -0.0 };
+            final FloatStream floatInput = kind == 2 ? FloatStream.of(FloatIteratorEx.of(fs)) : FloatStream.of(fs);
+            final DoubleStream doubleInput = kind == 2 ? DoubleStream.of(DoubleIteratorEx.of(ds)) : DoubleStream.of(ds);
+            final float[] floats = floatInput.parallel(flatMapSettings(kind, Runnable::run)).flatMap(x -> FloatStream.of(x)).toArray();
+            final double[] doubles = doubleInput.parallel(flatMapSettings(kind, Runnable::run)).flatMap(x -> DoubleStream.of(x)).toArray();
+            assertEquals(fs.length, floats.length);
+            assertEquals(ds.length, doubles.length);
+            for (int i = 0; i < fs.length; i++) {
+                assertEquals(Float.floatToRawIntBits(fs[i]), Float.floatToRawIntBits(floats[i]));
+                assertEquals(Double.doubleToRawLongBits(ds[i]), Double.doubleToRawLongBits(doubles[i]));
+            }
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testPrimitiveFlatMapShortCircuitAndFailedChildRead() {
+        for (int kind = 0; kind < 3; kind++) {
+            final var order = new ArrayList<String>();
+            final long[] values = flatMapInput(kind, Runnable::run).onClose(() -> order.add("upstream")).flatMapToLong(x -> {
+                order.add("map " + x);
+                return LongStream.of(x, -x).onClose(() -> order.add("child " + x));
+            }).limit(1).toArray();
+            assertArrayEquals(new long[] { 1 }, values);
+            assertEquals(List.of("map 1", "child 1", "upstream"), order);
+
+            final IllegalStateException read = new IllegalStateException("read");
+            final IllegalArgumentException cleanup = new IllegalArgumentException("close");
+            final DoubleStream stream = flatMapInput(kind, Runnable::run).flatMapToDouble(x -> DoubleStream.of(1).map(v -> {
+                throw read;
+            }).onClose(() -> {
+                throw cleanup;
+            }));
+            assertSame(read, assertThrows(IllegalStateException.class, stream::toArray));
+            assertArrayEquals(new Throwable[] { cleanup }, read.getSuppressed());
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testSubmittingExecutorCannotReadThePendingPrimitiveResult() throws InterruptedException {
+        final ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            for (final boolean inline : new boolean[] { true, false }) {
+                final AtomicReference<IntIteratorEx> current = new AtomicReference<>();
+                final AtomicInteger submissions = new AtomicInteger();
+                final AtomicInteger closes = new AtomicInteger();
+                final Executor executor = task -> {
+                    // A recursive read here would wait for the very task this callback must start.
+                    assertThrows(IllegalStateException.class, current.get()::hasNext);
+                    if (inline) {
+                        task.run();
+                    } else {
+                        worker.execute(task);
+                    }
+
+                    // A submitted worker may already have supplied the first value.
+                    assertThrows(IllegalStateException.class, current.get()::nextInt);
+                    submissions.incrementAndGet();
+                };
+
+                try (IntStream stream = IntStream.of(1, 2, 3, 4).parallel(2, executor).map(n -> n + 1).onClose(closes::incrementAndGet)) {
+                    final IntIteratorEx cursor = stream.iteratorEx();
+                    current.set(cursor);
+                    final int[] values = cursor.toArray();
+                    Arrays.sort(values);
+                    assertArrayEquals(new int[] { 2, 3, 4, 5 }, values);
+                    assertFalse(cursor.hasNext());
+                }
+
+                assertEquals(2, submissions.get());
+                assertEquals(1, closes.get());
+            }
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testInlineMapperCannotReplaceThePendingPrimitiveValue() {
+        for (int kind = 0; kind < 3; kind++) {
+            final AtomicReference<LongIteratorEx> current = new AtomicReference<>();
+            final AtomicInteger calls = new AtomicInteger();
+            final AtomicInteger closes = new AtomicInteger();
+            try (LongStream stream = mappedInput(kind, Runnable::run).onClose(closes::incrementAndGet).mapToLong(n -> {
+                calls.incrementAndGet();
+                assertThrows(IllegalStateException.class, current.get()::hasNext);
+                assertThrows(IllegalStateException.class, current.get()::nextLong);
+                return n == null ? -2 : n;
+            })) {
+                final LongIteratorEx cursor = stream.iteratorEx();
+                current.set(cursor);
+                assertTrue(cursor.hasNext());
+                assertTrue(cursor.hasNext());
+                assertEquals(-2, cursor.nextLong());
+                assertArrayEquals(new long[] { 0, 1, -1 }, cursor.toArray());
+                assertFalse(cursor.hasNext());
+            }
+            assertEquals(4, calls.get());
+            assertEquals(1, closes.get());
+        }
+    }
+
+    @Test
+    @Timeout(15)
+    public void testUncaughtRecursiveReadReleasesThePrimitiveBuffer() {
+        final AtomicReference<IntIteratorEx> current = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
+        final AtomicInteger closes = new AtomicInteger();
+        try (IntStream stream = IntStream.of(1, 2, 3, 4).onClose(closes::incrementAndGet).parallel(2, Runnable::run).map(n -> {
+            if (calls.incrementAndGet() == 1) {
+                current.get().hasNext();
+            }
+            return n;
+        })) {
+            final IntIteratorEx cursor = stream.iteratorEx();
+            current.set(cursor);
+            assertThrows(IllegalStateException.class, cursor::hasNext);
+            assertFalse(cursor.hasNext());
+            assertFalse(cursor.hasNext());
+        }
+
+        assertEquals(1, calls.get());
+        assertEquals(1, closes.get());
+    }
+
+    @Test
+    @Timeout(15)
+    public void testMappedFailureAndInlineLimitStopAtTheClaimedElement() {
+        for (int kind = 0; kind < 3; kind++) {
+            final var calls = new ArrayList<Integer>();
+            final AtomicInteger closed = new AtomicInteger();
+            final RuntimeException failure = new IllegalStateException("mapper");
+            final IntStream mapped = mappedInput(kind, Runnable::run).onClose(closed::incrementAndGet).mapToInt(x -> {
+                calls.add(x);
+                if (x != null) {
+                    throw failure;
+                }
+                return 1;
+            });
+            assertTrue(calls.isEmpty());
+            assertSame(failure, assertThrows(IllegalStateException.class, mapped::toArray));
+            assertEquals(Arrays.asList(null, 0), calls);
+            assertEquals(1, closed.get());
+
+            calls.clear();
+            assertEquals(1, mappedInput(kind, Runnable::run).onClose(closed::incrementAndGet).mapToLong(x -> {
+                calls.add(x);
+                return 1;
+            }).limit(1).sum());
+            assertEquals(Arrays.asList((Integer) null), calls);
+            assertEquals(2, closed.get());
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testClosingMappedStreamBeforeWorkersStartWakesReader() throws Exception {
+        for (int kind = 0; kind < 3; kind++) {
+            final var tasks = new ArrayList<Runnable>();
+            final CountDownLatch submitted = new CountDownLatch(kind == 0 ? 2 : 3);
+            final AtomicInteger called = new AtomicInteger();
+            final AtomicInteger closed = new AtomicInteger();
+            try (DoubleStream mapped = mappedInput(kind, task -> {
+                tasks.add(task);
+                submitted.countDown();
+            }).onClose(closed::incrementAndGet).mapToDouble(x -> called.incrementAndGet())) {
+                final FutureTask<Boolean> read = new FutureTask<>(mapped.iteratorEx()::hasNext);
+                Thread.ofPlatform().daemon(true).start(read);
+                assertTrue(submitted.await(5, TimeUnit.SECONDS));
+                mapped.close();
+                assertFalse(read.get(5, TimeUnit.SECONDS));
+                tasks.forEach(Runnable::run);
+                assertEquals(0, called.get());
+                assertEquals(1, closed.get());
+            }
+        }
+    }
 
     /**
      * With {@code cancelUncompletedThreads}, {@code close()} interrupts a worker that is still inside its source's

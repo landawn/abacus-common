@@ -85,8 +85,8 @@ public class AsciiStreamCharsetTest extends TestBase {
         assertEquals(expected == null ? "null" : expected, writer.toString());
         BufferedJsonWriter json = Objectory.createBufferedJsonWriter();
         try {
-            type.serializeTo(json, stream(bytes), Utils.jsc);
-            assertEquals(Utils.jsonParser.serialize(Collections.singletonList(expected), Utils.jsc), "[" + json + "]");
+            type.serializeTo(json, stream(bytes), Utils.Json.CONFIG);
+            assertEquals(Utils.Json.PARSER.serialize(Collections.singletonList(expected), Utils.Json.CONFIG), "[" + json + "]");
         } finally {
             Objectory.recycle(json);
         }

@@ -70,8 +70,11 @@ public class TimestampType extends AbstractDateType<Timestamp> {
      * <p>
      * Conversion rules:
      * <ul>
-     *   <li>If obj is a Number, creates a Timestamp using the long value as milliseconds since epoch</li>
+     *   <li>{@link Number} supplies epoch milliseconds, truncated toward zero.</li>
      *   <li>If obj is already a Timestamp, returns a copy preserving its nanosecond precision</li>
+     *   <li>Instant, OffsetDateTime and ZonedDateTime inputs preserve nanoseconds within the JDBC timestamp range</li>
+     *   <li>{@link java.time.LocalDateTime} preserves nanoseconds under JDBC local calendar rules in
+     *       the default time zone. A {@link java.time.LocalDate} represents local midnight.</li>
      *   <li>If obj is another java.util.Date, creates a Timestamp from the date's time value</li>
      *   <li>If obj is a java.util.Calendar, creates a Timestamp from {@link java.util.Calendar#getTimeInMillis()}</li>
      *   <li>If obj is {@code null}, returns null</li>
@@ -89,36 +92,36 @@ public class TimestampType extends AbstractDateType<Timestamp> {
      * @param obj the object to convert to Timestamp
      * @return a Timestamp representation of the object, or {@code null} if {@code obj} is {@code null}
      *         or is a value whose string form {@link #valueOf(String)} maps to {@code null}
-     * @throws IllegalArgumentException if the non-null value is not a supported date/time representation, or a non-lenient calendar contains invalid fields.
+     * @throws IllegalArgumentException if the value is unsupported or non-finite, the JDBC whole-second base or final millisecond value overflows,
+     *         or a non-lenient calendar contains invalid fields.
      */
     @Override
     public Timestamp valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number) {
-            return new Timestamp(((Number) obj).longValue());
+        if (obj instanceof Number num) {
+            return Utils.toTimestamp(epochMillis(num));
         } else if (obj instanceof Timestamp ts) {
-            final Timestamp result = new Timestamp(ts.getTime());
+            final Timestamp result = Utils.toTimestamp(ts.getTime());
             result.setNanos(ts.getNanos());
             return result;
         } else if (obj instanceof java.util.Date) {
-            return new Timestamp(((java.util.Date) obj).getTime());
+            return Utils.toTimestamp(((java.util.Date) obj).getTime());
         } else if (obj instanceof java.util.Calendar cal) {
             // Fix (review 2026-11-26): use the calendar's instant directly, as JUDateType does. The string round trip
             // failed with IllegalArgumentException for a calendar outside the years 0001-9999.
-            return new Timestamp(cal.getTimeInMillis());
+            return Utils.toTimestamp(cal.getTimeInMillis());
         } else if (obj instanceof java.time.Instant instant) {
-            final Timestamp result = new Timestamp(Utils.toEpochMilli(instant, obj));
-            result.setNanos(instant.getNano());
-            return result;
+            return Utils.toTimestamp(instant);
         } else if (obj instanceof java.time.OffsetDateTime odt) {
-            final java.time.Instant instant = odt.toInstant();
-            final Timestamp result = new Timestamp(Utils.toEpochMilli(instant, obj));
-            result.setNanos(instant.getNano());
-            return result;
+            return Utils.toTimestamp(odt.toInstant());
         } else if (obj instanceof java.time.ZonedDateTime zdt) {
-            final java.time.Instant instant = zdt.toInstant();
-            final Timestamp result = new Timestamp(Utils.toEpochMilli(instant, obj));
-            result.setNanos(instant.getNano());
-            return result;
+            return Utils.toTimestamp(zdt.toInstant());
+        } else if (obj instanceof java.time.LocalDateTime || obj instanceof java.time.LocalDate) {
+            try {
+                final java.time.LocalDateTime local = obj instanceof java.time.LocalDateTime dt ? dt : ((java.time.LocalDate) obj).atStartOfDay();
+                return Utils.toTimestamp(local);
+            } catch (final ArithmeticException e) {
+                throw new IllegalArgumentException("Local value is outside the JDBC timestamp range: " + obj, e);
+            }
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));
@@ -131,7 +134,7 @@ public class TimestampType extends AbstractDateType<Timestamp> {
      * <ul>
      *   <li>If str is {@code null}, empty, or the literal {@code "null"}, returns {@code null}</li>
      *   <li>If str represents the system-time marker {@code "SYS_TIME"} (case-insensitive, also accepted as {@code "sysTime"}), returns the current timestamp</li>
-     *   <li>If str is purely numeric (more than 4 characters, optional sign and ASCII digits), parses it as epoch milliseconds via {@link Dates#createTimestamp(long)}</li>
+     *   <li>If str is purely numeric (more than 4 characters, optional sign and ASCII digits), parses it as epoch milliseconds within the JDBC timestamp range</li>
      *   <li>Otherwise, parses the string via {@link Dates#parseToTimestamp(String)} using auto-detected date/time formats</li>
      * </ul>
      *
@@ -147,7 +150,7 @@ public class TimestampType extends AbstractDateType<Timestamp> {
      * timestamps whose nanoseconds are not millisecond-aligned are truncated when converted through
      * {@code stringOf}; a {@link Timestamp#toString()} representation with up to nine fractional digits is also
      * accepted and preserves the supplied nanosecond precision. Purely numeric input (possible epoch
-     * milliseconds) is converted via {@code Dates.createTimestamp(long)}.</p>
+     * milliseconds) requires both the whole-second base and the final millisecond value to fit in a {@code long}.</p>
      *
      * @param str the string to parse
      * @return a Timestamp parsed from the string, or {@code null} if {@code str} is {@code null}, empty, or the literal {@code "null"}
@@ -169,7 +172,7 @@ public class TimestampType extends AbstractDateType<Timestamp> {
 
         if (isPossibleMillis(str)) {
             try {
-                return Dates.createTimestamp(Long.parseLong(str));
+                return Utils.toTimestamp(Long.parseLong(str));
             } catch (final NumberFormatException e) {
                 // not a pure long after all; fall through to formatted parsing
             }
@@ -197,22 +200,7 @@ public class TimestampType extends AbstractDateType<Timestamp> {
     @MayReturnNull
     @Override
     public Timestamp valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Dates.createTimestamp(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseDateTime(cbuf, offset, length, Utils::toTimestamp);
     }
 
     /**

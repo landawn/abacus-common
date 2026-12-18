@@ -46,6 +46,7 @@ public class DeepReview20261130G11Test extends TestBase {
         final AtomicInteger iteratorsOpened = new AtomicInteger();
         final AtomicLong nextCalls = new AtomicLong();
         volatile boolean failOnSize = false;
+        RuntimeException failAfterFirst;
 
         VirtualMap(final long n, final boolean fastCount) {
             this.n = n;
@@ -81,6 +82,10 @@ public class DeepReview20261130G11Test extends TestBase {
                             public Map.Entry<Long, Long> next() {
                                 if (cursor >= n) {
                                     throw new NoSuchElementException();
+                                }
+
+                                if (cursor == 1 && failAfterFirst != null) {
+                                    throw failAfterFirst;
                                 }
 
                                 nextCalls.incrementAndGet();
@@ -155,6 +160,51 @@ public class DeepReview20261130G11Test extends TestBase {
 
         assertEquals(Integer.MAX_VALUE, EntryStream.of(map).count());
         assertEquals(Integer.MAX_VALUE - 1L, EntryStream.of(new VirtualMap(Integer.MAX_VALUE - 1L, true)).count());
+    }
+
+    @Test
+    public void oversizedMapListIsRejectedBeforeAllocationAndClosureFailureIsSuppressed() {
+        final UnsupportedOperationException closeFailure = new UnsupportedOperationException("close");
+
+        for (final long size : new long[] { Integer.MAX_VALUE - 7L, Integer.MAX_VALUE, Integer.MAX_VALUE + 5L }) {
+            final VirtualMap map = new VirtualMap(size, true);
+            final EntryStream<Long, Long> stream = EntryStream.of(map).onClose(() -> {
+                throw closeFailure;
+            });
+            final IllegalStateException failure = assertThrows(IllegalStateException.class, stream::toList);
+            assertTrue(failure.getMessage().contains("MAX_ARRAY_SIZE"));
+            assertEquals(0, map.nextCalls.get());
+            assertEquals(1, failure.getSuppressed().length);
+            assertSame(closeFailure, failure.getSuppressed()[0]);
+        }
+    }
+
+    @Test
+    public void saturatedMapSizeDoesNotForceAHugeHashTableOnTheFirstEntry() {
+        final VirtualMap map = new VirtualMap(Integer.MAX_VALUE + 1L, true);
+        map.failAfterFirst = new UnsupportedOperationException("second entry");
+        final AtomicInteger closed = new AtomicInteger();
+
+        assertSame(map.failAfterFirst, assertThrows(UnsupportedOperationException.class, () -> EntryStream.of(map).onClose(closed::incrementAndGet).toSet()));
+        assertSame(map.failAfterFirst, assertThrows(UnsupportedOperationException.class, () -> EntryStream.of(map).onClose(closed::incrementAndGet).toMap()));
+        assertSame(map.failAfterFirst,
+                assertThrows(UnsupportedOperationException.class, () -> EntryStream.of(map).onClose(closed::incrementAndGet).toMap(Long::sum)));
+        assertSame(map.failAfterFirst,
+                assertThrows(UnsupportedOperationException.class, () -> EntryStream.of(1L, 1L).onClose(closed::incrementAndGet).intersection(map)));
+        assertSame(map.failAfterFirst,
+                assertThrows(UnsupportedOperationException.class, () -> EntryStream.of(1L, 1L).onClose(closed::incrementAndGet).difference(map)));
+        assertEquals(5, closed.get());
+        assertEquals(5, map.nextCalls.get());
+    }
+
+    @Test
+    public void oversizedSnapshotKeepsTheMapReplacementFailure() {
+        final VirtualMap map = new VirtualMap(Integer.MAX_VALUE + 1L, true);
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> Collectors.replaceAll(map, Long::sum));
+        assertTrue(failure.getMessage().contains("MAX_ARRAY_SIZE"));
+        assertEquals(1, map.nextCalls.get());
+        assertEquals(1, failure.getSuppressed().length);
+        assertTrue(failure.getSuppressed()[0] instanceof UnsupportedOperationException);
     }
 
     @Test

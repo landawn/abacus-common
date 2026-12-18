@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -14,10 +15,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BinaryOperator;
 
 import org.junit.jupiter.api.Test;
 
-import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.DoubleIterator;
@@ -28,6 +29,7 @@ import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.ShortIterator;
+import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.function.ByteBiFunction;
 import com.landawn.abacus.util.function.ByteNFunction;
 import com.landawn.abacus.util.function.ByteTriFunction;
@@ -50,8 +52,6 @@ import com.landawn.abacus.util.function.LongTriFunction;
 import com.landawn.abacus.util.function.ShortBiFunction;
 import com.landawn.abacus.util.function.ShortNFunction;
 import com.landawn.abacus.util.function.ShortTriFunction;
-import com.landawn.abacus.util.u.Optional;
-import com.landawn.abacus.util.u;
 
 /** Stream combination contracts. */
 public class StreamCombinationTest extends StreamTestSupport {
@@ -496,6 +496,84 @@ public class StreamCombinationTest extends StreamTestSupport {
     public void testCrossJoin_WithFunction() {
         List<String> result = Stream.of("A", "B").crossJoin(Arrays.asList(1, 2, 3), (str, num) -> str + num).toList();
         assertEquals(Arrays.asList("A1", "A2", "A3", "B1", "B2", "B3"), result);
+    }
+
+    @Test
+    public void collectionCrossJoinReplaysOnlyWhenNeededAndCountsEveryCallback() {
+        final AtomicInteger opens = new AtomicInteger();
+        final AtomicInteger mapped = new AtomicInteger();
+        final Collection<Integer> right = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                opens.incrementAndGet();
+                return Arrays.asList(2, null, 3).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 3;
+            }
+        };
+
+        try (Stream<String> pairs = Stream.of(1, 2, 3).parallel(2).crossJoin(right, (left, value) -> left + "-" + value)) {
+            assertEquals(0, opens.get());
+            assertEquals(List.of("1-2", "1-null", "1-3", "2-2"), pairs.limit(4).toList());
+            assertEquals(2, opens.get());
+        }
+
+        assertEquals(6, Stream.of(List.of(1, 2).iterator()).crossJoin(right, (left, value) -> mapped.incrementAndGet()).count());
+        assertEquals(6, mapped.get());
+        assertEquals(4, opens.get());
+
+        assertEquals(0, Stream.of(1, 2).peek(value -> mapped.incrementAndGet()).crossJoin(List.of()).count());
+        assertEquals(8, mapped.get());
+    }
+
+    @Test
+    public void collectionCrossJoinCanContinueAfterAFailedMapping() {
+        try (Stream<Integer> pairs = Stream.of(2, 3).crossJoin(List.of(0, 1), (left, value) -> left / value)) {
+            final Iterator<Integer> it = pairs.iteratorEx();
+            assertTrue(it.hasNext());
+            assertTrue(it.hasNext());
+            assertThrows(ArithmeticException.class, it::next);
+            assertEquals(2, it.next());
+            assertThrows(ArithmeticException.class, it::next);
+            assertEquals(3, it.next());
+            assertFalse(it.hasNext());
+        }
+    }
+
+    @Test
+    public void aNullGroupMergeRemovesTheKeyAndAllowsANewGroup() {
+        final List<Integer> right = Arrays.asList(null, 1, 3, 4, 6);
+        final Function<Integer, Integer> key = value -> value == null ? 1 : value & 1;
+        final List<Pair<Integer, Integer>> merged = new ArrayList<>();
+        final BinaryOperator<Integer> remove = (previous, next) -> {
+            merged.add(Pair.of(previous, next));
+            return null;
+        };
+
+        assertEquals(List.of(Pair.of(1, 3), Pair.of(2, null), Pair.of(3, 3)), Stream.of(1, 2, 3).groupJoin(right, key, key, remove).toList());
+        assertEquals(List.of(Pair.of(null, 1), Pair.of(4, 6)), merged);
+        merged.clear();
+        assertEquals(Arrays.asList(3, null, 3), Stream.of(1, 2, 3).groupJoin(Stream.of(right), key, key, remove, (left, value) -> value).toList());
+        assertEquals(List.of(Pair.of(null, 1), Pair.of(4, 6)), merged);
+    }
+
+    @Test
+    public void chunkOperatorCanSkipChunksAndAlwaysReturnsASequentialStream() {
+        for (final boolean parallel : List.of(false, true)) {
+            final AtomicInteger calls = new AtomicInteger();
+            final Stream<Integer> input = Stream.of(0, 1, 2, 3, 4);
+            try (Stream<Integer> result = (parallel ? input.parallel(2) : input).sps(2, 2, chunk -> {
+                calls.incrementAndGet();
+                return chunk.contains(2) ? null : Stream.of(chunk);
+            })) {
+                assertFalse(result.isParallel());
+                assertEquals(List.of(0, 1, 4), result.sorted().toList());
+                assertEquals(3, calls.get());
+            }
+        }
     }
 
     @Test

@@ -9,13 +9,40 @@ import java.io.Flushable;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.lang.reflect.InvocationTargetException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 
 public class AppendableWriterTest extends TestBase {
+
+    @Test
+    public void testStringSlicesUseWrappedWriterDirectly() throws IOException {
+        final String source = "prefix body suffix";
+        final StringWriter target = new StringWriter() {
+            @Override
+            public void write(final String value, final int offset, final int length) {
+                if (!"null".equals(value)) {
+                    assertSame(source, value);
+                }
+                super.write(value, offset, length);
+            }
+
+            @Override
+            public StringWriter append(final CharSequence sequence, final int start, final int end) {
+                throw new AssertionError("Use write(String, int, int) for a Writer target");
+            }
+        };
+
+        try (AppendableWriter writer = new AppendableWriter(target)) {
+            writer.write(source, 7, 4);
+            writer.write((String) null, 1, 2);
+        }
+        assertEquals("bodyul", target.toString());
+    }
 
     private static final class FailingCloseAppendable implements Appendable, AutoCloseable {
         private final IOException failure;
@@ -724,6 +751,22 @@ public class AppendableWriterTest extends TestBase {
         final AppendableWriter writer = new AppendableWriter(new FlushFailingAppendable(failure));
         final RuntimeException thrown = assertThrows(RuntimeException.class, writer::close);
         assertSame(failure, thrown.getCause());
+    }
+
+    @Test
+    public void closePreservesCleanupFailuresOnDiscardedWrappers() throws IOException {
+        final IOException failure = new IOException("write");
+        final IOException cleanup = new IOException("cleanup");
+        final InvocationTargetException wrapper = new InvocationTargetException(failure);
+        wrapper.addSuppressed(cleanup);
+        final FlushFailingAppendable target = new FlushFailingAppendable(wrapper);
+        final AppendableWriter writer = new AppendableWriter(target);
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class, writer::close);
+        assertSame(failure, thrown.getCause());
+        Assertions.assertArrayEquals(new Throwable[] { cleanup }, thrown.getSuppressed());
+        writer.close();
+        assertEquals(1, target.closes);
     }
 
     @Test

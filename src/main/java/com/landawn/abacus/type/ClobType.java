@@ -20,14 +20,11 @@ import java.sql.Clob;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.Strings;
 
 /**
  * Type handler for JDBC {@link Clob} (Character Large Object) values.
@@ -35,8 +32,8 @@ import com.landawn.abacus.util.Strings;
  *
  * <p>{@link #stringOf} reads the complete character content of a CLOB and returns it as a
  * {@link String}. The CLOB is freed automatically after reading.
- * {@link #valueOf(String)} is not supported and always throws {@link UnsupportedOperationException},
- * because CLOB objects must be created through a JDBC {@link java.sql.Connection}.
+ * The handler cannot create a locator through {@link #valueOf(String)}.
+ * To create a driver-specific CLOB, use {@link java.sql.Connection#createClob()}.
  * {@link #valueOf(Object)} returns an object that already is an instance of the handled
  * {@link Clob} class unchanged, maps {@code null} to {@code null}, and rejects everything else
  * without touching it.</p>
@@ -71,13 +68,8 @@ public class ClobType extends AbstractType<Clob> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     ClobType(final Class<? extends Clob> targetClass) throws IllegalArgumentException {
-        super(resolveTypeName(targetClass));
+        super(Utils.resourceTypeName(targetClass));
         this.clazz = (Class<Clob>) targetClass;
-    }
-
-    private static String resolveTypeName(final Class<? extends Clob> targetClass) {
-        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
-        return simpleName.isEmpty() ? targetClass.getName() : simpleName;
     }
 
     /**
@@ -106,55 +98,12 @@ public class ClobType extends AbstractType<Clob> {
     @MayReturnNull
     @Override
     public String stringOf(final Clob x) throws UncheckedSQLException, UnsupportedOperationException {
-        if (x == null) {
-            return null;
-        }
-
-        Throwable primaryException = null;
-
-        try {
-            final long len = x.length();
-            if (len < 0) {
-                throw new SQLException("Negative Clob length: " + len);
-            }
-            if (len > Integer.MAX_VALUE) {
-                throw new UnsupportedOperationException("Clob too large to convert to String: " + len + " characters");
-            }
-            // Position 1 does not exist in a zero-length lob, so getSubString(1, 0) is rejected by
-            // some implementations (e.g. javax.sql.rowset.serial.SerialClob). Stay inside the try so
-            // the finally still frees the locator.
-            return len == 0 ? Strings.EMPTY : x.getSubString(1, (int) len);
-        } catch (final SQLException e) {
-            final UncheckedSQLException uncheckedException = new UncheckedSQLException(e);
-            primaryException = uncheckedException;
-            throw uncheckedException;
-        } catch (final RuntimeException | Error e) {
-            primaryException = e;
-            throw e;
-        } finally {
-            try {
-                x.free();
-            } catch (final SQLException e) {
-                final UncheckedSQLException freeException = new UncheckedSQLException(e);
-                if (primaryException != null) {
-                    primaryException.addSuppressed(freeException);
-                } else {
-                    throw freeException; //NOSONAR
-                }
-            } catch (final RuntimeException | Error e) {
-                if (primaryException == null) {
-                    throw e;
-                } else if (primaryException != e) {
-                    primaryException.addSuppressed(e);
-                }
-            }
-        }
+        return x == null ? null : Utils.readClob(x, CLOB);
     }
 
     /**
-     * Not supported for {@link Clob} objects.
-     * CLOB instances must be created through a JDBC {@link java.sql.Connection} and cannot be
-     * reconstructed from a plain string.
+     * This handler does not construct locators from text. To create a driver-specific CLOB,
+     * supply a locator from {@link java.sql.Connection#createClob()}.
      *
      * @param str ignored
      * @return never returns normally
@@ -166,27 +115,17 @@ public class ClobType extends AbstractType<Clob> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is an instance of the {@link Clob} class handled by
-     * this type; otherwise the conversion is not supported.
-     * Unlike the inherited default, this method never reads or frees the supplied object: a
-     * {@link Clob} cannot be reconstructed from its string form, so converting through
-     * {@link #stringOf(Clob)} would only destroy the caller's locator before failing.
+     * Accepts a compatible {@link Clob} without reading or releasing the locator.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same {@link Clob} instance if {@code obj} is an instance of {@link #javaType()},
-     *         or {@code null} if {@code obj} is {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public Clob valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("Clob cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "Clob");
     }
 
     /**
@@ -197,11 +136,12 @@ public class ClobType extends AbstractType<Clob> {
      * @return the {@link Clob} at the specified column,
      *         or {@code null} if the column value is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or the column index is invalid
      */
     @Override
     public Clob get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getClob(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getClob(columnIndex));
     }
 
     /**
@@ -212,11 +152,12 @@ public class ClobType extends AbstractType<Clob> {
      * @return the {@link Clob} in the specified column,
      *         or {@code null} if the column value is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or the column label is not found
      */
     @Override
     public Clob get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getClob(columnName);
+        return Utils.jdbcValue(clazz, rs.getClob(columnName));
     }
 
     /**
@@ -262,14 +203,7 @@ public class ClobType extends AbstractType<Clob> {
      */
     @Override
     public void appendTo(final Appendable appendable, final Clob x) throws NullPointerException, IOException {
-        // Validate destination before reading so a null appendable does not free the caller's Clob locator.
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -288,28 +222,6 @@ public class ClobType extends AbstractType<Clob> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Clob x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        // Validate writer and read the Clob before emitting an opening quote so failures neither free the
-        // locator on a null writer nor leave an unmatched quote in the destination.
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
-                }
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

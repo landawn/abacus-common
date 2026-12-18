@@ -66,7 +66,7 @@ public interface FloatNFunction<R> extends Throwables.FloatNFunction<R, RuntimeE
      *     for (float f : args) total += f;
      *     return total;
      * };
-     * FloatNFunction<String> formatted = sum.andThen(f -> String.format("%.2f", f));
+     * FloatNFunction<String> formatted = sum.andThen(f -> String.format(Locale.ROOT, "%.2f", f));
      * String result = formatted.apply(1.1f, 2.2f, 3.3f);   // "6.60"
      * }</pre>
      *

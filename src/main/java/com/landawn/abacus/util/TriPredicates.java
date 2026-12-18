@@ -36,13 +36,9 @@ import com.landawn.abacus.util.function.TriPredicate;
  */
 public final class TriPredicates {
 
-    /** The Constant ALWAYS_TRUE. */
-    @SuppressWarnings("rawtypes")
-    private static final TriPredicate ALWAYS_TRUE = (a, b, c) -> true;
+    private static final TriPredicate<Object, Object, Object> ALWAYS_TRUE = (a, b, c) -> true;
 
-    /** The Constant ALWAYS_FALSE. */
-    @SuppressWarnings("rawtypes")
-    private static final TriPredicate ALWAYS_FALSE = (a, b, c) -> false;
+    private static final TriPredicate<Object, Object, Object> ALWAYS_FALSE = (a, b, c) -> false;
 
     private TriPredicates() {
     }
@@ -64,7 +60,7 @@ public final class TriPredicates {
      */
     @SuppressWarnings("unchecked")
     public static <A, B, C> TriPredicate<A, B, C> alwaysTrue() {
-        return ALWAYS_TRUE;
+        return (TriPredicate<A, B, C>) ALWAYS_TRUE;
     }
 
     /**
@@ -84,7 +80,7 @@ public final class TriPredicates {
      */
     @SuppressWarnings("unchecked")
     public static <A, B, C> TriPredicate<A, B, C> alwaysFalse() {
-        return ALWAYS_FALSE;
+        return (TriPredicate<A, B, C>) ALWAYS_FALSE;
     }
 
 }

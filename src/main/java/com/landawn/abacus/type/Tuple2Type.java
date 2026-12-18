@@ -46,7 +46,7 @@ public class Tuple2Type<T1, T2> extends AbstractTupleType<Tuple2<T1, T2>> {
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private Tuple2Type(final Type<T1> t1Type, final Type<T2> t2Type) {
+    Tuple2Type(final Type<T1> t1Type, final Type<T2> t2Type) {
         super(ClassUtil.getCanonicalClassName(Tuple2.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.GREATER_THAN,
                 ClassUtil.getSimpleClassName(Tuple2.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.GREATER_THAN,
                 (Class) Tuple2.class, List.of(t1Type, t2Type));

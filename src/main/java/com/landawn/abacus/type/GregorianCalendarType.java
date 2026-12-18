@@ -66,8 +66,12 @@ public class GregorianCalendarType extends AbstractCalendarType<GregorianCalenda
      * Converts various object types to a {@code GregorianCalendar} instance.
      * Supported input types include:
      * <ul>
-     *   <li>{@link Number}: interpreted as milliseconds since the epoch</li>
+     *   <li>{@link Number} supplies epoch milliseconds. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Date}: converted directly to {@code GregorianCalendar}</li>
+     *   <li>{@link java.time.Instant}, {@link java.time.OffsetDateTime} and {@link java.time.ZonedDateTime}
+     *       produce a proleptic Gregorian calendar at the containing epoch millisecond. An instant
+     *       uses UTC. The other two inputs retain their offset or zone. These conversions accept
+     *       the full epoch-millisecond range, including years outside the ISO text parser's range.</li>
      *   <li>{@link java.util.Calendar}: converted to {@code GregorianCalendar} preserving the time</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>Other types: converted to their string representation and then parsed</li>
@@ -75,19 +79,21 @@ public class GregorianCalendarType extends AbstractCalendarType<GregorianCalenda
      *
      * @param obj the object to convert to {@code GregorianCalendar}; may be {@code null}
      * @return a {@code GregorianCalendar} instance, or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if the non-null value is not a supported date/time representation, or a non-lenient calendar contains invalid fields.
+     * @throws IllegalArgumentException if the number is non-finite, the epoch milliseconds overflow a {@code long}, the date/time representation
+     *         is unsupported, or a non-lenient calendar contains invalid fields.
      */
     @Override
     public GregorianCalendar valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number) {
-            return Dates.createGregorianCalendar(((Number) obj).longValue());
+        if (obj instanceof Number num) {
+            return Dates.createGregorianCalendar(epochMillis(num));
         } else if (obj instanceof java.util.Date) {
             return Dates.createGregorianCalendar((java.util.Date) obj);
         } else if (obj instanceof Calendar) {
             return Dates.createGregorianCalendar((Calendar) obj);
         }
 
-        return obj == null ? null : valueOf(N.stringOf(obj));
+        final GregorianCalendar calendar = tryFromJavaTime(obj);
+        return calendar != null || obj == null ? calendar : valueOf(N.stringOf(obj));
     }
 
     /**
@@ -103,10 +109,6 @@ public class GregorianCalendarType extends AbstractCalendarType<GregorianCalenda
      *       ({@link IllegalArgumentException})</li>
      *   <li>Date/time strings: parsed according to standard date formats</li>
      * </ul>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse into a {@code GregorianCalendar}; may be {@code null} or empty
      * @return the parsed {@code GregorianCalendar} instance, or {@code null} if {@code str} is {@code null}, empty, or the literal {@code "null"}
@@ -139,7 +141,6 @@ public class GregorianCalendarType extends AbstractCalendarType<GregorianCalenda
 
     /**
      * Parses a character array into a {@code GregorianCalendar} instance.
-     * This method is optimized for performance when parsing from character buffers.
      * If the character sequence has more than four characters and consists of an optional sign followed only by
      * ASCII decimal digits, it is interpreted as milliseconds since the epoch; hexadecimal prefixes and type suffixes are not accepted.
      * Otherwise, the characters are converted to a string and parsed by {@link #valueOf(String)}, so both overloads
@@ -156,22 +157,7 @@ public class GregorianCalendarType extends AbstractCalendarType<GregorianCalenda
     @MayReturnNull
     @Override
     public GregorianCalendar valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
-        if ((cbuf == null) || (length == 0)) {
-            return null; // NOSONAR
-        }
-
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return Dates.createGregorianCalendar(parseLong(cbuf, offset, length));
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return parseDateTime(cbuf, offset, length, Dates::createGregorianCalendar);
     }
 
     /**

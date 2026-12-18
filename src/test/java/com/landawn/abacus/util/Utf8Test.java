@@ -124,6 +124,7 @@ public class Utf8Test extends TestBase {
         assertFalse(Utf8.isWellFormed(new byte[] { (byte) 0xF0 }));
         assertFalse(Utf8.isWellFormed(new byte[] { (byte) 0xF0, (byte) 0x90 }));
         assertFalse(Utf8.isWellFormed(new byte[] { (byte) 0xF0, (byte) 0x90, (byte) 0x80 }));
+        assertFalse(Utf8.isWellFormed(new byte[] { (byte) 0xF0, (byte) 0x28, (byte) 0x80, (byte) 0x80 }));
         assertFalse(Utf8.isWellFormed(new byte[] { (byte) 0xF0, (byte) 0x90, (byte) 0x28, (byte) 0x80 }));
         assertFalse(Utf8.isWellFormed(new byte[] { (byte) 0xF0, (byte) 0x90, (byte) 0x80, (byte) 0x28 }));
 

@@ -43,18 +43,11 @@ public interface QuadConsumer<A, B, C, D> extends Throwables.QuadConsumer<A, B, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * QuadConsumer<String, Integer, Boolean, Date> logger =
-     *     (message, level, isError, timestamp) -> {
-     *         System.out.printf("[%s] Level %d %s: %s%n",
-     *             timestamp, level, isError ? "ERROR" : "INFO", message);
-     *     };
-     *
-     * QuadConsumer<User, Product, Integer, Double> processOrder =
-     *     (user, product, quantity, discount) -> {
-     *         Order order = new Order(user, product, quantity);
-     *         order.applyDiscount(discount);
-     *         orderService.save(order);
-     *     };
+     * Map<String, Integer> inventory = new HashMap<>();
+     * QuadConsumer<String, String, Integer, Integer> recordSale =
+     *         (store, item, stock, sold) -> inventory.put(store + "/" + item, stock - sold);
+     * recordSale.accept("north", "tea", 12, 4);
+     * inventory.get("north/tea");   // 8
      * }</pre>
      *
      * @param a the first input argument
@@ -74,19 +67,13 @@ public interface QuadConsumer<A, B, C, D> extends Throwables.QuadConsumer<A, B, 
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * QuadConsumer<Order, Customer, Product, Integer> saveOrder =
-     *     (order, customer, product, quantity) ->
-     *         orderRepository.save(order);
-     *
-     * QuadConsumer<Order, Customer, Product, Integer> sendNotification =
-     *     (order, customer, product, quantity) ->
-     *         emailService.sendOrderConfirmation(customer, order);
-     *
-     * QuadConsumer<Order, Customer, Product, Integer> processAndNotify =
-     *     saveOrder.andThen(sendNotification);
-     *
-     * // This will both save the order and send notification
-     * processAndNotify.accept(newOrder, customer, product, 5);
+     * List<String> events = new ArrayList<>();
+     * QuadConsumer<String, String, Integer, String> record =
+     *         (name, item, count, unit) -> events.add(name + " bought " + count + " " + unit + " of " + item);
+     * QuadConsumer<String, String, Integer, String> notify =
+     *         (name, item, count, unit) -> events.add("Thank you, " + name);
+     * record.andThen(notify).accept("Sam", "tea", 2, "boxes");
+     * // events contains ["Sam bought 2 boxes of tea", "Thank you, Sam"]
      * }</pre>
      *
      * @param after the operation to perform after this operation.

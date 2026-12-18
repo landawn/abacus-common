@@ -43,8 +43,8 @@ import com.landawn.abacus.util.Seq;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.Timed;
-import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.function.Consumer;
 import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.function.IntBiFunction;
@@ -57,6 +57,251 @@ import com.landawn.abacus.util.stream.Stream.WindowHandler;
 
 /** Stream window contracts. */
 public class StreamWindowTest extends StreamTestSupport {
+
+    @Test
+    public void interruptedWindowSkipsResumeTheSamePrefix() {
+        for (final boolean boxed : List.of(false, true)) {
+            for (final boolean probe : List.of(false, true)) {
+                for (final int step : new int[] { 2, 3, 4 }) {
+                    final IllegalStateException failure = new IllegalStateException("interrupted");
+                    final Stream<Integer> source = failingWindowInput(boxed, probe, failure);
+                    final Stream<List<Integer>> groups = step == 3 ? source.split(3) : source.sliding(6 - step, step);
+
+                    try (Stream<List<Integer>> skipped = groups.skip(2)) {
+                        final ObjIteratorEx<List<Integer>> iterator = skipped.iteratorEx();
+                        Assertions.assertSame(failure, assertThrows(IllegalStateException.class, iterator::hasNext));
+                        Assertions.assertSame(failure, assertThrows(IllegalStateException.class, iterator::next));
+                        assertEquals(afterTwoWindows(step), iterator.toList());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void countingInterruptedWindowsIncludesThePendingWindowOnce() {
+        for (final boolean boxed : List.of(false, true)) {
+            for (final boolean probe : List.of(false, true)) {
+                for (final int step : new int[] { 2, 4 }) {
+                    final IllegalStateException failure = new IllegalStateException("interrupted");
+                    final Stream<List<Integer>> groups = failingWindowInput(boxed, probe, failure).sliding(6 - step, step);
+                    final ObjIteratorEx<List<Integer>> upstream = groups.iteratorEx();
+
+                    try (Stream<List<Integer>> skipped = groups.skip(2)) {
+                        final ObjIteratorEx<List<Integer>> downstream = skipped.iteratorEx();
+                        Assertions.assertSame(failure, assertThrows(IllegalStateException.class, downstream::hasNext));
+                        Assertions.assertSame(failure, assertThrows(IllegalStateException.class, downstream::hasNext));
+                        // The first window was skipped. The second has read 4 but has yet to read 5.
+                        assertEquals(1L + afterTwoWindows(step).size(), upstream.count());
+                        assertFalse(upstream.hasNext());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void interruptedWindowSkipsKeepCompletedAccumulatorCalls() {
+        final IllegalStateException failure = new IllegalStateException("interrupted");
+        final List<Integer> visited = new ArrayList<>();
+        final Collector<Integer, List<Integer>, List<Integer>> collector = Collector.of(ArrayList::new, (list, item) -> {
+            visited.add(item);
+            list.add(item);
+        }, (left, right) -> {
+            left.addAll(right);
+            return left;
+        });
+
+        try (Stream<List<Integer>> skipped = failingWindowInput(false, false, failure).sliding(4, 2, collector).skip(2)) {
+            final ObjIteratorEx<List<Integer>> iterator = skipped.iteratorEx();
+            Assertions.assertSame(failure, assertThrows(IllegalStateException.class, iterator::hasNext));
+            Assertions.assertSame(failure, assertThrows(IllegalStateException.class, iterator::hasNext));
+            assertTrue(iterator.hasNext());
+            assertEquals(List.of(0, 1, 2, 3, 2, 3, 4, 5), visited);
+            assertEquals(afterTwoWindows(2), iterator.toList());
+        }
+    }
+
+    @Test
+    public void positionalSplitResumesInterruptedStridesAndOverlapRefills() {
+        for (final boolean boxed : List.of(false, true)) {
+            for (final boolean probe : List.of(false, true)) {
+                for (final int step : new int[] { 2, 3, 4 }) {
+                    final IllegalStateException failure = new IllegalStateException("interrupted");
+                    final Stream<Integer> source = failingWindowInput(boxed, probe, failure);
+                    final Stream<List<Integer>> groups = step == 3 ? source.split(3) : source.sliding(6 - step, step);
+
+                    try (Stream<Stream<List<Integer>>> parts = groups.splitAt(2)) {
+                        final ObjIteratorEx<Stream<List<Integer>>> iterator = parts.iteratorEx();
+                        Assertions.assertSame(failure, assertThrows(IllegalStateException.class, () -> iterator.advance(1)));
+                        Assertions.assertSame(failure, assertThrows(IllegalStateException.class, () -> iterator.advance(1)));
+                        iterator.advance(1);
+                        assertEquals(afterTwoWindows(step), iterator.next().toList());
+                        assertFalse(iterator.hasNext());
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<List<Integer>> afterTwoWindows(final int step) {
+        return switch (step) {
+            case 2 -> List.of(List.of(4, 5, 6, 7), List.of(6, 7, 8, 9), List.of(8, 9, 10, 11), List.of(10, 11, 12));
+            case 3 -> List.of(List.of(6, 7, 8), List.of(9, 10, 11), List.of(12));
+            case 4 -> List.of(List.of(8, 9), List.of(12));
+            default -> throw new AssertionError(step);
+        };
+    }
+
+    private static Stream<Integer> failingWindowInput(final boolean boxed, final boolean probe, final IllegalStateException failure) {
+        final Iterator<Integer> input = new Iterator<>() {
+            private int cursor;
+            private int failAt = 1;
+
+            private void check(final boolean inProbe) {
+                if (probe == inProbe && cursor == failAt) {
+                    // The second failure interrupts the refill for a four-element window with step two.
+                    failAt = failAt == 1 ? 5 : -1;
+                    throw failure;
+                }
+            }
+
+            @Override
+            public boolean hasNext() {
+                check(true);
+                return cursor < 13;
+            }
+
+            @Override
+            public Integer next() {
+                check(false);
+                return cursor++;
+            }
+        };
+
+        return boxed ? IntStream.of(new IntIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return input.hasNext();
+            }
+
+            @Override
+            public int nextInt() {
+                return input.next();
+            }
+        }).boxed() : Stream.of(input);
+    }
+
+    @Test
+    public void defaultWindowsSeekPastLargeSkippedResultsWithoutBuildingThem() {
+        final long end = Long.MAX_VALUE;
+
+        // A read before the last window fails promptly, even if a regression attempts to build a huge list.
+        final class Seekable extends ObjIteratorEx<Long> {
+            private long cursor;
+            private final long size;
+
+            Seekable(final long size) {
+                this.size = size;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            long remainingForCount() {
+                return size - cursor;
+            }
+
+            @Override
+            public void advance(final long n) {
+                cursor += Math.min(n, size - cursor);
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < size;
+            }
+
+            @Override
+            public Long next() {
+                assertTrue(cursor >= size - 3);
+                return cursor++;
+            }
+        }
+
+        final long chunk = Integer.MAX_VALUE;
+        assertEquals(List.of(List.of(chunk, chunk + 1)), Stream.of(new Seekable(chunk + 2)).split(Integer.MAX_VALUE).skip(1).toList());
+        assertEquals(List.of(List.of(end - 3, end - 2, end - 1)), Stream.of(new Seekable(end)).sliding(3, 2).skip(end / 2 - 1).toList());
+        assertTrue(Stream.of(new Seekable(end)).sliding(3, 2).skip(end).toList().isEmpty());
+    }
+
+    @Test
+    public void eventTimeWindowsPreserveNullRowsAndRepeatedBoundaryTimes() {
+        final Integer[] events = { null, 2, 4, 8, 8, 10, 12 };
+        final WindowHandler<Integer, List<Integer>> handler = WindowHandler.of(value -> value == null ? 0 : value);
+        final Duration duration = Duration.ofMillis(6);
+
+        for (final boolean buffered : List.of(false, true)) {
+            final Stream<Integer> sliding = buffered ? Stream.of(Arrays.asList(events).iterator()) : Stream.of(events);
+            final Stream<Integer> bounded = buffered ? Stream.of(Arrays.asList(events).iterator()) : Stream.of(events);
+
+            assertEquals(List.of(Arrays.asList(null, 2, 4), List.of(4, 8, 8), List.of(8, 8, 10, 12), List.of(12)),
+                    sliding.window(duration, Duration.ofMillis(4), () -> 0L, handler, Collectors.toList()).toList());
+            assertEquals(List.of(Arrays.asList(null, 2), List.of(4), List.of(8, 8), List.of(10, 12)),
+                    bounded.window(duration, 2, () -> 0L, handler, Collectors.toList()).toList());
+        }
+    }
+
+    @Test
+    public void adaptiveTimeoutHandlesNullRowsAndAnUnboundedWait() {
+        final List<Integer> events = Arrays.asList(null, 2, 4, null, 8);
+        assertEquals(List.of(events.subList(0, 2), events.subList(2, 4), List.of(8)),
+                Stream.of(events.iterator()).window((first, previous, count) -> Long.MAX_VALUE, (first, previous, next, count) -> count < 2).toList());
+    }
+
+    @Test
+    public void overlappingWindowsKeepArrivalOrderWhenOldAndLiveEventsAlternate() {
+        final WindowHandler<Long, List<Long>> handler = WindowHandler.<Long, List<Long>> builder().timeExtractor(Long::longValue).build();
+        final List<Long> first = List.of(40L, 74L, 41L, 90L, 36L, 70L, 42L, 99L, 39L, 35L, 69L, 75L);
+        final List<Long> events = new ArrayList<>(first);
+        events.add(205L);
+        final List<Long> third = List.of(74L, 90L, 70L, 99L, 75L);
+
+        for (final boolean buffered : List.of(false, true)) {
+            final Stream<Long> source = buffered ? Stream.of(events.iterator()) : Stream.of(events.toArray(Long[]::new));
+            final List<List<Long>> actual = source.window(Duration.ofMillis(100), Duration.ofMillis(35), () -> 0L, handler, Collectors.toList()).toList();
+            assertEquals(List.of(first, first, third, List.of(205L), List.of(205L)), actual);
+        }
+    }
+
+    @Test
+    public void failedOverlapAggregationCanRetryTheSameRetainedEvents() {
+        final WindowHandler<Long, List<Long>> handler = WindowHandler.<Long, List<Long>> builder().timeExtractor(Long::longValue).build();
+        final int[] visits = { 0 };
+        final Collector<Long, List<Long>, List<Long>> collector = Collector.of(ArrayList::new, (list, value) -> {
+            if (value == 90L && ++visits[0] == 3) {
+                throw new IllegalArgumentException("third window");
+            }
+            list.add(value);
+        }, (a, b) -> {
+            a.addAll(b);
+            return a;
+        });
+
+        final List<Long> all = List.of(75L, 40L, 90L, 41L, 99L);
+        try (Stream<List<Long>> windows = Stream.of(all.toArray(Long[]::new))
+                .window(Duration.ofMillis(100), Duration.ofMillis(35), () -> 0L, handler, collector)) {
+            final Iterator<List<Long>> iterator = windows.iteratorEx();
+            assertEquals(all, iterator.next());
+            assertEquals(all, iterator.next());
+            assertThrows(IllegalArgumentException.class, iterator::next);
+            assertEquals(List.of(75L, 90L, 99L), iterator.next());
+            assertFalse(iterator.hasNext());
+        }
+    }
 
     // buffered
 
@@ -840,14 +1085,33 @@ public class StreamWindowTest extends StreamTestSupport {
     // window
 
     @Test
-    public void test_sliding_window() throws Exception {
+    public void test_sliding_window() {
+        // Ten events per second. Use event times so a scheduling pause cannot move an item across a boundary.
+        final Duration second = Duration.ofSeconds(1);
+        final WindowHandler<Integer, List<Integer>> timestamps = WindowHandler.of(n -> n * 100L);
+        final List<Integer> input = java.util.stream.IntStream.range(0, 30).boxed().toList();
+        final List<List<Integer>> windows = Stream.of(input).window(second, second, () -> 0L, timestamps, Collectors.toList()).toList();
+        assertEquals(List.of(input.subList(0, 10), input.subList(10, 20), input.subList(20, 30)), windows);
 
-        long count = Stream.range(0, 30).rateLimited(10).window(Duration.ofMillis(1000), Suppliers.ofList()).peek(Fn.println()).count();
-        assertEquals(3, count);
+        final List<List<Integer>> pairs = Stream.of(input).window(second, 2, () -> 0L, timestamps, Collectors.toList()).toList();
+        assertEquals(15, pairs.size());
+        for (int i = 0; i < pairs.size(); i++) {
+            assertEquals(List.of(2 * i, 2 * i + 1), pairs.get(i));
+        }
+    }
 
-        count = Stream.range(0, 30).rateLimited(10).window(Duration.ofMillis(1000), 2, Suppliers.ofList()).peek(Fn.println()).count();
-        assertEquals(15, count);
+    @Test
+    public void rateLimitedWindowsKeepEveryItemInOrder() {
+        // A rate limit sets a maximum pace. Real-time windows may close before they fill.
+        final Duration second = Duration.ofSeconds(1);
+        final List<Integer> input = java.util.stream.IntStream.range(0, 30).boxed().toList();
+        final List<List<Integer>> windows = Stream.range(0, 30).rateLimited(10).window(second, Suppliers.ofList()).toList();
+        final List<List<Integer>> bounded = Stream.range(0, 30).rateLimited(10).window(second, 2, Suppliers.ofList()).toList();
 
+        assertTrue(windows.stream().noneMatch(List::isEmpty));
+        assertTrue(bounded.stream().allMatch(group -> !group.isEmpty() && group.size() <= 2));
+        assertEquals(input, windows.stream().flatMap(List::stream).toList());
+        assertEquals(input, bounded.stream().flatMap(List::stream).toList());
     }
 
     @Test

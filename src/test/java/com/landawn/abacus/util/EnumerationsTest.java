@@ -7,10 +7,12 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -21,12 +23,305 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.Vector;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 
 public class EnumerationsTest extends TestBase {
+
+    @Test
+    void iteratorRoundTripsShareOneReadOnlyCursorAtAnyDepth() {
+        final List<Integer> input = new ArrayList<>(List.of(1, 2, 3));
+        final Iterator<Integer> source = input.iterator();
+        final Enumeration<Integer> first = Enumerations.create(source);
+        Enumeration<Integer> view = first;
+        for (int i = 0; i < 50_000; i++) {
+            view = Enumerations.create((i & 1) == 0 ? view.asIterator() : Enumerations.toIterator(view));
+        }
+
+        final Iterator<Integer> last = view.asIterator();
+        assertTrue(last.hasNext());
+        assertEquals(1, last.next());
+        assertThrows(UnsupportedOperationException.class, last::remove);
+        assertEquals(2, first.nextElement());
+        assertEquals(3, source.next());
+        assertFalse(view.hasMoreElements());
+        assertThrows(NoSuchElementException.class, last::next);
+        assertEquals(List.of(1, 2, 3), input);
+    }
+
+    @Test
+    void iteratorRoundTripsPreserveCompactRepetitions() {
+        final Object value = new Object();
+        final Enumeration<Object> source = Enumerations.create(Collections.nCopies(10_000, value));
+        assertSame(value, source.nextElement());
+        final ImmutableList<Object> rest = Enumerations.toIterator(source).toImmutableList();
+        assertEquals(9_999, rest.size());
+        assertSame(value, rest.getLast());
+        assertTrue(N.isCopiesList(rest));
+        assertFalse(source.hasMoreElements());
+    }
+
+    @Test
+    void aProbeRechecksItsSourceAfterTwoEnclosingEnumerationsReadIt() {
+        final ArrayDeque<Integer> values = new ArrayDeque<>(List.of(1));
+        final AtomicReference<Runnable> duringProbe = new AtomicReference<>();
+        final Enumeration<Integer> live = new Enumeration<>() {
+            @Override
+            public boolean hasMoreElements() {
+                final boolean available = !values.isEmpty();
+                final Runnable action = duringProbe.getAndSet(null);
+                if (action != null) {
+                    action.run();
+                }
+                return available;
+            }
+
+            @Override
+            public Integer nextElement() {
+                return values.removeFirst();
+            }
+        };
+        final Enumeration<Integer> child = Enumerations.concat(live);
+        final Enumeration<Integer> parent = Enumerations.concat(child);
+        final Enumeration<Integer> outer = Enumerations.concat(parent, Enumerations.of(2, 3));
+        duringProbe.set(() -> {
+            assertEquals(1, parent.nextElement());
+            assertEquals(2, outer.nextElement());
+        });
+        assertFalse(child.hasMoreElements());
+        assertEquals(3, outer.nextElement());
+        values.add(4);
+        assertEquals(4, child.nextElement());
+    }
+
+    @Test
+    void nestedReadCanConsumeTheLastElementDuringTheAvailabilityCheck() {
+        for (final boolean nested : new boolean[] { false, true }) {
+            final AtomicReference<Enumeration<Integer>> active = new AtomicReference<>();
+            final Enumeration<Integer> source = new Enumeration<>() {
+                private boolean available = true;
+                private boolean entered;
+
+                @Override
+                public boolean hasMoreElements() {
+                    final boolean result = available;
+                    if (!entered) {
+                        entered = true;
+                        assertEquals(1, active.get().nextElement());
+                    }
+                    return result;
+                }
+
+                @Override
+                public Integer nextElement() {
+                    if (!available) {
+                        throw new NoSuchElementException();
+                    }
+                    available = false;
+                    return 1;
+                }
+            };
+
+            final Enumeration<Integer> first = Enumerations.concat(source, Enumerations.of(2, 3));
+            active.set(nested ? Enumerations.concat(List.of(first)) : first);
+            assertEquals(2, active.get().nextElement());
+            assertEquals(3, active.get().nextElement());
+            assertFalse(active.get().hasMoreElements());
+        }
+    }
+
+    @Test
+    public void recursiveProbePreservesTheNewEnumerationAndItsSuccessor() {
+        for (final boolean nested : new boolean[] { false, true }) {
+            final AtomicReference<Enumeration<Integer>> active = new AtomicReference<>();
+            final Enumeration<Integer> probe = new Enumeration<>() {
+                private boolean entered;
+
+                @Override
+                public boolean hasMoreElements() {
+                    if (!entered) {
+                        entered = true;
+                        assertEquals(2, active.get().nextElement());
+                    }
+                    return false;
+                }
+
+                @Override
+                public Integer nextElement() {
+                    throw new NoSuchElementException();
+                }
+            };
+            final Enumeration<Integer> first = Enumerations.concat(probe, Enumerations.of(2, 3, 4), Enumerations.just(5));
+            final Enumeration<Integer> joined = nested ? Enumerations.concat(List.of(first)) : first;
+            active.set(joined);
+            assertEquals(List.of(3, 4, 5), Collections.list(joined));
+        }
+    }
+
+    @Test
+    public void recursiveSelectionDoesNotAdvanceTheCollectionIterator() {
+        final AtomicReference<Enumeration<Integer>> active = new AtomicReference<>();
+        final Vector<Integer> live = new Vector<>(List.of(1, 2));
+        final Collection<Enumeration<Integer>> sources = new AbstractCollection<>() {
+            @Override
+            public Iterator<Enumeration<Integer>> iterator() {
+                final Enumeration<Integer> first = live.elements();
+                return List.of(first, Enumerations.of(3, 4)).stream().peek(input -> {
+                    if (input != first) {
+                        live.add(99);
+                        assertThrows(IllegalStateException.class, active.get()::nextElement);
+                        assertEquals(99, first.nextElement());
+                    }
+                }).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        active.set(Enumerations.concat(sources));
+        assertEquals(List.of(1, 2, 3, 4), Collections.list(active.get()));
+    }
+
+    @Test
+    public void selfReferenceFromALiveSourceIsRejected() {
+        final List<Enumeration<Integer>> inputs = Arrays.asList(Enumerations.empty());
+        final Enumeration<Integer> joined = Enumerations.concat(inputs);
+        inputs.set(0, joined);
+        assertThrows(IllegalStateException.class, joined::hasMoreElements);
+    }
+
+    @Test
+    public void toCollectionRejectsPopulatedTargetsBeforeReadingTheEnumeration() {
+        final List<Integer> destination = new LinkedList<>(List.of(9));
+        final Enumeration<Integer> source = Enumerations.of(1, 3);
+        assertThrows(IllegalArgumentException.class, () -> Enumerations.toCollection(source, () -> destination));
+        assertThrows(IllegalArgumentException.class, () -> Enumerations.<Integer, List<Integer>> toCollection(null, () -> destination));
+        assertEquals(List.of(9), destination);
+        assertEquals(1, source.nextElement());
+        assertEquals(List.of(3), Enumerations.toCollection(source, CopyOnWriteArrayList::new));
+    }
+
+    @Test
+    public void arrayCopiesPreservePartialTraversalAndSourceIndependence() {
+        final Integer[] input = new Integer[513];
+        Arrays.setAll(input, i -> i);
+        final Enumeration<Integer> whole = Enumerations.of(input);
+        final Enumeration<Integer> tail = Enumerations.of(input);
+        assertEquals(0, tail.nextElement());
+        input[1] = null;
+
+        final List<Integer> copy = Enumerations.toList(whole);
+        final CopyOnWriteArrayList<Integer> remainder = Enumerations.toCollection(tail, CopyOnWriteArrayList::new);
+
+        assertEquals(Arrays.asList(input), copy);
+        assertEquals(copy.subList(1, input.length), remainder);
+        input[2] = -1;
+        assertEquals(2, copy.get(2));
+        assertEquals(2, remainder.get(1));
+        copy.set(3, -2);
+        assertEquals(3, input[3]);
+        assertFalse(whole.hasMoreElements());
+        assertTrue(Enumerations.toList(whole).isEmpty());
+        assertThrows(NoSuchElementException.class, tail::nextElement);
+    }
+
+    @Test
+    public void arrayCopyStopsAtTheFirstElementRejectedByACustomList() {
+        final Enumeration<Integer> source = Enumerations.of(1, 2, 3, 4);
+        final ArrayList<Integer> target = new ArrayList<>() {
+            @Override
+            public boolean add(final Integer value) {
+                if (value == 2) {
+                    throw new IllegalArgumentException("rejected");
+                }
+
+                return super.add(value);
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Enumerations.toCollection(source, () -> target));
+        assertEquals(List.of(1), target);
+        assertEquals(List.of(3, 4), Enumerations.toList(source));
+    }
+
+    @Test
+    public void nestedConcatenationsPreserveOrderWithoutRecursivePolling() {
+        final int depth = 20_000;
+        Enumeration<Integer> joined = Enumerations.just(0);
+        for (int i = 1; i <= depth; i++) {
+            joined = (i & 1) == 0 ? Enumerations.concat(joined, Enumerations.just(i)) : Enumerations.concat(List.of(joined, Enumerations.just(i)));
+        }
+
+        for (int i = 0; i <= depth; i++) {
+            assertEquals(i, joined.nextElement());
+        }
+        assertFalse(joined.hasMoreElements());
+        assertThrows(NoSuchElementException.class, joined::nextElement);
+    }
+
+    @Test
+    public void nestedLiveEnumerationTracksIndependentInnerProgress() {
+        final ArrayDeque<Integer> values = new ArrayDeque<>(List.of(1));
+        final Collection<Integer> live = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return new Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return !values.isEmpty();
+                    }
+
+                    @Override
+                    public Integer next() {
+                        return values.removeFirst();
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return values.size();
+            }
+        };
+
+        final Enumeration<Integer> first = Enumerations.concat(List.of(Collections.enumeration(live)));
+        final Enumeration<Integer> inner = Enumerations.concat(first, Enumerations.of(2, 3));
+        final Enumeration<Integer> outer = Enumerations.concat(List.of(inner, Enumerations.just(4)));
+        assertEquals(1, outer.nextElement());
+        assertEquals(2, inner.nextElement());
+        values.add(9);
+        assertEquals(List.of(3, 4), Collections.list(outer));
+        assertEquals(9, first.nextElement());
+
+        final Enumeration<Integer> tail = Enumerations.concat(Enumerations.concat(List.of(first)));
+        assertFalse(tail.hasMoreElements());
+        values.add(10);
+        assertTrue(tail.hasMoreElements());
+        assertEquals(10, tail.nextElement());
+        assertFalse(tail.hasMoreElements());
+    }
+
+    @Test
+    public void concatDoesNotMeasureOrPreEvaluateLazyCollections() {
+        final Collection<Enumeration<Integer>> lazy = new AbstractCollection<>() {
+            @Override
+            public Iterator<Enumeration<Integer>> iterator() {
+                return List.of(Enumerations.just(5)).iterator();
+            }
+
+            @Override
+            public int size() {
+                throw new AssertionError("Only the iterator is needed");
+            }
+        };
+
+        assertEquals(List.of(5), Collections.list(Enumerations.concat(lazy)));
+    }
 
     @Test
     public void testConcatCanResumeItsLastLiveSource() {

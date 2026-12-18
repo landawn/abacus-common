@@ -17,8 +17,8 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.FloatList;
 import com.landawn.abacus.util.IndexedFloat;
-import com.landawn.abacus.util.function.FloatPredicate;
 import com.landawn.abacus.util.u.OptionalFloat;
+import com.landawn.abacus.util.function.FloatPredicate;
 
 /** FloatStream transformation contracts. */
 public class FloatStreamTransformationTest extends FloatStreamTestSupport {

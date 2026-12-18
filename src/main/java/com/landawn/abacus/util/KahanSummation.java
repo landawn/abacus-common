@@ -14,9 +14,9 @@
 
 package com.landawn.abacus.util;
 
-import java.math.BigDecimal;
-import java.math.MathContext;
-import java.math.RoundingMode;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Locale;
 
 import com.landawn.abacus.util.u.OptionalDouble;
@@ -38,11 +38,9 @@ import com.landawn.abacus.util.u.OptionalDouble;
  * cannot change an infinite or {@code NaN} total: {@code (MAX_VALUE, MAX_VALUE, -Infinity)} gives
  * {@code -Infinity} in any order, while {@code (Infinity, -Infinity)} gives {@code NaN}.</p>
  *
- * <p>The exact accumulation uses {@code BigDecimal} arithmetic and is roughly a hundred times slower per value
- * than the compensated {@code double} path, but it runs only when a value or the running total reaches
- * {@code 2^960} (about {@code 9.75e288}). Real data essentially never does, apart from a
- * {@code Double.MAX_VALUE} sentinel (used as "infinity" or "not set") leaking into a sum; if it does,
- * the result is still correct, just slower. Ordinary sums pay only a magnitude check per value.</p>
+ * <p>The exact path stores the total in units of {@link Double#MIN_VALUE}. It starts with the
+ * compensated prefix, including its low-order correction. Smaller sums stay on the compensated
+ * {@code double} path and require no extra storage.</p>
  *
  * <p>This is particularly useful when summing many numbers where intermediate results may
  * lose precision due to floating-point arithmetic limitations.
@@ -64,17 +62,9 @@ import com.landawn.abacus.util.u.OptionalDouble;
  */
 public final class KahanSummation { // NOSONAR
 
-    // This precision covers the exact decimal expansion of a binary64 value plus the extra
-    // quotient bits from any positive long count, including rounding decisions at subnormal ties.
-    // The context is used only once the exact total has started (see EXACT_TOTAL_THRESHOLD).
-    private static final MathContext OVERFLOW_AVERAGE_CONTEXT = new MathContext(1200, RoundingMode.HALF_EVEN);
-
-    // The exact total starts once any finite value, or the running total, reaches this magnitude. Below it the double
-    // state cannot overflow: each step's rounding error is at most ulp(2^960) / 2 = 2^907, so even 2^63 steps keep
-    // |correction| below 2^970. Only inputs this large can overflow, or drop a small term that later cancellation of
-    // huge values exposes, so starting the exact total here, well before the overflow threshold, keeps every term from
-    // that point on and rounds the total once. N.sum(double[]) and N.average(double[]) re-scan exactly at the same
-    // point; keep the two in step. Ordinary data never gets this large and pays only for the comparison.
+    // Before this threshold each addition loses at most half an ulp at 2^960, or 2^907.
+    // Even 2^63 such errors leave ample headroom for the compensation. N and Iterables
+    // use the same cutoff in their inline loops.
     static final double EXACT_TOTAL_THRESHOLD = 0x1p960;
 
     /**
@@ -92,28 +82,17 @@ public final class KahanSummation { // NOSONAR
     public KahanSummation() {
     }
 
+    // Continue an inline Neumaier loop without calling a user-supplied mapper a second time.
+    KahanSummation(final long count, final double sum, final double correction) {
+        this.count = count;
+        this.sum = sum;
+        this.correction = correction;
+    }
+
     private long count;
-
-    private double correction;
-
     private double sum;
-
-    private double simpleSum;
-
-    // Activated once a finite value or the running total reaches EXACT_TOTAL_THRESHOLD (2^960), well before the total
-    // can overflow. The compensated prefix and all subsequent finite additions are then retained exactly, so a total
-    // near or beyond the overflow threshold is rounded once, and later cancellation of huge values cannot expose terms
-    // that the double state dropped.
-    private BigDecimal overflowSafeSum;
-
-    // False after a non-finite value, or an aggregate with unknown finite provenance, is seen.
-    private boolean finiteValuesOnly = true;
-
-    // IEEE 754 total of the non-finite values (and non-finite combined aggregates) seen so far: 0.0 until the
-    // first one, then +/-Infinity or NaN for good. Finite values cannot change an infinite or NaN total, so
-    // sum() and average() use this alone once it is non-finite. That keeps a finite prefix which overflows
-    // toward the opposite sign from turning a single infinity into NaN: (MAX, MAX, -Infinity) -> -Infinity.
-    private double nonFiniteSum;
+    private double correction;
+    private ExactSum overflowSafeSum;
 
     /**
      * Creates a new KahanSummation instance initialized with the provided values.
@@ -130,13 +109,8 @@ public final class KahanSummation { // NOSONAR
      * @see #addAll(double[])
      */
     public static KahanSummation of(final double... a) throws IllegalArgumentException {
-        N.checkArgNotNull(a, cs.a);
-
         final KahanSummation summation = new KahanSummation();
-
-        for (final double e : a) {
-            summation.add(e);
-        }
+        summation.addAll(a);
 
         return summation;
     }
@@ -159,26 +133,8 @@ public final class KahanSummation { // NOSONAR
      * @throws ArithmeticException if the observation count would overflow; this summation is unchanged
      */
     public void add(final double value) throws ArithmeticException {
-        final long previousCount = count;
-        final double previousSimpleSum = simpleSum;
-        final double previousSum = sum;
-        final double previousCorrection = correction;
         count = Math.addExact(count, 1L);
-        simpleSum += value;
-        compensatedAdd(value);
-
-        if (!Double.isFinite(value)) {
-            nonFiniteSum += value;
-            invalidateOverflowSafeSum();
-        } else if (finiteValuesOnly) {
-            if (overflowSafeSum != null) {
-                if (value != 0d) { // An exact zero (either sign) cannot change the exact total: skip the BigDecimal work.
-                    overflowSafeSum = overflowSafeSum.add(exactBigDecimal(value));
-                }
-            } else if (exactTotalNeeded(value)) {
-                activateOverflowSafeSum(previousCount, previousSum, previousCorrection, previousSimpleSum, exactBigDecimal(value));
-            }
-        }
+        accumulate(value);
     }
 
     /**
@@ -199,17 +155,19 @@ public final class KahanSummation { // NOSONAR
         N.checkArgNotNull(values, cs.values);
 
         // Preflight the whole batch so count overflow cannot leave a partially added prefix.
-        Math.addExact(count, values.length);
+        count = Math.addExact(count, values.length);
 
         for (final double value : values) {
-            add(value);
+            accumulate(value);
         }
     }
 
     /**
      * Combines this summation with a pre-computed count and sum.
-     * The provided {@code sumA} is incorporated via compensated summation to maintain precision.
-     * This method is useful when merging externally computed partial sums.
+     * This is useful for merging externally computed partial sums. A zero {@code countA}
+     * applies {@code sumA} as an adjustment without changing the observation count.
+     * A non-finite {@code sumA} is treated as an infinite or NaN input. Use
+     * {@link #combine(KahanSummation)} to preserve a finite total that exceeds the double range.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -228,35 +186,8 @@ public final class KahanSummation { // NOSONAR
     public void combine(final long countA, final double sumA) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNegative(countA, cs.countA);
 
-        final long previousCount = count;
-        final double previousSimpleSum = simpleSum;
-        final double previousSum = sum;
-        final double previousCorrection = correction;
         count = Math.addExact(count, countA);
-        simpleSum += sumA;
-        compensatedAdd(sumA);
-
-        if (!Double.isFinite(sumA)) {
-            // A non-finite aggregate sum may have come from finite values that
-            // overflowed, but combine(count, sum) does not retain enough
-            // information to reconstruct them, so it is treated like a non-finite value.
-            nonFiniteSum += sumA;
-            invalidateOverflowSafeSum();
-        } else if (finiteValuesOnly) {
-            if (countA > 0) {
-                // Exact decimal state is needed only once a value or the running total reaches EXACT_TOTAL_THRESHOLD.
-                if (overflowSafeSum != null) {
-                    if (sumA != 0d) { // As in add(double): a zero aggregate cannot change the exact total.
-                        overflowSafeSum = overflowSafeSum.add(exactBigDecimal(sumA));
-                    }
-                } else if (exactTotalNeeded(sumA)) {
-                    activateOverflowSafeSum(previousCount, previousSum, previousCorrection, previousSimpleSum, exactBigDecimal(sumA));
-                }
-            } else if (sumA != 0d) {
-                // A non-zero sum representing zero observations has no meaningful average.
-                invalidateOverflowSafeSum();
-            }
-        }
+        accumulate(sumA);
     }
 
     /**
@@ -281,50 +212,18 @@ public final class KahanSummation { // NOSONAR
     public void combine(final KahanSummation other) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(other, cs.other);
 
-        // Snapshot all source fields before mutating this instance. This is required when
-        // other == this because compensatedAdd changes both sum and correction.
-        final long otherCount = other.count;
-        final double otherSimpleSum = other.simpleSum;
-        final double otherSum = other.sum;
-        final double otherCorrection = other.correction;
-        final BigDecimal otherOverflowSafeSum = other.overflowSafeSum;
-        final boolean otherFiniteValuesOnly = other.finiteValuesOnly;
-        final double otherNonFiniteSum = other.nonFiniteSum;
-        final long previousCount = count;
-        final double previousSimpleSum = simpleSum;
-        final double previousSum = sum;
-        final double previousCorrection = correction;
+        count = Math.addExact(count, other.count);
 
-        count = Math.addExact(count, otherCount);
-        simpleSum += otherSimpleSum;
-
-        compensatedAdd(otherSum);
-        // Subtract the compensation bits: the running invariant is
-        // (true sum) ~= sum - correction, so the other's correction must be
-        // incorporated with a negated sign (see JDK-8214761 for the identical
-        // fix in java.util.DoubleSummaryStatistics).
-        compensatedAdd(-otherCorrection);
-
-        // 0.0 unless the other summation has seen a non-finite value.
-        nonFiniteSum += otherNonFiniteSum;
-
-        if (finiteValuesOnly) {
-            if (otherCount > 0 && otherFiniteValuesOnly) {
-                // Avoid constructing exact terms on the normal double-only path.
-                if (overflowSafeSum != null) {
-                    final BigDecimal otherAggregate = otherOverflowSafeSum != null ? otherOverflowSafeSum
-                            : exactCompensatedSum(otherSum, otherCorrection, otherSimpleSum);
-                    overflowSafeSum = overflowSafeSum.add(otherAggregate);
-                } else if (otherOverflowSafeSum != null || exactTotalNeeded(otherSum)) {
-                    final BigDecimal otherAggregate = otherOverflowSafeSum != null ? otherOverflowSafeSum
-                            : exactCompensatedSum(otherSum, otherCorrection, otherSimpleSum);
-                    activateOverflowSafeSum(previousCount, previousSum, previousCorrection, previousSimpleSum, otherAggregate);
-                }
-            } else if (!otherFiniteValuesOnly) {
-                // Propagate invalidation even when otherCount == 0 and otherSimpleSum cancelled to 0.0
-                // while otherCorrection still holds a non-zero compensated residual.
-                invalidateOverflowSafeSum();
+        if (other.overflowSafeSum != null) {
+            if (Double.isFinite(sum)) {
+                exactTotal().add(other.overflowSafeSum);
             }
+        } else {
+            // Snapshot before either addition for self-combination. The represented total is
+            // sum minus correction. Add the terms separately to preserve the low-order bits.
+            final double otherCorrection = other.correction;
+            accumulate(other.sum);
+            accumulate(-otherCorrection);
         }
     }
 
@@ -363,14 +262,12 @@ public final class KahanSummation { // NOSONAR
      * {@code KahanSummation.of(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY).sum()} returns
      * {@code -Infinity} rather than the {@code NaN} that sequential addition produces.</p>
      *
-     * <p>The exact total starts once any value, or the running total, reaches {@code 2^960} in magnitude,
-     * well before the overflow threshold, so the total of every input that comes near overflowing is
-     * correctly rounded, including small values next to huge ones that later cancel:
+     * <p>Once a value or the running total reaches {@code 2^960} in magnitude, each subsequent
+     * finite term contributes exactly, even if huge values later cancel. For example,
      * {@code (1e-300, MAX_VALUE, -3.9e-7, -2^969, 3.0, 2^1023, 2^969, -MAX_VALUE, -2^1023)} returns
-     * {@code 3.0 - 3.9e-7}. Values added before that point count as far as the compensated summation
-     * retained them, which matters only for extreme cancellation among values below {@code 2^960}. A sum built
-     * through {@link #combine(long, double)} from a non-finite {@code sumA} treats that value as an
-     * infinite input, because the finite values behind it are unknown.</p>
+     * {@code 3.0 - 3.9e-7}. Earlier terms contribute to the extent that the compensated prefix
+     * retained them. A non-finite sum supplied to {@link #combine(long, double)} counts as a
+     * non-finite input because the values behind it are unknown.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -384,27 +281,7 @@ public final class KahanSummation { // NOSONAR
      * @return the sum with Kahan error compensation applied
      */
     public double sum() {
-        if (!Double.isFinite(nonFiniteSum)) {
-            // Finite values cannot change an infinite or NaN total: (MAX, MAX, -Infinity) -> -Infinity, not NaN.
-            return nonFiniteSum;
-        }
-
-        if (overflowSafeSum != null) {
-            // Once started (a value or the running total reached EXACT_TOTAL_THRESHOLD), this is the authoritative total,
-            // whatever the binary64 state shows: the double correction may have dropped terms that later cancellation
-            // exposes, so (MAX, 2^969, 2^969, 1, -MAX, -2^969, -2^969) is 1, not 0, and a total near the overflow
-            // threshold is rounded once: MAX_VALUE followed by two 2^969 values is MAX_VALUE + 2^970, so Infinity.
-            return overflowSafeSum.doubleValue();
-        }
-
-        final double result = compensatedTotal();
-
-        if (Double.isFinite(result) || !finiteValuesOnly) {
-            return result;
-        } else {
-            // Defensive only: any non-finite total of finite values activates overflowSafeSum.
-            return Double.isFinite(simpleSum) ? simpleSum : result;
-        }
+        return overflowSafeSum == null ? sum - correction : overflowSafeSum.result(1);
     }
 
     /**
@@ -417,14 +294,11 @@ public final class KahanSummation { // NOSONAR
      * System.out.println(avg.orElse(0));   // prints 2.5
      * }</pre>
      *
-     * <p>If all recorded values are finite but their intermediate sum overflows, this method uses its
-     * higher-precision overflow-safe total instead of returning a spurious infinity, and keeps using it after
-     * later values bring the running total back into range; {@link #sum()} describes when that total starts.
-     * If any recorded value
-     * is non-finite, the result is decided by the non-finite values alone, because finite values cannot change
-     * an infinite or {@code NaN} total: {@code KahanSummation.of(Double.MAX_VALUE, Double.MAX_VALUE,
-     * Double.NEGATIVE_INFINITY).average()} is {@code -Infinity} rather than the {@code NaN} that sequential
-     * addition produces, while {@code (Infinity, -Infinity)} still gives {@code NaN}.</p>
+     * <p>The exact path divides before rounding. This keeps the average of finite observations
+     * representable even if their sum overflows. See {@link #sum()} for when exact accumulation
+     * begins. Infinite values and {@code NaN} alone decide a non-finite result. For example,
+     * {@code KahanSummation.of(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY).average()}
+     * contains {@code -Infinity}, while {@code (Infinity, -Infinity)} gives {@code NaN}.</p>
      *
      * @return an {@link OptionalDouble} containing the average, or an empty {@link OptionalDouble} if no values have been added
      * @see #sum()
@@ -435,25 +309,7 @@ public final class KahanSummation { // NOSONAR
             return OptionalDouble.empty();
         }
 
-        if (!Double.isFinite(nonFiniteSum)) {
-            return OptionalDouble.of(nonFiniteSum / count);
-        }
-
-        if (overflowSafeSum != null) {
-            // Authoritative once started, whatever the binary64 state shows (see sum()).
-            return OptionalDouble.of(overflowSafeAverage());
-        }
-
-        final double result = compensatedTotal();
-
-        if (!Double.isFinite(result)) {
-            if (finiteValuesOnly && Double.isFinite(simpleSum)) {
-                // Defensive only: any non-finite total of finite values activates overflowSafeSum.
-                return OptionalDouble.of(simpleSum / count);
-            }
-        }
-
-        return OptionalDouble.of(result / count);
+        return OptionalDouble.of(overflowSafeSum == null ? (sum - correction) / count : overflowSafeSum.result(count));
     }
 
     /**
@@ -474,88 +330,230 @@ public final class KahanSummation { // NOSONAR
         return String.format(Locale.ROOT, "{count=%d, sum=%f, average=%f}", count(), sum(), average().orElseZero());
     }
 
-    // https://en.wikipedia.org/wiki/Kahan_summation_algorithm#Further_enhancements
-
     /**
-     * Core compensated summation step (Neumaier's variant of Kahan summation).
+     * Adds a run of equal values with the same rounding as individual {@link #add(double)} calls.
+     * Multiplying by the count first would change the rounding of both the sum and its correction.
      *
-     * <p>This method updates the running {@code sum} and {@code correction} fields. The rounding error of
-     * {@code sum + value} is recovered exactly whichever operand is larger in magnitude, so a small value
-     * added before a large one is not lost, as it is in classic Kahan summation:
-     * {@code (2^969, MAX_VALUE, 2^969)} keeps both {@code 2^969} terms. The invariant is
-     * {@code (true sum) ~= sum - correction}, so the error is subtracted from {@code correction}.
-     * {@link N} repeats this loop for arrays and must stay in step with it.</p>
-     *
-     * @param value the value to add
+     * @param value the converted value of each occurrence
+     * @param repetitions the number of occurrences
+     * @throws IllegalArgumentException if the count is negative
+     * @throws ArithmeticException if the observation count would overflow
      */
-    private void compensatedAdd(final double value) {
-        final double t = sum + value;
+    void addRepeated(final double value, final int repetitions) throws IllegalArgumentException, ArithmeticException {
+        if (repetitions < 0) {
+            throw new IllegalArgumentException("Negative repetitions");
+        }
+        count = Math.addExact(count, repetitions);
 
-        if (Math.abs(sum) >= Math.abs(value)) {
-            correction -= (sum - t) + value;
-        } else {
-            correction -= (value - t) + sum;
+        // For short runs a fresh sum changes exponent too often to amortize the
+        // step calculations. An existing sum usually needs many fewer transitions.
+        int remaining = repetitions;
+        while (remaining > 0) {
+            if (remaining <= 64 || (sum == 0d && remaining <= 1024)) {
+                do {
+                    accumulate(value);
+                } while (--remaining > 0);
+                return;
+            }
+
+            if (!Double.isFinite(value) || !Double.isFinite(sum)) {
+                // A finite run cannot change a non-finite sum. The first non-finite
+                // input in a run determines its effect on any previous total.
+                accumulate(value);
+                return;
+            }
+            if (overflowSafeSum != null) {
+                overflowSafeSum.add(value, remaining);
+                return;
+            }
+
+            final double next = sum + value;
+            if (Math.abs(value) >= EXACT_TOTAL_THRESHOLD || Math.abs(next) >= EXACT_TOTAL_THRESHOLD) {
+                accumulate(value);
+                remaining--;
+                continue;
+            }
+
+            // A constant sum increment has a constant Neumaier error. Advance only
+            // while adding that error to the correction also gives a constant step.
+            final double error = Math.abs(sum) >= Math.abs(value) ? (sum - next) + value : (value - next) + sum;
+            final double adjusted = correction - error;
+            final int steps = constantSteps(correction, adjusted, -error, constantSteps(sum, next, value, remaining));
+            sum = advance(sum, next, steps);
+            correction = advance(correction, adjusted, steps);
+            remaining -= steps;
+        }
+    }
+
+    private static int constantSteps(final double current, final double next, final double increment, final int limit) {
+        final long from = Double.doubleToRawLongBits(current);
+        final long to = Double.doubleToRawLongBits(next);
+        if (from == to) {
+            return limit;
         }
 
-        sum = t;
-    }
-
-    /**
-     * The compensated total {@code sum - correction} in binary64, without the overflow-safe or non-finite handling.
-     * If that is {@code NaN} while the simple sum is infinite, the simple sum is returned instead.
-     */
-    private double compensatedTotal() {
-        final double tmp = sum - correction;
-
-        return Double.isNaN(tmp) && Double.isInfinite(simpleSum) ? simpleSum : tmp;
-    }
-
-    /**
-     * Whether the exact total should start with the finite {@code added} value or aggregate, which has already been
-     * applied to the running state: it or the running total has reached {@link #EXACT_TOTAL_THRESHOLD}.
-     *
-     * <p>No overflow check is needed: this runs after every finite step, and while every value and running total
-     * stays below 2^960, each step's rounding error is at most about 2^908, so {@code simpleSum} and
-     * {@code sum - correction} stay far below the overflow threshold. This runs on every {@code add}, so it is kept
-     * to two comparisons.</p>
-     */
-    private boolean exactTotalNeeded(final double added) {
-        return Math.abs(added) >= EXACT_TOTAL_THRESHOLD || Math.abs(sum) >= EXACT_TOTAL_THRESHOLD;
-    }
-
-    /**
-     * Starts the exact total when a finite value or aggregate, or the running total, reaches {@link #EXACT_TOTAL_THRESHOLD}.
-     * The previous* arguments are this summation's state before that addition.
-     */
-    private void activateOverflowSafeSum(final long previousCount, final double previousSum, final double previousCorrection, final double previousSimpleSum,
-            final BigDecimal addedSum) {
-        overflowSafeSum = previousCount == 0 ? addedSum : exactCompensatedSum(previousSum, previousCorrection, previousSimpleSum).add(addedSum);
-    }
-
-    private void invalidateOverflowSafeSum() {
-        finiteValuesOnly = false;
-        overflowSafeSum = null;
-    }
-
-    private double overflowSafeAverage() {
-        final double result = overflowSafeSum.divide(BigDecimal.valueOf(count), OVERFLOW_AVERAGE_CONTEXT).doubleValue();
-
-        // The mathematical mean of finite values is bounded by those values. Guard against a
-        // higher-precision compensated prefix rounding just beyond the binary64 finite boundary.
-        return Double.isInfinite(result) ? Math.copySign(Double.MAX_VALUE, result) : result;
-    }
-
-    /** Reconstructs the represented compensated total without rounding sum - correction back to binary64. */
-    private static BigDecimal exactCompensatedSum(final double sum, final double correction, final double simpleSum) {
-        if (Double.isFinite(sum) && Double.isFinite(correction)) {
-            return exactBigDecimal(sum).subtract(exactBigDecimal(correction));
+        // With fixed sign and exponent the spacing is uniform. A half-ulp
+        // tie can change the stride once, when it rounds an odd significand
+        // to even. Check the second step and take any transition individually.
+        final long fractionMask = (1L << 52) - 1;
+        if (((from ^ to) & ~fractionMask) != 0 || Double.doubleToRawLongBits(next + increment) - to != to - from) {
+            return 1;
         }
 
-        return exactBigDecimal(simpleSum);
+        // Stay strictly above the lower boundary, where spacing can halve.
+        final long fraction = from & fractionMask;
+        final long distance = to > from ? fractionMask - fraction : fraction - 1;
+        return (int) Math.max(1, Math.min(limit, distance / Math.abs(to - from)));
     }
 
-    /** BigDecimal.valueOf deliberately uses a decimal surrogate; this constructor retains the exact binary64 value. */
-    private static BigDecimal exactBigDecimal(final double value) {
-        return new BigDecimal(value); // NOSONAR - exact binary64 reconstruction is required here.
+    private static double advance(final double current, final double next, final int steps) {
+        if (steps == 1) {
+            return next;
+        }
+
+        // Within one exponent, consecutive bit patterns count representable steps in magnitude.
+        final long from = Double.doubleToRawLongBits(current);
+        return Double.longBitsToDouble(from + (Double.doubleToRawLongBits(next) - from) * steps);
+    }
+
+    private void accumulate(final double value) {
+        final double next = sum + value;
+        if (overflowSafeSum == null && Math.abs(value) < EXACT_TOTAL_THRESHOLD && Math.abs(next) < EXACT_TOTAL_THRESHOLD) {
+            // Neumaier's variant recovers the rounding error by subtracting the larger operand
+            // first. Keep the equivalent loops in N and Iterables in the same order.
+            if (Math.abs(sum) >= Math.abs(value)) {
+                correction -= (sum - next) + value;
+            } else {
+                correction -= (value - next) + sum;
+            }
+
+            sum = next;
+        } else if (!Double.isFinite(value)) {
+            // The double state never overflows on finite inputs. An actual infinity or NaN
+            // supersedes even an exact finite total outside double range, e.g. (MAX, MAX, -Inf).
+            sum = next;
+            correction = 0;
+            overflowSafeSum = null;
+        } else if (Double.isFinite(sum)) {
+            exactTotal().add(value);
+        }
+    }
+
+    private ExactSum exactTotal() {
+        if (overflowSafeSum == null) {
+            overflowSafeSum = new ExactSum();
+            overflowSafeSum.add(sum);
+            overflowSafeSum.add(-correction);
+        }
+
+        return overflowSafeSum;
+    }
+
+    /**
+     * Every finite double is an integer multiple of {@link Double#MIN_VALUE} (2^-1074).
+     * Accumulate those units directly, rounding only when the caller requests a sum or mean.
+     * The regular compensated path needs none of this storage.
+     */
+    static final class ExactSum {
+        private static final long HIDDEN_BIT = 1L << 52;
+        private static final long WORD_MASK = 0xffff_ffffL;
+
+        // A finite double spans at most 2098 bits in these units. Each term contributes to
+        // at most three adjacent 32-bit words. Keeping each word in a signed long leaves room
+        // for 2^30 terms of either sign between carries, without allocating per addition.
+        private final long[] words = new long[66];
+        private int pending;
+        private BigInteger base = BigInteger.ZERO;
+
+        // The caller has already excluded infinities and NaNs.
+        void add(final double value) {
+            add(value, 1);
+        }
+
+        private void add(final double value, final int repetitions) {
+            if (value == 0d) {
+                return;
+            }
+
+            final long bits = Double.doubleToRawLongBits(value);
+            final int exponent = (int) (bits >>> 52) & 0x7ff;
+            final long fraction = bits & (HIDDEN_BIT - 1);
+            final long significand = exponent == 0 ? fraction : fraction | HIDDEN_BIT;
+            // Subnormals and the smallest normal share the same scale.
+            final int shift = exponent == 0 ? 0 : exponent - 1;
+            if (repetitions > 1) {
+                // In the exact accumulator each significand counts units of Double.MIN_VALUE.
+                // Scale it as an integer so even a run of Double.MAX_VALUE stays finite here.
+                final long signed = bits < 0 ? -significand : significand;
+                base = base.add(BigInteger.valueOf(signed).multiply(BigInteger.valueOf(repetitions)).shiftLeft(shift));
+                return;
+            }
+
+            final int index = shift >>> 5;
+            final int offset = shift & 31;
+            final long upper = significand >>> (32 - offset);
+            final int sign = bits < 0 ? -1 : 1;
+            words[index] += sign * ((significand << offset) & WORD_MASK);
+            words[index + 1] += sign * (upper & WORD_MASK);
+            words[index + 2] += sign * (upper >>> 32);
+
+            if (++pending == 1 << 30) {
+                base = units();
+                Arrays.fill(words, 0);
+                pending = 0;
+            }
+        }
+
+        void add(final ExactSum other) {
+            // Take an immutable snapshot. This also doubles our pending terms exactly once
+            // when combining with ourselves, without sharing mutable words with a source.
+            base = base.add(other.units());
+        }
+
+        private BigInteger units() {
+            if (pending == 0) {
+                return base;
+            }
+
+            // Propagate carries from low to high. The extra high word holds the final signed
+            // carry, so the big-endian bytes form a two's-complement integer of either sign.
+            final ByteBuffer bytes = ByteBuffer.allocate((words.length + 1) * Integer.BYTES);
+            long carry = 0;
+            for (int i = 0; i < words.length; i++) {
+                carry += words[i];
+                bytes.putInt((words.length - i) * Integer.BYTES, (int) carry);
+                carry >>= 32;
+            }
+            bytes.putInt(0, (int) carry);
+
+            return base.add(new BigInteger(bytes.array()));
+        }
+
+        double result(final long divisor) {
+            final BigInteger total = units();
+            // Divide in half-units. Even a subnormal result then has a rounding bit.
+            final BigInteger halfUnits = total.abs().shiftLeft(1);
+            final BigInteger quotient;
+            final boolean hasRemainder;
+            if (divisor == 1) {
+                quotient = halfUnits;
+                hasRemainder = false;
+            } else {
+                final BigInteger[] parts = halfUnits.divideAndRemainder(BigInteger.valueOf(divisor));
+                quotient = parts[0];
+                hasRemainder = parts[1].signum() != 0;
+            }
+
+            // Keep at most 53 bits. At an exact halfway point round to the even significand.
+            // A nonzero remainder or any bit below the rounding bit puts us past halfway.
+            final int shift = Math.max(1, quotient.bitLength() - 53);
+            long rounded = quotient.shiftRight(shift).longValue();
+            if (quotient.testBit(shift - 1) && (hasRemainder || (rounded & 1) != 0 || quotient.getLowestSetBit() < shift - 1)) {
+                rounded++;
+            }
+
+            final double result = Math.scalb((double) rounded, shift - 1075);
+            return total.signum() < 0 ? -result : result;
+        }
     }
 }

@@ -18,7 +18,6 @@ package com.landawn.abacus.util;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.File;
@@ -27,11 +26,17 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.FileWriter;
+import java.io.FilterInputStream;
+import java.io.FilterReader;
+import java.io.Flushable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
+import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.PushbackReader;
 import java.io.RandomAccessFile;
 import java.io.Reader;
 import java.io.StringReader;
@@ -69,6 +74,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
@@ -93,20 +99,25 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
+import java.util.zip.CRC32;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 import com.landawn.abacus.annotation.Beta;
+import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.util.CommonUtil.Arguments;
 import com.landawn.abacus.util.stream.Stream;
 
 import lombok.Builder;
@@ -114,34 +125,12 @@ import lombok.Value;
 import lombok.experimental.Accessors;
 
 /**
- * A comprehensive utility class providing high-performance I/O operations, file manipulation, and stream processing
- * capabilities for Java applications. This class serves as a central hub for all input/output operations in the
- * Abacus framework, offering optimized implementations for file handling, stream operations, compression,
- * and directory management with extensive null-safety and error handling.
+ * Reads, writes, copies and compares files and streams. Text operations default to UTF-8.
+ * Use {@code readAll*} for content that fits comfortably in memory and {@code forEachLine}
+ * or a stream for larger inputs. The caller owns resources returned by a factory.
  *
- * <p><b>Key Features:</b>
- * <ul>
- *   <li><b>High-Performance I/O:</b> Optimized stream operations with efficient buffer management</li>
- *   <li><b>Comprehensive File Operations:</b> Complete file and directory manipulation capabilities</li>
- *   <li><b>Stream Processing:</b> Stream utilities with explicit resource-ownership contracts</li>
- *   <li><b>Compression Support:</b> Built-in support for ZIP, GZIP, Snappy, LZ4, and Brotli compression</li>
- *   <li><b>NIO Integration:</b> Modern NIO.2 operations with Path and Channel support</li>
- *   <li><b>Charset Handling:</b> Explicit charset conversion utilities for reads and writes</li>
- *   <li><b>Memory Mapping:</b> Support for memory-mapped files for large file operations</li>
- *   <li><b>Parallel Processing:</b> Multi-threaded file processing with configurable thread pools</li>
- * </ul>
- *
- * <p><b>Design Philosophy:</b>
- * <ul>
- *   <li><b>Resource Management:</b> Methods that open resources internally close them where documented;
- *       callers remain responsible for closing streams, readers, writers, and iterators returned to them</li>
- *   <li><b>Error Handling:</b> I/O failures are either declared or wrapped in {@link UncheckedIOException},
- *       as specified by each method</li>
- *   <li><b>Performance First:</b> Optimized algorithms with minimal object allocation</li>
- *   <li><b>Null Handling:</b> Accepted {@code null} values and validation behavior are method-specific</li>
- *   <li><b>Cross-Platform:</b> Platform-independent file operations and path handling</li>
- *   <li><b>Memory Efficient:</b> Streaming operations for large files to minimize memory usage</li>
- * </ul>
+ * <p>Coordinate access to shared files, streams and callbacks. A failed file operation may
+ * leave partial output. When slicing content, specify an offset and a length or count.</p>
  *
  * <p><b>Contract notes:</b>
  * <ul>
@@ -226,21 +215,24 @@ import lombok.experimental.Accessors;
  *       below even when the source was a single file). Where several resources are released together at the end
  *       of a multi-file operation - the {@code forEachLine} overloads taking a {@code Collection<File>} - close
  *       failures are logged and discarded so that the remaining resources are still released.</li>
+ *   <li><b>Print destinations</b> When a write requests a flush on a directly supplied
+ *       {@link PrintWriter} or {@link PrintStream}, its error flag is checked as part of the flush.
+ *       A set flag, including one from an earlier operation, causes an {@link IOException}.
+ *       Without a requested flush, the caller remains responsible for checking the flag.</li>
  *   <li><b>How far a caller-owned source is read:</b> An overload that decodes an {@code InputStream} into
  *       characters or lines wraps it in a decoder/reader, and buffering and charset decoding may consume more
  *       of the stream than the returned content accounts for. These overloads do not guarantee an exact
- *       continuation position in the caller's {@code InputStream}.
- *       <p>A {@code Reader} is. Every overload that takes one and returns a <i>bounded</i> result leaves it
+ *       continuation position in the caller's {@code InputStream}. A read or line iteration stops at the
+ *       first end of input reported by that stream, even if the decoder still has characters to return.
+ *       <p>A bounded {@code Reader} operation normally leaves the reader
  *       positioned immediately after what it handed back, so the caller can carry on reading: the character
  *       slicers {@code readChars}, {@code readToString}, {@code read(Reader, buf, offset, len)}, {@code skip},
  *       {@code skipFully} and the {@code write}/{@code append} forms taking a {@code count}, and the line
  *       slicers {@code readFirstLine}, {@code readLine(Reader, lineIndex)} and
- *       {@code readLines(Reader, offset, count)}. The line slicers pay for it by reading one character at a
- *       time, and by needing one character of look-ahead to tell a lone {@code '\r'} from the first half of
- *       {@code "\r\n"}: a reader supporting {@link Reader#mark(int)} is put back exactly, and for one that
- *       does not, only a lone {@code '\r'} ending the last line of the call keeps a character the caller would
- *       otherwise still see. A source that is already a {@link java.io.BufferedReader} is read through
- *       directly and is exact either way.
+ *       {@code readLines(Reader, offset, count)}. The line slicers look one character ahead to tell
+ *       a lone {@code '\r'} from {@code "\r\n"}. A {@link BufferedReader}, a {@link PushbackReader}
+ *       or a reader supporting {@link Reader#mark(int)} preserves the next character. Other readers
+ *       may lose that character if the last line returned ends in a lone {@code '\r'}.</p>
  *       <p>The remaining {@code Reader} overloads read to end of input by definition, and say so individually:
  *       {@code readAllChars}, {@code readAllToString}, {@code readAllLines}, {@code readLastLine},
  *       {@code forEachLine}, and {@code write}/{@code append} without a {@code count}. {@code contentEquals}
@@ -249,13 +241,15 @@ import lombok.experimental.Accessors;
  *   <li><b>{@code read(stream, buffer, offset, len)}:</b> Unlike {@link InputStream#read(byte[], int, int)},
  *       this loops until {@code len} bytes/chars are filled, EOF occurs, or a read <i>after the first one</i>
  *       returns zero. A zero from the very first read is not taken as the end: the read is retried, so a
- *       source that returns zero once before delivering data is not mistaken for an empty one.
- *       <p>The {@code Reader} line readers that read a plain {@code Reader} themselves - {@code readLines},
- *       {@code readLine} and {@code readFirstLine} over a {@code Reader} (which read it one character at a time,
- *       through an exact line reader that never consumes past the line it returns), and {@code readAllLines},
- *       {@code readLastLine} and {@code contentEqualsIgnoreEOL(Reader, Reader)} (which read it through this
- *       package's pooled {@code BufferedReader}) - follow one rule for such a source:
- *       a read that returns zero is retried once, and a second consecutive zero is end of input. A zero is never
+ *       source that returns zero once before delivering data is not mistaken for an empty one. A source reporting
+ *       more elements than requested causes an {@link IOException}, wrapped in {@link UncheckedIOException}
+ *       by high-level reads.
+ *       <p>Bulk reads of byte arrays, character arrays and text, and skips by reading, all retry
+ *       one zero-length response. The first end of input or two consecutive zeros end the operation,
+ *       including when part of the current buffer was already filled.
+ *       The same rule applies to plain readers supplied to {@code readLines}, {@code readLine},
+ *       {@code readFirstLine}, {@code readAllLines}, {@code readLastLine} and
+ *       {@code contentEqualsIgnoreEOL(Reader, Reader)}. A zero is never
  *       turned into a character, and an always-zero source ends the read instead of spinning. The readers that
  *       buffer or decode through the JDK keep the JDK's behaviour instead: {@code forEachLine(Reader, ..)}, and
  *       every line reader handed a caller-supplied {@link java.io.BufferedReader} (other than this package's
@@ -264,9 +258,8 @@ import lombok.experimental.Accessors;
  *       there - and the byte-stream line readers are decoded by the JDK, which reports a zero-byte read as an
  *       {@code IOException} ("Underlying input stream returned zero bytes").
  *       <p>The {@code InputStream} text overloads split the same way: {@code readAllToString(InputStream[, Charset])}
- *       reads its bytes through {@code read(..)} first and so follows the byte rule above (a zero from the very
- *       first read is retried), while {@code readAllChars}, {@code readChars}, {@code readToString(InputStream,
- *       offset, maxLength)}, {@code readAllLines} and {@code readLines} over an
+ *       reads bytes directly and retries one zero, while {@code readAllChars}, {@code readChars},
+ *       {@code readToString(InputStream, offset, maxLength)}, {@code readAllLines} and {@code readLines} over an
  *       {@code InputStream} are driven by the JDK decoder and report a zero-byte read as
  *       {@link UncheckedIOException} ("Underlying input stream returned zero bytes").</li>
  *   <li><b>Empty file writes:</b> Every {@code write}/{@code writeLines} overload targeting a {@code File}
@@ -294,12 +287,15 @@ import lombok.experimental.Accessors;
  *       {@code readToString}, {@code readAllToString}, {@code readLines}, {@code readAllLines},
  *       {@code readFirstLine}, {@code readLastLine}, {@code readLine} and {@code read}), plus
  *       {@code forEachLine(File, ...)} and {@code forEachLine(Collection<File>, ...)} - treats {@code .gz} as
- *       gzip and {@code .zip} as the first non-directory ZIP entry (case-insensitive). For a <i>file</i>
+ *       gzip and {@code .zip} as the first non-directory ZIP entry. Extension checks ignore case. An entry
+ *       ending in {@code /} or {@code \} is a directory, as in {@link #unzip(File, File)}.
+ *       A read that reaches the end of a ZIP entry verifies its uncompressed size and CRC-32
+ *       checksum. A bounded read can stop before that check. For a <i>file</i>
  *       {@code forEachLine} is simply the streaming form of {@code readAllLines} and decompresses the same way.
- *       The two part company on a <i>directory</i>, which is not a decoding question at all: {@code readAllLines}
- *       rejects one as a wrong-kind argument, while {@code forEachLine} accepts it and streams the lines of the
- *       regular files underneath it, recursively - links to files included, a linked directory not descended
- *       into, special files and dangling links left out, an unreadable file reported as an error.
+ *       For a directory, {@code readAllLines} rejects the source while {@code forEachLine} reads
+ *       regular files recursively. A directory link supplied directly is followed. Nested directory
+ *       links, special files and dangling links are skipped. Links to regular files are read and an
+ *       unreadable file is reported as an error.
  *       The methods that read a file as <i>bytes to be reproduced</i> read it literally: {@code split},
  *       {@code splitBySize}, {@code merge}, {@code zip}, {@code write(File, ..)}, {@code append(File, ..)},
  *       {@code copyFile}, {@code copyToDirectory}, {@code moveToDirectory}, {@code contentEquals(File, File)},
@@ -348,12 +344,11 @@ import lombok.experimental.Accessors;
  *       link to a file is archived as that file, and a nested link to a directory, or a dangling one, is left
  *       out. {@code moveToDirectory} moves the link itself, under its own name. {@code copyFile} follows a
  *       link unless {@code NOFOLLOW_LINKS} is passed, in which case the link itself - dangling or not, to a
- *       file or to a directory - is what is copied. The listing, size and delete families, and the directory
- *       expansion of {@code forEachLine}, never descend into a
- *       linked directory, and the delete family unlinks a dangling link rather than treating it as
- *       absent. On Windows a directory junction ({@code mklink /J}, which {@link Files#isSymbolicLink(Path)}
- *       does not report as a link) counts as a linked directory for those families: it is never descended
- *       into or deleted through, and a dangling one is unlinked. The copy family follows a junction instead -
+ *       file or to a directory - is what is copied. Listings, size calculations and {@code forEachLine}
+ *       follow a directory link supplied as the root and skip nested directory links during descent.
+ *       The delete family never descends through a link, even at the root, and unlinks a dangling link.
+ *       These rules also cover Windows directory junctions ({@code mklink /J}), which
+ *       {@link Files#isSymbolicLink(Path)} does not identify as links. The copy family follows a junction instead -
  *       Java cannot recreate one as a link - and copies its contents as a plain directory (a junction leading
  *       back to a directory on the path being copied, directly or through other junctions, or to the copy's
  *       destination, a directory above it or anything inside it, would copy for ever and is left out; any other
@@ -362,7 +357,9 @@ import lombok.experimental.Accessors;
  *       a DANGLING nested junction is left out by the copy family and by {@code zip} alike (it can be neither
  *       followed nor recreated), as is a junction the platform cannot resolve (one beyond its reparse-point
  *       limit reads as dangling) and any other reparse point Java cannot follow, such as the symbolic link WSL
- *       writes on a Windows volume. A special file nested in a source tree - a FIFO, socket or device node - is
+ *       writes on a Windows volume. Directory copies and ZIP archives include non-link Windows reparse points that
+ *       {@link File#isFile()} recognizes as files, including accessible cloud placeholders.
+ *       A special file nested in a source tree - a FIFO, socket or device node - is
  *       left out by both as well (it cannot be recreated, and reading a FIFO blocks until a writer appears),
  *       while one named as the source itself is rejected as neither a file nor a directory. A copy never
  *       writes through a link already present at a nested destination path, live or dangling, to a file or to
@@ -372,35 +369,6 @@ import lombok.experimental.Accessors;
  *       junction itself. {@code isSymbolicLink(File)} keeps {@link Files#isSymbolicLink(Path)}'s answer and so
  *       still says {@code false} for a junction, and a dangling junction is likewise never treated as
  *       absent.</li>
- * </ul>
- *
- * <p><b>Parameter Conventions:</b>
- * <ul>
- *   <li><b>Offset Parameters:</b> Uses {@code offset/count/len} instead of {@code fromIndex/toIndex}</li>
- *   <li><b>Charset Handling:</b> Defaults to UTF-8 ({@code Charsets.UTF_8}) for consistent encoding (NOT the JVM platform default)</li>
- *   <li><b>Buffer Sizes:</b> Intelligent default buffer sizes with customization options</li>
- *   <li><b>Exception Handling:</b> {@code UncheckedIOException} wrapping for cleaner API usage</li>
- * </ul>
- *
- * <p><b>Core Operation Categories:</b>
- * <ul>
- *   <li><b>Stream Creation:</b> Factory methods for file, buffered, character, and compression streams</li>
- *   <li><b>File Operations:</b> Copy, move, delete, create operations with advanced options</li>
- *   <li><b>Directory Management:</b> Recursive operations, listing, traversal, and cleanup</li>
- *   <li><b>Compression/Decompression:</b> ZIP, GZIP, Snappy, Brotli format support</li>
- *   <li><b>Content Processing:</b> Line-by-line processing with parallel execution support</li>
- *   <li><b>File Splitting/Merging:</b> Large file handling with size-based, part-count and line-boundary splitting</li>
- *   <li><b>Content Comparison:</b> Byte-level and content-aware file comparison utilities</li>
- *   <li><b>URL/File Conversion:</b> Bidirectional conversion between URLs and File objects</li>
- * </ul>
- *
- * <p><b>Compression Formats Supported:</b>
- * <ul>
- *   <li><b>ZIP:</b> Standard ZIP compression with custom charset support</li>
- *   <li><b>GZIP:</b> GNU ZIP compression with configurable buffer sizes</li>
- *   <li><b>Snappy:</b> High-speed compression optimized for performance</li>
- *   <li><b>LZ4:</b> Block compression optimized for very high throughput (see {@code newLZ4Block*Stream})</li>
- *   <li><b>Brotli:</b> Modern compression algorithm with excellent compression ratios (decompression only)</li>
  * </ul>
  *
  * <p><b>Common Usage Patterns:</b>
@@ -466,54 +434,6 @@ import lombok.experimental.Accessors;
  * }
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
- * <ul>
- *   <li><b>File Copy:</b> O(n) with optimized buffer sizes and NIO channels</li>
- *   <li><b>Directory Traversal:</b> O(n) with efficient file system walking</li>
- *   <li><b>Line Processing:</b> O(n) with memory bounded primarily by the longest line and any configured work queue</li>
- *   <li><b>Compression:</b> Algorithm-dependent, optimized for speed vs. ratio trade-offs</li>
- *   <li><b>File Splitting:</b> O(n) with minimal memory overhead</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b>
- * <ul>
- *   <li><b>Shared State:</b> The utility has no caller-visible mutable state other than its cached host name</li>
- *   <li><b>Caller Resources:</b> Concurrent operations on the same file, stream, reader, writer, or callback require caller coordination</li>
- *   <li><b>Parallel Operations:</b> Selected line-processing overloads support configurable worker threads</li>
- * </ul>
- *
- * <p><b>Error Handling Strategy:</b>
- * <ul>
- *   <li><b>UncheckedIOException:</b> Wraps checked {@code IOException} for cleaner API usage</li>
- *   <li><b>Partial Results:</b> Mutating file operations are not transactional and may leave partial output after a failure</li>
- *   <li><b>Resource Cleanup:</b> Resources opened internally are closed; caller-supplied resources remain caller-owned unless documented otherwise</li>
- * </ul>
- *
- * <p><b>Platform Compatibility:</b>
- * <ul>
- *   <li><b>Cross-Platform Paths:</b> Handles platform-specific path separators automatically</li>
- *   <li><b>File System Features:</b> Adapts to file system capabilities (symlinks, permissions)</li>
- *   <li><b>Charset Handling:</b> Explicit charset conversion with UTF-8 as this class's default</li>
- *   <li><b>NIO.2 Integration:</b> Modern file-system operations through {@link Files} where appropriate</li>
- * </ul>
- *
- * <p><b>Integration with Java NIO:</b>
- * <ul>
- *   <li><b>Path Support:</b> Seamless integration with {@code java.nio.file.Path}</li>
- *   <li><b>Channel Operations:</b> Direct support for NIO channels for high-performance I/O</li>
- *   <li><b>File Attributes:</b> Advanced file attribute handling and manipulation</li>
- * </ul>
- *
- * <p><b>Related Utility Classes:</b>
- * <ul>
- *   <li><b>{@link java.nio.file.Files}:</b> Standard Java NIO.2 file operations</li>
- *   <li><b>{@link com.landawn.abacus.guava.Files}:</b> Guava-style file utilities</li>
- *   <li><b>{@link com.landawn.abacus.util.Strings}:</b> String manipulation utilities</li>
- *   <li><b>{@link com.landawn.abacus.util.Iterators}:</b> Iterator and collection utilities</li>
- *   <li><b>{@link com.landawn.abacus.util.FilenameUtil}:</b> Filename and path manipulation</li>
- *   <li><b>{@link com.landawn.abacus.util.stream.Stream}:</b> Enhanced stream processing</li>
- * </ul>
- *
  * <p><b>Usage Examples: File processing</b></p>
  * <pre>{@code
  * File logDirectory = new File("/var/logs");
@@ -564,36 +484,38 @@ import lombok.experimental.Accessors;
 // "unify" these to one width.
 public final class IOUtil {
 
-    private static final Logger logger = LoggerFactory.getLogger(IOUtil.class);
+    // A successful file read should not start the logging backend or scan
+    // its configuration. Initialize the logger on the first diagnostic.
+    private static final class Logging {
+        static final Logger LOGGER = LoggerFactory.getLogger(IOUtil.class);
+    }
 
-    static final Charset DEFAULT_CHARSET = Charsets.UTF_8; // library-wide default: ALWAYS UTF-8 (NOT the JVM platform default), for cross-platform consistency
+    static final Charset DEFAULT_CHARSET = StandardCharsets.UTF_8;
 
-    // ..
-    private static final String JAVA_VENDOR_STR = "java.vendor";
+    // Pool sizing needs only these JVM values. Reading the nested class does not initialize
+    // IOUtil's logger, path handling or other I/O facilities when a buffer is first requested.
+    static final class RuntimeInfo {
+        static final int MAX_MEMORY_IN_MB = (int) Math.min(Integer.MAX_VALUE, Runtime.getRuntime().maxMemory() / ONE_MB);
+        static final String JAVA_VENDOR = System.getProperty("java.vendor");
+        static final String JAVA_VM_VENDOR = System.getProperty("java.vm.vendor");
+        static final boolean IS_PLATFORM_ANDROID = isAndroid(JAVA_VENDOR) || isAndroid(JAVA_VM_VENDOR);
 
-    private static final String JAVA_VM_VENDOR_STR = "java.vm.vendor";
+        private RuntimeInfo() {
+        }
 
-    private static final String ANDROID = "ANDROID";
+        private static boolean isAndroid(final String vendor) {
+            return vendor != null && vendor.toUpperCase(Locale.ROOT).contains("ANDROID");
+        }
+    }
 
     private static final String ZIP = ".zip";
 
     private static final String GZ = ".gz";
 
-    // ..
-    // No trimResults(): " .. " or "b " are legal, distinct path components; trimming them could
-    // fabricate parent-directory traversal in simplifyPath (the Guava original does not trim).
-    private static final Splitter pathSplitter = Splitter.with('/');
-
     /**
      * The file copy buffer size (8 MB).
      */
     private static final int FILE_COPY_BUFFER_SIZE = 8 * (1024 * 1024);
-
-    // Note: earlier versions reflected into java.lang.StringCoding.encode/decode(Charset, char[], int, int) as a
-    // zero-copy fast path. Those methods were removed in JDK 17, which is this library's minimum, so the lookup
-    // could never succeed again: it only cost a Class.forName + setAccessible probe at class-initialization time
-    // (and needed --add-opens on the module path). It has been deleted; charsToBytes/bytesToChars now always use
-    // the plain String-based conversion.
 
     private static final String UNKNOWN_HOST_NAME = "UNKNOWN_HOST_NAME";
 
@@ -648,22 +570,20 @@ public final class IOUtil {
      */
     public static final long ONE_EB = 1024 * ONE_PB;
 
-    // public static final long ONE_ZB = 1024 * ONE_EB; // overflow
-
     /**
-     * The maximum memory available to the JVM in megabytes, sampled when this class is initialized.
+     * The maximum memory available to the JVM in megabytes, sampled when I/O or buffer sizing first needs it.
      *
      * <p>{@link Runtime#maxMemory()} returns {@link Long#MAX_VALUE} when the heap is unbounded; that would
      * overflow to {@code -1} if narrowed directly, so the value is clamped to {@link Integer#MAX_VALUE}.
      * Treat {@code Integer.MAX_VALUE} as "no configured limit" rather than as a real measurement.
      */
-    public static final int MAX_MEMORY_IN_MB = (int) Math.min(Integer.MAX_VALUE, Runtime.getRuntime().maxMemory() / (1024 * 1024));
+    public static final int MAX_MEMORY_IN_MB = RuntimeInfo.MAX_MEMORY_IN_MB;
 
     // ..
     /**
      * The operating system name.
      */
-    public static final String OS_NAME = N.defaultIfNull(System.getProperty("os.name"), "");
+    public static final String OS_NAME = System.getProperty("os.name", "");
 
     private static final String OS_NAME_UPPER_CASE = OS_NAME.toUpperCase(Locale.ROOT);
 
@@ -671,13 +591,13 @@ public final class IOUtil {
      * The operating system version. Never {@code null}: the empty string when the property is not set,
      * matching {@link #OS_NAME}.
      */
-    public static final String OS_VERSION = N.defaultIfNull(System.getProperty("os.version"), "");
+    public static final String OS_VERSION = System.getProperty("os.version", "");
 
     /**
      * The operating system architecture. Never {@code null}: the empty string when the property is not set,
      * matching {@link #OS_NAME}.
      */
-    public static final String OS_ARCH = N.defaultIfNull(System.getProperty("os.arch"), "");
+    public static final String OS_ARCH = System.getProperty("os.arch", "");
 
     //..
     /**
@@ -701,10 +621,10 @@ public final class IOUtil {
     public static final boolean IS_OS_LINUX = OS_NAME_UPPER_CASE.contains("LINUX");
 
     /**
-     * Flag indicating whether the current platform is Android.
+     * Whether the Java or VM vendor name contains {@code ANDROID}, ignoring case.
+     * The vendor names are sampled when I/O or buffer sizing first needs them.
      */
-    public static final boolean IS_PLATFORM_ANDROID = N.defaultIfNull(System.getProperty(JAVA_VENDOR_STR), "").toUpperCase(Locale.ROOT).contains(ANDROID)
-            || N.defaultIfNull(System.getProperty(JAVA_VM_VENDOR_STR), "").toUpperCase(Locale.ROOT).contains(ANDROID);
+    public static final boolean IS_PLATFORM_ANDROID = RuntimeInfo.IS_PLATFORM_ANDROID;
 
     // ..
     /**
@@ -758,9 +678,9 @@ public final class IOUtil {
     }
 
     /**
-     * The Java vendor name.
+     * The Java vendor name, sampled with {@link #IS_PLATFORM_ANDROID}.
      */
-    public static final String JAVA_VENDOR = System.getProperty(JAVA_VENDOR_STR);
+    public static final String JAVA_VENDOR = RuntimeInfo.JAVA_VENDOR;
 
     /**
      * The Java class path.
@@ -823,9 +743,9 @@ public final class IOUtil {
     public static final String JAVA_VM_SPECIFICATION_VERSION = System.getProperty("java.vm.specification.version");
 
     /**
-     * The Java Virtual Machine implementation vendor.
+     * The Java Virtual Machine implementation vendor, sampled with {@link #IS_PLATFORM_ANDROID}.
      */
-    public static final String JAVA_VM_VENDOR = System.getProperty(JAVA_VM_VENDOR_STR);
+    public static final String JAVA_VM_VENDOR = RuntimeInfo.JAVA_VM_VENDOR;
 
     /**
      * The Java Virtual Machine implementation version.
@@ -837,28 +757,6 @@ public final class IOUtil {
      */
     public static final String JAVA_IO_TMPDIR = System.getProperty("java.io.tmpdir");
 
-    static final String JAVA_VENDOR_URL = System.getProperty("java.vendor.url");
-
-    static final String JAVA_LIBRARY_PATH = System.getProperty("java.library.path");
-
-    static final String JAVA_COMPILER = System.getProperty("java.compiler");
-
-    static final String JAVA_ENDORSED_DIRS = System.getProperty("java.endorsed.dirs");
-
-    static final String JAVA_EXT_DIRS = System.getProperty("java.ext.dirs");
-
-    // ..
-    static final String JAVA_AWT_FONTS = System.getProperty("java.awt.fonts");
-
-    static final String JAVA_AWT_GRAPHICSENV = System.getProperty("java.awt.graphicsenv");
-
-    static final String JAVA_AWT_HEADLESS = System.getProperty("java.awt.headless");
-
-    static final String JAVA_AWT_PRINTERJOB = System.getProperty("java.awt.printerjob");
-
-    static final String JAVA_UTIL_PREFS_PREFERENCES_FACTORY = System.getProperty("java.util.prefs.PreferencesFactory");
-
-    // ..
     /**
      * The user's current working directory.
      */
@@ -970,33 +868,13 @@ public final class IOUtil {
      */
     public static final int EOF = -1;
 
-    /** Shared "no slicing, caller-thread reading and processing, UTF-8" options for the {@code forEachLine} builder overloads. */
-    private static final LineIterationOptions DEFAULT_LINE_ITERATION_OPTIONS = LineIterationOptions.builder().build();
+    private static final class FileFilters {
+        static final com.landawn.abacus.util.function.BiPredicate<File, File> ALL = (parentDir, file) -> true;
 
-    private static final com.landawn.abacus.util.function.BiPredicate<File, File> all_files_filter = (parentDir, file) -> true;
+        static final com.landawn.abacus.util.function.BiPredicate<File, File> NON_DIRECTORIES = (parentDir, file) -> !file.isDirectory();
 
-    private static final com.landawn.abacus.util.function.BiPredicate<File, File> directories_excluded_filter = (parentDir, file) -> !file.isDirectory();
-
-    /**
-     * The entries {@code forEachLine} reads when it expands a directory: the regular files, links to regular files
-     * included. A dangling or looping link has no lines to read and is left out, as {@code zip} leaves it out of an
-     * archive and {@code sizeOf} out of a total, instead of failing the whole run part-way through when its file is
-     * first opened; a special file - a FIFO, socket or device node - is left out as the copy family and {@code zip}
-     * leave it out, because reading a FIFO blocks until a writer appears, which hung the whole run for ever (a
-     * FIFO or device named as the source itself is still read, see {@code checkLineSource}).
-     */
-    private static final com.landawn.abacus.util.function.BiPredicate<File, File> readable_entries_filter = (parentDir, file) -> {
-        try {
-            return Files.isRegularFile(file.toPath());
-        } catch (final InvalidPathException e) {
-            // A listed name the platform encoding cannot map back to a Path (a legacy-encoded name under a
-            // non-UTF-8 sun.jnu.encoding) aborted the whole forEachLine(dir) run. Judged by java.io instead, so a
-            // real problem is still reported when the file is opened rather than the entry silently vanishing.
-            return file.isFile();
-        }
-    };
-
-    private static final com.landawn.abacus.util.function.BiPredicate<File, File> directories_only_filter = (parentDir, file) -> file.isDirectory();
+        static final com.landawn.abacus.util.function.BiPredicate<File, File> DIRECTORIES = (parentDir, file) -> file.isDirectory();
+    }
 
     private IOUtil() {
         // no instance;
@@ -1044,14 +922,14 @@ public final class IOUtil {
             ret = future.get(HOST_NAME_RESOLVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            logger.warn(e, "Interrupted while resolving the host name");
+            Logging.LOGGER.warn(e, "Interrupted while resolving the host name");
 
             // Leave the attempt in flight: it did not fail, and the next caller can still use its result. A peer may
             // already have cached the name while this caller waited, as in the timeout branch below.
             ret = hostName;
             return ret != null ? ret : UNKNOWN_HOST_NAME;
         } catch (final TimeoutException e) {
-            logger.error(e, "Timed out resolving the host name after {} seconds", HOST_NAME_RESOLVE_TIMEOUT_SECONDS);
+            Logging.LOGGER.error(e, "Timed out resolving the host name after {} seconds", HOST_NAME_RESOLVE_TIMEOUT_SECONDS);
 
             // Deliberately not cancelled: a native name lookup may ignore interruption, so cancelling would
             // not free the resolver thread. The attempt stays in flight for a later caller to reuse, but the
@@ -1061,7 +939,7 @@ public final class IOUtil {
             ret = hostName;
             return ret != null ? ret : UNKNOWN_HOST_NAME;
         } catch (final Exception e) {
-            logger.error(e, "Failed to get host name");
+            Logging.LOGGER.error(e, "Failed to get host name");
             ret = null;
         }
 
@@ -1103,21 +981,22 @@ public final class IOUtil {
             }
 
             if (hostNameResolver == null) {
-                // Allow the core worker thread to time out when idle so an interrupted caller does not leave
-                // the daemon thread parked for the lifetime of the JVM if no subsequent getHostName() arrives.
-                final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 1L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
-                    final Thread thread = new Thread(r, "abacus-hostname-resolver");
-                    thread.setDaemon(true);
-                    return thread;
-                });
-                executor.allowCoreThreadTimeOut(true);
-                hostNameResolver = executor;
+                hostNameResolver = newHostNameResolver();
             }
 
             hostNameFuture = hostNameResolver.submit(() -> InetAddress.getLocalHost().getHostName());
 
             return hostNameFuture;
         }
+    }
+
+    private static ThreadPoolExecutor newHostNameResolver() {
+        // A native lookup can continue past the caller's timeout. Keep its worker free of request-specific state.
+        final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 1L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(),
+                Thread.ofPlatform().name("abacus-hostname-resolver").daemon(true).inheritInheritableThreadLocals(false).factory());
+        // An interrupted caller might never return to release the resolver after the lookup completes.
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     /**
@@ -1602,49 +1481,35 @@ public final class IOUtil {
      * Reads everything {@code is} - the stream {@code withOpenedFile} opened for
      * {@code source} - still holds.
      *
-     * <p>C-649: for a plain file (the branch of {@code openFile} that hands back the {@link FileInputStream} itself, not a
-     * {@code .gz}/{@code .zip} decompressor whose output size is unknown) the result is sized from {@code source.length()}
-     * up front and read into directly, instead of starting at the 16 KB pooled buffer and growing it by 1.75x with a copy
-     * at every step (~22 copies and 3x the time of {@code Files.readAllBytes} for a 64 MB file). The length is only a
-     * hint: a file that grew after it was measured is read on through the growth loop, and one that shrank is trimmed.
-     * A file longer than the largest possible array fails as soon as that array is full and one more byte can be read
-     * (C-688), rather than after reading the rest of it.
+     * <p>A plain file supplies a length hint for allocating the result. If the file shrinks, the result
+     * is trimmed. Additional bytes from a growing file are read in blocks. Large hints are checked
+     * against the open channel before allocating an array or rejecting the read.</p>
      *
      * @throws IOException if reading fails
      * @throws OutOfMemoryError if the content does not fit in a byte array
      */
     private static byte[] readAllBytesOfOpenedFile(final File source, final InputStream is) throws IOException {
-        if (!(is instanceof FileInputStream)) {
+        if (!(is instanceof FileInputStream file)) {
             return readBytes(is, 0, Long.MAX_VALUE);
         }
 
-        final long length = source.length(); // 0 for a missing length (a device, a pipe, a /proc file): growth path
+        // A path can be replaced or truncated after opening. Verify large hints
+        // against the open handle before committing a large array to this read.
+        final long hint = source.length();
+        final long length = hint > ONE_MB ? file.getChannel().size() : hint;
 
         if (length > N.MAX_ARRAY_SIZE) {
-            if (((FileInputStream) is).getChannel().size() > N.MAX_ARRAY_SIZE) {
-                throw new OutOfMemoryError("Required array size too large");
-            }
+            throw new OutOfMemoryError("Required array size too large");
+        }
 
+        if (length <= 0) {
+            // Some readable files and devices have no length.
             return readBytes(is, 0, Long.MAX_VALUE);
         }
 
-        final int expected = (int) Math.max(length, 0);
-
-        if (expected == 0) {
-            return readBytes(is, 0, Long.MAX_VALUE);
-        }
-
+        final int expected = (int) length;
         final byte[] bytes = new byte[expected];
-        int count = 0;
-        int cnt = 0;
-
-        while (count < expected && EOF != (cnt = read(is, bytes, count, expected - count))) {
-            if (cnt == 0) {
-                break;
-            }
-
-            count += cnt;
-        }
+        final int count = fillBlock(is, bytes, expected, BlockReader.BYTES);
 
         if (count < expected) {
             // The file shrank after it was measured.
@@ -1805,11 +1670,9 @@ public final class IOUtil {
 
     /**
      * The read loop of {@link #readBytes(InputStream, long, long)} and {@link #readAllBytesToString(InputStream, Charset)}.
-     * Reads {@code source} into the pooled read buffer, growing into a private array by 1.75x when that fills up, until the
-     * end of input, a zero-length read or {@code maxLength} bytes, and hands what was read to {@code finisher} before the
-     * pooled buffer goes back to the pool. Content that outgrew the pooled buffer is first trimmed into an exact-size array
-     * (unless the grown array is exactly full) and the grown array is dropped, so it does not stay reachable while the
-     * finisher works on the trimmed copy - while a big text is decoded, for instance.
+     * A plain {@link ByteArrayInputStream} has an exact remaining length, so its result can be sized up front.
+     * Other inputs start in a pooled buffer. Larger inputs are collected in blocks and assembled once
+     * before decoding. The finisher runs while the pooled buffer is still borrowed.
      *
      * @param <R> the result type.
      * @param source the stream to read, already checked to be non-{@code null}.
@@ -1819,67 +1682,136 @@ public final class IOUtil {
      * @return the result of {@code finisher}.
      * @throws IOException if reading the input fails.
      */
-    private static <R> R readFully(final InputStream source, final long maxLength, final Charset charset, final ReadFinisher<R> finisher) throws IOException {
-        final byte[] buf = Objectory.createByteArrayBuffer();
-        byte[] byteArray = buf;
-        int arrayLength = byteArray.length;
+    private static <R> R readFully(final InputStream source, long maxLength, final Charset charset, final ReadFinisher<R> finisher) throws IOException {
+        // Only the exact JDK class guarantees that available() is the number of bytes left. Subclasses can
+        // change both that estimate and the bulk-read behavior, so they still use the general loop below.
+        if (source.getClass() == ByteArrayInputStream.class) {
+            final int length = (int) Math.min(maxLength, source.available());
 
-        int count = 0;
-        int cnt = 0;
-
-        try {
-            while (count < maxLength && EOF != (cnt = read(source, byteArray, count, (int) Math.min(maxLength - count, arrayLength - count)))) { // NOSONAR
-                if (cnt == 0) {
-                    break;
-                }
-
-                count += cnt;
-
-                if (count < maxLength && count >= arrayLength) {
-                    // Grow by 1.75x. The multiplication is done in floating point and kept in a long so that it
-                    // cannot wrap the way `arrayLength * 7 / 4` would once arrayLength passes Integer.MAX_VALUE/7.
-                    final long newCapacityLong = (long) (arrayLength * 1.75);
-                    final int newCapacity;
-
-                    if (newCapacityLong > maxLength || newCapacityLong > N.MAX_ARRAY_SIZE) {
-                        newCapacity = (int) N.min(maxLength, N.MAX_ARRAY_SIZE);
-                    } else {
-                        newCapacity = (int) newCapacityLong;
-                    }
-
-                    if (newCapacity <= arrayLength) {
-                        // The array is full at the largest size an array can have, but the source may have ended
-                        // exactly there: probe one more byte (through read(..), so a zero read is retried rather
-                        // than taken for a byte) and return what was read on end of input instead of failing.
-                        if (read(source, new byte[1], 0, 1) <= 0) {
-                            break;
-                        }
-
-                        throw new OutOfMemoryError("Required array size too large");
-                    }
-
-                    byteArray = Arrays.copyOf(byteArray, newCapacity);
-                    arrayLength = byteArray.length;
-                }
-            }
-
-            if (count <= 0) {
+            if (length <= 0) {
                 return finisher.finish(N.EMPTY_BYTE_ARRAY, 0, false, charset);
             }
 
-            if (byteArray == buf) {
-                return finisher.finish(buf, count, true, charset);
+            // Byte-array results need their own storage anyway. For small text, decoding directly from the
+            // pooled buffer still avoids the intermediate allocation.
+            if (charset == null || length > Objectory.BUFFER_SIZE) {
+                if (length > N.MAX_ARRAY_SIZE) {
+                    throw new OutOfMemoryError("Required array size too large");
+                }
+
+                final byte[] content = new byte[length];
+                final int count = source.readNBytes(content, 0, length);
+
+                // A concurrent read between available() and readNBytes() can shorten the result.
+                return finisher.finish(count == length ? content : Arrays.copyOf(content, count), count, false, charset);
             }
 
-            // A grown array is private to this call and never pooled: when it is exactly full (the read stopped at
-            // maxLength, the capacity the last growth was capped to) it already is the content - skip the copy.
-            final byte[] content = count == arrayLength ? byteArray : N.copyOfRange(byteArray, 0, count);
-            byteArray = null; // NOSONAR - the grown array must not stay reachable while the finisher works on its trimmed copy
+            // Avoid growing a completely full pooled buffer just to discover EOF.
+            maxLength = length;
+        }
 
-            return finisher.finish(content, count, false, charset);
+        final byte[] buf = Objectory.createByteArrayBuffer();
+
+        try {
+            final int count = fillBlock(source, buf, (int) Math.min(maxLength, buf.length), BlockReader.BYTES);
+
+            if (count == 0) {
+                return finisher.finish(N.EMPTY_BYTE_ARRAY, 0, false, charset);
+            }
+
+            if (count == buf.length && count < maxLength) {
+                final byte[] content = readRemainingBlocks(source, buf, buf.length, maxLength, BlockReader.BYTES, byte[]::new);
+                if (content != buf) {
+                    return finisher.finish(content, content.length, false, charset);
+                }
+            }
+
+            return finisher.finish(buf, count, true, charset);
         } finally {
             Objectory.recycle(buf);
         }
+    }
+
+    @FunctionalInterface
+    interface BlockReader<S, A> {
+        BlockReader<InputStream, byte[]> BYTES = InputStream::read;
+        BlockReader<Reader, char[]> CHARS = Reader::read;
+
+        int read(S source, A buffer, int offset, int length) throws IOException;
+    }
+
+    private static <S, A> int readChunk(final S source, final A buffer, final int offset, final int size, final BlockReader<S, A> reader) throws IOException {
+        final int count = reader.read(source, buffer, offset, size);
+        return checkedReadCount(count == 0 ? reader.read(source, buffer, offset, size) : count, size);
+    }
+
+    // A short fill signals end of input. The public read overloads also return a
+    // short count after one stall, so using them here can read past an EOF that
+    // was observed after partial progress, for instance on an interactive reader.
+    private static <S, A> int fillBlock(final S source, final A buffer, final int size, final BlockReader<S, A> reader) throws IOException {
+        return fillBlock(source, buffer, 0, size, reader);
+    }
+
+    static <S, A> int fillBlock(final S source, final A buffer, final int offset, final int size, final BlockReader<S, A> reader) throws IOException {
+        int count = 0;
+        while (count < size) {
+            final int n = readChunk(source, buffer, offset + count, size - count, reader);
+            if (n <= 0) {
+                break;
+            }
+
+            count += n;
+        }
+
+        return count;
+    }
+
+    // The first block is full and belongs to Objectory. Keep subsequent blocks
+    // separate so a large input is copied just once, into its exact-size result.
+    // Return the first block by identity if no further data was available. Its
+    // caller must still copy or decode it before returning it to the pool.
+    private static <S, A> A readRemainingBlocks(final S source, final A first, final int blockSize, final long maxLength, final BlockReader<S, A> reader,
+            final IntFunction<A> allocate) throws IOException {
+        final int limit = (int) Math.min(maxLength, N.MAX_ARRAY_SIZE);
+        final List<A> blocks = new ArrayList<>();
+        int total = blockSize;
+
+        while (total < limit) {
+            final int size = Math.min(blockSize, limit - total);
+            final A block = allocate.apply(size);
+            final int count = fillBlock(source, block, size, reader);
+
+            if (count > 0) {
+                blocks.add(block);
+                total += count;
+            }
+
+            if (count < size) {
+                break;
+            }
+        }
+
+        // At the array ceiling, distinguish an exact fit from overflow. Never
+        // probe beyond a caller-supplied limit on a bounded read.
+        if (total == N.MAX_ARRAY_SIZE && total < maxLength && readChunk(source, allocate.apply(1), 0, 1, reader) > 0) {
+            throw new OutOfMemoryError("Required array size too large");
+        }
+
+        if (blocks.isEmpty()) {
+            return first;
+        }
+
+        final A result = allocate.apply(total);
+        System.arraycopy(first, 0, result, 0, blockSize);
+        int offset = blockSize;
+
+        for (final A block : blocks) {
+            final int length = Math.min(blockSize, total - offset);
+            System.arraycopy(block, 0, result, offset, length);
+            offset += length;
+        }
+
+        return result;
     }
 
     /**
@@ -2016,9 +1948,6 @@ public final class IOUtil {
      * @throws OutOfMemoryError if the stream is too large to be read into a character array.
      */
     public static char[] readAllChars(final InputStream source, final Charset charset) throws IllegalArgumentException, UncheckedIOException {
-        // Validated here, not left to newInputStreamReader below, so a null stream is reported as 'source' -
-        // the caller's own argument name, and the one this javadoc names - exactly as the readAllBytes twin
-        // and every Reader overload of this family already report it.
         N.checkArgNotNull(source, cs.source);
 
         final Reader reader = createReader(source, charset);
@@ -2291,54 +2220,22 @@ public final class IOUtil {
         }
 
         final char[] buf = Objectory.createCharArrayBuffer();
-        char[] charArray = buf;
-        int arrayLength = charArray.length;
-
-        int count = 0;
-        int cnt = 0;
 
         try {
-            while (count < maxLength && EOF != (cnt = read(source, charArray, count, (int) Math.min(maxLength - count, arrayLength - count)))) { // NOSONAR
-                if (cnt == 0) {
-                    break;
-                }
+            final int count = fillBlock(source, buf, (int) Math.min(maxLength, buf.length), BlockReader.CHARS);
 
-                count += cnt;
-
-                if (count < maxLength && count >= arrayLength) {
-                    // Grow by 1.75x. The multiplication is done in floating point and kept in a long so that it
-                    // cannot wrap the way `arrayLength * 7 / 4` would once arrayLength passes Integer.MAX_VALUE/7.
-                    final long newCapacityLong = (long) (arrayLength * 1.75);
-                    final int newCapacity;
-
-                    if (newCapacityLong > maxLength || newCapacityLong > N.MAX_ARRAY_SIZE) {
-                        newCapacity = (int) N.min(maxLength, N.MAX_ARRAY_SIZE);
-                    } else {
-                        newCapacity = (int) newCapacityLong;
-                    }
-
-                    if (newCapacity <= arrayLength) {
-                        // See readBytes(InputStream, long, long): a source that ends exactly at the largest array
-                        // size is returned, not failed; one more char is probed before giving up.
-                        if (read(source, new char[1], 0, 1) <= 0) {
-                            break;
-                        }
-
-                        throw new OutOfMemoryError("Required array size too large");
-                    }
-
-                    charArray = Arrays.copyOf(charArray, newCapacity);
-                    arrayLength = charArray.length;
-                }
-            }
-
-            if (count <= 0) {
+            if (count == 0) {
                 return N.EMPTY_CHAR_ARRAY;
             }
 
-            // A grown array is private to this call and never pooled: when it is exactly full (the read stopped at
-            // maxLength, the capacity the last growth was capped to) it already is the result - skip the final copy.
-            return charArray != buf && count == arrayLength ? charArray : N.copyOfRange(charArray, 0, count);
+            if (count == buf.length && count < maxLength) {
+                final char[] content = readRemainingBlocks(source, buf, buf.length, maxLength, BlockReader.CHARS, char[]::new);
+                if (content != buf) {
+                    return content;
+                }
+            }
+
+            return N.copyOfRange(buf, 0, count);
         } finally {
             Objectory.recycle(buf);
         }
@@ -2458,8 +2355,8 @@ public final class IOUtil {
      * }
      * }</pre>
      *
-     * <p><b>Zero-length reads:</b> the bytes are read through {@link #read(InputStream, byte[], int, int)}, so a
-     * source whose first read returns zero is retried rather than failed (see the class contract). The decoded
+     * <p><b>Zero-length reads:</b> one zero-byte read is retried. A second consecutive zero
+     * ends the read, preserving bytes received so far. The decoded
      * {@code InputStream} text overloads - {@link #readAllChars(InputStream)}, {@code readChars},
      * {@code readToString(InputStream, offset, maxLength)} and the line readers - are driven by the JDK decoder
      * instead and throw {@link UncheckedIOException} on such a read.
@@ -2492,8 +2389,8 @@ public final class IOUtil {
      * }
      * }</pre>
      *
-     * <p><b>Zero-length reads:</b> the bytes are read through {@link #read(InputStream, byte[], int, int)}, so a
-     * source whose first read returns zero is retried rather than failed (see the class contract). The decoded
+     * <p><b>Zero-length reads:</b> one zero-byte read is retried. A second consecutive zero
+     * ends the read, preserving bytes received so far. The decoded
      * {@code InputStream} text overloads - {@link #readAllChars(InputStream)}, {@code readChars},
      * {@code readToString(InputStream, offset, maxLength)} and the line readers - are driven by the JDK decoder
      * instead and throw {@link UncheckedIOException} on such a read.
@@ -2523,9 +2420,8 @@ public final class IOUtil {
      * {@link #readBytes(InputStream, long, long)}, with no length limit - exactly as {@link #readAllBytes(InputStream)} reads
      * it. Only the end differs: content that still fits the pooled read buffer is decoded straight from it by a java.base
      * charset, instead of first being copied into an exact-size array that is decoded once and dropped. A caller-supplied
-     * {@code Charset} implementation is still handed that private copy, never the shared pooled array. Content that outgrew
-     * the buffer is decoded from its exact-size trimmed copy, as before, so the larger grown array is not kept reachable
-     * while a big text is decoded.
+     * {@code Charset} implementation is still handed a private copy, never the pooled array. Larger inputs
+     * are decoded from the exact-size result once the intermediate blocks have been released.
      *
      * @param source the stream to read, must not be {@code null}.
      * @param charset the resolved charset to decode with.
@@ -2577,44 +2473,7 @@ public final class IOUtil {
      * @throws OutOfMemoryError if the reader's content is too large to be read into a string.
      */
     public static String readAllToString(final Reader source) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
-
-        // Accumulated directly instead of via readAllChars(..): that builds the whole content as a char[]
-        // (grown, then trimmed into an exact-size copy) which String.valueOf(..) then copies a second time -
-        // three passes over a size this method's own javadoc already warns about, where two will do.
-        StringBuilder sb = null;
-        final char[] buf = Objectory.createCharArrayBuffer();
-
-        try {
-            int count = 0;
-            int cnt = 0;
-
-            while (count < buf.length && (cnt = read(source, buf, count, buf.length - count)) > 0) {
-                count += cnt;
-            }
-
-            if (count == 0) {
-                return Strings.EMPTY;
-            }
-
-            if (count < buf.length) {
-                return new String(buf, 0, count);
-            }
-
-            sb = Objectory.createStringBuilder();
-            sb.append(buf, 0, count);
-
-            while ((cnt = read(source, buf, 0, buf.length)) > 0) {
-                sb.append(buf, 0, cnt);
-            }
-
-            return sb.toString();
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            Objectory.recycle(buf);
-            Objectory.recycle(sb);
-        }
+        return readToString(source, 0, Integer.MAX_VALUE);
     }
 
     /**
@@ -2829,8 +2688,7 @@ public final class IOUtil {
         N.checkArgNotNegative(offset, cs.offset);
         N.checkArgNotNegative(maxLength, cs.maxLength);
 
-        // C-603: accumulated into a pooled StringBuilder, as readAllToString(Reader) is, instead of through
-        // readChars(..) - whose grown-then-trimmed char[] String.valueOf(..) then copied a third time.
+        // Accumulate directly so the decoder never needs an intermediate exact-size array.
         try {
             if ((maxLength == 0) || ((offset > 0) && (skip(source, offset) < offset))) {
                 return Strings.EMPTY;
@@ -2840,13 +2698,7 @@ public final class IOUtil {
             final char[] buf = Objectory.createCharArrayBuffer();
 
             try {
-                final int firstLimit = Math.min(maxLength, buf.length);
-                int count = 0;
-                int cnt = 0;
-
-                while (count < firstLimit && (cnt = read(source, buf, count, firstLimit - count)) > 0) {
-                    count += cnt;
-                }
+                int count = fillBlock(source, buf, Math.min(maxLength, buf.length), BlockReader.CHARS);
 
                 if (count == 0) {
                     return Strings.EMPTY;
@@ -2859,7 +2711,8 @@ public final class IOUtil {
                 sb = Objectory.createStringBuilder();
                 sb.append(buf, 0, count);
 
-                while (count < maxLength && (cnt = read(source, buf, 0, Math.min(maxLength - count, buf.length))) > 0) {
+                int cnt;
+                while (count < maxLength && (cnt = readChunk(source, buf, 0, Math.min(maxLength - count, buf.length), BlockReader.CHARS)) > 0) {
                     sb.append(buf, 0, cnt);
                     count += cnt;
                 }
@@ -3260,12 +3113,10 @@ public final class IOUtil {
      * Reads a specified number of lines from a {@code Reader} into a list of strings, starting from a given line offset.
      * The input reader is not closed by this method.
      *
-     * <p><b>Reader position:</b> the reader is left immediately after the last line returned, so the caller can
-     * carry on reading from it. Exactness costs a character-at-a-time read, plus one character of look-ahead to
-     * tell a lone {@code '\r'} from the first half of {@code "\r\n"}; a reader supporting
-     * {@link Reader#mark(int)} is put back exactly (the look-ahead sets a mark of its own, so a mark the caller
-     * had set before the call no longer holds), and for one that does not, only a lone {@code '\r'} ending
-     * the last line read keeps a character the caller would otherwise still see. A source that is already a
+     * <p>A {@link PushbackReader} or a reader supporting {@link Reader#mark(int)} preserves the
+     * character after a lone {@code '\r'}. Checking for a following {@code '\n'} replaces any
+     * existing mark. With neither capability, a final lone {@code '\r'} may consume the first
+     * character of the next line. A source that is already a
      * {@link java.io.BufferedReader} is read through directly. Character-at-a-time reading can be slower
      * than buffered reading; prefer {@link #readAllLines(Reader)} when the entire remaining input is wanted.
      *
@@ -3397,12 +3248,10 @@ public final class IOUtil {
      * Reads the first line from a {@code Reader}.
      * The input reader is not closed by this method.
      *
-     * <p><b>Reader position:</b> the reader is left immediately after the last line returned, so the caller can
-     * carry on reading from it. Exactness costs a character-at-a-time read, plus one character of look-ahead to
-     * tell a lone {@code '\r'} from the first half of {@code "\r\n"}; a reader supporting
-     * {@link Reader#mark(int)} is put back exactly (the look-ahead sets a mark of its own, so a mark the caller
-     * had set before the call no longer holds), and for one that does not, only a lone {@code '\r'} ending
-     * the last line read keeps a character the caller would otherwise still see. A source that is already a
+     * <p>A {@link PushbackReader} or a reader supporting {@link Reader#mark(int)} preserves the
+     * character after a lone {@code '\r'}. Checking for a following {@code '\n'} replaces any
+     * existing mark. With neither capability, a final lone {@code '\r'} may consume the first
+     * character of the next line. A source that is already a
      * {@link java.io.BufferedReader} is read through directly, at full speed and exactly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3513,24 +3362,75 @@ public final class IOUtil {
     public static String readLastLine(final Reader source) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(source, cs.source);
 
-        final boolean isBufferedReader = IOUtil.isBufferedReader(source);
-        final BufferedReader br = isBufferedReader ? (BufferedReader) source : Objectory.createBufferedReader(source); //NOSONAR
-
         try {
-            String ret = null;
-            String line = null;
+            if (source instanceof BufferedReader buffered) {
+                // Honor the caller's readLine() implementation and any pending CRLF state.
+                String last = null;
+                for (String line = buffered.readLine(); line != null; line = buffered.readLine()) {
+                    last = line;
+                }
 
-            while ((line = br.readLine()) != null) { //NOSONAR
-                ret = line;
+                return last;
             }
 
-            return ret;
+            return readLastLineInBlocks(source);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
-        } finally {
-            if (!isBufferedReader) {
-                Objectory.recycle(br);
+        }
+    }
+
+    // Only the last line in each block can still be the result. Search backward
+    // from the end, ignoring a single trailing terminator. The candidate spans
+    // blocks when there is no earlier separator in this block.
+    private static String readLastLineInBlocks(final Reader source) throws IOException {
+        final char[] block = Objectory.createCharArrayBuffer();
+        StringBuilder last = null;
+        boolean afterCR = false;
+        boolean terminated = false;
+
+        try {
+            int count;
+            while ((count = readChunk(source, block, 0, block.length, BlockReader.CHARS)) > 0) {
+                final int start = afterCR && block[0] == '\n' ? 1 : 0;
+                afterCR = block[count - 1] == '\r';
+
+                if (start == count) {
+                    // The entire block was the LF of a split CRLF.
+                    continue;
+                }
+
+                int end = count;
+                if (block[end - 1] == '\n') {
+                    end--;
+                }
+                if (end > start && block[end - 1] == '\r') {
+                    end--;
+                }
+
+                int from = end;
+                while (from > start && block[from - 1] != '\n' && block[from - 1] != '\r') {
+                    from--;
+                }
+
+                if (last == null) {
+                    last = Objectory.createStringBuilder();
+                } else if (terminated || from > start) {
+                    if (last.capacity() > Objectory.BUFFER_SIZE) {
+                        // Objectory discards oversized builders. Release a long preceding line now.
+                        last = Objectory.createStringBuilder();
+                    } else {
+                        last.setLength(0);
+                    }
+                }
+
+                last.append(block, from, end - from);
+                terminated = end != count;
             }
+
+            return last == null ? null : last.toString();
+        } finally {
+            Objectory.recycle(block);
+            Objectory.recycle(last);
         }
     }
 
@@ -3602,12 +3502,10 @@ public final class IOUtil {
      * Reads a specific line from a {@code Reader} and returns it as a {@code String}.
      * The line to read is determined by the provided line index (0-based). The input reader is not closed by this method.
      *
-     * <p><b>Reader position:</b> the reader is left immediately after the last line returned, so the caller can
-     * carry on reading from it. Exactness costs a character-at-a-time read, plus one character of look-ahead to
-     * tell a lone {@code '\r'} from the first half of {@code "\r\n"}; a reader supporting
-     * {@link Reader#mark(int)} is put back exactly (the look-ahead sets a mark of its own, so a mark the caller
-     * had set before the call no longer holds), and for one that does not, only a lone {@code '\r'} ending
-     * the last line read keeps a character the caller would otherwise still see. A source that is already a
+     * <p>A {@link PushbackReader} or a reader supporting {@link Reader#mark(int)} preserves the
+     * character after a lone {@code '\r'}. Checking for a following {@code '\n'} replaces any
+     * existing mark. With neither capability, a final lone {@code '\r'} may consume the first
+     * character of the next line. A source that is already a
      * {@link java.io.BufferedReader} is read through directly, at full speed and exactly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3743,7 +3641,7 @@ public final class IOUtil {
      * @return the total number of bytes read into the buffer, or -1 if there is no more data because the end of the stream has been reached
      *         (a first read of zero whose retry reports end of stream counts as the end, as in {@link #read(InputStream, byte[], int, int)}).
      * @throws IllegalArgumentException if {@code source} or {@code buf} is {@code null}.
-     * @throws IOException if reading from {@code source} fails
+     * @throws IOException if reading from {@code source} fails or the source reports more elements than requested.
      */
     public static int read(final InputStream source, final byte[] buf) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(source, cs.source);
@@ -3779,7 +3677,7 @@ public final class IOUtil {
      *         that reports it at once is; a zero on both reads is reported as 0 (no progress, not the end).
      * @throws IllegalArgumentException if {@code source} or {@code buf} is {@code null}.
      * @throws IndexOutOfBoundsException if {@code offset} or {@code length} is out of bounds for {@code buf}.
-     * @throws IOException if reading from {@code source} fails
+     * @throws IOException if reading from {@code source} fails or the source reports more elements than requested.
      */
     public static int read(final InputStream source, final byte[] buf, final int offset, final int length)
             throws IllegalArgumentException, IndexOutOfBoundsException, IOException {
@@ -3792,7 +3690,7 @@ public final class IOUtil {
             return 0;
         }
 
-        int n = source.read(buf, offset, length);
+        int n = checkedReadCount(source.read(buf, offset, length), length);
 
         if (n < 0) {
             return EOF;
@@ -3803,7 +3701,7 @@ public final class IOUtil {
         }
 
         while (n < length) {
-            final int n1 = source.read(buf, offset + n, length - n);
+            final int n1 = checkedReadCount(source.read(buf, offset + n, length - n), length - n);
 
             if (n1 < 0) {
                 // C-607: a first read of zero whose retry reports end of stream IS end of stream - nothing was
@@ -3988,7 +3886,7 @@ public final class IOUtil {
      * @return the total number of chars read into the buffer, or -1 if there is no more data because the end of the stream has been reached
      *         (a first read of zero whose retry reports end of stream counts as the end, as in {@link #read(Reader, char[], int, int)}).
      * @throws IllegalArgumentException if {@code source} or {@code buf} is {@code null}.
-     * @throws IOException if reading from {@code source} fails
+     * @throws IOException if reading from {@code source} fails or the source reports more elements than requested.
      */
     public static int read(final Reader source, final char[] buf) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(source, cs.source);
@@ -4024,7 +3922,7 @@ public final class IOUtil {
      *         that reports it at once is; a zero on both reads is reported as 0 (no progress, not the end).
      * @throws IllegalArgumentException if {@code source} or {@code buf} is {@code null}.
      * @throws IndexOutOfBoundsException if {@code offset} or {@code length} is out of bounds for {@code buf}.
-     * @throws IOException if reading from {@code source} fails
+     * @throws IOException if reading from {@code source} fails or the source reports more elements than requested.
      */
     public static int read(final Reader source, final char[] buf, final int offset, final int length)
             throws IllegalArgumentException, IndexOutOfBoundsException, IOException {
@@ -4037,7 +3935,7 @@ public final class IOUtil {
             return 0;
         }
 
-        int n = source.read(buf, offset, length);
+        int n = checkedReadCount(source.read(buf, offset, length), length);
 
         if (n < 0) {
             return EOF;
@@ -4048,7 +3946,7 @@ public final class IOUtil {
         }
 
         while (n < length) {
-            final int n1 = source.read(buf, offset + n, length - n);
+            final int n1 = checkedReadCount(source.read(buf, offset + n, length - n), length - n);
 
             if (n1 < 0) {
                 // C-607: see read(InputStream, byte[], int, int) - a first read of zero whose retry reports end of
@@ -4071,6 +3969,17 @@ public final class IOUtil {
         return n;
     }
 
+    // An invalid positive count can advance past the end of the destination
+    // or expose unwritten data when the buffer belongs to the pool.
+    static int checkedReadCount(final int count, final int requested) throws IOException {
+        if (count > requested) {
+            throw new IOException("Read reported " + count + " elements for a request of " + requested);
+        }
+
+        // Keep a malformed negative count from moving a buffer cursor backwards.
+        return count < 0 ? EOF : count;
+    }
+
     /**
      * Validates an {@code (offset, len)} pair against a buffer length for the low-level {@code read(..)} overloads.
      *
@@ -4091,17 +4000,97 @@ public final class IOUtil {
     }
 
     static InputStreamReader createReader(final InputStream source, final Charset encoding) {
-        return IOUtil.newInputStreamReader(source, encoding); // newInputStreamReader already maps a null charset to UTF-8
+        // A plain byte array has a fixed end. A subclass can implement its own read protocol.
+        final InputStream input = source.getClass() == ByteArrayInputStream.class || source instanceof InputSegment ? source : new InputSegment(source);
+        return new InputStreamReader(input, checkCharset(encoding)); // NOSONAR
+    }
+
+    // A decoder can return characters after observing EOF, for example when replacing
+    // an incomplete final UTF-8 sequence. Properties.load can also ask for another line
+    // after EOF terminated the last one. Remember the boundary for this operation only.
+    // Another read of the original stream could block or consume the next input.
+    private static class InputSegment extends FilterInputStream {
+        private boolean end;
+        private boolean endAtMark;
+
+        InputSegment(final InputStream source) {
+            super(source);
+        }
+
+        private int record(final int count) {
+            end = count < 0;
+            return end ? EOF : count;
+        }
+
+        @Override
+        public int read() throws IOException {
+            return end ? EOF : record(in.read());
+        }
+
+        @Override
+        public int read(final byte[] bytes) throws IOException {
+            if (bytes.length == 0) {
+                return 0;
+            }
+            return end ? EOF : record(checkedReadCount(in.read(bytes), bytes.length));
+        }
+
+        @Override
+        public int read(final byte[] bytes, final int offset, final int length) throws IOException {
+            checkBufferRange(offset, length, bytes.length);
+            if (length == 0) {
+                return 0;
+            }
+
+            // Let the JDK decoder report a zero-byte read as before.
+            return end ? EOF : record(checkedReadCount(in.read(bytes, offset, length), length));
+        }
+
+        @Override
+        public int available() throws IOException {
+            return end ? 0 : in.available();
+        }
+
+        @Override
+        public long skip(final long count) throws IOException {
+            if (end && count >= 0) {
+                return 0;
+            }
+
+            if (count > 0) {
+                // A delegate skip can swallow the first EOF or loop forever on a stalled read.
+                // Retain direct seeks where IOUtil.skip can tell how much input remains.
+                final long skipped = IOUtil.skip(in.getClass() == ByteArrayInputStream.class || in.getClass() == FileInputStream.class ? in : this, count);
+                end = skipped < count;
+                return skipped;
+            }
+
+            final long skipped = in.skip(count);
+            if (skipped < 0) {
+                end = false;
+            }
+            return skipped;
+        }
+
+        @Override
+        public synchronized void mark(final int limit) {
+            in.mark(limit);
+            endAtMark = end;
+        }
+
+        @Override
+        public synchronized void reset() throws IOException {
+            in.reset();
+            end = endAtMark;
+        }
     }
 
     /**
      * Wraps {@code reader} in a pooled buffer, applies {@code action} to it, and returns the buffer to the pool.
      *
-     * <p>For a reader this class has just opened and will discard. The line-slicing {@code Reader} overloads
-     * read one character at a time so that a <i>caller-owned</i> reader is never read past the line it returns
-     * (see {@link ExactLineReader}); that costs real throughput and buys nothing for a reader nobody outside
-     * this call can observe, so the {@code File} and {@code InputStream} entry points hand in a buffer instead
-     * and take the fast path.
+     * <p>{@link ExactLineReader} reads a plain caller-owned reader one character at a time to keep
+     * lookahead to a minimum. The {@code File} and {@code InputStream} overloads own their readers
+     * and can buffer them for higher throughput.</p>
      *
      * @param <R>    the result type.
      * @param <E>    the exception {@code action} may throw.
@@ -4122,7 +4111,7 @@ public final class IOUtil {
     }
 
     /**
-     * Reads lines from a caller-owned {@link Reader} without reading past the line it hands back.
+     * Reads lines from a caller-owned {@link Reader} with at most one character of lookahead after {@code '\r'}.
      *
      * <p>The line-slicing overloads used to wrap a non-{@code BufferedReader} source in a pooled buffer and
      * then throw that buffer away, so {@code readFirstLine(reader)} returned line 1 and left the caller holding
@@ -4134,13 +4123,9 @@ public final class IOUtil {
      * {@link #withPooledBufferedReader(Reader, Throwables.Function)}), so they never pay the character-at-a-time
      * cost either.
      *
-     * <p>Line terminators are {@link java.io.BufferedReader#readLine()}'s: {@code '\n'}, {@code '\r'} or
-     * {@code "\r\n"}. Telling a lone {@code '\r'} apart from the first half of {@code "\r\n"} needs one
-     * character of look-ahead, which is the one place exactness is not free. A reader that supports
-     * {@link Reader#mark(int)} - {@link StringReader} and {@link java.io.CharArrayReader} among them - is put
-     * back exactly. For one that does not, the character looked at is held here and starts the next line of the
-     * <i>same</i> call, so only a lone {@code '\r'} ending the last line a call reads keeps a character the
-     * caller would otherwise still see.
+     * <p>Line terminators follow {@link BufferedReader#readLine()}. Look ahead after {@code '\r'}
+     * to distinguish it from {@code "\r\n"}. Restore a non-LF character with reset or unread
+     * when supported. Other readers can carry the character only within the same call.</p>
      */
     private static final class ExactLineReader {
 
@@ -4160,7 +4145,7 @@ public final class IOUtil {
         private boolean hasCarry;
 
         /** The one-character buffer of {@link #readSource()}. */
-        private final char[] one = new char[1];
+        private final char[] one;
 
         /** Sticky: once the source (or {@link #buffered}) has reported end of input, it is not asked again. */
         private boolean eof;
@@ -4169,6 +4154,7 @@ public final class IOUtil {
             this.source = source;
             buffered = isBufferedReader(source) ? (BufferedReader) source : null;
             markSupported = buffered == null && source.markSupported();
+            one = buffered == null ? new char[1] : null;
         }
 
         /**
@@ -4221,14 +4207,23 @@ public final class IOUtil {
         }
 
         /**
-         * Advances past the next line without allocating a {@code String} or borrowing {@code sb} on the
-         * unbuffered path.
+         * Advances past the next line. Plain and pooled readers can skip without building a string.
+         * Other buffered readers handle their own line boundaries.
          *
          * @return {@code true} if a line was skipped, {@code false} at end of input.
          * @throws IOException if reading from the underlying reader fails
          */
         @SuppressFBWarnings("RV_DONT_JUST_NULL_CHECK_READLINE")
         boolean skipLine() throws IOException {
+            if (buffered instanceof com.landawn.abacus.util.BufferedReader pooled) {
+                if (eof || !pooled.skipLine()) {
+                    eof = true;
+                    return false;
+                }
+
+                return true;
+            }
+
             if (buffered != null) {
                 return readLine() != null;
             }
@@ -4285,11 +4280,7 @@ public final class IOUtil {
                 return EOF;
             }
 
-            int n = source.read(one, 0, 1);
-
-            if (n == 0) {
-                n = source.read(one, 0, 1);
-            }
+            final int n = readChunk(source, one, 0, 1, BlockReader.CHARS);
 
             if (n > 0) {
                 return one[0];
@@ -4322,8 +4313,13 @@ public final class IOUtil {
             final int c = readSource();
 
             if (c != '\n' && c != EOF) {
-                carry = c;
-                hasCarry = true;
+                if (source instanceof PushbackReader pushback) {
+                    // Reading one character always leaves a free pushback slot, even in a one-character buffer.
+                    pushback.unread(c);
+                } else {
+                    carry = c;
+                    hasCarry = true;
+                }
             }
         }
     }
@@ -4346,7 +4342,7 @@ public final class IOUtil {
      * @throws IOException if opening or writing {@code output} fails
      * @see #writeLine(Object, Charset, File)
      * @see #appendLine(Object, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLine(final Object object, final File output) throws IllegalArgumentException, IOException {
         writeLine(object, DEFAULT_CHARSET, output);
@@ -4373,7 +4369,7 @@ public final class IOUtil {
      *         {@code ISO-2022-CN}, for which {@link Charset#canEncode()} is {@code false}); the charset is checked before the object
      *         is rendered and before {@code output} is opened, so the file is not created or truncated.
      * @see #appendLine(Object, Charset, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLine(final Object object, final Charset charset, final File output)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
@@ -4383,9 +4379,7 @@ public final class IOUtil {
 
         // Render before opening: opening truncates, and a toString() that throws would otherwise leave an
         // existing file empty. appendLine(Object, Charset, File) already works this way.
-        final String line = N.toString(object) + IOUtil.LINE_SEPARATOR_UNIX;
-
-        write(toByteArray(line, encodingCharset), output);
+        writeTextFile(String.valueOf(N.toString(object)), encodingCharset, output, false, true);
     }
 
     /**
@@ -4405,7 +4399,7 @@ public final class IOUtil {
      * @param output the Writer where the object's string representation is to be written, must not be {@code null}.
      * @throws IllegalArgumentException if {@code output} is {@code null}.
      * @throws IOException if writing to {@code output} fails
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLine(final Object object, final Writer output) throws IllegalArgumentException, IOException {
         writeLine(object, output, false);
@@ -4429,21 +4423,15 @@ public final class IOUtil {
      * @param flush if {@code true}, the stream will be flushed after writing the line.
      * @throws IllegalArgumentException if {@code output} is {@code null}.
      * @throws IOException if writing to {@code output} or a requested flush fails
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLine(final Object object, final Writer output, final boolean flush) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(output, cs.output);
 
-        if (object == null) {
-            output.write(Strings.NULL_CHAR_ARRAY);
-        } else {
-            output.write(N.toString(object));
-        }
-
-        output.write(IOUtil.LINE_SEPARATOR_UNIX);
+        writeLineText(output, N.toString(object));
 
         if (flush) {
-            output.flush();
+            flushOutput(output);
         }
     }
 
@@ -4467,7 +4455,7 @@ public final class IOUtil {
      * @throws IOException if opening or writing {@code output} fails
      * @see #writeLines(Iterator, Charset, File)
      * @see #appendLines(Iterator, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterator<?> lines, final File output) throws IllegalArgumentException, IOException {
         writeLines(lines, DEFAULT_CHARSET, output);
@@ -4496,13 +4484,13 @@ public final class IOUtil {
      *         {@code ISO-2022-CN}, for which {@link Charset#canEncode()} is {@code false}); the target is then neither
      *         created nor truncated.
      * @see #appendLines(Iterator, Charset, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterator<?> lines, final Charset charset, final File output)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
         N.checkArgNotNull(output, cs.output);
 
-        try (Writer writer = openFileWriter(output, checkCharset(charset))) {
+        try (Writer writer = openFileWriter(output, charset)) {
             writeLines(lines, writer, true);
         }
     }
@@ -4524,7 +4512,7 @@ public final class IOUtil {
      * @param output the Writer where the objects' string representations are to be written, must not be {@code null}.
      * @throws IllegalArgumentException if {@code output} is {@code null}.
      * @throws IOException if writing to {@code output} fails
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterator<?> lines, final Writer output) throws IllegalArgumentException, IOException {
         writeLines(lines, output, false);
@@ -4551,25 +4539,27 @@ public final class IOUtil {
      *        so every line always reaches {@code output}, flushed or not.)
      * @throws IllegalArgumentException if {@code output} is {@code null}.
      * @throws IOException if writing to {@code output} or a requested flush fails
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterator<?> lines, final Writer output, final boolean flush) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(output, cs.output);
 
         if (N.isEmpty(lines)) {
             if (flush) {
-                output.flush();
+                flushOutput(output);
             }
 
             return;
         }
 
-        final boolean isBufferedWriter = isBufferedWriter(output);
-        final Writer bw = isBufferedWriter ? output : Objectory.createBufferedWriter(output); //NOSONAR
+        String text = N.toString(lines.next());
+        final com.landawn.abacus.util.BufferedWriter pooled = isBufferedWriter(output) ? null
+                : (com.landawn.abacus.util.BufferedWriter) Objectory.createBufferedWriter(output);
+        final Writer bw = pooled == null ? output : pooled;
 
         try {
             while (true) {
-                final String text;
+                writeLineText(bw, text);
 
                 // Only the iteration (hasNext/next and the element's toString) is guarded: when IT fails, the lines
                 // already accepted are sitting in the pooled buffer and releasing it would discard them, so they are
@@ -4581,35 +4571,25 @@ public final class IOUtil {
                         break;
                     }
 
-                    text = nextLineText(lines);
+                    text = N.toString(lines.next());
                 } catch (final RuntimeException | Error e) {
-                    handOverPooledLines(bw, isBufferedWriter, e);
+                    handOverPooledLines(pooled, e);
                     throw e;
                 }
+            }
 
-                writeLineText(bw, text);
+            // Drain only our own buffer. Flushing a caller's buffer or checking
+            // a print destination is a separate, explicitly requested operation.
+            if (pooled != null) {
+                pooled.flushBufferToWriter();
             }
 
             if (flush) {
-                bw.flush();
-            } else if (!isBufferedWriter) {
-                drainPooledWriter((com.landawn.abacus.util.BufferedWriter) bw);
+                flushOutput(output);
             }
         } finally {
-            if (!isBufferedWriter) {
-                releasePooledWriter((BufferedWriter) bw);
-            }
+            Objectory.recycleWithoutFlush(pooled);
         }
-    }
-
-    /**
-     * The text {@code writeLines} writes for the iterator's next element: {@code null} for a {@code null} element
-     * (rendered as the text {@code "null"} by {@code writeLineText}), its {@code toString()} otherwise.
-     */
-    private static String nextLineText(final Iterator<?> lines) {
-        final Object line = lines.next();
-
-        return line == null ? null : N.toString(line);
     }
 
     /**
@@ -4618,12 +4598,8 @@ public final class IOUtil {
      * @throws IOException if writing {@code text} or the line separator to {@code bw} fails
      */
     private static void writeLineText(final Writer bw, final String text) throws IOException {
-        if (text == null) {
-            bw.write(Strings.NULL_CHAR_ARRAY);
-        } else {
-            bw.write(text);
-        }
-
+        // A caller-owned Writer may retain or overwrite an array, so keep shared literal buffers private.
+        bw.write(text == null ? Strings.NULL : text);
         bw.write(IOUtil.LINE_SEPARATOR_UNIX);
     }
 
@@ -4647,7 +4623,7 @@ public final class IOUtil {
      * @throws IOException if opening or writing {@code output} fails
      * @see #writeLines(Iterable, Charset, File)
      * @see #appendLines(Iterable, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterable<?> lines, final File output) throws IllegalArgumentException, IOException {
         writeLines(lines, DEFAULT_CHARSET, output);
@@ -4676,13 +4652,13 @@ public final class IOUtil {
      *         {@code ISO-2022-CN}, for which {@link Charset#canEncode()} is {@code false}); the target is then neither
      *         created nor truncated.
      * @see #appendLines(Iterable, Charset, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterable<?> lines, final Charset charset, final File output)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
         N.checkArgNotNull(output, cs.output);
 
-        try (Writer writer = openFileWriter(output, checkCharset(charset))) {
+        try (Writer writer = openFileWriter(output, charset)) {
             writeLines(lines, writer, true);
         }
     }
@@ -4704,7 +4680,7 @@ public final class IOUtil {
      * @param output the Writer where the objects' string representations are to be written, must not be {@code null}.
      * @throws IllegalArgumentException if {@code output} is {@code null}.
      * @throws IOException if writing to {@code output} fails
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterable<?> lines, final Writer output) throws IllegalArgumentException, IOException {
         writeLines(lines, output, false);
@@ -4731,61 +4707,12 @@ public final class IOUtil {
      *        so every line always reaches {@code output}, flushed or not.)
      * @throws IllegalArgumentException if {@code output} is {@code null}.
      * @throws IOException if writing to {@code output} or a requested flush fails
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void writeLines(final Iterable<?> lines, final Writer output, final boolean flush) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(output, cs.output);
 
-        if (N.isEmptyCollection(lines)) {
-            if (flush) {
-                output.flush();
-            }
-
-            return;
-        }
-
-        final boolean isBufferedWriter = isBufferedWriter(output);
-        final Writer bw = isBufferedWriter ? output : Objectory.createBufferedWriter(output); //NOSONAR
-
-        try {
-            final Iterator<?> iter;
-
-            try {
-                iter = lines.iterator();
-            } catch (final RuntimeException | Error e) {
-                handOverPooledLines(bw, isBufferedWriter, e);
-                throw e;
-            }
-
-            while (true) {
-                final String text;
-
-                // See writeLines(Iterator, Writer, boolean): only the iteration is guarded, so an iteration failure
-                // hands over the accepted lines while a destination failure never re-drives the buffer.
-                try {
-                    if (!iter.hasNext()) {
-                        break;
-                    }
-
-                    text = nextLineText(iter);
-                } catch (final RuntimeException | Error e) {
-                    handOverPooledLines(bw, isBufferedWriter, e);
-                    throw e;
-                }
-
-                writeLineText(bw, text);
-            }
-
-            if (flush) {
-                bw.flush();
-            } else if (!isBufferedWriter) {
-                drainPooledWriter((com.landawn.abacus.util.BufferedWriter) bw);
-            }
-        } finally {
-            if (!isBufferedWriter) {
-                releasePooledWriter((BufferedWriter) bw);
-            }
-        }
+        writeLines(N.isEmptyCollection(lines) ? null : lines.iterator(), output, flush);
     }
 
     /**
@@ -4793,17 +4720,16 @@ public final class IOUtil {
      * (not the destination) failed, so that every line accepted before the failure still reaches the output; a
      * drain failure is attached to the primary failure as a suppressed exception.
      *
-     * @param bw               the writer the lines were written to.
-     * @param isBufferedWriter whether {@code bw} is the caller's own buffer (nothing to drain).
-     * @param primary          the failure being propagated.
+     * @param pooled the pooled writer, or {@code null} for a caller's buffered writer.
+     * @param primary the failure being propagated.
      */
-    private static void handOverPooledLines(final Writer bw, final boolean isBufferedWriter, final Throwable primary) {
-        if (isBufferedWriter) {
+    private static void handOverPooledLines(final com.landawn.abacus.util.BufferedWriter pooled, final Throwable primary) {
+        if (pooled == null) {
             return;
         }
 
         try {
-            drainPooledWriter((com.landawn.abacus.util.BufferedWriter) bw);
+            pooled.flushBufferToWriter();
         } catch (final Throwable suppressed) { // NOSONAR - the primary failure is what propagates; an Error here rides along
             // A source and writer may reuse the same failure; self-suppression would replace it with an IllegalArgumentException.
             if (primary != suppressed) {
@@ -4812,57 +4738,16 @@ public final class IOUtil {
         }
     }
 
-    /**
-     * Hands the characters a pooled {@link BufferedWriter} still holds to the caller's {@code Writer} without
-     * flushing that writer.
-     *
-     * <p>The wrapper has to be drained or its buffered characters are lost when it is recycled - but draining
-     * is not flushing. {@link java.io.BufferedWriter#flush()} also flushes its destination, so
-     * {@code writeLines(.., writer, false)} used to flush the caller's {@code Writer} anyway whenever that
-     * writer was not already a {@code java.io.BufferedWriter} and therefore had to be wrapped: {@code flush}
-     * meant "do not flush" for one kind of {@code Writer} and nothing at all for the other.
-     * {@code flushBufferToWriter()} moves the characters on and leaves the destination alone.
-     *
-     * @param bw the pooled writer to drain.
-     * @throws IOException if writing the buffered characters fails.
-     */
-    private static void drainPooledWriter(final com.landawn.abacus.util.BufferedWriter bw) throws IOException {
-        // C-608: only the pooled writer of this package ever reaches here (a caller's own java.io.BufferedWriter is
-        // never wrapped, so never drained), and the parameter type now says so. The old else-branch was
-        // unreachable, and had it been reached it would have flushed the destination - the one thing this helper
-        // exists not to do. Fully qualified: this file imports java.io.BufferedWriter, so the simple name is the JDK type.
-        bw.flushBufferToWriter();
-    }
-
-    /**
-     * Releases the pooled {@link BufferedWriter} taken for one {@code writeLines} call back to the pool.
-     *
-     * <p>{@link Objectory#recycle(java.io.BufferedWriter)} flushes whatever the writer still holds and reports
-     * a failure as an unchecked {@code UncheckedIOException}. That flush must never be the one that reaches
-     * the destination, for two separate reasons, so the writer is always cleared with {@code _reset()} first -
-     * which drops both the buffer and the destination reference and so makes the flush inside
-     * {@code recycle(..)} a no-op, while the writer still goes back to the pool.
-     *
-     * <p><b>After a failure</b> the destination has just failed, so flushing into it fails again - and thrown
-     * from a {@code finally} that exception <i>replaced</i> the primary one and escaped a method that declares
-     * {@code IOException}, as an unchecked type no {@code catch (IOException)} ever sees. Which of the two a
-     * caller got depended on whether their {@code Writer} happened to be a {@code java.io.BufferedWriter}
-     * already, in which case no pooled writer is taken at all.
-     *
-     * <p><b>After a success</b> the buffer has already been dealt with by the caller - flushed when
-     * {@code flush} was requested, otherwise merely drained by {@link #drainPooledWriter(com.landawn.abacus.util.BufferedWriter)} - so this
-     * flush has nothing left to write, and letting it run would undo {@code drainPooledWriter}'s whole point
-     * by flushing the caller's writer after all.
-     *
-     * @param bw the pooled writer to release.
-     */
-    private static void releasePooledWriter(final BufferedWriter bw) {
-        // Fully qualified: this file imports java.io.BufferedWriter, so the simple name is the JDK type.
-        if (bw instanceof final com.landawn.abacus.util.BufferedWriter pooled) {
-            pooled._reset();
+    private static void flushOutput(final Flushable output) throws IOException {
+        if (output instanceof PrintWriter || output instanceof PrintStream) {
+            // checkError() performs the flush. Explicitly flushing first can
+            // repeat a partially failed operation and hide the original error.
+            if (InternalUtil.hasPrintError(output)) {
+                throw new IOException("The print destination reported an error");
+            }
+        } else {
+            output.flush();
         }
-
-        Objectory.recycle(bw);
     }
 
     /**
@@ -5120,7 +5005,7 @@ public final class IOUtil {
      * @param output the Writer where the object's string representation is to be written, must not be {@code null}.
      * @throws IllegalArgumentException if {@code output} is {@code null}.
      * @throws IOException if writing to {@code output} fails
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      * @see #write(char, Writer)
      */
     public static void write(final Object object, final Writer output) throws IllegalArgumentException, IOException {
@@ -5165,9 +5050,9 @@ public final class IOUtil {
      * IOUtil.write("Hello, World!", StandardCharsets.UTF_8, outputFile);
      * }</pre>
      *
-     * <p><b>Memory:</b> the whole sequence is encoded in one step, so a {@code String} of the characters and a
-     * {@code byte[]} of the encoded form exist alongside {@code charSequence} at the peak. For a very large
-     * {@code CharSequence}, write it in slices through a {@link #newBufferedWriter(File, Charset)} instead.
+     * <p>Large strings are encoded in blocks with one JDK encoder. Other character sequences
+     * are rendered as strings before opening the file. A custom charset completes the full
+     * conversion before opening the destination, so an encoding failure leaves the file intact.</p>
      *
      * @param charSequence      the CharSequence whose byte array representation is to be written; {@code null} is treated as empty
      *                (unlike the {@code OutputStream}/{@code Writer} overloads, which write the text {@code "null"}).
@@ -5191,7 +5076,7 @@ public final class IOUtil {
         // and the file is never created or truncated.
         final Charset encodingCharset = checkEncodingCharset(charset);
 
-        write(Strings.isEmpty(charSequence) ? N.EMPTY_BYTE_ARRAY : toByteArray(charSequence, encodingCharset), output);
+        writeTextFile(Strings.isEmpty(charSequence) ? Strings.EMPTY : charSequence.toString(), encodingCharset, output, false, false);
     }
 
     /**
@@ -5280,10 +5165,8 @@ public final class IOUtil {
      * }
      * }</pre>
      *
-     * <p><b>Memory:</b> the whole sequence is encoded in one step, so a {@code String} of the characters and a
-     * {@code byte[]} of the encoded form exist alongside {@code charSequence} at the peak. For a very large
-     * {@code CharSequence}, write through {@link #write(CharSequence, Writer, boolean)} (which avoids the
-     * {@code byte[]} copy; {@code Writer.append} still copies a non-{@code String} sequence into a {@code String}) over an {@link OutputStreamWriter}, or write it in slices.
+     * <p>Large strings are encoded in blocks with one JDK encoder. Other character sequences
+     * are rendered as strings first. Custom charsets encode the entire string before writing.</p>
      *
      * @param charSequence the CharSequence whose byte array representation is to be written; {@code null} is written as the
      *                     four-character text {@code "null"}, matching {@link Appendable#append(CharSequence)}.
@@ -5307,11 +5190,16 @@ public final class IOUtil {
         // An empty sequence writes nothing (null still renders as "null"): it encodes to zero bytes (the JDK's
         // UTF-16/UTF-32 encoders emit no BOM for ""), so the skip only saves a no-op write to the stream.
         if (charSequence == null || !charSequence.isEmpty()) {
-            output.write(N.toString(charSequence).getBytes(charset));
+            final String text = N.toString(charSequence);
+            if (useStreamingEncoder(text.length(), charset)) {
+                writeEncoded(new StringReader(text), text.length(), charset, output);
+            } else {
+                output.write(text.getBytes(charset));
+            }
         }
 
         if (flush) {
-            output.flush();
+            flushOutput(output);
         }
     }
 
@@ -5369,7 +5257,7 @@ public final class IOUtil {
         }
 
         if (flush) {
-            output.flush();
+            flushOutput(output);
         }
     }
 
@@ -5486,8 +5374,13 @@ public final class IOUtil {
         // C-654: a decode-only charset is refused whether or not there is anything to encode, before the file is touched.
         final Charset encodingCharset = checkEncodingCharset(charset);
 
-        // Convert only after the source range and destination have passed validation.
-        write(charsToBytes(chars, offset, count, encodingCharset), output);
+        if (useStreamingEncoder(count, encodingCharset)) {
+            try (Writer writer = openValidatedFileWriter(output, encodingCharset, false)) {
+                writer.write(chars, offset, count);
+            }
+        } else {
+            write(charsToBytes(chars, offset, count, encodingCharset), output);
+        }
     }
 
     /**
@@ -5507,13 +5400,7 @@ public final class IOUtil {
      * @throws IOException if writing to {@code output} fails
      */
     public static void write(final char[] chars, final OutputStream output) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(output, cs.output);
-
-        if (N.isEmpty(chars)) {
-            return;
-        }
-
-        write(chars, 0, chars.length, output);
+        write(chars, 0, N.len(chars), DEFAULT_CHARSET, output, false);
     }
 
     /**
@@ -5538,15 +5425,7 @@ public final class IOUtil {
      */
     public static void write(final char[] chars, final Charset charset, final OutputStream output)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
-        N.checkArgNotNull(output, cs.output);
-        // C-654: judged before the empty short cut, so the answer depends on the charset alone.
-        checkEncodingCharset(charset);
-
-        if (N.isEmpty(chars)) {
-            return;
-        }
-
-        write(chars, 0, chars.length, charset, output);
+        write(chars, 0, N.len(chars), charset, output, false);
     }
 
     /**
@@ -5572,16 +5451,7 @@ public final class IOUtil {
      */
     public static void write(final char[] chars, final int offset, final int count, final OutputStream output)
             throws IllegalArgumentException, IndexOutOfBoundsException, IOException {
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-        N.checkFromIndexSize(offset, count, N.len(chars));
-        N.checkArgNotNull(output, cs.output);
-
-        if (count == 0) {
-            return;
-        }
-
-        write(chars, offset, count, DEFAULT_CHARSET, output);
+        write(chars, offset, count, DEFAULT_CHARSET, output, false);
     }
 
     /**
@@ -5611,17 +5481,6 @@ public final class IOUtil {
      */
     public static void write(final char[] chars, final int offset, final int count, final Charset charset, final OutputStream output)
             throws IllegalArgumentException, IndexOutOfBoundsException, UnsupportedOperationException, IOException {
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-        N.checkFromIndexSize(offset, count, N.len(chars));
-        N.checkArgNotNull(output, cs.output);
-        // C-654: judged before the count-0 short cut, so the answer depends on the charset alone.
-        checkEncodingCharset(charset);
-
-        if (count == 0) {
-            return;
-        }
-
         write(chars, offset, count, charset, output, false);
     }
 
@@ -5644,17 +5503,7 @@ public final class IOUtil {
      * @see #charsToBytes(char[], Charset)
      */
     public static void write(final char[] chars, final OutputStream output, final boolean flush) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(output, cs.output);
-
-        if (N.isEmpty(chars)) {
-            if (flush) {
-                output.flush();
-            }
-
-            return;
-        }
-
-        write(chars, 0, chars.length, output, flush);
+        write(chars, 0, N.len(chars), DEFAULT_CHARSET, output, flush);
     }
 
     /**
@@ -5681,19 +5530,6 @@ public final class IOUtil {
      */
     public static void write(final char[] chars, final int offset, final int count, final OutputStream output, final boolean flush)
             throws IllegalArgumentException, IndexOutOfBoundsException, IOException {
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-        N.checkFromIndexSize(offset, count, N.len(chars));
-        N.checkArgNotNull(output, cs.output);
-
-        if (count == 0) {
-            if (flush) {
-                output.flush();
-            }
-
-            return;
-        }
-
         write(chars, offset, count, DEFAULT_CHARSET, output, flush);
     }
 
@@ -5732,15 +5568,18 @@ public final class IOUtil {
         // C-654: judged before the count-0 short cut, so the answer depends on the charset alone.
         final Charset encodingCharset = checkEncodingCharset(charset);
 
-        if (count == 0) {
-            if (flush) {
-                output.flush();
+        if (useStreamingEncoder(count, encodingCharset)) {
+            writeEncoded(new java.io.CharArrayReader(chars, offset, count), count, encodingCharset, output);
+        } else if (count > 0) {
+            final byte[] encoded = charsToBytes(chars, offset, count, encodingCharset);
+            if (encoded.length > 0) {
+                output.write(encoded, 0, encoded.length);
             }
-
-            return;
         }
 
-        write(charsToBytes(chars, offset, count, encodingCharset), output, flush);
+        if (flush) {
+            flushOutput(output);
+        }
     }
 
     /**
@@ -5760,13 +5599,7 @@ public final class IOUtil {
      * @throws IOException if writing to {@code output} fails
      */
     public static void write(final char[] chars, final Writer output) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(output, cs.output);
-
-        if (N.isEmpty(chars)) {
-            return;
-        }
-
-        write(chars, 0, chars.length, output);
+        write(chars, 0, N.len(chars), output, false);
     }
 
     /**
@@ -5791,15 +5624,6 @@ public final class IOUtil {
      */
     public static void write(final char[] chars, final int offset, final int count, final Writer output)
             throws IllegalArgumentException, IndexOutOfBoundsException, IOException {
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-        N.checkFromIndexSize(offset, count, N.len(chars));
-        N.checkArgNotNull(output, cs.output);
-
-        if (count == 0) {
-            return;
-        }
-
         write(chars, offset, count, output, false);
     }
 
@@ -5821,17 +5645,7 @@ public final class IOUtil {
      * @throws IOException if writing to {@code output} or a requested flush fails
      */
     public static void write(final char[] chars, final Writer output, final boolean flush) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(output, cs.output);
-
-        if (N.isEmpty(chars)) {
-            if (flush) {
-                output.flush();
-            }
-
-            return;
-        }
-
-        write(chars, 0, chars.length, output, flush);
+        write(chars, 0, N.len(chars), output, flush);
     }
 
     /**
@@ -5865,18 +5679,12 @@ public final class IOUtil {
         N.checkFromIndexSize(offset, count, N.len(chars));
         N.checkArgNotNull(output, cs.output);
 
-        if (count == 0) {
-            if (flush) {
-                output.flush();
-            }
-
-            return;
+        if (count > 0) {
+            output.write(chars, offset, count);
         }
 
-        output.write(chars, offset, count);
-
         if (flush) {
-            output.flush();
+            flushOutput(output);
         }
     }
 
@@ -5955,13 +5763,7 @@ public final class IOUtil {
      * @throws IOException if writing to {@code output} fails
      */
     public static void write(final byte[] bytes, final OutputStream output) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(output, cs.output);
-
-        if (N.isEmpty(bytes)) {
-            return;
-        }
-
-        write(bytes, 0, bytes.length, output);
+        write(bytes, 0, N.len(bytes), output, false);
     }
 
     /**
@@ -5986,15 +5788,6 @@ public final class IOUtil {
      */
     public static void write(final byte[] bytes, final int offset, final int count, final OutputStream output)
             throws IllegalArgumentException, IndexOutOfBoundsException, IOException {
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-        N.checkFromIndexSize(offset, count, N.len(bytes));
-        N.checkArgNotNull(output, cs.output);
-
-        if (count == 0) {
-            return;
-        }
-
         write(bytes, offset, count, output, false);
     }
 
@@ -6016,17 +5809,7 @@ public final class IOUtil {
      * @throws IOException if writing to {@code output} or a requested flush fails
      */
     public static void write(final byte[] bytes, final OutputStream output, final boolean flush) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(output, cs.output);
-
-        if (N.isEmpty(bytes)) {
-            if (flush) {
-                output.flush();
-            }
-
-            return;
-        }
-
-        write(bytes, 0, bytes.length, output, flush);
+        write(bytes, 0, N.len(bytes), output, flush);
     }
 
     /**
@@ -6059,18 +5842,12 @@ public final class IOUtil {
         N.checkFromIndexSize(offset, count, N.len(bytes));
         N.checkArgNotNull(output, cs.output);
 
-        if (count == 0) {
-            if (flush) {
-                output.flush();
-            }
-
-            return;
+        if (count > 0) {
+            output.write(bytes, offset, count);
         }
 
-        output.write(bytes, offset, count);
-
         if (flush) {
-            output.flush();
+            flushOutput(output);
         }
     }
 
@@ -6331,9 +6108,7 @@ public final class IOUtil {
 
         try (OutputStream os = openFileOutputStream(output)) {
             // Buffer-filling reads: os is an unbuffered FileOutputStream this method opened (see copyBytes).
-            final long result = copyBytes(source, offset, count, os, false, false);
-            os.flush();
-            return result;
+            return copyBytes(source, offset, count, os, true, false);
         }
     }
 
@@ -6467,96 +6242,58 @@ public final class IOUtil {
         N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(output, cs.output);
 
-        // Decided BEFORE the skip: a count of 0 asks for nothing, and the read twins (readBytes/readChars) answer
-        // it without moving the source. This used to skip `offset` first and only then return 0, so the same
-        // (offset, 0) pair consumed the source on the write side and left it alone on the read side.
-        if (count == 0) {
+        // A zero count must leave the source untouched. Complete any skip
+        // before borrowing a second buffer for the actual copy.
+        if (count == 0 || (offset > 0 && skip(source, offset) < offset)) {
             if (flush) {
-                output.flush();
+                flushOutput(output);
             }
 
             return 0;
         }
 
-        if (offset > 0) {
-            final long skipped = skip(source, offset);
-
-            if (skipped < offset) {
-                if (flush) {
-                    output.flush();
-                }
-
-                return 0;
-            }
-        }
-
-        // Taken only after the skip succeeded, mirroring skip(..)'s own lazy allocation: an offset beyond the source
-        // never needs the buffer, and the skip must not hold two pooled buffers at once.
         final byte[] buf = Objectory.createByteArrayBuffer();
-
         try {
-            final int bufLength = buf.length;
-            long totalCount = 0;
-
-            if (!forwardEachChunk) {
-                // C-653: the buffer-filling path (File targets) applies the same zero rule as the per-chunk path below:
-                // one zero is retried, a second CONSECUTIVE zero ends the copy - also when the two zeros straddle two
-                // buffer fills. Filling through read(..) restarted its "first read" retry on every fill, so a double
-                // zero that ended one fill was absorbed and write(is, file) copied more than write(is, os) did.
-                boolean previousReadWasZero = false;
-                boolean end = false;
-
-                while (!end && totalCount < count) {
-                    final int len = (int) Math.min(count - totalCount, bufLength);
-                    int filled = 0;
-
-                    while (filled < len) {
-                        final int cnt = source.read(buf, filled, len - filled);
-
-                        if (cnt < 0 || (cnt == 0 && previousReadWasZero)) {
-                            end = true;
-                            break;
-                        }
-
-                        previousReadWasZero = cnt == 0;
-                        filled += cnt;
-                    }
-
-                    if (filled > 0) {
-                        output.write(buf, 0, filled);
-                        totalCount += filled;
-                    }
-                }
-            } else {
-                while (totalCount < count) {
-                    final int len = (int) Math.min(count - totalCount, bufLength);
-
-                    // One read per chunk: the fill-until-full read(..) held a pipe's first bytes back until 8 KB or
-                    // end of input had arrived. One transient zero is retried; a second consecutive one ends the copy.
-                    int cnt = source.read(buf, 0, len);
-
-                    if (cnt == 0) {
-                        cnt = source.read(buf, 0, len);
-                    }
-
-                    if (cnt <= 0) {
-                        break;
-                    }
-
-                    output.write(buf, 0, cnt);
-
-                    totalCount += cnt;
-                }
-            }
-
+            final long total = copyBlocks(source, BlockReader.BYTES, output, OutputStream::write, buf, buf.length, count, forwardEachChunk);
             if (flush) {
-                output.flush();
+                flushOutput(output);
             }
 
-            return totalCount;
+            return total;
         } finally {
             Objectory.recycle(buf);
         }
+    }
+
+    @FunctionalInterface
+    private interface BlockWriter<D, A> {
+        void write(D destination, A buffer, int offset, int length) throws IOException;
+    }
+
+    // Streams and pipes must see each chunk immediately. Files opened here get
+    // full blocks to avoid one system call per short read. A short fill has
+    // already observed EOF or two stalls, so never probe again in that case.
+    private static <S, A, D> long copyBlocks(final S source, final BlockReader<S, A> reader, final D output, final BlockWriter<D, A> writer, final A buffer,
+            final int capacity, final long count, final boolean forwardEachChunk) throws IOException {
+        long total = 0;
+
+        while (total < count) {
+            final int size = (int) Math.min(count - total, capacity);
+            final int n = forwardEachChunk ? readChunk(source, buffer, 0, size, reader) : fillBlock(source, buffer, size, reader);
+
+            if (n <= 0) {
+                break;
+            }
+
+            writer.write(output, buffer, 0, n);
+            total += n;
+
+            if (!forwardEachChunk && n < size) {
+                break;
+            }
+        }
+
+        return total;
     }
 
     /**
@@ -6679,11 +6416,9 @@ public final class IOUtil {
         N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(output, cs.output);
 
-        try (Writer writer = openFileWriter(output, checkCharset(charset))) {
+        try (Writer writer = openFileWriter(output, charset)) {
             // Buffer-filling reads into a file writer this method opened (see copyBytes).
-            final long result = copyChars(source, offset, count, writer, false, false);
-            writer.flush();
-            return result;
+            return copyChars(source, offset, count, writer, true, false);
         }
     }
 
@@ -6808,89 +6543,22 @@ public final class IOUtil {
         N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(output, cs.output);
 
-        // See write(InputStream, long, long, OutputStream, boolean): a count of 0 never moves the source.
-        if (count == 0) {
+        if (count == 0 || (offset > 0 && skip(source, offset) < offset)) {
             if (flush) {
-                output.flush();
+                flushOutput(output);
             }
 
             return 0;
         }
 
-        if (offset > 0) {
-            final long skipped = skip(source, offset);
-
-            if (skipped < offset) {
-                if (flush) {
-                    output.flush();
-                }
-
-                return 0;
-            }
-        }
-
-        // taken only after the skip succeeded, as copyBytes does - skip(Reader, long) takes a
-        // pooled char buffer of its own for a plain reader, so the skip must not hold two at once, and an offset
-        // beyond the source never needs this one.
         final char[] buf = Objectory.createCharArrayBuffer();
-
         try {
-            final int bufLength = buf.length;
-            long totalCount = 0;
-
-            if (!forwardEachChunk) {
-                // C-653: see copyBytes - the buffer-filling path ends on the second consecutive zero too, also when
-                // the two zeros straddle two buffer fills.
-                boolean previousReadWasZero = false;
-                boolean end = false;
-
-                while (!end && totalCount < count) {
-                    final int len = (int) Math.min(count - totalCount, bufLength);
-                    int filled = 0;
-
-                    while (filled < len) {
-                        final int cnt = source.read(buf, filled, len - filled);
-
-                        if (cnt < 0 || (cnt == 0 && previousReadWasZero)) {
-                            end = true;
-                            break;
-                        }
-
-                        previousReadWasZero = cnt == 0;
-                        filled += cnt;
-                    }
-
-                    if (filled > 0) {
-                        output.write(buf, 0, filled);
-                        totalCount += filled;
-                    }
-                }
-            } else {
-                while (totalCount < count) {
-                    final int len = (int) Math.min(count - totalCount, bufLength);
-
-                    // See copyBytes: one read per chunk, one transient zero retried.
-                    int cnt = source.read(buf, 0, len);
-
-                    if (cnt == 0) {
-                        cnt = source.read(buf, 0, len);
-                    }
-
-                    if (cnt <= 0) {
-                        break;
-                    }
-
-                    output.write(buf, 0, cnt);
-
-                    totalCount += cnt;
-                }
-            }
-
+            final long total = copyBlocks(source, BlockReader.CHARS, output, Writer::write, buf, buf.length, count, forwardEachChunk);
             if (flush) {
-                output.flush();
+                flushOutput(output);
             }
 
-            return totalCount;
+            return total;
         } finally {
             Objectory.recycle(buf);
         }
@@ -6913,14 +6581,7 @@ public final class IOUtil {
      * @throws IOException if opening {@code targetFile} for append or writing the appended data fails
      */
     public static void append(final byte[] bytes, final File targetFile) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(targetFile, cs.targetFile);
-
-        if (N.isEmpty(bytes)) {
-            openAppendTargetOnly(targetFile);
-            return;
-        }
-
-        append(bytes, 0, bytes.length, targetFile);
+        append(bytes, 0, N.len(bytes), targetFile);
     }
 
     /**
@@ -6981,14 +6642,7 @@ public final class IOUtil {
      * @see #charsToBytes(char[], Charset)
      */
     public static void append(final char[] chars, final File targetFile) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(targetFile, cs.targetFile);
-
-        if (N.isEmpty(chars)) {
-            openAppendTargetOnly(targetFile);
-            return;
-        }
-
-        append(chars, 0, chars.length, targetFile);
+        append(chars, 0, N.len(chars), DEFAULT_CHARSET, targetFile);
     }
 
     /**
@@ -7014,16 +6668,7 @@ public final class IOUtil {
      */
     public static void append(final char[] chars, final Charset charset, final File targetFile)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
-        N.checkArgNotNull(targetFile, cs.targetFile);
-        // C-654: judged before the empty short cut (which still creates a missing file), so the file is never touched.
-        checkEncodingCharset(charset);
-
-        if (N.isEmpty(chars)) {
-            openAppendTargetOnly(targetFile);
-            return;
-        }
-
-        append(chars, 0, chars.length, charset, targetFile);
+        append(chars, 0, N.len(chars), charset, targetFile);
     }
 
     /**
@@ -7053,16 +6698,6 @@ public final class IOUtil {
      */
     public static void append(final char[] chars, final int offset, final int count, final File targetFile)
             throws IllegalArgumentException, IndexOutOfBoundsException, IOException {
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-        N.checkFromIndexSize(offset, count, N.len(chars));
-        N.checkArgNotNull(targetFile, cs.targetFile);
-
-        if (count == 0) {
-            openAppendTargetOnly(targetFile);
-            return;
-        }
-
         append(chars, offset, count, DEFAULT_CHARSET, targetFile);
     }
 
@@ -7110,7 +6745,13 @@ public final class IOUtil {
             return;
         }
 
-        append(charsToBytes(chars, offset, count, encodingCharset), targetFile);
+        if (useStreamingEncoder(count, encodingCharset)) {
+            try (Writer writer = openValidatedFileWriter(targetFile, encodingCharset, true)) {
+                writer.write(chars, offset, count);
+            }
+        } else {
+            append(charsToBytes(chars, offset, count, encodingCharset), targetFile);
+        }
     }
 
     /**
@@ -7162,7 +6803,7 @@ public final class IOUtil {
         // and the file is never created.
         final Charset encodingCharset = checkEncodingCharset(charset);
 
-        append(Strings.isEmpty(charSequence) ? N.EMPTY_BYTE_ARRAY : toByteArray(charSequence, encodingCharset), targetFile);
+        writeTextFile(Strings.isEmpty(charSequence) ? Strings.EMPTY : charSequence.toString(), encodingCharset, targetFile, true, false);
     }
 
     /**
@@ -7425,11 +7066,9 @@ public final class IOUtil {
         N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(targetFile, cs.targetFile);
 
-        try (Writer writer = openFileWriter(targetFile, checkCharset(charset), true)) {
+        try (Writer writer = openFileWriter(targetFile, charset, true)) {
             // Buffer-filling reads into a file writer this method opened (see copyBytes).
-            final long result = copyChars(source, offset, count, writer, false, false);
-            writer.flush();
-            return result;
+            return copyChars(source, offset, count, writer, true, false);
         }
     }
 
@@ -7450,7 +7089,7 @@ public final class IOUtil {
      * @throws IllegalArgumentException if {@code targetFile} is {@code null} or is a directory rather than a file.
      * @throws IOException if opening {@code targetFile} for append or writing the appended data fails
      * @see #writeLine(Object, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void appendLine(final Object object, final File targetFile) throws IllegalArgumentException, IOException {
         appendLine(object, DEFAULT_CHARSET, targetFile);
@@ -7482,7 +7121,7 @@ public final class IOUtil {
      *         {@code ISO-2022-CN}, for which {@link Charset#canEncode()} is {@code false}), whether or not there is anything to
      *         append; the charset is checked before {@code targetFile} is opened, so the file is not created or modified.
      * @see #writeLine(Object, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void appendLine(final Object object, final Charset charset, final File targetFile)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
@@ -7492,9 +7131,7 @@ public final class IOUtil {
         // C-654: the charset is judged before the object is rendered, with a message naming it.
         final Charset encodingCharset = checkEncodingCharset(charset);
 
-        final String str = N.toString(object) + IOUtil.LINE_SEPARATOR_UNIX;
-
-        append(toByteArray(str, encodingCharset), targetFile);
+        writeTextFile(String.valueOf(N.toString(object)), encodingCharset, targetFile, true, true);
     }
 
     /**
@@ -7517,7 +7154,7 @@ public final class IOUtil {
      * @throws IllegalArgumentException if {@code targetFile} is {@code null} or is a directory rather than a file.
      * @throws IOException if opening {@code targetFile} for append or writing the appended data fails
      * @see #writeLines(Iterable, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void appendLines(final Iterable<?> lines, final File targetFile) throws IllegalArgumentException, IOException {
         // C-616: the charset overload validates and short-circuits an empty iterable itself (see C-049 for writeLines).
@@ -7549,7 +7186,7 @@ public final class IOUtil {
      *         {@code targetFile} is opened, so the file is not created or modified.
      * @throws IOException if opening {@code targetFile} for append or writing the appended data fails
      * @see #writeLines(Iterable, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void appendLines(final Iterable<?> lines, final Charset charset, final File targetFile)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
@@ -7564,7 +7201,7 @@ public final class IOUtil {
             return;
         }
 
-        try (Writer writer = openFileWriter(targetFile, lineCharset, true)) {
+        try (Writer writer = openValidatedFileWriter(targetFile, lineCharset, true)) {
             writeLines(lines, writer, true);
         }
     }
@@ -7590,7 +7227,7 @@ public final class IOUtil {
      * @throws IOException if opening {@code targetFile} for append or writing the appended data fails
      * @see #appendLines(Iterator, Charset, File)
      * @see #writeLines(Iterator, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void appendLines(final Iterator<?> lines, final File targetFile) throws IllegalArgumentException, IOException {
         appendLines(lines, DEFAULT_CHARSET, targetFile);
@@ -7619,7 +7256,7 @@ public final class IOUtil {
      *         {@code targetFile} is opened, so the file is not created or modified.
      * @throws IOException if opening {@code targetFile} for append or writing the appended data fails
      * @see #writeLines(Iterator, Charset, File)
-     * @see N#toString(Object)
+     * @see N#toString(Object) N.toString(Object)
      */
     public static void appendLines(final Iterator<?> lines, final Charset charset, final File targetFile)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
@@ -7633,7 +7270,7 @@ public final class IOUtil {
             return;
         }
 
-        try (Writer writer = openFileWriter(targetFile, lineCharset, true)) {
+        try (Writer writer = openValidatedFileWriter(targetFile, lineCharset, true)) {
             writeLines(lines, writer, true);
         }
     }
@@ -7668,12 +7305,11 @@ public final class IOUtil {
      *
      * <p>On the sized path the transfer is delegated to
      * {@link FileChannel#transferFrom(ReadableByteChannel, long, long)}, which lets the operating system move the
-     * bytes without copying them through a user-space buffer. That call is permitted to make no progress on some
-     * platforms, so a zero return falls back to an ordinary read/write at the channels' current positions rather
-     * than ending the transfer - which would otherwise report a truncated copy as a successful one. Any other
-     * pair is copied through a pooled buffer: for a non-file source a zero-byte transfer is ambiguous between
-     * "no data right now" and "end of input", so the read loop - which retries a zero-byte read before giving
-     * up on it, rather than telling the two apart - is used instead.
+     * bytes without copying them through a user-space buffer. An initial read establishes that the source
+     * position advances. If this read returns zero, it is retried once before deciding whether to use the
+     * sized path. A zero return from {@code transferFrom} falls back to an ordinary read and write using
+     * the same pooled buffer. Other channel pairs use buffered copying until end of input or a repeated
+     * zero-byte read.
      *
      * <p>Bytes are written to the destination starting at <i>its</i> current position, and the destination's
      * position is left immediately after them.
@@ -7700,10 +7336,10 @@ public final class IOUtil {
      *         has at least one byte left to move).
      * @throws java.nio.channels.NonReadableChannelException if {@code source} is a {@code FileChannel} opened for writing only
      *         (unchecked, like its writable twin).
-     * @throws IOException if reading {@code source}, writing {@code output}, or accessing a file-channel position or size fails, or if, on the
-     *         {@code FileChannel} path, neither channel can make progress before the whole source has been moved. On the buffered path a source
-     *         that stops making progress ends the transfer with a short return value instead, and a destination that stops accepting bytes fails
-     *         with an unchecked exception from the wrapping stream.
+     * @throws IOException if an I/O operation fails, if a file channel reports progress inconsistent with
+     *         its buffer, or if the file-channel transfer cannot make progress. On the buffered path, a source
+     *         that stops making progress ends the transfer with a short return value, and a destination that
+     *         stops accepting bytes fails with an unchecked exception from the wrapping stream.
      */
     public static long transfer(final ReadableByteChannel source, final WritableByteChannel output) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(source, cs.source);
@@ -7715,164 +7351,142 @@ public final class IOUtil {
         N.checkArgument(source != output || !(source instanceof SeekableByteChannel),
                 "The source and output channels must not be the same seekable channel instance");
 
-        // size() > 0: a FileChannel open on a FIFO, a pipe or a character device reports a size of 0 on POSIX, and
-        // the fast path then either failed on the position probe (an lseek, "Illegal seek" on a pipe) or, for a
-        // device that seeks, moved nothing and answered 0 - while the same source handed in as a stream is read
-        // to end of input. An empty regular file reads to end of input (zero bytes) just as quickly through the
-        // buffered path.
-        //
-        // C-613: that test alone is not enough. On Windows a pipe-backed FileChannel reports the bytes it
-        // currently holds as its size, so the sized path stopped at that snapshot and reported it as the whole
-        // source (silent data loss), or FileChannelImpl tried to map the pipe and failed ("%1 is not a valid Win32
-        // application"); and a pipe-backed DESTINATION fails at dest.position() on every platform. Both channels
-        // are therefore proved before the sized loop: the destination must answer position(), and the source's
-        // position must follow its first read - a regular file's does, a pipe's does not.
-        if (source instanceof final FileChannel in && output instanceof final FileChannel dest) {
-            // (i) Nothing to move: decided before the destination is touched.
-            final long size;
-            final long start;
-            long position;
+        if (!(source instanceof final FileChannel in && output instanceof final FileChannel dest)) {
+            return transferBuffered(source, output);
+        }
 
-            try {
-                size = in.size();
+        // A POSIX pipe has size zero or no position. A Windows pipe may report
+        // the currently available bytes as its size, so a nonzero size alone
+        // cannot establish a fixed transfer length.
+        final long size;
+        final long start;
+        try {
+            size = in.size();
+            start = size > 0 ? in.position() : 0;
+        } catch (final ClosedChannelException e) {
+            throw e;
+        } catch (final IOException e) {
+            return transferBuffered(source, output);
+        }
 
-                if (size <= 0) {
-                    return write(Channels.newInputStream(source), Channels.newOutputStream(output), true);
+        // Keep data movement outside metadata probes. Retrying a failed copy
+        // can lose bytes the source already returned before the failure.
+        if (size <= 0) {
+            return transferBuffered(source, output);
+        }
+
+        // Prove readability even at EOF (a write-only append channel reports
+        // position == size). Leave a closed or read-only destination untouched
+        // when there is nothing to move.
+        final ByteBuffer empty = ByteBuffer.wrap(N.EMPTY_BYTE_ARRAY);
+        in.read(empty);
+        final long expected = size - start;
+        if (expected <= 0) {
+            return 0;
+        }
+
+        final long position;
+        try {
+            position = dest.position();
+        } catch (final ClosedChannelException e) {
+            throw e;
+        } catch (final IOException e) {
+            return transferBuffered(source, output);
+        }
+
+        // A read-only destination must fail before any source byte is consumed.
+        dest.write(empty, position);
+        final byte[] bytes = Objectory.createByteArrayBuffer();
+
+        try {
+            final ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            final int first = readTransferBlock(in, buffer, 0, expected);
+            if (first < 0) {
+                return 0; // The file shrank between size() and the first read.
+            }
+
+            if (!positionAdvanced(in, start + first)) {
+                // A pipe's position does not track reads. Preserve the block
+                // already consumed, then continue beyond its reported size.
+                writeTransferBlock(dest, buffer, -1, 0, expected);
+                return first + transferBuffered(source, output);
+            }
+
+            writeTransferBlock(dest, buffer, position, 0, expected);
+            long total = first;
+
+            while (total < expected) {
+                final long count = Math.min(expected - total, FILE_COPY_BUFFER_SIZE);
+                final long moved = dest.transferFrom(in, position + total, count);
+
+                if (moved < 0 || moved > count) {
+                    throw new IOException("Channel transferred " + moved + " bytes for a request of " + count);
                 }
 
-                start = in.position();
-            } catch (final ClosedChannelException e) {
-                throw e;
-            } catch (final IOException e) {
-                // No size/position to read from (e.g. Windows character device or pipe): read to end of input.
-                return write(Channels.newInputStream(source), Channels.newOutputStream(output), true);
-            }
-
-            final long expected = size - start;
-
-            // C-656: readability is proved before the "nothing to move" answer. A source opened for WRITE + APPEND
-            // reports position() == size(), so `expected` was 0 and the call returned 0 instead of the documented
-            // NonReadableChannelException; a zero-length read throws it without moving anything.
-            in.read(ByteBuffer.allocate(0));
-
-            if (expected <= 0) {
-                return 0;
-            }
-
-            // (ii) Destination proof: a pipe-backed FileChannel has no position (the lseek fails), a closed one is
-            // reported as such (ClosedByInterruptException included).
-            try {
-                position = dest.position();
-            } catch (final ClosedChannelException e) {
-                throw e;
-            } catch (final IOException e) {
-                return write(Channels.newInputStream(source), Channels.newOutputStream(output), true);
-            }
-
-            // A read-only destination raises NonWritableChannelException here, before any source byte is
-            // consumed - the order transferFrom always gave; a zero-length positional write moves nothing.
-            dest.write(ByteBuffer.allocate(0), position);
-
-            // (iii) Source proof: the first chunk is read through the channel and the position must follow it. The
-            // chunk is part of the transfer either way and is never read twice.
-            final ByteBuffer first = ByteBuffer.allocate((int) Math.min(expected, 8192));
-            final int firstRead = in.read(first);
-
-            if (firstRead < 0) {
-                // Shrank to nothing between size() and the read.
-                return 0;
-            }
-
-            first.flip();
-
-            if (firstRead > 0 && in.position() != start + firstRead) {
-                // Not a regular file (a Windows pipe): the chunk goes on at the destination's own position, and the
-                // rest is copied through the buffered path until end of input.
-                while (first.hasRemaining()) {
-                    if (dest.write(first) <= 0) {
-                        throw new IOException(
-                                "Unable to make progress writing to the destination channel after " + first.position() + " of " + expected + " bytes");
-                    }
-                }
-
-                return firstRead + write(Channels.newInputStream(source), Channels.newOutputStream(output), true);
-            }
-
-            long total = 0;
-
-            while (first.hasRemaining()) {
-                final int written = dest.write(first, position);
-
-                if (written <= 0) {
-                    throw new IOException("Unable to make progress writing to the destination channel after " + total + " of " + expected + " bytes");
-                }
-
-                position += written;
-                total += written;
-            }
-
-            // Bound the loop by the source's remaining size rather than by a zero return: that keeps the byte
-            // count exact and makes termination independent of how short a single transferFrom happens to be.
-            // transferFrom reads from the source's CURRENT position, which the first chunk has already advanced.
-            long remaining = expected - total;
-            // Allocated lazily and reused: a platform where transferFrom never progresses would otherwise
-            // allocate one buffer per 8 KB - and that platform is the whole reason the fallback exists.
-            ByteBuffer buffer = null;
-
-            while (remaining > 0) {
-                final long transferred = dest.transferFrom(in, position, Math.min(remaining, FILE_COPY_BUFFER_SIZE));
-
-                if (transferred > 0) {
-                    position += transferred;
-                    total += transferred;
-                    remaining -= transferred;
-
+                if (moved > 0) {
+                    total += moved;
                     continue;
                 }
 
-                // transferFrom is permitted to make no progress on some platforms - doCopyFile(..) says so in
-                // as many words and has always handled it. Breaking out here instead reported a SHORT transfer
-                // as a successful one, so a caller that trusted the return value silently lost the tail. Fall
-                // back to an ordinary read/write, which - unlike doCopyFile's fallback - has to honour the two
-                // channels' own positions rather than assuming a zero-based whole file.
-                if (buffer == null) {
-                    buffer = ByteBuffer.allocate(8192);
-                }
-
-                // limit(..), not a fresh allocation: never read more than the source promised is still there.
-                buffer.clear().limit((int) Math.min(remaining, buffer.capacity()));
-
-                final int bytesRead = in.read(buffer);
-
-                if (bytesRead < 0) {
-                    // The source ended before the size it reported: it shrank underneath us. Report what
-                    // actually moved rather than an error about the caller's arguments.
+                // transferFrom may stall even on regular files. A bounded read
+                // distinguishes that case from a source that has shrunk.
+                final int n = readTransferBlock(in, buffer, total, expected);
+                if (n < 0) {
                     break;
-                } else if (bytesRead == 0) {
-                    throw new IOException("Unable to make progress reading the source channel after " + total + " of " + expected + " bytes");
                 }
 
-                buffer.flip();
-
-                while (buffer.hasRemaining()) {
-                    final int written = dest.write(buffer, position);
-
-                    if (written <= 0) {
-                        throw new IOException("Unable to make progress writing to the destination channel after " + total + " of " + expected + " bytes");
-                    }
-
-                    position += written;
-                    total += written;
-                    remaining -= written;
-                }
+                writeTransferBlock(dest, buffer, position, total, expected);
+                total += n;
             }
 
-            dest.position(position);
-
+            dest.position(position + total);
             return total;
+        } finally {
+            Objectory.recycle(bytes);
+        }
+    }
+
+    private static long transferBuffered(final ReadableByteChannel source, final WritableByteChannel output) throws IOException {
+        return write(Channels.newInputStream(source), Channels.newOutputStream(output), true);
+    }
+
+    private static boolean positionAdvanced(final FileChannel source, final long expectedPosition) throws IOException {
+        try {
+            return source.position() == expectedPosition;
+        } catch (final ClosedChannelException e) {
+            throw e;
+        } catch (final IOException e) {
+            return false;
+        }
+    }
+
+    private static int readTransferBlock(final FileChannel source, final ByteBuffer buffer, final long total, final long expected) throws IOException {
+        buffer.clear().limit((int) Math.min(expected - total, total == 0 ? 8192 : buffer.capacity()));
+        int n = source.read(buffer);
+        if (n == 0 && buffer.position() == 0) {
+            // A stalled first read tells us nothing about whether the source can seek.
+            n = source.read(buffer);
         }
 
-        return write(Channels.newInputStream(source), Channels.newOutputStream(output), true);
+        if (n == 0 || Math.max(n, 0) != buffer.position()) {
+            throw new IOException("Unable to make progress reading the source channel after " + total + " of " + expected + " bytes");
+        }
+
+        buffer.flip();
+        return n;
+    }
+
+    private static void writeTransferBlock(final FileChannel dest, final ByteBuffer buffer, final long start, final long total, final long expected)
+            throws IOException {
+        while (buffer.hasRemaining()) {
+            final int before = buffer.position();
+            // A negative start requests a relative write so the buffered path
+            // resumes at the destination's updated position.
+            final int written = start < 0 ? dest.write(buffer) : dest.write(buffer, start + total + before);
+            if (written <= 0 || written != buffer.position() - before) {
+                throw new IOException("Unable to make progress writing to the destination channel after " + (total + before) + " of " + expected + " bytes");
+            }
+        }
     }
 
     /**
@@ -7891,15 +7505,13 @@ public final class IOUtil {
      * }
      * }</pre>
      *
-     * <p>Unlike {@link InputStream#skip(long)}, the return value does not count bytes past the end of the
-     * stream, and this method never calls the stream's own {@code skip} - which is allowed to fail, and on a
-     * source that cannot seek does exactly that. A {@link FileInputStream} open on a regular file is advanced by
-     * moving its channel position, bounded by the file's size, so skipping a large offset costs a seek rather
-     * than a copy - and the move is verified: a source whose position does not follow the move (a pipe on
-     * Windows reports a non-zero size, the bytes it currently holds, and lets the position be set without
-     * consuming anything) is read and discarded instead. Every other source - a FIFO, a pipe, a character
-     * device, a decompressing stream, a socket, a {@code BufferedInputStream}, a custom implementation - is
-     * advanced by reading and discarding, which works for all of them.
+     * <p>The return value never counts bytes past the end of the stream. A plain {@link ByteArrayInputStream}
+     * advances its cursor by at most the number of remaining bytes. For all other streams, including subclasses,
+     * this method avoids calling {@link InputStream#skip(long)}, which can fail on a source that cannot seek.
+     * A plain {@link FileInputStream} open on a regular file is advanced by moving its channel position,
+     * bounded by the file's size. The move is verified because some pipes accept a new position without
+     * consuming data. Other sources, including {@code FileInputStream} subclasses that may buffer or
+     * transform bytes, are advanced by reading and discarding.
      *
      * <p>The count is therefore exact for every stream, with one race left: a regular file that another process
      * truncates between this method measuring its size and moving the position can still make it report bytes
@@ -7927,9 +7539,19 @@ public final class IOUtil {
             return 0;
         }
 
-        // Allocated lazily, as the Reader twin does: the seek fast path below satisfies the whole request
-        // without ever reading, and this method's javadoc advertises that path as O(1) - taking a pooled 8 KB
-        // buffer (and zero-filling it again on recycle) for a skip that never reads is pure cost.
+        if (input.getClass() == ByteArrayInputStream.class) {
+            // The JDK implementation clamps the move to its array slice. A subclass may override skip().
+            return input.available() > 0 ? input.skip(bytesToSkip) : 0;
+        }
+
+        // A subclass can read ahead. Moving its physical file position bypasses bytes it still holds.
+        return skipBytes(input, bytesToSkip, input.getClass() == FileInputStream.class);
+    }
+
+    // The caller has validated the arguments. Probe the file channel only for a stream whose
+    // logical position tracks the channel.
+    static long skipBytes(final InputStream input, final long bytesToSkip, final boolean probeFileChannel) throws IOException {
+        // Allocate lazily so a seek that satisfies the whole request never needs a buffer.
         byte[] buf = null;
         long remain = bytesToSkip;
         // C-658: cleared once seekRegularFile has answered 0 twice. A source that cannot be moved now (a pipe, a FIFO,
@@ -7939,14 +7561,14 @@ public final class IOUtil {
         // fails the C-612 verification transiently, and clearing the flag on that single answer turned the rest of
         // a huge skip into read-and-discard. So one chunk is read and the source is probed once more; only a
         // second 0 clears the flag (a pipe pays one extra probe per call, not one per chunk).
-        boolean seekable = input instanceof FileInputStream;
+        boolean seekable = probeFileChannel;
         int zeroSeeks = 0;
 
         try {
             while (remain > 0) {
                 // Try to move without copying first. This used to read and discard every byte, which cost
                 // 25 ms to skip 64 MB of a warm file where a seek costs nothing; see seekRegularFile(..)
-                // for why only a regular file is moved this way and why the stream's own skip(..) is never used.
+                // for why the file stream's own skip(..) is never used.
                 if (seekable) {
                     final long seeked = seekRegularFile(input, remain);
 
@@ -7964,14 +7586,13 @@ public final class IOUtil {
                     buf = Objectory.createByteArrayBuffer();
                 }
 
-                final long n = read(input, buf, 0, (int) Math.min(remain, buf.length));
-
-                if (n <= 0) { // EOF or no progress
-
-                    break;
-                }
+                final int requested = (int) Math.min(remain, buf.length);
+                final int n = fillBlock(input, buf, requested, BlockReader.BYTES);
 
                 remain -= n;
+                if (n < requested) {
+                    break;
+                }
             }
 
             return bytesToSkip - remain;
@@ -8132,13 +7753,11 @@ public final class IOUtil {
      * }
      * }</pre>
      *
-     * <p>A {@link java.io.BufferedReader}, {@link java.io.StringReader} or {@link java.io.CharArrayReader} is
-     * advanced with its own {@code skip}. For the last two that is a pointer move rather than a copy, so skipping
-     * a large offset costs almost nothing; a {@code BufferedReader} moves a pointer within the characters it
-     * already holds and refills from its source - a copy, but a buffered one - past them. Any other reader is
-     * advanced by reading and discarding. The result is exact
-     * either way: unlike {@link InputStream#skip(long)}, {@code Reader.skip(long)} is specified to return the
-     * number of characters <i>actually</i> skipped and cannot move past the end.
+     * <p>A plain {@link java.io.BufferedReader}, the library's internal {@code BufferedReader},
+     * a {@link java.io.StringReader} or a {@link java.io.CharArrayReader} uses its own {@link Reader#skip(long)}.
+     * The two buffered readers can advance within a buffer and refill it when needed. The two
+     * in-memory readers advance a cursor. Other readers, including subclasses that may return zero
+     * from {@code skip} while data remains, are advanced by reading and discarding.</p>
      *
      * @param input       the {@code Reader} from which characters are to be skipped, must not be {@code null}.
      * @param charsToSkip the number of characters to be skipped, must be &gt;= 0.
@@ -8155,48 +7774,28 @@ public final class IOUtil {
             return 0;
         }
 
+        if (skipsWithoutAReadLoop(input)) {
+            // These readers clamp to the remaining input. A short skip already reached EOF.
+            return input.skip(charsToSkip);
+        }
+
         long remain = charsToSkip;
-        final boolean canSeek = skipsWithoutAReadLoop(input);
-        char[] buf = null;
+        final char[] buf = Objectory.createCharArrayBuffer();
 
         try {
             while (remain > 0) {
-                if (canSeek) {
-                    // Exact by contract: Reader.skip(..) "returns the number of characters actually skipped" and
-                    // has none of the licence FileInputStream.skip(..) has to move past the end, so it can be
-                    // trusted with the full count - unlike the InputStream side (see seekRegularFile(..)).
-                    // For these three types it is a pointer move: skipping 4M characters measured 889us through
-                    // the read loop below and 1us through skip(..).
-                    final long skipped = input.skip(remain);
-
-                    if (skipped > 0) {
-                        remain -= skipped;
-                        continue;
-                    }
-
-                    // 0 means end of input for these types, so there is nothing left to fall back to.
-                    break;
-                }
-
-                if (buf == null) {
-                    buf = Objectory.createCharArrayBuffer();
-                }
-
-                final long n = read(input, buf, 0, (int) Math.min(remain, buf.length));
-
-                if (n <= 0) { // EOF or no progress
-
-                    break;
-                }
+                final int requested = (int) Math.min(remain, buf.length);
+                final int n = fillBlock(input, buf, requested, BlockReader.CHARS);
 
                 remain -= n;
+                if (n < requested) {
+                    break;
+                }
             }
 
             return charsToSkip - remain;
         } finally {
-            if (buf != null) {
-                Objectory.recycle(buf);
-            }
+            Objectory.recycle(buf);
         }
     }
 
@@ -8218,8 +7817,9 @@ public final class IOUtil {
      * @return {@code true} if its {@code skip} may be used directly.
      */
     private static boolean skipsWithoutAReadLoop(final Reader reader) {
-        // java.io.BufferedReader covers this library's own BufferedReader, which extends it.
-        return reader instanceof java.io.BufferedReader || reader instanceof StringReader || reader instanceof java.io.CharArrayReader;
+        final Class<?> type = reader.getClass();
+        return type == java.io.BufferedReader.class || type == com.landawn.abacus.util.BufferedReader.class || type == StringReader.class
+                || type == java.io.CharArrayReader.class;
     }
 
     /**
@@ -8317,7 +7917,8 @@ public final class IOUtil {
      * {@link FileChannel#map(java.nio.channels.FileChannel.MapMode, long, long)}
      * using the requested {@link MapMode}.
      *
-     * <p>Files are mapped from offset 0 to its length.
+     * <p>The mapping starts at offset zero and uses the size of the open file.
+     * Coordinate concurrent changes to the file's size with this operation.</p>
      *
      * <p>The mapped region cannot exceed {@link Integer#MAX_VALUE} bytes, which here means the whole file must fit.
      *
@@ -8352,17 +7953,44 @@ public final class IOUtil {
         N.checkArgNotNull(file, cs.file);
         N.checkArgNotNull(mode, cs.mode);
 
+        checkMappingTarget(file);
+
+        // Size and map through the same handle. Separate path lookups can describe
+        // different files, and a stale length can inadvertently extend the file.
+        try (FileChannel channel = openExistingMappingChannel(file, mode)) {
+            final long length = channel.size();
+            N.checkArgument(length <= Integer.MAX_VALUE, "Size exceeds Integer.MAX_VALUE: %s", length);
+
+            return channel.map(mode, 0, length);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static FileChannel openExistingMappingChannel(final File file, final MapMode mode) throws FileNotFoundException {
+        if (mode == MapMode.READ_ONLY) {
+            // Keep supporting java.io names that cannot be represented as a Path.
+            // Closing a file stream's channel also closes the stream.
+            return openFileInputStream(file).getChannel();
+        }
+
+        try {
+            // Omitting CREATE is essential here. RandomAccessFile("rw") would
+            // recreate a file that disappeared after an existence check.
+            return FileChannel.open(file.toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE);
+        } catch (final IOException | InvalidPathException e) {
+            throw classifyFailedOpen(file, asFileNotFoundException(e));
+        }
+    }
+
+    private static void checkMappingTarget(final File file) {
         if (file.isDirectory()) {
             throw new IllegalArgumentException("'" + describe(file) + "' is a directory, not a file");
         }
 
+        // Reject a trailing dot segment before a writable range mapping can
+        // create parent directories for a path that only names a directory.
         requireNotDotSegmentName(file);
-
-        if (!file.exists()) {
-            throw new UncheckedIOException(new FileNotFoundException("'" + describe(file) + "' does not exist"));
-        }
-
-        return map(file, mode, 0, file.length());
     }
 
     /**
@@ -8440,17 +8068,7 @@ public final class IOUtil {
         N.checkArgument(count <= Integer.MAX_VALUE, "Size exceeds Integer.MAX_VALUE: %s", count);
         N.checkArgument(offset + count >= 0, "Position + size overflow: offset=%s, count=%s", offset, count);
 
-        // A directory is a path of the wrong kind, which the class contract reports as IllegalArgumentException -
-        // not an I/O failure. Left to RandomAccessFile it surfaces as an UncheckedIOException whose message is
-        // platform-dependent ("Access is denied" on Windows, "Is a directory" on Unix) for what is simply a bad
-        // argument. Checking here covers all three map(..) overloads, since they all funnel through this one.
-        if (file.isDirectory()) {
-            throw new IllegalArgumentException("'" + describe(file) + "' is a directory, not a file");
-        }
-
-        // C-695 (R1-03): "newdir/." (or "newdir/..", or on Windows "newdir/...") can only name a directory. It is refused
-        // before createParentDirectories, which used to create newdir before the open failed and leave it behind.
-        requireNotDotSegmentName(file);
+        checkMappingTarget(file);
 
         // RandomAccessFile("rw") creates the file but not its directory, so the documented "created if it does not
         // exist" failed with FileNotFoundException for a file in a directory that did not exist yet - the one
@@ -8477,18 +8095,16 @@ public final class IOUtil {
     }
 
     /**
-     * <p>Note: It's copied from Google Guava under Apache License 2.0 and may be modified.</p>
+     * Simplifies a path without accessing the file system.
      *
-     * Returns the lexically cleaned form of the path name, <i>usually</i> (but
-     * not always) equivalent to the original. The following heuristics are used:
+     * <p>Adapted from Google Guava under Apache License 2.0.</p>
      *
      * <ul>
-     * <li>empty string becomes .
-     * <li>. stays as .
-     * <li>fold out ./
-     * <li>fold out ../ when possible
-     * <li>collapse multiple slashes
-     * <li>delete trailing slashes (unless the path is just "/")
+     * <li>an empty path or a relative path with no remaining components becomes {@code .}
+     * <li>{@code .} is skipped and {@code ..} removes the preceding component when possible.
+     *     Unresolved parents are kept on relative paths and discarded at an absolute root
+     * <li>repeated separators are collapsed and trailing separators are removed except in
+     *     {@code /} and drive roots such as {@code C:/}. Spaces in components are preserved
      * <li>backslashes are treated as separators and normalized to {@code /}
      * <li>a Windows drive prefix such as {@code C:/} is kept as the root and cannot be ascended above. Only
      *     this rooted form is recognised: in a drive-relative path such as {@code C:foo/..} the {@code C:} is part
@@ -8525,82 +8141,78 @@ public final class IOUtil {
      * @see FilenameUtil#normalize(String, boolean)
      */
     public static String simplifyPath(String pathname) {
-        if (Strings.isEmpty(pathname)) {
+        if (pathname == null || pathname.isEmpty()) {
             return ".";
         }
 
         pathname = pathname.replace('\\', '/');
-        final boolean windowsAbsolutePath = pathname.length() >= 3 && isDriveLetter(pathname.charAt(0)) && pathname.charAt(1) == ':'
-                && pathname.charAt(2) == '/';
-        // A UNC path ("//host/share/..." or the "\\host\share\..." form already normalized above) keeps its
-        // two-slash prefix: collapsing it to a single slash would silently turn a valid network path into an
-        // invalid local one. Exactly two leading slashes introduce a UNC root; three or more are just redundant
-        // separators on an ordinary absolute path, matching how the platform resolves them.
-        final boolean uncPath = !windowsAbsolutePath && pathname.length() > 2 && pathname.charAt(0) == '/' && pathname.charAt(1) == '/'
-                && pathname.charAt(2) != '/';
-        final boolean absolutePath = pathname.charAt(0) == '/' || windowsAbsolutePath;
-        // split the path apart
-        final String[] components = pathSplitter.splitToArray(pathname);
+        final int length = pathname.length();
+        final int slash = pathname.indexOf('/');
+        if (slash < 0) {
+            return pathname;
+        }
 
-        // The drive letter of "C:/..." and the "host/share" pair of "//host/share/..." are roots: '..' can never
-        // ascend past them. The extended-length UNC form "//?/UNC/host/share" carries its host/share pair after
-        // the "?/UNC" marker, so all four components are the root there.
-        int rootComponentCount = windowsAbsolutePath ? 1 : (uncPath ? 2 : 0);
+        final boolean drive = slash == 2 && isDriveLetter(pathname.charAt(0)) && pathname.charAt(1) == ':';
+        // Exactly two leading separators introduce a UNC host. Three or more collapse to '/'.
+        final boolean unc = slash == 0 && length > 2 && pathname.charAt(1) == '/' && pathname.charAt(2) != '/';
+        final int prefixLength = drive ? 3 : unc ? 2 : slash == 0 ? 1 : 0;
 
-        final List<String> path = new ArrayList<>(components.length);
-        // The host position of a UNC path is taken verbatim. Folding a "." or ".." there left nothing to put the
-        // "//" prefix in front of, so "//." came out as "//" - a string this method itself collapses to "/" (not
-        // idempotent) - and the device prefix "//./pipe/x" was rewritten into the network path "//pipe/x".
-        boolean uncHostPending = uncPath;
+        // Most callers pass an already simple path. A dot inside a name is literal. Leave
+        // leading dot components, repeated separators and trailing slashes to the loop below.
+        if (prefixLength == length || pathname.charAt(length - 1) != '/' && pathname.charAt(0) != '.'
+                && pathname.indexOf("//", Math.max(0, prefixLength - 1)) < 0 && !pathname.contains("/.")) {
+            return pathname;
+        }
 
-        // resolve ., .., and //
-        for (final String component : components) {
-            if (component.isEmpty()) {
-                //NOSONAR
-            } else if (uncHostPending) {
-                path.add(component);
-                uncHostPending = false;
-            } else if (component.equals(".")) {
-                //NOSONAR
-            } else if (component.equals("..")) {
-                if (path.size() > rootComponentCount && !path.get(path.size() - 1).equals("..")) {
-                    path.remove(path.size() - 1);
-                } else if (absolutePath) {
-                    // An absolute path cannot ascend above its root. In particular, keep a Windows drive prefix
-                    // ("C:/") or a UNC "//host/share" prefix instead of treating them as removable directory names.
-                } else {
-                    path.add("..");
+        // Use the output itself as a stack. Removing a component scans only the characters being
+        // discarded, so a long sequence of parent references still takes linear time.
+        final StringBuilder path = new StringBuilder(Math.min(length, 256)).append(pathname, 0, prefixLength);
+        int depth = 0;
+        int rootDepth = unc ? 2 : 0;
+        for (int start = prefixLength, end; start < length; start = end + 1) {
+            end = pathname.indexOf('/', start);
+            if (end < 0) {
+                end = length;
+            }
+
+            final int size = end - start;
+            if (size == 0) {
+                continue;
+            }
+
+            // A UNC host is literal, including the "." in "//./pipe". Spaces are part of a
+            // component on every platform, so only an exact "." or ".." has special meaning.
+            if (!(unc && depth == 0) && pathname.charAt(start) == '.') {
+                if (size == 1) {
+                    continue;
                 }
-            } else {
-                path.add(component);
+                if (size == 2 && pathname.charAt(start + 1) == '.') {
+                    if (depth > rootDepth) {
+                        path.setLength(Math.max(prefixLength, path.lastIndexOf("/")));
+                        depth--;
+                        continue;
+                    } else if (prefixLength != 0) {
+                        continue;
+                    }
 
-                // Detect the 4-component extended-length UNC root ("//?/UNC/host/share") once the second
-                // surviving component arrives, so "." and ".." between "?" and "UNC" are handled identically.
-                if (uncPath && path.size() == 2 && path.get(0).equals("?") && component.equalsIgnoreCase("UNC")) {
-                    rootComponentCount = 4;
+                    // An unresolved ".." at the start of a relative path cannot be folded away later.
+                    rootDepth++;
                 }
+            }
+
+            if (depth != 0) {
+                path.append('/');
+            }
+            path.append(pathname, start, end);
+            depth++;
+
+            // Check the second surviving component, allowing "//?/./UNC/host/share" as well.
+            if (unc && depth == 2 && pathname.startsWith("//?/") && size == 3 && pathname.regionMatches(true, start, "UNC", 0, 3)) {
+                rootDepth = 4;
             }
         }
 
-        // put it back together
-        String result = Strings.join(path, "/");
-
-        if (uncPath) {
-            result = "//" + result;
-        } else if (pathname.charAt(0) == '/') {
-            result = "/" + result;
-        } else if (windowsAbsolutePath && result.length() == 2) {
-            result += "/";
-        }
-
-        if (result.isEmpty()) {
-            result = ".";
-        }
-
-        // Note: no post-pass is needed to strip a leading "/..". The loop above never appends ".." once the path
-        // is absolute, so the joined result can never begin with one.
-
-        return result;
+        return path.isEmpty() ? "." : path.toString();
     }
 
     /**
@@ -8628,19 +8240,15 @@ public final class IOUtil {
      * }</pre>
      *
      * @param file the file whose extension is to be retrieved.
-     * @return the file extension, or {@code null} if the file is {@code null}. Only the last name element is looked
-     *         at, so a trailing separator does not matter: {@code new File("a/b.c/")} names {@code b.c} and yields
-     *         {@code "c"}, as {@link #getFileExtension(String)} does for the same text.
+     * @return the file extension, or {@code null} if the file is {@code null}. Trailing slashes and backslashes
+     *         are ignored on every platform, as in {@link #getFileExtension(String)}. Both {@code new File("a/b.c/")}
+     *         and {@code new File("a/b.c\\")} yield {@code "c"}.
      * @throws IllegalArgumentException if the file's name contains a {@code null} byte.
      * @see FilenameUtil#getExtension(String)
      */
     @MayReturnNull
     public static String getFileExtension(final File file) throws IllegalArgumentException {
-        if (file == null) {
-            return null;
-        }
-
-        return FilenameUtil.getExtension(file.getName());
+        return FilenameUtil.getExtension(nameForExtension(file));
     }
 
     /**
@@ -8666,10 +8274,29 @@ public final class IOUtil {
             return null;
         }
 
-        // C-614: FilenameUtil.getExtension answers "" for "a/b.c/" (no separator may follow the dot) while the File
-        // twin, which sees only File.getName() == "b.c", answers "c" - as guava.Files.getFileExtension does. Trailing
-        // separators are dropped here so the two overloads agree on the same text.
         return FilenameUtil.getExtension(withoutTrailingSeparators(fileName));
+    }
+
+    @MayReturnNull
+    private static String nameForExtension(final File file) {
+        if (file == null) {
+            return null;
+        }
+
+        final String name = file.getName();
+        if (name == null || name.isEmpty()) {
+            return name;
+        }
+
+        // Unix File.getName() keeps trailing backslashes. A mixed suffix such as "/\\" can
+        // leave only separators in the final component, hiding the name that precedes it.
+        final String stripped = withoutTrailingSeparators(name);
+        if (!stripped.isEmpty()) {
+            return stripped;
+        }
+
+        final String path = withoutTrailingSeparators(file.getPath());
+        return path.substring(path.lastIndexOf(File.separatorChar) + 1);
     }
 
     /**
@@ -8683,7 +8310,7 @@ public final class IOUtil {
     private static String withoutTrailingSeparators(final String fileName) {
         int end = fileName.length();
 
-        while (end > 0 && (fileName.charAt(end - 1) == '/' || fileName.charAt(end - 1) == '\\')) {
+        while (end > 0 && FilenameUtil.isSeparator(fileName.charAt(end - 1))) {
             end--;
         }
 
@@ -8700,21 +8327,17 @@ public final class IOUtil {
      * }</pre>
      *
      * @param file the file whose name without extension is to be retrieved.
-     * @return the last name element ({@code file.getName()}) without its extension (so {@code new File("a/b/c.jpg")}
-     *         returns {@code "c"}, {@code new File("a/b.c/")} returns {@code "b"}, and a root {@code File} with an
-     *         empty name returns {@code ""}), or {@code null} if {@code file} is {@code null} - unlike
-     *         {@link #getNameWithoutExtension(String)}, which preserves any leading directory prefix.
+     * @return the last name element without its extension, or {@code null} if {@code file} is {@code null}.
+     *         Trailing slashes and backslashes are ignored on every platform. For example, {@code new File("a/b.c/")}
+     *         returns {@code "b"}. A root with an empty name returns {@code ""}.
+     *         {@link #getNameWithoutExtension(String)} preserves the directory prefix.
      * @throws IllegalArgumentException if the file's name contains a {@code null} byte.
      * @see #getNameWithoutExtension(String)
      * @see FilenameUtil#removeExtension(String)
      */
     @MayReturnNull
     public static String getNameWithoutExtension(final File file) throws IllegalArgumentException {
-        if (file == null) {
-            return null;
-        }
-
-        return FilenameUtil.removeExtension(file.getName());
+        return FilenameUtil.removeExtension(nameForExtension(file));
     }
 
     /**
@@ -8842,7 +8465,7 @@ public final class IOUtil {
      * @see #newStringWriter()
      */
     public static StringWriter newStringWriter(final StringBuilder sb) throws IllegalArgumentException {
-        N.checkArgNotNull(sb, cs.sb);
+        Arguments.notNull(sb, cs.sb);
 
         return new StringWriter(sb);
     }
@@ -8935,13 +8558,9 @@ public final class IOUtil {
      * @see FileInputStream#FileInputStream(String)
      */
     public static FileInputStream newFileInputStream(final String name) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(name, cs.name);
+        Arguments.notNull(name, cs.name);
 
-        try {
-            return openFileInputStream(new File(name));
-        } catch (final FileNotFoundException e) {
-            throw new UncheckedIOException(e);
-        }
+        return newFileInputStream(new File(name));
     }
 
     /**
@@ -8963,11 +8582,7 @@ public final class IOUtil {
      * @see FileOutputStream#FileOutputStream(File)
      */
     public static FileOutputStream newFileOutputStream(final File file) throws IllegalArgumentException, UncheckedIOException {
-        try {
-            return openFileOutputStream(file);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return newFileOutputStream(file, false);
     }
 
     /**
@@ -9017,7 +8632,7 @@ public final class IOUtil {
      * @see FileOutputStream#FileOutputStream(String)
      */
     public static FileOutputStream newFileOutputStream(final String name) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(name, cs.name);
+        Arguments.notNull(name, cs.name);
 
         return newFileOutputStream(new File(name));
     }
@@ -9042,13 +8657,13 @@ public final class IOUtil {
      * @see FileOutputStream#FileOutputStream(String, boolean)
      */
     public static FileOutputStream newFileOutputStream(final String name, final boolean append) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(name, cs.name);
+        Arguments.notNull(name, cs.name);
 
         return newFileOutputStream(new File(name), append);
     }
 
     /**
-     * Creates a new FileReader instance for the specified file and the default Charset.
+     * Opens a UTF-8 reader for the specified file.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9065,11 +8680,7 @@ public final class IOUtil {
      * @see FileReader#FileReader(File, Charset)
      */
     public static FileReader newFileReader(final File file) throws IllegalArgumentException, UncheckedIOException {
-        try {
-            return openFileReader(file, DEFAULT_CHARSET);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return newFileReader(file, DEFAULT_CHARSET);
     }
 
     /**
@@ -9100,7 +8711,7 @@ public final class IOUtil {
     }
 
     /**
-     * Creates a new FileWriter instance for the specified file and the default Charset, truncating the file if it already exists.
+     * Opens a UTF-8 writer for the specified file, truncating an existing file.
      * The file, along with any missing parent directories, is created first if it does not exist.
      *
      * <p><b>Usage Examples:</b></p>
@@ -9118,11 +8729,7 @@ public final class IOUtil {
      * @see FileWriter#FileWriter(File, Charset)
      */
     public static FileWriter newFileWriter(final File file) throws IllegalArgumentException, UncheckedIOException {
-        try {
-            return openFileWriter(file, DEFAULT_CHARSET);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return newFileWriter(file, DEFAULT_CHARSET, false);
     }
 
     /**
@@ -9149,11 +8756,7 @@ public final class IOUtil {
      */
     public static FileWriter newFileWriter(final File file, final Charset charset)
             throws IllegalArgumentException, UnsupportedOperationException, UncheckedIOException {
-        try {
-            return openFileWriter(file, charset);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return newFileWriter(file, charset, false);
     }
 
     /**
@@ -9243,7 +8846,7 @@ public final class IOUtil {
      * @throws FileNotFoundException if {@code file} does not exist or cannot be opened for reading, and is not identified as a directory
      */
     private static FileInputStream openFileInputStream(final File file) throws IllegalArgumentException, FileNotFoundException {
-        N.checkArgNotNull(file, cs.file);
+        Arguments.notNull(file, cs.file);
 
         try {
             return new FileInputStream(file);
@@ -9269,12 +8872,9 @@ public final class IOUtil {
      * @throws IOException if creating parent directories, creating {@code file}, or opening it for writing fails
      */
     private static FileOutputStream openFileOutputStream(final File file, final boolean append) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(file, cs.file);
-        requireNotDotSegmentName(file);
-
-        // Only the open is classified: createNewFileIfNotExists reports a parent directory it could not create,
-        // which is a real environment failure rather than a wrong-kind argument, and must pass through as-is.
-        createNewFileIfNotExists(file);
+        // FileOutputStream creates missing files itself. Opening a separate empty file first
+        // adds an extra open and close to every new output, including each part of a split.
+        prepareOutputPath(file);
 
         try {
             return new FileOutputStream(file, append);
@@ -9289,7 +8889,7 @@ public final class IOUtil {
      * @throws IOException if {@code file} does not exist or cannot be opened for reading, and is not identified as a directory
      */
     private static FileReader openFileReader(final File file, final Charset charset) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(file, cs.file);
+        Arguments.notNull(file, cs.file);
 
         final Charset resolved = checkCharset(charset);
         // FileReader opens its FileInputStream before it creates and configures the decoder, and leaks that handle when
@@ -9325,15 +8925,14 @@ public final class IOUtil {
      */
     private static FileWriter openFileWriter(final File file, final Charset charset, final boolean append)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
-        N.checkArgNotNull(file, cs.file);
+        Arguments.notNull(file, cs.file);
 
-        // C-606: a decode-only charset is rejected BEFORE the target is created or truncated. FileWriter opens (and,
-        // unless appending, truncates) its FileOutputStream before it creates the encoder, and when the encoder cannot
-        // be created it throws UnsupportedOperationException without closing that stream: an existing file was
-        // destroyed (in overwrite mode) and the handle leaked (undeletable on Windows until a GC ran the cleaner). The
-        // encode-first siblings (write(CharSequence|char[], charset, file), writeLine, appendLine) never touch the
-        // file, and zip has caught it before creating the target since C-081.
-        final Charset resolved = checkEncodingCharset(charset);
+        // FileWriter opens the destination before it creates the encoder.
+        // Validate the charset before opening can truncate an existing file.
+        return openValidatedFileWriter(file, checkEncodingCharset(charset), append);
+    }
+
+    private static FileWriter openValidatedFileWriter(final File file, final Charset resolved, final boolean append) throws IOException {
         // A custom Charset may also return true from canEncode() while its newEncoder() throws, and FileWriter creates
         // and configures its encoder only after it has opened `file` (and, in overwrite mode, truncated it). So a
         // custom charset's encoder is created and configured here, before `file` is created or truncated, and handed to
@@ -9341,10 +8940,8 @@ public final class IOUtil {
         // that can encode cannot fail to create its encoder.
         final Charset writerCharset = isJdkCharset(resolved) ? resolved : PreparedCharset.forWriter(resolved);
 
-        requireNotDotSegmentName(file);
-
         // See openFileOutputStream(File, boolean): only the open itself is classified.
-        createNewFileIfNotExists(file);
+        prepareOutputPath(file);
 
         try {
             return new FileWriter(file, writerCharset, append);
@@ -9371,6 +8968,12 @@ public final class IOUtil {
         final String moduleName = module.getName();
 
         return "java.base".equals(moduleName) || "jdk.charsets".equals(moduleName);
+    }
+
+    private static CharsetEncoder replacementEncoder(final Charset charset) {
+        return charset.newEncoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE);
     }
 
     /**
@@ -9404,11 +9007,7 @@ public final class IOUtil {
         }
 
         static PreparedCharset forWriter(final Charset delegate) {
-            return new PreparedCharset(delegate,
-                    delegate.newEncoder()
-                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
-                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE),
-                    null);
+            return new PreparedCharset(delegate, replacementEncoder(delegate), null);
         }
 
         static PreparedCharset forReader(final Charset delegate) {
@@ -9472,7 +9071,7 @@ public final class IOUtil {
     }
 
     /**
-     * Creates a new InputStreamReader instance for the specified InputStream and the default Charset.
+     * Wraps the specified input stream in a UTF-8 reader.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9488,9 +9087,7 @@ public final class IOUtil {
      * @see InputStreamReader#InputStreamReader(InputStream, Charset)
      */
     public static InputStreamReader newInputStreamReader(final InputStream is) throws IllegalArgumentException {
-        N.checkArgNotNull(is, cs.is);
-
-        return new InputStreamReader(is, DEFAULT_CHARSET); // NOSONAR
+        return newInputStreamReader(is, DEFAULT_CHARSET);
     }
 
     /**
@@ -9512,13 +9109,13 @@ public final class IOUtil {
      * @see InputStreamReader#InputStreamReader(InputStream, Charset)
      */
     public static InputStreamReader newInputStreamReader(final InputStream is, final Charset charset) throws IllegalArgumentException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         return new InputStreamReader(is, checkCharset(charset)); // NOSONAR
     }
 
     /**
-     * Creates a new OutputStreamWriter instance for the specified OutputStream and the default Charset.
+     * Wraps the specified output stream in a UTF-8 writer.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9534,9 +9131,7 @@ public final class IOUtil {
      * @see OutputStreamWriter#OutputStreamWriter(OutputStream, Charset)
      */
     public static OutputStreamWriter newOutputStreamWriter(final OutputStream os) throws IllegalArgumentException {
-        N.checkArgNotNull(os, cs.os);
-
-        return new OutputStreamWriter(os, DEFAULT_CHARSET); // NOSONAR
+        return newOutputStreamWriter(os, DEFAULT_CHARSET);
     }
 
     /**
@@ -9560,7 +9155,7 @@ public final class IOUtil {
      */
     public static OutputStreamWriter newOutputStreamWriter(final OutputStream os, final Charset charset)
             throws IllegalArgumentException, UnsupportedOperationException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         // C-654: refused with a message naming the charset (the OutputStreamWriter constructor threw a message-less one).
         return new OutputStreamWriter(os, checkEncodingCharset(charset));
@@ -9583,7 +9178,7 @@ public final class IOUtil {
      * @see BufferedInputStream#BufferedInputStream(InputStream)
      */
     public static BufferedInputStream newBufferedInputStream(final InputStream is) throws IllegalArgumentException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         return new BufferedInputStream(is);
     }
@@ -9598,7 +9193,7 @@ public final class IOUtil {
      * @see #newBufferedReader(File)
      */
     static java.io.BufferedReader newBufferedReader(final String filePath) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(filePath, cs.filePath);
+        Arguments.notNull(filePath, cs.filePath);
 
         return newBufferedReader(new File(filePath));
     }
@@ -9623,7 +9218,7 @@ public final class IOUtil {
      * @see BufferedInputStream#BufferedInputStream(InputStream)
      */
     public static BufferedInputStream newBufferedInputStream(final File file) throws IllegalArgumentException, UncheckedIOException {
-        return new BufferedInputStream(newFileInputStream(file));
+        return newOwnedBufferedInputStream(file, 0);
     }
 
     /**
@@ -9641,16 +9236,27 @@ public final class IOUtil {
      * @param file the file to be read.
      * @param size the size of the buffer to be used.
      * @return a new BufferedInputStream instance.
-     * @throws IllegalArgumentException if {@code size} is not positive, or if {@code file} is {@code null} or is
-     *         a directory rather than a file.
+     * @throws IllegalArgumentException if {@code size} is outside 1 through {@link N#MAX_ARRAY_SIZE N.MAX_ARRAY_SIZE},
+     *         or if {@code file} is {@code null} or is a directory.
      * @throws UncheckedIOException if opening {@code file} for reading fails
      * @see #newFileInputStream(File)
      * @see BufferedInputStream#BufferedInputStream(InputStream, int)
      */
     public static BufferedInputStream newBufferedInputStream(final File file, final int size) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgPositive(size, cs.size);
+        N.checkArgument(size <= N.MAX_ARRAY_SIZE, "Buffer too large: %s", size);
 
-        return new BufferedInputStream(newFileInputStream(file), size);
+        return newOwnedBufferedInputStream(file, size);
+    }
+
+    private static BufferedInputStream newOwnedBufferedInputStream(final File file, final int size) {
+        final FileInputStream stream = newFileInputStream(file);
+        try {
+            return size == 0 ? new BufferedInputStream(stream) : new BufferedInputStream(stream, size);
+        } catch (final RuntimeException | Error e) {
+            closeSuppressing(stream, e);
+            throw e;
+        }
     }
 
     /**
@@ -9670,7 +9276,7 @@ public final class IOUtil {
      * @see BufferedOutputStream#BufferedOutputStream(OutputStream)
      */
     public static BufferedOutputStream newBufferedOutputStream(final OutputStream os) throws IllegalArgumentException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         return new BufferedOutputStream(os);
     }
@@ -9694,7 +9300,7 @@ public final class IOUtil {
      * @see BufferedOutputStream#BufferedOutputStream(OutputStream)
      */
     public static BufferedOutputStream newBufferedOutputStream(final File file) throws IllegalArgumentException, UncheckedIOException {
-        return new BufferedOutputStream(newFileOutputStream(file));
+        return newOwnedBufferedOutputStream(file, 0);
     }
 
     /**
@@ -9711,16 +9317,27 @@ public final class IOUtil {
      * @param file the file to be written to. It is created, along with any missing parent directories, if it does not exist; otherwise it is truncated.
      * @param size the size of the buffer to be used.
      * @return a new BufferedOutputStream instance.
-     * @throws IllegalArgumentException if {@code size} is not positive, or if {@code file} is {@code null} or is
-     *         a directory rather than a file.
+     * @throws IllegalArgumentException if {@code size} is outside 1 through {@link N#MAX_ARRAY_SIZE N.MAX_ARRAY_SIZE},
+     *         or if {@code file} is {@code null} or is a directory.
      * @throws UncheckedIOException if opening {@code file} for writing fails
      * @see #newFileOutputStream(File)
      * @see BufferedOutputStream#BufferedOutputStream(OutputStream, int)
      */
     public static BufferedOutputStream newBufferedOutputStream(final File file, final int size) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgPositive(size, cs.size);
+        N.checkArgument(size <= N.MAX_ARRAY_SIZE, "Buffer too large: %s", size);
 
-        return new BufferedOutputStream(newFileOutputStream(file), size);
+        return newOwnedBufferedOutputStream(file, size);
+    }
+
+    private static BufferedOutputStream newOwnedBufferedOutputStream(final File file, final int size) {
+        final FileOutputStream stream = newFileOutputStream(file);
+        try {
+            return size == 0 ? new BufferedOutputStream(stream) : new BufferedOutputStream(stream, size);
+        } catch (final RuntimeException | Error e) {
+            closeSuppressing(stream, e);
+            throw e;
+        }
     }
 
     /**
@@ -9740,7 +9357,7 @@ public final class IOUtil {
      * @see java.io.BufferedReader#BufferedReader(Reader)
      */
     public static java.io.BufferedReader newBufferedReader(final Reader reader) throws IllegalArgumentException {
-        N.checkArgNotNull(reader, cs.reader);
+        Arguments.notNull(reader, cs.reader);
 
         return new java.io.BufferedReader(reader);
     }
@@ -9764,7 +9381,7 @@ public final class IOUtil {
      * @see java.io.BufferedReader#BufferedReader(Reader)
      */
     public static java.io.BufferedReader newBufferedReader(final File file) throws IllegalArgumentException, UncheckedIOException {
-        return new java.io.BufferedReader(newFileReader(file));
+        return newBufferedReader(file, DEFAULT_CHARSET);
     }
 
     /**
@@ -9788,21 +9405,7 @@ public final class IOUtil {
      */
     @SuppressWarnings("resource")
     public static java.io.BufferedReader newBufferedReader(final File file, final Charset charset) throws IllegalArgumentException, UncheckedIOException {
-        final FileInputStream fis = newFileInputStream(file);
-
-        try {
-            return new java.io.BufferedReader(newInputStreamReader(fis, charset));
-        } catch (final RuntimeException | Error e) {
-            try {
-                fis.close();
-            } catch (final Throwable suppressed) { //NOSONAR
-                if (suppressed != e) {
-                    e.addSuppressed(suppressed);
-                }
-            }
-
-            throw e;
-        }
+        return newOwnedBufferedReader(newFileInputStream(file), charset);
     }
 
     /**
@@ -9869,7 +9472,7 @@ public final class IOUtil {
      */
     @SuppressWarnings("resource")
     public static java.io.BufferedReader newBufferedReader(final Path path, final Charset charset) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(path, cs.path);
+        Arguments.notNull(path, cs.path);
 
         // A path on the default file system IS a File, and the File twin already answers a directory, an absent
         // file and a malformed byte the documented way - so hand it over rather than re-implement those rules.
@@ -9897,21 +9500,16 @@ public final class IOUtil {
             throw new UncheckedIOException(e);
         }
 
-        // InputStreamReader, not Files.newBufferedReader's decoder: it replaces malformed input like every other
-        // decoder in this class.
+        return newOwnedBufferedReader(is, charset);
+    }
+
+    private static BufferedReader newOwnedBufferedReader(final InputStream is, final Charset charset) {
         try {
             return new java.io.BufferedReader(newInputStreamReader(is, charset));
         } catch (final RuntimeException | Error e) {
             // Ownership transfers only after both wrappers exist. A custom decoder can fail during construction,
             // leaving no reader for the caller to close; retain that failure even when releasing the input fails.
-            try {
-                is.close();
-            } catch (final Throwable suppressed) { //NOSONAR
-                if (suppressed != e) {
-                    e.addSuppressed(suppressed);
-                }
-            }
-
+            closeSuppressing(is, e);
             throw e;
         }
     }
@@ -9935,7 +9533,7 @@ public final class IOUtil {
      * @see java.io.BufferedReader#BufferedReader(Reader)
      */
     public static java.io.BufferedReader newBufferedReader(final InputStream is) throws IllegalArgumentException {
-        return new java.io.BufferedReader(newInputStreamReader(is, DEFAULT_CHARSET)); // NOSONAR
+        return newBufferedReader(is, DEFAULT_CHARSET);
     }
 
     /**
@@ -9958,7 +9556,7 @@ public final class IOUtil {
      * @see java.io.BufferedReader#BufferedReader(Reader)
      */
     public static java.io.BufferedReader newBufferedReader(final InputStream is, final Charset charset) throws IllegalArgumentException {
-        return new java.io.BufferedReader(newInputStreamReader(is, checkCharset(charset)));
+        return new java.io.BufferedReader(newInputStreamReader(is, charset));
     }
 
     /**
@@ -9979,7 +9577,7 @@ public final class IOUtil {
      * @see java.io.BufferedWriter#BufferedWriter(Writer)
      */
     public static java.io.BufferedWriter newBufferedWriter(final Writer writer) throws IllegalArgumentException {
-        N.checkArgNotNull(writer, cs.writer);
+        Arguments.notNull(writer, cs.writer);
 
         return new java.io.BufferedWriter(writer);
     }
@@ -9994,7 +9592,7 @@ public final class IOUtil {
      * @see #newBufferedWriter(File)
      */
     static java.io.BufferedWriter newBufferedWriter(final String filePath) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(filePath, cs.filePath);
+        Arguments.notNull(filePath, cs.filePath);
 
         return newBufferedWriter(new File(filePath));
     }
@@ -10019,7 +9617,7 @@ public final class IOUtil {
      * @see java.io.BufferedWriter#BufferedWriter(Writer)
      */
     public static java.io.BufferedWriter newBufferedWriter(final File file) throws IllegalArgumentException, UncheckedIOException {
-        return new java.io.BufferedWriter(newFileWriter(file));
+        return newBufferedWriter(file, DEFAULT_CHARSET);
     }
 
     /**
@@ -10047,24 +9645,15 @@ public final class IOUtil {
     @SuppressWarnings("resource")
     public static java.io.BufferedWriter newBufferedWriter(final File file, final Charset charset)
             throws IllegalArgumentException, UnsupportedOperationException, UncheckedIOException {
-        N.checkArgNotNull(file, cs.file);
+        Arguments.notNull(file, cs.file);
 
-        final java.nio.charset.CharsetEncoder encoder = checkEncodingCharset(charset).newEncoder()
-                .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
-                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE);
+        final CharsetEncoder encoder = replacementEncoder(checkEncodingCharset(charset));
         final FileOutputStream fos = newFileOutputStream(file);
 
         try {
             return new java.io.BufferedWriter(new OutputStreamWriter(fos, encoder));
         } catch (final RuntimeException | Error e) {
-            try {
-                fos.close();
-            } catch (final Throwable suppressed) { //NOSONAR
-                if (suppressed != e) {
-                    e.addSuppressed(suppressed);
-                }
-            }
-
+            closeSuppressing(fos, e);
             throw e;
         }
     }
@@ -10087,7 +9676,7 @@ public final class IOUtil {
      * @see java.io.BufferedWriter#BufferedWriter(Writer)
      */
     public static java.io.BufferedWriter newBufferedWriter(final OutputStream os) throws IllegalArgumentException {
-        return new java.io.BufferedWriter(newOutputStreamWriter(os)); // NOSONAR
+        return newBufferedWriter(os, DEFAULT_CHARSET);
     }
 
     /**
@@ -10131,7 +9720,7 @@ public final class IOUtil {
      * @throws IllegalArgumentException if {@code is} is {@code null}.
      */
     public static LZ4BlockInputStream newLZ4BlockInputStream(final InputStream is) throws IllegalArgumentException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         return new LZ4BlockInputStream(is);
     }
@@ -10152,7 +9741,7 @@ public final class IOUtil {
      * @throws IllegalArgumentException if {@code os} is {@code null}.
      */
     public static LZ4BlockOutputStream newLZ4BlockOutputStream(final OutputStream os) throws IllegalArgumentException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         return new LZ4BlockOutputStream(os);
     }
@@ -10177,7 +9766,7 @@ public final class IOUtil {
      *         {@code blockSize}.
      */
     public static LZ4BlockOutputStream newLZ4BlockOutputStream(final OutputStream os, final int blockSize) throws IllegalArgumentException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         return new LZ4BlockOutputStream(os, blockSize);
     }
@@ -10199,7 +9788,7 @@ public final class IOUtil {
      * @throws UncheckedIOException if initializing the Snappy decoder for {@code is} fails
      */
     public static SnappyInputStream newSnappyInputStream(final InputStream is) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         try {
             return new SnappyInputStream(is);
@@ -10224,7 +9813,7 @@ public final class IOUtil {
      * @throws IllegalArgumentException if {@code os} is {@code null}.
      */
     public static SnappyOutputStream newSnappyOutputStream(final OutputStream os) throws IllegalArgumentException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         return new SnappyOutputStream(os);
     }
@@ -10249,7 +9838,7 @@ public final class IOUtil {
      *         {@code bufferSize}.
      */
     public static SnappyOutputStream newSnappyOutputStream(final OutputStream os, final int bufferSize) throws IllegalArgumentException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         return new SnappyOutputStream(os, bufferSize);
     }
@@ -10271,7 +9860,7 @@ public final class IOUtil {
      * @throws UncheckedIOException if reading the GZIP header from {@code is} fails or the header is not valid GZIP data
      */
     public static GZIPInputStream newGZIPInputStream(final InputStream is) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         try {
             return new GZIPInputStream(is);
@@ -10298,7 +9887,7 @@ public final class IOUtil {
      * @throws UncheckedIOException if reading the GZIP header from {@code is} fails or the header is not valid GZIP data
      */
     public static GZIPInputStream newGZIPInputStream(final InputStream is, final int bufferSize) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
         N.checkArgPositive(bufferSize, cs.bufferSize);
 
         try {
@@ -10325,7 +9914,7 @@ public final class IOUtil {
      * @throws UncheckedIOException if writing the initial GZIP header to {@code os} fails
      */
     public static GZIPOutputStream newGZIPOutputStream(final OutputStream os) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         try {
             return new GZIPOutputStream(os);
@@ -10352,7 +9941,7 @@ public final class IOUtil {
      * @throws UncheckedIOException if writing the initial GZIP header to {@code os} fails
      */
     public static GZIPOutputStream newGZIPOutputStream(final OutputStream os, final int bufferSize) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
         N.checkArgPositive(bufferSize, cs.bufferSize);
 
         try {
@@ -10380,7 +9969,7 @@ public final class IOUtil {
      * @see ZipInputStream#ZipInputStream(InputStream)
      */
     public static ZipInputStream newZipInputStream(final InputStream is) throws IllegalArgumentException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         return new ZipInputStream(is);
     }
@@ -10403,7 +9992,7 @@ public final class IOUtil {
      * @see ZipInputStream#ZipInputStream(InputStream, Charset)
      */
     public static ZipInputStream newZipInputStream(final InputStream is, final Charset charset) throws IllegalArgumentException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         return new ZipInputStream(is, checkCharset(charset));
     }
@@ -10426,7 +10015,7 @@ public final class IOUtil {
      * @see ZipOutputStream#ZipOutputStream(OutputStream)
      */
     public static ZipOutputStream newZipOutputStream(final OutputStream os) throws IllegalArgumentException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         return new ZipOutputStream(os);
     }
@@ -10453,7 +10042,7 @@ public final class IOUtil {
      */
     public static ZipOutputStream newZipOutputStream(final OutputStream os, final Charset charset)
             throws IllegalArgumentException, UnsupportedOperationException {
-        N.checkArgNotNull(os, cs.os);
+        Arguments.notNull(os, cs.os);
 
         // C-691 (R2-04): refused here, as by every other writer of the class, rather than by the first putNextEntry.
         return new ZipOutputStream(os, checkEncodingCharset(charset));
@@ -10476,7 +10065,7 @@ public final class IOUtil {
      * @throws UncheckedIOException if initializing the Brotli decoder from {@code is} fails
      */
     public static BrotliInputStream newBrotliInputStream(final InputStream is) throws IllegalArgumentException, UncheckedIOException {
-        N.checkArgNotNull(is, cs.is);
+        Arguments.notNull(is, cs.is);
 
         try {
             return new BrotliInputStream(is);
@@ -10509,12 +10098,14 @@ public final class IOUtil {
     }
 
     /**
-     * Closes the provided {@code AutoCloseable} object.
+     * Closes the provided {@code AutoCloseable}, ignoring {@code null}.
      * <p>
-     * If a checked exception occurs during the close operation, it is wrapped in a {@code RuntimeException};
-     * runtime exceptions are propagated unchanged. An {@link InterruptedException} restores the current thread's
-     * interrupt status and is rethrown as an {@code UncheckedInterruptedException}. An {@link Error} is not an
-     * exception in that sense and propagates untouched. If the object is {@code null}, this method does nothing.
+     * Runtime exceptions and errors propagate unchanged. Checked exceptions follow the conversion rules of
+     * {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)} with both flags enabled. Suppressed
+     * failures on discarded wrappers are transferred to the propagated failure when it supports suppression.
+     * A direct {@link InterruptedException} restores the current thread's interrupt status and is rethrown as
+     * an {@code UncheckedInterruptedException}. A task interruption inside an {@code ExecutionException}
+     * does not interrupt the caller.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -10523,13 +10114,13 @@ public final class IOUtil {
      * try {
      *     // Use the stream
      * } finally {
-     *     IOUtil.close(is);  // Safely closes and throws RuntimeException if an error occurs
+     *     IOUtil.close(is);  // converts any IOException to UncheckedIOException
      * }
      * }</pre>
      *
      * @param closeable the AutoCloseable object to be closed. It can be {@code null}.
-     * @throws RuntimeException if {@code closeable.close()} throws an exception; checked exceptions are wrapped and runtime exceptions are
-     *         propagated
+     * @throws RuntimeException if closing throws a runtime exception or a checked exception converted to one
+     * @throws Error if closing throws an error or a checked wrapper that unwraps to an error
      * @see #closeQuietly(AutoCloseable)
      */
     public static void close(final AutoCloseable closeable) throws RuntimeException {
@@ -10541,7 +10132,7 @@ public final class IOUtil {
                 // cause, so routing a runtime exception through it did not propagate it unchanged.
                 throw e;
             } catch (final Exception e) {
-                throw ExceptionUtil.toRuntimeException(e, true, true);
+                throw ExceptionUtil.convertCloseFailure(e);
             }
         }
     }
@@ -10591,10 +10182,11 @@ public final class IOUtil {
     /**
      * Closes all provided {@code AutoCloseable} objects.
      * <p>
-     * If an exception occurs while closing any of the objects, the first exception encountered
-     * is propagated unchanged if it is a runtime exception, or wrapped in a {@code RuntimeException} otherwise, with subsequent exceptions
-     * added as suppressed exceptions. If an object is {@code null}, it is ignored.
-     * An {@link InterruptedException} from any close operation restores the current thread's interrupt status.
+     * Resources are closed in encounter order, skipping {@code null} elements. The first failure is propagated
+     * as in {@link #close(AutoCloseable)} after attempting the remaining resources. When suppression is enabled,
+     * this batch attaches each distinct later failure once, in encounter order, comparing by identity.
+     * Suppressed exceptions added directly by application callbacks are outside this duplicate check.
+     * An {@link InterruptedException} thrown directly by any close operation restores the current thread's interrupt status.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -10606,30 +10198,27 @@ public final class IOUtil {
      * }</pre>
      *
      * @param closeables the AutoCloseable objects to be closed. It may contain {@code null} elements.
-     * @throws RuntimeException if closing a non-null element of {@code closeables} throws an exception; the first exception is propagated or
-     *         wrapped after all elements are attempted (a {@code Throwable} that is neither an {@code Error} nor an
-     *         {@code Exception} is wrapped as well), and every later failure is reachable from the thrown exception
-     *         as a suppressed exception - also when the first failure is a wrapper such as an
-     *         {@link java.util.concurrent.ExecutionException} that the conversion unwraps into its cause.
-     * @throws Error if the first failure is an {@code Error}; it too is thrown only after every element has been
-     *         attempted, with the later failures suppressed, as try-with-resources does.
+     * @throws RuntimeException if the first close failure is an exception, propagated directly or converted after
+     *         all resources are attempted. A {@code Throwable} that is neither an {@code Error} nor an {@code Exception}
+     *         is wrapped as well. Later failures and suppressed exceptions from discarded wrappers, such as a nested
+     *         {@link java.util.concurrent.ExecutionException}, remain suppressed on the propagated failure when it
+     *         supports suppression.
+     * @throws Error if the first failure is an {@code Error} or unwraps to one. It is propagated after the remaining
+     *         resources are attempted, with later failures suppressed.
      */
     @SafeVarargs
     public static void closeAll(final AutoCloseable... closeables) throws RuntimeException {
-        if (N.isEmpty(closeables)) {
-            return;
-        }
-
-        closeAll(Arrays.asList(closeables));
+        closeBatch(closeables, false);
     }
 
     /**
      * Closes all provided {@code AutoCloseable} objects in the {@code Iterable}.
      * <p>
-     * If an exception occurs while closing any of the objects, the first exception encountered
-     * is propagated unchanged if it is a runtime exception, or wrapped in a {@code RuntimeException} otherwise, with subsequent exceptions
-     * added as suppressed exceptions. If an object is {@code null}, it is ignored.
-     * An {@link InterruptedException} from any close operation restores the current thread's interrupt status.
+     * Resources are closed in encounter order, skipping {@code null} elements. The first failure is propagated
+     * as in {@link #close(AutoCloseable)} after attempting the remaining resources. When suppression is enabled,
+     * this batch attaches each distinct later failure once, in encounter order, comparing by identity.
+     * Suppressed exceptions added directly by application callbacks are outside this duplicate check.
+     * An {@link InterruptedException} thrown directly by any close operation restores the current thread's interrupt status.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -10642,74 +10231,95 @@ public final class IOUtil {
      * }</pre>
      *
      * @param closeables the Iterable of AutoCloseable objects to be closed. It may contain {@code null} elements.
-     * @throws RuntimeException if closing a non-null element of {@code closeables} throws an exception; the first exception is propagated or
-     *         wrapped after all elements are attempted (a {@code Throwable} that is neither an {@code Error} nor an
-     *         {@code Exception} is wrapped as well), and every later failure is reachable from the thrown exception
-     *         as a suppressed exception - also when the first failure is a wrapper such as an
-     *         {@link java.util.concurrent.ExecutionException} that the conversion unwraps into its cause.
-     * @throws Error if the first failure is an {@code Error}; it too is thrown only after every element has been
-     *         attempted, with the later failures suppressed, as try-with-resources does.
+     * @throws RuntimeException if the first close failure is an exception, propagated directly or converted after
+     *         all resources are attempted. A {@code Throwable} that is neither an {@code Error} nor an {@code Exception}
+     *         is wrapped as well. Later failures and suppressed exceptions from discarded wrappers, such as a nested
+     *         {@link java.util.concurrent.ExecutionException}, remain suppressed on the propagated failure when it
+     *         supports suppression.
+     * @throws Error if the first failure is an {@code Error} or unwraps to one. It is propagated after the remaining
+     *         resources are attempted, with later failures suppressed.
      */
     public static void closeAll(final Iterable<? extends AutoCloseable> closeables) throws RuntimeException {
-        if (N.isEmptyCollection(closeables)) {
+        closeBatch(closeables, false);
+    }
+
+    private static void closeBatch(final AutoCloseable[] closeables, final boolean quiet) {
+        if (closeables == null) {
             return;
         }
 
-        Throwable ex = null;
-
+        InternalUtil.CloseFailures failures = null;
         for (final AutoCloseable closeable : closeables) {
+            failures = closeOne(closeable, quiet, failures);
+        }
+
+        propagateCloseFailures(failures, quiet);
+    }
+
+    private static void closeBatch(final Iterable<? extends AutoCloseable> closeables, final boolean quiet) {
+        if (closeables == null) {
+            return;
+        }
+
+        InternalUtil.CloseFailures failures = null;
+        try {
+            for (final AutoCloseable closeable : closeables) {
+                failures = closeOne(closeable, quiet, failures);
+            }
+        } catch (final Throwable iterationFailure) { // NOSONAR
+            // Lazy iterators can propagate deferred checked failures too. Preserve
+            // that failure unchanged unless a resource has already failed to close.
+            if (iterationFailure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (failures == null) {
+                throw ExceptionUtil.sneakyThrow(iterationFailure);
+            }
+
+            InternalUtil.CloseFailures.add(failures, iterationFailure);
+        }
+
+        propagateCloseFailures(failures, quiet);
+    }
+
+    private static InternalUtil.CloseFailures closeOne(final AutoCloseable closeable, final boolean quiet, final InternalUtil.CloseFailures failures) {
+        if (closeable != null) {
             try {
-                if (closeable != null) {
+                if (quiet) {
+                    closeQuietly(closeable);
+                } else {
                     closeable.close();
                 }
-            } catch (final Throwable e) { //NOSONAR
-                // Throwable, not Exception: an Error from one close() (an AssertionError from a test double, a
-                // LinkageError from a native-backed stream) used to abort the loop and leave the rest open.
+            } catch (final Throwable e) { // NOSONAR - attempt the remaining resources even after an Error
                 if (e instanceof InterruptedException) {
                     Thread.currentThread().interrupt();
                 }
-                if (ex == null) {
-                    ex = e;
-                } else if (ex != e) {
-                    // A custom closeable may throw the same cached exception instance on
-                    // repeated close attempts. Throwable rejects self-suppression, but that
-                    // must not prevent the remaining closeables from being processed.
-                    ex.addSuppressed(e);
-                }
+                return InternalUtil.CloseFailures.add(failures, e);
             }
         }
 
-        if (ex != null) {
-            if (ex instanceof Error) {
-                throw (Error) ex;
-            }
+        return failures;
+    }
 
-            if (ex instanceof RuntimeException) {
-                throw (RuntimeException) ex; // unchanged, as documented (the conversion would unwrap an UndeclaredThrowableException)
-            }
-
-            // the Throwable overload. The loop catches Throwable, and a Throwable that is
-            // neither an Error nor an Exception (thrown sneakily from close()) made the old `(Exception) ex` cast
-            // raise a ClassCastException that carried neither the failure nor the later ones suppressed on it.
-            final RuntimeException rte = ExceptionUtil.toRuntimeException(ex, true, true);
-
-            // The conversion unwraps an ExecutionException/InvocationTargetException into its cause, which leaves
-            // the later failures attached to the discarded wrapper. Carry them over (a wrapper built around ex
-            // itself has already copied them, so nothing is added twice).
-            for (final Throwable suppressed : ex.getSuppressed()) {
-                if (suppressed != rte && !N.contains(rte.getSuppressed(), suppressed)) {
-                    rte.addSuppressed(suppressed);
-                }
-            }
-
-            throw rte;
+    private static void propagateCloseFailures(final InternalUtil.CloseFailures failures, final boolean quiet) {
+        if (failures == null) {
+            return;
         }
+
+        final Throwable ex = failures.primary();
+        if (quiet || ex instanceof Error || ex instanceof RuntimeException) {
+            // In quiet mode closeQuietly has already consumed all ordinary exceptions.
+            throw ExceptionUtil.sneakyThrow(ex);
+        }
+
+        throw ExceptionUtil.convertCloseFailure(ex);
     }
 
     /**
      * Closes the provided {@code AutoCloseable} object quietly, suppressing any exceptions.
      * <p>
-     * If an exception occurs during the close operation, it is logged at error level but not rethrown.
+     * If an exception occurs during the close operation, this method attempts to log it at error level.
+     * Ordinary exceptions from closing or logging are ignored.
      * An {@link InterruptedException} restores the current thread's interrupt status.
      * An {@link Error} is not an exception in that sense and propagates.
      * If the object is {@code null}, this method does nothing.
@@ -10734,25 +10344,207 @@ public final class IOUtil {
             try {
                 closeable.close();
             } catch (final Exception e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
+                try {
+                    Logging.LOGGER.error(e, "Failed to close {}", ClassUtil.getSimpleClassName(closeable.getClass()));
+                } catch (final RuntimeException ignored) {
+                    // A throwing logging handler must not interrupt closeAllQuietly's remaining closes.
+                } finally {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                 }
-                logger.error(e, "Failed to close {}", ClassUtil.getSimpleClassName(closeable.getClass()));
             }
         }
     }
 
+    // Delegated parsers can close borrowed sources, confuse a zero count with EOF
+    // (java.util.Properties) or keep retrying. Give a transient stall one retry.
+    // Keep the one-argument bulk overloads for sources with their own implementation.
+    static final class ParserInputStream extends InputSegment {
+        final boolean closeDelegate;
+
+        ParserInputStream(final InputStream source, final boolean closeDelegate) {
+            super(source);
+            this.closeDelegate = closeDelegate;
+        }
+
+        @Override
+        public int read(final byte[] bytes) throws IOException {
+            final int n = super.read(bytes);
+            return n == 0 && bytes.length > 0 ? requireReadProgress(super.read(bytes), bytes.length) : n;
+        }
+
+        @Override
+        public int read(final byte[] bytes, final int offset, final int length) throws IOException {
+            final int n = super.read(bytes, offset, length);
+            return n == 0 && length > 0 ? requireReadProgress(super.read(bytes, offset, length), length) : n;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closeDelegate) {
+                super.close();
+            }
+        }
+    }
+
+    // Keep the same per-document EOF boundary as InputSegment, including after a reset.
+    static final class ParserReader extends FilterReader {
+        final boolean closeDelegate;
+        private boolean end;
+        private boolean endAtMark;
+        private char[] singleChar;
+
+        ParserReader(final Reader source, final boolean closeDelegate) {
+            super(source);
+            this.closeDelegate = closeDelegate;
+        }
+
+        private int record(final int count) {
+            end = count < 0;
+            return end ? EOF : count;
+        }
+
+        @Override
+        public int read() throws IOException {
+            if (end) {
+                return EOF;
+            }
+            if (OVERRIDES_SINGLE_CHAR_READ.get(in.getClass())) {
+                return record(in.read());
+            }
+
+            // Reader.read() mistakes a stalled bulk read for a NUL. Retry through our checked bulk path.
+            if (singleChar == null) {
+                singleChar = new char[1];
+            }
+            return read(singleChar, 0, 1) < 0 ? EOF : singleChar[0];
+        }
+
+        @Override
+        public int read(final char[] chars) throws IOException {
+            if (chars.length == 0 || end) {
+                return chars.length == 0 ? 0 : EOF;
+            }
+
+            final int n = in.read(chars);
+            return record(requireReadProgress(n == 0 ? in.read(chars) : n, chars.length));
+        }
+
+        @Override
+        public int read(final char[] chars, final int offset, final int length) throws IOException {
+            checkBufferRange(offset, length, chars.length);
+            if (length == 0 || end) {
+                return length == 0 ? 0 : EOF;
+            }
+
+            final int n = in.read(chars, offset, length);
+            return record(requireReadProgress(n == 0 ? in.read(chars, offset, length) : n, length));
+        }
+
+        @Override
+        public boolean ready() throws IOException {
+            return !end && in.ready();
+        }
+
+        @Override
+        public long skip(final long count) throws IOException {
+            if (end && count >= 0) {
+                return 0;
+            }
+
+            if (count > 0) {
+                // Keep checked reads inside the skip loop, just as in InputSegment.
+                final long skipped = IOUtil.skip(skipsWithoutAReadLoop(in) ? in : this, count);
+                end = skipped < count;
+                return skipped;
+            }
+
+            final long skipped = in.skip(count);
+            if (skipped < 0) {
+                end = false;
+            }
+            return skipped;
+        }
+
+        @Override
+        public void mark(final int limit) throws IOException {
+            in.mark(limit);
+            endAtMark = end;
+        }
+
+        @Override
+        public void reset() throws IOException {
+            in.reset();
+            end = endAtMark;
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closeDelegate) {
+                super.close();
+            }
+        }
+    }
+
+    private static int requireReadProgress(final int count, final int requested) throws IOException {
+        if (count == 0 && requested > 0) {
+            throw new IOException("Input made no progress on two consecutive reads");
+        }
+
+        return checkedReadCount(count, requested);
+    }
+
+    // Encoders finish their own buffers on close. Keep the caller's sink separate so that
+    // a failed finish and a failed sink close can be reported without closing the sink twice.
+    static final class NonClosingOutputStream extends OutputStream {
+        private final OutputStream target;
+        private final boolean forwardFlush;
+
+        NonClosingOutputStream(final OutputStream target) {
+            this(target, true);
+        }
+
+        private NonClosingOutputStream(final OutputStream target, final boolean forwardFlush) {
+            this.target = target;
+            this.forwardFlush = forwardFlush;
+        }
+
+        @Override
+        public void write(final int b) throws IOException {
+            target.write(b);
+        }
+
+        @Override
+        public void write(final byte[] b, final int off, final int len) throws IOException {
+            target.write(b, off, len);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            if (forwardFlush) {
+                target.flush();
+            }
+        }
+
+        // Inherit OutputStream's no-op close().
+    }
+
     /**
-     * Closes {@code closeable} while {@code primary} is already propagating, attaching any close failure to it
-     * as a suppressed exception instead of discarding it.
+     * Closes a resource while a failure is already propagating. When suppression is enabled, a close failure
+     * is attached by identity unless it is the primary failure or is already suppressed on it.
+     * A close that throws {@link InterruptedException} also restores the current thread's interrupt status.
      *
-     * <p>This is the cleanup path for a resource that was opened successfully but whose enclosing construction
-     * then failed, where try-with-resources cannot be used because the resource is handed off on success.
+     * <p>Use this after a failed read or when a resource could not be handed off to its new owner.</p>
      *
-     * @param closeable the resource to close; may be {@code null}.
-     * @param primary   the failure that is already in flight.
+     * @param closeable the resource to close, or {@code null}
+     * @param primary the failure that is already in flight
+     * @throws IllegalArgumentException if {@code primary} is null, before closing the resource
      */
-    private static void closeSuppressing(final AutoCloseable closeable, final Throwable primary) {
+    @Internal
+    public static void closeSuppressing(final AutoCloseable closeable, final Throwable primary) {
+        N.checkArgNotNull(primary, "primary");
+
         if (closeable == null) {
             return;
         }
@@ -10764,17 +10556,17 @@ public final class IOUtil {
                 Thread.currentThread().interrupt();
             }
 
-            if (primary != e) {
-                primary.addSuppressed(e);
-            }
+            // A nested close can share its primary with an outer batch that has already indexed failures.
+            ExceptionUtil.suppressOnce(primary, e);
         }
     }
 
     /**
      * Closes all provided AutoCloseable objects quietly.
-     * Any exceptions that occur during the closing operation are logged but not rethrown. An {@link Error} from one
-     * {@code close()} does not stop the remaining elements from being closed; the first one is rethrown once every
-     * element has been attempted.
+     * This method logs and ignores exceptions from closing a resource. Other failures,
+     * including {@link Error}s, are propagated after the remaining resources have been
+     * attempted. When suppression is supported, each distinct later failure is attached
+     * once by identity. Direct additions by application callbacks are independent.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10788,18 +10580,15 @@ public final class IOUtil {
      */
     @SafeVarargs
     public static void closeAllQuietly(final AutoCloseable... closeables) {
-        if (N.isEmpty(closeables)) {
-            return;
-        }
-
-        closeAllQuietly(Arrays.asList(closeables));
+        closeBatch(closeables, true);
     }
 
     /**
      * Closes all provided AutoCloseable objects quietly.
-     * Any exceptions that occur during the closing operation are logged but not rethrown. An {@link Error} from one
-     * {@code close()} does not stop the remaining elements from being closed; the first one is rethrown once every
-     * element has been attempted.
+     * This method logs and ignores exceptions from closing a resource. Other failures,
+     * including {@link Error}s, are propagated after the remaining resources have been
+     * attempted. When suppression is supported, each distinct later failure is attached
+     * once by identity. Direct additions by application callbacks are independent.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10813,28 +10602,7 @@ public final class IOUtil {
      * @param closeables the Iterable of AutoCloseable objects to be closed. It may contain {@code null} elements.
      */
     public static void closeAllQuietly(final Iterable<? extends AutoCloseable> closeables) {
-        if (N.isEmptyCollection(closeables)) {
-            return;
-        }
-
-        Error error = null;
-
-        for (final AutoCloseable closeable : closeables) {
-            try {
-                closeQuietly(closeable);
-            } catch (final Error e) { //NOSONAR
-                // closeQuietly lets an Error through; it must not stop the remaining elements from being closed.
-                if (error == null) {
-                    error = e;
-                } else if (error != e) {
-                    error.addSuppressed(e);
-                }
-            }
-        }
-
-        if (error != null) {
-            throw error;
-        }
+        closeBatch(closeables, true);
     }
 
     /**
@@ -11024,6 +10792,8 @@ public final class IOUtil {
      *                         subdirectory is still descended into, so that its own matching entries are copied -
      *                         which means the destination mirrors the source's directory structure in full,
      *                         including directories that ended up holding nothing.
+     *                         If the filter replaces an entry, its current kind and link status are checked
+     *                         again before the copy proceeds.
      * @return the file or directory actually created inside {@code destinationDirectory}. This is normally
      *         {@code new File(destinationDirectory, sourceFile.getName())} (with {@code destinationDirectory} resolved to its canonical form; a
      *         symlink source keeps its own name, spelled as it is on disk - case, expanded 8.3 short names - rather than
@@ -11200,8 +10970,44 @@ public final class IOUtil {
         return name == null ? file.getCanonicalFile().getName() : name.toString();
     }
 
+    // Each active level owns its progress. A copy or delete keeps the directory
+    // until its children are finished, but can drop even a large listing sooner.
+    private static class DirectoryListing {
+        File directory;
+        File[] files;
+        private int cursor;
+
+        DirectoryListing(final File directory, final File[] files) {
+            this.directory = directory;
+            this.files = files;
+        }
+
+        final boolean hasEntry() {
+            return N.notEmpty(files);
+        }
+
+        final File current() {
+            return files[cursor];
+        }
+
+        final File take() {
+            final File entry = current();
+            if (directory.getClass() == File.class) {
+                // A File subclass can return its own shared array.
+                files[cursor] = null;
+            }
+
+            if (++cursor == files.length) {
+                files = null;
+                cursor = 0;
+            }
+
+            return entry;
+        }
+    }
+
     /**
-     * Internal copy directory method.
+     * Copies entries in depth-first order and applies directory times on the way back up.
      *
      * @param <E>              the type of exception that the filter may throw during file filtering.
      * @param sourceDirectory           the validated source directory, must not be {@code null}.
@@ -11218,11 +11024,79 @@ public final class IOUtil {
     private static <E extends Exception> void doCopyDirectory(final File sourceDirectory, final File destinationDirectory, final Path srcDirReal,
             final boolean preserveFileDate, final Throwables.BiPredicate<? super File, ? super File, E> filter, final CopyCycleGuard guard)
             throws IllegalArgumentException, IOException, E {
+        final boolean customFilter = filter != BiPredicates.alwaysTrue();
+        guard.current = openCopyDirectory(sourceDirectory, destinationDirectory, srcDirReal, preserveFileDate, guard);
 
-        // destinationDirectory here is always a NESTED destination - the caller's own directory argument was validated and
-        // created before the first call - so an entry already there is an overwrite, not a bad argument.
-        // C-623: an existing DIRECTORY is merged into (documented); it is remembered so that its own times are not
-        // re-stamped below - only a directory this call created gets the source's times.
+        while (guard.current != null) {
+            final CopyLevel level = guard.current;
+            if (!level.hasEntry()) {
+                // Writing children changes a directory's times. Stamp a newly
+                // created directory only after its last descendant is copied.
+                if (level.stamp) {
+                    setTimes(level.directory, level.destination);
+                }
+
+                guard.current = level.parent;
+                continue;
+            }
+
+            final File file = level.take();
+            if (file == null) {
+                continue;
+            }
+
+            CopyEntry entry = copyEntry(file, level.real, level.crossRoot, guard);
+            if (entry == null) {
+                continue;
+            }
+
+            final boolean accepted = !customFilter || filter.test(level.directory, file);
+            if (customFilter) {
+                // A filter can replace an entry. Recheck its kind and destination
+                // before descending, including when the filter rejected a directory.
+                entry = copyEntry(file, level.real, level.crossRoot, guard);
+                if (entry == null) {
+                    continue;
+                }
+            }
+
+            if (entry.directory != null) {
+                guard.current = openCopyDirectory(file, new File(level.destination, file.getName()), entry.directory, preserveFileDate, guard);
+            } else if (accepted) {
+                final File dest = new File(level.destination, file.getName());
+                if (entry.link) {
+                    copySymbolicLink(file, dest);
+                } else {
+                    doCopyFile(file, dest, preserveFileDate);
+                }
+            }
+        }
+    }
+
+    private static final class CopyLevel extends DirectoryListing {
+        private final CopyLevel parent;
+        private final File destination;
+        private final Path real;
+        private final boolean crossRoot;
+        private final boolean stamp;
+
+        CopyLevel(final File source, final File destination, final Path real, final boolean stamp, final CopyCycleGuard guard) throws IOException {
+            super(source, source.listFiles());
+            if (files == null) {
+                throw new IOException("Failed to list contents of " + describe(source));
+            }
+
+            parent = guard.current;
+            this.destination = destination;
+            this.real = real;
+            this.stamp = stamp;
+            crossRoot = guard.isCrossRoot(real);
+        }
+    }
+
+    private static CopyLevel openCopyDirectory(final File sourceDirectory, final File destinationDirectory, final Path srcDirReal,
+            final boolean preserveFileDate, final CopyCycleGuard guard) throws IOException {
+        // Merge into an existing plain directory while leaving its timestamps alone.
         final boolean merged = destinationEntryExists(destinationDirectory);
 
         if (merged) {
@@ -11251,62 +11125,7 @@ public final class IOUtil {
             guard.outputRoot = destinationDirectory.getCanonicalFile().toPath().toRealPath();
         }
 
-        final File[] subFiles = sourceDirectory.listFiles();
-
-        // listFiles() returns null on an I/O error (e.g. unreadable directory) - that must not be
-        // mistaken for an empty directory, and empty directories still need their date preserved below.
-        if (subFiles == null) {
-            throw new IOException("Failed to list contents of " + describe(sourceDirectory));
-        }
-
-        guard.sourcePath.push(srcDirReal);
-
-        try {
-            for (final File subFile : subFiles) {
-                if (subFile == null) {
-                    continue;
-                }
-
-                // Nested symbolic links are copied as links and never followed, so a cyclic link
-                // cannot loop and a link cannot escape the source tree.
-                final boolean isSymlink = Files.isSymbolicLink(subFile.toPath());
-
-                // A Windows junction cannot be recreated as a link: a live one is followed and copied as a plain
-                // directory (documented) unless it leads back into the copy - to a directory on the path being
-                // copied, or to the output being written - which would copy for ever, and a DANGLING one, which
-                // File.isDirectory() and exists() both deny, has nothing to copy. Both are left out, as is a special
-                // file (FIFO, socket, device node): it cannot be recreated, and reading a FIFO blocks until a writer
-                // appears, which used to hang the copy for ever. zip leaves the same entries out.
-                if (!isSymlink && (isLeftOutOfCopy(subFile, guard)
-                        || (guard.isCrossRoot(srcDirReal) && subFile.isDirectory() && guard.entersSeedOrOutputRoot(walkedReal(subFile, srcDirReal))))) {
-                    continue;
-                }
-
-                if (filter.test(sourceDirectory, subFile)) {
-                    final File dest = new File(destinationDirectory, subFile.getName());
-
-                    if (isSymlink) {
-                        copySymbolicLink(subFile, dest);
-                    } else if (subFile.isDirectory()) {
-                        // The filter applies to every descendant, not just to entries whose parent
-                        // directory happened to be rejected by the filter.
-                        doCopyDirectory(subFile, dest, walkedReal(subFile, srcDirReal), preserveFileDate, filter, guard);
-                    } else {
-                        doCopyFile(subFile, dest, preserveFileDate);
-                    }
-                } else if (subFile.isDirectory() && !isSymlink) {
-                    final File dest = new File(destinationDirectory, subFile.getName());
-                    doCopyDirectory(subFile, dest, walkedReal(subFile, srcDirReal), preserveFileDate, filter, guard);
-                }
-            }
-        } finally {
-            guard.sourcePath.pop();
-        }
-
-        // Do this last, as the above has probably affected directory metadata
-        if (preserveFileDate && !merged) {
-            setTimes(sourceDirectory, destinationDirectory);
-        }
+        return new CopyLevel(sourceDirectory, destinationDirectory, srcDirReal, preserveFileDate && !merged, guard);
     }
 
     /**
@@ -11315,9 +11134,8 @@ public final class IOUtil {
      * reached through another junction - or that reaches the copy's own output (the output root, a directory above
      * it, or anything inside it: the copy would re-copy what it is writing) must be left out, or the walk runs until
      * the platform's reparse or path-length limit: a mutual pair of junctions used to leave a 64-level duplicate
-     * behind and report success, one into the output a 4,000-level tree that took a minute to delete. Real paths
-     * are DERIVED, never queried per directory: one {@code toRealPath()} for the source root, one for the output
-     * root, one per junction met; a plain subdirectory is its parent's real path plus its name.
+     * behind and report success. Each active level retains the real path of the directory being copied.
+     * A plain subdirectory's path comes from its parent's real path and the entry name.
      *
      * <p>Paths are compared as spelled below their roots, including case on Windows: distinct entries in a case-sensitive directory
      * must not be mistaken for a cycle. This spelling comparison fails across an ALIAS: a {@code subst} or mapped drive or a UNC share
@@ -11329,9 +11147,9 @@ public final class IOUtil {
      * comparison. Same-root walks, the common case, never pay a system call for it.</p>
      */
     private static final class CopyCycleGuard {
-        /** Real paths of the directories on the path being copied, the source root deepest in the deque. */
-        private final Deque<Path> sourcePath = new ArrayDeque<>();
-        /** Initial source root seed, used for alias resolution even when {@code sourcePath} has not been pushed yet. */
+        /** Active directories share the parent chain used by the copy loop. */
+        private CopyLevel current;
+        /** Initial source root seed, including when copying the root's immediate children. */
         private final Path seedRoot;
         /** Real path of the directory the copy writes, once it exists. */
         private Path outputRoot;
@@ -11407,23 +11225,13 @@ public final class IOUtil {
                 return true;
             }
 
-            for (final Path onPath : sourcePath) {
-                if (isSameOrInside(onPath, junctionTarget)) {
+            for (CopyLevel level = current; level != null; level = level.parent) {
+                if (isSameOrInside(level.real, junctionTarget)) {
                     return true;
                 }
             }
 
             return outputRoot != null && (isSameOrInside(junctionTarget, outputRoot) || isSameOrInside(outputRoot, junctionTarget));
-        }
-
-        /**
-         * {@code target} respelled under a seed's root, when its own root is another spelling of the same place;
-         * {@code null} when no seed shares a directory with it.
-         */
-        private Path inSeedSpelling(final Path target) {
-            final Path fromSource = translateAgainst(target, aliases, seedRoot);
-
-            return fromSource != null ? fromSource : translateAgainst(target, outputAliases, outputRoot);
         }
 
         private Path translateAgainst(final Path target, final Map<Path, Path> aliasMap, final Path seed) {
@@ -11437,7 +11245,7 @@ public final class IOUtil {
             return translateFromSeed(target, aliasMap, seed);
         }
 
-        private Path translateFromSeed(final Path target, final Map<Path, Path> aliasMap, final Path seed) {
+        private static Path translateFromSeed(final Path target, final Map<Path, Path> aliasMap, final Path seed) {
             if (seed == null || seed.getRoot() == null || seed.getRoot().equals(target.getRoot())) {
                 // The same root, possibly spelled in another case: every containment check compares roots by the
                 // filesystem's rules (isSameOrInside(Path, Path)), so the comparison as spelled was authoritative.
@@ -11447,7 +11255,9 @@ public final class IOUtil {
             for (Path ancestor = target; ancestor != null; ancestor = ancestor.getParent()) {
                 for (Path seedAncestor = seed; seedAncestor != null; seedAncestor = seedAncestor.getParent()) {
                     if (isSameDirectory(ancestor, seedAncestor)) {
-                        aliasMap.put(ancestor, seedAncestor);
+                        if (aliasMap != null) {
+                            aliasMap.put(ancestor, seedAncestor);
+                        }
 
                         return seedAncestor.resolve(ancestor.relativize(target));
                     }
@@ -11466,51 +11276,57 @@ public final class IOUtil {
         }
     }
 
-    /**
-     * Whether {@code entry}, which {@code File.exists()} denies, is a reparse point of a kind Java can neither follow
-     * nor classify (NOFOLLOW attributes say "other", neither a link nor a directory): the symbolic link WSL writes
-     * on a Windows volume without the symlink privilege is one. A copy used to fail on it half-way ("The file cannot
-     * be accessed by the system"); it has nothing to copy. An entry that has vanished reads as {@code false}.
-     */
-    private static boolean isUnfollowableReparsePoint(final File entry) {
+    private record CopyEntry(boolean link, Path directory) {
+        private static final CopyEntry FILE = new CopyEntry(false, null);
+        private static final CopyEntry LINK = new CopyEntry(true, null);
+    }
+
+    static boolean isCopyableFile(final Path path, final BasicFileAttributes attrs, final boolean windows) {
+        // Windows reports some ordinary files (e.g. deduplicated files) as "other" because they
+        // carry a reparse point. Only probe those entries, never directory junctions or Unix FIFOs.
+        return attrs.isRegularFile() || (windows && attrs.isOther() && !attrs.isDirectory() && path.toFile().isFile());
+    }
+
+    // Inspect links without following them. A null result means this entry is intentionally left out.
+    @MayReturnNull
+    private static CopyEntry copyEntry(final File file, final Path parentReal, final boolean crossRoot, final CopyCycleGuard guard) throws IOException {
+        final Path path = file.toPath();
+        final BasicFileAttributes attrs;
         try {
-            return Files.readAttributes(entry.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isOther();
-        } catch (final IOException | InvalidPathException e) {
-            return false;
-        }
-    }
-
-    /**
-     * Resolves a nested directory against its parent's real path, following links and junctions when necessary.
-     *
-     * @throws IOException if resolving a symbolic link or junction for {@code subDir} to its real path fails
-     */
-    private static Path walkedReal(final File subDir, final Path parentReal) throws IOException {
-        return isSymbolicLinkOrJunction(subDir) ? subDir.toPath().toRealPath() : parentReal.resolve(subDir.getName());
-    }
-
-    /**
-     * Whether a non-link entry of a directory being copied is left out of the copy: a DANGLING junction (nothing to
-     * follow, nothing to recreate), a live junction that {@code guard} says leads back into the copy (following it
-     * would copy for ever - it used to fail only once the platform's traversal limit was reached, 63 junctions or
-     * 32K characters down), or a special file - a FIFO, socket or device node - which cannot be recreated and whose
-     * reading may block for ever. Nested symbolic links are handled by the caller before this is asked.
-     *
-     * @throws IOException if resolving a directory link or junction to detect a copy cycle fails
-     */
-    private static boolean isLeftOutOfCopy(final File entry, final CopyCycleGuard guard) throws IOException {
-        if (!entry.exists()) {
-            // File.exists() denies a dangling junction, and any other reparse point the platform cannot follow - a
-            // symbolic link WSL wrote on a Windows volume, which Java sees as neither a link nor a file; both are
-            // left out, as zip leaves them out. A plain entry that vanished is reported by the copy itself.
-            return isSymbolicLinkOrJunction(entry) || isUnfollowableReparsePoint(entry);
+            attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (final NoSuchFileException e) {
+            // A filter can remove an entry it rejects. If accepted, the file
+            // open reports the missing source as FileNotFoundException.
+            return CopyEntry.FILE;
         }
 
-        if (entry.isDirectory()) {
-            return isSymbolicLinkOrJunction(entry) && guard.leadsBack(entry.toPath().toRealPath());
+        if (attrs.isSymbolicLink()) {
+            return CopyEntry.LINK;
+        }
+        if (isCopyableFile(path, attrs, IS_OS_WINDOWS)) {
+            return CopyEntry.FILE;
+        }
+        if (!attrs.isDirectory()) {
+            // Unfollowable reparse points and special files, including FIFOs
+            // whose open would wait for another process, have nothing to copy.
+            return null;
         }
 
-        return !entry.isFile();
+        final Path real;
+        if (isSymbolicLinkOrJunction(path, attrs)) {
+            // Windows junctions cannot be recreated as ordinary symbolic links.
+            if (!file.exists()) {
+                return null;
+            }
+            real = path.toRealPath();
+            if (guard.leadsBack(real)) {
+                return null;
+            }
+        } else {
+            real = parentReal.resolve(file.getName());
+        }
+
+        return crossRoot && guard.entersSeedOrOutputRoot(real) ? null : new CopyEntry(false, real);
     }
 
     /**
@@ -11538,6 +11354,41 @@ public final class IOUtil {
     }
 
     /**
+     * Opens a new destination channel for {@link #doCopyFile(File, File, boolean)}. If {@link File#toPath()}
+     * rejects the name (such as a Windows alternate data stream {@code "f.txt:ads"}), the fallback requires
+     * successful exclusive creation via {@link File#createNewFile()} before opening the file without truncation.
+     * Creation and opening are separate operations in {@code java.io}. If another writer has populated
+     * the new file in the meantime, the copy fails without modifying those bytes.
+     *
+     * @param destinationFile the destination file to create exclusively and open for writing
+     * @return a writable {@link FileChannel} for the newly created destination file
+     * @throws IllegalArgumentException if {@code destinationFile} identifies a directory
+     * @throws IOException if the destination already exists or cannot be created/opened for writing
+     */
+    private static FileChannel openNewCopyChannel(final File destinationFile) throws IllegalArgumentException, IOException {
+        try {
+            return FileChannel.open(destinationFile.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        } catch (final InvalidPathException e) {
+            // Never retry a failed reservation with an ordinary open. Even an empty file can already
+            // belong to a competing writer, and RandomAccessFile("rw") would accept it.
+            if (!createNewFileIfNotExists(destinationFile)) {
+                throw new IOException("The destination file already exists: " + describe(destinationFile));
+            }
+
+            final RandomAccessFile raf = openRandomAccessFile(destinationFile, "rw");
+            try {
+                if (raf.length() > 0) {
+                    throw new IOException("The destination file already exists: " + describe(destinationFile));
+                }
+                return raf.getChannel();
+            } catch (final IOException | RuntimeException | Error openFailure) {
+                closeSuppressing(raf, openFailure);
+                throw openFailure;
+            }
+        }
+    }
+
+    /**
      * @throws IllegalArgumentException if a source or destination open identifies a directory where a regular file is required
      * @throws IOException if the destination exists, opening, reading, writing, or closing a copy stream fails, progress stops, the source
      *         shrank below the length snapshot taken when it was opened (the partial copy is removed), or requested file times cannot
@@ -11554,17 +11405,16 @@ public final class IOUtil {
         final long size;
         long pos = 0;
 
+        // A competing creator can win after destinationEntryExists. Never truncate that entry or follow a new link.
         try (FileInputStream fis = openFileInputStream(sourceFile);
-             FileOutputStream fos = openFileOutputStream(destinationFile)) {
+             FileChannel output = openNewCopyChannel(destinationFile)) {
             final FileChannel input = fis.getChannel();
-            final FileChannel output = fos.getChannel();
 
             size = input.size();
-            long count = 0;
             ByteBuffer fallbackBuffer = null;
 
             while (pos < size) {
-                count = ((size - pos) > FILE_COPY_BUFFER_SIZE) ? FILE_COPY_BUFFER_SIZE : (size - pos);
+                final long count = Math.min(size - pos, FILE_COPY_BUFFER_SIZE);
                 final long transferred = output.transferFrom(input, pos, count);
 
                 if (transferred > 0) {
@@ -11690,7 +11540,8 @@ public final class IOUtil {
      * case-insensitively themselves (see {@link #isSameOrInside(Path, Path)}).
      */
     private static Path inSpellingOf(final Path location, final Path reference) {
-        final Path translated = new CopyCycleGuard(reference).inSeedSpelling(location);
+        // One-off containment checks need no walk state or alias cache.
+        final Path translated = CopyCycleGuard.translateFromSeed(location, null, reference);
 
         return translated == null ? location : translated;
     }
@@ -12065,21 +11916,18 @@ public final class IOUtil {
                 continue;
             }
 
-            // Immediate children are nested relative to srcDir: copy links as links, matching
-            // doCopyDirectory. copyToDirectory would canonicalize a directory symlink and follow it.
-            if (Files.isSymbolicLink(file.toPath())) {
+            final CopyEntry entry = copyEntry(file, srcRootReal, false, guard);
+            if (entry == null) {
+                continue;
+            }
+
+            if (entry.link) {
                 copySymbolicLink(file, new File(destinationDirectory, file.getName()));
-            } else if (file.isFile()) {
-                // C-626: straight to doCopyFile, which refuses ANY existing entry at dest/<name>. copyToDirectory's
-                // "Copy of" fallback is only right for a file copied into its own directory; here it fired for a
-                // destination entry that is a symbolic link back to the child (dest/f.txt -> src/f.txt
-                // canonicalises to the source) and produced a silent "Copy of f.txt" where this method promises
-                // an IOException for an existing destination file.
+            } else if (entry.directory == null) {
+                // Only copying a single file into its own directory uses the
+                // "Copy of" fallback. A tree copy refuses any existing file.
                 doCopyFile(file, new File(destinationDirectory, file.getName()), true);
-            } else if (!isLeftOutOfCopy(file, guard)) {
-                // A dangling junction, a junction back into the copy, or a special file is left out here
-                // exactly as doCopyDirectory leaves it out of a nested directory; copyToDirectory would reject
-                // it as a bad argument (or, for a FIFO, block for ever reading it).
+            } else {
                 copyToDirectory(file, destinationDirectory, true, BiPredicates.alwaysTrue(), guard);
             }
         }
@@ -12432,7 +12280,7 @@ public final class IOUtil {
                     }
                 }
 
-                if (leadsToLinkEntry(sourceDirLinks, null, destEntry, true)) {
+                if (leadsToLinkEntry(sourceDirLinks, null, destEntry)) {
                     throw new IllegalArgumentException(String.format("The source link '%s' is reached through the destination link '%s'", describe(sourceFile),
                             describe(destinationFile)));
                 }
@@ -12441,19 +12289,18 @@ public final class IOUtil {
                 // copied onto link2 (a hop of the chain), or link1 -> link2/f with link2 -> dir copied onto link2.
                 final Path srcEntry = linkEntry(srcPath);
 
-                if (srcEntry != null && Files.exists(srcPath) && leadsToLinkEntry(N.asList(srcEntry), null, destEntry, true)) {
+                if (srcEntry != null && Files.exists(srcPath) && leadsToLinkEntry(N.asList(srcEntry), null, destEntry)) {
                     throw new IllegalArgumentException(
                             String.format("Files denote the same on-disk file (the link '%s' points to or through the destination '%s')", describe(sourceFile),
                                     describe(destinationFile)));
                 }
             }
 
-            // 3. The copy as it would LAND points at or through itself. Run even when destPath does not yet exist
-            // or is currently a regular file, with throughDirectories = true, because destPath will become a symlink
-            // after the copy regardless of its current type.
+            // 3. The copied link would point at or through itself. Check even when destPath is
+            // absent or is currently a regular file, because it will become a link after the copy.
             final Path linkText = readLinkText(srcPath);
 
-            if (linkText != null && leadsToLinkEntry(N.<Path> emptyList(), destEntry.resolveSibling(linkText), destEntry, true)) {
+            if (linkText != null && leadsToLinkEntry(N.<Path> emptyList(), destEntry.resolveSibling(linkText), destEntry)) {
                 throw new IllegalArgumentException(String.format("Copied to '%s', the link '%s' -> '%s' would point at or through itself",
                         describe(destinationFile), describe(sourceFile), linkText));
             }
@@ -12478,7 +12325,7 @@ public final class IOUtil {
     /**
      * Whether one of {@code links} is the directory entry {@code entry}, or following {@code links} and
      * {@code firstTarget} leads to it: one hop at a time, each link's target is compared with {@code entry} without
-     * being followed and, if it is a link itself, queued in turn. With {@code throughDirectories}, every intermediate
+     * being followed and, if it is a link itself, queued in turn. Every intermediate
      * path component of a target path is compared with {@code entry}, and symbolic link components are queued as well.
      * The walk of a branch ends at a target that is missing, is not a link, cannot be read or was seen before (a loop),
      * and the whole walk after {@link #MAX_LINK_CHAIN_HOPS} targets at the latest. Nothing is thrown for a link that
@@ -12487,10 +12334,9 @@ public final class IOUtil {
      * @param links entries returned by {@link #linkEntry(Path)} to start from; may be empty.
      * @param firstTarget an additional target path to start from, as {@link #linkTarget(Path)} returns one, or {@code null}.
      * @param entry the entry looked for, as returned by {@link #linkEntry(Path)} or {@link #prospectiveLinkEntry(Path)}.
-     * @param throughDirectories whether to inspect intermediate path components of each target path.
      * @return {@code true} if {@code entry} is one of {@code links} or is met on the walk.
      */
-    private static boolean leadsToLinkEntry(final Collection<Path> links, final Path firstTarget, final Path entry, final boolean throughDirectories) {
+    private static boolean leadsToLinkEntry(final Collection<Path> links, final Path firstTarget, final Path entry) {
         final Set<String> visited = N.newHashSet();
         final Deque<Path> pendingTargets = new ArrayDeque<>();
         final boolean entryExists = Files.exists(entry, LinkOption.NOFOLLOW_LINKS);
@@ -12510,24 +12356,22 @@ public final class IOUtil {
         for (int i = 0; i < MAX_LINK_CHAIN_HOPS && !pendingTargets.isEmpty(); i++) {
             final Path target = pendingTargets.poll();
 
-            if (throughDirectories) {
-                for (Path dir = target.getParent(); dir != null; dir = dir.getParent()) {
-                    final Path dirEntry = linkEntry(dir);
+            for (Path dir = target.getParent(); dir != null; dir = dir.getParent()) {
+                final Path dirEntry = linkEntry(dir);
 
-                    if (dirEntry != null) {
-                        if (isSameLinkEntry(dirEntry, entry)) {
-                            return true;
-                        }
+                if (dirEntry != null) {
+                    if (isSameLinkEntry(dirEntry, entry)) {
+                        return true;
+                    }
 
-                        if (Files.isSymbolicLink(dirEntry)) {
-                            addLinkTarget(dirEntry, visited, pendingTargets);
-                        }
-                    } else if (!entryExists) {
-                        final Path prospectiveDir = prospectiveLinkEntry(dir);
+                    if (Files.isSymbolicLink(dirEntry)) {
+                        addLinkTarget(dirEntry, visited, pendingTargets);
+                    }
+                } else if (!entryExists) {
+                    final Path prospectiveDir = prospectiveLinkEntry(dir);
 
-                        if (prospectiveDir != null && isSameLinkEntry(prospectiveDir, entry)) {
-                            return true;
-                        }
+                    if (prospectiveDir != null && isSameLinkEntry(prospectiveDir, entry)) {
+                        return true;
                     }
                 }
             }
@@ -12766,13 +12610,19 @@ public final class IOUtil {
      * <p>If no temporary sibling can be created, the download is written directly to {@code destination}.
      * In this fallback, even a failed download can leave the previous content truncated or partially overwritten.
      *
+     * <p>If a bulk read returns zero bytes, it is retried once. Two consecutive zero-byte
+     * reads fail the download with an {@link IOException}.</p>
+     *
+     * <p>The input stream is closed after installation. A failure closing the stream leaves a completed
+     * download in place. If the transfer also failed, its exception remains primary.</p>
+     *
      * @param source      the {@code URL} to copy bytes from, must not be {@code null}.
      * @param destination the non-directory {@code File} to write bytes to
      *                    (possibly overwriting), must not be {@code null}.
      * @throws IllegalArgumentException if {@code source} or {@code destination} is {@code null}, if
      *         {@code destination} is a directory, or if {@code source} is a {@code file:} URL naming
      *         {@code destination} itself.
-     * @throws IOException if opening or reading {@code source} or writing or installing the downloaded file at {@code destination} fails.
+     * @throws IOException if opening, reading or closing {@code source} or writing or installing the downloaded file at {@code destination} fails.
      */
     public static void copyURLToFile(final URL source, final File destination) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(source, cs.source);
@@ -12781,9 +12631,7 @@ public final class IOUtil {
         requireSourceUrlIsNotTheDestination(source, destination);
         requireNotDirectory(destination, "destination");
 
-        try (InputStream is = source.openStream()) {
-            writeThroughTempFile(is, destination);
-        }
+        copyAndCloseDownload(source.openStream(), destination);
     }
 
     /**
@@ -12810,6 +12658,11 @@ public final class IOUtil {
      * canonical path cannot be resolved - names nothing to compare and is left exactly as it was rather than
      * being rejected for a second reason.
      *
+     * <p>Two consecutive zero-byte bulk reads fail the download with an {@link IOException}.</p>
+     *
+     * <p>Stream close and HTTP disconnect are attempted in that order. A cleanup failure leaves a
+     * completed download in place. If several operations fail, later failures are suppressed on the first.</p>
+     *
      * @param source            the {@code URL} to copy bytes from, must not be {@code null}.
      * @param destination       the non-directory {@code File} to write bytes to
      *                          (possibly overwriting), must not be {@code null}.
@@ -12820,7 +12673,7 @@ public final class IOUtil {
      * @throws IllegalArgumentException if {@code source} or {@code destination} is {@code null}, if
      *         {@code source} is a {@code file:} URL naming {@code destination} itself, if {@code destination} is a
      *         directory, or if {@code connectTimeout} or {@code readTimeout} is negative.
-     * @throws IOException if opening or reading {@code source} or writing or installing the downloaded file at {@code destination} fails.
+     * @throws IOException if opening, reading or closing {@code source} or writing or installing the downloaded file at {@code destination} fails.
      */
     public static void copyURLToFile(final URL source, final File destination, final int connectTimeout, final int readTimeout)
             throws IllegalArgumentException, IOException {
@@ -12837,13 +12690,46 @@ public final class IOUtil {
         try {
             connection.setConnectTimeout(connectTimeout);
             connection.setReadTimeout(readTimeout);
-
-            try (InputStream is = connection.getInputStream()) {
-                writeThroughTempFile(is, destination);
-            }
-        } finally {
-            close(connection);
+            copyAndCloseDownload(connection.getInputStream(), destination);
+        } catch (final Throwable failure) {
+            closeSuppressing(() -> close(connection), failure);
+            throw failure;
         }
+
+        close(connection);
+    }
+
+    // An auto-closing parser may close a source on success, on failure, or not at all if
+    // initialization fails. Keep sole ownership here so even a failed close is attempted once.
+    static <T> T readUrl(final URL source, final Throwables.Function<InputStream, T, IOException> action) {
+        try {
+            return readAndClose(source.openStream(), action);
+        } catch (final IOException e) {
+            throw ExceptionUtil.toRuntimeException(e, true);
+        }
+    }
+
+    private static <T> T readAndClose(final InputStream input, final Throwables.Function<InputStream, T, IOException> action) throws IOException {
+        final T result;
+        try {
+            result = action.apply(InternalUtil.checkedInput(input, false));
+        } catch (final Throwable failure) {
+            // A provider can rethrow the read failure from close(). Avoid self-suppression.
+            closeSuppressing(input, failure);
+            throw failure;
+        }
+
+        input.close();
+        return result;
+    }
+
+    private static void copyAndCloseDownload(final InputStream input, final File destination) throws IOException {
+        // A stalled download cannot count as a complete file. The adapter used by
+        // readAndClose retries once and fails before a partial file can be installed.
+        readAndClose(input, source -> {
+            writeThroughTempFile(source, destination);
+            return null;
+        });
     }
 
     /**
@@ -12990,7 +12876,7 @@ public final class IOUtil {
                 Files.setPosixFilePermissions(partPath, view.readAttributes().permissions());
             }
         } catch (final IOException | UnsupportedOperationException e) {
-            logger.warn(e, "Could not carry the permissions of {} over to the downloaded file", target);
+            Logging.LOGGER.warn(e, "Could not carry the permissions of {} over to the downloaded file", target);
         }
     }
 
@@ -13032,7 +12918,7 @@ public final class IOUtil {
             }
 
             if (!part.delete() && part.exists()) {
-                logger.warn("Could not remove the temporary download file {} after writing {} in place", part, target);
+                Logging.LOGGER.warn("Could not remove the temporary download file {} after writing {} in place", part, target);
             }
 
             return;
@@ -13071,7 +12957,7 @@ public final class IOUtil {
             // cleanup of the temporary sibling into a thrown IOException would tell the caller the transfer
             // failed when it did not, and a caller that then retries or rolls back is acting on a wrong answer.
             // Best-effort-and-log, as copyPosixPermissions and applyEntryTimeQuietly already are.
-            logger.warn(e, "Could not remove the temporary download file {} after writing {} in place", from, to);
+            Logging.LOGGER.warn(e, "Could not remove the temporary download file {} after writing {} in place", from, to);
         }
     }
 
@@ -13116,7 +13002,7 @@ public final class IOUtil {
         try {
             sourceFile = toFile(source, true);
         } catch (final IllegalArgumentException e) {
-            logger.debug("Not comparing '{}' with the copy destination: it does not name a local file ({})", source, e.getMessage());
+            Logging.LOGGER.debug("Not comparing '{}' with the copy destination: it does not name a local file ({})", source, e.getMessage());
 
             return;
         }
@@ -13124,7 +13010,7 @@ public final class IOUtil {
         try {
             requireCanonicalPathsNotEquals(sourceFile, destination);
         } catch (final IOException e) {
-            logger.debug("Not comparing '{}' with the copy destination: its path cannot be resolved ({})", source, e.getMessage());
+            Logging.LOGGER.debug("Not comparing '{}' with the copy destination: its path cannot be resolved ({})", source, e.getMessage());
         }
     }
 
@@ -13193,7 +13079,7 @@ public final class IOUtil {
      * @param options optional arguments that specify how the copy should be done. Must not be {@code null};
      *                pass no arguments, or an empty array, for "no options".
      *                A {@code null} element is handed on to the JDK, which rejects it with a {@link NullPointerException}.
-     * @return the number of bytes read or skipped and written to the target Path.
+     * @return the number of bytes copied to the target path.
      *         With {@link StandardCopyOption#REPLACE_EXISTING} an <i>empty directory</i> at {@code target} is replaced by
      *         the file too, as {@link Files#copy(InputStream, Path, CopyOption...)} replaces one; a non-empty directory
      *         is not.
@@ -13236,7 +13122,7 @@ public final class IOUtil {
      *
      * @param source the source Path of the file to be copied.
      * @param output the OutputStream where the file content will be copied to.
-     * @return the number of bytes read or skipped and written to the OutputStream.
+     * @return the number of bytes copied to the output stream.
      * @throws IllegalArgumentException if {@code source} or {@code output} is {@code null}, or if {@code source} is a directory rather than a file.
      * @throws FileNotFoundException if {@code source} does not exist.
      * @throws IOException if reading {@code source} or writing {@code output} fails.
@@ -13644,19 +13530,17 @@ public final class IOUtil {
     }
 
     /**
-     * {@link Files#copy}/{@link Files#move} report a missing path as {@link NoSuchFileException}.
-     * File twins and the class contract use {@link FileNotFoundException} for a missing source, so
-     * callers catching the latter would miss the Path overloads.
+     * Preserve the File API's {@link FileNotFoundException} for unavailable sources
+     * when a Path operation reports a different exception, such as {@link NoSuchFileException}.
      */
-    private static FileNotFoundException asFileNotFoundException(final NoSuchFileException e) {
+    private static FileNotFoundException asFileNotFoundException(final Exception e) {
         final FileNotFoundException absent = new FileNotFoundException(e.getMessage());
         absent.initCause(e);
         return absent;
     }
 
     /**
-     * Renames the specified source file to the new file name provided. The renamed file stays in the
-     * source file's own parent directory; {@code newFileName} is a file name, not a path.
+     * Renames the specified source file within its current parent directory.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13665,13 +13549,14 @@ public final class IOUtil {
      * }</pre>
      *
      * @param sourceFile     the source file to be renamed. Can be {@code null}, in which case {@code false} is returned.
-     * @param newFileName the new name for the file; must be a single path element (no separators or {@code ..}).
+     * @param newFileName a single file name.
      *                    It is validated even when {@code sourceFile} is {@code null}, so a bad name is always
      *                    reported rather than masked by a {@code false} result.
      * @return {@code true} if the renaming succeeded, {@code false} otherwise (including when {@code sourceFile} is
      *         {@code null}).
      * @throws IllegalArgumentException if {@code newFileName} is {@code null}, empty, {@code "."}, {@code ".."},
-     *         or contains a path separator.
+     *         or contains a path separator. On Windows a drive prefix and a name made entirely of
+     *         dots and spaces are also rejected.
      * @see File#renameTo(File)
      * @see #move(Path, Path, CopyOption...)
      */
@@ -13680,7 +13565,12 @@ public final class IOUtil {
         // caller also happened to pass a null srcFile.
         N.checkArgNotEmpty(newFileName, cs.newFileName);
 
-        if (newFileName.indexOf('/') >= 0 || newFileName.indexOf('\\') >= 0 || ".".equals(newFileName) || "..".equals(newFileName)) {
+        // A Windows drive-relative path such as D:report can move a bare source
+        // to a different directory, even though the path contains no separator.
+        final boolean driveRelative = IS_OS_WINDOWS && newFileName.length() >= 2 && newFileName.charAt(1) == ':' && isDriveLetter(newFileName.charAt(0));
+
+        if (driveRelative || newFileName.indexOf('/') >= 0 || newFileName.indexOf('\\') >= 0 || isSelfReferenceElement(newFileName)
+                || "..".equals(newFileName)) {
             throw new IllegalArgumentException("newFileName must be a single file name, not a path: " + newFileName);
         }
 
@@ -13688,9 +13578,7 @@ public final class IOUtil {
             return false;
         }
 
-        final File parent = sourceFile.getParentFile();
-        final File newFile = parent == null ? new File(newFileName) : new File(parent, newFileName);
-        return sourceFile.renameTo(newFile);
+        return sourceFile.renameTo(new File(sourceFile.getParentFile(), newFileName));
     }
 
     /**
@@ -13726,7 +13614,7 @@ public final class IOUtil {
         try {
             return deleteIfExists(file);
         } catch (final Exception e) {
-            logger.error(e, "Failed to delete file: {}", file);
+            Logging.LOGGER.error(e, "Failed to delete file: {}", file);
             return false;
         }
     }
@@ -13849,15 +13737,8 @@ public final class IOUtil {
         // here does (IllegalArgumentException, not NPE) - an invariant IOUtilNullPathWriteTest enforces.
         N.checkArgNotNull(file, cs.file);
 
-        if (file.getPath().isEmpty()) {
-            return false;
-        }
-
-        final Path path;
-
-        try {
-            path = file.toPath();
-        } catch (final InvalidPathException e) {
+        final Path path = pathForStatus(file);
+        if (path == null) {
             return false;
         }
 
@@ -14090,56 +13971,10 @@ public final class IOUtil {
         // Short-circuited deliberately: a directory that still holds something cannot be removed, so the
         // delete would fail and tell the caller nothing it does not already know.
         if (target.isDirectory() && !isSymbolicLinkOrJunction(target)) {
-            return deleteDirectoryContents(target) && target.delete(); //NOSONAR
+            return deleteFilesFromDirectory0(target, BiPredicates.alwaysTrue()) && target.delete(); //NOSONAR
         }
 
         return target.delete(); //NOSONAR
-    }
-
-    /**
-     * Removes everything below {@code directory}, best effort, and reports whether all of it went.
-     *
-     * <p>{@code directory} is a real directory the caller has already classified, so nothing is re-validated per
-     * level: recursing through the public {@link #deleteRecursivelyIfExists(File)} instead cost every
-     * subdirectory a second {@code exists()}/{@code isDirectory()}/{@code isSymbolicLink()} round. Each entry is
-     * classified with one stat pair - a link of any kind is unlinked and never followed, anything else that is
-     * not a directory (a file, a FIFO, a device node) is simply deleted, and only a real directory is descended
-     * into.
-     *
-     * <p>Accumulated rather than returned on the first failure: one undeletable entry does not stop the rest of
-     * the tree from being attempted. Stopping early left MORE behind than the caller had any way to discover - a
-     * locked file among six siblings left four of them in place - and disagreed with the sibling
-     * {@link #deleteFilesFromDirectory(File)}, which walks the same shape best-effort.
-     *
-     * @param directory the directory to empty; must exist, be a directory, and not be a symbolic link.
-     * @return {@code true} if every entry below {@code directory} was deleted.
-     */
-    private static boolean deleteDirectoryContents(final File directory) {
-        final File[] files = directory.listFiles();
-
-        if (files == null) {
-            // null means an I/O error, not an empty directory (this is known to BE a directory). The
-            // contents are therefore unknown, so report failure rather than delete something unexamined.
-            return false;
-        }
-
-        boolean allDeleted = true;
-
-        for (final File subFile : files) {
-            if (subFile == null) {
-                continue;
-            }
-
-            if (isSymbolicLinkOrJunction(subFile) || !subFile.isDirectory()) {
-                if (!subFile.delete()) { //NOSONAR
-                    allDeleted = false;
-                }
-            } else if (!(deleteDirectoryContents(subFile) && subFile.delete())) { //NOSONAR
-                allDeleted = false;
-            }
-        }
-
-        return allDeleted;
     }
 
     /**
@@ -14276,7 +14111,7 @@ public final class IOUtil {
         // The spelled path must exist too: on Windows a lone element made only of spaces (or dots and spaces, such as
         // " " or ". ") does not exist, yet withoutTrailingSelfReference maps it to "." - the working directory, which
         // was then emptied.
-        if (!directory.exists() || !target.exists() || !target.isDirectory() || isSymbolicLinkOrJunction(target)) {
+        if (!directory.exists() || !target.isDirectory() || isSymbolicLinkOrJunction(target)) {
             return false;
         }
 
@@ -14285,55 +14120,50 @@ public final class IOUtil {
 
     private static <E extends Exception> boolean deleteFilesFromDirectory0(final File directory,
             final Throwables.BiPredicate<? super File, ? super File, E> filter) throws E {
-        final File[] files = directory.listFiles();
+        DeleteLevel level = new DeleteLevel(directory, null, false);
 
-        if (files == null) {
-            return false;
-        }
-
-        if (files.length == 0) {
-            return true;
-        }
-
-        // Accumulated rather than returned on the first failure, as this used to do: one undeletable entry no
-        // longer stops the rest of the tree from being processed. The result still reports whether every entry
-        // the filter accepted actually went away.
-        boolean allDeleted = true;
-
-        for (final File subFile : files) {
-            if (subFile == null) {
-                continue;
-            }
-
-            // A symbolic link (or a Windows junction) is unlinked, never followed: deleting through it would
-            // remove files outside this tree, and descending into it could loop on a cycle.
-            final boolean isSymlink = isSymbolicLinkOrJunction(subFile);
-
-            // Anything that is not a real directory - a regular file, a link of any kind, or a special file such
-            // as a device node or FIFO - is simply unlinked when the filter accepts it.
-            if (isSymlink || !subFile.isDirectory()) {
-                if (filter.test(directory, subFile) && !subFile.delete()) { //NOSONAR
-                    allDeleted = false;
+        while (true) {
+            if (!level.hasEntry()) {
+                if (level.parent == null) {
+                    return level.success;
                 }
 
+                // Remove a selected directory only after its children succeeded.
+                // A failure must reach every ancestor without skipping any siblings.
+                if (!level.success || (level.selected && !level.directory.delete())) { // NOSONAR
+                    level.parent.success = false;
+                }
+
+                level = level.parent;
                 continue;
             }
 
-            // A directory is descended into whether or not the filter accepted it, and the filter is applied
-            // to every descendant - matching doCopyDirectory. The directory itself is only removed when the
-            // filter accepted it AND nothing inside it survived; an accepted directory is never deleted
-            // wholesale, so a filter written to protect files cannot be defeated by a directory whose *name*
-            // happens to match.
-            final boolean accepted = filter.test(directory, subFile);
+            final File entry = level.take();
+            if (entry == null) {
+                continue;
+            }
 
-            if (!deleteFilesFromDirectory0(subFile, filter)) {
-                allDeleted = false;
-            } else if (accepted && !subFile.delete()) { //NOSONAR
-                allDeleted = false;
+            // Classify after the filter in case it replaced a directory with a link.
+            final boolean selected = filter.test(level.directory, entry);
+            if (entry.isDirectory() && !isSymbolicLinkOrJunction(entry)) {
+                level = new DeleteLevel(entry, level, selected);
+            } else if (selected && !entry.delete()) { // NOSONAR
+                level.success = false;
             }
         }
+    }
 
-        return allDeleted;
+    private static final class DeleteLevel extends DirectoryListing {
+        private final DeleteLevel parent;
+        private final boolean selected;
+        private boolean success;
+
+        DeleteLevel(final File directory, final DeleteLevel parent, final boolean selected) {
+            super(directory, directory.listFiles());
+            this.parent = parent;
+            this.selected = selected;
+            success = files != null;
+        }
     }
 
     /**
@@ -14342,7 +14172,20 @@ public final class IOUtil {
      * @throws IOException if a required parent directory or the file cannot be created.
      */
     static boolean createNewFileIfNotExists(final File file) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(file, cs.file);
+        // The atomic creation result also covers a concurrent creator after the existence check.
+        return prepareOutputPath(file) && file.createNewFile();
+    }
+
+    /**
+     * Validates the final path component before creating any missing parents.
+     *
+     * @param file the output file
+     * @return whether the file was absent when checked. The caller must still create or open it.
+     * @throws IllegalArgumentException if the file is null or its final component can only name a directory
+     * @throws IOException if a required parent directory cannot be created
+     */
+    private static boolean prepareOutputPath(final File file) throws IOException {
+        Arguments.notNull(file, cs.file);
         // C-695 (R1-03): "newdir/." can only name a directory. Without this the parent step below created newdir, and
         // createFileIfNotExists / touch then reported "created" or "already exists" for what was now a DIRECTORY.
         requireNotDotSegmentName(file);
@@ -14357,8 +14200,7 @@ public final class IOUtil {
             throw new IOException("Failed to create parent directory: " + describe(parent));
         }
 
-        // File.createNewFile() is atomic: false also correctly reports a concurrent creator.
-        return file.createNewFile();
+        return true;
     }
 
     /**
@@ -14540,18 +14382,7 @@ public final class IOUtil {
      * @see #isFileOlder(File, Date)
      */
     public static boolean isFileNewer(final File file, final Date date) throws IllegalArgumentException {
-        N.checkArgNotNull(file, cs.file);
-        N.checkArgNotNull(date, cs.date);
-
-        // Read lastModified() first so an existing post-epoch file costs one stat instead of two; exists() is only
-        // needed when lastModified() == 0L (either absent or genuinely stamped at the epoch).
-        final long lastModified = file.lastModified();
-
-        if (lastModified == 0L && !file.exists()) {
-            return false;
-        }
-
-        return lastModified > date.getTime();
+        return compareLastModified(file, date) > 0;
     }
 
     /**
@@ -14574,15 +14405,7 @@ public final class IOUtil {
      * @see #isFileOlder(File, File)
      */
     public static boolean isFileNewer(final File file, final File reference) throws IllegalArgumentException {
-        N.checkArgNotNull(file, cs.file);
-        final long refLastModified = existingReferenceLastModified(reference);
-        final long lastModified = file.lastModified();
-
-        if (lastModified == 0L && !file.exists()) {
-            return false;
-        }
-
-        return lastModified > refLastModified;
+        return compareLastModified(file, reference) > 0;
     }
 
     /**
@@ -14626,16 +14449,7 @@ public final class IOUtil {
      * @see #isFileNewer(File, Date)
      */
     public static boolean isFileOlder(final File file, final Date date) throws IllegalArgumentException {
-        N.checkArgNotNull(file, cs.file);
-        N.checkArgNotNull(date, cs.date);
-
-        final long lastModified = file.lastModified();
-
-        if (lastModified == 0L && !file.exists()) {
-            return false;
-        }
-
-        return lastModified < date.getTime();
+        return compareLastModified(file, date) < 0;
     }
 
     /**
@@ -14659,15 +14473,25 @@ public final class IOUtil {
      * @see #isFileNewer(File, File)
      */
     public static boolean isFileOlder(final File file, final File reference) throws IllegalArgumentException {
+        return compareLastModified(file, reference) < 0;
+    }
+
+    // Missing files are neither newer nor older, so both strict comparisons
+    // must be false. Only an epoch timestamp needs a second filesystem query.
+    private static int compareLastModified(final File file, final Date date) {
         N.checkArgNotNull(file, cs.file);
-        final long refLastModified = existingReferenceLastModified(reference);
-        final long lastModified = file.lastModified();
+        N.checkArgNotNull(date, cs.date);
 
-        if (lastModified == 0L && !file.exists()) {
-            return false;
-        }
+        final long modified = file.lastModified();
+        return modified == 0L && !file.exists() ? 0 : Long.compare(modified, date.getTime());
+    }
 
-        return lastModified < refLastModified;
+    private static int compareLastModified(final File file, final File reference) {
+        N.checkArgNotNull(file, cs.file);
+
+        final long referenceTime = existingReferenceLastModified(reference);
+        final long modified = file.lastModified();
+        return modified == 0L && !file.exists() ? 0 : Long.compare(modified, referenceTime);
     }
 
     /**
@@ -14714,8 +14538,7 @@ public final class IOUtil {
     }
 
     /**
-     * Tests whether the specified {@link File} is a directory or not. Implemented as a
-     * null-safe delegate to {@link Files#isDirectory(Path, LinkOption...)}.
+     * Tests whether the specified file is a directory, honoring the requested link options.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -14726,12 +14549,9 @@ public final class IOUtil {
      * @param   file the path to the file.
      * @param   options options indicating how symbolic links are handled. Must not be {@code null} and must not hold a
      *          {@code null} element; pass no arguments for "follow links".
-     * @return  {@code true} if the file is a directory; {@code false} if
-     *          the path is {@code null}, the file does not exist, is not a directory, or it cannot
-     *          be determined if the file is a directory or not.
-     * @throws SecurityException     In the case of the default provider, and a security manager is installed, the
-     *                               {@link SecurityManager#checkRead(String) checkRead} method is invoked to check read
-     *                               access to the directory.
+     * @return {@code true} for a directory. Returns {@code false} for a null, empty, invalid,
+     *         missing or indeterminate path.
+     * @throws SecurityException if read access is denied by a security manager.
      * @throws IllegalArgumentException if {@code options} is {@code null} or holds a {@code null} element.
      * @see Files#isDirectory(Path, LinkOption...)
      */
@@ -14739,20 +14559,12 @@ public final class IOUtil {
     public static boolean isDirectory(final File file, final LinkOption... options) throws IllegalArgumentException, SecurityException {
         checkLinkOptions(options);
 
-        if (file == null || file.getPath().isEmpty()) {
-            return false;
-        }
-
-        try {
-            return Files.isDirectory(file.toPath(), options);
-        } catch (final InvalidPathException e) {
-            return false;
-        }
+        final Path path = pathForStatus(file);
+        return path != null && Files.isDirectory(path, options);
     }
 
     /**
-     * Tests whether the specified {@link File} is a regular file or not. Implemented as a
-     * null-safe delegate to {@link Files#isRegularFile(Path, LinkOption...)}.
+     * Tests whether the specified file is a regular file, honoring the requested link options.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -14763,12 +14575,9 @@ public final class IOUtil {
      * @param   file the path to the file.
      * @param   options options indicating how symbolic links are handled. Must not be {@code null} and must not hold a
      *          {@code null} element; pass no arguments for "follow links".
-     * @return  {@code true} if the file is a regular file; {@code false} if
-     *          the path is {@code null}, the file does not exist, is not a regular file, or it cannot
-     *          be determined if the file is a regular file or not.
-     * @throws SecurityException     In the case of the default provider, and a security manager is installed, the
-     *                               {@link SecurityManager#checkRead(String) checkRead} method is invoked to check read
-     *                               access to the file.
+     * @return {@code true} for a regular file. Returns {@code false} for a null, empty, invalid,
+     *         missing or indeterminate path.
+     * @throws SecurityException if read access is denied by a security manager.
      * @throws IllegalArgumentException if {@code options} is {@code null} or holds a {@code null} element.
      * @see #isFile(File)
      * @see Files#isRegularFile(Path, LinkOption...)
@@ -14777,14 +14586,20 @@ public final class IOUtil {
     public static boolean isRegularFile(final File file, final LinkOption... options) throws IllegalArgumentException, SecurityException {
         checkLinkOptions(options);
 
+        final Path path = pathForStatus(file);
+        return path != null && Files.isRegularFile(path, options);
+    }
+
+    // File("") represents an absent file, but its NIO path names the current directory.
+    private static Path pathForStatus(final File file) {
         if (file == null || file.getPath().isEmpty()) {
-            return false;
+            return null;
         }
 
         try {
-            return Files.isRegularFile(file.toPath(), options);
+            return file.toPath();
         } catch (final InvalidPathException e) {
-            return false;
+            return null;
         }
     }
 
@@ -14805,7 +14620,7 @@ public final class IOUtil {
     }
 
     /**
-     * Checks if the specified file is a Symbolic Link rather than an actual file.
+     * Tests whether the specified file is a symbolic link.
      *
      * <p>This is {@link Files#isSymbolicLink(Path)}'s answer, so a Windows directory junction ({@code mklink /J})
      * is {@code false} here; the listing, size and delete families of this class nevertheless treat a junction
@@ -14818,19 +14633,13 @@ public final class IOUtil {
      * }</pre>
      *
      * @param file the file to be checked.
-     * @return {@code true} if the file is a Symbolic Link, {@code false} otherwise.
+     * @return {@code true} for a symbolic link. Returns {@code false} for a null, empty, invalid,
+     *         missing or indeterminate path.
      * @see Files#isSymbolicLink(Path)
      */
     public static boolean isSymbolicLink(final File file) {
-        if (file == null || file.getPath().isEmpty()) {
-            return false;
-        }
-
-        try {
-            return Files.isSymbolicLink(file.toPath());
-        } catch (final InvalidPathException e) {
-            return false;
-        }
+        final Path path = pathForStatus(file);
+        return path != null && Files.isSymbolicLink(path);
     }
 
     /**
@@ -14896,7 +14705,7 @@ public final class IOUtil {
      *         exists but cannot be read or is neither a file nor a directory (wrapping a {@link FileNotFoundException}).
      */
     public static long sizeOf(final File file, final boolean considerNonExistingFileAsEmpty) throws IllegalArgumentException, UncheckedIOException {
-        if ((file == null || !file.exists()) && considerNonExistingFileAsEmpty) {
+        if (considerNonExistingFileAsEmpty && (file == null || !file.exists())) {
             return 0;
         }
 
@@ -14907,7 +14716,7 @@ public final class IOUtil {
         }
 
         if (file.isDirectory()) {
-            return sizeOfDirectory0(file); // private method; expects directory
+            return measureDirectory(file, false).total;
         }
 
         return file.length();
@@ -14966,7 +14775,7 @@ public final class IOUtil {
      */
     public static long sizeOfDirectory(final File directory, final boolean considerNonExistingDirectoryAsEmpty)
             throws IllegalArgumentException, UncheckedIOException {
-        if ((directory == null || !directory.exists()) && considerNonExistingDirectoryAsEmpty) {
+        if (considerNonExistingDirectoryAsEmpty && (directory == null || !directory.exists())) {
             return 0;
         }
 
@@ -14976,50 +14785,7 @@ public final class IOUtil {
             throw new UncheckedIOException(e);
         }
 
-        return sizeOfDirectory0(directory);
-    }
-
-    private static long sizeOf0(final File file) {
-        if (file.isDirectory()) {
-            return sizeOfDirectory0(file);
-        }
-
-        return file.length(); // will be 0 if file does not exist
-    }
-
-    private static long sizeOfDirectory0(final File directory) {
-        // Note: the public entry points take a considerNonExisting*AsEmpty flag, but it is answered before the walk
-        // starts (a missing root either yields 0 or raises FileNotFoundException). Every entry reached from here was
-        // returned by listFiles(), so it exists; the flag has no meaning below this point and is not threaded through.
-        final File[] files = directory.listFiles();
-
-        if (files == null) { // null if security restricted
-            return 0L;
-        }
-
-        long size = 0;
-
-        for (final File file : files) {
-            if (!isSymbolicLinkOrJunction(file)) {
-                final long entrySize = sizeOf0(file); // internal method
-
-                // A nested walk that overflowed hands back the negative sentinel. Adding that to a positive running
-                // sum could make the total positive again - a parent holding a 100-byte file and a subdirectory
-                // that reported -2 used to answer 98 - turning "unmeasurable" into a plausible wrong number. Hand
-                // the sentinel back unchanged instead, exactly as this level's own overflow is handed back below.
-                if (entrySize < 0) {
-                    return entrySize;
-                }
-
-                size += entrySize;
-
-                if (size < 0) {
-                    break;
-                }
-            }
-        }
-
-        return size;
+        return measureDirectory(directory, false).total;
     }
 
     /**
@@ -15051,13 +14817,7 @@ public final class IOUtil {
             throw new UncheckedIOException(e);
         }
 
-        if (file.isDirectory()) {
-            // The private walker, not the public method: the argument has already been validated above, and
-            // re-entering sizeOfDirectoryAsBigInteger(..) would stat it a second time.
-            return sizeOfDirectoryAsBigInteger0(file);
-        }
-
-        return BigInteger.valueOf(file.length());
+        return file.isDirectory() ? measureDirectory(file, true).exact() : BigInteger.valueOf(file.length());
     }
 
     /**
@@ -15089,30 +14849,50 @@ public final class IOUtil {
             throw new UncheckedIOException(e);
         }
 
-        return sizeOfDirectoryAsBigInteger0(directory);
+        return measureDirectory(directory, true).exact();
     }
 
-    private static BigInteger sizeOfAsBigInteger0(final File file) {
-        if (file.isDirectory()) {
-            return sizeOfDirectoryAsBigInteger0(file);
-        }
+    private static final class DirectorySize {
+        private long total;
+        private BigInteger carried;
 
-        return BigInteger.valueOf(file.length()); // will be 0 if file does not exist
+        BigInteger exact() {
+            return carried == null ? BigInteger.valueOf(total) : carried.add(BigInteger.valueOf(total));
+        }
     }
 
-    private static BigInteger sizeOfDirectoryAsBigInteger0(final File directory) {
-        final File[] files = directory.listFiles();
+    private static DirectorySize measureDirectory(final File directory, final boolean exact) {
+        final DirectorySize size = new DirectorySize();
+        DirectoryLevel level = DirectoryLevel.list(directory);
 
-        if (files == null) { // null if security restricted
-            return BigInteger.ZERO;
-        }
+        while (level != null) {
+            final File file = level.current();
 
-        BigInteger size = BigInteger.ZERO;
-
-        for (final File file : files) {
-            if (!isSymbolicLinkOrJunction(file)) {
-                size = size.add(sizeOfAsBigInteger0(file)); // internal method
+            if (isSymbolicLinkOrJunction(file)) {
+                level = level.advance(false);
+                continue;
             }
+
+            if (file.isDirectory()) {
+                level = level.advance(true);
+                continue;
+            }
+
+            // File lengths are nonnegative. Accumulate in a long until the next
+            // addition would overflow, even for the exact BigInteger API.
+            final long length = file.length();
+            if (exact && length > Long.MAX_VALUE - size.total) {
+                final BigInteger block = BigInteger.valueOf(size.total);
+                size.carried = size.carried == null ? block : size.carried.add(block);
+                size.total = 0;
+            }
+
+            size.total += length;
+            if (!exact && size.total < 0) {
+                break;
+            }
+
+            level = level.advance(false);
         }
 
         return size;
@@ -15332,7 +15112,8 @@ public final class IOUtil {
      * target's time; a link to a directory is skipped and never descended into (as {@code listFiles},
      * {@code walk} and the delete family never descend into one), and so is a dangling link. The top-level
      * source itself is the one link that is followed, as {@link #copyToDirectory(File, File)} follows one, and its
-     * entries are named under the link's own name.
+     * entries are named under the link's own name. On Windows, a directory source includes non-link
+     * reparse points recognized by {@link File#isFile()}, just as a directory copy does.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -15374,107 +15155,27 @@ public final class IOUtil {
         // target truncates it, destroying the source before it can be read.
         requireCanonicalPathsNotEquals(sourceFile, targetFile);
 
-        // Only an EXISTING target is worth a second full walk of the source: it is the one that has something to
-        // lose. A target that does not exist yet is reported by the write itself, translated below.
-        // C-634: a regular-file source costs a single canEncode(name) - no walk - so it is checked whether or not
-        // the target exists; a new target used to be left behind as a junk archive, as zip(Collection, ..) never did.
-        final Charset effectiveCharset = charset == null ? StandardCharsets.UTF_8 : charset;
-        final CharsetEncoder writePassEncoder;
-
-        if (targetFile.exists() || sourceFile.isFile()) {
-            checkZipEntryNamesEncodable(sourceFile, targetFile, charset);
-            writePassEncoder = null;
-        } else {
-            // A decode-only charset needs no walk to be found out: creating the encoder is what fails. Asked here,
-            // before the target is created, and reused during the single-pass write to enforce the 65,425-byte
-            // ZIP header name limit that checkZipEntryNamesEncodable enforces on the pre-walk path.
-            writePassEncoder = effectiveCharset.newEncoder();
-        }
-
-        // Taken before the target is opened, which creates its missing parent directories: one of those may sit
-        // inside the source directory, and it is an artefact of this call, not content to be archived.
-        final Path createdForTarget = firstMissingAncestor(targetFile);
-
-        // The target stream is its own resource, not an argument of the ZipOutputStream's: ZipOutputStream.close()
-        // writes the central directory first and skips closing what it wraps when that write fails, so the file
-        // handle survived every failing close (see zipSingleFile for the same ordering rule).
-        try (FileOutputStream fos = openFileOutputStream(targetFile);
-             ZipOutputStream zos = newZipOutputStream(fos, charset)) {
-            // The translation below covers the WRITE only. On the try-with-resources statement it also covered the
-            // resource expression, where openFileOutputStream reports a wrong-kind target (a directory) as an
-            // IllegalArgumentException: that was rethrown as "Zip entry name cannot be encoded ..", the wrong type
-            // and a cause that never happened.
-            try {
-                zipFile(sourceFile, zos, targetFile, createdForTarget, charset, writePassEncoder);
-            } catch (final IllegalArgumentException e) {
-                throw unencodableZipEntryName(e, null, sourceFile, charset);
-            }
-        }
-    }
-
-    /**
-     * Rejects, before the target is opened, an entry name {@code charset} cannot encode. {@code ZipOutputStream}
-     * reports one as an {@code IllegalArgumentException} from {@code putNextEntry} - by which point the target had
-     * been truncated, so an existing archive was destroyed by a name it could never have held. UTF-8 is checked
-     * too: it cannot encode a name holding a lone surrogate, which NTFS accepts.
-     *
-     * <p>A directory source costs a whole extra walk here, so {@code zip(File, File, Charset)} pays it only when
-     * the target already exists; {@code zip(Collection, File, Charset)} rides the walk its duplicate-name check
-     * needs anyway.
-     *
-     * @throws UnsupportedOperationException if the selected charset cannot create an encoder
-     * @throws IOException if walking the source fails or an entry name cannot be encoded in the selected charset
-     */
-    private static void checkZipEntryNamesEncodable(final File sourceFile, final File targetFile, final Charset charset)
-            throws UnsupportedOperationException, IOException {
-        final Charset effectiveCharset = charset == null ? StandardCharsets.UTF_8 : charset;
+        // Validate names before replacing an existing archive. A new directory
+        // archive can check names as it writes and avoid a second full traversal.
+        final Charset effectiveCharset = checkEncodingCharset(charset);
         final CharsetEncoder encoder = effectiveCharset.newEncoder();
-        final ZipEntryVisitor check = (entryName, path, attrs) -> requireZipEntryNameEncodable(encoder, effectiveCharset, entryName, sourceFile);
+        final boolean preflight = targetFile.exists() || sourceFile.isFile();
 
-        if (sourceFile.isFile()) {
-            check.visit(zipTopLevelFileName(sourceFile), sourceFile.toPath(), null);
-        } else {
-            walkZipSource(sourceFile, targetFile, null, check, check);
+        if (preflight) {
+            collectZipEntryNames(sourceFile, targetFile, null, effectiveCharset, encoder);
         }
+
+        writeZipArchive(List.of(sourceFile), targetFile, effectiveCharset, preflight ? null : encoder);
     }
 
-    /**
-     * Translates the {@code IllegalArgumentException} that {@code ZipOutputStream.putNextEntry} raises for a name
-     * the charset cannot encode into the {@code IOException} this class documents for it. It is normally only a
-     * target that did not exist that reaches this - an existing one is guarded by
-     * {@link #checkZipEntryNamesEncodable(File, File, Charset)} before it is opened, and only a name that appears
-     * between that walk and the write can still get here.
-     *
-     * <p>Apply it to the write alone, never to the statement that opens the target: acquiring the target raises
-     * an {@code IllegalArgumentException} of its own for a wrong-kind argument (a directory), which is the
-     * caller's answer and must not be dressed up as an unencodable entry name.
-     *
-     * @param cause the encoding failure
-     * @param entryName the entry being written, or {@code null} when it is not known at the point of translation
-     * @param sourceFile the file or directory being archived
-     * @param charset the entry-name charset, or {@code null} for UTF-8
-     * @return an I/O exception describing the entry-name encoding failure
-     */
-    private static IOException unencodableZipEntryName(final IllegalArgumentException cause, final String entryName, final File sourceFile,
-            final Charset charset) {
-        final Charset effectiveCharset = charset == null ? StandardCharsets.UTF_8 : charset;
-
-        // C-675: the entry is named, with the pre-check's wording, when the visitor that wrote it translated the failure.
-        return new IOException("Zip entry name cannot be encoded in " + effectiveCharset.name() + (entryName == null ? "" : ": '" + entryName + "'")
-                + " from source: " + describe(sourceFile), cause);
-    }
-
-    /**
-     * {@code zos.putNextEntry(entry)}, translating the {@code IllegalArgumentException} the JDK raises for a name
-     * {@code charset} cannot encode into the documented {@code IOException} that names the entry (C-675).
-     *
-     * @throws IOException if writing the entry header fails, or its name cannot be encoded.
-     */
-    private static void putNextZipEntry(final ZipOutputStream zos, final ZipEntry entry, final File sourceFile, final Charset charset) throws IOException {
+    private static void putNextZipEntry(final ZipOutputStream zos, final String name, final FileTime modified, final File source, final Charset charset)
+            throws IOException {
         try {
-            zos.putNextEntry(entry);
+            // setTime stores only even seconds. Leave size unspecified for a file still growing.
+            zos.putNextEntry(new ZipEntry(name).setLastModifiedTime(modified));
         } catch (final IllegalArgumentException e) {
-            throw unencodableZipEntryName(e, entry.getName(), sourceFile, charset);
+            // Translate only header failures. A bad destination is still an argument error.
+            throw new IOException("Zip entry name cannot be encoded in " + charset.name() + ": '" + name + "' from source: " + describe(source), e);
         }
     }
 
@@ -15518,7 +15219,9 @@ public final class IOUtil {
      */
     private static void requireZipEntryNameEncodable(final CharsetEncoder encoder, final Charset charset, final String entryName, final File sourceFile)
             throws IOException {
-        if (!encoder.canEncode(entryName)) {
+        // UTF-8 encodes every non-surrogate code unit. Avoid allocating an encoded
+        // copy of each ordinary path during preflight, but still check the byte limit.
+        if ((charset != StandardCharsets.UTF_8 || Strings.containsSurrogate(entryName)) && !encoder.canEncode(entryName)) {
             throw new IOException("Zip entry name cannot be encoded in " + charset.name() + ": '" + entryName + "' from source: " + describe(sourceFile));
         }
 
@@ -15530,7 +15233,7 @@ public final class IOUtil {
 
     private static void requireZipEntryNameNotTooLong(final CharsetEncoder encoder, final Charset charset, final String entryName, final File sourceFile)
             throws IOException {
-        if (entryName.length() * (long) Math.ceil(encoder.maxBytesPerChar()) > MAX_ZIP_ENTRY_NAME_BYTES && encoder.canEncode(entryName)) {
+        if (entryName.length() * Math.ceil(encoder.maxBytesPerChar()) > MAX_ZIP_ENTRY_NAME_BYTES && encoder.canEncode(entryName)) {
             final int encodedLength = encoder.encode(java.nio.CharBuffer.wrap(entryName)).remaining();
 
             if (encodedLength > MAX_ZIP_ENTRY_NAME_BYTES) {
@@ -15729,7 +15432,8 @@ public final class IOUtil {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IOUtil.zip(Arrays.asList(a, b), new File("files.zip"), Charset.forName("Shift_JIS"));
+     * List<File> files = List.of(new File("a.txt"), new File("b.txt"));
+     * IOUtil.zip(files, new File("files.zip"), Charset.forName("Shift_JIS"));
      * }</pre>
      *
      * @param sourceFiles the collection of files or directories to be compressed, must not be {@code null}. Each
@@ -15753,94 +15457,87 @@ public final class IOUtil {
      */
     public static void zip(final Collection<File> sourceFiles, final File targetFile, final Charset charset)
             throws IllegalArgumentException, UnsupportedOperationException, IOException {
-        // A null collection is a programming error, not "zip nothing": without this check the loops below
-        // would throw NullPointerException instead of the documented IllegalArgumentException.
         N.checkArgNotNull(sourceFiles, cs.sourceFiles);
         N.checkArgNotNull(targetFile, cs.targetFile);
-        // C-672: see zip(File, File, Charset).
         requireFileTargetNotDirectory(targetFile);
 
-        // C-633: the encoder is created once, before the loop, so a decode-only charset is rejected for an EMPTY
-        // collection too - collectZipEntryNames runs per element, so nothing used to ask for it - as documented,
-        // before the target is opened.
-        final Charset entryCharset = charset == null ? StandardCharsets.UTF_8 : charset;
-        final CharsetEncoder encoder = entryCharset.newEncoder();
+        final Charset effectiveCharset = checkEncodingCharset(charset);
+        final List<File> sources = validatedSources(sourceFiles, targetFile, effectiveCharset);
+        writeZipArchive(sources, targetFile, effectiveCharset, null);
+    }
 
-        // Validate all sources BEFORE opening the target: openFileOutputStream creates/truncates
-        // the target file, which would destroy an existing target when a source is invalid. A source
-        // that IS the target (same path or hard-link alias) is also rejected here - it would be
-        // truncated before being read (silent data loss).
-        final Set<String> entryNames = N.newHashSet(sourceFiles.size());
+    // Snapshot while checking. A live source collection may change once the output is created,
+    // even to include the output itself. Only the checked entries may be written.
+    private static List<File> validatedSources(final Collection<File> sourceFiles, final File targetFile, final Charset zipCharset) throws IOException {
+        final boolean zip = zipCharset != null;
+        final CharsetEncoder encoder = zip ? zipCharset.newEncoder() : null;
+        final Set<String> entryNames = zip ? N.newHashSet() : null;
+        final List<File> sources = new ArrayList<>();
 
-        for (final File sourceFile : sourceFiles) {
-            // C-674: named after the parameter the caller passed (C-645 shape); there is no parameter 'sourceFile' here.
-            if (sourceFile == null) {
+        for (final File file : sourceFiles) {
+            if (file == null) {
                 throw new IllegalArgumentException("'sourceFiles' cannot hold a null element");
             }
 
-            checkFileExists(sourceFile, true, cs.sourceFile);
+            checkFileExists(file, zip, cs.sourceFile);
+            requireCanonicalPathsNotEquals(file, targetFile);
 
-            requireCanonicalPathsNotEquals(sourceFile, targetFile);
-            // One walk per source: the duplicate-name check and the encodability check share it.
-            collectZipEntryNames(sourceFile, targetFile, entryNames, entryCharset, encoder);
-        }
-
-        // See zip(File, File, Charset): a directory created only to hold the target is not archived.
-        final Path createdForTarget = firstMissingAncestor(targetFile);
-
-        // See zip(File, File, Charset): the target stream is its own resource so a ZipOutputStream.close() that
-        // fails while writing the central directory still cannot leave the file handle open.
-        try (FileOutputStream fos = openFileOutputStream(targetFile);
-             ZipOutputStream zos = newZipOutputStream(fos, charset)) {
-            for (final File sourceFile : sourceFiles) {
-                zipFile(sourceFile, zos, targetFile, createdForTarget, charset, null);
+            if (zip) {
+                collectZipEntryNames(file, targetFile, entryNames, zipCharset, encoder);
             }
+
+            sources.add(file);
+        }
+
+        return sources;
+    }
+
+    // The archive's own newly created parent must be excluded from a source tree.
+    // Capture it before opening the output. Keep the raw stream as a separate
+    // resource because a failed ZIP central-directory write can skip its close.
+    private static void writeZipArchive(final List<File> sources, final File target, final Charset charset, final CharsetEncoder writePassEncoder)
+            throws IOException {
+        final Path createdForTarget = firstMissingAncestor(target);
+        final byte[] buffer = Objectory.createByteArrayBuffer();
+
+        try (FileOutputStream fos = openFileOutputStream(target);
+             ZipOutputStream zos = new ZipOutputStream(new BufferedOutputStream(fos), charset)) {
+            for (final File source : sources) {
+                if (source.isFile()) {
+                    putNextZipEntry(zos, zipTopLevelFileName(source), FileTime.fromMillis(source.lastModified()), source, charset);
+                    writeZipContent(openFileInputStream(source), zos, buffer);
+                    zos.closeEntry();
+                    continue;
+                }
+
+                walkZipSource(source, target, createdForTarget, (name, path, attrs) -> {
+                    if (writePassEncoder != null) {
+                        requireZipEntryNameNotTooLong(writePassEncoder, charset, name, source);
+                    }
+
+                    putNextZipEntry(zos, name, attrs.lastModifiedTime(), source, charset);
+                    // The walk already selected the files. An accepted Windows reparse file can
+                    // report isOther(), so checking isRegularFile() here would write an empty entry.
+                    if (!attrs.isDirectory()) {
+                        writeZipContent(Files.newInputStream(path), zos, buffer);
+                    }
+
+                    zos.closeEntry();
+                });
+            }
+        } finally {
+            Objectory.recycle(buffer);
         }
     }
 
-    /**
-     * Compresses the specified source file and writes the compressed data to the target file using the provided ZipOutputStream.
-     * This is a helper method used in the process of creating a ZIP file.
-     *
-     * @param sourceFile the file to be compressed. This must be a valid file.
-     * @param zos        the ZipOutputStream to which the compressed data will be written.
-     * @param targetFile the file to which the compressed data will be written. This must be a valid file.
-     * @param createdForTarget the directory the opening of {@code targetFile} created, left out of the archive, or {@code null}.
-     * @param charset    the entry-name charset ({@code null} for UTF-8), named when an entry name cannot be encoded.
-     * @param writePassEncoder optional encoder to validate entry-name encodability and byte length during a single-pass write, or {@code null}.
-     * @throws IOException if traversing {@code sourceFile} or writing its entries to {@code zos} fails, or an entry name
-     *         cannot be encoded in {@code charset} or exceeds the ZIP header limit (the message names the entry)
-     */
-    private static void zipFile(final File sourceFile, final ZipOutputStream zos, final File targetFile, final Path createdForTarget, final Charset charset,
-            final CharsetEncoder writePassEncoder) throws IOException {
-        if (sourceFile.isFile()) {
-            zipSingleFile(sourceFile, zos);
-        } else {
-            final Charset effectiveCharset = charset == null ? StandardCharsets.UTF_8 : charset;
-
-            walkZipSource(sourceFile, targetFile, createdForTarget, (entryName, dir, attrs) -> {
-                if (writePassEncoder != null) {
-                    requireZipEntryNameNotTooLong(writePassEncoder, effectiveCharset, entryName, sourceFile);
-                }
-
-                putNextZipEntry(zos, newZipEntry(entryName, attrs), sourceFile, charset);
-                zos.closeEntry();
-            }, (entryName, file, attrs) -> {
-                if (writePassEncoder != null) {
-                    requireZipEntryNameNotTooLong(writePassEncoder, effectiveCharset, entryName, sourceFile);
-                }
-
-                putNextZipEntry(zos, newZipEntry(entryName, attrs), sourceFile, charset);
-                Files.copy(file, zos);
-                zos.closeEntry();
-            });
+    // Reuse one buffer for the archive. Files.copy(path, zos) can allocate
+    // a new transfer buffer for every entry, including the smallest files.
+    private static void writeZipContent(final InputStream input, final ZipOutputStream zos, final byte[] buffer) throws IOException {
+        try (input) {
+            copyBlocks(input, BlockReader.BYTES, zos, OutputStream::write, buffer, buffer.length, Long.MAX_VALUE, true);
         }
     }
 
-    /**
-     * What {@link #walkZipSource(File, File, Path, ZipEntryVisitor, ZipEntryVisitor)} reports for each entry a directory
-     * source contributes to an archive.
-     */
     @FunctionalInterface
     private interface ZipEntryVisitor {
         /**
@@ -15877,12 +15574,11 @@ public final class IOUtil {
      * @param targetFile  the archive being written, which is excluded from its own contents.
      * @param createdForTarget a directory that did not exist before this call and was created only to hold
      *                    {@code targetFile}; its subtree is excluded like the archive itself. {@code null} for none.
-     * @param onDirectory called for every directory, the source itself first.
-     * @param onFile      called for every regular file, links to one included.
+     * @param visitor called for each directory and accepted file, including links to files and Windows reparse files.
      * @throws IOException if the walk or a visitor fails.
      */
-    private static void walkZipSource(final File sourceFile, final File targetFile, final Path createdForTarget, final ZipEntryVisitor onDirectory,
-            final ZipEntryVisitor onFile) throws IOException {
+    private static void walkZipSource(final File sourceFile, final File targetFile, final Path createdForTarget, final ZipEntryVisitor visitor)
+            throws IOException {
         final Path walkRoot = sourceFile.toPath().toRealPath();
         final File trimmedSource = withoutTrailingSelfReference(sourceFile);
         final String trimmedName = trimmedSource.getName();
@@ -15928,7 +15624,7 @@ public final class IOUtil {
                 // unzip(..), and most other extractors, reject. Its children are still named relative to it; only
                 // the nameless root itself is left out.
                 if (!entryName.isEmpty()) {
-                    onDirectory.visit(entryName + "/", directory, attrs);
+                    visitor.visit(entryName + "/", directory, attrs);
                 }
 
                 return FileVisitResult.CONTINUE;
@@ -15952,13 +15648,11 @@ public final class IOUtil {
                     } catch (final java.nio.file.FileSystemException e) {
                         return FileVisitResult.CONTINUE;
                     }
+                }
 
-                    if (!entryAttrs.isRegularFile()) {
-                        return FileVisitResult.CONTINUE;
-                    }
-                } else if (!attrs.isRegularFile()) {
-                    // A FIFO, socket or device node: an archive cannot hold one, and reading a FIFO blocks until a
-                    // writer appears - which used to hang zip for ever, after the target had been truncated.
+                // Apply the same rule to a file and a link's resolved target in both ZIP passes.
+                // Never open a FIFO, as the read could block indefinitely.
+                if (!isCopyableFile(file, entryAttrs, IS_OS_WINDOWS)) {
                     return FileVisitResult.CONTINUE;
                 }
 
@@ -15966,7 +15660,7 @@ public final class IOUtil {
                     return FileVisitResult.CONTINUE;
                 }
 
-                onFile.visit(zipEntryName(walkRoot, rootName, file), file, entryAttrs);
+                visitor.visit(zipEntryName(walkRoot, rootName, file), file, entryAttrs);
 
                 return FileVisitResult.CONTINUE;
             }
@@ -15981,7 +15675,9 @@ public final class IOUtil {
                 try {
                     attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                 } catch (final IOException e) {
-                    exc.addSuppressed(e);
+                    if (e != exc) {
+                        exc.addSuppressed(e);
+                    }
                     throw exc;
                 }
 
@@ -16010,48 +15706,6 @@ public final class IOUtil {
         }
 
         return relative.isEmpty() ? rootName : rootName + "/" + relative;
-    }
-
-    /**
-     * Compresses a single regular file and writes the compressed data to the target file using the provided ZipOutputStream.
-     * This is a helper method used in the process of creating a ZIP file; directory sources are
-     * handled by the {@code Files.walkFileTree} branch of the caller.
-     *
-     * @param file the file to be compressed. This must be a valid file.
-     * @param zos  the ZipOutputStream to which the compressed data will be written.
-     * @throws IOException if reading {@code file} or writing its ZIP entry to {@code zos} fails.
-     */
-    private static void zipSingleFile(final File file, final ZipOutputStream zos) throws IOException {
-        // No "is this the archive itself?" check here: every public zip(..) entry point already rejects a source
-        // that resolves to the target via requireCanonicalPathsNotEquals, so the old guard could never fire - and
-        // had it fired it would have silently dropped a file from the archive instead of reporting anything. The
-        // archive-inside-the-source-directory case is handled by isArchiveTarget during the directory walk.
-        final String relativeFileName = zipTopLevelFileName(file);
-
-        final ZipEntry ze = new ZipEntry(relativeFileName);
-        // Deliberately no ze.setSize(file.length()): the size is only required for STORED entries, and declaring it
-        // for a DEFLATED entry makes ZipOutputStream verify the byte count, so a file that changes size while it is
-        // being zipped fails with "invalid entry size" instead of simply archiving whatever was there.
-        ze.setLastModifiedTime(FileTime.fromMillis(file.lastModified()));
-        zos.putNextEntry(ze);
-
-        // Allocate the buffer before opening the stream (and open the stream inside the try), so a
-        // failure in either step cannot leak the other resource - same ordering as split()/merge().
-        final byte[] buf = Objectory.createByteArrayBuffer();
-
-        try (InputStream is = openFileInputStream(file)) {
-            int count = 0;
-
-            while (EOF != (count = read(is, buf, 0, buf.length))) {
-                if (count == 0) {
-                    break;
-                }
-
-                zos.write(buf, 0, count);
-            }
-        } finally {
-            Objectory.recycle(buf);
-        }
     }
 
     /**
@@ -16087,7 +15741,7 @@ public final class IOUtil {
         try {
             Files.setLastModifiedTime(path, time);
         } catch (final IOException e) {
-            logger.warn(e, "Failed to restore the last-modified time of the extracted entry: {}", path);
+            Logging.LOGGER.warn(e, "Failed to restore the last-modified time of the extracted entry: {}", path);
         }
     }
 
@@ -16107,59 +15761,25 @@ public final class IOUtil {
         }
     }
 
-    /**
-     * Builds a ZIP entry carrying the source's last-modified time.
-     *
-     * <p>Without the explicit stamp {@link ZipOutputStream} dates the entry "now", so an archive built from a
-     * directory used to lose every timestamp while an archive built from a single file kept them - the same
-     * public {@code zip(..)} call answering differently depending on the kind of source it was given.
-     *
-     * <p>{@link ZipEntry#setLastModifiedTime(FileTime)} rather than {@link ZipEntry#setTime(long)}: the latter
-     * records only the MS-DOS timestamp, whose resolution is two seconds, so half of all whole-second times
-     * would come back off by one second.
-     *
-     * @param entryName the ZIP entry name.
-     * @param attrs     the source's attributes, already read by the file-tree walk.
-     * @return the entry, stamped with {@code attrs.lastModifiedTime()}.
-     */
-    private static ZipEntry newZipEntry(final String entryName, final BasicFileAttributes attrs) {
-        final ZipEntry entry = new ZipEntry(entryName);
-        entry.setLastModifiedTime(attrs.lastModifiedTime());
-
-        return entry;
+    // The single-source preflight checks encoding only. Multiple sources must
+    // also reject duplicate paths before opening an existing destination.
+    private static void collectZipEntryNames(final File sourceFile, final File targetFile, final Set<String> names, final Charset charset,
+            final CharsetEncoder encoder) throws IOException {
+        if (sourceFile.isFile()) {
+            checkZipEntryName(zipTopLevelFileName(sourceFile), sourceFile, names, charset, encoder);
+        } else {
+            walkZipSource(sourceFile, targetFile, null, (name, path, attrs) -> checkZipEntryName(name, sourceFile, names, charset, encoder));
+        }
     }
 
-    /**
-     * @throws UnsupportedOperationException if {@code charset} cannot create an encoder
-     * @throws IOException if walking the source fails or an entry name cannot be encoded in {@code charset}
-     * @throws IllegalArgumentException if a source entry duplicates a name already recorded in {@code names}, ignoring a trailing directory slash
-     */
-    private static void collectZipEntryNames(final File sourceFile, final File targetFile, final Set<String> names, final Charset charset,
-            final CharsetEncoder encoder) throws UnsupportedOperationException, IOException, IllegalArgumentException {
-        if (sourceFile.isFile()) {
-            // No "is this the archive itself?" check: the caller has already rejected that case with
-            // requireCanonicalPathsNotEquals, and skipping here would have to be mirrored in zipSingleFile to
-            // stay consistent. Directory sources still need isArchiveTarget below, where the archive can
-            // legitimately sit inside the tree being zipped.
-            final String entryName = zipTopLevelFileName(sourceFile);
-            requireZipEntryNameEncodable(encoder, charset, entryName, sourceFile);
-            addZipEntryName(names, entryName, sourceFile);
+    private static void checkZipEntryName(final String name, final File sourceFile, final Set<String> names, final Charset charset,
+            final CharsetEncoder encoder) throws IOException {
+        requireZipEntryNameEncodable(encoder, charset, name, sourceFile);
+
+        if (names == null) {
             return;
         }
 
-        // The same walk the writing pass uses, so a name this pass accepts is exactly a name that pass will write.
-        final ZipEntryVisitor record = (entryName, path, attrs) -> {
-            requireZipEntryNameEncodable(encoder, charset, entryName, sourceFile);
-            addZipEntryName(names, entryName, sourceFile);
-        };
-
-        walkZipSource(sourceFile, targetFile, null, record, record);
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code name}, ignoring a trailing directory slash, is already recorded in {@code names}
-     */
-    private static void addZipEntryName(final Set<String> names, final String name, final File sourceFile) throws IllegalArgumentException {
         // Compared without the directory marker: a regular file "x" and a directory "x" from two sources produce
         // the entries "x" and "x/", which are distinct strings but the same path once extracted. Letting both in
         // wrote an archive that unzip(..) - or any extractor - cannot unpack, since the second entry lands on the
@@ -16406,11 +16026,12 @@ public final class IOUtil {
      * rejected while its entries are read may leave the created {@code targetDir}, and any entries already
      * extracted.
      *
-     * <p><b>Note:</b> extraction is guarded against path traversal (entry names that are absolute or that would
-     * resolve outside {@code targetDir} are rejected, as is an entry that would overwrite the source archive), but it
-     * is <i>not</i> bounded: there is no limit on the entry count or on the expansion ratio, so a hostile archive can
-     * still fill the target volume. Only extract archives you trust, or check {@code ZipEntry.getSize()} yourself
-     * first via {@link ZipFile}.
+     * <p>The uncompressed size and CRC-32 checksum of each file are checked at end of input.
+     * A mismatch throws {@link ZipException} and may leave some or all of the file on disk.</p>
+     *
+     * <p>Absolute names, paths outside {@code targetDir} and entries that would overwrite
+     * the source archive are rejected. Extract only trusted archives. This method imposes
+     * no limit on the number of entries or total expanded size.</p>
      *
      * <p><b>Entry names:</b> both {@code '/'} and a backslash are separators on <i>every</i> platform, so an entry
      * {@code "a\b.txt"} is extracted as {@code a/b.txt} even on a Unix host, where a backslash is a legal file-name
@@ -16458,11 +16079,8 @@ public final class IOUtil {
      * Unzips the specified source ZIP file to the target directory, decoding the entry names with the given
      * charset.
      *
-     * <p>Everything {@link #unzip(File, File)} documents applies here as well - existing files are overwritten,
-     * each entry's recorded last-modified time is restored, a backslash in an entry name is a separator on every
-     * platform, entries differing only in case collapse on a case-insensitive filesystem, and extraction is guarded
-     * against path traversal but is not bounded in size or entry count. The charset only selects how entry <i>names</i> are decoded, which
-     * matters for an archive written by a tool that does not use UTF-8 names.
+     * <p>See {@link #unzip(File, File)} for replacement of existing files, entry naming, timestamps,
+     * checksum and size checks, and extraction limits. This overload selects the charset for entry names.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -16512,11 +16130,8 @@ public final class IOUtil {
             // just be overwritten by the next file to land inside it.
             final List<Pair<Path, FileTime>> directoryTimes = new ArrayList<>();
 
-            // Taken immediately above the try whose finally recycles it, as split()/merge()/zipSingleFile() do:
-            // every statement above here can throw, and a buffer that is never handed back costs the pool one
-            // entry - pooling efficiency only, nothing external is held.
+            // Borrow the buffer only after setup, immediately before its cleanup block.
             final byte[] buf = Objectory.createByteArrayBuffer();
-            final int bufLength = buf.length;
 
             try {
                 final Enumeration<? extends ZipEntry> entryEnum = zip.entries();
@@ -16566,10 +16181,7 @@ public final class IOUtil {
                         throw new IOException("Zip entry would overwrite the source archive: " + entryName);
                     }
 
-                    // C-630: decided from the raw name, not ZipEntry.isDirectory(), which only knows '/'. A
-                    // backslash-terminated directory entry ("d\\") - the separator this method accepts everywhere
-                    // else - was extracted as an empty FILE called d, or refused as naming an existing directory.
-                    if (entryName.endsWith("/") || entryName.endsWith("\\")) {
+                    if (isZipDirectory(entryName)) {
                         // A directory entry naming the target directory itself ("./", "sub/../", as "zip -r" of "."
                         // writes) has nothing to create - and its recorded time must not be applied to the CALLER's
                         // directory, which is not content of the archive.
@@ -16630,19 +16242,9 @@ public final class IOUtil {
                         }
                     }
 
-                    try (InputStream is = zip.getInputStream(ze);
+                    try (InputStream is = new CountingInputStream(zip.getInputStream(ze), ze);
                          OutputStream os = openFileOutputStream(newFile)) {
-                        int count = 0;
-
-                        while (EOF != (count = read(is, buf, 0, bufLength))) {
-                            if (count == 0) {
-                                break;
-                            }
-
-                            os.write(buf, 0, count);
-                        }
-
-                        os.flush();
+                        copyBlocks(is, BlockReader.BYTES, os, OutputStream::write, buf, buf.length, Long.MAX_VALUE, false);
                     }
 
                     // Restored after the stream is closed: writing the content is what sets the file's time, so
@@ -16706,7 +16308,8 @@ public final class IOUtil {
      *         if a part path aliases the source file,
      *         or if a part path is an existing directory (reported when that part is reached, after the earlier parts were written).
      * @throws FileNotFoundException if the source file does not exist or is not readable.
-     * @throws IOException if resolving the source path or creating, opening, writing, flushing, or closing a part file fails.
+     * @throws IOException if the source length changes, a source or part path cannot be resolved,
+     *         or reading the source or writing or closing a part fails.
      * @see #split(File, int, File)
      * @see #splitBySize(File, long)
      * @see #splitBySize(File, long, File)
@@ -16717,7 +16320,7 @@ public final class IOUtil {
         N.checkArgPositive(countOfParts, cs.countOfParts);
         checkFileExists(file);
 
-        split(file, countOfParts, file.getAbsoluteFile().getParentFile());
+        splitBytes(file, file.getAbsoluteFile().getParentFile(), countOfParts, 0);
     }
 
     /**
@@ -16769,7 +16372,8 @@ public final class IOUtil {
      *         {@code destinationDirectory} is {@code null} or is an existing file, or if a part path aliases the source file,
      *         or if a part path is an existing directory (reported when that part is reached, after the earlier parts were written).
      * @throws FileNotFoundException if the source file does not exist or is not readable.
-     * @throws IOException if resolving source or part paths, creating the destination directory, reading the source, or writing or closing a part fails.
+     * @throws IOException if the source length changes, a source or part path cannot be resolved,
+     *         or creating the destination directory, reading the source or writing or closing a part fails.
      * @see #split(File, int)
      * @see #splitBySize(File, long)
      * @see #splitBySize(File, long, File)
@@ -16782,60 +16386,7 @@ public final class IOUtil {
         // existence, as the copy family reports it.
         checkDestDirectory(destinationDirectory);
         checkFileExists(file);
-        // Every other argument is validated above, and createDestDirectory validates before it creates,
-        // so a rejected call leaves no new directory behind.
-        createDestDirectory(destinationDirectory);
-
-        final long fileLen = file.length();
-
-        if (fileLen == 0) {
-            // One empty part, under the suffix width a non-empty split into countOfParts would use, so the name
-            // sorts alongside such parts; an existing file under that name is truncated, as documented.
-            final File part = new File(destinationDirectory.getAbsolutePath() + IOUtil.DIR_SEPARATOR + file.getName() + "_"
-                    + Strings.padStart("1", partSuffixLength(countOfParts), '0'));
-            requireCanonicalPathsNotEquals(file, part);
-            openFileOutputStream(part).close();
-            return;
-        }
-
-        final long baseSizeOfPart = fileLen / countOfParts;
-        final long remainder = fileLen % countOfParts;
-        final String fileName = file.getName();
-        final int suffixLen = partSuffixLength(countOfParts);
-        final byte[] buf = Objectory.createByteArrayBuffer();
-
-        try (InputStream input = openFileInputStream(file)) {
-            for (int i = 0; i < countOfParts; i++) {
-                final String subFileName = destinationDirectory.getAbsolutePath() + IOUtil.DIR_SEPARATOR + fileName + "_"
-                        + Strings.padStart(N.stringOf(i + 1), suffixLen, '0');
-                long partLength = baseSizeOfPart + (i < remainder ? 1 : 0);
-
-                int count = 0;
-
-                final File part = new File(subFileName);
-                requireCanonicalPathsNotEquals(file, part);
-
-                try (OutputStream output = openFileOutputStream(part)) {
-                    while (partLength > 0 && EOF != (count = read(input, buf, 0, (int) Math.min(buf.length, partLength)))) {
-                        if (count == 0) {
-                            break;
-                        }
-
-                        output.write(buf, 0, count);
-
-                        partLength = partLength - count;
-                    }
-
-                    if (partLength != 0) {
-                        throw new IOException("Source file ended before split part " + (i + 1) + " was complete: " + describe(file));
-                    }
-
-                    output.flush();
-                }
-            }
-        } finally {
-            Objectory.recycle(buf);
-        }
+        splitBytes(file, destinationDirectory, countOfParts, 0);
     }
 
     /**
@@ -16882,7 +16433,8 @@ public final class IOUtil {
      *         if a part path aliases the source file,
      *         or if a part path is an existing directory (reported when that part is reached, after the earlier parts were written).
      * @throws FileNotFoundException if {@code file} does not exist or is not readable.
-     * @throws IOException if resolving the source path or creating, opening, writing, flushing, or closing a part file fails.
+     * @throws IOException if the source length changes, a source or part path cannot be resolved,
+     *         or reading the source or writing or closing a part fails.
      * @see #splitBySize(File, long, File)
      * @see #split(File, int, File)
      * @see #split(File, int)
@@ -16893,7 +16445,7 @@ public final class IOUtil {
         N.checkArgPositive(sizeOfPart, cs.sizeOfPart);
         checkFileExists(file);
 
-        splitBySize(file, sizeOfPart, file.getAbsoluteFile().getParentFile());
+        splitBytes(file, file.getAbsoluteFile().getParentFile(), 0, sizeOfPart);
     }
 
     /**
@@ -16941,71 +16493,63 @@ public final class IOUtil {
      *         {@code destinationDirectory} is {@code null} or is an existing file, or if a part path aliases the source file,
      *         or if a part path is an existing directory (reported when that part is reached, after the earlier parts were written).
      * @throws FileNotFoundException if {@code file} does not exist or is not readable.
-     * @throws IOException if resolving source or part paths, creating the destination directory, reading the source, or writing or closing a part fails.
+     * @throws IOException if the source length changes, a source or part path cannot be resolved,
+     *         or creating the destination directory, reading the source or writing or closing a part fails.
      * @see #splitBySize(File, long)
      * @see #split(File, int, File)
      * @see #split(File, int)
      * @see #splitByLine(File, int, File)
      */
     public static void splitBySize(final File file, final long sizeOfPart, final File destinationDirectory) throws IllegalArgumentException, IOException {
-        // Reject a null source as a bad argument, matching split(File, int, File) and splitBySize(File, long);
-        // without this, checkFileExists(null) would report it as a missing file instead.
         N.checkArgNotNull(file, cs.file);
-        // The size is validated before the file is looked at, so split(..) and splitBySize(..) report the same
-        // exception for the same bad input (IllegalArgumentException for a non-positive size or count, whether or
-        // not the file exists), as the class contract promises for the pair.
         N.checkArgPositive(sizeOfPart, cs.sizeOfPart);
-        // C-632: the null/wrong-kind destination is reported before the source's existence, as in split(..).
         checkDestDirectory(destinationDirectory);
         checkFileExists(file);
+        splitBytes(file, destinationDirectory, 0, sizeOfPart);
+    }
 
-        // Every other argument is validated first, and createDestDirectory validates before it creates,
-        // so a rejected call leaves no new directory behind.
-        createDestDirectory(destinationDirectory);
+    // Exactly one of requestedCount and requestedSize is positive. A count
+    // distributes the remainder over the first parts. A size leaves it for the last.
+    private static void splitBytes(final File source, final File directory, final int requestedCount, final long requestedSize) throws IOException {
+        createDestDirectory(directory);
 
-        final long fileLength = file.length();
-        final long numOfParts = Math.max(1L, (fileLength % sizeOfPart) == 0 ? (fileLength / sizeOfPart) : (fileLength / sizeOfPart) + 1);
+        final long length = source.length();
+        final boolean byCount = requestedCount > 0;
+        final long partCount = length == 0 ? 1 : byCount ? requestedCount : (length - 1) / requestedSize + 1;
+        final long partSize = byCount ? length / requestedCount : requestedSize;
+        final long extra = byCount ? length % requestedCount : 0;
+        // Even the single empty part uses the requested numbering width.
+        final int width = partSuffixLength(byCount ? requestedCount : partCount);
+        final String prefix = source.getName() + "_";
+        final byte[] buffer = Objectory.createByteArrayBuffer();
 
-        final String fileName = file.getName();
-        final int suffixLen = partSuffixLength(numOfParts);
-        long fileSerNum = 1;
+        try (FileInputStream input = openFileInputStream(source)) {
+            // A stale path length could silently discard a suffix or truncate an
+            // existing part. Check the open handle before touching any output.
+            if (input.getChannel().size() != length) {
+                throw new IOException("Source file changed before splitting: " + describe(source));
+            }
 
-        final byte[] buf = Objectory.createByteArrayBuffer();
+            long remaining = length;
+            for (long i = 0; i < partCount; i++) {
+                final File part = new File(directory, prefix + Strings.padStart(N.stringOf(i + 1), width, '0'));
+                requireCanonicalPathsNotEquals(source, part);
 
-        try (InputStream input = openFileInputStream(file)) {
-            for (long i = 0; i < numOfParts; i++) {
-                final String subFileName = destinationDirectory.getAbsolutePath() + IOUtil.DIR_SEPARATOR + fileName + "_"
-                        + Strings.padStart(N.stringOf(fileSerNum++), suffixLen, '0');
-                // The last part receives whatever remains — 0 for an empty source file, which still
-                // produces its single documented empty part instead of a spurious truncation error.
-                final long partStart = i * sizeOfPart;
-                long partLength = (i == numOfParts - 1) ? (fileLength - partStart) : sizeOfPart;
-
-                int count = 0;
-
-                final File part = new File(subFileName);
-                requireCanonicalPathsNotEquals(file, part);
-
+                final long size = Math.min(remaining, partSize + (i < extra ? 1 : 0));
                 try (OutputStream output = openFileOutputStream(part)) {
-                    while (partLength > 0 && EOF != (count = read(input, buf, 0, (int) Math.min(buf.length, partLength)))) {
-                        if (count == 0) {
-                            break;
-                        }
-
-                        output.write(buf, 0, count);
-
-                        partLength = partLength - count;
+                    if (copyBlocks(input, BlockReader.BYTES, output, OutputStream::write, buffer, buffer.length, size, false) != size) {
+                        throw new IOException("Source file ended before split part " + (i + 1) + " was complete: " + describe(source));
                     }
-
-                    if (partLength != 0) {
-                        throw new IOException("Source file ended before split part " + (i + 1) + " was complete: " + describe(file));
-                    }
-
-                    output.flush();
                 }
+
+                remaining -= size;
+            }
+
+            if (input.read() != EOF) {
+                throw new IOException("Source file grew while splitting: " + describe(source));
             }
         } finally {
-            Objectory.recycle(buf);
+            Objectory.recycle(buffer);
         }
     }
 
@@ -17020,21 +16564,6 @@ public final class IOUtil {
      */
     private static int partSuffixLength(final long totalParts) {
         return Math.max(4, String.valueOf(totalParts).length());
-    }
-
-    /**
-     * Finishes one {@code splitByLine} part: closes the writer - which flushes it first, preserving the flush
-     * failure and suppressing any close failure - and returns it to the pool either way.
-     *
-     * @param partWriter the writer for the part that has just been filled.
-     * @throws IOException if the part could not be flushed or closed.
-     */
-    private static void closeSplitPart(final BufferedWriter partWriter) throws IOException {
-        try {
-            partWriter.close();
-        } finally {
-            Objectory.recycle(partWriter);
-        }
     }
 
     /**
@@ -17117,7 +16646,7 @@ public final class IOUtil {
      *
      * <p>Size distribution:</p>
      * <ul>
-     *   <li>Lines are never split, so parts are equal in <i>line count</i>, not in bytes.</li>
+     *   <li>Part sizes are based on line counts. A long line is copied in chunks to a single part.</li>
      *   <li>The lines-per-part figure comes from a line-count estimate that <b>samples</b> a plain or
      *       {@code .zip} source - so those parts are only approximately equal - but counts a {@code .gz} source
      *       <b>exactly</b>, because a compressed stream cannot be sampled meaningfully.</li>
@@ -17133,10 +16662,6 @@ public final class IOUtil {
      * <i>first non-directory entry</i> alone, exactly as the {@code read*} family reads one. The parts are not
      * byte-preserving in any case: every one is terminated with {@code '\n'} regardless of the line separators
      * in the source, so merging the parts does not reproduce the original byte for byte.
-     *
-     * <p>Part sizes come from a sampled line-count estimate, except for a {@code .gz} source, which is counted
-     * exactly: a compressed stream cannot be sampled meaningfully, because the decompressor pulls in almost the
-     * whole file before the sample has yielded its lines.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17211,68 +16736,52 @@ public final class IOUtil {
         final String prefix = index > 0 ? baseName.substring(0, index) : baseName;
         final String postfix = index > 0 ? baseName.substring(index) : "";
 
-        // Opened like the read* family: a ".gz"/".zip" source is decompressed, because this method produces TEXT
-        // parts. Splitting the raw bytes of an archive by line would emit mangled binary, and unlike
-        // split/splitBySize the parts are not byte-preserving anyway (line separators are normalized below), so
-        // there is nothing to be gained by reading literally.
         withOpenedFile(file, is -> {
-            // Decode with the caller's charset. Neither the decoder nor the pooled BufferedReader is closed
-            // here: Objectory.recycle(..) does not close the underlying source, and withOpenedFile(..) already
-            // closes the stream the whole chain sits on.
-            final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(is, partCharset));
-            BufferedWriter bw = null;
-            int serNum = 1;
-            long lineCounter = 0;
-
+            final com.landawn.abacus.util.BufferedReader reader = splitReader(is, partCharset);
             try {
-                for (String line = br.readLine(); line != null; line = br.readLine()) {
-                    if (bw == null) {
-                        final String subFileName = destinationDirectory.getAbsolutePath() + IOUtil.DIR_SEPARATOR + prefix + "_"
-                                + Strings.padStart(N.stringOf(serNum++), suffixLen, '0') + postfix;
-                        final File part = new File(subFileName);
-                        requireCanonicalPathsNotEquals(file, part);
-                        bw = Objectory.createBufferedWriter(openFileWriter(part, partCharset));
+                for (long partNumber = 1; partNumber <= numOfParts && reader.hasNextLine(); partNumber++) {
+                    final File part = new File(destinationDirectory, prefix + "_" + Strings.padStart(N.stringOf(partNumber), suffixLen, '0') + postfix);
+                    requireCanonicalPathsNotEquals(file, part);
+
+                    // The estimate may be low. All surplus lines belong in the final part.
+                    final long limit = partNumber == numOfParts ? Long.MAX_VALUE : lineNumOfPart;
+                    if (!writeLinePart(reader, part, partCharset, limit)) {
+                        break;
                     }
-
-                    bw.write(line);
-                    bw.write(IOUtil.LINE_SEPARATOR_UNIX);
-                    lineCounter++;
-
-                    // Roll over to a new part only while one is still owed. The line count that sized the parts
-                    // is an ESTIMATE, so without this cap an under-estimate would keep opening files past
-                    // numOfParts - overflowing the name width computed above and breaking the sort order.
-                    // Surplus lines go into the final part instead.
-                    if ((lineCounter % lineNumOfPart) == 0 && serNum <= numOfParts) {
-                        final BufferedWriter finished = bw;
-                        bw = null;
-                        closeSplitPart(finished);
-                    }
-                }
-
-                if (bw != null) {
-                    // Cleared BEFORE closing, which is what makes the cleanup below unambiguous: on the success
-                    // path bw is null by the time finally runs, so a non-null bw there means the loop threw.
-                    // Closing the last part is part of writing it - a failure flushing it is the operation's
-                    // real failure and must propagate as the checked IOException this method declares.
-                    final BufferedWriter last = bw;
-                    bw = null;
-                    closeSplitPart(last);
                 }
             } finally {
-                if (bw != null) {
-                    // Reached only when something above threw. Close QUIETLY: a secondary failure releasing a
-                    // half-written part must not replace the real cause, and must not escape a method whose
-                    // signature promises IOException as the unchecked exception IOUtil.close(..) would raise -
-                    // both of which is what calling close(bw) from here used to do.
-                    closeQuietly(bw);
-                    Objectory.recycle(bw);
-                }
-
-                Objectory.recycle(br);
+                Objectory.recycle(reader);
             }
 
-            return (Void) null;
+            return null;
         });
+    }
+
+    private static com.landawn.abacus.util.BufferedReader splitReader(final InputStream input, final Charset charset) {
+        // An InputStreamReader always needs a pooled wrapper, so the fast line operations are available.
+        return (com.landawn.abacus.util.BufferedReader) Objectory.createBufferedReader(newInputStreamReader(input, charset));
+    }
+
+    // Return false when EOF ended the part early. Close only the owned file
+    // writer and release the pooled wrapper without retrying a failed write.
+    private static boolean writeLinePart(final com.landawn.abacus.util.BufferedReader reader, final File part, final Charset charset, final long limit)
+            throws IOException {
+        try (FileWriter fileWriter = openValidatedFileWriter(part, charset, false)) {
+            final com.landawn.abacus.util.BufferedWriter writer = (com.landawn.abacus.util.BufferedWriter) Objectory.createBufferedWriter(fileWriter);
+
+            try {
+                long lines = 0;
+                while (lines < limit && reader.copyLineTo(writer)) {
+                    writer.write('\n');
+                    lines++;
+                }
+
+                writer.flushBufferToWriter();
+                return lines == limit;
+            } finally {
+                Objectory.recycleWithoutFlush(writer);
+            }
+        }
     }
 
     /**
@@ -17306,7 +16815,7 @@ public final class IOUtil {
             return in;
         }
 
-        sampleScale.counter = new CountingInputStream(in);
+        sampleScale.counter = in instanceof CountingInputStream counter ? counter : new CountingInputStream(in, null);
         sampleScale.total = total;
 
         return sampleScale.counter;
@@ -17321,19 +16830,33 @@ public final class IOUtil {
     }
 
     /**
-     * Counts the bytes read from the stream it wraps.
-     *
-     * <p>Used to measure how much of a source a line sample consumed. That is strictly better than re-encoding
-     * each sampled line and adding one byte for the separator: it counts the real terminators (a CRLF is two
-     * bytes, not one), counts any byte-order mark, and costs nothing per line.
+     * Counts bytes for line sampling, and verifies a ZIP entry's size and checksum at EOF.
+     * A ZIP sample can reuse the same counter without buffering the whole entry.
      */
     private static final class CountingInputStream extends InputStream {
         private final InputStream in;
-
+        private final ZipEntry entry;
+        private final CRC32 crc;
         private long count;
 
-        CountingInputStream(final InputStream in) {
+        CountingInputStream(final InputStream in, final ZipEntry entry) {
             this.in = in;
+            this.entry = entry;
+            crc = entry == null ? null : new CRC32();
+        }
+
+        private void verifyEntry() throws ZipException {
+            // ZipFile streams can inflate successfully even when their central-directory
+            // size or CRC is wrong. Check on EOF so a prefix read need not drain the rest.
+            if (entry != null) {
+                if (entry.getSize() >= 0 && count != entry.getSize()) {
+                    throw new ZipException("Incorrect size for ZIP entry '" + entry.getName() + "': expected " + entry.getSize() + ", read " + count);
+                }
+
+                if (entry.getCrc() >= 0 && crc.getValue() != entry.getCrc()) {
+                    throw new ZipException("Incorrect CRC-32 for ZIP entry '" + entry.getName() + "'");
+                }
+            }
         }
 
         long count() {
@@ -17344,8 +16867,13 @@ public final class IOUtil {
         public int read() throws IOException {
             final int b = in.read();
 
-            if (b != EOF) {
+            if (b == EOF) {
+                verifyEntry();
+            } else {
                 count++;
+                if (crc != null) {
+                    crc.update(b);
+                }
             }
 
             return b;
@@ -17355,8 +16883,13 @@ public final class IOUtil {
         public int read(final byte[] b, final int offset, final int length) throws IOException {
             final int n = in.read(b, offset, length);
 
-            if (n != EOF) {
+            if (n == EOF) {
+                verifyEntry();
+            } else {
                 count += n;
+                if (crc != null) {
+                    crc.update(b, offset, n);
+                }
             }
 
             return n;
@@ -17364,6 +16897,10 @@ public final class IOUtil {
 
         @Override
         public long skip(final long n) throws IOException {
+            if (crc != null) {
+                return super.skip(n); // Include skipped bytes in the checksum.
+            }
+
             final long skipped = in.skip(n);
             count += skipped;
 
@@ -17444,24 +16981,16 @@ public final class IOUtil {
         try (final ZipFile zipFile = zipHolder.value(); // NOSONAR - closed here, not used in the body
              final InputStream in = opened) {
             // Decode with the caller's charset: sampling as UTF-8 would mis-split lines for any other encoding.
-            final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(in, charset));
+            final com.landawn.abacus.util.BufferedReader br = splitReader(in, charset);
 
             try {
                 long cnt = 0;
-                boolean reachedEnd = false;
-
                 while (exact || cnt < byReadingLineNum || (scale.counter != null && scale.counter.count() < MIN_LINE_SAMPLE_BYTES)) {
-                    if (br.readLine() == null) {
-                        reachedEnd = true;
-                        break;
+                    if (!br.skipLine()) {
+                        return cnt;
                     }
 
                     cnt++;
-                }
-
-                if (reachedEnd) {
-                    // Either the whole source fit in the sample, or it was counted in full: exact, not an estimate.
-                    return cnt;
                 }
 
                 final long consumed = scale.counter == null ? 0 : scale.counter.count();
@@ -17596,59 +17125,29 @@ public final class IOUtil {
      */
     public static long merge(final Collection<File> sourceFiles, final byte[] delimiter, final File destinationFile)
             throws IllegalArgumentException, IOException {
-        // A null collection is a programming error, not "merge nothing": without this check the loop below
-        // would throw NullPointerException instead of the documented IllegalArgumentException.
         N.checkArgNotNull(sourceFiles, cs.sourceFiles);
         N.checkArgNotNull(destinationFile, cs.destinationFile);
-        // C-672: a wrong-kind destination is reported before the sources are looked at, as zip(..) reports it.
         requireFileTargetNotDirectory(destinationFile);
-
+        final List<File> sources = validatedSources(sourceFiles, destinationFile, null);
         final byte[] buf = Objectory.createByteArrayBuffer();
 
         long totalCount = 0;
 
-        try {
-            // Validate all sources BEFORE opening the destination: openFileOutputStream creates/truncates
-            // the destination file, which would destroy an existing destination when a source is invalid.
-            // A source that IS the destination is also rejected here - it would be truncated before being
-            // read (silent data loss), or read back the freshly merged bytes instead of its old content.
-            for (final File file : sourceFiles) {
-                // C-674: a null element is named after the parameter the caller passed (C-645 shape).
-                if (file == null) {
-                    throw new IllegalArgumentException("'sourceFiles' cannot hold a null element");
+        try (OutputStream output = openFileOutputStream(destinationFile)) {
+            int idx = 0;
+
+            for (final File file : sources) {
+                if (idx++ > 0 && N.notEmpty(delimiter)) {
+                    output.write(delimiter);
+                    totalCount += delimiter.length;
                 }
 
-                // Named as zip(Collection, ..) names an element: this method has no parameter called 'file'.
-                checkFileExists(file, cs.sourceFile);
-
-                requireCanonicalPathsNotEquals(file, destinationFile);
-            }
-
-            try (OutputStream output = openFileOutputStream(destinationFile)) {
-                int idx = 0;
-
-                for (final File file : sourceFiles) {
-                    if (idx++ > 0 && N.notEmpty(delimiter)) {
-                        output.write(delimiter);
-                        totalCount += delimiter.length;
-                    }
-
-                    try (InputStream input = openFileInputStream(file)) {
-                        int count = 0;
-                        while (EOF != (count = read(input, buf, 0, buf.length))) {
-                            if (count == 0) {
-                                break;
-                            }
-
-                            output.write(buf, 0, count);
-
-                            totalCount += count;
-                        }
-                    }
+                try (InputStream input = openFileInputStream(file)) {
+                    totalCount += copyBlocks(input, BlockReader.BYTES, output, OutputStream::write, buf, buf.length, Long.MAX_VALUE, false);
                 }
-
-                output.flush();
             }
+
+            output.flush();
         } finally {
             Objectory.recycle(buf);
         }
@@ -17705,7 +17204,7 @@ public final class IOUtil {
      *
      * @param parentPath       the parent directory from which to list entries. If it is {@code null} or does not exist, an empty list is
      *                         returned; if it exists but is not a directory, that is a bad argument and is rejected.
-     * @param recursively      a boolean indicating whether to list files in all subdirectories. Symbolic links to directories are never descended into.
+     * @param recursively      a boolean indicating whether to list files in all subdirectories. Nested directory links are skipped during descent.
      * @param excludeDirectory a boolean indicating whether to exclude directories from the list.
      * @return a new, modifiable list of the matching entries under the parent directory.
      * @throws IllegalArgumentException if {@code parentPath} exists but is not a directory.
@@ -17715,12 +17214,12 @@ public final class IOUtil {
      * @see Fn#isDirectory()
      */
     public static List<File> listFiles(final File parentPath, final boolean recursively, final boolean excludeDirectory) throws IllegalArgumentException {
-        return listFiles(parentPath, recursively, excludeDirectory ? directories_excluded_filter : all_files_filter);
+        return listFiles(parentPath, recursively, excludeDirectory ? FileFilters.NON_DIRECTORIES : FileFilters.ALL);
     }
 
     /**
      * Lists all files in the specified parent directory.
-     * If the {@code recursively} parameter is set to {@code true}, it will list files in all subdirectories as well.
+     * Entries are visited in depth-first order. The filter is applied before descending into each subdirectory.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17734,7 +17233,7 @@ public final class IOUtil {
      *
      * @param <E>         the type of the exception that may be thrown by the filter.
      * @param parentPath  the parent directory where the listing will start. If it is {@code null} or does not exist, an empty list is returned.
-     * @param recursively if {@code true}, files in all subdirectories of the parent directory will be listed. Symbolic links to directories are never descended into.
+     * @param recursively if {@code true}, files in all subdirectories of the parent directory will be listed. Nested directory links are skipped during descent.
      * @param filter      a BiPredicate that takes the parent directory and a file as arguments and returns a boolean. If the predicate returns {@code true}, the file is listed; if it returns {@code false}, the file is not listed. A rejected subdirectory is still descended into when {@code recursively} is {@code true}.
      * @return a new, modifiable list of the matching files in the specified directory and possibly its subdirectories.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or if {@code parentPath} exists but is not a directory.
@@ -17747,93 +17246,74 @@ public final class IOUtil {
             final Throwables.BiPredicate<? super File, ? super File, E> filter) throws IllegalArgumentException, E {
         N.checkArgNotNull(filter, cs.filter);
 
-        final List<File> files = new ArrayList<>();
-
         if (parentPath == null || !parentPath.exists()) {
-            return files;
+            return new ArrayList<>();
         }
 
-        // A path that exists but is not a directory is a wrong-KIND argument, which the class contract reports
-        // as IllegalArgumentException. It used to come back as an empty list - indistinguishable from an empty
-        // directory - so passing the wrong File read as "there is nothing here". A null or missing parentPath
-        // stays an empty result: those are the documented "nothing to list" answers callers probe with.
         checkListableDirectory(parentPath);
 
-        if (filter == directories_excluded_filter || filter == directories_only_filter) {
-            // The two built-in selections by kind only ask isDirectory(), which the descent test asks as well: one
-            // stat per entry answers both, as it already does for the lazy twin (DepthFirstFileIterator).
-            listFilesByKind0(parentPath, recursively, filter == directories_only_filter, files);
-        } else {
-            listFiles0(parentPath, recursively, filter, files);
+        DirectoryLevel level = DirectoryLevel.list(parentPath);
+        final List<File> files = filter == FileFilters.ALL && level != null ? new ArrayList<>(level.files.length) : new ArrayList<>();
+        final boolean directoriesOnly = filter == FileFilters.DIRECTORIES;
+        final boolean byKind = directoriesOnly || filter == FileFilters.NON_DIRECTORIES;
+
+        while (level != null) {
+            final File file = level.current();
+            final boolean isDirectory;
+            final boolean selected;
+
+            if (byKind) {
+                // Ask the filesystem once for both selection and descent.
+                isDirectory = file.isDirectory();
+                selected = directoriesOnly == isDirectory;
+            } else {
+                selected = filter.test(level.directory, file);
+                isDirectory = recursively && file.isDirectory();
+            }
+
+            if (selected) {
+                files.add(file);
+            }
+
+            level = level.advance(recursively && isDirectory && !isSymbolicLinkOrJunction(file));
         }
 
         return files;
     }
 
-    /**
-     * The recursion behind {@link #listFiles(File, boolean, Throwables.BiPredicate)}, for a directory the caller
-     * has already validated. Recursing through the public method instead re-ran {@code exists()} and
-     * {@code isDirectory()} on every subdirectory the walk had just classified as one.
-     *
-     * <p>Order is depth-first, pre-order: an entry is appended, then everything beneath it, then its next sibling.
-     * {@link DepthFirstFileIterator} reproduces this sequence lazily for {@code walk(..)}.
-     *
-     * @param directory         a directory that exists (the root handed in by the public caller may be a symbolic link or junction
-     *                          to a directory, which is followed and listed; nested links are listed but never descended into).
-     * @param recursively whether to descend into subdirectories.
-     * @param filter      selects what is appended; a rejected subdirectory is still descended into.
-     * @param files       the result being built.
-     * @throws E if the filter throws.
-     */
-    private static <E extends Exception> void listFiles0(final File directory, final boolean recursively,
-            final Throwables.BiPredicate<? super File, ? super File, E> filter, final List<File> files) throws E {
-        final File[] subFiles = directory.listFiles();
+    // Depth-first listings shared by eager and lazy walks and both size APIs.
+    // Keep ancestors only while there are siblings left to visit.
+    private static final class DirectoryLevel extends DirectoryListing {
+        private final DirectoryLevel parent;
 
-        if (N.isEmpty(subFiles)) {
-            return;
+        private DirectoryLevel(final File directory, final File[] files, final DirectoryLevel parent) {
+            super(directory, files);
+            this.parent = parent;
         }
 
-        for (final File file : subFiles) {
-            if (filter.test(directory, file)) {
-                files.add(file);
-            }
-
-            // Avoid infinite recursion on cyclic symbolic links: don't descend into symlinked directories.
-            if (recursively && file.isDirectory() && !isSymbolicLinkOrJunction(file)) {
-                listFiles0(file, recursively, filter, files);
-            }
-        }
-    }
-
-    /**
-     * {@link #listFiles0(File, boolean, Throwables.BiPredicate, List)} for the built-in selections by kind
-     * ({@code listFiles(.., excludeDirectory = true)} and {@code listDirectories(..)}): the same traversal, order and
-     * link rule, but each entry's {@code isDirectory()} is asked once, for the selection and the descent test
-     * together, instead of once by the filter and again by the descent test.
-     *
-     * @param directory       a directory that exists (see {@link #listFiles0(File, boolean, Throwables.BiPredicate, List)}).
-     * @param recursively     whether to descend into subdirectories.
-     * @param directoriesOnly {@code true} to append the directories, {@code false} to append every other entry.
-     * @param files           the result being built.
-     */
-    private static void listFilesByKind0(final File directory, final boolean recursively, final boolean directoriesOnly, final List<File> files) {
-        final File[] subFiles = directory.listFiles();
-
-        if (N.isEmpty(subFiles)) {
-            return;
+        static DirectoryLevel list(final File directory) {
+            final File[] files = directory.listFiles();
+            return N.isEmpty(files) ? null : new DirectoryLevel(directory, files, null);
         }
 
-        for (final File file : subFiles) {
-            final boolean isDirectory = file.isDirectory();
+        DirectoryLevel advance(final boolean descend) {
+            // A failed listing must leave this entry available for a retry.
+            final File file = current();
+            final File[] children = descend ? file.listFiles() : null;
+            take();
 
-            if (isDirectory == directoriesOnly) {
-                files.add(file);
+            if (N.isEmpty(children)) {
+                return hasEntry() ? this : parent;
             }
 
-            // Same cycle guard as listFiles0: a symlinked directory is never descended into.
-            if (recursively && isDirectory && !isSymbolicLinkOrJunction(file)) {
-                listFilesByKind0(file, recursively, directoriesOnly, files);
+            if (hasEntry()) {
+                return new DirectoryLevel(file, children, this);
             }
+
+            // Descending through a chain of single children needs just one level.
+            directory = file;
+            files = children;
+            return this;
         }
     }
 
@@ -17891,14 +17371,14 @@ public final class IOUtil {
      *
      * @param parentPath  the parent directory from which to list directories. If it is {@code null} or does not exist, an empty list is
      *                    returned; if it exists but is not a directory, that is a bad argument and is rejected.
-     * @param recursively a boolean indicating whether to list directories in all subdirectories. Symbolic links to directories are never descended into.
+     * @param recursively a boolean indicating whether to list directories in all subdirectories. Nested directory links are skipped during descent.
      * @return a new, modifiable list of File objects representing all directories in the parent directory and its subdirectories if recursively is {@code true}.
      * @throws IllegalArgumentException if {@code parentPath} exists but is not a directory.
      * @see Stream#listFiles(File, boolean, boolean)
      * @see Fn#isDirectory()
      */
     public static List<File> listDirectories(final File parentPath, final boolean recursively) throws IllegalArgumentException {
-        return listFiles(parentPath, recursively, directories_only_filter);
+        return listFiles(parentPath, recursively, FileFilters.DIRECTORIES);
     }
 
     /**
@@ -17950,12 +17430,13 @@ public final class IOUtil {
      * element. Nothing is read from the filesystem at {@code walk(..)} time beyond the argument check: the
      * top-level listing, like every deeper one, is taken when the stream is first advanced, so an entry created
      * between building the stream and consuming it is seen. Note that
-     * {@link Stream#listFiles(File, boolean, boolean)} walks the same tree <b>breadth-first</b> instead. Unlike the eager {@code listFiles} overload, this method requires a non-null root.
+     * {@link Stream#listFiles(File, boolean, boolean)} walks the same tree <b>breadth-first</b> instead.
+     * Closing the stream releases the pending directory listings and any buffered entry.
      *
      * @param parentPath       the non-null parent directory from which to list files and directories. If it does not exist, an empty
      *                         stream is returned; if it exists but is not a directory, that is a bad argument and is rejected.
      * @param recursively      a boolean indicating whether to list files in all subdirectories. As in
-     *                         {@link #listFiles(File, boolean, boolean)}, symbolic links to directories are never
+     *                         {@link #listFiles(File, boolean, boolean)}, nested links to directories are never
      *                         descended into, so a cyclic link cannot make the traversal loop.
      * @param excludeDirectory a boolean indicating whether to exclude directories from the list.
      * @return a {@link Stream} of {@link File} objects representing the files and directories in the parent directory.
@@ -17976,155 +17457,85 @@ public final class IOUtil {
         // must not disagree on the same input.
         checkListableDirectory(parentPath);
 
-        // Deliberately NOT Stream.listFiles(..), which walks breadth-first: the eager twin listFiles(..)
-        // recurses, so it is depth-first pre-order, and the two therefore returned the same entries in
-        // different orders while this method's own javadoc promised "same traversal ... differs only in
-        // producing elements on demand". The divergence survived because the test pinning the twins together
-        // compared them after sorting both sides. Fixed here rather than in Stream.listFiles(..), which is
-        // public in its own right and has other callers that may rely on its breadth-first order.
-        return Stream.of(new DepthFirstFileIterator(parentPath, recursively, excludeDirectory));
+        final DepthFirstFileIterator entries = new DepthFirstFileIterator(parentPath, recursively, excludeDirectory);
+        return Stream.of(entries).onClose(entries::close);
     }
 
-    /**
-     * The lazy form of {@link IOUtil#listFiles(File, boolean, Throwables.BiPredicate)}'s recursion: depth-first,
-     * pre-order, one directory listing held per level rather than the whole tree.
-     *
-     * <p>Order is the point. The eager twin emits an entry and then, immediately, everything beneath it before
-     * moving to the entry's next sibling; reproducing that lazily needs an explicit stack of directory listings,
-     * because the children of an entry have to be produced before the siblings already sitting in the parent's
-     * listing. A queue would give breadth-first order instead, which is what {@code Stream.listFiles(..)} does.
-     *
-     * <p>An excluded entry is still descended into - the flag selects what is <i>emitted</i>, not what is
-     * traversed - which is exactly what the eager twin does with its filter.
-     */
-    private static final class DepthFirstFileIterator extends ObjIterator<File> {
-
-        /** One directory listing, plus how far into it the traversal has got. */
-        private static final class Level {
-            private final File[] files;
-            private int cursor;
-
-            Level(final File[] files) {
-                this.files = files;
-            }
+    private static final class DepthFirstFileIterator extends ObjIterator<File> implements AutoCloseable {
+        // A short-circuiting consumer can close the stream while a producer is
+        // listing a directory. Detach its state without mutating an active cursor.
+        private static final class Traversal {
+            private File root;
+            private DirectoryLevel level;
+            private File next;
+            private boolean ready;
         }
 
-        /** Deepest level last. One entry per directory whose listing is only partly consumed. */
-        private final Deque<Level> stack = new ArrayDeque<>();
-
         private final boolean recursively;
-
         private final boolean excludeDirectory;
-
-        /**
-         * The directory to start from, held until the first {@link #advance()} and then dropped. Listing it in the
-         * constructor made {@code walk(..)} read the top level at call time - so a stream built before an entry
-         * was created never saw it - while every deeper level was listed on demand. Now nothing is read until the
-         * first {@code hasNext()}/{@code next()}, which is what "lazy" promises.
-         */
-        private File root;
-
-        private File next;
-
-        /**
-         * Whether {@link #next} has been computed. Exhaustion is tracked with {@link #exhausted} rather than by
-         * reading a {@code null} {@code next} as "no more", so the iterator protocol never depends on what value
-         * an element happens to have. ({@code File.listFiles()} never yields a {@code null} element; if it did,
-         * {@code advance()} would fail on {@code isDirectory()} rather than end the traversal quietly.)
-         */
-        private boolean nextReady;
-
-        private boolean exhausted;
+        private volatile Traversal state = new Traversal();
+        private boolean selecting;
 
         DepthFirstFileIterator(final File parentPath, final boolean recursively, final boolean excludeDirectory) {
             this.recursively = recursively;
             this.excludeDirectory = excludeDirectory;
-            this.root = parentPath;
+            state.root = parentPath;
         }
 
         @Override
         public boolean hasNext() {
-            if (!nextReady) {
-                advance();
-                nextReady = true;
+            final Traversal current = state;
+            if (current == null) {
+                return false;
             }
 
-            return !exhausted;
+            checkSelection(selecting);
+            if (current.ready) {
+                return true;
+            }
+
+            selecting = true;
+            try {
+                if (current.root != null) {
+                    current.level = DirectoryLevel.list(current.root);
+                    current.root = null;
+                }
+
+                while (current.level != null && state != null) {
+                    final File file = current.level.current();
+                    final boolean isDirectory = (recursively || excludeDirectory) && file.isDirectory();
+                    current.level = current.level.advance(recursively && isDirectory && !isSymbolicLinkOrJunction(file));
+
+                    if (!excludeDirectory || !isDirectory) {
+                        current.next = file;
+                        current.ready = true;
+                        return state != null;
+                    }
+                }
+
+                close();
+                return false;
+            } finally {
+                selecting = false;
+            }
         }
 
         @Override
         public File next() {
-            if (!hasNext()) {
+            final Traversal current = state;
+            if (current == null || !hasNext()) {
                 throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
             }
 
-            final File result = next;
-            next = null;
-            nextReady = false;
-
+            final File result = current.next;
+            current.next = null;
+            current.ready = false;
             return result;
         }
 
-        /** Computes {@link #next}, or sets {@link #exhausted} when the traversal is over. */
-        private void advance() {
-            if (root != null) {
-                push(root.listFiles());
-                root = null;
-            }
-
-            while (true) {
-                final Level level = topLevelWithEntries();
-
-                if (level == null) {
-                    exhausted = true;
-
-                    return;
-                }
-
-                final File file = level.files[level.cursor];
-                level.files[level.cursor++] = null;
-                final boolean isDirectory = (recursively || excludeDirectory) && file.isDirectory();
-
-                // Pushed BEFORE the entry is handed back, so the next call reads from this new level: that is
-                // what makes the order pre-order rather than "all siblings, then all of their children".
-                // A symlinked directory is emitted but never descended into - isDirectory() follows the link,
-                // so descending would walk out of the tree and loop forever on a cyclic one. Same exclusion as
-                // the eager twin.
-                if (recursively && isDirectory && !isSymbolicLinkOrJunction(file)) {
-                    push(file.listFiles());
-                }
-
-                if (!excludeDirectory || !isDirectory) {
-                    next = file;
-
-                    return;
-                }
-
-                // Excluded from the result, but its children (already pushed) are not.
-            }
-        }
-
-        /** Drops exhausted levels and returns the deepest one that still has an entry, or {@code null}. */
-        @MayReturnNull
-        private Level topLevelWithEntries() {
-            while (!stack.isEmpty()) {
-                final Level level = stack.peekLast();
-
-                if (level.cursor < level.files.length) {
-                    return level;
-                }
-
-                stack.removeLast();
-            }
-
-            return null;
-        }
-
-        /** {@code listFiles()} answers {@code null} for an I/O error, which reads here as "nothing below". */
-        private void push(final File[] files) {
-            if (N.notEmpty(files)) {
-                stack.addLast(new Level(files));
-            }
+        @Override
+        public void close() {
+            state = null;
         }
     }
 
@@ -18154,7 +17565,7 @@ public final class IOUtil {
      * {@code #} onwards is dropped rather than becoming part of the file name.
      *
      * <p>A percent-encoded path separator ({@code %2F} or {@code %5C}, in either case) is <b>rejected</b>, and so
-     * is a percent-encoded NUL ({@code %00}), which no file name on any platform can hold.
+     * is a literal or percent-encoded NUL ({@code %00}), which no file name on any platform can hold.
      * Escaping a separator asks for it to be part of a file <i>name</i>, and decoding it into a live separator
      * instead is how {@code file:///tmp/a%2F..%2Fb} used to come back as {@code /tmp/a/../b} - an encoded
      * traversal segment, the usual way of hiding one from a naive check, surviving into the result. Both
@@ -18189,7 +17600,8 @@ public final class IOUtil {
      * @throws IllegalArgumentException if {@code url} is {@code null}, the URL is not a file URL, its
      *         authority carries a port, user info, or an IPv6 literal host, its authority names a remote host on a
      *         platform other than Windows, its path percent-encodes a path separator ({@code %2F}, {@code %5C} - so on
-     *         Unix the URL {@code toUrl(File)} builds for a name containing {@code '\'} is refused) or a NUL, or it names no file:
+     *         Unix the URL {@code toUrl(File)} builds for a name containing {@code '\'} is refused), its path contains
+     *         a literal or percent-encoded NUL, or it names no file:
      *         no path at all ({@code file:} or {@code file://}), a host without a share ({@code file://server/}, and on
      *         Windows {@code file://server//} and {@code file:////server}), or, on Windows, a bare drive or drive-relative
      *         path ({@code file:///C:}, {@code file:C:}, {@code file:///C:x}, {@code file:C:x}).
@@ -18205,15 +17617,17 @@ public final class IOUtil {
             throw new IllegalArgumentException("URL could not be converted to a File: " + url);
         }
 
-        // getPath() is the path without the query ("/a.txt?v=1" -> "/a.txt"). The '#' cut below is defensive only
-        // (C-683): no java.net.URL constructor lets a fragment reach getPath() - every one splits the ref off first, and
-        // an encoded %23 decodes to a literal '#' later - so only a custom URLStreamHandler could put one there.
-        String path = url.getPath();
-        final int refIndex = path.indexOf('#');
-
-        if (refIndex >= 0) {
-            path = path.substring(0, refIndex);
+        final String rawPath = url.getPath();
+        if (rawPath == null) {
+            throw new IllegalArgumentException("A file URL must name a file");
         }
+
+        // Multi-argument URL constructors split off the query at the last '?'. Drop
+        // any earlier query text before decoding so an escaped %3F stays in the name.
+        final int fragment = rawPath.indexOf('#');
+        final int end = fragment < 0 ? rawPath.length() : fragment;
+        final int query = rawPath.indexOf('?', 0, end);
+        final String path = rawPath.substring(0, query < 0 ? end : query);
 
         // A non-empty authority is a UNC host: "file://server/share/x.txt" means \\server\share\x.txt, and
         // getPath() drops the "server". Dropping it silently produced a valid-looking but WRONG local path
@@ -18228,14 +17642,14 @@ public final class IOUtil {
                 throw new IllegalArgumentException("A file URL cannot carry a port or user info in its authority: " + authority + " (from " + url + ")");
             }
 
-            if (containsEscapedNameBreaker(authority)) {
+            if (hasInvalidFileEscapeOrNul(authority)) {
                 throw new IllegalArgumentException("A file URL cannot contain a percent-encoded path separator or NUL: " + url);
             }
 
             // Decode authority once so percent-encoded "localhost", Windows drive letters ("C%3A"), ports ("host%3A80"),
             // IPv6 literals ("%5B%3A%3A1%5D"), user info ("user%40host"), and literal "%25" in UNC host names are
             // classified consistently without double-decoding.
-            final String decodedAuthority = decodeUrl(authority);
+            final String decodedAuthority = URLEncodedUtil.decodeUrlComponent(authority);
 
             if ("localhost".equalsIgnoreCase(decodedAuthority) || (allowTildeLocalHost && "~".equals(decodedAuthority))) {
                 // Local authority; keep plain local path.
@@ -18262,7 +17676,7 @@ public final class IOUtil {
                 }
 
                 // C-640 / C-689: a UNC name needs at least one non-empty path segment for its share.
-                if (countNonEmptyPathSegments(path) < 1) {
+                if (!hasPathSegments(path, 1)) {
                     throw new IllegalArgumentException("A file URL naming a host must also name a share on it: " + url);
                 }
 
@@ -18270,29 +17684,11 @@ public final class IOUtil {
             }
         }
 
-        if (uncHost == null && drivePrefix == null && IS_OS_WINDOWS && path.length() >= 2 && (path.charAt(0) == '/' || path.charAt(0) == '\\')
-                && (path.charAt(1) == '/' || path.charAt(1) == '\\') && countNonEmptyPathSegments(path) < 2) {
+        if (uncHost == null && drivePrefix == null && IS_OS_WINDOWS && path.length() >= 2 && FilenameUtil.isSeparator(path.charAt(0))
+                && FilenameUtil.isSeparator(path.charAt(1)) && !hasPathSegments(path, 2)) {
             // C-680: the empty-authority, two-separator spelling (//server, \\server, /\server, \/server) reaches
             // this branch with its UNC root in the path and must name both host and share on Windows.
             throw new IllegalArgumentException("A file URL naming a host must also name a share on it: " + url);
-        }
-
-        if (uncHost == null) {
-            final String candidatePath = drivePrefix != null ? drivePrefix + path : path;
-
-            // C-640 / C-681: a bare drive ("file://C:", "file:///C:") or drive-relative ("/C:x") resolves against the
-            // process's current directory on that drive rather than naming a fixed file.
-            if (IS_OS_WINDOWS && candidatePath.length() >= 3 && candidatePath.charAt(0) == '/' && candidatePath.charAt(2) == ':'
-                    && isDriveLetter(candidatePath.charAt(1))
-                    && (candidatePath.length() == 3 || (candidatePath.charAt(3) != '/' && candidatePath.charAt(3) != '\\'))) {
-                throw new IllegalArgumentException("A file URL naming a drive must also name an absolute path on it: " + url);
-            }
-
-            // C-690 (R2-03): slash-less opaque spellings "file:C:" and "file:C:x".
-            if (IS_OS_WINDOWS && candidatePath.length() >= 2 && candidatePath.charAt(1) == ':' && isDriveLetter(candidatePath.charAt(0))
-                    && (candidatePath.length() == 2 || (candidatePath.charAt(2) != '/' && candidatePath.charAt(2) != '\\'))) {
-                throw new IllegalArgumentException("A file URL naming a drive must also name an absolute path on it: " + url);
-            }
         }
 
         // Checked on the still-encoded form, and decoded BEFORE the separator substitution. Decoding afterwards
@@ -18300,18 +17696,18 @@ public final class IOUtil {
         // encoded traversal segment - the usual way of hiding one from a naive check - survived into the
         // returned File. A separator that was percent-encoded was deliberately escaped by whoever built the URL
         // and is therefore part of a NAME, which no filesystem here can express.
-        if (containsEscapedNameBreaker(path)) {
+        if (hasInvalidFileEscapeOrNul(path)) {
             throw new IllegalArgumentException("A file URL cannot contain a percent-encoded path separator or NUL: " + url);
         }
 
-        String decodedPath = decodeUrl(path);
+        String decodedPath = URLEncodedUtil.decodeUrlComponent(path);
 
         if (drivePrefix != null) {
             decodedPath = drivePrefix + decodedPath;
         }
 
         if (uncHost != null) {
-            final boolean hasLeadingSep = !decodedPath.isEmpty() && (decodedPath.charAt(0) == '/' || decodedPath.charAt(0) == '\\');
+            final boolean hasLeadingSep = !decodedPath.isEmpty() && FilenameUtil.isSeparator(decodedPath.charAt(0));
             decodedPath = hasLeadingSep ? "//" + uncHost + decodedPath : "//" + uncHost + "/" + decodedPath;
         } else {
             // "file:" and "file://" carry no path at all. new File("") is not a file the URL names - its absolute
@@ -18320,19 +17716,18 @@ public final class IOUtil {
                 throw new IllegalArgumentException("A file URL must name a file: " + url);
             }
 
-            // The two drive rules above read the still-encoded path, so a drive letter or colon spelled as an escape
-            // ("file:///C%3A", "file:///%43:x", "file:C%3A") decoded into the very bare or drive-relative drive they refuse.
-            // Every leading separator is skipped, as java.io.File drops them all before a drive letter: the four-slash
-            // "file:////C:x/y" (path "//C:x/y", two segments, so not a share-less UNC root) became File("C:x\y").
+            // Check after decoding to catch escaped drive letters and colons as well.
+            // File drops every leading separator before a drive, so "file:////C:x/y"
+            // is drive-relative and depends on the process's current directory on C:.
             if (IS_OS_WINDOWS) {
                 int letter = 0;
 
-                while (letter < decodedPath.length() && (decodedPath.charAt(letter) == '/' || decodedPath.charAt(letter) == '\\')) {
+                while (letter < decodedPath.length() && FilenameUtil.isSeparator(decodedPath.charAt(letter))) {
                     letter++;
                 }
 
-                if (decodedPath.length() >= letter + 2 && decodedPath.charAt(letter + 1) == ':' && isDriveLetter(decodedPath.charAt(letter))
-                        && (decodedPath.length() == letter + 2 || (decodedPath.charAt(letter + 2) != '/' && decodedPath.charAt(letter + 2) != '\\'))) {
+                if (decodedPath.length() - letter >= 2 && decodedPath.charAt(letter + 1) == ':' && isDriveLetter(decodedPath.charAt(letter))
+                        && (decodedPath.length() == letter + 2 || !FilenameUtil.isSeparator(decodedPath.charAt(letter + 2)))) {
                     throw new IllegalArgumentException("A file URL naming a drive must also name an absolute path on it: " + url);
                 }
             }
@@ -18341,55 +17736,29 @@ public final class IOUtil {
         return new File(decodedPath.replace('/', File.separatorChar));
     }
 
-    /**
-     * The number of non-empty segments of {@code path} when split on {@code '/'} and {@code '\\'}. Used by
-     * {@link #toFile(URL)} to recognise a share-less UNC root ({@code "//server"}, {@code "//"}) - C-680.
-     *
-     * @param path a URL path.
-     * @return the number of non-empty segments.
-     */
-    private static int countNonEmptyPathSegments(final String path) {
+    // A UNC path needs both a host and a share. The host can instead be in the authority.
+    private static boolean hasPathSegments(final String path, final int required) {
         int count = 0;
         boolean inSegment = false;
 
-        for (int i = 0, len = path.length(); i < len; i++) {
-            final char ch = path.charAt(i);
-
-            if (ch == '/' || ch == '\\') {
+        for (int i = 0; i < path.length(); i++) {
+            if (FilenameUtil.isSeparator(path.charAt(i))) {
                 inSegment = false;
             } else if (!inSegment) {
+                if (++count == required) {
+                    return true;
+                }
+
                 inSegment = true;
-                count++;
             }
         }
 
-        return count;
+        return false;
     }
 
     /**
-     * Returns the numeric value of a single ASCII hex digit, or {@code -1} if the character is not one.
-     *
-     * <p>Deliberately not {@link Character#digit(char, int)}: that accepts non-ASCII digits (Arabic-Indic
-     * and friends), which are not legal in a percent-encoded octet.
-     *
-     * @param c the character to decode.
-     * @return the value 0..15, or {@code -1} if {@code c} is not an ASCII hex digit.
-     */
-    private static int hexDigit(final char c) {
-        if (c >= '0' && c <= '9') {
-            return c - '0';
-        } else if (c >= 'A' && c <= 'F') {
-            return c - 'A' + 10;
-        } else if (c >= 'a' && c <= 'f') {
-            return c - 'a' + 10;
-        }
-
-        return -1;
-    }
-
-    /**
-     * Whether {@code path} percent-encodes a character no file <i>name</i> can hold: a path separator ({@code %2F}
-     * or {@code %5C}, in either case) or a NUL ({@code %00}).
+     * Whether {@code path} contains a NUL or percent-encodes a path separator ({@code %2F} or
+     * {@code %5C}, in either case) or a NUL ({@code %00}).
      *
      * <p>Checked on the still-encoded form: once decoded, an escaped separator is indistinguishable from a
      * literal one, and treating it as literal is exactly the confusion this rejects. Both characters count on
@@ -18405,19 +17774,24 @@ public final class IOUtil {
      * folding them back to {@code '/'}.
      *
      * @param path the raw, still percent-encoded URL path.
-     * @return {@code true} if it encodes a separator or a NUL.
+     * @return {@code true} if it contains a literal or encoded NUL or an encoded separator.
      */
-    private static boolean containsEscapedNameBreaker(final String path) {
-        // The last index at which a complete three-character escape can start: charAt(i + 2) is read below, so
-        // a path ending in a truncated "%2" or a bare "%" must not enter the body at all.
-        for (int i = 0, to = path.length() - 3; i <= to; i++) {
-            if (path.charAt(i) == '%') {
-                final char c1 = path.charAt(i + 1);
-                final char c2 = path.charAt(i + 2);
+    private static boolean hasInvalidFileEscapeOrNul(final String path) {
+        if (path.indexOf('\0') >= 0) {
+            return true;
+        }
 
-                if ((c1 == '2' && (c2 == 'F' || c2 == 'f')) || (c1 == '5' && (c2 == 'C' || c2 == 'c')) || (c1 == '0' && c2 == '0')) {
-                    return true;
-                }
+        // Leave malformed and incomplete escapes literal.
+        for (int i = 0, end = path.length() - 3; i <= end; i++) {
+            if (path.charAt(i) != '%') {
+                continue;
+            }
+
+            final char c1 = path.charAt(i + 1);
+            final char c2 = path.charAt(i + 2);
+
+            if ((c1 == '2' && (c2 == 'F' || c2 == 'f')) || (c1 == '5' && (c2 == 'C' || c2 == 'c')) || (c1 == '0' && c2 == '0')) {
+                return true;
             }
         }
 
@@ -18436,61 +17810,6 @@ public final class IOUtil {
      */
     private static boolean isWindowsDriveAuthority(final String authority) {
         return authority.length() == 2 && authority.charAt(1) == ':' && isDriveLetter(authority.charAt(0));
-    }
-
-    /**
-     * Decodes the specified URL as per RFC 3986, i.e., transforms
-     * percent-encoded octets to characters by decoding with the UTF-8 character
-     * set. This function is primarily intended for usage with
-     * {@link java.net.URL} which unfortunately does not enforce proper URLs. As
-     * such, this method will leniently accept invalid characters or malformed
-     * percent-encoded octets and simply pass them literally through to the
-     * result string. Except for rare edge cases, this will make unencoded URLs
-     * pass through unaltered.
-     *
-     * @param url the URL to decode, may be {@code null}.
-     * @return the decoded URL or {@code null} if the input was {@code null}.
-     */
-    private static String decodeUrl(final String url) {
-        String decoded = url;
-        if (url != null && url.indexOf('%') >= 0) {
-            final int n = url.length();
-            final StringBuilder buffer = new StringBuilder(n);
-            final ByteBuffer bytes = ByteBuffer.allocate(n);
-            for (int i = 0; i < n;) {
-                if (url.charAt(i) == '%') {
-                    final int startOfPercent = i;
-
-                    while (i + 2 < n && url.charAt(i) == '%') {
-                        final int high = hexDigit(url.charAt(i + 1));
-                        final int low = hexDigit(url.charAt(i + 2));
-
-                        if (high < 0 || low < 0) {
-                            break;
-                        }
-
-                        bytes.put((byte) ((high << 4) + low));
-                        i += 3;
-                    }
-
-                    if (bytes.position() > 0) {
-                        bytes.flip();
-                        buffer.append(DEFAULT_CHARSET.decode(bytes));
-                        bytes.clear();
-                    }
-
-                    // Malformed or truncated percent-encoded octet: copy '%' literally and advance past it.
-                    if (i == startOfPercent) {
-                        buffer.append('%');
-                        i++;
-                    }
-                } else {
-                    buffer.append(url.charAt(i++));
-                }
-            }
-            decoded = buffer.toString();
-        }
-        return decoded;
     }
 
     /**
@@ -18522,10 +17841,6 @@ public final class IOUtil {
      */
     public static File[] toFiles(final URL[] urls) throws IllegalArgumentException {
         N.checkArgNotNull(urls, cs.urls);
-
-        if (N.isEmpty(urls)) {
-            return new File[0];
-        }
 
         final File[] files = new File[urls.length];
 
@@ -18563,11 +17878,7 @@ public final class IOUtil {
     public static List<File> toFiles(final Collection<URL> urls) throws IllegalArgumentException {
         N.checkArgNotNull(urls, cs.urls);
 
-        if (N.isEmpty(urls)) {
-            return new ArrayList<>();
-        }
-
-        final List<File> files = new ArrayList<>(urls.size());
+        final List<File> files = new ArrayList<>(initialFileCapacity(urls));
 
         for (final URL url : urls) {
             if (url == null) {
@@ -18580,6 +17891,12 @@ public final class IOUtil {
         return files;
     }
 
+    // A lazy collection can report Integer.MAX_VALUE before even its first element has
+    // been validated. Grow from a bounded estimate so invalid inputs still get diagnosed.
+    private static int initialFileCapacity(final Collection<?> inputs) {
+        return Math.min(inputs.size(), 4096);
+    }
+
     /**
      * Converts a File object into a URL.
      *
@@ -18589,10 +17906,10 @@ public final class IOUtil {
      * URL url = IOUtil.toUrl(file);
      * }</pre>
      *
-     * <p>{@link #toFile(URL)} converts the result back, with one exception (C-682): on Unix a file whose name contains
-     * {@code '\'} - a legal name character there - is encoded as {@code %5C}, which {@code toFile} refuses on every
-     * platform because this class treats a backslash as a separator. On Windows a backslash is a separator and is
-     * written as {@code '/'}, so the round trip holds.
+     * <p>The URL uses the file's absolute path, as specified by {@link File#toURI()}. Converting
+     * a relative file back with {@link #toFile(URL)} therefore returns an absolute file. On Unix,
+     * a literal backslash in a name becomes {@code %5C}, which {@code toFile} rejects. On Windows
+     * a backslash separates path components and becomes {@code '/'}.
      *
      * @param file the File object to be converted, must not be {@code null}.
      * @return a URL object corresponding to the input File object.
@@ -18633,10 +17950,6 @@ public final class IOUtil {
     public static URL[] toUrls(final File[] files) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(files, cs.files);
 
-        if (N.isEmpty(files)) {
-            return new URL[0];
-        }
-
         final URL[] urls = new URL[files.length];
 
         for (int i = 0; i < urls.length; i++) {
@@ -18671,11 +17984,7 @@ public final class IOUtil {
     public static List<URL> toUrls(final Collection<File> files) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(files, cs.files);
 
-        if (N.isEmpty(files)) {
-            return new ArrayList<>();
-        }
-
-        final List<URL> urls = new ArrayList<>(files.size());
+        final List<URL> urls = new ArrayList<>(initialFileCapacity(files));
 
         for (final File file : files) {
             if (file == null) {
@@ -18802,7 +18111,7 @@ public final class IOUtil {
      */
     public static boolean contentEquals(final File file1, final File file2) throws IllegalArgumentException, UncheckedIOException {
         try {
-            return contentEquals0(file1, file2);
+            return contentEquals0(file1, file2, false, null);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -18812,7 +18121,8 @@ public final class IOUtil {
      * @throws IllegalArgumentException if either non-null input identifies a directory instead of a file
      * @throws IOException if resolving, opening, reading, or closing an input file needed for comparison fails
      */
-    private static boolean contentEquals0(final File file1, final File file2) throws IllegalArgumentException, IOException {
+    private static boolean contentEquals0(final File file1, final File file2, final boolean ignoreEol, final String charsetName)
+            throws IllegalArgumentException, IOException {
         // A directory is not a file: reject it up-front (even when both arguments are the same directory
         // reference), consistent with the documented "@throws IllegalArgumentException if an input is not a file".
         if (file1 != null && file1.isDirectory()) {
@@ -18820,6 +18130,9 @@ public final class IOUtil {
         } else if (file2 != null && file2.isDirectory()) {
             throw new IllegalArgumentException("'" + describe(file2) + "' is not a file");
         }
+
+        // Directory validation takes precedence, then charset validation, even for identical files.
+        final Charset charset = ignoreEol ? checkCharset(charsetName) : null;
 
         if (file1 == file2) {
             return true;
@@ -18841,8 +18154,7 @@ public final class IOUtil {
         checkFileExists(file1, cs.file1);
         checkFileExists(file2, cs.file2);
 
-        if (file1.length() != file2.length()) {
-            // lengths differ, cannot be equal
+        if (!ignoreEol && file1.length() != file2.length()) {
             return false;
         }
 
@@ -18852,8 +18164,15 @@ public final class IOUtil {
             return true;
         }
 
-        try (final InputStream input1 = openFileInputStream(file1); //
-             final InputStream input2 = openFileInputStream(file2)) {
+        if (ignoreEol) {
+            try (Reader input1 = openFileReader(file1, charset);
+                 Reader input2 = openFileReader(file2, charset)) {
+                return contentEqualsIgnoreEOL(input1, input2);
+            }
+        }
+
+        try (InputStream input1 = openFileInputStream(file1);
+             InputStream input2 = openFileInputStream(file2)) {
             return contentEquals(input1, input2);
         }
     }
@@ -18908,69 +18227,14 @@ public final class IOUtil {
     public static boolean contentEqualsIgnoreEOL(final File file1, final File file2, final String charsetName)
             throws IllegalArgumentException, IllegalCharsetNameException, UnsupportedCharsetException, UncheckedIOException {
         try {
-            return contentEqualsIgnoreEOL0(file1, file2, charsetName);
+            return contentEquals0(file1, file2, true, charsetName);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
     /**
-     * @throws IllegalArgumentException if either non-null input identifies a directory instead of a file
-     * @throws IllegalCharsetNameException if a nonempty {@code charsetName} has invalid charset-name syntax
-     * @throws UnsupportedCharsetException if a nonempty {@code charsetName} is not supported by this JVM
-     * @throws IOException if resolving, opening, reading, or closing an input file needed for comparison fails
-     */
-    private static boolean contentEqualsIgnoreEOL0(final File file1, final File file2, final String charsetName)
-            throws IllegalArgumentException, IllegalCharsetNameException, UnsupportedCharsetException, IOException {
-        // A directory is not a file: reject it up-front (even when both arguments are the same directory
-        // reference), consistent with the documented "@throws IllegalArgumentException if an input is not a file".
-        if (file1 != null && file1.isDirectory()) {
-            throw new IllegalArgumentException("'" + describe(file1) + "' is not a file");
-        } else if (file2 != null && file2.isDirectory()) {
-            throw new IllegalArgumentException("'" + describe(file2) + "' is not a file");
-        }
-
-        // Resolved before the short circuits below, not after them: a charset name that names no charset is a
-        // bad argument whatever the files turn out to be. Left until it was needed, the same bogus name was
-        // rejected for two distinct files but silently accepted whenever an early return fired first - the same
-        // object twice, two paths that canonicalize to one file, or two files that both do not exist. It stays
-        // *after* the wrong-kind check above, so a directory argument still outranks it.
-        final Charset charset = checkCharset(charsetName);
-
-        if (file1 == file2) {
-            return true;
-        } else if (file1 == null || file2 == null) {
-            return false;
-        }
-
-        final boolean file1Exists = file1.exists();
-
-        if (file1Exists != file2.exists()) {
-            return false;
-        }
-
-        if (!file1Exists) {
-            // two not existing files are equal
-            return true;
-        }
-
-        checkFileExists(file1, cs.file1);
-        checkFileExists(file2, cs.file2);
-
-        // As in contentEquals0, do not fold case: Windows can hold distinct case-sensitive sibling files.
-        if (file1.getCanonicalPath().equals(file2.getCanonicalPath())) {
-            return true;
-        }
-
-        // Opened the way contentEquals0(..) opens its files, so the two twins report a failed open identically.
-        try (Reader input1 = new InputStreamReader(openFileInputStream(file1), charset);
-             Reader input2 = new InputStreamReader(openFileInputStream(file2), charset)) {
-            return contentEqualsIgnoreEOL(input1, input2);
-        }
-    }
-
-    /**
-     * Compares the contents of two InputStreams to determine if they are equal or not.
+     * Compares the bytes of two streams without closing either stream.
      * <p>
      * If both inputs are the same reference or both are {@code null}, returns {@code true}.
      * If only one is {@code null}, returns {@code false}.
@@ -18994,7 +18258,7 @@ public final class IOUtil {
      * @param input1 the first stream.
      * @param input2 the second stream.
      * @return {@code true} if the content of the streams are equal (or both are {@code null}), {@code false} otherwise.
-     * @throws UncheckedIOException if reading {@code input1} or {@code input2} while comparing their contents fails
+     * @throws UncheckedIOException if reading either stream fails or a read reports more bytes than requested.
      */
     public static boolean contentEquals(final InputStream input1, final InputStream input2) throws UncheckedIOException {
         if (input1 == input2) {
@@ -19014,45 +18278,8 @@ public final class IOUtil {
             buffer1 = Objectory.createByteArrayBuffer();
             buffer2 = Objectory.createByteArrayBuffer();
 
-            final int bufferSize = buffer1.length;
-            int pos1 = 0, pos2 = 0, count1 = 0, count2 = 0;
-
-            while (true) {
-                pos1 = 0;
-                pos2 = 0;
-
-                for (int index = 0; index < bufferSize;) {
-                    if (pos1 == index) {
-                        count1 = readWithProgress(input1, buffer1, pos1, bufferSize - pos1);
-
-                        if (count1 == EOF) {
-                            return pos2 == index && input2.read() == EOF;
-                        }
-
-                        pos1 += count1;
-                    }
-
-                    if (pos2 == index) {
-                        count2 = readWithProgress(input2, buffer2, pos2, bufferSize - pos2);
-
-                        if (count2 == EOF) {
-                            return pos1 == index && input1.read() == EOF;
-                        }
-
-                        pos2 += count2;
-                    }
-
-                    // No read can happen before index reaches the nearer of pos1/pos2, so the run up to that point is
-                    // compared in one bulk step; the reads above still happen at exactly the same positions.
-                    final int end = nextReadPosition(index, pos1, pos2, bufferSize);
-
-                    if (Arrays.mismatch(buffer1, index, end, buffer2, index, end) >= 0) {
-                        return false;
-                    }
-
-                    index = end;
-                }
-            }
+            return contentEquals(input1, input2, buffer1, buffer2, buffer1.length, IOUtil::readWithProgress, (input, unused, pos) -> input.read() < 0,
+                    (left, right, from, to) -> Arrays.equals(left, from, to, right, from, to));
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
@@ -19064,10 +18291,10 @@ public final class IOUtil {
     /**
      * @throws IOException if the initial bulk read or the fallback single-element read from {@code input} fails
      */
-    private static int readWithProgress(final InputStream input, final byte[] buffer, final int offset, final int length) throws IOException {
-        final int count = input.read(buffer, offset, length);
+    static int readWithProgress(final InputStream input, final byte[] buffer, final int offset, final int length) throws IOException {
+        final int count = checkedReadCount(input.read(buffer, offset, length), length);
 
-        if (count != 0) {
+        if (count != 0 || length == 0) {
             return count;
         }
 
@@ -19075,7 +18302,7 @@ public final class IOUtil {
         // streams occasionally do. A one-byte read guarantees progress or EOF without spinning.
         final int value = input.read();
 
-        if (value == EOF) {
+        if (value < 0) {
             return EOF;
         }
 
@@ -19083,34 +18310,52 @@ public final class IOUtil {
         return 1;
     }
 
-    /**
-     * Returns the next buffer position, after {@code index}, at which the per-position comparison loop of
-     * {@code contentEquals} would read again: the nearer of {@code pos1}/{@code pos2} that lies ahead of
-     * {@code index}, capped at {@code bufferSize}. A position that is not ahead of {@code index} (only a stream that
-     * breaks the {@code read} contract can leave one there) is never reached again in this pass, as before.
-     *
-     * @param index the current comparison position
-     * @param pos1 the fill position of the first buffer
-     * @param pos2 the fill position of the second buffer
-     * @param bufferSize the capacity of both buffers
-     * @return the exclusive end of the run that can be compared without another read, always {@code > index}
-     */
-    private static int nextReadPosition(final int index, final int pos1, final int pos2, final int bufferSize) {
-        int end = bufferSize;
+    @FunctionalInterface
+    private interface BlockEquality<A> {
+        boolean equal(A left, A right, int from, int to);
+    }
 
-        if (pos1 > index && pos1 < end) {
-            end = pos1;
+    private static <S, A> boolean contentEquals(final S input1, final S input2, final A buffer1, final A buffer2, final int bufferSize,
+            final BlockReader<S, A> reader, final Throwables.TriPredicate<S, A, Integer, IOException> atEnd, final BlockEquality<A> equality)
+            throws IOException {
+        while (true) {
+            int pos1 = 0;
+            int pos2 = 0;
+
+            for (int index = 0; index < bufferSize;) {
+                if (pos1 == index) {
+                    final int count = reader.read(input1, buffer1, index, bufferSize - index);
+                    if (count == EOF) {
+                        return pos2 == index && atEnd.test(input2, buffer2, index);
+                    }
+
+                    pos1 += count;
+                }
+
+                if (pos2 == index) {
+                    final int count = reader.read(input2, buffer2, index, bufferSize - index);
+                    if (count == EOF) {
+                        // The first input has already supplied data at this position.
+                        return false;
+                    }
+
+                    pos2 += count;
+                }
+
+                // A short read on either side limits how far we can compare without
+                // reading past a potential mismatch on the other side.
+                final int end = Math.min(pos1, pos2);
+                if (!equality.equal(buffer1, buffer2, index, end)) {
+                    return false;
+                }
+
+                index = end;
+            }
         }
-
-        if (pos2 > index && pos2 < end) {
-            end = pos2;
-        }
-
-        return end;
     }
 
     /**
-     * Compares the contents of two Readers to determine if they are equal or not.
+     * Compares the characters of two readers without closing either reader.
      * <p>
      * This method buffers the input internally, so there is no need to use a {@code BufferedReader}.
      * If both inputs are the same reference or both are {@code null}, returns {@code true}.
@@ -19119,6 +18364,11 @@ public final class IOUtil {
      *
      * <p><b>Reader position:</b> both readers are read to end of input, or to the first difference; either way
      * the position afterwards is unspecified and neither is meant to be continued from.
+     *
+     * <p>If a bulk read unexpectedly returns zero, this method tries a single-character read.
+     * For readers that inherit {@link Reader#read()} or delegate through {@link FilterReader}
+     * (such as {@link PushbackReader}), a second bulk read returning zero is treated as end of input,
+     * as in {@link #readAllLines(Reader)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19135,7 +18385,7 @@ public final class IOUtil {
      * @param input1 the first reader.
      * @param input2 the second reader.
      * @return {@code true} if the content of the readers are equal (or both are {@code null}), {@code false} otherwise.
-     * @throws UncheckedIOException if reading {@code input1} or {@code input2} while comparing their contents fails
+     * @throws UncheckedIOException if reading either reader fails or a read reports more characters than requested.
      */
     public static boolean contentEquals(final Reader input1, final Reader input2) throws UncheckedIOException {
         if (input1 == input2) {
@@ -19154,45 +18404,8 @@ public final class IOUtil {
             buffer1 = Objectory.createCharArrayBuffer();
             buffer2 = Objectory.createCharArrayBuffer();
 
-            final int bufferSize = buffer1.length;
-            int pos1 = 0, pos2 = 0, count1 = 0, count2 = 0;
-
-            while (true) {
-                pos1 = 0;
-                pos2 = 0;
-
-                for (int index = 0; index < bufferSize;) {
-                    if (pos1 == index) {
-                        count1 = readWithProgress(input1, buffer1, pos1, bufferSize - pos1);
-
-                        if (count1 == EOF) {
-                            return pos2 == index && input2.read() == EOF;
-                        }
-
-                        pos1 += count1;
-                    }
-
-                    if (pos2 == index) {
-                        count2 = readWithProgress(input2, buffer2, pos2, bufferSize - pos2);
-
-                        if (count2 == EOF) {
-                            return pos1 == index && input1.read() == EOF;
-                        }
-
-                        pos2 += count2;
-                    }
-
-                    // No read can happen before index reaches the nearer of pos1/pos2, so the run up to that point is
-                    // compared in one bulk step; the reads above still happen at exactly the same positions.
-                    final int end = nextReadPosition(index, pos1, pos2, bufferSize);
-
-                    if (Arrays.mismatch(buffer1, index, end, buffer2, index, end) >= 0) {
-                        return false;
-                    }
-
-                    index = end;
-                }
-            }
+            return contentEquals(input1, input2, buffer1, buffer2, buffer1.length, IOUtil::readWithProgress, IOUtil::readerAtEnd,
+                    (left, right, from, to) -> Arrays.equals(left, from, to, right, from, to));
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
@@ -19201,19 +18414,49 @@ public final class IOUtil {
         }
     }
 
-    /**
-     * @throws IOException if the initial bulk read or the fallback single-element read from {@code input} fails
-     */
+    // Some readers can still progress through an overridden read() when their bulk read stalls.
+    // Cache the distinction by class without retaining application class loaders.
+    private static final ClassValue<Boolean> OVERRIDES_SINGLE_CHAR_READ = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> type) {
+            // FilterReader (including PushbackReader and custom FilterReader subclasses) overrides read()
+            // only to delegate to in.read(), which may be Reader's inherited read() that fabricates '\0'
+            // on a zero-length bulk read.
+            if (FilterReader.class.isAssignableFrom(type)) {
+                return false;
+            }
+
+            try {
+                return type.getMethod("read").getDeclaringClass() != Reader.class;
+            } catch (final NoSuchMethodException | SecurityException e) {
+                return false;
+            }
+        }
+    };
+
+    private static boolean readerAtEnd(final Reader input, final char[] buffer, final int offset) throws IOException {
+        // Preserve the single final probe for readers with their own read(). Only the inherited
+        // implementation can mistake a zero-length bulk read for a NUL character.
+        return OVERRIDES_SINGLE_CHAR_READ.get(input.getClass()) ? input.read() < 0 : readWithProgress(input, buffer, offset, 1) == EOF;
+    }
+
     private static int readWithProgress(final Reader input, final char[] buffer, final int offset, final int length) throws IOException {
-        final int count = input.read(buffer, offset, length);
+        final int count = checkedReadCount(input.read(buffer, offset, length), length);
 
         if (count != 0) {
             return count;
         }
 
+        // Reader.read() uses a new char[1] and checks only for -1. A second zero count therefore
+        // looks like a real NUL and comparing two stalled readers would never terminate.
+        if (!OVERRIDES_SINGLE_CHAR_READ.get(input.getClass())) {
+            final int retry = checkedReadCount(input.read(buffer, offset, 1), 1);
+            return retry == 0 ? EOF : retry;
+        }
+
         final int value = input.read();
 
-        if (value == EOF) {
+        if (value < 0) {
             return EOF;
         }
 
@@ -19222,16 +18465,17 @@ public final class IOUtil {
     }
 
     /**
-     * Compares the contents of two Readers to determine if they are equal or not, ignoring EOL characters.
+     * Compares the lines of two readers, treating CR, LF and CRLF as equivalent terminators.
      * <p>
-     * This method buffers the input internally using this package's pooled
-     * {@code BufferedReader} if they are not already a {@link java.io.BufferedReader}.
+     * Plain readers are compared in bounded blocks, even when a line spans many blocks.
+     * If either input is a {@link java.io.BufferedReader}, both are compared with
+     * {@link java.io.BufferedReader#readLine()} to preserve any custom line handling.
      * If both inputs are the same reference or both are {@code null}, returns {@code true}.
      * If only one is {@code null}, returns {@code false}. Neither reader is closed.
      * </p>
      *
-     * <p><b>Reader position:</b> both readers are read to end of input, or to the first differing line; either
-     * way the position afterwards is unspecified and neither is meant to be continued from.
+     * <p><b>Reader position:</b> comparison stops at the first detected difference or end of input.
+     * Buffering may consume additional characters on either side. The resulting positions are unspecified.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19265,6 +18509,11 @@ public final class IOUtil {
 
         final boolean isInput1BufferedReader = IOUtil.isBufferedReader(input1);
         final boolean isInput2BufferedReader = IOUtil.isBufferedReader(input2);
+
+        if (!isInput1BufferedReader && !isInput2BufferedReader) {
+            return contentEquals(new LineContentReader(input1), new LineContentReader(input2));
+        }
+
         // See contentEquals(InputStream, InputStream): acquired inside the try that recycles them.
         BufferedReader br1 = null;
         BufferedReader br2 = null;
@@ -19295,6 +18544,73 @@ public final class IOUtil {
         }
     }
 
+    // Present one LF per logical line. This lets the block comparator stop at a
+    // mismatch without buffering the rest of a long or still-open line.
+    private static final class LineContentReader extends Reader {
+        private final Reader input;
+        private boolean skipLF;
+        private boolean unterminated;
+        private boolean ended;
+
+        LineContentReader(final Reader input) {
+            this.input = input;
+        }
+
+        @Override
+        public int read(final char[] buffer, final int offset, final int length) throws IOException {
+            if (length == 0) {
+                return 0;
+            }
+
+            while (!ended) {
+                final int n = readChunk(input, buffer, offset, length, BlockReader.CHARS);
+                if (n <= 0) {
+                    ended = true;
+                    if (!unterminated) {
+                        break;
+                    }
+
+                    // "a" and "a\n" are the same line. Empty input has no line.
+                    buffer[offset] = '\n';
+                    return 1;
+                }
+
+                int out = offset;
+                for (int i = offset, end = offset + n; i < end; i++) {
+                    final char ch = buffer[i];
+                    if (skipLF) {
+                        skipLF = false;
+                        if (ch == '\n') {
+                            continue;
+                        }
+                    }
+
+                    if (ch == '\r') {
+                        buffer[out] = '\n';
+                        skipLF = true;
+                    } else if (out != i) {
+                        buffer[out] = ch;
+                    }
+
+                    out++;
+                }
+
+                // A chunk containing only the LF of a split CRLF has no output.
+                if (out > offset) {
+                    unterminated = buffer[out - 1] != '\n';
+                    return out - offset;
+                }
+            }
+
+            return EOF;
+        }
+
+        @Override
+        public void close() {
+            // The caller owns the source.
+        }
+    }
+
     /**
      * Parses the specified file/directory line by line.
      *
@@ -19310,8 +18626,8 @@ public final class IOUtil {
      * {@link LineIterationOptions} to choose another charset.
      *
      * @param <E>        the type of exception that the lineAction can throw.
-     * @param source     the source file or directory to process. If a directory, the regular files underneath it are read recursively (links to files included; a linked
-     *        directory is not descended into, and special files and dangling links are left out - see the class contract).
+     * @param source the source file or directory. A directory contributes regular files recursively,
+     *        including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineAction a Consumer that takes a line of the file as a String and performs the desired operation.
      * @throws IllegalArgumentException if {@code lineAction} is {@code null}, or if the source is {@code null}.
      * @throws UncheckedIOException if opening {@code source} or reading lines from {@code source} fails
@@ -19344,8 +18660,8 @@ public final class IOUtil {
      *
      * @param <E> the type of exception that the lineAction may throw during line processing.
      * @param <E2> the type of exception that the onComplete callback may throw after all lines are processed.
-     * @param source the file or directory to process. If a directory, the regular files underneath it are read recursively (links to files included; a linked
-     *        directory is not descended into, and special files and dangling links are left out - see the class contract).
+     * @param source the source file or directory. A directory contributes regular files recursively,
+     *        including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineAction the action to perform on each line.
      * @param onComplete the action to perform after all lines have been processed successfully.
      * @throws IllegalArgumentException if any of {@code lineAction}, {@code onComplete} is {@code null}, or if the source is {@code null}.
@@ -19374,8 +18690,8 @@ public final class IOUtil {
      * {@link LineIterationOptions} to choose another charset.
      *
      * @param <E> the type of exception that the lineAction may throw during line processing.
-     * @param source the file or directory to process. If a directory, the regular files underneath it are read recursively (links to files included; a linked
-     *        directory is not descended into, and special files and dangling links are left out - see the class contract).
+     * @param source the source file or directory. A directory contributes regular files recursively,
+     *        including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineOffset the number of lines to skip from the beginning.
      * @param count the maximum number of lines to process after the offset.
      * @param lineAction the action to perform on each line.
@@ -19410,8 +18726,8 @@ public final class IOUtil {
      *
      * @param <E> the type of exception that the lineAction may throw during line processing.
      * @param <E2> the type of exception that the onComplete callback may throw after all lines are processed.
-     * @param source the file or directory to process. If a directory, the regular files underneath it are read recursively (links to files included; a linked
-     *        directory is not descended into, and special files and dangling links are left out - see the class contract).
+     * @param source the source file or directory. A directory contributes regular files recursively,
+     *        including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineOffset the number of lines to skip from the beginning.
      * @param count the maximum number of lines to process after the offset.
      * @param lineAction the action to perform on each line.
@@ -19452,8 +18768,8 @@ public final class IOUtil {
      * to UTF-8.
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
-     * @param source     the file or directory to process. If a directory, the regular files underneath it are read recursively (links to files included; a linked
-     *        directory is not descended into, and special files and dangling links are left out - see the class contract).
+     * @param source the source file or directory. A directory contributes regular files recursively,
+     *        including links to files. Nested directory links, dangling links and special files are skipped.
      * @param options    the slicing, concurrency and charset settings; {@code null} means "no slicing, read and
      *                   process on the calling thread, decode as UTF-8".
      * @param lineAction the action to perform on each line.
@@ -19486,8 +18802,8 @@ public final class IOUtil {
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
      * @param <E2>       the type of exception that the onComplete callback may throw after all lines are processed.
-     * @param source     the file or directory to process. If a directory, the regular files underneath it are read recursively (links to files included; a linked
-     *        directory is not descended into, and special files and dangling links are left out - see the class contract).
+     * @param source the source file or directory. A directory contributes regular files recursively,
+     *        including links to files. Nested directory links, dangling links and special files are skipped.
      * @param options    the slicing, concurrency and charset settings; {@code null} means "no slicing, read and
      *                   process on the calling thread, decode as UTF-8".
      * @param lineAction the action to perform on each line.
@@ -19502,7 +18818,7 @@ public final class IOUtil {
     public static <E extends Exception, E2 extends Exception> void forEachLine(final File source, final LineIterationOptions options,
             final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
             throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
-        final LineIterationOptions opts = options == null ? DEFAULT_LINE_ITERATION_OPTIONS : options;
+        final LineIterationOptions opts = options == null ? LineIterationOptions.DEFAULT : options;
 
         doForEachLine(source, opts.offset(), opts.count(), opts.readThreads(), opts.processThreads(), opts.queueSize(), opts.charset(), lineAction, onComplete);
     }
@@ -19522,9 +18838,8 @@ public final class IOUtil {
      * {@link LineIterationOptions} to choose another charset.
      *
      * @param <E>        the type of exception that the lineAction can throw.
-     * @param files      the collection of files/directories to process; no element may be {@code null}. A directory contributes the regular files
-     *        underneath it, recursively (links to files included; a linked directory is not descended into, and special
-     *        files and dangling links are left out - see the class contract).
+     * @param files the source files or directories, with no null elements. Each directory contributes regular
+     *        files recursively, including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineAction a Consumer that takes a line of the file as a String and performs the desired operation.
      * @throws IllegalArgumentException if {@code lineAction} is {@code null}, or if {@code files} is {@code null} or contains a null element.
      * @throws UncheckedIOException if opening a file in {@code files} or reading its lines fails
@@ -19557,9 +18872,8 @@ public final class IOUtil {
      *
      * @param <E> the type of exception that the lineAction may throw during line processing.
      * @param <E2> the type of exception that the onComplete callback may throw after all lines are processed.
-     * @param files the collection of files/directories to process; no element may be {@code null}. A directory contributes the regular files
-     *        underneath it, recursively (links to files included; a linked directory is not descended into, and special
-     *        files and dangling links are left out - see the class contract).
+     * @param files the source files or directories, with no null elements. Each directory contributes regular
+     *        files recursively, including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineAction a Consumer that takes a line of the file as a String and performs the desired operation.
      * @param onComplete a Runnable that is executed after the parsing is complete.
      * @throws IllegalArgumentException if any of {@code lineAction}, {@code onComplete} is {@code null}, or if {@code files} is {@code null} or contains a null element.
@@ -19590,9 +18904,8 @@ public final class IOUtil {
      * {@link LineIterationOptions} to choose another charset.
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
-     * @param files      the collection of files/directories to process; no element may be {@code null}. A directory contributes the regular files
-     *        underneath it, recursively (links to files included; a linked directory is not descended into, and special
-     *        files and dangling links are left out - see the class contract).
+     * @param files the source files or directories, with no null elements. Each directory contributes regular
+     *        files recursively, including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineOffset the number of lines to skip from the beginning.
      * @param count      the maximum number of lines to process after the offset.
      * @param lineAction the action to perform on each line.
@@ -19628,9 +18941,8 @@ public final class IOUtil {
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
      * @param <E2>       the type of exception that the onComplete callback may throw after all lines are processed.
-     * @param files      the collection of files/directories to process; no element may be {@code null}. A directory contributes the regular files
-     *        underneath it, recursively (links to files included; a linked directory is not descended into, and special
-     *        files and dangling links are left out - see the class contract).
+     * @param files the source files or directories, with no null elements. Each directory contributes regular
+     *        files recursively, including links to files. Nested directory links, dangling links and special files are skipped.
      * @param lineOffset the number of lines to skip from the beginning.
      * @param count      the maximum number of lines to process after the offset.
      * @param lineAction the action to perform on each line.
@@ -19798,7 +19110,7 @@ public final class IOUtil {
         }
 
         @Override
-        public synchronized void close() {
+        public void close() {
             release(true);
         }
 
@@ -19848,9 +19160,8 @@ public final class IOUtil {
      * to UTF-8.
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
-     * @param files      the collection of files/directories to process; no element may be {@code null}. A directory contributes the regular files
-     *        underneath it, recursively (links to files included; a linked directory is not descended into, and special
-     *        files and dangling links are left out - see the class contract).
+     * @param files the source files or directories, with no null elements. Each directory contributes regular
+     *        files recursively, including links to files. Nested directory links, dangling links and special files are skipped.
      * @param options    the slicing, concurrency and charset settings; {@code null} means "no slicing, read and
      *                   process on the calling thread, decode as UTF-8".
      * @param lineAction the action to perform on each line.
@@ -19883,9 +19194,8 @@ public final class IOUtil {
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
      * @param <E2>       the type of exception that the onComplete callback may throw after all lines are processed.
-     * @param files      the collection of files/directories to process; no element may be {@code null}. A directory contributes the regular files
-     *        underneath it, recursively (links to files included; a linked directory is not descended into, and special
-     *        files and dangling links are left out - see the class contract).
+     * @param files the source files or directories, with no null elements. Each directory contributes regular
+     *        files recursively, including links to files. Nested directory links, dangling links and special files are skipped.
      * @param options    the slicing, concurrency and charset settings; {@code null} means "no slicing, read and
      *                   process on the calling thread, decode as UTF-8".
      * @param lineAction the action to perform on each line.
@@ -19900,7 +19210,7 @@ public final class IOUtil {
     public static <E extends Exception, E2 extends Exception> void forEachLine(final Collection<File> files, final LineIterationOptions options,
             final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
             throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
-        final LineIterationOptions opts = options == null ? DEFAULT_LINE_ITERATION_OPTIONS : options;
+        final LineIterationOptions opts = options == null ? LineIterationOptions.DEFAULT : options;
 
         doForEachLine(files, opts.offset(), opts.count(), opts.readThreads(), opts.processThreads(), opts.queueSize(), opts.charset(), lineAction, onComplete);
     }
@@ -19920,7 +19230,8 @@ public final class IOUtil {
      * }</pre>
      *
      * <p>This overload decodes the stream as <b>UTF-8</b> and does not close it. Pass a
-     * {@link LineIterationOptions} to choose another charset.
+     * {@link LineIterationOptions} to choose another charset. The decoder may read beyond
+     * the last line passed to the action. A zero count leaves the stream untouched.
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
      * @param source     the InputStream to read lines from.
@@ -19955,7 +19266,8 @@ public final class IOUtil {
      * }</pre>
      *
      * <p>This overload decodes the stream as <b>UTF-8</b> and does not close it. Pass a
-     * {@link LineIterationOptions} to choose another charset.
+     * {@link LineIterationOptions} to choose another charset. The decoder may read beyond
+     * the last line passed to the action. A zero count leaves the stream untouched.
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
      * @param <E2>       the type of exception that the onComplete callback may throw after all lines are processed.
@@ -20056,7 +19368,8 @@ public final class IOUtil {
      * {@link LineIterationOptions} builder instead of from positional numbers. See
      * {@link #forEachLine(File, LineIterationOptions, Throwables.Consumer)} for why this form is preferred.
      *
-     * <p>The stream is not closed by this method.
+     * <p>The stream stays open. The decoder may read beyond the last line passed to the action.
+     * A zero count leaves the stream untouched.
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
      * @param source     the {@code InputStream} to read lines from.
@@ -20064,8 +19377,7 @@ public final class IOUtil {
      *                   process on the calling thread, decode as UTF-8". {@code readThreads} is ignored: a reader
      *                   thread reads ahead into its hand-off queue, which on a caller-owned stream would consume lines
      *                   beyond {@code offset + count} and could keep reading the stream on a pool thread after this
-     *                   call returns. To overlap I/O with a slow action, use {@code processThreads}, whose workers
-     *                   read exactly the selected lines.
+     *                   call returns. Use {@code processThreads} to run line actions concurrently.
      * @param lineAction the action to perform on each line.
      * @throws IllegalArgumentException if {@code lineAction} is {@code null}, or if the source is {@code null}.
      * @throws UncheckedIOException if reading lines from {@code source} fails
@@ -20083,7 +19395,8 @@ public final class IOUtil {
      * {@link LineIterationOptions} builder instead of from positional numbers. See
      * {@link #forEachLine(File, LineIterationOptions, Throwables.Consumer)} for why this form is preferred.
      *
-     * <p>The stream is not closed by this method.
+     * <p>The stream stays open. The decoder may read beyond the last line passed to the action.
+     * A zero count leaves the stream untouched.
      *
      * @param <E>        the type of exception that the lineAction may throw during line processing.
      * @param <E2>       the type of exception that the onComplete callback may throw after all lines are processed.
@@ -20092,8 +19405,7 @@ public final class IOUtil {
      *                   process on the calling thread, decode as UTF-8". {@code readThreads} is ignored: a reader
      *                   thread reads ahead into its hand-off queue, which on a caller-owned stream would consume lines
      *                   beyond {@code offset + count} and could keep reading the stream on a pool thread after this
-     *                   call returns. To overlap I/O with a slow action, use {@code processThreads}, whose workers
-     *                   read exactly the selected lines.
+     *                   call returns. Use {@code processThreads} to run line actions concurrently.
      * @param lineAction the action to perform on each line.
      * @param onComplete the action to perform after all lines have been processed successfully.
      * @throws IllegalArgumentException if any of {@code lineAction}, {@code onComplete} is {@code null}, or if the source is {@code null}.
@@ -20106,7 +19418,7 @@ public final class IOUtil {
     public static <E extends Exception, E2 extends Exception> void forEachLine(final InputStream source, final LineIterationOptions options,
             final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
             throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
-        final LineIterationOptions opts = options == null ? DEFAULT_LINE_ITERATION_OPTIONS : options;
+        final LineIterationOptions opts = options == null ? LineIterationOptions.DEFAULT : options;
 
         doForEachLine(source, opts.offset(), opts.count(), opts.processThreads(), opts.queueSize(), opts.charset(), lineAction, onComplete);
     }
@@ -20279,9 +19591,7 @@ public final class IOUtil {
      *                   the calling thread". Two fields do not apply here and are ignored: {@code readThreads},
      *                   because a reader thread reads ahead into its hand-off queue, which on a caller-owned reader
      *                   would consume lines beyond {@code offset + count} and could keep reading it on a pool thread
-     *                   after this call returns (use {@code processThreads}, whose workers read exactly the selected
-     *                   lines, to overlap I/O with a slow action), and {@code charset}, because a {@code Reader}
-     *                   already yields decoded characters - set the charset when you construct the reader.
+     *                   after this call returns, and {@code charset}, because a reader already yields decoded characters.
      * @param lineAction the action to perform on each line.
      * @throws IllegalArgumentException if {@code lineAction} is {@code null}, or if the source is {@code null}.
      * @throws UncheckedIOException if reading lines from {@code source} fails
@@ -20310,9 +19620,7 @@ public final class IOUtil {
      *                   the calling thread". Two fields do not apply here and are ignored: {@code readThreads},
      *                   because a reader thread reads ahead into its hand-off queue, which on a caller-owned reader
      *                   would consume lines beyond {@code offset + count} and could keep reading it on a pool thread
-     *                   after this call returns (use {@code processThreads}, whose workers read exactly the selected
-     *                   lines, to overlap I/O with a slow action), and {@code charset}, because a {@code Reader}
-     *                   already yields decoded characters - set the charset when you construct the reader.
+     *                   after this call returns, and {@code charset}, because a reader already yields decoded characters.
      * @param lineAction the action to perform on each line.
      * @param onComplete the action to perform after all lines have been processed successfully.
      * @throws IllegalArgumentException if any of {@code lineAction}, {@code onComplete} is {@code null}, or if the source is {@code null}.
@@ -20325,15 +19633,14 @@ public final class IOUtil {
     public static <E extends Exception, E2 extends Exception> void forEachLine(final Reader source, final LineIterationOptions options,
             final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
             throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
-        final LineIterationOptions opts = options == null ? DEFAULT_LINE_ITERATION_OPTIONS : options;
+        final LineIterationOptions opts = options == null ? LineIterationOptions.DEFAULT : options;
 
         // charset is ignored here: a Reader already yields decoded characters.
         doForEachLine(source, opts.offset(), opts.count(), opts.processThreads(), opts.queueSize(), lineAction, onComplete);
     }
 
     /**
-     * Shared implementation for every {@code forEachLine(Collection<File>, ..)} overload, so that no public
-     * entry point has to route through another one.
+     * Validates the complete source list before opening files or running line actions.
      * @throws IllegalArgumentException if {@code files}, {@code lineAction}, or {@code onComplete} is null,
      *         or an offset, count, thread count, or queue size is negative
      * @throws UncheckedIOException if a source file cannot be opened or read
@@ -20345,32 +19652,40 @@ public final class IOUtil {
             final int readThreadNum, final int processThreadNum, final int queueSize, final Charset charset,
             final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
             throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
-        // A null collection is a programming error, not "read no files": zip(Collection, ..) and
-        // merge(Collection, ..) both reject one, and treating it as empty made forEachLine the single
-        // collection-taking operation that answered a missing argument with a silent no-op.
         N.checkArgNotNull(files, cs.files);
+        checkLineArguments(lineOffset, count, lineAction, onComplete);
 
-        N.checkArgument(lineOffset >= 0 && count >= 0, "'lineOffset'=%s and 'count'=%s cannot be negative", lineOffset, count);
-        N.checkArgument(readThreadNum >= 0 && processThreadNum >= 0 && queueSize >= 0,
-                "'readThreads'=%s, 'processThreads'=%s and 'queueSize'=%s cannot be negative", readThreadNum, processThreadNum, queueSize);
-        N.checkArgNotNull(lineAction, cs.lineAction);
-        N.checkArgNotNull(onComplete, cs.onComplete);
+        // Validate even an empty slice, but keep no per-file state for it. A
+        // non-empty slice opens each file lazily when its first line is requested.
+        final List<LazyFileLineIterator> iterators = new ArrayList<>(count == 0 ? 0 : initialFileCapacity(files));
 
-        if (N.isEmpty(files)) {
-            // No files to read still counts as successful completion, so honor the onComplete callback
-            // (consistent with the non-empty path, where Iterators.forEach runs it after the last line).
+        for (final File file : files) {
+            checkLineSource(file, "'files' cannot hold a null element");
+
+            if (file.isDirectory()) {
+                // Feed the same depth-first traversal as walk directly into the
+                // iterator list, avoiding a second list of all matching files.
+                try (DepthFirstFileIterator entries = new DepthFirstFileIterator(file, true, true)) {
+                    while (entries.hasNext()) {
+                        final File child = entries.next();
+                        if (isRegularLineSource(child)) {
+                            checkLineSource(child, cs.files);
+                            if (count > 0) {
+                                iterators.add(new LazyFileLineIterator(child, charset));
+                            }
+                        }
+                    }
+                }
+            } else if (count > 0) {
+                iterators.add(new LazyFileLineIterator(file, charset));
+            }
+        }
+
+        if (iterators.isEmpty()) {
             onComplete.run();
-
             return;
         }
 
-        // Not named "cs": that is the parameter-name constants class, used above.
-        final Charset lineCharset = checkCharset(charset);
-
-        // Iterators open their file lazily (see LazyFileLineIterator): at most readThreadNum files are open
-        // concurrently instead of one descriptor per file up front, so a directory with a very large number
-        // of files no longer exhausts the process's file descriptors.
-        final List<LazyFileLineIterator> iterators = new ArrayList<>(files.size());
         // On the parallel path Iterators.forEach abandons its workers after a bounded cancellation wait (an
         // interrupt, or a failed submission), and an abandoned worker may still be inside a read: closing that
         // reader would pin this thread behind it (see LazyFileLineIterator.release). The readers are closed only
@@ -20380,35 +19695,21 @@ public final class IOUtil {
         // the file handles are released - which is what a close is for.
         boolean readersFree = readThreadNum == 0 && processThreadNum == 0;
 
-        try { //NOSONAR
-            for (final File subFile : files) {
-                // Named after the parameter the caller passed: this method has no 'file' argument.
-                checkLineSource(subFile, "'files' cannot hold a null element");
-
-                // A directory is expanded; anything else that exists - a regular file, and also a FIFO or a
-                // character device such as /dev/stdin - is read as it is. See checkLineSource(..).
-                if (subFile.isDirectory()) {
-                    for (final File subSubFile : listFiles(subFile, true, readable_entries_filter)) {
-                        // Validated up front, as forEachLine(File dir) validates the same children: a directory
-                        // element used to fail only when an unreadable child was opened, after earlier files had
-                        // already been processed, and with the platform's wording instead of this class's.
-                        checkLineSource(subSubFile, cs.files);
-                        iterators.add(new LazyFileLineIterator(subSubFile, lineCharset));
-                    }
-                } else {
-                    iterators.add(new LazyFileLineIterator(subFile, lineCharset));
-                }
+        try {
+            if (readersFree) {
+                Iterators.forEach(iterators, lineOffset, count, lineAction, onComplete);
+            } else {
+                Iterators.forEach(iterators,
+                        Iterators.IterateOptions.builder()
+                                .offset(lineOffset)
+                                .count(count)
+                                .readThreads(readThreadNum)
+                                .processThreads(processThreadNum)
+                                .queueSize(queueSize)
+                                .build(),
+                        lineAction, onComplete);
             }
 
-            Iterators.forEach(iterators,
-                    Iterators.IterateOptions.builder()
-                            .offset(lineOffset)
-                            .count(count)
-                            .readThreads(readThreadNum)
-                            .processThreads(processThreadNum)
-                            .queueSize(queueSize)
-                            .build(),
-                    lineAction, onComplete);
             readersFree = readThreadNum == 0;
         } finally {
             for (final LazyFileLineIterator iter : iterators) {
@@ -20418,8 +19719,7 @@ public final class IOUtil {
     }
 
     /**
-     * Shared implementation for every {@code forEachLine(File, ..)} overload: validates the source and expands a
-     * directory into its files before handing off to the collection core.
+     * Uses the same file validation and directory expansion for a single source and a collection.
      * @throws IllegalArgumentException if {@code source}, {@code lineAction}, or {@code onComplete} is null,
      *         or an offset, count, thread count, or queue size is negative
      * @throws UncheckedIOException if the source cannot be inspected, opened, or read
@@ -20432,16 +19732,26 @@ public final class IOUtil {
             final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
             throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
         N.checkArgNotNull(source, cs.source);
+        doForEachLine(List.of(source), lineOffset, count, readThreadNum, processThreadNum, queueSize, charset, lineAction, onComplete);
+    }
+
+    private static void checkLineArguments(final long lineOffset, final long count, final Throwables.Consumer<?, ?> lineAction,
+            final Throwables.Runnable<?> onComplete) {
+        // Keep the caller's parameter name and validate the slice before either callback.
         N.checkArgument(lineOffset >= 0 && count >= 0, "'lineOffset'=%s and 'count'=%s cannot be negative", lineOffset, count);
-        N.checkArgument(readThreadNum >= 0 && processThreadNum >= 0 && queueSize >= 0,
-                "'readThreads'=%s, 'processThreads'=%s and 'queueSize'=%s cannot be negative", readThreadNum, processThreadNum, queueSize);
         N.checkArgNotNull(lineAction, cs.lineAction);
         N.checkArgNotNull(onComplete, cs.onComplete);
+    }
 
-        checkLineSource(source, cs.source);
-
-        doForEachLine(source.isDirectory() ? listFiles(source, true, readable_entries_filter) : Array.asList(source), lineOffset, count, readThreadNum,
-                processThreadNum, queueSize, charset, lineAction, onComplete);
+    // A device or FIFO is read only when explicitly named. Opening one from a
+    // directory walk can block indefinitely while waiting for another process.
+    private static boolean isRegularLineSource(final File file) {
+        try {
+            return Files.isRegularFile(file.toPath());
+        } catch (final InvalidPathException e) {
+            // Preserve entries listed by java.io that the platform cannot represent as a Path.
+            return file.isFile();
+        }
     }
 
     /**
@@ -20485,18 +19795,28 @@ public final class IOUtil {
     private static <E extends Exception, E2 extends Exception> void doForEachLine(final Reader source, final long lineOffset, final long count,
             final int processThreadNum, final int queueSize, final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
             throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
-        N.checkArgNotNull(source, cs.source); // before the shield below wraps it: a null source is a bad argument, not an NPE
-        // Validated here, in the File core's order and wording: left to the IterateOptions builder, a negative
-        // lineOffset was reported as 'offset' - a parameter these overloads do not have - and after lineAction.
-        N.checkArgument(lineOffset >= 0 && count >= 0, "'lineOffset'=%s and 'count'=%s cannot be negative", lineOffset, count);
-        N.checkArgNotNull(lineAction, cs.lineAction);
-        N.checkArgNotNull(onComplete, cs.onComplete);
+        N.checkArgNotNull(source, cs.source);
+        checkLineArguments(lineOffset, count, lineAction, onComplete);
+        if (count == 0) {
+            onComplete.run();
+            return;
+        }
 
-        // LineIterator closes its reader when a read fails; the caller's reader is shielded so that the
-        // "not closed by this method" promise holds on the failure path as well as on the success path.
-        Iterators.forEach(new LineIterator(shieldFromClose(source)),
-                Iterators.IterateOptions.builder().offset(lineOffset).count(count).processThreads(processThreadNum).queueSize(queueSize).build(), lineAction,
-                onComplete);
+        processLines(source, lineOffset, count, processThreadNum, queueSize, lineAction, onComplete);
+    }
+
+    private static <E extends Exception, E2 extends Exception> void processLines(final Reader source, final long lineOffset, final long count,
+            final int processThreadNum, final int queueSize, final Throwables.Consumer<? super String, E> lineAction, final Throwables.Runnable<E2> onComplete)
+            throws E, E2 {
+        // The caller retains ownership even when the iterator encounters a read failure.
+        final LineIterator lines = new LineIterator(source, false);
+        if (processThreadNum == 0) {
+            Iterators.forEach(lines, lineOffset, count, lineAction, onComplete);
+        } else {
+            Iterators.forEach(lines,
+                    Iterators.IterateOptions.builder().offset(lineOffset).count(count).processThreads(processThreadNum).queueSize(queueSize).build(),
+                    lineAction, onComplete);
+        }
     }
 
     /**
@@ -20511,16 +19831,15 @@ public final class IOUtil {
     private static <E extends Exception, E2 extends Exception> void doForEachLine(final InputStream source, final long lineOffset, final long count,
             final int processThreadNum, final int queueSize, final Charset charset, final Throwables.Consumer<? super String, E> lineAction,
             final Throwables.Runnable<E2> onComplete) throws IllegalArgumentException, UncheckedIOException, UncheckedInterruptedException, E, E2 {
-        N.checkArgNotNull(source, cs.source); // before the shield below wraps it: a null source is a bad argument, not an NPE
-        // See the Reader core: validated before a pooled reader is taken, in the File core's order and wording.
-        N.checkArgument(lineOffset >= 0 && count >= 0, "'lineOffset'=%s and 'count'=%s cannot be negative", lineOffset, count);
-        N.checkArgNotNull(lineAction, cs.lineAction);
-        N.checkArgNotNull(onComplete, cs.onComplete);
+        N.checkArgNotNull(source, cs.source);
+        checkLineArguments(lineOffset, count, lineAction, onComplete);
+        if (count == 0) {
+            onComplete.run();
+            return;
+        }
 
-        // Decode with the caller's charset. The decoder is not closed on the success path (Objectory.recycle(..)
-        // does not close the underlying source), and when a read fails LineIterator closes the pooled reader -
-        // which would close the decoder and, through it, the caller's stream - so the stream is shielded.
-        final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(shieldFromClose(source), charset));
+        // Neither the borrowed iterator nor recycling the buffer closes the decoder or the caller's stream.
+        final BufferedReader br = Objectory.createBufferedReader(createReader(source, charset));
 
         // On the parallel path Iterators.forEach abandons its workers after a bounded cancellation wait
         // (an interrupt, or a failed submission), and an abandoned worker may still be inside br.readLine().
@@ -20530,119 +19849,16 @@ public final class IOUtil {
         // is still filling to the next pool user, which then reads the abandoned stream's bytes. So the
         // reader goes back to the pool only when no worker can still own it: on the single-threaded path,
         // or after a normal return, by which point every worker has exited. Otherwise it is simply dropped;
-        // it holds nothing but a buffer and the shielded, caller-owned stream, which is never closed here.
+        // it holds only the buffer and a decoder over the caller-owned stream.
         boolean safeToRecycle = processThreadNum == 0;
 
         try {
-            doForEachLine(br, lineOffset, count, processThreadNum, queueSize, lineAction, onComplete);
+            processLines(br, lineOffset, count, processThreadNum, queueSize, lineAction, onComplete);
             safeToRecycle = true;
         } finally {
             if (safeToRecycle) {
                 Objectory.recycle(br);
             }
-        }
-    }
-
-    /**
-     * A view of the caller's reader whose {@code close()} does nothing, for the line iteration engine.
-     *
-     * <p>{@link LineIterator#hasNext()} closes its reader when a read fails. Every {@code forEachLine(Reader, ..)}
-     * overload promises not to close the caller's reader, and on the success path none of them did; on the failure
-     * path the iterator closed it. A caller-owned {@link java.io.BufferedReader} is still read through directly - the
-     * view is itself a {@code BufferedReader} that delegates every read, so the iterator adds no buffer of its own -
-     * and any other reader is wrapped exactly as before.
-     *
-     * @param source the caller's reader; must not be {@code null}.
-     * @return a reader over {@code source} that ignores {@code close()}.
-     */
-    private static Reader shieldFromClose(final Reader source) {
-        return source instanceof java.io.BufferedReader ? new NonClosingBufferedReader((java.io.BufferedReader) source) : new NonClosingReader(source);
-    }
-
-    /**
-     * A view of the caller's stream whose {@code close()} does nothing (see {@link #shieldFromClose(Reader)}).
-     *
-     * @param source the caller's stream; must not be {@code null}.
-     * @return a stream over {@code source} that ignores {@code close()}.
-     */
-    private static InputStream shieldFromClose(final InputStream source) {
-        return new java.io.FilterInputStream(source) {
-            @Override
-            public void close() {
-                // the caller owns the source
-            }
-        };
-    }
-
-    /**
-     * {@link #shieldFromClose(Reader)} for a reader that is not buffered.
-     */
-    private static final class NonClosingReader extends java.io.FilterReader {
-        NonClosingReader(final Reader in) {
-            super(in);
-        }
-
-        @Override
-        public void close() {
-            // the caller owns the source
-        }
-    }
-
-    /**
-     * {@link #shieldFromClose(Reader)} for a reader that is already a {@link java.io.BufferedReader}: every read is
-     * delegated, so the caller's buffer keeps being the only one.
-     */
-    private static final class NonClosingBufferedReader extends java.io.BufferedReader {
-        private final java.io.BufferedReader delegate;
-
-        NonClosingBufferedReader(final java.io.BufferedReader delegate) {
-            super(delegate, 1);
-            this.delegate = delegate;
-        }
-
-        @Override
-        public String readLine() throws IOException {
-            return delegate.readLine();
-        }
-
-        @Override
-        public int read() throws IOException {
-            return delegate.read();
-        }
-
-        @Override
-        public int read(final char[] cbuf, final int offset, final int length) throws IOException {
-            return delegate.read(cbuf, offset, length);
-        }
-
-        @Override
-        public long skip(final long n) throws IOException {
-            return delegate.skip(n);
-        }
-
-        @Override
-        public boolean ready() throws IOException {
-            return delegate.ready();
-        }
-
-        @Override
-        public boolean markSupported() {
-            return delegate.markSupported();
-        }
-
-        @Override
-        public void mark(final int readAheadLimit) throws IOException {
-            delegate.mark(readAheadLimit);
-        }
-
-        @Override
-        public void reset() throws IOException {
-            delegate.reset();
-        }
-
-        @Override
-        public void close() {
-            // the caller owns the source
         }
     }
 
@@ -20676,6 +19892,12 @@ public final class IOUtil {
         }
     }
 
+    // ZipEntry.isDirectory() only recognizes '/'. Treat Windows-style directory names
+    // consistently when extracting and when selecting the first file for content reads.
+    private static boolean isZipDirectory(final String name) {
+        return name.endsWith("/") || name.endsWith("\\");
+    }
+
     /**
      * Opens a file and returns an input stream. File-name checks for {@code .gz} and {@code .zip}
      * are case-insensitive; ZIP files are read from their first non-directory entry.
@@ -20683,7 +19905,7 @@ public final class IOUtil {
      * @param source the file to open, must not be {@code null}.
      * @param outputZipFile a holder for the ZipFile if the source is a .zip file.
      * @return an InputStream for reading the file.
-     * @throws IOException if opening {@code source} , reading its compressed header, or opening its first ZIP file entry fails, or the ZIP
+     * @throws IOException if opening {@code source}, reading its compressed header, or opening its first ZIP file entry fails, or the ZIP
      *         archive has no file entries
      */
     private static InputStream openFile(final File source, final Holder<ZipFile> outputZipFile) throws IOException {
@@ -20699,7 +19921,7 @@ public final class IOUtil {
      * @param sampleScale optional; when given, it is filled in with a byte counter and the total that counter is
      *        measured against, so that a caller sampling the head of the stream can scale up to the whole source.
      * @return an InputStream for reading the file.
-     * @throws IOException if opening {@code source} , reading its compressed header, or opening its first ZIP file entry fails, or the ZIP
+     * @throws IOException if opening {@code source}, reading its compressed header, or opening its first ZIP file entry fails, or the ZIP
      *         archive has no file entries
      */
     private static InputStream openFile(final File source, final Holder<ZipFile> outputZipFile, final SampleScale sampleScale) throws IOException {
@@ -20728,7 +19950,7 @@ public final class IOUtil {
                 while (entries.hasMoreElements()) {
                     final ZipEntry candidate = entries.nextElement();
 
-                    if (!candidate.isDirectory()) {
+                    if (!isZipDirectory(candidate.getName())) {
                         ze = candidate;
                         break;
                     }
@@ -20741,14 +19963,21 @@ public final class IOUtil {
                 // A ZipFile is random-access, so there is no raw stream to count under the entry. Count the
                 // entry's decompressed bytes instead and scale against its declared uncompressed size, which the
                 // central directory already carries (-1 when unknown, which simply disables scaling).
-                is = scaleBy(zf.getInputStream(ze), sampleScale, ze.getSize());
+                is = scaleBy(new CountingInputStream(zf.getInputStream(ze), ze), sampleScale, ze.getSize());
                 outputZipFile.setValue(zf);
             } catch (final Throwable e) {
                 closeSuppressing(zf, e);
                 throw e;
             }
         } else {
-            is = scaleByLengthOf(openFileInputStream(source), sampleScale, source);
+            final FileInputStream fis = openFileInputStream(source);
+            try {
+                is = scaleByLengthOf(fis, sampleScale, source);
+            } catch (final Throwable e) {
+                // A failed size lookup during line sampling must not strand the open stream.
+                closeSuppressing(fis, e);
+                throw e;
+            }
         }
 
         return is;
@@ -20781,47 +20010,61 @@ public final class IOUtil {
         }
     }
 
-    /**
-     * Converts a CharSequence to a byte array using the specified charset.
-     *
-     * @param charSequence      the CharSequence to convert.
-     * @param charset the charset to use for encoding; if {@code null}, the default charset (UTF-8) is used.
-     * @return the byte array representation of the CharSequence.
-     */
-    private static byte[] toByteArray(final CharSequence charSequence, final Charset charset) {
-        return String.valueOf(charSequence).getBytes(checkCharset(charset));
+    // A custom encoder can fail while it is being created or invoked. Keep its
+    // complete conversion ahead of any file creation or truncation.
+    private static boolean useStreamingEncoder(final int length, final Charset charset) {
+        return length > Objectory.BUFFER_SIZE && isJdkCharset(charset);
+    }
+
+    private static void writeTextFile(final String text, final Charset charset, final File file, final boolean append, final boolean newLine)
+            throws IOException {
+        if (useStreamingEncoder(text.length(), charset)) {
+            try (Writer writer = openValidatedFileWriter(file, charset, append)) {
+                copyChars(new StringReader(text), 0, text.length(), writer, false, false);
+                if (newLine) {
+                    writer.write(LINE_SEPARATOR_UNIX);
+                }
+            }
+        } else {
+            final String content = newLine ? text + LINE_SEPARATOR_UNIX : text;
+            final byte[] encoded = content.isEmpty() ? N.EMPTY_BYTE_ARRAY : content.getBytes(charset);
+
+            if (append) {
+                append(encoded, file);
+            } else {
+                write(encoded, file);
+            }
+        }
+    }
+
+    private static void writeEncoded(final Reader text, final int length, final Charset charset, final OutputStream output) throws IOException {
+        // One encoder keeps split surrogate pairs together and emits a BOM only once.
+        // Close only on success. A stateful encoder can write a final shift sequence
+        // even after the destination failed. The wrapper owns no external resource.
+        @SuppressWarnings("resource")
+        final Writer encoder = new OutputStreamWriter(new NonClosingOutputStream(output, false), charset);
+        copyChars(text, 0, length, encoder, false, false);
+        encoder.close();
     }
 
     /**
-     * Immutable options for the {@link IOUtil#forEachLine(File, LineIterationOptions, Throwables.Consumer)} family: the
-     * slicing and concurrency knobs of {@link Iterators.IterateOptions}, plus the {@code charset} the source is
-     * decoded with.
+     * Immutable slicing, decoding and concurrency settings for {@link IOUtil#forEachLine(File, LineIterationOptions, Throwables.Consumer)}
+     * and its overloads. The positional overloads run on the calling thread and decode bytes as UTF-8.
      *
-     * <p>This is the only way to give {@code forEachLine} a charset, and the only way to ask it for concurrency. The
-     * positional overloads cover {@code offset}/{@code count} alone and always read UTF-8 on the calling thread.</p>
+     * <p>{@code offset} and {@code count} select lines across the combined input before processing.
+     * When {@code count} is zero, the arguments and file sources are still validated. No decoder is
+     * created, no lines are read or skipped, and a supplied completion callback runs once.</p>
      *
-     * <p><b>Why this is not an extension of {@code Iterators.IterateOptions}:</b> a charset is a decoding concern,
-     * and {@code Iterators} iterates elements of any type. A separate class also lets
-     * {@code Iterators.IterateOptions} stay a {@code final} value type, and the deliberately distinct <i>name</i>
-     * matters as much as the separation: had both been called {@code IterateOptions}, they could not be imported
-     * into one file, and passing the charset-less one would have compiled and silently meant UTF-8 instead of
-     * failing.</p>
+     * <p>{@code readThreads} enables dedicated readers for files and directories. Multiple readers
+     * can change the order in which files contribute lines and therefore the selected slice.
+     * For caller-owned streams and readers, dedicated readers are disabled to avoid background
+     * read-ahead after a successful return. Normal buffering can still consume bytes or characters
+     * beyond the last selected line. {@code charset} applies only to byte sources.</p>
      *
-     * <p><b>Field meanings.</b> {@code offset} and {@code count} slice the combined line stream before processing.
-     * They select the same lines whatever {@code processThreads} is - only the processing order varies - and only
-     * {@code readThreads > 0}, which reads several files concurrently, makes the selection across files unstable.
-     * {@code readThreads} enables dedicated reader workers; it is honoured by the {@code File} and
-     * {@code Collection<File>} overloads, whose files this class opens and releases itself. The {@code InputStream}
-     * and {@code Reader} forms ignore it: a reader worker reads ahead into the hand-off queue, which on a
-     * caller-owned source would consume lines beyond {@code offset + count} and could keep reading that source on a
-     * pool thread after the call returns. Use {@code processThreads} there - its workers read exactly the selected
-     * lines. {@code processThreads} controls concurrent calls to the line action.
-     * Without dedicated readers, processing workers also read the source; reading stays on the calling thread
-     * only when both effective reader and processing thread counts are zero.
-     * {@code queueSize} sizes the hand-off buffer between the reader threads and the line action, so it only
-     * takes effect when {@code readThreads > 0}; {@code 0} lets the implementation choose. {@code charset}
-     * decodes the source and is ignored by the {@code Reader} overloads, which receive characters that are
-     * already decoded.</p>
+     * <p>{@code processThreads} controls concurrent calls to the line action. It can change the order of
+     * processing. Without dedicated readers, the processing workers also read the source. When both
+     * effective thread counts are zero, the calling thread performs all work. {@code queueSize} only
+     * applies to dedicated readers and defaults to an implementation-selected size.</p>
      *
      * <p><b>What {@code readThreads} buys, and what it costs.</b> Across several files it reads them
      * concurrently. Over a <i>single</i> {@code File} it cannot do that - there is one source - but it is not
@@ -20869,6 +20112,10 @@ public final class IOUtil {
     @Value
     @Accessors(fluent = true)
     public static final class LineIterationOptions {
+
+        /** Shared "no slicing, caller-thread reading and processing, UTF-8" options for the {@code forEachLine} builder overloads. */
+        private static final LineIterationOptions DEFAULT = LineIterationOptions.builder().build();
+
         /**
          * Number of lines to skip before the first one is passed to the action. Non-negative; defaults to 0.
          */
@@ -20876,7 +20123,8 @@ public final class IOUtil {
         private long offset = 0;
 
         /**
-         * Maximum number of lines to pass to the action. Non-negative; defaults to {@link Long#MAX_VALUE}.
+         * Maximum number of lines to pass to the action. A zero count selects no lines and skips no input.
+         * Defaults to {@link Long#MAX_VALUE}.
          */
         @Builder.Default
         private long count = Long.MAX_VALUE;

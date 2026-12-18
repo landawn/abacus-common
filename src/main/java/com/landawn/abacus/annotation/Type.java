@@ -132,6 +132,10 @@ public @interface Type {
      *   <li>Be thread-safe if used in concurrent contexts</li>
      * </ul>
      *
+     * <p>The handler's {@link com.landawn.abacus.type.Type#name() name} identifies the conversion.
+     * Properties using the same name and implementation share the registered handler. A name
+     * already assigned to a different handler causes bean metadata initialization to fail.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * public class EncryptedStringType extends AbstractType<String> {

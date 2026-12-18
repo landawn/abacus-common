@@ -43,11 +43,8 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  *   <li>Current time - last access time &gt; max idle time</li>
  * </ul>
  *
- * <p><b>Accessor naming:</b> {@code ActivityPrint} is a hand-written mutable class and intentionally
- * uses JavaBean {@code getXxx} accessors ({@link #getMaxLiveTime()}, {@link #getLastAccessTime()}, …)
- * with fluent {@code setXxx} setters. This differs from the sibling {@link PoolStats}, which is a
- * {@code record} whose accessors are compiler-forced bare nouns. The convention split (JavaBean vs.
- * record-forced) is by design and the existing getter names are kept rather than renamed.</p>
+ * <p>Accessors such as {@link #getMaxLiveTime()} use JavaBean names. Setting a limit returns
+ * this mutable instance for chaining. See {@link PoolStats} for immutable pool-wide statistics.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

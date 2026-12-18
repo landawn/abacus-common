@@ -9,6 +9,7 @@ import java.io.Reader;
 import java.io.StringReader;
 import java.io.Writer;
 import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
 
 import org.junit.jupiter.api.Test;
 
@@ -75,6 +76,16 @@ public class IOUtilIsTest extends IOUtilTestSupport {
     }
 
     @Test
+    public void emptyAndInvalidNamesAreAbsentInNioPredicates() {
+        for (final File file : new File[] { new File(""), new File("invalid\0name") }) {
+            assertFalse(IOUtil.isDirectory(file, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+            assertFalse(IOUtil.isRegularFile(file));
+            assertFalse(IOUtil.isSymbolicLink(file));
+            assertFalse(IOUtil.isSymbolicLinkOrJunction(file));
+        }
+    }
+
+    @Test
     public void testIsDirectory_WithLinkOptions() throws Exception {
         File dir = Files.createTempDirectory(tempFolder, "dir").toFile();
         assertTrue(IOUtil.isDirectory(dir, java.nio.file.LinkOption.NOFOLLOW_LINKS));
@@ -125,13 +136,30 @@ public class IOUtilIsTest extends IOUtilTestSupport {
     }
 
     @Test
-    public void testIsFileNewer_WithReferenceFile() throws Exception {
-        File oldFile = Files.createTempFile(tempFolder, "old", ".txt").toFile();
-        Thread.sleep(100);
-        File newFile = Files.createTempFile(tempFolder, "new", ".txt").toFile();
+    public void testModificationTime_WithReferenceFile() throws Exception {
+        final File oldFile = Files.createTempFile(tempFolder, "old", ".txt").toFile();
+        final File newFile = Files.createTempFile(tempFolder, "new", ".txt").toFile();
+        Files.setLastModifiedTime(oldFile.toPath(), FileTime.fromMillis(newFile.lastModified() - 60_000));
 
-        boolean result = IOUtil.isFileNewer(newFile, oldFile);
-        assertTrue(result);
+        assertTrue(IOUtil.isFileNewer(newFile, oldFile));
+        assertTrue(IOUtil.isFileOlder(oldFile, newFile));
+        assertFalse(IOUtil.isFileNewer(oldFile, oldFile));
+        assertFalse(IOUtil.isFileOlder(oldFile, oldFile));
+    }
+
+    @Test
+    public void epochTimestampStillCountsAsAnExistingFile() {
+        final File epoch = new File(tempFile.getPath()) {
+            @Override
+            public long lastModified() {
+                return 0;
+            }
+        };
+
+        assertTrue(IOUtil.isFileOlder(epoch, new java.util.Date(1)));
+        assertTrue(IOUtil.isFileNewer(epoch, new java.util.Date(-1)));
+        assertFalse(IOUtil.isFileOlder(epoch, epoch));
+        assertFalse(IOUtil.isFileNewer(epoch, epoch));
     }
 
     @Test
@@ -179,16 +207,6 @@ public class IOUtilIsTest extends IOUtilTestSupport {
 
         boolean result = IOUtil.isFileOlder(file, pastDate);
         assertTrue(!result);
-    }
-
-    @Test
-    public void testIsFileOlder_WithReferenceFile() throws Exception {
-        File oldFile = Files.createTempFile(tempFolder, "old", ".txt").toFile();
-        Thread.sleep(100);
-        File newFile = Files.createTempFile(tempFolder, "new", ".txt").toFile();
-
-        boolean result = IOUtil.isFileOlder(oldFile, newFile);
-        assertTrue(result);
     }
 
     // isRegularFile

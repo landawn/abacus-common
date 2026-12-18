@@ -400,11 +400,11 @@ public class DeepReview20261130StepResumeTest extends TestBase {
         assertEquals(0, Stream.of(source2).step(10).first().get().intValue());
         assertEquals(1, source2.nextCalls);
 
-        // the skipped elements are read once each, with one hasNext() per element and two at the end
+        // Each element is read once. The last gap already discovered the end of the source.
         final CountingIter source3 = new CountingIter(10);
         assertEquals(Arrays.asList(0, 4, 8), Stream.of(source3).step(4).toList());
         assertEquals(10, source3.nextCalls);
-        assertEquals(12, source3.hasNextCalls);
+        assertEquals(11, source3.hasNextCalls);
 
         // split before step: each skipped chunk is still one element of the gap
         assertEquals(Arrays.asList(Arrays.asList(0, 1), Arrays.asList(6, 7), Arrays.asList(12)), Stream.of(range(13)).split(2).step(3).toList());
@@ -567,6 +567,11 @@ public class DeepReview20261130StepResumeTest extends TestBase {
             assertWalk("N=1 X N=4 N=7", s -> Stream.of(s).limit(9).step(3), 2);
             assertWalk("N=1 X N=4 N=7 N=10", s -> Stream.of(s).appendIfEmpty(Arrays.asList(-1)).step(3), 3);
             assertWalk("N=1 X N=4 N=7 N=10", s -> Stream.of(s).appendIfEmpty(() -> Stream.of(-1)).step(3), 3);
+            assertWalk("N=0=1 X N=3=4 N=6=7 N=9=10", s -> Stream.of(s).indexed().step(3).map(v -> v.longIndex() + "=" + v.value()), 2);
+            assertWalk("N=0=1 X N=3=4 N=6=7 N=9=10", s -> Stream.of(s).mapToInt(v -> v).indexed().step(3).map(v -> v.longIndex() + "=" + v.value()), 2);
+            // A failure after the first member of the skipped pair must preserve both the gap and the index.
+            assertEquals("N=0=1 X N=3=4 N=6=7 N=9=10",
+                    walk(Stream.of(failing(12, 'n', 3)).mapToInt(v -> v).indexed().step(3).map(v -> v.longIndex() + "=" + v.value()).iterator(), true));
             assertWalk("N=1 X N=4 N=7 N=10", s -> Stream.of(s).ifEmpty(() -> {
             }).step(3), 3);
             assertWalk("N=1 X N=4 N=7 N=10", s -> Stream.defer(() -> Stream.of(s)).step(3), 2);
@@ -818,9 +823,8 @@ public class DeepReview20261130StepResumeTest extends TestBase {
     // No callback runs on a skipped element where it did not before: the mappers, peeks and collector suppliers that
     // step(5) runs over 100 elements are counted as on r169 (the numbers are the base's, from a probe run with --base).
     // An upstream with an advance of its own and no resumable one is skipped by that advance, one call per gap, so the
-    // mapFirst/mapLast of an array-backed stream map nothing they skip, Stream.from(..) and indexed() keep their own
-    // skip, and split/sliding build no skipped chunk or window; an upstream whose advance is the next() loop is read
-    // by next(), as before.
+    // mapFirst/mapLast of an array-backed stream map nothing they skip, Stream.from(..) keeps its own skip,
+    // and split/sliding build no skipped chunk or window. Indexed skips can also report partial progress on failure.
     @Test
     public void testStep_noExtraCallbackOnSkippedElements() {
         final int[] ints = new int[100];
@@ -888,11 +892,12 @@ public class DeepReview20261130StepResumeTest extends TestBase {
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(Stream.of(boxed).mapFirst(f).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(Stream.of(boxed).mapLast(f).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(Stream.from(java.util.stream.Stream.of(boxed)).iteratorEx()));
-        assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(IntStream.of(ints).indexed().iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(Stream.of(list.iterator()).split(3).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(Stream.of(list.iterator()).sliding(2, 2).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_OWN_ADVANCE, ObjIteratorEx.skipKind(Stream.of(list.iterator()).cycled().iteratorEx()));
         // ... and these are read by next(), or skip resumably as their advance does
+        assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(IntStream.of(ints).indexed().iteratorEx()));
+        assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(Stream.of(boxed).indexed().iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_BY_NEXT, ObjIteratorEx.skipKind(Stream.of(list.iterator()).map(f).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(Stream.of(list.iterator()).iteratorEx()));
         assertEquals(ObjIteratorEx.SKIP_RESUMABLY, ObjIteratorEx.skipKind(Stream.of(list).iteratorEx()));
@@ -900,7 +905,7 @@ public class DeepReview20261130StepResumeTest extends TestBase {
     }
 
     // advanceResumably(n, left) called directly: n <= 0 skips nothing, a source shorter than n is exhausted, and a
-    // failure reports in left[0] the elements not consumed (left[0] means something only after a failure) - over a plain
+    // failure reports in left[0] the elements not consumed. A walk that reached the end records END_OF_SOURCE over a plain
     // iterator (the wrapper's loop), a collection, the default walk (map), a failure-atomic iterator and a deferred
     // iterator; and advanceAsBefore for an iterator with an advance of its own.
     @Test
@@ -917,6 +922,7 @@ public class DeepReview20261130StepResumeTest extends TestBase {
         assertEquals(2, plain.nextCalls);
         assertEquals(2, wrapper.next().intValue());
         wrapper.advanceResumably(10, left);
+        assertEquals(ObjIteratorEx.END_OF_SOURCE, left[0]);
         assertFalse(wrapper.hasNext());
 
         final ObjIteratorEx<Integer> failingWrapper = ObjIteratorEx.of(failing(10, 'n', 3));

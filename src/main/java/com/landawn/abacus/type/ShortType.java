@@ -88,17 +88,7 @@ public final class ShortType extends AbstractShortType {
     @MayReturnNull
     @Override
     public Short get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
-        final Object result = rs.getObject(columnIndex);
-
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Short s) {
-            return s;
-        } else if (result instanceof Number) {
-            return Numbers.toShort(result);
-        } else {
-            return Numbers.toShort(result.toString());
-        }
+        return fromColumn(rs.getObject(columnIndex));
     }
 
     /**
@@ -125,16 +115,14 @@ public final class ShortType extends AbstractShortType {
     @MayReturnNull
     @Override
     public Short get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
-        final Object result = rs.getObject(columnName);
+        return fromColumn(rs.getObject(columnName));
+    }
 
-        if (result == null) {
-            return null; // NOSONAR
-        } else if (result instanceof Short s) {
-            return s;
-        } else if (result instanceof Number) {
-            return Numbers.toShort(result);
-        } else {
-            return Numbers.toShort(result.toString());
+    private static Short fromColumn(final Object value) {
+        if (value == null || value instanceof Short) {
+            return (Short) value;
         }
+
+        return Numbers.toShort(value);
     }
 }

@@ -25,6 +25,17 @@ import com.landawn.abacus.util.NoCachingNoUpdating.DisposableDeque;
 public class NoCachingNoUpdatingDisposableDequeTest extends NoCachingNoUpdatingTestSupport {
 
     @Test
+    public void testToCollectionRejectsBackingDequeBeforeCopying() {
+        final Deque<String> source = new ArrayDeque<>();
+        final DisposableDeque<String> view = DisposableDeque.wrap(source);
+
+        assertThrows(IllegalArgumentException.class, () -> view.toCollection(size -> source));
+        source.add("a");
+        assertThrows(IllegalArgumentException.class, () -> view.toCollection(size -> source));
+        assertEquals(List.of("a"), view.toList());
+    }
+
+    @Test
     public void testDisposableDeque_accept() throws Exception {
         Deque<String> data = new ArrayDeque<>();
         data.add("a");

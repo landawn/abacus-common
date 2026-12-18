@@ -12,7 +12,6 @@ import java.sql.SQLException;
 import java.sql.Types;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.MutableChar;
 import com.landawn.abacus.util.N;
@@ -34,11 +33,6 @@ public class MutableCharType extends AbstractType<MutableChar> {
 
     /** The type name constant for MutableChar type identification, equal to {@code "MutableChar"}. */
     public static final String MUTABLE_CHAR = MutableChar.class.getSimpleName();
-
-    // Initialization-on-demand holder breaks the circular <clinit> dependency with TypeFactory.
-    private static final class CharacterTypeHolder {
-        static final Type<Character> INSTANCE = TypeFactory.getType(Character.class);
-    }
 
     /**
      * Constructor for {@code MutableCharType}.
@@ -72,12 +66,6 @@ public class MutableCharType extends AbstractType<MutableChar> {
     /**
      * Converts a {@link MutableChar} object to its single-character string representation.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code MutableChar} object to convert, may be {@code null}
      * @return the single-character string representation, or {@code null} if the input is {@code null}
      * @see #valueOf(String)
@@ -93,10 +81,6 @@ public class MutableCharType extends AbstractType<MutableChar> {
      * A single-character string yields that character; a longer string is parsed as an
      * integer and cast to the corresponding {@code char} (e.g. {@code "65"} yields {@code 'A'}).
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the string to parse, may be {@code null} or empty
      * @return a {@code MutableChar} containing the parsed character,
      *         or {@code null} if the input is {@code null} or empty
@@ -111,6 +95,27 @@ public class MutableCharType extends AbstractType<MutableChar> {
     }
 
     /**
+     * Parses a region using the same rules as {@link #valueOf(String)}.
+     *
+     * @param cbuf the source characters, possibly {@code null}
+     * @param offset the starting index
+     * @param length the number of characters
+     * @return the parsed value, or {@code null} for null or empty input
+     * @throws IndexOutOfBoundsException if the requested region lies outside a non-null array
+     * @throws NumberFormatException if a longer token cannot be parsed as an integer
+     * @throws IllegalArgumentException if the integer is outside the {@code char} range
+     */
+    @Override
+    public MutableChar valueOf(final char[] cbuf, final int offset, final int length)
+            throws IndexOutOfBoundsException, NumberFormatException, IllegalArgumentException {
+        if (getClass() != MutableCharType.class || cbuf == null || length == 0) {
+            // Preserve custom text conversions and the inherited zero-length bounds check.
+            return super.valueOf(cbuf, offset, length);
+        }
+        return MutableChar.of(parseCharSlice(cbuf, offset, length));
+    }
+
+    /**
      * Converts an object to a new {@link MutableChar}, reading it exactly as the {@link Character} type does.
      *
      * <ul>
@@ -122,10 +127,14 @@ public class MutableCharType extends AbstractType<MutableChar> {
      *       range-checked with {@link IllegalArgumentException}, and a fractional number is rejected</li>
      * </ul>
      *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
+     *
      * @param obj the object to convert; may be {@code null}
      * @return a new {@code MutableChar}, or {@code null} if {@code obj} is {@code null} or converts to {@code null}
      * @throws NumberFormatException if {@code obj} cannot be read as a character
      * @throws IllegalArgumentException if {@code obj} is a number outside the {@code char} range
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public MutableChar valueOf(final Object obj) throws NumberFormatException, IllegalArgumentException {
@@ -138,13 +147,11 @@ public class MutableCharType extends AbstractType<MutableChar> {
             return MutableChar.of(mutableChar.value());
         }
 
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return null;
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof MutableChar mutableChar) {
             return MutableChar.of(mutableChar.value());
@@ -152,7 +159,7 @@ public class MutableCharType extends AbstractType<MutableChar> {
             return valueOf(str);
         }
 
-        final Character ch = CharacterTypeHolder.INSTANCE.valueOf(unwrapped);
+        final Character ch = Type.of(Character.class).valueOf(unwrapped);
 
         return ch == null ? null : MutableChar.of(ch);
     }
@@ -209,7 +216,7 @@ public class MutableCharType extends AbstractType<MutableChar> {
         if (x == null) {
             statement.setNull(columnIndex, Types.VARCHAR);
         } else {
-            statement.setString(columnIndex, String.valueOf(x.value()));
+            statement.setString(columnIndex, N.stringOf(x.value()));
         }
     }
 
@@ -229,7 +236,7 @@ public class MutableCharType extends AbstractType<MutableChar> {
         if (x == null) {
             statement.setNull(parameterName, Types.VARCHAR);
         } else {
-            statement.setString(parameterName, String.valueOf(x.value()));
+            statement.setString(parameterName, N.stringOf(x.value()));
         }
     }
 
@@ -237,25 +244,11 @@ public class MutableCharType extends AbstractType<MutableChar> {
      * Appends the character value of a {@link MutableChar} directly to an {@link Appendable}
      * (unquoted, as a single character).
      * Writes the literal string {@code "null"} when {@code x} is {@code null}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying character quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
      *
      * @param appendable the target to write to
      * @param x the {@code MutableChar} to append, may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final MutableChar x) throws NullPointerException, IOException {
@@ -274,15 +267,6 @@ public class MutableCharType extends AbstractType<MutableChar> {
      * When the wrapped character is a single quote, the configured quotation is also a single quote, and the
      * target is a JSON writer, an escaping backslash is emitted before it.
      * Writes {@code "null"} when {@code x} is {@code null}.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying character quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code MutableChar} to write, may be {@code null}
@@ -295,22 +279,9 @@ public class MutableCharType extends AbstractType<MutableChar> {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final char ch = config == null ? 0 : config.getCharQuotation();
-
-            if (ch == 0) {
-                writer.writeCharacter(x.value());
-            } else {
-                writer.write(ch);
-
-                // The backslash is a JSON escape for a single quote inside single quotes. It used to be written to
-                // every CharacterWriter, leaving a stray '\' in XML/CSV text, so it is limited to JSON writers.
-                if (x.value() == '\'' && ch == '\'' && writer instanceof BufferedJsonWriter) {
-                    writer.write('\\');
-                }
-
-                writer.writeCharacter(x.value());
-                writer.write(ch);
-            }
+            // The writer can invoke callbacks. Escape and emit the same snapshot even if they mutate x.
+            final char value = x.value();
+            AbstractCharacterType.writeCharacter(writer, value, config);
         }
     }
 }

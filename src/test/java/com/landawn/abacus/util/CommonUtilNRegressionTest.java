@@ -13,6 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,6 +29,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.LongSupplier;
 
 import org.junit.jupiter.api.Test;
 
@@ -201,25 +204,31 @@ public class CommonUtilNRegressionTest extends TestBase {
             CommonUtil.shuffle(a, plain);
         }
 
-        // Calibrated against a plain java.util.Random in the same run rather than against a fixed wall-clock
-        // budget, so the guard keeps discriminating on a slow or loaded machine. A shared SecureRandom was
-        // measured at ~34x this reference; ThreadLocalRandom is within noise of it.
-        final long referenceMillis = millisFor(() -> CommonUtil.shuffle(a, plain));
-        final long defaultMillis = millisFor(() -> CommonUtil.shuffle(a));
+        // A process pause between samples can make the faster generator appear much slower. Measure
+        // the calling thread when available and use the median to reject isolated scheduling or JIT delays.
+        final ThreadMXBean bean = ManagementFactory.getThreadMXBean();
+        final boolean cpuTime = bean.isCurrentThreadCpuTimeSupported() && bean.isThreadCpuTimeEnabled() && bean.getCurrentThreadCpuTime() >= 0;
+        final LongSupplier clock = cpuTime ? bean::getCurrentThreadCpuTime : System::nanoTime;
+        final long referenceMillis = medianMillis(clock, () -> CommonUtil.shuffle(a, plain));
+        final long defaultMillis = medianMillis(clock, () -> CommonUtil.shuffle(a));
 
         assertTrue(defaultMillis < 5 * referenceMillis + 50, "200 shuffles of int[10000] took " + defaultMillis + " ms against " + referenceMillis
                 + " ms for an explicit java.util.Random; the default RNG looks like a SecureRandom again");
     }
 
-    /** Runs {@code op} 200 times and returns the elapsed milliseconds. */
-    private static long millisFor(final Runnable op) {
-        final long t0 = System.nanoTime();
+    private static long medianMillis(final LongSupplier clock, final Runnable op) {
+        final long[] samples = new long[3];
 
-        for (int i = 0; i < 200; i++) {
-            op.run();
+        for (int sample = 0; sample < samples.length; sample++) {
+            final long start = clock.getAsLong();
+            for (int i = 0; i < 200; i++) {
+                op.run();
+            }
+            samples[sample] = clock.getAsLong() - start;
         }
 
-        return (System.nanoTime() - t0) / 1_000_000L;
+        Arrays.sort(samples);
+        return samples[1] / 1_000_000L;
     }
 
     // ================================================================================================

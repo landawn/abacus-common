@@ -26,6 +26,7 @@ import java.io.StringReader;
 import java.io.Writer;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -36,7 +37,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
@@ -47,6 +47,7 @@ import javax.xml.parsers.SAXParserFactory;
 import javax.xml.stream.StreamFilter;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLOutputFactory;
+import javax.xml.stream.XMLResolver;
 import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import javax.xml.stream.XMLStreamWriter;
@@ -93,8 +94,10 @@ import jakarta.xml.bind.Marshaller;
 import jakarta.xml.bind.Unmarshaller;
 
 /**
- * A comprehensive utility class providing various XML processing capabilities including JAXB marshalling/unmarshalling,
- * DOM manipulation, SAX parsing, StAX processing, and XML transformation operations.
+ * XML helpers for DOM, SAX, StAX, transformations, and JAXB binding.
+ *
+ * <p>The JDK XML operations can be used without Jakarta XML Binding. Calling a JAXB operation requires
+ * the Jakarta XML Binding API and a compatible provider.</p>
  *
  * <p>This class offers a wide range of static methods for:</p>
  * <ul>
@@ -188,7 +191,8 @@ public final class XmlUtil {
         saxParserFactory.setNamespaceAware(true);
     }
 
-    private static final Queue<WeakReference<SAXParser>> saxParserPool = new ArrayBlockingQueue<>(POOL_SIZE);
+    // Both pools are bounded and guarded by their own monitor. They never wait for space.
+    private static final Queue<WeakReference<CachedSAXParser>> saxParserPool = new ArrayDeque<>(POOL_SIZE);
 
     // Hardened DOM builder configuration and weakly held reusable builder pool.
     private static final DocumentBuilderFactory docBuilderFactory = DocumentBuilderFactory.newInstance();
@@ -208,7 +212,7 @@ public final class XmlUtil {
         docBuilderFactory.setNamespaceAware(true);
     }
 
-    private static final Queue<WeakReference<DocumentBuilder>> contentDocBuilderPool = new ArrayBlockingQueue<>(POOL_SIZE);
+    private static final Queue<WeakReference<CachedDocumentBuilder>> contentDocBuilderPool = new ArrayDeque<>(POOL_SIZE);
 
     private static final XMLInputFactory xmlInputFactory = XMLInputFactory.newInstance();
 
@@ -222,32 +226,12 @@ public final class XmlUtil {
         setXmlInputFactoryProperty(XMLInputFactory.IS_REPLACING_ENTITY_REFERENCES, true);
         setXmlInputFactoryResolver();
 
-        try {
-            if (Class.forName("com.ctc.wstx.stax.WstxInputFactory").isAssignableFrom(xmlInputFactory.getClass())) {
-                // xmlInputFactory.setProperty("com.ctc.wstx.inputBufferLength", BUFFER_SIZE);
-            } else {
-                if (logger.isWarnEnabled()) {
-                    logger.warn("It's recommended to use woodstox: https://github.com/FasterXML/woodstox");
-                }
-
-                // xmlInputFactory.setProperty("javax.xml.stream.bufferSize", BUFFER_SIZE);   // 8KB buffer
-            }
-        } catch (final Throwable e) {
-            if (logger.isWarnEnabled()) {
-                logger.warn("It's recommended to use woodstox: https://github.com/FasterXML/woodstox");
-            }
-
-            // xmlInputFactory.setProperty("javax.xml.stream.bufferSize", BUFFER_SIZE);   // 8KB buffer
-        }
     }
 
-    // private static final Queue<DocumentBuilder> xmlInputPool = new ArrayBlockingQueue<>(POOL_SIZE);
     private static final XMLOutputFactory xmlOutputFactory = XMLOutputFactory.newInstance();
-    // private static final Queue<DocumentBuilder> xmlOutputPool = new ArrayBlockingQueue<>(POOL_SIZE);
 
     // Hardened transformer configuration.
     private static final TransformerFactory transformerFactory = TransformerFactory.newInstance();
-    // private static final Queue<DocumentBuilder> xmlTransferPool = new ArrayBlockingQueue<>(POOL_SIZE);
 
     static {
         try {
@@ -264,32 +248,34 @@ public final class XmlUtil {
         setTransformerFactoryAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "");
     }
 
-    // JAXB contexts and XML node-name metadata.
-    private static final LoaderJaxbCache<String> pathJaxbContextPool = new LoaderJaxbCache<>();
-
-    private static final ClassValue<LoaderJaxbCache<Boolean>> classJaxbContextPool = new ClassValue<>() {
-        @Override
-        protected LoaderJaxbCache<Boolean> computeValue(final Class<?> type) {
-            return new LoaderJaxbCache<>();
-        }
-    };
-
-    private static final Map<String, NodeType> nodeTypePool = new HashMap<>();
-
-    static {
-        nodeTypePool.put(XmlConstants.ARRAY, NodeType.ARRAY);
-        nodeTypePool.put(XmlConstants.LIST, NodeType.COLLECTION);
-        nodeTypePool.put(XmlConstants.SET, NodeType.COLLECTION);
-        nodeTypePool.put(XmlConstants.COLLECTION, NodeType.COLLECTION);
-        nodeTypePool.put(XmlConstants.E, NodeType.ELEMENT);
-        nodeTypePool.put(XmlConstants.MAP, NodeType.MAP);
-        nodeTypePool.put(XmlConstants.ENTRY, NodeType.ENTRY);
-        nodeTypePool.put(XmlConstants.KEY, NodeType.KEY);
-        nodeTypePool.put(XmlConstants.VALUE, NodeType.VALUE);
-    }
-
     private XmlUtil() {
         // Utility class - prevent instantiation
+    }
+
+    // Keep StAX configuration independent of initialization of the DOM, SAX and JAXB factories.
+    static final class Stax {
+        private Stax() {
+        }
+
+        static void installRejectingResolver(final XMLInputFactory factory) {
+            final XMLResolver rejectingResolver = (publicId, systemId, baseUri, namespace) -> {
+                throw new XMLStreamException("External XML entity resolution is disabled");
+            };
+            final XMLResolver installedResolver;
+
+            try {
+                factory.setXMLResolver(rejectingResolver);
+                installedResolver = factory.getXMLResolver();
+            } catch (final RuntimeException e) {
+                throw new IllegalStateException("The XMLInputFactory does not support a rejecting XMLResolver", e);
+            }
+
+            // Verify outside the try block so our own IllegalStateException is not caught and double-wrapped.
+            // A provider can ignore the setter and return its previous, non-null resolver.
+            if (installedResolver != rejectingResolver) {
+                throw new IllegalStateException("XMLInputFactory ignored required XMLResolver");
+            }
+        }
     }
 
     /**
@@ -442,13 +428,7 @@ public final class XmlUtil {
      */
     private static void setXmlInputFactoryResolver() {
         try {
-            xmlInputFactory.setXMLResolver((publicID, systemID, baseURI, namespace) -> {
-                throw new XMLStreamException("External entity resolution is disabled");
-            });
-
-            if (xmlInputFactory.getXMLResolver() == null) {
-                throw new IllegalStateException("XMLInputFactory ignored XMLResolver");
-            }
+            Stax.installRejectingResolver(xmlInputFactory);
         } catch (Exception e) { // NOSONAR
             logFactoryFailure("XMLInputFactory", "XMLResolver", e);
         }
@@ -472,8 +452,10 @@ public final class XmlUtil {
     }
 
     /**
-     * Marshals the given JAXB bean into an XML string.
-     * The JAXBContext is weakly cached for the bean's class and current context loader; see the class-level cache policy.
+     * Marshals a JAXB bean or {@link jakarta.xml.bind.JAXBElement} into an XML string.
+     * For a wrapped value the context binds the declared element type, including when
+     * the value is nil, and the runtime class when different. Contexts are cached
+     * weakly per model and context class loader.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -495,7 +477,7 @@ public final class XmlUtil {
      * // xml contains a <person> element with <name>John</name> and <age>30</age>.
      * }</pre>
      *
-     * @param jaxbBean The JAXB-annotated bean to be marshalled (must not be {@code null})
+     * @param jaxbBean the JAXB root bean or element wrapper to marshal (must not be {@code null})
      * @return The XML string representation of the JAXB bean, decoded as UTF-8
      * @throws IllegalArgumentException if {@code jaxbBean} is {@code null}
      * @throws RuntimeException if marshalling fails (e.g. a {@code JAXBException} is raised)
@@ -506,22 +488,16 @@ public final class XmlUtil {
     public static String marshal(final Object jaxbBean) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
         N.checkArgNotNull(jaxbBean, cs.jaxbBean);
 
-        final Class<?> cls = jaxbBean.getClass();
         final ByteArrayOutputStream writer = Objectory.createByteArrayOutputStream();
 
         try {
-            final JAXBContext jc = jaxbContext(cls);
-
-            final Marshaller marshaller = jc.createMarshaller();
-            marshaller.marshal(jaxbBean, writer);
+            Jaxb.marshal(jaxbBean, writer);
             writer.flush();
 
             // JAXB's default output encoding for an OutputStream is UTF-8 (and the emitted XML
             // declaration says so); decode the bytes as UTF-8 rather than the platform default
             // charset, which would corrupt non-ASCII content on non-UTF-8 JVMs.
             return writer.toString(Charsets.UTF_8);
-        } catch (final JAXBException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
@@ -531,9 +507,16 @@ public final class XmlUtil {
 
     /**
      * Unmarshals the given XML string into an object of the specified class.
-     * The JAXBContext is weakly cached for the target class and current context loader; see the class-level cache policy.
+     * For an element declared by a JAXB registry, request its value type. This method
+     * unwraps the {@link jakarta.xml.bind.JAXBElement} and returns its value, or
+     * {@code null} for a nil element. A wrapper alone cannot identify the model.
+     * Typed scalar roots accept the corresponding primitive class. For example, a root
+     * carrying the XML Schema type {@code int} yields an {@code Integer} for {@code int.class}.
+     * Contexts are cached weakly per target class and context class loader.
      * Parsing uses the security-hardened StAX factory, and the internal stream reader is closed
      * before this method returns or propagates a parsing failure.
+     * A close exception is ignored on success. If unmarshalling fails, any close failure
+     * is attached to the original exception when suppression is enabled.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -543,15 +526,16 @@ public final class XmlUtil {
      * }</pre>
      *
      * @param <T> The type of the object to be returned
-     * @param targetClass The class of the object to be returned (must be JAXB-annotated)
+     * @param targetClass the JAXB model or value class to return
      * @param xml The XML string to be unmarshalled (must not be {@code null})
-     * @return The unmarshalled object of the specified class
+     * @return the unmarshalled object of the specified class, or {@code null} for a nil element
      * @throws IllegalArgumentException if {@code targetClass} or {@code xml} is {@code null}
      * @throws RuntimeException if secure XML parsing or JAXB unmarshalling fails
-     * @throws ClassCastException if the XML root resolves to a JAXB object that is not an instance of {@code targetClass}
+     * @throws ClassCastException if a non-null result is incompatible with the target class or its primitive wrapper
      * @see JAXBContext#newInstance(Class...)
      * @see Unmarshaller#unmarshal(XMLStreamReader)
      */
+    @MayReturnNull
     public static <T> T unmarshal(final Class<? extends T> targetClass, final String xml)
             throws IllegalArgumentException, RuntimeException, ClassCastException {
         N.checkArgNotNull(targetClass, cs.targetClass);
@@ -568,31 +552,50 @@ public final class XmlUtil {
      *
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if a JAXB context or unmarshaller cannot be created for {@code targetClass}, or unmarshalling fails
-     * @throws ClassCastException if the XML root resolves to a JAXB object that is not an instance of {@code targetClass}
+     * @throws ClassCastException if a non-null result is incompatible with the target class or its primitive wrapper
      */
     static <T> T unmarshalAndClose(final Class<? extends T> targetClass, final XMLStreamReader xmlStreamReader)
             throws IllegalArgumentException, RuntimeException, ClassCastException {
+        Throwable primary = null;
         try {
-            final JAXBContext jc = jaxbContext(targetClass);
-
-            final Unmarshaller unmarshaller = jc.createUnmarshaller();
-
-            // A JAXB context also knows related roots; creating it for cls does not enforce the result type.
-            return targetClass.cast(unmarshaller.unmarshal(xmlStreamReader));
-        } catch (final JAXBException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
+            N.checkArgNotNull(targetClass, cs.targetClass);
+            return Jaxb.unmarshal(targetClass, xmlStreamReader);
+        } catch (final RuntimeException | Error e) {
+            primary = e;
+            throw e;
         } finally {
             if (xmlStreamReader != null) {
                 try {
                     xmlStreamReader.close();
-                } catch (final XMLStreamException | RuntimeException e) {
-                    // The public entry point uses an in-memory StringReader and unmarshalling is already complete.
-                    // Do not replace a successful result (or the primary JAXB failure) with a
-                    // provider-specific cleanup failure.
-                    if (logger.isDebugEnabled()) {
-                        logger.debug(e, "Failed to close XMLStreamReader after JAXB unmarshalling");
-                    }
+                } catch (final XMLStreamException | RuntimeException | Error e) {
+                    reportCleanupFailure(primary, e, "Failed to close XMLStreamReader after JAXB unmarshalling");
                 }
+            }
+        }
+    }
+
+    // The public unmarshal path uses an in-memory reader. A provider's close or reset
+    // exception, including a failing diagnostic, must not replace a result or parse failure.
+    private static void reportCleanupFailure(final Throwable primary, final Throwable failure, final String message) {
+        if (primary != null) {
+            ExceptionUtil.transferSuppressed(primary, List.of(failure));
+        }
+        if (failure instanceof Error error) {
+            if (primary == null) {
+                throw error;
+            }
+            return;
+        }
+
+        try {
+            if (logger.isDebugEnabled()) {
+                logger.debug(failure, message);
+            }
+        } catch (final RuntimeException | Error diagnostic) {
+            if (primary != null) {
+                ExceptionUtil.transferSuppressed(primary, List.of(diagnostic));
+            } else if (diagnostic instanceof Error error) {
+                throw error;
             }
         }
     }
@@ -616,13 +619,7 @@ public final class XmlUtil {
      * @see JAXBContext#createMarshaller()
      */
     public static Marshaller createMarshaller(final String contextPath) throws IllegalArgumentException, RuntimeException {
-        try {
-            final JAXBContext jc = jaxbContext(contextPath);
-
-            return jc.createMarshaller();
-        } catch (final JAXBException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return Jaxb.create(contextPath, path -> Jaxb.context(path).createMarshaller());
     }
 
     /**
@@ -644,13 +641,7 @@ public final class XmlUtil {
      * @see JAXBContext#createMarshaller()
      */
     public static Marshaller createMarshaller(final Class<?> targetClass) throws IllegalArgumentException, RuntimeException {
-        try {
-            final JAXBContext jc = jaxbContext(targetClass);
-
-            return jc.createMarshaller();
-        } catch (final JAXBException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return Jaxb.create(targetClass, type -> Jaxb.context(type).createMarshaller());
     }
 
     /**
@@ -681,13 +672,7 @@ public final class XmlUtil {
      * @see JAXBContext#createUnmarshaller()
      */
     public static Unmarshaller createUnmarshaller(final String contextPath) throws IllegalArgumentException, RuntimeException {
-        try {
-            final JAXBContext jc = jaxbContext(contextPath);
-
-            return jc.createUnmarshaller();
-        } catch (final JAXBException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return Jaxb.create(contextPath, path -> Jaxb.context(path).createUnmarshaller());
     }
 
     /**
@@ -718,13 +703,7 @@ public final class XmlUtil {
      * @see JAXBContext#createUnmarshaller()
      */
     public static Unmarshaller createUnmarshaller(final Class<?> targetClass) throws IllegalArgumentException, RuntimeException {
-        try {
-            final JAXBContext jc = jaxbContext(targetClass);
-
-            return jc.createUnmarshaller();
-        } catch (final JAXBException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        return Jaxb.create(targetClass, type -> Jaxb.context(type).createUnmarshaller());
     }
 
     /**
@@ -775,7 +754,6 @@ public final class XmlUtil {
      * @see DocumentBuilderFactory#newDocumentBuilder()
      */
     public static DocumentBuilder createDOMParser(final boolean ignoreComments, final boolean ignoringElementContentWhitespace) throws RuntimeException {
-        DocumentBuilder documentBuilder = null;
 
         synchronized (docBuilderFactory) {
             final boolean orgIgnoreComments = docBuilderFactory.isIgnoringComments();
@@ -785,7 +763,7 @@ public final class XmlUtil {
                 docBuilderFactory.setIgnoringComments(ignoreComments);
                 docBuilderFactory.setIgnoringElementContentWhitespace(ignoringElementContentWhitespace);
 
-                documentBuilder = docBuilderFactory.newDocumentBuilder();
+                return docBuilderFactory.newDocumentBuilder();
             } catch (final ParserConfigurationException e) {
                 throw ExceptionUtil.toRuntimeException(e, true);
             } finally {
@@ -794,7 +772,6 @@ public final class XmlUtil {
             }
         }
 
-        return documentBuilder;
     }
 
     /**
@@ -830,49 +807,8 @@ public final class XmlUtil {
      * @throws RuntimeException if the parser cannot be created
      */
     public static DocumentBuilder createContentParser() throws RuntimeException {
-        DocumentBuilder documentBuilder = null;
-
-        synchronized (contentDocBuilderPool) {
-            WeakReference<DocumentBuilder> documentBuilderRef;
-
-            // GC clears referents without removing queue entries; keep looking for a live builder.
-            while ((documentBuilderRef = contentDocBuilderPool.poll()) != null) {
-                documentBuilder = documentBuilderRef.get();
-
-                if (documentBuilder != null) {
-                    break;
-                }
-            }
-        }
-
-        if (documentBuilder == null) {
-            // Create outside the pool monitor: provider construction may be slow, and holding the pool lock
-            // here would block recycling. All DOM creation paths still share the factory monitor while
-            // changing and restoring factory settings.
-            synchronized (docBuilderFactory) {
-                final boolean orgIgnoreComments = docBuilderFactory.isIgnoringComments();
-                final boolean orgIgnoringElementContentWhitespace = docBuilderFactory.isIgnoringElementContentWhitespace();
-
-                try {
-                    if (!orgIgnoreComments) {
-                        docBuilderFactory.setIgnoringComments(true);
-                    }
-
-                    if (!orgIgnoringElementContentWhitespace) {
-                        docBuilderFactory.setIgnoringElementContentWhitespace(true);
-                    }
-
-                    documentBuilder = new CachedDocumentBuilder(docBuilderFactory.newDocumentBuilder());
-                } catch (final ParserConfigurationException e) {
-                    throw ExceptionUtil.toRuntimeException(e, true);
-                } finally {
-                    docBuilderFactory.setIgnoringComments(orgIgnoreComments);
-                    docBuilderFactory.setIgnoringElementContentWhitespace(orgIgnoringElementContentWhitespace);
-                }
-            }
-        }
-
-        return documentBuilder;
+        final DocumentBuilder documentBuilder = borrowParser(contentDocBuilderPool);
+        return documentBuilder == null ? new CachedDocumentBuilder(createDOMParser(true, true)) : documentBuilder;
     }
 
     /**
@@ -907,37 +843,8 @@ public final class XmlUtil {
      * @param docBuilder The DocumentBuilder instance to be recycled (can be null)
      */
     public static void recycleContentParser(final DocumentBuilder docBuilder) {
-        if (!(docBuilder instanceof CachedDocumentBuilder cached) || cached.parseFailed) {
-            return;
-        }
-
-        synchronized (contentDocBuilderPool) {
-            if (contentDocBuilderPool.size() >= POOL_SIZE) {
-                // A cleared reference occupies a queue slot even though its parser is no longer reusable.
-                contentDocBuilderPool.removeIf(reference -> reference.refersTo(null));
-
-                if (contentDocBuilderPool.size() >= POOL_SIZE) {
-                    return;
-                }
-            }
-
-            // Check identity before reset so duplicate returns cannot publish the same builder twice.
-            for (final WeakReference<DocumentBuilder> documentBuilderRef : contentDocBuilderPool) {
-                if (documentBuilderRef.refersTo(docBuilder)) {
-                    return;
-                }
-            }
-
-            try {
-                docBuilder.reset();
-                contentDocBuilderPool.add(new WeakReference<>(docBuilder));
-            } catch (final RuntimeException e) {
-                // A provider is permitted not to support reset. Discard that parser rather than
-                // masking an earlier parsing failure from a caller's finally block.
-                if (logger.isDebugEnabled()) {
-                    logger.debug(e, "Discarding DocumentBuilder that could not be reset");
-                }
-            }
+        if (docBuilder instanceof CachedDocumentBuilder cached) {
+            cached.poolReference.recycle(contentDocBuilderPool, cached, "Discarding DocumentBuilder that could not be reset");
         }
     }
 
@@ -977,36 +884,21 @@ public final class XmlUtil {
      * @see SAXParserFactory#newSAXParser()
      */
     public static SAXParser createSAXParser() throws RuntimeException, ParsingException {
-        SAXParser saxParser = null;
-
-        synchronized (saxParserPool) {
-            WeakReference<SAXParser> saxParserRef;
-
-            // Skip cleared entries rather than creating a parser while a live one remains in the queue.
-            while ((saxParserRef = saxParserPool.poll()) != null) {
-                saxParser = saxParserRef.get();
-
-                if (saxParser != null) {
-                    break;
-                }
-            }
+        final SAXParser parser = borrowParser(saxParserPool);
+        if (parser != null) {
+            return parser;
         }
 
-        if (saxParser == null) {
-            // Factory methods are not guaranteed thread-safe, so lock the factory only on a pool miss.
-            // Create outside the pool monitor so slow provider construction cannot block recycling or reuse.
-            synchronized (saxParserFactory) {
-                try {
-                    saxParser = new CachedSAXParser(saxParserFactory.newSAXParser());
-                } catch (final ParserConfigurationException e) {
-                    throw ExceptionUtil.toRuntimeException(e, true);
-                } catch (final SAXException e) {
-                    throw new ParsingException(e);
-                }
+        // Factory methods may not be thread-safe. Never hold a pool lock during provider construction.
+        synchronized (saxParserFactory) {
+            try {
+                return new CachedSAXParser(saxParserFactory.newSAXParser());
+            } catch (final ParserConfigurationException e) {
+                throw ExceptionUtil.toRuntimeException(e, true);
+            } catch (final SAXException e) {
+                throw new ParsingException(e);
             }
         }
-
-        return saxParser;
     }
 
     /**
@@ -1017,7 +909,7 @@ public final class XmlUtil {
      * to make space. A parser is discarded when the live pool is at capacity, or when the
      * provider's {@code reset()} throws, a parse failed through the parser, its {@link SAXParser#getXMLReader() XMLReader}
      * or its SAX1 {@link SAXParser#getParser() Parser} (see {@link #createSAXParser()}), or its features, properties,
-     * or locale were modified; this method still
+     * or locale may have been modified. A failing provider setter can still modify state. This method still
      * returns normally in those cases. A reset or subsequent successful parse does not erase a recorded failure. A caller
      * cannot tell whether the instance was pooled, so it must not use the parser again after calling
      * this method.
@@ -1043,35 +935,23 @@ public final class XmlUtil {
      * @param saxParser The SAXParser instance to be recycled (can be null)
      */
     public static void recycleSAXParser(final SAXParser saxParser) {
-        if (!(saxParser instanceof CachedSAXParser cached) || cached.parseFailed || cached.configurationModified) {
-            return;
+        if (saxParser instanceof CachedSAXParser cached) {
+            cached.poolReference.recycle(saxParserPool, cached, "Discarding SAXParser that could not be reset");
         }
+    }
 
-        synchronized (saxParserPool) {
-            if (saxParserPool.size() >= POOL_SIZE) {
-                saxParserPool.removeIf(reference -> reference.refersTo(null));
-
-                if (saxParserPool.size() >= POOL_SIZE) {
-                    return;
-                }
-            }
-
-            // As with DOM builders, a duplicate return must not reset or enqueue the parser again.
-            for (final WeakReference<SAXParser> saxParserRef : saxParserPool) {
-                if (saxParserRef.refersTo(saxParser)) {
-                    return;
-                }
-            }
-
-            try {
-                saxParser.reset();
-                saxParserPool.add(new WeakReference<>(saxParser));
-            } catch (final RuntimeException e) {
-                if (logger.isDebugEnabled()) {
-                    logger.debug(e, "Discarding SAXParser that could not be reset");
+    private static <P> P borrowParser(final Queue<WeakReference<P>> pool) {
+        synchronized (pool) {
+            // GC clears referents without removing the corresponding queue entries.
+            WeakReference<P> reference;
+            while ((reference = pool.poll()) != null) {
+                final P parser = reference.get();
+                if (parser != null) {
+                    return parser;
                 }
             }
         }
+        return null;
     }
 
     /**
@@ -1191,19 +1071,23 @@ public final class XmlUtil {
         // cause chain that loops (a custom getCause(), or initCause wiring done reflectively), and this walk runs
         // inside the factory monitor (xmlInputFactory or xmlOutputFactory), so a loop here froze every other
         // thread creating a reader or writer too.
-        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        seen.add(e);
-
-        for (Throwable cause = e.getCause(); cause != null && seen.add(cause); cause = cause.getCause()) {
-            if (cause instanceof IOException) {
-                return new UncheckedIOException((IOException) cause);
+        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>(4));
+        final ArrayDeque<Throwable> pending = new ArrayDeque<>(2);
+        pending.push(e);
+        while (!pending.isEmpty()) {
+            for (Throwable current = pending.pop(); current != null && seen.add(current); current = current.getCause()) {
+                if (current instanceof IOException io) {
+                    return new UncheckedIOException(io);
+                }
+                if (current instanceof XMLStreamException streamFailure) {
+                    // Some StAX providers expose a nested failure only through this older API.
+                    // Follow the regular cause chain first, then inspect each remaining branch.
+                    final Throwable nested = streamFailure.getNestedException();
+                    if (nested != null) {
+                        pending.push(nested);
+                    }
+                }
             }
-        }
-
-        final Throwable nested = e.getNestedException();
-
-        if (nested instanceof IOException) {
-            return new UncheckedIOException((IOException) nested);
         }
 
         return ExceptionUtil.toRuntimeException(e, true);
@@ -1466,6 +1350,7 @@ public final class XmlUtil {
      * @param source The XML Document to be transformed (must not be {@code null})
      * @param output The OutputStream where the transformed XML will be written (not closed by this method)
      * @throws IllegalArgumentException if {@code source} or {@code output} is {@code null}
+     * @throws UncheckedIOException if a print stream reports an error when the transformer flushes it
      * @throws RuntimeException if a {@code TransformerException} occurs
      * @see Transformer#transform(Source, Result)
      */
@@ -1473,14 +1358,21 @@ public final class XmlUtil {
         N.checkArgNotNull(source, cs.source);
         N.checkArgNotNull(output, cs.output);
 
-        // Prepare the DOM document for writing
-        final Source domSource = new DOMSource(source);
+        transformTo(source, new StreamResult(InternalUtil.checkedOutput(output)));
+    }
 
-        final Result result = new StreamResult(output);
-
+    private static void transformTo(final Document source, final Result result) {
         try {
-            createXMLTransformer().transform(domSource, result);
+            createXMLTransformer().transform(new DOMSource(source), result);
         } catch (final TransformerException e) {
+            // A transformer may wrap even an unchecked failure from the destination's flush.
+            final Throwable failure = ExceptionUtil.findCause(e, cause -> cause instanceof UncheckedIOException || cause instanceof IOException).orElse(null);
+            if (failure instanceof UncheckedIOException unchecked) {
+                throw unchecked;
+            }
+            if (failure instanceof IOException io) {
+                throw new UncheckedIOException(io);
+            }
             throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
@@ -1501,6 +1393,7 @@ public final class XmlUtil {
      * @param source The XML Document to be transformed (must not be {@code null})
      * @param output The Writer where the transformed XML will be written (not closed by this method)
      * @throws IllegalArgumentException if {@code source} or {@code output} is {@code null}
+     * @throws UncheckedIOException if a print writer reports an error when the transformer flushes it
      * @throws RuntimeException if a {@code TransformerException} occurs
      * @see Transformer#transform(Source, Result)
      */
@@ -1508,16 +1401,7 @@ public final class XmlUtil {
         N.checkArgNotNull(source, cs.source);
         N.checkArgNotNull(output, cs.output);
 
-        // Prepare the DOM document for writing
-        final Source domSource = new DOMSource(source);
-
-        final Result result = new StreamResult(output);
-
-        try {
-            createXMLTransformer().transform(domSource, result);
-        } catch (final TransformerException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        }
+        transformTo(source, new StreamResult(InternalUtil.checkedOutput(output)));
     }
 
     /**
@@ -1708,7 +1592,7 @@ public final class XmlUtil {
             nodes.add(node);
         }
 
-        final var pending = new java.util.ArrayDeque<Node>();
+        ArrayDeque<Node> pending = null;
         Node current = node.getFirstChild();
         while (current != null) {
             if (nodeName.equals(current.getNodeName())) {
@@ -1720,11 +1604,14 @@ public final class XmlUtil {
                 // Resume at the next sibling after visiting this subtree. Stacking all children eagerly
                 // requires an auxiliary reference for every child of a wide element.
                 if (sibling != null) {
+                    if (pending == null) {
+                        pending = new ArrayDeque<>(4);
+                    }
                     pending.push(sibling);
                 }
                 current = child;
             } else {
-                current = sibling == null ? pending.poll() : sibling;
+                current = sibling == null && pending != null ? pending.poll() : sibling;
             }
         }
 
@@ -1733,8 +1620,9 @@ public final class XmlUtil {
 
     /**
      * Gets the first node with the specified name from the given node or its descendants.
-     * The given node itself is checked first, then its direct children, and finally its
-     * deeper descendants; the first matching node found is returned.
+     * Checks the node itself, then all its direct children in order. If none matches,
+     * searches each child's subtree in turn, applying the same rule at each level.
+     * A match deep in the first subtree can therefore precede a shallower match in the second.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1745,7 +1633,7 @@ public final class XmlUtil {
      * }
      * }</pre>
      *
-     * <p>Traversal uses an explicit work stack and does not impose a recursive call-depth limit.</p>
+     * <p>The stack holds at most one pending sibling per level, independent of the number of children.</p>
      *
      * @param node The parent node to search within
      * @param nodeName The name of the node to find
@@ -1764,30 +1652,29 @@ public final class XmlUtil {
             return node;
         }
 
-        if (node.getFirstChild() == null) {
-            return null;
-        }
-
-        final var pending = new java.util.ArrayDeque<Node>();
-        pending.push(node);
-
-        while (!pending.isEmpty()) {
-            final Node current = pending.pop();
-
-            // Retain this method's special order: direct children precede descendants of any child.
-            // Sibling links, not NodeList.item(i): a forward then a backward item(i) pass over the same JDK DOM child
-            // list releases its NodeList cache twice, leaving the caller's document with a cyclic cache pool on which
-            // every later interleaved child-list traversal is quadratic (see getElementsByTagName and readElement).
-            for (Node child = current.getFirstChild(); child != null; child = child.getNextSibling()) {
+        ArrayDeque<Node> pending = null;
+        Node current = node;
+        while (current != null) {
+            // Inspect the entire sibling group before descending. Sibling links also avoid repeated
+            // NodeList.item(i) lookups and their cache side effects on the JDK DOM.
+            final Node first = current.getFirstChild();
+            for (Node child = first; child != null; child = child.getNextSibling()) {
                 if (nodeName.equals(child.getNodeName())) {
                     return child;
                 }
             }
 
-            for (Node child = current.getLastChild(); child != null; child = child.getPreviousSibling()) {
-                if (child.getFirstChild() != null) {
-                    pending.push(child);
+            final Node sibling = current == node ? null : current.getNextSibling();
+            if (first != null) {
+                if (sibling != null) {
+                    if (pending == null) {
+                        pending = new ArrayDeque<>(4);
+                    }
+                    pending.push(sibling);
                 }
+                current = first;
+            } else {
+                current = sibling == null && pending != null ? pending.poll() : sibling;
             }
         }
 
@@ -1892,16 +1779,13 @@ public final class XmlUtil {
     public static Map<String, String> readElement(final Element element) throws IllegalArgumentException {
         N.checkArgNotNull(element, cs.element);
 
-        return readElement(element, new LinkedHashMap<>());
-    }
-
-    private static Map<String, String> readElement(final Element element, final Map<String, String> output) {
-        final var pending = new java.util.ArrayDeque<ElementPathFrame>();
+        final Map<String, String> output = new LinkedHashMap<>();
+        ArrayDeque<ElementPathFrame> pending = null;
         final StringBuilder path = new StringBuilder();
         Element current = element;
         while (current != null) {
             final int restoreLength = path.length();
-            final boolean root = pending.isEmpty();
+            final boolean root = pending == null;
             if (!root) {
                 path.append('.');
             }
@@ -1924,6 +1808,9 @@ public final class XmlUtil {
                 path.setLength(restoreLength);
                 current = null;
             } else {
+                if (pending == null) {
+                    pending = new ArrayDeque<>(4);
+                }
                 pending.push(new ElementPathFrame(firstChildElement.getNextSibling(), restoreLength));
                 current = firstChildElement;
             }
@@ -1935,7 +1822,7 @@ public final class XmlUtil {
             // pool of NodeList position caches (which turns cyclic once a cache is released twice, e.g. around
             // whitespace text nodes), after which each item(i) recounted and rescanned the siblings from the
             // first child, making the traversal quadratic in the number of children.
-            while (!pending.isEmpty() && current == null) {
+            while (current == null && pending != null && !pending.isEmpty()) {
                 final ElementPathFrame frame = pending.peek();
                 final Node child = frame.nextChild;
                 if (child == null) {
@@ -2074,77 +1961,53 @@ public final class XmlUtil {
      */
     @MayReturnNull
     public static String getTextContent(final Node node, final boolean ignoreWhiteChar) {
-        if (node == null) {
-            return null;
+        final String text = getTextContent(node);
+        if (!ignoreWhiteChar || Strings.isEmpty(text)) {
+            return text;
         }
 
-        String textContent = node.getTextContent();
+        // Trim only spaces and the five controls handled here. Preserve ordinary interior
+        // spaces, including those immediately following a normalized control character.
+        int start = 0;
+        int end = text.length();
+        while (start < end && isTextWhitespace(text.charAt(start))) {
+            start++;
+        }
+        while (end > start && isTextWhitespace(text.charAt(end - 1))) {
+            end--;
+        }
 
-        if (ignoreWhiteChar && Strings.isNotEmpty(textContent)) {
-            final StringBuilder sb = Objectory.createStringBuilder();
+        int i = start;
+        while (i < end && !isTextControl(text.charAt(i))) {
+            i++;
+        }
+        if (i == end) {
+            return text.substring(start, end);
+        }
 
-            try {
-                // Scan the existing string to avoid copying the entire input when normalization collapses it.
-                for (int i = 0, len = textContent.length(); i < len; i++) {
-                    final char c = textContent.charAt(i);
-
-                    switch (c) {
-                        case '\t':
-                        case '\b':
-                        case '\n':
-                        case '\r':
-                        case '\f':
-
-                            if ((!sb.isEmpty()) && (sb.charAt(sb.length() - 1) != ' ')) {
-                                sb.append(' ');
-                            }
-
-                            break;
-
-                        default:
-                            sb.append(c);
-                    }
+        final StringBuilder sb = Objectory.createStringBuilder();
+        try {
+            sb.append(text, start, i);
+            for (; i < end; i++) {
+                final char ch = text.charAt(i);
+                if (!isTextControl(ch)) {
+                    sb.append(ch);
+                } else if (sb.charAt(sb.length() - 1) != ' ') {
+                    sb.append(' ');
                 }
-
-                final int length = sb.length();
-
-                if ((length > 0) && ((sb.charAt(0) == ' ') || (sb.charAt(length - 1) == ' '))) {
-                    int from = 0;
-
-                    do {
-                        if (sb.charAt(from) != ' ') {
-                            break;
-                        }
-
-                        from++;
-                    } while (from < length);
-
-                    int to = length - 1;
-
-                    do {
-                        if (sb.charAt(to) != ' ') {
-                            break;
-                        }
-
-                        to--;
-                    } while (to >= 0);
-
-                    if (from <= to) {
-                        textContent = sb.substring(from, to + 1);
-                    } else {
-                        textContent = "";
-                    }
-                } else {
-                    textContent = sb.toString();
-                }
-            } finally {
-                // Matches the pooled-handle shape of marshal/xmlEncode in this file: the builder returns to the
-                // pool even if the body ever gains a throwing call. The result String is already materialised.
-                Objectory.recycle(sb);
             }
+            return sb.toString();
+        } finally {
+            Objectory.recycle(sb);
         }
+    }
 
-        return textContent;
+    private static boolean isTextWhitespace(final char ch) {
+        return ch == ' ' || isTextControl(ch);
+    }
+
+    private static boolean isTextControl(final char ch) {
+        return ch == '\t' || ch == '\b' || ch == '\n' || ch == '\r' || ch == '\f';
     }
 
     /**
@@ -2347,10 +2210,10 @@ public final class XmlUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * char[] chars = "Data: <value> & 'text'".toCharArray();
-     * FileOutputStream fos = new FileOutputStream("output.xml");
-     * XmlUtil.writeCharacters(chars, 7, 14, fos);
-     * // Writes: "value&gt; &amp; &apos;text"
-     * fos.close();
+     * try (FileOutputStream fos = new FileOutputStream("output.xml")) {
+     *     XmlUtil.writeCharacters(chars, 7, 14, fos);
+     *     // Writes "value&gt; &amp; &apos;text"
+     * }
      * }</pre>
      *
      * @param cbuf The character array containing the characters to be written
@@ -2367,22 +2230,7 @@ public final class XmlUtil {
         Objects.checkFromIndexSize(off, length, cbuf.length);
         N.checkArgNotNull(output, cs.output);
 
-        final BufferedXmlWriter bufWriter = Objectory.createBufferedXmlWriter(output); //NOSONAR
-        boolean completed = false;
-
-        try {
-            bufWriter.writeCharacter(cbuf, off, length);
-            bufWriter.flush();
-            completed = true;
-        } finally {
-            if (!completed) {
-                bufWriter._reset();
-            }
-
-            // Keep Objectory.recycle(bufWriter) in finally: moving it out of finally leaks the pooled writer/buffers
-            // on failure without preventing partial output (large payloads already flush once the buffer fills).
-            Objectory.recycle(bufWriter);
-        }
+        writeEscaped(cbuf, null, off, length, Objectory.createBufferedXmlWriter(InternalUtil.checkedOutput(output)), output);
     }
 
     /**
@@ -2396,10 +2244,10 @@ public final class XmlUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String data = "<message>Hello & goodbye</message>";
-     * FileOutputStream fos = new FileOutputStream("output.xml");
-     * XmlUtil.writeCharacters(data, fos);
-     * // Writes: "&lt;message&gt;Hello &amp; goodbye&lt;/message&gt;"
-     * fos.close();
+     * try (FileOutputStream fos = new FileOutputStream("output.xml")) {
+     *     XmlUtil.writeCharacters(data, fos);
+     *     // Writes "&lt;message&gt;Hello &amp; goodbye&lt;/message&gt;"
+     * }
      * }</pre>
      *
      * @param str The string containing the characters to be written
@@ -2424,10 +2272,10 @@ public final class XmlUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String text = "Prefix <tag>content</tag> suffix";
-     * FileOutputStream fos = new FileOutputStream("output.xml");
-     * XmlUtil.writeCharacters(text, 7, 17, fos);
-     * // Writes: "&lt;tag&gt;content&lt;/tag"
-     * fos.close();
+     * try (FileOutputStream fos = new FileOutputStream("output.xml")) {
+     *     XmlUtil.writeCharacters(text, 7, 17, fos);
+     *     // Writes "&lt;tag&gt;content&lt;/tag"
+     * }
      * }</pre>
      *
      * @param str The string containing the characters to be written
@@ -2444,22 +2292,7 @@ public final class XmlUtil {
         Objects.checkFromIndexSize(off, length, str == null ? Strings.NULL.length() : str.length());
         N.checkArgNotNull(output, cs.output);
 
-        final BufferedXmlWriter bufWriter = Objectory.createBufferedXmlWriter(output); //NOSONAR
-        boolean completed = false;
-
-        try {
-            bufWriter.writeCharacter(str, off, length);
-            bufWriter.flush();
-            completed = true;
-        } finally {
-            if (!completed) {
-                bufWriter._reset();
-            }
-
-            // Keep Objectory.recycle(bufWriter) in finally: moving it out of finally leaks the pooled writer/buffers
-            // on failure without preventing partial output (large payloads already flush once the buffer fills).
-            Objectory.recycle(bufWriter);
-        }
+        writeEscaped(null, str, off, length, Objectory.createBufferedXmlWriter(InternalUtil.checkedOutput(output)), output);
     }
 
     /**
@@ -2526,25 +2359,7 @@ public final class XmlUtil {
         Objects.checkFromIndexSize(off, length, cbuf.length);
         N.checkArgNotNull(output, cs.output);
 
-        final boolean isBufferedWriter = output instanceof BufferedXmlWriter;
-        final BufferedXmlWriter bw = isBufferedWriter ? (BufferedXmlWriter) output : Objectory.createBufferedXmlWriter(output); //NOSONAR
-        boolean completed = false;
-
-        try {
-            bw.writeCharacter(cbuf, off, length);
-            bw.flush();
-            completed = true;
-        } finally {
-            if (!isBufferedWriter) {
-                if (!completed) {
-                    bw._reset();
-                }
-
-                // Keep Objectory.recycle(bw) in finally: moving it out of finally leaks the pooled writer/buffers
-                // on failure without preventing partial output (large payloads already flush once the buffer fills).
-                Objectory.recycle(bw);
-            }
-        }
+        writeEscaped(cbuf, null, off, length, xmlWriter(output), output);
     }
 
     /**
@@ -2570,10 +2385,6 @@ public final class XmlUtil {
      * @throws IllegalArgumentException if {@code output} is {@code null}
      */
     public static void writeCharacters(String str, final Writer output) throws IOException, IllegalArgumentException {
-        if (output instanceof BufferedXmlWriter) {
-            ((BufferedXmlWriter) output).ensureOpen();
-        }
-
         str = (str == null) ? Strings.NULL : str;
         writeCharacters(str, 0, str.length(), output);
     }
@@ -2612,23 +2423,32 @@ public final class XmlUtil {
         Objects.checkFromIndexSize(off, length, str == null ? Strings.NULL.length() : str.length());
         N.checkArgNotNull(output, cs.output);
 
-        final boolean isBufferedWriter = output instanceof BufferedXmlWriter;
-        final BufferedXmlWriter bw = isBufferedWriter ? (BufferedXmlWriter) output : Objectory.createBufferedXmlWriter(output); //NOSONAR
-        boolean completed = false;
+        writeEscaped(null, str, off, length, xmlWriter(output), output);
+    }
 
+    private static BufferedXmlWriter xmlWriter(final Writer output) {
+        return output instanceof BufferedXmlWriter buffered ? buffered : Objectory.createBufferedXmlWriter(InternalUtil.checkedOutput(output));
+    }
+
+    // Keep the array and String paths allocation-free for slices. A null String writes the literal "null".
+    private static void writeEscaped(final char[] chars, final String str, final int off, final int length, final BufferedXmlWriter writer, final Object output)
+            throws IOException {
         try {
-            bw.writeCharacter(str, off, length);
-            bw.flush();
-            completed = true;
+            if (chars == null) {
+                writer.writeCharacter(str, off, length);
+            } else {
+                writer.writeCharacter(chars, off, length);
+            }
+            writer.flush();
+        } catch (final UncheckedIOException e) {
+            // The print adapters use unchecked failures. These overloads expose checked I/O failures.
+            if (output instanceof java.io.PrintStream || output instanceof java.io.PrintWriter) {
+                throw e.getCause();
+            }
+            throw e;
         } finally {
-            if (!isBufferedWriter) {
-                if (!completed) {
-                    bw._reset();
-                }
-
-                // Keep Objectory.recycle(bw) in finally: moving it out of finally leaks the pooled writer/buffers
-                // on failure without preventing partial output (large payloads already flush once the buffer fills).
-                Objectory.recycle(bw);
+            if (writer != output) {
+                Objectory.recycleWithoutFlush(writer);
             }
         }
     }
@@ -2772,6 +2592,10 @@ public final class XmlUtil {
 
             final String[] typeParams = typeAttr.getTypeParameters();
             final String resolvedClassName = XML_SHORT_TYPE_NAMES.getOrDefault(className, className);
+            if (dims == 0 && typeParams.length == 0) {
+                return resolvedClassName;
+            }
+
             final StringBuilder canonical = new StringBuilder(trimmed.length() + 16);
             canonical.append(resolvedClassName);
 
@@ -2853,19 +2677,6 @@ public final class XmlUtil {
         return Type.of(typeName);
     }
 
-    /*
-     * static Class&lt;?&gt; getAttributeTypeClass(Attributes attrs) { if (attrs == null) { return null; }
-     *
-     * String typeAttr = attrs.getValue(TYPE);
-     *
-     * if (typeAttr == null) { return null; }
-     *
-     * Type&lt;?&gt; type = N.getType(typeAttr);
-     *
-     * if (type != null) { return type.getTypeClass(); }
-     *
-     * try { return N.forName(typeAttr); } catch (RuntimeException e) { return null; } }
-     */
     /**
      * Returns the most concrete class to use when deserializing a value.
      * If {@code targetClass} is {@code null}, returns {@code typeClass}. Otherwise,
@@ -2908,20 +2719,11 @@ public final class XmlUtil {
         return getConcreteClass(targetClass, typeClass);
     }
 
-    /*
-     * static Class&lt;?&gt; getConcreteClass(Class&lt;?&gt; targetClass, Attributes attrs) { if (attrs == null) { return targetClass;
-     * }
-     *
-     * Class&lt;?&gt; typeClass = getAttributeTypeClass(attrs);
-     *
-     * return getConcreteClass(targetClass, typeClass); }
-     */
     /**
      * Determines the {@link NodeType} for an XML element based on its name and the type of
      * its parent node. If the previous node was an {@link NodeType#ENTITY ENTITY}, the current
-     * node is treated as a {@link NodeType#PROPERTY PROPERTY}. Otherwise the node name is
-     * looked up in the internal type pool; if no match is found, {@link NodeType#ENTITY ENTITY}
-     * is returned.
+     * node is treated as a {@link NodeType#PROPERTY PROPERTY}. Otherwise the standard container
+     * and entry names determine the node type. Unknown names yield {@link NodeType#ENTITY ENTITY}.
      *
      * @param nodeName the local name of the XML element being classified
      * @param previousNodeType the {@link NodeType} of the immediately enclosing parent node
@@ -2932,81 +2734,115 @@ public final class XmlUtil {
             return NodeType.PROPERTY;
         }
 
-        final NodeType nodeType = nodeTypePool.get(nodeName);
+        return switch (nodeName) {
+            case XmlConstants.ARRAY -> NodeType.ARRAY;
+            case XmlConstants.LIST, XmlConstants.SET, XmlConstants.COLLECTION -> NodeType.COLLECTION;
+            case XmlConstants.E -> NodeType.ELEMENT;
+            case XmlConstants.MAP -> NodeType.MAP;
+            case XmlConstants.ENTRY -> NodeType.ENTRY;
+            case XmlConstants.KEY -> NodeType.KEY;
+            case XmlConstants.VALUE -> NodeType.VALUE;
+            case null, default -> NodeType.ENTITY;
+        };
+    }
 
-        if (nodeType == null) {
-            return NodeType.ENTITY;
+    // The JVM may resolve exception handlers when verifying a class. Keep catches of JAXBException
+    // here so loading XmlUtil for DOM, SAX or StAX does not require the Jakarta binding API.
+    static final class Jaxb {
+        private static final LoaderJaxbCache<String> BY_PATH = new LoaderJaxbCache<>();
+
+        private static final ClassValue<LoaderJaxbCache<Boolean>> BY_TYPE = new ClassValue<>() {
+            @Override
+            protected LoaderJaxbCache<Boolean> computeValue(final Class<?> type) {
+                return new LoaderJaxbCache<>();
+            }
+        };
+
+        private Jaxb() {
         }
 
-        return nodeType;
-    }
+        static JAXBContext context(final String path) throws JAXBException {
+            N.checkArgNotNull(path, cs.contextPath);
+            final ClassLoader loader = Thread.currentThread().getContextClassLoader();
+            return BY_PATH.get(loader, path, () -> JAXBContext.newInstance(path, loader));
+        }
 
-    /**
-     * @throws IllegalArgumentException if {@code path} is {@code null}
-     * @throws JAXBException if a JAXB provider cannot create a context for the packages in {@code path}
-     */
-    private static JAXBContext jaxbContext(final String path) throws IllegalArgumentException, JAXBException {
-        N.checkArgNotNull(path, cs.contextPath);
-        final ClassLoader loader = Thread.currentThread().getContextClassLoader();
-        return pathJaxbContextPool.get(loader, path, () -> JAXBContext.newInstance(path, loader));
-    }
+        static JAXBContext context(final Class<?> type) throws JAXBException {
+            N.checkArgNotNull(type, cs.type);
+            final ClassLoader loader = Thread.currentThread().getContextClassLoader();
+            return BY_TYPE.get(type).get(loader, Boolean.TRUE, () -> JAXBContext.newInstance(type));
+        }
 
-    /**
-     * @throws IllegalArgumentException if {@code type} is {@code null}
-     * @throws JAXBException if a JAXB provider cannot create a context for {@code type}
-     */
-    private static JAXBContext jaxbContext(final Class<?> type) throws IllegalArgumentException, JAXBException {
-        N.checkArgNotNull(type, cs.type);
-        final ClassLoader loader = Thread.currentThread().getContextClassLoader();
-        return classJaxbContextPool.get(type).get(loader, Boolean.TRUE, () -> JAXBContext.newInstance(type));
+        static <K, T> T create(final K key, final Throwables.Function<K, T, JAXBException> factory) {
+            try {
+                return factory.apply(key);
+            } catch (final JAXBException e) {
+                throw ExceptionUtil.toRuntimeException(e, true);
+            }
+        }
+
+        static void marshal(final Object bean, final ByteArrayOutputStream writer) {
+            try {
+                JaxbBinding.createMarshallerFor(bean).marshal(bean, writer);
+            } catch (final JAXBException e) {
+                throw ExceptionUtil.toRuntimeException(e, true);
+            }
+        }
+
+        static <T> T unmarshal(final Class<? extends T> targetClass, final XMLStreamReader reader) {
+            try {
+                return ClassUtil.wrapPrimitive(targetClass).cast(JaxbBinding.of(targetClass).unmarshalValue(reader));
+            } catch (final JAXBException e) {
+                throw ExceptionUtil.toRuntimeException(e, true);
+            }
+        }
     }
 
     /** Context values must also be weak: a context can retain its binding and provider loaders. */
     static final class LoaderJaxbCache<K> {
         private final ReferenceQueue<ClassLoader> staleLoaders = new ReferenceQueue<>();
         private final ReferenceQueue<JAXBContext> staleContexts = new ReferenceQueue<>();
-        private final Map<IdentityWeakReference<ClassLoader>, LoaderBucket<K>> byLoader = new HashMap<>();
+        private final Map<IdentityWeakReference<ClassLoader>, LoaderBucket<K>> byLoader = HashMap.newHashMap(1);
+        // Guarded by this cache. Repeated lookups need no temporary key and cannot pin the loader.
+        private IdentityWeakReference<ClassLoader> lastLoader;
 
         JAXBContext get(final ClassLoader loader, final K key, final Throwables.Supplier<JAXBContext, JAXBException> factory) throws JAXBException {
-            final SlotHandle<K> handle;
+            final LoaderBucket<K> bucket;
+            final JaxbContextSlot slot;
             synchronized (this) {
-                handle = slotHandle(loader, key);
-                final JAXBContext cached = handle.slot.cached.get();
+                bucket = bucket(loader);
+                slot = bucket.slot(key);
+                final JAXBContext cached = slot.cached.get();
                 if (cached != null) {
                     return cached;
                 }
                 // Pin the slot before releasing the cache monitor, including while waiting for another
                 // caller's factory. Cleanup must never wait for provider code while holding this monitor.
-                handle.slot.pendingLoads++;
+                slot.pendingLoads++;
             }
 
             try {
-                return handle.slot.get(factory, staleContexts, handle.bucket, key);
+                return slot.get(factory, staleContexts, bucket, key);
             } finally {
                 synchronized (this) {
-                    if (--handle.slot.pendingLoads == 0 && handle.slot.cached.refersTo(null) && handle.slot.bindingIndex == 0) {
-                        removeSlot(handle.bucket, key, handle.slot);
+                    if (--slot.pendingLoads == 0 && slot.cached.refersTo(null) && slot.bindingIndex == 0) {
+                        removeSlot(bucket, key, slot);
                     }
                 }
             }
         }
 
         synchronized JaxbContextSlot slot(final ClassLoader loader, final K key) {
-            return slotHandle(loader, key).slot;
+            return bucket(loader).slot(key);
         }
 
-        private SlotHandle<K> slotHandle(final ClassLoader loader, final K key) {
+        private LoaderBucket<K> bucket(final ClassLoader loader) {
             expungeStaleEntries();
-            // Null represents the actual null TCCL; ordinary loader keys compare by identity.
-            final IdentityWeakReference<ClassLoader> lookup = loader == null ? null : new IdentityWeakReference<>(loader);
-            LoaderBucket<K> bucket = byLoader.get(lookup);
-            if (bucket == null) {
-                final IdentityWeakReference<ClassLoader> loaderKey = loader == null ? null : new IdentityWeakReference<>(loader, staleLoaders);
-                bucket = new LoaderBucket<>(loaderKey);
-                byLoader.put(loaderKey, bucket);
+            // A null TCCL is a separate key, never a cleared loader reference.
+            if (loader != null && (lastLoader == null || !lastLoader.refersTo(loader))) {
+                lastLoader = new IdentityWeakReference<>(loader, staleLoaders);
             }
-            final JaxbContextSlot slot = bucket.contexts.computeIfAbsent(key, ignored -> new JaxbContextSlot());
-            return new SlotHandle<>(bucket, slot);
+            return byLoader.computeIfAbsent(loader == null ? null : lastLoader, LoaderBucket::new);
         }
 
         private void expungeStaleEntries() {
@@ -3036,14 +2872,15 @@ public final class XmlUtil {
 
         private static final class LoaderBucket<K> {
             final IdentityWeakReference<ClassLoader> key;
-            final Map<K, JaxbContextSlot> contexts = new HashMap<>();
+            final Map<K, JaxbContextSlot> contexts = HashMap.newHashMap(1);
 
             LoaderBucket(final IdentityWeakReference<ClassLoader> key) {
                 this.key = key;
             }
-        }
 
-        private record SlotHandle<K>(LoaderBucket<K> bucket, JaxbContextSlot slot) {
+            JaxbContextSlot slot(final K key) {
+                return contexts.computeIfAbsent(key, ignored -> new JaxbContextSlot());
+            }
         }
 
         private static final class TrackedContextReference<K> extends WeakReference<JAXBContext> {
@@ -3104,13 +2941,9 @@ public final class XmlUtil {
         }
     }
 
-    private static final class IdentityWeakReference<T> extends WeakReference<T> {
+    // A stale key keeps its hash bucket and equals only itself, so queue cleanup still finds it.
+    static final class IdentityWeakReference<T> extends WeakReference<T> {
         private final int identityHashCode;
-
-        IdentityWeakReference(final T referent) {
-            super(referent);
-            identityHashCode = System.identityHashCode(referent);
-        }
 
         IdentityWeakReference(final T referent, final ReferenceQueue<T> referenceQueue) {
             super(referent, referenceQueue);
@@ -3128,12 +2961,12 @@ public final class XmlUtil {
                 return true;
             }
 
-            if (!(obj instanceof IdentityWeakReference<?>)) {
+            if (!(obj instanceof IdentityWeakReference<?> other)) {
                 return false;
             }
 
             final Object referent = get();
-            return referent != null && referent == ((IdentityWeakReference<?>) obj).get();
+            return referent != null && referent == other.get();
         }
     }
 
@@ -3169,15 +3002,74 @@ public final class XmlUtil {
         T call() throws SAXException, IOException;
     }
 
-    /** A pooled parser wrapper that records a failed parse, so that recycling never publishes the parser again. */
-    private interface ParseFailureRecorder {
+    private interface PooledParser {
         void recordParseFailure();
+
+        boolean reusable();
+
+        void reset();
+    }
+
+    /**
+     * One reusable queue entry per owned parser. The parser holds the entry strongly, and the
+     * entry holds the parser weakly so an idle parser can be collected while its entry is queued.
+     * The queue lock protects both membership and the reset in progress.
+     *
+     * @param <P> the parser type accepted by this pool
+     */
+    private static final class ParserReference<P extends PooledParser> extends WeakReference<P> {
+        private boolean resetting;
+
+        ParserReference(final P parser) {
+            super(parser);
+        }
+
+        /**
+         * Resets the parser outside the queue lock. A duplicate or reentrant return during reset
+         * is ignored. The parser is published only after a successful reset and a second check
+         * that it is reusable and the pool still has room.
+         *
+         * @param pool the queue from which this parser was borrowed
+         * @param parser the parser owning this reference, held strongly until reset completes
+         * @param message the diagnostic to log if the provider throws during reset
+         */
+        void recycle(final Queue<WeakReference<P>> pool, final P parser, final String message) {
+            synchronized (pool) {
+                if (resetting || !parser.reusable() || pool.contains(this)) {
+                    return;
+                }
+                if (pool.size() >= POOL_SIZE) {
+                    pool.removeIf(reference -> reference.refersTo(null));
+                    if (pool.size() >= POOL_SIZE) {
+                        return;
+                    }
+                }
+                // Provider reset may re-enter recycling. Keep the parser private until reset completes,
+                // without holding up checkouts or invoking user logging code under the pool lock.
+                resetting = true;
+            }
+
+            boolean success = false;
+            try {
+                parser.reset();
+                success = true;
+            } catch (final RuntimeException e) {
+                reportCleanupFailure(null, e, message);
+            } finally {
+                synchronized (pool) {
+                    resetting = false;
+                    if (success && parser.reusable() && pool.size() < POOL_SIZE) {
+                        pool.add(this);
+                    }
+                }
+            }
+        }
     }
 
     /**
      * Runs one parse call of a pooled parser whose source JAXP requires to be non-{@code null}. JAXP specifies an
      * {@link IllegalArgumentException} for a {@code null} source, raised before any parse state exists, so that argument
-     * error is passed on without retiring the parser; every other call is tracked by {@link #trackParse(ParseFailureRecorder, ParseCall)}.
+     * error is passed on without retiring the parser; every other call is tracked by {@link #trackParse(PooledParser, ParseCall)}.
      *
      * @param <T> the call's result type
      * @param owner the pooled parser to retire if the call fails
@@ -3187,7 +3079,7 @@ public final class XmlUtil {
      * @throws SAXException if the delegated call throws it
      * @throws IOException if the delegated call throws it
      */
-    private static <T> T trackParse(final ParseFailureRecorder owner, final Object input, final ParseCall<T> call) throws SAXException, IOException {
+    private static <T> T trackParse(final PooledParser owner, final Object input, final ParseCall<T> call) throws SAXException, IOException {
         return input == null ? call.call() : trackParse(owner, call);
     }
 
@@ -3203,17 +3095,19 @@ public final class XmlUtil {
      * @throws SAXException if the delegated call throws it
      * @throws IOException if the delegated call throws it
      */
-    private static <T> T trackParse(final ParseFailureRecorder owner, final ParseCall<T> call) throws SAXException, IOException {
+    private static <T> T trackParse(final PooledParser owner, final ParseCall<T> call) throws SAXException, IOException {
         try {
             return call.call();
-        } catch (final SAXException | IOException | RuntimeException | Error e) {
+        } catch (final Throwable e) {
+            // Handlers implemented in other JVM languages can also propagate undeclared checked failures.
             owner.recordParseFailure();
             throw e;
         }
     }
 
     /** Forwards all builder operations, including optional provider capabilities, to the wrapped builder. */
-    private static final class CachedDocumentBuilder extends DocumentBuilder implements ParseFailureRecorder {
+    private static final class CachedDocumentBuilder extends DocumentBuilder implements PooledParser {
+        private final ParserReference<CachedDocumentBuilder> poolReference = new ParserReference<>(this);
         private final DocumentBuilder delegate;
         // reset() need not recover provider state after a failed parse. Never publish that builder to another caller,
         // even if its owner resets it or successfully parses another document before recycling it.
@@ -3228,6 +3122,11 @@ public final class XmlUtil {
         @Override
         public void recordParseFailure() {
             parseFailed = true;
+        }
+
+        @Override
+        public boolean reusable() {
+            return !parseFailed;
         }
 
         @Override
@@ -3317,7 +3216,8 @@ public final class XmlUtil {
     }
 
     /** Preserves the provider's parsing behavior and optional capabilities when identifying owned parsers. */
-    private static final class CachedSAXParser extends SAXParser implements ParseFailureRecorder {
+    private static final class CachedSAXParser extends SAXParser implements PooledParser {
+        private final ParserReference<CachedSAXParser> poolReference = new ParserReference<>(this);
         private final SAXParser delegate;
         // As for content builders, reset alone cannot establish recovery after a failed parse.
         // Ordinary field: visibility relies on the single-owner handoff documented at recycleSAXParser; it is not a
@@ -3344,12 +3244,13 @@ public final class XmlUtil {
             parseFailed = true;
         }
 
-        void recordConfigurationModification() {
-            configurationModified = true;
+        @Override
+        public boolean reusable() {
+            return !parseFailed && !configurationModified;
         }
 
-        void recordSax2HandlerProperty() {
-            sax2HandlerPropertyMayBeSet = true;
+        void recordConfigurationModification() {
+            configurationModified = true;
         }
 
         @Override
@@ -3513,7 +3414,10 @@ public final class XmlUtil {
 
         /**
          * Returns a view of the provider's SAX1 parser whose parse calls record a failure on this parser, like the parse
-         * methods of this class. Its other methods are forwarded unchanged.
+         * methods of this class. A locale change also retires the parser from the pool.
+         *
+         * @return the provider's parser view, or {@code null} if the provider returns none
+         * @throws SAXException if the provider cannot supply the parser
          */
         @SuppressWarnings("deprecation")
         @Override
@@ -3536,8 +3440,11 @@ public final class XmlUtil {
 
         /**
          * Returns a view of the provider's reader whose parse calls record a failure on this parser, like the parse
-         * methods of this class, so a caller (JAXB, a {@code SAXSource}) parsing through the reader is tracked too. Its
-         * other methods are forwarded unchanged.
+         * methods of this class. Changes to ordinary features and properties retire the parser from
+         * the pool. Protected settings cannot be changed.
+         *
+         * @return the provider's reader view, or {@code null} if the provider returns none
+         * @throws SAXException if the provider cannot supply the reader
          */
         @Override
         public XMLReader getXMLReader() throws SAXException {
@@ -3567,29 +3474,34 @@ public final class XmlUtil {
 
         @Override
         public void setProperty(final String name, final Object value) throws SAXNotRecognizedException, SAXNotSupportedException {
-            // Reject mutating security properties: JDK Xerces shares security managers across parsers from the same factory.
+            setProperty(null, name, value);
+        }
+
+        private void setProperty(final XMLReader reader, final String name, final Object value) throws SAXNotRecognizedException, SAXNotSupportedException {
+            // JDK Xerces shares security managers across parsers from the same factory.
             if (isProtectedSaxSecurityName(name)) {
                 throw new SAXNotSupportedException("Cannot modify security property on pooled SAXParser: " + name);
             }
 
+            // Record changes before invoking the setter. A provider may fail after applying the change.
             if (isTransientSaxHandlerProperty(name)) {
-                delegate.setProperty(name, value);
                 sax2HandlerPropertyMayBeSet = true;
-                return;
+            } else if (!configurationModified) {
+                try {
+                    final Object previous = reader == null ? delegate.getProperty(name) : reader.getProperty(name);
+                    if (!Objects.equals(previous, value)) {
+                        configurationModified = true;
+                    }
+                } catch (final SAXException ignored) {
+                    // We cannot verify that this is a no-op. Let the provider decide whether to accept the write.
+                    configurationModified = true;
+                }
             }
 
-            boolean unchanged = false;
-
-            try {
-                unchanged = Objects.equals(delegate.getProperty(name), value);
-            } catch (final SAXException ignored) {
-                // Delegate below handles unrecognized/unsupported properties.
-            }
-
-            delegate.setProperty(name, value);
-
-            if (!unchanged) {
-                configurationModified = true;
+            if (reader == null) {
+                delegate.setProperty(name, value);
+            } else {
+                reader.setProperty(name, value);
             }
         }
 
@@ -3610,9 +3522,8 @@ public final class XmlUtil {
     }
 
     /**
-     * The provider's {@link XMLReader} as exposed by a pooled {@link SAXParser}: parse calls record a failure on that
-     * parser, every other method is forwarded unchanged. A {@code null} source is not special here: SAX does not specify
-     * how a reader rejects it, so that failure retires the parser too.
+     * The provider's reader records parse failures and tracks feature and property changes.
+     * SAX does not specify when a reader rejects a {@code null} source, so that failure retires the parser too.
      */
     private static final class TrackingXMLReader implements XMLReader {
         private final XMLReader delegate;
@@ -3644,11 +3555,10 @@ public final class XmlUtil {
                 // Delegate below handles unrecognized/unsupported features.
             }
 
-            delegate.setFeature(name, value);
-
             if (!unchanged) {
                 owner.recordConfigurationModification();
             }
+            delegate.setFeature(name, value);
         }
 
         @Override
@@ -3658,31 +3568,7 @@ public final class XmlUtil {
 
         @Override
         public void setProperty(final String name, final Object value) throws SAXNotRecognizedException, SAXNotSupportedException {
-            if (isProtectedSaxSecurityName(name)) {
-                throw new SAXNotSupportedException("Cannot modify security property on pooled SAXParser: " + name);
-            }
-
-            // Standard SAX2 handler properties (lexical-handler / declaration-handler) are cleared on reset()
-            // so callers like JAXB can register per-parse handlers without disqualifying the parser from pooling.
-            if (isTransientSaxHandlerProperty(name)) {
-                delegate.setProperty(name, value);
-                owner.recordSax2HandlerProperty();
-                return;
-            }
-
-            boolean unchanged = false;
-
-            try {
-                unchanged = Objects.equals(delegate.getProperty(name), value);
-            } catch (final SAXException ignored) {
-                // Delegate below handles unrecognized/unsupported properties.
-            }
-
-            delegate.setProperty(name, value);
-
-            if (!unchanged) {
-                owner.recordConfigurationModification();
-            }
+            owner.setProperty(delegate, name, value);
         }
 
         @Override

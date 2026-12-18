@@ -36,7 +36,6 @@ import java.sql.Time;
 import java.sql.Timestamp;
 import java.util.AbstractMap;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
@@ -44,13 +43,15 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import javax.xml.datatype.XMLGregorianCalendar;
 
+import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.parser.JsonParser;
@@ -222,8 +223,23 @@ public final class TypeFactory {
 
     private static final Map<String, Type<?>> typePool = new ConcurrentCacheMap<>(POOL_SIZE);
 
+    // A plugin's model can have exactly the same name as another class. A
+    // global map would retain its loader even with weak keys. Allocate just
+    // the map here since resolving metadata can revisit the same class.
+    private static final ClassValue<Map<java.lang.reflect.Type, Type<?>>> ISOLATED_TYPES = new ClassValue<>() {
+        @Override
+        protected Map<java.lang.reflect.Type, Type<?>> computeValue(final Class<?> type) {
+            return new ConcurrentHashMap<>(4);
+        }
+    };
+
+    private static final Set<Class<?>> BUILT_IN_HANDLERS;
+
     /** Spelling {@link #getJavaTypeName(java.lang.reflect.Type)} gives an upper-bounded wildcard argument. */
     private static final String WILDCARD_UPPER_BOUND_PREFIX = "? extends ";
+
+    /** Spelling {@link #getJavaTypeName(java.lang.reflect.Type)} gives a lower-bounded wildcard argument. */
+    private static final String WILDCARD_LOWER_BOUND_PREFIX = "? super ";
 
     private static final ThreadLocal<Set<String>> RESOLVING_FALLBACK_TYPE_NAMES = new ThreadLocal<>();
 
@@ -257,31 +273,9 @@ public final class TypeFactory {
     }
 
     static {
-        // initializing built-in types
-
-        // String pkgName = Type.class.getPackage().getName();
-        // List<Class<?>> classes = PackageUtil.findClassesInPackage(pkgName, true, false);
-
-        // For Android.
-        final List<Class<?>> classes = new ArrayList<>();
+        // Explicit registration keeps discovery independent of classpath scanning on Android.
+        final List<Class<?>> classes = new ArrayList<>(176);
         {
-            classes.add(com.landawn.abacus.type.AbstractArrayType.class);
-            classes.add(com.landawn.abacus.type.AbstractAtomicType.class);
-            classes.add(com.landawn.abacus.type.AbstractBooleanType.class);
-            classes.add(com.landawn.abacus.type.AbstractByteType.class);
-            classes.add(com.landawn.abacus.type.AbstractCalendarType.class);
-            classes.add(com.landawn.abacus.type.AbstractCharacterType.class);
-            classes.add(com.landawn.abacus.type.AbstractDateType.class);
-            classes.add(com.landawn.abacus.type.AbstractDoubleType.class);
-            classes.add(com.landawn.abacus.type.AbstractFloatType.class);
-            classes.add(com.landawn.abacus.type.AbstractIntegerType.class);
-            classes.add(com.landawn.abacus.type.AbstractLongType.class);
-            classes.add(com.landawn.abacus.type.AbstractPrimaryType.class);
-            classes.add(com.landawn.abacus.type.AbstractPrimitiveArrayType.class);
-            classes.add(com.landawn.abacus.type.AbstractPrimitiveListType.class);
-            classes.add(com.landawn.abacus.type.AbstractShortType.class);
-            classes.add(com.landawn.abacus.type.AbstractStringType.class);
-            classes.add(com.landawn.abacus.type.AbstractType.class);
             classes.add(com.landawn.abacus.type.AsciiStreamType.class);
             classes.add(com.landawn.abacus.type.AtomicBooleanType.class);
             classes.add(com.landawn.abacus.type.AtomicIntegerType.class);
@@ -431,8 +425,6 @@ public final class TypeFactory {
             classes.add(com.landawn.abacus.type.StringBuilderType.class);
             classes.add(com.landawn.abacus.type.StringBufferType.class);
             classes.add(com.landawn.abacus.type.StructType.class);
-            classes.add(com.landawn.abacus.type.Type.SerializationType.class);
-            classes.add(com.landawn.abacus.type.Type.class);
             classes.add(com.landawn.abacus.type.TypeType.class);
             classes.add(com.landawn.abacus.type.URIType.class);
             classes.add(com.landawn.abacus.type.URLType.class);
@@ -443,6 +435,7 @@ public final class TypeFactory {
             classes.add(com.landawn.abacus.type.SetMultimapType.class);
             classes.add(com.landawn.abacus.type.MultimapType.class);
             classes.add(UpperBoundedWildcardType.class);
+            classes.add(LowerBoundedWildcardType.class);
 
             classes.add(com.landawn.abacus.type.BooleanCharType.class);
             classes.add(com.landawn.abacus.type.BooleanIntType.class);
@@ -488,14 +481,16 @@ public final class TypeFactory {
             }
         }
 
+        // Distinguish application handlers without retaining a second registry of user
+        // classes or calling a potentially user-defined name() on every container slot.
+        BUILT_IN_HANDLERS = Set.copyOf(classes);
         final List<Class<?>> delayInitializedTypeClasses = new ArrayList<>();
 
         for (final Class<?> cls : classes) {
             final int mod = cls.getModifiers();
 
             if (Type.class.isAssignableFrom(cls) && !Modifier.isAbstract(mod) && (ClassUtil.getDeclaredConstructor(cls) != null)) {
-                if (AbstractPrimitiveListType.class.isAssignableFrom(cls)
-                        || AbstractArrayType.class.isAssignableFrom(cls) /* || RangeType.class.equals(cls) */) {
+                if (AbstractPrimitiveListType.class.isAssignableFrom(cls) || AbstractArrayType.class.isAssignableFrom(cls)) {
                     delayInitializedTypeClasses.add(cls);
 
                     continue;
@@ -505,16 +500,7 @@ public final class TypeFactory {
                     final Type<?> type = (Type<?>) cls.getDeclaredConstructor().newInstance();
                     typePool.put(type.name(), type);
 
-                    // Of the several handlers for String / InputStream / Reader only the plain one owns the simple and
-                    // canonical class-name keys. Bug fix: the Reader slot named CharacterStreamType, so
-                    // getType("java.io.Reader") returned the CharacterStream handler while getType(Reader.class) returned
-                    // ReaderType; both now resolve to ReaderType.
-                    if (!(type.javaType().equals(String.class) || type.javaType().equals(InputStream.class) || type.javaType().equals(Reader.class)
-                            || type instanceof MillisCalendarType || type instanceof MillisDateType || type instanceof MillisTimeType
-                            || type instanceof MillisTimestampType || type instanceof BytesType || type instanceof BooleanCharType
-                            || type instanceof BooleanIntType)
-                            || (StringType.class.equals(type.getClass()) || InputStreamType.class.equals(type.getClass())
-                                    || ReaderType.class.equals(type.getClass()))) {
+                    if (!isNamedScalarEncoding(type)) {
                         if (!(type instanceof JUDateType || type instanceof JdkOptionalIntType || type instanceof JdkOptionalLongType
                                 || type instanceof JdkOptionalDoubleType || type instanceof JdkOptionalType || type instanceof JdkDurationType
                                 || type.getClass().getSimpleName().startsWith("Joda"))) { // conflict with DateType.
@@ -602,6 +588,300 @@ public final class TypeFactory {
     }
 
     /**
+     * Returns the handler that performs conversions for a declared slot.
+     * A wildcard retains its name for reflection but delegates operations
+     * to its upper bound, which also supplies the element's XML type name.
+     *
+     * @param type the declared handler, possibly {@code null}
+     * @return the upper bound for a wildcard, otherwise the supplied handler
+     */
+    @Internal
+    public static Type<?> effectiveHandler(final Type<?> type) {
+        return type instanceof UpperBoundedWildcardType<?> wildcard ? wildcard.bound : type;
+    }
+
+    static Type<?> upperBound(final Type<?> handler) {
+        return handler instanceof UpperBoundedWildcardType<?> wildcard ? wildcard.bound
+                : getType(handler.name().substring(WILDCARD_UPPER_BOUND_PREFIX.length()));
+    }
+
+    static Type<?> lowerBound(final Type<?> handler) {
+        return handler instanceof LowerBoundedWildcardType wildcard ? wildcard.lowerBound
+                : getType(handler.name().substring(WILDCARD_LOWER_BOUND_PREFIX.length()));
+    }
+
+    /**
+     * Checks whether a container's parameters were inferred from its superclass or interfaces.
+     * A bare subclass and an explicitly parameterized target may have identical handler names,
+     * but converting an instance of the former need not rebuild it.
+     *
+     * @param type the target descriptor
+     * @return true for an inferred collection element or map key/value pair
+     */
+    @Internal
+    public static boolean hasInheritedContainerParameters(final Type<?> type) {
+        final Type<?> handler = effectiveHandler(type);
+        return handler instanceof CollectionType<?, ?> collection && collection.inheritedElement
+                || handler instanceof MapType<?, ?, ?> map && map.inheritedParameters;
+    }
+
+    /**
+     * Checks whether a generic slot needs the declared handler to preserve its representation.
+     * This includes explicit JSON/XML wrappers, named scalar formats, single-value
+     * handlers whose applied type arguments select the value format, and application
+     * handlers that can serialize instances of an interface or a superclass.
+     *
+     * @param type the handler to check
+     * @return true when dispatching on the runtime class could lose the declared format
+     */
+    @Internal
+    public static boolean isNamedValueHandler(final Type<?> type) {
+        final Type<?> handler = effectiveHandler(type);
+        return handler != null && (isNamedScalarEncoding(handler) || handler instanceof JSONType<?> || handler instanceof XMLType<?>
+                || handler instanceof ClazzType || handler instanceof SingleValueType<?> value && value.valueUsesArguments);
+    }
+
+    /**
+     * Tests the handler implementation itself. An application may supply a different
+     * implementation even for a Java class that has a built-in conversion.
+     *
+     * @param handler the non-null handler to inspect
+     * @return whether this exact implementation is provided by the type system
+     */
+    @Internal
+    public static boolean isBuiltInHandler(final Type<?> handler) {
+        return BUILT_IN_HANDLERS.contains(handler.getClass());
+    }
+
+    /**
+     * Tests for a single-value handler whose creator expects a JSON structure.
+     * The XML writer must preserve delimiters and quoted slots in that text.
+     *
+     * @param type the handler to check
+     * @return true for a structured payload of a single-value type
+     */
+    @Internal
+    public static boolean hasStructuredValue(final Type<?> type) {
+        if (!(effectiveHandler(type) instanceof SingleValueType<?> wrapper)) {
+            return false;
+        }
+
+        final Type<?> payload = wrappedPayload(wrapper);
+        return payload != null && (payload.isArray() || payload.isCollection() || payload.isPrimitiveList() || isTupleHandler(payload)
+                || !payload.isSerializable() && payload.serializationType() != Type.SerializationType.UNKNOWN);
+    }
+
+    // Follow declared handlers only. Looking through the value itself would run
+    // the application accessor a second time and could consume a different value.
+    private static Type<?> wrappedPayload(Type<?> type) {
+        while (type instanceof SingleValueType<?> || isContainerWrapper(type)) {
+            type = effectiveHandler(type instanceof SingleValueType<?> single ? single.wrappedType : type.elementType());
+        }
+        return type;
+    }
+
+    /**
+     * Identifies the library's standard holder, optional and nullable handlers.
+     * A named format can use the same Java wrapper class but define a different wire representation.
+     *
+     * @param type the handler to check, possibly {@code null}
+     * @return whether the handler uses the standard payload representation
+     */
+    @Internal
+    public static boolean isContainerWrapper(final Type<?> type) {
+        if (type == null) {
+            return false;
+        }
+        final Class<?> handler = type.getClass();
+        return handler == HolderType.class || handler == OptionalType.class || handler == JdkOptionalType.class || handler == NullableType.class;
+    }
+
+    static boolean isTupleHandler(final Type<?> type) {
+        return type instanceof AbstractTupleType<?> || type instanceof PairType<?, ?> || type instanceof TripleType<?, ?, ?> || type instanceof IndexedType<?>
+                || type instanceof TimedType<?> || type instanceof MapEntryType<?, ?> || type instanceof ImmutableMapEntryType<?, ?>;
+    }
+
+    /**
+     * Checks whether a handler represents its value as JSON map text, directly or as the payload of a single-value type.
+     *
+     * @param type the handler to check
+     * @return true for a built-in count or multimap view
+     */
+    @Internal
+    public static boolean isJsonMapView(Type<?> type) {
+        type = effectiveHandler(type);
+        if (type instanceof SingleValueType<?>) {
+            type = wrappedPayload(type);
+        }
+        if (type == null) {
+            return false;
+        }
+        final Class<?> handler = type.getClass();
+        return handler == MultimapType.class || handler == ListMultimapType.class || handler == SetMultimapType.class || handler == MultisetType.class
+                || (guavaMultimapClass != null && handler == GuavaMultimapType.class) || (guavaMultisetClass != null && handler == GuavaMultisetType.class);
+    }
+
+    static boolean isNamedScalarEncoding(final Type<?> type) {
+        // A constant-specific enum subclass still uses the declaring enum's requested numeric representation.
+        return type instanceof EnumType<?> enumeration && enumeration.enumerated() != com.landawn.abacus.util.EnumType.NAME || type instanceof BooleanCharType
+                || type instanceof BooleanIntType || type instanceof BytesType || type instanceof Base64EncodedType || type instanceof MillisCalendarType
+                || type instanceof MillisDateType || type instanceof MillisTimeType || type instanceof MillisTimestampType || type instanceof NStringType
+                || type instanceof PasswordType || type instanceof InputStreamType && type.getClass() != InputStreamType.class
+                || type instanceof ReaderType && type.getClass() != ReaderType.class
+                // Rebuilding a generic wrapper's payload from its Java class would lose an application's custom format for that class.
+                || !isBuiltInHandler(type) && type.isSerializable();
+    }
+
+    /**
+     * Checks a declaration for named formats or parameterized single-value handlers
+     * whose representation would be lost by dispatching on runtime classes.
+     *
+     * @param type the declared handler
+     * @return true when a handler needs its declared name or type arguments
+     */
+    @Internal
+    public static boolean containsNamedValueHandler(final Type<?> type) {
+        return containsHandler(type, HandlerSearch.FORMAT);
+    }
+
+    static boolean needsClassIdentity(final Type<?> type) {
+        return containsHandler(type, HandlerSearch.CLASS_IDENTITY);
+    }
+
+    /**
+     * Checks whether the reader needs a declaration to select the value format.
+     * XML type text cannot describe every application type, single-value format
+     * or tuple representation. A handler may still be able to write the value
+     * without knowing its applied arguments.
+     *
+     * @param type the declared handler
+     * @param xmlMetadata whether to check the XML type name, as opposed to the value writer
+     * @return true when the declaration supplies the format
+     */
+    @Internal
+    public static boolean needsDeclaredValueType(final Type<?> type, final boolean xmlMetadata) {
+        return containsHandler(type, xmlMetadata ? HandlerSearch.XML : HandlerSearch.VALUE);
+    }
+
+    private enum HandlerSearch {
+        FORMAT, VALUE, XML, CLASS_IDENTITY;
+
+        // getTypeParameters() returns a fresh array. Check each application class
+        // once instead of allocating an array for every nested XML element.
+        private static final ClassValue<Boolean> GENERIC_CONTAINER = new ClassValue<>() {
+            @Override
+            protected Boolean computeValue(final Class<?> type) {
+                return type.getTypeParameters().length != 0;
+            }
+        };
+    }
+
+    private static boolean containsHandler(final Type<?> type, final HandlerSearch search) {
+        if (search == HandlerSearch.CLASS_IDENTITY && type instanceof LowerBoundedWildcardType wildcard) {
+            return containsHandler(wildcard.lowerBound, search);
+        }
+        final Type<?> handler = effectiveHandler(type);
+        return handler != null
+                && (needsDeclaration(handler, search) || hasHandlerParameters(handler, search) && containsHandlerParameter(handler, null, search));
+    }
+
+    private static boolean needsDeclaration(final Type<?> type, final HandlerSearch search) {
+        if (search == HandlerSearch.CLASS_IDENTITY) {
+            if (requiresIdentity(type.javaType())) {
+                return true;
+            }
+            // Inner classes parameterized through an enclosing owner (e.g. Outer<PluginItem>.Inner)
+            // expose the owner arguments on reflectType() rather than parameterTypes().
+            final java.lang.reflect.Type reflectType = type.reflectType();
+            return reflectType != null && reflectType != type.javaType() && ReflectiveTypes.requiresDeclaration(reflectType,
+                    cls -> ReflectiveTypes.isIsolated(cls) || ValueTypeResolver.ContainerLayout.hasNameCollision(cls));
+        }
+        if (type instanceof ObjectArrayType<?> array) {
+            return search == HandlerSearch.FORMAT && array.hasNamedComponent;
+        }
+        if (search == HandlerSearch.FORMAT) {
+            return isNamedValueHandler(type);
+        }
+        if (search == HandlerSearch.VALUE) {
+            return type instanceof SingleValueType<?> value && value.valueUsesArguments;
+        }
+        if (isTupleHandler(type)) {
+            return true;
+        }
+
+        // A registration alias can match the simple class name without identifying
+        // that class for another reader, even inside a generic type name.
+        if (!type.isParameterizedType()) {
+            if (isBuiltInHandler(type)) {
+                return false;
+            }
+
+            final Class<?> cls = type.javaType();
+            final String name = type.name();
+            return !name.equals(cls.getCanonicalName()) && !name.equals(cls.getName());
+        }
+
+        // Generic application names are not portable across independent
+        // writer and reader caches. A declaration can supply the application type.
+        final Class<?> cls = type.javaType();
+        if (cls.getModule() == Object.class.getModule() || !type.name().startsWith(cls.getPackageName())) {
+            return false;
+        }
+        if (type.isMap() || type.isCollection()) {
+            // A fixed class such as Names extends ArrayList<String> has a
+            // parameterized handler even though its Java class is not generic.
+            return HandlerSearch.GENERIC_CONTAINER.get(cls);
+        }
+        return type.isBean() || type instanceof ObjectType<?> value && value.wrappedType != null;
+    }
+
+    private static boolean hasHandlerParameters(final Type<?> type, final HandlerSearch search) {
+        if (search == HandlerSearch.CLASS_IDENTITY) {
+            return type.isParameterizedType() || type instanceof ObjectArrayType<?>;
+        }
+        if (type instanceof ObjectArrayType<?> array) {
+            // A raw array names the component class directly, even when its handler has another name.
+            return search == HandlerSearch.XML && (isBuiltInHandler(array.elementType) || !array.name().equals(array.javaType().getCanonicalName()))
+                    || search == HandlerSearch.VALUE && array.hasNamedComponent;
+        }
+        return type.isParameterizedType() && !type.isBean() && !(type instanceof SingleValueType<?>);
+    }
+
+    private static boolean containsHandlerParameter(final Type<?> type, IdentityHashMap<Type<?>, Boolean> seen, final HandlerSearch search) {
+        final List<Type<?>> parameters = type.parameterTypes();
+        for (int i = 0, count = parameters.size(); i < count; i++) {
+            final Type<?> rawParameter = parameters.get(i);
+            if (search == HandlerSearch.CLASS_IDENTITY && rawParameter instanceof LowerBoundedWildcardType wildcard) {
+                if (containsHandler(wildcard.lowerBound, search)) {
+                    return true;
+                }
+                continue;
+            }
+            final Type<?> parameter = effectiveHandler(rawParameter);
+            if (needsDeclaration(parameter, search)) {
+                return true;
+            }
+            if (hasHandlerParameters(parameter, search)) {
+                // A built-in container's slots are immutable. On the last child
+                // there is no pending sibling, and a cycle must still pass through
+                // a custom handler. Keep identity tracking for those and branches.
+                if (seen == null && i + 1 == count
+                        && (type.getClass() == CollectionType.class || type.getClass() == MapType.class || type.getClass() == ObjectArrayType.class)) {
+                    return containsHandlerParameter(parameter, null, search);
+                }
+                if (seen == null) {
+                    seen = new IdentityHashMap<>(4);
+                    seen.put(type, Boolean.TRUE);
+                }
+                if (seen.put(parameter, Boolean.TRUE) == null && containsHandlerParameter(parameter, seen, search)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Returns the canonical class name for the given class, falling back to {@link Class#getName()}
      * when no canonical name is available (e.g., for anonymous or local classes).
      *
@@ -609,24 +889,18 @@ public final class TypeFactory {
      * @return the canonical class name, or the binary name if no canonical name exists
      */
     static String getClassName(final Class<?> targetClass) {
-        String clsName = ClassUtil.getCanonicalClassName(targetClass);
-
-        if (Strings.isEmpty(clsName)) {
-            clsName = targetClass.getName();
-        }
-
-        return clsName;
+        return ClassUtil.getCanonicalClassName(targetClass);
     }
 
     /**
-     * Returns a human-readable name for the given {@link java.lang.reflect.Type}.
-     * For {@link Class} instances this delegates to {@link #getClassName(Class)};
-     * Parameterized, array, wildcard, and type-variable names are assembled recursively so
-     * nested classes use canonical {@code '.'} separators instead of reflection's binary
-     * {@code '$'} separators.
+     * Returns the handler name for the given {@link java.lang.reflect.Type}.
+     * A {@link Class} uses its {@linkplain #getClassName(Class) canonical name}.
+     * The element or key/value types of a collection or map subclass follow its
+     * inherited declaration. Nested classes use canonical {@code '.'} separators.
      *
      * @param javaType the reflection type to name
      * @return a string representation of the type suitable for use as a type-pool key
+     * @throws IllegalArgumentException if the declaration contains more than 255 nested generic array dimensions
      */
     static String getJavaTypeName(final java.lang.reflect.Type javaType) {
         return getJavaTypeName(javaType, true);
@@ -657,6 +931,10 @@ public final class TypeFactory {
 
             final java.lang.reflect.Type[] arguments = parameterizedType.getActualTypeArguments();
 
+            final ValueTypeResolver.ContainerLayout layout = rawType instanceof Class<?> cls ? ValueTypeResolver.ContainerLayout.of(cls) : null;
+            if (layout != null && layout.accepts(arguments.length)) {
+                return layout.name(rawTypeName, parameterizedType, new HashSet<>(), false, arg -> getJavaTypeName(arg, false));
+            }
             if (arguments.length == 0) {
                 return rawTypeName;
             }
@@ -673,7 +951,15 @@ public final class TypeFactory {
 
             return name.append('>').toString();
         } else if (javaType instanceof GenericArrayType arrayType) {
-            return getJavaTypeName(arrayType.getGenericComponentType(), false) + "[]";
+            int rank = 1;
+            java.lang.reflect.Type element = arrayType.getGenericComponentType();
+            while (element instanceof GenericArrayType nested) {
+                rank = nextArrayRank(rank);
+                element = nested.getGenericComponentType();
+            }
+
+            final String component = getJavaTypeName(element, false);
+            return ("?".equals(component) || component.startsWith("? super ") ? Object.class.getName() : component) + "[]".repeat(rank);
         } else if (javaType instanceof WildcardType wildcardType) {
             final java.lang.reflect.Type[] lowerBounds = wildcardType.getLowerBounds();
 
@@ -700,21 +986,29 @@ public final class TypeFactory {
 
         // Array suffixes following a wildcard belong to its bound, not to the wildcard itself.
         if (name.equals("?")) {
-            return new NamedWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[0]);
+            return ReflectiveTypes.wildcard(Object.class, null);
         } else if (name.startsWith("? extends ")) {
-            final java.lang.reflect.Type bound = parseBeanReflectionType(name.substring(10));
-            return bound == null ? null : new NamedWildcardType(new java.lang.reflect.Type[] { bound }, new java.lang.reflect.Type[0]);
+            final java.lang.reflect.Type bound = parseBeanReflectionType(wildcardBound(name, WILDCARD_UPPER_BOUND_PREFIX));
+            return bound == null ? null : ReflectiveTypes.wildcard(bound, null);
         } else if (name.startsWith("? super ")) {
-            final java.lang.reflect.Type bound = parseBeanReflectionType(name.substring(8));
-            return bound == null ? null : new NamedWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[] { bound });
+            final java.lang.reflect.Type bound = parseBeanReflectionType(wildcardBound(name, "? super "));
+            return bound == null ? null : ReflectiveTypes.wildcard(Object.class, bound);
         }
 
         if (name.endsWith("[]")) {
-            final java.lang.reflect.Type component = parseBeanReflectionType(name.substring(0, name.length() - 2));
+            final int rank = checkArrayRank(name);
+            int end = name.length();
+            for (int i = 0; i < rank; i++) {
+                end = arrayComponentEnd(name, end);
+            }
+            java.lang.reflect.Type component = parseBeanReflectionType(name.substring(0, end));
             if (component == null) {
                 return null;
             }
-            return component instanceof Class<?> cls ? java.lang.reflect.Array.newInstance(cls, 0).getClass() : new NamedGenericArrayType(component);
+            for (int i = 0; i < rank; i++) {
+                component = ReflectiveTypes.array(component);
+            }
+            return component;
         }
 
         final TypeAttrParser parsed = TypeAttrParser.parse(name);
@@ -733,7 +1027,8 @@ public final class TypeFactory {
         final Class<?> rawClass = rawType.javaType();
         final boolean isTwoArgMultimap = Multimap.class.isAssignableFrom(rawClass) && rawClass.getTypeParameters().length == 3 && arguments.length == 2;
 
-        if (parsed.getParameters().length > 0 || (arguments.length > 0 && arguments.length != rawClass.getTypeParameters().length && !isTwoArgMultimap)) {
+        if (parsed.getParameters().length > 0 || (arguments.length > 0 && arguments.length != rawClass.getTypeParameters().length && !isTwoArgMultimap
+                && ValueTypeResolver.ContainerLayout.of(rawClass) == null)) {
             return null;
         }
 
@@ -741,34 +1036,16 @@ public final class TypeFactory {
         java.lang.reflect.Type owner = declaringClass;
 
         if (declaringClass != null) {
-            int depth = 0;
-            int ownerDelimiter = -1;
+            final String ownerText = ValueTypeResolver.enclosingOwnerName(name);
+            if (ownerText != null && ownerText.indexOf('<') >= 0) {
+                final java.lang.reflect.Type parsedOwner = parseBeanReflectionType(ownerText);
 
-            for (int i = 0; i < name.length(); i++) {
-                final char ch = name.charAt(i);
-                if (ch == '<') {
-                    depth++;
-                } else if (ch == '>') {
-                    depth--;
-                } else if (depth == 0 && ch == '(') {
-                    break;
-                } else if (depth == 0 && (ch == '.' || ch == '$')) {
-                    ownerDelimiter = i;
-                }
-            }
-
-            if (ownerDelimiter >= 0) {
-                final String ownerText = name.substring(0, ownerDelimiter);
-                if (ownerText.indexOf('<') >= 0) {
-                    final java.lang.reflect.Type parsedOwner = parseBeanReflectionType(ownerText);
-
-                    if (parsedOwner == null) {
-                        return null;
-                    } else if (parsedOwner instanceof ParameterizedType pt && pt.getRawType().equals(declaringClass)) {
-                        // Only adopt a parameterized owner matching rawClass's actual declaring class; dotted aliases
-                        // such as "Map.ImmutableEntry" must keep AbstractMap.class as owner.
-                        owner = parsedOwner;
-                    }
+                if (parsedOwner == null) {
+                    return null;
+                } else if (parsedOwner instanceof ParameterizedType pt && pt.getRawType().equals(declaringClass)) {
+                    // Only adopt a parameterized owner matching rawClass's actual declaring class; dotted aliases
+                    // such as "Map.ImmutableEntry" must keep AbstractMap.class as owner.
+                    owner = parsedOwner;
                 }
             }
         }
@@ -795,7 +1072,7 @@ public final class TypeFactory {
                     return null;
                 }
             }
-            return new NamedParameterizedType(owner, rawClass, new java.lang.reflect.Type[] { keyArg, elemArg, valCollArg });
+            return ReflectiveTypes.parameterized(owner, rawClass, new java.lang.reflect.Type[] { keyArg, elemArg, valCollArg });
         }
 
         final java.lang.reflect.Type[] argumentTypes = new java.lang.reflect.Type[arguments.length];
@@ -806,195 +1083,33 @@ public final class TypeFactory {
             }
         }
 
-        return new NamedParameterizedType(owner, rawClass, argumentTypes);
+        final java.lang.reflect.Type[] declared = ValueTypeResolver.ContainerLayout.declaredArguments(rawClass, argumentTypes);
+        if (declared.length != 0 && declared.length != rawClass.getTypeParameters().length) {
+            return null;
+        }
+        return declared.length == 0 && !(owner instanceof ParameterizedType) ? rawClass : ReflectiveTypes.parameterized(owner, rawClass, declared);
     }
 
     private static void validateRawFallbackBeanTypeArguments(final String typeName, final Class<?> targetClass, final String[] typeParameters) {
         final Class<?> declaringClass = targetClass.getDeclaringClass();
         if (declaringClass != null) {
-            int depth = 0;
-            int ownerDelimiter = -1;
-
-            for (int i = 0; i < typeName.length(); i++) {
-                final char ch = typeName.charAt(i);
-                if (ch == '<') {
-                    depth++;
-                } else if (ch == '>') {
-                    depth--;
-                } else if (depth == 0 && ch == '(') {
-                    break;
-                } else if (depth == 0 && (ch == '.' || ch == '$')) {
-                    ownerDelimiter = i;
+            final String ownerText = ValueTypeResolver.enclosingOwnerName(typeName);
+            if (ownerText != null && ownerText.indexOf('<') >= 0) {
+                final TypeAttrParser ownerParsed = TypeAttrParser.parse(ownerText);
+                final String[] ownerTypeParams = ownerParsed.getTypeParameters();
+                final int expectedOwnerParams = declaringClass.getTypeParameters().length;
+                if (ownerTypeParams.length != expectedOwnerParams || ownerParsed.getParameters().length > 0) {
+                    throw new IllegalArgumentException("Incorrect owner type parameters: " + typeName);
                 }
-            }
-
-            if (ownerDelimiter > 0) {
-                final String ownerText = typeName.substring(0, ownerDelimiter);
-                if (ownerText.indexOf('<') >= 0) {
-                    final TypeAttrParser ownerParsed = TypeAttrParser.parse(ownerText);
-                    final String[] ownerTypeParams = ownerParsed.getTypeParameters();
-                    final int expectedOwnerParams = declaringClass.getTypeParameters().length;
-                    if (ownerTypeParams.length != expectedOwnerParams || ownerParsed.getParameters().length > 0) {
-                        throw new IllegalArgumentException("Incorrect owner type parameters: " + typeName);
-                    }
-                    getType(ownerText);
-                    for (final String ownerArg : ownerTypeParams) {
-                        getType(ownerArg);
-                    }
+                getType(ownerText);
+                for (final String ownerArg : ownerTypeParams) {
+                    getType(ownerArg);
                 }
             }
         }
 
         for (final String typeParam : typeParameters) {
             getType(typeParam);
-        }
-    }
-
-    private static final class NamedParameterizedType implements ParameterizedType {
-        private final java.lang.reflect.Type ownerType;
-        private final java.lang.reflect.Type rawType;
-        private final java.lang.reflect.Type[] typeArguments;
-
-        NamedParameterizedType(final java.lang.reflect.Type ownerType, final java.lang.reflect.Type rawType, final java.lang.reflect.Type[] typeArguments) {
-            this.ownerType = ownerType;
-            this.rawType = rawType;
-            this.typeArguments = typeArguments;
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getActualTypeArguments() {
-            return typeArguments.clone();
-        }
-
-        @Override
-        public java.lang.reflect.Type getRawType() {
-            return rawType;
-        }
-
-        @Override
-        public java.lang.reflect.Type getOwnerType() {
-            return ownerType;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof ParameterizedType other && Objects.equals(ownerType, other.getOwnerType()) && Objects.equals(rawType, other.getRawType())
-                    && Arrays.equals(typeArguments, other.getActualTypeArguments());
-        }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(typeArguments) ^ Objects.hashCode(ownerType) ^ Objects.hashCode(rawType);
-        }
-
-        @Override
-        public String getTypeName() {
-            final StringBuilder result;
-
-            if (ownerType != null && rawType instanceof Class<?> rawClass) {
-                result = new StringBuilder(ownerType.getTypeName()).append('$').append(rawClass.getSimpleName());
-            } else {
-                result = new StringBuilder(rawType.getTypeName());
-            }
-
-            if (typeArguments.length == 0) {
-                return result.toString();
-            }
-
-            result.append('<');
-
-            for (int i = 0; i < typeArguments.length; i++) {
-                if (i > 0) {
-                    result.append(", ");
-                }
-
-                result.append(typeArguments[i].getTypeName());
-            }
-
-            return result.append('>').toString();
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
-        }
-    }
-
-    static final class NamedGenericArrayType implements GenericArrayType {
-        private final java.lang.reflect.Type componentType;
-
-        NamedGenericArrayType(final java.lang.reflect.Type componentType) {
-            this.componentType = componentType;
-        }
-
-        @Override
-        public java.lang.reflect.Type getGenericComponentType() {
-            return componentType;
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof GenericArrayType other && Objects.equals(componentType, other.getGenericComponentType());
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hashCode(componentType);
-        }
-
-        @Override
-        public String getTypeName() {
-            return componentType.getTypeName() + "[]";
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
-        }
-    }
-
-    private static final class NamedWildcardType implements WildcardType {
-        private final java.lang.reflect.Type[] upperBounds;
-        private final java.lang.reflect.Type[] lowerBounds;
-
-        NamedWildcardType(final java.lang.reflect.Type[] upperBounds, final java.lang.reflect.Type[] lowerBounds) {
-            this.upperBounds = upperBounds;
-            this.lowerBounds = lowerBounds;
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getUpperBounds() {
-            return upperBounds.clone();
-        }
-
-        @Override
-        public java.lang.reflect.Type[] getLowerBounds() {
-            return lowerBounds.clone();
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof WildcardType other && Arrays.equals(upperBounds, other.getUpperBounds())
-                    && Arrays.equals(lowerBounds, other.getLowerBounds());
-        }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(upperBounds) ^ Arrays.hashCode(lowerBounds);
-        }
-
-        @Override
-        public String getTypeName() {
-            if (lowerBounds.length > 0) {
-                return "? super " + lowerBounds[0].getTypeName();
-            }
-
-            return upperBounds.length == 0 || upperBounds[0] == Object.class ? "?" : "? extends " + upperBounds[0].getTypeName();
-        }
-
-        @Override
-        public String toString() {
-            return getTypeName();
         }
     }
 
@@ -1007,16 +1122,20 @@ public final class TypeFactory {
      * so that elements are read as the bound type rather than as generic {@code Object}s.
      * </p>
      */
-    private static final class UpperBoundedWildcardType<T> implements Type<T> {
+    private static class UpperBoundedWildcardType<T> implements Type<T> {
         private final String name;
         private final String declaringName;
         private final String xmlName;
         private final Type<T> bound;
 
-        @SuppressWarnings("unchecked")
         UpperBoundedWildcardType(final String name, final Type<?> bound) {
+            this(name, WILDCARD_UPPER_BOUND_PREFIX + bound.declaringName(), bound);
+        }
+
+        @SuppressWarnings("unchecked")
+        UpperBoundedWildcardType(final String name, final String declaringName, final Type<?> bound) {
             this.name = name;
-            declaringName = WILDCARD_UPPER_BOUND_PREFIX + bound.declaringName();
+            this.declaringName = declaringName;
             xmlName = name.replace("<", "&lt;").replace(">", "&gt;"); //NOSONAR
             this.bound = (Type<T>) bound;
         }
@@ -1388,12 +1507,29 @@ public final class TypeFactory {
 
         @Override
         public boolean equals(final Object obj) {
-            return obj == this || (obj instanceof UpperBoundedWildcardType<?> other && name.equals(other.name) && bound.equals(other.bound));
+            return obj == this || (obj != null && obj.getClass() == getClass() && name.equals(((UpperBoundedWildcardType<?>) obj).name)
+                    && bound.equals(((UpperBoundedWildcardType<?>) obj).bound));
         }
 
         @Override
         public String toString() {
             return name;
+        }
+    }
+
+    // Preserves an isolated or colliding "? super X" lower bound for reflection without
+    // pooling the wildcard globally, while delegating all value operations to ObjectType.
+    private static final class LowerBoundedWildcardType extends UpperBoundedWildcardType<Object> {
+        private final Type<?> lowerBound;
+
+        LowerBoundedWildcardType(final String name, final Type<?> lowerBound) {
+            super(name, WILDCARD_LOWER_BOUND_PREFIX + lowerBound.declaringName(), typePool.get(ObjectType.OBJECT));
+            this.lowerBound = lowerBound;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj == this || (obj instanceof LowerBoundedWildcardType other && name().equals(other.name()) && lowerBound.equals(other.lowerBound));
         }
     }
 
@@ -1433,8 +1569,99 @@ public final class TypeFactory {
         return new ObjectArrayType(componentType);
     }
 
+    // A legal JVM array can have 255 dimensions. Calling the entire registry dispatch
+    // recursively for every dimension overflows ordinary thread stacks after JIT compilation.
+    // Resolve missing components inside out, stopping at an existing binding at any rank.
+    static <T> Type<T> arrayComponentType(final Class<?> component) {
+        Class<?> current = component;
+        while (current.isArray() && classCache(current).get(current) == null) {
+            final Type<?> registered = typePool.get(getClassName(current));
+            if (registered != null && registered.javaType() == current) {
+                break;
+            }
+            current = current.getComponentType();
+        }
+
+        while (current != component) {
+            getType(current);
+            current = current.arrayType();
+        }
+        return getType(component);
+    }
+
+    private static Type<?> arrayComponentType(final String componentName) {
+        String current = componentName.stripTrailing();
+        if (!current.endsWith("[]")) {
+            return getType(current);
+        }
+
+        Type<?> result = typePool.get(current);
+        if (result != null) {
+            return result;
+        }
+
+        final List<String> missing = new ArrayList<>();
+        while (result == null && current.endsWith("[]")) {
+            missing.add(current);
+            current = current.substring(0, arrayComponentEnd(current, current.length()));
+            result = typePool.get(current);
+        }
+        if (result == null) {
+            result = getType(current);
+        }
+
+        // Aliases such as Bytes already imply an array dimension. Reject an impossible
+        // rank before filling the shared pool with every intermediate spelling.
+        int rank = missing.size() + 1;
+        for (Class<?> cls = result.javaType(); cls.isArray(); cls = cls.getComponentType()) {
+            rank = nextArrayRank(rank);
+        }
+
+        for (int i = missing.size() - 1; i >= 0; i--) {
+            final Type<?> array = buildArrayType(result);
+            final Type<?> winner = typePool.putIfAbsent(missing.get(i), array);
+            result = winner == null ? array : winner;
+        }
+        return result;
+    }
+
+    private static Type<?> arrayComponentType(java.lang.reflect.Type component) {
+        if (!(component instanceof GenericArrayType)) {
+            return getType(component);
+        }
+
+        Type<?> result = javaType2TypeCache.get(component);
+        if (result != null) {
+            return result;
+        }
+
+        final List<GenericArrayType> missing = new ArrayList<>();
+        while (component instanceof GenericArrayType array) {
+            final Class<?> owner = ReflectiveTypes.cacheOwner(array);
+            if (owner != void.class) {
+                result = (owner == null ? javaType2TypeCache : ISOLATED_TYPES.get(owner)).get(array);
+                if (result != null) {
+                    break;
+                }
+            }
+            missing.add(array);
+            component = array.getGenericComponentType();
+        }
+
+        if (result == null) {
+            result = getType(component);
+        }
+        for (int i = missing.size() - 1; i >= 0; i--) {
+            final GenericArrayType array = missing.get(i);
+            // Mixed loaders have no common cache owner. Carry the exact declaration
+            // forward directly since re-resolving it cannot hit a cached component.
+            result = ReflectiveTypes.cacheOwner(array) == void.class ? new ObjectArrayType<>(result, array) : getType(array);
+        }
+        return result;
+    }
+
     /**
-     * Mirrors the class dispatch in {@link #getType(String, Class, java.lang.reflect.Type)} WITHOUT constructing a
+     * Mirrors the class dispatch in {@link #getType(String, Class, java.lang.reflect.Type, boolean)} WITHOUT constructing a
      * handler: tells whether that dispatch hands {@code targetClass} to a dedicated built-in handler (Map, Collection,
      * java.util.Date, Optional, Tuple, Object[]...) rather than fabricating a generic fallback (ObjectType,
      * BeanType, EnumType, NumberType) or scanning the pool for an assignable registered handler. Registration
@@ -1466,13 +1693,43 @@ public final class TypeFactory {
      * once its trailing {@code "[]"} pairs are removed, i.e. is malformed array syntax rather than an unknown name.
      */
     private static boolean hasMisplacedBracket(final String className) {
-        String stripped = className;
-
-        while (stripped.endsWith("[]")) {
-            stripped = stripped.substring(0, stripped.length() - 2);
+        int end = className.length();
+        while (end >= 2 && className.startsWith("[]", end - 2)) {
+            end -= 2;
         }
 
-        return stripped.indexOf('[') >= 0 || stripped.indexOf(']') >= 0;
+        return className.indexOf('[', 0, end) >= 0 || className.indexOf(']', 0, end) >= 0;
+    }
+
+    private static String wildcardBound(final String name, final String prefix) {
+        final String bound = name.substring(prefix.length()).trim();
+        if (bound.isEmpty() || bound.charAt(0) == '?') {
+            throw new IllegalArgumentException("A wildcard must be bounded by a type: " + name);
+        }
+        return bound;
+    }
+
+    private static int checkArrayRank(final String name) {
+        int rank = 0;
+        for (int end = name.length(); end >= 2 && name.startsWith("[]", end - 2); end = arrayComponentEnd(name, end)) {
+            rank = nextArrayRank(rank);
+        }
+        return rank;
+    }
+
+    private static int nextArrayRank(final int rank) {
+        if (rank >= 255) {
+            throw new IllegalArgumentException("An array type can have at most 255 dimensions");
+        }
+        return rank + 1;
+    }
+
+    private static int arrayComponentEnd(final String name, int end) {
+        end -= 2;
+        while (end > 0 && Character.isWhitespace(name.charAt(end - 1))) {
+            end--;
+        }
+        return end;
     }
 
     /**
@@ -1483,8 +1740,11 @@ public final class TypeFactory {
      * consult {@link #hasBuiltInType(Class)} first.
      */
     private static boolean isFabricatedType(final Type<?> type, final Class<?> targetClass) {
-        return type.javaType() == targetClass
-                && (type.getClass() == ObjectType.class || type instanceof BeanType || type instanceof EnumType || type.getClass() == NumberType.class);
+        return type.javaType() == targetClass && isFallbackHandler(type);
+    }
+
+    private static boolean isFallbackHandler(final Type<?> type) {
+        return type.getClass() == ObjectType.class || type instanceof BeanType || type instanceof EnumType || type.getClass() == NumberType.class;
     }
 
     /**
@@ -1507,11 +1767,129 @@ public final class TypeFactory {
         return alreadyCached || hasBuiltInType(targetClass) || (pooledCanonicalType != null && !isFabricatedType(pooledCanonicalType, targetClass));
     }
 
+    private static Map<java.lang.reflect.Type, Type<?>> classCache(final Class<?> type) {
+        return ReflectiveTypes.isIsolated(type) ? ISOLATED_TYPES.get(type) : javaType2TypeCache;
+    }
+
+    // A resolved declaration can carry classes that cannot be recovered from a
+    // name. Plain string arguments still go through the registered name pool.
+    record TypeArguments(String[] names, java.lang.reflect.Type[] declarations, Type<?>[] resolved) {
+        Type<?> get(final int index) {
+            if (resolved != null) {
+                if (index >= resolved.length) {
+                    throw new IllegalArgumentException("Missing resolved type argument at index " + index + " for <" + String.join(", ", names) + ">");
+                }
+                return resolved[index];
+            }
+            if (declarations != null) {
+                if (index >= declarations.length) {
+                    throw new IllegalArgumentException("Missing declared type argument at index " + index + " for <" + String.join(", ", names) + ">");
+                }
+                return getType(declarations[index]);
+            }
+            return getType(names[index]);
+        }
+
+        String requestedName(final int index) {
+            return declarations == null && resolved == null ? names[index] : null;
+        }
+    }
+
+    /**
+     * Builds an XML parsing schema from resolved handlers. A name alone cannot
+     * distinguish classes with the same binary name from different loaders.
+     *
+     * @param <T> the target type
+     * @param raw the array, collection, map or wrapper class
+     * @param name the original handler spelling, including its arguments
+     * @param first the component, payload, element or key handler
+     * @param second the value handler for a map, otherwise {@code null}
+     * @return the handler for these slots, retaining their classes and named formats
+     * @throws IllegalArgumentException if a required argument is missing or the selected handler rejects the declaration
+     */
+    @Internal
+    @SuppressWarnings("unchecked")
+    public static <T> Type<T> resolvedContainer(final Class<?> raw, final String name, final Type<?> first, final Type<?> second) {
+        N.checkArgNotNull(raw, "raw");
+        N.checkArgNotEmpty(name, cs.typeName);
+        N.checkArgNotNull(first, "first");
+        final Type<T> shared = trySharedType(name, null, null,
+                () -> requiresIdentity(raw) || containsHandler(first, HandlerSearch.CLASS_IDENTITY) || containsHandler(second, HandlerSearch.CLASS_IDENTITY));
+        if (shared != null) {
+            return shared;
+        }
+
+        if (raw.isArray()) {
+            final Type<?> registered = classCache(raw).get(raw);
+            return (Type<T>) (registered != null && name.equals(getClassName(raw)) ? registered : buildArrayType(first));
+        }
+
+        // Use the same constructors as a named lookup, without publishing the resulting
+        // handler under an ambiguous global name or retaining either loader in that pool.
+        return getType(name, raw, null, true, second == null ? new Type<?>[] { first } : new Type<?>[] { first, second });
+    }
+
+    // A wrapper can validate T extends Item in its constructor. A class from the wrong loader
+    // may reject the declaration before a result is available. Check again if registration won
+    // during construction, preserving ordinary validation failures when no class name collided.
+    static <T> Type<T> trySharedType(final String name, final Class<?> raw, final java.lang.reflect.Type declaration, final BooleanSupplier collision) {
+        if (collision.getAsBoolean()) {
+            return null;
+        }
+
+        final Type<T> shared;
+        try {
+            shared = getType(name, raw, declaration, false);
+        } catch (final IllegalArgumentException e) {
+            if (!collision.getAsBoolean()) {
+                throw e;
+            }
+            return null;
+        }
+        return collision.getAsBoolean() ? null : shared;
+    }
+
+    static boolean requiresIdentity(final Class<?> type) {
+        return ReflectiveTypes.isIsolated(type) || hasClassNameCollision(type);
+    }
+
+    // Read the winning name binding itself. A separate name index cannot be
+    // published atomically with it, and an application can use any package.
+    static boolean hasClassNameCollision(final Class<?> type) {
+        if (type.getClassLoader() == null) {
+            return false;
+        }
+        // An application can register an array by its canonical name without
+        // registering the component. Each dimension can have a distinct binding.
+        for (Class<?> slot = type; slot != null; slot = slot.getComponentType()) {
+            final Type<?> registered = typePool.get(getClassName(slot));
+            if (registered != null && registered != javaType2TypeCache.get(slot) && sameNameOtherLoader(slot, registered.javaType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean sameNameOtherLoader(final Class<?> target, final Class<?> other) {
+        return target != other && other != null && target.getName().equals(other.getName());
+    }
+
     /**
      * @throws IllegalArgumentException if the type name supplies an invalid number of generic arguments or constructor parameters, or its type metadata violates the selected handler contract
      */
+    private static <T> Type<T> getType(final String name, final Class<?> target, final java.lang.reflect.Type declaration, final boolean isolated) {
+        return getType(name, target, declaration, isolated, null);
+    }
+
+    // A named format and a class from another loader cannot both be recovered
+    // from either the declaration's spelling or its erased Java type alone.
+    static <T> Type<T> resolvedType(final String name, final ParameterizedType declaration, final Type<?>[] slots) {
+        return getType(name, (Class<?>) declaration.getRawType(), declaration, true, slots);
+    }
+
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private static <T> Type<T> getType(String typeName, Class targetClass, java.lang.reflect.Type javaType) throws IllegalArgumentException {
+    private static <T> Type<T> getType(String typeName, Class targetClass, java.lang.reflect.Type javaType, final boolean isolated, final Type<?>[] slots)
+            throws IllegalArgumentException {
         if (Strings.isEmpty(typeName)) {
             typeName = getClassName(targetClass);
         }
@@ -1526,45 +1904,84 @@ public final class TypeFactory {
             throw new IllegalArgumentException("Malformed type attribute: missing class name in: " + requestedTypeName);
         }
 
-        Type type = typePool.get(typeName);
+        Type type = isolated && javaType != targetClass ? null : typePool.get(typeName);
+        if (isolated && type != null && type.javaType() != targetClass) {
+            type = null;
+        }
 
         if (type == null) {
             final TypeAttrParser attrResult = TypeAttrParser.parse(typeName);
+            checkArrayRank(attrResult.getClassName());
 
             if (typeName.startsWith(WILDCARD_UPPER_BOUND_PREFIX)) {
                 // Reflection renders "List<? extends Person>" element as "? extends Person"; elements must
                 // parse as Person, but the handler has to KEEP the wildcard name: ValueTypeResolver rebuilds
                 // wildcard bindings from name(), and the bound's own instance must never be pooled under
-                // the wildcard key. The bound gets the whole remainder (also "List<String>[]", nested "?").
-                final Type<?> boundType = getType(typeName.substring(WILDCARD_UPPER_BOUND_PREFIX.length()));
+                // the wildcard key. The bound gets the whole remainder, including array suffixes.
+                final Type<?> boundType;
+                if (isolated && javaType instanceof WildcardType wildcard) {
+                    boundType = getType(wildcard.getUpperBounds()[0]);
+                } else if (isolated && javaType instanceof GenericArrayType) {
+                    int dims = 0;
+                    java.lang.reflect.Type component = javaType;
+                    while (component instanceof GenericArrayType array) {
+                        dims++;
+                        component = array.getGenericComponentType();
+                    }
+                    if (component instanceof WildcardType wildcard) {
+                        Type<?> arrayBound = getType(wildcard.getUpperBounds()[0]);
+                        for (int i = 0; i < dims; i++) {
+                            arrayBound = buildArrayType(arrayBound);
+                        }
+                        boundType = arrayBound;
+                    } else {
+                        boundType = getType(wildcardBound(typeName, WILDCARD_UPPER_BOUND_PREFIX));
+                    }
+                } else {
+                    boundType = getType(wildcardBound(typeName, WILDCARD_UPPER_BOUND_PREFIX));
+                }
                 final Type<?> wildcardType = new UpperBoundedWildcardType<>(typeName, boundType);
-                final Type<?> publishedType = typePool.putIfAbsent(typeName, wildcardType);
+                final Type<?> publishedType = isolated ? null : typePool.putIfAbsent(typeName, wildcardType);
                 return (Type<T>) (publishedType == null ? wildcardType : publishedType);
-            } else if (typeName.equals("?") || typeName.startsWith("? super ")) {
-                if (typeName.startsWith("? super ")) {
+            } else if (typeName.equals("?") || typeName.startsWith(WILDCARD_LOWER_BOUND_PREFIX)) {
+                if (typeName.startsWith(WILDCARD_LOWER_BOUND_PREFIX)) {
                     // Validate the lower bound structurally before caching the wildcard handler.
-                    getType(typeName.substring("? super ".length()));
+                    final Type<?> lowerBound = isolated && javaType instanceof WildcardType wildcard ? getType(wildcard.getLowerBounds()[0])
+                            : getType(wildcardBound(typeName, WILDCARD_LOWER_BOUND_PREFIX));
+                    if (isolated && javaType instanceof WildcardType) {
+                        return (Type<T>) new LowerBoundedWildcardType(typeName, lowerBound);
+                    }
                 }
                 // A lower bound does not restrict the values to arrays: in "? super Integer[]", the
                 // brackets belong to the bound, and the wildcard's upper bound is still Object.
                 type = new ObjectType<>(typeName, Object.class);
-                final Type<?> publishedType = typePool.putIfAbsent(typeName, type);
+                final Type<?> publishedType = isolated ? null : typePool.putIfAbsent(typeName, type);
                 return publishedType == null ? type : (Type<T>) publishedType;
             }
 
-            if (typeName.endsWith("[]") && typeName.indexOf('<') >= 0) {
+            if (typeName.endsWith("[]") && (typeName.indexOf('<') >= 0 || javaType instanceof GenericArrayType)) {
                 // Validate the whole declaration before resolving its component so the array path
                 // enforces the same grammar, including rejection of trailing constructor arguments.
-                final Type<?> componentType = javaType instanceof GenericArrayType arrayType ? getType(arrayType.getGenericComponentType())
-                        : getType(typeName.substring(0, typeName.length() - 2));
+                final Type<?> componentType = javaType instanceof GenericArrayType arrayType ? arrayComponentType(arrayType.getGenericComponentType())
+                        : arrayComponentType(typeName.substring(0, typeName.length() - 2));
+                if (isolated && javaType instanceof GenericArrayType array && !componentType.javaType().isPrimitive()) {
+                    // Reconstructing a wildcard bound from its name here could cache
+                    // an unrelated class before the exact declaration is restored.
+                    return (Type<T>) new ObjectArrayType<>(componentType, array);
+                }
                 final Type<?> arrayType = buildArrayType(componentType);
-                final Type<?> publishedType = typePool.putIfAbsent(typeName, arrayType);
+                final Type<?> publishedType = isolated ? null : typePool.putIfAbsent(typeName, arrayType);
                 return (Type<T>) (publishedType == null ? arrayType : publishedType);
             }
 
             final String[] typeParameters = attrResult.getTypeParameters();
             final String[] parameters = attrResult.getParameters();
             final String clsName = attrResult.getClassName();
+
+            final java.lang.reflect.Type[] declared = isolated && javaType instanceof ParameterizedType declaration
+                    ? ValueTypeResolver.ContainerLayout.arguments(declaration)
+                    : null;
+            final TypeArguments args = typeParameters.length == 0 ? null : new TypeArguments(typeParameters, declared, slots);
 
             if (clsName.equalsIgnoreCase(ClazzType.CLAZZ)) {
                 if (typeParameters.length != 1) {
@@ -1583,7 +2000,13 @@ public final class TypeFactory {
                     throw new IllegalArgumentException("Incorrect parameters: " + typeName + ". Type can only have zero parameter.");
                 }
 
-                type = new TypeType(typeName);
+                if (typeParameters.length == 0) {
+                    type = new TypeType();
+                } else if (declared != null || slots != null) {
+                    type = new TypeType(args.get(0));
+                } else {
+                    type = new TypeType(typeName);
+                }
             } else if (clsName.equalsIgnoreCase(JSONType.JSON)) {
                 if (typeParameters.length > 1) {
                     throw new IllegalArgumentException("Incorrect type parameters: " + typeName + ". JSON Type can only have zero or one type parameter.");
@@ -1594,6 +2017,8 @@ public final class TypeFactory {
 
                 if (typeParameters.length == 0) {
                     type = new JSONType(Map.class.getSimpleName());
+                } else if (declared != null || slots != null) {
+                    type = new JSONType(args.get(0));
                 } else {
                     type = new JSONType(typeParameters[0]);
                 }
@@ -1607,6 +2032,8 @@ public final class TypeFactory {
 
                 if (typeParameters.length == 0) {
                     type = new XMLType(Map.class.getSimpleName());
+                } else if (declared != null || slots != null) {
+                    type = new XMLType(args.get(0));
                 } else {
                     type = new XMLType(typeParameters[0]);
                 }
@@ -1634,8 +2061,8 @@ public final class TypeFactory {
                 // reflect type) keep dispatching, else the RAW class entry would answer for them.
                 final Type registeredType = targetClass != null && typeName.indexOf('<') < 0 && parameters.length == 0
                         && !(javaType instanceof ParameterizedType)
-                        && !(javaType == null && Type.class.isAssignableFrom(targetClass) && targetClass != Type.class) ? javaType2TypeCache.get(targetClass)
-                                : null;
+                        && !(javaType == null && Type.class.isAssignableFrom(targetClass) && targetClass != Type.class)
+                        && !(javaType == null && targetClass.isArray() && hasClassNameCollision(targetClass)) ? classCache(targetClass).get(targetClass) : null;
 
                 if (registeredType != null) {
                     type = registeredType;
@@ -1700,9 +2127,9 @@ public final class TypeFactory {
                     }
 
                     if (parameters.length == 0) {
-                        type = new EnumType(clsName);
+                        type = new EnumType(targetClass, com.landawn.abacus.util.EnumType.NAME);
                     } else if (parameters.length == 1) {
-                        type = new EnumType(clsName, com.landawn.abacus.util.EnumType.valueOf(parameters[0]));
+                        type = new EnumType(targetClass, com.landawn.abacus.util.EnumType.valueOf(parameters[0]));
                     } else {
                         throw new IllegalArgumentException("Unsupported parameters for EnumType: " + typeName);
                     }
@@ -1714,7 +2141,7 @@ public final class TypeFactory {
                         throw new IllegalArgumentException("Incorrect parameters: " + typeName + ". Optional Type can only have zero parameter.");
                     }
 
-                    type = new JdkOptionalType(typeParameters.length == 0 ? "Object" : typeParameters[0]);
+                    type = new JdkOptionalType(args == null ? getType(ObjectType.OBJECT) : args.get(0));
                 } else if (Optional.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
                         throw new IllegalArgumentException("Incorrect type parameters: " + typeName + ". Optional can only have zero or one type parameter.");
@@ -1723,7 +2150,7 @@ public final class TypeFactory {
                         throw new IllegalArgumentException("Incorrect parameters: " + typeName + ". Optional Type can only have zero parameter.");
                     }
 
-                    type = new OptionalType(typeParameters.length == 0 ? "Object" : typeParameters[0]);
+                    type = new OptionalType(args == null ? getType(ObjectType.OBJECT) : args.get(0));
                 } else if (Nullable.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
                         throw new IllegalArgumentException("Incorrect type parameters: " + typeName + ". Nullable can only have zero or one type parameter.");
@@ -1732,7 +2159,7 @@ public final class TypeFactory {
                         throw new IllegalArgumentException("Incorrect parameters: " + typeName + ". Nullable Type can only have zero parameter.");
                     }
 
-                    type = new NullableType(typeParameters.length == 0 ? "Object" : typeParameters[0]);
+                    type = new NullableType(args == null ? getType(ObjectType.OBJECT) : args.get(0));
                 } else if (Holder.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
                         throw new IllegalArgumentException("Incorrect type parameters: " + typeName + ". Holder can only have zero or one type parameter.");
@@ -1741,7 +2168,7 @@ public final class TypeFactory {
                         throw new IllegalArgumentException("Incorrect parameters: " + typeName + ". Holder Type can only have zero parameter.");
                     }
 
-                    type = new HolderType(typeParameters.length == 0 ? "Object" : typeParameters[0]);
+                    type = new HolderType(args == null ? getType(ObjectType.OBJECT) : args.get(0));
                 } else if (Multiset.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
                         throw new IllegalArgumentException(
@@ -1754,7 +2181,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new MultisetType(ObjectType.OBJECT);
                     } else {
-                        type = new MultisetType(typeParameters[0]);
+                        type = new MultisetType(args.get(0));
                     }
 
                 } else if (ListMultimap.class.isAssignableFrom(targetClass)) {
@@ -1769,7 +2196,8 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new ListMultimapType(targetClass, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new ListMultimapType(targetClass, typeParameters[0], typeParameters[1]);
+                        // A schema can supply resolved handlers even without a reflective declaration.
+                        type = new ListMultimapType(targetClass, args.get(0), args.get(1), args.requestedName(1) == null);
                     }
                 } else if (SetMultimap.class.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -1783,7 +2211,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new SetMultimapType(targetClass, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new SetMultimapType(targetClass, typeParameters[0], typeParameters[1]);
+                        type = new SetMultimapType(targetClass, args.get(0), args.get(1), args.requestedName(1) == null);
                     }
                 } else if (Multimap.class.isAssignableFrom(targetClass)) {
                     final int typeParamCount = typeParameters.length;
@@ -1799,9 +2227,9 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new MultimapType(targetClass, ObjectType.OBJECT, ObjectType.OBJECT, "List<Object>");
                     } else if (typeParameters.length == 2) {
-                        type = new MultimapType(targetClass, typeParameters[0], null, typeParameters[1]);
+                        type = new MultimapType(targetClass, args.get(0), null, args.get(1), declared != null);
                     } else {
-                        type = new MultimapType(targetClass, typeParameters[0], typeParameters[1], typeParameters[2]);
+                        type = new MultimapType(targetClass, args.get(0), args.get(1), args.get(2), declared != null);
                     }
                 } else if (Range.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
@@ -1814,7 +2242,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new RangeType(ObjectType.OBJECT);
                     } else {
-                        type = new RangeType(typeParameters[0]);
+                        type = new RangeType(args.get(0));
                     }
                 } else if (EntityId.class.isAssignableFrom(targetClass)) {
                     checkNoTypeParameters(typeName, typeParameters, targetClass);
@@ -1835,7 +2263,7 @@ public final class TypeFactory {
                     }
 
                     if (typeParameters.length == 3) {
-                        type = new SheetType(typeParameters[0], typeParameters[1], typeParameters[2]);
+                        type = new SheetType(args.get(0), args.get(1), args.get(2));
                     } else {
                         type = new SheetType(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT);
                     }
@@ -1851,7 +2279,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new HBaseColumnType(targetClass, ObjectType.OBJECT);
                     } else {
-                        type = new HBaseColumnType(targetClass, typeParameters[0]);
+                        type = new HBaseColumnType(targetClass, args.get(0));
                     }
                 } else if (ImmutableList.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
@@ -1865,7 +2293,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new ImmutableListType(ObjectType.OBJECT);
                     } else {
-                        type = new ImmutableListType(typeParameters[0]);
+                        type = new ImmutableListType(args.get(0), args.requestedName(0));
                     }
                 } else if (ImmutableSet.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
@@ -1879,7 +2307,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new ImmutableSetType(targetClass, ObjectType.OBJECT);
                     } else {
-                        type = new ImmutableSetType(targetClass, typeParameters[0]);
+                        type = new ImmutableSetType(targetClass, args.get(0), args.requestedName(0));
                     }
                 } else if (guavaMultisetClass != null && guavaMultisetClass.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
@@ -1894,7 +2322,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new GuavaMultisetType(targetClass, ObjectType.OBJECT);
                     } else {
-                        type = new GuavaMultisetType(targetClass, typeParameters[0]);
+                        type = new GuavaMultisetType(targetClass, args.get(0));
                     }
                 } else if (guavaMultimapClass != null && guavaMultimapClass.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -1909,7 +2337,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new GuavaMultimapType(targetClass, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new GuavaMultimapType(targetClass, typeParameters[0], typeParameters[1]);
+                        type = new GuavaMultimapType(targetClass, args.get(0), args.get(1), args.requestedName(1));
                     }
                 } else if (Collection.class.isAssignableFrom(targetClass)) {
                     if (typeParameters.length > 1) {
@@ -1922,9 +2350,12 @@ public final class TypeFactory {
                     }
 
                     if (typeParameters.length == 0) {
-                        type = new CollectionType(targetClass, ObjectType.OBJECT);
+                        type = ValueTypeResolver.ContainerLayout.fixed(targetClass);
+                        if (type == null) {
+                            type = new CollectionType(targetClass, ObjectType.OBJECT);
+                        }
                     } else {
-                        type = new CollectionType(targetClass, typeParameters[0]);
+                        type = new CollectionType(targetClass, args.get(0));
                     }
                 } else if (ImmutableMap.class.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -1938,7 +2369,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new ImmutableMapType(targetClass, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new ImmutableMapType(targetClass, typeParameters[0], typeParameters[1]);
+                        type = new ImmutableMapType(targetClass, args.get(0), args.get(1));
                     }
                 } else if (Map.class.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -1949,9 +2380,12 @@ public final class TypeFactory {
                     }
 
                     if (typeParameters.length == 0) {
-                        type = new MapType(targetClass, ObjectType.OBJECT, ObjectType.OBJECT);
+                        type = ValueTypeResolver.ContainerLayout.fixed(targetClass);
+                        if (type == null) {
+                            type = new MapType(targetClass, ObjectType.OBJECT, ObjectType.OBJECT);
+                        }
                     } else {
-                        type = new MapType(targetClass, typeParameters[0], typeParameters[1]);
+                        type = new MapType(targetClass, args.get(0), args.get(1), args.requestedName(1), false);
                     }
                 } else if (Pair.class.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -1964,7 +2398,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new PairType(ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new PairType(typeParameters[0], typeParameters[1]);
+                        type = new PairType(args.get(0), args.get(1));
                     }
                 } else if (Triple.class.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 3) && (typeParameters.length != 0)) {
@@ -1978,7 +2412,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new TripleType(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new TripleType(typeParameters[0], typeParameters[1], typeParameters[2]);
+                        type = new TripleType(args.get(0), args.get(1), args.get(2));
                     }
                 } else if (Tuple1.class.equals(targetClass)) {
                     if ((typeParameters.length != 1) && (typeParameters.length != 0)) {
@@ -1992,7 +2426,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new Tuple1Type(ObjectType.OBJECT);
                     } else {
-                        type = new Tuple1Type(typeParameters[0]);
+                        type = new Tuple1Type(args.get(0));
                     }
                 } else if (Tuple2.class.equals(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -2006,7 +2440,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new Tuple2Type(ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new Tuple2Type(typeParameters[0], typeParameters[1]);
+                        type = new Tuple2Type(args.get(0), args.get(1));
                     }
                 } else if (Tuple3.class.equals(targetClass)) {
                     if ((typeParameters.length != 3) && (typeParameters.length != 0)) {
@@ -2020,7 +2454,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new Tuple3Type(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new Tuple3Type(typeParameters[0], typeParameters[1], typeParameters[2]);
+                        type = new Tuple3Type(args.get(0), args.get(1), args.get(2));
                     }
                 } else if (Tuple4.class.equals(targetClass)) {
                     if ((typeParameters.length != 4) && (typeParameters.length != 0)) {
@@ -2034,7 +2468,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new Tuple4Type(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new Tuple4Type(typeParameters[0], typeParameters[1], typeParameters[2], typeParameters[3]);
+                        type = new Tuple4Type(args.get(0), args.get(1), args.get(2), args.get(3));
                     }
                 } else if (Tuple5.class.equals(targetClass)) {
                     if ((typeParameters.length != 5) && (typeParameters.length != 0)) {
@@ -2048,7 +2482,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new Tuple5Type(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new Tuple5Type(typeParameters[0], typeParameters[1], typeParameters[2], typeParameters[3], typeParameters[4]);
+                        type = new Tuple5Type(args.get(0), args.get(1), args.get(2), args.get(3), args.get(4));
                     }
                 } else if (Tuple6.class.equals(targetClass)) {
                     if ((typeParameters.length != 6) && (typeParameters.length != 0)) {
@@ -2062,7 +2496,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new Tuple6Type(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new Tuple6Type(typeParameters[0], typeParameters[1], typeParameters[2], typeParameters[3], typeParameters[4], typeParameters[5]);
+                        type = new Tuple6Type(args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5));
                     }
                 } else if (Tuple7.class.equals(targetClass)) {
                     if ((typeParameters.length != 7) && (typeParameters.length != 0)) {
@@ -2077,8 +2511,7 @@ public final class TypeFactory {
                         type = new Tuple7Type(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT,
                                 ObjectType.OBJECT);
                     } else {
-                        type = new Tuple7Type(typeParameters[0], typeParameters[1], typeParameters[2], typeParameters[3], typeParameters[4], typeParameters[5],
-                                typeParameters[6]);
+                        type = new Tuple7Type(args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6));
                     }
                 } else if (Tuple8.class.equals(targetClass)) {
                     if ((typeParameters.length != 8) && (typeParameters.length != 0)) {
@@ -2093,8 +2526,7 @@ public final class TypeFactory {
                         type = new Tuple8Type(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT,
                                 ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new Tuple8Type(typeParameters[0], typeParameters[1], typeParameters[2], typeParameters[3], typeParameters[4], typeParameters[5],
-                                typeParameters[6], typeParameters[7]);
+                        type = new Tuple8Type(args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), args.get(7));
                     }
                 } else if (Tuple9.class.equals(targetClass)) {
                     if ((typeParameters.length != 9) && (typeParameters.length != 0)) {
@@ -2109,8 +2541,8 @@ public final class TypeFactory {
                         type = new Tuple9Type(ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT,
                                 ObjectType.OBJECT, ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new Tuple9Type(typeParameters[0], typeParameters[1], typeParameters[2], typeParameters[3], typeParameters[4], typeParameters[5],
-                                typeParameters[6], typeParameters[7], typeParameters[8]);
+                        type = new Tuple9Type(args.get(0), args.get(1), args.get(2), args.get(3), args.get(4), args.get(5), args.get(6), args.get(7),
+                                args.get(8));
                     }
                 } else if (Indexed.class.equals(targetClass)) {
                     if ((typeParameters.length != 1) && (typeParameters.length != 0)) {
@@ -2124,7 +2556,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new IndexedType(ObjectType.OBJECT);
                     } else {
-                        type = new IndexedType(typeParameters[0]);
+                        type = new IndexedType(args.get(0));
                     }
                 } else if (Timed.class.equals(targetClass)) {
                     if ((typeParameters.length != 1) && (typeParameters.length != 0)) {
@@ -2137,7 +2569,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new TimedType(ObjectType.OBJECT);
                     } else {
-                        type = new TimedType(typeParameters[0]);
+                        type = new TimedType(args.get(0));
                     }
                 } else if (AbstractMap.SimpleImmutableEntry.class.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -2151,7 +2583,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new ImmutableMapEntryType(ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new ImmutableMapEntryType(typeParameters[0], typeParameters[1]);
+                        type = new ImmutableMapEntryType(args.get(0), args.get(1));
                     }
                 } else if (Map.Entry.class.isAssignableFrom(targetClass)) {
                     if ((typeParameters.length != 2) && (typeParameters.length != 0)) {
@@ -2165,7 +2597,7 @@ public final class TypeFactory {
                     if (typeParameters.length == 0) {
                         type = new MapEntryType(ObjectType.OBJECT, ObjectType.OBJECT);
                     } else {
-                        type = new MapEntryType(typeParameters[0], typeParameters[1]);
+                        type = new MapEntryType(args.get(0), args.get(1));
                     }
                 } else if (Number.class.isAssignableFrom(targetClass)) {
                     checkNoTypeParameters(typeName, typeParameters, targetClass);
@@ -2234,7 +2666,13 @@ public final class TypeFactory {
                         throw new IllegalArgumentException("Incorrect parameters: " + typeName + ". Type can only have zero parameter.");
                     }
 
-                    type = new TypeType(typeName);
+                    if (typeParameters.length == 0) {
+                        type = new TypeType();
+                    } else if (declared != null || slots != null) {
+                        type = new TypeType(args.get(0));
+                    } else {
+                        type = new TypeType(typeName);
+                    }
                 } else if (Type.class.isAssignableFrom(targetClass)) {
                     if (javaType == targetClass && typeParameters.length == 0 && parameters.length == 0
                             && (targetClass.isAnonymousClass() || targetClass.isLocalClass() || targetClass.isSynthetic())) {
@@ -2246,7 +2684,13 @@ public final class TypeFactory {
                 } else if (Object[].class.isAssignableFrom(targetClass)) {
                     checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
-                    type = new ObjectArrayType(targetClass);
+                    if (!isolated && javaType == null && hasClassNameCollision(targetClass)) {
+                        // A name lookup has no class-loader identity; when another loader owns a
+                        // component's global name, resolve the array from that registered component.
+                        type = buildArrayType(arrayComponentType(getClassName(targetClass.getComponentType())));
+                    } else {
+                        type = new ObjectArrayType(targetClass);
+                    }
                 } else {
                     Set<String> resolvingFallbackNames = RESOLVING_FALLBACK_TYPE_NAMES.get();
                     final boolean createdResolvingSet = resolvingFallbackNames == null;
@@ -2265,10 +2709,18 @@ public final class TypeFactory {
                     boolean matchedPooledHandler = false;
 
                     try {
-                        Type<?> val = null;
+                        final boolean hasArguments = typeParameters.length > 0 || parameters.length > 0;
+                        final Type<?> direct = hasArguments ? typePool.get(clsName) : null;
+                        // A named @Type handler may also have a String constructor. It accepts the
+                        // annotation's name, not arbitrary arguments to another type such as String(255).
+                        final boolean hasDirectHandler = direct != null && direct.javaType() == targetClass && direct.getClass() != ObjectType.class;
 
-                        for (final Map.Entry<String, Type<?>> entry : typePool.entrySet()) {
-                            val = entry.getValue();
+                        for (final Type<?> val : hasDirectHandler ? Collections.singleton(direct) : typePool.values()) {
+                            // Parameterized ObjectType declarations use the (String, Class) fallback below.
+                            // Probing each pooled sibling for a nonexistent (String) constructor also logged a warning per sibling.
+                            if (val.getClass() == ObjectType.class && (hasArguments || val.isParameterizedType())) {
+                                continue;
+                            }
 
                             if (isSubtypeFallbackCandidate(val) && val.javaType().isAssignableFrom(targetClass)) {
                                 if (val.getClass() != ObjectType.class) {
@@ -2276,7 +2728,7 @@ public final class TypeFactory {
                                 }
 
                                 try {
-                                    if ((val.isParameterizedType() || N.notEmpty(typeParameters) || N.notEmpty(parameters)) && Strings.isNotEmpty(typeName)) {
+                                    if (hasArguments || val.isParameterizedType()) {
                                         final Constructor<? extends Type> constructor = ClassUtil.getDeclaredConstructor(val.getClass(), String.class);
 
                                         if (constructor != null) {
@@ -2296,7 +2748,6 @@ public final class TypeFactory {
                                     }
                                 } catch (final Exception e) {
                                     // ignore probe failure (never swallow Error such as StackOverflowError/OutOfMemoryError).
-                                    // type = val;
                                 }
                             }
 
@@ -2321,7 +2772,8 @@ public final class TypeFactory {
                         }
 
                         checkNoParameters(typeName, parameters, targetClass);
-                        type = Strings.isEmpty(typeName) ? new ObjectType<>(targetClass) : new ObjectType<>(typeName, targetClass);
+                        type = declared != null || slots != null ? new ObjectType<>(typeName, targetClass, args)
+                                : Strings.isEmpty(typeName) ? new ObjectType<>(targetClass) : new ObjectType<>(typeName, targetClass);
                     }
                 }
             }
@@ -2330,7 +2782,15 @@ public final class TypeFactory {
                 // Build the array type from the COMPONENT type: pool-registered simple names like
                 // "UUID" and primitive aliases like "bool" resolve cleanly without constructing an ObjectArrayType
                 // over a primitive array class.
-                type = buildArrayType(getType(typeName.substring(0, typeName.length() - 2)));
+                type = buildArrayType(arrayComponentType(typeName.substring(0, typeName.length() - 2)));
+            }
+
+            // A nested numeric lookup can temporarily refer to its caller. Publishing it here
+            // or in the class cache could let concurrent lookups in opposite directions publish
+            // two creators that forever delegate to each other.
+            if (isolated || (targetClass != null && javaType == targetClass && hasClassNameCollision(targetClass))
+                    || type instanceof NumberType<?> number && number.hasPendingCreator()) {
+                return type;
             }
 
             // A lookup may have raced with custom registration or another lookup. Preserve and
@@ -2402,11 +2862,21 @@ public final class TypeFactory {
      * {@link com.landawn.abacus.annotation.Type#value() @Type("...")}; that named type writes the properties as
      * one string value holding their JSON, not as a nested object.
      * </p>
+     * <p>For an ordinary non-generic collection or map subclass, inherited element or
+     * key/value types are retained. For example, a subclass of {@code ArrayList<BigDecimal>}
+     * reads its elements as {@code BigDecimal}. Raw generic subclasses, {@link java.util.EnumMap}
+     * subclasses with their own key validation, and self-referential
+     * layouts such as {@code Tree extends ArrayList<Tree>} retain {@code Object} slots.</p>
      * <p>
      * This method never returns {@code null}: a class with no dedicated {@code Type} resolves to a
      * fabricated, cached {@link com.landawn.abacus.type.ObjectType ObjectType} (or a bean type)
      * rather than failing.
      * </p>
+     *
+     * <p>Class identity includes the defining loader. Ordinary lookups of classes loaded outside this
+     * library's loader hierarchy keep their metadata with the class. They do not publish a global name
+     * that could override a model with the same binary name. Explicit registrations remain global and
+     * retain their handlers and associated classes.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2440,16 +2910,33 @@ public final class TypeFactory {
         Type type = javaType2TypeCache.get(targetClass);
 
         if (type == null) {
+            final Map<java.lang.reflect.Type, Type<?>> cache = classCache(targetClass);
+            if (cache != javaType2TypeCache) {
+                type = cache.get(targetClass);
+                if (type != null) {
+                    return type;
+                }
+            }
+
             if (Type.class.isAssignableFrom(targetClass) && targetClass != Type.class) {
                 // Any Type subclass looked up as a Java value class is handled by TypeType (caching in javaType2TypeCache
                 // only so string handler expressions like TypeFactory.getType("pkg.CustomType") still instantiate the handler).
                 type = typePool.get(TypeType.TYPE);
             } else {
-                type = getType(getClassName(targetClass), targetClass, targetClass);
+                final String name = getClassName(targetClass);
+                // Keep class lookups with colliding component/array names out of global typePool
+                // so a class lookup never hijacks a name owned by another class loader.
+                final boolean isolated = cache != javaType2TypeCache || hasClassNameCollision(targetClass);
+                type = getType(name, targetClass, targetClass, isolated);
+                // Registration can win while a fallback is being constructed.
+                // Check the actual winner before publishing the class slot.
+                if (!isolated && (sameNameOtherLoader(targetClass, type.javaType()) || hasClassNameCollision(targetClass))) {
+                    type = getType(name, targetClass, targetClass, true);
+                }
             }
 
-            if (type != null) {
-                final Type publishedType = javaType2TypeCache.putIfAbsent(targetClass, type);
+            if (type != null && !(type instanceof NumberType<?> number && number.hasPendingCreator())) {
+                final Type publishedType = cache.putIfAbsent(targetClass, type);
 
                 if (publishedType != null) {
                     type = publishedType;
@@ -2466,12 +2953,29 @@ public final class TypeFactory {
      * This method handles regular Class objects, ParameterizedType instances and generic arrays.
      * For ParameterizedType instances (e.g., List&lt;String&gt;, Map&lt;String, Integer&gt;),
      * it extracts the type information including type parameters and creates the appropriate
-     * Type object. Results are cached for performance. Cache publication is atomic: when another
-     * lookup has already published a result for the same reflection type, that result is retained
-     * and returned.
+     * Type object. The cache uses the classes in the complete declaration, including nested arguments and owners.
+     * If a declaration spans independent class loaders outside this library's loader hierarchy, the enclosing
+     * handler is built on demand so that one loader cannot retain the other. For cached declarations,
+     * publication is atomic and concurrent lookups receive the same handler.
      * </p>
      *
-     * <p>This method never returns {@code null}: for an unrecognized type it fabricates and caches an
+     * <p>For a parameterized collection or map subclass, the handler uses the inherited
+     * element or key/value types. For example, for {@code Labels<V> extends HashMap<String, V>},
+     * a reflection type of {@code Labels<Long>} produces a handler with a {@code String} key
+     * and a {@code Long} value. Explicit {@linkplain #getType(String) handler names} list
+     * these two slots directly. A recursive declaration that expands its own arguments
+     * indefinitely cannot be represented by a finite handler name.</p>
+     *
+     * <p>Classes in inherited slots and in a {@code @JsonXmlValue} declaration keep
+     * their defining loaders even if another loader registered the same binary name.
+     * A lookup by {@linkplain #getType(String) name alone} uses the shared registration.</p>
+     *
+     * <p>An unresolved type variable uses the erasure of its leftmost bound, normally
+     * {@code Object}. Its name is local to its declaration. For example, a list of
+     * {@code T extends Number} uses the {@code Number} handler even if the name
+     * {@code T} is registered for a different type.</p>
+     *
+     * <p>This method never returns {@code null}. For an unrecognized type it supplies an
      * {@link com.landawn.abacus.type.ObjectType ObjectType} fallback (the same behavior as
      * {@link #getType(Class)} / {@link #getType(String)}) rather than failing. An
      * {@link IllegalArgumentException} is thrown for a {@code null} argument, structurally
@@ -2500,24 +3004,50 @@ public final class TypeFactory {
     public static <T> Type<T> getType(final java.lang.reflect.Type javaType) throws IllegalArgumentException {
         N.checkArgNotNull(javaType, cs.javaType);
 
+        if (javaType instanceof Class<?> cls) {
+            return getType(cls);
+        } else if (javaType instanceof TypeVariable<?> variable) {
+            return getType(ReflectiveTypes.rawClassOf(variable));
+        }
+
         Type result = javaType2TypeCache.get(javaType);
 
         if (result == null) {
-            //noinspection ConditionCoveredByFurtherCondition
-            if ((javaType instanceof ParameterizedType) || !(javaType instanceof Class)) {
-                final Class cls = javaType instanceof Class ? (Class) javaType
-                        : javaType instanceof ParameterizedType pt && pt.getRawType() instanceof Class ? (Class) pt.getRawType() : null;
-
-                if (cls != null && Type.class.isAssignableFrom(cls) && cls != Type.class) {
-                    result = typePool.get(TypeType.TYPE);
-                } else {
-                    result = getType(getJavaTypeName(javaType), cls, javaType);
+            final Class<?> owner = ReflectiveTypes.cacheOwner(javaType);
+            final Map<java.lang.reflect.Type, Type<?>> cache = owner == null ? javaType2TypeCache : owner == void.class ? null : ISOLATED_TYPES.get(owner);
+            if (owner != null && cache != null) {
+                result = cache.get(javaType);
+                if (result != null) {
+                    return result;
                 }
-            } else {
-                result = getType((Class) javaType);
             }
 
-            final Type publishedType = javaType2TypeCache.putIfAbsent(javaType, result);
+            final Class<?> cls = javaType instanceof ParameterizedType pt && pt.getRawType() instanceof Class<?> raw ? raw : null;
+            if (cls != null && Type.class.isAssignableFrom(cls) && cls != Type.class) {
+                result = typePool.get(TypeType.TYPE);
+            } else {
+                final String name = getJavaTypeName(javaType);
+                // A local type variable may shadow a registered name. Keep the entire
+                // declaration out of the shared name pool, including List<T> and T[].
+                result = owner == null
+                        ? trySharedType(name, cls, javaType,
+                                () -> ReflectiveTypes.requiresDeclaration(javaType, ValueTypeResolver.ContainerLayout::hasNameCollision))
+                        : null;
+                if (result == null) {
+                    result = getType(name, cls, javaType, true);
+                }
+                // A handler name describes the physical slots. Different Java declarations
+                // can share those slots, e.g. Codes<T> extends ArrayList<String>. Preserve
+                // the exact array or bean metadata in the reflection cache in that case.
+                if (javaType instanceof GenericArrayType declaration && result.getClass() == ObjectArrayType.class
+                        && !declaration.equals(result.reflectType())) {
+                    result = new ObjectArrayType<>(arrayComponentType(declaration.getGenericComponentType()), declaration);
+                } else if (cls != null && result instanceof BeanType<?> && result.javaType() == cls && !javaType.equals(result.reflectType())) {
+                    result = new BeanType<>(cls, javaType);
+                }
+            }
+
+            final Type publishedType = cache == null ? null : cache.putIfAbsent(javaType, result);
 
             if (publishedType != null) {
                 result = publishedType;
@@ -2533,6 +3063,9 @@ public final class TypeFactory {
      * This method parses a type name string and returns the appropriate Type object.
      * The type name can include type parameters and special parameters for customization.
      * </p>
+     * <p>A name carries no class-loader identity. Registered names are global, and other names use
+     * the library's class lookup. Use {@link #getType(Class)} or {@link #getType(java.lang.reflect.Type)}
+     * when classes with the same name coexist or a model is loaded separately.</p>
      * <p>
      * Supported type name formats:
      * </p>
@@ -2550,6 +3083,12 @@ public final class TypeFactory {
      *   <li>Wildcard type arguments as reflection renders them: "List&lt;? extends Person&gt;" reads its elements as
      *       {@code Person}; "?" and "? super X" arguments are read as {@code Object}</li>
      * </ul>
+     * <p>For an ordinary collection or map subclass, an explicit name supplies the
+     * element or key/value types in that order. For example, if
+     * {@code Reversed<V, K> extends LinkedHashMap<K, V>}, the handler name
+     * {@code Reversed<String, Long>} uses {@code String} keys and {@code Long} values.
+     * To use the class's Java argument order, pass its
+     * {@linkplain #getType(java.lang.reflect.Type) reflection type} instead.</p>
      * <p>
      * Leading and trailing whitespace is ignored: {@code " Integer "} resolves to the same instance as
      * {@code "Integer"}. A blank name is rejected like an empty one.
@@ -2609,7 +3148,22 @@ public final class TypeFactory {
         // reject it as IAE to honor the documented contract (IAE on invalid name, never returns null).
         N.checkArgNotEmpty(typeName, cs.typeName);
 
-        return getType(typeName, null, null);
+        return getType(typeName, null, null, false);
+    }
+
+    /**
+     * Checks whether this is the exact handler cached for a separately loaded class, or for
+     * a class whose name was claimed by a registration from another loader.
+     * A caller that already has the declaration can confirm this binding without relying on
+     * a potentially ambiguous name or resolving any additional classes.
+     *
+     * @param type the non-null handler for a declared slot
+     * @return {@code true} for an already resolved class-local handler
+     */
+    @Internal
+    public static boolean isClassScopedType(final Type<?> type) {
+        final Class<?> cls = type.javaType();
+        return requiresIdentity(cls) && classCache(cls).get(cls) == type;
     }
 
     /**
@@ -2619,8 +3173,9 @@ public final class TypeFactory {
      * <p>This non-creating lookup is useful when a name comes from an untrusted source and class loading must
      * not be triggered as a side effect. It observes the same concurrent registry used by {@link #getType(String)}.</p>
      *
-     * <p>That registry also caches every type an earlier {@code getType} lookup resolved, under the name it was
-     * looked up by: after {@code getType("com.example.Unknown")} has fabricated its {@code ObjectType} fallback,
+     * <p>Ordinary lookups by class keep metadata from independent loaders with those classes.
+     * Earlier lookups by name publish their results in the global registry. For example,
+     * after {@code getType("com.example.Unknown")} has returned its {@code ObjectType} fallback,
      * this method returns that fallback too. A non-{@code null} result therefore does not prove the name was
      * explicitly registered. The name is not trimmed, so {@code " String"} returns {@code null}.</p>
      *
@@ -2684,12 +3239,12 @@ public final class TypeFactory {
 
             @Override
             public String stringOf(final T x) {
-                return toStringFunction.apply(x, Utils.jsonParser);
+                return toStringFunction.apply(x, Utils.Json.PARSER);
             }
 
             @Override
             public T valueOf(final String str) {
-                return fromStringFunction.apply(str, Utils.jsonParser);
+                return fromStringFunction.apply(str, Utils.Json.PARSER);
             }
         });
     }
@@ -2795,7 +3350,7 @@ public final class TypeFactory {
      * @param type the Type implementation to register for the class
      * @throws IllegalArgumentException if {@code targetClass} or {@code type} is {@code null}, if a type is already
      *         registered or built in for the class, if a type has already been resolved and cached for the class
-     *         by a prior lookup, if {@code type.name()} is {@code null} or empty, or if a type with the same name
+     *         by a prior lookup, if {@code type.name()} is null, empty or padded, or if a type with the same name
      *         (as returned by {@link Type#name()}) already exists.
      * @see #registerType(String, Type)
      * @see #getType(Class)
@@ -2811,16 +3366,18 @@ public final class TypeFactory {
         final String canonicalName = getClassName(targetClass);
         final Type<?> pooledType = typePool.get(canonicalName);
 
-        if (refusesRegistrationByClass(targetClass, javaType2TypeCache.containsKey(targetClass), pooledType)) {
+        final Map<java.lang.reflect.Type, Type<?>> cache = classCache(targetClass);
+        if (refusesRegistrationByClass(targetClass, cache.containsKey(targetClass), pooledType)) {
             throw new IllegalArgumentException("A type has already registered with class: " + targetClass);
         }
 
-        final String registeredTypeName = N.checkArgNotEmpty(type.name(), "type.name()");
+        final String registeredTypeName = intrinsicName(type);
         registerTypeByIntrinsicName(registeredTypeName, type);
 
-        // Atomic check-then-put closes the check-then-act race: a concurrent registration for the
-        // same class cannot silently overwrite an existing mapping.
-        if (javaType2TypeCache.putIfAbsent(targetClass, type) != null) {
+        // A lookup by class can already have seen our canonical name and cached this exact
+        // instance. Rolling it back would leave a class mapping with no registered name.
+        final Type<?> cached = cache.putIfAbsent(targetClass, type);
+        if (cached != null && cached != type) {
             // The intrinsic name was installed before the class mapping so it must be rolled back
             // when a concurrent registration wins the class slot. Otherwise this method throws
             // while the rejected type remains globally retrievable by name.
@@ -2829,13 +3386,13 @@ public final class TypeFactory {
         }
 
         try {
-            if (!publishCanonicalClassType(targetClass, canonicalName, type)) {
+            if (!publishCanonicalClassType(targetClass, canonicalName, type, false)) {
                 throw new IllegalArgumentException("A type has already registered with class: " + targetClass);
             }
         } catch (final RuntimeException | Error e) {
             // Classification can call an application handler. A failure or a concurrent explicit
             // canonical registration must not leave this rejected type reachable by class or name.
-            javaType2TypeCache.remove(targetClass, type);
+            cache.remove(targetClass, type);
             typePool.remove(registeredTypeName, type);
             throw e;
         }
@@ -2850,6 +3407,8 @@ public final class TypeFactory {
      * {@code List}, {@code java.util.Date}, {@code LocalDateTime}, ...) or whose type a prior lookup has already
      * resolved keeps the type it has. Lookups by class and its canonical name retain that handler;
      * the newly registered custom name can intentionally select a different handler.
+     * If a different loader owns the canonical name of a class with the same binary name, that global
+     * spelling stays with its owner. The distinct custom name can still bind the unclaimed class.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2892,12 +3451,12 @@ public final class TypeFactory {
 
             @Override
             public String stringOf(final T x) {
-                return toStringFunction.apply(x, Utils.jsonParser);
+                return toStringFunction.apply(x, Utils.Json.PARSER);
             }
 
             @Override
             public T valueOf(final String str) {
-                return fromStringFunction.apply(str, Utils.jsonParser);
+                return fromStringFunction.apply(str, Utils.Json.PARSER);
             }
         };
 
@@ -2918,8 +3477,10 @@ public final class TypeFactory {
      * This method provides a simpler alternative to {@link #registerType(String, Class, BiFunction, BiFunction)}
      * when you don't need access to a JsonParser instance. The type is always reachable by the custom type
      * name. It also becomes the type of {@code targetClass} when nothing already answers for that class; a class
-     * that has a built-in handler or whose type a prior lookup has already resolved keeps the type it has, so a
-     * lookup by class and a lookup by name cannot disagree.
+     * that has a built-in handler or whose type a prior lookup has already resolved keeps that handler for
+     * class and canonical name lookups. The custom name can still select a different representation.
+     * If a different loader owns the canonical name of a class with the same binary name, that global
+     * spelling stays with its owner. The distinct custom name can still bind the unclaimed class.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3000,20 +3561,30 @@ public final class TypeFactory {
         final String canonicalName = getClassName(targetClass);
         final Type<?> pooledType = typePool.get(canonicalName);
 
-        // Ignore our own freshly published entry when checking if canonicalName is already claimed.
-        if (refusesRegistrationByClass(targetClass, javaType2TypeCache.containsKey(targetClass), pooledType == type ? null : pooledType)) {
-            // A built-in handler, an already resolved and cached type, or a registered canonical entry keeps the
-            // class. The alias the caller published stays reachable by name; only the class binding is dropped.
+        final Map<java.lang.reflect.Type, Type<?>> cache = classCache(targetClass);
+        if (cache.containsKey(targetClass) || hasBuiltInType(targetClass)) {
             return;
         }
 
-        if (javaType2TypeCache.putIfAbsent(targetClass, type) == null) {
+        if (pooledType != null && pooledType != type) {
+            final Class<?> owner = pooledType.javaType();
+            if (sameNameOtherLoader(targetClass, owner)) {
+                // The spelling is taken but the exact class is independent.
+                cache.putIfAbsent(targetClass, type);
+                return;
+            }
+            if (owner != targetClass || !isFallbackHandler(pooledType)) {
+                return;
+            }
+        }
+
+        if (cache.putIfAbsent(targetClass, type) == null) {
             try {
-                if (!publishCanonicalClassType(targetClass, canonicalName, type)) {
-                    javaType2TypeCache.remove(targetClass, type);
+                if (!publishCanonicalClassType(targetClass, canonicalName, type, true)) {
+                    cache.remove(targetClass, type);
                 }
             } catch (final RuntimeException | Error e) {
-                javaType2TypeCache.remove(targetClass, type);
+                cache.remove(targetClass, type);
                 throw e;
             }
         }
@@ -3028,9 +3599,10 @@ public final class TypeFactory {
      * @param targetClass the class whose cache slot was won
      * @param canonicalName the canonical class-name key
      * @param type the newly registered handler
-     * @return {@code true} if the canonical key names this handler; {@code false} if an explicit handler won it
+     * @param alias whether the caller also supplied an independent alias
+     * @return whether to keep the class binding, including an alias whose canonical spelling belongs to a different loader
      */
-    private static boolean publishCanonicalClassType(final Class<?> targetClass, final String canonicalName, final Type<?> type) {
+    private static boolean publishCanonicalClassType(final Class<?> targetClass, final String canonicalName, final Type<?> type, final boolean alias) {
         while (true) {
             final Type<?> current = typePool.get(canonicalName);
 
@@ -3040,10 +3612,14 @@ public final class TypeFactory {
                 if (typePool.putIfAbsent(canonicalName, type) == null) {
                     return true;
                 }
-            } else if (!isFabricatedType(current, targetClass)) {
-                return false;
-            } else if (typePool.replace(canonicalName, current, type)) {
-                return true;
+            } else {
+                final Class<?> owner = current.javaType();
+                if (owner != targetClass || !isFallbackHandler(current)) {
+                    return alias && sameNameOtherLoader(targetClass, owner);
+                }
+                if (typePool.replace(canonicalName, current, type)) {
+                    return true;
+                }
             }
         }
     }
@@ -3071,7 +3647,7 @@ public final class TypeFactory {
      * @param type the Type implementation to register
      * @throws IllegalArgumentException if {@code typeName} is {@code null}, empty or blank, if it is not a well-formed
      *         type declaration (e.g. {@code "X<Y"}), if {@code type} is {@code null}, if {@code type.name()} is
-     *         {@code null} or empty, if a type with the given name already exists, or if a type with the same name
+     *         null, empty or padded, if a type with the given name already exists, or if a type with the same name
      *         (as returned by {@link Type#name()}) already exists.
      * @see #registerType(Type)
      * @see #getType(String)
@@ -3086,7 +3662,7 @@ public final class TypeFactory {
         TypeAttrParser.parse(typeName);
         N.checkArgNotNull(type, cs.type);
 
-        final String intrinsicTypeName = N.checkArgNotEmpty(type.name(), "type.name()");
+        final String intrinsicTypeName = intrinsicName(type);
 
         if (typeName.equals(intrinsicTypeName)) {
             // typeName IS the type's own name: a single atomic registration (no separate alias slot).
@@ -3129,16 +3705,44 @@ public final class TypeFactory {
      *
      * @param type the Type implementation to register
      * @throws IllegalArgumentException if {@code type} is {@code null}, if {@code type.name()} is {@code null} or
-     *         empty, or if a type with the same name already exists.
+     *         empty or padded, or if a type with the same name already exists.
      * @see #registerType(String, Type)
      * @see Type#name()
      */
     public static void registerType(final Type<?> type) throws IllegalArgumentException {
         N.checkArgNotNull(type, cs.type);
 
-        final String intrinsicTypeName = N.checkArgNotEmpty(type.name(), "type.name()");
+        registerTypeByIntrinsicName(intrinsicName(type), type);
+    }
 
-        registerTypeByIntrinsicName(intrinsicTypeName, type);
+    /**
+     * Registers a handler constructed from {@link com.landawn.abacus.annotation.Type#clazz()}.
+     * Several properties may select the same handler. A name conflict with a different
+     * implementation must fail instead of silently using an unrelated conversion.
+     *
+     * @param type the handler for one annotated property
+     * @return the registered handler name
+     * @throws IllegalArgumentException if the name is invalid or identifies a different handler
+     */
+    @Internal
+    public static String registerAnnotatedType(final Type<?> type) {
+        final String name = intrinsicName(N.checkArgNotNull(type, cs.type));
+        final Type<?> existing = typePool.putIfAbsent(name, type);
+
+        if (existing != null && (existing.getClass() != type.getClass() || existing.javaType() != type.javaType())) {
+            throw new IllegalArgumentException(
+                    "Type name '" + name + "' already identifies " + existing.getClass().getName() + ", cannot register " + type.getClass().getName());
+        }
+
+        return name;
+    }
+
+    private static String intrinsicName(final Type<?> type) {
+        final String name = N.checkArgNotEmpty(type.name(), "type.name()");
+        if (!name.equals(name.trim())) {
+            throw new IllegalArgumentException("type.name() must have no surrounding whitespace");
+        }
+        return name;
     }
 
     /**
@@ -3150,14 +3754,6 @@ public final class TypeFactory {
         if (typePool.putIfAbsent(intrinsicTypeName, type) != null) {
             throw new IllegalArgumentException("A type has already registered with name: " + intrinsicTypeName);
         }
-
-        //    if (!typePool.containsKey(getClassName(type.javaType()))) {
-        //        typePool.put(getClassName(type.javaType()), type);
-        //    }
-
-        //    if (!classTypePool.containsKey(type.javaType())) {
-        //        classTypePool.put(type.javaType(), type);
-        //    }
     }
 
     /**

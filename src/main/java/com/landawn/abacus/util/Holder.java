@@ -31,7 +31,7 @@ import com.landawn.abacus.util.u.Optional;
  * <p><b>Thread safety:</b> The internal value field is declared {@code volatile}, so individual
  * reads via {@link #value()} / {@link #getValue()} and individual writes via {@link #setValue(Object)}
  * have happens-before semantics across threads. However, compound operations such as
- * {@link #getAndSet(Object)}, {@link #setAndGet(Object)}, {@link #getAndUpdate(Throwables.UnaryOperator)},
+ * {@link #getAndSet(Object)}, {@link #getAndUpdate(Throwables.UnaryOperator)},
  * {@link #updateAndGet(Throwables.UnaryOperator)} and {@link #setIf(Throwables.Predicate, Object)} are
  * <em>not</em> atomic and do not provide compare-and-set semantics. If multiple threads use this class
  * concurrently and at least one performs a compound update, external synchronization (or a different
@@ -249,8 +249,8 @@ public final class Holder<T> implements Mutable {
      * or immediate usage of the newly set value. While the return value is the same as the
      * parameter, this pattern is useful in functional programming contexts.</p>
      *
-     * <p><b>Note:</b> Despite its {@code AtomicReference}-style name, this operation is <b>not</b>
-     * atomic or thread-safe.</p>
+     * <p>This performs one volatile write and returns the supplied argument. Another thread may
+     * have replaced the held value by the time this method returns.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -332,8 +332,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method provides conditional update functionality. The predicate is evaluated
      * against the current value, and only if it returns {@code true} will the new value be set.
-     * This is useful for implementing compare-and-set semantics or conditional updates based
-     * on the current state.</p>
+     * The predicate may receive a {@code null} value.</p>
      *
      * <p><b>Note:</b> This operation is <b>not</b> atomic and does not provide true
      * compare-and-set semantics; the predicate test and the subsequent assignment are
@@ -513,13 +512,7 @@ public final class Holder<T> implements Mutable {
      */
     @Deprecated
     public <E extends Exception> void acceptIfNotNull(final Throwables.Consumer<? super T, E> action) throws IllegalArgumentException, E {
-        N.checkArgNotNull(action, cs.action);
-
-        final T currentValue = value;
-
-        if (currentValue != null) {
-            action.accept(currentValue);
-        }
+        ifNotNull(action);
     }
 
     /**
@@ -1027,8 +1020,8 @@ public final class Holder<T> implements Mutable {
      * Returns a string representation of this Holder.
      *
      * <p>The string representation consists of "Holder[" followed by the string representation
-     * of the value and "]". The value's string representation is obtained using {@code N.toString()},
-     * which handles the conversion appropriately. If the value is {@code null}, returns "Holder[null]".</p>
+     * of the value and "]". The value is rendered with {@link N#toString(Object)}.
+     * A holder containing itself prints as {@code Holder[(this Holder)]}. Indirect cycles are not detected.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1040,6 +1033,7 @@ public final class Holder<T> implements Mutable {
      */
     @Override
     public String toString() {
-        return "Holder[" + N.toString(value) + "]";
+        final T currentValue = value;
+        return currentValue == this ? "Holder[(this Holder)]" : "Holder[" + N.toString(currentValue) + "]";
     }
 }

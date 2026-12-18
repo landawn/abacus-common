@@ -191,12 +191,7 @@ public final class PoolFactory { //NOSONAR
      */
     public static <E extends Poolable> ObjectPool<E> createObjectPool(final int capacity, final long evictDelayInMillis, final EvictionPolicy evictionPolicy,
             final long maxMemorySize, final ObjectPool.MemoryMeasure<E> memoryMeasure) throws IllegalArgumentException, IllegalStateException {
-        N.checkArgNotNegative(capacity, cs.capacity);
-        N.checkArgNotNegative(evictDelayInMillis, cs.evictDelayInMillis);
-        N.checkArgNotNegative(maxMemorySize, cs.maxMemorySize);
-        N.checkArgNotNull(memoryMeasure, cs.memoryMeasure);
-
-        return new GenericObjectPool<>(capacity, evictDelayInMillis, evictionPolicy, maxMemorySize, memoryMeasure);
+        return createObjectPool(capacity, evictDelayInMillis, evictionPolicy, true, AbstractPool.DEFAULT_BALANCE_FACTOR, maxMemorySize, memoryMeasure);
     }
 
     /**
@@ -408,12 +403,7 @@ public final class PoolFactory { //NOSONAR
     public static <K, E extends Poolable> KeyedObjectPool<K, E> createKeyedObjectPool(final int capacity, final long evictDelayInMillis,
             final EvictionPolicy evictionPolicy, final long maxMemorySize, final KeyedObjectPool.MemoryMeasure<K, E> memoryMeasure)
             throws IllegalArgumentException, IllegalStateException {
-        N.checkArgNotNegative(capacity, cs.capacity);
-        N.checkArgNotNegative(evictDelayInMillis, cs.evictDelayInMillis);
-        N.checkArgNotNegative(maxMemorySize, cs.maxMemorySize);
-        N.checkArgNotNull(memoryMeasure, cs.memoryMeasure);
-
-        return new GenericKeyedObjectPool<>(capacity, evictDelayInMillis, evictionPolicy, maxMemorySize, memoryMeasure);
+        return createKeyedObjectPool(capacity, evictDelayInMillis, evictionPolicy, true, AbstractPool.DEFAULT_BALANCE_FACTOR, maxMemorySize, memoryMeasure);
     }
 
     /**
@@ -467,7 +457,7 @@ public final class PoolFactory { //NOSONAR
      * }
      *
      * KeyedObjectPool.MemoryMeasure<String, DBConnection> measure = (key, conn) ->
-     *     key.length() * 2 + conn.getMemoryUsage();
+     *     key.length() * 2L + conn.getMemoryUsage();
      * KeyedObjectPool<String, DBConnection> pool = PoolFactory.createKeyedObjectPool(
      *     100, 60000, EvictionPolicy.LAST_ACCESS_TIME,
      *     true, 0.3f, 1024*1024*50, measure

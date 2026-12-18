@@ -13,11 +13,14 @@ import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -27,6 +30,8 @@ import java.util.function.Predicate;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
+import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -41,6 +46,68 @@ class ClassUtilMetadataPerformance20261030Test {
 
     @TempDir
     Path temp;
+
+    @Test
+    void formattingTestsTheWholeJavaIdentifierAtTokenBoundaries() {
+        final String letter = Character.toString(0x10400);
+        final String owner = letter + "Owner";
+        assertEquals(owner + "$Nested", ClassUtil.formatParameterizedTypeName(owner + "." + owner + "$Nested"));
+        assertEquals(letter + "FooFoo$Nested", ClassUtil.formatParameterizedTypeName(letter + "FooFoo$Nested"));
+        assertEquals("A\u0301bb$Nested", ClassUtil.formatParameterizedTypeName("A\u0301bb$Nested"));
+        assertEquals("A\u20acbb$Nested", ClassUtil.formatParameterizedTypeName("A\u20acbb$Nested"));
+        assertEquals(letter + "java.lang.String", ClassUtil.formatParameterizedTypeName(letter + "java.lang.String"));
+        assertEquals(letter + "class String", ClassUtil.formatParameterizedTypeName(letter + "class java.lang.String"));
+        assertEquals(letter + "interface List<String>", ClassUtil.formatParameterizedTypeName(letter + "interface List<java.lang.String>"));
+        assertEquals("String", ClassUtil.formatParameterizedTypeName("class java.lang.String"));
+    }
+
+    @Test
+    void deepInterfaceTraversalKeepsDeclarationOrderAndReleasesExhaustedState() throws Exception {
+        // Define parents first, keeping the class loader's own recursive resolution out of the test.
+        final class Loader extends ClassLoader {
+            Class<?> define(final int index) {
+                final String name = "deepmeta.Level" + index;
+                final String[] parents = index == 0 ? new String[0] : new String[] { "deepmeta/Level" + (index - 1) };
+                final ClassWriter writer = new ClassWriter(0);
+                writer.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_INTERFACE, name.replace('.', '/'), null, "java/lang/Object",
+                        parents);
+                writer.visitEnd();
+                final byte[] bytes = writer.toByteArray();
+                return defineClass(name, bytes, 0, bytes.length);
+            }
+        }
+
+        final Loader loader = new Loader();
+        final List<Class<?>> levels = new ArrayList<>();
+        for (int i = 0; i < 1152; i++) {
+            levels.add(loader.define(i));
+        }
+        Collections.reverse(levels);
+        final Class<?> start = levels.getFirst();
+        final List<Class<?>> parents = levels.subList(1, levels.size());
+        assertEquals(parents, List.copyOf(ClassUtil.getAllInterfaces(start)));
+        assertEquals(parents, List.copyOf(ClassUtil.getAllSuperTypes(start)));
+
+        for (final boolean includeInterfaces : List.of(false, true)) {
+            final ObjIterator<Class<?>> iter = ClassUtil.hierarchy(start, includeInterfaces);
+            assertEquals(includeInterfaces ? levels : List.of(start), iter.toList());
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::next);
+            // Inspect retained state deterministically. A weak-reference/GC assertion would depend on class unloading.
+            for (Class<?> c = iter.getClass(); c != ObjIterator.class; c = c.getSuperclass()) {
+                for (final Field field : c.getDeclaredFields()) {
+                    if (!Modifier.isStatic(field.getModifiers())) {
+                        field.setAccessible(true);
+                        final Object value = field.get(iter);
+                        assertFalse(value instanceof Class<?>, field::getName);
+                        if (value instanceof Collection<?> pending) {
+                            assertTrue(pending.isEmpty(), field::getName);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     @Test
     void boundsSuccessfulAliasesWhileAlwaysCachingExactDeclaredNames() throws Exception {
@@ -150,7 +217,108 @@ class ClassUtilMetadataPerformance20261030Test {
     }
 
     @Test
-    void overlappingDirectoryRootsVisitEachPhysicalClassOnceAtDepthEight() throws Exception {
+    void aMissCannotHideAnOverloadOrTurnAHashCollisionIntoAHit() throws Exception {
+        // Both names have the same hash after case folding.
+        assertEquals("an".hashCode(), "c0".hashCode());
+        class Owner {
+            void an() {
+            }
+
+            void an(final int i) {
+            }
+        }
+
+        assertNull(ClassUtil.getDeclaredMethod(Owner.class, "absent"));
+        assertNull(ClassUtil.getDeclaredMethod(Owner.class, "AN", long.class));
+        assertNull(ClassUtil.getDeclaredMethod(Owner.class, "c0"));
+        assertNull(ClassUtil.getDeclaredMethod(Owner.class, "C0", int.class));
+        assertEquals(Owner.class.getDeclaredMethod("an"), ClassUtil.getDeclaredMethod(Owner.class, "AN", (Class<?>[]) null));
+        assertEquals(Owner.class.getDeclaredMethod("an", int.class), ClassUtil.getDeclaredMethod(Owner.class, "An", int.class));
+        assertNull(ClassUtil.getDeclaredMethod(Owner.class, "an", String.class));
+        assertNull(ClassUtil.getDeclaredMethod(Owner.class, "an", new Class<?>[] { null }));
+    }
+
+    @Test
+    void aMissPreservesUnicodeCaseMatchingAndLoaderIdentity() throws Exception {
+        final String name = Character.toString(0x10400) + "\u212A\u0130\u03A3";
+        final String alias = Character.toString(0x10428) + "ki\u03C2";
+        assertTrue(name.equalsIgnoreCase(alias));
+        final byte[] bytes = classBytes("metadata.Unicode", name);
+        class Loader extends ClassLoader {
+            Class<?> define() {
+                return defineClass("metadata.Unicode", bytes, 0, bytes.length);
+            }
+        }
+        final Class<?> first = new Loader().define();
+        final Class<?> second = new Loader().define();
+        for (final Class<?> owner : List.of(first, second)) {
+            assertNull(ClassUtil.getDeclaredMethod(owner, "missing"));
+            assertNull(ClassUtil.getDeclaredMethod(owner, alias, first));
+            assertNull(ClassUtil.getDeclaredMethod(owner, alias, second));
+            assertTrue(cache("classNoArgDeclaredMethodPool", owner).isEmpty());
+            assertTrue(cache("classDeclaredMethodPool", owner).isEmpty());
+            for (final Class<?>[] signature : new Class<?>[][] { {}, { int.class } }) {
+                final Method method = ClassUtil.getDeclaredMethod(owner, alias, signature);
+                assertEquals(owner.getDeclaredMethod(name, signature), method);
+                assertSame(owner, method.getDeclaringClass());
+                assertSame(method, ClassUtil.getDeclaredMethod(owner, alias, signature));
+            }
+        }
+    }
+
+    private static final class Signatures {
+        Signatures(final String input) {
+        }
+
+        Signatures(final int input, final String other) {
+        }
+
+        void apply(final String input) {
+        }
+
+        void apply(final int input, final String other) {
+        }
+    }
+
+    @Test
+    void signatureKeysCannotChangeWhenTheCallerReusesItsArray() throws Exception {
+        for (final Class<?>[] arguments : new Class<?>[][] { { String.class }, { int.class, String.class } }) {
+            final Class<?>[] original = arguments.clone();
+            final var ctor = ClassUtil.getDeclaredConstructor(Signatures.class, arguments);
+            final Method method = ClassUtil.getDeclaredMethod(Signatures.class, "apply", arguments);
+            assertEquals(Signatures.class.getDeclaredConstructor(arguments), ctor);
+            assertEquals(Signatures.class.getDeclaredMethod("apply", arguments), method);
+
+            for (final Class<?> invalid : new Class<?>[] { Signatures.class, null }) {
+                arguments[0] = invalid;
+                assertNull(ClassUtil.getDeclaredConstructor(Signatures.class, arguments));
+                assertNull(ClassUtil.getDeclaredMethod(Signatures.class, "apply", arguments));
+                assertSame(ctor, ClassUtil.getDeclaredConstructor(Signatures.class, original));
+                assertSame(method, ClassUtil.getDeclaredMethod(Signatures.class, "apply", original));
+            }
+        }
+    }
+
+    @Test
+    void aMissDoesNotChangeCaseMatchingAtASurrogateBoundary() throws Exception {
+        final String letter = Character.toString(0x10400);
+        final String name = letter + "a";
+        // The query shares the first high surrogate, then has an entire supplementary character.
+        // Leave the result to the running JDK, even for this malformed UTF-16 input.
+        final String query = letter.charAt(0) + letter;
+        final byte[] bytes = classBytes("metadata.Surrogates", name);
+        final Class<?> owner = new ClassLoader() {
+            Class<?> define() {
+                return defineClass("metadata.Surrogates", bytes, 0, bytes.length);
+            }
+        }.define();
+        final Method expected = name.equalsIgnoreCase(query) ? owner.getDeclaredMethod(name) : null;
+        assertNull(ClassUtil.getDeclaredMethod(owner, "missing"));
+        assertEquals(expected, ClassUtil.getDeclaredMethod(owner, query));
+    }
+
+    @Test
+    void overlappingDirectoryRootsVisitEachVisibleClassOnceAtDepthEight() throws Exception {
         final Path first = temp.resolve("first");
         final Path second = temp.resolve("second");
         final String pkg = "metadatascan.deep";
@@ -168,11 +336,53 @@ class ClassUtilMetadataPerformance20261030Test {
             assertEquals(expected, visited);
             assertTrue(scan(loader, pkg, false, false, cls -> true).isEmpty());
 
-            // Two separate files for the same binary name remain two discovery hits.
+            // Both files resolve to the same Class. A second hit would rerun the predicate without exposing a new class.
             writeClass(second, leaf + ".LeafA");
-            final List<String> duplicateNames = names(scan(loader, pkg, true, false, cls -> true));
-            assertEquals(3, duplicateNames.size());
-            assertEquals(2, duplicateNames.stream().filter(name -> name.equals(leaf + ".LeafA")).count());
+            assertEquals(expected, names(scan(loader, pkg, true, false, cls -> true)));
+            visited.clear();
+            assertEquals(List.of(leaf + ".LeafB"), names(scan(loader, pkg, true, false, cls -> {
+                visited.add(cls.getName());
+                return cls.getSimpleName().equals("LeafB");
+            })));
+            assertEquals(expected, visited, "Rejected classes must also be visited just once");
+        }
+    }
+
+    @Test
+    void onePackageResourceCannotExposeAChildAsADirectClassOrVisitItTwice() throws Exception {
+        final String pkg = "metadatascan.single";
+        final String child = pkg + ".sub.Child";
+        final String path = pkg.replace('.', '/') + "/";
+        final Path directory = temp.resolve("directory");
+        writeClass(directory, child);
+        Files.write(directory.resolve(path + "sub.Child.class"), classBytes(child, null));
+
+        final Path archive = Files.createDirectories(temp.resolve("folder!")).resolve("single.zip");
+        // ZIP archives can contain repeated entries. The JDK's ZipOutputStream refuses to write them.
+        try (ZipArchiveOutputStream zip = new ZipArchiveOutputStream(archive)) {
+            for (final String entry : List.of(path, path + "sub/", path + "sub.Child.class", path + "sub\\Child.class", path + "/Child.class",
+                    path + "sub//Child.class", path + "sub/Child.class", path + "sub/Child.class")) {
+                zip.putArchiveEntry(new ZipArchiveEntry(entry));
+                if (!entry.endsWith("/")) {
+                    zip.write(classBytes(child, null));
+                }
+                zip.closeArchiveEntry();
+            }
+        }
+
+        for (final Path root : List.of(directory, archive)) {
+            try (URLClassLoader loader = scannerLoader(root)) {
+                final List<String> visited = new ArrayList<>();
+                final Predicate<Class<?>> reject = cls -> {
+                    visited.add(cls.getName());
+                    return false;
+                };
+                assertTrue(scan(loader, pkg, false, false, reject).isEmpty());
+                assertTrue(visited.isEmpty(), "A dotted filename cannot make a child part of its parent's package");
+                assertEquals(List.of(child), names(scan(loader, pkg, true, false, cls -> true)));
+                assertTrue(scan(loader, pkg, true, false, reject).isEmpty());
+                assertEquals(List.of(child), visited);
+            }
         }
     }
 
@@ -213,6 +423,32 @@ class ClassUtilMetadataPerformance20261030Test {
         }
         // On Windows a leaked JarFile would prevent removal after the class loader is closed.
         Files.delete(archive);
+    }
+
+    @Test
+    void directoryDiscoveryRestoresTheParentPackageAcrossSiblingsAndSkippedSubtrees() throws Exception {
+        final Path root = temp.resolve("siblings");
+        final String pkg = "metadatascan.siblings";
+        final List<String> expected = List.of(pkg + ".Top", pkg + ".first.Child", pkg + ".first.deep.Leaf", pkg + ".last.Child");
+        for (final String name : expected) {
+            writeClass(root, name);
+        }
+
+        final Path parent = root.resolve(pkg.replace('.', '/'));
+        Files.write(Files.createDirectories(parent.resolve("skip.subtree")).resolve("Invalid.class"), new byte[] { 1 });
+        Files.write(Files.createDirectories(parent.resolve("NotAClass.class")).resolve("Invalid.class"), new byte[] { 1 });
+
+        try (URLClassLoader loader = scannerLoader(root)) {
+            assertEquals(List.of(pkg + ".Top"), names(scan(loader, pkg, false, false, cls -> true)));
+            final List<Class<?>> visited = new ArrayList<>();
+            final List<?> result = scan(loader, pkg, true, false, cls -> {
+                visited.add(cls);
+                return true;
+            });
+
+            assertEquals(visited, result);
+            assertEquals(expected, names(result).stream().sorted().toList());
+        }
     }
 
     @Test

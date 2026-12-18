@@ -1821,8 +1821,8 @@ public abstract class AbstractLogger implements Logger {
 
     /**
      * Renders a template argument with {@code N.toString(Object)}. Rendering failures, including
-     * {@link AssertionError} and the {@link StackOverflowError} raised for a self-referential collection
-     * or array, are replaced by a marker naming the argument's class, its identity hash and the failure type.
+     * {@link AssertionError} and {@link StackOverflowError} from a delegated conversion, are replaced
+     * by a marker naming the argument's class, its identity hash and the failure type.
      * The exceptions to this rule are {@link ThreadDeath} and {@link VirtualMachineError}s other than
      * {@code StackOverflowError}, which propagate unchanged.
      *
@@ -1838,8 +1838,8 @@ public abstract class AbstractLogger implements Logger {
             final String rendered = N.toString(arg);
             return rendered != null ? rendered : "null";
         } catch (final Throwable e) {
-            // A StackOverflowError is the documented symptom of N.toString on a self-referential collection and
-            // the stack has already unwound by the time it is caught here; OutOfMemoryError & co. are not recoverable.
+            // Custom conversions can still recurse. A stack overflow has unwound by this point.
+            // Other VM failures, including allocation failures, must propagate.
             if (e instanceof VirtualMachineError && !(e instanceof StackOverflowError)) {
                 throw (VirtualMachineError) e;
             }
@@ -1915,12 +1915,7 @@ public abstract class AbstractLogger implements Logger {
             sb.append(template, placeholderStart + 2, template.length());
             return sb.toString();
         } else {
-            final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() + 3L + argStr.length()));
-            sb.append(template);
-            sb.append(" [");
-            sb.append(argStr);
-            sb.append(']');
-            return sb.toString();
+            return template + " [" + argStr + ']';
         }
     }
 
@@ -1971,9 +1966,7 @@ public abstract class AbstractLogger implements Logger {
         }
 
         if (p1 < 0) {
-            final StringBuilder sb = new StringBuilder(saturatingCapacity((long) template.length() + s1.length() + s2.length() + 5L));
-            sb.append(template).append(" [").append(s1).append(", ").append(s2).append(']');
-            return sb.toString();
+            return template + " [" + s1 + ", " + s2 + ']';
         }
 
         final int phLen = placeholder.length();
@@ -2042,9 +2035,7 @@ public abstract class AbstractLogger implements Logger {
         }
 
         if (p1 < 0) {
-            final StringBuilder sb = new StringBuilder(saturatingCapacity((long) template.length() + s1.length() + s2.length() + s3.length() + 7L));
-            sb.append(template).append(" [").append(s1).append(", ").append(s2).append(", ").append(s3).append(']');
-            return sb.toString();
+            return template + " [" + s1 + ", " + s2 + ", " + s3 + ']';
         }
 
         final int phLen = placeholder.length();
@@ -2124,8 +2115,17 @@ public abstract class AbstractLogger implements Logger {
             return template;
         }
 
-        // start substituting the arguments into the '{}' or '%s' placeholders
-        final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() + 16L * arguments.length));
+        // Explicit arrays can also take the exact-size paths. Keep the speculative allocation
+        // bounded when a large array renders as many very short strings.
+        if (arguments.length == 1) {
+            return format(template, arguments[0]);
+        } else if (arguments.length == 2) {
+            return format(template, arguments[0], arguments[1]);
+        } else if (arguments.length == 3) {
+            return format(template, arguments[0], arguments[1], arguments[2]);
+        }
+
+        final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() + Math.min(4096L, 16L * arguments.length)));
 
         int templateStart = 0;
         int i = 0;

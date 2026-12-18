@@ -2,16 +2,20 @@ package com.landawn.abacus.poi;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.NoSuchElementException;
 
 import org.apache.poi.openxml4j.opc.PackageAccess;
 import org.apache.poi.ss.usermodel.Row;
@@ -101,6 +105,35 @@ class ExcelFileReadReview20261011Test extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> ExcelUtil.streamRowsFromSheet(file, 99, false));
         assertArrayEquals(original, Files.readAllBytes(file.toPath()));
         Files.delete(file.toPath());
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExcelFormat.class)
+    @SuppressWarnings("deprecation")
+    void closeStopsOutstandingIteratorsWithoutClearingReturnedRows(final ExcelFormat format) throws Exception {
+        final File file = workbook(format);
+        final byte[] bytes = Files.readAllBytes(file.toPath());
+
+        for (final boolean skipHeader : List.of(false, true)) {
+            final Iterator<Row> unopened;
+            try (Stream<Row> rows = ExcelUtil.streamRowsFromSheet(new ByteArrayInputStream(bytes), 0, skipHeader)) {
+                unopened = rows.iterator();
+            }
+            assertFalse(unopened.hasNext());
+            assertThrows(NoSuchElementException.class, unopened::next);
+
+            final Iterator<Row> partial;
+            final Row first;
+            try (Stream<Row> rows = ExcelUtil.streamRowsFromSheet(file, "data", skipHeader)) {
+                partial = rows.iterator();
+                first = partial.next();
+                assertTrue(partial.hasNext());
+            }
+            assertFalse(partial.hasNext());
+            assertThrows(NoSuchElementException.class, partial::next);
+            assertEquals(skipHeader ? "first" : "header", first.getCell(0).getStringCellValue());
+        }
+        Files.move(file.toPath(), directory.resolve("closed"));
     }
 
     @ParameterizedTest

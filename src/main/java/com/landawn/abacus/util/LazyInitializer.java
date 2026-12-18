@@ -28,10 +28,9 @@ import java.util.function.Supplier;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * LazyInitializer<ExpensiveObject> lazy = LazyInitializer.of(() -> new ExpensiveObject());
- * // Object is not created yet
- * ExpensiveObject obj = lazy.get();   // creates the object here
- * ExpensiveObject same = lazy.get();  // returns the same cached instance
+ * LazyInitializer<Object> lazy = LazyInitializer.of(Object::new);
+ * Object obj = lazy.get();    // Creates the object on first use
+ * Object same = lazy.get();   // Returns the same cached instance
  * }</pre>
  *
  * @param <T> the type of the lazily initialized object
@@ -42,10 +41,11 @@ final class LazyInitializer<T> implements com.landawn.abacus.util.function.Suppl
     // interleave with an initialization.
     private final Object lock = new Object();
     private Supplier<T> supplier;
-    private volatile boolean initialized = false;
-    private volatile T value = null; //NOSONAR
-    private boolean initializing = false;
-    private IllegalStateException recursiveFailure = null;
+    private volatile boolean initialized;
+    // The volatile initialized flag publishes this value, including a successful null result.
+    private T value;
+    private boolean initializing;
+    private IllegalStateException recursiveFailure;
 
     /**
      * Constructs a new {@code LazyInitializer} with the specified supplier.
@@ -74,13 +74,7 @@ final class LazyInitializer<T> implements com.landawn.abacus.util.function.Suppl
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      */
     public static <T> LazyInitializer<T> of(final Supplier<T> supplier) throws IllegalArgumentException {
-        N.checkArgNotNull(supplier, cs.supplier);
-
-        if (supplier instanceof LazyInitializer) {
-            return (LazyInitializer<T>) supplier;
-        }
-
-        return new LazyInitializer<>(supplier);
+        return supplier instanceof LazyInitializer<T> lazy ? lazy : new LazyInitializer<>(supplier);
     }
 
     /**
@@ -102,14 +96,14 @@ final class LazyInitializer<T> implements com.landawn.abacus.util.function.Suppl
      *
      * <p><b>Recursive initialization:</b> If the supplier (directly or indirectly) calls {@code get()}
      * on this same initializer while initialization is in progress, an {@link IllegalStateException}
-     * is thrown. That failure is not cached; a later call may retry once the recursive attempt has
-     * unwound.</p>
+     * is thrown. Even if the supplier catches that exception and returns a value, the outer call
+     * rejects the value and rethrows the exception. A later call can retry.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LazyInitializer<Connection> dbConnection = LazyInitializer.of(() -> createConnection());
-     * Connection conn = dbConnection.get();  // creates connection on first call
-     * Connection same = dbConnection.get();  // returns cached connection
+     * LazyInitializer<StringBuilder> buffer = LazyInitializer.of(StringBuilder::new);
+     * buffer.get().append("hello");
+     * buffer.get().toString();  // returns "hello"
      * }</pre>
      *
      * @return the lazily initialized value (may be {@code null} if the supplier returns {@code null})

@@ -21,60 +21,38 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Indicates that the annotated element must not be {@code null}.
- * This is a declarative contract: the annotation itself does not inject a runtime check.
- * Implementations must still validate inputs or otherwise ensure non-{@code null} results.
+ * Documents a required parameter or a non-null return value.
  *
- * <p><b>When applied to parameters:</b></p>
- * <ul>
- *   <li>The parameter must not be {@code null} when the method or constructor is called.</li>
- *   <li>Passing {@code null} will likely result in a {@link NullPointerException} or {@link IllegalArgumentException}.</li>
- *   <li>Callers should ensure a non-{@code null} value before invoking.</li>
- * </ul>
+ * <p>On a parameter, this marker requires a value from the caller. Passing {@code null} may
+ * cause a {@link NullPointerException} or {@link IllegalArgumentException}, as specified by
+ * the method or constructor. A constructor-level marker expresses the overall contract.
+ * Mark individual parameters to identify exactly which ones require a value.</p>
  *
- * <p><b>When applied to methods:</b></p>
- * <ul>
- *   <li>The method guarantees it will never return {@code null}.</li>
- *   <li>Callers can safely use the return value without {@code null} checks.</li>
- *   <li>The method must ensure a non-{@code null} return value in all code paths.</li>
- * </ul>
+ * <p>On a method, the marker guarantees a non-null result whenever the method returns normally.
+ * Use {@link MayReturnNull} to document a result that can be {@code null}.</p>
  *
- * <p><b>When applied to constructors:</b></p>
- * <ul>
- *   <li>Documents a constructor-wide non-null contract.</li>
- *   <li>Annotate individual parameters as well when their precise contracts need to be exposed.</li>
- * </ul>
+ * <p>IDEs, static analyzers and frameworks can inspect this annotation. The annotation itself
+ * performs no validation. For example, {@link com.landawn.abacus.util.N#isSubCollection N.isSubCollection}
+ * checks both collection arguments, while {@link com.landawn.abacus.util.Beans#deepCopyAs(Object, Class) Beans.deepCopyAs}
+ * checks the target class even when the source object is {@code null}.</p>
  *
- * <p><b>Tool support:</b></p>
- * <ul>
- *   <li>IDEs can warn about potential {@code null} pointer issues.</li>
- *   <li>Static analysis tools can verify null-safety contracts.</li>
- *   <li>Frameworks may choose to perform runtime checks, but this library does not do so merely
- *       because the annotation is present.</li>
- * </ul>
- *
- * <p><b>Framework usage:</b> abacus uses this marker on parameters of widely-used utilities such
- * as {@code com.landawn.abacus.util.N}, {@code Beans}, {@code CommonUtil}, and {@code Converters}.
- * It pairs naturally with {@link MayReturnNull} on the return side of an API.</p>
- *
- * <p><b>Similarly named annotations:</b> this declaration is not interchangeable with
+ * <p>Check imports when using similarly named annotations. This declaration is distinct from
  * {@code javax.annotation.Nonnull}, {@code jakarta.annotation.Nonnull},
- * {@code org.jetbrains.annotations.NotNull}, or {@code jakarta.validation.constraints.NotNull}.
- * In particular, the latter two share this annotation's simple name, so ensure that imports resolve
- * to the intended declaration.</p>
+ * {@code org.jetbrains.annotations.NotNull} and {@code jakarta.validation.constraints.NotNull}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * public class UserService {
- *     @NotNull
- *     public User findUser(@NotNull String username) {
- *         // Method guarantees non-null return and requires non-null parameter
- *         User user = userRepository.find(username);
- *         return user != null ? user : User.anonymous();
+ * public class Directory {
+ *     private final Map<String, String> displayNames;
+ *
+ *     public Directory(@NotNull Map<String, String> displayNames) {
+ *         this.displayNames = Objects.requireNonNull(displayNames);
  *     }
  *
- *     public UserService(@NotNull DataSource dataSource) {
- *         this.dataSource = Objects.requireNonNull(dataSource, "dataSource cannot be null");
+ *     @NotNull
+ *     public String displayName(@NotNull String username) {
+ *         String name = displayNames.get(Objects.requireNonNull(username));
+ *         return name != null ? name : username;
  *     }
  * }
  * }</pre>

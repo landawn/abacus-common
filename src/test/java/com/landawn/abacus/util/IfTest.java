@@ -113,6 +113,11 @@ public class IfTest extends TestBase {
         assertTrue(If.notEmpty(Multiset.of("a")).b);
         assertTrue(If.notEmpty(CommonUtil.newListMultimap(Map.of("k", "v"))).b);
 
+        final ListMultimap<String, Integer> stillKeyed = ListMultimap.of("k", 1);
+        stillKeyed.get("k").clear();
+        assertFalse(If.isEmpty(stillKeyed).b);
+        assertTrue(If.notEmpty(stillKeyed).b);
+
         assertTrue(If.isBlank(null).b);
         assertTrue(If.isBlank("").b);
         assertTrue(If.isBlank(" \t\n\r ").b);

@@ -9,6 +9,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -23,11 +24,85 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.function.IntFunction;
 import com.landawn.abacus.util.function.Predicate;
 
 public class RowDatasetToTest extends RowDatasetTestSupport {
+
+    @Test
+    void toMultimapRejectsNonemptyTargetsBeforeWritingEvenForEmptyRanges() {
+        final Dataset data = Dataset.rows(List.of("k", "v"), new Object[][] { { "key", 42 } });
+        final ListMultimap<String, Object> target = N.newListMultimap();
+        target.put("key", "existing");
+        final IntFunction<ListMultimap<String, Object>> factory = n -> target;
+
+        for (int end : List.of(0, 1)) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> data.toMultimap(0, end, "k", "v", factory));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> data.toMultimap(0, end, "k", List.of("v"), Object[].class, factory));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> data.toMultimap(0, end, "k", List.of("v"), Object[]::new, factory));
+            assertEquals(Map.of("key", List.of("existing")), target.toMap());
+        }
+
+        final ListMultimap<String, Object> result = N.newListMultimap();
+        Assertions.assertSame(result, data.toMultimap("k", "v", n -> result));
+        assertEquals(List.of(42), result.get("key"));
+    }
+
+    @Test
+    void toMapBoundsDefaultCapacityBeforeReadingTheSecondRow() {
+        final int rows = 1 << 19;
+        final var secondRow = new IllegalStateException("second row");
+        final List<Object> keys = new AbstractList<>() {
+            @Override
+            public Object get(final int index) {
+                if (index > 0) {
+                    throw secondRow;
+                }
+                return "key";
+            }
+
+            @Override
+            public int size() {
+                return rows;
+            }
+        };
+        // A virtual column isolates map setup from the per-row cost of producing array values.
+        final Dataset data = new RowDataset(List.of("k", "v"), List.of(keys, java.util.Collections.nCopies(rows, 1)), null, true);
+        data.freeze();
+        final List<org.junit.jupiter.api.function.Executable> conversions = List.of(() -> data.toMap("k", "v"),
+                () -> data.toMap("k", List.of("v"), Object[].class), () -> data.toMap("k", List.of("v"), Object[]::new));
+        for (final var convert : conversions) {
+            Assertions.assertSame(secondRow, Assertions.assertThrows(IllegalStateException.class, convert));
+            if (java.lang.management.ManagementFactory.getThreadMXBean() instanceof com.sun.management.ThreadMXBean mx && mx.isThreadAllocatedMemorySupported()
+                    && mx.isThreadAllocatedMemoryEnabled()) {
+                final long before = mx.getCurrentThreadAllocatedBytes();
+                Assertions.assertSame(secondRow, Assertions.assertThrows(IllegalStateException.class, convert));
+                final long allocated = mx.getCurrentThreadAllocatedBytes() - before;
+                // The full row count would reserve at least 4 MiB for a map holding just one key.
+                assertTrue(allocated < 1_000_000, "Allocated " + allocated + " bytes for one key");
+            }
+        }
+    }
+
+    @Test
+    void toMapKeepsEncounterOrderAndPassesTheFullRangeLengthToExplicitSuppliers() {
+        final Dataset data = N.newEmptyDataset(List.of("k", "v"));
+        for (int i = 0; i < 300; i++) {
+            data.addRow(new Object[] { i % 3, i });
+        }
+        final IntFunction<Map<Integer, Object>> mapFactory = size -> {
+            assertEquals(298, size);
+            return new LinkedHashMap<>();
+        };
+        final Map<Integer, Integer> result = data.toMap(1, 299, "k", "v");
+        assertEquals(List.of(1, 2, 0), new ArrayList<>(result.keySet()));
+        assertEquals(Map.of(1, 298, 2, 296, 0, 297), result);
+        assertEquals(result, data.toMap(1, 299, "k", "v", mapFactory));
+        assertEquals(3, data.toMap(1, 299, "k", List.of("v"), Object[].class, mapFactory).size());
+        assertEquals(3, data.toMap(1, 299, "k", List.of("v"), Object[]::new, mapFactory).size());
+    }
 
     @SuppressWarnings("unchecked")
     @Test
@@ -798,6 +873,57 @@ public class RowDatasetToTest extends RowDatasetTestSupport {
     }
 
     // toMergedEntities
+
+    public record CompoundId(@Id Integer group, @Id Integer member, String label) {
+    }
+
+    @Test
+    void mergedKeysRemainStableAcrossDuplicateAndUnkeyedRows() {
+        final Dataset data = Dataset.rows(List.of("group", "member", "label"), new Object[][] { { 1, 3, "first" }, { 1, 3, "next" }, { null, null, "absent" },
+                { 2, 4, "second" }, { null, 3, "partial" }, { 1, 3, "last" }, { null, 3, "updated" }, { 2, 4, "done" } });
+
+        assertEquals(List.of(new CompoundId(1, 3, "last"), new CompoundId(2, 4, "done"), new CompoundId(null, 3, "updated")),
+                data.toMergedEntities(CompoundId.class));
+
+        // A single array-valued ID with no non-null entries is still a present scalar.
+        final Object[] first = { null, null };
+        final Object[] second = { null, null };
+        final Dataset arrayIds = Dataset.rows(List.of("id", "value"), new Object[][] { { first, 1 }, { second, 2 }, { null, 3 }, { first, 4 } });
+        final List<ArrayKey> result = arrayIds.toMergedEntities(ArrayKey.class);
+        assertEquals(List.of(new ArrayKey(first, 4), new ArrayKey(second, 2)), result);
+    }
+
+    public record ArrayKey(@Id Object[] id, int value) {
+    }
+
+    public record Family(@Id Integer id, List<Member> members) {
+    }
+
+    public record Member(@Id Integer id, String name, List<Visit> visits) {
+    }
+
+    public record Visit(@Id Integer id) {
+    }
+
+    @Test
+    public void nestedRecordsKeepParentScopeAndSkipMissingRows() {
+        final Dataset rows = Dataset.rows(List.of("id", "members.id", "members.name", "members.visits.id"),
+                new Object[][] { { 1, 7, "A", 10 }, { 2, 7, "B", null }, { 1, 7, "A", 11 }, { 1, 7, "A", 10 }, { 3, null, null, null }, { 1, null, "C", null },
+                        { 1, null, "C", null }, { null, 9, "orphan", 12 } });
+
+        final List<Family> families = rows.toMergedEntities(Family.class);
+        final Member unkeyed = new Member(null, "C", null);
+        assertEquals(List.of(new Family(1, List.of(new Member(7, "A", List.of(new Visit(10), new Visit(11))), unkeyed, unkeyed)),
+                new Family(2, List.of(new Member(7, "B", null))), new Family(3, null)), families);
+        Assertions.assertNotSame(families.get(0).members().get(1), families.get(0).members().get(2));
+
+        // An ordinary conversion returns an independent, resizable list and includes the all-null nested row.
+        final List<Family> plain = rows.toList(3, 5, Family.class);
+        assertEquals(new Family(3, List.of(new Member(null, null, List.of(new Visit(null))))), plain.remove(1));
+        assertEquals(1, plain.size());
+        families.clear();
+        assertEquals(8, rows.size());
+    }
 
     @Test
     public void testToMergedEntities() {

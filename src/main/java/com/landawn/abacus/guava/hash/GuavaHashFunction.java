@@ -48,14 +48,14 @@ final class GuavaHashFunction implements HashFunction {
     final com.google.common.hash.HashFunction gHashFunction;
 
     /**
-     * {@code true} only for MessageDigest / Mac / Checksum based functions (see {@link #wrapByteHashFunction}): their
+     * {@code true} for MessageDigest, Mac and Checksum functions or a concatenation including one of them. Their
      * hashers are {@link GuavaHasher.ByteHasher}s with a bulk {@code put(CharSequence)} path. A performance switch
      * only; it never changes a result.
      */
     final boolean bulkUnencodedChars;
 
     /**
-     * {@code true} only for Murmur3_32 based functions (see {@link #wrapPerCharHashFunction}): their hashers are
+     * {@code true} for Murmur3_32 functions or a concatenation consisting entirely of them. Their hashers are
      * {@link GuavaHasher.PerCharHasher}s, which add char arrays one {@code putChar} at a time. A performance switch
      * only; it never changes a result.
      */
@@ -160,10 +160,7 @@ final class GuavaHashFunction implements HashFunction {
      */
     @Override
     public Hasher newHasher() {
-        final com.google.common.hash.Hasher guavaHasher = gHashFunction.newHasher();
-
-        return bulkUnencodedChars ? new GuavaHasher.ByteHasher(guavaHasher)
-                : perCharArrays ? new GuavaHasher.PerCharHasher(guavaHasher) : GuavaHasher.wrap(guavaHasher);
+        return wrapHasher(gHashFunction.newHasher());
     }
 
     /**
@@ -179,8 +176,10 @@ final class GuavaHashFunction implements HashFunction {
      */
     @Override
     public Hasher newHasher(final int expectedInputSize) throws IllegalArgumentException {
-        final com.google.common.hash.Hasher guavaHasher = gHashFunction.newHasher(expectedInputSize);
+        return wrapHasher(gHashFunction.newHasher(expectedInputSize));
+    }
 
+    private Hasher wrapHasher(final com.google.common.hash.Hasher guavaHasher) {
         return bulkUnencodedChars ? new GuavaHasher.ByteHasher(guavaHasher)
                 : perCharArrays ? new GuavaHasher.PerCharHasher(guavaHasher) : GuavaHasher.wrap(guavaHasher);
     }

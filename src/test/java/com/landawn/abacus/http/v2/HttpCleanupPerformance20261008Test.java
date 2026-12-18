@@ -46,6 +46,24 @@ import com.landawn.abacus.TestBase;
 @Tag("slow-test")
 class HttpCleanupPerformance20261008Test extends TestBase {
     @Test
+    void clientOwnershipChecksUseIdentityEvenWithCustomClients() throws Exception {
+        HttpRequest.url("http://unused.invalid", 1234L, 0L);
+        final StubClient client = new StubClient(new CountingInputStream(null), null) {
+            @Override
+            public boolean equals(final Object obj) {
+                throw new AssertionError("Ownership must not invoke user code");
+            }
+
+            @Override
+            public int hashCode() {
+                return System.identityHashCode(this);
+            }
+        };
+        open(client, false, true).close();
+        assertEquals(1, client.closeCount.get());
+    }
+
+    @Test
     void syncAndAsyncCloseReleaseCallbacksAndRespectClientOwnership() throws Exception {
         for (final boolean async : new boolean[] { false, true }) {
             for (final boolean owned : new boolean[] { false, true }) {
@@ -198,7 +216,7 @@ class HttpCleanupPerformance20261008Test extends TestBase {
         }
     }
 
-    private static final class StubClient extends HttpClient {
+    private static class StubClient extends HttpClient {
         private final InputStream responseBody;
         private final Throwable failure;
         private final AtomicInteger closeCount = new AtomicInteger();

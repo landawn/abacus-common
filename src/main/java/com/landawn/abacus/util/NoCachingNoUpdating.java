@@ -32,62 +32,36 @@ import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.Stateful;
 
 /**
- * Interface marking objects that should not be cached or updated.
- * This is a marker interface for one-off objects that are designed to be used once and discarded.
- * To persist or modify the object, call the {@code copy()} method (or one of the {@code toXxx()}
- * conversion methods) to create an independent, mutable copy.
+ * Marks temporary views that a producer may reuse for each callback or iteration.
+ * Consume a view before returning control to its producer. Do not retain it, its iterator,
+ * or its backing storage. If the data must outlive the call, take a snapshot first.
  *
- * <p>This pattern is useful for objects that wrap temporary resources or provide read-only views
- * of data that should not be retained in memory.</p>
+ * <p>{@code wrap(...)} keeps the original object. Accessors and callbacks observe changes
+ * made by the producer. The consumer must treat the data as read-only, including any array
+ * or deque received by {@code apply} or {@code accept}.</p>
  *
- * <p><b>View and snapshot semantics:</b> {@code wrap(...)} does not copy its argument. Accessors,
- * iterators, and callbacks observe the live backing object, including subsequent producer updates.
- * In contrast, {@code copy()}, {@code box()}, {@code toArray(...)}, {@code toList()}, {@code toSet()},
- * and {@code toCollection(...)} create detached containers. Copies are shallow: referenced
- * elements are not cloned.</p>
+ * <p>{@code copy()}, {@code box()}, {@code toArray(...)}, {@code toList()}, {@code toSet()}
+ * and {@code toCollection(...)} produce detached containers. They copy element references
+ * without cloning the elements. A collection supplier must create a separate, empty
+ * collection. It must never return a view backed by the source.</p>
  *
- * <p><b>Callback contract:</b> A {@code null} collection supplier, or a {@code null} function or
- * consumer passed to {@code apply}/{@code accept}/{@code foreach}, causes
- * {@link IllegalArgumentException} even for empty inputs; a collection supplier that returns
- * {@code null} causes {@link NullPointerException}. Functions passed to {@code apply} may themselves
- * return {@code null}; that result is returned unchanged.</p>
+ * <p>A null function, action or supplier causes {@link IllegalArgumentException} even for
+ * empty inputs. A supplier that returns null causes {@link NullPointerException}. A function
+ * passed to {@code apply} may return null.</p>
  *
- * <p><b>Numeric contract:</b> Numeric {@code sum()} and {@code average()} methods return zero for an
- * empty array, while {@code min()} and {@code max()} reject an empty array. Integral sums returning
- * {@code int} detect overflow. {@code long} sums follow Java integer arithmetic and may wrap.
- * Floating-point aggregation uses the corresponding {@link N} operations; NaN propagates, and
- * infinities and signed zero follow their documented IEEE 754 behavior.</p>
- *
- * <p><b>IMPORTANT - Reused-instance contract:</b> Implementations of this interface (and the
- * array/collection they wrap) are typically <i>reused</i> by the producer across successive
- * elements (for example, the same wrapper instance and its backing array are handed out on every
- * iteration of a stream or loop). Therefore:</p>
- * <ul>
- *   <li>Do <b>NOT</b> store or cache a {@code NoCachingNoUpdating} instance, nor the array,
- *       {@code Deque}, {@code Map.Entry}, or other backing object exposed by it (including the
- *       value returned by {@code values()} or passed to {@code apply(...)} / {@code accept(...)}).
- *       Its contents may change as soon as control returns to the producer.</li>
- *   <li>Do <b>NOT</b> modify the wrapped data; these views are intended to be read-only.</li>
- *   <li>If the data must outlive the current step, take a defensive copy via {@code copy()},
- *       {@code box()}, {@code toArray(...)}, {@code toList()}, {@code toSet()}, or
- *       {@code toCollection(...)} — those return detached arrays or collections that are safe
- *       to retain and modify.</li>
- * </ul>
- *
+ * <p>Numeric arrays return zero for the sum and average of an empty input. The minimum and
+ * maximum require at least one element. Sums returning {@code int} detect overflow. Sums
+ * returning {@code long} may wrap. Floating-point operations follow the corresponding
+ * methods in {@link N}, including their handling of NaN, infinities and signed zero.</p>
  */
 @Beta
 @SequentialOnly
 @Stateful
 public interface NoCachingNoUpdating {
 
-    private static <C> C newCollection(final IntFunction<? extends C> supplier, final int size) throws NullPointerException {
-        return N.requireNonNull(supplier.apply(size), "supplier returned null");
-    }
-
     /**
-     * A wrapper class for arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of an array with utility methods for accessing
-     * and transforming the data. The array itself should never be cached or modified.
+     * A live view of an object array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -296,7 +270,7 @@ public interface NoCachingNoUpdating {
          * @return a new array containing the same element references
          */
         public T[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -350,21 +324,15 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-         * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
+         * @throws NullPointerException if {@code supplier} returns {@code null}, or if the destination rejects a {@code null} element
+         * @throws ClassCastException if an element is incompatible with the destination's type or comparison requirements
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<T>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final T e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -506,7 +474,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped array, formatted as by
-         * {@link N#toString(Object[])}.
+         * {@link N#toString(Object[]) N.toString(Object[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -538,12 +506,9 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A {@link DisposableArray} specialization for {@code Object[]} that enforces the same
-     * no-caching and no-updating semantics; the wrapped array should never be cached or modified.
-     * It adds no behaviour of its own - every instance method is inherited unchanged - and only redeclares the
-     * static factories: {@link DisposableArray#create(Class, int)} is replaced by the length-only
-     * {@link #create(int)} (the inherited form is retained only as a deprecated stub that always throws), and
-     * {@link #wrap(Object[])} hides the inherited generic factory, always returning a {@code DisposableObjArray}.
+     * A {@link DisposableArray} for {@code Object[]} with a length-only {@link #create(int)} factory.
+     * {@link #wrap(Object[])} returns a live {@code DisposableObjArray}. All instance methods are
+     * inherited. Use {@link DisposableArray#create(Class, int)} for other component types.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -635,9 +600,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for boolean arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a boolean array with utility methods for accessing
-     * and transforming the data.
+     * A live view of a boolean array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -766,7 +730,7 @@ public interface NoCachingNoUpdating {
          * @return a new boolean array containing copies of the elements
          */
         public boolean[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -818,21 +782,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Boolean>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final boolean e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -958,7 +915,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped boolean array, formatted as by
-         * {@link N#toString(boolean[])}.
+         * {@link N#toString(boolean[]) N.toString(boolean[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -988,9 +945,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for char arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a char array with utility methods for accessing,
-     * transforming, and performing calculations on the data.
+     * A live view of a char array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1119,7 +1075,7 @@ public interface NoCachingNoUpdating {
          * @return a new char array containing copies of the elements
          */
         public char[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -1172,26 +1128,19 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Character>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final char e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
          * Calculates the sum of all char values in the array.
-         * The char values are treated as their numeric Unicode values.
+         * Each char contributes its unsigned UTF-16 code unit value.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1211,7 +1160,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Calculates the average of all char values in the array.
-         * The char values are treated as their numeric Unicode values.
+         * Each char contributes its unsigned UTF-16 code unit value.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1389,7 +1338,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped char array, formatted as by
-         * {@link N#toString(char[])}.
+         * {@link N#toString(char[]) N.toString(char[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1419,9 +1368,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for byte arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a byte array with utility methods for accessing,
-     * transforming, and performing calculations on the data.
+     * A live view of a byte array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1549,7 +1497,7 @@ public interface NoCachingNoUpdating {
          * @return a new byte array containing copies of the elements
          */
         public byte[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -1602,21 +1550,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Byte>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final byte e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -1813,7 +1754,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped byte array, formatted as by
-         * {@link N#toString(byte[])}.
+         * {@link N#toString(byte[]) N.toString(byte[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1843,9 +1784,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for short arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a short array with utility methods for accessing,
-     * transforming, and performing calculations on the data.
+     * A live view of a short array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1973,7 +1913,7 @@ public interface NoCachingNoUpdating {
          * @return a new short array containing copies of the elements
          */
         public short[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -2026,21 +1966,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Short>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final short e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -2237,7 +2170,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped short array, formatted as by
-         * {@link N#toString(short[])}.
+         * {@link N#toString(short[]) N.toString(short[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2267,9 +2200,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for int arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of an int array with utility methods for accessing,
-     * transforming, and performing calculations on the data.
+     * A live view of an int array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2398,7 +2330,7 @@ public interface NoCachingNoUpdating {
          * @return a new int array containing copies of the elements
          */
         public int[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -2451,21 +2383,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Integer>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final int e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -2662,7 +2587,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped int array, formatted as by
-         * {@link N#toString(int[])}.
+         * {@link N#toString(int[]) N.toString(int[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2692,9 +2617,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for long arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a long array with utility methods for accessing,
-     * transforming, and performing calculations on the data.
+     * A live view of a long array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2822,7 +2746,7 @@ public interface NoCachingNoUpdating {
          * @return a new long array containing copies of the elements
          */
         public long[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -2875,21 +2799,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Long>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final long e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -3086,7 +3003,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped long array, formatted as by
-         * {@link N#toString(long[])}.
+         * {@link N#toString(long[]) N.toString(long[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3116,9 +3033,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for float arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a float array with utility methods for accessing,
-     * transforming, and performing calculations on the data.
+     * A live view of a float array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3246,7 +3162,7 @@ public interface NoCachingNoUpdating {
          * @return a new float array containing copies of the elements
          */
         public float[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -3299,21 +3215,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Float>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final float e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -3509,7 +3418,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped float array, formatted as by
-         * {@link N#toString(float[])}.
+         * {@link N#toString(float[]) N.toString(float[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3539,9 +3448,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for double arrays that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a double array with utility methods for accessing,
-     * transforming, and performing calculations on the data.
+     * A live view of a double array. Read the elements during the current step.
+     * Use {@link #copy()} to keep a separate array when the producer reuses its storage.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3670,7 +3578,7 @@ public interface NoCachingNoUpdating {
          * @return a new double array containing copies of the elements
          */
         public double[] copy() { //NOSONAR
-            return N.clone(a);
+            return a.clone();
         }
 
         /**
@@ -3723,21 +3631,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the array length
          * @return a new collection containing the boxed array elements
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection
          * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<Double>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
-            N.checkArgNotNull(supplier, cs.supplier);
-
-            final C result = newCollection(supplier, length());
-
-            for (final double e : a) {
-                result.add(e);
-            }
-
-            return result;
+            return N.toCollection(a, supplier);
         }
 
         /**
@@ -3933,7 +3834,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped double array, formatted as by
-         * {@link N#toString(double[])}.
+         * {@link N#toString(double[]) N.toString(double[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3963,9 +3864,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for Deque that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a Deque with utility methods for accessing
-     * and transforming the data. The Deque itself should never be cached or modified externally.
+     * A live deque view for the current step. Use {@link #toList()} to keep the elements
+     * in encounter order when the producer reuses the deque.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4123,7 +4023,7 @@ public interface NoCachingNoUpdating {
          *          otherwise a new array of the same runtime type is allocated
          * @return an array containing all elements from the deque
          * @throws NullPointerException if {@code a} is {@code null}
-         * @throws ArrayStoreException if the runtime type of {@code a} is not a supertype of the element type
+         * @throws ArrayStoreException if a deque element cannot be stored in the supplied array type
          */
         public <A> A[] toArray(final A[] a) throws NullPointerException, ArrayStoreException {
             return deque.toArray(a);
@@ -4178,16 +4078,33 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <C> the type of the collection to create
-         * @param supplier a function that creates a new collection instance with the specified capacity
+         * @param supplier creates an independent, empty collection. Custom factories receive the deque size
          * @return a new collection containing all elements from the deque
-         * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-         * @throws NullPointerException if {@code supplier} returns {@code null}.
+         * @throws IllegalArgumentException if {@code supplier} is {@code null} or returns a nonempty collection or the source itself
+         * @throws NullPointerException if {@code supplier} returns {@code null}, or if the destination rejects a {@code null} element
+         * @throws ClassCastException if an element is incompatible with the destination's type or comparison requirements
+         * @throws UnsupportedOperationException if elements are copied and the destination does not support adding them
          */
         public <C extends Collection<T>> C toCollection(final IntFunction<? extends C> supplier) throws IllegalArgumentException, NullPointerException {
             N.checkArgNotNull(supplier, cs.supplier);
 
-            final C result = newCollection(supplier, size());
-            result.addAll(deque);
+            final int size = size();
+
+            if (size > N.SET_COPY_THRESHOLD && N.usesDistinctCapacity(supplier)) {
+                return N.copyWithDistinctCapacity(deque, size, supplier);
+            }
+
+            final C result = N.checkCopyDestination(supplier.apply(size), deque);
+
+            if (N.acceptsCopySource(result)) {
+                result.addAll(deque);
+            } else {
+                // A custom addAll may retain the producer's deque beyond the current step.
+                for (final T e : deque) {
+                    result.add(e);
+                }
+            }
+
             return result;
         }
 
@@ -4312,7 +4229,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns a string representation of the wrapped deque, formatted as by
-         * {@link N#toString(Object)} (typically a list-like {@code [e1, e2, ...]} form).
+         * {@link N#toString(Object) N.toString} (typically a list-like {@code [e1, e2, ...]} form).
          *
          * <p>Each call formats the current deque contents. The returned string is a snapshot and
          * remains unchanged by subsequent updates to the backing deque.</p>
@@ -4346,9 +4263,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for Map.Entry that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a Map.Entry. The entry itself should never
-     * be cached, and {@code setValue()} is not supported.
+     * A live view of a map entry. The producer may change the key or value between steps.
+     * {@link #setValue(Object)} is unsupported. Use {@link #copy()} for a mutable snapshot.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4395,16 +4311,14 @@ public interface NoCachingNoUpdating {
             N.checkArgNotNull(entry, cs.entry);
 
             return new DisposableEntry<>() {
-                private final Map.Entry<K, V> e = entry;
-
                 @Override
                 public K getKey() {
-                    return e.getKey();
+                    return entry.getKey();
                 }
 
                 @Override
                 public V getValue() {
-                    return e.getValue();
+                    return entry.getValue();
                 }
             };
         }
@@ -4462,9 +4376,7 @@ public interface NoCachingNoUpdating {
          */
         @Override
         public int hashCode() {
-            final K key = getKey();
-            final V value = getValue();
-            return (key == null ? 0 : key.hashCode()) ^ (value == null ? 0 : value.hashCode());
+            return Objects.hashCode(getKey()) ^ Objects.hashCode(getValue());
         }
 
         /**
@@ -4600,8 +4512,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for Pair that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a Pair. The pair itself should never be cached.
+     * A live view of a {@link Pair}. Use {@link #copy()} for a mutable snapshot
+     * before the producer reuses this view.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4648,16 +4560,14 @@ public interface NoCachingNoUpdating {
             N.checkArgNotNull(p, cs.p);
 
             return new DisposablePair<>() {
-                private final Pair<L, R> pair = p;
-
                 @Override
                 public L left() {
-                    return pair.left();
+                    return p.left();
                 }
 
                 @Override
                 public R right() {
-                    return pair.right();
+                    return p.right();
                 }
             };
         }
@@ -4775,8 +4685,8 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A wrapper class for Triple that enforces no-caching and no-updating semantics.
-     * This class provides a read-only view of a Triple. The triple itself should never be cached.
+     * A live view of a {@link Triple}. Use {@link #copy()} for a mutable snapshot
+     * before the producer reuses this view.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4826,21 +4736,19 @@ public interface NoCachingNoUpdating {
             N.checkArgNotNull(p, cs.p);
 
             return new DisposableTriple<>() {
-                private final Triple<L, M, R> triple = p;
-
                 @Override
                 public L left() {
-                    return triple.left();
+                    return p.left();
                 }
 
                 @Override
                 public M middle() {
-                    return triple.middle();
+                    return p.middle();
                 }
 
                 @Override
                 public R right() {
-                    return triple.right();
+                    return p.right();
                 }
             };
         }
@@ -4973,24 +4881,17 @@ public interface NoCachingNoUpdating {
     }
 
     /**
-     * A container class that associates a value with a timestamp.
-     * This class is designed for temporal data where the time of creation or modification
-     * is important. Like other NoCachingNoUpdating implementations, instances should not
-     * be cached or updated directly. Use {@link #copy()} to retain a snapshot when a producer
-     * may reuse and update the instance.
+     * A value and a timestamp that a sequential producer can update between callbacks.
+     * Call {@link #copy()} to retain the current value and timestamp.
      *
-     * <p><b>Not to be confused with {@link com.landawn.abacus.util.Timed}</b>, a distinct top-level
-     * class with the same simple name in the same package, the same {@code equals}, {@code hashCode}
-     * and {@code toString}, and the opposite contract: that one is {@code final} and
-     * {@link com.landawn.abacus.annotation.Immutable} (and is the type used by
-     * {@code Stream.WindowHandler.timeWrapper()}), while this nested type has mutable fields and a
-     * {@code protected set(...)} for single-instance reuse by sequential producers. The
-     * {@code windowSplitter} and {@code maxWaitForNextInMillis} callbacks of {@code Stream.window(...)}
-     * are declared over <i>this</i> nested, reusable type.</p>
+     * <p>The window splitter and wait callbacks of {@code Stream.window(...)} receive this
+     * reusable type. {@code Stream.WindowHandler.timeWrapper()} uses the distinct immutable
+     * {@link com.landawn.abacus.util.Timed} type. Instances of the two types are never equal
+     * to each other, even when they contain the same timestamp and value.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Timed<String> timedValue = Timed.of("Hello", System.currentTimeMillis());
+     * var timedValue = NoCachingNoUpdating.Timed.of("Hello", System.currentTimeMillis());
      * String value = timedValue.value();   // "Hello"
      * long time = timedValue.timestamp();  // timestamp is in milliseconds
      * }</pre>
@@ -5024,10 +4925,10 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Timed<String> timed = Timed.of("Hello", 12345L);
-         * Timed.of(null, 0L);      // null value is allowed
-         * Timed.of("value", 0L);   // timestamp is zero
-         * Timed.of("value", -1L);  // timestamp is negative
+         * var timed = NoCachingNoUpdating.Timed.of("Hello", 12345L);
+         * NoCachingNoUpdating.Timed.of(null, 0L);      // null value is allowed
+         * NoCachingNoUpdating.Timed.of("value", 0L);   // timestamp is zero
+         * NoCachingNoUpdating.Timed.of("value", -1L);  // timestamp is negative
          * }</pre>
          *
          * @param <T> the type of the value
@@ -5041,7 +4942,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Updates the value and timestamp of this instance.
-         * This method is protected to prevent external modification.
+         * Sequential producers use this method to reuse the same instance between callbacks.
          *
          * @param value the value to set
          * @param timeInMillis the timestamp in milliseconds to set
@@ -5056,10 +4957,9 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Timed<String> timed = Timed.of("Hello", 12345L);
-         * timed.value();               // returns "Hello"
-         * Timed.of(null, 0L).value();  // returns null
-         * Timed.of("x", 1L).value();   // returns "x"
+         * var timed = NoCachingNoUpdating.Timed.of("Hello", 12345L);
+         * timed.value();                                   // returns "Hello"
+         * NoCachingNoUpdating.Timed.of(null, 0L).value();  // returns null
          * }</pre>
          *
          * @return the wrapped value
@@ -5073,10 +4973,9 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Timed<String> timed = Timed.of("Hello", 12345L);
-         * timed.timestamp();                   // returns 12345L
-         * Timed.of("value", 0L).timestamp();   // returns 0L
-         * Timed.of("value", -1L).timestamp();  // returns -1L
+         * var timed = NoCachingNoUpdating.Timed.of("Hello", 12345L);
+         * timed.timestamp();                                       // returns 12345L
+         * NoCachingNoUpdating.Timed.of("value", -1L).timestamp();  // returns -1L
          * }</pre>
          *
          * @return the timestamp in milliseconds
@@ -5095,6 +4994,13 @@ public interface NoCachingNoUpdating {
          * immutable snapshot outside the {@code NoCachingNoUpdating} hierarchy can construct
          * {@link com.landawn.abacus.util.Timed#of(Object, long)} instead.</p>
          *
+         * <pre>{@code
+         * var current = NoCachingNoUpdating.Timed.of("Hello", 12345L);
+         * var snapshot = current.copy();
+         * snapshot.equals(current);                    // true
+         * boolean sameInstance = snapshot == current;  // false
+         * }</pre>
+         *
          * @return a new {@code Timed} containing the current value reference and timestamp
          */
         public Timed<T> copy() {
@@ -5103,16 +5009,15 @@ public interface NoCachingNoUpdating {
 
         /**
          * Returns the hash code of this Timed instance.
-         * The hash code is computed from both the timestamp and {@link N#hashCode(Object)} of
+         * The hash code is computed from both the timestamp and {@link N#hashCode(Object) N.hashCode(Object)} of
          * the value ({@link java.util.Objects#hashCode(Object)}), so array values use identity-based
          * hashing consistently with {@link #equals(Object)}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Timed<String> t1 = Timed.of("value", 12345L);
-         * Timed<String> t2 = Timed.of("value", 12345L);
-         * boolean sameHashCode = t1.hashCode() == t2.hashCode();  // returns true
-         * Timed.of(null, 0L).hashCode();                          // returns valid hash code
+         * var t1 = NoCachingNoUpdating.Timed.of("value", 12345L);
+         * var t2 = t1.copy();
+         * boolean sameHashCode = t1.hashCode() == t2.hashCode();  // true
          * }</pre>
          *
          * <p><b>Do not use a {@code Timed} handed out by a producer as a {@link java.util.HashMap}
@@ -5124,25 +5029,23 @@ public interface NoCachingNoUpdating {
          */
         @Override
         public int hashCode() {
-            int result = Long.hashCode(timeInMillis);
-            result = 31 * result + N.hashCode(value);
-            return result;
+            return 31 * Long.hashCode(timeInMillis) + N.hashCode(value);
         }
 
         /**
          * Compares this Timed instance with another object for equality.
          * Two Timed instances are equal if they have the same timestamp and their values are
-         * equal according to {@link N#equals(Object, Object)} ({@link java.util.Objects#equals}).
+         * equal according to {@link N#equals(Object, Object) N.equals(Object, Object)} ({@link java.util.Objects#equals}).
          * Array values therefore use identity semantics.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Timed<String> t1 = Timed.of("value", 12345L);
-         * Timed<String> t2 = Timed.of("value", 12345L);
-         * t1.equals(t2);                         // returns true
-         * t1.equals(Timed.of("other", 12345L));  // returns false
-         * t1.equals(null);                       // returns false
-         * t1.equals("not a Timed");              // returns false
+         * var t1 = NoCachingNoUpdating.Timed.of("value", 12345L);
+         * var t2 = NoCachingNoUpdating.Timed.of("value", 12345L);
+         * t1.equals(t2);                                                 // returns true
+         * t1.equals(NoCachingNoUpdating.Timed.of("other", 12345L));      // returns false
+         * t1.equals(com.landawn.abacus.util.Timed.of("value", 12345L));  // returns false
+         * t1.equals(null);                                               // returns false
          * }</pre>
          *
          * <p>Equality is computed from the current, mutable field values, so an instance that a
@@ -5170,10 +5073,9 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Timed<String> timed = Timed.of("Hello", 12345L);
-         * timed.toString();               // returns "12345: Hello"
-         * Timed.of(null, 0L).toString();  // returns "0: null"
-         * Timed.of("x", 1L).toString();   // returns "1: x"
+         * var timed = NoCachingNoUpdating.Timed.of("Hello", 12345L);
+         * timed.toString();                                   // returns "12345: Hello"
+         * NoCachingNoUpdating.Timed.of(null, 0L).toString();  // returns "0: null"
          * }</pre>
          *
          * @return a string representation

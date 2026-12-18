@@ -7,12 +7,72 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
 public class ByteListToTest extends ByteListTestSupport {
+
+    @Test
+    void compactByteConversionsCoverSignedValuesAndPreserveCustomCalls() {
+        for (final int length : new int[] { 32, 33, 64, 65, 255, 256, 257, 8_193 }) {
+            final byte[] values = new byte[length + 2];
+            final List<Byte> expected = new ArrayList<>();
+            final Multiset<Byte> counts = new Multiset<>();
+
+            for (int i = 0; i < length; i++) {
+                // An odd stride visits all 256 bit positions, including those for negative bytes.
+                final byte value = (byte) (Byte.MIN_VALUE + i * 67);
+                values[i + 1] = value;
+                expected.add(value);
+                counts.add(value);
+            }
+
+            final int end = length + 1;
+            final Set<Byte> distinct = new LinkedHashSet<>(expected);
+            final ByteList source = ByteList.of(values, end);
+            assertEquals(distinct, source.toSet(1, end));
+            assertEquals(List.copyOf(distinct), List.copyOf(N.toCollection(values, 1, end, IntFunctions.ofLinkedHashSet())));
+            assertEquals(counts, source.toMultiset(1, end));
+            assertEquals(counts, N.toCollection(values, 1, end, IntFunctions.ofMultiset()));
+            assertEquals(expected, source.toCollection(1, end, capacity -> {
+                assertEquals(length, capacity);
+                return new ArrayList<>();
+            }));
+
+            final ByteList copy = source.copy(1, end);
+            assertEquals(length > 256, copy.containsDuplicates());
+            assertEquals(length > 256, copy.removeDuplicates());
+            assertEquals(List.copyOf(distinct), copy.boxed());
+            assertEquals(copy, source.distinct(1, end));
+            assertTrue(copy.containsAll(source.copy(1, end)));
+            assertTrue(source.copy(1, end).containsAll(copy));
+            assertArrayEquals(new byte[0], N.removeAll(copy.toArray(), source.copy(1, end).toArray()));
+        }
+    }
+
+    @Test
+    void lowerMedianHandlesSortedAndUnsortedSubrangesWithoutChangingSharedStorage() {
+        for (final int length : new int[] { 63, 64, 65, 256, 4_096 }) {
+            final byte[] data = new byte[length + 3];
+            for (int i = 1; i <= length; i++) {
+                data[i] = (byte) (Byte.MAX_VALUE - 31 * i);
+            }
+            final ByteList source = ByteList.of(data, length + 1);
+            final byte[] sorted = java.util.Arrays.copyOfRange(data, 1, length + 1);
+            java.util.Arrays.sort(sorted);
+            final byte expected = sorted[(length - 1) / 2];
+
+            final byte[] before = data.clone();
+            assertEquals(expected, source.lowerMedian(1, length + 1).getAsByte());
+            assertArrayEquals(before, data);
+
+            System.arraycopy(sorted, 0, data, 1, length);
+            assertEquals(expected, source.lowerMedian(1, length + 1).getAsByte());
+        }
+    }
 
     @Test
     public void testArray() {

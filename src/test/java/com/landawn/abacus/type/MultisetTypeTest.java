@@ -9,6 +9,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
 
@@ -19,6 +20,29 @@ public class MultisetTypeTest extends TestBase {
     @BeforeEach
     public void setUp() {
         multisetType = (MultisetType<String>) createType("Multiset<String>");
+    }
+
+    @Test
+    void countsUseTheNamedElementHandlerForKeys() {
+        final Type<Multiset<byte[]>> type = Type.of("Multiset<Base64Encoded>");
+        final Multiset<byte[]> source = N.newMultiset();
+        source.add(new byte[] { 1, 2 }, 2);
+        final String text = type.stringOf(source);
+        assertEquals("{\"AQI=\": 2}", text);
+        final var entry = type.valueOf(text).entrySet().iterator().next();
+        Assertions.assertArrayEquals(new byte[] { 1, 2 }, entry.element());
+        assertEquals(2, entry.count());
+    }
+
+    @Test
+    public void testCyclicMultisetFailsWithoutHashingItsOwnContents() {
+        final Multiset<Object> values = N.newMultiset();
+        final Type<Multiset<Object>> type = Type.of("Multiset<Object>");
+        values.add(values);
+        Assertions.assertThrows(ParsingException.class, () -> type.stringOf(values));
+        values.clear();
+        values.add("only", Integer.MAX_VALUE);
+        assertEquals("{\"only\": 2147483647}", type.stringOf(values));
     }
 
     @Test

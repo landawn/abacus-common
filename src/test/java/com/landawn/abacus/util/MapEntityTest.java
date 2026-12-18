@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -18,6 +19,71 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class MapEntityTest extends TestBase {
+
+    @Test
+    public void directSelfReferenceIsPrintableAndThePropertiesMapKeepsItsOwnMarker() {
+        final MapEntity entity = new MapEntity("User");
+        entity.set("parent", entity);
+        assertEquals("{parent=(this MapEntity)}", entity.toString());
+        entity.set("parent", entity.props());
+        assertEquals("{parent=(this Map)}", entity.toString());
+        entity.set("parent", null).set("name", "Ada");
+        assertEquals(entity.props().toString(), entity.toString());
+    }
+
+    @Test
+    public void removeAllDoesNotExpandRepeatedNames() {
+        final MapEntity entity = new MapEntity("User").set("id", 1).set("name", "Ada");
+        final var names = Collections.nCopies(Integer.MAX_VALUE, "User.id");
+        entity.removeAll(names);
+        assertEquals(Map.of("name", "Ada"), entity.props());
+
+        entity.set("id", 2);
+        entity.removeAll(ImmutableCollection.wrap(names));
+        assertEquals(Map.of("name", "Ada"), entity.props());
+        entity.removeAll(Collections.nCopies(0, null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> entity.removeAll(Collections.nCopies(Integer.MAX_VALUE, null)));
+        assertEquals(Map.of("name", "Ada"), entity.props());
+    }
+
+    @Test
+    public void removeAllChecksTheOriginalMultisetSizeBeforeRemovingAnyName() {
+        final MapEntity entity = new MapEntity("User").set("id", 1);
+        final Multiset<String> names = new Multiset<>();
+        names.add("id", Integer.MAX_VALUE);
+        names.add("name");
+
+        Assertions.assertThrows(IllegalStateException.class, () -> entity.removeAll(ImmutableCollection.wrap(names)));
+        assertTrue(entity.containsKey("id"));
+    }
+
+    @Test
+    public void removeAllHandlesLargeMultiplicitiesAndPreservesRemovalOrder() {
+        final MapEntity entity = new MapEntity("User").set("id", 1).set("name", "John");
+        final Multiset<String> names = new Multiset<>(java.util.LinkedHashMap.class);
+        names.setCount("User.id", 1_000_000);
+        names.add(null);
+        names.add("name");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> entity.removeAll(names));
+        assertFalse(entity.containsKey("id"));
+        assertEquals("John", entity.get("name"));
+    }
+
+    @Test
+    public void bulkSetReadsLiveViewsBeforeWritingAndRejectsInvalidNamesAtomically() {
+        final MapEntity entity = new MapEntity("User");
+        entity.props().put("User.id", 1);
+        entity.props().put("User.name", "John");
+        entity.set(java.util.Collections.unmodifiableMap(entity.props()));
+        assertEquals(Integer.valueOf(1), entity.get("id"));
+        assertEquals("John", entity.get("name"));
+
+        final Map<String, Object> updates = new java.util.LinkedHashMap<>();
+        updates.put("User.id", 2);
+        updates.put(null, "bad name");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> entity.set(updates));
+        assertEquals(Integer.valueOf(1), entity.get("id"));
+    }
 
     @Test
     public void testConstructorWithName() {

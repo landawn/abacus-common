@@ -145,12 +145,6 @@ public class AtomicLongType extends AbstractAtomicType<AtomicLong> {
      * Converts an {@link java.util.concurrent.atomic.AtomicLong} to its decimal string representation.
      * The contained {@code long} value is obtained via {@link java.util.concurrent.atomic.AtomicLong#get()}.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code AtomicLong} to convert; may be {@code null}
      * @return the decimal string representation of the contained value,
      *         or {@code null} if {@code x} is {@code null}
@@ -170,10 +164,6 @@ public class AtomicLongType extends AbstractAtomicType<AtomicLong> {
      * ignored, and only ASCII digits are accepted. This is a different grammar from {@link Long#parseLong(String)}:
      * non-ASCII Unicode digits such as Arabic-Indic digits are rejected where {@code parseLong} accepts them, and
      * {@code "0x10"}/{@code "#10"}/{@code "1L"} are accepted where {@code parseLong} rejects them.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the integer string to parse; may be {@code null} or empty
      * @return a new {@code AtomicLong} containing the parsed value,
@@ -200,35 +190,44 @@ public class AtomicLongType extends AbstractAtomicType<AtomicLong> {
     }
 
     /**
+     * Parses a slice with the grammar and empty-value policy of {@link #valueOf(String)}.
+     *
+     * @throws NumberFormatException if the nonempty slice is malformed
+     * @throws ArithmeticException if the integer is outside the target range
+     */
+    @Override
+    public AtomicLong valueOf(final char[] cbuf, final int offset, final int length)
+            throws IndexOutOfBoundsException, NumberFormatException, ArithmeticException {
+        final long value = getClass() == AtomicLongType.class ? plainInteger(cbuf, offset, length) : Long.MIN_VALUE;
+        return value != Long.MIN_VALUE ? new AtomicLong(value) : super.valueOf(cbuf, offset, length);
+    }
+
+    /**
      * Converts an object to a new {@link AtomicLong}.
+     *
+     * <p>Nested Abacus and JDK optionals, {@code Nullable} and {@code Holder} are unwrapped
+     * before conversion. An empty wrapper or a held {@code null} is treated as {@code null}.</p>
      *
      * @param obj the object to convert; may be {@code null}
      * @return a new {@code AtomicLong} containing the converted value, or {@code null} if {@code obj} is {@code null}
      *         or converts to an empty string
      * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
-     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code long} range
+     * @throws ArithmeticException if a date/time epoch-millisecond value or integer token is outside the {@code long} range
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public AtomicLong valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
-        if (obj == null) {
-            return null;
-        } else if (obj instanceof AtomicLong al) {
-            return new AtomicLong(al.get());
-        }
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        final Object val = Utils.unwrapValue(obj);
-
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return null;
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof AtomicLong al) {
             return new AtomicLong(al.get());
         }
 
-        final Long converted = Utils.tryConvertToLong(unwrapped);
+        final Long converted = AbstractLongType.tryConvertToLong(unwrapped);
 
         if (converted != null) {
             return new AtomicLong(converted);
@@ -243,33 +242,18 @@ public class AtomicLongType extends AbstractAtomicType<AtomicLong> {
      * Appends an {@link java.util.concurrent.atomic.AtomicLong} value to an {@link Appendable}.
      * Appends {@code "null"} if {@code x} is {@code null}; otherwise appends the decimal string of
      * the contained long value (equivalent to {@link java.util.concurrent.atomic.AtomicLong#toString()}).
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and honors {@code writeLongAsString} when a non-zero string quotation is configured.
      *
      * @param appendable the target {@code Appendable}
      * @param x the {@code AtomicLong} value to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if appending the current numeric value or null literal to {@code appendable} fails
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final AtomicLong x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else if (appendable instanceof StringBuilder sb) {
-            sb.append(x.get());
         } else {
-            appendable.append(N.stringOf(x.get()));
+            AbstractLongType.appendLong(appendable, x.get());
         }
     }
 
@@ -280,13 +264,6 @@ public class AtomicLongType extends AbstractAtomicType<AtomicLong> {
      * contained long value via the writer's optimized {@code write(long)} method. When
      * {@code config.isWriteLongAsString()} is set with a non-zero {@code stringQuotation}, the value is wrapped
      * in that quotation character.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code AtomicLong} value to write; may be {@code null}
@@ -298,20 +275,6 @@ public class AtomicLongType extends AbstractAtomicType<AtomicLong> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final AtomicLong x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null && !(config != null && config.isWriteNullNumberAsZero())) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final long value = x == null ? 0L : x.get();
-
-            if (config != null && config.isWriteLongAsString() && config.getStringQuotation() != 0) {
-                final char ch = config.getStringQuotation();
-
-                writer.write(ch);
-                writer.write(value);
-                writer.write(ch);
-            } else {
-                writer.write(value);
-            }
-        }
+        AbstractLongType.writeLong(writer, x == null, x == null ? 0L : x.get(), config);
     }
 }

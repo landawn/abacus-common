@@ -2,14 +2,18 @@ package com.landawn.abacus.util.stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -24,6 +28,7 @@ import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.LongIterator;
+import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.ShortIterator;
 
 /**
@@ -420,14 +425,186 @@ public class Review20261128FlatmapCloseAndCountMapTest extends TestBase {
     }
 
     @Test
+    public void testMultisetBatchesPreserveCountsAndHashIterationOrder() {
+        for (final int n : new int[] { 4096, 4097, 16384, 16385, 70_000 }) {
+            final char[] chars = new char[n];
+            final short[] shorts = new short[n];
+            final Multiset<Character> arrayChars = new Multiset<>(64);
+            final Multiset<Short> arrayShorts = new Multiset<>(64);
+            final Multiset<Character> iteratorChars = new Multiset<>();
+            final Multiset<Short> iteratorShorts = new Multiset<>();
+
+            for (int i = 0; i < n; i++) {
+                // The first keys collide in a narrow hash table. Then visit all 65,536 bit patterns.
+                final char key = (char) (i < 4096 ? (i & 255) << 8 : (i - 4096) * 131);
+                chars[i] = key;
+                shorts[i] = (short) key;
+                arrayChars.add(key);
+                arrayShorts.add((short) key);
+                iteratorChars.add(key);
+                iteratorShorts.add((short) key);
+            }
+
+            checkMultisetOrder(arrayChars, CharStream.of(chars).toMultiset());
+            checkMultisetOrder(arrayShorts, ShortStream.of(shorts).toMultiset());
+            checkMultisetOrder(iteratorChars, CharStream.of(CharIterator.of(chars)).toMultiset());
+            checkMultisetOrder(iteratorShorts, ShortStream.of(ShortIterator.of(shorts)).toMultiset());
+        }
+    }
+
+    private static <T> void checkMultisetOrder(final Multiset<T> expected, final Multiset<T> actual) {
+        assertEquals(expected, actual);
+        assertEquals(new ArrayList<>(expected.elementSet()), new ArrayList<>(actual.elementSet()));
+    }
+
+    @Test
+    public void testIteratorMultisetBatchesRejectOverflowWithoutWrapping() {
+        final StreamBase.MultisetCounts16 counts = new StreamBase.MultisetCounts16();
+        counts.seed(Character.MAX_VALUE, Integer.MAX_VALUE - 1);
+        assertTrue(counts.tryIncrement(Character.MAX_VALUE));
+        assertFalse(counts.tryIncrement(Character.MAX_VALUE));
+        assertTrue(counts.tryIncrement((char) 0));
+
+        final Multiset<Short> result = new Multiset<>();
+        counts.copyShortsTo(result);
+        assertEquals(Integer.MAX_VALUE, result.getCount((short) -1));
+        assertEquals(1, result.getCount((short) 0));
+    }
+
+    @Test
+    public void testShortAndCharTablesGrowOnlyWhenNeeded() {
+        final List<Object> keys = new ArrayList<>();
+        for (int high = 0; high < 256; high++) {
+            keys.add((short) (high << 8));
+            keys.add((char) (high << 8));
+        }
+
+        for (final Class<?> type : List.of(Short.class, Character.class)) {
+            final StreamBase.Counts16 counts = StreamBase.Counts16.of(keys, type, false);
+            assertEquals(256, counts.total);
+            for (int high = 0; high < 256; high++) {
+                assertTrue(counts.pages[high].length < 256);
+                assertFalse(StreamBase.Counts16.removeOne(counts.pages, (high << 8) | 255));
+                assertTrue(StreamBase.Counts16.removeOne(counts.pages, high << 8));
+            }
+        }
+
+        // Signed short and unsigned char use the same high byte, but a collection can hold both types.
+        final List<Object> mixed = Arrays.asList((short) -256, (char) 0xff00, null, (short) -1, (char) 0xffff, "ignored");
+        assertEquals(List.of((short) -1, (short) -256), ShortStream.of((short) -1, (short) -2, (short) -256).intersection(mixed).boxed().toList());
+        assertEquals(List.of((char) 0xfffe), CharStream.of((char) 0xffff, (char) 0xfffe, (char) 0xff00).difference(mixed).boxed().toList());
+    }
+
+    @Test
+    public void testSparsePagesRetainBulkCountsAndUnmatchedNulls() {
+        final Multiset<Short> shorts = new Multiset<>(LinkedHashMap.class);
+        shorts.add((short) -256, 3);
+        shorts.add((short) -1, 2);
+        shorts.add(null, 1);
+        assertEquals(List.of((short) -256, (short) -256, (short) -1, (short) 0),
+                ShortStream.of((short) -1, (short) -256).symmetricDifference(shorts).boxed().toList());
+
+        final Multiset<Character> chars = new Multiset<>(LinkedHashMap.class);
+        chars.add((char) 0xff00, 3);
+        chars.add((char) 0xffff, 2);
+        chars.add(null, 1);
+        assertEquals(List.of((char) 0xff00, (char) 0xff00, (char) 0xffff, (char) 0),
+                CharStream.of((char) 0xffff, (char) 0xff00).symmetricDifference(chars).boxed().toList());
+    }
+
+    @Test
+    public void testCountsAreReleasedWhenOnlyUnmatchedNullsRemain() throws IllegalAccessException {
+        try (var stream = CharStream.of('a', 'b').symmetricDifference(Arrays.asList('a', null))) {
+            final var iterator = stream.iteratorEx();
+            assertEquals('b', iterator.nextChar());
+            assertNull(fieldValue(iterator, "remainingCounts"));
+            assertEquals(0, iterator.nextChar());
+        }
+        try (var stream = ByteStream.of((byte) 1, (byte) 2).symmetricDifference(Arrays.asList((byte) 1, null))) {
+            final var iterator = stream.iteratorEx();
+            assertEquals(2, iterator.nextByte());
+            assertNull(fieldValue(iterator, "remainingCounts"));
+            assertEquals(0, iterator.nextByte());
+        }
+        try (var stream = IntStream.empty().symmetricDifference(Arrays.asList(1, null))) {
+            final var iterator = stream.iteratorEx();
+            assertEquals(1, iterator.nextInt());
+            assertNull(fieldValue(iterator, "remainingCounts"));
+            assertEquals(0, iterator.nextInt());
+        }
+    }
+
+    @Test
+    public void testPrimitiveTablesUseTheWholeExpectedCapacityBeforeGrowing() throws IllegalAccessException {
+        for (final int capacity : new int[] { 16, 32, 64, 128, 256 }) {
+            final int expected = capacity * 3 / 4;
+            final StreamBase.IntDistinctSet ints = new StreamBase.IntDistinctSet(expected);
+            final StreamBase.LongDistinctSet longs = new StreamBase.LongDistinctSet(expected);
+            final AbstractIntStream.IntCountMap intCounts = new AbstractIntStream.IntCountMap(expected);
+            final AbstractLongStream.LongCountMap longCounts = new AbstractLongStream.LongCountMap(expected);
+
+            // Zero has a dedicated slot and does not occupy any position in the table.
+            for (int key = 0; key <= expected; key++) {
+                assertTrue(ints.add(key));
+                assertTrue(longs.add(key));
+                intCounts.add(key, 2);
+                longCounts.add(key, 2);
+            }
+
+            assertEquals(capacity, ((int[]) fieldValue(ints, "table")).length);
+            assertEquals(capacity, ((long[]) fieldValue(longs, "table")).length);
+            assertEquals(capacity, ((int[]) fieldValue(intCounts, "keys")).length);
+            assertEquals(capacity, ((long[]) fieldValue(longCounts, "keys")).length);
+
+            assertTrue(ints.add(expected + 1));
+            assertTrue(longs.add(expected + 1));
+            intCounts.add(expected + 1, 2);
+            longCounts.add(expected + 1, 2);
+            for (int key = 0; key <= expected + 1; key++) {
+                assertFalse(ints.add(key));
+                assertFalse(longs.add(key));
+                assertEquals(2, intCounts.removeUpTo(key, 3));
+                assertEquals(2, longCounts.removeUpTo(key, 3));
+            }
+        }
+    }
+
+    @Test
+    public void testBulkCountsPreserveSignedZerosAndCanonicalNaNs() {
+        final Multiset<Float> floats = new Multiset<>(LinkedHashMap.class);
+        floats.add(0f, 3);
+        floats.add(-0f, 1);
+        floats.add(Float.NaN, 2);
+        assertEquals(List.of(0f, 0f, Float.NaN), FloatStream.of(0f, -0f, Float.intBitsToFloat(0xffc00001)).symmetricDifference(floats).boxed().toList());
+
+        final Multiset<Double> doubles = new Multiset<>(LinkedHashMap.class);
+        doubles.add(0d, 3);
+        doubles.add(-0d, 1);
+        doubles.add(Double.NaN, 2);
+        assertEquals(List.of(0d, 0d, Double.NaN),
+                DoubleStream.of(0d, -0d, Double.longBitsToDouble(0xfff8000000000001L)).symmetricDifference(doubles).boxed().toList());
+    }
+
+    @Test
+    public void testBulkCountsAccumulateBeyondOneMultisetEntry() {
+        // The map distinguishes the NaN instances. The stream combines their frequencies by value.
+        final Multiset<Double> doubles = new Multiset<>(IdentityHashMap.class);
+        doubles.add(Double.longBitsToDouble(0x7ff8000000000001L), Integer.MAX_VALUE);
+        doubles.add(Double.longBitsToDouble(0xfff8000000000001L), Integer.MAX_VALUE);
+        assertEquals(List.of(Double.NaN, Double.NaN, Double.NaN), DoubleStream.of(Double.NaN).symmetricDifference(doubles).limit(3).boxed().toList());
+    }
+
+    @Test
     public void testIntStreamCountMapFallbackMatchesReference() {
         final List<List<Integer>> src = sources(collidingIntKeys(false));
         final List<Integer> a = src.get(0);
         final List<Integer> b = src.get(1);
         final int[] arr = a.stream().mapToInt(Integer::intValue).toArray();
 
+        final List<Integer> symmetric = IntStream.of(arr).symmetricDifference(b).boxed().toList();
         assertMatchesReference("IntStream", a, b, IntStream.of(arr).intersection(b).boxed().toList(), IntStream.of(arr).difference(b).boxed().toList(),
-                IntStream.of(arr).symmetricDifference(b).boxed().toList());
+                symmetric);
+        assertEquals(counts(symmetric), counts(IntStream.of(arr).symmetricDifference(Multiset.create(b)).boxed().toList()));
     }
 
     @Test
@@ -437,8 +614,10 @@ public class Review20261128FlatmapCloseAndCountMapTest extends TestBase {
         final List<Long> b = src.get(1);
         final long[] arr = a.stream().mapToLong(Long::longValue).toArray();
 
+        final List<Long> symmetric = LongStream.of(arr).symmetricDifference(b).boxed().toList();
         assertMatchesReference("LongStream", a, b, LongStream.of(arr).intersection(b).boxed().toList(), LongStream.of(arr).difference(b).boxed().toList(),
-                LongStream.of(arr).symmetricDifference(b).boxed().toList());
+                symmetric);
+        assertEquals(counts(symmetric), counts(LongStream.of(arr).symmetricDifference(Multiset.create(b)).boxed().toList()));
     }
 
     @Test
@@ -458,8 +637,10 @@ public class Review20261128FlatmapCloseAndCountMapTest extends TestBase {
             arr[i] = a.get(i);
         }
 
+        final List<Float> symmetric = FloatStream.of(arr).symmetricDifference(b).boxed().toList();
         assertMatchesReference("FloatStream", a, b, FloatStream.of(arr).intersection(b).boxed().toList(), FloatStream.of(arr).difference(b).boxed().toList(),
-                FloatStream.of(arr).symmetricDifference(b).boxed().toList());
+                symmetric);
+        assertEquals(counts(symmetric), counts(FloatStream.of(arr).symmetricDifference(Multiset.create(b)).boxed().toList()));
     }
 
     @Test
@@ -475,8 +656,10 @@ public class Review20261128FlatmapCloseAndCountMapTest extends TestBase {
         final List<Double> b = src.get(1);
         final double[] arr = a.stream().mapToDouble(Double::doubleValue).toArray();
 
+        final List<Double> symmetric = DoubleStream.of(arr).symmetricDifference(b).boxed().toList();
         assertMatchesReference("DoubleStream", a, b, DoubleStream.of(arr).intersection(b).boxed().toList(), DoubleStream.of(arr).difference(b).boxed().toList(),
-                DoubleStream.of(arr).symmetricDifference(b).boxed().toList());
+                symmetric);
+        assertEquals(counts(symmetric), counts(DoubleStream.of(arr).symmetricDifference(Multiset.create(b)).boxed().toList()));
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -574,7 +757,10 @@ public class Review20261128FlatmapCloseAndCountMapTest extends TestBase {
                         return f.get(obj);
                     }
 
-                    queue.add(f.get(obj));
+                    final Object child = f.get(obj);
+                    if (child != null) {
+                        queue.add(child);
+                    }
                 }
             }
         }

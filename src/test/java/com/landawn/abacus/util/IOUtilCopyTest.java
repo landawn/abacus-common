@@ -336,6 +336,25 @@ public class IOUtilCopyTest extends IOUtilTestSupport {
     }
 
     @Test
+    public void filterReplacingAnEntryWithASymbolicLinkCopiesTheLinkItself() throws Exception {
+        final Path source = Files.createDirectory(tempFolder.resolve("input"));
+        final Path child = Files.createFile(source.resolve("child"));
+        final Path other = Files.createDirectory(tempFolder.resolve("other"));
+        Files.writeString(other.resolve("outside"), "outside");
+
+        final File copied = IOUtil.copyToDirectory(source.toFile(), tempFolder.resolve("output").toFile(), false, (parent, entry) -> {
+            assertEquals(child, entry.toPath());
+            Files.delete(child);
+            assumeTrue(trySymlink(child, other), SYMLINK_UNSUPPORTED);
+            return true;
+        });
+
+        final Path link = copied.toPath().resolve("child");
+        assertTrue(Files.isSymbolicLink(link));
+        assertEquals(other, Files.readSymbolicLink(link));
+    }
+
+    @Test
     public void testCopyToDirectory_nullFilterLeavesNoNewDirectoryBehind() throws Exception {
         final File src = new File(tempFolder.toFile(), "filter-src.txt");
         Files.write(src.toPath(), "x".getBytes(UTF_8));

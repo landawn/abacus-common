@@ -5,13 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
-import com.landawn.abacus.util.function.CharFunction;
 import com.landawn.abacus.util.u.OptionalChar;
+import com.landawn.abacus.util.function.CharFunction;
 
 /** CharStream mapping contracts. */
 public class CharStreamMappingTest extends CharStreamTestSupport {

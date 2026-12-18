@@ -21,8 +21,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.LocalTime;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -37,11 +36,12 @@ import com.landawn.abacus.util.N;
 
 /**
  * Type handler for {@link java.time.ZonedDateTime} instances.
- * <p>
- * This class provides conversion between ZonedDateTime objects and their string representations,
- * supporting ISO 8601 formats and epoch milliseconds. It handles database operations by converting
- * ZonedDateTime to/from JDBC Timestamp using the default system timezone.
- * </p>
+ * Supports ISO 8601 text and epoch milliseconds. JDBC writes store the instant as a
+ * {@link Timestamp}, which discards the region ID.
+ *
+ * <p>Epoch milliseconds and JDBC timestamps use the system default zone captured when
+ * {@link AbstractTemporalType} was initialized. {@link Instant} inputs use UTC, and
+ * {@link java.util.Calendar} inputs supply their own zone when available.</p>
  *
  * <p><b>Supported Input Formats:</b></p>
  * <ul>
@@ -130,9 +130,8 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * String str = type.stringOf(zdt);   // e.g. "2023-10-15T10:30:45+02:00[Europe/Paris]"
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed by {@link #valueOf(String)}.
-     * It preserves the local date-time, offset, instant, and region {@link java.time.ZoneId}, so the parsed value
-     * remains subject to the same regional time-zone rules.</p>
+     * <p>The text includes the local date-time, offset and any region ID. When zone rules
+     * are unchanged, {@link #valueOf(String)} restores the same local time and instant.</p>
      *
      * @param x the ZonedDateTime instance to convert to string
      * @return the ISO 8601 string representation, or {@code null} if the input is null
@@ -153,7 +152,7 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      *   <li>{@link ZonedDateTime} - returned unchanged</li>
      *   <li>{@link OffsetDateTime} - converted via {@link OffsetDateTime#toZonedDateTime()}</li>
      *   <li>{@link Instant} - converted via {@link ZonedDateTime#ofInstant(Instant, java.time.ZoneId)} with {@link ZoneOffset#UTC}</li>
-     *   <li>{@link Number} or {@link java.util.Date} - interpreted as epoch milliseconds in the default zone</li>
+     *   <li>{@link Number} or {@link java.util.Date} supplies epoch milliseconds in the default zone. Fractions truncate toward zero.</li>
      *   <li>{@link java.util.Calendar} - interpreted as epoch milliseconds in the calendar's own
      *       {@linkplain java.util.Calendar#getTimeZone() time zone} (the default zone if it has none), so the zone the
      *       caller supplied survives the conversion</li>
@@ -172,7 +171,8 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * @param obj the object to convert to ZonedDateTime
      * @return a ZonedDateTime instance, or {@code null} if the input is {@code null} or converts to an empty or
      *         literal {@code "null"} (case-insensitive) string
-     * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
+     * @throws IllegalArgumentException if the number is non-finite or outside the {@code long} range,
+     *         or the input is a non-lenient calendar containing invalid field values.
      * @throws java.time.DateTimeException if the input is a {@code Calendar} whose {@code TimeZone} has an unrepresentable zone ID,
      *         or a temporal value outside the {@code ZonedDateTime} range.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid
@@ -192,9 +192,9 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
             return offsetDateTime.toZonedDateTime();
         } else if (obj instanceof Instant instant) {
             return ZonedDateTime.ofInstant(instant, ZoneOffset.UTC);
-        } else if (obj instanceof Number) {
-            return ZonedDateTime.ofInstant(Instant.ofEpochMilli(((Number) obj).longValue()), DEFAULT_ZONE_ID);
-        } else if (obj instanceof java.sql.Timestamp timestamp) {
+        } else if (obj instanceof Number num) {
+            return ZonedDateTime.ofInstant(Instant.ofEpochMilli(epochMillis(num)), DEFAULT_ZONE_ID);
+        } else if (obj instanceof Timestamp timestamp) {
             return ZonedDateTime.ofInstant(timestamp.toInstant(), DEFAULT_ZONE_ID);
         } else if (obj instanceof java.util.Date date) {
             return ZonedDateTime.ofInstant(Instant.ofEpochMilli(date.getTime()), DEFAULT_ZONE_ID);
@@ -217,9 +217,9 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * <ul>
      *   <li>{@code null}, empty string, or the literal "null" returns {@code null}</li>
      *   <li>{@code "sysTime"} or {@code "SYS_TIME"} (case-insensitive) returns the current ZonedDateTime</li>
-     *   <li>Numeric strings of more than four characters (an optional sign followed by ASCII decimal digits only; no {@code 0x} hex, no {@code L} suffix) are interpreted as
-     *       epoch milliseconds in the system default zone (shorter numeric strings such as {@code "1234"} are handed
-     *       to the ISO parser and rejected)</li>
+     *   <li>A decimal {@code long} with more than four characters, counting an optional leading sign,
+     *       represents epoch milliseconds in the captured {@link #DEFAULT_ZONE_ID}. Only ASCII digits are accepted.
+     *       For example, {@code "-2024"} is a millisecond count and {@code "2024"} is rejected.</li>
      *   <li>Canonical {@code yyyy-MM-dd'T'HH:mm:ss[.fraction]Z} strings (years {@code 0000..9999}) are parsed directly</li>
      *   <li>Any other value is parsed with the default {@link ZonedDateTime#parse(CharSequence)} parser</li>
      * </ul>
@@ -230,7 +230,7 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * including:</p>
      * <ul>
      *   <li>the seconds-omitted form (e.g. {@code "2023-10-15T10:30Z"})</li>
-     *   <li>fractional seconds of any precision (e.g. {@code "2023-10-15T10:30:45.123456789Z"})</li>
+     *   <li>fractional seconds with up to nine digits (e.g. {@code "2023-10-15T10:30:45.123456789Z"})</li>
      *   <li>numeric UTC offsets, with optional offset-seconds (e.g. {@code "2023-10-15T10:30:45+05:30:15"})</li>
      *   <li>the region-zone suffix (e.g. {@code "2023-10-15T10:30:45-07:00[America/Los_Angeles]"}), whose
      *       {@link java.time.ZoneId} is preserved</li>
@@ -246,14 +246,10 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * ZonedDateTime copy = type.valueOf(src.toString());          // equal to src
      * }</pre>
      *
-     * <p>This method parses the string produced by {@code stringOf} back into the same local date-time, offset,
-     * instant, and region {@link java.time.ZoneId}. Because {@code stringOf} delegates to
-     * {@link ZonedDateTime#toString()}, values written with {@code toString()} round-trip as well.</p>
-     *
      * @param str the string to convert to ZonedDateTime
      * @return a ZonedDateTime instance, or {@code null} if the string is {@code null}, empty, or the literal "null"
-     * @throws DateTimeParseException if the string is neither a millisecond number of more than four characters
-     *         (within the {@code long} range) nor a valid ISO-8601 date/time representation
+     * @throws DateTimeParseException if a nonempty value other than a null or system-time token
+     *         cannot be parsed as epoch milliseconds or an ISO-8601 {@code ZonedDateTime}
      * @see #valueOf(Object)
      * @see #stringOf(ZonedDateTime)
      */
@@ -268,34 +264,14 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
             return ZonedDateTime.now();
         }
 
-        if (isPossibleMillis(str)) {
-            try {
-                // Long.parseLong, not Numbers.toLong: epoch text is decimal digits only, like the java.util.Date /
-                // Calendar handlers ("0x1F4A0" must not become 128160 ms). Overflow is reported as NFE here; the
-                // ArithmeticException arm mirrors the char[] overload so both paths end in DateTimeParseException.
-                return ZonedDateTime.ofInstant(Instant.ofEpochMilli(Long.parseLong(str)), DEFAULT_ZONE_ID);
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
+        final Instant epoch = tryEpochMillis(str);
+        if (epoch != null) {
+            return ZonedDateTime.ofInstant(epoch, DEFAULT_ZONE_ID);
         }
 
-        final int len = str.length();
+        final LocalDateTime utc = tryIsoDateTime(str, true);
 
-        // Direct fast path for canonical yyyy-MM-dd'T'HH:mm:ss[.fraction]Z strings (years 0000-9999) produced by
-        // stringOf/serializeTo. Any other text (e.g., region-zone suffixes, numeric offsets, lower-case 'z') falls through to ZonedDateTime.parse.
-        if (len >= 20 && str.charAt(len - 1) == 'Z' && str.charAt(10) == 'T') {
-            final LocalDate date = LocalDateType.parseIsoLocalDate(str);
-            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(str, 11, len - 1, true);
-
-            if (time != null) {
-                return ZonedDateTime.of(date, time, ZoneOffset.UTC);
-            }
-        }
-
-        // General path: ISO_ZONED_DATE_TIME, which parses every form produced by ZonedDateTime.toString(),
-        // including the optional region-zone suffix, numeric offsets (with optional offset-seconds),
-        // fractional seconds of any precision, and the seconds-omitted form.
-        return ZonedDateTime.parse(str);
+        return utc == null ? ZonedDateTime.parse(str) : ZonedDateTime.of(utc, ZoneOffset.UTC);
     }
 
     /**
@@ -329,34 +305,21 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
             return null; // NOSONAR
         }
 
-        // Check the entire token for decimal digits and an optional leading sign: parseLong(char[]) also
-        // accepts suffixes and some hexadecimal forms. Rejected syntax and numeric overflow fall through
-        // to valueOf(String), preserving the String overload's parsing and exception behavior.
-        if (isPossibleMillis(cbuf, offset, length)) {
-            try {
-                return ZonedDateTime.ofInstant(Instant.ofEpochMilli(parseLong(cbuf, offset, length)), DEFAULT_ZONE_ID);
-            } catch (final NumberFormatException | ArithmeticException e) {
-                // ignore;
-            }
+        final Instant epoch = tryEpochMillis(cbuf, offset, length);
+        if (epoch != null) {
+            return ZonedDateTime.ofInstant(epoch, DEFAULT_ZONE_ID);
         }
 
-        if (length >= 20 && offset >= 0 && offset <= cbuf.length - length && cbuf[offset + length - 1] == 'Z' && cbuf[offset + 10] == 'T') {
-            final LocalDate date = LocalDateType.parseIsoLocalDate(cbuf, offset);
-            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(cbuf, offset + 11, offset + length - 1, true);
+        final LocalDateTime utc = tryIsoDateTime(cbuf, offset, length, true);
 
-            if (time != null) {
-                return ZonedDateTime.of(date, time, ZoneOffset.UTC);
-            }
-        }
-
-        return valueOf(String.valueOf(cbuf, offset, length));
+        return utc == null ? valueOf(String.valueOf(cbuf, offset, length)) : ZonedDateTime.of(utc, ZoneOffset.UTC);
     }
 
     /**
      * Retrieves a ZonedDateTime value from a ResultSet at the specified column index.
      * <p>
      * This method reads a Timestamp value from the ResultSet and converts it to a
-     * ZonedDateTime in the default timezone.
+     * ZonedDateTime in the zone captured by {@link #DEFAULT_ZONE_ID}.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -382,7 +345,7 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * Retrieves a ZonedDateTime value from a ResultSet using the specified column label.
      * <p>
      * This method reads a Timestamp value from the ResultSet and converts it to a
-     * ZonedDateTime in the default timezone.
+     * ZonedDateTime in the zone captured by {@link #DEFAULT_ZONE_ID}.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -420,14 +383,14 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * @param statement the PreparedStatement to set the value in
      * @param columnIndex the parameter index (1-based) where to set the value
      * @param x the ZonedDateTime value to set, or {@code null} for SQL NULL
-     * @throws IllegalArgumentException if a non-null value cannot be converted to a {@code Timestamp} because its epoch-millisecond value overflows
+     * @throws IllegalArgumentException if the whole-second base or final epoch-millisecond value overflows
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter index is invalid
      */
     @Override
     public void set(final PreparedStatement statement, final int columnIndex, final ZonedDateTime x)
             throws IllegalArgumentException, NullPointerException, SQLException {
-        statement.setTimestamp(columnIndex, x == null ? null : Timestamp.from(x.toInstant()));
+        statement.setTimestamp(columnIndex, x == null ? null : Utils.toTimestamp(x.toInstant()));
     }
 
     /**
@@ -446,14 +409,14 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * @param statement the CallableStatement to set the value in
      * @param parameterName the name of the parameter where to set the value
      * @param x the ZonedDateTime value to set, or {@code null} for SQL NULL
-     * @throws IllegalArgumentException if a non-null value cannot be converted to a {@code Timestamp} because its epoch-millisecond value overflows
+     * @throws IllegalArgumentException if the whole-second base or final epoch-millisecond value overflows
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter name is invalid
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final ZonedDateTime x)
             throws IllegalArgumentException, NullPointerException, SQLException {
-        statement.setTimestamp(parameterName, x == null ? null : Timestamp.from(x.toInstant()));
+        statement.setTimestamp(parameterName, x == null ? null : Utils.toTimestamp(x.toInstant()));
     }
 
     /**
@@ -469,67 +432,37 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
      * type.appendTo(sb, ZonedDateTime.now());   // Appends formatted date/time
      * }</pre>
      *
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes the configured JSON/XML
-     * serialized form, including string quotation for non-LONG date/time formats when requested by config.
-     *
      * @param appendable the Appendable to write to
      * @param x the ZonedDateTime value to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if appending the formatted date/time text or null literal to {@code appendable} fails
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final ZonedDateTime x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
-     * Writes the character representation of a ZonedDateTime to a CharacterWriter.
-     * <p>
-     * This method handles different date/time formats based on the provided configuration:
-     * </p>
+     * Writes the date-time in the configured format.
      * <ul>
-     *   <li>LONG format: writes the epoch milliseconds as a number</li>
-     *   <li>ISO_8601_DATE_TIME: writes an offset date-time at whole-second precision</li>
-     *   <li>ISO_8601_TIMESTAMP: writes an offset date-time at exactly millisecond precision</li>
-     *   <li>Default: delegates to {@link #stringOf(ZonedDateTime)}, preserving the region zone and available precision</li>
+     *   <li>{@code LONG} (the configuration default) writes unquoted epoch milliseconds.</li>
+     *   <li>{@code ISO_8601_DATE_TIME} writes whole seconds. {@code ISO_8601_TIMESTAMP} writes
+     *       exactly three fractional digits. Both retain the full offset and omit the region ID.</li>
+     *   <li>A null configuration or format writes {@link #stringOf(ZonedDateTime)} at full precision,
+     *       including the region ID when present.</li>
      * </ul>
-     * <p>
-     * The output may be quoted based on the configuration settings, except for LONG format.
-     * </p>
+     * Text uses the configured quotation character. A null value writes the unquoted literal {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
      * JsonSerConfig config = JsonSerConfig.create();
      * try {
-     *     type.serializeTo(writer, ZonedDateTime.now(), config);   // Writes formatted date/time
+     *     type.serializeTo(writer, ZonedDateTime.now(), config);   // Writes epoch milliseconds by default
      * } finally {
      *     Objectory.recycle(writer);
      * }
      * }</pre>
-     *
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the configured serialized form of
-     * {@code x} to the {@code CharacterWriter}. {@link DateTimeFormat#LONG} writes epoch milliseconds without quotes;
-     * string date/time formats use the requested string quotation when configured.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML using the selected
-     * date/time format, whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering.
      *
      * @param writer the CharacterWriter to write to
      * @param x the ZonedDateTime value to write
@@ -547,38 +480,13 @@ public class ZonedDateTimeType extends AbstractTemporalType<ZonedDateTime> {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final DateTimeFormat dateTimeFormat = config == null ? null : config.getDateTimeFormat();
-            final String text;
-
-            if (dateTimeFormat == null) {
-                text = stringOf(x);
+            final DateTimeFormat format = config == null ? null : config.getDateTimeFormat();
+            if (format == null) {
+                super.serializeTo(writer, x, config);
+            } else if (format == DateTimeFormat.LONG) {
+                writer.write(x.toInstant().toEpochMilli());
             } else {
-                switch (dateTimeFormat) {
-                    case LONG:
-                        writer.write(x.toInstant().toEpochMilli());
-                        return;
-
-                    case ISO_8601_DATE_TIME:
-                        text = iso8601DateTimeDTF.format(x);
-                        break;
-
-                    case ISO_8601_TIMESTAMP:
-                        text = iso8601TimestampDTF.format(x);
-                        break;
-
-                    default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
-                }
-            }
-
-            final char quotation = config == null ? 0 : config.getStringQuotation();
-
-            if (quotation != 0) {
-                writer.write(quotation);
-                writer.write(text);
-                writer.write(quotation);
-            } else {
-                writer.write(text);
+                writeIsoOffset(writer, x.toLocalDateTime(), x.getOffset(), format, config.getStringQuotation());
             }
         }
     }

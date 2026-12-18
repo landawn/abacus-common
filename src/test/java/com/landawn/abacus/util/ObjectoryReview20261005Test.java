@@ -22,11 +22,10 @@ import com.landawn.abacus.TestBase;
 /**
  * Code review 2026-10-05: {@code Objectory.recycle(List)} trimmed every list before pooling it, so recycling a list whose
  * capacity exceeded its size copied all its elements into a new array only to clear it, and the next use at a larger size
- * grew the array again: the pooled list no longer reused its storage. Only an empty list now releases its backing array
- * (which allocates nothing); a non-empty list is cleared and keeps its capacity.
+ * grew the array again. These tests protect ordinary reuse and verify that an oversized allocation can be released
+ * after clearing without copying its old elements.
  *
- * <p>The ArrayList capacity is not observable without opening {@code java.util}, so these tests observe it through the
- * bytes the current thread allocates.
+ * <p>Allocation counters also work when java.util is closed. Check the actual capacity where it is visible.</p>
  */
 @Tag("unit")
 @SuppressWarnings("deprecation") // createList/recycle are deprecated for external use; they are the subject under test
@@ -125,6 +124,28 @@ class ObjectoryReview20261005Test extends TestBase {
         final List<Object> reusedEmptied = Objectory.createList();
         assertSame(emptied, reusedEmptied);
         assertTrue(allocatedBy(() -> reusedEmptied.add(this)) > 0, "an emptied list must not keep its grown array in the pool");
+    }
+
+    @Test
+    void recyclingASmallListReleasesLargeReservationsWhenCapacityIsVisible() {
+        final ArrayList<Object> list = (ArrayList<Object>) Objectory.<Object> createList();
+        list.ensureCapacity(1_000_000);
+        list.add(this);
+        final boolean capacityVisible = InternalUtil.getInternalArray(list) != null;
+
+        final long recycleBytes = allocatedBy(() -> Objectory.recycle(list));
+        assertTrue(recycleBytes < 1_024, "discarding the large backing array must not copy the list");
+        final List<Object> reused = Objectory.createList();
+
+        assertSame(list, reused);
+        assertTrue(reused.isEmpty());
+
+        if (capacityVisible) {
+            assertEquals(0, InternalUtil.getInternalArray(reused).length);
+        }
+
+        reused.add("ready");
+        assertEquals(List.of("ready"), reused);
     }
 
     @Test

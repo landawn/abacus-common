@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.util.AbstractCollection;
 import java.util.AbstractList;
 import java.util.AbstractMap;
@@ -53,6 +54,7 @@ import java.util.function.IntFunction;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedException;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableArray;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 
@@ -1071,5 +1073,46 @@ public class IntFunctionsTest extends TestBase {
         assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofCollection(ErrorNoArgList.class).apply(4)));
         assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofMap(ErrorCapacityMap.class).apply(4)));
         assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofMap(ErrorNoArgMap.class).apply(4)));
+    }
+
+    public static class WrappedErrorList extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+        static final RuntimeException FAILURE = new RuntimeException(CTOR_ERROR);
+
+        public WrappedErrorList() {
+            throw FAILURE;
+        }
+    }
+
+    public static class WrappedErrorMap extends HashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+        static final UncheckedException FAILURE = new UncheckedException(CTOR_ERROR);
+
+        public WrappedErrorMap() {
+            throw FAILURE;
+        }
+    }
+
+    public static class InvocationErrorOuter {
+        public InvocationErrorOuter() throws InvocationTargetException {
+            throw new InvocationTargetException(CTOR_ERROR);
+        }
+
+        public class MemberMap extends HashMap<String, Integer> {
+            private static final long serialVersionUID = 1L;
+        }
+    }
+
+    @Test
+    public void testNoArgFactoriesPreserveTheRuntimeExceptionThrownByTheConstructor() {
+        assertSame(WrappedErrorList.FAILURE,
+                assertThrows(IllegalArgumentException.class, () -> IntFunctions.ofCollection(WrappedErrorList.class).apply(4)).getCause());
+        assertSame(WrappedErrorMap.FAILURE, assertThrows(IllegalArgumentException.class, () -> IntFunctions.ofMap(WrappedErrorMap.class).apply(4)).getCause());
+    }
+
+    @Test
+    public void testEnclosingFactoryPropagatesErrorsAfterUnwrappingReflectionFailures() {
+        assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofMap(InvocationErrorOuter.MemberMap.class).apply(4)));
+        assertSame(CTOR_ERROR, assertThrows(RuntimeException.class, () -> N.newInstance(InvocationErrorOuter.MemberMap.class)).getCause());
     }
 }

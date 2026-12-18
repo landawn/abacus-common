@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyChar;
@@ -19,8 +20,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple1;
 
@@ -171,6 +175,72 @@ public class TupleTypeTest extends TestBase {
         }
 
         return com.landawn.abacus.util.Timed.of(value, 3L);
+    }
+
+    @Test
+    public void immutableWrapperDepthIsBoundedForEachOutputPath() throws IOException {
+        final JsonSerConfig config = JsonSerConfig.create().setCircularReferenceSupported(true);
+
+        for (final String wrapper : List.of("Tuple1<Object>", "Indexed<Object>", "Timed<Object>", "Optional<Object>", "JdkOptional<Object>",
+                "Nullable<Object>")) {
+            final Type<Object> type = Type.of(wrapper);
+            Object nested = 1;
+            for (int i = 0; i < 256; i++) {
+                nested = wrap(wrapper, nested);
+            }
+
+            final Object tooDeep = wrap(wrapper, nested);
+            assertThrows(ParsingException.class, () -> type.stringOf(tooDeep), wrapper);
+            assertThrows(ParsingException.class, () -> serializeToJson(type, tooDeep, config), wrapper);
+            assertThrows(IllegalArgumentException.class, () -> appendToString(type, tooDeep), wrapper);
+
+            // Reusing the whole supported depth detects a leaked counter after any of the failures.
+            final String expected = type.stringOf(nested);
+            assertEquals(expected, serializeToJson(type, nested, config), wrapper);
+            assertEquals(expected, appendToString(type, nested), wrapper);
+        }
+    }
+
+    @Test
+    public void immutableAndMutableWrappersShareDepthButOnlyMutableCyclesAreReplaced() throws IOException {
+        final Type<Tuple1<Object>> type = Type.of("Tuple1<Object>");
+        final Holder<Object> leaf = Holder.of(1);
+        Object value = leaf;
+        for (int i = 0; i < 255; i++) {
+            value = Tuple.of(value);
+        }
+        final Tuple1<Object> root = Tuple.of(value);
+        assertThrows(ParsingException.class, () -> type.stringOf(root));
+        assertThrows(IllegalArgumentException.class, () -> appendToString(type, root));
+
+        final Tuple1<Object> shortRoot = Tuple.of(leaf);
+        assertEquals("[1]", type.stringOf(shortRoot));
+        assertEquals("[1]", appendToWriter(type, shortRoot));
+
+        leaf.setValue(shortRoot);
+        assertEquals("[[null]]", serializeToJson(type, shortRoot, JsonSerConfig.create().setCircularReferenceSupported(true)));
+        assertThrows(ParsingException.class, () -> type.stringOf(shortRoot));
+        leaf.setValue(2);
+        assertEquals("[[2], [2]]", Type.of("Tuple2<Object, Object>").stringOf(Tuple.of(shortRoot, shortRoot)));
+    }
+
+    @Test
+    public void nestedMutablePathReleasesAliasesAndRecoversAfterEachFailure() throws IOException {
+        final Type<Holder<Object>> type = Type.of("Holder<Object>");
+        final Holder<Object> inner = Holder.of(1);
+        final Holder<Object> outer = Holder.of(Tuple.of(inner, inner));
+        final JsonSerConfig replaceCycles = JsonSerConfig.create().setCircularReferenceSupported(true);
+
+        for (final Holder<Object> ancestor : List.of(inner, outer)) {
+            inner.setValue(ancestor);
+            assertThrows(ParsingException.class, () -> type.stringOf(outer));
+            assertThrows(IllegalArgumentException.class, () -> appendToWriter(type, outer));
+            assertEquals("[null, null]", serializeToJson(type, outer, replaceCycles));
+
+            inner.setValue(1);
+            assertEquals("[1, 1]", type.stringOf(outer));
+            assertEquals("[1, 1]", appendToWriter(type, outer));
+        }
     }
 
     // R04-5 (2026-09-08): CollectionType.serializeTo and ObjectArrayType.serializeTo were given an explicit

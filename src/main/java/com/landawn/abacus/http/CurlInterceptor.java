@@ -21,7 +21,7 @@ import java.util.Map;
 import java.util.function.Consumer;
 
 import com.landawn.abacus.util.Charsets;
-import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.cs;
@@ -33,25 +33,32 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import okio.Buffer;
+import okio.BufferedSink;
+import okio.ForwardingSink;
+import okio.Okio;
 
 /**
  * An OkHttp interceptor that logs HTTP requests as cURL commands.
  * This interceptor captures the details of outgoing HTTP requests and formats them as
  * executable cURL commands, which can be useful for debugging and reproducing requests.
  *
- * <p>The interceptor processes the request headers, method, URL, and body content to generate
- * a complete cURL command that can be executed from the command line.</p>
+ * <p>The interceptor includes the request headers, method, URL and eligible body content.
+ * A command with an omitted body cannot reproduce the complete request.</p>
  *
  * <p><b>&#9888;&#65039;</b> The generated cURL command includes every request header (e.g. {@code Authorization},
- * {@code Cookie}, {@code X-Api-Key}) and the request body verbatim, with no masking. Ensure the
+ * {@code Cookie}, {@code X-Api-Key}) and any captured body verbatim, with no masking. Ensure the
  * {@code logHandler} destination is trusted before logging requests that carry credentials.</p>
  *
  * <p>One-shot and duplex request bodies are not rendered (reading them would consume the request),
  * and recognized binary media types ({@code image/*}, {@code audio/*}, {@code video/*},
  * {@code multipart/*}, and {@code application/octet-stream}, {@code pdf}, {@code zip}, {@code gzip},
  * {@code kryo}, {@code protobuf}) as well as bodies with a non-{@code identity} {@code Content-Encoding}
- * header are omitted rather than decoded as text. Any other body is decoded
- * as text in the declared charset (UTF-8 by default), so unrecognized binary payloads are not
+ * header are omitted. Bodies of unknown size or over 1 MiB are omitted with a comment in the log.
+ * If a body exceeds the limit during capture, the interceptor discards the preview and proceeds
+ * with the request even if the body wraps the limit exception. Other write failures propagate.
+ * This bounds the captured bytes. A body that understates its length can still cause Okio to
+ * buffer a larger individual write temporarily. Eligible bodies are decoded as text in the
+ * declared charset (UTF-8 by default), so unrecognized binary payloads are not
  * reproduced faithfully by the generated command.</p>
  *
  * <p><b>Usage Examples:</b></p>
@@ -69,6 +76,7 @@ import okio.Buffer;
  */
 class CurlInterceptor implements Interceptor {
     static final char DEFAULT_QUOTE_CHAR = '\'';
+    static final int MAX_LOGGED_BODY_BYTES = 1024 * 1024;
     private final Consumer<? super String> logHandler;
     private final char quoteChar;
 
@@ -130,10 +138,8 @@ class CurlInterceptor implements Interceptor {
      *   <li>HTTP method (GET, POST, PUT, etc.)</li>
      *   <li>URL</li>
      *   <li>Headers</li>
-     *   <li>Request body (if present)</li>
+     *   <li>Request body when eligible for capture</li>
      * </ul>
-     *
-     * <p>The generated cURL command can be directly executed in a terminal to reproduce the request.</p>
      *
      * @param request The HTTP request to convert to a cURL command.
      * @throws IOException if writing the replayable request body to the logging buffer fails.
@@ -148,6 +154,7 @@ class CurlInterceptor implements Interceptor {
 
         String bodyString = null;
         String bodyContentType = null;
+        boolean omittedForSize = false;
 
         final RequestBody requestBody = request.body();
 
@@ -162,33 +169,77 @@ class CurlInterceptor implements Interceptor {
             // own HttpLoggingInterceptor, which skips logging one-shot/duplex bodies. Recognized binary
             // media types and non-identity Content-Encoding bodies are also omitted so raw binary or
             // compressed bytes are not decoded as garbled text.
-            if (requestBody.isDuplex() || requestBody.isOneShot() || hasNonIdentityContentEncoding(headers)
-                    || isBinaryMediaType(requestBodyContentType, contentType)) {
-                // bodyString = null;
-            } else {
-                Charset charset = Charsets.UTF_8;
-                Charset resolvedCharset = HttpUtil.getCharset(bodyContentType, null);
-                if (resolvedCharset == null) {
-                    resolvedCharset = HttpUtil.getCharset(contentType, null);
-                }
-                if (resolvedCharset != null) {
-                    charset = resolvedCharset;
-                }
-
-                final Buffer buffer = new Buffer();
-                try {
-                    requestBody.writeTo(buffer);
-                    buffer.flush();
-                    bodyString = buffer.readString(charset);
-                } finally {
-                    IOUtil.close(buffer);
+            if (!requestBody.isDuplex() && !requestBody.isOneShot() && !hasNonIdentityContentEncoding(headers)
+                    && !isBinaryMediaType(requestBodyContentType, contentType)) {
+                final Buffer captured = captureBody(requestBody);
+                if (captured == null) {
+                    omittedForSize = true;
+                } else {
+                    final Charset bodyCharset = HttpUtil.getCharset(bodyContentType, null);
+                    final Charset charset = bodyCharset == null ? HttpUtil.getCharset(contentType, Charsets.UTF_8) : bodyCharset;
+                    bodyString = captured.readString(charset);
                 }
             }
         }
 
         final String curl = WebUtil.buildCurlByMethodName(httpMethod, url, httpHeaders, bodyString, bodyContentType, quoteChar);
 
-        logHandler.accept(curl);
+        logHandler.accept(omittedForSize ? "\n# Request body omitted (unknown size or over 1 MiB)" + curl : curl);
+    }
+
+    private static Buffer captureBody(final RequestBody body) throws IOException {
+        final long length;
+        try {
+            length = body.contentLength();
+        } catch (final IOException unavailable) {
+            // A size probe made solely for logging must not prevent transmission.
+            return null;
+        }
+        if (length < 0 || length > MAX_LOGGED_BODY_BYTES) {
+            return null;
+        }
+
+        // A file can grow after the size check. Enforce the bound on actual writes and
+        // discard the whole preview on overflow so a partial body is never replayed.
+        final Buffer captured = new Buffer();
+        final CaptureSink capture = new CaptureSink(captured);
+        try (BufferedSink sink = Okio.buffer(capture)) {
+            body.writeTo(sink);
+        } catch (final IOException | RuntimeException failure) {
+            // A body may wrap the preview limit in an unchecked exception. Only suppress
+            // failures caused by our limit, even when closing the sink also exceeds it.
+            if (!capture.exceeded || !ExceptionUtil.hasCause(failure, CaptureLimitException.class)) {
+                throw failure;
+            }
+        }
+        return capture.exceeded ? null : captured;
+    }
+
+    private static final class CaptureLimitException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        CaptureLimitException() {
+            super("Request body exceeds the cURL capture limit");
+        }
+    }
+
+    private static final class CaptureSink extends ForwardingSink {
+        private long remaining = MAX_LOGGED_BODY_BYTES;
+        private boolean exceeded;
+
+        CaptureSink(final Buffer captured) {
+            super(captured);
+        }
+
+        @Override
+        public void write(final Buffer source, final long byteCount) throws IOException {
+            if (exceeded || byteCount > remaining) {
+                exceeded = true;
+                throw new CaptureLimitException();
+            }
+            super.write(source, byteCount);
+            remaining -= byteCount;
+        }
     }
 
     private static boolean hasNonIdentityContentEncoding(final Headers headers) {

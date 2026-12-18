@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +27,6 @@ import javax.tools.SimpleJavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import javax.tools.ToolProvider;
 
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -196,19 +196,6 @@ public class CodeGenerationUtilTest extends TestBase {
         }
     }
 
-    private File tempSourceFile;
-    private File tempGeneratedFile;
-
-    @AfterEach
-    public void cleanup() throws IOException {
-        if (tempSourceFile != null && tempSourceFile.exists()) {
-            Files.deleteIfExists(tempSourceFile.toPath());
-        }
-        if (tempGeneratedFile != null && tempGeneratedFile.exists()) {
-            Files.deleteIfExists(tempGeneratedFile.toPath());
-        }
-    }
-
     private static void assertCompiles(final String className, final String code) throws IOException {
         final JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         assertNotNull(compiler, "Tests must run on a JDK so generated source can be compiled");
@@ -248,6 +235,20 @@ public class CodeGenerationUtilTest extends TestBase {
                     assertEquals("generated".equals(outputPackage), code.contains("package generated;"));
                     assertCompiles("Props", code);
                 }
+                final String root = compilationDir.toString();
+                CodeGenerationUtil.generatePropNameTableClass(entity, "Props", root);
+                final String owner = Files.readString(source);
+                assertTrue(owner.contains("public interface Props"));
+                CodeGenerationUtil.generatePropNameTableClass(entity, "Props", root);
+                assertEquals(owner, Files.readString(source));
+                assertCompiles("UnnamedEntity", owner);
+                CodeGenerationUtil.generatePropNameTableClasses(List.of(entity), "Props", null, root);
+                final String updated = CodeGenerationUtil.generatePropNameTableClasses(new PropNameTableCodeConfig().setEntityClasses(List.of(entity))
+                        .setClassName("Props")
+                        .setGenerateClassPropNameList(true)
+                        .setSrcDir(root));
+                assertEquals(updated, Files.readString(compilationDir.resolve("Props.java")));
+                assertCompiles("Props", updated);
             }
         } finally {
             IOUtil.deleteRecursivelyIfExists(compilationDir.toFile());
@@ -608,6 +609,50 @@ public class CodeGenerationUtilTest extends TestBase {
     }
 
     @Test
+    void convertedValuesUseSeparateJavaAndJavadocEscaping() throws IOException {
+        final String value = "<&\"{@code x}*/\\u002a>\r\n雪";
+        final PropNameTableCodeConfig config = new PropNameTableCodeConfig().setEntityClasses(List.of(CguGapEntity.class))
+                .setClassName("EscapedProps")
+                .setGenerateSnakeCase(true)
+                .setPropNameConverterForSnakeCase((cls, property) -> value)
+                .setGenerateFunctionPropName(true)
+                .setPropFunctions(Map.of("fn", (cls, type, property) -> value));
+        final String source = CodeGenerationUtil.generatePropNameTableClasses(config);
+        final String documentation = "<code>&quot;&lt;&amp;&quot;&#123;@code x}*&#47;&#92;u002a&gt;  雪&quot;</code>";
+        final String literal = " = \"<&\\\"{@code x}*/\\\\u002a>\\r\\n雪\";";
+        assertEquals(2, source.lines().filter(line -> line.contains(documentation)).count());
+        assertEquals(2, source.lines().filter(line -> line.endsWith(literal)).count());
+        assertCompiles("EscapedProps", source);
+    }
+
+    @Test
+    void oversizedConstantsDoNotReplaceACompilableTable(@TempDir final Path root) throws IOException {
+        final PropNameTableCodeConfig config = new PropNameTableCodeConfig().setEntityClasses(List.of(User.class))
+                .setClassName("LiteralProps")
+                .setPackageName("generated")
+                .setSrcDir(root.toString())
+                .setGenerateSnakeCase(true)
+                .setPropNameConverter((cls, prop) -> "id".equals(prop) ? prop : null);
+        // The class-file representation uses six bytes per supplementary character and two for NUL.
+        final String max = "\uD83D\uDE00".repeat(10_922) + "\0x";
+        config.setPropNameConverterForSnakeCase((cls, prop) -> max);
+        final String source = CodeGenerationUtil.generatePropNameTableClasses(config);
+        assertCompiles("LiteralProps", source);
+        final Path file = root.resolve("generated/LiteralProps.java");
+        assertEquals(source, Files.readString(file));
+
+        for (final String tooLarge : List.of(max + "x", "a".repeat(65_535))) {
+            config.setPropNameConverterForSnakeCase((cls, prop) -> tooLarge);
+            assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config));
+            assertEquals(source, Files.readString(file));
+        }
+
+        config.setGenerateSnakeCase(false).setGenerateFunctionPropName(true).setPropFunctions(Map.of("fn", (cls, type, prop) -> max + "y"));
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config));
+        assertEquals(source, Files.readString(file));
+    }
+
+    @Test
     public void testGeneratePropNameTableClasses_typeAndFieldNameCollisions() throws IOException {
         for (final String outerName : new String[] { "List", "String", "java" }) {
             final PropNameTableCodeConfig config = new PropNameTableCodeConfig().setEntityClasses(List.of(User.class))
@@ -760,8 +805,7 @@ public class CodeGenerationUtilTest extends TestBase {
         try {
             String code = CodeGenerationUtil.generatePropNameTableClasses(Arrays.asList(User.class), "s", "com.test", tempDir.getAbsolutePath());
             assertTrue(code.contains("package com.test;"));
-            tempGeneratedFile = new File(new File(tempDir, "com/test"), "s.java");
-            assertTrue(tempGeneratedFile.exists());
+            assertTrue(new File(tempDir, "com/test/s.java").isFile());
         } finally {
             IOUtil.deleteRecursivelyIfExists(tempDir);
         }
@@ -837,6 +881,31 @@ public class CodeGenerationUtilTest extends TestBase {
         assertTrue(code.contains("public interface funcs"));
         assertTrue(code.contains("String min_age = \"min(age)\";"));
         assertTrue(code.contains("String max_name = \"max(name)\";"));
+    }
+
+    @Test
+    public void generatedNamesMustMatchTheirCompilerSpelling() {
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClass(User.class, "S\u200Btring"));
+
+        final PropNameTableCodeConfig config = new PropNameTableCodeConfig().setEntityClasses(List.of(User.class)).setClassName("Props");
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config.setClassName("Pro\u200Bps")));
+        config.setClassName("Props").setPackageName("a.b\u0000c");
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config));
+        config.setPackageName("example").setGenerateSnakeCase(true).setClassNameForSnakeCase("P\u200Brops");
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config));
+        config.setGenerateSnakeCase(false).setGenerateClassPropNameList(true).setPropNameConverter((cls, prop) -> "Li\u200Bst");
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config));
+        config.setPropNameConverter((cls, prop) -> "id".equals(prop) ? "visible" : "vis\u200Bible");
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config));
+
+        config.setPropNameConverter(null).setGenerateFunctionPropName(true).setPropFunctions(Map.of("fn", (cls, type, prop) -> "va\u200Blue"));
+        assertTrue(CodeGenerationUtil.generatePropNameTableClasses(config).contains("\"va\u200Blue\""));
+    }
+
+    @Test
+    public void compactRepeatedEntityInputsAreDeDuplicatedBeforeTraversal() {
+        final String expected = CodeGenerationUtil.generatePropNameTableClasses(List.of(CguGapEntity.class));
+        assertEquals(expected, CodeGenerationUtil.generatePropNameTableClasses(Collections.nCopies(Integer.MAX_VALUE, CguGapEntity.class)));
     }
 
     /**
@@ -1054,6 +1123,205 @@ public class CodeGenerationUtilTest extends TestBase {
         final Path file = writeEntitySource(content);
         assertThrows(IllegalStateException.class, () -> CodeGenerationUtil.generatePropNameTableClass(CguGapEntity.class, "Props", tempDir2.getAbsolutePath()));
         assertEquals(content, new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void testWriteBackRequiresTheEntityPackage() throws Exception {
+        assertRejected("package another;\nclass CguGapEntity { int keep; }\n");
+        assertRejected("class CguGapEntity { int keep; }\n");
+    }
+
+    public static class MemberShadow {
+        private static class String {
+        }
+
+        public int value;
+    }
+
+    public static class InheritedShadow implements TwiceInheritedMemberTypes {
+        public int value;
+    }
+
+    public static class GenericShadow<String> {
+        public int value;
+    }
+
+    public static class PackageParent {
+        static class String {
+        }
+    }
+
+    public static class PackageChild extends PackageParent {
+        public int value;
+    }
+
+    public static class Enclosing {
+        public static class String {
+            public int value;
+        }
+    }
+
+    @Test
+    public void testInnerTableQualifiesShadowedStringType() throws Exception {
+        final String own = CodeGenerationUtil.generatePropNameTableClass(MemberShadow.class, "Props");
+        assertTrue(own.contains("java.lang.String value = \"value\";"), own);
+        assertCompiles("MemberShadow", "class MemberShadow { private static class String {} public int value;\n" + own + "}");
+
+        final String inherited = CodeGenerationUtil.generatePropNameTableClass(InheritedShadow.class, "Props");
+        assertCompiles("InheritedShadow",
+                "interface Parent { class String {} }\nclass InheritedShadow implements Parent { public int value;\n" + inherited + "}");
+        assertThrows(IllegalArgumentException.class, () -> CodeGenerationUtil.generatePropNameTableClass(MemberShadow.class, "java"));
+
+        final String generic = CodeGenerationUtil.generatePropNameTableClass(GenericShadow.class, "Props");
+        final String fromPackage = CodeGenerationUtil.generatePropNameTableClass(PackageChild.class, "Props");
+        final String enclosing = CodeGenerationUtil.generatePropNameTableClass(Enclosing.String.class, "Props");
+        for (final String table : List.of(generic, fromPackage, enclosing)) {
+            assertTrue(table.contains("java.lang.String value = \"value\";"), table);
+        }
+        assertCompiles("AdditionalShadows",
+                "class GenericShadow<String> { public int value;\n" + generic + "}\n"
+                        + "class PackageParent { static class String {} }\nclass PackageChild extends PackageParent { public int value;\n" + fromPackage + "}\n"
+                        + "class Enclosing { static class String { public int value;\n" + enclosing + "} }");
+    }
+
+    @Test
+    public void writeBackChecksImportsTopLevelTypesAndTypeParameters() throws Exception {
+        final String pkg = "package com.landawn.abacus.util;\n";
+        for (final String body : List.of("class CguGapEntity<String> {}", "class String {} class CguGapEntity {}",
+                "import com.landawn.abacus.util.CodeGenerationUtilTest.HasMemberTypes.String;\nclass CguGapEntity {}")) {
+            final Path file = writeEntitySource(pkg + body);
+            final String table = CodeGenerationUtil.generatePropNameTableClass(CguGapEntity.class, "Props", tempDir2.getAbsolutePath());
+            assertTrue(table.contains("java.lang.String value = \"value\";"), table);
+            assertCompiles("CguGapEntity", Files.readString(file));
+        }
+
+        // An explicit java.lang.String import leaves the short spelling available.
+        final Path file = writeEntitySource(pkg + "import java.lang.String;\nclass CguGapEntity<java> {}");
+        final String table = CodeGenerationUtil.generatePropNameTableClass(CguGapEntity.class, "Props", tempDir2.getAbsolutePath());
+        assertTrue(table.contains("String value = \"value\";"), table);
+        assertFalse(table.contains("java.lang.String"), table);
+        assertCompiles("CguGapEntity", Files.readString(file));
+        assertRejected(pkg + "class CguGapEntity<String, java> {}");
+    }
+
+    @Test
+    public void testWriteBackSeesTypeNamesAddedSinceCompilation() throws Exception {
+        final String input = (HEADER + "    static class String {}\n    int keep;\n}\n").replace("\n", "\r\n");
+        final Path file = writeEntitySource(input);
+        final String table = CodeGenerationUtil.generatePropNameTableClass(CguGapEntity.class, "Props", tempDir2.getAbsolutePath());
+        final String first = Files.readString(file);
+        assertTrue(table.contains("java.lang.String value = \"value\";"), table);
+        assertTrue(first.contains(table.replace("\n", "\r\n")), first);
+        assertTrue(first.contains("    int keep;\r\n"));
+        assertCompiles("CguGapEntity", first);
+        CodeGenerationUtil.generatePropNameTableClass(CguGapEntity.class, "Props", tempDir2.getAbsolutePath());
+        assertEquals(first, Files.readString(file));
+        assertRejected(HEADER + "    static class String {}\n    static class java {}\n}\n");
+    }
+
+    @Test
+    public void testStandaloneGenerationDoesNotMistakeHeaderExamplesForGeneratedFiles() throws Exception {
+        final Path output = Files.createDirectories(tempDir2.toPath().resolve("example")).resolve("Props.java");
+        final String pkg = "package example;\n";
+        final String comment = "/**\n * Auto-generated class for property(field) name table for classes: {@code [Entity]}\n */\n";
+        for (final String source : List.of(pkg + "public class Props { String demo = \"\"\"\n" + comment + "\"\"\"; }\n",
+                pkg + comment + "public class Props { int keep; }\n", pkg + comment + "public interface PropsExtra { int KEEP = 1; }\n",
+                pkg + comment + "public interface Props {\n}\nclass Keep {\n}\n",
+                pkg + comment + "public interface Props {\n    }\n    class Keep { int handWritten;\n}\n",
+                pkg + comment + "public interface Props extends {\n}\n",
+                pkg + comment + "public interface Props extends java.io.Serializable {} class Keep {\n    int handWritten;\n}\n",
+                pkg + comment + "public interface Props {\n    /** property */\n    String name = \"name\"; } class Keep {\n    int handWritten;\n}\n",
+                pkg + comment + "public interface Props {\n    /** hand-written */\n    String name = \"name\";\n}\n",
+                pkg + comment + "public interface Props {\n    int KEEP = 1;\n}\n",
+                pkg + comment + "public interface Props {\n    /** property */\n    String name = \"name\"\\u003b } class Keep {\n}\n",
+                "package another;\n" + comment + "public interface Props {\n    int KEEP = 1;\n}\n")) {
+            Files.writeString(output, source);
+            assertThrows(IllegalStateException.class,
+                    () -> CodeGenerationUtil.generatePropNameTableClasses(List.of(CguGapEntity.class), "Props", "example", tempDir2.getAbsolutePath()));
+            assertEquals(source, Files.readString(output));
+        }
+    }
+
+    @Test
+    public void testStandaloneRegenerationWithImportsAndExtendsPreservesLineEndings() throws Exception {
+        final Path output = Files.createDirectories(tempDir2.toPath().resolve("example")).resolve("props.java");
+        final PropNameTableCodeConfig config = PropNameTableCodeConfig.builder()
+                .entityClasses(List.of(CguGapEntity.class))
+                .className("props")
+                .packageName("example")
+                .generateClassPropNameList(true)
+                .propNameConverter((cls, name) -> "List")
+                .extendedInterfaces(List.of(java.io.Serializable.class, Cloneable.class))
+                .build();
+        final String original = CodeGenerationUtil.generatePropNameTableClasses(config).replace("\n", "\r\n");
+        assertTrue(original.contains("import static java.util.List.of;"), original);
+        Files.writeString(output, original);
+        config.setSrcDir(tempDir2.getAbsolutePath()).setGenerateSnakeCase(true);
+        final String updated = CodeGenerationUtil.generatePropNameTableClasses(config);
+        assertTrue(updated.contains("public interface sl"));
+        assertFalse(updated.replace("\r\n", "").contains("\n"), updated);
+        assertEquals(updated, Files.readString(output));
+        assertCompiles("props", updated);
+        assertEquals(updated, CodeGenerationUtil.generatePropNameTableClasses(config));
+        assertEquals(updated, Files.readString(output));
+        Files.writeString(output, "\uFEFF" + original);
+        assertEquals("\uFEFF" + updated, CodeGenerationUtil.generatePropNameTableClasses(config));
+        assertEquals("\uFEFF" + updated, Files.readString(output));
+    }
+
+    @Test
+    public void standaloneRegenerationAcceptsEscapedValuesAndNestedQualifiedFields() throws IOException {
+        final String value = "\";} class Keep { /* */ \\u007d\n" + "\\\"".repeat(8_192);
+        final PropNameTableCodeConfig config = PropNameTableCodeConfig.builder()
+                .entityClasses(List.of(CguGapEntity.class))
+                .className("QualifiedProps")
+                .srcDir(tempDir2.getAbsolutePath())
+                .extendedInterfaces(List.of(TwiceInheritedMemberTypes.class))
+                .generateClassPropNameList(true)
+                .generateSnakeCase(true)
+                .generateScreamingSnakeCase(true)
+                .generateFunctionPropName(true)
+                .propFunctions(Map.of("fn", (cls, type, prop) -> value))
+                .build();
+
+        final String initial = CodeGenerationUtil.generatePropNameTableClasses(config);
+        assertTrue(initial.contains("java.util.List<java.lang.String>"), initial);
+        assertCompiles("QualifiedProps", initial);
+        config.setGenerateFunctionPropName(false);
+        final String updated = CodeGenerationUtil.generatePropNameTableClasses(config);
+        assertFalse(updated.contains("fn_value"));
+        config.setGenerateFunctionPropName(true);
+        assertEquals(initial, CodeGenerationUtil.generatePropNameTableClasses(config));
+    }
+
+    @Test
+    public void testWriteBackPreservesUnmarkedInterfacesWithNoPropertyConstants() throws Exception {
+        assertRejected(HEADER + " public interface Props {\n }\n}\n");
+        assertRejected(HEADER + " public interface Props {\n String MESSAGE = \"User-defined text\";\n }\n}\n");
+        assertRejected(HEADER + " /**\n * Documentation example\n * Auto-generated class for property(field) name table.\n */\n"
+                + " public interface Props {\n String MESSAGE = \"User-defined text\";\n }\n}\n");
+    }
+
+    @Test
+    public void testStandaloneGenerationProtectsExistingSourceAndRegeneratesOwnOutput() throws Exception {
+        final String original = HEADER + " int keep;\n}\n";
+        final Path file = writeEntitySource(original);
+        final PropNameTableCodeConfig config = PropNameTableCodeConfig.builder()
+                .entityClasses(List.of(CguGapEntity.class))
+                .className("CguGapEntity")
+                .srcDir(tempDir2.getAbsolutePath())
+                .build();
+        assertThrows(IllegalStateException.class, () -> CodeGenerationUtil.generatePropNameTableClasses(config));
+        assertEquals(original, Files.readString(file));
+
+        final Path output = file.resolveSibling("Props.java");
+        config.setClassName("Props");
+        assertEquals(CodeGenerationUtil.generatePropNameTableClasses(config), Files.readString(output));
+        config.setGenerateSnakeCase(true).setGenerateScreamingSnakeCase(true);
+        final String updated = CodeGenerationUtil.generatePropNameTableClasses(config);
+        assertEquals(updated, Files.readString(output));
+        assertTrue(updated.contains("public interface sl"));
+        assertTrue(updated.contains("public interface su"));
     }
 
     @Test

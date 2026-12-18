@@ -149,8 +149,8 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
 
     /**
      * Returns an empty HBaseColumn instance for the specified target class.
-     * Primitive types return their corresponding empty constant instances,
-     * while other types return {@code EMPTY_OBJECT_COLUMN}.
+     * The eight primitive value types have dedicated constants. All other tokens,
+     * including boxed types, {@code void.class} and {@code null}, use {@link #EMPTY_OBJECT_COLUMN}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -159,7 +159,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
      * }</pre>
      *
      * @param <T> the type of the column value
-     * @param targetClass the class token determining the column value type
+     * @param targetClass the class token determining the column value type, or {@code null}
      * @return an empty HBaseColumn instance; the matching primitive constant if {@code targetClass}
      *         is a registered primitive type, otherwise {@link #EMPTY_OBJECT_COLUMN}
      * @see #isNull()
@@ -307,13 +307,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
     public static <T> SortedSet<HBaseColumn<T>> asSortedSet(final T value, final Comparator<HBaseColumn<?>> comparator) throws IllegalArgumentException {
-        N.checkArgNotNull(comparator, cs.comparator);
-
-        final SortedSet<HBaseColumn<T>> set = new TreeSet<>(comparator);
-
-        set.add(HBaseColumn.valueOf(value));
-
-        return set;
+        return asSortedSet(value, LATEST_TIMESTAMP, comparator);
     }
 
     /**
@@ -376,12 +370,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
      * @return a mutable {@link Map} with the version as key and the HBaseColumn as value
      */
     public static <T> Map<Long, HBaseColumn<T>> asMap(final T value) {
-        final HBaseColumn<T> hbaseColumn = HBaseColumn.valueOf(value);
-
-        // return N.toMap(hbaseColumn.version(), hbaseColumn);
-        final Map<Long, HBaseColumn<T>> map = N.newHashMap(1);
-        map.put(hbaseColumn.version(), hbaseColumn);
-        return map;
+        return asMap(value, LATEST_TIMESTAMP);
     }
 
     /**
@@ -440,14 +429,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
     public static <T> SortedMap<Long, HBaseColumn<T>> asSortedMap(final T value, final Comparator<Long> comparator) throws IllegalArgumentException {
-        N.checkArgNotNull(comparator, cs.comparator);
-
-        final SortedMap<Long, HBaseColumn<T>> map = new TreeMap<>(comparator);
-        final HBaseColumn<T> hbaseColumn = HBaseColumn.valueOf(value);
-
-        map.put(hbaseColumn.version(), hbaseColumn);
-
-        return map;
+        return asSortedMap(value, LATEST_TIMESTAMP, comparator);
     }
 
     /**
@@ -543,11 +525,9 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
     }
 
     /**
-     * Returns {@code true} if this HBaseColumn is considered null/empty.
-     * A column is considered null/empty if its value is {@code null} and its version is {@code 0},
-     * or if it is equal (by {@link #equals(Object)}) to any of the predefined empty column
-     * constants registered in the internal pool (e.g. {@link #EMPTY_INT_COLUMN},
-     * {@link #EMPTY_OBJECT_COLUMN}, etc.).
+     * Returns {@code true} when the version is zero and either the value is {@code null}
+     * or this column {@linkplain #equals(Object) equals} a predefined empty primitive column
+     * such as {@link #EMPTY_INT_COLUMN}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

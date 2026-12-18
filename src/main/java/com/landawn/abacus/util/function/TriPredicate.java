@@ -120,7 +120,7 @@ public interface TriPredicate<A, B, C> extends Throwables.TriPredicate<A, B, C, 
      * TriPredicate<String, String, String> hasEmptyString =
      *     (s1, s2, s3) -> s1.isEmpty() || s2.isEmpty() || s3.isEmpty();
      * TriPredicate<String, String, String> hasTotalLengthOverTwenty =
-     *     (s1, s2, s3) -> s1.length() + s2.length() + s3.length() > 20;
+     *     (s1, s2, s3) -> (long) s1.length() + s2.length() + s3.length() > 20;
      *
      * TriPredicate<String, String, String> combined = hasEmptyString.or(hasTotalLengthOverTwenty);
      * boolean test1 = combined.test("", "hello", "world");                // returns true (has empty string)

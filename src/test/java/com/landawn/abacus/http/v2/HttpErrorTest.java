@@ -454,6 +454,51 @@ public class HttpErrorTest extends TestBase {
     }
 
     @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void ignoredResultFromACustomClientStillReleasesItsStream() throws Exception {
+        for (final boolean async : new boolean[] { false, true }) {
+            final CountingInput input = new CountingInput();
+            final HttpResponse<Object> response = response(input);
+            when(response.statusCode()).thenReturn(200);
+            final HttpClient client = mock(HttpClient.class);
+            when(client.send(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn(response);
+            when(client.sendAsync(any(java.net.http.HttpRequest.class), any(BodyHandler.class)))
+                    .thenReturn((CompletableFuture) CompletableFuture.completedFuture(response));
+            final HttpRequest request = HttpRequest.create("http://example.test/", client).closeHttpClientAfterExecution(true);
+            assertNull(async ? request.asyncGet(Void.class).join() : request.get(Void.class));
+            assertEquals(0, input.consumed);
+            assertEquals(0, input.closed.getCount());
+            verify(client, times(1)).close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void failedMetadataReadReleasesStreamAndRetainsTheOriginalError() throws Exception {
+        for (final boolean async : new boolean[] { false, true }) {
+            final CountingInput input = new CountingInput();
+            final HttpResponse<Object> response = response(input);
+            final IllegalStateException primary = new IllegalStateException("metadata");
+            final AssertionError cleanup = new AssertionError("close");
+            when(response.headers()).thenThrow(primary);
+            final HttpClient client = mock(HttpClient.class);
+            when(client.send(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn(response);
+            when(client.sendAsync(any(java.net.http.HttpRequest.class), any(BodyHandler.class)))
+                    .thenReturn((CompletableFuture) CompletableFuture.completedFuture(response));
+            doThrow(cleanup).when(client).close();
+            final HttpRequest request = HttpRequest.create("http://example.test/", client).closeHttpClientAfterExecution(true);
+            if (async) {
+                assertSame(primary, assertThrows(CompletionException.class, () -> request.asyncGet(InputStream.class).join()).getCause());
+            } else {
+                assertSame(primary, assertThrows(IllegalStateException.class, () -> request.get(InputStream.class)));
+            }
+            assertArrayEquals(new Throwable[] { cleanup }, primary.getSuppressed());
+            assertEquals(0, input.closed.getCount());
+            verify(client, times(1)).close();
+        }
+    }
+
+    @Test
     public void testCustomResponseHandlerCanStillReadFullErrorBody() throws Exception {
         final byte[] body = "full error".repeat(1000).getBytes(StandardCharsets.UTF_8);
         try (ResponseServer server = server(500, body, "text/plain", false, false)) {

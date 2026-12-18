@@ -26,26 +26,18 @@ import com.landawn.abacus.util.cs;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * ObjBooleanConsumer<String> conditionalPrinter = (message, shouldPrint) -> {
- *     if (shouldPrint) {
+ * ObjBooleanConsumer<String> printIf = (message, enabled) -> {
+ *     if (enabled) {
  *         System.out.println(message);
  *     }
  * };
- * conditionalPrinter.accept("Hello World", true);  // prints "Hello World"
- * conditionalPrinter.accept("Hidden", false);      // prints nothing
+ * printIf.accept("Hello", true);    // prints "Hello"
+ * printIf.accept("Hidden", false);  // prints nothing
  *
- * ObjBooleanConsumer<User> setActiveStatus = (user, isActive) -> {
- *     user.setActive(isActive);
- *     user.setLastModified(new Date());
- * };
- *
- * ObjBooleanConsumer<File> setReadOnly = (file, readOnly) -> {
- *     if (readOnly) {
- *         file.setReadOnly();
- *     } else {
- *         file.setWritable(true);
- *     }
- * };
+ * var flag = new java.util.concurrent.atomic.AtomicBoolean();
+ * ObjBooleanConsumer<java.util.concurrent.atomic.AtomicBoolean> set = java.util.concurrent.atomic.AtomicBoolean::set;
+ * set.accept(flag, true);
+ * flag.get();   // true
  * }</pre>
  *
  * <p>Refer to JDK API documentation at: <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/function/package-summary.html">https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/function/package-summary.html</a></p>

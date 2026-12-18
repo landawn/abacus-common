@@ -310,6 +310,23 @@ public class MapsRemoveTest extends MapsTestSupport {
         assertFalse(Maps.removeIfValue(map, v -> false));
     }
 
+    @Test
+    void removeKeysSnapshotsOnlyDistinctRepetitions() {
+        final Map<String, Integer> map = new HashMap<>();
+        map.put("a", null);
+        map.put("b", 2);
+        final List<String> repeated = Collections.nCopies(Integer.MAX_VALUE, "a");
+        assertTrue(Maps.removeKeys(map, ImmutableCollection.wrap(repeated)));
+        assertFalse(Maps.removeKeys(map, repeated));
+        assertEquals(Map.of("b", 2), map);
+
+        final Multiset<String> keys = N.newMultiset();
+        keys.setCount("ignored", Integer.MAX_VALUE);
+        keys.add("b");
+        assertTrue(Maps.removeKeys(map, ImmutableCollection.wrap(keys)));
+        assertTrue(map.isEmpty());
+    }
+
     // removeKeys
 
     @Test

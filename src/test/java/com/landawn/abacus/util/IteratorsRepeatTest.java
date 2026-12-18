@@ -5,17 +5,655 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.stream.Stream;
 
 public class IteratorsRepeatTest extends IteratorsTestSupport {
+
+    @Test
+    void knownCopySizesRejectTheWholeResultBeforeAllocatingEvenTheFirstRun() {
+        final List<Integer> items = List.of(1, 2, 3);
+        final long copies = 1L << 30; // Each run fits an array, but the complete result cannot.
+        for (final Collection<Integer> source : List.of(items, Arrays.asList(1, 2, 3), new ArrayList<>(items), new LinkedList<>(items), new ArrayDeque<>(items),
+                new LinkedHashSet<>(items))) {
+            for (final ObjIterator<Integer> cycle : List.of(Iterators.cycle(source), Iterators.cycle(source, copies),
+                    Iterators.cycleToSize(source, copies * 3))) {
+                assertEquals(1, cycle.next());
+                checkOversizedCopy(cycle);
+                assertEquals(List.of(2, 3, 1, 2), cycle.limit(4).toList());
+            }
+
+            for (final ObjIterator<Integer> runs : List.of(Iterators.repeatElements(source, copies), Iterators.repeatElementsToSize(source, copies * 3))) {
+                checkOversizedCopy(runs);
+                assertEquals(1, runs.next());
+                assertEquals(copies * 3 - 1, runs.remainingForCopy());
+                checkOversizedCopy(runs);
+                assertEquals(List.of(1, 2, 2), runs.skip(copies - 2).limit(3).toList());
+                assertEquals(2 * copies - 2, runs.count());
+            }
+        }
+    }
+
+    private static void checkOversizedCopy(final ObjIterator<?> values) {
+        assertTrue(values.hasNext());
+        final long left = values.remainingForCopy();
+        // Check the hint before requesting the copy. A regression must not allocate billions of references in the test JVM.
+        assertTrue(left > N.MAX_ARRAY_SIZE);
+        assertThrows(ArithmeticException.class, values::toList);
+        assertThrows(ArithmeticException.class, values::toArray);
+        assertThrows(ArithmeticException.class, values::toImmutableList);
+        assertThrows(ArithmeticException.class, values.limit(Integer.MAX_VALUE)::toList);
+        assertEquals(left, values.remainingForCopy());
+    }
+
+    @Test
+    void aPartiallyCachedFirstPassContributesToEveryRemainingRound() {
+        final Iterable<Integer> input = () -> ObjIterator.of(1, 2, 3);
+        final long rounds = 1L << 30;
+        final ObjIterator<Integer> cycle = Iterators.cycle(input, rounds);
+        assertEquals(1, cycle.next());
+        assertEquals(rounds * 3 - 1, cycle.remainingForCopy());
+        checkOversizedCopy(cycle);
+        assertEquals(List.of(2, 3, 1, 2), cycle.limit(4).toList());
+        assertEquals(rounds * 3 - 5, cycle.remainingForCopy());
+        assertEquals(rounds * 3 - 5, cycle.count());
+
+        final ObjIterator<Integer> repeated = Iterators.repeatElements(input, rounds);
+        checkOversizedCopy(repeated);
+        assertEquals(rounds * 3, repeated.count());
+
+        final ObjIterator<Integer> saturated = Iterators.cycle(() -> Iterators.repeat(1, Long.MAX_VALUE), 2);
+        assertEquals(1, saturated.next());
+        assertEquals(Long.MAX_VALUE, saturated.remainingForCopy());
+        checkOversizedCopy(saturated);
+        assertEquals(List.of(1, 1), saturated.limit(2).toList());
+    }
+
+    @Test
+    void aDistributedRepeatSizesTheLiveInputWhenOpeningIt() {
+        final List<Integer> source = new ArrayList<>(List.of(1, 2, 3));
+        final ObjIterator<Integer> shrinking = Iterators.repeatElementsToSize(source, 8);
+        source.remove(2);
+        assertTrue(shrinking.hasNext());
+        assertEquals(6, shrinking.remainingForCopy());
+        assertEquals(4, Iterators.advance(shrinking, 4));
+        assertEquals(2, shrinking.remainingForCopy());
+        assertEquals(List.of(2, 2), shrinking.toList());
+        assertEquals(0, shrinking.remainingForCopy());
+
+        final ObjIterator<Integer> growing = Iterators.repeatElementsToSize(source, 5);
+        source.add(3);
+        assertTrue(growing.hasNext());
+        assertEquals(5, growing.remainingForCopy());
+        assertEquals(List.of(1, 1, 1, 2, 2), growing.toList());
+    }
+
+    @Test
+    void bulkCycleSizeFollowsReentrantConsumptionAndCallbackFailure() {
+        final ObjIterator<Integer> cycle = Iterators.cycle(new ArrayList<>(List.of(1, 2, 3)), 4);
+        assertEquals(2, Iterators.advance(cycle, 2));
+        assertThrows(IllegalStateException.class, () -> cycle.forEachRemaining(value -> {
+            if (value == 1) {
+                assertEquals(8, cycle.remainingForCopy());
+                assertEquals(2, cycle.next());
+                throw new IllegalStateException();
+            }
+        }));
+        assertEquals(7, cycle.remainingForCopy());
+        assertEquals(List.of(3, 1, 2, 3, 1, 2, 3), cycle.toList());
+        assertEquals(0, cycle.remainingForCopy());
+    }
+
+    @Test
+    void copySizingStartsBeforeTheFirstReadOfALimitedRepeat() {
+        final List<Integer> source = new ArrayList<>(List.of(1, 2, 3));
+        final ObjIterator<Integer> values = Iterators.repeatElementsToSize(source, 1L << 32).limit(Integer.MAX_VALUE);
+        assertEquals(Integer.MAX_VALUE, values.remainingForCopy());
+        assertThrows(ArithmeticException.class, values::toList);
+        // The failed copy must not open this live collection or charge the limit.
+        source.removeFirst();
+        assertEquals(List.of(2, 2), values.limit(2).toList());
+        assertEquals(Integer.MAX_VALUE - 2L, values.remainingForCopy());
+    }
+
+    @Test
+    void anExhaustedLimitContributesZeroToTheNextExpansion() {
+        final ObjIterator<Integer> limited = ObjIterator.of(1, 2).limit(1);
+        final ObjIterator<Integer> repeated = Iterators.repeatElements(() -> limited, 3);
+        final ObjIterator<Integer> cycle = Iterators.cycle(() -> repeated, 4);
+        assertEquals(1, cycle.next());
+        assertFalse(limited.hasNext());
+        assertEquals(0, limited.remainingForCopy());
+        assertEquals(2, repeated.remainingForCopy());
+        assertEquals(11, cycle.remainingForCopy());
+        assertEquals(Collections.nCopies(11, 1), cycle.toList());
+    }
+
+    @Test
+    void nestedCopiesApplyEachLimitAfterExpandingItsInput() {
+        ObjIterator<Integer> current = Iterators.repeat(42, 2);
+        for (int i = 0; i < 10_000; i++) {
+            final ObjIterator<Integer> child = current.limit(20);
+            final ObjIterator<Integer> cycle = Iterators.cycle(() -> child, 3);
+            current = Iterators.repeatElements(() -> cycle, 2);
+            assertEquals(42, current.next());
+        }
+
+        // The outer repeat has one pending copy. Sizing that one-element
+        // result must not recurse through all the earlier consumed prefixes.
+        assertEquals(119, current.remainingForCopy());
+        assertEquals(List.of(42), current.limit(1).toList());
+    }
+
+    @Test
+    void copyBoundsOfACycleRequireAnAvailableSource() {
+        final List<Integer> list = new ArrayList<>(List.of(1));
+        final ObjIterator<Integer> cycle = Iterators.cycleToSize(list, 1_000_000);
+        list.clear();
+        assertEquals(-1, cycle.remainingForCopy());
+        assertThrows(NoSuchElementException.class, cycle::toList);
+
+        final List<Integer> broken = new ArrayList<>(List.of(1)) {
+            @Override
+            public Iterator<Integer> iterator() {
+                throw new IllegalStateException();
+            }
+        };
+        final ObjIterator<Integer> custom = Iterators.cycleToSize(broken, 1_000_000);
+        assertEquals(-1, custom.remainingForCopy());
+        assertThrows(IllegalStateException.class, custom::toList);
+    }
+
+    @Test
+    void aRecursiveLazyRepeatStillFailsAfterTheFirstRejectedRead() {
+        final class RecursiveList extends ArrayList<Integer> {
+            private static final long serialVersionUID = 1L;
+            private ObjIterator<Integer> values;
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return values;
+            }
+        }
+
+        final RecursiveList source = new RecursiveList();
+        source.add(1);
+        source.values = Iterators.repeatElementsToSize(source, 3);
+        assertThrows(IllegalStateException.class, source.values::hasNext);
+        // The first probe has opened the cyclic source. A subsequent size query
+        // must defer to the same read guard even when a new limit wraps it.
+        assertThrows(IllegalStateException.class, source.values.limit(1)::toList);
+    }
+
+    @Test
+    void aClearedInputCannotLeaveAnOversizedCopyHint() {
+        final List<Integer> source = new ArrayList<>(List.of(1, 2));
+        final ObjIterator<Integer> repeated = Iterators.repeatElements(source, Long.MAX_VALUE);
+        final ObjIterator<Integer> sized = Iterators.repeatElementsToSize(source, Long.MAX_VALUE);
+        assertTrue(sized.hasNext());
+        source.clear();
+
+        for (final ObjIterator<Integer> values : List.of(repeated, sized)) {
+            assertEquals(0, values.remainingForCopy());
+            assertEquals(List.of(), values.limit(Long.MAX_VALUE).toList());
+            assertEquals(List.of(), values.toList());
+        }
+    }
+
+    @Test
+    void fixedCyclesRejectOversizedCopiesAndStillAllowSmallSlices() {
+        final ObjIterator<Integer> single = Iterators.cycle(1);
+        final ObjIterator<Integer> pair = Iterators.cycle(1, 2);
+
+        assertThrows(ArithmeticException.class, single::count);
+        assertThrows(ArithmeticException.class, single::toImmutableList);
+        assertThrows(ArithmeticException.class, pair::count);
+        assertEquals(List.of(1, 1, 1), single.limit(3).toList());
+
+        for (final ObjIterator<Integer> values : List.of(pair, Iterators.cycle(List.of(1, 2)), Iterators.cycle(List.of(1, 2), Long.MAX_VALUE),
+                Iterators.cycleToSize(List.of(1, 2), Long.MAX_VALUE))) {
+            assertEquals(1, values.next());
+            assertThrows(ArithmeticException.class, values::toArray);
+            assertThrows(ArithmeticException.class, values::toList);
+            assertThrows(ArithmeticException.class, values::toImmutableList);
+            assertThrows(ArithmeticException.class, values.limit(Integer.MAX_VALUE)::toList);
+            assertEquals(List.of(2, 1, 2), values.limit(3).toList());
+            assertEquals(List.of(1, 2), values.limit(2).toImmutableList());
+        }
+    }
+
+    @Test
+    void oversizedCopiesDoNotConsumeARepeatOrChargeItsLimit() {
+        final ObjIterator<String> source = Iterators.repeat("value", Long.MAX_VALUE);
+        final ObjIterator<String> view = source.limit(Integer.MAX_VALUE);
+
+        for (final ObjIterator<String> values : List.of(source, view)) {
+            assertThrows(NullPointerException.class, () -> values.toArray(null));
+            assertThrows(ArithmeticException.class, values::toArray);
+            assertThrows(ArithmeticException.class, () -> values.toArray(new String[1]));
+            assertThrows(ArithmeticException.class, values::toList);
+        }
+
+        assertThrows(ArithmeticException.class, source::toImmutableList);
+        assertThrows(ArithmeticException.class, source.limit(N.MAX_ARRAY_SIZE + 1L)::toList);
+        assertEquals(Integer.MAX_VALUE - 2, Iterators.advance(view, Integer.MAX_VALUE - 2));
+        assertEquals(List.of("value", "value"), view.toList());
+        assertFalse(view.hasNext());
+        assertEquals(Long.MAX_VALUE - Integer.MAX_VALUE, source.count());
+    }
+
+    @Test
+    void aKnownRunInALazyInputIsCheckedAgainstTheResultAndEveryLimit() {
+        for (final boolean immutable : List.of(false, true)) {
+            final ObjIterator<Integer> repeated = Iterators.repeat(9, Long.MAX_VALUE);
+            final ObjIterator<Integer> input = Iterators.concat(repeated, ObjIterator.just(10));
+            final ObjIterator<Integer> bounded = input.limit(Integer.MAX_VALUE).limit(Long.MAX_VALUE);
+            if (immutable) {
+                assertThrows(ArithmeticException.class, bounded::toImmutableList);
+            } else {
+                assertThrows(ArithmeticException.class, bounded::toList);
+            }
+            assertEquals(List.of(9, 9, 9), bounded.limit(3).toList());
+            assertEquals(Integer.MAX_VALUE - 3L, bounded.count());
+            assertEquals(Long.MAX_VALUE - Integer.MAX_VALUE, repeated.count());
+            assertEquals(List.of(10), input.toList());
+        }
+
+        final ObjIterator<String> values = Iterators.repeatElements(() -> List.of("a", "b").iterator(), Long.MAX_VALUE).limit(Long.MAX_VALUE);
+        assertThrows(ArithmeticException.class, values::toList);
+        // The run becomes known only when the first source value is read.
+        assertEquals(Long.MAX_VALUE - 1, values.count());
+
+        final ObjIterator<String> known = Iterators.repeatElements(List.of("a", "b"), Long.MAX_VALUE).limit(Long.MAX_VALUE);
+        assertThrows(ArithmeticException.class, known::toList);
+        assertEquals(Long.MAX_VALUE, known.count());
+
+        final ObjIterator<String> one = Iterators.concat(Iterators.repeat("x", 5), ObjIterator.just("y"));
+        assertEquals(List.of("x"), one.limit(1).limit(4).toList());
+        assertEquals(List.of("x", "x", "x", "x", "y"), one.toImmutableList());
+    }
+
+    @Test
+    public void largeCycleSkipsPreserveRoundBoundariesAndCheckOnlyTheRemainingCount() {
+        final Iterable<Integer> pair = () -> List.of(10, 20).iterator();
+        final long rounds = Long.MAX_VALUE / 2 + 1;
+        assertEquals(List.of(20), Iterators.cycle(pair, rounds).skip(Long.MAX_VALUE).toList());
+        assertEquals(Long.MAX_VALUE, Iterators.cycle(pair, rounds + 1).skip(3).count());
+        assertEquals(List.of(10, 20, 10, 20), Iterators.cycle(pair).skip(Long.MAX_VALUE).skip(Long.MAX_VALUE).limit(4).toList());
+        assertEquals(List.of(3, 1, 2), Iterators.cycle(1, 2, 3).skip(Long.MAX_VALUE).skip(Long.MAX_VALUE).limit(3).toList());
+        assertEquals(Long.MAX_VALUE, Iterators.cycle(5).limit(Long.MAX_VALUE).count());
+
+        final Multiset<Integer> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add(1, Integer.MAX_VALUE);
+        counts.add(2);
+        final long length = Integer.MAX_VALUE + 1L;
+        assertEquals(List.of(2, 1, 1), Iterators.cycleToSize(counts, length + 2).skip(length - 1).toList());
+    }
+
+    @Test
+    public void skippedAndLimitedRunsConsumeOnlyTheirShare() {
+        final ObjIterator<String> root = Iterators.repeat("a", Long.MAX_VALUE);
+        final ObjIterator<String> prefix = root.limit(Long.MAX_VALUE - 2);
+        assertEquals(Long.MAX_VALUE - 4, prefix.skip(1).skip(1).count());
+        assertFalse(prefix.hasNext());
+        assertEquals(List.of("a", "a"), root.toList());
+
+        final ObjIterator<String> source = Iterators.repeatElements(List.of("a", "b"), Long.MAX_VALUE);
+        assertEquals("b", source.skip(Long.MAX_VALUE).next());
+        assertEquals(Long.MAX_VALUE - 3, Iterators.skipAndLimit(source, 1, Long.MAX_VALUE - 3).count());
+        assertEquals(List.of("b"), source.toList());
+
+        final Multiset<Integer> counts = new Multiset<>(LinkedHashMap.class);
+        counts.add(1, Integer.MAX_VALUE);
+        counts.add(2);
+        final ObjIterator<Integer> distributed = Iterators.repeatElementsToSize(counts, 2L * Integer.MAX_VALUE + 3);
+        // Three copies of the first occurrence and two of every later occurrence.
+        assertEquals(2L * Integer.MAX_VALUE, Iterators.advance(distributed, 2L * Integer.MAX_VALUE));
+        assertEquals(List.of(1, 2, 2), distributed.toList());
+
+        final ObjIterator<Integer> occurrences = counts.iterator();
+        assertEquals(Integer.MAX_VALUE - 1L, occurrences.limit(Integer.MAX_VALUE - 1L).count());
+        assertEquals(List.of(1, 2), occurrences.toList());
+    }
+
+    @Test
+    public void limitedRepeatCommitsOnlyAfterSuccessfulBulkReads() {
+        final ObjIterator<Object> source = Iterators.repeat(123, 5);
+        final ObjIterator<Object> prefix = source.limit(3);
+        assertThrows(ArrayStoreException.class, () -> prefix.toArray(new String[0]));
+        assertEquals(123, source.next());
+        final Integer[] target = { 9, 9, 9, 9, 9 };
+        org.junit.jupiter.api.Assertions.assertSame(target, prefix.toArray(target));
+        assertEquals(Arrays.asList(123, 123, 123, null, 9), Arrays.asList(target));
+        assertEquals(1, source.count());
+        assertFalse(prefix.hasNext());
+    }
+
+    @Test
+    public void repeatCallbacksCanReenterTheIteratorOrFailMidway() {
+        for (final boolean limited : List.of(false, true)) {
+            final ObjIterator<String> root = Iterators.repeat("x", 5);
+            final ObjIterator<String> current = limited ? root.limit(3) : root;
+
+            assertThrows(IllegalStateException.class, () -> current.forEachRemaining(value -> {
+                assertEquals("x", current.next());
+                throw new IllegalStateException();
+            }));
+            assertThrows(java.io.IOException.class, () -> current.foreachRemaining(value -> {
+                assertEquals("x", value);
+                throw new java.io.IOException();
+            }));
+            assertEquals(limited ? 0 : 2, current.count());
+            assertEquals(limited ? 2 : 0, root.count());
+        }
+
+        final ObjIterator<String> root = Iterators.repeat("x", 5);
+        final ObjIterator<String> limited = root.limit(4);
+        limited.forEachRemaining(value -> assertEquals(4, root.count()));
+        assertFalse(limited.hasNext());
+    }
+
+    @Test
+    public void boundedCallbacksSeeTheCommittedCursor() {
+        for (final ObjIterator<Integer> prefix : List.of(Iterators.limit(List.of(1, 2, 3).iterator(), 2),
+                Iterators.skipAndLimit(List.of(0, 1, 2, 3).iterator(), 1, 2), Iterators.repeatElementsToSize(List.of(1, 2), 2),
+                Iterators.cycleToSize(List.of(1, 2), 2))) {
+            final List<Integer> values = new ArrayList<>();
+            prefix.forEachRemaining(value -> {
+                values.add(value);
+                values.add(prefix.next());
+                assertFalse(prefix.hasNext());
+            });
+            assertEquals(List.of(1, 2), values);
+        }
+    }
+
+    @Test
+    public void bulkCountRejectsOverflowAndSupportsTheLongBoundary() {
+        final Iterable<Integer> once = () -> List.of(1, 2).iterator();
+        assertThrows(ArithmeticException.class, () -> Iterators.repeatElements(once, Long.MAX_VALUE).count());
+        assertThrows(ArithmeticException.class, () -> Iterators.cycle(once, Long.MAX_VALUE).count());
+        final ObjIterator<Integer> cycle = Iterators.cycle(once, Long.MAX_VALUE);
+        cycle.next();
+        cycle.next();
+        cycle.next();
+        assertThrows(ArithmeticException.class, cycle::count);
+        assertFalse(cycle.hasNext());
+        assertThrows(ArithmeticException.class, () -> Iterators.concat(Iterators.repeat(1, Long.MAX_VALUE), ObjIterator.of(2)).count());
+        assertThrows(ArithmeticException.class,
+                () -> Iterators.flatMap(List.of(1, 2), i -> (Iterable<Integer>) () -> Iterators.repeat(i, Long.MAX_VALUE)).count());
+        assertEquals(Long.MAX_VALUE, Iterators.repeatElements(once, Long.MAX_VALUE / 2 + 1).skip(1).count());
+    }
+
+    @Test
+    void repeatToSizeUsesTheExactSizeBehindAnImmutableCollection() {
+        final Multiset<String> source = new Multiset<>(LinkedHashMap.class);
+        source.add("first");
+        source.add("rest", Integer.MAX_VALUE);
+        final Collection<String> view = ImmutableCollection.wrap(source);
+        final long length = (long) Integer.MAX_VALUE + 1;
+
+        final ObjIterator<String> repeated = Iterators.repeatElementsToSize(view, length);
+        assertEquals("first", repeated.next());
+        assertEquals("rest", repeated.next());
+        assertEquals(length - 2, repeated.count());
+
+        final ObjIterator<String> shrinking = Iterators.repeatElementsToSize(view, length * 2);
+        source.removeAllOccurrencesOf("rest");
+        assertEquals(List.of("first", "first"), shrinking.toList());
+    }
+
+    @Test
+    void repeatsKeepTheSelectedMultisetRunCompact() {
+        final Multiset<Integer> source = new Multiset<>(LinkedHashMap.class);
+        source.add(7, 1_000);
+        source.add(8, 4);
+        for (final Collection<Integer> input : List.of(source, ImmutableCollection.wrap(source))) {
+            final ObjIterator<Integer> distributed = Iterators.repeatElementsToSize(input, 2 * 1004 + 123);
+            assertEquals(7, distributed.next());
+            // All 123 extra copies belong to the selected group.
+            assertEquals(2_122, distributed.repeatedPrefixSize());
+            assertEquals(2_122, Iterators.indexOf(distributed, 8));
+            assertEquals(7, distributed.count());
+
+            final ObjIterator<Integer> prefix = Iterators.repeatElementsToSize(input, 20);
+            assertEquals(7, prefix.next());
+            assertEquals(19, prefix.repeatedPrefixSize());
+            assertEquals(19, prefix.count());
+
+            final ObjIterator<Integer> repeated = Iterators.repeatElements(input, 3);
+            assertEquals(7, repeated.next());
+            assertEquals(2_999, repeated.repeatedPrefixSize());
+            assertEquals(3_011, repeated.count());
+
+            final ObjIterator<Integer> overflow = Iterators.repeatElements(input, Long.MAX_VALUE);
+            assertEquals(7, overflow.next());
+            assertEquals(Long.MAX_VALUE - 1, overflow.repeatedPrefixSize());
+            assertThrows(ArithmeticException.class, overflow::count);
+        }
+    }
+
+    @Test
+    void cyclesAndRepeatsKeepTheKnownWidthOfWrappedCopies() {
+        final Collection<String> copies = ImmutableCollection.wrap(Collections.nCopies(3, "x"));
+        for (final ObjIterator<String> values : List.of(Iterators.cycle(copies, 5), Iterators.repeatElements(copies, 5))) {
+            assertEquals(15, values.remainingForCopy());
+            assertTrue(values.hasNext());
+            assertEquals(15, values.repeatedPrefixSize());
+            assertEquals(15, values.count());
+        }
+
+        for (final ObjIterator<String> values : List.of(Iterators.cycleToSize(copies, Long.MAX_VALUE),
+                Iterators.repeatElementsToSize(copies, Long.MAX_VALUE))) {
+            assertEquals(Long.MAX_VALUE, values.remainingForCopy());
+            assertEquals(Long.MAX_VALUE - 2, Iterators.advance(values, Long.MAX_VALUE - 2));
+            assertEquals(List.of("x", "x"), values.toList());
+        }
+    }
+
+    @Test
+    public void repeatToSizeDistributesAcrossAllMultisetOccurrences() {
+        final Multiset<String> source = new Multiset<>(LinkedHashMap.class);
+        source.add("first");
+        source.add("rest", Integer.MAX_VALUE);
+        final long total = (long) Integer.MAX_VALUE + 1;
+
+        // A saturated size would give the first element a spurious extra copy.
+        final ObjIterator<String> sameSize = Iterators.repeatElementsToSize(source, total);
+        assertEquals("first", sameSize.next());
+        assertEquals("rest", sameSize.next());
+        assertEquals(total - 2, sameSize.count());
+        assertFalse(sameSize.hasNext());
+
+        final ObjIterator<String> doubled = Iterators.repeatElementsToSize(source, total * 2);
+        assertEquals("first", doubled.next());
+        assertEquals("first", doubled.next());
+        assertEquals("rest", doubled.next());
+        assertEquals(total * 2 - 3, doubled.count());
+        assertEquals(0, doubled.count());
+        assertEquals(Long.MAX_VALUE, Iterators.repeatElementsToSize(source, Long.MAX_VALUE).count());
+        assertEquals(2, Iterators.repeatElementsToSize(source, 2).count());
+    }
+
+    @Test
+    public void repeatToSizeCountsLiveMultisetWithoutOverflow() {
+        final Multiset<Integer> source = Multiset.of(1, 2, 3);
+        final ObjIterator<Integer> shrinking = Iterators.repeatElementsToSize(source, 8);
+        source.remove(3);
+        assertEquals(6, shrinking.count());
+        assertFalse(shrinking.hasNext());
+
+        final ObjIterator<Integer> growing = Iterators.repeatElementsToSize(source, Long.MAX_VALUE);
+        source.add(3, Integer.MAX_VALUE);
+        assertEquals(Long.MAX_VALUE, growing.count());
+        assertFalse(growing.hasNext());
+    }
+
+    @Test
+    public void completedCountsReleaseEvenAnEarlyExhaustedSource() throws Exception {
+        final Iterator<String> input = List.of("a", "b").iterator();
+        final ObjIterator<String> repeated = Iterators.repeatElements(() -> input, 3);
+        assertEquals("a", repeated.next());
+        assertEquals(5, repeated.count());
+        assertNoFieldRetains(repeated, input);
+        assertFalse(repeated.hasNext());
+        assertEquals(0, repeated.count());
+
+        final Iterator<String> shortened = List.of("only").iterator();
+        final List<String> source = new ArrayList<>(List.of("only", "gone")) {
+            @Override
+            public Iterator<String> iterator() {
+                return shortened;
+            }
+        };
+        final ObjIterator<String> sized = Iterators.repeatElementsToSize(source, 6);
+        source.remove(1);
+        assertEquals(3, sized.count());
+        assertNoFieldRetains(sized, shortened);
+        assertNoFieldRetains(sized, source);
+        assertFalse(sized.hasNext());
+        assertEquals(0, sized.count());
+    }
+
+    @Test
+    public void countRetainsTheUnreadTailWhenTheSourceThrows() {
+        final Iterator<String> input = new Iterator<>() {
+            private int pos;
+            private boolean failed;
+
+            @Override
+            public boolean hasNext() {
+                return pos < 3;
+            }
+
+            @Override
+            public String next() {
+                if (pos == 1 && !failed) {
+                    failed = true;
+                    throw new IllegalStateException();
+                }
+                return "n" + pos++;
+            }
+        };
+        final ObjIterator<String> repeated = Iterators.repeatElements(() -> input, 2);
+        assertThrows(IllegalStateException.class, repeated::count);
+        assertEquals(List.of("n1", "n1", "n2", "n2"), repeated.toList());
+    }
+
+    @Test
+    public void repeatToSizeCountUsesActualSourceAndRemainingRepeats() {
+        final List<Integer> live = new ArrayList<>(List.of(1, 2, 3));
+        final ObjIterator<Integer> shrinking = Iterators.repeatElementsToSize(live, 8);
+        live.remove(2);
+        assertEquals(1, shrinking.next());
+        assertEquals(5, shrinking.count());
+        assertFalse(shrinking.hasNext());
+
+        final ObjIterator<Integer> growing = Iterators.repeatElementsToSize(live, Long.MAX_VALUE);
+        live.add(3);
+        assertEquals(Long.MAX_VALUE, growing.count());
+        assertEquals(0, growing.count());
+        assertFalse(growing.hasNext());
+    }
+
+    @Test
+    public void cycleResumesAfterEachFailedCallbackWithoutReplayingTheCurrentRound() {
+        for (final List<Integer> source : List.of(new ArrayList<>(List.of(1, 2, 3)), Arrays.asList(1, 2, 3))) {
+            for (final boolean checked : List.of(false, true)) {
+                final ObjIterator<Integer> iter = Iterators.cycle(source, 2);
+                final List<Integer> seen = new ArrayList<>();
+                seen.add(iter.next());
+                final Consumer<Integer> fail = value -> {
+                    seen.add(value);
+                    throw new IllegalStateException();
+                };
+
+                // Fail in a partial first round, at its end, and twice in the second round.
+                for (int i = 0; i < 4; i++) {
+                    if (checked) {
+                        assertThrows(IllegalStateException.class, () -> iter.foreachRemaining(fail::accept));
+                    } else {
+                        assertThrows(IllegalStateException.class, () -> iter.forEachRemaining(fail));
+                    }
+                }
+
+                assertEquals(List.of(1, 2, 3, 1, 2), seen);
+                assertEquals(List.of(3), iter.toList());
+                assertFalse(iter.hasNext());
+            }
+        }
+    }
+
+    @Test
+    public void bulkTraversalResumesInsideTheFailedRound() {
+        final List<Integer> source = new ArrayList<>(List.of(1, 2, 3));
+        for (final ObjIterator<Integer> iter : List.of(Iterators.cycle(source, 2), Iterators.cycleToSize(source, 6),
+                Iterators.flatMap(List.of(1, 2), ignored -> source))) {
+            final List<Integer> seen = new ArrayList<>();
+            assertThrows(IllegalStateException.class, () -> iter.forEachRemaining(value -> {
+                seen.add(value);
+                if (seen.size() == 4) {
+                    throw new IllegalStateException();
+                }
+            }));
+            assertEquals(List.of(2, 3), iter.toList());
+        }
+    }
+
+    @Test
+    public void failedSourceReadDoesNotDebitLimitOrCycle() {
+        for (final boolean checked : List.of(false, true)) {
+            final Iterable<Integer> source = () -> new Iterator<>() {
+                private int i;
+                private boolean failed;
+
+                @Override
+                public boolean hasNext() {
+                    return i < 4;
+                }
+
+                @Override
+                public Integer next() {
+                    if (i == 1 && !failed) {
+                        failed = true;
+                        throw new IllegalStateException();
+                    }
+                    return i++;
+                }
+            };
+            final List<Integer> fresh = new ArrayList<>(List.of(0, 1, 2, 3)) {
+                @Override
+                public Iterator<Integer> iterator() {
+                    return source.iterator();
+                }
+            };
+            for (final ObjIterator<Integer> iter : List.of(Iterators.limit(source.iterator(), 3), Iterators.skipAndLimit(source.iterator(), 1, 2),
+                    Iterators.cycleToSize(fresh, 3))) {
+                if (checked) {
+                    assertThrows(IllegalStateException.class, () -> iter.foreachRemaining(i -> {
+                    }));
+                } else {
+                    assertThrows(IllegalStateException.class, () -> iter.forEachRemaining(i -> {
+                    }));
+                }
+                assertEquals(List.of(1, 2), iter.toList());
+            }
+        }
+    }
 
     // repeat
 

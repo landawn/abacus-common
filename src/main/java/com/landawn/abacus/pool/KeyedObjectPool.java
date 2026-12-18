@@ -139,12 +139,14 @@ public interface KeyedObjectPool<K, E extends Poolable> extends Pool {
      * <p><b>Execution Order:</b></p>
      * <ol>
      *   <li>Attempts to add the object to the pool using {@link #put(Object, Poolable)}</li>
-     *   <li>If put fails and {@code autoDestroyOnFailedToPut} is {@code true}, destroys the non-null value unless still pooled by identity</li>
+     *   <li>On failure, applies the cleanup rules below if {@code autoDestroyOnFailedToPut} is {@code true}</li>
      *   <li>Returns the success status of the put operation</li>
      * </ol>
      *
      * <p>Cleanup is attempted in a finally block even if an exception occurs. A null value is
      * ignored, and an instance still retained under any key at the cleanup check is not destroyed.
+     * Cleanup also skips an instance whose destruction this pool already invoked during the same
+     * call on this thread, for example when an activity callback closed the pool.
      * Callers must coordinate concurrent ownership transfers of the same instance; the check does
      * not prevent a later admission by another thread.</p>
      *
@@ -159,7 +161,7 @@ public interface KeyedObjectPool<K, E extends Poolable> extends Pool {
      * @param key the key with which the specified value is to be associated, must not be {@code null}
      * @param value the value to be associated with the specified key, must not be {@code null}
      * @param autoDestroyOnFailedToPut if {@code true}, destroys a rejected non-null value unless that
-     *        same instance remains pooled at the cleanup check
+     *        same instance remains pooled or this pool already invoked its destruction reentrantly
      * @return {@code true} if the value was successfully added, {@code false} otherwise
      * @throws IllegalStateException if the pool has been closed
      * @throws IllegalArgumentException if the key or value is null.
@@ -180,8 +182,8 @@ public interface KeyedObjectPool<K, E extends Poolable> extends Pool {
      * Waiting for a slot occurs only when auto-balancing is disabled (or the capacity is {@code 0}).</p>
      *
      * <p>All other {@code put} semantics of {@link #put(Object, Poolable)} still apply: the
-     * previous mapping for {@code key} (if any, and a different instance) is removed and destroyed
-     * before insertion, an already-expired value is rejected ({@code false}), and a configured
+     * previous mapping for {@code key} (if any, and a different instance) is detached before insertion
+     * and destroyed after unlocking, an already-expired value is rejected ({@code false}), and a configured
      * memory measure is consulted. The method returns {@code false} if the timeout elapses before a
      * slot becomes available.</p>
      *
@@ -221,14 +223,14 @@ public interface KeyedObjectPool<K, E extends Poolable> extends Pool {
      * <p>If the put fails (timeout elapsed, capacity could not be freed, the value expired, or
      * memory constraints rejected it) and {@code autoDestroyOnFailedToPut} is {@code true}, the
      * pool calls {@code value.destroy(PUT_ADD_FAILURE)} in a finally block even if an exception is
-     * thrown, unless the value is null or the same instance remains pooled at the cleanup check.</p>
+     * thrown, subject to the ownership rules of {@link #put(Object, Poolable, boolean)}.</p>
      *
      * @param key the key with which the specified value is to be associated, must not be {@code null}
      * @param value the value to be associated with the specified key, must not be {@code null}
      * @param timeout the maximum time to wait for a capacity slot to become available
      * @param unit the time unit of the timeout argument, must not be {@code null}
      * @param autoDestroyOnFailedToPut if {@code true}, destroys a rejected non-null value unless that
-     *        same instance remains pooled at the cleanup check
+     *        same instance remains pooled or this pool already invoked its destruction reentrantly
      * @return {@code true} if the value was successfully added, {@code false} if the timeout elapsed or put failed
      * @throws IllegalStateException if the pool has been closed
      * @throws IllegalArgumentException if the key, value, or unit is null.
@@ -317,8 +319,8 @@ public interface KeyedObjectPool<K, E extends Poolable> extends Pool {
      *
      * <p>Unlike {@link #get(Object)}, {@link #peek(Object)} and {@link ObjectPool#poll()}, the
      * expiry of the mapping is <em>not</em> checked: an expired element that has not yet been
-     * evicted is returned (ownership transferred) and is not destroyed by the pool. Borrowers that
-     * care should test {@code element.activityPrint().isExpired()} before using it.
+     * evicted is returned to the caller. Since removal resets the idle clock, a subsequent
+     * {@code isExpired()} check cannot detect prior idle expiry. The original maximum lifetime still applies.
      *
      * @param key the key whose mapping is to be removed from the pool; a {@code null} key matches no
      *        mapping ({@code null} is returned)
@@ -422,7 +424,7 @@ public interface KeyedObjectPool<K, E extends Poolable> extends Pool {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * KeyedObjectPool.MemoryMeasure<String, CachedData> measure = (key, data) ->
-     *     key.length() * 2 + data.getDataSize();   // uses 2 bytes per char for UTF-16 encoding
+     *     key.length() * 2L + data.getDataSize();   // uses 2 bytes per char for UTF-16 encoding
      *
      * KeyedObjectPool<String, CachedData> pool = PoolFactory.createKeyedObjectPool(
      *     1000, 3000, EvictionPolicy.LAST_ACCESS_TIME,

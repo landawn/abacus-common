@@ -75,6 +75,243 @@ import lombok.NoArgsConstructor;
 
 public class XmlParserImplTest extends TestBase {
 
+    @Test
+    public void rawJsonPayloadPreservesMixedLineEndings() {
+        final RawXmlBean bean = new RawXmlBean();
+        bean.setPayload("{\r\n\"id\":1,\r\"name\":\"A&B\"\n}");
+
+        for (final XmlParser parser : java.util.List.of(ParserFactory.createXmlStAXParser(), ParserFactory.createXmlDOMParser(),
+                ParserFactory.createAbacusXmlStAXParser(), ParserFactory.createAbacusXmlDOMParser(), ParserFactory.createAbacusXmlSAXParser())) {
+            Assertions.assertEquals(bean.getPayload(), parser.deserialize(parser.serialize(bean), RawXmlBean.class).getPayload());
+        }
+    }
+
+    @Test
+    public void plainXmlTypeNamesResolveLikeNestedTypeArguments() {
+        for (final Class<?> type : List.of(java.time.MonthDay.class, java.time.Period.class, java.time.ZoneId.class, java.time.ZoneOffset.class,
+                java.util.Locale.class, java.util.concurrent.atomic.AtomicReference.class, java.util.concurrent.CopyOnWriteArrayList.class,
+                java.util.concurrent.CopyOnWriteArraySet.class, java.util.concurrent.PriorityBlockingQueue.class,
+                java.util.concurrent.ConcurrentSkipListSet.class, java.util.Hashtable.class, java.util.WeakHashMap.class, java.util.Properties.class,
+                java.util.concurrent.ConcurrentNavigableMap.class, java.util.concurrent.ConcurrentSkipListMap.class)) {
+            final String name = type.getSimpleName();
+            assertSame(type, staxParser.resolveTypeAttribute(name).javaType(), name);
+            assertSame(type, staxParser.resolveTypeAttribute("List<" + name + ">").elementType().javaType(), name);
+        }
+
+        for (final XmlParser parser : List.of(staxParser, domParser, ParserFactory.createAbacusXmlStAXParser(), ParserFactory.createAbacusXmlDOMParser(),
+                ParserFactory.createAbacusXmlSAXParser())) {
+            final List<?> values = parser.deserialize("<list type=\"CopyOnWriteArrayList\"><e>text</e></list>", List.class);
+            assertSame(java.util.concurrent.CopyOnWriteArrayList.class, values.getClass());
+            assertEquals(List.of("text"), values);
+        }
+    }
+
+    @Test
+    public void compactXmlInputUsesTheTypesItChecked() {
+        class Options extends XmlDeserConfig {
+            @Override
+            public <T> Type<T> getElementType() {
+                final Type<T> type = super.getElementType();
+                setElementType((Type<?>) null);
+                return type;
+            }
+
+            @Override
+            public <T> Type<T> getMapValueType() {
+                final Type<T> type = super.getMapValueType();
+                setMapValueType((Type<?>) null);
+                return type;
+            }
+        }
+
+        final XmlDeserConfig read = new Options().setElementType(Long.class).setMapValueType(String.class);
+        final JsonDeserConfig compact = AbstractXmlParser.compactJsonConfig(read);
+        assertSame(Long.class, compact.getElementType().javaType());
+        assertSame(String.class, compact.getMapValueType().javaType());
+
+        final Type<?> list = Type.of("List<Object[]>");
+        final Object result = AbstractXmlParser.readContainerText("[[1]]", list, List.class, read.setElementType(Long.class));
+        assertArrayEquals(new Object[] { 1L }, (Object[]) ((List<?>) result).get(0));
+
+        final Type<?> map = Type.of("Map<String, Object>");
+        final Type<?> refined = AbstractXmlParser.withSlotMapTypes(map, map, read.setMapValueType(Long.class));
+        assertSame(Long.class, refined.parameterTypes().get(1).javaType());
+    }
+
+    @Test
+    public void embeddedJsonKeepsTheOptionThatSelectedTheCustomConfig() {
+        final XmlSerConfig write = new XmlSerConfig() {
+            @Override
+            public boolean isWriteLongAsString() {
+                final boolean enabled = super.isWriteLongAsString();
+                setWriteLongAsString(false);
+                return enabled;
+            }
+        };
+        assertTrue(staxParser.getJSC(write.setWriteLongAsString(true)).isWriteLongAsString());
+    }
+
+    @Test
+    public void xmlBeanKeepsItsOpeningTagStyleAndIndentation() {
+        for (final XmlParser parser : List.of(staxParser, ParserFactory.createAbacusXmlStAXParser())) {
+            final XmlSerConfig config = new XmlSerConfig() {
+                @Override
+                public boolean isPrettyFormat() {
+                    final boolean enabled = super.isPrettyFormat();
+                    setPrettyFormat(true);
+                    return enabled;
+                }
+
+                @Override
+                public boolean isTagByPropertyName() {
+                    final boolean enabled = super.isTagByPropertyName();
+                    setTagByPropertyName(false);
+                    return enabled;
+                }
+            };
+            final TestBean bean = new TestBean("tea", 5);
+            assertEquals(parser.serialize(bean), parser.serialize(bean, config));
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class ChangingPrettyFormat {
+        private final XmlSerConfig config = new XmlSerConfig();
+        private TestBean child = new TestBean("tea", 5);
+
+        public TestBean getChild() {
+            config.setPrettyFormat(true);
+            return child;
+        }
+
+        public void setChild(final TestBean child) {
+            this.child = child;
+        }
+    }
+
+    @Test
+    public void getterChangingPrettyPrintCannotInsertNullTextInItsParent() {
+        for (final XmlParser parser : List.of(staxParser, ParserFactory.createAbacusXmlStAXParser())) {
+            final ChangingPrettyFormat bean = new ChangingPrettyFormat();
+            for (final Object value : List.of(bean, List.of(bean, "tail"), new Object[] { bean, "tail" }, Map.of("value", bean))) {
+                final String xml = parser.serialize(value, bean.config.setPrettyFormat(false));
+                assertTrue(bean.config.isPrettyFormat(), xml);
+                assertFalse(xml.contains("null"), xml);
+            }
+        }
+    }
+
+    @Test
+    public void streamPropertyJoinsFragmentsSeparatedByCommentsOnAnUnfilteredReader() throws Exception {
+        final String xml = "<testBean><name>one<!-- gap -->two<?test ok?>three</name><age>5</age></testBean>";
+        for (final AbstractNativeXmlParser parser : List.of(staxParser, new AbacusXmlParserImpl(XmlParserType.StAX))) {
+            final XMLStreamReader reader = XMLInputFactory.newFactory().createXMLStreamReader(new StringReader(xml));
+            try {
+                AbstractXmlParser.moveToRootElement(reader);
+                final TestBean bean = parser.readByStreamParser(reader, new XmlDeserConfig(), Type.of(TestBean.class));
+                assertEquals("onetwothree", bean.getName());
+                assertEquals(5, bean.getAge());
+                assertEquals(XMLStreamConstants.END_ELEMENT, reader.getEventType());
+                assertEquals("testBean", reader.getLocalName());
+            } finally {
+                reader.close();
+            }
+        }
+    }
+
+    @Test
+    public void ignoredMapEntriesStillCountAsChildrenWhenDecidingWhetherToReadCompactText() {
+        final XmlDeserConfig config = new XmlDeserConfig().setIgnoredPropNames(Map.class, Set.of("ignored"));
+        for (final XmlParser parser : List.of(staxParser, domParser)) {
+            final String xml = "<map><ignored><nested>skip me</nested></ignored>{\"other\":5}</map>";
+            assertEquals(Map.of(), parser.deserialize(xml, config, Map.class));
+            assertEquals(Map.of("other", 5), parser.deserialize("<map>{\"other\":5}</map>", config, Map.class));
+        }
+    }
+
+    @Test
+    public void xmlChildrenUseTheConfiguredTypeThatSelectedTheSlot() {
+        class Options extends XmlDeserConfig {
+            @Override
+            public <T> Type<T> getMapValueType() {
+                final Type<T> type = super.getMapValueType();
+                setMapValueType((Type<?>) null);
+                return type;
+            }
+
+            @Override
+            public <T> Type<T> getElementType() {
+                final Type<T> type = super.getElementType();
+                setElementType((Type<?>) null);
+                return type;
+            }
+        }
+
+        for (final XmlParser parser : List.of(staxParser, domParser, new AbacusXmlParserImpl(XmlParserType.StAX), new AbacusXmlParserImpl(XmlParserType.DOM),
+                new AbacusXmlParserImpl(XmlParserType.SAX))) {
+            final XmlDeserConfig config = new Options().setMapValueType(Long.class);
+            final String map = parser instanceof AbacusXmlParserImpl ? "<map><entry><key>key</key><value>5</value></entry></map>" : "<map><key>5</key></map>";
+            assertEquals(Map.of("key", 5L), parser.deserialize(map, config, Map.class));
+            assertEquals(List.of(5L), parser.deserialize("<list><e>5</e></list>", config.setElementType(Long.class), List.class));
+            assertArrayEquals(new Object[] { 5L }, parser.deserialize("<array><e>5</e></array>", config.setElementType(Long.class), Object[].class));
+        }
+    }
+
+    @Test
+    public void compactContainerReadsConstructOnlyTheReturnedValue() {
+        final Type<CountingList> list = Type.of(CountingList.class);
+        final Type<CountingMap> map = Type.of(CountingMap.class);
+        for (final XmlParser parser : List.of(staxParser, domParser)) {
+            CountingList.constructions.set(0);
+            assertEquals(List.of(1, 2), parser.deserialize("<list>[1,2]</list>", list));
+            assertEquals(1, CountingList.constructions.get());
+
+            CountingMap.constructions.set(0);
+            assertEquals(Map.of("a", 1), parser.deserialize("<map>{\"a\":1}</map>", map));
+            assertEquals(1, CountingMap.constructions.get());
+        }
+    }
+
+    public static final class CountingList extends ArrayList<Integer> {
+        private static final long serialVersionUID = 1L;
+        private static final AtomicInteger constructions = new AtomicInteger();
+
+        public CountingList() {
+            constructions.incrementAndGet();
+        }
+    }
+
+    public static final class CountingMap extends LinkedHashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+        private static final AtomicInteger constructions = new AtomicInteger();
+
+        public CountingMap() {
+            constructions.incrementAndGet();
+        }
+    }
+
+    @Test
+    public void nestedCopyOnWriteListConvertsElementsInPlace() {
+        final java.util.List<Object> values = new java.util.concurrent.CopyOnWriteArrayList<>(java.util.List.of(1L, "2", 3));
+        final Object[] container = { values };
+        AbstractXmlParser.typeNestedOpenComponents(container, Type.of("List<Object>[]"), Type.of(Long.class));
+        Assertions.assertSame(values, container[0]);
+        Assertions.assertEquals(java.util.List.of(1L, 2L, 3L), values);
+    }
+
+    @Test
+    public void staxFilterSetupKeepsPrimaryFailureWhenCloseFails() {
+        final IllegalStateException closeFailure = new IllegalStateException("close");
+        final javax.xml.stream.XMLStreamReader reader = new javax.xml.stream.util.StreamReaderDelegate() {
+            @Override
+            public void close() {
+                throw closeFailure;
+            }
+        };
+        final IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class, () -> AbstractXmlParser.filterReader(reader, null));
+        Assertions.assertArrayEquals(new Throwable[] { closeFailure }, failure.getSuppressed());
+    }
+
     private static java.util.Set<Class<?>> approvedTypes() {
         final java.util.Set<Class<?>> types = new java.util.HashSet<>(java.util.Arrays.asList(XmlParserImplTest.class.getDeclaredClasses()));
         types.add(java.time.DayOfWeek.class);
@@ -2792,6 +3029,19 @@ public class XmlParserImplTest extends TestBase {
     }
 
     @Test
+    public void testStaxFragmentedValuesAfterIgnoredProperty() {
+        final String xml = "<testBean><unknown>before<![CDATA[mid]]>after</unknown>"
+                + "<name>a<![CDATA[b]]><![CDATA[]]>c&amp;d</name><age>4<![CDATA[2]]></age></testBean>";
+        final XmlDeserConfig config = new XmlDeserConfig().setIgnoreUnmatchedProperty(true);
+
+        for (final XmlParser parser : List.of(new XmlParserImpl(XmlParserType.StAX), new AbacusXmlParserImpl(XmlParserType.StAX))) {
+            final TestBean bean = parser.deserialize(xml, config, TestBean.class);
+            Assertions.assertEquals("abc&d", bean.getName());
+            Assertions.assertEquals(42, bean.getAge());
+        }
+    }
+
+    @Test
     public void testStaxEmptyCdataChunkDoesNotLeakTextIntoNextValue() {
         final XmlParserImpl stax = new XmlParserImpl(XmlParserType.StAX);
         final XmlParserImpl dom = new XmlParserImpl(XmlParserType.DOM);
@@ -2995,6 +3245,29 @@ public class XmlParserImplTest extends TestBase {
             Assertions.assertEquals("<list><perfG09Child><id>c1</id></perfG09Child><e>s</e><e>o</e><e>[&quot;a,b&quot;, &quot;c&quot;]</e></list>",
                     parser.serialize(new ArrayList<>(Arrays.asList(child, "s", Optional.of("o"), Pair.of("a,b", "c")))));
         }
+    }
+
+    @Test
+    public void testWriteEmptyObject_usesTheValidatedTagStyleAndName() throws IOException {
+        final XmlSerConfig options = new XmlSerConfig() {
+            @Override
+            public NamingPolicy getPropNamingPolicy() {
+                final NamingPolicy current = super.getPropNamingPolicy();
+                setPropNamingPolicy(null);
+                return current;
+            }
+
+            @Override
+            public boolean isTagByPropertyName() {
+                final boolean current = super.isTagByPropertyName();
+                setTagByPropertyName(true);
+                return current;
+            }
+        };
+        options.setFailOnEmptyBean(false).setTagByPropertyName(false).setPropNamingPolicy(NamingPolicy.SNAKE_CASE);
+        final Type<?> type = Type.of(PerfReviewMarker.class);
+        Assertions.assertEquals("<bean name=\"perf_review_marker\"></bean>", r2WriteEmptyObject(type, options));
+        Assertions.assertEquals("<perfReviewMarker></perfReviewMarker>", r2WriteEmptyObject(type, options));
     }
 
     // G11-01: two property-less classes written alternately each keep their own element name
@@ -3692,6 +3965,16 @@ public class XmlParserImplTest extends TestBase {
     // mixed content is still rejected on StAX.
     @Test
     public void testDeserialize_stAXSerializeOnlyNeighboursUnchanged() {
+        final XmlDeserConfig config = new XmlDeserConfig().setValueType("computed", new AbstractStringType("RejectComputedEmptyXmlText") {
+            @Override
+            public String valueOf(final String str) {
+                throw new IllegalArgumentException("Unexpected text " + str);
+            }
+        });
+        final G131Holder empty = staxParser.deserialize("<g131Holder><computed/><after>z</after></g131Holder>", config, G131Holder.class);
+        assertNull(empty.getComputed());
+        assertEquals("z", empty.getAfter());
+
         final G131Holder plain = staxParser.deserialize("<g131Holder><computed>ab</computed><count>7</count><after>z</after></g131Holder>", null,
                 G131Holder.class);
         Assertions.assertNull(plain.getComputed());

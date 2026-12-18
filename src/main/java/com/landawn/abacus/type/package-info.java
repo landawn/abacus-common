@@ -43,6 +43,23 @@
  * that class in {@link Type#javaType()} while keeping the JDBC family name in {@link Type#name()}.
  * These handlers transfer JDBC values directly and do not reconstruct them from strings.</p>
  *
+ * <p>The streams and readers returned by {@link BlobInputStreamType}, {@link ClobAsciiStreamType},
+ * {@link ClobReaderType} and {@link NClobReaderType} own their JDBC locators. Use try-with-resources
+ * to close them. Closing attempts to release the locator even when closing the driver stream fails.
+ * If both operations fail, a distinct release failure is suppressed on the close failure.</p>
+ *
+ * <p>When a built-in JDBC handler acquires a stream or locator for a wrapper, the creator takes
+ * ownership on success. A failed SQL null check, a discarded SQL NULL, or a creator that throws
+ * or returns null causes the handler to release the resource. A custom handler may return a shared
+ * object and remains responsible for its own resource policy.</p>
+ *
+ * <p>Tuples, indexed and timed values, HBase columns, generic optional and nullable wrappers,
+ * and JSON/XML containers with named element formats share a 256-level nesting limit
+ * with mutable wrappers such as holders and pairs. Exceeding it
+ * raises {@link com.landawn.abacus.exception.ParsingException} when rendering a serialized value
+ * or {@link IllegalArgumentException} during plain appending. HBase columns use their serialized
+ * value even when appending. The limit applies to the active path, so siblings can share values.</p>
+ *
  * <p>Concrete {@code *Type} classes in this package are the registered implementations. Prefer
  * {@link Type#of} over constructing them. For capturing generics at a call site, use
  * {@link com.landawn.abacus.util.TypeReference}.</p>

@@ -14,8 +14,12 @@
 
 package com.landawn.abacus.http;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.PushbackInputStream;
 import java.nio.charset.Charset;
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -30,8 +34,11 @@ import java.util.Map;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Beans;
+import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.URLEncodedUtil;
 import com.landawn.abacus.util.cs;
 
@@ -263,13 +270,13 @@ public class HttpResponse {
      * @return an unmodifiable map of header names to their values; an empty unmodifiable map if no headers were received (never {@code null})
      */
     public Map<String, List<String>> headers() {
-        return headers == null ? Collections.emptyMap() : headers;
+        return headers;
     }
 
     /**
      * Returns a copy of the raw response body as a byte array.
-     * Each call returns a new defensive copy of the internal byte array to prevent
-     * external modification of the response state.
+     * Each call copies the supplied body to prevent external modification of the response state.
+     * If the body was absent, this method returns a shared empty array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -293,9 +300,10 @@ public class HttpResponse {
      *   <li>{@code byte[].class} - returns a copy of the raw response bytes</li>
      *   <li>Any other class - deserializes based on content format (JSON, XML, Kryo,
      *       form URL-encoded). For unknown/{@code NONE} content formats a best-effort
-     *       {@link N#convert(Object, Class)} is attempted before falling through to the JSON parser, except for
-     *       array and {@link java.util.Collection} targets, which always go to the JSON parser (as {@link HttpClient}
-     *       does), so a JSON array body served as {@code text/plain} still yields its elements.</li>
+     *       {@link N#convert(Object, Class) N.convert(Object, Class)} is attempted before falling through to the JSON parser. Arrays,
+     *       {@link Collection} and {@link Map} targets go directly to the JSON parser, as in {@link HttpClient}.
+     *       A JSON array served as {@code text/plain} still yields its elements. An empty or whitespace-only
+     *       body yields an empty map for {@code Map.class}.</li>
      *   <li>{@code Object.class} with an unknown/{@code NONE} content format - a body whose text (ignoring surrounding
      *       whitespace) starts with <code>{</code> or {@code [} and is well-formed JSON is parsed into a
      *       {@link java.util.Map} or {@link java.util.List}; any other body (plain text, a JSON scalar such as
@@ -360,8 +368,10 @@ public class HttpResponse {
      * derives it from the response {@code Content-Type}, falling back to the request charset and then UTF-8.
      *
      * <p>For an unknown/{@code NONE} content format the rules of {@link #body(Class)} apply: a best-effort
-     * {@link N#convert(Object, Type)} is attempted before falling through to the JSON parser, except for array and
-     * {@link java.util.Collection} targets, which always go to the JSON parser. An {@code Object} target is the
+     * {@link N#convert(Object, Type) N.convert(Object, Type)} is attempted before falling through to the JSON parser, except for arrays,
+     * {@link Collection} and {@link Map} targets, which always go to the JSON parser. For example,
+     * {@code Map<String, Integer>} receives an empty map for an empty or whitespace-only body. Request a
+     * {@link LinkedHashMap} when entry order matters. An {@code Object} target is the
      * special case: a body whose text (ignoring surrounding whitespace) starts with <code>{</code> or {@code [} and
      * is well-formed JSON is parsed into a {@link java.util.Map} or {@link java.util.List}; any other body (plain
      * text, a JSON scalar such as {@code 123}, malformed JSON, or an empty body) is returned unchanged as the
@@ -422,10 +432,10 @@ public class HttpResponse {
                 }
 
                 return (T) InternalUtil.decodeUrlQueryToBean(text, respCharset, resultType.reflectType());
-            } else if (bodyFormat != null && bodyFormat.name().contains("JSON")) {
+            } else if (ContentFormat.JSON.contentType().equals(bodyFormat.contentType())) {
                 return body.length == 0 ? N.fromJson("", resultType)
                         : N.fromJson(new InputStreamReader(new ByteArrayInputStream(body), respCharset), resultType);
-            } else if (bodyFormat != null && bodyFormat.name().contains("XML")) {
+            } else if (ContentFormat.XML.contentType().equals(bodyFormat.contentType())) {
                 // Ensure XML parser availability is validated via getParser (throws IllegalArgumentException instead of NPE).
                 final var xmlParser = HttpUtil.getParser(bodyFormat);
                 return body.length == 0 ? xmlParser.deserialize("", resultType)
@@ -441,7 +451,7 @@ public class HttpResponse {
                     return (T) parseUntypedBodyOrText(text, bodyFormat);
                 }
 
-                if (isUntypedFormat(bodyFormat) && !isArrayOrCollection(rawTarget)) {
+                if (isUntypedFormat(bodyFormat) && !isContainer(rawTarget)) {
                     try {
                         return N.convert(text, resultType);
                     } catch (final RuntimeException ignored) {
@@ -453,16 +463,50 @@ public class HttpResponse {
         }
     }
 
+    /** Reads an already decompressed response body for both URLConnection and OkHttp. The caller owns the stream. */
+    static <T> T readBody(final InputStream input, final ContentFormat format, final Charset charset, final Class<T> resultClass) throws IOException {
+        if (resultClass == String.class) {
+            return resultClass.cast(IOUtil.readAllToString(input, charset));
+        } else if (resultClass == byte[].class) {
+            return resultClass.cast(IOUtil.readAllBytes(input));
+        } else if (format == ContentFormat.FORM_URL_ENCODED) {
+            return URLEncodedUtil.decode(IOUtil.readAllToString(input, charset), charset, resultClass);
+        } else if (isUntypedFormat(format) && !isContainer(resultClass) && !Beans.isBeanClass(resultClass)) {
+            return decodeUntypedBody(IOUtil.readAllToString(input, charset), format, resultClass);
+        }
+
+        final var parser = HttpUtil.getParser(format);
+        // Stream parsers can reject empty input. Match body(Class) by using their empty-string defaults
+        // for JSON and XML, and the result type's default for binary Kryo.
+        final PushbackInputStream body = new PushbackInputStream(input, 1);
+        final int firstByte = body.read();
+        if (firstByte < 0) {
+            return format == ContentFormat.KRYO ? N.defaultValueOf(resultClass) : parser.deserialize("", resultClass);
+        }
+
+        body.unread(firstByte);
+        if (format == ContentFormat.KRYO) {
+            return parser.deserialize(body, resultClass);
+        }
+
+        final BufferedReader reader = Objectory.createBufferedReader(IOUtil.newInputStreamReader(body, charset));
+        try {
+            return parser.deserialize(reader, resultClass);
+        } finally {
+            Objectory.recycle(reader);
+        }
+    }
+
     static <T> T decodeUntypedBody(final String text, final ContentFormat bodyFormat, final Class<T> resultClass) {
         if (isUntypedFormat(bodyFormat) && Object.class.equals(resultClass)) {
             return (T) parseUntypedBodyOrText(text, bodyFormat);
         }
 
-        if (isUntypedFormat(bodyFormat) && !isArrayOrCollection(resultClass)) {
+        if (isUntypedFormat(bodyFormat) && !isContainer(resultClass)) {
             try {
                 return N.convert(text, resultClass);
             } catch (final RuntimeException ignored) {
-                // N.convert can't handle compound types (beans, collections); fall through.
+                // Fall through to parser path for compound types.
             }
         }
 
@@ -478,12 +522,17 @@ public class HttpResponse {
      * {@code null} for an empty one.</p>
      *
      * @param text the decoded body text
+     * @param bodyFormat the untyped response format used to select the fallback parser
      * @return the parsed JSON object/array, or {@code text} itself
      */
     private static Object parseUntypedBodyOrText(final String text, final ContentFormat bodyFormat) {
-        final String trimmed = text.strip();
+        // The parser consumes the original text, so inspect its first token without copying the entire body.
+        int start = 0;
+        while (start < text.length() && Character.isWhitespace(text.charAt(start))) {
+            start++;
+        }
 
-        if (!trimmed.isEmpty() && (trimmed.charAt(0) == '{' || trimmed.charAt(0) == '[')) {
+        if (start < text.length() && (text.charAt(start) == '{' || text.charAt(start) == '[')) {
             try {
                 return HttpUtil.getParser(bodyFormat).deserialize(text, Object.class);
             } catch (final RuntimeException ignored) {
@@ -500,18 +549,14 @@ public class HttpResponse {
         return format == null || (format != ContentFormat.KRYO && format.contentType().isEmpty());
     }
 
-    // N.convert does not reject a String for these targets: it wraps it as the only element whenever the
-    // element type accepts a String, so a JSON array body would come back as a one-element container.
-    static boolean isArrayOrCollection(final Class<?> cls) {
-        return cls.isArray() || Collection.class.isAssignableFrom(cls);
+    // N.convert can wrap a whole JSON array as a single element or turn blank text into a null map.
+    // Use the same parser for containers in buffered responses and direct client reads.
+    private static boolean isContainer(final Class<?> cls) {
+        return cls.isArray() || Collection.class.isAssignableFrom(cls) || Map.class.isAssignableFrom(cls);
     }
 
     private static Map<String, List<String>> copyHeaders(final Map<String, List<String>> headers) {
-        if (headers == null) {
-            return null;
-        }
-
-        if (headers.isEmpty()) {
+        if (headers == null || headers.isEmpty()) {
             return Collections.emptyMap();
         }
 
@@ -543,9 +588,7 @@ public class HttpResponse {
      * Computes the hash code for this HttpResponse.
      * The hash code is based on the request URL, status code, message, headers, body format,
      * response charset, and body content.
-     * Headers and body are taken from the normalized public accessors ({@link #headers()} and {@link #body()}),
-     * so a response with {@code null} headers (or body) hashes the same as one with an empty headers map
-     * (or empty body), consistent with {@link #equals(Object)}.
+     * Absent headers and bodies hash the same as empty ones, consistent with {@link #equals(Object)}.
      *
      * @return the hash code value for this object
      */
@@ -566,9 +609,8 @@ public class HttpResponse {
      * Determines whether this HttpResponse is equal to another object.
      * Two HttpResponse objects are considered equal if they have the same request URL,
      * status code, message, headers, body format, response charset, and body content.
-     * Headers and body are compared using the normalized public accessors ({@link #headers()} and
-     * {@link #body()}), so {@code null} and empty are treated as equivalent (e.g. a response with
-     * {@code null} headers equals one with an empty headers map, and likewise for the body).
+     * Absent headers and bodies compare equal to empty ones. Request and response timestamps
+     * do not participate in the comparison.
      *
      * @param obj The object to compare with
      * @return {@code true} if the objects are equal, {@code false} otherwise

@@ -2,9 +2,14 @@ package com.landawn.abacus.type;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -68,6 +73,52 @@ class NumberFactoryParameterReview20261003Test extends TestBase {
         assertNull(type.valueOf((String) null));
         assertNull(type.valueOf(""));
         assertThrows(UnsupportedOperationException.class, () -> Type.of(Number.class).valueOf("42"));
+    }
+
+    @Test
+    void unsupportedArgumentChainLeavesTheOriginalFailureAndAllowsAnOuterFallback() {
+        final Type<UnsupportedArgument> argument = Type.of(UnsupportedArgument.class);
+        final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class, () -> argument.valueOf("42"));
+        assertTrue(failure.getMessage().contains(NumberOnlyFactory.class.getName()), failure.getMessage());
+        assertNull(argument.valueOf(""));
+
+        final Type<OuterFallback> outer = Type.of(OuterFallback.class);
+        assertEquals(42, outer.valueOf("42").intValue());
+        assertThrows(NumberFormatException.class, () -> outer.valueOf("unreadable"));
+        assertEquals(-1, outer.valueOf("-1").intValue());
+    }
+
+    @Test
+    void soleFallbackInTheMiddleOfACycleRemainsUsableFromEveryEntryPoint() {
+        // A -> B -> C -> A. C must not be published while waiting on A. After B selects
+        // its int constructor, a new lookup of C can reuse the completed A handler.
+        assertEquals(43, Type.of(RetryA.class).valueOf("42").intValue());
+        assertEquals(42, Type.of(RetryB.class).valueOf("42").intValue());
+        assertEquals(44, Type.of(RetryC.class).valueOf("42").intValue());
+        assertSame(Type.of(RetryC.class), Type.of(RetryC.class.getCanonicalName()));
+    }
+
+    @Test
+    void oppositeFirstLookupsCannotPublishMutuallyDeferredCreators() throws Exception {
+        final var executor = Executors.newFixedThreadPool(2);
+        final CyclicBarrier start = new CyclicBarrier(2);
+        try {
+            final var left = executor.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return Type.of(Left.class);
+            });
+            final var right = executor.submit(() -> {
+                start.await(10, TimeUnit.SECONDS);
+                return Type.of(Right.class);
+            });
+            for (final Type<?> handler : new Type<?>[] { left.get(10, TimeUnit.SECONDS), right.get(10, TimeUnit.SECONDS) }) {
+                assertThrows(UnsupportedOperationException.class, () -> handler.valueOf("42"));
+                assertSame(handler, Type.of(handler.javaType()));
+                assertThrows(UnsupportedOperationException.class, () -> Type.of(handler.javaType()).valueOf("43"));
+            }
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     private abstract static class TestNumber extends Number {
@@ -263,6 +314,76 @@ class NumberFactoryParameterReview20261003Test extends TestBase {
         @Override
         public long longValue() {
             return value;
+        }
+    }
+
+    private abstract static class NumericValue extends TestNumber {
+        private final int raw;
+
+        NumericValue(final int raw) {
+            this.raw = raw;
+        }
+
+        @Override
+        public long longValue() {
+            return raw;
+        }
+    }
+
+    private static final class UnsupportedArgument extends NumericValue {
+        public UnsupportedArgument(final NumberOnlyFactory value) {
+            super(value.intValue());
+        }
+    }
+
+    private static final class OuterFallback extends NumericValue {
+        private final UnsupportedArgument value;
+
+        public OuterFallback(final int raw) {
+            super(raw);
+            value = null;
+        }
+
+        public static OuterFallback of(final UnsupportedArgument value) {
+            throw new AssertionError("A creator with an unsupported argument must not be called");
+        }
+    }
+
+    private static final class RetryA extends NumericValue {
+        public RetryA(final RetryB value) {
+            super(value.intValue() + 1);
+        }
+    }
+
+    private static final class RetryB extends NumericValue {
+        private final RetryC value;
+
+        public RetryB(final RetryC value) {
+            super(value.intValue() + 1);
+            this.value = value;
+        }
+
+        public RetryB(final int raw) {
+            super(raw);
+            value = null;
+        }
+    }
+
+    private static final class RetryC extends NumericValue {
+        public RetryC(final RetryA value) {
+            super(value.intValue() + 1);
+        }
+    }
+
+    private static final class Left extends NumericValue {
+        public Left(final Right value) {
+            super(value.intValue());
+        }
+    }
+
+    private static final class Right extends NumericValue {
+        public Right(final Left value) {
+            super(value.intValue());
         }
     }
 }

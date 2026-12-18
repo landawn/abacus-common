@@ -186,8 +186,7 @@ public class ReviewFixes20261126cParserTypeTest extends TestBase {
         a[0] = "x";
         a[1] = a;
 
-        // AbstractType.toString is inherited by the handlers that do not render arrays themselves, e.g. the Object
-        // handler (ObjectArrayType has its own toString, documented as not cycle-safe).
+        // The Object handler inherits AbstractType.toString. The array handler also delegates nonempty arrays there.
         final Type<Object> objectType = Type.of(Object.class);
 
         assertEquals("[x, [...]]", objectType.toString(a));

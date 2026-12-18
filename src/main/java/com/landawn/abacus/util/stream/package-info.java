@@ -22,6 +22,21 @@
  * intermediate operations are generally lazy, with eager behavior documented on individual methods;
  * a terminal operation consumes the pipeline once and closes it.</p>
  *
+ * <p>For manual traversal with {@link BaseStream#iterator()}, keep the stream in a try-with-resources
+ * statement. Reaching the end of the iterator or leaving the loop early does not guarantee that close handlers run.</p>
+ * <pre>{@code
+ * try (Stream<String> lines = Stream.ofLines(new java.io.StringReader("first\n\nlast"), true)) {
+ *     java.util.Iterator<String> it = lines.iterator();
+ *     while (it.hasNext()) {
+ *         String line = it.next();
+ *         if (line.isEmpty()) {
+ *             break;
+ *         }
+ *         System.out.println(line);   // prints only "first"
+ *     }
+ * }
+ * }</pre>
+ *
  * <p>{@link Collectors} (and nested {@code MoreCollectors}) accumulate streams into lists, sets, maps,
  * multimaps, primitive lists, immutable collections, and statistical summaries. Extended iterators
  * ({@link IteratorEx}, {@link ObjIteratorEx}, and the primitive {@code *IteratorEx} types) back the

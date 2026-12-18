@@ -40,6 +40,39 @@ import com.landawn.abacus.util.u.Optional;
 
 public class ExceptionUtilTest extends TestBase {
 
+    @Test
+    public void wrapperUnwrappingUsesOneCauseReadPerStep() {
+        final AtomicInteger probes = new AtomicInteger();
+        final IOException failure = new IOException("first");
+        final ExecutionException wrapper = new ExecutionException(failure) {
+            @Override
+            public Throwable getCause() {
+                return probes.getAndIncrement() == 0 ? failure : null;
+            }
+        };
+
+        assertSame(failure, ExceptionUtil.toRuntimeException(wrapper).getCause());
+        assertEquals(1, probes.get());
+    }
+
+    @Test
+    public void cyclicCauseQueriesVisitEachExceptionOnce() {
+        final Exception first = new Exception();
+        final Exception second = new Exception();
+        final IOException third = new IOException();
+        first.initCause(second);
+        second.initCause(third);
+        third.initCause(second);
+
+        final AtomicInteger visits = new AtomicInteger();
+        assertFalse(ExceptionUtil.hasCause(first, cause -> visits.incrementAndGet() == 4));
+        assertEquals(3, visits.get());
+        assertTrue(ExceptionUtil.hasIOCause(first));
+        assertFalse(ExceptionUtil.hasSQLCause(first));
+        assertSame(third, ExceptionUtil.findCause(first, IOException.class).orElseNull());
+        assertSame(second, ExceptionUtil.findCause(first, cause -> cause == second).orElseNull());
+    }
+
     public static class CustomCheckedException extends Exception {
         public CustomCheckedException(String message) {
             super(message);

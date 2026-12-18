@@ -258,7 +258,7 @@ class StreamFlatMapCleanupReview20261009Test extends TestBase {
         final IllegalStateException failure = new IllegalStateException("active child close");
         final ChildProbe child = new ChildProbe(path.method().getReturnType(), () -> {
         }, () -> {
-            if (blockRead.get()) {
+            if (blockRead.compareAndSet(true, false)) {
                 reading.countDown();
                 await(releaseRead, 15);
             }
@@ -289,13 +289,14 @@ class StreamFlatMapCleanupReview20261009Test extends TestBase {
 
         try {
             await(reading);
+            assertEquals(insideNext ? 1 : 0, child.nextCalls.get());
             closer = startReader("flatMap active child cancellation", () -> {
                 flattened.close();
                 return null;
             });
 
-            // Also close during the child.hasNext() inside outer next(): clearing cur there used to cause an NPE
-            // between its two reads. A throwing child close belongs to the closer, not the blocked reader.
+            // A buffered next() reads the child directly. Cancel during that read or during the
+            // initial probe and verify a throwing child close belongs to the closer.
             assertCloseResult(closer, throwingClose, failure);
             assertEquals(1, childCloses.get());
             assertEquals(1, releaseRead.getCount());
@@ -519,6 +520,7 @@ class StreamFlatMapCleanupReview20261009Test extends TestBase {
                 @Override
                 public Integer next() {
                     nextCalls.incrementAndGet();
+                    reading.run();
                     if (emitted) {
                         throw new NoSuchElementException();
                     }

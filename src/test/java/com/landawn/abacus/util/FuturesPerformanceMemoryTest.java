@@ -217,13 +217,16 @@ public class FuturesPerformanceMemoryTest extends TestBase {
             assertEquals(0, pending.getNumberOfDependents());
         }
 
-        // G031-01: an unchecked exception thrown by an input's isDone() during the poll keeps its old outcome:
-        // a CancellationException reads as done, anything else propagates unchanged.
+        // An exception from an input's status check cannot establish completion of the aggregate.
+        // Even CancellationException must propagate when thrown by isDone() rather than get().
         @Test
         void testAnyOfIsDone_inputIsDoneThrowsDuringPoll() {
-            final FlipFuture cancelling = new FlipFuture(null, null, new java.util.concurrent.CancellationException("from isDone"));
-            assertTrue(Futures.anyOf(cancelling, new java.util.concurrent.CompletableFuture<String>()).isDone());
+            final java.util.concurrent.CancellationException cancelled = new java.util.concurrent.CancellationException("from isDone");
+            final FlipFuture cancelling = new FlipFuture(null, null, cancelled);
+            final ContinuableFuture<String> aggregate = Futures.anyOf(cancelling, new java.util.concurrent.CompletableFuture<String>());
+            assertSame(cancelled, assertThrows(java.util.concurrent.CancellationException.class, aggregate::isDone));
             assertEquals(2, cancelling.isDoneCalls.get());
+            assertEquals(0, cancelling.getCalls.get());
 
             final IllegalStateException boom = new IllegalStateException("boom");
             final FlipFuture failing = new FlipFuture(null, null, boom);

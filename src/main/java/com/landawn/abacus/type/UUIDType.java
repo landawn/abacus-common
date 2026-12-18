@@ -20,10 +20,8 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.Strings;
 
 /**
- * Type handler for {@link java.util.UUID} objects.
- * This class provides serialization, deserialization, and type conversion capabilities
- * for UUID instances. It handles conversion between UUID objects and their standard
- * string representation in the format "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx".
+ * Converts {@link java.util.UUID} values to and from canonical UUID text.
+ * The parser requires five groups of ASCII hexadecimal digits of lengths 8, 4, 4, 4 and 12.
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -32,9 +30,7 @@ import com.landawn.abacus.util.Strings;
  * String str = type.stringOf(uuid);   // Returns the UUID string representation
  * }</pre>
  *
- * <p>Like the other JDK value handlers outside the primary/number/string/enum families (the {@code java.time}
- * handlers, {@code URI}, {@code URL}, ...), this handler does not override {@link #isImmutable()}, which therefore
- * reports {@code false}.</p>
+ * <p>This handler inherits {@link #isImmutable()}, which reports {@code false}.</p>
  */
 public class UUIDType extends AbstractType<UUID> {
 
@@ -52,19 +48,9 @@ public class UUIDType extends AbstractType<UUID> {
     }
 
     /**
-     * Returns the Class object representing the UUID class.
-     * <p>
-     * This method returns {@code UUID.class}, which is the Class object for the
-     * {@link java.util.UUID} class that this UUIDType handles.
-     * </p>
+     * Returns the Java class handled by this type.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<UUID> uuidType = TypeFactory.getType(UUID.class);
-     * Class<UUID> clazz = uuidType.javaType();   // Returns UUID.class
-     * }</pre>
-     *
-     * @return the Class object for UUID.class
+     * @return {@code UUID.class}
      */
     @Override
     public Class<UUID> javaType() {
@@ -72,25 +58,7 @@ public class UUIDType extends AbstractType<UUID> {
     }
 
     /**
-     * Converts a UUID instance to its string representation.
-     * <p>
-     * This method returns the standard string representation of the UUID in the format
-     * "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" where 'x' is a hexadecimal digit.
-     * If the input UUID is {@code null}, this method returns {@code null}.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<UUID> type = TypeFactory.getType(UUID.class);
-     * UUID uuid = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
-     * String str = type.stringOf(uuid);   // Returns "550e8400-e29b-41d4-a716-446655440000"
-     * }</pre>
-     *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
+     * Formats a UUID using lowercase hexadecimal digits and hyphens.
      *
      * @param x the UUID instance to convert to string
      * @return the string representation of the UUID, or {@code null} if the input is null
@@ -103,24 +71,9 @@ public class UUIDType extends AbstractType<UUID> {
     }
 
     /**
-     * Parses a string representation to create a UUID instance.
-     * <p>
-     * This method creates a UUID instance from the provided string using {@link UUID#fromString(String)}.
-     * The string must be in the standard UUID format "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-     * where 'x' is a hexadecimal digit. If the string is {@code null}, empty, or blank, this method returns {@code null}.
-     * Leading and trailing whitespace is trimmed before parsing.
-     * </p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Type<UUID> type = TypeFactory.getType(UUID.class);
-     * UUID uuid = type.valueOf("550e8400-e29b-41d4-a716-446655440000");
-     * // uuid represents the parsed UUID object
-     * }</pre>
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * Parses a UUID after applying {@link String#trim()}. Uppercase and lowercase
+     * hexadecimal digits are accepted. Shortened groups such as {@code "1-1-1-1-1"}
+     * are rejected even on JDKs whose {@link UUID#fromString(String)} accepts them.
      *
      * @param str the string to convert to a UUID
      * @return a UUID instance created from the string, or {@code null} if the string is {@code null}, empty, or blank
@@ -135,7 +88,7 @@ public class UUIDType extends AbstractType<UUID> {
             return null;
         }
 
-        // trim() as in r148 (not strip()): leading control characters are tolerated and Unicode spaces are not removed.
+        // Preserve the historical treatment of leading controls and Unicode spaces.
         final String value = str.trim();
 
         // UUID.fromString accepts shortened hexadecimal groups on some supported JDKs

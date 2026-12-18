@@ -22,6 +22,16 @@ public class AbstractLoggerTest extends TestBase {
 
     private TestLogger logger;
 
+    @Test
+    void explicitArraysUseTheSameFormattingRulesAcrossArities() {
+        assertEquals("{}", AbstractLogger.format("%s", new Object[] { "{}" }));
+        assertEquals("%s null [2]", AbstractLogger.format("%s {}", new Object[] { null, 2 }));
+        assertEquals("1 [2, 3]", AbstractLogger.format("{}", new Object[] { 1, 2, 3 }));
+        final Object[] args = new Object[4096];
+        java.util.Arrays.fill(args, "");
+        assertEquals(" [" + ", ".repeat(args.length - 1) + "]", AbstractLogger.format("", args));
+    }
+
     private static class TestLogger extends AbstractLogger {
         public final List<LogEntry> logs = new ArrayList<>();
         public boolean traceEnabled = true;
@@ -591,17 +601,38 @@ public class AbstractLoggerTest extends TestBase {
         list.add("x");
         list.add(list);
         final String rendered = assertDoesNotThrow(() -> AbstractLogger.format("{}", list));
-        assertEquals(failedMarker(list, StackOverflowError.class), rendered);
+        assertEquals("[x, (this Collection)]", rendered);
 
         final Object[] array = new Object[2];
         array[0] = "x";
         array[1] = array;
-        assertEquals(failedMarker(array, StackOverflowError.class), assertDoesNotThrow(() -> AbstractLogger.format("{}", (Object) array)));
+        assertEquals("[x, [...]]", assertDoesNotThrow(() -> AbstractLogger.format("{}", (Object) array)));
 
         assertDoesNotThrow(() -> logger.info("{}", list));
         assertEquals(1, logger.logs.size());
-        assertEquals(failedMarker(list, StackOverflowError.class), logger.logs.get(0).message);
+        assertEquals(rendered, logger.logs.get(0).message);
         assertEquals("[[1, 2], x]", AbstractLogger.format("{}", List.of(List.of(1, 2), "x")));
+
+        array[1] = list;
+        list.set(1, array);
+        assertEquals("[x, [x, (this Collection)]]", AbstractLogger.format("{}", list));
+        assertEquals("[x, [x, [...]]]", AbstractLogger.format("{}", (Object) array));
+    }
+
+    @Test
+    public void testStackOverflowInCustomConversionStillProducesFailureMarkers() {
+        final Object broken = new Object() {
+            @Override
+            public String toString() {
+                throw new StackOverflowError("recursive custom conversion");
+            }
+        };
+        final Object[] array = { broken };
+        final List<Object> list = List.of(broken);
+        assertEquals(failedMarker(broken, StackOverflowError.class), AbstractLogger.format("{}", broken));
+        assertEquals(failedMarker(array, StackOverflowError.class), AbstractLogger.format("{}", (Object) array));
+        logger.info("{}", list);
+        assertEquals(failedMarker(list, StackOverflowError.class), logger.logs.get(0).message);
     }
 
     @Test

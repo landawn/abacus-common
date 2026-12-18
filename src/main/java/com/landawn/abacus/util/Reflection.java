@@ -15,7 +15,6 @@
 package com.landawn.abacus.util;
 
 import java.lang.reflect.AccessibleObject;
-import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
@@ -41,23 +40,22 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.landawn.abacus.annotation.MayReturnNull;
-import com.landawn.abacus.logging.Logger;
-import com.landawn.abacus.logging.LoggerFactory;
 
 /**
  * A utility class that provides simplified reflection operations with improved performance through caching.
  * This class wraps common reflection tasks like field access, method invocation, and object instantiation
  * in an easy-to-use fluent API.
  *
- * <p>For better performance, add the <a href="https://github.com/EsotericSoftware/reflectasm">reflectasm</a>
- * library to your build path. When available, this class will automatically use ReflectASM for improved
- * reflection performance.</p>
+ * <p>When the optional <a href="https://github.com/EsotericSoftware/reflectasm">ReflectASM</a> library
+ * is available, eligible method calls can use its generated accessors. Field operations use the cached
+ * {@link Field} directly, preserving Java access rules, primitive widening and field hiding.</p>
  *
  * <p>Reflection metadata (fields, constructors, methods) is cached per class with {@link ClassValue},
- * so the cache does not prevent classes and their defining classloaders from being reclaimed.</p>
+ * so the cache does not prevent classes and their defining classloaders from being reclaimed.
+ * Constructor and method lookups keep a bounded number of argument signatures per class and
+ * member name. Frequently changing argument types can cause a signature to be resolved again.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -77,6 +75,8 @@ import com.landawn.abacus.logging.LoggerFactory;
  * @param <T> the type of the target class or object being reflected upon
  */
 public final class Reflection<T> {
+
+    private static final int SIGNATURE_CACHE_LIMIT = 256;
 
     /** Shared empty parameter-type array used for no-argument lookups. */
     @SuppressWarnings("rawtypes")
@@ -106,8 +106,6 @@ public final class Reflection<T> {
 
         isReflectASMAvailable = tmp;
     }
-
-    private static final Logger logger = LoggerFactory.getLogger(Reflection.class);
 
     private static final Module SELF_MODULE = Reflection.class.getModule();
 
@@ -147,27 +145,6 @@ public final class Reflection<T> {
         ClassUtil.setAccessibleQuietly(member, true);
     }
 
-    /**
-     * Names of fields, per reflected class, for which the ReflectASM fast path cannot be used: either the
-     * generated accessor failed to link, or ReflectASM does not expose the resolved field at all (a private
-     * or static field, or a superclass field hidden by it) and rejects it with an
-     * {@code IllegalArgumentException}. The JVM re-raises a resolution failure on every execution of the
-     * generated accessor, {@link ClassValue} caches nothing for a {@code computeValue} that threw, and a
-     * rejection builds the field's description and a stack trace, so without this memo such a field costs
-     * microseconds on every access for the lifetime of the JVM. Both outcomes depend only on the class and
-     * the field, so remembering the first one sends later accesses straight to the plain {@link Field} path.
-     * The set is bounded by the fields the class actually has.
-     */
-    static final ClassValue<Set<String>> asmUnreachableFields = new ClassValue<>() {
-        @Override
-        protected Set<String> computeValue(final Class<?> type) {
-            return ConcurrentHashMap.newKeySet();
-        }
-    };
-
-    /** Guards the one-shot warning in {@link #disableAsmFieldFastPath(String, Throwable)}. */
-    private static final AtomicBoolean asmFieldFallbackWarned = new AtomicBoolean();
-
     /** Field metadata cache whose entries are scoped to, and reclaimed with, their declaring class. */
     static final ClassValue<Map<String, Field>> clsFieldPool = new ClassValue<>() {
         @Override
@@ -196,8 +173,6 @@ public final class Reflection<T> {
 
     private final T instance;
 
-    private final ReflectASM<T> reflectASM;
-
     /**
      * Creates a wrapper for a target class and, optionally, an existing instance.
      *
@@ -207,7 +182,6 @@ public final class Reflection<T> {
     Reflection(final Class<T> targetClass, final T instance) {
         this.cls = targetClass;
         this.instance = instance;
-        reflectASM = isReflectASMAvailable ? new ReflectASM<>(targetClass, instance) : null;
     }
 
     /**
@@ -337,8 +311,7 @@ public final class Reflection<T> {
 
     /**
      * Returns the value of the specified field from the target instance.
-     * If ReflectASM is available, it will be used for better performance for a public, non-static field whose owner and
-     * declaring class are public and exported to all modules at runtime; any other field uses standard reflection.
+     * Uses the cached {@link Field} selected for the reflected class.
      * A field declared in a subclass takes precedence over a field with the same name in a superclass,
      * including when the subclass field is private.
      *
@@ -362,21 +335,6 @@ public final class Reflection<T> {
         try {
             final Field field = getField(fieldName);
 
-            if (instance != null && reflectASM != null && isAsmLinkable(field, false) && !asmUnreachableFields.get(cls).contains(fieldName)) {
-                try {
-                    return reflectASM.get(field);
-                } catch (final IllegalArgumentException e) {
-                    // isAsmLinkable already keeps non-public and static fields away; ReflectASM's table can still lack
-                    // this public field (e.g. one hidden by a same-named field), and the resolved field is then read
-                    // below. Memoizing avoids paying the exception-construction cost on every subsequent access.
-                    asmUnreachableFields.get(cls).add(fieldName);
-                } catch (final RuntimeException | LinkageError e) {
-                    // The generated accessor failed to define/link (e.g. hidden class or incomplete ReflectASM
-                    // deployment); the read has no side effect, so retrying it with standard reflection is safe.
-                    disableAsmFieldFastPath(fieldName, e);
-                }
-            }
-
             ensureAccessible(field, field.getDeclaringClass(), field.getModifiers(), false);
 
             return (V) field.get(instance);
@@ -387,17 +345,11 @@ public final class Reflection<T> {
 
     /**
      * Sets the value of the specified field in the target instance.
-     * If ReflectASM is available, it will be used for better performance for a public, non-static, non-final field of a
-     * public type on a public class, with the owner, declaring class and field type exported to all modules at
-     * runtime; any other field is written with standard reflection.
      * A field declared in a subclass takes precedence over a field with the same name in a superclass.
      * Primitive fields support the unboxing and widening conversions allowed by {@link Field#set(Object, Object)}.
      *
-     * <p>For a {@code final} <i>instance</i> field, standard reflection is used.
-     * The write succeeds only when the JVM's access and field-modification rules permit it.
-     * A {@code static final} field is writable by neither path and is reported through the
-     * {@code RuntimeException} below. This differs from
-     * {@code ReflectASM.set(String, Object)}, which rejects every {@code final} field.</p>
+     * <p>A {@code final} instance field can only be assigned when the JVM permits reflective
+     * modification. A {@code static final} field cannot be assigned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -421,28 +373,8 @@ public final class Reflection<T> {
         try {
             final Field field = getField(fieldName);
 
-            // A null for a primitive field goes straight to standard reflection, which rejects it with
-            // IllegalArgumentException; the generated accessor would fail its unboxing with a
-            // NullPointerException instead, so the exception type depended on the field's visibility.
-            if (instance != null && reflectASM != null && isAsmLinkable(field, true) && !asmUnreachableFields.get(cls).contains(fieldName)
-                    && (value != null || !field.getType().isPrimitive())) {
-                try {
-                    reflectASM.set(field, value);
-                    return this;
-                } catch (final IllegalArgumentException e) {
-                    // isAsmLinkable already keeps non-public, static, and final fields away; ReflectASM's table can
-                    // still lack this public field (e.g. one hidden by a same-named field). Memoize silently.
-                    asmUnreachableFields.get(cls).add(fieldName);
-                } catch (final ClassCastException e) {
-                    // Reflection also supports unboxing followed by primitive widening. Not memoized: this
-                    // failure depends on the value, not on the field.
-                } catch (final RuntimeException | LinkageError e) {
-                    // The generated accessor failed to define/link before any store, so retrying with standard
-                    // reflection is safe.
-                    disableAsmFieldFastPath(fieldName, e);
-                }
-            }
-
+            // Field.set checks and widens the supplied value in one step. A generated accessor would
+            // cast to an exact wrapper and need an exception and a second attempt for valid widening.
             final int fieldModifiers = field.getModifiers();
             ensureAccessible(field, field.getDeclaringClass(), fieldModifiers, Modifier.isFinal(fieldModifiers));
 
@@ -455,62 +387,27 @@ public final class Reflection<T> {
     }
 
     /**
-     * Whether a generated field accessor can reach {@code field} at all. The accessor is normally defined by a
-     * separate class loader, and so in a different runtime package than the reflected class: it can link only
-     * against a public non-static field of a public class, and a write additionally needs a non-final field of a public type
-     * (the accessor casts the value to it). The owner, declaring class and cast type must also be exported to all
-     * modules at runtime. Any other field goes straight to standard reflection, so an expected
-     * access restriction is neither attempted nor reported as the linkage failure of a broken deployment.
-     *
-     * @param field the resolved field
-     * @param write {@code true} for {@link #set(String, Object)}, {@code false} for {@link #get(String)}
-     * @return {@code true} if the fast path may be tried
-     */
-    private boolean isAsmLinkable(final Field field, final boolean write) {
-        final int modifiers = field.getModifiers();
-
-        return !Modifier.isStatic(modifiers) && Modifier.isPublic(modifiers) && ReflectASM.isAsmAccessibleType(cls)
-                && ReflectASM.isAsmAccessibleType(field.getDeclaringClass())
-                && (!write || (!Modifier.isFinal(modifiers) && ReflectASM.isAsmAccessibleType(field.getType())));
-    }
-
-    /**
-     * Records that the ReflectASM accessor for {@code fieldName} on the reflected class failed to link, so
-     * later reads and writes of that field skip the fast path, and warns once per JVM. The warning matters
-     * because the fallback is otherwise completely silent while being orders of magnitude slower than both
-     * the fast path and plain reflection, which is exactly the state a broken ReflectASM deployment
-     * produces. It is emitted from here, never from this class's initializer.
-     *
-     * @param fieldName the field whose generated accessor failed to link
-     * @param e the linkage or accessor-generation failure, logged as the cause of the one-shot warning
-     */
-    private void disableAsmFieldFastPath(final String fieldName, final Throwable e) {
-        asmUnreachableFields.get(cls).add(fieldName);
-
-        if (asmFieldFallbackWarned.compareAndSet(false, true)) {
-            logger.warn("The ReflectASM accessor for field " + cls.getName() + "." + fieldName + " failed to link;"
-                    + " standard reflection is used for it, and for every other field whose accessor fails the same way."
-                    + " This is reported only once per JVM.", e);
-        }
-    }
-
-    /**
      * Invokes the specified method on the target instance with the given arguments and returns the result.
-     * The method is selected based on its name and the types of the provided arguments.
-     * If ReflectASM is available, it is used when its name-and-argument-count lookup selects a unique
+     * Overloads are selected using runtime argument types. A compatible reference conversion
+     * takes priority over unboxing and primitive widening. A {@code null} argument matches any
+     * reference parameter. If no single applicable signature is more specific than all the others
+     * in the preferred phase, the invocation fails before any target method runs.
+     *
+     * <p>If ReflectASM is available, it is used when its name-and-argument-count lookup selects a unique
      * public method on a public class compatible with the supplied arguments, no hidden or non-public
      * method shares its name and arity, and its owner, declaring class and parameter types are accessible to
      * generated code in a separate runtime package and module.
      * Other lookups, including methods ReflectASM does
      * not expose (private methods, methods declared by {@code Object}, and interface default methods),
      * fall back to standard reflection, which also searches superclasses. An interface target, e.g. a
-     * static method called through {@code Reflection.on(Comparator.class)}, always uses standard reflection.
+     * static method called through {@code Reflection.on(Comparator.class)}, always uses standard reflection.</p>
      *
      * <p>Non-public classes and methods, methods with a non-public parameter type, and types in packages
      * not exported to all modules at runtime use standard reflection. This conservatively includes qualified
      * exports, even to {@code ALL-UNNAMED}, because generated accessors may have their own class loader and module.
      * The choice is made before invocation; exceptions thrown by the target method are propagated without
-     * retrying the method.</p>
+     * retrying the method. Both paths convert checked failures through {@link ExceptionUtil} and
+     * propagate errors directly, including errors inside recognized exception wrappers.</p>
      *
      * <p>Variable-arity (varargs) methods are matched on their <i>declared</i> arity only, as in plain
      * {@code java.lang.reflect}: the trailing array must be supplied explicitly and cast so it is not spread,
@@ -528,7 +425,7 @@ public final class Reflection<T> {
      * @param arguments the arguments to pass to the method
      * @return the result of the method invocation, or {@code null} if the method has a {@code void} return type or returns {@code null}
      * @throws IllegalArgumentException if {@code methodName} is {@code null}
-     * @throws RuntimeException if the method doesn't exist or invocation fails.
+     * @throws RuntimeException if no compatible method exists, overload selection is ambiguous or invocation fails
      * @throws NullPointerException if the resolved member requires an instance but this reflection object was created from a class without constructing an instance
      * @throws Error if the invoked method throws an {@link Error}
      */
@@ -539,20 +436,23 @@ public final class Reflection<T> {
         // ReflectASM only exposes non-private methods declared in the class or its superclasses
         // (excluding Object, and excluding interface default methods); fall back to standard
         // reflection for the members it cannot resolve. The check happens BEFORE the invocation:
-        // catching the resolution exception around reflectASM.invoke(...) would be unsafe because
+        // catching a resolution exception around the invocation would be unsafe because
         // the invoked method itself may throw IllegalArgumentException after side effects.
         // The check yields the method's table index, so ReflectASM does not look the name up a second time.
-        final int asmMethodIndex = reflectASM == null ? -1 : reflectASM.invocableMethodIndex(methodName, arguments);
+        final int asmMethodIndex = isReflectASMAvailable ? ReflectASM.invocableMethodIndex(cls, methodName, arguments) : -1;
 
         if (asmMethodIndex >= 0) {
-            return reflectASM.invokeMethodAt(asmMethodIndex, arguments);
+            return ReflectASM.invokeMethodAt(cls, instance, asmMethodIndex, arguments);
         } else {
             try {
                 final Method method = getDeclaredMethod(cls, methodName, getTypes(arguments));
                 ensureAccessible(method, method.getDeclaringClass(), method.getModifiers(), false);
 
                 return (V) method.invoke(instance, arguments);
-            } catch (SecurityException | IllegalArgumentException | IllegalAccessException | InvocationTargetException e) {
+            } catch (final InvocationTargetException e) {
+                // Method.invoke adds one wrapper of its own. Keep the same unwrapping limit for target failures on both paths.
+                throw ExceptionUtil.toRuntimeException(e.getTargetException(), true, true);
+            } catch (final SecurityException | IllegalArgumentException | IllegalAccessException e) {
                 throw ExceptionUtil.toRuntimeException(e, true, true);
             }
         }
@@ -672,24 +572,13 @@ public final class Reflection<T> {
 
                 for (final Constructor<?> constructor : targetClass.getDeclaredConstructors()) {
                     if (constructor.getParameterCount() == argTypes.length) {
-                        final Class<?>[] paramTypes = constructor.getParameterTypes();
-                        boolean allMatch = true;
-
-                        for (int i = 0, len = paramTypes.length; i < len; i++) {
-                            if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
-                                allMatch = false;
-                                break;
-                            }
-                        }
-
-                        if (allMatch) {
+                        if (areParametersCompatible(constructor.getParameterTypes(), argTypes)) {
                             compatibleConstructors.add(constructor);
                         }
                     }
                 }
 
-                result = selectMostSpecific(compatibleConstructors, argTypes,
-                        "constructor for " + targetClass.getName() + " with parameter types: " + N.toString(argTypes));
+                result = selectMostSpecific(compatibleConstructors, argTypes, null);
             }
 
             if (result == null) {
@@ -699,11 +588,7 @@ public final class Reflection<T> {
             // The key pins its argument types for as long as the target class lives, so cache only a key
             // that cannot outlive it: the declared signature itself, or types that add no new class loader.
             if (Arrays.equals(argTypes, result.getParameterTypes()) || isCacheableKey(targetClass, argTypes)) {
-                final Constructor<?> existing = constructorPool.putIfAbsent(key, result);
-
-                if (existing != null) {
-                    result = existing;
-                }
+                result = cacheResolution(constructorPool, key, result);
             }
         }
 
@@ -749,8 +634,10 @@ public final class Reflection<T> {
             final List<Method> compatibleMethods = new ArrayList<>();
             List<Class<?>[]> erasedBridgeSignatures = null;
 
+            final boolean exactLookup = !hasNullArgType(argTypes);
+
             while (result == null && current != null) {
-                if (!hasNullArgType(argTypes)) {
+                if (exactLookup) {
                     try {
                         final Method candidate = current.getDeclaredMethod(methodName, argTypes);
 
@@ -787,17 +674,7 @@ public final class Reflection<T> {
                                 continue;
                             }
 
-                            final Class<?>[] paramTypes = method.getParameterTypes();
-                            boolean allMatch = true;
-
-                            for (int i = 0, len = paramTypes.length; i < len; i++) {
-                                if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
-                                    allMatch = false;
-                                    break;
-                                }
-                            }
-
-                            if (allMatch) {
+                            if (areParametersCompatible(method.getParameterTypes(), argTypes)) {
                                 compatibleMethods.add(method);
                             }
                         }
@@ -809,7 +686,7 @@ public final class Reflection<T> {
                 current = current.getSuperclass();
             }
 
-            if (result == null && !hasNullArgType(argTypes)) {
+            if (result == null && exactLookup) {
                 try {
                     // Public methods inherited from interfaces (default methods) are not declared
                     // in any superclass; Class.getMethod() resolves them.
@@ -846,17 +723,7 @@ public final class Reflection<T> {
 
                     if (method.getName().equals(methodName) && method.getParameterCount() == argTypes.length && classifyShadowedBridge(method) == 0
                             && !isOverriddenByErasedBridge(method, erasedBridgeSignatures)) {
-                        final Class<?>[] paramTypes = method.getParameterTypes();
-                        boolean allMatch = true;
-
-                        for (int i = 0, len = paramTypes.length; i < len; i++) {
-                            if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
-                                allMatch = false;
-                                break;
-                            }
-                        }
-
-                        if (allMatch) {
+                        if (areParametersCompatible(method.getParameterTypes(), argTypes)) {
                             compatibleMethods.add(method);
                         }
                     }
@@ -866,25 +733,14 @@ public final class Reflection<T> {
                     for (final Method method : Object.class.getMethods()) {
                         if (method.getName().equals(methodName) && method.getParameterCount() == argTypes.length
                                 && !isOverriddenByErasedBridge(method, erasedBridgeSignatures)) {
-                            final Class<?>[] paramTypes = method.getParameterTypes();
-                            boolean allMatch = true;
-
-                            for (int i = 0, len = paramTypes.length; i < len; i++) {
-                                if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
-                                    allMatch = false;
-                                    break;
-                                }
-                            }
-
-                            if (allMatch) {
+                            if (areParametersCompatible(method.getParameterTypes(), argTypes)) {
                                 compatibleMethods.add(method);
                             }
                         }
                     }
                 }
 
-                result = selectMostSpecific(compatibleMethods, argTypes,
-                        "method " + targetClass.getName() + "." + methodName + " with parameter types: " + N.toString(argTypes));
+                result = selectMostSpecific(compatibleMethods, argTypes, methodName);
             }
 
             if (result == null) {
@@ -898,15 +754,30 @@ public final class Reflection<T> {
                     argsMethodPool = methodPool.computeIfAbsent(methodName, k -> new ConcurrentHashMap<>());
                 }
 
-                final Method existing = argsMethodPool.putIfAbsent(key, result);
-
-                if (existing != null) {
-                    result = existing;
-                }
+                result = cacheResolution(argsMethodPool, key, result);
             }
         }
 
         return result;
+    }
+
+    // Runtime argument tuples can grow combinatorially even for a single (Object, Object, Object) signature.
+    // Serialize insertions only. Rotating the whole group at the limit lets new hot signatures be cached
+    // after a burst of one-off calls, without tracking recency on every hit.
+    private static <E extends Executable> E cacheResolution(final Map<Wrapper<Class<?>[]>, E> pool, final Wrapper<Class<?>[]> key, final E result) {
+        synchronized (pool) {
+            final E existing = pool.get(key);
+            if (existing != null) {
+                return existing;
+            }
+
+            if (pool.size() >= SIGNATURE_CACHE_LIMIT) {
+                pool.clear();
+            }
+
+            pool.put(key, result);
+            return result;
+        }
     }
 
     /** Cached bridge classifications per declaring class so bridge analysis runs at most once per class. */
@@ -1122,7 +993,7 @@ public final class Reflection<T> {
                 Class<?> raw = (Class<?>) current;
 
                 while (arrayDims-- > 0) {
-                    raw = Array.newInstance(raw, 0).getClass();
+                    raw = raw.arrayType();
                 }
 
                 return raw;
@@ -1193,60 +1064,60 @@ public final class Reflection<T> {
      * @param <E> the executable type (constructor or method)
      * @param compatibleExecutables the compatible overloads to select from
      * @param argTypes the runtime argument types used to compare specificity
-     * @param description a description of the target executable, used in the ambiguity error message
+     * @param methodName the method name for diagnostics, or {@code null} for a constructor
      * @return the unique most-specific executable, or {@code null} if {@code compatibleExecutables} is empty
      * @throws RuntimeException if no unique most-specific executable exists (ambiguous overloads)
      */
-    private <E extends Executable> E selectMostSpecific(final List<E> compatibleExecutables, final Class<?>[] argTypes, final String description)
+    private <E extends Executable> E selectMostSpecific(final List<E> compatibleExecutables, final Class<?>[] argTypes, final String methodName)
             throws RuntimeException {
         if (compatibleExecutables.isEmpty()) {
             return null;
         }
 
-        final List<E> uniqueExecutables = new ArrayList<>(compatibleExecutables.size());
-        int bestPhase = Integer.MAX_VALUE;
+        if (compatibleExecutables.size() == 1) {
+            return compatibleExecutables.get(0);
+        }
 
-        outer: for (final E executable : compatibleExecutables) {
-            final int phase = conversionPhase(executable.getParameterTypes(), argTypes);
+        // Parameter arrays returned by reflection are defensive copies. Read each once and retain
+        // only candidates in the best invocation phase seen so far. A strictly better phase starts
+        // a new range, so discarded signatures do not participate in the final comparison.
+        final Class<?>[][] signatures = new Class<?>[compatibleExecutables.size()][];
+        int bestPhase = Integer.MAX_VALUE;
+        int first = 0;
+        int best = 0;
+
+        for (int i = 0; i < signatures.length; i++) {
+            final Class<?>[] signature = compatibleExecutables.get(i).getParameterTypes();
+            final int phase = conversionPhase(signature, argTypes);
 
             if (phase > bestPhase) {
                 continue;
-            } else if (phase < bestPhase) {
-                uniqueExecutables.clear();
+            }
+
+            signatures[i] = signature;
+
+            if (phase < bestPhase) {
                 bestPhase = phase;
-            }
-
-            for (final E added : uniqueExecutables) {
-                if (Arrays.equals(executable.getParameterTypes(), added.getParameterTypes())) {
-                    continue outer;
-                }
-            }
-
-            uniqueExecutables.add(executable);
-        }
-
-        E result = null;
-
-        for (final E candidate : uniqueExecutables) {
-            boolean dominated = false;
-
-            for (final E other : uniqueExecutables) {
-                if (candidate != other && isStrictlyMoreSpecific(other.getParameterTypes(), candidate.getParameterTypes())) {
-                    dominated = true;
-                    break;
-                }
-            }
-
-            if (!dominated) {
-                if (result != null) {
-                    throw new RuntimeException("Ambiguous " + description);
-                }
-
-                result = candidate;
+                first = i;
+                best = i;
+            } else if (isStrictlyMoreSpecific(signature, signatures[best])) {
+                best = i;
             }
         }
 
-        return result;
+        // Specificity is a partial order. The unique winner, if one exists, beats every other
+        // signature and thus survives the first pass. Verify it against incomparable candidates
+        // as well, since two early incomparable overloads can both be beaten by a later one.
+        for (int i = first; i < signatures.length; i++) {
+            final Class<?>[] other = signatures[i];
+
+            if (other != null && i != best && !Arrays.equals(signatures[best], other) && !isStrictlyMoreSpecific(signatures[best], other)) {
+                final String target = methodName == null ? "constructor for " + cls.getName() : "method " + cls.getName() + "." + methodName;
+                throw new RuntimeException("Ambiguous " + target + " with parameter types: " + N.toString(argTypes));
+            }
+        }
+
+        return compatibleExecutables.get(best);
     }
 
     /**
@@ -1325,6 +1196,7 @@ public final class Reflection<T> {
      * defining loader, or by one of that loader's ancestors: {@code targetClass} already keeps all of those reachable.
      * An argument type from any other loader (a plugin loader or a temporary {@code URLClassLoader}, say) would
      * be pinned by the entry for the lifetime of {@code targetClass} and is therefore not cached.
+     * Hidden classes and arrays of hidden classes are excluded even in the same loader.
      *
      * @param targetClass the class under which the entry would be cached
      * @param argTypes the runtime argument types forming the cache key; individual elements may be {@code null}
@@ -1334,8 +1206,21 @@ public final class Reflection<T> {
         final ClassLoader targetLoader = targetClass.getClassLoader();
 
         for (final Class<?> argType : argTypes) {
-            // A null entry (a null argument) and a bootstrap-loaded type retain no loader at all.
-            final ClassLoader argLoader = argType == null ? null : argType.getClassLoader();
+            if (argType == null) {
+                continue;
+            }
+
+            // A hidden class can unload independently of its defining loader. Array classes
+            // keep their component type alive even though isHidden() is false for the array.
+            Class<?> component = argType;
+            while (component.isArray()) {
+                component = component.getComponentType();
+            }
+            if (component.isHidden()) {
+                return false;
+            }
+
+            final ClassLoader argLoader = argType.getClassLoader();
 
             if (argLoader == null) {
                 continue;
@@ -1358,6 +1243,15 @@ public final class Reflection<T> {
         return true;
     }
 
+    private boolean areParametersCompatible(final Class<?>[] paramTypes, final Class<?>[] argTypes) {
+        for (int i = 0; i < paramTypes.length; i++) {
+            if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private boolean isParameterCompatible(final Class<?> paramType, final Class<?> argType) {
         if (argType == null) {
             return !paramType.isPrimitive();
@@ -1369,7 +1263,7 @@ public final class Reflection<T> {
             return primitiveArgType.isPrimitive() && isWideningPrimitiveConversion(primitiveArgType, paramType);
         }
 
-        return paramType.isAssignableFrom(argType) || (argType.isPrimitive() && paramType.isAssignableFrom(wrap(argType)));
+        return paramType.isAssignableFrom(argType) || (argType.isPrimitive() && paramType.isAssignableFrom(ClassUtil.wrapPrimitive(argType)));
     }
 
     /**
@@ -1386,9 +1280,7 @@ public final class Reflection<T> {
 
         if (sourceType == byte.class) {
             return targetType == short.class || targetType == int.class || targetType == long.class || targetType == float.class || targetType == double.class;
-        } else if (sourceType == short.class) {
-            return targetType == int.class || targetType == long.class || targetType == float.class || targetType == double.class;
-        } else if (sourceType == char.class) {
+        } else if (sourceType == short.class || sourceType == char.class) {
             return targetType == int.class || targetType == long.class || targetType == float.class || targetType == double.class;
         } else if (sourceType == int.class) {
             return targetType == long.class || targetType == float.class || targetType == double.class;
@@ -1423,15 +1315,5 @@ public final class Reflection<T> {
         }
 
         return result;
-    }
-
-    /**
-     * Wraps a primitive type to its wrapper class if applicable.
-     *
-     * @param targetClass the class to wrap
-     * @return the wrapped class if primitive, otherwise the original class
-     */
-    private Class<?> wrap(final Class<?> targetClass) {
-        return ClassUtil.isPrimitiveType(targetClass) ? ClassUtil.wrap(targetClass) : targetClass;
     }
 }

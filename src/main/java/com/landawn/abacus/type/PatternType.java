@@ -68,10 +68,9 @@ public class PatternType extends AbstractType<Pattern> {
      * Converts a {@link Pattern} object to its string representation (the pattern text).
      * Returns {@code null} if the input Pattern is {@code null}.
      *
-     * <p>The returned string is a serializable representation designed to be parsed by {@link #valueOf(String)}.</p>
-     * <p><b>&#9888;&#65039;</b> Pattern flags are not included in this representation. A pattern compiled with flags such as
-     * {@link Pattern#CASE_INSENSITIVE} will be parsed back with default flags unless the flags are embedded directly
-     * in the pattern text (for example, {@code "(?i)abc"}).</p>
+     * <p>Only flags embedded in the expression, such as {@code "(?i)abc"}, survive text conversion.
+     * Text compiled with {@link Pattern#LITERAL} can even be invalid as a regular expression.
+     * For example, {@code "["} is valid literal text but {@link #valueOf(String)} rejects it.</p>
      *
      * @param x the Pattern object to convert
      * @return the pattern string, or {@code null} if the input is null
@@ -84,8 +83,7 @@ public class PatternType extends AbstractType<Pattern> {
     }
 
     /**
-     * Parses a string representation to create a Pattern instance.
-     * Compiles the string into a Pattern using Pattern.compile().
+     * Compiles the given regular expression with {@link Pattern#compile(String)}.
      * Returns {@code null} only if the input string is {@code null}. An empty string is a
      * valid regular expression and is therefore compiled to a pattern that matches the empty
      * string. Preserving that distinction also makes an empty {@link Pattern} round-trip through

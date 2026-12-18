@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,6 +17,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
@@ -76,6 +79,27 @@ public class SeqToTest extends SeqTestSupport {
         assertEquals(columnNames, named.columnNames());
         assertEquals((Integer) 1, named.moveToRow(0).get("UserID"));
         assertNotNull(Seq.of(1, 2, 3).toDataset(Arrays.asList("value")));
+    }
+
+    @Test
+    public void emptyColumnNamesAreCheckedOnceBeforeReadingRows() {
+        final AtomicInteger probes = new AtomicInteger();
+        final AtomicInteger rows = new AtomicInteger();
+        final AtomicInteger closed = new AtomicInteger();
+        final List<String> names = new ArrayList<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean isEmpty() {
+                probes.incrementAndGet();
+                return super.isEmpty();
+            }
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> Seq.of(1, 2).peek(row -> rows.incrementAndGet()).onClose(closed::incrementAndGet).toDataset(names));
+        assertEquals(1, probes.get());
+        assertEquals(0, rows.get());
+        assertEquals(1, closed.get());
     }
 
     @Test
@@ -226,4 +250,80 @@ public class SeqToTest extends SeqTestSupport {
         assertEquals(6, Seq.of(1, 2, 3, 2).toSetThenApply(set -> set.stream().mapToInt(Integer::intValue).sum()).intValue());
     }
 
+    @Test
+    public void testKnownRunsFillSetsAndPreserveUserHashing() throws Exception {
+        final var source = NTestSupport.guardedRun(3, Long.MAX_VALUE);
+        assertEquals(Set.of(3), Seq.of(source).toSet());
+        assertEquals(0, source.fixedBatchSize());
+        assertEquals(Set.of(3), Seq.repeat(3, Long.MAX_VALUE).toImmutableSet());
+        assertEquals(Set.of(3), Seq.of(NTestSupport.guardedRun(3, Long.MAX_VALUE)).toCollection(HashSet::new));
+
+        final AtomicInteger calls = new AtomicInteger();
+        final Object key = new Object() {
+            @Override
+            public int hashCode() {
+                calls.incrementAndGet();
+                return 0;
+            }
+        };
+        assertEquals(1, Seq.repeat(key, 7).toSet().size());
+        assertEquals(7, calls.get());
+        assertEquals(1, Seq.of(Iterators.repeat(key, 7)).toCollection(HashSet::new).size());
+        assertEquals(14, calls.get());
+    }
+
+    @Test
+    public void testKnownRunsStopAtTheRejectedOccurrence() throws Exception {
+        final var overflow = NTestSupport.guardedRun(8, Integer.MAX_VALUE + 4L);
+        final Multiset<Integer> result = new Multiset<>();
+        assertThrows(IllegalArgumentException.class, () -> Seq.of(overflow).toMultiset(() -> result));
+        assertEquals(Integer.MAX_VALUE, result.count(8));
+        assertEquals(3, overflow.fixedBatchSize());
+
+        try (var repeated = Seq.repeat(8, Integer.MAX_VALUE + 4L)) {
+            assertThrows(IllegalArgumentException.class, () -> Seq.of(repeated.iteratorEx()).toMultiset());
+            assertEquals(3, repeated.count());
+        }
+
+        try (var repeated = Seq.repeat((String) null, 9)) {
+            assertThrows(NullPointerException.class, () -> Seq.of(repeated.iteratorEx()).toMultiset(() -> new Multiset<>(ConcurrentHashMap.class)));
+            assertEquals(8, repeated.count());
+        }
+    }
+
+    @Test
+    public void testImmutableListKeepsOneReferenceForARepeatedSource() throws Exception {
+        final Object value = new Object();
+        final var run = NTestSupport.guardedRun(value, Integer.MAX_VALUE);
+        final var result = Seq.of(run).toImmutableList();
+        assertEquals(Integer.MAX_VALUE, result.size());
+        assertSame(value, result.getLast());
+        assertEquals(0, run.fixedBatchSize());
+        assertThrows(UnsupportedOperationException.class, () -> result.add(value));
+
+        final var deferred = ObjIterator.defer(() -> Iterators.repeat(value, Integer.MAX_VALUE + 2L).skip(2));
+        assertEquals(Integer.MAX_VALUE, Seq.of(deferred).toImmutableList().size());
+        assertEquals(0, deferred.count());
+
+        final AtomicInteger closes = new AtomicInteger();
+        assertEquals(Integer.MAX_VALUE, Seq.repeat(null, Integer.MAX_VALUE).onClose(closes::incrementAndGet).toImmutableList().size());
+        assertThrows(IllegalStateException.class, () -> Seq.repeat(value, Long.MAX_VALUE).onClose(closes::incrementAndGet).toImmutableList());
+        assertEquals(2, closes.get());
+    }
+
+    @Test
+    public void testRunBackedArrayListsAndCopyOnWriteDestinations() throws Exception {
+        final var run = NTestSupport.guardedRun("a", 1_000);
+        assertEquals(java.util.Collections.nCopies(1_000, "a"), Seq.of(run).toCollection(ArrayList::new));
+        assertEquals(0, run.fixedBatchSize());
+        assertEquals(java.util.Collections.nCopies(1_000, "a"), Seq.repeat("a", 1_000).toCollection(ArrayList::new));
+        assertThrows(ArithmeticException.class, () -> Seq.of(NTestSupport.guardedRun(9, Long.MAX_VALUE)).toCollection(ArrayList::new));
+        assertEquals(List.of(6, 4, 2), Seq.range(6, 0, -2).toCollection(CopyOnWriteArrayList::new));
+        assertThrows(IllegalStateException.class, () -> Seq.repeat(7, Long.MAX_VALUE).toCollection(CopyOnWriteArrayList::new));
+
+        // User code can inspect a supplied destination between reads.
+        final CopyOnWriteArrayList<Integer> result = new CopyOnWriteArrayList<>();
+        assertSame(result, Seq.range(0, 3).map(i -> result.size()).toCollection(() -> result));
+        assertEquals(List.of(0, 1, 2), result);
+    }
 }

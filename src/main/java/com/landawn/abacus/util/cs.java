@@ -30,16 +30,9 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Instead of hardcoding strings
- * map.put("columnName", value);
- *
- * // Use constants from cs class
- * map.put(cs.columnName, value);
- *
- * // In callable declarations and calls
- * java.util.function.Consumer<String> processData =
- *     columnName -> System.out.println("Processing " + columnName);
- * processData.accept(cs.columnName);
+ * Map<String, String> options = Map.of(cs.columnName, "customerId");
+ * options.get("columnName");   // "customerId"
+ * options.get(cs.columnName);  // "customerId"
  * }</pre>
  *
  * <p><strong>Note:</strong> This class is marked as {@link Beta} and {@link Internal},
@@ -47,7 +40,7 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  * External code should not depend on this class as it may change without notice.</p>
  *
  */
-@Beta // Not sure if it's a good idea or not.
+@Beta
 @Internal
 @SuppressWarnings({ "java:S1845", "java:S115" })
 @SuppressFBWarnings
@@ -66,7 +59,6 @@ public final class cs { // NOSONAR
     public static final String allowedTypeClasses = "allowedTypeClasses";
     public static final String appendable = "appendable";
     public static final String arrayType = "arrayType";
-    // public static final String arrays = "arrays";
 
     public static final String atLeast = "atLeast";
     public static final String atMost = "atMost";
@@ -79,12 +71,7 @@ public final class cs { // NOSONAR
     public static final String beanClass = "beanClass";
     public static final String beanClassForColumnType = "beanClassForColumnType";
     public static final String binaryOperator = "binaryOperator";
-    // public static final String BiConsumer = "BiConsumer";
     public static final String TriConsumer = "TriConsumer";
-    // public static final String Function = "Function";
-    // public static final String BiFunction = "BiFunction";
-    // public static final String BiPredicate = "BiPredicate";
-    // public static final String TriFunction = "TriFunction";
 
     public static final String bufferSize = "bufferSize";
 
@@ -95,7 +82,6 @@ public final class cs { // NOSONAR
     public static final String calendar2 = "calendar2";
     public static final String calendarClass = "calendarClass";
     public static final String calendarCreator = "calendarCreator";
-    // public static final String CalendarField = "CalendarField";
     public static final String charCount = "charCount";
     public static final String chunkSize = "chunkSize";
 
@@ -112,9 +98,7 @@ public final class cs { // NOSONAR
     public static final String columnNameList = "columnNameList";
     public static final String columnNames = "columnNames";
 
-    // public static final String conditionToBreak = "conditionToBreak";
     public static final String consumer = "consumer";
-    // public static final String Consumer = "Consumer";
     public static final String consumerForFalse = "consumerForFalse";
     public static final String consumerForNewStreamWithTerminalAction = "consumerForNewStreamWithTerminalAction";
     public static final String consumerForTrue = "consumerForTrue";
@@ -164,10 +148,8 @@ public final class cs { // NOSONAR
     public static final String exceptionClass = "exceptionClass";
     public static final String exceptionMapper = "exceptionMapper";
     public static final String exceptionSupplier = "exceptionSupplier";
-    // public static final String exceptionSupplierIfErrorOccurred = "exceptionSupplierIfErrorOccurred";
     public static final String executor = "executor";
     public static final String extractor = "extractor";
-    // public static final String expectedSize = "expectedSize";
     public static final String f = "f";
     public static final String field = "field";
     public static final String file = "file";
@@ -189,7 +171,6 @@ public final class cs { // NOSONAR
     public static final String hasMore = "hasMore";
     public static final String hasNext = "hasNext";
     public static final String httpHeaderFilterForHARRequest = "httpHeaderFilterForHARRequest";
-    // public static final String idPropNames = "idPropNames";
     public static final String idPropName = "idPropName";
     public static final String in = "in";
     public static final String increment = "increment";
@@ -241,10 +222,8 @@ public final class cs { // NOSONAR
     public static final String maxWaitForAddingElementToQueue = "maxWaitForAddingElementToQueue";
     public static final String maxWaitForNextInMillis = "maxWaitForNextInMillis";
     public static final String maxWaitIntervalInMillis = "maxWaitIntervalInMillis";
-    // public static final String maxWidth = "maxWidth";
     public static final String maxWindowSize = "maxWindowSize";
     public static final String mergeFunction = "mergeFunction";
-    // public static final String mergeOp = "mergeOp";
     public static final String merger = "merger";
     public static final String minDisplayWidth = "minDisplayWidth";
     public static final String minLength = "minLength";
@@ -279,7 +258,6 @@ public final class cs { // NOSONAR
     public static final String policy = "policy";
     public static final String position = "position";
     public static final String predicate = "predicate";
-    // public static final String Predicate = "Predicate";
     public static final String prefix = "prefix";
     public static final String prefixSuffix = "prefixSuffix";
     public static final String processThreadNum = "processThreadNum";
@@ -290,7 +268,6 @@ public final class cs { // NOSONAR
     public static final String queueSize = "queueSize";
     public static final String queueToBuffer = "queueToBuffer";
     public static final String rateLimiter = "rateLimiter";
-    // public static final String ReadableByteChannel = "ReadableByteChannel";
     public static final String reader = "reader";
     public static final String readThreadNum = "readThreadNum";
     public static final String readThreads = "readThreads";
@@ -310,7 +287,6 @@ public final class cs { // NOSONAR
     public static final String runtimeExceptionMapper = "runtimeExceptionMapper";
     public static final String s = "s";
     public static final String sb = "sb";
-    // public static final String scale = "scale";
     public static final String separator = "separator";
     public static final String serializer = "serializer";
     public static final String size = "size";
@@ -331,7 +307,6 @@ public final class cs { // NOSONAR
     public static final String str = "str";
     public static final String suffix = "suffix";
     public static final String supplier = "supplier";
-    // public static final String Supplier = "Supplier";
     public static final String supplierForDefaultValue = "supplierForDefaultValue";
     public static final String targetBean = "targetBean";
     public static final String targetClass = "targetClass";
@@ -343,12 +318,10 @@ public final class cs { // NOSONAR
     public static final String timeInMillis = "timeInMillis";
     public static final String tolerance = "tolerance";
     public static final String toStringFunction = "toStringFunction";
-    // public static final String totalRetryTimes = "totalRetryTimes";
     public static final String totalSize = "totalSize";
     public static final String totalTimeoutForAll = "totalTimeoutForAll";
     public static final String transfer = "transfer";
     public static final String triple = "triple";
-    // public static final String TriPredicate = "TriPredicate";
     public static final String type = "type";
     public static final String typeName = "typeName";
     public static final String unaryOperator = "unaryOperator";
@@ -363,14 +336,11 @@ public final class cs { // NOSONAR
     public static final String valueMapper = "valueMapper";
     public static final String valuePredicate = "valuePredicate";
     public static final String valueToFind = "valueToFind";
-    // public static final String valuesToFind = "valuesToFind";
-    // public static final String valuesToExclude = "valuesToExclude";
     public static final String valueSupplier = "valueSupplier";
     public static final String valueType = "valueType";
     public static final String where = "where";
     public static final String windowSplitter = "windowSplitter";
     public static final String write = "write";
-    // public static final String WritableByteChannel = "WritableByteChannel";
     public static final String x = "x";
 
     public static final String DataSource = "DataSource";
@@ -380,18 +350,11 @@ public final class cs { // NOSONAR
 
     public static final String closeHandler = "closeHandler";
 
-    // public static final String delimitersOfExclusiveBeginIndex = "delimitersOfExclusiveBeginIndex";
-
-    // public static final String delimitersOfExclusiveEndIndex = "delimitersOfExclusiveEndIndex";
-
     public static final String parentPath = "parentPath";
 
     public static final String cause = "cause";
 
     public static final String maxThreadNumForZipFunction = "maxThreadNumForZipFunction";
-
-    // public static final String sortedSet = "sortedSet";
-    // public static final String sortedMap = "sortedMap";
 
     public static final String rowExtractor = "rowExtractor";
 
@@ -407,8 +370,6 @@ public final class cs { // NOSONAR
 
     public static final String delimiterMatchMode = "delimiterMatchMode";
 
-    // public static final String outputFile = "outputFile";
-
     public static final String outputStream = "outputStream";
 
     public static final String idExtractor1 = "idExtractor1";
@@ -421,9 +382,6 @@ public final class cs { // NOSONAR
     public static final String encoding = "encoding";
 
     public static final String inputStream = "inputStream";
-
-    // public static final String temporal1 = "temporal1";
-    // public static final String temporal2 = "temporal2";
 
     public static final String exceptionHandler = "exceptionHandler";
 
@@ -448,8 +406,6 @@ public final class cs { // NOSONAR
     public static final String biFunction = "biFunction";
     public static final String biPredicate = "biPredicate";
     public static final String cellMapper = "cellMapper";
-    // public static final String cleanup = "cleanup";
-    // public static final String closeAction = "closeAction";
     public static final String collectionFactory = "collectionFactory";
     public static final String columnMapper = "columnMapper";
     public static final String columnNameFilter = "columnNameFilter";
@@ -464,7 +420,6 @@ public final class cs { // NOSONAR
     public static final String dispatcher = "dispatcher";
     public static final String divideFunction = "divideFunction";
     public static final String downDispatcher = "downDispatcher";
-    // public static final String downstreamFinisher = "downstreamFinisher";
     public static final String elementClass = "elementClass";
     public static final String entityClass = "entityClass";
     public static final String errorMessageSupplier = "errorMessageSupplier";
@@ -476,7 +431,6 @@ public final class cs { // NOSONAR
     public static final String flatKeyExtractor = "flatKeyExtractor";
     public static final String flatValueExtractor = "flatValueExtractor";
     public static final String fragment = "fragment";
-    // public static final String freeAction = "freeAction";
     public static final String funnel = "funnel";
     public static final String graph = "graph";
     public static final String h = "h";
@@ -489,7 +443,6 @@ public final class cs { // NOSONAR
     public static final String jsonDeserConfig = "jsonDeserConfig";
     public static final String jsonObject = "jsonObject";
     public static final String jsonSerConfig = "jsonSerConfig";
-    // public static final String keyFunc = "keyFunc";
     public static final String keyMapSupplier = "keyMapSupplier";
     public static final String leftSupplier = "leftSupplier";
     public static final String lineAction = "lineAction";
@@ -556,10 +509,6 @@ public final class cs { // NOSONAR
     public static final String onLateDataAction = "onLateDataAction";
     public static final String onSkip = "onSkip";
     public static final String valueFilter = "valueFilter";
-
-    private cs() {
-        // Utility class for constant string values.
-    }
 
     public static final String atMostSize = "atMostSize";
     public static final String attribute = "attribute";
@@ -771,4 +720,6 @@ public final class cs { // NOSONAR
     public static final String multimap = "multimap";
     public static final String resolvedType = "resolvedType";
 
+    private cs() {
+    }
 }

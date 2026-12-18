@@ -16,9 +16,9 @@ import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.LongList;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.function.LongBiFunction;
 import com.landawn.abacus.util.function.LongNFunction;
-import com.landawn.abacus.util.u.OptionalLong;
 
 /** LongStream combination contracts. */
 public class LongStreamCombinationTest extends LongStreamTestSupport {

@@ -146,6 +146,21 @@ public class HttpRequestTest extends HttpRequestTestSupport {
     }
 
     @Test
+    public void replacingTheBodyReleasesThePreviousPublisher() throws Exception {
+        final HttpRequest request = HttpRequest.url(POST_URL).body(BodyPublishers.ofString("old"));
+        assertEquals("POST response", request.post(String.class));
+
+        // The next request installs its own publisher on execution. Until then the old one can be collected.
+        final java.net.http.HttpRequest.Builder builder = (java.net.http.HttpRequest.Builder) field(request, "requestBuilder");
+        request.jsonBody("{}");
+        assertTrue(builder.build().bodyPublisher().isEmpty());
+        assertEquals("POST response", request.post(String.class));
+
+        request.body(null);
+        assertTrue(builder.build().bodyPublisher().isEmpty());
+    }
+
+    @Test
     public void testBody() {
         HttpRequest request = HttpRequest.url(testUrl);
         assertNotNull(request.body(BodyPublishers.ofString("test data")));
@@ -420,24 +435,27 @@ public class HttpRequestTest extends HttpRequestTestSupport {
 
     @Test
     public void testCreate() {
-        HttpClient client = HttpClient.newHttpClient();
-        assertNotNull(HttpRequest.create(TEST_URL, client));
-        assertNotNull(HttpRequest.create(testUrl, mockHttpClient));
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            assertNotNull(HttpRequest.create(TEST_URL, client));
+        }
+        assertNotNull(HttpRequest.create(testUrl, mock(HttpClient.class)));
     }
 
     @Test
     public void testCreate_DifferentHttpClients() {
-        HttpClient client1 = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-        HttpClient client2 = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
-        assertNotNull(HttpRequest.create(testUrl, client1));
-        assertNotNull(HttpRequest.create(testUrl, client2));
+        try (HttpClient client1 = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+             HttpClient client2 = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()) {
+            assertNotNull(HttpRequest.create(testUrl, client1));
+            assertNotNull(HttpRequest.create(testUrl, client2));
+        }
     }
 
     @Test
     public void testCreate_URI() {
-        HttpClient client = HttpClient.newHttpClient();
-        assertNotNull(HttpRequest.create(URI.create(TEST_URL), client));
-        assertNotNull(HttpRequest.create(testUri, mockHttpClient));
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            assertNotNull(HttpRequest.create(URI.create(TEST_URL), client));
+        }
+        assertNotNull(HttpRequest.create(testUri, mock(HttpClient.class)));
     }
 
     @Test
@@ -447,9 +465,10 @@ public class HttpRequestTest extends HttpRequestTestSupport {
 
     @Test
     public void testCreate_URL() throws Exception {
-        HttpClient client = HttpClient.newHttpClient();
-        assertNotNull(HttpRequest.create(new URL(TEST_URL), client));
-        assertNotNull(HttpRequest.create(new URL(testUrl), mockHttpClient));
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            assertNotNull(HttpRequest.create(new URL(TEST_URL), client));
+        }
+        assertNotNull(HttpRequest.create(new URL(testUrl), mock(HttpClient.class)));
     }
 
     @Test

@@ -16,16 +16,13 @@
 
 package com.landawn.abacus.util;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
-import java.util.SortedMap;
 import java.util.TreeMap;
 
 import com.landawn.abacus.annotation.Immutable;
@@ -36,22 +33,16 @@ import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 
 /**
- * Simple Entity ID (Seid) - A flexible entity identifier implementation.
- * This class represents an entity identifier that can hold multiple property-value pairs
- * that uniquely identify an entity.
+ * Identifies an entity by its name and one or more properties. Properties are kept in natural
+ * name order. Array-valued IDs are compared and hashed by content.
  *
- * <p>Seid is designed to work with entity objects and their ID properties, providing
- * a convenient way to create, manipulate, and compare entity identifiers. It maintains
- * properties in a sorted order for a consistent string representation.</p>
+ * <p>The first property determines the entity name when none is supplied. Only an immediate
+ * matching prefix is stripped. With entity {@code User}, both {@code User.id} and {@code id}
+ * address the same property, while {@code Order.id} and {@code User.home.id} stay unchanged.
+ * If multiple names resolve to one property, the last value in encounter order wins.</p>
  *
- * <p>Key features:</p>
- * <ul>
- *   <li>Supports single or multiple ID properties</li>
- *   <li>Automatic property name extraction from canonical names</li>
- *   <li>Type-safe property value retrieval with conversion support</li>
- *   <li>Compact identifier API with deprecated mutation methods retained for internal compatibility</li>
- *   <li>Consistent string representation for debugging and logging</li>
- * </ul>
+ * <p>Property values are held by reference. Avoid mutating an identifier or its values while it
+ * is a member of a set or a key in a map.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -62,6 +53,7 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
  * Seid compositeId = Seid.of("Order.customerId", 456, "Order.orderId", 789);
  *
  * // Create from entity object
+ * record User(int id, String name) {}
  * User user = new User(123, "John");
  * Seid entityId = Seid.create(user);
  *
@@ -74,17 +66,16 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
  */
 public class Seid implements EntityId {
 
-    private static final Comparator<String> keyComparator = Comparators.NATURAL_ORDER;
-
     private final String entityName;
 
+    // Only the naturally ordered TreeMap is mutable. Empty and single-property maps
+    // can be shared by copies since an update always replaces them.
     private Map<String, Object> values = Collections.emptyMap();
 
     /**
      * No-argument constructor required by Kryo serialization.
      * Not intended for direct use.
      */
-    // for Kryo.
     protected Seid() {
         entityName = Strings.EMPTY;
     }
@@ -107,10 +98,6 @@ public class Seid implements EntityId {
     @Deprecated
     @Internal
     public Seid(final String entityName) {
-        //    if (N.isEmpty(entityName)) {
-        //        throw new IllegalArgumentException("Entity name can't be null or empty");
-        //    }
-
         this.entityName = entityName == null ? Strings.EMPTY : entityName;
     }
 
@@ -130,8 +117,7 @@ public class Seid implements EntityId {
      */
     public Seid(final String propName, final Object propValue) throws IllegalArgumentException {
         this(NameUtil.getParentName(N.checkArgNotNull(propName, cs.propName)));
-
-        set(propName, propValue); // NOSONAR
+        values = Collections.singletonMap(toSimplePropName(propName), propValue);
     }
 
     /**
@@ -141,7 +127,7 @@ public class Seid implements EntityId {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Map<String, Object> props = new HashMap<>();
+     * Map<String, Object> props = new LinkedHashMap<>();
      * props.put("User.id", 123);
      * props.put("User.version", 1);
      * Seid seid = new Seid(props);
@@ -152,18 +138,13 @@ public class Seid implements EntityId {
      *         property name.
      */
     public Seid(final Map<String, Object> nameValues) throws IllegalArgumentException {
-        this(extractEntityName(nameValues));
-
-        set(nameValues); // NOSONAR
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code nameValues} is null or empty, or its first property name is null
-     */
-    private static String extractEntityName(final Map<String, Object> nameValues) throws IllegalArgumentException {
-        N.checkArgNotEmpty(nameValues, cs.nameValues);
-
-        return NameUtil.getParentName(N.checkArgNotNull(nameValues.keySet().iterator().next(), cs.propName));
+        final Iterator<Entry<String, Object>> entries = N.checkArgNotEmpty(nameValues, cs.nameValues).entrySet().iterator();
+        final Entry<String, Object> first = entries.next();
+        final String name = N.checkArgNotNull(first.getKey(), cs.propName);
+        entityName = NameUtil.getParentName(name);
+        // Infer the name and visit the values in the same pass. Constructors must not
+        // call either overridable set method before a subclass has initialized its fields.
+        putProperties(name, first.getValue(), entries);
     }
 
     /**
@@ -274,8 +255,6 @@ public class Seid implements EntityId {
      *         property name.
      */
     public static Seid create(final Map<String, Object> nameValues) throws IllegalArgumentException {
-        N.checkArgNotEmpty(nameValues, cs.nameValues);
-
         return new Seid(nameValues);
     }
 
@@ -288,20 +267,7 @@ public class Seid implements EntityId {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * @Entity
-     * public class User {
-     *     @Id
-     *     private Long id;
-     *     private String name;
-     *
-     *     public User(Long id, String name) {
-     *         this.id = id;
-     *         this.name = name;
-     *     }
-     *
-     *     public Long getId() { return id; }
-     *     public String getName() { return name; }
-     * }
+     * record User(@com.landawn.abacus.annotation.Id Long id, String name) {}
      *
      * User user = new User(123L, "John");
      * Seid userId = Seid.create(user);   // will contain id=123
@@ -317,13 +283,18 @@ public class Seid implements EntityId {
     public static Seid create(final Object entity) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(entity, cs.entity);
 
-        final List<String> idPropNames = Seid.getIdFieldNames(entity.getClass());
+        final Class<?> cls = entity.getClass();
+        final List<PropInfo> properties = ParserUtil.getBeanInfo(cls).idPropInfoList;
 
-        if (N.isEmpty(idPropNames)) {
-            throw new IllegalArgumentException("No id property defined in class: " + ClassUtil.getCanonicalClassName(entity.getClass()));
+        if (properties.isEmpty()) {
+            throw new IllegalArgumentException("No id property defined in class: " + ClassUtil.getCanonicalClassName(cls));
         }
 
-        return create(entity, idPropNames);
+        final Seid seid = new Seid(ClassUtil.getSimpleClassName(cls));
+        for (final PropInfo property : properties) {
+            seid.set(property.name, property.getPropValue(entity));
+        }
+        return seid;
     }
 
     /**
@@ -338,7 +309,8 @@ public class Seid implements EntityId {
      * }</pre>
      *
      * @param entity the entity object to extract values from; must not be {@code null}
-     * @param idPropNames the simple names of properties to use as ID; must not be {@code null} or empty
+     * @param idPropNames the property names or recognized aliases to read. Values are stored under
+     *        their Java property names. The collection must not be {@code null} or empty
      * @return a new Seid containing the specified properties and their values from the entity
      * @throws IllegalArgumentException if {@code entity} is {@code null}, {@code idPropNames} is {@code null}
      *         or empty, the entity's class is not a bean class (see {@link Beans#isBeanClass(Class)}),
@@ -364,8 +336,7 @@ public class Seid implements EntityId {
                 throw new IllegalArgumentException("No property named '" + idPropName + "' found in class: " + ClassUtil.getCanonicalClassName(cls));
             }
 
-            // Store under propInfo.name (canonical Java property name) rather than caller-supplied alias/casing,
-            // matching Seid.create(Object).
+            // Store the Java property name even when the caller used an alias or different casing.
             seid.set(propInfo.name, propInfo.getPropValue(entity));
         }
 
@@ -389,13 +360,7 @@ public class Seid implements EntityId {
     }
 
     private String toSimplePropName(final String propName) {
-        if (entityName.isEmpty()) {
-            // NameUtil.getParentName(".id") returns "" while NameUtil.isCanonicalName("", ".id") returns false;
-            // shorten single-segment leading-dot names while keeping other dotted names (e.g. "User.id") verbatim.
-            return !propName.isEmpty() && propName.charAt(0) == SK._PERIOD && propName.indexOf(SK._PERIOD, 1) < 0 ? NameUtil.getSimpleName(propName) : propName;
-        }
-
-        return NameUtil.isCanonicalName(entityName, propName) ? NameUtil.getSimpleName(propName) : propName;
+        return NameUtil.simplePropertyName(entityName, propName);
     }
 
     /**
@@ -528,29 +493,27 @@ public class Seid implements EntityId {
     @Deprecated
     @Internal
     public Seid set(final String propName, final Object propValue) throws IllegalArgumentException {
-        final String checkedPropName = N.checkArgNotNull(propName, cs.propName);
-        final String simplePropName = toSimplePropName(checkedPropName);
+        putProperty(toSimplePropName(N.checkArgNotNull(propName, cs.propName)), propValue);
+        return this;
+    }
 
+    private void putProperty(final String simplePropName, final Object propValue) {
         if (values.isEmpty() || (values.size() == 1 && values.containsKey(simplePropName))) {
             values = Collections.singletonMap(simplePropName, propValue);
         } else if (values instanceof TreeMap) {
             values.put(simplePropName, propValue);
         } else {
-            // Use natural String ordering (comparator == null) rather than a lambda comparator so Kryo's
-            // TreeMapSerializer can deserialize multi-property Seids across JVMs without loading a hidden lambda class.
-            final Map<String, Object> newValues = new TreeMap<>();
-            newValues.putAll(values);
+            // A lambda comparator would give Kryo a hidden class that another JVM cannot load.
+            final Map<String, Object> newValues = new TreeMap<>(values);
             newValues.put(simplePropName, propValue);
             values = newValues;
         }
-
-        return this;
     }
 
     /**
      * Sets multiple property values in this Seid.
-     * Both simple and canonical property names are accepted; canonical names are
-     * automatically converted to their simple form before storage.
+     * Names with an immediate matching entity prefix are stored under the simple name.
+     * If names resolve to the same property, the last entry in encounter order wins.
      * This method is deprecated and for internal use only.
      *
      * <p><b>Usage Examples:</b></p>
@@ -576,33 +539,39 @@ public class Seid implements EntityId {
     @Deprecated
     @Internal
     public void set(final Map<String, Object> nameValues) throws IllegalArgumentException {
-        if (N.isEmpty(nameValues) || nameValues == values) {
+        if (nameValues == null || nameValues == values) {
             return;
         }
 
-        if (values.isEmpty() && nameValues.size() == 1) {
-            final Iterator<Map.Entry<String, Object>> it = nameValues.entrySet().iterator();
+        final Iterator<Entry<String, Object>> entries = nameValues.entrySet().iterator();
+        if (entries.hasNext()) {
+            final Entry<String, Object> first = entries.next();
+            putProperties(N.checkArgNotNull(first.getKey(), cs.propName), first.getValue(), entries);
+        }
+    }
 
-            if (it.hasNext()) {
-                final Map.Entry<String, Object> entry = it.next();
-
-                if (!it.hasNext()) {
-                    final String propName = N.checkArgNotNull(entry.getKey(), cs.propName);
-                    values = Collections.singletonMap(toSimplePropName(propName), entry.getValue());
-                    return;
-                }
-            }
+    private void putProperties(final String firstName, final Object firstValue, final Iterator<Entry<String, Object>> remaining) {
+        final String firstKey = toSimplePropName(firstName);
+        if (!remaining.hasNext()) {
+            putProperty(firstKey, firstValue);
+            return;
         }
 
-        final TreeMap<String, Object> newValues = new TreeMap<>();
-        newValues.putAll(values);
+        // Publish only after every key has been validated. The input can also be a view of this ID.
+        final TreeMap<String, Object> newValues = new TreeMap<>(values);
+        newValues.put(firstKey, firstValue);
 
-        for (final Map.Entry<String, Object> entry : nameValues.entrySet()) {
-            final String propName = N.checkArgNotNull(entry.getKey(), cs.propName);
-            newValues.put(toSimplePropName(propName), entry.getValue());
+        while (remaining.hasNext()) {
+            final Entry<String, Object> entry = remaining.next();
+            newValues.put(toSimplePropName(N.checkArgNotNull(entry.getKey(), cs.propName)), entry.getValue());
         }
 
-        values = newValues.size() == 1 ? Collections.singletonMap(newValues.firstEntry().getKey(), newValues.firstEntry().getValue()) : newValues;
+        if (newValues.size() == 1) {
+            final Entry<String, Object> only = newValues.firstEntry();
+            values = Collections.singletonMap(only.getKey(), only.getValue());
+        } else {
+            values = newValues;
+        }
     }
 
     /**
@@ -751,18 +720,7 @@ public class Seid implements EntityId {
     @Internal
     public Seid copy() {
         final Seid copy = new Seid(entityName);
-
-        if (values.isEmpty()) {
-            return copy;
-        } else if (values instanceof SortedMap) {
-            copy.values = new TreeMap<>((SortedMap<String, Object>) values);
-        } else if (values.size() == 1) {
-            final Entry<String, Object> entry = values.entrySet().iterator().next();
-            copy.values = Collections.singletonMap(entry.getKey(), entry.getValue());
-        } else {
-            copy.set(values);
-        }
-
+        copy.values = values instanceof TreeMap<String, Object> sorted ? new TreeMap<>(sorted) : values;
         return copy;
     }
 
@@ -842,7 +800,8 @@ public class Seid implements EntityId {
     /**
      * Returns a string representation of this Seid using the current property values on each call.
      * The format is: "EntityName: {prop1=value1, prop2=value2, ...}"
-     * Properties are sorted by name for consistent representation.
+     * Properties are sorted by name. A property that refers directly to this identifier is
+     * rendered as {@code (this Seid)}. Indirect cycles are not detected.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -854,82 +813,49 @@ public class Seid implements EntityId {
      */
     @Override
     public String toString() {
-        return stringValue();
-    }
-
-    private String stringValue() {
         // Values are shallow references and may mutate without going through this identifier.
         switch (values.size()) {
             case 0:
                 return entityName + ": {}";
 
             case 1: {
-                final Map.Entry<String, Object> entry = values.entrySet().iterator().next();
-                final String propName = toSimplePropName(entry.getKey());
-
-                return entityName + ": {" + propName + "=" + N.stringOf(entry.getValue()) + "}";
+                final Entry<String, Object> entry = values.entrySet().iterator().next();
+                return entityName + ": {" + entry.getKey() + "=" + propertyString(entry.getValue()) + "}";
             }
 
             case 2: {
-                final Iterator<Map.Entry<String, Object>> it = values.entrySet().iterator();
-                final Map.Entry<String, Object> entry1 = it.next();
-                final String propName1 = toSimplePropName(entry1.getKey());
-                final Map.Entry<String, Object> entry2 = it.next();
-                final String propName2 = toSimplePropName(entry2.getKey());
-
-                if (!(values instanceof SortedMap) && keyComparator.compare(propName1, propName2) > 0) {
-                    return entityName + ": {" + propName2 + "=" + N.stringOf(entry2.getValue()) + Strings.ELEMENT_SEPARATOR + propName1 + "="
-                            + N.stringOf(entry1.getValue()) + "}";
-                }
-
-                return entityName + ": {" + propName1 + "=" + N.stringOf(entry1.getValue()) + Strings.ELEMENT_SEPARATOR + propName2 + "="
-                        + N.stringOf(entry2.getValue()) + "}";
+                final Iterator<Entry<String, Object>> it = values.entrySet().iterator();
+                final Entry<String, Object> first = it.next();
+                final Entry<String, Object> second = it.next();
+                return entityName + ": {" + first.getKey() + "=" + propertyString(first.getValue()) + Strings.ELEMENT_SEPARATOR + second.getKey() + "="
+                        + propertyString(second.getValue()) + "}";
             }
 
             default: {
                 final StringBuilder sb = Objectory.createStringBuilder();
 
                 try {
-                    sb.append(entityName);
-                    sb.append(": {");
+                    sb.append(entityName).append(": {");
+                    boolean first = true;
 
-                    int i = 0;
-
-                    if (values instanceof SortedMap) {
-                        for (final Map.Entry<String, Object> entry : values.entrySet()) {
-                            if (i++ > 0) {
-                                sb.append(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
-                            }
-
-                            sb.append(toSimplePropName(entry.getKey()));
-                            sb.append('=');
-                            sb.append(N.stringOf(entry.getValue()));
+                    for (final Entry<String, Object> entry : values.entrySet()) {
+                        if (!first) {
+                            sb.append(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
                         }
-                    } else {
-                        final List<String> keys = new ArrayList<>(values.keySet());
-                        N.sort(keys);
-
-                        for (final String key : keys) {
-                            if (i++ > 0) {
-                                sb.append(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
-                            }
-
-                            sb.append(toSimplePropName(key));
-                            sb.append('=');
-                            sb.append(N.stringOf(values.get(key)));
-                        }
+                        first = false;
+                        sb.append(entry.getKey()).append('=').append(propertyString(entry.getValue()));
                     }
 
-                    sb.append('}');
-
-                    return sb.toString();
+                    return sb.append('}').toString();
                 } finally {
-                    // A property value's toString() may throw; hand the pooled buffer back either way, so that
-                    // repeated failures do not drain the pool.
                     Objectory.recycle(sb);
                 }
             }
         }
+    }
+
+    private String propertyString(final Object value) {
+        return value == this ? "(this Seid)" : N.stringOf(value);
     }
 
     /**
@@ -947,8 +873,6 @@ public class Seid implements EntityId {
     @Internal
     @Immutable
     static List<String> getIdFieldNames(final Class<?> targetClass) {
-        final ImmutableList<String> idPropNames = ParserUtil.getBeanInfo(targetClass).idPropNameList;
-
-        return N.isEmpty(idPropNames) ? N.emptyList() : idPropNames;
+        return ParserUtil.getBeanInfo(targetClass).idPropNameList;
     }
 }

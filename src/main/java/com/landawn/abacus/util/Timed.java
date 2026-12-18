@@ -19,9 +19,12 @@ package com.landawn.abacus.util;
  * This class is useful for tracking when a value was created or last updated,
  * implementing caching mechanisms, or maintaining temporal data.
  *
- * <p>The timestamp represents milliseconds since the Unix epoch (January 1, 1970 UTC).
- * Once created, the value reference and timestamp are fixed. Mutable value objects are
- * not defensively copied or made immutable by this container.</p>
+ * <p>{@link #of(Object)} and {@link Observer#timestamp()} record milliseconds since the Unix
+ * epoch. {@link Observer#timeInterval()} stores elapsed milliseconds in the same field.
+ * The producer determines which interpretation applies.</p>
+ *
+ * <p>The value reference and millisecond count are fixed. The container retains the original
+ * value, which may itself be mutable.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -51,7 +54,7 @@ public final class Timed<T> implements Immutable {
      * {@link #of(Object, long)} to create instances.
      *
      * @param value the value to associate with a timestamp; can be {@code null}.
-     * @param timeInMillis the timestamp in milliseconds since epoch.
+     * @param timeInMillis the time in milliseconds, recorded as supplied
      */
     Timed(final T value, final long timeInMillis) {
         this.value = value;
@@ -95,7 +98,7 @@ public final class Timed<T> implements Immutable {
      *
      * @param <T> the type of the value.
      * @param value the value to associate with the timestamp; can be {@code null}.
-     * @param timeInMillis the timestamp in milliseconds since epoch.
+     * @param timeInMillis the time in milliseconds, recorded as supplied
      * @return a new Timed instance containing the value and specified timestamp.
      * @see #of(Object)
      */
@@ -105,7 +108,8 @@ public final class Timed<T> implements Immutable {
 
     /**
      * Returns the timestamp associated with this timed value.
-     * The timestamp represents milliseconds since the Unix epoch (January 1, 1970 UTC).
+     * The result is an epoch timestamp for {@link #of(Object)} and the supplied count
+     * for {@link #of(Object, long)}, including elapsed intervals from {@link Observer#timeInterval()}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -114,7 +118,7 @@ public final class Timed<T> implements Immutable {
      * System.out.println("Data is " + age + " milliseconds old");
      * }</pre>
      *
-     * @return the timestamp in milliseconds since epoch.
+     * @return the stored time in milliseconds
      * @see #value()
      */
     public long timestamp() {
@@ -159,9 +163,7 @@ public final class Timed<T> implements Immutable {
      */
     @Override
     public int hashCode() {
-        int result = Long.hashCode(timeInMillis);
-        result = 31 * result + N.hashCode(value);
-        return result;
+        return 31 * Long.hashCode(timeInMillis) + N.hashCode(value);
     }
 
     /**

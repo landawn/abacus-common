@@ -19,32 +19,30 @@ package com.landawn.abacus.util;
 import java.io.Serial;
 
 /**
- * A mutable wrapper for a {@code long} value, providing methods to modify the wrapped value.
+ * A mutable wrapper for a {@code long} value. A method or lambda can update
+ * the value through a shared reference, and the caller can read it with {@link #value()}.
  *
- * <p>This class is useful in scenarios where you need to pass a long by reference,
- * accumulate values in lambda expressions, or store frequently changing long values
- * in collections without creating new Long objects.</p>
+ * <p>Updates use Java {@code long} arithmetic. Overflow wraps around.
+ * Incrementing {@link Long#MAX_VALUE} produces {@link Long#MIN_VALUE}.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableLong instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p>The inherited {@link Number#byteValue()} and {@link Number#shortValue()} methods
+ * narrow the result of {@link #intValue()} to eight and sixteen bits, respectively.</p>
  *
- * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
- * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
- * an element of a hash set; changing the value can make the entry unreachable in its current
- * bucket.</p>
+ * <p><strong>Thread safety.</strong> This class is not thread-safe. If multiple threads
+ * access the same instance and any thread modifies it, synchronize all access externally.
+ * Operations such as {@link #getAndSet(long)} and {@link #getAndIncrement()} are not atomic.</p>
  *
- * <p>Arithmetic methods use ordinary Java {@code long} arithmetic; overflow and underflow
- * wrap around rather than throwing.</p>
+ * <p><strong>Keys and set elements.</strong> Equality, hashing, and ordering depend on the
+ * current value. Changing it while the wrapper is a map key or a set element can make
+ * the entry unreachable. Remove the wrapper before changing its value.</p>
  *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * MutableLong sum = MutableLong.of(0L);
- * list.forEach(item -> sum.add(item.getValue()));
- * System.out.println("Total: " + sum.value());
+ * List.of(10L, 20L, 30L).forEach(sum::add);
+ * sum.value();  // 60L
  * }</pre>
  *
- * <p>Note: This class is adapted from Apache Commons Lang.</p>
+ * <p>This class is adapted from Apache Commons Lang.</p>
  *
  * @see Long
  * @see Number
@@ -53,66 +51,69 @@ import java.io.Serial;
  */
 public final class MutableLong extends Number implements Comparable<MutableLong>, Mutable {
 
+    /** Identifies compatible versions of this class during deserialization. */
     @Serial
     private static final long serialVersionUID = 62986528375L;
 
     /**
-     * The mutable long value.
+     * The current {@code long} value.
      */
     private long value;
 
     /**
-     * Constructs a new MutableLong with the default value of zero.
+     * Creates a wrapper initialized to {@code 0L}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(0L);
+     * MutableLong num = new MutableLong();
+     * num.value();  // 0L
      * }</pre>
      *
+     * @see #of(long)
      */
     MutableLong() {
     }
 
     /**
-     * Constructs a new MutableLong with the specified initial value.
+     * Creates a wrapper with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(1000000L);
+     * MutableLong num = new MutableLong(10L);
+     * num.value();  // 10L
      * }</pre>
      *
-     * @param value the initial value to store
+     * @param value the initial value
+     * @see #of(long)
      */
     MutableLong(final long value) {
         this.value = value;
     }
 
     /**
-     * Creates a new MutableLong instance with the specified value.
-     * This is a factory method that provides a more fluent way to create instances.
+     * Creates a new {@code MutableLong} with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong timestamp = MutableLong.of(System.currentTimeMillis());
+     * MutableLong num = MutableLong.of(10L);
+     * num.value();  // 10L
      * }</pre>
      *
      * @param value the initial value
-     * @return a new MutableLong instance containing the specified value
+     * @return a new wrapper containing {@code value}
+     * @see #value()
      */
     public static MutableLong of(final long value) {
         return new MutableLong(value);
     }
 
     /**
-     * Returns the current long value.
+     * Returns the current {@code long} value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * long val = num.value();   // returns 42L
+     * MutableLong num = MutableLong.of(10L);
+     * long current = num.value();  // 10L
      * }</pre>
      *
-     * @return the current long value
+     * @return the current {@code long} value
+     * @see #setValue(long)
      */
     public long value() {
         return value;
@@ -121,22 +122,17 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     //-----------------------------------------------------------------------
 
     /**
-     * Gets the value as a primitive long.
+     * Returns the current {@code long} value. This method is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * long val = num.getValue();         // returns 42L, value is unchanged
-     *
-     * num.setValue(7L);
-     * val = num.getValue();              // returns 7L, value is unchanged
-     *
-     * MutableLong max = MutableLong.of(Long.MAX_VALUE);
-     * val = max.getValue();              // returns 9223372036854775807L (Long.MAX_VALUE)
+     * MutableLong num = MutableLong.of(10L);
+     * num.getValue();  // 10L
+     * num.setValue(20L);
+     * num.getValue();  // 20L
      * }</pre>
      *
-     * @return the current long value
-     * @deprecated replaced by {@link #value()}.
+     * @return the current {@code long} value
+     * @deprecated Use {@link #value()} instead.
      */
     @Deprecated
     public long getValue() {
@@ -144,35 +140,37 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Sets the value to the specified long.
+     * Replaces the current value with {@code newValue}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * num.setValue(20L);   // value is now 20L
+     * num.setValue(20L);
+     * num.value();  // 20L
      * }</pre>
      *
-     * @param newValue the value to set
+     * @param newValue the value to store
+     * @see #value()
+     * @see #getAndSet(long)
+     * @see #setAndGet(long)
      */
     public void setValue(final long newValue) {
         this.value = newValue;
     }
 
     /**
-     * Returns the current value and then sets the new value.
+     * Stores {@code newValue} and returns the previous value.
+     * The read and write are separate operations. Use external synchronization for an atomic update.
      *
-     * <p><strong>Note:</strong> this is not atomic; it simply returns the previous value
-     * and assigns the new one within a single method call. External synchronization is
-     * required for concurrent use.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long old = num.getAndSet(20L);   // returns 10L, value is now 20L
+     * long previous = num.getAndSet(20L);  // 10L
+     * num.value();  // 20L
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the value before it was updated
+     * @param newValue the value to store
+     * @return the value before the assignment
+     * @see #setAndGet(long)
+     * @see #setValue(long)
      */
     public long getAndSet(final long newValue) {
         final long result = this.value;
@@ -181,17 +179,18 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Sets the value and then returns it.
-     * This is useful when you want to update and immediately use the new value.
+     * Stores {@code newValue} and returns the assigned value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long newVal = num.setAndGet(20L);   // returns 20L, value is now 20L
+     * long current = num.setAndGet(20L);  // 20L
+     * num.value();  // 20L
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the new value after it has been set
+     * @param newValue the value to store
+     * @return the assigned value, {@code newValue}
+     * @see #getAndSet(long)
+     * @see #setValue(long)
      */
     public long setAndGet(final long newValue) {
         this.value = newValue;
@@ -199,22 +198,25 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Sets the value to {@code newValue} if the predicate evaluates to {@code true} when testing the current value.
-     * If the predicate returns {@code false}, the value remains unchanged.
+     * Tests the current value once and stores {@code newValue} if the predicate returns {@code true}.
+     * If the predicate returns {@code false} or throws, this method makes no assignment.
+     * The test and assignment are separate operations.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * boolean updated = num.setIf(v -> v < 15L, 20L);  // returns true, value is now 20L
-     * updated = num.setIf(v -> v < 15L, 30L);          // returns false, value remains 20L
+     * num.setIf(v -> v < 15, 20L);  // true
+     * num.setIf(v -> v < 15, 10L);  // false
+     * num.setIf(v -> true, 20L);  // true
+     * num.value();  // 20L
      * }</pre>
      *
      * @param <E> the type of exception the predicate may throw
-     * @param predicate the predicate to test the current value
-     * @param newValue the new value to set if the condition is met
-     * @return {@code true} if the value was updated, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate to apply to the current value
+     * @param newValue the value to store if the predicate returns {@code true}
+     * @return the predicate result, even when {@code newValue} equals the current value
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
+     * @see #setValue(long)
      */
     public <E extends Exception> boolean setIf(final Throwables.LongPredicate<E> predicate, final long newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -230,28 +232,42 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     //-----------------------------------------------------------------------
 
     /**
-     * Increments the value by one.
+     * Increments the current value by one.
+     * The value wraps from {@link Long#MAX_VALUE} to {@link Long#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * num.increment();   // value is now 11L
+     * num.increment();
+     * num.value();  // 11L
+     *
+     * num.setValue(Long.MAX_VALUE);
+     * num.increment();
+     * num.value();  // Long.MIN_VALUE
      * }</pre>
      *
+     * @see #getAndIncrement()
+     * @see #incrementAndGet()
      */
     public void increment() {
         value++;
     }
 
     /**
-     * Decrements the value by one.
+     * Decrements the current value by one.
+     * The value wraps from {@link Long#MIN_VALUE} to {@link Long#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * num.decrement();   // value is now 9L
+     * num.decrement();
+     * num.value();  // 9L
+     *
+     * num.setValue(Long.MIN_VALUE);
+     * num.decrement();
+     * num.value();  // Long.MAX_VALUE
      * }</pre>
      *
+     * @see #getAndDecrement()
+     * @see #decrementAndGet()
      */
     public void decrement() {
         value--;
@@ -260,106 +276,127 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     //-----------------------------------------------------------------------
 
     /**
-     * Adds the specified delta to the current value.
+     * Adds {@code delta} to the current value.
+     * The result wraps around if it falls outside the {@code long} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * num.add(5L);   // value is now 15L
+     * num.add(3L);
+     * num.value();  // 13L
      * }</pre>
      *
-     * @param delta the value to add to the current value
+     * @param delta the amount to add
+     * @see #subtract(long)
+     * @see #getAndAdd(long)
+     * @see #addAndGet(long)
      */
     public void add(final long delta) {
         value += delta;
     }
 
     /**
-     * Subtracts the specified delta from the current value.
+     * Subtracts {@code delta} from the current value.
+     * The result wraps around if it falls outside the {@code long} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * num.subtract(3L);   // value is now 7L
+     * num.subtract(3L);
+     * num.value();  // 7L
      * }</pre>
      *
-     * @param delta the value to subtract from the current value
+     * @param delta the amount to subtract
+     * @see #add(long)
      */
     public void subtract(final long delta) {
         value -= delta;
     }
 
     /**
-     * Returns the current value and then increments it by one.
+     * Increments the current value by one and returns the previous value.
+     * The value wraps from {@link Long#MAX_VALUE} to {@link Long#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long old = num.getAndIncrement();   // returns 10L, value is now 11L
+     * long previous = num.getAndIncrement();  // 10L
+     * num.value();  // 11L
      * }</pre>
      *
      * @return the value before incrementing
+     * @see #incrementAndGet()
+     * @see #increment()
      */
     public long getAndIncrement() {
         return value++;
     }
 
     /**
-     * Returns the current value and then decrements it by one.
+     * Decrements the current value by one and returns the previous value.
+     * The value wraps from {@link Long#MIN_VALUE} to {@link Long#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long old = num.getAndDecrement();   // returns 10L, value is now 9L
+     * long previous = num.getAndDecrement();  // 10L
+     * num.value();  // 9L
      * }</pre>
      *
      * @return the value before decrementing
+     * @see #decrementAndGet()
+     * @see #decrement()
      */
     public long getAndDecrement() {
         return value--;
     }
 
     /**
-     * Increments the value by one and then returns it.
+     * Increments the current value by one and returns the new value.
+     * The value wraps from {@link Long#MAX_VALUE} to {@link Long#MIN_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long newVal = num.incrementAndGet();   // returns 11L, value is now 11L
+     * long current = num.incrementAndGet();  // 11L
+     * num.value();  // 11L
      * }</pre>
      *
      * @return the value after incrementing
+     * @see #getAndIncrement()
+     * @see #increment()
      */
     public long incrementAndGet() {
         return ++value;
     }
 
     /**
-     * Decrements the value by one and then returns it.
+     * Decrements the current value by one and returns the new value.
+     * The value wraps from {@link Long#MIN_VALUE} to {@link Long#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long newVal = num.decrementAndGet();   // returns 9L, value is now 9L
+     * long current = num.decrementAndGet();  // 9L
+     * num.value();  // 9L
      * }</pre>
      *
      * @return the value after decrementing
+     * @see #getAndDecrement()
+     * @see #decrement()
      */
     public long decrementAndGet() {
         return --value;
     }
 
     /**
-     * Returns the current value and then adds the specified delta to it.
+     * Adds {@code delta} to the current value and returns the previous value.
+     * The result wraps around if it falls outside the {@code long} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long old = num.getAndAdd(5L);   // returns 10L, value is now 15L
+     * long previous = num.getAndAdd(3L);  // 10L
+     * num.value();  // 13L
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the previous value before adding
+     * @param delta the amount to add
+     * @return the value before the addition
+     * @see #addAndGet(long)
+     * @see #add(long)
      */
     public long getAndAdd(final long delta) {
         final long prev = value;
@@ -368,16 +405,19 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Adds the specified delta to the current value and then returns it.
+     * Adds {@code delta} to the current value and returns the new value.
+     * The result wraps around if it falls outside the {@code long} range.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong num = MutableLong.of(10L);
-     * long newVal = num.addAndGet(5L);   // returns 15L, value is now 15L
+     * long current = num.addAndGet(3L);  // 13L
+     * num.value();  // 13L
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the new value after adding
+     * @param delta the amount to add
+     * @return the value after the addition
+     * @see #getAndAdd(long)
+     * @see #add(long)
      */
     public long addAndGet(final long delta) {
         return value += delta;
@@ -387,17 +427,17 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     // shortValue and byteValue rely on Number implementation
 
     /**
-     * Returns the value of this MutableLong as an int.
-     * This may involve truncation of the high-order bits if the value exceeds the range
-     * of an int ({@link Integer#MIN_VALUE} to {@link Integer#MAX_VALUE}).
+     * Returns the current value as an {@code int}.
+     * The conversion keeps the low 32 bits and discards the high 32 bits, so the sign can change.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * int intVal = num.intValue();   // returns 42
+     * MutableLong.of(42L).intValue();  // 42
+     * MutableLong.of(2_147_483_648L).intValue();  // Integer.MIN_VALUE
+     * MutableLong.of(4_294_967_296L).intValue();  // 0
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type int
+     * @return the current value as an {@code int}
+     * @see #value()
      */
     @Override
     public int intValue() {
@@ -405,16 +445,14 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Returns the value of this MutableLong as a long.
-     * This is the natural and exact representation since the internal value is stored as a long.
+     * Returns the current value as a {@code long}. This is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * long longVal = num.longValue();   // returns 42L
+     * MutableLong.of(10L).longValue();  // 10L
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type long
+     * @return the current value as a {@code long}
+     * @see #value()
      */
     @Override
     public long longValue() {
@@ -422,17 +460,17 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Returns the value of this MutableLong as a float.
-     * This conversion may involve rounding and precision loss for large values due to
-     * float's limited precision (24 significant bits).
+     * Returns the current value as a {@code float}.
+     * The conversion is exact for every integer from -2<sup>24</sup> through 2<sup>24</sup>.
+     * Larger magnitudes may be rounded.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * float val = num.floatValue();   // returns 42.0f
+     * MutableLong.of(42L).floatValue();  // 42.0f
+     * MutableLong.of(16_777_217L).floatValue();  // 16_777_216.0f
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type float
+     * @return the current value as a {@code float}
+     * @see #value()
      */
     @Override
     public float floatValue() {
@@ -440,17 +478,17 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Returns the value of this MutableLong as a double.
-     * This conversion may involve rounding and precision loss for long values beyond the
-     * exact representable range in double (approximately beyond 2^53).
+     * Returns the current value as a {@code double}.
+     * The conversion is exact for every integer from -2<sup>53</sup> through 2<sup>53</sup>.
+     * Larger magnitudes may be rounded.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * double val = num.doubleValue();   // returns 42.0
+     * MutableLong.of(42L).doubleValue();  // 42.0
+     * MutableLong.of(9_007_199_254_740_993L).doubleValue();  // 9_007_199_254_740_992.0
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type double
+     * @return the current value as a {@code double}
+     * @see #value()
      */
     @Override
     public double doubleValue() {
@@ -460,21 +498,20 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this MutableLong to another MutableLong in ascending order.
-     * Returns a negative value if this value is less than the other, zero if equal,
-     * or a positive value if this value is greater than the other.
+     * Compares the current values of the two wrappers using {@link Long#compare(long, long)}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableLong a = MutableLong.of(10L);
      * MutableLong b = MutableLong.of(20L);
-     * int result = a.compareTo(b);   // returns negative value
+     * boolean less = a.compareTo(b) < 0;  // true
+     * a.compareTo(MutableLong.of(10L));  // 0
      * }</pre>
      *
-     * @param other the other MutableLong to compare to, not {@code null}
-     * @return a negative integer, zero, or a positive integer as this value
-     *         is less than, equal to, or greater than the specified MutableLong
+     * @param other the wrapper to compare with this one
+     * @return a negative integer, zero, or a positive integer if this value is less than,
+     *         equal to, or greater than the other value, respectively
      * @throws NullPointerException if {@code other} is {@code null}
+     * @see #equals(Object)
      */
     @Override
     public int compareTo(final MutableLong other) throws NullPointerException {
@@ -484,19 +521,19 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this object to the specified object for equality.
-     * The result is {@code true} if and only if the argument is not {@code null},
-     * is a {@code MutableLong} object, and contains the same {@code long} value as this object.
+     * Returns {@code true} if {@code obj} is a {@code MutableLong} with the same current value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong a = MutableLong.of(10L);
-     * MutableLong b = MutableLong.of(10L);
-     * boolean equal = a.equals(b);   // returns true
+     * MutableLong num = MutableLong.of(10L);
+     * num.equals(MutableLong.of(10L));  // true
+     * num.equals(MutableLong.of(20L));  // false
+     * num.equals(Long.valueOf(10L));  // false
      * }</pre>
      *
-     * @param obj the object to compare with, {@code null} returns false
-     * @return {@code true} if the objects represent the same long value; {@code false} otherwise
+     * @param obj the object to compare with this wrapper
+     * @return {@code true} if the wrappers are equal, {@code false} otherwise
+     * @see #hashCode()
+     * @see #compareTo(MutableLong)
      */
     @Override
     public boolean equals(final Object obj) {
@@ -504,21 +541,19 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     }
 
     /**
-     * Returns a hash code for this MutableLong.
-     * The hash code is computed using {@link Long#hashCode(long)} on the wrapped value,
-     * ensuring consistency with the {@link #equals(Object)} method.
+     * Returns the hash code of the current value using {@link Long#hashCode(long)}.
+     * Both the high and low 32 bits contribute to the hash code.
      *
-     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
-     * key in a hash-based collection, because changing the value can make the entry unreachable in
-     * its current bucket (see {@link Mutable}).</p>
+     * <p>Changing the value can change the hash code. Remove this wrapper from any
+     * hash-based map or set that uses it as a key or element before changing it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * int hash = num.hashCode();   // returns Long.hashCode(42L)
+     * MutableLong num = MutableLong.of(10L);
+     * num.hashCode();  // 10
      * }</pre>
      *
-     * @return a hash code value for this object
+     * @return the hash code of the current value
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -528,16 +563,16 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
     //-----------------------------------------------------------------------
 
     /**
-     * Returns the String representation of this MutableLong's value.
-     * The returned string is produced by calling {@link N#stringOf(long)} on the wrapped value.
+     * Returns the string representation of the current value.
+     * The result uses signed decimal notation.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableLong num = MutableLong.of(42L);
-     * String str = num.toString();   // returns "42"
+     * MutableLong num = MutableLong.of(10L);
+     * String text = num.toString();  // "10"
      * }</pre>
      *
-     * @return the string representation of the current value
+     * @return the current value as a string
+     * @see N#stringOf(long)
      */
     @Override
     public String toString() {

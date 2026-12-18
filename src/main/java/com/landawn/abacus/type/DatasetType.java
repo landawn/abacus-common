@@ -90,12 +90,6 @@ public class DatasetType extends AbstractType<Dataset> {
      * Serializes a {@link Dataset} to its JSON string representation, preserving all
      * column names, row data, and tabular structure.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@link Dataset} to serialize; may be {@code null}
      * @return the JSON string, or {@code null} if {@code x} is {@code null}
      * @throws RuntimeException if a value or bean property cannot be serialized by its selected type handler.
@@ -104,16 +98,12 @@ public class DatasetType extends AbstractType<Dataset> {
      */
     @Override
     public String stringOf(final Dataset x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x, Utils.jsc);
+        return (x == null) ? null : Utils.Json.PARSER.serialize(x, Utils.Json.CONFIG);
     }
 
     /**
      * Deserializes a JSON string back into a {@link Dataset} object.
      * The JSON must represent a valid {@link Dataset} structure with column names and row data.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the JSON string to parse; may be {@code null}, empty, or blank
      * @return the deserialized {@link Dataset}, or {@code null} if {@code str} is {@code null}, empty, or blank
@@ -124,6 +114,6 @@ public class DatasetType extends AbstractType<Dataset> {
      */
     @Override
     public Dataset valueOf(final String str) throws ParsingException, RuntimeException {
-        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, this);
+        return Strings.isBlank(str) ? null : Utils.Json.PARSER.deserialize(str, this);
     }
 }

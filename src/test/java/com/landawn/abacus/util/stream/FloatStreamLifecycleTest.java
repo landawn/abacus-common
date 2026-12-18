@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -88,17 +88,20 @@ public class FloatStreamLifecycleTest extends FloatStreamTestSupport {
     @Test
     @DisplayName("parallel() with executor")
     public void testParallelWithExecutor() {
-        Executor executor = Executors.newFixedThreadPool(2);
-        FloatStream stream = createFloatStream(1.0f, 2.0f, 3.0f);
-        FloatStream parallel = stream.parallel(executor);
-        assertTrue(parallel.isParallel());
+        try (ExecutorService executor = Executors.newFixedThreadPool(2);
+             FloatStream parallel = createFloatStream(1.0f, 2.0f, 3.0f).parallel(executor)) {
+            assertTrue(parallel.isParallel());
+        }
     }
 
     @Test
     public void testSpsWithExecutor() {
-        java.util.concurrent.Executor executor = Executors.newFixedThreadPool(2);
-        float[] result = createFloatStream(1.0f, 2.0f, 3.0f, 4.0f, 5.0f).sps(2, executor, s -> s.filter(f -> f > 2.0f)).toArray();
-        assertEquals(3, result.length);
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            float[] result = createFloatStream(1.0f, 2.0f, 3.0f, 4.0f, 5.0f).sps(2, executor, s -> s.filter(f -> f > 2.0f)).toArray();
+            // The parallel filter may publish matches in completion order.
+            Arrays.sort(result);
+            assertArrayEquals(new float[] { 3.0f, 4.0f, 5.0f }, result);
+        }
     }
 
     @Test

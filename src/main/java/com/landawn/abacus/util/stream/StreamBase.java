@@ -14,11 +14,13 @@
 
 package com.landawn.abacus.util.stream;
 
+import java.io.IOException;
 import java.io.Serial;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Array;
 import java.math.BigInteger;
+import java.nio.Buffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -26,6 +28,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -46,15 +49,25 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BinaryOperator;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntFunction;
+import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.LazyEvaluation;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
@@ -69,7 +82,6 @@ import com.landawn.abacus.util.Comparators;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.DoubleList;
-import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.FloatList;
 import com.landawn.abacus.util.Fn;
@@ -89,6 +101,8 @@ import com.landawn.abacus.util.IndexedShort;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.InternalUtil;
+import com.landawn.abacus.util.InternalUtil.CloseFailures;
+import com.landawn.abacus.util.InternalUtil.ConcatSources;
 import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.LongList;
 import com.landawn.abacus.util.Multimap;
@@ -96,6 +110,7 @@ import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Numbers;
+import com.landawn.abacus.util.Percentage;
 import com.landawn.abacus.util.ShortIterator;
 import com.landawn.abacus.util.ShortList;
 import com.landawn.abacus.util.Strings;
@@ -105,53 +120,37 @@ import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.function.IntBiConsumer;
 import com.landawn.abacus.util.function.TriFunction;
 
 /**
- * Abstract base class for stream implementations, providing common functionality and utilities
- * for both sequential and parallel stream operations.
+ * Shared implementation of {@link BaseStream} for object, entry, and primitive streams.
+ * Tracks execution mode, sort order, and close handlers across pipeline stages.
  *
- * <p>This class serves as the foundation for all stream types in the framework, managing:
- * <ul>
- *   <li>Stream lifecycle and close handlers for resource management</li>
- *   <li>Parallel execution with configurable thread pools and executors</li>
- *   <li>Sorted stream state tracking with comparator support</li>
- *   <li>Common terminal and intermediate operations</li>
- * </ul>
+ * <p>Terminal operations close the pipeline on success or failure. For manual traversal
+ * with {@link #iterator()}, the caller closes the stream. Use each stream in one pipeline
+ * and keep its source unchanged during construction and traversal.</p>
  *
- * <p>Element processing is generally deferred until traversal; individual operations document
- * any eager behavior. It supports both sequential and parallel execution modes, with sophisticated
- * thread pool management to avoid deadlocks and optimize resource usage.
+ * <p>Parallel operations use a shared thread pool by default. The implementation can
+ * create temporary executors when the shared pool is heavily used.</p>
  *
- * <p>Stream sources and input collections, arrays, or iterables passed to stream operations are not
- * defensively snapshotted against external mutation and should not be modified while the stream is
- * being constructed or traversed; otherwise, unexpected behavior or results may occur.
- *
- * <p>Thread Pool Management:
- * This class maintains a shared thread pool for parallel operations. The pool is sized based
- * on platform capabilities (Android vs non-Android) and automatically creates temporary executors
- * when the default pool is heavily utilized to prevent deadlocks.
- *
- * <p>Resource Management:
- * Streams implement AutoCloseable and maintain a chain of close handlers that are executed
- * when the stream is closed, either explicitly or after a terminal operation completes.
- *
- * @param <T> the type of stream elements
- * @param <A> the type of array for toArray operations
- * @param <P> the type of predicate used in filtering operations (e.g., {@code Predicate<T>} for object streams)
- * @param <C> the type of consumer used in consumption operations (e.g., {@code Consumer<T>} for object streams)
- * @param <OT> the type of Optional returned by operations like {@code first()}, {@code last()}
- * @param <IT> the type of indexed element returned by {@code indexed()} operation
- * @param <ITER> the type of iterator returned by {@code iterator()} method
- * @param <S> the specific stream implementation type (self-type for fluent API)
+ * @param <T> the element type
+ * @param <A> the array type returned by {@link #toArray()}
+ * @param <P> the predicate type for filtering elements
+ * @param <C> the consumer type for processing elements
+ * @param <OT> the optional type returned by {@link #first()} and {@link #last()}
+ * @param <IT> the element type produced by {@link #indexed()}
+ * @param <ITER> the iterator type returned by {@link #iterator()}
+ * @param <S> the stream type returned by operations that preserve the element type
+ * @see BaseStream
  */
 @SuppressWarnings("java:S6539")
 @LazyEvaluation
 abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extends BaseStream<T, A, P, C, OT, IT, ITER, S>>
         implements BaseStream<T, A, P, C, OT, IT, ITER, S> {
-    static final Logger logger = LoggerFactory.getLogger(StreamBase.class);
-
-    static final Object NONE = ClassUtil.newNullSentinel();
+    // Initializing a logging backend can dominate the cost of a first, purely sequential stream.
+    // LoggerFactory caches by name, so concurrent first callers need no additional lock here.
+    private static volatile Logger activeLogger;
 
     static final int DEFAULT_CHARACTERISTICS_OBJ_JDK_STREAM = Spliterator.ORDERED | Spliterator.IMMUTABLE;
     static final int DEFAULT_CHARACTERISTICS_PRIMITIVE_JDK_STREAM = Spliterator.ORDERED | Spliterator.IMMUTABLE | Spliterator.NONNULL;
@@ -249,6 +248,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             ? Math.min(16, IOUtil.CPU_CORES) //
             : Math.min(64, IOUtil.CPU_CORES * 8);
 
+    // Bound worker storage and submissions even when a caller passes Integer.MAX_VALUE
+    // as an open-ended limit. Buffered stages may defer these costs until first traversal.
+    static final int MAX_CUSTOM_THREAD_NUM_PER_OPERATION = 32 * 1024;
+
     static final int DEFAULT_MAX_THREAD_NUM = Math.min(MAX_THREAD_NUM_PER_OPERATION, IOUtil.CPU_CORES);
     static final int DEFAULT_READING_THREAD_NUM = Math.min(MAX_THREAD_NUM_PER_OPERATION, IOUtil.CPU_CORES);
 
@@ -256,8 +259,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     /** Keep-alive for a temporary fallback pool. Inert while core == max; it only bounds excess threads. */
     static final long TEMP_EXECUTOR_KEEP_ALIVE_SECONDS = 180L;
-
-    // static final long MAX_WAIT_TO_BREAK_FOR_DEAD_LOCK = 6 * 60 * 1000; // 6 minutes
 
     static final SplitStrategy DEFAULT_SPLIT_STRATEGY = SplitStrategy.ITERATOR;
 
@@ -271,30 +272,16 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     private static final Executor COUNTED_DEFAULT_EXECUTOR = StreamBase::executeCounted;
 
     static {
-        // TODO dead lock if the total thread number started by this stream and its upstream is bigger than CORE_THREAD_POOL_SIZE(or CORE_THREAD_POOL_SIZE_FOR_ANDROID for Android).
-        // If the total thread number started by this stream and its down stream is big, please specified its owner {@code Executor} by {@code parallel(..., Executor)}.
-
-        // UPDATE: resolved for this shared default executor only, by StreamBase.checkAsyncExecutor/execute(...), which fall back to
-        // a temporary pool when it is too busy. A caller-supplied Executor gets no such fallback: it must be sized as documented
-        // on the Executor-taking parallel(...) overloads, or the pipeline can deadlock.
-
-        // Core pool size and maximum pool size must be the same; otherwise it hangs.
-        //    final ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(//
-        //            N.max(64, IOUtil.CPU_CORES * 8), // coreThreadPoolSize
-        //            MAX_THREAD_POOL_SIZE, // maxThreadPoolSize
-        //            180L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
-
-        // final ThreadPoolExecutor threadPoolExecutor = Executors.newFixedThreadPool(CORE_THREAD_POOL_SIZE);
-
-        final AtomicInteger poolThreadCount = new AtomicInteger();
+        // Nested pipelines can exhaust the fixed pool while waiting for downstream workers.
+        // checkAsyncExecutor and execute fall back to a temporary pool in that case. Callers
+        // supplying their own executor must size it for all concurrently active stages.
+        // Workers are reused across unrelated requests. The shutdown hook can outlive even an
+        // idle pool, so neither kind of thread should inherit the creating caller's local state.
+        final Thread.Builder.OfPlatform threads = Thread.ofPlatform().inheritInheritableThreadLocals(false).priority(Thread.NORM_PRIORITY);
         final ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(//
                 CORE_THREAD_POOL_SIZE, // coreThreadPoolSize
                 CORE_THREAD_POOL_SIZE, // maxThreadPoolSize
-                180L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), r -> {
-                    final Thread thread = new Thread(r, "abacus-stream-" + poolThreadCount.incrementAndGet());
-                    thread.setDaemon(true);
-                    return thread;
-                });
+                180L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), threads.daemon(true).name("abacus-stream-", 1).factory());
 
         threadPoolExecutor.setRejectedExecutionHandler((r, executor) -> {
             // deep review 2026-11-27 G17: the queue is unbounded, so a rejection means the pool was shut down - by the JVM
@@ -333,9 +320,12 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         };
 
         try {
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-
-                logger.info("Starting Stream shutdown");
+            Runtime.getRuntime().addShutdownHook(threads.daemon(false).name("abacus-stream-shutdown-hook").unstarted(() -> {
+                // A program that never logged through streams should not start a logging backend during shutdown.
+                final Logger logger = activeLogger;
+                if (logger != null) {
+                    logger.info("Starting Stream shutdown");
+                }
 
                 try {
                     threadPoolExecutor.shutdown();
@@ -349,14 +339,18 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     threadPoolExecutor.awaitTermination(120, TimeUnit.SECONDS);
                 } catch (final InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    logger.warn("Not all Stream tasks completed successfully before shutdown");
+                    if (logger != null) {
+                        logger.warn("Not all Stream tasks completed successfully before shutdown");
+                    }
                 } finally {
-                    logger.info("Stream shutdown completed");
+                    if (logger != null) {
+                        logger.info("Stream shutdown completed");
+                    }
                 }
             }));
         } catch (final IllegalStateException | SecurityException e) {
             // Worker threads are already daemons; allow StreamBase to initialize cleanly if loaded during JVM shutdown.
-            logger.warn("Failed to register Stream shutdown hook", e);
+            logger().warn("Failed to register Stream shutdown hook", e);
         }
     }
 
@@ -395,6 +389,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     };
 
     private final boolean sorted;
+    private boolean iteratorShared;
     private final Comparator<? super T> cmp;
     private Deque<LocalRunnable> closeHandlers;
     // An open stream needs no extra allocation. Registration and cached-view creation install a private
@@ -478,26 +473,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         assertNotClosed();
         checkArgNotNull(duration, cs.duration);
 
-        if (duration.isNegative()) {
-            // deep review 2026-11-30 (round 12, D6): a negative duration is rejected, as Seq.delay(java.time.Duration)
-            // rejects it and with its message, before any conversion: toMillis() turns a value between -1 ms and 0 into 0
-            // and overflows for a huge one. The check closes this stream, as every argument check here does.
-            checkArgument(false, "'" + cs.duration + "' cannot be negative: " + duration);
-        }
-
-        final long millis;
-
-        try {
-            millis = duration.toMillis();
-        } catch (final ArithmeticException e) {
-            // An unrepresentable duration is an argument failure like delay(null): release this stream (and its
-            // source) as every other argument check here does, but keep the documented ArithmeticException type.
-            closeAfterFailure(e);
-
-            throw e;
-        }
-
-        return delay(com.landawn.abacus.util.Duration.ofMillis(millis));
+        return BaseStream.super.delay(duration);
     }
 
     /**
@@ -569,6 +545,12 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return ImmutableSet.wrap(toSet());
     }
 
+    @Override
+    public Multiset<T> toMultiset(final Supplier<? extends Multiset<T>> supplier) throws IllegalStateException, IllegalArgumentException, NullPointerException {
+        // The supplier can choose an access-ordered map. Preserve every insertion, including repeated keys.
+        return toCollection(supplier);
+    }
+
     /**
      * {@inheritDoc}
      */
@@ -597,8 +579,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @return a new array holding the remaining elements in encounter order
      */
     protected A toArrayForIntermediateOp() {
-        // return toArray(false);
-
         return toArray(true);
     }
 
@@ -614,8 +594,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     // Try to avoid unnecessary copy of an array if possible
     protected Tuple3<A, Integer, Integer> arrayForIntermediateOp() throws IllegalStateException {
         assertNotClosed();
-
-        // final A a = toArray(false);
 
         final A a = toArray(true);
         return Tuple.of(a, 0, Array.getLength(a));
@@ -810,7 +788,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         final SplitStrategy splitStrategy = parallelSettings.splitStrategy() == null ? DEFAULT_SPLIT_STRATEGY : parallelSettings.splitStrategy();
         final AsyncExecutor asyncExecutor = parallelSettings.executor() == null ? DEFAULT_ASYNC_EXECUTOR : createAsyncExecutor(parallelSettings.executor());
         final int checkedMaxThreadNum = checkMaxThreadNum(maxThreadNum, asyncExecutor);
-        // final int checkedVirtualTaskNum = checkExecutorNumForVirtualThread(checkedMaxThreadNum, ps.executorNumForVirtualThread());
 
         return parallel(checkedMaxThreadNum, splitStrategy, asyncExecutor, false);
     }
@@ -836,7 +813,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * {@code 0} means "unspecified" and maps to {@link #DEFAULT_MAX_THREAD_NUM}. A request larger
      * than {@link #MAX_THREAD_NUM_PER_OPERATION} is capped at that limit when the shared default
      * executor is used, because the shared pool has to stay available to the rest of the pipeline;
-     * with a caller-supplied executor the request is honored as given.
+     * caller-supplied executors use the higher limit {@link #MAX_CUSTOM_THREAD_NUM_PER_OPERATION}.
      *
      * @param maxThreadNum the requested number of threads; must not be negative
      * @param asyncExecutor the executor that will run the tasks; {@code null} means the default one
@@ -845,43 +822,1392 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     static int checkMaxThreadNum(final int maxThreadNum, final AsyncExecutor asyncExecutor) {
         if (maxThreadNum == 0) {
             return DEFAULT_MAX_THREAD_NUM;
-        } else if ((asyncExecutor == null || asyncExecutor == DEFAULT_ASYNC_EXECUTOR) && maxThreadNum > MAX_THREAD_NUM_PER_OPERATION) {
-            //    throw new IllegalArgumentException("'maxThreadNum' must be >= 0 and <= " + MAX_THREAD_NUM_PER_OPERATION
-            //            + " for default Executor. To parallelize Stream with bigger thread number, Please specify Executor.");
-
-            //  should and why if yes?
-            // parallel(Executor) will be used for bigger thread number and virtual thread support.
-            return MAX_THREAD_NUM_PER_OPERATION;
-
         }
 
-        return maxThreadNum;
+        final int limit = asyncExecutor == null || asyncExecutor == DEFAULT_ASYNC_EXECUTOR ? MAX_THREAD_NUM_PER_OPERATION : MAX_CUSTOM_THREAD_NUM_PER_OPERATION;
+        return Math.min(maxThreadNum, limit);
+    }
+
+    // A known size allows advance to replace reads without bypassing callbacks. Require an
+    // atomic seek as well, since top can be retried after an upstream failure. A
+    // saturated cycle can span billions of Long.MAX_VALUE prefixes.
+    static long skipToTail(final IteratorEx<?> input, final int retained) {
+        long available = ObjIteratorEx.wrappedSize(input);
+        if (available < 0 || !ObjIteratorEx.supportsFailureAtomicAdvance(input)) {
+            return -1;
+        }
+
+        while (available > retained) {
+            if (available == Long.MAX_VALUE) {
+                final AbstractStream.WidePosition position = primitiveWidePosition(input);
+                final BigInteger exact = position == null ? null : position.wideSize();
+                if (exact != null) {
+                    position.advanceWide(exact.subtract(BigInteger.valueOf(retained)));
+                    return retained;
+                }
+            }
+            input.advance(available - retained);
+            if (available < Long.MAX_VALUE) {
+                return retained;
+            }
+            available = ObjIteratorEx.wrappedSize(input);
+        }
+
+        return available;
+    }
+
+    // A rotation can still put all winners in the first n positions. Check
+    // the compressed rank order, so omissions in an earlier stage do not matter.
+    static boolean selectTopPrefix(final IteratorEx<?> input, final int n) {
+        if (n == 1 && input instanceof RankSelection selection) {
+            selection.retainLargest(1);
+            return false;
+        }
+        if (input instanceof PrimitiveSeries<?> series) {
+            return series.descending();
+        }
+        if (input instanceof PrimitiveOrder typed) {
+            final SeriesOrder<?> order = typed.order();
+            if (order.loadedRemainingForCount() >= n) {
+                final boolean descending = order.values.descending();
+                final long peak = order.rankOffset(descending ? 0 : order.remainingBits() - 1);
+                return descending != order.reverse ? peak == 0 : peak == n - 1L;
+            }
+        }
+        return false;
     }
 
     /**
-     * Returns {@code (carry * 2^64 + sum) / count}, correctly rounded to {@code double} (round half to even).
+     * Computes the heap order of the largest values from a range of distinct elements.
+     * A rotation can divide the input into two ordered runs. Missing values change the mapping
+     * from ranks to elements but preserve the order of the remaining ranks.
      *
-     * <p>The quotient is computed with at least 55 significant bits and a non-zero remainder is folded into its lowest
-     * bit as a sticky bit, so the single correctly rounded {@link BigInteger#doubleValue()} rounds the exact mean. Runs
-     * once per {@code average()} call, only after an overflow.</p>
+     * <p>Only the winners need to be materialized. Their positions match the array layout of
+     * the ordinary minimum heap, including the order visible to a downstream operation.
+     * Lengths use unsigned arithmetic so the full domain of {@code long} fits with zero
+     * representing 2<sup>64</sup> elements.
+     */
+    private static final class TopRanks {
+        private final int[] heap;
+        private final BooleanSupplier cancelled;
+
+        TopRanks(final int n, final BooleanSupplier cancelled) {
+            heap = new int[n];
+            this.cancelled = cancelled;
+        }
+
+        private boolean stopped(final int scanned) {
+            return (scanned & SCAN_CLOSED_CHECK_MASK) == 0 && cancelled.getAsBoolean();
+        }
+
+        int[] select(final long length, final long peak, final boolean descendingOrder) {
+            final boolean complete = descendingOrder ? descending(length, peak) : ascending(length, peak + 1);
+            return complete ? heap : null;
+        }
+
+        // Only the first n entries of each descending run can ever enter the heap.
+        private boolean descending(final long length, final long peak) {
+            final int n = heap.length;
+            final int first = Long.compareUnsigned(peak, n) < 0 ? (int) peak : n;
+            final int second = peak != 0 && Long.compareUnsigned(length - peak, n) < 0 ? (int) (length - peak) : n;
+
+            int size = 0;
+            while (size < first) {
+                if (stopped(size)) {
+                    return false;
+                }
+                // Negative ranks identify losing values from before the wrap.
+                insert(size, n - second - size - 1, 0);
+                size++;
+            }
+            for (int i = 0; i < second; i++) {
+                if (stopped(i)) {
+                    return false;
+                }
+                if (size == n) {
+                    removeMinimum(0, 0);
+                    size--;
+                }
+                insert(size++, n - 1 - i, 0);
+            }
+            return true;
+        }
+
+        private boolean ascending(final long length, final long leading) {
+            final int n = heap.length;
+            // If the leading run already supplies n winners, the low suffix
+            // cannot enter the heap. Zero denotes a complete unsigned domain.
+            final int high = leading != 0 && Long.compareUnsigned(leading, n) < 0 ? (int) leading : 0;
+            final int active = n - high;
+            long updates = (high == 0 ? leading : length) - n;
+
+            for (int i = 0; i < high; i++) {
+                if (stopped(i)) {
+                    return false;
+                }
+                heap[i] = active + i;
+            }
+
+            int newest = 0;
+            for (int i = 0; i < active; i++) {
+                if (stopped(i)) {
+                    return false;
+                }
+                newest = insert(high + i, i, active);
+            }
+
+            // Early high values never leave. Each new low value sifts up the
+            // path from the last slot past those highs. Until this path holds
+            // every active node or reaches the last slot, a removal off the path
+            // extends it. All active values turn over in at most 'active' updates.
+            int first = 0;
+            while (updates != 0 && newest != n - 1 && Integer.SIZE - Integer.numberOfLeadingZeros(newest + 1) < active) {
+                if (stopped(first)) {
+                    return false;
+                }
+                removeMinimum(active, first);
+                newest = insert(n - 1, first, active);
+                if (++first == active) {
+                    first = 0;
+                }
+                updates--;
+            }
+
+            // During those removals the active ranks form a circular queue.
+            if (first != 0) {
+                for (int i = 0; i < n; i++) {
+                    if (stopped(i)) {
+                        return false;
+                    }
+                    if (heap[i] < active) {
+                        final int rank = heap[i] - first;
+                        heap[i] = rank < 0 ? rank + active : rank;
+                    }
+                }
+            }
+
+            // On a single path the normalized layout is fixed. Otherwise the
+            // newest value occupies the last slot, outside the tree being sifted.
+            if (updates == 0 || newest != n - 1 || active <= 3) {
+                return true;
+            }
+            final int[] nodes = new int[active - 1];
+            for (int i = 0; i < n; i++) {
+                if (stopped(i)) {
+                    return false;
+                }
+                if (heap[i] < nodes.length) {
+                    nodes[heap[i]] = i;
+                }
+            }
+            return promote(nodes, new int[nodes.length], 0, nodes.length, updates);
+        }
+
+        /**
+         * Applies many ascending replacements at once. Each poll promotes the smaller child
+         * and inserts the previous newest value into that child's subtree. In rank order the
+         * sequence of left and right subtree memberships therefore rotates left by one.
+         * Counting the turns assigned to each subtree lets the two smaller trees advance independently.
+         *
+         * @param nodes heap positions in rank order within the current subtree
+         * @param scratch temporary storage that becomes the input for the next level
+         * @param root first index of this subtree in {@code nodes}
+         * @param end exclusive end of this subtree in {@code nodes}
+         * @param updates unsigned number of replacements
+         * @return whether the replacements completed without cancellation
+         */
+        private boolean promote(final int[] nodes, final int[] scratch, final int root, final int end, final long updates) {
+            final int start = root + 1;
+            final int width = end - start;
+            if (width < 2 || updates == 0) {
+                return true;
+            }
+            final int rootZeros = Integer.numberOfLeadingZeros(nodes[root] + 1);
+            final int shift = (int) Long.remainderUnsigned(updates, width);
+            int leftSize = 0;
+            int leftExtra = 0;
+            for (int i = start; i < end; i++) {
+                if (stopped(i)) {
+                    return false;
+                }
+                if (leftBranch(nodes[i], rootZeros)) {
+                    leftSize++;
+                    if (i < start + shift) {
+                        leftExtra++;
+                    }
+                }
+            }
+
+            // Partition target ranks by the rotated membership sequence, and
+            // the original node order by the unrotated one. Reuse both arrays.
+            final int split = start + leftSize;
+            int left = start;
+            int right = split;
+            int rotated = start + shift;
+            for (int i = start; i < end; i++) {
+                if (stopped(i)) {
+                    return false;
+                }
+                scratch[leftBranch(nodes[rotated], rootZeros) ? left++ : right++] = heap[nodes[i]];
+                if (++rotated == end) {
+                    rotated = start;
+                }
+            }
+            left = start;
+            right = split;
+            for (int i = start; i < end; i++) {
+                if (stopped(i)) {
+                    return false;
+                }
+                final int node = nodes[i];
+                final int target = leftBranch(node, rootZeros) ? left++ : right++;
+                heap[node] = scratch[target];
+                scratch[target] = node;
+            }
+            final long turns = Long.divideUnsigned(updates, width) * leftSize + leftExtra;
+            return promote(scratch, nodes, start, split, turns) && promote(scratch, nodes, split, end, updates - turns);
+        }
+
+        // In a one-based heap index each bit after the leading one selects a branch.
+        private static boolean leftBranch(final int node, final int rootZeros) {
+            final int bit = rootZeros - Integer.numberOfLeadingZeros(node + 1) - 1;
+            return (((node + 1) >>> bit) & 1) == 0;
+        }
+
+        private int insert(int slot, final int value, final int active) {
+            // In an ascending run the arriving value is above every active
+            // rank but below the locked winners, even when its label wraps.
+            final int threshold = active == 0 ? value : active;
+            while (slot > 0) {
+                final int parent = (slot - 1) >>> 1;
+                if (heap[parent] < threshold) {
+                    break;
+                }
+                heap[slot] = heap[parent];
+                slot = parent;
+            }
+            heap[slot] = value;
+            return slot;
+        }
+
+        private void removeMinimum(final int active, final int first) {
+            final int last = heap.length - 1;
+            final int replacement = heap[last];
+            int slot = 0;
+            while (slot < (last >>> 1)) {
+                int child = (slot << 1) + 1;
+                if (child + 1 < last && before(heap[child + 1], heap[child], active, first)) {
+                    child++;
+                }
+                if (!before(heap[child], replacement, active, first)) {
+                    break;
+                }
+                heap[slot] = heap[child];
+                slot = child;
+            }
+            heap[slot] = replacement;
+        }
+
+        private static boolean before(final int a, final int b, final int active, final int first) {
+            return first == 0 || a >= active || b >= active ? a < b : Integer.compareUnsigned(a - first, b - first) < 0;
+        }
+    }
+
+    // Grow primitive selection heaps and rings without overflowing or stalling at the array size limit.
+    static int nextSelectionCapacity(final int current, final int limit) {
+        final int next = (int) Math.min(Math.min(limit, (long) current << 1), Integer.MAX_VALUE - 8);
+        if (next <= current) {
+            throw new OutOfMemoryError("Required array size too large");
+        }
+        return next;
+    }
+
+    // A cursor can seek its final element without supporting order statistics.
+    interface LastSelection {
+        void retainLast();
+    }
+
+    // Reordered series can also select a single value directly, but initializing
+    // their positions may close the source and invoke its handlers.
+    interface RankSelection extends LastSelection {
+        void retainLargest(int k);
+
+        void retainMinimum();
+    }
+
+    /**
+     * A range or repeat with constant-time selection. Used only for terminals that consume
+     * the entire remainder. Adapters that may invoke callbacks must not implement this interface.
+     */
+    interface DirectSelection extends RankSelection {
+        // Leave only the one-based rank, or exhaust the cursor if there are too few values.
+        void retainRank(int rank, boolean fromEnd);
+
+        default boolean descending() {
+            return false;
+        }
+
+        @Override
+        default void retainLargest(final int k) {
+            retainRank(k, !descending());
+        }
+
+        @Override
+        default void retainMinimum() {
+            retainRank(1, descending());
+        }
+
+        @Override
+        default void retainLast() {
+            retainRank(1, true);
+        }
+    }
+
+    /**
+     * A direct range or repetition without upstream callbacks. Detaching exhausts
+     * the cursor while preserving indexed access to the unread suffix, which can
+     * span all 2<sup>64</sup> values of type {@code long}.
+     */
+    interface SeriesInput<E> extends IteratorEx<E>, DirectSelection {
+        // Copy the length before detaching. Only indexed reads are valid on the
+        // result, which may be the exhausted cursor itself.
+        SeriesInput<E> detachForLookup();
+
+        // The position is relative to the unread suffix and may be an unsigned long.
+        E boxedAt(long index);
+    }
+
+    private static <E> Map<Percentage, E> seriesPercentiles(final IteratorEx<?> positions, final boolean fromEnd, final LongFunction<? extends E> valueAt) {
+        final long size = ObjIteratorEx.wrappedSize(positions);
+
+        if (size == Long.MAX_VALUE && positions instanceof LongStream.RangeIterator range) {
+            final BigInteger length = range.exactRemaining();
+            final long last = length.longValue() - 1;
+            return InternalUtil.percentilesAt(length, index -> valueAt.apply(fromEnd ? last - index.longValue() : index.longValue()));
+        }
+
+        // Request one box per distinct position, even on a repeat. Several
+        // percentiles can refer to the same position in a materialized array.
+        return InternalUtil.percentilesAt(size, index -> valueAt.apply(fromEnd ? size - 1 - index : index));
+    }
+
+    interface PrimitiveSeries<E> extends SeriesInput<E> {
+
+        default Map<Percentage, E> percentiles(final boolean reversed) {
+            return seriesPercentiles(this, descending() != reversed, this::boxedAt);
+        }
+
+        default Map<Percentage, E> drainPercentiles(final boolean reversed) {
+            final Map<Percentage, E> result = percentiles(reversed);
+            detachForLookup();
+            return result;
+        }
+
+        @Override
+        default PrimitiveSeries<E> detachForLookup() {
+            // Draining a primitive range or repeat preserves its origin and stride
+            // or repeated scalar. An exhausted alias cannot move the origin again.
+            if (this instanceof LongStream.RangeIterator range) {
+                range.drainSize(); // count() rejects lengths outside the signed long range.
+            } else {
+                count();
+            }
+            return this;
+        }
+    }
+
+    // Looking through another stage could skip a pending advance or bypass a user callback.
+    @SuppressWarnings("unchecked")
+    private SeriesInput<? extends T> primitiveOrderInput() {
+        final IteratorEx<?> input = boundInput();
+        return input instanceof PrimitiveOrder typed ? (SeriesInput<? extends T>) typed.order().pendingValues()
+                : input instanceof PrimitiveSeries<?> series ? (PrimitiveSeries<T>) series : null;
+    }
+
+    final SeriesOrder<T> reorderPrimitive(final boolean reverse, final int distance) {
+        final SeriesInput<? extends T> input = primitiveOrderInput();
+        return input == null ? null : new SeriesOrder<>(this, input, reverse, distance);
+    }
+
+    final SeriesOrder<T> sortPrimitive(final boolean descending) {
+        final SeriesInput<? extends T> input = primitiveOrderInput();
+        // Primitive reverseSorted uses a retryable loader. Only the ascending
+        // sort follows the deferred iterator's initialization failure contract.
+        return input == null ? null : new SeriesOrder<T>(this, input, input.descending() != descending, 0).forSort(!descending);
+    }
+
+    @SuppressWarnings("unchecked")
+    final Map<Percentage, T> primitivePercentiles(final boolean drain) {
+        final IteratorEx<?> input = boundInput();
+
+        if (input instanceof PrimitiveSeries<?> series && series.hasNext()) {
+            return (Map<Percentage, T>) (drain ? series.drainPercentiles(false) : series.percentiles(false));
+        }
+        if (input instanceof PrimitiveOrder ordered && ordered.order().hasNext()) {
+            return (Map<Percentage, T>) (drain ? ordered.order().drainPercentiles(false) : ordered.order().percentiles(false));
+        }
+        return null;
+    }
+
+    // The typed primitive adapters use the same positions as a reordered boxed stream.
+    interface PrimitiveOrder extends AbstractStream.WidePosition, RankSelection {
+        SeriesOrder<?> order();
+
+        // A partial reorder can leave gaps. The size check guarantees that
+        // the distance to the next discontinuity fits in the output array.
+        default int copyRunEnd(final int offset, final int length) {
+            final long run = order().untilWrap(offset);
+            return run == 0 ? length : offset + (int) run;
+        }
+
+        @Override
+        default void retainLargest(final int k) {
+            order().retainLargest(k);
+        }
+
+        @Override
+        default void retainMinimum() {
+            order().retainMinimum();
+        }
+
+        @Override
+        default void retainLast() {
+            order().retainLast();
+        }
+
+        @Override
+        default BigInteger wideSize() {
+            return order().bufferedWideSize();
+        }
+
+        @Override
+        default void advanceWide(final BigInteger count) {
+            order().advanceWide(count);
+        }
+    }
+
+    /**
+     * Lazily reorders a direct range or repetition. Only positions need to be stored.
+     * The cursor can cover every unsigned long index, even when neither its length
+     * nor the reversed stride would fit in a signed long.
+     */
+    static final class SeriesOrder<E> extends ObjIteratorEx<E> implements AbstractStream.WidePosition, RankSelection, Stream.ExactArraySource {
+        private StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner;
+        private SeriesInput<? extends E> values;
+        private final int distance;
+        private volatile LongStream.RangeIterator positions;
+        private long length;
+        private long shift;
+        private long origin;
+        private InternalUtil.RangeGaps gaps;
+        private boolean reverse;
+        private boolean sorting;
+        private ReentrantLock sortLock;
+        private SeriesOrder<E> loadingParent;
+        private Throwable sortFailure;
+
+        SeriesOrder(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner, final SeriesInput<? extends E> input, final boolean reverse, final int distance) {
+            this.owner = owner;
+            values = input;
+            this.reverse = reverse;
+            this.distance = distance;
+        }
+
+        SeriesOrder<E> forSort() {
+            return forSort(true);
+        }
+
+        private SeriesOrder<E> forSort(final boolean deferred) {
+            sorting = true;
+            if (deferred) {
+                sortLock = new ReentrantLock();
+            }
+            return this;
+        }
+
+        // Like a deferred iterator, a sort remembers failure and lets another
+        // thread wait for initialization. Only the initializing thread can reenter
+        // through its own close handler. Reversals and rotations remain retryable.
+        private boolean beginLoad(final SeriesOrder<E> parent) {
+            if (positions != null) {
+                return false;
+            }
+            if (sortLock == null) {
+                checkSelection(loadingParent != null);
+            } else {
+                sortLock.lock();
+                if (positions != null) {
+                    sortLock.unlock();
+                    return false;
+                }
+                if (loadingParent != null && sortFailure == null) {
+                    sortFailure = new IllegalStateException("Recursive initialization of deferred iterator");
+                }
+                if (sortFailure != null) {
+                    sortLock.unlock();
+                    throw rethrowCachedFailure(sortFailure);
+                }
+            }
+            loadingParent = parent;
+            return true;
+        }
+
+        private void endLoad() {
+            loadingParent = null;
+            if (sortLock != null) {
+                sortLock.unlock();
+            }
+        }
+
+        @SuppressWarnings("removal")
+        private Throwable failLoad(final Throwable error) {
+            try {
+                owner.closeAfterFailure(error);
+                if (sortLock == null) {
+                    return error;
+                }
+                if (sortFailure == null || error instanceof VirtualMachineError || error instanceof ThreadDeath) {
+                    addSuppressedIfDistinct(error, sortFailure);
+                    sortFailure = error;
+                } else {
+                    addSuppressedIfDistinct(sortFailure, error);
+                }
+                return sortFailure;
+            } finally {
+                endLoad();
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private SeriesOrder<E> previousOrder() {
+            return owner == null ? null : (SeriesOrder<E>) seriesOrder(owner.boundInput());
+        }
+
+        // An alias can advance between stages. Claim each unread suffix on demand,
+        // closing its owner before publishing it. While loading, link each input to
+        // its consumer. This also guards reentry without a recursive call per stage.
+        void load() {
+            if (!beginLoad(this)) {
+                return;
+            }
+
+            SeriesOrder<E> current = this;
+            try {
+                SeriesOrder<E> previous;
+                while (true) {
+                    current.owner.assertNotClosed();
+                    previous = current.previousOrder();
+                    if (previous == null || !previous.beginLoad(current)) {
+                        break;
+                    }
+                    current = previous;
+                }
+
+                while (true) {
+                    final SeriesOrder<E> parent = current.loadingParent;
+                    current.publish(previous);
+                    if (current == this) {
+                        return;
+                    }
+                    previous = current;
+                    current = parent;
+                }
+            } catch (final Throwable e) {
+                Throwable failure = e;
+                while (true) {
+                    final SeriesOrder<E> parent = current.loadingParent;
+                    failure = current.failLoad(failure);
+                    if (current == this) {
+                        throw rethrowCachedFailure(failure);
+                    }
+                    current = parent;
+                }
+            }
+        }
+
+        private void publish(final SeriesOrder<E> previous) {
+            // A close handler may query or drain the previous cursor. Transfer
+            // its gap index before the callback and release it on failure.
+            final InternalUtil.RangeGaps omitted = previous == null ? null : previous.gaps;
+            final SeriesInput<? extends E> detached;
+            final LongStream.RangeIterator remaining;
+            if (previous == null) {
+                remaining = LongStream.RangeIterator.positions(values);
+                detached = values.detachForLookup();
+            } else {
+                detached = previous.values;
+                remaining = LongStream.RangeIterator.positions(previous.positions);
+                previous.drain();
+            }
+            owner.close();
+            if (sortFailure != null) {
+                throw rethrowCachedFailure(sortFailure);
+            }
+
+            length = remaining.remainingBits();
+            if (remaining.hasNext()) {
+                if (previous == null) {
+                    shift = rotate(0);
+                } else if (!(detached instanceof Stream.RepeatIterator<?>)) {
+                    compose(previous, omitted);
+                }
+            }
+            values = remaining.hasNext() ? detached : null;
+            owner = null;
+            positions = remaining;
+            endLoad();
+        }
+
+        private long rotate(final long turn) {
+            if (distance == 0) {
+                return turn;
+            }
+            // A nonpositive length represents at least 2^63 positions. Add modulo
+            // the unsigned length without requiring the sum to fit in a long.
+            final long delta = length > 0 ? Math.floorMod(distance, length) : distance < 0 ? length + distance : distance;
+            return Long.compareUnsigned(turn, length - delta) < 0 ? turn + delta : turn - (length - delta);
+        }
+
+        private void compose(final SeriesOrder<?> previous, final InternalUtil.RangeGaps omitted) {
+            final long consumed = previous.length - length;
+            origin = previous.origin;
+            gaps = omitted;
+            final boolean wraps = Long.compareUnsigned(consumed, previous.shift) < 0;
+            if (consumed != 0) {
+                if (wraps) {
+                    // Removing just the start of a rotated run leaves an interior hole.
+                    if (gaps == null) {
+                        gaps = new InternalUtil.RangeGaps();
+                    }
+                    gaps.omit(previous.reverse ? previous.shift - consumed : previous.length - previous.shift, consumed);
+                } else {
+                    final long from = previous.reverse ? previous.shift : consumed - previous.shift;
+                    origin += from;
+                    if (gaps != null) {
+                        origin += gaps.clip(from, length);
+                        if (gaps.isEmpty()) {
+                            gaps = null;
+                        }
+                    }
+                }
+            }
+            if (!sorting) {
+                final long turn = wraps ? previous.shift - consumed : 0;
+                shift = reverse && turn != 0 ? length - turn : rotate(turn);
+                reverse ^= previous.reverse;
+            }
+        }
+
+        SeriesInput<? extends E> values() {
+            load();
+            return values;
+        }
+
+        private long rankAt(final long index) {
+            final long rank = Long.compareUnsigned(index, shift) < 0 ? length - shift + index : index - shift;
+            return reverse ? length - 1 - rank : rank;
+        }
+
+        private long sourceIndex(final long index) {
+            return sourceIndex(index, gaps);
+        }
+
+        private long sourceIndex(final long index, final InternalUtil.RangeGaps omitted) {
+            final long rank = rankAt(index);
+            return origin + (omitted == null ? rank : omitted.positionOf(rank));
+        }
+
+        private E valueAt(final long index) {
+            return values.boxedAt(sourceIndex(index));
+        }
+
+        // Requires a loaded cursor. Bulk copies can read the same suffix without
+        // advancing it until all values have been stored successfully.
+        long remainingIndex(final long offset) {
+            return sourceIndex(positions.firstValue() + offset);
+        }
+
+        // Unsigned distance from the offset to the next discontinuity, or zero for a
+        // contiguous suffix. Bulk readers can inspect each run without moving the cursor.
+        long untilWrap(final long offset) {
+            final long first = positions.firstValue() + offset;
+            final long turn = Long.compareUnsigned(first, shift) < 0 ? shift - first : 0;
+            if (gaps == null) {
+                return turn;
+            }
+            final long run = gaps.linearRemaining(rankAt(first), reverse);
+            return Long.compareUnsigned(run, turn == 0 ? positions.remainingBits() - offset : turn) < 0 ? run : turn;
+        }
+
+        long nextIndex() {
+            load();
+            final long index = sourceIndex(positions.nextLong());
+            releaseIfEmpty();
+            return index;
+        }
+
+        @Override
+        public boolean hasNext() {
+            load();
+            return positions.hasNext();
+        }
+
+        @Override
+        public E next() {
+            load();
+            final E value = valueAt(positions.nextLong());
+            releaseIfEmpty();
+            return value;
+        }
+
+        private void releaseIfEmpty() {
+            if (!positions.hasNext()) {
+                releaseValues();
+            }
+        }
+
+        private void releaseValues() {
+            values = null;
+            gaps = null;
+        }
+
+        // Return the encounter offset of a rank in source order. If a rotation
+        // still spans its wrap point, the lower source indices follow the upper
+        // ones in encounter order. A consumed prefix leaves a gap between them.
+        private long rankOffset(final long rank) {
+            final long target = reverse ? positions.remainingBits() - 1 - rank : rank;
+            final long first = positions.firstValue();
+            if (Long.compareUnsigned(first, shift) >= 0) {
+                return target;
+            }
+            final long lower = length - shift;
+            return Long.compareUnsigned(target, lower) < 0 ? shift - first + target : target - lower;
+        }
+
+        // Use the rank plan only for long scans. A small input or a large
+        // selection is cheaper to walk than to partition into scratch arrays.
+        int[] topRanks(final int n, final boolean reversedComparator, final BooleanSupplier cancelled) {
+            if (n < 2 || !(values instanceof PrimitiveSeries<?>) || isRepeatedPrimitive()
+                    || loadedRemainingForCount() < Math.max(SCAN_CLOSED_CHECK_INTERVAL, 8L * n) || cancelled.getAsBoolean()) {
+                return null;
+            }
+
+            final boolean descending = values.descending() != reversedComparator;
+            final long peak = rankOffset(descending ? 0 : remainingBits() - 1);
+            return new TopRanks(n, cancelled).select(remainingBits(), peak, descending != reverse);
+        }
+
+        long topIndex(final int rank, final int n, final boolean reversedComparator) {
+            final long original = values.descending() != reversedComparator ? n - 1L - rank : remainingBits() - n + rank;
+            return remainingIndex(rankOffset(original));
+        }
+
+        // Search in the original monotone order, then convert the rank to an encounter offset.
+        // For the full long domain every bit pattern is a valid offset, so a miss needs a separate sentinel.
+        private Long offsetOf(final long key) {
+            long low = 0;
+            long high = remainingBits() - 1;
+            while (Long.compareUnsigned(low, high) <= 0) {
+                final long middle = low + ((high - low) >>> 1);
+                final long offset = rankOffset(middle);
+                final long value = OrderedIntegral.valueAt(values, remainingIndex(offset));
+                if (key == value) {
+                    return offset;
+                }
+                if ((key < value) != values.descending()) {
+                    if (middle == low) {
+                        break;
+                    }
+                    high = middle - 1;
+                } else {
+                    if (middle == high) {
+                        break;
+                    }
+                    low = middle + 1;
+                }
+            }
+            return null;
+        }
+
+        BigInteger matchDistance(final Collection<?> targets, final boolean all) {
+            final Class<?> type = values.boxedAt(0).getClass();
+            Long stop = null;
+            for (final Object target : targets) {
+                // A boxed integral value equals only a value of its own type.
+                final Long offset = type.isInstance(target) ? offsetOf(target instanceof Character ch ? ch : ((Number) target).longValue()) : null;
+                if (offset == null) {
+                    if (all) {
+                        return null;
+                    }
+                } else if (stop == null || (all ? Long.compareUnsigned(offset, stop) > 0 : Long.compareUnsigned(offset, stop) < 0)) {
+                    stop = offset;
+                }
+            }
+            return stop == null ? null : OrderedIntegral.unsigned(stop).add(BigInteger.ONE);
+        }
+
+        SeriesInput<? extends E> pendingValues() {
+            // A preceding repeat may have detached after this stage was built.
+            // A cleared cursor no longer identifies the value to compare.
+            SeriesOrder<E> stage = this;
+            while (stage.values instanceof Stream.RepeatIterator<?> repeat && !repeat.hasNext()) {
+                final SeriesOrder<E> previous = stage.previousOrder();
+                if (previous == null) {
+                    break;
+                }
+                stage = previous;
+            }
+            return stage.values;
+        }
+
+        boolean canSkipComparisons(final Comparator<?> order) {
+            return pendingValues() instanceof Stream.RepeatIterator<?> repeat ? repeat.canSkipComparisons(order) : AbstractStream.isStandardOrder(order);
+        }
+
+        void retainSortedRank(final int rank, final boolean largest) {
+            load();
+            if (positions.remainingForCount() < rank) {
+                advance(rank);
+                return;
+            }
+            final long index = largest != values.descending() ? positions.remainingBits() - rank : rank - 1L;
+            positions.retainIndex(rankOffset(index));
+        }
+
+        @Override
+        public void retainLargest(final int k) {
+            retainSortedRank(k, true);
+        }
+
+        @Override
+        public void retainMinimum() {
+            retainSortedRank(1, false);
+        }
+
+        @Override
+        public void retainLast() {
+            load();
+            positions.retainLast();
+        }
+
+        boolean isRepeatedPrimitive() {
+            return values instanceof RepeatedPrimitive<?>;
+        }
+
+        // Called after a successful probe. Move the unread positions to a private cursor
+        // so a large suffix needs no ring and the original iterator still observes EOF.
+        static <E> ObjIteratorEx<E> detachTail(final ObjIteratorEx<E> input) {
+            if (input instanceof Stream.RepeatIterator<E> repeat) {
+                return repeat.detachForLookup();
+            }
+
+            if (input instanceof SeriesOrder<E> order) {
+                final SeriesOrder<E> result = new SeriesOrder<>(null, order.values, order.reverse, 0);
+                result.length = order.length;
+                result.shift = order.shift;
+                result.origin = order.origin;
+                result.gaps = order.gaps;
+                result.positions = order.positions.detachPositions();
+                order.releaseValues();
+                return result;
+            }
+
+            final PrimitiveSeries<? extends E> source = ((Stream.BoxedSeries<E>) input).source;
+            final SeriesOrder<E> result = linearOrder(source);
+            result.values = source.detachForLookup();
+            return result;
+        }
+
+        static <E> SeriesOrder<E> linearOrder(final SeriesInput<? extends E> source) {
+            final SeriesOrder<E> result = new SeriesOrder<>(null, source, false, 0);
+            result.positions = LongStream.RangeIterator.positions(source);
+            result.length = result.positions.remainingBits();
+            return result;
+        }
+
+        // Unsigned length of a loaded suffix. Zero can mean an empty suffix
+        // or the complete 2^64-element long domain.
+        long remainingBits() {
+            return positions.remainingBits();
+        }
+
+        Map<Percentage, E> percentiles(final boolean reversed) {
+            load();
+            return seriesPercentiles(positions, values.descending() != reversed, index -> values.boxedAt(remainingIndex(rankOffset(index))));
+        }
+
+        void drain() {
+            load();
+            positions.drainSize();
+            releaseValues();
+        }
+
+        Map<Percentage, E> drainPercentiles(final boolean reversed) {
+            final Map<Percentage, E> result = percentiles(reversed);
+            drain();
+            return result;
+        }
+
+        @Override
+        public long count() {
+            load();
+            final long result = positions.count();
+            releaseValues();
+            return result;
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n > 0) {
+                load();
+                positions.advance(n);
+                releaseIfEmpty();
+            }
+        }
+
+        @Override
+        protected boolean canSeekWithoutTraversal() {
+            return true;
+        }
+
+        // Inspect the loaded order without opening or closing the source.
+        long loadedRemainingForCount() {
+            return positions == null ? -1 : positions.remainingForCount();
+        }
+
+        BigInteger bufferedWideSize() {
+            return positions == null ? null : positions.wideSize();
+        }
+
+        @Override
+        long remainingForCount() {
+            load();
+            return positions.remainingForCount();
+        }
+
+        @Override
+        BigInteger wideRemainingForCount() {
+            return wideSize();
+        }
+
+        @Override
+        public BigInteger wideSize() {
+            load();
+            return positions.wideSize();
+        }
+
+        @Override
+        public void advanceWide(final BigInteger count) {
+            if (count.signum() > 0) {
+                load();
+                positions.advanceWide(count);
+                releaseIfEmpty();
+            }
+        }
+
+        @Override
+        public List<E> toList() {
+            load();
+            final int size = checkedSeriesSize(positions, "list");
+            if (values instanceof Stream.RepeatIterator<?>) {
+                final List<E> result = N.repeat(values.boxedAt(0), size);
+                count();
+                return result;
+            }
+
+            final List<E> result = new ArrayList<>(size);
+            while (positions.hasNext()) {
+                result.add(valueAt(positions.nextLong()));
+            }
+            releaseValues();
+            return result;
+        }
+
+        private void copyToArray(final SeriesInput<? extends E> source, final long start, final InternalUtil.RangeGaps omitted, final Object[] result,
+                final int size) {
+            if (source instanceof Stream.RepeatIterator<?>) {
+                Arrays.fill(result, 0, size, source.boxedAt(0));
+            } else {
+                for (int i = 0; i < size; i++) {
+                    result[i] = source.boxedAt(sourceIndex(start + i, omitted));
+                }
+            }
+        }
+
+        @Override
+        public <A> A[] fillArray(final IntFunction<A[]> generator) {
+            load();
+            final int size = checkedSeriesSize(positions, "array");
+            final SeriesInput<? extends E> source = values;
+            final long start = positions.firstValue();
+            final InternalUtil.RangeGaps omitted = gaps;
+            // The generator can inspect this cursor. Drain it first, then reconstruct the
+            // selected values directly into its array without a second full-size buffer.
+            count();
+            final A[] result = InternalUtil.generateArray(generator, size, null);
+            copyToArray(source, start, omitted, result, size);
+            return result;
+        }
+
+        @Override
+        public <A> A[] toArray(final A[] a) {
+            N.requireNonNull(a, cs.a);
+            load();
+            final int size = checkedSeriesSize(positions, "array");
+            final A[] result = arrayTarget(a, size);
+
+            // As with the array-backed reorder, a failed store leaves the cursor intact.
+            copyToArray(values, positions.firstValue(), gaps, result, size);
+            count();
+            return nullTerminate(result, size);
+        }
+    }
+
+    // Only direct repeat cursors qualify. Other stages can change values or
+    // invoke callbacks even if their underlying input happens to be a repeat.
+    interface RepeatedPrimitive<E> extends PrimitiveSeries<E> {
+    }
+
+    // Inspecting a lazy reorder must not detach the input or run its close handlers.
+    static boolean isRepeatedOrder(final IteratorEx<?> input) {
+        return input instanceof PrimitiveOrder typed && typed.order().isRepeatedPrimitive();
+    }
+
+    final Set<T> collectRepeatedSet(final IteratorEx<T> input) {
+        try {
+            final Set<T> result = Suppliers.<T> ofSet().get();
+            if (input.hasNext()) {
+                // Preserve the first representative, including the exact bits of a NaN.
+                result.add(input.next());
+                input.count();
+            }
+            return result;
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        } finally {
+            close();
+        }
+    }
+
+    final Multiset<T> collectRepeatedMultiset(final IteratorEx<T> input) {
+        try {
+            final Multiset<T> result = N.newMultiset();
+            final long size = input.hasNext() ? ObjIteratorEx.wrappedSize(input) : 0;
+
+            if (size > 0) {
+                final int copies = (int) Math.min(size, Integer.MAX_VALUE);
+                result.add(input.next(), copies);
+                input.advance(copies - 1L);
+
+                if (size > copies) {
+                    // Read the first excess item and let Multiset report its usual overflow.
+                    // Existing iterators must still see the unconsumed suffix.
+                    result.add(input.next());
+                }
+            }
+
+            return result;
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        } finally {
+            close();
+        }
+    }
+
+    static int checkedSeriesSize(final IteratorEx<?> input, final String kind) {
+        return checkedSeriesSize(input, ObjIteratorEx.wrappedSize(input), kind);
+    }
+
+    private static int checkedSeriesSize(final IteratorEx<?> input, final long size, final String kind) {
+        if (size > Integer.MAX_VALUE - 8) {
+            // The count hint saturates for a long range. Report its exact unsigned size on failure.
+            final IteratorEx<?> series = input instanceof Stream.BoxedSeries<?> boxed ? boxed.source : input;
+            final SeriesOrder<?> order = seriesOrder(series);
+            final String actual;
+            if (series instanceof LongStream.RangeIterator range) {
+                actual = range.remainingDescription();
+            } else if (size == Long.MAX_VALUE && order != null) {
+                actual = order.positions.remainingDescription();
+            } else {
+                actual = Long.toString(size);
+            }
+            throw new IllegalStateException("Cannot create " + kind + " larger than MAX_ARRAY_SIZE: " + actual);
+        }
+
+        return (int) size;
+    }
+
+    // Only ask after a successful hasNext(). This gives deferred and conditional
+    // sources their usual first probe and pays any skip or inter-selection gap.
+    static int primitiveCopyCapacity(final IteratorEx<?> input, final String kind) {
+        if (!(input instanceof DirectSelection || input instanceof PrimitiveStep || input instanceof PrimitiveOrder || input instanceof BoundCursor
+                || input instanceof ObjIteratorEx.Widening || input instanceof PartialCycle || input instanceof LazyCursor
+                || input instanceof EmptyActionCursor<?>)) {
+            return -1;
+        }
+
+        final long size = primitiveCopySize(input);
+        return size < 0 ? -1 : checkedSeriesSize(input, size, kind);
+    }
+
+    private static long primitiveCopySize(final IteratorEx<?> input) {
+        final Iterator<?> source = primitiveSource(input, false);
+        if (source instanceof PrimitiveStep step) {
+            return step.copySizeAfterProbe();
+        }
+        if (source instanceof LimitCursor limit) {
+            return boundedRemaining(primitiveCopySize(limit.input()), limit.pending());
+        }
+        return ObjIteratorEx.wrappedSize(input);
+    }
+
+    static void preparePrimitiveCollection(final Collection<?> result, final IteratorEx<?> input) {
+        if (result.getClass() == ArrayList.class && !(input instanceof DirectSelection)) {
+            final int size = primitiveCopyCapacity(input, "list");
+            if (size > 0) {
+                ((ArrayList<?>) result).ensureCapacity(size);
+            }
+        }
+    }
+
+    static <C extends Collection<?>> C prepareCollection(final C result, final IteratorEx<?> input) {
+        InternalUtil.checkCollectionDestination(result);
+
+        // Only plain ArrayList needs one slot per input and has the standard capacity behavior.
+        // Custom collections and subclasses may reject insertions or retain fewer elements.
+        if ((input instanceof DirectSelection || input instanceof Stream.BoxedArray) && result.getClass() == ArrayList.class) {
+            ((ArrayList<?>) result).ensureCapacity(checkedSeriesSize(input, "list"));
+        }
+
+        return result;
+    }
+
+    /**
+     * An unmodified finite integral repeat source. Counting consumes its remaining elements in constant time.
+     * Wrappers that can run user code deliberately do not implement this interface.
+     */
+    interface RepeatedIntegral extends DirectSelection {
+        long repeatedValue();
+
+        long count();
+
+        void advance(long n);
+
+        // Byte, char and short statistics reject a running sum outside the signed long range.
+        // All terms have one sign, so a single product also checks every prefix.
+        default long drainCheckedSum(final long size) {
+            return drainCheckedSum(repeatedValue(), size, this::advance);
+        }
+
+        static long drainCheckedSum(final long value, final long size, final LongConsumer advance) {
+            final long sum;
+
+            try {
+                sum = Math.multiplyExact(value, size);
+            } catch (final ArithmeticException overflow) {
+                // The failing accept() would have read the first term beyond the bound.
+                // A product with 0 or -1 cannot overflow for a non-negative size.
+                final long accepted = (value < 0 ? Long.MIN_VALUE : Long.MAX_VALUE) / value;
+                advance.accept(accepted + 1);
+                throw overflow;
+            }
+
+            advance.accept(size);
+            return sum;
+        }
+
+        default int sumToInt() {
+            return sumToInt(repeatedValue(), count());
+        }
+
+        static int sumToInt(final long value, final long size) {
+            // Bounds before multiplication also catch a long product that would wrap back into the int range.
+            if (size > 0 && (value > Integer.MAX_VALUE / size || value < Integer.MIN_VALUE / size)) {
+                throw new ArithmeticException("integer overflow");
+            }
+
+            return (int) (value * size);
+        }
+
+        // Called only after hasNext(). Keep the rounding of the corresponding element-by-element terminal.
+        default double mean(final boolean longStream) {
+            return mean(repeatedValue(), count(), longStream);
+        }
+
+        static double mean(final long value, final long size, final boolean longStream) {
+            if (longStream) {
+                // The exact mean is the repeated value for every nonempty prefix.
+                return value;
+            }
+
+            // Narrow streams round the exact sum before division, even when all values are identical.
+            final long sum = value * size;
+            final long high = Math.multiplyHigh(value, size);
+            return (high == (sum >> 63) ? (double) sum : InternalUtil.divide128(high, sum, 1)) / size;
+        }
+    }
+
+    // A reordering can leave several runs when a later operation omits
+    // previously read positions. The endpoints of each arithmetic run suffice
+    // for the remaining sum and extrema, even across the signed long boundary.
+    static final class OrderedIntegral {
+        private final SeriesOrder<?> order;
+        private final long sum;
+        private final BigInteger exactTotal;
+        final long size;
+        final long min;
+        final long max;
+
+        // The input is nonempty. Zero in the unsigned size field means 2^64.
+        OrderedIntegral(final PrimitiveOrder input) {
+            this(input, false);
+        }
+
+        private OrderedIntegral(final PrimitiveOrder input, final boolean exactMean) {
+            order = input.order();
+            final SeriesInput<?> values = order.values();
+            size = order.remainingBits();
+            if (values instanceof RepeatedIntegral repeated) {
+                min = repeated.repeatedValue();
+                max = min;
+                sum = min * size;
+                exactTotal = null;
+                return;
+            }
+
+            // An entire contiguous span can be summed in its original order even
+            // when it starts after a prefix consumed through a different cursor.
+            final boolean complete = order.length == size && order.gaps == null;
+            long low = Long.MAX_VALUE;
+            long high = Long.MIN_VALUE;
+            long total = 0;
+            BigInteger wide = null;
+            long offset = 0;
+            do {
+                final long run = complete ? 0 : order.untilWrap(offset);
+                final long length = run == 0 ? size - offset : run;
+                final long first = valueAt(values, complete ? order.origin : order.remainingIndex(offset));
+                offset += length;
+                final long last = valueAt(values, complete ? order.origin + size - 1 : order.remainingIndex(offset - 1));
+                low = Math.min(low, Math.min(first, last));
+                high = Math.max(high, Math.max(first, last));
+                total += LongStream.RangeIterator.total(first, last, length);
+                if (exactMean && length != size) {
+                    // Round once after all runs. A contiguous mean needs no large integers.
+                    final BigInteger part = BigInteger.valueOf(first).add(BigInteger.valueOf(last)).multiply(unsigned(length)).shiftRight(1);
+                    wide = wide == null ? part : wide.add(part);
+                }
+            } while (offset != size);
+
+            min = low;
+            max = high;
+            sum = total;
+            exactTotal = wide;
+        }
+
+        private static long valueAt(final SeriesInput<?> values, final long index) {
+            return switch (values) {
+                case LongStream.RangeIterator range -> range.rawAt(index);
+                case IntStream.RangeIterator range -> range.rawAt(index);
+                case ShortStream.RangeIterator range -> range.rawAt(index);
+                case CharStream.RangeIterator range -> range.rawAt(index);
+                case ByteStream.RangeIterator range -> range.rawAt(index);
+                default -> {
+                    final Object value = values.boxedAt(index);
+                    yield value instanceof Character ch ? ch : ((Number) value).longValue();
+                }
+            };
+        }
+
+        long drainSum() {
+            order.drain();
+            return sum;
+        }
+
+        int drainIntSum() {
+            order.drain();
+            return min == max ? RepeatedIntegral.sumToInt(min, size) : Numbers.toIntExact(sum);
+        }
+
+        long drainStatisticsSum(final boolean checked) {
+            if (size <= 0) {
+                // Preserve the alias after the same first excess accept() as a walk.
+                order.advance(Long.MAX_VALUE);
+                order.advance(1);
+                throw new ArithmeticException("The number of elements exceeds Long.MAX_VALUE");
+            }
+            return checked && min == max ? RepeatedIntegral.drainCheckedSum(min, size, order::advance) : drainSum();
+        }
+
+        static double drainMean(final PrimitiveOrder input, final boolean longStream) {
+            final OrderedIntegral stats = new OrderedIntegral(input, longStream);
+            stats.order.drain();
+            if (stats.min == stats.max) {
+                return RepeatedIntegral.mean(stats.min, stats.size, longStream);
+            }
+            if (!longStream) {
+                return (double) stats.sum / stats.size;
+            }
+
+            final BigInteger total = stats.exactTotal;
+            if (total == null) {
+                return LongStream.RangeIterator.endpointMean(stats.min, stats.max);
+            }
+            if (stats.size > 0) {
+                return InternalUtil.divide128(total.shiftRight(Long.SIZE).longValue(), total.longValue(), stats.size);
+            }
+
+            // The denominator no longer fits in a signed long. Keep at least
+            // 55 significant bits so a remainder can set a sticky bit below
+            // the rounding bit of the final conversion to double.
+            final BigInteger count = unsigned(stats.size);
+            final BigInteger magnitude = total.abs();
+            final int shift = Math.max(0, 55 + count.bitLength() - magnitude.bitLength());
+            final BigInteger[] parts = magnitude.shiftLeft(shift).divideAndRemainder(count);
+            final BigInteger rounded = parts[1].signum() == 0 ? parts[0] : parts[0].setBit(0);
+            return Math.scalb(rounded.doubleValue(), -shift) * total.signum();
+        }
+
+        private static BigInteger unsigned(final long n) {
+            return n < 0 ? BigInteger.valueOf(n & Long.MAX_VALUE).setBit(Long.SIZE - 1) : BigInteger.valueOf(n);
+        }
+    }
+
+    /**
+     * Returns {@code (carry * 2^64 + sum) / count}, rounded once to the nearest double.
      *
-     * @param carry the signed number of 2^64 wraps of {@code sum}
-     * @param sum the wrapped low 64 bits of the total, as a signed {@code long}
-     * @param count the number of elements, positive
-     * @return the correctly rounded mean
+     * @param carry signed number of wraps of {@code sum}, in units of 2^64
+     * @param sum signed low word of the total
+     * @param count positive number of elements
+     * @return the correctly rounded mean, resolving ties to even
+     * @throws ArithmeticException if the count is zero
+     * @throws IllegalArgumentException if the count is negative
      */
     protected static double exactMean(final long carry, final long sum, final long count) {
-        final BigInteger total = BigInteger.valueOf(carry).shiftLeft(Long.SIZE).add(BigInteger.valueOf(sum));
-        final BigInteger magnitude = total.abs();
-        final BigInteger divisor = BigInteger.valueOf(count);
-        // magnitude / divisor > 2^(magnitude.bitLength() - divisor.bitLength() - 1), so this shift gives a quotient >= 2^54.
-        final int shift = Math.max(0, 55 - (magnitude.bitLength() - divisor.bitLength()));
-        final BigInteger[] quotientAndRemainder = magnitude.shiftLeft(shift).divideAndRemainder(divisor);
-        final BigInteger quotient = quotientAndRemainder[1].signum() == 0 ? quotientAndRemainder[0] : quotientAndRemainder[0].setBit(0);
-        // |mean| >= 2^-64 here (or 0), so the power-of-two scaling is exact.
-        final double mean = Math.scalb(quotient.doubleValue(), -shift);
+        if (count == 0) {
+            throw new ArithmeticException("Division by zero");
+        }
 
-        return total.signum() < 0 ? -mean : mean;
+        if (carry == Long.MIN_VALUE && sum < 0) {
+            // Only synthetic inputs can fall below -2^127. Halve the magnitude with a sticky
+            // bit before dividing. The scaled quotient is at least 2^63, so this bit is well
+            // below the rounding bit and can only break an otherwise exact tie.
+            final long low = (-sum >>> 1) | (sum & 1);
+            return -2 * InternalUtil.divide128(1L << 62, low, count);
+        }
+
+        // The divider treats the low word as unsigned. For a negative signed sum,
+        // subtract one wrap from the high word to compensate.
+        return InternalUtil.divide128(carry + (sum >> 63), sum, count);
+    }
+
+    // Owner decision 2026-11-27. Byte, char, short and int streams round the exact total
+    // to double before dividing. Using exactMean(carry, sum, count) here changes the last bit
+    // of some overflowed results. A divisor of one rounds only the numerator.
+    static double narrowMean(final long carry, final long sum, final long count) {
+        return (carry == 0 ? (double) sum : exactMean(carry, sum, 1)) / count;
     }
 
     /**
@@ -919,8 +2245,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         if (isParallel() && checkedMaxThreadNum == maxThreadNum()) {
             return linkCloseToThisAfter(() -> (SS) checkOpsResult(operation.apply((S) this)).sequential());
         } else {
-            // final int checkedVirtualTaskNum = checkExecutorNumForVirtualThread(checkedMaxThreadNum);
-
             return linkCloseToThisAfter(
                     () -> (SS) checkOpsResult(operation.apply(parallel(checkedMaxThreadNum, splitStrategy(), asyncExecutor(), cancelUncompletedThreads())))
                             .sequential());
@@ -983,14 +2307,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
         checkArgNotNull(transfer, cs.transfer);
 
-        // final Supplier<RS> delayInitializer = () ->  transfer.apply((S) this);
-        //
-        // Stream.defer(delayInitializer)... to RS
-
         // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, thrown inside
         // linkCloseToThisAfter so that this stream is closed first, as on any failure of transfer (and as Seq.transform).
         // It used to close this stream and return null.
-        return linkCloseToThisAfter(() -> N.requireNonNull(transfer.apply((S) this), "transfer returned null")); // TODO not lazy evaluation?
+        return linkCloseToThisAfter(() -> N.requireNonNull(transfer.apply((S) this), "transfer returned null"));
     }
 
     /**
@@ -1064,9 +2384,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             try {
                 close();
             } catch (final Throwable e2) {
-                if (e2 != e) {
-                    e.addSuppressed(e2);
-                }
+                addSuppressedIfDistinct(e, e2);
             }
 
             throw e;
@@ -1097,9 +2415,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @return the number of worker threads; {@code 1} for a sequential stream
      */
     protected int maxThreadNum() {
-        // throw new UnsupportedOperationException();
-
-        // ignore, do nothing if it's a sequential stream.
         return 1; //NOSONAR
     }
 
@@ -1111,9 +2426,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @return the split strategy; never {@code null}
      */
     protected SplitStrategy splitStrategy() {
-        // throw new UnsupportedOperationException();
-
-        // ignore, do nothing if it's a sequential stream.
         return DEFAULT_SPLIT_STRATEGY;
     }
 
@@ -1125,9 +2437,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @return the executor; never {@code null}
      */
     protected AsyncExecutor asyncExecutor() {
-        // throw new UnsupportedOperationException();
-
-        // ignore, do nothing if it's a sequential stream.
         return DEFAULT_ASYNC_EXECUTOR;
     }
 
@@ -1211,9 +2520,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @return {@code true} if uncompleted worker threads should be cancelled
      */
     protected boolean cancelUncompletedThreads() {
-        // throw new UnsupportedOperationException();
-
-        // ignore, do nothing if it's a sequential stream.
         return false;
     }
 
@@ -1230,7 +2536,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     /**
      * Returns whether {@link #close()} has been called on this stream: its close handlers have run, are running, or
-     * have been deferred to the end of an in-flight JDBC row. Once closed, operations requiring an open stream fail
+     * have been deferred until a write or JDBC row finishes. Once closed, operations requiring an open stream fail
      * with an {@code IllegalStateException}.
      *
      * @return {@code true} if this stream has been closed
@@ -1265,8 +2571,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * Detaches and returns any cached sequential view owned by a parallel stream so {@link #close()} can close it
      * after any {@link JdbcRowClose} wait/deferral and this stream's own handlers. Only the close owner
      * invokes this after closing registration, so a new view cannot be published during detachment.
-     * An overriding stream must publish its view while holding {@link #closeRegistrationLock()}: {@link #close()} does
-     * not call this method for a stream that has neither close handlers nor that lock.
+     * An overriding stream must publish its view while holding the lock returned by {@code closeRegistrationLock()}.
+     * {@link #close()} skips this method when the stream has neither close handlers nor that lock.
      *
      * @return the cached sequential stream, which the close owner closes after this stream's own handlers have run
      *         and the waiting closers have been released, or {@code null} if there is none
@@ -1295,7 +2601,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         synchronized (lock) {
             assertNotClosed();
 
-            this.closeHandlers = mergeCloseHandler(closeHandler);
+            this.closeHandlers = mergeCloseHandlers(closeHandler, closeHandlers);
             if (closeHandler instanceof JdbcRowClose || (closeHandler instanceof CloseHandlerGroup group && group.jdbcRows != null)) {
                 lock.rows = jdbcRowsIn(this.closeHandlers);
             }
@@ -1310,10 +2616,11 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * <p>If a close handler throws, the remaining handlers still run and distinct later failures are suppressed on the
      * first one; a failure thrown by several handlers (the same instance) is reported once, as Java forbids
      * self-suppression. A cycle of concurrent closes may also run through a {@code com.landawn.abacus.util.Seq}, whose
-     * closes record their waiting closers in the same place. When an in-flight JDBC row participates, its owner's nested
-     * close can return so the row finishes before downstream cleanup; a close of the JDBC stream from the row-owning
-     * callback (or one interrupted while it waits for an in-flight row) defers the handlers to the row's end. A parallel
-     * stream closes its cached sequential view after completing its own handlers, so a concurrent close of the parallel
+     * waits are recorded in the same graph. This includes a main stream waiting for its subscriber task.
+     * A write, JDBC row or final flush can request a close of a related stage. Its handlers run after the callback
+     * returns. An interrupted closer waiting for the same operation also defers cleanup.
+     * A parallel stream closes its cached sequential view
+     * after completing its own handlers, so a concurrent close of the parallel
      * stream may return during that phase; the closer responsible for the view waits for its handlers.
      *
      * @throws RuntimeException {@inheritDoc}
@@ -1321,10 +2628,16 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     @Override
     public void close() {
         final Thread me = Thread.currentThread();
+        if (claimClose(me)) {
+            closeOwned(me);
+        }
+    }
+
+    private boolean claimClose(final Thread me) {
         while (true) {
             final Object state = closeState;
             if (state == HANDLERS_DONE || state == me) {
-                return;
+                return false;
             }
 
             final JdbcRowClose[] rows;
@@ -1335,7 +2648,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     // that lock) - so there is nothing to run: one CAS publishes the end state. Such a stream is typically
                     // one of the many short-lived children of a flatMap, each closed once.
                     if (CLOSE_STATE.compareAndSet(this, null, HANDLERS_DONE)) {
-                        return;
+                        return false;
                     }
                 } else if (CLOSE_STATE.compareAndSet(this, null, me)) {
                     break;
@@ -1356,19 +2669,19 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 rows = pending;
             } else {
                 awaitCloseOwner(me);
-                return;
+                return false;
             }
 
             // The row array itself is the reservation: registration is closed, but cleanup is still unclaimed.
             // A setter or an interrupted waiter may defer it, and row completion must be able to claim it.
             for (final JdbcRowClose row : rows) {
                 if (row.deferIfOwner(this)) {
-                    return;
+                    return false;
                 }
             }
             for (final JdbcRowClose row : rows) {
                 if (row.awaitOrDefer(this)) {
-                    return;
+                    return false;
                 }
             }
             if (CLOSE_STATE.compareAndSet(this, rows, me)) {
@@ -1376,7 +2689,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
         }
 
-        closeOwned(me);
+        return true;
     }
 
     private void awaitCloseOwner(final Thread me) {
@@ -1402,34 +2715,44 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
     }
 
+    // The owner publishes completion before releasing waiters, including when it is visiting
+    // a nested concatenation on the explicit close stack.
+    private void completeClose(final Thread me) {
+        try {
+            if (N.notEmpty(closeHandlers)) {
+                closeHandlers.clear();
+            }
+        } finally {
+            if (!CLOSE_STATE.compareAndSet(this, me, HANDLERS_DONE)) {
+                final Object target = closeState;
+                closeState = HANDLERS_DONE;
+                InternalUtil.finishCloseWait(target);
+            }
+        }
+    }
+
     @SuppressWarnings("resource") // the owning closer closes the detached view after its own handlers
     private void closeOwned(final Thread me) {
         BaseStream<?, ?, ?, ?, ?, ?, ?, ?> detachedSequential = null;
         Throwable primary = null;
         try {
             detachedSequential = detachSequentialForClose();
-            if (!isEmptyCloseHandlers(closeHandlers)) {
-                if (logger.isDebugEnabled()) {
-                    logger.debug("Closing {}", ClassUtil.getSimpleClassName(getClass()));
+            if (closeHandlers != null && closeHandlers.size() == 1 && closeHandlers.peekFirst() instanceof RunOnceHandler callback) {
+                // A sole direct callback needs no handler snapshot. Convert its failure at
+                // the same boundary as close(Collection) before completing the owner.
+                try {
+                    callback.run();
+                } catch (final Throwable failure) {
+                    throw toRuntimeException(failure, true);
                 }
+            } else if (!isEmptyCloseHandlers(closeHandlers)) {
+                // Calling a logging backend here could fail before any resource is released.
                 close(closeHandlers);
             }
         } catch (final Throwable e) {
             primary = e;
         } finally {
-            try {
-                if (N.notEmpty(closeHandlers)) {
-                    closeHandlers.clear();
-                }
-            } finally {
-                if (!CLOSE_STATE.compareAndSet(this, me, HANDLERS_DONE)) {
-                    // A waiter has exchanged its record (InternalUtil.newCloseWait) for `me`; nobody else changes it.
-                    // deep review 2026-11-30 (round 13, F1): published before the waiters are released, as before.
-                    final Object target = closeState;
-                    closeState = HANDLERS_DONE;
-                    InternalUtil.finishCloseWait(target);
-                }
-            }
+            completeClose(me);
         }
 
         // Parent waiters may return now. The owner still joins the cached view and preserves both failures.
@@ -1497,21 +2820,38 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static void close(final Collection<? extends Runnable> closeHandlers) {
-        Throwable ex = null;
-        // deep review 2026-11-30 G18: the snapshot being run is kept in locals, and a frame is allocated only to remember
-        // where to resume in the enclosing snapshot when a group is entered. Every close() call used to allocate a frame
-        // for its own handlers as well, also the (usual) one of a stage whose handlers a derived stage has run already.
-        Runnable[] handlers = closeHandlers.toArray(new Runnable[0]);
+        CloseFailures failures = null;
+        Runnable[] handlers = closeHandlers.toArray(EMPTY_HANDLERS);
         int index = 0;
-        CloseHandlerGroup group = null; // the group whose snapshot is being run; null for the handlers passed in
+        CloseHandlerGroup group = null;
         CloseHandlerFrame enclosing = null;
 
-        // Flatten shared snapshots explicitly: deep pipelines must not recurse through their ancestors.
-        // Complete a group only after all its callbacks, so a callback can still close an upstream stage reentrantly.
+        // A handler group shares its parent's failures. Each source, however, has its own close
+        // lifecycle and failure boundary. Resume the outer handlers only after every input finishes.
         while (true) {
             if (index == handlers.length) {
                 if (group != null) {
                     group.handlers = null;
+                }
+
+                if (enclosing instanceof SourceCloseFrame sources) {
+                    if (sources.advance(failures)) {
+                        handlers = sources.snapshot();
+                        index = 0;
+                        group = null;
+                        failures = null;
+                        continue;
+                    }
+
+                    // The inherited snapshot keeps the claimed handler until its supplied
+                    // stream and any detached view have both completed their close.
+                    if (enclosing.handlers[enclosing.index - 1] instanceof DeferredSupplier<?> deferred) {
+                        deferred.releaseSupplied();
+                    }
+
+                    // A single link calls its source directly. A zip/merge pair or collection
+                    // converts the combined failure once before returning to the outer handlers.
+                    failures = sources.direct ? sources.failures : CloseFailures.combine(sources.outerFailures, sources.failures);
                 }
 
                 if (enclosing == null) {
@@ -1525,8 +2865,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 continue;
             }
 
-            final Runnable closeHandler = handlers[index++];
-            if (closeHandler instanceof CloseHandlerGroup nested) {
+            final Runnable handler = handlers[index++];
+            if (handler instanceof CloseHandlerGroup nested) {
                 final Runnable[] snapshot = nested.handlers;
                 if (snapshot != null) {
                     enclosing = new CloseHandlerFrame(group, handlers, index, enclosing);
@@ -1534,42 +2874,369 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     handlers = snapshot;
                     index = 0;
                 }
-                continue;
-            }
-
-            try {
-                closeHandler.run();
-            } catch (final Throwable e) {
-                if (ex == null) {
-                    ex = e;
-                } else if (ex != e) {
-                    ex.addSuppressed(e);
+            } else if (handler instanceof CloseSources || handler instanceof ParentCloseHandler || handler instanceof DeferredSupplier<?>
+                    || handler instanceof Fallback<?, ?>) {
+                try {
+                    final SourceCloseFrame sources = SourceCloseFrame.open(handler, group, handlers, index, enclosing, failures);
+                    if (sources == null) {
+                        continue;
+                    }
+                    enclosing = sources;
+                    handlers = sources.snapshot();
+                } catch (final Throwable e) {
+                    failures = CloseFailures.add(failures, e);
+                    continue;
+                }
+                index = 0;
+                group = null;
+                failures = null;
+            } else {
+                try {
+                    handler.run();
+                } catch (final Throwable e) {
+                    failures = CloseFailures.add(failures, e);
                 }
             }
         }
 
-        if (ex != null) {
-            throw toRuntimeException(ex, true);
+        if (failures != null) {
+            throw failures.converted();
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static final class CloseSources implements LocalRunnable {
+        final Collection<? extends StreamBase> inputs;
+        final StreamBase first;
+        final StreamBase second;
+
+        CloseSources(final Collection<? extends StreamBase> inputs) {
+            this.inputs = inputs;
+            first = second = null;
+        }
+
+        // Keep the common single-source and two-source links free of a collection and iterator.
+        CloseSources(final StreamBase first, final StreamBase second) {
+            inputs = null;
+            this.first = first;
+            this.second = second;
+        }
+
+        private Iterator<? extends StreamBase> iterator() {
+            if (!(inputs instanceof ConcatSources<? extends StreamBase> sources) || !sources.hasRepetitions()) {
+                return inputs.iterator();
+            }
+
+            return new Iterator<>() {
+                private int slot;
+                private int repeats;
+                private StreamBase current;
+
+                @Override
+                public boolean hasNext() {
+                    return repeats > 0 || slot < sources.size();
+                }
+
+                @Override
+                public StreamBase next() {
+                    if (repeats > 0) {
+                        repeats--;
+                    } else if (slot < sources.size()) {
+                        current = sources.get(slot);
+                        // Built-in close is idempotent. User overrides can observe every invocation.
+                        if (current != null && !SourceCloseFrame.BUILT_INS.contains(current.getClass())) {
+                            repeats = sources.outstanding(slot) - 1;
+                        }
+                        slot++;
+                    } else {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                    return current;
+                }
+            };
+        }
+
+        @Override
+        public void run() {
+            // Direct calls during construction failure bypass the pipeline close stack.
+            if (inputs != null) {
+                closeInputs(iterator(), source -> {
+                    if (source != null) {
+                        source.close();
+                    }
+                });
+            } else if (second == null) {
+                first.close();
+            } else {
+                closeAll(List.of(first, second), StreamBase::close);
+            }
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static final class SourceCloseFrame extends CloseHandlerFrame {
+        // Only these implementations use the standard close protocol and detach a built-in
+        // sequential view (or none). Keep virtual close dispatch on user-defined subclasses.
+        private static final Set<Class<?>> BUILT_INS = Set.of(ArrayStream.class, ArrayByteStream.class, ArrayCharStream.class, ArrayShortStream.class,
+                ArrayIntStream.class, ArrayLongStream.class, ArrayFloatStream.class, ArrayDoubleStream.class, IteratorStream.class, IteratorByteStream.class,
+                IteratorCharStream.class, IteratorShortStream.class, IteratorIntStream.class, IteratorLongStream.class, IteratorFloatStream.class,
+                IteratorDoubleStream.class, ParallelArrayStream.class, ParallelArrayByteStream.class, ParallelArrayCharStream.class,
+                ParallelArrayShortStream.class, ParallelArrayIntStream.class, ParallelArrayLongStream.class, ParallelArrayFloatStream.class,
+                ParallelArrayDoubleStream.class, ParallelIteratorStream.class, ParallelIteratorByteStream.class, ParallelIteratorCharStream.class,
+                ParallelIteratorShortStream.class, ParallelIteratorIntStream.class, ParallelIteratorLongStream.class, ParallelIteratorFloatStream.class,
+                ParallelIteratorDoubleStream.class);
+
+        private final Iterator<? extends StreamBase> inputs;
+        private StreamBase next;
+        private StreamBase second;
+        final boolean direct;
+        final CloseFailures outerFailures;
+        CloseFailures failures;
+        private StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner;
+        private StreamBase<?, ?, ?, ?, ?, ?, ?, ?> view;
+        private CloseFailures beforeView;
+
+        static SourceCloseFrame open(final Runnable handler, final CloseHandlerGroup group, final Runnable[] handlers, final int index,
+                final CloseHandlerFrame parent, final CloseFailures outerFailures) {
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> input;
+            if (handler instanceof CloseSources sources) {
+                if (sources.inputs != null || sources.second != null) {
+                    return new SourceCloseFrame(sources, group, handlers, index, parent, outerFailures);
+                }
+                input = sources.first;
+            } else if (handler instanceof DeferredSupplier<?> deferred) {
+                if (!deferred.stopOnce()) {
+                    return null;
+                }
+
+                SourceCloseFrame frame = null;
+                try {
+                    // supply(false) never invokes an unopened supplier. A custom stream
+                    // may close entirely inside claim(), including when its close fails.
+                    frame = openSingle(deferred.supply(false), group, handlers, index, parent, outerFailures);
+                    return frame;
+                } finally {
+                    if (frame == null) {
+                        deferred.releaseSupplied();
+                    }
+                }
+            } else if (handler instanceof Fallback<?, ?> fallback) {
+                final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> supplied = fallback.takeForClose();
+                if (!(supplied instanceof StreamBase<?, ?, ?, ?, ?, ?, ?, ?> source)) {
+                    IOUtil.close(supplied);
+                    return null;
+                }
+                // Delegate through openSingle even when closeHandlers is null so a parallel stream's
+                // cached sequential view is detached and closed on the iterative stack.
+                input = source;
+            } else {
+                input = ((ParentCloseHandler) handler).take();
+            }
+
+            return openSingle(input, group, handlers, index, parent, outerFailures);
+        }
+
+        private static SourceCloseFrame openSingle(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> input, final CloseHandlerGroup group, final Runnable[] handlers,
+                final int index, final CloseHandlerFrame parent, final CloseFailures outerFailures) {
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> source = claim(input);
+            if (source == null) {
+                return null;
+            }
+
+            final Deque<LocalRunnable> pending = source.closeHandlers;
+            // A lone direct callback cannot lead to another library-owned source link.
+            // Finish it in place without allocating a traversal frame for this leaf.
+            if (pending != null && pending.size() == 1 && pending.peekFirst() instanceof RunOnceHandler && !source.isParallel()) {
+                source.closeOwned(Thread.currentThread());
+                return null;
+            }
+
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> view = (StreamBase<?, ?, ?, ?, ?, ?, ?, ?>) source.detachSequentialForClose();
+            // A derived stream normally runs its inherited group and parent link first.
+            // When both have finished, avoid allocating another frame and snapshot per stage.
+            if (view == null && handlersDone(pending)) {
+                source.completeClose(Thread.currentThread());
+                return null;
+            }
+
+            final SourceCloseFrame frame = new SourceCloseFrame(null, group, handlers, index, parent, outerFailures);
+            frame.owner = source;
+            frame.view = view;
+            return frame;
+        }
+
+        private static boolean handlersDone(final Deque<LocalRunnable> handlers) {
+            return handlers == null || handlers.size() <= 2 && done(handlers.peekFirst()) && done(handlers.peekLast());
+        }
+
+        private static boolean done(final Runnable handler) {
+            return isEmptyCloseHandler(handler) || (handler instanceof CloseHandlerGroup group && group.handlers == null)
+                    || (handler instanceof ParentCloseHandler parent && parent.parent == null)
+                    || (handler instanceof RunOnceHandler once && once.handler == null);
+        }
+
+        private static StreamBase<?, ?, ?, ?, ?, ?, ?, ?> claim(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> input) {
+            if (input == null) {
+                return null;
+            }
+
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> source = input instanceof EntryStream<?, ?> entries ? entries.delegateForClose() : input;
+            if (!BUILT_INS.contains(source.getClass())) {
+                IOUtil.close(source);
+                return null;
+            }
+            return source.claimClose(Thread.currentThread()) ? source : null;
+        }
+
+        private SourceCloseFrame(final CloseSources sources, final CloseHandlerGroup group, final Runnable[] handlers, final int index,
+                final CloseHandlerFrame parent, final CloseFailures outerFailures) {
+            super(group, handlers, index, parent);
+            direct = sources == null;
+            this.outerFailures = outerFailures;
+            if (direct) {
+                inputs = null;
+                failures = outerFailures;
+            } else {
+                inputs = sources.inputs == null ? null : sources.iterator();
+                next = sources.first;
+                second = sources.second;
+            }
+        }
+
+        Runnable[] snapshot() {
+            return owner == null || isEmptyCloseHandlers(owner.closeHandlers) ? EMPTY_HANDLERS : owner.closeHandlers.toArray(EMPTY_HANDLERS);
+        }
+
+        // Finish the current source, if any. A detached view may have acquired additional
+        // links after publication. Close it on this same stack before claiming the next source.
+        boolean advance(final CloseFailures handlerFailures) {
+            if (owner != null && finishOwner(handlerFailures)) {
+                return true;
+            }
+
+            try {
+                while (next != null || (inputs != null && inputs.hasNext())) {
+                    final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> input;
+                    if (next == null) {
+                        input = inputs.next();
+                    } else {
+                        input = next;
+                        next = second;
+                        second = null;
+                    }
+
+                    try {
+                        owner = claim(input);
+                        if (owner != null) {
+                            view = (StreamBase<?, ?, ?, ?, ?, ?, ?, ?>) owner.detachSequentialForClose();
+                            return true;
+                        }
+                    } catch (final Throwable failure) {
+                        failures = CloseFailures.add(failures, failure);
+                    }
+                }
+            } catch (final Throwable failure) {
+                failures = CloseFailures.add(failures, failure);
+            }
+            return false;
+        }
+
+        private boolean finishOwner(final CloseFailures handlerFailures) {
+            // Mirror closeOwned: convert the handler failure, release the parent's waiters,
+            // then close any detached sequential view before converting the owner failure.
+            CloseFailures completed;
+            try {
+                completed = CloseFailures.combine(null, handlerFailures);
+            } finally {
+                owner.completeClose(Thread.currentThread());
+            }
+
+            if (owner == view) {
+                completed = CloseFailures.combine(beforeView, completed);
+                beforeView = null;
+            } else if (view != null) {
+                try {
+                    if (view.claimClose(Thread.currentThread())) {
+                        beforeView = completed;
+                        owner = view;
+                        return true;
+                    }
+                } catch (final Throwable failure) {
+                    completed = CloseFailures.add(completed, failure);
+                }
+            }
+
+            owner = null;
+            view = null;
+            failures = CloseFailures.combine(failures, completed);
+            return false;
         }
     }
 
     static void closeIterators(final Collection<? extends IteratorEx<?>> iters) {
-        Throwable ex = null;
+        closeAll(iters, IteratorEx::closeResource);
+    }
 
-        for (final IteratorEx<?> iter : iters) {
-            try {
-                iter.closeResource();
-            } catch (final Throwable e) {
-                if (ex == null) {
-                    ex = e;
-                } else {
-                    addSuppressedIfDistinct(ex, e);
+    // A buffer relinquishes each worker as a reader claims it. Keep a separate cleanup list for
+    // flatMap workers, which may still own children when the pipeline closes during startup.
+    static final class WorkerGroup implements Runnable {
+        private final int capacity;
+        private List<IteratorEx<?>> workers;
+        private boolean closed;
+
+        WorkerGroup(final int count) {
+            capacity = Math.min(count, 64);
+        }
+
+        <W extends IteratorEx<?>> W register(final W worker) {
+            synchronized (this) {
+                if (!closed) {
+                    if (workers == null) {
+                        workers = new ArrayList<>(capacity);
+                    }
+                    workers.add(worker);
+                    return worker;
                 }
+            }
+
+            // Close raced construction. Never run a close handler while holding the group lock.
+            worker.closeResource();
+            return worker;
+        }
+
+        @Override
+        public void run() {
+            final List<IteratorEx<?>> owned;
+            synchronized (this) {
+                closed = true;
+                owned = workers;
+                workers = null;
+            }
+            if (owned != null) {
+                closeIterators(owned);
+            }
+        }
+    }
+
+    // Batch failures without repeatedly copying the growing suppressed list.
+    static <S> void closeAll(final Collection<? extends S> sources, final Consumer<S> close) {
+        closeInputs(sources.iterator(), close);
+    }
+
+    private static <S> void closeInputs(final Iterator<? extends S> sources, final Consumer<S> close) {
+        CloseFailures failures = null;
+
+        while (sources.hasNext()) {
+            final S source = sources.next();
+            try {
+                close.accept(source);
+            } catch (final Throwable e) {
+                failures = CloseFailures.add(failures, e);
             }
         }
 
-        if (ex != null) {
-            throw toRuntimeException(ex, true);
+        if (failures != null) {
+            throw failures.converted();
         }
     }
 
@@ -1725,12 +3392,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @throws IllegalArgumentException if {@code c} is {@code null} or empty.
      */
     final void checkArgNotEmpty(final Collection<?> c, final String errorMessage) throws IllegalArgumentException {
-        // deep review 2026-11-30 Coord: isEmpty() is inside the guard, as in Seq: a broken collection (an invalidated
-        // subList, say) can throw from it, and that failure must close this stream as well.
+        // Even isEmpty() can throw for an invalidated subList. Close on that failure too.
         try {
-            if (c == null || c.isEmpty()) {
-                N.checkArgNotEmpty(c, errorMessage);
-            }
+            N.checkArgNotEmpty(c, errorMessage);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -2002,12 +3666,373 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
     }
 
-    Deque<LocalRunnable> mergeCloseHandler(final Runnable closeHandler) {
-        return mergeCloseHandlers(closeHandler, closeHandlers);
+    // Once handed out, this cursor can be consumed through another view. Keep that
+    // cursor in the chain when adding bounds or predicates, including after a partial traversal.
+    final <I extends IteratorEx<?>> I shareIterator(final I input) {
+        iteratorShared = true;
+        // The cursor can be wrapped in another stream. Mark the cycle itself through
+        // existing skip/limit links so a prefix count there also preserves its position.
+        IteratorStream.markCycleRetained(input);
+        return input;
     }
 
-    Deque<LocalRunnable> mergeCloseHandler(final Collection<? extends IteratorEx<?>> iters) {
-        return mergeCloseHandler(() -> closeIterators(iters));
+    // An iterator passed to a new source must keep its own position. Only combine stages linked
+    // by this pipeline. A different handler layout simply leaves the two iterators separate.
+    final boolean directlyFollows(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> input) {
+        if (iteratorShared || closeHandlers == null) {
+            return false;
+        }
+        Runnable last = closeHandlers.peekLast();
+        if (last instanceof CloseHandlerGroup group && closeHandlers.size() == 1) {
+            final Runnable[] chain = group.handlers;
+            last = chain != null && chain.length != 0 ? chain[chain.length - 1] : null;
+        }
+        return last instanceof ParentCloseHandler link && link.parent == input;
+    }
+
+    // Checks whether two streams belong to the same ParentCloseHandler derivation chain (one is an
+    // ancestor of the other or both share an ancestor), scanning closeHandlers safely under
+    // closeRegistrationLock() and descending through CloseHandlerGroup wrappers with cycle detection.
+    static boolean shareParentChain(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> a, final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        if (a == b) {
+            return true;
+        }
+
+        final Runnable[] aHandlers = snapshotCloseHandlers(a);
+        final Runnable[] bHandlers = snapshotCloseHandlers(b);
+        if (aHandlers.length == 0 && bHandlers.length == 0) {
+            return false;
+        }
+
+        final Set<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> ancestorsA = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Deque<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> stack = new ArrayDeque<>();
+        final Deque<Runnable[]> groups = new ArrayDeque<>();
+        final Set<CloseHandlerGroup> seenGroups = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        ancestorsA.add(a);
+        if (aHandlers.length > 0) {
+            groups.push(aHandlers);
+            if (collectParents(groups, seenGroups, ancestorsA, stack, b)) {
+                return true;
+            }
+        }
+        while (!stack.isEmpty()) {
+            final Runnable[] handlers = snapshotCloseHandlers(stack.pop());
+            if (handlers.length > 0) {
+                groups.push(handlers);
+                if (collectParents(groups, seenGroups, ancestorsA, stack, b)) {
+                    return true;
+                }
+            }
+        }
+
+        if (bHandlers.length == 0) {
+            return false;
+        }
+
+        final Set<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> visitedB = Collections.newSetFromMap(new IdentityHashMap<>());
+        visitedB.add(b);
+        seenGroups.clear();
+        groups.push(bHandlers);
+        if (findSharedParent(groups, seenGroups, visitedB, stack, ancestorsA)) {
+            return true;
+        }
+        while (!stack.isEmpty()) {
+            final Runnable[] handlers = snapshotCloseHandlers(stack.pop());
+            if (handlers.length > 0) {
+                groups.push(handlers);
+                if (findSharedParent(groups, seenGroups, visitedB, stack, ancestorsA)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static RegistrationLock tryCloseRegistrationLock(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> stream) {
+        Object state = stream.closeState;
+        if (state == null) {
+            final RegistrationLock lock = new RegistrationLock(null);
+            state = CLOSE_STATE.compareAndExchange(stream, null, lock);
+            if (state == null) {
+                return lock;
+            }
+        }
+        return state instanceof RegistrationLock lock ? lock : null;
+    }
+
+    private static Runnable[] snapshotCloseHandlers(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> stream) {
+        final Object state = stream.closeState;
+        if (state == null) {
+            // ParentCloseHandler is only attached during stream construction, never by onClose().
+            if (stream.closeHandlers == null) {
+                return EMPTY_HANDLERS;
+            }
+            final RegistrationLock lock = tryCloseRegistrationLock(stream);
+            if (lock == null) {
+                return EMPTY_HANDLERS;
+            }
+            synchronized (lock) {
+                return stream.isClosed() || isEmptyCloseHandlers(stream.closeHandlers) ? EMPTY_HANDLERS : stream.closeHandlers.toArray(EMPTY_HANDLERS);
+            }
+        } else if (state instanceof RegistrationLock lock) {
+            synchronized (lock) {
+                return stream.isClosed() || isEmptyCloseHandlers(stream.closeHandlers) ? EMPTY_HANDLERS : stream.closeHandlers.toArray(EMPTY_HANDLERS);
+            }
+        }
+        return EMPTY_HANDLERS;
+    }
+
+    private static boolean collectParents(final Deque<Runnable[]> groups, final Set<CloseHandlerGroup> seenGroups,
+            final Set<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> visited, final Deque<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> stack,
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> target) {
+        while (!groups.isEmpty()) {
+            for (final Runnable handler : groups.pop()) {
+                if (handler instanceof ParentCloseHandler link) {
+                    final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> parent = link.parent;
+                    if (parent == target) {
+                        return true;
+                    }
+                    if (parent != null && visited.add(parent)) {
+                        stack.push(parent);
+                    }
+                } else if (handler instanceof CloseHandlerGroup group && seenGroups.add(group)) {
+                    final Runnable[] nested = group.handlers;
+                    if (nested != null && nested.length > 0) {
+                        groups.push(nested);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean findSharedParent(final Deque<Runnable[]> groups, final Set<CloseHandlerGroup> seenGroups,
+            final Set<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> visited, final Deque<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> stack,
+            final Set<StreamBase<?, ?, ?, ?, ?, ?, ?, ?>> ancestorsA) {
+        while (!groups.isEmpty()) {
+            for (final Runnable handler : groups.pop()) {
+                if (handler instanceof ParentCloseHandler link) {
+                    final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> parent = link.parent;
+                    if (parent != null) {
+                        if (ancestorsA.contains(parent)) {
+                            return true;
+                        }
+                        if (visited.add(parent)) {
+                            stack.push(parent);
+                        }
+                    }
+                } else if (handler instanceof CloseHandlerGroup group && seenGroups.add(group)) {
+                    final Runnable[] nested = group.handlers;
+                    if (nested != null && nested.length > 0) {
+                        groups.push(nested);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Until the first read, a negative state counts adjacent unshared predecessors.
+    // Six or more predicates share a block. Short runs avoid the extra allocation.
+    static final byte GROUP_READY = -5;
+    static final byte GROUP_BUFFERED = GROUP_READY - 1;
+
+    // Flatten the chain once at first use. Keep one rejection count per predicate
+    // so a close takes effect after the same 1,024 misses as in ordinary iteration.
+    // Each counter resets on a match, on failure or at the next close check.
+    abstract static class PredicateBlock<F> {
+        private final Object[] stages;
+        private final short[] skipped;
+
+        PredicateBlock(final F last, final java.util.function.UnaryOperator<F> previous) {
+            int size = 1;
+            for (F stage = previous.apply(last); stage != null; stage = previous.apply(stage)) {
+                size++;
+            }
+
+            stages = new Object[size];
+            skipped = new short[size];
+            F stage = last;
+            for (int i = size - 1; i >= 0; i--) {
+                stages[i] = stage;
+                stage = previous.apply(stage);
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        F get(final int position) {
+            return (F) stages[position];
+        }
+
+        int size() {
+            return stages.length;
+        }
+
+        void accepted(final int position) {
+            skipped[position] = 0;
+        }
+
+        boolean checkClose(final int position) {
+            if (++skipped[position] < SCAN_CLOSED_CHECK_INTERVAL) {
+                return false;
+            }
+
+            skipped[position] = 0;
+            return true;
+        }
+
+        void reset() {
+            java.util.Arrays.fill(skipped, (short) 0);
+        }
+    }
+
+    // These internal views let every primitive specialization share the same bound
+    // arithmetic while keeping element traversal unboxed.
+    interface BoundCursor extends SelectedInput {
+        @Override
+        default Iterator<?> selectedInput() {
+            return (this instanceof SkipCursor skip ? skip.exhausted() : pending() == 0) ? null : input();
+        }
+
+        StreamBase<?, ?, ?, ?, ?, ?, ?, ?> parent();
+
+        IteratorEx<?> input();
+
+        long pending();
+
+        // Probe only at existing batch boundaries. A whole compact run is already
+        // available without reading the next backing-map entry or invoking callbacks.
+        default int skipBufferedInput(final long limit) {
+            return input() instanceof SymmetricDifferenceCursor<?> runs ? runs.consumeBuffered(limit) : 0;
+        }
+    }
+
+    interface LimitCursor extends BoundCursor {
+    }
+
+    interface SkipCursor extends BoundCursor {
+        // pending() reports -1 during a skip as well as after reaching the end.
+        // During the operation the input can still lead to an active lazy stage.
+        boolean exhausted();
+
+        void markSkipping(boolean active);
+
+        // Capability queries can open a deferred input or choose a fallback.
+        // The supplier must see the same pending prefix as during an actual skip.
+        default <I extends IteratorEx<?>> boolean probe(final I source, final java.util.function.Predicate<I> capability) {
+            markSkipping(true);
+            try {
+                return capability.test(source);
+            } finally {
+                markSkipping(false);
+            }
+        }
+
+        SkipCursor previousPart();
+
+        void prepend(SkipCursor first);
+
+        boolean skipPart(StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner, long length, boolean bulk);
+
+        void retryAfter(long before);
+    }
+
+    // Read existing cursor identities only. Calling iteratorEx() would expose the cursor
+    // and a deferred stream must not be opened to decide whether to join two stages.
+    private IteratorEx<?> boundInput() {
+        return switch (this) {
+            case IteratorStream<?> stream -> stream.elements;
+            case IteratorByteStream stream -> stream.elements;
+            case IteratorCharStream stream -> stream.elements;
+            case IteratorShortStream stream -> stream.elements;
+            case IteratorIntStream stream -> stream.elements;
+            case IteratorLongStream stream -> stream.elements;
+            case IteratorFloatStream stream -> stream.elements;
+            case IteratorDoubleStream stream -> stream.elements;
+            default -> null;
+        };
+    }
+
+    // A run of already combined limits or skips can have several stream owners.
+    // Follow only those neighboring stages that share the exact same input cursor.
+    private static boolean followsBound(final BoundCursor current, final BoundCursor previous) {
+        StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner = current.parent();
+        while (!owner.directlyFollows(previous.parent())) {
+            if (!(owner.boundInput() instanceof BoundCursor prior) || prior.input() != current.input() || !owner.directlyFollows(prior.parent())) {
+                return false;
+            }
+            owner = prior.parent();
+        }
+        return true;
+    }
+
+    // Combine skip(p).limit(b).skip(q) only when adding another limit. This keeps
+    // the final physical prefix separate from any terminal skip reported by count().
+    // The new limit retains at most b - q elements. If an earlier cap is already
+    // tighter, it also preserves an exhausted or one-element boundary.
+    static long beforeLimit(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner, final IteratorEx<?> cursor, final long requested) {
+        if (owner.closeHandlers != null && cursor instanceof SkipCursor end && end.input() instanceof LimitCursor middle
+                && middle.input() instanceof SkipCursor start && end.pending() > 0 && start.pending() > 0 && owner.directlyFollows(end.parent())
+                && followsBound(end, middle) && followsBound(middle, start) && start.pending() <= Long.MAX_VALUE - end.pending()
+                && (middle.pending() - end.pending() > 1
+                        || start.input() instanceof LimitCursor first && first.pending() - start.pending() <= middle.pending())) {
+            // The last skip has exactly one downstream consumer and its cursor has
+            // never been handed out. Keep the operation lazy while reusing this cursor.
+            final long remaining = middle.pending() - end.pending();
+            end.prepend(start);
+            // A zero cap must still perform its prefix. A cap of one reserves its
+            // final element before a source callback, which can affect nested reads.
+            return remaining > 1 ? Math.min(requested, remaining) : requested;
+        }
+        return requested;
+    }
+
+    static void skipParts(final SkipCursor cursor, final long pending, final boolean bulk) {
+        final SkipCursor previous = cursor.previousPart();
+        final long length = previous.pending();
+        try {
+            if (length == 0 || skipPrefixes(cursor, previous, bulk)) {
+                cursor.skipPart(cursor.parent(), pending - length, bulk);
+            }
+        } catch (final Throwable failure) {
+            cursor.retryAfter(pending);
+            throw failure;
+        }
+    }
+
+    // Each skip records the cumulative distance through its prefix. Replay the
+    // original seek and cancellation boundaries, using a stack only for longer chains.
+    private static boolean skipPrefixes(final SkipCursor cursor, final SkipCursor last, final boolean bulk) {
+        if (last.previousPart() == null || last.previousPart().pending() == 0) {
+            return cursor.skipPart(last.parent(), last.pending(), bulk);
+        }
+
+        int size = 1;
+        for (SkipCursor part = last.previousPart(); part != null && part.pending() > 0; part = part.previousPart()) {
+            size++;
+        }
+
+        final SkipCursor[] parts = new SkipCursor[size];
+        SkipCursor part = last;
+        for (int i = size - 1; i >= 0; i--) {
+            parts[i] = part;
+            part = part.previousPart();
+        }
+
+        long skipped = 0;
+        for (final SkipCursor prefix : parts) {
+            final long next = prefix.pending();
+            if (!cursor.skipPart(prefix.parent(), next - skipped, bulk)) {
+                return false;
+            }
+            skipped = next;
+        }
+        return true;
     }
 
     Deque<LocalRunnable> closeHandlersForNewStream() {
@@ -2035,6 +4060,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static boolean isEmptyCloseHandlers(final Collection<? extends Runnable> closeHandlers) {
+        if (closeHandlers instanceof LocalArrayDeque<?> local) {
+            return local.isEmpty() || local.size() == 1 && local.peekFirst() == EMPTY_CLOSE_HANDLER;
+        }
         return N.isEmpty(closeHandlers) || (closeHandlers.size() == 1 && isEmptyCloseHandler(N.firstOrNullIfEmpty(closeHandlers)));
     }
 
@@ -2052,7 +4080,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return EMPTY_CLOSE_HANDLER;
         }
 
-        return CloseHandlerGroup.withJdbcRows(s::close, s.jdbcRows());
+        return CloseHandlerGroup.withJdbcRows(new CloseSources(s, null), s.jdbcRows());
     }
 
     @SuppressWarnings("rawtypes")
@@ -2066,29 +4094,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         } else if (a.jdbcRows() != null || b.jdbcRows() != null) {
             return new CloseHandlerGroup(List.of(newCloseHandler(a), newCloseHandler(b)));
         } else {
-            return () -> {
-                Throwable throwable = null;
-
-                try {
-                    a.close();
-                } catch (final Throwable throwable1) {
-                    throwable = throwable1;
-                }
-
-                try {
-                    b.close();
-                } catch (final Throwable throwable2) {
-                    if (throwable == null) {
-                        throwable = throwable2;
-                    } else {
-                        addSuppressedIfDistinct(throwable, throwable2);
-                    }
-                }
-
-                if (throwable != null) {
-                    throw toRuntimeException(throwable, true);
-                }
-            };
+            return new CloseSources(a, b);
         }
     }
 
@@ -2112,30 +4118,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
 
         // Join each source's ongoing cleanup before downstream handlers run. close() handles a cycle.
-        final LocalRunnable closeSources = () -> {
-            Throwable throwable = null;
-
-            for (final StreamBase s : c) {
-                if (s == null) {
-                    continue;
-                }
-
-                try {
-                    s.close();
-                } catch (final Throwable e) {
-                    if (throwable == null) {
-                        throwable = e;
-                    } else {
-                        addSuppressedIfDistinct(throwable, e);
-                    }
-                }
-            }
-
-            if (throwable != null) {
-                throw toRuntimeException(throwable, true);
-            }
-        };
-
+        final LocalRunnable closeSources = new CloseSources(c);
         return rows == null ? closeSources : CloseHandlerGroup.withJdbcRows(closeSources, rows.toArray(new JdbcRowClose[0]));
     }
 
@@ -2149,8 +4132,26 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return closeHandlers;
         }
 
-        // Sized exactly: the first stage derived from a source without close handlers holds the new handler only.
         final boolean hasInheritedHandlers = !isEmptyCloseHandlers(closeHandlers);
+        if (hasInheritedHandlers && !closeNewHandlerFirst && closeHandlers instanceof LocalArrayDeque<?> && closeHandlers.size() <= 2) {
+            // Only shared one-shot handlers can move across a snapshot boundary.
+            // Pair one with the parent link, or store two and the new link as a
+            // single group so the next derived stage can reuse that group.
+            final LocalRunnable first = closeHandlers.peekFirst();
+            if (canShareCloseHandler(first)) {
+                if (closeHandlers.size() == 1 && (first instanceof CloseHandlerGroup || newCloseHandlerToAdd instanceof ParentCloseHandler)) {
+                    final Deque<LocalRunnable> pair = new LocalArrayDeque<>(2);
+                    pair.add(first);
+                    pair.add(newCloseHandler(newCloseHandlerToAdd));
+                    return pair;
+                }
+                final LocalRunnable second = closeHandlers.peekLast();
+                if (newCloseHandlerToAdd instanceof ParentCloseHandler link && (second instanceof ParentCloseHandler || second instanceof RunOnceHandler)) {
+                    return LocalArrayDeque.of(new CloseHandlerGroup(first, second, link));
+                }
+            }
+        }
+
         final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>(hasInheritedHandlers ? 2 : 1);
 
         if (closeNewHandlerFirst) {
@@ -2166,6 +4167,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
 
         return newCloseHandlers;
+    }
+
+    private static boolean canShareCloseHandler(final LocalRunnable handler) {
+        return handler instanceof ParentCloseHandler || handler instanceof CloseHandlerGroup || handler instanceof RunOnceHandler;
     }
 
     static Deque<LocalRunnable> mergeCloseHandlers(final Deque<LocalRunnable> closeHandlersA, final Deque<LocalRunnable> closeHandlersB) {
@@ -2191,15 +4196,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return newCloseHandlers;
     }
 
-    // Removed (deep review 2026-11-30, round 6, primitive defer): newCloseHandler(Supplier<? extends StreamBase>). Its
-    // only callers were the primitive defer factories, where the handler invoked a supplier that had never been called
-    // just to close the stream it returned. They now close through DeferredSupplier.closeSupplied() in a handler of their
-    // own, as Stream.defer does (Seq's newCloseHandler(Supplier) was removed for the same reason).
-
     /**
-     * Returns the supplier a {@code defer} factory traverses and closes, through {@link DeferredSupplier#closeSupplied()},
-     * in its close handler: it invokes {@code supplier} at most once - never from the close handler - and memoizes the
-     * outcome, a failure included.
+     * Creates the shared supplier and close handler used by the {@code defer} factories.
+     * Traversal invokes the supplier at most once and caches its result or failure.
+     * Closing an unopened stream leaves the supplier uncalled.
      *
      * @param <S> the type of the supplied stream
      * @param supplier the user's stream supplier
@@ -2226,28 +4226,26 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             if (errorHolder.value() == null) {
                 errorHolder.setValue(e);
             } else {
-                addSuppressedIfDistinct(errorHolder.value(), e);
+                appendWorkerFailure(errorHolder.value(), e);
             }
         }
     }
 
-    // The converted exception is often the caller's own cause object: converting the same wrapper again (e.g. a cached
-    // failure that is rethrown on every call) must not attach the same suppressed exception to it once more each time.
-    private static void addSuppressedIfAbsent(final Throwable primary, final Throwable suppressed) {
+    // A supplier, resource or exception mapper may reuse the same failure on every call. Check by
+    // identity while holding the same lock as Throwable.addSuppressed(), without invoking user equals().
+    static void addSuppressedIfDistinct(final Throwable primary, final Throwable suppressed) {
         if (suppressed == null || primary == suppressed) {
             return;
         }
 
-        for (final Throwable existing : primary.getSuppressed()) {
-            if (existing == suppressed) {
-                return;
-            }
-        }
-
-        primary.addSuppressed(suppressed);
+        // A nested terminal may be adding to an enclosing close batch's primary.
+        // Use its identity tracker so the outer batch notices newly suppressed failures.
+        CloseFailures.add(CloseFailures.add(null, primary), suppressed);
     }
 
-    static void addSuppressedIfDistinct(final Throwable primary, final Throwable suppressed) {
+    // Each failed task or interrupted wait is a separate event. Keep aggregation linear even
+    // when many workers fail together, without copying the accumulated list for each event.
+    private static void appendWorkerFailure(final Throwable primary, final Throwable suppressed) {
         if (suppressed != null && primary != suppressed) {
             primary.addSuppressed(suppressed);
         }
@@ -2650,36 +4648,372 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return fromIndex == toIndex;
     }
 
+    // Reading a row's length works for both primitive and reference arrays without boxing any element.
+    private static int rowLength(final Object row) {
+        return row == null ? 0 : Array.getLength(row);
+    }
+
+    /**
+     * Column-major walk of an unpadded matrix. The declared count is fixed at construction, but a row is fetched
+     * at the time of each read so that replacing it with an equally long row remains visible.
+     */
+    static final class VerticalCursor<A> {
+        private A[] rows;
+        private final int width;
+        private final long size;
+        private final int sparseCapacity;
+        private long pending;
+        private int[] active;
+        private int activeCount;
+        private int index;
+        int column;
+        long remaining;
+
+        VerticalCursor(final A[] rows) {
+            int longest = 0;
+            int nonEmptyRows = 0;
+            long count = 0;
+
+            for (final A row : rows) {
+                final int len = rowLength(row);
+                if (len > 0) {
+                    nonEmptyRows++;
+                    longest = Math.max(longest, len);
+                    count += len;
+                }
+            }
+
+            this.rows = count == 0 ? null : rows;
+            width = longest;
+            size = count;
+            remaining = count;
+            // Switch to a compact walk when a direct scan would check about four positions per value. Keep just
+            // the live row indices. Null and empty rows never need a slot, even if most of the matrix is empty.
+            sparseCapacity = ((long) rows.length * longest >>> 2) > count ? nonEmptyRows : 0;
+        }
+
+        boolean hasNext() {
+            return remaining != 0;
+        }
+
+        A nextRow() {
+            if (remaining == 0) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            if (pending != 0) {
+                seek();
+            }
+            return readRow();
+        }
+
+        private A readRow() {
+            if (sparseCapacity != 0) {
+                return nextSparseRow();
+            }
+
+            final int initialColumn = column;
+            while (true) {
+                if (index == rows.length) {
+                    if (column != initialColumn) {
+                        throw shortened();
+                    }
+                    index = 0;
+                    column++;
+                }
+
+                final A row = rows[index++];
+                if (column < rowLength(row)) {
+                    if (--remaining == 0) {
+                        rows = null;
+                    }
+                    return row;
+                }
+            }
+        }
+
+        private A nextSparseRow() {
+            final int rowIndex;
+            if (activeCount == 1) {
+                // After all shorter rows have ended, each remaining column has one value.
+                column++;
+                rowIndex = index;
+            } else {
+                if (index == activeCount) {
+                    openSparseColumn();
+                }
+                rowIndex = active[index++];
+                if (activeCount == 1) {
+                    // Keep its row number directly. A later seek rebuilds the index from the original rows.
+                    index = rowIndex;
+                    active = null;
+                }
+            }
+
+            final A row = rows[rowIndex];
+            // A row can have been removed since this column opened.
+            if (column >= rowLength(row)) {
+                throw shortened();
+            }
+            if (--remaining == 0) {
+                rows = null;
+                active = null;
+            }
+            return row;
+        }
+
+        private void openSparseColumn() {
+            if (activeCount == 0) {
+                index = 0;
+                if (active == null) {
+                    active = new int[sparseCapacity];
+                }
+                for (int i = 0; i < rows.length; i++) {
+                    if (column < rowLength(rows[i])) {
+                        if (activeCount == active.length) {
+                            // A previously empty row may have been replaced before the first traversal.
+                            active = Arrays.copyOf(active, (int) Math.min(rows.length, 2L * active.length));
+                        }
+                        active[activeCount++] = i;
+                    }
+                }
+            } else {
+                column++;
+                int kept = 0;
+                for (int i = 0; i < activeCount; i++) {
+                    if (column < rowLength(rows[active[i]])) {
+                        active[kept++] = active[i];
+                    }
+                }
+                activeCount = kept;
+                index = 0;
+            }
+
+            if (activeCount == 0) {
+                throw shortened();
+            }
+        }
+
+        // A rectangular bulk read can copy columns directly. The first column can be partially consumed.
+        static <T> boolean copyColumns(final VerticalCursor<T[]> cursor, final Object[] result) {
+            if (cursor.size != (long) cursor.rows.length * cursor.width) {
+                return false;
+            }
+            int pos = 0;
+            for (int col = cursor.column; col < cursor.width; col++) {
+                for (int i = col == cursor.column ? cursor.index : 0; i < cursor.rows.length; i++) {
+                    final T[] row = cursor.rows[i];
+                    if (row == null || col >= row.length) {
+                        throw cursor.shortened();
+                    }
+                    result[pos++] = row[col];
+                }
+            }
+
+            return true;
+        }
+
+        private java.util.ConcurrentModificationException shortened() {
+            count();
+            return new java.util.ConcurrentModificationException("Array rows shortened during vertical flatten");
+        }
+
+        long count() {
+            final long n = remaining;
+            remaining = 0;
+            rows = null;
+            active = null;
+            return n;
+        }
+
+        void advance(final long n) {
+            if (n <= 0 || remaining == 0) {
+                return;
+            }
+            if (n >= remaining) {
+                count();
+                return;
+            }
+
+            remaining -= n;
+            if (size == (long) rows.length * width) {
+                final long target = size - remaining;
+                column = (int) (target / rows.length);
+                index = (int) (target % rows.length);
+            } else {
+                // Resolving a jagged position can allocate an index or encounter a shortened row. Defer
+                // that work to nextRow so advance itself cannot partially consume a prefix on failure.
+                pending += n;
+            }
+        }
+
+        private void seek() {
+            final long target = size - remaining;
+            if (pending <= 4L * rows.length) {
+                remaining += pending;
+                pending = 0;
+                while (size - remaining < target) {
+                    readRow();
+                }
+            } else {
+                // The first c columns contain sum(min(c, row.length)) elements. Locate the destination
+                // column without enumerating a potentially multi-billion element skipped prefix.
+                int lower = 0;
+                int upper = width;
+                long before = 0;
+                while (lower + 1 < upper) {
+                    final int mid = (lower + upper) >>> 1;
+                    long sum = 0;
+                    for (final A row : rows) {
+                        sum += Math.min(mid, rowLength(row));
+                    }
+                    if (sum <= target) {
+                        lower = mid;
+                        before = sum;
+                    } else {
+                        upper = mid;
+                    }
+                }
+                pending = 0;
+                column = lower;
+                index = 0;
+                activeCount = 0;
+                remaining = size - before;
+                for (long i = before; i < target; i++) {
+                    readRow();
+                }
+            }
+        }
+    }
+
+    /** A padded matrix has a rectangular logical extent, even if some rows are null. */
+    static final class PaddedCursor<A> {
+        private A[] rows;
+        private final boolean vertical;
+        private final int lineLength;
+        private int line;
+        private int offset;
+        int column;
+        long remaining;
+
+        PaddedCursor(final A[] rows, final boolean vertical) {
+            this.vertical = vertical;
+            int width = 0;
+            for (final A row : rows) {
+                width = Math.max(width, rowLength(row));
+            }
+
+            this.rows = width == 0 ? null : rows;
+            lineLength = vertical ? rows.length : width;
+            remaining = (long) rows.length * width;
+        }
+
+        boolean hasNext() {
+            return remaining != 0;
+        }
+
+        A nextRow() {
+            if (remaining == 0) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            if (offset == lineLength) {
+                line++;
+                offset = 0;
+            }
+            column = vertical ? line : offset;
+            final A row = rows[vertical ? offset : line];
+            offset++;
+            if (--remaining == 0) {
+                rows = null;
+            }
+            return row;
+        }
+
+        void advance(final long n) {
+            if (n > 0) {
+                if (n >= remaining) {
+                    count();
+                } else {
+                    final long target = offset + n;
+                    line += (int) (target / lineLength);
+                    offset = (int) (target % lineLength);
+                    remaining -= n;
+                }
+            }
+        }
+
+        long count() {
+            final long n = remaining;
+            remaining = 0;
+            rows = null;
+            return n;
+        }
+
+        // Fill a horizontal object list one row at a time without staging a second full array.
+        static <T> void appendRows(final PaddedCursor<T[]> cursor, final List<T> result, final T pad) {
+            for (int i = cursor.line; i < cursor.rows.length; i++) {
+                final T[] row = cursor.rows[i];
+                int j = i == cursor.line ? cursor.offset : 0;
+                final int end = Math.min(N.len(row), cursor.lineLength);
+                for (; j < end; j++) {
+                    result.add(row[j]);
+                }
+                for (; j < cursor.lineLength; j++) {
+                    result.add(pad);
+                }
+            }
+        }
+
+        // The destination is a freshly allocated, exactly sized array. Leave the default-valued gaps alone.
+        void copyRows(final Object result, final IntBiConsumer pad) {
+            int pos = 0;
+            for (int rowIndex = line; rowIndex < rows.length; rowIndex++) {
+                final A row = rows[rowIndex];
+                final int first = rowIndex == line ? offset : 0;
+                final int copied = Math.max(0, Math.min(rowLength(row), lineLength) - first);
+                if (copied != 0) {
+                    System.arraycopy(row, first, result, pos, copied);
+                }
+                final int end = pos + (lineLength - first);
+                if (pad != null && pos + copied < end) {
+                    pad.accept(pos + copied, end);
+                }
+                pos = end;
+            }
+        }
+    }
+
     static CharIteratorEx iterate(final CharStream s) {
-        return s == null ? CharIteratorEx.empty() : s.iteratorEx();
+        return s == null ? CharIteratorEx.empty() : s.iteratorForPipeline();
     }
 
     static ByteIteratorEx iterate(final ByteStream s) {
-        return s == null ? ByteIteratorEx.empty() : s.iteratorEx();
+        return s == null ? ByteIteratorEx.empty() : s.iteratorForPipeline();
     }
 
     static ShortIteratorEx iterate(final ShortStream s) {
-        return s == null ? ShortIteratorEx.empty() : s.iteratorEx();
+        return s == null ? ShortIteratorEx.empty() : s.iteratorForPipeline();
     }
 
     static IntIteratorEx iterate(final IntStream s) {
-        return s == null ? IntIteratorEx.empty() : s.iteratorEx();
+        return s == null ? IntIteratorEx.empty() : s.iteratorForPipeline();
     }
 
     static LongIteratorEx iterate(final LongStream s) {
-        return s == null ? LongIteratorEx.empty() : s.iteratorEx();
+        return s == null ? LongIteratorEx.empty() : s.iteratorForPipeline();
     }
 
     static FloatIteratorEx iterate(final FloatStream s) {
-        return s == null ? FloatIteratorEx.empty() : s.iteratorEx();
+        return s == null ? FloatIteratorEx.empty() : s.iteratorForPipeline();
     }
 
     static DoubleIteratorEx iterate(final DoubleStream s) {
-        return s == null ? DoubleIteratorEx.empty() : s.iteratorEx();
+        return s == null ? DoubleIteratorEx.empty() : s.iteratorForPipeline();
     }
 
     static <T> ObjIteratorEx<T> iterate(final Stream<? extends T> s) {
-        return s == null ? ObjIteratorEx.empty() : (ObjIteratorEx<T>) s.iteratorEx();
+        return s == null ? ObjIteratorEx.empty() : (ObjIteratorEx<T>) s.iteratorForPipeline();
     }
 
     private static <S extends StreamBase<?, ?, ?, ?, ?, ?, ?, ?>, I> I iterateClosingOnFailureImpl(final S s,
@@ -2687,15 +5021,16 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         try {
             return iteratorExtractor.apply(s);
         } catch (final Throwable e) {
+            final CloseFailures failures = CloseFailures.add(null, e);
             if (s != null && !s.isClosed()) {
-                closeOpenedSource(s, e);
+                closeOpenedSource(s, failures);
             }
 
             if (!isEmptyCloseHandlers(closeHandlers)) {
                 try {
                     close(closeHandlers);
                 } catch (final Throwable ce) {
-                    addSuppressedIfDistinct(e, ce);
+                    CloseFailures.add(failures, ce);
                 }
             }
 
@@ -2735,34 +5070,14 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
     }
 
-    static <T> List<ObjIteratorEx<T>> iterateAll(final Collection<? extends Stream<? extends T>> streams) {
-        if (N.isEmpty(streams)) {
-            return new ArrayList<>(0);
-        }
-
-        final List<ObjIteratorEx<T>> result = new ArrayList<>(streams.size());
-        int opened = 0;
-
-        try {
-            for (final Stream<? extends T> s : streams) {
-                result.add(s == null ? ObjIteratorEx.empty() : (ObjIteratorEx<T>) s.iteratorEx());
-                opened++;
-            }
-
-            return result;
-        } catch (final RuntimeException | Error e) {
-            // Close only streams whose iteratorEx() succeeded; the unopened suffix stays usable.
-            int i = 0;
-            for (final Stream<? extends T> s : streams) {
-                if (i++ >= opened) {
-                    break;
-                }
-                if (s != null) {
-                    closeOpenedSource(s, e);
-                }
-            }
-            throw e;
-        }
+    static <T> ObjIteratorEx<T>[] iterateAll(final Collection<? extends Stream<? extends T>> streams) {
+        // Zip already owns a list snapshot. For other collections keep exactly the order
+        // in which the sources are opened so cleanup closes the correct prefix.
+        final List<? extends Stream<? extends T>> sources = streams instanceof List<? extends Stream<? extends T>> list ? list
+                : Stream.snapshotZipStreams(streams);
+        @SuppressWarnings("unchecked")
+        final ObjIteratorEx<T>[] inputs = (ObjIteratorEx<T>[]) new ObjIteratorEx<?>[sources.size()];
+        return iterateAll(sources, inputs, StreamBase::iterate);
     }
 
     /**
@@ -2779,9 +5094,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
 
             return iterators;
-        } catch (final RuntimeException | Error e) {
+        } catch (final Throwable e) {
+            final CloseFailures failures = CloseFailures.add(null, e);
             for (int i = 0; i < opened; i++) {
-                closeOpenedSource(sources.get(i), e);
+                closeOpenedSource(sources.get(i), failures);
             }
 
             throw e;
@@ -2816,6 +5132,122 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return DoubleIteratorEx.from(iterator);
     }
 
+    // Collection.size() may saturate at Integer.MAX_VALUE. Do not reserve a whole tree
+    // before the collection has even yielded its first pair.
+    static final int MAX_INITIAL_MERGE_PAIRS = 1024;
+
+    // A compact list may represent billions of absent inputs. Non-null duplicates still
+    // have distinct positions in the merge tree and must participate in comparisons.
+    static boolean onlyNullCopies(final Collection<?> sources) {
+        final List<?> copies = InternalUtil.copiesList(sources);
+        return copies != null && !copies.isEmpty() && copies.getFirst() == null;
+    }
+
+    /**
+     * Builds the same balanced tree of adjacent pairs for object and primitive streams.
+     * An odd tail stays outside the working list until it has a partner. It can be an
+     * unopened input (including null) or a previously built subtree that we already own.
+     */
+    static <S extends AutoCloseable> S mergeBalanced(final Collection<? extends S> sources, final BinaryOperator<S> merge) {
+        if (N.isEmpty(sources) || onlyNullCopies(sources)) {
+            return null;
+        }
+
+        final Iterator<? extends S> iter = sources.iterator();
+        final int size = sources.size();
+        if (size == 1) {
+            return iter.next();
+        }
+        if (size == 2) {
+            return mergePair(iter, merge);
+        }
+
+        final int pairs = size >>> 1;
+        final ArrayList<S> level = new ArrayList<>(Math.min(pairs, MAX_INITIAL_MERGE_PAIRS));
+        int width = 0;
+        int written = 0;
+        S tail = null;
+        boolean hasTail = (size & 1) != 0;
+        boolean ownsTail = false;
+
+        try {
+            for (; width < pairs; width++) {
+                level.ensureCapacity(width + 1);
+                level.add(mergePair(iter, merge));
+            }
+            if (hasTail) {
+                tail = iter.next();
+            }
+
+            // Each pair owns its two children. Replace the consumed prefix in place, retaining
+            // only the current roots for cleanup. A tie resolved to the left keeps encounter order.
+            while (width > 1 || hasTail) {
+                for (int i = 1; i < width; i += 2) {
+                    level.set(written, merge.apply(level.get(i - 1), level.get(i)));
+                    written++;
+                }
+
+                if ((width & 1) != 0) {
+                    final S last = level.get(width - 1);
+                    if (hasTail) {
+                        level.set(written, merge.apply(last, tail));
+                        written++;
+                        tail = null;
+                        hasTail = false;
+                        ownsTail = false;
+                    } else {
+                        tail = last;
+                        hasTail = true;
+                        ownsTail = true;
+                    }
+                }
+
+                width = written;
+                written = 0;
+            }
+            return level.get(0);
+        } catch (final Throwable failure) {
+            final CloseFailures failures = CloseFailures.add(null, failure);
+            // Roll back in reverse construction order. The first written roots own the first
+            // 2 * written old entries. Never close an unpaired caller input that was not opened.
+            for (int i = written - 1; i >= 0; i--) {
+                closeOpenedSource(level.get(i), failures);
+            }
+            for (int i = width - 1; i >= written * 2; i--) {
+                closeOpenedSource(level.get(i), failures);
+            }
+            if (ownsTail) {
+                closeOpenedSource(tail, failures);
+            }
+            throw failure;
+        }
+    }
+
+    private static <S extends AutoCloseable> S mergePair(final Iterator<? extends S> inputs, final BinaryOperator<S> merge) {
+        final S left = inputs.next();
+        final S right;
+        try {
+            right = inputs.next();
+        } catch (final Throwable failure) {
+            closeOpenedSource(left, failure);
+            throw failure;
+        }
+        return merge.apply(left, right);
+    }
+
+    private static void closeOpenedSource(final AutoCloseable input, final CloseFailures failures) {
+        if (input != null) {
+            try {
+                input.close();
+            } catch (final Throwable cleanup) {
+                if (cleanup instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                CloseFailures.add(failures, cleanup);
+            }
+        }
+    }
+
     /**
      * Closes an already opened source after construction fails, preserving the original failure.
      * Distinct cleanup failures, including errors, are suppressed so the caller can close the
@@ -2826,15 +5258,13 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @param e the original failure
      */
     static void closeOpenedSource(final AutoCloseable source, final Throwable e) {
-        if (source != null) {
-            try {
-                source.close();
-            } catch (final Throwable ce) {
-                if (ce instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-                addSuppressedIfDistinct(e, ce);
-            }
+        closeOpenedSource(source, CloseFailures.add(null, e));
+    }
+
+    static void closeOpenedSources(final Iterable<? extends AutoCloseable> sources, final Throwable e) {
+        final CloseFailures failures = CloseFailures.add(null, e);
+        for (final AutoCloseable source : sources) {
+            closeOpenedSource(source, failures);
         }
     }
 
@@ -2844,26 +5274,25 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      */
     static <IA, IB, RS> RS closingOpenedSources(final AutoCloseable a, final AutoCloseable b, final Supplier<IA> iterateA, final Supplier<IB> iterateB,
             final BiFunction<? super IA, ? super IB, RS> zipper) {
-        IA ia = null;
-        IB ib = null;
         // Track "the supplier returned" separately from "the iterator is non-null": a source that has
         // been opened must be closed even if its iterate() happened to hand back null.
         boolean openedA = false;
         boolean openedB = false;
 
         try {
-            ia = iterateA.get();
+            final IA ia = iterateA.get();
             openedA = true;
-            ib = iterateB.get();
+            final IB ib = iterateB.get();
             openedB = true;
             return zipper.apply(ia, ib);
-        } catch (final RuntimeException | Error e) {
+        } catch (final Throwable e) {
+            final CloseFailures failures = CloseFailures.add(null, e);
             if (openedA) {
-                closeOpenedSource(a, e);
+                closeOpenedSource(a, failures);
             }
 
             if (openedB) {
-                closeOpenedSource(b, e);
+                closeOpenedSource(b, failures);
             }
 
             throw e;
@@ -2876,33 +5305,31 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      */
     static <IA, IB, IC, RS> RS closingOpenedSources(final AutoCloseable a, final AutoCloseable b, final AutoCloseable c, final Supplier<IA> iterateA,
             final Supplier<IB> iterateB, final Supplier<IC> iterateC, final TriFunction<? super IA, ? super IB, ? super IC, RS> zipper) {
-        IA ia = null;
-        IB ib = null;
-        IC ic = null;
         // See the two-source overload: opened-ness is tracked separately from iterator nullness.
         boolean openedA = false;
         boolean openedB = false;
         boolean openedC = false;
 
         try {
-            ia = iterateA.get();
+            final IA ia = iterateA.get();
             openedA = true;
-            ib = iterateB.get();
+            final IB ib = iterateB.get();
             openedB = true;
-            ic = iterateC.get();
+            final IC ic = iterateC.get();
             openedC = true;
             return zipper.apply(ia, ib, ic);
-        } catch (final RuntimeException | Error e) {
+        } catch (final Throwable e) {
+            final CloseFailures failures = CloseFailures.add(null, e);
             if (openedA) {
-                closeOpenedSource(a, e);
+                closeOpenedSource(a, failures);
             }
 
             if (openedB) {
-                closeOpenedSource(b, e);
+                closeOpenedSource(b, failures);
             }
 
             if (openedC) {
-                closeOpenedSource(c, e);
+                closeOpenedSource(c, failures);
             }
 
             throw e;
@@ -2925,42 +5352,30 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @see #countSlidingWindows(long, int, int, int)
      */
     static long countSlidingWindows(final long remaining, final int windowSize, final int increment) {
-        return countSlidingWindows(remaining, windowSize, increment, 0);
+        return InternalUtil.countSlidingWindows(remaining, windowSize, increment, 0);
     }
 
     /**
-     * Counts the remaining windows when the iterator has already buffered {@code bufferedPrefix} elements
-     * of the next window. Overlapping {@code sliding(..)} iterators retain the tail of the window they just
-     * emitted, so the elements still to be read are fewer than the window they will complete.
-     * <p>
-     * {@code Seq} keeps its own copy of this arithmetic, because this helper is package-private to
-     * {@code com.landawn.abacus.util.stream}; the two must stay in step.
+     * Counts the remaining windows after an overlapping window has retained a prefix.
      *
-     * @param remaining the number of source elements still to be read
-     * @param windowSize the size of each sliding window
-     * @param increment the step size between consecutive window start positions
-     * @param bufferedPrefix the number of already-buffered elements of the next window; always {@code 0}
-     *        when {@code increment >= windowSize}, which retains nothing between windows
-     * @return the number of windows that will be produced, or {@code 0} if {@code remaining <= 0} - a
-     *         buffered prefix alone starts no window, because sliding stops once the source is exhausted
+     * @param remaining unread elements after the preceding gap
+     * @param windowSize positive window size
+     * @param increment positive distance between window starts
+     * @param bufferedPrefix number of elements retained for the next window
+     * @return the remaining window count
+     * @see InternalUtil#countSlidingWindows(long, int, int, int)
      */
     static long countSlidingWindows(final long remaining, final int windowSize, final int increment, final int bufferedPrefix) {
-        if (remaining <= 0) {
-            return 0;
-        }
-        if (increment >= windowSize) {
-            final long result = remaining / increment;
-            return result + (remaining % increment > 0 ? 1 : 0);
-        }
-        // Subtract the elements still needed to finish the first window instead of adding the buffered
-        // prefix to `remaining`: that sum can overflow even when the exact window count fits in a long.
-        final long afterFirstWindow = remaining - (windowSize - bufferedPrefix);
+        return InternalUtil.countSlidingWindows(remaining, windowSize, increment, bufferedPrefix);
+    }
 
-        if (afterFirstWindow <= 0) {
-            return 1;
-        }
-
-        return 1 + afterFirstWindow / increment + (afterFirstWindow % increment == 0 ? 0 : 1);
+    static long countWideWindows(final ObjIteratorEx<?> input, final BigInteger remaining, final long first, final long increment, final long skipped,
+            final long cap) {
+        // Validate before consuming so manual iteration can resume after a genuine overflow.
+        final BigInteger count = InternalUtil.countSlidingWindows(remaining, first, increment);
+        final long total = InternalUtil.countAfterSkipping(count, skipped, cap);
+        input.countForTerminal(0, 0);
+        return total;
     }
 
     static int sum(final char[] a) {
@@ -3065,9 +5480,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static double sum(final double[] a, final int fromIndex, final int toIndex) {
-        //noinspection resource
-        // return DoubleStream.of(a, fromIndex, toIndex).sum();
-
         return N.sum(a, fromIndex, toIndex);
     }
 
@@ -3150,7 +5562,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return secondary;
         }
 
-        addSuppressedIfDistinct(primary, secondary);
+        appendWorkerFailure(primary, secondary);
         return primary;
     }
 
@@ -3212,9 +5624,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
         try {
             if (failure != null && streams != null) {
-                for (final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> s : streams) {
-                    closeOpenedSource(s, failure);
-                }
+                closeOpenedSources(streams, failure);
             }
         } finally {
             try {
@@ -3294,7 +5704,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      *
      * @param <R> the task result type
      * @param <U> the finished result type
-     * @param futureList the submitted tasks, in submission order
+     * @param futureList private, mutable list of tasks in submission order. Each slot is cleared as the task is consumed
      * @param eHolder the shared worker-failure holder
      * @param finisher the function that assembles the task results after every task is quiescent
      * @param stream the source stream to close after the result is assembled
@@ -3318,7 +5728,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @param <R> the task result type
      * @param <U> the finished result type
      * @param <E> the checked worker/finisher-exception type
-     * @param futureList the submitted tasks, in submission order
+     * @param futureList private, mutable list of tasks in submission order. Each slot is cleared as the task is consumed
      * @param eHolder the shared worker-failure holder
      * @param finisher the function that assembles the task results after every task is quiescent
      * @param stream the source stream to close after the result is assembled
@@ -3341,7 +5751,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         boolean interrupted = false;
 
         try {
-            for (final ContinuableFuture<R> future : futureList) {
+            // A completed future holds on to its result. Detach it so the combiner can release partial
+            // containers incrementally, while still waiting for every submitted task even on failure.
+            for (int i = 0; i < futureList.size(); i++) {
+                final ContinuableFuture<R> future = futureList.set(i, null);
                 boolean completed = false;
 
                 while (!completed) {
@@ -3421,17 +5834,25 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return finishedResult;
     }
 
+    /**
+     * Consumes the private, mutable task list in submission order, clearing each slot as the result
+     * becomes available. Combining may overlap later workers, which must all finish before close.
+     */
     static <R> R completeAndCollectResult(final List<ContinuableFuture<R>> futureList, final Holder<Throwable> eHolder, final Supplier<R> supplier,
             final BiConsumer<R, R> combiner, @SuppressWarnings("rawtypes") final BaseStream stream, final AsyncExecutor specifiedAsyncExecutor,
             final AsyncExecutor asyncExecutorToUse) {
-        R container = (R) NONE;
+        R container = null;
+        boolean hasContainer = false;
         Throwable finisherFailure = null;
         Throwable completionFailure = null;
         boolean interrupted = false;
 
         try {
-            for (final ContinuableFuture<R> future : futureList) {
-                R result = (R) NONE;
+            // A completed future holds on to its result. Detach it so the combiner can release partial
+            // containers incrementally, while still waiting for every submitted task even on failure.
+            for (int i = 0; i < futureList.size(); i++) {
+                final ContinuableFuture<R> future = futureList.set(i, null);
+                R result = null;
                 boolean completed = false;
 
                 while (!completed) {
@@ -3451,20 +5872,23 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     }
                 }
 
-                if (result != NONE && completionFailure == null && eHolder.value() == null) {
+                if (completionFailure == null && eHolder.value() == null) {
                     try {
-                        if (container == NONE) {
+                        if (!hasContainer) {
                             container = result;
+                            hasContainer = true;
                         } else {
                             combiner.accept(container, result);
                         }
                     } catch (final Throwable e) { // NOSONAR
-                        completionFailure = mergeFailure(completionFailure, e);
+                        // Combining overlaps later workers. Stop them and rethrow this callback failure
+                        // unchanged, just as for the supplier and accumulator.
+                        setError(eHolder, e);
                     }
                 }
             }
 
-            if (container == NONE && completionFailure == null && eHolder.value() == null) {
+            if (!hasContainer && completionFailure == null && eHolder.value() == null) {
                 try {
                     container = N.requireNonNull(supplier.get(), "supplier returned null");
                 } catch (final Throwable e) { // NOSONAR
@@ -3525,10 +5949,2106 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return container;
     }
 
+    /**
+     * Merges worker results in submission order, consuming the private list of maps as it goes.
+     * This lets the old hash tables be reclaimed while the result grows. The maps themselves can
+     * belong to the caller's factory and must never be cleared.
+     */
+    static <K, V, M extends Map<K, V>> M finishMappedResults(final List<M> partialMaps, final BinaryOperator<V> mergeFunction,
+            final Supplier<? extends M> mapFactory) {
+        M result = null;
+
+        for (int i = 0; i < partialMaps.size(); i++) {
+            final M partial = partialMaps.set(i, null);
+
+            if (partial == null) {
+                continue;
+            }
+
+            if (result == null || result.isEmpty()) {
+                result = partial;
+            } else if (!partial.isEmpty()) {
+                for (final Map.Entry<K, V> entry : partial.entrySet()) {
+                    Collectors.merge(result, entry.getKey(), entry.getValue(), mergeFunction);
+                }
+            }
+        }
+
+        return result != null ? result : N.requireNonNull(mapFactory.get(), "mapFactory returned null");
+    }
+
+    /**
+     * Consumes the private list of worker maps in submission order, then finishes each group once.
+     * The first nonempty worker map becomes the output, retaining the map factory's key semantics.
+     */
+    @SuppressWarnings("unchecked")
+    static <K, D, M extends Map<K, D>> M finishGroupedMaps(final List<Map<K, Object>> partialMaps, final BinaryOperator<Object> combiner,
+            final boolean identityFinish, final Function<Object, D> finisher, final Supplier<? extends M> mapFactory) {
+        Map<K, Object> result = null;
+
+        for (int i = 0; i < partialMaps.size(); i++) {
+            final Map<K, Object> partial = partialMaps.set(i, null);
+
+            if (partial == null) {
+                continue;
+            }
+
+            if (result == null || result.isEmpty()) {
+                result = partial;
+            } else if (!partial.isEmpty()) {
+                for (final Map.Entry<K, Object> entry : partial.entrySet()) {
+                    final K key = entry.getKey();
+                    final Object value = entry.getValue();
+                    final Object existing = result.get(key);
+
+                    // A factory can prepopulate keys with null. Keep those placeholders until a worker
+                    // supplies a real container, and never hand a placeholder to the combiner.
+                    if (existing == null) {
+                        if (value != null || !result.containsKey(key)) {
+                            result.put(key, value);
+                        }
+                    } else if (value != null) {
+                        result.put(key, combiner.apply(existing, value));
+                    }
+                }
+            }
+        }
+
+        if (result == null) {
+            result = (Map<K, Object>) Collectors.checkStreamGroupMap(mapFactory.get());
+        }
+
+        if (!identityFinish) {
+            Collectors.replaceAll(result, (key, value) -> finisher.apply(value));
+        }
+
+        return (M) result;
+    }
+
     static int calculateBufferedSize(final int length, final int readThreadNum) {
         final int min = (int) Math.min(MAX_BUFFERED_SIZE, Math.max((long) readThreadNum * 16, 16L));
         final int sizeForIterators = (int) Math.min(MAX_BUFFERED_SIZE, (long) length * DEFAULT_BUFFERED_SIZE_PER_ITERATOR);
         return N.max(sizeForIterators, min);
+    }
+
+    /**
+     * The reader owns the position in a mapped array. Close detaches the cursor and signals
+     * it without resetting the position. If an upstream or mapper callback closes the stream,
+     * the reader sees that after the callback. A concurrent close cannot leave a late array or
+     * the mapper attached to the stream. Only scans of consecutive empty results need the
+     * periodic volatile read, because those pulls never return control to the consumer.
+     */
+    static final class MappedArrayCursor<I extends Iterator<?>, M, A> {
+        final I input;
+        final M mapper;
+        volatile boolean closeRequested;
+        // A nested read during refill could replace an array whose tail has yet to be returned.
+        boolean refilling;
+        int index;
+        private int length;
+        private A array;
+
+        MappedArrayCursor(final I input, final M mapper) {
+            this.input = input;
+            this.mapper = mapper;
+        }
+
+        boolean hasNext() {
+            return index < length;
+        }
+
+        boolean install(final A next, final int size) {
+            if (size == 0) {
+                return false;
+            }
+
+            array = next;
+            length = size;
+            index = 0;
+            return true;
+        }
+
+        // Probe through the owner so every input is mapped exactly once. Already mapped arrays
+        // have no remaining callbacks, so their unread portion contributes its length in one step.
+        long countRemaining(final Iterator<?> owner) {
+            long result = 0;
+            while (owner.hasNext()) {
+                result += length - index;
+                index = length;
+                array = null;
+            }
+            return result;
+        }
+
+        // The caller snapshots the index first. Release the array on its last element,
+        // even when no later hasNext() follows.
+        A takeArray() {
+            final A result = array;
+            if (++index == length) {
+                array = null;
+            }
+            return result;
+        }
+    }
+
+    // Primitive-to-object array mapping keeps the unboxed read in a stateless function.
+    // Release both the input and its mapper at EOF or close, even if the iterator is retained.
+    static final class ObjectArrayIterator<T, I extends IteratorEx<?>, M> extends ObjIteratorEx<T> {
+        private final TriFunction<I, M, ObjectArrayIterator<T, I, M>, T[]> read;
+        private I input;
+        private M mapper;
+        private T[] cur;
+        private int index;
+        private int length;
+        private boolean refilling;
+        // Even a sequence of nonempty arrays must observe cross-thread cancellation promptly.
+        volatile boolean closed;
+
+        ObjectArrayIterator(final I input, final M mapper, final TriFunction<I, M, ObjectArrayIterator<T, I, M>, T[]> read) {
+            this.input = input;
+            this.mapper = mapper;
+            this.read = read;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (closed) {
+                return false;
+            }
+            if (index < length) {
+                return true;
+            }
+
+            checkSelection(refilling);
+            refilling = true;
+            try {
+                final I source = input;
+                final M fn = mapper;
+                if (closed || source == null || fn == null) {
+                    return false;
+                }
+
+                while (source.hasNext() && !closed) {
+                    final T[] mapped = read.apply(source, fn, this);
+                    if (N.notEmpty(mapped)) {
+                        cur = mapped;
+                        length = mapped.length;
+                        index = 0;
+                        // The mapper or another thread can close the pipeline before installation.
+                        if (closed) {
+                            cur = null;
+                            return false;
+                        }
+                        return true;
+                    }
+                    if (closed) {
+                        return false;
+                    }
+                }
+
+                closeResource();
+                return false;
+            } finally {
+                refilling = false;
+            }
+        }
+
+        @Override
+        public T next() {
+            if (index >= length && !hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            final T[] values = cur;
+            final int i = index;
+            if (closed || values == null || i >= length) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            if (++index == length) {
+                cur = null;
+            }
+            return values[i];
+        }
+
+        @Override
+        public long count() {
+            long total = 0;
+            while (hasNext()) {
+                if (cur == null) {
+                    break;
+                }
+                total = Math.addExact(total, length - index);
+                index = length;
+                cur = null;
+            }
+            return total;
+        }
+
+        @Override
+        public void closeResource() {
+            closed = true;
+            input = null;
+            mapper = null;
+            cur = null;
+        }
+    }
+
+    // The enclosing deferred iterator invokes get() once and caches success or failure. Keep its factory
+    // clearable so an iterator retained after a pre-traversal close cannot pin the callback or its input.
+    static final class DeferredTransfer<S extends BaseStream<?, ?, ?, ?, ?, ?, ?, ?>, I extends IteratorEx<?>> implements Supplier<I>, LocalRunnable {
+        private final Function<S, I> iterator;
+        private final I empty;
+        private StreamBase<?, ?, ?, ?, ?, ?, ?, ?> source;
+        private Supplier<S> transfer;
+        private S initialized;
+        private boolean closed;
+
+        DeferredTransfer(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> source, final Supplier<S> transfer, final Function<S, I> iterator, final I empty) {
+            this.source = source;
+            this.transfer = transfer;
+            this.iterator = iterator;
+            this.empty = empty;
+        }
+
+        @Override
+        public I get() {
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> input;
+            final Supplier<S> factory;
+
+            synchronized (this) {
+                if (closed) {
+                    return empty;
+                }
+
+                input = source;
+                factory = transfer;
+                source = null;
+                transfer = null;
+            }
+
+            // User code may close the result while constructing the transferred pipeline.
+            // Never hold the publication lock across acquisition or cleanup.
+            S result = null;
+            final I cursor;
+
+            try {
+                result = factory.get();
+                cursor = iterator.apply(result);
+            } catch (final Throwable failure) {
+                closeOpenedSource(result, failure);
+                input.closeAfterFailure(failure);
+                throw failure;
+            }
+
+            synchronized (this) {
+                if (!closed) {
+                    initialized = result;
+                    return cursor;
+                }
+            }
+
+            result.close(); // Close already ran, so this thread owns the late result.
+            return empty;
+        }
+
+        @Override
+        public void run() {
+            final S result;
+
+            synchronized (this) {
+                closed = true;
+                source = null;
+                transfer = null;
+                result = initialized;
+                initialized = null;
+            }
+
+            if (result != null) {
+                result.close();
+            }
+        }
+    }
+
+    // A transfer can add close handlers to the JDK view and then return an unrelated pipeline.
+    // Closing only the backing abacus stream would bypass those handlers. Each from(...) adapter
+    // owns its argument on entry, even if construction fails.
+    static <I extends java.util.stream.BaseStream<?, ?>, O extends java.util.stream.BaseStream<?, ?>, R extends BaseStream<?, ?, ?, ?, ?, ?, ?, ?>> R transferJdkInput(
+            final I input, final Function<? super I, ? extends O> transfer, final Function<O, R> adapter, final String nullMessage) {
+        O output = null;
+        R result = null;
+
+        try {
+            output = N.requireNonNull(transfer.apply(input), nullMessage);
+            result = adapter.apply(output);
+
+            if (input != output) {
+                result.onClose(input::close);
+            }
+
+            return result;
+        } catch (final Throwable failure) {
+            closeOpenedSource(result, failure);
+
+            if (input != output) {
+                closeOpenedSource(input, failure);
+            }
+
+            throw failure;
+        }
+    }
+
+    /**
+     * Owns a JDK stream while one reader either delegates a bulk terminal or obtains its iterator.
+     * The original pipeline stays available for closing even after the reader finishes.
+     */
+    static final class JdkInput<S extends java.util.stream.BaseStream<?, ?>, I extends Iterator<?>> implements LocalRunnable {
+        private final Throwables.ObjLongFunction<S, S, RuntimeException> skip;
+        private final Function<S, I> open;
+        private S original;
+        private volatile S pipeline;
+        private volatile I iterator;
+        private long pendingSkip;
+        private boolean acquiring;
+
+        JdkInput(final S source, final Throwables.ObjLongFunction<S, S, RuntimeException> skip, final Function<S, I> open) {
+            original = N.requireNonNull(source, "sequential returned null");
+            pipeline = source;
+            this.skip = skip;
+            this.open = open;
+        }
+
+        boolean hasIterator() {
+            return iterator != null;
+        }
+
+        boolean deferSkip(final long n) {
+            if (iterator != null) {
+                return false;
+            }
+
+            if (acquiring) {
+                throw new IllegalStateException("Recursive JDK stream traversal");
+            }
+
+            // Chain two lazy skips if their combined distance cannot be represented.
+            if (Long.MAX_VALUE - pendingSkip < n) {
+                direct();
+            }
+            if (pipeline != null) {
+                pendingSkip += n;
+            }
+            return true;
+        }
+
+        // Return null after iterator acquisition or exhaustion. On a failed bulk call the pipeline
+        // remains in place so a retry observes the JDK stream's failure, not a spurious empty input.
+        S direct() {
+            final S current = pipeline;
+            if (current == null) {
+                return null;
+            }
+            if (acquiring) {
+                throw new IllegalStateException("Recursive JDK stream traversal");
+            }
+            if (pendingSkip == 0) {
+                return current;
+            }
+
+            acquiring = true;
+            try {
+                final S skipped = N.requireNonNull(skip.apply(current, pendingSkip), "skip returned null");
+                pendingSkip = 0;
+                return install(skipped, null) ? skipped : null;
+            } finally {
+                acquiring = false;
+            }
+        }
+
+        private I openIterator() {
+            final S source = direct();
+            if (source == null) {
+                return null;
+            }
+
+            acquiring = true;
+            try {
+                final I opened = N.requireNonNull(open.apply(source), "iterator returned null");
+                return install(null, opened) ? opened : null;
+            } finally {
+                acquiring = false;
+            }
+        }
+
+        // A user-defined skip or iterator method may block or close the wrapper from a callback.
+        // Synchronize just the handoff so close can interrupt that work and no late result is retained.
+        private synchronized boolean install(final S source, final I cursor) {
+            if (original == null) {
+                return false;
+            }
+            pipeline = source;
+            iterator = cursor;
+            return true;
+        }
+
+        boolean hasNext() {
+            final I current = iterator;
+            final I active = current == null ? openIterator() : current;
+            if (active == null) {
+                return false;
+            }
+            if (active.hasNext()) {
+                return iterator == active;
+            }
+
+            iterator = null;
+            return false;
+        }
+
+        I requireIterator() {
+            final I current = iterator;
+            return current == null ? requireOpen() : current;
+        }
+
+        private I requireOpen() {
+            final I active = openIterator();
+            if (active == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            return active;
+        }
+
+        void finish() {
+            pipeline = null;
+            iterator = null;
+        }
+
+        @Override
+        public void run() {
+            final S closing;
+            synchronized (this) {
+                closing = original;
+                original = null;
+                finish();
+            }
+            if (closing != null) {
+                closing.close();
+            }
+        }
+    }
+
+    /**
+     * Shared read-ahead for byte and character inputs. One reader owns the cursor. Close
+     * detaches the whole state before invoking user code so it can unblock a pending read.
+     * The pending call has its own reference and cannot republish the input or buffer.
+     */
+    static final class InputCursor<S extends AutoCloseable, A> implements LocalRunnable {
+        private static final int BLOCK_SIZE = 8192;
+
+        private volatile S source;
+        private volatile A data;
+        int index;
+        private int count;
+        private boolean reading;
+        private final boolean owned;
+        private final IntFunction<A> allocate;
+        private final Throwables.ToIntBiFunction<S, A, IOException> read;
+
+        InputCursor(final S source, final boolean owned, final IntFunction<A> allocate, final Throwables.ToIntBiFunction<S, A, IOException> read) {
+            this.source = source;
+            this.owned = owned;
+            this.allocate = allocate;
+            this.read = read;
+        }
+
+        A nextBlock() {
+            final A current = data;
+            return current != null && index < count ? current : refill();
+        }
+
+        private A refill() {
+            final S input = source;
+            if (input == null || count < 0) {
+                return null;
+            }
+            if (reading) {
+                throw new IllegalStateException("Recursive input read");
+            }
+            final A current = data;
+            final A destination = current == null ? allocateBuffer() : current;
+            if (destination == null) {
+                return null;
+            }
+
+            final int size;
+            reading = true;
+            try {
+                size = read.applyAsInt(input, destination);
+            } catch (final IOException e) {
+                throw new UncheckedIOException(e);
+            } finally {
+                reading = false;
+            }
+
+            if (source == null) {
+                return null; // the read completed after close
+            }
+            if (size <= 0) {
+                count = -1;
+                data = null;
+                if (!owned) {
+                    source = null;
+                }
+                return null;
+            }
+
+            index = 0;
+            count = size;
+            return destination;
+        }
+
+        // Only initial allocation needs to coordinate with close. Neither read nor close
+        // callbacks run under this lock, so a close can unblock a pending read.
+        private synchronized A allocateBuffer() {
+            if (source == null) {
+                return null;
+            }
+            data = allocate.apply(BLOCK_SIZE);
+            return data;
+        }
+
+        void advance(final long n, final long[] left) {
+            long remaining = n;
+            try {
+                while (remaining > 0 && nextBlock() != null) {
+                    final int step = (int) Math.min(remaining, count - index);
+                    index += step;
+                    remaining -= step;
+                }
+            } catch (final Throwable failure) {
+                // A refill can fail after part of a step or split prefix was consumed.
+                // Retrying the whole distance would discard part of the next block.
+                if (left != null) {
+                    left[0] = remaining;
+                }
+                throw failure;
+            }
+
+            if (remaining > 0 && left != null) {
+                left[0] = ObjIteratorEx.END_OF_SOURCE;
+            }
+        }
+
+        long count() {
+            long result = 0;
+            while (nextBlock() != null) {
+                result += count - index;
+                index = count;
+            }
+            return result;
+        }
+
+        // Keep the caller's read pattern, including partial reads, while avoiding repeated
+        // growth copies. A single block needs only the exact result array.
+        A readRemaining(final A empty) {
+            A block = nextBlock();
+            if (block == null) {
+                return empty;
+            }
+
+            final int firstSize = count - index;
+            final A first = allocate.apply(firstSize);
+            System.arraycopy(block, index, first, 0, firstSize);
+            index = count;
+            block = nextBlock();
+            if (block == null) {
+                return first;
+            }
+
+            final List<A> fullBlocks = new ArrayList<>();
+            A tail = allocate.apply(BLOCK_SIZE);
+            int used = 0;
+            long total = firstSize;
+            do {
+                final int length = count - index;
+                total += length;
+                if (total > Integer.MAX_VALUE - 8) {
+                    throw new OutOfMemoryError("Required array size too large");
+                }
+
+                // One read fits in at most two adjacent blocks.
+                final int copied = Math.min(length, BLOCK_SIZE - used);
+                System.arraycopy(block, index, tail, used, copied);
+                used += copied;
+                if (copied < length) {
+                    fullBlocks.add(tail);
+                    tail = allocate.apply(BLOCK_SIZE);
+                    used = length - copied;
+                    System.arraycopy(block, index + copied, tail, 0, used);
+                }
+                index = count;
+            } while ((block = nextBlock()) != null);
+
+            final A result = allocate.apply((int) total);
+            System.arraycopy(first, 0, result, 0, firstSize);
+            int offset = firstSize;
+            for (final A full : fullBlocks) {
+                System.arraycopy(full, 0, result, offset, BLOCK_SIZE);
+                offset += BLOCK_SIZE;
+            }
+            System.arraycopy(tail, 0, result, offset, used);
+            return result;
+        }
+
+        @Override
+        public void run() {
+            final S input;
+            synchronized (this) {
+                input = source;
+                data = null;
+                source = null;
+            }
+            if (owned && input != null) {
+                IOUtil.close(input);
+            }
+        }
+    }
+
+    /**
+     * The nonempty window of a duplicate NIO buffer without an accessible backing array.
+     * Only the reader moves the cursor. Closing, including from another thread, detaches the
+     * view without disturbing a read already using its local reference.
+     */
+    static final class BufferWindow<B extends Buffer> implements LocalRunnable {
+        // Close only drops this reference. A read racing with close may finish using the
+        // duplicate, which does not own the caller's storage. No path reinstalls the view.
+        // Worker cancellation is signalled by the enclosing stream, outside this hot loop.
+        private B view;
+        private final int end;
+        private int cursor;
+
+        BufferWindow(final B view) {
+            this.view = view;
+            cursor = view.position();
+            end = view.limit();
+        }
+
+        B view() {
+            return view;
+        }
+
+        B current() {
+            final B current = view;
+            if (current == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            return current;
+        }
+
+        int position() {
+            return cursor;
+        }
+
+        // CharBuffer.get can invoke a custom CharSequence, which may read through
+        // the same cursor. Reserve the current position without detaching the last
+        // character until the read succeeds. Close never reinstalls a view.
+        int reservePosition() {
+            if (cursor >= end) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            return cursor++;
+        }
+
+        void finishRead(final int position, final boolean success) {
+            if (!success && cursor == position + 1) {
+                cursor = position; // Keep any later position already consumed by a nested call.
+            }
+            if (cursor == end) {
+                view = null;
+            }
+        }
+
+        void consumed() {
+            if (++cursor == end) {
+                view = null;
+            }
+        }
+
+        void advance(final long n) {
+            // A CharSequence callback can see an empty window while the last read is in flight.
+            // A no-op must leave the view available if that read fails.
+            if (n > 0 && view != null && cursor < end) {
+                if (n >= end - cursor) {
+                    view = null;
+                } else {
+                    cursor += (int) n;
+                }
+            }
+        }
+
+        int remaining() {
+            return view == null ? 0 : end - cursor;
+        }
+
+        long count() {
+            final int count = remaining();
+            if (count > 0) {
+                view = null;
+            }
+            return count;
+        }
+
+        @Override
+        public void run() {
+            view = null;
+        }
+    }
+
+    // An infinite cycle can be counted through limit(n), but takeLast and skipLast still need an end.
+    // Keep it distinct from a finite source of Long.MAX_VALUE (or more) elements.
+    static final long UNBOUNDED_SIZE = -2;
+
+    static long boundedRemaining(final long available, final long limit) {
+        return available == UNBOUNDED_SIZE ? limit : Math.min(available, limit);
+    }
+
+    // The terminal operation owns this traversal even on failure. Only a retryable iterator
+    // count needs to save the first round for replay.
+    final <I extends IteratorEx<?>> long countFreshCycle(final long rounds, final long skipped, final long cap, final boolean prefix, final I input,
+            final long sizeHint, final Consumer<? super I> readNext) {
+        // The first demand for a reordered primitive closes its upstream. Only
+        // after that callback can the period be counted without a traversal.
+        final long knownSize;
+        if (sizeHint == -1 && (!prefix || cap > 0) && openPrimitivePeriod(input)) {
+            if (isClosed()) {
+                return 0;
+            }
+            knownSize = ObjIteratorEx.wrappedSize(input);
+        } else {
+            knownSize = sizeHint;
+        }
+
+        if (prefix) {
+            return InternalUtil.countCyclePrefix(rounds, skipped, cap, knownSize == UNBOUNDED_SIZE ? Long.MAX_VALUE : knownSize, input::hasNext,
+                    () -> readNext.accept(input), input::advance, this::isClosed);
+        }
+
+        if (knownSize == Long.MAX_VALUE && cap < Long.MAX_VALUE) {
+            // A full-domain long range can contain more than Long.MAX_VALUE elements. With
+            // at least two rounds, even a maximum prefix leaves a full cap. Consume the source
+            // using bounded arithmetic so its own exact count cannot overflow first.
+            ObjIteratorEx.of(input).countForTerminal(0, cap);
+            return cap;
+        }
+
+        long size;
+        if (knownSize >= 0) {
+            size = input.count();
+        } else {
+            // A custom iterator.count() can bypass callbacks. Walk it once, without boxing primitive results.
+            size = 0;
+            while (input.hasNext()) {
+                readNext.accept(input);
+                size = Math.incrementExact(size);
+                // Folding a long skip into the count must preserve its periodic cancellation check.
+                if ((size & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && isClosed()) {
+                    return 0;
+                }
+            }
+        }
+        return InternalUtil.countCycle(rounds, size, skipped, cap);
+    }
+
+    // A single state byte also guards bulk cache fills and size probes. A recursive read
+    // before the source returns could freeze a partial round or reverse two elements.
+    static final byte CYCLE_NEW = 0;
+    static final byte CYCLE_READY = 1;
+    static final byte CYCLE_READING = 2;
+    static final byte CYCLE_REPLAY = 3;
+
+    // After a reorder has claimed and closed its source, its remaining positions
+    // are just as seekable as those of a direct range. Inspecting this state alone
+    // must never trigger a close handler on an otherwise unused pipeline.
+    private static SeriesOrder<?> seriesOrder(final IteratorEx<?> input) {
+        return input instanceof SeriesOrder<?> order ? order : input instanceof PrimitiveOrder typed ? typed.order() : null;
+    }
+
+    // A view can expose its backing series only after every pending callback has run.
+    // Metadata must not move an alias, open a supplier or pay a skip. On a real demand
+    // use the outermost cursor's own probe before treating the view as transparent.
+    private static IteratorEx<?> primitivePeriod(final Iterator<?> source, final boolean open) {
+        Iterator<?> input = source;
+        Iterator<?> checkpoint = input;
+        long steps = 0;
+        boolean probe = false;
+
+        while (true) {
+            if (input instanceof PrimitiveOrder || input instanceof PrimitiveSeries<?>) {
+                if (probe) {
+                    return source.hasNext() ? primitivePeriod(source, false) : null;
+                }
+                return (IteratorEx<?>) input;
+            } else if (input instanceof ObjIteratorEx<?>) {
+                return null;
+            } else if (input instanceof ObjIteratorEx.Widening widening) {
+                input = widening.input();
+            } else if (input instanceof PrimitiveStep step && step.gap() >= 0) {
+                input = step.selectedInput(true);
+            } else if (input instanceof LimitCursor limit && limit.pending() > 0) {
+                input = limit.input();
+            } else if (input instanceof SkipCursor skip && skip.pending() >= 0) {
+                probe |= skip.pending() > 0;
+                input = skip.input();
+            } else if (input instanceof EmptyActionCursor<?> action) {
+                probe |= action.emptyAction().action != null;
+                input = action.selectedInput();
+            } else if (input instanceof LazyCursor lazy) {
+                input = open && !probe ? lazy.openForRead(false) : lazy.selectedInput();
+            } else {
+                return null;
+            }
+
+            if (probe && !open) {
+                return null;
+            }
+            if (input == checkpoint) {
+                throw new IllegalStateException("Recursive cycle input");
+            }
+            steps++;
+            if ((steps & (steps - 1)) == 0) {
+                checkpoint = input;
+            }
+        }
+    }
+
+    static boolean openPrimitivePeriod(final IteratorEx<?> input) {
+        // Resolve lazy links only on a real demand, inside the cycle's recursion guard.
+        final IteratorEx<?> period = primitivePeriod(input, true);
+        if (period instanceof PrimitiveOrder ordered) {
+            ordered.order().load();
+        }
+        return period != null;
+    }
+
+    static boolean hasDirectPositions(final IteratorEx<?> input) {
+        if (input instanceof DirectSelection) {
+            return true;
+        }
+        final IteratorEx<?> period = input instanceof ObjIteratorEx<?> ? input : primitivePeriod(input, false);
+        final SeriesOrder<?> order = seriesOrder(period);
+        return period instanceof PrimitiveSeries<?> || order != null && order.positions != null;
+    }
+
+    // Only direct, callback-free periods can be replayed arithmetically.
+    static final class CycleReplay extends InternalUtil.CycleReplay {
+        private IteratorEx<?> source;
+        private IteratorEx<?> gate;
+        private IteratorEx<?> backing;
+        private long previousSize;
+        private final boolean stepped;
+
+        private static IteratorEx<?> directInput(final IteratorEx<?> source) {
+            if (source instanceof Stream.BoxedSeries<?> wrapper) {
+                return wrapper.source;
+            }
+            final IteratorEx<?> period = source instanceof ObjIteratorEx<?> ? source : primitivePeriod(source, false);
+            final SeriesOrder<?> order = seriesOrder(period);
+            return order == null ? period : order.values;
+        }
+
+        static boolean supported(final IteratorEx<?> source) {
+            final IteratorEx<?> direct = directInput(source);
+            // A wider floating-point conversion can round an integral progression.
+            return direct instanceof Stream.RepeatIterator<?> || direct instanceof RepeatedPrimitive<?>
+                    || (direct instanceof IntStream.RangeIterator || direct instanceof LongStream.RangeIterator)
+                            && (source instanceof IntIteratorEx || source instanceof LongIteratorEx || source instanceof ObjIteratorEx<?>);
+        }
+
+        // A pending skip must be able to select bulk advance before the first cache
+        // is complete. Inspect wrappers only after they have delivered a value.
+        static boolean canSeek(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> src, final IteratorEx<?> input, final boolean started) {
+            if (src != null) {
+                return large(src.boundInput());
+            }
+            return large(started ? selected(input, false) : input);
+        }
+
+        static IteratorEx<?> selected(final IteratorEx<?> input, final boolean allowFirst) {
+            final Iterator<?> active = input instanceof ObjIteratorEx<?> obj ? IteratorStream.directPeriod(obj, allowFirst)
+                    : input instanceof LazyCursor ? LazyCursor.unwrap(input, false) : input;
+            if (active instanceof IteratorEx<?> it) {
+                final SeriesOrder<?> order = seriesOrder(it);
+                if (order != null) {
+                    order.load();
+                } else if (!(it instanceof ObjIteratorEx<?>)) {
+                    openPrimitivePeriod(it);
+                }
+                return it;
+            }
+            return null;
+        }
+
+        static boolean large(final IteratorEx<?> source) {
+            // Keep the array-based cache for ordinary periods. Switching to exact
+            // arithmetic is useful when even a single round would need millions of slots.
+            return hasDirectPositions(source) && supported(source) && ObjIteratorEx.wrappedSize(source) > COMPACT_PERIOD_THRESHOLD;
+        }
+
+        CycleReplay(final IteratorEx<?> source, final long rounds, final IntFunction<?> prefix, final int prefixSize, final int cursor) {
+            super(rounds, prefix, prefixSize, cursor, isRange(source),
+                    source instanceof Stream.BoxedSeries<?> || source instanceof SeriesOrder<?> order && order.values instanceof PrimitiveSeries<?>);
+            this.source = source;
+            if (!(source instanceof ObjIteratorEx<?> || source instanceof PrimitiveOrder || source instanceof PrimitiveSeries<?>)) {
+                backing = primitivePeriod(source, false);
+                rememberPosition();
+            }
+            stepped = backing != null && primitiveSource(source, true) instanceof PrimitiveStep;
+        }
+
+        private static boolean isRange(final IteratorEx<?> source) {
+            final IteratorEx<?> direct = directInput(source);
+            return direct instanceof IntStream.RangeIterator || direct instanceof LongStream.RangeIterator;
+        }
+
+        @Override
+        protected BigInteger linearRemaining() {
+            final SeriesOrder<?> order = seriesOrder(backing == null ? source : backing);
+            if (order == null) {
+                return null;
+            }
+
+            // Upstream gap + stride * downstream offset is the first raw ordinal.
+            // It exists in the input, so it fits in an unsigned long.
+            // A step can jump over several gaps in an already trimmed rotation.
+            BigInteger stride = BigInteger.ONE;
+            long offset = 0;
+
+            if (stepped) {
+                Iterator<?> input = source;
+                while (input != backing) {
+                    if (input instanceof PrimitiveStep step) {
+                        final BigInteger width = BigInteger.valueOf(step.stride());
+                        offset = offset * step.stride() + step.gap();
+                        stride = stride.multiply(width);
+                        input = step.selectedInput(true);
+                    } else {
+                        input = ((SelectedInput) input).selectedInput();
+                    }
+                }
+            }
+
+            final long distance = order.untilWrap(offset);
+            if (distance == 0) {
+                return null;
+            }
+            final BigInteger span = distance < 0 ? BigInteger.valueOf(distance & Long.MAX_VALUE).setBit(Long.SIZE - 1) : BigInteger.valueOf(distance);
+            return stepped ? span.subtract(BigInteger.ONE).divide(stride).add(BigInteger.ONE) : span;
+        }
+
+        // Preserve a fresh, retained cursor when the requested position itself
+        // is too large for an array. Select lazy inputs once before inspecting them.
+        static CycleReplay forPrefix(final IteratorEx<?> input, final long rounds) {
+            final IteratorEx<?> direct = selected(input, false);
+            return supported(direct) ? new CycleReplay(direct, rounds, null, 0, 0).through(input) : null;
+        }
+
+        // A negative round count denotes an unbounded repetition. A first-element
+        // transformation belongs to the period and runs only while opening it.
+        static CycleReplay unbounded(final IteratorEx<?> input, final IntFunction<?> prefix, final int size) {
+            final ObjIteratorEx<?> wrapper = input instanceof ObjIteratorEx<?> obj ? obj : null;
+            final IteratorEx<?> direct = selected(input, true);
+            if (!large(direct)) {
+                return null;
+            }
+            if (wrapper != null && IteratorStream.directPeriod(wrapper, false) == null) {
+                if (!wrapper.hasNext()) {
+                    return null;
+                }
+                final Object first = wrapper.next();
+                return new CycleReplay(direct, -1, i -> i == size ? first : prefix.apply(i), size + 1, size).through(wrapper);
+            }
+            return new CycleReplay(direct, -1, prefix, size, size).through(input);
+        }
+
+        CycleReplay through(final IteratorEx<?> wrapper) {
+            gate = wrapper == source ? null : wrapper;
+            return this;
+        }
+
+        boolean probeNext() {
+            return hasNext(stepped);
+        }
+
+        @Override
+        protected BigInteger available(final boolean probe) {
+            // The selected range can outlive its deferred or fallback wrapper.
+            // If that wrapper stops, only the already read prefix can be replayed.
+            if ((gate != null && selected(gate, false) != source) || (backing != null && primitivePeriod(source, false) != backing)) {
+                releaseSource();
+            }
+            if (source == null) {
+                return BigInteger.ZERO;
+            }
+            // An alias can move the raw range without changing a limit or the rounded
+            // number of selections. Such a read must split the arithmetic replay run.
+            if (backing != null && previousSize != backingSize()) {
+                invalidateStride();
+            }
+            if (probe) {
+                if (!source.hasNext()) {
+                    releaseSource();
+                    return BigInteger.ZERO;
+                }
+                rememberPosition();
+            }
+            return directSize(source);
+        }
+
+        // The offset is compared only while a value remains, so the unsigned
+        // length (including 0 for a full 2^64 values) needs no allocation.
+        private long backingSize() {
+            if (backing instanceof PrimitiveOrder typed) {
+                return typed.order().remainingBits();
+            }
+            return backing instanceof LongStream.RangeIterator range ? range.remainingBits() : ObjIteratorEx.wrappedSize(backing);
+        }
+
+        private void rememberPosition() {
+            if (backing != null) {
+                previousSize = backingSize();
+            }
+        }
+
+        @Override
+        protected Object readSource() {
+            final Object value = source.next();
+            rememberPosition();
+            return value;
+        }
+
+        @Override
+        protected void advanceSource(final BigInteger amount) {
+            advanceWindow(source, amount);
+            rememberPosition();
+        }
+
+        @Override
+        protected void finishSource(final boolean probe) {
+            if (stepped && source != null) {
+                if (!probe) {
+                    return;
+                }
+                available(true); // A final unsuccessful probe pays the partial trailing gap.
+            }
+            releaseSource();
+        }
+
+        @Override
+        protected void releaseSource() {
+            source = null;
+            gate = null;
+            backing = null;
+        }
+
+        int arraySize() {
+            return checkedCycleArraySize(remainingForCount(), 0, 0);
+        }
+    }
+
+    static BigInteger directSize(final IteratorEx<?> input) {
+        final SeriesOrder<?> order = seriesOrder(input);
+        if (order != null) {
+            return order.positions.exactRemaining();
+        }
+        final IteratorEx<?> series = input instanceof Stream.BoxedSeries<?> boxed ? boxed.source : input;
+        if (series instanceof LongStream.RangeIterator range) {
+            return range.exactRemaining();
+        }
+        final long length = ObjIteratorEx.wrappedSize(input);
+        return length == Long.MAX_VALUE && !(input instanceof ObjIteratorEx<?> || input instanceof DirectSelection) ? primitiveSeekableSize(input)
+                : BigInteger.valueOf(length);
+    }
+
+    // A limited terminal can stop early without a replay cache unless an earlier
+    // cursor is still visible. Inspect ownership after the first callback because
+    // it can expose a previously private cursor while the count is under way.
+    record CycleWindow(StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner) {
+        boolean needsReplay(final IteratorEx<?> input, final long rounds, final int cached, final int position, final BigInteger skipped, final long limit) {
+            if (!hasDirectPositions(input)) {
+                return seriesOrder(input) != null; // Let the normal traversal initialize the cursor inside its recursion guard.
+            }
+            final long remaining = ObjIteratorEx.wrappedSize(input);
+            // Even if the entire period cannot fit an array, an exposed cursor
+            // can still resume inside a short first-round prefix.
+            final BigInteger end = skipped.add(BigInteger.valueOf(limit)).add(BigInteger.valueOf(position));
+            if (remaining < 0 || (remaining > Integer.MAX_VALUE - 8L - cached && end.compareTo(BigInteger.valueOf(Integer.MAX_VALUE - 8L)) > 0
+                    && !CycleReplay.supported(input))) {
+                return false;
+            }
+            // The complete period can be discarded when nothing remains for an alias.
+            if (directSize(input).add(BigInteger.valueOf(cached)).multiply(BigInteger.valueOf(rounds)).compareTo(end) <= 0) {
+                return false;
+            }
+
+            StreamBase<?, ?, ?, ?, ?, ?, ?, ?> checkpoint = owner;
+            long steps = 0;
+            for (StreamBase<?, ?, ?, ?, ?, ?, ?, ?> current = owner; current != null;) {
+                final Deque<LocalRunnable> handlers = current.closeHandlers;
+                if (current.iteratorShared || handlers == null) {
+                    return true;
+                }
+                final IteratorEx<?> cursor = current.boundInput();
+                final Runnable last = ownerLink(handlers);
+                if (cursor instanceof ObjIteratorEx.DeferredIterator<?> && last instanceof DeferredSupplier<?> lazy) {
+                    current = lazy.supplied;
+                } else if (last instanceof ParentCloseHandler link) {
+                    if (cursor instanceof PartialCycle || cursor instanceof AbstractStream.FiniteCycleIterator<?>) {
+                        return false;
+                    }
+                    final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> fallback = AbstractStream.fallbackOwner(cursor);
+                    current = fallback == null ? link.parent : fallback;
+                } else {
+                    return true;
+                }
+
+                if (current == checkpoint) {
+                    throw new IllegalStateException("Recursive cycle owner");
+                }
+                steps++;
+                if ((steps & (steps - 1)) == 0) {
+                    checkpoint = current;
+                }
+            }
+
+            return true;
+        }
+
+        // onClose appends a user action and snapshots the previous handlers.
+        // A user action changes neither the owner nor the sharing of its cursor.
+        private static Runnable ownerLink(final Deque<LocalRunnable> handlers) {
+            Runnable last = handlers.peekLast();
+            Runnable first = handlers.peekFirst();
+            // A single group also stores a parent link appended to two inherited handlers.
+            while ((last instanceof RunOnceHandler || last == first) && first instanceof CloseHandlerGroup inherited) {
+                final Runnable[] prior = inherited.handlers;
+                if (prior == null || prior.length == 0) {
+                    return null;
+                }
+                last = prior[prior.length - 1];
+                first = prior[0];
+            }
+            return last;
+        }
+    }
+
+    // A cycle or wrapper whose position may still be observed after a bounded prefix count.
+    interface RetainedCycleCursor {
+        void markRetained();
+    }
+
+    // Keep only the slice and its current position. The iterator can then release even
+    // a large backing array on its last read, without an enclosing stream reference.
+    static final class ArrayCycle<A> {
+        final int from;
+        final int to;
+        final int length;
+        A values;
+        int cursor;
+        long rounds;
+
+        ArrayCycle(final A values, final int from, final int to, final long rounds) {
+            this.values = values;
+            this.from = from;
+            this.to = to;
+            this.rounds = rounds;
+            length = to - from;
+            cursor = from;
+        }
+
+        int nextIndex() {
+            if (values == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final int index = cursor++;
+            if (cursor == to) {
+                if (--rounds == 0) {
+                    values = null;
+                } else {
+                    cursor = from;
+                }
+            }
+            return index;
+        }
+
+        long remaining() {
+            return boundedCycleSize(rounds, length, to - cursor);
+        }
+
+        BigInteger wideRemaining() {
+            return remaining() == Long.MAX_VALUE ? BigInteger.valueOf(rounds).multiply(BigInteger.valueOf(length)).subtract(BigInteger.valueOf(cursor - from))
+                    : null;
+        }
+
+        void advance(final long n) {
+            if (n <= 0 || values == null) {
+                return;
+            }
+
+            final int tail = to - cursor;
+            if (n < tail) {
+                cursor += (int) n;
+                return;
+            }
+
+            final long rest = n - tail;
+            final long full = rest / length;
+            if (full >= rounds - 1) {
+                clear();
+            } else {
+                rounds -= full + 1;
+                cursor = from + (int) (rest % length);
+            }
+        }
+
+        void advanceWide(final BigInteger count) {
+            if (count.bitLength() < Long.SIZE) {
+                advance(count.longValue());
+            } else if (values != null) {
+                // A single stride can span more than Long.MAX_VALUE elements of a repeated slice.
+                final BigInteger[] position = count.add(BigInteger.valueOf(cursor - from)).divideAndRemainder(BigInteger.valueOf(length));
+                if (position[0].compareTo(BigInteger.valueOf(rounds)) >= 0) {
+                    clear();
+                } else {
+                    rounds -= position[0].longValue();
+                    cursor = from + position[1].intValue();
+                }
+            }
+        }
+
+        long count(final long skipped, final long cap, final boolean prefix) {
+            advance(skipped);
+            if (prefix) {
+                final long taken = Math.min(cap, remaining());
+                advance(taken);
+                return taken;
+            }
+
+            if (values == null) {
+                return 0;
+            }
+
+            // An overflowing exact count leaves the uncounted suffix available for a retry.
+            final long total = cap == Long.MAX_VALUE ? Math.addExact(to - cursor, Math.multiplyExact(rounds - 1, (long) length)) : Math.min(cap, remaining());
+            clear();
+            return total;
+        }
+
+        int arraySize() {
+            return values == null ? 0 : checkedCycleArraySize(to - cursor, rounds - 1, length);
+        }
+
+        void copyTo(final Object result, final int size) {
+            copyCycle(values, from, cursor, to, result, size);
+            clear();
+        }
+
+        void clear() {
+            values = null;
+            rounds = 0;
+            cursor = to;
+        }
+    }
+
+    // Both object and primitive cycles have the same partial first round. Only an
+    // object-array destination supplied by the caller can alias the source.
+    static void copyCycle(final Object source, final int from, final int cursor, final int to, final Object dest, final int total) {
+        final int tail = to - cursor;
+        final int prefix = cursor - from;
+        final Object head = dest == source && prefix > 0 && tail < total ? Arrays.copyOfRange((Object[]) source, from, cursor) : source;
+        System.arraycopy(source, cursor, dest, 0, tail);
+
+        if (tail == total) {
+            return;
+        }
+
+        if (prefix > 0) {
+            System.arraycopy(head, head == source ? from : 0, dest, tail, prefix);
+        }
+
+        // The first period now starts at the current cursor. Double it in place, truncating the last copy.
+        for (int copied = to - from; copied < total;) {
+            final int chunk = Math.min(copied, total - copied);
+            System.arraycopy(dest, 0, dest, copied, chunk);
+            copied += chunk;
+        }
+    }
+
+    // Inspect selected links without opening suppliers. A pending skip or limit
+    // owns its size, but a split also needs to know whether its input walks.
+    static Iterator<?> primitiveSource(Iterator<?> input, final boolean traversal) {
+        Iterator<?> checkpoint = input;
+        long steps = 0;
+        while (input instanceof SelectedInput link) {
+            if (input instanceof BoundCursor bound) {
+                if (!traversal && (!(bound instanceof SkipCursor) || bound.pending() != 0)) {
+                    break;
+                }
+            } else if (input instanceof ObjIteratorEx<?>
+                    || !(input instanceof ObjIteratorEx.Widening || input instanceof LazyCursor || input instanceof EmptyActionCursor<?>)) {
+                break;
+            }
+            final Iterator<?> selected = link.selectedInput();
+            if (traversal && selected == null && input instanceof LazyCursor) {
+                break;
+            }
+            input = selected;
+            if (input == checkpoint) {
+                throw new IllegalStateException("Recursive cycle input");
+            }
+            steps++;
+            if ((steps & (steps - 1)) == 0) {
+                checkpoint = input;
+            }
+        }
+        return input;
+    }
+
+    // Even a bounded step can skip more than Long.MAX_VALUE source values in one call.
+    interface UnboundedCycle extends AbstractStream.WidePosition {
+        @Override
+        default BigInteger wideSize() {
+            return null;
+        }
+    }
+
+    // Typed calls stay on the hot path. The seven primitive iterators share the arithmetic
+    // for positioning wide periods and polling an interruptible source during a long gap.
+    interface PrimitiveStep extends AbstractStream.WidePosition {
+        IteratorEx<?> selectedInput(boolean probed);
+
+        default IteratorEx<?> selectedInput() {
+            return selectedInput(false);
+        }
+
+        // Widening changes the value, never the position. A pending skip or an
+        // unresolved source must still be selected by the ordinary first read.
+        static boolean canInspect(final IteratorEx<?> input) {
+            final Iterator<?> source = input instanceof ObjIteratorEx.Widening ? primitiveSource(input, false) : input;
+            return source instanceof DirectSelection || source instanceof PrimitiveStep || source instanceof PartialCycle || source instanceof UnboundedCycle
+                    || source instanceof PrimitiveOrder
+                    || (source instanceof BoundCursor || source instanceof LazyCursor || source instanceof EmptyActionCursor<?>)
+                            && primitivePeriod(input, false) != null;
+        }
+
+        long stride();
+
+        long gap();
+
+        void gap(long value);
+
+        void reading(boolean active);
+
+        // Poll between batches to stop an endless walk after close. Keep the source's original
+        // 1024-element capability checks, but grow the batches for fast resumable cursors.
+        default boolean skipLongGap(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner, final long[] left, final boolean resumable) {
+            if (gap() < 0) {
+                return false;
+            }
+
+            if (!resumable) {
+                return true;
+            }
+
+            final IteratorEx<?> input = selectedInput();
+            long part = SCAN_CLOSED_CHECK_INTERVAL;
+            long parts = 0;
+            long next = gap() & (SCAN_CLOSED_CHECK_INTERVAL - 1);
+
+            if (next == 0) {
+                next = part;
+            }
+
+            while (gap() > next && !ObjIteratorEx.supportsFailureAtomicAdvance(input)) {
+                final long rest = gap() - next;
+
+                try {
+                    ObjIteratorEx.forwardResumableAdvance(input, next, left);
+                } catch (final Throwable failure) {
+                    gap(rest + left[0]);
+                    throw failure;
+                }
+
+                gap(rest);
+
+                if (left[0] == ObjIteratorEx.END_OF_SOURCE || owner.isClosed() || !input.hasNext()) {
+                    gap(ObjIteratorEx.END_OF_SOURCE);
+                    return false;
+                }
+
+                if ((++parts & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && part <= Long.MAX_VALUE / 2) {
+                    part <<= 1;
+                }
+
+                next = part;
+            }
+
+            return true;
+        }
+
+        private long available(final boolean draining) {
+            final IteratorEx<?> input = selectedInput();
+
+            // A partially opened first period can expose its exact remaining size
+            // before the cache is complete. A full count can drain it without replay.
+            if (input == null || (!(input instanceof PrimitiveStep) && !(draining && input instanceof PartialCycle)
+                    && !ObjIteratorEx.supportsFailureAtomicAdvance(input))) {
+                return -1;
+            }
+
+            final long size = ObjIteratorEx.wrappedSize(input);
+            return size == UNBOUNDED_SIZE && primitiveWidePosition(input) == null ? -1 : size;
+        }
+
+        private long outputs(final long size) {
+            return size <= gap() ? 0 : (size - gap() - 1) / stride() + 1;
+        }
+
+        // An exact size is needed only when the input's long-sized hint saturated.
+        private BigInteger exactSize(final boolean draining) {
+            final IteratorEx<?> input = selectedInput();
+
+            if (input instanceof PrimitiveStep previous) {
+                return previous.wideSize();
+            }
+
+            if (draining && input instanceof PartialCycle cycle) {
+                return cycle.wideRemainingForCount();
+            }
+
+            return primitiveSeekableSize(input);
+        }
+
+        private BigInteger outputs(final BigInteger size) {
+            return size == null ? null : InternalUtil.countSlidingWindows(size.subtract(BigInteger.valueOf(gap())), stride(), stride());
+        }
+
+        // A copy needs the output size, but it still reads every value. Unlike
+        // a seek it can use a known first period that is not yet replayable.
+        default long copySizeAfterProbe() {
+            reading(true);
+            try {
+                final IteratorEx<?> input = selectedInput(true);
+                final long size = primitiveCopySize(input);
+                if (size < 0) {
+                    return size;
+                }
+
+                if (size < Long.MAX_VALUE) {
+                    return outputs(size);
+                }
+
+                // A saturated count can hide multiple full long-sized periods.
+                // Even an oversized inner step can feed a second step that
+                // fits. A lower bound suffices only when no exact hint exists.
+                final BigInteger total = outputs(primitiveSeekableSize(input));
+                return total == null ? outputs(size) : total.bitLength() < Long.SIZE ? total.longValue() : Long.MAX_VALUE;
+            } finally {
+                reading(false);
+            }
+        }
+
+        default long selectedSize() {
+            if (gap() < 0) {
+                return 0;
+            }
+
+            reading(true);
+
+            try {
+                final long size = available(false);
+
+                if (size < Long.MAX_VALUE) {
+                    return size < 0 ? size : outputs(size);
+                }
+
+                final BigInteger total = outputs(exactSize(false));
+                return total == null ? -1 : total.bitLength() < Long.SIZE ? total.longValue() : Long.MAX_VALUE;
+            } finally {
+                reading(false);
+            }
+        }
+
+        @Override
+        default BigInteger wideSize() {
+            if (gap() < 0) {
+                return BigInteger.ZERO;
+            }
+
+            reading(true);
+
+            try {
+                if (selectedInput() instanceof PrimitiveStep previous) {
+                    return outputs(previous.wideSize());
+                }
+
+                final long size = available(false);
+                return size == Long.MAX_VALUE ? outputs(exactSize(false)) : size < 0 ? null : BigInteger.valueOf(outputs(size));
+            } finally {
+                reading(false);
+            }
+        }
+
+        @Override
+        default void advanceWide(final BigInteger count) {
+            if (count.signum() > 0 && gap() >= 0) {
+                reading(true);
+
+                try {
+                    advanceSelected(count);
+                } finally {
+                    reading(false);
+                }
+            }
+        }
+
+        private BigInteger distance(final BigInteger count) {
+            return count.subtract(BigInteger.ONE).multiply(BigInteger.valueOf(stride())).add(BigInteger.valueOf(gap() + 1));
+        }
+
+        private void advanceSelected(final BigInteger count) {
+            advancePrimitivePosition(selectedInput(), distance(count));
+            gap(stride() - 1);
+        }
+
+        // The selected prefix can span more than two long-sized chunks. Pass its exact
+        // distance down to a previous step or to the cycle's ordinary window machinery.
+        private boolean advanceFresh(final BigInteger selections) {
+            final IteratorEx<?> input = selectedInput();
+            final BigInteger distance = distance(selections);
+            final long length = distance.min(BigInteger.valueOf(Long.MAX_VALUE)).longValue();
+            final BigInteger leading = distance.subtract(BigInteger.valueOf(length));
+
+            if (leading.bitLength() < Long.SIZE) {
+                return ObjIteratorEx.tryCountCycle(input, leading.longValue(), length, true) >= 0;
+            }
+
+            final Iterator<?> source = primitiveSource(input, false);
+            if (source instanceof PrimitiveStep previous) {
+                previous.reading(true);
+
+                try {
+                    if (!previous.advanceFresh(distance)) {
+                        return false;
+                    }
+                    previous.gap(previous.stride() - 1);
+                    return true;
+                } finally {
+                    previous.reading(false);
+                }
+            }
+
+            return source instanceof PartialCycle cycle && cycle.tryCountCycleRemainder(0, 0, distance, new CycleWindow(null)) >= 0;
+        }
+
+        // A known first period can be counted without caching, even when it is wrapped
+        // in a limit or widening stage. It cannot necessarily be sought during iteration.
+        private BigInteger freshInputSize() {
+            final Iterator<?> source = primitiveSource(selectedInput(), false);
+            if (source instanceof PrimitiveStep previous) {
+                return previous.freshOutputSize();
+            }
+
+            return source instanceof PartialCycle cycle ? cycle.freshSizeForCount() : null;
+        }
+
+        default BigInteger freshOutputSize() {
+            reading(true);
+
+            try {
+                return outputs(freshInputSize());
+            } finally {
+                reading(false);
+            }
+        }
+
+        default <I extends IteratorEx<?>> long countSteps(final I self, final Consumer<? super I> readNext) {
+            long total = 0;
+            int batch = 1;
+            while (true) {
+                final long result = consume(0, Long.MAX_VALUE, false, total);
+                if (result >= 0) {
+                    return result;
+                }
+
+                for (int i = 0; i < batch; i++) {
+                    if (!self.hasNext()) {
+                        return total;
+                    }
+
+                    // A first probe can open a reordered period. Recheck its exact count
+                    // before consuming a selection so overflow leaves the cursor intact.
+                    if (total == 0 && selectedInput() != null) {
+                        final long activated = consume(0, Long.MAX_VALUE, false, 0);
+                        if (activated >= 0) {
+                            return activated;
+                        }
+                    }
+                    readNext.accept(self);
+                    total = Math.incrementExact(total);
+                }
+                batch = Math.min(SCAN_CLOSED_CHECK_INTERVAL, batch * 2);
+            }
+        }
+
+        default long countSelections(final long skipped, final long cap, final boolean prefix) {
+            final long result = consume(skipped, cap, prefix, 0);
+
+            if (result >= 0 || selectedInput() == null) {
+                return result;
+            }
+
+            reading(true);
+
+            try {
+                return consumeWide(freshInputSize(), skipped, cap, prefix, 0, true);
+            } finally {
+                reading(false);
+            }
+        }
+
+        // A prefix stops immediately after its last selected value, leaving the next gap unpaid.
+        // A full drain also consumes the partial gap after the final selection, even on nested steps.
+        default long consume(final long skipped, final long cap, final boolean prefix, final long counted) {
+            if (gap() < 0 || (prefix && skipped == 0 && cap == 0)) {
+                return counted;
+            }
+
+            reading(true);
+
+            try {
+                final IteratorEx<?> input = selectedInput();
+                final long size = available(!prefix);
+
+                if (size == -1 || (size == UNBOUNDED_SIZE && !prefix)) {
+                    return -1;
+                }
+
+                final long total = outputs(size == UNBOUNDED_SIZE ? Long.MAX_VALUE : size);
+
+                if (prefix && skipped <= total && cap <= total - skipped) {
+                    // The product fits because the requested last index is inside the long-sized prefix.
+                    input.advance(gap() + (skipped + cap - 1) * stride() + 1);
+                    gap(stride() - 1);
+                    return cap;
+                }
+
+                if (size == UNBOUNDED_SIZE) {
+                    advanceSelected(BigInteger.valueOf(skipped).add(BigInteger.valueOf(cap)));
+                    return cap;
+                }
+
+                if (size == Long.MAX_VALUE) {
+                    return consumeWide(exactSize(!prefix), skipped, cap, prefix, counted, false);
+                }
+
+                final long result = Math.addExact(counted, total <= skipped ? 0 : Math.min(cap, total - skipped));
+
+                if (ObjIteratorEx.tryCountCycle(input, 0, 0) < 0) {
+                    input.advance(size);
+                }
+
+                gap(ObjIteratorEx.END_OF_SOURCE);
+                return result;
+            } finally {
+                reading(false);
+            }
+        }
+
+        private long consumeWide(final BigInteger size, final long skipped, final long cap, final boolean prefix, final long counted, final boolean fresh) {
+            final IteratorEx<?> input = selectedInput();
+
+            if (size == null) {
+                return -1;
+            }
+
+            final BigInteger total = outputs(size);
+            final BigInteger offset = BigInteger.valueOf(skipped);
+            final BigInteger bound = BigInteger.valueOf(cap);
+
+            if (prefix) {
+                final BigInteger end = offset.add(bound);
+                if (end.compareTo(total) <= 0) {
+                    if (fresh) {
+                        if (!advanceFresh(end)) {
+                            return -1;
+                        }
+                        gap(stride() - 1);
+                    } else {
+                        advanceSelected(end);
+                    }
+                    return cap;
+                }
+            }
+
+            // Validate before moving the cursor. Even when the physical size overflows, the
+            // number of selected values left after a skip may still fit exactly in a long.
+            final BigInteger suffix = total.subtract(offset).max(BigInteger.ZERO);
+            final long result = Math.addExact(counted, (prefix || cap < Long.MAX_VALUE ? suffix.min(bound) : suffix).longValueExact());
+
+            if (ObjIteratorEx.tryCountCycle(input, 0, 0) < 0) {
+                if (fresh) {
+                    return -1;
+                }
+                advancePrimitivePosition(input, size);
+            }
+
+            gap(ObjIteratorEx.END_OF_SOURCE);
+            return result;
+        }
+    }
+
+    private static void advancePrimitivePosition(final IteratorEx<?> input, final BigInteger distance) {
+        if (distance.bitLength() < Long.SIZE) {
+            input.advance(distance.longValue());
+        } else {
+            primitiveWidePosition(input).advanceWide(distance);
+        }
+    }
+
+    static AbstractStream.WidePosition primitiveWidePosition(final Iterator<?> input) {
+        return primitiveSource(input, false) instanceof AbstractStream.WidePosition position ? position : null;
+    }
+
+    static BigInteger primitiveWideCount(final Iterator<?> input) {
+        if (!(input instanceof IteratorEx<?>)) {
+            return null;
+        }
+
+        // A terminal count can resolve a pending skip or fallback. Only then
+        // does its input describe the same remaining elements as this view.
+        final long known = ObjIteratorEx.wrappedSize(input);
+        if (known >= 0 && known < Long.MAX_VALUE) {
+            return null;
+        }
+        final Iterator<?> source = primitiveSource(input, false);
+        if (source instanceof PartialCycle cycle) {
+            // A count may fill a retryable first period even when a seek would be unsafe.
+            return cycle.wideRemainingForCount();
+        }
+        return source instanceof AbstractStream.WidePosition position ? position.wideSize() : null;
+    }
+
+    static BigInteger primitiveSeekableSize(final IteratorEx<?> input) {
+        if (!ObjIteratorEx.supportsFailureAtomicAdvance(input)) {
+            return null;
+        }
+
+        final long known = ObjIteratorEx.wrappedSize(input);
+        if (known < Long.MAX_VALUE) {
+            return known < 0 ? null : BigInteger.valueOf(known);
+        }
+
+        final Iterator<?> selected = primitiveSource(input, false);
+        if (selected instanceof LimitCursor || selected instanceof RepeatedPrimitive<?>) {
+            return BigInteger.valueOf(known);
+        }
+        return selected instanceof AbstractStream.WidePosition position ? position.wideSize() : null;
+    }
+
+    // A boxed primitive cycle can apply a compound skip without building its replay cache.
+    interface PartialCycle extends AbstractStream.WidePosition {
+        BigInteger wideRemainingForCount();
+
+        default BigInteger freshSizeForCount() {
+            return null;
+        }
+
+        default boolean canCountFreshPeriod() {
+            return false;
+        }
+
+        @Override
+        default BigInteger wideSize() {
+            final IteratorEx<?> input = (IteratorEx<?>) this;
+            return ObjIteratorEx.wrappedSize(input) == Long.MAX_VALUE && ObjIteratorEx.supportsFailureAtomicAdvance(input) ? wideRemainingForCount() : null;
+        }
+
+        default long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip) {
+            return tryCountCycleRemainder(skipped, cap, wideSkip, null);
+        }
+
+        // Array cycles can already seek and replay without a cache. The ordinary
+        // terminal count remains responsible for an unrestricted traversal.
+        default long tryCountCycleRemainder(final long skipped, final long cap, final BigInteger wideSkip, final CycleWindow window) {
+            return window != null ? countCycleWindow((IteratorEx<?>) this, wideSkip == null ? BigInteger.valueOf(skipped) : wideSkip, cap) : -1;
+        }
+    }
+
+    // A primitive skip may wrap several more pending skips. A compact cycle can
+    // account for the entire prefix before testing whether the result fits in long.
+    static long tryCountWideCycle(IteratorEx<?> input, final long skipped, final long extra, final long cap, final CycleWindow window) {
+        BigInteger total = BigInteger.valueOf(skipped).add(BigInteger.valueOf(extra));
+        while (input instanceof SkipCursor skip) {
+            final long pending = skip.pending();
+            if (pending < 0) {
+                return -1;
+            }
+            total = total.add(BigInteger.valueOf(pending));
+            input = skip.input();
+        }
+
+        return input instanceof PartialCycle cycle && ObjIteratorEx.wrappedSize(input) >= 0 ? cycle.tryCountCycleRemainder(0, cap, total, window) : -1;
+    }
+
+    // A limit can leave the replay cursor visible. Move a representable period
+    // to the requested position in long-sized steps, even when the total exceeds long.
+    static long countCycleWindow(final IteratorEx<?> cycle, final BigInteger skipped, final long limit) {
+        advanceWindow(cycle, skipped);
+        final long count = Math.min(limit, ObjIteratorEx.wrappedSize(cycle));
+        if (count > 0) {
+            cycle.advance(count);
+        }
+        return count;
+    }
+
+    // The first bounded seek chooses array caching or arithmetic replay. Both finite
+    // and infinite cursors must open the period before applying a wider offset.
+    static BigInteger beginCycleAdvance(final IteratorEx<?> input, final BigInteger count, final boolean prepared) {
+        if (count.signum() <= 0) {
+            return BigInteger.ZERO;
+        }
+        if (count.bitLength() < Long.SIZE) {
+            input.advance(count.longValue());
+            return BigInteger.ZERO;
+        }
+        if (prepared) {
+            return count;
+        }
+        input.advance(Long.MAX_VALUE);
+        return count.subtract(BigInteger.valueOf(Long.MAX_VALUE));
+    }
+
+    static void advanceWindow(final IteratorEx<?> input, BigInteger amount) {
+        if (amount.bitLength() >= Long.SIZE && input instanceof PartialCycle cycle) {
+            cycle.advanceWide(amount);
+            return;
+        }
+
+        final BigInteger max = BigInteger.valueOf(Long.MAX_VALUE);
+        while (amount.bitLength() >= Long.SIZE) {
+            input.advance(Long.MAX_VALUE);
+            amount = amount.subtract(max);
+        }
+        if (amount.signum() > 0) {
+            input.advance(amount.longValue());
+        }
+    }
+
+    // The full period of a long range can exceed the saturated size hint.
+    static long countAfterLargeSkip(final IteratorEx<?> input, final long rounds, final int cached, final int cursor, final BigInteger skipped, final long cap,
+            final boolean limited) {
+        final SeriesOrder<?> order = seriesOrder(input);
+        if (order != null) {
+            order.load();
+        } else if (!(input instanceof DirectSelection)) {
+            // A limit or a widening adapter can hide an oversized period. The bounded
+            // count cannot replay it, but its source alias must stop at the exact position.
+            if (limited && cap == 0 && cached == 0 && cursor == 0 && skipped.bitLength() >= Long.SIZE && !(input instanceof ObjIteratorEx<?>)) {
+                final BigInteger length = knownPeriodSize(input);
+                if (length != null && length.compareTo(BigInteger.valueOf(Integer.MAX_VALUE - 8L)) > 0) {
+                    advancePrimitivePosition(input, skipped.min(length));
+                    return 0;
+                }
+            }
+
+            return -1;
+        }
+
+        final BigInteger unread = directSize(input);
+        final BigInteger total = unread.add(BigInteger.valueOf(cached))
+                .multiply(BigInteger.valueOf(rounds))
+                .subtract(BigInteger.valueOf(cursor))
+                .subtract(skipped)
+                .max(BigInteger.ZERO);
+        final long result = cap == Long.MAX_VALUE && !limited ? total.longValueExact() : total.min(BigInteger.valueOf(cap)).longValueExact();
+
+        // A finite built-in range or repetition needs at most three advances. Check the
+        // result before moving so overflow leaves the original source position intact.
+        if (limited) {
+            // An unrepresentable period cannot be cached. Leave the original source
+            // positioned exactly after the requested window, including any buffered rows.
+            advanceWindow(input, skipped.add(BigInteger.valueOf(result - (cached - cursor))).min(unread));
+        } else {
+            while (input.hasNext()) {
+                input.advance(Long.MAX_VALUE);
+            }
+        }
+        return result;
+    }
+
+    // Only an exact remaining size and an all-or-nothing advance allow a retryable count to
+    // bypass the replay cache. A limit may leave a suffix to replay, so it uses the normal cursor.
+    static long tryCountFirstRound(final IteratorEx<?> input, final long rounds, final int cached, final int cursor, final long skipped, final long cap,
+            final BigInteger wideSkip, final CycleWindow window) {
+        if (wideSkip != null) {
+            return countAfterLargeSkip(input, rounds, cached, cursor, wideSkip, cap, window != null);
+        }
+        if (!ObjIteratorEx.supportsFailureAtomicAdvance(input)) {
+            return -1;
+        }
+
+        final long remaining = ObjIteratorEx.wrappedSize(input);
+        if (remaining < 0) {
+            return -1;
+        }
+
+        if (remaining == Long.MAX_VALUE && (skipped != 0 || cap != Long.MAX_VALUE)) {
+            // Only a terminal count has a prefix or cap here. A long range can contain
+            // more than Long.MAX_VALUE elements. Drain the actual input, even for a capped result.
+            if (cap < Long.MAX_VALUE) {
+                ObjIteratorEx.of(input).countForTerminal(0, cap);
+                return cap;
+            }
+
+            // Validate against the saturated lower bound before draining input so a cycle overflow
+            // stays failure-atomic and leaves the first round intact for retry.
+            InternalUtil.countPartialCycle(rounds, remaining, cached, cursor, skipped, cap);
+            return InternalUtil.countPartialCycle(rounds, input.count(), cached, cursor, skipped, cap);
+        }
+
+        // Compute before advancing. A size overflow leaves the first round available for retry.
+        final long total = InternalUtil.countPartialCycle(rounds, remaining, cached, cursor, skipped, cap);
+        if (primitiveSource(input, true) instanceof PrimitiveStep) {
+            // An exact prefix advance stops after the final selection. A complete
+            // count must also consume the partial gap up to the next source probe.
+            input.count();
+        } else if (remaining > 0) {
+            input.advance(remaining);
+        }
+        return total;
+    }
+
+    // A raw iterator can be attached to another stream. Closing that stream cannot stop
+    // a walk owned by the original cycle. Delegate only when its period has a known size.
+    static boolean knownRetainedPeriod(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner) {
+        return knownPeriod(owner.boundInput());
+    }
+
+    private static boolean knownPeriod(final IteratorEx<?> source) {
+        final Iterator<?> input = primitiveSource(source, true);
+        return input != null && !(input instanceof LazyCursor) && ObjIteratorEx.wrappedSize(input) >= 0;
+    }
+
+    private static BigInteger knownPeriodSize(final IteratorEx<?> input) {
+        if (!knownPeriod(input)) {
+            return null;
+        }
+
+        final long size = ObjIteratorEx.wrappedSize(input);
+        return size == Long.MAX_VALUE ? primitiveSeekableSize(input) : size < 0 ? null : BigInteger.valueOf(size);
+    }
+
+    static BigInteger freshCycleSize(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner, final long rounds) {
+        final BigInteger period = knownPeriodSize(owner.boundInput());
+        return period == null ? null : period.multiply(BigInteger.valueOf(rounds));
+    }
+
+    // Before a mapFirst callback, skipLast must be able to recognize a built-in series
+    // without asking a lazy source to open, walk or buffer its first round.
+    static long knownCycleSize(final IteratorEx<?> input, final long rounds, final int cached, final int cursor) {
+        if (!hasDirectPositions(input)) {
+            return -1;
+        }
+
+        final long remaining = ObjIteratorEx.wrappedSize(input);
+        if (remaining < 0) {
+            return -1;
+        }
+        if (remaining > Long.MAX_VALUE - cached) {
+            return Long.MAX_VALUE;
+        }
+
+        final long length = remaining + cached;
+        if (length == 0) {
+            return 0;
+        }
+
+        final long tail = length - cursor;
+        return rounds - 1 > (Long.MAX_VALUE - tail) / length ? Long.MAX_VALUE : (rounds - 1) * length + tail;
+    }
+
+    static void checkFirstRoundSize(final long rounds, final int cached, final int cursor, final long remaining) {
+        if (remaining >= 0 || remaining == UNBOUNDED_SIZE) {
+            // A failed bulk read can leave cached elements ahead of the cursor. Only
+            // delivered elements are absent from the first round, and later rounds are whole.
+            final long length = remaining == UNBOUNDED_SIZE || remaining > Long.MAX_VALUE - cached ? Long.MAX_VALUE : cached + remaining;
+            checkedCycleArraySize(length - cursor, rounds - 1, length);
+        }
+    }
+
+    static int checkedCycleArraySize(final int tail, final long fullRounds, final long roundLength) {
+        return checkedCycleArraySize((long) tail, fullRounds, roundLength);
+    }
+
+    private static int checkedCycleArraySize(final long tail, final long fullRounds, final long roundLength) {
+        final long total;
+        try {
+            total = Math.addExact(tail, Math.multiplyExact(fullRounds, roundLength));
+        } catch (final ArithmeticException e) {
+            throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: the element count exceeds Long.MAX_VALUE", e);
+        }
+
+        return checkedArraySize(total);
+    }
+
+    /**
+     * Reuses the caller's array when it fits and otherwise allocates the same runtime array type.
+     * Callers validate the array before consuming any input. Assigning the result to an {@code Object[]}
+     * for writes preserves the JVM's component type check, including for a narrower destination.
+     *
+     * @param <A> the declared component type
+     * @param target the caller's non-null array
+     * @param size the number of slots required
+     * @return the original array or a new array with exactly {@code size} slots
+     */
+    static <A> A[] arrayTarget(final A[] target, final int size) {
+        return target.length >= size ? target : N.newArray(target.getClass().getComponentType(), size);
+    }
+
+    /**
+     * Writes the single trailing null required by {@code ObjIteratorEx.toArray(A[])} implementations in this package.
+     * Stream generator terminals leave the entire unused tail untouched.
+     *
+     * @param <A> the destination component type
+     * @param a the array containing the copied elements
+     * @param length the number of elements copied
+     * @return the same array
+     */
+    static <A> A[] nullTerminate(final A[] a, final int length) {
+        if (a.length > length) {
+            a[length] = null;
+        }
+
+        return a;
+    }
+
+    static int checkedArraySize(final long total) {
+        if (total > Integer.MAX_VALUE - 8) {
+            throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
+        }
+
+        return (int) total;
+    }
+
+    // Only a bounded count can saturate. Unbounded count() still reports overflow. Compute the
+    // full-round contribution separately so a partial first round can make an otherwise huge count fit.
+    static long boundedCycleSize(final long roundsLeft, final int length, final int currentRemaining) {
+        if (roundsLeft <= 0 || length == 0) {
+            return 0;
+        }
+
+        final long fullRounds = roundsLeft - 1;
+        return fullRounds > (Long.MAX_VALUE - currentRemaining) / length ? Long.MAX_VALUE : fullRounds * length + currentRemaining;
     }
 
     static int toInt(final long max) {
@@ -3623,47 +8143,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static RuntimeException toRuntimeException(final Throwable e, final boolean throwIfItIsError) {
-        // Collect suppressed exceptions attached to any ExecutionException / InvocationTargetException /
-        // UndeclaredThrowableException wrapper before ExceptionUtil unwraps and discards it.
-        List<Throwable> wrapperSuppressed = null;
-        Throwable cursor = e;
-
-        // 100 = ExceptionUtil's unwrap limit (MAX_DEPTH_FOR_LOOP_CAUSE): stopping earlier (64, review 2026-11-26) lost the
-        // suppressed exceptions of the wrappers ExceptionUtil still unwraps and discards.
-        for (int depth = 0; depth < 100 && (cursor instanceof ExecutionException || cursor instanceof java.lang.reflect.InvocationTargetException
-                || cursor instanceof java.lang.reflect.UndeclaredThrowableException) && cursor.getCause() != null; depth++) {
-            final Throwable[] suppressed = cursor.getSuppressed();
-
-            if (suppressed.length > 0) {
-                if (wrapperSuppressed == null) {
-                    wrapperSuppressed = new ArrayList<>(suppressed.length);
-                }
-
-                Collections.addAll(wrapperSuppressed, suppressed);
-            }
-
-            cursor = cursor.getCause();
-        }
-
-        try {
-            final RuntimeException runtimeException = ExceptionUtil.toRuntimeException(e, true, throwIfItIsError);
-
-            if (wrapperSuppressed != null) {
-                for (final Throwable suppressed : wrapperSuppressed) {
-                    addSuppressedIfAbsent(runtimeException, suppressed);
-                }
-            }
-
-            return runtimeException;
-        } catch (final Error error) {
-            if (wrapperSuppressed != null) {
-                for (final Throwable suppressed : wrapperSuppressed) {
-                    addSuppressedIfAbsent(error, suppressed);
-                }
-            }
-
-            throw error;
-        }
+        return InternalUtil.toRuntimeExceptionWithSuppressed(e, throwIfItIsError);
     }
 
     /**
@@ -3729,15 +8209,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
     }
 
-    /** Returns the original non-null key, including array references, or the stream's shared sentinel for {@code null}. */
-    static Object hashKey(final Object obj) {
-        return obj == null ? NONE : obj;
-    }
-
-    static <T> T[] toArray(final Collection<T> c) {
-        // Always a fresh copy. The former reflective ArrayList fast path returned the elementData array of the list
-        // itself whenever it was exactly full, so callers could alias (and corrupt) the storage of the list.
-        return c.toArray((T[]) new Object[c.size()]);
+    static Object[] toArray(final Collection<?> c) {
+        // The copy has the actual size even if the collection shrinks. Its component type
+        // is Object. Promising T[] would cause the caller to cast it to e.g. String[].
+        return c.toArray();
     }
 
     static <T> List<T> subList(final List<T> list, final int fromIndex, final int toIndex) {
@@ -3748,8 +8223,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         if (N.isEmpty(a)) {
             return N.emptyList();
         }
-
-        // return N.toList(N.copyOfRange(a, fromIndex, toIndex));
 
         return N.slice(a, fromIndex, toIndex);
     }
@@ -3779,7 +8252,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * Submits {@code futureTask} to the shared default pool under a reservation the caller has already taken in
      * {@code ACTIVE_THREAD_NUM}, and returns its {@code ContinuableFuture}, whose continuations run on the default pool
      * (as in r156). The future is bound to the default pool directly (review 2026-11-27): {@code ContinuableFuture.wrap}
-     * would take the lock of the library-wide {@code N.ASYNC_EXECUTOR} for every submission, create that pool and its
+     * would take the lock of the default async executor for every submission, create that pool and its
      * shutdown hook on first use, and fail once it has been shut down. A failed submission releases the reservation.
      */
     private static <R> ContinuableFuture<R> submitReservedFutureTask(final FutureTask<? extends R> futureTask) {
@@ -3956,7 +8429,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      */
     protected static <R> AsyncExecutor execute(AsyncExecutor asyncExecutorToUse, final int maxThreadNum, final int taskIndex,
             final List<ContinuableFuture<R>> futureList, final Callable<? extends R> command) {
-        // if (executorNumForVirtualThread == 0 || isVirtualThreadSupported == false) {
         if (asyncExecutorToUse == null) {
             asyncExecutorToUse = DEFAULT_ASYNC_EXECUTOR;
         }
@@ -4016,7 +8488,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     /**
      * Submits a worker while recording submission or execution failures in the shared error holder.
-     * No worker is submitted if a failure has already been recorded.
+     * A failure visible before submission or at worker startup prevents the command from running.
      *
      * @param asyncExecutorToUse the current executor; {@code null} selects the shared executor when possible
      * @param maxThreadNum the maximum number of workers planned for the operation
@@ -4035,7 +8507,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * Submits a callable worker while recording submission or execution failures in the shared
      * error holder. A worker that fails completes with a {@code null} result; the operation's
      * completion helper must inspect the error holder before using collected results.
-     * No worker is submitted if a failure has already been recorded.
+     * A failure visible before submission or at worker startup prevents the command from running.
      *
      * @param <R> the worker result type
      * @param asyncExecutorToUse the current executor; {@code null} selects the shared executor when possible
@@ -4052,17 +8524,83 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return asyncExecutorToUse;
         }
 
+        TerminalWorker<R> worker = null;
         try {
+            if (futureList != null && asyncExecutorToUse != null && asyncExecutorToUse != DEFAULT_ASYNC_EXECUTOR) {
+                worker = new TerminalWorker<>(command, eHolder);
+                return execute(asyncExecutorToUse, maxThreadNum, taskIndex, futureList, worker);
+            }
+
             return execute(asyncExecutorToUse, maxThreadNum, taskIndex, futureList, () -> callWithErrorCapture(command, eHolder));
         } catch (final Throwable e) { // NOSONAR: any failure to SUBMIT must go through eHolder, not escape
-            // Let accepted workers stop and the terminal completion helper close the stream before rethrowing.
-            // An Error still reaches the caller as itself - throwException() rethrows Error unwrapped.
+            // Signal the failure before waiting so an active worker can stop after its current element.
             setError(eHolder, e);
+            if (worker != null) {
+                worker.reject(e);
+            }
             return asyncExecutorToUse;
         }
     }
 
+    // A custom executor can dispatch a task and then throw. No future reaches the terminal's
+    // completion loop in that case. Wait for a running callback before closing its input, and
+    // detach a task retained by an executor that rejected it before it could start.
+    private static final class TerminalWorker<R> implements Callable<R> {
+        private Callable<? extends R> command;
+        private Holder<Throwable> errors;
+        private volatile boolean running;
+        private volatile boolean rejected;
+
+        TerminalWorker(final Callable<? extends R> command, final Holder<Throwable> errors) {
+            this.command = command;
+            this.errors = errors;
+        }
+
+        @Override
+        public R call() {
+            // Publish before checking rejection. Either the submitter sees a running call and
+            // waits for it, or this thread sees the rejection and never reads the detached task.
+            running = true;
+            try {
+                return rejected ? null : callWithErrorCapture(command, errors);
+            } finally {
+                running = false;
+                if (rejected) {
+                    synchronized (this) {
+                        notifyAll();
+                    }
+                }
+            }
+        }
+
+        void reject(final Throwable failure) {
+            rejected = true;
+            Throwable interruption = null;
+            synchronized (this) {
+                while (running) {
+                    try {
+                        wait();
+                    } catch (final InterruptedException e) {
+                        interruption = mergeFailure(interruption, e);
+                    }
+                }
+            }
+            command = null;
+            errors = null;
+            if (interruption != null) {
+                Thread.currentThread().interrupt();
+                addSuppressedIfDistinct(failure, interruption);
+            }
+        }
+    }
+
     static <R> R callWithErrorCapture(final Callable<? extends R> command, final Holder<Throwable> eHolder) {
+        // A sibling may have failed while this task was queued. Even before its first traversal
+        // check, a worker can invoke a user-supplied container or map factory.
+        if (eHolder.value() != null) {
+            return null;
+        }
+
         try {
             return command.call();
         } catch (final Throwable e) { // NOSONAR
@@ -4077,72 +8615,37 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static void shutdownTempExecutor(final AsyncExecutor asyncExecutorToUse, final AsyncExecutor specifiedAsyncExecutor) {
-        if (asyncExecutorToUse == null || asyncExecutorToUse == DEFAULT_ASYNC_EXECUTOR || asyncExecutorToUse == specifiedAsyncExecutor) {
-            // continue;
-        } else {
-
+        if (asyncExecutorToUse != null && asyncExecutorToUse != DEFAULT_ASYNC_EXECUTOR && asyncExecutorToUse != specifiedAsyncExecutor) {
             asyncExecutorToUse.shutdown();
         }
     }
 
     /**
-     * Owns the sub-stream a parallel {@code flatMap} worker is currently draining, so that adopting a newly
-     * mapped stream and closing the one being held cannot interleave.
+     * Owns the single child supplied for {@code appendIfEmpty} or a deferred join tail.
+     * Closing and adoption decide under one lock who owns the child. Neither invokes a
+     * supplier or a close handler under that lock.
      *
-     * <p>Without it a worker sitting inside {@code mapper.apply(...)} - where the previous sub-stream has
-     * already been closed and the field cleared - stores its freshly opened sub-stream <i>after</i> the
-     * pipeline's close handler has run, and nothing ever closes it. The race window is as wide as the mapper
-     * call, so a mapper that opens a real resource leaks on almost every early close while a trivial one
-     * almost never does. The field cannot be plain either: workers write it and the closing thread reads it.
-     *
-     * <p>A worker done with the stream it holds closes it while still holding it, and lets go of it only then
-     * ({@link #close(boolean)}): a close of the pipeline that comes meanwhile waits for that close.
-     *
-     * <p>{@code iteratorEx()} and {@code close()} are deliberately left outside the monitor - holding it
-     * across foreign code would turn a close that never blocks into one that can.
-     *
-     * <p>Sequential {@code flatMap} iterators use {@link SequentialMappedStreamHolder} or
-     * {@link SequentialFlatMapObjIterator} to avoid two monitor operations per mapped child.
-     * One-shot suppliers ({@code appendIfEmpty}, {@code deferTail}) use this holder.
+     * <p>Each {@code flatMap} producer may instead own many children in succession. It uses
+     * {@link SequentialMappedStreamHolder} or {@link SequentialFlatMapObjIterator} to let a
+     * concurrent pipeline close join the close of an exhausted child.</p>
      */
     static final class MappedStreamHolder {
-        // volatile (deep review 2026-11-30, round 17): the owning worker reads and clears it outside the monitor in
-        // close(false); adopt and detach write it under the monitor, together with closed.
-        private volatile BaseStream<?, ?, ?, ?, ?, ?, ?, ?> current;
-        private volatile boolean closed;
-
-        boolean isClosed() {
-            return closed;
-        }
+        private BaseStream<?, ?, ?, ?, ?, ?, ?, ?> current;
+        private boolean closed;
 
         /**
-         * Takes ownership of {@code mapped}.
+         * A buffered reader may finish evaluating its supplier after a short-circuiting
+         * consumer has closed the pipeline. The reader then closes its own late child.
          *
-         * @return {@code false} if this holder is already closed, in which case {@code mapped} belongs to the
-         *         caller, who must close it and stop iterating
-         */
-        synchronized boolean adopt(final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped) {
-            if (closed) {
-                return false;
-            }
-
-            current = mapped;
-            return true;
-        }
-
-        /**
-         * Takes ownership of {@code mapped}, or closes it when this holder is already closed.
-         *
-         * <p>A buffered reader may finish a lazily evaluated supplier ({@code appendIfEmpty}, {@code deferTail})
-         * after a short-circuiting consumer has closed its pipeline. That late result never acquired an owner, so
-         * the thread that produced it closes it here, outside the monitor.
-         *
-         * @param mapped the lazily created stream, may be {@code null}
-         * @return {@code true} if {@code mapped} is now owned; {@code false} if it arrived after closing and was closed
+         * @param mapped the supplied stream, possibly {@code null}
+         * @return whether the pipeline accepted ownership
          */
         boolean adoptOrClose(final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped) {
-            if (adopt(mapped)) {
-                return true;
+            synchronized (this) {
+                if (!closed) {
+                    current = mapped;
+                    return true;
+                }
             }
 
             if (mapped != null) {
@@ -4152,76 +8655,647 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return false;
         }
 
-        /**
-         * Closes the held stream, if any, and rejects every later adoption. The stream's close handlers run
-         * outside the monitor, as on the parallel flatMap paths.
-         */
+        // The pipeline close stack takes an accepted fallback directly, keeping
+        // a late supplier responsible for closing a child it could no longer publish.
+        private synchronized BaseStream<?, ?, ?, ?, ?, ?, ?, ?> takeForClose() {
+            closed = true;
+            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = current;
+            current = null;
+            return mapped;
+        }
+
+        /** Closes the held stream, if any, and rejects later adoption. */
         @SuppressWarnings("resource")
         void close() {
-            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = detach();
+            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = takeForClose();
 
             if (mapped != null) {
                 mapped.close();
             }
         }
+    }
 
-        /**
-         * Closes the held stream, if any: for good when {@code noMoreAdoptions} is {@code true} (as {@link #close()}:
-         * the iterator that owns this holder is being closed, on whichever thread closes the pipeline), otherwise for
-         * the owning worker, which is done with the stream it holds (drained, or its iteration failed) and may adopt
-         * the next one.
-         *
-         * <p>Deep review 2026-11-30 (round 17): the worker closes the stream while it still holds it, and lets go of it
-         * only then. A close of the pipeline from another thread that comes meanwhile therefore still finds the stream
-         * and closes it too, and {@code StreamBase.close()} makes that second close wait until the worker's has run the
-         * stream's handlers (once): the pipeline's close returns after them, and runs the upstream onClose handlers after
-         * them (child first). The worker used to let go first (r169): the pipeline's close then found nothing to close,
-         * ran the upstream handlers and returned while the mapped stream's handlers were still running on the worker.
-         *
-         * @param noMoreAdoptions {@code true} when the owning iterator is being closed for good
-         */
-        @SuppressWarnings("resource")
-        void close(final boolean noMoreAdoptions) {
-            if (noMoreAdoptions) {
-                close();
+    // A lazy stage can select a previous stage, directly or through wrappers.
+    // Inspect only links that are already known. Never run a supplier, move a
+    // cursor or speculate about a later input of a concatenation here.
+    interface SelectedInput {
+        Iterator<?> selectedInput();
+
+        static boolean circular(final Iterator<?> owner, Iterator<?> current) {
+            Iterator<?> checkpoint = current;
+            long steps = 0;
+            while (current instanceof SelectedInput link) {
+                if (current == owner) {
+                    return true;
+                }
+                current = link.selectedInput();
+                // A candidate might already contain a cycle that does not include owner.
+                if (current == checkpoint) {
+                    return true;
+                }
+                steps++;
+                if ((steps & (steps - 1)) == 0) {
+                    checkpoint = current;
+                }
+            }
+            return false;
+        }
+    }
+
+    interface LazyCursor extends SelectedInput {
+        // A stop invalidates the source used by an enclosing appendIfEmpty probe.
+        // Only revisit resolved links if a lazy stage stopped since the last probe.
+        // A stop on an unrelated stream causes at most one extra check.
+        AtomicLong STOPS = new AtomicLong();
+
+        Iterator<?> openForRead(boolean next);
+
+        static Iterator<?> unwrap(Iterator<?> input, final boolean next) {
+            // Opening a supplier checks its already selected links for a back edge.
+            // Do not cache the result, as an intermediate view can stop between reads.
+            while (input instanceof LazyCursor lazy) {
+                input = lazy.openForRead(next);
+            }
+            return input;
+        }
+    }
+
+    // A map preserves availability and contributes a block of functions to next().
+    // Adjacent maps are balanced by each stream family. A lazy stage between blocks
+    // breaks that balance, so follow its chosen input without nesting Java calls.
+    interface MappingCursor extends SelectedInput {
+        static boolean hasLazyInput(Iterator<?> input) {
+            while (input instanceof MappingCursor map) {
+                input = map.selectedInput();
+            }
+            return input instanceof LazyCursor;
+        }
+
+        static boolean hasNextThroughMaps(final Iterator<?> source) {
+            final long stamp = LazyCursor.STOPS.get();
+            Iterator<?> input = LazyCursor.unwrap(source, false);
+            while (input instanceof MappingCursor map) {
+                input = LazyCursor.unwrap(map.selectedInput(), false);
+            }
+            return input != null && input.hasNext() && (stamp == LazyCursor.STOPS.get() || !Fallback.stoppedDuringProbe(source));
+        }
+
+        static Iterator<?> through(Iterator<?> input, final Class<?> type, final ArrayDeque<MappingCursor> pending) {
+            while (type.isInstance(input)) {
+                final MappingCursor map = (MappingCursor) input;
+                pending.push(map);
+                input = LazyCursor.unwrap(map.selectedInput(), true);
+            }
+            return input;
+        }
+    }
+
+    // Consecutive ifEmpty stages need one source probe. Keep the links because a caller
+    // can close any intermediate iterator between reads.
+    interface EmptyActionCursor<I extends IteratorEx<?>> extends SelectedInput {
+        EmptyAction<I> emptyAction();
+
+        @Override
+        default Iterator<?> selectedInput() {
+            return emptyAction().input;
+        }
+    }
+
+    static final class EmptyAction<I extends IteratorEx<?>> implements LocalRunnable {
+        private final I empty;
+        private I input;
+        private Runnable action;
+        private volatile boolean closed;
+        private byte skipKind;
+        private EmptyAction<I> upstream;
+
+        @SuppressWarnings("unchecked")
+        EmptyAction(final I input, final I empty, final Runnable action) {
+            this.empty = empty;
+            this.input = input == null ? empty : input;
+            this.action = action;
+            // Only adjacent views of the same iterator type are transparent here.
+            upstream = input instanceof EmptyActionCursor<?> cursor ? (EmptyAction<I>) cursor.emptyAction() : null;
+        }
+
+        boolean hasNext() {
+            if (action != null && initialize()) {
+                return true;
+            }
+            // A source probe can close this view or an earlier stage.
+            if (upstream == null) {
+                return input.hasNext() && input != empty;
+            }
+            final I source = active();
+            return source != empty && source.hasNext() && active() == source;
+        }
+
+        I get() {
+            if (action != null) {
+                initialize();
+            }
+            return upstream == null ? input : active();
+        }
+
+        I active() {
+            EmptyAction<I> stage = this;
+            EmptyAction<I> previous;
+            while ((previous = stage.upstream) != null) {
+                stage = previous;
+            }
+            return stage.input;
+        }
+
+        private boolean initialize() {
+            if (closed) {
+                return false;
+            }
+
+            final EmptyAction<I> previous = upstream;
+            return decide(previous == null ? input.hasNext() : probe(previous));
+        }
+
+        private static boolean probe(EmptyAction<?> stage) {
+            if (stage.action == null || stage.upstream == null) {
+                return stage.hasNext();
+            }
+
+            // Avoid recursive descent for long chains. A failed source probe leaves all
+            // decisions pending. A failed action commits only its own and earlier decisions.
+            final Deque<EmptyAction<?>> pending = new ArrayDeque<>(4);
+            EmptyAction<?> previous;
+            while (stage.action != null && (previous = stage.upstream) != null) {
+                pending.push(stage);
+                stage = previous;
+            }
+
+            boolean present = stage.hasNext();
+            while (!pending.isEmpty()) {
+                stage = pending.pop();
+                present = stage.action == null ? stage.hasNext() : stage.decide(present);
+            }
+            return present;
+        }
+
+        private boolean decide(final boolean present) {
+            final Runnable callback = action;
+            // A recursive read may have decided first, including consuming the available value.
+            if (callback == null || closed) {
+                return false;
+            }
+
+            action = null;
+            if (!present) {
+                input = empty;
+                upstream = null;
+                callback.run();
+            }
+            return present;
+        }
+
+        long remainingForCount() {
+            // A pending action must still see an empty source, even when it has a size hint.
+            final long available = ObjIteratorEx.wrappedSize(active());
+            return available == 0 && action != null ? -1 : available;
+        }
+
+        int skipKind(final I source) {
+            if (skipKind == 0) {
+                skipKind = (byte) ObjIteratorEx.skipKind(source);
+            }
+            return skipKind;
+        }
+
+        void advanceResumably(final long n, final long[] left) {
+            if (n <= 0) {
                 return;
             }
 
-            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = current;
+            if (action != null) {
+                left[0] = n; // A failed initial probe did not consume any of the gap.
+            }
 
-            if (mapped != null) {
-                try {
-                    mapped.close();
-                } finally {
-                    // Only the owning worker stores a stream here (adopt), so this never drops a newer one; a close for
-                    // good may have cleared it already.
-                    current = null;
-                }
+            final I source = get();
+            if (source == empty) {
+                return;
+            }
+
+            if (skipKind(source) == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                ObjIteratorEx.advanceAsBefore(source, n, left);
+            } else {
+                ObjIteratorEx.forwardResumableAdvance(source, n, left);
             }
         }
 
-        /**
-         * Hands back the stream being held, if any, for the caller to close outside the monitor, and rejects every
-         * later adoption: the owning iterator is being closed for good.
-         *
-         * <p>Note what this deliberately does <i>not</i> do: it never clears the caller's {@code cur}
-         * iterator field. Only the worker that owns an iterator may write {@code cur} - {@code closeResource()}
-         * runs on whichever thread called {@code close()}, and clearing {@code cur} from there would be a
-         * cross-thread write that the worker double-reads in {@code hasNext()}/{@code next()}. It is also
-         * unnecessary: after {@code detach()} the next {@code adopt} fails, and that is what stops the worker.
-         */
-        private synchronized BaseStream<?, ?, ?, ?, ?, ?, ?, ?> detach() {
+        @Override
+        public void run() {
+            input = empty;
+            upstream = null;
+            action = null;
             closed = true;
+        }
+    }
 
-            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> tmp = current;
-            current = null;
-            return tmp;
+    interface FallbackCursor<I extends IteratorEx<?>> extends LazyCursor {
+        Fallback<?, I> choice();
+
+        @Override
+        @SuppressWarnings("unchecked")
+        default Iterator<?> openForRead(final boolean next) {
+            final Fallback<?, I> stage = choice();
+            return next ? stage.forNext((I) this) : stage.get((I) this);
+        }
+
+        @Override
+        default Iterator<?> selectedInput() {
+            return choice().selectedInput();
         }
     }
 
     /**
-     * Owns a sequential flatMap child when a buffered or parallel reader races pipeline closure.
-     * Only the producer publishes children; either thread may close the one held.
+     * Selects the input of an appendIfEmpty stage on its first traversal. The specialized iterators
+     * read the selected iterator directly, so primitive traversal and bulk skips stay unboxed.
+     * Only initialization invokes a supplier or registers a child stream.
+     */
+    static final class Fallback<S extends BaseStream<?, ?, ?, ?, ?, ?, ?, ?>, I extends IteratorEx<?>> implements LocalRunnable {
+        private final I empty;
+        private final Function<S, I> iterator;
+        private final MappedStreamHolder holder;
+        private volatile I source;
+        private volatile Supplier<? extends S> supplier;
+        private volatile Function<Fallback<S, I>, I> collection;
+        private volatile Throwable failure;
+        // Once selected, the cursor changes only to the empty sentinel. Volatile publication
+        // pairs with stop()'s volatile writes in a Dekker handshake so a concurrent close
+        // cannot be reordered past selection or overwritten by choose().
+        private volatile I selected;
+        private volatile boolean stopped;
+        private boolean nested;
+        private int skipKind;
+
+        Fallback(final I source, final I empty, final Supplier<? extends S> supplier, final Function<S, I> iterator) {
+            this.source = source;
+            this.empty = empty;
+            this.supplier = supplier;
+            this.iterator = iterator;
+            holder = new MappedStreamHolder();
+        }
+
+        Fallback(final I source, final I empty, final Function<Fallback<S, I>, I> collection) {
+            this.source = source;
+            this.empty = empty;
+            this.collection = collection;
+            iterator = null;
+            holder = null;
+        }
+
+        I selectedInput() {
+            final I input = selected;
+            final I primary = source;
+            return stopped ? empty : input == null ? primary : input;
+        }
+
+        I get(final I owner) {
+            final I input = selected;
+            if (stopped) {
+                return empty;
+            }
+            return input == null || nested ? resolve(owner, false, 0, null) : input;
+        }
+
+        I forNext(final I owner) {
+            final I input = selected;
+            if (stopped) {
+                return empty;
+            }
+            return input == null || nested ? resolve(owner, true, 0, null) : input;
+        }
+
+        private I resolve(final I owner, final boolean next, final long n, final long[] left) {
+            final I primary = source;
+            if (stopped) {
+                nested = false;
+                return empty;
+            }
+            if (selected == null && !(primary instanceof LazyCursor || primary instanceof MappingCursor)) {
+                final I input = init(owner);
+                if (!nested) {
+                    return input;
+                }
+            }
+
+            final I result = resolveChain(owner, next, n, left);
+            // A single selected wrapper can dispatch directly to its known leaf.
+            // Longer paths must keep checking all intermediate aliases for close.
+            final I current = selected;
+            if (stopped) {
+                nested = false;
+                return empty;
+            }
+            if (nested && current instanceof SelectedInput chosen && result != empty && (current == result || chosen.selectedInput() == result)) {
+                nested = false;
+                return current;
+            }
+            return result;
+        }
+
+        private record PendingProbe<I extends IteratorEx<?>>(I owner, I source, PendingProbe<I> previous) {
+        }
+
+        // An appendIfEmpty stage first asks its original source for an element.
+        // Descend through direct lazy stages, then complete those probes inside out.
+        // A recursive read may have selected another branch in the meantime.
+        @SuppressWarnings("unchecked")
+        private I resolveChain(final I owner, final boolean next, final long n, final long[] left) {
+            I node = owner;
+            I checkpoint = owner;
+            long steps = 0;
+            I waiting = null;
+            I probing = null;
+            PendingProbe<I> pending = null;
+            boolean mappedProbe = false;
+
+            final long stamp = LazyCursor.STOPS.get();
+
+            descend: while (true) {
+                final I input;
+                if (node instanceof FallbackCursor<?> cursor) {
+                    final Fallback<?, I> stage = (Fallback<?, I>) cursor.choice();
+                    final I choice = stage.selected;
+                    final I primary = stage.source;
+                    if (stage.stopped) {
+                        input = stage.empty;
+                    } else if (choice != null) {
+                        input = choice;
+                    } else if (primary instanceof LazyCursor || primary instanceof MappingCursor) {
+                        if (waiting != null) {
+                            pending = new PendingProbe<>(waiting, probing, pending);
+                        }
+                        waiting = node;
+                        probing = primary;
+                        input = primary;
+                    } else {
+                        input = stage.init(node);
+                    }
+                } else if (node instanceof MappingCursor map) {
+                    input = (I) map.selectedInput();
+                    mappedProbe = true;
+                } else {
+                    final ObjIteratorEx.DeferredInput<?> deferred = (ObjIteratorEx.DeferredInput<?>) node;
+                    final Iterator<?> choice = deferred.open(next && waiting == null, n, left);
+                    // A raw deferred iterator can supply a different iterator type.
+                    // Keep the last adapter for its conversion and bulk operations.
+                    input = choice == null ? empty
+                            : choice.getClass() == owner.getClass() || choice.getClass() == node.getClass()
+                                    || (waiting != null && choice instanceof MappingCursor) ? (I) choice : node;
+                }
+
+                if (input != node && (input instanceof LazyCursor || (waiting != null && input instanceof MappingCursor))) {
+                    if (input == checkpoint) {
+                        throw new IllegalStateException("Recursive appendIfEmpty input");
+                    }
+                    steps++;
+                    if ((steps & (steps - 1)) == 0) {
+                        checkpoint = input;
+                    }
+                    node = input;
+                    continue;
+                }
+
+                while (waiting != null) {
+                    final I parent = waiting;
+                    final I primary = probing;
+                    if (pending == null) {
+                        waiting = null;
+                    } else {
+                        waiting = pending.owner;
+                        probing = pending.source;
+                        pending = pending.previous;
+                    }
+                    final boolean present = input.hasNext() && (stamp == LazyCursor.STOPS.get() || !stoppedDuringProbe(primary));
+                    final Fallback<?, I> stage = (Fallback<?, I>) ((FallbackCursor<?>) parent).choice();
+                    final I chosen = stage.choose(parent, primary, present);
+                    if (present && chosen == primary) {
+                        if (waiting != null && stamp != LazyCursor.STOPS.get()) {
+                            // A stopped defer can finish the current probe, but the next
+                            // outer stage must see its new state before polling again.
+                            // Resume from the completed inner choice. The outer call
+                            // has already entered its own input, even if it just stopped.
+                            checkpoint = node = parent;
+                            steps = 0;
+                            continue descend;
+                        }
+                    } else {
+                        node = parent;
+                        checkpoint = parent;
+                        steps = 0;
+                        continue descend;
+                    }
+                }
+                if (mappedProbe) {
+                    // Availability crossed a map. Return the first mapping stage on the
+                    // chosen path so the subsequent read still applies every function.
+                    mappedProbe = false;
+                    checkpoint = node = owner;
+                    steps = 0;
+                    continue;
+                }
+                return stamp != LazyCursor.STOPS.get() && stoppedDuringProbe(selected) ? empty : input;
+            }
+        }
+
+        boolean isStopped() {
+            return stopped || (nested && stoppedDuringProbe(selected));
+        }
+
+        // An inner stage may have been closed by the underlying hasNext().
+        // Inspect known links only, without reopening or probing the source.
+        private static boolean stoppedDuringProbe(Iterator<?> current) {
+            Iterator<?> checkpoint = current;
+            long steps = 0;
+            while (current instanceof SelectedInput link) {
+                if (current instanceof FallbackCursor<?> cursor) {
+                    if (cursor.choice().stopped) {
+                        return true;
+                    }
+                } else if (!(current instanceof ObjIteratorEx.DeferredInput<?> || current instanceof MappingCursor)) {
+                    break;
+                }
+                current = link.selectedInput();
+                if (current == checkpoint) {
+                    throw new IllegalStateException("Recursive appendIfEmpty input");
+                }
+                steps++;
+                if ((steps & (steps - 1)) == 0) {
+                    checkpoint = current;
+                }
+            }
+            return false;
+        }
+
+        private I init(final I owner) {
+            final Throwable previous = failure;
+            final I input = source;
+            if (stopped) {
+                return empty;
+            }
+            if (previous != null) {
+                throw rethrowCachedFailure(previous);
+            }
+
+            // The probe can fail, close this stage, or initialize it recursively. Keep any choice
+            // made by that nested call. A failure of the probe itself leaves it retryable.
+            return choose(owner, input, input != null && input.hasNext());
+        }
+
+        @SuppressWarnings("resource")
+        private I choose(final I owner, final I input, final boolean present) {
+            final I chosen = selected;
+            final Throwable nestedFailure = failure;
+            final Function<Fallback<S, I>, I> values = collection;
+            final Supplier<? extends S> factory = supplier;
+            if (stopped) {
+                return empty;
+            }
+            if (chosen != null) {
+                return chosen;
+            }
+            if (nestedFailure != null) {
+                throw rethrowCachedFailure(nestedFailure);
+            }
+
+            source = null;
+            supplier = null;
+            final I result;
+            if (present) {
+                result = input;
+            } else {
+                selected = empty; // A supplier re-entering the stage sees it empty.
+                if (values != null) {
+                    try {
+                        result = values.apply(this);
+                    } catch (final Throwable e) {
+                        // Retry collection access without re-probing the exhausted source.
+                        selected = null;
+                        if (stopped) {
+                            selected = empty;
+                        }
+                        throw e;
+                    }
+                } else {
+                    S child = null;
+                    try {
+                        child = factory.get();
+                        result = child == null || stopped ? empty : iterator.apply(child);
+                        if (result == owner) {
+                            child = null; // The caller still owns the stream being traversed.
+                            throw new IllegalStateException("Stream supplier returned the appendIfEmpty stream itself");
+                        }
+                    } catch (final Throwable e) {
+                        failure = e;
+                        selected = null;
+                        if (stopped) {
+                            stop();
+                        }
+                        closeOpenedSource(child, e);
+                        throw e;
+                    }
+                    if (!holder.adoptOrClose(child)) {
+                        return empty;
+                    }
+                    if (SelectedInput.circular(owner, result)) {
+                        // The child was accepted and remains owned until close.
+                        // A retry must fail without opening another stream.
+                        final IllegalStateException cycle = new IllegalStateException("Recursive appendIfEmpty input");
+                        failure = cycle;
+                        selected = null;
+                        if (stopped) {
+                            stop();
+                        }
+                        throw cycle;
+                    }
+                }
+            }
+
+            collection = null;
+            nested = result instanceof LazyCursor;
+            selected = result;
+            // A concurrent close may have detached the active cursor before publication.
+            if (stopped) {
+                nested = false;
+                selected = empty;
+                return empty;
+            }
+            return result;
+        }
+
+        StreamBase<?, ?, ?, ?, ?, ?, ?, ?> suppliedOwner() {
+            if (holder == null) {
+                return null;
+            }
+            synchronized (holder) {
+                return holder.current instanceof StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner ? owner : null;
+            }
+        }
+
+        int skipKind(final I input) {
+            if (input == empty) {
+                // A reentrant probe may be looking at the temporary empty sentinel.
+                return ObjIteratorEx.skipKind(input);
+            }
+            if (skipKind == 0) {
+                skipKind = ObjIteratorEx.skipKind(input);
+            }
+            return skipKind;
+        }
+
+        void advanceResumably(final I owner, final long n, final long[] left) {
+            if (n <= 0) {
+                return;
+            }
+            I input = selected;
+            if (stopped) {
+                return;
+            }
+            if (input == null || nested) {
+                left[0] = n; // A failed initialization has skipped nothing.
+                input = resolve(owner, false, n, left);
+                if (stopped) {
+                    return;
+                }
+            }
+            if (skipKind(input) == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                ObjIteratorEx.advanceAsBefore(input, n, left);
+            } else {
+                ObjIteratorEx.forwardResumableAdvance(input, n, left);
+            }
+        }
+
+        void stop() {
+            stopped = true;
+            selected = empty;
+            LazyCursor.STOPS.incrementAndGet();
+            source = null;
+            supplier = null;
+            collection = null;
+            failure = null;
+        }
+
+        private BaseStream<?, ?, ?, ?, ?, ?, ?, ?> takeForClose() {
+            stop();
+            return holder == null ? null : holder.takeForClose();
+        }
+
+        @Override
+        public void run() {
+            IOUtil.close(takeForClose());
+        }
+    }
+
+    /**
+     * Owns the children of a single producer in order. A sequential {@code flatMap} iterator is one producer.
+     * Each {@link ParallelPrimitiveBuffer.FlatMapWorker} is also the only producer of its own children.
+     * Pipeline close may race either producer.
      *
      * <p>Deep review 2026-11-30 (round 18): a child is closed while it is still held, and let go of only then - by the
      * producer when it is done with it ({@code release()}), by the pipeline's close otherwise. Both may close the same
@@ -4323,7 +9397,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     /**
      * The same single-producer ownership protocol as {@link SequentialMappedStreamHolder}, embedded in
-     * object-output iterators to avoid an extra holder lookup and generic stream-close dispatch per child.
+     * object-output iterators and {@link ParallelIteratorStream.FlatMapWorker parallel workers} to avoid
+     * an extra holder lookup and generic stream-close dispatch per child.
      * The current element iterator remains producer-owned; cancellation only closes the child stream (round 18: a
      * close of the pipeline waits for a close of the child by the producer that is under way).
      *
@@ -4416,21 +9491,2715 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
     }
 
+    static Logger logger() {
+        Logger result = activeLogger;
+        if (result == null) {
+            result = LoggerFactory.getLogger(StreamBase.class);
+            activeLogger = result;
+        }
+        return result;
+    }
+
+    final void warnIfCloseHandlers() {
+        if (!isEmptyCloseHandlers(closeHandlers())) {
+            final Logger logger = logger();
+            if (logger.isWarnEnabled()) {
+                logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
+            }
+        }
+    }
+
     static void logActiveThreads(final int activeCount) {
-        logger.info(
+        logger().info(
                 "Creating a new thread pool to avoid deadlock when there are too many active threads running in the default thread pool. This new thread pool will be closed or shut down after execution. Core thread pool size: {}, Current active threads: {}",
                 CORE_THREAD_POOL_SIZE, activeCount);
     }
 
     /**
-     * A stage that reads its source without emitting - {@code filter}, {@code dropWhile}/{@code skipUntil}, the
-     * sequential {@code mapPartial*}, {@code symmetricDifference} - checks once per this many elements in a row whether
-     * its stream has been closed (deep review 2026-11-30, round 19), so that a reader thread of a downstream
-     * {@code buffered()} or parallel stage stops after the pipeline is closed. {@code step(n)} skips a longer gap over an
-     * upstream that reads the skipped elements in parts of (at first) this many elements and checks between them (round
-     * 21); {@code skip(n)} checks at its own 1024-element re-check point. Must be a power of 2.
+     * How often an iterator scanning without emitting checks for a concurrent close. Examples
+     * include repeated empty mappings, duplicate values, filtering, and a long skip. An inlined
+     * loop over an endless source can otherwise reuse the initial value of an ordinary field
+     * forever, stranding a buffered or parallel worker. The periodic volatile read goes on the
+     * unproductive path. A plain check can still detect reentrant close after each callback.
+     * The interval must be a power of two for the mask.
      */
     static final int SCAN_CLOSED_CHECK_INTERVAL = 1024;
+    static final int SCAN_CLOSED_CHECK_MASK = SCAN_CLOSED_CHECK_INTERVAL - 1;
+
+    // Collection-returning flatmap stages have no child stream to close. Keep the cursor on the iterator
+    // itself and specialize by output type so primitive reads need no intermediate stream or extra holder.
+    // Let each source scan empty groups in its own loop. This avoids a virtual call per skipped input.
+    // A group is ready only after its iterator has reported an element. Store it before probing so
+    // traversal can retry the same iterator if a probe fails. Counting must visit it too because a
+    // collection size cannot account for callbacks or the unread portion of a group.
+    // After a successful probe, count reads the current element directly. Calling next() there
+    // would repeat the inner hasNext(), which can itself perform expensive work.
+    // The mapper, isEmpty(), iterator() and hasNext() may all close the stream or read the same view.
+    // Guard selection through the last probe, then allow downstream reads again. Detach each exhausted
+    // iterator before touching the outer source so an exception cannot retain its collection.
+    // A close on the producer thread is observed via closed. During long scans without output, also
+    // sample the volatile flag written last by closeResource() so a buffered reader can cancel the scan.
+    abstract static class CollectionMappedObjIterator<T> extends ObjIteratorEx<T> {
+        private Iterator<? extends T> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<? extends T> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<? extends T> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<? extends T> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final T next() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private T readCurrent() {
+            final Iterator<? extends T> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return it.next();
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    abstract static class CollectionMappedByteIterator extends ByteIteratorEx {
+        private Iterator<Byte> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<Byte> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<Byte> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<Byte> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final byte nextByte() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private byte readCurrent() {
+            final Iterator<Byte> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final Byte value = it.next();
+            return value == null ? (byte) 0 : value;
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    abstract static class CollectionMappedCharIterator extends CharIteratorEx {
+        private Iterator<Character> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<Character> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<Character> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<Character> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final char nextChar() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private char readCurrent() {
+            final Iterator<Character> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final Character value = it.next();
+            return value == null ? (char) 0 : value;
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    abstract static class CollectionMappedShortIterator extends ShortIteratorEx {
+        private Iterator<Short> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<Short> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<Short> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<Short> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final short nextShort() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private short readCurrent() {
+            final Iterator<Short> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final Short value = it.next();
+            return value == null ? (short) 0 : value;
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    abstract static class CollectionMappedIntIterator extends IntIteratorEx {
+        private Iterator<Integer> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<Integer> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<Integer> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<Integer> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final int nextInt() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private int readCurrent() {
+            final Iterator<Integer> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final Integer value = it.next();
+            return value == null ? 0 : value;
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    abstract static class CollectionMappedLongIterator extends LongIteratorEx {
+        private Iterator<Long> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<Long> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<Long> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<Long> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final long nextLong() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private long readCurrent() {
+            final Iterator<Long> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final Long value = it.next();
+            return value == null ? 0L : value;
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    abstract static class CollectionMappedFloatIterator extends FloatIteratorEx {
+        private Iterator<Float> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<Float> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<Float> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<Float> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final float nextFloat() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private float readCurrent() {
+            final Iterator<Float> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final Float value = it.next();
+            return value == null ? 0f : value;
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    abstract static class CollectionMappedDoubleIterator extends DoubleIteratorEx {
+        private Iterator<Double> cur;
+        boolean closed;
+        private boolean selecting;
+        private volatile boolean closeRequested;
+
+        abstract boolean mapNextGroup();
+
+        final boolean stopScan(final int scanned) {
+            return closed || ((scanned & SCAN_CLOSED_CHECK_MASK) == 0 && closeRequested);
+        }
+
+        final boolean open(final Collection<Double> group) {
+            if (closed || N.isEmpty(group) || closed) {
+                return false;
+            }
+
+            final Iterator<Double> it = group.iterator();
+            if (closed || it == null) {
+                return false;
+            }
+
+            cur = it;
+            if (it.hasNext() && !closed) {
+                return true;
+            }
+
+            cur = null;
+            return false;
+        }
+
+        @Override
+        public final boolean hasNext() {
+            checkSelection(selecting);
+            if (closed) {
+                return false;
+            }
+
+            selecting = true;
+            try {
+                final Iterator<Double> it = cur;
+                if (it != null && it.hasNext()) {
+                    return !closed;
+                }
+
+                cur = null;
+                return !closed && mapNextGroup();
+            } finally {
+                selecting = false;
+            }
+        }
+
+        @Override
+        public final double nextDouble() throws NoSuchElementException {
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return readCurrent();
+        }
+
+        private double readCurrent() {
+            final Iterator<Double> it = cur;
+            if (closed || it == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final Double value = it.next();
+            return value == null ? 0d : value;
+        }
+
+        @Override
+        public final long count() {
+            long result = 0;
+            while (hasNext()) {
+                readCurrent();
+                result = Math.incrementExact(result);
+            }
+
+            return result;
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            cur = null;
+            closeRequested = true;
+        }
+    }
+
+    // Each sequential flatMap stage owns at most one child. The source-specific nextChild methods skip
+    // null results, reject views of this cursor or the upstream and return null at the end of the input.
+    // Until selection finishes, a nested traversal could replace the owned child and lose its close handler.
+    // BUFFERED records the single pending read allowed if a close races a successful hasNext().
+    // Wrappers such as cycled() can probe again before reading. After close, revalidate
+    // only the pending child: some children discard buffered values, and no new child may open.
+    // If a probe closes the pipeline, check that the child still supplies its value before
+    // promising it. A child may stop on close, including during a subsequent count size check.
+    // Only the producer clears cur. Primitive cursors use a plain close flag on the per-element path
+    // to detect same-thread cancellation. The holder's volatile flag stops scans over empty children
+    // when another thread closes the pipeline.
+    // Keep probes and reads specialized by output type so primitive children need no boxing.
+    // Only a known-size child may advance in bulk. A size hint can be capped at Long.MAX_VALUE, so
+    // probe again after each skip. Probing also releases the child and runs its close handlers.
+    // Start the running total at -skipped and apply a takeLast cap during addition so an oversized
+    // intermediate count can still yield a representable result. A cap never stops mapper callbacks.
+    // Primitive boxing and skip use the same terminal hook as cycles. A prefix request (limit)
+    // must keep the ordinary short-circuiting walk. Only a zero-length prefix is guaranteed.
+    abstract static class FlatMappedObjIterator<T> extends SequentialFlatMapObjIterator<T> {
+        private ObjIteratorEx<? extends T> cur;
+        private byte state;
+
+        abstract Stream<? extends T> nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = isClosed();
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!isClosed() || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final Stream<? extends T> child = nextChild();
+                if (child == null || !adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countForTerminal(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        protected final boolean preservesCallbacksOnCount() {
+            return true;
+        }
+
+        @Override
+        protected final long countForTerminal(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.next();
+                    chunk = 1;
+                }
+                total = addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final T next() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.next();
+        }
+    }
+
+    abstract static class FlatMappedByteIterator extends ByteIteratorEx {
+        private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+        boolean closed;
+        private ByteIteratorEx cur;
+        private byte state;
+
+        final boolean isClosed() {
+            return mappedStream.isClosed();
+        }
+
+        abstract ByteStream nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = closed;
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!closed || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    mappedStream.release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final ByteStream child = nextChild();
+                if (child == null || !mappedStream.adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    mappedStream.releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    mappedStream.release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return length == 0;
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return prefix ? -1 : countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.nextByte();
+                    chunk = 1;
+                }
+                total = ObjIteratorEx.addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final byte nextByte() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.nextByte();
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            mappedStream.close();
+        }
+    }
+
+    abstract static class FlatMappedCharIterator extends CharIteratorEx {
+        private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+        boolean closed;
+        private CharIteratorEx cur;
+        private byte state;
+
+        final boolean isClosed() {
+            return mappedStream.isClosed();
+        }
+
+        abstract CharStream nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = closed;
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!closed || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    mappedStream.release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final CharStream child = nextChild();
+                if (child == null || !mappedStream.adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    mappedStream.releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    mappedStream.release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return length == 0;
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return prefix ? -1 : countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.nextChar();
+                    chunk = 1;
+                }
+                total = ObjIteratorEx.addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final char nextChar() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.nextChar();
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            mappedStream.close();
+        }
+    }
+
+    abstract static class FlatMappedShortIterator extends ShortIteratorEx {
+        private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+        boolean closed;
+        private ShortIteratorEx cur;
+        private byte state;
+
+        final boolean isClosed() {
+            return mappedStream.isClosed();
+        }
+
+        abstract ShortStream nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = closed;
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!closed || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    mappedStream.release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final ShortStream child = nextChild();
+                if (child == null || !mappedStream.adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    mappedStream.releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    mappedStream.release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return length == 0;
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return prefix ? -1 : countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.nextShort();
+                    chunk = 1;
+                }
+                total = ObjIteratorEx.addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final short nextShort() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.nextShort();
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            mappedStream.close();
+        }
+    }
+
+    abstract static class FlatMappedIntIterator extends IntIteratorEx {
+        private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+        boolean closed;
+        private IntIteratorEx cur;
+        private byte state;
+
+        final boolean isClosed() {
+            return mappedStream.isClosed();
+        }
+
+        abstract IntStream nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = closed;
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!closed || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    mappedStream.release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final IntStream child = nextChild();
+                if (child == null || !mappedStream.adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    mappedStream.releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    mappedStream.release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return length == 0;
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return prefix ? -1 : countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.nextInt();
+                    chunk = 1;
+                }
+                total = ObjIteratorEx.addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final int nextInt() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.nextInt();
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            mappedStream.close();
+        }
+    }
+
+    abstract static class FlatMappedLongIterator extends LongIteratorEx {
+        private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+        boolean closed;
+        private LongIteratorEx cur;
+        private byte state;
+
+        final boolean isClosed() {
+            return mappedStream.isClosed();
+        }
+
+        abstract LongStream nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = closed;
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!closed || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    mappedStream.release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final LongStream child = nextChild();
+                if (child == null || !mappedStream.adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    mappedStream.releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    mappedStream.release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return length == 0;
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return prefix ? -1 : countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.nextLong();
+                    chunk = 1;
+                }
+                total = ObjIteratorEx.addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final long nextLong() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.nextLong();
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            mappedStream.close();
+        }
+    }
+
+    abstract static class FlatMappedFloatIterator extends FloatIteratorEx {
+        private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+        boolean closed;
+        private FloatIteratorEx cur;
+        private byte state;
+
+        final boolean isClosed() {
+            return mappedStream.isClosed();
+        }
+
+        abstract FloatStream nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = closed;
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!closed || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    mappedStream.release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final FloatStream child = nextChild();
+                if (child == null || !mappedStream.adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    mappedStream.releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    mappedStream.release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return length == 0;
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return prefix ? -1 : countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.nextFloat();
+                    chunk = 1;
+                }
+                total = ObjIteratorEx.addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final float nextFloat() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.nextFloat();
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            mappedStream.close();
+        }
+    }
+
+    abstract static class FlatMappedDoubleIterator extends DoubleIteratorEx {
+        private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+        boolean closed;
+        private DoubleIteratorEx cur;
+        private byte state;
+
+        final boolean isClosed() {
+            return mappedStream.isClosed();
+        }
+
+        abstract DoubleStream nextChild();
+
+        @Override
+        public final boolean hasNext() {
+            return select(false);
+        }
+
+        private boolean select(final boolean reading) {
+            checkSelection(state == SELECTING);
+            final boolean stopped = closed;
+            if (stopped && state != BUFFERED) {
+                cur = null;
+                return false;
+            }
+            if (!stopped && reading && state == BUFFERED) {
+                state = UNBUFFERED;
+                return true;
+            }
+
+            state = SELECTING;
+            boolean more = false;
+            try {
+                more = stopped ? cur.hasNext() : ((cur != null && cur.hasNext()) || advanceMapped()) && (!closed || cur.hasNext());
+                return more;
+            } finally {
+                if (stopped && !more) {
+                    cur = null;
+                }
+                state = more && !reading ? BUFFERED : UNBUFFERED;
+            }
+        }
+
+        private boolean advanceMapped() {
+            do {
+                if (cur != null) {
+                    cur = null;
+                    mappedStream.release();
+                }
+
+                if (isClosed()) {
+                    return false;
+                }
+
+                final DoubleStream child = nextChild();
+                if (child == null || !mappedStream.adoptOrClose(child)) {
+                    return false;
+                }
+
+                try {
+                    cur = child.iteratorForPipeline();
+                } catch (final Throwable e) { // NOSONAR
+                    mappedStream.releaseOnFailure(e);
+                    throw e;
+                }
+
+                if (cur == null) {
+                    mappedStream.release();
+                }
+            } while (cur == null || !cur.hasNext());
+
+            return true;
+        }
+
+        @Override
+        public final long count() {
+            return countRemaining(0, Long.MAX_VALUE);
+        }
+
+        @Override
+        final boolean coversPrefixForCount(final long length) {
+            return length == 0;
+        }
+
+        @Override
+        final long tryCountCycle(final long skipped, final long cap, final boolean prefix) {
+            return prefix ? -1 : countRemaining(skipped, cap);
+        }
+
+        private long countRemaining(final long skipped, final long cap) {
+            long total = -skipped;
+            while (hasNext()) {
+                long chunk = 0;
+                state = SELECTING;
+                try {
+                    final long available = isClosed() ? 0 : cur.remainingForCount();
+                    if (available > 1 && !isClosed()) {
+                        cur.advance(available);
+                        chunk = available;
+                    } else if (isClosed() && !cur.hasNext()) {
+                        cur = null;
+                        break;
+                    }
+                } finally {
+                    state = UNBUFFERED;
+                }
+
+                if (chunk == 0) {
+                    cur.nextDouble();
+                    chunk = 1;
+                }
+                total = ObjIteratorEx.addCount(total, chunk, cap);
+            }
+
+            return Math.max(0, total);
+        }
+
+        @Override
+        public final double nextDouble() throws NoSuchElementException {
+            if (!select(true)) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return cur.nextDouble();
+        }
+
+        @Override
+        public final void closeResource() {
+            closed = true;
+            mappedStream.close();
+        }
+    }
+
+    // A selection cursor owns a single lookahead. SELECTING also protects the specialized bulk
+    // loops, so a recursive callback cannot read a later candidate or steal the pending slot.
+    // In a shortest zip, BUFFERED means all inputs have been probed. Keep earlier reads in the
+    // cursor if a later one fails. The zip function may advance the next row once this one is complete.
+    static final byte UNBUFFERED = 0;
+    static final byte SELECTING = 1;
+    static final byte BUFFERED = 2;
+    static final byte EXHAUSTED = 3;
+    // Predicate-controlled iteration can retry a failed test without repeating a successful step.
+    static final byte UNTESTED = 4;
+
+    static void checkSelection(final boolean selecting) {
+        if (selecting) {
+            throw new IllegalStateException("Recursive traversal while selecting the next element");
+        }
+    }
+
+    // Probing the same iterator twice says nothing about whether it has two values.
+    // Only earlier occurrences need a lookahead in a shortest zip. In a padded zip
+    // all occurrences share an end marker instead, without reading ahead.
+    @FunctionalInterface
+    interface ZipAdapter<I extends Iterator<?>> {
+        I wrap(I input, boolean padded);
+    }
+
+    record ZipInputs<I extends Iterator<?>>(I first, I second, I third) {
+        static <I extends Iterator<?>> ZipInputs<I> aliases(final I a, final I b, final I c, final boolean padded, final ZipAdapter<I> adapter) {
+            final boolean firstShared = a != null && (a == b || a == c);
+            final boolean secondShared = b != null && b == c;
+            if ((!firstShared && !secondShared) || (!padded && (knownEmpty(a) || knownEmpty(b) || knownEmpty(c)))) {
+                return null;
+            }
+
+            if (!padded) {
+                return new ZipInputs<>(firstShared ? adapter.wrap(a, false) : a, secondShared ? adapter.wrap(b, false) : b, c);
+            }
+
+            // At most one identity can occur twice among three inputs.
+            if (firstShared) {
+                final I shared = adapter.wrap(a, true);
+                return new ZipInputs<>(shared, a == b ? shared : b, a == c ? shared : c);
+            }
+
+            final I shared = adapter.wrap(b, true);
+            return new ZipInputs<>(a, shared, shared);
+        }
+
+        static <I extends Iterator<?>> void prepare(final I[] inputs, final boolean padded, final ZipAdapter<I> adapter) {
+            if (inputs.length <= 8 && !hasAliases(inputs)) {
+                return;
+            }
+
+            // A null stream opens as a shared empty cursor. It precludes a complete
+            // row just like a missing iterator, so a repeated column needs no lookahead.
+            if (!padded) {
+                for (final I input : inputs) {
+                    if (input == null || knownEmpty(input)) {
+                        return;
+                    }
+                }
+            }
+
+            // Walk backward so each final occurrence stays unwrapped in a shortest zip.
+            // An identity map keeps setup linear for wide rows.
+            final IdentityHashMap<I, I> seen = new IdentityHashMap<>();
+            for (int i = inputs.length - 1; i >= 0; i--) {
+                final I input = inputs[i];
+                if (input == null) {
+                    continue;
+                }
+
+                final I later = seen.putIfAbsent(input, input);
+                if (later != null) {
+                    if (!padded) {
+                        inputs[i] = adapter.wrap(input, false);
+                    } else if (later == input) {
+                        seen.put(input, adapter.wrap(input, true));
+                    }
+                }
+            }
+
+            if (padded) {
+                for (int i = 0; i < inputs.length; i++) {
+                    inputs[i] = seen.get(inputs[i]);
+                }
+            }
+        }
+
+        // Match only the built-in empty cursors. No user probe or lazy open is safe here.
+        private static boolean knownEmpty(final Iterator<?> input) {
+            return input instanceof ObjIteratorEx<?> && input == ObjIteratorEx.empty() || input instanceof IntIteratorEx && input == IntIteratorEx.empty()
+                    || input instanceof LongIteratorEx && input == LongIteratorEx.empty()
+                    || input instanceof DoubleIteratorEx && input == DoubleIteratorEx.empty()
+                    || input instanceof CharIteratorEx && input == CharIteratorEx.empty() || input instanceof ByteIteratorEx && input == ByteIteratorEx.empty()
+                    || input instanceof ShortIteratorEx && input == ShortIteratorEx.empty()
+                    || input instanceof FloatIteratorEx && input == FloatIteratorEx.empty();
+        }
+
+        private static boolean hasAliases(final Iterator<?>[] inputs) {
+            for (int i = 1; i < inputs.length; i++) {
+                for (int j = 0; j < i; j++) {
+                    if (inputs[i] != null && inputs[i] == inputs[j]) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    // Keep the source only here. The typed adapters capture the column so the
+    // last probe can release a resource even while other columns keep producing.
+    private static final class ZipColumn<I extends Iterator<?>> {
+        private I input;
+        private final boolean padded;
+        private final MutableBoolean stopped;
+        private boolean ready;
+
+        ZipColumn(final I input, final boolean padded, final MutableBoolean stopped) {
+            this.input = input;
+            this.padded = padded;
+            this.stopped = stopped;
+        }
+
+        boolean prefetch() {
+            if (ready || input == null) {
+                return false;
+            }
+            // A parallel worker can be closed while the source probe is in progress.
+            if (!input.hasNext() || stopped != null && stopped.isTrue()) {
+                input = null;
+                return false;
+            }
+            return !padded;
+        }
+
+        boolean consume() {
+            if (input == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            final boolean buffered = ready;
+            ready = false;
+            return buffered;
+        }
+    }
+
+    static <T> Iterator<? extends T> zipColumn(final Iterator<? extends T> input, final boolean padded, final MutableBoolean stopped) {
+        final ZipColumn<Iterator<? extends T>> column = new ZipColumn<>(input, padded, stopped);
+
+        // A stream collection stores its cursors in an ObjIteratorEx[] even when
+        // viewed through the general Iterator[] zip implementation.
+        return new ObjIteratorEx<>() {
+            private T value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.next();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public T next() {
+                if (!column.consume()) {
+                    return column.input.next();
+                }
+                final T next = value;
+                value = null;
+                return next;
+            }
+        };
+    }
+
+    static ByteIterator zipByteColumn(final ByteIterator input, final boolean padded) {
+        final ZipColumn<ByteIterator> column = new ZipColumn<>(input, padded, null);
+
+        return new ByteIterator() {
+            private byte value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.nextByte();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public byte nextByte() {
+                return column.consume() ? value : column.input.nextByte();
+            }
+        };
+    }
+
+    static CharIterator zipCharColumn(final CharIterator input, final boolean padded) {
+        final ZipColumn<CharIterator> column = new ZipColumn<>(input, padded, null);
+
+        return new CharIterator() {
+            private char value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.nextChar();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public char nextChar() {
+                return column.consume() ? value : column.input.nextChar();
+            }
+        };
+    }
+
+    static ShortIterator zipShortColumn(final ShortIterator input, final boolean padded) {
+        final ZipColumn<ShortIterator> column = new ZipColumn<>(input, padded, null);
+
+        return new ShortIterator() {
+            private short value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.nextShort();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public short nextShort() {
+                return column.consume() ? value : column.input.nextShort();
+            }
+        };
+    }
+
+    static IntIterator zipIntColumn(final IntIterator input, final boolean padded) {
+        final ZipColumn<IntIterator> column = new ZipColumn<>(input, padded, null);
+
+        return new IntIterator() {
+            private int value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.nextInt();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public int nextInt() {
+                return column.consume() ? value : column.input.nextInt();
+            }
+        };
+    }
+
+    static LongIterator zipLongColumn(final LongIterator input, final boolean padded) {
+        final ZipColumn<LongIterator> column = new ZipColumn<>(input, padded, null);
+
+        return new LongIterator() {
+            private long value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.nextLong();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public long nextLong() {
+                return column.consume() ? value : column.input.nextLong();
+            }
+        };
+    }
+
+    static FloatIterator zipFloatColumn(final FloatIterator input, final boolean padded) {
+        final ZipColumn<FloatIterator> column = new ZipColumn<>(input, padded, null);
+
+        return new FloatIterator() {
+            private float value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.nextFloat();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public float nextFloat() {
+                return column.consume() ? value : column.input.nextFloat();
+            }
+        };
+    }
+
+    static DoubleIterator zipDoubleColumn(final DoubleIterator input, final boolean padded) {
+        final ZipColumn<DoubleIterator> column = new ZipColumn<>(input, padded, null);
+
+        return new DoubleIterator() {
+            private double value;
+
+            @Override
+            public boolean hasNext() {
+                if (column.prefetch()) {
+                    value = column.input.nextDouble();
+                    column.ready = true;
+                }
+                return column.input != null;
+            }
+
+            @Override
+            public double nextDouble() {
+                return column.consume() ? value : column.input.nextDouble();
+            }
+        };
+    }
+
+    // An iterator produced directly by concat. A mapping or filtering stage must still be traversed
+    // through its own callbacks, so only a direct nested concat exposes its cursor.
+    interface Concatenated extends SelectedInput {
+        @Override
+        default Iterator<?> selectedInput() {
+            final ConcatCursor<?, ?> current = cursor();
+            return current == null || current.closed ? null : current.active().input;
+        }
+
+        ConcatCursor<?, ?> cursor();
+    }
+
+    // Primitive concatenations share the slot and lookahead protocol. Only the final read
+    // uses the specialized iterator method, so visiting a value never requires boxing.
+    static final class BorrowedIterators<I extends Iterator<?>> {
+        private ConcatSources<I> sources;
+        private I current;
+        private boolean ready;
+        private boolean cacheProbe;
+        private long version;
+
+        BorrowedIterators(final Collection<? extends I> inputs) {
+            sources = new ConcatSources<>(inputs);
+        }
+
+        boolean hasNext() {
+            while (!ready) {
+                if (current != null) {
+                    final long before = version;
+                    final boolean present = current.hasNext();
+                    if (version != before || ready) {
+                        continue; // A nested read consumed a value or moved to another occurrence of the same input.
+                    }
+                    if (present) {
+                        ready = cacheProbe;
+                        return true;
+                    }
+                    current = null;
+                    version++;
+                }
+                if (sources == null || !sources.hasInput()) {
+                    return false;
+                }
+                current = sources.take();
+                cacheProbe = !canRepeatProbe(current);
+                if (!sources.hasInput()) {
+                    sources = null;
+                }
+                version++;
+            }
+
+            return true;
+        }
+
+        I nextInput() {
+            if (!ready && !hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            ready = false;
+            version++;
+            return current;
+        }
+    }
+
+    // An independently held iterator can consume a value between hasNext() and
+    // next(). Only recheck built-in leaves. A successful custom probe can reserve
+    // an item or run a callback and must still be delivered exactly once.
+    interface ArrayCursor {
+    }
+
+    interface ProbeView {
+        Iterator<?> probeInput();
+    }
+
+    static boolean canRepeatProbe(Iterator<?> input) {
+        // These adapters only delegate hasNext() and hold immutable input links.
+        while (input != null) {
+            if (input instanceof DirectSelection || input instanceof ArrayCursor || input instanceof PrimitiveOrder || input instanceof SeriesOrder<?>) {
+                return true;
+            } else if (input instanceof ProbeView view) {
+                input = view.probeInput();
+            } else if (input instanceof ObjIteratorEx.Widening widening) {
+                input = widening.input();
+            } else if (input instanceof ObjIteratorEx<?> iterator) {
+                if (iterator.canReadWithoutCallback()) {
+                    return true;
+                }
+                input = iterator.inputForProbe();
+            } else {
+                return InternalUtil.isPlainListIterator(input) || InternalUtil.fixedIteratorSize(input) >= 0;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Tracks the active input and nested descent for one concatenation. A child has its own
+     * cursor, so code called while closing an input can have moved it to the next sibling
+     * when an enclosing traversal resumes.
+     */
+    static final class ConcatCursor<S extends StreamBase<?, ?, ?, ?, ?, ?, ?, ?>, I extends Iterator<?>> {
+        private static final byte NESTED = 0;
+        private static final byte PROBE_ONCE = 1;
+        private static final byte RECHECK = 2;
+
+        private final ConcatSources<S> sources;
+        private final Function<S, I> open;
+        private int slot;
+        private long version;
+        S source;
+        I input;
+        private boolean ready;
+        private byte leaf;
+        private boolean opening;
+        volatile boolean closed;
+        private ArrayDeque<ConcatCursor<S, I>> path;
+
+        ConcatCursor(final ConcatSources<S> sources, final Function<S, I> open) {
+            this.sources = sources;
+            this.open = open;
+        }
+
+        private boolean selectSource() {
+            while (sources.hasInput()) {
+                version++;
+                slot = sources.claimSlot();
+                source = sources.get(slot);
+                if (source != null) {
+                    opening = true;
+                    try {
+                        input = open.apply(source);
+                    } finally {
+                        opening = false;
+                    }
+                    // Array-backed streams create a fresh cursor on every traversal.
+                    final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner = source;
+                    leaf = input == null || input instanceof Concatenated ? NESTED
+                            : owner.boundInput() == input && canRepeatProbe(input) ? RECHECK : PROBE_ONCE;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void finishSource() {
+            // Detach before invoking user code. A close handler may re-enter this iterator and even
+            // advance to the following input, which the caller must recheck on return.
+            final S finished = source;
+            final int finishedSlot = slot;
+            source = null;
+            input = null;
+            leaf = NESTED;
+            // A retained alias may have built a separate descent into this same child.
+            if (path != null) {
+                path.clear();
+            }
+            try {
+                finished.close();
+            } finally {
+                // A concurrent pipeline close must be able to find and join this close until it ends.
+                sources.release(finishedSlot);
+            }
+        }
+
+        private ConcatCursor<S, I> active() {
+            return path == null || path.isEmpty() ? this : path.peek();
+        }
+
+        boolean hasNext() {
+            // Flat concatenations can check their current input without consulting the stack.
+            if (closed) {
+                return false;
+            }
+            if (leaf != NESTED) {
+                if (ready) {
+                    return true;
+                }
+                final I current = input;
+                final long before = version;
+                final boolean present = current.hasNext();
+                // A nested read can consume the last value without moving to the next source.
+                if (input == current && version == before) {
+                    if (present || ready) {
+                        final boolean open = !closed;
+                        ready = leaf == PROBE_ONCE && open;
+                        return open;
+                    }
+                    if (closed) {
+                        return false;
+                    }
+                    finishSource();
+                }
+            }
+            return seek();
+        }
+
+        @SuppressWarnings("unchecked")
+        private boolean seek() {
+            while (!closed) {
+                final ConcatCursor<S, I> node = active();
+                if (!node.closed && node.input == null) {
+                    if (node.source != null) {
+                        if (node.opening) {
+                            throw new IllegalStateException("Recursive traversal while opening a concatenated stream");
+                        }
+                        // An earlier iterator acquisition failed. Release that input before retrying.
+                        node.finishSource();
+                        continue;
+                    }
+                    if (node.selectSource()) {
+                        continue; // Activation itself may have closed this pipeline.
+                    }
+                }
+                if (node.closed || node.input == null) {
+                    if (node == this) {
+                        path = null;
+                        return false;
+                    }
+                    path.pop();
+                    final ConcatCursor<S, I> parent = active();
+                    // An alias can already have exhausted this child and moved to a sibling.
+                    // Only finish the input we actually descended through.
+                    if (parent.input instanceof Concatenated child && child.cursor() == node) {
+                        parent.finishSource();
+                    }
+                } else if (node.ready) {
+                    return true;
+                } else if (node.input instanceof Concatenated child) {
+                    // A direct child has the same stream and iterator kind. Keep its cursor, including
+                    // any partial traversal, but let the outermost iterator own the active path.
+                    final ConcatCursor<S, I> nested = (ConcatCursor<S, I>) child.cursor();
+                    if (nested == null) {
+                        node.finishSource();
+                        continue;
+                    }
+                    if (path == null) {
+                        path = new ArrayDeque<>();
+                    }
+                    nested.path = null;
+                    path.push(nested);
+                } else {
+                    final I current = node.input;
+                    final long before = node.version;
+                    final boolean present = current.hasNext();
+                    if (node.input == current && node.version == before && !closed && !node.closed) {
+                        if (present || node.ready) {
+                            node.ready = node.leaf == PROBE_ONCE;
+                            return true;
+                        }
+                        node.finishSource();
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Skip inside the active leaf without opening the next source. Its cached probe must
+        // be invalidated even if this skip reached the end of the leaf.
+        long skipSelectedSeries(final long limit) {
+            final ConcatCursor<S, I> node = active();
+            if (!closed && !node.closed && node.input instanceof IteratorEx<?> selected) {
+                final long skipped = ObjIteratorEx.skipBufferedInput(selected, limit);
+                if (skipped > 0) {
+                    node.ready = false;
+                    node.version++;
+                    return skipped;
+                }
+            }
+            return 0;
+        }
+
+        // A retained tail can discard the interior of one selected run, but only a
+        // normal read may close that input and select the following stream.
+        void advanceSelectedPrefix(final BigInteger count) {
+            final ConcatCursor<S, I> node = active();
+            if (!closed && !node.closed && node.input instanceof ObjIteratorEx<?> selected) {
+                AbstractStream.advancePosition(selected, count, true);
+                node.ready = false;
+                node.version++;
+            }
+        }
+
+        ConcatCursor<S, I> nextInput() {
+            if (ready && !closed) {
+                ready = false;
+                version++;
+                return this;
+            }
+            if (!hasNext()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            final ConcatCursor<S, I> node = active();
+            node.ready = false;
+            node.version++;
+            return node;
+        }
+    }
+
+    // Shared by the primitive concat(List) sources. A list iterator may reuse a single row buffer,
+    // fail between rows, or close on its last probe. Read a row only once the previous one is gone.
+    static final class ArrayChunks<A> {
+        private static final Class<?> ARRAYS_AS_LIST_CLASS = Arrays.asList().getClass();
+
+        private final ToIntFunction<A> lengthOf;
+        private Iterator<A> source;
+        private List<A> stable;
+        private int rowsRead;
+        private boolean reading;
+        private int length;
+        A current;
+        int cursor;
+
+        ArrayChunks(final List<A> values, final ToIntFunction<A> lengthOf) {
+            this.lengthOf = lengthOf;
+            source = values.iterator();
+
+            if (values.getClass() == ArrayList.class || values.getClass() == ARRAYS_AS_LIST_CLASS || InternalUtil.isJdkImmutableList(values)) {
+                stable = values;
+            }
+        }
+
+        boolean hasNext() {
+            return cursor < length || loadNext();
+        }
+
+        private boolean loadNext() {
+            discardRow();
+            for (A row = nextRow(); row != null; row = nextRow()) {
+                final int size = lengthOf.applyAsInt(row);
+                if (size > 0) {
+                    current = row;
+                    length = size;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        void discardRow() {
+            current = null;
+            cursor = length = 0;
+        }
+
+        // Null rows contribute no elements, so a null result always denotes exhaustion.
+        A nextRow() {
+            if (stable != null) {
+                return readRow();
+            }
+
+            checkSelection(reading);
+            if (source == null) {
+                return null;
+            }
+
+            reading = true;
+            try {
+                return readRow();
+            } finally {
+                reading = false;
+            }
+        }
+
+        private A readRow() {
+            while (source.hasNext()) {
+                final A row = source.next();
+                rowsRead++;
+                if (row != null) {
+                    return row;
+                }
+            }
+
+            source = null;
+            stable = null;
+            return null;
+        }
+
+        // A failed fetch leaves earlier rows consumed. Report that progress so step can
+        // finish the rest of its gap without replaying or dropping any positions.
+        void advance(final long n, final long[] left) {
+            long remaining = n;
+
+            try {
+                while (remaining > 0) {
+                    if (!hasNext()) {
+                        if (left != null) {
+                            left[0] = ObjIteratorEx.END_OF_SOURCE;
+                        }
+                        return;
+                    }
+
+                    final int step = (int) Math.min(remaining, length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            } catch (final Throwable failure) {
+                if (left != null) {
+                    left[0] = remaining;
+                }
+                throw failure;
+            }
+        }
+
+        long count() {
+            checkSelection(reading);
+            if (source == null) {
+                return 0;
+            }
+
+            long size = length - cursor;
+            discardRow();
+            reading = true;
+            try {
+                while (source.hasNext()) {
+                    final A row = source.next();
+                    rowsRead++;
+                    if (row != null) {
+                        size = Math.addExact(size, lengthOf.applyAsInt(row));
+                    }
+                }
+
+                source = null;
+                stable = null;
+                return size;
+            } finally {
+                reading = false;
+            }
+        }
+
+        // Trusted JDK lists allow looking ahead without calling user code or changing the
+        // current row. The actual copy still drains the original iterator for fail-fast checks.
+        int stableSize() {
+            if (stable == null) {
+                return -1;
+            }
+
+            long size = length - cursor;
+            for (int i = rowsRead, end = stable.size(); i < end; i++) {
+                final A row = stable.get(i);
+                if (row != null) {
+                    if (row.getClass() != current.getClass()) {
+                        return -1; // Report a malformed raw list when its iterator reaches that row.
+                    }
+                    size += lengthOf.applyAsInt(row);
+                }
+            }
+
+            return checkedArraySize(size);
+        }
+    }
+
+    // A group can be unbounded. If a buffered reader or parallel worker is building one when the consumer
+    // closes the pipeline, stop without publishing a partial group or applying its finisher. Check only once
+    // per batch. Remember the end seen inside a group so later hasNext() calls cannot reopen its source.
+    static final class GroupScan<I extends Iterator<?>> {
+        private StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner;
+        private I input;
+        private boolean scanning;
+
+        GroupScan(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner, final I input) {
+            this.owner = owner;
+            this.input = input;
+        }
+
+        // Callbacks can see the result iterator while we still own the boundary element.
+        // Keep it private until the group is complete, then allow the finisher to read ahead.
+        boolean ready(final boolean pending) {
+            checkSelection(scanning);
+            if (pending) {
+                return true;
+            }
+
+            scanning = true;
+            try {
+                return hasNext();
+            } finally {
+                scanning = false;
+            }
+        }
+
+        I begin() {
+            checkSelection(scanning);
+            final I iter = input();
+            scanning = true;
+            return iter;
+        }
+
+        void end() {
+            scanning = false;
+        }
+
+        I input() {
+            if (input == null) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return input;
+        }
+
+        boolean hasNext() {
+            if (input != null && !input.hasNext()) {
+                owner = null;
+                input = null;
+            }
+
+            return input != null;
+        }
+
+        boolean hasNextInGroup(final int size) {
+            if ((size & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && owner != null && owner.isClosed()) {
+                owner = null;
+                input = null;
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return hasNext();
+        }
+    }
+
+    // Intersection still consumes its input after the last match, including upstream callbacks. An ordinary
+    // advance() does not say whether it reached the end. Preserve that signal when walking a batch, otherwise
+    // the next hasNext() would poll an exhausted input again. Keep bulk skips for specialized sources.
+    final void drainIntersection(final IteratorEx<?> input) {
+        int kind = 0;
+        long[] left = null;
+
+        while (input.hasNext()) {
+            if (ObjIteratorEx.supportsFailureAtomicAdvance(input)) {
+                input.advance(Long.MAX_VALUE);
+            } else {
+                if (kind == 0) {
+                    kind = ObjIteratorEx.skipKind(input);
+                }
+
+                if (kind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                    input.advance(SCAN_CLOSED_CHECK_INTERVAL);
+                } else {
+                    if (left == null) {
+                        left = new long[1];
+                    }
+
+                    ObjIteratorEx.forwardResumableAdvance(input, SCAN_CLOSED_CHECK_INTERVAL, left);
+                    if (left[0] == ObjIteratorEx.END_OF_SOURCE) {
+                        return;
+                    }
+                }
+            }
+
+            // An endless cycled source can skip Long.MAX_VALUE elements and still have more.
+            if (isClosed()) {
+                return;
+            }
+        }
+    }
 
     static final int ITERATOR_SPLIT_MAX_CHUNK_SIZE = 1024;
 
@@ -4470,57 +12239,79 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return maxThreadNum <= 1 || toIndex - fromIndex <= 1;
     }
 
-    // Inherited handler groups carry the same JDBC gates as their parent, without walking the entire pipeline
-    // each time a stage is added. Ordinary pipelines allocate no gate or gate collection.
+    // Most pipelines have no gate or inherit exactly one immutable snapshot. Only allocate a set
+    // when joining distinct groups. Each close reservation is stored on its own stream.
     private static JdbcRowClose[] jdbcRowsIn(final Collection<? extends Runnable> handlers) {
         if (handlers == null) {
             return null;
         }
 
+        JdbcRowClose[] first = null;
         LinkedHashSet<JdbcRowClose> rows = null;
         for (final Runnable handler : handlers) {
+            final JdbcRowClose[] next;
             if (handler instanceof JdbcRowClose row) {
-                if (rows == null) {
-                    rows = new LinkedHashSet<>();
-                }
-                rows.add(row);
+                next = new JdbcRowClose[] { row };
             } else if (handler instanceof CloseHandlerGroup group && group.jdbcRows != null) {
+                next = group.jdbcRows;
+            } else {
+                continue;
+            }
+
+            if (first == null) {
+                first = next;
+            } else if (first != next) {
                 if (rows == null) {
-                    rows = new LinkedHashSet<>();
+                    rows = new LinkedHashSet<>(Arrays.asList(first));
                 }
-                Collections.addAll(rows, group.jdbcRows);
+                Collections.addAll(rows, next);
             }
         }
-
-        return rows == null ? null : rows.toArray(new JdbcRowClose[0]);
+        return rows == null ? first : rows.toArray(new JdbcRowClose[0]);
     }
 
-    /** Orders JDBC cleanup and subsequent pipeline handlers after the outermost in-flight row. */
+    /** Orders JDBC or writer cleanup after the outermost active row, and subsequent handlers after cleanup. */
     static final class JdbcRowClose implements LocalRunnable {
-        private final LocalRunnable release;
+        private Runnable release;
         private Thread owner;
         private int depth;
         // deep review 2026-11-30 (round 13, F1): the record (InternalUtil.newCloseWait) of the in-flight row while other
         // threads wait for it, in the record of waiting closers that streams share with Seq.
         private Object rowWait;
         private volatile boolean closed;
+        private boolean closedByOwner;
         private LinkedHashMap<Object, Runnable> deferred;
 
         JdbcRowClose(final Runnable release) {
-            this.release = newCloseHandler(release);
+            this.release = N.checkArgNotNull(release, cs.closeHandler);
         }
 
         boolean isClosed() {
             return closed;
         }
 
-        synchronized void begin() {
-            if (closed) {
+        // Called only by the row owner. A self-close omits the trailing separator, whereas an
+        // external closer waits for the entire line, including its separator.
+        boolean closedByOwner() {
+            return closedByOwner;
+        }
+
+        void begin() {
+            if (!tryBegin()) {
                 throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
             }
+        }
+
+        synchronized boolean tryBegin() {
+            if (closed) {
+                return false;
+            }
+
             if (depth++ == 0) {
                 owner = Thread.currentThread();
             }
+
+            return true;
         }
 
         synchronized boolean deferIfOwner(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> stream) {
@@ -4528,15 +12319,17 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 return false;
             }
             closed = true;
+            closedByOwner = true;
             defer(stream);
             return true;
         }
 
         synchronized boolean awaitOrDefer(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> stream) {
             closed = true;
-            if (depth > 0) {
+            while (depth > 0) {
                 final Thread me = Thread.currentThread();
                 if (owner == me || me.isInterrupted()) {
+                    closedByOwner |= owner == me;
                     defer(stream);
                     return true;
                 }
@@ -4548,9 +12341,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     return true;
                 }
                 try {
-                    while (depth > 0) {
-                        wait();
-                    }
+                    // Cleanup may have claimed the gate by the time a row waiter wakes. Register
+                    // against that new owner before waiting again, so end() can signal this thread.
+                    wait();
                 } catch (final InterruptedException e) {
                     me.interrupt();
                     if (depth > 0) {
@@ -4584,11 +12377,11 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 if (rowWait != null) {
                     InternalUtil.finishCloseWait(rowWait);
                     rowWait = null;
+                    notifyAll();
                 }
                 owner = null;
                 pending = deferred;
                 deferred = null;
-                notifyAll();
             }
 
             if (pending != null) {
@@ -4604,12 +12397,35 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
 
         @Override
-        public synchronized void run() {
-            if (!awaitOrDefer(null)) {
-                release.run();
+        public void run() {
+            final Runnable action;
+            synchronized (this) {
+                if (awaitOrDefer(null) || release == null) {
+                    return;
+                }
+
+                // A flush can close another pipeline whose own flush closes this one. Publish cleanup
+                // as an active row so related stages can wait or defer without holding either monitor.
+                action = release;
+                release = null;
+                owner = Thread.currentThread();
+                depth = 1;
+            }
+
+            Throwable failure = null;
+            try {
+                action.run();
+            } catch (final Throwable e) {
+                failure = e;
+                throw e;
+            } finally {
+                end(failure);
             }
         }
     }
+
+    // The zero-length target never holds an element and can be reused across snapshots.
+    private static final Runnable[] EMPTY_HANDLERS = new Runnable[0];
 
     /** A shared inherited-handler snapshot; its completed contents are released after closing. */
     private static final class CloseHandlerGroup implements LocalRunnable {
@@ -4618,8 +12434,13 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         private final JdbcRowClose[] jdbcRows;
 
         CloseHandlerGroup(final Collection<? extends Runnable> handlers) {
-            this.handlers = handlers.toArray(new Runnable[0]);
+            this.handlers = handlers.toArray(EMPTY_HANDLERS);
             jdbcRows = jdbcRowsIn(Arrays.asList(this.handlers));
+        }
+
+        private CloseHandlerGroup(final LocalRunnable first, final LocalRunnable second, final ParentCloseHandler link) {
+            handlers = new Runnable[] { first, second, link };
+            jdbcRows = first instanceof CloseHandlerGroup group ? group.jdbcRows : null;
         }
 
         private CloseHandlerGroup(final LocalRunnable handler, final JdbcRowClose[] jdbcRows) {
@@ -4641,7 +12462,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * Iterative traversal frame, keeping failure suppression flat across inherited groups: the snapshot (and its group,
      * if any) that {@link #close(Collection)} resumes at {@code index} once the group it entered from there is done.
      */
-    private static final class CloseHandlerFrame {
+    private static class CloseHandlerFrame {
         private final CloseHandlerGroup group;
         private final Runnable[] handlers;
         private final int index;
@@ -4656,30 +12477,33 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * The memoized stream supplier of the {@code defer} factories. The user's supplier is invoked at most once, by a
-     * traversal, and the outcome is remembered: not called yet, succeeded (the supplied stream, possibly {@code null}),
-     * failed or closed. Traversal ({@link #get()}) gets the supplied stream or the failure, and {@code null} (no
-     * elements) once this supplier is closed. The close handler ({@link #closeSupplied()}) closes the supplied stream
-     * and never invokes the supplier, as in {@code Seq.defer}: closing before any traversal only records that this
-     * supplier is closed, so a supplier that opens a resource opens nothing then and a failing supplier cannot make
-     * {@code close()} fail. After a failed call the supplier is not invoked again either: retrying a failed supplier at
-     * close time would repeat its side effects - for example read further from a caller's {@code Reader} - and attach
-     * that retry's failure as a bogus suppressed exception.
+     * Memoizes a deferred stream and owns its cleanup. A traversal invokes the supplier at
+     * most once. Further traversals see the supplied stream, its original failure, or
+     * {@code null} after successful cleanup.
      *
-     * <p>This is the one behaviour of all {@code defer} factories: of {@code Stream.defer} and {@code EntryStream.defer}
-     * since round 5 of the deep review 2026-11-30 (S-11/S-12), and of the seven primitive factories since round 6
-     * (primitive defer). Until then the primitive factories used a second mode ({@code supplyAtClose}), in which the
-     * close handler invoked a supplier that had never been called, so that the stream it supplied could be closed, and
-     * a traversal that started after the close failed with {@code IllegalStateException}; that mode is gone.
+     * <p>Closing stops the associated iterator before visiting the supplied stream. The
+     * pipeline uses the same iterative close traversal as concatenation. Calling this handler
+     * directly delegates to {@link #closeSupplied()}. Neither path opens an unused stream or
+     * retries a failed supplier.</p>
      *
      * @param <S> the type of the supplied stream
      */
     @SuppressWarnings("rawtypes")
-    static final class DeferredSupplier<S extends StreamBase> implements Supplier<S> {
+    static final class DeferredSupplier<S extends StreamBase> implements Supplier<S>, LocalRunnable {
+        private static final VarHandle STOP;
+
+        static {
+            try {
+                STOP = MethodHandles.lookup().findVarHandle(DeferredSupplier.class, "stop", ObjIteratorEx.DeferredInput.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
         private static final int NOT_CALLED = 0;
         private static final int SUCCEEDED = 1;
         private static final int FAILED = 2;
-        // The supplied stream was closed by closeSupplied() and released, or closeSupplied() came before any traversal
+        // The supplied stream was closed and released, or the handler ran before any traversal
         // and nothing was ever supplied. A traversal that starts afterwards, through an iterator obtained before close(),
         // gets null: no elements, as in Seq.defer (deep review 2026-11-30: round 5, S-11/S-12, for Stream.defer; round 6,
         // primitive defer, for the primitive factories, where it had failed with IllegalStateException since the review
@@ -4702,9 +12526,35 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         // Set when the close handler re-enters the running call: the deferred stream is being closed while its supplier
         // runs, and its close handler runs only once, so a stream the supplier still returns must be closed right away.
         private boolean closedWhileRunning;
+        @SuppressWarnings("unused") // cleared through STOP
+        private volatile ObjIteratorEx.DeferredInput<?> stop;
 
         DeferredSupplier(final Supplier<? extends S> supplier) {
             this.supplier = supplier;
+        }
+
+        // Register the iterator once, before exposing the deferred stream to a caller.
+        LocalRunnable closeHandler(final ObjIteratorEx.DeferredInput<?> stop) {
+            this.stop = stop;
+            return this;
+        }
+
+        // Claim the shared handler once, even if a sibling stage closes concurrently.
+        // Never wait for the supplier lock until the iterator has been stopped.
+        private boolean stopOnce() {
+            final ObjIteratorEx.DeferredInput<?> action = (ObjIteratorEx.DeferredInput<?>) STOP.getAndSet(this, null);
+            if (action == null) {
+                return false;
+            }
+            action.stop();
+            return true;
+        }
+
+        @Override
+        public void run() {
+            if (stopOnce()) {
+                closeSupplied(); // direct handler invocation outside the pipeline close stack
+            }
         }
 
         void setDeferredStream(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> deferredStream) {
@@ -4713,7 +12563,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
         /**
          * Returns the supplied stream, invoking the supplier on the first call; a failure of that call is rethrown on
-         * every call. A call that comes after {@link #closeSupplied()} closed the supplied stream, or marked a supplier
+         * every call. A call that comes after the handler closed the supplied stream, or marked a supplier
          * closed that had never been called, returns {@code null} and does not invoke the supplier.
          *
          * @return the supplied stream, possibly {@code null}
@@ -4726,9 +12576,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         /**
          * Closes the supplied stream, joining an ongoing close when necessary. The supplier is never invoked here: if it
          * has never been called, there is nothing to close and this supplier is just marked closed, and after a failed
-         * call it is not invoked again. A
-         * failed call leaves a stream to close only when it failed for re-entering this supplier although the supplier
-         * still returned a stream: that stream is closed here, or immediately by the failing call when this handler is
+         * call it is not invoked again. A failed call leaves a stream to close only if the supplier was re-entered and
+         * the supplier still returned a stream. That stream is closed here, or immediately by the failing call when this handler is
          * already running or was re-entered while the supplier was running (in both cases no later close will run). In
          * those immediate-close cases the stream is closed after the failure is recorded and outside the lock, as
          * {@code ObjIteratorEx.defer} closes a rejected iterator: a failure of that close is suppressed on the recursion
@@ -4744,13 +12593,17 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     s.close();
                 }
             } finally {
-                synchronized (lock) {
-                    if (state == SUCCEEDED) {
-                        state = CLOSED; // before clearing supplied, see supply()
-                    }
+                releaseSupplied();
+            }
+        }
 
-                    supplied = null;
+        private void releaseSupplied() {
+            synchronized (lock) {
+                if (state == SUCCEEDED) {
+                    state = CLOSED; // before clearing supplied, see supply()
                 }
+
+                supplied = null;
             }
         }
 
@@ -4854,7 +12707,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
                     if (recursion != null && e != recursion) {
                         try {
-                            e.addSuppressed(recursion); // a fatal error: the recursion failure is kept as context
+                            addSuppressedIfDistinct(e, recursion); // a fatal error: the recursion failure is kept as context
                         } catch (final Throwable ignored) { //NOSONAR
                             // Recording context must not replace the fatal error, even if it runs out of memory.
                         }
@@ -4894,16 +12747,14 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final ThreadDeath | VirtualMachineError closeFailure) {
                 // The rejection exists before this close runs, so this fatal error is never the rejection itself.
                 try {
-                    closeFailure.addSuppressed(rejection);
+                    addSuppressedIfDistinct(closeFailure, rejection);
                 } catch (final Throwable ignored) { //NOSONAR
                     // Recording context must not replace the fatal error, even if it runs out of memory.
                 }
 
                 throw closeFailure;
             } catch (final Throwable closeFailure) { // NOSONAR: reported with the rejection
-                if (closeFailure != rejection) {
-                    rejection.addSuppressed(closeFailure);
-                }
+                addSuppressedIfDistinct(rejection, closeFailure);
             }
         }
 
@@ -4931,9 +12782,12 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Runnable closeHandler = () -> cleanup();
+         * AtomicInteger calls = new AtomicInteger();
+         * Runnable closeHandler = calls::incrementAndGet;
          * LocalRunnable local = LocalRunnable.wrap(closeHandler);
          * local.run();
+         * local.run();
+         * calls.get();   // returns 1
          * }</pre>
          *
          * @param closeHandler the close handler to wrap
@@ -4956,7 +12810,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * AutoCloseable closeable = resource;
+         * AutoCloseable closeable = new StringReader("example");
          * LocalRunnable local = LocalRunnable.wrap(closeable);
          * local.run();
          * }</pre>
@@ -5023,8 +12877,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     /**
      * The run-once handler a derived stage registers to close the stage it was derived from: what
      * {@link LocalRunnable#wrap(Runnable)} makes of {@code parent::close}, without the method-reference object.
-     * The first {@code run()} atomically claims the parent, releases the reference to it and closes it; every later
-     * call, from any thread, does nothing.
+     * The first call to {@code take()} claims the parent for the close stack or a direct {@code run()}.
+     * It clears the shared reference so later calls, from any thread, have nothing to close.
      */
     // deep review 2026-11-30 G18: saves another 16 bytes per pipeline stage (see RunOnceHandler).
     private static final class ParentCloseHandler implements LocalRunnable {
@@ -5038,17 +12892,20 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
         }
 
-        @SuppressWarnings("unused") // read and cleared through PARENT
         private volatile StreamBase<?, ?, ?, ?, ?, ?, ?, ?> parent;
 
         ParentCloseHandler(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> parent) {
             this.parent = parent;
         }
 
+        StreamBase<?, ?, ?, ?, ?, ?, ?, ?> take() {
+            return (StreamBase<?, ?, ?, ?, ?, ?, ?, ?>) PARENT.getAndSet(this, null);
+        }
+
         @SuppressWarnings("resource") // closed right below; a false positive, as in SequentialMappedStreamHolder.release()
         @Override
         public void run() {
-            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> s = (StreamBase<?, ?, ?, ?, ?, ?, ?, ?>) PARENT.getAndSet(this, null);
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> s = take();
 
             if (s != null) {
                 s.close();
@@ -5166,12 +13023,304 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return length == 0 ? 10 : (int) Math.min(MAX_MAP_MULTI_BUFFER_SIZE, Math.max(length + 1L, (long) (length * 1.75)));
     }
 
+    // Primitive symmetric differences consume the left stream first, then emit unmatched
+    // right-hand values in encounter order. Keep one primitive value while its run is pending.
+    interface SymmetricDifferenceCursor<E> extends IteratorEx<E> {
+        boolean selectOccurrences(E value, int occurrences);
+
+        int consumeBuffered(long limit);
+
+        default boolean nextUnmatched(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> owner, final Iterator<? extends E> values,
+                final Iterator<? extends Multiset.Entry<? extends E>> entries) {
+            int scanned = 0;
+            while (entries != null ? entries.hasNext() : values != null && values.hasNext()) {
+                if ((++scanned & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && owner.isClosed()) {
+                    return false;
+                }
+
+                if (entries != null) {
+                    final Multiset.Entry<? extends E> entry = entries.next();
+                    final int count = entry.count();
+                    if (count > 0 && selectOccurrences(entry.element(), count)) {
+                        return true;
+                    }
+                } else if (selectOccurrences(values.next(), 1)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        default long countOccurrences() {
+            long count = 0;
+            while (hasNext()) {
+                count = Math.addExact(count, consumeBuffered(Long.MAX_VALUE));
+            }
+            return count;
+        }
+
+        // A failed probe can follow an entire compact run. Report just the unconsumed
+        // suffix to a step or skip cursor so a retry never replays the successful part.
+        default void skipOccurrences(long n, final long[] left) {
+            try {
+                while (n > 0) {
+                    if (!hasNext()) {
+                        if (left != null) {
+                            left[0] = ObjIteratorEx.END_OF_SOURCE;
+                        }
+                        return;
+                    }
+
+                    n -= consumeBuffered(n);
+                }
+            } catch (final Throwable e) {
+                if (left != null) {
+                    left[0] = n;
+                }
+                throw e;
+            }
+        }
+    }
+
+    /**
+     * Direct-addressed frequency table for chars and shorts, grouped by the high byte.
+     * A short uses its unsigned bit pattern so all keys fit in the same 16-bit domain.
+     */
+    static final class Counts16 {
+        private int expandedPages;
+        long[][] pages;
+        // Initial totals for the two-phase iterators. Only the per-key counts change during traversal.
+        long total;
+        long nullCount;
+
+        private Counts16() {
+        }
+
+        /**
+         * Counts entries for intersection, difference or symmetric difference. Only symmetric
+         * difference needs null occurrences and validates that all other values have the required type.
+         *
+         * @param c input collection, possibly {@code null}
+         * @param type {@code Character.class} or {@code Short.class}
+         * @param symmetric whether to retain all unmatched occurrences from the collection
+         * @return the initial counts, with no pages allocated if there are no eligible keys
+         */
+        static Counts16 of(final Collection<?> c, final Class<?> type, final boolean symmetric) {
+            final Counts16 result = new Counts16();
+            if (N.isEmpty(c)) {
+                return result;
+            }
+
+            final var entries = InternalUtil.occurrenceEntries(c);
+            if (entries != null) {
+                for (final Multiset.Entry<?> entry : entries) {
+                    final int count = entry.count();
+                    if (count > 0) {
+                        final Object element = entry.element();
+                        if (symmetric || type.isInstance(element)) {
+                            result.add(element, count, type);
+                        }
+                    }
+                }
+            } else if (symmetric) {
+                for (final Object element : c) {
+                    result.add(element, 1, type);
+                }
+            } else if (type == Character.class) {
+                for (final Object element : c) {
+                    if (element instanceof Character key) {
+                        result.addKey(key, 1);
+                    }
+                }
+            } else {
+                for (final Object element : c) {
+                    if (element instanceof Short key) {
+                        result.addKey(key & 0xffff, 1);
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private void add(final Object element, final int count, final Class<?> type) {
+            if (element == null) {
+                nullCount += count;
+                total += count;
+            } else {
+                addKey(type == Character.class ? (Character) element : (Short) element & 0xffff, count);
+            }
+        }
+
+        private void addKey(final int key, final int count) {
+            final int high = key >>> 8;
+            final int low = key & 0xff;
+            total += count;
+
+            if (pages == null) {
+                pages = new long[256][];
+            }
+
+            long[] page = pages[high];
+            if (page == null || low >= page.length) {
+                page = allocatePage(page, low);
+                pages[high] = page;
+            }
+
+            page[low] += count;
+        }
+
+        private long[] allocatePage(final long[] page, final int low) {
+            // Sparse keys often use only the first few slots. Grow each page at most once.
+            // After repeated expansions on dense inputs, start subsequent pages at full size.
+            if (page == null) {
+                return new long[expandedPages >= 4 ? 256 : Math.max(16, low + 1)];
+            }
+
+            expandedPages++;
+            return Arrays.copyOf(page, 256);
+        }
+
+        static boolean removeOne(final long[][] pages, final int key) {
+            final long[] page = pages[(key >>> 8) & 0xff];
+            final int low = key & 0xff;
+            if (page == null || low >= page.length || page[low] == 0) {
+                return false;
+            }
+
+            page[low]--;
+            return true;
+        }
+
+        static int removeUpTo(final long[][] pages, final int key, final int limit) {
+            final long[] page = pages[(key >>> 8) & 0xff];
+            final int low = key & 0xff;
+            if (page == null || low >= page.length) {
+                return 0;
+            }
+
+            final int taken = (int) Math.min(limit, page[low]);
+            page[low] -= taken;
+            return taken;
+        }
+    }
+
+    /**
+     * Batches additions to a default multiset without reserving 256 KiB for a small alphabet.
+     * Preserve first insertion order so hash collisions and table growth match one add per element.
+     * Shorts use their unsigned bit pattern while counting and are restored before insertion.
+     */
+    static final class MultisetCounts16 {
+        private char[] order = new char[64];
+        private int size;
+        private final int[][] pages = new int[256][];
+
+        private int[] pageFor(final char key) {
+            final int high = key >>> 8;
+            int[] page = pages[high];
+            if (page == null) {
+                pages[high] = page = new int[256];
+            }
+            return page;
+        }
+
+        private void remember(final char key) {
+            if (size == order.length) {
+                order = Arrays.copyOf(order, size << 1);
+            }
+
+            order[size++] = key;
+        }
+
+        // Initial counts come from a prefix, once for each distinct key.
+        void seed(final char key, final int count) {
+            remember(key);
+            pageFor(key)[key & 0xff] = count;
+        }
+
+        // An array slice can hold at most Integer.MAX_VALUE elements.
+        void increment(final char key) {
+            if (pageFor(key)[key & 0xff]++ == 0) {
+                remember(key);
+            }
+        }
+
+        // Single adds must preserve Multiset's own exception when the key is already at the limit.
+        boolean tryIncrement(final char key) {
+            final int[] page = pageFor(key);
+            final int index = key & 0xff;
+            final int previous = page[index];
+            if (previous == Integer.MAX_VALUE) {
+                return false;
+            }
+            page[index] = previous + 1;
+            if (previous == 0) {
+                remember(key);
+            }
+            return true;
+        }
+
+        void copyCharsTo(final Multiset<Character> result) {
+            for (int i = 0; i < size; i++) {
+                final char key = order[i];
+                result.setCount(key, pages[key >>> 8][key & 0xff]);
+            }
+        }
+
+        void copyShortsTo(final Multiset<Short> result) {
+            for (int i = 0; i < size; i++) {
+                final char key = order[i];
+                result.setCount((short) key, pages[key >>> 8][key & 0xff]);
+            }
+        }
+    }
+
+    /** Shared sizing and hash functions for the primitive distinct sets and frequency tables. */
+    static final class PrimitiveHash {
+        static final int MAX_CAPACITY = 1 << 29;
+        static final int MAX_PROBES = 64;
+
+        private PrimitiveHash() {
+        }
+
+        static int tableSizeFor(final int expectedSize) {
+            // Source size is only an upper bound on distinct keys. Limit speculative allocation.
+            final int expected = Math.min(expectedSize, 256);
+            int capacity = 16;
+
+            while (threshold(capacity) < expected) {
+                capacity <<= 1;
+            }
+
+            return capacity;
+        }
+
+        // Grow only after this many keys. Twelve distinct keys still fit in the initial 16 slots.
+        static int threshold(final int capacity) {
+            return capacity - (capacity >>> 2);
+        }
+
+        static int mix(int x) {
+            x ^= x >>> 16;
+            x *= 0x7feb352d;
+            x ^= x >>> 15;
+            x *= 0x846ca68b;
+            return x ^ (x >>> 16);
+        }
+
+        static int mix(long x) {
+            x ^= x >>> 33;
+            x *= 0xff51afd7ed558ccdL;
+            x ^= x >>> 33;
+            x *= 0xc4ceb9fe1a85ec53L;
+            return (int) (x ^ (x >>> 33));
+        }
+    }
+
     // Boxing-free primitive open-addressing distinct sets shared by Array/Iterator Int/Float/Long/Double streams,
     // with a bounded probe fallback to HashSet on adversarial hash collisions.
     static final class IntDistinctSet {
-        private static final int MAX_TABLE_CAPACITY = 1 << 29;
-        private static final int MAX_PROBES = 64;
-
         private boolean hasZero;
         private int[] table;
         private int size;
@@ -5179,30 +13328,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         private Set<Integer> fallback;
 
         IntDistinctSet(final int expectedSize) {
-            final int cap = tableSizeFor(expectedSize);
+            final int cap = PrimitiveHash.tableSizeFor(expectedSize);
             table = new int[cap];
-            threshold = (cap >> 1) + (cap >> 2);
-        }
-
-        private static int tableSizeFor(final int expectedSize) {
-            // Review 2026-11-28: no lower clamp (as the Abstract*Stream count maps), so up to 12 expected keys get the
-            // 16-slot table (a clamp of 16 always grew it to 32, since 16 slots hold at most 12 before the 3/4 threshold).
-            final int clamped = Math.min(expectedSize, 256);
-            int cap = 16;
-
-            while (cap < MAX_TABLE_CAPACITY && (cap >> 1) + (cap >> 2) < clamped) {
-                cap <<= 1;
-            }
-
-            return cap;
-        }
-
-        private static int mix(int x) {
-            x ^= x >>> 16;
-            x *= 0x7feb352d;
-            x ^= x >>> 15;
-            x *= 0x846ca68b;
-            return x ^ (x >>> 16);
+            threshold = PrimitiveHash.threshold(cap);
         }
 
         boolean add(final int value) {
@@ -5221,7 +13349,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
             final int[] t = table;
             final int mask = t.length - 1;
-            int slot = mix(value) & mask;
+            int slot = PrimitiveHash.mix(value) & mask;
             int probes = 0;
 
             while (true) {
@@ -5230,7 +13358,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 if (existing == 0) {
                     t[slot] = value;
 
-                    if (++size >= threshold) {
+                    if (++size > threshold) {
                         grow();
                     }
 
@@ -5241,11 +13369,11 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     return false;
                 }
 
-                if (++probes >= MAX_PROBES) {
+                if (++probes >= PrimitiveHash.MAX_PROBES) {
                     // A 64-slot run is statistically expected on ordinary data once a linear-probing table at load
                     // 0.5..0.75 holds a few thousand values (cluster length grows with log n), so grow first. Only a
                     // long run in a sparse table (load < 1/4) indicates adversarial collisions -> HashSet fallback.
-                    if (size >= (t.length >> 2) && t.length < MAX_TABLE_CAPACITY) {
+                    if (size >= (t.length >> 2) && t.length < PrimitiveHash.MAX_CAPACITY) {
                         grow();
                         return add(value);
                     }
@@ -5261,7 +13389,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         private void grow() {
             final int[] old = table;
 
-            if (old.length >= MAX_TABLE_CAPACITY) {
+            if (old.length >= PrimitiveHash.MAX_CAPACITY) {
                 migrateToFallback();
                 return;
             }
@@ -5272,7 +13400,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
             for (final int v : old) {
                 if (v != 0) {
-                    int slot = mix(v) & mask;
+                    int slot = PrimitiveHash.mix(v) & mask;
 
                     while (next[slot] != 0) {
                         slot = (slot + 1) & mask;
@@ -5283,7 +13411,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
 
             table = next;
-            threshold = (newCap >> 1) + (newCap >> 2);
+            threshold = PrimitiveHash.threshold(newCap);
         }
 
         private void migrateToFallback() {
@@ -5301,9 +13429,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static final class LongDistinctSet {
-        private static final int MAX_TABLE_CAPACITY = 1 << 29;
-        private static final int MAX_PROBES = 64;
-
         private boolean hasZero;
         private long[] table;
         private int size;
@@ -5311,30 +13436,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         private Set<Long> fallback;
 
         LongDistinctSet(final int expectedSize) {
-            final int cap = tableSizeFor(expectedSize);
+            final int cap = PrimitiveHash.tableSizeFor(expectedSize);
             table = new long[cap];
-            threshold = (cap >> 1) + (cap >> 2);
-        }
-
-        private static int tableSizeFor(final int expectedSize) {
-            // Review 2026-11-28: no lower clamp (as the Abstract*Stream count maps), so up to 12 expected keys get the
-            // 16-slot table (a clamp of 16 always grew it to 32, since 16 slots hold at most 12 before the 3/4 threshold).
-            final int clamped = Math.min(expectedSize, 256);
-            int cap = 16;
-
-            while (cap < MAX_TABLE_CAPACITY && (cap >> 1) + (cap >> 2) < clamped) {
-                cap <<= 1;
-            }
-
-            return cap;
-        }
-
-        private static int mix(long x) {
-            x ^= x >>> 33;
-            x *= 0xff51afd7ed558ccdL;
-            x ^= x >>> 33;
-            x *= 0xc4ceb9fe1a85ec53L;
-            return (int) (x ^ (x >>> 33));
+            threshold = PrimitiveHash.threshold(cap);
         }
 
         boolean add(final long value) {
@@ -5353,7 +13457,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
             final long[] t = table;
             final int mask = t.length - 1;
-            int slot = mix(value) & mask;
+            int slot = PrimitiveHash.mix(value) & mask;
             int probes = 0;
 
             while (true) {
@@ -5362,7 +13466,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 if (existing == 0L) {
                     t[slot] = value;
 
-                    if (++size >= threshold) {
+                    if (++size > threshold) {
                         grow();
                     }
 
@@ -5373,11 +13477,11 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     return false;
                 }
 
-                if (++probes >= MAX_PROBES) {
+                if (++probes >= PrimitiveHash.MAX_PROBES) {
                     // A 64-slot run is statistically expected on ordinary data once a linear-probing table at load
                     // 0.5..0.75 holds a few thousand values (cluster length grows with log n), so grow first. Only a
                     // long run in a sparse table (load < 1/4) indicates adversarial collisions -> HashSet fallback.
-                    if (size >= (t.length >> 2) && t.length < MAX_TABLE_CAPACITY) {
+                    if (size >= (t.length >> 2) && t.length < PrimitiveHash.MAX_CAPACITY) {
                         grow();
                         return add(value);
                     }
@@ -5393,7 +13497,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         private void grow() {
             final long[] old = table;
 
-            if (old.length >= MAX_TABLE_CAPACITY) {
+            if (old.length >= PrimitiveHash.MAX_CAPACITY) {
                 migrateToFallback();
                 return;
             }
@@ -5404,7 +13508,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
             for (final long v : old) {
                 if (v != 0L) {
-                    int slot = mix(v) & mask;
+                    int slot = PrimitiveHash.mix(v) & mask;
 
                     while (next[slot] != 0L) {
                         slot = (slot + 1) & mask;
@@ -5415,7 +13519,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
 
             table = next;
-            threshold = (newCap >> 1) + (newCap >> 2);
+            threshold = PrimitiveHash.threshold(newCap);
         }
 
         private void migrateToFallback() {

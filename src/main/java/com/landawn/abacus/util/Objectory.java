@@ -32,13 +32,10 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.atomic.AtomicLong;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.logging.Logger;
-import com.landawn.abacus.logging.LoggerFactory;
 
 /**
  * A factory class for creating and recycling commonly used objects to reduce memory allocation overhead.
@@ -54,8 +51,12 @@ import com.landawn.abacus.logging.LoggerFactory;
  *
  * <p><b>Important:</b> Recycle only objects obtained from the matching {@code create*} method,
  * recycle each object at most once, and do not access it after recycling because another caller
- * may immediately acquire the same instance. Failing to recycle an acquired object only reduces
- * pool efficiency; it does not leak an external resource.</p>
+ * may immediately acquire the same instance. Callers remain responsible for closing the
+ * underlying streams they supply.</p>
+ *
+ * <p>Recycling an open writer flushes pending output. If a destination write or flush has
+ * already failed, recycling does not retry that operation. A write may have transferred
+ * part of its input before failing, so discard the failed output or check it before retrying.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -81,10 +82,6 @@ import com.landawn.abacus.logging.LoggerFactory;
 @Beta
 public final class Objectory {
 
-    private static final Logger logger = LoggerFactory.getLogger(Objectory.class);
-
-    private static final AtomicLong created = new AtomicLong();
-
     /** Number of bytes in one kibibyte, used to express the buffer sizes below. */
     static final int KB = 1024;
 
@@ -107,7 +104,7 @@ public final class Objectory {
      * {@link BufferedWriter} and the fast-path cutoff of every {@link BufferedReader} with it. A different
      * default buffer size should be chosen and measured on its own merits, not derived from this note.</p>
      */
-    static final int BUFFER_SIZE = Math.min(Math.max(IOUtil.MAX_MEMORY_IN_MB, KB * 16), 128 * KB);
+    static final int BUFFER_SIZE = Math.clamp(IOUtil.RuntimeInfo.MAX_MEMORY_IN_MB, 16 * KB, 128 * KB);
 
     private static final int POOL_SIZE_FOR_COLLECTION = 256;
 
@@ -115,11 +112,14 @@ public final class Objectory {
 
     private static final int POOLABLE_SIZE = 8192;
 
+    // Allow ordinary ArrayList growth past the size limit, but discard disproportionate reservations.
+    private static final int MAX_POOLED_LIST_CAPACITY = 2 * POOLABLE_SIZE;
+
     private static final int POOLABLE_ARRAY_LENGTH = 128;
 
-    private static final int MAX_ARRAY_POOL_SIZE = IOUtil.IS_PLATFORM_ANDROID ? 8 : 64;
+    private static final int MAX_ARRAY_POOL_SIZE = IOUtil.RuntimeInfo.IS_PLATFORM_ANDROID ? 8 : 64;
 
-    private static final int MAX_ARRAY_LENGTH = IOUtil.IS_PLATFORM_ANDROID ? 128 : 1024;
+    private static final int MAX_ARRAY_LENGTH = IOUtil.RuntimeInfo.IS_PLATFORM_ANDROID ? 128 : 1024;
 
     @SuppressWarnings("unchecked")
     private static final Queue<Object[]>[] objectArrayPool = new Queue[POOLABLE_ARRAY_LENGTH + 1]; // indexed by array length, capped at POOLABLE_ARRAY_LENGTH
@@ -362,7 +362,6 @@ public final class Objectory {
             }
         }
 
-        // logCreated("createObjectArray");
         return new Object[size];
     }
 
@@ -387,7 +386,8 @@ public final class Objectory {
      * @see #createCharArrayBuffer(int)
      */
     public static char[] createCharArrayBuffer() {
-        return createCharArrayBuffer(BUFFER_SIZE);
+        final char[] cached = charArrayBufferPool.poll();
+        return cached != null ? cached : new char[BUFFER_SIZE];
     }
 
     /**
@@ -417,21 +417,7 @@ public final class Objectory {
     public static char[] createCharArrayBuffer(final int capacity) throws IllegalArgumentException {
         N.checkArgNotNegative(capacity, cs.capacity);
 
-        if (capacity > BUFFER_SIZE) {
-            // logCreated("createCharArrayBuffer");
-
-            return new char[capacity];
-        }
-
-        char[] cbuf = charArrayBufferPool.poll();
-
-        if (cbuf == null) {
-            logCreated("createCharArrayBuffer");
-
-            cbuf = new char[BUFFER_SIZE];
-        }
-
-        return cbuf;
+        return capacity > BUFFER_SIZE ? new char[capacity] : createCharArrayBuffer();
     }
 
     /**
@@ -455,7 +441,8 @@ public final class Objectory {
      * @see #createByteArrayBuffer(int)
      */
     public static byte[] createByteArrayBuffer() {
-        return createByteArrayBuffer(BUFFER_SIZE);
+        final byte[] cached = byteArrayBufferPool.poll();
+        return cached != null ? cached : new byte[BUFFER_SIZE];
     }
 
     /**
@@ -485,21 +472,7 @@ public final class Objectory {
     public static byte[] createByteArrayBuffer(final int capacity) throws IllegalArgumentException {
         N.checkArgNotNegative(capacity, cs.capacity);
 
-        if (capacity > BUFFER_SIZE) {
-            // logCreated("createByteArrayBuffer");
-
-            return new byte[capacity];
-        }
-
-        byte[] bbuf = byteArrayBufferPool.poll();
-
-        if (bbuf == null) {
-            logCreated("createByteArrayBuffer");
-
-            bbuf = new byte[BUFFER_SIZE];
-        }
-
-        return bbuf;
+        return capacity > BUFFER_SIZE ? new byte[capacity] : createByteArrayBuffer();
     }
 
     /**
@@ -525,7 +498,8 @@ public final class Objectory {
      * @see #createStringBuilder(int)
      */
     public static StringBuilder createStringBuilder() {
-        return createStringBuilder(BUFFER_SIZE);
+        final StringBuilder cached = stringBuilderPool.poll();
+        return cached != null ? cached : new StringBuilder(BUFFER_SIZE);
     }
 
     /**
@@ -559,19 +533,7 @@ public final class Objectory {
     public static StringBuilder createStringBuilder(final int initialCapacity) throws IllegalArgumentException {
         N.checkArgNotNegative(initialCapacity, cs.initialCapacity);
 
-        if (initialCapacity > BUFFER_SIZE) {
-            return new StringBuilder(initialCapacity);
-        }
-
-        StringBuilder sb = stringBuilderPool.poll();
-
-        if (sb == null) {
-            logCreated("createStringBuilder");
-
-            sb = new StringBuilder(BUFFER_SIZE);
-        }
-
-        return sb;
+        return initialCapacity > BUFFER_SIZE ? new StringBuilder(initialCapacity) : createStringBuilder();
     }
 
     /**
@@ -596,7 +558,8 @@ public final class Objectory {
      * @see #createByteArrayOutputStream(int)
      */
     public static ByteArrayOutputStream createByteArrayOutputStream() {
-        return createByteArrayOutputStream(BUFFER_SIZE);
+        final ByteArrayOutputStream cached = byteArrayOutputStreamPool.poll();
+        return cached != null ? cached : new ByteArrayOutputStream(BUFFER_SIZE);
     }
 
     /**
@@ -626,21 +589,7 @@ public final class Objectory {
     public static ByteArrayOutputStream createByteArrayOutputStream(final int initialCapacity) throws IllegalArgumentException {
         N.checkArgNotNegative(initialCapacity, cs.initialCapacity);
 
-        if (initialCapacity > BUFFER_SIZE) {
-            // logCreated("createByteArrayOutputStream");
-
-            return new ByteArrayOutputStream(initialCapacity);
-        }
-
-        ByteArrayOutputStream os = byteArrayOutputStreamPool.poll();
-
-        if (os == null) {
-            logCreated("createByteArrayOutputStream");
-
-            os = new ByteArrayOutputStream(BUFFER_SIZE);
-        }
-
-        return os;
+        return initialCapacity > BUFFER_SIZE ? new ByteArrayOutputStream(initialCapacity) : createByteArrayOutputStream();
     }
 
     /**
@@ -665,17 +614,13 @@ public final class Objectory {
      *         if the pool is empty
      */
     public static java.io.BufferedWriter createBufferedWriter() {
-        BufferedWriter bw = bufferedWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedWriter"); //NOSONAR
-
-            bw = new BufferedWriter();
-        } else {
-            bw.reinit();
+        final BufferedWriter cached = bufferedWriterPool.poll();
+        if (cached == null) {
+            return new BufferedWriter();
         }
 
-        return bw;
+        cached.reinit();
+        return cached;
     }
 
     /**
@@ -704,17 +649,13 @@ public final class Objectory {
     public static java.io.BufferedWriter createBufferedWriter(final OutputStream os) throws IllegalArgumentException {
         N.checkArgNotNull(os, cs.os);
 
-        BufferedWriter bw = bufferedWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedWriter");
-
-            bw = new BufferedWriter(os);
-        } else {
-            bw.reinit(os);
+        final BufferedWriter cached = bufferedWriterPool.poll();
+        if (cached == null) {
+            return new BufferedWriter(os);
         }
 
-        return bw;
+        cached.reinit(os);
+        return cached;
     }
 
     /**
@@ -726,16 +667,10 @@ public final class Objectory {
      * {@link #createBufferedCsvWriter()} or any of their {@code OutputStream}/{@code Writer} overloads,
      * including this method).
      *
-     * <p><b>A pass-through result is not a second handle.</b> Only a {@link java.io.BufferedWriter} that
-     * this class did not create is exempt from pooling: {@link #recycle(java.io.BufferedWriter)} pools any
-     * of this class's own writers by runtime type and cannot tell that the caller still owns it. Such an
-     * instance must be recycled exactly once in total, through whichever handle owns it; recycling both
-     * handles puts the same instance in the pool twice, and two later borrowers are then handed the same
-     * writer. Test for the pass-through first, as this library does internally, and skip the recycle call
-     * when the argument was already buffered:
-     * {@code final boolean buffered = writer instanceof java.io.BufferedWriter;}.</p>
-     *
-     * <p>After use, the writer should be recycled using {@link #recycle(java.io.BufferedWriter)}.</p>
+     * <p><b>Ownership.</b> If the returned writer is the argument itself, the original owner
+     * remains responsible for it. Recycle only a newly created wrapper. Returning a borrowed
+     * writer detaches it from the original destination and allows another caller to reuse it
+     * immediately. A stale reference cannot distinguish the next caller's use from its own.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -761,17 +696,13 @@ public final class Objectory {
             return (java.io.BufferedWriter) writer;
         }
 
-        BufferedWriter bw = bufferedWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedWriter");
-
-            bw = new BufferedWriter(writer);
-        } else {
-            bw.reinit(writer);
+        final BufferedWriter cached = bufferedWriterPool.poll();
+        if (cached == null) {
+            return new BufferedWriter(writer);
         }
 
-        return bw;
+        cached.reinit(writer);
+        return cached;
     }
 
     /**
@@ -798,17 +729,13 @@ public final class Objectory {
      *         instance if the pool is empty
      */
     public static BufferedXmlWriter createBufferedXmlWriter() {
-        BufferedXmlWriter bw = bufferedXmlWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedXmlWriter"); //NOSONAR
-
-            bw = new BufferedXmlWriter();
-        } else {
-            bw.reinit();
+        final BufferedXmlWriter cached = bufferedXmlWriterPool.poll();
+        if (cached == null) {
+            return new BufferedXmlWriter();
         }
 
-        return bw;
+        cached.reinit();
+        return cached;
     }
 
     /**
@@ -835,17 +762,13 @@ public final class Objectory {
     public static BufferedXmlWriter createBufferedXmlWriter(final OutputStream os) throws IllegalArgumentException {
         N.checkArgNotNull(os, cs.os);
 
-        BufferedXmlWriter bw = bufferedXmlWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedXmlWriter");
-
-            bw = new BufferedXmlWriter(os);
-        } else {
-            bw.reinit(os);
+        final BufferedXmlWriter cached = bufferedXmlWriterPool.poll();
+        if (cached == null) {
+            return new BufferedXmlWriter(os);
         }
 
-        return bw;
+        cached.reinit(os);
+        return cached;
     }
 
     /**
@@ -873,17 +796,13 @@ public final class Objectory {
     public static BufferedXmlWriter createBufferedXmlWriter(final Writer writer) throws IllegalArgumentException {
         N.checkArgNotNull(writer, cs.writer);
 
-        BufferedXmlWriter bw = bufferedXmlWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedXmlWriter");
-
-            bw = new BufferedXmlWriter(writer);
-        } else {
-            bw.reinit(writer);
+        final BufferedXmlWriter cached = bufferedXmlWriterPool.poll();
+        if (cached == null) {
+            return new BufferedXmlWriter(writer);
         }
 
-        return bw;
+        cached.reinit(writer);
+        return cached;
     }
 
     /**
@@ -908,17 +827,13 @@ public final class Objectory {
      *         instance if the pool is empty
      */
     public static BufferedJsonWriter createBufferedJsonWriter() {
-        BufferedJsonWriter bw = bufferedJsonWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedJsonWriter"); //NOSONAR
-
-            bw = new BufferedJsonWriter();
-        } else {
-            bw.reinit();
+        final BufferedJsonWriter cached = bufferedJsonWriterPool.poll();
+        if (cached == null) {
+            return new BufferedJsonWriter();
         }
 
-        return bw;
+        cached.reinit();
+        return cached;
     }
 
     /**
@@ -945,17 +860,13 @@ public final class Objectory {
     public static BufferedJsonWriter createBufferedJsonWriter(final OutputStream os) throws IllegalArgumentException {
         N.checkArgNotNull(os, cs.os);
 
-        BufferedJsonWriter bw = bufferedJsonWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedJsonWriter");
-
-            bw = new BufferedJsonWriter(os);
-        } else {
-            bw.reinit(os);
+        final BufferedJsonWriter cached = bufferedJsonWriterPool.poll();
+        if (cached == null) {
+            return new BufferedJsonWriter(os);
         }
 
-        return bw;
+        cached.reinit(os);
+        return cached;
     }
 
     /**
@@ -983,17 +894,13 @@ public final class Objectory {
     public static BufferedJsonWriter createBufferedJsonWriter(final Writer writer) throws IllegalArgumentException {
         N.checkArgNotNull(writer, cs.writer);
 
-        BufferedJsonWriter bw = bufferedJsonWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedJsonWriter");
-
-            bw = new BufferedJsonWriter(writer);
-        } else {
-            bw.reinit(writer);
+        final BufferedJsonWriter cached = bufferedJsonWriterPool.poll();
+        if (cached == null) {
+            return new BufferedJsonWriter(writer);
         }
 
-        return bw;
+        cached.reinit(writer);
+        return cached;
     }
 
     /**
@@ -1020,17 +927,13 @@ public final class Objectory {
      *         instance if the pool is empty
      */
     public static BufferedCsvWriter createBufferedCsvWriter() {
-        BufferedCsvWriter bw = CsvUtil.isBackSlashEscapeCharForWrite() ? backSlashBufferedCsvWriterPool.poll() : bufferedCsvWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedCsvWriter"); //NOSONAR
-
-            bw = new BufferedCsvWriter();
-        } else {
-            bw.reinit();
+        final BufferedCsvWriter cached = pollCsvWriter();
+        if (cached == null) {
+            return new BufferedCsvWriter();
         }
 
-        return bw;
+        cached.reinit();
+        return cached;
     }
 
     /**
@@ -1057,17 +960,13 @@ public final class Objectory {
     public static BufferedCsvWriter createBufferedCsvWriter(final OutputStream os) throws IllegalArgumentException {
         N.checkArgNotNull(os, cs.os);
 
-        BufferedCsvWriter bw = CsvUtil.isBackSlashEscapeCharForWrite() ? backSlashBufferedCsvWriterPool.poll() : bufferedCsvWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedCsvWriter");
-
-            bw = new BufferedCsvWriter(os);
-        } else {
-            bw.reinit(os);
+        final BufferedCsvWriter cached = pollCsvWriter();
+        if (cached == null) {
+            return new BufferedCsvWriter(os);
         }
 
-        return bw;
+        cached.reinit(os);
+        return cached;
     }
 
     /**
@@ -1095,17 +994,17 @@ public final class Objectory {
     public static BufferedCsvWriter createBufferedCsvWriter(final Writer writer) throws IllegalArgumentException {
         N.checkArgNotNull(writer, cs.writer);
 
-        BufferedCsvWriter bw = CsvUtil.isBackSlashEscapeCharForWrite() ? backSlashBufferedCsvWriterPool.poll() : bufferedCsvWriterPool.poll();
-
-        if (bw == null) {
-            logCreated("createBufferedCsvWriter");
-
-            bw = new BufferedCsvWriter(writer);
-        } else {
-            bw.reinit(writer);
+        final BufferedCsvWriter cached = pollCsvWriter();
+        if (cached == null) {
+            return new BufferedCsvWriter(writer);
         }
 
-        return bw;
+        cached.reinit(writer);
+        return cached;
+    }
+
+    private static BufferedCsvWriter pollCsvWriter() {
+        return (CsvUtil.isBackSlashEscapeCharForWrite() ? backSlashBufferedCsvWriterPool : bufferedCsvWriterPool).poll();
     }
 
     /**
@@ -1135,17 +1034,13 @@ public final class Objectory {
     public static java.io.BufferedReader createBufferedReader(final String str) throws IllegalArgumentException {
         N.checkArgNotNull(str, cs.str);
 
-        final BufferedReader br = bufferedReaderPool.poll();
-
-        if (br == null) {
-            logCreated("createBufferedReader");
-
+        final BufferedReader cached = bufferedReaderPool.poll();
+        if (cached == null) {
             return new BufferedReader(str);
-        } else {
-            br.reinit(str);
-
-            return br;
         }
+
+        cached.reinit(str);
+        return cached;
     }
 
     /**
@@ -1176,17 +1071,13 @@ public final class Objectory {
     public static java.io.BufferedReader createBufferedReader(final InputStream is) throws IllegalArgumentException {
         N.checkArgNotNull(is, cs.is);
 
-        final BufferedReader br = bufferedReaderPool.poll();
-
-        if (br == null) {
-            logCreated("createBufferedReader");
-
+        final BufferedReader cached = bufferedReaderPool.poll();
+        if (cached == null) {
             return new BufferedReader(is);
-        } else {
-            br.reinit(is);
-
-            return br;
         }
+
+        cached.reinit(is);
+        return cached;
     }
 
     /**
@@ -1196,17 +1087,14 @@ public final class Objectory {
      * pooled readers (anything obtained from {@link #createBufferedReader(String)},
      * {@link #createBufferedReader(InputStream)} or this method).
      *
-     * <p><b>A pass-through result is not a second handle.</b> Only a {@link java.io.BufferedReader} that
-     * this class did not create is exempt from pooling: {@link #recycle(java.io.BufferedReader)} pools any
-     * of this class's own readers by runtime type and cannot tell that the caller still owns it. Recycling
-     * a pass-through result therefore resets the caller's reader, detaching it from its source, and if the
-     * caller recycles it too the same instance is placed in the pool twice and later handed to two
-     * borrowers at once. Such an instance must be recycled exactly once in total, through whichever handle
-     * owns it. Test for the pass-through first, as this library does internally, and skip the recycle call
-     * when the argument was already buffered:
-     * {@code final boolean buffered = reader instanceof java.io.BufferedReader;}.</p>
+     * <p><b>Ownership.</b> If the returned reader is the argument itself, the original owner
+     * remains responsible for it. Recycle only a newly created wrapper. Returning a borrowed
+     * reader detaches it from the original source and allows another caller to reuse it
+     * immediately. A stale reference cannot distinguish the next caller's use from its own.</p>
      *
-     * <p>After use, the reader should be recycled using {@link #recycle(java.io.BufferedReader)}.</p>
+     * <p>If the source closes a newly created wrapper while supplying input, its internal
+     * buffer stays reserved until the source returns. Recursive reads, skips or readiness
+     * checks on that wrapper from a source callback throw {@link IllegalStateException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1232,47 +1120,25 @@ public final class Objectory {
             return (java.io.BufferedReader) reader;
         }
 
-        final BufferedReader br = bufferedReaderPool.poll();
-
-        if (br == null) {
-            logCreated("createBufferedReader");
-
+        final BufferedReader cached = bufferedReaderPool.poll();
+        if (cached == null) {
             return new BufferedReader(reader);
-        } else {
-            br.reinit(reader);
-
-            return br;
         }
-    }
 
-    /**
-     * Logs creation of a new object when the pool is exhausted.
-     * This helps monitor pool efficiency and detect potential memory issues.
-     *
-     * @param methodName the name of the method creating the object
-     */
-    private static void logCreated(final String methodName) {
-        if (logger.isWarnEnabled()) {
-            final long count = created.incrementAndGet();
-
-            if ((count % 1000) == 0) {
-                logger.warn("The " + count + "th cacheable object is created by " + methodName,
-                        new RuntimeException("No error. It's only for debug to print stack trace:"));
-            }
-        }
+        cached.reinit(reader);
+        return cached;
     }
 
     /**
      * Returns a {@code List} to the object pool for reuse.
-     * The list is cleared before being added to the pool. A list that is already empty also releases its
-     * backing array, so an emptied list, or a preallocated one never filled, cannot keep a large array pooled; a non-empty list
-     * keeps its capacity, so reusing it for a similar size allocates nothing. Current size does not bound that capacity:
-     * a non-empty list that was preallocated or previously held more elements can retain a larger backing array.
-     * A {@code null} list,
-     * a list whose size exceeds the internal poolable-size limit, or a list
-     * offered when the pool is already full is silently ignored (not pooled).
+     * The list is cleared before reuse. An already empty list releases its backing array.
+     * Nonempty lists normally keep their capacity. When the runtime permits the library to
+     * inspect the backing array, the pool also releases unusually large reservations left
+     * by a previous growth or a call to {@link ArrayList#ensureCapacity(int)}.
+     *
+     * <p>A null list, one above the poolable size limit or one offered to a full pool is ignored.
      * Only an exact {@link ArrayList} instance, as produced by {@link #createList()},
-     * is eligible; other {@code List} implementations are left unchanged.
+     * is eligible. Other {@code List} implementations are left unchanged.</p>
      *
      * <p>This method should be called in a {@code finally} block to ensure
      * proper recycling:</p>
@@ -1298,14 +1164,17 @@ public final class Objectory {
         }
 
         if (listPool.size() < POOL_SIZE_FOR_COLLECTION) {
-            if (list.isEmpty()) {
-                // Releases the backing array without copying: trimming an empty ArrayList allocates nothing.
-                ((ArrayList<?>) list).trimToSize();
-            } else {
-                // Trimming here would copy the elements into a new array only to clear it, on every recycle of a
-                // list whose capacity exceeds its size. Keep that capacity for reuse; the current size alone
-                // cannot reveal a larger allocation made before elements were removed or through ensureCapacity.
+            boolean trim = list.isEmpty();
+            if (!trim) {
+                final Object[] storage = InternalUtil.getInternalArray(list);
+                trim = storage != null && storage.length > MAX_POOLED_LIST_CAPACITY;
                 list.clear();
+            }
+
+            // Trimming after clear only drops the old array. Trimming a populated list
+            // would first copy every element, even though we are discarding them all.
+            if (trim) {
+                ((ArrayList<?>) list).trimToSize();
             }
 
             listPool.offer(list);
@@ -1379,9 +1248,8 @@ public final class Objectory {
      * Returns an {@code Object[]} to the object pool for reuse.
      * The array is cleared (all elements set to {@code null}) before being
      * added to the pool. A {@code null} array, an empty array, an array longer
-     * than the maximum poolable length ({@code 128}), a covariant array such as
-     * {@code String[]}, or an array offered when the per-length pool is already
-     * full is silently ignored (not pooled).
+     * than the maximum poolable length ({@code 128}), or a covariant array such as
+     * {@code String[]} is ignored. An eligible array is cleared even if its queue is full.
      * Arrays are pooled in separate queues keyed by their exact length.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1411,7 +1279,7 @@ public final class Objectory {
                 arrayQueue = objectArrayPool[length];
 
                 if (arrayQueue == null) {
-                    final int poolSize = N.min(MAX_ARRAY_POOL_SIZE, MAX_ARRAY_LENGTH / length);
+                    final int poolSize = Math.min(MAX_ARRAY_POOL_SIZE, MAX_ARRAY_LENGTH / length);
                     arrayQueue = new ArrayBlockingQueue<>(poolSize);
                     OBJECT_ARRAY_POOL_HANDLE.setRelease(objectArrayPool, length, arrayQueue);
                 }
@@ -1555,10 +1423,9 @@ public final class Objectory {
     }
 
     /**
-     * Returns a {@link BufferedXmlWriter} to the object pool for reuse.
-     * The writer's buffer is flushed to its underlying target and the writer is
-     * reset and returned to the pool (even if flushing fails). A {@code null} writer is silently
-     * ignored.
+     * Flushes an open {@link BufferedXmlWriter} to its destination and returns it to the pool.
+     * The writer is reset even if flushing fails. Closed writers and {@code null} are ignored.
+     * A recursive recycle from the destination's write, flush or close method is ignored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1576,25 +1443,13 @@ public final class Objectory {
      * @see #createBufferedXmlWriter()
      */
     public static void recycle(final BufferedXmlWriter bw) throws UncheckedIOException {
-        if (bw == null) {
-            return;
-        }
-
-        try {
-            bw.flushBufferToDestination();
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            bw._reset();
-            bufferedXmlWriterPool.offer(bw);
-        }
+        recycleWriter(bw, true);
     }
 
     /**
-     * Returns a {@link BufferedJsonWriter} to the object pool for reuse.
-     * The writer's buffer is flushed to its underlying target and the writer is
-     * reset and returned to the pool (even if flushing fails). A {@code null} writer is silently
-     * ignored.
+     * Flushes an open {@link BufferedJsonWriter} to its destination and returns it to the pool.
+     * The writer is reset even if flushing fails. Closed writers and {@code null} are ignored.
+     * A recursive recycle from the destination's write, flush or close method is ignored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1612,26 +1467,15 @@ public final class Objectory {
      * @see #createBufferedJsonWriter()
      */
     public static void recycle(final BufferedJsonWriter bw) throws UncheckedIOException {
-        if (bw == null) {
-            return;
-        }
-
-        try {
-            bw.flushBufferToDestination();
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            bw._reset();
-            bufferedJsonWriterPool.offer(bw);
-        }
+        recycleWriter(bw, true);
     }
 
     /**
      * Returns a {@link BufferedCsvWriter} to the object pool for reuse.
      * The writer's buffer is flushed to its underlying target and the writer is
      * reset and returned to the pool (even if flushing fails). Writers using a backslash escape
-     * character are pooled separately from those that do not. A {@code null}
-     * writer is silently ignored.
+     * character are pooled separately. Closed writers and {@code null} are ignored.
+     * A recursive recycle from the destination's write, flush or close method is ignored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1649,23 +1493,7 @@ public final class Objectory {
      * @see #createBufferedCsvWriter()
      */
     public static void recycle(final BufferedCsvWriter bw) throws UncheckedIOException {
-        if (bw == null) {
-            return;
-        }
-
-        try {
-            bw.flushBufferToDestination();
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            bw._reset();
-
-            if (bw.isBackSlash()) {
-                backSlashBufferedCsvWriterPool.offer(bw);
-            } else {
-                bufferedCsvWriterPool.offer(bw);
-            }
-        }
+        recycleWriter(bw, true);
     }
 
     /**
@@ -1673,10 +1501,11 @@ public final class Objectory {
      * The writer's buffer is flushed to its underlying target and the writer is
      * reset and returned to the pool (even if flushing fails). This method dispatches to the
      * appropriate pool based on the concrete writer type (the library's JSON,
-     * XML, CSV, or plain buffered writer). A {@code null} writer, or any writer
+     * XML, CSV, or plain buffered writer). A {@code null} or closed writer, or any writer
      * that is not one of these library types (for example a plain
      * {@link java.io.BufferedWriter} instance not created by this class), is
      * silently ignored.
+     * A recursive recycle from the destination's write, flush or close method is ignored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1695,19 +1524,40 @@ public final class Objectory {
      * @see #createBufferedWriter()
      */
     public static void recycle(final java.io.BufferedWriter writer) throws UncheckedIOException {
-        if (writer instanceof BufferedJsonWriter) {
-            recycle((BufferedJsonWriter) writer);
-        } else if (writer instanceof BufferedXmlWriter) {
-            recycle((BufferedXmlWriter) writer);
-        } else if (writer instanceof BufferedCsvWriter) {
-            recycle((BufferedCsvWriter) writer);
-        } else if (writer instanceof BufferedWriter bw) {
-            try {
+        recycleWriter(writer, true);
+    }
+
+    /**
+     * Releases a borrowed writer after its caller has already handled output. A successful
+     * export has flushed or drained the buffer. After a failure, retrying could duplicate
+     * partially written output or hide the original exception.
+     */
+    static void recycleWithoutFlush(final Writer writer) {
+        recycleWriter(writer, false);
+    }
+
+    private static void recycleWriter(final Writer writer, final boolean flush) {
+        // Reserve the writer before flushing. A callback must not be able to pool it twice.
+        if (!(writer instanceof BufferedWriter bw) || !bw.beginRecycle()) {
+            return;
+        }
+
+        try {
+            if (flush) {
                 bw.flushBufferToDestination();
-            } catch (final IOException e) {
-                throw new UncheckedIOException(e);
-            } finally {
-                bw._reset();
+            }
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        } finally {
+            bw._reset();
+
+            if (bw instanceof BufferedJsonWriter json) {
+                bufferedJsonWriterPool.offer(json);
+            } else if (bw instanceof BufferedXmlWriter xml) {
+                bufferedXmlWriterPool.offer(xml);
+            } else if (bw instanceof BufferedCsvWriter csv) {
+                (csv.isBackSlash() ? backSlashBufferedCsvWriterPool : bufferedCsvWriterPool).offer(csv);
+            } else {
                 bufferedWriterPool.offer(bw);
             }
         }
@@ -1716,8 +1566,9 @@ public final class Objectory {
     /**
      * Returns a {@link java.io.BufferedReader} to the object pool for reuse.
      * The reader is reset before being added to the pool. Only instances of the
-     * library's internal {@code BufferedReader} are pooled; a {@code null}
-     * reader or any other {@link java.io.BufferedReader} is silently ignored.
+     * library's internal {@code BufferedReader} are pooled. Closed readers, {@code null},
+     * readers still inside a source callback and other {@link java.io.BufferedReader}
+     * implementations are ignored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1736,7 +1587,7 @@ public final class Objectory {
      * @see #createBufferedReader(Reader)
      */
     public static void recycle(final java.io.BufferedReader reader) {
-        if (reader instanceof BufferedReader br) {
+        if (reader instanceof BufferedReader br && br.canRecycle()) {
             br._reset();
             bufferedReaderPool.offer(br);
         }

@@ -25,8 +25,11 @@ public abstract class AbstractOptionalType<T> extends AbstractType<T> {
     /** Standard field name for the actual value in map-based optional representations. */
     protected static final String VALUE = "value";
 
-    /** Lazily-initialized cached instance of the {@code Map<Object, Object>} type for subclass helpers. */
-    private static volatile Type<Map<Object, Object>> mapType = null;
+    // Built-in optional handlers only serialize the unwrapped value. Defer map lookup
+    // until a custom subclass asks for it, including when TypeFactory is starting up.
+    private static final class MapTypeHolder {
+        static final Type<Map<Object, Object>> TYPE = TypeFactory.getType("Map<Object, Object>");
+    }
 
     /**
      * Constructs an {@code AbstractOptionalType} with the specified type name.
@@ -40,29 +43,12 @@ public abstract class AbstractOptionalType<T> extends AbstractType<T> {
 
     /**
      * Returns the cached {@code Map<Object, Object>} type instance available to subclasses.
-     * <p>
-     * This method uses double-checked locking so the common (already-initialized) path is
-     * lock-free. Built-in optional handlers serialize unwrapped values directly rather than
-     * converting through {@code Map<Object, Object>}, while subclasses may use this helper for
-     * structured map representations.
-     * </p>
+     * The first call resolves the map type for subclasses with a structured representation.
      *
      * @return the shared {@code Type} instance for {@code Map<Object, Object>}
      */
     protected static Type<Map<Object, Object>> getMapType() {
-        Type<Map<Object, Object>> local = mapType;
-
-        if (local == null) {
-            synchronized (AbstractOptionalType.class) {
-                local = mapType;
-
-                if (local == null) {
-                    mapType = local = TypeFactory.getType("Map<Object, Object>");
-                }
-            }
-        }
-
-        return local;
+        return MapTypeHolder.TYPE;
     }
 
     /**

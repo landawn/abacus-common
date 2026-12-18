@@ -349,8 +349,10 @@ public class ImmutableMapEntryTypeTest extends TestBase {
         assertTrue(com.landawn.abacus.util.N.toJson(com.landawn.abacus.util.N.asMap(key, "x"), isoTs).contains("\"2020-09-13T12:26:40.123Z\""));
         assertEquals(key.getTime(), ((Map.Entry<Date, String>) dateKeyType.valueOf(json)).getKey().getTime());
 
-        // the default config (DateTimeFormat.LONG) keeps the type's own text for a date key, like the map writer
-        assertEquals("{\"2020-09-13T12:26:40Z\":\"x\"}", serializeEntryG014(dateKeyType, key, JsonSerConfig.create()));
+        // The default map-key text includes fractional seconds when omitting them would change the key.
+        final String defaultJson = serializeEntryG014(dateKeyType, key, JsonSerConfig.create());
+        assertEquals("{\"2020-09-13T12:26:40.123+00:00\":\"x\"}", defaultJson);
+        assertEquals(key, ((Map.Entry<Date, String>) dateKeyType.valueOf(defaultJson)).getKey());
 
         // writeLongAsString keeps a long key quoted even when quoteMapKey is off, like the map writer
         final Type longKeyType = createType("Map.ImmutableEntry<Long, String>");
@@ -437,7 +439,7 @@ public class ImmutableMapEntryTypeTest extends TestBase {
 
         assertEquals("{\"5\":\"x\"}", serializeRawEntryG114(objectKeyType, 5, "x", defaultConfig));
         assertEquals("{\"true\":1}", serializeRawEntryG114(objectKeyType, true, 1, defaultConfig));
-        assertEquals("{\"2020-09-13T12:26:40Z\":\"y\"}", serializeRawEntryG114(objectKeyType, new Date(1600000000123L), "y", defaultConfig));
+        assertEquals("{\"2020-09-13T12:26:40.123+00:00\":\"y\"}", serializeRawEntryG114(objectKeyType, new Date(1600000000123L), "y", defaultConfig));
         // the same text as a declared key type gives
         assertEquals(serializeRawEntryG114(createType("Map.ImmutableEntry<Integer, Object>"), 5, "x", defaultConfig),
                 serializeRawEntryG114(objectKeyType, 5, "x", defaultConfig));
@@ -614,9 +616,11 @@ public class ImmutableMapEntryTypeTest extends TestBase {
 
     @Test
     public void testStringOfAndEnumKeyAndXmlQuoteEscaping() throws IOException {
-        // stringOf goes through the map serializer, which dispatches on the runtime key/value classes (r162 behaviour).
+        // A declared alias controls the string form too. Raw mismatches below keep runtime dispatch.
         final Type<AbstractMap.SimpleImmutableEntry<String, Boolean>> boolIntEntryType = Type.of("Map.ImmutableEntry<String, BooleanInt>");
-        assertEquals("{\"flag\": true}", boolIntEntryType.stringOf(new AbstractMap.SimpleImmutableEntry<>("flag", Boolean.TRUE)));
+        final AbstractMap.SimpleImmutableEntry<String, Boolean> flag = new AbstractMap.SimpleImmutableEntry<>("flag", Boolean.TRUE);
+        assertEquals("{\"flag\": \"1\"}", boolIntEntryType.stringOf(flag));
+        assertEquals(flag, boolIntEntryType.valueOf(boolIntEntryType.stringOf(flag)));
 
         @SuppressWarnings({ "rawtypes", "unchecked" })
         final Type<AbstractMap.SimpleImmutableEntry> stringStringEntryType = (Type) Type.of("Map.ImmutableEntry<String, String>");

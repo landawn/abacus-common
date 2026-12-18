@@ -28,6 +28,52 @@ import org.junit.jupiter.api.Test;
 
 public class MapsReplaceTest extends MapsTestSupport {
 
+    @Test
+    void replacementChecksPresenceWithoutAccessingAbsentOrNullValuesTwice() {
+        final class Probe {
+            int hashes;
+
+            @Override
+            public int hashCode() {
+                hashes++;
+                return 7;
+            }
+        }
+
+        final Map<Probe, Integer> map = new HashMap<>();
+        final Probe present = new Probe();
+        final Probe absent = new Probe();
+        map.put(present, null);
+        present.hashes = 0;
+        assertNull(Maps.replace(map, absent, 1));
+        assertEquals(1, absent.hashes);
+        assertNull(Maps.replace(map, present, 2));
+        assertEquals(2, present.hashes);
+        assertEquals(2, map.get(present));
+    }
+
+    @Test
+    void rekeyingTakesOneSharedCapacityHintForTheSnapshot() {
+        final class CountedMap extends HashMap<String, Integer> {
+            int sizes;
+
+            @Override
+            public int size() {
+                sizes++;
+                return super.size();
+            }
+        }
+        final CountedMap map = new CountedMap();
+        map.put("x", 1);
+        map.put("y", 2);
+        Maps.replaceKeys(map, String::toUpperCase);
+        // One snapshot hint followed by a final size check.
+        assertEquals(2, map.sizes);
+        Maps.replaceKeys(map, String::toLowerCase, Integer::sum);
+        assertEquals(4, map.sizes);
+        assertEquals(Map.of("x", 1, "y", 2), map);
+    }
+
     private static BiMap<String, Integer> caseInsensitiveMap() {
         final BiMap<String, Integer> map = new BiMap<>(() -> new TreeMap<>(String.CASE_INSENSITIVE_ORDER), LinkedHashMap::new);
         map.put("x", 1);
@@ -38,6 +84,199 @@ public class MapsReplaceTest extends MapsTestSupport {
     // C-372: replaceKeys on a map whose key equivalence a scratch copy cannot reproduce
     private static Map<String, Integer> syncCaseInsensitive(final Object... kvs) {
         return Collections.synchronizedMap(caseInsensitive(kvs));
+    }
+
+    public static final class ConfigurableMap extends java.util.AbstractMap<String, Integer> {
+        private final Map<String, Integer> entries;
+
+        public ConfigurableMap() {
+            this(false);
+        }
+
+        ConfigurableMap(final boolean ignoreCase) {
+            entries = ignoreCase ? new TreeMap<>(String.CASE_INSENSITIVE_ORDER) : new LinkedHashMap<>();
+        }
+
+        @Override
+        public java.util.Set<Entry<String, Integer>> entrySet() {
+            return entries.entrySet();
+        }
+
+        @Override
+        public boolean containsKey(final Object key) {
+            return entries.containsKey(key);
+        }
+
+        @Override
+        public Integer get(final Object key) {
+            return entries.get(key);
+        }
+
+        @Override
+        public Integer put(final String key, final Integer value) {
+            return entries.put(key, value);
+        }
+    }
+
+    @Test
+    public void replaceKeysUsesPerInstanceKeyEquivalence() {
+        final Map<String, Integer> original = new ConfigurableMap(true);
+        original.put("first", 1);
+        original.put("second", 2);
+        final Function<String, String> rename = key -> key.equals("first") ? "a" : "A";
+
+        assertThrows(IllegalStateException.class, () -> Maps.replaceKeys(original, rename));
+        assertEquals(Map.of("first", 1, "second", 2), original);
+        Maps.replaceKeys(original, rename, Integer::sum);
+        assertEquals(Map.of("a", 3), original);
+    }
+
+    @Test
+    public void replaceKeysUsesTheExistingBiMapComparatorWhenItsSupplierChanges() {
+        final AtomicInteger calls = new AtomicInteger();
+        final BiMap<String, Integer> map = new BiMap<>(
+                () -> calls.getAndIncrement() == 0 ? new TreeMap<>(String.CASE_INSENSITIVE_ORDER) : new LinkedHashMap<>(), LinkedHashMap::new);
+        map.put("first", 1);
+        map.put("second", 2);
+        Maps.replaceKeys(map, key -> key.equals("first") ? "a" : "A", Integer::sum);
+        assertEquals(Map.of("a", 3), map);
+        assertEquals(Map.of(3, "a"), map.inverse());
+    }
+
+    @Test
+    public void rekeyPreservesReversedEncounterOrderOnSuccessAndRollback() {
+        for (int view = 0; view < 3; view++) {
+            final LinkedHashMap<String, Integer> source = new LinkedHashMap<>();
+            source.put("x1", 3);
+            source.put("y1", 1);
+            source.put("y2", 2);
+            source.put("x2", 4);
+            final Map<String, Integer> map = switch (view) {
+                case 0 -> source.reversed();
+                case 1 -> Collections.synchronizedMap(source.reversed());
+                default -> Collections.checkedMap(source.reversed(), String.class, Integer.class);
+            };
+
+            final List<String> original = List.of("x2", "y2", "y1", "x1");
+            assertThrows(IllegalStateException.class, () -> Maps.replaceKeys(map, k -> k.substring(0, 1)));
+            assertEquals(original, new ArrayList<>(map.keySet()));
+            final RuntimeException failure = new IllegalArgumentException();
+            assertSame(failure, assertThrows(IllegalArgumentException.class, () -> Maps.replaceKeys(map, k -> k.substring(0, 1), (a, b) -> {
+                throw failure;
+            })));
+            assertEquals(original, new ArrayList<>(map.keySet()));
+
+            Maps.replaceKeys(map, key -> key + "!");
+            assertEquals(List.of("x2!", "y2!", "y1!", "x1!"), new ArrayList<>(map.keySet()));
+            Maps.replaceKeys(map, key -> key.substring(0, 1), (a, b) -> a * 10 + b);
+            assertEquals(List.of("x", "y"), new ArrayList<>(map.keySet()));
+            assertEquals(List.of(43, 21), new ArrayList<>(map.values()));
+        }
+    }
+
+    @Test
+    public void rekeyPreservesAReversedBiMapIndexEvenWhenNoKeysMerge() {
+        final BiMap<String, Integer> map = new BiMap<>(() -> new LinkedHashMap<String, Integer>().reversed(), LinkedHashMap::new);
+        map.put("x1", 3);
+        map.put("y1", 1);
+        map.put("y2", 2);
+        final List<String> keys = List.of("y2", "y1", "x1");
+
+        assertThrows(IllegalArgumentException.class, () -> Maps.replaceKeys(map, key -> key.substring(0, 1), Integer::sum));
+        assertEquals(keys, new ArrayList<>(map.keySet()));
+        Maps.replaceKeys(Collections.synchronizedMap(map), key -> key + "!", Integer::sum);
+        assertEquals(List.of("y2!", "y1!", "x1!"), new ArrayList<>(map.keySet()));
+        Maps.replaceKeys(map, key -> key.substring(0, 2));
+        assertEquals(keys, new ArrayList<>(map.keySet()));
+        assertEquals(Map.of(1, "y1", 2, "y2", 3, "x1"), map.inverse());
+    }
+
+    @Test
+    public void rekeyDefersValueUniquenessThroughJdkBiMapWrappers() {
+        final BiMap<String, Integer> map = new BiMap<>(LinkedHashMap::new, LinkedHashMap::new);
+        for (final Map<String, Integer> view : List.of(Collections.synchronizedMap(map), Collections.checkedMap(map, String.class, Integer.class))) {
+            map.clear();
+            map.put("x1", 3);
+            map.put("y1", 1);
+            map.put("y2", 2);
+            map.put("x2", 4);
+            Maps.replaceKeys(view, k -> k.substring(0, 1), Integer::sum);
+            assertEquals(Map.of("x", 7, "y", 3), map);
+            assertEquals(Map.of(7, "x", 3, "y"), map.inverse());
+
+            map.put("y3", 4);
+            assertThrows(IllegalArgumentException.class, () -> Maps.replaceKeys(view, k -> k.substring(0, 1), Integer::sum));
+            assertEquals(Map.of(7, "x", 3, "y", 4, "y3"), map.inverse());
+        }
+    }
+
+    @Test
+    public void replaceKeysDefersValueUniquenessForWrappedBiMapIndexes() {
+        final BiMap<String, Integer> map = new BiMap<>(() -> Collections.synchronizedMap(new LinkedHashMap<>()), LinkedHashMap::new);
+        map.put("x1", 3);
+        map.put("y1", 1);
+        map.put("y2", 2);
+        map.put("x2", 4);
+
+        // Both groups temporarily have value 3. Only the final values must be unique.
+        Maps.replaceKeys(map, key -> key.substring(0, 1), Integer::sum);
+        assertEquals(List.of("x", "y"), new ArrayList<>(map.keySet()));
+        assertEquals(Map.of("x", 7, "y", 3), map);
+        assertEquals(Map.of(7, "x", 3, "y"), map.inverse());
+
+        map.put("y2", 4);
+        assertThrows(IllegalArgumentException.class, () -> Maps.replaceKeys(map, key -> key.substring(0, 1), Integer::sum));
+        assertEquals(Map.of(7, "x", 3, "y", 4, "y2"), map.inverse());
+
+        map.put("y3", 9);
+        Maps.replaceKeys(map, key -> key.substring(0, 1), (left, right) -> null);
+        assertEquals(Map.of("x", 7, "y", 9), map);
+        assertEquals(Map.of(7, "x", 9, "y"), map.inverse());
+    }
+
+    @Test
+    public void replaceKeysReportsRollbackFailureOnTheDuplicateException() {
+        final RuntimeException rollback = new IllegalArgumentException("restore");
+        final Map<String, Integer> map = Collections.synchronizedMap(new LinkedHashMap<>() {
+            private boolean restoring;
+
+            @Override
+            public void clear() {
+                super.clear();
+                restoring = true;
+            }
+
+            @Override
+            public Integer put(final String key, final Integer value) {
+                if (restoring && key.equals("first")) {
+                    throw rollback;
+                }
+                return super.put(key, value);
+            }
+        });
+        map.put("first", 1);
+        map.put("second", 2);
+
+        final IllegalStateException duplicate = assertThrows(IllegalStateException.class, () -> Maps.replaceKeys(map, key -> "duplicate"));
+        assertTrue(duplicate.getMessage().contains("first"));
+        assertEquals(List.of(rollback), Arrays.asList(duplicate.getSuppressed()));
+    }
+
+    @Test
+    public void replaceKeysRestoresEntriesWhenTheDestinationSilentlyDiscardsARenamedKey() {
+        final Map<String, Integer> map = new LinkedHashMap<>() {
+            @Override
+            protected boolean removeEldestEntry(final Map.Entry<String, Integer> eldest) {
+                return eldest.getKey().startsWith("new-") && size() > 1;
+            }
+        };
+        map.put("first", 1);
+        map.put("second", 2);
+
+        assertThrows(IllegalStateException.class, () -> Maps.replaceKeys(map, key -> "new-" + key));
+        assertEquals(Map.of("first", 1, "second", 2), map);
+        assertThrows(IllegalStateException.class, () -> Maps.replaceKeys(map, key -> "new-" + key, Integer::sum));
+        assertEquals(List.of("first", "second"), new ArrayList<>(map.keySet()));
     }
 
     // replace
@@ -518,24 +757,20 @@ public class MapsReplaceTest extends MapsTestSupport {
     }
 
     @Test
-    public void reviewFixes20260906_replaceKeysWithMergerCanLeaveTheMapEmpty() {
-        // Doc-only: the two-argument overload claimed "the map is left untouched" for an
-        // UnsupportedOperationException, but the body is clear() + putAll(), so a putAll that fails leaves the
-        // map EMPTY. The single-argument sibling already said so; this pins both.
+    public void replaceKeysRestoresSnapshotWhenPutAllFails() {
         final Map<String, Integer> withMerger = new NoPutAllLinkedHashMap<>();
         withMerger.put("a1", 1);
         withMerger.put("b1", 2);
         assertThrows(UnsupportedOperationException.class, () -> Maps.replaceKeys(withMerger, k -> k.substring(0, 1), Integer::sum));
-        assertTrue(withMerger.isEmpty());
+        assertEquals(CommonUtil.asMap("a1", 1, "b1", 2), withMerger);
 
         final Map<String, Integer> noMerger = new NoPutAllLinkedHashMap<>();
         noMerger.put("a", 1);
         noMerger.put("b", 2);
         assertThrows(UnsupportedOperationException.class, () -> Maps.replaceKeys(noMerger, String::toUpperCase));
-        assertTrue(noMerger.isEmpty());
+        assertEquals(CommonUtil.asMap("a", 1, "b", 2), noMerger);
 
-        // Control: a failure BEFORE the clear() - during conversion/merging - really does leave the map untouched,
-        // which is the half of the sentence that was right.
+        // Conversion failures precede any change to the map.
         final Map<String, Integer> untouched = new LinkedHashMap<>();
         untouched.put("a", 1);
         untouched.put("b", 2);

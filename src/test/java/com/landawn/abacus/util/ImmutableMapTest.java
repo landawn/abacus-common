@@ -5,6 +5,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -17,6 +18,15 @@ public class ImmutableMapTest extends TestBase {
 
     private static final class MutableImmutableNamedMap<K, V> extends HashMap<K, V> {
         private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    public void immutableWrappersRequireBackingStorageEvenWhenAlreadyUnmodifiable() {
+        for (final boolean isUnmodifiable : new boolean[] { false, true }) {
+            Assertions.assertThrows(NullPointerException.class, () -> new ImmutableMap<>(null, isUnmodifiable, true));
+            Assertions.assertThrows(NullPointerException.class, () -> new ImmutableSet<>(null, isUnmodifiable, true));
+            Assertions.assertThrows(NullPointerException.class, () -> new ImmutableList<>(null, isUnmodifiable, true));
+        }
     }
 
     @Test
@@ -447,6 +457,40 @@ public class ImmutableMapTest extends TestBase {
 
         Assertions.assertEquals(2, map.size());
         Assertions.assertEquals(2, backing.size());
+    }
+
+    @Test
+    public void testBuilderPutAllFromAccessOrderedBackingOrView() {
+        final Map<String, Integer> backing = new LinkedHashMap<>(16, 0.75f, true);
+        backing.put("a", 1);
+        backing.put("b", 2);
+        backing.put("c", 3);
+        final ImmutableMap.Builder<String, Integer> builder = ImmutableMap.builder(backing);
+
+        for (final Map<String, Integer> source : List.of(backing, ImmutableMap.wrap(backing), ImmutableMap.builder(backing).build())) {
+            Assertions.assertSame(builder, builder.putAll(source));
+            Assertions.assertEquals(List.of("a", "b", "c"), List.copyOf(backing.keySet()));
+        }
+
+        Assertions.assertEquals(4, builder.put("d", 4).build().size());
+        Assertions.assertThrows(IllegalStateException.class, () -> builder.putAll(backing));
+    }
+
+    @Test
+    public void testBuilderPutAllKeepsReplacementIdentityAndAccessOrder() {
+        final LinkedHashMap<String, String> backing = new LinkedHashMap<>(16, 0.75f, true);
+        backing.put("a", "first");
+        backing.put("b", "second");
+        final String replacement = new String("first");
+        final LinkedHashMap<String, String> source = new LinkedHashMap<>();
+        source.put("a", replacement);
+        source.put("b", "second");
+        final ImmutableMap.Builder<String, String> builder = ImmutableMap.builder(backing);
+
+        builder.putAll(ImmutableMap.wrap(source));
+        Assertions.assertSame(replacement, backing.firstEntry().getValue());
+        builder.putAll(ImmutableMap.wrap(source.reversed()));
+        Assertions.assertEquals(List.of("b", "a"), List.copyOf(builder.build().keySet()));
     }
 
     @Test

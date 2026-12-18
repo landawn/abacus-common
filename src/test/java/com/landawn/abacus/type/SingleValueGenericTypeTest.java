@@ -59,6 +59,21 @@ public class SingleValueGenericTypeTest extends TestBase {
     }
 
     @Test
+    public void namedApplicationHandlersSurviveGenericValueResolution() {
+        final String alias = "GenericBoxPrefixedString";
+        TypeFactory.registerType(alias, String.class, s -> "#" + s, s -> s.substring(1));
+
+        final Type<GenericBox<String>> scalar = TypeFactory.getType(GenericBox.class.getName() + "<" + alias + ">");
+        assertEquals("#abc", scalar.stringOf(GenericBox.of("abc")));
+        assertEquals("abc", scalar.valueOf("#abc").value);
+
+        final Type<ListBox<String>> list = TypeFactory.getType(ListBox.class.getName() + "<? extends " + alias + ">");
+        assertEquals("[\"#abc\"]", list.stringOf(ListBox.of(List.of("abc"))));
+        assertEquals(List.of("abc"), list.valueOf("[\"#abc\"]").value);
+        assertEquals("abc", Type.of(String.class).stringOf("abc"));
+    }
+
+    @Test
     public void unicodeNestedMapsAndGenericArraysPreserveDeclaredValues() {
         Type<GenericBox<Map<String, List<BigDecimal>>>> mapType = TypeFactory.getType(GenericBox.class.getName() + "<Map<String,List<BigDecimal>>>");
         Map<String, List<BigDecimal>> expected = Map.of("\u0000\uD83D\uDE00\uD800x\uFFFF", DECIMALS);

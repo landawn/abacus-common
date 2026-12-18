@@ -43,7 +43,7 @@ public class Tuple1Type<T1> extends AbstractTupleType<Tuple1<T1>> {
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private Tuple1Type(final Type<T1> t1Type) {
+    Tuple1Type(final Type<T1> t1Type) {
         super(ClassUtil.getCanonicalClassName(Tuple1.class) + SK.LESS_THAN + t1Type.name() + SK.GREATER_THAN,
                 ClassUtil.getSimpleClassName(Tuple1.class) + SK.LESS_THAN + t1Type.declaringName() + SK.GREATER_THAN, (Class) Tuple1.class, List.of(t1Type));
     }
@@ -55,7 +55,7 @@ public class Tuple1Type<T1> extends AbstractTupleType<Tuple1<T1>> {
      * @param converted the array of converted element values (must be of length 1)
      * @return a new {@code Tuple1} containing the single element
      * @throws NullPointerException if {@code converted} is {@code null}.
-     * @throws ArrayIndexOutOfBoundsException if {@code converted} contains fewer than 1 elements.
+     * @throws ArrayIndexOutOfBoundsException if {@code converted} is empty.
      */
     @SuppressWarnings("unchecked")
     @Override

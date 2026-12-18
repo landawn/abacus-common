@@ -88,8 +88,8 @@ public class JdkDurationType extends AbstractType<Duration> {
      * Converts a Duration to its string representation.
      * The duration is represented by {@link Duration#toString()} in ISO-8601 format.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back by {@link #valueOf(String)}
-     * without losing nanoseconds or overflowing a millisecond count.</p>
+     * <p>{@link #valueOf(String)} reads this form at nanosecond precision, including durations
+     * outside the range of a {@code long} millisecond count.</p>
      *
      * @param x the {@code Duration} to convert to string
      * @return the ISO-8601 duration string, or {@code null} if the input is {@code null}
@@ -127,7 +127,7 @@ public class JdkDurationType extends AbstractType<Duration> {
             return d;
         } else if (obj instanceof Number num) {
             // Overflow-checked: Number.longValue() silently wraps a value outside the long range.
-            return Duration.ofMillis(DurationType.toMillis(num));
+            return Duration.ofMillis(toMillis(num));
         } else if (obj instanceof com.landawn.abacus.util.Duration abacusDuration) {
             return Duration.ofMillis(abacusDuration.toMillis());
         }
@@ -245,6 +245,10 @@ public class JdkDurationType extends AbstractType<Duration> {
     }
 
     /**
+     * Preserves the fractional second when binding a duration to a JDBC millisecond column.
+     *
+     * @param duration the non-null duration to convert
+     * @return the exact number of milliseconds
      * @throws ArithmeticException if the duration has sub-millisecond precision or its millisecond count overflows a long
      */
     private static long exactMillis(final Duration duration) throws ArithmeticException {
@@ -256,47 +260,22 @@ public class JdkDurationType extends AbstractType<Duration> {
     }
 
     /**
-     * Appends the string representation of a Duration to an Appendable.
-     * The duration is written in ISO-8601 format with full nanosecond precision.
-     * If {@code x} is {@code null}, the literal {@code null} is appended.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * string form using the configured quotation character.
+     * Appends the unquoted ISO-8601 duration with nanosecond precision.
+     * A null reference appends the literal {@code null}.
      *
      * @param appendable the Appendable to write to
      * @param x the Duration to append
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if appending the ISO-8601 duration text or null literal to {@code appendable} fails
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final Duration x) throws NullPointerException, IOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(x.toString());
-        }
+        appendable.append(x == null ? NULL_STRING : x.toString());
     }
 
     /**
-     * Writes the character representation of a Duration to a CharacterWriter.
-     * The duration is written as lossless ISO-8601 text, quoted according to the configuration.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}, applying string quotation/escaping configuration.
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the ISO-8601 duration with the configured string quotation.
+     * A null reference writes the unquoted literal {@code null}.
      *
      * @param writer the CharacterWriter to write to
      * @param x the Duration to write; may be {@code null}

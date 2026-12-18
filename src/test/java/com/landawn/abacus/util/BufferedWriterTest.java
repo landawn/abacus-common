@@ -5,23 +5,172 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.TimeZone;
 
 import javax.xml.datatype.DatatypeFactory;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedIOException;
 
 public class BufferedWriterTest extends TestBase {
+
+    @Test
+    public void destinationCannotOverwriteTheArrayItIsReading() throws IOException {
+        final class InspectingWriter extends Writer {
+            BufferedWriter owner;
+            final StringBuilder content = new StringBuilder();
+
+            @Override
+            public void write(final char[] chars, final int off, final int len) throws IOException {
+                assertThrows(IOException.class, () -> owner.write("overwrite"));
+                assertThrows(IOException.class, owner::flush);
+                assertThrows(IOException.class, owner::close);
+                assertThrows(IllegalStateException.class, owner::_reset);
+                assertThrows(IllegalStateException.class, owner::reinit);
+                assertThrows(IllegalStateException.class, () -> owner.reinit(new StringWriter()));
+                content.append(chars, off, len);
+            }
+
+            @Override
+            public void flush() {
+                assertThrows(IOException.class, () -> owner.write("lost"));
+            }
+
+            @Override
+            public void close() {
+                // Caller retains the destination.
+            }
+        }
+
+        final InspectingWriter destination = new InspectingWriter();
+        final BufferedWriter writer = new BufferedWriter(destination);
+        destination.owner = writer;
+        writer.write("first");
+        writer.flush();
+        writer.write("second");
+        writer.flush();
+        assertEquals("firstsecond", destination.content.toString());
+        writer.close();
+    }
+
+    @Test
+    public void recycleDuringDirectWriteLeavesTheWriterWithItsBorrower() throws IOException {
+        final class RecyclingWriter extends StringWriter {
+            java.io.BufferedWriter owner;
+
+            @Override
+            public void write(final String text, final int start, final int length) {
+                Objectory.recycle(owner);
+                super.write(text, start, length);
+            }
+        }
+
+        final RecyclingWriter destination = new RecyclingWriter();
+        final java.io.BufferedWriter writer = Objectory.createBufferedWriter(destination);
+        destination.owner = writer;
+        final String data = "x".repeat(Objectory.BUFFER_SIZE + 1);
+        try {
+            writer.write(data);
+            writer.write("tail");
+        } finally {
+            Objectory.recycle(writer);
+        }
+        assertEquals(data + "tail", destination.toString());
+    }
+
+    @Test
+    public void destinationCannotRecycleTheWriterWhileDescribingItsOutput() throws IOException {
+        final class DescribingWriter extends StringWriter {
+            java.io.BufferedWriter owner;
+
+            @Override
+            public String toString() {
+                Objectory.recycle(owner);
+                assertThrows(IOException.class, () -> owner.write("recursive"));
+                return super.toString();
+            }
+        }
+
+        final DescribingWriter destination = new DescribingWriter();
+        final java.io.BufferedWriter writer = Objectory.createBufferedWriter(destination);
+        destination.owner = writer;
+
+        try {
+            writer.write("first");
+            assertEquals("first", writer.toString());
+            writer.write("second");
+            assertEquals("firstsecond", writer.toString());
+        } finally {
+            Objectory.recycle(writer);
+        }
+    }
+
+    @Test
+    public void failingDestinationDescriptionReleasesTheCallbackGuard() throws IOException {
+        final IllegalStateException failure = new IllegalStateException();
+        final StringWriter destination = new StringWriter() {
+            @Override
+            public String toString() {
+                throw failure;
+            }
+        };
+
+        try (final BufferedWriter writer = new BufferedWriter(destination)) {
+            writer.write("first");
+            assertSame(failure, assertThrows(IllegalStateException.class, writer::toString));
+            writer.write("second");
+        }
+        assertEquals("firstsecond", destination.getBuffer().toString());
+    }
+
+    @Test
+    public void closeCanReenterFromDestination() throws IOException {
+        final BufferedWriter writer = new BufferedWriter();
+        writer.write("first");
+        assertThrows(IllegalArgumentException.class, () -> writer.reinit(writer));
+        assertEquals("first", writer.toString());
+
+        final StringBuilder content = new StringBuilder();
+        final Writer destination = new Writer() {
+            @Override
+            public void write(final char[] chars, final int off, final int len) throws IOException {
+                assertEquals(0, content.length());
+                content.append(chars, off, len);
+                writer.close();
+            }
+
+            @Override
+            public void flush() throws IOException {
+                writer.close();
+            }
+
+            @Override
+            public void close() throws IOException {
+                assertThrows(IllegalStateException.class, writer::_reset);
+                assertThrows(IllegalStateException.class, writer::reinit);
+                writer.close();
+            }
+        };
+        writer.reinit(destination);
+        writer.write("second".toCharArray());
+        writer.close();
+        assertEquals("second", content.toString());
+        assertThrows(IOException.class, writer::flush);
+    }
 
     // === Constructors ===
 
@@ -274,6 +423,93 @@ public class BufferedWriterTest extends TestBase {
         writer.flush();
 
         assertEquals("ab" + large, sw.toString());
+    }
+
+    @Test
+    public void outputStreamWriterPreservesStringSlicesAndSplitSurrogatePairs() throws IOException {
+        final int block = Objectory.BUFFER_SIZE;
+        final String content = ("x".repeat(block - 1) + "\ud83c\udf31" + "y".repeat(block - 1)).repeat(2);
+        final String value = "discard" + content + "skip";
+        for (final var charset : java.util.List.of(StandardCharsets.UTF_8, StandardCharsets.UTF_16LE)) {
+            final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (final BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(bytes, charset.newEncoder()))) {
+                writer.write("head:");
+                writer.write(value, 7, content.length());
+                writer.append(value, 7, 7 + content.length());
+                writer.write(":tail");
+            }
+            assertEquals("head:" + content + content + ":tail", bytes.toString(charset));
+        }
+    }
+
+    @Test
+    public void largeStringWriteHonorsAnOverriddenWriterMethod() throws IOException {
+        final String data = "a".repeat(2 * Objectory.BUFFER_SIZE + 9);
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        final OutputStreamWriter destination = new OutputStreamWriter(bytes, StandardCharsets.UTF_8) {
+            @Override
+            public void write(final String text, final int start, final int length) throws IOException {
+                assertSame(data, text);
+                assertEquals(3, start);
+                assertEquals(data.length() - 5, length);
+                super.write("custom", 0, 6);
+            }
+        };
+        try (final BufferedWriter writer = new BufferedWriter(destination)) {
+            writer.write(data, 3, data.length() - 5);
+        }
+        assertEquals("custom", bytes.toString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void recyclingAfterLargeStringFailureDoesNotRetryPartialOutput() {
+        final IOException failure = new IOException("failed mid-string");
+        final class BrokenOutput extends OutputStream {
+            int attempts;
+
+            @Override
+            public void write(final int value) {
+                throw new AssertionError("expected a bulk write");
+            }
+
+            @Override
+            public void write(final byte[] data, final int offset, final int length) throws IOException {
+                if (++attempts >= 2) {
+                    throw failure;
+                }
+            }
+        }
+
+        final BrokenOutput output = new BrokenOutput();
+        final java.io.BufferedWriter writer = Objectory.createBufferedWriter(output);
+        try {
+            final String value = "x".repeat(2 * Objectory.BUFFER_SIZE + 1);
+            assertSame(failure, assertThrows(IOException.class, () -> writer.write(value)));
+        } finally {
+            Objectory.recycle(writer);
+        }
+        assertEquals(2, output.attempts);
+    }
+
+    @Test
+    @Tag("slow-test")
+    public void largeStringEncodingUsesBoundedScratchSpace() throws IOException {
+        final var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean counter = (com.sun.management.ThreadMXBean) bean;
+        assumeTrue(counter.isThreadAllocatedMemorySupported() && counter.isThreadAllocatedMemoryEnabled());
+
+        final String content = "text".repeat(262_144);
+        try (final BufferedWriter writer = new BufferedWriter(OutputStream.nullOutputStream())) {
+            writer.write(content);
+            writer.flush();
+            final long before = counter.getCurrentThreadAllocatedBytes();
+            writer.write(content);
+            writer.flush();
+            final long bytes = counter.getCurrentThreadAllocatedBytes() - before;
+            // Leave room for the largest pooled buffer and encoder overhead. A full char[] alone would take 2 MiB.
+            assertTrue(bytes < 1_048_576, "Writing one MiB of ASCII allocated " + bytes + " bytes");
+        }
     }
 
     @Test

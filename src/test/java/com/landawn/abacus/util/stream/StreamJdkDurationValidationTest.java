@@ -36,6 +36,25 @@ class StreamJdkDurationValidationTest extends TestBase {
     }
 
     @Test
+    void overflowRetainsTheCloseFailureOnBothPipelines() {
+        final Duration tooLong = Duration.ofMillis(Long.MAX_VALUE).plusMillis(1);
+        final IllegalStateException closeFailure = new IllegalStateException("close");
+        final Stream<Integer> stream = Stream.of(1).onClose(() -> {
+            throw closeFailure;
+        });
+        final var seq = com.landawn.abacus.util.Seq.of(1).onClose(() -> {
+            throw closeFailure;
+        });
+
+        final ArithmeticException streamFailure = assertThrows(ArithmeticException.class, () -> stream.delay(tooLong));
+        final ArithmeticException seqFailure = assertThrows(ArithmeticException.class, () -> seq.delay(tooLong));
+        assertEquals(1, streamFailure.getSuppressed().length);
+        assertEquals(closeFailure, streamFailure.getSuppressed()[0]);
+        assertEquals(1, seqFailure.getSuppressed().length);
+        assertEquals(closeFailure, seqFailure.getSuppressed()[0]);
+    }
+
+    @Test
     void entryStreamPreservesOverflowAndValidDelayBehavior() {
         try (EntryStream<String, Integer> stream = EntryStream.of(Map.of("a", 1))) {
             assertThrows(ArithmeticException.class, () -> stream.delay(Duration.ofSeconds(Long.MAX_VALUE)));

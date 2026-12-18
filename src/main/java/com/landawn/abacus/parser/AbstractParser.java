@@ -20,6 +20,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Reader;
 import java.io.Writer;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
@@ -39,6 +40,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.Function;
 
+import javax.xml.datatype.XMLGregorianCalendar;
+
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -47,6 +50,7 @@ import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
+import com.landawn.abacus.type.XMLGregorianCalendarType;
 import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
@@ -64,6 +68,7 @@ import com.landawn.abacus.util.ImmutableSortedSet;
 import com.landawn.abacus.util.MapEntity;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
+import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.cs;
@@ -107,18 +112,12 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
 
     static final char[] NULL_CHAR_ARRAY = NULL_STRING.toCharArray();
 
-    static final String TRUE = Boolean.TRUE.toString().intern();
+    static final char[] TRUE_CHAR_ARRAY = "true".toCharArray();
 
-    static final char[] TRUE_CHAR_ARRAY = TRUE.toCharArray();
+    static final char[] FALSE_CHAR_ARRAY = "false".toCharArray();
 
-    static final String FALSE = Boolean.FALSE.toString().intern();
-
-    static final char[] FALSE_CHAR_ARRAY = FALSE.toCharArray();
-
-    // Keep this large enough that adding an element to an ArrayBlockingQueue is safe.
+    // Limit the number of idle objects retained in each SAX and Kryo pool.
     static final int POOL_SIZE = 1000;
-
-    static final int CLS_POOL_SIZE = 3000;
 
     static final Type<Object> objType = TypeFactory.getType(Object.class);
 
@@ -164,7 +163,7 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
     /**
      * {@inheritDoc}
      *
-     * @throws IllegalArgumentException if {@code output} is {@code null}.
+     * @throws IllegalArgumentException if a required {@code output} is {@code null}
      * @throws UncheckedIOException if writing the serialized data to {@code output} or flushing buffered output fails
      */
     @Override
@@ -311,6 +310,41 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
                 Tuple.of(t -> new TreeMap<>(), t -> ImmutableNavigableMap.wrap((NavigableMap<?, ?>) t)));
 
         mapOfCreatorAndConverterForTargetType.put(Object.class, Tuple.of(N::newInstance, t -> t));
+    }
+
+    /** Only the standard wrapper handlers are known to use their payload's key text. */
+    static Type<?> calendarKeyHandler(Type<?> type) {
+        type = TypeFactory.effectiveHandler(type);
+        while (TypeFactory.isContainerWrapper(type)) {
+            type = TypeFactory.effectiveHandler(type.elementType());
+        }
+        return type != null && type.getClass() == XMLGregorianCalendarType.class ? type : null;
+    }
+
+    /** Reads a complete calendar key with more than nine fractional digits, or returns null for ordinary key handling. */
+    static Object extendedCalendarKey(final Type<?> type, final Type<?> handler, final String text) {
+        // The first 29 characters hold yyyy-MM-ddTHH:mm:ss.123456789. Require a Z or numeric zone.
+        final int nanosEnd = 29;
+        if (text == null || text.length() <= nanosEnd + 1 || text.charAt(10) != 'T' || text.charAt(19) != '.') {
+            return null;
+        }
+
+        final boolean utc = text.endsWith("Z");
+        final int end = text.length() - (utc ? 1 : 6);
+        if (end <= nanosEnd || !utc && (text.charAt(end) != '+' && text.charAt(end) != '-' || text.charAt(end + 3) != ':')) {
+            return null;
+        }
+        for (int i = nanosEnd; i < end; i++) {
+            if (!Strings.isAsciiNumeric(text.charAt(i))) {
+                throw new IllegalArgumentException("Invalid XML calendar key fraction: " + text);
+            }
+        }
+
+        // The standard handler validates the date, zone and first nine digits. Restore the full
+        // fraction before wrapping or hashing the fresh calendar. Ordinary values retain the nine-digit limit.
+        final XMLGregorianCalendar key = (XMLGregorianCalendar) handler.valueOf(text.substring(0, nanosEnd) + text.substring(end));
+        key.setFractionalSecond(new BigDecimal(text.substring(19, end)));
+        return type == handler ? key : type.valueOf(key);
     }
 
     /**
@@ -539,9 +573,9 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
      *
      * <p>This method attempts to instantiate the most specific type available, with the following priority:</p>
      * <ol>
-     *   <li>If attribute type is provided and compatible, instantiate attribute type; a JDK container implementation
-     *       class outside the public API ({@code Collections.emptyList()}'s class, for example) is never instantiated
-     *       and counts as a failed instantiation, with or without {@code --add-opens}</li>
+     *   <li>If the attribute type is compatible, instantiate it. For a JDK container implementation outside
+     *       the public API (for example, the class of {@code Collections.emptyList()}), use the declared property
+     *       class directly, with or without {@code --add-opens}.</li>
      *   <li>If attribute type instantiation fails or is incompatible, fall back to property class</li>
      *   <li>If no property class remains after the attribute attempt, throw ParsingException, whose cause is the
      *       type-attribute failure, if any; failures instantiating a non-null property class propagate unchanged</li>
@@ -568,13 +602,16 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
 
         if ((attributeTypeClass != null) && ((propClass == null) || propClass.isAssignableFrom(attributeTypeClass))) {
             try {
-                // Fails as the constructor does when java.util is not opened, whatever the JVM's module flags are.
-                if (isNonPublicJdkContainerClass(attributeTypeClass)) {
+                if (!isNonPublicJdkContainerClass(attributeTypeClass)) {
+                    return (T) N.newInstance(attributeTypeClass);
+                }
+
+                // Writers routinely emit the implementation names of List.of(), Map.of(), etc. Only build a
+                // diagnostic when there is no fallback, avoiding an exception and a warning per nested container.
+                if (propClass == null) {
                     throw new IllegalArgumentException(
                             "Not created from type metadata: " + attributeTypeClass.getName() + " is a JDK implementation class outside the public API");
                 }
-
-                return (T) N.newInstance(attributeTypeClass);
             } catch (final Exception e) {
                 // One line, no stack trace: the property class is tried next. When there is none, the failure (with its
                 // stack trace) becomes the cause of the ParsingException below.
@@ -813,48 +850,30 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
                 // The unboxing cast also fails for a mistyped element (a nested array, map or list item). Report it as
                 // the same parse error as the object-array check below instead of a raw ClassCastException; found on
                 // this failure path only, so the common conversion pays nothing.
-                throw primitiveElementMismatch(c, targetType, e);
+                throw elementMismatch(c, targetType, e);
             }
         } else {
             try {
                 return (T) targetType.collectionToArray(c);
             } catch (final ArrayStoreException e) {
-                // Report a mistyped element as ParsingException on the failure path only, matching
-                // primitiveElementMismatch above so valid typed arrays avoid a redundant O(n) pre-scan.
-                throw objectElementMismatch(c, targetType, e);
+                throw elementMismatch(c, targetType, e);
             }
         }
     }
 
-    private static RuntimeException objectElementMismatch(final Collection<?> c, final Type<?> targetType, final ArrayStoreException cause) {
-        final Type<?> elementType = targetType.elementType();
-        final Class<?> componentClass = elementType.javaType();
+    private static RuntimeException elementMismatch(final Collection<?> c, final Type<?> targetType, final RuntimeException cause) {
+        // A handler may cover a wider type than the array can store (e.g. Map.Entry for SimpleEntry[]).
+        // Inspect elements only on failure, preserving unrelated exceptions from the collection itself.
+        final Class<?> component = targetType.javaType().getComponentType();
+        final Class<?> expected = ClassUtil.wrapPrimitive(component);
         int index = 0;
 
         for (final Object e : c) {
-            if (e != null && !componentClass.isInstance(e)) {
+            if (e != null && !expected.isInstance(e)) {
+                final Type<?> elementType = targetType.elementType();
+                final String name = elementType.javaType() == component ? elementType.name() : component.getTypeName();
                 return new ParsingException("Element at index " + index + " is a " + e.getClass().getName() + ", which cannot be stored in " + targetType.name()
-                        + " (expected " + elementType.name() + ")", cause);
-            }
-
-            index++;
-        }
-
-        return cause;
-    }
-
-    // The ParsingException for the first non-null element of c that the primitive array targetType cannot hold (not an
-    // instance of the component's wrapper class); the original exception when no such element is found (a failure from
-    // the collection itself).
-    private static RuntimeException primitiveElementMismatch(final Collection<?> c, final Type<?> targetType, final ClassCastException cause) {
-        final Type<?> elementType = targetType.elementType();
-        final Class<?> wrapperClass = ClassUtil.wrap(elementType.javaType());
-        int index = 0;
-
-        for (final Object e : c) {
-            if (e != null && !wrapperClass.isInstance(e)) {
-                return new ParsingException("Element at index " + index + " is a " + e.getClass().getName() + ", which cannot be stored in " + targetType.name()
-                        + " (expected " + elementType.name() + ")", cause);
+                        + " (expected " + name + ")", cause);
             }
 
             index++;
@@ -908,8 +927,8 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
      * @return the effective exclusion strategy to use
      */
     protected static Exclusion getExclusion(final SerializationConfig<?> config, final BeanInfo beanInfo) {
-        return config != null && config.getExclusion() != null ? config.getExclusion()
-                : (beanInfo.jsonXmlSeriExclusion == null ? Exclusion.NULL : beanInfo.jsonXmlSeriExclusion);
+        final Exclusion exclusion = config == null ? null : config.getExclusion();
+        return exclusion != null ? exclusion : (beanInfo.jsonXmlSeriExclusion == null ? Exclusion.NULL : beanInfo.jsonXmlSeriExclusion);
     }
 
     /**

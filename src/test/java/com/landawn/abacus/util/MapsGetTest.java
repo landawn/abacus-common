@@ -28,7 +28,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
-import testfixtures.ParameterizedDescriptorFixtures;
 
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
@@ -41,7 +40,71 @@ import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 
+import testfixtures.ParameterizedDescriptorFixtures;
+
 public class MapsGetTest extends MapsTestSupport {
+
+    @Test
+    void batchLookupCountsMatchesBeforeExpandingRuns() {
+        final Multiset<String> keys = N.newMultiset(LinkedHashMap::new);
+        keys.add("a", 2);
+        keys.add("missing", Integer.MAX_VALUE);
+        keys.add("b");
+        keys.add("c", 3);
+        final Collection<String> wrapped = ImmutableCollection.wrap(keys);
+        final Map<String, Integer> map = new LinkedHashMap<>();
+        map.put("a", 1);
+        map.put("b", 2);
+        map.put("c", 3);
+
+        assertEquals(List.of(1, 1, 2, 3, 3, 3), Maps.getValuesIfPresent(map, wrapped));
+        assertThrows(IllegalArgumentException.class, () -> Maps.getValuesOrDefaultIfAbsent(map, wrapped, -1));
+        assertTrue(Maps.getValuesIfPresent(Map.of("b", 2), Collections.nCopies(Integer.MAX_VALUE, "z")).isEmpty());
+        assertThrows(ArithmeticException.class, () -> Maps.getValuesIfPresent(Map.of("b", 2), Collections.nCopies(Integer.MAX_VALUE, "b")));
+
+        keys.setCount("a", Integer.MAX_VALUE - 10);
+        keys.setCount("c", 20);
+        assertThrows(ArithmeticException.class, () -> Maps.getValuesIfPresent(map, wrapped));
+    }
+
+    @Test
+    void batchLookupKeepsCustomReadsAndAccessOrder() {
+        final class Counter extends HashMap<String, Integer> {
+            int reads;
+
+            @Override
+            public Integer get(final Object key) {
+                reads++;
+                return super.get(key);
+            }
+        }
+        final List<String> keys = Collections.nCopies(3, "a");
+        final Counter custom = new Counter();
+        custom.put("a", 42);
+        assertEquals(List.of(42, 42, 42), Maps.getValuesIfPresent(custom, keys));
+        assertEquals(List.of(42, 42, 42), Maps.getValuesOrDefaultIfAbsent(custom, keys, -1));
+        assertEquals(6, custom.reads);
+
+        final Map<String, Integer> ordered = new LinkedHashMap<>(16, .75f, true);
+        ordered.put("a", null);
+        ordered.put("b", 2);
+        assertEquals(List.of(-1, -1, -1), Maps.getValuesOrDefaultIfAbsent(ordered, ImmutableCollection.wrap(keys), -1));
+        assertEquals(List.of("b", "a"), new ArrayList<>(ordered.keySet()));
+    }
+
+    @Test
+    void indexedPathReachesTheEndOfWrappedRepetitions() {
+        final Map<String, Object> map = new HashMap<>();
+        map.put("data", ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, "x")));
+        assertEquals("x", Maps.getByPathIfExists(map, "data[2147483646]").get());
+        assertFalse(Maps.getByPathIfExists(map, "data[2147483647]").isPresent());
+
+        final Multiset<String> counts = N.newMultiset(LinkedHashMap::new);
+        counts.add("x", Integer.MAX_VALUE);
+        counts.add("last");
+        map.put("data", ImmutableCollection.wrap(counts));
+        assertEquals("last", Maps.getByPathIfExists(map, "data[2147483647]").get());
+    }
 
     // C-384: getByPath* - a key a traversed map cannot hold is "unresolvable", not an exception
     private static Map<String, Object> rootWithIntegerKeyedMap() {
@@ -69,6 +132,36 @@ public class MapsGetTest extends MapsTestSupport {
             return null;
         }
     };
+
+    @Test
+    public void testIndexedPathCanReachOccurrenceBeyondSaturatedCollectionSize() {
+        final Multiset<String> values = new Multiset<>(LinkedHashMap.class);
+        values.add("first", Integer.MAX_VALUE);
+        final Map<String, ?> root = Map.of("items", values);
+        assertFalse(Maps.getByPathIfExists(root, "items[2147483647]").isPresent());
+
+        values.add("last");
+        assertEquals(Integer.MAX_VALUE, values.size());
+        assertEquals("last", Maps.getByPath(root, "items[2147483647]"));
+        assertEquals("first", Maps.getByPath(root, "items[2147483646]"));
+        assertFalse(Maps.getByPathIfExists(root, "items[2147483648]").isPresent());
+    }
+
+    @Test
+    public void testIndexedPathValidatesAllGroupsBeforeAccessingTheMap() {
+        final Map<String, Object> root = new LinkedHashMap<>(4, 0.75f, true);
+        root.put("items", List.of(Arrays.asList(null, Map.of("price", 42))));
+        root.put("other", "value");
+
+        for (final String invalid : List.of("items[0][]", "items[0]+[1]", "items[0][1][2147483648]", "items[0][\u0661]", "items[0][+1]", "items[0][1]]")) {
+            assertFalse(Maps.getByPathIfExists(root, invalid).isPresent(), invalid);
+            assertEquals(List.of("items", "other"), new ArrayList<>(root.keySet()), invalid);
+        }
+
+        assertTrue(Maps.getByPathIfExists(root, ".items[0][0]..").isPresent());
+        assertEquals(42, Maps.getByPathAsInt(root, ".items[0][00000000000001]..price.").getAsInt());
+        assertEquals(List.of("other", "items"), new ArrayList<>(root.keySet()));
+    }
 
     // get
 
@@ -1784,6 +1877,30 @@ public class MapsGetTest extends MapsTestSupport {
         Set<String> existing = new HashSet<>(Arrays.asList("a"));
         map.put("key", existing);
         assertEquals(existing, Maps.getOrPutSetIfAbsent(map, "key"));
+    }
+
+    @Test
+    public void batchLookupAcceptsLiveViewsOfAnAccessOrderedMap() {
+        final LinkedHashMap<String, String> map = new LinkedHashMap<>(8, 0.75f, true);
+        map.put("a", "b");
+        map.put("b", "c");
+        map.put("c", null);
+        map.put(null, "a");
+
+        assertEquals(List.of("b", "c", "a"), Maps.getValuesIfPresent(map, map.keySet()));
+        assertEquals(List.of("a", "missing", "c", "b"),
+                Maps.getValuesOrDefaultIfAbsent(Collections.unmodifiableMap(map), Collections.synchronizedMap(map.reversed()).keySet(), "missing"));
+
+        final List<String> keys = new ArrayList<>(map.values());
+        final Map<String, String> copy = new HashMap<>(map);
+        assertEquals(Maps.getValuesIfPresent(copy, keys), Maps.getValuesIfPresent(ImmutableMap.wrap(map), map.values()));
+    }
+
+    @Test
+    public void batchLookupRejectsAnUnrepresentableResultWithOrWithoutMappings() {
+        final List<String> tooMany = Collections.nCopies(Integer.MAX_VALUE, "key");
+        assertThrows(IllegalArgumentException.class, () -> Maps.getValuesOrDefaultIfAbsent(Map.of("key", 1), tooMany, 0));
+        assertThrows(IllegalArgumentException.class, () -> Maps.getValuesOrDefaultIfAbsent(Map.of(), tooMany, 0));
     }
 
     @Test

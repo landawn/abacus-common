@@ -66,12 +66,6 @@ public class AtomicBooleanType extends AbstractAtomicType<AtomicBoolean> {
      * The boolean value is read via {@link java.util.concurrent.atomic.AtomicBoolean#get()} and
      * converted to either {@code "true"} or {@code "false"}.
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the {@code AtomicBoolean} to convert; may be {@code null}
      * @return {@code "true"} if the contained value is {@code true}, {@code "false"} if it is {@code false},
      *         or {@code null} if {@code x} is {@code null}
@@ -84,17 +78,7 @@ public class AtomicBooleanType extends AbstractAtomicType<AtomicBoolean> {
     }
 
     /**
-     * Parses a string and returns a new {@link java.util.concurrent.atomic.AtomicBoolean} containing
-     * the parsed value. Surrounding padding is removed first ({@linkplain Character#isWhitespace(char) Unicode
-     * whitespace} such as {@code U+3000}, or any character {@code <= ' '}). The stripped string
-     * is interpreted using the type system's boolean parsing rules: {@code "1"}, {@code "y"}, {@code "Y"} and
-     * {@code "true"} (any case) yield {@code true}; {@code "0"}, {@code "-1"}, {@code "n"}, {@code "N"} and
-     * {@code "false"} (any case) yield {@code false}; any other text ({@code "2"}, {@code "1.0"}, {@code "yes"}) is
-     * rejected.
-     *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * Parses a boolean using {@link AbstractBooleanType#valueOf(String)} token and padding rules.
      *
      * @param str the string to parse; may be {@code null} or blank
      * @return a new {@code AtomicBoolean} containing the parsed boolean value,
@@ -105,16 +89,34 @@ public class AtomicBooleanType extends AbstractAtomicType<AtomicBoolean> {
      */
     @Override
     public AtomicBoolean valueOf(final String str) throws IllegalArgumentException {
-        // parseBoolean already strips padding with the same definition Strings.isBlank uses (plus every
-        // character <= ' '), so an outer String.trim() here would be a no-op that only reads narrower.
         return Strings.isBlank(str) ? null : new AtomicBoolean(parseBoolean(str));
     }
 
     /**
-     * Converts an object to {@code AtomicBoolean}. A {@link Number} is read as the {@code Boolean} handler reads it: an
-     * {@code Integer}, {@code Short} or {@code Byte} {@code 1} is {@code true}, {@code 0} and {@code -1} are
-     * {@code false}, and any other value ({@code 2}), or a {@code Number} of any other class ({@code 1L}, {@code 1.0}),
-     * is rejected. Any other object is converted through its string form, read by {@link #valueOf(String)}.
+     * Parses a region using the same token and padding rules as {@link #valueOf(String)}.
+     *
+     * @param cbuf the source characters, possibly {@code null}
+     * @param offset the start of the region
+     * @param length the number of characters
+     * @return the parsed value, or {@code null} for null or blank input
+     * @throws IndexOutOfBoundsException if the region lies outside a non-null array
+     * @throws IllegalArgumentException if the nonblank text is not a boolean token
+     */
+    @Override
+    public AtomicBoolean valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, IllegalArgumentException {
+        if (getClass() != AtomicBooleanType.class || length == 0) {
+            // Preserve custom text conversions and the inherited zero-length bounds check.
+            return super.valueOf(cbuf, offset, length);
+        }
+
+        final Boolean value = parseBooleanSlice(cbuf, offset, length);
+        return value == null ? null : new AtomicBoolean(value);
+    }
+
+    /**
+     * Converts a scalar or a nested optional, nullable or holder value.
+     * Numeric inputs follow the rules in {@link AbstractBooleanType#valueOf(Object)}
+     * after unwrapping. Other values use their string representation.
      *
      * @param obj the object to convert; may be {@code null}
      * @return the converted value, or {@code null} if {@code obj} is {@code null}, an empty optional/nullable, a wrapper
@@ -122,6 +124,7 @@ public class AtomicBooleanType extends AbstractAtomicType<AtomicBoolean> {
      * @throws IllegalArgumentException if {@code obj} (or its unwrapped value) is an {@code Integer}, {@code Short} or
      *         {@code Byte} other than {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, or an
      *         object whose string form is not blank and is none of the texts {@link #valueOf(String)} accepts
+     * @throws com.landawn.abacus.exception.ParsingException if the wrapper chain contains a cycle
      */
     @Override
     public AtomicBoolean valueOf(final Object obj) throws IllegalArgumentException {
@@ -131,13 +134,11 @@ public class AtomicBooleanType extends AbstractAtomicType<AtomicBoolean> {
 
         // Unwrap optional/holder wrappers first so wrapped disallowed Numbers (e.g. Optional.of(1L), OptionalLong.of(1L),
         // Holder.of(BigInteger.ONE)) hit booleanOf(Number) instead of slipping through stringification as "1".
-        final Object val = Utils.unwrapValue(obj);
+        final Object unwrapped = Utils.unwrapScalar(obj);
 
-        if (val == Utils.EMPTY_WRAPPER || val == null) {
+        if (unwrapped == null) {
             return null;
         }
-
-        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
 
         if (unwrapped instanceof Boolean b) {
             return new AtomicBoolean(b);
@@ -233,24 +234,11 @@ public class AtomicBooleanType extends AbstractAtomicType<AtomicBoolean> {
     /**
      * Appends an {@link java.util.concurrent.atomic.AtomicBoolean} value to an {@link Appendable}.
      * Appends {@code "null"} if {@code x} is {@code null}; otherwise appends {@code "true"} or {@code "false"}.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
-     * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the target {@code Appendable}
      * @param x the {@code AtomicBoolean} value to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
      */
     @Override
     public void appendTo(final Appendable appendable, final AtomicBoolean x) throws NullPointerException, IOException {
@@ -258,33 +246,17 @@ public class AtomicBooleanType extends AbstractAtomicType<AtomicBoolean> {
     }
 
     /**
-     * Writes an {@link java.util.concurrent.atomic.AtomicBoolean} value to a {@link CharacterWriter}.
-     * Writes {@code "true"} or {@code "false"} for a non-{@code null} value. For a {@code null} value,
-     * writes {@code "false"} if {@link com.landawn.abacus.parser.JsonXmlSerConfig#isWriteNullBooleanAsFalse()}
-     * is set, or the literal {@code "null"} otherwise.
-     * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes this type's literal form to the
-     * {@code CharacterWriter}. String quotation/escaping config is ignored (only the null-boolean-as-false
-     * setting is consulted).
-     * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML literal output,
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * Writes the boolean without quotation marks. A null value writes {@code null}
+     * or {@code false} when {@link JsonXmlSerConfig#isWriteNullBooleanAsFalse()} is enabled.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code AtomicBoolean} value to write; may be {@code null}
-     * @param config the serialization configuration; if {@code x} is {@code null} and
-     *               {@link com.landawn.abacus.parser.JsonXmlSerConfig#isWriteNullBooleanAsFalse()} is set,
-     *               {@code "false"} is written instead of {@code "null"}; may be {@code null}
+     * @param config the null-boolean settings, possibly {@code null}
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final AtomicBoolean x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            writer.write(config != null && config.isWriteNullBooleanAsFalse() ? FALSE_CHAR_ARRAY : NULL_CHAR_ARRAY);
-        } else {
-            writer.write(x.get() ? TRUE_CHAR_ARRAY : FALSE_CHAR_ARRAY);
-        }
+        AbstractBooleanType.writeBoolean(writer, x == null ? null : x.get(), config);
     }
 }

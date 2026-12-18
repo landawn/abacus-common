@@ -13,6 +13,7 @@ import java.io.Writer;
 import java.net.URI;
 import java.sql.Date;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -64,6 +65,26 @@ import testfixtures.types.MyConstant;
 
 @SuppressWarnings("rawtypes")
 public class TypeTest extends TestBase {
+
+    @Test
+    void ofAllAcceptsHomogeneousClassCollectionsAndPreservesOrder() {
+        final List<Class<Integer>> classes = List.of(Integer.class, Integer.class);
+        final List<Type<Number>> types = Type.ofAll(classes);
+        assertEquals(Type.<Number> ofAll(Integer.class, Integer.class), types);
+        assertEquals(List.of(Type.of(Double.class), Type.of(Integer.class)), Type.<Number> ofAll(Double.class, Integer.class));
+        assertEquals(List.of(), Type.ofAll((Class<?>[]) null));
+        assertThrows(IllegalArgumentException.class, () -> Type.ofAll(Integer.class, null));
+    }
+
+    @Test
+    void ofAllChecksCompactCollectionSizesWithoutAllocatingTheFullListFirst() {
+        assertThrows(ArithmeticException.class, () -> Type.ofAll(Collections.nCopies(Integer.MAX_VALUE, String.class)));
+        assertThrows(IllegalArgumentException.class, () -> Type.ofAll(Collections.<Class<?>> nCopies(2_000_000, null)));
+
+        final List<Type<Object>> empty = Type.ofAll((Collection<Class<?>>) null);
+        empty.add(Type.of(String.class));
+        assertEquals(Type.ofAll(String.class), empty);
+    }
 
     @Data
     @Builder

@@ -18,13 +18,13 @@ import java.io.IOException;
 import java.io.InputStream;
 
 /**
- * A wrapper class for Snappy-compressed input streams that provides transparent decompression.
- * This class extends {@link InputStream} and delegates all operations to the underlying
- * Xerial Snappy implementation while providing a consistent API.
+ * Decompresses the Xerial Snappy stream format emitted by {@link SnappyOutputStream}.
+ * This stream does not support mark/reset and is not thread-safe.
  *
- * <p>Snappy is a fast compression/decompression algorithm developed by Google, optimized for
- * speed rather than compression ratio. This wrapper reads the Xerial Snappy stream format emitted
- * by {@link SnappyOutputStream}; it is not a decoder for every raw or framed Snappy representation.</p>
+ * <p>If the source returns zero bytes for a nonempty request, the decoder retries once.
+ * A second zero results in an {@link IOException}. Calling back into a read, skip or close
+ * operation on this decoder from its source throws {@link IllegalStateException}.</p>
+ * <p>{@link #available()} can also read from the source, so it has the same restriction.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -43,9 +43,8 @@ import java.io.InputStream;
  */
 public final class SnappyInputStream extends InputStream {
 
-    private final org.xerial.snappy.SnappyInputStream in;
-
-    private volatile boolean closed;
+    private final DecoderInput encoded;
+    private volatile org.xerial.snappy.SnappyInputStream in;
 
     /**
      * Creates a new SnappyInputStream that decompresses data from the specified input stream.
@@ -65,8 +64,9 @@ public final class SnappyInputStream extends InputStream {
      */
     public SnappyInputStream(final InputStream is) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(is, cs.is);
+        encoded = new DecoderInput(is);
         try {
-            in = new org.xerial.snappy.SnappyInputStream(is);
+            in = new org.xerial.snappy.SnappyInputStream(encoded);
         } catch (final org.xerial.snappy.SnappyError e) {
             throw toIOException(e);
         }
@@ -95,9 +95,8 @@ public final class SnappyInputStream extends InputStream {
      */
     @Override
     public int read() throws IOException {
-        ensureOpen();
         try {
-            return in.read();
+            return decoder().read();
         } catch (final org.xerial.snappy.SnappyError e) {
             throw toIOException(e);
         }
@@ -123,13 +122,8 @@ public final class SnappyInputStream extends InputStream {
      */
     @Override
     public int read(final byte[] b) throws IOException, NullPointerException {
-        ensureOpen();
-
-        if (b == null) {
-            throw new NullPointerException("b");
-        }
-
-        return read(b, 0, b.length);
+        // The range overload checks the stream state before validating the buffer.
+        return read(b, 0, b == null ? 0 : b.length);
     }
 
     /**
@@ -155,18 +149,13 @@ public final class SnappyInputStream extends InputStream {
      */
     @Override
     public int read(final byte[] b, final int off, final int length) throws IOException, NullPointerException, IndexOutOfBoundsException {
-        ensureOpen();
+        final var source = decoder();
 
-        // Checked before the range: InputStream.read(byte[], int, int) (and this method's own Javadoc)
-        // require NullPointerException to win over IndexOutOfBoundsException, but the range check below
-        // dereferences b.length last, so a null buffer combined with a negative off/len reported the
-        // wrong exception type.
         if (b == null) {
             throw new NullPointerException("b");
         }
 
-        // Enforce InputStream.read(byte[], int, int) contract: org.xerial.snappy.SnappyInputStream
-        // does not validate bounds and silently returns 0 for negative len, so we validate here.
+        // Validate before the zero-length shortcut and avoid overflowing off + length.
         if (off < 0 || length < 0 || length > b.length - off) {
             throw new IndexOutOfBoundsException("off=" + off + ", len=" + length + ", b.length=" + b.length);
         }
@@ -176,7 +165,7 @@ public final class SnappyInputStream extends InputStream {
         }
 
         try {
-            return in.read(b, off, length);
+            return source.read(b, off, length);
         } catch (final org.xerial.snappy.SnappyError e) {
             throw toIOException(e);
         }
@@ -199,7 +188,7 @@ public final class SnappyInputStream extends InputStream {
      */
     @Override
     public long skip(final long n) throws IOException, IllegalArgumentException {
-        ensureOpen();
+        final var source = decoder();
         N.checkArgNotNegative(n, cs.n);
 
         if (n == 0L) {
@@ -207,7 +196,20 @@ public final class SnappyInputStream extends InputStream {
         }
 
         try {
-            return in.skip(n);
+            if (n == 1) {
+                return source.read() < 0 ? 0 : 1;
+            }
+
+            long skipped = 0;
+            while (skipped < n) {
+                final int count = encoded.discard(source, n - skipped);
+                if (count <= 0) {
+                    break;
+                }
+                skipped += count;
+            }
+
+            return skipped;
         } catch (final org.xerial.snappy.SnappyError e) {
             throw toIOException(e);
         }
@@ -234,68 +236,16 @@ public final class SnappyInputStream extends InputStream {
      */
     @Override
     public int available() throws IOException {
-        ensureOpen();
         try {
-            return in.available();
+            return decoder().available();
         } catch (final org.xerial.snappy.SnappyError e) {
             throw toIOException(e);
         }
     }
 
     /**
-     * Marks the current position in this input stream.
-     *
-     * <p>This call is delegated to the underlying Xerial Snappy input stream; its effect (and whether
-     * a subsequent {@link #reset()} succeeds) depends on whether that stream supports mark/reset.
-     * See {@link #markSupported()}.</p>
-     *
-     * <p>Unlike the read-side operations on this stream, neither this method nor {@link #markSupported()}
-     * checks whether the stream is already closed - neither signature can report an {@link IOException}. So
-     * after {@link #close()} this method neither throws nor has any effect, and {@link #markSupported()}
-     * still answers instead of throwing, while {@link #reset()} does throw.</p>
-     *
-     * @param readLimit the maximum limit of bytes that can be read before the mark position becomes invalid
-     * @see #reset()
-     * @see #markSupported()
-     */
-    @Override
-    public synchronized void mark(final int readLimit) {
-        in.mark(readLimit);
-    }
-
-    /**
-     * Repositions this stream to the position at the time the {@code mark} method
-     * was last called on this input stream.
-     *
-     * <p>This call is delegated to the underlying Xerial Snappy input stream. If that stream does not
-     * support mark/reset, or no valid mark is set, it throws an {@link IOException}.</p>
-     *
-     * @throws IOException if this stream is closed, the underlying stream does not support mark/reset, or the mark is invalid
-     * @see #mark(int)
-     * @see #markSupported()
-     */
-    @Override
-    public synchronized void reset() throws IOException {
-        ensureOpen();
-        in.reset();
-    }
-
-    /**
-     * Tests if this input stream supports the {@code mark} and {@code reset} methods.
-     * The result is delegated to the underlying Xerial Snappy input stream.
-     *
-     * @return {@code true} if the underlying Snappy input stream supports mark/reset; {@code false} otherwise
-     * @see #mark(int)
-     * @see #reset()
-     */
-    @Override
-    public boolean markSupported() {
-        return in.markSupported();
-    }
-
-    /**
      * Closes this input stream and releases any system resources associated with the stream.
-     * Read operations attempted after the stream has been closed typically fail with an exception.
+     * Subsequent reads and calls to {@link #available()} throw {@link IOException}.
      *
      * <p>Closing a previously closed stream has no effect, including when the first close reported
      * an exception after cleanup began.</p>
@@ -314,16 +264,23 @@ public final class SnappyInputStream extends InputStream {
      */
     @Override
     public synchronized void close() throws IOException {
-        if (!closed) {
-            closed = true;
-            in.close();
+        final var source = in;
+        if (source != null) {
+            encoded.checkNotReading();
+            // The Xerial decoder keeps its source even after closing. Detach before
+            // invoking a close callback that may fail or call us again.
+            in = null;
+            source.close();
         }
     }
 
-    private void ensureOpen() throws IOException {
-        if (closed) {
+    private org.xerial.snappy.SnappyInputStream decoder() throws IOException {
+        final var source = in;
+        if (source == null) {
             throw new IOException("Stream is closed");
         }
+        encoded.checkNotReading();
+        return source;
     }
 
     private static IOException toIOException(final org.xerial.snappy.SnappyError e) {

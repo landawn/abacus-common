@@ -31,6 +31,10 @@ import java.io.InputStream;
  *
  * <p>This class is not thread-safe and does not support mark/reset.</p>
  *
+ * <p>If the source returns zero bytes for a nonempty request, the decoder retries once.
+ * A second zero results in an {@link IOException}. Calling back into a read, skip or close
+ * operation on this decoder from its source throws {@link IllegalStateException}.</p>
+ *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * try (InputStream compressed = new FileInputStream("data.lz4");
@@ -47,9 +51,8 @@ import java.io.InputStream;
  */
 public final class LZ4BlockInputStream extends InputStream {
 
-    private final net.jpountz.lz4.LZ4BlockInputStream in;
-
-    private volatile boolean closed;
+    private final DecoderInput encoded;
+    private volatile net.jpountz.lz4.LZ4BlockInputStream in;
 
     /**
      * Creates a new LZ4BlockInputStream that will decompress data from the specified input stream.
@@ -67,7 +70,8 @@ public final class LZ4BlockInputStream extends InputStream {
      */
     public LZ4BlockInputStream(final InputStream is) throws IllegalArgumentException {
         N.checkArgNotNull(is, cs.is);
-        in = net.jpountz.lz4.LZ4BlockInputStream.newBuilder().build(is);
+        encoded = new DecoderInput(is);
+        in = net.jpountz.lz4.LZ4BlockInputStream.newBuilder().build(encoded);
     }
 
     /**
@@ -89,12 +93,12 @@ public final class LZ4BlockInputStream extends InputStream {
      * }</pre>
      *
      * @return the next byte of data, or -1 if the end of the stream is reached
+     * @throws IllegalStateException if called recursively from a source callback
      * @throws IOException if this stream is closed, the compressed input is truncated or corrupt, or reading from the underlying stream fails
      */
     @Override
     public int read() throws IOException {
-        ensureOpen();
-        return in.read();
+        return decoder().read();
     }
 
     /**
@@ -114,12 +118,13 @@ public final class LZ4BlockInputStream extends InputStream {
      * @return the total number of bytes read into the buffer, or -1 if there is no more data
      *         because the end of the stream has been reached
      * @throws NullPointerException if {@code b} is {@code null}
+     * @throws IllegalStateException if called recursively from a source callback
      * @throws IOException if this stream is closed, compressed input cannot be read, or it contains invalid LZ4 data
      */
     @Override
     public int read(final byte[] b) throws NullPointerException, IOException {
-        ensureOpen();
-        return read(b, 0, b.length);
+        // The range overload checks for a closed stream before validating the buffer.
+        return read(b, 0, b == null ? 0 : b.length);
     }
 
     /**
@@ -144,11 +149,12 @@ public final class LZ4BlockInputStream extends InputStream {
      * @throws NullPointerException if {@code b} is {@code null}
      * @throws IndexOutOfBoundsException if {@code off} or {@code length} is negative,
      *         or {@code length} is greater than {@code b.length - off}
+     * @throws IllegalStateException if called recursively from a source callback
      * @throws IOException if this stream is closed, the compressed input is truncated or corrupt, or reading from the underlying stream fails
      */
     @Override
     public int read(final byte[] b, final int off, final int length) throws NullPointerException, IndexOutOfBoundsException, IOException {
-        ensureOpen();
+        final var source = decoder();
 
         // Validate the whole range here rather than only the len == 0 branch: the delegate reports a negative
         // length as IllegalArgumentException, which contradicts the IndexOutOfBoundsException this method
@@ -167,7 +173,7 @@ public final class LZ4BlockInputStream extends InputStream {
             return 0;
         }
 
-        return in.read(b, off, length);
+        return source.read(b, off, length);
     }
 
     /**
@@ -175,7 +181,7 @@ public final class LZ4BlockInputStream extends InputStream {
      * Fewer than {@code n} bytes may be skipped, for example because fewer bytes remain in the
      * current decompressed block. The actual number of bytes skipped is returned.
      *
-     * <p>This method never skips more than {@code n} bytes.</p>
+     * <p>Skipping zero bytes leaves the underlying stream untouched, even at a block boundary.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -185,6 +191,7 @@ public final class LZ4BlockInputStream extends InputStream {
      * @param n the number of bytes to skip
      * @return the actual number of bytes skipped; 0 if the end of the stream has already been reached
      * @throws IllegalArgumentException if {@code n} is negative.
+     * @throws IllegalStateException if called recursively from a source callback
      * @throws IOException if this stream is closed, the compressed input is truncated or corrupt, or reading from the underlying stream fails
      */
     @Override
@@ -192,9 +199,8 @@ public final class LZ4BlockInputStream extends InputStream {
         // Owner decision 2026-11-28 (do not change): argument check before the open check, as in r162 (skip(-1) on a closed
         // stream throws IllegalArgumentException, test-locked); reordering it to report IOException first was rolled back.
         N.checkArgNotNegative(n, cs.n);
-        ensureOpen();
-
-        return in.skip(n);
+        final var source = decoder();
+        return n == 0 ? 0 : source.skip(n);
     }
 
     /**
@@ -225,7 +231,8 @@ public final class LZ4BlockInputStream extends InputStream {
      */
     @Override
     public int available() throws IOException {
-        if (closed) {
+        final var source = in;
+        if (source == null) {
             return 0;
         }
 
@@ -234,50 +241,7 @@ public final class LZ4BlockInputStream extends InputStream {
         // InputStream.available() specifies 0 at end of stream, and a negative value breaks callers -
         // new byte[available()] throws NegativeArraySizeException and BufferedInputStream.available()
         // overflows to Integer.MAX_VALUE.
-        return Math.max(0, in.available());
-    }
-
-    /**
-     * Marks the current position in this input stream.
-     *
-     * <p>The underlying LZ4 block stream does not support mark/reset, so this call has no useful
-     * effect and a subsequent {@link #reset()} fails.</p>
-     *
-     * @param readLimit the maximum limit of bytes that can be read before the mark position becomes invalid
-     * @see #reset()
-     * @see #markSupported()
-     */
-    @Override
-    public synchronized void mark(final int readLimit) {
-        in.mark(readLimit);
-    }
-
-    /**
-     * Repositions this stream to the position at the time the {@code mark} method
-     * was last called on this input stream.
-     *
-     * <p>The underlying LZ4 block stream does not support mark/reset; this method throws an
-     * {@link IOException}.</p>
-     *
-     * @throws IOException always, because the LZ4 decoder does not support mark/reset
-     * @see #mark(int)
-     * @see #markSupported()
-     */
-    @Override
-    public synchronized void reset() throws IOException {
-        in.reset();
-    }
-
-    /**
-     * Tests if this input stream supports the {@code mark} and {@code reset} methods.
-     *
-     * @return {@code false}; mark/reset is not supported
-     * @see #mark(int)
-     * @see #reset()
-     */
-    @Override
-    public boolean markSupported() {
-        return in.markSupported();
+        return Math.max(0, source.available());
     }
 
     /**
@@ -297,19 +261,27 @@ public final class LZ4BlockInputStream extends InputStream {
      * }
      * }</pre>
      *
+     * @throws IllegalStateException if the compressed source attempts to close this decoder while supplying input
      * @throws IOException if closing the LZ4 decoder or its underlying input stream fails
      */
     @Override
     public void close() throws IOException {
-        if (!closed) {
-            closed = true;
-            in.close();
+        final var source = in;
+        if (source != null) {
+            encoded.checkNotReading();
+            // Detach first so a failing or recursive close cannot retain or close the decoder again.
+            in = null;
+            source.close();
         }
     }
 
-    private void ensureOpen() throws IOException {
-        if (closed) {
+    private net.jpountz.lz4.LZ4BlockInputStream decoder() throws IOException {
+        final var source = in;
+        if (source == null) {
             throw new IOException("Stream is closed");
         }
+
+        encoded.checkNotReading();
+        return source;
     }
 }

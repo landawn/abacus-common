@@ -40,7 +40,6 @@ import com.landawn.abacus.util.Duration;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.MutableBoolean;
-import com.landawn.abacus.util.Pair;
 
 // Extends TestBase and is tagged "slow-test": performance/memory-tuning regressions stay out of
 // the regular suite (AbacusCoreTestSuite excludes "slow-test"). Run this class directly when changing that code.
@@ -243,45 +242,55 @@ class UtilStreamPerformanceFixes20261007Test extends TestBase {
     }
 
     @Test
-    void zeroCommonAffixesReleaseSourcesAfterPreservingCharSequenceCalls() {
-        for (final boolean prefix : new boolean[] { true, false }) {
-            final Collector<CharSequence, Pair<CharSequence, Integer>, String> collector = affixCollector(prefix);
-            final Pair<CharSequence, Integer> state = collector.supplier().get();
-            final CountingSequence left = new CountingSequence("a", 0, null);
-            final CountingSequence right = new CountingSequence("b", 0, null);
-            collector.accumulator().accept(state, left);
-            collector.accumulator().accept(state, right);
-            assertEquals(prefix ? 3 : 4, left.lengthCalls);
-            assertEquals(prefix ? 2 : 3, right.lengthCalls);
-            assertEquals(0, state.right());
-            assertNull(state.left());
-            assertEquals("", collector.finisher().apply(state));
-            final CountingSequence untouched = new CountingSequence("ignored", 1, new RuntimeException());
-            collector.accumulator().accept(state, untouched);
-            assertEquals(0, untouched.lengthCalls);
+    void zeroCommonAffixesReleaseSourcesAfterPreservingCharSequenceCalls() throws ReflectiveOperationException {
+        verifyZeroAffix(Collectors.commonPrefix(), true);
+        verifyZeroAffix(Collectors.commonSuffix(), false);
+    }
 
-            final Pair<CharSequence, Integer> other = collector.supplier().get();
-            collector.accumulator().accept(other, "anything");
-            assertEquals("", collector.finisher().apply(collector.combiner().apply(other, state)));
-            assertNull(other.left());
-        }
+    private static <A> void verifyZeroAffix(final Collector<CharSequence, A, String> collector, final boolean prefix) throws ReflectiveOperationException {
+        final A state = collector.supplier().get();
+        final CountingSequence left = new CountingSequence("a", 0, null);
+        final CountingSequence right = new CountingSequence("b", 0, null);
+        collector.accumulator().accept(state, left);
+        collector.accumulator().accept(state, right);
+        assertEquals(prefix ? 3 : 4, left.lengthCalls);
+        assertEquals(prefix ? 2 : 3, right.lengthCalls);
+        assertReleasedSample(state);
+        assertEquals("", collector.finisher().apply(state));
+        final CountingSequence untouched = new CountingSequence("ignored", 1, new RuntimeException());
+        collector.accumulator().accept(state, untouched);
+        assertEquals(0, untouched.lengthCalls);
+
+        final A other = collector.supplier().get();
+        collector.accumulator().accept(other, "anything");
+        assertEquals("", collector.finisher().apply(collector.combiner().apply(other, state)));
+        assertReleasedSample(other);
+    }
+
+    // The collector has a private accumulator. Inspect the retained sample directly without casting
+    // the supplier's result to an unrelated container type or depending on GC scheduling.
+    private static void assertReleasedSample(final Object state) throws ReflectiveOperationException {
+        final Field length = state.getClass().getDeclaredField("length");
+        final Field sample = state.getClass().getDeclaredField("sample");
+        length.setAccessible(true);
+        sample.setAccessible(true);
+        assertEquals(0, length.getInt(state));
+        assertNull(sample.get(state));
     }
 
     @Test
     void zeroAffixStillPropagatesTheFinalLengthCallFailure() {
-        for (final boolean prefix : new boolean[] { true, false }) {
-            final RuntimeException failure = new RuntimeException("length");
-            final Collector<CharSequence, Pair<CharSequence, Integer>, String> collector = affixCollector(prefix);
-            final Pair<CharSequence, Integer> state = collector.supplier().get();
-            collector.accumulator().accept(state, new CountingSequence("a", 0, null));
-            final CountingSequence right = new CountingSequence("b", prefix ? 2 : 3, failure);
-            assertSame(failure, assertThrows(RuntimeException.class, () -> collector.accumulator().accept(state, right)));
-        }
+        verifyFinalLengthFailure(Collectors.commonPrefix(), true);
+        verifyFinalLengthFailure(Collectors.commonSuffix(), false);
     }
 
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static Collector<CharSequence, Pair<CharSequence, Integer>, String> affixCollector(final boolean prefix) {
-        return (Collector) (prefix ? Collectors.commonPrefix() : Collectors.commonSuffix());
+    private static <A> void verifyFinalLengthFailure(final Collector<CharSequence, A, String> collector, final boolean prefix) {
+        final RuntimeException failure = new RuntimeException("length");
+        final A state = collector.supplier().get();
+        collector.accumulator().accept(state, new CountingSequence("a", 0, null));
+        final CountingSequence right = new CountingSequence("b", prefix ? 2 : 3, failure);
+        assertSame(failure, assertThrows(RuntimeException.class, () -> collector.accumulator().accept(state, right)));
+        assertEquals("a", collector.finisher().apply(state));
     }
 
     @Test

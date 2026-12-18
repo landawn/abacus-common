@@ -47,11 +47,13 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 import org.junit.jupiter.api.Assumptions;
@@ -80,6 +82,58 @@ public class IOUtilMissingZipSourceTest extends TestBase {
 
     @TempDir
     File tempDir;
+
+    @Test
+    public void splitByLineReleasesFileAfterSampleLengthFailure() throws IOException {
+        final File original = Files.writeString(tempDir.toPath().resolve("lines"), "first\nsecond").toFile();
+        final IllegalStateException failure = new IllegalStateException("length");
+        final File source = new File(original.getPath()) {
+            private boolean first = true;
+
+            @Override
+            public long length() {
+                if (first) {
+                    first = false;
+                    return super.length();
+                }
+                throw failure;
+            }
+        };
+        assertEquals(failure, assertThrows(IllegalStateException.class, () -> IOUtil.splitByLine(source, 2, tempDir)));
+        assertFalse(hasOpenFileIn(tempDir.toPath().toRealPath()));
+        Files.delete(original.toPath());
+    }
+
+    @Test
+    public void zipAndMergeWriteOnlySourcesSeenDuringValidation() throws IOException {
+        final File input = Files.writeString(tempDir.toPath().resolve("input"), "data").toFile();
+        final File missing = new File(tempDir, "missing");
+        for (final boolean zip : new boolean[] { false, true }) {
+            final File output = new File(tempDir, zip ? "archive.zip" : "merged");
+            final List<File> view = new AbstractList<>() {
+                @Override
+                public File get(final int index) {
+                    return output.exists() ? missing : input;
+                }
+
+                @Override
+                public int size() {
+                    return 1;
+                }
+            };
+
+            if (zip) {
+                IOUtil.zip(view, output);
+                try (ZipFile archive = new ZipFile(output)) {
+                    assertEquals(1, archive.size());
+                    assertEquals("input", archive.entries().nextElement().getName());
+                }
+            } else {
+                assertEquals(4, IOUtil.merge(view, output));
+                assertEquals("data", Files.readString(output.toPath()));
+            }
+        }
+    }
 
     /** Creates {@code link -> target}, or aborts the test where the platform cannot create symbolic links. */
     private static Path linkOrSkip(final Path link, final Path target) {

@@ -38,7 +38,7 @@ public interface ShortBiFunction<R> extends Throwables.ShortBiFunction<R, Runtim
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ShortBiFunction<String> formatter = (a, b) -> String.format("%d+%d=%d", a, b, a + b);
+     * ShortBiFunction<String> formatter = (a, b) -> String.format(Locale.ROOT, "%d+%d=%d", a, b, a + b);
      * String result = formatter.apply((short) 5, (short) 3);   // Returns "5+3=8"
      * }</pre>
      *

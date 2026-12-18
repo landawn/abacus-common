@@ -31,7 +31,7 @@ import com.landawn.abacus.util.stream.Stream;
  * specifically for JSON processing, including streaming support and direct string parsing.
  *
  * <p>Deserializing into an anonymous collection or map class throws {@link IllegalArgumentException} (see
- * {@link com.landawn.abacus.util.N#newInstance(Class)}); use a named class. Factories registered with Suppliers or
+ * {@link com.landawn.abacus.util.N#newInstance(Class) N.newInstance}); use a named class. Factories registered with Suppliers or
  * IntFunctions for such a concrete class are not used here. Serializing such a container, or parsing into an existing instance of it, is unaffected.</p>
  *
  * <p>The JsonParser provides various methods for:</p>
@@ -43,10 +43,30 @@ import com.landawn.abacus.util.stream.Stream;
  * </ul>
  *
  * <p>Numeric values requested as {@link java.math.BigDecimal} preserve the input's decimal
- * precision and scale. Unquoted decimal values converted to integral targets are truncated
- * toward zero: {@code [1.50]} read as {@code List<Integer>} yields {@code [1]}. Quoted numeric
- * text uses the target type's parser, so {@code ["1.50"]} rejects that same integral target.
+ * precision and scale. For integral elements and properties, the parser truncates simple
+ * unquoted decimals toward zero. For example, {@code [1.50]} read as {@code List<Integer>}
+ * yields {@code [1]}. Quoted values, exponent notation, negative zero and decimals outside
+ * the numeric fast path (including mantissas above 2<sup>53</sup>) use the target's text
+ * parser, which can reject fractional input with {@link NumberFormatException}.
  * Index and timestamp metadata in {@code Indexed}/{@code Timed} require integer notation.</p>
+ *
+ * <p>A scalar root (a number, boolean, date, enum, ...) is converted from the whole source text by its type
+ * handler. A root text {@code null} that the handler rejects reads as {@code null}, or as the default value of a
+ * primitive, {@code Optional} or {@code Nullable} target, as a {@code null} array element does. A handler that reads
+ * the text keeps its result, unlike an element: a {@code String} root keeps the text {@code "null"}, an
+ * {@code Optional<String>} or {@code Nullable<String>} root holds that text, and a {@code Nullable<Date>} root holds
+ * {@code null}, where a {@code null} element yields an empty {@code Optional} or {@code Nullable}. The
+ * {@code readNullToEmpty} setting does not change these roots.</p>
+ *
+ * <p>With the default date format, keys of type {@link javax.xml.datatype.XMLGregorianCalendar} in maps and
+ * entries retain the calendar's XML text. A typed map key can read a complete date-time with a four-digit
+ * year, an explicit zone and more than nine fractional digits, including keys in JSON embedded in XML.
+ * Earlier readers reject these extra digits. Ordinary calendar values retain the nanosecond parsing limit.</p>
+ *
+ * <p>Typed {@link com.landawn.abacus.util.Sheet} row and column keys also accept this extended text.
+ * When calendar keys on one axis produce duplicate labels, the writer uses their XML text for that axis.
+ * Otherwise it keeps the configured precision, including epoch milliseconds by default. Non-colliding
+ * keys with finer fractions can therefore lose precision, as can cells.</p>
  *
  * <p>Object properties require a value after the colon, including ignored or unknown properties.
  * Use an explicit {@code null} or a quoted empty string when that is the intended value;
@@ -397,8 +417,9 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Deserializes a range of a JSON string into an object of the specified type.
-     * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * Useful when the JSON payload is embedded in a larger string. The parser returned by
+     * {@link ParserFactory#createJsonParser()} reads structured values without an intermediate substring.
+     * Scalar converters receive the selected text as a {@code String}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -430,8 +451,9 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Deserializes a range of a JSON string into an object of the specified type.
-     * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * Useful when the JSON payload is embedded in a larger string. The parser returned by
+     * {@link ParserFactory#createJsonParser()} reads structured values without an intermediate substring.
+     * Scalar converters receive the selected text as a {@code String}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -463,8 +485,9 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Deserializes a range of a JSON string into an object with custom configuration.
-     * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * Useful when the JSON payload is embedded in a larger string. The parser returned by
+     * {@link ParserFactory#createJsonParser()} reads structured values without an intermediate substring.
+     * Scalar converters receive the selected text as a {@code String}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -498,8 +521,9 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Deserializes a range of a JSON string into an object with custom configuration.
-     * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * Useful when the JSON payload is embedded in a larger string. The parser returned by
+     * {@link ParserFactory#createJsonParser()} reads structured values without an intermediate substring.
+     * Scalar converters receive the selected text as a {@code String}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -535,8 +559,8 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * Creates a stream for parsing JSON array elements lazily from a JSON string.
      * The stream should be closed after use to free resources.
      *
-     * <p>The source String is already in memory, but its elements are parsed on demand as the stream
-     * is consumed, without materializing the entire array of Java objects at once.</p>
+     * <p>The bundled parser reads large strings in chunks and parses elements on demand.
+     * Closing the stream releases its reference to the source, including after an early exit.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -654,17 +678,18 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Creates a stream for parsing JSON array elements from an InputStream.
-     * The closeInputStreamWhenStreamIsClosed parameter controls whether the input stream
-     * is closed when the returned stream is closed.
+     * Input is decoded as UTF-8. If {@code closeInputStreamWhenStreamIsClosed} is true, the parser closes
+     * the input stream when the returned stream closes or setup fails. Otherwise the caller
+     * retains ownership. The parser may read ahead of the last element consumed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * try (InputStream is = new FileInputStream("data.json");
-     *     Stream<Item> stream = parser.stream(is, true, Type.of(Item.class))) {
+     *      Stream<Item> stream = parser.stream(is, false, Type.of(Item.class))) {
      *     stream.limit(100)
      *           .forEach(item -> process(item));
      * }
-     * // InputStream is automatically closed when stream is closed
+     * // The try-with-resources block closes both resources.
      * }</pre>
      *
      * @param <T> the element type parameter
@@ -686,15 +711,16 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Creates a stream for parsing JSON array elements from an InputStream with custom configuration.
-     * The closeInputStreamWhenStreamIsClosed parameter controls whether the input stream
-     * is closed when the returned stream is closed.
+     * Input is decoded as UTF-8. If {@code closeInputStreamWhenStreamIsClosed} is true, the parser closes
+     * the input stream when the returned stream closes or setup fails. Otherwise the caller
+     * retains ownership. The parser may read ahead of the last element consumed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * JsonDeserConfig config = new JsonDeserConfig()
      *     .setIgnoreUnmatchedProperty(true);
      * try (InputStream is = new FileInputStream("data.json");
-     *     Stream<Item> stream = parser.stream(is, true, config, Type.of(Item.class))) {
+     *      Stream<Item> stream = parser.stream(is, false, config, Type.of(Item.class))) {
      *     stream.forEach(item -> process(item));
      * }
      * }</pre>
@@ -719,17 +745,19 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Creates a stream for parsing JSON array elements from a Reader.
-     * The closeReaderWhenStreamIsClosed parameter controls whether the reader
-     * is closed when the returned stream is closed.
+     * If {@code closeReaderWhenStreamIsClosed} is true, the parser closes
+     * the reader when the returned stream closes or setup fails. Otherwise the caller
+     * retains ownership. The parser may read ahead of the last element consumed.
+     * Two consecutive zero-length reads fail with {@link ParsingException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * try (Reader reader = new FileReader("data.json");
-     *      Stream<Product> stream = parser.stream(reader, true, Type.of(Product.class))) {
+     * try (Reader reader = new FileReader("data.json", StandardCharsets.UTF_8);
+     *      Stream<Product> stream = parser.stream(reader, false, Type.of(Product.class))) {
      *     Map<String, List<Product>> grouped = stream
      *         .collect(java.util.stream.Collectors.groupingBy(Product::getCategory));
      * }
-     * // Reader is automatically closed when stream is closed
+     * // The try-with-resources block closes both resources.
      * }</pre>
      *
      * @param <T> the element type parameter
@@ -751,15 +779,17 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
 
     /**
      * Creates a stream for parsing JSON array elements from a Reader with custom configuration.
-     * The closeReaderWhenStreamIsClosed parameter controls whether the reader
-     * is closed when the returned stream is closed.
+     * If {@code closeReaderWhenStreamIsClosed} is true, the parser closes
+     * the reader when the returned stream closes or setup fails. Otherwise the caller
+     * retains ownership. The parser may read ahead of the last element consumed.
+     * Two consecutive zero-length reads fail with {@link ParsingException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * JsonDeserConfig config = new JsonDeserConfig()
      *     .setIgnoreUnmatchedProperty(true);
-     * try (Reader reader = new FileReader("data.json");
-     *      Stream<Product> stream = parser.stream(reader, true, config, Type.of(Product.class))) {
+     * try (Reader reader = new FileReader("data.json", StandardCharsets.UTF_8);
+     *      Stream<Product> stream = parser.stream(reader, false, config, Type.of(Product.class))) {
      *      stream.forEach(product -> process(product));
      * }
      * }</pre>

@@ -14,9 +14,14 @@
 
 package com.landawn.abacus.type;
 
+import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 
+import com.landawn.abacus.annotation.Internal;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Sheet;
@@ -39,6 +44,8 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
 
     private final List<Type<?>> parameterTypes;
 
+    private final Type<?>[] namedCollections;
+
     /**
      * Constructs a SheetType with the specified type names for row keys, column keys, and values.
      * This constructor initializes a parameterized Sheet type handler for a specific combination
@@ -57,10 +64,43 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
     SheetType(final String rowKeyTypeName, final String columnKeyTypeName, final String elementTypeName) throws IllegalArgumentException {
-        super(getTypeName(Sheet.class, rowKeyTypeName, columnKeyTypeName, elementTypeName, false));
+        this(TypeFactory.getType(rowKeyTypeName), TypeFactory.getType(columnKeyTypeName), TypeFactory.getType(elementTypeName));
+    }
 
-        declaringName = getTypeName(Sheet.class, rowKeyTypeName, columnKeyTypeName, elementTypeName, true);
-        parameterTypes = List.of(TypeFactory.getType(rowKeyTypeName), TypeFactory.getType(columnKeyTypeName), TypeFactory.getType(elementTypeName));
+    SheetType(final Type<?> row, final Type<?> column, final Type<?> cell) {
+        super(getTypeName(Sheet.class, row, column, cell, false));
+
+        declaringName = getTypeName(Sheet.class, row, column, cell, true);
+        parameterTypes = List.of(row, column, cell);
+
+        // A Sheet stores key sets and columns, not their type declarations. For aliases only,
+        // keep the element handler attached to each collection as the JSON writer visits it.
+        Type<?>[] collections = null;
+        for (int i = 0; i < parameterTypes.size(); i++) {
+            final Type<?> parameter = parameterTypes.get(i);
+            if (TypeFactory.containsNamedValueHandler(parameter)) {
+                if (collections == null) {
+                    collections = new Type<?>[parameterTypes.size()];
+                }
+                collections[i] = new CollectionType<>(Collection.class, parameter);
+            }
+        }
+
+        namedCollections = collections;
+    }
+
+    /**
+     * Returns the collection handler for a Sheet component with an explicit serialization alias.
+     *
+     * @param index the parameter index, 0 for row keys, 1 for column keys, 2 for cells
+     * @return the collection handler, or {@code null} to use ordinary runtime dispatch
+     * @throws IndexOutOfBoundsException if the index is outside the three Sheet parameters
+     */
+    @Internal
+    @MayReturnNull
+    public Type<?> namedCollectionType(final int index) {
+        Objects.checkIndex(index, parameterTypes.size());
+        return namedCollections == null ? null : namedCollections[index];
     }
 
     /**
@@ -175,7 +215,9 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
 
     /**
      * Converts a Sheet to its JSON string representation.
-     * The sheet structure is serialized maintaining the row-column-value relationships.
+     * Row keys, column keys and cell values retain named handlers such as {@code BooleanChar} and
+     * {@code Base64Encoded}. A repeated column label uses the same handler as its column key.
+     * Ordinary elements and incompatible raw values use their runtime handlers.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -189,11 +231,6 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      * // Returns null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
      * <p>Parsing does not preserve raw array key identity under {@link Sheet}'s key contract. Obtain keys from
      * the parsed Sheet's key views for lookup; equal array contents alone do not make it equal to the source.
      * Equal-content array column keys produce repeated JSON column names, whose occurrence order must be
@@ -207,7 +244,7 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      */
     @Override
     public String stringOf(final Sheet<R, C, E> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x, Utils.jsc);
+        return x == null ? null : ParserUtil.serializeContainer(Utils.Json.PARSER, x, this, Utils.Json.CONFIG);
     }
 
     /**
@@ -225,9 +262,6 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      * // nullSheet is null
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      * <p>Raw array keys use identity equality, and parsing does not preserve their original identity. Use the
      * returned Sheet's key views for lookup instead of relying on array keys from the original Sheet.
      * Array column names are processed in document order, each matching the next unused content-equal entry
@@ -244,7 +278,7 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      */
     @Override
     public Sheet<R, C, E> valueOf(final String str) throws ParsingException, RuntimeException {
-        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, this);
+        return Strings.isBlank(str) ? null : Utils.Json.PARSER.deserialize(str, this);
     }
 
     /**
@@ -262,14 +296,17 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      */
     protected static String getTypeName(final Class<?> typeClass, final String rowKeyTypeName, final String columnKeyTypeName, final String elementTypeName,
             final boolean isDeclaringName) throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(rowKeyTypeName).declaringName() + SK.COMMA_SPACE
-                    + TypeFactory.getType(columnKeyTypeName).declaringName() + SK.COMMA_SPACE + TypeFactory.getType(elementTypeName).declaringName()
-                    + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(rowKeyTypeName).name() + SK.COMMA_SPACE
-                    + TypeFactory.getType(columnKeyTypeName).name() + SK.COMMA_SPACE + TypeFactory.getType(elementTypeName).name() + SK.GREATER_THAN;
+        return getTypeName(typeClass, TypeFactory.getType(rowKeyTypeName), TypeFactory.getType(columnKeyTypeName), TypeFactory.getType(elementTypeName),
+                isDeclaringName);
+    }
 
+    private static String getTypeName(final Class<?> typeClass, final Type<?> row, final Type<?> column, final Type<?> cell, final boolean isDeclaringName) {
+        if (isDeclaringName) {
+            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + row.declaringName() + SK.COMMA_SPACE + column.declaringName() + SK.COMMA_SPACE
+                    + cell.declaringName() + SK.GREATER_THAN;
         }
+
+        return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + row.name() + SK.COMMA_SPACE + column.name() + SK.COMMA_SPACE + cell.name()
+                + SK.GREATER_THAN;
     }
 }

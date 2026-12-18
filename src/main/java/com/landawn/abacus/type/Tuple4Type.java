@@ -50,7 +50,7 @@ public class Tuple4Type<T1, T2, T3, T4> extends AbstractTupleType<Tuple4<T1, T2,
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private Tuple4Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type) {
+    Tuple4Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type) {
         super(ClassUtil.getCanonicalClassName(Tuple4.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.COMMA_SPACE + t3Type.name()
                 + SK.COMMA_SPACE + t4Type.name() + SK.GREATER_THAN,
                 ClassUtil.getSimpleClassName(Tuple4.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.COMMA_SPACE

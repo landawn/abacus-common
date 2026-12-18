@@ -16,7 +16,8 @@
 
 package com.landawn.abacus.util;
 
-import com.landawn.abacus.annotation.SuppressFBWarnings;
+import java.util.Objects;
+
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.u.Optional;
 
@@ -61,20 +62,22 @@ import com.landawn.abacus.util.u.Optional;
  *     </tr>
  *     <tr>
  *       <td>Field access</td>
- *       <td>Named getters/setters: {@link #left()}, {@link #middle()}, {@link #right()}</td>
+ *       <td>Read with {@link #left()}, {@link #middle()} and {@link #right()}. Write with
+ *           {@link #setLeft(Object)}, {@link #setMiddle(Object)} and {@link #setRight(Object)}.</td>
  *       <td>Direct field access: {@code t._1}, {@code t._2}, {@code t._3}</td>
  *     </tr>
  *     <tr>
  *       <td>Functional/tuple API</td>
- *       <td>Minimal: {@code map}, {@code filter}, {@code accept}, {@code forEach} (overloads accept either the three elements or the triple as a whole)</td>
- *       <td>Rich: {@code accept(TriConsumer)}, {@code map(TriFunction)}, {@code filter(TriPredicate)},
+ *       <td>{@code map}, {@code filter} and {@code accept} take either all three elements or the triple.
+ *           {@code forEach} visits each element in order.</td>
+ *       <td>{@code accept(TriConsumer)}, {@code map(TriFunction)}, {@code filter(TriPredicate)},
  *           {@code reversed()}, {@code Tuple.toList(t)}, {@code toArray()}, plus integration with the
  *           {@link Tuple} hierarchy ({@code Tuple1}..{@code Tuple9})</td>
  *     </tr>
  *     <tr>
  *       <td>Hash/equals stability</td>
- *       <td>Hash code changes when elements are mutated — <b>do not use as a {@code HashMap} key
- *           or {@code HashSet} element while mutating</b></td>
+ *       <td>The hash code can change when an element changes. Keep the elements stable
+ *           while using this object as a map key or a set member.</td>
  *       <td>Stable only while the equality/hash state of all referenced elements remains unchanged</td>
  *     </tr>
  *     <tr>
@@ -101,7 +104,6 @@ import com.landawn.abacus.util.u.Optional;
  * @see com.landawn.abacus.util.Tuple
  * @see com.landawn.abacus.util.Tuple.Tuple3
  */
-@SuppressFBWarnings("PA_PUBLIC_PRIMITIVE_ATTRIBUTE")
 public final class Triple<L, M, R> implements Mutable {
 
     private L left; //NOSONAR
@@ -165,7 +167,7 @@ public final class Triple<L, M, R> implements Mutable {
         return new Triple<>(leftValue, middleValue, rightValue);
     }
 
-    private static final Triple<?, ?, ?>[] EMPTY_ARRAY = new Triple[0];
+    private static final Triple<?, ?, ?>[] EMPTY_ARRAY = new Triple<?, ?, ?>[0];
 
     /**
      * Returns a type-safe empty array of Triple instances.
@@ -509,12 +511,10 @@ public final class Triple<L, M, R> implements Mutable {
     /**
      * Conditionally sets the left element to the specified new value.
      *
-     * <p>The given predicate is evaluated against the current left, middle and right
-     * values of this triple. If the predicate returns {@code true}, the left element
-     * is updated to {@code newLeft}; otherwise this triple remains unchanged.</p>
-     *
-     * <p>The predicate is evaluated at most once. If it throws an exception, the left
-     * element is not modified and the exception is propagated to the caller.</p>
+     * <p>Evaluates the predicate once with the current left, middle and right values.
+     * If it returns {@code true}, this method assigns {@code newLeft}. If it returns
+     * {@code false} or throws, the assignment is skipped. Changes the predicate
+     * makes directly are retained, and any exception propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -553,12 +553,10 @@ public final class Triple<L, M, R> implements Mutable {
     /**
      * Conditionally sets the middle element to the specified new value.
      *
-     * <p>The given predicate is evaluated against the current left, middle and right
-     * values of this triple. If the predicate returns {@code true}, the middle element
-     * is updated to {@code newMiddle}; otherwise this triple remains unchanged.</p>
-     *
-     * <p>The predicate is evaluated at most once. If it throws an exception, the middle
-     * element is not modified and the exception is propagated to the caller.</p>
+     * <p>Evaluates the predicate once with the current left, middle and right values.
+     * If it returns {@code true}, this method assigns {@code newMiddle}. If it returns
+     * {@code false} or throws, the assignment is skipped. Changes the predicate
+     * makes directly are retained, and any exception propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -597,12 +595,10 @@ public final class Triple<L, M, R> implements Mutable {
     /**
      * Conditionally sets the right element to the specified new value.
      *
-     * <p>The given predicate is evaluated against the current left, middle and right
-     * values of this triple. If the predicate returns {@code true}, the right element
-     * is updated to {@code newRight}; otherwise this triple remains unchanged.</p>
-     *
-     * <p>The predicate is evaluated at most once. If it throws an exception, the right
-     * element is not modified and the exception is propagated to the caller.</p>
+     * <p>Evaluates the predicate once with the current left, middle and right values.
+     * If it returns {@code true}, this method assigns {@code newRight}. If it returns
+     * {@code false} or throws, the assignment is skipped. Changes the predicate
+     * makes directly are retained, and any exception propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -641,18 +637,11 @@ public final class Triple<L, M, R> implements Mutable {
     /**
      * Conditionally sets all three elements to the specified new values.
      *
-     * <p>The given predicate is evaluated against the current left, middle and right
-     * values of this triple. If the predicate returns {@code true}, all three elements
-     * are updated to {@code newLeft}, {@code newMiddle} and {@code newRight}
-     * respectively. If the predicate returns {@code false}, this triple remains unchanged.</p>
+     * <p>Evaluates the predicate once with the current values. This method assigns all
+     * the new values only if the predicate returns {@code true}. Changes the predicate
+     * makes directly are retained, even if it throws. Any exception propagates.</p>
      *
-     * <p>The update of all three fields is performed sequentially within a single method call;
-     * either all three values are changed (when the predicate returns {@code true}), or none
-     * are (when it returns {@code false}). This method is not atomic and provides no thread-safety
-     * guarantees: concurrent readers from other threads may observe a partially-updated state and
-     * external synchronization is required for safe concurrent use. The predicate is evaluated at
-     * most once; if it throws an exception, no element is modified and the exception is propagated
-     * to the caller.</p>
+     * <p>The assignments are sequential. Concurrent access requires external synchronization.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -685,9 +674,7 @@ public final class Triple<L, M, R> implements Mutable {
         N.checkArgNotNull(predicate, cs.predicate);
 
         if (predicate.test(left, middle, right)) {
-            setLeft(newLeft);
-            setMiddle(newMiddle);
-            setRight(newRight);
+            set(newLeft, newMiddle, newRight);
             return true;
         }
 
@@ -733,14 +720,11 @@ public final class Triple<L, M, R> implements Mutable {
     }
 
     /**
-     * Converts this Triple into an array of the specified type, storing the three elements
-     * in order: left, middle, right. If the provided array has a length of at least 3,
-     * the elements are stored in it; otherwise, a new array of the same type with length 3
-     * is created and returned.
-     *
-     * <p>Note: Unlike {@link java.util.Collection#toArray(Object[])}, this method does not
-     * null-terminate the returned array when the supplied array has length &gt; 3; any elements
-     * at indices &gt;= 3 are left untouched.</p>
+     * Writes the triple elements in order, left, middle then right. If {@code a} has at least
+     * 3 positions, the method reuses it and leaves any remaining positions unchanged.
+     * If a value cannot be stored, preceding positions have already been written.
+     * A smaller array is left untouched and the method allocates a new array of the same
+     * runtime type with length 3.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -757,10 +741,7 @@ public final class Triple<L, M, R> implements Mutable {
      * @throws ArrayStoreException if an element is incompatible with the runtime component type of {@code a}
      */
     public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
-        if (a.length < 3) {
-            a = N.newArray(a.getClass().getComponentType(), 3);
-        }
-
+        a = Tuple.arrayForElements(a, 3);
         final Object[] result = a;
         result[0] = left;
         result[1] = middle;
@@ -770,9 +751,9 @@ public final class Triple<L, M, R> implements Mutable {
     }
 
     /**
-     * Applies the given consumer function to each element of this Triple in order:
-     * left, middle, then right. This method is useful for performing the same operation
-     * on all three elements.
+     * Visits the left, middle and right elements in order. Each call receives the value
+     * of that element when its turn arrives, including changes made by earlier calls.
+     * An exception stops the traversal.
      *
      * <p>Because the three elements may have unrelated types, the consumer must accept {@code Object}.
      * To process the triple with element-typed parameters, use
@@ -821,10 +802,9 @@ public final class Triple<L, M, R> implements Mutable {
      * });
      * }</pre>
      *
-     * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-     * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-     * and a multi-argument form fits this overload and {@link #accept(Throwables.Consumer)} equally, so the call is
-     * ambiguous and does not compile. Disambiguate with a cast, e.g.
+     * <p>An overloaded method reference can be ambiguous with
+     * {@link #accept(Throwables.Consumer)}. Use a three-argument lambda
+     * or cast the reference to the desired interface, for example
      * {@code (Throwables.TriConsumer<L, M, R, RuntimeException>) Foo::bar}.</p>
      *
      * @param <E> the type of exception that the action may throw.
@@ -873,10 +853,9 @@ public final class Triple<L, M, R> implements Mutable {
      * // result is "Hello has 5 letters: true"
      * }</pre>
      *
-     * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-     * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-     * and a multi-argument form fits this overload and {@link #map(Throwables.Function)} equally, so the call is
-     * ambiguous and does not compile. Disambiguate with a cast, e.g.
+     * <p>An overloaded method reference can be ambiguous with
+     * {@link #map(Throwables.Function)}. Use a three-argument lambda
+     * or cast the reference to the desired interface, for example
      * {@code (Throwables.TriFunction<L, M, R, U, RuntimeException>) Foo::bar}.</p>
      *
      * @param <U> the type of the result.
@@ -932,10 +911,9 @@ public final class Triple<L, M, R> implements Mutable {
      * // filtered contains the triple because all conditions are met
      * }</pre>
      *
-     * <p><b>Method references:</b> a lambda always resolves cleanly here because its arity is
-     * written out; a <em>method reference</em> may not. One whose target has both a one-argument
-     * and a multi-argument form fits this overload and {@link #filter(Throwables.Predicate)} equally, so the call is
-     * ambiguous and does not compile. Disambiguate with a cast, e.g.
+     * <p>An overloaded method reference can be ambiguous with
+     * {@link #filter(Throwables.Predicate)}. Use a three-argument lambda
+     * or cast the reference to the desired interface, for example
      * {@code (Throwables.TriPredicate<L, M, R, RuntimeException>) Foo::bar}.</p>
      *
      * @param <E> the type of exception that the predicate may throw.
@@ -980,10 +958,9 @@ public final class Triple<L, M, R> implements Mutable {
     }
 
     /**
-     * Returns a new {@link Tuple3} holding the same three element references, in the order
-     * left, middle, right. The returned tuple is structurally immutable and is a snapshot:
-     * later changes to this Triple are not reflected in it. See the class-level
-     * "{@code Triple} vs {@code Tuple3}" comparison for when to prefer each type.
+     * Returns a new {@link Tuple3} holding the current left, middle and right references.
+     * Reassigning a field in this triple leaves the tuple unchanged. Mutating a shared
+     * element is visible through both containers.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1002,10 +979,10 @@ public final class Triple<L, M, R> implements Mutable {
     /**
      * Returns a hash code value for this Triple.
      * The hash code is calculated based on the hash codes of the three elements.
-     * Two Triple objects with equal elements (as determined by {@link N#equals(Object, Object)})
+     * Two Triple objects with equal elements (as determined by {@link Objects#equals(Object, Object)})
      * will have the same hash code.
      *
-     * <p><b>A {@code Triple} is mutable, so its hash code changes when an element is replaced:
+     * <p><b>A {@code Triple} is mutable, so its hash code can change when an element is replaced:
      * do not mutate a triple while it is a key in a {@code HashMap} or an element of a
      * {@code HashSet}.</b> Use {@link #toTuple()} for a snapshot whose element references cannot
      * be reassigned.</p>
@@ -1023,16 +1000,16 @@ public final class Triple<L, M, R> implements Mutable {
     public int hashCode() {
         final int prime = 31;
         int result = 1;
-        result = prime * result + N.hashCode(left);
-        result = prime * result + N.hashCode(middle);
-        return prime * result + N.hashCode(right);
+        result = prime * result + Objects.hashCode(left);
+        result = prime * result + Objects.hashCode(middle);
+        return prime * result + Objects.hashCode(right);
     }
 
     /**
      * Compares this Triple with the specified object for equality.
      * Returns {@code true} if and only if the specified object is also a Triple
      * and both Triples have equal left, middle, and right elements.
-     * Element equality is determined using {@link N#equals(Object, Object)},
+     * Element equality is determined using {@link Objects#equals(Object, Object)},
      * which handles {@code null} values correctly. Array-valued elements use identity
      * semantics, with matching identity-based hashing in {@link #hashCode()}.
      *
@@ -1058,17 +1035,15 @@ public final class Triple<L, M, R> implements Mutable {
         }
 
         if (obj instanceof Triple<?, ?, ?> other) {
-            return N.equals(left, other.left) && N.equals(middle, other.middle) && N.equals(right, other.right);
+            return Objects.equals(left, other.left) && Objects.equals(middle, other.middle) && Objects.equals(right, other.right);
         }
 
         return false;
     }
 
     /**
-     * Returns a string representation of this Triple in the format "(left, middle, right)".
-     * The string representations of the individual elements are obtained using
-     * the N.toString utility method, which handles {@code null} values by converting them
-     * to the string "null".
+     * Formats the elements as {@code (left, middle, right)} using {@link N#toString(Object) N.toString}.
+     * A direct self-reference is displayed as {@code (this Triple)}. Indirect cycles are not detected.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1083,6 +1058,7 @@ public final class Triple<L, M, R> implements Mutable {
      */
     @Override
     public String toString() {
-        return "(" + N.toString(left) + ", " + N.toString(middle) + ", " + N.toString(right) + ")"; // Same "(l,m,r)" shape as Apache Commons Lang's Triple, but with a space after each comma.
+        return "(" + (left == this ? "(this Triple)" : N.toString(left)) + ", " + (middle == this ? "(this Triple)" : N.toString(middle)) + ", "
+                + (right == this ? "(this Triple)" : N.toString(right)) + ")";
     }
 }

@@ -4,10 +4,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -29,7 +31,7 @@ public class PoolTimedReplacementTest extends TestBase {
         }
     }
 
-    private static void awaitWaiting(final GenericKeyedObjectPool<String, Value> pool, final int count) throws Exception {
+    private static void awaitWaiting(final GenericKeyedObjectPool<?, Value> pool, final int count) throws Exception {
         final long start = System.nanoTime();
         while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(3)) {
             pool.lock.lock();
@@ -102,6 +104,46 @@ public class PoolTimedReplacementTest extends TestBase {
                 worker.interrupt();
                 worker.join(3_000);
                 assertFalse(worker.isAlive());
+            }
+        }
+    }
+
+    @Test
+    public void exceptionalReadmissionReleasesCapacityToWaitingProducer() throws Exception {
+        try (GenericKeyedObjectPool<Object, Value> pool = new GenericKeyedObjectPool<>(1, 0, EvictionPolicy.FIFO, false, 0.5f, 100, (k, v) -> v.bytes)) {
+            final IllegalStateException failure = new IllegalStateException("key unavailable after detachment");
+            final Object key = new Object() {
+                @Override
+                public int hashCode() {
+                    if (pool.putCount.get() != 0 && pool.pool.isEmpty()) {
+                        throw failure;
+                    }
+                    return 1;
+                }
+            };
+            final Value first = new Value();
+            assertTrue(pool.put(key, first));
+            final FutureTask<Boolean> pending = new FutureTask<>(() -> pool.put("next", new Value(), 20, TimeUnit.SECONDS));
+            final Thread producer = new Thread(pending);
+            producer.start();
+            try {
+                awaitWaiting(pool, 1);
+                pool.lock.lock();
+                try {
+                    assertSame(failure, assertThrows(IllegalStateException.class, () -> pool.put(key, first)));
+                    assertEquals(0, pool.size());
+                    assertEquals(0, pool.stats().dataSize());
+                    // Keep the lock until we check the queue so the producer cannot run and re-park.
+                    assertFalse(pool.lock.hasWaiters(pool.notFull), "the failed insertion left a free slot");
+                } finally {
+                    pool.lock.unlock();
+                }
+                assertTrue(pending.get(3, TimeUnit.SECONDS));
+                assertEquals(100, pool.stats().dataSize());
+            } finally {
+                producer.interrupt();
+                producer.join(3_000);
+                assertFalse(producer.isAlive());
             }
         }
     }

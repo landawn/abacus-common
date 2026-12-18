@@ -14,28 +14,55 @@
 
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Method;
+import java.time.DayOfWeek;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.JsonXmlCreator;
+import com.landawn.abacus.annotation.JsonXmlValue;
 import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.Multimap;
+import com.landawn.abacus.util.TypeReference;
 
 @Tag("unit")
 public class ValueTypeResolverTest extends TestBase {
+
+    abstract static class ConsumerLists {
+        List<? super Integer> integers;
+        List<? super Number> numbers;
+
+        abstract List<? super Integer> getIntegers();
+
+        abstract List<? super Number> getNumbers();
+
+        abstract List<?> getUnknown();
+    }
+
+    @Test
+    void getterLowerBoundsAreContravariant() throws ReflectiveOperationException {
+        final Class<?> cls = ConsumerLists.class;
+        assertTrue(ValueTypeResolver.isGetterReturnCompatible(cls, cls.getDeclaredField("integers"), cls.getDeclaredMethod("getNumbers")));
+        assertFalse(ValueTypeResolver.isGetterReturnCompatible(cls, cls.getDeclaredField("numbers"), cls.getDeclaredMethod("getIntegers")));
+        assertFalse(ValueTypeResolver.isGetterReturnCompatible(cls, cls.getDeclaredField("numbers"), cls.getDeclaredMethod("getUnknown")));
+    }
 
     public interface Tagged<U> {
     }
@@ -169,6 +196,22 @@ public class ValueTypeResolverTest extends TestBase {
 
     static class AnyValueBox<T> {
         T value;
+    }
+
+    @Test
+    void namedHandlersSurviveGenericBindingWithoutReplacingClassDefaults() throws Exception {
+        final java.lang.reflect.Type field = AnyValueBox.class.getDeclaredField("value").getGenericType();
+        for (final String name : List.of("Bytes", "Base64Encoded", "MillisDate", "MillisTime", "MillisTimestamp", "MillisCalendar", "NString", "AsciiStream",
+                "BinaryStream", "BlobInputStream", "ClobAsciiStream", "CharacterStream", "NCharacterStream", "ClobReader", "NClobReader")) {
+            final Type<?> named = Type.of(name);
+            assertEquals(name, named.name());
+            assertNotSame(named, Type.of(named.javaType()), name);
+            for (final String declaration : List.of(name, "List<" + name + ">", name + "[]")) {
+                final Type<?> argument = Type.of(declaration);
+                final Type<?> resolved = new ValueTypeResolver(AnyValueBox.class, List.of(argument)).valueType(field);
+                assertSame(argument, resolved, declaration);
+            }
+        }
     }
 
     // MapType stores a Spring MultiValueMap<K, V>'s parameter types as [K, List<V>]; the binding of the wrapper's type
@@ -375,6 +418,66 @@ public class ValueTypeResolverTest extends TestBase {
         T[] value;
     }
 
+    public static final class Days<T> extends ArrayList<T[]> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static final class Weeks<T> extends ArrayList<List<T>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static final class Schedules<T> extends LinkedHashMap<String, T[]> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static final class Trip<T> {
+        @JsonXmlValue
+        private final Weeks<T[]> weeks;
+
+        private Trip(final Weeks<T[]> weeks) {
+            this.weeks = weeks;
+        }
+
+        @JsonXmlCreator
+        public static <T> Trip<T> of(final Weeks<T[]> weeks) {
+            return new Trip<>(weeks);
+        }
+    }
+
+    static class CalendarSlots<T> {
+        Days<T> days;
+        Schedules<T> schedules;
+    }
+
+    @Test
+    void inheritedArrayElementsUseTheDeclaredEnumFormat() throws ReflectiveOperationException {
+        final ValueTypeResolver resolver = new ValueTypeResolver(CalendarSlots.class, List.of(Type.of("java.time.DayOfWeek(ORDINAL)")));
+        final Type<Object> days = resolver.valueType(CalendarSlots.class.getDeclaredField("days").getGenericType());
+        final Days<?> direct = assertInstanceOf(Days.class, days.valueOf("[[1, 2]]"));
+        assertArrayEquals(new DayOfWeek[] { DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY }, direct.getFirst());
+        assertEquals("[[1, 2]]", days.stringOf(direct));
+    }
+
+    @Test
+    void singleValueCreatorReceivesAnEnumArrayNestedInAList() {
+        final Type<Trip<DayOfWeek>> handler = Type.of(Trip.class.getCanonicalName() + "<java.time.DayOfWeek(ORDINAL)>");
+        final Trip<DayOfWeek> trip = handler.valueOf("[[[3, null, 5]]]");
+        assertArrayEquals(new DayOfWeek[] { DayOfWeek.THURSDAY, null, DayOfWeek.SATURDAY }, trip.weeks.getFirst().getFirst());
+        assertEquals("[[[3, null, 5]]]", handler.stringOf(trip));
+    }
+
+    @Test
+    void inheritedMapArrayFallsBackToTheJavaComponentType() throws ReflectiveOperationException {
+        // An enum format followed by [] has no map type-name syntax. A map therefore
+        // uses the Java enum array, even if the subclass only declares its component.
+        final ValueTypeResolver resolver = new ValueTypeResolver(CalendarSlots.class, List.of(Type.of("java.time.DayOfWeek(ORDINAL)")));
+        final Type<Object> schedules = resolver.valueType(CalendarSlots.class.getDeclaredField("schedules").getGenericType());
+        final Schedules<?> values = assertInstanceOf(Schedules.class, schedules.valueOf("{\"tea\":[\"MONDAY\"]}"));
+        assertEquals(DayOfWeek[].class, values.get("tea").getClass());
+        assertArrayEquals(new DayOfWeek[] { DayOfWeek.MONDAY }, values.get("tea"));
+        assertEquals("{\"tea\": [\"MONDAY\"]}", schedules.stringOf(values));
+    }
+
     @Test
     public void testWave4ValueTypeResolverFixes() throws Exception {
         // 1. Recursive bound with ? super wildcard does not stack overflow
@@ -487,6 +590,119 @@ public class ValueTypeResolverTest extends TestBase {
         public static <T extends List<Long>> SubtypeBoundListBox<T> of(final T value) {
             return new SubtypeBoundListBox<>(value);
         }
+    }
+
+    public static class ProducerBox<T extends List<? extends Long>> {
+        @com.landawn.abacus.annotation.JsonXmlValue
+        public final T value;
+
+        public ProducerBox(final T value) {
+            this.value = value;
+        }
+
+        @com.landawn.abacus.annotation.JsonXmlCreator
+        public static <T extends List<? extends Long>> ProducerBox<T> of(final T value) {
+            return new ProducerBox<>(value);
+        }
+    }
+
+    public static class ConsumerBox<T extends List<? super Long>> {
+        @com.landawn.abacus.annotation.JsonXmlValue
+        public final T value;
+
+        public ConsumerBox(final T value) {
+            this.value = value;
+        }
+
+        @com.landawn.abacus.annotation.JsonXmlCreator
+        public static <T extends List<? super Long>> ConsumerBox<T> of(final T value) {
+            return new ConsumerBox<>(value);
+        }
+    }
+
+    public static class MapBox<T extends Map<? extends String, ? extends Long>> {
+        @com.landawn.abacus.annotation.JsonXmlValue
+        public final T value;
+
+        public MapBox(final T value) {
+            this.value = value;
+        }
+
+        @com.landawn.abacus.annotation.JsonXmlCreator
+        public static <T extends Map<? extends String, ? extends Long>> MapBox<T> of(final T value) {
+            return new MapBox<>(value);
+        }
+    }
+
+    public static class NestedMapBox<T extends List<? extends LinkedHashMap<?, ? extends Long>>> {
+        @com.landawn.abacus.annotation.JsonXmlValue
+        public final T value;
+
+        public NestedMapBox(final T value) {
+            this.value = value;
+        }
+
+        @com.landawn.abacus.annotation.JsonXmlCreator
+        public static <T extends List<? extends LinkedHashMap<?, ? extends Long>>> NestedMapBox<T> of(final T value) {
+            return new NestedMapBox<>(value);
+        }
+    }
+
+    @Test
+    public void projectedWildcardsPreserveTheContainerAndNarrowItsElements() {
+        final var producer = new TypeReference<ProducerBox<? extends ArrayList<?>>>() {
+        }.type().valueOf("[5]");
+        assertInstanceOf(ArrayList.class, producer.value);
+        assertEquals(List.of(5L), producer.value);
+
+        final var both = new TypeReference<ProducerBox<? extends List<? super Long>>>() {
+        }.type().valueOf("[5]");
+        assertEquals(List.of(5L), both.value);
+
+        final var map = new TypeReference<MapBox<? extends LinkedHashMap<?, ?>>>() {
+        }.type().valueOf("{\"k\":5}");
+        assertInstanceOf(LinkedHashMap.class, map.value);
+        assertEquals(Map.of("k", 5L), map.value);
+
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(MapBox.class.getCanonicalName() + "<? extends LinkedHashMap<Integer, ?>>"));
+    }
+
+    @Test
+    public void nestedArgumentsKeepTheConstraintsFromBothSides() {
+        // The use site fixes the list implementation and the key. The declaration
+        // fixes the map implementation and the value, even one level deeper.
+        final var box = new TypeReference<NestedMapBox<? extends ArrayList<? extends Map<Integer, ?>>>>() {
+        }.type().valueOf("[{\"7\":5}]");
+        assertInstanceOf(ArrayList.class, box.value);
+        assertInstanceOf(LinkedHashMap.class, box.value.get(0));
+        assertEquals(List.of(Map.of(7, 5L)), box.value);
+
+        final var sameMap = ReflectiveTypes.parameterized(LinkedHashMap.class,
+                new java.lang.reflect.Type[] { Long.class, ReflectiveTypes.wildcard(Object.class, null) });
+        final var sameList = ReflectiveTypes.parameterized(List.class, new java.lang.reflect.Type[] { ReflectiveTypes.wildcard(sameMap, null) });
+        final Type<NestedMapBox<?>> sameType = TypeFactory
+                .getType(ReflectiveTypes.parameterized(NestedMapBox.class, new java.lang.reflect.Type[] { ReflectiveTypes.wildcard(sameList, null) }));
+        final var same = sameType.valueOf("[{\"7\":5}]");
+        assertEquals(List.of(Map.of(7L, 5L)), same.value);
+    }
+
+    @Test
+    public void lowerAndUpperBoundsAreCheckedTogetherBeforeChoosingTheValueType() {
+        final var consumer = new TypeReference<ConsumerBox<? extends ArrayList<?>>>() {
+        }.type().valueOf("[\"text\"]");
+        assertEquals(List.of("text"), consumer.value);
+
+        final var narrowed = new TypeReference<ConsumerBox<? extends ArrayList<? extends Long>>>() {
+        }.type().valueOf("[5]");
+        assertEquals(List.of(5L), narrowed.value);
+
+        final var bothLower = new TypeReference<ConsumerBox<? extends ArrayList<? super Integer>>>() {
+        }.type().valueOf("[\"text\"]");
+        assertEquals(List.of("text"), bothLower.value);
+
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(ProducerBox.class.getCanonicalName() + "<? extends ArrayList<? super Number>>"));
+        assertThrows(IllegalArgumentException.class,
+                () -> TypeFactory.getType(ConsumerBox.class.getCanonicalName() + "<? extends ArrayList<? extends Integer>>"));
     }
 
     public static class BaseCreatorBox<T> {

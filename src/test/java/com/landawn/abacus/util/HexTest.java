@@ -8,6 +8,15 @@ import com.landawn.abacus.TestBase;
 public class HexTest extends TestBase {
 
     @Test
+    public void asciiDigitAcceptsOnlyTheTwoAsciiHexAlphabets() {
+        for (int value = 0; value <= Character.MAX_VALUE; value++) {
+            final char ch = (char) value;
+            final int expected = java.util.HexFormat.isHexDigit(ch) ? java.util.HexFormat.fromHexDigit(ch) : -1;
+            Assertions.assertEquals(expected, Hex.asciiDigit(ch));
+        }
+    }
+
+    @Test
     public void testEncodingOutputLength() {
         for (int i = 0; i < 10; i++) {
             byte[] input = new byte[i];

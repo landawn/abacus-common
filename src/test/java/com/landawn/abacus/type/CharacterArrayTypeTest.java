@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
@@ -30,6 +31,25 @@ import com.landawn.abacus.util.Objectory;
 public class CharacterArrayTypeTest extends TestBase {
 
     private final CharacterArrayType type = new CharacterArrayType();
+
+    @Test
+    public void testEscapeAndContentUseTheSameArrayElement() throws IOException {
+        final BufferedJsonWriter writer = mock(BufferedJsonWriter.class);
+        final JsonSerConfig config = JsonSerConfig.create().setCharQuotation('\'');
+        final Character[] boxed = { '\'' };
+        final char[] primitive = { '\'' };
+        doAnswer(call -> {
+            boxed[0] = null;
+            primitive[0] = 'q';
+            return null;
+        }).when(writer).write('\\');
+
+        type.serializeTo(writer, boxed, config);
+        primitive[0] = '\'';
+        new PrimitiveCharArrayType().serializeTo(writer, primitive, config);
+
+        verify(writer, times(2)).writeCharacter('\'');
+    }
 
     @Test
     public void testStringOf_SpecialCharacters() {

@@ -15,7 +15,9 @@
 package com.landawn.abacus.util;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,54 +36,21 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * A flexible string splitting utility that divides strings into parts based on configurable delimiters
- * and patterns. This final class provides a fluent builder-pattern API for parsing text with extensive
- * customization options including whitespace handling, empty string management, result limiting, and
- * type conversion.
+ * Splits a character sequence on a literal delimiter or a regular expression.
+ * A null source produces no results. Empty fields, including trailing ones, are retained
+ * unless {@link #omitEmptyStrings()} is enabled. Trimming or stripping runs before
+ * empty-field filtering, and {@link #limit(int)} counts the retained fields.
  *
- * <p>Splitter supports multiple delimiter types including single characters, multi-character strings,
- * and regular expression patterns. It provides sophisticated preprocessing options such as trimming
- * whitespace, stripping Unicode whitespace, omitting empty results, and limiting the number of results.
- * The class integrates seamlessly with the Stream API and Collections Framework for functional
- * programming patterns and efficient data processing pipelines.</p>
- *
- * <p>Configuration methods mutate this splitter and return {@code this}; instances are not
- * thread-safe while being configured. Complete configuration before sharing an instance, and do
- * not mutate a source {@link CharSequence} while consuming an iterator or stream derived from it.</p>
- *
- * <p><b>Configuration methods return {@code this}, not a copy.</b> {@code omitEmptyStrings()},
- * {@code trimResults()}, {@code stripResults()} and {@code limit(int)} reconfigure the receiver in place, so
- * every holder of that instance sees the change. Do not derive a "variant" from a shared splitter:</p>
+ * <p>Configuration methods change this instance and return {@code this}. Each new
+ * iterator or stream captures the settings in effect at creation. Keep a mutable
+ * source unchanged until traversal ends.</p>
  * <pre>{@code
  * Splitter base = Splitter.with(',');
  * Splitter trimmed = base.trimResults();
- * // trimmed == base -- there is no second splitter, and base now trims too.
+ * // trimmed == base and both references now use trimming.
  * }</pre>
- * <p>Configure each splitter in a single fluent chain from its factory method instead.</p>
  *
- * <p><b>Key Features:</b></p>
- * <ul>
- *   <li><b>Multiple Delimiter Types:</b> Characters, strings, and regex patterns for flexible parsing</li>
- *   <li><b>Whitespace Handling:</b> Built-in trimming and Unicode-aware whitespace stripping</li>
- *   <li><b>Empty String Management:</b> Option to omit empty results from split operations</li>
- *   <li><b>Result Limiting:</b> Control the maximum number of returned substrings with configurable limits</li>
- *   <li><b>Type Conversion:</b> Direct conversion to target types with Type/Class support</li>
- *   <li><b>Stream Integration:</b> Lazy evaluation with Stream API for memory-efficient processing</li>
- *   <li><b>Collection Flexibility:</b> Output to any Collection type with custom suppliers</li>
- *   <li><b>Map Parsing:</b> Specialized MapSplitter for key-value pair extraction</li>
- * </ul>
- *
- * <p><b>Common Use Cases:</b></p>
- * <ul>
- *   <li><b>Simple delimiter-separated text:</b> Formats that do not require CSV-style quoting or escaping</li>
- *   <li><b>Configuration Parsing:</b> Property files, command-line arguments, and settings</li>
- *   <li><b>Log Analysis:</b> Extracting fields from structured log entries</li>
- *   <li><b>Data Import/Export:</b> Converting between string formats and structured data</li>
- *   <li><b>Text Processing:</b> Natural language processing and document analysis</li>
- *   <li><b>Protocol Parsing:</b> Network protocols and structured message formats</li>
- *   <li><b>Template Processing:</b> Extracting components from templated strings</li>
- * </ul>
- *
+ * <p>Use a dedicated parser for formats with quoting or escaping rules such as CSV.</p>
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Basic string splitting
@@ -133,143 +102,17 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>{@link #pattern(CharSequence)} - Create pattern from regex string</li>
  * </ul>
  *
- * <p><b>Configuration Options:</b></p>
- * <ul>
- *   <li>{@link #omitEmptyStrings()} - Skip empty results in output</li>
- *   <li>{@link #trimResults()} - Remove leading/trailing space characters only</li>
- *   <li>{@link #stripResults()} - Remove leading/trailing whitespace per {@link Character#isWhitespace(char)}</li>
- *   <li>{@link #limit(int)} - Limit the maximum number of returned substrings</li>
- * </ul>
+ * <p>Literal splitting takes linear time in the input length for strings. Long
+ * delimiters use a shared Knuth-Morris-Pratt failure table. The cost of a regular
+ * expression depends on the supplied {@link Pattern}. Use {@link #splitToStream(CharSequence)}
+ * to read fields on demand and {@link MapSplitter} to parse key-value pairs.</p>
  *
- * <p><b>Output Methods:</b></p>
- * <ul>
- *   <li><b>Lists:</b> {@code split()}, {@code splitToImmutableList()}</li>
- *   <li><b>Arrays:</b> {@code splitToArray()}, with type conversion support</li>
- *   <li><b>Custom Collections:</b> {@code splitToCollection(source, supplier)} with Collection suppliers</li>
- *   <li><b>Existing containers:</b> {@code splitInto(source, output)} for a Collection, Map, or {@code String[]}</li>
- *   <li><b>Streams:</b> {@code splitToStream()} for lazy evaluation and functional processing</li>
- *   <li><b>Type Conversion:</b> {@code split(source, targetType)} with Class or Type parameters</li>
- * </ul>
+ * <p>After configuration, a safely published splitter can be shared for read-only use.
+ * Each operation owns its scan position and matcher. Do not reconfigure a shared splitter.</p>
  *
- * <p><b>Advanced Operations:</b></p>
- * <ul>
- *   <li>{@link #splitThenApply(CharSequence, Function)} - Split and transform in one operation</li>
- *   <li>{@link #splitThenAccept(CharSequence, Consumer)} - Split and process with side effects</li>
- *   <li>{@link #splitThenForEach(CharSequence, Consumer)} - Lazy per-element processing</li>
- * </ul>
- *
- * <p><b>Delimiter Types and Behavior:</b></p>
- * <ul>
- *   <li><b>Character Delimiter:</b> Fast single-character splitting with O(n) performance</li>
- *   <li><b>String Delimiter:</b> Multi-character literal string matching</li>
- *   <li><b>Pattern Delimiter:</b> Full regex support with capturing groups and lookarounds</li>
- *   <li><b>Whitespace Splitting:</b> pass the ready-made {@link #WHITE_SPACE_PATTERN} to {@link #with(Pattern)}
- *       for Unicode-aware whitespace handling</li>
- * </ul>
- *
- * <p><b>Performance Characteristics:</b></p>
- * <ul>
- *   <li>Character splitting: O(n) time and O(n + k) result space where n is input length and k is result count</li>
- *   <li>String splitting: O(n*m) time where m is delimiter length</li>
- *   <li>Pattern splitting: runtime depends on the supplied {@link Pattern}, including any regex backtracking</li>
- *   <li>Memory usage: Lazy evaluation reduces memory footprint for stream operations</li>
- * </ul>
- *
- * <p><b>Thread Safety:</b>
- * Splitter instances are safe to reuse across threads after configuration is complete and no further
- * configuration methods are invoked:</p>
- * <ul>
- *   <li>Configuration methods mutate the instance and are not safe for concurrent use</li>
- *   <li>Once configured, split operations read the configured state without mutating it</li>
- *   <li>A configured instance can be shared between threads for read-only use <b>provided it is safely
- *       published</b> &mdash; the configuration fields are neither {@code final} nor {@code volatile}, so a
- *       reader thread that obtains the instance through a data race may observe the unconfigured defaults.
- *       Publishing it through a {@code static final} field, a {@code final} instance field written in a
- *       constructor, or any other action that establishes a happens-before edge is sufficient</li>
- *   <li>Because configuration mutates in place, a shared instance must not be reconfigured after publication</li>
- * </ul>
- *
- * <p><b>Whitespace Handling Details:</b></p>
- * <ul>
- *   <li><b>trimResults():</b> Removes only the space character (' ') from the start and end</li>
- *   <li><b>stripResults():</b> Removes leading and trailing whitespace as defined by {@link Character#isWhitespace(char)}</li>
- *   <li><b>Both methods:</b> Applied after splitting but before empty string filtering</li>
- *   <li><b>Unicode Support:</b> to <i>split on</i> Unicode whitespace, use
- *       {@code Splitter.with(Splitter.WHITE_SPACE_PATTERN)}</li>
- * </ul>
- *
- * <p><b>Type Conversion Support:</b></p>
- * <ul>
- *   <li>Automatic conversion using {@link com.landawn.abacus.type.Type} system</li>
- *   <li>Support for primitives, wrapper types, collections, and custom types</li>
- *   <li>Error handling for invalid conversions with descriptive exceptions</li>
- *   <li>Null handling according to target type nullability</li>
- * </ul>
- *
- * <p><b>MapSplitter Integration:</b>
- * The nested {@link MapSplitter} class provides specialized functionality for parsing
- * key-value pair strings:</p>
- * <pre>{@code
- * Map<String, String> properties = Splitter.MapSplitter
- *     .with(",", "=")
- *     .split("name=John,age=30,city=NYC");
- * }</pre>
- *
- * <p><b>Stream Integration Patterns:</b></p>
- * <ul>
- *   <li><b>Lazy Evaluation:</b> {@code splitToStream()} for memory-efficient processing</li>
- *   <li><b>Parallel Processing:</b> Convert to parallel streams for CPU-intensive operations</li>
- *   <li><b>Pipeline Composition:</b> Chain with other stream operations for complex transformations</li>
- *   <li><b>Collector Integration:</b> Use with custom collectors for specialized aggregations</li>
- * </ul>
- *
- * <p><b>Error Handling:</b></p>
- * <ul>
- *   <li>Throws {@link IllegalArgumentException} for invalid configuration parameters</li>
- *   <li>Throws {@link IllegalArgumentException} for {@code null} required parameters</li>
- *   <li>Handles {@code null} input strings gracefully (returns empty results)</li>
- *   <li>Type conversion errors propagate with descriptive messages</li>
- * </ul>
- *
- * <p><b>Best Practices:</b></p>
- * <ul>
- *   <li>A fully configured Splitter may be cached and reused, but never reconfigure a cached instance &mdash;
- *       configuration mutates it in place for every holder</li>
- *   <li>Use {@code splitToStream()} for large inputs to minimize memory usage</li>
- *   <li>Complete all configuration before publishing an instance for concurrent read-only use</li>
- *   <li>Use appropriate delimiter types based on parsing requirements</li>
- *   <li>Consider {@code limit()} for performance when only first few splits are needed</li>
- * </ul>
- *
- * <p><b>Integration Points:</b></p>
- * <ul>
- *   <li><b>{@link Joiner}:</b> Complementary class for string joining operations</li>
- *   <li><b>{@link Stream}:</b> Functional programming and lazy evaluation support</li>
- *   <li><b>{@link Type}:</b> Type system integration for automatic conversions</li>
- *   <li><b>Collections Framework:</b> Full compatibility with all collection types</li>
- * </ul>
- *
- * <p><b>Memory Management:</b></p>
- * <ul>
- *   <li>Streaming operations minimize memory footprint</li>
- *   <li>Reusing configured instances avoids repeated setup allocations</li>
- *   <li>Lazy evaluation defers allocation until needed</li>
- *   <li>Consider streaming for very large input texts</li>
- * </ul>
- *
- * <p><b>Comparison with Alternatives:</b></p>
- * <ul>
- *   <li><b>vs String.split():</b> More configuration options and type safety</li>
- *   <li><b>vs Pattern.split():</b> Fluent API and additional preprocessing options</li>
- *   <li><b>vs StringTokenizer:</b> Modern API with functional programming support</li>
- *   <li><b>vs Google Guava Splitter:</b> Similar API with additional type conversion features</li>
- * </ul>
- *
- * <p><b>Constants:</b></p>
- * <ul>
- *   <li>{@link #WHITE_SPACE_PATTERN} - Compiled regex for Unicode whitespace matching, to be passed to
- *       {@link #with(Pattern)}</li>
- * </ul>
+ * <p>{@link #trimResults()} removes only the space character {@code U+0020}.
+ * {@link #stripResults()} uses {@link Character#isWhitespace(char)}. To split on
+ * Unicode whitespace, pass {@link #WHITE_SPACE_PATTERN} to {@link #with(Pattern)}.</p>
  *
  * @see Joiner
  * @see MapSplitter
@@ -364,55 +207,29 @@ public final class Splitter {
     private static final Strategy DEFAULT_STRATEGY = createCharSequenceStrategy(DEFAULT_DELIMITER);
 
     private static final class ForLinesStrategyHolder {
-        private static final Strategy PATTERN_STRATEGY = createPatternStrategy(RegExUtil.LINE_SEPARATOR);
-
-        static final Strategy INSTANCE = (source, omitEmptyStrings, trim, strip, limit) -> {
-            if (source == null) {
-                return ObjIterator.empty();
-            }
-
+        static final Strategy INSTANCE = (match, source, start, length) -> {
             if (!(source instanceof String str)) {
-                return PATTERN_STRATEGY.split(source, omitEmptyStrings, trim, strip, limit);
+                return match.findPattern(RegExUtil.LINE_SEPARATOR);
             }
 
-            return new SplitIterator(str, omitEmptyStrings, trim, strip, limit) {
-                /*
-                 * The separators \R matches, found by a plain char scan instead of the regex engine, which costs several
-                 * times more per character: "\r\n" as one separator, otherwise one of U+000A, U+000B, U+000C, U+000D,
-                 * U+0085, U+2028, U+2029. Only for a String, which cannot change between calls; any other CharSequence
-                 * keeps the pattern engine above.
-                 */
-                @Override
-                boolean nextSeparator() {
-                    for (int i = start; i < sourceLen; i++) {
-                        final char ch = str.charAt(i);
-
-                        if (ch <= '\r' ? ch >= '\n' : ch == 0x85 || ch == 0x2028 || ch == 0x2029) {
-                            separatorStart = i;
-                            separatorEnd = ch == '\r' && i + 1 < sourceLen && str.charAt(i + 1) == '\n' ? i + 2 : i + 1;
-
-                            return true;
-                        }
-                    }
-
-                    return false;
+            // Match \R directly for strings. A CRLF pair occupies one separator.
+            for (int i = start; i < length; i++) {
+                final char ch = str.charAt(i);
+                if (ch <= '\r' ? ch >= '\n' : ch == 0x85 || ch == 0x2028 || ch == 0x2029) {
+                    return match.found(i, ch == '\r' && i + 1 < length && str.charAt(i + 1) == '\n' ? i + 2 : i + 1);
                 }
-            };
+            }
+
+            return false;
         };
     }
 
     private final Strategy strategy;
-    private boolean omitEmptyStrings = false;
-    private boolean trimResults = false;
-    private boolean stripResults = false;
+    private boolean omitEmptyStrings;
+    private SubstringFunc substringFunc = defaultSubstringFunc;
     private int limit = Integer.MAX_VALUE;
 
-    /**
-     * Creates a splitter backed by the specified splitting strategy.
-     *
-     * @param strategy the strategy used to locate separators
-     */
-    Splitter(final Strategy strategy) {
+    private Splitter(final Strategy strategy) {
         this.strategy = strategy;
     }
 
@@ -486,63 +303,19 @@ public final class Splitter {
     }
 
     private static Strategy createCharStrategy(final char delimiter) {
-        final TwoPartSplitter twoPart = (entryString, substringFunc, out) -> {
-            final int idx = entryString.indexOf(delimiter);
-
-            if (idx < 0) {
-                return false;
+        return (match, source, start, length) -> {
+            if (source instanceof String str) {
+                final int index = str.indexOf(delimiter, start);
+                return index >= 0 && match.found(index, index + 1);
             }
 
-            out[0] = substringFunc.substring(entryString, 0, idx);
-            out[1] = substringFunc.substring(entryString, idx + 1, entryString.length());
-            return true;
-        };
-
-        return new Strategy() {
-            @Override
-            public ObjIterator<String> split(final CharSequence source, final boolean omitEmptyStrings, final boolean trim, final boolean strip,
-                    final int limit) {
-                if (source == null) {
-                    return ObjIterator.empty();
+            for (int i = start; i < length; i++) {
+                if (source.charAt(i) == delimiter) {
+                    return match.found(i, i + 1);
                 }
-
-                return new SplitIterator(source, omitEmptyStrings, trim, strip, limit) {
-                    // A String cannot change between calls, so its intrinsic indexOf can replace the charAt scan.
-                    private final String sourceString = source instanceof String str ? str : null;
-
-                    @Override
-                    boolean nextSeparator() {
-                        if (sourceString != null) {
-                            final int index = sourceString.indexOf(delimiter, start);
-
-                            if (index >= 0) {
-                                separatorStart = index;
-                                separatorEnd = index + 1;
-
-                                return true;
-                            }
-
-                            return false;
-                        }
-
-                        for (int i = start; i < sourceLen; i++) {
-                            if (source.charAt(i) == delimiter) {
-                                separatorStart = i;
-                                separatorEnd = i + 1;
-
-                                return true;
-                            }
-                        }
-
-                        return false;
-                    }
-                };
             }
 
-            @Override
-            public TwoPartSplitter createTwoPartSplitter() {
-                return twoPart;
-            }
+            return false;
         };
     }
 
@@ -577,132 +350,59 @@ public final class Splitter {
     }
 
     private static Strategy createCharSequenceStrategy(final CharSequence delimiter) {
-        final String delimiterStr = delimiter.toString();
+        // Validate the snapshot too. A mutable delimiter may have changed after the
+        // argument check, and a zero-length literal would never advance the scan.
+        final String text = N.checkArgNotEmpty(delimiter.toString(), cs.delimiter);
+        if (text.length() == 1) {
+            return createCharStrategy(text.charAt(0));
+        }
 
-        if (delimiterStr.length() == 1) {
-            return createCharStrategy(delimiterStr.charAt(0));
-        } else {
-            // Extract the delimiter's characters once here rather than per iterator: the delimiter is immutable,
-            // so one copy serves every split instead of allocating a fresh char[] on each call. The array is
-            // shared by every iterator this Splitter creates and is only ever read, which keeps a configured
-            // Splitter safe for concurrent read-only use (it is published through the final `strategy` field).
-            @SuppressWarnings("deprecation")
-            final char[] delimiterChars = InternalUtil.getCharsForReadOnly(delimiterStr);
-            final int delimiterLen = delimiterChars.length;
-            final int[] failure = delimiterLen < 16 ? null : delimiterFailureTable(delimiterChars);
-
-            final TwoPartSplitter twoPart = (entryString, substringFunc, out) -> {
-                final int len = entryString.length();
-
-                if (delimiterLen > len) {
-                    return false;
+        final int size = text.length();
+        if (size < 16) {
+            return (match, source, start, length) -> {
+                if (source instanceof String str) {
+                    final int index = str.indexOf(text, start);
+                    return index >= 0 && match.found(index, index + size);
                 }
 
-                int idx = -1;
-
-                if (failure == null) {
-                    idx = entryString.indexOf(delimiterStr);
-                } else {
-                    for (int i = 0, matched = 0; i < len; i++) {
-                        final char ch = entryString.charAt(i);
-                        while (matched > 0 && ch != delimiterChars[matched]) {
-                            matched = failure[matched - 1];
+                for (int i = start, last = length - size; i <= last; i++) {
+                    if (source.charAt(i) == text.charAt(0)) {
+                        int j = 1;
+                        while (j < size && source.charAt(i + j) == text.charAt(j)) {
+                            j++;
                         }
-                        if (ch == delimiterChars[matched] && ++matched == delimiterLen) {
-                            idx = i - delimiterLen + 1;
-                            break;
+
+                        if (j == size) {
+                            return match.found(i, i + size);
                         }
                     }
                 }
 
-                if (idx < 0) {
-                    return false;
-                }
-
-                out[0] = substringFunc.substring(entryString, 0, idx);
-                out[1] = substringFunc.substring(entryString, idx + delimiterLen, len);
-                return true;
-            };
-
-            return new Strategy() {
-                @Override
-                public ObjIterator<String> split(final CharSequence source, final boolean omitEmptyStrings, final boolean trim, final boolean strip,
-                        final int limit) {
-                    if (source == null) {
-                        return ObjIterator.empty();
-                    }
-
-                    return new SplitIterator(source, omitEmptyStrings, trim, strip, limit) {
-                        // A String cannot change between calls, so its intrinsic indexOf can replace the charAt scan below.
-                        // Long delimiters keep the KMP scan, which bounds the worst case at O(n).
-                        private final String sourceString = failure == null && source instanceof String str ? str : null;
-
-                        @Override
-                        boolean nextSeparator() {
-                            if (delimiterLen > sourceLen - start) {
-                                return false;
-                            }
-
-                            if (sourceString != null) {
-                                final int index = sourceString.indexOf(delimiterStr, start);
-
-                                if (index >= 0) {
-                                    separatorStart = index;
-                                    separatorEnd = index + delimiterLen;
-
-                                    return true;
-                                }
-
-                                return false;
-                            }
-
-                            if (failure != null) {
-                                // Restart at the current token boundary, so source mutations between iterator
-                                // calls are still observed. The immutable delimiter's table is shared.
-                                for (int i = start, matched = 0; i < sourceLen; i++) {
-                                    final char ch = source.charAt(i);
-                                    while (matched > 0 && ch != delimiterChars[matched]) {
-                                        matched = failure[matched - 1];
-                                    }
-                                    if (ch == delimiterChars[matched] && ++matched == delimiterLen) {
-                                        separatorStart = i - delimiterLen + 1;
-                                        separatorEnd = i + 1;
-                                        return true;
-                                    }
-                                }
-                                return false;
-                            }
-
-                            for (int i = start, last = sourceLen - delimiterLen; i <= last; i++) {
-                                if (source.charAt(i) == delimiterChars[0] && match(i)) {
-                                    separatorStart = i;
-                                    separatorEnd = i + delimiterLen;
-
-                                    return true;
-                                }
-                            }
-
-                            return false;
-                        }
-
-                        private boolean match(final int index) {
-                            for (int i = 1; i < delimiterLen; i++) {
-                                if (source.charAt(index + i) != delimiterChars[i]) {
-                                    return false;
-                                }
-                            }
-
-                            return true;
-                        }
-                    };
-                }
-
-                @Override
-                public TwoPartSplitter createTwoPartSplitter() {
-                    return twoPart;
-                }
+                return false;
             };
         }
+
+        // KMP keeps the work linear for long delimiters with repeated prefixes.
+        // The failure table belongs to the immutable delimiter and is shared by all scans.
+        final char[] chars = text.toCharArray();
+        final int[] failure = delimiterFailureTable(chars);
+        return (match, source, start, length) -> {
+            if (size > length - start) {
+                return false;
+            }
+
+            for (int i = start, matched = 0; i < length; i++) {
+                final char ch = source.charAt(i);
+                while (matched > 0 && ch != chars[matched]) {
+                    matched = failure[matched - 1];
+                }
+                if (ch == chars[matched] && ++matched == size) {
+                    return match.found(i - size + 1, i + 1);
+                }
+            }
+
+            return false;
+        };
     }
 
     private static int[] delimiterFailureTable(final char[] delimiter) {
@@ -760,63 +460,7 @@ public final class Splitter {
     }
 
     private static Strategy createPatternStrategy(final Pattern delimiter) {
-        return new Strategy() {
-            @Override
-            public ObjIterator<String> split(final CharSequence source, final boolean omitEmptyStrings, final boolean trim, final boolean strip,
-                    final int limit) {
-                if (source == null) {
-                    return ObjIterator.empty();
-                }
-
-                return new SplitIterator(source, omitEmptyStrings, trim, strip, limit) {
-                    private final Matcher matcher = delimiter.matcher(source);
-
-                    @Override
-                    boolean nextSeparator() {
-                        // The matcher carries its own scan position and needs no re-positioning: after an ordinary
-                        // match it resumes at the match end, which is exactly `start`; after a zero-width match it
-                        // resumes one character further, which is what keeps the scan making progress.
-                        if (sourceLen > 0 && matcher.find()) {
-                            separatorStart = matcher.start();
-                            separatorEnd = matcher.end();
-
-                            return true;
-                        }
-
-                        return false;
-                    }
-                };
-            }
-
-            @Override
-            public TwoPartSplitter createTwoPartSplitter() {
-                return new TwoPartSplitter() {
-                    private final Matcher matcher = delimiter.matcher("");
-
-                    @Override
-                    public boolean split(final String entryString, final SubstringFunc substringFunc, final String[] out) {
-                        if (entryString.isEmpty()) {
-                            return false;
-                        }
-
-                        matcher.reset(entryString);
-
-                        if (!matcher.find()) {
-                            return false;
-                        }
-
-                        out[0] = substringFunc.substring(entryString, 0, matcher.start());
-                        out[1] = substringFunc.substring(entryString, matcher.end(), entryString.length());
-                        return true;
-                    }
-
-                    @Override
-                    public void clear() {
-                        matcher.reset("");
-                    }
-                };
-            }
-        };
+        return (match, source, start, length) -> match.findPattern(delimiter);
     }
 
     /**
@@ -896,9 +540,7 @@ public final class Splitter {
     }
 
     /**
-     * Configures this Splitter to trim leading and trailing spaces from each
-     * resulting substring when the specified parameter is {@code true}. Only space
-     * characters (not all whitespace) are trimmed.
+     * Enables or disables trimming of the space character {@code U+0020} around each field.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -906,30 +548,17 @@ public final class Splitter {
      * Splitter.with(",").trim(false).split("a , b , c");  // returns ["a ", " b ", " c"]
      * }</pre>
      *
-     * <p><b>This is not {@link String#trim()}.</b> Only the space character {@code U+0020} is removed; tabs,
-     * carriage returns and line feeds are kept. That differs from {@link String#trim()} and
-     * {@link Strings#trim(String)} (which remove every character {@code <=} {@code U+0020}) and from Guava's
-     * {@code Splitter.trimResults()} (which removes Unicode whitespace). Use {@link #stripResults()} for
-     * whitespace-aware trimming:</p>
-     * <pre>{@code
-     * Splitter.with(',').trimResults().split("a\t, b");   // returns ["a\t", "b"] -- the tab survives
-     * Splitter.with(',').stripResults().split("a\t, b");  // returns ["a", "b"]
-     * }</pre>
-     *
-     * <p>{@link #trimResults()} can only turn trim mode on, so {@code trim(false)} is the only way to turn it
-     * back off without switching to {@link #stripResults() strip mode}.</p>
-     *
-     * @param trim {@code true} to trim spaces from results, {@code false} to leave them as-is. Passing
-     *        {@code true} also turns {@link #stripResults() strip mode} off.
+     * @param trim {@code true} selects trimming and disables stripping.
+     *        {@code false} disables trimming and leaves the stripping setting unchanged.
      * @return this Splitter instance for method chaining.
      * @see #trimResults()
      * @see #stripResults()
      */
     public Splitter trim(final boolean trim) {
-        trimResults = trim;
-
         if (trim) {
-            stripResults = false;
+            substringFunc = trimSubstringFunc;
+        } else if (substringFunc == trimSubstringFunc) {
+            substringFunc = defaultSubstringFunc;
         }
 
         return this;
@@ -948,11 +577,8 @@ public final class Splitter {
      * // Returns ["a", "b", "c"] instead of ["a ", " b ", " c"]
      * }</pre>
      *
-     * <p><b>This is not {@link String#trim()}.</b> Only the space character {@code U+0020} is removed; tabs,
-     * carriage returns and line feeds are kept. That differs from {@link String#trim()} and
-     * {@link Strings#trim(String)} (which remove every character {@code <=} {@code U+0020}) and from Guava's
-     * {@code Splitter.trimResults()} (which removes Unicode whitespace). Use {@link #stripResults()} for
-     * whitespace-aware trimming:</p>
+     * <p>Tabs, carriage returns and line feeds are preserved.
+     * Use {@link #stripResults()} to remove them as well.</p>
      * <pre>{@code
      * Splitter.with(',').trimResults().split("a\t, b");   // returns ["a\t", "b"] -- the tab survives
      * Splitter.with(',').stripResults().split("a\t, b");  // returns ["a", "b"]
@@ -968,10 +594,7 @@ public final class Splitter {
      * @see Joiner#trimBeforeAppend()
      */
     public Splitter trimResults() {
-        trimResults = true;
-        stripResults = false;
-
-        return this;
+        return trim(true);
     }
 
     /**
@@ -985,21 +608,18 @@ public final class Splitter {
      * Splitter.with(",").strip(false).split("a\t, b ,c");    // returns ["a\t", " b ", "c"]
      * }</pre>
      *
-     * <p>{@link #stripResults()} can only turn strip mode on, so {@code strip(false)} is the only way to turn
-     * it back off without switching to {@link #trimResults() trim mode}.</p>
-     *
-     * @param strip {@code true} to strip whitespace from results, {@code false} to leave them as-is. Passing
-     *        {@code true} also turns {@link #trimResults() trim mode} off.
+     * @param strip {@code true} selects stripping and disables trimming.
+     *        {@code false} disables stripping and leaves the trimming setting unchanged.
      * @return this Splitter instance for method chaining.
      * @see Character#isWhitespace(char)
      * @see #stripResults()
      * @see #trimResults()
      */
     public Splitter strip(final boolean strip) {
-        stripResults = strip;
-
         if (strip) {
-            trimResults = false;
+            substringFunc = stripSubstringFunc;
+        } else if (substringFunc == stripSubstringFunc) {
+            substringFunc = defaultSubstringFunc;
         }
 
         return this;
@@ -1033,10 +653,7 @@ public final class Splitter {
      * @see Joiner#stripBeforeAppend()
      */
     public Splitter stripResults() {
-        stripResults = true;
-        trimResults = false;
-
-        return this;
+        return strip(true);
     }
 
     /**
@@ -1052,13 +669,10 @@ public final class Splitter {
      * // Returns ["a", "b,c,d"]
      * }</pre>
      *
-     * <p><b>Interaction with {@link #omitEmptyStrings()}.</b> The limit counts the substrings this splitter
-     * actually <i>returns</i>. Before the final substring starts, each token is trimmed or stripped,
-     * then dropped if it is empty, and only retained tokens count toward the limit. The final substring
-     * starts at the next retained token and includes the remaining input without further splitting;
-     * internal delimiters and empty fields remain, while its outer whitespace is still trimmed or stripped
-     * if configured. That differs from {@code String.split(regex, limit)}, which counts every field including
-     * the empty ones:</p>
+     * <p>With {@link #omitEmptyStrings()}, only fields that remain nonempty after trimming
+     * or stripping count toward the limit. The last field starts at the next retained token
+     * and includes all following delimiters and empty fields. The chosen whitespace policy
+     * still applies to the outside of that field.</p>
      * <pre>{@code
      * Splitter.with(",").omitEmptyStrings().limit(2).split(",,a,b,c");  // returns ["a", "b,c"]
      * Splitter.with(",").omitEmptyStrings().limit(2).split("a,,,b,c");  // returns ["a", "b,c"]
@@ -1067,8 +681,7 @@ public final class Splitter {
      * ",,a,b,c".split(",", 2);                                          // returns ["", ",a,b,c"]
      * }</pre>
      *
-     * <p>Without {@link #omitEmptyStrings()} empty fields count toward the limit and remain in the final
-     * substring; configured trimming or stripping still applies to that substring's outer whitespace:</p>
+     * <p>By default even empty fields count toward the limit.</p>
      * <pre>{@code
      * Splitter.with(",").limit(2).split(",,a,b,c");                      // returns ["", ",a,b,c"]
      * }</pre>
@@ -1088,19 +701,8 @@ public final class Splitter {
     }
 
     /**
-     * Splits the specified CharSequence using this Splitter's configuration and
-     * returns the results as a List of strings. This is the primary splitting method
-     * that produces an ArrayList containing all split substrings.
-     *
-     * <p>The splitting behavior is controlled by this Splitter's configuration,
-     * including the delimiter type, whether to omit empty strings, whether to trim
-     * or strip whitespace, and any configured limit on the number of results.</p>
-     *
-     * <p><b>A {@code null} source and an empty source differ.</b> A {@code null} source yields no elements at
-     * all, while an empty source yields exactly one element &mdash; the empty string &mdash; because an empty
-     * input still contains one (empty) field. Enable {@link #omitEmptyStrings()} to drop it. This matches
-     * {@code String.split} and Guava's {@code Splitter}, and applies to every {@code split*} method on this
-     * class.</p>
+     * Returns the split fields in encounter order. A {@code null} source yields no fields.
+     * An empty source yields one empty field unless {@link #omitEmptyStrings()} is enabled.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1113,9 +715,7 @@ public final class Splitter {
      * }</pre>
      *
      * @param source the CharSequence to split; may be {@code null}.
-     * @return a new ArrayList containing the split results; returns an empty list if source is {@code null}, and
-     *         a single-element list holding the empty string if source is empty (unless
-     *         {@link #omitEmptyStrings()} is configured).
+     * @return a new, mutable {@link ArrayList} containing the retained fields
      * @see #splitToCollection(CharSequence, Supplier)
      * @see #split(CharSequence, Function)
      * @see #split(CharSequence, Class)
@@ -1516,6 +1116,10 @@ public final class Splitter {
     public void splitInto(final CharSequence source, final String[] output) throws IllegalArgumentException {
         N.checkArgNotNull(output, cs.output);
 
+        if (output.length == 0) {
+            return;
+        }
+
         final ObjIterator<String> iter = iterate(source);
 
         for (int i = 0, len = output.length; i < len && iter.hasNext(); i++) {
@@ -1593,13 +1197,7 @@ public final class Splitter {
      * @see #splitInto(CharSequence, String[])
      */
     public String[] splitToArray(final CharSequence source) {
-        if (source == null) {
-            return N.EMPTY_STRING_ARRAY;
-        }
-
-        final List<String> substrs = split(source);
-
-        return substrs.toArray(N.EMPTY_STRING_ARRAY);
+        return collectStrings(source, null);
     }
 
     /**
@@ -1623,34 +1221,72 @@ public final class Splitter {
     public String[] splitToArray(final CharSequence source, final Function<? super String, ? extends String> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
+        return collectStrings(source, mapper);
+    }
+
+    private String[] collectStrings(final CharSequence source, final Function<? super String, ? extends String> mapper) {
         if (source == null) {
             return N.EMPTY_STRING_ARRAY;
         }
 
-        final List<String> substrs = split(source, mapper);
+        // Delay allocating a work array for the common cases with at most three fields.
+        // Test the raw token for exhaustion since the mapper itself can return null.
+        final int max = limit;
+        final SplitIterator fields = new SplitIterator(source, this);
+        String token = fields.pollNext();
+        if (token == null) {
+            return N.EMPTY_STRING_ARRAY;
+        }
 
-        return substrs.toArray(N.EMPTY_STRING_ARRAY);
+        final String first = mapper == null ? token : mapper.apply(token);
+        token = fields.pollNext();
+        if (token == null) {
+            return new String[] { first };
+        }
+
+        final String second = mapper == null ? token : mapper.apply(token);
+        token = fields.pollNext();
+        if (token == null) {
+            return new String[] { first, second };
+        }
+
+        final String third = mapper == null ? token : mapper.apply(token);
+        token = fields.pollNext();
+        if (token == null) {
+            return new String[] { first, second, third };
+        }
+
+        String[] result = new String[Math.min(max, 10)];
+        result[0] = first;
+        result[1] = second;
+        result[2] = third;
+        int size = 3;
+        do {
+            if (size == result.length) {
+                result = Arrays.copyOf(result, (int) Math.min(max, (long) size + (size >> 1)));
+            }
+
+            result[size++] = mapper == null ? token : mapper.apply(token);
+        } while ((token = fields.pollNext()) != null);
+
+        return size == result.length ? result : Arrays.copyOf(result, size);
     }
 
     /**
-     * Splits the specified CharSequence using this Splitter's configuration,
-     * converts the results to the specified array type, and returns the array.
-     * The array type must be an array class (e.g., String[].class, Integer[].class).
-     * Each split substring is automatically converted to the array's component type.
+     * Converts the fields to the component type of {@code arrayType}. For {@code String[]}
+     * and {@code Object[]} the elements are the split strings. Other component types use
+     * their registered {@link Type} conversion.
      *
-     * <p>This method handles both primitive arrays (e.g., int[], double[]) and
-     * object arrays (e.g., Integer[], String[]).</p>
+     * <p>For these conversions a {@link String} can be scanned twice, first to size the
+     * result and then to convert each field without holding every token in memory.
+     * Other {@link CharSequence} implementations are split once before conversion.</p>
      *
-     * <p><b>Multi-dimensional array types are accepted but rarely what you want.</b> The component type is
-     * taken one level down, so each <i>token</i> is converted to the nested array type rather than the whole
-     * input being reshaped: {@code splitToArray("a,b", String[][].class)} yields {@code [["a"], ["b"]]}, and a
-     * nested primitive type whose conversion rejects the token propagates that failure
-     * ({@code splitToArray("a,b", int[][].class)} throws {@link NumberFormatException}).</p>
+     * <p>For a multidimensional array each field is converted independently to a nested array.
+     * For example, {@code String[][].class} turns {@code "a,b"} into {@code [["a"], ["b"]]}.
+     * A nested element type that rejects the token propagates its conversion failure.</p>
      *
-     * <p><b>Empty tokens:</b> a primitive component type cannot hold {@code null}, so an empty token converts
-     * to that type's zero value, whereas the boxed component type converts it to {@code null}. Configure
-     * {@link #omitEmptyStrings()} if empty tokens should be dropped instead of converted. Note that an empty
-     * {@code source} is itself one empty token (see {@link #split(CharSequence)}).</p>
+     * <p>An empty numeric field converts to zero for a primitive component or {@code null}
+     * for its boxed type. Enable {@link #omitEmptyStrings()} to skip empty fields.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1681,26 +1317,42 @@ public final class Splitter {
 
         N.checkArgument(eleCls != null, "'arrayType' must be an array type, but got: %s", arrayType);
 
-        final List<String> substrs = split(source);
-
-        if (eleCls.equals(String.class) || eleCls.equals(Object.class)) {
-            return (T) substrs.toArray((Object[]) N.newArray(eleCls, substrs.size()));
-        } else {
-            final Type<?> eleType = Type.of(eleCls);
-            final Object a = N.newArray(eleCls, substrs.size());
-
-            if (ClassUtil.isPrimitiveType(eleCls)) {
-                fillPrimitiveArray(a, eleCls, eleType, substrs);
-            } else {
-                final Object[] objArray = (Object[]) a;
-
-                for (int i = 0, len = substrs.size(); i < len; i++) {
-                    objArray[i] = eleType.valueOf(substrs.get(i));
-                }
-            }
-
-            return (T) a;
+        if (eleCls == String.class) {
+            return (T) splitToArray(source);
         }
+
+        if (eleCls == Object.class) {
+            final List<String> fields = split(source);
+            return (T) (fields.isEmpty() ? N.EMPTY_OBJECT_ARRAY : fields.toArray());
+        }
+
+        final int size;
+        final Iterator<String> fields;
+        if (source instanceof String text) {
+            // The source is immutable, so the result can be sized without keeping a
+            // second list of all the tokens alive throughout conversion.
+            size = N.checkedResultSize(new SplitIterator(text, this).count());
+            fields = new SplitIterator(text, this);
+        } else {
+            // A user-supplied CharSequence may have observable reads. Preserve a
+            // single traversal and complete it before calling a custom Type.
+            final List<String> values = split(source);
+            size = values.size();
+            fields = values.iterator();
+        }
+
+        final Type<?> eleType = Type.of(eleCls);
+        final Object result = N.newArray(eleCls, size);
+        if (eleCls.isPrimitive()) {
+            fillPrimitiveArray(result, eleCls, eleType, size, fields);
+        } else {
+            final Object[] values = (Object[]) result;
+            for (int i = 0; i < size; i++) {
+                values[i] = eleType.valueOf(fields.next());
+            }
+        }
+
+        return (T) result;
     }
 
     /**
@@ -1708,13 +1360,11 @@ public final class Splitter {
      * falling back to {@link Array#set(Object, int, Object)} only if a custom {@link Type} returns an unexpected
      * or {@code null} value so widening and exception behavior remain unchanged.
      */
-    private static void fillPrimitiveArray(final Object array, final Class<?> eleCls, final Type<?> eleType, final List<String> substrs) {
-        final int len = substrs.size();
-
+    private static void fillPrimitiveArray(final Object array, final Class<?> eleCls, final Type<?> eleType, final int len, final Iterator<String> fields) {
         if (eleCls == int.class) {
             final int[] ints = (int[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Integer v) {
                     ints[i] = v;
                 } else {
@@ -1724,7 +1374,7 @@ public final class Splitter {
         } else if (eleCls == long.class) {
             final long[] longs = (long[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Long v) {
                     longs[i] = v;
                 } else {
@@ -1734,7 +1384,7 @@ public final class Splitter {
         } else if (eleCls == double.class) {
             final double[] doubles = (double[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Double v) {
                     doubles[i] = v;
                 } else {
@@ -1744,7 +1394,7 @@ public final class Splitter {
         } else if (eleCls == boolean.class) {
             final boolean[] booleans = (boolean[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Boolean v) {
                     booleans[i] = v;
                 } else {
@@ -1754,7 +1404,7 @@ public final class Splitter {
         } else if (eleCls == float.class) {
             final float[] floats = (float[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Float v) {
                     floats[i] = v;
                 } else {
@@ -1764,7 +1414,7 @@ public final class Splitter {
         } else if (eleCls == char.class) {
             final char[] chars = (char[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Character v) {
                     chars[i] = v;
                 } else {
@@ -1774,38 +1424,31 @@ public final class Splitter {
         } else if (eleCls == byte.class) {
             final byte[] bytes = (byte[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Byte v) {
                     bytes[i] = v;
                 } else {
                     Array.set(bytes, i, val);
                 }
             }
-        } else if (eleCls == short.class) {
+        } else {
             final short[] shorts = (short[]) array;
             for (int i = 0; i < len; i++) {
-                final Object val = eleType.valueOf(substrs.get(i));
+                final Object val = eleType.valueOf(fields.next());
                 if (val instanceof final Short v) {
                     shorts[i] = v;
                 } else {
                     Array.set(shorts, i, val);
                 }
             }
-        } else {
-            for (int i = 0; i < len; i++) {
-                Array.set(array, i, eleType.valueOf(substrs.get(i)));
-            }
         }
     }
 
     /**
-     * Splits the specified CharSequence using this Splitter's configuration and
-     * returns the results as a Stream of strings. This allows for lazy evaluation
-     * and further stream operations on the split results without creating an
-     * intermediate collection.
-     *
-     * <p>The stream evaluation is lazy - substrings are produced on-demand as
-     * the stream is consumed, making this memory-efficient for large inputs.</p>
+     * Produces fields on demand using the settings in effect when this method is called.
+     * The stream releases its source when exhausted or closed. Keep a mutable source
+     * unchanged during traversal. A source that tries to advance the same iterator while
+     * a field is being read receives an {@link IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1822,7 +1465,12 @@ public final class Splitter {
      * @see #splitThenForEach(CharSequence, Consumer)
      */
     public Stream<String> splitToStream(final CharSequence source) {
-        return Stream.of(iterate(source));
+        if (source == null) {
+            return Stream.empty();
+        }
+
+        final SplitIterator fields = new SplitIterator(source, this);
+        return Stream.of(fields).onClose(fields::closeResource);
     }
 
     /**
@@ -1915,35 +1563,9 @@ public final class Splitter {
         iterate(source).forEachRemaining(action);
     }
 
-    /**
-     * Creates an iterator over the substrings produced by splitting the specified
-     * source CharSequence using this Splitter's configuration. This method provides
-     * lazy evaluation of the split operation, producing substrings on-demand as the
-     * iterator is consumed.
-     *
-     * <p>This is an internal method used by other split methods to avoid creating
-     * intermediate collections when not necessary. The iterator respects all
-     * configured options including delimiter type, omitEmptyStrings, trimResults,
-     * stripResults, and limit settings.</p>
-     *
-     * <p>The returned iterator does not support the {@code remove()} operation. It
-     * produces substrings lazily, making it memory-efficient for large inputs.</p>
-     *
-     * @param source the CharSequence to split; may be {@code null}.
-     * @return an ObjIterator that produces split substrings; returns an empty iterator if source is {@code null}.
-     * @see #splitToStream(CharSequence)
-     * @see #split(CharSequence)
-     */
+    /** Uses the options in effect when the iterator is created. */
     ObjIterator<String> iterate(final CharSequence source) {
-        return strategy.split(source, omitEmptyStrings, trimResults, stripResults, limit);
-    }
-
-    SubstringFunc substringFunc() {
-        return stripResults ? stripSubstringFunc : (trimResults ? trimSubstringFunc : defaultSubstringFunc);
-    }
-
-    TwoPartSplitter createTwoPartSplitter() {
-        return !omitEmptyStrings && limit == 2 ? strategy.createTwoPartSplitter() : null;
+        return source == null ? ObjIterator.empty() : new SplitIterator(source, this);
     }
 
     /**
@@ -1980,9 +1602,9 @@ public final class Splitter {
      * MapSplitter.with(",", "=").split("=1");                                     // {""="1"}
      * }</pre>
      *
-     * <p>When an output {@code Map} is supplied by the caller through {@link #splitInto}, that map's own rules
-     * apply on top: a null-hostile or immutable map may reject an insertion, and a {@code SortedMap} reorders
-     * the result.</p>
+     * <p>A caller-supplied map controls key equality, ordering and acceptance of nulls.
+     * {@link #splitInto(CharSequence, Map)} inserts each entry as it is parsed. If a later
+     * entry fails, earlier insertions remain in the destination.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1999,33 +1621,14 @@ public final class Splitter {
      */
     public static final class MapSplitter {
 
-        /** The entry splitter. */
         private final Splitter entrySplitter;
+        private final Strategy keyValueStrategy;
 
-        /** The key value splitter. */
-        private final Splitter keyValueSplitter;
-
-        /**
-         * Creates a map splitter from the specified entry and key-value splitters.
-         * Empty entries are omitted, and each entry is divided into at most two
-         * key-value parts.
-         *
-         * <p><b>Takes ownership of both arguments and reconfigures them in place</b> &mdash;
-         * {@code entrySplitter} gets {@link Splitter#omitEmptyStrings()} and {@code keyValueSplitter} gets
-         * {@link Splitter#limit(int) limit(2)}. {@code Splitter} configuration mutates the receiver, so callers
-         * must pass freshly created splitters that nothing else holds a reference to; every factory on this class
-         * does. Never hand a cached or shared {@code Splitter} to this constructor.</p>
-         *
-         * @param entrySplitter the splitter used to separate map entries; must be freshly created, and is
-         *        reconfigured by this constructor
-         * @param keyValueSplitter the splitter used to separate each key from its value; must be freshly created,
-         *        and is reconfigured by this constructor
-         */
-        MapSplitter(final Splitter entrySplitter, final Splitter keyValueSplitter) {
-            this.entrySplitter = entrySplitter;
-            this.entrySplitter.omitEmptyStrings();
-            this.keyValueSplitter = keyValueSplitter;
-            this.keyValueSplitter.limit(2);
+        private MapSplitter(final Splitter entrySplitter, final Splitter keyValueSplitter) {
+            this.entrySplitter = entrySplitter.omitEmptyStrings();
+            // Keys and values use the entry's whitespace policy. Only the first
+            // key-value separator matters, so no second mutable configuration is needed.
+            keyValueStrategy = keyValueSplitter.strategy;
         }
 
         /**
@@ -2071,8 +1674,7 @@ public final class Splitter {
          * @see Splitter#with(CharSequence)
          */
         public static MapSplitter with(final CharSequence entryDelimiter, final CharSequence keyValueDelimiter) throws IllegalArgumentException {
-            // Each delimiter is validated inline, in argument order, so the message names the MapSplitter parameter
-            // rather than the delegate's 'delimiter' while every other outcome stays exactly as before.
+            // Validate in argument order so diagnostics identify the offending delimiter.
             return new MapSplitter(Splitter.with(N.checkArgNotEmpty(entryDelimiter, cs.entryDelimiter)),
                     Splitter.with(N.checkArgNotEmpty(keyValueDelimiter, cs.keyValueDelimiter)));
         }
@@ -2193,18 +1795,14 @@ public final class Splitter {
          * MapSplitter.with(",", "=").trim(true).split("a = 1 , b = 2");  // returns {a=1, b=2}
          * }</pre>
          *
-         * <p>{@link #trimResults()} can only turn trim mode on, so {@code trim(false)} is the only way to turn
-         * it back off without switching to {@link #stripResults() strip mode}.</p>
-         *
-         * @param trim {@code true} to trim spaces, {@code false} to leave them as-is. Passing {@code true} also
-         *        turns {@link #stripResults() strip mode} off.
+         * @param trim {@code true} selects trimming and disables stripping.
+         *        {@code false} disables trimming and leaves the stripping setting unchanged.
          * @return this MapSplitter instance for method chaining.
          * @see #trimResults()
          * @see Splitter#trimResults()
          */
         public MapSplitter trim(final boolean trim) {
             entrySplitter.trim(trim);
-            keyValueSplitter.trim(trim);
 
             return this;
         }
@@ -2235,7 +1833,6 @@ public final class Splitter {
          */
         public MapSplitter trimResults() {
             entrySplitter.trimResults();
-            keyValueSplitter.trimResults();
 
             return this;
         }
@@ -2250,11 +1847,8 @@ public final class Splitter {
          * MapSplitter.with(",", "=").strip(true).split("a\t=\n1\t, b = 2");  // returns {a=1, b=2}
          * }</pre>
          *
-         * <p>{@link #stripResults()} can only turn strip mode on, so {@code strip(false)} is the only way to
-         * turn it back off without switching to {@link #trimResults() trim mode}.</p>
-         *
-         * @param strip {@code true} to strip whitespace, {@code false} to leave it as-is. Passing {@code true}
-         *        also turns {@link #trimResults() trim mode} off.
+         * @param strip {@code true} selects stripping and disables trimming.
+         *        {@code false} disables stripping and leaves the trimming setting unchanged.
          * @return this MapSplitter instance for method chaining.
          * @see Character#isWhitespace(char)
          * @see #stripResults()
@@ -2262,7 +1856,6 @@ public final class Splitter {
          */
         public MapSplitter strip(final boolean strip) {
             entrySplitter.strip(strip);
-            keyValueSplitter.strip(strip);
 
             return this;
         }
@@ -2292,44 +1885,19 @@ public final class Splitter {
          */
         public MapSplitter stripResults() {
             entrySplitter.stripResults();
-            keyValueSplitter.stripResults();
 
             return this;
         }
 
         /**
-         * Sets the maximum number of map entries to produce when splitting.
+         * Limits the number of entries parsed. Equal keys can reduce the size of the resulting map.
+         * Empty entries are omitted before counting unless {@link #omitEmptyStrings(boolean)} disables this.
          *
-         * <p><b>Limit Semantics - "Up To N":</b></p>
-         * <ul>
-         *   <li>{@code limit(N)} means: produce <b>AT MOST N</b> map entries</li>
-         *   <li>If input has fewer than N pairs: returns all pairs</li>
-         *   <li>If input has exactly N pairs: returns all N pairs - but the N-th entry always extends to the
-         *       end of the input, so anything left after it (a trailing entry delimiter, or trailing empty
-         *       entries) is absorbed into that entry's <i>value</i> rather than discarded. While empty entry
-         *       strings are omitted - the default, see {@link #omitEmptyStrings(boolean)} - a leading or internal
-         *       empty entry is not absorbed, because it is dropped before the limit is counted:
-         *       {@code limit(2).split("a=1,b=2,")} gives key {@code b} the value {@code "2,"}, not {@code "2"},
-         *       while {@code limit(2).split("a=1,,b=2")} gives it {@code "2"}. After
-         *       {@code omitEmptyStrings(false)} that internal empty entry is kept and counted, and the same input
-         *       yields the key {@code ",b"} instead</li>
-         *   <li>If input has more than N pairs: the remaining input is absorbed into the N-th <i>entry</i> (it is
-         *       not discarded), and that whole entry is then split on its own <i>first</i> key-value delimiter. So
-         *       the residue lands in the value when the N-th entry's delimiter precedes it -
-         *       {@code limit(2).split("a=1,b=2,c=3")} gives key {@code b} the value {@code "2,c=3"} - but in the
-         *       key when it does not: {@code limit(2).split("a=1,b,c=2")} gives the key {@code "b,c"} the value
-         *       {@code "2"}</li>
-         *   <li>The limit caps the number of entries <i>parsed</i>, not the size of the returned map: two
-         *       parsed entries whose keys are equal collapse into one, so the map can be smaller than N -
-         *       see <b>Duplicate keys</b> in the class javadoc</li>
-         * </ul>
-         *
-         * <p><b>Common Confusion:</b></p>
-         * <ul>
-         *   <li>{@code limit(2)} does NOT mean "return 1 entry"</li>
-         *   <li>{@code limit(2)} means "return up to 2 entries"</li>
-         *   <li>This is consistent with {@code String.split()} limit behavior</li>
-         * </ul>
+         * <p>The final entry extends to the end of the input, including trailing delimiters.
+         * It is split at its first key-value delimiter. With a limit of two, {@code "a=1,b=2,c=3"}
+         * gives key {@code b} the value {@code "2,c=3"}, while {@code "a=1,b,c=2"} gives key
+         * {@code "b,c"} the value {@code "2"}. A trailing comma in {@code "a=1,b=2,"} remains
+         * part of the value {@code "2,"}.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2358,25 +1926,12 @@ public final class Splitter {
          * // final entry starts at the first non-empty entry and absorbs the remaining input from there.
          * }</pre>
          *
-         * <p><b>Common Mistakes:</b></p>
-         * <pre>{@code
-         * MapSplitter splitter = MapSplitter.with(",", "=");
-         * Map<String, String> result = splitter.limit(2).split("a=1,b=2,c=3");
-         * assert result.size() == 2;   // limit(2) means up to two map entries
-         *
-         * String[] parts = "a,b,c".split(",", 2);
-         * assert Arrays.equals(new String[] { "a", "b,c" }, parts);
-         * // Both APIs limit the number of produced results; MapSplitter produces map entries.
-         * }</pre>
-         *
-         * @param limit the maximum number of entries to return; must be &gt; 0.
+         * @param limit the maximum number of entries to parse, which must be positive
          * @return this MapSplitter for method chaining.
          * @throws IllegalArgumentException if {@code limit} &lt;= 0.
          * @see Splitter#limit(int)
          */
         public MapSplitter limit(final int limit) throws IllegalArgumentException {
-            N.checkArgPositive(limit, cs.limit);
-
             entrySplitter.limit(limit);
 
             return this;
@@ -2650,46 +2205,38 @@ public final class Splitter {
          */
         public void splitInto(final CharSequence source, final Map<String, String> output) throws IllegalArgumentException, UnsupportedOperationException {
             N.checkArgNotNull(output, cs.output);
+            forEachPair(source, output::put);
+        }
 
-            final ObjIterator<String> iter = entrySplitter.iterate(source);
-            final TwoPartSplitter kvSplitter = keyValueSplitter.createTwoPartSplitter();
-
-            if (kvSplitter != null) {
-                final SubstringFunc substringFunc = keyValueSplitter.substringFunc();
-                final String[] pair = new String[2];
-
-                try {
-                    while (iter.hasNext()) {
-                        final String entryString = iter.next();
-
-                        if (!kvSplitter.split(entryString, substringFunc, pair)) {
-                            throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                        }
-
-                        output.put(pair[0], pair[1]);
-                    }
-                } finally {
-                    kvSplitter.clear();
-                }
-
+        private void forEachPair(final CharSequence source, final java.util.function.BiConsumer<String, String> action) {
+            if (source == null) {
                 return;
             }
 
-            while (iter.hasNext()) {
-                final String entryString = iter.next();
-                final ObjIterator<String> keyValueIter = keyValueSplitter.iterate(entryString);
+            // Drive SplitIterator and SeparatorCursor directly to avoid per-pair ImmutableEntry and volatile overhead.
+            final SplitIterator entries = new SplitIterator(source, entrySplitter);
+            final SeparatorCursor<?> active = new SeparatorCursor<>(keyValueStrategy, "");
+            try {
+                for (String entry; (entry = entries.pollNext()) != null;) {
+                    final String key;
+                    final String value;
+                    active.reset(entry);
+                    try {
+                        if (!active.find(0)) {
+                            throw new IllegalArgumentException("Invalid map entry String: \"" + entry + "\". It does not contain the key-value delimiter");
+                        }
 
-                if (!keyValueIter.hasNext()) {
-                    throw new IllegalArgumentException(invalidEntryMessage(entryString));
+                        key = entries.substringFunc.substring(entry, 0, active.start);
+                        value = entries.substringFunc.substring(entry, active.end, entry.length());
+                    } finally {
+                        // A Matcher otherwise retains the last entry, even after a failed match.
+                        active.reset("");
+                    }
+
+                    action.accept(key, value);
                 }
-
-                final String key = keyValueIter.next();
-
-                if (!keyValueIter.hasNext()) {
-                    throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                }
-
-                output.put(key, keyValueIter.next());
+            } finally {
+                entries.closeResource();
             }
         }
 
@@ -2764,47 +2311,7 @@ public final class Splitter {
             N.checkArgNotNull(keyType, cs.keyType);
             N.checkArgNotNull(valueType, cs.valueType);
             N.checkArgNotNull(output, cs.output);
-
-            final ObjIterator<String> iter = entrySplitter.iterate(source);
-            final TwoPartSplitter kvSplitter = keyValueSplitter.createTwoPartSplitter();
-
-            if (kvSplitter != null) {
-                final SubstringFunc substringFunc = keyValueSplitter.substringFunc();
-                final String[] pair = new String[2];
-
-                try {
-                    while (iter.hasNext()) {
-                        final String entryString = iter.next();
-
-                        if (!kvSplitter.split(entryString, substringFunc, pair)) {
-                            throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                        }
-
-                        output.put(keyType.valueOf(pair[0]), valueType.valueOf(pair[1]));
-                    }
-                } finally {
-                    kvSplitter.clear();
-                }
-
-                return;
-            }
-
-            while (iter.hasNext()) {
-                final String entryString = iter.next();
-                final ObjIterator<String> keyValueIter = keyValueSplitter.iterate(entryString);
-
-                if (!keyValueIter.hasNext()) {
-                    throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                }
-
-                final String key = keyValueIter.next();
-
-                if (!keyValueIter.hasNext()) {
-                    throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                }
-
-                output.put(keyType.valueOf(key), valueType.valueOf(keyValueIter.next()));
-            }
+            forEachPair(source, (key, value) -> output.put(keyType.valueOf(key), valueType.valueOf(value)));
         }
 
         /**
@@ -2869,13 +2376,9 @@ public final class Splitter {
          * evaluation and further stream operations on the entries without creating
          * an intermediate map.
          *
-         * <p>The stream evaluation is lazy - entries are produced on-demand as the
-         * stream is consumed, making this memory-efficient for large inputs.</p>
-         *
-         * <p><b>Do not reconfigure this {@code MapSplitter} while a returned stream is still unconsumed.</b>
-         * The entry-level configuration is captured when the stream is created, while the key/value-level
-         * configuration is read as each entry is consumed, so a change made in between would apply to only
-         * half the pipeline.</p>
+         * <p>The stream captures the entry and key-value settings when created.
+         * It reads the source on demand and releases it on exhaustion or close.
+         * Keep a mutable source unchanged during traversal.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2899,75 +2402,8 @@ public final class Splitter {
                 return Stream.empty();
             }
 
-            return Stream.of(new ObjIteratorEx<>() {
-                private final ObjIterator<String> iter = entrySplitter.iterate(source);
-                private final TwoPartSplitter kvSplitter = keyValueSplitter.createTwoPartSplitter();
-                private final String[] pair = kvSplitter == null ? null : new String[2];
-                private Map.Entry<String, String> next;
-
-                /**
-                 * {@inheritDoc}
-                 * @throws IllegalArgumentException if the next entry does not yield both a key and a value under the configured key-value splitter
-                 */
-                @Override
-                public boolean hasNext() throws IllegalArgumentException {
-                    if (next == null) {
-                        if (iter.hasNext()) {
-                            final String entryString = iter.next();
-
-                            if (kvSplitter != null) {
-                                boolean matched;
-
-                                try {
-                                    matched = kvSplitter.split(entryString, keyValueSplitter.substringFunc(), pair);
-                                } finally {
-                                    kvSplitter.clear();
-                                }
-
-                                if (!matched) {
-                                    throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                                }
-
-                                next = new ImmutableEntry<>(pair[0], pair[1]);
-                            } else {
-                                final ObjIterator<String> keyValueIter = keyValueSplitter.iterate(entryString);
-
-                                if (!keyValueIter.hasNext()) {
-                                    throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                                }
-
-                                final String key = keyValueIter.next();
-
-                                if (!keyValueIter.hasNext()) {
-                                    throw new IllegalArgumentException(invalidEntryMessage(entryString));
-                                }
-
-                                next = new ImmutableEntry<>(key, keyValueIter.next());
-                            }
-                        } else if (kvSplitter != null) {
-                            kvSplitter.clear();
-                        }
-                    }
-
-                    return next != null;
-                }
-
-                /**
-                 * {@inheritDoc}
-                 * @throws IllegalArgumentException if the next entry does not yield both a key and a value under the configured key-value splitter
-                 * @throws NoSuchElementException if no split token or map entry remains
-                 */
-                @Override
-                public Map.Entry<String, String> next() throws IllegalArgumentException, NoSuchElementException {
-                    if (!hasNext()) {
-                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    final Map.Entry<String, String> result = next;
-                    next = null;
-                    return result;
-                }
-            });
+            final EntryIterator entries = new EntryIterator(new SplitIterator(source, entrySplitter), keyValueStrategy);
+            return Stream.<Map.Entry<String, String>> of(entries).onClose(entries::closeResource);
         }
 
         /**
@@ -3052,189 +2488,312 @@ public final class Splitter {
             consumer.accept(split(source));
         }
 
-        private static String invalidEntryMessage(final String entryString) {
-            return "Invalid map entry String: \"" + entryString + "\". It does not contain the key-value delimiter";
+        private static final class EntryIterator extends ObjIteratorEx<Map.Entry<String, String>> {
+            private final SplitIterator entries;
+            private volatile SeparatorCursor<Map.Entry<String, String>> cursor;
+
+            EntryIterator(final SplitIterator entries, final Strategy strategy) {
+                this.entries = entries;
+                cursor = new SeparatorCursor<>(strategy, "");
+            }
+
+            @Override
+            public boolean hasNext() {
+                final SeparatorCursor<Map.Entry<String, String>> active = cursor;
+                if (active == null) {
+                    return false;
+                }
+                if (active.next != null) {
+                    return true;
+                }
+
+                // Atomically pull the next entry token so a concurrent close cannot cause NoSuchElementException
+                // to escape hasNext() between an entries.hasNext() check and entries.next().
+                final String entry = entries.pollNext();
+                if (entry == null) {
+                    cursor = null;
+                    return false;
+                }
+
+                final String key;
+                final String value;
+                active.reset(entry);
+                try {
+                    if (!active.find(0)) {
+                        if (cursor == null) {
+                            return false;
+                        }
+                        throw new IllegalArgumentException("Invalid map entry String: \"" + entry + "\". It does not contain the key-value delimiter");
+                    }
+
+                    key = entries.substringFunc.substring(entry, 0, active.start);
+                    value = entries.substringFunc.substring(entry, active.end, entry.length());
+                } finally {
+                    // A Matcher otherwise retains the last entry, even after a failed match.
+                    active.reset("");
+                }
+
+                active.next = new ImmutableEntry<>(key, value);
+                return cursor != null;
+            }
+
+            @Override
+            public Map.Entry<String, String> next() {
+                final SeparatorCursor<Map.Entry<String, String>> active = cursor;
+                if (active == null || (active.next == null && !hasNext())) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final Map.Entry<String, String> result = active.next;
+                active.next = null;
+                if (cursor == null) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+                return result;
+            }
+
+            @Override
+            public void closeResource() {
+                cursor = null;
+                entries.closeResource();
+            }
         }
     }
 
-    /**
-     * The splitting engine shared by every {@link Strategy}. It owns the whole token policy &mdash;
-     * trimming/stripping, {@link Splitter#omitEmptyStrings() empty-token filtering} and
-     * {@link Splitter#limit(int) limiting} &mdash; and delegates only the question "where does the next
-     * separator sit" to a subclass, so the character, string and pattern engines cannot drift apart.
-     *
-     * <p>The order of those three steps is the contract: a token is materialized (and therefore trimmed or
-     * stripped) first, then dropped if it is empty and empty tokens are omitted, and only then counted
-     * against the limit. Tokens dropped before the final element starts do not consume the limit.
-     * Once the final retained token is found, its result includes the remaining input without further
-     * tokenization, so internal delimiters and empty fields in that remainder are retained.</p>
-     */
-    abstract static class SplitIterator extends ObjIterator<String> {
+    /** A delimiter is immutable. The match position and any regex state belong to one traversal. */
+    @FunctionalInterface
+    private interface Strategy {
+        boolean find(SeparatorCursor<?> match, CharSequence source, int start, int length);
+    }
 
-        /** The sequence being split; never {@code null}. */
-        final CharSequence source;
+    // Only the traversal thread touches the pending value. A concurrent close detaches the
+    // entire cursor, so even an in-flight search cannot publish a token back to the iterator.
+    private static final class SeparatorCursor<T> {
+        private final Strategy strategy;
+        private T next;
+        private CharSequence source;
+        private int length;
+        private int start;
+        private int end;
+        private Matcher matcher;
 
-        /** {@code source.length()}, hoisted out of the scan loop. */
-        final int sourceLen;
-
-        /**
-         * Start of the token currently being built, which is also the index the separator scan resumes from:
-         * it is always the position just past the previously located separator.
-         */
-        int start = 0;
-
-        /** Start of the separator located by the most recent {@link #nextSeparator()} call that returned {@code true}. */
-        int separatorStart = 0;
-
-        /** End (exclusive) of that separator. */
-        int separatorEnd = 0;
-
-        private final SubstringFunc substringFunc;
-
-        private final boolean omitEmptyStrings;
-
-        private final int limit;
-
-        private String next = null;
-
-        private int cnt = 0;
-
-        private boolean done = false;
-
-        SplitIterator(final CharSequence source, final boolean omitEmptyStrings, final boolean trim, final boolean strip, final int limit) {
-            this.source = source;
-            sourceLen = source.length();
-            substringFunc = strip ? stripSubstringFunc : (trim ? trimSubstringFunc : defaultSubstringFunc);
-            this.omitEmptyStrings = omitEmptyStrings;
-            this.limit = limit;
+        SeparatorCursor(final Strategy strategy, final CharSequence source) {
+            this.strategy = strategy;
+            reset(source);
         }
 
-        /**
-         * Locates the next separator at or after {@link #start} and reports it through {@link #separatorStart}
-         * and {@link #separatorEnd}.
-         *
-         * <p>Implementations must guarantee progress, either by reporting a {@code separatorEnd} greater than
-         * the {@code start} they were called with, or by advancing their own scan position. The literal engines
-         * do the former; the pattern engine relies on the latter, because a zero-width match reports
-         * {@code separatorEnd == separatorStart == start} and it is {@link java.util.regex.Matcher#find()}
-         * itself that resumes one character further next time.</p>
-         *
-         * @return {@code true} if a separator was found; {@code false} if the rest of the input is the final token
-         */
-        abstract boolean nextSeparator();
+        void reset(final CharSequence input) {
+            source = input;
+            length = input.length();
+            if (matcher != null) {
+                matcher.reset(input);
+            }
+        }
+
+        boolean find(final int from) {
+            return strategy.find(this, source, from, length);
+        }
+
+        boolean found(final int from, final int to) {
+            start = from;
+            end = to;
+            return true;
+        }
+
+        boolean findPattern(final Pattern delimiter) {
+            if (length == 0) {
+                return false;
+            }
+            if (matcher == null) {
+                matcher = delimiter.matcher(source);
+            }
+
+            // Keep the matcher's own position between tokens. After a zero-width
+            // match it advances by one code unit even though the token start did not.
+            return matcher.find() && found(matcher.start(), matcher.end());
+        }
+    }
+
+    /** Trims and filters fields before counting them towards the result limit. */
+    private static final class SplitIterator extends ObjIteratorEx<String> {
+        private final SubstringFunc substringFunc;
+        private final boolean omitEmptyStrings;
+        private volatile SeparatorCursor<String> cursor;
+        private int start;
+        private int remaining;
+        private boolean reading;
+
+        SplitIterator(final CharSequence source, final Splitter splitter) {
+            substringFunc = splitter.substringFunc;
+            omitEmptyStrings = splitter.omitEmptyStrings;
+            remaining = splitter.limit;
+            cursor = new SeparatorCursor<>(splitter.strategy, source);
+        }
 
         @Override
         public boolean hasNext() {
-            while (next == null && !done) {
-                // When empty tokens are retained, the last result is already the entire remainder.
-                // Avoid searching it for a delimiter or allocating a first token that would be discarded.
-                if (!omitEmptyStrings && limit - cnt == 1) {
-                    next = substringFunc.substring(source, start, sourceLen);
-                    done = true;
-                    break;
-                }
-
-                final int tokenStart = start;
-                final int tokenEnd;
-
-                if (nextSeparator()) {
-                    tokenEnd = separatorStart;
-                    start = separatorEnd;
-                } else {
-                    tokenEnd = sourceLen;
-                    done = true;
-                }
-
-                if (!done && limit - cnt == 1) {
-                    // When omitting empty tokens on the final slot, check emptiness without materializing
-                    // an intermediate [tokenStart, tokenEnd) substring that would be discarded upon widening.
-                    if (omitEmptyStrings && substringFunc.isEmpty(source, tokenStart, tokenEnd)) {
-                        continue;
-                    }
-
-                    next = substringFunc.substring(source, tokenStart, sourceLen);
-                    done = true;
-                    break;
-                }
-
-                final String token = substringFunc.substring(source, tokenStart, tokenEnd);
-
-                if (omitEmptyStrings && token.isEmpty()) {
-                    // Dropped before the limit is consulted, so an omitted token neither consumes the limit nor
-                    // gets absorbed into the final element below - the latter would push separator characters
-                    // back into a result the caller asked to be free of empty fields.
-                    continue;
-                }
-
-                next = token;
+            final SeparatorCursor<String> active = cursor;
+            if (active == null) {
+                return false;
+            }
+            if (active.next != null) {
+                return true;
             }
 
-            return next != null;
+            // charAt and subSequence can run user code. A recursive request could
+            // overwrite the pending match or publish the same token twice.
+            if (reading) {
+                throw new IllegalStateException("Recursive traversal of the same split iterator");
+            }
+
+            if (active.source == null) {
+                return false;
+            }
+
+            reading = true;
+            try {
+                return findNext(active, true) && cursor != null;
+            } finally {
+                reading = false;
+                if (active.source == null && active.next == null) {
+                    cursor = null;
+                }
+            }
+        }
+
+        private boolean findNext(final SeparatorCursor<String> active, final boolean materialize) {
+            final boolean last = remaining == 1;
+            while (cursor != null) {
+                final int from = start;
+                // A retained final field spans the entire remainder. If empty fields
+                // are omitted we must first locate the next nonempty field.
+                final boolean found = (!last || omitEmptyStrings) && active.find(from);
+                if (cursor == null) {
+                    return false;
+                }
+                if (found) {
+                    start = active.end;
+                    if (last && substringFunc.isEmpty(active.source, from, active.start)) {
+                        continue;
+                    }
+                }
+
+                final CharSequence source = active.source;
+                final int to = found && !last ? active.start : active.length;
+                if (!found || last) {
+                    // A prefetched last token may outlive the source and its regex matcher.
+                    active.source = null;
+                    active.matcher = null;
+                    if (cursor == null) {
+                        return false;
+                    }
+                }
+                if (accept(active, source, from, to, materialize)) {
+                    return true;
+                }
+                if (active.source == null) {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        private boolean accept(final SeparatorCursor<String> active, final CharSequence source, final int from, final int to, final boolean materialize) {
+            if (!materialize) {
+                return !omitEmptyStrings || !substringFunc.isEmpty(source, from, to);
+            }
+
+            final String value = substringFunc.substring(source, from, to);
+            if (omitEmptyStrings && value.isEmpty()) {
+                return false;
+            }
+
+            active.next = value;
+            return true;
+        }
+
+        @Override
+        public long count() {
+            final SeparatorCursor<String> active = cursor;
+            if (active == null) {
+                return 0;
+            }
+
+            // Counting can skip substring creation only for immutable input. A custom
+            // CharSequence may count calls, throw, or access this iterator from subSequence.
+            if (reading || (active.source != null && !(active.source instanceof String))) {
+                return super.count();
+            }
+
+            final int before = remaining;
+            if (active.next != null) {
+                active.next = null;
+                if (cursor == null) {
+                    return 0;
+                }
+                remaining--;
+            }
+
+            while (active.source != null && findNext(active, false) && cursor != null) {
+                remaining--;
+            }
+            if (active.source == null) {
+                cursor = null;
+            }
+            return before - remaining;
+        }
+
+        @Override
+        protected boolean countFitsInLong() {
+            return true;
+        }
+
+        @Override
+        protected boolean preservesCallbacksOnCount() {
+            return true;
         }
 
         /**
-         * {@inheritDoc}
-         * @throws NoSuchElementException if no split token or map entry remains
+         * Consumes and returns the next split token, or {@code null} when exhausted or closed concurrently.
+         *
+         * @return the next split token, or {@code null} if no more tokens remain or the iterator was closed
          */
+        private String pollNext() {
+            final SeparatorCursor<String> active = cursor;
+            if (active == null || (active.next == null && !hasNext())) {
+                return null;
+            }
+
+            final String result = active.next;
+            active.next = null;
+            if (cursor == null) {
+                return null;
+            }
+            if (active.source == null) {
+                cursor = null;
+            }
+            remaining--;
+            return result;
+        }
+
         @Override
-        public String next() throws NoSuchElementException {
-            if (!hasNext()) {
+        public String next() {
+            final String result = pollNext();
+            if (result == null) {
                 throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
             }
 
-            final String result = next;
-            next = null;
-            cnt++;
-
             return result;
         }
-    }
 
-    /**
-     * Reusable two-part key-value splitter used by {@link MapSplitter} to avoid allocating a
-     * {@link SplitIterator} (and, for regex delimiters, a {@link Matcher}) on every entry.
-     */
-    interface TwoPartSplitter {
-
-        boolean split(String entryString, SubstringFunc substringFunc, String[] out);
-
-        default void clear() {
-            // No state to clear for stateless literal splitters.
+        @Override
+        public void closeResource() {
+            cursor = null;
         }
     }
 
-    /**
-     * The Interface Strategy defines the core splitting behavior for different delimiter types.
-     * Each delimiter type (character, string, pattern) implements this interface to provide
-     * its specific splitting logic.
-     */
-    interface Strategy {
-
-        /**
-         * Splits the specified CharSequence according to the strategy's delimiter type
-         * and the provided configuration options. This method returns an iterator that
-         * produces split substrings lazily on-demand.
-         *
-         * @param toSplit the CharSequence to be split; may be {@code null}
-         * @param omitEmptyStrings {@code true} to omit empty strings from results
-         * @param trim {@code true} to trim leading and trailing spaces from each substring
-         * @param strip {@code true} to strip leading and trailing whitespace from each substring
-         * @param limit the maximum number of substrings to produce
-         * @return an ObjIterator that produces split substrings; returns an empty iterator if toSplit is null
-         */
-        ObjIterator<String> split(CharSequence toSplit, boolean omitEmptyStrings, boolean trim, final boolean strip, int limit);
-
-        default TwoPartSplitter createTwoPartSplitter() {
-            return null;
-        }
-    }
-
-    /**
-     * The Interface SubstringFunc defines a function for extracting substrings with
-     * optional preprocessing. Different implementations can trim or strip whitespace
-     * from the extracted substring before returning it.
-     */
-    interface SubstringFunc {
+    /** Extracts a field according to the active whitespace policy. */
+    private interface SubstringFunc {
 
         /**
          * Extracts a substring from the specified source CharSequence, optionally

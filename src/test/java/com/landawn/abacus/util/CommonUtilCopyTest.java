@@ -9,7 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedList;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
@@ -96,6 +98,51 @@ public class CommonUtilCopyTest extends CommonUtilTestSupport {
         assertEquals(4, typed.length);
         assertEquals(1, typed[0]);
         assertNull(typed[3]);
+    }
+
+    @Test
+    public void copyLimitsApplyToMaterializedResultsOnly() {
+        final int limit = Integer.MAX_VALUE;
+        assertThrows(ArithmeticException.class, () -> N.copyOf((boolean[]) null, limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new char[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new byte[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new short[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new int[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new long[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new float[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new double[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(new String[0], limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOf(null, limit, String[].class));
+        assertThrows(IllegalArgumentException.class, () -> N.copyOf((String[]) null, limit));
+        assertThrows(IllegalArgumentException.class, () -> N.copyOf(new String[0], limit, null));
+
+        final List<String> values = Collections.nCopies(limit, "x");
+        assertThrows(ArithmeticException.class, () -> N.copyOfRange(values, 0, limit));
+        assertThrows(ArithmeticException.class, () -> N.copyOfRange(values, limit - 1, -1, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.copyOfRange(values, limit, -1, -1));
+        assertEquals(List.of("x"), N.copyOfRange(values, 0, limit, Integer.MAX_VALUE));
+        assertEquals(List.of("x"), N.copyOfRange(values, limit - 1, -1, Integer.MIN_VALUE));
+        assertEquals(List.of("x", "x"), N.copyOfRange(values, limit - 2, limit));
+    }
+
+    @Test
+    public void referenceCopiesRespectRuntimeArrayTypeAndSelectedElements() {
+        final Object[] values = new Number[] { 1, 2L, 3 };
+        assertEquals(Number[].class, N.copyOf(values, 2).getClass());
+        assertEquals(Number[].class, N.copyOfRange(values, 1, 2).getClass());
+        assertEquals(String[].class, N.copyOfRange(values, 1, 1, String[].class).getClass());
+        assertArrayEquals(new Integer[] { 1, 3 }, N.copyOfRange(values, 0, 3, 2, Integer[].class));
+        assertArrayEquals(new Integer[] { 1 }, N.copyOf(values, 1, Integer[].class));
+        assertThrows(ArrayStoreException.class, () -> N.copyOf(values, 2, Integer[].class));
+        assertThrows(ArrayStoreException.class, () -> N.copyOfRange(values, 0, 2, Integer[].class));
+
+        final byte[] row = { 1, 2 };
+        final byte[][][] cube = { { row, row, null }, null, {} };
+        final byte[][][] copy = N.clone(cube);
+        assertArrayEquals(cube, copy);
+        assertNotSame(cube[0], copy[0]);
+        assertNotSame(row, copy[0][0]);
+        assertNotSame(copy[0][0], copy[0][1]);
     }
 
     // copyOfRange

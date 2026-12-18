@@ -421,8 +421,8 @@ abstract class SmoothRateLimiter extends RateLimiter {
 
     /**
      * Rescales a permit store while preserving its fraction of the previous capacity.
-     * Normal finite products retain the original multiplication/division order; finite positive
-     * operands whose product overflows or becomes subnormal use a bounded ratio first.
+     * Full stores and unchanged capacities have exact answers. Other finite products retain
+     * their original rounding unless overflow or underflow requires dividing first.
      *
      * @param storedPermits the current store, no greater than the previous capacity
      * @param oldMaxPermits the previous capacity
@@ -434,12 +434,20 @@ abstract class SmoothRateLimiter extends RateLimiter {
             return 0.0;
         }
 
+        // Multiplying and dividing even by the same value can move a full store past
+        // capacity (0.1 * 3 / 0.1) or leave a spurious fraction after spending it.
+        if (storedPermits == oldMaxPermits) { // NOSONAR - exact state, not a proximity check
+            return maxPermits;
+        }
+
+        if (maxPermits == oldMaxPermits) { // NOSONAR
+            return storedPermits;
+        }
+
         final double product = storedPermits * maxPermits;
 
-        if ((product < Double.MIN_NORMAL || product == Double.POSITIVE_INFINITY) && storedPermits > 0 && Double.isFinite(storedPermits) && oldMaxPermits > 0
-                && Double.isFinite(oldMaxPermits) && maxPermits > 0 && Double.isFinite(maxPermits)) {
-            // The store/capacity ratio is at most one, so divide first only when the product loses range.
-            // A normal product keeps its historical rounding, and infinity/zero states keep their existing behavior.
+        if ((product < Double.MIN_NORMAL || product == Double.POSITIVE_INFINITY) && Double.isFinite(maxPermits)) {
+            // Callers handle zero and infinite old capacities, so the ratio is finite and at most one.
             return (storedPermits / oldMaxPermits) * maxPermits;
         }
 

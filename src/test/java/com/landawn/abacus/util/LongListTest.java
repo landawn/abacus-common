@@ -24,6 +24,16 @@ import com.landawn.abacus.util.stream.LongStream;
 public class LongListTest extends LongListTestSupport {
 
     @Test
+    public void symmetricDifferenceDistinguishesAbsentAndExhaustedCountsAfterGrowth() {
+        final LongList left = LongList.range(0, 300);
+        final LongList right = LongList.of(-1, 1, 2, 1, 500, 3, 1);
+        right.addAll(LongList.range(4, 300));
+        assertArrayEquals(new long[] { 0, -1, 1, 1, 500 }, left.symmetricDifference(right).toArray());
+        assertArrayEquals(new long[] { 0 }, left.difference(right).toArray());
+        assertEquals(LongList.range(1, 300), left.intersection(right));
+    }
+
+    @Test
     public void testAdd() {
         {
             list = new LongList();
@@ -2982,47 +2992,50 @@ public class LongListTest extends LongListTestSupport {
         assertEquals(40, aLarge.difference(bMedium).size());
         assertEquals(60, aLarge.symmetricDifference(bMedium).size());
 
-        // Exercise LongCountMap probe-budget fallback to boxed HashMap via 64-bit Fibonacci-colliding keys (shift = 52 for expectedSize = 2000).
-        final LongList.LongCountMap collidingMap = new LongList.LongCountMap(2000);
-        final long[] collidingKeys = new long[140];
-        int found = 0;
-        for (long candidate = 1L; found < collidingKeys.length; candidate++) {
-            if (((candidate * 0x9E3779B97F4A7C15L) >>> 52) == 0L) {
-                collidingKeys[found++] = candidate;
-            }
+        // Long probe chains force a fallback to a boxed HashMap.
+        final LongList.LongCountMap collidingMap = new LongList.LongCountMap(2_000);
+        final long step = collidingKeyStep();
+        final int distinct = 140;
+        for (int i = 1; i <= distinct; i++) {
+            collidingMap.increment(i * step);
+            collidingMap.increment(i * step);
         }
-        for (final long k : collidingKeys) {
-            collidingMap.increment(k);
-            collidingMap.increment(k);
-        }
-        assertEquals(collidingKeys.length, collidingMap.distinctSize());
-        assertEquals(collidingKeys.length * 2L, collidingMap.totalCount());
-        assertTrue(collidingMap.decrementIfPositive(collidingKeys[0]));
-        assertTrue(collidingMap.decrementOrAbsent(collidingKeys[0]));
-        assertFalse(collidingMap.decrementOrAbsent(collidingKeys[0]));
+        assertEquals(distinct, collidingMap.distinctSize());
+        assertEquals(distinct * 2L, collidingMap.totalCount());
+        assertEquals(2, collidingMap.getCount(step));
+        assertEquals(0, collidingMap.getCount(-1L));
+        assertTrue(collidingMap.decrementIfPositive(step));
+        assertTrue(collidingMap.decrementOrAbsent(step));
+        assertFalse(collidingMap.decrementOrAbsent(step));
+        assertEquals(0, collidingMap.getCount(step));
         assertTrue(collidingMap.decrementOrAbsent(-1L));
     }
 
-    @Test
-    public void testCountMapFallbackWithCollidingKeysMatchesReference() {
-        // Keys x * inverse(GOLDEN) all hash to slot 0 of the open-addressing count map, which forces the boxed fallback.
-        final int n = 300;
-        final long[] a = new long[n + 50];
-        final long[] b = new long[n];
+    // Invert the hash multiplier modulo 2^64. Multiples of this step hash back to
+    // small integers with all high bits clear, so they share the initial slot.
+    private static long collidingKeyStep() {
         long inverse = 0x9E3779B97F4A7C15L;
 
         for (int i = 0; i < 6; i++) {
             inverse *= 2 - 0x9E3779B97F4A7C15L * inverse;
         }
 
+        return inverse;
+    }
+
+    @Test
+    public void testCountMapFallbackWithCollidingKeysMatchesReference() {
+        final int n = 300;
+        final long[] a = new long[n + 50];
+        final long[] b = new long[n];
+        final long step = collidingKeyStep();
+
         for (int i = 0; i < n; i++) {
-            a[i] = (long) ((i + 1) * inverse);
-            b[i] = (long) (((i % 200) + 1) * inverse);
+            a[i] = (i + 1) * step;
+            b[i] = a[i % 200];
         }
 
-        for (int i = n; i < a.length; i++) {
-            a[i] = a[i - n];
-        }
+        System.arraycopy(a, 0, a, n, a.length - n);
 
         final LongList listA = LongList.of(a);
         final LongList listB = LongList.of(b);

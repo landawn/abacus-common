@@ -3,24 +3,170 @@ package com.landawn.abacus.parser;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.KryoCopyable;
 import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
+import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.Tuple.Tuple2;
 
 @Tag("unit")
 class KryoParserRegistrationTest {
+    private static final class LocalTarget {
+    }
+
+    private static final class GlobalTarget {
+    }
+
+    private static final class SelfCopy implements KryoCopyable<SelfCopy> {
+        private final String text;
+
+        SelfCopy(final String text) {
+            this.text = text;
+        }
+
+        @Override
+        public SelfCopy copy(final Kryo kryo) {
+            if (text == null) {
+                throw new IllegalStateException("Not initialized");
+            }
+
+            return new SelfCopy(text);
+        }
+    }
+
+    @Test
+    void customCopyLookupValidatesItsInputBeforeCheckingRegistrations() {
+        final KryoParser parser = ParserFactory.createKryoParser();
+        assertThrows(IllegalArgumentException.class, () -> parser.hasCustomCopy(null));
+        assertTrue(parser.hasCustomCopy(SelfCopy.class));
+    }
+
+    @Test
+    void failingCopyHookDoesNotDisableLaterShallowCopies() {
+        // No default constructor or bean properties. The failed copy falls back to property
+        // inspection, while a valid instance can be copied only through its own hook.
+        assertThrows(IllegalArgumentException.class, () -> Beans.copy(new SelfCopy(null)));
+        final SelfCopy source = new SelfCopy("valid");
+        final SelfCopy copy = Beans.copy(source);
+        assertNotSame(source, copy);
+        assertEquals(source.text, copy.text);
+    }
+
+    private static final class NoDefaultConstructor {
+        private final String text;
+
+        NoDefaultConstructor(final String text) {
+            this.text = text;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void registeringASerializerRestoresShallowCopyAfterConstructorFallback(final boolean withId) {
+        final NoDefaultConstructor source = new NoDefaultConstructor("copy");
+        assertThrows(IllegalArgumentException.class, () -> Beans.copy(source));
+        assertThrows(IllegalArgumentException.class, () -> Beans.copy(source));
+
+        final Serializer<NoDefaultConstructor> serializer = new Serializer<>() {
+            @Override
+            public void write(final Kryo kryo, final Output output, final NoDefaultConstructor value) {
+                output.writeString(value.text);
+            }
+
+            @Override
+            public NoDefaultConstructor read(final Kryo kryo, final Input input, final Class<? extends NoDefaultConstructor> type) {
+                return new NoDefaultConstructor(input.readString());
+            }
+
+            @Override
+            public NoDefaultConstructor copy(final Kryo kryo, final NoDefaultConstructor value) {
+                if (value.text == null) {
+                    throw new IllegalStateException("Not initialized");
+                }
+
+                return new NoDefaultConstructor(value.text);
+            }
+        };
+
+        try {
+            if (withId) {
+                ParserFactory.registerKryo(NoDefaultConstructor.class, serializer, 1_983_050);
+            } else {
+                ParserFactory.registerKryo(NoDefaultConstructor.class, serializer);
+            }
+
+            final NoDefaultConstructor copy = Beans.copy(source);
+            assertNotSame(source, copy);
+            assertEquals(source.text, copy.text);
+            assertThrows(IllegalArgumentException.class, () -> Beans.copy(new NoDefaultConstructor(null)));
+            assertEquals(source.text, Beans.copy(source).text);
+        } finally {
+            synchronized (ParserFactory._kryoRegistrationLock) {
+                clearGlobalRegistration(NoDefaultConstructor.class);
+                ParserFactory._kryoRegistrationOrder.remove(NoDefaultConstructor.class);
+                ParserFactory._kryoRegistrationVersion.incrementAndGet();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("registrationKinds")
+    void lateGlobalConflictsRejectPooledInstancesAndRecoverAfterReassignment(boolean localSerializer, boolean globalSerializer) {
+        synchronized (ParserFactory._kryoRegistrationLock) {
+            final int id = 1_983_030;
+            final KryoParser parser = ParserFactory.createKryoParser();
+            final Kryo defaults = new Kryo();
+            if (localSerializer) {
+                parser.register(LocalTarget.class, defaults.getDefaultSerializer(LocalTarget.class), id);
+            } else {
+                parser.register(LocalTarget.class, id);
+            }
+            parser.recycle(parser.createKryo());
+
+            try {
+                if (globalSerializer) {
+                    ParserFactory.registerKryo(GlobalTarget.class, defaults.getDefaultSerializer(GlobalTarget.class), id);
+                } else {
+                    ParserFactory.registerKryo(GlobalTarget.class, id);
+                }
+                assertThrows(IllegalArgumentException.class, parser::createKryo);
+                assertThrows(IllegalArgumentException.class, parser::createKryo);
+
+                ParserFactory.registerKryo(GlobalTarget.class, id + 1);
+                final Kryo fresh = parser.createKryo();
+                try {
+                    assertSame(LocalTarget.class, fresh.getRegistration(id).getType());
+                    assertSame(GlobalTarget.class, fresh.getRegistration(id + 1).getType());
+                } finally {
+                    parser.recycle(fresh);
+                }
+            } finally {
+                clearGlobalRegistration(GlobalTarget.class);
+                ParserFactory._kryoRegistrationOrder.remove(GlobalTarget.class);
+                ParserFactory._kryoRegistrationVersion.incrementAndGet();
+            }
+        }
+    }
+
+    static Stream<Arguments> registrationKinds() {
+        return Stream.of(Arguments.of(false, false), Arguments.of(true, false), Arguments.of(false, true), Arguments.of(true, true));
+    }
+
     @ParameterizedTest
     @MethodSource("primitiveRegistrationCases")
     void localExplicitIdRestoresDefaultPrimitiveSerializer(Class<?> localType, boolean explicitGlobalId) {

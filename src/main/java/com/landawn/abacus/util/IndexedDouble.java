@@ -15,20 +15,23 @@
 package com.landawn.abacus.util;
 
 /**
- * Represents a primitive double value paired with an index position.
+ * An immutable pair of a primitive {@code double} value and its {@code long} index in a sequence.
  *
- * <p>This class is a specialized version of {@code Indexed<Double>} for primitive double
- * values, providing better performance by avoiding boxing/unboxing overhead.</p>
+ * <p>Both {@link #of(double, int)} and {@link #of(double, long)} take the value first
+ * and require a non-negative index. Use {@link #longIndex()} to read the full index.
+ * {@link #index()} throws {@link ArithmeticException} if the index does not fit in an {@code int}.</p>
  *
- * <p>This class is immutable. The index is stored as a {@code long}; read it as an {@code int} via
- * {@link #index()} (which throws {@link ArithmeticException} on overflow) or as a {@code long} via
- * {@link #longIndex()}.</p>
+ * <p>This specialization of {@link Indexed} stores and returns the value without boxing
+ * it in a {@link Double} object.</p>
  *
- * <p><b>Usage Examples:</b></p>
+ * <p>Two pairs are equal when they have the same concrete class, index, and value.
+ * All NaNs compare equal, and positive and negative zero are distinct.</p>
+ *
  * <pre>{@code
- * IndexedDouble indexedDouble = IndexedDouble.of(3.14159, 5);
- * double value = indexedDouble.value();  // returns 3.14159
- * int index = indexedDouble.index();     // returns 5
+ * IndexedDouble item = IndexedDouble.of(3.5, 5);
+ * double value = item.value();  // 3.5
+ * int index = item.index();  // 5
+ * item.toString();  // "[5]=3.5"
  * }</pre>
  *
  * @see Indexed
@@ -43,16 +46,15 @@ package com.landawn.abacus.util;
 @com.landawn.abacus.annotation.Immutable
 public final class IndexedDouble extends AbstractIndexed {
 
-    /** The double value associated with the index. */
+    /** The {@code double} value associated with the index. */
     private final double value;
 
     /**
-     * Constructs an IndexedDouble instance with the specified index and value.
-     * This is a package-private constructor; use {@link #of(double, int)} or
-     * {@link #of(double, long)} factory methods for creating instances.
+     * Stores the index and value without checking the sign of the index.
+     * The public factories {@link #of(double, int)} and {@link #of(double, long)} validate the index.
      *
-     * @param index the index position (non-negative long value)
-     * @param value the double value to be associated with the index
+     * @param index the index to store
+     * @param value the value to associate with the index
      */
     IndexedDouble(final long index, final double value) {
         super(index);
@@ -60,17 +62,19 @@ public final class IndexedDouble extends AbstractIndexed {
     }
 
     /**
-     * Creates a new IndexedDouble instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code int} index.
+     * Use {@link #of(double, long)} for indices greater than {@link Integer#MAX_VALUE}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedDouble indexed = IndexedDouble.of(3.14159, 5);
+     * IndexedDouble item = IndexedDouble.of(3.5, 0);
+     * int position = item.index();  // 0
      * }</pre>
      *
-     * @param value the double value to be associated with the index
-     * @param index the index position (must be non-negative, 0 to Integer.MAX_VALUE)
-     * @return a new immutable IndexedDouble instance containing the specified value and index
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param value the value to associate with the index
+     * @param index the position, from zero through {@link Integer#MAX_VALUE}
+     * @return a new {@code IndexedDouble} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(double, long)
      */
     public static IndexedDouble of(final double value, final int index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -79,19 +83,20 @@ public final class IndexedDouble extends AbstractIndexed {
     }
 
     /**
-     * Creates a new IndexedDouble instance with the specified value and index.
+     * Pairs the supplied value with a non-negative {@code long} index.
+     * Use {@link #longIndex()} to read an index greater than {@link Integer#MAX_VALUE}.
      *
-     * <p>This overload accepts a long index for cases where the index might exceed Integer.MAX_VALUE.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedDouble indexed = IndexedDouble.of(3.14159, 5000000000L);
+     * IndexedDouble item = IndexedDouble.of(3.5, 5_000_000_000L);
+     * long position = item.longIndex();  // 5_000_000_000L
+     * item.index();  // throws ArithmeticException
      * }</pre>
      *
-     * @param value the double value to be associated with the index
-     * @param index the index position (must be non-negative, 0 to Long.MAX_VALUE)
-     * @return a new immutable IndexedDouble instance containing the specified value and index
-     * @throws IllegalArgumentException if index is negative (index &lt; 0).
+     * @param value the value to associate with the index
+     * @param index the position, from zero through {@link Long#MAX_VALUE}
+     * @return a new {@code IndexedDouble} containing the supplied value and index
+     * @throws IllegalArgumentException if {@code index} is negative
+     * @see #of(double, int)
      */
     public static IndexedDouble of(final double value, final long index) throws IllegalArgumentException {
         N.checkArgNotNegative(index, cs.index);
@@ -100,29 +105,33 @@ public final class IndexedDouble extends AbstractIndexed {
     }
 
     /**
-     * Returns the double value stored in this IndexedDouble instance.
+     * Returns the {@code double} value associated with this index.
      *
-     * <p>The index associated with this value can be retrieved through {@link #index()}
-     * or {@link #longIndex()}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedDouble indexed = IndexedDouble.of(3.14159, 5);
-     * double value = indexed.value();   // returns 3.14159
+     * IndexedDouble item = IndexedDouble.of(3.5, 5);
+     * double value = item.value();  // 3.5
      * }</pre>
      *
-     * @return the double value associated with this index
+     * @return the stored value
+     * @see #index()
+     * @see #longIndex()
      */
     public double value() {
         return value;
     }
 
     /**
-     * Returns the hash code of this {@code IndexedDouble} instance.
+     * Returns a hash code computed from the value and the full {@code long} index.
+     * {@link Double#hashCode(double)} gives all NaNs the same hash code and
+     * distinguishes positive and negative zero.
      *
-     * <p>The hash code is computed from all bits of both the index and the value.</p>
+     * <pre>{@code
+     * IndexedDouble item = IndexedDouble.of(3.5, 5);
+     * boolean sameHash = item.hashCode() == IndexedDouble.of(3.5, 5L).hashCode();  // true
+     * }</pre>
      *
-     * @return the hash code value for this object
+     * @return the hash code of this pair
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -130,26 +139,24 @@ public final class IndexedDouble extends AbstractIndexed {
     }
 
     /**
-     * Checks if this {@code IndexedDouble} instance is equal to another object.
+     * Returns {@code true} if {@code obj} is an {@code IndexedDouble} with the same
+     * index and an equal value.
      *
-     * <p>Two {@code IndexedDouble} instances are equal if they have the same index and value.
-     * Double comparison is delegated to {@link N#equals(double, double)} ({@link Double#compare(double, double)}),
-     * which treats {@code NaN} as equal to {@code NaN} and distinguishes {@code 0.0d} from {@code -0.0d},
-     * consistent with {@link #hashCode()}.</p>
+     * <p>{@link N#equals(double, double)} compares values using {@link Double#compare(double, double)}.
+     * All NaNs compare equal, and positive and negative zero are distinct.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedDouble indexed1 = IndexedDouble.of(3.14159, 5);
-     * IndexedDouble indexed2 = IndexedDouble.of(3.14159, 5);
-     * IndexedDouble indexed3 = IndexedDouble.of(2.71828, 5);
-     *
-     * indexed1.equals(indexed2);  // returns true
-     * indexed1.equals(indexed3);  // returns false
+     * IndexedDouble item = IndexedDouble.of(3.5, 5);
+     * item.equals(IndexedDouble.of(3.5, 5L));  // true
+     * item.equals(IndexedDouble.of(3.5, 6));  // false
+     * item.equals(IndexedDouble.of(4.5, 5));  // false
+     * IndexedDouble.of(Double.NaN, 5).equals(IndexedDouble.of(Double.NaN, 5));  // true
+     * IndexedDouble.of(0.0d, 5).equals(IndexedDouble.of(-0.0d, 5));  // false
      * }</pre>
      *
-     * @param obj the object to compare with this {@code IndexedDouble} instance for equality
-     * @return {@code true} if the specified object is an {@code IndexedDouble} with the same
-     *         index and value, {@code false} otherwise
+     * @param obj the object to compare with this pair
+     * @return {@code true} if the pairs are equal, {@code false} otherwise
+     * @see #hashCode()
      */
     @Override
     public boolean equals(final Object obj) {
@@ -157,17 +164,14 @@ public final class IndexedDouble extends AbstractIndexed {
     }
 
     /**
-     * Returns a string representation of this IndexedDouble instance.
+     * Returns this pair in the format {@code [index]=value}.
      *
-     * <p>The format is: {@code [index]=value}</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * IndexedDouble indexed = IndexedDouble.of(3.14159, 5);
-     * System.out.println(indexed);   // prints [5]=3.14159
+     * IndexedDouble item = IndexedDouble.of(3.5, 5);
+     * String text = item.toString();  // "[5]=3.5"
      * }</pre>
      *
-     * @return a string representation in the format {@code [index]=value}
+     * @return the full index in brackets, followed by {@code =} and the value
      */
     @Override
     public String toString() {

@@ -19,6 +19,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.ConcurrentModificationException;
@@ -722,9 +723,9 @@ public final class HttpHeaders {
     /**
      * Converts a header value to its string representation.
      * Handles special cases for {@link Collection} (joined with {@code ", "}), {@link Date}
-     * (formatted as an HTTP date), and {@link Instant} (converted to {@code Date} then formatted).
+     * and {@link Instant} (formatted as HTTP dates).
      * A {@code null} value is converted to an empty string. {@link String} values are returned as-is;
-     * any other type is converted via {@link N#stringOf(Object)}.
+     * any other type is converted via {@link N#stringOf(Object) N.stringOf}.
      *
      * <p>Only {@link Collection}s are joined. An <i>array</i> is not a {@code Collection} and is
      * rendered by {@code N.stringOf} as a JSON array literal - {@code new String[] {"a", "b"}} becomes
@@ -761,8 +762,7 @@ public final class HttpHeaders {
             return HttpDate.format((Date) headerValue);
         } else if (headerValue instanceof Instant instant) {
             final long epochMilli = instant.toEpochMilli();
-            return epochMilli >= 0 && epochMilli <= HttpDate.MAX_DATE ? HTTP_DATE_FORMATTER.format(Instant.ofEpochMilli(epochMilli))
-                    : HttpDate.format(new Date(epochMilli)); // NOSONAR
+            return epochMilli >= 0 && epochMilli <= HttpDate.MAX_DATE ? HTTP_DATE_FORMATTER.format(instant) : HttpDate.format(new Date(epochMilli)); // NOSONAR
         } else {
             return N.stringOf(headerValue);
         }
@@ -1256,8 +1256,12 @@ public final class HttpHeaders {
     }
 
     /**
-     * Sets all headers from the provided map.
-     * Existing headers with the same names are replaced.
+     * Sets headers in the supplied map's iteration order. Names are matched case-insensitively,
+     * so the last value supplied for a name wins. Passing the backing map itself leaves it unchanged.
+     *
+     * <p>All names are checked for {@code null} before any header is changed. If the backing map
+     * rejects a value, earlier updates remain in place. Updating an existing header counts as an
+     * access in an access-ordered {@link LinkedHashMap}, even when the value is unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1273,6 +1277,7 @@ public final class HttpHeaders {
      * @throws IllegalArgumentException if {@code m} or any key in {@code m} is {@code null}.
      * @throws UnsupportedOperationException if the backing map does not support the requested modification.
      * @throws NullPointerException if a null value is inserted into a backing map that does not permit null values.
+     * @throws ClassCastException if the backing map rejects a value of the supplied type.
      */
     public HttpHeaders setAll(final Map<String, ?> m) throws IllegalArgumentException, UnsupportedOperationException, NullPointerException {
         N.checkArgNotNull(m, cs.m);
@@ -1281,7 +1286,27 @@ public final class HttpHeaders {
             N.checkArgNotNull(key, cs.name);
         }
 
-        for (final Map.Entry<String, ?> entry : m.entrySet()) {
+        // A put into an access-ordered LinkedHashMap can invalidate the iterator even for an existing key.
+        if (map == m) {
+            return this;
+        }
+
+        // Either side can be a view of the same access-ordered LinkedHashMap. A plain HashMap
+        // cannot reorder existing entries, and distinct direct hash maps cannot share storage.
+        final Collection<? extends Map.Entry<String, ?>> entries;
+        if (map.getClass() == HashMap.class
+                || (map.getClass() == LinkedHashMap.class && (m.getClass() == LinkedHashMap.class || m.getClass() == HashMap.class))) {
+            entries = m.entrySet();
+        } else {
+            // Map.Entry views can become invalid when the first put reorders the backing map.
+            final List<Map.Entry<String, ?>> snapshot = new ArrayList<>(m.size());
+            for (final Map.Entry<String, ?> entry : m.entrySet()) {
+                snapshot.add(new AbstractMap.SimpleImmutableEntry<>(entry));
+            }
+            entries = snapshot;
+        }
+
+        for (final Map.Entry<String, ?> entry : entries) {
             set(entry.getKey(), entry.getValue());
         }
 

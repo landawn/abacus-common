@@ -27,6 +27,94 @@ import com.landawn.abacus.util.u.OptionalInt;
 
 public class IndexTest extends IndexTestSupport {
 
+    @Test
+    public void testSequentialSearchStopsAtFirstCompleteWindowInEachDirection() {
+        final List<Integer> reads = new ArrayList<>();
+        final List<Integer> source = new AbstractList<>() {
+            @Override
+            public Integer get(final int index) {
+                reads.add(index);
+                return index % 4;
+            }
+
+            @Override
+            public int size() {
+                return 64;
+            }
+
+            @Override
+            public Object[] toArray() {
+                throw new AssertionError("Search should not materialize the source");
+            }
+        };
+
+        final List<Integer> pattern = new LinkedList<>(List.of(9, 0, 1, 2, 8));
+        assertEquals(4, Index.ofSubList(source, 1, pattern, 1, 3).orElseThrow());
+        assertEquals(List.of(1, 2, 3, 4, 5, 6), reads);
+
+        reads.clear();
+        assertEquals(60, Index.lastOfSubList(source, pattern.subList(1, 4)).orElseThrow());
+        assertEquals(List.of(63, 62, 61, 60), reads);
+
+        reads.clear();
+        assertFalse(Index.lastOfSubList(source, 2, List.of(3, 0, 1)).isPresent());
+        assertEquals(List.of(4, 3, 2, 1, 0), reads);
+    }
+
+    @Test
+    public void testRepeatedSubListCandidatesRespectSliceAndBounds() {
+        final List<String> pattern = List.of("z", "x", "x", "y");
+
+        for (final List<String> source : List.of(Collections.nCopies(1000, "x"), ImmutableList.wrap(Collections.nCopies(1000, "x")).reversed())) {
+            assertEquals(18, Index.ofSubList(source, 18, pattern, 1, 2).orElseThrow());
+            assertEquals(998, Index.lastOfSubList(source, 999, pattern, 1, 2).orElseThrow());
+            assertEquals(5, Index.lastOfSubList(source, 5, pattern, 1, 2).orElseThrow());
+            assertFalse(Index.ofSubList(source, 0, pattern, 1, 3).isPresent());
+            assertFalse(Index.lastOfSubList(source, 2, pattern, 1, 3).isPresent());
+            assertFalse(Index.ofSubList(source, 999, pattern, 1, 2).isPresent());
+            assertFalse(Index.lastOfSubList(source, -1, pattern, 1, 2).isPresent());
+        }
+
+        final List<String> nulls = Collections.nCopies(12, null);
+        assertEquals(3, Index.ofSubList(nulls, 3, Collections.nCopies(7, null)).orElseThrow());
+        assertEquals(5, Index.lastOfSubList(nulls, Collections.nCopies(7, null)).orElseThrow());
+
+        final AtomicInteger comparisons = new AtomicInteger();
+        final Object custom = new Object() {
+            @Override
+            public boolean equals(final Object other) {
+                comparisons.incrementAndGet();
+                return this == other;
+            }
+
+            @Override
+            public int hashCode() {
+                return 1;
+            }
+        };
+        assertFalse(Index.ofSubList(Collections.nCopies(9, custom), List.of("x", "y")).isPresent());
+        assertEquals(8, comparisons.get());
+    }
+
+    @Test
+    public void testSubarraySearchFinishesNearTheLastCandidate() {
+        for (int extra = 5; extra <= 10; extra++) {
+            final int[] source = new int[512 + extra];
+            final int[] pattern = new int[514];
+            pattern[512] = 1;
+            assertFalse(Index.ofSubArray(source, 0, pattern, 1, 512).isPresent());
+            assertFalse(Index.lastOfSubArray(source, Integer.MAX_VALUE, pattern, 1, 512).isPresent());
+            source[source.length - 1] = 1;
+            assertEquals(extra, Index.ofSubArray(source, 0, pattern, 1, 512).orElseThrow());
+
+            // Backward candidates inspect the same prefix left-to-right, so shift the lone 1
+            // to the end of the first candidate.
+            source[source.length - 1] = 0;
+            source[511] = 1;
+            assertEquals(0, Index.lastOfSubArray(source, Integer.MAX_VALUE, pattern, 1, 512).orElseThrow());
+        }
+    }
+
     // allOf
 
     @Test

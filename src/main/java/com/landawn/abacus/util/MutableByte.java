@@ -19,35 +19,29 @@ package com.landawn.abacus.util;
 import java.io.Serial;
 
 /**
- * A mutable wrapper for a {@code byte} value, providing methods to modify the wrapped value.
+ * A mutable wrapper for a {@code byte} value. A method or lambda can update
+ * the value through a shared reference, and the caller can read it with {@link #value()}.
  *
- * <p>This class is useful in scenarios where you need to pass a byte by reference,
- * accumulate byte values in lambda expressions, or store frequently changing byte values
- * in collections without creating new Byte objects.</p>
+ * <p>Arithmetic results are narrowed to {@code byte}. Overflow wraps around.
+ * Incrementing {@link Byte#MAX_VALUE} produces {@link Byte#MIN_VALUE}.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableByte instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p><strong>Thread safety.</strong> This class is not thread-safe. If multiple threads
+ * access the same instance and any thread modifies it, synchronize all access externally.
+ * Operations such as {@link #getAndSet(byte)} and {@link #getAndIncrement()} are not atomic.</p>
  *
- * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
- * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
- * an element of a hash set; changing the value can make the entry unreachable in its current
- * bucket.</p>
+ * <p><strong>Keys and set elements.</strong> Equality, hashing, and ordering depend on the
+ * current value. Changing it while the wrapper is a map key or a set element can make
+ * the entry unreachable. Remove the wrapper before changing its value.</p>
  *
- * <p>Arithmetic methods use standard Java {@code byte} narrowing conversions; overflow and
- * underflow wrap around rather than throwing.</p>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * byte[] values = { 1, 2, 3 };
- * MutableByte counter = MutableByte.of((byte) 0);
- * for (byte value : values) {
- *     counter.add(value);
+ * MutableByte sum = MutableByte.of((byte) 0);
+ * for (byte value : new byte[] {1, 2, 3}) {
+ *     sum.add(value);
  * }
- * System.out.println("Sum: " + counter.value());
+ * sum.value();  // 6
  * }</pre>
  *
- * <p>Note: This class is adapted from Apache Commons Lang.</p>
+ * <p>This class is adapted from Apache Commons Lang.</p>
  *
  * @see Byte
  * @see Number
@@ -56,66 +50,69 @@ import java.io.Serial;
  */
 public final class MutableByte extends Number implements Comparable<MutableByte>, Mutable {
 
+    /** Identifies compatible versions of this class during deserialization. */
     @Serial
     private static final long serialVersionUID = -1585823265L;
 
     /**
-     * The mutable byte value.
+     * The current {@code byte} value.
      */
     private byte value;
 
     /**
-     * Constructs a new MutableByte with the default value of zero.
+     * Creates a wrapper initialized to {@code 0}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte) 0);
+     * MutableByte num = new MutableByte();
+     * num.value();  // 0
      * }</pre>
      *
+     * @see #of(byte)
      */
     MutableByte() {
     }
 
     /**
-     * Constructs a new MutableByte with the specified initial value.
+     * Creates a wrapper with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte) 127);
+     * MutableByte num = new MutableByte((byte) 10);
+     * num.value();  // 10
      * }</pre>
      *
-     * @param value the initial value to store
+     * @param value the initial value
+     * @see #of(byte)
      */
     MutableByte(final byte value) {
         this.value = value;
     }
 
     /**
-     * Creates a new MutableByte instance with the specified value.
-     * This is a factory method that provides a more fluent way to create instances.
+     * Creates a new {@code MutableByte} with the specified initial value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte flags = MutableByte.of((byte)0xFF);
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.value();  // 10
      * }</pre>
      *
      * @param value the initial value
-     * @return a new MutableByte instance containing the specified value
+     * @return a new wrapper containing {@code value}
+     * @see #value()
      */
     public static MutableByte of(final byte value) {
         return new MutableByte(value);
     }
 
     /**
-     * Returns the current byte value.
+     * Returns the current {@code byte} value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)42);
-     * byte val = num.value();   // returns 42
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte current = num.value();  // 10
      * }</pre>
      *
-     * @return the current byte value
+     * @return the current {@code byte} value
+     * @see #setValue(byte)
      */
     public byte value() {
         return value;
@@ -124,22 +121,17 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     //-----------------------------------------------------------------------
 
     /**
-     * Gets the value as a primitive byte.
+     * Returns the current {@code byte} value. This method is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte) 42);
-     * byte val = num.getValue();         // returns 42, value is unchanged
-     *
-     * num.setValue((byte) 7);
-     * val = num.getValue();              // returns 7, value is unchanged
-     *
-     * MutableByte max = MutableByte.of(Byte.MAX_VALUE);
-     * val = max.getValue();              // returns 127 (Byte.MAX_VALUE)
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.getValue();  // 10
+     * num.setValue((byte) 20);
+     * num.getValue();  // 20
      * }</pre>
      *
-     * @return the current byte value
-     * @deprecated replaced by {@link #value()}.
+     * @return the current {@code byte} value
+     * @deprecated Use {@link #value()} instead.
      */
     @Deprecated
     public byte getValue() {
@@ -147,35 +139,37 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Sets the value to the specified byte.
+     * Replaces the current value with {@code newValue}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * num.setValue((byte)20);   // value is now 20
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.setValue((byte) 20);
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the value to set
+     * @param newValue the value to store
+     * @see #value()
+     * @see #getAndSet(byte)
+     * @see #setAndGet(byte)
      */
     public void setValue(final byte newValue) {
         this.value = newValue;
     }
 
     /**
-     * Returns the current value and then sets the new value.
+     * Stores {@code newValue} and returns the previous value.
+     * The read and write are separate operations. Use external synchronization for an atomic update.
      *
-     * <p><strong>Note:</strong> this is not atomic; it simply returns the previous value
-     * and assigns the new one within a single method call. External synchronization is
-     * required for concurrent use.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte old = num.getAndSet((byte)20);   // returns 10, value is now 20
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte previous = num.getAndSet((byte) 20);  // 10
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the value before it was updated
+     * @param newValue the value to store
+     * @return the value before the assignment
+     * @see #setAndGet(byte)
+     * @see #setValue(byte)
      */
     public byte getAndSet(final byte newValue) {
         final byte result = this.value;
@@ -184,17 +178,18 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Sets the value and then returns it.
-     * This is useful when you want to update and immediately use the new value.
+     * Stores {@code newValue} and returns the assigned value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte newVal = num.setAndGet((byte)20);   // returns 20, value is now 20
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte current = num.setAndGet((byte) 20);  // 20
+     * num.value();  // 20
      * }</pre>
      *
-     * @param newValue the new value to set
-     * @return the new value after it has been set
+     * @param newValue the value to store
+     * @return the assigned value, {@code newValue}
+     * @see #getAndSet(byte)
+     * @see #setValue(byte)
      */
     public byte setAndGet(final byte newValue) {
         this.value = newValue;
@@ -202,22 +197,25 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Sets the value to {@code newValue} if the predicate evaluates to {@code true} when testing the current value.
-     * If the predicate returns {@code false}, the value remains unchanged.
+     * Tests the current value once and stores {@code newValue} if the predicate returns {@code true}.
+     * If the predicate returns {@code false} or throws, this method makes no assignment.
+     * The test and assignment are separate operations.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * boolean updated = num.setIf(v -> v < 15, (byte)20);  // returns true, value is now 20
-     * updated = num.setIf(v -> v < 15, (byte)30);          // returns false, value remains 20
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.setIf(v -> v < 15, (byte) 20);  // true
+     * num.setIf(v -> v < 15, (byte) 10);  // false
+     * num.setIf(v -> true, (byte) 20);  // true
+     * num.value();  // 20
      * }</pre>
      *
      * @param <E> the type of exception the predicate may throw
-     * @param predicate the predicate to test the current value
-     * @param newValue the new value to set if the condition is met
-     * @return {@code true} if the value was updated, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @param predicate the predicate to apply to the current value
+     * @param newValue the value to store if the predicate returns {@code true}
+     * @return the predicate result, even when {@code newValue} equals the current value
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
      * @throws E if the predicate throws an exception
+     * @see #setValue(byte)
      */
     public <E extends Exception> boolean setIf(final Throwables.BytePredicate<E> predicate, final byte newValue) throws IllegalArgumentException, E {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -233,32 +231,42 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     //-----------------------------------------------------------------------
 
     /**
-     * Increments the value by one.
+     * Increments the current value by one.
+     * The value wraps from {@link Byte#MAX_VALUE} to {@link Byte#MIN_VALUE}.
      *
-     * <p><b>Note:</b> Byte overflow will wrap around (e.g., 127 + 1 = -128).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * num.increment();   // value is now 11
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.increment();
+     * num.value();  // 11
+     *
+     * num.setValue(Byte.MAX_VALUE);
+     * num.increment();
+     * num.value();  // Byte.MIN_VALUE
      * }</pre>
      *
+     * @see #getAndIncrement()
+     * @see #incrementAndGet()
      */
     public void increment() {
         value++;
     }
 
     /**
-     * Decrements the value by one.
+     * Decrements the current value by one.
+     * The value wraps from {@link Byte#MIN_VALUE} to {@link Byte#MAX_VALUE}.
      *
-     * <p><b>Note:</b> Byte underflow will wrap around (e.g., -128 - 1 = 127).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * num.decrement();   // value is now 9
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.decrement();
+     * num.value();  // 9
+     *
+     * num.setValue(Byte.MIN_VALUE);
+     * num.decrement();
+     * num.value();  // Byte.MAX_VALUE
      * }</pre>
      *
+     * @see #getAndDecrement()
+     * @see #decrementAndGet()
      */
     public void decrement() {
         value--;
@@ -267,120 +275,127 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     //-----------------------------------------------------------------------
 
     /**
-     * Adds the specified delta to the current value.
+     * Adds {@code delta} to the current value.
+     * The result wraps around if it falls outside the {@code byte} range.
      *
-     * <p><b>Note:</b> Byte overflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * num.add((byte)5);   // value is now 15
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.add((byte) 3);
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
+     * @param delta the amount to add
+     * @see #subtract(byte)
+     * @see #getAndAdd(byte)
+     * @see #addAndGet(byte)
      */
     public void add(final byte delta) {
         value += delta;
     }
 
     /**
-     * Subtracts the specified delta from the current value.
+     * Subtracts {@code delta} from the current value.
+     * The result wraps around if it falls outside the {@code byte} range.
      *
-     * <p><b>Note:</b> Byte underflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * num.subtract((byte)3);   // value is now 7
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.subtract((byte) 3);
+     * num.value();  // 7
      * }</pre>
      *
-     * @param delta the value to subtract from the current value
+     * @param delta the amount to subtract
+     * @see #add(byte)
      */
     public void subtract(final byte delta) {
         value -= delta;
     }
 
     /**
-     * Returns the current value and then increments it by one.
+     * Increments the current value by one and returns the previous value.
+     * The value wraps from {@link Byte#MAX_VALUE} to {@link Byte#MIN_VALUE}.
      *
-     * <p><b>Note:</b> Byte overflow will wrap around (e.g., 127 + 1 = -128).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte old = num.getAndIncrement();   // returns 10, value is now 11
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte previous = num.getAndIncrement();  // 10
+     * num.value();  // 11
      * }</pre>
      *
-     * @return the value before it was incremented
+     * @return the value before incrementing
+     * @see #incrementAndGet()
+     * @see #increment()
      */
     public byte getAndIncrement() {
         return value++;
     }
 
     /**
-     * Returns the current value and then decrements it by one.
+     * Decrements the current value by one and returns the previous value.
+     * The value wraps from {@link Byte#MIN_VALUE} to {@link Byte#MAX_VALUE}.
      *
-     * <p><b>Note:</b> Byte underflow will wrap around (e.g., -128 - 1 = 127).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte old = num.getAndDecrement();   // returns 10, value is now 9
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte previous = num.getAndDecrement();  // 10
+     * num.value();  // 9
      * }</pre>
      *
-     * @return the value before it was decremented
+     * @return the value before decrementing
+     * @see #decrementAndGet()
+     * @see #decrement()
      */
     public byte getAndDecrement() {
         return value--;
     }
 
     /**
-     * Increments the value by one and then returns it.
+     * Increments the current value by one and returns the new value.
+     * The value wraps from {@link Byte#MAX_VALUE} to {@link Byte#MIN_VALUE}.
      *
-     * <p><b>Note:</b> Byte overflow will wrap around (e.g., 127 + 1 = -128).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte newVal = num.incrementAndGet();   // returns 11, value is now 11
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte current = num.incrementAndGet();  // 11
+     * num.value();  // 11
      * }</pre>
      *
-     * @return the value after it was incremented
+     * @return the value after incrementing
+     * @see #getAndIncrement()
+     * @see #increment()
      */
     public byte incrementAndGet() {
         return ++value;
     }
 
     /**
-     * Decrements the value by one and then returns it.
+     * Decrements the current value by one and returns the new value.
+     * The value wraps from {@link Byte#MIN_VALUE} to {@link Byte#MAX_VALUE}.
      *
-     * <p><b>Note:</b> Byte underflow will wrap around (e.g., -128 - 1 = 127).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte newVal = num.decrementAndGet();   // returns 9, value is now 9
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte current = num.decrementAndGet();  // 9
+     * num.value();  // 9
      * }</pre>
      *
-     * @return the value after it was decremented
+     * @return the value after decrementing
+     * @see #getAndDecrement()
+     * @see #decrement()
      */
     public byte decrementAndGet() {
         return --value;
     }
 
     /**
-     * Returns the current value and then adds the specified delta to it.
+     * Adds {@code delta} to the current value and returns the previous value.
+     * The result wraps around if it falls outside the {@code byte} range.
      *
-     * <p><b>Note:</b> Byte overflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte old = num.getAndAdd((byte)5);   // returns 10, value is now 15
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte previous = num.getAndAdd((byte) 3);  // 10
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value before it was modified
+     * @param delta the amount to add
+     * @return the value before the addition
+     * @see #addAndGet(byte)
+     * @see #add(byte)
      */
     public byte getAndAdd(final byte delta) {
         final byte prev = value;
@@ -389,18 +404,19 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Adds the specified delta to the current value and then returns it.
+     * Adds {@code delta} to the current value and returns the new value.
+     * The result wraps around if it falls outside the {@code byte} range.
      *
-     * <p><b>Note:</b> Byte overflow will wrap around.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)10);
-     * byte newVal = num.addAndGet((byte)5);   // returns 15, value is now 15
+     * MutableByte num = MutableByte.of((byte) 10);
+     * byte current = num.addAndGet((byte) 3);  // 13
+     * num.value();  // 13
      * }</pre>
      *
-     * @param delta the value to add to the current value
-     * @return the value after it was modified
+     * @param delta the amount to add
+     * @return the value after the addition
+     * @see #getAndAdd(byte)
+     * @see #add(byte)
      */
     public byte addAndGet(final byte delta) {
         return value += delta;
@@ -410,16 +426,14 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     // byteValue and shortValue are overridden below
 
     /**
-     * Returns the value of this MutableByte as a byte.
-     * This is equivalent to calling {@link #value()}.
+     * Returns the current value as a {@code byte}. This is equivalent to {@link #value()}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)42);
-     * byte val = num.byteValue();   // returns 42
+     * MutableByte.of((byte) 10).byteValue();  // 10
      * }</pre>
      *
-     * @return the byte value represented by this object
+     * @return the current value as a {@code byte}
+     * @see #value()
      */
     @Override
     public byte byteValue() {
@@ -427,16 +441,14 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Returns the value of this MutableByte as a short after a widening primitive conversion.
-     * The byte value is sign-extended to create the short value.
+     * Returns the current value as a {@code short}. The conversion preserves the sign and value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)-1);
-     * short val = num.shortValue();   // returns -1 (sign-extended)
+     * MutableByte.of((byte) -42).shortValue();  // -42
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type short
+     * @return the current value as a {@code short}
+     * @see #value()
      */
     @Override
     public short shortValue() {
@@ -444,16 +456,14 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Returns the value of this MutableByte as an int after a widening primitive conversion.
-     * The byte value is sign-extended to create the int value.
+     * Returns the current value as an {@code int}. The conversion preserves the sign and value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)100);
-     * int val = num.intValue();   // returns 100
+     * MutableByte.of((byte) -42).intValue();  // -42
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type int
+     * @return the current value as an {@code int}
+     * @see #value()
      */
     @Override
     public int intValue() {
@@ -461,16 +471,14 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Returns the value of this MutableByte as a long after a widening primitive conversion.
-     * The byte value is sign-extended to create the long value.
+     * Returns the current value as a {@code long}. The conversion preserves the sign and value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)50);
-     * long val = num.longValue();   // returns 50L
+     * MutableByte.of((byte) -42).longValue();  // -42L
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type long
+     * @return the current value as a {@code long}
+     * @see #value()
      */
     @Override
     public long longValue() {
@@ -478,16 +486,15 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Returns the value of this MutableByte as a float after a widening primitive conversion.
-     * The conversion is exact (no loss of precision).
+     * Returns the current value as a {@code float}. Every {@code byte} value is exactly representable
+     * as a {@code float}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)75);
-     * float val = num.floatValue();   // returns 75.0f
+     * MutableByte.of((byte) 42).floatValue();  // 42.0f
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type float
+     * @return the current value as a {@code float}
+     * @see #value()
      */
     @Override
     public float floatValue() {
@@ -495,16 +502,15 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Returns the value of this MutableByte as a double after a widening primitive conversion.
-     * The conversion is exact (no loss of precision).
+     * Returns the current value as a {@code double}. Every {@code byte} value is exactly representable
+     * as a {@code double}.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)-128);
-     * double val = num.doubleValue();   // returns -128.0
+     * MutableByte.of((byte) 42).doubleValue();  // 42.0
      * }</pre>
      *
-     * @return the numeric value represented by this object after conversion to type double
+     * @return the current value as a {@code double}
+     * @see #value()
      */
     @Override
     public double doubleValue() {
@@ -514,21 +520,21 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this MutableByte to another MutableByte in ascending order.
-     * Returns a negative integer, zero, or a positive integer as this object's value
-     * is less than, equal to, or greater than the specified object's value.
+     * Compares the current values of the two wrappers using {@link Byte#compare(byte, byte)}.
+     * The comparison uses signed values.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte a = MutableByte.of((byte)10);
-     * MutableByte b = MutableByte.of((byte)20);
-     * int result = a.compareTo(b);   // returns negative value
+     * MutableByte a = MutableByte.of((byte) 10);
+     * MutableByte b = MutableByte.of((byte) 20);
+     * boolean less = a.compareTo(b) < 0;  // true
+     * a.compareTo(MutableByte.of((byte) 10));  // 0
      * }</pre>
      *
-     * @param other the MutableByte to compare to, not {@code null}
-     * @return a negative integer, zero, or a positive integer as this object's value
-     *         is less than, equal to, or greater than the specified object's value
+     * @param other the wrapper to compare with this one
+     * @return a negative integer, zero, or a positive integer if this value is less than,
+     *         equal to, or greater than the other value, respectively
      * @throws NullPointerException if {@code other} is {@code null}
+     * @see #equals(Object)
      */
     @Override
     public int compareTo(final MutableByte other) throws NullPointerException {
@@ -538,19 +544,19 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     //-----------------------------------------------------------------------
 
     /**
-     * Compares this object to the specified object for equality. The result is {@code true}
-     * if and only if the argument is not {@code null}, is a {@code MutableByte} object, and
-     * contains the same {@code byte} value as this object.
+     * Returns {@code true} if {@code obj} is a {@code MutableByte} with the same current value.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte a = MutableByte.of((byte)10);
-     * MutableByte b = MutableByte.of((byte)10);
-     * boolean equal = a.equals(b);   // returns true
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.equals(MutableByte.of((byte) 10));  // true
+     * num.equals(MutableByte.of((byte) 20));  // false
+     * num.equals(Byte.valueOf((byte) 10));  // false
      * }</pre>
      *
-     * @param obj the object to compare with, may be {@code null}
-     * @return {@code true} if the objects represent the same byte value; {@code false} otherwise
+     * @param obj the object to compare with this wrapper
+     * @return {@code true} if the wrappers are equal, {@code false} otherwise
+     * @see #hashCode()
+     * @see #compareTo(MutableByte)
      */
     @Override
     public boolean equals(final Object obj) {
@@ -558,21 +564,19 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     }
 
     /**
-     * Returns a hash code for this MutableByte consistent with the {@link #equals(Object)} method.
-     * The hash code is computed using {@link Byte#hashCode(byte)} (equal to the {@code int} value
-     * of the wrapped {@code byte}).
+     * Returns the hash code of the current value using {@link Byte#hashCode(byte)}.
+     * The hash is the signed value widened to {@code int}.
      *
-     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
-     * key in a hash-based collection, because changing the value can make the entry unreachable in
-     * its current bucket (see {@link Mutable}).</p>
+     * <p>Changing the value can change the hash code. Remove this wrapper from any
+     * hash-based map or set that uses it as a key or element before changing it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte) 42);
-     * int hash = num.hashCode();   // returns 42
+     * MutableByte num = MutableByte.of((byte) 10);
+     * num.hashCode();  // 10
      * }</pre>
      *
-     * @return a hash code value for this object
+     * @return the hash code of the current value
+     * @see #equals(Object)
      */
     @Override
     public int hashCode() {
@@ -582,16 +586,16 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
     //-----------------------------------------------------------------------
 
     /**
-     * Returns the String representation of the byte value held by this MutableByte.
-     * The returned string is equivalent to {@code String.valueOf(value())}.
+     * Returns the string representation of the current value.
+     * The result uses signed decimal notation.
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)42);
-     * String str = num.toString();   // returns "42"
+     * MutableByte num = MutableByte.of((byte) 10);
+     * String text = num.toString();  // "10"
      * }</pre>
      *
-     * @return the String representation of the byte value
+     * @return the current value as a string
+     * @see N#stringOf(byte)
      */
     @Override
     public String toString() {

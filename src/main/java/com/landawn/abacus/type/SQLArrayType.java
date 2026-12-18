@@ -20,7 +20,6 @@ import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
@@ -34,7 +33,7 @@ import com.landawn.abacus.util.cs;
  * Type handler for {@link java.sql.Array} objects, used primarily for JDBC operations that read
  * SQL ARRAY values from a {@link ResultSet} and bind them to {@link PreparedStatement}/{@link CallableStatement}
  * parameters. {@link #stringOf(Array)} reads the Java array through {@link Array#getArray()} and formats
- * it with {@link N#stringOf(Object)}, wrapping SQL failures in {@link UncheckedSQLException}; an element that is itself
+ * it with {@link N#stringOf(Object) N.stringOf}, wrapping SQL failures in {@link UncheckedSQLException}; an element that is itself
  * a JDBC value such as a {@code Struct} is rejected with {@link ParsingException} (see {@link #stringOf(Array)}).
  * {@link #valueOf(String)} remains unsupported and {@link #isSerializable()} returns {@code false}:
  * the formatted contents do not recreate a database-specific SQL Array. {@link #valueOf(Object)} returns an object that already is an
@@ -45,9 +44,9 @@ import com.landawn.abacus.util.cs;
  * Selecting an implementation class does not construct or convert array values; JDBC operations
  * transfer the supplied or retrieved instances unchanged.</p>
  *
- * <p>Database-backed {@link Array} instances may depend on the active connection. Callers are
- * responsible for invoking {@link Array#free()} when such an array is no longer needed; this type
- * handler does not manage the array lifecycle.
+ * <p>Database-backed {@link Array} instances may depend on the active connection. Callers must invoke
+ * {@link Array#free()} when a returned array is no longer needed. If a driver supplies a locator
+ * incompatible with the requested implementation class, this handler frees it before failing.</p>
  */
 public class SQLArrayType extends AbstractType<Array> {
 
@@ -115,7 +114,7 @@ public class SQLArrayType extends AbstractType<Array> {
     }
 
     /**
-     * Reads the Java array with {@link Array#getArray()} and formats it with {@link N#stringOf(Object)}.
+     * Reads the Java array with {@link Array#getArray()} and formats it with {@link N#stringOf(Object) N.stringOf}.
      * Primitive and object arrays use their corresponding type handlers: an element with a serializable type handler
      * (a string, number, date, {@code Clob} and the like) is written by that handler, and a nested Java array, collection,
      * map or bean element is written element by element in the same way by the JSON serializer. Nested JDBC values are
@@ -136,8 +135,8 @@ public class SQLArrayType extends AbstractType<Array> {
      * @param x the SQL Array to read; may be {@code null}
      * @return the formatted Java array, or {@code null} if {@code x} or the retrieved array is null
      * @throws UncheckedSQLException if reading the array fails; the original SQLException is retained as the cause
-     * @throws ParsingException if a nested value cannot be formatted: an element, or a value inside one, that is a
-     *         Struct, Array, Ref, SQLXML, RowId or Blob, or any other value the JSON serializer does not support
+     * @throws ParsingException if a driver returns a cycle of locators, the container nesting limit is exceeded,
+     *         or a nested value such as a Struct, Array, Ref, SQLXML, RowId or Blob cannot be formatted
      */
     @Override
     public String stringOf(final Array x) throws UncheckedSQLException, ParsingException {
@@ -145,10 +144,15 @@ public class SQLArrayType extends AbstractType<Array> {
             return null;
         }
 
+        // A driver can return another locator instead of a Java array. N.stringOf dispatches
+        // those directly, outside the JSON parser's cycle checks.
+        AbstractTupleType.enterMutableContainer(x, null);
         try {
             return N.stringOf(x.getArray());
-        } catch (SQLException e) {
+        } catch (final SQLException e) {
             throw new UncheckedSQLException(e);
+        } finally {
+            AbstractTupleType.exitMutableContainer(x);
         }
     }
 
@@ -174,27 +178,17 @@ public class SQLArrayType extends AbstractType<Array> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is an instance of the {@link Array} class handled by this type;
-     * otherwise the conversion is not supported.
-     * Unlike the inherited default, this method never serializes the value: {@code AbstractType.valueOf(Object)}
-     * renders {@code obj} with the handler registered for its own runtime class and feeds that text to
-     * {@link #valueOf(String)}, which always throws - so the caller's locator would be read for nothing.
+     * Accepts a compatible {@link Array} without loading its contents or freeing the locator.
+     * Other inputs are rejected without formatting or conversion.
      *
-     * @param obj the object to convert; may be {@code null}
-     * @return the same {@link Array} instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if {@code obj} is
-     *         {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
+     * @param obj the caller's value, possibly {@code null}
+     * @return the same instance, or {@code null} for null input
+     * @throws UnsupportedOperationException if a non-null value is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public Array valueOf(final Object obj) throws UnsupportedOperationException {
-        if (obj == null) {
-            return null; // NOSONAR
-        } else if (clazz.isInstance(obj)) {
-            return clazz.cast(obj);
-        }
-
-        throw new UnsupportedOperationException("SQL Array cannot be created from " + obj.getClass().getName());
+        return Utils.jdbcArgument(clazz, obj, "SQL Array");
     }
 
     /**
@@ -207,6 +201,13 @@ public class SQLArrayType extends AbstractType<Array> {
      * try (ResultSet rs = statement.executeQuery("SELECT tags FROM products")) {
      *     if (rs.next()) {
      *         Array tags = type.get(rs, 1);   // Get array from first column
+     *         if (tags != null) {
+     *             try {
+     *                 System.out.println(type.stringOf(tags));
+     *             } finally {
+     *                 tags.free();
+     *             }
+     *         }
      *     }
      * }
      * }</pre>
@@ -215,11 +216,12 @@ public class SQLArrayType extends AbstractType<Array> {
      * @param columnIndex the 1-based index of the column to retrieve
      * @return the Array value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or the column index is invalid
      */
     @Override
     public Array get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        return rs.getArray(columnIndex);
+        return Utils.jdbcValue(clazz, rs.getArray(columnIndex));
     }
 
     /**
@@ -232,6 +234,13 @@ public class SQLArrayType extends AbstractType<Array> {
      * try (ResultSet rs = statement.executeQuery("SELECT tags FROM products")) {
      *     if (rs.next()) {
      *         Array tags = type.get(rs, "tags");   // Get array by column name
+     *         if (tags != null) {
+     *             try {
+     *                 System.out.println(type.stringOf(tags));
+     *             } finally {
+     *                 tags.free();
+     *             }
+     *         }
      *     }
      * }
      * }</pre>
@@ -240,11 +249,12 @@ public class SQLArrayType extends AbstractType<Array> {
      * @param columnName the label of the column to retrieve (column name or alias)
      * @return the Array value from the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
+     * @throws ClassCastException if the result is incompatible with {@link #javaType()}. A rejected JDBC locator is released.
      * @throws SQLException if a database access error occurs or the column label is not found
      */
     @Override
     public Array get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        return rs.getArray(columnName);
+        return Utils.jdbcValue(clazz, rs.getArray(columnName));
     }
 
     /**
@@ -254,8 +264,10 @@ public class SQLArrayType extends AbstractType<Array> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Array> type = TypeFactory.getType(Array.class);
-     * PreparedStatement stmt = conn.prepareStatement("INSERT INTO products (tags) VALUES (?)");
-     * type.set(stmt, 1, tagsArray);   // Set array at parameter index 1
+     * try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO products (tags) VALUES (?)")) {
+     *     type.set(stmt, 1, tagsArray);
+     *     stmt.executeUpdate();
+     * }
      * }</pre>
      *
      * @param statement the PreparedStatement to set the parameter on
@@ -278,8 +290,10 @@ public class SQLArrayType extends AbstractType<Array> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Array> type = TypeFactory.getType(Array.class);
-     * CallableStatement stmt = conn.prepareCall("{call update_product_tags(?)}");
-     * type.set(stmt, "tags_param", tagsArray);   // Set array by parameter name
+     * try (CallableStatement stmt = conn.prepareCall("{call update_product_tags(?)}")) {
+     *     type.set(stmt, "tags_param", tagsArray);
+     *     stmt.execute();
+     * }
      * }</pre>
      *
      * @param statement the CallableStatement to set the parameter on
@@ -290,8 +304,6 @@ public class SQLArrayType extends AbstractType<Array> {
      */
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Array x) throws NullPointerException, SQLException {
-        // stmt.setArray(parameterName, x);
-
         statement.setObject(parameterName, x);
     }
 
@@ -310,13 +322,7 @@ public class SQLArrayType extends AbstractType<Array> {
      */
     @Override
     public void appendTo(final Appendable appendable, final Array x) throws NullPointerException, IOException {
-        Objects.requireNonNull(appendable);
-
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            appendable.append(stringOf(x));
-        }
+        super.appendTo(appendable, x);
     }
 
     /**
@@ -339,26 +345,6 @@ public class SQLArrayType extends AbstractType<Array> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Array x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        Objects.requireNonNull(writer);
-
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final String str = stringOf(x);
-
-            if (str == null) {
-                writer.write(NULL_CHAR_ARRAY);
-            } else {
-                final char ch = config == null ? 0 : config.getStringQuotation();
-
-                if (ch == 0) {
-                    Utils.writeStringContent(writer, str, ch);
-                } else {
-                    writer.write(ch);
-                    Utils.writeStringContent(writer, str, ch);
-                    writer.write(ch);
-                }
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

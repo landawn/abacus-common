@@ -14,15 +14,11 @@
 
 package com.landawn.abacus.type;
 
-import java.util.Collection;
 import java.util.List;
-import java.util.Map;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.util.ListMultimap;
-import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Strings;
 
 /**
  * Type handler for {@link com.landawn.abacus.util.ListMultimap} serialization and deserialization.
@@ -59,6 +55,10 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
         super(typeClass, keyTypeName, valueElementTypeName, null);
     }
 
+    ListMultimapType(final Class<?> typeClass, final Type<?> key, final Type<?> element, final boolean resolved) {
+        super(typeClass, key, element, null, resolved);
+    }
+
     /**
      * Converts a ListMultimap to its JSON string representation.
      *
@@ -81,12 +81,6 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
      * // Returns: null
      * }</pre>
      *
-     * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
-     * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
-     * type-specific (often yielding the type's default) and is not always identity-preserving for {@code null}. This
-     * is the key distinction from {@link Object#toString()}, whose result is not guaranteed to be convertible back
-     * into the original value.</p>
-     *
      * @param x the ListMultimap to convert to JSON string
      * @return the JSON string representation of the multimap, or {@code null} if the input is null
      * @throws RuntimeException if a value or bean property cannot be serialized by its selected type handler.
@@ -95,13 +89,7 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
      */
     @Override
     public String stringOf(final ListMultimap<K, E> x) throws RuntimeException {
-        if (x == null) {
-            return null;
-        } else if (x.isEmpty()) {
-            return "{}";
-        }
-
-        return Utils.jsonParser.serialize(asReadOnlyMapView(x), Utils.jsc);
+        return super.stringOf(x);
     }
 
     /**
@@ -128,10 +116,6 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
      * // Returns: empty ListMultimap
      * }</pre>
      *
-     * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
-     *
      * @param str the JSON string to parse
      * @return a ListMultimap instance populated with the parsed data, or {@code null} if the string is {@code null}, empty, or blank
      * @throws ParsingException if the JSON string is malformed
@@ -140,28 +124,9 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
      * @see #stringOf(ListMultimap)
      */
     @MayReturnNull
-    @SuppressWarnings("unchecked")
     @Override
     public ListMultimap<K, E> valueOf(final String str) throws ParsingException, RuntimeException {
-        if (Strings.isBlank(str)) {
-            return null; // NOSONAR
-        } else if ("{}".equals(str)) {
-            return N.newLinkedListMultimap();
-        }
-
-        final Map<K, Collection<E>> map = Utils.jsonParser.deserialize(str, jdc, Map.class);
-
-        if (map == null) {
-            return null;
-        }
-
-        final ListMultimap<K, E> multiMap = N.newLinkedListMultimap(map.size());
-
-        for (final Map.Entry<K, Collection<E>> entry : map.entrySet()) {
-            multiMap.putValues(entry.getKey(), entry.getValue());
-        }
-
-        return multiMap;
+        return super.valueOf(str);
     }
 
 }

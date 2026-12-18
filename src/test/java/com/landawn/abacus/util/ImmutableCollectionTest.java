@@ -6,6 +6,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
@@ -18,6 +19,32 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class ImmutableCollectionTest extends TestBase {
+
+    @Test
+    public void identityKeyViewsKeepBothReferencesUntilStreamDistinct() {
+        final IdentityHashMap<String, Boolean> map = new IdentityHashMap<>();
+        map.put(new String("value"), true);
+        map.put(new String("value"), true);
+
+        for (final ImmutableCollection<String> view : List.of(ImmutableCollection.wrap(map.keySet()), ImmutableSet.wrap(map.keySet()))) {
+            Assertions.assertEquals(2, view.stream().count());
+            Assertions.assertEquals(1, view.stream().distinct().count());
+            Assertions.assertEquals(1, view.parallelStream().distinct().count());
+        }
+    }
+
+    @Test
+    public void wrappedRepeatedValuesSupportBulkIterationWithAnIndependentCursor() {
+        final Object element = new Object();
+        final ImmutableCollection<Object> values = ImmutableCollection.wrap(Collections.nCopies(Integer.MAX_VALUE, element));
+        final ObjIterator<Object> first = values.iterator();
+        Assertions.assertSame(element, first.next());
+        Assertions.assertThrows(UnsupportedOperationException.class, first::remove);
+        Assertions.assertEquals(Integer.MAX_VALUE - 1L, first.count());
+        Assertions.assertFalse(first.hasNext());
+        Assertions.assertSame(element, values.iterator().next());
+        Assertions.assertEquals(Integer.MAX_VALUE, values.size());
+    }
 
     @Test
     public void test_wrap_reflectsUnderlyingChanges() {

@@ -19,11 +19,11 @@ import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.CharList;
 import com.landawn.abacus.util.Joiner;
 import com.landawn.abacus.util.MergeResult;
+import com.landawn.abacus.util.u.OptionalChar;
 import com.landawn.abacus.util.function.CharBiFunction;
 import com.landawn.abacus.util.function.CharBinaryOperator;
 import com.landawn.abacus.util.function.CharNFunction;
 import com.landawn.abacus.util.function.CharTernaryOperator;
-import com.landawn.abacus.util.u.OptionalChar;
 
 /** CharStream combination contracts. */
 public class CharStreamCombinationTest extends CharStreamTestSupport {

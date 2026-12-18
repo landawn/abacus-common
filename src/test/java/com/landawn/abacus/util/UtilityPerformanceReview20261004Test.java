@@ -10,8 +10,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.lang.reflect.Field;
+import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 
 import com.landawn.abacus.TestBase;
@@ -159,26 +160,69 @@ class UtilityPerformanceReview20261004Test extends TestBase {
     }
 
     @Test
-    void directoryIteratorReleasesConsumedSlotsWhileKeepingItsNextEntry() throws Exception {
-        final File[] entries = { new File("review-file-a"), new File("review-file-b"), new File("review-file-c") };
-        final File first = entries[0];
-        final File second = entries[1];
-        final File root = new File("review-root") {
-            @Override
-            public File[] listFiles() {
-                return entries;
-            }
-        };
+    void directoryIteratorReleasesConsumedSlotsWhileKeepingItsNextEntry(@TempDir final File root) throws Exception {
+        // Only a plain File guarantees an independent listing. A subclass may return a shared array.
+        for (int i = 0; i < 3; i++) {
+            Files.createFile(root.toPath().resolve("review-file-" + i));
+        }
+
         final var constructor = Class.forName("com.landawn.abacus.util.IOUtil$DepthFirstFileIterator")
                 .getDeclaredConstructor(File.class, boolean.class, boolean.class);
         constructor.setAccessible(true);
         final Iterator<?> iterator = (Iterator<?>) constructor.newInstance(root, false, false);
-        assertSame(first, iterator.next());
+        final Object state = field(iterator, "state");
+        final File first = (File) iterator.next();
+        assertTrue(first.isFile());
+        final Object level = field(state, "level");
+        final Field files = level.getClass().getSuperclass().getDeclaredField("files");
+        files.setAccessible(true);
+        final File[] entries = (File[]) files.get(level);
+        final File second = entries[1];
+        final File last = entries[2];
         assertNull(entries[0]);
         assertTrue(iterator.hasNext());
         assertNull(entries[1]);
         assertSame(second, iterator.next());
-        assertEquals(1, ((Deque<?>) field(iterator, "stack")).size());
+        assertSame(level, field(state, "level"));
+        assertNull(field(level, "parent"));
+        assertSame(last, iterator.next());
+        assertNull(entries[2]);
+        assertNull(field(state, "level"));
+        assertNull(field(state, "next"));
+        assertFalse(iterator.hasNext());
+        assertNull(field(iterator, "state"));
+    }
+
+    @Test
+    void breadthFirstTraversalReleasesOnlyOwnedListingSlots(@TempDir final File root) throws Exception {
+        Files.createFile(root.toPath().resolve("a"));
+        Files.createFile(root.toPath().resolve("b"));
+        try (var iterator = new InternalUtil.DirectoryIterator(root)) {
+            assertTrue(iterator.hasNext());
+            final File[] entries = (File[]) field(field(iterator, "state"), "entries");
+            final File first = entries[0];
+            final File second = entries[1];
+            assertSame(first, iterator.next());
+            assertNull(entries[0]);
+            assertSame(second, iterator.next());
+            assertNull(field(iterator, "state"));
+
+            final File[] shared = { first, second };
+            final File custom = new File(root.getPath()) {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public File[] listFiles() {
+                    return shared;
+                }
+            };
+            try (var other = new InternalUtil.DirectoryIterator(custom)) {
+                assertSame(first, other.next());
+                assertSame(second, other.next());
+                assertSame(first, shared[0]);
+                assertSame(second, shared[1]);
+            }
+        }
     }
 
     @Test

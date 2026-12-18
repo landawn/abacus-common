@@ -30,7 +30,6 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
-import com.landawn.abacus.annotation.JsonXmlValue;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.util.BufferedCsvWriter;

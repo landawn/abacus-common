@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Supplier;
 
 /**
@@ -171,51 +172,52 @@ public final class Enumerations {
      */
     @SafeVarargs
     public static <T> Enumeration<T> of(final T... a) {
-        if (N.isEmpty(a)) {
-            return empty();
+        return N.isEmpty(a) ? empty() : new ArrayEnumeration<>(a);
+    }
+
+    private static final class ArrayEnumeration<T> implements Enumeration<T> {
+        private T[] arr;
+        private final int len;
+        private int cursor;
+
+        ArrayEnumeration(final T[] arr) {
+            this.arr = arr;
+            len = arr.length;
         }
 
-        final class ArrayEnumeration implements Enumeration<T> {
-            private T[] arr;
-            private final int len;
-            private int cursor = 0;
-
-            ArrayEnumeration(final T[] arr) {
-                this.arr = arr;
-                len = arr.length;
-            }
-
-            @Override
-            public boolean hasMoreElements() {
-                return cursor < len;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if the enumeration or source iterator has no remaining element
-             */
-            @Override
-            public T nextElement() throws NoSuchElementException {
-                if (cursor >= len) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final T result = arr[cursor++];
-
-                if (cursor == len) {
-                    arr = null;
-                }
-
-                return result;
-            }
+        @Override
+        public boolean hasMoreElements() {
+            return cursor < len;
         }
 
-        return new ArrayEnumeration(a);
+        @Override
+        public T nextElement() {
+            if (cursor >= len) {
+                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final T result = arr[cursor++];
+            if (cursor == len) {
+                arr = null;
+            }
+
+            return result;
+        }
+
+        void drainTo(final Collection<? super T> target) {
+            if (cursor < len) {
+                N.copyArrayElements(arr, cursor, len, target);
+                cursor = len;
+                arr = null;
+            }
+        }
     }
 
     /**
      * Creates an Enumeration from a Collection.
-     * The enumeration order depends on the collection's iterator order.
+     * The enumeration order depends on the collection's iterator order. Lists from
+     * {@link java.util.Collections#nCopies(int, Object)} keep their compact representation when converted
+     * back to an iterator with {@link #toIterator(Enumeration)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -233,7 +235,7 @@ public final class Enumerations {
             return empty();
         }
 
-        return create(c.iterator());
+        return create(N.isCopiesList(c) ? ObjIterator.of(c) : c.iterator());
     }
 
     /**
@@ -243,7 +245,8 @@ public final class Enumerations {
      * <p>Note: The returned Enumeration is backed by the Iterator, so any modifications
      * to the underlying collection during enumeration may cause undefined behavior.</p>
      *
-     * <p>The source iterator is validated before the wrapper is created.</p>
+     * <p>Converting the result back with {@link #toIterator(Enumeration)} or {@link Enumeration#asIterator()}
+     * returns a read-only iterator sharing the original position. Repeated conversions keep a bounded call stack.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -260,31 +263,38 @@ public final class Enumerations {
     public static <T> Enumeration<T> create(final Iterator<? extends T> iterator) throws IllegalArgumentException {
         N.checkArgNotNull(iterator, cs.iterator);
 
-        return new Enumeration<>() {
-            /**
-             * {@inheritDoc}
-             */
-            @Override
-            public boolean hasMoreElements() {
-                return iterator.hasNext();
-            }
+        return new IteratorEnumeration<>(iterator);
+    }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if the enumeration or source iterator has no remaining element
-             */
-            @Override
-            public T nextElement() throws NoSuchElementException {
-                return iterator.next();
-            }
-        };
+    private static final class IteratorEnumeration<T> implements Enumeration<T> {
+        private final Iterator<? extends T> iterator;
+
+        IteratorEnumeration(final Iterator<? extends T> iterator) {
+            this.iterator = iterator;
+        }
+
+        @Override
+        public boolean hasMoreElements() {
+            return iterator.hasNext();
+        }
+
+        @Override
+        public T nextElement() throws NoSuchElementException {
+            return iterator.next();
+        }
+
+        @Override
+        public ObjIterator<T> asIterator() {
+            // ObjIterator.of flattens its own adapters and still hides a mutable source's remove().
+            return ObjIterator.of(iterator);
+        }
     }
 
     /**
-     * Concatenates multiple Enumerations into a single Enumeration.
-     * Elements are enumerated in order: all elements from the first Enumeration,
-     * then all elements from the second, and so on. Any {@code null} Enumeration elements
-     * in {@code a} are skipped.
+     * Enumerates the inputs in order, skipping null entries. Nested concatenations
+     * are traversed iteratively and share their input positions. If an input's
+     * {@code hasMoreElements()} consumes a value through this concatenation, the
+     * outer probe checks the updated position before returning.
      * The final source is polled again on later calls if it is still current. A live final
      * enumeration can therefore supply more elements after reporting that it was empty.
      *
@@ -297,70 +307,26 @@ public final class Enumerations {
      * }</pre>
      *
      * @param <T> the type of elements
-     * @param a the Enumerations to concatenate; {@code null} elements are skipped
-     * @return a single Enumeration containing all elements from all input Enumerations, or an empty Enumeration if {@code a} is {@code null} or empty
+     * @param a the inputs in traversal order. The array is copied and {@code null} entries are skipped.
+     * @return the concatenation, or an empty enumeration for a {@code null} or empty array
      * @see #concat(Collection)
      */
     @SafeVarargs
     public static <T> Enumeration<T> concat(final Enumeration<? extends T>... a) {
-        if (N.isEmpty(a)) {
-            return empty();
-        }
-
-        final class ConcatArrayEnumeration implements Enumeration<T> {
-            private Enumeration<? extends T>[] sources;
-            private final int len;
-            private int cursor = 0;
-            private Enumeration<? extends T> cur;
-
-            ConcatArrayEnumeration(final Enumeration<? extends T>[] sources) {
-                this.sources = sources;
-                len = sources.length;
-            }
-
-            @Override
-            public boolean hasMoreElements() {
-                // Poll cur.hasMoreElements() at most once per check so nested concat stays O(k) instead of O(2^k).
-                while (cur == null || !cur.hasMoreElements()) {
-                    if (sources != null && cursor < len) {
-                        cur = sources[cursor];
-                        sources[cursor++] = null;
-
-                        if (cursor == len) {
-                            sources = null;
-                        }
-                    } else {
-                        return false;
-                    }
-                }
-
-                return true;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if the enumeration or source iterator has no remaining element
-             */
-            @Override
-            public T nextElement() throws NoSuchElementException {
-                if (!hasMoreElements()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return cur.nextElement();
-            }
-        }
-
-        return new ConcatArrayEnumeration(a.clone());
+        return N.isEmpty(a) ? empty() : new Joined<>(a.clone(), null);
     }
 
     /**
-     * Concatenates a collection of Enumerations into a single Enumeration.
-     * Elements are enumerated in the order of the Enumerations in the collection,
-     * with all elements from each Enumeration being exhausted before moving to the next.
-     * Any {@code null} Enumeration elements in {@code c} are skipped.
-     * The final source is polled again on later calls if it is still current. A live final
-     * enumeration can therefore supply more elements after reporting that it was empty.
+     * Enumerates the inputs in collection order. The call obtains the collection's
+     * iterator immediately and requests each source only after its predecessor has
+     * run out. Nested concatenations are traversed iteratively.
+     *
+     * <p>A live final enumeration can supply more elements after reporting
+     * that it was empty. It is polled again as long as it remains current.</p>
+     *
+     * <p>Reading recursively while the collection iterator selects a source
+     * throws {@link IllegalStateException}. This also applies to intermediate
+     * concatenations involved in that selection.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -373,55 +339,93 @@ public final class Enumerations {
      * }</pre>
      *
      * @param <T> the type of elements
-     * @param c a collection of Enumerations to concatenate; {@code null} elements are skipped
-     * @return a single Enumeration containing all elements from all input Enumerations, or an empty Enumeration if {@code c} is {@code null} or empty
+     * @param c the sources in traversal order, with {@code null} enumerations skipped
+     * @return the concatenation, or an empty enumeration for a {@code null} or empty collection
      * @see #concat(Enumeration...)
      */
     public static <T> Enumeration<T> concat(final Collection<? extends Enumeration<? extends T>> c) {
-        if (N.isEmpty(c)) {
-            return empty();
+        return c == null ? empty() : new Joined<>(null, c.iterator());
+    }
+
+    private static final class Joined<T> extends Iterators.ConcatCursor<Enumeration<? extends T>>
+            implements Enumeration<T>, Iterators.Concatenated<Enumeration<? extends T>> {
+        private Enumeration<? extends T>[] sources;
+        private int index;
+        private Iterator<? extends Enumeration<? extends T>> iterator;
+
+        Joined(final Enumeration<? extends T>[] sources, final Iterator<? extends Enumeration<? extends T>> iterator) {
+            this.sources = sources;
+            this.iterator = iterator;
         }
 
-        final class ConcatIteratorEnumeration implements Enumeration<T> {
-            private Iterator<? extends Enumeration<? extends T>> iter;
-            private Enumeration<? extends T> cur;
+        @Override
+        public Iterators.ConcatCursor<Enumeration<? extends T>> concatCursor() {
+            return this;
+        }
 
-            ConcatIteratorEnumeration(final Iterator<? extends Enumeration<? extends T>> iter) {
-                this.iter = iter;
-            }
+        @Override
+        boolean pollCurrent() {
+            return current.hasMoreElements();
+        }
 
-            @Override
-            public boolean hasMoreElements() {
-                while (cur == null || !cur.hasMoreElements()) {
-                    // Ask the source iterator for the next enumeration only once the current one is used up (no
-                    // look-ahead): a lazily evaluated collection must not compute, or fail on, a later source before
-                    // the current one's elements are returned. The iterator is released once it is exhausted.
-                    if (iter != null && iter.hasNext()) {
-                        cur = iter.next();
-                    } else {
-                        iter = null;
-                        return false;
-                    }
+        @Override
+        boolean advanceSource() {
+            if (sources != null) {
+                current = sources[index];
+                sources[index++] = null;
+
+                if (index == sources.length) {
+                    sources = null;
                 }
 
                 return true;
             }
 
-            /**
-             * {@inheritDoc}
-             * @throws NoSuchElementException if the enumeration or source iterator has no remaining element
-             */
-            @Override
-            public T nextElement() throws NoSuchElementException {
-                if (!hasMoreElements()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+            // Even hasNext() can evaluate a lazy collection's next source. Only call
+            // it after the current enumeration has run out.
+            if (iterator != null) {
+                // Temporarily hide even a live tail while choosing its successor.
+                // A recursive probe hits the cursor's normal self-reference check.
+                final Enumeration<? extends T> previous = current;
+                final Enumeration<? extends T> next;
+                resumeAt(this);
+                try {
+                    if (!iterator.hasNext()) {
+                        iterator = null;
+                        return false;
+                    }
+                    next = iterator.next();
+                } finally {
+                    resumeAt(previous);
                 }
-
-                return cur.nextElement();
+                current = next;
+                return true;
             }
+            return false;
         }
 
-        return new ConcatIteratorEnumeration(c.iterator());
+        @Override
+        public boolean hasMoreElements() {
+            for (Enumeration<? extends T> input = direct(); input != null; input = direct()) {
+                final int version = readVersion;
+                final boolean available = input.hasMoreElements();
+                if (version == readVersion && input == direct()) {
+                    return available || advance();
+                }
+            }
+            return advance();
+        }
+
+        @Override
+        public T nextElement() throws NoSuchElementException {
+            if (!hasMoreElements()) {
+                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            final T result = currentSource().nextElement();
+            recordRead();
+            return result;
+        }
     }
 
     /**
@@ -447,6 +451,8 @@ public final class Enumerations {
     public static <T> ObjIterator<T> toIterator(final Enumeration<? extends T> e) {
         if (e == null) {
             return ObjIterator.empty();
+        } else if (e instanceof IteratorEnumeration<? extends T> view) {
+            return ObjIterator.of(view.iterator);
         }
 
         return new ObjIterator<>() {
@@ -483,17 +489,7 @@ public final class Enumerations {
      * @return a new {@link ArrayList} containing all elements from the Enumeration, or an empty list if {@code e} is {@code null}
      */
     public static <T> List<T> toList(final Enumeration<? extends T> e) {
-        if (e == null) {
-            return new ArrayList<>();
-        }
-
-        final List<T> result = new ArrayList<>();
-
-        while (e.hasMoreElements()) {
-            result.add(e.nextElement());
-        }
-
-        return result;
+        return copyElements(e, new ArrayList<>());
     }
 
     /**
@@ -513,17 +509,7 @@ public final class Enumerations {
      * @return a new {@link HashSet} containing unique elements from the Enumeration, or an empty set if {@code e} is {@code null}
      */
     public static <T> Set<T> toSet(final Enumeration<? extends T> e) {
-        if (e == null) {
-            return new HashSet<>();
-        }
-
-        final Set<T> result = new HashSet<>();
-
-        while (e.hasMoreElements()) {
-            result.add(e.nextElement());
-        }
-
-        return result;
+        return copyElements(e, new HashSet<>());
     }
 
     /**
@@ -544,9 +530,9 @@ public final class Enumerations {
      * @param <T> the type of elements
      * @param <C> the type of the Collection to create
      * @param e the Enumeration to convert; may be {@code null}
-     * @param supplier the supplier to create the target collection; must not be {@code null} and must not supply a {@code null} collection
+     * @param supplier creates a new empty collection independent of the enumeration's source
      * @return the collection created by {@code supplier} containing all elements from the Enumeration; an empty collection if {@code e} is {@code null}
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
+     * @throws IllegalArgumentException if {@code supplier} is null or returns a nonempty collection
      * @throws NullPointerException if {@code supplier} supplies a {@code null} collection.
      * @throws UnsupportedOperationException if the enumeration has an element and the supplied collection does not support adding it
      * @see #toList(Enumeration)
@@ -556,9 +542,17 @@ public final class Enumerations {
             throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final C c = N.requireNonNull(supplier.get(), "supplier returned null");
+        return copyElements(e, N.checkCopyDestination(supplier.get(), e));
+    }
 
-        if (e != null) {
+    private static <T, C extends Collection<T>> C copyElements(final Enumeration<? extends T> e, final C c) {
+        if (e instanceof ArrayEnumeration<? extends T> array && (c.getClass() == ArrayList.class || c.getClass() == CopyOnWriteArrayList.class)) {
+            // Other destinations may run user code or reject a value. They must advance one item at a time.
+            array.drainTo(c);
+        } else if (e != null && c.getClass() == CopyOnWriteArrayList.class) {
+            // One bulk write avoids copying the entire destination for every element.
+            c.addAll(toList(e));
+        } else if (e != null) {
             while (e.hasMoreElements()) {
                 c.add(e.nextElement());
             }

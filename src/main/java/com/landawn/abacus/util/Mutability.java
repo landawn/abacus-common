@@ -29,8 +29,8 @@ import com.landawn.abacus.annotation.Beta;
  * Mutability m3 = N.mutabilityOf(Arrays.asList("a", "b")); // UNKNOWN
  * }</pre>
  *
- * @see N#mutabilityOf(java.util.Collection)
- * @see N#mutabilityOf(java.util.Map)
+ * @see N#mutabilityOf(java.util.Collection) N.mutabilityOf(Collection)
+ * @see N#mutabilityOf(java.util.Map) N.mutabilityOf(Map)
  */
 @Beta
 public enum Mutability {

@@ -3,7 +3,8 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -17,6 +18,15 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 
 public class LZ4BlockInputStreamTest extends TestBase {
+
+    @Test
+    public void zeroSkipDoesNotReadABlockHeader() throws IOException {
+        final ByteArrayInputStream raw = new ByteArrayInputStream(new byte[] { 1 });
+        try (LZ4BlockInputStream in = new LZ4BlockInputStream(raw)) {
+            assertEquals(0, in.skip(0));
+            assertEquals(1, raw.available());
+        }
+    }
 
     @Test
     public void testNullInputRejectedAtConstruction() {
@@ -147,9 +157,9 @@ public class LZ4BlockInputStreamTest extends TestBase {
     public void testMarkSupportedAndOps() throws IOException {
         final byte[] compressed = compress(new byte[] { 10, 20, 30 });
         try (LZ4BlockInputStream in = new LZ4BlockInputStream(new ByteArrayInputStream(compressed))) {
-            // Just verify these don't throw unexpected exceptions for a fresh stream
-            assertNotNull(Boolean.valueOf(in.markSupported()));
+            assertFalse(in.markSupported());
             in.mark(64);
+            assertThrows(IOException.class, in::reset);
         }
     }
 
@@ -159,6 +169,34 @@ public class LZ4BlockInputStreamTest extends TestBase {
         try (LZ4BlockInputStream in = new LZ4BlockInputStream(new ByteArrayInputStream(compressed))) {
             assertEquals(-1, in.read());
         }
+    }
+
+    @Test
+    public void closedDecoderIsReleasedEvenIfSourceCloseFails() throws Exception {
+        final byte[] compressed = compress(new byte[] { 1, 2, 3 });
+        final IOException error = new IOException("source close");
+        final var in = new LZ4BlockInputStream(new ByteArrayInputStream(compressed) {
+            @Override
+            public void close() throws IOException {
+                throw error;
+            }
+        });
+
+        assertEquals(1, in.read());
+        assertEquals(error, assertThrows(IOException.class, in::close));
+        in.close();
+        assertEquals(0, in.available());
+        assertThrows(IOException.class, () -> in.read((byte[]) null));
+        assertThrows(IOException.class, () -> in.read(new byte[0]));
+        assertThrows(IOException.class, () -> in.skip(0));
+        assertThrows(IllegalArgumentException.class, () -> in.skip(-1));
+        assertFalse(in.markSupported());
+        in.mark(1);
+        assertThrows(IOException.class, in::reset);
+
+        final var decoder = LZ4BlockInputStream.class.getDeclaredField("in");
+        decoder.setAccessible(true);
+        assertNull(decoder.get(in), "a closed decoder can retain an entire decompressed block");
     }
 
     @Test

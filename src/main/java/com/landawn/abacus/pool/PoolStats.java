@@ -49,12 +49,8 @@ package com.landawn.abacus.pool;
  * System.out.println("Miss rate: " + (stats.missRate() * 100) + "%");
  * }</pre>
  *
- * <p><b>Accessor naming:</b> Because {@code PoolStats} is a {@code record}, its accessors are the
- * compiler-generated bare-noun methods ({@code capacity()}, {@code size()}, {@code hitCount()}, …)
- * — record syntax forces this convention; {@code getXxx} accessors are not available. This
- * intentionally differs from {@link ActivityPrint}, a hand-written mutable class in the same package
- * that uses JavaBean {@code getXxx} accessors. The split is by design (record-forced vs. JavaBean),
- * not an oversight; the bare-noun and {@code getXxx} forms are kept as-is rather than mass-renamed.</p>
+ * <p>Use the record accessors {@link #size()}, {@link #putCount()} and {@link #getCount()}.
+ * The last counts retrieval attempts. See {@link ActivityPrint} for per-object statistics.</p>
  *
  * @param capacity the maximum number of objects the pool can hold
  * @param size the current number of objects in the pool

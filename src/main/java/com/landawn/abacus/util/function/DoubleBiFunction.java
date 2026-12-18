@@ -47,7 +47,7 @@ public interface DoubleBiFunction<R> extends Throwables.DoubleBiFunction<R, Runt
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DoubleBiFunction<String> formatter = (x, y) -> String.format("(%.2f, %.2f)", x, y);
+     * DoubleBiFunction<String> formatter = (x, y) -> String.format(Locale.ROOT, "(%.2f, %.2f)", x, y);
      * String result = formatter.apply(3.14159, 2.71828);   // Returns "(3.14, 2.72)"
      *
      * DoubleBiFunction<Double> average = (a, b) -> (a + b) / 2.0;

@@ -26,6 +26,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.util.N;
 
@@ -94,6 +95,22 @@ public class SQLArrayTypeTest extends TestBase {
         assertEquals(expected, N.stringOf(value));
         verify(value, times(3)).getArray();
         verifyNoMoreInteractions(value);
+    }
+
+    @Test
+    public void rejectsRecursiveDriverResultsAndReleasesTheActivePath() throws SQLException {
+        final Array first = mock(Array.class);
+        final Array second = mock(Array.class);
+        // A non-array driver result can reach the same handler again through N.stringOf.
+        when(first.getArray()).thenReturn(first, second, new int[] { 3 });
+        when(second.getArray()).thenReturn(first);
+
+        assertThrows(ParsingException.class, () -> sqlArrayType.stringOf(first));
+        assertThrows(ParsingException.class, () -> sqlArrayType.stringOf(first));
+        assertEquals("[3]", sqlArrayType.stringOf(first));
+        verify(first, times(3)).getArray();
+        verify(second).getArray();
+        verifyNoMoreInteractions(first, second);
     }
 
     @Test

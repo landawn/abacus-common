@@ -33,6 +33,17 @@ class ProfilerStatisticsContractTest extends TestBase {
     }
 
     @Test
+    void publicTimingAccessWorksForMethodAndLoopSamples() throws Throwable {
+        // Use public lookup so this test cannot rely on being in the profiler's package.
+        final var elapsed = java.lang.invoke.MethodHandles.publicLookup().unreflect(Profiler.Statistics.class.getMethod("getElapsedTimeInMillis"));
+        final Profiler.Statistics method = sample("work", 2, null);
+        final Profiler.Statistics round = new MultiLoopsStatistics(1_000, 1_003, 0, 3_500_000, 1);
+
+        assertEquals(2.0, (double) elapsed.invokeExact(method));
+        assertEquals(3.5, (double) elapsed.invokeExact(round));
+    }
+
+    @Test
     void singleLoopAggregatesRepeatedNamesAndFiltersFailures() {
         MethodStatistics fast = sample("work", 2, null);
         MethodStatistics failed = sample("work", 4, new IllegalStateException("failure"));

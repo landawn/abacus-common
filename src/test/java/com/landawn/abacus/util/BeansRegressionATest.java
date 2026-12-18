@@ -360,7 +360,11 @@ public class BeansRegressionATest extends TestBase {
      * interns into {@code NameUtil}'s separately capped pool. Filling that one makes {@code NameUtilTest}'s
      * {@code isCachedName} / {@code assertSame} assertions fail later in the suite.</p>
      */
-    private static void withRestoredNamePools(final Throwables.Runnable<Exception> body) throws Exception {
+    static void withRestoredNamePools(final Throwables.Runnable<Exception> body) throws Exception {
+        // The fast path remembers saturation even after the test removes the excess names.
+        final java.lang.reflect.Field full = NameUtil.class.getDeclaredField("isCachedNamePoolFull");
+        full.setAccessible(true);
+        final boolean wasFull = full.getBoolean(null);
         final java.util.List<java.util.Map<String, ?>> shared = java.util.List.of(namePool(Beans.class, "camelCasePropNamePool"),
                 namePool(Beans.class, "snakeCasePropNamePool"), namePool(Beans.class, "screamingSnakeCasePropNamePool"),
                 namePool(Beans.class, "formalizedPropNamePool"), namePool(NameUtil.class, "cachedNamePool"));
@@ -376,6 +380,7 @@ public class BeansRegressionATest extends TestBase {
             for (int i = 0; i < shared.size(); i++) {
                 shared.get(i).keySet().retainAll(before.get(i));
             }
+            full.setBoolean(null, wasFull);
         }
     }
 

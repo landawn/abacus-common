@@ -100,9 +100,7 @@ public class ObjectNotFoundException extends NoSuchElementException {
      *              (A {@code null} value is permitted, and indicates that the cause is nonexistent or unknown.)
      */
     public ObjectNotFoundException(final String message, final Throwable cause) {
-        super(message);
-
-        super.initCause(cause);
+        super(message, cause);
     }
 
     /**
@@ -126,8 +124,6 @@ public class ObjectNotFoundException extends NoSuchElementException {
      *              (A {@code null} value is permitted, and indicates that the cause is nonexistent or unknown.)
      */
     public ObjectNotFoundException(final Throwable cause) {
-        super(cause == null ? null : cause.toString());
-
-        super.initCause(cause);
+        super(cause);
     }
 }

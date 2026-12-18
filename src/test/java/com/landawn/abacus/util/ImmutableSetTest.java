@@ -7,14 +7,17 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.Spliterator;
 import java.util.TreeSet;
 
 import org.junit.jupiter.api.Assertions;
@@ -26,6 +29,105 @@ public class ImmutableSetTest extends TestBase {
 
     private static final class MutableImmutableNamedSet<E> extends HashSet<E> {
         private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    public void singletonPreservesNullOrderAndImmutability() {
+        final ImmutableSet<String> one = ImmutableSet.of((String) null);
+        assertSame(one, ImmutableSet.copyOf(one));
+        assertTrue(one.contains(null));
+        assertFalse(one.contains("null"));
+        assertEquals(Collections.singleton(null), one);
+        assertEquals(0, one.hashCode());
+        assertEquals(Collections.singletonList(null), one.parallelStream().toList());
+        assertTrue(one.spliterator().hasCharacteristics(Spliterator.DISTINCT | Spliterator.ORDERED | Spliterator.SIZED));
+        assertFalse(one.spliterator().hasCharacteristics(Spliterator.NONNULL));
+        final Iterator<String> iterator = one.iterator();
+        Assertions.assertNull(iterator.next());
+        assertThrows(UnsupportedOperationException.class, iterator::remove);
+        assertEquals(1, one.size());
+    }
+
+    @Test
+    public void setFactoriesUseOneRepresentativeOfAJdkCopiesList() {
+        final String entry = new String("value");
+        final List<String> copies = Collections.nCopies(100_000, entry);
+        final ImmutableList<String> snapshot = ImmutableList.copyOf(copies);
+
+        for (final List<String> source : List.of(copies, snapshot, snapshot.reversed())) {
+            assertEquals(1, N.setElements(source).size());
+
+            for (final Set<String> set : List.of(ImmutableSet.copyOf(source), ImmutableSortedSet.copyOf(source), ImmutableNavigableSet.copyOf(source),
+                    ImmutableSet.<String> builder().addAll(source).build(), N.newHashSet(source), N.newLinkedHashSet(source), N.newConcurrentHashSet(source),
+                    N.newTreeSet(source))) {
+                assertEquals(1, set.size());
+                assertSame(entry, set.iterator().next());
+            }
+        }
+
+        final List<String> nulls = Collections.nCopies(2, null);
+        assertEquals(Collections.singleton(null), ImmutableSet.copyOf(nulls));
+        assertThrows(NullPointerException.class, () -> N.newConcurrentHashSet(nulls));
+        assertThrows(NullPointerException.class, () -> N.newTreeSet(nulls));
+        assertTrue(ImmutableSet.copyOf(Collections.nCopies(0, entry)).isEmpty());
+    }
+
+    @Test
+    public void copyOfUsesActualDistinctElementsDespiteAnOversizedHint() {
+        final String first = new String("a");
+        final List<String> values = Arrays.asList(first, null, new String("a"), "b", null);
+        final Collection<String> oversized = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return values.iterator();
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+
+        final ImmutableSet<String> copy = ImmutableSet.copyOf(oversized);
+        assertEquals(Arrays.asList("a", null, "b"), new ArrayList<>(copy));
+        assertSame(first, copy.iterator().next());
+        assertSame(copy, ImmutableSet.copyOf(copy));
+    }
+
+    @Test
+    public void copiesOfDuplicateInputsRetainTheFirstInstance() {
+        final String first = new String("a");
+        final String[] duplicates = new String[8192];
+        Arrays.fill(duplicates, new String("a"));
+        duplicates[0] = first;
+
+        final ImmutableSet<String> fromArray = ImmutableSet.copyOf(duplicates);
+        final ImmutableSet<String> fromList = ImmutableSet.copyOf(Arrays.asList(duplicates));
+        Arrays.fill(duplicates, null);
+
+        for (final ImmutableSet<String> result : List.of(fromArray, fromList)) {
+            assertEquals(1, result.size());
+            assertSame(first, result.iterator().next());
+            assertEquals(Set.of("a"), result);
+        }
+
+        assertEquals(Collections.singleton(null), ImmutableSet.copyOf(duplicates));
+        assertEquals(Collections.singleton(null), ImmutableSet.copyOf(Arrays.asList(duplicates)));
+    }
+
+    @Test
+    public void builderPreservesEveryInsertionIntoCallerStorage() {
+        final int[] calls = { 0 };
+        final Set<String> holder = new LinkedHashSet<>() {
+            @Override
+            public boolean add(final String element) {
+                calls[0]++;
+                return super.add(element);
+            }
+        };
+
+        assertEquals(Set.of("x"), ImmutableSet.builder(holder).addAll(Collections.nCopies(4, "x")).build());
+        assertEquals(4, calls[0]);
     }
 
     @Test
@@ -1027,7 +1129,7 @@ public class ImmutableSetTest extends TestBase {
 
     // ---- deep review 2026-09-25 G045 end ----
     // ---- perf review 2026-09-26 G045 begin ----
-    // G045-01: of(...) now fills a presized LinkedHashSet element by element; pin order, first-wins de-duplication and nulls.
+    // The factory overloads preserve order, the first equal instance and nulls.
     @Test
     public void testOf_presizedBackingKeepsOrderDuplicatesAndNulls() {
         assertEquals(Arrays.asList("a"), new ArrayList<>(ImmutableSet.of("a")));
@@ -1051,7 +1153,7 @@ public class ImmutableSetTest extends TestBase {
         assertThrows(UnsupportedOperationException.class, () -> set.iterator().remove());
     }
 
-    // G045-01: copyOf(Collection) now sizes its LinkedHashSet copy by c.size() and fills it with addAll(c); pin the copy semantics.
+    // Collection copies retain insertion order and never share caller-owned storage.
     @Test
     public void testCopyOf_collectionPresizedCopyKeepsOrderDuplicatesAndNulls() {
         assertEquals(Arrays.asList("a"), new ArrayList<>(ImmutableSet.copyOf(Arrays.asList("a"))));

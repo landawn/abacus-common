@@ -3,15 +3,21 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
+import java.net.URLConnection;
+import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -85,6 +92,106 @@ public class IOUtilCopyUrlToFileTest extends TestBase {
         final List<String> out = list == null ? new ArrayList<>() : new ArrayList<>(Arrays.asList(list));
         Collections.sort(out);
         return out;
+    }
+
+    @Test
+    public void downloadKeepsTheTransferFailureAndSuppressesCleanupInOrder() throws IOException {
+        final IOException read = new IOException("read");
+        final IOException close = new IOException("close");
+        final AssertionError disconnect = new AssertionError("disconnect");
+        final File target = file(root(), "target", "original");
+        final URL url = failingDownload(read, close, disconnect);
+
+        assertSame(read, assertThrows(IOException.class, () -> IOUtil.copyURLToFile(url, target, 10, 20)));
+        assertEquals(List.of(close, disconnect), Arrays.asList(read.getSuppressed()));
+        assertEquals("original", Files.readString(target.toPath()));
+        assertEquals(List.of("target"), names(root()));
+    }
+
+    @Test
+    public void downloadProviderMayRethrowTheSameReadFailureWhileClosing() throws IOException {
+        final IOException repeated = new IOException("repeated");
+        final File target = new File(root(), "target");
+        final URL url = failingDownload(repeated, repeated, null);
+
+        assertSame(repeated, assertThrows(IOException.class, () -> IOUtil.copyURLToFile(url, target)));
+        assertSame(repeated, assertThrows(IOException.class, () -> IOUtil.copyURLToFile(url, target, 10, 20)));
+        assertEquals(0, repeated.getSuppressed().length);
+        assertFalse(target.exists());
+    }
+
+    @Test
+    public void stalledDownloadDoesNotReplaceTheDestinationWithAPrefix() throws IOException {
+        final File target = file(root(), "target", "original");
+        final URL stalled = stalledDownload(2);
+
+        assertThrows(IOException.class, () -> IOUtil.copyURLToFile(stalled, target));
+        assertThrows(IOException.class, () -> IOUtil.copyURLToFile(stalled, target, 10, 20));
+        assertEquals("original", Files.readString(target.toPath()));
+        assertEquals(List.of("target"), names(root()));
+
+        IOUtil.copyURLToFile(stalledDownload(1), target);
+        assertEquals("complete", Files.readString(target.toPath()));
+    }
+
+    private static URL stalledDownload(final int stalls) throws IOException {
+        return download(() -> new ByteArrayInputStream("complete".getBytes(StandardCharsets.UTF_8)) {
+            private int remaining = stalls;
+
+            @Override
+            public int read(final byte[] bytes, final int offset, final int length) {
+                if (pos == 0) {
+                    return super.read(bytes, offset, Math.min(length, 3));
+                }
+
+                return remaining-- > 0 ? 0 : super.read(bytes, offset, length);
+            }
+        }, null);
+    }
+
+    private static URL failingDownload(final IOException readFailure, final IOException closeFailure, final Error disconnectFailure) throws IOException {
+        return download(() -> new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw readFailure;
+            }
+
+            @Override
+            public void close() throws IOException {
+                throw closeFailure;
+            }
+        }, disconnectFailure);
+    }
+
+    private static URL download(final Supplier<InputStream> input, final Error disconnectFailure) throws IOException {
+        return URL.of(URI.create("http://fixture.invalid/data"), new URLStreamHandler() {
+            @Override
+            protected URLConnection openConnection(final URL url) {
+                return new HttpURLConnection(url) {
+                    @Override
+                    public void connect() {
+                        // Local fixture.
+                    }
+
+                    @Override
+                    public boolean usingProxy() {
+                        return false;
+                    }
+
+                    @Override
+                    public InputStream getInputStream() {
+                        return input.get();
+                    }
+
+                    @Override
+                    public void disconnect() {
+                        if (disconnectFailure != null) {
+                            throw disconnectFailure;
+                        }
+                    }
+                };
+            }
+        });
     }
 
     // ------------------------------------------------------------------------------------------------

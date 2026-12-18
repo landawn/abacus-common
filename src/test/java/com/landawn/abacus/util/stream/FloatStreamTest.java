@@ -29,8 +29,8 @@ import com.landawn.abacus.util.IndexedFloat;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.RateLimiter;
-import com.landawn.abacus.util.stream.StreamBase.LocalRunnable;
 import com.landawn.abacus.util.u.OptionalFloat;
+import com.landawn.abacus.util.stream.StreamBase.LocalRunnable;
 
 /** FloatStream general contracts. */
 public class FloatStreamTest extends FloatStreamTestSupport {

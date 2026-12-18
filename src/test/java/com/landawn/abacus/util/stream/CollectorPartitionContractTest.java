@@ -1,10 +1,17 @@
 package com.landawn.abacus.util.stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.math.MathContext;
 import java.util.List;
+import java.util.function.Function;
+import java.util.function.ToDoubleFunction;
+import java.util.function.ToIntFunction;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collector;
 
 import org.junit.jupiter.api.Test;
@@ -15,11 +22,151 @@ import org.junit.jupiter.params.provider.MethodSource;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.Tuple;
-import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.Collectors.MoreCollectors;
 
 /** The combiner must preserve every aggregate column, even when either partition is empty. */
 class CollectorPartitionContractTest extends TestBase {
+    @Test
+    void averagesRejectAnOverflowingDenominatorBeforeChangingTheirSums() throws ReflectiveOperationException {
+        final Function<Integer, BigInteger> integer = BigInteger::valueOf;
+        final Function<Integer, BigDecimal> decimal = BigDecimal::valueOf;
+        final List<Collector<Integer, ?, ?>> averages = List.of(Collectors.averagingBigInteger(integer), Collectors.averagingBigIntegerOrEmpty(integer),
+                Collectors.averagingBigIntegerOrElseThrow(integer), Collectors.averagingBigDecimal(decimal), Collectors.averagingBigDecimalOrEmpty(decimal),
+                Collectors.averagingBigDecimalOrElseThrow(decimal), MoreCollectors.averagingBigInteger(integer, integer),
+                MoreCollectors.averagingBigInteger(integer, integer, integer), MoreCollectors.averagingBigDecimal(decimal, decimal),
+                MoreCollectors.averagingBigDecimal(decimal, decimal, decimal), Collectors.averagingInt(Integer::intValue),
+                Collectors.averagingLong(Integer::longValue), MoreCollectors.averagingInt(Integer::intValue, Integer::intValue),
+                MoreCollectors.averagingLong(Integer::longValue, Integer::longValue, Integer::longValue));
+        for (final Collector<Integer, ?, ?> collector : averages) {
+            checkDenominator(collector);
+        }
+    }
+
+    private static <A> void checkDenominator(final Collector<Integer, A, ?> collector) throws ReflectiveOperationException {
+        // Seed a partition representing Long.MAX_VALUE zeroes without iterating over them.
+        final A full = collector.supplier().get();
+        if (full instanceof long[] integral) {
+            integral[0] = Long.MAX_VALUE;
+        } else {
+            final Field count = full.getClass().getDeclaredField("count");
+            count.setAccessible(true);
+            count.setLong(full, Long.MAX_VALUE);
+        }
+        final A one = collector.supplier().get();
+        collector.accumulator().accept(one, 7);
+        final Object zero = collector.finisher().apply(full);
+        final Object original = collector.finisher().apply(one);
+        assertThrows(ArithmeticException.class, () -> collector.accumulator().accept(full, 7));
+        assertEquals(zero, collector.finisher().apply(full));
+        assertThrows(ArithmeticException.class, () -> collector.combiner().apply(full, one));
+        assertEquals(zero, collector.finisher().apply(full));
+        assertEquals(original, collector.finisher().apply(one));
+    }
+
+    @Test
+    void aFailedRowCannotContributeOnlyItsFirstColumn() {
+        final ToIntFunction<Integer> failing = value -> {
+            if (value == 2) {
+                throw new IllegalStateException();
+            }
+            return value;
+        };
+        final ToLongFunction<Integer> asLong = failing::applyAsInt;
+        final ToDoubleFunction<Integer> asDouble = failing::applyAsInt;
+        final List<Collector<Integer, ?, ?>> collectors = List.of(MoreCollectors.summingInt(Integer::intValue, failing),
+                MoreCollectors.summingInt(Integer::intValue, Integer::intValue, failing), MoreCollectors.summingIntToLong(Integer::intValue, failing),
+                MoreCollectors.summingIntToLong(Integer::intValue, Integer::intValue, failing), MoreCollectors.summingLong(Integer::longValue, asLong),
+                MoreCollectors.summingLong(Integer::longValue, Integer::longValue, asLong), MoreCollectors.summingDouble(Integer::doubleValue, asDouble),
+                MoreCollectors.summingDouble(Integer::doubleValue, Integer::doubleValue, asDouble), MoreCollectors.averagingInt(Integer::intValue, failing),
+                MoreCollectors.averagingInt(Integer::intValue, Integer::intValue, failing), MoreCollectors.averagingLong(Integer::longValue, asLong),
+                MoreCollectors.averagingLong(Integer::longValue, Integer::longValue, asLong), MoreCollectors.averagingDouble(Integer::doubleValue, asDouble),
+                MoreCollectors.averagingDouble(Integer::doubleValue, Integer::doubleValue, asDouble));
+        for (final Collector<Integer, ?, ?> collector : collectors) {
+            checkFailedRow(collector);
+        }
+    }
+
+    private static <A> void checkFailedRow(final Collector<Integer, A, ?> collector) {
+        final A partial = collector.supplier().get();
+        collector.accumulator().accept(partial, 1);
+        assertThrows(IllegalStateException.class, () -> collector.accumulator().accept(partial, 2));
+        collector.accumulator().accept(partial, 3);
+        assertEquals(List.of(1, 3).stream().collect(collector), collector.finisher().apply(partial));
+    }
+
+    @Test
+    void laterColumnArithmeticFailuresLeaveEarlierSumsUnchanged() throws ReflectiveOperationException {
+        final Function<Integer, BigDecimal> decimal = BigDecimal::valueOf;
+        checkArithmeticFailure(MoreCollectors.summingBigDecimal(decimal, decimal));
+        checkArithmeticFailure(MoreCollectors.summingBigDecimal(decimal, decimal, decimal));
+        checkArithmeticFailure(MoreCollectors.averagingBigDecimal(decimal, decimal));
+        checkArithmeticFailure(MoreCollectors.averagingBigDecimal(decimal, decimal, decimal));
+    }
+
+    private static <A> void checkArithmeticFailure(final Collector<Integer, A, ?> collector) throws ReflectiveOperationException {
+        final A partial = collector.supplier().get();
+        final A other = collector.supplier().get();
+        collector.accumulator().accept(partial, 1);
+        collector.accumulator().accept(other, 3);
+
+        // Simulate a scale-alignment failure in the second column without constructing oversized powers of ten.
+        final BigDecimal failing = new BigDecimal(1) {
+            @Override
+            public BigDecimal add(final BigDecimal augend) {
+                throw new ArithmeticException("second column");
+            }
+        };
+        if (partial instanceof BigDecimal[] sums) {
+            sums[1] = failing;
+        } else {
+            final Field sum = partial.getClass().getDeclaredField("sum2");
+            sum.setAccessible(true);
+            sum.set(partial, failing);
+        }
+
+        final Object original = collector.finisher().apply(partial);
+        assertThrows(ArithmeticException.class, () -> collector.accumulator().accept(partial, 3));
+        assertEquals(original, collector.finisher().apply(partial));
+        assertThrows(ArithmeticException.class, () -> collector.combiner().apply(partial, other));
+        assertEquals(original, collector.finisher().apply(partial));
+    }
+
+    @Test
+    void integralMeansSurviveOverflowAndCancellationAcrossPartitions() {
+        for (final List<Long> values : List.of(List.of(Long.MAX_VALUE, 1L), List.of(Long.MIN_VALUE, -1L),
+                List.of(Long.MAX_VALUE, Long.MAX_VALUE, Long.MIN_VALUE, Long.MIN_VALUE, 7L), List.of(Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE, -17L),
+                List.of((1L << 53) + 1, 0L, 0L))) {
+            final BigDecimal total = values.stream().map(BigDecimal::valueOf).reduce(BigDecimal.ZERO, BigDecimal::add);
+            final double mean = total.divide(BigDecimal.valueOf(values.size()), MathContext.DECIMAL128).doubleValue();
+
+            assertEquals(mean, values.stream().collect(Collectors.averagingLong(Long::longValue)));
+            assertEquals(mean, values.parallelStream().collect(Collectors.averagingLongOrEmpty(Long::longValue)).get());
+            assertEquals(mean, values.parallelStream().collect(Collectors.averagingLongOrElseThrow(Long::longValue)));
+            assertEquals(mean, Stream.of(values).parallel(2).collect(Collectors.averagingLong(Long::longValue)));
+            assertEquals(Tuple.of(mean, (double) Long.MIN_VALUE), values.parallelStream().collect(MoreCollectors.averagingLong(x -> x, x -> Long.MIN_VALUE)));
+            assertEquals(Tuple.of((double) Long.MAX_VALUE, mean, (double) Long.MIN_VALUE),
+                    values.parallelStream().collect(MoreCollectors.averagingLong(x -> Long.MAX_VALUE, x -> x, x -> Long.MIN_VALUE)));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void largeIntPartitionsPreserveCarriesAndRejectCountOverflow() {
+        // Double the partition using an independent copy so the test needs only 63 merges.
+        final Collector<Integer, long[], Double> collector = (Collector<Integer, long[], Double>) Collectors.averagingInt(Integer::intValue);
+        long[] part = collector.supplier().get();
+        collector.accumulator().accept(part, Integer.MAX_VALUE);
+
+        for (int i = 0; i < 62; i++) {
+            part = collector.combiner().apply(part, part.clone());
+            assertEquals((double) Integer.MAX_VALUE, collector.finisher().apply(part));
+        }
+
+        final long[] half = part;
+        assertThrows(ArithmeticException.class, () -> collector.combiner().apply(half, half.clone()));
+    }
+
     static java.util.stream.Stream<Arguments> aggregations() {
         return java.util.stream.Stream.of(
                 Arguments.of("summingInt/2", MoreCollectors.summingInt((Integer v) -> v, (Integer v) -> 2 * v), Tuple.of(10, 20), Tuple.of(0, 0)),

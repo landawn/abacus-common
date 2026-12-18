@@ -401,7 +401,11 @@ public enum JavaVersion {
      * (or {@code IOUtil.JAVA_VERSION}) rather than comparing {@code JAVA_RECENT} itself.
      * </p>
      */
-    JAVA_RECENT(recentComparisonValue(), recentDisplayName());
+    JAVA_RECENT(maxVersion());
+
+    // The Android entry occupies slot 0, followed by feature releases 1 through 39 and the sentinel.
+    // Keep one lookup table instead of cloning values() for each parse.
+    private static final JavaVersion[] BY_FEATURE = values();
 
     /**
      * The float value used for numerical version comparisons.
@@ -424,7 +428,10 @@ public enum JavaVersion {
         this.name = name;
     }
 
-    //-----------------------------------------------------------------------
+    // Read the system property only once for both the display name and comparison value.
+    JavaVersion(final float currentVersion) {
+        this(Math.max(currentVersion, 40.0f), Float.toString(currentVersion));
+    }
 
     /**
      * Checks whether this Java version is at least as recent as the specified version.
@@ -511,8 +518,9 @@ public enum JavaVersion {
      *   <li>Version strings with dots: extracts major version number</li>
      * </ul>
      *
-     * <p>For versions above 39, returns {@code JAVA_RECENT}. For complex version
-     * strings with multiple dots, recursively parses the major version portion.</p>
+     * <p>Versions above 39 resolve to {@code JAVA_RECENT}. For inputs with dots, only
+     * the feature number selects the version. Use {@link #of(String)} to strip a build
+     * or pre-release suffix before checking the dot separators.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -531,137 +539,13 @@ public enum JavaVersion {
      *         denoting a version number greater than 39.
      */
     static JavaVersion get(final String versionStr) throws IllegalArgumentException {
-        if (Strings.isEmpty(versionStr)) {
-            throw new IllegalArgumentException("Invalid Java version: " + versionStr);
-        }
-
-        switch (versionStr) {
-            case "0.9":
-                return JAVA_ANDROID_0_9;
-            case "1.1":
-                return JAVA_1_1;
-            case "1.2":
-                return JAVA_1_2;
-            case "1.3":
-                return JAVA_1_3;
-            case "1.4":
-                return JAVA_1_4;
-            case "1.5":
-            case "5":
-                return JAVA_1_5;
-            case "1.6":
-            case "6":
-                return JAVA_1_6;
-            case "1.7":
-            case "7":
-                return JAVA_1_7;
-            case "1.8":
-            case "8":
-                return JAVA_1_8;
-            case "9":
-                return JAVA_9;
-            case "10":
-                return JAVA_10;
-            case "11":
-                return JAVA_11;
-            case "12":
-                return JAVA_12;
-            case "13":
-                return JAVA_13;
-            case "14":
-                return JAVA_14;
-            case "15":
-                return JAVA_15;
-            case "16":
-                return JAVA_16;
-            case "17":
-                return JAVA_17;
-            case "18":
-                return JAVA_18;
-            case "19":
-                return JAVA_19;
-            case "20":
-                return JAVA_20;
-            case "21":
-                return JAVA_21;
-            case "22":
-                return JAVA_22;
-            case "23":
-                return JAVA_23;
-            case "24":
-                return JAVA_24;
-            case "25":
-                return JAVA_25;
-            case "26":
-                return JAVA_26;
-            case "27":
-                return JAVA_27;
-            case "28":
-                return JAVA_28;
-            case "29":
-                return JAVA_29;
-            case "30":
-                return JAVA_30;
-            case "31":
-                return JAVA_31;
-            case "32":
-                return JAVA_32;
-            case "33":
-                return JAVA_33;
-            case "34":
-                return JAVA_34;
-            case "35":
-                return JAVA_35;
-            case "36":
-                return JAVA_36;
-            case "37":
-                return JAVA_37;
-            case "38":
-                return JAVA_38;
-            case "39":
-                return JAVA_39;
-            default:
-                if (!hasValidDotStructure(versionStr)) {
-                    throw new IllegalArgumentException("Invalid Java version: " + versionStr);
-                }
-
-                try {
-                    if ((versionStr.startsWith("1.") || versionStr.startsWith("0.")) && versionStr.indexOf('.', 2) > 0) {
-                        return get(versionStr.substring(0, versionStr.indexOf('.', 2)));
-                    } else if (versionStr.indexOf('.') > 0) {
-                        return get(versionStr.substring(0, versionStr.indexOf('.')));
-                    }
-                } catch (final IllegalArgumentException e) {
-                    // Report the caller's original string, not the truncated recursion argument.
-                    throw new IllegalArgumentException("Invalid Java version: " + versionStr); //NOSONAR
-                }
-
-                // A bare version number is a run of ASCII decimal digits without leading zeros (JEP 223 $VNUM).
-                // Without this guard the token below went straight into Float.parseFloat, whose grammar also accepts
-                // "Infinity", exponents ("1e9"), f/d type suffixes ("40f"), hex floats and surrounding whitespace --
-                // every one of which then cleared the `> 39` test and resolved to JAVA_RECENT, while the very same
-                // spellings at or below 39 (" 25 ", "25f", "025") were rejected. IOUtil.JAVA_VERSION feeds
-                // `java.version` straight in here, so a vendor string like that was silently accepted instead of
-                // falling through to the next property. isAsciiNumeric rather than isNumeric: the latter tests
-                // Character.isDigit, which also accepts non-ASCII decimal digits (Arabic-Indic, Devanagari, fullwidth).
-                if (!Strings.isAsciiNumeric(versionStr) || versionStr.charAt(0) == '0') {
-                    throw new IllegalArgumentException("Invalid Java version: " + versionStr);
-                }
-
-                final float v = toFloatVersion(versionStr);
-
-                if (v > 39) {
-                    return JAVA_RECENT;
-                }
-
-                throw new IllegalArgumentException("Invalid Java version: " + versionStr);
-        }
+        return parse(versionStr, false);
     }
 
     /**
      * Parses a version string and returns the corresponding JavaVersion enum constant.
      * <p>
-     * This method intelligently handles various version string formats:
+     * This method accepts several version formats.
      * </p>
      * <ul>
      *   <li>Old format with "1." prefix: "1.5", "1.8" → JAVA_1_5, JAVA_1_8</li>
@@ -693,7 +577,9 @@ public enum JavaVersion {
      * That constant compares as at least version 40, so {@code of("50").atLeast(JAVA_39)} is
      * {@code true} regardless of the JVM this library is running on. The version number itself must be a run of
      * ASCII decimal digits without leading zeros: {@code "Infinity"}, {@code "1e9"}, {@code "40f"}, {@code " 40 "},
-     * {@code "040"} and digits from another script are rejected rather than treated as versions above 39.</p>
+     * {@code "040"} and digits from another script are rejected. In the ignored minor and patch
+     * components, each dot must be followed by an ASCII digit. Other characters in those components
+     * are accepted to allow vendor formats such as {@code "1.8.0_292"}.</p>
      *
      * @param versionStr the version string to parse (e.g., "1.8", "11", "17.0.1", "25-ea"); must not be {@code null} or empty
      * @return the corresponding JavaVersion enum constant, never {@code null}; versions above 39 yield {@link #JAVA_RECENT}
@@ -701,82 +587,74 @@ public enum JavaVersion {
      *         Java version or a numeric version greater than 39.
      */
     public static JavaVersion of(final String versionStr) throws IllegalArgumentException {
-        if (Strings.isEmpty(versionStr)) {
-            throw new IllegalArgumentException("Invalid Java version: " + versionStr);
+        return parse(versionStr, true);
+    }
+
+    private static JavaVersion parse(final String version, final boolean stripSuffix) {
+        if (version == null || version.isEmpty()) {
+            throw invalidVersion(version);
         }
 
-        // The version NUMBER ends at the first '-' or '+' (see the javadoc above). Stripping the suffix
-        // first is what lets an undotted build resolve: "17-internal" (a locally built OpenJDK), "25-ea"
-        // (every early-access build) and "21+35" used to be rejected outright, while the dotted spellings
-        // of the very same builds ("11.0.2-internal") only ever survived by accident, because the suffix
-        // happened to fall off in the dot truncation below.
-        final String vnum = stripVersionSuffix(versionStr);
+        final int length = version.length();
+        final char first = version.charAt(0);
+        int feature;
+        int end;
 
-        if (!hasValidDotStructure(vnum)) {
-            throw new IllegalArgumentException("Invalid Java version: " + versionStr);
-        }
-
-        try {
-            if (vnum.startsWith("1.") || vnum.startsWith("0.")) {
-                // Truncate at the second dot (e.g. "1.8.0_291" -> "1.8") but keep two-part versions
-                // intact so unknown ones like "1.10" reject instead of collapsing to "1.1".
-                final int secondDot = vnum.indexOf('.', 2);
-                return get(secondDot > 0 ? vnum.substring(0, secondDot) : vnum);
+        if (length >= 3 && version.charAt(1) == '.' && (first == '0' || first == '1')) {
+            // Legacy versions have a two-part prefix. Reject 1.10 instead of reading it as 1.1.
+            final char minor = version.charAt(2);
+            if (first == '0' && minor == '9') {
+                feature = 0;
+            } else if (first == '1' && minor >= '1' && minor <= '8') {
+                feature = minor - '0';
             } else {
-                final int idx = vnum.indexOf('.');
-                return get(idx > 0 ? vnum.substring(0, idx) : vnum);
+                throw invalidVersion(version);
             }
-        } catch (final IllegalArgumentException e) {
-            // Report the caller's original string, not the suffix-stripped one.
-            throw new IllegalArgumentException("Invalid Java version: " + versionStr); //NOSONAR
-        }
-    }
-
-    /**
-     * Returns the version-number part of a JEP 223 version string: everything before the first {@code '-'}
-     * (pre-release or optional info) or {@code '+'} (build number).
-     *
-     * @param versionStr the version string; must not be empty.
-     * @return the leading version number, or {@code versionStr} unchanged when it starts with a suffix
-     *         character and so has no version number to isolate - leaving the original for the caller to
-     *         reject and report.
-     */
-    private static String stripVersionSuffix(final String versionStr) {
-        for (int i = 0, len = versionStr.length(); i < len; i++) {
-            final char ch = versionStr.charAt(i);
-
-            if (ch == '-' || ch == '+') {
-                return i == 0 ? versionStr : versionStr.substring(0, i);
+            end = 3;
+        } else {
+            if (first < '1' || first > '9') {
+                throw invalidVersion(version);
             }
-        }
 
-        return versionStr;
-    }
-
-    // The exact rule: no leading dot, no trailing dot, and every dot is followed by an ASCII digit ('0'..'9').
-    // It applies to every dot, not only the one after the feature number, so "1.8.0.u312" and "17..1" fail
-    // while "1.8.0_292" and "11.0.20.1" pass. A string without any dot passes. Nothing else is checked here.
-    private static boolean hasValidDotStructure(final String versionStr) {
-        final int len = versionStr.length();
-
-        if (len == 0 || versionStr.charAt(0) == '.' || versionStr.charAt(len - 1) == '.') {
-            return false;
-        }
-
-        for (int i = 1; i < len - 1; i++) {
-            if (versionStr.charAt(i) == '.') {
-                final char next = versionStr.charAt(i + 1);
-
-                if (next < '0' || next > '9') {
-                    return false;
+            feature = first - '0';
+            end = 1;
+            while (end < length && isDigit(version.charAt(end))) {
+                // Once the sentinel is reached, keep validating digits without growing the number.
+                if (feature < JAVA_RECENT.ordinal()) {
+                    feature = feature * 10 + version.charAt(end) - '0';
                 }
+                end++;
+            }
+
+            if (feature < 5) {
+                throw invalidVersion(version);
             }
         }
 
-        return true;
+        for (int i = end; i < length; i++) {
+            final char ch = version.charAt(i);
+            if (stripSuffix && (ch == '-' || ch == '+')) {
+                break;
+            }
+            if (ch == '.') {
+                if (i + 1 == length || !isDigit(version.charAt(i + 1))) {
+                    throw invalidVersion(version);
+                }
+            } else if (i == end) {
+                throw invalidVersion(version);
+            }
+        }
+
+        return BY_FEATURE[Math.min(feature, JAVA_RECENT.ordinal())];
     }
 
-    //-----------------------------------------------------------------------
+    private static boolean isDigit(final char ch) {
+        return ch >= '0' && ch <= '9';
+    }
+
+    private static IllegalArgumentException invalidVersion(final String version) {
+        return new IllegalArgumentException("Invalid Java version: " + version);
+    }
 
     /**
      * Returns the standard name of this Java version.
@@ -802,22 +680,6 @@ public enum JavaVersion {
     @Override
     public String toString() {
         return name;
-    }
-
-    /**
-     * Comparison value for {@link #JAVA_RECENT}: the current JVM spec version, but never below
-     * 40, so a future version string mapped to {@code JAVA_RECENT} is not treated as older than
-     * {@link #JAVA_39} when this library runs on an older JDK.
-     */
-    private static float recentComparisonValue() {
-        return Math.max(maxVersion(), 40.0f);
-    }
-
-    /**
-     * Display name for {@link #JAVA_RECENT}: the current {@code java.specification.version}.
-     */
-    private static String recentDisplayName() {
-        return Float.toString(maxVersion());
     }
 
     /**
@@ -864,16 +726,22 @@ public enum JavaVersion {
      */
     private static float toFloatVersion(final String value) throws IllegalArgumentException {
         try {
-            final int defaultReturnValue = -1;
-            if (value.contains(".")) {
-                final String[] toParse = value.split("\\.");
-                if (toParse.length >= 2) {
-                    return Numbers.toFloat(toParse[0] + '.' + toParse[1], defaultReturnValue);
-                }
-            } else {
-                return Numbers.toFloat(value, defaultReturnValue);
+            final int first = value.indexOf('.');
+            if (first < 0) {
+                return Numbers.toFloat(value, -1);
             }
-            return defaultReturnValue;
+
+            // Match split's treatment of trailing empty components without materializing the tail.
+            int next = first + 1;
+            while (next < value.length() && value.charAt(next) == '.') {
+                next++;
+            }
+            if (next == value.length()) {
+                return -1;
+            }
+
+            final int second = value.indexOf('.', first + 1);
+            return Numbers.toFloat(second < 0 ? value : value.substring(0, second), -1);
         } catch (final NumberFormatException e) {
             throw new IllegalArgumentException("Invalid Java version: " + value, e);
         }

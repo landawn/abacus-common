@@ -58,6 +58,50 @@ public class DatesFormatterPoolTest extends TestBase {
 
     private TimeZone originalTimeZone;
 
+    @Test
+    public void checkoutAndRecyclingUseTheSameLocaleAndResetTheZone() {
+        final Date epoch = new Date(0);
+        final String pattern = "dd MMMM yyyy 'at' HH:mm";
+        final TimeZone east = TimeZone.getTimeZone("GMT+05:30");
+
+        for (int i = 0; i < 2; i++) {
+            assertEquals("01 January 1970 at 05:30", Dates.format(epoch, pattern, east, Locale.US));
+            assertEquals("01 Januar 1970 at 00:00", Dates.format(epoch, pattern, UTC, Locale.GERMANY));
+            assertThrows(IllegalArgumentException.class, () -> Dates.parseToJUDate("32 January 1970 at 00:00", pattern, east, Locale.US));
+            assertEquals(epoch, Dates.parseToJUDate("01 January 1970 at 00:00", pattern, UTC, Locale.US));
+            assertEquals(epoch, Dates.parseToJUDate("01 Januar 1970 at 05:30", pattern, east, Locale.GERMANY));
+            assertEquals("Thu, 01 Jan 1970 00:00:00 GMT", Dates.format(epoch, Dates.HTTP_DATE_FORMAT, UTC, Locale.GERMANY));
+        }
+    }
+
+    @Test
+    public void longLiteralPatternsStillWorkWithoutBeingRetained() throws Exception {
+        final String literal = "x".repeat(2048);
+        final String pattern = "yyyy-MM-dd'" + literal + "' XXX";
+        final String expected = "1970-01-01" + literal + " Z";
+        assertEquals(expected, Dates.format(new Date(0), pattern, UTC));
+        assertEquals(0L, Dates.parseToCalendar(expected, pattern, UTC).getTimeInMillis());
+        assertTrue(dateFormatPool().keySet().stream().noneMatch(key -> key.toString().contains(literal)));
+
+        final Field field = Dates.class.getDeclaredField("zoneReadFormatterCache");
+        field.setAccessible(true);
+        final Map<?, ?> zoneReaders = (Map<?, ?>) field.get(null);
+        assertTrue(zoneReaders.keySet().stream().noneMatch(key -> key.toString().contains(literal)));
+        final Dates.DTF formatter = Dates.DTF.of(pattern);
+        assertEquals(Instant.EPOCH, formatter.parseToInstant(expected));
+        assertNotSame(formatter, Dates.DTF.of(pattern));
+    }
+
+    @Test
+    public void datedInputWithUnresolvedClockFieldsDoesNotDefaultToMidnight() {
+        final Dates.DTF optional = Dates.DTF.of("uuuu-MM-dd[ mm]");
+        assertEquals(Instant.EPOCH, optional.parseToInstant("1970-01-01", UTC));
+        assertThrows(IllegalArgumentException.class, () -> optional.parseToInstant("1970-01-01 15", UTC));
+        assertThrows(IllegalArgumentException.class, () -> optional.parseToTime("1970-01-01 15", UTC));
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToInstant("1970-01-01 12:30", "uuuu-MM-dd HH:ss", UTC));
+        assertEquals("1970-01-01", optional.parseToLocalDate("1970-01-01 15").toString());
+    }
+
     @BeforeEach
     public void rememberDefaults() {
         originalTimeZone = TimeZone.getDefault();
@@ -114,11 +158,16 @@ public class DatesFormatterPoolTest extends TestBase {
 
             assertEquals(0, pool.size(), "invalid patterns must not be admitted to the DateFormat pool");
 
-            // and the pool is still open for business: a valid pattern is admitted and then pools its
-            // formatter, which is the whole point of surviving the invalid ones.
+            // Standard numeric rendering needs no pooled SimpleDateFormat.
             assertEquals("1970-01-01 00:00:00", Dates.format(new Date(0L), "yyyy-MM-dd HH:mm:ss", UTC));
+            assertEquals(0, pool.size(), "the predefined format must bypass the pool");
+            assertEquals("1970-01-01 00:00:00", Dates.format(new Date(0L), "yyyy-MM-dd HH:mm:ss", UTC));
+            assertEquals(0, pool.size(), "a repeated predefined format must still bypass the pool");
+
+            // A custom pattern exercises admission and reuse after the invalid patterns.
+            assertEquals("1970/01/01 00:00:00", Dates.format(new Date(0L), "yyyy/MM/dd HH:mm:ss", UTC));
             assertEquals(1, pool.size(), "a valid pattern must still be admitted after invalid ones");
-            assertEquals("1970-01-01 00:00:00", Dates.format(new Date(0L), "yyyy-MM-dd HH:mm:ss", UTC));
+            assertEquals("1970/01/01 00:00:00", Dates.format(new Date(0L), "yyyy/MM/dd HH:mm:ss", UTC));
             assertEquals(1, pool.size(), "a repeated valid pattern must reuse its entry");
         } finally {
             synchronized (pool) {
